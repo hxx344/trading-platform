@@ -18,6 +18,7 @@ import { CONNECTION_NAMES, type CardExchange } from './asset-connection-form.ts'
 import { startRefreshLoop } from './asset-refresh-loop.ts';
 import { IMPORT_PATH, ImportPanel } from './AssetImport.tsx';
 import { importGate } from './asset-import-gate.ts';
+import { cnyShort, cultivation } from './asset-cultivation.ts';
 import { isExchangeMode, EXCHANGE_NAMES, type AssetHistoryView, type AssetLedgerView, type AssetPeriodView, type AssetState, type AssetWithdrawalsView, type HistoryRow } from '../../src/asset/views.ts';
 import type { Asset, Withdrawal } from '../../src/asset/types.ts';
 import {
@@ -262,6 +263,19 @@ function FxPanel({ ledger, writer, source, onClose }: { ledger: LoadedLedger['le
   </section>;
 }
 
+/** 修为境界：表内总额折人民币对应的《仙逆》境界与到下一境的进度（docs/asset.md《修为境界》）。 */
+function CultivationBar({ cny, partial }: { cny: number; partial: boolean }) {
+  const level = cultivation(cny);
+  if (!level) return null;
+  return <section className="panel cultivation" aria-label="修为境界">
+    <div className="cultivation-realm"><span className="kpi-label">修为境界{partial ? <span>部分估值</span> : null}</span><strong>{level.realm}</strong><small>{level.step}</small></div>
+    <div className="cultivation-progress">
+      <progress max={1} value={level.progress} aria-label={level.next ? '距' + level.next + '的进度' : '已至踏天'} />
+      <p className="kpi-sub">依据表内总额 ¥ {cnyShort(cny)}{level.next ? ' · 距 ' + level.next + ' 还差 ¥ ' + cnyShort(level.remaining ?? 0) + ' · ' + Math.floor(level.progress * 100) + '%' : ' · 已至踏天，再无下一境'}</p>
+    </div>
+  </section>;
+}
+
 function Overview({ data, history, historyError, version, example, writer, onHistory, onWithdrawals, onConnect, onExpired }: { data: LoadedLedger; history: AssetHistoryView | null; historyError: string | null; version: string; example: ReactNode; writer: Writer; onHistory: () => void; onWithdrawals: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
   const [filter, setFilter] = useState<Filter>('all');
   const [editing, setEditing] = useState<string | null>(null), [fxOpen, setFxOpen] = useState(false);
@@ -284,6 +298,7 @@ function Overview({ data, history, historyError, version, example, writer, onHis
       <div className="kpi"><div className="kpi-label">积分预估价值{summary.points.partial ? <span>部分估值</span> : null}</div><div className="kpi-value"><span className="cur">$</span>{money(summary.points.total)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.points.total * ledger.fx)} · 沿用表格估值，可手动编辑</p></div>
       <div className="kpi"><div className="kpi-label">USD / CNY <button type="button" className="kpi-edit" aria-label="人民币汇率详情与备用设置" aria-expanded={fxOpen} disabled={writer.busy} onClick={() => { writer.clear(); setEditing(null); setFxOpen(true); }}><Pencil size={11} aria-hidden="true" /></button></div><div className="kpi-value">{money(ledger.fx, 4)}{fx.stale ? <span className="old" title="汇率未在 5 分钟内更新">旧</span> : null}</div><p className="kpi-sub"><span className={fx.stale ? 'warn-text' : 'good-text'}>1 USD = {money(ledger.fx, 4)} CNY · {fx.state}</span><br />{fx.source} · {fx.when}</p></div>
     </section>
+    <CultivationBar cny={measures.adjusted * ledger.fx} partial={valuation.partial} />
     {fxOpen ? <FxPanel ledger={ledger} writer={writer} source={fx.source} onClose={() => setFxOpen(false)} /> : null}
     {example}
     <div className="overview-grid">

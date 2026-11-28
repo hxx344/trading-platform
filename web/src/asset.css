@@ -374,3 +374,15 @@
 .asset-desk .import-summary p { margin: 0 }
 .asset-desk .import-panel code { overflow-wrap: anywhere }
 .asset-desk .exchange-mark.dex-spread { background: #14262b; color: #38bdf8 }
+/* 修为境界：资产总览汇总格下方的一条横栏（本服务自己的，工作台没有对应页面） */
+.asset-desk .cultivation { display: flex; align-items: center; gap: 18px; margin-bottom: 14px; padding: 12px 16px }
+.asset-desk .cultivation-realm { display: flex; flex-direction: column; min-width: 120px }
+.asset-desk .cultivation-realm strong { font-size: 20px; font-weight: 600; line-height: 1.3; color: var(--primary) }
+.asset-desk .cultivation-realm small { font-size: 11px; color: var(--subtle-foreground) }
+.asset-desk .cultivation-progress { flex: 1; min-width: 0 }
+.asset-desk .cultivation-progress progress { display: block; width: 100%; height: 8px; border: 0; border-radius: 999px; background: var(--secondary); accent-color: var(--primary); appearance: none; overflow: hidden }
+.asset-desk .cultivation-progress progress::-webkit-progress-bar { background: var(--secondary); border-radius: 999px }
+.asset-desk .cultivation-progress progress::-webkit-progress-value { background: var(--primary); border-radius: 999px }
+.asset-desk .cultivation-progress progress::-moz-progress-bar { background: var(--primary); border-radius: 999px }
+.asset-desk .cultivation-progress .kpi-sub { margin-top: 6px; overflow-wrap: anywhere }
+@media (max-width: 600px) { .asset-desk .cultivation { flex-direction: column; align-items: stretch; gap: 8px } }

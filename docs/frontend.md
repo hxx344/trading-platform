@@ -885,3 +885,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **常驻面板与候选配对**：`VarLighterLead.tsx` 与 `varlighter-lead-form.ts` 扩展为最多 `3` 个常驻标的卡片（显示 `N / 3`、各参考源与 DEX 实时流连接态/tick 速率/盘口价差、近 30m 滑窗摘要，及暂停/恢复/移除与 `lead.sqlite` 7 天容量/写库状态提示）；候选芯片支持一次自动填充最多 `7` 个参考领先源与 `3` 个 DEX 目标代码。
 - **离线分析区与接口口径**：与 `2s` 实时轮询解耦，选择标的、时间窗（`近 1/6/24 小时`、`近 3/7 天`）或主基准源切换 pill 时向 `POST /api/varlighter/lead/analyze` 派发只读 Worker（该接口已同步加入 `web/src/api.ts` `query` 白名单，避免超时被误报未知写入）。结果区渲染**多参考源对比排行榜**（含对 DEX 综合 P50 及 `相对 BN 合约` 领先毫秒差）、**主参考源三 DEX 分位详情表**、三张 `200 px` 高 `SvgPlot`（分时段中位延迟趋势、`500 ms` 收益率互相关及近 6 小时截断提示、多源相对涨跌幅基点走势）与最近 100 条跃动事件表；清空历史弹框支持按所选标的或全库清除。纯计算与格式化单测见 `web/test/varlighter-form.test.mjs` 与 `web/test/api.test.mjs`。
 - **浏览器验收与审查后微调**：`pnpm build:web` 后在 `node scripts/dev-varlighter.ts --port 4746`（预写 `NVDA` 12 小时样本与 7 源替身行情流）下，由浏览器子代理于 `1280×900` 与 `390×844` 双视口实测：首屏正常显示 `NVDA (1/3)`、6 路实时流在线、`Binance 股票`（`相对 BN 合约 +100 ms, r=0.99`）领先于 `HL xyz` 与 `Binance 合约`、三张 `SvgPlot` 与事件明细表均正常渲染；切换 `近 24 小时` 显示 6 小时互相关截断提示，切换主基准源、快速加 `BTC`（`1/3 -> 2/3`）、暂停/恢复/移除（回到 `1/3`）及清空确认弹窗取消交互全部通过；两视口 `0` console error / pageerror / CSP 报错，`/lead*` 接口 `0` 失败，页面无整页横向溢出（`scrollWidth <= clientWidth`，宽表在各自外层滚动容器中横向滚动）。审查后补充了冷启动 `addWatcher` 在途期间 `useEffect` 防并发 429 守卫与移除无历史标的时 `selectedSymbol` 自动回落，并重跑 `pnpm check`、`pnpm build:web` 与 `web/test/varlighter-form.test.mjs`、`web/test/api.test.mjs` 验证通过。
+
+## 资产页：修为境界（v0.120.0，回滚版本 v0.119.0）
+
+- 资产总览汇总格下方一条横栏：境界名（所属「第一步 / 第二步 / 第三步」）、依据金额（表内总额折人民币）、到下一境的 `<progress>` 进度条与差额。口径与境界表见 [asset.md](asset.md)《修为境界》。
+- 工作台没有对应页面，沿用本页 `.panel` 卡片与设计令牌，样式在 `asset.css` 末尾《修为境界》一节；进度条用原生 `<progress>`，不写 `style=`。
+- 计算与文案在 `web/src/asset-cultivation.ts`，由 `test/asset-cultivation.test.ts` 覆盖。

@@ -2843,6 +2843,7 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     // 5. 待复判期间取消勾选配对：到点不判断、不发单，也不计入任何结果。
     engine.views.liveSettings({ exec: { hedgeQuietMs: 100 } });
     clock += 60_000;
+    await engine.refreshAccounts(() => AbortSignal.timeout(1000)); // 替身时钟已走过账户读数的 3 分钟有效期
     push('lighter', clock, 100.04);
     push('rh', clock + 10, 101.08);
     const beforeUntick = { ...recheck() };
@@ -2857,6 +2858,7 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     // 6. 停服清掉待复判的定时器：之后时钟走够也不再判断、不发单。
     engine.views.liveSettings({ pairs: [key] });
     clock += 60_000;
+    await engine.refreshAccounts(() => AbortSignal.timeout(1000)); // 替身时钟已走过账户读数的 3 分钟有效期
     push('lighter', clock, 100.05);
     push('rh', clock + 10, 101.09);
     // state() 对 push 只做浅拷贝，recheck 仍是引擎内部的计数对象；关库后不能再读视图，所以先取出来。

@@ -402,6 +402,35 @@ test('7 个领先源 + 3 个 DEX 目标低延迟 WS 流：协议解析、单边�
     assert.ok(ltSock.sent.some(m => m.includes('unsubscribe')));
     lt.close();
 
+    // 7b. Lighter ticker：撮合时间更晚的一条先发，后到的旧盘口批次不发，盘口追上后照常（docs/dexspread.md 第 28 节）
+    const tkTicks: [number, number, number | null][] = [];
+    const tk = new LighterOrderBookTopStream({
+      venue: 'lighter', marketId: 7, connect, monoNow: () => mono,
+      callbacks: { onStatus: () => {}, onTick: (b, a, ms) => tkTicks.push([b, a, ms]) },
+    });
+    tk.start();
+    const tkSock = sockets.at(-1)!;
+    tkSock.open();
+    assert.deepEqual(tkSock.sent.map(m => JSON.parse(m).channel), ['order_book/7', 'ticker/7']);
+    const tkBook = (type: string, book: Record<string, unknown>) => tkSock.push({ type: `${type}/order_book`, channel: 'order_book:7', order_book: book });
+    const tkTop = (bid: string, ask: string, updatedAt: number) => tkSock.push({ type: 'update/ticker', channel: 'ticker:7', ticker: { s: 'X', b: { price: bid, size: '1' }, a: { price: ask, size: '1' }, last_updated_at: updatedAt } });
+    tkBook('subscribed', { code: 0, nonce: 1, last_updated_at: 1_000_000, bids: [{ price: '99.95', size: '1' }, { price: '99.9', size: '1' }], asks: [{ price: '100.05', size: '1' }] });
+    tkTop('99.96', '100.05', 2_000_000);
+    tkBook('update', { begin_nonce: 1, nonce: 2, last_updated_at: 1_500_000, bids: [{ price: '99.97', size: '1' }], asks: [] });
+    assert.deepEqual(tkTicks, [[99.95, 100.05, null], [99.96, 100.05, 2_000]], '旧盘口批次不把一档改回去');
+    tkBook('update', { begin_nonce: 2, nonce: 3, last_updated_at: 3_000_000, bids: [{ price: '99.97', size: '0' }, { price: '99.96', size: '0' }], asks: [] });
+    tkTop('99.99', '100.01', 2_500_000);
+    tkTop('100.2', '100.1', 3_500_000);
+    assert.deepEqual(tkTicks.slice(2), [[99.95, 100.05, null]], '盘口更晚时取盘口的；比盘口早的与倒挂的 ticker 不发');
+    // ticker 超过 1 秒没有新的：撮合时间更早的盘口也照发，不被卡住。
+    tkTop('99.96', '100.04', 5_000_000);
+    tkBook('update', { begin_nonce: 3, nonce: 4, last_updated_at: 3_200_000, bids: [{ price: '99.98', size: '1' }], asks: [] });
+    assert.deepEqual(tkTicks.slice(3), [[99.96, 100.04, 5_000]], '1 秒内仍以 ticker 为准');
+    mono += 1_500;
+    tkBook('update', { begin_nonce: 4, nonce: 5, last_updated_at: 3_300_000, bids: [{ price: '99.99', size: '1' }], asks: [] });
+    assert.deepEqual(tkTicks.at(-1), [99.99, 100.05, null]);
+    tk.close();
+
     const deadStatuses: [boolean, string | null, number][] = [];
     const dead = new BinanceBookTickerStream({
       symbol: 'BTCUSDT', connect, monoNow: () => mono,

@@ -1,4 +1,5 @@
 // Lighter 行情流的一档来源（docs/dexspread.md 第 20 节）：订阅了盘口的市场取已同步盘口的最优价，其余与盘口不可用时取 market_stats。
+// 订阅了盘口的市场另订 ticker：它的撮合时间比盘口晚时一档先用 ticker 的（第 28 节）。
 // 行情都是假的：WebSocket 由测试替换，不连任何外部服务。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -330,5 +331,126 @@ test('失效后无可用 stats 时保存断档前的一档，直到收到新快�
     assert.equal(h.top(1, lostAt + 999), null, '新快照不会回填过去的空窗');
     assert.deepEqual(h.top(), [100.7, 100.8]);
     assert.deepEqual(h.top(1, validAt), [100.5, 100.6]);
+  } finally { h.stream.close(); }
+});
+
+// ---- ticker 一档（docs/dexspread.md 第 28 节） ----
+const tickerOf = (h: ReturnType<typeof harness>) => (bid: string, ask: string, updatedAt: number | null, id = 1, type: 'subscribed' | 'update' = 'update') =>
+  h.socket().push({ type: `${type}/ticker`, channel: `ticker:${id}`, ticker: { s: 'X', b: { price: bid, size: '1' }, a: { price: ask, size: '1' }, ...(updatedAt === null ? {} : { last_updated_at: updatedAt }) } });
+
+test('ticker 的撮合时间比盘口晚时一档先用 ticker 的：后到的旧盘口批次不把一档改回去，盘口追上后以盘口为准', () => {
+  const h = harness();
+  const ticker = tickerOf(h);
+  try {
+    assert.deepEqual(h.sockets[0].sent.map(item => `${item.type} ${item.channel}`), ['subscribe market_stats/all', 'subscribe order_book/1', 'subscribe ticker/1']);
+    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
+    h.state.clock += 100;
+    h.book('subscribed', { code: 0, bids: [h.level('99.95'), h.level('99.9')], asks: [h.level('100.05'), h.level('100.1')], nonce: 1, last_updated_at: 1_000 });
+    assert.deepEqual(h.top(), [99.95, 100.05]);
+    h.tops.length = 0;
+
+    // ticker 先到：盘口这一批还没推，一档立即变。
+    h.state.clock += 10;
+    const tickerAt = h.state.clock;
+    ticker('99.96', '100.05', 2_000);
+    assert.deepEqual(h.top(), [99.96, 100.05], 'ticker 的撮合时间更晚，先用它的');
+    assert.deepEqual(h.tops, [1], 'ticker 带来的变价照常通知');
+    assert.equal(h.stream.topChangedAt?.(1, h.state.clock), tickerAt);
+    assert.deepEqual(h.top(1, tickerAt - 1), [99.95, 100.05], '之前的时刻仍是盘口当时的一档');
+    assert.equal(h.stream.topAt(1, h.state.clock)!.mark, 100, '标记价沿用 market_stats 的');
+
+    // 撮合时间更早的盘口批次后到：一档不改回去，也不通知。
+    h.state.clock += 30;
+    h.book('update', { bids: [h.level('99.97')], asks: [], begin_nonce: 1, nonce: 2, last_updated_at: 1_500 });
+    assert.deepEqual(h.top(), [99.96, 100.05], '旧批次不覆盖 ticker');
+    assert.deepEqual(h.tops, [1]);
+    assert.equal(h.stream.depth(1)?.bid, 99.97, '深度仍按盘口自己的状态算');
+
+    // 盘口追上同一撮合时间：同价，只续确认时刻。
+    h.state.clock += 20;
+    h.book('update', { bids: [h.level('99.97', '0'), h.level('99.96')], asks: [], begin_nonce: 2, nonce: 3, last_updated_at: 2_000 });
+    assert.deepEqual(h.top(), [99.96, 100.05]);
+    assert.deepEqual(h.tops, [1], '同价不通知');
+    assert.deepEqual([h.stream.topAt(1, h.state.clock)!.at, h.stream.topChangedAt?.(1, h.state.clock)], [h.state.clock, tickerAt], '盘口确认续的是确认时刻，不是变价时刻');
+
+    // 盘口的撮合时间超过 ticker：以盘口为准；之后撮合时间更早的 ticker 不用。
+    h.state.clock += 50;
+    h.book('update', { bids: [h.level('99.96', '0')], asks: [], begin_nonce: 3, nonce: 4, last_updated_at: 3_000 });
+    assert.deepEqual(h.top(), [99.95, 100.05], '盘口更新，取盘口的');
+    assert.deepEqual(h.tops, [1, 1]);
+    ticker('99.99', '100.01', 2_500);
+    assert.deepEqual(h.top(), [99.95, 100.05], '比盘口早的 ticker 不用');
+    ticker('99.98', '100.02', 1_000);
+    ticker('99.97', '100.03', 3_500);
+    assert.deepEqual(h.top(), [99.97, 100.03]);
+    ticker('99.98', '100.02', 3_200);
+    assert.deepEqual(h.top(), [99.97, 100.03], '撮合时间倒退的 ticker 不收');
+    assert.deepEqual(h.tops, [1, 1, 1]);
+
+    // 盘口重订不动 ticker 的订阅；盘口作废期间 ticker 也不用，退回 market_stats。
+    h.state.clock += 6_000;
+    h.sockets[0].sent.length = 0;
+    h.book('update', { bids: [], asks: [], begin_nonce: 99, nonce: 100, last_updated_at: 4_000 });
+    assert.deepEqual(h.sockets[0].sent.map(item => `${item.type} ${item.channel}`), ['unsubscribe order_book/1', 'subscribe order_book/1'], '只重订盘口');
+    assert.deepEqual(h.top(), [99.9, 100.1], '盘口作废，退回 market_stats 的');
+    ticker('99.99', '100.01', 5_000);
+    assert.deepEqual(h.top(), [99.9, 100.1], '盘口未同步时不用 ticker');
+    // 新快照的撮合时间比已有的 ticker 早：仍先用 ticker 的。
+    h.book('subscribed', { code: 0, bids: [h.level('99.98')], asks: [h.level('100.02')], nonce: 200, last_updated_at: 4_500 });
+    assert.deepEqual(h.top(), [99.99, 100.01]);
+  } finally { h.stream.close(); }
+});
+
+test('ticker 无效或盘口消息不带撮合时间时只用盘口：倒挂、缺价、缺撮合时间的 ticker 作废已有的，退订与断线清空', () => {
+  const h = harness();
+  const ticker = tickerOf(h);
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1' }, 2: { best_bid_price: '49.9', best_ask_price: '50.1' } });
+    // 盘口消息不带 last_updated_at：没法比先后，不拿 ticker 抢先。
+    h.book('subscribed', { code: 0, bids: [h.level('99.95')], asks: [h.level('100.05')], nonce: 1 });
+    ticker('99.97', '100.03', 9_000);
+    assert.deepEqual(h.top(), [99.95, 100.05], '盘口不带撮合时间时照旧只用盘口');
+    h.state.clock += 10;
+    h.book('update', { bids: [h.level('99.5')], asks: [], begin_nonce: 1, nonce: 2, last_updated_at: 1_000 });
+    assert.deepEqual(h.top(), [99.97, 100.03], '盘口带上撮合时间后才比较');
+    h.tops.length = 0;
+
+    // 倒挂的 ticker：作废已有的，回到盘口的一档。
+    h.state.clock += 10;
+    ticker('100.2', '100.1', 9_500);
+    assert.deepEqual(h.top(), [99.95, 100.05], '倒挂的 ticker 不用，连同之前那条一起作废');
+    assert.deepEqual(h.tops, [1]);
+    ticker('99.96', '100.04', 9_600);
+    assert.deepEqual(h.top(), [99.96, 100.04]);
+    ticker('99.96', '', 9_700);
+    assert.deepEqual(h.top(), [99.95, 100.05], '缺价作废');
+    ticker('99.96', '100.04', null);
+    assert.deepEqual(h.top(), [99.95, 100.05], '缺撮合时间作废');
+    h.socket().push({ type: 'update/ticker', channel: 'ticker:1', last_updated_at: 9_800, ticker: { b: { price: '99.96' }, a: { price: '100.04' } } });
+    assert.deepEqual(h.top(), [99.96, 100.04], '撮合时间只在消息外层时也认');
+
+    // 没订阅盘口的市场不收 ticker。
+    ticker('50.0', '50.05', 9_900, 2);
+    assert.deepEqual(h.top(2), [49.9, 50.1]);
+
+    // 换订阅：退订 ticker 并清掉它的一档。
+    h.sockets[0].sent.length = 0;
+    h.stream.setDepthMarkets(new Map([[2, '2']]));
+    assert.deepEqual(h.sockets[0].sent.map(item => `${item.type} ${item.channel}`), ['unsubscribe order_book/1', 'unsubscribe ticker/1', 'subscribe order_book/2', 'subscribe ticker/2']);
+    ticker('99.99', '100.01', 9_950);
+    assert.deepEqual(h.top(), [99.9, 100.1], '退订后迟到的 ticker 不用，一档退回 market_stats 的');
+    h.stream.setDepthMarkets(new Map([[1, '1']]));
+    h.book('subscribed', { code: 0, bids: [h.level('99.95')], asks: [h.level('100.05')], nonce: 1, last_updated_at: 1_000 });
+    assert.deepEqual(h.top(), [99.95, 100.05], '重新订阅后不沿用退订前的 ticker');
+
+    // 断线：ticker 的一档随盘口一起清空。
+    ticker('99.97', '100.03', 9_990);
+    assert.deepEqual(h.top(), [99.97, 100.03]);
+    const before = h.state.clock;
+    h.state.clock += 1_000;
+    h.sockets[0].onclose?.({});
+    h.state.clock += 10_000;
+    assert.equal(h.top(), null, '断线后没有一档');
+    assert.deepEqual(h.top(1, before), [99.97, 100.03], '断线前的时刻仍可回看');
   } finally { h.stream.close(); }
 });

@@ -584,7 +584,11 @@ function trimSide(levels: Map<number, number>, descending: boolean): number {
   return kept.at(-1)![0];
 }
 
-/** Lighter（主网 / RH）单市场 `order_book/{marketId}` 实时最优买卖价流（O(1) 增量维护）。 */
+/**
+ * Lighter（主网 / RH）单市场实时最优买卖价流：`order_book/{marketId}` 增量盘口（O(1) 维护最优档）加 `ticker/{marketId}`。
+ * 盘口增量约 50 毫秒攒一批，ticker 在一档变化时立即推；两者都带撮合时间 last_updated_at，谁的更晚用谁的，旧的一条不发。
+ */
+const LIGHTER_TICKER_AHEAD_MS = 1_000;
 export class LighterOrderBookTopStream extends BaseLeadStream {
   private readonly marketId: number;
   private readonly bids = new Map<number, number>();
@@ -599,6 +603,11 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
   private due: number | null = null;
   private retries = 0;
   private lastPing = 0;
+  /** 盘口与 ticker 各自最近一条的撮合时间（微秒）；消息不带时为 null，不参与先后比较。 */
+  private bookUpdatedAt: number | null = null;
+  private tickerUpdatedAt: number | null = null;
+  /** 最近一条有效 ticker 的本机时刻；超过 LIGHTER_TICKER_AHEAD_MS 没有新的就不再拿它压盘口（ticker 卡住或撮合时间异常时自动回到只看盘口）。 */
+  private tickerAt = 0;
 
   constructor(options: { venue: Venue; marketId: number; url?: string; connect: Connect; monoNow: () => number; callbacks: LeadStreamCallbacks }) {
     super({ url: options.url ?? LIGHTER_ENDPOINTS[options.venue].stream, connect: options.connect, monoNow: options.monoNow, silenceMs: LIGHTER_SILENCE_MS, callbacks: options.callbacks });
@@ -608,6 +617,9 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
   protected onConnected(): void {
     this.lastPing = this.mono();
     this.subscribeBook(0);
+    // ticker 每次连接订阅一次；盘口重订不动它。
+    this.tickerUpdatedAt = null;
+    this.send({ type: 'subscribe', channel: `ticker/${this.marketId}` });
   }
 
   protected onDropped(): void {
@@ -619,6 +631,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
     this.nonce = null;
     this.due = null;
     this.retries = 0;
+    this.bookUpdatedAt = this.tickerUpdatedAt = null;
   }
 
   private subscribeBook(retries: number): void {
@@ -628,6 +641,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
     this.bidFloor = this.askCeil = null;
     this.synced = false;
     this.nonce = null;
+    this.bookUpdatedAt = null;
     this.askedAt = this.mono();
     this.due = null;
     this.retries = retries;
@@ -644,6 +658,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       this.bestBid = this.bestAsk = null;
       this.bidFloor = this.askCeil = null;
       this.nonce = null;
+      this.bookUpdatedAt = null;
       this.due ??= this.askedAt + wait;
       return;
     }
@@ -673,6 +688,19 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       const value = isObject(msg.order_book) ? msg.order_book : null;
       if (!value) return;
       this.mergeBook(value, type === 'subscribed/order_book');
+      return;
+    }
+    if ((type === 'subscribed/ticker' || type === 'update/ticker') && channel === `ticker:${this.marketId}`) {
+      const ticker = isObject(msg.ticker) ? msg.ticker : null;
+      if (!ticker) return;
+      const bid = decimal(isObject(ticker.b) ? ticker.b.price : null), ask = decimal(isObject(ticker.a) ? ticker.a.price : null);
+      const updatedAt = Number.isSafeInteger(ticker.last_updated_at) ? ticker.last_updated_at as number : Number.isSafeInteger(msg.last_updated_at) ? msg.last_updated_at as number : null;
+      if (bid === null || ask === null || !(bid > 0 && ask >= bid) || updatedAt === null || (this.tickerUpdatedAt !== null && updatedAt < this.tickerUpdatedAt)) return;
+      this.tickerUpdatedAt = updatedAt;
+      this.tickerAt = this.mono();
+      // 盘口已经带着更晚的撮合时间到了：这条 ticker 是旧的，不发。
+      if (this.bookUpdatedAt !== null && updatedAt < this.bookUpdatedAt) return;
+      this.emitTop(bid, ask, Math.floor(updatedAt / 1_000));
     }
   }
 
@@ -741,7 +769,10 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       return;
     }
 
-    if (this.bestBid !== null && this.bestAsk !== null && this.bestBid > 0 && this.bestAsk >= this.bestBid) {
+    this.bookUpdatedAt = Number.isSafeInteger(value.last_updated_at) ? value.last_updated_at as number : null;
+    // ticker 已经报过更晚的一档：这批盘口还是旧状态，不发，免得把一档改回去。
+    const behindTicker = this.bookUpdatedAt !== null && this.tickerUpdatedAt !== null && this.bookUpdatedAt < this.tickerUpdatedAt && this.mono() - this.tickerAt <= LIGHTER_TICKER_AHEAD_MS;
+    if (!behindTicker && this.bestBid !== null && this.bestAsk !== null && this.bestBid > 0 && this.bestAsk >= this.bestBid) {
       this.emitTop(this.bestBid, this.bestAsk, safeTime(value.timestamp));
     }
   }

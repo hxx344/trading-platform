@@ -203,3 +203,12 @@
 - **Entropy 统一账户 vs 标准模式下单延时对照**：先在 `unifiedAccount` 模式下对 `NVDA` 跑一轮 5–10 笔 `far_ioc` 测速，再于 Hyperliquid 切换为 Standard（`default`/`disabled`）模式并将资金划入 `io` 盘后按同参数跑一轮对照，记录 `infoRttMs`、`httpMs`、`totalMs` 与冷热首单差值，核实此前实盘 647–851 ms 延时中有多少来自统一账户模式。
 - **Lighter 主网 / RH 远价 IOC 实测**：核实买一向下偏离 300 bps 的 IOC 买单在两个场所上是否稳定经私有 WS 确认 `canceled-*` 零成交、`confirmSource` 与 `httpMs`/`totalMs` 表现，以及与实盘订单的耗时一致性。
 - **线上只读 MCP**：在真实只读令牌下核实 `varlighter(view="lead")`、`varlighter(view="lead_analyze", symbol="NVDA")` 与 `varlighter(view="order_bench")` 返回体体积在 100 KiB / 512 KiB 上限内，且不含任何账户地址、编号或私钥片段。
+
+## 待实测：Lighter 一档加订 ticker（dexspread.md 第 28 节，v0.125.0）
+
+只在本机公共行情（主网 BTC/ETH/NVDA、RH BTC）与单元测试上验证过，没有在服务器与真实账户上核对。上线后经只读 MCP 的 `varlighter` 核对：
+
+- 服务器上 ticker 相对盘口的领先是否与本机实测（中位 29–45 毫秒）一致；RH 上除 BTC 外的市场 ticker 是否正常推送、是否带 `last_updated_at`。
+- 一档变化变多后，`view=live` 跳过统计里「对冲腿静默期」的次数与 `sources.push.recheck` 各项相对升级前的变化；开仓次数与第一腿成交率的净变化。
+- DEX 价差服务的事件循环延迟与 `onTop` 判断耗时是否因推送变多而上升。
+- 领先测量页里 Lighter 新出现的交易所时间差是否合理。

@@ -944,7 +944,7 @@ v0.113.0 之后复查实盘链路，剩下四类问题：
 - **Binance 目录**：打开页签或刷新时拉取 `fapi/v1/exchangeInfo`（含 `PERPETUAL` 与 `TRADIFI_PERPETUAL`，`quote === margin` 为 `USDT`/`USDC`），带 10 分钟有效缓存、30 秒失败退避、并发复用、`8 MB` 响应限长与 `7.5 s`（`CATALOG_TIMEOUT_MS`，严格低于 DEX IPC 读超时 `DEX_READ_TIMEOUT_MS = 10 s`，走 `src/any-signal.mjs`）超时保护；按同代码、别名（含 `ANT`/`ANTHROPIC`/`ANTH`、`OPENAI`/`OAI`）及 `1000` 倍缩尺自动匹配三场所已有目录。
 - **按需单标的 WS 流**：仅在一次测速启动到停止/到期/停服期间开启，结束后即刻清理断开，同刻限制单会话（重复启动 409，`stop` 强制校验 `sessionId` 409 防误停，L202）：
   - **Binance**：订阅 `<lowercase>@bookTicker` 实时逐笔一档（避开 5 秒节流 `!bookTicker`），定期发送 `LIST_SUBSCRIPTIONS` 保活。
-  - **Lighter 主网 / RH**：订阅单市场 `order_book/{marketId}` 增量盘口（避开滞后较明显的 `market_stats/all`），O(1) 维护最优买卖档；盘口倒挂不发错误报价，nonce 断档及裁盘变浅触发退订重订。
+  - **Lighter 主网 / RH**：订阅单市场 `order_book/{marketId}` 增量盘口（避开滞后较明显的 `market_stats/all`），O(1) 维护最优买卖档；v0.125.0 起加订 `ticker/{marketId}`，按撮合时间取较新的一条（第 28 节）；盘口倒挂不发错误报价，nonce 断档及裁盘变浅触发退订重订。
   - **Entropy**：订阅 `bbo` 并在建连时立即发一次 `post l2Book` 补首档；静默超过 `45 s`（`ENTROPY_CONFIRM_MS`）补发 `l2Book` 通过 `confirmAlive` 保活网格与 60 秒基准，不虚增价变计数。
 - **连接态异常保留**：已建连状态下收到交易所协议错误或解析失败帧时在 `lastError` 中保留具体提示并展示，直到收到新一条有效行情时清除。
 
@@ -1195,3 +1195,42 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 - 审查记录：[reviews/2026-11-29-dexspread-mcp-all.md](reviews/2026-11-29-dexspread-mcp-all.md)。
 - 本地验证与 CI 结果见审查记录及提交信息。
+
+## 28. Lighter 一档加订 ticker 频道（v0.125.0，R2，回滚版本 v0.124.0）
+
+### 28.1 背景
+
+第 20 节起 Lighter（主网与 RH）已订阅盘口的市场，一档取自 `order_book/{编号}`。这个频道的增量约 50 毫秒攒一批才推；同一连接上的 `ticker/{编号}` 在最优买卖价变化时立即推。2026-11-29 在本机用公共行情实测（同一条连接同时订两个频道，按同一最优价状态配对到达时刻）：
+
+| 市场 | ticker 领先中位 | ticker 先到的占比 |
+| --- | --- | --- |
+| 主网 BTC、ETH、NVDA（各 90 秒） | 29–33 毫秒 | 97% 以上 |
+| RH BTC | 44.6 毫秒 | 97% 以上 |
+
+同一时段 ticker 报出的一档变化次数是盘口的 2–3 倍（盘口一批里中间状态被合并）。两个频道的消息都带撮合时间 `last_updated_at`（微秒，同一时钟），可以用来判断谁的状态更新。
+
+### 28.2 改变的行为
+
+- 实盘行情流 `LighterStream`（`src/varlighter/feeds.ts`）：订阅了盘口的市场同时订阅 `ticker/{编号}`（连上时与新加市场时各订一次，盘口重订不动它，退订盘口时一并退订）。ticker 的撮合时间**晚于**盘口最近一条的撮合时间时，说明盘口这一批还没到，一档买卖价先用 ticker 的；盘口追上（撮合时间不早于 ticker）后仍以盘口为准。之后到达、撮合时间更早的盘口批次不把一档改回去；深度、滑点估算仍只按盘口自己的状态算。
+- 不用 ticker 的情形（都退回第 20 节的行为）：盘口未同步、倒挂、一侧为空、超过一档有效期；盘口消息不带 `last_updated_at`（没法比先后）；ticker 缺价、倒挂、缺撮合时间（同时作废已存的那条）；ticker 本机收到时刻超过一档有效期；撮合时间倒退的 ticker（不收）；没订盘口的市场的 ticker；断线、退订后（清空）。所以 ticker 卡住、漏推或频道不可用时，行为与升级前一致，不新增重订触发条件。
+- 标记价、指数价、资金费仍取 `market_stats/all`；一档的历史回看（`topAt`）、变价时刻（`topChangedAt`）与同价确认沿用原有机制，ticker 带来的变价按本机收到时刻记。
+- 领先测量的 `LighterOrderBookTopStream`（`src/varlighter/lead-streams.ts`）同样加订 ticker：两者谁的撮合时间晚发谁的，撮合时间更早的那条不发；ticker 超过 1 秒没有新的就不再压盘口。ticker 触发的一条带交易所时间（`last_updated_at` 折成毫秒），盘口触发的仍不带。
+
+### 28.3 影响面、失败与回滚
+
+- 涉及 `src/varlighter/feeds.ts`、`src/varlighter/lead-streams.ts`。没有库表、状态键、设置项、接口与页面改动；每个已订盘口的市场多一个 WS 订阅（每个场所最多 10 个市场）。
+- **一档变化事件变多**（约 2–3 倍）：`onTop` 推送判断更频繁；Lighter 作对冲腿时，第 24 节的对冲腿静默期（`hedgeQuietMs`，默认 300 毫秒）因「刚变过价」被挡下的次数会增加，由第 25 节的静默期满复判兜住。信号到达提早约 30–45 毫秒。两者对开仓次数的净影响没有实测，登记在 [live-results.md](live-results.md)。
+- 下单限价、风控、提交前复核读到的 Lighter 一档都更新得更早，判断逻辑不变。ticker 报的一档若与盘口不一致（交易所侧异常），最多持续到盘口批次追上为止（约 50 毫秒）或一档有效期。
+- 回滚到 v0.124.0：不需要额外步骤。
+
+### 28.4 本次不做（登记）
+
+- 不调整 `hedgeQuietMs`、持续确认等参数；等实盘数据再定。
+- 不把 ticker 的挂单量用于深度；不用 ticker 替代盘口同步判断。
+- 不改 Entropy 下单路径（Hyperliquid 优先费等，用户决定暂不做）。
+
+### 28.5 验证
+
+- 已运行：本机 `pnpm check`；本机公共行情实测（28.1）。测试只在 CI 跑，本机没有跑，分支 CI 运行与审查记录见 [reviews/2026-11-29-dexspread-lighter-ticker.md](reviews/2026-11-29-dexspread-lighter-ticker.md)。
+- 新增用例：`test/lighter-book-top.test.ts`「ticker 一档」两条（ticker 抢先、旧盘口批次不覆盖、盘口追上与超过、撮合时间倒退、盘口重订与未同步、无效 ticker 作废、退订与断线清空）；`test/dex-lead.test.ts` 第 7b 段（领先流的先后取舍与 1 秒上限）；`test/varlighter.test.ts` 两处订阅列表断言加上 ticker。
+- 没有运行：真实账户联调。待实测项登记在 [live-results.md](live-results.md)。

@@ -571,7 +571,7 @@ test('Lighter 盘口行情流：订阅 order_book，快照加增量（数量 0 �
     stream.start();
     const socket = sockets[0];
     socket.open();
-    assert.deepEqual(socket.sent.map(item => `${item.type} ${item.channel}`), ['subscribe market_stats/all', 'subscribe order_book/1'], '连上后订阅全市场一档与盘口');
+    assert.deepEqual(socket.sent.map(item => `${item.type} ${item.channel}`), ['subscribe market_stats/all', 'subscribe order_book/1', 'subscribe ticker/1'], '连上后订阅全市场一档、盘口与 ticker');
     socket.push({ type: 'subscribed/market_stats', channel: 'market_stats:all', market_stats: {} });
     assert.equal(stream.depth(1), null);
     assert.equal(stream.depthError(1), '等待盘口快照');
@@ -648,7 +648,7 @@ test('Lighter 盘口行情流：订阅 order_book，快照加增量（数量 0 �
     // 换订阅：退订去掉的，新加的立即订阅。
     socket.sent.length = 0;
     stream.setDepthMarkets(new Map([[2, '2']]));
-    assert.deepEqual(socket.sent.map(item => `${item.type} ${item.channel}`), ['unsubscribe order_book/1', 'subscribe order_book/2']);
+    assert.deepEqual(socket.sent.map(item => `${item.type} ${item.channel}`), ['unsubscribe order_book/1', 'unsubscribe ticker/1', 'subscribe order_book/2', 'subscribe ticker/2']);
     assert.equal(stream.depth(1), null);
     // 断线：盘口清空，重连后重新订阅。
     socket.push({ type: 'subscribed/order_book', channel: 'order_book:2', order_book: { code: 0, bids: [{ price: '9', size: '1' }], asks: [{ price: '10', size: '1' }] } });

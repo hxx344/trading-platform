@@ -1,5 +1,5 @@
 // 各场所的公开行情（docs/varlighter.md 第 3 节、docs/dexspread.md 第 3、10.6、10.10 节）：Var metadata/stats 轮询；每个 Lighter 场所（RH 链、主网）各自的合约目录、
-// WebSocket（market_stats/all 的全市场一档、标记价与资金费，启用配对的 order_book 完整盘口）；Entropy（Hyperliquid HIP-3 `io`）的
+// WebSocket（market_stats/all 的全市场一档、标记价与资金费，启用配对的 order_book 完整盘口与 ticker 一档）；Entropy（Hyperliquid HIP-3 `io`）的
 // 目录（metaAndAssetCtxs，只取规格与费率）、WebSocket（bbo 一档、activeAssetCtx 标记价与资金费、启用配对的 l2Book 盘口）。只读公开接口，不带任何凭据。
 // 行情流的一档按本机收到时刻记成历史，Var 报价最多晚一分多钟才拿到，对齐时回看那一刻的行情流状态。
 // 完整盘口只订阅已启用或有持仓的配对的腿（每个场所最多 MAX_DEPTH_MARKETS 个市场），其余配对只用一档。
@@ -200,7 +200,11 @@ interface LighterBook {
   cachedDepth: { snapshot: DepthSnapshot; current: boolean } | null;
   /** 随增量维护的最优买卖价，以及本市场最近一次有效快照或增量的本机接收时刻。 */
   bestBid: number | null; bestAsk: number | null; lastAt: number;
+  /** 最近一条有效快照或增量带的撮合时间 last_updated_at（微秒）；消息不带时为 null，这时不拿 ticker 抢先。 */
+  updatedAt: number | null;
 }
+/** ticker/{编号} 最近报的一档：updatedAt 是撮合时间 last_updated_at（微秒，与盘口消息同一时钟），at 是本机收到时刻。 */
+interface LighterTicker { bid: number; ask: number; updatedAt: number; at: number }
 
 /**
  * 一个 Lighter 场所的只读行情流：订阅 market_stats/all 拿全市场一档、标记价、指数价与资金费；
@@ -208,6 +212,9 @@ interface LighterBook {
  * 首个快照开一个连续区间，断线或长时间沉默结束区间；区间外的时刻不对齐，避免拿断线前的旧价当当时的行情。
  * 订阅了盘口的市场，一档买卖价取已同步盘口的最优价（market_stats 约每秒一批，实测比盘口晚 0.3 到 9 秒），标记价、指数价与资金费仍取 market_stats；
  * 盘口未同步、倒挂、一侧为空、重订或退订时退回 market_stats 的买卖价。
+ * 这些市场同时订阅 ticker/{编号}：盘口增量约 50 毫秒攒一批才推，ticker 在一档变化时立即推（2026-11-29 实测中位早 29–45 毫秒）。
+ * 两个频道的消息都带撮合时间 last_updated_at：ticker 的比盘口的晚，说明盘口这一批还没到，一档先用 ticker 的；
+ * 盘口追上（撮合时间不早于 ticker）后仍以盘口为准，所以 ticker 卡住或漏推时自动回到原来的行为。盘口不可用时 ticker 也不用。
  */
 export class LighterStream implements LiveStream {
   private socket: SocketLike | null = null;
@@ -235,6 +242,8 @@ export class LighterStream implements LiveStream {
   private readonly statsTop = new Map<number, { bid: number; ask: number; at: number }>();
   /** 当前盘口已经和 market_stats 的这组买卖价核对过；两边恢复一致或新盘口快照到达时清掉，避免持续错位被永久豁免。 */
   private readonly statsChecked = new Map<number, { bid: number; ask: number }>();
+  /** 订阅了盘口的市场的 ticker 一档（断线、退订清空）。 */
+  private readonly tickers = new Map<number, LighterTicker>();
 
   private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
   constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
@@ -252,7 +261,7 @@ export class LighterStream implements LiveStream {
     socket.onopen = () => {
       this.state.connected = true; this.state.connectedAt = this.now(); this.state.lastMessageAt = this.now();
       this.send({ type: 'subscribe', channel: 'market_stats/all' });
-      for (const id of this.depthIds) this.subscribeBook(id);
+      for (const id of this.depthIds) { this.subscribeBook(id); this.send({ type: 'subscribe', channel: `ticker/${id}` }); }
     };
     socket.onmessage = event => { try { this.receive(event.data); } catch (error) { this.state.lastError = error instanceof Error ? error.message : String(error); } };
     socket.onerror = event => { this.state.lastError = (object(event)?.message as string | undefined) ?? 'WebSocket 错误'; };
@@ -293,10 +302,15 @@ export class LighterStream implements LiveStream {
 
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
     const next = new Set(markets.keys());
-    for (const id of this.depthIds) if (!next.has(id)) { this.books.delete(id); this.statsChecked.delete(id); this.releaseBookTop(id); this.send({ type: 'unsubscribe', channel: `order_book/${id}` }); }
+    for (const id of this.depthIds) if (!next.has(id)) {
+      this.books.delete(id); this.statsChecked.delete(id); this.tickers.delete(id); this.releaseBookTop(id);
+      this.send({ type: 'unsubscribe', channel: `order_book/${id}` });
+      this.send({ type: 'unsubscribe', channel: `ticker/${id}` });
+    }
     const added = [...next].filter(id => !this.depthIds.has(id));
     this.depthIds = next;
-    if (this.state.connected) for (const id of added) this.subscribeBook(id);
+    // ticker 只在连上和新加市场时订阅一次；盘口重订不动它。
+    if (this.state.connected) for (const id of added) { this.subscribeBook(id); this.send({ type: 'subscribe', channel: `ticker/${id}` }); }
   }
   depth(marketId: number, reuseMs = 0): DepthSnapshot | null {
     const book = this.books.get(marketId);
@@ -326,7 +340,7 @@ export class LighterStream implements LiveStream {
     return book?.synced ? book.error : book?.error ?? '等待盘口快照';
   }
   private subscribeBook(id: number, error: string | null = null, retries = 0): void {
-    this.books.set(id, { bids: new Map(), asks: new Map(), synced: false, nonce: null, askedAt: this.now(), error, retries, due: null, bidFloor: null, askCeil: null, cachedDepth: null, bestBid: null, bestAsk: null, lastAt: this.now() });
+    this.books.set(id, { bids: new Map(), asks: new Map(), synced: false, nonce: null, askedAt: this.now(), error, retries, due: null, bidFloor: null, askCeil: null, cachedDepth: null, bestBid: null, bestAsk: null, lastAt: this.now(), updatedAt: null });
     this.releaseBookTop(id);
     this.send({ type: 'subscribe', channel: `order_book/${id}` });
   }
@@ -340,7 +354,7 @@ export class LighterStream implements LiveStream {
     const wait = Math.min(BOOK_RESYNC_MIN_MS * 2 ** book.retries, BOOK_RESYNC_MAX_MS);
     if (this.now() - book.askedAt < wait) {
       book.synced = false; book.bids.clear(); book.asks.clear(); book.nonce = null; book.error = reason; book.bidFloor = book.askCeil = null; book.cachedDepth = null;
-      book.bestBid = book.bestAsk = null;
+      book.bestBid = book.bestAsk = null; book.updatedAt = null;
       book.due ??= book.askedAt + wait;
       this.releaseBookTop(id);
       return;
@@ -406,6 +420,11 @@ export class LighterStream implements LiveStream {
       if (Number.isSafeInteger(id)) this.mergeBook(id, object(message.order_book), type === 'subscribed/order_book', now);
       return;
     }
+    if ((type === 'subscribed/ticker' || type === 'update/ticker') && channel.startsWith('ticker:')) {
+      const id = Number(channel.slice('ticker:'.length));
+      if (Number.isSafeInteger(id)) this.mergeTicker(id, object(message.ticker), message.last_updated_at, now);
+      return;
+    }
     if ((type === 'subscribed/market_stats' || type === 'update/market_stats') && channel === 'market_stats:all') {
       if (type === 'subscribed/market_stats') {
         // 快照之后的状态才可用；首个快照开新区间，定期重订阅的快照延续当前区间。
@@ -432,7 +451,7 @@ export class LighterStream implements LiveStream {
     const nonce = Number.isSafeInteger(value.nonce) ? value.nonce as number : null;
     if (snapshot) {
       book.bids.clear(); book.asks.clear(); book.synced = true; book.error = null; book.due = null; book.bidFloor = book.askCeil = null;
-      book.bestBid = book.bestAsk = null; book.cachedDepth = null;
+      book.bestBid = book.bestAsk = null; book.cachedDepth = null; book.updatedAt = null;
     } else {
       if (now - book.lastAt > DEPTH_MAX_GAP_MS) { this.resyncBook(id, DEPTH_EXPIRED); return; }
       // begin_nonce 应等于上一条的 nonce；对不上说明漏了增量。
@@ -471,6 +490,7 @@ export class LighterStream implements LiveStream {
     book.bestBid = bids.rescan ? extreme(book.bids, higher) : bids.best;
     book.bestAsk = asks.rescan ? extreme(book.asks, lower) : asks.best;
     book.nonce = nonce;
+    book.updatedAt = Number.isSafeInteger(value.last_updated_at) ? value.last_updated_at as number : null;
     if (book.bids.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) book.bidFloor = trimBook(book.bids, true);
     if (book.asks.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) book.askCeil = trimBook(book.asks, false);
     // 裁过的一侧被吃掉一半以上：价格走得远，边界外的档已经不知道，重新订阅拿完整快照。
@@ -486,21 +506,40 @@ export class LighterStream implements LiveStream {
     this.syncBookTop(id, book, now);
   }
 
-  /** 把已同步盘口的最优买卖价记成这个市场的一档；倒挂、一侧为空或还没有进行中的区间时不用盘口的（退回 market_stats 的）。 */
-  private syncBookTop(id: number, book: LighterBook, now: number): void {
+  /** ticker 的一条：无效（缺价、倒挂、缺撮合时间）就丢掉已有的、回到只用盘口；撮合时间倒退的旧消息不收。 */
+  private mergeTicker(id: number, value: Record<string, unknown> | null, updated: unknown, now: number): void {
+    if (!this.depthIds.has(id) || !value) return;
+    const bid = decimal(object(value.b)?.price), ask = decimal(object(value.a)?.price);
+    const updatedAt = Number.isSafeInteger(value.last_updated_at) ? value.last_updated_at as number : Number.isSafeInteger(updated) ? updated as number : null;
+    const seen = this.tickers.get(id);
+    if (bid === null || ask === null || !(bid > 0 && bid < ask) || updatedAt === null) this.tickers.delete(id);
+    else if (seen && updatedAt < seen.updatedAt) return;
+    else this.tickers.set(id, { bid, ask, updatedAt, at: now });
+    const book = this.books.get(id);
+    if (book) this.syncBookTop(id, book, now, true);
+  }
+
+  /**
+   * 把已同步盘口的最优买卖价记成这个市场的一档；倒挂、一侧为空或还没有进行中的区间时不用盘口的（退回 market_stats 的）。
+   * ticker 的撮合时间比盘口最近一条的晚时，盘口这一批还没到，买卖价先取 ticker 的；盘口追上后取盘口的。
+   */
+  private syncBookTop(id: number, book: LighterBook, now: number, fromTicker = false): void {
     if (this.topSegments.at(-1)?.end !== null) return;
-    const bid = book.bestBid, ask = book.bestAsk;
-    if (!book.synced || bid === null || ask === null || bid >= ask || now - book.lastAt > TOP_MAX_AGE_MS) { this.releaseBookTop(id); return; }
-    this.statsChecked.delete(id);
+    if (!book.synced || book.bestBid === null || book.bestAsk === null || book.bestBid >= book.bestAsk || now - book.lastAt > TOP_MAX_AGE_MS) { this.releaseBookTop(id); return; }
+    const ticker = this.tickers.get(id);
+    const ahead = ticker && book.updatedAt !== null && ticker.updatedAt > book.updatedAt && now - ticker.at <= TOP_MAX_AGE_MS ? ticker : null;
+    const bid = ahead ? ahead.bid : book.bestBid, ask = ahead ? ahead.ask : book.bestAsk, confirmedAt = ahead ? ahead.at : book.lastAt;
+    // 只有盘口自己的消息才算「盘口动了」：ticker 触发的不清核对记录。
+    if (!fromTicker) this.statsChecked.delete(id);
     const fromBook = this.bookTops.has(id);
     this.bookTops.add(id);
     const previous = this.current.get(id);
     if (fromBook && previous?.bid === bid && previous.ask === ask) {
       const event = this.top.get(id)?.at(-1);
-      if (event?.quote && book.lastAt > (event.confirmations?.at(-1) ?? event.quote.at)) (event.confirmations ??= []).push(book.lastAt);
+      if (event?.quote && confirmedAt > (event.confirmations?.at(-1) ?? event.quote.at)) (event.confirmations ??= []).push(confirmedAt);
       return;
     }
-    this.recordTop(id, { bid, ask, mark: previous?.mark ?? null, index: previous?.index ?? null, funding: previous?.funding ?? null }, now, book.lastAt);
+    this.recordTop(id, { bid, ask, mark: previous?.mark ?? null, index: previous?.index ?? null, funding: previous?.funding ?? null }, now, confirmedAt);
   }
   /** 这个市场的一档不再取自盘口：买卖价退回 market_stats 最近报的；market_stats 没报过这个市场时就没有一档可用。 */
   private releaseBookTop(id: number): void {
@@ -573,6 +612,7 @@ export class LighterStream implements LiveStream {
       this.bookTops.clear();
       this.statsTop.clear();
       this.statsChecked.clear();
+      this.tickers.clear();
     }
     this.state.connected = false;
     this.lastRefresh = null;

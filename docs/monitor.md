@@ -27,6 +27,7 @@
 - 「异动行情」页签（EQN 价格异动、OI 价格异动、大幅波动、美股重大行情）随 v0.72.0，不属于 Monitor 采集器，不受监控开关控制，见 [news.md](news.md)。
 - M-2f（金油比：Binance XAU ÷ WTI / 布伦特标记价，报价、15 分钟 K 线、页面与阈值告警，从工作台导入时自动补上）随 v0.74.0；替身行情验证，未接真实 Binance（见「M-2f」节）。
 - M-2g（金油比补齐，对照原油、海力士详情，分 G-a–G-e 五小批）：G-a（配置了原油监控即带上金油比）随 v0.78.0，其余未开始（见「M-2g」节）。
+- M-2h（海力士溢价的报价与小时线改读 Binance `SKHYUSDT` / `SKHYNIXUSDT`，已存的 Hyperliquid 小时线自动重新回补）随 v0.123.0；替身行情验证，真实 Binance 只核对过公开 K 线接口（见「M-2h」节）。
 - M-5f、M13 接入机会筛选、提醒、报价健康与 CrossEx 对冲预填，见文末《合约价差工作台功能补齐》。
 - M-1 没做：股数从交易中心同步、概览卡片与告警（均线 / 布林带 / Z-score 随 M-2e 补上，成交标记随 A-5 / M14 补上）。
 
@@ -164,7 +165,8 @@
 | 小批 | 内容 | 状态 |
 | --- | --- | --- |
 | M-2a | 原油价差：Binance BZUSDT / CLUSDT 标记价报价与 15 分钟 K 线、详情页（价差 / 价格对比） | 已发布（v0.20.0） |
-| M-2b | 海力士溢价：Hyperliquid xyz:SKHY（ADR）/ xyz:SKHX（普通股）报价与 1 小时 K 线、详情页（溢价率 / 美元价差 / 价格对比） | 已发布（v0.21.0） |
+| M-2b | 海力士溢价：Hyperliquid xyz:SKHY（ADR）/ xyz:SKHX（普通股）报价与 1 小时 K 线、详情页（溢价率 / 美元价差 / 价格对比） | 已发布（v0.21.0）；数据来源自 M-2h 起改为 Binance |
+| M-2h | 海力士溢价的报价与 1 小时 K 线改读 Binance `SKHYUSDT` / `SKHYNIXUSDT`（平台实际交易的合约） | 已发布（v0.123.0） |
 | M-2c | 多交易所对比：原油（Hyperliquid、Bybit、Binance、Lighter、OKX、Bitget；Variational 显示“未接入”）与海力士（Hyperliquid、Bybit、Binance、OKX、Bitget、Gate）的同所两腿价差与资金费年化 | 已发布（v0.23.0） |
 | M-2d | 资金费：原油 Binance 已结算资金费（4 小时）与海力士 Hyperliquid 小时资金费历史、多空资金费图 | 已发布（v0.24.0）；对比表各交易所结算历史另成 M-2d-3，已发布（v0.27.0） |
 | M-2e | 技术指标：7 日均线、20 日布林带、Z-score（Anthropic、原油、海力士三个市场一起补） | 已发布（v0.25.0） |
@@ -225,6 +227,8 @@
 **回滚**：`sudo bash install.sh --version v0.19.0`，回退前从 `config.json` 删掉 `monitor.oil`（只配了原油时删掉整个 `monitor`）；`monitor.sqlite` 里的 `oil_candles` 表旧版本不读。
 
 ### M-2b：海力士溢价
+
+> 本节的数据来源（Hyperliquid `allMids` 与 1 小时 K 线、5000 根上限、不经过 Binance 冷却）自 v0.123.0 起由「M-2h」节取代；页面、接口、存储与缺口补读规则不变。
 
 对照：`modules/monitor` 的 `lib/market.ts`、`lib/quote-service.ts`、`lib/market-service.ts`（`8470785`）、`lib/market-validation.ts`（`c534894`）、`app/dashboard.tsx`（`9c652bc`）、`app/spread-chart.tsx`（`4be9aa4`）。
 
@@ -477,6 +481,62 @@ CEX 对比读取最多 32 页。共享的原油 Binance、海力士 Hyperliquid 
 - **影响面**：只改配置解析与导入计划；采集、接口、告警、开关沿用 M-2f。升级后首次启动从三个合约的共同上架时间回补金油比 K 线（每段 14 天，三腿各一页），之后每 30 秒读报价、每 60 秒读 K 线，与原油共用 Binance 冷却。只配了海力士、Anthropic 或合约价差的服务不变。
 - **回滚**：`sudo bash install.sh --version v0.77.0`，不用改配置：旧版本不再隐含金油比，没写 `monitor.goldoil` 的服务回到没有金油比标签；已存的 `goldoil_candles` 与 `goldoil.*` 状态留着，再升级回来时接着用。回到 v0.74.0 之前的规则不变（见 M-2f 回滚）。
 - **测试**：`test/monitor-goldoil.test.ts` 配置用例补「`oil` 隐含 `goldoil`、只配海力士不带」；`test/import-modules.test.ts` 只配原油时不写 `goldoil`、面板列出金油比。
+
+### M-2h：海力士溢价改读 Binance（v0.123.0）
+
+2026-11-29 用户要求：把海力士走势图的图线改成用 Binance 的价格，范围确认为“图线和实时报价都改”。
+
+**原因**：平台的海力士双腿任务在 Binance 成交（`SKHYUSDT` 对 `SKHYNIXUSDT`），监控页的图线与读数却取自 Hyperliquid（`xyz:SKHY` / `xyz:SKHX`）。两所之间有持续的基差：2026-11-28 08:00 UTC 图上是 40.57%，同一时段 Binance 小时收盘折算约 42.4%，07:05 的出场成交加权溢价 42.596%，差的 2 个百分点几乎都在 ADR 一腿。图线、阈值告警与实际成交对不上。
+
+**定级**：R2。只改公开行情的读取来源、监控库里一张历史表的内容与页面文案；不涉及下单、凭据、部署激活与库结构（`hynix_candles` 表结构不变）。
+
+**范围**
+
+| 项 | M-2h 之前 | M-2h |
+| --- | --- | --- |
+| 当前报价、四格读数、阈值告警（M-3a）、MCP `/api/monitor/hynix/quote` | Hyperliquid xyz dex `allMids` 中间价 | Binance `SKHYUSDT` / `SKHYNIXUSDT` 标记价（`/fapi/v1/premiumIndex`，行情服务里优先取共享采集的标记价） |
+| 走势图小时线、近期观察、区间均值、技术指标 | Hyperliquid 1 小时 K 线收盘价，最多最近 5000 根 | Binance `/fapi/v1/klines` 1 小时成交价 K 线收盘价，从上市首个整点起全部可读 |
+| 多交易所对比表的 Hyperliquid 行（M-2c） | 取采集器的主报价 | 采集器另读一份 Hyperliquid `allMids`，只放内存，只给这一行用 |
+| 已结算资金费（M-2d） | Hyperliquid 小时资金费 | 不变 |
+
+- 换算不变：正股 ÷ 10、价差、溢价率读取时按两腿价格算。
+- K 线用成交价 K 线，不用标记价 K 线：图线要对得上成交；当前报价用标记价，同原油与金油比。
+- `FIRST_FULL_HOUR`（2026-07-10 14:00 UTC）不变。Binance `SKHYUSDT` 的第一根小时线是 15:00，14:00 这一小时成为固定缺口，由每小时一次的缺口补读轮转处理，不影响其余小时。
+
+**代码**
+
+- `src/vendor/hynix-market.mjs`：`SOURCE` 改为 `Binance`；新增 `parseHynixBinanceQuote`（合约名、两腿源时间距本机时刻 −120 秒 / +60 秒以内、两腿相差不超过 15 秒、标记价为正；`fetchedAt` 取较早一腿的源时间）、`hynixKlinePage`（一页 K 线：范围内递增的整点、每根恰好一小时、收盘价为正）、`pairHynixKlines`（两腿同一小时都有才收）。Hyperliquid 的报价解析保留并标 `source: 'Hyperliquid'`，另有 `validateHyperliquidHynixQuote`；Hyperliquid K 线请求保留给仍按旧操作读取的旧版执行端。
+- `src/monitor/market-readers.ts`：`hynixBinanceQuote`、`hynixBinanceCandles`（每页 1500 根、每腿最多 8 页，范围不超过 401 天），都经过与原油共用的 Binance 冷却（429 冷却 60 秒、418 冷却 120 秒）。
+- `src/market/monitor-data.ts`、`src/service/remote-monitor.ts`：新操作 `monitor.hynix.binance.quote`、`monitor.hynix.binance.candles`；旧操作 `monitor.hynix.quote`（对比行仍用）与 `monitor.hynix.candles` 保留。
+- `src/monitor/hynix.ts`：主报价与小时线改读 Binance；每轮报价同时读 Hyperliquid 对比报价，两者各自失败、各自记日志；K 线轮次记录改存 `hynix.candles.binance`。
+- `src/monitor/alerts.ts`、`src/service/monitor-config.ts`、`src/service/import-modules.ts`、`web/src/MonitorHynix.tsx`、`web/src/monitor-hynix.ts`：文案改为 Binance。
+
+**采集规则（取代 M-2b 的表）**
+
+| 项 | 间隔 | 单次请求超时 | 失败行为 |
+| --- | --- | --- | --- |
+| 报价 | 10 秒一轮：两腿标记价（共享采集有 6 秒内的标记价时不发请求，否则两个 `premiumIndex`），同时一个 Hyperliquid `allMids` 给对比行 | Binance 10 秒，Hyperliquid 5 秒 | 失败本轮作废，保留上次报价并记原因；Binance 冷却期间不发请求 |
+| K 线 | 每分钟检查，整点收盘后两腿并发续读，带上一根核对。首次从上市首个整点（保留期 400 天以内）回补，约 3 页每腿 | 15 秒 | 任一腿读取失败，保留已存的 K 线与进度 |
+
+- 报价时刻改为 Binance 标记价自带的源时间（原先是收到 `allMids` 的本机时刻），新鲜度与告警的 30 秒限制都按它算。
+- 错误文案：429 / 418 记为“接口限流（HTTP nnn）”，451 记为“服务器所在地区被拒绝访问（HTTP 451）”。
+- 保留 400 天不变，不再受 Hyperliquid 5000 根限制。
+
+**已存历史的切换**
+
+- 升级后第一次启动：库里有小时线、有旧轮次记录 `hynix.candles`、没有 `hynix.candles.binance` 时，记一行日志“海力士 K 线来源改为 Binance：已存的 N 小时 Hyperliquid 历史将由 Binance 小时线重新回补”，页面在回补完成前显示“尚未取得”。第一轮成功的 Binance 读取在同一个事务里整表重写 `hynix_candles` 并写下新轮次记录；读取失败时旧行原样留着，下一轮再试。
+- 旧轮次记录 `hynix.candles` 不删不改。库里存着的上一次 Hyperliquid 报价（`hynix.quote`）读不回，启动时记一行“海力士上次报价无法读回，等待新报价”，约 10 秒后被新报价覆盖。
+
+**版本不一致时**
+
+- 执行端先升级、行情服务还是旧版：新操作回“未知公开行情操作”，海力士报价与 K 线显示读取失败并保留已有数据，行情服务升级后自动恢复。不回退到旧操作：旧操作给的是 Hyperliquid 价格，会把两个来源混进同一张表。
+- 行情服务先升级、执行端还是旧版：旧操作照常应答，页面仍是 Hyperliquid 口径，直到执行端升级。
+
+**回滚**：`sudo bash install.sh --version v0.122.0`，不用改配置。旧版本按 `hynix.candles` 里的进度接着读：已被 Binance 重写的小时会留在表里，旧版本只重读最近 48 小时和缺口，所以回滚后的图线是 Binance 历史接 Hyperliquid 新小时的混合。要回到纯 Hyperliquid 历史，回滚后停服务删掉 `monitor_state` 里的 `hynix.candles` 一行并清空 `hynix_candles`，旧版本会从头回补（最近 5000 小时）。再升级回来时，因 `hynix.candles.binance` 已存在，按其中的进度续读，旧版本期间写入的 Hyperliquid 小时不会自动重写；这种情况同样清掉 `hynix.candles.binance` 与 `hynix_candles` 让它重新回补。
+
+**测试**：`test/monitor-hynix.test.ts` 改为 Binance 口径并新增三个用例（Binance 主报价的解析与拒收、Binance 小时线分页校验与配对、来源切换时整表重写且旧轮次记录保留）；采集用例核对小时线是 Binance 收盘价、Hyperliquid 只读对比报价不读 K 线；失败用例补 Binance 冷却一分钟内不再请求、对比报价不受冷却影响。`test/monitor-alerts.test.ts` 告警文案；`test/monitor-fake.ts` 的 Binance 替身补 `SKHYUSDT` / `SKHYNIXUSDT` 1 小时 K 线，可按腿或整体失败、可指定缺失小时。
+
+**验证**：替身行情下的类型检查、页面构建与浏览器核对；真实 Binance 只核对过公开接口 `/fapi/v1/klines` 两个合约的 1 小时线可读、`SKHYUSDT` 首根在 2026-07-10 15:00 UTC。真实服务升级后的整表回补尚未在线上核对。
 
 ## M14：成交标记与关联交易（随资产账本 A-5）
 

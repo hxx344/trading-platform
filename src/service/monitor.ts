@@ -77,16 +77,16 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
     const control = createMonitorControl({ store, markets: monitorMarkets(config), ...(log ? { log } : {}) });
     const archive = createFundingArchive(store, now);
     const base = { store, archive, ...(remote ? { readers: remote.rounds } : {}), ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}) };
-    // One Binance cooldown for everything that reads Binance from the same address; the Hynix collector reads Hyperliquid only.
+    // One Binance cooldown for everything that reads Binance from the same address (the Hynix quote and candles since M-2h too).
     const gate = createBinanceGate(), options = { ...base, gate };
-    const oil = config.oil ? createOilMonitor(options) : null, hynix = config.hynix ? createHynixMonitor(base) : null;
+    const oil = config.oil ? createOilMonitor(options) : null, hynix = config.hynix ? createHynixMonitor(options) : null;
     const goldoil = config.goldoil ? createGoldOilMonitor(options) : null;
     const varFetch = oil ? variationalFetch ?? createVariationalFetch() : undefined;
     const variational = oil && varFetch ? createVariationalSession({ dir, fetcher: varFetch, ...(now ? { now } : {}), ...(log ? { log } : {}) }) : null;
     const exchanges = oil || hynix ? createExchangeReader({
       ...(remote && marketClient ? { remote: remote.comparison, epoch: () => marketClient.epoch() } : {}),
       gate, archive, quoteStore: store, controlRevision: market => control.enabled(market) ? control.view(market).revision : null,
-      oilQuote: () => oil?.quote() ?? null, hynixQuote: () => hynix?.quote() ?? null,
+      oilQuote: () => oil?.quote() ?? null, hynixQuote: () => hynix?.hyperliquidQuote() ?? null,
       ...(variational && varFetch ? { variationalSession: variational, variationalFetch: varFetch } : {}),
       ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}), ...(WebSocketImpl ? { WebSocketImpl } : {}),
     }) : null;

@@ -1,6 +1,6 @@
 // Types for exchange-comparison.mjs, gathered from its signatures.
 import type { OilMarket } from './oil-market.mjs';
-import type { HynixQuote } from './hynix-market.mjs';
+import type { HyperliquidHynixQuote } from './hynix-market.mjs';
 
 export type SpreadMarket = 'oil' | 'hynix';
 export type Exchange = 'hyperliquid' | 'bybit' | 'binance' | 'lighter' | 'variational' | 'okx' | 'bitget' | 'gate';
@@ -42,7 +42,7 @@ export function parseGateQuote(monitorId: SpreadMarket, details: unknown, receiv
 export interface HyperliquidContext { coin: string; markPx: number; oraclePx: number; funding: number }
 export function parseHyperliquidContexts(response: unknown, coins: readonly string[]): HyperliquidContext[];
 export function hyperliquidOilQuote(response: unknown, receivedAt: number): ExchangeQuote;
-export function hyperliquidHynixQuote(quote: HynixQuote, contexts: { contexts: HyperliquidContext[]; receivedAt: number } | null, stale?: boolean): ExchangeQuote;
+export function hyperliquidHynixQuote(quote: HyperliquidHynixQuote, contexts: { contexts: HyperliquidContext[]; receivedAt: number } | null, stale?: boolean): ExchangeQuote;
 
 export const LIGHTER_ORIGIN: string;
 export const LIGHTER_SOCKET: string;

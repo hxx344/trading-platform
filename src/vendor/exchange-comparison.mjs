@@ -5,7 +5,7 @@
 // - Hyperliquid 两个市场都走同一个校验（工作台原油走单独的 validateComparisonQuote、海力士只作主报价不校验）：Hyperliquid
 //   每小时整点结算，下次结算时间按下一个整点推算并标 nextFundingEstimated，于是资金费字段完整，通用校验可用；
 // - 原油 Hyperliquid 的 fetchedAt 是服务收到应答的时间（接口不带行情时间），标 timestampBasis: 'received'；
-// - 海力士 Hyperliquid 价格仍是采集器的 allMids 中间价，资金费另取 metaAndAssetCtxs 的预言机价与小时费率；
+// - 海力士 Hyperliquid 价格是采集器在 Binance 主报价之外另读的 allMids 中间价（M-2h 起主报价改为 Binance），资金费另取 metaAndAssetCtxs 的预言机价与小时费率；
 // - 各交易所改为按合约请求（工作台读整个市场的合约目录与报价列表，单次几百 KB 到几 MB），所以 Bybit 两腿各一个
 //   tickers 应答：各自校验时间、取较早者，两腿相差超过 15 秒作废（与其它交易所同一口径）；
 // - Binance 海力士不读 exchangeInfo（整个合约目录约数 MB）：按合约读 premiumIndex，不再核对合约状态与类型，合约下架时
@@ -301,7 +301,7 @@ export function hyperliquidOilQuote(response, receivedAt) {
   return validateExchangeQuote({ exchange: 'hyperliquid', monitorId: 'oil', currency: 'USD', priceBasis: 'mark', fundingPriceBasis: 'oracle', fetchedAt, timestampBasis: 'received', fundingFetchedAt: fetchedAt, status: 'live', left: hyperliquidLeg('xyz:BRENTOIL', brent.markPx, brent, receivedAt), right: hyperliquidLeg('xyz:CL', wti.markPx, wti, receivedAt), fundingError: '' }, 'hyperliquid', 'oil');
 }
 /**
- * Hynix on Hyperliquid xyz: the collector's allMids quote (hynix-market.mjs) with the funding of a metaAndAssetCtxs reply;
+ * Hynix on Hyperliquid xyz: the collector's Hyperliquid allMids quote (hynix-market.mjs parseHynixMids) with the funding of a metaAndAssetCtxs reply;
  * `contexts` null (not read, failed, or the quote is a snapshot) leaves the funding empty.
  */
 export function hyperliquidHynixQuote(quote, contexts, stale = false) {

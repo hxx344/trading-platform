@@ -1,6 +1,6 @@
 // The Hynix page's data rules, copied from the project-aggregation workbench (modules/monitor): the history warnings from
 // lib/market-service.ts describeMarket (8470785), HYNIX_SPREAD_CHART from app/spread-chart.tsx (4be9aa4, without the
-// fills and the trade markers). The quote is the service's validated Hyperliquid mids plus whether
+// fills and the trade markers). The quote is the service's validated Binance marks (M-2h; Hyperliquid mids before) plus whether
 // the service still counts it as current; the candles are the stored hourly closes, converted here.
 import { HYNIX_CANDLE_MS, hynixChartRows, validateHynixQuote, validateHynixRows, type HynixQuote as Quote } from '../../src/vendor/hynix-market.mjs';
 import { rangeGaps, type Point, type SpreadChartConfig } from './monitor-history.ts';
@@ -59,12 +59,12 @@ export const coversHynixRange = (history: HynixHistory, range: number | null) =>
   history.windowDays === null || (range !== null && history.windowDays >= range + HYNIX_WARMUP_DAYS);
 
 const usd = (v: number) => `$${v.toFixed(2)}`;
-/** The ADR (`adr`) against the ordinary share ÷ 10 (`equivalent`) on completed Hyperliquid hours. */
+/** The ADR (`adr`) against the ordinary share ÷ 10 (`equivalent`) on completed Binance hours. */
 export const HYNIX_SPREAD_CHART: SpreadChartConfig = {
   intervalMs: HYNIX_CANDLE_MS, periods: { sma: 7 * 24, bands: HYNIX_BANDS_DAYS * 24 }, preferenceKey: 'monitor:chart:hynix:v1',
   kicker: 'PREMIUM MONITOR', bar: '小时', span: count => `${count.toLocaleString()} 小时`, bars: count => `${count.toLocaleString()} 个连续小时`, checkCadence: '每分钟检查更新',
   modes: ['premium', 'spread', 'price'], tabs: { premium: '溢价率', spread: '美元价差', price: '价格对比' }, units: { premium: '% · ADR 相对正股', spread: 'USD / 份 ADR', price: 'USD / 份 ADR' },
   premiumName: 'ADR 溢价率', spreadName: '每份价差', legs: ['ADR', '正股 ÷ 10'], zeroLabel: '0 = 平价', domainStep: 5, digits: 2, price: usd,
   tick: { premium: v => `${Number(v.toFixed(2))}%`, spread: v => `$${Number(v.toFixed(2))}`, price: v => `$${Number(v.toFixed(2))}` },
-  emptyText: { loading: '正在载入小时 K 线', hint: 'Hyperliquid xyz:SKHY / xyz:SKHX 同一小时已收盘 K 线' },
+  emptyText: { loading: '正在载入小时 K 线', hint: 'Binance SKHYUSDT / SKHYNIXUSDT 同一小时已收盘 K 线' },
 };

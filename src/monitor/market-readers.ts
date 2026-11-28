@@ -3,7 +3,8 @@
 import { createBinanceGate, createRhLighterState, fetchAnthropicCandleBatch, fetchAnthropicQuote,
   type AnthropicCandleStarts, type AnthropicFetcher, type BinanceGate } from '../vendor/anthropic-market.mjs';
 import { ASSETS, fetchOilCandleBatch, requestBinance, validateMarket, type OilMarket } from '../vendor/oil-market.mjs';
-import { fetchHynixCandles, fetchHynixQuote } from '../vendor/hynix-market.mjs';
+import { HYNIX_BINANCE, HYNIX_CANDLE_MS, fetchHynixCandles, fetchHynixQuote, hynixKlinePage, pairHynixKlines, parseHynixBinanceQuote,
+  type HynixCandleRow, type HynixQuote } from '../vendor/hynix-market.mjs';
 import { fetchOilFundingFacts, fetchHynixFundingFacts } from '../vendor/settled-funding.mjs';
 import type { FundingHistoryRange } from '../vendor/exchange-funding-history.mjs';
 import type { FundingSide } from './funding-archive.ts';
@@ -15,6 +16,8 @@ import { anySignal } from '../any-signal.mjs';
 
 /** The workbench's limits (lib/exchange-service.ts parseBinanceQuote): a mark's source time near this clock, both legs close together. */
 const SOURCE_PAST_MS = 120_000, SOURCE_FUTURE_MS = 60_000, LEG_SKEW_MS = 15_000;
+/** The widest Hynix candle range one read takes: the 400 days kept and a day of margin. */
+export const HYNIX_BINANCE_WINDOW_MS = 401 * 86_400_000;
 /** The Anthropic quote is dated by the time it was asked for, so a shared xyz reply may be this old at most. */
 const ANTHROPIC_CONTEXTS_MAX_AGE_MS = 2_000;
 /** M-2f: the gold/oil contracts are checked (and their common listing read) at most this often, as the workbench's metadata(). */
@@ -174,6 +177,37 @@ export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = 
     return pairGoldOilRows(xau, wti, brent);
   }
 
+  // M-2h: the Hynix main quote and hourly candles from Binance (SKHYUSDT against SKHYNIXUSDT ÷ 10), behind the oil cooldown.
+  async function hynixBinanceQuote(signal: AbortSignal): Promise<HynixQuote> {
+    const symbols = [HYNIX_BINANCE.adr, HYNIX_BINANCE.ordinary];
+    const rows = shared?.binanceMarks(symbols);
+    if (rows) { try { return parseHynixBinanceQuote(rows[0], rows[1], now()); } catch { /* read premiumIndex instead */ } }
+    const options = { fetcher: oilFetcher(signal), timeout: 10_000 };
+    const [adr, ordinary] = await Promise.all(symbols.map(symbol => requestBinance('/fapi/v1/premiumIndex', { symbol }, options)));
+    return parseHynixBinanceQuote(adr, ordinary, now());
+  }
+  /** The closed 1-hour bars both legs have in [start, end), paired by hour; an hour either leg lacks is left out. */
+  async function hynixBinanceCandles(start: number, end: number, signal: AbortSignal): Promise<HynixCandleRow[]> {
+    if (start % HYNIX_CANDLE_MS || end % HYNIX_CANDLE_MS || end <= start || end - start > HYNIX_BINANCE_WINDOW_MS || end > now()) throw new Error('海力士 K 线范围无效');
+    const options = { fetcher: oilFetcher(signal), timeout: 15_000 };
+    // 1,500 bars a page: the widest range (400 days and a day) is 7 pages a leg. A short page is the end of what the venue has.
+    const leg = async (symbol: string) => {
+      const bars: [number, number][] = [];
+      let cursor = start;
+      for (let page = 0; page < 8 && cursor < end; page++) {
+        const limit = Math.min(1500, (end - cursor) / HYNIX_CANDLE_MS);
+        const batch = hynixKlinePage(await requestBinance('/fapi/v1/klines', { symbol, interval: '1h', startTime: cursor, endTime: end - 1, limit }, options), cursor, end);
+        bars.push(...batch);
+        if (batch.length < limit) return bars;
+        cursor = batch.at(-1)![0] + HYNIX_CANDLE_MS;
+      }
+      if (cursor < end) throw new Error('Binance pagination limit exceeded');
+      return bars;
+    };
+    const [adr, ordinary] = await Promise.all([leg(HYNIX_BINANCE.adr), leg(HYNIX_BINANCE.ordinary)]);
+    return pairHynixKlines(adr, ordinary, end);
+  }
+
   return {
     anthropicQuote: (signal: AbortSignal) => fetchAnthropicQuote({ fetcher: fetcher(signal), now: now(), gate, rh, clock: now }),
     anthropicCandles: (starts: AnthropicCandleStarts, at: number, signal: AbortSignal, ends?: AnthropicCandleStarts) => fetchAnthropicCandleBatch(starts, { fetcher: fetcher(signal), now: at, ends, gate, rh, clock: now }),
@@ -183,7 +217,11 @@ export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = 
     goldOilQuote,
     goldOilListing: goldOilCatalog,
     goldOilCandles,
+    hynixBinanceQuote,
+    hynixBinanceCandles,
+    /** Hyperliquid xyz mids: the comparison's Hyperliquid row. */
     hynixQuote: (signal: AbortSignal) => fetchHynixQuote({ fetcher: fetcher(signal), now, timeout: 5_000 }),
+    /** Hyperliquid hourly candles: only executors older than M-2h still ask for them. */
     hynixCandles: (start: number, at: number, signal: AbortSignal, end?: number) => fetchHynixCandles(start, { fetcher: fetcher(signal), timeout: 10_000, now: at, end }),
     hynixFunding: (side: FundingSide, range: FundingHistoryRange, signal: AbortSignal) => fetchHynixFundingFacts(side, range, { fetcher: fetcher(signal), timeout: 10_000 }),
   };

@@ -1,5 +1,6 @@
 // A stand-in for the four public venues the Anthropic monitor reads (Binance, Hyperliquid xyz/io, Lighter RH) and the two
-// Binance oil contracts (BZUSDT, CLUSDT) and the Hyperliquid Hynix pair (xyz:SKHY, xyz:SKHX), shared by the monitor tests and
+// Binance oil contracts (BZUSDT, CLUSDT), the Binance Hynix pair's marks and 1-hour klines (SKHYUSDT, SKHYNIXUSDT; the main
+// quote and candles since M-2h) and the Hyperliquid Hynix pair (xyz:SKHY, xyz:SKHX), shared by the monitor tests and
 // scripts/dev-monitor.ts, plus the comparison venues of M-2c (Bybit, OKX, Bitget, Gate, Lighter REST and its market_stats
 // socket, Binance SKHY/SKHYNIX, Hyperliquid xyz oil and Hynix contexts), each a few cents off, and the settled funding of M-2d
 // (Binance BZ/CL every 4 h, Hyperliquid SKHY/SKHX hourly, each a few milliseconds after the grid point), and the settlement
@@ -344,9 +345,26 @@ export function fakeAnthropicVenues({ now = Date.now, listedAt = {} }: FakeVenue
       return ok({ listings: [{ ticker: 'BTC', mark_price: '100000', funding_interval_s: 28_800 }, row('BZ'), row('CL')] });
     }
     if (url.hostname === 'fapi.binance.com' && HYNIX_BINANCE.includes(url.searchParams.get('symbol') ?? '')) {
+      // M-2h: the Hynix collector's hourly klines and marks are Binance's. The marks are the comparison row's premiumIndex.
+      const hynixLeg: FakeHynixLeg = url.searchParams.get('symbol') === 'SKHYUSDT' ? 'skhy' : 'skhx';
+      if (url.pathname === '/fapi/v1/klines') {
+        state.requests.set(`candles:${hynixLeg}`, (state.requests.get(`candles:${hynixLeg}`) ?? 0) + 1);
+        if (state.hold) await held(state.hold, init.signal);
+        if (state.delayMs) await wait(state.delayMs, init.signal);
+        if (state.hynixStatus !== null) return fail(state.hynixStatus);
+        if (state.oilStatus !== null) return fail(state.oilStatus);
+        if (state.down.has(hynixLeg)) return fail(500);
+        const from = Number(url.searchParams.get('startTime')), to = Number(url.searchParams.get('endTime')), limit = Number(url.searchParams.get('limit'));
+        const out: number[] = [];
+        // Only closed hours, as Binance serves a bar once its close time has passed.
+        for (let t = Math.ceil(Math.max(from, listed(hynixLeg)) / HOUR) * HOUR; t <= to && t + HOUR <= now() && out.length < limit; t += HOUR) if (!state.hynixMissing.has(t)) out.push(t);
+        return ok(out.map(t => [t, '1', '1', '1', String(venuePrice('binance', hynixLeg === 'skhy' ? 'SKHY' : 'SKHYNIX', t)), '1', t + HOUR - 1]));
+      }
       state.requests.set('exchange:binance', (state.requests.get('exchange:binance') ?? 0) + 1);
       if (state.hold) await held(state.hold, init.signal);
       if (state.delayMs) await wait(state.delayMs, init.signal);
+      if (state.hynixStatus !== null) return fail(state.hynixStatus);
+      if (state.down.has(hynixLeg) && url.pathname === '/fapi/v1/premiumIndex') return fail(500);
       if (state.oilStatus !== null) return fail(state.oilStatus);
       return state.exchangeDown.has('binance') ? fail(500) : comparison('binance', url);
     }

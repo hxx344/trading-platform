@@ -14,7 +14,7 @@ import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { PerpetualOptions } from '../monitor/perpetual.ts';
 import { ANTHROPIC_LEG_KEYS, createBinanceGate, validateAnthropicQuote, type AnthropicCandleStarts, type AnthropicFetcher } from '../vendor/anthropic-market.mjs';
 import { supportsExchange, type Exchange } from '../vendor/exchange-comparison.mjs';
-import { validateHynixQuote } from '../vendor/hynix-market.mjs';
+import { validateHyperliquidHynixQuote } from '../vendor/hynix-market.mjs';
 import { createPerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
 import { createSpotTransferReader } from '../vendor/perpetual-spot-transfer.mjs';
 import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
@@ -97,7 +97,13 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         return validateAnthropicQuote({ ...quote, binance: null, errors: { ...quote.errors, binance: LEGACY_ANT_BINANCE_ERROR } });
       }
       case 'monitor.oil.quote': none(input); return readers.oilQuote(signal);
+      // The Hyperliquid mids: the comparison's Hyperliquid row, and the main quote of executors older than M-2h.
       case 'monitor.hynix.quote': none(input); return readers.hynixQuote(signal);
+      case 'monitor.hynix.binance.quote': none(input); return readers.hynixBinanceQuote(signal);
+      case 'monitor.hynix.binance.candles': {
+        const p = fields(input, ['start', 'end']);
+        return readers.hynixBinanceCandles(timestamp(p.start), timestamp(p.end), signal);
+      }
       case 'monitor.goldoil.quote': none(input); return readers.goldOilQuote(signal);
       case 'monitor.goldoil.listing': none(input); return readers.goldOilListing(signal);
       case 'monitor.goldoil.candles': {
@@ -143,7 +149,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
           return exchanges.rawFunding(p.market, exchange, p.side, { from, to }, signal);
         }
         const saved = p.hynix == null ? null : fields(p.hynix, ['source', 'fetchedAt', 'adr', 'ordinary', 'equivalent', 'spread', 'premium', 'status', 'staleAfterMs', 'lastAttemptAt', 'lastError']);
-        const quote = saved ? { ...validateHynixQuote(saved), status: saved.status === 'live' ? 'live' as const : 'snapshot' as const } : null;
+        const quote = saved ? { ...validateHyperliquidHynixQuote(saved), status: saved.status === 'live' ? 'live' as const : 'snapshot' as const } : null;
         return exchanges.quote(p.market, exchange, quote);
       }
       case 'monitor.perpetual.spotTransfer': {

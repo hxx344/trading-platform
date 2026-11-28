@@ -13,7 +13,7 @@ export interface MonitorConfig {
   oil?: Record<string, never>;
   /** M-2f: XAU ÷ WTI and XAU ÷ Brent on Binance marks (XAUUSDT, CLUSDT, BZUSDT); takes no settings. Implied by `oil` (M-2g). */
   goldoil?: Record<string, never>;
-  /** Hyperliquid xyz:SKHY against xyz:SKHX; takes no settings. */
+  /** Binance SKHYUSDT against SKHYNIXUSDT ÷ 10 (Hyperliquid xyz:SKHY / xyz:SKHX until M-2h); takes no settings. */
   hynix?: Record<string, never>;
   /** M-4: every perpetual's public book, mark and funding on the workbench's venues (monitor/perpetual.ts); takes no settings. */
   perpetual?: Record<string, never>;
@@ -64,7 +64,7 @@ export function monitorSummary(monitor: MonitorConfig | undefined): string {
   if (monitor.anthropic) parts.push(`Anthropic 价差（流通股 ${monitor.anthropic.shares.outstanding} 十亿、完全稀释 ${monitor.anthropic.shares.diluted} 十亿股）`);
   if (monitor.oil) parts.push('原油价差（Binance 布伦特 − WTI）');
   if (monitor.goldoil) parts.push('金油比（Binance XAU ÷ WTI / 布伦特）');
-  if (monitor.hynix) parts.push('海力士溢价（Hyperliquid SKHY / SKHX）');
+  if (monitor.hynix) parts.push('海力士溢价（Binance SKHY / SKHYNIX）');
   if (monitor.perpetual) parts.push('合约价差（各交易所永续合约公开盘口）');
   return `，行情监控 ${parts.join('、')}`;
 }

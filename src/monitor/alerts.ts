@@ -204,7 +204,7 @@ export function alertMessage(market: AlertMarket, due: readonly { rule: AlertRul
     const line = `黄金 ${fixed(quote.xau!, 2)} USDT/盎司 · WTI ${fixed(quote.wti!, 4)} · 布伦特 ${fixed(quote.brent!, 4)} USDT/桶 · XAU/CL ${fixed(quote.clRatio!, 4)} · XAU/BZ ${fixed(quote.bzRatio!, 4)} 桶/盎司（Binance XAUUSDT / CLUSDT / BZUSDT 永续标记价，金油比＝XAU ÷ 油，报价时刻 ${fetchedAt}）`;
     return `${fit('【金油比阈值告警】', due.map(({ rule, operator, value }) => `${rule.label}${crossing(rule, operator)}：${spec.metrics[rule.metric]!.label} ${fixed(value, 4)} ${sign(operator)} ${rule.threshold} 桶/盎司`), line.length + 1)}\n${line}`;
   }
-  const line = `ADR $${fixed(quote.adr!, 2)} · 正股 ÷ 10 $${fixed(quote.equivalent!, 2)} · 每份价差 $${fixed(quote.spread!, 2)}（Hyperliquid xyz:SKHY / xyz:SKHX，获取时刻 ${fetchedAt}）`;
+  const line = `ADR $${fixed(quote.adr!, 2)} · 正股 ÷ 10 $${fixed(quote.equivalent!, 2)} · 每份价差 $${fixed(quote.spread!, 2)}（Binance SKHYUSDT / SKHYNIXUSDT 标记价，报价时刻 ${fetchedAt}）`;
   return `${fit('【海力士价差告警】', due.map(({ rule, operator, value }) => `${rule.label}${crossing(rule, operator)}：ADR 溢价率 ${fixed(value, 2)}% ${sign(operator)} ${rule.threshold}%`), line.length + 1)}\n${line}`;
 }
 

@@ -7,11 +7,21 @@
 // - 续读起点多一个 full 开关：工作台每轮都从最早的缺口读起，这里只在 full 时这样做（采集器每小时一次），且只在
 //   接口仍保留的最近 5000 根里找缺口；配对时另要求整点已过（t + 1 小时 ≤ now），与读回校验同一口径；
 // - allMids 两腿价格须为字符串（接口原样返回字符串）；
-// - 资金费（metaAndAssetCtxs）不读，随 M-2d。
+// - 资金费（metaAndAssetCtxs）不读，随 M-2d；
+// - 主报价与小时 K 线自 M-2h 起取自 Binance（SKHYUSDT / SKHYNIXUSDT 的标记价与 1 小时 K 线收盘价，本服务新增，工作台没有）：
+//   parseHynixBinanceQuote、hynixKlinePage、pairHynixKlines。Hyperliquid 的 allMids 报价（parseHynixMids、
+//   validateHyperliquidHynixQuote）只留给多交易所对比的 Hyperliquid 行，K 线请求留给仍按旧操作读取的旧版执行端。
 const HYPERLIQUID_API_URL = 'https://api.hyperliquid.xyz/info';
 
-export const SOURCE = 'Hyperliquid';
+/** Where the main quote and the hourly candles come from. */
+export const SOURCE = 'Binance';
+export const HYPERLIQUID_SOURCE = 'Hyperliquid';
+/** The Hyperliquid xyz coins: the comparison's Hyperliquid row and the settled funding. */
 export const HYNIX_LEGS = Object.freeze({ adr: 'xyz:SKHY', ordinary: 'xyz:SKHX' });
+/** The Binance USDT-margined contracts the quote and the candles are read from. */
+export const HYNIX_BINANCE = Object.freeze({ adr: 'SKHYUSDT', ordinary: 'SKHYNIXUSDT' });
+/** A Binance mark's source time must be this close to the clock, and both legs' this close together (as the oil quote). */
+export const HYNIX_SOURCE_PAST_MS = 120_000, HYNIX_SOURCE_FUTURE_MS = 60_000, HYNIX_LEG_SKEW_MS = 15_000;
 export const LISTING_DATE = '2026-07-10';
 /** The first full hour after the ADR's first trade; earlier contract trading is left out. */
 export const FIRST_FULL_HOUR = Date.parse('2026-07-10T14:00:00Z');
@@ -55,18 +65,65 @@ export function parseHynixMids(mids, receivedAt) {
   if (!raw.every(v => typeof v === 'string')) throw new Error('Incomplete quote pair');
   const [ordinary, adr] = raw.map(Number);
   if (![ordinary, adr].every(v => Number.isFinite(v) && v > 0)) throw new Error('Incomplete quote pair');
-  return { source: SOURCE, fetchedAt: new Date(receivedAt).toISOString(), ...hynixPrices(adr, ordinary) };
+  return { source: HYPERLIQUID_SOURCE, fetchedAt: new Date(receivedAt).toISOString(), ...hynixPrices(adr, ordinary) };
 }
 
 export async function fetchHynixQuote({ fetcher = fetch, timeout = 5_000, now = Date.now } = {}) {
   return parseHynixMids(await requestInfo({ type: 'allMids', dex: 'xyz' }, { fetcher, timeout }), now());
 }
 
-/** A quote as stored or sent; the derived fields are recomputed from the two prices. */
-export function validateHynixQuote(input) {
+const quoteOf = (input, source) => {
   const quote = object(input);
-  if (quote.source !== SOURCE) throw new Error('Expected a Hyperliquid quote');
-  return { source: SOURCE, fetchedAt: stamp(quote.fetchedAt), ...hynixPrices(quote.adr, quote.ordinary) };
+  if (quote.source !== source) throw new Error(`Expected a ${source} quote`);
+  return { source, fetchedAt: stamp(quote.fetchedAt), ...hynixPrices(quote.adr, quote.ordinary) };
+};
+/** The main (Binance) quote as stored or sent; the derived fields are recomputed from the two prices. */
+export const validateHynixQuote = input => quoteOf(input, SOURCE);
+/** The Hyperliquid mids quote the comparison's Hyperliquid row is built from, checked the same way. */
+export const validateHyperliquidHynixQuote = input => quoteOf(input, HYPERLIQUID_SOURCE);
+
+const binanceNumber = value => ['string', 'number'].includes(typeof value) && String(value).trim() !== '' ? Number(value) : NaN;
+
+/**
+ * Two Binance premiumIndex replies (or the collector's rows of the same shape) as the main quote: the mark prices, dated by
+ * the older leg's source time. A mark far from `now`, or legs too far apart, is refused.
+ */
+export function parseHynixBinanceQuote(adrTicker, ordinaryTicker, now) {
+  const leg = (input, symbol) => {
+    const ticker = object(input), time = binanceNumber(ticker.time), price = binanceNumber(ticker.markPrice);
+    if (ticker.symbol !== symbol) throw new Error('Unexpected Binance symbol');
+    if (!Number.isSafeInteger(time) || time < now - HYNIX_SOURCE_PAST_MS || time > now + HYNIX_SOURCE_FUTURE_MS) throw new Error('Delayed or invalid Binance quote');
+    if (!Number.isFinite(price) || price <= 0) throw new Error('Invalid Binance number');
+    return { time, price };
+  };
+  const adr = leg(adrTicker, HYNIX_BINANCE.adr), ordinary = leg(ordinaryTicker, HYNIX_BINANCE.ordinary);
+  if (Math.abs(adr.time - ordinary.time) > HYNIX_LEG_SKEW_MS) throw new Error('Binance Hynix legs are not synchronized');
+  return { source: SOURCE, fetchedAt: new Date(Math.min(adr.time, ordinary.time)).toISOString(), ...hynixPrices(adr.price, ordinary.price) };
+}
+
+/** One page of Binance 1-hour klines in [cursor, end) as [open time, close price]: whole hours, rising, each bar an hour long. */
+export function hynixKlinePage(batch, cursor, end) {
+  if (!Array.isArray(batch)) throw new Error('Invalid Binance candle page');
+  const rows = [];
+  let last = cursor - 1;
+  for (const item of batch) {
+    if (!Array.isArray(item) || item.length < 7) throw new Error('Invalid Binance candle');
+    const time = item[0], price = binanceNumber(item[4]);
+    if (!Number.isSafeInteger(time) || time % HYNIX_CANDLE_MS || time < cursor || time <= last || time >= end) throw new Error('Invalid Binance candle pagination');
+    if (item[6] !== time + HYNIX_CANDLE_MS - 1 || !Number.isFinite(price) || price <= 0) throw new Error('Invalid Binance candle');
+    rows.push([time, price]);
+    last = time;
+  }
+  return rows;
+}
+
+/** The hours both legs closed, from the first full hour on and ended by `end`; a missing leg is never forward-filled. */
+export function pairHynixKlines(adr, ordinary, end) {
+  const byTime = new Map(ordinary);
+  return adr.flatMap(([time, price]) => {
+    const base = byTime.get(time);
+    return base === undefined || time < FIRST_FULL_HOUR || time + HYNIX_CANDLE_MS > end ? [] : [{ time, adr: price, ordinary: base }];
+  }).sort((a, b) => a.time - b.time);
 }
 
 function validCandles(result, coin) {

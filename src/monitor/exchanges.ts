@@ -2,8 +2,8 @@
 // shows the comparison asks for one exchange at a time (every 15 s). Raw venue reads share five seconds and one request in
 // flight. The executor also restores verified public display rows from monitor.sqlite (exchange-quote-cache.ts).
 // Each venue request has a 10 s deadline. Contract catalogs are kept 60 s and, while a refresh fails, used up to 10 minutes.
-// Oil on Binance comes from the oil collector's quote and Hynix on Hyperliquid from the Hynix collector's mids, so they cost
-// no extra Binance or allMids reads.
+// Oil on Binance comes from the oil collector's quote and Hynix on Hyperliquid from the mids the Hynix collector reads beside
+// its Binance quote (hynix.ts hyperliquidQuote), so they cost no extra Binance or allMids reads.
 // M-2d-3: one exchange's settled funding history (60 days, both legs), read only while a page has its panel open. A snapshot
 // is shared for 5 minutes. The executor stores each leg's original settlements and completed windows. Both the comparison
 // and the scheduled collector page only what is missing, and keep independently verified legs when their peer fails.
@@ -22,8 +22,8 @@ import { HISTORY_REFRESH_MS, HISTORY_STALE_MS, HISTORY_WINDOW_MS, createFundingL
 import { FUNDING_PUBLICATION_GRACE_MS, fundingGap, settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
 import { createFundingArchive, FundingArchiveWriteError, type FundingArchive, type FundingSide, type ReadFundingLeg } from './funding-archive.ts';
 import { createMarketReaders } from './market-readers.ts';
-import type { HynixQuote } from '../vendor/hynix-market.mjs';
-import type { HynixQuoteView } from './hynix.ts';
+import type { HyperliquidHynixQuote } from '../vendor/hynix-market.mjs';
+import type { HyperliquidHynixQuoteView } from './hynix.ts';
 import type { OilQuoteView } from './oil.ts';
 import { boundedReply, BinanceCooldown } from './market-contract.ts';
 import type { SharedMarketReads } from './shared-reads.ts';
@@ -36,7 +36,7 @@ import { createStoredExchangeQuotes } from './exchange-quote-cache.ts';
 import type { MonitorStore } from './store.ts';
 import { anySignal } from '../any-signal.mjs';
 
-type ComparisonHynix = HynixQuote & { status: HynixQuoteView['status'] };
+type ComparisonHynix = HyperliquidHynixQuote & { status: HyperliquidHynixQuoteView['status'] };
 export type ExchangeFetcher = (url: string, init: RequestInit) => Promise<Response>;
 export const EXCHANGE_RESULT_TTL_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 10_000, CATALOG_TTL_MS = 60_000, CATALOG_RETAIN_MS = 600_000, FUNDING_TTL_MS = 15_000;
@@ -82,7 +82,7 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
   shared?: SharedMarketReads;
   /** The collectors' current quotes (null when that market is not configured or has none yet). */
   oilQuote: () => OilQuoteView | null;
-  hynixQuote: () => HynixQuoteView | null;
+  hynixQuote: () => HyperliquidHynixQuoteView | null;
   /** M-3d: the saved token (absent: public marks only) and the transport to omni.variational.io (absent: no predicted funding). */
   variationalSession?: VariationalSession; variationalFetch?: VariationalFetcher;
   fetchImpl?: ExchangeFetcher; now?: () => number; WebSocketImpl?: typeof WebSocket; log?: (line: string) => void;

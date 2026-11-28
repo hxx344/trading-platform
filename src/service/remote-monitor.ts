@@ -5,7 +5,7 @@ import { parseChainArb, type DepositVenue } from '../chain-arb/model.ts';
 import type { VenueBook } from '../chain-arb/venue.ts';
 import type { ScanCandidate } from '../chain-arb/catalog.ts';
 import type { MarketReaders } from '../monitor/market-readers.ts';
-import type { HynixQuoteView } from '../monitor/hynix.ts';
+import type { HyperliquidHynixQuoteView } from '../monitor/hynix.ts';
 import type { FeedEvent, SubscribeFeed } from '../monitor/perpetual-feed.ts';
 import { unwrapMarketRead, type MarketRead, type MetricBatch, type FundamentalRow } from '../monitor/market-contract.ts';
 import type { Exchange, ExchangeQuote, SpreadMarket } from '../vendor/exchange-comparison.mjs';
@@ -25,7 +25,7 @@ import type { PerpetualPriceReader } from '../vendor/perpetual-price-reader.mjs'
 import type { PerpetualMarket } from '../vendor/perpetual-stream.mjs';
 
 export interface RemoteComparison {
-  quote(market: SpreadMarket, exchange: Exchange, hynix: HynixQuoteView | null, signal: AbortSignal): Promise<ExchangeQuote>;
+  quote(market: SpreadMarket, exchange: Exchange, hynix: HyperliquidHynixQuoteView | null, signal: AbortSignal): Promise<ExchangeQuote>;
   history: ReadFundingLeg;
   variationalMarks(signal: AbortSignal): Promise<ExchangeQuote>;
   variationalFunding(signal: AbortSignal): Promise<VariationalPublicFunding>;
@@ -64,6 +64,8 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     goldOilQuote: signal => read('goldoil.quote', null, signal),
     goldOilListing: signal => read('goldoil.listing', null, signal),
     goldOilCandles: (start, end, signal) => read('goldoil.candles', { start, end }, signal),
+    hynixBinanceQuote: signal => read('hynix.binance.quote', null, signal),
+    hynixBinanceCandles: (start, end, signal) => read('hynix.binance.candles', { start, end }, signal),
     hynixQuote: signal => read('hynix.quote', null, signal),
     hynixCandles: (start, at, signal, end) => read('hynix.candles', { start, at, end }, signal),
     hynixFunding: (side, range, signal) => history('hynix', 'hyperliquid', side, range, signal),

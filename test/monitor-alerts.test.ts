@@ -21,7 +21,7 @@ import { fakeAnthropicVenues } from './monitor-fake.ts';
 const T0 = Date.parse('2026-11-14T08:00:00.000Z');
 const rule = (values: Partial<AlertRule> = {}): AlertRule => ({ id: 'r1', label: '价差 4', metric: 'spread', operator: 'gte', threshold: 4, cooldownMinutes: 30, hysteresis: 0.1, enabled: true, ...values });
 const oilQuote = (brent: number, wti: number, at: number, status = 'live') => ({ source: 'Binance', currency: 'USDT', fetchedAt: new Date(at).toISOString(), brent: { coin: 'BZUSDT', markPx: brent }, wti: { coin: 'CLUSDT', markPx: wti }, status });
-const hynixQuote = (premium: number, at: number) => ({ source: 'Hyperliquid', fetchedAt: new Date(at).toISOString(), adr: 120, ordinary: 1000, equivalent: 100, spread: 20, premium, status: 'live' });
+const hynixQuote = (premium: number, at: number) => ({ source: 'Binance', fetchedAt: new Date(at).toISOString(), adr: 120, ordinary: 1000, equivalent: 100, spread: 20, premium, status: 'live' });
 
 test('判定：单向一次越线只提醒一次，离开回差才结束，冷却跨越线生效', () => {
   const r = rule();
@@ -166,7 +166,7 @@ test('服务：报价过期、快照或超前时不判断并给原因', () => {
     f.quote.value = hynixQuote(45, f.clock.now - 29_000);
     hynix.check();
     assert.equal(f.sent.length, 1);
-    assert.match(f.sent[0]!, /^【海力士价差告警】溢价 40：ADR 溢价率 45\.00% ≥ 40%\nADR \$120\.00 · 正股 ÷ 10 \$100\.00 · 每份价差 \$20\.00（Hyperliquid xyz:SKHY \/ xyz:SKHX，获取时刻 /);
+    assert.match(f.sent[0]!, /^【海力士价差告警】溢价 40：ADR 溢价率 45\.00% ≥ 40%\nADR \$120\.00 · 正股 ÷ 10 \$100\.00 · 每份价差 \$20\.00（Binance SKHYUSDT \/ SKHYNIXUSDT 标记价，报价时刻 /);
   } finally { f.close(); }
 });
 

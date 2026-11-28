@@ -8,6 +8,7 @@ import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS } from '../src/varlighter/feeds.ts
 import { signL1Action, type PackValue } from '../src/varlighter/hyperliquid.ts';
 import type { LighterOrderInput, LighterSigner } from '../src/varlighter/lighter-signer.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
+import { EntropyExecStream } from '../src/varlighter/entropy-exec.ts';
 import { ORDER_EXPIRY_MS, cloidOf, createEntropyTrader, createLighterTrader, scrub, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { LighterPrivateStream } from '../src/varlighter/lighter-private.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -698,6 +699,7 @@ test('Entropy 下单耗时测量（monoNow）：正常零成交、前置拒绝�
     prepMs: 20,
     httpMs: 250,
     totalMs: 270,
+    submitTransport: 'http',
   });
 
   // 预热后 perpDexs 已缓存：prepMs = 0, httpMs = 250
@@ -798,5 +800,344 @@ test('Lighter 下单耗时测量（monoNow）：WS 确认、REST 确认与同步
     assert.deepEqual([(r3 as { prepMs: number }).prepMs, (r3 as { httpMs: number }).httpMs, (r3 as { totalMs: number }).totalMs], [5, 40, 45]);
   } finally {
     stream.close();
+  }
+});
+
+// ---- 阶段 1：WS 发单通道与 pre-warm 单测 ----
+
+function makeMockSocket() {
+  const sent: string[] = [];
+  const sock: SocketLike & { sent: string[]; push: (msg: unknown) => void; triggerOpen: () => void; triggerClose: () => void } = {
+    readyState: 0,
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    sent,
+    send(data: string) { sent.push(data); },
+    push(msg: unknown) { sock.onmessage?.({ data: JSON.stringify(msg) }); },
+    triggerOpen() { sock.readyState = 1; sock.onopen?.({}); },
+    triggerClose() { sock.readyState = 3; sock.onclose?.({}); },
+    close() { sock.readyState = 3; },
+  };
+  return sock;
+}
+
+test('EntropyExecStream 与 createEntropyTrader：WS 发单命中、400 拒单、熔断、在途断线不重发、未就绪回退 HTTP 与 warm 预热', async t => {
+  const sockets: ReturnType<typeof makeMockSocket>[] = [];
+  let perpDexCalls = 0, exchangeCalls = 0;
+  let clock = T0;
+  const fetchImpl = async (url: string, init: RequestInit) => {
+    const body = init.body ? JSON.parse(String(init.body)) as { type?: string } : null;
+    if (url === EXCHANGE) {
+      exchangeCalls++;
+      return json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.1' } }] } } });
+    }
+    if (body?.type === 'perpDexs') {
+      perpDexCalls++;
+      return json([null, { name: 'xyz' }, { name: ENTROPY_ENDPOINTS.dex }]);
+    }
+    return json({ status: 'unknownOid' });
+  };
+  const stream = new EntropyExecStream({ connect: () => { const s = makeMockSocket(); sockets.push(s); return s; }, now: () => clock });
+  const trader = createEntropyTrader({ key: { address: ADDRESS, privateKey: ENTROPY_KEY }, fetchImpl, now: () => clock, monoNow: () => clock, execStream: stream });
+
+  try {
+    // 1. warm() 预热 perpDexs 缓存（之后发单不需再拉 perpDexs）。
+    await trader.warm!(signalFor);
+    assert.equal(perpDexCalls, 1);
+
+    // 2. WS 未连上时安全在发送前退回 HTTP，并记录 fallback。
+    const httpFirst = await trader.place(order(market('entropy', 3), 5001), signalFor);
+    assert.equal(httpFirst.kind, 'done');
+    assert.equal(httpFirst.submitTransport, 'http');
+    assert.equal(exchangeCalls, 1);
+    assert.equal(perpDexCalls, 1, '已预热 perpDexs 不再重拉');
+    assert.equal(stream.status().wsSendFallbacks, 1);
+
+    // 3. 启动并连接 WS：成功经 WS post action 成交（零 HTTP 请求）。
+    stream.start();
+    const s1 = sockets[0]!;
+    s1.triggerOpen();
+    assert.equal(stream.isReady(), true);
+
+    const pWsFill = trader.place(order(market('entropy', 3), 5002), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(exchangeCalls, 1, '走 WS 发单不应调 HTTP exchange');
+    const req1 = JSON.parse(s1.sent[0]!) as { method: string; id: number; request: { type: string; payload: { action: unknown } } };
+    assert.equal(req1.method, 'post');
+    assert.equal(req1.request.type, 'action');
+    s1.push({ channel: 'post', data: { id: req1.id, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.2' } }] } } } } } });
+    const wsFill = await pWsFill;
+    assert.equal(wsFill.kind, 'done');
+    assert.equal(wsFill.submitTransport, 'ws');
+    assert.equal(wsFill.filledQty, 0.5);
+    assert.equal(stream.status().wsSendHits, 1);
+
+    // 4. WS 返回 error 400 明确拒单（绝不退回 HTTP 重发）。
+    const pWsRej = trader.place(order(market('entropy', 3), 5003), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    const req2 = JSON.parse(s1.sent[1]!) as { id: number };
+    s1.push({ channel: 'post', data: { id: req2.id, response: { type: 'error', payload: `400 Order rejected user ${ADDRESS} ${ENTROPY_KEY}` } } });
+    const wsRej = await pWsRej;
+    assert.equal(wsRej.kind, 'done');
+    assert.equal(wsRej.filledQty, 0);
+    assert.equal(wsRej.submitTransport, 'ws');
+    assert.equal(exchangeCalls, 1);
+    clean(wsRej, 'WS 400 拒单脱敏');
+
+    // 5. 发出后断线：按 L039/L212 返回 unknown，绝不退回 HTTP 重发。
+    const pWsDrop = trader.place(order(market('entropy', 3), 5004), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(s1.sent.length, 3);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let s2: ReturnType<typeof makeMockSocket>;
+    try {
+      s1.triggerClose();
+      const wsDrop = await pWsDrop;
+      unknownOnly(wsDrop, 'WS 发出后断线');
+      assert.equal(wsDrop.submitTransport, 'ws');
+      assert.equal(exchangeCalls, 1, '断线绝不补发 HTTP');
+      clock += 1_500;
+      t.mock.timers.tick(1_500);
+      s2 = sockets.at(-1)!;
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.notEqual(s2, s1, '断线重连应打开新 WS socket');
+    s2.triggerOpen();
+    const pWsUnsup = trader.place(order(market('entropy', 3), 5005), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    const req3 = JSON.parse(s2.sent[0]!) as { id: number };
+    s2.push({ channel: 'post', data: { id: req3.id, response: { type: 'error', payload: `unsupported request ${LIGHTER_KEY} account ${ACCOUNT}` } } });
+    const wsUnsup = await pWsUnsup;
+    unknownOnly(wsUnsup, 'WS unsupported 触发熔断');
+    assert.equal(wsUnsup.submitTransport, 'ws');
+    assert.equal(exchangeCalls, 1);
+    assert.equal(stream.isReady(), false);
+    assert.ok((stream.status().wsSendDisabledUntil ?? 0) > clock);
+    assert.ok(!stream.status().lastError!.includes(LIGHTER_KEY) && !stream.status().lastError!.includes(String(ACCOUNT)));
+
+    // 熔断窗口内安全走 HTTP（未通过 WS 发送前直接回退）。
+    const fallbackAfterBreaker = await trader.place(order(market('entropy', 3), 5006), signalFor);
+    assert.equal(fallbackAfterBreaker.kind, 'done');
+    assert.equal(fallbackAfterBreaker.submitTransport, 'http');
+    assert.equal(exchangeCalls, 2);
+    assert.equal(stream.status().wsSendFallbacks, 2);
+  } finally {
+    stream.close();
+  }
+});
+
+test('LighterPrivateStream 与 createLighterTrader(wsSendTx)：jsonapi/sendtx 受理与拒单、在途断线、熔断及 warm 预热', async t => {
+  let clock = T0;
+  let sendTxHttpCalls = 0, nonceHttpCalls = 0, nextNonceValue = 200;
+  const sockets: ReturnType<typeof makeMockSocket>[] = [];
+  const signer = async (): Promise<LighterSigner> => ({
+    signCreateOrder: input => ({ txType: 14, txInfo: JSON.stringify({ cid: input.clientOrderIndex, nonce: input.nonce }), txHash: '0x1' }),
+    createAuthToken: d => `secret-tok-${d}`,
+  });
+  const stream = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: () => { const s = makeMockSocket(); sockets.push(s); return s; },
+    signer,
+    now: () => clock,
+  });
+  const trader = createLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+    now: () => clock,
+    monoNow: () => clock,
+    signer,
+    privateStream: stream,
+    wsWaitMs: 50,
+    wsSendTx: true,
+    fetchImpl: async url => {
+      if (url.includes('/nextNonce')) { nonceHttpCalls++; return json({ code: 200, nonce: nextNonceValue++ }); }
+      if (url.includes('/sendTx')) { sendTxHttpCalls++; return json({ code: 200 }); }
+      return json({ code: 200, orders: [] });
+    },
+  });
+
+  try {
+    // 1. warm() 预热 signer / auth token / nextNonce。
+    await trader.warm!(signalFor);
+    assert.equal(nonceHttpCalls, 1);
+
+    // 2. 私有流未订阅时安全退回 HTTP /sendTx（并在 wsWait 超时后或直接发 HTTP）。
+    stream.start();
+    const s1 = sockets[0]!;
+    s1.triggerOpen();
+    await new Promise(resolve => setImmediate(resolve));
+    const preSub = await trader.place(order(market('lighter', 7), 6001), signalFor);
+    assert.equal(sendTxHttpCalls, 1);
+    assert.equal(preSub.submitTransport, 'http');
+    assert.equal(stream.status().wsSendFallbacks, 1);
+
+    // 3. 私有流完成订阅：jsonapi/sendtx 成功（零 /sendTx HTTP）+ WS 终态回报。
+    s1.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+    assert.equal(stream.canSendTx(), true);
+
+    const pWsOk = trader.place(order(market('lighter', 7), 6002), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sendTxHttpCalls, 1, '走 WS jsonapi/sendtx 不应发 HTTP /sendTx');
+    const txFrame = s1.sent.map(raw => JSON.parse(raw)).find(m => m.type === 'jsonapi/sendtx') as { type: string; data: { id: string; tx_type: number } };
+    assert.ok(txFrame, '应发送 jsonapi/sendtx 帧');
+    assert.equal(txFrame.data.tx_type, 14);
+    s1.push({ type: 'jsonapi/sendtx_resp', data: { id: txFrame.data.id, code: 200 } });
+    await new Promise(resolve => setImmediate(resolve));
+    s1.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 91, client_order_index: 6002, market_index: 7, status: 'filled', filled_base_amount: '0.5', filled_quote_amount: '50.1' }] } });
+    const wsOk = await pWsOk;
+    assert.equal(wsOk.kind, 'done');
+    assert.equal(wsOk.submitTransport, 'ws');
+    assert.equal(wsOk.confirmSource, 'ws');
+    assert.equal(wsOk.filledQty, 0.5);
+    assert.equal(stream.status().wsSendHits, 1);
+
+    // 4. jsonapi/sendtx 明确拒单（21502）：返回 done(0) 失效 nonce，且不误触发订阅掉线！
+    const prevNonceCalls = nonceHttpCalls;
+    const pWsRej = trader.place(order(market('lighter', 7), 6003), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    const txRej = s1.sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'jsonapi/sendtx').at(-1) as { data: { id: string } };
+    s1.push({ id: txRej.data.id, error: { code: 21502, message: `margin short ${ACCOUNT} ${LIGHTER_KEY}` } });
+    const wsRej = await pWsRej;
+    assert.equal(wsRej.kind, 'done');
+    assert.equal(wsRej.filledQty, 0);
+    assert.equal(wsRej.submitTransport, 'ws');
+    assert.equal(stream.isSubscribed(), true, '单笔拒单不得误断私有订阅');
+    clean(wsRej, 'Lighter WS 拒单脱敏');
+
+    // 5. 确认失效 nonce 下笔重拉；且若 jsonapi/sendtx 回包前断线，按 L039/L212 返回 unknown、绝不补发 HTTP。
+    const pWsDrop = trader.place(order(market('lighter', 7), 6004), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(nonceHttpCalls, prevNonceCalls + 1, '明确拒单后应重新拉取 nextNonce');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let s2: ReturnType<typeof makeMockSocket>;
+    try {
+      s1.triggerClose();
+      const wsDrop = await pWsDrop;
+      unknownOnly(wsDrop, 'Lighter WS 发单在途断线');
+      assert.equal(wsDrop.submitTransport, 'ws');
+      assert.equal(sendTxHttpCalls, 1, '断线绝不补发 HTTP /sendTx');
+      clock += 1_500;
+      t.mock.timers.tick(1_500);
+      s2 = sockets.at(-1)!;
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.notEqual(s2, s1, '重连后应打开新私有 WS socket');
+    s2.triggerOpen();
+    await new Promise(resolve => setImmediate(resolve));
+    s2.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+    const pWsUnsup = trader.place(order(market('lighter', 7), 6005), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    const txUnsup = s2.sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'jsonapi/sendtx').at(-1) as { data: { id: string } };
+    s2.push({ id: txUnsup.data.id, error: { code: 400, message: 'unknown type jsonapi/sendtx' } });
+    const wsUnsup = await pWsUnsup;
+    unknownOnly(wsUnsup, 'Lighter WS unknown type 熔断');
+    assert.equal(wsUnsup.submitTransport, 'ws');
+    assert.equal(stream.canSendTx(), false);
+    assert.ok((stream.status().wsSendDisabledUntil ?? 0) > clock);
+
+    // 熔断后发单直接走 HTTP（不走 WS 且 wsSendFallbacks +1）。
+    await trader.place(order(market('lighter', 7), 6006), signalFor);
+    assert.equal(sendTxHttpCalls, 2);
+    assert.equal(stream.status().wsSendFallbacks, 2);
+  } finally {
+    stream.close();
+  }
+});
+
+test('R3 回归：Lighter 408/非对象error 保持 unknown，Entropy channel=error 协议错立即熔断，send() 抛错安全断开', async t => {
+  let clock = T0;
+  let sendThrow = false;
+  const sockets: ReturnType<typeof makeMockSocket>[] = [];
+  const throwingSocket = () => {
+    const s = makeMockSocket();
+    const origSend = s.send.bind(s);
+    s.send = (data: string) => {
+      if (sendThrow) throw new Error('socket closed mid-write');
+      origSend(data);
+    };
+    sockets.push(s);
+    return s;
+  };
+  const signer = async (): Promise<LighterSigner> => ({
+    signCreateOrder: input => ({ txType: 14, txInfo: JSON.stringify({ cid: input.clientOrderIndex }), txHash: '0x1' }),
+    createAuthToken: d => `tok-${d}`,
+  });
+  const priv = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: throwingSocket,
+    signer,
+    now: () => clock,
+  });
+  const trader = createLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+    now: () => clock,
+    signer,
+    privateStream: priv,
+    wsWaitMs: 30,
+    wsSendTx: true,
+    fetchImpl: async url => url.includes('/nextNonce') ? json({ code: 200, nonce: 1 }) : json({ code: 200, orders: [] }),
+  });
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  try {
+    priv.start();
+    const s1 = sockets[0]!;
+    s1.triggerOpen();
+    await new Promise(resolve => setImmediate(resolve));
+    s1.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+
+    // 408 超时应归入 unknown，不能当明确拒单
+    const p408 = trader.place(order(market('lighter', 7), 7001), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    const tx408 = s1.sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'jsonapi/sendtx').at(-1) as { data: { id: string } };
+    s1.push({ id: tx408.data.id, code: 408, message: 'request timeout' });
+    unknownOnly(await p408, 'Lighter WS 408 保守按 unknown');
+
+    // code === 200 但携带字符串 error 不能当成 accepted
+    const pStrErr = trader.place(order(market('lighter', 7), 7002), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    const txStr = s1.sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'jsonapi/sendtx').at(-1) as { data: { id: string } };
+    s1.push({ id: txStr.data.id, code: 200, error: 'rate limit' });
+    unknownOnly(await pStrErr, 'Lighter WS code=200 带字符串 error 保持 unknown');
+
+    // tick 心跳 send() 抛错不产生未捕获异常且进入重连
+    sendThrow = true;
+    clock += 20_000;
+    t.mock.timers.tick(1_000);
+    assert.equal(priv.status().connected, false);
+  } finally {
+    priv.close();
+    t.mock.timers.reset();
+  }
+
+  // EntropyExecStream：顶层 channel='error' 协议不兼容触发熔断 + send() 抛错安全 drop
+  sendThrow = false;
+  sockets.length = 0;
+  const ex = new EntropyExecStream({ connect: throwingSocket, now: () => clock });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  try {
+    ex.start();
+    const es = sockets[0]!;
+    es.triggerOpen();
+    assert.equal(ex.isReady(), true);
+    es.push({ channel: 'error', data: `unknown method post ${ENTROPY_KEY}` });
+    assert.equal(ex.isReady(), false);
+    assert.ok((ex.status().wsSendDisabledUntil ?? 0) > clock);
+    assert.ok(!ex.status().lastError!.includes(ENTROPY_KEY));
+
+    sendThrow = true;
+    clock += 20_000;
+    t.mock.timers.tick(1_000);
+    assert.equal(ex.status().connected, false);
+  } finally {
+    ex.close();
+    t.mock.timers.reset();
   }
 });

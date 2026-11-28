@@ -547,14 +547,16 @@ export const sameLiveForm = (a: LiveSwitchForm, b: LiveSwitchForm): boolean => l
 export const followServerForm = (current: LiveSwitchForm, base: LiveSwitchForm, next: LiveSwitchForm): boolean =>
   sameLiveForm(current, base) || sameLiveForm(current, next);
 const CONFIRM_SOURCE_LABEL: Record<string, string> = { ws: 'WS', rest: 'REST', sync: '同步', account: '对账' };
+const SUBMIT_TRANSPORT_LABEL: Record<string, string> = { ws: 'WS发', http: 'HTTP发' };
 export function tradeTelemetrySummary(trade: Pick<LivePosition, 'orders'>): string | null {
   const orders = trade.orders;
   if (!orders?.length) return null;
   const openA = orders.find(item => item.role === 'openA') ?? orders[0]!;
   const src = CONFIRM_SOURCE_LABEL[openA.confirmSource] ?? openA.confirmSource;
+  const transport = openA.submitTransport ? `${SUBMIT_TRANSPORT_LABEL[openA.submitTransport] ?? openA.submitTransport} · ` : '';
   const ms = Math.max(0, Math.round(openA.confirmAt - openA.sentAt));
   const slip = openA.slippageBps === null || openA.avgPrice === null ? '' : ` · 第一腿滑点 ${openA.slippageBps >= 0 ? '+' : ''}${openA.slippageBps.toFixed(1)} bps`;
-  return `${src} · ${ms} ms${slip}（共 ${orders.length} 笔单）`;
+  return `${transport}${src} · ${ms} ms${slip}（共 ${orders.length} 笔单）`;
 }
 
 // ---- 实盘持仓估值 ----

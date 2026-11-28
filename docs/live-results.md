@@ -212,3 +212,12 @@
 - 一档变化变多后，`view=live` 跳过统计里「对冲腿静默期」的次数与 `sources.push.recheck` 各项相对升级前的变化；开仓次数与第一腿成交率的净变化。
 - DEX 价差服务的事件循环延迟与 `onTop` 判断耗时是否因推送变多而上升。
 - 领先测量页里 Lighter 新出现的交易所时间差是否合理。
+
+
+## 待实测：DEX 价差阶段 1 快速下单通道（[dexspread.md](dexspread.md) 第 29 节，v0.126.0）
+
+以下项目已在离线单元测试和本地替身验证中通过，尚待实盘小额下单与长跑确认：
+
+1. **Entropy 持久化 WS 下单通道（`EntropyExecStream`）**：真实 Entropy 测试网/主网下单 `method: "post"` 往返耗时（`prepMs` + `httpMs`）与断线重连期间前序未发送降级 HTTP、已发送不重发的实盘行为。
+2. **Lighter / RH 私有 WS `jsonapi/sendtx`**：真实账户下单时 `wsSendHits` 命中比例、`wsSendFallbacks` 触发率、`408`/`499` 与 `error` 响应字段覆盖情况。
+3. **预热与主循环去阻塞收益**：`trading-platform-dex.service` 在多币对活跃+领跑测速同时开启时的 RSS 内存占用、事件循环延迟及 30 秒空闲 `PASSIVE` WAL检查点耗时。

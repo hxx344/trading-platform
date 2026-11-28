@@ -5,8 +5,10 @@ import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoi
 import type { BacktestResult } from './backtest.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
+import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import type { LiveExecSettings, LivePosition, LiveSettings, LiveSkipStats, LiveState } from './live.ts';
+import type { OrderSubmitTransport } from './orders.ts';
 import type { LiveKeysView } from './livekeys.ts';
 import type { RegimeStats } from './stats.ts';
 import type { AutoParams, ClosedTrade, Direction, GlobalParams, Position, SymbolParams } from './strategy.ts';
@@ -168,6 +170,7 @@ export interface LiveView {
   lastSkip: { at: number; symbol: string; reason: string } | null;
   skipStats: LiveSkipStats;
   privateStreams: Partial<Record<'lighter' | 'rh', LighterPrivateStatus>>;
+  entropyExec?: EntropyExecStatus | null;
   /** trades 是最近 50 笔已结束的持仓（含第一腿没成交、什么都没发生的）；totals 只算有成交的。 */
   positions: LivePosition[]; trades: LivePosition[]; todayNetUsd: number; totals: { trades: number; netUsd: number; wins: number };
   /** 以下 v0.114.0 起，旧服务没有：未结束持仓的估值与平仓线（按持仓编号）。 */
@@ -591,6 +594,7 @@ export interface OrderBenchProbeView {
   httpMs: number | null;
   totalMs: number;
   confirmSource: 'ws' | 'rest' | 'sync' | null;
+  submitTransport?: OrderSubmitTransport | null;
   classification: OrderBenchClassification;
   status: string;
 }
@@ -617,6 +621,7 @@ export interface OrderBenchSummaryView {
   warmMedianTotalMs: number | null;
   warmMedianHttpMs: number | null;
   confirmSources: { sync: number; ws: number; rest: number };
+  submitTransports?: { ws: number; http: number };
 }
 
 export interface OrderBenchRunView {
@@ -636,6 +641,7 @@ export interface OrderBenchRunView {
   accountMode: string | null;
   accountModeLabel: string | null;
   privateWsSubscribed: boolean | null;
+  entropyWsReady?: boolean | null;
   unexpectedFill: boolean;
   unknownOutcome: boolean;
   error: string | null;
@@ -663,6 +669,7 @@ export interface OrderBenchVenueView {
   accountMode: string | null;
   accountModeLabel: string | null;
   privateWsSubscribed: boolean | null;
+  entropyWsReady?: boolean | null;
   markets: OrderBenchMarketOption[];
 }
 

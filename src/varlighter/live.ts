@@ -9,10 +9,11 @@
 // - 账户应当专用：同一市场上有手动仓位会被当成对不上（L205）。
 import type { KeyVenue } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
+import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import type { LiveKeys, LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type LegInfo, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
-import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
+import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import type { LiveSummaryRow } from './store.ts';
@@ -140,6 +141,10 @@ export interface LiveOrderTelemetry {
   confirmAt: number;
   confirmSource: OrderConfirmSource | 'account';
   status: string;
+  prepMs?: number;
+  httpMs?: number;
+  totalMs?: number;
+  submitTransport?: OrderSubmitTransport;
 }
 export interface LiveSkipStats { day: number; total: number; byReason: Record<string, number> }
 export type LiveState = 'opening' | 'open' | 'closing' | 'stuck' | 'closed';
@@ -186,6 +191,7 @@ export interface LiveDeps {
   /** 最近一次定时读到的账户。 */ account(venue: KeyVenue): { at: number; snapshot: AccountSnapshot } | null;
   /** 现读一次账户（核对结果未知的单时用）。 */ readAccount(venue: KeyVenue, signal: AbortSignal): Promise<AccountSnapshot>;
   /** Lighter / RH 私有订单 WS 状态。 */ privateStreams?: () => Partial<Record<'lighter' | 'rh', LighterPrivateStatus>>;
+  /** Entropy 专用 WS 下单通道状态。 */ entropyExec?: () => EntropyExecStatus | null;
   /** 一笔实盘持仓结束了（含没开成、单腿、人工结束）：引擎据此冷却这个配对。抛错只记日志。 */ onFinished?: (position: LivePosition) => void;
   signalFor(): AbortSignal;
   /** 过这么多毫秒再推进一次（第二腿的重试间隔比每秒一次的定时推进短）；没有时等定时推进。 */
@@ -326,7 +332,8 @@ export function createLiveTrader(deps: LiveDeps) {
   for (const position of store.liveActive()) active.set(position.id, position);
   const alerts: LiveAlert[] = [];
   let lastClientId = Math.max(0, Number(runtime.lastClientId) || 0, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]));
-  let sequence = 0, busy = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
+  let sequence = 0, busy = false, dirty = false, reschedulePending = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
+  const unsavedDrafts = new WeakSet<LivePosition>();
   const skipEventAt = new Map<string, number>();
   const autoBrakes = new Map<string, { reason: string; until: number }>();
   const missHistory = new Map<string, number[]>();
@@ -359,7 +366,7 @@ export function createLiveTrader(deps: LiveDeps) {
   // 告警只在内存里：重启后把还没处理的停止与卡住的持仓重新报一次（键不变，执行服务那边不会重复发）。
   if (runtime.halt) haltAlert(runtime.halt);
   for (const position of active.values()) if (position.state === 'stuck') stuckAlert(position);
-  const save = (position: LivePosition) => { position.updatedAt = now(); store.saveLive(position); };
+  const save = (position: LivePosition) => { position.updatedAt = now(); store.saveLive(position); unsavedDrafts.delete(position); };
   const title = (position: LivePosition) => position.symbol;
   /** 一条腿的合约规格：目录里有就用目录的，配对已被移出目录时用开仓时存下的。 */
   const legInfo = (position: LivePosition, name: LegName): LegInfo | null => {
@@ -433,7 +440,8 @@ export function createLiveTrader(deps: LiveDeps) {
     return net;
   }
   function finish(position: LivePosition, reason: string, note: string): void {
-    position.state = 'closed'; position.closedAt = now(); position.closeReason = reason; position.netUsd = netOf(position);
+    const closedAt = now();
+    position.state = 'closed'; position.closedAt = closedAt; position.closeReason = reason; position.netUsd = netOf(position);
     position.pending = null; position.pendingB = null;
     if (note) position.note = note;
     save(position);
@@ -503,6 +511,10 @@ export function createLiveTrader(deps: LiveDeps) {
       confirmAt,
       confirmSource: outcome.confirmSource ?? confirmSourceFallback,
       status: outcome.note,
+      ...(outcome.prepMs !== undefined && { prepMs: outcome.prepMs }),
+      ...(outcome.httpMs !== undefined && { httpMs: outcome.httpMs }),
+      ...(outcome.totalMs !== undefined && { totalMs: outcome.totalMs }),
+      ...(outcome.submitTransport !== undefined && { submitTransport: outcome.submitTransport }),
     });
     position[slot] = null;
     lastOperationAt = now();
@@ -535,14 +547,24 @@ export function createLiveTrader(deps: LiveDeps) {
     try {
       if (store.saveLiveIntent) store.saveLiveIntent(LIVE_RUNTIME_KEY, runtime, position, at);
       else { store.setState(LIVE_RUNTIME_KEY, runtime, at); store.saveLive(position); }
+      unsavedDrafts.delete(position);
     } catch (error) {
       position.pending = beforePending;
       if (beforePendingB === null) delete position.pendingB;
       else position.pendingB = beforePendingB;
       position.updatedAt = beforeUpdated;
       rollback?.();
+      // 首笔草稿合并省掉的前置落库在此补救：确保落不了 pending 意图时回滚成无 pending 草稿供下轮重试（#9）。
+      if (unsavedDrafts.has(position)) {
+        try { save(position); } catch { /* 外层处理 */ }
+      }
       throw new NotSentError(`保存下单意图失败：${message(error)}`);
     }
+    // 先发单上路（place 同步完成序列化、签名与 WS/HTTP 发包至第一个 await），再在等待回包间隙记录订单关联。
+    const placePromises = committed.map(async entry => ({
+      entry,
+      outcome: sane(await deps.trader(entry.venue, keys).place(orderOf(entry.pend, entry.info), deps.signalFor), entry.pend, entry.info),
+    }));
     for (const entry of committed) {
       if (entry.venue === 'entropy' && deps.onOrderSent) {
         try {
@@ -552,10 +574,7 @@ export function createLiveTrader(deps: LiveDeps) {
         }
       }
     }
-    const settled = await Promise.allSettled(committed.map(async entry => ({
-      entry,
-      outcome: sane(await deps.trader(entry.venue, keys).place(orderOf(entry.pend, entry.info), deps.signalFor), entry.pend, entry.info),
-    })));
+    const settled = await Promise.allSettled(placePromises);
     let anyUnknown = false;
     for (const [index, result] of settled.entries()) {
       const entry = committed[index]!;
@@ -652,9 +671,10 @@ export function createLiveTrader(deps: LiveDeps) {
 
   /** 推进一笔持仓，直到要等（结果未知、没有报价、等重试）或到了稳定状态。 */
   async function advance(position: LivePosition): Promise<void> {
-    for (let guard = 0; guard < 40; guard++) {
-      if (deps.stopped?.() || position.state === 'closed' || position.state === 'stuck' || now() < position.retryAt) return;
-      const a = legInfo(position, 'a'), b = legInfo(position, 'b');
+    try {
+      for (let guard = 0; guard < 40; guard++) {
+        if (deps.stopped?.() || position.state === 'closed' || position.state === 'stuck' || now() < position.retryAt) return;
+        const a = legInfo(position, 'a'), b = legInfo(position, 'b');
       // 目录还没取到（刚启动）时等。
       if (!a || !b) return;
       if (position.state !== 'open' || position.pending || position.pendingB) {
@@ -868,6 +888,11 @@ export function createLiveTrader(deps: LiveDeps) {
       // 保利限价下一条腿成交、另一条没成交：不等，下一轮立刻按原来的滑点平剩下的。
       const moved = position.a.exitQty !== beforeExitA || position.b.exitQty !== beforeExitB;
       if (stalledLeg && !(tight && moved)) { position.retryAt = now() + RETRY_MS; save(position); }
+    }
+    } finally {
+      if (unsavedDrafts.has(position) && position.state !== 'closed') {
+        try { save(position); } catch { /* 留待下一轮保存 */ }
+      }
     }
   }
 
@@ -1102,15 +1127,32 @@ export function createLiveTrader(deps: LiveDeps) {
   }
 
   async function drive(): Promise<void> {
-    if (busy) return;
+    if (busy) { dirty = true; return; }
     busy = true;
+    let reschedule = false;
     try {
-      for (const position of [...active.values()]) {
-        if (deps.stopped?.()) return;
-        try { await advance(position); } catch (error) { position.retryAt = now() + RETRY_MS; log(`varlighter: 实盘 ${position.symbol} 推进失败：${message(error)}`); }
+      for (let pass = 0; pass < 16; pass++) {
+        dirty = false;
+        for (const position of [...active.values()]) {
+          if (deps.stopped?.()) return;
+          try { await advance(position); } catch (error) { position.retryAt = now() + RETRY_MS; log(`varlighter: 实盘 ${position.symbol} 推进失败：${message(error)}`); }
+        }
+        if (!dirty) break;
       }
+      reschedule = dirty && !deps.stopped?.();
+      dirty = false;
       try { reconcile(); } catch (error) { log(`varlighter: 实盘对账失败：${message(error)}`); }
-    } finally { busy = false; }
+    } finally {
+      busy = false;
+      if (reschedule && !deps.stopped?.()) {
+        reschedulePending = true;
+        const timer = setImmediate(() => {
+          reschedulePending = false;
+          if (!deps.stopped?.()) kick();
+        });
+        timer.unref?.();
+      }
+    }
   }
   const kick = () => { void drive().catch(error => log(`varlighter: 实盘推进失败：${message(error)}`)); };
 
@@ -1201,10 +1243,17 @@ export function createLiveTrader(deps: LiveDeps) {
           pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
           strategy: { ...signal.strategy, notionalUsd, ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }), ...(signal.check && { check: signal.check }) },
         };
-        store.saveLive(position);
-        active.set(position.id, position);
+        if (busy) {
+          store.saveLive(position);
+          active.set(position.id, position);
+          dirty = true;
+        } else {
+          active.set(position.id, position);
+          // 延迟首笔落库至 sendBatch 的 saveLiveIntent 单次事务：开仓热路径只跑一次同步 fsync。
+          unsavedDrafts.add(position);
+          kick();
+        }
         event(pair.key, `实盘开仓信号：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(notionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}`);
-        kick();
       };
     },
     /** 策略给出平仓信号：这个配对持有中的实盘持仓两腿并发只减仓平掉。 */
@@ -1216,8 +1265,8 @@ export function createLiveTrader(deps: LiveDeps) {
     active: (): LivePosition[] => [...active.values()],
     /** 每秒调用一次：推进在途的持仓、对账。 */
     tick(): void { flushSkipStats(); kick(); },
-    /** 等当前这一轮推进结束（测试用）。 */
-    async idle(): Promise<void> { while (busy) await new Promise(resolve => setImmediate(resolve)); flushSkipStats(); },
+    /** 等当前这一轮推进（含溢出重调度）结束（测试与停服等待用）。 */
+    async idle(): Promise<void> { while (busy || reschedulePending) await new Promise(resolve => setImmediate(resolve)); flushSkipStats(); },
     /**
      * 现在给这个配对一个开仓信号，实盘检查（总开关、勾选、停止与暂停、凭据、账户读数与余额、持仓占用与上限、当日亏损）会不会挡下：返回原因，不挡为 null。
      * 只读、不计入被挡统计；下单预演与两腿此刻的实时价差要等真有信号才看。
@@ -1231,6 +1280,7 @@ export function createLiveTrader(deps: LiveDeps) {
     /** 静默期满复判时入场信号已经不在：计入被挡统计（第 25 节）。 */
     recheckMissed(key: string): void { skip(key, QUIET_RECHECK_GONE); },
     drive,
+    isBusy: () => busy || reschedulePending,
     alerts: (): LiveAlert[] => [...alerts],
     settings: () => settings,
     exec: () => execSettings,
@@ -1300,6 +1350,7 @@ export function createLiveTrader(deps: LiveDeps) {
       return {
         now: time, settings, exec: execSettings, halt: runtime.halt, paused: runtime.paused, brakes, lastSkip, skipStats,
         privateStreams: deps.privateStreams?.() ?? {},
+        ...(deps.entropyExec && { entropyExec: deps.entropyExec() }),
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),
         ...closedLists(), todayNetUsd: store.liveNetSince(today), totals: summary?.totals() ?? store.liveTotals(),
         ...(summary && { outcomes: summary.outcomes(time), breakdown: summary.breakdown(time) }),

@@ -12,7 +12,7 @@ import { median, quantile } from './lead.ts';
 import type { LiveAlert } from './live.ts';
 import type { LiveKeys, LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type MarketSpec } from './model.ts';
-import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
+import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
 import { roundTo, significant } from './plan.ts';
 import type {
   OrderBenchClassification,
@@ -88,6 +88,7 @@ export interface OrderBenchDeps {
   quote: (venue: KeyVenue, symbol: string) => OrderBenchQuote | null;
   hasActivePosition: (venue: KeyVenue, symbol: string) => boolean;
   privateWsSubscribed: (venue: 'lighter' | 'rh') => boolean;
+  entropyWsReady?: () => boolean;
   cachedAccountMode?: () => string | null;
   syncPrivateStreams?: () => void;
   stopped: () => boolean;
@@ -235,10 +236,13 @@ export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[]): Or
   const warmTotalMed = median(warmTotal);
   const warmHttpMed = median(warmHttp);
   const confirmSources = { sync: 0, ws: 0, rest: 0 };
+  const submitTransports = { ws: 0, http: 0 };
   for (const p of ok) {
     if (p.confirmSource === 'ws') confirmSources.ws++;
     else if (p.confirmSource === 'rest') confirmSources.rest++;
     else if (p.confirmSource === 'sync') confirmSources.sync++;
+    if (p.submitTransport === 'ws') submitTransports.ws++;
+    else if (p.submitTransport === 'http') submitTransports.http++;
   }
   return {
     attempted: probes.length,
@@ -253,6 +257,7 @@ export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[]): Or
     warmMedianTotalMs: warmTotalMed !== null ? Math.round(warmTotalMed * 10) / 10 : null,
     warmMedianHttpMs: warmHttpMed !== null ? Math.round(warmHttpMed * 10) / 10 : null,
     confirmSources,
+    submitTransports,
   };
 }
 
@@ -282,6 +287,7 @@ function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
       httpMs: run.summary.httpMs ? { ...run.summary.httpMs } : null,
       totalMs: run.summary.totalMs ? { ...run.summary.totalMs } : null,
       confirmSources: { ...run.summary.confirmSources },
+      submitTransports: run.summary.submitTransports ? { ...run.summary.submitTransports } : { ws: 0, http: 0 },
     },
     probes: run.probes.map(p => ({ ...p })),
   };
@@ -302,12 +308,17 @@ function loadHistory(store: OrderBenchStore): OrderBenchRunView[] {
         isRecord(p) && typeof p.seq === 'number' && typeof p.clientId === 'number' && Number.isFinite(p.totalMs),
       );
       const rawCs = isRecord(item.summary.confirmSources) ? item.summary.confirmSources : {};
+      const rawSt = isRecord(item.summary.submitTransports) ? item.summary.submitTransports : {};
       const summary: OrderBenchSummaryView = {
         ...(item.summary as unknown as OrderBenchSummaryView),
         confirmSources: {
           sync: typeof rawCs.sync === 'number' && Number.isFinite(rawCs.sync) ? rawCs.sync : 0,
           ws: typeof rawCs.ws === 'number' && Number.isFinite(rawCs.ws) ? rawCs.ws : 0,
           rest: typeof rawCs.rest === 'number' && Number.isFinite(rawCs.rest) ? rawCs.rest : 0,
+        },
+        submitTransports: {
+          ws: typeof rawSt.ws === 'number' && Number.isFinite(rawSt.ws) ? rawSt.ws : 0,
+          http: typeof rawSt.http === 'number' && Number.isFinite(rawSt.http) ? rawSt.http : 0,
         },
       };
       list.push({ ...(item as unknown as OrderBenchRunView), summary, probes });
@@ -408,9 +419,13 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       const baseSig = () => anySignal([stopSignal, runStop.signal], BASELINE_TIMEOUT_MS);
       const keysRead = deps.keys?.read();
       const entropyAddress = req.venue === 'entropy' ? keysRead?.keys.entropy?.address ?? null : null;
+      const warmPromise = keysRead && !keysRead.problem && keysRead.keys[req.venue]
+        ? Promise.resolve().then(() => deps.trader(req.venue, keysRead.keys).warm?.(baseSig)).catch(() => undefined)
+        : Promise.resolve();
       const [baseline, modeProbe] = await Promise.all([
         measureBaseline(req.venue, market.id, baseSig()),
         entropyAddress ? probeEntropyMode(entropyAddress, baseSig()) : Promise.resolve(null),
+        warmPromise,
       ]);
       if (!runStop.signal.aborted && !stopSignal.aborted) {
         run.infoRttMs = baseline.infoRttMs;
@@ -420,6 +435,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         }
         if (req.venue === 'lighter' || req.venue === 'rh') {
           run.privateWsSubscribed = deps.privateWsSubscribed(req.venue);
+        }
+        if (req.venue === 'entropy' && deps.entropyWsReady) {
+          run.entropyWsReady = deps.entropyWsReady();
         }
         const notes = [baseline.note, modeProbe?.note].filter((x): x is string => Boolean(x));
         if (notes.length && !run.error) run.error = notes.join('；');
@@ -499,6 +517,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           ? (outcome.httpMs ?? (outcome.ackAt !== undefined ? Math.max(0, outcome.ackAt - sentAt) : null))
           : null;
         const confirmSource: OrderConfirmSource | null = outcome.kind === 'done' ? (outcome.confirmSource ?? 'sync') : null;
+        const submitTransport: OrderSubmitTransport | null = outcome.submitTransport ?? null;
         const classification = classifyBenchOutcome(req.venue, outcome);
         const statusText = outcome.kind === 'done' ? outcome.note : `结果未知：${outcome.reason}`;
 
@@ -516,12 +535,16 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           httpMs,
           totalMs,
           confirmSource,
+          submitTransport,
           classification,
           status: statusText,
         });
         run.summary = summarizeBenchProbes(run.probes);
         if (req.venue === 'lighter' || req.venue === 'rh') {
           run.privateWsSubscribed = Boolean(run.privateWsSubscribed) || deps.privateWsSubscribed(req.venue) || run.summary.confirmSources.ws > 0;
+        }
+        if (req.venue === 'entropy') {
+          run.entropyWsReady = Boolean(run.entropyWsReady) || Boolean(deps.entropyWsReady?.()) || (run.summary.submitTransports?.ws ?? 0) > 0;
         }
 
         if (classification === 'filled') {
@@ -559,6 +582,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       run.summary = summarizeBenchProbes(run.probes);
       if (req.venue === 'lighter' || req.venue === 'rh') {
         run.privateWsSubscribed = Boolean(run.privateWsSubscribed) || deps.privateWsSubscribed(req.venue) || run.summary.confirmSources.ws > 0;
+      }
+      if (req.venue === 'entropy') {
+        run.entropyWsReady = Boolean(run.entropyWsReady) || Boolean(deps.entropyWsReady?.()) || (run.summary.submitTransports?.ws ?? 0) > 0;
       }
       const saved = cloneRun(run);
       history = [saved, ...history].slice(0, ORDER_BENCH_HISTORY_LIMIT);
@@ -627,6 +653,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         accountMode: latestEntropyMode,
         accountModeLabel: latestEntropyMode ? entropyAccountModeLabel(latestEntropyMode) : null,
         privateWsSubscribed: venue === 'entropy' ? null : deps.privateWsSubscribed(venue),
+        entropyWsReady: venue === 'entropy' ? (deps.entropyWsReady?.() ?? false) : null,
         markets: list,
       };
     });
@@ -684,6 +711,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       accountMode: cachedMode,
       accountModeLabel: cachedMode ? entropyAccountModeLabel(cachedMode) : null,
       privateWsSubscribed: req.venue === 'entropy' ? null : deps.privateWsSubscribed(req.venue),
+      entropyWsReady: req.venue === 'entropy' ? (deps.entropyWsReady?.() ?? false) : null,
       unexpectedFill: false,
       unknownOutcome: false,
       error: null,

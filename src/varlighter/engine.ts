@@ -12,7 +12,10 @@ import { backtestRequest } from './backtest.ts';
 import type { ReplayJob } from './replay-worker.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
+import { EntropyExecStream } from './entropy-exec.ts';
+import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import { createLeadTester } from './lead-streams.ts';
+import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
@@ -27,7 +30,7 @@ import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-priva
 import { LiveKeysError, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { createEntropyTrader, createLighterTrader, scrub, type VenueTrader } from './orders.ts';
-import { BaselineTracker, LIVE_BASELINE_GAP_MS, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
+import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
@@ -58,6 +61,8 @@ export const TRACKER_REBUILD_MS = 60_000;
 const LAST_BLOCKED_MAX = 500;
 /** 盘口（行情流）超过这么久没同步算过期。 */
 export const DEPTH_STALE_MS = DEPTH_MAX_GAP_MS;
+const WAL_CHECKPOINT_MS = 30_000;
+const HISTORY_WORKER_TIMEOUT_MS = 7_500;
 const PRUNE_MS = 3_600_000;
 const PRUNE_BATCH = 500;
 const RECOUNT_MS = 10 * 60_000;
@@ -112,7 +117,9 @@ export interface EngineOptions { store: VarLighterStore; /** 领先测速独立�
   /** 下单连接器（测试里换成替身）。 */ traders?: (venue: KeyVenue, keys: LiveKeys) => VenueTrader;
   /** Lighter 签名器缺什么（测试里换成 null）。 */ signerProblem?: () => string | null;
   /** Lighter 交易签名器注入（测试里绕过 WASM 替身）。 */ lighterSigner?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<LighterSigner>;
-  /** Lighter 历史接口鉴权令牌（测试与本地预览可注入替身，返回 null 表示仅只读）。 */ lighterAuth?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<string | null> }
+  /** Lighter 历史接口鉴权令牌（测试与本地预览可注入替身，返回 null 表示仅只读）。 */ lighterAuth?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<string | null>;
+  /** Lighter / RH 是否优先走已鉴权私有 WS 发单（默认仅真实运行环境启用，注入 mock connect/fetchImpl 的测试默认走 HTTP，可显式开启）。 */ wsSendTx?: boolean;
+  /** Entropy 是否启用独立 WS 发单通道（默认开启，连接未就绪或熔断时发送前安全回退 HTTP）。 */ entropyExecWs?: boolean }
 /** Lighter 两条链的 chainId（签名用）。 */
 export const LIGHTER_CHAIN_ID = { lighter: 304, rh: 466324 } as const;
 
@@ -189,9 +196,11 @@ interface VenueRuntime {
 }
 interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
-export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth }: EngineOptions) {
+export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
   const now = customNow ?? Date.now;
   const monoNow = customMonoNow ?? (customNow ?? (() => performance.now()));
+  const useWsSendTx = wsSendTx ?? (!connect && fetchImpl === fetch);
+  const useEntropyExecWs = entropyExecWs ?? true;
   /** 账户标识的来源：页面录入的凭据优先，没录的场所用安装时录入的账户（keys.env）。页面凭据文件读不懂时按有问题处理。 */
   const accountSource: DexAccountsSource = () => {
     const base = envAccounts(), page = liveKeys?.accounts() ?? {}, pageProblem = liveKeys?.read().problem ?? null;
@@ -371,23 +380,34 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     assumedFeeBps: () => settings.global.entropyFeeBps,
     markets: () => live.get('entropy')!.markets,
   });
-  const leadTester = createLeadTester({
-    leadStoreFile: leadStoreFile ?? (store.file === ':memory:' ? ':memory:' : join(dirname(store.file), LEAD_DB_FILE)),
-    fetchImpl,
-    connect: open,
-    now,
-    monoNow,
-    log,
-    dexMarkets: () => ({
-      lighter: live.get('lighter')!.markets,
-      rh: live.get('rh')!.markets,
-      entropy: live.get('entropy')!.markets,
-    }),
+  const leadMarketsSnapshot = () => ({
+    lighter: live.get('lighter')!.markets,
+    rh: live.get('rh')!.markets,
+    entropy: live.get('entropy')!.markets,
   });
+  const resolvedLeadStoreFile = leadStoreFile ?? (store.file === ':memory:' ? ':memory:' : join(dirname(store.file), LEAD_DB_FILE));
+  const useLeadWorker = !connect && fetchImpl === fetch && !customNow && !customMonoNow && store.file !== ':memory:' && resolvedLeadStoreFile !== ':memory:';
+  const leadTester = useLeadWorker
+    ? createLeadTesterWorkerProxy({
+        leadStoreFile: resolvedLeadStoreFile,
+        log,
+        dexMarkets: leadMarketsSnapshot,
+      })
+    : createLeadTester({
+        leadStoreFile: resolvedLeadStoreFile,
+        fetchImpl,
+        connect: open,
+        now,
+        monoNow,
+        log,
+        dexMarkets: leadMarketsSnapshot,
+      });
   const traderCache = new Map<KeyVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
   const lighterTokenCache = new Map<'lighter' | 'rh', { id: string; token: string; at: number }>();
   const privateStreams = new Map<'lighter' | 'rh', { id: string; stream: LighterPrivateStream }>();
+  let entropyExecStream: EntropyExecStream | null = null;
+  const warmedTraderId = new Map<KeyVenue, string>();
   function signerFor(venue: 'lighter' | 'rh', key: LighterKey): () => Promise<LighterSigner> {
     const id = JSON.stringify(key);
     return () => {
@@ -411,19 +431,70 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     traderCache.delete(venue);
     return stream;
   }
+  function entropyExecFor(): EntropyExecStream | null {
+    if (!useEntropyExecWs) return null;
+    if (!entropyExecStream) {
+      entropyExecStream = new EntropyExecStream({ connect: open, now, log });
+      traderCache.delete('entropy');
+    }
+    return entropyExecStream;
+  }
   function syncPrivateStreams(): void {
     const keys = liveKeys?.read().keys;
     const benchVenue = orderBencher?.activeVenue() ?? null;
-    const keepBase = !traders && running && !liveStop.signal.aborted && !!keys && !signerProblem();
+    const activeBase = !traders && running && !liveStop.signal.aborted && !!keys;
     const liveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
+    const wantVenue = (venue: KeyVenue): boolean => activeBase && !!keys?.[venue] && (liveNeeds || benchVenue === venue);
+
+    const keepLighter = activeBase && !signerProblem();
     for (const venue of ['lighter', 'rh'] as const) {
       const key = keys?.[venue];
       const hit = privateStreams.get(venue);
-      if (!keepBase || !key || (!liveNeeds && benchVenue !== venue)) {
-        if (hit) { hit.stream.close(); privateStreams.delete(venue); traderCache.delete(venue); }
+      if (!keepLighter || !key || !wantVenue(venue)) {
+        if (hit) { hit.stream.close(); privateStreams.delete(venue); traderCache.delete(venue); warmedTraderId.delete(venue); }
         continue;
       }
       privateStreamFor(venue, key).start();
+    }
+
+    if (!useEntropyExecWs || !wantVenue('entropy')) {
+      if (entropyExecStream) {
+        entropyExecStream.close();
+        entropyExecStream = null;
+        traderCache.delete('entropy');
+        warmedTraderId.delete('entropy');
+      }
+    } else {
+      entropyExecFor()?.start();
+    }
+
+    if (activeBase && keys) {
+      const warmSig = () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS);
+      for (const venue of KEY_VENUES) {
+        if (!wantVenue(venue)) continue;
+        if (venue !== 'entropy' && signerProblem()) continue;
+        const key = keys[venue]!;
+        const id = JSON.stringify(key);
+        if (warmedTraderId.get(venue) === id) continue;
+        warmedTraderId.set(venue, id);
+        const timer = setImmediate(() => {
+          const freshKeys = liveKeys?.read().keys;
+          const freshLiveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
+          const freshBenchVenue = orderBencher?.activeVenue() ?? null;
+          const freshWant = !traders && running && !liveStop.signal.aborted
+            && !!freshKeys && !!freshKeys[venue]
+            && (freshLiveNeeds || freshBenchVenue === venue)
+            && (venue === 'entropy' || !signerProblem());
+          if (!freshWant || warmedTraderId.get(venue) !== id || JSON.stringify(freshKeys[venue]) !== id) {
+            if (warmedTraderId.get(venue) === id) warmedTraderId.delete(venue);
+            return;
+          }
+          void Promise.resolve()
+            .then(() => traderFor(venue, freshKeys).warm?.(warmSig))
+            .catch(() => { if (warmedTraderId.get(venue) === id) warmedTraderId.delete(venue); });
+        });
+        timer.unref?.();
+      }
     }
   }
   async function lighterAuthToken(venue: 'lighter' | 'rh', key: LighterKey, forceRefresh = false): Promise<string | null> {
@@ -448,11 +519,15 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     readSeq.set(venue, (readSeq.get(venue) ?? 0) + 1);
     histSeq.set(venue, (histSeq.get(venue) ?? 0) + 1);
     traderCache.delete(venue);
+    warmedTraderId.delete(venue);
     if (venue === 'lighter' || venue === 'rh') {
       lighterSignerCache.delete(venue);
       lighterTokenCache.delete(venue);
       const priv = privateStreams.get(venue);
       if (priv) { priv.stream.close(); privateStreams.delete(venue); }
+    } else if (venue === 'entropy' && entropyExecStream) {
+      entropyExecStream.close();
+      entropyExecStream = null;
     }
     accountReads.delete(venue);
     accountHistories.delete(venue);
@@ -463,8 +538,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     const id = JSON.stringify(keys[venue]), hit = traderCache.get(venue);
     if (hit && hit.id === id) return hit.trader;
     let trader: VenueTrader;
-    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now, monoNow });
-    else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!) });
+    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now, monoNow, execStream: entropyExecFor() });
+    else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!), wsSendTx: useWsSendTx });
     traderCache.set(venue, { id, trader });
     return trader;
   }
@@ -485,6 +560,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       for (const [venue, entry] of privateStreams) out[venue] = entry.stream.status();
       return out;
     },
+    entropyExec: () => entropyExecStream?.status() ?? null,
     // 一笔实盘持仓结束：第一腿未成交（not_filled）按可配短冷却（默认 30s），真实成交与单腿按配对冷却分钟数（至少 1 分钟）。
     onFinished: position => {
       const at = now();
@@ -540,6 +616,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       return matchLeg(position.a) || matchLeg(position.b);
     }),
     privateWsSubscribed: venue => privateStreams.get(venue)?.stream.isSubscribed() ?? false,
+    entropyWsReady: () => entropyExecStream?.isReady() ?? false,
     cachedAccountMode: () => {
       const read = accountReads.get('entropy');
       const time = now();
@@ -614,6 +691,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   const liveSettings = (body: unknown) => {
     const next = liveCall(trader => trader.update(body, key => pairsByKey.has(key) || parsePairKey(key) !== null));
     syncPrivateStreams();
+    queueActiveBaselines();
     return next;
   };
   const liveClose = (body: unknown) => liveCall(trader => trader.close(body));
@@ -751,6 +829,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Entropy 要订阅的市场。
     updateDepth();
     syncEntropyMarkets();
+    queueActiveBaselines();
   }
 
   /** 基线跟踪器：首次用到时从库里预热最近一个窗口的样本。窗口或最少样本改了就全部重建。 */
@@ -764,9 +843,20 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     const windowMs = settings.global.windowHours * 3_600_000, gap = bothLive(pair.key) ? LIVE_BASELINE_GAP_MS : 0;
     const built = new BaselineTracker(pair.kind, windowMs, settings.global.minSamples, gap), time = now();
     store.baselineScan(pair.key, time - windowMs, time, gap, point => built.push(point));
+    if (bothLive(pair.key) && !lastLiveAt.has(pair.key)) {
+      const prev = store.latest(pair.key);
+      if (prev) lastLiveAt.set(pair.key, prev.t);
+    }
     trackers.set(pair.key, built);
     warmQueue.delete(pair.key);
     return built;
+  }
+  function queueActiveBaselines(): void {
+    for (const key of activeKeys()) {
+      const pair = pairOf(key);
+      if (!pair || trackers.get(key)?.kind === pair.kind) continue;
+      warmQueue.add(key);
+    }
   }
   /** 页面用的基线：后台循环在跑时不在请求里现读库，没预热的排队交给循环分批做，这次返回 null（页面标「预热中」）。 */
   function trackerForView(pair: PairInfo): BaselineTracker | null {
@@ -849,6 +939,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       runtime.bySymbol = new Map(runtime.markets.map(market => [market.symbol, market]));
       runtime.catalog.ok = now(); runtime.catalog.error = null; runtime.catalog.count = runtime.markets.length;
       rebuildPairs();
+      if ('updateMarkets' in leadTester) leadTester.updateMarkets(leadMarketsSnapshot());
     } catch (error) { runtime.catalog.error = message(error); }
   }
 
@@ -1141,6 +1232,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       const isOpenTradable = !current && decision.kind === 'open' && tradable(pair, params);
       const signalAt = isOpenTradable ? confirmSignalPersistence(pair.key, decision, true, time) : (clearPendingSignal(pair.key), null);
       if (!((isOpenTradable && signalAt !== null) || (decision.kind === 'close' && position))) return current || isOpenTradable ? 'other' : 'none';
+      const prevT = Math.max(latest.get(pair.key)?.t ?? -Infinity, lastLiveAt.get(pair.key) ?? -Infinity);
+      if (sample.t === prevT) return current ? 'other' : 'blocked';
       const apply = tradeDecision({ pair, sample, params, position, baseline, decision, signalAt });
       if (typeof apply === 'string') { pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply); return current ? 'other' : 'blocked'; }
       if (!saveSamples([sample], lastLiveAt)) return current ? 'other' : 'blocked';
@@ -1218,9 +1311,12 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   }
 
   function noteSamples(samples: readonly Sample[]): void {
-    if (historyCache.size && samples.length) {
+    if (samples.length) {
       const changed = new Set(samples.map(sample => sample.symbol));
-      for (const [id, entry] of historyCache) if (changed.has(entry.key)) historyCache.delete(id);
+      for (const sym of changed) historyEpochByPair.set(sym, (historyEpochByPair.get(sym) ?? 0) + 1);
+      if (historyCache.size) {
+        for (const [id, entry] of historyCache) if (changed.has(entry.key)) historyCache.delete(id);
+      }
     }
     for (const sample of samples) {
       const counted = recent.get(sample.symbol);
@@ -1241,6 +1337,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   async function pruneSamples(time: number, stopped: () => boolean): Promise<void> {
     while (!stopped() && store.pruneSamples(time, PRUNE_BATCH) === PRUNE_BATCH) await new Promise(resolve => setImmediate(resolve));
     historyCache.clear();
+    historyEpochAll++;
     store.pruneEvents(time);
     store.pruneAccountSnapshots(time);
     store.pruneEntropyOrderLinks(time);
@@ -1439,7 +1536,68 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     return value;
   }
 
-  function symbolView(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): SymbolView {
+  const historyWorkers = new Set<Worker>();
+  const historyInflight = new Map<string, Promise<History>>();
+  const historyEpochByPair = new Map<string, number>();
+  let historyEpochAll = 0;
+  function cacheHistoryValue(id: string, key: string, from: number, span: number, windowMs: number, time: number,
+    firstSampleAt: number | null, firstInRangeAt: number | null, nextAt: number | null, value: History, hadHit: boolean): History {
+    const expires = Math.min((firstSampleAt ?? Infinity) + span + windowMs, (firstInRangeAt ?? Infinity) + span,
+      nextAt !== null ? nextAt - 1 : Infinity, time + VAR_POLL_MS);
+    if (!hadHit && historyCache.size >= 16) historyCache.delete(historyCache.keys().next().value!);
+    historyCache.set(id, { key, from, expires, value });
+    return value;
+  }
+  function historyAsync(pair: PairInfo, hours: number, time: number, bucket: SizeBucket, entryBps: number): Promise<History> {
+    const span = hours * 3_600_000, from = time - span, windowMs = settings.global.windowHours * 3_600_000;
+    const id = JSON.stringify([pair.key, hours, pair.kind, settings.revision, bucket, entryBps]);
+    const hit = historyCache.get(id);
+    if (hit && from >= hit.from && time <= hit.expires) return Promise.resolve(hit.value);
+    if (!looping || store.file === ':memory:') return Promise.resolve(historyOf(pair, hours, time, bucket, entryBps));
+    const active = historyInflight.get(id);
+    if (active) return active;
+    const startAllEpoch = historyEpochAll;
+    const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
+    const startRevision = settings.revision;
+    const livePair = bothLive(pair.key), gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0, gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
+    const job: HistoryJob = {
+      file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, windowMs,
+      minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
+    };
+    const promise = new Promise<History>((resolve, fail) => {
+      const worker = new Worker(new URL('./history-worker.ts', import.meta.url), { workerData: job, env: {}, execArgv: [] });
+      historyWorkers.add(worker);
+      let result: HistoryWorkerResult | undefined, timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, HISTORY_WORKER_TIMEOUT_MS);
+      timer.unref?.();
+      worker.once('message', msg => { result = msg as HistoryWorkerResult; });
+      worker.once('error', error => {
+        clearTimeout(timer);
+        historyWorkers.delete(worker);
+        fail(error);
+      });
+      worker.once('exit', code => {
+        clearTimeout(timer);
+        historyWorkers.delete(worker);
+        if (timedOut) return fail(new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'));
+        if (code === 0 && result) {
+          const value: History = { points: result.points, samples: result.samples, stats: result.stats };
+          const fresh = startAllEpoch === historyEpochAll
+            && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
+            && startRevision === settings.revision;
+          resolve(fresh
+            ? cacheHistoryValue(id, pair.key, from, span, windowMs, time, result.firstSampleAt, result.firstInRangeAt, result.nextAt, value, Boolean(hit))
+            : value);
+          return;
+        }
+        fail(new Error('历史走势加载未完成'));
+      });
+    }).finally(() => { if (historyInflight.get(id) === promise) historyInflight.delete(id); });
+    historyInflight.set(id, promise);
+    return promise;
+  }
+
+  function parseSymbolArgs(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown) {
     const key = upgradeKey(String(keyRaw ?? ''));
     const pair = key ? pairOf(key) : undefined;
     if (!pair) return reject('unknown_symbol', '不是当前采集中的配对（或该场所组合未开启）');
@@ -1447,12 +1605,15 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 14) reject('invalid_hours', '时长须为 1 到 336 小时');
     const pointsLimit = pointsRaw === undefined || pointsRaw === null || pointsRaw === '' ? 1500 : Number(pointsRaw);
     if (!Number.isInteger(pointsLimit) || pointsLimit < 0 || pointsLimit > 1500) reject('invalid_points', '点数须为 0 到 1500 之间的整数');
-    const time = now(), from = time - hours * 3_600_000;
+    return { pair, hours, pointsLimit };
+  }
+
+  function buildSymbolView(pair: PairInfo, hours: number, pointsLimit: number, time: number, history: History): SymbolView {
+    const from = time - hours * 3_600_000;
     const params = paramsOf(pair.key), bucket = bucketOf(params.notionalUsd);
-    const history = historyOf(pair, hours, time, bucket, params.entryBps);
     const points = pointsLimit === 0 ? [] : pointsLimit < history.points.length ? downsample(history.points, pointsLimit) : history.points;
     const sample = latest.get(pair.key) ?? store.latest(pair.key);
-    const quoted = sample ? spreadOf(sample, bucketOf(params.notionalUsd)) : null;
+    const quoted = sample ? spreadOf(sample, bucket) : null;
     const fees = feesOf(pair);
     const protection = slippageBudgetBps(params, { minNetBps: settings.global.minNetBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 }, quoted ? (quoted.buyA - quoted.sellA) / 2 : 0);
     const plans: OrderPlan[] = sample ? DIRECTIONS.map(direction => orderPlan(pair, sample, direction, params.notionalUsd, protection, time, protection, liveTrader?.firstLeg(pair) ?? 'a')) : [];
@@ -1468,6 +1629,20 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       position: position && current ? { ...position, state: current.state, mark: sample && current.state === 'open' ? markOf(position, sample) : null } : null,
       trades: store.liveClosed(LIVE_TRADES_SCAN).filter(item => item.symbol === pair.key && (item.closedAt ?? 0) >= from).flatMap(item => liveTradeOf(item) ?? []).reverse().slice(-500),
     };
+  }
+
+  function symbolView(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): SymbolView {
+    const { pair, hours, pointsLimit } = parseSymbolArgs(keyRaw, hoursRaw, pointsRaw);
+    const time = now(), params = paramsOf(pair.key), bucket = bucketOf(params.notionalUsd);
+    const history = historyOf(pair, hours, time, bucket, params.entryBps);
+    return buildSymbolView(pair, hours, pointsLimit, time, history);
+  }
+
+  async function symbolViewAsync(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): Promise<SymbolView> {
+    const { pair, hours, pointsLimit } = parseSymbolArgs(keyRaw, hoursRaw, pointsRaw);
+    const time = now(), params = paramsOf(pair.key), bucket = bucketOf(params.notionalUsd);
+    const history = await historyAsync(pair, hours, time, bucket, params.entryBps);
+    return buildSymbolView(pair, hours, pointsLimit, time, history);
   }
 
   /** 一笔已结束的实盘持仓换成详情页的成交行（两腿都开过、都平掉过的才算；没开成、单腿的只在实盘页）。 */
@@ -1626,6 +1801,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
         syncStreams(); rebuildPairs();
       }
       updateDepth();
+      queueActiveBaselines();
       return settings;
     } catch (error) {
       if (error instanceof ParamsError) return reject('invalid_params', error.message);
@@ -1994,7 +2170,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     startStreams(): void { running = true; syncStreams(); },
     pollVar, refreshCatalog, refreshDepth, sampleLive, refreshAccounts, refreshAccountHistory,
     syncEntropyCost: () => entropyCost.sync(true),
-    views: { state, symbol: symbolView, samples: samplesPage, backtest, settings: updateSettings, readiness,
+    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, backtest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
@@ -2017,7 +2193,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     async loop(context: { stopped(): boolean; pause(ms: number): Promise<void> }): Promise<void> {
       running = true; looping = true;
       syncStreams();
-      let nextVar = now() + 5_000, nextPrune = now() + 60_000, nextLive = now() + 10_000;
+      queueActiveBaselines();
+      let nextVar = now() + 5_000, nextPrune = now() + 60_000, nextLive = now() + 10_000, nextCheckpoint = now() + WAL_CHECKPOINT_MS;
       nextAccounts = now() + 1_000;
       nextAccountHistory = now() + 1_500;
       // 停服时中断进行中的请求，不等各自的超时：pause 在停服时立即返回。
@@ -2034,6 +2211,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
         jobs.add(promise);
       };
       try {
+        if (warmQueue.size && !busy.has('warm')) background('warm', () => warmTrackers(() => context.stopped()));
         while (!context.stopped()) {
           const time = now();
           for (const runtime of live.values()) {
@@ -2072,15 +2250,27 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
           if (warmQueue.size && !busy.has('warm')) background('warm', () => warmTrackers(() => context.stopped()));
           if (time >= nextLive) { nextLive = time + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }
           if (time >= nextPrune && !busy.has('prune')) { nextPrune = time + PRUNE_MS; background('prune', () => pruneSamples(time, () => context.stopped())); }
+          if (time >= nextCheckpoint) {
+            nextCheckpoint = time + WAL_CHECKPOINT_MS;
+            if (!liveTrader?.isBusy()) {
+              try { store.checkpointPassive(); } catch (error) { log(`varlighter: WAL 检查点失败：${message(error)}`); }
+            }
+          }
           await context.pause(1_000);
         }
       } finally {
         done = true; running = false; looping = false; clearAllPendingSignals();
         leadTester.close();
         syncStreams();
-        // 停止时掐断在途的下单请求（结果按「不明」落库，重启后先查询再决定，不重发），等这一轮推进收尾后才关库。
+        // 停止时掐断在途的下单请求（结果按「不明」落库，重启后先查询再决定，不重发），等这一轮推进与工作线程收尾后才关库。
         liveStop.abort();
-        await Promise.allSettled([liveTrader?.idle(), orderBencher.idle()]);
+        await Promise.allSettled([
+          liveTrader?.idle(),
+          orderBencher.idle(),
+          'idle' in leadTester ? leadTester.idle() : Promise.resolve(),
+          ...[...historyWorkers].map(w => w.terminate()),
+        ]);
+        historyWorkers.clear();
         await watcher; await Promise.allSettled([...jobs, ...(activeRefresh ? [activeRefresh] : []), entropyCost.idle()]);
       }
     },
@@ -2089,7 +2279,10 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     accounts: () => accountSource(),
     live: () => liveTrader,
     close(): void {
-      running = false; clearAllPendingSignals(); leadTester.close(); if (replayWorker) void replayWorker.terminate(); liveStop.abort();
+      running = false; clearAllPendingSignals(); leadTester.close(); if (replayWorker) void replayWorker.terminate();
+      for (const w of historyWorkers) void w.terminate();
+      historyWorkers.clear();
+      liveStop.abort();
       void orderBencher.idle();
       syncStreams(); store.close();
     },
@@ -2100,25 +2293,4 @@ export type VarLighterEngine = ReturnType<typeof createVarLighterEngine>;
 const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200);
 const fmt = (value: number, digits: number) => Number.isFinite(value) ? value.toFixed(digits) : '-';
 
-/** 按时间等分成不超过 limit 格：每格中间价取均值，卖 A 价差取最大、买 A 价差取最小（保留机会的极值），基线取格内最后一个。 */
-export function downsample<T extends { t: number; mid: number; sellA: number | null; buyA: number | null; median: number | null; sigma: number | null; gapBefore?: boolean }>(points: T[], limit: number): T[] {
-  if (points.length <= limit) return points;
-  const first = points[0].t, span = points.at(-1)!.t - first + 1, result: T[] = [];
-  let index = 0;
-  for (let cell = 0; cell < limit && index < points.length; cell++) {
-    const end = first + span * (cell + 1) / limit;
-    while (index < points.length && points[index].t < end) {
-      const start = index;
-      let mid = 0, sellA: number | null = null, buyA: number | null = null;
-      do {
-        const point = points[index++];
-        mid += point.mid;
-        if (point.sellA !== null) sellA = sellA === null ? point.sellA : Math.max(sellA, point.sellA);
-        if (point.buyA !== null) buyA = buyA === null ? point.buyA : Math.min(buyA, point.buyA);
-      } while (index < points.length && points[index].t < end && !points[index].gapBefore);
-      result.push({ ...points[index - 1], ...(points[start].gapBefore ? { gapBefore: true } : {}),
-        mid: mid / (index - start), sellA, buyA });
-    }
-  }
-  return result;
-}
+export { downsample };

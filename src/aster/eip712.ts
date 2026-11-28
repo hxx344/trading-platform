@@ -1,35 +1,73 @@
-// Ethereum-style signing for ASTER v3: keccak-256, secp256k1 with RFC 6979 nonces and the EIP-712
-// `Message{msg:string}` envelope ASTER verifies. Written without dependencies so the service runs from a bare
-// checkout; `test/contract.test.ts` checks every function against ethers, and the same code signed the real ASTER
-// transfers of the 2.6b probe. The arithmetic is not constant-time. The service signs only on its own host, and
-// nobody outside can time a single signature: requests leave after persistence and network jitter, never
-// immediately after signing. Moving to an audited constant-time library is tracked in docs/plan.md.
+// Ethereum-style signing for ASTER v3 and Hyperliquid: keccak-256, secp256k1 with RFC 6979 nonces and the EIP-712
+// envelopes. Written without dependencies so the service runs from a bare checkout; `test/contract.test.ts` and
+// `test/dex-hyperliquid.test.ts` check every function against ethers and the Hyperliquid SDK. The arithmetic is not
+// constant-time; the service signs only on its own host.
 import { createHmac } from 'node:crypto';
 
-const MASK64 = (1n << 64n) - 1n;
+// 24 个 Keccak-f[1600] 轮常数的低/高 32 位拆分，消除 BigInt 循环分配。
 const ROUND_CONSTANTS = [
   0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n, 0x000000000000808bn, 0x0000000080000001n,
   0x8000000080008081n, 0x8000000000008009n, 0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
   0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n, 0x8000000000008002n, 0x8000000000000080n,
   0x000000000000800an, 0x800000008000000an, 0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
 ];
+const RC_LO = Uint32Array.from(ROUND_CONSTANTS, c => Number(c & 0xffffffffn));
+const RC_HI = Uint32Array.from(ROUND_CONSTANTS, c => Number((c >> 32n) & 0xffffffffn));
 /** Rho rotation of lane x + 5y. */
 const ROTATIONS = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+const PI_TARGET = new Int32Array(25);
+for (let x = 0; x < 5; x++) for (let y = 0; y < 5; y++) PI_TARGET[x + 5 * y] = (y + 5 * ((2 * x + 3 * y) % 5)) * 2;
 const RATE = 136;
+const KECCAK_STATE = new Uint32Array(50);
+const KECCAK_COL_LO = new Uint32Array(5);
+const KECCAK_COL_HI = new Uint32Array(5);
+const KECCAK_MOVED = new Uint32Array(50);
 
-const rotate = (value: bigint, bits: number): bigint => bits === 0 ? value : ((value << BigInt(bits)) | (value >> BigInt(64 - bits))) & MASK64;
-
-function permute(state: bigint[]): void {
-  const column = new Array<bigint>(5), moved = new Array<bigint>(25);
-  for (const constant of ROUND_CONSTANTS) {
-    for (let x = 0; x < 5; x++) column[x] = state[x]! ^ state[x + 5]! ^ state[x + 10]! ^ state[x + 15]! ^ state[x + 20]!;
+function permute(state: Uint32Array): void {
+  const colLo = KECCAK_COL_LO, colHi = KECCAK_COL_HI, moved = KECCAK_MOVED;
+  for (let round = 0; round < 24; round++) {
     for (let x = 0; x < 5; x++) {
-      const mix = column[(x + 4) % 5]! ^ rotate(column[(x + 1) % 5]!, 1);
-      for (let y = 0; y < 25; y += 5) state[x + y] = state[x + y]! ^ mix;
+      const i = x * 2;
+      colLo[x] = state[i]! ^ state[i + 10]! ^ state[i + 20]! ^ state[i + 30]! ^ state[i + 40]!;
+      colHi[x] = state[i + 1]! ^ state[i + 11]! ^ state[i + 21]! ^ state[i + 31]! ^ state[i + 41]!;
     }
-    for (let x = 0; x < 5; x++) for (let y = 0; y < 5; y++) moved[y + 5 * ((2 * x + 3 * y) % 5)] = rotate(state[x + 5 * y]!, ROTATIONS[x + 5 * y]!);
-    for (let y = 0; y < 25; y += 5) for (let x = 0; x < 5; x++) state[x + y] = moved[x + y]! ^ (~moved[(x + 1) % 5 + y]! & MASK64 & moved[(x + 2) % 5 + y]!);
-    state[0] = state[0]! ^ constant;
+    for (let x = 0; x < 5; x++) {
+      const x1 = (x + 1) % 5, x4 = (x + 4) % 5;
+      const rLo = (colLo[x1]! << 1) | (colHi[x1]! >>> 31);
+      const rHi = (colHi[x1]! << 1) | (colLo[x1]! >>> 31);
+      const mixLo = colLo[x4]! ^ rLo, mixHi = colHi[x4]! ^ rHi;
+      for (let y = 0; y < 50; y += 10) {
+        const idx = x * 2 + y;
+        state[idx] ^= mixLo;
+        state[idx + 1] ^= mixHi;
+      }
+    }
+    for (let i = 0; i < 25; i++) {
+      const lo = state[i * 2]!, hi = state[i * 2 + 1]!, rot = ROTATIONS[i]!, dst = PI_TARGET[i]!;
+      if (rot === 0) {
+        moved[dst] = lo;
+        moved[dst + 1] = hi;
+      } else if (rot < 32) {
+        moved[dst] = (lo << rot) | (hi >>> (32 - rot));
+        moved[dst + 1] = (hi << rot) | (lo >>> (32 - rot));
+      } else if (rot === 32) {
+        moved[dst] = hi;
+        moved[dst + 1] = lo;
+      } else {
+        const s = rot - 32;
+        moved[dst] = (hi << s) | (lo >>> (32 - s));
+        moved[dst + 1] = (lo << s) | (hi >>> (32 - s));
+      }
+    }
+    for (let y = 0; y < 50; y += 10) {
+      for (let x = 0; x < 5; x++) {
+        const i = y + x * 2, i1 = y + ((x + 1) % 5) * 2, i2 = y + ((x + 2) % 5) * 2;
+        state[i] = moved[i]! ^ (~moved[i1]! & moved[i2]!);
+        state[i + 1] = moved[i + 1]! ^ (~moved[i1 + 1]! & moved[i2 + 1]!);
+      }
+    }
+    state[0] ^= RC_LO[round]!;
+    state[1] ^= RC_HI[round]!;
   }
 }
 
@@ -38,24 +76,34 @@ export function keccak256(input: Uint8Array): Uint8Array {
   padded.set(input);
   padded[input.length] = padded[input.length]! | 0x01;
   padded[padded.length - 1] = padded[padded.length - 1]! | 0x80;
-  const state = new Array<bigint>(25).fill(0n), view = new DataView(padded.buffer);
+  const state = KECCAK_STATE;
+  state.fill(0);
+  const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
   for (let offset = 0; offset < padded.length; offset += RATE) {
-    for (let lane = 0; lane < RATE / 8; lane++) state[lane] = state[lane]! ^ view.getBigUint64(offset + lane * 8, true);
+    for (let lane = 0; lane < RATE / 8; lane++) {
+      const idx = lane * 2;
+      state[idx] ^= view.getUint32(offset + lane * 8, true);
+      state[idx + 1] ^= view.getUint32(offset + lane * 8 + 4, true);
+    }
     permute(state);
   }
   const out = new Uint8Array(32), result = new DataView(out.buffer);
-  for (let lane = 0; lane < 4; lane++) result.setBigUint64(lane * 8, state[lane]!, true);
+  for (let lane = 0; lane < 4; lane++) {
+    result.setUint32(lane * 8, state[lane * 2]!, true);
+    result.setUint32(lane * 8 + 4, state[lane * 2 + 1]!, true);
+  }
   return out;
 }
 
 const P = 2n ** 256n - 2n ** 32n - 977n;
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-const G: Point = [0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n, 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n];
-type Point = [bigint, bigint] | null;
+const Gx = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+const Gy = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+type JPoint = [bigint, bigint, bigint]; // (X, Y, Z)，无穷远点约定 Z = 0n
 
 const mod = (value: bigint, modulus: bigint): bigint => { const rest = value % modulus; return rest < 0n ? rest + modulus : rest; };
 function inverse(value: bigint, modulus: bigint): bigint {
-  let [low, high, lowCoefficient, highCoefficient] = [mod(value, modulus), modulus, 1n, 0n];
+  let low = mod(value, modulus), high = modulus, lowCoefficient = 1n, highCoefficient = 0n;
   if (low === 0n) throw new RangeError('no inverse');
   while (low > 1n) {
     const quotient = high / low;
@@ -64,22 +112,112 @@ function inverse(value: bigint, modulus: bigint): bigint {
   }
   return mod(lowCoefficient, modulus);
 }
-function addPoints(left: Point, right: Point): Point {
-  if (!left) return right;
-  if (!right) return left;
-  const [x1, y1] = left, [x2, y2] = right;
-  if (x1 === x2 && mod(y1 + y2, P) === 0n) return null;
-  const slope = x1 === x2 ? mod(3n * x1 * x1 * inverse(2n * y1, P), P) : mod((y2 - y1) * inverse(x2 - x1, P), P);
-  const x = mod(slope * slope - x1 - x2, P);
-  return [x, mod(slope * (x1 - x) - y1, P)];
+
+/** secp256k1 (a = 0) Jacobian 点倍。 */
+function doubleJ(X: bigint, Y: bigint, Z: bigint): JPoint {
+  if (Z === 0n || Y === 0n) return [0n, 1n, 0n];
+  const A = mod(X * X, P);
+  const B = mod(Y * Y, P);
+  const C = mod(B * B, P);
+  const D = mod(2n * (mod((X + B) * (X + B), P) - A - C), P);
+  const E = mod(3n * A, P);
+  const F = mod(E * E, P);
+  const X3 = mod(F - 2n * D, P);
+  const Y3 = mod(E * (D - X3) - 8n * C, P);
+  const Z3 = mod(2n * Y * Z, P);
+  return [X3, Y3, Z3];
 }
-function multiply(scalar: bigint, point: Point): Point {
-  let result: Point = null, addend = point;
-  for (let rest = scalar; rest > 0n; rest >>= 1n) {
-    if (rest & 1n) result = addPoints(result, addend);
-    addend = addPoints(addend, addend);
+
+/** secp256k1 Jacobian 点加仿射点（假定 Q = (x2, y2) 非无穷远点）。 */
+function addMixed(X1: bigint, Y1: bigint, Z1: bigint, x2: bigint, y2: bigint): JPoint {
+  if (Z1 === 0n) return [x2, y2, 1n];
+  const Z1Z1 = mod(Z1 * Z1, P);
+  const U2 = mod(x2 * Z1Z1, P);
+  const S2 = mod(y2 * Z1 * Z1Z1, P);
+  const H = mod(U2 - X1, P);
+  const R = mod(S2 - Y1, P);
+  if (H === 0n) return R === 0n ? doubleJ(X1, Y1, Z1) : [0n, 1n, 0n];
+  const HH = mod(H * H, P);
+  const HHH = mod(H * HH, P);
+  const U1HH = mod(X1 * HH, P);
+  const X3 = mod(R * R - HHH - 2n * U1HH, P);
+  const Y3 = mod(R * (U1HH - X3) - Y1 * HHH, P);
+  const Z3 = mod(Z1 * H, P);
+  return [X3, Y3, Z3];
+}
+
+function toAffine(X: bigint, Y: bigint, Z: bigint): [bigint, bigint] | null {
+  if (Z === 0n) return null;
+  const zInv = inverse(Z, P);
+  const zInv2 = mod(zInv * zInv, P);
+  return [mod(X * zInv2, P), mod(Y * zInv2 * zInv, P)];
+}
+
+// 8-bit 固定窗口基点 G 预计算表：32 个字节位 × 255 个非零倍点 = 8,160 个仿射点，使用 Montgomery 批量求逆一次构建。
+const WINDOW_COUNT = 32;
+const WINDOW_ENTRIES = 255;
+let gTable: bigint[] | null = null;
+
+function buildGTable(): bigint[] {
+  const total = WINDOW_COUNT * WINDOW_ENTRIES;
+  const xs = new Array<bigint>(total);
+  const ys = new Array<bigint>(total);
+  const zs = new Array<bigint>(total);
+  const prefix = new Array<bigint>(total);
+  let baseX = Gx, baseY = Gy;
+  let idx = 0;
+  for (let w = 0; w < WINDOW_COUNT; w++) {
+    let curX = baseX, curY = baseY, curZ = 1n;
+    xs[idx] = curX; ys[idx] = curY; zs[idx] = 1n;
+    idx++;
+    for (let d = 2; d <= WINDOW_ENTRIES; d++) {
+      [curX, curY, curZ] = addMixed(curX, curY, curZ, baseX, baseY);
+      xs[idx] = curX; ys[idx] = curY; zs[idx] = curZ;
+      idx++;
+    }
+    if (w + 1 < WINDOW_COUNT) {
+      const [nextX, nextY, nextZ] = addMixed(curX, curY, curZ, baseX, baseY);
+      [baseX, baseY] = toAffine(nextX, nextY, nextZ)!;
+    }
   }
-  return result;
+  prefix[0] = zs[0]!;
+  for (let i = 1; i < total; i++) prefix[i] = mod(prefix[i - 1]! * zs[i]!, P);
+  let invAll = inverse(prefix[total - 1]!, P);
+  const table = new Array<bigint>(total * 2);
+  for (let i = total - 1; i > 0; i--) {
+    const zInv = mod(invAll * prefix[i - 1]!, P);
+    invAll = mod(invAll * zs[i]!, P);
+    const zInv2 = mod(zInv * zInv, P);
+    table[i * 2] = mod(xs[i]! * zInv2, P);
+    table[i * 2 + 1] = mod(ys[i]! * zInv2 * zInv, P);
+  }
+  const zInv2_0 = mod(invAll * invAll, P);
+  table[0] = mod(xs[0]! * zInv2_0, P);
+  table[1] = mod(ys[0]! * zInv2_0 * invAll, P);
+  return table;
+}
+
+function getGTable(): bigint[] {
+  return (gTable ??= buildGTable());
+}
+
+/** 预热 secp256k1 固定基点表（幂等，首次建表约数十毫秒，之后签名可省去冷启动开销）。 */
+export function warmSecp256k1(): void {
+  getGTable();
+}
+
+function multiplyG(scalar: bigint): [bigint, bigint] {
+  const table = getGTable();
+  let X = 0n, Y = 1n, Z = 0n;
+  for (let w = 0, rest = scalar; rest > 0n; w++, rest >>= 8n) {
+    const byte = Number(rest & 0xffn);
+    if (byte === 0) continue;
+    const offset = (w * WINDOW_ENTRIES + (byte - 1)) * 2;
+    [X, Y, Z] = addMixed(X, Y, Z, table[offset]!, table[offset + 1]!);
+  }
+  const affine = toAffine(X, Y, Z);
+  if (!affine) throw new RangeError('标量无效');
+  return affine;
 }
 
 const toBytes = (value: bigint, length = 32): Uint8Array => Uint8Array.from(Buffer.from(value.toString(16).padStart(length * 2, '0'), 'hex'));
@@ -96,7 +234,7 @@ function privateScalar(privateKey: string): bigint {
 
 /** Lower-case address of a private key. */
 export function addressOf(privateKey: string): string {
-  const [x, y] = multiply(privateScalar(privateKey), G)!;
+  const [x, y] = multiplyG(privateScalar(privateKey));
   return hex(keccak256(concat(toBytes(x), toBytes(y))).subarray(12));
 }
 
@@ -122,7 +260,7 @@ function deterministicNonce(digest: Uint8Array, scalar: bigint): bigint {
 export function signDigest(digest: Uint8Array, privateKey: string): string {
   if (digest.length !== 32) throw new TypeError('摘要必须为 32 字节');
   const scalar = privateScalar(privateKey), nonce = deterministicNonce(digest, scalar);
-  const [x, y] = multiply(nonce, G)!;
+  const [x, y] = multiplyG(nonce);
   const r = mod(x, N);
   let s = mod(inverse(nonce, N) * (toBigInt(digest) + r * scalar), N);
   if (r === 0n || s === 0n) throw new RangeError('签名失败');

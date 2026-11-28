@@ -16,8 +16,17 @@ export interface LighterPrivateStatus {
   reconnects: number;
   wsHits: number;
   restFallbacks: number;
+  wsSendHits?: number;
+  wsSendFallbacks?: number;
+  wsSendDisabledUntil?: number | null;
   lastError: string | null;
 }
+
+export type LighterWsSendResult =
+  | { kind: 'unavailable' }
+  | { kind: 'accepted' }
+  | { kind: 'rejected'; code: number; message: string }
+  | { kind: 'unknown'; reason: string };
 
 export interface PrivateOrderEvent {
   clientId: number;
@@ -46,6 +55,7 @@ const CONNECT_TIMEOUT_MS = 15_000;
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
 const RECENT_MAX = 200;
+const WS_SEND_BREAKER_MS = 5 * 60_000;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const numberOf = (value: unknown): number | null => {
@@ -66,6 +76,10 @@ interface PendingWait {
   settled: boolean;
 }
 
+interface PendingTx {
+  resolve: (result: LighterWsSendResult) => void;
+}
+
 export class LighterPrivateStream {
   private socket: SocketLike | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -77,8 +91,10 @@ export class LighterPrivateStream {
   private subscribedAt: number | null = null;
   private auth: { token: string; at: number } | null = null;
   private authPromise: Promise<string> | null = null;
+  private txSeq = 0;
   private readonly recent = new Map<number, PrivateOrderEvent>();
   private readonly waiters = new Map<number, PendingWait>();
+  private readonly pendingTxs = new Map<string, PendingTx>();
   private state: Omit<LighterPrivateStatus, 'venue'> = {
     connected: false,
     subscribed: false,
@@ -87,6 +103,9 @@ export class LighterPrivateStream {
     reconnects: 0,
     wsHits: 0,
     restFallbacks: 0,
+    wsSendHits: 0,
+    wsSendFallbacks: 0,
+    wsSendDisabledUntil: null,
     lastError: null,
   };
 
@@ -107,12 +126,27 @@ export class LighterPrivateStream {
     return !this.closed && this.state.connected && this.state.subscribed;
   }
 
+  canSendTx(): boolean {
+    if (!this.isSubscribed() || this.socket?.readyState !== 1) return false;
+    return this.state.wsSendDisabledUntil === null || this.state.wsSendDisabledUntil === undefined || this.now() >= this.state.wsSendDisabledUntil;
+  }
+
   status(): LighterPrivateStatus {
     return { venue: this.options.venue, ...this.state };
   }
 
   noteRestFallback(): void {
     this.state.restFallbacks++;
+  }
+
+  noteWsSendFallback(): void {
+    this.state.wsSendFallbacks = (this.state.wsSendFallbacks ?? 0) + 1;
+  }
+
+  tripWsSendBreaker(durationMs = WS_SEND_BREAKER_MS, reason?: string): void {
+    const until = this.now() + Math.max(1_000, durationMs);
+    this.state.wsSendDisabledUntil = this.state.wsSendDisabledUntil != null ? Math.max(this.state.wsSendDisabledUntil, until) : until;
+    if (reason) this.state.lastError = this.cleanText(reason);
   }
 
   getRecent(clientId: number): PrivateOrderEvent | null {
@@ -234,6 +268,38 @@ export class LighterPrivateStream {
     return { cancel, wait };
   }
 
+  /** 通过已鉴权私有 WS 直接提交签名交易（jsonapi/sendtx）；发送前未就绪返 unavailable，发出后异常一律 unknown（L039/L212）。 */
+  async sendTx(txType: number, txInfo: string, signal: AbortSignal): Promise<LighterWsSendResult> {
+    if (!this.canSendTx() || signal.aborted) return { kind: 'unavailable' };
+    const socket = this.socket;
+    if (!socket || socket.readyState !== 1) return { kind: 'unavailable' };
+    const id = `tx-${++this.txSeq}`;
+    const frame = JSON.stringify({ type: 'jsonapi/sendtx', data: { id, tx_type: txType, tx_info: txInfo } });
+    return new Promise<LighterWsSendResult>(resolve => {
+      let settled = false;
+      const finish = (result: LighterWsSendResult) => {
+        if (settled) return;
+        settled = true;
+        if (this.pendingTxs.get(id) === entry) this.pendingTxs.delete(id);
+        signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+      const onAbort = () => {
+        finish({ kind: 'unknown', reason: 'WS 发单超时或被中止' });
+      };
+      const entry: PendingTx = { resolve: finish };
+      this.pendingTxs.set(id, entry);
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        socket.send(frame);
+      } catch (error) {
+        finish({ kind: 'unknown', reason: `WS 发单异常：${this.cleanError(error)}` });
+        return;
+      }
+      if (signal.aborted) onAbort();
+    });
+  }
+
   private maskSecrets(text: string): string {
     let masked = text;
     if (this.auth?.token) masked = masked.replaceAll(this.auth.token, '…');
@@ -290,7 +356,12 @@ export class LighterPrivateStream {
   }
 
   private send(payload: unknown): void {
-    if (this.socket?.readyState === 1) this.socket.send(JSON.stringify(payload));
+    if (this.socket?.readyState !== 1) return;
+    try {
+      this.socket.send(JSON.stringify(payload));
+    } catch (error) {
+      this.drop(`私有流发送异常：${this.cleanError(error)}`);
+    }
   }
 
   private tick(): void {
@@ -331,6 +402,46 @@ export class LighterPrivateStream {
       return;
     }
     if (type === 'pong' || type === 'connected') return;
+    // 优先匹配 jsonapi/sendtx 的关联回包，避免单笔拒单/协议错进入全局 error 分支误断私有订阅。
+    const resId = typeof parsed.id === 'string'
+      ? parsed.id
+      : isRecord(parsed.data) && typeof parsed.data.id === 'string'
+        ? parsed.data.id
+        : null;
+    if (resId !== null && this.pendingTxs.has(resId)) {
+      const entry = this.pendingTxs.get(resId)!;
+      this.pendingTxs.delete(resId);
+      const dataObj = isRecord(parsed.data) ? parsed.data : null;
+      const errObj = isRecord(parsed.error) ? parsed.error : dataObj && isRecord(dataObj.error) ? dataObj.error : null;
+      const hasRawError = errObj !== null || parsed.error !== undefined || (dataObj !== null && dataObj.error !== undefined);
+      const code = errObj && typeof errObj.code === 'number' ? errObj.code
+        : typeof parsed.code === 'number' ? parsed.code
+          : dataObj && typeof dataObj.code === 'number' ? dataObj.code
+            : null;
+      if (code === 200 && !hasRawError) {
+        this.state.wsSendHits = (this.state.wsSendHits ?? 0) + 1;
+        entry.resolve({ kind: 'accepted' });
+        return;
+      }
+      const rawMsg = errObj && typeof errObj.message === 'string' ? errObj.message
+        : typeof parsed.message === 'string' ? parsed.message
+          : dataObj && typeof dataObj.message === 'string' ? dataObj.message
+            : typeof parsed.error === 'string' ? parsed.error
+              : dataObj && typeof dataObj.error === 'string' ? dataObj.error
+                : '';
+      const cleanMsg = this.cleanText(rawMsg);
+      if (/unknown type|unsupported|invalid type/i.test(rawMsg)) {
+        this.tripWsSendBreaker(WS_SEND_BREAKER_MS, `WS 下单不被支持（${cleanMsg || 'unknown type'}）`);
+        entry.resolve({ kind: 'unknown', reason: cleanMsg || 'WS 下单不被支持' });
+        return;
+      }
+      if (code !== null && code !== 408 && code !== 499 && ((code >= 20_000 && code < 29_000) || (code >= 400 && code < 500))) {
+        entry.resolve({ kind: 'rejected', code, message: cleanMsg });
+        return;
+      }
+      entry.resolve({ kind: 'unknown', reason: cleanMsg || `WS 下单应答读不懂（code ${code ?? '未知'}）` });
+      return;
+    }
     if (type === 'error' || parsed.error !== undefined) {
       const masked = this.maskSecrets(JSON.stringify(parsed));
       this.state.lastError = scrub(masked);
@@ -420,7 +531,11 @@ export class LighterPrivateStream {
       this.state.lastError = this.cleanText(reason);
       this.state.reconnects++;
     }
-    // 断线时立刻唤醒在等 WS 的下单线程，转入快速 REST 查单而不空等超时。
+    // 断线时立刻唤醒在等 WS 的下单线程，转入快速 REST 查单而不空等超时；发送中的 jsonapi/sendtx 绝不重发，判结果未知。
+    for (const entry of [...this.pendingTxs.values()]) {
+      entry.resolve({ kind: 'unknown', reason: reason ? 'WS 连接断开，结果未知' : 'WS 连接已关闭' });
+    }
+    this.pendingTxs.clear();
     for (const waiter of this.waiters.values()) {
       const wake = waiter.wake;
       waiter.wake = null;

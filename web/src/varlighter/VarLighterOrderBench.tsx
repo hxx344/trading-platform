@@ -363,7 +363,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
             <th>场所 · 标的</th>
             <th>模式 / 连接</th>
             <th className="num">基线 RTT</th>
-            <th className="num">HTTP P50</th>
+            <th className="num">提交耗时 P50</th>
             <th className="num">确认 P50 / P90</th>
             <th className="num">首单 / 预热</th>
             <th className="num">成功 / 拒单 / 异常</th>
@@ -395,7 +395,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
               </td>
               <td>
                 {run.venue === 'entropy'
-                  ? (modeBadge ? <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge> : <span className="vl-dim">未知</span>)
+                  ? <>{modeBadge ? <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge> : <span className="vl-dim">未知</span>}{run.entropyWsReady !== null && run.entropyWsReady !== undefined ? <small>{run.entropyWsReady ? '下单 WS 就绪' : '下单走 HTTP'}</small> : null}</>
                   : <Badge tone={run.privateWsSubscribed ? 'ok' : 'warn'}>{run.privateWsSubscribed ? '私有 WS 已订阅' : 'REST 轮询确认'}</Badge>}
               </td>
               <td className="num">{formatBenchMs(run.infoRttMs)}</td>
@@ -434,7 +434,8 @@ function VenueReadyCard({ venue, activeVenue }: { venue: OrderBenchVenueView; ac
     </div>
     <div className="vl-bench-venue-meta">
       {venue.venue === 'entropy'
-        ? <span>账户模式：{modeBadge ? <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge> : <span className="vl-dim">待探测（运行一次测速或等待账户读取）</span>}</span>
+        ? <><span>账户模式：{modeBadge ? <Badge tone={modeBadge.tone}>{modeBadge.label}</Badge> : <span className="vl-dim">待探测（运行一次测速或等待账户读取）</span>}</span>
+            <small>下单通道：<Badge tone={venue.entropyWsReady ? 'ok' : ''}>{venue.entropyWsReady ? 'WS 就绪' : '按需连接'}</Badge></small></>
         : <span>私有回报流：<Badge tone={venue.privateWsSubscribed ? 'ok' : ''}>{venue.privateWsSubscribed ? 'WS 已订阅' : '按需启用'}</Badge></span>}
       <small>可用标的 {venue.markets.length} 个（报价新鲜 {freshCount} 个）</small>
       {venue.venueProblem ? <small className="vl-warn">不可测速：{venue.venueProblem}</small> : null}
@@ -484,9 +485,9 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
         foot={run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}
       />
       <Metric
-        label="HTTP 提交 P50"
+        label="提交耗时 P50"
         value={formatBenchMs(summary.httpMs?.p50)}
-        foot={summary.httpMs ? `P90 ${summary.httpMs.p90} · 均值 ${summary.httpMs.mean} ms（${summary.httpMs.min}–${summary.httpMs.max}）` : '暂无成功探针'}
+        foot={summary.httpMs ? `P90 ${summary.httpMs.p90} · 均值 ${summary.httpMs.mean} ms（${summary.httpMs.min}–${summary.httpMs.max}）${summary.submitTransports ? ` · WS ${summary.submitTransports.ws} / HTTP ${summary.submitTransports.http}` : ''}` : '暂无成功探针'}
       />
       <Metric
         label="全链路确认 P50"
@@ -496,7 +497,7 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
       <Metric
         label="首单 vs 预热中位"
         value={`${formatBenchMs(summary.coldTotalMs)} / ${formatBenchMs(summary.warmMedianTotalMs)}`}
-        foot={summary.warmMedianHttpMs !== null ? `预热 HTTP 中位 ${summary.warmMedianHttpMs} ms` : '仅 1 笔或暂无预热样本'}
+        foot={summary.warmMedianHttpMs !== null ? `预热提交中位 ${summary.warmMedianHttpMs} ms` : '仅 1 笔或暂无预热样本'}
       />
       <Metric
         label="探针分布"
@@ -507,7 +508,9 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
       <Metric
         label={run.venue === 'entropy' ? 'Entropy 账户模式' : 'Lighter 回报通道'}
         value={run.venue === 'entropy' ? entropyAccountModeShort(run.accountMode) : (run.privateWsSubscribed ? '私有 WS 已订阅' : 'REST 轮询')}
-        foot={run.venue === 'entropy' ? (run.accountModeLabel ?? run.accountMode ?? 'userAbstraction 状态') : '发送与撤单确认通道'}
+        foot={run.venue === 'entropy'
+          ? `${run.accountModeLabel ?? run.accountMode ?? 'userAbstraction 状态'}${run.entropyWsReady === true ? ' · 下单 WS 就绪' : run.entropyWsReady === false ? ' · 下单走 HTTP' : ''}`
+          : '发送与撤单确认通道'}
       />
     </div>
 
@@ -520,9 +523,9 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
           <th className="num">限价 / 数量</th>
           <th className="num">名义</th>
           <th className="num">准备</th>
-          <th className="num">HTTP</th>
+          <th className="num">提交</th>
           <th className="num">总确认</th>
-          <th>来源</th>
+          <th>提交 / 确认</th>
           <th>分类</th>
           <th>回执与自编号</th>
         </tr>
@@ -539,7 +542,7 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
             <td className="num">{formatBenchMs(probe.prepMs)}</td>
             <td className="num">{formatBenchMs(probe.httpMs)}</td>
             <td className="num">{formatBenchMs(probe.totalMs)}</td>
-            <td>{probe.confirmSource ?? '—'}</td>
+            <td>{probe.submitTransport ? `${probe.submitTransport.toUpperCase()} / ` : ''}{probe.confirmSource ?? '—'}</td>
             <td><Badge tone={badge.tone}>{badge.label}</Badge></td>
             <td className="wrap">{probe.status}<small>clientId {probe.clientId}{probe.cloid ? ` · ${probe.cloid.slice(0, 10)}…` : ''}</small></td>
           </tr>;

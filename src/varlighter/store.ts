@@ -126,6 +126,17 @@ export function prepareSampleRange(db: DatabaseSync) {
   const oldRange = db.prepare(`SELECT ${OLD_COLUMNS.join(', ')} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
   return (symbol: string, from: number, to: number): Generator<Sample> => mergedRange(selectRange, oldRange, symbol, from, to, fromLegRow, row => fromOldRow(row as OldRow, symbol));
 }
+export function prepareSampleAfterAt(db: DatabaseSync) {
+  const selectNext = db.prepare('SELECT MIN(t) AS next FROM leg_samples WHERE symbol = ? AND t > ?');
+  const oldNext = db.prepare('SELECT MIN(t) AS next FROM samples WHERE symbol = ? AND t > ?');
+  return (symbol: string, after: number): number | null => {
+    const old = legacyKeyOf(symbol);
+    const a = (selectNext.get(symbol, after) as { next: number | null } | undefined)?.next;
+    const b = old ? (oldNext.get(old, after) as { next: number | null } | undefined)?.next : null;
+    if (typeof a === 'number' && typeof b === 'number') return Math.min(a, b);
+    return typeof a === 'number' ? a : typeof b === 'number' ? b : null;
+  };
+}
 
 // ---- 基线只用到的列（预热基线时不读整行） ----
 const BASELINE_COLUMNS = 't, regime, ratio, a_bid0, a_ask0, b_bid0, b_ask0';
@@ -139,7 +150,7 @@ export interface LiveSummaryRow { symbol: string; day: number; reason: string; t
 export function openVarLighterStore(file: string) {
   const db = new DatabaseSync(file);
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA journal_size_limit=4194304;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA journal_size_limit=4194304; PRAGMA wal_autocheckpoint=0;
     CREATE TABLE IF NOT EXISTS samples (symbol TEXT NOT NULL, t INTEGER NOT NULL, received_at INTEGER NOT NULL, regime TEXT NOT NULL,
       var_mark REAL NOT NULL, var_bid0 REAL NOT NULL, var_ask0 REAL NOT NULL, var_bid1k REAL NOT NULL, var_ask1k REAL NOT NULL, var_bid100k REAL, var_ask100k REAL, var_funding REAL,
       rh_at INTEGER NOT NULL, rh_bid0 REAL NOT NULL, rh_ask0 REAL NOT NULL, rh_mark REAL, rh_index REAL, rh_funding REAL, rh_bid1k REAL, rh_ask1k REAL, rh_bid100k REAL, rh_ask100k REAL,
@@ -544,6 +555,10 @@ export function openVarLighterStore(file: string) {
         if (positions || trades || parsedSettings !== null) insertEvent.run(at, 'migrate', null, `已升级为两腿口径：持仓 ${positions} 笔、成交 ${trades} 笔${skipped ? `，${skipped} 条无法识别未迁移` : ''}`);
         return result;
       });
+    },
+    checkpointPassive(): { busy: number; log: number; checkpointed: number } {
+      const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy: number; log: number; checkpointed: number } | undefined;
+      return { busy: row?.busy ?? 0, log: row?.log ?? 0, checkpointed: row?.checkpointed ?? 0 };
     },
     close(): void { db.close(); },
   };

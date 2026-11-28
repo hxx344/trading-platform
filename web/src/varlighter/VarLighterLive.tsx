@@ -148,13 +148,19 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
       <Metric label="实盘持仓" value={`${view.positions.length} / ${saved.limits.maxOpen} 笔`} foot={`单笔 ≤ ${usd(saved.limits.perTradeUsd, 0)}`} />
     </section>
     {view.lastSkip ? <p className="vl-note">最近一次没有开仓：{stampText(view.lastSkip.at)} {pairLabel(view.lastSkip.symbol).symbol}（{pairLabel(view.lastSkip.symbol).short}），{view.lastSkip.reason}</p> : null}
-    {(view.privateStreams.lighter || view.privateStreams.rh || view.skipStats.total > 0) ? <div className="vl-live-status">
+    {(view.privateStreams.lighter || view.privateStreams.rh || view.entropyExec || view.skipStats.total > 0) ? <div className="vl-live-status">
       {(['lighter', 'rh'] as const).map(venue => {
         const st = view.privateStreams[venue];
         if (!st) return null;
         const label = st.subscribed ? 'WS 已订阅' : st.connected ? 'WS 连接中' : 'WS 未连';
-        return <span key={venue} className="muted"><Badge tone={st.subscribed ? 'ok' : 'warn'}>{view.venueNames[venue]} {label}</Badge> 命中 {st.wsHits} · 回退 {st.restFallbacks}{st.reconnects ? ` · 重连 ${st.reconnects}` : ''}{st.lastError ? `（${st.lastError}）` : ''}</span>;
+        const sendText = (st.wsSendHits ?? 0) > 0 || (st.wsSendFallbacks ?? 0) > 0 ? ` · 发单 WS ${st.wsSendHits ?? 0}/HTTP ${st.wsSendFallbacks ?? 0}` : '';
+        return <span key={venue} className="muted"><Badge tone={st.subscribed ? 'ok' : 'warn'}>{view.venueNames[venue]} {label}</Badge> 命中 {st.wsHits} · 回退 {st.restFallbacks}{sendText}{st.reconnects ? ` · 重连 ${st.reconnects}` : ''}{st.lastError ? `（${st.lastError}）` : ''}</span>;
       })}
+      {view.entropyExec ? <span className="muted">
+        <Badge tone={view.entropyExec.connected && !(view.entropyExec.wsSendDisabledUntil && view.entropyExec.wsSendDisabledUntil > view.now) ? 'ok' : 'warn'}>
+          {view.venueNames.entropy} {view.entropyExec.wsSendDisabledUntil && view.entropyExec.wsSendDisabledUntil > view.now ? 'WS 熔断转 HTTP' : view.entropyExec.connected ? 'WS 下单就绪' : 'WS 未连'}
+        </Badge> 发单 WS {view.entropyExec.wsSendHits} · 回退 HTTP {view.entropyExec.wsSendFallbacks}{view.entropyExec.reconnects ? ` · 重连 ${view.entropyExec.reconnects}` : ''}{view.entropyExec.lastError ? `（${view.entropyExec.lastError}）` : ''}
+      </span> : null}
       {view.skipStats.total > 0 ? <span className="muted">今日跳过 {view.skipStats.total} 次（{Object.entries(view.skipStats.byReason).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k, n]) => `${k} ${n}`).join(' · ')}）</span> : null}
     </div> : null}
     <h3 className="vl-live-sub">实盘配对</h3>

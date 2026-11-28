@@ -560,7 +560,10 @@ export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): Lead
   };
 }
 
-if (!isMainThread && parentPort) {
+const isAnalyzeJob = (data: unknown): data is LeadAnalyzeJob =>
+  Boolean(data && typeof data === 'object' && typeof (data as LeadAnalyzeJob).file === 'string' && typeof (data as LeadAnalyzeJob).symbol === 'string' && !('leadStoreFile' in (data as object)));
+
+if (!isMainThread && parentPort && isAnalyzeJob(workerData)) {
   const job = workerData as LeadAnalyzeJob;
   const db = new DatabaseSync(job.file, { readOnly: true });
   try {

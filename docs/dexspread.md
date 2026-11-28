@@ -1235,3 +1235,36 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - 已运行：本机 `pnpm check`；本机公共行情实测（28.1）。测试只在 CI 跑，本机没有跑；三轮独立审查与各次分支 CI 运行见 [reviews/2026-11-29-dexspread-lighter-ticker.md](reviews/2026-11-29-dexspread-lighter-ticker.md)。
 - 新增用例：`test/lighter-book-top.test.ts`「ticker 一档」四条（ticker 抢先、旧盘口批次不覆盖、盘口追上与超过、撮合时间倒退、盘口重订与未同步；无效 ticker 作废、退订与断线清空；1 秒上限到期由 `market_stats` 或盘口消息改回、抢先期间只改标记价、撮合时间异常偏大；盘口卡住重订时不拿旧价盖回、定时检查到期改回）；`test/dex-lead.test.ts` 第 7b 段（领先流的先后取舍、1 秒上限、撮合时间异常偏大）；`test/varlighter.test.ts` 两处订阅列表断言加上 ticker。
 - 没有运行：真实账户联调。待实测项登记在 [live-results.md](live-results.md)。
+
+
+## 29. 阶段 1 快速下单通道与主循环去阻塞（v0.126.0，R3，回滚版本 v0.125.0）
+
+### 29.1 改动范围与实际实现
+
+1. **零外部依赖快速 EIP-712 签名（[src/aster/eip712.ts](../src/aster/eip712.ts)）**
+   - 改写 Keccak-256（`Uint32Array` 原地状态与轮函数）及 secp256k1 签名链路：采用 Jacobian 坐标、8-bit 固定基点 `G` 预计算表与 Montgomery 批量求逆，导出 `warmSecp256k1()` 在进程预热阶段完成基点表初始化，避免首单现场构表开销。
+2. **持久化 WS 快速下单通道（[src/varlighter/entropy-exec.ts](../src/varlighter/entropy-exec.ts)、[src/varlighter/lighter-private.ts](../src/varlighter/lighter-private.ts)、[src/varlighter/orders.ts](../src/varlighter/orders.ts)）**
+   - 新增独立 `EntropyExecStream` 持久化下单连接（`method: "post"`、`request: { type: "action" }`），与行情流 `HyperliquidStream` 解耦；严格遵守 L039/L212，仅在 `socket.send()` 之前通道不可用时回退 HTTP，发送失败抛错进入 `drop()`，绝不重发 `unknown`；顶层 `channel === 'error'` 触发不支持熔断；不使用 `AbortSignal.any`（L206）。
+   - 在 `LighterPrivateStream` 上新增 `jsonapi/sendtx` 提交能力（`canSendTx()`、`sendTx()`、`noteWsSendFallback()`、`tripWsSendBreaker()`，记录 `wsSendHits`/`wsSendFallbacks`/`wsSendDisabledUntil`）；发送前不可用才退回 HTTP，`408`/`499` 不计为显式拒单，`code === 200` 且 `!hasRawError`（含字符串或原始 `error`）才判为 `accepted`。
+   - `orders.ts` 导出 `OrderSubmitTransport`，为 `VenueTrader` 增加可选 `warm()`：非阻塞预热 `warmSecp256k1()`、`perpDexs`、Lighter WASM `signer()`、认证 `token()` 与 `nextNonce`；`engine.ts` 的 `syncPrivateStreams()` 通过 `setImmediate` 预热并在回调内复核最新密钥、停机状态及 `warmedTraderId`，避免旧回调关闭新流或复用旧签名器。
+3. **实盘状态机与存储热路径优化（[src/varlighter/live.ts](../src/varlighter/live.ts)、[src/varlighter/store.ts](../src/varlighter/store.ts)、[src/varlighter/stats.ts](../src/varlighter/stats.ts)）**
+   - `live.ts` 开仓改为单次 `saveLiveIntent` 打开并纳入 `unsavedDrafts` 与 `#9` 异常回滚保护；`onOrderSent` 在发起 `place()` 后记录；`busy` 分支先 `store.saveLive(position)` 再写入 `active.set()`；`drive()` 收紧为有界 16 轮 `dirty` 重扫并通过 `reschedulePending` 衔接后续 microtask，且纳入 `isBusy()` 与 `idle()` 等待范围。保留 `store.liveNetSince(dayStart(...))` 每次现读语义（不缓存当日净额）。
+   - `store.ts` 关闭 SQLite `wal_autocheckpoint=0`，新增 `prepareSampleAfterAt()` 与 `checkpointPassive()`；`engine.ts` 每 30 秒仅在 `!liveTrader?.isBusy()` 时执行 `PASSIVE` 检查点，`queueActiveBaselines()` 异步排队重算；`evaluatePushPair` 保持第 18 节先 `saveSamples` 再 `apply()` 的崩溃一致性顺序，并补充 O(1) `prevT` 同刻去重。`stats.ts` 抽离共享 `downsample()`。
+4. **重计算与测速 Worker 隔离及界面遥测（[src/varlighter/history-worker.ts](../src/varlighter/history-worker.ts)、[src/varlighter/lead-runtime-worker.ts](../src/varlighter/lead-runtime-worker.ts)、[src/varlighter/lead-worker.ts](../src/varlighter/lead-worker.ts)、[src/dex/host.ts](../src/dex/host.ts)、[src/varlighter/order-bench.ts](../src/varlighter/order-bench.ts)、`web/src/varlighter/`）**
+   - 新增只读 `history-worker.ts` 承接 `views.symbolAsync` 历史视图计算（7.5 秒超时、在途去重），以 `historyEpochAll`/`historyEpochByPair`/`startRevision` 与时间窗校验防止并发采样期间的旧结果写穿 `historyCache`；`engine.loop()` `finally` 统一终止挂起的 `historyWorkers`。
+   - 新增 `lead-runtime-worker.ts` 将领跑测速的 9 条 WebSocket 连接与 `lead.sqlite` 写入移出 DEX 主事件循环：子线程使用 `proxyEnvOnly()`（L211），跨越 Worker 边界保留 `LeadError` 与 `ParamsError`，`close()` 后拒绝新 RPC 为 503 且 `idle()` 等到 `exit`/`terminate` 完成；`lead-worker.ts` 补充 `isAnalyzeJob(workerData)` 守卫防止被 `lead-streams.ts` 间接导入时执行 `DatabaseSync(undefined)`。
+   - `host.ts` 改为异步转发 `views.symbolAsync` 与测速代理；`order-bench.ts` 接入 `warm?.(baseSig)` 并返回 `submitTransports` 与 `entropyWsReady`；页面 [VarLighterLive.tsx](../web/src/varlighter/VarLighterLive.tsx)、[VarLighterOrderBench.tsx](../web/src/varlighter/VarLighterOrderBench.tsx)、[varlighter-form.ts](../web/src/varlighter/varlighter-form.ts) 增加通道标识（兼容无 `submitTransport` 的历史记录），下单测速表头统一为 `提交耗时 P50`。
+
+### 29.2 影响面与回滚
+
+- 无数据库 schema 或迁移脚本变更，无配置文件字段破坏性变更；旧版数据库可直接在 `v0.125.0` 与 `v0.126.0` 间切换。
+- 若实盘发现异常，直接回退到 **`v0.125.0`** 即可恢复纯 HTTP 下单与主线程领跑测速/历史计算。
+
+### 29.3 暂缓事项
+
+- 将 DEX 价差热路径进一步迁移为独立 Rust/N-API 模块或独立进程：先以本阶段纯 Node/Worker 隔离后的实盘 `prepMs`/`httpMs`、WS 命中率与事件循环占用指标为依据，确认仍有明显收益后再单立阶段实施。
+
+### 29.4 相关记录
+
+- R3 审查记录：[2026-11-29-dexspread-fast-order-pipeline.md](reviews/2026-11-29-dexspread-fast-order-pipeline.md)
+- 待实测条目：[live-results.md](live-results.md)

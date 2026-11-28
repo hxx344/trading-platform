@@ -76,7 +76,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
   const engine = (): VarLighterEngine => holder.engine ?? (() => { throw new VarLighterError(503, 'unavailable', `Var/Lighter 模块不可用：${holder.error ?? '未启动'}`); })();
   return {
     state: () => engine().views.state(),
-    symbol: (symbol, hours, points) => engine().views.symbol(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
+    symbol: (symbol, hours, points) => engine().views.symbolAsync(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     samples: (symbol, after, limit) => engine().views.samples(symbol, after, limit),
     backtest: body => engine().views.backtest(body),
     readiness: () => engine().views.readiness(),
@@ -191,7 +191,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
   const { method, path } = request, query = new URLSearchParams(request.query), body = request.body ?? null;
   try {
     if (method === 'GET' && path === 'state') return { status: 200, body: views.state() };
-    if (method === 'GET' && path === 'symbol') return { status: 200, body: views.symbol(query.get('symbol'), query.get('hours'), query.get('points')) };
+    if (method === 'GET' && path === 'symbol') return { status: 200, body: await views.symbol(query.get('symbol'), query.get('hours'), query.get('points')) };
     if (method === 'GET' && path === 'samples') return { status: 200, body: views.samples(query.get('symbol'), query.get('after'), query.get('limit')) };
     if (method === 'GET' && path === 'readiness') return { status: 200, body: views.readiness() };
     if (method === 'GET' && path === 'accounts') return { status: 200, body: views.accounts(parseAccountsQuery(query)) };
@@ -208,7 +208,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
     if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit')) };
     if (method === 'POST' && path === 'entropy-cost/sync') return { status: 200, body: await views.entropyCostSync() };
-    if (method === 'GET' && path === 'lead') return { status: 200, body: views.lead({ compact: parseLeadCompact(query), fetchCatalog: request.noFetch !== true }) };
+    if (method === 'GET' && path === 'lead') return { status: 200, body: await views.lead({ compact: parseLeadCompact(query), fetchCatalog: request.noFetch !== true }) };
     if (method === 'GET' && path === 'lead/analyze') {
       const { body: reqBody, events, series } = parseLeadAnalyzeQuery(query);
       const result = await views.leadAnalyze(reqBody) as LeadAnalyzeView;
@@ -221,11 +221,11 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
         },
       };
     }
-    if (method === 'POST' && path === 'lead/watchers/add') return { status: 200, body: views.leadAddWatcher(body) };
-    if (method === 'POST' && path === 'lead/watchers/toggle') return { status: 200, body: views.leadToggleWatcher(body) };
-    if (method === 'POST' && path === 'lead/watchers/remove') return { status: 200, body: views.leadRemoveWatcher(body) };
+    if (method === 'POST' && path === 'lead/watchers/add') return { status: 200, body: await views.leadAddWatcher(body) };
+    if (method === 'POST' && path === 'lead/watchers/toggle') return { status: 200, body: await views.leadToggleWatcher(body) };
+    if (method === 'POST' && path === 'lead/watchers/remove') return { status: 200, body: await views.leadRemoveWatcher(body) };
     if (method === 'POST' && path === 'lead/analyze') return { status: 200, body: await views.leadAnalyze(body) };
-    if (method === 'POST' && path === 'lead/clear') return { status: 200, body: views.leadClear(body) };
+    if (method === 'POST' && path === 'lead/clear') return { status: 200, body: await views.leadClear(body) };
     if (method === 'POST' && path === 'lead/catalog') return { status: 200, body: await views.leadRefreshCatalog() };
     if (method === 'GET' && path === 'order-bench') return { status: 200, body: views.orderBench() };
     if (method === 'POST' && path === 'order-bench/start') return { status: 200, body: views.orderBenchStart(body) };

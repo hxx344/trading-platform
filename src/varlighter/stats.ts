@@ -176,3 +176,26 @@ export function suggestedEntryBps(stats: RegimeStats): number | null {
   if (stats.costMedian === null || stats.deviation95 === null) return null;
   return Math.max(5, Math.round(stats.deviation95 - stats.costMedian / 2));
 }
+
+/** 按时间等分成不超过 limit 格：每格中间价取均值，卖 A 价差取最大、买 A 价差取最小（保留机会的极值），基线取格内最后一个。 */
+export function downsample<T extends { t: number; mid: number; sellA: number | null; buyA: number | null; median: number | null; sigma: number | null; gapBefore?: boolean }>(points: T[], limit: number): T[] {
+  if (points.length <= limit) return points;
+  const first = points[0].t, span = points.at(-1)!.t - first + 1, result: T[] = [];
+  let index = 0;
+  for (let cell = 0; cell < limit && index < points.length; cell++) {
+    const end = first + span * (cell + 1) / limit;
+    while (index < points.length && points[index].t < end) {
+      const start = index;
+      let mid = 0, sellA: number | null = null, buyA: number | null = null;
+      do {
+        const point = points[index++];
+        mid += point.mid;
+        if (point.sellA !== null) sellA = sellA === null ? point.sellA : Math.max(sellA, point.sellA);
+        if (point.buyA !== null) buyA = buyA === null ? point.buyA : Math.min(buyA, point.buyA);
+      } while (index < points.length && points[index].t < end && !points[index].gapBefore);
+      result.push({ ...points[index - 1], ...(points[start].gapBefore ? { gapBefore: true } : {}),
+        mid: mid / (index - start), sellA, buyA });
+    }
+  }
+  return result;
+}

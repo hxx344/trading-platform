@@ -3,7 +3,7 @@
 // 行情都是假的：WebSocket 由测试替换，不连任何外部服务。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BOOK_TOP_SILENT_MS, LighterStream, TOP_MAX_AGE_MS, type SocketLike } from '../src/varlighter/feeds.ts';
+import { BOOK_TOP_SILENT_MS, LighterStream, TICKER_AHEAD_MS, TOP_MAX_AGE_MS, type SocketLike } from '../src/varlighter/feeds.ts';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z');
 
@@ -452,5 +452,53 @@ test('ticker 无效或盘口消息不带撮合时间时只用盘口：倒挂、�
     h.state.clock += 10_000;
     assert.equal(h.top(), null, '断线后没有一档');
     assert.deepEqual(h.top(1, before), [99.97, 100.03], '断线前的时刻仍可回看');
+  } finally { h.stream.close(); }
+});
+
+test('ticker 压过盘口最多 1 秒：到期后由 market_stats 或下一条盘口消息改回盘口的一档，撮合时间异常偏大的 ticker 不会一直挡住后面的', () => {
+  const h = harness();
+  const ticker = tickerOf(h);
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
+    h.state.clock += 100;
+    h.book('subscribed', { code: 0, bids: [h.level('99.95'), h.level('99.9')], asks: [h.level('100.05')], nonce: 1, last_updated_at: 1_000 });
+    h.tops.length = 0;
+    h.state.clock += 10;
+    ticker('99.96', '100.05', 2_000);
+    assert.deepEqual(h.top(), [99.96, 100.05]);
+
+    // ticker 抢先期间 market_stats 只改标记价：买卖价不动，不多通知。
+    h.state.clock += 200;
+    h.stats('update', { 1: { mark_price: '100.2' } });
+    assert.deepEqual(h.top(), [99.96, 100.05]);
+    assert.equal(h.stream.topAt(1, h.state.clock)!.mark, 100.2);
+    assert.deepEqual(h.tops, [1]);
+
+    // 盘口一直没追上（如那一批净变化为空）：ticker 收到满 1 秒后，下一条 market_stats 把一档改回盘口的。
+    h.state.clock += TICKER_AHEAD_MS - 200;
+    h.stats('update', { 1: { mark_price: '100.25' } });
+    assert.deepEqual(h.top(), [99.96, 100.05], '刚好 1 秒仍有效');
+    h.state.clock += 1;
+    h.stats('update', { 1: { mark_price: '100.3' } });
+    assert.deepEqual(h.top(), [99.95, 100.05], '过期后回到盘口的一档');
+    assert.equal(h.stream.topAt(1, h.state.clock)!.mark, 100.3);
+    assert.deepEqual(h.tops, [1, 1]);
+
+    // 下一条盘口消息也一样：撮合时间仍比 ticker 早，但 ticker 已过期。
+    ticker('99.97', '100.05', 3_000);
+    assert.deepEqual(h.top(), [99.97, 100.05]);
+    h.state.clock += TICKER_AHEAD_MS + 1;
+    h.book('update', { bids: [h.level('99.5')], asks: [], begin_nonce: 1, nonce: 2, last_updated_at: 2_500 });
+    assert.deepEqual(h.top(), [99.95, 100.05]);
+
+    // 撮合时间异常偏大的一条：有效期内挡住撮合时间更早的，过期后正常的 ticker 照收。
+    ticker('99.98', '100.05', 8_000_000_000_000_000);
+    assert.deepEqual(h.top(), [99.98, 100.05]);
+    ticker('99.96', '100.05', 4_000);
+    assert.deepEqual(h.top(), [99.98, 100.05]);
+    h.state.clock += TICKER_AHEAD_MS + 1;
+    ticker('99.96', '100.05', 4_000);
+    assert.deepEqual(h.top(), [99.96, 100.05]);
+    assert.equal(h.tops.length, 6);
   } finally { h.stream.close(); }
 });

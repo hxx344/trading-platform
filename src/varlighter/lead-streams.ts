@@ -584,11 +584,12 @@ function trimSide(levels: Map<number, number>, descending: boolean): number {
   return kept.at(-1)![0];
 }
 
+const LIGHTER_TICKER_AHEAD_MS = 1_000;
+
 /**
  * Lighter（主网 / RH）单市场实时最优买卖价流：`order_book/{marketId}` 增量盘口（O(1) 维护最优档）加 `ticker/{marketId}`。
  * 盘口增量约 50 毫秒攒一批，ticker 在一档变化时立即推；两者都带撮合时间 last_updated_at，谁的更晚用谁的，旧的一条不发。
  */
-const LIGHTER_TICKER_AHEAD_MS = 1_000;
 export class LighterOrderBookTopStream extends BaseLeadStream {
   private readonly marketId: number;
   private readonly bids = new Map<number, number>();

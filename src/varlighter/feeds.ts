@@ -95,6 +95,8 @@ const HISTORY_MS = 12 * 60_000;
 export const STATS_REFRESH_MS = 60_000;
 /** 一档状态最近一次确认（变化或快照）距对齐时刻不超过这个值才可用。 */
 export const TOP_MAX_AGE_MS = STATS_REFRESH_MS + 15_000;
+/** ticker 的一档最多压过盘口这么久（按本机收到时刻）：正常时盘口约 50 毫秒追上；ticker 漏推、卡住或撮合时间异常时到期回到盘口的一档。 */
+export const TICKER_AHEAD_MS = 1_000;
 /** 这么久没有任何消息就认为连接已断，主动重连。 */
 const SILENCE_MS = 20_000;
 /** 发起连接后这么久还没连上就放弃重连。 */
@@ -513,7 +515,8 @@ export class LighterStream implements LiveStream {
     const updatedAt = Number.isSafeInteger(value.last_updated_at) ? value.last_updated_at as number : Number.isSafeInteger(updated) ? updated as number : null;
     const seen = this.tickers.get(id);
     if (bid === null || ask === null || !(bid > 0 && bid < ask) || updatedAt === null) this.tickers.delete(id);
-    else if (seen && updatedAt < seen.updatedAt) return;
+    // 已有那条还在有效期内才挡撮合时间倒退的：一条撮合时间异常偏大的 ticker 不会一直挡住后面正常的。
+    else if (seen && updatedAt < seen.updatedAt && now - seen.at <= TICKER_AHEAD_MS) return;
     else this.tickers.set(id, { bid, ask, updatedAt, at: now });
     const book = this.books.get(id);
     if (book) this.syncBookTop(id, book, now, true);
@@ -523,11 +526,15 @@ export class LighterStream implements LiveStream {
    * 把已同步盘口的最优买卖价记成这个市场的一档；倒挂、一侧为空或还没有进行中的区间时不用盘口的（退回 market_stats 的）。
    * ticker 的撮合时间比盘口最近一条的晚时，盘口这一批还没到，买卖价先取 ticker 的；盘口追上后取盘口的。
    */
+  private aheadTicker(id: number, book: LighterBook, now: number): LighterTicker | null {
+    const ticker = this.tickers.get(id);
+    return ticker && book.updatedAt !== null && ticker.updatedAt > book.updatedAt && now - ticker.at <= TICKER_AHEAD_MS ? ticker : null;
+  }
+
   private syncBookTop(id: number, book: LighterBook, now: number, fromTicker = false): void {
     if (this.topSegments.at(-1)?.end !== null) return;
     if (!book.synced || book.bestBid === null || book.bestAsk === null || book.bestBid >= book.bestAsk || now - book.lastAt > TOP_MAX_AGE_MS) { this.releaseBookTop(id); return; }
-    const ticker = this.tickers.get(id);
-    const ahead = ticker && book.updatedAt !== null && ticker.updatedAt > book.updatedAt && now - ticker.at <= TOP_MAX_AGE_MS ? ticker : null;
+    const ahead = this.aheadTicker(id, book, now);
     const bid = ahead ? ahead.bid : book.bestBid, ask = ahead ? ahead.ask : book.bestAsk, confirmedAt = ahead ? ahead.at : book.lastAt;
     // 只有盘口自己的消息才算「盘口动了」：ticker 触发的不清核对记录。
     if (!fromTicker) this.statsChecked.delete(id);
@@ -586,6 +593,9 @@ export class LighterStream implements LiveStream {
         this.statsChecked.set(id, quoted);
         this.resyncBook(id, '盘口没有跟上一档的变化，重新订阅');
       } else if (age > TOP_MAX_AGE_MS) this.releaseBookTop(id);
+      // ticker 过了有效期而盘口没有新消息来触发（如那一批净变化为空）：这里把一档改回盘口的。
+      const ticker = this.tickers.get(id);
+      if (ticker && now - ticker.at > TICKER_AHEAD_MS) { this.tickers.delete(id); this.syncBookTop(id, book, now, true); }
     }
     const previous = this.current.get(id), fromBook = this.bookTops.has(id) && previous !== undefined;
     const rate = field('current_funding_rate');
@@ -595,7 +605,7 @@ export class LighterStream implements LiveStream {
       funding: rate === undefined ? previous?.funding ?? null : rate === null ? null : rate / 100,
     };
     const changed = !previous || previous.bid !== next.bid || previous.ask !== next.ask || previous.mark !== next.mark || previous.index !== next.index || previous.funding !== next.funding;
-    if (changed || (snapshot && !fromBook)) this.recordTop(id, next, now, fromBook ? book!.lastAt : now);
+    if (changed || (snapshot && !fromBook)) this.recordTop(id, next, now, fromBook ? this.aheadTicker(id, book!, now)?.at ?? book!.lastAt : now);
   }
 
   private drop(reason: string | null): void {

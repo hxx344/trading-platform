@@ -273,8 +273,19 @@ export class LighterPrivateStream {
     if (!this.canSendTx() || signal.aborted) return { kind: 'unavailable' };
     const socket = this.socket;
     if (!socket || socket.readyState !== 1) return { kind: 'unavailable' };
+    if (typeof txInfo !== 'string' || !Number.isSafeInteger(txType) || txType < 0) return { kind: 'unavailable' };
+    const trimmed = txInfo.trim();
+    // Lighter WS jsonapi/sendtx 要求 data.tx_info 为 JSON 对象（区别于 REST form 的 JSON 字符串）；发送前校验避免发错格式。
+    if (!trimmed.startsWith('{')) return { kind: 'unavailable' };
+    let parsedTxInfo: unknown;
+    try {
+      parsedTxInfo = JSON.parse(trimmed);
+    } catch {
+      return { kind: 'unavailable' };
+    }
+    if (!isRecord(parsedTxInfo)) return { kind: 'unavailable' };
     const id = `tx-${++this.txSeq}`;
-    const frame = JSON.stringify({ type: 'jsonapi/sendtx', data: { id, tx_type: txType, tx_info: txInfo } });
+    const frame = `{"type":"jsonapi/sendtx","data":{"id":${JSON.stringify(id)},"tx_type":${txType},"tx_info":${trimmed}}}`;
     return new Promise<LighterWsSendResult>(resolve => {
       let settled = false;
       const finish = (result: LighterWsSendResult) => {

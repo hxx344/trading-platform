@@ -982,10 +982,13 @@ test('LighterPrivateStream 与 createLighterTrader(wsSendTx)：jsonapi/sendtx �
     const pWsOk = trader.place(order(market('lighter', 7), 6002), signalFor);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(sendTxHttpCalls, 1, '走 WS jsonapi/sendtx 不应发 HTTP /sendTx');
-    const txFrame = s1.sent.map(raw => JSON.parse(raw)).find(m => m.type === 'jsonapi/sendtx') as { type: string; data: { id: string; tx_type: number } };
+    const txFrame = s1.sent.map(raw => JSON.parse(raw)).find(m => m.type === 'jsonapi/sendtx') as { type: string; data: { id: string; tx_type: number; tx_info: unknown } };
     assert.ok(txFrame, '应发送 jsonapi/sendtx 帧');
     assert.equal(txFrame.data.tx_type, 14);
-    s1.push({ type: 'jsonapi/sendtx_resp', data: { id: txFrame.data.id, code: 200 } });
+    assert.equal(typeof txFrame.data.tx_info, 'object');
+    assert.ok(txFrame.data.tx_info !== null && !Array.isArray(txFrame.data.tx_info));
+    assert.deepEqual(txFrame.data.tx_info, { cid: 6002, nonce: 201 });
+    s1.push({ type: 'jsonapi/sendtx', id: txFrame.data.id, code: 200, tx_hash: '0xabc' });
     await new Promise(resolve => setImmediate(resolve));
     s1.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 91, client_order_index: 6002, market_index: 7, status: 'filled', filled_base_amount: '0.5', filled_quote_amount: '50.1' }] } });
     const wsOk = await pWsOk;
@@ -1106,6 +1109,50 @@ test('R3 回归：Lighter 408/非对象error 保持 unknown，Entropy channel=er
     const txStr = s1.sent.map(raw => JSON.parse(raw)).filter(m => m.type === 'jsonapi/sendtx').at(-1) as { data: { id: string } };
     s1.push({ id: txStr.data.id, code: 200, error: 'rate limit' });
     unknownOnly(await pStrErr, 'Lighter WS code=200 带字符串 error 保持 unknown');
+
+    // txInfo 非法 JSON / 非对象 / 非安全非负整数 txType 时，发送前直接返 unavailable 退回 HTTP，不发坏帧
+    const sentBeforeBad = s1.sent.length;
+    assert.deepEqual(await priv.sendTx(14, 'not-json', signalFor()), { kind: 'unavailable' });
+    assert.deepEqual(await priv.sendTx(14, '[]', signalFor()), { kind: 'unavailable' });
+    assert.deepEqual(await priv.sendTx(14, '{bad', signalFor()), { kind: 'unavailable' });
+    assert.deepEqual(await priv.sendTx(14, '{"a":1}{}', signalFor()), { kind: 'unavailable' });
+    assert.deepEqual(await priv.sendTx(1.5, '{"a":1}', signalFor()), { kind: 'unavailable' });
+    assert.deepEqual(await priv.sendTx(-1, '{"a":1}', signalFor()), { kind: 'unavailable' });
+    assert.equal(s1.sent.length, sentBeforeBad);
+
+    // 首尾带空白的合法 txInfo 对象能去空白嵌入 data.tx_info 并被正常受理
+    const pTrimOk = priv.sendTx(14, '  {"cid":99}  ', signalFor());
+    const trimFrame = JSON.parse(s1.sent.at(-1)!) as { data: { id: string; tx_info: unknown } };
+    assert.deepEqual(trimFrame.data.tx_info, { cid: 99 });
+    s1.push({ type: 'jsonapi/sendtx', id: trimFrame.data.id, code: 200 });
+    assert.deepEqual(await pTrimOk, { kind: 'accepted' });
+
+    // txInfo 非法时 createLighterTrader 自动退回 HTTP /sendTx 且计入 wsSendFallbacks
+    let badFallbackHttp = 0;
+    const prevFallbacks = priv.status().wsSendFallbacks ?? 0;
+    const badTrader = createLighterTrader({
+      venue: 'lighter',
+      key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+      now: () => clock,
+      signer: async () => ({
+        signCreateOrder: () => ({ txType: 14, txInfo: 'not-object', txHash: '0x1' }),
+        createAuthToken: d => `tok-${d}`,
+      }),
+      privateStream: priv,
+      wsWaitMs: 0,
+      wsSendTx: true,
+      fetchImpl: async url => {
+        if (url.includes('/nextNonce')) return json({ code: 200, nonce: 2 });
+        if (url.includes('/sendTx')) { badFallbackHttp++; return json({ code: 21502, message: 'rejected' }); }
+        return json({ code: 200, orders: [] });
+      },
+    });
+    const sentBeforePlace = s1.sent.length;
+    const fbOutcome = await badTrader.place(order(market('lighter', 7), 7003), signalFor);
+    assert.equal(fbOutcome.submitTransport, 'http');
+    assert.equal(badFallbackHttp, 1);
+    assert.equal(s1.sent.length, sentBeforePlace);
+    assert.equal(priv.status().wsSendFallbacks, prevFallbacks + 1);
 
     // tick 心跳 send() 抛错不产生未捕获异常且进入重连
     sendThrow = true;

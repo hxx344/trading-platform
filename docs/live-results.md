@@ -208,7 +208,7 @@
 
 只在本机公共行情（主网 BTC/ETH/NVDA、RH BTC）与单元测试上验证过，没有在服务器与真实账户上核对。上线后经只读 MCP 的 `varlighter` 核对：
 
-- 服务器上 ticker 相对盘口的领先是否与本机实测（中位 29–45 毫秒）一致；RH 上除 BTC 外的市场 ticker 是否正常推送、是否带 `last_updated_at`。
+- 服务器上 ticker 相对盘口的领先是否与本机实测（中位 29–45 毫秒）一致；RH 上除 BTC 外的市场 ticker 是否正常推送、是否带 `last_updated_at`；各市场上 ticker 与盘口的 `last_updated_at` 是否同一时钟，盘口批次的值是否不小于批内最后一次一档变化的撮合时间。
 - 一档变化变多后，`view=live` 跳过统计里「对冲腿静默期」的次数与 `sources.push.recheck` 各项相对升级前的变化；开仓次数与第一腿成交率的净变化。
 - DEX 价差服务的事件循环延迟与 `onTop` 判断耗时是否因推送变多而上升。
 - 领先测量页里 Lighter 新出现的交易所时间差是否合理。

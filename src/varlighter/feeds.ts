@@ -524,10 +524,6 @@ export class LighterStream implements LiveStream {
   }
 
   /**
-   * 把已同步盘口的最优买卖价记成这个市场的一档；倒挂、一侧为空或还没有进行中的区间时不用盘口的（退回 market_stats 的）。
-   * ticker 的撮合时间比盘口最近一条的晚时，盘口这一批还没到，买卖价先取 ticker 的；盘口追上后取盘口的。
-   */
-  /**
    * ticker 过了有效期而盘口没有新消息来触发（如那一批净变化为空）：删掉它，一档改回盘口的。每条 market_stats 与每次定时检查都调。
    * 盘口重新取当前的（刚重订过的是新对象），且只在一档此刻仍取自盘口时才改：已退回 market_stats 的不拿盘口的旧价盖回去。
    */
@@ -539,11 +535,16 @@ export class LighterStream implements LiveStream {
     if (book?.synced && this.bookTops.has(id)) this.syncBookTop(id, book, now, true);
   }
 
+  /** 此刻压过盘口的 ticker：撮合时间比盘口最近一条的晚，且本机收到不超过 TICKER_AHEAD_MS；没有就是 null。 */
   private aheadTicker(id: number, book: LighterBook, now: number): LighterTicker | null {
     const ticker = this.tickers.get(id);
     return ticker && book.updatedAt !== null && ticker.updatedAt > book.updatedAt && now - ticker.at <= TICKER_AHEAD_MS ? ticker : null;
   }
 
+  /**
+   * 把已同步盘口的最优买卖价记成这个市场的一档；倒挂、一侧为空或还没有进行中的区间时不用盘口的（退回 market_stats 的）。
+   * ticker 的撮合时间比盘口最近一条的晚时，盘口这一批还没到，买卖价先取 ticker 的；盘口追上后取盘口的。
+   */
   private syncBookTop(id: number, book: LighterBook, now: number, fromTicker = false): void {
     if (this.topSegments.at(-1)?.end !== null) return;
     if (!book.synced || book.bestBid === null || book.bestAsk === null || book.bestBid >= book.bestAsk || now - book.lastAt > TOP_MAX_AGE_MS) { this.releaseBookTop(id); return; }

@@ -429,6 +429,13 @@ test('7 个领先源 + 3 个 DEX 目标低延迟 WS 流：协议解析、单边�
     mono += 1_500;
     tkBook('update', { begin_nonce: 4, nonce: 5, last_updated_at: 3_300_000, bids: [{ price: '99.99', size: '1' }], asks: [] });
     assert.deepEqual(tkTicks.at(-1), [99.99, 100.05, null]);
+    // 撮合时间异常偏大的 ticker：1 秒内挡住撮合时间更早的，过期后正常的照收。
+    tkTop('99.9', '100.1', 8_000_000_000_000_000);
+    tkTop('99.91', '100.1', 6_000_000);
+    assert.deepEqual(tkTicks.at(-1), [99.9, 100.1, 8_000_000_000_000]);
+    mono += 1_001;
+    tkTop('99.91', '100.1', 6_000_000);
+    assert.deepEqual(tkTicks.at(-1), [99.91, 100.1, 6_000]);
     tk.close();
 
     const deadStatuses: [boolean, string | null, number][] = [];

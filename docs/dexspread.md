@@ -1221,6 +1221,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - 涉及 `src/varlighter/feeds.ts`、`src/varlighter/lead-streams.ts`。没有库表、状态键、设置项、接口与页面改动；每个已订盘口的市场多一个 WS 订阅（每个场所最多 10 个市场）。
 - **一档变化事件变多**（约 2–3 倍）：`onTop` 推送判断更频繁；Lighter 作对冲腿时，第 24 节的对冲腿静默期（`hedgeQuietMs`，默认 300 毫秒）因「刚变过价」被挡下的次数会增加，由第 25 节的静默期满复判兜住。信号到达提早约 30–45 毫秒。两者对开仓次数的净影响没有实测，登记在 [live-results.md](live-results.md)。
 - 下单限价、风控、提交前复核读到的 Lighter 一档都更新得更早，判断逻辑不变。ticker 报的一档若与盘口不一致（交易所侧异常），最多持续到盘口批次追上为止（约 50 毫秒）；盘口一直不追上（ticker 漏推而盘口那一批净变化为空、或 ticker 撮合时间异常偏大）时，最多到 ticker 收到后 1 秒再加一个定时检查周期。
+- 盘口频道自己卡住而 ticker 正常时（盘口静默、还没到 15 秒重订）：每条 ticker 把一档改成新价，1 秒后没有新的 ticker 又改回盘口的旧价，来回各算一次一档变化。升级前这段时间一档一直是旧价；改回的那一次会被对冲腿静默期挡一下，偏保守，上线核对时不要当成抖动。
 - 回滚到 v0.124.0：不需要额外步骤。
 
 ### 28.4 本次不做（登记）
@@ -1231,6 +1232,6 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ### 28.5 验证
 
-- 已运行：本机 `pnpm check`；本机公共行情实测（28.1）。测试只在 CI 跑，本机没有跑，分支 CI 运行与审查记录见 [reviews/2026-11-29-dexspread-lighter-ticker.md](reviews/2026-11-29-dexspread-lighter-ticker.md)。
-- 新增用例：`test/lighter-book-top.test.ts`「ticker 一档」两条（ticker 抢先、旧盘口批次不覆盖、盘口追上与超过、撮合时间倒退、盘口重订与未同步、无效 ticker 作废、退订与断线清空）；`test/dex-lead.test.ts` 第 7b 段（领先流的先后取舍与 1 秒上限）；`test/varlighter.test.ts` 两处订阅列表断言加上 ticker。
+- 已运行：本机 `pnpm check`；本机公共行情实测（28.1）。测试只在 CI 跑，本机没有跑；三轮独立审查与各次分支 CI 运行见 [reviews/2026-11-29-dexspread-lighter-ticker.md](reviews/2026-11-29-dexspread-lighter-ticker.md)。
+- 新增用例：`test/lighter-book-top.test.ts`「ticker 一档」四条（ticker 抢先、旧盘口批次不覆盖、盘口追上与超过、撮合时间倒退、盘口重订与未同步；无效 ticker 作废、退订与断线清空；1 秒上限到期由 `market_stats` 或盘口消息改回、抢先期间只改标记价、撮合时间异常偏大；盘口卡住重订时不拿旧价盖回、定时检查到期改回）；`test/dex-lead.test.ts` 第 7b 段（领先流的先后取舍、1 秒上限、撮合时间异常偏大）；`test/varlighter.test.ts` 两处订阅列表断言加上 ticker。
 - 没有运行：真实账户联调。待实测项登记在 [live-results.md](live-results.md)。

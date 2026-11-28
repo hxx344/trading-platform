@@ -1733,7 +1733,9 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   }
 
   function downsampleCurve<T>(points: readonly T[], max: number): T[] {
+    if (max <= 0) return [];
     if (points.length <= max) return [...points];
+    if (max === 1) return [points.at(-1)!];
     const result: T[] = [points[0]!];
     const step = (points.length - 1) / (max - 1);
     for (let index = 1; index < max - 1; index++) result.push(points[Math.round(index * step)]!);
@@ -1744,11 +1746,12 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   function buildCombinedEquityCurve(
     configured: readonly KeyVenue[],
     byVenue: ReadonlyMap<KeyVenue, readonly { t: number; equity: number }[]>,
+    maxPoints = ACCOUNT_CURVE_POINTS_MAX,
   ): { points: { t: number; equity: number }[]; complete: boolean } {
     if (!configured.length) return { points: [], complete: false };
     if (configured.length === 1) {
       const single = byVenue.get(configured[0]!) ?? [];
-      return { points: downsampleCurve(single, ACCOUNT_CURVE_POINTS_MAX), complete: single.length >= 2 };
+      return { points: downsampleCurve(single, maxPoints), complete: single.length >= 2 };
     }
     const allTimes: number[] = [];
     for (const venue of configured) {
@@ -1778,10 +1781,30 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       }
       if (ok) points.push({ t, equity: sum });
     }
-    return { points: downsampleCurve(points, ACCOUNT_CURVE_POINTS_MAX), complete: points.length >= 2 };
+    return { points: downsampleCurve(points, maxPoints), complete: points.length >= 2 };
   }
 
-  function accountsView(): AccountsView {
+  const boundedInt = (raw: unknown, name: string, min: number, max: number, fallback: number): number => {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    let value: number;
+    if (typeof raw === 'number') value = raw;
+    else if (typeof raw === 'string' && /^\d{1,3}$/.test(raw)) value = Number(raw);
+    else return reject('invalid_params', `${name} 须为 ${min}–${max} 的整数`);
+    if (!Number.isSafeInteger(value) || value < min || value > max) return reject('invalid_params', `${name} 须为 ${min}–${max} 的整数`);
+    return value;
+  };
+  const optionalFlag = (raw: unknown, name: string, fallback = true): boolean => {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    if (raw === true || raw === '1') return true;
+    if (raw === false || raw === '0') return false;
+    return reject('invalid_params', `${name} 须为 0 或 1`);
+  };
+
+  function accountsView(options?: { trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
+    const tradesLimit = boundedInt(options?.trades, 'trades', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
+    const fundingLimit = boundedInt(options?.funding, 'funding', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
+    const pointsLimit = boundedInt(options?.points, 'points', 0, ACCOUNT_CURVE_POINTS_MAX, ACCOUNT_CURVE_POINTS_MAX);
+    const includeLive = optionalFlag(options?.live, 'live', true);
     const time = now(), cutoff = time - ACCOUNT_HISTORY_WINDOW_MS;
     const { accounts, problem } = accountSource();
     const configured = problem ? [] : configuredVenues(accounts);
@@ -1842,8 +1865,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
         tradesTruncated: histSnap?.tradesTruncated ?? false,
         fundingTruncated: histSnap?.fundingTruncated ?? false,
         summary,
-        equityCurve: downsampleCurve(rawCurve, ACCOUNT_CURVE_POINTS_MAX),
-        pnlCurve: downsampleCurve(histSnap?.pnlSeries ?? [], ACCOUNT_CURVE_POINTS_MAX),
+        equityCurve: downsampleCurve(rawCurve, pointsLimit),
+        pnlCurve: downsampleCurve(histSnap?.pnlSeries ?? [], pointsLimit),
       });
 
       if (snap) {
@@ -1885,7 +1908,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     const feeList = withHistory.filter(item => !item.tradesError && item.summary.feeUsd !== null);
     const realizedList = withHistory.filter(item => !item.tradesError && item.summary.realizedPnlUsd !== null);
     const fundingSummaryList = withHistory.filter(item => !item.fundingError && item.summary.fundingUsd !== null);
-    const combinedCurve = buildCombinedEquityCurve(configured, curveByVenue);
+    const combinedCurve = buildCombinedEquityCurve(configured, curveByVenue, pointsLimit);
     const liveData = liveTrader?.view() ?? null;
     const elapsedSinceRefresh = time - lastManualRefreshAt;
     const cooldownMs = elapsedSinceRefresh >= 0 && elapsedSinceRefresh < ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS
@@ -1929,11 +1952,11 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       },
       venues,
       positions: positionsList,
-      trades: tradesList.slice(0, ACCOUNT_HISTORY_LIMIT),
-      funding: fundingList.slice(0, ACCOUNT_HISTORY_LIMIT),
+      trades: tradesList.slice(0, tradesLimit),
+      funding: fundingList.slice(0, fundingLimit),
       equityCurve: combinedCurve.points,
       equityComplete: combinedCurve.complete,
-      liveTrades: liveData?.trades ?? [],
+      liveTrades: includeLive ? (liveData?.trades ?? []) : [],
       venueNames: VENUE_NAMES,
     };
   }
@@ -1976,7 +1999,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
       entropyCostSync: () => entropyCost.sync(true),
-      lead: (options?: { compact?: boolean }) => leadTester.view(options),
+      lead: (options?: { compact?: boolean; fetchCatalog?: boolean }) => leadTester.view(options),
       leadAddWatcher: (body: unknown) => leadTester.addWatcher(body),
       leadToggleWatcher: (body: unknown) => leadTester.toggleWatcher(body),
       leadRemoveWatcher: (body: unknown) => leadTester.removeWatcher(body),

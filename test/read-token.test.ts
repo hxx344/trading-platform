@@ -14,6 +14,7 @@ import { createOndoModule } from '../src/service/ondo.ts';
 import type { UpdateView } from '../src/service/update-types.ts';
 import { ONDO_MM_DEFAULTS } from '../src/vendor/ondo/mm.mjs';
 import type { OndoClient } from '../src/vendor/ondo/client.mjs';
+import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const TOKEN = 'read-token-access-0001';
@@ -148,7 +149,10 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/varlighter/order-bench', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/order-bench/start', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/order-bench?foo=1', 'http://x')), false);
-    assert.equal(readTokenAllows(new URL('/api/varlighter/accounts', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/accounts', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/accounts?trades=10&funding=5&points=0&live=0', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/accounts?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/accounts/refresh', 'http://x')), false);
   } finally { await s.close(); }
 });
 
@@ -667,7 +671,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     assert.deepEqual(fullHost.connections.map(row => row.id), ['streams', 'okx']);
   } finally { await s.close(); }
 
-  // varlighter 只读路由与 portfolio 范围、脱敏及 accounts 拦截的端到端校验：
+  // varlighter 只读路由与 portfolio 范围、脱敏及零外网请求的端到端校验：
   const vl = await start({
     extra: {
       varlighter: {
@@ -675,13 +679,28 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
           ? { status: 200, body: { settings: { on: true }, accountIndex: 123456, wallet: ADDRESS, positions: [{ id: 'l-1', symbol: 'lighter:NVDA|entropy:NVDA', orders: [{ role: 'openA', confirmSource: 'ws' }] }] } }
           : req.path === 'entropy-cost'
             ? { status: 200, body: { configured: true, accountIndex: 123456, records: [] } }
-            : req.path === 'lead'
-              ? { status: 200, body: { watchers: [{ symbol: 'NVDA' }], note: ADDRESS } }
-              : req.path === 'lead/analyze'
-                ? { status: 200, body: { symbol: 'NVDA', eventCount: 1, wallet: ADDRESS } }
-                : req.path === 'order-bench'
-                  ? { status: 200, body: { history: [], active: null, wallet: ADDRESS, accountIndex: 123456 } }
-                  : { status: 404, body: { code: 'not_found' } },
+            : req.path === 'accounts'
+              ? {
+                  status: 200,
+                  body: {
+                    keysProblem: '读取 https://api.example.com/secret?k=1 失败 10.0.0.8',
+                    signerProblem: '主机 192.168.1.9 无签名器',
+                    accountIndex: 123456,
+                    wallet: ADDRESS,
+                    venues: [{ venue: 'entropy', tradesError: 'http://10.0.0.2:9000/err', fundingError: 'http://10.0.0.3/f', pnlError: '10.0.0.4:80' }],
+                    trades: [{ id: `entropy:${HASH}:1:buy:1`, venue: 'entropy', symbol: 'NVDA' }],
+                    funding: [{ id: `entropy-f:${HASH}:io:NVDA:2`, venue: 'entropy', symbol: 'NVDA' }],
+                    liveTrades: [{ id: 'p-1', status: 'closed', blocker: 'http://10.0.0.6/b', orders: [{ role: 'openA', status: '拒单 https://proxy.internal/x 10.0.0.7' }] }],
+                    halt: 'http://10.0.0.9/halt',
+                  },
+                }
+              : req.path === 'lead'
+                ? { status: 200, body: { watchers: [{ symbol: 'NVDA' }], note: ADDRESS, status: 'ok' } }
+                : req.path === 'lead/analyze'
+                  ? { status: 200, body: { symbol: 'NVDA', eventCount: 1, wallet: ADDRESS } }
+                  : req.path === 'order-bench'
+                    ? { status: 200, body: { history: [{ status: 'completed', probes: [{ status: '异常 https://e.local/p 10.0.0.5' }] }], active: null, wallet: ADDRESS, accountIndex: 123456, keysProblem: 'http://10.0.0.5/k', venues: [{ venue: 'entropy', venueProblem: 'ws://192.168.0.1/ws' }] } }
+                    : { status: 404, body: { code: 'not_found' } },
       },
     },
   });
@@ -690,6 +709,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     const portToken = await vl.generate(['portfolio'], '组合');
     for (const p of [
       '/api/varlighter/live',
+      '/api/varlighter/accounts?trades=5&points=0&live=1',
       '/api/varlighter/entropy-cost?from=0&limit=10',
       '/api/varlighter/lead?compact=1',
       '/api/varlighter/lead/analyze?symbol=NVDA&hours=6&events=30&series=0',
@@ -701,9 +721,50 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       const ok = await vl.read(portToken, p);
       assert.equal(ok.status, 200, p);
       const bodyText = await ok.text();
-      assert.ok(!bodyText.includes('123456') && !bodyText.includes(ADDRESS), `${p} 应答已脱敏`);
+      assert.ok(!bodyText.includes('123456') && !bodyText.includes(ADDRESS) && !bodyText.includes(HASH), `${p} 应答已脱敏`);
+      assert.doesNotMatch(bodyText, /https?:\/\/|wss?:\/\/|10\.0\.0\.|192\.168\./, `${p} 诊断 URL/IP 已脱敏`);
+      if (p.includes('lead?')) assert.equal((JSON.parse(bodyText) as { status: string }).status, 'ok', '正常枚举 status 保留');
     }
-    assert.equal((await vl.read(portToken, '/api/varlighter/accounts')).status, 403);
+    assert.equal((await vl.read(portToken, '/api/varlighter/accounts/refresh', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
     assert.equal((await vl.read(portToken, '/api/varlighter/order-bench/start', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
   } finally { await vl.close(); }
+
+  // 真实引擎挂载下：只读令牌读 GET /api/varlighter/lead（含无参数或 compact=0）、accounts?live=1 与 samples 均绝不触发外网请求；页面会话读 lead 则触发。
+  const leadDir = mkdtempSync(join(tmpdir(), 'tp-read-token-lead-'));
+  let fetchCalls = 0;
+  let holder: ReturnType<typeof openVarLighter> | undefined;
+  try {
+    holder = openVarLighter(leadDir, {
+      now: () => 50_000,
+      fetchImpl: (async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ symbols: [], code: '0', data: [], retCode: 0, result: { list: [] } }), { status: 200 });
+      }) as unknown as typeof fetch,
+    }, () => {});
+    const forward = localDexForward(varLighterViews(holder), () => {});
+    const leadSrv = await start({ extra: { varlighter: forward } });
+    try {
+      const portToken = await leadSrv.generate(['portfolio'], '组合');
+      for (const path of [
+        '/api/varlighter/lead',
+        '/api/varlighter/lead?compact=0',
+        '/api/varlighter/lead?compact=1',
+        '/api/varlighter/accounts?trades=10&funding=10&points=0&live=1',
+        '/api/varlighter/samples?symbol=lighter:NVDA|entropy:NVDA&after=0&limit=10',
+      ]) {
+        const tokenRes = await leadSrv.read(portToken, path);
+        assert.equal(tokenRes.status, 200, path);
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(fetchCalls, 0, '只读令牌读 lead / accounts / samples 均不得触发外部目录或交易所请求');
+
+      const sessionRes = await fetch(`${leadSrv.base}/api/varlighter/lead`, { headers: { cookie: leadSrv.cookie } });
+      assert.equal(sessionRes.status, 200);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(fetchCalls >= 1, '页面会话读 GET /api/varlighter/lead 照常按需拉取参考目录');
+    } finally { await leadSrv.close(); }
+  } finally {
+    try { holder?.engine?.close(); } catch { /* ignore */ }
+    rmSync(leadDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });

@@ -1055,6 +1055,17 @@ test('领先测速只读 MCP 接口：compact=1 略去全量目录并跳过冷�
     assert.deepEqual(compactView.dexCatalogs, { lighter: [], rh: [], entropy: [] });
     for (const src of Object.values(compactView.catalog.contracts)) assert.deepEqual(src, []);
 
+    // noFetch=true 时即使 compact=0（展开目录视图），也绝不得触发任何参考源目录网络拉取
+    const noFetchExpand = await forward.page({ method: 'GET', path: 'lead', query: [['compact', '0']], noFetch: true });
+    assert.equal(noFetchExpand.status, 200);
+    assert.equal(catalogFetches, 0, 'noFetch=true 时 compact=0 不得触发参考源目录网络拉取');
+
+    // 页面会话（不带 noFetch）且 compact=0 时按需拉取参考源目录
+    const sessionExpand = await forward.page({ method: 'GET', path: 'lead', query: [['compact', '0']] });
+    assert.equal(sessionExpand.status, 200);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(catalogFetches >= 1, '非 noFetch 的 compact=0 应照常触发目录拉取');
+
     const badCompact = await forward.page({ method: 'GET', path: 'lead', query: [['compact', '2']] });
     assert.equal(badCompact.status, 400);
     const unknownParam = await forward.page({ method: 'GET', path: 'lead', query: [['foo', '1']] });

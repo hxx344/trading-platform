@@ -64,10 +64,14 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args] of [
-      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'entropy_cost' }],
+      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'readiness' }],
+      ['varlighter', { view: 'accounts' }], ['varlighter', { view: 'accounts', trades: 10, funding: 5, points: 20, includeLive: true }],
+      ['varlighter', { view: 'samples', symbol: 'rh:AAPL' }], ['varlighter', { view: 'samples', symbol: 'lighter:BTC|entropy:BTC', after: 1000, limit: 25 }],
+      ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'entropy_cost', from: 1000, to: 2000, limit: 10 }],
       ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', hours: 48 }], ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', points: 100 }],
       ['varlighter', { view: 'symbol', symbol: 'lighter:SOL|rh:ETH@0.05' }],
-      ['varlighter', { view: 'lead' }], ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 6, events: 20, series: 0 }], ['varlighter', { view: 'order_bench' }],
+      ['varlighter', { view: 'lead' }], ['varlighter', { view: 'lead', includeCatalog: true }],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 6, events: 20, series: 0 }], ['varlighter', { view: 'order_bench' }],
       ['host_status', {}], ['market_quotes', {}], ['market_quotes', { market: 'goldoil' }], ['news', { view: 'moves' }],
     ] as const) {
       const answer = await call(get, name, args);
@@ -77,11 +81,23 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     // 校验新视图精确请求的查询路径
     const paths: string[] = [];
     const recGet: Get = async path => { paths.push(path); return { ok: true }; };
+    await call(recGet, 'varlighter', { view: 'accounts' });
+    await call(recGet, 'varlighter', { view: 'accounts', trades: 12, funding: 0, points: 30, includeLive: true });
+    await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL' });
+    await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL', after: 555, limit: 200 });
+    await call(recGet, 'varlighter', { view: 'entropy_cost', from: 10, to: 20, limit: 5 });
     await call(recGet, 'varlighter', { view: 'lead' });
+    await call(recGet, 'varlighter', { view: 'lead', includeCatalog: true });
     await call(recGet, 'varlighter', { view: 'lead_analyze', symbol: 'nvda', leadSource: 'binance_equity', from: 1000, to: 2000, events: 15, series: 10 });
     await call(recGet, 'varlighter', { view: 'order_bench' });
     assert.deepEqual(paths, [
+      '/api/varlighter/accounts?trades=50&funding=50&points=0&live=0',
+      '/api/varlighter/accounts?trades=12&funding=0&points=30&live=1',
+      '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=0&limit=100',
+      '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=555&limit=200',
+      '/api/varlighter/entropy-cost?from=10&to=20&limit=5',
       '/api/varlighter/lead?compact=1',
+      '/api/varlighter/lead?compact=0',
       '/api/varlighter/lead/analyze?symbol=NVDA&leadSource=binance_equity&from=1000&to=2000&events=15&series=10',
       '/api/varlighter/order-bench',
     ]);
@@ -96,7 +112,14 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['logs', { limit: 500 }, /limit 须为 1–200/], ['logs', { before: '0x1' }, /before/], ['aster_pair', { pairId: '../asset' }, /pairId/], ['aster_pair', {}, /pairId/],
       ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'ondo', view: 'performance' }, /performance/],
       ['platform_status', { path: '/api/asset/state' }, /不支持的参数：path/],
-      ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
+      ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
+      ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
+      ['varlighter', { view: 'samples', symbol: 'rh:AAPL', after: -1 }, /after 须为非负整数/],
+      ['varlighter', { view: 'accounts', points: 301 }, /points 须为 0–300/], ['varlighter', { view: 'accounts', trades: 201 }, /trades 须为 0–200/],
+      ['varlighter', { view: 'accounts', includeLive: 'yes' }, /includeLive 须为 true 或 false/],
+      ['varlighter', { view: 'entropy_cost', from: 200, to: 100 }, /from 不能晚于 to/], ['varlighter', { view: 'entropy_cost', limit: 501 }, /limit 须为 1–500/],
+      ['varlighter', { view: 'lead', includeCatalog: 1 }, /includeCatalog 须为 true 或 false/], ['varlighter', { view: 'live', trades: 1 }, /只适用于 view=accounts/],
+      ['varlighter', { view: 'live', includeCatalog: true }, /只适用于 view=lead/], ['varlighter', { view: 'state', after: 0 }, /只适用于 view=samples/],
       ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', events: 5 }, /只适用于 view=lead_analyze/],
       ['varlighter', { view: 'lead', symbol: 'NVDA' }, /只适用于 view=symbol 或 view=lead_analyze/],
       ['varlighter', { view: 'lead_analyze' }, /需要基础标的代码/],

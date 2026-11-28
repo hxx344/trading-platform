@@ -336,6 +336,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/varlighter/readiness', scope: 'portfolio', query: [] },
   { path: '/api/varlighter/samples', scope: 'portfolio', query: ['symbol', 'after', 'limit'] },
   { path: '/api/varlighter/live', scope: 'portfolio', query: [] },
+  { path: '/api/varlighter/accounts', scope: 'portfolio', query: ['trades', 'funding', 'points', 'live'] },
   { path: '/api/varlighter/entropy-cost', scope: 'portfolio', query: ['from', 'to', 'limit'] },
   { path: '/api/varlighter/lead', scope: 'portfolio', query: ['compact'] },
   { path: '/api/varlighter/lead/analyze', scope: 'portfolio', query: ['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series'] },

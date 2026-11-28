@@ -275,3 +275,26 @@ test('DEX 只读场所账户接口：页面凭据优先于 keys.env，不含私�
   mode = 'old';
   await assert.rejects(badClient.accounts(), { message: 'DEX 价差服务版本较旧，不支持读取场所账户' });
 });
+
+test('DEX IPC page 透传 noFetch 且拒绝非布尔 noFetch', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-nofetch-ipc-'));
+  let seen: DexPageRequest | null = null;
+  const { createDexServer } = await import('../src/dex/server.ts');
+  const srv = createDexServer({
+    page: async req => { seen = req; return { status: 200, body: { ok: true } }; },
+    token: () => true,
+    tokenDigest: () => null,
+    crash: () => null,
+  }, 'test');
+  const sock = socketIn(dir, 'custom');
+  await new Promise<void>(resolve => srv.server.listen(sock, resolve));
+  const client = createDexClient(sock);
+  t.after(async () => { client.close(); srv.close(); await new Promise(resolve => srv.server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+
+  assert.equal((await client.page({ method: 'GET', path: 'lead', query: [['compact', '0']], noFetch: true })).status, 200);
+  assert.equal(seen!.noFetch, true);
+  assert.equal((await client.page({ method: 'GET', path: 'lead', query: [] })).status, 200);
+  assert.equal('noFetch' in seen!, false);
+  const bad = await client.page({ method: 'GET', path: 'lead', query: [], noFetch: 'yes' as unknown as boolean });
+  assert.equal(bad.status, 404);
+});

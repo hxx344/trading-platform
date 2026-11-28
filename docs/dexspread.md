@@ -721,7 +721,7 @@ DEX 这一步在 `activate` 里的位置是：**执行面健康之后、控制�
 
 - **库表**：`varlighter.sqlite` 只加不改的新表 `account_snapshots`（`PRIMARY KEY (venue, account_hash, at)`，30 天保留随 `pruneSamples` 清理），不改动已有表与执行器库；回滚至 `v0.107.0` 无需迁移数据。
 - **刷新、并发与失效**：账户资产每 60 秒读取并按最小 5 分钟间隔落盘快照；成交/资金费/盈亏历史每 3 分钟在后台轮询（完成后计算下一次时刻，L049）。每次回包核对凭据代次与 `account_hash`（`sha256("${venue}:${id}").slice(0, 16)`），移除或更换账户后立即使在途读取与签名/令牌缓存失效（L089、L207）。
-- **IPC 与限流防护**：`GET /api/varlighter/accounts` 与 `POST /api/varlighter/accounts/refresh` 仅限浏览器会话，不加入 `read-token.ts` 只读令牌白名单。`POST accounts/refresh` 带 10 秒冷却、仅重置并异步触发后台刷新后立即返回，避免占用执行面 10 秒 IPC 超时（`DexOutcomeUnknown`）。所有响应、报错、日志与数据库均不含账户编号、钱包地址、API 密钥编号、私钥或鉴权令牌，报错文本经 `scrub()` 脱敏。
+- **IPC 与限流防护**：`POST /api/varlighter/accounts/refresh` 仅限浏览器会话；`GET /api/varlighter/accounts` 初版曾不加入白名单，自 `v0.124.0` 起放行至 `portfolio` 范围的只读令牌与 MCP（支持 `trades`/`funding`/`points`/`live` 裁剪，见第 27 节）。`POST accounts/refresh` 带 10 秒冷却、仅重置并异步触发后台刷新后立即返回，避免占用执行面 10 秒 IPC 超时（`DexOutcomeUnknown`）。所有响应、报错、日志与数据库均不含账户编号、钱包地址、API 密钥编号、私钥或鉴权令牌，报错文本经 `scrub()` 脱敏。
 - **文件名说明**：本批次遵循「重构与行为变更分开」（D7），保留 `varlighter` 目录与接口兼容命名，不改动 `src/http.ts`、`src/dex/ipc.ts`、`src/read-token.ts` 与 `deploy/` 指纹边界。
 
 ### 14.3 验证与审查
@@ -1170,3 +1170,28 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 - **类型检查与相关单测（变基至 `a2010e7` 后全部实测通过）**：`pnpm check`（零报错）；`test/dex-order-bench.test.ts`、`dex-orders`、`dex-live`、`dex-lead`、`varlighter`（172 通过，含 `dex-order-bench.test.ts` 7 项）；`dex-keys`、`dex-accounts`、`dex-service`、`mcp-readonly`（44 通过）；`web/test/varlighter-form.test.mjs`、`api.test.mjs`、`app-dialog.test.mjs`（30 通过）；`read-token` 脱敏定向用例（1 通过）；`pnpm build:web`（2141 modules，2.31 s）及 `node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`）。Windows 本机不适用全套 POSIX 权限定向测试与 `install.sh` 验收，相关检查以主线 Ubuntu CI 为准。
 - **浏览器与三轮 R3 独立审查**：已在 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）完成一致前端代码的交互与布局复验，三轮只读 R3 复审闭环结论为 `P0 = 0, P1 = 0, P2 = 0, P3 = 1`；详细审查与核查矩阵见 [2026-11-29-dexspread-mcp-lead-and-order-bench.md](reviews/2026-11-29-dexspread-mcp-lead-and-order-bench.md)，实盘待测项见 [live-results.md](live-results.md)。
+
+## 27. DEX 价差全量只读数据开放给 MCP 与零外网硬防护（v0.124.0，R3，回滚版本 v0.123.0）
+
+### 27.1 变更前对齐（R3）
+
+- **背景**：`v0.122.0` 已开放 `lead`、`lead/analyze` 与下单测速 `order-bench` 给只读 MCP，但 DEX 价差仍有三项缺口：① `GET /api/varlighter/accounts` 未放行；② MCP `varlighter` 工具缺少 `samples`、`accounts`、`entropy_cost` 时间/条数参数与 `lead` 目录展开；③ 只读令牌调用 `GET /api/varlighter/lead`（不传 `compact` 或 `compact=0`）仍可能触发 `loadCatalog(false)` 向外网交易所拉取目录。
+- **要改变的用户可见行为**：
+  1. 只读令牌（`portfolio` 范围）新增放行 `GET /api/varlighter/accounts`（可选 `trades`、`funding`、`points`、`live` 裁剪参数），使 DEX 价差全部 10 个只读 GET 数据接口对 MCP 完全开放；页面会话不传参数时应答不变。
+  2. 执行面向 DEX 转发时对只读令牌请求自动注入 `DexPageRequest.noFetch = true`；DEX 服务在 `GET /api/varlighter/lead` 下收到 `noFetch: true` 时无论 `compact` 为何值均绝不调用 `loadCatalog(false)` 触发外网请求。
+  3. MCP `varlighter` 工具补齐 10 个视图（新增 `accounts`、`samples`，`entropy_cost` 支持 `from`/`to`/`limit`，`lead` 支持 `includeCatalog` 默认 `false` 保持 `compact=1`）。
+  4. 所有写/刷新 POST 接口（`accounts/refresh`、`lead/*`、`order-bench/*`、`entropy-cost/sync`、`live/*`、`settings`、`backtest`）与内部 `GET /dex/v1/accounts` 仍保持禁止令牌访问。
+- **影响面**：DEX 协议与宿主（`src/dex/{protocol,server,host}.ts`、`src/varlighter/{engine,lead-streams}.ts`）、执行面转发鉴权与脱敏（`src/http.ts`、`src/read-token.ts`、`src/read-redact.ts`，严禁导入 `src/varlighter/*`）、MCP 客户端（`tools/mcp/readonly.ts`）、测试与文档。
+- **失败与回滚**：不修改 SQLite 表结构、`config.json`、`read-token.json` 格式、`DEX_PROTOCOL` 与前端页面；回滚至 `v0.123.0` 后，旧版执行面按既有白名单拒绝 `GET /api/varlighter/accounts`。
+- **本次不做**：不放行任何 POST 写操作或外网刷新接口，不开放 `GET /dex/v1/accounts`。
+
+### 27.2 实施细节
+
+- **零外网防护**：`DexPageRequest` 新增可选布尔字段 `noFetch`（保持 `DEX_PROTOCOL = 1`），`parsePageRequest` 校验其类型；`src/http.ts` 在 `tokenAnswers.has(response)` 时附加 `noFetch: true`；`src/dex/host.ts` 传入 `fetchCatalog: request.noFetch !== true`，`lead-streams.ts` 在 `options?.fetchCatalog === false` 时跳过 `loadCatalog(false)`。
+- **按需裁剪与统计口径**：`accountsView` 接受 `trades`（`0–200`）、`funding`（`0–200`）、`points`（`0–300`）、`live`（`0`/`1`），仅裁剪返回的明细数组与降采样曲线（`downsampleCurve` 已补齐 `max <= 0` 与 `max === 1` 边界）；`totals`、`venues[].summary` 与 `equityComplete` 保持全量口径不变。MCP `accounts` 默认 `trades=50, funding=50, points=0, includeLive=false`，`samples` 默认 `after=0, limit=100`。
+- **诊断脱敏**：`src/read-redact.ts` 扩展诊断字符串字段正则（`[a-z]*error`、`[a-z]*problem`、`halt`、`blocker`、`status`），覆盖 `keysProblem`、`signerProblem`、`venueProblem`、`tradesError`、`fundingError`、`pnlError`、`halt`、`blocker`、`status` 中的 URL 与 IP；`orders.ts` 的 `scrub()` 与 `live.ts` 读账户失败错误经 `redactDiagnostic` / `redactClientAddresses` 提前剥离 URL 与 IP；`HEX_RUN` 自动脱敏 Entropy `AccountTrade.id`/`AccountFunding.id` 中的交易哈希。
+
+### 27.3 验证与审查记录
+
+- 审查记录：[reviews/2026-11-29-dexspread-mcp-all.md](reviews/2026-11-29-dexspread-mcp-all.md)。
+- 本地验证与 CI 结果见审查记录及提交信息。

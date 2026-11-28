@@ -3,6 +3,7 @@
 // `unknown` 的单绝不重发（L039、L093）：由 resolve 按自编号去查。查单有三种结果：有最终结果（done）、读成功但交易所没有这笔单的最终结果（absent）、
 // 没读成（unknown）。连接器自己不凭「过了多久」认定没成交：absent 与 unknown 都交给上层，等订单过期后再读账户、持仓上没有痕迹才算没成交。
 // 报错文案先去掉长的十六进制串与长数字（地址、账户编号），再给日志与页面。
+import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, type FetchLike } from './feeds.ts';
 import { hip3Asset, iocOrderAction, signL1Action } from './hyperliquid.ts';
 import type { LighterPrivateStream } from './lighter-private.ts';
@@ -40,7 +41,8 @@ export const ORDER_EXPIRY_MS = { entropy: 60_000, lighter: 11 * 60_000, rh: 11 *
 const LIGHTER_FIRST_POLL_MS = 320, LIGHTER_POLL_TRIES = 10, LIGHTER_POLL_MS = 200, LIGHTER_WS_WAIT_MS = 1_500;
 export const AUTH_TTL_SEC = 3600, AUTH_RENEW_MS = 50 * 60_000;
 
-export const scrub = (text: string): string => text.replace(/0x[0-9a-fA-F]{8,}/g, '0x…').replace(/[0-9a-fA-F]{24,}/g, '…').replace(/\d{5,}/g, '…').slice(0, 160);
+export const scrub = (text: string): string =>
+  redactClientAddresses(redactDiagnostic(text)).replace(/0x[0-9a-fA-F]{8,}/g, '0x…').replace(/[0-9a-fA-F]{24,}/g, '…').replace(/\d{5,}/g, '…').slice(0, 160);
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const numberOf = (value: unknown): number | null => { const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : typeof value === 'number' ? value : NaN; return Number.isFinite(number) ? number : null; };
 const reasonOf = (error: unknown) => scrub(error instanceof Error ? error.message : String(error));

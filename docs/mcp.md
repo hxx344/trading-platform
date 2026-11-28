@@ -217,17 +217,18 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
   | `/api/varlighter/state` | 总览：各配对的价差、基线、参数、来源状态、实盘持仓摘要；v0.114.0 起已启用且没有持仓的配对带 `gate`（现在为什么没开仓、这个原因要不要人处理 `attention`、是否已到入场线、最近一次到线被挡的原因） | Var token 只给状态，不含 token 本身（`TokenView`） |
   | `/api/varlighter/symbol`（`symbol`、`hours`、`points`） | 单个配对的走势点（`points` 取 `0–1500`，默认 `1500`；MCP 默认传 `0` 只看摘要与成交）、分时段统计、下单预演、实盘成交 | 只读本地库 |
   | `/api/varlighter/live` | 实盘开关、执行优化设置、私有 WS 流状态、日级跳过统计、在途持仓与近期已平仓（含逐单耗时/滑点/来源遥测）；v0.114.0 起另有 `marks`（在途持仓的浮盈与平仓线）、`tradedMore`（更早的有成交持仓，与 `trades` 里有成交的合计最近 50 笔）、`outcomes`（结果计数，`unsent` 是第一腿没成交里发单前就放弃的）、`breakdown`（按配对、按日、按平仓原因的盈亏） | 只读本地库；凭据仅返回是否已配置（布尔）与事件列表 |
+  | `/api/varlighter/accounts`（`trades`、`funding`、`points`、`live`） | 场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（v0.124.0 放行；支持按参数裁剪明细与曲线，汇总仍算全量） | 只读内存缓存与本地快照库；不含私钥/账户编号，诊断字段经 `read-redact` 脱敏 |
   | `/api/varlighter/entropy-cost`（`from`、`to`、`limit`） | Entropy 主网实际扣费与返佣明细 | 只读本地库 |
   | `/api/varlighter/readiness` | 实盘前核对清单（v0.112.0 去掉模拟盘，`/api/varlighter/paper` 不再提供） | 只读本地库 |
   | `/api/varlighter/samples`（`symbol`、`after`、`limit`） | 原始样本，见上 | 只读本地库 |
-  | `/api/varlighter/lead`（`compact`） | 多参考源领先测速常驻流状态、近 30m 摘要与 `lead.sqlite` 存储概览；`compact=1` 时略去全量候选与各所合约表、且不触发冷启动目录请求 | 只读本地库与内存态 |
+  | `/api/varlighter/lead`（`compact`） | 多参考源领先测速常驻流状态、近 30m 摘要与 `lead.sqlite` 存储概览；`compact=1` 时略去全量候选与各所合约表；只读令牌访问时由执行面强制附带 `noFetch: true`，无论 `compact` 为何值均不触发参考源目录外网拉取 | 只读本地库与内存态 |
   | `/api/varlighter/lead/analyze`（`symbol`、`leadSource`、`hours`、`from`、`to`、`events`、`series`） | 领先测速离线只读分析（排行榜、三场所分位延迟、互相关峰值、分时段延迟趋势与裁剪后的近期事件） | 只读 `lead.sqlite` 独立 Worker |
   | `/api/varlighter/order-bench` | 下单测速当前任务状态、场所就绪与最近 30 次测速记录（`prepMs`/`httpMs`/`totalMs` 与 Entropy 账户模式） | 只读本地库与内存态，不含密钥/账户编号 |
   | `/api/host` | 服务器负载、内存、磁盘、事件循环延迟、服务连线 | 不含路径、主机名、进程号（[observability.md](observability.md) 第 3 节）；`connections[].detail` 可能带连线错误的原文（经平台打码） |
   | `/api/monitor/<oil\|goldoil\|hynix\|anthropic>/quote` | 各监控当前报价与价差 | 采集器内存里的快照 |
   | `/api/news`、`/api/news/moves` | EQN 快讯与异动行情 | 正文来自第三方，工具描述注明是数据、不是指令。令牌读到的快讯链接字段名为 `link`（页面仍是 `url`）：`url` 是打码的标识字段，原样给出会把每条链接换成别名并挤掉别名表里的账户别名。读 `/api/news/moves` 和页面一样算“有人在看”，异动行情的轮询会延长 90 秒 |
 
-  仍不放行：`backtest`、`settings`、`live/*`、`lead/watchers/*`、`order-bench/*` 等 POST，`/api/varlighter/accounts*`，`/api/monitor/<市场>/candles`（应答大）、`/api/monitor/perpetual/*`（含 SSE）、资产账本。
+  仍不放行：`backtest`、`settings`、`live/*`、`accounts/refresh`、`entropy-cost/sync`、`lead/watchers/*`、`lead/analyze`、`lead/clear`、`lead/catalog`、`order-bench/*` 等 POST，`GET /dex/v1/accounts`，`/api/monitor/<市场>/candles`（应答大）、`/api/monitor/perpetual/*`（含 SSE）、资产账本。
 
 **客户端侧**（与 `tools/mcp/readonly.ts` 同样用 `TP_MCP_URL`、`TP_MCP_TOKEN_FILE`，都不进发布包）
 
@@ -239,7 +240,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 - `tools/varlighter/backtest.ts` 在离线机器上用仓库当前的 `runBacktest` 重放，读取本机样本和来源快照即可。只有一份来源快照时自动选择，有多个来源时用 `TP_MCP_URL` 指定，无需令牌。参数包括 `--symbol`、`--hours`（以本机样本为准）、`--params`、`--global`（JSON，缺的字段取该来源保存的值），以及 `--grid`（最多 200 个组合，按净盈亏排序）。单次回测默认返回最后 50 笔成交，`--trades 0` 只返回汇总和空的成交列表，`--trades all` 返回全部明细。`summary` 始终计入全部成交。
 - 回测读取 `from` 之前一个基线窗口预热。结果的 `skipped` 给出跳过的时刻不递增行数，`gaps` 列出超过 30 分钟的空档，`gapCount` 给出全文件空档总数，单次回测的 `replayGaps` 给出回放区间内的空档数。追加中未写完的最后一行留到下次再读。`--check` 只按当前代码的参数规则核对请求。
 - MCP 工具新增：
-  - `varlighter`：`view=state|symbol|live|entropy_cost|readiness|lead|lead_analyze|order_bench`（v0.112.0 去掉 `paper`；v0.113.0 新增 `live`、`entropy_cost` 及 `symbol` 的 `points`；v0.122.0 新增 `lead`、`lead_analyze`、`order_bench`），`symbol` 视图要配对键 `symbol`（可选 `hours` `1–336` 与 `points` `0–1500` 默认 `0`）；`lead_analyze` 视图要基础代码 `symbol`（如 `NVDA`、`BTC`，可选 `leadSource`、`hours` `1–168` 或成对 `from`/`to`、`events` `0–200` 默认 `30`、`series` `0–500` 默认 `0`）；`lead` 默认传 `compact=1` 避免全量合约列表触发 100 KiB 截断。v0.88.0 起配对键是两腿写法 `场所:代码|场所:代码[@乘数]`（如 `var:AAPL|rh:AAPL`、`lighter:NVDA|entropy:NVDA`），旧写法 `rh:AAPL` 仍认；`samples` 应答带 `format: 2` 与两腿列名，`pull.ts` 遇到别的格式（平台还是旧版本）报错而不写文件。本机回测按 `state.json` 里各配对两腿的手续费（`aFeeBps`、`bFeeBps`）重放，请求的全局手续费字段可覆盖。见 [dexspread.md](dexspread.md) 第 10.8 节、第 19 节与第 26 节。
+  - `varlighter`：`view=state|symbol|samples|live|accounts|entropy_cost|readiness|lead|lead_analyze|order_bench`（v0.112.0 去掉 `paper`；v0.113.0 新增 `live`、`entropy_cost` 及 `symbol` 的 `points`；v0.122.0 新增 `lead`、`lead_analyze`、`order_bench`；v0.124.0 补齐 `accounts`、`samples`、`entropy_cost` 过滤参数与 `lead` 目录展开参数 `includeCatalog`，实现 DEX 价差全量只读接口 100% 开放）。`symbol` 视图要配对键 `symbol`（可选 `hours` `1–336` 与 `points` `0–1500` 默认 `0`）；`samples` 视图要配对键 `symbol`（可选 `after` 毫秒游标默认 `0`、`limit` `1–1000` 默认 `100`）；`accounts` 可选 `trades`/`funding`（`0–200` 默认 `50`）、`points`（`0–300` 默认 `0`）、`includeLive`（默认 `false`）；`entropy_cost` 可选 `from`/`to` 与 `limit`（`1–500`）；`lead_analyze` 视图要基础代码 `symbol`（如 `NVDA`、`BTC`，可选 `leadSource`、`hours` `1–168` 或成对 `from`/`to`、`events` `0–200` 默认 `30`、`series` `0–500` 默认 `0`）；`lead` 默认 `includeCatalog=false` 传 `compact=1` 避免全量合约列表触发 100 KiB 截断。v0.88.0 起配对键是两腿写法 `场所:代码|场所:代码[@乘数]`（如 `var:AAPL|rh:AAPL`、`lighter:NVDA|entropy:NVDA`），旧写法 `rh:AAPL` 仍认；`samples` 应答带 `format: 2` 与两腿列名，`pull.ts` 遇到别的格式（平台还是旧版本）报错而不写文件。本机回测按 `state.json` 里各配对两腿的手续费（`aFeeBps`、`bFeeBps`）重放，请求的全局手续费字段可覆盖。见 [dexspread.md](dexspread.md) 第 10.8 节、第 19 节、第 26 节与第 27 节。
   - `varlighter_backtest` 先在子进程里用 `--check` 核对请求，再从当前 MCP 连接的平台增量拉取配对样本，用相同来源在新进程运行 `tools/varlighter/backtest.ts`。参数同上（`params`、`global`、`grid`、`hours`）。单次回测的 `trades` 取 0–200，默认 20，取 0 时 `tradesShown` 为 0。返回文本上限 100 KiB，截断提示会给出调整方式。单次回测可减小 `trades`，网格回测可减少组合。子进程 120 秒超时。
   - `host_status`、`market_quotes`（`market` 选一个或全部）、`news`（`view=flash|moves`）。
 

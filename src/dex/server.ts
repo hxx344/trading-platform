@@ -41,10 +41,11 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 
 export function parsePageRequest(input: unknown): DexPageRequest {
   const value = record(input);
-  const { method, path, query } = value;
+  const { method, path, query, noFetch } = value;
   if ((method !== 'GET' && method !== 'POST') || typeof path !== 'string' || !DEX_PAGE_PATH.test(path) || path.includes('//')) throw new DexError('DEX 页面请求无效', 400);
   if (!Array.isArray(query) || query.length > 32 || !query.every(pair => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string')) throw new DexError('DEX 页面请求的参数无效', 400);
-  return { method, path, query: query as [string, string][], ...(method === 'POST' ? { body: value.body ?? null } : {}) };
+  if (noFetch !== undefined && typeof noFetch !== 'boolean') throw new DexError('DEX 页面请求无效', 400);
+  return { method, path, query: query as [string, string][], ...(method === 'POST' ? { body: value.body ?? null } : {}), ...(noFetch === true ? { noFetch: true } : {}) };
 }
 
 export function parseTokenPush(input: unknown): DexTokenPush {

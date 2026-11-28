@@ -996,7 +996,15 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       // 请求体在这里读完（上限与原来一致：参数 64 KB，其余 16 KB），DEX 服务读完整个请求体才处理。
       const body = request.method === 'POST' ? await readJson(request, path === 'settings' ? 64 * 1024 : undefined) : undefined;
       let answer;
-      try { answer = await views.varlighter.page({ method: request.method, path, query: [...url.searchParams], ...(request.method === 'POST' ? { body } : {}) }); }
+      try {
+        answer = await views.varlighter.page({
+          method: request.method,
+          path,
+          query: [...url.searchParams],
+          ...(request.method === 'POST' ? { body } : {}),
+          ...(tokenAnswers.has(response) ? { noFetch: true } : {}),
+        });
+      }
       catch (error) {
         if (!(error instanceof DexOutcomeUnknown)) throw error;
         // 写请求已经发到 DEX、应答丢了：结果未知，断开连接让页面显示「结果未知」，不重试、不改成 503（L204）。

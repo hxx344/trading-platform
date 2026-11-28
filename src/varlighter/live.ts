@@ -12,7 +12,7 @@ import type { AccountSnapshot } from './accounts.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import type { LiveKeys, LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type LegInfo, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
-import { ORDER_EXPIRY_MS, cloidOf, type OrderConfirmSource, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
+import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import type { LiveSummaryRow } from './store.ts';
@@ -619,7 +619,7 @@ export function createLiveTrader(deps: LiveDeps) {
           if (now() - pending.sentAt >= ORDER_EXPIRY_MS[venue] && (venue !== 'entropy' || queried.kind === 'absent')) outcome = { kind: 'done', filledQty: 0, avgPrice: null, note: '订单已过期，账户持仓没有变化', confirmAt: now() };
           else outcome = { kind: 'unknown', reason: `账户持仓暂时没有变化，等订单过期后再确认（${queryNote}）` };
         } else outcome = { kind: 'unknown', reason: '账户持仓与记录对不上' };
-      } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${message(error)}` }; }
+      } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${scrub(error instanceof Error ? error.message : String(error))}` }; }
     }
     if (outcome.kind === 'unknown') {
       if (age >= UNKNOWN_STUCK_MS) {

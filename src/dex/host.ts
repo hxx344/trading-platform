@@ -28,7 +28,7 @@ export interface VarLighterViews {
   samples(symbol: string | null, after: string | null, limit: string | null): unknown;
   backtest(body: unknown): unknown;
   readiness(): unknown;
-  accounts(): unknown;
+  accounts(options?: { trades?: string | null; funding?: string | null; points?: string | null; live?: string | null }): unknown;
   accountsRefresh(): unknown;
   settings(body: unknown): unknown;
   live(): unknown;
@@ -40,7 +40,7 @@ export interface VarLighterViews {
   liveResume(): unknown;
   entropyCost(from: string | null, to: string | null, limit: string | null): unknown;
   entropyCostSync(): unknown;
-  lead(options?: { compact?: boolean }): unknown;
+  lead(options?: { compact?: boolean; fetchCatalog?: boolean }): unknown;
   leadAddWatcher(body: unknown): unknown;
   leadToggleWatcher(body: unknown): unknown;
   leadRemoveWatcher(body: unknown): unknown;
@@ -80,7 +80,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     samples: (symbol, after, limit) => engine().views.samples(symbol, after, limit),
     backtest: body => engine().views.backtest(body),
     readiness: () => engine().views.readiness(),
-    accounts: () => engine().views.accounts(),
+    accounts: options => engine().views.accounts(options),
     accountsRefresh: () => engine().views.accountsRefresh(),
     settings: body => engine().views.settings(body),
     live: () => engine().views.live(),
@@ -132,6 +132,14 @@ function parseLeadCompact(query: URLSearchParams): boolean {
   if (raw === null || raw === '0') return false;
   if (raw === '1') return true;
   throw new LeadError(400, 'invalid_param', 'compact 仅支持 0 或 1');
+}
+
+function parseAccountsQuery(query: URLSearchParams): { trades?: string | null; funding?: string | null; points?: string | null; live?: string | null } {
+  const allowed = new Set(['trades', 'funding', 'points', 'live']);
+  for (const key of query.keys()) {
+    if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `账户查询包含未知参数 ${key.slice(0, 40)}`);
+  }
+  return { trades: query.get('trades'), funding: query.get('funding'), points: query.get('points'), live: query.get('live') };
 }
 
 function parseLeadAnalyzeQuery(query: URLSearchParams): { body: Record<string, unknown>; events: number; series: number } {
@@ -186,7 +194,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'GET' && path === 'symbol') return { status: 200, body: views.symbol(query.get('symbol'), query.get('hours'), query.get('points')) };
     if (method === 'GET' && path === 'samples') return { status: 200, body: views.samples(query.get('symbol'), query.get('after'), query.get('limit')) };
     if (method === 'GET' && path === 'readiness') return { status: 200, body: views.readiness() };
-    if (method === 'GET' && path === 'accounts') return { status: 200, body: views.accounts() };
+    if (method === 'GET' && path === 'accounts') return { status: 200, body: views.accounts(parseAccountsQuery(query)) };
     if (method === 'POST' && path === 'accounts/refresh') return { status: 200, body: views.accountsRefresh() };
     if (method === 'POST' && path === 'backtest') return { status: 200, body: await views.backtest(body) };
     if (method === 'POST' && path === 'settings') return { status: 200, body: views.settings(body) };
@@ -200,7 +208,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
     if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit')) };
     if (method === 'POST' && path === 'entropy-cost/sync') return { status: 200, body: await views.entropyCostSync() };
-    if (method === 'GET' && path === 'lead') return { status: 200, body: views.lead({ compact: parseLeadCompact(query) }) };
+    if (method === 'GET' && path === 'lead') return { status: 200, body: views.lead({ compact: parseLeadCompact(query), fetchCatalog: request.noFetch !== true }) };
     if (method === 'GET' && path === 'lead/analyze') {
       const { body: reqBody, events, series } = parseLeadAnalyzeQuery(query);
       const result = await views.leadAnalyze(reqBody) as LeadAnalyzeView;

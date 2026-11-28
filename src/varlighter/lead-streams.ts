@@ -1119,11 +1119,11 @@ export function createLeadTester(options: LeadTesterOptions) {
     };
   }
 
-  function view(options?: { compact?: boolean }): LeadView {
+  function view(options?: { compact?: boolean; fetchCatalog?: boolean }): LeadView {
     if (closed) throw new LeadError(503, 'unavailable', '测速服务已停止');
     const compact = options?.compact === true;
     ensureLeadStore();
-    if (!compact) void loadCatalog(false);
+    if (!compact && options?.fetchCatalog !== false) void loadCatalog(false);
     syncWaitingWatchers();
     const allDex = dexMarkets();
     const candidates = compact ? [] : buildLeadCandidates(catalogContracts, allDex);

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DexAccountsState } from '../src/dex/keys.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
-import { readTokenAllows } from '../src/read-token.ts';
+import { readTokenAllows, readTokenScope } from '../src/read-token.ts';
 import {
   ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS, ACCOUNT_SNAPSHOT_GAP_MS, ACCOUNT_STALE_MS, createVarLighterEngine,
 } from '../src/varlighter/engine.ts';
@@ -278,6 +278,13 @@ test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L0
   }) as unknown as typeof fetch;
 
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  store.saveLive({
+    id: 'live-slice-1', symbol: 'lighter:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1, state: 'closed', step: 'settle',
+    openedAt: clock - 10_000, updatedAt: clock - 5_000, closedAt: clock - 5_000,
+    a: { venue: 'lighter', symbol: 'NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 179, feesUsd: 0.05, estimated: false },
+    b: { venue: 'entropy', symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 179.5, exitQty: 1, exitQuote: 179.8, feesUsd: 0.04, estimated: false },
+    plan: { qty: 1, limit: 179.9 }, pending: null, tries: 0, retryAt: 0, closeReason: 'revert', singleLeg: false, netUsd: 1.21, note: '',
+  });
   const engine = createVarLighterEngine({
     store, fetchImpl, connect: silent, now: () => clock,
     accounts: () => envState, liveKeys, signerProblem: () => null,
@@ -310,13 +317,42 @@ test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L0
     assert.equal(serialized.toLowerCase().includes(secret.toLowerCase()), false, `应答不得包含 ${secret}`);
   }
 
-  // 只读令牌禁止读取账户资产接口。
-  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts')), false);
+  // 只读令牌按 portfolio 范围放行账户资产只读查询，仍拒绝 refresh 与未知参数。
+  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts')), true);
+  assert.equal(readTokenScope(new URL('http://localhost/api/varlighter/accounts?trades=50&funding=50&points=0&live=0')), 'portfolio');
+  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts?extra=1')), false);
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts/refresh')), false);
 
-  // host 路由与手动刷新冷却检查（不阻塞、10 秒内拒重复触发）。
+  // host 路由、裁剪查询参数与手动刷新冷却检查（不阻塞、10 秒内拒重复触发）。
   const views = varLighterViews({ engine, error: null });
   assert.equal((await routePage(views, { method: 'GET', path: 'accounts', query: [] }, () => {})).status, 200);
+  assert.equal(view.liveTrades.length, 1);
+  const entropySummaryFull = view.venues.find(item => item.venue === 'entropy')!.summary;
+  const sliced0 = await routePage(views, { method: 'GET', path: 'accounts', query: [['trades', '0'], ['funding', '0'], ['points', '0'], ['live', '0']] }, () => {});
+  assert.equal(sliced0.status, 200);
+  const sliced0Body = sliced0.body as ReturnType<typeof engine.views.accounts>;
+  assert.equal(sliced0Body.trades.length, 0);
+  assert.equal(sliced0Body.funding.length, 0);
+  assert.deepEqual(sliced0Body.equityCurve, []);
+  assert.equal(sliced0Body.equityComplete, true, 'points=0 不改变完整曲线判定');
+  assert.ok(sliced0Body.venues.every(v => v.equityCurve.length === 0 && v.pnlCurve.length === 0));
+  assert.deepEqual(sliced0Body.liveTrades, []);
+  assert.equal(sliced0Body.totals.liveTrades, 1, 'live=0 不改变 totals.liveTrades');
+  assert.equal(sliced0Body.totals.fundingUsd30d, 0.02, '裁剪条数不影响 totals 汇总');
+  assert.deepEqual(sliced0Body.venues.find(item => item.venue === 'entropy')!.summary, entropySummaryFull, 'trades=0/funding=0 不改变 venues[].summary');
+
+  const sliced1 = await routePage(views, { method: 'GET', path: 'accounts', query: [['points', '1'], ['funding', '1'], ['live', '1']] }, () => {});
+  assert.equal(sliced1.status, 200);
+  const sliced1Body = sliced1.body as ReturnType<typeof engine.views.accounts>;
+  assert.equal(sliced1Body.equityCurve.length, 1);
+  assert.equal(sliced1Body.funding.length, 1);
+  assert.equal(sliced1Body.liveTrades.length, 1);
+  assert.ok(Number.isFinite(sliced1Body.equityCurve[0]!.equity));
+
+  for (const badQuery of [[['trades', '-1']], [['trades', '201']], [['funding', 'abc']], [['points', '301']], [['live', '2']], [['extra', '1']]] as [string, string][][]) {
+    assert.equal((await routePage(views, { method: 'GET', path: 'accounts', query: badQuery }, () => {})).status, 400, JSON.stringify(badQuery));
+  }
+
   const r1 = await routePage(views, { method: 'POST', path: 'accounts/refresh', query: [], body: {} }, () => {});
   assert.equal(r1.status, 200);
   assert.equal((r1.body as { triggered: boolean }).triggered, true);

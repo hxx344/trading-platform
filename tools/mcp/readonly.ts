@@ -107,6 +107,20 @@ const int = (args: Args, name: string, min: number, max: number, fallback: numbe
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new ToolInputError(`${name} 须为 ${min}–${max} 的整数`);
   return value;
 };
+const bool = (args: Args, name: string, fallback: boolean): boolean => {
+  const value = args[name];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') throw new ToolInputError(`${name} 须为 true 或 false`);
+  return value;
+};
+const nonNegInt = (args: Args, name: string): number | undefined => {
+  const value = args[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 9_999_999_999_999_99) {
+    throw new ToolInputError(`${name} 须为非负整数（毫秒时刻）`);
+  }
+  return value;
+};
 const pick = <T extends string>(args: Args, name: string, choices: readonly T[], fallback: T): T => {
   const value = args[name];
   if (value === undefined) return fallback;
@@ -232,12 +246,19 @@ export const TOOLS: readonly Tool[] = [
   },
   {
     name: 'varlighter', scope: 'portfolio',
-    description: `DEX 价差模块（原 Var/Lighter 价差回归；场所 var、rh（Lighter RH）、lighter（Lighter 主网）、entropy，两腿 A/B；v0.112.0 起没有模拟盘，策略信号直接驱动实盘）：view=state 为各配对的价差、基线、参数、来源状态与实盘持仓摘要（已启用且没有持仓的配对带 gate）；symbol 为单个配对（symbol 为配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC，hours 1–336，points 0–1500 默认 0）的走势、分时段统计与实盘成交；live 为实盘开关、执行优化设置、私有流状态、日级跳过统计、在途持仓与成交订单全链路遥测、结果计数与盈亏分组；entropy_cost 为 Entropy 主网实际扣费与返佣明细；readiness 为实盘前核对清单；lead 为多参考源领先测速常驻流与近 30 分钟摘要（compact=1 略去全量合约目录）；lead_analyze 为单个基础标的（symbol 如 NVDA、BTC）的离线领先测速分析（排行榜、三场所分位延迟、互相关峰值、分时段趋势，hours 1–168 默认 6 或成对 from/to，可选 leadSource、events 0–200 默认 30、series 0–500 默认 0）；order_bench 为 DEX 三场所远价买单 IOC 下单测速当前状态与历史记录（含 REST 基线与 Entropy 账户模式）。要回测或扫参数用 varlighter_backtest。${DATA_NOTE}`,
+    outputHint: '请缩小 points、limit、trades、funding、events、series，或关闭 includeCatalog / includeLive',
+    description: `DEX 价差模块（原 Var/Lighter 价差回归；场所 var、rh（Lighter RH）、lighter（Lighter 主网）、entropy，两腿 A/B；v0.112.0 起没有模拟盘，策略信号直接驱动实盘）：view=state 为各配对的价差、基线、参数、来源状态与实盘持仓摘要（已启用且没有持仓的配对带 gate）；symbol 为单个配对（symbol 为配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC，hours 1–336 默认 24，points 0–1500 默认 0）的走势、分时段统计与实盘成交；samples 为单个配对的原始采样分页（必传 symbol，after 毫秒游标默认 0，limit 1–1000 默认 100；按返回的 next 续读，直到 next 为 null）；live 为实盘开关、执行优化设置、私有流状态、日级跳过统计、在途持仓与成交订单全链路遥测、结果计数与盈亏分组；accounts 为场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（默认 trades=50、funding=50、points=0、includeLive=false；曲线与实盘历史可按需展开）；entropy_cost 为 Entropy 主网实际扣费与返佣明细（可选 from/to 毫秒时刻与 limit 1–500 默认 50）；readiness 为实盘前核对清单；lead 为多参考源领先测速常驻流与近 30 分钟摘要（不触发外网目录拉取；默认 includeCatalog=false 略去全量合约目录，设 true 可展开）；lead_analyze 为单个基础标的（symbol 如 NVDA、BTC）的离线领先测速分析（排行榜、三场所分位延迟、互相关峰值、分时段趋势，hours 1–168 默认 6 或成对 from/to，可选 leadSource、events 0–200 默认 30、series 0–500 默认 0）；order_bench 为 DEX 三场所远价买单 IOC 下单测速当前状态与历史记录（含 REST 基线与 Entropy 账户模式）。要回测或扫参数用 varlighter_backtest。${DATA_NOTE}`,
     inputSchema: schema({
-      view: { type: 'string', enum: ['state', 'symbol', 'live', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] },
+      view: { type: 'string', enum: ['state', 'symbol', 'samples', 'live', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] },
       symbol: { type: 'string', pattern: '^(?:(?:var|rh|lighter|entropy):[A-Za-z0-9._-]{1,24}\\|(?:var|rh|lighter|entropy):[A-Za-z0-9._-]{1,24}(?:@\\d{1,7}(?:\\.\\d{1,10})?)?|(?:rh|lighter):[A-Z0-9]{1,20}|[A-Za-z0-9._-]{1,24})$' },
       hours: { type: 'integer', minimum: 1, maximum: 336 },
       points: { type: 'integer', minimum: 0, maximum: 1500 },
+      after: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 1000 },
+      trades: { type: 'integer', minimum: 0, maximum: 200 },
+      funding: { type: 'integer', minimum: 0, maximum: 200 },
+      includeLive: { type: 'boolean' },
+      includeCatalog: { type: 'boolean' },
       leadSource: { type: 'string', enum: [...LEAD_REF_SOURCES] },
       from: { type: 'integer', minimum: 0 },
       to: { type: 'integer', minimum: 0 },
@@ -245,18 +266,67 @@ export const TOOLS: readonly Tool[] = [
       series: { type: 'integer', minimum: 0, maximum: 500 },
     }),
     run: async (args, get) => {
-      const view = pick(args, 'view', ['state', 'symbol', 'live', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'], 'state');
-      if (view === 'symbol') {
-        if (args.leadSource !== undefined || args.from !== undefined || args.to !== undefined || args.events !== undefined || args.series !== undefined) {
-          throw new ToolInputError('leadSource、from、to、events 与 series 只适用于 view=lead_analyze');
+      const view = pick(args, 'view', ['state', 'symbol', 'samples', 'live', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'], 'state');
+      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples') {
+        throw new ToolInputError('symbol 只适用于 view=symbol 或 view=lead_analyze 或 view=samples');
+      }
+      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze') {
+        throw new ToolInputError('hours 只适用于 view=symbol 或 view=lead_analyze');
+      }
+      if (args.points !== undefined && view !== 'symbol' && view !== 'accounts') {
+        throw new ToolInputError('points 只适用于 view=symbol 或 view=accounts');
+      }
+      if (args.after !== undefined && view !== 'samples') {
+        throw new ToolInputError('after 只适用于 view=samples');
+      }
+      if (args.limit !== undefined && view !== 'samples' && view !== 'entropy_cost') {
+        throw new ToolInputError('limit 只适用于 view=samples 或 view=entropy_cost');
+      }
+      if ((args.trades !== undefined || args.funding !== undefined || args.includeLive !== undefined) && view !== 'accounts') {
+        throw new ToolInputError('trades、funding 与 includeLive 只适用于 view=accounts');
+      }
+      if (args.includeCatalog !== undefined && view !== 'lead') {
+        throw new ToolInputError('includeCatalog 只适用于 view=lead');
+      }
+      if ((args.leadSource !== undefined || args.events !== undefined || args.series !== undefined) && view !== 'lead_analyze') {
+        throw new ToolInputError('leadSource、events 与 series 只适用于 view=lead_analyze');
+      }
+      if ((args.from !== undefined || args.to !== undefined) && view !== 'lead_analyze' && view !== 'entropy_cost') {
+        throw new ToolInputError('from 与 to 只适用于 view=lead_analyze 或 view=entropy_cost');
+      }
+
+      if (view === 'symbol' || view === 'samples') {
+        if (typeof args.symbol !== 'string' || !PAIR_KEY.test(args.symbol)) {
+          throw new ToolInputError(`view=${view} 需要 symbol（配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC）`);
         }
-        if (typeof args.symbol !== 'string' || !PAIR_KEY.test(args.symbol)) throw new ToolInputError('view=symbol 需要 symbol（配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC）');
-        const hours = int(args, 'hours', 1, 336, 24);
-        const points = int(args, 'points', 0, 1500, 0);
-        return optional(get, `/api/varlighter/symbol?symbol=${encodeURIComponent(args.symbol)}&hours=${hours}&points=${points}`);
+        if (view === 'symbol') {
+          const hours = int(args, 'hours', 1, 336, 24);
+          const points = int(args, 'points', 0, 1500, 0);
+          return optional(get, `/api/varlighter/symbol?symbol=${encodeURIComponent(args.symbol)}&hours=${hours}&points=${points}`);
+        }
+        const after = nonNegInt(args, 'after') ?? 0;
+        const limit = int(args, 'limit', 1, 1000, 100);
+        return optional(get, `/api/varlighter/samples?symbol=${encodeURIComponent(args.symbol)}&after=${after}&limit=${limit}`);
+      }
+      if (view === 'accounts') {
+        const trades = int(args, 'trades', 0, 200, 50);
+        const funding = int(args, 'funding', 0, 200, 50);
+        const points = int(args, 'points', 0, 300, 0);
+        const live = bool(args, 'includeLive', false) ? 1 : 0;
+        return optional(get, `/api/varlighter/accounts?trades=${trades}&funding=${funding}&points=${points}&live=${live}`);
+      }
+      if (view === 'entropy_cost') {
+        const from = nonNegInt(args, 'from');
+        const to = nonNegInt(args, 'to');
+        if (from !== undefined && to !== undefined && from > to) throw new ToolInputError('from 不能晚于 to');
+        const qs = new URLSearchParams();
+        if (from !== undefined) qs.set('from', String(from));
+        if (to !== undefined) qs.set('to', String(to));
+        if (args.limit !== undefined) qs.set('limit', String(int(args, 'limit', 1, 500, 50)));
+        const query = qs.toString();
+        return optional(get, `/api/varlighter/entropy-cost${query ? `?${query}` : ''}`);
       }
       if (view === 'lead_analyze') {
-        if (args.points !== undefined) throw new ToolInputError('points 只适用于 view=symbol');
         if (typeof args.symbol !== 'string' || !LEAD_SYMBOL.test(args.symbol.trim())) {
           throw new ToolInputError('view=lead_analyze 需要基础标的代码 symbol（如 NVDA、BTC）');
         }
@@ -284,14 +354,12 @@ export const TOOLS: readonly Tool[] = [
         qs.set('series', String(int(args, 'series', 0, 500, 0)));
         return optional(get, `/api/varlighter/lead/analyze?${qs.toString()}`);
       }
-      if (args.symbol !== undefined || args.hours !== undefined || args.points !== undefined
-        || args.leadSource !== undefined || args.from !== undefined || args.to !== undefined
-        || args.events !== undefined || args.series !== undefined) {
-        throw new ToolInputError('symbol、hours、points 等查询参数只适用于 view=symbol 或 view=lead_analyze');
+      if (view === 'lead') {
+        const compact = bool(args, 'includeCatalog', false) ? 0 : 1;
+        return optional(get, `/api/varlighter/lead?compact=${compact}`);
       }
-      if (view === 'lead') return optional(get, '/api/varlighter/lead?compact=1');
       if (view === 'order_bench') return optional(get, '/api/varlighter/order-bench');
-      return optional(get, view === 'entropy_cost' ? '/api/varlighter/entropy-cost' : `/api/varlighter/${view}`);
+      return optional(get, `/api/varlighter/${view}`);
     },
   },
   {

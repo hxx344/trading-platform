@@ -10,7 +10,7 @@ import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/var
 import type { EntropyCostView, LiveView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
-  LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_BASE, age, bps, breakdownRows, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, parseLiveExec, sameLiveForm, parseLiveLimits, percent, plain,
+  BRAKE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_BASE, age, bps, breakdownRows, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, parseLiveExec, sameLiveForm, parseLiveLimits, percent, plain,
   positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LiveSwitchForm,
 } from './varlighter-form.ts';
 
@@ -94,6 +94,8 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
   const loadServer = () => { setForm(liveSwitchForm(saved, savedExec)); setDiverged(false); };
   const parsed = parseLiveLimits(limits);
   const execFields = liveExecFields(savedExec);
+  const brakeFields = execFields.filter(field => BRAKE_EXEC_KEYS.includes(field.key));
+  const standardExecFields = execFields.filter(field => !BRAKE_EXEC_KEYS.includes(field.key));
   const parsedExec = parseLiveExec(execForm, execFields);
   const limitErrors = rangeFieldErrors(LIVE_LIMIT_FIELDS, limits);
   const execErrors = rangeFieldErrors(execFields, execForm);
@@ -156,10 +158,11 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
       {view.skipStats.total > 0 ? <span className="muted">今日跳过 {view.skipStats.total} 次（{Object.entries(view.skipStats.byReason).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k, n]) => `${k} ${n}`).join(' · ')}）</span> : null}
     </div> : null}
     <h3 className="vl-live-sub">实盘配对</h3>
-    {view.candidates.length ? <ul className="vl-combos">{view.candidates.map(item => { const lack = missing(item.key), paused = view.paused[item.key]; return <li key={item.key}>
+    {view.candidates.length ? <ul className="vl-combos">{view.candidates.map(item => { const lack = missing(item.key), paused = view.paused[item.key], brake = view.brakes?.[item.key]; return <li key={item.key}>
       <label><input type="checkbox" checked={pairs.includes(item.key)} disabled={write.busy !== null} onChange={event => { const on = event.target.checked; setPairs(list => on ? [...list, item.key] : list.filter(key => key !== item.key)); }} />
         <a className="vl-symbol" href={varLighterHref('detail', item.key)}>{item.symbol}</a> {venueShort(item.a.venue)}↔{venueShort(item.b.venue)}</label>
-      <span className="muted">{paused ? `已暂停：${paused}` : lack.length ? `缺凭据：${lack.map(venue => view.venueNames[venue]).join('、')}` : item.enabled ? '策略已启用' : '策略未启用（总览勾选），不会开仓'}</span>
+      <span className="muted">{liveCandidateStatus({ paused, brake: brake ? `自动暂停至 ${stampText(brake.until)}：${brake.reason}` : undefined, missing: lack.length ? `缺凭据：${lack.map(venue => view.venueNames[venue]).join('、')}` : undefined, enabled: item.enabled })}</span>
+
     </li>; })}</ul> : <TableEmpty>没有两腿都能下单的配对。实盘只做 Lighter 主网、Lighter RH、Entropy 之间的配对，带 Var 腿的不上实盘；在下面「自动配对」里开启这些场所的组合。</TableEmpty>}
     {gone.length ? <p className="vl-note err">已勾选但目录里已经没有的配对：{gone.join('、')} <button type="button" className="button secondary" onClick={() => setPairs(list => list.filter(key => known.has(key)))}>去掉</button></p> : null}
     <h3 className="vl-live-sub">限额</h3>
@@ -170,7 +173,7 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
     </div>
     <h3 className="vl-live-sub">执行优化</h3>
     <div className="vl-fields">
-      {execFields.map(field => { const error = execErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
+      {standardExecFields.map(field => { const error = execErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
         <input inputMode={field.min < 0 ? 'text' : 'decimal'} aria-invalid={error ? true : undefined} value={execForm[field.key]} onChange={event => { const text = event.target.value; setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } })); }} />
         <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small></label>; })}
       {execForm.firstLeg === undefined ? null : <label className="vl-field">开仓先发哪条腿
@@ -183,6 +186,15 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
         <small>可用余额 × 倍率上限不足单笔名义时按 95% 自动缩量，避免整笔拒单</small>
       </label>
     </div>
+    {brakeFields.length ? <>
+      <h3 className="vl-live-sub">开仓刹车与新鲜度</h3>
+      <div className="vl-fields">
+        {brakeFields.map(field => { const error = execErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
+          <input inputMode="decimal" aria-invalid={error ? true : undefined} value={execForm[field.key]} onChange={event => { const text = event.target.value; setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } })); }} />
+          <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small></label>; })}
+      </div>
+      <p className="vl-note">这些检查只拦开新仓，不影响已有持仓的第二腿、回补与平仓。自动暂停到期自行恢复。</p>
+    </> : null}
     <div className="vl-actions">
       {diverged && dirty ? <Callout tone="warning" role="status" action={{ label: '放弃修改，载入服务器设置', onClick: loadServer }}>服务器上的实盘设置已更新，这里的修改还没保存；保存会以这里为准。</Callout> : null}
       <button type="button" className="button primary" disabled={!parsed.ok || !parsedExec.ok || !dirty || write.busy !== null} onClick={() => save('实盘配对与限额已保存')}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存配对与限额</button>

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { TRACKER_REBUILD_MS, SETTINGS_KEY, createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
-import { LIVE_SETTINGS_KEY, createLiveTrader, type LivePosition } from '../src/varlighter/live.ts';
+import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, createLiveTrader, type LivePosition } from '../src/varlighter/live.ts';
 import { createLiveSummary, summaryRowOf } from '../src/varlighter/live-summary.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { regimeOf, regimesOf, type BaselinePoint, type Sample } from '../src/varlighter/model.ts';
@@ -194,6 +194,7 @@ function liveFixture(t: test.TestContext, symbol: Partial<SymbolParams>, global:
   store.setState(SETTINGS_KEY, settingsOf(Object.fromEntries(traded.map(key => [key, { ...DEFAULT_SYMBOL, enabled: true, ...symbol }])), { ...DEFAULT_GLOBAL, minSamples: 10, ...global }, ['rh|lighter']), T0);
   store.addSamples(traded.flatMap(key => Array.from({ length: 12 }, (_, index) => sample(key, T0 - (12 - index) * 60_000, 100))));
   store.setState(LIVE_SETTINGS_KEY, { on: liveOn, pairs: traded, limits: { perTradeUsd: 100, maxOpen: traded.length, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 }, T0);
   const state = { clock: T0, placed: [] as string[], logs: [] as string[], signerChecks: 0 };
   const trader = (venue: string) => ({
     async place(order: { side: string; qty: number; limit: number }) { state.placed.push(`${venue} ${order.side}`); return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' }; },
@@ -215,6 +216,18 @@ function liveFixture(t: test.TestContext, symbol: Partial<SymbolParams>, global:
   } };
 }
 
+test('第 24 节 生产引擎在一档推送时积累勾选配对的历史，波幅超限自动暂停且不下单', async t => {
+  const { engine, sockets, state, start } = liveFixture(t, { notionalUsd: 100, entryBps: 15, cooldownMinutes: 0 }, { minNetBps: 0, slippageBps: 0 });
+  engine.views.liveSettings({ exec: { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 10, volatilityPauseSec: 300, missPauseCount: 0, momentumBlockBps: 0 } });
+  await start();
+  await engine.refreshAccounts(() => AbortSignal.timeout(1000));
+  // 不直接调用 notePair：onTop 必须先留下 100 的点，再在 1 秒后的 100.2 推送时形成 20 基点历史。
+  state.clock = T0 + 1_000;
+  sockets.get('rh')!.push(bookOf(100.2));
+  await engine.live()!.idle();
+  assert.match(engine.views.live().brakes?.[LIVE_BTC]?.reason ?? '', /60 秒一档中间价波幅 .*达到 10 基点/);
+  assert.deepEqual(state.placed, []);
+});
 test('总览的「为什么没开仓」与实盘页的持仓估值、分组汇总：被实盘检查挡下、到线放行、持有中、平仓后冷却', async t => {
   const { store, engine, sockets, state, row, start } = liveFixture(t, { notionalUsd: 1000, entryBps: 15, exitBps: 5, cooldownMinutes: 0 }, { minNetBps: 0, slippageBps: 0 });
   const blocker = 'Lighter RH 账户读数不够新';

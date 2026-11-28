@@ -16,8 +16,8 @@ import {
   SIMPLE_SORT_KEYS, directionSides, entryProgress, matchesCombo, pairLabel, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch, quickEnableBody,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary,
-  baselineMissing, blockedAtEntry, breakdownRows, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
-  tradedPositions, untradedPositions, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
+  baselineMissing, blockedAtEntry, breakdownRows, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
+  tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
@@ -351,14 +351,29 @@ test('live exec form round-trips with server readLiveExecSettings and formats tr
   assert.deepEqual(parseLiveExec({ ...form, revertMinNetBps: '-0.5' }), { ok: true, value: { ...DEFAULT_LIVE_EXEC, revertMinNetBps: -0.5 } });
   assert.deepEqual(parseLiveExec({ ...form, revertMinNetBps: '\u22125' }), { ok: true, value: { ...DEFAULT_LIVE_EXEC, revertMinNetBps: -5 } }, '全角减号按负号读');
   assert.equal(parseLiveExec({ ...form, revertMinNetBps: '-' }).ok, false);
-  const execCases = [{ hedgeWaitSec: '31' }, { hedgeRetryMs: '199' }, { hedgeRetryMs: '500.5' }, { hedgeAbortBps: '0' }, { hedgeEdgeBps: '101' }, { revertMinNetBps: '-101' }];
+  const execCases = [{ hedgeWaitSec: '31' }, { hedgeRetryMs: '199' }, { hedgeRetryMs: '500.5' }, { hedgeAbortBps: '0' }, { hedgeEdgeBps: '101' }, { revertMinNetBps: '-101' },
+    { hedgeQuietMs: '300.5' }, { openQuoteMaxAgeMs: '60001' }, { openSignalMaxLagMs: '15001' }, { volatilityPauseBps: '1001' }, { volatilityPauseSec: '0' }, { missPauseCount: '2.5' }, { missPauseSec: '0' }, { momentumBlockBps: '101' }];
   for (const patch of execCases) {
     assert.equal(parseLiveExec({ ...form, ...patch }).ok, false, JSON.stringify(patch));
     assert.throws(() => readLiveExecSettings({ ...DEFAULT_LIVE_EXEC, ...Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, Number(value)])) }), undefined, `服务端同样拒绝 ${JSON.stringify(patch)}`);
   }
+  for (const [key, value] of Object.entries({ confirmMs: 0.5, notFilledCooldownSec: 5.5, hedgeRetryMs: 500.5, hedgeQuietMs: 300.5, openQuoteMaxAgeMs: 15000.5, openSignalMaxLagMs: 2000.5, volatilityPauseSec: 300.5, missPauseCount: 2.5, missPauseSec: 300.5 })) {
+    assert.equal(parseLiveExec({ ...form, [key]: String(value) }).ok, false, `页面拒绝整数参数的小数 ${key}`);
+    assert.throws(() => readLiveExecSettings({ ...DEFAULT_LIVE_EXEC, [key]: value }), undefined, `服务端同样拒绝 ${key}`);
+  }
+  for (const [key, value] of Object.entries({ volatilityPauseBps: 100.5, momentumBlockBps: 0.5 })) {
+    assert.deepEqual(parseLiveExec({ ...form, [key]: String(value) }), { ok: true, value: { ...DEFAULT_LIVE_EXEC, [key]: value } });
+    assert.equal(readLiveExecSettings({ ...DEFAULT_LIVE_EXEC, [key]: value })[key], value, '非整数参数允许合法小数');
+  }
   assert.throws(() => readLiveExecSettings({ ...DEFAULT_LIVE_EXEC, firstLeg: 'b' }), undefined, '服务端拒绝不认识的先发腿');
-  // 旧版 DEX 价差服务的执行参数没有后加的字段：页面只列出、只提交它有的那些。
-  const { firstLeg: _firstLeg, hedgeWaitSec: _wait, hedgeRetryMs: _retry, hedgeAbortBps: _abort, hedgeEdgeBps: _edge, revertMinNetBps: _revert, ...oldExec } = DEFAULT_LIVE_EXEC;
+  // 独立锁定本批 8 键；直接回滚目标 v0.118 有旧 6 键、没有这 8 键。
+  assert.deepEqual(BRAKE_EXEC_KEYS, ['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps']);
+  assert.deepEqual(liveExecFields(DEFAULT_LIVE_EXEC).filter(field => !BRAKE_EXEC_KEYS.includes(field.key)).map(field => field.key),
+    ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'maxLeverage', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps']);
+  const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key)));
+  assert.deepEqual(parseLiveExec(liveExecForm(v118Exec), liveExecFields(v118Exec)), { ok: true, value: v118Exec }, 'v0.118 字段集合原样提交，不夹带新键');
+  // 比 v0.118 更旧的服务连旧 6 键也没有。
+  const oldExec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && !['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps'].includes(key)));
   assert.deepEqual(liveExecFields(oldExec).map(field => field.key), ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'maxLeverage']);
   assert.equal(liveExecFields(DEFAULT_LIVE_EXEC).length, LIVE_EXEC_FIELDS.length);
   assert.deepEqual(parseLiveExec(liveExecForm(oldExec), liveExecFields(oldExec)), { ok: true, value: oldExec });
@@ -445,6 +460,21 @@ test('live switch form follows the server only while the user has no unsaved edi
   const otherLeg = { ...base, exec: { ...base.exec, firstLeg: 'a' } };
   assert.equal(sameLiveForm(otherLeg, base), false, '先发腿也算修改');
   assert.equal(followServerForm(otherLeg, base, next), false);
+  const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key)));
+  const v118 = liveSwitchForm(settings, v118Exec);
+  assert.equal(sameLiveForm(base, v118), false, '字段集合变化不是同一份表单');
+  assert.equal(followServerForm(v118, v118, base), true, '旧字段集合没有未保存修改时跟随新服务');
+  assert.equal(followServerForm(base, base, v118), true, '新字段集合没有未保存修改时也跟随旧服务');
+  const editedNewField = { ...base, exec: { ...base.exec, hedgeQuietMs: '400' } };
+  assert.equal(followServerForm(editedNewField, base, v118), false, '服务切到旧字段集合也不冲掉新字段的未保存修改');
+});
+
+test('live candidate status keeps manual pause, automatic brake, missing keys and disabled strategy composable', () => {
+  assert.equal(liveCandidateStatus({ enabled: true }), '策略已启用');
+  assert.equal(liveCandidateStatus({ enabled: false, brake: '自动暂停至 12:00：波幅' }), '自动暂停至 12:00：波幅；策略未启用（总览勾选），不会开仓');
+  assert.equal(liveCandidateStatus({ enabled: true, missing: '缺凭据：Lighter' }), '缺凭据：Lighter', '旧服务没有 brakes 时仍显示缺凭据');
+  assert.equal(liveCandidateStatus({ enabled: false, paused: '连续两次单腿', brake: '自动暂停至 12:00：漏单', missing: '缺凭据：Entropy' }),
+    '手动暂停：连续两次单腿；自动暂停至 12:00：漏单；缺凭据：Entropy；策略未启用（总览勾选），不会开仓');
 });
 
 const order = (role, extra = {}) => ({ role, leg: role.endsWith('B') ? 'b' : 'a', venue: 'lighter', side: 'buy', clientId: 1, qty: 1, filledQty: 1, expectedPrice: 100, limitPrice: 100, avgPrice: 100, slippageBps: 1, signalAt: 900, sentAt: 1000, ackAt: 1050, confirmAt: 1200, confirmSource: 'ws', status: '已成交', ...extra });

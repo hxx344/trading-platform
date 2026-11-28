@@ -24,8 +24,10 @@ import { AUTO_JITTER_MS, COOLDOWN_KEY, ENTROPY_FEE_DEFAULT_MIGRATED_KEY, LEGACY_
 import { READ_TOKEN_MAX_BYTES } from '../src/read-token.ts';
 import { localDexForward, openVarLighter, varLighterLoop, varLighterViews } from '../src/dex/host.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
-import { LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
+import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
 
+/** 本文件既有实盘用例验证 v0.118.0 及以前的行为；第 24 节的默认刹车在 dex-live.test.ts 单独覆盖。 */
+const LEGACY_OPEN_BRAKES = { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 } as const;
 const T0 = Date.parse('2026-11-23T15:00:00Z'); // 周一纽约 10:00（盘中）
 const RH_BTC = 'var:BTC|rh:BTC', LIGHTER_BTC = 'var:BTC|lighter:BTC';
 const ZERO_FEES = { aFeeBps: 0, bFeeBps: 0 };
@@ -726,6 +728,7 @@ test('Entropy 行情流：按配对订阅 bbo，没有一档或长时间没变�
     // 市场状态：标记价、预言机价与资金费按时刻并到一档上。
     socket.push({ channel: 'activeAssetCtx', data: { coin: 'io:SNDK', ctx: { markPx: '100.02', oraclePx: '100.01', funding: '0.0000125' } } });
     assert.deepEqual([stream.topAt(0, T0)?.mark, stream.topAt(0, T0)?.index, stream.topAt(0, T0)?.funding], [100.02, 100.01, 0.0000125]);
+    assert.equal(stream.topChangedAt?.(0, T0), T0, '市场状态更新不算一档变价');
     assert.equal(stream.topAt(1, T0), null, '没订阅到的市场没有一档');
     // 20 秒：先 ping；OAI 还没有一档，发 l2Book 确认；SNDK 刚有一档不确认。
     clock = T0 + 20_000;
@@ -745,6 +748,7 @@ test('Entropy 行情流：按配对订阅 bbo，没有一档或长时间没变�
     assert.deepEqual(socket.sent, [{ method: 'ping' }, { method: 'post', id: 2, request: { type: 'info', payload: { type: 'l2Book', coin: 'io:SNDK' } } }]);
     reply(2, 'io:SNDK', '100', '100.2');
     assert.equal(stream.topAt(0, clock)?.bid, 100);
+    assert.equal(stream.topChangedAt?.(0, clock), T0 + 51_000);
     assert.equal(stream.topAt(0, T0 + 30_000)?.bid, 99.9, '按时刻回看');
     socket.push({ channel: 'error', data: 'Invalid subscription' });
     assert.equal(stream.status(2).lastError, 'Invalid subscription');
@@ -962,6 +966,25 @@ test('引擎重启：库里已启用的配对在目录与 Var 报价一到就订
   } finally { dispose(); }
 });
 
+test('Entropy 重连后延时到达的同价首档按实际到达时刻重新计算静默期', () => {
+  let clock = T0;
+  const sockets: FakeSocket[] = [], tops: number[] = [];
+  const stream = new HyperliquidStream({ connect: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; }, now: () => clock, onTop: id => tops.push(id) });
+  try {
+    stream.setMarkets(new Map([[0, 'io:SNDK']]));
+    stream.start();
+    sockets[0].open();
+    sockets[0].push({ channel: 'bbo', data: { coin: 'io:SNDK', bbo: [{ px: '100' }, { px: '101' }] } });
+    sockets[0].onclose?.({});
+    clock = T0 + 10_000;
+    stream.start();
+    sockets[1].open();
+    sockets[1].push({ channel: 'pong' });
+    clock = T0 + 11_000;
+    sockets[1].push({ channel: 'bbo', data: { coin: 'io:SNDK', bbo: [{ px: '100' }, { px: '101' }] } });
+    assert.deepEqual([stream.topAt(0, clock)?.at, stream.topChangedAt?.(0, clock), tops], [clock, clock, [0, 0]], '同价首档在 11 秒到达，不能沿用 10 秒的区间开始时刻');
+  } finally { stream.close(); }
+});
 test('Entropy 盘口与市场状态：l2Book 推送算冲击并确认一档，换市场退订，断线清空', () => {
   let clock = T0;
   const sockets: FakeSocket[] = [];
@@ -987,6 +1010,7 @@ test('Entropy 盘口与市场状态：l2Book 推送算冲击并确认一档，�
     clock += 1_000;
     push('io:SNDK', '99.9', '100.1');
     assert.equal((stream as unknown as { top: Map<number, unknown[]> }).top.get(0)!.length, 2);
+    assert.deepEqual([stream.topAt(0, clock)?.at, stream.topChangedAt?.(0, clock)], [clock - 1_000, T0], '同价 l2Book 续确认但不续变价时刻');
     // 换盘口订阅：退订旧的、旧快照清掉。
     socket.sent.length = 0;
     stream.setDepthMarkets(new Map([[1, 'io:OAI']]));
@@ -2235,6 +2259,7 @@ test('两腿行情流的配对在风控读取（实盘当日已实现）后检�
   const params = { ...DEFAULT_SYMBOL, enabled: true }, global = { ...DEFAULT_GLOBAL, minSamples: 10 };
   store.setState(SETTINGS_KEY, settings2({ [key]: params }, global, ['rh|lighter']), T0);
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   store.addSamples(Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 60_000, 100, 100, { symbol: key })));
   let clock = T0, riskWait = 30_001;
   const sockets = new Map<string, FakeSocket>(), net = store.liveNetSince;
@@ -2288,6 +2313,7 @@ test('两腿行情流的配对按策略信号驱动实盘（docs/dexspread.md �
   // 总览的浮动按最近落盘的样本估：与下面第一次推送的行情相同。
   store.addSamples([sample(T0 - 1_000, 100.5, 100, { symbol: key })]);
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   // 库里预置的实盘持仓（带开仓时的策略读数）。实际成交的入场价差 40 基点，记下的信号价差 80 基点——判断按实际成交。
   const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
   const held: LivePosition = { id: 'l-1', symbol: key, paperId: 'p-legacy', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openedAt: T0 - 60_000, updatedAt: T0 - 60_000, closedAt: null,
@@ -2483,6 +2509,7 @@ test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓�
   store.setState(SETTINGS_KEY, settings2({ [key]: { ...DEFAULT_SYMBOL, enabled: true, notionalUsd: 1000, entryBps: 15, cooldownMinutes: 0 } }, { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, ['rh|lighter']), T0);
   store.addSamples(Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 60_000, 100, 100, { symbol: key })));
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   let clock = T0;
   const placed: string[] = [];
   const trader = (venue: string) => ({
@@ -2541,6 +2568,7 @@ test('实盘持仓还原成策略持仓：旧记录没有策略读数时名义�
   store.setState(SETTINGS_KEY, { ...settings2({ [gone]: params, [key]: params }, { ...DEFAULT_GLOBAL, minSamples: 10 }, ['rh|lighter']),
     pairs: [{ a: { venue: 'rh', symbol: 'BTC' }, b: { venue: 'lighter', symbol: 'BTC' }, ratio: 2, kind: 'crypto', note: '' }] }, T0);
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key, gone], limits: { perTradeUsd: 100, maxOpen: 3, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   const leg = (venue: 'rh' | 'lighter', symbol: string, side: 'buy' | 'sell', qty: number, entry: number, exitQty = 0) =>
     ({ venue, symbol, side, qty, entryQuote: qty * entry, exitQty, exitQuote: exitQty * entry, feesUsd: 0, estimated: false });
   const base = { ratio: 1, step: 'settle' as const, openedAt: T0 - 60_000, updatedAt: T0 - 60_000, closedAt: null, plan: { qty: 2, limit: 100 }, pending: null, tries: 0, retryAt: 0,
@@ -2671,7 +2699,8 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
     sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: String(mid - 0.01), best_ask_price: String(mid + 0.01), mark_price: String(mid) } } });
   };
   try {
-    engine.views.liveSettings({ exec: { confirmMs: 500, notFilledCooldownSec: 30 } });
+    // 持续确认长于默认 2 秒信号延迟：确认完成后的当前时刻才是信号时刻，其他本测试用不到的暂停关闭。
+    engine.views.liveSettings({ exec: { confirmMs: 3_000, notFilledCooldownSec: 30, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 } });
     engine.startStreams();
     for (const s of sockets.values()) s.open();
     for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
@@ -2682,14 +2711,14 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
     push('rh', T0 + 1_000, 101);
     push('rh', T0 + 1_300, 100);
     push('rh', T0 + 1_500, 101);
-    assert.equal(placed.length, 0, '中断后的新信号只持续了 0ms，未满 500ms');
+    assert.equal(placed.length, 0, '中断后的新信号只持续了 0ms，未满 3000ms');
 
-    // 连续维持 500ms 触发开仓，A 腿未成触发 30s 短冷却（而非 5 分钟）：
-    push('rh', T0 + 2_000, 101.02);
+    // 连续维持 3000ms 触发开仓：信号延迟默认 2000ms 只算确认完成后的处理耗时，A 腿未成触发 30s 短冷却。
+    push('rh', T0 + 4_500, 101.02);
     await engine.live()!.idle();
-    assert.deepEqual(placed, [T0 + 2_000]);
+    assert.deepEqual(placed, [T0 + 4_500]);
     const row = engine.views.state().rows.find(item => item.key === key)!;
-    assert.equal(row.cooldownUntil, T0 + 2_000 + 30_000, 'not_filled 按 30s 短冷却而非 5 分钟');
+    assert.equal(row.cooldownUntil, T0 + 4_500 + 30_000, 'not_filled 按 30s 短冷却而非 5 分钟');
 
     // symbolView 支持 points=0 / points=5 / 非法 points 报错：
     assert.equal(engine.views.symbol(key, '24', '0').points.length, 0);
@@ -2701,7 +2730,7 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
     clock += 60_000;
     fillQty = 0;
     const placedBeforeTimer = placed.length;
-    engine.views.liveSettings({ exec: { confirmMs: 40 } });
+    engine.views.liveSettings({ exec: { confirmMs: 40, hedgeQuietMs: 0, openQuoteMaxAgeMs: 0 } });
     push('lighter', clock, 100.01);
     push('rh', clock, 100.01);
     push('rh', clock + 100, 101.05);
@@ -2733,6 +2762,7 @@ test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderC
   store.setState(SETTINGS_KEY, settings2({ [key]: { ...DEFAULT_SYMBOL, enabled: true, entryBps: 15, cooldownMinutes: 0 } }, { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, ['rh|lighter']), T0);
   store.addSamples(Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 55_000, 100, 100, { symbol: key })));
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   const pubSockets = new Map<string, FakeSocket>();
   const privByVenue: Record<'rh' | 'lighter', FakeSocket[]> = { rh: [], lighter: [] };
   const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' };

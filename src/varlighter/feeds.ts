@@ -148,6 +148,8 @@ export interface LiveStream {
   status(markets: number): StreamStatus;
   healthySince(): number | null;
   topAt(marketId: number, t: number): TopPoint | null;
+  /** t 时刻所用一档的买卖价最近变化时刻；同价确认不算变化。没有实现时调用方退回 topAt 的确认时刻。 */
+  topChangedAt?(marketId: number, t: number): number | null;
   /** 要订阅完整盘口的市场：编号 → 订阅用的代码（Lighter 不用，Entropy 是 io: 代码）；新加的立即订阅，去掉的退订。 */
   setDepthMarkets(markets: ReadonlyMap<number, string>): void;
   /** 同一订阅内已确认的盘口；推送判断可短暂复用该盘口的冲击。失效、断线或过期为 null。 */
@@ -214,6 +216,7 @@ export class LighterStream implements LiveStream {
   private closed = false;
   private attempt = 0;
   private readonly top = new Map<number, LighterTopEvent[]>();
+  private readonly topChanges = new Map<number, number[]>();
   private readonly current = new Map<number, Omit<TopPoint, 'at'>>();
   /** 一档数据的有效区间：快照（subscribed）开始，断线或沉默结束。 */
   private readonly topSegments: Segment[] = [];
@@ -279,6 +282,13 @@ export class LighterStream implements LiveStream {
     const at = (event.confirmations && lastAtOrBefore(event.confirmations, t)) ?? event.quote.at;
     if (t - at > TOP_MAX_AGE_MS) return null;
     return at === event.quote.at ? event.quote : { ...event.quote, at };
+  }
+
+  topChangedAt(marketId: number, t: number): number | null {
+    const segment = this.segmentAt(this.topSegments, t);
+    if (!segment) return null;
+    // 重连后的第一档即使同价也按一次新变化处理，避免拿断线前的静默期放行。
+    return Math.max(segment.start, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start);
   }
 
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
@@ -377,6 +387,7 @@ export class LighterStream implements LiveStream {
       const confirmations = points[0]?.confirmations;
       if (confirmations) prune(confirmations, cutoff);
     }
+    for (const points of this.topChanges.values()) prune(points, cutoff);
     while (this.topSegments.length > 1 && (this.topSegments[0].end ?? now) < cutoff) this.topSegments.shift();
   }
 
@@ -510,7 +521,12 @@ export class LighterStream implements LiveStream {
     }
     points.push({ at: now, quote: { at: confirmedAt, ...next } });
     this.top.set(id, points);
-    if (!previous || previous.bid !== next.bid || previous.ask !== next.ask) this.options.onTop?.(id);
+    if (!previous || previous.bid !== next.bid || previous.ask !== next.ask) {
+      const changes = this.topChanges.get(id) ?? [];
+      changes.push(now);
+      this.topChanges.set(id, changes);
+      this.options.onTop?.(id);
+    }
   }
 
   private mergeTop(item: Record<string, unknown> | null, now: number, snapshot: boolean): void {
@@ -602,6 +618,7 @@ export class HyperliquidStream implements LiveStream {
   private closed = false;
   private attempt = 0;
   private readonly top = new Map<number, TopPoint[]>();
+  private readonly topChanges = new Map<number, number[]>();
   private readonly ctx = new Map<number, CtxPoint[]>();
   private readonly segments: Segment[] = [];
   private since: number | null = null;
@@ -631,7 +648,7 @@ export class HyperliquidStream implements LiveStream {
   /** 更新要订阅一档与市场状态的市场；新加的立即订阅，去掉的退订。去掉或换了币种的编号立即清空一档与市场状态的历史。 */
   setMarkets(markets: ReadonlyMap<number, string>): void {
     // Entropy 的市场编号是目录里的序号：目录变动后同一编号可能换了币种，旧币种的价格不能算到新币种上。
-    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.ctx.delete(id); this.confirmAt.delete(id); }
+    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.confirmAt.delete(id); }
     this.coins = new Map(markets);
     this.byCoin.clear();
     for (const [id, coin] of markets) this.byCoin.set(coin, id);
@@ -696,6 +713,10 @@ export class HyperliquidStream implements LiveStream {
     const ctx = lastAtOrBefore(this.ctx.get(marketId) ?? [], t);
     return ctx && ctx.at >= segment.start ? { ...point, mark: ctx.mark, index: ctx.index, funding: ctx.funding } : point;
   }
+  topChangedAt(marketId: number, t: number): number | null {
+    const segment = this.segmentAt(t);
+    return segment ? Math.max(segment.start, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start) : null;
+  }
   depth(marketId: number): DepthSnapshot | null {
     const coin = this.depthCoins.get(marketId), snapshot = coin && this.books.get(coin)?.snapshot;
     if (!snapshot || !this.state.connected || this.now() - snapshot.at > DEPTH_MAX_GAP_MS) return null;
@@ -753,6 +774,7 @@ export class HyperliquidStream implements LiveStream {
     if (this.posts.size > 500) this.posts.clear();
     const cutoff = now - HISTORY_MS;
     for (const points of this.top.values()) prune(points, cutoff);
+    for (const points of this.topChanges.values()) prune(points, cutoff);
     for (const points of this.ctx.values()) prune(points, cutoff);
     while (this.segments.length > 1 && (this.segments[0].end ?? now) < cutoff) this.segments.shift();
   }
@@ -830,7 +852,14 @@ export class HyperliquidStream implements LiveStream {
     const points = this.top.get(id) ?? [], previous = points.at(-1);
     points.push({ at: now, bid, ask, mark: null, index: null, funding: null });
     this.top.set(id, points);
-    if (!previous || previous.bid !== bid || previous.ask !== ask) this.options.onTop?.(id);
+    const segmentStart = this.segments.at(-1)?.end === null ? this.segments.at(-1)!.start : Infinity;
+    // 每个连接区间的首个有效一档即使同价也按新点处理：不能用区间开始时刻代替它的实际到达时刻。
+    if (!previous || previous.at < segmentStart || previous.bid !== bid || previous.ask !== ask) {
+      const changes = this.topChanges.get(id) ?? [];
+      changes.push(now);
+      this.topChanges.set(id, changes);
+      this.options.onTop?.(id);
+    }
   }
   private drop(reason: string | null): void {
     const now = this.now(), socket = this.socket;

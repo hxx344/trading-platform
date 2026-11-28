@@ -466,7 +466,10 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     store, keys: liveKeys, now, log, trader: traderFor,
     venueProblem: venue => venue === 'entropy' ? null : signerProblem(),
     pairOf: key => pairsByKey.get(key),
-    quote: leg => { const top = isLive(leg.venue) ? live.get(leg.venue)!.stream?.topAt(leg.market.id, now()) ?? null : null; return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask } : null; },
+    quote: leg => {
+      const stream = isLive(leg.venue) ? live.get(leg.venue)!.stream : undefined, time = now(), top = stream?.topAt(leg.market.id, time) ?? null;
+      return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at, changedAt: stream?.topChangedAt?.(leg.market.id, time) ?? top.at } : null;
+    },
     takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
     account: venue => { const read = accountReads.get(venue); return read && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
     readAccount: (venue, signal) => fetchAccount(fetchImpl, signal, venue, accountSource().accounts),
@@ -923,7 +926,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       }
       return null;
     }
-    return existing.firstSeenAt;
+    // firstSeenAt 只衡量持续时长；交给实盘的是这次确认完成后的决策时刻。
+    return time;
   }
 
   /** 每个配对每批只有一条样本，先用已有历史判断信号。大多数样本批写，有开平仓动作的按时序逐一决定。 */
@@ -1081,7 +1085,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     const list = running ? pushPairs.get(`${venue}:${marketId}`) : undefined;
     if (!list) return;
     const time = now(), open = held();
-    for (const pair of list) evaluatePushPair(pair, time, open);
+    for (const pair of list) { liveTrader?.notePair(pair.key); evaluatePushPair(pair, time, open); }
   }
 
   /**

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { KeyVenue } from '../src/dex/keys.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
-import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
+import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import type { LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
@@ -39,6 +39,7 @@ const MISMATCH = pairOf(leg('rh', 'TSLA', 14), leg('lighter', 'TSLA', 15), 1, { 
 const PAIRS = [NVDA, GOLD, SHARED, VARP, MISMATCH];
 /** v0.117.0 及以前的执行方式。 */
 const LEGACY_EXEC = { firstLeg: 'a', hedgeWaitSec: 0, revertMinNetBps: -100 } as const;
+const LEGACY_BRAKES = { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 } as const;
 const bookKey = (venue: string, symbol: string) => `${venue}:${symbol}`;
 const positionSymbol = (info: LegInfo) => info.venue === 'entropy' ? info.market.coin! : info.symbol;
 
@@ -70,6 +71,7 @@ function harness(t: test.TestContext) {
   const s = {
     clock: T0, keys: { ...ALL_KEYS } as LiveKeys, keysProblem: null as string | null, venueProblem: {} as Partial<Record<KeyVenue, string>>,
     pairs: new Map(PAIRS.map(pair => [pair.key, pair])), catalog: true,
+    quoteAt: new Map<string, number>(), quoteChangedAt: new Map<string, number>(),
     quotes: new Map<string, { bid: number; ask: number } | null>([['lighter:NVDA', { bid: 100.29, ask: 100.31 }], ['entropy:NVDA', { bid: 99.99, ask: 100.01 }], ['rh:XAU', { bid: 200.59, ask: 200.61 }], ['lighter:PAXG', { bid: 99.99, ask: 100.01 }],
       ['rh:NVDA', { bid: 100.29, ask: 100.31 }], ['rh:TSLA', { bid: 100.29, ask: 100.31 }], ['lighter:TSLA', { bid: 99.99, ask: 100.01 }]]),
     /** 交易所那边的真实持仓（场所:代码 → 带符号数量）。 */ book: new Map<string, number>(),
@@ -80,7 +82,12 @@ function harness(t: test.TestContext) {
     sent: [] as Sent[], resolved: [] as { venue: KeyVenue; clientId: number; sentAt: number; at: number }[], reads: [] as KeyVenue[], logs: [] as string[], traders: [] as LiveTrader[],
     maxConcurrent: 0,
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
-    legacyExec: true, wakes: [] as number[],
+    legacyExec: true, wakes: [] as number[], quoteReads: 0,
+  };
+  const quote = (info: LegInfo) => {
+    s.quoteReads++;
+    const key = bookKey(info.venue, info.symbol), value = s.quotes.get(key);
+    return value ? { ...value, at: s.quoteAt.get(key) ?? s.clock, changedAt: s.quoteChangedAt.get(key) ?? s.clock - 1_000 } : null;
   };
   const inFlight: Record<KeyVenue, number> = { lighter: 0, rh: 0, entropy: 0 };
   const snapshot = (venue: KeyVenue): AccountSnapshot => ({ collateral: 1000, available: s.available[venue],
@@ -115,6 +122,7 @@ function harness(t: test.TestContext) {
   /** 建一个实盘状态机（再调一次相当于进程重启：同一个库，内存状态全部重来）。 */
   function boot(): LiveTrader {
     if (s.legacyExec && !store.state(LIVE_EXEC_MORE_KEY)) store.setState(LIVE_EXEC_MORE_KEY, LEGACY_EXEC, s.clock);
+    if (s.legacyExec && !store.state(LIVE_EXEC_BRAKES_KEY)) store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_BRAKES, s.clock);
     const live = createLiveTrader({
       wake: delayMs => { s.wakes.push(delayMs); },
       store, stopped: () => s.stopped, now: () => s.clock, log: line => { s.logs.push(line); },
@@ -122,7 +130,7 @@ function harness(t: test.TestContext) {
       trader: (venue, keys) => { assert.ok(keys[venue], '没有凭据的场所不该取连接器'); return traders[venue]; },
       venueProblem: venue => s.venueProblem[venue] ?? null,
       pairOf: key => s.catalog ? s.pairs.get(key) : undefined,
-      quote: info => s.quotes.get(bookKey(info.venue, info.symbol)) ?? null,
+      quote,
       takerFeeBps: info => s.fees[info.venue as KeyVenue],
       account: venue => { const at = s.accountAt[venue]; return at === null ? null : { at: at ?? s.clock, snapshot: snapshot(venue) }; },
       readAccount: async venue => { s.reads.push(venue); if (s.readFails) throw new Error('HTTP 500'); return snapshot(venue); },
@@ -1511,7 +1519,7 @@ test('Entropy 发单关联与成交钩子：发单前记录 cloid 与假设费�
       async resolve() { return absent(); },
     }),
     venueProblem: () => null, pairOf: key => s.pairs.get(key),
-    quote: info => s.quotes.get(bookKey(info.venue, info.symbol)) ?? null,
+    quote: info => { const value = s.quotes.get(bookKey(info.venue, info.symbol)); return value ? { ...value, at: s.clock, changedAt: s.clock - 1_000 } : null; },
     takerFeeBps: info => info.venue === 'entropy' ? 0.2 : 0,
     account: venue => ({ at: s.clock, snapshot: { collateral: 1000, available: 1000, positions: [...s.book].filter(([k]) => k.startsWith(`${venue}:`)).map(([k, size]) => ({ symbol: k.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 100 })) } }),
     readAccount: async venue => ({ collateral: 1000, available: 1000, positions: [] }),
@@ -1590,7 +1598,7 @@ test('v0.113.0 执行优化：余额 95% 自动缩量与回滚键隔离、实时
   // 1. 余额自动缩量（含 499.62 -> 474 场景）与 LIVE_SETTINGS_KEY 回滚兼容隔离。
   const h = harness(t), live = h.boot(), s = h.s;
   live.update({ on: true, pairs: [NVDA.key], limits: { perTradeUsd: 500, maxOpen: 3, dailyLossUsd: 20, slippageBps: 30 } }, () => true);
-  assert.deepEqual(live.exec(), { ...DEFAULT_LIVE_EXEC, ...LEGACY_EXEC });
+  assert.deepEqual(live.exec(), { ...DEFAULT_LIVE_EXEC, ...LEGACY_EXEC, ...LEGACY_BRAKES });
   assert.equal('exec' in (h.store.state<Record<string, unknown>>(LIVE_SETTINGS_KEY) ?? {}), false, 'liveSettings 绝不混入 exec 字段以保 v0.112.2 回滚安全');
   // 非法 exec 设置整份拒绝且不改库：
   assert.deepEqual(liveError(() => live.update({ exec: { openLegASlippageBps: 31 } }, () => true)), ['invalid_params', 400]);
@@ -2132,6 +2140,130 @@ test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知
   h.check();
 });
 
+// ---- docs/dexspread.md 第 24 节：开仓刹车与新鲜度收紧（默认执行参数） ----
+test('第 24 节 对冲腿静默期：刚变价不开仓，300 毫秒后放行；先发 B 腿时检查的是 A 腿', async t => {
+  const { h, live, s } = modern(t);
+  s.quoteChangedAt.set('lighter:NVDA', s.clock);
+  assert.match(await h.open(live, NVDA) ?? '', /对冲腿 Lighter 一档刚变价.*300 毫秒/);
+  assert.equal(s.sent.length, 0);
+  await h.step(live, 299);
+  assert.match(await h.open(live, NVDA) ?? '', /静默/);
+  await h.step(live, 1);
+  assert.equal(await h.open(live, NVDA), null);
+  assert.deepEqual(h.orders(), ['entropy buy 1', 'lighter sell 1']);
+  h.check();
+});
+
+test('第 24 节 开仓报价年龄与信号延迟：超过上限不发，边界值放行；平仓不受这些开仓限制', async t => {
+  const stale = modern(t);
+  stale.s.quoteAt.set('lighter:NVDA', stale.s.clock - 15_001);
+  assert.match(await stale.h.open(stale.live, NVDA) ?? '', /一档已 \d+ 秒没有确认.*15 秒/);
+  assert.equal(stale.s.sent.length, 0);
+  stale.s.quoteAt.set('lighter:NVDA', stale.s.clock - 15_000);
+  assert.equal(await stale.h.open(stale.live, NVDA), null, '正好 15 秒仍可用');
+  // 已有持仓要平仓时，即使报价年龄与变价静默会拦住开仓，也只减仓单照常发出。
+  stale.s.quoteAt.set('lighter:NVDA', stale.s.clock - 60_000);
+  stale.s.quoteAt.set('entropy:NVDA', stale.s.clock - 60_000);
+  stale.s.quoteChangedAt.set('lighter:NVDA', stale.s.clock);
+  await stale.h.closeSignal(stale.live, NVDA, 'manual');
+  assert.deepEqual(stale.h.trades(stale.live).map(item => item.state), ['closed']);
+  assert.deepEqual(stale.h.orders(2), ['lighter buy 1 R', 'entropy sell 1 R']);
+  stale.h.check();
+
+  const late = modern(t);
+  const signal = { ...sig('a_rich', 100), signalAt: late.s.clock - 2_001 };
+  assert.match(commit(late.live.prepare(NVDA, signal, sample(NVDA.key, late.s.clock, 100.3, 100))) ?? '', /信号到下单已 2001 毫秒/);
+  assert.equal(late.s.sent.length, 0);
+  assert.equal(commit(late.live.prepare(NVDA, { ...signal, signalAt: late.s.clock - 2_000 }, sample(NVDA.key, late.s.clock, 100.3, 100))), null, '正好 2 秒仍可提交');
+  await late.live.idle();
+  assert.equal(late.s.sent.length, 2);
+  late.h.check();
+});
+
+test('第 24 节 波幅暂停：60 秒中间价波幅超限自动暂停，到期自动恢复，历史走出窗口后可再开', async t => {
+  const { h, live, s } = modern(t);
+  live.update({ exec: { volatilityPauseBps: 10, volatilityPauseSec: 1 } }, () => true);
+  live.notePair(NVDA.key);
+  await h.step(live, 1_000);
+  s.quotes.set('lighter:NVDA', { bid: 101.29, ask: 101.31 });
+  live.notePair(NVDA.key);
+  assert.match(await h.open(live, NVDA) ?? '', /开仓自动暂停：Lighter 60 秒一档中间价波幅/);
+  const until = live.view().brakes?.[NVDA.key]?.until;
+  assert.equal(until, s.clock + 1_000);
+  assert.equal(s.sent.length, 0);
+  await h.step(live, 500);
+  assert.match(await h.open(live, NVDA) ?? '', /1 秒后恢复/);
+  await h.step(live, 500);
+  assert.deepEqual(live.view().brakes, {}, '到期读取即恢复，不需要人工按钮');
+  await h.step(live, 59_000);
+  live.notePair(NVDA.key);
+  assert.equal(await h.open(live, NVDA), null);
+  assert.equal(s.sent.length, 2);
+  h.check();
+});
+
+test('第 24 节 漏单暂停：发单前被拦不计数，第一腿两次未成交自动暂停，到期后重新开仓', async t => {
+  const { h, live, s } = modern(t);
+  live.update({ exec: { missPauseCount: 2, missPauseSec: 1 } }, () => true);
+  s.quoteChangedAt.set('lighter:NVDA', s.clock);
+  assert.match(await h.open(live, NVDA) ?? '', /静默/);
+  s.quoteChangedAt.set('lighter:NVDA', s.clock - 1_000);
+  s.place.entropy.push(miss(), miss());
+  assert.equal(await h.open(live, NVDA), null);
+  assert.equal(live.view().brakes?.[NVDA.key], undefined, '一次漏单加一次未发出还不到两次');
+  assert.equal(await h.open(live, NVDA), null);
+  assert.match(live.view().brakes?.[NVDA.key]?.reason ?? '', /第一腿 2 次发出但未成交/);
+  assert.match(await h.open(live, NVDA) ?? '', /自动暂停/);
+  assert.equal(s.sent.length, 2, '暂停期间没有再发单');
+  await h.step(live, 1_000);
+  assert.deepEqual(live.view().brakes, {});
+  assert.equal(await h.open(live, NVDA), null);
+  assert.equal(s.sent.length, 4);
+  h.check();
+});
+
+test('第 24 节 可选动量过滤：第一腿买看卖一上涨，至少两个相隔 200 毫秒的点；历史不足或回落后放行', async t => {
+  const { h, live, s } = modern(t);
+  live.update({ exec: { momentumBlockBps: 1, volatilityPauseBps: 0 } }, () => true);
+  live.notePair(NVDA.key);
+  await h.step(live, 500);
+  s.quotes.set('entropy:NVDA', { bid: 99.99, ask: 100.03 });
+  live.notePair(NVDA.key);
+  assert.match(await h.open(live, NVDA) ?? '', /第一腿 Entropy 2 秒不利动量 .*达到 1 基点/);
+  assert.equal(s.sent.length, 0);
+  await h.step(live, 500);
+  s.quotes.set('entropy:NVDA', { bid: 99.99, ask: 100.01 });
+  live.notePair(NVDA.key);
+  assert.equal(await h.open(live, NVDA), null);
+  assert.equal(s.sent.length, 2);
+
+  const short = modern(t);
+  short.live.update({ exec: { momentumBlockBps: 1, volatilityPauseBps: 0 } }, () => true);
+  short.live.notePair(NVDA.key);
+  await short.h.step(short.live, 100);
+  short.s.quotes.set('entropy:NVDA', { bid: 99.99, ask: 100.03 });
+  short.live.notePair(NVDA.key);
+  assert.equal(await short.h.open(short.live, NVDA), null, '报价点相隔不到 200 毫秒时不判断');
+  h.check(); short.h.check();
+});
+
+test('第 24 节 执行参数：刹车独立落在 liveExecBrakes，前两个键字段集合不变；非法值拒绝，损坏只重置这一组', t => {
+  const h = harness(t);
+  h.s.legacyExec = false;
+  const live = h.boot();
+  for (const bad of [{ hedgeQuietMs: -1 }, { hedgeQuietMs: 0.5 }, { openQuoteMaxAgeMs: 60_001 }, { openSignalMaxLagMs: 15_001 }, { volatilityPauseBps: 1001 }, { volatilityPauseSec: 0 }, { missPauseCount: 1.5 }, { missPauseCount: 21 }, { missPauseSec: 0 }, { momentumBlockBps: 101 }]) {
+    assert.deepEqual(liveError(() => live.update({ exec: bad }, () => true)), ['invalid_params', 400], JSON.stringify(bad));
+  }
+  const exec = { hedgeQuietMs: 0, openQuoteMaxAgeMs: 8_000, openSignalMaxLagMs: 1_000, volatilityPauseBps: 50, volatilityPauseSec: 60, missPauseCount: 2, missPauseSec: 120, momentumBlockBps: 1 };
+  live.update({ exec }, () => true);
+  assert.deepEqual(h.store.state(LIVE_EXEC_KEY), { openLegASlippageBps: 2, confirmMs: 0, notFilledCooldownSec: 30, autoSizeByBalance: true, maxLeverage: 1 });
+  assert.deepEqual(h.store.state(LIVE_EXEC_MORE_KEY), { firstLeg: 'entropy', hedgeWaitSec: 3, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, revertMinNetBps: 0 });
+  assert.deepEqual(h.store.state(LIVE_EXEC_BRAKES_KEY), exec);
+  assert.deepEqual(h.boot().exec(), { ...DEFAULT_LIVE_EXEC, ...exec });
+  h.store.setState(LIVE_EXEC_BRAKES_KEY, { missPauseCount: -2 }, h.s.clock);
+  assert.deepEqual(h.boot().exec(), DEFAULT_LIVE_EXEC, '只有刹车这组损坏时退回默认');
+  h.check();
+});
 test('第 23 节 等待中意图落不了库与参考价缺失：重试与回补的意图都落不了库时一分钟告警、十分钟转人工；第一腿当时没有报价时参考价后补，不利放弃照样生效', async t => {
   const { h, live, s } = modern(t);
   const original = h.store.saveLive.bind(h.store);
@@ -2173,4 +2305,92 @@ test('第 23 节 等待中意图落不了库与参考价缺失：重试与回补
   await second.h.step(second.live, 500);
   assert.deepEqual([sentRows(second.s, 3), second.h.trades(second.live)[0]!.closeReason], [['entropy sell 1 @ 98.8 R'], 'single_leg']);
   second.h.check();
+});
+
+test('第 24 节 提交前报价年龄与意图恢复：提交时变旧不落开仓记录，2001 毫秒后恢复仍按原 15 秒意图窗口', async t => {
+  const { h, live, s } = modern(t);
+  const prepared = live.prepare(NVDA, sig('a_rich', 100), sample(NVDA.key, s.clock, 100.3, 100));
+  assert.equal(typeof prepared, 'function');
+  s.quoteAt.set('lighter:NVDA', s.clock - 15_001);
+  assert.equal(commit(prepared), null);
+  assert.match(live.view().lastSkip?.reason ?? '', /一档已 \d+ 秒没有确认/);
+  assert.deepEqual([live.active().length, h.trades(live).length, s.sent.length], [0, 0, 0], '提交前挡下，不留 not_filled 与冷却记录');
+  s.quoteAt.delete('lighter:NVDA');
+  h.store.saveLive({ ...intent(T0), id: 'l-open-lag-recovery' });
+  s.clock += 2_001;
+  const again = h.boot();
+  again.tick();
+  await again.idle();
+  assert.deepEqual([h.position(again).state, s.sent.length], ['open', 2], '2001 毫秒不另缩短原 15 秒意图有效期');
+  h.check();
+});
+
+test('第 24 节 第一腿卖出动量：买一下跌达到阈值时不开仓', async t => {
+  const { h, live, s } = modern(t);
+  live.update({ exec: { momentumBlockBps: 1, volatilityPauseBps: 0 } }, () => true);
+  live.notePair(NVDA.key);
+  await h.step(live, 500);
+  s.quotes.set('entropy:NVDA', { bid: 99.98, ask: 100.02 });
+  live.notePair(NVDA.key);
+  assert.match(await h.open(live, NVDA, { direction: 'a_cheap' }) ?? '', /第一腿 Entropy 2 秒不利动量/);
+  assert.equal(s.sent.length, 0);
+  h.check();
+});
+
+test('第 24 节 短历史只跟踪勾选配对：波幅与动量都关闭或未勾选时不读报价', async t => {
+  const { h, live, s } = modern(t);
+  live.update({ exec: { volatilityPauseBps: 0, momentumBlockBps: 0 } }, () => true);
+  const before = s.quoteReads;
+  live.notePair(NVDA.key);
+  assert.equal(s.quoteReads, before);
+  live.update({ exec: { volatilityPauseBps: 100 } }, () => true);
+  live.notePair(SHARED.key);
+  assert.equal(s.quoteReads, before, '未勾选的目录配对不留历史');
+  live.notePair(NVDA.key);
+  assert.equal(s.quoteReads, before + 2);
+  live.update({ pairs: [GOLD.key] }, () => true);
+  live.notePair(NVDA.key);
+  assert.equal(s.quoteReads, before + 2, '取消勾选后不再跟踪，旧历史随设置清理');
+  live.update({ exec: { volatilityPauseBps: 0, momentumBlockBps: 0 } }, () => true);
+  live.notePair(GOLD.key);
+  assert.equal(s.quoteReads, before + 2);
+  h.check();
+});
+
+test('第 24 节 历史失效：取消勾选再恢复、关闭再开启都不复用旧波幅；取消勾选也清空漏单计数', async t => {
+  const seed = (live: LiveTrader, s: ReturnType<typeof modern>['s']) => {
+    live.notePair(NVDA.key);
+    s.clock += 1_000;
+    s.quotes.set('lighter:NVDA', { bid: 101.29, ask: 101.31 });
+    live.notePair(NVDA.key);
+  };
+  const restore = (s: ReturnType<typeof modern>['s']) => s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.31 });
+  const first = modern(t);
+  first.live.update({ exec: { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 10, missPauseCount: 0, momentumBlockBps: 0 } }, () => true);
+  seed(first.live, first.s);
+  first.live.update({ pairs: [GOLD.key] }, () => true);
+  first.live.update({ pairs: [NVDA.key] }, () => true);
+  restore(first.s);
+  assert.equal(await first.h.open(first.live, NVDA), null, '重新勾选后只有当前点，旧高低点已清除');
+  assert.equal(first.live.view().brakes?.[NVDA.key], undefined);
+  first.h.check();
+
+  const second = modern(t);
+  second.live.update({ exec: { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 10, missPauseCount: 0, momentumBlockBps: 0 } }, () => true);
+  seed(second.live, second.s);
+  second.live.update({ exec: { volatilityPauseBps: 0, momentumBlockBps: 0 } }, () => true);
+  second.live.update({ exec: { volatilityPauseBps: 10 } }, () => true);
+  restore(second.s);
+  assert.equal(await second.h.open(second.live, NVDA), null, '关闭功能时清空，重新开启不从旧历史暂停');
+  second.h.check();
+
+  const third = modern(t);
+  third.live.update({ exec: { volatilityPauseBps: 0, momentumBlockBps: 0, missPauseCount: 2, missPauseSec: 300 } }, () => true);
+  third.s.place.entropy.push(miss(), miss());
+  assert.equal(await third.h.open(third.live, NVDA), null);
+  third.live.update({ pairs: [GOLD.key] }, () => true);
+  third.live.update({ pairs: [NVDA.key] }, () => true);
+  assert.equal(await third.h.open(third.live, NVDA), null);
+  assert.equal(third.live.view().brakes?.[NVDA.key], undefined, '第二次漏单重新从一次计，不沿用取消勾选前计数');
+  third.h.check();
 });

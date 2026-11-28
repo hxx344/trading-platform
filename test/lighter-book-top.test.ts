@@ -81,6 +81,22 @@ test('订阅了盘口的市场一档取盘口的最优价：比 market_stats 先
   } finally { h.stream.close(); }
 });
 
+test('一档变价时刻与确认时刻分开：同价确认和标记价更新不重置变价时刻', () => {
+  const h = harness();
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
+    assert.equal(h.stream.topChangedAt?.(1, h.state.clock), T0);
+    h.state.clock += 1_000;
+    h.stats('update', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100.2' } });
+    assert.deepEqual([h.stream.topAt(1, h.state.clock)?.at, h.stream.topChangedAt?.(1, h.state.clock)], [T0 + 1_000, T0], '同价 stats 续确认但不续静默期');
+    h.state.clock += 1_000;
+    h.book('subscribed', { code: 0, bids: [h.level('100')], asks: [h.level('100.2')], nonce: 1 });
+    assert.equal(h.stream.topChangedAt?.(1, h.state.clock), T0 + 2_000);
+    h.state.clock += 1_000;
+    h.book('update', { bids: [h.level('99.8')], asks: [], begin_nonce: 1, nonce: 2 });
+    assert.deepEqual([h.stream.topAt(1, h.state.clock)?.at, h.stream.topChangedAt?.(1, h.state.clock)], [T0 + 3_000, T0 + 2_000], '非最优档变化只确认，不算一档变价');
+  } finally { h.stream.close(); }
+});
 test('盘口不可用时一档退回 market_stats：增量断档重订、快照倒挂、一侧为空、退订；恢复后再取盘口', () => {
   const h = harness();
   try {

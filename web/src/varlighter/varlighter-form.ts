@@ -439,7 +439,11 @@ export const LIVE_LIMIT_RANGES = { perTradeUsd: [10, 100_000], maxOpen: [1, 20],
 export const LIVE_EXEC_RANGES = {
   openLegASlippageBps: [0, 30], confirmMs: [0, 10_000], notFilledCooldownSec: [5, 3_600], maxLeverage: [1, 5],
   hedgeWaitSec: [0, 30], hedgeRetryMs: [200, 5_000], hedgeAbortBps: [1, 300], hedgeEdgeBps: [0, 100], revertMinNetBps: [-100, 100],
+  hedgeQuietMs: [0, 5_000], openQuoteMaxAgeMs: [0, 60_000], openSignalMaxLagMs: [0, 15_000],
+  volatilityPauseBps: [0, 1_000], volatilityPauseSec: [1, 3_600], missPauseCount: [0, 20], missPauseSec: [1, 3_600], momentumBlockBps: [0, 100],
 } as const;
+/** v0.119.0 的开仓刹车字段，页面单独分组；其余仍显示在「执行优化」。 */
+export const BRAKE_EXEC_KEYS: readonly (keyof typeof LIVE_EXEC_RANGES)[] = ['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps'];
 /** 开仓先发哪条腿（与 src/varlighter/live.ts 的 LIVE_FIRST_LEGS 一致）。 */
 export const LIVE_FIRST_LEG_OPTIONS: readonly { value: LiveExecSettings['firstLeg']; label: string }[] = [
   { value: 'entropy', label: '只有一条 Entropy 腿时先发它' }, { value: 'a', label: '固定先发 A 腿' },
@@ -464,6 +468,14 @@ export const LIVE_EXEC_FIELDS: readonly RangeField<LiveExecNumberKey>[] = [
   { key: 'hedgeAbortBps', label: '等待中放弃（基点）', min: LIVE_EXEC_RANGES.hedgeAbortBps[0], max: LIVE_EXEC_RANGES.hedgeAbortBps[1], hint: '默认 10（1–300）；等第二腿期间第一腿回补价不利超过它就立刻回补' },
   { key: 'hedgeEdgeBps', label: '第二腿经济边界（基点）', min: LIVE_EXEC_RANGES.hedgeEdgeBps[0], max: LIVE_EXEC_RANGES.hedgeEdgeBps[1], hint: '默认 5（0–100）；按第一腿实际成交价，对冲后离基线至少还剩这么多时可比限价保护更宽' },
   { key: 'revertMinNetBps', label: '回归平仓保利（基点）', min: LIVE_EXEC_RANGES.revertMinNetBps[0], max: LIVE_EXEC_RANGES.revertMinNetBps[1], hint: '默认 0（-100 到 100）；回归平仓前两次的限价按最坏成交仍保住这么多净利收紧，-100 为关闭' },
+  { key: 'hedgeQuietMs', label: '对冲腿静默（毫秒）', min: 0, max: 5_000, integer: true, hint: '默认 300（0–5000 的整数）；对冲腿一档刚变价时不开仓，0 为关闭' },
+  { key: 'openQuoteMaxAgeMs', label: '开仓报价年龄上限（毫秒）', min: 0, max: 60_000, integer: true, hint: '默认 15000（0–60000 的整数）；两腿一档超过这么久没有确认就不开仓，0 为关闭' },
+  { key: 'openSignalMaxLagMs', label: '开仓信号延迟上限（毫秒）', min: 0, max: 15_000, integer: true, hint: '默认 2000（0–15000 的整数）；决策到预演或提交超过它就不开仓，0 为关闭' },
+  { key: 'volatilityPauseBps', label: '60 秒波幅暂停（基点）', min: 0, max: 1_000, hint: '默认 100（0–1000）；任一腿一档中间价波幅达到它就自动暂停，0 为关闭' },
+  { key: 'volatilityPauseSec', label: '波幅暂停时长（秒）', min: 1, max: 3_600, integer: true, hint: '默认 300 秒（1–3600 的整数），到期自动恢复' },
+  { key: 'missPauseCount', label: '漏单暂停次数', min: 0, max: 20, integer: true, hint: '默认 3 次（0–20 的整数）；10 分钟内第一腿发出但未成交达到它就暂停，0 为关闭' },
+  { key: 'missPauseSec', label: '漏单暂停时长（秒）', min: 1, max: 3_600, integer: true, hint: '默认 300 秒（1–3600 的整数），到期自动恢复' },
+  { key: 'momentumBlockBps', label: '第一腿动量过滤（基点）', min: 0, max: 100, hint: '默认 0 关闭（0–100）；第一腿 2 秒不利动量达到它就不开仓' },
 ];
 /** 一个数字输入是否在服务端接受的范围里；不合规时返回带字段名的说明。 */
 const numberText = (raw: string): string => raw.trim().replace(/\u2212/g, '-');
@@ -510,6 +522,12 @@ export function parseLiveExec(form: LiveExecForm, fields: readonly RangeField<Li
     out[field.key] = Number(numberText(form[field.key]));
   }
   return { ok: true, value: out };
+}
+
+/** 配对行的状态可以并存：自动暂停不能遮住手动暂停、缺凭据或策略未启用。 */
+export function liveCandidateStatus(input: { paused?: string; brake?: string; missing?: string; enabled: boolean }): string {
+  const parts = [input.paused ? `手动暂停：${input.paused}` : null, input.brake ?? null, input.missing ?? null, input.enabled ? null : '策略未启用（总览勾选），不会开仓'];
+  return parts.filter((part): part is string => !!part).join('；') || '策略已启用';
 }
 
 /** 实盘开关面板的整份表单：实盘配对、限额与执行优化一起保存。 */

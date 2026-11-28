@@ -22,6 +22,8 @@ export const LIVE_SETTINGS_KEY = 'liveSettings', LIVE_RUNTIME_KEY = 'liveRuntime
 export const LIVE_EXEC_KEY = 'liveExec', LIVE_SKIP_STATS_KEY = 'liveSkipStats';
 /** v0.118.0 起新增的执行参数另存一个键：liveExec 保持原字段集合，回滚后旧版本仍读得懂它。 */
 export const LIVE_EXEC_MORE_KEY = 'liveExecMore';
+/** v0.119.0 起新增的开仓刹车另存一个键，前两个键的字段集合保持不变。 */
+export const LIVE_EXEC_BRAKES_KEY = 'liveExecBrakes';
 export interface LiveLimits { /** 单笔名义（美元）。 */ perTradeUsd: number; /** 同时持有的实盘笔数。 */ maxOpen: number; /** 当日已实现亏损到这个数就不再开仓。 */ dailyLossUsd: number; /** 开仓对冲腿与平仓的限价保护（基点）。 */ slippageBps: number }
 export interface LiveSettings { on: boolean; pairs: string[]; limits: LiveLimits }
 export const DEFAULT_LIVE_SETTINGS: LiveSettings = { on: false, pairs: [], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } };
@@ -50,23 +52,39 @@ export interface LiveExecSettings {
   hedgeEdgeBps: number;
   /** 回归平仓的保利限价：两腿按最坏价成交后整笔净额不低于名义的这么多基点（默认 0；取下限 -100 为关闭，与止损等共用滑点）。 */
   revertMinNetBps: number;
+  /** 对冲腿一档变价后的开仓静默毫秒数（默认 300，0 关闭）。 */ hedgeQuietMs: number;
+  /** 开仓时两腿一档距最近确认的最大毫秒数（默认 15000，0 关闭）。 */ openQuoteMaxAgeMs: number;
+  /** 开仓信号决策到实盘预演与提交的最大毫秒数（默认 2000，0 关闭）。 */ openSignalMaxLagMs: number;
+  /** 任一腿 60 秒一档中间价波幅达到这么多基点就自动暂停开仓（默认 100，0 关闭）。 */ volatilityPauseBps: number;
+  /** 波幅自动暂停秒数（默认 300）。 */ volatilityPauseSec: number;
+  /** 10 分钟内第一腿发出但未成交达到这么多次就自动暂停（默认 3，0 关闭）。 */ missPauseCount: number;
+  /** 漏单自动暂停秒数（默认 300）。 */ missPauseSec: number;
+  /** 第一腿 2 秒不利动量达到这么多基点就不开仓（默认 0 关闭）。 */ momentumBlockBps: number;
 }
 export const DEFAULT_LIVE_EXEC: LiveExecSettings = {
   openLegASlippageBps: 2, confirmMs: 0, notFilledCooldownSec: 30, autoSizeByBalance: true, maxLeverage: 1,
   firstLeg: 'entropy', hedgeWaitSec: 3, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, revertMinNetBps: 0,
+  hedgeQuietMs: 300, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 2_000,
+  volatilityPauseBps: 100, volatilityPauseSec: 300, missPauseCount: 3, missPauseSec: 300, momentumBlockBps: 0,
 };
 export const LIVE_EXEC_RANGES = {
   openLegASlippageBps: [0, 30], confirmMs: [0, 10_000], notFilledCooldownSec: [5, 3_600], maxLeverage: [1, 5],
   hedgeWaitSec: [0, 30], hedgeRetryMs: [200, 5_000], hedgeAbortBps: [1, 300], hedgeEdgeBps: [0, 100], revertMinNetBps: [-100, 100],
+  hedgeQuietMs: [0, 5_000], openQuoteMaxAgeMs: [0, 60_000], openSignalMaxLagMs: [0, 15_000],
+  volatilityPauseBps: [0, 1_000], volatilityPauseSec: [1, 3_600], missPauseCount: [0, 20], missPauseSec: [1, 3_600], momentumBlockBps: [0, 100],
 } as const;
 export const LIVE_FIRST_LEGS = ['a', 'entropy'] as const;
 const LEGACY_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'autoSizeByBalance', 'maxLeverage'];
-const INTEGER_EXEC_KEYS: readonly string[] = ['confirmMs', 'notFilledCooldownSec', 'hedgeRetryMs'];
-/** 执行参数分两个键落库：原字段集合与 v0.118.0 起新增的。 */
-function execParts(exec: LiveExecSettings): { legacy: Partial<LiveExecSettings>; more: Partial<LiveExecSettings> } {
-  const legacy: Record<string, unknown> = {}, more: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(exec)) (LEGACY_EXEC_KEYS.includes(key as keyof LiveExecSettings) ? legacy : more)[key] = value;
-  return { legacy, more };
+const V0118_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps'];
+const INTEGER_EXEC_KEYS: readonly string[] = ['confirmMs', 'notFilledCooldownSec', 'hedgeRetryMs', 'hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec'];
+/** 三个键各自保持对应版本的字段集合，单独回滚时旧服务仍能读懂自己的两组。 */
+function execParts(exec: LiveExecSettings): { legacy: Partial<LiveExecSettings>; more: Partial<LiveExecSettings>; brakes: Partial<LiveExecSettings> } {
+  const legacy: Record<string, unknown> = {}, more: Record<string, unknown> = {}, brakes: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(exec)) {
+    const name = key as keyof LiveExecSettings;
+    (LEGACY_EXEC_KEYS.includes(name) ? legacy : V0118_EXEC_KEYS.includes(name) ? more : brakes)[key] = value;
+  }
+  return { legacy, more, brakes };
 }
 
 type LegName = 'a' | 'b';
@@ -162,7 +180,8 @@ export interface LiveDeps {
   /** 某场所当前凭据对应的下单连接器。 */ trader(venue: KeyVenue, keys: LiveKeys): VenueTrader;
   /** 签名器等前置条件缺什么（null 为齐全）。 */ venueProblem(venue: KeyVenue): string | null;
   pairOf(key: string): PairInfo | undefined;
-  /** 一条腿此刻的一档（太旧时为 null）。 */ quote(leg: LegInfo): { bid: number; ask: number } | null;
+  /** 一条腿此刻的一档：at 是最近确认、changedAt 是最近变价的本机接收时刻（太旧时为 null）。 */
+  quote(leg: LegInfo): { bid: number; ask: number; at: number; changedAt: number } | null;
   takerFeeBps(leg: LegInfo): number;
   /** 最近一次定时读到的账户。 */ account(venue: KeyVenue): { at: number; snapshot: AccountSnapshot } | null;
   /** 现读一次账户（核对结果未知的单时用）。 */ readAccount(venue: KeyVenue, signal: AbortSignal): Promise<AccountSnapshot>;
@@ -183,6 +202,9 @@ const MAX_FLATTEN_TRIES = 3, MAX_CLOSE_TRIES = 10, RETRY_MS = 5_000;
 const MAX_HEDGE_SENDS = 8;
 /** 回归平仓前这么多次按保利限价下单；保利滑点最紧这么多基点（再紧容易一条腿成交、另一条没成交）。 */
 const REVERT_TIGHT_TRIES = 2, REVERT_MIN_SLIPPAGE_BPS = 5;
+/** 开仓刹车只看内存里的短历史：波幅 60 秒、漏单 10 分钟、动量最多 2 秒。 */
+const VOLATILITY_WINDOW_MS = 60_000, MISS_WINDOW_MS = 10 * 60_000, MOMENTUM_WINDOW_MS = 2_000;
+const QUOTE_HISTORY_LIMIT = 1024, QUOTE_HISTORY_MAX_LEGS = 256, MISS_HISTORY_MAX_PAIRS = 64;
 /** 实盘页的成交表列这么多笔；被挡下的统计最多这么久落一次库。 */
 export const LIVE_TRADES_SHOWN = 50, SKIP_SAVE_MS = 1_000;
 /** 结果未知的单：发出后过这么久还查不到，就按账户持仓核对；再久仍定不下来就停止。 */
@@ -288,7 +310,7 @@ export function createLiveTrader(deps: LiveDeps) {
   let execSettings: LiveExecSettings = (() => {
     let next = DEFAULT_LIVE_EXEC;
     // 两个键各自校验：读不懂的那一组用默认值。
-    for (const key of [LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY]) {
+    for (const key of [LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_BRAKES_KEY]) {
       try { const saved = store.state<unknown>(key); if (saved) next = readLiveExecSettings(saved, next); } catch { /* 用默认值 */ }
     }
     return next;
@@ -301,6 +323,9 @@ export function createLiveTrader(deps: LiveDeps) {
   let lastClientId = Math.max(0, Number(runtime.lastClientId) || 0, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]));
   let sequence = 0, busy = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
   const skipEventAt = new Map<string, number>();
+  const autoBrakes = new Map<string, { reason: string; until: number }>();
+  const missHistory = new Map<string, number[]>();
+  const quoteHistory = new Map<string, { at: number; bid: number; ask: number; mid: number }[]>();
   let skipSavedAt = -Infinity, skipDirty = false;
   // 实盘页的累计与分组：启动时读一次，之后每结束一笔累加；成交列表到下一笔结束前不变，读一次留着。
   const summary = (() => {
@@ -362,6 +387,8 @@ export function createLiveTrader(deps: LiveDeps) {
   function quoteProblem(info: LegInfo, side: Side, limit: number): string | null {
     const quote = deps.quote(info);
     if (!quote) return `${VENUE_NAMES[info.venue]} 此刻没有报价`;
+    const maxAge = execSettings.openQuoteMaxAgeMs;
+    if (maxAge > 0 && now() - quote.at > maxAge) return `${VENUE_NAMES[info.venue]} 一档已 ${Math.round((now() - quote.at) / 1000)} 秒没有确认，超过开仓上限 ${Math.round(maxAge / 1000)} 秒`;
     const price = side === 'buy' ? quote.ask : quote.bid;
     if (!(Number.isFinite(limit) && limit > 0) || (side === 'buy' ? price > limit : price < limit)) return `${VENUE_NAMES[info.venue]} 此刻的${side === 'buy' ? '卖一' : '买一'} ${+price.toFixed(6)} 已越过限价 ${+limit.toFixed(6)}`;
     return null;
@@ -407,6 +434,7 @@ export function createLiveTrader(deps: LiveDeps) {
     save(position);
     active.delete(position.id);
     hedgeFailSince.delete(position.id);
+    noteFirstLegMiss(position);
     closedCache = null;
     const row = summaryRowOf(position);
     if (row) summary?.add(row);
@@ -651,7 +679,8 @@ export function createLiveTrader(deps: LiveDeps) {
           // 意图落库后没能马上发出（上一轮还在忙、进程重启）：过期、开关已关、配对已不勾选或已停止时作废，不按旧限价补发。
           if (now() - position.openedAt > INTENT_MAX_AGE_MS || !settings.on || !settings.pairs.includes(position.symbol) || runtime.halt) { finish(position, 'not_filled', '开仓意图已过期，没有下单'); return; }
           const stale = quoteProblem(a, position.a.side, position.plan.limit) ?? (position.plan.bLimit === undefined ? null : quoteProblem(b, position.b.side, position.plan.bLimit));
-          const spreadReason = stale ?? (position.strategy?.check ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
+          const spreadReason = stale ?? marketBrakeProblem(position.symbol, a, b, lead, hedge, leadLeg.side)
+            ?? (position.strategy?.check ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
           if (spreadReason) { skip(position.symbol, spreadReason); finish(position, 'not_filled', spreadReason); return; }
           const qty = leadName === 'a' ? position.plan.qty : position.plan.bQty, limit = leadName === 'a' ? position.plan.limit : position.plan.bLimit;
           const expectedPrice = (leadName === 'a' ? position.plan.expected : position.plan.bExpected) ?? limit;
@@ -902,6 +931,8 @@ export function createLiveTrader(deps: LiveDeps) {
     if (!settings.pairs.includes(pair.key)) return wait('这个配对没有开实盘');
     if (runtime.halt) return act(`实盘已停止：${runtime.halt}`);
     if (runtime.paused[pair.key]) return act(`这个配对的实盘已暂停：${runtime.paused[pair.key]}`);
+    const automatic = autoBrakeReason(pair.key);
+    if (automatic) return wait(automatic);
     if (!isKeyVenue(pair.a.venue) || !isKeyVenue(pair.b.venue)) return wait('带 Var 腿的配对不上实盘');
     const { keys, problem } = memo ? memo.keys ??= deps.keys.read() : deps.keys.read();
     if (problem) return act(problem);
@@ -951,6 +982,103 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   /** 开仓先发哪条腿（第 23 节）：设置为 entropy 且配对里恰好只有 B 腿是 Entropy 时先发 B，其余先发 A。 */
   const firstLegOf = (pair: PairInfo): LegName => execSettings.firstLeg === 'entropy' && pair.b.venue === 'entropy' && pair.a.venue !== 'entropy' ? 'b' : 'a';
+  function autoBrakeReason(symbol: string): string | null {
+    const current = autoBrakes.get(symbol);
+    if (!current) return null;
+    if (now() >= current.until) {
+      autoBrakes.delete(symbol);
+      event(symbol, `开仓自动暂停已恢复：${current.reason}`);
+      return null;
+    }
+    return `开仓自动暂停：${current.reason}，${Math.max(1, Math.ceil((current.until - now()) / 1000))} 秒后恢复`;
+  }
+  function pauseOpen(symbol: string, reason: string, durationSec: number): void {
+    if (autoBrakes.get(symbol) && autoBrakes.get(symbol)!.until > now()) return;
+    const until = now() + durationSec * 1000;
+    autoBrakes.set(symbol, { reason, until });
+    event(symbol, `开仓自动暂停 ${Math.round(durationSec)} 秒：${reason}`);
+  }
+  function noteFirstLegMiss(position: LivePosition): void {
+    const limit = execSettings.missPauseCount;
+    if (limit <= 0 || position.closeReason !== 'not_filled' || !position.orders?.some(order => order.role === 'openA')) return;
+    const time = now(), points = (missHistory.get(position.symbol) ?? []).filter(at => time - at < MISS_WINDOW_MS);
+    points.push(time);
+    if (points.length < limit) {
+      missHistory.delete(position.symbol);
+      missHistory.set(position.symbol, points);
+      while (missHistory.size > MISS_HISTORY_MAX_PAIRS) missHistory.delete(missHistory.keys().next().value!);
+      return;
+    }
+    // 达到阈值后重新计窗口，避免暂停到期时旧记录又立即触发。
+    missHistory.delete(position.symbol);
+    pauseOpen(position.symbol, `10 分钟内第一腿 ${points.length} 次发出但未成交`, execSettings.missPauseSec);
+  }
+  function observeLeg(info: LegInfo): void {
+    const quote = deps.quote(info), time = now();
+    if (!quote || !(quote.bid > 0 && quote.ask >= quote.bid)) return;
+    const key = `${info.venue}:${positionSymbol(info)}`, points = quoteHistory.get(key) ?? [];
+    const point = { at: time, bid: quote.bid, ask: quote.ask, mid: (quote.bid + quote.ask) / 2 };
+    const previous = points.at(-1);
+    if (!previous || previous.bid !== point.bid || previous.ask !== point.ask || time - previous.at >= 200) points.push(point);
+    while (points.length > 1 && points[0]!.at < time - VOLATILITY_WINDOW_MS) points.shift();
+    if (points.length > QUOTE_HISTORY_LIMIT) points.splice(0, points.length - QUOTE_HISTORY_LIMIT);
+    quoteHistory.delete(key);
+    quoteHistory.set(key, points);
+    while (quoteHistory.size > QUOTE_HISTORY_MAX_LEGS) quoteHistory.delete(quoteHistory.keys().next().value!);
+  }
+  /** 只给实盘勾选的配对留短历史；两个使用它的开关都关闭时不读报价、不占内存。 */
+  function notePair(symbol: string): void {
+    if (execSettings.volatilityPauseBps <= 0 && execSettings.momentumBlockBps <= 0) return;
+    const pair = settings.pairs.includes(symbol) ? deps.pairOf(symbol) : undefined;
+    if (pair) { observeLeg(pair.a); observeLeg(pair.b); }
+  }
+  function pruneBrakeHistory(): void {
+    const allowed = new Set<string>();
+    for (const symbol of settings.pairs) {
+      const pair = deps.pairOf(symbol);
+      if (pair) for (const info of [pair.a, pair.b]) allowed.add(`${info.venue}:${positionSymbol(info)}`);
+    }
+    for (const key of quoteHistory.keys()) if (!allowed.has(key)) quoteHistory.delete(key);
+    for (const symbol of missHistory.keys()) if (!settings.pairs.includes(symbol)) missHistory.delete(symbol);
+    if (execSettings.volatilityPauseBps <= 0 && execSettings.momentumBlockBps <= 0) quoteHistory.clear();
+  }
+  function signalLagProblem(signalAt: number): string | null {
+    const limit = execSettings.openSignalMaxLagMs;
+    return limit > 0 && now() - signalAt > limit ? `开仓信号到下单已 ${Math.round(now() - signalAt)} 毫秒，超过上限 ${limit} 毫秒` : null;
+  }
+  /** 只用于开仓的瞬时刹车；调用前两腿报价与限价复核已通过。 */
+  function marketBrakeProblem(symbol: string, a: LegInfo, b: LegInfo, lead: LegInfo, hedge: LegInfo, leadSide: Side): string | null {
+    const automatic = autoBrakeReason(symbol);
+    if (automatic) return automatic;
+    const hedgeQuote = deps.quote(hedge), quiet = execSettings.hedgeQuietMs;
+    if (quiet > 0 && hedgeQuote && now() - hedgeQuote.changedAt < quiet) return `对冲腿 ${VENUE_NAMES[hedge.venue]} 一档刚变价，静默 ${quiet} 毫秒后再开仓`;
+    if (execSettings.volatilityPauseBps > 0 || execSettings.momentumBlockBps > 0) { observeLeg(a); observeLeg(b); }
+    const volatility = execSettings.volatilityPauseBps;
+    if (volatility > 0) {
+      for (const info of [a, b]) {
+        const points = quoteHistory.get(`${info.venue}:${positionSymbol(info)}`) ?? [];
+        let low = Infinity, high = 0;
+        for (const point of points) { low = Math.min(low, point.mid); high = Math.max(high, point.mid); }
+        const range = low > 0 && Number.isFinite(low) ? (high - low) / ((high + low) / 2) * 1e4 : 0;
+        if (range >= volatility) {
+          const reason = `${VENUE_NAMES[info.venue]} 60 秒一档中间价波幅 ${fmt(range, 1)} 基点达到 ${volatility} 基点`;
+          pauseOpen(symbol, reason, execSettings.volatilityPauseSec);
+          return autoBrakeReason(symbol);
+        }
+      }
+    }
+    const momentum = execSettings.momentumBlockBps;
+    if (momentum > 0) {
+      const all = quoteHistory.get(`${lead.venue}:${positionSymbol(lead)}`) ?? [], last = all.at(-1);
+      const points = last ? all.filter(point => last.at - point.at <= MOMENTUM_WINDOW_MS) : [], first = points[0];
+      if (first && last && last.at - first.at >= 200) {
+        const before = leadSide === 'buy' ? first.ask : first.bid, current = leadSide === 'buy' ? last.ask : last.bid;
+        const move = (current - before) / before * 1e4 * (leadSide === 'buy' ? 1 : -1);
+        if (move >= momentum) return `第一腿 ${VENUE_NAMES[lead.venue]} 2 秒不利动量 ${fmt(move, 1)} 基点达到 ${momentum} 基点`;
+      }
+    }
+    return null;
+  }
   function resolveBlocker(pair: PairInfo, requestedUsd: number): string | { notionalUsd: number } {
     const checked = checkOpen(pair, requestedUsd);
     return 'reason' in checked ? checked.reason : checked;
@@ -1012,9 +1140,10 @@ export function createLiveTrader(deps: LiveDeps) {
      * 检查与提交分开：引擎先把这一刻的样本落盘，再提交。
      */
     prepare(pair: PairInfo, signal: LiveSignal, sample: Sample): string | (() => void) {
+      const decisionAt = signal.signalAt ?? now();
       const requestedUsd = Math.min(signal.notionalUsd, settings.limits.perTradeUsd);
       const checked = resolveBlocker(pair, requestedUsd);
-      let reason = typeof checked === 'string' ? checked : null;
+      let reason = signalLagProblem(decisionAt) ?? (typeof checked === 'string' ? checked : null);
       const notionalUsd = typeof checked === 'string' ? requestedUsd : checked.notionalUsd;
       // 预演里第一腿用收紧的滑点，第二腿用 limits.slippageBps（真正发第二腿时按当时的一档与经济边界重算）。
       const first = firstLegOf(pair), tightBps = execSettings.openLegASlippageBps, wideBps = settings.limits.slippageBps;
@@ -1026,6 +1155,10 @@ export function createLiveTrader(deps: LiveDeps) {
           ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit))
           ?? (signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd, check: signal.check }) : null);
       }
+      if (plan && !reason) {
+        const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
+        reason = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? plan.legs[0].side : plan.legs[1].side);
+      }
       if (reason || !plan) return skip(pair.key, reason ?? '下单预演没有通过');
       return () => {
         const [legA, legB] = plan.legs, time = now();
@@ -1033,6 +1166,13 @@ export function createLiveTrader(deps: LiveDeps) {
         const late = resolveBlocker(pair, requestedUsd);
         if (typeof late === 'string') { skip(pair.key, late); return; }
         if (late.notionalUsd < notionalUsd) { skip(pair.key, '可用余额变化，放弃本次机会'); return; }
+        const lateQuote = quoteProblem(pair.a, legA.side, Number(legA.limit)) ?? quoteProblem(pair.b, legB.side, Number(legB.limit));
+        if (lateQuote) { skip(pair.key, lateQuote); return; }
+        const lateLag = signalLagProblem(decisionAt);
+        if (lateLag) { skip(pair.key, lateLag); return; }
+        const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
+        const brake = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side);
+        if (brake) { skip(pair.key, brake); return; }
         const leg = (info: LegInfo, side: Side): LiveLeg => ({ venue: info.venue as KeyVenue, symbol: positionSymbol(info), side, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
         const id = `l${time.toString(36)}-${(++sequence).toString(36)}`;
         const position: LivePosition = {
@@ -1069,6 +1209,8 @@ export function createLiveTrader(deps: LiveDeps) {
       const checked = checkOpen(pair, Math.min(notionalUsd, settings.limits.perTradeUsd), memo);
       return 'reason' in checked ? checked : null;
     },
+    /** 引擎在一档变化时先记开仓刹车用的短历史。 */
+    notePair,
     drive,
     alerts: (): LiveAlert[] => [...alerts],
     settings: () => settings,
@@ -1087,15 +1229,17 @@ export function createLiveTrader(deps: LiveDeps) {
       const time = now();
       if (hasBase) (store.saveLiveState ?? store.setState)(LIVE_SETTINGS_KEY, next, time);
       if ('exec' in body) {
-        const { legacy, more } = execParts(nextExec);
+        const { legacy, more, brakes } = execParts(nextExec);
         (store.saveLiveState ?? store.setState)(LIVE_EXEC_KEY, legacy, time);
         (store.saveLiveState ?? store.setState)(LIVE_EXEC_MORE_KEY, more, time);
+        (store.saveLiveState ?? store.setState)(LIVE_EXEC_BRAKES_KEY, brakes, time);
       }
       const turnedOn = next.on && !settings.on;
       settings = next;
       execSettings = nextExec;
+      pruneBrakeHistory();
       if (hasBase) event(null, `实盘设置已更新：总开关${next.on ? '开' : '关'}，配对 ${next.pairs.length} 个，单笔 ${fmt(next.limits.perTradeUsd, 0)} 美元、最多 ${next.limits.maxOpen} 笔、当日亏损上限 ${fmt(next.limits.dailyLossUsd, 0)} 美元`);
-      if ('exec' in body) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps`);
+      if ('exec' in body) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps、对冲腿静默 ${nextExec.hedgeQuietMs} ms、开仓报价年龄 ${nextExec.openQuoteMaxAgeMs} ms、信号延迟 ${nextExec.openSignalMaxLagMs} ms、波幅暂停 ${nextExec.volatilityPauseBps} bps/${nextExec.volatilityPauseSec} s、漏单暂停 ${nextExec.missPauseCount} 次/${nextExec.missPauseSec} s、动量过滤 ${nextExec.momentumBlockBps} bps`);
       if (turnedOn) log('varlighter: 实盘总开关已打开');
       return settings;
     },
@@ -1119,7 +1263,7 @@ export function createLiveTrader(deps: LiveDeps) {
     /** 清除停止与配对暂停。有卡住的持仓时不能恢复。 */
     resume(): { ok: true } {
       if ([...active.values()].some(position => position.state === 'stuck')) throw new LiveError('busy', '还有需要人工处理的实盘持仓，先处理并结束它', 409);
-      runtime.halt = null; runtime.paused = {}; runtime.singles = {}; mismatchStreak = 0; nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
+      runtime.halt = null; runtime.paused = {}; runtime.singles = {}; autoBrakes.clear(); missHistory.clear(); mismatchStreak = 0; nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
       saveRuntime();
       event(null, '实盘已恢复');
       return { ok: true };
@@ -1129,8 +1273,13 @@ export function createLiveTrader(deps: LiveDeps) {
     view() {
       const time = now(), today = dayStart(time);
       if (skipStats.day !== today) skipStats = { day: today, total: 0, byReason: {} };
+      const brakes: Record<string, { reason: string; until: number }> = {};
+      for (const symbol of new Set([...autoBrakes.keys(), ...settings.pairs])) {
+        if (!autoBrakeReason(symbol)) continue;
+        brakes[symbol] = autoBrakes.get(symbol)!;
+      }
       return {
-        now: time, settings, exec: execSettings, halt: runtime.halt, paused: runtime.paused, lastSkip, skipStats,
+        now: time, settings, exec: execSettings, halt: runtime.halt, paused: runtime.paused, brakes, lastSkip, skipStats,
         privateStreams: deps.privateStreams?.() ?? {},
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),
         ...closedLists(), todayNetUsd: store.liveNetSince(today), totals: summary?.totals() ?? store.liveTotals(),

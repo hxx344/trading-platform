@@ -532,11 +532,15 @@ CEX 对比读取最多 32 页。共享的原油 Binance、海力士 Hyperliquid 
 - 执行端先升级、行情服务还是旧版：新操作回“未知公开行情操作”，海力士报价与 K 线显示读取失败并保留已有数据，行情服务升级后自动恢复。不回退到旧操作：旧操作给的是 Hyperliquid 价格，会把两个来源混进同一张表。
 - 行情服务先升级、执行端还是旧版：旧操作照常应答，页面仍是 Hyperliquid 口径，直到执行端升级。
 
-**回滚**：`sudo bash install.sh --version v0.122.0`，不用改配置。旧版本按 `hynix.candles` 里的进度接着读：已被 Binance 重写的小时会留在表里，旧版本只重读最近 48 小时和缺口，所以回滚后的图线是 Binance 历史接 Hyperliquid 新小时的混合。要回到纯 Hyperliquid 历史，回滚后停服务删掉 `monitor_state` 里的 `hynix.candles` 一行并清空 `hynix_candles`，旧版本会从头回补（最近 5000 小时）。再升级回来时，因 `hynix.candles.binance` 已存在，按其中的进度续读，旧版本期间写入的 Hyperliquid 小时不会自动重写；这种情况同样清掉 `hynix.candles.binance` 与 `hynix_candles` 让它重新回补。
+**回滚**：`sudo bash install.sh --version v0.122.0`，不用改配置，通常也不用动数据。旧版本启动时用旧轮次记录 `hynix.candles` 里的时刻校验全表：新版本只要跨过一个整点，表里就有晚于那个时刻的小时，旧版本记“海力士 K 线历史无法读回，将重新回补”并从 Hyperliquid 整表重写（最近 5000 小时）。再升级回来同理：旧版本写入的小时晚于 `hynix.candles.binance` 里的时刻，新版本读回失败后由 Binance 整表重写。例外是同一个整点内升级又回滚（或回滚又升级）：校验通过，表里留着另一来源的历史，之后只有最近一小时被新来源覆盖。遇到这种情况，停服务后清空 `hynix_candles` 并删掉 `monitor_state` 里 `hynix.candles` 与 `hynix.candles.binance` 两行，再启动即从头回补。
 
 **测试**：`test/monitor-hynix.test.ts` 改为 Binance 口径并新增三个用例（Binance 主报价的解析与拒收、Binance 小时线分页校验与配对、来源切换时整表重写且旧轮次记录保留）；采集用例核对小时线是 Binance 收盘价、Hyperliquid 只读对比报价不读 K 线；失败用例补 Binance 冷却一分钟内不再请求、对比报价不受冷却影响。`test/monitor-alerts.test.ts` 告警文案；`test/monitor-fake.ts` 的 Binance 替身补 `SKHYUSDT` / `SKHYNIXUSDT` 1 小时 K 线，可按腿或整体失败、可指定缺失小时。
 
-**验证**：替身行情下的类型检查、页面构建与浏览器核对；真实 Binance 只核对过公开接口 `/fapi/v1/klines` 两个合约的 1 小时线可读、`SKHYUSDT` 首根在 2026-07-10 15:00 UTC。真实服务升级后的整表回补尚未在线上核对。
+- 整表回补那一轮读到空结果时按失败处理（L093）：旧行不清、进度不推进，下一轮再读。
+
+**验证**：替身行情下的类型检查、页面构建与浏览器核对（1280 / 390）；测试在分支 CI 上跑。真实 Binance 只核对过公开接口：`/fapi/v1/klines` 两个合约的 1 小时线可读、`SKHYUSDT` 首根在 2026-07-10 15:00 UTC；2026-11-28（周六）17:50 UTC 两个合约 `premiumIndex` 的 `time` 与本机时钟相差不到 2 秒，周末标记价照常刷新，报价不会因源时间过旧被拒收。真实服务升级后的整表回补尚未在线上核对。
+
+**告警阈值**：已保存的海力士溢价阈值是按 Hyperliquid 读数设的，Binance 读数高约 2 个百分点，升级后接近阈值的档位可能立即触发一次。发布时线上没有启用的海力士告警档位。
 
 ## M14：成交标记与关联交易（随资产账本 A-5）
 

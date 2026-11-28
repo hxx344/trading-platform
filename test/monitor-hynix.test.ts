@@ -12,6 +12,7 @@ import {
   validateHyperliquidHynixQuote, validateHynixQuote, validateHynixRows,
 } from '../src/vendor/hynix-market.mjs';
 import { createMonitorStore, MONITOR_FILE, type MonitorStore } from '../src/monitor/store.ts';
+import { createMonitorData } from '../src/market/monitor-data.ts';
 import { CANDLE_STALE_MS, QUOTE_STALE_MS } from '../src/monitor/anthropic.ts';
 import { HYNIX_CANDLE_KEY, HYNIX_GAP_RETRY_MS, HYNIX_LEGACY_CANDLE_KEY, HYNIX_QUOTE_KEY, createHynixMonitor, hynixError } from '../src/monitor/hynix.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
@@ -360,6 +361,44 @@ test('来源切换：升级前存下的 Hyperliquid 小时线由 Binance 整表�
     await restarted.refreshCandles();
     assert.deepEqual([env.starts, restarted.candles(null)!.rows.length], [[hour - HOUR, hour - HOUR], stored.length + 1]);
   } finally { env.dispose(); }
+});
+
+test('来源切换：整表回补读到的是空结果时不清旧行、不推进进度，有数据后再重写', async () => {
+  const clock = Date.UTC(2026, 10, 13, 8, 7);
+  const env = hynixEnv(clock + DAY);
+  try {
+    const hour = Math.floor(env.clock / HOUR) * HOUR;
+    env.store.writeHynixCandles({ rows: [{ time: hour - HOUR, adr: 24, ordinary: 230 }], cutoff: FIRST_FULL_HOUR, replace: true, state: { key: HYNIX_LEGACY_CANDLE_KEY, value: { fetchedAt: new Date(env.clock).toISOString() } } });
+    const monitor = env.monitor();
+    await monitor.refreshCandles();
+    assert.deepEqual([env.starts, monitor.candles(null), env.store.hynixCandles().length, env.store.readState(HYNIX_CANDLE_KEY)], [[FIRST_FULL_HOUR, FIRST_FULL_HOUR], null, 1, null]);
+    assert.equal(monitor.status().candleError, 'K 线读取失败：响应无效或网络失败');
+    env.starts.length = 0;
+    env.clock += 2 * DAY;
+    await monitor.refreshCandles();
+    assert.deepEqual(env.starts, [FIRST_FULL_HOUR, FIRST_FULL_HOUR], '进度没有推进，仍从头读');
+    assert.deepEqual([monitor.candles(null)!.rows[0]!.time, monitor.candles(null)!.status, env.store.hynixCandles().length], [Math.ceil((clock + DAY) / HOUR) * HOUR, 'live', 23]);
+  } finally { env.dispose(); }
+});
+
+test('行情服务的操作：monitor.hynix.binance.quote / candles 的分发与范围校验；旧操作 monitor.hynix.quote 仍给 Hyperliquid 报价', async () => {
+  const env = hynixEnv();
+  const data = createMonitorData({ fetchImpl: env.venues.fetch, now: () => env.clock, log: () => undefined });
+  try {
+    const signal = new AbortController().signal, end = Math.floor(env.clock / HOUR) * HOUR;
+    const call = async (op: string, input: unknown) => await data.call(op, input, signal) as { ok: boolean; error?: { message: string }; value?: any };
+    const quote = await call('monitor.hynix.binance.quote', null);
+    assert.deepEqual([quote.ok, quote.value.source, quote.value.adr, quote.value.ordinary], [true, 'Binance', venuePrice('binance', 'SKHY', env.clock), venuePrice('binance', 'SKHYNIX', env.clock)]);
+    assert.equal((await call('monitor.hynix.quote', null)).value.source, 'Hyperliquid');
+    assert.equal((await call('monitor.hynix.binance.quote', {})).ok, false, '报价不带参数');
+    const rows = await call('monitor.hynix.binance.candles', { start: end - 48 * HOUR, end });
+    assert.deepEqual([rows.ok, rows.value.length, rows.value[0].time, rows.value.at(-1).time, rows.value[0].adr], [true, 48, end - 48 * HOUR, end - HOUR, venuePrice('binance', 'SKHY', end - 48 * HOUR)]);
+    for (const [input, why] of [[{ start: end - HOUR + 1, end }, '未对齐'], [{ start: end, end }, '空范围'], [{ start: end - HOUR, end: end + HOUR }, '超过当前时刻'], [{ start: end - 402 * DAY, end }, '超过 401 天']] as const) {
+      assert.match((await call('monitor.hynix.binance.candles', input)).error!.message, /海力士 K 线范围无效/, why);
+    }
+    assert.equal((await call('monitor.hynix.binance.candles', { start: end - HOUR, end, extra: 1 })).ok, false, '多余字段');
+    assert.equal((await call('monitor.hynix.binance.candles', { start: end - HOUR })).ok, false, '缺字段');
+  } finally { data.close?.(); env.dispose(); }
 });
 
 test('配置与接口：monitor.hynix 不带设置；只配海力士时其他市场 404；海力士接口 503 → 200，days 窗口与覆盖范围', async () => {

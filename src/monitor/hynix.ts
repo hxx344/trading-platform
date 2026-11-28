@@ -169,6 +169,8 @@ export function createHynixMonitor({ store, gate, fetchImpl = fetch, now = Date.
       const merged = new Map(rows.map(row => [row.time, row]));
       for (const row of fetched) merged.set(row.time, row);
       next = [...merged.values()].filter(row => row.time >= cutoff).sort((a, b) => a.time - b.time);
+      // A rewrite replaces what is stored: an empty answer (L093) is not a history, and the stored hours stay until one arrives.
+      if (replaceCandles && !next.length) throw new Error('海力士 K 线整表回补没有读到任何小时');
     } catch (error) {
       if (stopping.signal.aborted) return;
       const reason = hynixError(error);

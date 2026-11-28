@@ -46,6 +46,21 @@ test('行情服务：原油卡片与多所对比的 Binance 行共用一次 fund
   assert.equal((await readers.oilQuote(signal())).brent.fundingIntervalHours, 4);
 });
 
+test('行情服务：海力士主报价在采集器两腿标记价可用时不读 premiumIndex，结果与直接读取一致；标记价过期后照旧读取', async () => {
+  const { readers, alone, collect, count, advance, now } = setup();
+  const direct = await alone.hynixBinanceQuote(signal()), requests = count('exchange:binance');
+  assert.deepEqual([direct.source, direct.fetchedAt, requests], ['Binance', new Date(now()).toISOString(), 2]);
+  collect('SKHYUSDT', direct.adr, 0.0001, now() + 3_600_000);
+  assert.equal((await readers.hynixBinanceQuote(signal())).fetchedAt, direct.fetchedAt);
+  assert.equal(count('exchange:binance'), requests + 2, '只有一腿时两腿都从交易所读');
+  collect('SKHYNIXUSDT', direct.ordinary, 0.0001, now() + 3_600_000);
+  assert.deepEqual(await readers.hynixBinanceQuote(signal()), direct);
+  assert.equal(count('exchange:binance'), requests + 2, '没有读 premiumIndex');
+  advance(COLLECTED_MARK_MAX_AGE_MS + 1);
+  assert.equal((await readers.hynixBinanceQuote(signal())).fetchedAt, new Date(now()).toISOString());
+  assert.equal(count('exchange:binance'), requests + 4, '标记价过期后读 premiumIndex');
+});
+
 test('行情服务：采集器的 Binance 标记价在 6 秒内且与资金费同一次推送时代替 premiumIndex，结果与直接读取一致；否则照旧读取', async () => {
   const { readers, alone, exchanges, exchangesAlone, collect, collected, count, advance, gate, now } = setup();
   const direct = await alone.oilQuote(signal()), next = (leg: { nextFundingAt: string | null }) => Date.parse(leg.nextFundingAt!);

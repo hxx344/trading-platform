@@ -696,7 +696,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       if (!ticker) return;
       const bid = decimal(isObject(ticker.b) ? ticker.b.price : null), ask = decimal(isObject(ticker.a) ? ticker.a.price : null);
       const updatedAt = Number.isSafeInteger(ticker.last_updated_at) ? ticker.last_updated_at as number : Number.isSafeInteger(msg.last_updated_at) ? msg.last_updated_at as number : null;
-      if (bid === null || ask === null || !(bid > 0 && ask >= bid) || updatedAt === null || (this.tickerUpdatedAt !== null && updatedAt < this.tickerUpdatedAt)) return;
+      if (bid === null || ask === null || !(bid > 0 && ask >= bid) || updatedAt === null || (this.tickerUpdatedAt !== null && updatedAt < this.tickerUpdatedAt && this.mono() - this.tickerAt <= LIGHTER_TICKER_AHEAD_MS)) return;
       this.tickerUpdatedAt = updatedAt;
       this.tickerAt = this.mono();
       // 盘口已经带着更晚的撮合时间到了：这条 ticker 是旧的，不发。

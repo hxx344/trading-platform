@@ -502,3 +502,40 @@ test('ticker 压过盘口最多 1 秒：到期后由 market_stats 或下一条�
     assert.equal(h.tops.length, 6);
   } finally { h.stream.close(); }
 });
+
+test('ticker 过期时盘口刚被判定卡住并重订：一档退回 market_stats 的，不拿作废盘口的旧价盖回去；没有任何消息时由定时检查改回盘口的', () => {
+  const h = harness();
+  const ticker = tickerOf(h);
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
+    h.book('subscribed', { code: 0, bids: [h.level('99.95')], asks: [h.level('100.05')], nonce: 1, last_updated_at: 1_000 });
+    assert.deepEqual(h.top(), [99.95, 100.05]);
+
+    // 盘口卡住 20 秒，ticker 还在推；ticker 过期后第一条 market_stats 与盘口对不上。
+    h.state.clock += BOOK_TOP_SILENT_MS + 5_000;
+    ticker('99.8', '99.9', 2_000);
+    assert.deepEqual(h.top(), [99.8, 99.9]);
+    h.state.clock += TICKER_AHEAD_MS + 500;
+    h.sockets[0].sent.length = 0;
+    h.stats('update', { 1: { best_bid_price: '99.8', best_ask_price: '99.9' } });
+    assert.deepEqual(h.sockets[0].sent.map(item => `${item.type} ${item.channel}`), ['unsubscribe order_book/1', 'subscribe order_book/1'], '盘口重订');
+    assert.deepEqual(h.top(), [99.8, 99.9], '退回 market_stats 的，不是作废盘口的 99.95 / 100.05');
+    h.state.clock += 1_000;
+    h.stats('update', { 1: { mark_price: '99.85' } });
+    assert.deepEqual(h.top(), [99.8, 99.9], '之后只带标记价的 market_stats 也不把旧盘口价确认回来');
+
+    // 新快照到了以后：ticker 抢先，之后盘口与 market_stats 都没有消息，定时检查到期改回盘口的。
+    h.book('subscribed', { code: 0, bids: [h.level('99.8')], asks: [h.level('99.9')], nonce: 10, last_updated_at: 3_000 });
+    ticker('99.82', '99.9', 4_000);
+    assert.deepEqual(h.top(), [99.82, 99.9]);
+    const tick = () => (h.stream as unknown as { tick(): void }).tick();
+    h.state.clock += TICKER_AHEAD_MS;
+    tick();
+    assert.deepEqual(h.top(), [99.82, 99.9], '刚好 1 秒仍有效');
+    h.state.clock += 1;
+    h.tops.length = 0;
+    tick();
+    assert.deepEqual(h.top(), [99.8, 99.9], '到期由定时检查改回盘口的一档');
+    assert.deepEqual(h.tops, [1]);
+  } finally { h.stream.close(); }
+});

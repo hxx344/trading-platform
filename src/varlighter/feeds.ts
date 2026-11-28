@@ -396,6 +396,7 @@ export class LighterStream implements LiveStream {
         else if (book.due === null && !book.synced && now - book.askedAt > BOOK_SYNC_TIMEOUT_MS) this.resyncBook(id, '盘口快照超时，重新订阅');
         else if (book.synced && now - book.lastAt > DEPTH_MAX_GAP_MS) this.resyncBook(id, DEPTH_EXPIRED);
       }
+      for (const id of [...this.tickers.keys()]) this.expireTicker(id, now);
     }
     const cutoff = now - HISTORY_MS;
     for (const points of this.top.values()) {
@@ -526,6 +527,18 @@ export class LighterStream implements LiveStream {
    * 把已同步盘口的最优买卖价记成这个市场的一档；倒挂、一侧为空或还没有进行中的区间时不用盘口的（退回 market_stats 的）。
    * ticker 的撮合时间比盘口最近一条的晚时，盘口这一批还没到，买卖价先取 ticker 的；盘口追上后取盘口的。
    */
+  /**
+   * ticker 过了有效期而盘口没有新消息来触发（如那一批净变化为空）：删掉它，一档改回盘口的。每条 market_stats 与每次定时检查都调。
+   * 盘口重新取当前的（刚重订过的是新对象），且只在一档此刻仍取自盘口时才改：已退回 market_stats 的不拿盘口的旧价盖回去。
+   */
+  private expireTicker(id: number, now: number): void {
+    const ticker = this.tickers.get(id);
+    if (!ticker || now - ticker.at <= TICKER_AHEAD_MS) return;
+    this.tickers.delete(id);
+    const book = this.books.get(id);
+    if (book?.synced && this.bookTops.has(id)) this.syncBookTop(id, book, now, true);
+  }
+
   private aheadTicker(id: number, book: LighterBook, now: number): LighterTicker | null {
     const ticker = this.tickers.get(id);
     return ticker && book.updatedAt !== null && ticker.updatedAt > book.updatedAt && now - ticker.at <= TICKER_AHEAD_MS ? ticker : null;
@@ -593,10 +606,8 @@ export class LighterStream implements LiveStream {
         this.statsChecked.set(id, quoted);
         this.resyncBook(id, '盘口没有跟上一档的变化，重新订阅');
       } else if (age > TOP_MAX_AGE_MS) this.releaseBookTop(id);
-      // ticker 过了有效期而盘口没有新消息来触发（如那一批净变化为空）：这里把一档改回盘口的。
-      const ticker = this.tickers.get(id);
-      if (ticker && now - ticker.at > TICKER_AHEAD_MS) { this.tickers.delete(id); this.syncBookTop(id, book, now, true); }
     }
+    this.expireTicker(id, now);
     const previous = this.current.get(id), fromBook = this.bookTops.has(id) && previous !== undefined;
     const rate = field('current_funding_rate');
     const next = {

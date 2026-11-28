@@ -142,6 +142,12 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/entropy-cost?from=0&limit=10', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/symbol?symbol=var:AAPL|rh:AAPL&hours=24&points=0', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/lead?compact=1', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/lead?compact=1&foo=2', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/lead/analyze?symbol=NVDA&hours=6&events=30&series=0', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/order-bench', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/order-bench/start', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/order-bench?foo=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/accounts', 'http://x')), false);
   } finally { await s.close(); }
 });
@@ -669,14 +675,26 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
           ? { status: 200, body: { settings: { on: true }, accountIndex: 123456, wallet: ADDRESS, positions: [{ id: 'l-1', symbol: 'lighter:NVDA|entropy:NVDA', orders: [{ role: 'openA', confirmSource: 'ws' }] }] } }
           : req.path === 'entropy-cost'
             ? { status: 200, body: { configured: true, accountIndex: 123456, records: [] } }
-            : { status: 404, body: { code: 'not_found' } },
+            : req.path === 'lead'
+              ? { status: 200, body: { watchers: [{ symbol: 'NVDA' }], note: ADDRESS } }
+              : req.path === 'lead/analyze'
+                ? { status: 200, body: { symbol: 'NVDA', eventCount: 1, wallet: ADDRESS } }
+                : req.path === 'order-bench'
+                  ? { status: 200, body: { history: [], active: null, wallet: ADDRESS, accountIndex: 123456 } }
+                  : { status: 404, body: { code: 'not_found' } },
       },
     },
   });
   try {
     const sysToken = await vl.generate(['system'], '系统');
     const portToken = await vl.generate(['portfolio'], '组合');
-    for (const p of ['/api/varlighter/live', '/api/varlighter/entropy-cost?from=0&limit=10']) {
+    for (const p of [
+      '/api/varlighter/live',
+      '/api/varlighter/entropy-cost?from=0&limit=10',
+      '/api/varlighter/lead?compact=1',
+      '/api/varlighter/lead/analyze?symbol=NVDA&hours=6&events=30&series=0',
+      '/api/varlighter/order-bench',
+    ]) {
       const denied = await vl.read(sysToken, p);
       assert.equal(denied.status, 403, p);
       assert.equal((await denied.json() as { code: string }).code, 'token_scope');
@@ -686,5 +704,6 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       assert.ok(!bodyText.includes('123456') && !bodyText.includes(ADDRESS), `${p} 应答已脱敏`);
     }
     assert.equal((await vl.read(portToken, '/api/varlighter/accounts')).status, 403);
+    assert.equal((await vl.read(portToken, '/api/varlighter/order-bench/start', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
   } finally { await vl.close(); }
 });

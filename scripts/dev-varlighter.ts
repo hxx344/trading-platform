@@ -22,7 +22,10 @@ import { runBacktest } from '../src/varlighter/backtest.ts';
 import { KNOWN_KINDS, REVIEW_KINDS, pairKey, regimeOf, varHourly, type Leg, type LiveVenue, type Sample } from '../src/varlighter/model.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
-import type { Settings } from '../src/varlighter/views.ts';
+import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
+import { ORDER_BENCH_HISTORY_KEY, summarizeBenchProbes } from '../src/varlighter/order-bench.ts';
+import { LiveKeysError, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { cloidOf, type VenueTrader } from '../src/varlighter/orders.ts';
 import { DEFAULT_LIVE_EXEC, LIVE_EXEC_KEY, LIVE_SKIP_STATS_KEY, type LiveLeg, type LiveOrderTelemetry, type LivePosition } from '../src/varlighter/live.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 
@@ -224,6 +227,89 @@ const now = Date.now();
     { accountHash: previewHash, tid: 90003, oid: 80003, cloid: null, time: now - 1_800_000, coin: 'io:SNDK', side: 'B', dir: 'Open Long', crossed: true, px: 61.0, sz: 2, notionalUsd: 122.0, feeUsd: 0.010541, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: 0, livePositionId: null, livePurpose: null, assumedFeeBps: 0.2, catalogFeeBps: 0.9, deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04, hlStakingDiscount: 0, hypePriceUsd: 66.1, recordedAt: now - 1_790_000 },
   ]);
   store.setState(ENTROPY_COST_SYNC_KEY, { [previewHash]: { cursorMs: now - 1_800_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null } }, now);
+  // 下单测速历史预览：模拟 Entropy 统一账户（高延时）vs 手动分账（低延时）vs Lighter 主网。
+  const buildPreviewBenchRun = (
+    id: string,
+    venue: 'entropy' | 'lighter' | 'rh',
+    venueName: string,
+    agoMs: number,
+    infoRttMs: number,
+    accountMode: string | null,
+    accountModeLabel: string | null,
+    privateWsSubscribed: boolean | null,
+    note: string,
+    samples: readonly { httpMs: number; totalMs: number; source: 'sync' | 'ws' | 'rest' }[],
+  ): OrderBenchRunView => {
+    const startedAt = now - agoMs;
+    const baseClientId = 2 ** 46 + Math.floor(agoMs / 1000);
+    const probes: OrderBenchProbeView[] = samples.map((s, idx) => {
+      const clientId = baseClientId + idx + 1;
+      return {
+        seq: idx + 1,
+        sentAt: startedAt + idx * 1_500,
+        clientId,
+        cloid: venue === 'entropy' ? cloidOf(clientId) : null,
+        bid: 182.1,
+        ask: 182.2,
+        limit: 176.64,
+        qty: 0.07,
+        notionalUsd: 12.36,
+        prepMs: 3,
+        httpMs: s.httpMs,
+        totalMs: s.totalMs,
+        confirmSource: s.source,
+        classification: 'ok',
+        status: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
+      };
+    });
+    return {
+      id,
+      venue,
+      venueName,
+      symbol: 'NVDA',
+      method: 'far_ioc',
+      count: samples.length,
+      intervalMs: 1_500,
+      offsetBps: 300,
+      note,
+      status: 'completed',
+      startedAt,
+      finishedAt: startedAt + samples.length * 1_500 + 400,
+      infoRttMs,
+      accountMode,
+      accountModeLabel,
+      privateWsSubscribed,
+      unexpectedFill: false,
+      unknownOutcome: false,
+      error: null,
+      summary: summarizeBenchProbes(probes),
+      probes,
+    };
+  };
+  const previewBenchHistory: OrderBenchRunView[] = [
+    buildPreviewBenchRun('preview-ob-1', 'entropy', 'Entropy', 600_000, 21, 'unifiedAccount', '统一账户（unifiedAccount）', null, '统一账户切换前（预览对照）', [
+      { httpMs: 846, totalMs: 851, source: 'sync' },
+      { httpMs: 744, totalMs: 748, source: 'sync' },
+      { httpMs: 755, totalMs: 759, source: 'sync' },
+      { httpMs: 728, totalMs: 732, source: 'sync' },
+      { httpMs: 763, totalMs: 768, source: 'sync' },
+    ]),
+    buildPreviewBenchRun('preview-ob-2', 'entropy', 'Entropy', 1_800_000, 20, 'default', '手动分账（default）', null, '切换手动模式后（预览对照）', [
+      { httpMs: 311, totalMs: 315, source: 'sync' },
+      { httpMs: 244, totalMs: 248, source: 'sync' },
+      { httpMs: 252, totalMs: 256, source: 'sync' },
+      { httpMs: 237, totalMs: 241, source: 'sync' },
+      { httpMs: 258, totalMs: 262, source: 'sync' },
+    ]),
+    buildPreviewBenchRun('preview-ob-3', 'lighter', 'Lighter', 2_700_000, 19, null, null, true, 'Lighter 主网参照（预览）', [
+      { httpMs: 42, totalMs: 185, source: 'ws' },
+      { httpMs: 41, totalMs: 162, source: 'ws' },
+      { httpMs: 43, totalMs: 169, source: 'ws' },
+      { httpMs: 44, totalMs: 171, source: 'ws' },
+      { httpMs: 42, totalMs: 158, source: 'ws' },
+    ]),
+  ];
+  store.setState(ORDER_BENCH_HISTORY_KEY, previewBenchHistory, now);
   store.close();
 }
 
@@ -631,6 +717,7 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
         listed.map(({ market }) => { const mid = leadTopOf(market, 40).mid; return { markPx: mid.toFixed(3), oraclePx: (mid * 0.9998).toFixed(3), funding: '0.0000125', openInterest: '1000' }; }),
       ]);
     }
+    if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
     if (req.type === 'userAbstraction') return Response.json('unifiedAccount');
     if (req.type === 'spotClearinghouseState') {
       return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '512.40', hold: '32.30' }, { coin: 'HYPE', token: 150, total: '0.02', hold: '0' }] });
@@ -696,7 +783,75 @@ const connectMockSocket = (url: string): SocketLike => {
   if (url.includes('bybit.com')) return new FakeBybit();
   return venueOfUrl(url) === 'entropy' ? new FakeEntropy() : new FakeLighter(venueOfUrl(url));
 };
-const dex = startDex({ socket, stateDir: dir, build: 'development', options: { fetchImpl: fetchImpl as typeof fetch, accounts: () => ({ accounts: PREVIEW_ACCOUNTS, problem: null }), lighterAuth: async venue => venue === 'lighter' ? 'preview-lighter-token' : null, connect: connectMockSocket } });
+// 内存级预览凭据与替身连接器：不写入磁盘也不联网，用于本地走查下单测速与实盘页 UI。
+const previewKeysState: LiveKeys = {
+  lighter: { accountIndex: PREVIEW_ACCOUNTS.lighter.accountIndex, apiKeyIndex: 4, privateKey: '11'.repeat(40) },
+  rh: { accountIndex: PREVIEW_ACCOUNTS.rh.accountIndex, apiKeyIndex: 4, privateKey: '22'.repeat(40) },
+  entropy: { address: PREVIEW_ACCOUNTS.entropy.address, privateKey: '0x' + '33'.repeat(32) },
+};
+const previewLiveKeys: LiveKeysStore = {
+  read: () => ({ keys: previewKeysState, problem: null }),
+  view: () => ({ lighter: Boolean(previewKeysState.lighter), rh: Boolean(previewKeysState.rh), entropy: Boolean(previewKeysState.entropy) }),
+  accounts: () => ({
+    ...(previewKeysState.lighter ? { lighter: { accountIndex: previewKeysState.lighter.accountIndex } } : {}),
+    ...(previewKeysState.rh ? { rh: { accountIndex: previewKeysState.rh.accountIndex } } : {}),
+    ...(previewKeysState.entropy ? { entropy: { address: previewKeysState.entropy.address } } : {}),
+  }),
+  set: (venue, value) => {
+    if (!value || typeof value !== 'object') throw new LiveKeysError('预览凭据无效');
+    if (venue === 'entropy') previewKeysState.entropy = { ...previewKeysState.entropy! };
+    else previewKeysState[venue] = { ...previewKeysState[venue]! };
+  },
+  remove: venue => { delete previewKeysState[venue]; },
+};
+const createPreviewTraders = (): ((venue: 'lighter' | 'rh' | 'entropy') => VenueTrader) => {
+  let seq = 0;
+  return venue => ({
+    async place(_order, signalFor) {
+      const sig = signalFor();
+      if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
+      const prepMs = 2;
+      const baseHttp = venue === 'entropy' ? 235 + (++seq % 3) * 12 : 41 + (++seq % 3) * 2;
+      const waitMs = venue === 'entropy' ? baseHttp : 155 + (seq % 3) * 8;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, waitMs);
+        sig.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
+      const ackAt = Date.now();
+      return {
+        kind: 'done',
+        filledQty: 0,
+        avgPrice: null,
+        note: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
+        ackAt,
+        confirmAt: ackAt,
+        confirmSource: venue === 'entropy' ? 'sync' : 'ws',
+        prepMs,
+        httpMs: baseHttp,
+        totalMs: prepMs + waitMs,
+      };
+    },
+    async resolve() {
+      return { kind: 'absent', reason: '预览模式无未决订单' };
+    },
+  });
+};
+
+const dex = startDex({
+  socket,
+  stateDir: dir,
+  build: 'development',
+  options: {
+    fetchImpl: fetchImpl as typeof fetch,
+    accounts: () => ({ accounts: PREVIEW_ACCOUNTS, problem: null }),
+    liveKeys: previewLiveKeys,
+    signerProblem: () => null,
+    traders: createPreviewTraders(),
+    lighterAuth: async venue => venue === 'lighter' ? 'preview-lighter-token' : null,
+    connect: connectMockSocket,
+  },
+});
 await dex.ready;
 const client = createDexClient(socket);
 await client.pushToken({ seq: Date.now(), token: '', problem: '' });

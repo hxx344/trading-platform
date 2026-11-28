@@ -18,9 +18,9 @@ export interface OrderPlan {
 }
 
 export const floorTo = (value: number, decimals: number) => { const scale = 10 ** decimals; return Math.floor(value * scale + 1e-9) / scale; };
-const roundTo = (value: number, decimals: number, up: boolean) => { const scale = 10 ** decimals; return (up ? Math.ceil(value * scale - 1e-9) : Math.floor(value * scale + 1e-9)) / scale; };
+export const roundTo = (value: number, decimals: number, up: boolean) => { const scale = 10 ** decimals; return (up ? Math.ceil(value * scale - 1e-9) : Math.floor(value * scale + 1e-9)) / scale; };
 /** Hyperliquid 价格最多 5 位有效数字。 */
-const significant = (value: number, digits: number) => Number(value.toPrecision(digits));
+export const significant = (value: number, digits: number) => Number(value.toPrecision(digits));
 
 /** 下单前报价须足够新、两边须对得上：较慢一腿报价距现在与两腿报价时刻之差的上限。 */
 export const PLAN_MAX_QUOTE_AGE_MS = 90_000;

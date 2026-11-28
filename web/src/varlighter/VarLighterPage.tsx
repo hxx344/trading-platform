@@ -14,6 +14,7 @@ import { Badge, Metric, useWrite } from './parts.tsx';
 import { VarLighterAccounts } from './VarLighterAccounts.tsx';
 import { VarLighterDetail } from './VarLighterDetail.tsx';
 import { VarLighterLead } from './VarLighterLead.tsx';
+import { VarLighterOrderBench } from './VarLighterOrderBench.tsx';
 import { VarLighterReady } from './VarLighterReady.tsx';
 import {
   IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_MODES, OVERVIEW_MODE_KEY, REGIME_LABELS, SIMPLE_SORT_KEYS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, blockedAtEntry, sampleStale, bps, comboShort, gateNote, type GateNote, costBreakdown, directionLabel, directionShort, directionSides, entryProgress, fundingAnnual, matchesCombo, matchesQuery, plain,
@@ -48,7 +49,8 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
         : tab === 'detail' ? <VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />
           : tab === 'accounts' ? <VarLighterAccounts onExpired={onExpired} />
             : tab === 'lead' ? <VarLighterLead onExpired={onExpired} />
-              : <VarLighterReady view={data} onChanged={live.refresh} onExpired={onExpired} />}
+              : tab === 'order-bench' ? <VarLighterOrderBench onExpired={onExpired} />
+                : <VarLighterReady view={data} onChanged={live.refresh} onExpired={onExpired} />}
   </div>;
 }
 

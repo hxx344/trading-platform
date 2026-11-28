@@ -44,7 +44,7 @@
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
 | 交易中心 | CrossEx | `#/crossex`，子页 `#/crossex/trade`、`#/crossex/hedge`、`#/crossex/orders`、`#/crossex/settings` | 已配置 CrossEx，后台重试期间也显示 | 《CrossEx 页》 |
 | 交易中心 | Ondo 挂单奖励 | `#/ondo` | 服务已接入 Ondo | 《Ondo 挂单奖励页》 |
-| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/detail/<场所:代码|场所:代码[@乘数]>`、`#/varlighter/accounts`、`#/varlighter/ready`、`#/varlighter/lead` | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》、《DEX 价差：Binance 领先测速（v0.115.0）》，内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–21 节 |
+| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/detail/<场所:代码|场所:代码[@乘数]>`、`#/varlighter/accounts`、`#/varlighter/ready`、`#/varlighter/lead`、`#/varlighter/order-bench` | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》、《DEX 价差：Binance 领先测速（v0.115.0）》、《DEX 价差：下单测速（v0.122.0）》，内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–26 节 |
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq` | 已配置期权，后台重试期间也显示 | 《期权页》 |
@@ -891,3 +891,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - 资产总览汇总格下方一条横栏：境界名（所属「第一步 / 第二步 / 第三步」）、依据金额（表内总额折人民币）、到下一境的 `<progress>` 进度条与差额。口径与境界表见 [asset.md](asset.md)《修为境界》。
 - 工作台没有对应页面，沿用本页 `.panel` 卡片与设计令牌，样式在 `asset.css` 末尾《修为境界》一节；进度条用原生 `<progress>`，不写 `style=`。
 - 计算与文案在 `web/src/asset-cultivation.ts`，由 `test/asset-cultivation.test.ts` 覆盖。
+
+## DEX 价差：下单测速（v0.122.0，回滚版本 v0.121.0）
+
+- **入口与参照**：`web/src/route-parse.ts` 扩展 `#/varlighter/order-bench`，`VARLIGHTER_TABS` 在「领先测速」后新增「下单测速」（`web/src/varlighter/varlighter-form.ts`）。工作台无同功能页面，沿用本仓库《DEX 价差页》的 `panel` / `callout` / `vl-metrics` / `vl-table` / `useLiveResource`（运行中 1s、空闲 5s 轮询）/ `useDialogGuard()` / `useWrite()` 模式实现（`VarLighterOrderBench.tsx`、`varlighter-order-bench-form.ts` 与 `varlighter.css` 末尾纯令牌规则，无内联样式与脚本）。
+- **结构与安全边界**：顶部安全说明与三场所就绪徽章（凭据、签名器、Entropy 账户模式、可用市场数）→ 测速表单（场所、标的、探针数 1–10、间隔 ms、偏离买一 bps、备注）与单笔预演（买一价、限价、数量、估算名义额与 `$30` 超限提醒）、二次确认弹窗启动与按 `runId` 绑定的立即停止 → 选中运行的延迟指标卡（REST 基线、HTTP P50/P90、确认 P50/P90、冷首单/热中位、账户模式、分类计数）、异常醒目提示条与逐笔明细表 → 最近 30 次历史测速对比表与清空历史确认弹窗。回滚版本 `v0.121.0`。
+- **浏览器验收**：已在对应页面代码上通过 `node scripts/dev-varlighter.ts --port 4761` 在 `1280×900` 与 `390×844` 复验 `#/varlighter/order-bench` 与 `#/varlighter/accounts`（0 控制台/CSP/`/api/varlighter/*` 错误，根容器宽度 `1269.6px / 380px` 无横向溢出，详情标题徽章与 390px KPI 模式短标签折行正常，历史行点击切换、确认启动 3 笔探针完成与精度展示正常）；全过程审查记录见 [2026-11-29-dexspread-mcp-lead-and-order-bench.md](reviews/2026-11-29-dexspread-mcp-lead-and-order-bench.md)。

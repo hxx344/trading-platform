@@ -1,0 +1,769 @@
+// DEX 价差下单测速模块（docs/dexspread.md 第 26 节，R3）：
+// - 通过远价买单 IOC 零成交探针（far_ioc，reduceOnly: false）在实盘同一连接器与 nonce 队列上测量各场所下单耗时；
+// - 测速前自动记录公共 REST 基线延时与 Entropy 的 userAbstraction 账户模式（统一账户 unifiedAccount vs 标准分账 default/disabled）；
+// - 严格防冲突：共享实盘 VenueTrader 队列、2^46 起独立 clientId 号段、不记入 entropy_cost、禁止同标的活跃持仓并发、$30 硬上限、
+//   意外成交或结果未知立即中止并告警、连续 3 次前置拒绝提前结束且不混入成功分布（L039、L202、L203、L206、L212）。
+import type { KeyVenue } from '../dex/keys.ts';
+import { anySignal } from '../any-signal.mjs';
+import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
+import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
+import { floatToWire } from './hyperliquid.ts';
+import { median, quantile } from './lead.ts';
+import type { LiveAlert } from './live.ts';
+import type { LiveKeys, LiveKeysStore } from './livekeys.ts';
+import { VENUE_NAMES, type MarketSpec } from './model.ts';
+import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
+import { roundTo, significant } from './plan.ts';
+import type {
+  OrderBenchClassification,
+  OrderBenchLatencyStatsView,
+  OrderBenchMarketOption,
+  OrderBenchProbeView,
+  OrderBenchRunView,
+  OrderBenchSummaryView,
+  OrderBenchVenueView,
+  OrderBenchView,
+} from './views.ts';
+
+export const ORDER_BENCH_RUNTIME_KEY = 'orderBenchRuntime';
+export const ORDER_BENCH_HISTORY_KEY = 'orderBenchHistory';
+export const ORDER_BENCH_VENUES: readonly KeyVenue[] = ['entropy', 'lighter', 'rh'];
+export const ORDER_BENCH_MAX_COUNT = 10;
+export const ORDER_BENCH_MIN_INTERVAL_MS = 500;
+export const ORDER_BENCH_MAX_INTERVAL_MS = 10_000;
+export const ORDER_BENCH_MIN_OFFSET_BPS = 100;
+export const ORDER_BENCH_MAX_OFFSET_BPS = 500;
+export const ORDER_BENCH_MAX_NOTIONAL_USD = 30;
+export const ORDER_BENCH_HISTORY_LIMIT = 30;
+export const ORDER_BENCH_QUOTE_MAX_AGE_MS = 15_000;
+export const BENCH_CLIENT_ID_BASE = 2 ** 46;
+const PROBE_TIMEOUT_MS = 15_000;
+const BASELINE_TIMEOUT_MS = 8_000;
+const MAX_CONSECUTIVE_REJECTED = 3;
+const MAX_ALERTS = 20;
+const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
+
+export class OrderBenchError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface OrderBenchRequest {
+  venue: KeyVenue;
+  symbol: string;
+  count: number;
+  intervalMs: number;
+  offsetBps: number;
+  note: string;
+}
+
+export interface OrderBenchStore {
+  state<T>(key: string): T | null;
+  setState(key: string, value: unknown, at: number): void;
+  event?(at: number, kind: string, symbol: string | null, message: string): void;
+}
+
+export interface OrderBenchQuote {
+  bid: number;
+  ask: number;
+  at: number;
+}
+
+export interface OrderBenchDeps {
+  store: OrderBenchStore;
+  keys: LiveKeysStore | null;
+  now: () => number;
+  monoNow: () => number;
+  log: (line: string) => void;
+  fetchImpl: FetchLike;
+  trader: (venue: KeyVenue, keys: LiveKeys) => VenueTrader;
+  venueProblem: (venue: KeyVenue) => string | null;
+  markets: (venue: KeyVenue) => readonly MarketSpec[];
+  market: (venue: KeyVenue, symbol: string) => MarketSpec | undefined;
+  quote: (venue: KeyVenue, symbol: string) => OrderBenchQuote | null;
+  hasActivePosition: (venue: KeyVenue, symbol: string) => boolean;
+  privateWsSubscribed: (venue: 'lighter' | 'rh') => boolean;
+  cachedAccountMode?: () => string | null;
+  syncPrivateStreams?: () => void;
+  stopped: () => boolean;
+  stopSignal: AbortSignal;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+function fail(status: number, code: string, message: string): never {
+  throw new OrderBenchError(status, code, message);
+}
+
+function readInt(raw: unknown, name: string, min: number, max: number, fallback: number): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max) {
+    fail(400, 'invalid_body', `${name} 须为 ${min} 到 ${max} 之间的整数`);
+  }
+  return raw as number;
+}
+
+/** 校验下单测速启动参数；confirmed 必须显式为 true。 */
+export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
+  if (!isRecord(raw)) fail(400, 'invalid_body', '下单测速请求格式须为对象');
+  const obj = raw as Record<string, unknown>;
+  const allowed = new Set(['venue', 'symbol', 'count', 'intervalMs', 'offsetBps', 'note', 'confirmed']);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) fail(400, 'invalid_body', `包含未知参数 ${key.slice(0, 40)}`);
+  }
+  if (obj.confirmed !== true) fail(400, 'confirmation_required', '下单测速会发送真实交易所远价 IOC 买单，请先确认后再启动');
+  if (typeof obj.venue !== 'string' || !(ORDER_BENCH_VENUES as readonly string[]).includes(obj.venue)) {
+    fail(400, 'invalid_body', '场所须为 entropy、lighter 或 rh');
+  }
+  const venue = obj.venue as KeyVenue;
+  const symbol = typeof obj.symbol === 'string' ? obj.symbol.trim() : '';
+  if (!SYMBOL_RE.test(symbol)) fail(400, 'invalid_body', '标的代码无效');
+  const count = readInt(obj.count, '测速次数', 1, ORDER_BENCH_MAX_COUNT, 5);
+  const intervalMs = readInt(obj.intervalMs, '发送间隔（毫秒）', ORDER_BENCH_MIN_INTERVAL_MS, ORDER_BENCH_MAX_INTERVAL_MS, 1_500);
+  const offsetBps = readInt(obj.offsetBps, '偏离买一（基点）', ORDER_BENCH_MIN_OFFSET_BPS, ORDER_BENCH_MAX_OFFSET_BPS, 300);
+  let note = '';
+  if (obj.note !== undefined && obj.note !== null) {
+    if (typeof obj.note !== 'string') fail(400, 'invalid_body', '备注须为文本');
+    const cleaned = obj.note.trim().replace(/[\r\n\t]+/g, ' ');
+    if (cleaned.length > 60) fail(400, 'invalid_body', '备注最多 60 个字符');
+    note = scrub(cleaned).slice(0, 60);
+  }
+  return { venue, symbol, count, intervalMs, offsetBps, note };
+}
+
+/** 计算远价买单 IOC 探针的限价、数量与估算名义额，并在发送前执行 $30 硬上限保护。 */
+export function computeProbeOrder(
+  venue: KeyVenue,
+  market: MarketSpec,
+  quote: OrderBenchQuote | null,
+  offsetBps: number,
+  nowMs: number,
+): { bid: number; ask: number; limit: number; qty: number; notionalUsd: number } {
+  if (market.sizeDecimals === null || market.priceDecimals === null || market.sizeDecimals < 0 || market.priceDecimals < 0) {
+    fail(400, 'invalid_market', `${VENUE_NAMES[venue]} ${market.symbol} 缺少价格或数量精度，无法测速`);
+  }
+  if (!quote || !(quote.bid > 0) || !(quote.ask > quote.bid)) {
+    fail(400, 'no_quote', `${VENUE_NAMES[venue]} ${market.symbol} 暂无有效买卖一档报价`);
+  }
+  const ageMs = Math.max(0, nowMs - quote.at);
+  if (ageMs > ORDER_BENCH_QUOTE_MAX_AGE_MS) {
+    fail(400, 'quote_stale', `${VENUE_NAMES[venue]} ${market.symbol} 报价已过期（${Math.round(ageMs / 1000)} 秒前），请等行情刷新后再测速`);
+  }
+  const rawLimit = quote.bid * (1 - offsetBps / 10_000);
+  const priceDecimals = market.priceDecimals;
+  const sizeDecimals = market.sizeDecimals;
+  const limit = roundTo(venue === 'entropy' ? significant(rawLimit, 5) : rawLimit, priceDecimals, false);
+  if (!Number.isFinite(limit) || !(limit > 0) || !(limit < quote.bid) || !(limit < quote.ask)) {
+    fail(400, 'invalid_limit', `${VENUE_NAMES[venue]} ${market.symbol} 计算后的限价无法严格低于买卖一档，请调整偏离基点或换用其他标的`);
+  }
+  const targetUsd = Math.max(market.minQuote * 1.15, venue === 'entropy' ? 11.5 : 2);
+  const rawQty = Math.max(targetUsd / limit, market.minBase);
+  const minBaseRounded = market.minBase > 0 ? roundTo(market.minBase, sizeDecimals, true) : 0;
+  const qty = Math.max(roundTo(rawQty, sizeDecimals, true), minBaseRounded);
+  if (!Number.isFinite(qty) || !(qty > 0) || qty < market.minBase) {
+    fail(400, 'invalid_qty', `${VENUE_NAMES[venue]} ${market.symbol} 计算后的下单数量无效`);
+  }
+  if (venue === 'entropy') {
+    try {
+      floatToWire(limit);
+      floatToWire(qty);
+    } catch {
+      fail(400, 'invalid_precision', `Entropy ${market.symbol} 限价或数量超过 8 位小数限制`);
+    }
+  }
+  const notionalUsd = qty * limit;
+  if (!Number.isFinite(notionalUsd) || !(notionalUsd > 0)) {
+    fail(400, 'invalid_notional', '估算测速名义金额无效');
+  }
+  if (market.minQuote > 0 && notionalUsd < market.minQuote) {
+    fail(400, 'below_min_quote', `${VENUE_NAMES[venue]} ${market.symbol} 估算名义额低于最小金额要求`);
+  }
+  if (venue === 'entropy' && notionalUsd < 10) {
+    fail(400, 'below_min_quote', `Entropy ${market.symbol} 估算名义额低于 10 USDC 最小限制`);
+  }
+  if (notionalUsd > ORDER_BENCH_MAX_NOTIONAL_USD) {
+    fail(400, 'notional_too_large', `${VENUE_NAMES[venue]} ${market.symbol} 单笔最小名义约 $${notionalUsd.toFixed(2)}，超过 $${ORDER_BENCH_MAX_NOTIONAL_USD} 安全上限，请换用最小下单额更小的标的`);
+  }
+  return { bid: quote.bid, ask: quote.ask, limit, qty, notionalUsd };
+}
+
+/** 仅把走完撮合链路且零成交的回执归为正常（ok）；前置拒单（rejected）绝不混入延时分布（L203）。 */
+export function classifyBenchOutcome(venue: KeyVenue, outcome: OrderOutcome): OrderBenchClassification {
+  if (outcome.kind === 'unknown') return 'unknown';
+  if (outcome.filledQty > 0) return 'filled';
+  if (venue === 'entropy') {
+    return outcome.note.startsWith('未成交：') && /Order could not immediately match/i.test(outcome.note)
+      ? 'ok'
+      : 'rejected';
+  }
+  const viaFinal = outcome.confirmSource === 'ws' || outcome.confirmSource === 'rest';
+  return viaFinal && /^交易所撤销：canceled/i.test(outcome.note) ? 'ok' : 'rejected';
+}
+
+function statsOf(values: readonly number[]): OrderBenchLatencyStatsView | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const p50 = quantile(sorted, 0.5) ?? sorted[0]!;
+  const p90 = quantile(sorted, 0.9) ?? sorted[sorted.length - 1]!;
+  return {
+    n: sorted.length,
+    min: sorted[0]!,
+    p50: Math.round(p50 * 10) / 10,
+    p90: Math.round(p90 * 10) / 10,
+    max: sorted[sorted.length - 1]!,
+    mean: Math.round((sum / sorted.length) * 10) / 10,
+  };
+}
+
+export function summarizeBenchProbes(probes: readonly OrderBenchProbeView[]): OrderBenchSummaryView {
+  const ok = probes.filter(p => p.classification === 'ok');
+  const rejected = probes.filter(p => p.classification === 'rejected');
+  const filled = probes.filter(p => p.classification === 'filled');
+  const unknown = probes.filter(p => p.classification === 'unknown');
+  const prepValues = ok.map(p => p.prepMs).filter((v): v is number => v !== null && Number.isFinite(v));
+  const httpValues = ok.map(p => p.httpMs).filter((v): v is number => v !== null && Number.isFinite(v));
+  const totalValues = ok.map(p => p.totalMs).filter(v => Number.isFinite(v));
+  const firstIsOk = probes[0]?.classification === 'ok';
+  const warmOk = firstIsOk ? ok.slice(1) : ok;
+  const warmTotal = warmOk.map(p => p.totalMs).filter(v => Number.isFinite(v));
+  const warmHttp = warmOk.map(p => p.httpMs).filter((v): v is number => v !== null && Number.isFinite(v));
+  const warmTotalMed = median(warmTotal);
+  const warmHttpMed = median(warmHttp);
+  const confirmSources = { sync: 0, ws: 0, rest: 0 };
+  for (const p of ok) {
+    if (p.confirmSource === 'ws') confirmSources.ws++;
+    else if (p.confirmSource === 'rest') confirmSources.rest++;
+    else if (p.confirmSource === 'sync') confirmSources.sync++;
+  }
+  return {
+    attempted: probes.length,
+    okCount: ok.length,
+    rejectedCount: rejected.length,
+    filledCount: filled.length,
+    unknownCount: unknown.length,
+    prepMs: statsOf(prepValues),
+    httpMs: statsOf(httpValues),
+    totalMs: statsOf(totalValues),
+    coldTotalMs: firstIsOk ? probes[0]!.totalMs : null,
+    warmMedianTotalMs: warmTotalMed !== null ? Math.round(warmTotalMed * 10) / 10 : null,
+    warmMedianHttpMs: warmHttpMed !== null ? Math.round(warmHttpMed * 10) / 10 : null,
+    confirmSources,
+  };
+}
+
+function pauseAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(!signal.aborted);
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
+  return {
+    ...run,
+    summary: {
+      ...run.summary,
+      prepMs: run.summary.prepMs ? { ...run.summary.prepMs } : null,
+      httpMs: run.summary.httpMs ? { ...run.summary.httpMs } : null,
+      totalMs: run.summary.totalMs ? { ...run.summary.totalMs } : null,
+      confirmSources: { ...run.summary.confirmSources },
+    },
+    probes: run.probes.map(p => ({ ...p })),
+  };
+}
+
+const normalizeBenchSymbol = (venue: KeyVenue, symbol: string): string =>
+  venue === 'entropy' && symbol.startsWith('io:') ? symbol.slice(3).toUpperCase() : symbol.toUpperCase();
+
+function loadHistory(store: OrderBenchStore): OrderBenchRunView[] {
+  try {
+    const raw = store.state<unknown>(ORDER_BENCH_HISTORY_KEY);
+    if (!Array.isArray(raw)) return [];
+    const list: OrderBenchRunView[] = [];
+    for (const item of raw) {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.venue !== 'string' || typeof item.symbol !== 'string') continue;
+      if (!Array.isArray(item.probes) || !isRecord(item.summary)) continue;
+      const probes = item.probes.filter((p): p is OrderBenchProbeView =>
+        isRecord(p) && typeof p.seq === 'number' && typeof p.clientId === 'number' && Number.isFinite(p.totalMs),
+      );
+      const rawCs = isRecord(item.summary.confirmSources) ? item.summary.confirmSources : {};
+      const summary: OrderBenchSummaryView = {
+        ...(item.summary as unknown as OrderBenchSummaryView),
+        confirmSources: {
+          sync: typeof rawCs.sync === 'number' && Number.isFinite(rawCs.sync) ? rawCs.sync : 0,
+          ws: typeof rawCs.ws === 'number' && Number.isFinite(rawCs.ws) ? rawCs.ws : 0,
+          rest: typeof rawCs.rest === 'number' && Number.isFinite(rawCs.rest) ? rawCs.rest : 0,
+        },
+      };
+      list.push({ ...(item as unknown as OrderBenchRunView), summary, probes });
+      if (list.length >= ORDER_BENCH_HISTORY_LIMIT) break;
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export function createOrderBencher(deps: OrderBenchDeps) {
+  const { store, now, monoNow, log, fetchImpl, stopSignal } = deps;
+  let history: OrderBenchRunView[] = loadHistory(store);
+  let lastClientId = BENCH_CLIENT_ID_BASE;
+  for (const run of history) {
+    for (const probe of run.probes) {
+      if (Number.isSafeInteger(probe.clientId) && probe.clientId > lastClientId) lastClientId = probe.clientId;
+    }
+  }
+  try {
+    const savedRuntime = store.state<{ lastClientId?: number }>(ORDER_BENCH_RUNTIME_KEY);
+    if (typeof savedRuntime?.lastClientId === 'number' && Number.isSafeInteger(savedRuntime.lastClientId) && savedRuntime.lastClientId > lastClientId) {
+      lastClientId = savedRuntime.lastClientId;
+    }
+  } catch { /* 状态键损坏时回退历史最大值，不影响 DEX 模块启动。 */ }
+  let runSeq = 0;
+  let activeRun: OrderBenchRunView | null = null;
+  let activeStop: AbortController | null = null;
+  let activeShutdownStop: AbortController | null = null;
+  let activeStopRequested = false;
+  let activePromise: Promise<void> | null = null;
+  const benchAlerts: LiveAlert[] = [];
+
+  function pushAlert(key: string, text: string): void {
+    if (benchAlerts.some(item => item.key === key)) return;
+    benchAlerts.push({ key, text });
+    if (benchAlerts.length > MAX_ALERTS) benchAlerts.shift();
+  }
+
+  function allocateClientId(at: number): number {
+    const next = Math.max(lastClientId + 1, BENCH_CLIENT_ID_BASE);
+    if (next > 2 ** 48 - 1) fail(500, 'client_id_overflow', '测速自编号超出上限');
+    lastClientId = next;
+    store.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId }, at);
+    return next;
+  }
+
+  function saveHistory(at: number): void {
+    try {
+      store.setState(ORDER_BENCH_HISTORY_KEY, history, at);
+    } catch (error) {
+      log(`varlighter: 下单测速历史保存失败：${scrub(error instanceof Error ? error.message : String(error))}`);
+    }
+  }
+
+  function findMarket(venue: KeyVenue, symbol: string): MarketSpec | undefined {
+    const direct = deps.market(venue, symbol);
+    if (direct) return direct;
+    const upper = symbol.toUpperCase();
+    return deps.markets(venue).find(m => m.symbol.toUpperCase() === upper);
+  }
+
+  async function measureBaseline(venue: KeyVenue, marketId: number, signal: AbortSignal): Promise<{ infoRttMs: number | null; note: string | null }> {
+    const t0 = monoNow();
+    try {
+      if (venue === 'entropy') {
+        await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 256 * 1024, {}, { type: 'perpDexs' });
+      } else {
+        await readJson(fetchImpl, `${LIGHTER_ENDPOINTS[venue].rest}/orderBookDetails?market_id=${marketId}`, signal, 512 * 1024, {});
+      }
+      return { infoRttMs: Math.max(0, Math.round(monoNow() - t0)), note: null };
+    } catch (error) {
+      return { infoRttMs: null, note: `基线接口探测失败：${scrub(error instanceof Error ? error.message : String(error))}` };
+    }
+  }
+
+  async function probeEntropyMode(address: string, signal: AbortSignal): Promise<{ mode: string | null; label: string | null; note: string | null }> {
+    try {
+      const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'userAbstraction', user: address });
+      const mode = cleanEntropyMode(raw);
+      if (!mode) return { mode: null, label: null, note: 'Entropy 账户模式应答格式无效' };
+      return { mode, label: entropyAccountModeLabel(mode), note: null };
+    } catch (error) {
+      return { mode: null, label: null, note: `账户模式读取失败：${scrub(error instanceof Error ? error.message : String(error))}` };
+    }
+  }
+
+  async function executeRun(
+    run: OrderBenchRunView,
+    req: OrderBenchRequest,
+    market: MarketSpec,
+    runStop: AbortController,
+    shutdownStop: AbortController,
+  ): Promise<void> {
+    let consecRejected = 0;
+    try {
+      const baseSig = () => anySignal([stopSignal, runStop.signal], BASELINE_TIMEOUT_MS);
+      const keysRead = deps.keys?.read();
+      const entropyAddress = req.venue === 'entropy' ? keysRead?.keys.entropy?.address ?? null : null;
+      const [baseline, modeProbe] = await Promise.all([
+        measureBaseline(req.venue, market.id, baseSig()),
+        entropyAddress ? probeEntropyMode(entropyAddress, baseSig()) : Promise.resolve(null),
+      ]);
+      if (!runStop.signal.aborted && !stopSignal.aborted) {
+        run.infoRttMs = baseline.infoRttMs;
+        if (modeProbe) {
+          run.accountMode = modeProbe.mode;
+          run.accountModeLabel = modeProbe.label;
+        }
+        if (req.venue === 'lighter' || req.venue === 'rh') {
+          run.privateWsSubscribed = deps.privateWsSubscribed(req.venue);
+        }
+        const notes = [baseline.note, modeProbe?.note].filter((x): x is string => Boolean(x));
+        if (notes.length && !run.error) run.error = notes.join('；');
+      }
+
+      for (let seq = 1; seq <= req.count; seq++) {
+        if (seq > 1) {
+          const ok = await pauseAbortable(req.intervalMs, runStop.signal);
+          if (!ok || stopSignal.aborted || deps.stopped()) break;
+        }
+        if (runStop.signal.aborted || stopSignal.aborted || deps.stopped()) break;
+
+        if (deps.hasActivePosition(req.venue, market.symbol)) {
+          run.status = 'aborted';
+          run.error = `${VENUE_NAMES[req.venue]} ${market.symbol} 出现未结束的实盘持仓，测速已自动中止`;
+          break;
+        }
+        const curKeys = deps.keys?.read();
+        if (!curKeys || curKeys.problem || !curKeys.keys[req.venue]) {
+          run.status = 'aborted';
+          run.error = curKeys?.problem ?? `${VENUE_NAMES[req.venue]} 下单凭据已失效或移除`;
+          break;
+        }
+        const vProblem = deps.venueProblem(req.venue);
+        if (vProblem) {
+          run.status = 'aborted';
+          run.error = vProblem;
+          break;
+        }
+        const curMarket = findMarket(req.venue, market.symbol);
+        if (!curMarket) {
+          run.status = 'aborted';
+          run.error = `${VENUE_NAMES[req.venue]} ${market.symbol} 已不在市场目录中`;
+          break;
+        }
+
+        let orderSpec: { bid: number; ask: number; limit: number; qty: number; notionalUsd: number };
+        try {
+          orderSpec = computeProbeOrder(req.venue, curMarket, deps.quote(req.venue, curMarket.symbol), req.offsetBps, now());
+        } catch (error) {
+          run.status = 'aborted';
+          run.error = error instanceof Error ? error.message : String(error);
+          break;
+        }
+
+        let clientId: number;
+        try {
+          clientId = allocateClientId(now());
+        } catch (error) {
+          run.status = 'aborted';
+          run.error = `保存测速编号失败，未发单：${scrub(error instanceof Error ? error.message : String(error))}`;
+          break;
+        }
+
+        const order: VenueOrder = {
+          market: curMarket,
+          side: 'buy',
+          qty: orderSpec.qty,
+          limit: orderSpec.limit,
+          reduceOnly: false,
+          clientId,
+        };
+        const sentAt = now();
+        const tStart = monoNow();
+        let outcome: OrderOutcome;
+        try {
+          const trader = deps.trader(req.venue, curKeys.keys);
+          outcome = await trader.place(order, () => anySignal([stopSignal, shutdownStop.signal], PROBE_TIMEOUT_MS));
+        } catch (error) {
+          outcome = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) };
+        }
+        const tEnd = monoNow();
+
+        const totalMs = outcome.totalMs ?? Math.max(0, Math.round(tEnd - tStart));
+        const prepMs = outcome.prepMs ?? null;
+        const httpMs = outcome.kind === 'done'
+          ? (outcome.httpMs ?? (outcome.ackAt !== undefined ? Math.max(0, outcome.ackAt - sentAt) : null))
+          : null;
+        const confirmSource: OrderConfirmSource | null = outcome.kind === 'done' ? (outcome.confirmSource ?? 'sync') : null;
+        const classification = classifyBenchOutcome(req.venue, outcome);
+        const statusText = outcome.kind === 'done' ? outcome.note : `结果未知：${outcome.reason}`;
+
+        run.probes.push({
+          seq,
+          sentAt,
+          clientId,
+          cloid: req.venue === 'entropy' ? cloidOf(clientId) : null,
+          bid: orderSpec.bid,
+          ask: orderSpec.ask,
+          limit: orderSpec.limit,
+          qty: orderSpec.qty,
+          notionalUsd: Math.round(orderSpec.notionalUsd * 100) / 100,
+          prepMs,
+          httpMs,
+          totalMs,
+          confirmSource,
+          classification,
+          status: statusText,
+        });
+        run.summary = summarizeBenchProbes(run.probes);
+        if (req.venue === 'lighter' || req.venue === 'rh') {
+          run.privateWsSubscribed = Boolean(run.privateWsSubscribed) || deps.privateWsSubscribed(req.venue) || run.summary.confirmSources.ws > 0;
+        }
+
+        if (classification === 'filled') {
+          run.unexpectedFill = true;
+          run.status = 'aborted';
+          run.error = `第 ${seq} 笔远价买单意外成交（${outcome.kind === 'done' ? outcome.filledQty : ''}），已立即中止；请立即核对 ${VENUE_NAMES[req.venue]} 账户持仓`;
+          pushAlert(`orderbench:fill:${run.id}:${seq}`, `【DEX 下单测速意外成交】${VENUE_NAMES[req.venue]} ${curMarket.symbol} 第 ${seq} 笔远价买单成交，已立即中止（自编号 ${clientId}）；请核对账户持仓`);
+          log(`varlighter: 下单测速意外成交 ${VENUE_NAMES[req.venue]} ${curMarket.symbol} seq=${seq} clientId=${clientId}`);
+          break;
+        }
+        if (classification === 'unknown') {
+          run.unknownOutcome = true;
+          run.status = 'aborted';
+          run.error = `第 ${seq} 笔测速单结果未知（${outcome.kind === 'unknown' ? outcome.reason : ''}），已立即中止；请按自编号 ${clientId} 核对交易所`;
+          pushAlert(`orderbench:unknown:${run.id}:${seq}`, `【DEX 下单测速结果未知】${VENUE_NAMES[req.venue]} ${curMarket.symbol} 第 ${seq} 笔探针结果未知，已立即中止（自编号 ${clientId}）；请核对交易所订单`);
+          log(`varlighter: 下单测速结果未知 ${VENUE_NAMES[req.venue]} ${curMarket.symbol} seq=${seq} clientId=${clientId}`);
+          break;
+        }
+        if (classification === 'rejected') {
+          consecRejected++;
+          if (consecRejected >= MAX_CONSECUTIVE_REJECTED) {
+            run.status = 'aborted';
+            run.error = `连续 ${MAX_CONSECUTIVE_REJECTED} 笔探针被交易所前置拒绝，已提前结束`;
+            break;
+          }
+        } else {
+          consecRejected = 0;
+        }
+      }
+
+      if (run.status === 'running') {
+        run.status = activeStopRequested || runStop.signal.aborted || stopSignal.aborted ? 'stopped' : 'completed';
+      }
+      run.finishedAt = now();
+      run.summary = summarizeBenchProbes(run.probes);
+      if (req.venue === 'lighter' || req.venue === 'rh') {
+        run.privateWsSubscribed = Boolean(run.privateWsSubscribed) || deps.privateWsSubscribed(req.venue) || run.summary.confirmSources.ws > 0;
+      }
+      const saved = cloneRun(run);
+      history = [saved, ...history].slice(0, ORDER_BENCH_HISTORY_LIMIT);
+      saveHistory(run.finishedAt);
+      try {
+        store.event?.(run.finishedAt, 'order-bench', curLabel(run), `下单测速${run.status === 'completed' ? '完成' : run.status === 'stopped' ? '已停止' : '中止'}：成功 ${run.summary.okCount}/${run.probes.length}${run.summary.totalMs ? `，确认 P50 ${run.summary.totalMs.p50} ms` : ''}`);
+      } catch { /* 关闭过程中忽略 */ }
+    } finally {
+      if (activeRun === run) {
+        activeRun = null;
+        activeStop = null;
+        activeShutdownStop = null;
+        activeStopRequested = false;
+        activePromise = null;
+      }
+      try { deps.syncPrivateStreams?.(); } catch { /* 忽略 */ }
+    }
+  }
+
+  function curLabel(run: OrderBenchRunView): string {
+    return `${run.venue}:${run.symbol}`;
+  }
+
+  function view(): OrderBenchView {
+    const time = now();
+    const keysRead = deps.keys?.read();
+    const cachedEntropyMode = deps.cachedAccountMode?.() ?? null;
+    const venues: OrderBenchVenueView[] = ORDER_BENCH_VENUES.map(venue => {
+      const hasKey = Boolean(keysRead && !keysRead.problem && keysRead.keys[venue]);
+      const venueProblem = deps.venueProblem(venue);
+      const list = deps.markets(venue)
+        .filter(m => m.sizeDecimals !== null && m.priceDecimals !== null && m.sizeDecimals >= 0 && m.priceDecimals >= 0)
+        .map((m): OrderBenchMarketOption => {
+          const q = deps.quote(venue, m.symbol);
+          const validQ = q && q.bid > 0 && q.ask > q.bid ? q : null;
+          return {
+            symbol: m.symbol,
+            id: m.id,
+            sizeDecimals: m.sizeDecimals!,
+            priceDecimals: m.priceDecimals!,
+            minBase: m.minBase,
+            minQuote: m.minQuote,
+            bid: validQ ? validQ.bid : null,
+            ask: validQ ? validQ.ask : null,
+            quoteAgeMs: validQ ? Math.max(0, time - validQ.at) : null,
+          };
+        })
+        .sort((a, b) => {
+          const aFresh = a.quoteAgeMs !== null && a.quoteAgeMs <= ORDER_BENCH_QUOTE_MAX_AGE_MS ? 1 : 0;
+          const bFresh = b.quoteAgeMs !== null && b.quoteAgeMs <= ORDER_BENCH_QUOTE_MAX_AGE_MS ? 1 : 0;
+          if (aFresh !== bFresh) return bFresh - aFresh;
+          if ((a.bid !== null) !== (b.bid !== null)) return a.bid !== null ? -1 : 1;
+          return a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0;
+        });
+      const latestEntropyMode = venue === 'entropy'
+        ? ((activeRun?.venue === 'entropy' ? activeRun.accountMode : null)
+          ?? cachedEntropyMode
+          ?? history.find(h => h.venue === 'entropy' && h.accountMode)?.accountMode
+          ?? null)
+        : null;
+      return {
+        venue,
+        name: VENUE_NAMES[venue],
+        hasKey,
+        venueProblem,
+        accountMode: latestEntropyMode,
+        accountModeLabel: latestEntropyMode ? entropyAccountModeLabel(latestEntropyMode) : null,
+        privateWsSubscribed: venue === 'entropy' ? null : deps.privateWsSubscribed(venue),
+        markets: list,
+      };
+    });
+
+    return {
+      now: time,
+      maxCount: ORDER_BENCH_MAX_COUNT,
+      maxNotionalUsd: ORDER_BENCH_MAX_NOTIONAL_USD,
+      historyLimit: ORDER_BENCH_HISTORY_LIMIT,
+      keysProblem: deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据',
+      venues,
+      active: activeRun ? cloneRun(activeRun) : null,
+      history: history.map(cloneRun),
+    };
+  }
+
+  function start(raw: unknown): OrderBenchView {
+    if (deps.stopped() || stopSignal.aborted) fail(503, 'unavailable', '服务正在停止，不能启动下单测速');
+    const keysStore = deps.keys;
+    if (!keysStore) fail(503, 'unavailable', '这个服务没有开启实盘下单');
+    const req = readOrderBenchRequest(raw);
+    if (activeRun) fail(409, 'bench_running', '已有下单测速任务正在运行，请等待完成或先停止');
+
+    const keysRead = keysStore.read();
+    if (keysRead.problem) fail(400, 'keys_problem', keysRead.problem);
+    if (!keysRead.keys[req.venue]) fail(400, 'missing_key', `${VENUE_NAMES[req.venue]} 未录入实盘下单凭据，请先到实盘准备页录入`);
+    const vProblem = deps.venueProblem(req.venue);
+    if (vProblem) fail(400, 'venue_problem', vProblem);
+
+    const market = findMarket(req.venue, req.symbol);
+    if (!market) fail(400, 'unknown_market', `${VENUE_NAMES[req.venue]} 市场目录中找不到标的 ${req.symbol}`);
+    if (deps.hasActivePosition(req.venue, market.symbol)) {
+      fail(409, 'live_position_active', `${market.symbol} 在 ${VENUE_NAMES[req.venue]} 存在未结束的实盘持仓，请先平仓后再测速`);
+    }
+    const t = now();
+    // 启动前先用当前盘口核验一次限价、数量与 $30 硬上限，不合格直接同步拒绝。
+    computeProbeOrder(req.venue, market, deps.quote(req.venue, market.symbol), req.offsetBps, t);
+
+    const runId = `ob-${t.toString(36)}-${++runSeq}`;
+    const cachedMode = req.venue === 'entropy' ? (deps.cachedAccountMode?.() ?? null) : null;
+    const run: OrderBenchRunView = {
+      id: runId,
+      venue: req.venue,
+      venueName: VENUE_NAMES[req.venue],
+      symbol: market.symbol,
+      method: 'far_ioc',
+      count: req.count,
+      intervalMs: req.intervalMs,
+      offsetBps: req.offsetBps,
+      note: req.note,
+      status: 'running',
+      startedAt: t,
+      finishedAt: null,
+      infoRttMs: null,
+      accountMode: cachedMode,
+      accountModeLabel: cachedMode ? entropyAccountModeLabel(cachedMode) : null,
+      privateWsSubscribed: req.venue === 'entropy' ? null : deps.privateWsSubscribed(req.venue),
+      unexpectedFill: false,
+      unknownOutcome: false,
+      error: null,
+      summary: summarizeBenchProbes([]),
+      probes: [],
+    };
+    const runStop = new AbortController();
+    const shutdownStop = new AbortController();
+    const onParentAbort = () => {
+      runStop.abort();
+      shutdownStop.abort();
+    };
+    if (stopSignal.aborted) onParentAbort();
+    else stopSignal.addEventListener('abort', onParentAbort, { once: true });
+
+    activeRun = run;
+    activeStop = runStop;
+    activeShutdownStop = shutdownStop;
+    activeStopRequested = false;
+    try { deps.syncPrivateStreams?.(); } catch { /* 忽略 */ }
+
+    activePromise = executeRun(run, req, market, runStop, shutdownStop)
+      .catch(error => {
+        log(`varlighter: 下单测速异常退出：${scrub(error instanceof Error ? error.message : String(error))}`);
+      })
+      .finally(() => {
+        stopSignal.removeEventListener('abort', onParentAbort);
+      });
+
+    return view();
+  }
+
+  /** 绑定运行标识停止当前测速（L202），不匹配返回 409。 */
+  function stop(raw: unknown): OrderBenchView {
+    const runId = isRecord(raw) && typeof raw.runId === 'string' ? raw.runId.trim() : '';
+    if (!runId) fail(400, 'invalid_body', '停止测速缺少 runId');
+    const active = activeRun, stopCtrl = activeStop;
+    if (!active || !stopCtrl) fail(409, 'run_mismatch', '当前没有运行中的下单测速任务，请刷新核对');
+    if (active.id !== runId) fail(409, 'run_mismatch', '测速任务已切换或已结束，请刷新后再试');
+    activeStopRequested = true;
+    stopCtrl.abort();
+    return view();
+  }
+
+  function clear(): OrderBenchView {
+    if (activeRun) fail(409, 'bench_running', '测速正在运行中，请先停止后再清空历史');
+    history = [];
+    saveHistory(now());
+    return view();
+  }
+
+  async function idle(): Promise<void> {
+    activeStop?.abort();
+    activeShutdownStop?.abort();
+    if (activePromise) await activePromise;
+  }
+
+  function liveBlock(venue: KeyVenue, symbol: string): { reason: string; attention: boolean } | null {
+    if (activeRun && activeRun.venue === venue) {
+      return { reason: `正在对 ${VENUE_NAMES[venue]}（${activeRun.symbol}）执行下单测速，暂停实盘开新仓`, attention: false };
+    }
+    const target = normalizeBenchSymbol(venue, symbol);
+    const hazard = history.find(item => item.venue === venue && (item.unexpectedFill || item.unknownOutcome) && normalizeBenchSymbol(venue, item.symbol) === target);
+    if (hazard) {
+      return {
+        reason: `下单测速曾在 ${VENUE_NAMES[venue]} ${hazard.symbol} 出现${hazard.unexpectedFill ? '意外成交' : '结果未知'}，请核对交易所账户后到测速页清空历史`,
+        attention: true,
+      };
+    }
+    return null;
+  }
+
+  return {
+    view,
+    start,
+    stop,
+    clear,
+    idle,
+    activeVenue: (): KeyVenue | null => activeRun?.venue ?? null,
+    liveBlock,
+    alerts: (): LiveAlert[] => [...benchAlerts],
+  };
+}

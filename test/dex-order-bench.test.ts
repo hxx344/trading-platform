@@ -1,0 +1,859 @@
+// DEX 价差下单测速（src/varlighter/order-bench.ts，docs/dexspread.md 第 26 节，R3）：
+// 覆盖远价 IOC 限价与 $30 硬上限校验、monoNow/baseline/账户模式采集、前置拒单排除与 3 连拒中止、
+// 意外成交与结果未知立即中止告警（L039/L212）、runId 绑定停止（L202）、同标的实盘持仓隔离、
+// clientId >= 2^46 跨重启持久且不污染 entropy_cost，以及通过 openVarLighter + localDexForward 的路由闭环。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
+import type { KeyVenue } from '../src/dex/keys.ts';
+import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, type SocketLike } from '../src/varlighter/feeds.ts';
+import { LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
+import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { pairKey, type MarketSpec, type PairInfo } from '../src/varlighter/model.ts';
+import {
+  BENCH_CLIENT_ID_BASE,
+  ORDER_BENCH_HISTORY_KEY,
+  ORDER_BENCH_RUNTIME_KEY,
+  OrderBenchError,
+  classifyBenchOutcome,
+  computeProbeOrder,
+  createOrderBencher,
+  readOrderBenchRequest,
+  summarizeBenchProbes,
+} from '../src/varlighter/order-bench.ts';
+import { createEntropyTrader, type OrderOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
+import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
+import type { OrderBenchRunView, OrderBenchView } from '../src/varlighter/views.ts';
+
+const T0 = Date.parse('2026-11-28T10:00:00Z');
+const ENTROPY_KEY = '0x' + '11'.repeat(32);
+const ADDRESS = '0x00000000000000000000000000000000000000ab';
+const LIGHTER_KEY = 'ab'.repeat(40);
+
+const MARKET_NVDA = (venue: KeyVenue, extra: Partial<MarketSpec> = {}): MarketSpec => ({
+  venue,
+  symbol: 'NVDA',
+  name: 'NVIDIA',
+  id: venue === 'entropy' ? 2 : 110,
+  ...(venue === 'entropy' ? { coin: 'io:NVDA' } : {}),
+  mark: 182.15,
+  index: 182.15,
+  fundingHourly: 0,
+  sizeDecimals: 2,
+  priceDecimals: 2,
+  minBase: 0.01,
+  minQuote: 10,
+  takerFeeBps: 0,
+  ...extra,
+});
+const MARKET_BTC = (venue: KeyVenue): MarketSpec => ({
+  venue,
+  symbol: 'BTC',
+  name: 'Bitcoin',
+  id: 1,
+  mark: 98_500,
+  index: 98_500,
+  fundingHourly: 0,
+  sizeDecimals: 3,
+  priceDecimals: 1,
+  minBase: 0.001,
+  minQuote: 10,
+  takerFeeBps: 0,
+});
+
+function setupKeys(dir: string) {
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: ADDRESS, privateKey: ENTROPY_KEY });
+  keys.set('lighter', { accountIndex: 1001, apiKeyIndex: 4, privateKey: LIGHTER_KEY });
+  keys.set('rh', { accountIndex: 2002, apiKeyIndex: 4, privateKey: LIGHTER_KEY });
+  return keys;
+}
+
+async function waitDone(viewFn: () => OrderBenchView, timeoutMs = 4_000): Promise<OrderBenchView> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const view = viewFn();
+    if (!view.active) return view;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error('等待下单测速完成超时');
+}
+
+class MockSocket implements SocketLike {
+  readyState = 0;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  sent: string[] = [];
+  closed = false;
+  readonly url: string;
+  constructor(url: string) {
+    this.url = url;
+    queueMicrotask(() => {
+      if (this.closed) return;
+      this.readyState = 1;
+      this.onopen?.({});
+    });
+  }
+  send(data: string) { this.sent.push(data); }
+  push(msg: unknown) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+  close() { this.closed = true; this.readyState = 3; this.onclose?.({}); }
+}
+
+test('下单测速参数与单笔探针计算：$30 硬上限、报价过期、8 位小数与 Entropy 5 位有效数字', () => {
+  assert.throws(() => readOrderBenchRequest({ venue: 'entropy', symbol: 'NVDA' }), /请先确认/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'var', symbol: 'NVDA' }), /entropy、lighter 或 rh/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 11 }), /1 到 10/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', intervalMs: 499 }), /500 到 10000/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', offsetBps: 501 }), /100 到 500/);
+  assert.throws(() => readOrderBenchRequest({ confirmed: true, venue: 'entropy', symbol: 'NVDA', extra: 1 }), /未知参数/);
+
+  const req = readOrderBenchRequest({
+    confirmed: true,
+    venue: 'entropy',
+    symbol: 'NVDA',
+    note: `对比 ${ADDRESS} 备注\n换行`,
+  });
+  assert.deepEqual(req, {
+    venue: 'entropy',
+    symbol: 'NVDA',
+    count: 5,
+    intervalMs: 1500,
+    offsetBps: 300,
+    note: '对比 0x… 备注 换行',
+  });
+
+  const nvda = MARKET_NVDA('entropy');
+  const spec = computeProbeOrder('entropy', nvda, { bid: 182.1, ask: 182.2, at: T0 }, 300, T0 + 2_000);
+  assert.equal(spec.limit, 176.64);
+  assert.ok(spec.limit < spec.bid && spec.limit < spec.ask);
+  assert.ok(spec.notionalUsd >= 10 && spec.notionalUsd <= 30, `actual=${spec.notionalUsd}`);
+
+  assert.throws(
+    () => computeProbeOrder('entropy', nvda, { bid: 182.1, ask: 182.2, at: T0 }, 300, T0 + 16_000),
+    (err: unknown) => err instanceof OrderBenchError && err.code === 'quote_stale',
+  );
+  assert.throws(
+    () => computeProbeOrder('lighter', MARKET_BTC('lighter'), { bid: 98_500, ask: 98_510, at: T0 }, 300, T0),
+    (err: unknown) => err instanceof OrderBenchError && err.code === 'notional_too_large',
+  );
+  assert.throws(
+    () => computeProbeOrder('entropy', MARKET_NVDA('entropy', { priceDecimals: 9, minBase: 1, minQuote: 0.0001 }), { bid: 0.000012345, ask: 0.00002, at: T0 }, 300, T0),
+    (err: unknown) => err instanceof OrderBenchError && err.code === 'invalid_precision',
+  );
+});
+
+test('分类与汇总：前置拒单不计入成功延时分位（L203），冷首单与预热中位正确拆分', () => {
+  assert.equal(classifyBenchOutcome('entropy', { kind: 'done', filledQty: 0, avgPrice: null, note: '未成交：Order could not immediately match' }), 'ok');
+  assert.equal(classifyBenchOutcome('entropy', { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝：bad nonce' }), 'rejected');
+  assert.equal(classifyBenchOutcome('entropy', { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所没有受理（HTTP 429）' }), 'rejected');
+  assert.equal(classifyBenchOutcome('lighter', { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所撤销：canceled-too-much-slippage', confirmSource: 'ws' }), 'ok');
+  assert.equal(classifyBenchOutcome('lighter', { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所撤销：canceled', confirmSource: 'sync' }), 'rejected');
+  assert.equal(classifyBenchOutcome('rh', { kind: 'done', filledQty: 0.1, avgPrice: 100, note: '已成交', confirmSource: 'rest' }), 'filled');
+  assert.equal(classifyBenchOutcome('entropy', { kind: 'unknown', reason: 'HTTP 502' }), 'unknown');
+
+  const summary = summarizeBenchProbes([
+    { seq: 1, sentAt: 1, clientId: 1, cloid: null, bid: 100, ask: 101, limit: 97, qty: 0.2, notionalUsd: 19.4, prepMs: 5, httpMs: 300, totalMs: 310, confirmSource: 'sync', classification: 'ok', status: '未成交：Order could not immediately match' },
+    { seq: 2, sentAt: 2, clientId: 2, cloid: null, bid: 100, ask: 101, limit: 97, qty: 0.2, notionalUsd: 19.4, prepMs: 2, httpMs: 12, totalMs: 12, confirmSource: 'sync', classification: 'rejected', status: '交易所没有受理（HTTP 429）' },
+    { seq: 3, sentAt: 3, clientId: 3, cloid: null, bid: 100, ask: 101, limit: 97, qty: 0.2, notionalUsd: 19.4, prepMs: 3, httpMs: 200, totalMs: 205, confirmSource: 'sync', classification: 'ok', status: '未成交：Order could not immediately match' },
+    { seq: 4, sentAt: 4, clientId: 4, cloid: null, bid: 100, ask: 101, limit: 97, qty: 0.2, notionalUsd: 19.4, prepMs: 3, httpMs: 220, totalMs: 225, confirmSource: 'sync', classification: 'ok', status: '未成交：Order could not immediately match' },
+  ]);
+  assert.equal(summary.attempted, 4);
+  assert.equal(summary.okCount, 3);
+  assert.equal(summary.rejectedCount, 1);
+  assert.equal(summary.coldTotalMs, 310);
+  assert.equal(summary.warmMedianTotalMs, 215);
+  assert.equal(summary.warmMedianHttpMs, 210);
+  assert.deepEqual(summary.totalMs, { n: 3, min: 205, p50: 225, p90: 293, max: 310, mean: 246.7 });
+});
+
+test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 连拒/意外成交/未知中止、持仓锁与 runId 停止', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-'));
+  const ac = new AbortController();
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  try {
+    const keys = setupKeys(dir);
+    let wall = T0;
+    let mono = 1000;
+    let modeResp = 'unifiedAccount';
+    let hasLivePos = false;
+    let privateWsUp = true;
+    const syncCalls: (KeyVenue | null)[] = [];
+    const placedOrders: { venue: KeyVenue; order: VenueOrder }[] = [];
+    const scripts: (() => Promise<OrderOutcome>)[] = [];
+
+    const makeBencher = () => {
+      const b = createOrderBencher({
+        store,
+        keys,
+        now: () => wall,
+        monoNow: () => mono,
+        log: () => {},
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input instanceof Request ? input.url : input);
+          if (url === ENTROPY_ENDPOINTS.info && typeof init?.body === 'string') {
+            const req = JSON.parse(init.body) as { type?: string };
+            if (req.type === 'perpDexs') {
+              mono += 21;
+              return Response.json([null, { name: 'io' }]);
+            }
+            if (req.type === 'userAbstraction') return Response.json(modeResp);
+          }
+          if (url.includes(`${LIGHTER_ENDPOINTS.lighter.rest}/orderBookDetails`)) {
+            mono += 18;
+            return Response.json({ code: 200, order_book_details: [] });
+          }
+          throw new Error(`unexpected fetch ${url}`);
+        }) as typeof fetch,
+        trader: venue => ({
+          async place(order, signalFor) {
+            placedOrders.push({ venue, order });
+            assert.equal(order.reduceOnly, false, '必须以 reduceOnly=false 发远价单经过完整保证金检查');
+            assert.equal(order.side, 'buy');
+            const custom = scripts.shift();
+            if (custom) return custom();
+            mono += venue === 'entropy' ? 750 : 160;
+            const seq = placedOrders.length;
+            const total = venue === 'entropy' ? 740 + seq * 10 : 160 + seq * 5;
+            void signalFor;
+            return {
+              kind: 'done',
+              filledQty: 0,
+              avgPrice: null,
+              note: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
+              ackAt: wall,
+              confirmAt: wall,
+              confirmSource: venue === 'entropy' ? 'sync' : 'ws',
+              prepMs: 4,
+              httpMs: venue === 'entropy' ? total - 4 : 42,
+              totalMs: total,
+            };
+          },
+          async resolve() {
+            return { kind: 'absent', reason: 'noop' };
+          },
+        }),
+        venueProblem: () => null,
+        markets: venue => [MARKET_NVDA(venue)],
+        market: (venue, symbol) => symbol === 'NVDA' ? MARKET_NVDA(venue) : undefined,
+        quote: () => ({ bid: 182.1, ask: 182.2, at: wall }),
+        hasActivePosition: () => hasLivePos,
+        privateWsSubscribed: () => privateWsUp,
+        syncPrivateStreams: () => syncCalls.push(b.activeVenue()),
+        stopped: () => ac.signal.aborted,
+        stopSignal: ac.signal,
+      });
+      return b;
+    };
+
+    const bencher = makeBencher();
+
+    // 1. 同标的在途实盘持仓拦截 409
+    hasLivePos = true;
+    assert.throws(
+      () => bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500 }),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409 && err.code === 'live_position_active',
+    );
+    hasLivePos = false;
+
+    // 2. 正常跑 3 笔 Entropy（unifiedAccount）并验证并发 409 锁
+    const started = bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 3, intervalMs: 500, offsetBps: 300, note: '统一账户测试' });
+    assert.equal(started.active?.status, 'running');
+    assert.throws(
+      () => bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 1, intervalMs: 500 }),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409 && err.code === 'bench_running',
+    );
+    assert.throws(
+      () => bencher.stop({ runId: 'wrong-id' }),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409 && err.code === 'run_mismatch',
+    );
+    assert.throws(
+      () => bencher.clear(),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409 && err.code === 'bench_running',
+    );
+
+    const viewAfter = await waitDone(() => bencher.view());
+    const run1 = viewAfter.history[0]!;
+    assert.equal(run1.status, 'completed');
+    assert.equal(run1.infoRttMs, 21);
+    assert.equal(run1.accountMode, 'unifiedAccount');
+    assert.equal(run1.accountModeLabel, '统一账户（unifiedAccount）');
+    assert.equal(run1.summary.okCount, 3);
+    assert.equal(run1.probes[0]!.clientId, BENCH_CLIENT_ID_BASE + 1);
+    assert.equal(run1.probes[2]!.clientId, BENCH_CLIENT_ID_BASE + 3);
+    assert.match(run1.probes[0]!.cloid ?? '', /^0x[0-9a-f]{32}$/);
+    const savedRuntime = store.state<{ lastClientId: number }>(ORDER_BENCH_RUNTIME_KEY);
+    assert.equal(savedRuntime?.lastClientId, BENCH_CLIENT_ID_BASE + 3);
+
+    // 3. 重新构造 bencher 验证 clientId 号段从持久化值继续递增、历史保留
+    modeResp = 'disabled';
+    const bencher2 = makeBencher();
+    bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500, note: '切手动分账后' });
+    const view2 = await waitDone(() => bencher2.view());
+    assert.equal(view2.history[0]!.accountMode, 'disabled');
+    assert.equal(view2.history[0]!.accountModeLabel, '手动分账（disabled）');
+    assert.equal(view2.history[0]!.probes[0]!.clientId, BENCH_CLIENT_ID_BASE + 4);
+    assert.equal(view2.history.length, 2);
+
+    // 4. 连续 3 笔前置拒绝提前中止，不混入成功分布（L203）
+    for (let i = 0; i < 3; i++) {
+      scripts.push(async () => ({ kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝：rate limit', ackAt: wall, confirmAt: wall, confirmSource: 'sync', prepMs: 2, httpMs: 10, totalMs: 12 }));
+    }
+    bencher2.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 6, intervalMs: 500 });
+    const viewRej = await waitDone(() => bencher2.view());
+    assert.equal(viewRej.history[0]!.status, 'aborted');
+    assert.equal(viewRej.history[0]!.privateWsSubscribed, true);
+    assert.equal(viewRej.history[0]!.summary.attempted, 3);
+    assert.equal(viewRej.history[0]!.summary.rejectedCount, 3);
+    assert.equal(viewRej.history[0]!.summary.totalMs, null);
+    assert.ok(syncCalls.includes('lighter') && syncCalls.at(-1) === null, 'Lighter 测速启动和结束时均联动刷新私有 WS 流');
+
+    // 5. 意外成交立即中止并触发告警
+    scripts.push(async () => ({ kind: 'done', filledQty: 0.05, avgPrice: 176.64, note: '已成交', ackAt: wall, confirmAt: wall, confirmSource: 'sync', prepMs: 3, httpMs: 200, totalMs: 203 }));
+    bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 4, intervalMs: 500 });
+    const viewFill = await waitDone(() => bencher2.view());
+    assert.equal(viewFill.history[0]!.status, 'aborted');
+    assert.equal(viewFill.history[0]!.unexpectedFill, true);
+    assert.equal(viewFill.history[0]!.probes.length, 1);
+    assert.ok(bencher2.alerts().some(a => a.key.startsWith('orderbench:fill:') && a.text.includes('意外成交')));
+
+    // 6. 结果未知立即中止并触发带自编号告警（L039/L212）
+    scripts.push(async () => ({ kind: 'unknown', reason: 'HTTP 504 网关超时', prepMs: 3, totalMs: 5000 }));
+    bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 4, intervalMs: 500 });
+    const viewUnk = await waitDone(() => bencher2.view());
+    const unkRun = viewUnk.history[0]!;
+    assert.equal(unkRun.status, 'aborted');
+    assert.equal(unkRun.unknownOutcome, true);
+    assert.equal(unkRun.probes.length, 1);
+    assert.ok(bencher2.alerts().some(a => a.key.startsWith('orderbench:unknown:') && a.text.includes(String(unkRun.probes[0]!.clientId))));
+
+    // 7. 绑定 runId 停止与 idle() 停服收口
+    const stopStart = bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 5, intervalMs: 3_000 });
+    const stopReq = bencher2.stop({ runId: stopStart.active!.id });
+    assert.equal(stopReq.active?.id, stopStart.active!.id);
+    const viewStopped = await waitDone(() => bencher2.view());
+    assert.equal(viewStopped.history[0]!.status, 'stopped');
+
+    // 8. 历史 30 条上限 + clear()
+    const seedRuns: OrderBenchRunView[] = Array.from({ length: 30 }, (_, idx) => ({
+      ...run1,
+      id: `seed-${idx}`,
+      startedAt: T0 + idx,
+    }));
+    store.setState(ORDER_BENCH_HISTORY_KEY, seedRuns, wall);
+    const bencher3 = makeBencher();
+    bencher3.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500 });
+    const capped = await waitDone(() => bencher3.view());
+    assert.equal(capped.history.length, 30);
+    const cleared = bencher3.clear();
+    assert.equal(cleared.history.length, 0);
+
+    // 停服 idle() 立即中止进行中测速并落盘
+    bencher3.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 5, intervalMs: 5_000 });
+    await bencher3.idle();
+    assert.equal(bencher3.view().active, null);
+    assert.equal(bencher3.view().history[0]!.status, 'stopped');
+  } finally {
+    ac.abort();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DEX 宿主路由器与引擎集成：order-bench GET/POST 接口、私钥不外泄、不写入 entropy_cost', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-host-'));
+  let holder: ReturnType<typeof openVarLighter> | undefined;
+  try {
+    setupKeys(dir);
+    let wall = T0;
+    let mono = 100;
+    const sockets: MockSocket[] = [];
+    const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('hyperliquid') && typeof init?.body === 'string') {
+        const body = JSON.parse(init.body) as { type?: string; dex?: string };
+        if (body.type === 'perpDexs') { mono += 15; return Response.json([null, { name: 'io' }]); }
+        if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+        if (body.dex === 'io' || body.type === 'metaAndAssetCtxs') {
+          return Response.json([
+            { universe: [{ name: 'io:NVDA', szDecimals: 2 }], collateralToken: 0 },
+            [{ markPx: '182.15', oraclePx: '182.10', funding: '0.00001' }],
+          ]);
+        }
+      }
+      if (url.includes('orderBookDetails')) {
+        mono += 17;
+        return Response.json({
+          code: 200,
+          order_book_details: [
+            { symbol: 'NVDA', market_id: 110, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', taker_fee: '0', maker_fee: '0', mark_price: '182.15' },
+          ],
+        });
+      }
+      return Response.json({ listings: [] });
+    };
+
+    holder = openVarLighter(dir, {
+      fetchImpl: fetchImpl as typeof fetch,
+      connect: url => { const s = new MockSocket(url); sockets.push(s); return s; },
+      now: () => wall,
+      monoNow: () => mono,
+      signerProblem: () => null,
+      traders: venue => ({
+        async place() {
+          mono += 220;
+          return {
+            kind: 'done',
+            filledQty: 0,
+            avgPrice: null,
+            note: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
+            ackAt: wall,
+            confirmAt: wall,
+            confirmSource: venue === 'entropy' ? 'sync' : 'ws',
+            prepMs: 2,
+            httpMs: 215,
+            totalMs: 220,
+          };
+        },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+      }),
+    }, () => {});
+    const engine = holder.engine!;
+    await engine.refreshCatalog(AbortSignal.timeout(5_000), 'entropy');
+    await engine.refreshCatalog(AbortSignal.timeout(5_000), 'lighter');
+    engine.startStreams();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // 给 Entropy BBO 流和 Lighter order_book 流推一条新鲜报价
+    const hlSock = sockets.find(s => s.url.includes('hyperliquid'));
+    assert.ok(hlSock, '应建立 Entropy 行情流连接');
+    hlSock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: wall, bbo: [{ px: '182.10', sz: '10', n: 1 }, { px: '182.20', sz: '10', n: 1 }] } });
+
+    const views = varLighterViews(holder);
+    const forward = localDexForward(views, () => {});
+    const initial = await forward.page({ method: 'GET', path: 'order-bench', query: [] });
+    assert.equal(initial.status, 200);
+    const initView = initial.body as OrderBenchView;
+    assert.equal(initView.venues.find(v => v.venue === 'entropy')!.hasKey, true);
+    assert.ok(!JSON.stringify(initView).includes(ENTROPY_KEY.slice(2)) && !JSON.stringify(initView).includes(LIGHTER_KEY));
+
+    const badStart = await forward.page({ method: 'POST', path: 'order-bench/start', query: [], body: { venue: 'entropy', symbol: 'NVDA' } });
+    assert.equal(badStart.status, 400);
+
+    const startRes = await forward.page({
+      method: 'POST',
+      path: 'order-bench/start',
+      query: [],
+      body: { confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500, offsetBps: 300, note: '宿主测试' },
+    });
+    assert.equal(startRes.status, 200, JSON.stringify(startRes.body));
+
+    const doneView = await waitDone(() => views.orderBench() as OrderBenchView);
+    assert.equal(doneView.history[0]!.status, 'completed');
+    assert.equal(doneView.history[0]!.summary.okCount, 2);
+
+    // 校验不写入 entropy_cost 订单关联
+    const costRes = await forward.page({ method: 'GET', path: 'entropy-cost', query: [] });
+    assert.equal((costRes.body as { fills: unknown[]; summary: { fills: number } }).summary.fills, 0);
+
+    const badStop = await forward.page({ method: 'POST', path: 'order-bench/stop', query: [], body: {} });
+    assert.equal(badStop.status, 400);
+
+    const staleStop = await forward.page({ method: 'POST', path: 'order-bench/stop', query: [], body: { runId: startRes.body && (startRes.body as OrderBenchView).active!.id } });
+    assert.equal(staleStop.status, 409);
+
+    const clearRes = await forward.page({ method: 'POST', path: 'order-bench/clear', query: [] });
+    assert.equal(clearRes.status, 200);
+    assert.equal((clearRes.body as OrderBenchView).history.length, 0);
+  } finally {
+    holder?.engine?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期行情、基线降级、place抛错、WS后连与损坏runtime恢复', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-edge-'));
+  const ac = new AbortController();
+  let store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  try {
+    const keys = setupKeys(dir);
+    let wall = T0;
+    let mono = 1000;
+    let failBaseline = true;
+    let hasPos = false;
+    let vProb: string | null = null;
+    let quoteAt = wall;
+    let wsSubscribed = false;
+    let scriptMode: 'ok' | 'throw' = 'ok';
+
+    const validHist: OrderBenchRunView = {
+      id: 'legacy-1',
+      venue: 'entropy',
+      venueName: 'Entropy',
+      symbol: 'NVDA',
+      method: 'far_ioc',
+      count: 1,
+      intervalMs: 500,
+      offsetBps: 300,
+      note: '',
+      status: 'completed',
+      startedAt: T0 - 10_000,
+      finishedAt: T0 - 9_000,
+      infoRttMs: null,
+      accountMode: null,
+      accountModeLabel: null,
+      privateWsSubscribed: null,
+      unexpectedFill: false,
+      unknownOutcome: false,
+      error: null,
+      summary: { attempted: 1, okCount: 1, rejectedCount: 0, filledCount: 0, unknownCount: 0, prepMs: null, httpMs: null, totalMs: null, coldTotalMs: 100, warmMedianTotalMs: null, warmMedianHttpMs: null, confirmSources: undefined as unknown as { sync: number; ws: number; rest: number } },
+      probes: [{ seq: 1, sentAt: T0 - 10_000, clientId: BENCH_CLIENT_ID_BASE + 55, cloid: null, bid: 182, ask: 182.1, limit: 176.5, qty: 0.1, notionalUsd: 17.65, prepMs: 2, httpMs: 98, totalMs: 100, confirmSource: 'sync', classification: 'ok', status: '未成交：Order could not immediately match' }],
+    };
+    store.setState(ORDER_BENCH_HISTORY_KEY, [validHist], wall);
+    store.close();
+    const rawDb = new DatabaseSync(path.join(dir, VARLIGHTER_FILE));
+    rawDb.prepare('INSERT OR REPLACE INTO state (key, json, updated_at) VALUES (?, ?, ?)').run(ORDER_BENCH_RUNTIME_KEY, '{corrupt-json', wall);
+    rawDb.close();
+    store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+
+    const bencher = createOrderBencher({
+      store,
+      keys,
+      now: () => wall,
+      monoNow: () => mono,
+      log: () => {},
+      fetchImpl: (async () => {
+        if (failBaseline) return new Response('err', { status: 500 });
+        return Response.json({ code: 200, order_book_details: [] });
+      }) as typeof fetch,
+      trader: venue => ({
+        async place() {
+          if (scriptMode === 'throw') throw new Error(`rpc fail ${ADDRESS}`);
+          mono += 50;
+          if (venue === 'lighter') wsSubscribed = true;
+          return {
+            kind: 'done',
+            filledQty: 0,
+            avgPrice: null,
+            note: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
+            ackAt: wall,
+            confirmAt: wall,
+            confirmSource: venue === 'entropy' ? 'sync' : 'ws',
+            prepMs: 1,
+            httpMs: 20,
+            totalMs: 50,
+          };
+        },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+      }),
+      venueProblem: () => vProb,
+      markets: venue => [MARKET_NVDA(venue)],
+      market: (venue, symbol) => symbol === 'NVDA' ? MARKET_NVDA(venue) : undefined,
+      quote: () => ({ bid: 182.1, ask: 182.2, at: quoteAt }),
+      hasActivePosition: () => hasPos,
+      privateWsSubscribed: () => wsSubscribed,
+      stopped: () => false,
+      stopSignal: ac.signal,
+    });
+
+    bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 1, intervalMs: 500 });
+    const v1 = await waitDone(() => bencher.view());
+    assert.equal(v1.history[0]!.status, 'completed');
+    assert.equal(v1.history[0]!.infoRttMs, null);
+    assert.match(v1.history[0]!.error ?? '', /基线接口探测失败/);
+    assert.equal(v1.history[0]!.privateWsSubscribed, true, '测速途中 WS 建连应回填 privateWsSubscribed');
+    assert.equal(v1.history[0]!.probes[0]!.clientId, BENCH_CLIENT_ID_BASE + 56);
+    assert.deepEqual(v1.history[1]!.summary.confirmSources, { sync: 0, ws: 0, rest: 0 });
+
+    scriptMode = 'throw';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500 });
+    const vThrow = await waitDone(() => bencher.view());
+    assert.equal(vThrow.history[0]!.status, 'aborted');
+    assert.equal(vThrow.history[0]!.unknownOutcome, true);
+    assert.ok(bencher.alerts().some(a => a.text.includes('结果未知') && !a.text.includes(ADDRESS)));
+    scriptMode = 'ok';
+
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500 });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    hasPos = true;
+    const vPos = await waitDone(() => bencher.view());
+    assert.equal(vPos.history[0]!.status, 'aborted');
+    assert.match(vPos.history[0]!.error ?? '', /活跃|未结束的实盘持仓/);
+    hasPos = false;
+
+    bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 2, intervalMs: 500 });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    quoteAt = wall - 20_000;
+    const vStale = await waitDone(() => bencher.view());
+    assert.equal(vStale.history[0]!.status, 'aborted');
+    assert.match(vStale.history[0]!.error ?? '', /报价已过期/);
+    quoteAt = wall;
+
+    bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 2, intervalMs: 500 });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    vProb = '签名器临时不可用';
+    const vSigner = await waitDone(() => bencher.view());
+    assert.equal(vSigner.history[0]!.status, 'aborted');
+    assert.equal(vSigner.history[0]!.error, '签名器临时不可用');
+  } finally {
+    ac.abort();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () => {
+  let dexCalls = 0;
+  let mono = 0;
+  let releaseDex = () => {};
+  const gateDex = new Promise<void>(resolve => { releaseDex = resolve; });
+  const slowTrader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY },
+    monoNow: () => ++mono,
+    now: () => T0,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (body.type === 'perpDexs') {
+        dexCalls++;
+        await gateDex;
+        return Response.json([null, { name: ENTROPY_ENDPOINTS.dex }]);
+      }
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Order could not immediately match' }] } } });
+    }) as typeof fetch,
+  });
+  const ioSpec = MARKET_NVDA('entropy');
+  const abortedCaller = new AbortController();
+  const pSlowA = slowTrader.place({ market: ioSpec, side: 'buy', qty: 0.1, limit: 176, reduceOnly: false, clientId: 10 }, () => new AbortController().signal);
+  const pSlowB = slowTrader.place({ market: ioSpec, side: 'buy', qty: 0.1, limit: 176, reduceOnly: false, clientId: 11 }, () => abortedCaller.signal);
+  abortedCaller.abort(new Error('timeout-B'));
+  const resB = await pSlowB;
+  assert.match((resB as { note: string }).note, /^没有发出：/, 'B 自身 signal 中止应立即退出不阻塞');
+  releaseDex();
+  const resA = await pSlowA;
+  assert.equal((resA as { note: string }).note, '未成交：Order could not immediately match');
+  assert.equal(dexCalls, 1, '并发冷启动只发一次 perpDexs');
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-bidir-'));
+  let holder: ReturnType<typeof openVarLighter> | undefined;
+  try {
+    setupKeys(dir);
+    let wall = T0;
+    const preStore = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+    for (let i = 1; i <= 20; i++) {
+      const pos: LivePosition = {
+        id: `stuck-${i}`,
+        symbol: 'rh:ETH|lighter:ETH',
+        direction: 'a_rich',
+        ratio: 1,
+        state: 'stuck',
+        step: 'settle',
+        openedAt: wall - 60_000,
+        updatedAt: wall - 60_000,
+        closedAt: null,
+        a: { venue: 'rh', symbol: 'ETH', side: 'sell', qty: 0.1, entryQuote: 300, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, code: 'ETH' },
+        b: { venue: 'lighter', symbol: 'ETH', side: 'buy', qty: 0.1, entryQuote: 300, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, code: 'ETH' },
+        plan: { qty: 0.1, limit: 3000 },
+        pending: null,
+        tries: 1,
+        retryAt: 0,
+        closeReason: null,
+        singleLeg: true,
+        netUsd: null,
+        note: `需要人工处理 #${i}`,
+      };
+      preStore.saveLive(pos);
+    }
+    preStore.setState(LIVE_SETTINGS_KEY, { on: true, pairs: ['lighter:NVDA|entropy:NVDA'], limits: { perTradeUsd: 20, maxOpen: 20, dailyLossUsd: 50, slippageBps: 30 } }, wall);
+    preStore.close();
+
+    const sockets: MockSocket[] = [];
+    let releaseProbe = () => {};
+    let probeGate = new Promise<void>(resolve => { releaseProbe = resolve; });
+
+    const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('hyperliquid') && typeof init?.body === 'string') {
+        const body = JSON.parse(init.body) as { type?: string; dex?: string };
+        if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+        if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+        if (body.type === 'spotClearinghouseState') return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '500', hold: '0' }] });
+        if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '0', totalMarginUsed: '0' }, withdrawable: '0', assetPositions: [] });
+        if (body.dex === 'io' || body.type === 'metaAndAssetCtxs') {
+          return Response.json([{ universe: [{ name: 'io:NVDA', szDecimals: 2 }], collateralToken: 0 }, [{ markPx: '182.15', oraclePx: '182.10', funding: '0' }]]);
+        }
+      }
+      if (url.includes('/api/v1/account')) {
+        return Response.json({ code: 200, accounts: [{ account_index: 1001, collateral: '500', available_balance: '500', total_asset_value: '500', assets: [], positions: [] }] });
+      }
+      if (url.includes('orderBookDetails')) {
+        return Response.json({ code: 200, order_book_details: [{ symbol: 'NVDA', market_id: 110, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', taker_fee: '0', maker_fee: '0', mark_price: '182.15' }] });
+      }
+      return Response.json({ listings: [] });
+    };
+
+    holder = openVarLighter(dir, {
+      fetchImpl: fetchImpl as typeof fetch,
+      accounts: () => ({ accounts: { lighter: { accountIndex: 1001 }, rh: { accountIndex: 2002 }, entropy: { address: ADDRESS } }, problem: null }),
+      connect: url => { const s = new MockSocket(url); sockets.push(s); return s; },
+      now: () => wall,
+      monoNow: () => wall - T0 + 100,
+      signerProblem: () => null,
+      traders: () => ({
+        async place() {
+          await probeGate;
+          return { kind: 'unknown', reason: 'HTTP 504' };
+        },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+      }),
+    }, () => {});
+    const engine = holder.engine!;
+    await engine.refreshCatalog(AbortSignal.timeout(5_000), 'entropy');
+    await engine.refreshCatalog(AbortSignal.timeout(5_000), 'lighter');
+    await engine.refreshAccounts(() => AbortSignal.timeout(5_000));
+    engine.startStreams();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    sockets.find(s => s.url.includes('hyperliquid'))!.push({
+      channel: 'bbo',
+      data: { coin: 'io:NVDA', time: wall, bbo: [{ px: '182.10', sz: '10', n: 1 }, { px: '182.20', sz: '10', n: 1 }] },
+    });
+
+    const views = varLighterViews(holder);
+    const pair: PairInfo = {
+      key: 'lighter:NVDA|entropy:NVDA',
+      symbol: 'NVDA',
+      name: 'NVIDIA',
+      kind: 'equity',
+      identity: 'verified',
+      gapBps: 0,
+      custom: false,
+      note: '',
+      ratio: 1,
+      a: { venue: 'lighter', symbol: 'NVDA', market: MARKET_NVDA('lighter') },
+      b: { venue: 'entropy', symbol: 'NVDA', market: MARKET_NVDA('entropy') },
+    };
+
+    assert.deepEqual(engine.live()!.blocker(pair, 20), { reason: '实盘持仓已到上限 20 笔', attention: false });
+
+    views.orderBenchStart({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500 });
+    const whileRunning = engine.live()!.blocker(pair, 20);
+    assert.ok(whileRunning && whileRunning.reason.includes('正在对 Entropy'));
+    assert.equal(whileRunning.attention, false);
+
+    const forward = localDexForward(views, () => {});
+    assert.equal((await forward.page({ method: 'POST', path: 'live/keys', query: [], body: { venue: 'entropy', address: ADDRESS, privateKey: ENTROPY_KEY } })).status, 409);
+    assert.equal((await forward.page({ method: 'POST', path: 'live/keys/remove', query: [], body: { venue: 'entropy' } })).status, 409);
+
+    releaseProbe();
+    await waitDone(() => views.orderBench() as OrderBenchView);
+    const alerts20 = engine.liveAlerts().slice(0, 20);
+    assert.ok(alerts20.some(a => a.key.startsWith('orderbench:unknown:')), '即使 liveTrader 满 20 条告警，测速高危告警仍须落在前 20 条内');
+    const afterUnknown = engine.live()!.blocker(pair, 20);
+    assert.ok(afterUnknown && afterUnknown.reason.includes('结果未知') && afterUnknown.attention === true);
+
+    views.orderBenchClear();
+    assert.deepEqual(engine.live()!.blocker(pair, 20), { reason: '实盘持仓已到上限 20 笔', attention: false }, '清空测速历史后实盘开仓解除阻塞');
+  } finally {
+    holder?.engine?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('用户点击停止测速不中断在途探针、不误报结果未知；停服 idle() 正常中止在途探针', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-stop-'));
+  const ac = new AbortController();
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  try {
+    const keys = setupKeys(dir);
+    let wall = T0;
+    let mono = 1000;
+    let entered1 = () => {};
+    const probe1Entered = new Promise<void>(resolve => { entered1 = resolve; });
+    let release1 = () => {};
+    const probe1Gate = new Promise<void>(resolve => { release1 = resolve; });
+    let entered2 = () => {};
+    const probe2Entered = new Promise<void>(resolve => { entered2 = resolve; });
+    let placeCalls = 0;
+    let signalAtRelease1: boolean | null = null;
+    let shutdownSignalAborted = false;
+
+    const bencher = createOrderBencher({
+      store,
+      keys,
+      now: () => wall,
+      monoNow: () => mono,
+      log: () => {},
+      fetchImpl: (async () => Response.json('unifiedAccount')) as typeof fetch,
+      trader: () => ({
+        async place(_order, signalFor) {
+          placeCalls++;
+          if (placeCalls === 1) {
+            entered1();
+            await probe1Gate;
+            signalAtRelease1 = signalFor().aborted;
+            mono += 40;
+            return {
+              kind: 'done',
+              filledQty: 0,
+              avgPrice: null,
+              note: '未成交：Order could not immediately match',
+              ackAt: wall,
+              confirmAt: wall,
+              confirmSource: 'sync',
+              prepMs: 2,
+              httpMs: 38,
+              totalMs: 40,
+            };
+          }
+          entered2();
+          const sig = signalFor();
+          await new Promise<void>(resolve => {
+            if (sig.aborted) { resolve(); return; }
+            sig.addEventListener('abort', () => resolve(), { once: true });
+          });
+          shutdownSignalAborted = sig.aborted;
+          return { kind: 'unknown', reason: 'aborted' };
+        },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+      }),
+      venueProblem: () => null,
+      markets: venue => [MARKET_NVDA(venue)],
+      market: (venue, symbol) => symbol === 'NVDA' ? MARKET_NVDA(venue) : undefined,
+      quote: () => ({ bid: 182.1, ask: 182.2, at: wall }),
+      hasActivePosition: () => false,
+      privateWsSubscribed: () => false,
+      stopped: () => false,
+      stopSignal: ac.signal,
+    });
+
+    const started = bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500 });
+    await probe1Entered;
+    const stopView = bencher.stop({ runId: started.active!.id });
+    assert.ok(stopView.active, '停止后在途探针结束前仍保留运行状态');
+    release1();
+
+    const afterStop = await waitDone(() => bencher.view());
+    assert.equal(signalAtRelease1, false, '用户点击停止测速不得中止已经在途的 trader.place 请求');
+    assert.equal(placeCalls, 1, '已请求停止时应在第一笔在途探针结束后跳过第二笔');
+    assert.equal(afterStop.history[0]!.status, 'stopped');
+    assert.equal(afterStop.history[0]!.probes.length, 1);
+    assert.equal(afterStop.history[0]!.unknownOutcome, false);
+    assert.equal(afterStop.history[0]!.unexpectedFill, false);
+    assert.equal(bencher.alerts().length, 0);
+    assert.equal(bencher.liveBlock('entropy', 'NVDA'), null);
+
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500 });
+    await probe2Entered;
+    await bencher.idle();
+    assert.equal(shutdownSignalAborted, true, '停服 idle() 须立即中止在途探针信号');
+  } finally {
+    ac.abort();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

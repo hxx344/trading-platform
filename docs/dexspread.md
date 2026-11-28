@@ -1133,3 +1133,40 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - 新增用例：`test/dex-live.test.ts`「第 25 节 静默期满复判」（剩余毫秒、时钟回拨时的上限、回调抛错、静默期满不再请求、提交前复核被挡、关闭静默、第一腿发出前的复查不请求、信号消失计入统计）；`test/varlighter.test.ts`「第 25 节 对冲腿静默期满复判」（真实引擎上无后续推送时到点开仓、替换不重复计数、信号消失、再次被挡、静默改 0、取消勾选、停服）。
 - 没有补测试而登记的三条路径（持续确认与复判并存、定时采样路径触发、64 个配对上限）与一条不改的断言见审查记录。
 - 没有运行：真实交易所联调。待实测项登记在 [live-results.md](live-results.md)。审查记录：[reviews/2026-11-29-dexspread-quiet-recheck.md](reviews/2026-11-29-dexspread-quiet-recheck.md)。
+
+## 26. 只读 MCP 领先测速接口与下单测速模块（v0.122.0，R3，回滚版本 v0.121.0）
+
+### 26.1 要改变的用户可见行为
+
+1. **补齐只读 MCP 领先测速与下单测速接口**：
+   - `GET /api/varlighter/lead` 支持可选参数 `compact=1`（只读 MCP 默认传入），保留 `watchers`（含实时流状态与近 30 分钟摘要）、`storage` 与参考源状态计数，将体积大的 `catalog.contracts`、`dexCatalogs` 与 `candidates` 置空，且不触发冷启动后台目录请求；页面仍调用无参完整接口。
+   - 新增只读镜像 `GET /api/varlighter/lead/analyze`（查询 `symbol`、`leadSource`、`hours` / `from`+`to`，默认裁剪 `events=50`、`series=0`），复用只读 `lead.sqlite` Worker 进程计算排行榜、分位延迟、互相关与时序分桶，并接入只读令牌（`portfolio` 范围）与 MCP `varlighter` 工具（`view="lead"`、`"lead_analyze"`、`"order_bench"`）。
+2. **新增 DEX 价差下单测速模块（`#/varlighter/order-bench`）**：
+   - 在 DEX 价差页新增「下单测速」页签，支持对已配置下单凭据的 `Entropy`、`Lighter 主网`、`Lighter RH` 发起 1–10 笔远价买单 IOC 零成交探针（`far_ioc`，`reduceOnly: false`）：取实时新鲜一档买一价向下偏移 `100–500 bps`（默认 `300 bps`）按市场精度与 Hyperliquid 5 位有效数字取整，确保限价严格低于买一价且不成交。
+   - 测速开始前先以同机单调时钟探测公共 REST 基线延时（Entropy `POST /info perpDexs`，Lighter/RH `GET /orderBookDetails`），对 Entropy 同步读取 `userAbstraction` 记录当前账户模式（如 `unifiedAccount` 统一账户 vs `default`/`disabled` 手动分账模式），对 Lighter/RH 记录私有 WS 订单流订阅状态；单笔名义按 `max(minQuote * 1.15, Entropy=11.5 / Lighter=2)` 取整并受 `$30` 硬上限保护。
+   - 订单连接器（`src/varlighter/orders.ts`）新增可选 `monoNow` 测量并透出每笔下单的纯准备耗时 `prepMs`、HTTP 往返耗时 `httpMs` 与完整确认耗时 `totalMs`；测速结果区分正常远价零成交（`'ok'`）、前置拒单（`'rejected'`，不计入正常分布）、意外成交（`'filled'`）与结果未知（`'unknown'`），统计 P50/P90/Min/Max/Mean 及冷首单 vs 热连接中位数，最多保留 30 条历史运行记录供统一账户与标准模式对比。
+   - `src/varlighter/accounts.ts` 为 Entropy 快照补出原始 `accountMode` 字段并在账户视角透出。
+
+### 26.2 影响面
+
+- **后端**：`src/varlighter/{orders,accounts,views,lead-streams,live,engine,order-bench}.ts`、`src/dex/host.ts`、`src/read-token.ts`（仅增白名单路由，不导入任何 `src/varlighter/*`）、`tools/mcp/readonly.ts`。
+- **前端与预览**：`web/src/route-parse.ts`、`web/src/varlighter/{varlighter-form,VarLighterPage,VarLighterAccounts,VarLighterOrderBench,varlighter-order-bench-form,varlighter.css}`、`scripts/dev-varlighter.ts`。
+- **隔离边界**：执行面（`deploy/component-digests.mjs`）零新增导入；`varlighter.sqlite` 表结构不迁移，测速自编号状态与历史存在现有 `state` 表键 `'orderBenchRuntime'` 与 `'orderBenchHistory'`。
+
+### 26.3 失败路径、安全护栏与回滚
+
+- **并发与账户保护**：与实盘复用引擎同一 `VenueTrader` 实例（共享 Lighter `serial()` nonce 队列与私有 WS 流），杜绝 nonce 冲突；使用 `2^46` 起的独立 `clientId` 号段且不触发 `onOrderSent`，不污染实盘持仓与 `entropy_cost`；禁止与同场所同标的在途实盘持仓并发（409 `live_position_active`），同时实盘 `checkOpen` 通过 `externalBlock` 反向拦截正测速或存在未清空测速异常（`unexpectedFill` / `unknownOutcome`）的同场所标的开新仓，运行测速期间亦禁止更换/移除同场所凭据（409 `busy`）；全局同时只允许 1 个测速任务（409 `bench_running`）；停止请求必须绑定 `runId`（`L202`，不匹配返回 409 `run_mismatch`）；启动请求必须显式传 `confirmed: true`。
+- **异常处置（`L039`/`L212`/`L203`/`L206`）**：任一探针 `filledQty > 0` 或 `outcome.kind === 'unknown'` 时**立即中止**剩余探针、标记 `status: 'aborted'`、保留 `clientId` 明细供人工核对并通过 `liveAlerts()` 排在最前以保证在 20 条上限内优先送达飞书；连续 3 笔前置拒单提前结束且不混入成功延迟分布；所有等待与超时均通过 `anySignal`（`src/any-signal.mjs`）组合，停服时中止在途任务并收口落盘。
+- **回滚版本**：`v0.121.0`。回滚前先等待或手动停止正在进行的测速任务；因不改 SQLite 表结构，`'orderBenchRuntime'` 与 `'orderBenchHistory'` 旧版本自动忽略，直接回滚无需迁移步骤。
+
+### 26.4 本次不做（登记）
+
+- 不以 `reduceOnly: true` 探针测速（无持仓时会被交易所前置拒单，绕过统一账户与保证金校验路径），也不挂入簿限价单再撤单（避免真实挂单滞留风险）。
+- 意外成交时不在测速模块内自动市价反手平仓，立即停跑并飞书告警由人工核对交易所仓位后处置。
+- 只读 MCP 与只读令牌不开放启动/停止/清空测速等 POST 写操作。
+- 不单独新建 SQLite 文件，沿用 `varlighter.sqlite` 的状态键值存储最近 30 条记录。
+
+### 26.5 验证
+
+- **类型检查与相关单测（变基至 `a2010e7` 后全部实测通过）**：`pnpm check`（零报错）；`test/dex-order-bench.test.ts`、`dex-orders`、`dex-live`、`dex-lead`、`varlighter`（172 通过，含 `dex-order-bench.test.ts` 7 项）；`dex-keys`、`dex-accounts`、`dex-service`、`mcp-readonly`（44 通过）；`web/test/varlighter-form.test.mjs`、`api.test.mjs`、`app-dialog.test.mjs`（30 通过）；`read-token` 脱敏定向用例（1 通过）；`pnpm build:web`（2141 modules，2.31 s）及 `node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`）。Windows 本机不适用全套 POSIX 权限定向测试与 `install.sh` 验收，相关检查以主线 Ubuntu CI 为准。
+- **浏览器与三轮 R3 独立审查**：已在 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）完成一致前端代码的交互与布局复验，三轮只读 R3 复审闭环结论为 `P0 = 0, P1 = 0, P2 = 0, P3 = 1`；详细审查与核查矩阵见 [2026-11-29-dexspread-mcp-lead-and-order-bench.md](reviews/2026-11-29-dexspread-mcp-lead-and-order-bench.md)，实盘待测项见 [live-results.md](live-results.md)。

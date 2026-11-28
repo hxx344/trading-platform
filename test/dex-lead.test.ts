@@ -1003,3 +1003,119 @@ test('DEX 服务路由与引擎全生命周期：3 标的上限制约、L202 冲
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('领先测速只读 MCP 接口：compact=1 略去全量目录并跳过冷启动拉取；GET lead/analyze 支持参数校验与裁剪', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-lead-mcp-'));
+  let holder: ReturnType<typeof openVarLighter> | undefined;
+  try {
+    let wall = 1_700_300_000_000;
+    const sockets: MockSocket[] = [];
+    let catalogFetches = 0;
+
+    const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('fapi.binance.com') || url.includes('data-api.binance.vision') || url.includes('okx.com') || url.includes('bybit.com') || url.includes('coinbase.com')) {
+        catalogFetches++;
+        return Response.json({ symbols: [], code: '0', data: [], retCode: 0, result: { list: [] } });
+      }
+      if (url.includes('hyperliquid')) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { dex?: string } : {};
+        if (body.dex === 'xyz') {
+          catalogFetches++;
+          return Response.json([{ universe: [], collateralToken: 0 }, []]);
+        }
+        return Response.json([{ universe: [{ name: 'io:NVDA', szDecimals: 2 }], collateralToken: 0 }, [{ markPx: '180' }]]);
+      }
+      if (url.includes('orderBookDetails')) {
+        return Response.json({
+          code: 200,
+          order_book_details: [{ symbol: 'NVDA', market_id: 110, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_base_amount: '0.1', min_quote_amount: '10', taker_fee: '0', maker_fee: '0', mark_price: '180' }],
+        });
+      }
+      return Response.json({ listings: [] });
+    };
+
+    holder = openVarLighter(dir, {
+      fetchImpl: fetchImpl as typeof fetch,
+      connect: url => { const s = new MockSocket(url); sockets.push(s); return s; },
+      now: () => wall,
+      monoNow: () => wall - 1_700_300_000_000,
+    }, () => {});
+    const engine = holder.engine!;
+    await engine.refreshCatalog(AbortSignal.timeout(5_000), 'lighter');
+    const views = varLighterViews(holder);
+    const forward = localDexForward(views, () => {});
+
+    // 未调 lead 前先用 compact=1 请求：不应触发冷启动参考目录外部请求
+    const compactBefore = await forward.page({ method: 'GET', path: 'lead', query: [['compact', '1']] });
+    assert.equal(compactBefore.status, 200);
+    assert.equal(catalogFetches, 0, 'compact=1 不得触发参考源目录网络拉取');
+    const compactView = compactBefore.body as LeadView;
+    assert.deepEqual(compactView.candidates, []);
+    assert.deepEqual(compactView.dexCatalogs, { lighter: [], rh: [], entropy: [] });
+    for (const src of Object.values(compactView.catalog.contracts)) assert.deepEqual(src, []);
+
+    const badCompact = await forward.page({ method: 'GET', path: 'lead', query: [['compact', '2']] });
+    assert.equal(badCompact.status, 400);
+    const unknownParam = await forward.page({ method: 'GET', path: 'lead', query: [['foo', '1']] });
+    assert.equal(unknownParam.status, 400);
+
+    // 写入 1 个 watcher 与 3 笔按时间递增（analyze 返回 newest-first）的事件并校验 events/series 裁剪
+    await forward.page({
+      method: 'POST',
+      path: 'lead/watchers/add',
+      query: [],
+      body: { symbol: 'NVDA', leads: { binance_perp: 'NVDAUSDT' }, targets: { lighter: 'NVDA' }, thresholdBps: 3, cooldownMs: 500 },
+    });
+    for (const s of sockets) s.open();
+    const perpSock = sockets.find(s => s.url.includes('fstream.binance.com'))!;
+    const ltSock = sockets.find(s => !s.url.includes('binance.com'))!;
+    perpSock.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.00', B: '1', a: '180.02', A: '1' });
+    ltSock.push({ type: 'subscribed/order_book', channel: 'order_book:110', order_book: { code: 0, nonce: 1, bids: [{ price: '180.00', size: '5' }], asks: [{ price: '180.02', size: '5' }] } });
+    let prevBid = '180.00';
+    let prevAsk = '180.02';
+    for (let i = 1; i <= 3; i++) {
+      wall += 800;
+      const p = (180 + i * 0.5).toFixed(2);
+      const a = (180.02 + i * 0.5).toFixed(2);
+      perpSock.push({ e: 'bookTicker', s: 'NVDAUSDT', b: p, B: '1', a, A: '1' });
+      wall += 50;
+      ltSock.push({
+        type: 'update/order_book',
+        channel: 'order_book:110',
+        order_book: {
+          begin_nonce: i,
+          nonce: i + 1,
+          bids: [{ price: prevBid, size: '0' }, { price: p, size: '5' }],
+          asks: [{ price: prevAsk, size: '0' }, { price: a, size: '5' }],
+        },
+      });
+      prevBid = p;
+      prevAsk = a;
+    }
+
+    const analyzeGet = await forward.page({
+      method: 'GET',
+      path: 'lead/analyze',
+      query: [['symbol', 'NVDA'], ['hours', '6'], ['events', '2'], ['series', '2']],
+    });
+    assert.equal(analyzeGet.status, 200);
+    const analyzeBody = analyzeGet.body as LeadAnalyzeView;
+    assert.equal(analyzeBody.eventCount, 3);
+    assert.equal(analyzeBody.events.length, 2, '应截取最新的前 2 条（events 为 newest-first）');
+    assert.ok(analyzeBody.events[0]!.at >= analyzeBody.events[1]!.at, '保留最新事件而非最旧事件');
+    assert.ok(analyzeBody.series.length <= 2);
+
+    for (const q of [
+      [['symbol', 'NVDA'], ['hours', '6'], ['from', '0'], ['to', '1000']],
+      [['symbol', 'NVDA'], ['events', '201']],
+      [['symbol', 'NVDA'], ['series', '-1']],
+      [['symbol', 'NVDA'], ['bad', '1']],
+    ] as [string, string][][]) {
+      assert.equal((await forward.page({ method: 'GET', path: 'lead/analyze', query: q })).status, 400, JSON.stringify(q));
+    }
+  } finally {
+    holder?.engine?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1110,27 +1110,30 @@ export function createLeadTester(options: LeadTesterOptions) {
     return catalogInflight;
   }
 
-  function catalogView(): LeadCatalogStatusView {
+  function catalogView(compact = false): LeadCatalogStatusView {
     return {
       loading: catalogInflight !== null,
       at: catalogAt,
       sources: { ...catalogStatuses },
-      contracts: { ...catalogContracts },
+      contracts: compact ? emptyCatalogRecords() : { ...catalogContracts },
     };
   }
 
-  function view(): LeadView {
+  function view(options?: { compact?: boolean }): LeadView {
     if (closed) throw new LeadError(503, 'unavailable', '测速服务已停止');
+    const compact = options?.compact === true;
     ensureLeadStore();
-    void loadCatalog(false);
+    if (!compact) void loadCatalog(false);
     syncWaitingWatchers();
     const allDex = dexMarkets();
-    const candidates = buildLeadCandidates(catalogContracts, allDex);
-    const dexCatalogs = {
-      lighter: (allDex.lighter ?? []).map((m): LeadCatalogEntry => ({ symbol: m.symbol, mark: m.mark })),
-      rh: (allDex.rh ?? []).map((m): LeadCatalogEntry => ({ symbol: m.symbol, mark: m.mark })),
-      entropy: (allDex.entropy ?? []).map((m): LeadCatalogEntry => ({ symbol: m.symbol, mark: m.mark })),
-    };
+    const candidates = compact ? [] : buildLeadCandidates(catalogContracts, allDex);
+    const dexCatalogs = compact
+      ? { lighter: [], rh: [], entropy: [] }
+      : {
+          lighter: (allDex.lighter ?? []).map((m): LeadCatalogEntry => ({ symbol: m.symbol, mark: m.mark })),
+          rh: (allDex.rh ?? []).map((m): LeadCatalogEntry => ({ symbol: m.symbol, mark: m.mark })),
+          entropy: (allDex.entropy ?? []).map((m): LeadCatalogEntry => ({ symbol: m.symbol, mark: m.mark })),
+        };
 
     const wall = now();
     const mono = monoNow();
@@ -1185,7 +1188,7 @@ export function createLeadTester(options: LeadTesterOptions) {
       now: wall,
       maxWatchers: LEAD_MAX_WATCHERS,
       retentionDays: LEAD_RETENTION_DAYS,
-      catalog: catalogView(),
+      catalog: catalogView(compact),
       dexCatalogs,
       candidates,
       storage: storageView(),

@@ -195,3 +195,11 @@
 - `scheduled`、`traded`、`gone`、`blocked` 的比例：`gone` 占绝大多数说明价差撑不过 300 毫秒静默期，再评估信号质量而不是放宽静默；`traded` 有一定占比时看这些笔的第二腿成交率与单腿次数。
 - 复判后开仓的第一腿（Entropy）成交率、第二腿滑点，与此前先发 Lighter 腿时 `canceled-too-much-slippage` 的比例对比。
 - 高活跃配对上复判的频率与 DEX 价差服务的事件循环延迟（每个配对同一时刻最多一个定时器）。
+
+## 待实测：只读 MCP 领先接口与下单测速（dexspread.md 第 26 节，v0.122.0）
+
+只在替身交易所、离线样本库、本地预览与单元测试上验证过，尚未连过真实主网交易所下单测速或线上令牌联调。上线后核对，结果回填本节与 [dexspread.md](dexspread.md)：
+
+- **Entropy 统一账户 vs 标准模式下单延时对照**：先在 `unifiedAccount` 模式下对 `NVDA` 跑一轮 5–10 笔 `far_ioc` 测速，再于 Hyperliquid 切换为 Standard（`default`/`disabled`）模式并将资金划入 `io` 盘后按同参数跑一轮对照，记录 `infoRttMs`、`httpMs`、`totalMs` 与冷热首单差值，核实此前实盘 647–851 ms 延时中有多少来自统一账户模式。
+- **Lighter 主网 / RH 远价 IOC 实测**：核实买一向下偏离 300 bps 的 IOC 买单在两个场所上是否稳定经私有 WS 确认 `canceled-*` 零成交、`confirmSource` 与 `httpMs`/`totalMs` 表现，以及与实盘订单的耗时一致性。
+- **线上只读 MCP**：在真实只读令牌下核实 `varlighter(view="lead")`、`varlighter(view="lead_analyze", symbol="NVDA")` 与 `varlighter(view="order_bench")` 返回体体积在 100 KiB / 512 KiB 上限内，且不含任何账户地址、编号或私钥片段。

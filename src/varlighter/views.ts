@@ -212,6 +212,7 @@ export interface VenueAccountView {
   collateralAsset: string;
   configured: boolean;
   hasTradingKey: boolean;
+  accountMode?: string | null;
   at: number | null;
   stale: boolean;
   error: string | null;
@@ -570,4 +571,108 @@ export interface LeadView {
   candidates: LeadCandidateView[];
   storage: LeadStorageView;
   watchers: LeadWatcherView[];
+}
+
+// ---- 下单测速（#/varlighter/order-bench） ----
+export type OrderBenchClassification = 'ok' | 'rejected' | 'filled' | 'unknown';
+export type OrderBenchRunStatus = 'running' | 'completed' | 'stopped' | 'aborted';
+
+export interface OrderBenchProbeView {
+  seq: number;
+  sentAt: number;
+  clientId: number;
+  cloid: string | null;
+  bid: number;
+  ask: number;
+  limit: number;
+  qty: number;
+  notionalUsd: number;
+  prepMs: number | null;
+  httpMs: number | null;
+  totalMs: number;
+  confirmSource: 'ws' | 'rest' | 'sync' | null;
+  classification: OrderBenchClassification;
+  status: string;
+}
+
+export interface OrderBenchLatencyStatsView {
+  n: number;
+  min: number;
+  p50: number;
+  p90: number;
+  max: number;
+  mean: number;
+}
+
+export interface OrderBenchSummaryView {
+  attempted: number;
+  okCount: number;
+  rejectedCount: number;
+  filledCount: number;
+  unknownCount: number;
+  prepMs: OrderBenchLatencyStatsView | null;
+  httpMs: OrderBenchLatencyStatsView | null;
+  totalMs: OrderBenchLatencyStatsView | null;
+  coldTotalMs: number | null;
+  warmMedianTotalMs: number | null;
+  warmMedianHttpMs: number | null;
+  confirmSources: { sync: number; ws: number; rest: number };
+}
+
+export interface OrderBenchRunView {
+  id: string;
+  venue: KeyVenue;
+  venueName: string;
+  symbol: string;
+  method: 'far_ioc';
+  count: number;
+  intervalMs: number;
+  offsetBps: number;
+  note: string;
+  status: OrderBenchRunStatus;
+  startedAt: number;
+  finishedAt: number | null;
+  infoRttMs: number | null;
+  accountMode: string | null;
+  accountModeLabel: string | null;
+  privateWsSubscribed: boolean | null;
+  unexpectedFill: boolean;
+  unknownOutcome: boolean;
+  error: string | null;
+  summary: OrderBenchSummaryView;
+  probes: OrderBenchProbeView[];
+}
+
+export interface OrderBenchMarketOption {
+  symbol: string;
+  id: number;
+  sizeDecimals: number;
+  priceDecimals: number;
+  minBase: number;
+  minQuote: number;
+  bid: number | null;
+  ask: number | null;
+  quoteAgeMs: number | null;
+}
+
+export interface OrderBenchVenueView {
+  venue: KeyVenue;
+  name: string;
+  hasKey: boolean;
+  venueProblem: string | null;
+  accountMode: string | null;
+  accountModeLabel: string | null;
+  privateWsSubscribed: boolean | null;
+  markets: OrderBenchMarketOption[];
+}
+
+export interface OrderBenchView {
+  now: number;
+  maxCount: number;
+  maxNotionalUsd: number;
+  historyLimit: number;
+  keysProblem: string | null;
+  venues: OrderBenchVenueView[];
+  active: OrderBenchRunView | null;
+  history: OrderBenchRunView[];
 }

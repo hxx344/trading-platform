@@ -4,9 +4,11 @@ import { join } from 'node:path';
 import { createVarLighterEngine, VarLighterError, type VarLighterEngine } from '../varlighter/engine.ts';
 import type { Connect, FetchLike } from '../varlighter/feeds.ts';
 import { LeadError } from '../varlighter/lead.ts';
+import { OrderBenchError } from '../varlighter/order-bench.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../varlighter/store.ts';
 import { ParamsError } from '../varlighter/strategy.ts';
 import { createVarQuoter, tokenFileSource, type TokenSource } from '../varlighter/varquote.ts';
+import type { LeadAnalyzeView, LeadSeriesPoint } from '../varlighter/views.ts';
 import type { DexAccountsSource } from './keys.ts';
 import { createLiveKeysStore } from '../varlighter/livekeys.ts';
 import type { DexPageAnswer, DexPageRequest } from './protocol.ts';
@@ -38,13 +40,17 @@ export interface VarLighterViews {
   liveResume(): unknown;
   entropyCost(from: string | null, to: string | null, limit: string | null): unknown;
   entropyCostSync(): unknown;
-  lead(): unknown;
+  lead(options?: { compact?: boolean }): unknown;
   leadAddWatcher(body: unknown): unknown;
   leadToggleWatcher(body: unknown): unknown;
   leadRemoveWatcher(body: unknown): unknown;
   leadAnalyze(body: unknown): unknown;
   leadClear(body: unknown): unknown;
   leadRefreshCatalog(): unknown;
+  orderBench(): unknown;
+  orderBenchStart(body: unknown): unknown;
+  orderBenchStop(body: unknown): unknown;
+  orderBenchClear(): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
 }
 
@@ -86,15 +92,21 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveResume: () => engine().views.liveResume(),
     entropyCost: (from, to, limit) => engine().views.entropyCost(from, to, limit),
     entropyCostSync: () => engine().views.entropyCostSync(),
-    lead: () => engine().views.lead(),
+    lead: options => engine().views.lead(options),
     leadAddWatcher: body => engine().views.leadAddWatcher(body),
     leadToggleWatcher: body => engine().views.leadToggleWatcher(body),
     leadRemoveWatcher: body => engine().views.leadRemoveWatcher(body),
     leadAnalyze: body => engine().views.leadAnalyze(body),
     leadClear: body => engine().views.leadClear(body),
     leadRefreshCatalog: () => engine().views.leadRefreshCatalog(),
+    orderBench: () => engine().views.orderBench(),
+    orderBenchStart: body => engine().views.orderBenchStart(body),
+    orderBenchStop: body => engine().views.orderBenchStop(body),
+    orderBenchClear: () => engine().views.orderBenchClear(),
     failure(error) {
-      if (error instanceof VarLighterError || error instanceof LeadError) return { status: error.status, body: { code: error.code, message: error.message }, internal: false };
+      if (error instanceof VarLighterError || error instanceof LeadError || error instanceof OrderBenchError) {
+        return { status: error.status, body: { code: error.code, message: error.message }, internal: false };
+      }
       if (error instanceof ParamsError) return { status: 400, body: { code: 'invalid_params', message: error.message }, internal: false };
       return { status: 500, body: { code: 'internal', message: 'Var/Lighter 模块内部错误' }, internal: true };
     },
@@ -112,6 +124,61 @@ export async function varLighterLoop(holder: VarLighterHolder, context: { stoppe
  * 页面接口的路由表（原来在执行面 http.ts）：`path` 是 `/api/varlighter/` 之后的部分。出错按 `failure` 换成固定文案，
  * 原文只进本服务日志。
  */
+function parseLeadCompact(query: URLSearchParams): boolean {
+  for (const key of query.keys()) {
+    if (key !== 'compact') throw new LeadError(400, 'invalid_param', `未知查询参数 ${key.slice(0, 40)}`);
+  }
+  const raw = query.get('compact');
+  if (raw === null || raw === '0') return false;
+  if (raw === '1') return true;
+  throw new LeadError(400, 'invalid_param', 'compact 仅支持 0 或 1');
+}
+
+function parseLeadAnalyzeQuery(query: URLSearchParams): { body: Record<string, unknown>; events: number; series: number } {
+  const allowed = new Set(['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series']);
+  for (const key of query.keys()) {
+    if (!allowed.has(key)) throw new LeadError(400, 'invalid_param', `分析查询包含未知参数 ${key.slice(0, 40)}`);
+  }
+  const intParam = (name: string, min: number, max: number, fallback: number): number => {
+    const raw = query.get(name);
+    if (raw === null || raw === '') return fallback;
+    if (!/^\d{1,12}$/.test(raw)) throw new LeadError(400, 'invalid_param', `${name} 须为 ${min} 到 ${max} 的整数`);
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new LeadError(400, 'invalid_param', `${name} 须为 ${min} 到 ${max} 的整数`);
+    return parsed;
+  };
+  const numParam = (name: string): number | undefined => {
+    const raw = query.get(name);
+    if (raw === null || raw === '') return undefined;
+    if (!/^-?\d+(?:\.\d+)?$/.test(raw)) throw new LeadError(400, 'invalid_param', `${name} 须为有效数字`);
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) throw new LeadError(400, 'invalid_param', `${name} 须为有效数字`);
+    return parsed;
+  };
+  const body: Record<string, unknown> = { symbol: query.get('symbol') ?? '' };
+  const leadSource = query.get('leadSource');
+  if (leadSource !== null && leadSource !== '') body.leadSource = leadSource;
+  const from = numParam('from'), to = numParam('to'), hours = numParam('hours');
+  if (hours !== undefined && (from !== undefined || to !== undefined)) {
+    throw new LeadError(400, 'invalid_param', 'hours 不能与 from/to 同时指定');
+  }
+  if (from !== undefined) body.from = from;
+  if (to !== undefined) body.to = to;
+  if (hours !== undefined) body.hours = hours;
+  return { body, events: intParam('events', 0, 200, 50), series: intParam('series', 0, 500, 0) };
+}
+
+function downsampleLeadSeries(series: readonly LeadSeriesPoint[], limit: number): LeadSeriesPoint[] {
+  if (limit <= 0) return [];
+  if (series.length <= limit) return [...series];
+  if (limit === 1) return [series[series.length - 1]!];
+  const out: LeadSeriesPoint[] = [series[0]!];
+  const step = (series.length - 1) / (limit - 1);
+  for (let i = 1; i < limit - 1; i++) out.push(series[Math.round(i * step)]!);
+  out.push(series[series.length - 1]!);
+  return out;
+}
+
 export async function routePage(views: VarLighterViews, request: DexPageRequest, log: (line: string) => void): Promise<DexPageAnswer> {
   const { method, path } = request, query = new URLSearchParams(request.query), body = request.body ?? null;
   try {
@@ -133,13 +200,29 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
     if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit')) };
     if (method === 'POST' && path === 'entropy-cost/sync') return { status: 200, body: await views.entropyCostSync() };
-    if (method === 'GET' && path === 'lead') return { status: 200, body: views.lead() };
+    if (method === 'GET' && path === 'lead') return { status: 200, body: views.lead({ compact: parseLeadCompact(query) }) };
+    if (method === 'GET' && path === 'lead/analyze') {
+      const { body: reqBody, events, series } = parseLeadAnalyzeQuery(query);
+      const result = await views.leadAnalyze(reqBody) as LeadAnalyzeView;
+      return {
+        status: 200,
+        body: {
+          ...result,
+          events: events === 0 ? [] : result.events.slice(0, events),
+          series: downsampleLeadSeries(result.series, series),
+        },
+      };
+    }
     if (method === 'POST' && path === 'lead/watchers/add') return { status: 200, body: views.leadAddWatcher(body) };
     if (method === 'POST' && path === 'lead/watchers/toggle') return { status: 200, body: views.leadToggleWatcher(body) };
     if (method === 'POST' && path === 'lead/watchers/remove') return { status: 200, body: views.leadRemoveWatcher(body) };
     if (method === 'POST' && path === 'lead/analyze') return { status: 200, body: await views.leadAnalyze(body) };
     if (method === 'POST' && path === 'lead/clear') return { status: 200, body: views.leadClear(body) };
     if (method === 'POST' && path === 'lead/catalog') return { status: 200, body: await views.leadRefreshCatalog() };
+    if (method === 'GET' && path === 'order-bench') return { status: 200, body: views.orderBench() };
+    if (method === 'POST' && path === 'order-bench/start') return { status: 200, body: views.orderBenchStart(body) };
+    if (method === 'POST' && path === 'order-bench/stop') return { status: 200, body: views.orderBenchStop(body) };
+    if (method === 'POST' && path === 'order-bench/clear') return { status: 200, body: views.orderBenchClear() };
   } catch (error) {
     const failure = views.failure(error);
     if (failure.internal) log(`DEX 价差接口 ${path} 出错：${error instanceof Error ? error.message.slice(0, 200) : '未知错误'}`);

@@ -196,6 +196,8 @@ export interface LiveDeps {
   onOrderSent?: (info: { venue: KeyVenue; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
   onEntropyFill?: () => void;
+  /** 外部开仓阻塞检查（如对应场所标的正在下单测速或存在未核对测速异常，L039/L205）。 */
+  externalBlock?: (venue: KeyVenue, symbol: string) => { reason: string; attention: boolean } | null;
 }
 export class LiveError extends Error { readonly code: string; readonly status: number; constructor(code: string, message: string, status = 400) { super(message); this.code = code; this.status = status; } }
 
@@ -976,6 +978,11 @@ export function createLiveTrader(deps: LiveDeps) {
     if (open.some(position => position.symbol === pair.key)) return wait('这个配对已有实盘持仓');
     const legs = new Set([`${pair.a.venue}:${positionSymbol(pair.a)}`, `${pair.b.venue}:${positionSymbol(pair.b)}`]);
     if (open.some(position => legs.has(`${position.a.venue}:${position.a.symbol}`) || legs.has(`${position.b.venue}:${position.b.symbol}`))) return wait('有一条腿已被别的实盘持仓占用');
+    for (const leg of [pair.a, pair.b]) {
+      if (!isKeyVenue(leg.venue)) continue;
+      const blocked = deps.externalBlock?.(leg.venue, leg.symbol);
+      if (blocked) return blocked.attention ? act(blocked.reason) : wait(blocked.reason);
+    }
     if (open.length >= settings.limits.maxOpen) return wait(`实盘持仓已到上限 ${settings.limits.maxOpen} 笔`);
     const today = dayStart(now());
     if (memo && memo.todayNet?.day !== today) memo.todayNet = { day: today, value: store.liveNetSince(today) };

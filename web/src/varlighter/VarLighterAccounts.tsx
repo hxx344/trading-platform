@@ -8,6 +8,7 @@ import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { AccountsRefreshResult, AccountsView, VenueAccountView } from '../../../src/varlighter/views.ts';
 import { Badge, EquityLineChart, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
+import { entropyAccountModeBadge } from './varlighter-order-bench-form.ts';
 import {
   ACCOUNT_VENUE_FILTERS, VARLIGHTER_BASE, accountActivityFoot, accountHealthBadge, accountPnlTone, age, directionLabel, duration, filterAccountFunding, filterAccountPositions,
   filterAccountTrades, formatCurrencyAmount, formatRatePct, marginModeLabel, pairLabel, percent, plain, price, reasonLabel, selectedEquitySeries, selectedVenuePnlCurve,
@@ -307,6 +308,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
 
 function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
   const health = accountHealthBadge(venue);
+  const entropyMode = venue.venue === 'entropy' ? entropyAccountModeBadge(venue.accountMode ?? null) : null;
   const currency = venue.collateralAsset;
   const errors = [venue.error, venue.authRequired ? null : venue.tradesError, venue.authRequired ? null : venue.fundingError].filter((item, index, list): item is string => Boolean(item) && list.indexOf(item) === index);
   return <section className="panel vl-acc-card" aria-label={`${venue.name} 账户`}>
@@ -314,6 +316,7 @@ function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
       <h2>{venue.name} <Badge>{currency}</Badge></h2>
       <span>
         {venue.configured ? <Badge tone={venue.hasTradingKey ? 'info' : ''}>{venue.hasTradingKey ? '已录 API 密钥' : '只读账户'}</Badge> : null}
+        {entropyMode ? <Badge tone={entropyMode.tone}>{entropyMode.label}</Badge> : null}
         <Badge tone={health.tone}>{health.label}</Badge>
       </span>
     </div>

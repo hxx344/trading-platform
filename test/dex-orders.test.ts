@@ -666,3 +666,137 @@ test('Lighter 私有订单 WS 流：主路径零 REST 秒确认、早到竞态�
     stream.close();
   }
 });
+
+test('Entropy 下单耗时测量（monoNow）：正常零成交、前置拒绝、结果未知与发送前失败', async () => {
+  let mono = 1000;
+  let nextExchange: () => Response | Promise<Response> = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Order could not immediately match' }] } } });
+  const trader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY },
+    monoNow: () => mono,
+    now: () => T0,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init.body ?? '{}')) as { type?: string };
+      if (body.type === 'perpDexs') {
+        mono += 20;
+        return json([null, { name: ENTROPY_ENDPOINTS.dex }]);
+      }
+      mono += 250;
+      return nextExchange();
+    },
+  });
+
+  // 首单含 perpDexs（20ms）+ 签名与请求（250ms HTTP）
+  const first = await trader.place(order(IO, 3001), signalFor);
+  assert.deepEqual(first, {
+    kind: 'done',
+    filledQty: 0,
+    avgPrice: null,
+    note: '未成交：Order could not immediately match',
+    ackAt: T0,
+    confirmAt: T0,
+    confirmSource: 'sync',
+    prepMs: 20,
+    httpMs: 250,
+    totalMs: 270,
+  });
+
+  // 预热后 perpDexs 已缓存：prepMs = 0, httpMs = 250
+  nextExchange = () => json({ status: 'err', response: 'bad nonce' });
+  const second = await trader.place(order(IO, 3002), signalFor);
+  assert.equal(second.kind, 'done');
+  assert.equal((second as { prepMs: number }).prepMs, 0);
+  assert.equal((second as { httpMs: number }).httpMs, 250);
+  assert.equal((second as { totalMs: number }).totalMs, 250);
+
+  // HTTP 500 未知结果也记录 prepMs / totalMs
+  nextExchange = () => text('err', 500);
+  const unk = await trader.place(order(IO, 3003), signalFor);
+  assert.equal(unk.kind, 'unknown');
+  assert.equal((unk as { prepMs: number }).prepMs, 0);
+  assert.equal((unk as { totalMs: number }).totalMs, 250);
+
+  // 准备阶段即失败（如 qty=0）记录 prepMs === totalMs
+  const bad = await trader.place(order(IO, 3004, { qty: 0 }), signalFor);
+  assert.equal(bad.kind, 'done');
+  assert.equal((bad as { prepMs: number }).prepMs, 0);
+  assert.equal((bad as { totalMs: number }).totalMs, 0);
+});
+
+test('Lighter 下单耗时测量（monoNow）：WS 确认、REST 确认与同步拒单', async () => {
+  let mono = 2000;
+  let clock = T0;
+  let sendOk = true;
+  const sock = new class implements SocketLike {
+    readyState = 1;
+    onopen: ((e: unknown) => void) | null = null;
+    onmessage: ((e: { data: unknown }) => void) | null = null;
+    onclose: ((e: unknown) => void) | null = null;
+    onerror: ((e: unknown) => void) | null = null;
+    send() {}
+    push(msg: unknown) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+    close() { this.readyState = 3; }
+  }();
+  const signer = async (): Promise<LighterSigner> => ({
+    signCreateOrder: input => {
+      mono += 5;
+      return { txType: 14, txInfo: JSON.stringify({ client: input.clientOrderIndex, nonce: input.nonce }), txHash: '0x1' };
+    },
+    createAuthToken: d => `t-${d}`,
+  });
+  const stream = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: () => sock,
+    signer,
+    now: () => clock,
+  });
+  try {
+    stream.start();
+    sock.onopen?.({});
+    await new Promise(resolve => setImmediate(resolve));
+    sock.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+
+    const trader = createLighterTrader({
+      venue: 'lighter',
+      key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+      now: () => clock,
+      monoNow: () => mono,
+      signer,
+      privateStream: stream,
+      wsWaitMs: 40,
+      pause: async ms => { mono += ms; },
+      fetchImpl: async url => {
+        if (url.includes('/nextNonce')) { mono += 15; return json({ code: 200, nonce: 100 }); }
+        if (url.includes('/sendTx')) {
+          mono += 40;
+          return sendOk ? json({ code: 200 }) : json({ code: 21502, message: 'margin not enough' }, 400);
+        }
+        mono += 25;
+        return json({ code: 200, orders: [{ order_index: 9, client_order_index: 4002, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] });
+      },
+    });
+
+    // WS 确认：prep = 15 + 5 = 20, http = 40, WS wait = +120 => total = 180
+    const p1 = trader.place(order(M7, 4001), signalFor);
+    await new Promise(resolve => setImmediate(resolve));
+    mono += 120;
+    sock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 8, client_order_index: 4001, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+    const r1 = await p1;
+    assert.deepEqual([r1.kind, (r1 as { prepMs: number }).prepMs, (r1 as { httpMs: number }).httpMs, (r1 as { totalMs: number }).totalMs], ['done', 20, 40, 180]);
+
+    // WS 超时回退 REST 查单（nonce 已缓存，prep = 5）
+    const r2 = await trader.place(order(M7, 4002), signalFor);
+    assert.equal((r2 as { confirmSource: string }).confirmSource, 'rest');
+    assert.equal((r2 as { prepMs: number }).prepMs, 5);
+    assert.equal((r2 as { httpMs: number }).httpMs, 40);
+    assert.ok((r2 as { totalMs: number }).totalMs > 45);
+
+    // 同步拒单：nonce 缓存失效后重建（prep = 5），http = 40，total = 45
+    sendOk = false;
+    const r3 = await trader.place(order(M7, 4003), signalFor);
+    assert.equal((r3 as { confirmSource: string }).confirmSource, 'sync');
+    assert.deepEqual([(r3 as { prepMs: number }).prepMs, (r3 as { httpMs: number }).httpMs, (r3 as { totalMs: number }).totalMs], [5, 40, 45]);
+  } finally {
+    stream.close();
+  }
+});

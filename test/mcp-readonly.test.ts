@@ -63,11 +63,28 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
   const p = await platform();
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
-    for (const [name, args] of [['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', hours: 48 }], ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', points: 100 }], ['varlighter', { view: 'symbol', symbol: 'lighter:SOL|rh:ETH@0.05' }], ['host_status', {}], ['market_quotes', {}], ['market_quotes', { market: 'goldoil' }], ['news', { view: 'moves' }]] as const) {
+    for (const [name, args] of [
+      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'entropy_cost' }],
+      ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', hours: 48 }], ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', points: 100 }],
+      ['varlighter', { view: 'symbol', symbol: 'lighter:SOL|rh:ETH@0.05' }],
+      ['varlighter', { view: 'lead' }], ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 6, events: 20, series: 0 }], ['varlighter', { view: 'order_bench' }],
+      ['host_status', {}], ['market_quotes', {}], ['market_quotes', { market: 'goldoil' }], ['news', { view: 'moves' }],
+    ] as const) {
       const answer = await call(get, name, args);
       assert.equal(answer.result?.isError, undefined, `${name}：${answer.result?.content[0]?.text}`);
       assert.doesNotMatch(answer.result!.content[0]!.text, /0x[0-9a-fA-F]{40}|\*\*\*1234/, name);
     }
+    // 校验新视图精确请求的查询路径
+    const paths: string[] = [];
+    const recGet: Get = async path => { paths.push(path); return { ok: true }; };
+    await call(recGet, 'varlighter', { view: 'lead' });
+    await call(recGet, 'varlighter', { view: 'lead_analyze', symbol: 'nvda', leadSource: 'binance_equity', from: 1000, to: 2000, events: 15, series: 10 });
+    await call(recGet, 'varlighter', { view: 'order_bench' });
+    assert.deepEqual(paths, [
+      '/api/varlighter/lead?compact=1',
+      '/api/varlighter/lead/analyze?symbol=NVDA&leadSource=binance_equity&from=1000&to=2000&events=15&series=10',
+      '/api/varlighter/order-bench',
+    ]);
   } finally { await p.close(); }
 });
 
@@ -80,6 +97,13 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'ondo', view: 'performance' }, /performance/],
       ['platform_status', { path: '/api/asset/state' }, /不支持的参数：path/],
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
+      ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', events: 5 }, /只适用于 view=lead_analyze/],
+      ['varlighter', { view: 'lead', symbol: 'NVDA' }, /只适用于 view=symbol 或 view=lead_analyze/],
+      ['varlighter', { view: 'lead_analyze' }, /需要基础标的代码/],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', points: 10 }, /只适用于 view=symbol/],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 6, from: 100, to: 200 }, /hours 不能与 from\/to/],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', from: 100 }, /成对/],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', from: 200, to: 100 }, /to 大于 from/],
       ['varlighter_backtest', { symbol: 'rh:AAPL', grid: { entryBps: Array.from({ length: 21 }, (_, i) => i), exitBps: Array.from({ length: 10 }, (_, i) => i) } }, /超过上限 200/],
       ['varlighter_backtest', { symbol: 'rh:AAPL', grid: { paused: [true] } }, /不能扫 paused/], ['varlighter_backtest', { symbol: 'rh:AAPL', grid: { foo: [1] } }, /不是标的参数或全局参数/],
       ['market_quotes', { market: 'perpetual' }, /market 须为/], ['news', { view: 'all' }, /view 须为/],

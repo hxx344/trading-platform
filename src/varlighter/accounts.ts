@@ -27,6 +27,7 @@ export interface AccountSnapshot {
   marginUsed?: number | null;
   unrealizedPnl?: number | null;
   assets?: AccountAsset[];
+  accountMode?: string | null;
 }
 export interface AccountTrade {
   id: string;
@@ -248,6 +249,21 @@ export function parseEntropyUnifiedBalance(value: unknown): { collateral: number
   return { collateral: total, available: Math.max(0, total - hold), assets };
 }
 
+export function cleanEntropyMode(mode: unknown): string | null {
+  if (typeof mode !== 'string') return null;
+  const trimmed = mode.trim();
+  return /^[a-zA-Z0-9_-]{1,32}$/.test(trimmed) ? trimmed : null;
+}
+
+export function entropyAccountModeLabel(mode: string | null): string | null {
+  if (!mode) return null;
+  if (mode === 'unifiedAccount') return '统一账户（unifiedAccount）';
+  if (ENTROPY_SEPARATE_MODES.has(mode)) return `手动分账（${mode}）`;
+  if (mode === 'portfolioMargin') return '组合保证金（portfolioMargin）';
+  if (mode === 'dexAbstraction') return '旧版 DEX 抽象（dexAbstraction）';
+  return mode;
+}
+
 function parseEntropyMode(mode: unknown): 'separate' | 'unified' {
   if (typeof mode !== 'string') throw new Error('Entropy 账户模式应答格式无效');
   if (ENTROPY_SEPARATE_MODES.has(mode)) return 'separate';
@@ -432,12 +448,14 @@ export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, ve
       readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'userAbstraction', user: account.address }),
     ]);
     const accountMode = parseEntropyMode(mode);
+    const rawMode = cleanEntropyMode(mode);
     const base = parseEntropyAccount(state);
-    if (accountMode === 'separate') return base;
+    if (accountMode === 'separate') return { ...base, accountMode: rawMode };
     const spot = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'spotClearinghouseState', user: account.address });
     const unified = parseEntropyUnifiedBalance(spot);
     return {
       ...base,
+      accountMode: rawMode,
       collateral: unified.collateral,
       equity: unified.collateral,
       available: unified.available,

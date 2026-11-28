@@ -14,6 +14,7 @@ import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, 
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
 import { createLeadTester } from './lead-streams.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
+import { createOrderBencher } from './order-bench.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
 import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
@@ -412,11 +413,13 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   }
   function syncPrivateStreams(): void {
     const keys = liveKeys?.read().keys;
-    const keep = !traders && running && !liveStop.signal.aborted && !!keys && !signerProblem() && ((liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0);
+    const benchVenue = orderBencher?.activeVenue() ?? null;
+    const keepBase = !traders && running && !liveStop.signal.aborted && !!keys && !signerProblem();
+    const liveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
     for (const venue of ['lighter', 'rh'] as const) {
       const key = keys?.[venue];
       const hit = privateStreams.get(venue);
-      if (!keep || !key) {
+      if (!keepBase || !key || (!liveNeeds && benchVenue !== venue)) {
         if (hit) { hit.stream.close(); privateStreams.delete(venue); traderCache.delete(venue); }
         continue;
       }
@@ -460,11 +463,12 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     const id = JSON.stringify(keys[venue]), hit = traderCache.get(venue);
     if (hit && hit.id === id) return hit.trader;
     let trader: VenueTrader;
-    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now });
-    else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!) });
+    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now, monoNow });
+    else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!) });
     traderCache.set(venue, { id, trader });
     return trader;
   }
+  let orderBencher: ReturnType<typeof createOrderBencher> | null = null;
   const liveTrader: LiveTrader | null = liveKeys ? createLiveTrader({
     store, keys: liveKeys, now, log, trader: traderFor,
     venueProblem: venue => venue === 'entropy' ? null : signerProblem(),
@@ -510,8 +514,41 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       });
     },
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
+    externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue, symbol) ?? null,
   }) : null;
   for (const position of liveTrader?.active() ?? []) { const sample = store.latest(position.symbol); if (sample) latest.set(position.symbol, sample); }
+  orderBencher = createOrderBencher({
+    store,
+    keys: liveKeys ?? null,
+    now,
+    monoNow,
+    log,
+    fetchImpl,
+    trader: traderFor,
+    venueProblem: venue => venue === 'entropy' ? null : signerProblem(),
+    markets: venue => live.get(venue)?.markets ?? [],
+    market: (venue, symbol) => live.get(venue)?.bySymbol.get(symbol),
+    quote: (venue, symbol) => {
+      const runtime = live.get(venue);
+      const market = runtime?.bySymbol.get(symbol);
+      const top = market ? runtime?.stream?.topAt(market.id, now()) ?? null : null;
+      return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at } : null;
+    },
+    hasActivePosition: (venue, symbol) => (liveTrader?.active() ?? []).some(position => {
+      const matchLeg = (leg: { venue: KeyVenue; symbol: string; code?: string }) =>
+        leg.venue === venue && (leg.code === symbol || leg.symbol === symbol || (venue === 'entropy' && leg.symbol === `io:${symbol}`));
+      return matchLeg(position.a) || matchLeg(position.b);
+    }),
+    privateWsSubscribed: venue => privateStreams.get(venue)?.stream.isSubscribed() ?? false,
+    cachedAccountMode: () => {
+      const read = accountReads.get('entropy');
+      const time = now();
+      return read && read.at !== null && time - read.at <= ACCOUNT_STALE_MS ? (read.snapshot?.accountMode ?? null) : null;
+    },
+    syncPrivateStreams,
+    stopped: () => liveStop.signal.aborted,
+    stopSignal: liveStop.signal,
+  });
   const liveOf = (): LiveTrader => liveTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
   const liveFailure = (error: unknown): never => {
     if (error instanceof LiveError) return reject(error.code, error.message, error.status);
@@ -547,6 +584,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     liveOf();
     const venue = venueOf(body), { venue: _venue, ...fields } = body as Record<string, unknown>;
     void _venue;
+    if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再更换凭据`, 409);
     // 这个场所还有实盘持仓时只能给同一个账户换密钥：换成别的账户，查单、对账、平仓都会落到新账户上，旧账户的持仓就没人管了。
     const held = liveKeys!.read().keys[venue];
     if (liveOf().venueInUse(venue) && held) {
@@ -563,6 +601,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   }
   function removeLiveKeys(body: unknown) {
     const trader = liveOf(), venue = venueOf(body);
+    if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
     if (trader.venueInUse(venue)) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
     try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
     dropVenueCaches(venue);
@@ -1782,6 +1821,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
         collateralAsset: COLLATERAL_ASSET[venue],
         configured: isConf,
         hasTradingKey,
+        accountMode: snap?.accountMode ?? null,
         at,
         stale,
         error: read?.error ?? null,
@@ -1936,13 +1976,17 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
       entropyCostSync: () => entropyCost.sync(true),
-      lead: () => leadTester.view(),
+      lead: (options?: { compact?: boolean }) => leadTester.view(options),
       leadAddWatcher: (body: unknown) => leadTester.addWatcher(body),
       leadToggleWatcher: (body: unknown) => leadTester.toggleWatcher(body),
       leadRemoveWatcher: (body: unknown) => leadTester.removeWatcher(body),
       leadAnalyze: (body: unknown) => leadTester.analyze(body),
       leadClear: (body: unknown) => leadTester.clearData(body),
-      leadRefreshCatalog: () => leadTester.refreshCatalog() },
+      leadRefreshCatalog: () => leadTester.refreshCatalog(),
+      orderBench: () => orderBencher.view(),
+      orderBenchStart: (body: unknown) => orderBencher.start(body),
+      orderBenchStop: (body: unknown) => orderBencher.stop(body),
+      orderBenchClear: () => orderBencher.clear() },
     /**
      * 后台循环：连上用到的行情流（一档、标记价、资金费与启用配对的盘口都走行情流）并在后台每 10 分钟取各场所目录，然后每分钟拉 Var 报价（连同询价），
      * 每秒检查两腿都是行情流的配对是否到期采样，每小时清理过期样本。
@@ -2013,16 +2057,17 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
         syncStreams();
         // 停止时掐断在途的下单请求（结果按「不明」落库，重启后先查询再决定，不重发），等这一轮推进收尾后才关库。
         liveStop.abort();
-        await liveTrader?.idle();
+        await Promise.allSettled([liveTrader?.idle(), orderBencher.idle()]);
         await watcher; await Promise.allSettled([...jobs, ...(activeRefresh ? [activeRefresh] : []), entropyCost.idle()]);
       }
     },
-    /** 实盘告警（经执行服务发飞书）。 */
-    liveAlerts: () => liveTrader?.alerts() ?? [],
+    /** 实盘与下单测速告警（最新及测速高危告警排前，确保执行服务 20 条上限内优先送达）。 */
+    liveAlerts: () => [...[...(orderBencher?.alerts() ?? [])].reverse(), ...[...(liveTrader?.alerts() ?? [])].reverse()],
     accounts: () => accountSource(),
     live: () => liveTrader,
     close(): void {
       running = false; clearAllPendingSignals(); leadTester.close(); if (replayWorker) void replayWorker.terminate(); liveStop.abort();
+      void orderBencher.idle();
       syncStreams(); store.close();
     },
   };

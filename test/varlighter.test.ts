@@ -2780,6 +2780,7 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: String(mid - 0.01), best_ask_price: String(mid + 0.01), mark_price: String(mid) } } });
   };
   const recheck = () => engine.views.state().sources.push!.recheck!;
+  let closed = false;
   const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   try {
     // 没有 Entropy 腿：先发 A（RH），对冲腿是 B（Lighter）。静默 100 毫秒，其余刹车关掉。
@@ -2811,6 +2812,9 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     push('rh', clock + 10, 101.06);
     assert.equal(placed.length, 1);
     assert.equal(recheck().scheduled, 2);
+    // 静默期里再来一次推送、信号仍在：替换定时器，不重复计 scheduled。
+    push('rh', clock + 10, 101.07);
+    assert.equal(recheck().scheduled, 2, '替换不重复计数');
     push('rh', clock + 10, 100.02);
     clock += 100;
     await wait(200);
@@ -2829,14 +2833,41 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     assert.equal(placed.length, 1, '静默期没满，复判也不开');
     assert.ok(recheck().blocked >= 1 && recheck().scheduled >= 4, JSON.stringify(recheck()));
 
-    // 4. 停服清掉待复判的定时器：之后时钟走够也不再判断、不发单。
-    const blockedAtClose = recheck().blocked;
-    engine.close();
+    // 4. 待复判期间把静默关掉：到点按普通判断走一次，信号还在就开仓（本机时钟仍没走够原来的静默期）。
+    engine.views.liveSettings({ exec: { hedgeQuietMs: 0 } });
+    await wait(200);
+    await engine.live()!.idle();
+    assert.equal(placed.length, 2, `静默关掉后复判开仓：${JSON.stringify(recheck())} ${JSON.stringify(engine.views.live().lastSkip)}`);
+    assert.equal(recheck().traded, 2);
+
+    // 5. 待复判期间取消勾选配对：到点不判断、不发单，也不计入任何结果。
+    engine.views.liveSettings({ exec: { hedgeQuietMs: 100 } });
+    clock += 60_000;
+    push('lighter', clock, 100.04);
+    push('rh', clock + 10, 101.08);
+    const beforeUntick = { ...recheck() };
+    assert.match(engine.views.live().lastSkip?.reason ?? '', /对冲腿 Lighter 一档刚变价/);
+    engine.views.liveSettings({ pairs: [] });
+    clock += 100;
+    await wait(200);
+    await engine.live()!.idle();
+    assert.equal(placed.length, 2, '取消勾选后不开仓');
+    assert.deepEqual(recheck(), beforeUntick, '到点时配对已不可交易：不计 traded、gone、blocked，也不再排');
+
+    // 6. 停服清掉待复判的定时器：之后时钟走够也不再判断、不发单。
+    engine.views.liveSettings({ pairs: [key] });
+    clock += 60_000;
+    push('lighter', clock, 100.05);
+    push('rh', clock + 10, 101.09);
+    // state() 对 push 只做浅拷贝，recheck 仍是引擎内部的计数对象；关库后不能再读视图，所以先取出来。
+    const stats = recheck(), atClose = { ...stats };
+    assert.equal(atClose.scheduled, beforeUntick.scheduled + 1);
+    engine.close(); closed = true;
     clock += 1_000;
     await wait(250);
-    assert.equal(placed.length, 1);
-    assert.equal(recheck().blocked, blockedAtClose);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+    assert.equal(placed.length, 2);
+    assert.deepEqual({ ...stats }, atClose, '停服后定时器不再触发');
+  } finally { if (!closed) engine.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderCache（R3 P1 回归）', async () => {

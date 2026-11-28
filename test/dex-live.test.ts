@@ -2182,6 +2182,18 @@ test('第 25 节 静默期满复判：只因对冲腿静默被挡时按剩余毫
   assert.equal(await h.open(live, NVDA), null);
   assert.equal(s.rechecks.length, before);
   assert.deepEqual(h.orders(), ['entropy buy 1', 'lighter sell 1']);
+  // 提交前复核那一刻对冲腿才变价：同样不开仓并请求复判。
+  const gap = modern(t);
+  const pending = gap.live.prepare(NVDA, sig('a_rich', 100), sample(NVDA.key, gap.s.clock, 100.3, 100));
+  assert.equal(typeof pending, 'function', '预演时对冲腿是稳定的');
+  gap.s.quoteChangedAt.set('lighter:NVDA', gap.s.clock);
+  commit(pending);
+  await gap.live.idle();
+  assert.deepEqual([gap.s.sent.length, gap.live.view().positions.length, gap.h.trades(gap.live).length], [0, 0, 0], '没有落开仓记录');
+  assert.deepEqual(gap.s.rechecks, [{ symbol: NVDA.key, delayMs: 300 }]);
+  assert.match(gap.live.view().lastSkip?.reason ?? '', /静默/);
+  gap.h.check();
+
   // 复判时信号已消失：计入当日被挡统计。
   live.recheckMissed(NVDA.key);
   assert.equal(live.view().skipStats.byReason[QUIET_RECHECK_GONE], 1);

@@ -44,9 +44,9 @@ export const LIVE_TICK_MS = 1_000, LIVE_ACTIVE_MS = 5_000, LIVE_IDLE_MS = 20_000
 /** 到期判断的余量：每秒一检查时不会因为毫秒抖动拖成 6 秒、21 秒一条。 */
 export const LIVE_SLACK_MS = 500;
 /** 按行情流推送判断时：盘口冲击沿用这么久以内算过的快照；同一个配对的出错日志这么久记一次。 */
-/** 静默期满复判：延迟上限（等于 hedgeQuietMs 的取值上限）与同时待复判的配对数上限。 */
-const QUIET_RECHECK_MAX_MS = 5_000, QUIET_RECHECK_MAX_PAIRS = 64;
 export const PUSH_DEPTH_REUSE_MS = 1_000, PUSH_ERROR_LOG_MS = 60_000;
+/** 静默期满复判：延迟上限（等于 hedgeQuietMs 的取值上限）与同时待复判的配对数上限（超出的不排，等下一次推送或采样）。 */
+const QUIET_RECHECK_MAX_MS = 5_000, QUIET_RECHECK_MAX_PAIRS = 64;
 /** 自动配置：推荐参数所用的统计每这么久重算一次，样本窗口取基线窗口、最长这么多小时。 */
 export const AUTO_REFRESH_MS = 10 * 60_000, AUTO_WINDOW_MAX_HOURS = 72;
 /** 各配对的重算时刻按配对键错开，最多晚这么久：免得同时到期、在同一次判断里一起读库。 */
@@ -902,9 +902,10 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   function scheduleQuietRecheck(key: string, delayMs: number): void {
     if (!running || !Number.isFinite(delayMs)) return;
     const previous = quietTimers.get(key);
+    // scheduled 只数新排上的：静默期里同一配对每来一次推送都会替换定时器，替换不重复计数，才能与三项结果对得上。
     if (previous) clearTimeout(previous);
     else if (quietTimers.size >= QUIET_RECHECK_MAX_PAIRS) return;
-    recheckStats.scheduled++;
+    else recheckStats.scheduled++;
     const timer = setTimeout(() => {
       quietTimers.delete(key);
       const pair = pairOf(key);

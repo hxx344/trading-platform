@@ -28,7 +28,9 @@ export interface PollStats { at: number; listings: number; fresh: number; unchan
 /** 两腿都是行情流的配对最近一轮采样：写入条数、到期却缺一档的条数、达到入场偏离却没开仓的次数。 */
 export interface LiveStats { at: number; due: number; written: number; noTop: number; blocked: Record<string, number> }
 /** 按行情流推送做的开平仓判断（服务启动以来）：判断次数、交给实盘开平仓的次数、最近一次成交的时刻，以及最近一次达到开仓条件却被挡住的配对与原因。 */
-export interface PushStats { checks: number; trades: number; lastTradeAt: number | null; lastBlocked: { at: number; symbol: string; reason: string } | null }
+export interface PushStats { checks: number; trades: number; lastTradeAt: number | null; lastBlocked: { at: number; symbol: string; reason: string } | null;
+  /** v0.121.0 起：对冲腿静默期满复判（启动以来）。scheduled 排了多少次，traded 复判后提交开仓，gone 入场信号已消失，blocked 被其他检查或再次被静默挡下。 */
+  recheck?: { scheduled: number; traded: number; gone: number; blocked: number } }
 export type TokenStatus = 'missing' | 'expired' | 'ready' | 'rejected' | 'unavailable';
 /** Var token 询价的状态：不含 token。`lagMs` 是最近一次成功询价收到时距 Var 报价时刻的毫秒数。 */
 export interface TokenView { status: TokenStatus; statusName: string; expiresAt: number | null; error: string | null; okAt: number | null; lagMs: number | null }

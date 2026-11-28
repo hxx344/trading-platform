@@ -44,6 +44,8 @@ export const LIVE_TICK_MS = 1_000, LIVE_ACTIVE_MS = 5_000, LIVE_IDLE_MS = 20_000
 /** 到期判断的余量：每秒一检查时不会因为毫秒抖动拖成 6 秒、21 秒一条。 */
 export const LIVE_SLACK_MS = 500;
 /** 按行情流推送判断时：盘口冲击沿用这么久以内算过的快照；同一个配对的出错日志这么久记一次。 */
+/** 静默期满复判：延迟上限（等于 hedgeQuietMs 的取值上限）与同时待复判的配对数上限。 */
+const QUIET_RECHECK_MAX_MS = 5_000, QUIET_RECHECK_MAX_PAIRS = 64;
 export const PUSH_DEPTH_REUSE_MS = 1_000, PUSH_ERROR_LOG_MS = 60_000;
 /** 自动配置：推荐参数所用的统计每这么久重算一次，样本窗口取基线窗口、最长这么多小时。 */
 export const AUTO_REFRESH_MS = 10 * 60_000, AUTO_WINDOW_MAX_HOURS = 72;
@@ -322,7 +324,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
   let running = false;
   const varSource: SourceState = { at: null, ok: null, error: null, count: 0 };
   let lastPoll: PollStats | null = null, lastLive: LiveStats | null = null;
-  const pushStats: PushStats = { checks: 0, trades: 0, lastTradeAt: null, lastBlocked: null };
+  const recheckStats = { scheduled: 0, traded: 0, gone: 0, blocked: 0 };
+  const pushStats: PushStats = { checks: 0, trades: 0, lastTradeAt: null, lastBlocked: null, recheck: recheckStats };
   /** 行情流的腿（场所:市场编号）→ 用到它、两腿都是行情流的配对。 */
   let pushPairs = new Map<string, PairInfo[]>();
   const pushErrorAt = new Map<string, number>();
@@ -495,6 +498,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
     stopped: () => liveStop.signal.aborted,
     wake: delayMs => { const timer = setTimeout(() => { if (!liveStop.signal.aborted) liveTrader?.tick(); }, delayMs); timer.unref?.(); },
+    recheck: (symbol, delayMs) => scheduleQuietRecheck(symbol, delayMs),
     onOrderSent: ({ cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
       const address = entropyAddress();
       if (!address) return;
@@ -883,11 +887,38 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     const timer = confirmTimers.get(key);
     if (timer) { clearTimeout(timer); confirmTimers.delete(key); }
   };
+  /**
+   * 开仓只因对冲腿静默期被挡下：静默期满时按当时两腿的一档重新判断一次（docs/dexspread.md 第 25 节）。
+   * 每个配对最多一个定时器，新的替换旧的；到点走的是与行情推送相同的判断，全部开仓检查照旧。
+   */
+  const quietTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const clearAllPendingSignals = (): void => {
     pendingSignals.clear();
     for (const timer of confirmTimers.values()) clearTimeout(timer);
     confirmTimers.clear();
+    for (const timer of quietTimers.values()) clearTimeout(timer);
+    quietTimers.clear();
   };
+  function scheduleQuietRecheck(key: string, delayMs: number): void {
+    if (!running || !Number.isFinite(delayMs)) return;
+    const previous = quietTimers.get(key);
+    if (previous) clearTimeout(previous);
+    else if (quietTimers.size >= QUIET_RECHECK_MAX_PAIRS) return;
+    recheckStats.scheduled++;
+    const timer = setTimeout(() => {
+      quietTimers.delete(key);
+      const pair = pairOf(key);
+      if (!running || liveStop.signal.aborted || !pair || !liveTrader) return;
+      const outcome = evaluatePushPair(pair, now(), held());
+      if (outcome === 'traded') {
+        recheckStats.traded++;
+        try { store.event(now(), 'live', key, '对冲腿静默期满复判后开仓'); } catch (error) { log(`varlighter: 复判事件写入失败：${message(error)}`); }
+      } else if (outcome === 'blocked') recheckStats.blocked++;
+      else if (outcome === 'none') { recheckStats.gone++; liveTrader.recheckMissed(key); }
+    }, Math.min(QUIET_RECHECK_MAX_MS, Math.max(1, Math.ceil(delayMs))));
+    timer.unref?.();
+    quietTimers.set(key, timer);
+  }
   function confirmSignalPersistence(key: string, decision: ReturnType<typeof decide>, isTradable: boolean, time: number): number | null {
     if (!isTradable || decision.kind !== 'open') {
       clearPendingSignal(key);
@@ -1054,26 +1085,33 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     return stats;
   }
 
-  function evaluatePushPair(pair: PairInfo, time: number, open: ReadonlyMap<string, LivePosition>): void {
+  /**
+   * 返回这次判断的结果（静默期满复判计数用）：traded 提交了开仓，blocked 有开仓信号但被检查挡下，none 此刻没有开仓信号，
+   * other 其余情况（配对不可交易、缺报价、已有持仓、平仓信号、持续确认还没满、出错）。
+   */
+  function evaluatePushPair(pair: PairInfo, time: number, open: ReadonlyMap<string, LivePosition>): 'traded' | 'blocked' | 'none' | 'other' {
     const current = open.get(pair.key);
-    if (current ? current.state !== 'open' : !tradable(pair, storedOf(pair.key))) { clearPendingSignal(pair.key); return; }
+    if (current ? current.state !== 'open' : !tradable(pair, storedOf(pair.key))) { clearPendingSignal(pair.key); return 'other'; }
     try {
       const a = liveLeg(pair.a, time, time, undefined, PUSH_DEPTH_REUSE_MS), b = liveLeg(pair.b, time, time, undefined, PUSH_DEPTH_REUSE_MS);
-      if (!a || !b) { clearPendingSignal(pair.key); return; }
+      if (!a || !b) { clearPendingSignal(pair.key); return 'other'; }
       pushStats.checks++;
       const sample = makeSample(pair, time, time, a, b), params = paramsOf(pair.key), position = current ? strategyOf(current) : null;
       const baseline = tracker(pair).value(sample.regime, time), decision = decide(sample, baseline, current ? holdParams(current) : params, position);
       const isOpenTradable = !current && decision.kind === 'open' && tradable(pair, params);
       const signalAt = isOpenTradable ? confirmSignalPersistence(pair.key, decision, true, time) : (clearPendingSignal(pair.key), null);
-      if (!((isOpenTradable && signalAt !== null) || (decision.kind === 'close' && position))) return;
+      if (!((isOpenTradable && signalAt !== null) || (decision.kind === 'close' && position))) return current || isOpenTradable ? 'other' : 'none';
       const apply = tradeDecision({ pair, sample, params, position, baseline, decision, signalAt });
-      if (typeof apply === 'string') { pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply); return; }
-      if (!saveSamples([sample], lastLiveAt)) return;
+      if (typeof apply === 'string') { pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply); return current ? 'other' : 'blocked'; }
+      if (!saveSamples([sample], lastLiveAt)) return current ? 'other' : 'blocked';
       apply();
       pushStats.trades++; pushStats.lastTradeAt = time;
+      // 提交函数里还有一次复核（余额、报价、刹车），被它挡下时没有新持仓。
+      return current ? 'other' : liveTrader?.active().some(item => item.symbol === pair.key) ? 'traded' : 'blocked';
     } catch (error) {
       dropTracker(pair.key, time); // 与定时采样出错时一样，下次用到时从库里重建基线。
       if (time - (pushErrorAt.get(pair.key) ?? -Infinity) >= PUSH_ERROR_LOG_MS) { pushErrorAt.set(pair.key, time); log(`varlighter: 按行情流推送判断 ${pair.key} 失败：${message(error)}`); }
+      return 'other';
     }
   }
 

@@ -2754,6 +2754,91 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
   } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动判断，信号还在才开仓，已消失的计入统计，停服后不再判断', async () => {
+  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-quiet-recheck-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
+  keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
+  keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
+  store.setState(SETTINGS_KEY, settings2({ [key]: { ...DEFAULT_SYMBOL, enabled: true, entryBps: 15, cooldownMinutes: 5 } }, { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, ['rh|lighter']), T0);
+  store.addSamples(Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 55_000, 100, 100, { symbol: key })));
+  store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  let clock = T0;
+  const placed: number[] = [];
+  const trader = () => ({
+    async place() { placed.push(clock); return { kind: 'done' as const, filledQty: 0, avgPrice: null, note: '未成交' }; },
+    async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
+  });
+  const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
+  const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' };
+  const sockets = new Map<string, FakeSocket>();
+  const engine = createVarLighterEngine({ store, now: () => clock,
+    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: [market] }),
+    connect: url => { const s = new FakeSocket(); sockets.set(venueOf(url), s); return s; },
+    liveKeys: keys, signerProblem: () => null, traders: trader as never });
+  const push = (venue: string, at: number, mid: number, type = 'update') => {
+    clock = at;
+    sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: String(mid - 0.01), best_ask_price: String(mid + 0.01), mark_price: String(mid) } } });
+  };
+  const recheck = () => engine.views.state().sources.push!.recheck!;
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    // 没有 Entropy 腿：先发 A（RH），对冲腿是 B（Lighter）。静默 100 毫秒，其余刹车关掉。
+    engine.views.liveSettings({ exec: { confirmMs: 0, notFilledCooldownSec: 30, hedgeQuietMs: 100, openQuoteMaxAgeMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 } });
+    engine.startStreams();
+    for (const s of sockets.values()) s.open();
+    for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
+    await engine.refreshAccounts(() => AbortSignal.timeout(1000));
+    push('rh', T0, 100, 'subscribed'); push('lighter', T0, 100, 'subscribed');
+
+    // 1. 对冲腿刚变价 10 毫秒时出现信号：被静默挡下并排一次复判；此后没有任何推送，静默期满时自动判断并开仓。
+    clock = T0 + 1_000;
+    push('lighter', clock, 100.01);
+    push('rh', clock + 10, 101.05);
+    assert.equal(placed.length, 0);
+    assert.match(engine.views.live().lastSkip?.reason ?? '', /对冲腿 Lighter 一档刚变价/);
+    assert.deepEqual(recheck(), { scheduled: 1, traded: 0, gone: 0, blocked: 0 });
+    clock += 100;
+    await wait(200);
+    await engine.live()!.idle();
+    assert.equal(placed.length, 1, `静默期满复判后发出第一腿：${JSON.stringify(engine.views.state().sources.push)} ${JSON.stringify(engine.views.live().lastSkip)}`);
+    assert.deepEqual(recheck(), { scheduled: 1, traded: 1, gone: 0, blocked: 0 });
+    assert.ok(store.events(100).some(item => item.message === '对冲腿静默期满复判后开仓'));
+
+    // 2. 过了未成交冷却后再来一次；等待期间第一腿价格回落、信号消失：到点不开仓，计入「信号已消失」。
+    clock += 60_000;
+    push('rh', clock, 100.02);
+    push('lighter', clock + 10, 100.02);
+    push('rh', clock + 10, 101.06);
+    assert.equal(placed.length, 1);
+    assert.equal(recheck().scheduled, 2);
+    push('rh', clock + 10, 100.02);
+    clock += 100;
+    await wait(200);
+    await engine.live()!.idle();
+    assert.equal(placed.length, 1, '信号已消失，不开仓');
+    assert.deepEqual(recheck(), { scheduled: 2, traded: 1, gone: 1, blocked: 0 });
+    assert.equal(engine.views.live().skipStats.byReason['对冲腿静默期满复判时入场信号已消失'], 1);
+
+    // 3. 复判那一刻对冲腿又变过价（本机时钟没走够静默期）：仍被静默挡下，计入 blocked 并再排一次，不开仓。
+    clock += 60_000;
+    push('lighter', clock, 100.03);
+    push('rh', clock + 10, 101.07);
+    assert.equal(recheck().scheduled, 3);
+    await wait(200);
+    await engine.live()!.idle();
+    assert.equal(placed.length, 1, '静默期没满，复判也不开');
+    assert.ok(recheck().blocked >= 1 && recheck().scheduled >= 4, JSON.stringify(recheck()));
+
+    // 4. 停服清掉待复判的定时器：之后时钟走够也不再判断、不发单。
+    const blockedAtClose = recheck().blocked;
+    engine.close();
+    clock += 1_000;
+    await wait(250);
+    assert.equal(placed.length, 1);
+    assert.equal(recheck().blocked, blockedAtClose);
+  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderCache（R3 P1 回归）', async () => {
   const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-priv-restart-'));
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);

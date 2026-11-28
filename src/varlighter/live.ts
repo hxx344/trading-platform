@@ -190,6 +190,8 @@ export interface LiveDeps {
   signalFor(): AbortSignal;
   /** 过这么多毫秒再推进一次（第二腿的重试间隔比每秒一次的定时推进短）；没有时等定时推进。 */
   wake?: (delayMs: number) => void;
+  /** 开仓只因对冲腿静默期被挡下：过这么多毫秒（静默期满）请引擎对这个配对重新判断一次；没有时等下一次行情推送或采样（docs/dexspread.md 第 25 节）。 */
+  recheck?: (symbol: string, delayMs: number) => void;
   /** 记录发出 Entropy 实盘单的关联信息（写盘失败只记日志，不阻止发单）。 */
   onOrderSent?: (info: { venue: KeyVenue; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
@@ -216,6 +218,7 @@ const INTENT_MAX_AGE_MS = 15_000;
 const NO_QUOTE_ALERT_MS = 60_000, NO_QUOTE_STUCK_MS = 10 * 60_000;
 /** 开仓被实盘检查挡住：同一配对同一原因这么久只记一条事件（信号每次推送都会再来）。 */
 export const SKIP_EVENT_MS = 10 * 60_000;
+export const QUIET_RECHECK_GONE = '对冲腿静默期满复判时入场信号已消失';
 /** 第二腿、回补单或平仓单的意图一直落不了库：多久告警、多久转人工（计时只在内存里，进程重启从零开始）。 */
 const HEDGE_FAIL_ALERT_MS = 60_000, HEDGE_FAIL_STUCK_MS = 10 * 60_000;
 /** 单还没交给连接器就失败了（停止中、凭据不在、落自编号或意图失败）：这笔单肯定没发出，调用方可以退回进度。其余错误一律不能这样推断。 */
@@ -1046,12 +1049,15 @@ export function createLiveTrader(deps: LiveDeps) {
     const limit = execSettings.openSignalMaxLagMs;
     return limit > 0 && now() - signalAt > limit ? `开仓信号到下单已 ${Math.round(now() - signalAt)} 毫秒，超过上限 ${limit} 毫秒` : null;
   }
-  /** 只用于开仓的瞬时刹车；调用前两腿报价与限价复核已通过。 */
-  function marketBrakeProblem(symbol: string, a: LegInfo, b: LegInfo, lead: LegInfo, hedge: LegInfo, leadSide: Side): string | null {
+  /** 只用于开仓的瞬时刹车；调用前两腿报价与限价复核已通过。onQuiet：只因对冲腿静默期被挡时收到静默期还剩的毫秒数。 */
+  function marketBrakeProblem(symbol: string, a: LegInfo, b: LegInfo, lead: LegInfo, hedge: LegInfo, leadSide: Side, onQuiet?: (leftMs: number) => void): string | null {
     const automatic = autoBrakeReason(symbol);
     if (automatic) return automatic;
     const hedgeQuote = deps.quote(hedge), quiet = execSettings.hedgeQuietMs;
-    if (quiet > 0 && hedgeQuote && now() - hedgeQuote.changedAt < quiet) return `对冲腿 ${VENUE_NAMES[hedge.venue]} 一档刚变价，静默 ${quiet} 毫秒后再开仓`;
+    if (quiet > 0 && hedgeQuote && now() - hedgeQuote.changedAt < quiet) {
+      onQuiet?.(Math.min(quiet, Math.max(1, Math.ceil(quiet - (now() - hedgeQuote.changedAt)))));
+      return `对冲腿 ${VENUE_NAMES[hedge.venue]} 一档刚变价，静默 ${quiet} 毫秒后再开仓`;
+    }
     if (execSettings.volatilityPauseBps > 0 || execSettings.momentumBlockBps > 0) { observeLeg(a); observeLeg(b); }
     const volatility = execSettings.volatilityPauseBps;
     if (volatility > 0) {
@@ -1079,6 +1085,10 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     return null;
   }
+  /** 静默期满请引擎复判；回调出错只记日志，不影响这次「不开仓」的结论。 */
+  const requestRecheck = (symbol: string) => (leftMs: number): void => {
+    try { deps.recheck?.(symbol, leftMs); } catch (error) { log(`varlighter: 实盘 ${symbol} 静默期满复判没有排上：${message(error)}`); }
+  };
   function resolveBlocker(pair: PairInfo, requestedUsd: number): string | { notionalUsd: number } {
     const checked = checkOpen(pair, requestedUsd);
     return 'reason' in checked ? checked.reason : checked;
@@ -1157,7 +1167,7 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       if (plan && !reason) {
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
-        reason = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? plan.legs[0].side : plan.legs[1].side);
+        reason = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? plan.legs[0].side : plan.legs[1].side, requestRecheck(pair.key));
       }
       if (reason || !plan) return skip(pair.key, reason ?? '下单预演没有通过');
       return () => {
@@ -1171,7 +1181,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const lateLag = signalLagProblem(decisionAt);
         if (lateLag) { skip(pair.key, lateLag); return; }
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
-        const brake = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side);
+        const brake = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side, requestRecheck(pair.key));
         if (brake) { skip(pair.key, brake); return; }
         const leg = (info: LegInfo, side: Side): LiveLeg => ({ venue: info.venue as KeyVenue, symbol: positionSymbol(info), side, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
         const id = `l${time.toString(36)}-${(++sequence).toString(36)}`;
@@ -1211,6 +1221,8 @@ export function createLiveTrader(deps: LiveDeps) {
     },
     /** 引擎在一档变化时先记开仓刹车用的短历史。 */
     notePair,
+    /** 静默期满复判时入场信号已经不在：计入被挡统计（第 25 节）。 */
+    recheckMissed(key: string): void { skip(key, QUIET_RECHECK_GONE); },
     drive,
     alerts: (): LiveAlert[] => [...alerts],
     settings: () => settings,

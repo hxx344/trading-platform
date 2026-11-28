@@ -9,7 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { KeyVenue } from '../src/dex/keys.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
-import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
+import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import type { LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
@@ -83,6 +83,8 @@ function harness(t: test.TestContext) {
     maxConcurrent: 0,
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
     legacyExec: true, wakes: [] as number[], quoteReads: 0,
+    /** 状态机请引擎在静默期满时复判的记录；recheckFails 让这个回调抛错。 */
+    rechecks: [] as { symbol: string; delayMs: number }[], recheckFails: false,
   };
   const quote = (info: LegInfo) => {
     s.quoteReads++;
@@ -125,6 +127,7 @@ function harness(t: test.TestContext) {
     if (s.legacyExec && !store.state(LIVE_EXEC_BRAKES_KEY)) store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_BRAKES, s.clock);
     const live = createLiveTrader({
       wake: delayMs => { s.wakes.push(delayMs); },
+      recheck: (symbol, delayMs) => { if (s.recheckFails) throw new Error('替身：复判排不上'); s.rechecks.push({ symbol, delayMs }); },
       store, stopped: () => s.stopped, now: () => s.clock, log: line => { s.logs.push(line); },
       keys: { read: () => ({ keys: s.keysProblem ? {} : s.keys, problem: s.keysProblem }), view: () => ({ lighter: !!s.keys.lighter, rh: !!s.keys.rh, entropy: !!s.keys.entropy }), accounts: () => ({}), set() { assert.fail('状态机不改凭据'); }, remove() { assert.fail('状态机不改凭据'); } },
       trader: (venue, keys) => { assert.ok(keys[venue], '没有凭据的场所不该取连接器'); return traders[venue]; },
@@ -2152,6 +2155,59 @@ test('第 24 节 对冲腿静默期：刚变价不开仓，300 毫秒后放行�
   assert.equal(await h.open(live, NVDA), null);
   assert.deepEqual(h.orders(), ['entropy buy 1', 'lighter sell 1']);
   h.check();
+});
+
+test('第 25 节 静默期满复判：只因对冲腿静默被挡时按剩余毫秒请引擎复判，放行、关闭静默与第一腿发出前的复查都不请', async t => {
+  const { h, live, s } = modern(t);
+  s.quoteChangedAt.set('lighter:NVDA', s.clock);
+  assert.match(await h.open(live, NVDA) ?? '', /静默/);
+  assert.deepEqual(s.rechecks, [{ symbol: NVDA.key, delayMs: 300 }], '刚变价：剩余整段静默期');
+  await h.step(live, 299);
+  assert.match(await h.open(live, NVDA) ?? '', /静默/);
+  assert.deepEqual(s.rechecks.at(-1), { symbol: NVDA.key, delayMs: 1 }, '剩余 1 毫秒');
+  // 变价时刻比本机时钟还新（时钟回拨）：延迟不超过静默期本身。
+  s.quoteChangedAt.set('lighter:NVDA', s.clock + 10_000);
+  assert.match(await h.open(live, NVDA) ?? '', /静默/);
+  assert.deepEqual(s.rechecks.at(-1), { symbol: NVDA.key, delayMs: 300 });
+  // 回调抛错：这次仍然不开仓，只记日志。
+  s.recheckFails = true;
+  s.quoteChangedAt.set('lighter:NVDA', s.clock);
+  assert.match(await h.open(live, NVDA) ?? '', /静默/);
+  assert.equal(s.sent.length, 0);
+  assert.ok(s.logs.some(line => line.includes('静默期满复判没有排上')));
+  s.recheckFails = false;
+  // 静默期满：不再请求复判，照常开仓。
+  const before = s.rechecks.length;
+  s.quoteChangedAt.set('lighter:NVDA', s.clock - 300);
+  assert.equal(await h.open(live, NVDA), null);
+  assert.equal(s.rechecks.length, before);
+  assert.deepEqual(h.orders(), ['entropy buy 1', 'lighter sell 1']);
+  // 复判时信号已消失：计入当日被挡统计。
+  live.recheckMissed(NVDA.key);
+  assert.equal(live.view().skipStats.byReason[QUIET_RECHECK_GONE], 1);
+  assert.deepEqual(live.view().lastSkip?.reason, QUIET_RECHECK_GONE);
+  h.check();
+
+  // 关闭静默：对冲腿刚变价也直接开，不请求复判。
+  const off = modern(t);
+  off.live.update({ exec: { hedgeQuietMs: 0 } }, () => true);
+  off.s.quoteChangedAt.set('lighter:NVDA', off.s.clock);
+  assert.equal(await off.h.open(off.live, NVDA), null);
+  assert.deepEqual(off.s.rechecks, []);
+  off.h.check();
+
+  // 第一腿发出前的复查（意图已落库）被静默挡下：按 not_filled 结束，不请求复判。
+  const late = harness(t);
+  late.s.legacyExec = false;
+  late.enable(late.boot(), [NVDA]);
+  late.store.saveLive(intent(late.s.clock));
+  late.s.quoteChangedAt.set('entropy:NVDA', late.s.clock);
+  const reborn = late.boot();
+  reborn.tick(); await reborn.idle();
+  assert.equal(late.s.sent.length, 0);
+  assert.match(late.trades(reborn)[0]!.note, /对冲腿 Entropy 一档刚变价/);
+  assert.deepEqual(late.s.rechecks, []);
+  late.check();
 });
 
 test('第 24 节 开仓报价年龄与信号延迟：超过上限不发，边界值放行；平仓不受这些开仓限制', async t => {

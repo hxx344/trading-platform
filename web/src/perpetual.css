@@ -752,3 +752,29 @@
  * 表格可视区被裁掉，改为按表格容器宽度限宽（容器查询单位）。 */
 .perp-scanner .scanner-table-wrap { container-type: inline-size; }
 .perp-scanner .perp-detail-row :is(.perp-detail-navigation, .perp-detail-content, .scanner-detail-evidence, .perp-inspection-bar) { max-width: 100cqw; }
+/* —— 本服务补充 —— 排名表列宽收紧：默认 16 列在 1440 宽度下要 1947px，表格容器只有 1134px。
+ * 缩小单元格左右内边距，去掉币种、CrossEx、类型、组合几列偏大的固定最小宽度，表头说明与 ROC 的次要文字在列宽不够时
+ * 按词折成两行（keep-all 不在中文词内断开，min-width 保证最多两行）。手机宽度（≤700px）的触控尺寸不变。 */
+.perp-scanner .perp-scanner-table > thead > tr > th:not(:last-child),
+.perp-scanner .perp-scanner-table > tbody > tr:not(.perp-detail-row) > :is(th, td):not(.perp-expand-cell) { padding-inline: 5px; }
+.perp-scanner .perp-scanner-table > :is(thead, tbody) > tr > [data-column="type"] { width: 32px; min-width: 32px; }
+.perp-scanner .perp-scanner-table [data-column="crossexImport"] { min-width: 0; }
+.perp-scanner [data-column="crossexImport"] > .scanner-crossex-import { width: 120px; max-width: 120px; }
+.perp-scanner [data-column="crossexImport"] > .scanner-crossex-import > small { max-width: 120px; }
+.perp-scanner .scanner-pair { min-width: 0; }
+.perp-scanner .scanner-symbol { max-width: 72px; }
+.perp-scanner .scanner-funding-rate { gap: 4px; }
+.perp-scanner .scanner-sort-column { gap: 2px; }
+.perp-scanner .scanner-sort-column > span { width: 8px; }
+.perp-scanner .scanner-funding-rate time { min-width: 34px; }
+.perp-scanner .perp-scanner-table > thead > tr > th > small,
+.perp-scanner .perp-scanner-table > tbody > tr > td[data-column="roc"] .secondary { min-width: 6em; white-space: normal; word-break: keep-all; }
+@media (min-width: 701px) {
+  .perp-scanner .perp-scanner-table > thead > tr > th:first-child,
+  .perp-scanner .perp-scanner-table > tbody > tr:not(.perp-detail-row) > .perp-base-cell { width: 118px; min-width: 118px; }
+  .perp-scanner [data-column="crossexImport"] > .scanner-crossex-import > button { min-height: 30px; padding: 4px 8px; }
+}
+/* 内容区默认限宽 1600px（tokens.css 的 --content-max-width），宽屏上排名表也只有约 1518px；合约价差面板在场时放开限宽。 */
+.app-shell > .workspace > .app-content > .app-content-inner:has(.perp-scanner) { max-width: none; }
+/* 末列表头的读屏文字是 1px 的绝对定位块，贴在右对齐的表头右缘外，表格放得下时也多出 1px 横向滚动条；改为贴左缘。 */
+.perp-scanner .perp-scanner-table > thead > tr > th:last-child > .perp-sr-only { left: 0; }

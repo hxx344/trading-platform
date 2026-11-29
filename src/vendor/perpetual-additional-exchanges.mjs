@@ -9,7 +9,9 @@ export { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
 const RH_API = 'https://api.rh.lighter.xyz';
 const HL_API = 'https://api.hyperliquid.xyz/info';
 const ENTROPY_EQUITIES = new Set(['SNDK', 'NBIS', 'GPRO', 'IONQ']);
-const RH_PREIPO = new Set(['OPENAI', 'ANTHROPIC', 'SPCX', 'SHEIN']);
+// SPCX left this list on 2026-11-30: the venue now lists it in the RWA funding tier (funding_premium_multiplier 50,
+// Pre-IPO contracts use 1) and Binance, Bybit and Aster classify it as a listed US share at the same per-share price.
+const RH_PREIPO = new Set(['OPENAI', 'ANTHROPIC', 'SHEIN']);
 // Verified against the venue's public underlying_tracking contract descriptions
 // and asset_type registry (robinhoodchain.lighter.xyz, 2026-09-19).
 const RH_EQUITIES = new Set(['AAPL', 'AMD', 'AMZN', 'ASML', 'COIN', 'CRCL', 'GOOGL', 'HOOD', 'INTC', 'META', 'MSFT', 'MSTR', 'MU', 'NBIS', 'NVDA', 'ORCL', 'SNDK', 'TSLA']);
@@ -38,7 +40,7 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
     return data.order_book_details.filter(item => item.market_type === 'perp' && item.status === 'active' && Number.isInteger(item.market_id) && typeof item.symbol === 'string' && item.symbol.length > 0).map(item => {
       const crypto = RH_CRYPTO.has(item.symbol), preipo = RH_PREIPO.has(item.symbol);
       // The hand-checked lists above win; the price-checked list only adds RWA-tier contracts they do not name.
-      const share = RH_EQUITIES.has(item.symbol) || (!crypto && !preipo && Number(item.funding_premium_multiplier) === 50 && verifiedEquityTicker('rh-lighter', item.symbol) === item.symbol);
+      const share = RH_EQUITIES.has(item.symbol) || (!crypto && !preipo && Number(item.funding_premium_multiplier) === 50 && Number(item.multiplier) === 1 && Number(item.quote_multiplier) === 1 && verifiedEquityTicker('rh-lighter', item.symbol) === item.symbol);
       const base = share ? `EQUITY:${item.symbol}` : crypto ? item.symbol : `RH-LIGHTER:${item.symbol}:${preipo ? 'PREIPO' : 'CONTRACT'}`;
       // The public directory reports percentage units for the Standard tier.
       // Premium/Plus account fees are different and require an account override.
@@ -52,7 +54,7 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
     const data = await request(HL_API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'meta', dex: 'io' }) }, fetchImpl, signal);
     if (!Array.isArray(data.universe) || data.collateralToken !== 0) throw new Error('Entropy 合约目录或抵押资产发生变化');
     return data.universe.filter(item => !item.isDelisted && typeof item.name === 'string' && /^io:[A-Za-z0-9._-]+$/.test(item.name)).map(item => {
-      const symbol = item.name, displayBase = symbol.slice(3), preipo = ['OAI', 'ANTH'].includes(displayBase), share = ENTROPY_EQUITIES.has(displayBase) || (!preipo && verifiedEquityTicker('entropy', displayBase) === displayBase);
+      const symbol = item.name, displayBase = symbol.slice(3), preipo = ['OAI', 'ANTH'].includes(displayBase), share = ENTROPY_EQUITIES.has(displayBase) || (!preipo && verifiedEquityTicker('entropy', symbol) === displayBase);
       // Tier-0 API fees on USDC collateral; market-specific deployer and growth
       // multipliers are read from the existing directory, never assumed.
       // https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees

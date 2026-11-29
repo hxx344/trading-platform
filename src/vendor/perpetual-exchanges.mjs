@@ -12,7 +12,7 @@ import { discoverAdditionalMarkets, createAdditionalSubscriptions, parseAddition
 import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } from './perpetual-kraken.mjs';
 import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
 import { canonicalBase } from './asset-identity.mjs';
-import { verifiedEquityTicker } from './perpetual-equities.mjs';
+import { verifiedEquityTicker, verifiedEquityUnderlying } from './perpetual-equities.mjs';
 
 import { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
 import { anySignal } from '../any-signal.mjs';
@@ -160,26 +160,28 @@ export function classifyMarketIdentity(exchange, rawBase, metadata = {}) {
 
 /** A share or ETF contract joins the cross-venue EQUITY namespace only while both hold: the venue's own directory
  * still describes the row as a share product, and the (venue, ticker) is on the list whose per-share prices were
- * compared across venues (scripts/perpetual-equities.mjs). Either one failing leaves the contract isolated. */
+ * compared across venues (scripts/perpetual-equities.mjs). Either one failing leaves the contract isolated. The
+ * list is keyed by contract, so another quote currency listed later for the same share is not covered by it. */
 function equityIdentity(exchange, raw, metadata) {
-  const ticker = verifiedEquityTicker(exchange, raw);
+  const symbol = exchange === 'okx' ? metadata.instId : exchange === 'gate' ? metadata.name : metadata.symbol;
+  const ticker = verifiedEquityTicker(exchange, symbol);
   if (!ticker) return null;
   let evidence = null;
   if (exchange === 'bybit') {
-    if (['stock', 'ETF'].includes(metadata.symbolType) && metadata.marketRegion && metadata.underlyingTicker === ticker && !metadata.isPreListing) evidence = `symbolType=${metadata.symbolType};marketRegion=${metadata.marketRegion};underlyingTicker=${ticker}`;
+    if (['stock', 'ETF'].includes(metadata.symbolType) && metadata.marketRegion && metadata.underlyingTicker === verifiedEquityUnderlying(exchange, symbol) && !metadata.isPreListing) evidence = `symbolType=${metadata.symbolType};marketRegion=${metadata.marketRegion};underlyingTicker=${metadata.underlyingTicker}`;
   } else if (exchange === 'binance') {
     if (metadata.contractType === 'TRADIFI_PERPETUAL' && ['EQUITY', 'HK_EQUITY', 'KR_EQUITY', 'CN_EQUITY'].includes(metadata.underlyingType)) evidence = `contractType=TRADIFI_PERPETUAL;underlyingType=${metadata.underlyingType}`;
   } else if (exchange === 'aster') {
     const subtypes = (metadata.underlyingSubType || []).map(value => String(value).toLowerCase());
     if (Number(metadata.symbolType) === 1 && subtypes.some(value => value === 'stock' || value === 'etf') && !subtypes.some(value => /pre.?launch|pre.?market|pre.?ipo/.test(value))) evidence = `symbolType=1;underlyingSubType=${subtypes.join(',')}`;
   } else if (exchange === 'okx') {
-    if (String(metadata.instCategory) === '3' && metadata.ruleType === 'normal' && String(metadata.ctValCcy).toUpperCase() === raw && Number(metadata.ctVal) > 0 && Number(metadata.ctMult) === 1) evidence = 'instCategory=3;ruleType=normal;ctMult=1';
+    if (String(metadata.instCategory) === '3' && metadata.ruleType === 'normal' && String(metadata.ctValCcy).toUpperCase() === raw && metadata.instId === `${metadata.ctValCcy}-${metadata.settleCcy}-SWAP` && Number(metadata.ctVal) > 0 && Number(metadata.ctMult) === 1) evidence = 'instCategory=3;ruleType=normal;ctMult=1';
   } else if (exchange === 'bitget') {
     if (metadata.isRwa === 'YES') evidence = 'isRwa=YES';
   } else if (exchange === 'gate') {
     if (metadata.contract_type === 'stocks' && metadata.is_pre_market === false) evidence = 'contract_type=stocks;is_pre_market=false';
   } else if (exchange === 'lighter') {
-    if (number(metadata.funding_premium_multiplier) === 50) evidence = 'funding_premium_multiplier=50';
+    if (number(metadata.funding_premium_multiplier) === 50 && number(metadata.multiplier) === 1 && number(metadata.quote_multiplier) === 1) evidence = 'funding_premium_multiplier=50;multiplier=1;quote_multiplier=1';
   }
   if (!evidence) return null;
   return { base: `EQUITY:${ticker}`, displayBase: ticker, assetClass: 'equity', multiplier: 1, comparable: true, contractUnit: '每股', identitySource: `${evidence};cross-venue per-share price check (scripts/perpetual-equities.mjs)` };

@@ -62,7 +62,7 @@ export function createFakeChain(options: FakeChainOptions) {
     factoryFees: new Map<string, bigint>(),
     /** 置 true 时池子的 slot0() / getReserves() 子调用失败（Multicall 外层仍成功，模拟读取不完整）。 */
     failPoolState: false,
-    /** 指定池子方法的子调用应答：undefined 走正常读取，null 表示失败，也可返回截短的数据。 */
+    /** 指定池子或工厂的子调用应答：undefined 走正常读取，null 表示失败，也可返回截短的数据。 */
     poolReply: null as ((address: string, method: Hex) => Hex | null | undefined) | null,
     /** 置 true 时对执行合约的 operator() 调用报错。 */
     failCall: false,
@@ -104,9 +104,9 @@ export function createFakeChain(options: FakeChainOptions) {
       if (name === selector('symbol()')) return abiEncode(['bytes'], [hexOf(new TextEncoder().encode(token.symbol))]);
       return null;
     }
+    const reply = state.poolReply?.(target, name);
+    if (reply !== undefined) return reply;
     if (pool) {
-      const reply = state.poolReply?.(target, name);
-      if (reply !== undefined) return reply;
       if (state.failPoolState && (name === selector('slot0()') || name === selector('getReserves()'))) return null;
       if (name === selector('token0()')) return word(BigInt(pool.token0));
       if (name === selector('token1()')) return word(BigInt(pool.token1));

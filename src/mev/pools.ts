@@ -61,6 +61,11 @@ const word = (result: SubResult, offset = 0): bigint | null => {
   try { return new AbiReader(result.data).uint(offset); } catch { return null; }
 };
 
+const addressWord = (result: SubResult): string | null => {
+  if (!result.success) return null;
+  try { return new AbiReader(result.data).address(0); } catch { return null; }
+};
+
 /** 从链上读一个代币的符号与精度；读不到（没有代码、不是 ERC-20）返回 null。 */
 export async function readToken(rpc: RpcClient, address: string): Promise<TokenInfo | null> {
   const [decimals, symbol] = await multicall(rpc, [{ target: address, data: selector('decimals()') }, { target: address, data: selector('symbol()') }], 'latest');
@@ -96,12 +101,11 @@ export async function discoverPools(rpc: RpcClient, tokens: readonly string[], f
   const candidates: (Omit<Pool, 'feePpm'> & { feeBps: number })[] = [];
   const seen = new Set<string>();
   found.forEach((result, index) => {
-    if (!result.success) return;
-    let address: string;
-    try { address = new AbiReader(result.data).address(0); } catch { return; }
+    const { factory, token0, token1 } = queries[index]!;
+    const address = addressWord(result);
+    if (address === null) throw new Error(`${factory.label} 工厂的池子地址读取不完整`);
     if (address === ZERO || seen.has(address)) return;
     seen.add(address);
-    const { factory, token0, token1 } = queries[index]!;
     candidates.push({ address, factory: factory.address, kind: factory.kind, token0, token1, feeBps: factory.feeBps });
   });
   // v3 式与 Slipstream 读池子自己的 fee()（Slipstream 的费率可调）；Aerodrome v2 读工厂的 getFee（万分比）；v2 类的费率是
@@ -114,9 +118,9 @@ export async function discoverPools(rpc: RpcClient, tokens: readonly string[], f
   ]), 'latest', timeoutMs);
   const pools: Pool[] = [];
   candidates.forEach((pool, index) => {
-    const fee = word(details[index * 3]!), token0 = word(details[index * 3 + 1]!), token1 = word(details[index * 3 + 2]!);
-    if (fee === null || token0 === null || token1 === null) return;
-    if (token0 !== BigInt(pool.token0) || token1 !== BigInt(pool.token1)) return;
+    const fee = word(details[index * 3]!), token0 = addressWord(details[index * 3 + 1]!), token1 = addressWord(details[index * 3 + 2]!);
+    if (fee === null || token0 === null || token1 === null) throw new Error(`池子 ${pool.address} 的费率或代币地址读取不完整`);
+    if (token0 !== pool.token0 || token1 !== pool.token1) return;
     const feePpm = pool.kind === KIND_V2 ? pool.feeBps * 100 : pool.kind === KIND_AERO_V2 ? Number(fee) * 100 : Number(fee);
     // 费率不合常理（≥ 10%）的池子不用。
     if (!(feePpm >= 0 && feePpm < 100_000)) return;

@@ -218,6 +218,7 @@ export class LiveError extends Error { readonly code: string; readonly status: n
 const MAX_FLATTEN_TRIES = 3, MAX_CLOSE_TRIES = 10, RETRY_MS = 5_000;
 export const MIN_COOLDOWN_MS = 60_000;
 const FINISH_WAIT_NOTE = '等待保存结算，系统会自动重试';
+const FINISH_BLOCK = '有实盘持仓等待保存结算，暂缓开新仓';
 /** 第二腿在等待窗口里最多发这么多笔。 */
 const MAX_HEDGE_SENDS = 8;
 /** 回归平仓前这么多次按保利限价下单；保利滑点最紧这么多基点（再紧容易一条腿成交、另一条没成交）。 */
@@ -345,7 +346,6 @@ export function createLiveTrader(deps: LiveDeps) {
   let sequence = 0, busy = false, dirty = false, reschedulePending = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
   const unsavedDrafts = new WeakSet<LivePosition>();
   const unsavedFinishes = new WeakSet<LivePosition>();
-  let checkingOrders: LivePosition | null = null;
   const skipEventAt = new Map<string, number>();
   const autoBrakes = new Map<string, { reason: string; until: number }>();
   const missHistory = new Map<string, number[]>();
@@ -670,10 +670,12 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const actual = (snapshot: AccountSnapshot, symbol: string) => snapshot.positions.filter(item => item.symbol === symbol).reduce((sum, item) => sum + item.size, 0);
 
-  /** 查一笔结果未知的单；定下来了返回 true。 */
-  async function resolvePending(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, info: LegInfo): Promise<boolean> {
+  /** 查已有的订单，登记已确认成交。超时先停开新仓，等同批查询结束后再把持仓交给人工。 */
+  async function resolvePending(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, info: LegInfo): Promise<string | null> {
     const keys = deps.keys.read().keys, leg = position[pending.leg], venue = leg.venue, age = now() - pending.sentAt;
-    const queried: ResolveOutcome = sane<ResolveOutcome>(keys[venue] ? await deps.trader(venue, keys).resolve(orderOf(pending, info), pending.sentAt, deps.signalFor) : { kind: 'unknown', reason: '凭据已不在' }, pending, info);
+    let queried: ResolveOutcome;
+    try { queried = sane<ResolveOutcome>(keys[venue] ? await deps.trader(venue, keys).resolve(orderOf(pending, info), pending.sentAt, deps.signalFor) : { kind: 'unknown', reason: '凭据已不在' }, pending, info); }
+    catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     const queryNote = queried.kind === 'done' ? '' : queried.reason;
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queryNote };
     if (outcome.kind === 'unknown' && age >= POSITION_CHECK_MS[venue]) {
@@ -694,12 +696,15 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     if (outcome.kind === 'unknown') {
       if (age >= UNKNOWN_STUCK_MS) {
-        if (position.state !== 'stuck') stuck(position, `${VENUE_NAMES[venue]} 有一笔单的结果一直定不下来（${outcome.reason}）`);
-      } else { position.retryAt = now() + RETRY_MS; }
-      return false;
+        const reason = `${VENUE_NAMES[venue]} 有一笔单的结果一直定不下来（${outcome.reason}）`;
+        if (position.pending && position.pendingB) halt(`${title(position)} 需要人工处理：${reason}`);
+        return reason;
+      }
+      position.retryAt = now() + RETRY_MS;
+      return null;
     }
     apply(position, slot, pending, outcome, info, queried.kind === 'done' ? (outcome.confirmSource ?? 'rest') : 'account');
-    return true;
+    return null;
   }
 
   /** 两腿实时可执行价差与预期净利复算：在提交前与发第一腿前拦截已塌缩的假信号。 */
@@ -743,12 +748,13 @@ export function createLiveTrader(deps: LiveDeps) {
       const pendings = ([['pending', position.pending], ['pendingB', position.pendingB ?? null]] as const)
         .filter((item): item is ['pending' | 'pendingB', PendingOrder] => item[1] !== null);
       if (pendings.length) {
-        checkingOrders = position;
-        try {
-          const results = await Promise.allSettled(pendings.map(([slot, pend]) => resolvePending(position, slot, pend, pend.leg === 'a' ? a : b)));
-          for (const result of results) if (result.status === 'rejected') throw result.reason;
-          if (position.pending || position.pendingB) return;
-        } finally { checkingOrders = null; }
+        const results = await Promise.allSettled(pendings.map(([slot, pend]) => resolvePending(position, slot, pend, pend.leg === 'a' ? a : b)));
+        const manualReason = results.map(result => {
+          if (result.status === 'rejected') throw result.reason;
+          return result.value;
+        }).find(reason => reason !== null);
+        if (manualReason) { stuck(position, manualReason); return; }
+        if (position.pending || position.pendingB) return;
         continue;
       }
       if (position.state === 'open') return;
@@ -761,6 +767,11 @@ export function createLiveTrader(deps: LiveDeps) {
         if (position.step === 'a') {
           // 意图落库后没能马上发出（上一轮还在忙、进程重启）：过期、开关已关、配对已不勾选或已停止时作废，不按旧限价补发。
           if (now() - position.openedAt > INTENT_MAX_AGE_MS || !settings.on || !settings.pairs.includes(position.symbol) || runtime.halt) { finish(position, 'not_filled', '开仓意图已过期，没有下单'); return; }
+          // 排队或重启前批准的草稿可能早于另一笔结算。发首腿前按此刻的结算状态及日亏再看一次。
+          if ([...active.values()].some(other => other.finishPending)) { finish(position, 'not_filled', FINISH_BLOCK); return; }
+          if (!unsavedDrafts.has(position) && store.liveNetSince(dayStart(now())) <= -settings.limits.dailyLossUsd) {
+            finish(position, 'not_filled', '当日已实现亏损达到上限，没有下单'); return;
+          }
           const stale = quoteProblem(a, position.a.side, position.plan.limit) ?? (position.plan.bLimit === undefined ? null : quoteProblem(b, position.b.side, position.plan.bLimit));
           const spreadReason = stale ?? marketBrakeProblem(position.symbol, a, b, lead, hedge, leadLeg.side)
             ?? (position.strategy?.check ? liveSpreadProblem(a, b, position.ratio, position.direction, position.strategy) : null);
@@ -1067,6 +1078,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (blocked) return blocked.attention ? act(blocked.reason) : wait(blocked.reason);
     }
     if (open.length >= settings.limits.maxOpen) return wait(`实盘持仓已到上限 ${settings.limits.maxOpen} 笔`);
+    if (open.some(position => position.finishPending)) return act(FINISH_BLOCK);
     const today = dayStart(now());
     if (memo && memo.todayNet?.day !== today) memo.todayNet = { day: today, value: store.liveNetSince(today) };
     const todayNet = memo ? memo.todayNet!.value : store.liveNetSince(today);
@@ -1389,13 +1401,15 @@ export function createLiveTrader(deps: LiveDeps) {
       if (!position) throw new LiveError('not_found', '没有这笔实盘持仓（需要确认文字 DISMISS）', 404);
       if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
       if (position.state !== 'stuck') throw new LiveError('busy', '只有需要人工处理的持仓才能这样结束', 409);
-      if (checkingOrders === position) throw new LiveError('busy', '这笔持仓还有查单正在返回，请稍后确认', 409);
       if (!finish(position, 'dismissed', '已人工处理，按记录到的成交结算')) throw new LiveError('storage_unavailable', FINISH_WAIT_NOTE, 503);
       return { ok: true };
     },
     /** 清除停止与配对暂停。有卡住的持仓时不能恢复。 */
     resume(): { ok: true } {
       if ([...active.values()].some(position => position.state === 'stuck')) throw new LiveError('busy', '还有需要人工处理的实盘持仓，先处理并结束它', 409);
+      if (runtime.halt && [...active.values()].some(position => [position.pending, position.pendingB].some(order => order && now() - order.sentAt >= UNKNOWN_STUCK_MS))) {
+        throw new LiveError('busy', '还有超时订单正在核对，请稍后再恢复', 409);
+      }
       runtime.halt = null; runtime.paused = {}; runtime.singles = {}; autoBrakes.clear(); missHistory.clear(); mismatchStreak = 0; nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
       saveRuntime();
       event(null, '实盘已恢复');

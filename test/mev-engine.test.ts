@@ -695,6 +695,103 @@ test('MEV 部分目录读取：v2 储备缺一项、v3 价格或流动性无法�
   assert.deepEqual(s.store.pools().map(pool => pool.address), pools.slice(0, 2).map(pool => pool.address));
 });
 
+for (const earns of [false, true]) test(`MEV 目录失败重试保留健康环路的${earns ? '机会记录间隔' : '无盈利模拟冷却'}`, async t => {
+  const pools = makePools(), s = setup(t, { pools, profit: earns ? profitable : () => null });
+  const count = () => earns ? s.store.recentOpportunities(60).length : s.engine.views.state().counters.simulated;
+  await s.ready();
+  s.chain.state.poolReply = (address, method) => address === pools[2]!.address && method === selector('getReserves()') ? null : undefined;
+  s.advanceClock(10 * 60_000);
+  await s.step();
+  const failed = s.engine.views.state().directory;
+  assert.match(failed.error ?? '', /读取不完整/);
+  const initial = count();
+  s.advanceClock(26_000);
+  await s.step(); // 失败后第 28 秒，健康环路正常处理。
+  const beforeRetry = count();
+  assert.ok(beforeRetry > initial);
+  await s.step(); // 第 30 秒，目录重试仍然失败。
+  const retried = s.engine.views.state().directory;
+  assert.ok(retried.at! > failed.at!);
+  assert.match(retried.error ?? '', /读取不完整/);
+  await s.step();
+  assert.equal(count(), beforeRetry, '距上次处理只有 4 秒');
+  s.advanceClock(24_000);
+  await s.step();
+  assert.ok(count() > beforeRetry, '满 30 秒后恢复处理');
+});
+
+for (const earns of [false, true]) test(`MEV 环路在模拟中移出后重新加入，不继承旧环路的${earns ? '记录时间' : '冷却时间'}`, async t => {
+  const pools = makePools(true), target = pools[2]!.address, s = setup(t, { pools });
+  let removal: Promise<unknown> | undefined, simulations = 0;
+  s.chain.state.profit = call => {
+    if (call.pools.includes(target)) {
+      simulations++;
+      removal ??= s.engine.views.tokens({ action: 'remove', address: AERO });
+    }
+    return earns ? profitable(call) : null;
+  };
+  await s.ready();
+  assert.ok(removal && simulations > 0);
+  await removal;
+  const count = () => earns ? s.store.recentOpportunities(60).filter(row => row.cycleId.includes(target)).length : simulations;
+  const before = count();
+  await s.engine.views.tokens({ action: 'add', address: AERO });
+  await s.step();
+  await s.step();
+  assert.ok(count() > before, '重新进目录的环路应立即使用当前区块处理');
+});
+
+test('MEV 目录发现不完整：工厂查询、非锚池费率或代币读取失败时保留完整目录并重试', async t => {
+  const pools = makePools(true), s = setup(t, { pools });
+  await s.ready();
+  const before = s.store.pools(), factories = new Set(FACTORIES.map(factory => factory.address));
+  assert.equal(before.length, 4);
+  for (const [address, signature, answer] of [
+    [aeroV2.address, 'getPool(address,address,bool)', null],
+    [factoryNamed('Uniswap v2').address, 'getPair(address,address)', '0x12'],
+    [pools[3]!.address, 'fee()', null],
+    [pools[2]!.address, 'token0()', '0x12'],
+    [pools[3]!.address, 'token1()', '0x' + 'ff'.repeat(32)],
+  ] as const) {
+    s.chain.state.poolReply = (target, method) => target === address && method === selector(signature) ? answer : undefined;
+    s.advanceClock(10 * 60_000);
+    await s.step();
+    assert.match(s.engine.views.state().directory.error ?? '', /读取不完整/, signature);
+    assert.deepEqual(s.store.pools(), before, signature);
+  }
+  s.chain.state.poolReply = target => factories.has(target) ? null : undefined;
+  s.advanceClock(30_000);
+  await s.step();
+  assert.match(s.engine.views.state().directory.error ?? '', /读取不完整/);
+  assert.deepEqual(s.store.pools(), before, '全部工厂读取失败时也不能写成空目录');
+  s.chain.state.poolReply = null;
+  s.advanceClock(28_000);
+  await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.deepEqual(s.store.pools(), before);
+});
+
+test('MEV 目录发现完整：排除自报代币不符或费率过高的池子，工厂全回零地址可写入空目录', async t => {
+  const pools = makePools(true), s = setup(t, { pools });
+  await s.ready();
+  const zero = '0x' + '0'.repeat(64);
+  s.chain.state.poolReply = (address, method) => {
+    if (address === pools[2]!.address && method === selector('token1()')) return zero;
+    if (address === pools[3]!.address && method === selector('fee()')) return '0x' + (100_000).toString(16).padStart(64, '0');
+    return undefined;
+  };
+  s.advanceClock(10 * 60_000);
+  await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.deepEqual(s.store.pools().map(pool => pool.address), pools.slice(0, 2).map(pool => pool.address));
+  const factories = new Set(FACTORIES.map(factory => factory.address));
+  s.chain.state.poolReply = target => factories.has(target) ? zero : undefined;
+  s.advanceClock(10 * 60_000);
+  await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.deepEqual(s.store.pools(), []);
+});
+
 for (const fails of [false, true]) test(`MEV 目录刷新期间移出代币：${fails ? '失败' : '成功'}应答到达后，内存和磁盘均保留最新白名单`, async t => {
   const s = setup(t);
   await s.ready();

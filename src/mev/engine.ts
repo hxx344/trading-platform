@@ -103,6 +103,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   let lagging = false, lastError: string | null = null, lastOkAt = 0;
   let pools: Pool[] = store.pools(), cycles: Cycle[] = [], directoryAt = 0, directoryError: string | null = null, directoryStale = true;
   let states = new Map<string, PoolState>(), prices = new Map<string, number>(), usable = new Set<string>();
+  let cycleIds = new Set<string>();
   const recordedAt = new Map<string, number>(), cooldownUntil = new Map<string, number>();
   const counters = { blocks: 0, candidates: 0, simulated: 0 };
 
@@ -195,7 +196,18 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
 
   /** 只留两种代币都在白名单里的池子。 */
   const allowedPools = (list: readonly Pool[]): Pool[] => { const allowed = new Set(store.tokens().map(token => token.address)); return list.filter(pool => allowed.has(pool.token0) && allowed.has(pool.token1)); };
-  const rebuildCycles = (): void => { cycles = enumerateCycles(pools, START_TOKENS.map(token => token.address)); cooldownUntil.clear(); recordedAt.clear(); };
+  function rebuildCycles(): void {
+    cycles = enumerateCycles(pools, START_TOKENS.map(token => token.address));
+    cycleIds = new Set(cycles.map(cycle => cycle.id));
+    for (const times of [cooldownUntil, recordedAt]) {
+      for (const id of times.keys()) if (!cycleIds.has(id)) times.delete(id);
+    }
+  }
+
+  // 模拟或估费期间路径可能被移出白名单，迟到结果不能重新登记它的限速时间。
+  function setCycleTime(times: Map<string, number>, id: string, at: number): void {
+    if (cycleIds.has(id)) times.set(id, at);
+  }
 
   /** 目录刷新用的节点：每个成功的应答都算节点可用。刷新要发十来批请求，整轮可能超过 RPC_DOWN_HALT_MS，不能被当成节点失联而停实盘。 */
   const directoryRpc: RpcClient = {
@@ -243,7 +255,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       // 整份读取成功后才替换目录，错误保留到下一次完整刷新。
       directoryError = errorText(error);
     }
-    // 刷新失败沿用的旧目录、刷新期间白名单又变了的新目录，都按此刻的白名单过滤：移出的代币立即不再参与。
+    // 沿用旧目录时也按当前白名单过滤，移出的代币立即不再参与。
     pools = allowedPools(pools);
     rebuildCycles();
     directoryAt = now();
@@ -284,7 +296,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     const target = { executor, operator, cycle, deadlineBlock: BigInt(block.number + DEADLINE_BLOCKS), block: toQuantity(block.number) };
     counters.simulated++;
     const { best } = await bestSize(rpc, target, startUsd, start.decimals, settings.maxNotionalUsd);
-    if (!best) { cooldownUntil.set(cycle.id, now() + UNPROFITABLE_COOLDOWN_MS); return; }
+    if (!best) { setCycleTime(cooldownUntil, cycle.id, now() + UNPROFITABLE_COOLDOWN_MS); return; }
     const costs = await estimateCosts(rpc, target, best.amountIn, chainId);
     if (!costs) return;
     const open = store.openTxs();
@@ -304,7 +316,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     };
     const record = (outcome: StoredOpportunity['outcome'], reason: string | null): void => {
       if (at - (recordedAt.get(cycle.id) ?? 0) < RECORD_EVERY_MS) return;
-      recordedAt.set(cycle.id, at);
+      setCycleTime(recordedAt, cycle.id, at);
       store.addOpportunity({ ...entry, outcome, reason });
     };
     if (!plan.ok) return record('thin', plan.reason);
@@ -333,7 +345,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     // 先入库再发送：进程在两步之间退出时，重启后这笔按结果不明核对，不会凭空多出一笔不在台账里的交易。
     store.transaction(() => {
       const opportunityId = store.addOpportunity({ ...entry, outcome: 'sent', reason: null });
-      recordedAt.set(cycle.id, at);
+      setCycleTime(recordedAt, cycle.id, at);
       store.recordTx({ hash: signed.hash, nonce: account!.nonce, raw: signed.raw, createdAt: at, deadlineBlock: block.number + DEADLINE_BLOCKS, maxFeePerGas: plan.maxFeePerGas,
         maxPriorityFeePerGas: plan.maxPriorityFeePerGas, worstCostWei: plan.worstCostWei, opportunityId, start: cycle.start, path: entry.path, expectedProfit: best.profit });
     });

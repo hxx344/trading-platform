@@ -2638,8 +2638,9 @@ test('终态写入和 COMMIT 失败：持仓继续占用，重试或重启只结
   }
 });
 
-test('人工结束等待两腿在途核对完毕，历史保留迟到的成交和另一笔未知单的编号', async t => {
-  const h = harness(t), live = h.boot(), s = h.s;
+for (const restart of [false, true]) test(`人工结束等待两腿在途核对完毕，保留迟到成交和未知单编号（${restart ? '核对期间重启' : '原进程'}）`, async t => {
+  const h = harness(t), s = h.s;
+  let live = h.boot();
   h.enable(live, [NVDA]);
   await h.open(live, NVDA);
   s.place.lighter.push(lost()); s.place.entropy.push(lost('all'));
@@ -2650,12 +2651,18 @@ test('人工结束等待两腿在途核对完毕，历史保留迟到的成交�
   s.resolveGate.entropy = new Promise(resolve => { release = resolve; });
   s.resolve.entropy.push(done(1, 100));
   live.tick();
-  try {
-    await waitUntil(() => h.position(live).state === 'stuck');
-    assert.deepEqual(liveError(() => live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' })), ['busy', 409]);
-    assert.equal(h.trades(live).length, 0);
-  } finally { release(); }
+  await waitUntil(() => s.reads.includes('lighter'));
+  assert.equal(h.store.liveActive()[0]!.state, 'closing', '另一侧仍在查单时不能持久转人工');
+  assert.deepEqual(liveError(() => live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' })), ['busy', 409]);
+  assert.equal(h.trades(live).length, 0);
+  if (restart) {
+    // 原进程退出前的响应不再送达。新进程按原有编号重查两侧。
+    delete s.resolveGate.entropy;
+    live = h.boot();
+    live.tick();
+  } else release();
   await live.idle();
+  assert.equal(h.store.liveActive()[0]!.state, 'stuck');
   live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' });
   const trade = h.trades(h.boot())[0]!;
   assert.equal(trade.b.exitQty, 1);
@@ -2689,4 +2696,52 @@ test('人工确认首次写入也失败时保留待收尾，重启只承接已�
     assert.equal(h.trades(live)[0]!.closeReason, 'dismissed');
     assert.equal(h.s.sent.length, 0);
   }
+});
+
+test('已成交亏损等待结算时独立配对也不开仓，结算后按已提交的日亏继续拦截', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA, GOLD], { maxOpen: 3, dailyLossUsd: 10 });
+  await h.open(live, NVDA);
+  const prepared = live.prepare(GOLD, sig('a_rich', 100), sample(GOLD.key, s.clock, 200.6, 100, 2));
+  assert.equal(typeof prepared, 'function');
+  s.quotes.set('lighter:NVDA', { bid: 130, ask: 130.02 });
+  s.place.lighter.push(fill(1, 130));
+  const event = h.store.event;
+  const fail = t.mock.method(h.store, 'event', (...args: Parameters<typeof event>) => {
+    if (args[3].startsWith('实盘平仓')) throw new Error('模拟短暂写入故障');
+    event(...args);
+  });
+  const closing = h.closeSignal(live, NVDA, 'manual');
+  const queued = live.prepare(GOLD, sig('a_rich', 100), sample(GOLD.key, s.clock, 200.6, 100, 2));
+  assert.equal(typeof queued, 'function');
+  if (typeof queued === 'function') queued();
+  assert.ok(h.store.liveActive().some(row => row.symbol === GOLD.key && row.step === 'a'));
+  await closing;
+  assert.match(h.trades(live).find(row => row.symbol === GOLD.key)!.note, /等待保存结算/);
+  assert.equal(h.store.liveNetSince(T0), 0);
+  assert.equal(h.position(live).finishPending?.reason, 'manual');
+  fail.mock.restore();
+  assert.match(live.blocker(GOLD, 100)!.reason, /等待保存结算/);
+  assert.match((await h.open(live, GOLD))!, /等待保存结算/);
+  if (typeof prepared === 'function') prepared();
+  await live.idle();
+  assert.equal(s.sent.length, 4, '预先准备的信号也不能跨过待结算的亏损');
+  await h.step(live, RETRY_MS);
+  assert.ok(h.store.liveNetSince(T0) < -10);
+  assert.match((await h.open(live, GOLD))!, /当日已实现亏损/);
+  assert.equal(s.sent.length, 4);
+});
+
+test('排队中的首腿发送前复核刚提交的平仓亏损', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA, GOLD], { maxOpen: 2, dailyLossUsd: 10 });
+  await h.open(live, NVDA);
+  s.quotes.set('lighter:NVDA', { bid: 130, ask: 130.02 });
+  s.place.lighter.push(fill(1, 130));
+  const closing = h.closeSignal(live, NVDA, 'manual');
+  assert.equal(commit(live.prepare(GOLD, sig('a_rich', 100), sample(GOLD.key, s.clock, 200.6, 100, 2))), null);
+  await closing;
+  assert.match(h.trades(live).find(row => row.symbol === GOLD.key)!.note, /当日已实现亏损/);
+  assert.equal(h.store.liveActive().length, 0);
+  assert.equal(s.sent.length, 4);
 });

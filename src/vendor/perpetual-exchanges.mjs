@@ -126,7 +126,7 @@ export function classifyMarketIdentity(exchange, rawBase, metadata = {}) {
   // The official TradFi product mirrors the underlying US share price. Only
   // these four share contracts have also been independently matched to Entropy.
   // https://www.bybit.com/en/learn/bybit-tradfi/bybit-tradfi-perpetuals
-  if (exchange === 'bybit' && VERIFIED_US_SHARES.has(raw) && metadata.symbolType === 'stock' && metadata.marketRegion === 'US' && metadata.underlyingTicker === raw && !metadata.isPreListing) return { base: `EQUITY:${raw}`, displayBase: raw, assetClass: 'equity', multiplier: 1, comparable: true, contractUnit: '每股', identitySource: 'Bybit US stock perpetual share-price specification + instrument underlyingTicker; matched to Entropy share contract' };
+  if (exchange === 'bybit' && VERIFIED_US_SHARES.has(raw) && metadata.symbol === `${raw}USDT` && metadata.symbolType === 'stock' && metadata.marketRegion === 'US' && metadata.underlyingTicker === raw && !metadata.isPreListing) return { base: `EQUITY:${raw}`, displayBase: raw, assetClass: 'equity', multiplier: 1, comparable: true, contractUnit: '每股', identitySource: 'Bybit US stock perpetual share-price specification + instrument underlyingTicker; matched to Entropy share contract' };
   const equity = equityIdentity(exchange, raw, metadata);
   if (equity) return equity;
   let classification = 'crypto', identitySource;
@@ -260,7 +260,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       return assertArray(data.data, exchangeId)
         .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && STABLE_QUOTES.has(row.quoteCoin))
         // RWA rows carry no stock / commodity / index field: keep only the verified share contracts.
-        .map(row => ({ row, identity: row.isRwa === 'YES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : {} })).filter(item => item.identity)
+        .map(row => ({ row, identity: row.isRwa !== 'YES' ? {} : productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null })).filter(item => item.identity)
         .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
     if (results.every(result => result.status === 'rejected')) throw results[0].reason;

@@ -88,6 +88,10 @@ const rows = results.flat();
 // 是否同一标的仍由下面的价格核对决定。
 const hints = new Map(rows.filter(row => row.venue === 'bybit' && row.ticker !== row.canonical).map(row => [row.ticker, row.canonical]));
 for (const row of rows) if (row.venue !== 'bybit' && hints.has(row.canonical)) row.canonical = hints.get(row.canonical);
+// 各所写法不同、上面的对应覆盖不到的同一只股票，人工登记到 Bybit 的官方代码；同样要过价格核对。
+// GIGADEV：Binance（HK_EQUITY）、OKX、Gate 的写法，Bybit、Bitget 写 GIGADEVICE（03986）。
+const ALIASES = new Map([['GIGADEV', '03986']]);
+for (const row of rows) if (row.venue !== 'bybit' && ALIASES.has(row.canonical)) row.canonical = ALIASES.get(row.canonical);
 // 官方目录同时给出「股票 / ETF」类别和上市地区的交易所，作为每个代码的身份锚点。
 const anchored = new Map();
 for (const row of rows) if (row.region) anchored.set(row.canonical, (anchored.get(row.canonical) ?? new Set()).add(row.region));
@@ -96,16 +100,18 @@ for (const row of rows) if (row.stripped && !anchored.has(row.canonical) && anch
 const groups = new Map();
 for (const row of rows) groups.set(row.canonical, [...(groups.get(row.canonical) ?? []), row]);
 const median = values => { const sorted = [...values].sort((a, b) => a - b), half = sorted.length >> 1; return sorted.length % 2 ? sorted[half] : (sorted[half - 1] + sorted[half]) / 2; };
-const verified = Object.fromEntries(venues.map(venue => [venue, new Map()])), rejected = [], accepted = [];
+const verified = Object.fromEntries(venues.map(venue => [venue, new Map()])), rejected = [], accepted = [], unanchored = [];
 for (const [canonical, members] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
   const regions = anchored.get(canonical);
-  if (!regions) continue; // 没有官方类别与地区佐证的代码保持隔离。
   if (new Set(members.map(row => row.venue)).size < 2) continue;
+  if (!regions) { unanchored.push(canonical); continue; } // 没有官方类别与地区佐证的代码保持隔离。
   const describe = () => members.map(row => `${row.venue}:${row.symbol}@${row.price ?? '无盘口'}`).join(' ');
   if (regions.size > 1) { rejected.push(`${canonical} 各所标注的上市地区不一致（${[...regions].join('、')}）：${describe()}`); continue; }
   const priced = members.filter(row => row.price !== null && row.price !== undefined);
   const center = priced.length ? median(priced.map(row => row.price)) : null;
-  const passing = members.filter(row => row.price && center && Math.abs(row.price / center - 1) <= TOLERANCE);
+  // 只有两个报价时中位数是两者的均值，各偏一半也能通过，改为直接比两者之差。
+  const spread = priced.length === 2 ? Math.abs(priced[0].price / priced[1].price - 1) : 0;
+  const passing = spread > TOLERANCE ? [] : members.filter(row => row.price && center && Math.abs(row.price / center - 1) <= TOLERANCE);
   const passingVenues = new Set(passing.map(row => row.venue));
   if (passingVenues.size < 2 || !passing.some(row => row.region)) { rejected.push(`${canonical} 价格对不上或没有锚点通过：${describe()}`); continue; }
   if (passing.length !== members.length) rejected.push(`${canonical} 部分交易所未通过（中位数 ${center}）：${describe()}`);
@@ -126,7 +132,7 @@ for (const { name, passing } of accepted) {
 const encode = map => [...map].sort(([a], [b]) => a.localeCompare(b)).map(([symbol, canonical]) => `${symbol}=${canonical}`).join(' ');
 const body = `// 由 scripts/perpetual-equities.mjs 生成，不要手改；重新核对时重跑脚本。
 // 各交易所里已核对为同一只股票或 ETF、按每股报价的永续合约：代码须在给出官方「股票 / ETF」类别和上市地区的交易所
-// （Binance、Bybit、Aster）有记录，且各所买卖中间价相对中位数的偏离不超过 ${TOLERANCE * 100}%。按合约放行，写法「该所合约名=共用代码」；
+// （Binance、Bybit、Aster）有记录，且各所价格（买卖中间价；Lighter 与 rh-Lighter 用标记价）相对中位数的偏离不超过 ${TOLERANCE * 100}%。按合约放行，写法「该所合约名=共用代码」；
 // Bybit 的官方 underlyingTicker 与共用代码不同时写成「合约名=共用代码=underlyingTicker」。
 // 核对时间 ${new Date().toISOString()}；共 ${accepted.filter(group => names.get(group.name) === 1).length} 个代码。
 const CONTRACTS = {
@@ -148,4 +154,5 @@ for (const venue of venues) {
   console.log(`${venue}: ${now.size} 个${previous ? `，新增 ${added.length}${added.length ? `（${added.join(' ')}）` : ''}，移除 ${removed.length}${removed.length ? `（${removed.join(' ')}）` : ''}` : ''}`);
 }
 console.log(`\n未通过 ${rejected.length} 条：\n${rejected.join('\n')}`);
+console.log(`\n至少两家有、但 Binance、Bybit、Aster 都没给出类别与地区而没有核对的代码 ${unanchored.length} 个：${unanchored.join(' ')}`);
 if (!check) { writeFileSync(TARGET, body); console.log(`\n已写入 ${TARGET}`); }

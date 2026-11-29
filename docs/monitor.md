@@ -1228,20 +1228,21 @@ Anthropic、原油、海力士的价差图会在当前站点的浏览器中保�
 
 **起因**：合约价差页的排名里没有 SOXL。采集器把各所标为股票、ETF、RWA 的合约都归成平台独立标的（如 `GATE:STOCKS:SOXL`），只有 Bybit 上的 SNDK、NBIS、GPRO、IONQ 与 rh-Lighter、Entropy 手工核对过的名单按 `EQUITY:<代码>` 配对；Bitget 的 RWA 合约在发现阶段就丢弃。SOXL 在 Binance、Bybit、OKX、Bitget、Gate、Aster、Lighter、rh-Lighter 都有永续，却配不出任何组合。
 
-**用户可见的变化**：合约价差页的价格套利、资金费套利排名里多出股票与 ETF 的跨所组合（本次核对通过 302 只），类别为「股票」；港股、韩股、A 股显示各所常用的名字（XIAOMI、SKHYNIX）；一腿在 rh-Lighter 或 Entropy 的组合仍显示为「未分类」（这两处的合约目录不带类别字段，沿用原样）。Bitget 多采约 270 个股票合约的盘口。没有通过核对的合约照旧只在「全部报价」里单独一行。CrossEx 对冲预填仍只支持加密资产。
+**用户可见的变化**：合约价差页的价格套利、资金费套利排名里多出股票与 ETF 的跨所组合（本次核对通过 301 只），类别为「股票」；港股、韩股、A 股显示各所常用的名字（XIAOMI、SKHYNIX）；一腿在 rh-Lighter 或 Entropy 的组合仍显示为「未分类」（这两处的合约目录不带类别字段，沿用原样）。Bitget 多采约 270 个股票合约的盘口。没有通过核对的合约照旧只在「全部报价」里单独一行。CrossEx 对冲预填仍只支持加密资产。
 
 **做法**
 
 - 一个合约归到 `EQUITY:<代码>` 需要两个条件同时成立，任一不成立就保持隔离：
-  1. 该所当前的官方目录仍把它标为股票类：Binance `TRADIFI_PERPETUAL` 且 `underlyingType` 为 `EQUITY`、`HK_EQUITY`、`KR_EQUITY`、`CN_EQUITY`；Bybit `symbolType` 为 `stock` 或 `ETF`、有 `marketRegion`、`underlyingTicker` 与核对时记下的一致且不是预上市；Aster `symbolType=1`、`underlyingSubType` 含 `STOCK` 或 `ETF` 且不含 pre-launch；OKX `instCategory=3`、`ruleType=normal`、`ctMult=1`、`ctValCcy` 就是该代码、合约名就是「代码-结算币-SWAP」；Gate `contract_type=stocks` 且 `is_pre_market=false`；Bitget `isRwa=YES`；Lighter 与 rh-Lighter `funding_premium_multiplier=50`、`multiplier=1`、`quote_multiplier=1`。Entropy 的目录没有类别字段，只有条件 2（见已知局限）。
+  1. 该所当前的官方目录仍把它标为股票类：Binance `TRADIFI_PERPETUAL` 且 `underlyingType` 为 `EQUITY`、`HK_EQUITY`、`KR_EQUITY`、`CN_EQUITY`；Bybit `symbolType` 为 `stock` 或 `ETF`、有 `marketRegion`、`underlyingTicker` 与核对时记下的一致且不是预上市；Aster `symbolType=1`、`underlyingSubType` 含 `STOCK` 或 `ETF` 且不含 pre-launch；OKX `instCategory=3`、`ruleType=normal`、`ctMult=1`、合约名就是「`ctValCcy`-结算币-SWAP」；Gate `contract_type=stocks` 且 `is_pre_market=false`；Bitget `isRwa=YES` 且在 USDT 合约目录里；Lighter 与 rh-Lighter `funding_premium_multiplier=50`、`multiplier=1`、`quote_multiplier=1`。Entropy 的目录没有类别字段，只有条件 2（见已知局限）。
   2. （交易所，合约名）在核对清单 `src/vendor/perpetual-equities.mjs` 里。清单按合约放行，不按代码：同一只股票后来新上的别的计价币合约（如 Bitget 的 USDC 合约）不在清单里，保持隔离，重新核对后才配对。
-- 清单由 `scripts/perpetual-equities.mjs` 生成：读 9 家交易所的公开目录与买卖一档，按代码分组。一个代码要进清单，须在给出官方类别**和**上市地区的交易所（Binance、Bybit、Aster）有记录、各所标注的地区一致、至少两家交易所的中间价相对中位数偏离不超过 3%；只有通过的那几个合约进清单。每股口径不一致（按 0.1 股、按市值计价）或同名不同标的会远超 3%。
-- 归并规则：Bybit 的官方 `underlyingTicker` 是分组依据。与加密货币重名的代码（Bybit 的 `AMDSTOCK`、`BBX` 分别对应 `AMD`、`BB`）按它归并，别的交易所用同一个合约代码（Binance、Aster 的 `BBX`）时归到同一组；Bitget 的 `STOCK` 后缀同样处理。是否同一标的仍由价格决定。港股、韩股、A 股的官方代码是数字（小米 `01810`、海力士 `000660`），页面上的名字改用各所最常用的写法；Bybit 的行在清单里另记官方代码（`XIAOMIUSDT=XIAOMI=01810`），运行时按它确认合约没有换标的。两组不同的标的落到同一个名字时都不放行。
+- 清单由 `scripts/perpetual-equities.mjs` 生成：读 9 家交易所的公开目录与价格（买卖一档的中间价；Lighter、rh-Lighter 的目录接口不带盘口，用标记价），按代码分组。一个代码要进清单，须在给出官方类别**和**上市地区的交易所（Binance、Bybit、Aster）有记录、各所标注的地区一致、至少两家交易所的价格相对中位数偏离不超过 3%（只有两个报价时直接比两者之差，同样不超过 3%）；只有通过的那几个合约进清单。每股口径不一致（按 0.1 股、按市值计价）或同名不同标的会远超 3%。
+- 归并规则：Bybit 的官方 `underlyingTicker` 是分组依据。与加密货币重名的代码（Bybit 的 `AMDSTOCK`、`BBX` 分别对应 `AMD`、`BB`）按它归并，别的交易所用同一个合约代码（Binance、Aster 的 `BBX`）时归到同一组；Bitget 的 `STOCK` 后缀同样处理。是否同一标的仍由价格决定。港股、韩股、A 股的官方代码是数字（小米 `01810`、海力士 `000660`），页面上的名字改用各所最常用的写法；Bybit 的行在清单里另记官方代码（`XIAOMIUSDT=XIAOMI=01810`），运行时按它确认合约没有换标的。两组不同的标的落到同一个名字时都不放行。各所写法不同、Bybit 的合约代码也对不上的同一只股票，在生成脚本的 `ALIASES` 里人工登记到官方代码，同样要过价格核对；目前一条：Binance、OKX、Gate 的 `GIGADEV` 与 Bybit、Bitget 的 `GIGADEVICE`（`03986`）。
 - Bitget 的 RWA 合约没有股票、商品、指数的区分字段，只收清单里的，其余照旧不收。rh-Lighter 与 Entropy 原有的手工名单（每股、加密、Pre-IPO）优先，清单只补充它们没列的合约。rh-Lighter 的 SPCX 从 Pre-IPO 名单移出：该所现在把它放在 RWA 资金费档（`funding_premium_multiplier=50`，Pre-IPO 是 1），Binance、Bybit、Aster 都标为已上市美股且每股价格一致。SHEIN 只有 Bybit 一家给出类别与地区（港股 `00625`），rh-Lighter 上仍留在 Pre-IPO 名单保持隔离，其余五家按清单配对。
+- 原有四只 Bybit 美股的手工路径同样只认 `<代码>USDT` 这一个合约。
 - 配对后的合约形状与原有四只 Bybit 美股一致（`assetClass: 'equity'`、`multiplier: 1`、`contractUnit: '每股'`）。Aster 的 RWA 吃单费率对配对后的股票合约照旧适用。
 - 代码位置：`classifyMarketIdentity` 里的 `equityIdentity`（`src/vendor/perpetual-exchanges.mjs`）、rh-Lighter 与 Entropy 的发现（`src/vendor/perpetual-additional-exchanges.mjs`）。页面没有改动。
 
-**核对结果（2026-11-29 20:39 UTC，周日美股休市，合约照常交易）**：Binance 231、Bybit 297、Aster 126、OKX 219、Bitget 269、Gate 284、Lighter 63、rh-Lighter 36、Entropy 14 个合约，合计 302 只，每只至少两家。唯一未通过的是 ANTA：Bybit 的 ANTA 是美股 Antalpha（约 1.23），Gate 的 ANTA 约 10.48，是另一个标的，两边都保持隔离。随后用 `--check` 复跑，清单无增减。用改后的代码对真实公开目录跑合约发现：SOXL 在 8 家交易所的 9 个合约归到 `EQUITY:SOXL`，302 只都至少有两家可配对（rh-Lighter 实际配对 35 个，SHEIN 按上面的规则隔离）。
+**核对结果（2026-11-29 20:51 UTC，周日美股休市，合约照常交易）**：Binance 231、Bybit 297、Aster 126、OKX 219、Bitget 269、Gate 284、Lighter 63、rh-Lighter 36、Entropy 14 个合约，合计 301 只，每只至少两家。其中 28 只只有「Bybit 加一家不带地区字段的交易所」两个合约，同名不同标的只靠这一次价格比对排除。另有 87 个代码至少两家有、但三家锚点交易所都没给出类别与地区，没有核对（多为商品、外汇、指数，也有 SBUX、MS、BIDU 等股票），脚本运行时会列出。唯一未通过的是 ANTA：Bybit 的 ANTA 是美股 Antalpha（约 1.23），Gate 的 ANTA 约 10.48，是另一个标的，两边都保持隔离。随后用 `--check` 复跑，清单无增减。用改后的代码对真实公开目录跑合约发现：SOXL 在 8 家交易所的 9 个合约归到 `EQUITY:SOXL`，各组都至少有两家可配对（rh-Lighter 实际配对 35 个，SHEIN 按上面的规则隔离）。
 
 **维护**：交易所新上的股票合约不会自动配对，页面上表现为“全部报价里有、排名里没有”。重新核对：
 
@@ -1255,9 +1256,9 @@ node scripts/perpetual-equities.mjs           # 重写清单，随后跑 test/pe
 - 清单是某一时刻、单次盘口快照的核对结果，运行时没有“同组价格偏离过大就拆开”的保护。之后某家交易所在拆股、合股时调整得比别家晚，或把合约换给另一个标的而类别字段不变，排名里会出现一个很大的假价差，直到重新生成清单。看到股票组合的价差明显离谱时先按这个原因排查。本次核对在周日做，待在美股交易时段再跑一次 `--check` 确认结果一致（未做）。
 - Entropy 的合约只凭清单放行，没有第二个条件：该所把某个 `io:` 合约换成别的标的时，这里发现不了。当前 14 个。
 - 美股休市时各所股票合约的盘口是否照常更新没有逐所实测；盘口停更的一腿按采集器原有的新鲜度规则处理，这里没有另加判断。
-- 不在范围内：商品、外汇、指数、Pre-IPO 合约仍按平台隔离；Kraken 的股票合约（`tradfi` 行）仍不采集；Hyperliquid 原生市场没有股票；港股、韩股、A 股里各所代码写法不同、Bybit 又没有对应合约的，只有同名的几家互相配对。同一家公司的不同证券分开成组：海力士的 `SKHYNIX`（韩国本地股，Binance 标 `KR_EQUITY`，约 885）与 `SKHY`（Binance 标 `EQUITY`，约 125）各自组内配对，互不配对。
+- 不在范围内：商品、外汇、指数、Pre-IPO 合约仍按平台隔离；Kraken 的股票合约（`tradfi` 行）仍不采集；Hyperliquid 原生市场没有股票；各所代码写法不同、Bybit 的合约代码又对不上、`ALIASES` 里也没登记的同一只股票，只有同名的几家互相配对（漏配，不是错配）。同一家公司的不同证券分开成组：海力士的 `SKHYNIX`（韩国本地股，Binance 标 `KR_EQUITY`，约 885）与 `SKHY`（Binance 标 `EQUITY`，约 125）各自组内配对，互不配对。
 - 股票合约的吃单费率只有 Bitget、Aster、Lighter、rh-Lighter、Entropy 有来源，其余交易所的净价差按费率未知处理，同原有的四只美股。
 
-**测试**：`test/perpetual/equities.test.mjs`（各所 SOXL 行归并；类别字段、乘数变化后退回隔离；清单外的计价币与合约名保持隔离；不在清单的代码与 ANTA 保持隔离；Bybit 别名；港股常用名与官方数字代码；原有四只美股；Bitget 只收清单内的 RWA 合约；Aster 费率；rh-Lighter 与 Entropy 的名单优先级；清单格式与“每个代码至少两家”）。用替身应答，不连真实交易所。
+**测试**：生成脚本的分组、归并、命名与拒绝逻辑没有自动化测试（脚本直接读真实接口），靠生成后的清单格式用例、`--check` 复跑与真实目录冒烟核对。`test/perpetual/equities.test.mjs`（各所 SOXL 行归并；类别字段、乘数变化后退回隔离；清单外的计价币与合约名保持隔离；不在清单的代码与 ANTA 保持隔离；Bybit 别名；港股常用名与官方数字代码；原有四只美股；Bitget 只收清单内的 RWA 合约；Aster 费率；rh-Lighter 与 Entropy 的名单优先级；清单格式与“每个代码至少两家”）。用替身应答，不连真实交易所。
 
 **影响面（R2）**：只改公开合约目录的归类与 Bitget 的采集范围，不碰凭据、下单与数据库结构。其它模块按交易所合约名读采集器的盘口（原油、海力士、金油），不依赖这里的标的命名。回滚：`sudo bash install.sh --version v0.127.1`，不需要改配置；回滚后这些合约恢复为平台独立标的，升级期间对股票组合登记的持仓跟踪记录可能因合约身份变化而无法继续估算（未实测），届时删除后重建。

@@ -84,7 +84,11 @@ test('港股、韩股用常用名配对，Bybit 仍按核对时的官方数字�
 });
 
 test('原有的四只 Bybit 美股仍可配对', () => {
-  for (const ticker of ['SNDK', 'NBIS', 'GPRO', 'IONQ']) assert.equal(classifyMarketIdentity('bybit', ticker, { symbolType: 'stock', marketRegion: 'US', underlyingTicker: ticker, isPreListing: false }).base, `EQUITY:${ticker}`);
+  for (const ticker of ['SNDK', 'NBIS', 'GPRO', 'IONQ']) {
+    const row = { symbol: `${ticker}USDT`, symbolType: 'stock', marketRegion: 'US', underlyingTicker: ticker, isPreListing: false };
+    assert.equal(classifyMarketIdentity('bybit', ticker, row).base, `EQUITY:${ticker}`);
+    assert.equal(classifyMarketIdentity('bybit', ticker, { ...row, symbol: `${ticker}PERP` }).comparable, false);
+  }
 });
 
 test('Bitget：RWA 合约只收清单里的并按每股配对，其余照旧不收；普通合约不变', async () => {
@@ -107,10 +111,10 @@ test('Aster：配对后的股票合约保留 RWA 费率', async () => {
 test('rh-Lighter 与 Entropy：清单补充每股合约，手工核对过的 Pre-IPO 与加密名单优先', async () => {
   const detail = (symbol, market_id, funding_premium_multiplier = 50, multiplier = 1) => ({ symbol, market_id, market_type: 'perp', status: 'active', taker_fee: '0.0000', funding_premium_multiplier, multiplier, quote_multiplier: 1 });
   assert.equal(verifiedEquityTicker('rh-lighter', 'SOXL'), 'SOXL');
-  const rh = await discoverMarkets('rh-lighter', { fetchImpl: async () => json({ code: 200, order_book_details: [detail('SOXL', 1), detail('NVDA', 2), detail('SPCX', 3), detail('BTC', 4, 100), detail('NOTLISTED', 5), detail('PLTR', 6, 1), detail('SHEIN', 7), detail('GOOG', 8, 50, 10)] }) });
+  const rh = await discoverMarkets('rh-lighter', { fetchImpl: async () => json({ code: 200, order_book_details: [detail('SOXL', 1), detail('NVDA', 2), detail('SPCX', 3), detail('BTC', 4, 100), detail('NOTLISTED', 5), detail('PLTR', 6, 1), detail('SHEIN', 7), detail('AMC', 8, 50, 10), detail('ASTS', 9)] }) });
   assert.deepEqual(Object.fromEntries(rh.map(market => [market.symbol, [market.base, market.comparable]])), {
     SOXL: ['EQUITY:SOXL', true], NVDA: ['EQUITY:NVDA', true], SPCX: ['EQUITY:SPCX', true], BTC: ['BTC', true],
-    NOTLISTED: ['RH-LIGHTER:NOTLISTED:CONTRACT', false], PLTR: ['RH-LIGHTER:PLTR:CONTRACT', false], SHEIN: ['RH-LIGHTER:SHEIN:PREIPO', false], GOOG: ['RH-LIGHTER:GOOG:CONTRACT', false],
+    NOTLISTED: ['RH-LIGHTER:NOTLISTED:CONTRACT', false], PLTR: ['RH-LIGHTER:PLTR:CONTRACT', false], SHEIN: ['RH-LIGHTER:SHEIN:PREIPO', false], AMC: ['RH-LIGHTER:AMC:CONTRACT', false], ASTS: ['EQUITY:ASTS', true],
   });
   const universe = ['io:NVDA', 'io:SNDK', 'io:OAI', 'io:NOTLISTED'].map(name => ({ name, deployerFeeScale: '1.0', growthMode: 'disabled' }));
   const entropy = await discoverMarkets('entropy', { fetchImpl: async () => json({ universe, collateralToken: 0 }) });

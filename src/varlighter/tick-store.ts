@@ -1,4 +1,6 @@
 // 实盘逐笔一档录制库（docs/dexspread.md 第 30 节）：独立文件 ticks.sqlite，只加不改，写入方只有录制工作线程。
+import { statfsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export const TICK_DB_FILE = 'ticks.sqlite';
@@ -20,6 +22,11 @@ export interface SignalRow {
   aBid: number | null; aAsk: number | null; bBid: number | null; bAsk: number | null;
 }
 export interface SignalRecord extends SignalRow { id: number }
+
+/** 库文件所在磁盘的剩余字节数；读不到为 null。 */
+export function freeBytesOf(file: string): number | null {
+  try { const stat = statfsSync(dirname(file)); return Number(stat.bavail) * Number(stat.bsize); } catch { return null; }
+}
 
 const num = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
 
@@ -149,7 +156,7 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 /** 写入与清理的共同逻辑：工作线程与进程内写入（测试）都用它。任何一步出错只体现在应答与日志里，不抛出。 */
 export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * 86_400_000,
   /** 库所在磁盘的剩余字节数；读不到返回 null（这时只按库的大小判断）。 */ freeBytes: () => number | null = () => null, minFreeBytes = TICK_MIN_FREE_BYTES) {
-  let full = false, bytes: number | null = null, fullLogAt = -Infinity;
+  let full = false, tooBig = false, diskLow = false, bytes: number | null = null, fullLogAt = -Infinity;
   return {
     write(batch: TickBatch): TickAck {
       let written = 0, signals = 0, error: string | null = null;
@@ -166,7 +173,9 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
         bytes = store.bytes();
         let free: number | null = null;
         try { free = freeBytes(); } catch { free = null; }
-        const tooBig = bytes > (full ? maxBytes * 0.9 : maxBytes), diskLow = free !== null && free < (full ? minFreeBytes * 1.1 : minFreeBytes);
+        // 两个条件各有各的回差，互不影响。
+        tooBig = bytes > (tooBig ? maxBytes * 0.9 : maxBytes);
+        diskLow = free !== null && free < (diskLow ? minFreeBytes * 1.1 : minFreeBytes);
         full = tooBig || diskLow;
         if (full && t - fullLogAt >= 600_000) {
           fullLogAt = t;

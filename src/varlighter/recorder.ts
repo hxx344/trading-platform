@@ -1,9 +1,7 @@
 // 实盘逐笔一档录制的主线程一侧（docs/dexspread.md 第 30 节）：把行攒进内存缓冲，由主循环每秒交给写入端。
 // 这里的每个入口都不抛错、不做磁盘写：录制出任何问题只计数与限频记日志，不影响推送判断与下单。
-import { statfsSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { TICK_SEQ, createTickWriter, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow } from './tick-store.ts';
+import { TICK_SEQ, createTickWriter, freeBytesOf, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow } from './tick-store.ts';
 import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-worker.ts';
 
 /** 连续这么久没有记录的腿补一条同价的关键帧。 */
@@ -12,14 +10,9 @@ export const TICK_KEYFRAME_MS = 60_000;
 export const TICK_MAX_PENDING = 200_000;
 /** 工作线程退出后这么久才重新拉起。 */
 export const TICK_RESPAWN_MS = 30_000;
-/** 同一配对、方向、原因的「被挡」信号在这段时间里只记第一条。 */
+/** 同一配对、结果、方向、原因（数字不计）的没开成的信号在这段时间里只记第一条。 */
 export const SIGNAL_REPEAT_MS = 1_000;
 const LOG_MS = 60_000, MAX_SIGNALS = 10_000;
-
-/** 库文件所在磁盘的剩余字节数；读不到为 null。 */
-export function freeBytesOf(file: string): number | null {
-  try { const stat = statfsSync(dirname(file)); return Number(stat.bavail) * Number(stat.bsize); } catch { return null; }
-}
 
 export interface TopQuote { bid: number; ask: number }
 /** 状态视图里的录制状态（服务启动以来，只在内存）。 */
@@ -115,7 +108,23 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
   const unacked = new Map<number, { rows: number; signals: number }>();
   /** 最近一次记下的「被挡」信号：配对 → 方向与原因、时刻。 */
   const lastBlocked = new Map<string, { key: string; t: number }>();
-  const markGaps = (): void => { for (const state of legs.values()) state.gap = true; };
+  /**
+   * 有逐笔行没写进库：之后的第一行之前要有断点。工作线程的应答是异步的，丢失的那一批交出之后缓冲里可能已经有新行，
+   * 所以把缓冲里每条腿的第一行改成断点（那一行的价由下一秒的核对补回）；缓冲里没有行的腿等下一行之前再记。
+   */
+  const markGaps = (): void => {
+    const counts = new Map<string, number>();
+    for (let index = 0; index < ticks.length; index++) {
+      const row = ticks[index]!, count = counts.get(row[0]) ?? 0;
+      if (count === 0) ticks[index] = [row[0], row[1], null, null];
+      counts.set(row[0], count + 1);
+    }
+    for (const [key, state] of legs) {
+      const count = counts.get(key);
+      if (count === undefined) state.gap = true;
+      else if (count === 1) { state.bid = null; state.ask = null; state.gap = false; }
+    }
+  };
   let seq = 0, pending = 0, logAt = -Infinity, clock = 0, closed = false;
   const stats: RecordStats = { on: makeSink !== null, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null };
   const note = (line: string, error: string): void => {
@@ -128,9 +137,9 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
       const sent = unacked.get(ack.seq);
       if (sent === undefined) return;
       unacked.delete(ack.seq); pending -= sent.rows;
-      const lost = Math.max(0, sent.rows - ack.written) + Math.max(0, sent.signals - ack.signals);
-      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lost;
-      if (lost) markGaps();
+      const lostRows = Math.max(0, sent.rows - ack.written);
+      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lostRows + Math.max(0, sent.signals - ack.signals);
+      if (lostRows) markGaps();
       stats.bytes = ack.bytes; stats.full = ack.full;
       if (ack.written || ack.signals) stats.lastWriteAt = clock;
       if (ack.error) note(`varlighter: 逐笔录制写库失败：${ack.error}`, ack.error); else stats.error = null;
@@ -188,9 +197,10 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     signal(row: SignalRow): void {
       if (!sink || closed) return;
       try {
-        // 被持续性原因挡住的配对每次一档变化都会判断一次：同一配对、方向、原因在 SIGNAL_REPEAT_MS 内只记第一条。
-        if (row.outcome === 'blocked') {
-          const key = `${row.direction}|${row.reason}`, last = lastBlocked.get(row.pair);
+        // 被持续性原因挡住的配对每次一档变化都会判断一次：同一配对、结果、方向、原因在 SIGNAL_REPEAT_MS 内只记第一条。
+        // 原因里的数字（偏离多少基点、已多少毫秒）逐笔在变，比较时不计。
+        if (row.outcome !== 'opened') {
+          const key = `${row.outcome}|${row.direction}|${String(row.reason).replace(/[\d.]+/g, '#')}`, last = lastBlocked.get(row.pair);
           if (last && last.key === key && row.t >= last.t && row.t - last.t < SIGNAL_REPEAT_MS) return;
           if (lastBlocked.size > 1_000) lastBlocked.clear();
           lastBlocked.set(row.pair, { key, t: row.t });

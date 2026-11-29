@@ -268,6 +268,48 @@ test('主线程缓冲：在途行数到上限后丢弃并计数；批次交不�
   assert.deepEqual([off.status().on, off.status().pending], [false, 0]);
 });
 
+test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一行改成断点；带数字的被挡原因与提交前没放行的信号同样限频', () => {
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  let top: TopQuote = { bid: 10, ask: 11 };
+  recorder.setLegs(new Map([['rh:BTC', () => top], ['lighter:BTC', () => ({ bid: 20, ask: 21 })]]));
+  recorder.flush(T0);
+  assert.deepEqual(sink.state.batches[0]!.ticks.map(row => [row[0], row[2]]), [['rh:BTC', null], ['rh:BTC', 10], ['lighter:BTC', null], ['lighter:BTC', 20]]);
+  sink.ack(sink.state.batches[0]!);
+  recorder.tick('rh:BTC', 12, 13, T0 + 100); top = { bid: 12, ask: 13 };
+  recorder.flush(T0 + 1_000);
+  assert.deepEqual(sink.state.batches[1]!.ticks, [['rh:BTC', k(T0 + 100), 12, 13]]);
+  // 这一批还没应答，又来了两条；应答说没写进去：缓冲里的第一条改成断点，第二条照旧。
+  recorder.tick('rh:BTC', 14, 15, T0 + 1_100); recorder.tick('rh:BTC', 16, 17, T0 + 1_200); top = { bid: 16, ask: 17 };
+  sink.ack(sink.state.batches[1]!, { written: 0, error: 'disk I/O error' });
+  recorder.flush(T0 + 2_000);
+  assert.deepEqual(sink.state.batches[2]!.ticks, [['rh:BTC', k(T0 + 1_100), null, null], ['rh:BTC', k(T0 + 1_200), 16, 17]], '缓冲里没有行的腿等它的下一行之前再记断点');
+  // 缓冲里只有一条：改成断点后这条腿没有价了，下一秒的核对补回来。
+  recorder.tick('rh:BTC', 18, 19, T0 + 2_100); top = { bid: 18, ask: 19 };
+  sink.ack(sink.state.batches[2]!, { written: 1 });
+  recorder.flush(T0 + 3_000);
+  assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 2_100), null, null], ['rh:BTC', k(T0 + 3_000), 18, 19]]);
+  sink.ack(sink.state.batches[3]!);
+  // 另一条腿：价没变，到关键帧时先记断点再记价。
+  recorder.flush(T0 + TICK_KEYFRAME_MS);
+  assert.deepEqual(sink.state.batches[4]!.ticks.filter(row => row[0] === 'lighter:BTC'), [['lighter:BTC', k(T0 + TICK_KEYFRAME_MS), null, null], ['lighter:BTC', k(T0 + TICK_KEYFRAME_MS, 1), 20, 21]]);
+  assert.deepEqual([recorder.status().dropped, recorder.status().written], [2, 4 + 1 + 2]);
+  // 只丢信号、逐笔行都写进去时不标缺口。
+  recorder.signal(signal(T0 + 70_000, { reason: '实时价差偏离 12.3 基点低于入场阈值' }));
+  recorder.signal(signal(T0 + 70_001, { reason: '实时价差偏离 9.85 基点低于入场阈值' }));
+  recorder.signal(signal(T0 + 70_002, { outcome: 'unsent', reason: null }));
+  recorder.signal(signal(T0 + 70_003, { outcome: 'unsent', reason: null }));
+  recorder.signal(signal(T0 + 70_004, { reason: '实时价差偏离 3 基点低于入场阈值' }));
+  recorder.tick('rh:BTC', 30, 31, T0 + 70_100); top = { bid: 30, ask: 31 };
+  recorder.flush(T0 + 71_000);
+  const sent = sink.state.batches.at(-1)!;
+  assert.deepEqual(sent.signals.map(row => [row.t - T0, row.outcome]), [[70_000, 'blocked'], [70_002, 'unsent'], [70_004, 'blocked']]);
+  sink.ack(sent, { signals: 0 });
+  recorder.tick('rh:BTC', 32, 33, T0 + 71_100); top = { bid: 32, ask: 33 };
+  recorder.flush(T0 + 72_000);
+  assert.deepEqual(sink.state.batches.at(-1)!.ticks, [['rh:BTC', k(T0 + 71_100), 32, 33]]);
+  assert.equal(recorder.status().dropped, 5);
+});
+
 test('工作线程写库：批次经线程落进库文件并应答；关闭后线程退出，库可读', async t => {
   const { dir } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
   const acks: TickAck[] = [], logs: string[] = [];

@@ -5,7 +5,7 @@ import { AbiReader, addressOf, callData, isAddress, lower, quantity, selector, s
 import { DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_V2, START_TOKENS, USDC, WETH, factoryLabel, type TokenInfo } from './chain.ts';
 import { enumerateCycles, poolDepthUsd, rankCandidates, tokenPricesUsd, type Candidate, type Cycle } from './cycles.ts';
 import { EXECUTOR_OWNER_OFFSETS, EXECUTOR_RUNTIME_CODE } from './executor-artifact.ts';
-import { discoverPools, readPoolStates, readToken, MAX_POOLS, MAX_TOKENS, type Pool, type PoolState } from './pools.ts';
+import { discoverPools, readPoolSnapshot, readPoolStates, readToken, MAX_POOLS, MAX_TOKENS, type Pool, type PoolState } from './pools.ts';
 import { gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiToEth, type Plan, type Settings } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import { MAX_OPEN_PER_NONCE, sendRecorded, settleOpen, type ChainAccount } from './sender.ts';
@@ -38,6 +38,8 @@ export interface MevEngineOptions {
 
 /** 池子目录多久刷新一次。 */
 export const DIRECTORY_REFRESH_MS = 10 * 60_000;
+/** 失败的目录刷新完成后，给逐区块读取留出这个间隔再重试。 */
+const DIRECTORY_RETRY_MS = 30_000;
 /** 节点最新区块的时间戳比本机慢超过这么多秒就不发现、不发送。 */
 export const MAX_HEAD_LAG_SEC = 6;
 /** 实盘中连续这么久没有一轮成功的读取就停实盘。 */
@@ -204,10 +206,10 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   /** 读一次目录里全部池子的状态，留下深度不低于门槛一定比例的，按深度从高到低最多 MAX_POOLS 个。 */
   async function deepestPools(found: readonly Pool[]): Promise<Pool[]> {
     if (!found.length) return [];
-    const snapshot = await readPoolStates(directoryRpc, found, 'latest', 10_000);
+    const { states: snapshot, unread } = await readPoolSnapshot(directoryRpc, found, 'latest', 10_000);
     const unit = tokenPricesUsd(found, snapshot, USDC), floor = settings.minDepthUsd * DIRECTORY_DEPTH_RATIO;
-    // 定价锚（WETH 的美元价）推不出来时，所有深度都是 0：这是读取不完整（子调用失败），不是池子都浅，按刷新失败沿用旧目录。
-    if (!(unit.get(WETH)! > 0)) throw new Error('目录筛选时推不出 WETH 的美元价（池子状态读取不完整）');
+    if (unread) throw new Error(`目录中有 ${unread}/${found.length} 个池子状态读取不完整${unit.has(WETH) ? '' : '，推不出 WETH 的美元价'}`);
+    if (!unit.has(WETH)) throw new Error('目录筛选时推不出 WETH 的美元价');
     return found.map(pool => ({ pool, depth: poolDepthUsd(pool, snapshot.get(pool.address), unit) }))
       .filter(entry => entry.depth >= floor && entry.depth > 0).sort((left, right) => right.depth - left.depth).slice(0, MAX_POOLS).map(entry => entry.pool);
   }
@@ -232,17 +234,19 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       generation = tokenGeneration;
       const found = await discoverPools(directoryRpc, store.tokens().map(token => token.address));
       const kept = await deepestPools(found);
-      store.replacePools(kept, at);
-      pools = kept;
-      directoryError = null;
+      if (generation === tokenGeneration) {
+        store.replacePools(kept, at);
+        pools = kept;
+        directoryError = null;
+      }
     } catch (error) {
-      // 刷新失败沿用上一份目录；下个周期再试。
+      // 整份读取成功后才替换目录，错误保留到下一次完整刷新。
       directoryError = errorText(error);
     }
     // 刷新失败沿用的旧目录、刷新期间白名单又变了的新目录，都按此刻的白名单过滤：移出的代币立即不再参与。
     pools = allowedPools(pools);
     rebuildCycles();
-    directoryAt = at;
+    directoryAt = now();
     // 刷新期间白名单变过：这份目录是按旧名单查的，下一轮重查。
     directoryStale = generation !== tokenGeneration;
   }
@@ -354,6 +358,12 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     say(`mev:daily:${today}`, `【MEV 套利日汇总】昨日（UTC）上链 ${success + reverted} 笔：成功 ${success}、回滚 ${reverted}；gas 支出 ${weiToEth(feeWei).toFixed(6)} ETH；利润 ${profits.join('、') || '无'}`);
   }
 
+  function updatePoolStates(snapshot: Map<string, PoolState>): void {
+    states = snapshot;
+    prices = tokenPricesUsd(pools, states, USDC);
+    usable = new Set(pools.filter(pool => poolDepthUsd(pool, states.get(pool.address), prices) >= settings.minDepthUsd).map(pool => pool.address));
+  }
+
   /** 一轮：有新区块才做事。返回是否处理了新区块。 */
   async function tick(): Promise<boolean> {
     const at = now();
@@ -365,6 +375,8 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     lastOkAt = at; lastError = null;
     if (head && block.number <= head.number) return false;
     head = block;
+    // 目录可以沿用，但本区块读到状态前，上一块的价格与深度不能继续显示为可用。
+    states.clear(); prices.clear(); usable.clear();
     counters.blocks++;
     lagging = at / 1000 - block.timestamp > MAX_HEAD_LAG_SEC;
     dailySummary(at);
@@ -372,12 +384,11 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     await settle(at);
     if (live && at - verification.checkedAt >= REVERIFY_MS) await verify(true);
     if (!verification.ok) return true;
-    if (directoryStale || at - directoryAt >= DIRECTORY_REFRESH_MS) { await refreshDirectory(); store.prune(at); return true; }
+    const directoryInterval = directoryError === null ? DIRECTORY_REFRESH_MS : DIRECTORY_RETRY_MS;
+    if (directoryStale || at - directoryAt >= directoryInterval) { await refreshDirectory(); store.prune(at); return true; }
     if (lagging || !pools.length) return true;
     const tag = toQuantity(block.number);
-    states = await readPoolStates(rpc, pools, tag);
-    prices = tokenPricesUsd(pools, states, USDC);
-    usable = new Set(pools.filter(pool => poolDepthUsd(pool, states.get(pool.address), prices) >= settings.minDepthUsd).map(pool => pool.address));
+    updatePoolStates(await readPoolStates(rpc, pools, tag));
     for (const [id, until] of cooldownUntil) if (until <= at) cooldownUntil.delete(id);
     const candidates = rankCandidates(cycles, states, usable, settings.minEdgeBps, settings.maxSimulationsPerBlock + cooldownUntil.size)
       .filter(candidate => !cooldownUntil.has(candidate.cycle.id)).slice(0, settings.maxSimulationsPerBlock);
@@ -486,7 +497,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       // 移出立即生效：内存里的目录与环路当场按新名单过滤，不等目录刷新成功。加入的代币等下一次刷新查到池子。
       tokenGeneration++;
       directoryStale = true;
-      if (action === 'remove') { pools = allowedPools(pools); rebuildCycles(); }
+      if (action === 'remove') { pools = allowedPools(pools); rebuildCycles(); updatePoolStates(states); }
       return { tokens: store.tokens() };
     },
   };

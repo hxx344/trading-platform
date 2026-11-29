@@ -77,6 +77,8 @@ export type MevStore = ReturnType<typeof openMevStore>;
 
 export function openMevStore(file: string) {
   const db = new DatabaseSync(file);
+  const pruneUnlistedPools = (): void => db.exec(`DELETE FROM pools WHERE json_extract(json, '$.token0') NOT IN (SELECT address FROM tokens)
+    OR json_extract(json, '$.token1') NOT IN (SELECT address FROM tokens)`);
   try {
     db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS tokens (address TEXT PRIMARY KEY, symbol TEXT NOT NULL, decimals INTEGER NOT NULL, added_at INTEGER NOT NULL);
@@ -91,6 +93,8 @@ export function openMevStore(file: string) {
     CREATE INDEX IF NOT EXISTS transactions_status ON transactions(status);
     CREATE INDEX IF NOT EXISTS transactions_created ON transactions(created_at);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL);`);
+    // 旧版本可能在用户移出代币后把在途目录写回，启动时清掉其中失效的池子。
+    pruneUnlistedPools();
   } catch (error) { db.close(); throw error; }
 
   const transaction = <T>(work: () => T): T => {
@@ -127,7 +131,13 @@ export function openMevStore(file: string) {
   return {
     tokens: (): TokenInfo[] => (allTokens.all() as unknown as TokenInfo[]).map(row => ({ address: row.address, symbol: row.symbol, decimals: row.decimals })),
     putToken(token: TokenInfo, at: number): void { upsertToken.run(token.address, token.symbol, token.decimals, at); },
-    removeToken(address: string): boolean { return Number(deleteToken.run(address).changes) > 0; },
+    removeToken(address: string): boolean {
+      return transaction(() => {
+        const removed = Number(deleteToken.run(address).changes) > 0;
+        if (removed) pruneUnlistedPools();
+        return removed;
+      });
+    },
     /** 整份替换池子目录。 */
     replacePools(pools: readonly Pool[], at: number): void {
       transaction(() => { clearPools.run(); for (const pool of pools) insertPool.run(pool.address, JSON.stringify(pool), at); });

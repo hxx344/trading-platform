@@ -129,25 +129,31 @@ export async function discoverPools(rpc: RpcClient, tokens: readonly string[], f
 
 const Q96 = 2 ** 96;
 
-/** 读一批池子在 `block` 的状态；读不到或没有流动性的池子不在结果里。 */
-export async function readPoolStates(rpc: RpcClient, pools: readonly Pool[], block: string, timeoutMs?: number): Promise<Map<string, PoolState>> {
+/** 有流动性的池子提供报价；读取失败或解码不全的池子另行计数，成功读到零流动性不算失败。 */
+export async function readPoolSnapshot(rpc: RpcClient, pools: readonly Pool[], block: string, timeoutMs?: number): Promise<{ states: Map<string, PoolState>; unread: number }> {
   const calls = pools.flatMap(pool => isReservePool(pool.kind)
     ? [{ target: pool.address, data: selector('getReserves()') }]
     : [{ target: pool.address, data: selector('slot0()') }, { target: pool.address, data: selector('liquidity()') }]);
   const results = await multicall(rpc, calls, block, timeoutMs);
   const states = new Map<string, PoolState>();
-  let cursor = 0;
+  let cursor = 0, unread = 0;
   for (const pool of pools) {
     if (isReservePool(pool.kind)) {
       const result = results[cursor++]!, reserve0 = word(result, 0), reserve1 = word(result, 32);
-      if (reserve0 && reserve1) states.set(pool.address, { price: Number(reserve1) / Number(reserve0), reserve0: Number(reserve0), reserve1: Number(reserve1) });
+      if (reserve0 === null || reserve1 === null) unread++;
+      else if (reserve0 && reserve1) states.set(pool.address, { price: Number(reserve1) / Number(reserve0), reserve0: Number(reserve0), reserve1: Number(reserve1) });
       continue;
     }
     const sqrtPrice = word(results[cursor++]!, 0), liquidity = word(results[cursor++]!, 0);
+    if (sqrtPrice === null || liquidity === null) { unread++; continue; }
     if (!sqrtPrice || !liquidity) continue;
     const root = Number(sqrtPrice) / Q96, depth = Number(liquidity);
-    if (!(root > 0) || !Number.isFinite(root)) continue;
     states.set(pool.address, { price: root * root, reserve0: depth / root, reserve1: depth * root });
   }
-  return states;
+  return { states, unread };
+}
+
+/** 逐区块粗筛只用本次读到且有流动性的池子。 */
+export async function readPoolStates(rpc: RpcClient, pools: readonly Pool[], block: string, timeoutMs?: number): Promise<Map<string, PoolState>> {
+  return (await readPoolSnapshot(rpc, pools, block, timeoutMs)).states;
 }

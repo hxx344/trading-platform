@@ -3,10 +3,12 @@
 // 贯穿的要求：结果未知的单不重发（L039、L093）；同一自编号不发两次；同一时刻只有一笔单在途；告警、事件与日志不带账户标识。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { routePage, varLighterViews } from '../src/dex/host.ts';
 import type { KeyVenue } from '../src/dex/keys.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
@@ -16,6 +18,8 @@ import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrde
 import { hedgeBound } from '../src/varlighter/plan.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { Direction } from '../src/varlighter/strategy.ts';
+import type { LiveView } from '../src/varlighter/views.ts';
+import { openSettingsEngine } from './fixtures/dex-live-settings.ts';
 
 const T0 = Date.parse('2026-11-27T15:00:00Z');
 // 假凭据：编号与地址挑不会偶然出现在别处的值，用来核对输出里不带它们。
@@ -79,6 +83,7 @@ function harness(t: test.TestContext) {
     /** 定时读到账户的时刻：不设就是此刻，null 为还没读到。 */ accountAt: {} as Partial<Record<KeyVenue, number | null>>,
     readFails: false, fees: { lighter: 2, rh: 2, entropy: 5 } as Record<KeyVenue, number>,
     place: { lighter: [], rh: [], entropy: [] } as Record<KeyVenue, Script[]>, resolve: { lighter: [], rh: [], entropy: [] } as Record<KeyVenue, ResolveOutcome[]>, stopped: false,
+    resolveGate: {} as Partial<Record<KeyVenue, Promise<void>>>,
     sent: [] as Sent[], resolved: [] as { venue: KeyVenue; clientId: number; sentAt: number; at: number }[], reads: [] as KeyVenue[], logs: [] as string[], traders: [] as LiveTrader[],
     maxConcurrent: 0,
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
@@ -117,6 +122,7 @@ function harness(t: test.TestContext) {
     async resolve(order: VenueOrder, sentAt: number): Promise<ResolveOutcome> {
       s.resolved.push({ venue, clientId: order.clientId, sentAt, at: s.clock });
       await new Promise(resolve => setImmediate(resolve));
+      if (s.resolveGate[venue]) await s.resolveGate[venue];
       return s.resolve[venue].shift() ?? unknown('交易所暂时查不到这笔单');
     },
   });
@@ -1129,6 +1135,97 @@ test('实盘设置：未知字段、越界、未知配对键一律拒绝且不�
   assert.deepEqual(h.boot().settings().pairs, ['rh:GONE|lighter:GONE']);
   h.check();
 });
+
+const settingKeys = [LIVE_SETTINGS_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_BRAKES_KEY];
+const savedBase = { ...DEFAULT_LIVE_SETTINGS, pairs: [GOLD.key] };
+const savedExec = { ...DEFAULT_LIVE_EXEC, maxLeverage: 2, hedgeWaitSec: 1, hedgeQuietMs: 50 };
+const requestedBase = { on: true, pairs: [NVDA.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 200 } };
+const requestedExec = { maxLeverage: 3, hedgeWaitSec: 8, hedgeQuietMs: 900 };
+
+function settingsFile(t: test.TestContext) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-live-settings-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'varlighter.sqlite');
+  const { engine } = openSettingsEngine(file);
+  try { engine.views.liveSettings({ ...savedBase, exec: savedExec }); } finally { engine.close(); }
+  return file;
+}
+
+/** 重新打开数据库、按正式启动路径加载，既看生效值也保留每个旧版键的原始内容。 */
+function reopenedSettings(file: string) {
+  const { engine, store } = openSettingsEngine(file);
+  try {
+    const live = engine.live()!;
+    return { settings: live.settings(), exec: live.exec(), rows: settingKeys.map(key => store.state<Record<string, unknown>>(key)) };
+  } finally { engine.close(); }
+}
+
+for (const includeBase of [false, true]) {
+  const label = includeBase ? '开关、配对、限额与执行参数' : '只改执行参数';
+  const keys = includeBase ? settingKeys : settingKeys.slice(1);
+  const body = includeBase ? { ...requestedBase, exec: requestedExec } : { exec: requestedExec };
+  const nextBase = includeBase ? requestedBase : savedBase;
+  const committed = (previous: ReturnType<typeof reopenedSettings>) => ({
+    settings: nextBase, exec: { ...savedExec, ...requestedExec },
+    rows: [nextBase, { ...previous.rows[1], maxLeverage: 3 }, { ...previous.rows[2], hedgeWaitSec: 8 }, { ...previous.rows[3], hedgeQuietMs: 900 }],
+  });
+
+  test(`#108 ${label}：逐键写完或 COMMIT 失败后，API、内存、数据库与重启一致`, async t => {
+    const file = settingsFile(t), previous = reopenedSettings(file);
+    const messages: string[] = [], errors: string[] = [];
+    const { engine, store } = openSettingsEngine(file, line => messages.push(line));
+    const db = new DatabaseSync(file);
+    try {
+      const views = varLighterViews({ engine, error: null }), live = engine.live()!;
+      const post = (body: unknown) => routePage(views, { method: 'POST', path: 'live/settings', query: [], body }, line => errors.push(line));
+      const events = store.events(100), logs = [...messages];
+      const save = store.saveLiveState, writes: string[] = [];
+      let failAt = '';
+      store.saveLiveState = (key, value, at) => {
+        save(key, value, at);
+        writes.push(key);
+        if (key === failAt) throw new Error(`写完 ${key} 后中断`);
+      };
+      for (const invalid of [{ ...body, exec: { ...requestedExec, hedgeQuietMs: -1 } }, { ...body, on: 'true' }]) {
+        assert.equal((await post(invalid)).status, 400);
+      }
+      assert.deepEqual(writes, [], '任一组非法都在首个写入之前拒绝');
+      for (failAt of [...keys, 'COMMIT']) {
+        if (failAt === 'COMMIT') {
+          // 最后一键写完时制造延迟外键违例，直到 SQLite 真正提交才会报错。
+          db.exec(`CREATE TABLE required_setting (id INTEGER PRIMARY KEY);
+            CREATE TABLE failed_setting (id INTEGER REFERENCES required_setting(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_commit AFTER UPDATE ON state WHEN NEW.key = 'liveExecBrakes'
+            BEGIN INSERT INTO failed_setting VALUES (1); END`);
+        }
+        assert.equal((await post(body)).status, 500, failAt);
+        assert.ok(errors.at(-1)?.includes(failAt === 'COMMIT' ? 'FOREIGN KEY constraint failed' : `写完 ${failAt} 后中断`), failAt);
+        const read = await routePage(views, { method: 'GET', path: 'live', query: [] }, line => errors.push(line));
+        assert.equal(read.status, 200);
+        const view = read.body as LiveView;
+        assert.deepEqual([live.settings(), live.exec(), view.settings, view.exec], [savedBase, savedExec, savedBase, savedExec], failAt);
+        assert.deepEqual(reopenedSettings(file), previous, failAt);
+        assert.deepEqual([store.events(100), messages], [events, logs], '失败不发布设置更新事件或开关日志');
+      }
+      db.exec('DROP TRIGGER fail_commit');
+      writes.length = 0;
+      assert.equal((await post(body)).status, 200);
+      assert.deepEqual(writes, keys);
+      assert.deepEqual(reopenedSettings(file), committed(previous), '重试成功后各版本的设置键可独立读取');
+    } finally { db.close(); engine.close(); }
+  });
+
+  test(`#108 ${label}：逐键写完、提交前后强制结束进程，仅在提交后恢复全部新值`, t => {
+    const file = settingsFile(t), previous = reopenedSettings(file);
+    for (const point of [...keys, 'before-commit', 'after-commit']) {
+      const child = spawnSync(process.execPath, [path.join(import.meta.dirname, 'fixtures', 'dex-live-settings.ts'), file, point, JSON.stringify(body)], { encoding: 'utf8', timeout: 20_000 });
+      assert.ifError(child.error);
+      assert.equal(child.stdout, point, child.stderr);
+      assert.notEqual(child.status, 0, '写入进程应已被强制终止');
+      assert.deepEqual(reopenedSettings(file), point === 'after-commit' ? committed(previous) : previous, point);
+    }
+  });
+}
 
 test('凭据占用：有未结束持仓（含开仓途中、平仓途中）的场所算在用，结束后释放', async t => {
   const h = harness(t), live = h.boot(), s = h.s;
@@ -2461,4 +2558,135 @@ test('第 24 节 历史失效：取消勾选再恢复、关闭再开启都不复
   assert.equal(await third.h.open(third.live, NVDA), null);
   assert.equal(third.live.view().brakes?.[NVDA.key], undefined, '第二次漏单重新从一次计，不沿用取消勾选前计数');
   third.h.check();
+});
+
+test('终态写入和 COMMIT 失败：持仓继续占用，重试或重启只结算一次', async t => {
+  for (const reason of ['manual', 'not_filled', 'dismissed', 'single_leg'] as const) {
+    for (const fault of ['write', 'commit'] as const) {
+      for (const restart of [false, true]) await t.test(`${reason} / ${fault} / ${restart ? '重启' : '原进程'}`, async t => {
+        const h = harness(t), s = h.s;
+        let live = h.boot();
+        h.enable(live, [NVDA, SHARED, GOLD]);
+        if (reason === 'manual' || reason === 'dismissed') await h.open(live, NVDA);
+        if (reason === 'dismissed') {
+          s.place.lighter.push(lost()); s.place.entropy.push(lost());
+          await h.closeSignal(live, NVDA);
+          s.readFails = true;
+          await h.step(live, UNKNOWN_STUCK_MS);
+          assert.equal(h.position(live).state, 'stuck');
+        }
+        const unknownIds = s.sent.slice(-2).map(order => order.clientId);
+        const sql = (statement: string) => {
+          const raw = new DatabaseSync(h.store.file);
+          try { raw.exec(statement); } finally { raw.close(); }
+        };
+        sql(`CREATE TABLE finish_parent (id INTEGER PRIMARY KEY);
+          CREATE TABLE finish_fault (id INTEGER REFERENCES finish_parent(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER reject_finish BEFORE INSERT ON live_positions WHEN NEW.state = 'closed'
+          BEGIN ${fault === 'write' ? "SELECT RAISE(ABORT, 'finish write failed')" : 'INSERT INTO finish_fault VALUES (1)'}; END;`);
+        const closedAt = s.clock;
+        if (reason === 'manual') {
+          await h.closeSignal(live, NVDA, reason);
+        } else if (reason === 'dismissed') {
+          assert.throws(() => live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' }));
+        } else {
+          if (reason === 'not_filled') s.place.lighter.push(miss());
+          else s.place.entropy.push(miss());
+          await h.open(live, NVDA);
+        }
+        const pending = h.position(live), orderCount = s.sent.length;
+        assert.notEqual(pending.state, 'closed');
+        assert.match(pending.note, /等待保存结算/);
+        assert.equal(h.store.liveActive()[0]?.finishPending?.reason, reason);
+        assert.equal(live.venueInUse('lighter'), true);
+        if (reason !== 'dismissed') {
+          assert.match(live.blocker(NVDA, 100)!.reason, /已有实盘持仓/);
+          assert.match(live.blocker(SHARED, 100)!.reason, /腿.*占用/);
+          assert.match(live.blocker(GOLD, 100)!.reason, /上限/);
+        } else {
+          assert.deepEqual([pending.pending?.clientId, pending.pendingB?.clientId], unknownIds);
+        }
+        await h.step(live, RETRY_MS);
+        assert.equal(h.trades(live).length, 0);
+        assert.equal(live.view().totals.trades, 0);
+        assert.equal(h.store.state('cooldown2'), null);
+        assert.equal(h.store.state<{ singles: Record<string, number> }>(LIVE_RUNTIME_KEY)?.singles[NVDA.key], undefined);
+        assert.equal(live.alerts().filter(item => item.key === `finish:${pending.id}`).length, 1);
+        if (restart) live = h.boot();
+        s.keys = {}; s.catalog = false;
+        sql('DROP TRIGGER reject_finish');
+        await h.step(live, RETRY_MS);
+        await h.step(live, RETRY_MS);
+        const cold = h.boot();
+        for (const trader of [live, cold]) {
+          assert.equal(trader.active().length, 0);
+          assert.equal(h.trades(trader).length, 1);
+          const trade = h.trades(trader)[0]!;
+          assert.deepEqual([trade.state, trade.closeReason, trade.closedAt, trade.finishPending], ['closed', reason, closedAt, undefined]);
+          if (reason === 'dismissed') assert.deepEqual(trade.dismissedOrders?.map(order => order.clientId), unknownIds);
+          assert.equal(trader.view().totals.trades, reason === 'not_filled' ? 0 : 1);
+          assert.equal(trader.view().totals.netUsd, trade.netUsd);
+        }
+        assert.equal(h.store.state<Record<string, number>>('cooldown2')?.[NVDA.key], closedAt + (reason === 'not_filled' ? DEFAULT_LIVE_EXEC.notFilledCooldownSec * 1_000 : 60_000));
+        assert.equal(h.store.state<{ singles: Record<string, number> }>(LIVE_RUNTIME_KEY)?.singles[NVDA.key], reason === 'single_leg' ? 1 : undefined);
+        assert.equal(h.events().filter(text => /实盘平仓（|实盘未开成：/.test(text)).length, 1);
+        await h.step(cold, RETRY_MS);
+        assert.equal(s.sent.length, orderCount);
+        h.check();
+      });
+    }
+  }
+});
+
+test('人工结束等待两腿在途核对完毕，历史保留迟到的成交和另一笔未知单的编号', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  s.place.lighter.push(lost()); s.place.entropy.push(lost('all'));
+  await h.closeSignal(live, NVDA);
+  s.clock += UNKNOWN_STUCK_MS;
+  s.readFails = true;
+  let release!: () => void;
+  s.resolveGate.entropy = new Promise(resolve => { release = resolve; });
+  s.resolve.entropy.push(done(1, 100));
+  live.tick();
+  try {
+    await waitUntil(() => h.position(live).state === 'stuck');
+    assert.deepEqual(liveError(() => live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' })), ['busy', 409]);
+    assert.equal(h.trades(live).length, 0);
+  } finally { release(); }
+  await live.idle();
+  live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' });
+  const trade = h.trades(h.boot())[0]!;
+  assert.equal(trade.b.exitQty, 1);
+  assert.deepEqual(trade.dismissedOrders?.map(order => order.clientId), [s.sent[2]!.clientId]);
+  assert.equal(s.sent.length, 4);
+  h.check();
+});
+
+test('人工确认首次写入也失败时保留待收尾，重启只承接已持久接受的确认', async t => {
+  for (const restart of [false, true]) {
+    const h = harness(t);
+    h.store.saveLive({ ...intent(h.s.clock), state: 'stuck', note: '订单结果未知' });
+    let live = h.boot();
+    const id = h.position(live).id, save = h.store.saveLive;
+    const deny = t.mock.method(h.store, 'saveLive', (row: LivePosition) => {
+      if (row.finishPending) throw new Error('模拟存储暂时不可写');
+      save(row);
+    });
+    const confirmation = { id, confirm: 'DISMISS' };
+    assert.deepEqual(liveError(() => live.dismiss(confirmation)), ['storage_unavailable', 503]);
+    assert.equal(h.store.liveActive()[0]!.finishPending, undefined);
+    assert.equal(h.position(live).finishPending?.reason, 'dismissed');
+    deny.mock.restore();
+    if (restart) {
+      live = h.boot();
+      await h.step(live, RETRY_MS);
+      assert.equal(h.position(live).state, 'stuck');
+      assert.equal(h.trades(live).length, 0);
+      live.dismiss(confirmation);
+    } else await h.step(live, RETRY_MS);
+    assert.equal(h.trades(live)[0]!.closeReason, 'dismissed');
+    assert.equal(h.s.sent.length, 0);
+  }
 });

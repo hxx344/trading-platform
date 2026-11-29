@@ -78,8 +78,7 @@ const MAX_SAVED_SYMBOLS = 500;
 export const MAX_CUSTOM_PAIRS = 100;
 /** 上线前核对清单的门槛。 */
 export const READY_BASELINE_DAYS = 3;
-/** 实盘持仓结束后至少冷却这么久（参数里的冷却分钟数更长时按参数）。 */
-export const MIN_COOLDOWN_MS = 60_000;
+export { MIN_COOLDOWN_MS } from './live.ts';
 /** 场所账户每分钟读一次；超过三分钟没读到新的就不算数。 */
 export const ACCOUNT_POLL_MS = 60_000;
 export const ACCOUNT_STALE_MS = 3 * 60_000;
@@ -575,15 +574,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       return out;
     },
     entropyExec: () => entropyExecStream?.status() ?? null,
-    // 一笔实盘持仓结束：第一腿未成交（not_filled）按可配短冷却（默认 30s），真实成交与单腿按配对冷却分钟数（至少 1 分钟）。
-    onFinished: position => {
-      const at = now();
-      const durationMs = position.closeReason === 'not_filled'
-        ? Math.max(5_000, liveTrader!.exec().notFilledCooldownSec * 1_000)
-        : Math.max(MIN_COOLDOWN_MS, paramsOf(position.symbol).cooldownMinutes * 60_000);
-      const until = at + durationMs;
-      cooldown = Object.fromEntries(Object.entries({ ...cooldown, [position.symbol]: until }).filter(([, end]) => end > at));
-      try { store.setState(COOLDOWN_KEY, cooldown, at); } catch (error) { log(`varlighter: 冷却保存失败：${message(error)}`); }
+    cooldownMs: symbol => storedOf(symbol).cooldownMinutes * 60_000,
+    onFinished: (_position, committedCooldown) => {
+      cooldown = committedCooldown;
       updateDepth();
       syncPrivateStreams();
       // 余额与持仓变了：下一轮循环马上重读账户，不等每分钟一次的轮询。

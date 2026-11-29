@@ -435,6 +435,7 @@ export function openVarLighterStore(file: string) {
       return { trades: row.n, netUsd: row.net, wins: row.wins ?? 0, first: row.first };
     },
     netSince(since: number): number { return (netSince.get(since) as { net: number }).net; },
+    writeLiveTransaction(work: () => void): void { durableTransaction(work); },
     saveLive(position: LivePosition): void { durableTransaction(() => { upsertLive.run(position.id, position.symbol, position.state, position.openedAt, position.closedAt, position.netUsd, JSON.stringify(position)); }); },
     saveLiveState(key: string, value: unknown, at: number): void { durableTransaction(() => { writeState.run(key, JSON.stringify(value), at); }); },
     saveLiveIntent(runtimeKey: string, runtimeValue: unknown, position: LivePosition, at: number): void {

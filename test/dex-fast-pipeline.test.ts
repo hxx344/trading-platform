@@ -116,6 +116,7 @@ test('live.ts 热路径：单次 saveLiveIntent 开仓、onOrderSent 后置于 p
   let saveLiveCalls = 0, saveLiveIntentCalls = 0, failNextIntent = false;
   let savedDraftsOnFallback: LivePosition[] = [];
   const spyStore: LiveStore = {
+    writeLiveTransaction: rawStore.writeLiveTransaction,
     saveLive(pos) { saveLiveCalls++; savedDraftsOnFallback.push(structuredClone(pos)); rawStore.saveLive(pos); },
     saveLiveState(key, value, at) { rawStore.saveLiveState(key, value, at); },
     saveLiveIntent(rKey, rVal, pos, at) {
@@ -443,6 +444,7 @@ test('R3 第 2 轮 P2 回归：live busy 写库失败不残留在途草稿、>16
 
   let failSave = false;
   const spyStore: LiveStore = {
+    writeLiveTransaction: rawStore.writeLiveTransaction,
     saveLive(pos) { if (failSave) throw new Error('disk full'); rawStore.saveLive(pos); },
     saveLiveState(key, value, at) { rawStore.saveLiveState(key, value, at); },
     saveLiveIntent(rKey, rVal, pos, at) { rawStore.saveLiveIntent(rKey, rVal, pos, at); },

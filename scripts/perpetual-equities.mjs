@@ -1,0 +1,136 @@
+// 生成 src/vendor/perpetual-equities.mjs：各交易所里已核对为「同一只股票或 ETF、按每股报价」的永续合约清单。
+// 用法：node scripts/perpetual-equities.mjs [--check]（需要代理时加 NODE_USE_ENV_PROXY=1）。
+// 只读公开接口，不带凭据。--check 只打印结果与现有清单的差异，不写文件。做法见 docs/monitor.md《股票类合约跨所配对》。
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const TARGET = fileURLToPath(new URL('../src/vendor/perpetual-equities.mjs', import.meta.url));
+/** 同一代码各所买卖中间价相对中位数的最大偏离。每股口径不一致（如 0.1 股、按市值计价）或同名不同标的远超这个范围。 */
+const TOLERANCE = 0.03;
+const check = process.argv.includes('--check');
+
+async function get(url, body) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(40_000), ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+  if (!response.ok) throw new Error(`${new URL(url).hostname}: HTTP ${response.status}`);
+  return response.json();
+}
+const mid = (bid, ask) => { const b = Number(bid), a = Number(ask); return b > 0 && a >= b ? (a + b) / 2 : null; };
+const list = (value, name) => { if (!Array.isArray(value) || !value.length) throw new Error(`${name}: 目录为空或格式变化`); return value; };
+
+/** 每行：venue、ticker（该所目录里的标的代码）、canonical（跨所共用的代码）、price、region（只有给出官方地区字段的交易所才有）。 */
+const readers = {
+  async binance() {
+    const [info, book] = await Promise.all([get('https://fapi.binance.com/fapi/v1/exchangeInfo'), get('https://fapi.binance.com/fapi/v1/ticker/bookTicker')]);
+    const prices = new Map(list(book, 'binance book').map(row => [row.symbol, mid(row.bidPrice, row.askPrice)]));
+    const regions = { EQUITY: 'US', HK_EQUITY: 'HK', KR_EQUITY: 'KR', CN_EQUITY: 'CN' };
+    return list(info.symbols, 'binance').filter(row => row.status === 'TRADING' && row.contractType === 'TRADIFI_PERPETUAL' && regions[row.underlyingType] && row.marginAsset === row.quoteAsset)
+      .map(row => ({ ticker: row.baseAsset, canonical: row.baseAsset, region: regions[row.underlyingType], price: prices.get(row.symbol) }));
+  },
+  async bybit() {
+    const rows = []; let cursor = '';
+    do {
+      const data = await get(`https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      rows.push(...list(data.result?.list, 'bybit')); cursor = data.result.nextPageCursor || '';
+    } while (cursor && rows.length < 20_000);
+    const book = await get('https://api.bybit.com/v5/market/tickers?category=linear');
+    const prices = new Map(list(book.result?.list, 'bybit book').map(row => [row.symbol, mid(row.bid1Price, row.ask1Price)]));
+    return rows.filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && ['stock', 'ETF'].includes(row.symbolType) && row.marketRegion && row.underlyingTicker && row.settleCoin === row.quoteCoin)
+      .map(row => ({ ticker: row.baseCoin, canonical: row.underlyingTicker, region: row.marketRegion, price: prices.get(row.symbol) }));
+  },
+  async aster() {
+    const [info, book] = await Promise.all([get('https://fapi.asterdex.com/fapi/v1/exchangeInfo'), get('https://fapi.asterdex.com/fapi/v1/ticker/bookTicker')]);
+    const prices = new Map(list(book, 'aster book').map(row => [row.symbol, mid(row.bidPrice, row.askPrice)]));
+    const regions = { nasdaq: 'US', hkstock: 'HK', krstock: 'KR', astock: 'CN' };
+    return list(info.symbols, 'aster').filter(row => {
+      const subtypes = (row.underlyingSubType || []).map(value => String(value).toLowerCase());
+      return row.status === 'TRADING' && row.contractType === 'PERPETUAL' && Number(row.symbolType) === 1 && row.marginAsset === row.quoteAsset
+        && subtypes.some(value => value === 'stock' || value === 'etf') && !subtypes.some(value => /pre.?launch|pre.?market|pre.?ipo/.test(value));
+    }).map(row => ({ ticker: row.baseAsset, canonical: row.baseAsset, region: regions[row.channel], price: prices.get(row.symbol) }));
+  },
+  async okx() {
+    const [info, book] = await Promise.all([get('https://www.okx.com/api/v5/public/instruments?instType=SWAP'), get('https://www.okx.com/api/v5/market/tickers?instType=SWAP')]);
+    const prices = new Map(list(book.data, 'okx book').map(row => [row.instId, mid(row.bidPx, row.askPx)]));
+    return list(info.data, 'okx').filter(row => row.state === 'live' && row.ctType === 'linear' && String(row.instCategory) === '3' && row.ruleType === 'normal' && row.ctValCcy && Number(row.ctVal) > 0 && Number(row.ctMult) === 1 && row.instId === `${row.ctValCcy}-${row.settleCcy}-SWAP`)
+      .map(row => ({ ticker: row.ctValCcy, canonical: row.ctValCcy, price: prices.get(row.instId) }));
+  },
+  async bitget() {
+    const [info, book] = await Promise.all([get('https://api.bitget.com/api/v2/mix/market/contracts?productType=USDT-FUTURES'), get('https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES')]);
+    const prices = new Map(list(book.data, 'bitget book').map(row => [row.symbol, mid(row.bidPr, row.askPr)]));
+    // Bitget 给与加密货币重名的股票加 STOCK 后缀（如 AMDSTOCK）；是否同一标的仍由价格核对决定。
+    return list(info.data, 'bitget').filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && row.isRwa === 'YES')
+      .map(row => ({ ticker: row.baseCoin, canonical: row.baseCoin, stripped: /^[A-Z0-9]+STOCK$/.test(row.baseCoin) ? row.baseCoin.slice(0, -5) : null, price: prices.get(row.symbol) }));
+  },
+  async gate() {
+    const [info, book] = await Promise.all([get('https://api.gateio.ws/api/v4/futures/usdt/contracts'), get('https://api.gateio.ws/api/v4/futures/usdt/tickers')]);
+    const prices = new Map(list(book, 'gate book').map(row => [row.contract, mid(row.highest_bid, row.lowest_ask)]));
+    return list(info, 'gate').filter(row => row.type === 'direct' && row.name?.endsWith('_USDT') && (!row.status || row.status === 'trading') && row.contract_type === 'stocks' && row.is_pre_market === false && row.in_delisting !== true)
+      .map(row => ({ ticker: row.name.slice(0, -5), canonical: row.name.slice(0, -5), price: prices.get(row.name) }));
+  },
+  async lighter() { return lighter('https://mainnet.zklighter.elliot.ai'); },
+  async 'rh-lighter'() { return lighter('https://api.rh.lighter.xyz'); },
+  async entropy() {
+    const [meta, contexts] = await get('https://api.hyperliquid.xyz/info', { type: 'metaAndAssetCtxs', dex: 'io' });
+    return list(meta?.universe, 'entropy').map((row, index) => ({ row, context: contexts[index] })).filter(({ row }) => !row.isDelisted && /^io:[A-Za-z0-9._-]+$/.test(row.name))
+      .map(({ row, context }) => ({ ticker: row.name.slice(3), canonical: row.name.slice(3), price: Number(context?.midPx) > 0 ? Number(context.midPx) : null }));
+  },
+};
+async function lighter(host) {
+  const data = await get(`${host}/api/v1/orderBookDetails`);
+  // funding_premium_multiplier 50 是 Lighter 文档里的 RWA 档（加密 100、Pre-IPO 1）；盘口不在这个接口里，用标记价核对。
+  return list(data.order_book_details, host).filter(row => row.status === 'active' && row.market_type === 'perp' && Number(row.funding_premium_multiplier) === 50 && Number(row.multiplier) === 1 && Number(row.quote_multiplier) === 1)
+    .map(row => ({ ticker: row.symbol, canonical: row.symbol, price: Number(row.mark_price) > 0 ? Number(row.mark_price) : null }));
+}
+
+const venues = Object.keys(readers);
+const results = await Promise.all(venues.map(async venue => (await readers[venue]()).map(row => ({ venue, ...row, ticker: String(row.ticker).toUpperCase(), canonical: String(row.canonical).toUpperCase() }))));
+const rows = results.flat();
+// 官方目录同时给出「股票 / ETF」类别和上市地区的交易所，作为每个代码的身份锚点。
+const anchored = new Map();
+for (const row of rows) if (row.region) anchored.set(row.canonical, (anchored.get(row.canonical) ?? new Set()).add(row.region));
+for (const row of rows) if (row.stripped && !anchored.has(row.canonical) && anchored.has(row.stripped)) row.canonical = row.stripped;
+
+const groups = new Map();
+for (const row of rows) groups.set(row.canonical, [...(groups.get(row.canonical) ?? []), row]);
+const median = values => { const sorted = [...values].sort((a, b) => a - b), half = sorted.length >> 1; return sorted.length % 2 ? sorted[half] : (sorted[half - 1] + sorted[half]) / 2; };
+const verified = Object.fromEntries(venues.map(venue => [venue, new Map()])), rejected = [];
+for (const [canonical, members] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+  const regions = anchored.get(canonical);
+  if (!regions) continue; // 没有官方类别与地区佐证的代码保持隔离。
+  if (new Set(members.map(row => row.venue)).size < 2) continue;
+  const describe = () => members.map(row => `${row.venue}:${row.ticker}@${row.price ?? '无盘口'}`).join(' ');
+  if (regions.size > 1) { rejected.push(`${canonical} 各所标注的上市地区不一致（${[...regions].join('、')}）：${describe()}`); continue; }
+  const priced = members.filter(row => row.price !== null && row.price !== undefined);
+  const center = priced.length ? median(priced.map(row => row.price)) : null;
+  const good = members.filter(row => row.price && center && Math.abs(row.price / center - 1) <= TOLERANCE);
+  // 同一所同一代码可能有多个计价币的合约（Aster 的 USDT 与 USD1），全部通过才算。
+  const passing = good.filter(row => members.filter(other => other.venue === row.venue && other.ticker === row.ticker).every(other => good.includes(other)));
+  const passingVenues = new Set(passing.map(row => row.venue));
+  if (passingVenues.size < 2 || !passing.some(row => row.region)) { rejected.push(`${canonical} 价格对不上或没有锚点通过：${describe()}`); continue; }
+  if (passing.length !== members.length) rejected.push(`${canonical} 部分交易所未通过（中位数 ${center}）：${describe()}`);
+  for (const row of passing) verified[row.venue].set(row.ticker, canonical);
+}
+
+const encode = map => [...map].sort(([a], [b]) => a.localeCompare(b)).map(([ticker, canonical]) => ticker === canonical ? ticker : `${ticker}=${canonical}`).join(' ');
+const body = `// 由 scripts/perpetual-equities.mjs 生成，不要手改；重新核对时重跑脚本。
+// 各交易所里已核对为同一只股票或 ETF、按每股报价的永续合约：代码须在给出官方「股票 / ETF」类别和上市地区的交易所
+// （Binance、Bybit、Aster）有记录，且各所买卖中间价相对中位数的偏离不超过 ${TOLERANCE * 100}%。写法「该所代码=共用代码」。
+// 核对时间 ${new Date().toISOString()}；共 ${new Set(venues.flatMap(venue => [...verified[venue].values()])).size} 个代码。
+const CONTRACTS = {
+${venues.map(venue => `  '${venue}': '${encode(verified[venue])}',`).join('\n')}
+};
+const lookup = new Map(Object.entries(CONTRACTS).map(([exchange, text]) => [exchange, new Map(text.split(' ').filter(Boolean).map(item => { const [ticker, canonical = ticker] = item.split('='); return [ticker, canonical]; }))]));
+
+/** 该交易所这个标的代码对应的共用股票代码；未核对过的返回 null。 */
+export function verifiedEquityTicker(exchange, rawBase) {
+  return lookup.get(exchange)?.get(String(rawBase ?? '').toUpperCase()) ?? null;
+}
+`;
+const previous = (() => { try { return readFileSync(TARGET, 'utf8'); } catch { return ''; } })();
+const before = new Map([...previous.matchAll(/^ {2}'([^']+)': '([^']*)',$/gm)].map(match => [match[1], new Set(match[2].split(' ').filter(Boolean))]));
+for (const venue of venues) {
+  const now = new Set(encode(verified[venue]).split(' ').filter(Boolean)), old = before.get(venue) ?? new Set();
+  const added = [...now].filter(item => !old.has(item)), removed = [...old].filter(item => !now.has(item));
+  console.log(`${venue}: ${now.size} 个${previous ? `，新增 ${added.length}${added.length ? `（${added.join(' ')}）` : ''}，移除 ${removed.length}${removed.length ? `（${removed.join(' ')}）` : ''}` : ''}`);
+}
+console.log(`\n未通过 ${rejected.length} 条：\n${rejected.join('\n')}`);
+if (!check) { writeFileSync(TARGET, body); console.log(`\n已写入 ${TARGET}`); }

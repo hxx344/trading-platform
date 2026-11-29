@@ -1,8 +1,9 @@
-// 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/additional-exchanges.mjs（提交 c84ba27），只改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）。
+// 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/additional-exchanges.mjs（提交 c84ba27），改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）；另按 perpetual-equities.mjs 的核对清单扩充两处的每股合约（docs/monitor.md《股票类合约跨所配对》）。
 // Public feeds only. Robinhood Lighter is a separate deployment and order book;
 // Entropy is the `io` HIP-3 namespace, not Hyperliquid's native perpetual venue.
 import { AUXILIARY_BOOK_POLL_MS, RH_LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
 import { anySignal } from '../any-signal.mjs';
+import { verifiedEquityTicker } from './perpetual-equities.mjs';
 export { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
 
 const RH_API = 'https://api.rh.lighter.xyz';
@@ -35,7 +36,9 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
     const data = await request(`${RH_API}/api/v1/orderBookDetails`, {}, fetchImpl, signal);
     if (data.code !== 200 || !Array.isArray(data.order_book_details)) throw new Error('rh-Lighter 合约目录格式异常');
     return data.order_book_details.filter(item => item.market_type === 'perp' && item.status === 'active' && Number.isInteger(item.market_id) && typeof item.symbol === 'string' && item.symbol.length > 0).map(item => {
-      const share = RH_EQUITIES.has(item.symbol), crypto = RH_CRYPTO.has(item.symbol), preipo = RH_PREIPO.has(item.symbol);
+      const crypto = RH_CRYPTO.has(item.symbol), preipo = RH_PREIPO.has(item.symbol);
+      // The hand-checked lists above win; the price-checked list only adds RWA-tier contracts they do not name.
+      const share = RH_EQUITIES.has(item.symbol) || (!crypto && !preipo && Number(item.funding_premium_multiplier) === 50 && verifiedEquityTicker('rh-lighter', item.symbol) === item.symbol);
       const base = share ? `EQUITY:${item.symbol}` : crypto ? item.symbol : `RH-LIGHTER:${item.symbol}:${preipo ? 'PREIPO' : 'CONTRACT'}`;
       // The public directory reports percentage units for the Standard tier.
       // Premium/Plus account fees are different and require an account override.
@@ -49,7 +52,7 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
     const data = await request(HL_API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'meta', dex: 'io' }) }, fetchImpl, signal);
     if (!Array.isArray(data.universe) || data.collateralToken !== 0) throw new Error('Entropy 合约目录或抵押资产发生变化');
     return data.universe.filter(item => !item.isDelisted && typeof item.name === 'string' && /^io:[A-Za-z0-9._-]+$/.test(item.name)).map(item => {
-      const symbol = item.name, displayBase = symbol.slice(3), share = ENTROPY_EQUITIES.has(displayBase), preipo = ['OAI', 'ANTH'].includes(displayBase);
+      const symbol = item.name, displayBase = symbol.slice(3), preipo = ['OAI', 'ANTH'].includes(displayBase), share = ENTROPY_EQUITIES.has(displayBase) || (!preipo && verifiedEquityTicker('entropy', displayBase) === displayBase);
       // Tier-0 API fees on USDC collateral; market-specific deployer and growth
       // multipliers are read from the existing directory, never assumed.
       // https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees

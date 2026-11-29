@@ -1,6 +1,7 @@
-// 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/exchanges.mjs（提交 c84ba27），改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）；另有两处本服务的修正：
+// 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/exchanges.mjs（提交 c84ba27），改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）；另有三处本服务的修正：
 // OKX 改连 443 端口（8443 将停用），OKX 的 notice 消息不当作订阅失败（工作台会因此反复重连、取不到 OKX 行情）。
 // O7（docs/oil.md 第 12 节）：Binance 合约发现另收 TRADIFI_PERPETUAL（原油、海力士等），原油与海力士的自动规则复用这些盘口；工作台排除它们。
+// 股票类合约跨所配对（docs/monitor.md《股票类合约跨所配对》）：各所目录仍标为股票 / ETF、且在 perpetual-equities.mjs 核对清单里的合约归到 EQUITY:<代码>；Bitget 的 RWA 合约只收清单里的。工作台只配对 Bybit 的四只。
 // 11 家交易所的公开合约目录、WebSocket 订阅、消息解析与 REST 盘口快照；本服务的采集器在 src/monitor/perpetual.ts。
 /** Public, unauthenticated perpetual market adapters. No trading/account endpoints.
  * Protocol references were checked on 2026-09-19; see EXCHANGES[].docsUrl.
@@ -11,6 +12,7 @@ import { discoverAdditionalMarkets, createAdditionalSubscriptions, parseAddition
 import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } from './perpetual-kraken.mjs';
 import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
 import { canonicalBase } from './asset-identity.mjs';
+import { verifiedEquityTicker } from './perpetual-equities.mjs';
 
 import { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
 import { anySignal } from '../any-signal.mjs';
@@ -125,6 +127,8 @@ export function classifyMarketIdentity(exchange, rawBase, metadata = {}) {
   // these four share contracts have also been independently matched to Entropy.
   // https://www.bybit.com/en/learn/bybit-tradfi/bybit-tradfi-perpetuals
   if (exchange === 'bybit' && VERIFIED_US_SHARES.has(raw) && metadata.symbolType === 'stock' && metadata.marketRegion === 'US' && metadata.underlyingTicker === raw && !metadata.isPreListing) return { base: `EQUITY:${raw}`, displayBase: raw, assetClass: 'equity', multiplier: 1, comparable: true, contractUnit: '每股', identitySource: 'Bybit US stock perpetual share-price specification + instrument underlyingTicker; matched to Entropy share contract' };
+  const equity = equityIdentity(exchange, raw, metadata);
+  if (equity) return equity;
   let classification = 'crypto', identitySource;
   if (exchange === 'bybit') {
     const type = String(metadata.symbolType || '').toLowerCase();
@@ -152,6 +156,33 @@ export function classifyMarketIdentity(exchange, rawBase, metadata = {}) {
   }
   if (classification === 'crypto') return { assetClass: 'crypto', identitySource };
   return { base: `${exchange.toUpperCase()}:${classification.toUpperCase()}:${raw}`, displayBase: raw, multiplier: 1, assetClass: classification, comparable: false, contractUnit: '平台独立标的与合约单位；不按同名代码跨平台配对', identitySource };
+}
+
+/** A share or ETF contract joins the cross-venue EQUITY namespace only while both hold: the venue's own directory
+ * still describes the row as a share product, and the (venue, ticker) is on the list whose per-share prices were
+ * compared across venues (scripts/perpetual-equities.mjs). Either one failing leaves the contract isolated. */
+function equityIdentity(exchange, raw, metadata) {
+  const ticker = verifiedEquityTicker(exchange, raw);
+  if (!ticker) return null;
+  let evidence = null;
+  if (exchange === 'bybit') {
+    if (['stock', 'ETF'].includes(metadata.symbolType) && metadata.marketRegion && metadata.underlyingTicker === ticker && !metadata.isPreListing) evidence = `symbolType=${metadata.symbolType};marketRegion=${metadata.marketRegion};underlyingTicker=${ticker}`;
+  } else if (exchange === 'binance') {
+    if (metadata.contractType === 'TRADIFI_PERPETUAL' && ['EQUITY', 'HK_EQUITY', 'KR_EQUITY', 'CN_EQUITY'].includes(metadata.underlyingType)) evidence = `contractType=TRADIFI_PERPETUAL;underlyingType=${metadata.underlyingType}`;
+  } else if (exchange === 'aster') {
+    const subtypes = (metadata.underlyingSubType || []).map(value => String(value).toLowerCase());
+    if (Number(metadata.symbolType) === 1 && subtypes.some(value => value === 'stock' || value === 'etf') && !subtypes.some(value => /pre.?launch|pre.?market|pre.?ipo/.test(value))) evidence = `symbolType=1;underlyingSubType=${subtypes.join(',')}`;
+  } else if (exchange === 'okx') {
+    if (String(metadata.instCategory) === '3' && metadata.ruleType === 'normal' && String(metadata.ctValCcy).toUpperCase() === raw && Number(metadata.ctVal) > 0 && Number(metadata.ctMult) === 1) evidence = 'instCategory=3;ruleType=normal;ctMult=1';
+  } else if (exchange === 'bitget') {
+    if (metadata.isRwa === 'YES') evidence = 'isRwa=YES';
+  } else if (exchange === 'gate') {
+    if (metadata.contract_type === 'stocks' && metadata.is_pre_market === false) evidence = 'contract_type=stocks;is_pre_market=false';
+  } else if (exchange === 'lighter') {
+    if (number(metadata.funding_premium_multiplier) === 50) evidence = 'funding_premium_multiplier=50';
+  }
+  if (!evidence) return null;
+  return { base: `EQUITY:${ticker}`, displayBase: ticker, assetClass: 'equity', multiplier: 1, comparable: true, contractUnit: '每股', identitySource: `${evidence};cross-venue per-share price check (scripts/perpetual-equities.mjs)` };
 }
 
 function assertArray(value, exchange) {
@@ -188,7 +219,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         const identity = classifyMarketIdentity(exchangeId, row.baseAsset, row);
         // Aster's published schedules distinguish RWA and USD1 contracts.
         // https://docs.asterdex.com/trading/perpetuals/fees-and-specs/fees
-        const asterRate = identity.assetClass === 'rwa' ? 0.00009 : identity.assetClass === 'crypto' ? row.quoteAsset === 'USDT' ? 0.0004 : row.quoteAsset === 'USD1' ? 0.00005 : null : null;
+        const asterRate = ['rwa', 'equity'].includes(identity.assetClass) ? 0.00009 : identity.assetClass === 'crypto' ? row.quoteAsset === 'USDT' ? 0.0004 : row.quoteAsset === 'USD1' ? 0.00005 : null : null;
         return market(exchangeId, row.symbol, row.baseAsset, row.quoteAsset, {
           ...identity, ...delistingMetadata(exchangeId, row),
           ...(exchangeId === 'binance' ? { collateralCurrency: row.marginAsset, identitySource: `${identity.identitySource};underlyingType=${row.underlyingType ?? 'unknown'}`, identityVerified: row.underlyingType === 'COIN' && identity.assetClass === 'crypto' } : {}),
@@ -225,8 +256,10 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
     const results = await Promise.allSettled(['USDT-FUTURES', 'USDC-FUTURES'].map(async productType => {
       const data = await request(`https://api.bitget.com/api/v2/mix/market/contracts?productType=${productType}`, options);
       return assertArray(data.data, exchangeId)
-        .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && row.isRwa !== 'YES' && STABLE_QUOTES.has(row.quoteCoin))
-        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
+        .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && STABLE_QUOTES.has(row.quoteCoin))
+        // RWA rows carry no stock / commodity / index field: keep only the verified share contracts.
+        .map(row => ({ row, identity: row.isRwa === 'YES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : {} })).filter(item => item.identity)
+        .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
     if (results.every(result => result.status === 'rejected')) throw results[0].reason;
     rows = results.flatMap(result => result.status === 'fulfilled' ? result.value : []);

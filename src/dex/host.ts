@@ -26,6 +26,8 @@ export interface VarLighterViews {
   state(): unknown;
   symbol(symbol: string | null, hours: string | null, points?: string | null): unknown;
   samples(symbol: string | null, after: string | null, limit: string | null): unknown;
+  ticks(symbol: string | null, leg: string | null, after: string | null, limit: string | null): unknown;
+  signals(symbol: string | null, after: string | null, limit: string | null): unknown;
   backtest(body: unknown): unknown;
   readiness(): unknown;
   accounts(options?: { trades?: string | null; funding?: string | null; points?: string | null; live?: string | null }): unknown;
@@ -78,6 +80,8 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     state: () => engine().views.state(),
     symbol: (symbol, hours, points) => engine().views.symbolAsync(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     samples: (symbol, after, limit) => engine().views.samples(symbol, after, limit),
+    ticks: (symbol, leg, after, limit) => engine().views.ticks(symbol, leg, after, limit),
+    signals: (symbol, after, limit) => engine().views.signals(symbol, after, limit),
     backtest: body => engine().views.backtest(body),
     readiness: () => engine().views.readiness(),
     accounts: options => engine().views.accounts(options),
@@ -193,6 +197,8 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'GET' && path === 'state') return { status: 200, body: views.state() };
     if (method === 'GET' && path === 'symbol') return { status: 200, body: await views.symbol(query.get('symbol'), query.get('hours'), query.get('points')) };
     if (method === 'GET' && path === 'samples') return { status: 200, body: views.samples(query.get('symbol'), query.get('after'), query.get('limit')) };
+    if (method === 'GET' && path === 'ticks') return { status: 200, body: views.ticks(query.get('symbol'), query.get('leg'), query.get('after'), query.get('limit')) };
+    if (method === 'GET' && path === 'signals') return { status: 200, body: views.signals(query.get('symbol'), query.get('after'), query.get('limit')) };
     if (method === 'GET' && path === 'readiness') return { status: 200, body: views.readiness() };
     if (method === 'GET' && path === 'accounts') return { status: 200, body: views.accounts(parseAccountsQuery(query)) };
     if (method === 'POST' && path === 'accounts/refresh') return { status: 200, body: views.accountsRefresh() };

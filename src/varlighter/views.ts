@@ -5,6 +5,8 @@ import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoi
 import type { BacktestResult } from './backtest.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
+import type { RecordStats } from './recorder.ts';
+import type { SignalRecord } from './tick-store.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import type { LiveExecSettings, LivePosition, LiveSettings, LiveSkipStats, LiveState } from './live.ts';
@@ -103,7 +105,7 @@ export interface StateView {
   sources: {
     /** Var 没有组合或手动配对用到时 enabled 为假。 */
     var: SourceState & { enabled: boolean; poll: PollStats | null; quoteAgeMedianMs: number | null; /** 引擎没有接询价器时为 null。 */ token: TokenView | null };
-    venues: VenueStatus[]; live: LiveStats | null; /** v0.94.0 起。 */ push?: PushStats; combos: ComboView[];
+    venues: VenueStatus[]; live: LiveStats | null; /** v0.94.0 起。 */ push?: PushStats; /** 逐笔一档录制的状态（v0.127.0 起，docs/dexspread.md 第 30 节）。 */ record?: RecordStats; combos: ComboView[];
   };
   firstSampleAt: number | null;
   rows: StateRow[];
@@ -141,6 +143,10 @@ export interface StoredEventView { id: number; at: number; kind: string; symbol:
 
 /** 原始样本的一页（docs/mcp.md 第 8.3 节）：rows 每行按 columns 的顺序；next 为本页最后一条的时刻，读完为 null。format 是样本格式版本（v0.88.0 起为 2）。 */
 export interface SamplesView { symbol: string; format: number; columns: (keyof Sample)[]; rows: unknown[][]; next: number | null; firstAt: number | null; retentionDays: number }
+/** 一条腿的逐笔一档的一页（docs/dexspread.md 第 30 节）：rows 每行 [本机接收毫秒, 买一, 卖一]，买卖价为 null 是断点（一档不可用）；next 是续读游标（原样传回 after），读完为 null。 */
+export interface TicksView { leg: string; columns: ['t', 'bid', 'ask']; rows: [number, number | null, number | null][]; next: number | null; firstAt: number | null; lastAt: number | null; retentionDays: number }
+/** 到线信号的一页（第 30 节）：next 是本页最后一条的 id，读完为 null。 */
+export interface SignalsView { symbol: string | null; rows: SignalRecord[]; next: number | null; retentionDays: number }
 /** 实盘页（docs/dexspread.md 第 13 节）：设置、凭据是否已录入（不含任何凭据内容）、持仓、成交与事件。 */
 export interface LiveCandidate { key: string; symbol: string; a: LegRef; b: LegRef; /** 总览里是否启用了这个配对（实盘还要求启用）。 */ enabled: boolean }
 /** 一笔未结束的实盘持仓按最新样本的估值与它的平仓线（v0.114.0 起）。 */

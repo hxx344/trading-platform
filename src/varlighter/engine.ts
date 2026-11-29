@@ -4,6 +4,7 @@
 // 有 Var 腿的配对跟着每分钟一次的 Var 报价采样（样本时刻 = Var 报价时刻，另一腿回看那一刻的行情流）；两腿都是行情流的配对
 // 由本机每秒检查一次，启用或有持仓的每 5 秒、其余每 20 秒采一条（样本时刻 = 本机采样时刻）。
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
 import { TOKEN_QUOTE_CONCURRENCY, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, type TokenQuote, type VarQuoter } from './varquote.ts';
@@ -17,6 +18,8 @@ import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import { createLeadTester } from './lead-streams.ts';
 import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
+import { createTickRecorder, directTickSink, workerTickSink } from './recorder.ts';
+import { TICK_DB_FILE, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
 import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
@@ -36,7 +39,7 @@ import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsErr
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, AutoView, BacktestView, CatalogEntry, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, AutoView, BacktestView, CatalogEntry, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -99,6 +102,8 @@ export class VarLighterError extends Error {
 const reject = (code: string, message: string, status = 400): never => { throw new VarLighterError(status, code, message); };
 /** 样本导出每页的上限。 */
 export const SAMPLES_PAGE_MAX = 1000;
+/** 逐笔一档每页最多行数（第 30 节）；另受 SAMPLE_ROWS_MAX_BYTES 限制。 */
+export const TICKS_PAGE_MAX = 20_000;
 /** 行数据留在 480 KiB 内，给只读令牌的 512 KiB 应答上限留出列名和分页元数据空间。 */
 const SAMPLE_ROWS_MAX_BYTES = 480 * 1024;
 /** 详情页从最近这么多笔已结束的实盘持仓里挑这个配对的成交。 */
@@ -112,7 +117,7 @@ export { COOLDOWN_KEY, SETTINGS_KEY };
 /** v0.107.0 把保存为 null 的默认 Entropy 手续费一次性升级为 0.2 基点（不覆盖已有自定义值或用户之后主动清空的选择）。 */
 export const ENTROPY_FEE_DEFAULT_MIGRATED_KEY = 'entropy_fee_default_02';
 
-export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
+export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; /** 逐笔一档录制库路径（docs/dexspread.md 第 30 节）：不给时正式运行写在 store 同目录的 ticks.sqlite，测试（注入了连接、时钟或内存库）不录；给了路径而不满足正式运行条件时在进程内同步写。 */ tickStoreFile?: string; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
   /** 页面录入的实盘凭据（第 13 节）；不给就没有实盘。 */ liveKeys?: LiveKeysStore;
   /** 下单连接器（测试里换成替身）。 */ traders?: (venue: KeyVenue, keys: LiveKeys) => VenueTrader;
   /** Lighter 签名器缺什么（测试里换成 null）。 */ signerProblem?: () => string | null;
@@ -196,7 +201,7 @@ interface VenueRuntime {
 }
 interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
-export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
+export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
   const now = customNow ?? Date.now;
   const monoNow = customMonoNow ?? (customNow ?? (() => performance.now()));
   const useWsSendTx = wsSendTx ?? (!connect && fetchImpl === fetch);
@@ -402,6 +407,15 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
         log,
         dexMarkets: leadMarketsSnapshot,
       });
+  // 逐笔一档录制（第 30 节）：正式运行时由工作线程写库，主线程只攒批。
+  const resolvedTickFile = tickStoreFile ?? (useLeadWorker ? join(dirname(store.file), TICK_DB_FILE) : null);
+  const recorder = createTickRecorder({
+    sink: resolvedTickFile === null ? null : handlers => useLeadWorker ? workerTickSink(resolvedTickFile, handlers) : directTickSink(resolvedTickFile, handlers, now),
+    log,
+  });
+  /** 在录的腿：「场所:市场编号」→ 腿键。 */
+  let recordLegs = new Map<string, string>();
+  let tickReader: TickReader | null = null;
   const traderCache = new Map<KeyVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
   const lighterTokenCache = new Map<'lighter' | 'rh', { id: string; token: string; at: number }>();
@@ -904,6 +918,33 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       for (const [key, leg] of wanted) if (!runtime.depth.has(key)) runtime.depth.set(key, { leg, at: null, error: null });
       runtime.stream?.setDepthMarkets(new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? `io:${leg.symbol}`])));
     }
+    syncRecordLegs(active);
+  }
+  /** 逐笔录制的腿（第 30 节）：启用的与有持仓的配对里，两腿都是行情流、身份没有判为不符的那些的每条腿，不设上限。 */
+  function syncRecordLegs(active: readonly string[]): void {
+    try {
+      const byMarket = new Map<string, string>(), readers = new Map<string, () => { bid: number; ask: number } | null>();
+      for (const key of active) {
+        const pair = pairOf(key);
+        if (!pair || pair.identity === 'mismatch' || !isLive(pair.a.venue) || !isLive(pair.b.venue)) continue;
+        for (const leg of [pair.a, pair.b]) {
+          const venue = leg.venue as LiveVenue, id = leg.market.id, name = legKey(leg);
+          byMarket.set(`${venue}:${id}`, name);
+          readers.set(name, () => { const stream = live.get(venue)!.stream; return stream?.running ? stream.topAt(id, now()) : null; });
+        }
+      }
+      recordLegs = byMarket;
+      recorder.setLegs(readers);
+    } catch (error) { log(`varlighter: 逐笔录制的腿没有更新：${message(error)}`); }
+  }
+  /** 记一次到线信号的判断结果（第 30 节）；出错不影响调用方。 */
+  function recordSignal(step: Pick<SampleStep, 'pair' | 'sample' | 'params' | 'baseline' | 'decision'>, outcome: SignalOutcome, reason: string | null): void {
+    try {
+      const { pair, sample, params, baseline, decision } = step;
+      if (decision.kind !== 'open') return;
+      recorder.signal({ t: sample.t, pair: pair.key, direction: decision.direction, outcome, reason, deviation: decision.deviation, baseline: baseline?.median ?? null, entryBps: params.entryBps,
+        aBid: sample.aBid0, aAsk: sample.aAsk0, bBid: sample.bBid0, bAsk: sample.bAsk0 });
+    } catch { /* 录制不影响开平仓判断 */ }
   }
   /** Entropy 行情流订阅配对用到的市场。 */
   function syncEntropyMarkets(): void {
@@ -1130,8 +1171,11 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       try {
         if (!saveSamples([step.sample], cursors)) continue;
         written++;
-        if (typeof apply === 'string') { blocked[apply] = (blocked[apply] ?? 0) + 1; noteBlocked(step.pair.key, step.sample.t, apply); }
-        else apply?.();
+        if (typeof apply === 'string') { blocked[apply] = (blocked[apply] ?? 0) + 1; noteBlocked(step.pair.key, step.sample.t, apply); recordSignal(step, 'blocked', apply); }
+        else if (apply) {
+          apply();
+          if (step.decision.kind === 'open') recordSignal(step, liveTrader?.active().some(item => item.symbol === step.pair.key) ? 'opened' : 'unsent', null);
+        }
       } catch (error) { errors.push(error); }
     }
     if (errors.length === 1) throw errors[0];
@@ -1235,12 +1279,19 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       const prevT = Math.max(latest.get(pair.key)?.t ?? -Infinity, lastLiveAt.get(pair.key) ?? -Infinity);
       if (sample.t === prevT) return current ? 'other' : 'blocked';
       const apply = tradeDecision({ pair, sample, params, position, baseline, decision, signalAt });
-      if (typeof apply === 'string') { pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply); return current ? 'other' : 'blocked'; }
+      if (typeof apply === 'string') {
+        pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply);
+        recordSignal({ pair, sample, params, baseline, decision }, 'blocked', apply);
+        return current ? 'other' : 'blocked';
+      }
       if (!saveSamples([sample], lastLiveAt)) return current ? 'other' : 'blocked';
       apply();
       pushStats.trades++; pushStats.lastTradeAt = time;
+      if (current) return 'other';
       // 提交函数里还有一次复核（余额、报价、刹车），被它挡下时没有新持仓。
-      return current ? 'other' : liveTrader?.active().some(item => item.symbol === pair.key) ? 'traded' : 'blocked';
+      const opened = !!liveTrader?.active().some(item => item.symbol === pair.key);
+      recordSignal({ pair, sample, params, baseline, decision }, opened ? 'opened' : 'unsent', null);
+      return opened ? 'traded' : 'blocked';
     } catch (error) {
       dropTracker(pair.key, time); // 与定时采样出错时一样，下次用到时从库里重建基线。
       if (time - (pushErrorAt.get(pair.key) ?? -Infinity) >= PUSH_ERROR_LOG_MS) { pushErrorAt.set(pair.key, time); log(`varlighter: 按行情流推送判断 ${pair.key} 失败：${message(error)}`); }
@@ -1253,9 +1304,17 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
    * 有开平仓动作时才把这一刻的样本写库并下单（规则与定时采样的相同）；没有动作或被挡住的不写库，样本仍由定时采样留。
    */
   function onTop(venue: LiveVenue, marketId: number): void {
-    const list = running ? pushPairs.get(`${venue}:${marketId}`) : undefined;
+    if (!running) return;
+    const market = `${venue}:${marketId}`, time = now();
+    // 逐笔录制（第 30 节）排在判断之前：这条腿在录就把此刻的一档放进内存缓冲，不写盘。
+    const recorded = recordLegs.get(market);
+    if (recorded !== undefined) {
+      try { const top = live.get(venue)!.stream?.topAt(marketId, time); if (top) recorder.tick(recorded, top.bid, top.ask, time); }
+      catch { /* 录制不影响推送判断 */ }
+    }
+    const list = pushPairs.get(market);
     if (!list) return;
-    const time = now(), open = held();
+    const open = held();
     for (const pair of list) { liveTrader?.notePair(pair.key); evaluatePushPair(pair, time, open); }
   }
 
@@ -1440,7 +1499,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
           depth: [...runtime.depth].map(([key, entry]): DepthStatus => ({ key, marketId: entry.leg.market.id, at: entry.at, error: entry.error })),
           pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
         })),
-        live: lastLive, push: { ...pushStats },
+        live: lastLive, push: { ...pushStats }, record: recorder.status(),
         combos: COMBOS.map(combo => ({ combo, name: comboName(combo), enabled: settings.combos.includes(combo), pairs: pairs.filter(pair => !pair.custom && `${pair.a.venue}|${pair.b.venue}` === combo).length })),
       },
       firstSampleAt: firstSample === undefined ? (firstSample = store.firstSampleAt()) : firstSample,
@@ -1710,6 +1769,52 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       next: samples.length === limit || rows.length < samples.length ? samples[rows.length - 1].t : null,
       firstAt: store.firstAt(symbol), retentionDays: SAMPLE_RETENTION_DAYS,
     };
+  }
+
+  /** 逐笔录制库的只读连接：库文件还没建出来（还没录过）时为 null。 */
+  function ticksDb(): TickReader | null {
+    if (tickReader || resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return tickReader;
+    try { tickReader = openTickReader(resolvedTickFile); } catch (error) { log(`varlighter: 逐笔录制库打不开：${message(error)}`); }
+    return tickReader;
+  }
+  const cursorOf = (raw: unknown, name: string): number => {
+    const value = raw === null || raw === undefined ? 0 : Number(raw);
+    if (!/^\d{1,16}$/.test(String(raw ?? '0')) || !Number.isSafeInteger(value)) reject(`invalid_${name}`, `${name} 须为非负整数`);
+    return value;
+  };
+  const limitOf = (raw: unknown, max: number): number => {
+    const value = raw === null || raw === undefined ? Math.min(max, SAMPLES_PAGE_MAX) : Number(raw);
+    if (!/^\d{1,5}$/.test(String(raw ?? '1')) || value < 1 || value > max) reject('invalid_limit', `limit 须为 1–${max} 的整数`);
+    return value;
+  };
+  /** 一条腿的逐笔一档的一页（第 30 节）：只按腿键读录制库，不看配对是否仍在采集。after 是上一页的 next，不含本身。 */
+  function ticksPage(symbolRaw: unknown, legRaw: unknown, afterRaw: unknown, limitRaw: unknown): TicksView {
+    const parsed = parsePairKey(upgradeKey(String(symbolRaw ?? '')) ?? reject('invalid_symbol', KEY_HINT));
+    if (!parsed) return reject('invalid_symbol', KEY_HINT);
+    const side = legRaw === null || legRaw === undefined ? 'a' : String(legRaw);
+    if (side !== 'a' && side !== 'b') reject('invalid_leg', 'leg 须为 a 或 b');
+    const leg = legKey(side === 'a' ? parsed.a : parsed.b), after = cursorOf(afterRaw, 'after'), limit = limitOf(limitRaw, TICKS_PAGE_MAX);
+    const db = ticksDb(), found = db ? db.ticksAfter(leg, after, limit) : [];
+    const rows: TicksView['rows'] = [];
+    let bytes = 0;
+    for (const row of found) {
+      const item: TicksView['rows'][number] = [Math.floor(row.k / TICK_SEQ), row.bid, row.ask];
+      bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (bytes > SAMPLE_ROWS_MAX_BYTES) break;
+      rows.push(item);
+    }
+    return {
+      leg, columns: ['t', 'bid', 'ask'], rows,
+      next: found.length && (found.length === limit || rows.length < found.length) ? found[rows.length - 1].k : null,
+      ...(db ? db.range(leg) : { firstAt: null, lastAt: null }), retentionDays: TICK_RETENTION_DAYS,
+    };
+  }
+  /** 到线信号的一页（第 30 节）：symbol 可省；after 是上一页的 next（信号 id），不含本身。 */
+  function signalsPage(symbolRaw: unknown, afterRaw: unknown, limitRaw: unknown): SignalsView {
+    const symbol = symbolRaw === null || symbolRaw === undefined || symbolRaw === '' ? null : upgradeKey(String(symbolRaw)) ?? reject('invalid_symbol', KEY_HINT);
+    const after = cursorOf(afterRaw, 'after'), limit = limitOf(limitRaw, SAMPLES_PAGE_MAX);
+    const rows = ticksDb()?.signalsAfter(symbol, after, limit) ?? [];
+    return { symbol, rows, next: rows.length === limit ? rows[rows.length - 1].id : null, retentionDays: TICK_RETENTION_DAYS };
   }
 
   function updateSettings(body: unknown): Settings {
@@ -2170,7 +2275,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
     startStreams(): void { running = true; syncStreams(); },
     pollVar, refreshCatalog, refreshDepth, sampleLive, refreshAccounts, refreshAccountHistory,
     syncEntropyCost: () => entropyCost.sync(true),
-    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, backtest, settings: updateSettings, readiness,
+    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
@@ -2256,6 +2361,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
               try { store.checkpointPassive(); } catch (error) { log(`varlighter: WAL 检查点失败：${message(error)}`); }
             }
           }
+          recorder.flush(now());
           await context.pause(1_000);
         }
       } finally {
@@ -2268,6 +2374,7 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
           liveTrader?.idle(),
           orderBencher.idle(),
           'idle' in leadTester ? leadTester.idle() : Promise.resolve(),
+          recorder.close(now()),
           ...[...historyWorkers].map(w => w.terminate()),
         ]);
         historyWorkers.clear();
@@ -2284,6 +2391,8 @@ export function createVarLighterEngine({ store, leadStoreFile, fetchImpl = fetch
       historyWorkers.clear();
       liveStop.abort();
       void orderBencher.idle();
+      void recorder.close(now());
+      if (tickReader) { try { tickReader.close(); } catch { /* 正在关闭 */ } tickReader = null; }
       syncStreams(); store.close();
     },
   };

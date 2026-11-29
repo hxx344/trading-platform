@@ -1,0 +1,159 @@
+// 实盘逐笔一档录制库（docs/dexspread.md 第 30 节）：独立文件 ticks.sqlite，只加不改，写入方只有录制工作线程。
+import { DatabaseSync } from 'node:sqlite';
+
+export const TICK_DB_FILE = 'ticks.sqlite';
+export const TICK_RETENTION_DAYS = 7;
+/** 库的在用页超过这个字节数就停止写入逐笔一档，降到 90% 以下恢复。 */
+export const TICK_MAX_BYTES = 20 * 1024 ** 3;
+/** 游标 k = 本机接收毫秒 × TICK_SEQ + 同一毫秒内的序号。 */
+export const TICK_SEQ = 1000;
+
+/** 一条逐笔一档：腿键「场所:代码」、游标 k、买一、卖一；买卖价为 null 是断点（一档不可用）。 */
+export type TickRow = [leg: string, k: number, bid: number | null, ask: number | null];
+export type SignalOutcome = 'opened' | 'blocked' | 'unsent';
+/** 一次到线信号的判断结果。 */
+export interface SignalRow {
+  t: number; pair: string; direction: string; outcome: SignalOutcome; reason: string | null;
+  deviation: number | null; baseline: number | null; entryBps: number | null;
+  aBid: number | null; aAsk: number | null; bBid: number | null; bAsk: number | null;
+}
+export interface SignalRecord extends SignalRow { id: number }
+
+const num = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+/** 写入端：建表、追加、清理。file 可以是 ':memory:'（测试）。 */
+export function openTickStore(file: string) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA busy_timeout=2000;
+      PRAGMA journal_size_limit=16777216;
+      CREATE TABLE IF NOT EXISTS legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
+      CREATE TABLE IF NOT EXISTS ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS signals (
+        id INTEGER PRIMARY KEY, t INTEGER NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
+        deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL
+      );
+      CREATE INDEX IF NOT EXISTS signals_t ON signals (t);
+    `);
+  } catch (error) { db.close(); throw error; }
+  const legIds = new Map<string, number>();
+  const addLeg = db.prepare('INSERT OR IGNORE INTO legs (key) VALUES (?)'), legId = db.prepare('SELECT id FROM legs WHERE key = ?');
+  const allLegs = db.prepare('SELECT id FROM legs');
+  const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask) VALUES (?, ?, ?, ?)');
+  const addSignal = db.prepare('INSERT INTO signals (t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
+  const pages = db.prepare('PRAGMA page_count'), freePages = db.prepare('PRAGMA freelist_count'), pageSize = db.prepare('PRAGMA page_size');
+  const idOf = (key: string): number => {
+    const known = legIds.get(key);
+    if (known !== undefined) return known;
+    addLeg.run(key);
+    const id = Number((legId.get(key) as { id: number }).id);
+    legIds.set(key, id);
+    return id;
+  };
+  const transaction = <T>(work: () => T): T => {
+    db.exec('BEGIN');
+    try { const result = work(); db.exec('COMMIT'); return result; }
+    catch (error) { try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ } legIds.clear(); throw error; }
+  };
+  return {
+    /** 一批一个事务；返回实际写入的行数（主键重复的被忽略）。 */
+    appendTicks(rows: readonly TickRow[]): number {
+      if (!rows.length) return 0;
+      return transaction(() => {
+        let written = 0;
+        for (const [leg, k, bid, ask] of rows) {
+          if (typeof leg !== 'string' || !Number.isSafeInteger(k) || k < 0) continue;
+          written += Number(addTick.run(idOf(leg), k, num(bid), num(ask)).changes);
+        }
+        return written;
+      });
+    },
+    appendSignals(rows: readonly SignalRow[]): number {
+      if (!rows.length) return 0;
+      return transaction(() => {
+        for (const row of rows) addSignal.run(Math.trunc(row.t), String(row.pair), String(row.direction), String(row.outcome), row.reason === null ? null : String(row.reason).slice(0, 200),
+          num(row.deviation), num(row.baseline), num(row.entryBps), num(row.aBid), num(row.aAsk), num(row.bBid), num(row.bAsk));
+        return rows.length;
+      });
+    },
+    /** 删掉 cutoff（毫秒）之前的行；返回删除的行数。 */
+    prune(cutoff: number): number {
+      let deleted = Number(pruneSignals.run(cutoff).changes);
+      for (const row of allLegs.all() as { id: number }[]) deleted += Number(pruneTicks.run(row.id, cutoff * TICK_SEQ).changes);
+      return deleted;
+    },
+    /** 在用页的字节数（删除后空出来的页不计）。 */
+    bytes(): number {
+      const count = Number((pages.get() as { page_count: number }).page_count), free = Number((freePages.get() as { freelist_count: number }).freelist_count);
+      return Math.max(0, count - free) * Number((pageSize.get() as { page_size: number }).page_size);
+    },
+    close(): void { db.close(); },
+  };
+}
+export type TickStore = ReturnType<typeof openTickStore>;
+
+/** 只读端（主线程的只读视图用）：文件必须已经存在。 */
+export function openTickReader(file: string) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try { db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON'); } catch (error) { db.close(); throw error; }
+  const legId = db.prepare('SELECT id FROM legs WHERE key = ?');
+  const page = db.prepare('SELECT k, bid, ask FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?');
+  const first = db.prepare('SELECT min(k) AS k FROM ticks WHERE leg = ?'), last = db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?');
+  const signalsAll = db.prepare('SELECT * FROM signals WHERE id > ? ORDER BY id LIMIT ?'), signalsPair = db.prepare('SELECT * FROM signals WHERE pair = ? AND id > ? ORDER BY id LIMIT ?');
+  const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
+  const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
+  return {
+    ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null }[] {
+      const id = idOf(leg);
+      return id === null ? [] : (page.all(id, after, limit) as { k: number; bid: number | null; ask: number | null }[]).map(row => ({ k: Number(row.k), bid: row.bid, ask: row.ask }));
+    },
+    /** 这条腿最早与最晚一行的毫秒时刻；没有记录为 null。 */
+    range(leg: string): { firstAt: number | null; lastAt: number | null } {
+      const id = idOf(leg);
+      if (id === null) return { firstAt: null, lastAt: null };
+      const a = kOf(first, id), b = kOf(last, id);
+      return { firstAt: a === null ? null : Math.floor(a / TICK_SEQ), lastAt: b === null ? null : Math.floor(b / TICK_SEQ) };
+    },
+    signalsAfter(pair: string | null, after: number, limit: number): SignalRecord[] {
+      const rows = (pair === null ? signalsAll.all(after, limit) : signalsPair.all(pair, after, limit)) as Record<string, unknown>[];
+      return rows.map(row => ({
+        id: Number(row.id), t: Number(row.t), pair: String(row.pair), direction: String(row.direction), outcome: String(row.outcome) as SignalOutcome,
+        reason: row.reason === null ? null : String(row.reason), deviation: num(row.deviation), baseline: num(row.baseline), entryBps: num(row.entry_bps),
+        aBid: num(row.a_bid), aAsk: num(row.a_ask), bBid: num(row.b_bid), bAsk: num(row.b_ask),
+      }));
+    },
+    close(): void { db.close(); },
+  };
+}
+export type TickReader = ReturnType<typeof openTickReader>;
+
+export interface TickBatch { seq: number; ticks: TickRow[]; signals: SignalRow[] }
+/** 一批的写入结果：rows 是交来的逐笔行数，written 是实际写入的；bytes 是最近一次清理时量的在用字节数。 */
+export interface TickAck { seq: number; rows: number; written: number; signals: number; bytes: number | null; full: boolean; error: string | null }
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
+
+/** 写入与清理的共同逻辑：工作线程与进程内写入（测试）都用它。任何一步出错只体现在应答与日志里，不抛出。 */
+export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * 86_400_000) {
+  let full = false, bytes: number | null = null, fullLogAt = -Infinity;
+  return {
+    write(batch: TickBatch): TickAck {
+      let written = 0, signals = 0, error: string | null = null;
+      if (!full) { try { written = store.appendTicks(batch.ticks); } catch (failure) { error = errorText(failure); } }
+      try { signals = store.appendSignals(batch.signals); } catch (failure) { error ??= errorText(failure); }
+      return { seq: batch.seq, rows: batch.ticks.length, written, signals, bytes, full, error };
+    },
+    maintain(t: number): void {
+      try {
+        store.prune(t - retentionMs);
+        bytes = store.bytes();
+        full = bytes > (full ? maxBytes * 0.9 : maxBytes);
+        if (full && t - fullLogAt >= 600_000) { fullLogAt = t; log(`varlighter: 逐笔录制库已到 ${Math.round(bytes / 1024 ** 2)} MiB 上限，暂停写入逐笔一档`); }
+      } catch (error) { log(`varlighter: 逐笔录制库清理失败：${errorText(error)}`); }
+    },
+  };
+}

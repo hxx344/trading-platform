@@ -85,6 +85,10 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'accounts', trades: 12, funding: 0, points: 30, includeLive: true });
     await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL' });
     await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL', after: 555, limit: 200 });
+    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA' });
+    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA', leg: 'b', after: 1795000000000001, limit: 1000 });
+    await call(recGet, 'varlighter', { view: 'signals' });
+    await call(recGet, 'varlighter', { view: 'signals', symbol: 'lighter:NVDA|entropy:NVDA', after: 7, limit: 20 });
     await call(recGet, 'varlighter', { view: 'entropy_cost', from: 10, to: 20, limit: 5 });
     await call(recGet, 'varlighter', { view: 'lead' });
     await call(recGet, 'varlighter', { view: 'lead', includeCatalog: true });
@@ -95,6 +99,10 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/accounts?trades=12&funding=0&points=30&live=1',
       '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=0&limit=100',
       '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=555&limit=200',
+      '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=a&after=0&limit=500',
+      '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=b&after=1795000000000001&limit=1000',
+      '/api/varlighter/signals?after=0&limit=100',
+      '/api/varlighter/signals?symbol=lighter%3ANVDA%7Centropy%3ANVDA&after=7&limit=20',
       '/api/varlighter/entropy-cost?from=10&to=20&limit=5',
       '/api/varlighter/lead?compact=1',
       '/api/varlighter/lead?compact=0',
@@ -115,6 +123,11 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
       ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
       ['varlighter', { view: 'samples', symbol: 'rh:AAPL', after: -1 }, /after 须为非负整数/],
+      ['varlighter', { view: 'ticks' }, /view=ticks 需要 symbol/], ['varlighter', { view: 'ticks', symbol: 'NVDA' }, /view=ticks 需要 symbol/],
+      ['varlighter', { view: 'ticks', symbol: 'rh:BTC|lighter:BTC', leg: 'c' }, /leg/], ['varlighter', { view: 'ticks', symbol: 'rh:BTC|lighter:BTC', limit: 1001 }, /limit 须为 1–1000/],
+      ['varlighter', { view: 'ticks', symbol: 'rh:BTC|lighter:BTC', after: 1.5 }, /after 须为非负整数/], ['varlighter', { view: 'signals', after: -1 }, /after 须为非负整数/],
+      ['varlighter', { view: 'signals', symbol: 'NVDA' }, /view=signals 需要 symbol/], ['varlighter', { view: 'signals', leg: 'a' }, /leg 只适用于 view=ticks/],
+      ['varlighter', { view: 'samples', symbol: 'rh:AAPL', leg: 'a' }, /leg 只适用于 view=ticks/],
       ['varlighter', { view: 'accounts', points: 301 }, /points 须为 0–300/], ['varlighter', { view: 'accounts', trades: 201 }, /trades 须为 0–200/],
       ['varlighter', { view: 'accounts', includeLive: 'yes' }, /includeLive 须为 true 或 false/],
       ['varlighter', { view: 'entropy_cost', from: 200, to: 100 }, /from 不能晚于 to/], ['varlighter', { view: 'entropy_cost', limit: 501 }, /limit 须为 1–500/],

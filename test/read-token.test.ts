@@ -751,6 +751,8 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         '/api/varlighter/lead?compact=1',
         '/api/varlighter/accounts?trades=10&funding=10&points=0&live=1',
         '/api/varlighter/samples?symbol=lighter:NVDA|entropy:NVDA&after=0&limit=10',
+        '/api/varlighter/ticks?symbol=lighter:NVDA|entropy:NVDA&leg=b&after=0&limit=10',
+        '/api/varlighter/signals?after=0&limit=10',
       ]) {
         const tokenRes = await leadSrv.read(portToken, path);
         assert.equal(tokenRes.status, 200, path);

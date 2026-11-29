@@ -221,3 +221,14 @@
 1. **Entropy 持久化 WS 下单通道（`EntropyExecStream`）**：2026-11-29 已在标准模式（`disabled`）下完成 `NVDA` 10 笔实测，`WS 10 / HTTP 0` 全走 WS（公共基线 `39 ms`、提交 P50 `664 ms`，冷热首单 `607 ms / 679 ms`），主耗时为交易所撮合确认；断线降级 HTTP 的线上偶发场景待长跑观察。
 2. **Lighter / RH 私有 WS `jsonapi/sendtx`**：2026-11-29 `v0.126.0` 在 RH `NVDA` 测得 WS 往返 `8–10 ms`，但因 `data.tx_info` 误传为 JSON 字符串被交易所连续 3 笔拒单（`21501: invalid tx info`）；`v0.126.1` 已改为 JSON 对象，待更新服务器后复测提交成功率、`wsSendHits`/`wsSendFallbacks` 与端到端成交确认表现。
 3. **预热与主循环去阻塞收益**：`trading-platform-dex.service` 在多币对活跃+领跑测速同时开启时的 RSS 内存占用、事件循环延迟及 30 秒空闲 `PASSIVE` WAL 检查点耗时待长跑观测。
+
+
+## 待实测：DEX 价差实盘逐笔一档录制（[dexspread.md](dexspread.md) 第 30 节，v0.127.0）
+
+只在替身行情、临时目录里的真实 SQLite 与单元测试上验证过，没有在服务器上跑过。上线后经只读 MCP 的 `varlighter` 核对，结果回填本节与 [dexspread.md](dexspread.md) 第 30 节：
+
+- `view=state` 的 `sources.record`：`on` 为真、`legs` 等于启用配对的腿数、`written` 持续增长、`dropped` 为 0、`error` 为空。
+- 美股盘中每条腿每天的实际行数与 `bytes` 的增长速度，7 天保留下库的大小离 20 GiB 上限有多远；`pending` 是否长期接近 0（工作线程跟得上）。
+- 录制上线前后 DEX 价差服务的事件循环延迟、`onTop` 判断耗时与内存占用有没有变化。
+- `view=ticks` 读出的一档与同一时刻 `view=samples` 的 `aBid0`/`aAsk0`/`bBid0`/`bAsk0` 是否一致；`view=signals` 的条数与 `view=live` 跳过统计、`sources.push.recheck` 是否对得上。
+- 服务重启前后的缺口有多长（停止时最后不到一秒的行可能丢，重启后第一条由每秒核对补上）。

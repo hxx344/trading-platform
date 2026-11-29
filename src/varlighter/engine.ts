@@ -415,7 +415,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   });
   /** 在录的腿：「场所:市场编号」→ 腿键。 */
   let recordLegs = new Map<string, string>();
-  let tickReader: TickReader | null = null;
+  let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity;
   const traderCache = new Map<KeyVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
   const lighterTokenCache = new Map<'lighter' | 'rh', { id: string; token: string; at: number }>();
@@ -1771,10 +1771,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     };
   }
 
-  /** 逐笔录制库的只读连接：库文件还没建出来（还没录过）时为 null。 */
+  /** 逐笔录制库的只读连接：库文件还没建出来（还没录过）时为 null；文件在而打不开时报 503，不当成「没有数据」。 */
   function ticksDb(): TickReader | null {
     if (tickReader || resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return tickReader;
-    try { tickReader = openTickReader(resolvedTickFile); } catch (error) { log(`varlighter: 逐笔录制库打不开：${message(error)}`); }
+    try { tickReader = openTickReader(resolvedTickFile); }
+    catch (error) {
+      const time = now();
+      if (time - tickReaderLogAt >= 60_000) { tickReaderLogAt = time; log(`varlighter: 逐笔录制库打不开：${message(error)}`); }
+      return reject('ticks_unavailable', '逐笔录制库暂时读不了，稍后重试', 503);
+    }
     return tickReader;
   }
   const cursorOf = (raw: unknown, name: string): number => {
@@ -1813,8 +1818,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   function signalsPage(symbolRaw: unknown, afterRaw: unknown, limitRaw: unknown): SignalsView {
     const symbol = symbolRaw === null || symbolRaw === undefined || symbolRaw === '' ? null : upgradeKey(String(symbolRaw)) ?? reject('invalid_symbol', KEY_HINT);
     const after = cursorOf(afterRaw, 'after'), limit = limitOf(limitRaw, SAMPLES_PAGE_MAX);
-    const rows = ticksDb()?.signalsAfter(symbol, after, limit) ?? [];
-    return { symbol, rows, next: rows.length === limit ? rows[rows.length - 1].id : null, retentionDays: TICK_RETENTION_DAYS };
+    const found = ticksDb()?.signalsAfter(symbol, after, limit) ?? [], rows: SignalsView['rows'] = [];
+    let bytes = 0;
+    for (const row of found) {
+      bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (bytes > SAMPLE_ROWS_MAX_BYTES && rows.length) break;
+      rows.push(row);
+    }
+    return { symbol, rows, next: rows.length && (found.length === limit || rows.length < found.length) ? rows[rows.length - 1].id : null, retentionDays: TICK_RETENTION_DAYS };
   }
 
   function updateSettings(body: unknown): Settings {

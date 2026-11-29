@@ -5,6 +5,8 @@ export const TICK_DB_FILE = 'ticks.sqlite';
 export const TICK_RETENTION_DAYS = 7;
 /** 库的在用页超过这个字节数就停止写入逐笔一档，降到 90% 以下恢复。 */
 export const TICK_MAX_BYTES = 20 * 1024 ** 3;
+/** 库所在磁盘的剩余空间低于这个字节数也停止写入（同盘还有交易状态要落盘），回到 1.1 倍以上恢复。 */
+export const TICK_MIN_FREE_BYTES = 2 * 1024 ** 3;
 /** 游标 k = 本机接收毫秒 × TICK_SEQ + 同一毫秒内的序号。 */
 export const TICK_SEQ = 1000;
 
@@ -99,11 +101,18 @@ export type TickStore = ReturnType<typeof openTickStore>;
 /** 只读端（主线程的只读视图用）：文件必须已经存在。 */
 export function openTickReader(file: string) {
   const db = new DatabaseSync(file, { readOnly: true });
-  try { db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON'); } catch (error) { db.close(); throw error; }
-  const legId = db.prepare('SELECT id FROM legs WHERE key = ?');
-  const page = db.prepare('SELECT k, bid, ask FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?');
-  const first = db.prepare('SELECT min(k) AS k FROM ticks WHERE leg = ?'), last = db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?');
-  const signalsAll = db.prepare('SELECT * FROM signals WHERE id > ? ORDER BY id LIMIT ?'), signalsPair = db.prepare('SELECT * FROM signals WHERE pair = ? AND id > ? ORDER BY id LIMIT ?');
+  const prepared = (() => {
+    try {
+      db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON');
+      return {
+        legId: db.prepare('SELECT id FROM legs WHERE key = ?'),
+        page: db.prepare('SELECT k, bid, ask FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?'),
+        first: db.prepare('SELECT min(k) AS k FROM ticks WHERE leg = ?'), last: db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?'),
+        signalsAll: db.prepare('SELECT * FROM signals WHERE id > ? ORDER BY id LIMIT ?'), signalsPair: db.prepare('SELECT * FROM signals WHERE pair = ? AND id > ? ORDER BY id LIMIT ?'),
+      };
+    } catch (error) { db.close(); throw error; }
+  })();
+  const { legId, page, first, last, signalsAll, signalsPair } = prepared;
   const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
   const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
   return {
@@ -138,21 +147,31 @@ export interface TickAck { seq: number; rows: number; written: number; signals: 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
 /** 写入与清理的共同逻辑：工作线程与进程内写入（测试）都用它。任何一步出错只体现在应答与日志里，不抛出。 */
-export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * 86_400_000) {
+export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * 86_400_000,
+  /** 库所在磁盘的剩余字节数；读不到返回 null（这时只按库的大小判断）。 */ freeBytes: () => number | null = () => null, minFreeBytes = TICK_MIN_FREE_BYTES) {
   let full = false, bytes: number | null = null, fullLogAt = -Infinity;
   return {
     write(batch: TickBatch): TickAck {
       let written = 0, signals = 0, error: string | null = null;
-      if (!full) { try { written = store.appendTicks(batch.ticks); } catch (failure) { error = errorText(failure); } }
-      try { signals = store.appendSignals(batch.signals); } catch (failure) { error ??= errorText(failure); }
+      // 停写时逐笔一档与信号都不写：磁盘留给同目录的交易状态。
+      if (!full) {
+        try { written = store.appendTicks(batch.ticks); } catch (failure) { error = errorText(failure); }
+        try { signals = store.appendSignals(batch.signals); } catch (failure) { error ??= errorText(failure); }
+      }
       return { seq: batch.seq, rows: batch.ticks.length, written, signals, bytes, full, error };
     },
     maintain(t: number): void {
       try {
         store.prune(t - retentionMs);
         bytes = store.bytes();
-        full = bytes > (full ? maxBytes * 0.9 : maxBytes);
-        if (full && t - fullLogAt >= 600_000) { fullLogAt = t; log(`varlighter: 逐笔录制库已到 ${Math.round(bytes / 1024 ** 2)} MiB 上限，暂停写入逐笔一档`); }
+        let free: number | null = null;
+        try { free = freeBytes(); } catch { free = null; }
+        const tooBig = bytes > (full ? maxBytes * 0.9 : maxBytes), diskLow = free !== null && free < (full ? minFreeBytes * 1.1 : minFreeBytes);
+        full = tooBig || diskLow;
+        if (full && t - fullLogAt >= 600_000) {
+          fullLogAt = t;
+          log(tooBig ? `varlighter: 逐笔录制库已到 ${Math.round(bytes / 1024 ** 2)} MiB 上限，暂停写入` : `varlighter: 磁盘剩余 ${Math.round((free ?? 0) / 1024 ** 2)} MiB，暂停写入逐笔录制库`);
+        }
       } catch (error) { log(`varlighter: 逐笔录制库清理失败：${errorText(error)}`); }
     },
   };

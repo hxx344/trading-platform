@@ -222,7 +222,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
   | `/api/varlighter/readiness` | 实盘前核对清单（v0.112.0 去掉模拟盘，`/api/varlighter/paper` 不再提供） | 只读本地库 |
   | `/api/varlighter/samples`（`symbol`、`after`、`limit`） | 原始样本，见上 | 只读本地库 |
   | `/api/varlighter/ticks`（`symbol`、`leg`、`after`、`limit`） | 实盘逐笔一档录制里一条腿的分页（v0.127.0 放行，[dexspread.md](dexspread.md) 第 30 节）：`leg` 取 `a`/`b`，`after` 是上一页的 `next`，`limit` `1–20000`；每行 `[本机接收毫秒, 买一, 卖一]`，每页行数据同样控制在 480 KiB 内 | 只读 `ticks.sqlite`（只读连接），只有公开行情价格 |
-  | `/api/varlighter/signals`（`symbol`、`after`、`limit`） | 到线信号的判断结果（已发单、被挡的原因、提交前复核没过）分页，`symbol` 可省，`limit` `1–1000` | 只读 `ticks.sqlite`，不含账户与订单编号 |
+  | `/api/varlighter/signals`（`symbol`、`after`、`limit`） | 到线信号的判断结果（已发单、被挡的原因、提交前复核没过）分页，`symbol` 可省，`limit` `1–1000` | 只读 `ticks.sqlite`；不含账户与订单编号，`reason` 是实盘检查的原文（与 `state`、`live` 里已开放的相同） |
   | `/api/varlighter/lead`（`compact`） | 多参考源领先测速常驻流状态、近 30m 摘要与 `lead.sqlite` 存储概览；`compact=1` 时略去全量候选与各所合约表；只读令牌访问时由执行面强制附带 `noFetch: true`，无论 `compact` 为何值均不触发参考源目录外网拉取 | 只读本地库与内存态 |
   | `/api/varlighter/lead/analyze`（`symbol`、`leadSource`、`hours`、`from`、`to`、`events`、`series`） | 领先测速离线只读分析（排行榜、三场所分位延迟、互相关峰值、分时段延迟趋势与裁剪后的近期事件） | 只读 `lead.sqlite` 独立 Worker |
   | `/api/varlighter/order-bench` | 下单测速当前任务状态、场所就绪与最近 30 次测速记录（`prepMs`/`httpMs`/`totalMs` 与 Entropy 账户模式） | 只读本地库与内存态，不含密钥/账户编号 |

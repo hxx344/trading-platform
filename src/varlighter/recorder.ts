@@ -1,5 +1,7 @@
 // 实盘逐笔一档录制的主线程一侧（docs/dexspread.md 第 30 节）：把行攒进内存缓冲，由主循环每秒交给写入端。
 // 这里的每个入口都不抛错、不做磁盘写：录制出任何问题只计数与限频记日志，不影响推送判断与下单。
+import { statfsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { TICK_SEQ, createTickWriter, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow } from './tick-store.ts';
 import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-worker.ts';
@@ -10,7 +12,14 @@ export const TICK_KEYFRAME_MS = 60_000;
 export const TICK_MAX_PENDING = 200_000;
 /** 工作线程退出后这么久才重新拉起。 */
 export const TICK_RESPAWN_MS = 30_000;
+/** 同一配对、方向、原因的「被挡」信号在这段时间里只记第一条。 */
+export const SIGNAL_REPEAT_MS = 1_000;
 const LOG_MS = 60_000, MAX_SIGNALS = 10_000;
+
+/** 库文件所在磁盘的剩余字节数；读不到为 null。 */
+export function freeBytesOf(file: string): number | null {
+  try { const stat = statfsSync(dirname(file)); return Number(stat.bavail) * Number(stat.bsize); } catch { return null; }
+}
 
 export interface TopQuote { bid: number; ask: number }
 /** 状态视图里的录制状态（服务启动以来，只在内存）。 */
@@ -26,7 +35,7 @@ const text = (error: unknown) => (error instanceof Error ? error.message : Strin
 
 /** 进程内写入（测试用）：同步写、同步应答。 */
 export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number): TickSink {
-  const store = openTickStore(file), writer = createTickWriter(store, handlers.log);
+  const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
   let closed = false, maintainedAt = -Infinity;
   return {
     post(batch) {
@@ -90,7 +99,10 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
   };
 }
 
-interface LegState { read: () => TopQuote | null; ms: number; n: number; bid: number | null; ask: number | null; at: number; seen: boolean }
+interface LegState {
+  read: () => TopQuote | null; ms: number; n: number; bid: number | null; ask: number | null; at: number; seen: boolean;
+  /** 下一行之前要先记一条断点：这条腿刚开始录（进程启动、重新启用），或它前面有行没写进库。 */ gap: boolean;
+}
 
 export interface TickRecorderOptions {
   /** 建写入端；null 表示不录（没有库文件可写）。 */ sink: ((handlers: TickSinkHandlers) => TickSink) | null;
@@ -100,7 +112,10 @@ export interface TickRecorderOptions {
 export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending = TICK_MAX_PENDING }: TickRecorderOptions) {
   const legs = new Map<string, LegState>();
   let ticks: TickRow[] = [], signals: SignalRow[] = [];
-  const unacked = new Map<number, number>();
+  const unacked = new Map<number, { rows: number; signals: number }>();
+  /** 最近一次记下的「被挡」信号：配对 → 方向与原因、时刻。 */
+  const lastBlocked = new Map<string, { key: string; t: number }>();
+  const markGaps = (): void => { for (const state of legs.values()) state.gap = true; };
   let seq = 0, pending = 0, logAt = -Infinity, clock = 0, closed = false;
   const stats: RecordStats = { on: makeSink !== null, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null };
   const note = (line: string, error: string): void => {
@@ -110,17 +125,19 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
   };
   const handlers: TickSinkHandlers = {
     ack(ack) {
-      const size = unacked.get(ack.seq);
-      if (size === undefined) return;
-      unacked.delete(ack.seq); pending -= size;
-      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += Math.max(0, ack.rows - ack.written);
+      const sent = unacked.get(ack.seq);
+      if (sent === undefined) return;
+      unacked.delete(ack.seq); pending -= sent.rows;
+      const lost = Math.max(0, sent.rows - ack.written) + Math.max(0, sent.signals - ack.signals);
+      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lost;
+      if (lost) markGaps();
       stats.bytes = ack.bytes; stats.full = ack.full;
       if (ack.written || ack.signals) stats.lastWriteAt = clock;
       if (ack.error) note(`varlighter: 逐笔录制写库失败：${ack.error}`, ack.error); else stats.error = null;
     },
     lost() {
-      for (const size of unacked.values()) stats.dropped += size;
-      unacked.clear(); pending = 0;
+      for (const sent of unacked.values()) stats.dropped += sent.rows + sent.signals;
+      unacked.clear(); pending = 0; markGaps();
       stats.error = '录制线程退出';
     },
     log,
@@ -129,13 +146,25 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
   try { sink = makeSink ? makeSink(handlers) : null; }
   catch (error) { stats.on = false; stats.error = text(error); log(`varlighter: 逐笔录制没有启动：${text(error)}`); }
 
-  /** 追加一行并更新这条腿的游标；缓冲已满时丢弃。 */
-  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null): void {
+  /** 追加一行并推进这条腿的游标；缓冲已满时丢弃，并让下一行之前先记断点。 */
+  function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null): boolean {
     // 同一毫秒内按序号区分；时钟回拨时沿用上一条的毫秒，保证同一条腿的 k 单调递增。
     if (state.seen && t <= state.ms) state.n++; else { state.ms = t; state.n = 0; }
-    state.seen = true; state.bid = bid; state.ask = ask; state.at = t;
-    if (state.n >= TICK_SEQ || ticks.length + pending >= maxPending) { stats.dropped++; return; }
+    state.seen = true;
+    if (state.n >= TICK_SEQ || ticks.length + pending >= maxPending) { stats.dropped++; state.gap = true; return false; }
     ticks.push([key, state.ms * TICK_SEQ + state.n, bid, ask]);
+    return true;
+  }
+  /** 记一行；没写进缓冲时不更新这条腿「最后记下的价」，下一秒的核对会再补。 */
+  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null): void {
+    if (state.gap) {
+      // 缺口自描述：前面可能缺行时先记一条断点，读取方不会把缺口当成「价格没变」。
+      if (!emit(key, state, t, null, null)) return;
+      state.gap = false; state.bid = null; state.ask = null; state.at = t;
+      if (bid === null) return;
+    }
+    if (!emit(key, state, t, bid, ask)) return;
+    state.bid = bid; state.ask = ask; state.at = t;
   }
 
   return {
@@ -145,7 +174,7 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
         for (const key of [...legs.keys()]) if (!next.has(key)) legs.delete(key);
         for (const [key, read] of next) {
           const state = legs.get(key);
-          if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, bid: null, ask: null, at: -Infinity, seen: false });
+          if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, bid: null, ask: null, at: -Infinity, seen: false, gap: true });
         }
         stats.legs = legs.size;
       } catch { /* 录制不影响调用方 */ }
@@ -158,7 +187,16 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     },
     signal(row: SignalRow): void {
       if (!sink || closed) return;
-      if (signals.length < MAX_SIGNALS) signals.push(row);
+      try {
+        // 被持续性原因挡住的配对每次一档变化都会判断一次：同一配对、方向、原因在 SIGNAL_REPEAT_MS 内只记第一条。
+        if (row.outcome === 'blocked') {
+          const key = `${row.direction}|${row.reason}`, last = lastBlocked.get(row.pair);
+          if (last && last.key === key && row.t >= last.t && row.t - last.t < SIGNAL_REPEAT_MS) return;
+          if (lastBlocked.size > 1_000) lastBlocked.clear();
+          lastBlocked.set(row.pair, { key, t: row.t });
+        } else lastBlocked.delete(row.pair);
+        if (signals.length < MAX_SIGNALS) signals.push(row); else stats.dropped++;
+      } catch { stats.dropped++; }
     },
     /** 主循环每秒调用：核对每条腿（补点、断点、关键帧），再把缓冲交给写入端。 */
     flush(t: number): void {
@@ -173,13 +211,13 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
           if (state.bid !== top.bid || state.ask !== top.ask || t - state.at >= TICK_KEYFRAME_MS) push(key, state, t, top.bid, top.ask);
         }
         if (!ticks.length && !signals.length) return;
-        const batch: TickBatch = { seq: ++seq, ticks, signals }, size = ticks.length;
+        const batch: TickBatch = { seq: ++seq, ticks, signals }, size = ticks.length, lostIfUnsent = size + signals.length;
         ticks = []; signals = [];
-        unacked.set(batch.seq, size); pending += size;
+        unacked.set(batch.seq, { rows: size, signals: batch.signals.length }); pending += size;
         // 进程内写入会在 post 里同步应答，这时批次已经从 unacked 里拿走。
         let posted = false;
         try { posted = sink.post(batch); } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }
-        if (!posted && unacked.delete(batch.seq)) { pending -= size; stats.dropped += size; }
+        if (!posted && unacked.delete(batch.seq)) { pending -= size; stats.dropped += lostIfUnsent; markGaps(); }
       } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }
     },
     status: (): RecordStats => ({ ...stats, pending: pending + ticks.length }),

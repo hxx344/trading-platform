@@ -767,9 +767,9 @@ export function createLiveTrader(deps: LiveDeps) {
         if (position.step === 'a') {
           // 意图落库后没能马上发出（上一轮还在忙、进程重启）：过期、开关已关、配对已不勾选或已停止时作废，不按旧限价补发。
           if (now() - position.openedAt > INTENT_MAX_AGE_MS || !settings.on || !settings.pairs.includes(position.symbol) || runtime.halt) { finish(position, 'not_filled', '开仓意图已过期，没有下单'); return; }
-          // 排队或重启前批准的草稿可能早于另一笔结算。发首腿前按此刻的结算状态及日亏再看一次。
+          // 即使提交草稿时调度器空闲，本轮也可能先查清另一笔亏损。每个首腿都要按此刻的日亏复核。
           if ([...active.values()].some(other => other.finishPending)) { finish(position, 'not_filled', FINISH_BLOCK); return; }
-          if (!unsavedDrafts.has(position) && store.liveNetSince(dayStart(now())) <= -settings.limits.dailyLossUsd) {
+          if (store.liveNetSince(dayStart(now())) <= -settings.limits.dailyLossUsd) {
             finish(position, 'not_filled', '当日已实现亏损达到上限，没有下单'); return;
           }
           const stale = quoteProblem(a, position.a.side, position.plan.limit) ?? (position.plan.bLimit === undefined ? null : quoteProblem(b, position.b.side, position.plan.bLimit));

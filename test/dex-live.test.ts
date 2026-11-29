@@ -2641,7 +2641,7 @@ test('终态写入和 COMMIT 失败：持仓继续占用，重试或重启只结
 for (const restart of [false, true]) test(`人工结束等待两腿在途核对完毕，保留迟到成交和未知单编号（${restart ? '核对期间重启' : '原进程'}）`, async t => {
   const h = harness(t), s = h.s;
   let live = h.boot();
-  h.enable(live, [NVDA]);
+  h.enable(live, [NVDA, GOLD], { maxOpen: 2 });
   await h.open(live, NVDA);
   s.place.lighter.push(lost()); s.place.entropy.push(lost('all'));
   await h.closeSignal(live, NVDA);
@@ -2653,6 +2653,9 @@ for (const restart of [false, true]) test(`人工结束等待两腿在途核对�
   live.tick();
   await waitUntil(() => s.reads.includes('lighter'));
   assert.equal(h.store.liveActive()[0]!.state, 'closing', '另一侧仍在查单时不能持久转人工');
+  assert.match(h.store.state<{ halt: string }>(LIVE_RUNTIME_KEY)!.halt, /结果一直定不下来/);
+  assert.deepEqual(liveError(() => live.resume()), ['busy', 409]);
+  assert.match(live.blocker(GOLD, 100)!.reason, /实盘已停止/);
   assert.deepEqual(liveError(() => live.dismiss({ id: h.position(live).id, confirm: 'DISMISS' })), ['busy', 409]);
   assert.equal(h.trades(live).length, 0);
   if (restart) {
@@ -2744,4 +2747,21 @@ test('排队中的首腿发送前复核刚提交的平仓亏损', async t => {
   assert.match(h.trades(live).find(row => row.symbol === GOLD.key)!.note, /当日已实现亏损/);
   assert.equal(h.store.liveActive().length, 0);
   assert.equal(s.sent.length, 4);
+});
+
+test('空闲时提交的草稿先推进旧仓查单，旧仓亏损提交后也拦住新首腿', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA, GOLD], { maxOpen: 2, dailyLossUsd: 10 });
+  await h.open(live, NVDA);
+  s.quotes.set('lighter:NVDA', { bid: 130, ask: 130.02 });
+  s.place.lighter.push(lost('all'));
+  await h.closeSignal(live, NVDA, 'manual');
+  assert.equal(h.position(live).pending?.purpose, 'close');
+  assert.equal(live.isBusy(), false);
+  s.resolve.lighter.push(done(1, 130));
+  s.clock += UNKNOWN_FIRST_MS;
+  assert.equal(await h.open(live, GOLD), null);
+  assert.ok(h.store.liveNetSince(T0) < -10);
+  assert.equal(s.sent.length, 4, '之前的查单结算已亏过限额，空闲时提交的草稿也不能发首腿');
+  assert.match(h.trades(live).find(row => row.symbol === GOLD.key)!.note, /当日已实现亏损/);
 });

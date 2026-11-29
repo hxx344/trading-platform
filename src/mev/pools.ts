@@ -56,9 +56,13 @@ export async function multicall(rpc: RpcClient, calls: readonly SubCall[], block
   });
 }
 
-const word = (result: SubResult, offset = 0): bigint | null => {
+/** ABI 整数占 32 字节，声明位宽之外的高位必须为零。 */
+const word = (result: SubResult, bits: number, offset = 0): bigint | null => {
   if (!result.success) return null;
-  try { return new AbiReader(result.data).uint(offset); } catch { return null; }
+  try {
+    const value = new AbiReader(result.data).uint(offset);
+    return BigInt.asUintN(bits, value) === value ? value : null;
+  } catch { return null; }
 };
 
 const addressWord = (result: SubResult): string | null => {
@@ -69,7 +73,7 @@ const addressWord = (result: SubResult): string | null => {
 /** 从链上读一个代币的符号与精度；读不到（没有代码、不是 ERC-20）返回 null。 */
 export async function readToken(rpc: RpcClient, address: string): Promise<TokenInfo | null> {
   const [decimals, symbol] = await multicall(rpc, [{ target: address, data: selector('decimals()') }, { target: address, data: selector('symbol()') }], 'latest');
-  const places = word(decimals!);
+  const places = word(decimals!, 8);
   if (places === null || places > 36n || !symbol!.success) return null;
   let text: string;
   try {
@@ -118,7 +122,8 @@ export async function discoverPools(rpc: RpcClient, tokens: readonly string[], f
   ]), 'latest', timeoutMs);
   const pools: Pool[] = [];
   candidates.forEach((pool, index) => {
-    const fee = word(details[index * 3]!), token0 = addressWord(details[index * 3 + 1]!), token1 = addressWord(details[index * 3 + 2]!);
+    const feeBits = pool.kind === KIND_AERO_V2 ? 256 : pool.kind === KIND_V2 ? 160 : 24;
+    const fee = word(details[index * 3]!, feeBits), token0 = addressWord(details[index * 3 + 1]!), token1 = addressWord(details[index * 3 + 2]!);
     if (fee === null || token0 === null || token1 === null) throw new Error(`池子 ${pool.address} 的费率或代币地址读取不完整`);
     if (token0 !== pool.token0 || token1 !== pool.token1) return;
     const feePpm = pool.kind === KIND_V2 ? pool.feeBps * 100 : pool.kind === KIND_AERO_V2 ? Number(fee) * 100 : Number(fee);
@@ -143,12 +148,13 @@ export async function readPoolSnapshot(rpc: RpcClient, pools: readonly Pool[], b
   let cursor = 0, unread = 0;
   for (const pool of pools) {
     if (isReservePool(pool.kind)) {
-      const result = results[cursor++]!, reserve0 = word(result, 0), reserve1 = word(result, 32);
+      const result = results[cursor++]!, bits = pool.kind === KIND_V2 ? 112 : 256;
+      const reserve0 = word(result, bits), reserve1 = word(result, bits, 32);
       if (reserve0 === null || reserve1 === null) unread++;
       else if (reserve0 && reserve1) states.set(pool.address, { price: Number(reserve1) / Number(reserve0), reserve0: Number(reserve0), reserve1: Number(reserve1) });
       continue;
     }
-    const sqrtPrice = word(results[cursor++]!, 0), liquidity = word(results[cursor++]!, 0);
+    const sqrtPrice = word(results[cursor++]!, 160), liquidity = word(results[cursor++]!, 128);
     if (sqrtPrice === null || liquidity === null) { unread++; continue; }
     if (!sqrtPrice || !liquidity) continue;
     const root = Number(sqrtPrice) / Q96, depth = Number(liquidity);

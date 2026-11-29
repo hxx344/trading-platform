@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Transaction } from 'ethers';
 import { BASE_CHAIN_ID, DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_AERO_V2, KIND_V2, USDC, WETH, type FactoryInfo, type TokenInfo } from '../src/mev/chain.ts';
-import { AbiReader, addressOf, signTransaction } from '../src/mev/codec.ts';
+import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/codec.ts';
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
@@ -790,6 +790,64 @@ test('MEV 目录发现完整：排除自报代币不符或费率过高的池子�
   await s.step();
   assert.equal(s.engine.views.state().directory.error, null);
   assert.deepEqual(s.store.pools(), []);
+});
+
+test('MEV 目录定宽整数：单个池子应答的高位非零时保留目录并重试，合法边界按池型筛选', async t => {
+  const pools = makePools(true), aero = pools[2]!, concentrated = pools[3]!;
+  const classic = { ...aero, factory: factoryNamed('Uniswap v2'), address: '0x' + '05'.repeat(20) };
+  const s = setup(t, { pools: [...pools, classic] });
+  await s.ready();
+  const before = s.store.pools();
+  assert.equal(before.length, 5);
+  const words = (...values: bigint[]): string => abiEncode(values.map(() => 'uint'), values);
+  const limit24 = 1n << 24n, limit112 = 1n << 112n, limit128 = 1n << 128n, limit160 = 1n << 160n;
+  for (const [label, pool, signature, answer] of [
+    ['v3 费率', concentrated, 'fee()', words(limit24)],
+    ['Slipstream 费率', pools[1]!, 'fee()', words(limit24)],
+    ['价格', concentrated, 'slot0()', words(limit160)],
+    ['流动性', concentrated, 'liquidity()', words(limit128)],
+    ['第一项储备', classic, 'getReserves()', words(limit112, 1n)],
+    ['第二项储备', classic, 'getReserves()', words(1n, limit112)],
+  ] as const) await t.test(label, async () => {
+    s.chain.state.poolReply = (address, method) => address === pool.address && method === selector(signature) ? answer : undefined;
+    s.advanceClock(10 * 60_000);
+    await s.step();
+    assert.match(s.engine.views.state().directory.error ?? '', /读取不完整/);
+    assert.deepEqual(s.store.pools(), before);
+    if (signature !== 'fee()') {
+      await s.step();
+      assert.equal(s.engine.views.state().pools.find(entry => entry.address === pool.address)?.usable, false);
+    }
+    s.chain.state.poolReply = null;
+    s.advanceClock(28_000);
+    await s.step();
+    assert.equal(s.engine.views.state().directory.error, null);
+    assert.deepEqual(s.store.pools(), before);
+  });
+
+  const max256 = (1n << 256n) - 1n;
+  s.chain.state.poolReply = (address, method) => {
+    if (address === classic.address && method === selector('getReserves()')) return words(limit112 - 1n, limit112 - 1n);
+    if (address === aero.address && method === selector('getReserves()')) return words(max256, max256);
+    if (address === concentrated.address && method === selector('liquidity()')) return words(limit128 - 1n);
+    if (address === concentrated.address && method === selector('slot0()')) return words(limit160 - 1n);
+    return undefined;
+  };
+  s.advanceClock(10 * 60_000);
+  await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.deepEqual(s.store.pools(), before, '只读需要的字段，合法上界应能进入目录');
+
+  s.chain.state.poolReply = (address, method) => {
+    if (address === aeroV2.address && method === selector('getFee(address,bool)')) return words(max256);
+    if (address === pools[1]!.address && method === selector('fee()')) return words(limit24 - 1n);
+    if (address === concentrated.address && method === selector('fee()')) return words(100_000n);
+    return undefined;
+  };
+  s.advanceClock(10 * 60_000);
+  await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.deepEqual(new Set(s.store.pools().map(pool => pool.address)), new Set([pools[0]!.address, classic.address]));
 });
 
 for (const fails of [false, true]) test(`MEV 目录刷新期间移出代币：${fails ? '失败' : '成功'}应答到达后，内存和磁盘均保留最新白名单`, async t => {

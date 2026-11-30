@@ -110,6 +110,12 @@ bash "${installer[@]}" | tee "$fixture/noop.log"
 grep -q '跳过部署' "$fixture/noop.log"
 [[ $(posts) == "$before" && $(sha256sum /etc/main-watch/config) == "$config_before" ]]
 
+echo '== restoring an unchanged management command without its executable bit is repaired'
+chmod 644 /usr/local/bin/main-watch
+bash "${installer[@]}" --test >"$fixture/repair-command.log"
+[[ $(stat -c %a /usr/local/bin/main-watch) == 755 && $(sha256sum /etc/main-watch/config) == "$config_before" ]]
+grep -q '测试消息已发送' "$fixture/repair-command.log"
+
 echo '== a rejected webhook rolls back configuration and keeps the timer running'
 touch "$fixture/fail"
 fails '飞书测试消息发送失败' bash "${installer[@]}" --threshold 5

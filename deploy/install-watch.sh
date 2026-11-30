@@ -392,7 +392,9 @@ desired=("$program" "$scratch/service" "$scratch/timer" "$scratch/receiver" "$sc
 
 changed=()
 for index in "${!targets[@]}"; do
-  cmp -s -- "${desired[$index]}" "${targets[$index]}" || changed+=("$index")
+  if ! cmp -s -- "${desired[$index]}" "${targets[$index]}" || { ((index == command_index)) && [[ ! -x "$command_path" ]]; }; then
+    changed+=("$index")
+  fi
 done
 id "$service" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /var/lib/$service --shell /usr/sbin/nologin "$service"
 [[ $(id -u "$service") != 0 ]] || die '服务账号不能是 root。'

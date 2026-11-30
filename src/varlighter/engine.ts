@@ -593,7 +593,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       };
     }, error => {
       if (!current()) {
-        if (active && error instanceof EntropyAgentDenied && revision === keyRevision.get('entropy')) agentProofs.clearOlder(key, startedAt);
+        // 被取代的明确拒绝仍作废记住的成功（L209）：拒绝已经拿到，不论它和那次成功谁先发出；失败状态交给取代它的核对。
+        if (active && error instanceof EntropyAgentDenied && revision === keyRevision.get('entropy')) agentProofs.clear();
         return superseded();
       }
       if (active) {

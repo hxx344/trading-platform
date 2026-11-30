@@ -196,7 +196,7 @@ test('Entropy 下单复用 60 秒内的授权核对：命中不查询、核对�
   } finally { engine.close(); }
 });
 
-test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败期间与停服后不补核；被取代的较晚拒绝也作废更早的成功', async t => {
+test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败期间与停服后不补核；被取代的拒绝也作废记住的成功', async t => {
   const dir = temp(t, 'dex-agent-refresh-'), store = openVarLighterStore(path.join(dir, 'state.sqlite')), keys = createLiveKeysStore(dir);
   keys.set('entropy', entropy());
   let time = 1_000, calls = 0, mode: 'ok' | 'deny' | 'hold' = 'ok';
@@ -236,6 +236,7 @@ test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败
     await tick();
     const later = enable(); await settle();
     assert.equal(held.length, 2);
+    prepared();
     held[0]!(true); await settle();
     assert.throws(prepared, /失效或过期/);
     held[1]!(false);
@@ -250,6 +251,7 @@ test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败
 
     assert.equal((await enable()).status, 200);
     mode = 'deny'; time += 31_000; await tick();
+    assert.match(engine.views.orderBench().venues.find(v => v.venue === 'entropy')?.venueProblem ?? '', /未确认/, '补核拿到拒绝后记下失败');
     const denied = calls;
     time += 31_000; await tick();
     assert.equal(calls, denied, '有待重试的失败时后台不补核');

@@ -114,14 +114,3 @@ test('在途的是别的凭据时当场核对；记录时刻晚于此刻（时�
   t.cache.record(t.state.key!, 1, t.state.t + 5_000, valid);
   assert.equal(t.cache.usable(t.state.key!), false);
 });
-
-test('被取代但更晚发出的拒绝作废更早的成功；早于记住结果的拒绝不动它', async () => {
-  const s = setup(), key = s.state.key!;
-  s.cache.record(key, 1, 5_000, valid);
-  s.cache.clearOlder(key, 4_000);
-  assert.equal(s.cache.usable(key), true);
-  s.cache.clearOlder({ id: 'b' }, 9_000);
-  assert.equal(s.cache.usable(key), true, '别的凭据的拒绝不动它');
-  s.cache.clearOlder(key, 5_000);
-  assert.equal(s.cache.usable(key), false);
-});

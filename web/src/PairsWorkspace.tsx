@@ -5,6 +5,7 @@ import { BalanceChart } from './BalanceChart.tsx';
 import { formatNumber as fmt, formatPercent } from './number-format.ts';
 import { PairAccountPositions, PairTotals, positionsOf } from './PairPositions.tsx';
 import { PairAdlPanel } from './PairAdlPanel.tsx';
+import { PairUnwindPanel } from './PairUnwindPanel.tsx';
 import { AdlHistory, TransferHistory, transferText } from './PairHistory.tsx';
 import { PairSettings } from './PairSettings.tsx';
 import { RequestIds } from './request-ids.ts';
@@ -204,6 +205,7 @@ export function PairsWorkspace({ state, pairId, stale, onChanged, onExpired }: {
             <PairAccountPositions side="long" view={positions?.long ?? null} refreshMs={state.positions.refreshMs} maxAgeMs={state.positions.maxAgeMs} stale={stale} />
             <PairAccountPositions side="short" view={positions?.short ?? null} refreshMs={state.positions.refreshMs} maxAgeMs={state.positions.maxAgeMs} stale={stale} />
             <PairTotals pair={positions} />
+            <PairUnwindPanel pair={pair} adl={adl} stale={stale} onChanged={onChanged} onExpired={onExpired} />
             {!state.positions.available ? <p className="small-note amber">持仓读取不可用</p> : null}
             <section className="panel" aria-label="两侧可用余额走势">
               <div className="section-head"><h2>两侧可用余额走势</h2><span className="small-note">每分钟采样，保留 30 天</span></div>

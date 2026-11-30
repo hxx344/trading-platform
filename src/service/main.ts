@@ -18,6 +18,7 @@ import { holdAccountLocks } from '../live/setup.ts';
 import { AsterClient, RequestBudget, type AsterCredentials } from '../aster/client.ts';
 import { AsterTransferConnector } from '../aster/transfer.ts';
 import { AsterTradingConnector } from '../aster/trading.ts';
+import { createAsterUnwind } from '../aster/unwind.ts';
 import type { WebApp } from '../web-assets.ts';
 import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
@@ -459,6 +460,18 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
+  // ASTER 配对双边错价 GTX 拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite。
+  const asterUnwind = createAsterUnwind({
+    dir,
+    trading,
+    pairs: () => executor.transferPairAccounts(),
+    positionsView: () => executor.asterPositions(),
+    hasOpenAdl: pairId => executor.adlPairs().some(pair => pair.pairId === pairId && pair.incident !== null),
+    isWriterActive: () => !executor.retired,
+    assertWriter: () => { if (executor.retired) throw new Error('执行器已失去写入权'); },
+    notify: text => notifier.notify(text),
+    log: line => process.stderr.write(`${line}\n`),
+  });
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
@@ -485,6 +498,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...(dex ? { varlighter: dex.forward } : {}),
       mev: mev.views,
       fundingbook: fundingbook.views,
+      asterUnwind: asterUnwind.views,
     },
     ...(importDir ? { imports: { submit: (body: unknown) => submitImportRequest(importDir, body), latest: () => readImportResult(importDir),
       ...(socketPath !== undefined ? { legacyUpdate: () => legacyUpdateJob(importDir) } : {}) } } : {}),
@@ -553,6 +567,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       })()] : []),
       mev.loop(context),
       fundingbook.loop(context),
+      asterUnwind.loop(context),
       ...(config.watch && secrets.watch ? [watchLoop(watch = createWatch({ config: config.watch, secret: secrets.watch, problem: context.notReady, ...(watchOptions?.fetchImpl ? { fetchImpl: watchOptions.fetchImpl } : {}), log: line => process.stderr.write(`${line}\n`) }), context, watchOptions)] : []),
     ],
     onStopping: (reason, detail) => {
@@ -569,6 +584,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       // MEV：先让引擎不再发新交易，再中止在途的节点请求，这一轮不占满停服的等待时间。
       mev.shutdown();
       fundingbook.shutdown();
+      asterUnwind.beginStop();
     },
     onStopped: async lateLeaseLoss => {
       // Events from the drain (an unknown transfer, an ADL batch) go out now rather than at the next start.
@@ -588,6 +604,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       oilRules?.close();
       oilPnl?.close();
       hynixBalance?.close();
+      asterUnwind.close();
       locks.release();
       await stopCrossex();
       await stopOptions();

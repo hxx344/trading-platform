@@ -1,0 +1,384 @@
+import { useEffect, useRef, useState } from 'react';
+import { api } from './api.ts';
+import { useDialogGuard } from './AppDialog.tsx';
+import { formatNumber as fmt } from './number-format.ts';
+import { RequestIds } from './request-ids.ts';
+import { useLiveResource } from './use-live-resource.ts';
+import { clock, stamp } from './labels.ts';
+import {
+  UNWIND_ORDER_STATE_LABELS, UNWIND_STATUS_LABELS, defaultUnwindDraft, formatSpreadSummary,
+  parseUnwindPreviewBody, sideTag, unwindConfirmText,
+  type UnwindDraft, type UnwindPreviewView, type UnwindStateView, type UnwindTaskView,
+} from './unwind-form.ts';
+import type { AdlPairView, PairView } from './types.ts';
+
+const requests = new RequestIds();
+
+function statusTone(status: UnwindTaskView['status']): string {
+  if (status === 'running' || status === 'completed') return 'mint';
+  if (status === 'halted' || status === 'pausing' || status === 'stopping') return 'amber';
+  return 'muted';
+}
+
+function legLabel(task: UnwindTaskView, leg: 'sellLong' | 'buyShort'): string {
+  const tag = sideTag(task[leg].pairSide);
+  return leg === 'sellLong' ? `${tag} 平多卖出` : `${tag} 平空买入`;
+}
+
+function ActiveTaskView({
+  task, orders, pairEnabled, hasOpenAdl, stale, onRefresh,
+}: {
+  task: UnwindTaskView;
+  orders: UnwindStateView['activeOrders'];
+  pairEnabled: boolean;
+  hasOpenAdl: boolean;
+  stale: boolean;
+  onRefresh: () => void;
+}) {
+  const dialog = useDialogGuard();
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const spreadSummary = formatSpreadSummary(task);
+  const canPause = task.status === 'running';
+  const canResume = (task.status === 'paused' || task.status === 'halted') && pairEnabled && !hasOpenAdl;
+  const canCancel = task.status !== 'completed' && task.status !== 'canceled' && task.status !== 'stopping';
+
+  const runAction = async (op: 'pause' | 'resume' | 'cancel') => {
+    if (busyRef.current) return;
+    if (op === 'cancel') {
+      const ok = await dialog.confirm(
+        `确认结束 ${task.symbol} 双边拆单任务？服务端会撤销全部在途 GTX 挂单并结束任务（已成交部分保留）。`,
+        { title: '确认结束拆单任务', confirmLabel: '结束任务', tone: 'danger' },
+      );
+      if (!ok || !dialog.isAlive()) return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await requests.run(`unwind-${op}:${task.id}`, `${task.id}:${task.updatedAt}`, requestId =>
+        api(`/api/aster/unwind/${encodeURIComponent(task.id)}/${op}`, { body: { requestId }, timeoutMs: 25_000 }));
+      if (dialog.isAlive()) onRefresh();
+    } catch (error) {
+      if (dialog.isAlive()) setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      busyRef.current = false;
+      if (dialog.isAlive()) setBusy(false);
+    }
+  };
+
+  const openOrders = orders.filter(o => !o.settled);
+  const extSpread = task.market?.extBid && task.market?.extAsk
+    ? (Number(task.market.extAsk) - Number(task.market.extBid)).toFixed(4).replace(/\.?0+$/, '')
+    : '—';
+
+  return <div className="unwind-active" data-unwind-task={task.id}>
+    <div className="pair-adl-summary unwind-summary">
+      <div>
+        <span className="muted">合约与状态</span>
+        <strong>{task.symbol} · <span className={statusTone(task.status)}>{UNWIND_STATUS_LABELS[task.status]}</span></strong>
+      </div>
+      <div>
+        <span className="muted">外部盘口（去己方）</span>
+        <strong>{task.market?.extBid ?? '—'} / {task.market?.extAsk ?? '—'}</strong>
+        <small className="muted">点差 {extSpread} {task.quoteAsset}{task.market ? ` · ${clock(task.market.at)}` : ''}</small>
+      </div>
+      <div>
+        <span className="muted">当前净偏差 / 上限</span>
+        <strong>{task.netFilledGap} / {task.config.maxImbalanceQty}</strong>
+        <small className="muted">单笔 {task.config.clipQty} · 间距 {task.config.minGapTicks} tick</small>
+      </div>
+      <div>
+        <span className="muted">{sideTag(task.sellLong.pairSide)} 平多（卖出 {task.sellLong.account}）</span>
+        <strong>{task.sellLong.filledQty} / {task.sellLong.targetQty}</strong>
+        <small className="muted">均价 {task.sellLong.avgPrice ?? '—'} · 实盘持仓 {task.sellLong.actualQty}</small>
+      </div>
+      <div>
+        <span className="muted">{sideTag(task.buyShort.pairSide)} 平空（买入 {task.buyShort.account}）</span>
+        <strong>{task.buyShort.filledQty} / {task.buyShort.targetQty}</strong>
+        <small className="muted">均价 {task.buyShort.avgPrice ?? '—'} · 实盘持仓 {task.buyShort.actualQty}</small>
+      </div>
+      <div>
+        <span className="muted">已匹配平仓价差</span>
+        <strong className={spreadSummary.tone}>{spreadSummary.text}</strong>
+        <small className="muted">双边匹配 {task.realizedMatchedQty}</small>
+      </div>
+    </div>
+
+    <div className="execution-live-state">
+      {task.reason ? <p className={task.status === 'halted' ? 'danger' : 'amber'}>{task.reason}</p> : null}
+      {task.sellLong.pauseReason ? <p className="muted">平多挂单：{task.sellLong.pauseReason}</p> : null}
+      {task.buyShort.pauseReason ? <p className="muted">平空挂单：{task.buyShort.pauseReason}</p> : null}
+      {actionError ? <p className="message message-error" role="alert">{actionError}</p> : null}
+      <div className="form-actions">
+        {canPause ? <button type="button" className="button secondary" data-slot="button" data-unwind-pause={task.id} disabled={busy || stale} onClick={() => void runAction('pause')}>暂停撤单</button> : null}
+        {canResume ? <button type="button" className="button primary" data-slot="button" data-unwind-resume={task.id} disabled={busy || stale} onClick={() => void runAction('resume')}>继续运行</button> : null}
+        {canCancel ? <button type="button" className="button danger" data-slot="button" data-unwind-cancel={task.id} disabled={busy || stale} onClick={() => void runAction('cancel')}>结束任务</button> : null}
+      </div>
+    </div>
+
+    <div className="table-scroll">
+      <table aria-label="在途与最近拆单委托">
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>腿</th>
+            <th className="number">限价</th>
+            <th className="number">数量</th>
+            <th className="number">已成交</th>
+            <th>状态</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(openOrders.length ? openOrders : orders.slice(0, 8)).length
+            ? (openOrders.length ? openOrders : orders.slice(0, 8)).map(order => <tr key={order.clientOrderId}>
+              <td>{clock(order.updatedAt)}</td>
+              <td>{legLabel(task, order.leg)}</td>
+              <td className="number">{order.price}</td>
+              <td className="number">{order.quantity}</td>
+              <td className="number">{order.filledQuantity}{order.averagePrice ? ` @ ${order.averagePrice}` : ''}</td>
+              <td>{UNWIND_ORDER_STATE_LABELS[order.state]}</td>
+              <td>{order.note ?? '—'}</td>
+            </tr>)
+            : <tr><td colSpan={7} className="muted">暂无挂单记录</td></tr>}
+        </tbody>
+      </table>
+    </div>
+
+    {orders.length > 0 ? <details className="disclosure unwind-orders-history">
+      <summary>全部拆单委托明细（显示最近 {orders.length} 笔）</summary>
+      <div className="table-scroll">
+        <table aria-label="全部拆单委托">
+          <thead>
+            <tr><th>时间</th><th>单号</th><th>腿</th><th className="number">限价</th><th className="number">数量</th><th className="number">成交</th><th>状态</th><th>备注</th></tr>
+          </thead>
+          <tbody>
+            {orders.map(order => <tr key={order.clientOrderId}>
+              <td>{stamp(order.preparedAt)}</td>
+              <td>{order.clientOrderId.slice(0, 12)}</td>
+              <td>{legLabel(task, order.leg)}</td>
+              <td className="number">{order.price}</td>
+              <td className="number">{order.quantity}</td>
+              <td className="number">{order.filledQuantity}{order.averagePrice ? ` @ ${order.averagePrice}` : ''}</td>
+              <td>{UNWIND_ORDER_STATE_LABELS[order.state]}</td>
+              <td>{order.note ?? '—'}</td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+    </details> : null}
+  </div>;
+}
+
+export function PairUnwindPanel({
+  pair, adl, stale, onChanged, onExpired,
+}: {
+  pair: PairView;
+  adl: AdlPairView | null;
+  stale: boolean;
+  onChanged: () => void;
+  onExpired: () => void;
+}) {
+  const dialog = useDialogGuard();
+  const [hasActiveHint, setHasActiveHint] = useState(false);
+  const path = `/api/aster/unwind/state?pairId=${encodeURIComponent(pair.id)}`;
+  const live = useLiveResource<UnwindStateView>(path, {
+    intervalMs: hasActiveHint ? 2_000 : 5_000,
+    onExpired,
+  });
+
+  const data = live.data;
+  const activeTask = data?.activeTask ?? null;
+  useEffect(() => {
+    setHasActiveHint(Boolean(activeTask && (activeTask.status === 'running' || activeTask.status === 'pausing' || activeTask.status === 'stopping')));
+  }, [activeTask?.id, activeTask?.status]);
+
+  const candidates = data?.candidates ?? [];
+  const [draft, setDraft] = useState<UnwindDraft | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const busyRef = useRef(false);
+
+  // Reset draft when switching pair or when candidates first load.
+  useEffect(() => { setDraft(null); setFormError(null); }, [pair.id]);
+  const selectedCandidate = candidates.find(c => c.symbol === (draft?.symbol ?? '')) ?? candidates[0] ?? null;
+  const form = draft ?? defaultUnwindDraft(selectedCandidate);
+  const edit = (patch: Partial<UnwindDraft>) => {
+    setDraft({ ...form, ...patch });
+    setFormError(null);
+  };
+
+  const hasOpenAdl = Boolean(adl?.incident || data?.hasOpenAdl);
+  const startBlocked = !data?.available ? (data?.error ?? '拆单模块尚未就绪')
+    : !pair.enabled ? '配对未启用，请先启用配对'
+      : hasOpenAdl ? '配对正在处理 ADL 事件，暂不能启动拆单'
+        : !candidates.length ? '两侧子账号暂未同时持有同一合约的相反方向仓位'
+          : null;
+
+  const submitPreviewAndStart = async () => {
+    if (busyRef.current || stale || startBlocked) return;
+    const body = parseUnwindPreviewBody(pair.id, { ...form, symbol: selectedCandidate?.symbol ?? form.symbol });
+    if ('error' in body) { setFormError(body.error); return; }
+
+    busyRef.current = true;
+    setBusy(true);
+    setFormError(null);
+    try {
+      const preview = await api<UnwindPreviewView>('/api/aster/unwind/preview', { body, timeoutMs: 20_000 });
+      if (!dialog.isAlive()) return;
+      const confirmed = await dialog.confirm(unwindConfirmText(preview), {
+        title: `确认启动双边挂单平仓 · ${preview.symbol}`,
+        confirmLabel: '确认启动',
+      });
+      if (!confirmed || !dialog.isAlive()) return;
+      await requests.run(`unwind-start:${pair.id}`, preview.previewId, requestId =>
+        api('/api/aster/unwind/start', { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }));
+      if (dialog.isAlive()) {
+        setDraft(null);
+        void live.refresh();
+        onChanged();
+      }
+    } catch (error) {
+      if (dialog.isAlive()) setFormError(error instanceof Error ? error.message : String(error));
+    } finally {
+      busyRef.current = false;
+      if (dialog.isAlive()) setBusy(false);
+    }
+  };
+
+  return <section className="panel pair-unwind-panel" aria-label="双边挂单平仓（错价 GTX）" data-unwind-pair={pair.id}>
+    <div className="section-head">
+      <div>
+        <h2>双边挂单平仓（错价 GTX）</h2>
+        <span className="muted">全程只下 Post-Only 只减仓限价单，绝不主动市价吃单，保持间距防自成交</span>
+      </div>
+      <span className="small-note">{activeTask ? UNWIND_STATUS_LABELS[activeTask.status] : data?.available ? '空闲' : '不可用'}</span>
+    </div>
+
+    {live.error ? <p className="message message-error" role="alert">读取拆单状态失败：{live.error.message}</p> : null}
+
+    {activeTask ? <ActiveTaskView
+      task={activeTask}
+      orders={data?.activeOrders ?? []}
+      pairEnabled={pair.enabled}
+      hasOpenAdl={hasOpenAdl}
+      stale={stale}
+      onRefresh={() => { void live.refresh(); onChanged(); }}
+    /> : <form className="pair-settings-form form-stack" data-unwind-form={pair.id} onSubmit={event => { event.preventDefault(); void submitPreviewAndStart(); }}>
+      <fieldset className="settings-form-grid">
+        <legend>发起双边拆单平仓</legend>
+        <label htmlFor={`${pair.id}-unwind-symbol`}>
+          目标合约
+          <select id={`${pair.id}-unwind-symbol`} data-slot="select-trigger" data-unwind-field="symbol"
+            value={selectedCandidate?.symbol ?? ''} disabled={busy || !candidates.length}
+            onChange={event => {
+              const next = candidates.find(c => c.symbol === event.target.value) ?? null;
+              setDraft(defaultUnwindDraft(next));
+              setFormError(null);
+            }}>
+            {candidates.length
+              ? candidates.map(c => <option key={c.symbol} value={c.symbol}>
+                {c.symbol} · {sideTag(c.longPairSide)} 多 {c.longQty} / {sideTag(c.shortPairSide)} 空 {c.shortQty}（净差 {c.initialGap}）
+              </option>)
+              : <option value="">无双边反向持仓</option>}
+          </select>
+          <small>只列出两侧子账号同时持有相反方向的合约。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-mode`}>
+          平仓模式
+          <select id={`${pair.id}-unwind-mode`} data-slot="select-trigger" data-unwind-field="mode"
+            value={form.mode} disabled={busy}
+            onChange={event => edit({ mode: event.target.value === 'symmetric' ? 'symmetric' : 'flatten', ...(event.target.value === 'flatten' ? { targetQty: '' } : {}) })}>
+            <option value="flatten">双边全平（含初始持仓差额）</option>
+            <option value="symmetric">对称减仓（两边各平相同数量）</option>
+          </select>
+          <small>全平会自动先通过落后侧买/卖单拉平初始差额。</small>
+        </label>
+
+        {form.mode === 'symmetric' ? <label htmlFor={`${pair.id}-unwind-target`}>
+          对称平仓目标量
+          <input id={`${pair.id}-unwind-target`} data-slot="input" data-unwind-field="targetQty" type="text" inputMode="decimal"
+            placeholder="留空取两腿较小持仓" value={form.targetQty} disabled={busy}
+            onChange={event => edit({ targetQty: event.target.value })} />
+          <small>每侧各自平掉这么多（留空自动取两腿较小值）。</small>
+        </label> : null}
+
+        <label htmlFor={`${pair.id}-unwind-clip`}>
+          单笔挂单量
+          <input id={`${pair.id}-unwind-clip`} data-slot="input" data-unwind-field="clipQty" type="text" inputMode="decimal"
+            value={form.clipQty} disabled={busy} onChange={event => edit({ clipQty: event.target.value })} />
+          <small>每次每侧最大挂单量，建议控制在盘口一档以内。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-imbalance`}>
+          最大允许净敞口
+          <input id={`${pair.id}-unwind-imbalance`} data-slot="input" data-unwind-field="maxImbalanceQty" type="text" inputMode="decimal"
+            value={form.maxImbalanceQty} disabled={busy} onChange={event => edit({ maxImbalanceQty: event.target.value })} />
+          <small>一侧领先成交达到该值时暂停领先侧，只追平落后侧。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-improve`}>
+          内缩跳动点 <span>0–5 tick</span>
+          <input id={`${pair.id}-unwind-improve`} data-slot="input" data-unwind-field="improveTicks" type="text" inputMode="numeric"
+            value={form.improveTicks} disabled={busy} onChange={event => edit({ improveTicks: event.target.value })} />
+          <small>平衡时相对外部买一/卖一向盘口内缩的档数。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-skew`}>
+          落后侧追平档数 <span>0–10 tick</span>
+          <input id={`${pair.id}-unwind-skew`} data-slot="input" data-unwind-field="skewTicks" type="text" inputMode="numeric"
+            value={form.skewTicks} disabled={busy} onChange={event => edit({ skewTicks: event.target.value })} />
+          <small>出现净偏差时落后侧向中间价推进、领先侧外退。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-gap`}>
+          最小防自成交间距 <span>1–50 tick</span>
+          <input id={`${pair.id}-unwind-gap`} data-slot="input" data-unwind-field="minGapTicks" type="text" inputMode="numeric"
+            value={form.minGapTicks} disabled={busy} onChange={event => edit({ minGapTicks: event.target.value })} />
+          <small>双边同时挂单时，卖单价 − 买单价至少保持这么多个跳动点。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-interval`}>
+          轮询间隔 <span>秒</span>
+          <input id={`${pair.id}-unwind-interval`} data-slot="input" data-unwind-field="intervalSec" type="text" inputMode="decimal"
+            value={form.intervalSec} disabled={busy} onChange={event => edit({ intervalSec: event.target.value })} />
+          <small>1.5 至 30 秒，仅使用普通请求额度，不占用 ADL 预留。</small>
+        </label>
+      </fieldset>
+
+      {startBlocked ? <p className="muted">{startBlocked}</p> : null}
+      {formError ? <p className="message message-error" role="alert">{formError}</p> : null}
+      <div className="form-actions">
+        <button type="submit" className="button primary" data-slot="button" data-unwind-preview={pair.id}
+          disabled={busy || stale || Boolean(startBlocked)} title={startBlocked ?? undefined}>
+          {busy ? '正在获取实时盘口…' : '预览并启动拆单'}
+        </button>
+      </div>
+    </form>}
+
+    {data?.recentTasks.length ? <details className="disclosure unwind-recent-tasks">
+      <summary>历史拆单记录（最近 {data.recentTasks.length} 次）</summary>
+      <div className="table-scroll">
+        <table aria-label="历史拆单任务">
+          <thead>
+            <tr><th>时间</th><th>合约</th><th>模式</th><th className="number">平多成交</th><th className="number">平空成交</th><th>实现价差</th><th>状态</th></tr>
+          </thead>
+          <tbody>
+            {data.recentTasks.map(item => <tr key={item.id}>
+              <td>{stamp(item.createdAt)}</td>
+              <td>{item.symbol}</td>
+              <td>{item.config.mode === 'flatten' ? '全平' : '对称'}</td>
+              <td className="number">{fmt(item.sellLong.filledQty)} @ {item.sellLong.avgPrice ?? '—'}</td>
+              <td className="number">{fmt(item.buyShort.filledQty)} @ {item.buyShort.avgPrice ?? '—'}</td>
+              <td>{formatSpreadSummary(item).text}</td>
+              <td>{UNWIND_STATUS_LABELS[item.status]}</td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+    </details> : null}
+  </section>;
+}

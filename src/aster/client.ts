@@ -112,6 +112,14 @@ export const ORDER_REJECTIONS: ReadonlySet<number> = new Set([
   -1002, -1003, -1011, -1015, -1020, -1022, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1121, -1130,
   -2014, -2015, -2019, -2027, -2028, -4028, -2010, -2029, -5018,
 ]);
+export const POST_ONLY_REJECT_CODE = -5022;
+export const CANCEL_UNKNOWN_ORDER_CODE = -2011;
+export const REDUCE_ONLY_REJECT_CODE = -2022;
+export const MIN_NOTIONAL_REJECT_CODE = -4164;
+/** Limit/GTX order refusals for bilateral unwind (adds post-only, reduce-only and min-notional codes without changing ADL). */
+export const UNWIND_ORDER_REJECTIONS: ReadonlySet<number> = new Set([
+  ...ORDER_REJECTIONS, POST_ONLY_REJECT_CODE, REDUCE_ONLY_REJECT_CODE, MIN_NOTIONAL_REJECT_CODE,
+]);
 export const NOT_FOUND_CODE = -2013;
 const RATE_LIMIT_CODES = new Set([-1003, -1015]);
 const GATEWAY_COOLDOWN_MS: Record<number, number> = { 403: 30_000, 429: 180_000, 418: 86_400_000 };

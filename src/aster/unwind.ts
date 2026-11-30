@@ -1,0 +1,1607 @@
+// Bilateral Post-Only (GTX) unwind engine for ASTER pairs.
+// Places staggered reduce-only GTX orders on both sub-accounts with depth stripping, inventory skew,
+// strict anti-STP spacing, bounded recovery and ADL / pair-disable / external-order circuit breakers.
+import { randomBytes, randomUUID } from 'node:crypto';
+import { add, cmp, floorToStep, isZero, min, mul, sub, units } from '../decimal.ts';
+import type { CallOptions, SendOptions } from '../connector.ts';
+import { VenueError } from '../connector.ts';
+import { ContractError, PAIR_ID, UUID, exactKeys, text } from '../contracts.ts';
+import type { AdlPositionSide } from '../adl-contracts.ts';
+import { parseAsterPositions, type AsterPosition, type Positions } from '../positions.ts';
+import {
+  AsterOrderError, type AsterDepth, type LimitMarketRule, type LimitOrderReport,
+  type LimitOrderRequest, type OpenOrderSummary,
+} from './trading.ts';
+import { MIN_NOTIONAL_REJECT_CODE, POST_ONLY_REJECT_CODE } from './client.ts';
+import {
+  DEFAULT_UNWIND_PARAMS, TERMINAL_UNWIND_ORDERS, TERMINAL_UNWIND_TASKS, UNWIND_CLIENT_PREFIX,
+  UNWIND_PREVIEW_TTL_MS, computeQuotes, orderStatusToState, parseUnwindConfig, parseUnwindPreviewRequest,
+  shouldCancelOpenOrder, stripOwnBook,
+  type UnwindConfig, type UnwindLeg, type UnwindOrderState, type UnwindTaskStatus,
+} from './unwind-contracts.ts';
+import {
+  commandDigest, openUnwindStore, type UnwindLegRecord, type UnwindMarketSnapshot,
+  type UnwindOrderRecord, type UnwindStore, type UnwindTaskRecord,
+} from './unwind-store.ts';
+
+const DEPTH_LIMIT = 10;
+const CALL_TIMEOUT_MS = 8_000;
+const ORDER_TIMEOUT_MS = 5_000;
+const SCENE_REFRESH_MS = 15_000;
+const CLOCK_TOLERANCE_MS = 5_000;
+const MAX_CONSECUTIVE_GTX_MISSES = 15;
+const MAX_CANCEL_ATTEMPTS = 5;
+const MAX_CANCEL_NOT_SENT_MS = 60_000;
+const UNKNOWN_MISSING_READS = 2;
+const UNKNOWN_MIN_AGE_MS = 15_000;
+const UNKNOWN_MAX_AGE_MS = 120_000;
+const MAX_PREVIEWS = 64;
+const SHUTDOWN_CANCEL_TIMEOUT_MS = 3_000;
+
+export interface UnwindPairInfo {
+  id: string;
+  enabled: boolean;
+  mainAccountId: string;
+  long: string;
+  short: string;
+}
+
+export interface UnwindTrading {
+  positions(accountId: string, options: CallOptions): Promise<unknown>;
+  limitRule(symbol: string, options: CallOptions): Promise<LimitMarketRule>;
+  depth(symbol: string, limit: number, options: CallOptions): Promise<AsterDepth>;
+  openOrdersFor(accountId: string, symbol: string, options: CallOptions): Promise<OpenOrderSummary[]>;
+  placeLimit(accountId: string, request: LimitOrderRequest, options: SendOptions): Promise<LimitOrderReport>;
+  queryOrder(accountId: string, symbol: string, clientOrderId: string, options: CallOptions): Promise<LimitOrderReport | null>;
+  cancelOrder(accountId: string, symbol: string, clientOrderId: string, options: SendOptions): Promise<{ missing: true } | LimitOrderReport>;
+  subscribeOrders(listener: (accountId: string, row: LimitOrderReport) => void): () => void;
+}
+
+export interface UnwindDeps {
+  dir: string;
+  trading: UnwindTrading;
+  pairs: () => UnwindPairInfo[];
+  positionsView: () => ReturnType<Positions['view']>;
+  hasOpenAdl: (pairId: string) => boolean;
+  isWriterActive: () => boolean;
+  assertWriter: () => void;
+  notify: (text: string) => void;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+export interface UnwindCandidate {
+  symbol: string;
+  longPairSide: 'long' | 'short';
+  shortPairSide: 'long' | 'short';
+  longQty: string;
+  longPositionSide: AdlPositionSide;
+  shortQty: string;
+  shortPositionSide: AdlPositionSide;
+  markPrice: string;
+  initialGap: string;
+}
+
+export interface UnwindLegView {
+  account: string;
+  pairSide: 'long' | 'short';
+  positionSide: AdlPositionSide;
+  initialQty: string;
+  targetQty: string;
+  actualQty: string;
+  filledQty: string;
+  remainingQty: string;
+  avgPrice: string | null;
+  filledNotional: string;
+  pauseReason: string | null;
+}
+
+export interface UnwindTaskView {
+  id: string;
+  pairId: string;
+  symbol: string;
+  quoteAsset: string;
+  tickSize: string;
+  quantityStep: string;
+  minQuantity: string;
+  status: UnwindTaskStatus;
+  config: UnwindConfig;
+  sellLong: UnwindLegView;
+  buyShort: UnwindLegView;
+  netFilledGap: string;
+  realizedSpread: string | null;
+  realizedMatchedQty: string;
+  realizedPnlEstimate: string | null;
+  market: UnwindMarketSnapshot | null;
+  reason: string | null;
+  consecutiveGtxMisses: number;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+export interface UnwindOrderView {
+  clientOrderId: string;
+  leg: UnwindLeg;
+  side: 'buy' | 'sell';
+  positionSide: AdlPositionSide;
+  price: string;
+  quantity: string;
+  filledQuantity: string;
+  averagePrice: string | null;
+  state: UnwindOrderState;
+  settled: boolean;
+  note: string | null;
+  preparedAt: number;
+  sentAt: number | null;
+  updatedAt: number;
+}
+
+export interface UnwindStateView {
+  available: boolean;
+  error: string | null;
+  pairId: string;
+  pairEnabled: boolean;
+  hasOpenAdl: boolean;
+  defaults: typeof DEFAULT_UNWIND_PARAMS;
+  candidates: UnwindCandidate[];
+  activeTask: UnwindTaskView | null;
+  activeOrders: UnwindOrderView[];
+  recentTasks: UnwindTaskView[];
+}
+
+export interface UnwindPreviewView {
+  previewId: string;
+  pairId: string;
+  symbol: string;
+  quoteAsset: string;
+  expiresAt: number;
+  config: UnwindConfig;
+  rule: LimitMarketRule;
+  longPairSide: 'long' | 'short';
+  shortPairSide: 'long' | 'short';
+  longQty: string;
+  longPositionSide: AdlPositionSide;
+  shortQty: string;
+  shortPositionSide: AdlPositionSide;
+  sellTargetQty: string;
+  buyTargetQty: string;
+  initialGap: string;
+  extBid: string;
+  extBidQty: string;
+  extAsk: string;
+  extAskQty: string;
+  spread: string;
+  initialQuotes: {
+    sellPrice: string | null;
+    sellQty: string | null;
+    buyPrice: string | null;
+    buyQty: string | null;
+    pauseReason: { buy: string | null; sell: string | null };
+  };
+  notes: string[];
+}
+
+export interface UnwindViews {
+  state(pairId: string): UnwindStateView;
+  preview(body: unknown, session: string): Promise<UnwindPreviewView>;
+  start(body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
+  pause(taskId: string, body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
+  resume(taskId: string, body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
+  cancel(taskId: string, body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
+  failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
+}
+
+interface StoredPreview extends UnwindPreviewView {
+  session: string;
+  longAccountId: string;
+  shortAccountId: string;
+}
+
+const maskId = (id: string): string => `***${id.slice(-4)}`;
+const newClientOrderId = (): string => `${UNWIND_CLIENT_PREFIX}${randomBytes(12).toString('hex')}`;
+const errText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 180);
+
+function checkSession(session: string): void {
+  if (typeof session !== 'string' || !/^[\x21-\x7e]{8,128}$/.test(session)) throw new ContractError(401, 'session', '会话无效');
+}
+
+function divFixed(numerator: string, denominator: string, decimals = 6): string | null {
+  const den = units(denominator);
+  if (den <= 0n) return null;
+  const scale = 10n ** BigInt(decimals);
+  const num = units(numerator);
+  const scaled = (num * scale + den / 2n) / den;
+  const whole = scaled / scale;
+  const frac = String(scaled % scale).padStart(decimals, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : String(whole);
+}
+
+function legRemaining(leg: UnwindLegRecord, step: string): string {
+  const unfilled = cmp(leg.targetQty, leg.filledQty) > 0 ? sub(leg.targetQty, leg.filledQty) : '0';
+  const capped = cmp(unfilled, leg.actualQty) <= 0 ? unfilled : leg.actualQty;
+  return floorToStep(capped, step);
+}
+
+function projectLeg(leg: UnwindLegRecord, step: string, fallbackSide: 'long' | 'short'): UnwindLegView {
+  return {
+    account: maskId(leg.accountId),
+    pairSide: leg.pairSide ?? fallbackSide,
+    positionSide: leg.positionSide,
+    initialQty: leg.initialQty,
+    targetQty: leg.targetQty,
+    actualQty: leg.actualQty,
+    filledQty: leg.filledQty,
+    remainingQty: legRemaining(leg, step),
+    avgPrice: isZero(leg.filledQty) ? null : divFixed(leg.filledNotional, leg.filledQty, 6),
+    filledNotional: leg.filledNotional,
+    pauseReason: leg.pauseReason,
+  };
+}
+
+function projectTask(task: UnwindTaskRecord): UnwindTaskView {
+  const sellLong = projectLeg(task.sellLong, task.quantityStep, 'long');
+  const buyShort = projectLeg(task.buyShort, task.quantityStep, 'short');
+  const realizedMatchedQty = min(sellLong.filledQty, buyShort.filledQty);
+  const realizedSpread = sellLong.avgPrice && buyShort.avgPrice ? sub(sellLong.avgPrice, buyShort.avgPrice) : null;
+  const realizedPnlEstimate = realizedSpread && !isZero(realizedMatchedQty) ? mul(realizedSpread, realizedMatchedQty) : null;
+  return {
+    id: task.id,
+    pairId: task.pairId,
+    symbol: task.symbol,
+    quoteAsset: task.quoteAsset,
+    tickSize: task.tickSize,
+    quantityStep: task.quantityStep,
+    minQuantity: task.minQuantity,
+    status: task.status,
+    config: task.config,
+    sellLong,
+    buyShort,
+    netFilledGap: sub(sellLong.filledQty, buyShort.filledQty),
+    realizedSpread,
+    realizedMatchedQty,
+    realizedPnlEstimate,
+    market: task.market,
+    reason: task.reason,
+    consecutiveGtxMisses: task.consecutiveGtxMisses,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+    closedAt: task.closedAt,
+  };
+}
+
+function projectOrder(order: UnwindOrderRecord): UnwindOrderView {
+  return {
+    clientOrderId: order.clientOrderId,
+    leg: order.leg,
+    side: order.side,
+    positionSide: order.positionSide,
+    price: order.price,
+    quantity: order.quantity,
+    filledQuantity: order.filledQuantity,
+    averagePrice: order.averagePrice,
+    state: order.state,
+    settled: order.settled,
+    note: order.note,
+    preparedAt: order.preparedAt,
+    sentAt: order.sentAt,
+    updatedAt: order.updatedAt,
+  };
+}
+
+function pickOpposingPosition(positions: readonly AsterPosition[], symbol: string, direction: 'long' | 'short'): AsterPosition | null {
+  const matching = positions.filter(row => row.symbol === symbol && row.direction === direction && !isZero(row.quantity));
+  if (matching.length > 1) throw new ContractError(409, 'ambiguous_position', `账户存在多条 ${symbol} ${direction === 'long' ? '多' : '空'}仓记录，无法确认拆单目标`);
+  return matching[0] ?? null;
+}
+
+export function createAsterUnwind({
+  dir, trading, pairs, positionsView, hasOpenAdl, isWriterActive, assertWriter, notify,
+  now = Date.now, log = line => process.stderr.write(`${line}\n`),
+}: UnwindDeps) {
+  let store: UnwindStore | null = null;
+  let storeError: string | null = null;
+  try { store = openUnwindStore(dir); }
+  catch (error) {
+    storeError = errText(error);
+    log(`ASTER 双边拆单平仓数据库无法打开，该功能已停用：${storeError}`);
+  }
+
+  let draining = false;
+  let runningLoop = false;
+  let lastPruneAt = 0;
+  let wakeResolve: (() => void) | null = null;
+  const previews = new Map<string, StoredPreview>();
+  const lastSceneReadAt = new Map<string, number>();
+  const fillSeq = new Map<string, number>();
+  const markFillActivity = (taskId: string) => {
+    fillSeq.set(taskId, (fillSeq.get(taskId) ?? 0) + 1);
+    lastSceneReadAt.delete(taskId);
+  };
+
+  async function readAccountScene(accountId: string, symbol: string, callOpt: CallOptions): Promise<{ open: OpenOrderSummary[]; positionsRaw: unknown }> {
+    const open = await trading.openOrdersFor(accountId, symbol, callOpt);
+    const positionsRaw = await trading.positions(accountId, callOpt);
+    return { open, positionsRaw };
+  }
+
+  const wake = () => {
+    const fn = wakeResolve;
+    wakeResolve = null;
+    fn?.();
+  };
+  const pauseFor = (ms: number, stopped: () => boolean) => new Promise<void>(resolve => {
+    if (stopped() || draining) { resolve(); return; }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (wakeResolve === finish) wakeResolve = null;
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    wakeResolve = finish;
+  });
+
+  const guardWriter = () => {
+    if (draining) throw new VenueError('not-sent', '服务正在停止，不再发出拆单请求');
+    try { assertWriter(); }
+    catch (error) { throw new VenueError('not-sent', errText(error)); }
+  };
+
+  function recomputeLegTotals(s: UnwindStore, task: UnwindTaskRecord, leg: UnwindLeg): void {
+    const orders = s.db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND leg = ?').all(task.id, leg) as { json: string }[];
+    let totalQty = '0';
+    let totalNotional = '0';
+    for (const row of orders) {
+      const order = JSON.parse(row.json) as UnwindOrderRecord;
+      if (isZero(order.filledQuantity)) continue;
+      totalQty = add(totalQty, order.filledQuantity);
+      const px = order.averagePrice ?? order.price;
+      totalNotional = add(totalNotional, mul(order.filledQuantity, px));
+    }
+    task[leg].filledQty = totalQty;
+    task[leg].filledNotional = totalNotional;
+  }
+
+  function applyReportToOrder(order: UnwindOrderRecord, report: LimitOrderReport, at: number): { order: UnwindOrderRecord; filledIncreased: boolean } {
+    if (report.clientOrderId !== order.clientOrderId || report.symbol !== order.symbol || report.side !== order.side || report.positionSide !== order.positionSide || cmp(report.quantity, order.quantity) !== 0) {
+      throw new Error(`委托 ${order.clientOrderId} 回报身份或数量不符`);
+    }
+    if (cmp(report.filledQuantity, order.filledQuantity) < 0) {
+      throw new Error(`委托 ${order.clientOrderId} 成交量倒退`);
+    }
+    if (order.orderId !== null && report.orderId !== order.orderId) {
+      throw new Error(`委托 ${order.clientOrderId} 交易所订单号变化`);
+    }
+    const nextState = orderStatusToState(report.status);
+    if (order.settled && nextState !== order.state) {
+      throw new Error(`委托 ${order.clientOrderId} 已结清后状态发生变化`);
+    }
+    const filledIncreased = cmp(report.filledQuantity, order.filledQuantity) > 0;
+    const settled = TERMINAL_UNWIND_ORDERS.has(nextState);
+    return {
+      filledIncreased,
+      order: {
+        ...order,
+        orderId: report.orderId,
+        filledQuantity: report.filledQuantity,
+        averagePrice: report.averagePrice,
+        state: nextState,
+        settled,
+        note: nextState === 'expired' ? 'GTX 会立即成交而被交易所撤销' : order.note,
+        updatedAt: at,
+      },
+    };
+  }
+
+  // Startup recovery (R3): never keep `prepared`/`sending` or auto-resume `running` after a restart.
+  if (store) {
+    const s = store;
+    const at = now();
+    s.tx(() => {
+      for (const task of s.listActiveTasks()) {
+        let changed = false;
+        for (const order of s.listOpenOrders(task.id)) {
+          if (order.state === 'prepared') {
+            s.updateOrder({ ...order, state: 'not-sent', settled: true, note: '服务重启，未发送的委托已作废', updatedAt: at });
+            changed = true;
+          } else if (order.state === 'sending') {
+            s.updateOrder({ ...order, state: 'unknown', settled: false, note: '服务重启，发送结果未知，核对后撤单', updatedAt: at });
+            changed = true;
+          }
+        }
+        if (task.status === 'running') {
+          task.status = 'pausing';
+          task.reason = '服务重启，正在核对并撤销遗留挂单，请确认后手动继续';
+          task.updatedAt = at;
+          changed = true;
+        }
+        if (changed) {
+          recomputeLegTotals(s, task, 'sellLong');
+          recomputeLegTotals(s, task, 'buyShort');
+          s.updateTask(task);
+        }
+      }
+    });
+  }
+
+  const unsubscribeOrders = trading.subscribeOrders((accountId, report) => {
+    if (!store || !isWriterActive() || draining) return;
+    const s = store;
+    let updated = false;
+    try {
+      s.tx(() => {
+        const order = s.getOrder(report.clientOrderId);
+        if (!order || order.accountId !== accountId || order.settled) return;
+        const applied = applyReportToOrder(order, report, now());
+        s.updateOrder(applied.order);
+        const task = s.getTask(order.taskId);
+        if (task && (applied.filledIncreased || applied.order.settled)) {
+          recomputeLegTotals(s, task, order.leg);
+          task.updatedAt = now();
+          s.updateTask(task);
+          markFillActivity(task.id);
+          updated = true;
+        }
+      });
+    } catch (error) {
+      log(`ASTER 拆单推送处理忽略：${errText(error)}`);
+    }
+    if (updated) wake();
+  });
+
+  function requireStore(): UnwindStore {
+    if (!store) throw new ContractError(503, 'unwind_unavailable', `双边挂单平仓暂不可用：${storeError ?? '数据库未打开'}`);
+    return store;
+  }
+
+  function candidatesForPair(pairId: string): UnwindCandidate[] {
+    const pairPositions = positionsView().pairs.find(item => item.pairId === pairId);
+    if (!pairPositions) return [];
+    type PosRow = typeof pairPositions.long.positions[number];
+    const collectSide = (rows: readonly PosRow[]) => {
+      const map = new Map<string, { long?: PosRow; short?: PosRow; ambiguous: boolean }>();
+      for (const row of rows) {
+        if (isZero(row.quantity)) continue;
+        const entry = map.get(row.symbol) ?? { ambiguous: false };
+        if (row.direction === 'long') {
+          if (entry.long) entry.ambiguous = true;
+          else entry.long = row;
+        } else if (row.direction === 'short') {
+          if (entry.short) entry.ambiguous = true;
+          else entry.short = row;
+        }
+        if (entry.long && entry.short) entry.ambiguous = true;
+        map.set(row.symbol, entry);
+      }
+      return map;
+    };
+    const sideA = collectSide(pairPositions.long.positions);
+    const sideB = collectSide(pairPositions.short.positions);
+    const list: UnwindCandidate[] = [];
+    for (const [symbol, a] of sideA) {
+      const b = sideB.get(symbol);
+      if (!b || a.ambiguous || b.ambiguous) continue;
+      if (a.long && b.short && !a.short && !b.long) {
+        list.push({
+          symbol,
+          longPairSide: 'long',
+          shortPairSide: 'short',
+          longQty: a.long.quantity,
+          longPositionSide: a.long.positionSide as AdlPositionSide,
+          shortQty: b.short.quantity,
+          shortPositionSide: b.short.positionSide as AdlPositionSide,
+          markPrice: b.short.markPrice,
+          initialGap: sub(b.short.quantity, a.long.quantity),
+        });
+      } else if (b.long && a.short && !b.short && !a.long) {
+        list.push({
+          symbol,
+          longPairSide: 'short',
+          shortPairSide: 'long',
+          longQty: b.long.quantity,
+          longPositionSide: b.long.positionSide as AdlPositionSide,
+          shortQty: a.short.quantity,
+          shortPositionSide: a.short.positionSide as AdlPositionSide,
+          markPrice: a.short.markPrice,
+          initialGap: sub(a.short.quantity, b.long.quantity),
+        });
+      }
+    }
+    return list.sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
+  }
+
+  function haltTask(s: UnwindStore, taskId: string, reason: string, notifyAlert = true): void {
+    const at = now();
+    let message: string | null = null;
+    s.tx(() => {
+      const task = s.getTask(taskId);
+      if (!task || TERMINAL_UNWIND_TASKS.has(task.status)) return;
+      if (task.status === 'halted' && task.reason === reason) return;
+      task.status = 'halted';
+      task.reason = reason;
+      task.updatedAt = at;
+      s.updateTask(task);
+      message = `【双边拆单暂停告警】配对 ${task.pairId} ${task.symbol}：${reason}`;
+    });
+    if (notifyAlert && message) notify(message);
+  }
+
+  async function settleOneOrder(s: UnwindStore, task: UnwindTaskRecord, order: UnwindOrderRecord): Promise<{ settledNow: boolean; filledIncreased: boolean }> {
+    const callOpt = { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) };
+    const report = await trading.queryOrder(order.accountId, order.symbol, order.clientOrderId, callOpt);
+    const at = now();
+    if (report !== null) {
+      let filledIncreased = false;
+      let settledNow = false;
+      s.tx(() => {
+        const cur = s.getOrder(order.clientOrderId);
+        if (!cur || cur.settled) return;
+        const applied = applyReportToOrder(cur, report, at);
+        filledIncreased = applied.filledIncreased;
+        settledNow = applied.order.settled;
+        s.updateOrder(applied.order);
+        const latestTask = s.getTask(task.id);
+        if (latestTask) {
+          recomputeLegTotals(s, latestTask, cur.leg);
+          latestTask.updatedAt = at;
+          s.updateTask(latestTask);
+        }
+      });
+      if (filledIncreased || settledNow) markFillActivity(task.id);
+      return { settledNow, filledIncreased };
+    }
+
+    // Order not found (-2013): only settle `unknown` after bounded missing reads + L091 openOrders & positionRisk check.
+    if (order.state === 'unknown') {
+      const reads = order.unknownMissingReads + 1;
+      const age = at - (order.sentAt ?? order.preparedAt);
+      if (reads >= UNKNOWN_MISSING_READS && age >= UNKNOWN_MIN_AGE_MS) {
+        const open = await trading.openOrdersFor(order.accountId, order.symbol, callOpt);
+        const stillOpen = open.some(item => item.clientOrderId === order.clientOrderId);
+        if (!stillOpen) {
+          const rawPos = await trading.positions(order.accountId, callOpt);
+          const snap = parseAsterPositions(rawPos, order.accountId, now(), CLOCK_TOLERANCE_MS);
+          const direction = order.leg === 'sellLong' ? 'long' : 'short';
+          const row = pickOpposingPosition(snap.positions, order.symbol, direction);
+          const actualQty = row ? row.quantity : '0';
+          const legRec = (s.getTask(task.id) ?? task)[order.leg];
+          const filledSinceScene = cmp(legRec.filledQty, legRec.filledAtActualQty ?? '0') > 0
+            ? sub(legRec.filledQty, legRec.filledAtActualQty ?? '0')
+            : '0';
+          const expectedQty = cmp(legRec.actualQty, filledSinceScene) > 0
+            ? sub(legRec.actualQty, filledSinceScene)
+            : '0';
+          if (cmp(actualQty, expectedQty) >= 0) {
+            s.tx(() => {
+              const cur = s.getOrder(order.clientOrderId);
+              if (!cur || cur.settled) return;
+              s.updateOrder({ ...cur, state: 'not-created', settled: true, unknownMissingReads: reads, note: '多次查无且持仓与挂单一致，确认为未创建', updatedAt: now() });
+            });
+            return { settledNow: true, filledIncreased: false };
+          }
+          haltTask(s, task.id, `未知委托 ${order.clientOrderId} 查无但持仓从 ${expectedQty} 降至 ${actualQty}，请人工核对`);
+          return { settledNow: false, filledIncreased: false };
+        }
+      }
+      if (age >= UNKNOWN_MAX_AGE_MS) {
+        haltTask(s, task.id, `委托 ${order.clientOrderId} 超过 ${Math.round(UNKNOWN_MAX_AGE_MS / 1000)} 秒仍无法确认，请人工核对`);
+        return { settledNow: false, filledIncreased: false };
+      }
+      s.tx(() => {
+        const cur = s.getOrder(order.clientOrderId);
+        if (!cur || cur.settled) return;
+        s.updateOrder({ ...cur, unknownMissingReads: reads, queries: cur.queries + 1, updatedAt: now() });
+      });
+      return { settledNow: false, filledIncreased: false };
+    }
+
+    // If an order believed `open`/`canceling` returns -2013, increment queries and halt past bound.
+    const nextQueries = order.queries + 1;
+    if (nextQueries >= 5) {
+      haltTask(s, task.id, `挂单 ${order.clientOrderId} 多次查无回执，请人工核对交易所挂单`);
+    } else {
+      s.tx(() => {
+        const cur = s.getOrder(order.clientOrderId);
+        if (!cur || cur.settled) return;
+        s.updateOrder({ ...cur, queries: nextQueries, updatedAt: now() });
+      });
+    }
+    return { settledNow: false, filledIncreased: false };
+  }
+
+  async function cancelOneOrder(s: UnwindStore, task: UnwindTaskRecord, order: UnwindOrderRecord, reason: string): Promise<{ settled: boolean; filledIncreased: boolean }> {
+    const prevFilled = order.filledQuantity;
+    s.tx(() => {
+      const cur = s.getOrder(order.clientOrderId);
+      if (!cur || cur.settled) return;
+      s.updateOrder({ ...cur, state: 'canceling', note: reason, updatedAt: now() });
+    });
+
+    try {
+      const res = await trading.cancelOrder(order.accountId, order.symbol, order.clientOrderId, {
+        signal: AbortSignal.timeout(ORDER_TIMEOUT_MS),
+        beforeSend: guardWriter,
+      });
+      if ('missing' in res) {
+        const settled = await settleOneOrder(s, task, s.getOrder(order.clientOrderId) ?? order);
+        return { settled: settled.settledNow, filledIncreased: settled.filledIncreased };
+      }
+      let filledIncreased = false;
+      let settled = false;
+      s.tx(() => {
+        const cur = s.getOrder(order.clientOrderId);
+        if (!cur || cur.settled) { settled = true; return; }
+        const applied = applyReportToOrder(cur, res, now());
+        filledIncreased = cmp(applied.order.filledQuantity, prevFilled) > 0;
+        settled = applied.order.settled;
+        s.updateOrder(applied.order);
+        const latest = s.getTask(task.id);
+        if (latest) {
+          recomputeLegTotals(s, latest, cur.leg);
+          latest.updatedAt = now();
+          s.updateTask(latest);
+        }
+      });
+      if (filledIncreased) markFillActivity(task.id);
+      return { settled, filledIncreased };
+    } catch (error) {
+      const at = now();
+      if (error instanceof VenueError && error.kind === 'not-sent') {
+        const cur = s.getOrder(order.clientOrderId);
+        const since = cur?.cancelNotSentSince ?? at;
+        if (at - since >= MAX_CANCEL_NOT_SENT_MS) {
+          haltTask(s, task.id, `委托 ${order.clientOrderId} 撤单持续未发出（${errText(error)}），请人工在交易所撤单`);
+        } else if (cur && !cur.settled) {
+          s.tx(() => s.updateOrder({ ...cur, state: 'canceling', cancelNotSentSince: since, note: `撤单未发出：${errText(error)}`, updatedAt: at }));
+        }
+        return { settled: false, filledIncreased: false };
+      }
+      const cur = s.getOrder(order.clientOrderId);
+      const nextCancels = (cur?.cancels ?? order.cancels) + 1;
+      if (cur && !cur.settled) {
+        s.tx(() => s.updateOrder({ ...cur, state: 'canceling', cancels: nextCancels, cancelNotSentSince: null, note: `撤单失败（${nextCancels}/${MAX_CANCEL_ATTEMPTS}）：${errText(error)}`, updatedAt: at }));
+      }
+      if (nextCancels >= MAX_CANCEL_ATTEMPTS) {
+        haltTask(s, task.id, `委托 ${order.clientOrderId} 连续撤单失败 ${nextCancels} 次（${errText(error)}），请人工在交易所撤单`);
+      }
+      return { settled: false, filledIncreased: false };
+    }
+  }
+
+  async function placeOneOrder(s: UnwindStore, taskId: string, leg: UnwindLeg, quote: { price: string; quantity: string }, maxGapCheck: { minGapTicks: number; tickSize: string }): Promise<void> {
+    const clientOrderId = newClientOrderId();
+    const side = leg === 'sellLong' ? 'sell' : 'buy';
+    let preparedOrder: UnwindOrderRecord | null = null;
+
+    s.tx(() => {
+      const task = s.getTask(taskId);
+      if (!task || task.status !== 'running') return;
+      const unsettled = s.listOpenOrders(taskId);
+      if (unsettled.some(o => o.state === 'prepared' || o.state === 'sending' || o.state === 'unknown' || o.state === 'canceling')) return;
+      if (unsettled.some(o => o.leg === leg)) return;
+      const opp = unsettled.find(o => o.leg !== leg);
+      if (opp) {
+        const gapU = BigInt(maxGapCheck.minGapTicks) * units(maxGapCheck.tickSize);
+        const diffU = side === 'buy' ? units(opp.price) - units(quote.price) : units(quote.price) - units(opp.price);
+        if (diffU < gapU) return;
+      }
+      guardWriter();
+      const legRec = task[leg];
+      const at = now();
+      preparedOrder = {
+        clientOrderId,
+        taskId,
+        leg,
+        accountId: legRec.accountId,
+        symbol: task.symbol,
+        side,
+        positionSide: legRec.positionSide,
+        price: quote.price,
+        quantity: quote.quantity,
+        orderId: null,
+        filledQuantity: '0',
+        averagePrice: null,
+        state: 'prepared',
+        settled: false,
+        cancels: 0,
+        cancelNotSentSince: null,
+        queries: 0,
+        unknownMissingReads: 0,
+        note: null,
+        preparedAt: at,
+        sentAt: null,
+        createdAt: at,
+        updatedAt: at,
+      };
+      s.insertOrder(preparedOrder);
+    });
+
+    if (!preparedOrder) return;
+    const sentAt = now();
+    s.tx(() => {
+      const cur = s.getOrder(clientOrderId);
+      if (cur && cur.state === 'prepared') s.updateOrder({ ...cur, state: 'sending', sentAt, updatedAt: sentAt });
+    });
+
+    const ord = preparedOrder as UnwindOrderRecord;
+    try {
+      const report = await trading.placeLimit(ord.accountId, {
+        clientOrderId: ord.clientOrderId,
+        symbol: ord.symbol,
+        side: ord.side,
+        positionSide: ord.positionSide,
+        price: ord.price,
+        quantity: ord.quantity,
+      }, { signal: AbortSignal.timeout(ORDER_TIMEOUT_MS), beforeSend: guardWriter });
+      const at = now();
+      let missHalted = false;
+      let fillOrSettled = false;
+      s.tx(() => {
+        const cur = s.getOrder(clientOrderId);
+        if (!cur || cur.settled) return;
+        const applied = applyReportToOrder(cur, report, at);
+        if (applied.filledIncreased || applied.order.settled) fillOrSettled = true;
+        s.updateOrder(applied.order);
+        const latest = s.getTask(taskId);
+        if (!latest) return;
+        recomputeLegTotals(s, latest, leg);
+        if (applied.order.state === 'expired') {
+          latest.consecutiveGtxMisses += 1;
+          if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES) {
+            latest.status = 'halted';
+            latest.reason = `连续 ${latest.consecutiveGtxMisses} 次 GTX 被立即撤销/拒单，已暂停防空转`;
+            missHalted = true;
+          }
+        } else {
+          latest.consecutiveGtxMisses = 0;
+        }
+        latest.updatedAt = at;
+        s.updateTask(latest);
+      });
+      if (fillOrSettled) markFillActivity(taskId);
+      if (missHalted) notify(`【双边拆单暂停告警】任务 ${taskId.slice(0, 8)} 连续 ${MAX_CONSECUTIVE_GTX_MISSES} 次 GTX 未能挂入盘口，已暂停`);
+    } catch (error) {
+      const at = now();
+      if (error instanceof VenueError && error.kind === 'not-sent') {
+        s.tx(() => {
+          const cur = s.getOrder(clientOrderId);
+          if (cur && !cur.settled) s.updateOrder({ ...cur, state: 'not-sent', settled: true, note: errText(error), updatedAt: at });
+        });
+        return;
+      }
+      if (error instanceof VenueError && error.kind === 'rejected') {
+        const code = error instanceof AsterOrderError ? error.venueCode : null;
+        if (code === POST_ONLY_REJECT_CODE) {
+          let missHalted = false;
+          s.tx(() => {
+            const cur = s.getOrder(clientOrderId);
+            if (cur && !cur.settled) s.updateOrder({ ...cur, state: 'rejected', settled: true, note: 'Post-Only (-5022) 会立即吃单被拒', updatedAt: at });
+            const latest = s.getTask(taskId);
+            if (latest) {
+              latest.consecutiveGtxMisses += 1;
+              if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES) {
+                latest.status = 'halted';
+                latest.reason = `连续 ${latest.consecutiveGtxMisses} 次 Post-Only 无法挂单，已暂停防空转`;
+                missHalted = true;
+              }
+              latest.updatedAt = at;
+              s.updateTask(latest);
+            }
+          });
+          if (missHalted) notify(`【双边拆单暂停告警】任务 ${taskId.slice(0, 8)} 连续 ${MAX_CONSECUTIVE_GTX_MISSES} 次 Post-Only 被拒，已暂停`);
+          return;
+        }
+        if (code === MIN_NOTIONAL_REJECT_CODE) {
+          let dustMarked = false;
+          s.tx(() => {
+            const cur = s.getOrder(clientOrderId);
+            if (cur && !cur.settled) s.updateOrder({ ...cur, state: 'rejected', settled: true, note: errText(error), updatedAt: at });
+            const latest = s.getTask(taskId);
+            if (!latest) return;
+            const rem = legRemaining(latest[leg], latest.quantityStep);
+            if (!isZero(latest.minNotional) && cmp(mul(rem, ord.price), latest.minNotional) < 0) {
+              latest[leg].targetQty = latest[leg].filledQty;
+              latest[leg].pauseReason = '残余不足交易所最小名义金额，记为完成';
+              latest.updatedAt = at;
+              s.updateTask(latest);
+              dustMarked = true;
+            }
+          });
+          if (dustMarked) return;
+        }
+        s.tx(() => {
+          const cur = s.getOrder(clientOrderId);
+          if (cur && !cur.settled) s.updateOrder({ ...cur, state: 'rejected', settled: true, note: errText(error), updatedAt: at });
+        });
+        haltTask(s, taskId, `${leg === 'sellLong' ? '平多卖单' : '平空买单'}被交易所拒绝：${errText(error)}`);
+        return;
+      }
+      s.tx(() => {
+        const cur = s.getOrder(clientOrderId);
+        if (cur && !cur.settled) s.updateOrder({ ...cur, state: 'unknown', settled: false, note: `下单结果未知：${errText(error)}`, updatedAt: at });
+      });
+    }
+  }
+
+  async function refreshScene(s: UnwindStore, task: UnwindTaskRecord): Promise<{ aborted: boolean; filledOrSettled: boolean }> {
+    const callOpt = { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) };
+    const seqBefore = fillSeq.get(task.id) ?? 0;
+    const trackedBefore = new Set(s.listOpenOrders(task.id).map(o => o.clientOrderId));
+    const [longScene, shortScene] = await Promise.all([
+      readAccountScene(task.sellLong.accountId, task.symbol, callOpt),
+      readAccountScene(task.buyShort.accountId, task.symbol, callOpt),
+    ]);
+    const at = now();
+    const longOpen = longScene.open;
+    const shortOpen = shortScene.open;
+    const longSnap = parseAsterPositions(longScene.positionsRaw, task.sellLong.accountId, at, CLOCK_TOLERANCE_MS);
+    const shortSnap = parseAsterPositions(shortScene.positionsRaw, task.buyShort.accountId, at, CLOCK_TOLERANCE_MS);
+    const longRow = pickOpposingPosition(longSnap.positions, task.symbol, 'long');
+    const shortRow = pickOpposingPosition(shortSnap.positions, task.symbol, 'short');
+
+    const trackedIds = new Set([...trackedBefore, ...s.listOpenOrders(task.id).map(o => o.clientOrderId)]);
+    const untracked = [...longOpen, ...shortOpen].filter(o => !trackedIds.has(o.clientOrderId));
+    const transientDelayed: OpenOrderSummary[] = [];
+    const foreign: OpenOrderSummary[] = [];
+    for (const o of untracked) {
+      const existing = o.clientOrderId ? s.getOrder(o.clientOrderId) : null;
+      const isRecentOwnTerminal = existing !== null
+        && existing.taskId === task.id
+        && (existing.state === 'filled' || existing.state === 'canceled' || existing.state === 'expired')
+        && at - existing.updatedAt < 3_000;
+      if (isRecentOwnTerminal) transientDelayed.push(o);
+      else foreign.push(o);
+    }
+    if (foreign.length) {
+      haltTask(s, task.id, `检测到非本任务的外部挂单（${foreign.slice(0, 3).map(o => o.clientOrderId || o.orderId).join('、')}），已撤单并暂停`);
+      return { aborted: true, filledOrSettled: false };
+    }
+    if (transientDelayed.length) {
+      lastSceneReadAt.delete(task.id);
+      return { aborted: false, filledOrSettled: true };
+    }
+
+    // Also reconcile any tracked open order that vanished from openOrdersFor (e.g. filled/expired while stream disconnected).
+    const liveIds = new Set([...longOpen, ...shortOpen].map(o => o.clientOrderId));
+    let missingFromBook = false;
+    for (const order of s.listOpenOrders(task.id)) {
+      if (order.state === 'open' && !liveIds.has(order.clientOrderId)) {
+        const res = await settleOneOrder(s, task, order);
+        if (res.filledIncreased || res.settledNow) missingFromBook = true;
+      }
+    }
+
+    s.tx(() => {
+      const latest = s.getTask(task.id);
+      if (!latest || TERMINAL_UNWIND_TASKS.has(latest.status)) return;
+      latest.sellLong.actualQty = longRow ? longRow.quantity : '0';
+      latest.sellLong.filledAtActualQty = latest.sellLong.filledQty;
+      latest.buyShort.actualQty = shortRow ? shortRow.quantity : '0';
+      latest.buyShort.filledAtActualQty = latest.buyShort.filledQty;
+      latest.lastSceneAt = at;
+      latest.updatedAt = at;
+      s.updateTask(latest);
+    });
+    if ((fillSeq.get(task.id) ?? 0) === seqBefore && !missingFromBook) {
+      lastSceneReadAt.set(task.id, at);
+    } else {
+      lastSceneReadAt.delete(task.id);
+    }
+    return { aborted: false, filledOrSettled: missingFromBook };
+  }
+
+  async function tickTask(s: UnwindStore, initialTask: UnwindTaskRecord): Promise<void> {
+    if (!isWriterActive() || draining) return;
+    const taskId = initialTask.id;
+    let task = s.getTask(taskId);
+    if (!task || TERMINAL_UNWIND_TASKS.has(task.status)) return;
+
+    const pair = pairs().find(item => item.id === task!.pairId);
+    if (task.status === 'running') {
+      if (!pair || !pair.enabled) {
+        const at = now();
+        s.tx(() => {
+          const cur = s.getTask(taskId);
+          if (!cur || cur.status !== 'running') return;
+          cur.status = s.listOpenOrders(taskId).length ? 'pausing' : 'paused';
+          cur.reason = '配对已停用，拆单平仓已自动暂停';
+          cur.updatedAt = at;
+          s.updateTask(cur);
+        });
+      } else if (hasOpenAdl(task.pairId)) {
+        const at = now();
+        s.tx(() => {
+          const cur = s.getTask(taskId);
+          if (!cur || cur.status !== 'running') return;
+          cur.status = s.listOpenOrders(taskId).length ? 'pausing' : 'paused';
+          cur.reason = '检测到配对发生 ADL 事件，拆单平仓已自动撤单暂停';
+          cur.updatedAt = at;
+          s.updateTask(cur);
+        });
+        notify(`【双边拆单暂停】配对 ${task.pairId} ${task.symbol} 因触发 ADL 事件已自动撤单暂停`);
+      }
+    }
+
+    task = s.getTask(taskId);
+    if (!task || TERMINAL_UNWIND_TASKS.has(task.status)) return;
+
+    // 1. Reconcile unknown / canceling orders and stale open orders; if pausing/stopping/halted, cancel resting open orders.
+    let anyFillDuringReconcile = false;
+    for (const order of s.listOpenOrders(taskId)) {
+      if (!isWriterActive() || draining) return;
+      if (order.state === 'unknown') {
+        const res = await settleOneOrder(s, task, order);
+        if (res.filledIncreased) anyFillDuringReconcile = true;
+      } else if (order.state === 'canceling' || task.status === 'pausing' || task.status === 'stopping' || task.status === 'halted') {
+        const cancelReason = task.status === 'stopping' ? '任务结束撤单' : task.status === 'halted' ? '异常暂停撤单' : '暂停撤单';
+        const res = await cancelOneOrder(s, task, order, cancelReason);
+        if (res.filledIncreased) anyFillDuringReconcile = true;
+      } else if (order.state === 'open' && now() - order.updatedAt >= task.config.intervalMs) {
+        // Poll open orders when no fresh WS update arrived so fills trigger immediate skew adjustment.
+        const res = await settleOneOrder(s, task, order);
+        if (res.filledIncreased) anyFillDuringReconcile = true;
+      }
+    }
+
+    task = s.getTask(taskId);
+    if (!task || TERMINAL_UNWIND_TASKS.has(task.status)) return;
+    const stillUnsettled = s.listOpenOrders(taskId);
+
+    if (task.status === 'pausing' || task.status === 'stopping' || task.status === 'paused' || task.status === 'halted') {
+      if (stillUnsettled.length === 0 && (task.status === 'pausing' || task.status === 'stopping')) {
+        const at = now();
+        const finishStatus = task.status === 'stopping' ? 'canceled' : 'paused';
+        s.tx(() => {
+          const cur = s.getTask(taskId);
+          if (!cur || (cur.status !== 'pausing' && cur.status !== 'stopping')) return;
+          if (s.listOpenOrders(taskId).length > 0) return;
+          cur.status = finishStatus;
+          if (finishStatus === 'canceled') cur.closedAt = at;
+          cur.updatedAt = at;
+          s.updateTask(cur);
+        });
+      }
+      return;
+    }
+
+    // Never send anything while any unknown or canceling order remains unsettled.
+    if (stillUnsettled.some(o => o.state === 'unknown' || o.state === 'canceling' || o.state === 'prepared' || o.state === 'sending')) {
+      return;
+    }
+
+    // 2. Refresh positions & external open orders periodically or after fills.
+    const lastScene = lastSceneReadAt.get(taskId) ?? 0;
+    if (anyFillDuringReconcile || !lastSceneReadAt.has(taskId) || now() - lastScene >= SCENE_REFRESH_MS) {
+      const sceneRes = await refreshScene(s, task);
+      if (sceneRes.aborted) {
+        // External order detected and task moved to halted; cancel our own open orders right away.
+        for (const order of s.listOpenOrders(taskId)) {
+          if (!isWriterActive() || draining) return;
+          await cancelOneOrder(s, task, order, '检测到外部挂单，撤单暂停');
+        }
+        return;
+      }
+      if (sceneRes.filledOrSettled) {
+        // Re-check unsettled after book sync or require a clean next tick before completion.
+        return;
+      }
+    }
+
+    task = s.getTask(taskId);
+    if (!task || task.status !== 'running') return;
+
+    const sellRem = legRemaining(task.sellLong, task.quantityStep);
+    const buyRem = legRemaining(task.buyShort, task.quantityStep);
+    if (cmp(sellRem, task.minQuantity) < 0 && cmp(buyRem, task.minQuantity) < 0 && s.listOpenOrders(taskId).length === 0) {
+      if (!lastSceneReadAt.has(taskId)) return;
+      const at = now();
+      let summaryText = '';
+      s.tx(() => {
+        const cur = s.getTask(taskId);
+        if (!cur || cur.status !== 'running' || s.listOpenOrders(taskId).length > 0) return;
+        cur.status = 'completed';
+        cur.closedAt = at;
+        cur.reason = '双边目标已全部平清';
+        cur.updatedAt = at;
+        s.updateTask(cur);
+        const view = projectTask(cur);
+        summaryText = `【双边拆单平仓完成】配对 ${cur.pairId} ${cur.symbol}：平多 ${view.sellLong.filledQty}${view.sellLong.avgPrice ? ` @ ${view.sellLong.avgPrice}` : ''}，平空 ${view.buyShort.filledQty}${view.buyShort.avgPrice ? ` @ ${view.buyShort.avgPrice}` : ''}${view.realizedSpread ? `，实现价差 ${view.realizedSpread}` : ''}`;
+      });
+      if (summaryText) notify(summaryText);
+      return;
+    }
+
+    // 3. Read public depth & compute stripped external BBO + quotes.
+    const depth = await trading.depth(task.symbol, DEPTH_LIMIT, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+    const currentOpen = s.listOpenOrders(taskId);
+    const openSell = currentOpen.find(o => o.leg === 'sellLong' && o.state === 'open') ?? null;
+    const openBuy = currentOpen.find(o => o.leg === 'buyShort' && o.state === 'open') ?? null;
+    const stripped = stripOwnBook(depth, {
+      sell: openSell ? { price: openSell.price, remainingQty: sub(openSell.quantity, openSell.filledQuantity) } : null,
+      buy: openBuy ? { price: openBuy.price, remainingQty: sub(openBuy.quantity, openBuy.filledQuantity) } : null,
+    });
+    const quotes = computeQuotes({
+      extBid: stripped.extBid,
+      extAsk: stripped.extAsk,
+      tickSize: task.tickSize,
+      minPrice: task.minPrice,
+      maxPrice: task.maxPrice,
+      quantityStep: task.quantityStep,
+      minQuantity: task.minQuantity,
+      maxQuantity: task.maxQuantity,
+      minNotional: task.minNotional,
+      sellRemaining: sellRem,
+      buyRemaining: buyRem,
+      config: task.config,
+    });
+
+    s.tx(() => {
+      const cur = s.getTask(taskId);
+      if (!cur || cur.status !== 'running') return;
+      cur.market = { extBid: stripped.extBid, extBidQty: stripped.extBidQty, extAsk: stripped.extAsk, extAskQty: stripped.extAskQty, at: depth.receivedAt };
+      cur.sellLong.pauseReason = quotes.pauseReason.sell;
+      cur.buyShort.pauseReason = quotes.pauseReason.buy;
+      cur.updatedAt = now();
+      s.updateTask(cur);
+    });
+
+    const minRestMs = Math.max(3_000, task.config.intervalMs);
+    const checkAt = now();
+
+    // 4. Phase A: Cancel stale or conflicting orders BEFORE placing anything new.
+    let cancelPendingOrFilled = false;
+    if (openSell) {
+      const cancelReason = shouldCancelOpenOrder({
+        side: 'sell',
+        orderPrice: openSell.price,
+        remainingQty: sub(openSell.quantity, openSell.filledQuantity),
+        createdAt: openSell.createdAt,
+        now: checkAt,
+        minRestMs,
+        want: quotes.sell,
+        extBid: stripped.extBid,
+        extAsk: stripped.extAsk,
+        oppositeOrderPrice: openBuy?.price ?? null,
+        oppositeWantPrice: quotes.buy?.price ?? null,
+        minGapTicks: task.config.minGapTicks,
+        tickSize: task.tickSize,
+      });
+      if (cancelReason) {
+        const res = await cancelOneOrder(s, task, openSell, cancelReason);
+        if (!res.settled || res.filledIncreased) cancelPendingOrFilled = true;
+      }
+    }
+    if (openBuy) {
+      const latestSell = s.getOrder(openSell?.clientOrderId ?? '');
+      const activeSellPrice = latestSell && !latestSell.settled ? latestSell.price : null;
+      const cancelReason = shouldCancelOpenOrder({
+        side: 'buy',
+        orderPrice: openBuy.price,
+        remainingQty: sub(openBuy.quantity, openBuy.filledQuantity),
+        createdAt: openBuy.createdAt,
+        now: checkAt,
+        minRestMs,
+        want: quotes.buy,
+        extBid: stripped.extBid,
+        extAsk: stripped.extAsk,
+        oppositeOrderPrice: activeSellPrice,
+        oppositeWantPrice: quotes.sell?.price ?? null,
+        minGapTicks: task.config.minGapTicks,
+        tickSize: task.tickSize,
+      });
+      if (cancelReason) {
+        const res = await cancelOneOrder(s, task, openBuy, cancelReason);
+        if (!res.settled || res.filledIncreased) cancelPendingOrFilled = true;
+      }
+    }
+
+    if (cancelPendingOrFilled) return;
+
+    // 5. Phase B & C: Place lagging leg first when skewed, otherwise sell then buy.
+    const postOpen = s.listOpenOrders(taskId);
+    if (postOpen.some(o => o.state !== 'open')) return;
+    const orderSequence: UnwindLeg[] = cmp(quotes.netShift, '0') > 0 ? ['buyShort', 'sellLong'] : ['sellLong', 'buyShort'];
+    for (const leg of orderSequence) {
+      if (!isWriterActive() || draining) return;
+      const currentLegOpen = s.listOpenOrders(taskId).some(o => o.leg === leg);
+      const want = leg === 'sellLong' ? quotes.sell : quotes.buy;
+      if (!currentLegOpen && want) {
+        await placeOneOrder(s, taskId, leg, want, { minGapTicks: task.config.minGapTicks, tickSize: task.tickSize });
+        const after = s.getTask(taskId);
+        if (!after || after.status !== 'running') return;
+      }
+    }
+  }
+
+  async function tick(): Promise<void> {
+    if (!store || !isWriterActive() || draining) return;
+    const s = store;
+    if (now() - lastPruneAt >= 3_600_000) {
+      lastPruneAt = now();
+      try { s.prune(now() - 90 * 86_400_000); } catch { /* ignore prune errors */ }
+    }
+    for (const task of s.listActiveTasks()) {
+      if (!isWriterActive() || draining) return;
+      try {
+        await tickTask(s, task);
+      } catch (error) {
+        const msg = errText(error);
+        log(`ASTER 双边拆单任务 ${task.id.slice(0, 8)} 轮次出错：${msg}`);
+        s.tx(() => {
+          const cur = s.getTask(task.id);
+          if (cur && !TERMINAL_UNWIND_TASKS.has(cur.status)) {
+            cur.reason = `轮次读取或执行异常（${msg}），稍后自动重试`;
+            cur.updatedAt = now();
+            s.updateTask(cur);
+          }
+        });
+      }
+    }
+  }
+
+  function nextWaitMs(): number {
+    if (!store) return 5_000;
+    const active = store.listActiveTasks().filter(t => t.status === 'running' || t.status === 'pausing' || t.status === 'stopping' || store!.listOpenOrders(t.id).length > 0);
+    if (!active.length) return 5_000;
+    const hasPendingReconcile = active.some(t => store!.listOpenOrders(t.id).some(o => o.state !== 'open') || (t.status === 'running' && !lastSceneReadAt.has(t.id)));
+    if (hasPendingReconcile) return 1_000;
+    return Math.min(...active.map(t => t.config.intervalMs));
+  }
+
+  function withCommand<T>(s: UnwindStore, kind: string, requestId: string, payload: unknown, work: () => { taskId: string; response: T }): T & { duplicate: boolean } {
+    const digest = commandDigest({ kind, ...((payload && typeof payload === 'object') ? payload as Record<string, unknown> : { value: payload }) });
+    return s.tx(() => {
+      const existing = s.getCommand(requestId);
+      if (existing) {
+        if (existing.kind !== kind || existing.digest !== digest) {
+          throw new ContractError(409, 'request_reused', '请求编号已被用于其他操作');
+        }
+        return { ...(JSON.parse(existing.responseJson) as T), duplicate: true };
+      }
+      const { taskId, response } = work();
+      s.saveCommand({ requestId, kind, digest, taskId, acceptedAt: now(), responseJson: JSON.stringify(response) });
+      return { ...response, duplicate: false };
+    });
+  }
+
+  const views: UnwindViews = {
+    state(pairId: string): UnwindStateView {
+      const validPair = text(pairId, '配对编号', PAIR_ID);
+      const pair = pairs().find(item => item.id === validPair) ?? null;
+      if (!store) {
+        return {
+          available: false, error: storeError ?? '拆单数据库未打开', pairId: validPair,
+          pairEnabled: pair?.enabled ?? false, hasOpenAdl: hasOpenAdl(validPair),
+          defaults: DEFAULT_UNWIND_PARAMS, candidates: [], activeTask: null, activeOrders: [], recentTasks: [],
+        };
+      }
+      const active = store.getActiveTaskForPair(validPair);
+      const recent = store.listTasksForPair(validPair, 12).filter(t => t.id !== active?.id);
+      return {
+        available: true,
+        error: null,
+        pairId: validPair,
+        pairEnabled: pair?.enabled ?? false,
+        hasOpenAdl: hasOpenAdl(validPair),
+        defaults: DEFAULT_UNWIND_PARAMS,
+        candidates: candidatesForPair(validPair),
+        activeTask: active ? projectTask(active) : null,
+        activeOrders: active ? store.listTaskOrders(active.id, 60).map(projectOrder) : [],
+        recentTasks: recent.map(projectTask),
+      };
+    },
+
+    async preview(body: unknown, session: string): Promise<UnwindPreviewView> {
+      checkSession(session);
+      const s = requireStore();
+      if (!isWriterActive() || draining) throw new ContractError(503, 'not_ready', '服务当前不可下单');
+      const input = parseUnwindPreviewRequest(body);
+      const pair = pairs().find(item => item.id === input.pairId);
+      if (!pair) throw new ContractError(404, 'pair_not_found', `未找到配对 ${input.pairId}`);
+      if (pair.long === pair.short) throw new ContractError(409, 'same_account', '配对两侧子账号相同，不能启动双边拆单平仓');
+      if (!pair.enabled) throw new ContractError(409, 'pair_disabled', '配对已停用，请先启用配对后再拆单平仓');
+      if (hasOpenAdl(pair.id)) throw new ContractError(409, 'adl_open', '该配对正在处理 ADL 事件，暂不能启动拆单平仓');
+      if (s.getActiveTaskForPair(pair.id)) throw new ContractError(409, 'unwind_active', '该配对已有未结束的拆单平仓任务');
+
+      const callOpt = { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) };
+      const rule = await trading.limitRule(input.symbol, callOpt);
+      if (!rule.tradable) throw new ContractError(409, 'not_tradable', `${input.symbol} 当前不支持 LIMIT + GTX 交易`);
+      const config = parseUnwindConfig(input.config, rule);
+
+      const [sceneA, sceneB, depth] = await Promise.all([
+        readAccountScene(pair.long, input.symbol, callOpt),
+        readAccountScene(pair.short, input.symbol, callOpt),
+        trading.depth(input.symbol, DEPTH_LIMIT, callOpt),
+      ]);
+      if (sceneA.open.length || sceneB.open.length) {
+        throw new ContractError(409, 'open_orders_exist', `${input.symbol} 当前在子账号已有未成交挂单，请先撤销后再预览启动`);
+      }
+      const at = now();
+      const snapA = parseAsterPositions(sceneA.positionsRaw, pair.long, at, CLOCK_TOLERANCE_MS);
+      const snapB = parseAsterPositions(sceneB.positionsRaw, pair.short, at, CLOCK_TOLERANCE_MS);
+      const aLong = pickOpposingPosition(snapA.positions, input.symbol, 'long');
+      const aShort = pickOpposingPosition(snapA.positions, input.symbol, 'short');
+      const bLong = pickOpposingPosition(snapB.positions, input.symbol, 'long');
+      const bShort = pickOpposingPosition(snapB.positions, input.symbol, 'short');
+      if ((aLong && aShort) || (bLong && bShort)) {
+        throw new ContractError(409, 'ambiguous_position', `配对两侧在 ${input.symbol} 同时存在多空双向仓位，无法确认拆单方向`);
+      }
+
+      let longAccountId: string;
+      let shortAccountId: string;
+      let longPairSide: 'long' | 'short';
+      let shortPairSide: 'long' | 'short';
+      let longRow: AsterPosition;
+      let shortRow: AsterPosition;
+      if (aLong && bShort) {
+        longAccountId = pair.long;
+        shortAccountId = pair.short;
+        longPairSide = 'long';
+        shortPairSide = 'short';
+        longRow = aLong;
+        shortRow = bShort;
+      } else if (bLong && aShort) {
+        longAccountId = pair.short;
+        shortAccountId = pair.long;
+        longPairSide = 'short';
+        shortPairSide = 'long';
+        longRow = bLong;
+        shortRow = aShort;
+      } else {
+        throw new ContractError(409, 'no_opposing_positions', `配对两侧未同时持有 ${input.symbol} 多仓与空仓`);
+      }
+
+      const longAligned = floorToStep(longRow.quantity, rule.quantityStep);
+      const shortAligned = floorToStep(shortRow.quantity, rule.quantityStep);
+      if (cmp(longAligned, rule.minQuantity) < 0 || cmp(shortAligned, rule.minQuantity) < 0) {
+        throw new ContractError(409, 'below_min_qty', `${input.symbol} 持仓对齐步长后不足最小下单量 ${rule.minQuantity}`);
+      }
+
+      let sellTargetQty: string;
+      let buyTargetQty: string;
+      if (config.mode === 'symmetric') {
+        const maxSym = min(longAligned, shortAligned);
+        const picked = config.targetQty ?? maxSym;
+        if (cmp(picked, maxSym) > 0) throw new ContractError(400, 'invalid_value', `对称平仓目标量 ${picked} 超过两侧较小可平持仓 ${maxSym}`);
+        sellTargetQty = picked;
+        buyTargetQty = picked;
+      } else {
+        sellTargetQty = longAligned;
+        buyTargetQty = shortAligned;
+      }
+
+      const stripped = stripOwnBook(depth, {});
+      if (!stripped.extBid || !stripped.extAsk || !stripped.extBidQty || !stripped.extAskQty || cmp(stripped.extBid, stripped.extAsk) >= 0) {
+        throw new ContractError(409, 'book_unavailable', `${input.symbol} 当前盘口无效或无深度，暂不能预览`);
+      }
+
+      const initial = computeQuotes({
+        extBid: stripped.extBid,
+        extAsk: stripped.extAsk,
+        tickSize: rule.tickSize,
+        minPrice: rule.minPrice,
+        maxPrice: rule.maxPrice,
+        quantityStep: rule.quantityStep,
+        minQuantity: rule.minQuantity,
+        maxQuantity: rule.maxQuantity,
+        minNotional: rule.minNotional,
+        sellRemaining: sellTargetQty,
+        buyRemaining: buyTargetQty,
+        config,
+      });
+
+      const previewId = randomUUID();
+      const expiresAt = now() + UNWIND_PREVIEW_TTL_MS;
+      const preview: StoredPreview = {
+        previewId,
+        session,
+        pairId: pair.id,
+        symbol: input.symbol,
+        quoteAsset: rule.quoteAsset,
+        expiresAt,
+        config,
+        rule,
+        longAccountId,
+        shortAccountId,
+        longPairSide,
+        shortPairSide,
+        longQty: longRow.quantity,
+        longPositionSide: longRow.positionSide,
+        shortQty: shortRow.quantity,
+        shortPositionSide: shortRow.positionSide,
+        sellTargetQty,
+        buyTargetQty,
+        initialGap: sub(shortRow.quantity, longRow.quantity),
+        extBid: stripped.extBid,
+        extBidQty: stripped.extBidQty,
+        extAsk: stripped.extAsk,
+        extAskQty: stripped.extAskQty,
+        spread: sub(stripped.extAsk, stripped.extBid),
+        initialQuotes: {
+          sellPrice: initial.sell?.price ?? null,
+          sellQty: initial.sell?.quantity ?? null,
+          buyPrice: initial.buy?.price ?? null,
+          buyQty: initial.buy?.quantity ?? null,
+          pauseReason: initial.pauseReason,
+        },
+        notes: [
+          '全程仅发送 Post-Only (LIMIT + GTX) 只减仓限价单，绝不主动市价吃单。',
+          `每轮剥离己方挂单深度后报价，并强制保持卖单价 − 买单价 ≥ ${config.minGapTicks} 个跳动点（${mul(String(config.minGapTicks), rule.tickSize)} ${rule.quoteAsset}），先撤冲突单再挂新单以防触发自成交。`,
+          '若配对被停用、发生 ADL、检测到外部挂单或连续 15 次 GTX 拒单，任务会自动撤单并暂停。',
+        ],
+      };
+
+      for (const [key, item] of previews) {
+        if (item.expiresAt <= now()) previews.delete(key);
+      }
+      while (previews.size >= MAX_PREVIEWS) previews.delete(previews.keys().next().value!);
+      previews.set(previewId, preview);
+
+      const { session: _s, longAccountId: _l, shortAccountId: _sh, ...publicView } = preview;
+      return publicView;
+    },
+
+    start(body: unknown, session: string) {
+      checkSession(session);
+      const s = requireStore();
+      const raw = exactKeys(body, ['requestId', 'previewId']);
+      const requestId = text(raw.requestId, '请求编号', UUID);
+      const previewId = text(raw.previewId, '预览编号', UUID);
+
+      let startedMsg = '';
+      const result = withCommand<{ task: UnwindTaskView }>(s, 'start', requestId, { previewId, session }, () => {
+        if (!isWriterActive() || draining) throw new ContractError(503, 'not_ready', '服务当前不可启动任务');
+        const preview = previews.get(previewId);
+        if (!preview || preview.session !== session || preview.expiresAt <= now()) {
+          throw new ContractError(409, 'preview_invalid', '预览已过期或不属于当前会话，请重新预览');
+        }
+        const pair = pairs().find(item => item.id === preview.pairId);
+        if (!pair || !pair.enabled) throw new ContractError(409, 'pair_disabled', '配对已停用，请先启用配对');
+        const expectedLong = preview.longPairSide === 'long' ? pair.long : pair.short;
+        const expectedShort = preview.shortPairSide === 'short' ? pair.short : pair.long;
+        if (expectedLong !== preview.longAccountId || expectedShort !== preview.shortAccountId) {
+          throw new ContractError(409, 'pair_changed', '配对账户已变化，请重新预览');
+        }
+        if (hasOpenAdl(pair.id)) throw new ContractError(409, 'adl_open', '该配对正在处理 ADL 事件，暂不能启动拆单平仓');
+        if (s.getActiveTaskForPair(pair.id)) throw new ContractError(409, 'unwind_active', '该配对已有未结束的拆单平仓任务');
+
+        const at = now();
+        const taskId = randomUUID();
+        const task: UnwindTaskRecord = {
+          id: taskId,
+          pairId: preview.pairId,
+          symbol: preview.symbol,
+          quoteAsset: preview.quoteAsset,
+          tickSize: preview.rule.tickSize,
+          quantityStep: preview.rule.quantityStep,
+          minQuantity: preview.rule.minQuantity,
+          maxQuantity: preview.rule.maxQuantity,
+          minNotional: preview.rule.minNotional,
+          minPrice: preview.rule.minPrice,
+          maxPrice: preview.rule.maxPrice,
+          status: 'running',
+          config: preview.config,
+          sellLong: {
+            accountId: preview.longAccountId,
+            pairSide: preview.longPairSide,
+            positionSide: preview.longPositionSide,
+            initialQty: preview.longQty,
+            targetQty: preview.sellTargetQty,
+            actualQty: preview.longQty,
+            filledAtActualQty: '0',
+            filledQty: '0',
+            filledNotional: '0',
+            pauseReason: preview.initialQuotes.pauseReason.sell,
+          },
+          buyShort: {
+            accountId: preview.shortAccountId,
+            pairSide: preview.shortPairSide,
+            positionSide: preview.shortPositionSide,
+            initialQty: preview.shortQty,
+            targetQty: preview.buyTargetQty,
+            actualQty: preview.shortQty,
+            filledAtActualQty: '0',
+            filledQty: '0',
+            filledNotional: '0',
+            pauseReason: preview.initialQuotes.pauseReason.buy,
+          },
+          market: { extBid: preview.extBid, extBidQty: preview.extBidQty, extAsk: preview.extAsk, extAskQty: preview.extAskQty, at },
+          reason: null,
+          consecutiveGtxMisses: 0,
+          lastSceneAt: at,
+          createdAt: at,
+          updatedAt: at,
+          closedAt: null,
+        };
+        s.insertTask(task);
+        previews.delete(previewId);
+        startedMsg = `【双边拆单启动】配对 ${task.pairId} ${task.symbol}（${task.config.mode === 'flatten' ? '双边全平' : '对称减仓'}）：平多目标 ${task.sellLong.targetQty}，平空目标 ${task.buyShort.targetQty}，单笔 ${task.config.clipQty}，最大净敞口 ${task.config.maxImbalanceQty}`;
+        return { taskId, response: { task: projectTask(task) } };
+      });
+      if (!result.duplicate && startedMsg) {
+        notify(startedMsg);
+        wake();
+      }
+      return result;
+    },
+
+    pause(taskId: string, body: unknown, session: string) {
+      checkSession(session);
+      const s = requireStore();
+      const id = text(taskId, '任务编号', UUID);
+      const raw = exactKeys(body, ['requestId']);
+      const requestId = text(raw.requestId, '请求编号', UUID);
+      const result = withCommand<{ task: UnwindTaskView }>(s, 'pause', requestId, { taskId: id, session }, () => {
+        const task = s.getTask(id);
+        if (!task) throw new ContractError(404, 'not_found', '找不到该拆单平仓任务');
+        if (TERMINAL_UNWIND_TASKS.has(task.status)) throw new ContractError(409, 'task_finished', '任务已结束，不能再暂停');
+        if (task.status === 'running') {
+          const hasOpen = s.listOpenOrders(id).length > 0;
+          task.status = hasOpen ? 'pausing' : 'paused';
+          task.reason = hasOpen ? '操作者请求暂停，正在撤销挂单' : '操作者手动暂停';
+          task.updatedAt = now();
+          s.updateTask(task);
+        }
+        return { taskId: id, response: { task: projectTask(task) } };
+      });
+      if (!result.duplicate) wake();
+      return result;
+    },
+
+    resume(taskId: string, body: unknown, session: string) {
+      checkSession(session);
+      const s = requireStore();
+      const id = text(taskId, '任务编号', UUID);
+      const raw = exactKeys(body, ['requestId']);
+      const requestId = text(raw.requestId, '请求编号', UUID);
+      const result = withCommand<{ task: UnwindTaskView }>(s, 'resume', requestId, { taskId: id, session }, () => {
+        if (!isWriterActive() || draining) throw new ContractError(503, 'not_ready', '服务当前不可继续运行');
+        const task = s.getTask(id);
+        if (!task) throw new ContractError(404, 'not_found', '找不到该拆单平仓任务');
+        if (task.status !== 'paused' && task.status !== 'halted') throw new ContractError(409, 'invalid_state', '只有已暂停或异常暂停的任务可以继续');
+        if (s.listOpenOrders(id).length > 0) throw new ContractError(409, 'orders_pending', '仍有未结清挂单正在撤单或核对，请稍等结清后再继续');
+        const pair = pairs().find(item => item.id === task.pairId);
+        if (!pair || !pair.enabled) throw new ContractError(409, 'pair_disabled', '配对未启用，不能继续拆单平仓');
+        const expectedLong = (task.sellLong.pairSide ?? 'long') === 'long' ? pair.long : pair.short;
+        const expectedShort = (task.buyShort.pairSide ?? 'short') === 'short' ? pair.short : pair.long;
+        if (expectedLong !== task.sellLong.accountId || expectedShort !== task.buyShort.accountId) {
+          throw new ContractError(409, 'pair_changed', '配对子账号已变化，请结束原任务后重新预览启动');
+        }
+        if (hasOpenAdl(task.pairId)) throw new ContractError(409, 'adl_open', '配对正在处理 ADL 事件，不能继续拆单平仓');
+        task.status = 'running';
+        task.reason = null;
+        task.consecutiveGtxMisses = 0;
+        task.updatedAt = now();
+        s.updateTask(task);
+        lastSceneReadAt.delete(id);
+        return { taskId: id, response: { task: projectTask(task) } };
+      });
+      if (!result.duplicate) wake();
+      return result;
+    },
+
+    cancel(taskId: string, body: unknown, session: string) {
+      checkSession(session);
+      const s = requireStore();
+      const id = text(taskId, '任务编号', UUID);
+      const raw = exactKeys(body, ['requestId']);
+      const requestId = text(raw.requestId, '请求编号', UUID);
+      const result = withCommand<{ task: UnwindTaskView }>(s, 'cancel', requestId, { taskId: id, session }, () => {
+        const task = s.getTask(id);
+        if (!task) throw new ContractError(404, 'not_found', '找不到该拆单平仓任务');
+        if (TERMINAL_UNWIND_TASKS.has(task.status)) return { taskId: id, response: { task: projectTask(task) } };
+        const hasOpen = s.listOpenOrders(id).length > 0;
+        if (hasOpen) {
+          task.status = 'stopping';
+          task.reason = '操作者请求结束，正在撤销挂单';
+        } else {
+          const at = now();
+          task.status = 'canceled';
+          task.closedAt = at;
+          task.reason = '操作者手动结束任务';
+        }
+        task.updatedAt = now();
+        s.updateTask(task);
+        return { taskId: id, response: { task: projectTask(task) } };
+      });
+      if (!result.duplicate) wake();
+      return result;
+    },
+
+    failure(error: unknown) {
+      if (error instanceof ContractError) return { status: error.status, body: { code: error.code, message: error.message }, internal: false };
+      if (error instanceof VenueError) return { status: 502, body: { code: 'venue_error', message: error.message }, internal: false };
+      return { status: 500, body: { code: 'internal', message: '双边拆单模块内部错误' }, internal: true };
+    },
+  };
+
+  async function shutdown(waitMs = 10_000): Promise<void> {
+    draining = true;
+    wake();
+    const deadline = Date.now() + waitMs;
+    while (runningLoop && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (!store) return;
+    const s = store;
+    if (isWriterActive()) {
+      for (const task of s.listActiveTasks()) {
+        for (const order of s.listOpenOrders(task.id)) {
+          if (order.state !== 'open' && order.state !== 'canceling') continue;
+          if (Date.now() >= deadline) break;
+          try {
+            const res = await trading.cancelOrder(order.accountId, order.symbol, order.clientOrderId, {
+              signal: AbortSignal.timeout(Math.min(SHUTDOWN_CANCEL_TIMEOUT_MS, Math.max(500, deadline - Date.now()))),
+              beforeSend: assertWriter,
+            });
+            if ('missing' in res) {
+              await settleOneOrder(s, task, order);
+            } else {
+              s.tx(() => {
+                const cur = s.getOrder(order.clientOrderId);
+                if (!cur || cur.settled) return;
+                const applied = applyReportToOrder(cur, res, now());
+                s.updateOrder(applied.order);
+                const latest = s.getTask(task.id);
+                if (latest) { recomputeLegTotals(s, latest, cur.leg); s.updateTask(latest); }
+              });
+            }
+          } catch (error) {
+            log(`停服撤单失败（${order.clientOrderId}）：${errText(error)}`);
+          }
+        }
+        const at = now();
+        let failedNotice: string | null = null;
+        s.tx(() => {
+          const cur = s.getTask(task.id);
+          if (!cur || TERMINAL_UNWIND_TASKS.has(cur.status)) return;
+          const remaining = s.listOpenOrders(task.id).length;
+          if (cur.status === 'running' || cur.status === 'pausing') {
+            if (remaining === 0) {
+              cur.status = 'paused';
+              cur.reason = '服务停止，已撤销挂单';
+            } else {
+              cur.status = 'pausing';
+              cur.reason = '服务停止期间仍有未结清挂单，重启后继续核对撤单';
+              failedNotice = `【双边拆单停服告警】配对 ${cur.pairId} ${cur.symbol} 停服撤单未全部结清（余 ${remaining} 笔）`;
+            }
+            cur.updatedAt = at;
+            s.updateTask(cur);
+          }
+        });
+        if (failedNotice) notify(failedNotice);
+      }
+    }
+    unsubscribeOrders();
+    store.close();
+    store = null;
+  }
+
+  return {
+    views,
+    tick,
+    beginStop() { draining = true; wake(); },
+    async loop(context: { stopped(): boolean; pause(ms: number): Promise<void> }): Promise<void> {
+      runningLoop = true;
+      try {
+        while (!context.stopped() && !draining) {
+          await tick();
+          if (context.stopped() || draining) break;
+          await pauseFor(nextWaitMs(), context.stopped);
+        }
+      } finally {
+        runningLoop = false;
+      }
+      await shutdown(10_000);
+    },
+    shutdown,
+    close() {
+      unsubscribeOrders();
+      store?.close();
+      store = null;
+    },
+  };
+}

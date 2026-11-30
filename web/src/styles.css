@@ -385,3 +385,18 @@ span.news-coin{cursor:default}
   .chain-arb-page .facts{grid-template-columns:max-content minmax(0,1fr);gap:var(--space-xs) var(--space-md)}
   .chain-arb-page .facts dd{margin:0}
 }
+
+/* 本服务：ASTER 双边挂单平仓（错价 GTX），沿用工作台 pair-adl-summary 与 pair-settings-form 令牌。 */
+.aster-desk .pair-unwind-panel .pair-settings-form{padding:12px 14px 14px}
+.aster-desk .pair-unwind-panel .execution-live-state{padding:10px 14px 10px;border-bottom:1px solid var(--border)}
+.aster-desk .pair-unwind-panel .unwind-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;border-bottom:1px solid var(--border);background:var(--border)}
+.aster-desk .pair-unwind-panel .unwind-summary>div{display:flex;flex-direction:column;gap:2px;min-width:0;padding:10px 14px;background:var(--card)}
+.aster-desk .pair-unwind-panel .unwind-summary span{font-size:11px;color:var(--subtle-foreground)}
+.aster-desk .pair-unwind-panel .unwind-summary strong{font-size:13px;overflow-wrap:anywhere}
+.aster-desk .pair-unwind-panel .unwind-summary small{font-size:11px}
+.aster-desk .pair-unwind-panel .unwind-orders-history,.aster-desk .pair-unwind-panel .unwind-recent-tasks{border:0;border-top:1px solid var(--border);border-radius:0}
+.aster-desk .pair-unwind-panel .unwind-orders-history>summary,.aster-desk .pair-unwind-panel .unwind-recent-tasks>summary{padding:10px 14px;font-size:12px;font-weight:600}
+@media(max-width:760px){
+  .aster-desk .pair-unwind-panel .unwind-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aster-desk .pair-unwind-panel .pair-settings-form .settings-form-grid{grid-template-columns:minmax(0,1fr)}
+}

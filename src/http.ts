@@ -30,6 +30,7 @@ import { DexOutcomeUnknown } from './dex/ipc.ts';
 import type { DexForward } from './service/dex.ts';
 import type { MevViews } from './service/mev.ts';
 import type { FundingBookViews } from './service/fundingbook.ts';
+import type { UnwindViews } from './aster/unwind.ts';
 import { AssetConflict } from './asset/sync-lock.ts';
 import { AssetInputError, INPUT_INVALID } from './asset/validation.ts';
 import { AssetBackupError } from './asset/source-import.ts';
@@ -47,6 +48,7 @@ const ADL_CONFIG_PATH = /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/config$/;
 const ADL_RESTART_PATH = /^\/api\/adl\/incidents\/([0-9a-f-]{36})\/restart$/;
 const PAIR_READ_PATH = /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/(balances|history)$/;
 const ADL_HISTORY_PATH = /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/incidents$/;
+const UNWIND_ACTION_PATH = /^\/api\/aster\/unwind\/([0-9a-f-]{36})\/(pause|resume|cancel)$/i;
 const TRANSFER_PAGE_MAX = 50, ADL_PAGE_MAX = 20;
 const MONITOR_PATHS = new Set(['/api/monitor/state', '/api/monitor/anthropic/quote', '/api/monitor/anthropic/candles', '/api/monitor/oil/quote', '/api/monitor/oil/candles', '/api/monitor/goldoil/quote', '/api/monitor/goldoil/candles', '/api/monitor/hynix/quote', '/api/monitor/hynix/candles']);
 const MONITOR_NAMES = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差' } as const;
@@ -202,6 +204,8 @@ export interface ServiceViews {
   mev?: MevViews;
   /** 资金费组合（service/fundingbook.ts，docs/fundingbook.md）；执行服务总是提供，默认不启用。 */
   fundingbook?: FundingBookViews;
+  /** ASTER 配对双边错价 GTX 拆单平仓（aster/unwind.ts，docs/aster-unwind.md）。 */
+  asterUnwind?: UnwindViews;
 }
 
 /** accessToken is exchanged at /login for a session of its own, as is the password (sessions.ts). */
@@ -1049,6 +1053,33 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         if (error instanceof ContractError) throw error;
         const failure = fundingbook.failure(error);
         if (failure.internal) process.stderr.write(`资金费组合接口 ${path} 出错：${error instanceof Error ? error.message.slice(0, 200) : '未知错误'}\n`);
+        return send(response, failure.status, failure.body);
+      }
+      return send(response, 404, { code: 'not_found', message: '不存在' });
+    }
+    if (url.pathname === '/api/aster/unwind' || url.pathname.startsWith('/api/aster/unwind/')) {
+      if (!views?.asterUnwind) return send(response, 404, { code: 'not_found', message: '本服务未启用双边拆单平仓' });
+      const unwind = views.asterUnwind;
+      try {
+        if (request.method === 'GET' && url.pathname === '/api/aster/unwind/state') {
+          return send(response, 200, unwind.state(url.searchParams.get('pairId') ?? ''));
+        }
+        if (request.method === 'POST' && url.pathname === '/api/aster/unwind/preview') {
+          return send(response, 200, await unwind.preview(await readJson(request), sessionId(request)));
+        }
+        if (request.method === 'POST' && url.pathname === '/api/aster/unwind/start') {
+          return send(response, 200, unwind.start(await readJson(request), sessionId(request)));
+        }
+        const action = request.method === 'POST' ? UNWIND_ACTION_PATH.exec(url.pathname) : null;
+        if (action) {
+          const id = action[1]!;
+          const op = action[2]!.toLowerCase() as 'pause' | 'resume' | 'cancel';
+          return send(response, 200, unwind[op](id, await readJson(request), sessionId(request)));
+        }
+      } catch (error) {
+        if (error instanceof ContractError) throw error;
+        const failure = unwind.failure(error);
+        if (failure.internal) process.stderr.write(`ASTER 双边拆单接口出错：${error instanceof Error ? error.message.slice(0, 200) : '未知错误'}\n`);
         return send(response, failure.status, failure.body);
       }
       return send(response, 404, { code: 'not_found', message: '不存在' });

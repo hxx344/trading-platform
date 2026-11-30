@@ -232,3 +232,11 @@
 - 录制上线前后 DEX 价差服务的事件循环延迟、`onTop` 判断耗时与内存占用有没有变化。
 - `view=ticks` 读出的一档与同一时刻 `view=samples` 的 `aBid0`/`aAsk0`/`bBid0`/`bAsk0` 是否一致；`view=signals` 的条数与 `view=live` 跳过统计、`sources.push.recheck` 是否对得上。
 - 服务重启前后的缺口有多长（停止时最后不到一秒的行可能丢，重启后第一条由每秒核对补上）。
+
+## 待实测：ASTER 双边挂单平仓（GTX，[aster-unwind.md](aster-unwind.md)，v0.128.0）
+
+只在替身交易所（含跨子账号 STP 校验）与单元测试上验证过，尚未在真实 ASTER 账户上实盘挂单平仓。上线后先用小单量核对，结果回填本节与 [aster-unwind.md](aster-unwind.md)：
+
+- **GTX 与只减仓参数**：双向持仓（`LONG` / `SHORT`）不带 `reduceOnly`、单向持仓（`BOTH`）带 `reduceOnly=true` 的 `LIMIT + GTX` 委托在 `XAGUSD1` 上被交易所正常接受；触及对手盘时交易所是否稳定返回 `-5022` 或立即 `EXPIRED`。
+- **剥离己方深度与用户推送**：`ORDER_TRADE_UPDATE` 实时推送对 `unw-*` 限价成交与撤单的到达延时（能否在下一轮 3s 轮询前触发快速追平），以及 `-2011` 撤单查重在部分成交后撤单场景下的终态核对。
+- **多轮平仓实现价差**：在欧美白银时段用小单跑数批 `XAGUSD1` 拆单，核对页面展示的双边成交均价、实现价差与账户 `positionRisk`/成交流水的一致性，以及 120s 出口 IP 请求权重余量（确认不挤占保证金划转与 ADL 预留）。

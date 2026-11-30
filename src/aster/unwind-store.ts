@@ -1,0 +1,230 @@
+// Dedicated SQLite persistence for ASTER bilateral GTX unwind (aster-unwind.sqlite).
+// Intentionally separated from executor-live.sqlite so rolling back to v0.127.1 never hits schema_newer.
+import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import type { AdlPositionSide } from '../adl-contracts.ts';
+import type { UnwindConfig, UnwindLeg, UnwindOrderState, UnwindTaskStatus } from './unwind-contracts.ts';
+
+export const UNWIND_DB_FILE = 'aster-unwind.sqlite';
+const UNWIND_SCHEMA_VERSION = 1;
+const RETENTION_MS = 90 * 86_400_000;
+
+export interface UnwindLegRecord {
+  accountId: string;
+  pairSide: 'long' | 'short';
+  positionSide: AdlPositionSide;
+  initialQty: string;
+  targetQty: string;
+  actualQty: string;
+  filledAtActualQty: string;
+  filledQty: string;
+  filledNotional: string;
+  pauseReason: string | null;
+}
+
+export interface UnwindMarketSnapshot {
+  extBid: string | null;
+  extBidQty: string | null;
+  extAsk: string | null;
+  extAskQty: string | null;
+  at: number;
+}
+
+export interface UnwindTaskRecord {
+  id: string;
+  pairId: string;
+  symbol: string;
+  quoteAsset: string;
+  tickSize: string;
+  quantityStep: string;
+  minQuantity: string;
+  maxQuantity: string;
+  minNotional: string;
+  minPrice: string;
+  maxPrice: string;
+  status: UnwindTaskStatus;
+  config: UnwindConfig;
+  sellLong: UnwindLegRecord;
+  buyShort: UnwindLegRecord;
+  market: UnwindMarketSnapshot | null;
+  reason: string | null;
+  consecutiveGtxMisses: number;
+  lastSceneAt: number;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+export interface UnwindOrderRecord {
+  clientOrderId: string;
+  taskId: string;
+  leg: UnwindLeg;
+  accountId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  positionSide: AdlPositionSide;
+  price: string;
+  quantity: string;
+  orderId: string | null;
+  filledQuantity: string;
+  averagePrice: string | null;
+  state: UnwindOrderState;
+  settled: boolean;
+  cancels: number;
+  cancelNotSentSince: number | null;
+  queries: number;
+  unknownMissingReads: number;
+  note: string | null;
+  preparedAt: number;
+  sentAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UnwindCommandRow {
+  requestId: string;
+  kind: string;
+  digest: string;
+  taskId: string;
+  acceptedAt: number;
+  responseJson: string;
+}
+
+export const commandDigest = (payload: unknown): string => createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+
+export interface UnwindStore {
+  readonly db: DatabaseSync;
+  tx<T>(fn: () => T): T;
+  getTask(id: string): UnwindTaskRecord | null;
+  getActiveTaskForPair(pairId: string): UnwindTaskRecord | null;
+  listActiveTasks(): UnwindTaskRecord[];
+  listTasksForPair(pairId: string, limit?: number): UnwindTaskRecord[];
+  insertTask(task: UnwindTaskRecord): void;
+  updateTask(task: UnwindTaskRecord): void;
+  getOrder(clientOrderId: string): UnwindOrderRecord | null;
+  listOpenOrders(taskId: string): UnwindOrderRecord[];
+  listTaskOrders(taskId: string, limit?: number): UnwindOrderRecord[];
+  insertOrder(order: UnwindOrderRecord): void;
+  updateOrder(order: UnwindOrderRecord): void;
+  getCommand(requestId: string): UnwindCommandRow | null;
+  saveCommand(row: UnwindCommandRow): void;
+  prune(cutoff?: number): void;
+  close(): void;
+}
+
+export function openUnwindStore(dir: string): UnwindStore {
+  const db = new DatabaseSync(join(dir, UNWIND_DB_FILE));
+  try {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+    const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    if (currentVersion > UNWIND_SCHEMA_VERSION) throw new Error(`拆单数据库版本 ${currentVersion} 高于当前程序支持的版本`);
+    if (currentVersion === 0) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS unwind_tasks (
+          id TEXT PRIMARY KEY,
+          pair_id TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          status TEXT NOT NULL,
+          final INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          json TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS unwind_tasks_active_pair ON unwind_tasks(pair_id) WHERE final = 0;
+        CREATE INDEX IF NOT EXISTS unwind_tasks_pair_created ON unwind_tasks(pair_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS unwind_orders (
+          client_order_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES unwind_tasks(id),
+          leg TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          settled INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS unwind_orders_task ON unwind_orders(task_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS unwind_orders_open ON unwind_orders(task_id) WHERE settled = 0;
+
+        CREATE TABLE IF NOT EXISTS unwind_commands (
+          request_id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          accepted_at INTEGER NOT NULL,
+          response_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS unwind_commands_accepted ON unwind_commands(accepted_at);
+        PRAGMA user_version = ${UNWIND_SCHEMA_VERSION};
+      `);
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+
+  const tx = <T>(fn: () => T): T => {
+    if (db.isTransaction) throw new Error('不允许嵌套事务');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      db.exec('COMMIT');
+      return res;
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+
+  const isFinal = (status: UnwindTaskStatus): number => (status === 'completed' || status === 'canceled' ? 1 : 0);
+  const parseTask = (row: { json: string } | undefined): UnwindTaskRecord | null => (row ? JSON.parse(row.json) as UnwindTaskRecord : null);
+  const parseOrder = (row: { json: string } | undefined): UnwindOrderRecord | null => (row ? JSON.parse(row.json) as UnwindOrderRecord : null);
+
+  return {
+    db,
+    tx,
+    getTask: id => parseTask(db.prepare('SELECT json FROM unwind_tasks WHERE id = ?').get(id) as { json: string } | undefined),
+    getActiveTaskForPair: pairId => parseTask(db.prepare('SELECT json FROM unwind_tasks WHERE pair_id = ? AND final = 0').get(pairId) as { json: string } | undefined),
+    listActiveTasks: () => (db.prepare('SELECT json FROM unwind_tasks WHERE final = 0 ORDER BY created_at ASC').all() as { json: string }[]).map(row => JSON.parse(row.json) as UnwindTaskRecord),
+    listTasksForPair: (pairId, limit = 15) => (db.prepare('SELECT json FROM unwind_tasks WHERE pair_id = ? ORDER BY created_at DESC LIMIT ?').all(pairId, limit) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindTaskRecord),
+    insertTask(task) {
+      db.prepare('INSERT INTO unwind_tasks (id, pair_id, symbol, status, final, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(task.id, task.pairId, task.symbol, task.status, isFinal(task.status), task.createdAt, task.updatedAt, JSON.stringify(task));
+    },
+    updateTask(task) {
+      db.prepare('UPDATE unwind_tasks SET status = ?, final = ?, updated_at = ?, json = ? WHERE id = ?')
+        .run(task.status, isFinal(task.status), task.updatedAt, JSON.stringify(task), task.id);
+    },
+    getOrder: clientOrderId => parseOrder(db.prepare('SELECT json FROM unwind_orders WHERE client_order_id = ?').get(clientOrderId) as { json: string } | undefined),
+    listOpenOrders: taskId => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND settled = 0 ORDER BY created_at ASC').all(taskId) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
+    listTaskOrders: (taskId, limit = 50) => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? ORDER BY created_at DESC LIMIT ?').all(taskId, limit) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
+    insertOrder(order) {
+      db.prepare('INSERT INTO unwind_orders (client_order_id, task_id, leg, account_id, state, settled, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(order.clientOrderId, order.taskId, order.leg, order.accountId, order.state, order.settled ? 1 : 0, order.createdAt, order.updatedAt, JSON.stringify(order));
+    },
+    updateOrder(order) {
+      db.prepare('UPDATE unwind_orders SET state = ?, settled = ?, updated_at = ?, json = ? WHERE client_order_id = ?')
+        .run(order.state, order.settled ? 1 : 0, order.updatedAt, JSON.stringify(order), order.clientOrderId);
+    },
+    getCommand(requestId) {
+      const row = db.prepare('SELECT request_id AS requestId, kind, digest, task_id AS taskId, accepted_at AS acceptedAt, response_json AS responseJson FROM unwind_commands WHERE request_id = ?').get(requestId) as UnwindCommandRow | undefined;
+      return row ?? null;
+    },
+    saveCommand(row) {
+      db.prepare('INSERT INTO unwind_commands (request_id, kind, digest, task_id, accepted_at, response_json) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(row.requestId, row.kind, row.digest, row.taskId, row.acceptedAt, row.responseJson);
+    },
+    prune(cutoff = Date.now() - RETENTION_MS) {
+      tx(() => {
+        db.prepare('DELETE FROM unwind_orders WHERE task_id IN (SELECT id FROM unwind_tasks WHERE final = 1 AND updated_at < ?)').run(cutoff);
+        db.prepare('DELETE FROM unwind_tasks WHERE final = 1 AND updated_at < ?').run(cutoff);
+        db.prepare('DELETE FROM unwind_commands WHERE accepted_at < ?').run(cutoff);
+      });
+    },
+    close() {
+      if (db.isOpen) db.close();
+    },
+  };
+}

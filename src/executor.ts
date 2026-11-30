@@ -2537,6 +2537,9 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     transferPairs: transfers.pairs,
     /** Each readable pair's switch and stored settings only, without the balances, open transfer or blocks of a pair view. */
     transferPairSettings: (): { id: string; enabled: boolean; config: TransferConfig }[] => transfers.records().map(pair => ({ id: pair.id, enabled: pair.enabled, config: pair.config })),
+    /** Unmasked pair records for internal service-level engines (e.g. bilateral GTX unwind). */
+    transferPairAccounts: (): { id: string; enabled: boolean; mainAccountId: string; long: string; short: string }[] =>
+      transfers.records().map(pair => ({ id: pair.id, enabled: pair.enabled, mainAccountId: pair.mainAccountId, long: pair.long, short: pair.short })),
     /** Unmasked accounts of the pairs that may still write: enabled, or with an ADL incident not yet finished. */
     writableAccounts: (): string[] => [...new Set(transfers.records().filter(pair => pair.enabled || adl.busy(pair.id) !== null).flatMap(pair => [pair.mainAccountId, pair.long, pair.short]))],
     corruptTransferPairs: transfers.corruptPairs,

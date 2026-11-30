@@ -1,13 +1,16 @@
 // Real ASTER trading connector for the ADL emergency handling and the read-only position display. Every call is made
 // with the named sub-account's own API wallet. Endpoints, weights, the reduce-only rule and the ADL evidence fields
 // mirror the workbench's Python implementation (modules/aster/trading/adl.py, adl_exchange.py, adl_events.py).
-import { VenueError, type CallOptions, type SendOptions } from '../connector.ts';
+import { VenueError, type CallOptions, type SendOptions, type VenueErrorKind } from '../connector.ts';
 import { ADL_CLIENT_ID, type AdlCapabilities, type AdlConnector, type AdlOrderRequest } from '../adl-contracts.ts';
 import type { AsterPositionsConnector } from '../positions.ts';
 import { cmp, decimal, isZero } from '../decimal.ts';
 import { isRecord } from '../live/http.ts';
 import { ShapeError, describe, identifier, list, record } from '../live/values.ts';
-import { classify, ORDER_REJECTIONS, TRANSFER_REJECTIONS, type AsterClient, type AsterCredentials, type Failure, type Priority } from './client.ts';
+import {
+  CANCEL_UNKNOWN_ORDER_CODE, classify, ORDER_REJECTIONS, TRANSFER_REJECTIONS, UNWIND_ORDER_REJECTIONS,
+  type AsterClient, type AsterCredentials, type Failure, type Priority,
+} from './client.ts';
 
 /** forceOrders answers at most this many rows per page (weight 50). */
 export const FORCE_ORDER_PAGE = 100;
@@ -25,7 +28,16 @@ export interface AsterTradingOptions {
   now?: () => number;
 }
 
+export class AsterOrderError extends VenueError {
+  readonly venueCode: number | null;
+  constructor(kind: VenueErrorKind, message: string, venueCode: number | null = null) {
+    super(kind, message);
+    this.venueCode = venueCode;
+  }
+}
+
 const fail = (failure: Failure, write: boolean): VenueError => new VenueError(write ? (failure.kind === 'rejected' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
+const failOrder = (failure: Failure): AsterOrderError => new AsterOrderError(failure.kind === 'rejected' ? 'rejected' : 'uncertain', failure.message, failure.code);
 function num(value: unknown, name: string, sign: 'any' | 'nonnegative' | 'positive' = 'nonnegative'): string {
   const textual = typeof value === 'number' && Number.isFinite(value) && !/e/i.test(String(value)) ? String(value) : value;
   try { if (typeof textual !== 'string') throw new Error(); return decimal(textual, sign); } catch { throw new ShapeError(`${name}无效`); }
@@ -38,6 +50,142 @@ function time(value: unknown, name: string): number {
 const price = (value: unknown, name: string): string | null => { if (value === undefined || value === null || value === '') return null; const parsed = num(value, name); return isZero(parsed) ? null : parsed; };
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'BUY' ? 'buy' : value === 'SELL' ? 'sell' : (() => { throw new ShapeError('买卖方向无效'); })();
 const positionSideOf = (value: unknown): 'LONG' | 'SHORT' | 'BOTH' => value === 'LONG' || value === 'SHORT' || value === 'BOTH' ? value : (() => { throw new ShapeError('持仓方向无效'); })();
+
+export type LimitOrderStatus = 'new' | 'partially-filled' | 'filled' | 'canceled' | 'expired' | 'rejected';
+
+export interface LimitOrderRequest {
+  clientOrderId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  price: string;
+  quantity: string;
+}
+
+export interface LimitOrderReport {
+  clientOrderId: string;
+  orderId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  price: string | null;
+  quantity: string;
+  filledQuantity: string;
+  averagePrice: string | null;
+  status: LimitOrderStatus;
+  updateTime: number;
+}
+
+export interface LimitMarketRule {
+  symbol: string;
+  tickSize: string;
+  minPrice: string;
+  maxPrice: string;
+  quantityStep: string;
+  minQuantity: string;
+  maxQuantity: string;
+  minNotional: string;
+  quoteAsset: string;
+  tradable: boolean;
+}
+
+export interface AsterDepth {
+  symbol: string;
+  bids: [string, string][];
+  asks: [string, string][];
+  lastUpdateId: number | null;
+  venueTime: number;
+  receivedAt: number;
+}
+
+export interface OpenOrderSummary {
+  symbol: string;
+  clientOrderId: string;
+  orderId: string;
+  side: 'buy' | 'sell';
+  positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  price: string | null;
+  quantity: string;
+  filledQuantity: string;
+  status: LimitOrderStatus;
+}
+
+/** One limit order answer in the bilateral unwind's report shape (kept separate from ADL orderReport). */
+export function limitOrderReport(data: unknown): LimitOrderReport {
+  const row = record(data, '限价委托回报');
+  const status = ORDER_STATUS[String(row.status)];
+  if (!status) throw new ShapeError('委托状态无效');
+  const filledQuantity = num(row.executedQty, '成交数量');
+  return {
+    clientOrderId: typeof row.clientOrderId === 'string' ? row.clientOrderId : '',
+    orderId: identifier(row.orderId, '交易所订单号'),
+    symbol: typeof row.symbol === 'string' ? row.symbol : '',
+    side: sideOf(row.side),
+    positionSide: positionSideOf(row.positionSide),
+    price: price(row.price, '委托限价'),
+    quantity: num(row.origQty, '委托数量', 'positive'),
+    filledQuantity,
+    averagePrice: isZero(filledQuantity) ? null : price(row.avgPrice, '成交均价'),
+    status,
+    updateTime: time(row.updateTime ?? row.time, '委托更新时间'),
+  };
+}
+
+/** An ORDER_TRADE_UPDATE push for a bilateral unwind order (`unw-*`), or null for any other event. */
+export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
+  if (!isRecord(event) || event.e !== 'ORDER_TRADE_UPDATE' || !isRecord(event.o)) return null;
+  const order = event.o;
+  const clientId = order.c;
+  if (typeof clientId !== 'string' || !clientId.startsWith('unw-')) return null;
+  const status = ORDER_STATUS[String(order.X)];
+  if (!status) return null;
+  try {
+    const filledQuantity = num(order.z, '累计成交');
+    const created = time(order.T ?? event.T ?? event.E ?? 0, '委托时间');
+    const updated = Math.max(created, time(event.T ?? event.E ?? order.T ?? 0, '事件时间'));
+    return {
+      clientOrderId: clientId,
+      orderId: identifier(order.i, '委托订单号'),
+      symbol: typeof order.s === 'string' ? order.s : '',
+      side: sideOf(order.S),
+      positionSide: positionSideOf(order.ps),
+      price: price(order.p, '委托限价'),
+      quantity: num(order.q, '委托数量', 'positive'),
+      filledQuantity,
+      averagePrice: isZero(filledQuantity) ? null : price(order.ap, '成交均价'),
+      status,
+      updateTime: updated,
+    };
+  } catch { return null; }
+}
+
+/** Price, lot and min-notional filters for LIMIT + GTX orders. */
+export function limitMarketRule(row: Record<string, unknown>): Omit<LimitMarketRule, 'symbol' | 'quoteAsset' | 'tradable'> {
+  const filters = new Map<string, Record<string, unknown>>();
+  for (const item of list(row.filters, '交易过滤器', 100)) {
+    const filter = record(item, '交易过滤器');
+    if (typeof filter.filterType !== 'string' || filters.has(filter.filterType)) throw new ShapeError('交易过滤器无效或重复');
+    filters.set(filter.filterType, filter);
+  }
+  const priceFilter = filters.get('PRICE_FILTER');
+  if (!priceFilter) throw new ShapeError('缺少价格过滤器');
+  const tickSize = num(priceFilter.tickSize, '价格步长', 'positive');
+  const minPrice = price(priceFilter.minPrice, '最小价格') ?? tickSize;
+  const maxPrice = price(priceFilter.maxPrice, '最大价格') ?? '1000000000';
+  if (cmp(minPrice, maxPrice) > 0) throw new ShapeError('价格上下限无效');
+  const lot = filters.get('LOT_SIZE');
+  if (!lot) throw new ShapeError('缺少数量过滤器');
+  const quantityStep = num(lot.stepSize, '数量步长', 'positive');
+  const rawMin = num(lot.minQty, '最小数量', 'nonnegative');
+  if (!isZero(rawMin) && !isMultipleOf(rawMin, quantityStep)) throw new ShapeError('数量下限与步长不对齐');
+  const minQuantity = cmp(rawMin, quantityStep) >= 0 ? rawMin : quantityStep;
+  const maxQuantity = num(lot.maxQty, '最大数量', 'positive');
+  if (cmp(minQuantity, maxQuantity) > 0) throw new ShapeError('最小数量大于最大数量');
+  const minNotionalFilter = filters.get('MIN_NOTIONAL');
+  const rawNotional = minNotionalFilter?.notional ?? minNotionalFilter?.minNotional;
+  const minNotional = rawNotional === undefined || rawNotional === null || rawNotional === '' ? '0' : num(rawNotional, '最小名义金额', 'nonnegative');
+  return { tickSize, minPrice, maxPrice, quantityStep, minQuantity, maxQuantity, minNotional };
+}
 
 /** One order answer in the executor's report shape. */
 export function orderReport(data: unknown): Record<string, unknown> {
@@ -136,6 +284,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
   private readonly credentials: (accountId: string) => AsterCredentials;
   private readonly now: () => number;
   private readonly listeners = new Set<(accountId: string, row: unknown) => void>();
+  private readonly orderListeners = new Set<(accountId: string, row: LimitOrderReport) => void>();
   private exchangeInfo: { at: number; symbols: Map<string, Record<string, unknown>> } | null = null;
   constructor({ client, credentials, now = Date.now }: AsterTradingOptions) {
     this.client = client; this.credentials = credentials; this.now = now;
@@ -236,10 +385,10 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
     }), false);
   }
 
-  async rule(symbol: string, { signal }: CallOptions): Promise<unknown> {
+  private async loadExchangeInfo(priority: Priority, signal: AbortSignal): Promise<Map<string, Record<string, unknown>>> {
     const at = this.now();
     if (!this.exchangeInfo || at - this.exchangeInfo.at >= RULE_TTL_MS || at < this.exchangeInfo.at) {
-      const reply = await this.client.public('/fapi/v3/exchangeInfo', {}, 1, 'adl', signal);
+      const reply = await this.client.public('/fapi/v3/exchangeInfo', {}, 1, priority, signal);
       const failure = classify(reply, TRANSFER_REJECTIONS, this.client.requestBudget, 'exchangeInfo');
       if (failure) throw fail(failure, false);
       const symbols = this.shaped(() => {
@@ -254,7 +403,12 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
       // Cached for RULE_TTL_MS from the read's start; a failed or malformed read is never cached.
       this.exchangeInfo = { at, symbols };
     }
-    const row = this.exchangeInfo.symbols.get(symbol);
+    return this.exchangeInfo.symbols;
+  }
+
+  async rule(symbol: string, { signal }: CallOptions): Promise<unknown> {
+    const symbols = await this.loadExchangeInfo('adl', signal);
+    const row = symbols.get(symbol);
     if (!row) throw new VenueError('read-failed', `ASTER 没有 ${symbol} 合约`);
     return this.shaped(() => {
       const types = row.orderTypes ?? row.OrderType;
@@ -262,6 +416,110 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
       if (typeof row.quoteAsset !== 'string') throw new ShapeError(`${symbol} 计价资产无效`);
       return { symbol, ...marketRule(row), tradable: row.status === 'TRADING' && types.includes('MARKET'), quoteAsset: row.quoteAsset };
     }, false);
+  }
+
+  /** Contract rules for LIMIT + GTX orders (normal priority, never spends the ADL reserve). */
+  async limitRule(symbol: string, { signal }: CallOptions): Promise<LimitMarketRule> {
+    const symbols = await this.loadExchangeInfo('normal', signal);
+    const row = symbols.get(symbol);
+    if (!row) throw new VenueError('read-failed', `ASTER 没有 ${symbol} 合约`);
+    return this.shaped(() => {
+      const types = row.orderTypes ?? row.OrderType;
+      if (!Array.isArray(types) || types.some(kind => typeof kind !== 'string')) throw new ShapeError(`${symbol} 委托类型无效`);
+      const tif = row.timeInForce;
+      if (tif !== undefined && (!Array.isArray(tif) || tif.some(kind => typeof kind !== 'string'))) throw new ShapeError(`${symbol} 有效方式无效`);
+      if (typeof row.quoteAsset !== 'string') throw new ShapeError(`${symbol} 计价资产无效`);
+      const supportsGtx = !Array.isArray(tif) || tif.length === 0 || tif.includes('GTX');
+      return {
+        symbol,
+        ...limitMarketRule(row),
+        tradable: row.status === 'TRADING' && types.includes('LIMIT') && supportsGtx,
+        quoteAsset: row.quoteAsset,
+      };
+    }, false);
+  }
+
+  /** Public order book depth for one symbol (normal priority). */
+  async depth(symbol: string, limit: number, { signal }: CallOptions): Promise<AsterDepth> {
+    const size = Math.min(Math.max(1, Math.trunc(limit)), 100);
+    const startedAt = this.now();
+    const reply = await this.client.public('/fapi/v3/depth', { symbol, limit: String(size) }, 2, 'normal', signal);
+    const failure = classify(reply, TRANSFER_REJECTIONS, this.client.requestBudget, 'depth');
+    if (failure) throw fail(failure, false);
+    return this.shaped(() => {
+      const row = record(reply.data, '深度盘口');
+      const side = (entries: unknown, label: string): [string, string][] => list(entries, label, 1_000).map(pair => {
+        if (!Array.isArray(pair) || pair.length < 2) throw new ShapeError(`${label}档位无效`);
+        return [num(pair[0], `${label}价格`, 'positive'), num(pair[1], `${label}数量`, 'positive')];
+      });
+      const lastIdRaw = row.lastUpdateId;
+      const lastUpdateId = lastIdRaw === undefined || lastIdRaw === null ? null : time(lastIdRaw, '深度序号');
+      return {
+        symbol,
+        bids: side(row.bids, '买盘'),
+        asks: side(row.asks, '卖盘'),
+        lastUpdateId,
+        venueTime: time(row.T ?? row.E ?? 0, '盘口时间'),
+        receivedAt: startedAt,
+      };
+    }, false);
+  }
+
+  /** Open orders of one symbol (normal priority, weight 1). */
+  async openOrdersFor(accountId: string, symbol: string, { signal }: CallOptions): Promise<OpenOrderSummary[]> {
+    const rows = await this.read(accountId, '/fapi/v3/openOrders', { symbol }, 1, signal, 'normal');
+    return this.shaped(() => list(rows, '挂单列表', 10_000).map(row => {
+      const item = record(row, '挂单');
+      if (typeof item.symbol !== 'string' || typeof item.clientOrderId !== 'string') throw new ShapeError('挂单缺少合约或客户订单号');
+      const status = ORDER_STATUS[String(item.status ?? 'NEW')];
+      if (!status) throw new ShapeError('挂单状态无效');
+      return {
+        symbol: item.symbol,
+        clientOrderId: item.clientOrderId,
+        orderId: identifier(item.orderId, '交易所订单号'),
+        side: sideOf(item.side),
+        positionSide: positionSideOf(item.positionSide),
+        price: price(item.price, '委托限价'),
+        quantity: num(item.origQty, '委托数量', 'positive'),
+        filledQuantity: num(item.executedQty ?? '0', '成交数量'),
+        status,
+      };
+    }), false);
+  }
+
+  /** Post-only (GTX) reduce-only limit order (normal priority). */
+  async placeLimit(accountId: string, request: LimitOrderRequest, { signal, beforeSend }: SendOptions): Promise<LimitOrderReport> {
+    const params: Record<string, string> = {
+      symbol: request.symbol,
+      side: request.side === 'buy' ? 'BUY' : 'SELL',
+      positionSide: request.positionSide,
+      type: 'LIMIT',
+      timeInForce: 'GTX',
+      price: request.price,
+      quantity: request.quantity,
+      newClientOrderId: request.clientOrderId,
+      newOrderRespType: 'RESULT',
+      ...(request.positionSide === 'BOTH' ? { reduceOnly: 'true' } : {}),
+    };
+    const reply = await this.client.signed(this.creds(accountId, true), { method: 'POST', path: '/fapi/v3/order', params, weight: 1, priority: 'normal', withUser: true }, { signal, beforeSend });
+    const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '限价下单');
+    if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
+    return this.shaped(() => limitOrderReport(reply.data), true);
+  }
+
+  /** Query one limit order by clientOrderId (normal priority); null if venue answers -2013. */
+  async queryOrder(accountId: string, symbol: string, clientOrderId: string, { signal }: CallOptions): Promise<LimitOrderReport | null> {
+    const data = await this.read(accountId, '/fapi/v3/order', { symbol, origClientOrderId: clientOrderId }, 1, signal, 'normal');
+    return data === null ? null : this.shaped(() => limitOrderReport(data), false);
+  }
+
+  /** Cancel one limit order by clientOrderId (normal priority); -2011 means already finished on venue. */
+  async cancelOrder(accountId: string, symbol: string, clientOrderId: string, { signal, beforeSend }: SendOptions): Promise<{ missing: true } | LimitOrderReport> {
+    const reply = await this.client.signed(this.creds(accountId, true), { method: 'DELETE', path: '/fapi/v3/order', params: { symbol, origClientOrderId: clientOrderId }, weight: 1, priority: 'normal', withUser: true }, { signal, beforeSend });
+    const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '限价撤单');
+    if (failure?.code === CANCEL_UNKNOWN_ORDER_CODE) return { missing: true };
+    if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
+    return this.shaped(() => limitOrderReport(reply.data), true);
   }
 
   /** Hedge mode reduces through positionSide alone (ASTER refuses reduceOnly there); one-way mode sends reduceOnly. */
@@ -298,9 +556,21 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
-  /** Feeds one raw user-stream message of an account; only ADL closes reach the listeners. */
+  subscribeOrders(listener: (accountId: string, row: LimitOrderReport) => void): () => void {
+    this.orderListeners.add(listener);
+    return () => { this.orderListeners.delete(listener); };
+  }
+  /** Feeds one raw user-stream message of an account; ADL closes go to ADL listeners, unwind updates to order listeners. */
   push(accountId: string, event: unknown): void {
     const row = streamEvidence(event);
     if (row) for (const listener of this.listeners) listener(accountId, row);
+    if (this.orderListeners.size) {
+      const order = orderStreamUpdate(event);
+      if (order) {
+        for (const listener of this.orderListeners) {
+          try { listener(accountId, order); } catch { /* keep stream isolation */ }
+        }
+      }
+    }
   }
 }

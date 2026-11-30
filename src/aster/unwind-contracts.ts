@@ -21,6 +21,7 @@ export const UNWIND_PREVIEW_TTL_MS = 30_000;
 export interface UnwindConfig {
   mode: UnwindMode;
   timeInForce: UnwindTimeInForce;
+  markGuard?: boolean;
   targetQty: string | null;
   clipQty: string;
   maxImbalanceQty: string;
@@ -49,6 +50,7 @@ export interface UnwindRuleBounds {
 export const DEFAULT_UNWIND_PARAMS = Object.freeze({
   mode: 'flatten' as UnwindMode,
   timeInForce: 'GTX' as UnwindTimeInForce,
+  markGuard: true,
   improveTicks: 1,
   skewTicks: 2,
   minGapTicks: 1,
@@ -56,9 +58,14 @@ export const DEFAULT_UNWIND_PARAMS = Object.freeze({
 });
 
 export function parseUnwindConfig(value: unknown, rule?: Pick<UnwindRuleBounds, 'quantityStep' | 'minQuantity' | 'maxQuantity'>): UnwindConfig {
-  const raw = exactKeys(value, ['mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs'], ['timeInForce']);
+  const raw = exactKeys(value, ['mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs'], ['timeInForce', 'markGuard']);
   const mode = oneOf(raw.mode, UNWIND_MODES, '平仓模式');
   const timeInForce: UnwindTimeInForce = raw.timeInForce === undefined ? 'GTX' : oneOf(raw.timeInForce, UNWIND_TIME_IN_FORCE, '挂单方式');
+  const markGuard = raw.markGuard === undefined
+    ? true
+    : typeof raw.markGuard === 'boolean'
+      ? raw.markGuard
+      : reject('invalid_value', '标记价防毒流须为布尔值', 400);
   let targetQty: string | null = null;
   if (raw.targetQty !== null && raw.targetQty !== undefined) {
     targetQty = decimalField(raw.targetQty, '目标平仓量');
@@ -80,11 +87,11 @@ export function parseUnwindConfig(value: unknown, rule?: Pick<UnwindRuleBounds, 
       if (cmp(targetQty, rule.minQuantity) < 0) reject('invalid_value', `目标平仓量不能小于最小下单量 ${rule.minQuantity}`, 400);
     }
   }
-  return { mode, timeInForce, targetQty, clipQty, maxImbalanceQty, improveTicks, skewTicks, minGapTicks, intervalMs };
+  return { mode, timeInForce, markGuard, targetQty, clipQty, maxImbalanceQty, improveTicks, skewTicks, minGapTicks, intervalMs };
 }
 
 export function parseUnwindPreviewRequest(value: unknown): UnwindPreviewInput {
-  const raw = exactKeys(value, ['pairId', 'symbol', 'mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs'], ['timeInForce']);
+  const raw = exactKeys(value, ['pairId', 'symbol', 'mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs'], ['timeInForce', 'markGuard']);
   const pairId = text(raw.pairId, '配对编号', PAIR_ID);
   const symbol = text(raw.symbol, '合约', ADL_SYMBOL);
   const { pairId: _p, symbol: _s, ...configRaw } = raw;
@@ -127,6 +134,7 @@ export interface QuoteLeg { price: string; quantity: string }
 export interface ComputeQuotesInput {
   extBid: string | null;
   extAsk: string | null;
+  markPrice?: string | null;
   tickSize: string;
   minPrice: string;
   maxPrice: string;
@@ -221,20 +229,61 @@ export function computeQuotes(input: ComputeQuotesInput): ComputeQuotesResult {
   const capU = units(maxImb);
   const effU = capU > 0n ? (absShiftU > capU ? capU : absShiftU) : 0n;
   const boost = effU > 0n && config.skewTicks > 0 ? Number(ceilDiv(BigInt(config.skewTicks) * effU, capU)) : 0;
-  const backoff = effU > 0n && config.skewTicks > 0 ? Number(floorDiv(BigInt(config.skewTicks) * effU, capU)) : 0;
+  const retreat = boost;
 
   let buyOffset = BigInt(config.improveTicks);
   let sellOffset = BigInt(config.improveTicks);
   if (shiftU > 0n) {
-    buyOffset = BigInt(config.improveTicks + (sellPick.qty ? boost : config.skewTicks));
-    sellOffset = BigInt(Math.max(0, config.improveTicks - backoff));
+    buyOffset = BigInt(config.improveTicks + boost);
+    sellOffset = BigInt(config.improveTicks - retreat);
   } else if (shiftU < 0n) {
-    sellOffset = BigInt(config.improveTicks + (buyPick.qty ? boost : config.skewTicks));
-    buyOffset = BigInt(Math.max(0, config.improveTicks - backoff));
+    sellOffset = BigInt(config.improveTicks + boost);
+    buyOffset = BigInt(config.improveTicks - retreat);
   }
 
   let buyU: bigint | null = buyPick.qty ? alignedBidU + buyOffset * tick : null;
   let sellU: bigint | null = sellPick.qty ? alignedAskU - sellOffset * tick : null;
+
+  const markGuardEnabled = config.markGuard !== false;
+  const markU = markGuardEnabled && input.markPrice && !isZero(input.markPrice) ? units(input.markPrice) : 0n;
+  const buyLagging = shiftU > 0n;
+  const sellLagging = shiftU < 0n;
+
+  if (markGuardEnabled && markU > 0n) {
+    if (buyU !== null) {
+      if (markU <= bidU) {
+        if (!buyLagging) {
+          buyU = null;
+          pauseReason.buy = pauseReason.buy ?? '标记价不高于外部买一，暂停买单防逆向成交';
+        } else if (buyU > alignedBidU) {
+          buyU = alignedBidU;
+        }
+      } else {
+        const maxMarkBuyU = buyLagging ? floorDiv(markU, tick) * tick : floorDiv(markU - 1n, tick) * tick;
+        if (buyU > maxMarkBuyU) buyU = maxMarkBuyU;
+      }
+    }
+    if (sellU !== null) {
+      if (markU >= askU) {
+        if (!sellLagging) {
+          sellU = null;
+          pauseReason.sell = pauseReason.sell ?? '标记价不低于外部卖一，暂停卖单防逆向成交';
+        } else if (sellU < alignedAskU) {
+          sellU = alignedAskU;
+        }
+      } else {
+        const minMarkSellU = sellLagging ? ceilDiv(markU, tick) * tick : (floorDiv(markU, tick) + 1n) * tick;
+        if (sellU < minMarkSellU) sellU = minMarkSellU;
+      }
+    }
+  } else if (markGuardEnabled) {
+    // Fallback without live mark price: soft-cap aggressive quotes at book midpoint so resting orders stay passive.
+    const midU = (bidU + askU) / 2n;
+    const floorMidU = floorDiv(midU, tick) * tick;
+    const ceilMidU = ceilDiv(midU, tick) * tick;
+    if (buyU !== null && buyU > floorMidU) buyU = floorMidU;
+    if (sellU !== null && sellU < ceilMidU) sellU = ceilMidU;
+  }
 
   if (buyU !== null) {
     if (buyU > maxSafeBuyU) buyU = maxSafeBuyU;
@@ -336,11 +385,20 @@ export interface CancelDecisionInput {
   oppositeWantPrice: string | null;
   minGapTicks: number;
   tickSize: string;
+  markPrice?: string | null;
+  isLagging?: boolean;
+  tightAdverse?: boolean;
+  lastFillAt?: number | null;
+  fastRestMs?: number;
 }
 
-/** Hysteresis check deciding whether a resting GTX order must be canceled (immediately or after minRestMs). */
+/** Hysteresis check deciding whether a resting GTX order must be canceled (immediately or after fastRestMs/minRestMs). */
 export function shouldCancelOpenOrder(input: CancelDecisionInput): string | null {
-  const { side, orderPrice, remainingQty, createdAt, now, minRestMs, want, extBid, extAsk, oppositeOrderPrice, oppositeWantPrice, minGapTicks, tickSize } = input;
+  const {
+    side, orderPrice, remainingQty, createdAt, now, minRestMs, want, extBid, extAsk,
+    oppositeOrderPrice, oppositeWantPrice, minGapTicks, tickSize,
+    markPrice, isLagging = false, tightAdverse = false, lastFillAt = null, fastRestMs = 500,
+  } = input;
   if (!want) return '目标暂停或已完成，撤销挂单';
   if (cmp(remainingQty, want.quantity) > 0) return '挂单剩余量超过允许敞口，撤单重挂';
   if (side === 'buy' && extAsk && cmp(orderPrice, extAsk) >= 0) return '外部卖一已贴近或低于买单价，立即撤单';
@@ -357,12 +415,42 @@ export function shouldCancelOpenOrder(input: CancelDecisionInput): string | null
 
   const diff = cmp(orderPrice, want.price);
   if (diff === 0) return null;
+
   const tickU = units(tickSize);
   const wantU = units(want.price);
   const adverse = (side === 'buy' && diff > 0) || (side === 'sell' && diff < 0);
-  // Only retreat immediately on >= 2-tick adverse drift (1-tick crossing is already caught above); 1-tick noise respects minRestMs.
+
+  if (adverse && markPrice && !isZero(markPrice)) {
+    const markU = units(markPrice);
+    if (markU > 0n) {
+      if (side === 'buy' && (isLagging ? priceU > markU : priceU >= markU)) {
+        return '挂单价已触及或高于标记价，立即撤单防逆向成交';
+      }
+      if (side === 'sell' && (isLagging ? priceU < markU : priceU <= markU)) {
+        return '挂单价已触及或低于标记价，立即撤单防逆向成交';
+      }
+    }
+  }
+  // Only retreat immediately on >= 2-tick adverse drift (1-tick crossing is already caught above).
   if ((side === 'buy' && priceU - wantU >= 2n * tickU) || (side === 'sell' && wantU - priceU >= 2n * tickU)) {
     return '盘口外移，立即撤单跟价';
+  }
+  if (adverse && tightAdverse) {
+    if (lastFillAt !== null && lastFillAt > createdAt) {
+      return '成交后盘口逆向偏移，立即撤单退让';
+    }
+    if (now - createdAt >= fastRestMs) {
+      return '净敞口保护期内盘口逆向偏移，快撤跟价';
+    }
+  }
+  if (isLagging && !adverse) {
+    if (lastFillAt !== null && lastFillAt > createdAt) {
+      return '对侧刚成交，落后侧立即改价追平';
+    }
+    const chaseGapU = side === 'buy' ? wantU - priceU : priceU - wantU;
+    if (chaseGapU >= 2n * tickU && now - createdAt >= fastRestMs) {
+      return '落后侧偏离追平目标，快撤追价';
+    }
   }
   if (now - createdAt >= minRestMs) {
     return adverse ? '盘口外移且已满最小挂单时长，改价跟单' : '盘口拉开且已满最小挂单时长，改价追近';

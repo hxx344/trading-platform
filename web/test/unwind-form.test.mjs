@@ -13,6 +13,7 @@ test('默认表单按持仓规模计算单笔量并填充初始参数', () => {
   assert.equal(big.symbol, 'XAGUSD1');
   assert.equal(big.mode, 'flatten');
   assert.equal(big.timeInForce, 'GTX');
+  assert.equal(big.markGuard, true);
   assert.equal(big.clipQty, '300');
   assert.equal(big.maxImbalanceQty, '600');
   assert.equal(big.minGapTicks, '1');
@@ -38,6 +39,7 @@ test('表单校验拒绝无效数值与非法边界并生成后端兼容请求�
     symbol: 'XAGUSD1',
     mode: 'symmetric',
     timeInForce: 'GTX',
+    markGuard: true,
     targetQty: '5000',
     clipQty: '300',
     maxImbalanceQty: '500',
@@ -52,6 +54,7 @@ test('表单校验拒绝无效数值与非法边界并生成后端兼容请求�
     symbol: 'XAGUSD1',
     mode: 'symmetric',
     timeInForce: 'GTX',
+    markGuard: true,
     targetQty: '5000',
     clipQty: '300',
     maxImbalanceQty: '500',
@@ -61,8 +64,9 @@ test('表单校验拒绝无效数值与非法边界并生成后端兼容请求�
     intervalMs: 3_000,
   });
 
-  const hiddenReq = parseUnwindPreviewBody('xau', { ...draft, timeInForce: 'HIDDEN' });
+  const hiddenReq = parseUnwindPreviewBody('xau', { ...draft, timeInForce: 'HIDDEN', markGuard: false });
   assert.equal(hiddenReq.timeInForce, 'HIDDEN');
+  assert.equal(hiddenReq.markGuard, false);
 
   assert.deepEqual(parseUnwindPreviewBody('xau', { ...draft, symbol: '' }), { error: '请选择要平仓的合约' });
   assert.deepEqual(parseUnwindPreviewBody('xau', { ...draft, maxImbalanceQty: '200' }), { error: '最大净敞口不能小于单笔挂单量' });
@@ -94,6 +98,7 @@ test('确认文案与状态标签、价差摘要正确渲染', () => {
     extBidQty: '1000',
     extAsk: '44.10',
     extAskQty: '2000',
+    markPrice: '44.05',
     spread: '0.08',
     initialQuotes: { sellPrice: '44.09', sellQty: '183.43', buyPrice: '44.05', buyQty: '300', pauseReason: { buy: null, sell: null } },
     notes: [],
@@ -104,6 +109,8 @@ test('确认文案与状态标签、价差摘要正确渲染', () => {
   assert.ok(text.includes('44.05 × 300'));
   assert.ok(text.includes('Post-Only (GTX)'));
   assert.ok(text.includes('挂单方式：GTX（Post-Only 仅挂单）'));
+  assert.ok(text.includes('标记价防毒流：开启（按标记价防毒流）'));
+  assert.ok(text.includes('标记价 44.05'));
 
   const hiddenText = unwindConfirmText({
     previewId: 'p1h',
@@ -111,7 +118,7 @@ test('确认文案与状态标签、价差摘要正确渲染', () => {
     symbol: 'XAGUSD1',
     quoteAsset: 'USD1',
     expiresAt: 0,
-    config: { mode: 'flatten', timeInForce: 'HIDDEN', targetQty: null, clipQty: '300', maxImbalanceQty: '500', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3000 },
+    config: { mode: 'flatten', timeInForce: 'HIDDEN', markGuard: false, targetQty: null, clipQty: '300', maxImbalanceQty: '500', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3000 },
     rule: { symbol: 'XAGUSD1', tickSize: '0.01', quantityStep: '0.01', minQuantity: '0.01', maxQuantity: '100000', minNotional: '5', quoteAsset: 'USD1' },
     longPairSide: 'long',
     shortPairSide: 'short',
@@ -132,6 +139,7 @@ test('确认文案与状态标签、价差摘要正确渲染', () => {
   });
   assert.ok(hiddenText.includes('HIDDEN（隐藏单，盘口不可见）'));
   assert.ok(hiddenText.includes('无交易所级 Post-Only 保护'));
+  assert.ok(hiddenText.includes('标记价防毒流：关闭（仅按外部盘口）'));
 
   const reversedText = unwindConfirmText({
     previewId: 'p2',

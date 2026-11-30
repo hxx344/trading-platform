@@ -254,3 +254,8 @@
 
 - **按需盘口 WS 保活与回退**：核实服务器日志中 `wss://fstream.asterdex.com/ws/<symbol>@depth10@500ms` 的 30 秒 `LIST_SUBSCRIPTIONS` 保活稳定性（长跑无每 4–7 分钟 1006 断连）、启动/暂停时的即时建连/断连状态，以及触发急撤后的实际撤单响应延迟与 `GET /fapi/v3/depth` REST 权重节省幅度。
 - **`HIDDEN` 隐藏单实盘行为**：用极小单量在 `XAGUSD1` 实测 `LIMIT + HIDDEN` 委托回报、实际 Maker / Taker 费率及撮合优先级（对比公开 `GTX` 的成交速度与是否出现发单在途跳穿吃单）。
+
+### v0.135.0 新增待实测（100ms 合并流、标记价防毒流与成交追平提速）
+
+- **`depth10@100ms` + `markPrice@1s` 合并流稳定性与回退**：实盘验证 `wss://fstream.asterdex.com/stream?streams=<symbol>@depth10@100ms/<symbol>@markPrice@1s` 在 `XAGUSD1` 等合约上的首帧到达时间、长跑保活与无深度时自动回退 `@depth10@500ms` 的真实表现。
+- **标记价防毒流触发率与实盘实现价差**：对比开启/关闭 `markGuard` 在白银高波动时段的买/卖单暂停频率、单边成交后即时追平与紧保护 1-tick 撤单带来的平均平仓实现价差改善幅度（及撤挂权重余量）。

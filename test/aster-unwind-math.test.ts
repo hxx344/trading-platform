@@ -32,15 +32,21 @@ test('参数校验：严格校验模式、挂单方式、数量步长、最大�
   const valid = parseUnwindConfig(baseConfig, xagRule);
   assert.equal(valid.mode, 'flatten');
   assert.equal(valid.timeInForce, 'GTX');
+  assert.equal(valid.markGuard, true);
 
   const { timeInForce: _omitted, ...withoutTif } = baseConfig;
   assert.equal(parseUnwindConfig(withoutTif, xagRule).timeInForce, 'GTX');
-  assert.equal(parseUnwindConfig({ ...baseConfig, timeInForce: 'HIDDEN' }, xagRule).timeInForce, 'HIDDEN');
+  assert.equal(parseUnwindConfig(withoutTif, xagRule).markGuard, true);
+  assert.equal(parseUnwindConfig({ ...baseConfig, timeInForce: 'HIDDEN', markGuard: false }, xagRule).timeInForce, 'HIDDEN');
+  assert.equal(parseUnwindConfig({ ...baseConfig, markGuard: false }, xagRule).markGuard, false);
+  assert.throws(() => parseUnwindConfig({ ...baseConfig, markGuard: 'yes' }, xagRule), /标记价防毒流/);
+  assert.throws(() => parseUnwindConfig({ ...baseConfig, markGuard: 1 }, xagRule), /标记价防毒流/);
 
-  const parsedReq = parseUnwindPreviewRequest({ pairId: 'xau', symbol: 'XAGUSD1', ...baseConfig, timeInForce: 'HIDDEN' });
+  const parsedReq = parseUnwindPreviewRequest({ pairId: 'xau', symbol: 'XAGUSD1', ...baseConfig, timeInForce: 'HIDDEN', markGuard: false });
   assert.equal(parsedReq.pairId, 'xau');
   assert.equal(parsedReq.symbol, 'XAGUSD1');
   assert.equal(parsedReq.config.timeInForce, 'HIDDEN');
+  assert.equal(parsedReq.config.markGuard, false);
 
   assert.throws(() => parseUnwindConfig({ ...baseConfig, timeInForce: 'GTC' }, xagRule), /挂单方式/);
   assert.throws(() => parseUnwindConfig({ ...baseConfig, timeInForce: 'IOC' }, xagRule), /挂单方式/);
@@ -262,4 +268,206 @@ test('改单迟滞判断：不利移动、踩线或间距冲突立即撤单；�
     want: { price: '44.12', quantity: '300' }, extBid: '44.04', extAsk: '44.13',
     oppositeOrderPrice: null, oppositeWantPrice: '44.05', minGapTicks: 1, tickSize: '0.01',
   }) ?? '', /防自成交/);
+});
+
+test('标记价防毒流、领先侧退至外盘后排与成交后加速追平撤单', () => {
+  const now = 1_800_000_010_000;
+  // 1. Leading leg negative offset & proportional tail skew (no full skewTicks jump when sell is done).
+  const leadRetreat = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    sellRemaining: '1000',
+    buyRemaining: '1500', // netShift = 500 -> boost=2, retreat=2 => buyOffset=3, sellOffset=-1 -> sell=44.11
+    config: { ...baseConfig, maxImbalanceQty: '600', clipQty: '100' },
+  });
+  assert.equal(leadRetreat.buy?.price, '44.05');
+  assert.equal(leadRetreat.sell?.price, '44.11');
+
+  const tailSkew = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    sellRemaining: '0',
+    buyRemaining: '100', // 100 / 500 -> proportional boost=1 (NOT full skewTicks=2!) -> 44.02 + 2 ticks = 44.04
+    config: baseConfig,
+  });
+  assert.equal(tailSkew.sell, null);
+  assert.equal(tailSkew.buy?.price, '44.04');
+
+  // 2. Fallback midpoint cap vs markGuard: false.
+  const midCapped = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    sellRemaining: '1000',
+    buyRemaining: '1000',
+    config: { ...baseConfig, improveTicks: 5 },
+  });
+  assert.equal(midCapped.buy?.price, '44.05');
+  assert.equal(midCapped.sell?.price, '44.06'); // balanced step-out lowers buy first from 44.06/44.06 to 44.05/44.06
+
+  const unguardedBuy = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    sellRemaining: '0',
+    buyRemaining: '1000',
+    config: { ...baseConfig, improveTicks: 5, skewTicks: 0, markGuard: false },
+  });
+  const unguardedSell = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    sellRemaining: '1000',
+    buyRemaining: '0',
+    config: { ...baseConfig, improveTicks: 5, skewTicks: 0, markGuard: false },
+  });
+  assert.equal(unguardedBuy.buy?.price, '44.07');
+  assert.equal(unguardedSell.sell?.price, '44.05');
+
+  // 3. Mark price guard matrix: inside spread, <= extBid, >= extAsk, and 1-tick tight spread.
+  const markBalanced = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    markPrice: '44.05',
+    sellRemaining: '1000',
+    buyRemaining: '1000',
+    config: { ...baseConfig, improveTicks: 4 },
+  });
+  assert.equal(markBalanced.buy?.price, '44.04');
+  assert.equal(markBalanced.sell?.price, '44.06');
+
+  const markAtBidBalanced = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    markPrice: '44.02',
+    sellRemaining: '1000',
+    buyRemaining: '1000',
+    config: baseConfig,
+  });
+  assert.equal(markAtBidBalanced.buy, null);
+  assert.match(markAtBidBalanced.pauseReason.buy ?? '', /标记价不高于外部买一/);
+  assert.equal(markAtBidBalanced.sell?.price, '44.09');
+
+  const markAtBidLagging = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    markPrice: '44.01',
+    sellRemaining: '1000',
+    buyRemaining: '1300', // buy lagging: clamps to extBid 44.02 without deadlocking
+    config: baseConfig,
+  });
+  assert.equal(markAtBidLagging.buy?.price, '44.02');
+
+  const markAtAskBalanced = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    markPrice: '44.10',
+    sellRemaining: '1000',
+    buyRemaining: '1000',
+    config: baseConfig,
+  });
+  assert.equal(markAtAskBalanced.sell, null);
+  assert.match(markAtAskBalanced.pauseReason.sell ?? '', /标记价不低于外部卖一/);
+
+  const markAtAskLagging = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    markPrice: '44.12',
+    sellRemaining: '1300',
+    buyRemaining: '1000',
+    config: baseConfig,
+  });
+  assert.equal(markAtAskLagging.sell?.price, '44.1');
+
+  const tightWithMidMark = computeQuotes({
+    ...xagRule,
+    extBid: '44.05',
+    extAsk: '44.06',
+    markPrice: '44.055',
+    sellRemaining: '1000',
+    buyRemaining: '1000',
+    config: baseConfig,
+  });
+  assert.deepEqual(tightWithMidMark.buy, { price: '44.05', quantity: '300' });
+  assert.deepEqual(tightWithMidMark.sell, { price: '44.06', quantity: '300' });
+
+  // 4. shouldCancelOpenOrder: mark crossing 0ms cancel, diff === 0 anti-loop, post-fill 0ms chase/retreat, 500ms fast chase/tight adverse.
+  assert.match(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.05', remainingQty: '300', createdAt: now - 50, now, minRestMs: 3_000,
+    want: { price: '44.04', quantity: '300' }, extBid: '44.02', extAsk: '44.10',
+    oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
+    markPrice: '44.05', isLagging: false,
+  }) ?? '', /标记价/);
+
+  // Lagging buy pegged at 44.02 when mark=44.01 -> want=44.02, diff === 0 MUST NOT self-cancel!
+  assert.equal(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.02', remainingQty: '300', createdAt: now - 50, now, minRestMs: 3_000,
+    want: { price: '44.02', quantity: '300' }, extBid: '44.02', extAsk: '44.10',
+    oppositeOrderPrice: '44.10', oppositeWantPrice: '44.10', minGapTicks: 1, tickSize: '0.01',
+    markPrice: '44.01', isLagging: true,
+  }), null);
+
+  // Lagging buy in backwardation (mark=44.01 <= extBid=44.02) moving FAVORABLY (+1 tick from 44.02 -> 44.03) MUST respect minRestMs (not false-cancel as adverse mark cross)!
+  assert.equal(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.02', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
+    want: { price: '44.03', quantity: '300' }, extBid: '44.03', extAsk: '44.10',
+    oppositeOrderPrice: '44.10', oppositeWantPrice: '44.10', minGapTicks: 1, tickSize: '0.01',
+    markPrice: '44.01', isLagging: true,
+  }), null);
+  assert.equal(shouldCancelOpenOrder({
+    side: 'sell', orderPrice: '44.10', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
+    want: { price: '44.09', quantity: '300' }, extBid: '44.02', extAsk: '44.09',
+    oppositeOrderPrice: '44.02', oppositeWantPrice: '44.02', minGapTicks: 1, tickSize: '0.01',
+    markPrice: '44.11', isLagging: true,
+  }), null);
+
+  // Lagging buy 1-tick chase immediately after opposite fill (lastFillAt > createdAt).
+  assert.match(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
+    want: { price: '44.04', quantity: '300' }, extBid: '44.02', extAsk: '44.10',
+    oppositeOrderPrice: null, oppositeWantPrice: null, minGapTicks: 1, tickSize: '0.01',
+    isLagging: true, tightAdverse: true, lastFillAt: now - 20, fastRestMs: 500,
+  }) ?? '', /对侧刚成交/);
+
+  // 1-tick adverse immediately after fill under tightAdverse -> 0ms retreat.
+  assert.match(shouldCancelOpenOrder({
+    side: 'sell', orderPrice: '44.09', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
+    want: { price: '44.10', quantity: '300' }, extBid: '44.02', extAsk: '44.10',
+    oppositeOrderPrice: '44.04', oppositeWantPrice: '44.04', minGapTicks: 1, tickSize: '0.01',
+    isLagging: false, tightAdverse: true, lastFillAt: now - 20, fastRestMs: 500,
+  }) ?? '', /成交后盘口逆向偏移/);
+
+  // Lagging >=2-tick chase & tightAdverse 1-tick adverse wait fastRestMs (500ms), while balanced 1-tick stays at minRestMs (3000ms).
+  assert.equal(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 300, now, minRestMs: 3_000,
+    want: { price: '44.05', quantity: '300' }, extBid: '44.03', extAsk: '44.10',
+    oppositeOrderPrice: '44.10', oppositeWantPrice: '44.10', minGapTicks: 1, tickSize: '0.01',
+    isLagging: true, fastRestMs: 500,
+  }), null);
+  assert.match(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 500, now, minRestMs: 3_000,
+    want: { price: '44.05', quantity: '300' }, extBid: '44.03', extAsk: '44.10',
+    oppositeOrderPrice: '44.10', oppositeWantPrice: '44.10', minGapTicks: 1, tickSize: '0.01',
+    isLagging: true, fastRestMs: 500,
+  }) ?? '', /快撤追价/);
+
+  assert.equal(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 300, now, minRestMs: 3_000,
+    want: { price: '44.02', quantity: '300' }, extBid: '44.01', extAsk: '44.10',
+    oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
+    tightAdverse: true, fastRestMs: 500,
+  }), null);
+  assert.match(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 500, now, minRestMs: 3_000,
+    want: { price: '44.02', quantity: '300' }, extBid: '44.01', extAsk: '44.10',
+    oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
+    tightAdverse: true, fastRestMs: 500,
+  }) ?? '', /净敞口保护期内/);
 });

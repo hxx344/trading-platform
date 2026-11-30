@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AsterClient, RequestBudget } from '../src/aster/client.ts';
 import { AsterOrderError, AsterTradingConnector, limitOrderReport, orderStreamUpdate } from '../src/aster/trading.ts';
-import { createAsterDepthStream, DEPTH_STREAM_BASE, type AsterDepthStream } from '../src/aster/depth-stream.ts';
+import { COMBINED_STREAM_BASE, createAsterDepthStream, DEPTH_STREAM_BASE, type AsterDepthStream } from '../src/aster/depth-stream.ts';
 import { createAsterUnwind } from '../src/aster/unwind.ts';
 import { openUnwindStore } from '../src/aster/unwind-store.ts';
 import type { SocketLike } from '../src/service/stream.ts';
@@ -866,15 +866,29 @@ test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈�
     const lagReply = (call: { params: Record<string, string> }) => call.params.user === LONG.user
       ? json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: add(stalePosLong, '20'), positionAmt: add(stalePosLong, '20'), entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '350', updateTime: lag.fake.clockNow }])
       : json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${lag.fake.posShort}`, positionAmt: `-${lag.fake.posShort}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: lag.fake.clockNow }]);
-    lag.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply);
-    await lagEngine.tick(); // L054 detects stale lagged positionRisk even >10s after lastSceneAt and enters 3s backoff!
+    lag.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply, lagReply, lagReply, lagReply, lagReply);
+    await lagEngine.tick(); // L054 detects stale lagged positionRisk even >10s after lastSceneAt and enters stepped backoff (500 -> 1500 -> 3000 ms)!
     const riskCallsDuringBackoff = lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
-    lag.advance(1_500);
-    await lagEngine.tick(); // within 3s lag backoff: MUST NOT hammer positionRisk every 1s
+    lag.advance(300);
+    await lagEngine.tick(); // within 500ms step 1 backoff: MUST NOT hammer positionRisk
     assert.equal(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskCallsDuringBackoff);
-    lag.advance(1_600);
-    await lagEngine.tick(); // >= 3s elapsed: positionRisk reflects post-fill qty and commits cleanly!
-    assert.ok(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length > riskCallsDuringBackoff);
+    lag.advance(300);
+    await lagEngine.tick(); // >= 500ms -> retries once, still lagging -> enters 1500ms step 2 backoff
+    const riskAfterStep1 = lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
+    assert.ok(riskAfterStep1 > riskCallsDuringBackoff);
+    lag.advance(1_000);
+    await lagEngine.tick(); // within 1500ms step 2 backoff -> skipped
+    assert.equal(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskAfterStep1);
+    lag.advance(600);
+    await lagEngine.tick(); // >= 1500ms -> retries once, still lagging -> enters 3000ms step 3 backoff
+    const riskAfterStep2 = lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
+    assert.ok(riskAfterStep2 > riskAfterStep1);
+    lag.advance(2_000);
+    await lagEngine.tick(); // within 3000ms step 3 backoff -> skipped
+    assert.equal(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskAfterStep2);
+    lag.advance(1_100);
+    await lagEngine.tick(); // >= 3000ms: positionRisk reflects post-fill qty and commits cleanly!
+    assert.ok(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length > riskAfterStep2);
     const t = lagEngine.views.state('xau').activeTask!;
     assert.equal(t.status, 'running');
     assert.equal(t.sellLong.filledQty, '100');
@@ -1217,7 +1231,7 @@ test('WS 盘口推送集成：零 REST 深度主推、断线/超 3 秒自动回�
     const depthCallsAfterPreview = ctx.fake.count('/fapi/v3/depth');
     engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
     assert.equal(wsSockets.length, 1);
-    assert.equal(wsSockets[0]!.url, `${DEPTH_STREAM_BASE}xagusd1@depth10@500ms`);
+    assert.equal(wsSockets[0]!.url, `${COMBINED_STREAM_BASE}xagusd1@depth10@100ms/xagusd1@markPrice@1s`);
     await new Promise(resolve => setImmediate(resolve));
 
     // 1. Fresh WS depth -> consumes WS directly with zero REST depth calls.
@@ -1909,15 +1923,15 @@ test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011
     const postInBackoff = p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
     const delInBackoff = p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
 
-    // Benign tick at +1000ms skips refreshScene & skips placement while keeping openSell protected.
-    p1Ctx.advance(1_000);
+    // Benign tick at +250ms (within 500ms step-1 backoff) skips refreshScene & skips placement while keeping openSell protected.
+    p1Ctx.advance(250);
     await p1Engine.tick();
     assert.equal(p1Ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskInBackoff);
     assert.equal(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postInBackoff);
     assert.equal(p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, delInBackoff);
 
-    // Within remaining 3s sceneRetryAfter window, run real loop() and push WS crossing extBid >= openSell (44.09)!
-    // MUST wake immediately and cancel openSell in Phase A, while STILL blocking Step 5 placement until >3s!
+    // Within remaining 500ms sceneRetryAfter window, run real loop() and push WS crossing extBid >= openSell (44.09)!
+    // MUST wake immediately and cancel openSell in Phase A, while STILL blocking Step 5 placement until >500ms!
     let stopP1Loop = false;
     const p1Loop = p1Engine.loop({
       stopped: () => stopP1Loop,
@@ -1925,7 +1939,7 @@ test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011
     });
     try {
       await new Promise(resolve => setTimeout(resolve, 40));
-      p1Ctx.advance(500);
+      p1Ctx.advance(100);
       p1Ctx.fake.extBid = '44.10';
       p1Ctx.fake.extAsk = '44.16';
       pushWs('44.10', '44.16');
@@ -1942,8 +1956,9 @@ test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011
       await p1Loop;
     }
 
-    // After >3s elapses, tick() refreshes fresh positionRisk cleanly and resumes placing orders.
-    p1Ctx.advance(2_000);
+    // After >500ms elapses, test P1 regression: even on a tick where refreshScene retries and hits hasLag AGAIN,
+    // if extBid jumps to cross openSell, Phase A MUST still run on that very retry tick and cancel openSell!
+    p1Ctx.advance(600);
     p1Engine.close();
     const p1Engine2 = p1Ctx.makeEngine();
     try {
@@ -1951,9 +1966,42 @@ test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011
       if (p1Engine2.views.state('xau').activeTask!.status !== 'running') {
         p1Engine2.views.resume(taskId, { requestId: randomUUID() }, SESSION);
       }
+      // First tick refreshes positions & places fresh sellToProtect + buyToFill cleanly.
+      p1Ctx.fake.extBid = '44.02';
+      p1Ctx.fake.extAsk = '44.10';
       await p1Engine2.tick();
-      assert.ok(p1Ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length > riskInBackoff);
-      assert.ok(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length > postInBackoff);
+      const sellToProtect = p1Engine2.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open');
+      const buyToFill = p1Engine2.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open');
+      assert.ok(sellToProtect && buyToFill, 'resume 后应同时挂出 sellToProtect 与 buyToFill');
+
+      // Now fill buyToFill via WS, script lagged positionRisk, and move extBid >= sellToProtect.price:
+      // refreshScene hits hasLag -> MUST STILL run Phase A to cancel sellToProtect on THIS tick while blocking Step 5 POST!
+      const preS = p1Ctx.fake.posShort;
+      const f2 = p1Ctx.fake.fillRestingOrder(buyToFill.clientOrderId, buyToFill.quantity, buyToFill.price);
+      p1Ctx.trading.push(SHORT.user, {
+        e: 'ORDER_TRADE_UPDATE', E: p1Ctx.fake.clockNow, T: p1Ctx.fake.clockNow,
+        o: { c: f2.clientOrderId, i: f2.orderId, s: f2.symbol, S: f2.side, ps: f2.positionSide, p: f2.price, q: f2.origQty, z: f2.executedQty, ap: f2.avgPrice, X: 'FILLED', T: p1Ctx.fake.clockNow },
+      });
+      const lagAgain = (call: { params: Record<string, string> }) => call.params.user === SHORT.user
+        ? json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${preS}`, positionAmt: `-${preS}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: p1Ctx.fake.clockNow }])
+        : json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: p1Ctx.fake.posLong, positionAmt: p1Ctx.fake.posLong, entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '350', updateTime: p1Ctx.fake.clockNow }]);
+      p1Ctx.fake.script('GET /fapi/v3/positionRisk', lagAgain, lagAgain);
+      p1Ctx.fake.extBid = sellToProtect.price;
+      p1Ctx.fake.extAsk = add(sellToProtect.price, '0.06');
+      const delBeforeLagCancel = p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+      const postBeforeLagCancel = p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+      await p1Engine2.tick();
+      assert.ok(p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delBeforeLagCancel);
+      assert.equal(p1Engine2.views.state('xau').activeOrders.find(o => o.clientOrderId === sellToProtect.clientOrderId)!.state, 'canceled');
+      assert.equal(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforeLagCancel);
+
+      // Advance past 500ms lag retry -> commits positionRisk & resumes placement!
+      p1Ctx.advance(600);
+      p1Ctx.fake.extBid = '44.02';
+      p1Ctx.fake.extAsk = '44.10';
+      const postBeforeRecovery = p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+      await p1Engine2.tick();
+      assert.ok(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length > postBeforeRecovery);
     } finally {
       p1Engine2.close();
     }
@@ -2168,10 +2216,18 @@ test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011
     const lagReply = (call: { params: Record<string, string> }) => call.params.user === SHORT.user
       ? json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${preShort}`, positionAmt: `-${preShort}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: lagWaitCtx.fake.clockNow }])
       : json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: '0', positionAmt: '0', entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '0', updateTime: lagWaitCtx.fake.clockNow }]);
-    lagWaitCtx.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply);
-    await lagWaitEng.tick(); // hits hasLag with 0 open orders -> enters 3s sceneRetryAfter
-    const waitLag = lagWaitEng.nextWaitMs();
-    assert.ok(waitLag >= 2_500 && waitLag <= 3_000, `expected ~3000ms lag backoff, got ${waitLag}`);
+    lagWaitCtx.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply, lagReply, lagReply, lagReply, lagReply);
+    await lagWaitEng.tick(); // step 1: 500ms backoff
+    const waitLag1 = lagWaitEng.nextWaitMs();
+    assert.ok(waitLag1 >= 400 && waitLag1 <= 500, `expected ~500ms step-1 lag backoff, got ${waitLag1}`);
+    lagWaitCtx.advance(500);
+    await lagWaitEng.tick(); // step 2: 1500ms backoff
+    const waitLag2 = lagWaitEng.nextWaitMs();
+    assert.ok(waitLag2 >= 1_300 && waitLag2 <= 1_500, `expected ~1500ms step-2 lag backoff, got ${waitLag2}`);
+    lagWaitCtx.advance(1_500);
+    await lagWaitEng.tick(); // step 3: 3000ms backoff
+    const waitLag3 = lagWaitEng.nextWaitMs();
+    assert.ok(waitLag3 >= 2_500 && waitLag3 <= 3_000, `expected ~3000ms step-3 lag backoff, got ${waitLag3}`);
   } finally {
     lagWaitEng.close();
     lagWaitCtx.cleanup();
@@ -2233,5 +2289,447 @@ test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011
   } finally {
     q5Eng.close();
     q5Ctx.cleanup();
+  }
+});
+
+test('标记价急撤保护、Phase A 标记价跳变拦截、单边成交即时追平与 1-tick 紧保护', async () => {
+  // 1. Mark stream drop <= extBid immediately wakes loop() & cancels resting buy without waiting for depthUpdate;
+  //    plus Phase A mark jump blocks stale placement via isQuoteStillSafeForWs.
+  const ctx = setupUnwind();
+  const sockets: FakeDepthSocket[] = [];
+  let seq = 1;
+  const depthStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    firstDepthTimeoutMs: 5_000,
+    now: () => ctx.fake.clockNow,
+    connect: url => {
+      const sock = new FakeDepthSocket(url);
+      sockets.push(sock);
+      queueMicrotask(() => sock.emit('open'));
+      return sock;
+    },
+    log: () => undefined,
+  });
+  const pushDepth = (bid: string, ask: string, sock = sockets.at(-1)!) => {
+    sock.emit('message', JSON.stringify({
+      stream: 'xagusd1@depth10@100ms',
+      data: { e: 'depthUpdate', E: ctx.fake.clockNow, T: ctx.fake.clockNow, s: 'XAGUSD1', u: seq++, b: [[bid, '2000']], a: [[ask, '2000']] },
+    }));
+  };
+  const pushMark = (mark: string, sock = sockets.at(-1)!) => {
+    sock.emit('message', JSON.stringify({
+      stream: 'xagusd1@markPrice@1s',
+      data: { e: 'markPriceUpdate', E: ctx.fake.clockNow, s: 'XAGUSD1', p: mark },
+    }));
+  };
+  ctx.fake.posLong = '500';
+  ctx.fake.posShort = '500';
+  ctx.fake.extBid = '44.02';
+  ctx.fake.extAsk = '44.10';
+  ctx.fake.syncPositions();
+  const engine = ctx.makeEngine({ depthStream });
+  try {
+    const pv = await engine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 10_000 }, SESSION);
+    assert.equal(pv.markPrice, '44.05');
+    engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    pushDepth('44.02', '44.10');
+    pushMark('44.06');
+
+    let stopLoop = false;
+    const loopDone = engine.loop({
+      stopped: () => stopLoop,
+      pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    });
+    try {
+      for (let i = 0; i < 40; i++) {
+        if (engine.views.state('xau').activeOrders.filter(o => o.state === 'open').length === 2) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const openBuy = engine.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+      assert.equal(openBuy.price, '44.03');
+
+      // Mark drops to 44.02 (<= extBid) WITHOUT any depthUpdate -> subscribeMark wakes loop and cancels openBuy immediately!
+      const delBefore = ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+      ctx.advance(200);
+      pushMark('44.02');
+      for (let i = 0; i < 40; i++) {
+        if (ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delBefore) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delBefore);
+      assert.match(engine.views.state('xau').activeTask!.buyShort.pauseReason ?? '', /标记价不高于外部买一/);
+    } finally {
+      stopLoop = true;
+      engine.beginStop();
+      await loopDone;
+    }
+  } finally {
+    engine.close();
+  }
+
+  // Resume on same dir with a fresh depthStream and test Phase A mark jump guard via isQuoteStillSafeForWs.
+  const sockets2: FakeDepthSocket[] = [];
+  const depthStream2 = createAsterDepthStream({
+    retryInitialMs: 20,
+    firstDepthTimeoutMs: 5_000,
+    now: () => ctx.fake.clockNow,
+    connect: url => {
+      const sock = new FakeDepthSocket(url);
+      sockets2.push(sock);
+      queueMicrotask(() => sock.emit('open'));
+      return sock;
+    },
+    log: () => undefined,
+  });
+  const pushDepth2 = (bid: string, ask: string) => {
+    sockets2.at(-1)!.emit('message', JSON.stringify({
+      stream: 'xagusd1@depth10@100ms',
+      data: { e: 'depthUpdate', E: ctx.fake.clockNow, T: ctx.fake.clockNow, s: 'XAGUSD1', u: seq++, b: [[bid, '2000']], a: [[ask, '2000']] },
+    }));
+  };
+  const pushMark2 = (mark: string) => {
+    sockets2.at(-1)!.emit('message', JSON.stringify({
+      stream: 'xagusd1@markPrice@1s',
+      data: { e: 'markPriceUpdate', E: ctx.fake.clockNow, s: 'XAGUSD1', p: mark },
+    }));
+  };
+  const engine2 = ctx.makeEngine({ depthStream: depthStream2 });
+  try {
+    const tid = engine2.views.state('xau').activeTask!.id;
+    engine2.views.resume(tid, { requestId: randomUUID() }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    ctx.advance(200);
+    pushDepth2('44.02', '44.10');
+    pushMark2('44.06');
+    await engine2.tick(); // places sell @ 44.09, buy @ 44.03
+
+    // Fill openSell via WS so sell slot is empty while openBuy stays open, then trigger Phase A cancel on openBuy;
+    // during DELETE, mark jumps >= extAsk (44.10) -> isQuoteStillSafeForWs aborts stale sell placement!
+    const openSell = engine2.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+    const sellFill = ctx.fake.fillRestingOrder(openSell.clientOrderId, openSell.quantity, openSell.price);
+    ctx.trading.push(LONG.user, {
+      e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow, T: ctx.fake.clockNow,
+      o: { c: sellFill.clientOrderId, i: sellFill.orderId, s: sellFill.symbol, S: sellFill.side, ps: sellFill.positionSide, p: sellFill.price, q: sellFill.origQty, z: sellFill.executedQty, ap: sellFill.avgPrice, X: 'FILLED', T: ctx.fake.clockNow },
+    });
+    const postBeforePhaseA = ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    ctx.advance(200);
+    pushDepth2('43.98', '44.10'); // causes openBuy @ 44.03 to cancel in Phase A
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      ctx.advance(10);
+      pushMark2('44.10'); // mark >= extAsk -> sell must pause instead of placing at 44.09!
+      const ord = ctx.fake.bookOrders.get(call.params.origClientOrderId!)!;
+      ord.status = 'CANCELED';
+      ord.updateTime = ctx.fake.clockNow;
+      ctx.fake.orders.set(ord.clientOrderId, { ...ord });
+      ctx.fake.syncOpenOrders();
+      return json(ord);
+    });
+    await engine2.tick();
+    // Buy was replaced at 44.00 (safe), sell MUST NOT have been placed at 44.09 because mark jumped to 44.10!
+    assert.equal(engine2.views.state('xau').activeOrders.filter(o => o.leg === 'sellLong' && o.state === 'open').length, 0);
+    assert.equal(ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforePhaseA + 1);
+  } finally {
+    engine2.close();
+    ctx.cleanup();
+  }
+
+  // 2. Post-fill immediate chase (< 3s minRestMs) + tightAdverse 500ms 1-tick adverse cancel vs balanced 0-fill 1-tick hold.
+  const fCtx = setupUnwind();
+  const fSockets: FakeDepthSocket[] = [];
+  let fSeq = 1;
+  const fStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => fCtx.fake.clockNow,
+    connect: url => {
+      const sock = new FakeDepthSocket(url);
+      fSockets.push(sock);
+      queueMicrotask(() => sock.emit('open'));
+      return sock;
+    },
+    log: () => undefined,
+  });
+  const pushFDepth = (bid: string, ask: string) => {
+    fSockets.at(-1)!.emit('message', JSON.stringify({
+      stream: 'xagusd1@depth10@100ms',
+      data: { e: 'depthUpdate', E: fCtx.fake.clockNow, T: fCtx.fake.clockNow, s: 'XAGUSD1', u: fSeq++, b: [[bid, '2000']], a: [[ask, '2000']] },
+    }));
+  };
+  const pushFMark = (mark: string) => {
+    fSockets.at(-1)!.emit('message', JSON.stringify({
+      stream: 'xagusd1@markPrice@1s',
+      data: { e: 'markPriceUpdate', E: fCtx.fake.clockNow, s: 'XAGUSD1', p: mark },
+    }));
+  };
+  fCtx.fake.posLong = '500';
+  fCtx.fake.posShort = '500';
+  fCtx.fake.extBid = '44.02';
+  fCtx.fake.extAsk = '44.10';
+  fCtx.fake.syncPositions();
+  const fEng = fCtx.makeEngine({ depthStream: fStream });
+  try {
+    const pv = await fEng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 5_000 }, SESSION);
+    fEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    pushFDepth('44.02', '44.10');
+    pushFMark('44.06');
+    await fEng.tick(); // sell @ 44.09, buy @ 44.03
+
+    // Balanced 0-fill 1-tick adverse drift at +600ms (< 5s minRestMs): MUST NOT cancel!
+    const del0 = fCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    fCtx.advance(600);
+    fCtx.fake.extBid = '44.01';
+    fCtx.fake.extAsk = '44.10';
+    pushFDepth('44.01', '44.10');
+    await fEng.tick();
+    assert.equal(fCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, del0);
+
+    // Restore 44.02/44.10 and fill sellLong via WS after 200ms -> buyShort (still < 3s old!) MUST immediately cancel & re-quote higher to chase!
+    fCtx.advance(200);
+    fCtx.fake.extBid = '44.02';
+    fCtx.fake.extAsk = '44.10';
+    pushFDepth('44.02', '44.10');
+    const restingSell = fEng.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+    const restingBuy = fEng.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    const fill = fCtx.fake.fillRestingOrder(restingSell.clientOrderId, restingSell.quantity, restingSell.price);
+    fCtx.trading.push(LONG.user, {
+      e: 'ORDER_TRADE_UPDATE', E: fCtx.fake.clockNow, T: fCtx.fake.clockNow,
+      o: { c: fill.clientOrderId, i: fill.orderId, s: fill.symbol, S: fill.side, ps: fill.positionSide, p: fill.price, q: fill.origQty, z: fill.executedQty, ap: fill.avgPrice, X: 'FILLED', T: fCtx.fake.clockNow },
+    });
+    await fEng.tick();
+    assert.equal(fEng.views.state('xau').activeOrders.find(o => o.clientOrderId === restingBuy.clientOrderId)!.state, 'canceled');
+    const chasedBuy = fEng.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    assert.ok(cmp(chasedBuy.price, restingBuy.price) > 0, `expected chased buy > ${restingBuy.price}, got ${chasedBuy.price}`);
+
+    // Now netFilledGap = 100 (tightAdverse = true). After 550ms (>= fastRestMs 500ms, < 5s minRestMs), a 1-tick adverse move MUST cancel chasedBuy!
+    const delBeforeTight = fCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    fCtx.advance(550);
+    fCtx.fake.extBid = '44.01';
+    fCtx.fake.extAsk = '44.10';
+    pushFDepth('44.01', '44.10');
+    await fEng.tick();
+    assert.ok(fCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delBeforeTight);
+  } finally {
+    fEng.close();
+    fCtx.cleanup();
+  }
+
+  // 3. Fallback from 100ms combined stream to 500ms stream without markPrice still caps quotes cleanly via midpoint.
+  const fbCtx = setupUnwind();
+  const fbSockets: FakeDepthSocket[] = [];
+  const fbStream = createAsterDepthStream({
+    retryInitialMs: 10,
+    firstDepthTimeoutMs: 40,
+    now: () => fbCtx.fake.clockNow,
+    connect: url => {
+      const sock = new FakeDepthSocket(url);
+      fbSockets.push(sock);
+      queueMicrotask(() => sock.emit('open'));
+      return sock;
+    },
+    log: () => undefined,
+  });
+  fbCtx.fake.posLong = '500';
+  fbCtx.fake.posShort = '500';
+  fbCtx.fake.extBid = '44.02';
+  fbCtx.fake.extAsk = '44.10';
+  fbCtx.fake.syncPositions();
+  const fbEng = fbCtx.makeEngine({ depthStream: fbStream });
+  try {
+    const pv = await fbEng.views.preview({ ...DEFAULT_BODY, improveTicks: 5, clipQty: '100', maxImbalanceQty: '200', intervalMs: 5_000 }, SESSION);
+    fbEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    for (let i = 0; i < 30 && fbSockets.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(fbSockets.length, 2);
+    assert.equal(fbSockets[1]!.url, `${DEPTH_STREAM_BASE}xagusd1@depth10@500ms`);
+    await new Promise(resolve => setImmediate(resolve));
+    fbSockets[1]!.emit('message', JSON.stringify({
+      e: 'depthUpdate', E: fbCtx.fake.clockNow, T: fbCtx.fake.clockNow, s: 'XAGUSD1', u: 1,
+      b: [['44.02', '2000']], a: [['44.10', '2000']],
+    }));
+    await fbEng.tick();
+    const open = fbEng.views.state('xau').activeOrders.filter(o => o.state === 'open');
+    const openBuy = open.find(o => o.leg === 'buyShort')!;
+    const openSell = open.find(o => o.leg === 'sellLong')!;
+    assert.equal(openBuy.price, '44.05');
+    assert.equal(openSell.price, '44.06');
+    assert.equal(fbEng.views.state('xau').activeTask!.market?.markPrice, null);
+  } finally {
+    fbEng.close();
+    fbCtx.cleanup();
+  }
+
+  // 4. R3 review P1/P2 regressions:
+  //    (a) flatten with initial gap: once balanced & > 15s since last fill, tightAdverse drops back to false (1-tick jitter holds for minRestMs).
+  //    (b) markGuard: false ignores markPrice crossings and midpoint cap end-to-end.
+  //    (c) SQLite schema v1 backward/forward compatibility with legacy v0.134.1 task JSON lacking markGuard/markPrice/markAt.
+  const flCtx = setupUnwind();
+  flCtx.fake.posLong = '500';
+  flCtx.fake.posShort = '600'; // 100 initial excess on buyShort
+  flCtx.fake.extBid = '44.02';
+  flCtx.fake.extAsk = '44.10';
+  flCtx.fake.syncPositions();
+  const flEng = flCtx.makeEngine();
+  try {
+    const pv = await flEng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 20_000 }, SESSION);
+    flEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await flEng.tick(); // places sell @ 44.10, buy @ 44.04
+    const initBuy = flEng.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    const fill = flCtx.fake.fillRestingOrder(initBuy.clientOrderId, initBuy.quantity, initBuy.price);
+    flCtx.trading.push(SHORT.user, {
+      e: 'ORDER_TRADE_UPDATE', E: flCtx.fake.clockNow, T: flCtx.fake.clockNow,
+      o: { c: fill.clientOrderId, i: fill.orderId, s: fill.symbol, S: fill.side, ps: fill.positionSide, p: fill.price, q: fill.origQty, z: fill.executedQty, ap: fill.avgPrice, X: 'FILLED', T: flCtx.fake.clockNow },
+    });
+    await flEng.tick(); // now buyRemaining === sellRemaining === 500 (netShift = 0), replaces balanced orders at 44.03/44.09
+    // Advance 16s (> 15s RECENT_FILL_PROTECT_MS) so post-fill protection expires; still wait < 20s intervalMs since replacement.
+    flCtx.advance(16_000);
+    await flEng.tick(); // refreshes scene & resets resting age check; wait: orders created at t=0, now t=16s (< 20s minRestMs)!
+    const delBalanced = flCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    flCtx.fake.extBid = '44.01'; // 1-tick adverse move vs balanced buy @ 44.03 -> wait: want=44.02 (1 tick)!
+    await flEng.tick();
+    assert.equal(flCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, delBalanced);
+  } finally {
+    flEng.close();
+    flCtx.cleanup();
+  }
+
+  // (b) markGuard: false end-to-end
+  const mgCtx = setupUnwind();
+  const mgSockets: FakeDepthSocket[] = [];
+  let mgSeq = 1;
+  const mgStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => mgCtx.fake.clockNow,
+    connect: url => {
+      const sock = new FakeDepthSocket(url);
+      mgSockets.push(sock);
+      queueMicrotask(() => sock.emit('open'));
+      return sock;
+    },
+    log: () => undefined,
+  });
+  mgCtx.fake.posLong = '500';
+  mgCtx.fake.posShort = '500';
+  mgCtx.fake.extBid = '44.02';
+  mgCtx.fake.extAsk = '44.10';
+  mgCtx.fake.syncPositions();
+  const mgEng = mgCtx.makeEngine({ depthStream: mgStream });
+  try {
+    const pv = await mgEng.views.preview({ ...DEFAULT_BODY, markGuard: false, improveTicks: 5, skewTicks: 0, clipQty: '100', maxImbalanceQty: '200', intervalMs: 10_000 }, SESSION);
+    assert.equal(pv.config.markGuard, false);
+    assert.equal(pv.initialQuotes.buyPrice, '44.05'); // balanced step-out without midpoint clamp -> still 44.05/44.06 on symmetric, test unguarded cancel instead:
+    mgEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    mgSockets.at(-1)!.emit('message', JSON.stringify({
+      stream: 'xagusd1@depth10@100ms',
+      data: { e: 'depthUpdate', E: mgCtx.fake.clockNow, T: mgCtx.fake.clockNow, s: 'XAGUSD1', u: mgSeq++, b: [['44.02', '2000']], a: [['44.10', '2000']] },
+    }));
+    await mgEng.tick();
+    assert.equal(mgEng.views.state('xau').activeTask!.config.markGuard, false);
+    assert.equal(mgEng.views.state('xau').activeTask!.market?.markPrice, null);
+    const delBeforeMark = mgCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    // Mark crosses <= extBid (44.02): with markGuard: false, resting buy MUST NOT cancel!
+    mgCtx.advance(200);
+    mgSockets.at(-1)!.emit('message', JSON.stringify({
+      stream: 'xagusd1@markPrice@1s',
+      data: { e: 'markPriceUpdate', E: mgCtx.fake.clockNow, s: 'XAGUSD1', p: '44.01' },
+    }));
+    await mgEng.tick();
+    assert.equal(mgCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, delBeforeMark);
+  } finally {
+    mgEng.close();
+    mgCtx.cleanup();
+  }
+
+  // (c) SQLite v1 backward/forward compatibility with legacy v0.134.1 task JSON
+  const legCtx = setupUnwind();
+  const legStore = openUnwindStore(legCtx.dir);
+  try {
+    const versionRow = legStore.db.prepare('PRAGMA user_version').get() as { user_version: number };
+    assert.equal(versionRow.user_version, 1);
+    const legacyId = randomUUID();
+    const legacyTask = {
+      id: legacyId,
+      pairId: 'xau',
+      symbol: 'XAGUSD1',
+      quoteAsset: 'USD1',
+      tickSize: '0.01',
+      quantityStep: '0.01',
+      minQuantity: '0.01',
+      maxQuantity: '100000',
+      minNotional: '5',
+      minPrice: '0.01',
+      maxPrice: '2000',
+      status: 'running',
+      config: { mode: 'flatten', timeInForce: 'GTX', targetQty: null, clipQty: '10', maxImbalanceQty: '20', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3000 },
+      sellLong: { accountId: LONG.user, pairSide: 'long', positionSide: 'LONG', initialQty: '20', targetQty: '20', actualQty: '20', filledAtActualQty: '0', filledQty: '0', filledNotional: '0', pauseReason: null },
+      buyShort: { accountId: SHORT.user, pairSide: 'short', positionSide: 'SHORT', initialQty: '20', targetQty: '20', actualQty: '20', filledAtActualQty: '0', filledQty: '0', filledNotional: '0', pauseReason: null },
+      market: { extBid: '44.02', extBidQty: '1000', extAsk: '44.10', extAskQty: '1000', at: NOW, source: 'rest' },
+      reason: null,
+      consecutiveGtxMisses: 0,
+      lastSceneAt: NOW,
+      createdAt: NOW,
+      updatedAt: NOW,
+      closedAt: null,
+    };
+    legStore.insertTask(legacyTask as never);
+    legStore.close();
+
+    legCtx.fake.posLong = '20';
+    legCtx.fake.posShort = '20';
+    legCtx.fake.syncPositions();
+    const legEng = legCtx.makeEngine();
+    try {
+      const st = legEng.views.state('xau');
+      assert.equal(st.activeTask!.id, legacyId);
+      assert.equal(st.activeTask!.status, 'pausing'); // startup recovery pauses legacy running task
+      assert.equal(st.activeTask!.config.markGuard, true); // defaults safely to true
+      await legEng.tick(); // settles pausing -> paused cleanly
+      legEng.views.resume(legacyId, { requestId: randomUUID() }, SESSION);
+      await legEng.tick(); // places orders cleanly with zero errors
+      assert.equal(legEng.views.state('xau').activeOrders.filter(o => o.state === 'open').length, 2);
+    } finally {
+      legEng.close();
+    }
+  } finally {
+    legCtx.cleanup();
+  }
+
+  // (d) transientDelayed in refreshScene sets lagged=true: protects remaining open order in Phase A while blocking Step 5 POST.
+  const tdCtx = setupUnwind();
+  tdCtx.fake.posLong = '500';
+  tdCtx.fake.posShort = '500';
+  tdCtx.fake.extBid = '44.02';
+  tdCtx.fake.extAsk = '44.10';
+  tdCtx.fake.syncPositions();
+  const tdEng = tdCtx.makeEngine();
+  try {
+    const pv = await tdEng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 5_000 }, SESSION);
+    tdEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await tdEng.tick(); // places openSell @ 44.09 and openBuy @ 44.03
+    const openSell = tdEng.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+    const openBuy = tdEng.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+
+    // Settle openBuy via WS FILLED, while scripted openOrdersFor transiently still echoes openBuy (< 3s)!
+    const buyBook = tdCtx.fake.bookOrders.get(openBuy.clientOrderId)!;
+    const filledBuy = tdCtx.fake.fillRestingOrder(openBuy.clientOrderId, openBuy.quantity, openBuy.price);
+    tdCtx.trading.push(SHORT.user, {
+      e: 'ORDER_TRADE_UPDATE', E: tdCtx.fake.clockNow, T: tdCtx.fake.clockNow,
+      o: { c: filledBuy.clientOrderId, i: filledBuy.orderId, s: filledBuy.symbol, S: filledBuy.side, ps: filledBuy.positionSide, p: filledBuy.price, q: filledBuy.origQty, z: filledBuy.executedQty, ap: filledBuy.avgPrice, X: 'FILLED', T: tdCtx.fake.clockNow },
+    });
+    const echoBuyOpen = (call: { params: Record<string, string> }) => call.params.user === SHORT.user
+      ? json([{ symbol: buyBook.symbol, clientOrderId: buyBook.clientOrderId, orderId: buyBook.orderId, side: buyBook.side, positionSide: buyBook.positionSide, price: buyBook.price, origQty: buyBook.origQty, executedQty: '0', status: 'NEW' }])
+      : json(tdCtx.fake.openOrders.get(LONG.user) ?? []);
+    tdCtx.fake.script('GET /fapi/v3/openOrders', echoBuyOpen, echoBuyOpen);
+    tdCtx.fake.extBid = openSell.price; // market jumps across resting openSell!
+    tdCtx.fake.extAsk = add(openSell.price, '0.06');
+    const delBeforeTd = tdCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    const postBeforeTd = tdCtx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    await tdEng.tick(); // hits transientDelayed -> MUST cancel crossed openSell in Phase A AND block Step 5 POST!
+    assert.ok(tdCtx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delBeforeTd);
+    assert.equal(tdEng.views.state('xau').activeOrders.find(o => o.clientOrderId === openSell.clientOrderId)!.state, 'canceled');
+    assert.equal(tdCtx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforeTd);
+  } finally {
+    tdEng.close();
+    tdCtx.cleanup();
   }
 });

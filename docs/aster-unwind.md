@@ -4,20 +4,20 @@
 
 ## 1. 范围与回滚
 
-- **首发版本**：`v0.131.0`（`v0.132.0` 新增按需 WS 盘口实时推送与 `HIDDEN` 隐藏单选项；`v0.134.0` 修复 0 成交撤单触发全量刷新、1-tick 盘口微抖动高频撤挂、持仓滞后与限流退避及提高默认进程权重下限）
-- **回滚版本**：`v0.133.0`（`sudo bash install.sh --version v0.133.0`）
-- **本次明确不做**：不新增贴近标记价（Mark 锚定）报价模式，也不将撤单重挂改为 `PUT /fapi/v3/order` 改单。
-- **存储隔离**：任务、委托与幂等命令写入数据目录独立的 `aster-unwind.sqlite`（结构版本保持 `1`，仅在 JSON 载荷中扩展可选字段 `config.timeInForce`、`market.source` 与 `order.timeInForce`），**不修改主库 `executor-live.sqlite` 结构**，也不修改 `config.json` 与 `secrets.json`。回退前在页面暂停并结束运行中的拆单任务（尤其是采用 `HIDDEN` 的任务）、确认交易所已无 `unw-*` 挂单即可，无需迁移库或配置。
+- **首发版本**：`v0.131.0`（`v0.132.0` 新增按需 WS 盘口实时推送与 `HIDDEN` 隐藏单选项；`v0.134.0` 修复 0 成交撤单触发全量刷新、1-tick 盘口微抖动高频撤挂、持仓滞后与限流退避及提高默认进程权重下限；`v0.135.0` 升级 100ms 盘口 + 标记价 WS 合并流、标记价防毒流护栏、领先侧退后与比例追平、成交后即时追平与 1-tick 紧保护及阶梯持仓滞后退避）
+- **回滚版本**：`v0.134.1`（`sudo bash install.sh --version v0.134.1`）
+- **本次明确不做**：不接外部跨所价格源，公允价护栏仅消费 ASTER 合约原生 `markPrice`；不将撤单重挂改为 `PUT /fapi/v3/order` 改单。
+- **存储隔离**：任务、委托与幂等命令写入数据目录独立的 `aster-unwind.sqlite`（结构版本保持 `1`，仅在 JSON 载荷中扩展可选字段 `config.timeInForce`、`config.markGuard`、`market.source`、`market.markPrice`、`market.markAt` 与 `order.timeInForce`），**不修改主库 `executor-live.sqlite` 结构**，也不修改 `config.json` 与 `secrets.json`。回退前在页面暂停并结束运行中的拆单任务（尤其是采用 `HIDDEN` 的任务）、确认交易所已无 `unw-*` 挂单即可，无需迁移库或配置。
 - **请求额度**：所有读取、挂单、撤单、查单与 REST 兜底深度读取全部走 `priority: 'normal'`，绝不占用 `adlReserve`。未显式配置 `budget.limitPerMinute` 时，服务默认权重下限从 `600` 提至 `1200`（`adlReserve` 默认 `200`，常规可用 `1000`，仍受出口 IP `2100 / 2350` 硬上限保护）。
 
 ## 2. 盘口来源、报价与防自成交机制
 
-### 2.1 按需 WS 盘口推送、剥离己方深度（`stripOwnBook`）与 REST 兜底
-- **按需盘口流（`depth-stream.ts`）**：仅当存在 `running` 拆单任务时，按合约按需连接公开深度流 `wss://fstream.asterdex.com/ws/<合约小写>@depth10@500ms`（任务暂停、停止或结束后自动断连）。沿用 30 秒 `LIST_SUBSCRIPTIONS` 应用层保活与 95 秒无响应重连；一旦收到错误、断线或畸形帧**立即清空内存快照**。
-- **主用与兜底**：若当前连接健康且最近一帧本地接收时间距今 `<= 3000 ms`，直接采用 WS 快照（`market.source = 'ws'`）并将该轮公开 `depth` REST 权重降为 0；断线、重连中或快照超过 3000 ms 自动回退 REST `GET /fapi/v3/depth?symbol=<合约>&limit=10`（`market.source = 'rest'`）。
-- **急撤唤醒与节流**：每次收到 WS 盘口更新后，在内存中用当前挂单执行 `stripOwnBook`（仅对可见单）+ `computeQuotes` + `shouldCancelOpenOrder(..., oppositeWantPrice = null, minRestMs = ∞)` 预判：仅当触发**立即撤单条件**（对手一档贴近/穿过、与对侧实际在途挂单间距不足、目标暂停/完成、剩余量超允许敞口或盘口逆向偏离 ≥ 2 tick）时立即唤醒撤单（不因对侧未下达的理论新价或 1-tick 微抖动唤醒，仅限流退避期内不唤醒；持仓滞后退避期间若仍有活动挂单照常响应急撤保护）；若命中每任务 250 ms 冷却窗口，则通过 `scheduleWsWake` 合并调度剩余冷却时长的单次尾随定时器，绝不丢弃急撤信号或落入 `intervalMs` 长睡；1-tick 盘口微抖动、良性波动或有利追价仍受 `minRestMs = max(3000 ms, intervalMs)` 节流。
-- **Phase A 对侧理论价检查与 0 成交隔离**：Phase A 仅当对侧当前无实单或本轮确定撤单且打算下新单时，才核查对侧理论新价与本侧旧单的 `minGapTicks` 间距，避免对侧不改单时误撤；仅当真实发生新成交或 `-2013` 恢复路径时才清空 `lastSceneReadAt` 触发全量 `refreshScene`，0 成交普通撤单、`-2011`/WS 抢先结清与 HTTP 200 `EXPIRED` 均不刷新持仓、不中断同轮补挂；成交后持仓未即时落盘时按 `3000 ms` 退避重刷持仓（期间若场上仍有挂单，WS 急撤与 Phase A 保护性撤单仍正常放行，仅拦截 Step 5 发新单直至持仓核实完成），命中额度或限流错误（含 `HTTP 403/418/429`、`-1003/-1015`）时 `running` 任务退避 `5000 ms`（限流撤单不计入 5 次失败次数、共享 60 秒持续无法撤单停机上限；人工暂停/恢复/结束立即清退避）。
-- **发单前 WS 新鲜度复核**：Phase A 撤单结束后进入 Phase B/C 发新单前，复核当前 WS 快照代次与连接状态：若 WS 断线失效或盘口逆向移动/踩穿对手盘/可用敞口收窄，立刻放弃本轮旧价发单并通过 `scheduleWsWake` 唤醒重算（冷却期内亦安排 ≤ 250 ms 尾随重试）。
+### 2.1 按需 WS 盘口/标记价合并流、剥离己方深度（`stripOwnBook`）与多级回退
+- **按需合并流（`depth-stream.ts`）**：仅当存在 `running` 拆单任务时，优先按合约连接合并流 `wss://fstream.asterdex.com/stream?streams=<合约小写>@depth10@100ms/<合约小写>@markPrice@1s`（任务暂停、停止或结束后自动断连）。沿用 30 秒 `LIST_SUBSCRIPTIONS` 应用层保活与 95 秒无响应（含深度静默）重连；一旦收到错误、断线或畸形帧**立即清空内存盘口与标记价快照**。若 100ms 合并流在首帧深度超时（`5000 ms`，仅收到标记价不清除该计时器）或无深度连续失败 2 次，自动切换回 `wss://fstream.asterdex.com/ws/<合约小写>@depth10@500ms`。
+- **主用与兜底**：若当前连接健康且最近一帧深度本地接收时间距今 `<= 3000 ms`，直接采用 WS 快照（`market.source = 'ws'`）并将该轮公开 `depth` REST 权重降为 0；标记价优先消费 WS `markPrice@1s` 快照（本地接收距今 `<= 5000 ms`）。断线、重连中或深度快照超过 3000 ms 自动回退 REST `GET /fapi/v3/depth?symbol=<合约>&limit=10`（`market.source = 'rest'`）。
+- **双通道急撤唤醒与节流**：每次收到 WS 盘口或标记价更新后，在内存中用当前挂单执行 `stripOwnBook`（仅对可见单）+ `computeQuotes` + `shouldCancelOpenOrder(..., oppositeWantPrice = null, minRestMs = ∞)` 预判：仅当触发**立即/快速撤单条件**（对手一档贴近/穿过、与对侧实际在途挂单间距不足、目标暂停/完成、剩余量超允许敞口、逆向偏离穿越 `markPrice`、盘口逆向偏离 ≥ 2 tick、真实成交后即时退让/追平，或满 `fastRestMs = 500 ms` 的紧保护 1-tick 逆向偏离/落后侧 ≥ 2 tick 追价）时立即唤醒撤单（不因对侧未下达的理论新价或均衡无成交态 1-tick 微抖动唤醒，仅限流退避期内不唤醒；持仓滞后退避期间若仍有活动挂单照常响应急撤保护）；若命中每任务 150 ms 冷却窗口，则通过 `scheduleWsWake` 合并调度剩余冷却时长的单次尾随定时器，绝不丢弃急撤信号或落入 `intervalMs` 长睡；均衡无成交态的 1-tick 盘口微抖动与 1-tick 有利追价仍受 `minRestMs = max(3000 ms, intervalMs)` 节流。
+- **Phase A 对侧理论价检查与 0 成交隔离**：Phase A 仅当对侧当前无实单或本轮确定撤单且打算下新单时，才核查对侧理论新价与本侧旧单的 `minGapTicks` 间距，避免对侧不改单时误撤；仅当真实发生新成交或 `-2013` 恢复路径时才清空 `lastSceneReadAt` 触发全量 `refreshScene`（其中 0 成交 `-2013` 与手工结束路径不刷新 `lastFillAt`），0 成交普通撤单、`-2011`/WS 抢先结清与 HTTP 200 `EXPIRED` 均不刷新持仓、不中断同轮补挂；成交后持仓/挂单未即时落盘时按 `[500, 1500, 3000] ms` 阶梯退避重刷（无论滞后重试当轮还是退避等待期内，只要场上仍有活动挂单，WS 急撤与 Phase A 保护性撤单照常放行，仅拦截 Step 5 发新单直至持仓核实完成），命中额度或限流错误（含 `HTTP 403/418/429`、`-1003/-1015`）时 `running` 任务退避 `5000 ms`（限流撤单不计入 5 次失败次数、共享 60 秒持续无法撤单停机上限；人工暂停/恢复/结束立即清退避）。
+- **发单前 WS 新鲜度复核**：Phase A 撤单结束后进入 Phase B/C 发新单前，复核当前 WS 深度与标记价快照代次及连接状态：若 WS 断线失效或盘口/标记价逆向移动、踩穿对手盘、可用敞口收窄，立刻放弃本轮旧价发单并通过 `scheduleWsWake` 唤醒重算（冷却期内亦安排 ≤ 150 ms 尾随重试）。
 - **己方深度扣除边界**：
   - `GTX`（可见挂单）须先经 `stripOwnBook` 按价格精确扣除当前本任务未成交挂单（`quantity - filledQuantity`）数量，再取外部买一/卖一（`extBid` / `extAsk`）；
   - `HIDDEN`（隐藏单）不会进入交易所公开深度，读取公开盘口后**跳过 `stripOwnBook` 扣减**，避免误把同价位外部对手流动性扣掉。
@@ -28,9 +28,10 @@
   - **`HIDDEN`（隐藏单）**：仅当 `exchangeInfo.timeInForce` 明确包含 `HIDDEN` 时允许预览与下单；盘口不可见可减少被抢跑压价，但**与 `GTX` 互斥且无交易所级 Post-Only 保护**——发单在途数十到数百毫秒内若盘口跳穿挂单价，会直接按对手盘吃单成交（`FILLED` / `PARTIALLY_FILLED`）并计入平仓进度、跳过同轮旧现场另一侧发单。若发生结果未知（`unknown` / `-2013`），`openOrders + positionRisk` 双重复核看到持仓下降会立即 `halted` 转人工，不会误判未创建。
   - 双向持仓模式（`LONG` / `SHORT`）按 `positionSide` 减仓，不传 `reduceOnly`；
   - 单向持仓模式（`BOTH`）附带 `reduceOnly: 'true'`。
-- **库存偏移与敞口上限**：设 `netShift = buyRemaining - sellRemaining`。
+- **库存偏移、领先侧外退与标记价防毒流护栏**：设 `netShift = buyRemaining - sellRemaining`。
   - 平衡时（`netShift = 0`）：买单按 `extBid + improveTicks * tick`、卖单按 `extAsk - improveTicks * tick` 挂出，赚取盘口内侧价差。
-  - 一侧领先成交或存在初始持仓差额时（如 `flatten` 模式下空侧仓位更多），按 `|netShift| / maxImbalanceQty` 比例让落后侧增加 `skewTicks` 向中间价推进、领先侧外退让位；当净偏移达到 `maxImbalanceQty` 时暂停领先侧挂单，单边挂单追平。
+  - 一侧领先成交或存在初始持仓差额时（如 `flatten` 模式下空侧仓位更多），按 `|netShift| / maxImbalanceQty` 比例让落后侧增加 `boost` tick 向中间价推进、领先侧按 `improveTicks - boost` 对称外退（允许退至外部盘口后排排队，不再强制夹紧在 `0`）；当净偏移达到 `maxImbalanceQty` 时暂停领先侧挂单，单边挂单追平。
+  - **标记价防毒流（`markGuard`，默认开启）**：若当前存在新鲜实时 `markPrice`，均衡及领先侧挂单价不得穿越 `markPrice`（买单 `< markPrice`、卖单 `> markPrice`；当 `markPrice <= extBid` 或 `markPrice >= extAsk` 时暂停对应侧均衡及领先侧挂单，落后侧允许守在 `extBid`/`extAsk` 防死锁）；当回退至 500ms 流或 REST 兜底导致无实时 `markPrice` 时，自动退化为盘口中点软上限约束报价不跨过盘口中线；关闭 `markGuard` 时仅按外部盘口报价。
   - 每笔挂单量严格受 `min(clipQty, remaining, room, maxQuantity)` 限制（其中 `room` 保证单笔满成交也不突破 `maxImbalanceQty`）；尾部不足 `minNotional` 且在 `1.2 × clipQty` 与 `room` 内的碎单自动并入上一笔。
 - **防自成交硬性约束**：
   1. 买价严格小于 `extAsk`，卖价严格大于 `extBid`；
@@ -39,8 +40,10 @@
   4. 任何一侧存在 `unknown` / `canceling` 委托时暂停双侧发新单。
 
 ### 2.3 改单迟滞（`shouldCancelOpenOrder`）
-- 目标暂停、剩余量超允许敞口、踩到外部对手盘、与对侧实际挂单（或本轮将挂出的对侧新价）价差小于 `minGapTicks` 或盘口逆向偏离 **≥ 2 tick** 时**立即撤单**（含 WS 推来触发立刻唤醒）；
-- 仅逆向偏离 1 tick（未踩穿对手盘且满足防自成交间距）或盘口向有利方向拉开时，需至少静置 `max(3000 ms, intervalMs)` 才撤旧改价，减少无意义撤挂权重。
+- 目标暂停、剩余量超允许敞口、踩到外部对手盘、与对侧实际挂单（或本轮将挂出的对侧新价）价差小于 `minGapTicks`、逆向偏离下挂单价已穿越 `markPrice`、或盘口逆向偏离 **≥ 2 tick** 时**立即撤单**（含 WS 推来触发立刻唤醒）；
+- 当挂单创建早于最近一次真实成交（`lastFillAt > createdAt`）时，落后侧向目标追价与紧保护态 1-tick 逆向退让均**立即撤单**（0 ms，绕过 `minRestMs`）；
+- 当存在未平剩余净偏差（`netRemainingShift !== 0`）或处于最近 `15000 ms` 成交保护期内，1-tick 逆向偏离与落后侧 ≥ 2 tick 追价仅需静置 `fastRestMs = 500 ms` 即可改价；
+- 均衡且超出成交保护期的 1-tick 盘口微抖动或有利拉开仍需静置 `max(3000 ms, intervalMs)` 才撤旧改价，兼顾追平响应与权重控制。
 
 ## 3. 状态机、联动守卫与故障恢复
 

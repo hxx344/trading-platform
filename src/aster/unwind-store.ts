@@ -28,6 +28,8 @@ export interface UnwindMarketSnapshot {
   extBidQty: string | null;
   extAsk: string | null;
   extAskQty: string | null;
+  markPrice?: string | null;
+  markAt?: number | null;
   at: number;
   source?: 'ws' | 'rest';
 }

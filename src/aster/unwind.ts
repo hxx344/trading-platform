@@ -27,11 +27,15 @@ import {
 
 const DEPTH_LIMIT = 10;
 const WS_DEPTH_MAX_AGE_MS = 3_000;
-const WS_URGENT_WAKE_COOLDOWN_MS = 250;
+const WS_MARK_MAX_AGE_MS = 5_000;
+const WS_URGENT_WAKE_COOLDOWN_MS = 150;
+const FAST_REST_MS = 500;
+const RECENT_FILL_PROTECT_MS = 15_000;
 const CALL_TIMEOUT_MS = 8_000;
 const ORDER_TIMEOUT_MS = 5_000;
 const SCENE_REFRESH_MS = 15_000;
-const SCENE_LAG_RETRY_MS = 3_000;
+const SCENE_LAG_RETRY_STEPS_MS = [500, 1_500, 3_000] as const;
+const SCENE_IMMEDIATE_RETRY_MS = 150;
 const BUDGET_ERROR_BACKOFF_MS = 5_000;
 const CLOCK_TOLERANCE_MS = 5_000;
 const MAX_CONSECUTIVE_GTX_MISSES = 15;
@@ -178,6 +182,7 @@ export interface UnwindPreviewView {
   extBidQty: string;
   extAsk: string;
   extAskQty: string;
+  markPrice: string | null;
   spread: string;
   initialQuotes: {
     sellPrice: string | null;
@@ -210,6 +215,8 @@ const newClientOrderId = (): string => `${UNWIND_CLIENT_PREFIX}${randomBytes(12)
 const errText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 180);
 const taskTimeInForce = (task: Pick<UnwindTaskRecord, 'config'>): UnwindTimeInForce =>
   task.config.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX';
+const taskMarkGuard = (task: Pick<UnwindTaskRecord, 'config'>): boolean =>
+  task.config.markGuard !== false;
 const orderTimeInForce = (order: Pick<UnwindOrderRecord, 'timeInForce'>): UnwindTimeInForce =>
   order.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX';
 
@@ -280,7 +287,7 @@ function projectTask(task: UnwindTaskRecord): UnwindTaskView {
     quantityStep: task.quantityStep,
     minQuantity: task.minQuantity,
     status: task.status,
-    config: { ...task.config, timeInForce: taskTimeInForce(task) },
+    config: { ...task.config, timeInForce: taskTimeInForce(task), markGuard: taskMarkGuard(task) },
     sellLong,
     buyShort,
     netFilledGap: sub(sellLong.filledQty, buyShort.filledQty),
@@ -344,14 +351,18 @@ export function createAsterUnwind({
   const fillSeq = new Map<string, number>();
   const sceneLagSince = new Map<string, number>();
   const sceneRetryAfter = new Map<string, number>();
+  const sceneLagAttempts = new Map<string, number>();
+  const lastFillAtByTask = new Map<string, number>();
   const rateLimitUntil = new Map<string, number>();
   const inFlightCancels = new Set<string>();
   const lastWsWakeAt = new Map<string, number>();
   const wsWakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const markFillActivity = (taskId: string) => {
+  const markFillActivity = (taskId: string, isFill = true) => {
     fillSeq.set(taskId, (fillSeq.get(taskId) ?? 0) + 1);
+    if (isFill) lastFillAtByTask.set(taskId, now());
     lastSceneReadAt.delete(taskId);
     sceneRetryAfter.delete(taskId);
+    sceneLagAttempts.delete(taskId);
   };
   const clearWsWakeTimer = (taskId: string) => {
     const timer = wsWakeTimers.get(taskId);
@@ -368,8 +379,23 @@ export function createAsterUnwind({
     lastSceneReadAt.delete(taskId);
     sceneLagSince.delete(taskId);
     sceneRetryAfter.delete(taskId);
+    sceneLagAttempts.delete(taskId);
+    lastFillAtByTask.delete(taskId);
     rateLimitUntil.delete(taskId);
     lastWsWakeAt.delete(taskId);
+  };
+
+  const quoteContext = (task: UnwindTaskRecord, at: number) => {
+    const markGuard = taskMarkGuard(task);
+    const markEntry = markGuard ? (depthStream?.latestMark?.(task.symbol, WS_MARK_MAX_AGE_MS) ?? null) : null;
+    const markPrice = markEntry?.mark.markPrice ?? null;
+    const lastFillAt = lastFillAtByTask.get(task.id) ?? null;
+    const netRemainingShift = sub(
+      legRemaining(task.buyShort, task.quantityStep),
+      legRemaining(task.sellLong, task.quantityStep),
+    );
+    const tightAdverse = !isZero(netRemainingShift) || (lastFillAt !== null && at - lastFillAt <= RECENT_FILL_PROTECT_MS);
+    return { markGuard, markEntry, markPrice, lastFillAt, tightAdverse };
   };
 
   async function readAccountScene(accountId: string, symbol: string, callOpt: CallOptions): Promise<{ open: OpenOrderSummary[]; positionsRaw: unknown }> {
@@ -599,9 +625,11 @@ export function createAsterUnwind({
     const openSell = open.find(o => o.leg === 'sellLong') ?? null;
     const openBuy = open.find(o => o.leg === 'buyShort') ?? null;
     const stripped = stripForOrders(entry.depth, openSell, openBuy);
+    const ctx = quoteContext(task, checkAt);
     const quotes = computeQuotes({
       extBid: stripped.extBid,
       extAsk: stripped.extAsk,
+      markPrice: ctx.markPrice,
       tickSize: task.tickSize,
       minPrice: task.minPrice,
       maxPrice: task.maxPrice,
@@ -611,13 +639,16 @@ export function createAsterUnwind({
       minNotional: task.minNotional,
       sellRemaining: legRemaining(task.sellLong, task.quantityStep),
       buyRemaining: legRemaining(task.buyShort, task.quantityStep),
-      config: { ...task.config, timeInForce: taskTimeInForce(task) },
+      config: { ...task.config, timeInForce: taskTimeInForce(task), markGuard: ctx.markGuard },
     });
+    const isBuyLagging = cmp(quotes.netShift, '0') > 0;
+    const isSellLagging = cmp(quotes.netShift, '0') < 0;
     const evaluateLeg = (
       side: 'buy' | 'sell',
       ord: UnwindOrderRecord | null,
       want: QuoteLeg | null,
       oppOrd: UnwindOrderRecord | null,
+      isLagging: boolean,
     ): boolean => {
       if (!ord) return false;
       return shouldCancelOpenOrder({
@@ -634,24 +665,42 @@ export function createAsterUnwind({
         oppositeWantPrice: null,
         minGapTicks: task.config.minGapTicks,
         tickSize: task.tickSize,
+        markPrice: ctx.markPrice,
+        isLagging,
+        tightAdverse: ctx.tightAdverse,
+        lastFillAt: ctx.lastFillAt,
+        fastRestMs: FAST_REST_MS,
       }) !== null;
     };
-    return evaluateLeg('sell', openSell, quotes.sell, openBuy)
-      || evaluateLeg('buy', openBuy, quotes.buy, openSell);
+    return evaluateLeg('sell', openSell, quotes.sell, openBuy, isSellLagging)
+      || evaluateLeg('buy', openBuy, quotes.buy, openSell, isBuyLagging);
+  };
+
+  const handleMarketUpdate = (symbol: string, markOnly = false) => {
+    if (!store || !isWriterActive() || draining || !depthStream) return;
+    const entry = depthStream.latest(symbol, WS_DEPTH_MAX_AGE_MS);
+    if (!entry) return;
+    const s = store;
+    const at = now();
+    for (const task of s.listActiveTasks()) {
+      if (task.status !== 'running' || task.symbol !== symbol) continue;
+      if (markOnly && !taskMarkGuard(task)) continue;
+      if ((rateLimitUntil.get(task.id) ?? 0) > at) continue;
+      if (shouldUrgentWake(s, task, entry)) {
+        scheduleWsWake(task.id);
+      }
+    }
   };
 
   const unsubscribeDepth = depthStream
-    ? depthStream.subscribe((symbol, entry) => {
-        if (!store || !isWriterActive() || draining) return;
-        const s = store;
-        const at = now();
-        for (const task of s.listActiveTasks()) {
-          if (task.status !== 'running' || task.symbol !== symbol) continue;
-          if ((rateLimitUntil.get(task.id) ?? 0) > at) continue;
-          if (shouldUrgentWake(s, task, entry)) {
-            scheduleWsWake(task.id);
-          }
-        }
+    ? depthStream.subscribe(symbol => {
+        handleMarketUpdate(symbol, false);
+      })
+    : () => undefined;
+
+  const unsubscribeMark = depthStream?.subscribeMark
+    ? depthStream.subscribeMark(symbol => {
+        handleMarketUpdate(symbol, true);
       })
     : () => undefined;
 
@@ -718,6 +767,7 @@ export function createAsterUnwind({
 
   function haltTask(s: UnwindStore, taskId: string, reason: string, notifyAlert = true): void {
     clearWsWakeTimer(taskId);
+    sceneLagAttempts.delete(taskId);
     const at = now();
     let message: string | null = null;
     s.tx(() => {
@@ -855,7 +905,7 @@ export function createAsterUnwind({
             updatedAt: checkAt,
           });
         });
-        markFillActivity(task.id);
+        markFillActivity(task.id, false);
         return { settledNow: true, filledIncreased: false };
       }
       // During explicit operator cancel ('stopping'), no new orders will be sent and exchange confirms order is gone from book.
@@ -873,7 +923,7 @@ export function createAsterUnwind({
             updatedAt: checkAt,
           });
         });
-        markFillActivity(task.id);
+        markFillActivity(task.id, false);
         return { settledNow: true, filledIncreased: false };
       }
       if (!passive) {
@@ -1245,7 +1295,7 @@ export function createAsterUnwind({
     }
   }
 
-  async function refreshScene(s: UnwindStore, task: UnwindTaskRecord): Promise<{ aborted: boolean; filledOrSettled: boolean }> {
+  async function refreshScene(s: UnwindStore, task: UnwindTaskRecord): Promise<{ aborted: boolean; filledOrSettled: boolean; lagged: boolean }> {
     const callOpt = { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) };
     const seqBefore = fillSeq.get(task.id) ?? 0;
     const trackedBefore = new Set(s.listOpenOrders(task.id).map(o => o.clientOrderId));
@@ -1262,7 +1312,7 @@ export function createAsterUnwind({
     const wrongShort = shortSnap.positions.some(r => r.symbol === task.symbol && r.direction !== 'short' && !isZero(r.quantity));
     if (wrongLong || wrongShort) {
       haltTask(s, task.id, `检测到子账号在 ${task.symbol} 新开双向对锁仓位，已撤单并暂停`);
-      return { aborted: true, filledOrSettled: false };
+      return { aborted: true, filledOrSettled: false, lagged: false };
     }
     const longRow = pickOpposingPosition(longSnap.positions, task.symbol, 'long');
     const shortRow = pickOpposingPosition(shortSnap.positions, task.symbol, 'short');
@@ -1282,12 +1332,15 @@ export function createAsterUnwind({
     }
     if (foreign.length) {
       haltTask(s, task.id, `检测到非本任务的外部挂单（${foreign.slice(0, 3).map(o => o.clientOrderId || o.orderId).join('、')}），已撤单并暂停`);
-      return { aborted: true, filledOrSettled: false };
+      return { aborted: true, filledOrSettled: false, lagged: false };
     }
     if (transientDelayed.length) {
-      sceneRetryAfter.set(task.id, at + SCENE_LAG_RETRY_MS);
+      const attempt = sceneLagAttempts.get(task.id) ?? 0;
+      sceneLagAttempts.set(task.id, attempt + 1);
+      const delay = SCENE_LAG_RETRY_STEPS_MS[Math.min(attempt, SCENE_LAG_RETRY_STEPS_MS.length - 1)]!;
+      sceneRetryAfter.set(task.id, at + delay);
       lastSceneReadAt.delete(task.id);
-      return { aborted: false, filledOrSettled: true };
+      return { aborted: false, filledOrSettled: true, lagged: true };
     }
 
     // Also reconcile any tracked open order that vanished from openOrdersFor (e.g. filled/expired while stream disconnected).
@@ -1304,7 +1357,7 @@ export function createAsterUnwind({
       // Do not pair pre-fill positions with post-fill filledQty; force a clean re-read next round (L054/L089).
       sceneRetryAfter.delete(task.id);
       lastSceneReadAt.delete(task.id);
-      return { aborted: false, filledOrSettled: true };
+      return { aborted: false, filledOrSettled: true, lagged: false };
     }
 
     const longActual = longRow ? longRow.quantity : '0';
@@ -1338,6 +1391,7 @@ export function createAsterUnwind({
         return;
       }
       sceneLagSince.delete(task.id);
+      sceneLagAttempts.delete(task.id);
       latest.sellLong.actualQty = longActual;
       latest.sellLong.filledAtActualQty = latest.sellLong.filledQty;
       latest.buyShort.actualQty = shortActual;
@@ -1348,17 +1402,22 @@ export function createAsterUnwind({
       sceneCommitted = true;
     });
     if (sceneStale || !sceneCommitted || (fillSeq.get(task.id) ?? 0) !== seqBefore) {
-      if (sceneLagged && (fillSeq.get(task.id) ?? 0) === seqBefore) {
-        sceneRetryAfter.set(task.id, at + SCENE_LAG_RETRY_MS);
+      const onlyLagged = sceneLagged && (fillSeq.get(task.id) ?? 0) === seqBefore;
+      if (onlyLagged) {
+        const attempt = sceneLagAttempts.get(task.id) ?? 0;
+        sceneLagAttempts.set(task.id, attempt + 1);
+        const delay = SCENE_LAG_RETRY_STEPS_MS[Math.min(attempt, SCENE_LAG_RETRY_STEPS_MS.length - 1)]!;
+        sceneRetryAfter.set(task.id, at + delay);
       } else {
         sceneRetryAfter.delete(task.id);
       }
       lastSceneReadAt.delete(task.id);
-      return { aborted: false, filledOrSettled: true };
+      return { aborted: false, filledOrSettled: true, lagged: onlyLagged };
     }
+    sceneLagAttempts.delete(task.id);
     sceneRetryAfter.delete(task.id);
     lastSceneReadAt.set(task.id, at);
-    return { aborted: false, filledOrSettled: false };
+    return { aborted: false, filledOrSettled: false, lagged: false };
   }
 
   async function tickTask(s: UnwindStore, initialTask: UnwindTaskRecord): Promise<void> {
@@ -1474,8 +1533,9 @@ export function createAsterUnwind({
           return;
         }
         if (sceneRes.filledOrSettled) {
-          // Re-check unsettled after book sync or require a clean next tick before completion.
-          return;
+          // Re-check unsettled after book sync or require a clean next tick before completion;
+          // during L054 lag backoff, still continue to Step 3/4 Phase A to protect any resting open orders (blocked before Step 5).
+          if (!sceneRes.lagged || s.listOpenOrders(taskId).length === 0) return;
         }
       }
     }
@@ -1507,14 +1567,17 @@ export function createAsterUnwind({
     }
 
     // 3. Read public depth (prefer fresh WS snapshot, fall back to REST) & compute stripped external BBO + quotes.
+    const ctxBeforeDepth = quoteContext(task, now());
     const wsEntry = depthStream?.latest(task.symbol, WS_DEPTH_MAX_AGE_MS) ?? null;
     const depthRead = wsEntry
-      ? { depth: wsEntry.depth, source: 'ws' as const, wsVersion: wsEntry.version }
-      : { depth: await trading.depth(task.symbol, DEPTH_LIMIT, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) }), source: 'rest' as const, wsVersion: null };
+      ? { depth: wsEntry.depth, source: 'ws' as const, wsVersion: wsEntry.version, markVersion: ctxBeforeDepth.markEntry?.version ?? null }
+      : { depth: await trading.depth(task.symbol, DEPTH_LIMIT, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) }), source: 'rest' as const, wsVersion: null, markVersion: null as number | null };
     const depth = depthRead.depth;
     if ((fillSeq.get(taskId) ?? 0) !== seqAtQuote) return;
     task = s.getTask(taskId);
     if (!task || task.status !== 'running') return;
+    const quoteCtx = wsEntry ? ctxBeforeDepth : quoteContext(task, now());
+    if (!wsEntry) depthRead.markVersion = quoteCtx.markEntry?.version ?? null;
     const currentOpen = s.listOpenOrders(taskId);
     const openSell = currentOpen.find(o => o.leg === 'sellLong' && o.state === 'open') ?? null;
     const openBuy = currentOpen.find(o => o.leg === 'buyShort' && o.state === 'open') ?? null;
@@ -1522,6 +1585,7 @@ export function createAsterUnwind({
     const quotes = computeQuotes({
       extBid: stripped.extBid,
       extAsk: stripped.extAsk,
+      markPrice: quoteCtx.markPrice,
       tickSize: task.tickSize,
       minPrice: task.minPrice,
       maxPrice: task.maxPrice,
@@ -1531,13 +1595,22 @@ export function createAsterUnwind({
       minNotional: task.minNotional,
       sellRemaining: sellRem,
       buyRemaining: buyRem,
-      config: { ...task.config, timeInForce: taskTimeInForce(task) },
+      config: { ...task.config, timeInForce: taskTimeInForce(task), markGuard: quoteCtx.markGuard },
     });
 
     s.tx(() => {
       const cur = s.getTask(taskId);
       if (!cur || cur.status !== 'running') return;
-      cur.market = { extBid: stripped.extBid, extBidQty: stripped.extBidQty, extAsk: stripped.extAsk, extAskQty: stripped.extAskQty, at: depth.receivedAt, source: depthRead.source };
+      cur.market = {
+        extBid: stripped.extBid,
+        extBidQty: stripped.extBidQty,
+        extAsk: stripped.extAsk,
+        extAskQty: stripped.extAskQty,
+        markPrice: quoteCtx.markPrice,
+        markAt: quoteCtx.markEntry?.mark.receivedAt ?? null,
+        at: depth.receivedAt,
+        source: depthRead.source,
+      };
       cur.sellLong.pauseReason = quotes.pauseReason.sell;
       cur.buyShort.pauseReason = quotes.pauseReason.buy;
       if (cur.reason?.startsWith('轮次读取或执行异常')) cur.reason = null;
@@ -1547,6 +1620,8 @@ export function createAsterUnwind({
 
     const minRestMs = Math.max(3_000, task.config.intervalMs);
     const checkAt = now();
+    const isBuyLagging = cmp(quotes.netShift, '0') > 0;
+    const isSellLagging = cmp(quotes.netShift, '0') < 0;
 
     // 4. Phase A: Cancel stale or conflicting orders BEFORE placing anything new.
     let cancelPendingOrFilled = false;
@@ -1565,6 +1640,11 @@ export function createAsterUnwind({
           oppositeWantPrice: null,
           minGapTicks: task.config.minGapTicks,
           tickSize: task.tickSize,
+          markPrice: quoteCtx.markPrice,
+          isLagging: isSellLagging,
+          tightAdverse: quoteCtx.tightAdverse,
+          lastFillAt: quoteCtx.lastFillAt,
+          fastRestMs: FAST_REST_MS,
         })
       : null;
     const buyOwnCancel = openBuy
@@ -1582,6 +1662,11 @@ export function createAsterUnwind({
           oppositeWantPrice: null,
           minGapTicks: task.config.minGapTicks,
           tickSize: task.tickSize,
+          markPrice: quoteCtx.markPrice,
+          isLagging: isBuyLagging,
+          tightAdverse: quoteCtx.tightAdverse,
+          lastFillAt: quoteCtx.lastFillAt,
+          fastRestMs: FAST_REST_MS,
         })
       : null;
     const canPlaceThisRound = lastSceneReadAt.has(taskId);
@@ -1602,6 +1687,11 @@ export function createAsterUnwind({
               oppositeWantPrice: quotes.buy!.price,
               minGapTicks: task.config.minGapTicks,
               tickSize: task.tickSize,
+              markPrice: quoteCtx.markPrice,
+              isLagging: isSellLagging,
+              tightAdverse: quoteCtx.tightAdverse,
+              lastFillAt: quoteCtx.lastFillAt,
+              fastRestMs: FAST_REST_MS,
             })
           : null))
       : null;
@@ -1627,6 +1717,11 @@ export function createAsterUnwind({
         oppositeWantPrice: sellWillPlaceNow ? quotes.sell!.price : null,
         minGapTicks: task.config.minGapTicks,
         tickSize: task.tickSize,
+        markPrice: quoteCtx.markPrice,
+        isLagging: isBuyLagging,
+        tightAdverse: quoteCtx.tightAdverse,
+        lastFillAt: quoteCtx.lastFillAt,
+        fastRestMs: FAST_REST_MS,
       });
       if (cancelReason) {
         const res = await cancelOneOrder(s, task, openBuy, cancelReason);
@@ -1639,20 +1734,50 @@ export function createAsterUnwind({
     const isQuoteStillSafeForWs = (currentTask: UnwindTaskRecord, leg: UnwindLeg, want: QuoteLeg): boolean => {
       if (!depthStream) return true;
       const checkSafe = (): boolean => {
+        const markGuard = taskMarkGuard(currentTask);
         const freshWs = depthStream.latest(currentTask.symbol, WS_DEPTH_MAX_AGE_MS);
-        if (!freshWs) return depthRead.source !== 'ws';
-        if (depthRead.wsVersion !== null && freshWs.version === depthRead.wsVersion) return true;
+        const freshMark = markGuard ? (depthStream.latestMark?.(currentTask.symbol, WS_MARK_MAX_AGE_MS) ?? null) : null;
+        const freshMarkVersion = freshMark?.version ?? null;
+        const side = leg === 'sellLong' ? 'sell' : 'buy';
+        if (!freshWs) {
+          if (depthRead.source !== 'ws') {
+            if (!markGuard || freshMarkVersion === depthRead.markVersion) return true;
+            const freshQuotes = computeQuotes({
+              extBid: stripped.extBid,
+              extAsk: stripped.extAsk,
+              markPrice: freshMark?.mark.markPrice ?? null,
+              tickSize: currentTask.tickSize,
+              minPrice: currentTask.minPrice,
+              maxPrice: currentTask.maxPrice,
+              quantityStep: currentTask.quantityStep,
+              minQuantity: currentTask.minQuantity,
+              maxQuantity: currentTask.maxQuantity,
+              minNotional: currentTask.minNotional,
+              sellRemaining: legRemaining(currentTask.sellLong, currentTask.quantityStep),
+              buyRemaining: legRemaining(currentTask.buyShort, currentTask.quantityStep),
+              config: { ...currentTask.config, timeInForce: taskTimeInForce(currentTask), markGuard },
+            });
+            const freshWant = leg === 'sellLong' ? freshQuotes.sell : freshQuotes.buy;
+            if (!freshWant || cmp(want.quantity, freshWant.quantity) > 0) return false;
+            if ((side === 'buy' && cmp(want.price, freshWant.price) > 0) || (side === 'sell' && cmp(want.price, freshWant.price) < 0)) return false;
+            return true;
+          }
+          return false;
+        }
+        if (depthRead.wsVersion !== null && freshWs.version === depthRead.wsVersion && (!markGuard || freshMarkVersion === depthRead.markVersion)) {
+          return true;
+        }
         const liveOpen = s.listOpenOrders(taskId);
         const liveSell = liveOpen.find(o => o.leg === 'sellLong' && o.state === 'open') ?? null;
         const liveBuy = liveOpen.find(o => o.leg === 'buyShort' && o.state === 'open') ?? null;
         const freshStripped = stripForOrders(freshWs.depth, liveSell, liveBuy);
-        const side = leg === 'sellLong' ? 'sell' : 'buy';
         if (!freshStripped.extBid || !freshStripped.extAsk || cmp(freshStripped.extBid, freshStripped.extAsk) >= 0) return false;
         if (side === 'buy' && cmp(want.price, freshStripped.extAsk) >= 0) return false;
         if (side === 'sell' && cmp(want.price, freshStripped.extBid) <= 0) return false;
         const freshQuotes = computeQuotes({
           extBid: freshStripped.extBid,
           extAsk: freshStripped.extAsk,
+          markPrice: freshMark?.mark.markPrice ?? null,
           tickSize: currentTask.tickSize,
           minPrice: currentTask.minPrice,
           maxPrice: currentTask.maxPrice,
@@ -1662,7 +1787,7 @@ export function createAsterUnwind({
           minNotional: currentTask.minNotional,
           sellRemaining: legRemaining(currentTask.sellLong, currentTask.quantityStep),
           buyRemaining: legRemaining(currentTask.buyShort, currentTask.quantityStep),
-          config: { ...currentTask.config, timeInForce: taskTimeInForce(currentTask) },
+          config: { ...currentTask.config, timeInForce: taskTimeInForce(currentTask), markGuard },
         });
         const freshWant = leg === 'sellLong' ? freshQuotes.sell : freshQuotes.buy;
         if (!freshWant || cmp(want.quantity, freshWant.quantity) > 0) return false;
@@ -1759,7 +1884,7 @@ export function createAsterUnwind({
       }
       if (!lastSceneReadAt.has(t.id)) {
         const retryAt = sceneRetryAfter.get(t.id) ?? 0;
-        const retryWait = retryAt > at ? Math.max(1_000, retryAt - at) : 1_000;
+        const retryWait = retryAt > at ? Math.max(100, retryAt - at) : SCENE_IMMEDIATE_RETRY_MS;
         minWait = Math.min(minWait, open.length > 0 ? Math.min(t.config.intervalMs, retryWait) : retryWait);
         continue;
       }
@@ -1902,9 +2027,12 @@ export function createAsterUnwind({
         throw new ContractError(400, 'invalid_value', `单笔挂单量 ${config.clipQty} 按当前盘口估算名义金额不足交易所最小要求 ${rule.minNotional} ${rule.quoteAsset}`);
       }
 
+      const previewMarkEntry = depthStream?.latestMark?.(input.symbol, WS_MARK_MAX_AGE_MS) ?? null;
+      const previewMark = previewMarkEntry?.mark.markPrice ?? longRow.markPrice ?? null;
       const initial = computeQuotes({
         extBid: stripped.extBid,
         extAsk: stripped.extAsk,
+        markPrice: config.markGuard !== false ? previewMark : null,
         tickSize: rule.tickSize,
         minPrice: rule.minPrice,
         maxPrice: rule.maxPrice,
@@ -1943,6 +2071,7 @@ export function createAsterUnwind({
         extBidQty: stripped.extBidQty,
         extAsk: stripped.extAsk,
         extAskQty: stripped.extAskQty,
+        markPrice: previewMark,
         spread: sub(stripped.extAsk, stripped.extBid),
         initialQuotes: {
           sellPrice: initial.sell?.price ?? null,
@@ -1951,17 +2080,15 @@ export function createAsterUnwind({
           buyQty: initial.buy?.quantity ?? null,
           pauseReason: initial.pauseReason,
         },
-        notes: config.timeInForce === 'HIDDEN'
-          ? [
-              '当前选用隐藏单 (LIMIT + HIDDEN) 只减仓限价单：盘口深度不可见，读取盘口后不做己方挂单深度扣除。',
-              '注意：HIDDEN 与 GTX 互斥，无交易所级 Post-Only 保护；发单在途若盘口跳穿挂单价，可能直接按对手盘吃单成交。',
-              `盘口优先消费 WebSocket 实时快照（断线或超 3 秒自动回退 REST），并强制保持卖单价 − 买单价 ≥ ${config.minGapTicks} 个跳动点（${mul(String(config.minGapTicks), rule.tickSize)} ${rule.quoteAsset}）防自成交。`,
-            ]
-          : [
-              '全程仅发送 Post-Only (LIMIT + GTX) 只减仓限价单，绝不主动市价吃单。',
-              `盘口优先消费 WebSocket 实时快照（断线或超 3 秒自动回退 REST），每轮剥离己方挂单深度后报价，并强制保持卖单价 − 买单价 ≥ ${config.minGapTicks} 个跳动点（${mul(String(config.minGapTicks), rule.tickSize)} ${rule.quoteAsset}），先撤冲突单再挂新单以防触发自成交。`,
-              '若配对被停用、发生 ADL、检测到外部挂单或连续 15 次 GTX 拒单，任务会自动撤单并暂停。',
-            ],
+        notes: [
+          config.timeInForce === 'HIDDEN'
+            ? '当前选用隐藏单 (LIMIT + HIDDEN) 只减仓限价单：盘口深度不可见，读取盘口后不做己方挂单深度扣除；与 GTX 互斥且无 Post-Only 保护，发单在途跳穿可能直接吃单。'
+            : '全程仅发送 Post-Only (LIMIT + GTX) 只减仓限价单，绝不主动市价吃单，并自动剥离己方可见挂单深度。',
+          config.markGuard !== false
+            ? '已开启标记价防毒流：优先通过 100ms 盘口 + 标记价 WS 合并流实时约束报价与撤单（异常时自动回退 500ms 流或盘口中点约束），并按比例让领先侧退后、落后侧成交后立即追平。'
+            : '当前已关闭标记价防毒流：仅按外部盘口报价与改价（仍保留 100ms 盘口联动与成交后立即追平）。',
+          `强制保持卖单价 − 买单价 ≥ ${config.minGapTicks} 个跳动点（${mul(String(config.minGapTicks), rule.tickSize)} ${rule.quoteAsset}）防自成交；遇配对停用、ADL、外部挂单或连续 15 次拒单自动撤单暂停。`,
+        ],
       };
 
       for (const [key, item] of previews) {
@@ -2038,7 +2165,16 @@ export function createAsterUnwind({
             filledNotional: '0',
             pauseReason: preview.initialQuotes.pauseReason.buy,
           },
-          market: { extBid: preview.extBid, extBidQty: preview.extBidQty, extAsk: preview.extAsk, extAskQty: preview.extAskQty, at, source: 'rest' },
+          market: {
+            extBid: preview.extBid,
+            extBidQty: preview.extBidQty,
+            extAsk: preview.extAsk,
+            extAskQty: preview.extAskQty,
+            markPrice: preview.markPrice,
+            markAt: preview.markPrice ? at : null,
+            at,
+            source: 'rest',
+          },
           reason: null,
           consecutiveGtxMisses: 0,
           lastSceneAt: at,
@@ -2048,7 +2184,8 @@ export function createAsterUnwind({
         };
         s.insertTask(task);
         previews.delete(previewId);
-        startedMsg = `【双边拆单启动】配对 ${task.pairId} ${task.symbol}（${task.config.mode === 'flatten' ? '双边全平' : '对称减仓'} · ${taskTimeInForce(task)}）：平多目标 ${task.sellLong.targetQty}，平空目标 ${task.buyShort.targetQty}，单笔 ${task.config.clipQty}，最大净敞口 ${task.config.maxImbalanceQty}`;
+        const guardTag = taskMarkGuard(task) ? ' · 标记价防毒流' : '';
+        startedMsg = `【双边拆单启动】配对 ${task.pairId} ${task.symbol}（${task.config.mode === 'flatten' ? '双边全平' : '对称减仓'} · ${taskTimeInForce(task)}${guardTag}）：平多目标 ${task.sellLong.targetQty}，平空目标 ${task.buyShort.targetQty}，单笔 ${task.config.clipQty}，最大净敞口 ${task.config.maxImbalanceQty}`;
         return { taskId, response: { task: projectTask(task) } };
       });
       if (!result.duplicate && startedMsg) {
@@ -2080,6 +2217,8 @@ export function createAsterUnwind({
       });
       if (!result.duplicate) {
         sceneRetryAfter.delete(id);
+        sceneLagAttempts.delete(id);
+        lastFillAtByTask.delete(id);
         rateLimitUntil.delete(id);
         clearWsWakeTimer(id);
         syncDepthSubscriptions();
@@ -2116,6 +2255,8 @@ export function createAsterUnwind({
         lastSceneReadAt.delete(id);
         sceneLagSince.delete(id);
         sceneRetryAfter.delete(id);
+        sceneLagAttempts.delete(id);
+        lastFillAtByTask.delete(id);
         rateLimitUntil.delete(id);
         lastWsWakeAt.delete(id);
         return { taskId: id, response: { task: projectTask(task) } };
@@ -2172,6 +2313,7 @@ export function createAsterUnwind({
         if (result.task.status === 'canceled') clearTaskRuntimeState(id);
         else {
           sceneRetryAfter.delete(id);
+          sceneLagAttempts.delete(id);
           rateLimitUntil.delete(id);
           clearWsWakeTimer(id);
         }
@@ -2247,7 +2389,10 @@ export function createAsterUnwind({
     }
     unsubscribeOrders();
     unsubscribeDepth();
+    unsubscribeMark();
     clearAllWsWakeTimers();
+    lastFillAtByTask.clear();
+    sceneLagAttempts.clear();
     depthStream?.close();
     store.close();
     store = null;
@@ -2280,9 +2425,12 @@ export function createAsterUnwind({
     close() {
       draining = true;
       clearAllWsWakeTimers();
+      lastFillAtByTask.clear();
+      sceneLagAttempts.clear();
       wake();
       unsubscribeOrders();
       unsubscribeDepth();
+      unsubscribeMark();
       depthStream?.close();
       store?.close();
       store = null;

@@ -88,12 +88,12 @@ function ActiveTaskView({
       <div>
         <span className="muted">{tif === 'HIDDEN' ? '外部盘口（隐藏单不扣己方）' : '外部盘口（去己方）'}</span>
         <strong>{task.market?.extBid ?? '—'} / {task.market?.extAsk ?? '—'}</strong>
-        <small className="muted">点差 {extSpread} {task.quoteAsset}{task.market ? ` · ${clock(task.market.at)}${sourceTag}` : ''}</small>
+        <small className="muted">点差 {extSpread} {task.quoteAsset}{task.market?.markPrice ? ` · 标记价 ${task.market.markPrice}` : ''}{task.market ? ` · ${clock(task.market.at)}${sourceTag}` : ''}</small>
       </div>
       <div>
         <span className="muted">当前净偏差 / 上限</span>
         <strong>{task.netFilledGap} / {task.config.maxImbalanceQty}</strong>
-        <small className="muted">单笔 {task.config.clipQty} · 间距 {task.config.minGapTicks} tick</small>
+        <small className="muted">单笔 {task.config.clipQty} · 间距 {task.config.minGapTicks} tick{task.config.markGuard !== false ? ' · 标记价保护' : ''}</small>
       </div>
       <div>
         <span className="muted">{sideTag(task.sellLong.pairSide)} 平多（卖出 {task.sellLong.account}）</span>
@@ -258,7 +258,7 @@ export function PairUnwindPanel({
     <div className="section-head">
       <div>
         <h2>双边挂单平仓（错价挂单）</h2>
-        <span className="muted">支持 Post-Only (GTX) 与隐藏单 (HIDDEN)，WS 盘口实时联动、保持间距防自成交</span>
+        <span className="muted">支持 Post-Only (GTX) 与隐藏单 (HIDDEN)，100ms WS 盘口实时联动、标记价防毒流与防自成交</span>
       </div>
       <span className="small-note">{activeTask ? UNWIND_STATUS_LABELS[activeTask.status] : data?.available ? '空闲' : '不可用'}</span>
     </div>
@@ -317,6 +317,17 @@ export function PairUnwindPanel({
             : '默认推荐：盘口跳穿会由交易所免费拒单，绝不主动吃单并自动扣除己方挂单深度。'}</small>
         </label>
 
+        <label htmlFor={`${pair.id}-unwind-mark-guard`}>
+          标记价防毒流
+          <select id={`${pair.id}-unwind-mark-guard`} data-slot="select-trigger" data-unwind-field="markGuard"
+            value={form.markGuard ? 'on' : 'off'} disabled={busy}
+            onChange={event => edit({ markGuard: event.target.value !== 'off' })}>
+            <option value="on">开启（按实时标记价约束报价，默认）</option>
+            <option value="off">关闭（仅按外部盘口报价）</option>
+          </select>
+          <small>防止挂单站到标记价不利一侧被套利盘抢单；无标记价流时回退盘口中点约束。</small>
+        </label>
+
         {form.mode === 'symmetric' ? <label htmlFor={`${pair.id}-unwind-target`}>
           对称平仓目标量
           <input id={`${pair.id}-unwind-target`} data-slot="input" data-unwind-field="targetQty" type="text" inputMode="decimal"
@@ -350,7 +361,7 @@ export function PairUnwindPanel({
           落后侧追平档数 <span>0–10 tick</span>
           <input id={`${pair.id}-unwind-skew`} data-slot="input" data-unwind-field="skewTicks" type="text" inputMode="numeric"
             value={form.skewTicks} disabled={busy} onChange={event => edit({ skewTicks: event.target.value })} />
-          <small>出现净偏差时落后侧向中间价推进、领先侧外退。</small>
+          <small>出现净偏差时落后侧按比例追平、领先侧退至外部盘口后排排队。</small>
         </label>
 
         <label htmlFor={`${pair.id}-unwind-gap`}>

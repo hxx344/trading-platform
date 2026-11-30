@@ -21,6 +21,7 @@ export interface UnwindCandidate {
 export interface UnwindConfigView {
   mode: UnwindMode;
   timeInForce?: UnwindTimeInForce;
+  markGuard?: boolean;
   targetQty: string | null;
   clipQty: string;
   maxImbalanceQty: string;
@@ -60,7 +61,7 @@ export interface UnwindTaskView {
   realizedSpread: string | null;
   realizedMatchedQty: string;
   realizedPnlEstimate: string | null;
-  market: { extBid: string | null; extBidQty: string | null; extAsk: string | null; extAskQty: string | null; at: number; source?: 'ws' | 'rest' } | null;
+  market: { extBid: string | null; extBidQty: string | null; extAsk: string | null; extAskQty: string | null; markPrice?: string | null; markAt?: number | null; at: number; source?: 'ws' | 'rest' } | null;
   reason: string | null;
   consecutiveGtxMisses: number;
   createdAt: number;
@@ -92,7 +93,7 @@ export interface UnwindStateView {
   pairId: string;
   pairEnabled: boolean;
   hasOpenAdl: boolean;
-  defaults: { mode: UnwindMode; timeInForce?: UnwindTimeInForce; improveTicks: number; skewTicks: number; minGapTicks: number; intervalMs: number };
+  defaults: { mode: UnwindMode; timeInForce?: UnwindTimeInForce; markGuard?: boolean; improveTicks: number; skewTicks: number; minGapTicks: number; intervalMs: number };
   candidates: UnwindCandidate[];
   activeTask: UnwindTaskView | null;
   activeOrders: UnwindOrderView[];
@@ -128,6 +129,7 @@ export interface UnwindPreviewView {
   extBidQty: string;
   extAsk: string;
   extAskQty: string;
+  markPrice?: string | null;
   spread: string;
   initialQuotes: {
     sellPrice: string | null;
@@ -143,6 +145,7 @@ export interface UnwindDraft {
   symbol: string;
   mode: UnwindMode;
   timeInForce: UnwindTimeInForce;
+  markGuard: boolean;
   targetQty: string;
   clipQty: string;
   maxImbalanceQty: string;
@@ -198,6 +201,7 @@ export function defaultUnwindDraft(candidate: UnwindCandidate | null): UnwindDra
     symbol: candidate?.symbol ?? '',
     mode: 'flatten',
     timeInForce: 'GTX',
+    markGuard: true,
     targetQty: '',
     clipQty: clip,
     maxImbalanceQty: maxImb,
@@ -221,6 +225,7 @@ export function parseUnwindPreviewBody(pairId: string, draft: UnwindDraft): {
   symbol: string;
   mode: UnwindMode;
   timeInForce: UnwindTimeInForce;
+  markGuard: boolean;
   targetQty: string | null;
   clipQty: string;
   maxImbalanceQty: string;
@@ -264,6 +269,7 @@ export function parseUnwindPreviewBody(pairId: string, draft: UnwindDraft): {
     symbol,
     mode,
     timeInForce,
+    markGuard: draft.markGuard !== false,
     targetQty,
     clipQty,
     maxImbalanceQty,
@@ -280,21 +286,23 @@ export function unwindConfirmText(preview: UnwindPreviewView): string {
   const q = preview.initialQuotes;
   const tif: UnwindTimeInForce = preview.config.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX';
   const tifText = tif === 'HIDDEN' ? 'HIDDEN（隐藏单，盘口不可见）' : 'GTX（Post-Only 仅挂单）';
+  const guardText = preview.config.markGuard === false ? '关闭（仅按外部盘口）' : '开启（按标记价防毒流）';
   const modeText = preview.config.mode === 'flatten' ? '双边全平（含初始差额）' : '对称减仓';
   const longSide = sideTag(preview.longPairSide);
   const shortSide = sideTag(preview.shortPairSide);
   const sellQuote = q.sellPrice && q.sellQty ? `${q.sellPrice} × ${q.sellQty}` : `暂挂起（${q.pauseReason.sell ?? '等待'}）`;
   const buyQuote = q.buyPrice && q.buyQty ? `${q.buyPrice} × ${q.buyQty}` : `暂挂起（${q.pauseReason.buy ?? '等待'}）`;
+  const markPart = preview.markPrice ? ` · 标记价 ${preview.markPrice}` : '';
   const riskLine = tif === 'HIDDEN'
     ? '当前为隐藏单 (HIDDEN)，盘口不可见且与 GTX 互斥，无交易所级 Post-Only 保护；若发单在途盘口跳穿可能直接吃单成交。遇 ADL、配对停用或外部挂单会自动撤单暂停。'
     : '全程仅下 Post-Only (GTX) 只减仓限价单，绝不主动吃单；遇 ADL、配对停用或外部挂单会自动撤单暂停。';
   return [
     `确认启动配对 ${preview.pairId} 的 ${preview.symbol} 双边错价${tif === 'HIDDEN' ? '隐藏单' : ' GTX'} 拆单平仓？`,
-    `模式：${modeText} · 挂单方式：${tifText}`,
+    `模式：${modeText} · 挂单方式：${tifText} · 标记价防毒流：${guardText}`,
     `当前持仓：${longSide} 多侧 ${preview.longQty} / ${shortSide} 空侧 ${preview.shortQty}（空−多差额 ${preview.initialGap}）`,
     `目标平仓：${longSide} 多侧卖出 ${preview.sellTargetQty} · ${shortSide} 空侧买入 ${preview.buyTargetQty}`,
     `拆分参数：单笔 ${preview.config.clipQty} · 最大净敞口 ${preview.config.maxImbalanceQty} · 最小防自成交间距 ${preview.config.minGapTicks} tick`,
-    `外部盘口：买一 ${preview.extBid}（${preview.extBidQty}） / 卖一 ${preview.extAsk}（${preview.extAskQty}），点差 ${preview.spread} ${preview.quoteAsset}`,
+    `外部盘口：买一 ${preview.extBid}（${preview.extBidQty}） / 卖一 ${preview.extAsk}（${preview.extAskQty}），点差 ${preview.spread} ${preview.quoteAsset}${markPart}`,
     `首批拟挂：${longSide} 平多卖单 ${sellQuote} · ${shortSide} 平空买单 ${buyQuote}`,
     riskLine,
   ].join('\n');

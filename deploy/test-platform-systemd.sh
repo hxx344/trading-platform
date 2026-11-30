@@ -474,6 +474,34 @@ done
 fi
 
 if runs components; then
+echo 'Missing main configuration preserves the installation while explicit DEX account edits reach the running process'
+mv -- "$conf/config.json" "$fixture/saved-main-config"
+kept_release=$(readlink "$app/current"); kept_record=$(readlink "$app/.deployment"); dex_before=$(pid "$dex")
+printf '4567890\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+dex_now=$(pid "$dex")
+[[ $dex_now != "$dex_before" && $(pid "$service") == "$executor_pid" && ! -e "$conf/config.json" ]]
+cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$dex_now/environ" | grep '^TP_DEX_KEYS=')
+key_identity=$(stat -c '%i:%z' "$dex_conf/keys.env")
+printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+[[ $(pid "$dex") == "$dex_now" && $(stat -c '%i:%z' "$dex_conf/keys.env") == "$key_identity" ]]
+printf '[Service]\nExecStartPre=/usr/bin/test -f %s/keys.env\n' "$dex_conf" >"$unitdir/$dex.service.d/ci-require-keys.conf"
+systemctl daemon-reload
+if bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1; then echo 'Failed DEX reload reported success' >&2; exit 1; fi
+grep -q '变更失败.*恢复原账户' "$fixture/out"
+cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep '^TP_DEX_KEYS=')
+rm -- "$unitdir/$dex.service.d/ci-require-keys.conf"; systemctl daemon-reload
+bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
+[[ ! -e "$dex_conf/keys.env" && $(pid "$dex") != "$dex_now" && $(pid "$control") == "$control_pid" ]]
+if tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep -q '^TP_DEX_KEYS='; then echo 'Removed keys survived the reload' >&2; exit 1; fi
+systemctl stop "$dex"
+printf '4567890\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+[[ -f "$dex_conf/keys.env" && $(systemctl show -p ActiveState --value "$dex") == inactive ]]
+bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
+[[ ! -e "$dex_conf/keys.env" && $(systemctl show -p ActiveState --value "$dex") == inactive &&
+   $(readlink "$app/current") == "$kept_release" && $(readlink "$app/.deployment") == "$kept_record" && ! -e "$conf/config.json" ]]
+mv -- "$fixture/saved-main-config" "$conf/config.json"
+printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+dex_probe "$app/dex"
 echo 'Changing public subscriptions and historical/depth readers refreshes only the market generation and its reported identity'
 for reader in monitor/perpetual-feed.ts vendor/perpetual-exchanges.mjs vendor/perpetual-price-reader.mjs vendor/crossex/depth-reader.mjs; do
   printf '\n// simulated public market reader upgrade\n' >>"$source/src/$reader"
@@ -646,6 +674,51 @@ assert_page v99.1.8
 fi
 
 if runs topology; then
+echo 'The genuine v0.131.0 page helper cannot undo a CLI upgrade completed during its download'
+legacy_update="$fixture/v0.131.0"
+download_release "$legacy_update"
+mkdir -p "$fixture/legacy-update-code" "$fixture/legacy-update-bin" "$unitdir/$service-update.service.d"
+tar -xzf "$legacy_update/trading-platform.tar.gz" -C "$fixture/legacy-update-code" trading-platform/package.json trading-platform/src
+build 90
+build 91
+cat >"$fixture/legacy-update-bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -eu
+for arg in "$@"; do
+  case "$arg" in
+    */download/v99.1.90/install.sh)
+      : >"$TP_CI_FIXTURE/legacy-downloading"
+      for ((attempt=0; attempt<1200; attempt++)); do [[ ! -e "$TP_CI_FIXTURE/cli-finished" ]] || break; sleep 0.1; done
+      [[ -e "$TP_CI_FIXTURE/cli-finished" ]] || exit 1
+      cp -- "$TP_CI_FIXTURE/release-90/install.sh" "${!#}"; exit ;;
+    */download/v99.1.90/SHA256SUMS|*/download/v99.1.90/trading-platform.tar.gz) cp -- "$TP_CI_FIXTURE/release-90/${arg##*/}" "${!#}"; exit ;;
+    */download/v99.1.8/SHA256SUMS|*/download/v99.1.8/trading-platform.tar.gz) cp -- "$TP_CI_FIXTURE/release-8/${arg##*/}" "${!#}"; exit ;;
+  esac
+done
+exit 1
+SH
+chmod 700 "$fixture/legacy-update-bin/curl"
+cat >"$unitdir/$service-update.service.d/ci-legacy.conf" <<UNIT
+[Service]
+Environment="PATH=$fixture/legacy-update-bin:$PATH" "TP_CI_FIXTURE=$fixture"
+ExecStart=
+ExecStart=$(command -v node) $fixture/legacy-update-code/trading-platform/src/service/update-helper.ts --dir $updates --app-dir $app --data-dir $data --request-uid $(id -u "$control") --request-gid $(id -g "$control")
+UNIT
+systemctl daemon-reload
+runuser -u "$control" -- node -e 'const fs=require("fs"),p=process.argv[1]; fs.writeFileSync(p+".next",JSON.stringify({id:require("crypto").randomUUID(),version:"v99.1.90",at:Date.now()}),{flag:"wx",mode:0o600}); fs.renameSync(p+".next",p);' "$updates/update-request.json"
+for ((attempt=0; attempt<200; attempt++)); do [[ ! -e "$fixture/legacy-downloading" ]] || break; sleep 0.1; done
+[[ -e "$fixture/legacy-downloading" ]]
+install_release 91
+: >"$fixture/cli-finished"
+for ((attempt=0; attempt<300; attempt++)); do
+  if [[ -f "$updates/update-result.json" ]] && grep -Fq '须高于已装版本 v99.1.91' "$updates/update-result.json"; then break; fi
+  sleep 0.1
+done
+node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1])); if(r.phase!=="failed" || r.from!=="v99.1.8" || r.installed!=="v99.1.91" || !r.message.includes("须高于已装版本")) process.exit(1);' "$updates/update-result.json"
+assert_page v99.1.91
+rm -- "$unitdir/$service-update.service.d/ci-legacy.conf"; rmdir "$unitdir/$service-update.service.d"; systemctl daemon-reload
+TP_CI_FIXTURE="$fixture" PATH="$fixture/legacy-update-bin:$PATH" bash "$root/deploy/install.sh" --version v99.1.8 >"$fixture/out" 2>&1
+assert_page v99.1.8
 echo 'Downgrade frees TCP for the original unit and can migrate forward again'
 before_legacy=$(readlink "$app/current")
 if bash "$old/install.sh" --version v0.63.0 --upgrade-from v0.62.0 >"$fixture/out" 2>&1; then echo 'Legacy installer ignored the page upgrade condition' >&2; exit 1; fi

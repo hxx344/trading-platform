@@ -314,6 +314,40 @@ saved=("$TP_APP_DIR"/.config-recovery.*)
 check '一项恢复失败时保留完整私有原件并标出位置' '[[ $status -ne 0 && ${#saved[@]} == 1 && $(stat -c %a "${saved[0]}") == 700 ]] && grep -Fq "${saved[0]}" "$tmp/out" && cmp -s "$tmp/config.before" "${saved[0]}/config.json" && cmp -s "$tmp/secrets.before" "${saved[0]}/secrets.json" && [[ $(stat -c "%u:%g:%a" "${saved[0]}/secrets.json") == "$(stat -c "%u:%g:%a" "$tmp/secrets.before")" ]]'
 check '失败的原子替换保留完整目标，已恢复项可正常读取' 'cmp -s "$TP_CONF_DIR/config.json" "$tmp/config.before" && node -e "JSON.parse(require(\"fs\").readFileSync(process.argv[1]))" "$TP_CONF_DIR/secrets.json" && [[ -z $(find "$TP_CONF_DIR" -name ".restore.*" -print -quit) ]]'
 cp -p "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"
+mkdir "$tmp/manifest-fault"
+cat >"$tmp/manifest-fault/sync" <<'SH'
+#!/usr/bin/env bash
+set -eu
+/usr/bin/sync "$@"
+if [[ $# == 3 && $1 == "$TP_APP_DIR"/.config-recovery.*/.files ]]; then
+  printf '%s\n' "${1%/*}" >"$TP_TEST_FAULT_RECORD"
+  case "$TP_TEST_MANIFEST" in
+    missing) rm -- "$1" ;;
+    unreadable) chmod 000 "$1" ;;
+    invalid) printf '../invalid\n' >>"$1" ;;
+  esac
+fi
+SH
+chmod +x "$tmp/manifest-fault/sync"
+cat >"$tmp/manifest-fault/mv" <<'SH'
+#!/usr/bin/env bash
+if [[ $TP_TEST_MANIFEST == invalid && -f "$TP_TEST_FAULT_RECORD" && ${!#} == "$TP_APP_DIR/.deployment" ]]; then
+  : >"$TP_TEST_FAULT_RECORD.activation"; exit 1
+fi
+exec /usr/bin/mv "$@"
+SH
+chmod +x "$tmp/manifest-fault/mv"
+for fault in missing unreadable invalid; do
+  fault_package="$tmp/c"; if [[ $fault == invalid ]]; then fault_package="$tmp/a"; fi
+  rm -f -- "$tmp/fault-record"
+  PATH="$tmp/manifest-fault:$PATH" TP_TEST_FAULT_RECORD="$tmp/fault-record" TP_TEST_MANIFEST="$fault" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$fault_package" --import-workbench && status=0 || status=$?
+  retained=$(cat "$tmp/fault-record")
+  check "恢复清单 $fault 时报告私有目录、保留完整原件并停止" '[[ $status -ne 0 && $(stat -c %a "$retained") == 700 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -Fq "$retained" "$tmp/out" && grep -q "备份清单" "$tmp/out" && ! grep -q "已恢复导入前" "$tmp/out" && cmp -s "$tmp/config.before" "$retained/config.json" && cmp -s "$tmp/secrets.before" "$retained/secrets.json"'
+  if [[ $fault == invalid ]]; then
+    check '部署提交失败且清单损坏时不使用半恢复的配置启动上一版本' '[[ -e "$tmp/fault-record.activation" ]] && grep -q "未使用部分恢复的配置重新激活服务" "$tmp/out" && ! grep -q "已回退到" "$tmp/out"'
+  fi
+  cp -p -- "$tmp/config.before" "$TP_CONF_DIR/config.json"; cp -p -- "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"
+done
 # Stopped by a signal while the new program checks the imported files: they are put back all the same.
 mkdir -p "$tmp/src-d/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-d/deploy/main-watch/"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-d/"
@@ -549,6 +583,11 @@ check '没有 current 链接时重新安装' '[[ $status -eq 0 && -L "$TP_APP_DI
 mkdir -p "$tmp/var2" && : >"$tmp/var2/executor-live.sqlite"
 TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/var2" run --package "$tmp/b" && status=0 || status=$?
 check '已有运行记录时不生成空配置' '[[ $status -eq 0 && ! -e "$tmp/etc2/config.json" ]] && grep -q "已有运行记录但没有 config.json" "$tmp/out"'
+kept=$(readlink "$TP_APP_DIR/current"); recorded=$(readlink "$TP_APP_DIR/.deployment")
+printf '3456789\n\n\n' | TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/var2" run --set-dex-keys --dex-keys-stdin && status=0 || status=$?
+check '已装但主配置缺失时，单独预置账户并保留程序与部署记录' '[[ $status -eq 0 && ! -e "$tmp/etc2/config.json" && "$(readlink "$TP_APP_DIR/current")" == "$kept" && "$(readlink "$TP_APP_DIR/.deployment")" == "$recorded" ]] && grep -q "^TP_DEX_KEYS=" "$TP_DEX_CONF_DIR/keys.env"'
+TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/var2" run --unset-dex-keys && status=0 || status=$?
+check '主配置缺失时显式撤销账户，保留已有数据' '[[ $status -eq 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" && ! -e "$tmp/etc2/config.json" && -f "$tmp/var2/executor-live.sqlite" ]] && grep -q "DEX 价差场所账户已去掉" "$tmp/out"'
 
 # Login password: one line on stdin outside a terminal; only the digest lands, private, and older page sessions go.
 printf 'test-password-123\n' | run --set-password && status=0 || status=$?

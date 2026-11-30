@@ -117,6 +117,8 @@ fail() { restore_import || true; printf '安装失败：%s\n' "$*" >&2; exit 1; 
 # from then on puts the files back as they were, so neither the old program nor a rollback is left with them.
 import_backup=''
 backup_dir=''
+config_backup_names=()
+config_backup_present=()
 restore_failed=0
 dex_keys_applied=0
 # What the backup undoes, for the messages: 导入, 设置密码 or both.
@@ -131,17 +133,35 @@ replace_saved_file() { # private source (absent means remove), destination in a 
   return 1
 }
 mark_dex_restart() {
-  if [[ "$TEST_MODE" != 1 && ( -f "$STATE/dex" || -f "$candidate/dex" ) ]]; then
+  if [[ "$TEST_MODE" != 1 && ( -f "$STATE/dex" || -f "$candidate/dex" || -f "$UNIT_DIR/$DEX.service" ) ]]; then
     : >"$APP_DIR/.restarting-dex" && sync "$APP_DIR/.restarting-dex" "$APP_DIR" || return 1
   fi
 }
 restore_import() {
+  ((restore_failed == 0)) || return 1
   [[ -n "$import_backup" || "$dex_keys_applied" == 1 ]] || return 0
-  local name failed=()
+  local name index manifest failed=()
   if [[ -n "$import_backup" ]]; then
-    while IFS= read -r name; do
+    manifest="$import_backup/.files"
+    if ((${#config_backup_names[@]} == 0)) || [[ ! -f "$manifest" || -L "$manifest" ||
+        "$(stat -c '%u:%a:%h' -- "$manifest")" != "$(id -u):600:1" ]] ||
+        ! cmp -s -- "$manifest" <(printf '%s\n' "${config_backup_names[@]}"); then
+      failed+=('备份清单缺失、读取失败或与本次原件不一致')
+    fi
+    for index in "${!config_backup_names[@]}"; do
+      name=${config_backup_names[index]}
+      [[ -n "$name" && "$name" != .* && "$name" != */* && ! -L "$import_backup/$name" &&
+          ( ( "${config_backup_present[index]}" == 1 && -f "$import_backup/$name" ) ||
+            ( "${config_backup_present[index]}" == 0 && ! -e "$import_backup/$name" ) ) ]] || failed+=('备份文件不完整')
+    done
+    if ((${#failed[@]})); then
+      restore_failed=1
+      printf '恢复%s前的配置失败：%s。原件已保留在 %s，请以 root 检查并恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
+      return 1
+    fi
+    for name in "${config_backup_names[@]}"; do
       replace_saved_file "$import_backup/$name" "$CONF_DIR/$name" || failed+=("$name")
-    done <"$import_backup/.files"
+    done
     sync "$CONF_DIR" || failed+=("$CONF_DIR")
     import_backup=''
   fi
@@ -364,11 +384,27 @@ skipped=()
 as_root_dir "$APP_DIR" 755
 exec 9>"$APP_DIR/.install.lock"
 flock -n 9 || fail '另一个安装进程正在运行。'
-if [[ -n "$upgrade_from" ]]; then
+in_legacy_update_unit() {
+  # Old root helpers pass only --version. Kernel membership and PID 1 identify the unit, including an overridden Slice.
+  local unit="$SERVICE-update.service" hierarchy controllers group expected
+  [[ -r /proc/self/cgroup ]] || fail '无法读取当前进程的 systemd 归属'
+  while IFS=: read -r hierarchy controllers group; do
+    [[ -z "$controllers" || ",$controllers," == *,name=systemd,* ]] || continue
+    [[ "$group/" == *"/$unit/"* ]] || continue
+    expected=$(systemctl show -p ControlGroup --value "$unit") && [[ -n "$expected" && "$group/" == "$expected/"* ]] ||
+      fail '无法确认页面更新单元的 systemd 归属'
+    return 0
+  done </proc/self/cgroup
+  return 1
+}
+page_upgrade=0
+if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }; then
+  page_upgrade=1
   locked_version=''
   if [[ -f "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi
-  [[ "$locked_version" == "$upgrade_from" ]] || fail "确认更新时为 $upgrade_from，当前版本为 ${locked_version:-未知}，请重新确认"
-  printf '%s\n' "$upgrade_from" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
+  [[ "$locked_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '安装锁内无法确认当前版本，页面更新已停止'
+  [[ -z "$upgrade_from" || "$locked_version" == "$upgrade_from" ]] || fail "确认更新时为 $upgrade_from，当前版本为 $locked_version，请重新确认"
+  printf '%s\n' "$locked_version" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
 fi
 work_dir=$(mktemp -d)
 # An exit that bypasses fail (set -e, a signal) still puts imported files back before the backup goes with work_dir;
@@ -441,7 +477,7 @@ else
   mv "$release_dir.staging" "$release_dir"
 fi
 new_version=$(head -n1 "$release_dir/VERSION")
-if [[ -n "$upgrade_from" ]]; then
+if ((page_upgrade)); then
   read -r packaged_version _ <<<"$new_version"
   [[ "$packaged_version" == "$version" ]] || fail "程序包版本 $packaged_version 与页面确认的 $version 不一致"
 fi
@@ -703,19 +739,22 @@ select_managed_secret
 ensure_backup_dir() {
   if [[ -z "$backup_dir" ]]; then
     backup_dir=$(mktemp -d "$APP_DIR/.config-recovery.XXXXXXXX") || fail '无法创建私有配置恢复目录'
-    : >"$backup_dir/.files"
+    (umask 077; : >"$backup_dir/.files") || fail '无法建立私有配置备份清单'
   fi
 }
 backup_names() {
-  local what=$1 name; shift
+  local what=$1 name existing present; shift
   ensure_backup_dir
   for name in "$@"; do
     [[ -n "$name" ]] || continue
-    if grep -Fxq -- "$name" "$backup_dir/.files"; then continue; fi
+    for existing in "${config_backup_names[@]}"; do [[ "$name" != "$existing" ]] || continue 2; done
+    present=0
     if [[ -f "$CONF_DIR/$name" ]]; then
       cp --preserve=all -- "$CONF_DIR/$name" "$backup_dir/$name" && sync "$backup_dir/$name" || fail '无法保存配置原件'
+      present=1
     fi
     printf '%s\n' "$name" >>"$backup_dir/.files" || fail '无法记录配置原件'
+    config_backup_names+=("$name"); config_backup_present+=("$present")
   done
   sync "$backup_dir/.files" "$backup_dir" "$APP_DIR" || fail '无法持久保存配置原件'
   import_backup="$backup_dir"
@@ -1024,6 +1063,7 @@ config_hash() {
 }
 node_identity="$NODE_BIN $(stat -Lc '%d:%i:%s:%Y:%Z' "$NODE_BIN")"
 applied=''
+keep_unconfigured=0
 if ((configured)); then
   applied=$(config_hash)
   printf '%s\n' "$expected" "$applied" "$node_identity" >"$candidate/check-key"
@@ -1040,9 +1080,10 @@ if ((configured)); then
   # A new password ends the sessions and revokes every read-only token (docs/mcp.md 8.4); the service refuses them as
   # soon as the file is gone and never writes it back.
   if ((set_password)); then rm -f "$DATA_DIR/http-session" "$DATA_DIR/read-token.json"; fi
-elif [[ -n "$previous_dir" ]]; then
+elif [[ -n "$previous_dir" || -L "$APP_DIR/current" ]]; then
   log '尚无 config.json，已保留当前程序、服务及数据。'
-  exit 0
+  ((dex_keys_change)) || exit 0
+  keep_unconfigured=1
 fi
 
 # ---- 5. 准备独立组件和页面版本 --------------------------------------------------------
@@ -1119,7 +1160,9 @@ JS
   done
   if [[ ! -f "$out/control-proxy.env" ]]; then project_environment "$out" || return 1; fi
 }
-prepare_record "$release_dir" "$STATE" "$candidate" "$dex_candidate" || fail '无法准备所选版本的服务单元与生效配置，未切换版本。'
+if ((!keep_unconfigured)); then
+  prepare_record "$release_dir" "$STATE" "$candidate" "$dex_candidate" || fail '无法准备所选版本的服务单元与生效配置，未切换版本。'
+fi
 if ((dex_keys_changed)); then
   ensure_backup_dir
   if ((dex_had_keys)); then
@@ -1427,6 +1470,55 @@ activate() {
 # Hold signals until either the candidate or its predecessor has been verified, including control-only reloads.
 trap 'interrupted=1; log "收到停止信号：版本正在切换，检查结束后再退出"' INT TERM HUP
 trap '' PIPE
+report_dex_keys() {
+  if ((set_dex_keys)); then log "$dex_keys_out"
+  elif ((unset_dex_keys)); then
+    if ((dex_keys_changed)); then log 'DEX 价差场所账户已去掉'; else log 'DEX 价差场所账户（本来就没有）'; fi
+  fi
+}
+dex_received_keys() {
+  local pid
+  pid=$(systemctl show -p MainPID --value "$DEX") && [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  "$NODE_BIN" --input-type=module - "$pid" "$DEX_KEYS_FILE" <<'JS'
+import { existsSync, readFileSync } from 'node:fs';
+try {
+  const [pid, file] = process.argv.slice(2);
+  const received = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter(item => item.startsWith('TP_DEX_KEYS='));
+  process.exitCode = existsSync(file) ? Number(received.length !== 1 || received[0] + '\n' !== readFileSync(file, 'utf8')) : Number(received.length !== 0);
+} catch { process.exitCode = 1; }
+JS
+}
+refresh_installed_dex() {
+  steady systemctl reset-failed "$DEX" 2>/dev/null || true
+  steady systemctl restart "$DEX" && healthy_dex "$1" "$1" && dex_received_keys && rm -f -- "$APP_DIR/.restarting-dex"
+}
+if ((keep_unconfigured)); then
+  # No replacement deployment can be prepared. Operate only on the account file and the installed DEX generation.
+  dex_pin=''
+  if [[ "$TEST_MODE" != 1 ]]; then
+    dex_status=$(systemctl show -p ActiveState --value "$DEX") || { [[ $? == 4 && ! -e "$UNIT_DIR/$DEX.service" ]] && dex_status=inactive || fail '无法核实 DEX 服务状态'; }
+    case "$dex_status" in
+      active|activating|reloading)
+        dex_pin=$(readlink -f -- "$APP_DIR/dex") && [[ "$dex_pin" == "$APP_DIR/releases/"* && -f "$dex_pin/src/dex/probe.ts" ]] || fail '无法核实当前 DEX 程序，已保留原账户'
+        if ((!dex_keys_changed)) && [[ ! -e "$APP_DIR/.restarting-dex" ]] && dex_received_keys; then dex_pin=''; fi ;;
+      inactive|failed) ;;
+      *) fail "DEX 服务正在切换状态（$dex_status），请稍后重试" ;;
+    esac
+  fi
+  if apply_dex_keys && { [[ -z "$dex_pin" ]] || refresh_installed_dex "$dex_pin"; }; then
+    dex_keys_applied=0
+    report_dex_keys
+    if [[ -n "$dex_pin" ]]; then log '已确认当前 DEX 进程重新读取了场所账户。'; fi
+    exit 0
+  fi
+  restore_import || fail '未能完整恢复原 DEX 账户，已保留恢复目录'
+  if [[ -n "$dex_pin" ]] && ! refresh_installed_dex "$dex_pin"; then
+    restore_failed=1
+    steady systemctl stop "$DEX" || fail "无法确认或停止 DEX 服务，恢复目录 ${backup_dir:-无文件变更}"
+    fail "原 DEX 场所账户无法重新载入，已停止 DEX 服务，恢复目录 ${backup_dir:-无文件变更}"
+  fi
+  fail 'DEX 场所账户变更失败，已保留原部署并恢复原账户状态'
+fi
 activate_candidate() {
   apply_dex_keys && activate "$candidate" "$STATE" || return 1
   if [[ ! -d "$STATE" ]] || ! diff -qr "$candidate" "$STATE/" >/dev/null; then

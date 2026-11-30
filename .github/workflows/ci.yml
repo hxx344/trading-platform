@@ -45,14 +45,14 @@ jobs:
       - run: shellcheck deploy/*.sh
       - run: python3 -I -B deploy/main-watch/test_main_watch.py
 
-  # deploy/test-install.sh in its seven independent parts; each starts from its own first install.
+  # deploy/test-install.sh in its eight independent parts; each starts from its own first install.
   install:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.install_full && '["all"]' || '[1,2,3,4,5,6,7]') }}
+        part: ${{ fromJSON(inputs.install_full && '["all"]' || '[1,2,3,4,5,6,7,8]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup

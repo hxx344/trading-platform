@@ -3,14 +3,14 @@
 # Runs install.sh as an ordinary user in test mode (temporary directories, no system account, no systemctl):
 # first install without config, unchanged rerun, permission repair, a config the new program rejects, an upgrade,
 # the watchdog heartbeat's switches, and a deterministic package. The systemd start, health check and rollback run separately in test-platform-systemd.sh.
-# An optional part (1 to 7) runs only that group after the shared setup and first install, so CI can run the groups in
+# An optional part (1 to 8) runs only that group after the shared setup and first install, so CI can run the groups in
 # parallel: 1 packaging and arming the page helpers; 2 importing pairs and accounts from the workbench and its failure
-# paths; 3 the watchdog heartbeat and MEV; 4 directories, environment projection and DEX venue accounts; 5 upgrade and
-# key file takeover; 6 repair, DEX account rollback, login password and listen address; 7 importing the monitor, the
-# asset ledger and Ondo. With no argument all of them run in file order.
+# paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade and key file
+# takeover; 6 repair, DEX account rollback, login password and listen address; 7 importing the monitor, the asset
+# ledger and Ondo; 8 MEV. With no argument all of them run in file order.
 set -euo pipefail
 part=${1:-all}
-[[ $part =~ ^(all|[1-7])$ ]] || { printf '用法：%s [1-7]\n' "$0" >&2; exit 2; }
+[[ $part =~ ^(all|[1-8])$ ]] || { printf '用法：%s [1-8]\n' "$0" >&2; exit 2; }
 part_is() { [[ $part == all || $part == "$1" ]]; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
@@ -568,7 +568,9 @@ TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-url "$watch_to" --watch-tok
 check '只开心跳时沿用已装版本、不联网' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "程序包（未变化）" "$tmp/out" && grep -q "，巡检心跳推送到 $watch_to" "$tmp/out"'
 TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-off && status=0 || status=$?
 check '只关心跳时沿用已装版本、不联网' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "巡检心跳已关闭" "$tmp/out"'
+fi
 
+if part_is 8; then
 # MEV arbitrage (docs/mev.md): the two addresses land in config.json, the node address and the hot wallet's key in the
 # key file (from stdin, never printed), the new program checks both, and --unset-mev takes them out again.
 mev_key=0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318

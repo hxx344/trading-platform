@@ -1,0 +1,71 @@
+// Entropy 下单复用的授权核对结果（docs/dexspread.md 第 34 节）。
+// 只记现用凭据最近一次成功的核对；按核对发出前的时刻计龄（L209），过了 freshMs 或被清掉就不能再用。
+// 发送那一刻的守卫看的是此刻最新的结果，所以后台补核在途时不会让已准备好的单失效，只有它确实失败（clear）才拦下。
+
+export interface AgentProofContext<K> {
+  /** 两份凭据是否同一个（主账户与私钥都相同）。 */
+  same(left: K | undefined, right: K): boolean;
+  /** 此刻的现用凭据。 */
+  current(): K | undefined;
+  /** 此刻的凭据代次（录入、移除都会加一）。 */
+  revision(): number | undefined;
+  /** 这份凭据有没有尚未恢复的核对失败。 */
+  failed(key: K): boolean;
+  stopped(): boolean;
+  now(): number;
+}
+
+interface Proof<K> { key: K; revision: number | undefined; at: number; requireValid: () => void }
+
+export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, refreshMs }: { freshMs: number; refreshMs: number }) {
+  let proof: Proof<K> | null = null;
+  let flight: { key: K; verified: Promise<() => void> } | null = null;
+
+  function usable(key: K): Proof<K> | null {
+    const hit = proof;
+    if (!hit || ctx.stopped() || !ctx.same(hit.key, key) || !ctx.same(ctx.current(), key)) return null;
+    if (hit.revision !== ctx.revision() || ctx.failed(key)) return null;
+    const age = ctx.now() - hit.at;
+    return age >= 0 && age < freshMs ? hit : null;
+  }
+  /** 发送那一刻再看最新的结果：不可用就不发；有效期照旧同步检查。 */
+  const guard = (key: K) => () => {
+    const hit = usable(key);
+    if (!hit) throw new Error('Entropy 授权核对已失效或过期，本次没有发出');
+    hit.requireValid();
+  };
+  /** 现用凭据该不该补一次核对：没有核对在途、没有待重试的失败，且结果已满 refreshMs 或没有。 */
+  function needsRefresh(key: K): boolean {
+    if (ctx.stopped() || flight || !ctx.same(ctx.current(), key) || ctx.failed(key)) return false;
+    const hit = usable(key);
+    return !hit || ctx.now() - hit.at >= refreshMs;
+  }
+
+  return {
+    /** 现用凭据一次成功的核对；at 是那次核对发出前的时刻。 */
+    record(key: K, revision: number | undefined, at: number, requireValid: () => void): void { proof = { key, revision, at, requireValid }; },
+    clear(): void { proof = null; },
+    /** 登记一次现用凭据的核对在途，结束后自动撤下。 */
+    track(key: K, verified: Promise<() => void>): void {
+      const entry = { key, verified };
+      flight = entry;
+      const settle = () => { if (flight === entry) flight = null; };
+      verified.then(settle, settle);
+    },
+    usable: (key: K) => usable(key) !== null,
+    guard,
+    needsRefresh,
+    /**
+     * 下单要的守卫：结果可用就直接给（满 refreshMs 时顺带 refresh 一次），否则等同一凭据在途的那次，再否则 start 当场核对。
+     */
+    acquire(key: K, start: () => Promise<() => void>, refresh: () => void): Promise<() => void> {
+      if (usable(key)) {
+        if (needsRefresh(key)) refresh();
+        return Promise.resolve(guard(key));
+      }
+      const pending = flight;
+      if (pending && ctx.same(pending.key, key) && ctx.same(ctx.current(), key)) return pending.verified;
+      return start();
+    },
+  };
+}

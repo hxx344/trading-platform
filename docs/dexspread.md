@@ -1407,7 +1407,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ## 32. 实盘账户与测速未决订单
 
-这次 R3 改动涉及实盘凭据、两腿下单意图、成交核对与测速。Entropy 在录入、主动启用和实际发送前通过公开的 `userRole` 核对签名地址的 agent 身份和所属主账户。具名授权查询原账户 `extraAgents.validUntil`，默认授权查询 `webData2.agentAddress/agentValidUntil`。先发其他场所的一腿时，同样先核对 Entropy 对冲资格。两腿持仓和在途订单分别保存账户指纹，允许同一账户轮换 API 密钥。账户变化或旧持仓缺少归属时，执行器停止推进。先在交易所按两腿标的和订单自编号核实并处理敞口，再在实盘页人工结清。[Hyperliquid 账户角色](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-a-users-role) [官方 SDK 的 extra_agents](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py)
+这次 R3 改动涉及实盘凭据、两腿下单意图、成交核对与测速。Entropy 在录入、主动启用和实际发送前通过公开的 `userRole` 核对签名地址的 agent 身份和所属主账户（v0.136.1 起下单用 60 秒内最近一次成功的核对，见第 34 节）。具名授权查询原账户 `extraAgents.validUntil`，默认授权查询 `webData2.agentAddress/agentValidUntil`。先发其他场所的一腿时，同样先核对 Entropy 对冲资格。两腿持仓和在途订单分别保存账户指纹，允许同一账户轮换 API 密钥。账户变化或旧持仓缺少归属时，执行器停止推进。先在交易所按两腿标的和订单自编号核实并处理敞口，再在实盘页人工结清。[Hyperliquid 账户角色](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-a-users-role) [官方 SDK 的 extra_agents](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py)
 
 每笔测速在发送前独立保存原场所、账户指纹、市场、自编号和委托数量。结果未知和意外成交保留在「待核对测速单」，重启、清空历史和历史滚动均保留对应标的的开仓与测速阻塞。可用原账户核对成交，或在交易所处理完订单及持仓后逐笔人工结清。退回 v0.134.0 前先关闭实盘和测速，逐笔核对并处理所有未决订单和持仓，再停止服务和回退。
 
@@ -1453,3 +1453,32 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 33.7 验证
 
 见 [reviews/2026-12-01-read-token-bulk-export.md](reviews/2026-12-01-read-token-bulk-export.md)。
+
+## 34. Entropy 授权核对改为缓存（v0.136.1，R3，回滚版本 v0.136.0）
+
+### 34.1 为什么做
+
+第 32 节让 Entropy 每笔单在签名前都向交易所核对一次 API 钱包：串行查 `userRole`、`extraAgents`，默认授权还要查 `webData2`（最大 6 MB）。实盘遥测（2026-11-29 至 11-30）里，Entropy 首腿的准备时间（`prepMs`）从改动前的 1–7 毫秒涨到 65–278 毫秒，中位约 69 毫秒。11-30 有 3 笔在准备阶段复核时价格已越过限价，没有发出。Entropy 从发单到回报本来就要 630–720 毫秒，信号多是另一腿先动、Entropy 随后追上，首腿每晚一点成交率都会再降。
+
+### 34.2 做什么
+
+1. **记住最近一次成功的核对**：现用凭据核对成功后，引擎记下这次结果（凭据、凭据代次、核对发出前的时刻、有效期检查）。按核对发出前的时刻计龄（L209），所以响应慢不会让结果显得更新。
+2. **下单先用记住的结果**：同一凭据、同一代次、仍是现用凭据、实盘未停止、没有未恢复的核对失败，且龄不到 60 秒（`AGENT_FRESH_MS`）时，下单与先发其他场所前的对冲资格检查都直接用它，不再请求 `/info`。龄超过 30 秒（`AGENT_REFRESH_MS`）时同时在后台补一次核对。不可用时：同一凭据已有核对在途就等那一次，否则像原来一样当场核对。
+3. **发送前仍要过检查**：签名后、实际发出前（WS 与 HTTP 都一样）检查此刻最新的那次核对结果。它被清掉或过了 60 秒就不发，按「没有发出」处理；有效期照旧在发送那一刻同步检查，授权在等待中到期仍零发送。后台核对正在进行时，已准备好的单照样可以发；后台核对确实失败才拦下。
+4. **后台刷新**：每 30 秒检查一次，只在有 Entropy 凭据、服务在运行且实盘开着（或还有持仓、或 Entropy 正在测速）、没有核对在途、没有待重试的失败时，对龄已满 30 秒的结果补一次核对。启用实盘那一次核对同时把结果记下。
+5. **失败立即作废**：现用凭据的任何一次核对失败（交易所明确拒绝或暂时查不到）都清掉记住的结果，并照原样暂停场所、退避重查（第 32 节）。录入、移除凭据与停止服务也清掉它。
+6. **不变的**：录入凭据与启用实盘仍当场核对，被新请求取代仍返回 409；暂时失败的退避重查仍强制当场核对。
+
+### 34.3 权衡
+
+- API 钱包被撤销、过期以外的方式失效，或被同一私钥改授权给别的主账户后，最多约 60 秒才发现（之前是下一笔单就发现）。被撤销的 agent 签的单交易所本身会拒；改授权给别的主账户极少见，持仓与在途订单仍按账户指纹核对（第 32 节）。
+- 实盘开着时约每 30 秒多一次 `userRole` 加 `extraAgents`（默认授权再加一次 `webData2`），占 Hyperliquid 公开接口按 IP 计的限额，比原来每笔单查一次在信号密集时还少。
+
+### 34.4 影响面与回滚
+
+- 新增 `src/varlighter/agent-proof.ts`（缓存状态机，`test/agent-proof.test.ts` 覆盖），`src/varlighter/engine.ts` 改为经它调度 Entropy 授权核对；`verifyEntropyAgent` 本身、录入与启用路径、库结构、设置项都不变。
+- 回滚到 v0.136.0：直接回退，回到每笔核对。
+
+### 34.5 验证
+
+见 [reviews/2026-12-01-entropy-agent-cache.md](reviews/2026-12-01-entropy-agent-cache.md)。

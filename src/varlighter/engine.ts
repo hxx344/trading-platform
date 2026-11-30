@@ -36,6 +36,7 @@ import { createLighterSigner, lighterSignerProblem, type LighterSigner } from '.
 import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
+import { createAgentProofCache } from './agent-proof.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -73,6 +74,8 @@ const RECOUNT_MS = 10 * 60_000;
 /** 数据源都正常、单个配对却这么久没有新样本，就算失联。 */
 export const LOST_MS = 30 * 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
+/** Entropy 下单复用授权核对结果的时限与后台补核间隔（docs/dexspread.md 第 34 节）。 */
+const AGENT_FRESH_MS = 60_000, AGENT_REFRESH_MS = 30_000;
 /** 参数里最多保存这么多个配对键（含已停用的）。 */
 const MAX_SAVED_SYMBOLS = 500;
 /** 手动配对上限。 */
@@ -547,28 +550,41 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   let agentFailure: { key: EntropyKey; reason: string; attempts: number; retryAt: number } | null = null;
   let agentTimer: ReturnType<typeof setTimeout> | undefined;
   const sameAgent = (left: EntropyKey | undefined, right: EntropyKey) => left?.address === right.address && left.privateKey === right.privateKey;
+  // 下单复用最近一次成功的现用凭据核对（docs/dexspread.md 第 34 节）。
+  const agentProofs = createAgentProofCache<EntropyKey>({
+    same: sameAgent,
+    current: () => liveKeys?.read().keys.entropy,
+    revision: () => keyRevision.get('entropy'),
+    failed: key => !!agentFailure && sameAgent(agentFailure.key, key),
+    stopped: () => liveStop.signal.aborted,
+    now,
+  }, { freshMs: AGENT_FRESH_MS, refreshMs: AGENT_REFRESH_MS });
   function clearAgentFailure() {
     clearTimeout(agentTimer);
     agentFailure = null;
   }
-  liveStop.signal.addEventListener('abort', clearAgentFailure, { once: true });
+  liveStop.signal.addEventListener('abort', () => { clearAgentFailure(); agentProofs.clear(); clearInterval(agentRefreshTimer); }, { once: true });
   function retryAgent() {
     const failure = agentFailure;
     if (!failure || retryingAgent || liveStop.signal.aborted || now() < failure.retryAt) return;
     if (!sameAgent(liveKeys?.read().keys.entropy, failure.key)) { clearAgentFailure(); return; }
     retryingAgent = true;
-    void checkEntropy(failure.key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).catch(() => {}).finally(() => { retryingAgent = false; });
+    void startAgentCheck(failure.key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).verified.catch(() => {}).finally(() => { retryingAgent = false; });
   }
   function startAgentCheck(key: EntropyKey, signal: AbortSignal) {
     const active = sameAgent(liveKeys?.read().keys.entropy, key), revision = keyRevision.get('entropy');
-    const attempt = active ? ++agentAttempt : null;
+    const attempt = active ? ++agentAttempt : null, startedAt = now();
     // 新凭据只验证本次录入。现用凭据的查询、开关和就绪状态共用同一代次。
     const current = () => revision === keyRevision.get('entropy') && !liveStop.signal.aborted
       && (!active || (attempt === agentAttempt && sameAgent(liveKeys?.read().keys.entropy, key)));
     const superseded = () => reject('busy', '本次 Entropy 授权核对已被更新的请求取代', 409);
     const verified = verifyEntropyAgent(key, fetchImpl, signal, now).then(requireValid => {
       if (!current()) return superseded();
-      if (active) clearAgentFailure();
+      if (active) {
+        clearAgentFailure();
+        agentProofs.record(key, revision, startedAt, requireValid);
+        return agentProofs.guard(key);
+      }
       return () => {
         if (!current()) return superseded();
         requireValid();
@@ -576,6 +592,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     }, error => {
       if (!current()) return superseded();
       if (active) {
+        agentProofs.clear();
         const attempts = agentFailure && sameAgent(agentFailure.key, key) ? agentFailure.attempts + 1 : 1;
         const delay = error instanceof EntropyAgentDenied ? 60_000 : Math.min(30_000, 1_000 * 2 ** Math.min(5, attempts - 1));
         const reason = error instanceof Error ? error.message : '未能核实 Entropy 授权';
@@ -586,9 +603,22 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       }
       throw error;
     });
+    if (attempt !== null) agentProofs.track(key, verified);
     return { verified, current, superseded };
   }
-  const checkEntropy = (key: EntropyKey, signal: AbortSignal) => startAgentCheck(key, signal).verified;
+  const refreshAgentProof = (key: EntropyKey) => {
+    if (agentProofs.needsRefresh(key)) void startAgentCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).verified.catch(() => {});
+  };
+  /** 下单与对冲资格检查用：先用记住的结果（必要时后台补核），否则等在途的那次，再否则当场核对。 */
+  const checkEntropy = (key: EntropyKey, signal: AbortSignal) =>
+    agentProofs.acquire(key, () => startAgentCheck(key, signal).verified, () => refreshAgentProof(key));
+  const agentRefreshTimer = setInterval(() => {
+    const key = liveKeys?.read().keys.entropy;
+    if (!key || traders || !running) return;
+    const needed = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0 || orderBencher?.activeVenue() === 'entropy';
+    if (needed) refreshAgentProof(key);
+  }, AGENT_REFRESH_MS);
+  agentRefreshTimer.unref?.();
   function venueProblem(venue: KeyVenue): string | null {
     if (venue !== 'entropy') return signerProblem();
     const key = liveKeys?.read().keys.entropy;
@@ -749,7 +779,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       if (keyRevision.get(venue) !== revision || liveStop.signal.aborted) return reject('busy', '实盘凭据请求已过期，请刷新', 409);
       checkBinding();
       try { liveKeys!.set(venue, fields); } catch (error) { return liveFailure(error); }
-      if (venue === 'entropy') clearAgentFailure();
+      if (venue === 'entropy') { clearAgentFailure(); agentProofs.clear(); }
       dropVenueCaches(venue);
       syncPrivateStreams();
       scheduleImmediateAccountsRefresh();
@@ -769,7 +799,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
     if (trader.venueInUse(venue)) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
     try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
-    if (venue === 'entropy') clearAgentFailure();
+    if (venue === 'entropy') { clearAgentFailure(); agentProofs.clear(); }
     keyRevision.set(venue, (keyRevision.get(venue) ?? 0) + 1);
     dropVenueCaches(venue);
     syncPrivateStreams();

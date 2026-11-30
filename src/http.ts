@@ -5,13 +5,14 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
+import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, TRANSFER_CONFIG_KEYS, VENUES, exactKeys, parsePage, type Venue } from './contracts.ts';
 import type { Executor } from './executor.ts';
-import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
+import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
 import { openSessionStore, type SessionInfo, type SessionStore } from './sessions.ts';
-import { READ_SCOPE_NAMES, READ_TOKEN_MAX_BYTES, ReadTokenError, readTokenHostView, readTokenNewsView, readTokenScope, readTokenSystemStatus, readTokenUpdateView, type ReadScope, type ReadTokens } from './read-token.ts';
+import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, ReadTokenError, readTokenHostView, readTokenNewsView, readTokenScope, readTokenSystemStatus, readTokenUpdateView, type ReadScope, type ReadTokens } from './read-token.ts';
 import type { Redactor } from './read-redact.ts';
 import type { WebApp } from './web-assets.ts';
 import type { UpdateView } from './service/update-types.ts';
@@ -50,6 +51,8 @@ const PAIR_READ_PATH = /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/(balances
 const ADL_HISTORY_PATH = /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/incidents$/;
 const UNWIND_ACTION_PATH = /^\/api\/aster\/unwind\/([0-9a-f-]{36})\/(pause|resume|cancel)$/i;
 const TRANSFER_PAGE_MAX = 50, ADL_PAGE_MAX = 20;
+/** A token answer at least this large goes out gzip-compressed when the client takes it (docs/dexspread.md 33). */
+const TOKEN_GZIP_MIN_BYTES = 16 * 1024;
 const MONITOR_PATHS = new Set(['/api/monitor/state', '/api/monitor/anthropic/quote', '/api/monitor/anthropic/candles', '/api/monitor/oil/quote', '/api/monitor/oil/candles', '/api/monitor/goldoil/quote', '/api/monitor/goldoil/candles', '/api/monitor/hynix/quote', '/api/monitor/hynix/candles']);
 const MONITOR_NAMES = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差' } as const;
 type CandleMarket = Exclude<keyof typeof MONITOR_NAMES, 'perpetual'>;
@@ -382,7 +385,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     response.end();
   }
   // A read-only token's answers are masked and size-capped on their way out; a session's pass unchanged (docs/mcp.md 3).
-  const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[] }>();
+  // gzip: the client takes a gzip body; zipped: the bytes sent when the answer went out compressed (docs/dexspread.md 33).
+  const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; zipped?: number }>();
   const readViews = new ReadViewCache();
   const negotiated = new WeakMap<ServerResponse, { key: string; known: string }>();
   const monitorReads = new WeakMap<ServerResponse, { market: keyof typeof MONITOR_NAMES; revision?: number }>();
@@ -420,7 +424,14 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       return sendJsonText(response, 413, refusal);
     }
     answer.bytes = bytes;
-    sendJsonText(response, status, payload, headers);
+    if (!answer.gzip || bytes < TOKEN_GZIP_MIN_BYTES) return sendJsonText(response, status, payload, answer.gzip ? { ...headers, vary: 'Accept-Encoding' } : headers);
+    // On libuv's thread pool, not this thread; the answer goes out whole either way.
+    gzip(payload, { level: 4 }, (error, zipped) => {
+      if (response.destroyed || response.headersSent) return;
+      if (error) return sendJsonText(response, status, payload, { ...headers, vary: 'Accept-Encoding' });
+      answer.zipped = zipped.length;
+      sendJsonText(response, status, zipped, { ...headers, vary: 'Accept-Encoding', 'content-encoding': 'gzip' });
+    });
   };
   /**
    * A request with an Authorization header (docs/mcp.md 3): never a session, only a valid token, only a GET on the
@@ -450,7 +461,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     response.once('close', () => {
       if (tokenId) readTokens?.record(tokenId);
       const bytes = tokenAnswers.get(response)?.bytes ?? Number(response.getHeader('content-length') ?? 0);
-      const outcome = response.writableFinished ? `${response.statusCode}，${bytes} 字节` : '连接中断';
+      const zipped = tokenAnswers.get(response)?.zipped;
+      const outcome = response.writableFinished ? `${response.statusCode}，${bytes} 字节${zipped === undefined ? '' : `（gzip ${zipped}）`}` : '连接中断';
       log(`只读令牌${tokenId ? ` ${tokenId}` : '（无效）'} ${request.method ?? '?'} ${url.pathname} → ${outcome}，${Math.round(performance.now() - started)} ms（来自 ${address}）`);
     });
     if (mixed) return sendJson(response, 403, { code: 'token_cookie', message: '令牌请求不能同时带会话 cookie' });
@@ -463,8 +475,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     const scope = !self && request.method === 'GET' ? readTokenScope(url) : null;
     if (!self && scope === null) return sendJson(response, 403, { code: 'read_only', message: '只读令牌不能访问这个接口' });
     if (scope !== null && !checked.scopes.includes(scope)) return sendJson(response, 403, { code: 'token_scope', scope, message: `这个令牌没有「${READ_SCOPE_NAMES[scope]}」（${scope}）范围，请在设置页生成带这个范围的令牌` });
-    const release = readTokens!.admit(checked.id);
-    if (!release) return sendJson(response, 429, { code: 'token_rate', message: '请求过于频繁：每个令牌每分钟最多 30 次、同时 2 个，全部令牌同时最多 4 个' }, { 'retry-after': '5' });
+    const release = readTokens!.admit(checked.id, READ_TOKEN_BULK_ROUTES.has(url.pathname));
+    if (!release) return sendJson(response, 429, { code: 'token_rate', message: `请求过于频繁：每个令牌每分钟最多 ${READ_TOKEN_PER_MINUTE} 次（样本、逐笔、信号的分页导出另计 ${READ_TOKEN_BULK_PER_MINUTE} 次）、同时 2 个，全部令牌同时最多 4 个` }, { 'retry-after': '5' });
     response.once('close', release);
     if (self) {
       const answer = readTokens!.self(checked.id);
@@ -472,7 +484,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     const redact = readTokens!.redactor();
     if (!redact) { release(); return sendJson(response, 401, { code: 'token', message: '令牌无效或已吊销' }); }
-    tokenAnswers.set(response, { redact, bytes: 0, scopes: checked.scopes });
+    tokenAnswers.set(response, { redact, bytes: 0, scopes: checked.scopes, gzip: acceptsGzip(request.headers['accept-encoding']) });
     return serve(request, response, url, controlRoute(request.method, url.pathname));
   }
   const tokenThrottles = addressFailures(tokenThrottle);

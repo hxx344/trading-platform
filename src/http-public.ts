@@ -14,8 +14,8 @@ export const APP_HEADERS = {
 };
 export const ASSET_HEADERS = { 'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' };
 
-/** Both authenticated static-file paths serve the same in-memory representations. */
-export function sendWebAsset(response: ServerResponse, asset: WebAsset, acceptEncoding: string | undefined): void {
+/** How an Accept-Encoding header weighs gzip and the uncompressed body. */
+function encodings(acceptEncoding: string | undefined): { gzip: boolean; identity: boolean } {
   const weights = new Map<string, number>();
   for (const part of (acceptEncoding ?? '').toLowerCase().split(',')) {
     const [name, ...parameters] = part.trim().split(';');
@@ -26,8 +26,16 @@ export function sendWebAsset(response: ServerResponse, asset: WebAsset, acceptEn
   const wildcard = weights.get('*');
   const gzipWeight = weights.get('gzip') ?? wildcard ?? 0;
   const identityWeight = weights.get('identity');
-  const compressed = gzipWeight > 0 && gzipWeight >= (identityWeight ?? 0) ? asset.gzip : undefined;
-  if (!compressed && (identityWeight ?? (wildcard === 0 ? 0 : 1)) === 0) {
+  return { gzip: gzipWeight > 0 && gzipWeight >= (identityWeight ?? 0), identity: (identityWeight ?? (wildcard === 0 ? 0 : 1)) !== 0 };
+}
+/** Whether the client prefers a gzip body (the same reading as the static files'). */
+export const acceptsGzip = (acceptEncoding: string | undefined): boolean => encodings(acceptEncoding).gzip;
+
+/** Both authenticated static-file paths serve the same in-memory representations. */
+export function sendWebAsset(response: ServerResponse, asset: WebAsset, acceptEncoding: string | undefined): void {
+  const accepted = encodings(acceptEncoding);
+  const compressed = accepted.gzip ? asset.gzip : undefined;
+  if (!compressed && !accepted.identity) {
     response.writeHead(406, { 'cache-control': 'no-store', vary: 'Accept-Encoding' });
     response.end();
     return;
@@ -68,7 +76,7 @@ export function sendJson(response: ServerResponse, status: number, body: unknown
 }
 
 /** sendJson for a body already serialized. */
-export function sendJsonText(response: ServerResponse, status: number, payload: string, headers: Record<string, string> = {}): void {
+export function sendJsonText(response: ServerResponse, status: number, payload: string | Buffer, headers: Record<string, string> = {}): void {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers });
   response.end(payload);
 }

@@ -17,6 +17,8 @@ export const READ_TOKEN_WARN_MS = 7 * 86_400_000;
 const REMINDERS = [{ key: '7d', beforeMs: 7 * 86_400_000 }, { key: '1d', beforeMs: 86_400_000 }] as const;
 /** Per token. */
 export const READ_TOKEN_PER_MINUTE = 30;
+/** Per token, counted apart from READ_TOKEN_PER_MINUTE: the paged exports a local backtest pulls (READ_TOKEN_BULK_ROUTES). */
+export const READ_TOKEN_BULK_PER_MINUTE = 120;
 export const READ_TOKEN_CONCURRENT = 2;
 /** All tokens together, so several cannot crowd out the trading work. */
 export const READ_TOKEN_TOTAL_CONCURRENT = 4;
@@ -113,8 +115,11 @@ export interface ReadTokens {
   check(token: string): ReadTokenCheck;
   /** What the token with this id reads about itself, or null once revoked. */
   self(id: string): ReadTokenSelf | null;
-  /** A slot under the token's per-minute and concurrent limits and the total concurrent one, or null; release it when the answer is done. */
-  admit(id: string): (() => void) | null;
+  /**
+   * A slot under the token's per-minute and concurrent limits and the total concurrent one, or null; release it when the
+   * answer is done. `bulk`: a paged export (READ_TOKEN_BULK_ROUTES), counted against READ_TOKEN_BULK_PER_MINUTE instead.
+   */
+  admit(id: string, bulk?: boolean): (() => void) | null;
   /** Counts one request (refused ones too) for the page's statistics. */
   record(id: string): void;
   /** The masking of token answers (one key for all tokens); null without a token. */
@@ -144,7 +149,7 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
   const aliases = new Map<string, string>(stored?.aliases ?? []);
   let redact: Redactor | null = null;
   let dirty = false, flushedAt = 0;
-  const limits = new Map<string, { recent: number[]; running: number }>();
+  const limits = new Map<string, { recent: number[]; bulk: number[]; running: number }>();
   let running = 0;
 
   const write = (value: Stored | null) => {
@@ -253,13 +258,14 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
       const token = find(id);
       return token ? { id: token.id, name: token.name, scopes: [...token.scopes], expiresAt: token.expiresAt } : null;
     },
-    admit(id) {
+    admit(id, bulk = false) {
       const at = now();
       let limit = limits.get(id);
-      if (!limit) { limit = { recent: [], running: 0 }; limits.set(id, limit); }
-      while (limit.recent.length && at - limit.recent[0]! >= 60_000) limit.recent.shift();
-      if (limit.recent.length >= READ_TOKEN_PER_MINUTE || limit.running >= READ_TOKEN_CONCURRENT || running >= READ_TOKEN_TOTAL_CONCURRENT) return null;
-      limit.recent.push(at);
+      if (!limit) { limit = { recent: [], bulk: [], running: 0 }; limits.set(id, limit); }
+      const recent = bulk ? limit.bulk : limit.recent;
+      while (recent.length && at - recent[0]! >= 60_000) recent.shift();
+      if (recent.length >= (bulk ? READ_TOKEN_BULK_PER_MINUTE : READ_TOKEN_PER_MINUTE) || limit.running >= READ_TOKEN_CONCURRENT || running >= READ_TOKEN_TOTAL_CONCURRENT) return null;
+      recent.push(at);
       limit.running += 1; running += 1;
       const held = limit;
       let released = false;
@@ -404,6 +410,8 @@ export function readTokenScope(url: URL): ReadScope | null {
   for (const name of url.searchParams.keys()) if (!route.query.includes(name)) return null;
   return route.scope;
 }
+/** The paged exports a local backtest pulls in bulk (docs/dexspread.md 33): counted against READ_TOKEN_BULK_PER_MINUTE. */
+export const READ_TOKEN_BULK_ROUTES: ReadonlySet<string> = new Set(['/api/varlighter/samples', '/api/varlighter/ticks', '/api/varlighter/signals']);
 /** Whether some read-only token may GET this URL (its scopes aside). */
 export const readTokenAllows = (url: URL): boolean => readTokenScope(url) !== null;
 

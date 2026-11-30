@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer, type ServiceViews } from '../src/http.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_ROUTES, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_ROUTES, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
 import { createRedactor, identifierField } from '../src/read-redact.ts';
 import { createOndoModule } from '../src/service/ondo.ts';
 import type { UpdateView } from '../src/service/update-types.ts';
@@ -772,4 +772,50 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     try { holder?.engine?.close(); } catch { /* ignore */ }
     rmSync(leadDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('只读令牌：样本、逐笔、信号的分页导出另计每分钟 120 次，不占其余接口的 30 次；并发上限共用', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokens = createReadTokens({ dir, now: () => 0, log: () => {} });
+  assert.equal(READ_TOKEN_BULK_PER_MINUTE, 120);
+  for (const path of READ_TOKEN_BULK_ROUTES) assert.ok(READ_TOKEN_ROUTES.some(route => route.path === path), `${path} 在白名单里`);
+  for (let i = 0; i < READ_TOKEN_BULK_PER_MINUTE; i += 1) tokens.admit('a', true)!();
+  assert.equal(tokens.admit('a', true), null, '导出这一分钟已用满');
+  const plain = tokens.admit('a');
+  assert.ok(plain, '其余接口的 30 次不受影响');
+  plain();
+  for (let i = 0; i < 29; i += 1) tokens.admit('a')!();
+  assert.equal(tokens.admit('a'), null);
+  const b1 = tokens.admit('b', true), b2 = tokens.admit('b', true);
+  assert.ok(b1 && b2);
+  assert.equal(tokens.admit('b', true), null, '同时 2 个对导出同样有效');
+  b1(); b2();
+});
+
+test('只读令牌：接受 gzip 且应答不小于 16 KiB 时压缩发出，413 仍按压缩前字节；小应答、不接受 gzip 时原样', async () => {
+  clock.now = Date.UTC(2026, 10, 19);
+  let size = 100 * 1024;
+  const s = await start({ extra: { oil: { market: () => ({}), state: () => ({ big: 'x'.repeat(size) }), pnl: () => ({}) } } });
+  try {
+    const token = await s.generate();
+    const zipped = await s.read(token, '/api/oil/state', { headers: { 'accept-encoding': 'gzip' } });
+    assert.equal(zipped.status, 200);
+    assert.equal(zipped.headers.get('content-encoding'), 'gzip');
+    assert.equal(zipped.headers.get('vary'), 'Accept-Encoding');
+    assert.equal((await zipped.json() as { big: string }).big.length, size, 'fetch 自动解压，内容完整');
+    const plain = await s.read(token, '/api/oil/state', { headers: { 'accept-encoding': 'identity' } });
+    assert.equal(plain.headers.get('content-encoding'), null);
+    assert.equal((await plain.json() as { big: string }).big.length, size);
+    const small = await s.read(token, '/api/status', { headers: { 'accept-encoding': 'gzip' } });
+    assert.equal(small.headers.get('content-encoding'), null, '小于 16 KiB 不压缩');
+    await small.arrayBuffer();
+    size = 600 * 1024;
+    const large = await s.read(token, '/api/oil/state', { headers: { 'accept-encoding': 'gzip' } });
+    assert.equal(large.status, 413, '压缩后虽小，按压缩前字节仍超 512 KiB');
+    assert.equal((await large.json() as { code: string }).code, 'too_large');
+    const audit = s.lines.filter(line => line.startsWith('只读令牌 ') && line.includes('/api/oil/state'));
+    assert.match(audit[0]!, /→ 200，\d+ 字节（gzip \d+）/);
+    assert.ok(!audit[1]!.includes('gzip'));
+  } finally { await s.close(); }
 });

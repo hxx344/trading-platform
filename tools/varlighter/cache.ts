@@ -18,6 +18,10 @@ export function sourceCache(root: string, url: string | undefined): { source: st
 
 /** Pair keys are case sensitive even when the filesystem is not. */
 export const sampleFile = (dir: string, key: string): string => join(dir, `${digest(key)}.jsonl`);
+/** A leg's recorded best bid/ask (docs/dexspread.md 30, 33), one `[t, bid, ask]` per line. */
+export const tickFile = (dir: string, leg: string): string => join(dir, 'ticks', `${digest(leg)}.jsonl`);
+/** The live strategy's line-crossing signals, one object per line, all pairs. */
+export const SIGNALS_FILE = 'signals.jsonl';
 
 export function checkSampleSymbol(actual: unknown, expected: string): void {
   if (actual !== expected) throw new Error(`样本配对与请求的 ${expected} 不符`);

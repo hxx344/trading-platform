@@ -22,7 +22,7 @@ import type { StateView } from '../src/varlighter/views.ts';
 import { PlatformError, handle, platformGet, type Get } from '../tools/mcp/readonly.ts';
 import { checkRequest, combinations, GAP_MS, loadSamples, parseArgs, readRequest, runLocal, type BacktestRequest } from '../tools/varlighter/backtest.ts';
 import { readLocalState, sampleFile, sourceCache, STATE_FILE } from '../tools/varlighter/cache.ts';
-import { lastSampleAt, parsePullArgs, pull } from '../tools/varlighter/pull.ts';
+import { lastSampleAt, parsePullArgs, pull, readTail, SIGNALS_FILE, tickFile } from '../tools/varlighter/pull.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z');
@@ -241,7 +241,8 @@ test('本机回测参数：命令行与 JSON 请求同一套校验；grid 展开
   assert.throws(() => readRequest({ symbol: KEY, extra: 1 }), /未知字段 extra/);
   assert.throws(() => readRequest({ symbol: KEY, kind: 'stock' }), /kind/);
   assert.deepEqual(combinations({ a: [1, 2], b: ['x', 'y'] }), [{ a: 1, b: 'x' }, { a: 1, b: 'y' }, { a: 2, b: 'x' }, { a: 2, b: 'y' }]);
-  assert.deepEqual(parsePullArgs(['--symbol', KEY, '--enabled']), { symbols: [KEY], enabled: true });
+  assert.deepEqual(parsePullArgs(['--symbol', KEY, '--enabled']), { symbols: [KEY], enabled: true, ticks: false });
+  assert.deepEqual(parsePullArgs(['--enabled', '--ticks']), { symbols: [], enabled: true, ticks: true });
   assert.throws(() => parsePullArgs([]), /--symbol/);
   // --check 只按参数规则核对，不读样本：没有 state.json 时用默认参数。
   const empty = mkdtempSync(join(tmpdir(), 'tp-vl-check-'));
@@ -448,4 +449,104 @@ test('缓存按规范化地址分区，无法确认来源的快照或孤立样�
     }
     assert.equal(readFileSync(file, 'utf8'), 'old data');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('本机拉逐笔与信号：每条腿只拉一次，按游标增量续拉；最后一页与中断留下的行先截掉再重拉，不重复；413 减半；缺口报告', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-ticks-'));
+  try {
+    // Two pairs sharing the leg rh:BTC; each leg's rows are k = t·1000 + seq.
+    const PAIR2 = 'lighter:BTC|rh:BTC';
+    const rows = new Map<string, { k: number; row: [number, number | null, number | null] }[]>();
+    const grow = (leg: string, from: number, count: number) => {
+      const list = rows.get(leg) ?? [];
+      for (let i = from; i < from + count; i++) list.push({ k: (T0 + i) * 1000 + (i % 3), row: [T0 + i, i % 50 === 0 ? null : 100 + i, i % 50 === 0 ? null : 101 + i] });
+      rows.set(leg, list);
+    };
+    for (const leg of ['var:BTC', 'rh:BTC', 'lighter:BTC']) grow(leg, 0, 1_234);
+    let signals: { id: number; t: number; symbol: string }[] = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, t: T0 + i, symbol: KEY }));
+    let busy = false;   // every read of lighter:BTC finds a few more rows written meanwhile
+    let floor = 0;   // the server's retention: rows older than this are gone
+    const requested: string[] = [];
+    const get = Object.assign(async (path: string): Promise<unknown> => {
+      if (path === '/api/varlighter/state') return { rows: [], orphans: [], settings: { revision: 1, global: GLOBAL, symbols: {}, confirmed: [], combos: ['var|rh'], pairs: [] } };
+      const url = new URL(path, 'http://x'), after = Number(url.searchParams.get('after')), limit = Number(url.searchParams.get('limit'));
+      if (url.pathname === '/api/varlighter/samples') return { symbol: url.searchParams.get('symbol'), format: 2, columns: ['symbol', 't'], rows: [], next: null, firstAt: null, retentionDays: 14 };
+      if (url.pathname === '/api/varlighter/signals') {
+        const found = signals.filter(item => item.id > after).slice(0, limit);
+        return { symbol: null, rows: found, next: found.length === limit ? found.at(-1)!.id : null, retentionDays: 7 };
+      }
+      requested.push(`${url.searchParams.get('symbol')}|${url.searchParams.get('leg')}|${limit}`);
+      if (limit > 800) throw new PlatformError('413', 413);
+      const [a, b] = url.searchParams.get('symbol')!.split('|');
+      const leg = url.searchParams.get('leg') === 'a' ? a! : b!;
+      if (busy && leg === 'lighter:BTC') grow(leg, rows.get(leg)!.length, 5);
+      const all = rows.get(leg)!.filter(item => item.row[0] >= floor);
+      const found = all.filter(item => item.k > after).slice(0, limit);
+      return { leg, columns: ['t', 'bid', 'ask'], rows: found.map(item => item.row), next: found.length === limit ? found.at(-1)!.k : null,
+        firstAt: all[0]?.row[0] ?? null, lastAt: all.at(-1)?.row[0] ?? null, retentionDays: 7 };
+    }, { source: 'https://test.invalid' });
+    const local = sourceCache(dir, get.source).dir;
+    const read = (leg: string) => readFileSync(tickFile(local, leg), 'utf8').trim().split('\n').map(line => JSON.parse(line) as unknown[]);
+
+    const first = await pull({ get, dir, symbols: [KEY, PAIR2], ticks: true, sleep: async () => {} });
+    assert.deepEqual(first.ticks!.map(item => [item.leg, item.added]), [['var:BTC', 1_234], ['rh:BTC', 1_234], ['lighter:BTC', 1_234]], 'rh:BTC 只拉一次');
+    assert.deepEqual(requested.slice(0, 3).map(item => item.split('|').at(-1)), ['20000', '10000', '5000'], '413 减半');
+    assert.equal(first.signals!.added, 30);
+    for (const leg of ['var:BTC', 'rh:BTC', 'lighter:BTC']) assert.deepEqual(read(leg), rows.get(leg)!.map(item => item.row), `${leg} 与服务器逐行一致（含断点 null）`);
+    assert.equal(first.ticks![0]!.last, T0 + 1_233);
+
+    // Nothing new: the first page comes back empty without a next, so the pull stops and the file is unchanged.
+    const again = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.deepEqual(again.ticks!.map(item => item.added), [0, 0]);
+    assert.equal(again.signals!.added, 0);
+    assert.deepEqual(read('var:BTC'), rows.get('var:BTC')!.map(item => item.row));
+
+    // A pull killed after an append but before its cursor: the extra lines are cut off, then the new rows follow once.
+    grow('var:BTC', 1_234, 900);
+    appendFileSync(tickFile(local, 'var:BTC'), `${JSON.stringify(rows.get('var:BTC')![1_234]!.row)}\n[4,5,`);
+    signals.push({ id: 31, t: T0 + 31, symbol: KEY });
+    const more = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.equal(more.ticks![0]!.added, 899, '中断时已写下的一行截掉重拉，不计为新增');
+    assert.equal(more.signals!.added, 1);
+    assert.deepEqual(read('var:BTC'), rows.get('var:BTC')!.map(item => item.row));
+    assert.equal(readFileSync(join(local, SIGNALS_FILE), 'utf8').trim().split('\n').length, 31);
+
+    // The server already dropped rows past the local cursor (pulled after its retention): reported as a gap.
+    grow('var:BTC', 5_000, 10);
+    floor = T0 + 4_000;
+    const gap = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.ok(gap.ticks![0]!.gap && gap.ticks![0]!.gap.to === T0 + 5_000 && gap.ticks![0]!.gap.from < T0 + 2_134);
+
+    // A busy leg: the pull stops at the first page without `next` instead of chasing the rows written meanwhile.
+    floor = 0;
+    busy = true;
+    const chased = await pull({ get, dir, symbols: [PAIR2], ticks: true, sleep: async () => {} });
+    busy = false;
+    assert.ok(chased.ticks![0]!.added >= 5 && chased.ticks![0]!.added < 50, `拉到一页就停，实际 ${chased.ticks![0]!.added}`);
+    assert.deepEqual(read('lighter:BTC'), rows.get('lighter:BTC')!.slice(0, read('lighter:BTC').length).map(item => item.row), '停下时文件仍是服务器的前缀');
+
+    // The cursor's own row was cleaned up while an older id with a later t is still there: the same signs as ids handed
+    // out again, so the pull starts over, but the rows the file already has are not written twice.
+    signals = [{ id: 29, t: T0 + 40, symbol: KEY }, { id: 30, t: T0 + 29, symbol: KEY }, { id: 32, t: T0 + 41, symbol: KEY }];
+    const shuffled = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.deepEqual([shuffled.signals!.added, shuffled.signals!.restarted], [2, true], 'id 30 已在本机；29（t 不同）与 32 是新的');
+    // The retention emptied the signals table and SQLite hands the ids out again from 1: noticed, pulled from the start.
+    signals = [{ id: 1, t: T0 + 10_000, symbol: KEY }, { id: 2, t: T0 + 10_001, symbol: KEY }];
+    const reset = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.deepEqual([reset.signals!.added, reset.signals!.restarted], [2, true]);
+    const kept = readFileSync(join(local, SIGNALS_FILE), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { t: number });
+    assert.deepEqual([kept.length, kept.at(-1)!.t], [35, T0 + 10_001], '本机已有的 33 条保留');
+    assert.equal((await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} })).signals!.restarted, false);
+
+    // A data file whose cursor is gone is refused, not cut back to empty.
+    rmSync(`${tickFile(local, 'lighter:BTC')}.cursor.json`);
+    await assert.rejects(pull({ get, dir, symbols: [PAIR2], ticks: true, sleep: async () => {} }), /缺少游标文件/);
+    assert.ok(read('lighter:BTC').length > 1_234, '数据文件没有被截');
+
+    // A cursor past the file's end is refused rather than guessed.
+    writeFileSync(`${tickFile(local, 'rh:BTC')}.cursor.json`, JSON.stringify({ after: 1, size: 1e9 }));
+    assert.throws(() => readTail(tickFile(local, 'rh:BTC')), /比游标记下的短/);
+    writeFileSync(`${tickFile(local, 'rh:BTC')}.cursor.json`, '{');
+    assert.throws(() => readTail(tickFile(local, 'rh:BTC')), /已损坏/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

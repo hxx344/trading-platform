@@ -22,6 +22,7 @@ import { createTerminalMarket, type CrossexTerminalMarket, type TerminalCandleRe
 import { limitProblem, type CrossexServiceConfig } from './crossex-config.ts';
 import type { MarketClient } from '../market/ipc.ts';
 import { remoteCrossexReaders } from './remote-venue-feeds.ts';
+import { PRUNE_CONTINUE_MS, PRUNE_EVERY_MS, pruneCrossexHistory } from '../crossex/retention.ts';
 
 export const CROSSEX_LOCK_VENUE = 'gate-crossex';
 const PREFLIGHT_MS = 30_000;
@@ -39,6 +40,12 @@ export const CROSSEX_TICK_MS = 5_000;
 export const READ_FAILURE_ALERT_MS = 5 * 60_000;
 /** Executions older than this (confirmed: by creation; the rest: by last change) are not posted (feishu.ts RETENTION_MS keeps the keys 7 days). */
 export const ALERT_RECENT_MS = 24 * 60 * 60_000;
+/** After the lease was lost: how long one round waits for the old runtime's queue to drain before the next round looks again. */
+export const LOCK_STOP_WAIT_MS = 30_000;
+/** At most one in-process rebuild of the runtime per this long; a lease lost again sooner waits it out. */
+export const LOCK_REBUILD_SPACING_MS = 10 * 60_000;
+/** The old runtime still not stopped after this long: one more message asks for a restart. */
+export const LOCK_STUCK_ALERT_MS = 5 * 60_000;
 const UNKNOWN_STATES = new Set(['UNKNOWN']);
 const ATTENTION_STATES = new Set(['UNSENT', 'INVALID']);
 const FINISHED = new Set(['completed', 'partial', 'failed']);
@@ -47,7 +54,10 @@ export interface CrossexRuntime {
   config: CrossexServiceConfig;
   store: CrossexStore;
   market: CrossexMarket;
+  /** Replaced by createLockWatch after the lease was lost: read it at each use, never keep it. */
   live: CrossexLiveRuntime;
+  /** A new runtime on the same store and options, for createLockWatch; absent when the runtime cannot be rebuilt in-process. */
+  createLive?: () => CrossexLiveRuntime;
   terminal: CrossexTerminalMarket;
   locks: { release(): void };
   /** Held legs in USDT (market.positionsNotional, FX-converted) after the last account round; null when not valued. */
@@ -161,7 +171,7 @@ export async function prepareCrossex(config: CrossexServiceConfig, credentials: 
   try {
     await preflightCrossex(clientFactory({ ...secret, timeoutMs: Math.min(8_000, preflightTimeoutMs) }), config, deadline, signal);
     stopIfAborted();
-    let store: CrossexStore, live: CrossexLiveRuntime;
+    let store: CrossexStore, live: CrossexLiveRuntime, createLive: () => CrossexLiveRuntime;
     try {
       store = parts.store = openCrossexStore(dir, { secret, limits: config.limits });
       // The host lock above proves no other process runs this account, so a lease left by a process that died is void;
@@ -178,7 +188,8 @@ export async function prepareCrossex(config: CrossexServiceConfig, credentials: 
       const injected = marketReaders.depthReader;
       const manualDepth = (marketReaders.manualDepthReader ?? (injected && injected !== loadDepth ? injected : loadManualDepth)) as DepthReader;
       const market = parts.market = createMarket(store, { ...marketReaders, ...(opportunityFeed ? { feedReader: opportunityFeed } : {}), fundingTransferFilter, capacityDepthReader: display(manualDepth) });
-      live = parts.live = createLiveRuntime(store, { ...liveOptions, market, clientFactory });
+      createLive = () => createLiveRuntime(store, { ...liveOptions, market, clientFactory });
+      live = parts.live = createLive();
       parts.terminal = createTerminalMarket({ ...terminalReaders, depthReader: display((terminalReaders.depthReader ?? loadManualDepth) as DepthReader), market, store });
     } catch (error) { throw new CrossexStartError('store', describe(error)); }
     let record = storedConnection(store);
@@ -192,7 +203,8 @@ export async function prepareCrossex(config: CrossexServiceConfig, credentials: 
       throw new CrossexStartError('uid', `已保存的连接属于 Gate 账户 ***${String(record.accountUid).slice(-4)}，与配置的 ***${config.accountUid.slice(-4)} 不符`);
     }
     stopIfAborted();
-    return { config, store, market: parts.market!, live, terminal: parts.terminal!, locks, notionalUSDT: null };
+    // A runtime bound to an account writer keeps bindings a second instance would claim again: not rebuilt in-process.
+    return { config, store, market: parts.market!, live, ...(liveOptions?.accountWriter ? {} : { createLive }), terminal: parts.terminal!, locks, notionalUSDT: null };
   } catch (error) {
     await stopParts(parts, FAILED_STOP_WAIT_MS);
     locks.release();
@@ -261,6 +273,88 @@ export function createReadFailureWatch(startedAt = Date.now()) {
   };
 }
 
+/**
+ * Watches the runtime's execution lease (live_owner) once per account round. The lease is lost for good when the event
+ * loop or the clock skips more than its 60 s; until now only a restart brought it back. This process holds the host's
+ * account lock for the UID the whole time, so the lost lease can only be its own (the same ground on which
+ * prepareCrossex deletes a lease at start): once the old runtime's queue has drained, the lease row is deleted and a new
+ * runtime is created on the same store, which recovers exactly as after a restart (unsent legs UNSENT, sending ones
+ * UNKNOWN and reconciled read-only by their order text; nothing is sent again). Posts one message when the lease is
+ * lost and one when it is back. Rebuilds at most once per LOCK_REBUILD_SPACING_MS, measured on a clock that does not
+ * jump (`elapsed`), since a jumping wall clock is one of the ways the lease is lost.
+ */
+export function createLockWatch(runtime: CrossexRuntime, { notifyOnce, log, now = Date.now, leaseNow = Date.now, elapsed = () => performance.now(), stopWaitMs = LOCK_STOP_WAIT_MS, stopped: serviceStopped = () => false }: {
+  notifyOnce(key: string, text: string): unknown; log(line: string): void; now?: () => number;
+  /** Monotonic milliseconds for the spacing between rebuilds and the wait for the old runtime. */
+  elapsed?: () => number;
+  /** The runtime's own clock (its lease times); tests that give the runtime a clock give the same one here. */
+  leaseNow?: () => number; stopWaitMs?: number;
+  /** The service is stopping: nothing is rebuilt any more. */
+  stopped?: () => boolean;
+}): () => Promise<void> {
+  // A lease another owner still holds is never taken over: the host lock says there is none, so one that exists means
+  // that ground no longer holds (a data directory shared with another host) and only a person may decide.
+  const foreignLease = (): boolean => {
+    const row = runtime.store.prepare('SELECT expires_at FROM live_owner WHERE singleton=1').get() as { expires_at: number } | undefined;
+    return !!row && row.expires_at > leaseNow();
+  };
+  let lostAt: number | null = null, rebuiltAt = -Infinity, failed = false, foreignRounds = 0, stopping: Promise<boolean> | null = null, stoppingSince = 0;
+  return async () => {
+    if (serviceStopped()) return;
+    if (runtime.live.ownsLock()) { lostAt = null; foreignRounds = 0; return; }
+    if (lostAt === null) { lostAt = now(); log('CrossEx 执行锁已失效，交易暂停'); }
+    const episode = lostAt;
+    if (!runtime.createLive) {
+      notifyOnce(`crossex:lock-lost:${episode}`, '【CrossEx 执行锁失效】本服务的执行锁已失效，交易已暂停，只读核对继续；请重启服务');
+      return;
+    }
+    // The lost runtime's own lease has expired (it no longer renews it); an unexpired row is someone else's.
+    if (foreignLease()) {
+      // A clock set forward and back again leaves this runtime's own lease looking unexpired for up to its 60 s: said
+      // only when a second round still sees it.
+      if (++foreignRounds >= 2) notifyOnce(`crossex:lock-foreign:${episode}`, '【CrossEx 执行锁被占用】库里有另一个实例未过期的执行租约，本服务不会抢占，交易保持暂停；请确认同一数据目录没有被另一台主机或进程使用后重启服务');
+      return;
+    }
+    foreignRounds = 0;
+    notifyOnce(`crossex:lock-lost:${episode}`, '【CrossEx 执行锁失效】本服务的执行锁已失效（事件循环停顿或系统时间跳变），交易已暂停；等在途请求结束后自动重建运行时，不会重发订单');
+    if (elapsed() - rebuiltAt < LOCK_REBUILD_SPACING_MS) {
+      // After a failed rebuild its own message already asked for a restart.
+      if (!failed) notifyOnce(`crossex:lock-again:${episode}`, '【CrossEx 执行锁再次失效】距上次自动恢复不到 10 分钟，暂不重建，10 分钟后再试；请检查服务器时间与负载，必要时重启服务');
+      return;
+    }
+    const old = runtime.live;
+    if (!stopping) stoppingSince = elapsed();
+    stopping ??= old.stop().then(() => true, error => { log(`CrossEx 旧运行时停止失败：${describe(error)}`); return false; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stopped = await Promise.race([stopping, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), stopWaitMs); timer.unref(); })]);
+    clearTimeout(timer);
+    // Still draining (a confirm waiting on Gate): nothing is replaced while the old runtime may yet write.
+    if (stopped === null) {
+      if (elapsed() - stoppingSince >= LOCK_STUCK_ALERT_MS) notifyOnce(`crossex:lock-stuck:${episode}`, '【CrossEx 执行锁恢复未完成】旧运行时的在途请求超过 5 分钟仍未结束，尚未重建，交易保持暂停；请重启服务');
+      return;
+    }
+    if (serviceStopped()) return;
+    stopping = null;
+    rebuiltAt = elapsed();
+    try {
+      if (!stopped) throw new Error('旧运行时没有正常停止');
+      // The old runtime's stop removed its own row; whatever is left and unexpired is not ours to delete.
+      runtime.store.prepare('DELETE FROM live_owner WHERE expires_at<=?').run(leaseNow());
+      if (foreignLease()) throw new Error('库里有另一个实例未过期的执行租约');
+      runtime.live = runtime.createLive();
+      if (!runtime.live.ownsLock()) throw new Error('新运行时没有取得执行锁');
+    } catch (error) {
+      failed = true;
+      log(`CrossEx 运行时重建失败：${describe(error)}`);
+      notifyOnce(`crossex:lock-failed:${episode}`, '【CrossEx 执行锁恢复失败】运行时没有重建成功，交易保持暂停；请重启服务');
+      return;
+    }
+    lostAt = null; failed = false;
+    log('CrossEx 执行锁已恢复：运行时已重建');
+    notifyOnce(`crossex:lock-recovered:${episode}`, '【CrossEx 执行锁已恢复】运行时已重建：未发送的订单标为未发送，发送中的订单按原订单标识只读核对；请在 CrossEx 页面核对订单后再操作');
+  };
+}
+
 /** The summary card's line: held legs grouped by coin, their USDT notional (last account round) and the orders not settled. */
 export function crossexSummaryLine(runtime: CrossexRuntime): string {
   try {
@@ -290,7 +384,7 @@ async function valueHeld(runtime: CrossexRuntime): Promise<string | null> {
  * after each poll the held notional is valued and the Feishu messages derived from the runtime's state go out once each.
  */
 export function crossexLoops(runtime: CrossexRuntime, context: { stopped(): boolean; pause(ms: number): Promise<void> }, { notifyOnce, log, now = Date.now }: { notifyOnce(key: string, text: string): unknown; log(line: string): void; now?: () => number }): Promise<void>[] {
-  const readFailure = createReadFailureWatch();
+  const readFailure = createReadFailureWatch(), lockWatch = createLockWatch(runtime, { notifyOnce, log, now, stopped: () => context.stopped() });
   const every = (spacingMs: number, name: string, round: () => Promise<unknown>) => (async () => {
     while (!context.stopped()) {
       const started = Date.now();
@@ -302,6 +396,7 @@ export function crossexLoops(runtime: CrossexRuntime, context: { stopped(): bool
   return [
     every(CROSSEX_TICK_MS, '合约目录与机会读取', () => runtime.market.refresh()),
     every(CROSSEX_TICK_MS, '账户读取', async () => {
+      await lockWatch();
       try { await runtime.live.refresh({ includeView: false }); }
       catch { log('CrossEx 账户本轮读取未完成，等待下一次检查'); }
       runtime.notionalUSDT = await valueHeld(runtime);
@@ -311,6 +406,19 @@ export function crossexLoops(runtime: CrossexRuntime, context: { stopped(): bool
       const failing = readFailure(runtime.live.connectionView().error, at, typeof live.asOf === 'number' ? live.asOf : null);
       if (failing) notifyOnce(failing.key, failing.text);
     }),
+    // Rows no page can read any more (crossex/retention.ts); a failure is logged and tried again a day later.
+    (async () => {
+      while (!context.stopped()) {
+        let more = false;
+        try {
+          const result = pruneCrossexHistory(runtime.store, now());
+          more = result.more;
+          const counts = Object.entries(result.deleted).filter(([, count]) => count > 0).map(([table, count]) => `${table} ${count}`);
+          if (counts.length) log(`CrossEx 清理读不到的历史行：${counts.join('，')}`);
+        } catch (error) { log(`CrossEx 历史行清理失败：${describe(error)}`); }
+        await context.pause(more ? PRUNE_CONTINUE_MS : PRUNE_EVERY_MS);
+      }
+    })(),
   ];
 }
 
@@ -347,8 +455,12 @@ export interface CrossexViews {
 }
 
 export function crossexViews(runtime: CrossexRuntime): CrossexViews {
-  const { live, market, terminal, config } = runtime;
+  const { market, terminal, config } = runtime;
   const limits = () => ({ ...config.limits });
+  // The lock watch may replace runtime.live: every call reads the current one.
+  const live = { view: (options?: Record<string, unknown>) => runtime.live.view(options), connectionView: () => runtime.live.connectionView(), refresh: (options?: { includeView?: boolean }) => runtime.live.refresh(options),
+    preview: (body: unknown) => runtime.live.preview(body), openCapacity: (body: unknown) => runtime.live.openCapacity(body), confirm: (body: unknown) => runtime.live.confirm(body),
+    cancel: (body: unknown) => runtime.live.cancel(body), requestStatus: (id: unknown) => runtime.live.requestStatus(id) };
   return {
     state: (opportunities, funding, history = true) => ({ ...live.view({ includeOpportunities: opportunities, ...(funding ? { includeFundingOpportunities: true } : {}), ...(history ? {} : { includeHistory: false }) }), limits: limits() }),
     bootstrap: () => ({ now: Date.now(), config: market.config(), connection: live.connectionView(), limits: limits() }),

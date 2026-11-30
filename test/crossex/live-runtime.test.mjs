@@ -1,4 +1,4 @@
-// 复制自 project-aggregation 工作台 modules/crossex/tests/live-runtime.test.mjs（提交 7745181），改动：import 路径；账户写者（account-writer）用例跳过。
+// 复制自 project-aggregation 工作台 modules/crossex/tests/live-runtime.test.mjs（提交 7745181），改动：import 路径；账户写者（account-writer）用例跳过；文件末尾另加本仓库的排队上限、ownsLock 与成交索引用例。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import { createStore } from './workbench-store.mjs';
 import { createLiveRuntime } from '../../src/vendor/crossex/live-runtime.mjs';
+import { createLockWatch } from '../../src/service/crossex.ts';
 // The workbench account writer is not part of this repository (docs/crossex.md §2.3): tests that need it are skipped.
 const createAccountWriter = () => { throw new Error('account-writer is not part of this repository'); };
 const accountKey = () => '';
@@ -1557,4 +1558,85 @@ test('#8 stop() rejects new queued work/capacity reads immediately and awaits in
   await stopping;
   assert.equal(stopDone, true);
   assert.equal(f.store.prepare('SELECT count(*) n FROM live_owner').get().n, 0);
+});
+
+// Added in this repository (docs/crossex.md《排队上限、执行锁恢复与历史行清理》).
+test('previews and refreshes beyond their queue limit are refused at once; status lookups and confirms still queue', async t => {
+  const f = fixture(t, { queueLimits: { preview: 2, refresh: 1 }, requestTimeoutMs: 5000 }); await f.connect();
+  let release; const held = new Promise(resolve => { release = resolve; });
+  f.onAccountRead(() => held);
+  const first = f.runtime.refresh();
+  const tooMany = error => error.status === 429 && /请稍后重试/.test(error.message);
+  await assert.rejects(f.runtime.refresh(), tooMany);
+  const queued = [f.preview(), f.preview()];
+  await assert.rejects(f.preview(), tooMany);
+  // Neither kind's limit touches the other operations: this lookup waits behind the refresh and both previews.
+  const status = f.runtime.requestStatus('request-queue-0001');
+  const refusedConfirm = f.runtime.confirm({ previewId: 'no-such-preview', requestId: 'request-queue-0002' });
+  release();
+  await first;
+  const previews = await Promise.all(queued);
+  assert.deepEqual(previews.map(preview => preview.canConfirm), [true, true]);
+  assert.deepEqual(await status, { requestId: 'request-queue-0001', requestStatus: 'not_submitted' });
+  await assert.rejects(refusedConfirm, error => error.status !== 429 && error.requestStatus === 'not_submitted');
+  // A refused preview left nothing to confirm, and the counters were released.
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM live_previews').get().n, 2);
+  await f.runtime.refresh(); await f.preview();
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM live_previews').get().n, 3);
+  assert.deepEqual(f.calls.create, []);
+});
+
+test('ownsLock follows the lease and stays false once it was lost; live_trades has its time index', async t => {
+  const f = fixture(t); await f.connect();
+  assert.equal(f.runtime.ownsLock(), true);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name='live_trades_created'").get().n, 1);
+  f.advance(60001);
+  assert.equal(f.runtime.ownsLock(), false);
+  f.advance(-60001);
+  assert.equal(f.runtime.ownsLock(), false);
+});
+
+test('lock watch: a confirm waiting on the exchange is never replaced under; the rebuilt runtime sends nothing again and answers the same request', async t => {
+  const f = fixture(t, { requestTimeoutMs: 5000 }); await f.connect();
+  const preview = await f.preview();
+  let release, entered; const held = new Promise(resolve => { release = resolve; }), reached = new Promise(resolve => { entered = resolve; });
+  const send = f.client.createOrder; let sends = 0;
+  f.client.createOrder = async payload => { sends++; entered(); await held; return send(payload); };
+  const confirming = f.confirm(preview, 'request-lock-0001').then(value => ({ value }), error => ({ error }));
+  await reached;
+  // The lease runs out while the first leg's request is at the exchange.
+  f.advance(60001);
+  const old = f.runtime, sent = [], keys = new Set(); let rebuilt = null;
+  const live = { live: old, store: f.store, createLive: () => rebuilt = createLiveRuntime(f.store, f.runtimeOptions) };
+  const watch = createLockWatch(live, { notifyOnce: key => { if (!keys.has(key)) { keys.add(key); sent.push(key.split(':')[1]); } }, log() {}, now: () => f.now, leaseNow: () => f.now, elapsed: () => f.now, stopWaitMs: 20 });
+  try {
+    await watch();
+    assert.equal(live.live, old, 'still draining: not replaced');
+    assert.equal(rebuilt, null);
+    assert.deepEqual(sent, ['lock-lost']);
+    // Still not stopped five minutes on: one more message, and still nothing replaced.
+    f.advance(5 * 60000);
+    await watch();
+    assert.equal(live.live, old);
+    assert.deepEqual(sent, ['lock-lost', 'lock-stuck']);
+    release();
+    const outcome = await confirming;
+    // The lost runtime cannot record the answer: the execution is left to be reconciled, not reported as done.
+    assert.equal(outcome.value?.state, 'reconciling');
+    assert.deepEqual(outcome.value.legs.map(leg => leg.status), ['SENDING', 'PREPARED']);
+    await watch();
+    assert.equal(live.live, rebuilt);
+    assert.equal(rebuilt.ownsLock(), true);
+    assert.deepEqual(sent, ['lock-lost', 'lock-stuck', 'lock-recovered']);
+    // As after a restart: the leg that was at the exchange is unknown, the one never sent is marked so.
+    assert.deepEqual(f.store.db.prepare('SELECT state FROM live_orders ORDER BY rowid').all().map(row => row.state), ['UNKNOWN', 'UNSENT']);
+    assert.equal(sends, 1);
+    // The same request id finds its execution instead of confirming again; reconciling reads, never sends.
+    const again = await rebuilt.confirm({ previewId: preview.id, requestId: 'request-lock-0001' });
+    assert.equal(again.id, f.store.db.prepare('SELECT id FROM live_executions').get().id);
+    await rebuilt.refresh();
+    assert.equal(sends, 1);
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM live_executions').get().n, 1);
+    assert.equal(f.store.db.prepare("SELECT state FROM live_orders ORDER BY rowid LIMIT 1").get().state, 'FILLED', 'found by its order text');
+  } finally { release(); await rebuilt?.stop(); }
 });

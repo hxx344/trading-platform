@@ -11,8 +11,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer, type ServiceViews } from '../src/http.ts';
 import { KEY_MARKER, SECRET_MARKER, openCrossexStore } from '../src/crossex/store.ts';
+import { CANDLE_KEEP, pruneCrossexHistory } from '../src/crossex/retention.ts';
 import { crossexSummary, limitProblem, parseCrossexConfig, parseCrossexSecrets } from '../src/service/crossex-config.ts';
-import { START_REASONS, closeCrossex, createCrossexSupervisor, createReadFailureWatch, crossexFailure, crossexLoops, crossexSummaryLine, crossexViews, executionAlerts, preflightCrossex, prepareCrossex, type CrossexOptions, type CrossexRuntime, type CrossexStartError } from '../src/service/crossex.ts';
+import { LOCK_REBUILD_SPACING_MS, START_REASONS, closeCrossex, createCrossexSupervisor, createLockWatch, createReadFailureWatch, crossexFailure, crossexLoops, crossexSummaryLine, crossexViews, executionAlerts, preflightCrossex, prepareCrossex, type CrossexOptions, type CrossexRuntime, type CrossexStartError } from '../src/service/crossex.ts';
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 import { LEASE_WARNING, planCrossex, readWorkbenchCrossex, writeCrossexSettingsAsService } from '../src/service/import-crossex.ts';
 import { fileText, planImport } from '../src/service/import-workbench.ts';
@@ -322,6 +323,147 @@ test('启动：上一个进程留下的未过期 live_owner 租约被删掉，�
       assert.match(crossexSummaryLine(runtime), /CrossEx：持仓 0 组（0 腿），名义合计 0\.00 USDT（标记价按汇率折算），未完成订单 0 笔$/);
     } finally { await closeCrossex(runtime); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('执行锁失效：立即提醒；旧运行时停完后在进程内重建并取得执行锁，路由用上新的运行时；10 分钟内不重复重建', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-lock-')), uid = nextUid();
+  const runtime = await started(uid, dir);
+  try {
+    // As the service's notifyOnce: one message per key.
+    const sent: string[] = [], keys = new Set<string>();
+    let at = 1_800_000_000_000;
+    const watch = createLockWatch(runtime, { notifyOnce: key => { if (!keys.has(key)) { keys.add(key); sent.push(key.split(':').slice(0, 2).join(':')); } }, log() {}, now: () => at, elapsed: () => at });
+    const views = crossexViews(runtime), first = runtime.live;
+    await watch();
+    assert.deepEqual(sent, []);
+    assert.equal(runtime.live, first, 'a held lease changes nothing');
+    // As after a stalled event loop or a clock jump: the runtime's own lease ran out before it was renewed.
+    const lose = () => { runtime.store.prepare('UPDATE live_owner SET expires_at=?').run(Date.now() - 1); };
+    lose();
+    assert.equal(first.ownsLock(), false);
+    assert.equal((views.state(false, false, false) as { live: { tradingAllowed: boolean } }).live.tradingAllowed, false);
+    await watch();
+    assert.notEqual(runtime.live, first);
+    assert.equal(runtime.live.ownsLock(), true);
+    assert.deepEqual(sent, ['crossex:lock-lost', 'crossex:lock-recovered']);
+    await assert.rejects(first.refresh({ includeView: false }), /正在停止/);
+    // The views made before the rebuild reach the new runtime.
+    await views.refresh();
+    assert.equal((views.state(false, false, false) as { live: { tradingAllowed: boolean } }).live.tradingAllowed, true);
+    assert.deepEqual(await views.request('request-never-sent-0002'), { requestId: 'request-never-sent-0002', requestStatus: 'not_submitted' });
+    // Lost again a minute later: reported, not rebuilt until the spacing has passed.
+    const second = runtime.live;
+    lose(); at += 60_000;
+    await watch();
+    assert.equal(runtime.live, second);
+    assert.deepEqual(sent.slice(2), ['crossex:lock-lost', 'crossex:lock-again']);
+    at += LOCK_REBUILD_SPACING_MS;
+    await watch();
+    assert.notEqual(runtime.live, second);
+    assert.equal(runtime.live.ownsLock(), true);
+    assert.equal(sent.at(-1), 'crossex:lock-recovered');
+    // Wired into the account round ahead of the refresh: one round of the loops rebuilds and then reads the account.
+    const third = runtime.live, lines: string[] = [], loopKeys: string[] = [];
+    lose();
+    // The loops stop only after the account round has rebuilt (a stopping service rebuilds nothing): the first pause,
+    // the housekeeping loop's, waits for the message.
+    let stop = false, recovered!: () => void;
+    const rebuilt = new Promise<void>(resolve => { recovered = resolve; });
+    await Promise.all(crossexLoops(runtime, { stopped: () => stop, pause: async () => { await rebuilt; stop = true; } },
+      { notifyOnce: key => { loopKeys.push(key.split(':').slice(0, 2).join(':')); if (key.startsWith('crossex:lock-recovered')) recovered(); }, log: line => { lines.push(line); } }));
+    assert.notEqual(runtime.live, third);
+    assert.deepEqual(loopKeys.filter(key => key.startsWith('crossex:lock')), ['crossex:lock-lost', 'crossex:lock-recovered']);
+    assert.equal((views.state(false, false, false) as { live: { tradingAllowed: boolean } }).live.tradingAllowed, true);
+    assert.ok(!lines.some(line => /清理失败|读取未完成/.test(line)), lines.join('\n'));
+    // A lease someone else still holds is never taken over, and the runtime is left as it is (read-only).
+    const fourth = runtime.live;
+    runtime.store.prepare("UPDATE live_owner SET owner='another-instance', expires_at=?").run(Date.now() + 60_000);
+    at += 3 * LOCK_REBUILD_SPACING_MS;
+    const before = sent.length;
+    await watch();
+    assert.equal(sent.length, before, 'one round may be this runtime\'s own lease after a clock correction: not said yet');
+    await watch();
+    assert.equal(runtime.live, fourth);
+    assert.equal(sent.at(-1), 'crossex:lock-foreign');
+    assert.deepEqual(runtime.store.prepare('SELECT owner FROM live_owner WHERE singleton=1').get(), { owner: 'another-instance' });
+    (views.state(false, false, false) as { live: { reasons: string[] } }).live.reasons.includes('本实例未持有执行锁') || assert.fail('the lost runtime still answers reads');
+    runtime.store.prepare('DELETE FROM live_owner').run();
+  } finally { await closeCrossex(runtime); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('执行锁失效：不能在进程内重建的运行时只提醒重启；重建抛错时保持停止并提醒', async () => {
+  const sent: string[] = [], keys = new Set<string>(), notifyOnce = (key: string, text: string) => { if (!keys.has(key)) { keys.add(key); sent.push(`${key.split(':')[1]} ${text}`); } };
+  let stops = 0;
+  const lost = { ownsLock: () => false, stop: async () => { stops++; } } as unknown as CrossexRuntime['live'];
+  const noLease = { prepare: () => ({ run() {}, get: () => undefined }) };
+  const fixed = { live: lost, store: noLease } as unknown as CrossexRuntime;
+  await createLockWatch(fixed, { notifyOnce, log() {} })();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /^lock-lost .*请重启服务$/);
+  assert.equal(stops, 0);
+  assert.equal(fixed.live, lost);
+  sent.length = 0; keys.clear();
+  const broken = { live: lost, store: noLease, createLive: () => { throw new Error('database is closed'); } } as unknown as CrossexRuntime;
+  const watch = createLockWatch(broken, { notifyOnce, log() {} });
+  await watch(); await watch();
+  assert.equal(stops, 1, 'the old runtime is stopped before anything replaces it, once');
+  assert.deepEqual(sent.map(line => line.split(' ')[0]), ['lock-lost', 'lock-failed']);
+  assert.equal(broken.live, lost);
+  // The old runtime's stop failing: its queue is not known to be empty, so nothing replaces it.
+  sent.length = 0; keys.clear();
+  let created = 0;
+  const failing = { ownsLock: () => false, stop: async () => { throw new Error('disk I/O error'); } } as unknown as CrossexRuntime['live'];
+  const stuck = { live: failing, store: noLease, createLive: () => { created++; return lost; } } as unknown as CrossexRuntime;
+  await createLockWatch(stuck, { notifyOnce, log() {} })();
+  assert.equal(created, 0);
+  assert.equal(stuck.live, failing);
+  assert.deepEqual(sent.map(line => line.split(' ')[0]), ['lock-lost', 'lock-failed']);
+  // A service that is stopping rebuilds nothing.
+  sent.length = 0; keys.clear();
+  const idle = { live: lost, store: noLease, createLive: () => { created++; return lost; } } as unknown as CrossexRuntime;
+  await createLockWatch(idle, { notifyOnce, log() {}, stopped: () => true })();
+  assert.deepEqual([created, sent.length], [0, 0]);
+});
+
+test('历史行清理：只删读不到的行（过期未确认的预览、90 天前且不在当前版本最近 200 条内的成交与流水、每个合约周期 480 根以外的 K 线），分批进行', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-prune-'));
+  const store = openCrossexStore(dir, { secret: { apiKey: KEY, apiSecret: SECRET }, limits: LIMITS });
+  try {
+    const now = 2_000_000_000_000, day = 86_400_000;
+    assert.deepEqual(pruneCrossexHistory(store, now), { deleted: {}, more: false }, 'a database without the tables');
+    // The runtime's and the terminal's own table definitions (live-runtime.mjs, terminal-history.mjs).
+    store.db.exec(`CREATE TABLE live_connection (singleton INTEGER PRIMARY KEY CHECK(singleton=1), json TEXT NOT NULL);
+      CREATE TABLE live_previews (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL);
+      CREATE TABLE live_trades (version INTEGER NOT NULL, transaction_id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY(version,transaction_id));
+      CREATE TABLE live_account_book (version INTEGER NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY(version,id));
+      CREATE TABLE terminal_candles (identity TEXT NOT NULL, interval TEXT NOT NULL, opened_at INTEGER NOT NULL, observed_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (identity, interval, opened_at)) WITHOUT ROWID;
+      INSERT INTO live_connection VALUES (1, '{"version":2}')`);
+    const preview = store.db.prepare('INSERT INTO live_previews VALUES (?,?,?,?)');
+    preview.run('expired-unconfirmed', now - 2 * day, 0, '{}'); preview.run('recent-unconfirmed', now - 3_600_000, 0, '{}'); preview.run('confirmed', now - 30 * day, 1, '{}');
+    const trade = store.db.prepare('INSERT INTO live_trades VALUES (?,?,?,?)'), entry = store.db.prepare('INSERT INTO live_account_book VALUES (?,?,?,?)');
+    // 205 old trades of the current version: its newest 200 stay whatever their age.
+    for (let i = 0; i < 205; i++) trade.run(2, `t${i}`, now - 100 * day - i, '{}');
+    trade.run(1, 'old-version-old', now - 100 * day, '{}'); trade.run(1, 'old-version-recent', now - 10 * day, '{}');
+    for (let i = 0; i < 3; i++) entry.run(2, `b${i}`, now - 200 * day - i, '{}');
+    entry.run(1, 'old-version-old', now - 91 * day, '{}');
+    const candle = store.db.prepare('INSERT INTO terminal_candles VALUES (?,?,?,?,?)');
+    for (let i = 0; i < CANDLE_KEEP + 3; i++) candle.run('gate:BTC', '1m', (i + 1) * 60_000, now, '{}');
+    for (let i = 0; i < 5; i++) candle.run('gate:BTC', '1h', (i + 1) * 3_600_000, now, '{}');
+    const count = (table: string) => (store.db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const first = pruneCrossexHistory(store, now, 2);
+    assert.equal(first.more, true);
+    assert.deepEqual(first.deleted, { live_previews: 1, live_trades: 2, live_account_book: 1, terminal_candles: 2 });
+    assert.equal((store.db.prepare("SELECT min(opened_at) AS at FROM terminal_candles WHERE interval='1m'").get() as { at: number }).at, 3 * 60_000, 'the oldest go first');
+    let rounds = 0;
+    while (pruneCrossexHistory(store, now, 2).more) assert.ok(++rounds < 10);
+    assert.deepEqual((store.db.prepare('SELECT id FROM live_previews ORDER BY id').all() as { id: string }[]).map(row => row.id), ['confirmed', 'recent-unconfirmed']);
+    assert.equal(count('live_trades'), 201);
+    assert.deepEqual((store.db.prepare("SELECT transaction_id AS id FROM live_trades WHERE version=1 OR transaction_id IN ('t199','t200')").all() as { id: string }[]).map(row => row.id).sort(), ['old-version-recent', 't199']);
+    assert.equal(count('live_account_book'), 3);
+    assert.equal((store.db.prepare("SELECT min(opened_at) AS at, count(*) AS n FROM terminal_candles WHERE interval='1m'").get() as { at: number; n: number }).at, 4 * 60_000);
+    assert.equal(count('terminal_candles'), CANDLE_KEEP + 5);
+    assert.deepEqual(pruneCrossexHistory(store, now), { deleted: { live_previews: 0, live_trades: 0, live_account_book: 0, terminal_candles: 0 }, more: false });
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('未启动时：/api/crossex 读 503 带原因，写请求无标记 403、有标记 503；摘要行说明未启动', async () => {

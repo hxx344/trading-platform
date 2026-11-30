@@ -1,4 +1,4 @@
-// 复制自 project-aggregation 工作台 modules/crossex/server/live-runtime.mjs（提交 7745181），改动：把 import 路径 ../../../server/asset-identity.mjs 改为同目录 ./asset-identity.mjs；view() 接受 includeHistory: false，此时不读也不返回 recentTrades 与 accountBook（各 200 行，只有持仓页的两个页签用），其余字段不变。
+// 复制自 project-aggregation 工作台 modules/crossex/server/live-runtime.mjs（提交 7745181），改动：把 import 路径 ../../../server/asset-identity.mjs 改为同目录 ./asset-identity.mjs；view() 接受 includeHistory: false，此时不读也不返回 recentTrades 与 accountBook（各 200 行，只有持仓页的两个页签用），其余字段不变；exclusive() 给预览与刷新设排队上限（queueLimits，超出即 429，不入队），确认、撤单、请求状态查询不设上限；导出只读的 ownsLock()；live_trades 加 (version, created_at DESC) 索引；historyRows 在时间相同时按 rowid 排序（与 src/crossex/retention.ts 的保留范围一致）。
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './model.mjs';
 import { D } from './money.mjs';
@@ -35,7 +35,8 @@ const credentialError = () => new AppError('账户验证未完成，请核对 AP
 /** Private reads are automatic. Every exchange write requires a fresh manual API action. */
 export function createLiveRuntime(store, { market, clientFactory = createGateClient, clock = Date.now,
   freshnessMs = 15000, requestTimeoutMs = 12000, ownerLeaseMs = 60000, confirmationPollMs = 15000, pollIntervalMs = 250,
-  confirmationWaitMs = 20000, postConfirmRefreshMs = 2000, capacityTimeoutMs = 4000, capacityRiskTtlMs = 5000, accountWriter } = {}) {
+  confirmationWaitMs = 20000, postConfirmRefreshMs = 2000, capacityTimeoutMs = 4000, capacityRiskTtlMs = 5000, accountWriter, queueLimits: queueLimitOptions } = {}) {
+  const queueLimits = { preview: queueLimitOptions?.preview ?? 4, refresh: queueLimitOptions?.refresh ?? 3 };
   if (!market) throw new Error('Live runtime requires a market reader');
   const db = store.db, owner = id();
   db.exec(`CREATE TABLE IF NOT EXISTS live_connection (singleton INTEGER PRIMARY KEY CHECK(singleton=1), json TEXT NOT NULL);
@@ -53,13 +54,14 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     CREATE TABLE IF NOT EXISTS live_supplemental (version INTEGER PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS live_trades (version INTEGER NOT NULL, transaction_id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY(version,transaction_id));
     CREATE TABLE IF NOT EXISTS live_account_book (version INTEGER NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY(version,id));
-    CREATE INDEX IF NOT EXISTS live_account_book_created ON live_account_book(version,created_at DESC);`);
+    CREATE INDEX IF NOT EXISTS live_account_book_created ON live_account_book(version,created_at DESC);
+    CREATE INDEX IF NOT EXISTS live_trades_created ON live_trades(version,created_at DESC);`);
   const readSingleton = table => { const row = store.prepare(`SELECT json FROM ${table} WHERE singleton=1`).get(); return row ? JSON.parse(row.json) : null; };
   const putSingleton = (table, value) => store.prepare(`INSERT INTO ${table} VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET json=excluded.json`).run(JSON.stringify(value));
   const connectionRecord = () => readSingleton('live_connection');
   const cacheRecord = () => readSingleton('live_cache') || { account: null, positions: [], openOrders: [], asOf: null, error: null };
   const supplementalRecord = version => { const row = store.prepare('SELECT json FROM live_supplemental WHERE version=?').get(version || 0); return row ? JSON.parse(row.json) : {}; };
-  const historyRows = (table, version) => store.prepare(`SELECT json FROM ${table} WHERE version=? ORDER BY created_at DESC LIMIT 200`).all(version || 0).map(r => JSON.parse(r.json));
+  const historyRows = (table, version) => store.prepare(`SELECT json FROM ${table} WHERE version=? ORDER BY created_at DESC, rowid LIMIT 200`).all(version || 0).map(r => JSON.parse(r.json));
   // writeOrder is the only writer and keeps the state column equal to the JSON
   // status, so unfinished orders are selected in SQL and never capped. Equal
   // timestamps keep insertion order.
@@ -248,10 +250,17 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
   }
   const newClient = credentials => clientFactory({ ...credentials, clock, beforeSubmit });
   const capacityReads = new Map(), capacityFlights = new Set();
-  function exclusive(fn) {
+  // Previews and refreshes are reads anyone signed in can repeat: beyond its limit (running one included) a kind is
+  // refused at once instead of queueing ahead of a later confirm or cancel. Writes and status lookups are never refused.
+  const queuedByKind = { preview: 0, refresh: 0 };
+  function exclusive(fn, kind) {
     if (stopping || stopped) return Promise.resolve().then(() => fail('实盘服务正在停止', 503));
+    if (kind) {
+      if (queuedByKind[kind] >= queueLimits[kind]) return Promise.resolve().then(() => fail('实盘请求较多，请稍后重试', 429));
+      queuedByKind[kind]++;
+    }
     queuedOperations++;
-    const result = queue.then(() => { if (stopping || stopped) fail('实盘服务正在停止', 503); return fn(); }).finally(() => { queuedOperations--; });
+    const result = queue.then(() => { if (stopping || stopped) fail('实盘服务正在停止', 503); return fn(); }).finally(() => { queuedOperations--; if (kind) queuedByKind[kind]--; });
     queue = result.catch(() => {}); return result;
   }
   function takeOwnership() {
@@ -1095,7 +1104,7 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     return { busy: false };
   }
   return { connection: input => exclusive(() => connectInternal(input)), disconnect: () => exclusive(disconnectInternal),
-    refresh: options => exclusive(() => refreshInternal(options)), preview: input => exclusive(() => previewInternal(input)), openCapacity, confirm: input => manualAction(input, confirmInternal),
-    cancel: input => manualAction(input, cancelInternal), requestStatus: requestId => exclusive(() => requestStatusInternal(requestId)), refreshDetails: () => refreshSupplemental(true), view, connectionView, summary, updateStatus,
+    refresh: options => exclusive(() => refreshInternal(options), 'refresh'), preview: input => exclusive(() => previewInternal(input), 'preview'), openCapacity, confirm: input => manualAction(input, confirmInternal),
+    cancel: input => manualAction(input, cancelInternal), requestStatus: requestId => exclusive(() => requestStatusInternal(requestId)), refreshDetails: () => refreshSupplemental(true), view, connectionView, summary, updateStatus, ownsLock: () => owns(),
     async stop() { stopping = true; clearInterval(heartbeat); await queue; stopped = true; await supplementalFlight; await Promise.allSettled([...capacityFlights]); store.prepare('DELETE FROM live_owner WHERE singleton=1 AND owner=?').run(owner); } };
 }

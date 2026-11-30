@@ -138,6 +138,9 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     for (const { path } of READ_TOKEN_ROUTES) assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|balances|rewards|market|preview|rfq|bootstrap|instruments|session|read-token|check|apply/);
     // Gold-oil as hynix: its state (accounts, positions, jobs) is readable, its books are not.
     assert.equal(readTokenAllows(new URL('/api/goldoil/state', 'http://x')), true);
+    // history=0 only shortens the answer; funding would ask the exchange.
+    assert.equal(readTokenScope(new URL('/api/crossex/state?opportunities=0&history=0', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/crossex/state?history=0&funding=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/goldoil/market', 'http://x')), false);
     assert.equal((await s.read(token, '/api/goldoil/market')).status, 403);
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);

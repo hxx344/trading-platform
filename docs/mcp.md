@@ -80,7 +80,7 @@
 | `/api/oil/state`、`/api/hynix/state`、`/api/goldoil/state`、`/api/oil/pnl`、`/api/oil/rules` | 原油、海力士与金油的任务，原油的盈亏与自动规则 |
 | `/api/monitor/state`、`/api/monitor/<oil\|goldoil\|hynix>/alerts` | 行情监控状态与告警记录 |
 | `/api/options/state`、`/api/options/performance` | 期权状态与收益 |
-| `/api/crossex/state`、`/api/ondo/state` | CrossEx、Ondo 状态（CrossEx 只放行 `opportunities` 参数；`funding` 会请求交易所，不放行） |
+| `/api/crossex/state`、`/api/ondo/state` | CrossEx、Ondo 状态（CrossEx 只放行 `opportunities` 与 `history` 参数，`history=0` 时应答不带成交与流水；`funding` 会请求交易所，不放行） |
 | `/api/update` | 在线更新状态（只读，不含 `check`、`apply`） |
 
 v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控报价与 EQN 快讯，见第 8.3 节。

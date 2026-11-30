@@ -611,7 +611,7 @@ DEX 这一步在 `activate` 里的位置是：**执行面健康之后、控制�
 - RH 账户接口的 `collateral` 是否就是 USDG 余额；Lighter 对已平仓市场返回的空仓条目长什么样（解析已先跳过数量为零的条目）。
 - 三个账户接口在服务器出口上的限流余量（每分钟各一次，远低于 12.2 的限额）。
 
-**验证**：`test/dex-keys.test.ts`（编码与严格解析、取走环境变量、文件核对、录入助手与命令行、账户应答解析与身份核对、请求地址、准备页端到端）；`deploy/test-install.sh` 第 1 部分（参数校验、不回显、权限、只动 DEX 指纹、保留与移除）；`deploy/test-platform-systemd.sh` 迁移组（真实 systemd 下文件权限、服务账户读不到、环境变量送达、只重启 DEX、移除后不再送达）。审查记录在 [reviews/2026-11-27-dexspread-live-step1.md](reviews/2026-11-27-dexspread-live-step1.md)。
+**验证**：`test/dex-keys.test.ts`（编码与严格解析、取走环境变量、文件核对、录入助手与命令行、账户应答解析与身份核对、请求地址、准备页端到端）；`deploy/test-install.sh` 第 4 部分（参数校验、不回显、权限、只动 DEX 指纹、保留与移除）；`deploy/test-platform-systemd.sh` 迁移组（真实 systemd 下文件权限、服务账户读不到、环境变量送达、只重启 DEX、移除后不再送达）。审查记录在 [reviews/2026-11-27-dexspread-live-step1.md](reviews/2026-11-27-dexspread-live-step1.md)。
 
 ## 13 实盘：页面录入凭据，一步上线（R3，v0.102.0，回滚版本 v0.101.0）
 

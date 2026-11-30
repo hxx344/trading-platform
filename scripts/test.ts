@@ -66,7 +66,7 @@ if (import.meta.main) {
     if (shard) {
       const match = /^(\d+)\/(\d+)$/.exec(shard);
       const index = Number(match?.[1]), total = Number(match?.[2]);
-      if (!match || index < 1 || index > total) { process.stderr.write(`TEST_SHARD 须形如 1/6，收到 ${shard}\n`); process.exit(2); }
+      if (!match || index < 1 || index > total) { process.stderr.write(`TEST_SHARD 须形如 1/8，收到 ${shard}\n`); process.exit(2); }
       selected = shardFiles(files, readDurations(), index, total);
       process.stderr.write(`分片 ${shard}：${selected.length} / ${files.length} 个文件\n`);
       // node --test with no files would fall back to its own default patterns.

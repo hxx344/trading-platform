@@ -130,7 +130,7 @@ sudo bash install.sh --import-workbench --monitor --asset [--asset-owner <用户
 - 计划：`config.json` 写 `ondo: { initial }`（工作台设置通过校验时带上，模式一律改为观察）或 `ondo: {}`；有 Key 且工作台没有 `session.json` 时 `secrets.json` 写 `ondo: { keyId, secret }`。已有 `ondo` 时保留设置，只补缺少的 Key；`secrets.json` 已有 `ondo` 时不覆盖。
 - 页面请求：`POST /api/import` 新增 `ondo`，只能是 `true`，可单独使用，预览不能带。结果新增 `ondo`（`{ keyId, status, detail, warning? }`，`keyId` 为末四位 `***xxxx`）与 `ondoError`；预览消息加“；Ondo 挂单奖励可以启用 / 不导入”。
 - 命令行：`sudo bash install.sh --import-workbench --ondo`（可与其他模块同用）；导入器参数 `--ondo`，不需要 `--data-dir`。旧版本包不支持时报“版本 … 不支持 --ondo”。
-- 测试：`test/ondo-service.test.ts`（解密、会话记录、符号链接与密钥长度、计划各分支、页面请求）；`deploy/test-install.sh` 第 2 部分（会话记录在时不导入 Key、移走后补入 Key、重复导入不改动）。
+- 测试：`test/ondo-service.test.ts`（解密、会话记录、符号链接与密钥长度、计划各分支、页面请求）；`deploy/test-install.sh` 第 7 部分（会话记录在时不导入 Key、移走后补入 Key、重复导入不改动）。
 
 
 ## 合约价差规则与筛选

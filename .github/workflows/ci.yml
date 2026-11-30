@@ -45,14 +45,14 @@ jobs:
       - run: shellcheck deploy/*.sh
       - run: python3 -I -B deploy/main-watch/test_main_watch.py
 
-  # deploy/test-install.sh in its three independent parts; each starts from its own first install.
+  # deploy/test-install.sh in its seven independent parts; each starts from its own first install.
   install:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.install_full && '["all"]' || '[1,2,3]') }}
+        part: ${{ fromJSON(inputs.install_full && '["all"]' || '[1,2,3,4,5,6,7]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -78,10 +78,16 @@ jobs:
         id: affected
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INSTALL_FULL: ${{ inputs.install_full }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
+          # A manual run on a branch is compared with the commit where the branch left main; one with install_full, on
+          # main or on a tag gets no commit and so runs every scenario.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then BASE=$(node scripts/ci-systemd.mjs --base) || BASE=; fi
           if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git fetch --no-tags --depth=1 origin "$BASE" &&
               git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/test-platform-systemd.sh scripts/build-lighter-signer.sh src/varlighter/signer \
-                src/control src/market src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
+                src/control src/market src/dex src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
                 'src/vendor/crossex/*-reader.mjs' src/vendor/crossex/terminal-feed.mjs src/vendor/crossex/funding-client.mjs \
                 'src/http*.ts' src/runtime.ts src/component-build.ts src/web-assets.ts src/data-dir.ts src/login-password.ts src/live/setup.ts \
                 src/service/main.ts 'src/service/*config*.ts' 'src/service/update*.ts' src/service/handoff-file.ts src/service/take-handoff.ts 'src/service/import-*.ts' src/service/workbench-source.ts; then
@@ -129,7 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -137,7 +143,7 @@ jobs:
       - run: npm run build:web
       - run: npm test
         env:
-          TEST_SHARD: ${{ matrix.shard }}/6
+          TEST_SHARD: ${{ matrix.shard }}/8
 
   # The second server's watchdog (docs/watch.md) installed on a real systemd: units, sandbox, alert round, upgrade, uninstall.
   watch:

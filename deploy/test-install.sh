@@ -3,12 +3,14 @@
 # Runs install.sh as an ordinary user in test mode (temporary directories, no system account, no systemctl):
 # first install without config, unchanged rerun, permission repair, a config the new program rejects, an upgrade,
 # the watchdog heartbeat's switches, and a deterministic package. The systemd start, health check and rollback run separately in test-platform-systemd.sh.
-# An optional part (1, 2 or 3) runs only that group after the shared setup and first install, so CI can run the three
-# groups in parallel: 1 install, upgrade, password and listen address; 2 importing from the workbench; 3 the watchdog
-# heartbeat. With no argument all of them run in file order.
+# An optional part (1 to 7) runs only that group after the shared setup and first install, so CI can run the groups in
+# parallel: 1 packaging and arming the page helpers; 2 importing pairs and accounts from the workbench and its failure
+# paths; 3 the watchdog heartbeat and MEV; 4 directories, environment projection and DEX venue accounts; 5 upgrade and
+# key file takeover; 6 repair, DEX account rollback, login password and listen address; 7 importing the monitor, the
+# asset ledger and Ondo. With no argument all of them run in file order.
 set -euo pipefail
 part=${1:-all}
-[[ $part =~ ^(all|1|2|3)$ ]] || { printf '用法：%s [1|2|3]\n' "$0" >&2; exit 2; }
+[[ $part =~ ^(all|[1-7])$ ]] || { printf '用法：%s [1-7]\n' "$0" >&2; exit 2; }
 part_is() { [[ $part == all || $part == "$1" ]]; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
@@ -21,6 +23,9 @@ install_sh="$root/deploy/install.sh"
 failures=0
 check() { if eval "$2"; then printf 'ok   %s\n' "$1"; else printf 'FAIL %s\n' "$1"; if [[ -f "$tmp/out" ]]; then tail -n 8 "$tmp/out"; fi; failures=$((failures + 1)); fi; }
 run() { bash "$install_sh" "$@" >"$tmp/out" 2>&1; }
+# The packages built from modified copies are fixtures and their compression level is not under test: gzip -9 spends
+# over two seconds on each, mostly on the Lighter signer. The first package keeps the production packager as it is.
+fast_gzip() { [[ $(grep -c 'gzip -n -9' "$1/deploy/package.sh") == 1 ]] && sed -i 's/gzip -n -9/gzip -n -1/' "$1/deploy/package.sh"; }
 
 bash "$root/deploy/package.sh" "$tmp/a" >/dev/null
 if part_is 1; then
@@ -44,8 +49,8 @@ check '发布包含原表转换脚本（资产 A-6）' 'grep -q "/scripts/import
 check '发布文件含副服务器巡检的安装脚本与程序，且与源码、校验清单一致' 'cmp -s "$root/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 4 ]]'
 fi
 
-if part_is 1; then
-# A second package with different contents, for the upgrade.
+if part_is 1 || part_is 5 || part_is 6; then
+# A second package with different contents, for the upgrade; part 1 derives the release without the update helper from it.
 mkdir -p "$tmp/src-b/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-b/deploy/main-watch/"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-b/"
 mkdir -p "$tmp/src-b/web" && cp -R "$root/web/dist" "$tmp/src-b/web/"
@@ -53,6 +58,7 @@ mkdir -p "$tmp/src-b/scripts" && cp "$root/scripts/variational-balance.py" "$roo
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-b/deploy/"
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
 node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version="9999.0.2"; fs.writeFileSync(file,JSON.stringify(pkg));' "$tmp/src-b/package.json"
+fast_gzip "$tmp/src-b"
 bash "$tmp/src-b/deploy/package.sh" "$tmp/b" >/dev/null
 fi
 # A program whose config check always fails, used by every part: the files a run changes are put back, the old release stays current.
@@ -62,6 +68,7 @@ mkdir -p "$tmp/src-c/web" && cp -R "$root/web/dist" "$tmp/src-c/web/"
 mkdir -p "$tmp/src-c/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$tmp/src-c/scripts/"
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-c/deploy/"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { throw new Error('测试：配置检查失败');|" "$tmp/src-c/src/service/main.ts"
+fast_gzip "$tmp/src-c"
 bash "$tmp/src-c/deploy/package.sh" "$tmp/c" >/dev/null
 
 run --package "$tmp/a" && status=0 || status=$?
@@ -80,7 +87,7 @@ check '行情单元只接收专用环境，通过独立通信组向执行账户�
 check 'DEX 价差单元以专用账户运行、状态目录 700，执行单元加入其通信组并带套接字参数' '! grep -q "@" "$tmp/trading-platform-dex.service" && grep -Fqx "User=trading-platform-dex" "$tmp/trading-platform-dex.service" && grep -Fqx "Group=trading-platform-dex-ipc" "$tmp/trading-platform-dex.service" && grep -Fqx "StateDirectoryMode=0700" "$tmp/trading-platform-dex.service" && grep -Fqx "ExecStart=$TP_NODE_BIN $TP_APP_DIR/dex/src/dex/main.ts --socket /run/trading-platform-dex/dex.sock --state-dir /var/lib/trading-platform-dex --keys-file $TP_DEX_CONF_DIR/keys.env" "$tmp/trading-platform-dex.service" && grep -Fqx "EnvironmentFile=-$TP_DEX_CONF_DIR/keys.env" "$tmp/trading-platform-dex.service" && grep -Fq "InaccessiblePaths=$TP_CONF_DIR $TP_DATA_DIR" "$tmp/trading-platform-dex.service" && grep -Fq -- "--dex-socket /run/trading-platform-dex/dex.sock" "$TP_UNIT_FILE" && grep -q "^SupplementaryGroups=.*trading-platform-dex-ipc" "$TP_UNIT_FILE" && [[ $(stat -c %a "$TP_APP_DIR/dex.env") == 600 && -n "$(cat "$TP_APP_DIR/.deployment/dex")" ]]'
 first=$(readlink -f "$TP_APP_DIR/current")
 
-if part_is 1; then
+if part_is 4; then
 for unsafe_queue in "$TP_APP_DIR/releases" "$TP_APP_DIR/runtime/updates" "$TP_CONF_DIR/queue" "$TP_DATA_DIR/queue" "$TP_IMPORT_DIR/queue" "/run/trading-platform-market/update" "$tmp"; do
   before_mode=$(stat -c '%u:%g %a' "$unsafe_queue" 2>/dev/null || echo absent)
   TP_UPDATE_DIR="$unsafe_queue" run --package "$tmp/a" && status=0 || status=$?
@@ -224,7 +231,7 @@ check '配置检查同时载入页面' 'grep -Eq "页面 [1-9][0-9]* 个文件" 
 check '配置与密钥改为 600' '[[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '输出 SSH 隧道说明' 'grep -q "ssh -N -L 4720:127.0.0.1:4720" "$tmp/out"'
 
-if part_is 1; then
+if part_is 5; then
 sed -i 's/"short": "short-1"/"short": "long-1"/' "$TP_CONF_DIR/config.json"
 run --package "$tmp/b" && status=0 || status=$?
 check '配置无效时安装失败' '[[ $status -ne 0 ]] && grep -q "配置检查未通过，服务保持原版本" "$tmp/out"'
@@ -292,9 +299,8 @@ check '合法的同目录自定义密钥文件可正常使用' '[[ $status -eq 0
 cp -p "$tmp/original-config" "$TP_CONF_DIR/config.json"; rm "$TP_CONF_DIR/venue-keys.json"
 fi
 
-if part_is 2; then
-# Importing from a workbench on the same machine: its enabled pair is added beside pair-1, the main account is
-# matched to the existing entry by wallet, and the result passes the new program's config check.
+# Parts 2 and 7 import from the same workbench on this machine, so both build its files.
+if part_is 2 || part_is 7; then
 mkdir -p "$tmp/wb/data/modules/aster"
 (cd "$root" && node --input-type=module -e '
   const { DatabaseSync } = await import("node:sqlite");
@@ -310,6 +316,11 @@ mkdir -p "$tmp/wb/data/modules/aster"
   const line = (prefix, w) => `${prefix}_USER=${w.user}\n${prefix}_SIGNER=${w.signer}\n${prefix}_PRIVATE_KEY=${w.privateKey}\n`;
   process.stdout.write(`DATA_DIR=${dir}/data\n` + line("WB_MAIN", MAIN) + line("WB_L9", wallet("0x" + "4d".repeat(20), "24")) + line("WB_S9", wallet("0x" + "5e".repeat(20), "25")));
 ' "$tmp/wb") >"$tmp/wb/workbench.env"
+fi
+
+if part_is 2; then
+# Importing from the workbench: its enabled pair is added beside pair-1, the main account is matched to the existing
+# entry by wallet, and the result passes the new program's config check.
 cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 current_before=$(readlink -f "$TP_APP_DIR/current")
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench && status=0 || status=$?
@@ -368,6 +379,7 @@ mkdir -p "$tmp/src-d/web" && cp -R "$root/web/dist" "$tmp/src-d/web/"
 mkdir -p "$tmp/src-d/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$tmp/src-d/scripts/"
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-d/deploy/"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { (await import('node:fs')).writeFileSync(process.env.TP_TEST_MARK, ''); await new Promise(resolve => setTimeout(resolve, 1500));|" "$tmp/src-d/src/service/main.ts"
+fast_gzip "$tmp/src-d"
 bash "$tmp/src-d/deploy/package.sh" "$tmp/d" >/dev/null
 rm -f "$tmp/mark"
 TP_TEST_MARK="$tmp/mark" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" bash "$install_sh" --package "$tmp/d" --import-workbench >"$tmp/out" 2>&1 &
@@ -386,6 +398,9 @@ run --package "$tmp/a" --pairs wb-gold && status=0 || status=$?
 check '--pairs 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q "须和 --import-workbench 一起使用" "$tmp/out"'
 run --package "$tmp/a" --oil && status=0 || status=$?
 check '--oil 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q -- "--oil 须和 --import-workbench 一起使用" "$tmp/out"'
+fi
+
+if part_is 2 || part_is 7; then
 # The workbench's oil execution account (hub.sqlite, encrypted with credentials.key) comes over beside the pairs.
 (cd "$root" && node --input-type=module -e '
   const { DatabaseSync } = await import("node:sqlite");
@@ -401,6 +416,9 @@ check '--oil 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -
   db.prepare("INSERT INTO execution_accounts VALUES (?, ?, ?, ?, ?)").run("okx", 1, encrypt({ purpose: "execution", exchange: "okx", apiKey: "q".repeat(36), apiSecret: "w".repeat(32), passphrase: "Pp-" + "z".repeat(12) }), "cross", "5551234567");
   db.close();
 ' "$tmp/wb")
+fi
+
+if part_is 2; then
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil && status=0 || status=$?
 check '--oil 导入原油执行账户并通过配置检查' '[[ $status -eq 0 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "原油执行账户 Binance \*\*\*6789（standard，凭据版本 2）" "$tmp/out" && grep -q "不设名义金额上限" "$tmp/out" && ! grep -q "notionalLimits" "$TP_CONF_DIR/config.json"'
 check '--oil 一并导入 OKX 执行账户（带 Passphrase）' 'grep -q "导入原油执行账户 OKX cross 账户 \*\*\*4567，凭据版本 1" "$tmp/out" && grep -q "OKX \*\*\*4567（cross，凭据版本 1）" "$tmp/out" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"'
@@ -413,6 +431,14 @@ check '--options 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && gr
 cp "$TP_CONF_DIR/config.json" "$tmp/config.before"
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --options && status=0 || status=$?
 check '--options 在工作台没有期权密钥时跳过且不改配置' '[[ $status -eq 0 ]] && grep -q "跳过期权账户：工作台期权模块没有配置 Bybit 密钥" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json"'
+fi
+
+if part_is 7; then
+# Run alone, this part first reaches the configuration the pair and oil imports of part 2 leave behind.
+if [[ $part == 7 ]]; then
+  TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil
+  cp "$TP_CONF_DIR/config.json" "$tmp/config.before"
+fi
 run --package "$tmp/a" --monitor && status=0 || status=$?
 check '--monitor 须和 --import-workbench 一起用' '[[ $status -ne 0 ]] && grep -q -- "--monitor 须和 --import-workbench 一起使用" "$tmp/out"'
 run --package "$tmp/a" --monitor-alerts && status=0 || status=$?
@@ -586,7 +612,13 @@ run --package "$tmp/a" --unset-mev && status=0 || status=$?
 check '重复关闭 MEV 不改动配置' '[[ $status -eq 0 ]] && grep -q "MEV 套利本来就没有开启，配置未改动" "$tmp/out"'
 fi
 
-if part_is 1; then
+if part_is 6; then
+# Run alone, this part makes the venue account file that part 4 saves for the rollback faults below.
+if [[ ! -f "$tmp/keys.set" ]]; then
+  printf '7654321\n\n0x00000000000000000000000000000000000E0E0E\n' | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin
+  cp "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set"
+  run --package "$tmp/a" --unset-dex-keys </dev/null
+fi
 # No current link (data and config left from an earlier install): installs and points current at the release.
 rm "$TP_APP_DIR/current"
 run --package "$tmp/b" && status=0 || status=$?

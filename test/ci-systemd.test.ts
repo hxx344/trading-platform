@@ -19,6 +19,7 @@ test('main reuses successful real service steps only for the same repository, an
     status: 'completed', conclusion: 'success', labels: ['ubuntu-24.04'],
     steps: [{ name: `Verify real systemd (${runtime})`, status: 'completed', conclusion: 'success' }] });
   let runs: Record<string, object> = { [sha]: structuredClone(candidate) }, jobs = cases.map(name => job(name)), available = true, unreadable = '';
+  let fork: unknown = 'c'.repeat(40);
   const calls: string[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, 'http://localhost'); calls.push(url.pathname);
@@ -27,6 +28,7 @@ test('main reuses successful real service steps only for the same repository, an
     if (req.headers.authorization !== 'Bearer fixture-token') { res.writeHead(401).end(); return; }
     if (url.pathname === `/repos/${repo}/actions/workflows/ci.yml/runs`) res.end(JSON.stringify({ workflow_runs: runs[commit] ? [runs[commit]] : [] }));
     else if (url.pathname === `/repos/${repo}/actions/runs/97/attempts/2/jobs`) res.end(JSON.stringify({ jobs }));
+    else if (url.pathname === `/repos/${repo}/compare/main...${sha}`) res.end(JSON.stringify({ merge_base_commit: { sha: fork } }));
     else res.writeHead(404).end();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -71,10 +73,32 @@ test('main reuses successful real service steps only for the same repository, an
   runs = { [sha]: candidate }; available = false; assert.equal(await plan(), 'true');
   for (const event of ['workflow_dispatch', 'pull_request']) {
     assert.equal(await plan({ GITHUB_EVENT_NAME: event }), 'true'); assert.deepEqual(calls, []);
+    assert.equal(await plan({ GITHUB_EVENT_NAME: event, AFFECTED: 'false' }), 'false'); assert.deepEqual(calls, []);
   }
-  assert.equal(await plan({ GITHUB_EVENT_NAME: 'workflow_dispatch', AFFECTED: 'false' }), 'true'); assert.deepEqual(calls, []);
+  assert.match(readFileSync(summary, 'utf8'), /^本次差异未涉及部署及进程边界。$/m);
+  assert.equal(await plan({ GITHUB_EVENT_NAME: 'workflow_dispatch', AFFECTED: 'false' }), 'false');
+  assert.match(readFileSync(summary, 'utf8'), /跳过真实 systemd 验收；勾选 install_full 可强制执行/);
   assert.equal(await plan({ AFFECTED: 'false' }), 'false'); assert.deepEqual(calls, []);
   available = true;
+
+  // A manual run on a branch names the commit where the branch left main; without one the workflow runs everything.
+  async function forkPoint(env = {}) {
+    calls.length = 0;
+    const { stdout } = await promisify(execFile)(process.execPath, [fileURLToPath(new URL('../scripts/ci-systemd.mjs', import.meta.url)), '--base'], { env: {
+      ...outside, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_SHA: sha, GITHUB_TOKEN: 'fixture-token', GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_REF_TYPE: 'branch', GITHUB_REF_NAME: 'feature', DEFAULT_BRANCH: 'main', INSTALL_FULL: 'false', ...env,
+    } });
+    return stdout.trim();
+  }
+  assert.equal(await forkPoint(), 'c'.repeat(40)); assert.deepEqual(calls, [`/repos/${repo}/compare/main...${sha}`]);
+  for (const change of [{ INSTALL_FULL: 'true' }, { GITHUB_REF_TYPE: 'tag' }, { GITHUB_REF_NAME: 'main' }, { DEFAULT_BRANCH: '' }, { GITHUB_EVENT_NAME: 'push' },
+    { GITHUB_TOKEN: '' }, { GITHUB_SHA: 'feature' }]) {
+    assert.equal(await forkPoint(change), ''); assert.deepEqual(calls, []);
+  }
+  // The branch is already part of main, or the answer names no commit.
+  for (const answer of [sha, 'c'.repeat(39), ['c'.repeat(40)], undefined]) { fork = answer; assert.equal(await forkPoint(), ''); assert.equal(calls.length, 1); }
+  fork = 'c'.repeat(40); available = false; assert.equal(await forkPoint(), ''); available = true;
+  assert.equal(await forkPoint({ GITHUB_TOKEN: 'another-token' }), '');
 
   // The manual run of a release sits on the parent of the release commit, which only bumps the version.
   const work = join(dir.path, 'repo');

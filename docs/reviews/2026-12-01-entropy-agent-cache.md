@@ -9,7 +9,7 @@
 - 测试：`test/agent-proof.test.ts`（新增）、`test/dex-livekeys.test.ts`（两条引擎用例）
 - 文档：`docs/dexspread.md` 第 32、34 节
 
-提交：`82dedf7`、`4d91b3d`、`3230d5e`、`5d108e6`、`f48cda4` 与第 5 轮的修复提交。
+提交：`82dedf7`、`4d91b3d`、`3230d5e`、`5d108e6`、`f48cda4`、`1306e11` 与第 6 轮的措辞修正提交。
 
 审查共六轮，每轮新开一个只读 `r3-reviewer` 子代理，只交给它差异范围与待核查重点，不附作者的结论。
 
@@ -31,13 +31,15 @@
 | 第 4 轮 P2 | 审查记录指向的"文末"内容缺失，也没有写 5d108e6 的 CI 结果 | 已修：补全本记录 |
 | 第 5 轮 P2 | `deniedAt` 用的是墙钟，而且不分凭据。时钟回拨之后，新发出的核对成功也记不下，守卫在发送前抛错，Entropy 腿持续发不出单；换凭据窗口里旧凭据迟到的拒绝，会作废新凭据的成功 | 已修：改用单调的核对序号（`agentAttempt`），观测到拒绝时，序号不大于当时最大序号的成功不再记下；只认仍是现用凭据、同一代次的被取代拒绝；当前核对自己被拒时只清缓存。补单测，并在引擎用例里补"拒绝之后时钟回拨，新核对照常记下"的断言 |
 | 第 5 轮 P2 | 文档没有写拒收之后，正在等待的下单和启用实盘会怎样 | 已修：第 34.2 节第 5 条补上：等待者在发送前被拦下，下一笔重新核对；启用实盘仍然成功，但结果不记下 |
-| 第 6 轮 | 见文末 | 见文末 |
+| 第 6 轮 P2 | 文档第 34.2 节第 5 条写"如果它是在拒绝之前发出的"，这个条件对被取代的核对永远成立，读起来像还有另一种情况 | 已修：改为"它必然在拒绝之前发出"；`record` 上叠着的两段 JSDoc 合并成一段 |
+
+第 6 轮结论：P0 0 条，P1 0 条，P2 1 条（已修）。确认以下几点成立：序号语义；当前核对自己被拒时只清缓存，没有漏掉的情况；新增断言不会偶发失败；文档与实现一致。满足合并门槛。
 
 已运行：
 
 - `pnpm check`、`pnpm build:web`；
 - 本机 `node --test test/agent-proof.test.ts`（8/8 通过），以及 `test/dex-livekeys.test.ts` 中的 Entropy 授权用例（4/4 通过）；
-- 分支 CI：`82dedf7` 通过（[46507806566](https://github.com/hxx344/trading-platform/actions/runs/46507806566)）；`4d91b3d` 通过（[46509366454](https://github.com/hxx344/trading-platform/actions/runs/46509366454)，systemd 拓扑组首次偶发失败，curl 返回 618，重跑后通过）；`3230d5e` 的 Test (1) 失败（即第 3 轮 P1）；`5d108e6` 通过（[46511360772](https://github.com/hxx344/trading-platform/actions/runs/46511360772)）；`f48cda4` 通过（[46512041484](https://github.com/hxx344/trading-platform/actions/runs/46512041484)）；最后一个提交见文末。
+- 分支 CI：`82dedf7` 通过（[46507806566](https://github.com/hxx344/trading-platform/actions/runs/46507806566)）；`4d91b3d` 通过（[46509366454](https://github.com/hxx344/trading-platform/actions/runs/46509366454)，systemd 拓扑组首次偶发失败，curl 返回 618，重跑后通过）；`3230d5e` 的 Test (1) 失败（即第 3 轮 P1）；`5d108e6` 通过（[46511360772](https://github.com/hxx344/trading-platform/actions/runs/46511360772)）；`f48cda4` 通过（[46512041484](https://github.com/hxx344/trading-platform/actions/runs/46512041484)）；`1306e11` 的 systemd reconcile 组偶发失败（curl 返回 618，与 `4d91b3d` 拓扑组的那次相同，和本改动无关），其余各组通过（[46512877314](https://github.com/hxx344/trading-platform/actions/runs/46512877314)）；最后一个提交（只改注释与文档）的完整 CI 见发布记录。
 
 未运行与限制：
 

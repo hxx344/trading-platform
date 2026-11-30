@@ -44,8 +44,7 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
   }
 
   return {
-    /** 现用凭据一次成功的核对；at 是那次核对发出前的时刻。 */
-    /** seq 是这次核对的发出序号（单调递增）。 */
+    /** 现用凭据一次成功的核对；at 是那次核对发出前的时刻，seq 是它的发出序号（单调递增）。 */
     record(key: K, revision: number | undefined, at: number, seq: number, requireValid: () => void): void {
       proof = seq <= deniedSeq ? null : { key, revision, at, requireValid };
     },

@@ -314,6 +314,7 @@ export function createAsterUnwind({
   const previews = new Map<string, StoredPreview>();
   const lastSceneReadAt = new Map<string, number>();
   const fillSeq = new Map<string, number>();
+  const sceneLagSince = new Map<string, number>();
   const markFillActivity = (taskId: string) => {
     fillSeq.set(taskId, (fillSeq.get(taskId) ?? 0) + 1);
     lastSceneReadAt.delete(taskId);
@@ -372,9 +373,6 @@ export function createAsterUnwind({
     if (cmp(report.filledQuantity, order.quantity) > 0) {
       throw new Error(`委托 ${order.clientOrderId} 成交量超过委托量`);
     }
-    if (cmp(report.filledQuantity, order.filledQuantity) < 0) {
-      throw new Error(`委托 ${order.clientOrderId} 成交量倒退`);
-    }
     if (order.orderId !== null && report.orderId !== order.orderId) {
       throw new Error(`委托 ${order.clientOrderId} 交易所订单号变化`);
     }
@@ -382,14 +380,27 @@ export function createAsterUnwind({
     if (nextState === 'filled' && cmp(report.filledQuantity, order.quantity) !== 0) {
       throw new Error(`委托 ${order.clientOrderId} 完全成交状态与数量不符`);
     }
-    if ((nextState === 'open' || nextState === 'rejected') && !isZero(report.filledQuantity)) {
+    if ((report.status === 'new' || report.status === 'rejected') && !isZero(report.filledQuantity)) {
       throw new Error(`委托 ${order.clientOrderId} 未成交状态包含非零成交量`);
+    }
+    // Ignore stale REST snapshots arriving out-of-order after a more advanced WS update for the same exchange orderId.
+    if (order.orderId !== null && report.orderId === order.orderId) {
+      if (cmp(report.filledQuantity, order.filledQuantity) < 0 || (order.settled && nextState !== order.state)) {
+        return { filledIncreased: false, order: { ...order, updatedAt: at } };
+      }
+      if (!order.settled && order.state === 'canceling' && report.status === 'new') {
+        return { filledIncreased: false, order: { ...order, updatedAt: at } };
+      }
+    }
+    if (cmp(report.filledQuantity, order.filledQuantity) < 0) {
+      throw new Error(`委托 ${order.clientOrderId} 成交量倒退`);
     }
     if (order.settled && nextState !== order.state) {
       throw new Error(`委托 ${order.clientOrderId} 已结清后状态发生变化`);
     }
     const filledIncreased = cmp(report.filledQuantity, order.filledQuantity) > 0;
     const settled = TERMINAL_UNWIND_ORDERS.has(nextState);
+    const mergedState: UnwindOrderState = !settled && order.state === 'canceling' ? 'canceling' : nextState;
     return {
       filledIncreased,
       order: {
@@ -397,7 +408,7 @@ export function createAsterUnwind({
         orderId: report.orderId,
         filledQuantity: report.filledQuantity,
         averagePrice: report.averagePrice,
-        state: nextState,
+        state: mergedState,
         settled,
         exhausted: settled ? false : order.exhausted,
         note: nextState === 'expired' ? 'GTX 会立即成交而被交易所撤销' : order.note,
@@ -453,7 +464,7 @@ export function createAsterUnwind({
         const expiredNow = !order.settled && applied.order.state === 'expired';
         if (expiredNow) {
           task.consecutiveGtxMisses += 1;
-          if (task.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES && !TERMINAL_UNWIND_TASKS.has(task.status) && task.status !== 'halted') {
+          if (task.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES && !TERMINAL_UNWIND_TASKS.has(task.status) && task.status !== 'halted' && task.status !== 'stopping') {
             task.status = 'halted';
             task.reason = `连续 ${MAX_CONSECUTIVE_GTX_MISSES} 次 GTX 被立即撤销/拒单，已暂停防空转`;
             haltAlert = `【双边拆单暂停告警】任务 ${task.id.slice(0, 8)} 连续 ${MAX_CONSECUTIVE_GTX_MISSES} 次 GTX 未能挂入盘口，已暂停`;
@@ -607,13 +618,17 @@ export function createAsterUnwind({
 
     // Order not found (-2013): align open/canceling (after -2011) and unknown with bounded openOrders & positionRisk checks (L091/L093).
     const checkGoneAndConsistent = async (reads: number, isUnknown: boolean): Promise<{ settledNow: boolean; filledIncreased: boolean }> => {
-      let open: OpenOrderSummary[];
-      let rawPos: unknown;
+      let checkAt: number;
+      let row: AsterPosition | null;
       try {
-        open = await trading.openOrdersFor(order.accountId, order.symbol, callOpt);
+        const open = await trading.openOrdersFor(order.accountId, order.symbol, callOpt);
         const stillOpen = open.some(item => item.clientOrderId === order.clientOrderId);
         if (stillOpen) return { settledNow: false, filledIncreased: false };
-        rawPos = await trading.positions(order.accountId, callOpt);
+        const rawPos = await trading.positions(order.accountId, callOpt);
+        checkAt = now();
+        const snap = parseAsterPositions(rawPos, order.accountId, checkAt, CLOCK_TOLERANCE_MS);
+        const direction = order.leg === 'sellLong' ? 'long' : 'short';
+        row = pickOpposingPosition(snap.positions, order.symbol, direction);
       } catch (error) {
         if (!passive && isUnknown && !isBudgetOrRateLimitError(error)) {
           s.tx(() => {
@@ -632,10 +647,6 @@ export function createAsterUnwind({
         }
         throw error;
       }
-      const checkAt = now();
-      const snap = parseAsterPositions(rawPos, order.accountId, checkAt, CLOCK_TOLERANCE_MS);
-      const direction = order.leg === 'sellLong' ? 'long' : 'short';
-      const row = pickOpposingPosition(snap.positions, order.symbol, direction);
       const actualQty = row ? row.quantity : '0';
       const freshTask = s.getTask(task.id) ?? task;
       const legRec = freshTask[order.leg];
@@ -706,12 +717,13 @@ export function createAsterUnwind({
 
     if (order.state === 'unknown') {
       const reads = order.unknownMissingReads + 1;
-      const age = at - (order.sentAt ?? order.preparedAt);
-      if (reads >= UNKNOWN_MISSING_READS && age >= UNKNOWN_MIN_AGE_MS) {
+      const sentAge = at - (order.sentAt ?? order.preparedAt);
+      const windowAge = at - (order.recoveryStartedAt ?? order.sentAt ?? order.preparedAt);
+      if (reads >= UNKNOWN_MISSING_READS && sentAge >= UNKNOWN_MIN_AGE_MS) {
         const res = await checkGoneAndConsistent(reads, true);
         if (res.settledNow || (s.getTask(task.id)?.status === 'halted' && !passive)) return res;
       }
-      if (!passive && age >= UNKNOWN_MAX_AGE_MS) {
+      if (!passive && windowAge >= UNKNOWN_MAX_AGE_MS) {
         s.tx(() => {
           const cur = s.getOrder(order.clientOrderId);
           if (!cur || cur.settled) return;
@@ -916,7 +928,7 @@ export function createAsterUnwind({
         recomputeLegTotals(s, latest, leg);
         if (applied.order.state === 'expired') {
           latest.consecutiveGtxMisses += 1;
-          if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES) {
+          if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES && latest.status !== 'stopping' && latest.status !== 'halted') {
             latest.status = 'halted';
             latest.reason = `连续 ${latest.consecutiveGtxMisses} 次 GTX 被立即撤销/拒单，已暂停防空转`;
             missHalted = true;
@@ -948,7 +960,7 @@ export function createAsterUnwind({
             const latest = s.getTask(taskId);
             if (latest) {
               latest.consecutiveGtxMisses += 1;
-              if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES) {
+              if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES && latest.status !== 'stopping' && latest.status !== 'halted') {
                 latest.status = 'halted';
                 latest.reason = `连续 ${latest.consecutiveGtxMisses} 次 Post-Only 无法挂单，已暂停防空转`;
                 missHalted = true;
@@ -978,11 +990,14 @@ export function createAsterUnwind({
           });
           if (dustMarked) return;
         }
+        let shouldHalt = false;
         s.tx(() => {
           const cur = s.getOrder(clientOrderId);
           if (cur && !cur.settled) s.updateOrder({ ...cur, state: 'rejected', settled: true, note: errText(error), updatedAt: at });
+          const latest = s.getTask(taskId);
+          if (latest && latest.status !== 'stopping' && latest.status !== 'halted' && !TERMINAL_UNWIND_TASKS.has(latest.status)) shouldHalt = true;
         });
-        haltTask(s, taskId, `${leg === 'sellLong' ? '平多卖单' : '平空买单'}被交易所拒绝：${errText(error)}`);
+        if (shouldHalt) haltTask(s, taskId, `${leg === 'sellLong' ? '平多卖单' : '平空买单'}被交易所拒绝：${errText(error)}`);
         return;
       }
       s.tx(() => {
@@ -1063,7 +1078,7 @@ export function createAsterUnwind({
         sceneStale = true;
         return;
       }
-      // L054 bounded check: if fills happened since the last scene baseline (< 10s ago) and positionRisk hasn't caught up yet, retry cleanly.
+      // L054 bounded check: anchor the 10s timeout on when position lag first began, not on previous scene timestamp.
       const sellDelta = cmp(latest.sellLong.filledQty, latest.sellLong.filledAtActualQty ?? '0') > 0
         ? sub(latest.sellLong.filledQty, latest.sellLong.filledAtActualQty ?? '0')
         : '0';
@@ -1072,11 +1087,15 @@ export function createAsterUnwind({
         : '0';
       const sellExpectMax = cmp(latest.sellLong.actualQty, sellDelta) > 0 ? sub(latest.sellLong.actualQty, sellDelta) : '0';
       const buyExpectMax = cmp(latest.buyShort.actualQty, buyDelta) > 0 ? sub(latest.buyShort.actualQty, buyDelta) : '0';
-      const recentScene = at - latest.lastSceneAt < 10_000;
-      if (recentScene && ((!isZero(sellDelta) && cmp(longActual, sellExpectMax) > 0) || (!isZero(buyDelta) && cmp(shortActual, buyExpectMax) > 0))) {
+      const hasLag = (!isZero(sellDelta) && cmp(longActual, sellExpectMax) > 0)
+        || (!isZero(buyDelta) && cmp(shortActual, buyExpectMax) > 0);
+      const lagStart = sceneLagSince.get(task.id);
+      if (hasLag && (lagStart === undefined || at - lagStart < 10_000)) {
+        if (lagStart === undefined) sceneLagSince.set(task.id, at);
         sceneStale = true;
         return;
       }
+      sceneLagSince.delete(task.id);
       latest.sellLong.actualQty = longActual;
       latest.sellLong.filledAtActualQty = latest.sellLong.filledQty;
       latest.buyShort.actualQty = shortActual;
@@ -1256,6 +1275,7 @@ export function createAsterUnwind({
       cur.market = { extBid: stripped.extBid, extBidQty: stripped.extBidQty, extAsk: stripped.extAsk, extAskQty: stripped.extAskQty, at: depth.receivedAt };
       cur.sellLong.pauseReason = quotes.pauseReason.sell;
       cur.buyShort.pauseReason = quotes.pauseReason.buy;
+      if (cur.reason?.startsWith('轮次读取或执行异常')) cur.reason = null;
       cur.updatedAt = now();
       s.updateTask(cur);
     });
@@ -1698,6 +1718,7 @@ export function createAsterUnwind({
         task.updatedAt = now();
         s.updateTask(task);
         lastSceneReadAt.delete(id);
+        sceneLagSince.delete(id);
         return { taskId: id, response: { task: projectTask(task) } };
       });
       if (!result.duplicate) wake();
@@ -1716,8 +1737,9 @@ export function createAsterUnwind({
         if (TERMINAL_UNWIND_TASKS.has(task.status)) return { taskId: id, response: { task: projectTask(task) } };
         const unsettled = s.listOpenOrders(id);
         if (unsettled.length > 0) {
+          const cancelAt = now();
           for (const ord of unsettled) {
-            if (ord.exhausted || ord.cancels > 0 || ord.queries > 0 || ord.unknownMissingReads > 0 || ord.cancelNotSentSince !== null) {
+            if (ord.exhausted || ord.cancels > 0 || ord.queries > 0 || ord.unknownMissingReads > 0 || ord.cancelNotSentSince !== null || ord.state === 'unknown') {
               s.updateOrder({
                 ...ord,
                 exhausted: false,
@@ -1726,7 +1748,8 @@ export function createAsterUnwind({
                 queries: 0,
                 unknownMissingReads: 0,
                 cancelNotSentSince: null,
-                updatedAt: now(),
+                ...(ord.state === 'unknown' ? { recoveryStartedAt: cancelAt } : {}),
+                updatedAt: cancelAt,
               });
             }
           }

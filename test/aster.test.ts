@@ -364,10 +364,15 @@ test('ASTER 签名串行队列：同 API 钱包并发签名严格排队避免 no
   await assert.rejects(p3, kind('read-failed'));
   assert.deepEqual(trace, ['pos-start', 'main-end']);
   const usedBeforeRelease = budget.state().usedLastMinute;
+  // P1-1 regression: after tail p3 aborts while p1 is still in flight, p4 for the same signer MUST STILL wait behind p1!
+  const p4 = trading.queryOrder(LONG.user, 'BTCUSDT', 'unw-after', { signal: signal() }).then(() => { trace.push('q4-end'); });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(trace, ['pos-start', 'main-end']);
   releaseFirst();
-  await Promise.all([p1, p2]);
-  assert.deepEqual(trace, ['pos-start', 'main-end', 'pos-end', 'open-end']);
+  await Promise.all([p1, p2, p4]);
+  assert.deepEqual(trace, ['pos-start', 'main-end', 'pos-end', 'open-end', 'q4-end']);
   assert.deepEqual(fake.refused, []);
-  // Aborted p3 never charged budget weight (only p2 added weight 1).
-  assert.equal(budget.state().usedLastMinute, usedBeforeRelease + 1);
+  // Aborted p3 never charged budget weight (p2 + p4 added 1 + 1 = 2).
+  assert.equal(budget.state().usedLastMinute, usedBeforeRelease + 2);
 });

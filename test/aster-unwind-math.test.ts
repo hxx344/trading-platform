@@ -177,6 +177,19 @@ test('双边错价报价：宽点差对称内缩、库存偏移追平、净敞�
   assert.equal(lowRoom.sell, null);
   assert.match(lowRoom.pauseReason.sell ?? '', /最小名义金额/);
   assert.equal(lowRoom.buy?.quantity, '10');
+
+  // Final quoted buy price below extBid (due to mid-run price drop or backoff/gap) making qty * limitPrice < minNotional -> pause buy instead of sending -4164.
+  const priceBelowMin = computeQuotes({
+    ...xagRule,
+    extBid: '5.01',
+    extAsk: '5.05',
+    sellRemaining: '10',
+    buyRemaining: '10',
+    config: { ...baseConfig, clipQty: '1', maxImbalanceQty: '2', improveTicks: 0, minGapTicks: 10 },
+  });
+  // Balanced step-out pushes buy to 4.98 (1 * 4.98 = 4.98 < 5) while 10 * 5.01 >= 5 -> buy pauses!
+  assert.equal(priceBelowMin.buy, null);
+  assert.match(priceBelowMin.pauseReason.buy ?? '', /最小要求/);
 });
 
 test('改单迟滞判断：不利移动、踩线或间距冲突立即撤单；有利追价满最小挂单时长才撤', () => {

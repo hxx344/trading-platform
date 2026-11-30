@@ -347,12 +347,18 @@ test('端到端全平流程：先拉平初始差额、双边错价成交与 WS �
     const buy1 = open.find(o => o.leg === 'buyShort')!;
     assert.ok(cmp(sell1.price, buy1.price) > 0, 'sell price strictly above buy price');
 
-    // Fill buy1 partially (100) via WS push and sell1 fully (300) via market fill!
+    // Fill buy1 partially (100) via WS push and explicitly verify intermediate PARTIALLY_FILLED + REST polling!
     const partial = ctx.fake.fillRestingOrder(buy1.clientOrderId, '100', buy1.price);
     ctx.trading.push(SHORT.user, {
       e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow, T: ctx.fake.clockNow,
       o: { c: partial.clientOrderId, i: partial.orderId, s: partial.symbol, S: partial.side, ps: partial.positionSide, p: partial.price, q: partial.origQty, z: partial.executedQty, ap: partial.avgPrice, X: partial.status, T: ctx.fake.clockNow },
     });
+    state = engine.views.state('xau');
+    assert.equal(state.activeOrders.find(o => o.clientOrderId === buy1.clientOrderId)!.filledQuantity, '100');
+    assert.equal(state.activeTask!.buyShort.filledQty, '100');
+    ctx.advance(3_500);
+    await engine.tick(); // polls PARTIALLY_FILLED via REST queryOrder -> must not throw on applyReportToOrder!
+    assert.equal(engine.views.state('xau').activeTask!.reason, null);
     ctx.fake.fillRestingOrder(sell1.clientOrderId, sell1.quantity, sell1.price);
 
     // Loop fills until both sides flattened.
@@ -561,6 +567,14 @@ test('有界未知恢复（L039/L091/L093/L212）：超时未知阻塞发新单�
     await tmoEngine.tick();
     assert.equal(tmo.notifications.length, notifCount);
     assert.equal(tmo.fake.calls.filter(c => c.method === 'GET' && c.path === '/fapi/v3/order').length, queriesBefore);
+
+    // P1-2 regression: operator cancels `unknown > 120s` halted task -> recovers cleanly in 2 reads instead of re-halting at read 1!
+    tmoEngine.views.cancel(tmoTask.id, { requestId: randomUUID() }, SESSION);
+    await tmoEngine.tick(); // 1st -2013 read with fresh recoveryStartedAt
+    tmo.advance(1_500);
+    await tmoEngine.tick(); // 2nd -2013 read + openOrders check settles to canceled
+    assert.equal(tmoEngine.views.state('xau').activeTask, null);
+    assert.equal(tmoEngine.views.state('xau').recentTasks[0]!.status, 'canceled');
   } finally {
     tmoEngine.close();
     tmo.cleanup();
@@ -721,6 +735,60 @@ test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈�
   } finally {
     p1Engine.close();
     p1.cleanup();
+  }
+
+  // 4. P1-3 (L054 lag > 10s after lastSceneAt) & P2-1 (stale REST NEW snapshot arriving after WS PARTIALLY_FILLED).
+  const lag = setupUnwind();
+  lag.fake.posLong = '1000';
+  lag.fake.posShort = '1000';
+  lag.fake.syncPositions();
+  const lagEngine = lag.makeEngine();
+  try {
+    const pv = await lagEngine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200' }, SESSION);
+    lagEngine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    // Script 1st POST SELL to receive WS PARTIALLY_FILLED (20) BEFORE REST NEW (executedQty=0) arrives!
+    lag.fake.script('POST /fapi/v3/order', call => {
+      const order = {
+        clientOrderId: call.params.newClientOrderId!, orderId: 900777888, accountId: call.params.user!,
+        symbol: 'XAGUSD1', side: call.params.side as 'BUY' | 'SELL', positionSide: call.params.positionSide as 'LONG' | 'SHORT',
+        price: call.params.price!, origQty: call.params.quantity!, executedQty: '20', avgPrice: call.params.price!, status: 'PARTIALLY_FILLED' as const, updateTime: lag.fake.clockNow,
+      };
+      lag.fake.bookOrders.set(order.clientOrderId, order);
+      lag.fake.orders.set(order.clientOrderId, { ...order });
+      lag.fake.posLong = sub(lag.fake.posLong, '20');
+      lag.fake.syncPositions();
+      lag.trading.push(LONG.user, {
+        e: 'ORDER_TRADE_UPDATE', E: lag.fake.clockNow, T: lag.fake.clockNow,
+        o: { c: order.clientOrderId, i: order.orderId, s: order.symbol, S: order.side, ps: order.positionSide, p: order.price, q: order.origQty, z: '20', ap: order.avgPrice, X: 'PARTIALLY_FILLED', T: lag.fake.clockNow },
+      });
+      return json({ ...order, executedQty: '0', avgPrice: '0', status: 'NEW' });
+    });
+    await lagEngine.tick();
+    const sellOrd = lagEngine.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+    assert.equal(sellOrd.filledQuantity, '20'); // must keep WS 20 and NOT downgrade to unknown!
+
+    // Advance 12_000ms (> 10s since lastSceneAt=0) and settle remaining 80 on sellOrd while positionRisk lags ONCE returning pre-fill qty!
+    lag.advance(12_000);
+    const stalePosLong = lag.fake.posLong; // pre-final-80 qty (still has 80 more than post-fill!)
+    const done = lag.fake.fillRestingOrder(sellOrd.clientOrderId, '80', sellOrd.price);
+    lag.trading.push(LONG.user, {
+      e: 'ORDER_TRADE_UPDATE', E: lag.fake.clockNow, T: lag.fake.clockNow,
+      o: { c: done.clientOrderId, i: done.orderId, s: done.symbol, S: done.side, ps: done.positionSide, p: done.price, q: done.origQty, z: done.executedQty, ap: done.avgPrice, X: 'FILLED', T: lag.fake.clockNow },
+    });
+    const lagReply = (call: { params: Record<string, string> }) => call.params.user === LONG.user
+      ? json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: add(stalePosLong, '20'), positionAmt: add(stalePosLong, '20'), entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '350', updateTime: lag.fake.clockNow }])
+      : json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${lag.fake.posShort}`, positionAmt: `-${lag.fake.posShort}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: lag.fake.clockNow }]);
+    lag.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply);
+    await lagEngine.tick(); // L054 detects stale lagged positionRisk even >10s after lastSceneAt, retries cleanly on next tick!
+    lag.advance(1_500);
+    await lagEngine.tick(); // now positionRisk reflects post-fill qty and commits cleanly!
+    const t = lagEngine.views.state('xau').activeTask!;
+    assert.equal(t.status, 'running');
+    assert.equal(t.sellLong.filledQty, '100');
+    assert.equal(t.sellLong.actualQty, lag.fake.posLong);
+  } finally {
+    lagEngine.close();
+    lag.cleanup();
   }
 });
 

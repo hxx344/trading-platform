@@ -260,7 +260,9 @@ export class AsterClient {
       }, { signal, beforeSend });
     } finally {
       release();
-      if (this.signerQueues.get(key) === tail) this.signerQueues.delete(key);
+      void tail.then(() => {
+        if (this.signerQueues.get(key) === tail) this.signerQueues.delete(key);
+      });
     }
   }
 

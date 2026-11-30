@@ -183,9 +183,13 @@ export function defaultUnwindDraft(candidate: UnwindCandidate | null): UnwindDra
     if (smaller >= 5000) clip = '300';
     else if (smaller >= 500) clip = '50';
     else if (smaller >= 5) clip = String(Math.max(1, Math.floor(smaller / 5)));
-    else clip = Number((smaller / 5).toFixed(4)).toString();
+    else {
+      const raw = smaller / 5;
+      const fixed = raw >= 0.0001 ? raw.toFixed(4) : raw.toFixed(8);
+      clip = fixed.replace(/\.?0+$/, '') || '0.00000001';
+    }
   }
-  const maxImb = Number((Number(clip) * 2).toFixed(8)).toString();
+  const maxImb = (Number(clip) * 2).toFixed(8).replace(/\.?0+$/, '');
   return {
     symbol: candidate?.symbol ?? '',
     mode: 'flatten',

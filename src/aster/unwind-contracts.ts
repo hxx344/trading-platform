@@ -295,6 +295,19 @@ export function computeQuotes(input: ComputeQuotesInput): ComputeQuotesResult {
       pauseReason.buy = '双边报价未满足防自成交最小间距，暂停买单';
     }
   }
+  // Suppress quotes pushed below exchange minNotional by improveTicks/minGapTicks or price drift while remaining target is still tradable.
+  if (buyU !== null && buyPick.qty && !isZero(minNotional) && cmp(mul(buyPick.qty, fromUnits(buyU)), minNotional) < 0) {
+    if (cmp(mul(min(buyRemaining, maxQuantity), extBid), minNotional) >= 0) {
+      buyU = null;
+      pauseReason.buy = pauseReason.buy ?? '买单按限价估算名义金额低于交易所最小要求，暂停挂买单';
+    }
+  }
+  if (sellU !== null && sellPick.qty && !isZero(minNotional) && cmp(mul(sellPick.qty, fromUnits(sellU)), minNotional) < 0) {
+    if (cmp(mul(min(sellRemaining, maxQuantity), extAsk), minNotional) >= 0) {
+      sellU = null;
+      pauseReason.sell = pauseReason.sell ?? '卖单按限价估算名义金额低于交易所最小要求，暂停挂卖单';
+    }
+  }
 
   return {
     buy: buyU !== null && buyPick.qty ? { price: fromUnits(buyU), quantity: buyPick.qty } : null,

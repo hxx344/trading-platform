@@ -80,6 +80,7 @@ export interface UnwindOrderRecord {
   note: string | null;
   preparedAt: number;
   sentAt: number | null;
+  recoveryStartedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }

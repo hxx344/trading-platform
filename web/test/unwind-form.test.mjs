@@ -23,6 +23,13 @@ test('默认表单按持仓规模计算单笔量并填充初始参数', () => {
   });
   assert.equal(tiny.clipQty, '0.1');
   assert.equal(tiny.maxImbalanceQty, '0.2');
+
+  const micro = defaultUnwindDraft({
+    symbol: 'BTCUSD1', longPairSide: 'long', shortPairSide: 'short', longQty: '0.0002', longPositionSide: 'LONG',
+    shortQty: '0.0002', shortPositionSide: 'SHORT', markPrice: '90000', initialGap: '0',
+  });
+  assert.equal(micro.clipQty, '0.00004');
+  assert.equal(micro.maxImbalanceQty, '0.00008');
 });
 
 test('表单校验拒绝无效数值与非法边界并生成后端兼容请求体', () => {

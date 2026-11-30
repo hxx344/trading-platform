@@ -232,6 +232,73 @@ test('发送结果不明时不重发；过期后在同一个 nonce 上加价重�
   assert.equal(after.find(tx => tx.hash === first!.hash)!.status, 'replaced');
 });
 
+test('短重组与重启：撤回旧回执的预留和利润，原 nonce 能重新替换并最终结清', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  const first = s.store.openTxs()[0]!;
+  const minedAt = s.chain.state.block;
+  s.chain.state.finalized = minedAt - 1;
+  s.chain.state.finalizedNonce = 0;
+  s.chain.mine(first.hash, 'success', { profit: 19n });
+  await s.step();
+  assert.equal(s.store.maxMinedNonce(), null);
+  assert.equal(s.store.settledSince(0).success, 0);
+  assert.equal(s.store.openTxs().find(tx => tx.hash === first.hash)?.blockHash, s.chain.state.receipts.get(first.hash)?.blockHash);
+  assert.deepEqual(s.store.openTxs().map(tx => tx.nonce), [0, 1]);
+  s.closeFirst();
+  const again = s.open();
+  s.chain.state.blockHashes.set(minedAt, '0x' + 'ab'.repeat(32));
+  s.chain.state.receipts.delete(first.hash);
+  s.chain.state.nonce = 0;
+  await s.ready(again.engine);
+  const orphan = again.store.openTxs().find(tx => tx.hash === first.hash)!;
+  assert.equal(orphan.receiptStatus, null);
+  assert.equal(orphan.feeWei, null);
+  assert.ok(again.engine.views.state().today.reservedEth > 0);
+  await s.goLive(again.engine);
+  await s.step(again.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 2);
+  const replacement = again.store.openTxs().find(tx => tx.hash !== first.hash && tx.nonce === 0)!;
+  assert.ok(replacement);
+  s.chain.mine(replacement.hash, 'success', { profit: 7n });
+  s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
+  await s.step(again.engine);
+  assert.equal(again.store.recentTxs(20).find(tx => tx.hash === first.hash)?.status, 'replaced');
+  assert.deepEqual([...again.store.settledSince(0).profits.values()], [7n]);
+});
+
+test('旧账本的孤块成交可在最终区块证明 nonce 未被使用后恢复', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  s.engine.views.stop();
+  const first = s.store.openTxs()[0]!;
+  s.store.settleTx(first.hash, 'success', first.createdAt, { block: s.chain.state.block, profit: 8n, feeWei: 3n });
+  assert.equal(s.store.maxMinedNonce(), 0);
+  await s.step();
+  assert.equal(s.store.maxMinedNonce(), null);
+  assert.equal(s.store.openTxs()[0]?.hash, first.hash);
+  assert.equal(s.store.settledSince(0).feeWei, 0n);
+});
+
+test('替换费用按 nonce 取最大值；另一个 nonce 单独预留，实际余额不够时仍拦截', async t => {
+  for (const [nonce, walletShort] of [[0, false], [1, false], [0, true]] as const) {
+    const s = setup(t);
+    await s.ready();
+    await s.goLive();
+    const old = 3_000_000_000_000_000n;
+    if (walletShort) s.chain.state.balance = old - 1n;
+    const hash = '0x' + '01'.repeat(32);
+    s.store.recordTx({ hash, raw: '0x', nonce, deadlineBlock: 900, createdAt: Date.UTC(2026, 10, 25, 9), maxFeePerGas: 1n,
+      maxPriorityFeePerGas: 1n, worstCostWei: old, start: WETH, expectedProfit: 1n, path: '', opportunityId: null });
+    s.store.setTxStatus(hash, 'expired');
+    await s.step();
+    assert.equal(sends(s.chain), nonce === 0 && !walletShort ? 1 : 0);
+  }
+});
+
 test('节点拒绝发送：记为结果不明并等过期；连续拒绝到上限停实盘', async t => {
   const s = setup(t);
   await s.ready();

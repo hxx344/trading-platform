@@ -139,23 +139,21 @@ export interface GateInput {
   settings: Settings;
   /** 今天（UTC）已结清交易的 gas 支出。 */
   spentTodayWei: bigint;
-  /** 还没结清的交易按最坏情况预留的费用。 */
-  reservedWei: bigint;
-  /** 这一笔的最坏费用。 */
-  worstCostWei: bigint;
+  /** 包括本次候选，同一 nonce 的交易只可能上链一笔。 */
+  requiredWei: bigint;
   walletWei: bigint;
   consecutiveReverts: number;
 }
 
 /** 发送前的账户级检查：返回拦下的原因，可以发返回 null。`halt` 为真的原因同时停掉实盘。 */
-export function gate({ settings, spentTodayWei, reservedWei, worstCostWei, walletWei, consecutiveReverts }: GateInput): { reason: string; halt: boolean } | null {
+export function gate({ settings, spentTodayWei, requiredWei, walletWei, consecutiveReverts }: GateInput): { reason: string; halt: boolean } | null {
   if (consecutiveReverts >= settings.maxConsecutiveReverts) return { reason: `连续 ${consecutiveReverts} 笔上链回滚`, halt: true };
   if (weiToEth(walletWei) < settings.minWalletEth) return { reason: `热钱包余额 ${weiToEth(walletWei).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`, halt: true };
-  if (weiToEth(spentTodayWei + reservedWei + worstCostWei) > settings.dailyGasBudgetEth) {
+  if (weiToEth(spentTodayWei + requiredWei) > settings.dailyGasBudgetEth) {
     // 预算真的用完才停实盘；只是这一笔放不进剩余预算时跳过这一笔。
     return { reason: `今日 gas 预算 ${settings.dailyGasBudgetEth} ETH 不够这一笔`, halt: weiToEth(spentTodayWei) >= settings.dailyGasBudgetEth };
   }
-  if (walletWei < reservedWei + worstCostWei) return { reason: '热钱包余额不够支付这一笔的最坏费用', halt: false };
+  if (walletWei < requiredWei) return { reason: '热钱包余额不够支付这一笔的最坏费用', halt: false };
   return null;
 }
 

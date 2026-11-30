@@ -10,7 +10,7 @@ import { gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiT
 import type { RpcClient } from './rpc.ts';
 import { MAX_OPEN_PER_NONCE, sendRecorded, settleOpen, type ChainAccount } from './sender.ts';
 import { bestSize, estimateCosts, executeData } from './simulate.ts';
-import type { MevStore, StoredOpportunity, StoredTx } from './store.ts';
+import type { MevStore, StoredOpportunity } from './store.ts';
 import type { MevStateView } from './views.ts';
 
 export class MevError extends Error {
@@ -98,7 +98,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   let tokenGeneration = 0;
   /** 节点以 replacement underpriced 拒收过的 nonce：这个 nonce 上按全部过期交易加价。 */
   let underpricedNonce: number | null = null;
-  let head: { number: number; timestamp: number; baseFee: bigint; seenAt: number } | null = null;
+  let head: { number: number; hash: string; timestamp: number; baseFee: bigint; seenAt: number } | null = null;
   let account: ChainAccount | null = null;
   let lagging = false, lastError: string | null = null, lastOkAt = 0;
   let pools: Pool[] = store.pools(), cycles: Cycle[] = [], directoryAt = 0, directoryError: string | null = null, directoryStale = true;
@@ -264,9 +264,12 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   }
 
   /** 未结清交易按最坏情况预留的费用：同一个 nonce 上只可能有一笔上链，取其中最大的。 */
-  function reservedWei(open: readonly StoredTx[]): bigint {
+  function reservedWei(open: readonly { nonce: number; worstCostWei: bigint; feeWei?: bigint | null }[]): bigint {
     const byNonce = new Map<number, bigint>();
-    for (const tx of open) if (tx.worstCostWei > (byNonce.get(tx.nonce) ?? 0n)) byNonce.set(tx.nonce, tx.worstCostWei);
+    for (const tx of open) {
+      const cost = tx.feeWei != null && tx.feeWei > tx.worstCostWei ? tx.feeWei : tx.worstCostWei;
+      if (cost > (byNonce.get(tx.nonce) ?? 0n)) byNonce.set(tx.nonce, cost);
+    }
     let total = 0n;
     for (const value of byNonce.values()) total += value;
     return total;
@@ -323,8 +326,12 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     if (!live || stopping) return record('observed', null);
     if (sentThisBlock.value) return record('blocked', '本区块已发送一笔');
     if (at - block.seenAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
-    if (open.some(tx => tx.status !== 'expired')) return record('blocked', '上一笔交易还没有结论');
-    if (open.some(tx => tx.nonce !== account!.nonce)) return record('blocked', '有 nonce 对不上的未结清交易，等待核对');
+    // 成功且费用齐全的规范链回执可以继续到下一 nonce；最终确认前仍核对其哈希并保留全额预算。
+    const included = new Set(open.filter(tx => tx.receiptStatus === 'success' && tx.feeWei !== null && tx.nonce < account!.nonce).map(tx => tx.nonce));
+    const outstanding = open.filter(tx => !included.has(tx.nonce));
+    if (outstanding.some(tx => tx.status !== 'expired')) return record('blocked', '上一笔交易还没有结论');
+    if (outstanding.some(tx => tx.nonce < account!.nonce)) return record('blocked', '有 nonce 对不上的未结清交易，等待核对');
+    if (included.size >= 16) return record('blocked', '等待节点最终确认已上链的交易');
     // 白名单在本轮开始之后可能被改过：路径上的代币以此刻的名单为准。
     const allowedNow = new Set(store.tokens().map(token => token.address));
     if (!cycle.hops.every(hop => allowedNow.has(hop.tokenIn) && allowedNow.has(hop.tokenOut))) return record('blocked', '路径上的代币已移出白名单');
@@ -335,7 +342,8 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     const expiredThisSession = atNonce.filter(tx => liveSince !== null && tx.createdAt >= liveSince).length;
     if (expiredThisSession >= MAX_OPEN_PER_NONCE) { halt(`同一个 nonce 上本次实盘已有 ${expiredThisSession} 笔交易过期未上链，费用或节点可能有问题`); return record('blocked', '同一 nonce 过期交易过多'); }
     const { feeWei: spentTodayWei } = store.settledSince(utcDayStart(at));
-    const blocked = gate({ settings, spentTodayWei, reservedWei: reservedWei(open), worstCostWei: plan.worstCostWei, walletWei: account.balance, consecutiveReverts });
+    const requiredWei = reservedWei([...open, { nonce: account.nonce, worstCostWei: plan.worstCostWei }]);
+    const blocked = gate({ settings, spentTodayWei, requiredWei, walletWei: account.balance, consecutiveReverts });
     if (blocked) { if (blocked.halt) halt(blocked.reason); return record('blocked', blocked.reason); }
 
     const signed = signTransaction({
@@ -383,9 +391,16 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     if (!verification.ok && at - verification.checkedAt >= 60_000) await verify();
     const raw = await rpc.request('eth_getBlockByNumber', ['latest', false]) as Record<string, unknown> | null;
     if (!raw || typeof raw !== 'object') throw new TypeError('节点没有返回最新区块');
-    const block = { number: Number(quantity(raw.number)), timestamp: Number(quantity(raw.timestamp)), baseFee: quantity(raw.baseFeePerGas), seenAt: at };
+    if (typeof raw.hash !== 'string' || !/^0x[\da-f]{64}$/i.test(raw.hash)) throw new TypeError('最新区块缺少哈希');
+    const block = { number: Number(quantity(raw.number)), hash: lower(raw.hash), timestamp: Number(quantity(raw.timestamp)), baseFee: quantity(raw.baseFeePerGas), seenAt: at };
     lastOkAt = at; lastError = null;
-    if (head && block.number <= head.number) return false;
+    if (head && block.number <= head.number) {
+      if (block.number === head.number && block.hash !== head.hash) {
+        await settle(at);
+        head = block;
+      }
+      return false;
+    }
     head = block;
     // 目录可以沿用，但本区块读到状态前，上一块的价格与深度不能继续显示为可用。
     states.clear(); prices.clear(); usable.clear();

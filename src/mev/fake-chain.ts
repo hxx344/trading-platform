@@ -21,7 +21,7 @@ export interface FakePool {
   depth: number;
 }
 export interface FakeExecute { /** 第一跳的输入代币，即环路的起始代币。 */ start: string; pools: string[]; amountIn: bigint; minProfit: bigint; deadlineBlock: bigint }
-export interface FakeReceipt { status: 'success' | 'reverted'; block: number; gasUsed: bigint; gasPrice: bigint; l1Fee?: bigint | null; profit: bigint }
+export interface FakeReceipt { status: 'success' | 'reverted'; block: number; blockHash: string; gasUsed: bigint; gasPrice: bigint; l1Fee?: bigint | null; profit: bigint }
 
 export interface FakeChainOptions {
   executor: string; owner: string; operator: string;
@@ -52,6 +52,7 @@ export function createFakeChain(options: FakeChainOptions) {
   }
   const state = {
     chainId: 8453n, block: 1_000, timestamp: Math.floor(now() / 1000), baseFee: 5_000_000n, nonce: 0, balance: 10n ** 16n,
+    finalized: null as number | null, finalizedNonce: null as number | null, blockHashes: new Map<number, string>(),
     /** 链上的 operator；测试里改成别的地址模拟配置不符。 */
     operator,
     /** 执行合约是否已在链上；测试页面启用时先置 false，部署「上链」后置 true。 */
@@ -80,9 +81,10 @@ export function createFakeChain(options: FakeChainOptions) {
 
   /** 出一个新区块（时间戳跟随时钟）。 */
   function advance(blocks = 1): void { state.block += blocks; state.timestamp = Math.floor(now() / 1000); }
+  const hashAt = (block: number): string => state.blockHashes.get(block) ?? '0x' + block.toString(16).padStart(64, '0');
   /** 让一笔已发送的交易在当前区块上链，占用它的 nonce。 */
   function mine(hash: string, status: 'success' | 'reverted', detail: Partial<Omit<FakeReceipt, 'status' | 'block'>> = {}): void {
-    state.receipts.set(hash, { status, block: state.block, gasUsed: 400_000n, gasPrice: state.baseFee + 1_000_000n, l1Fee: 2_000_000_000n, profit: 0n, ...detail });
+    state.receipts.set(hash, { status, block: state.block, blockHash: hashAt(state.block), gasUsed: 400_000n, gasPrice: state.baseFee + 1_000_000n, l1Fee: 2_000_000_000n, profit: 0n, ...detail });
     state.nonce++;
   }
 
@@ -155,7 +157,7 @@ export function createFakeChain(options: FakeChainOptions) {
     const entry = state.receipts.get(hash);
     if (!entry) return null;
     return {
-      transactionHash: hash, status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
+      transactionHash: hash, status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), blockHash: entry.blockHash, gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
       ...(entry.l1Fee === undefined ? {} : { l1Fee: entry.l1Fee === null ? null : toQuantity(entry.l1Fee) }),
       logs: entry.status === 'success' ? [{ address: executor, topics: [EXECUTED_TOPIC, word(0n)], data: abiEncode(['uint', 'uint'], [0n, entry.profit]) }] : [],
     };
@@ -168,8 +170,12 @@ export function createFakeChain(options: FakeChainOptions) {
       case 'eth_chainId': return { result: toQuantity(state.chainId) };
       case 'eth_getCode': if (state.failCode) return { error: { code: -32005, message: 'limit exceeded' } }; return { result: state.deployed && lower(String(params[0])) === executor ? expectedRuntimeCode(owner) : '0x' };
       case 'eth_blockNumber': return { result: toQuantity(state.block) };
-      case 'eth_getBlockByNumber': return { result: { number: toQuantity(state.block), timestamp: toQuantity(state.timestamp), baseFeePerGas: toQuantity(state.baseFee) } };
-      case 'eth_getTransactionCount': return { result: toQuantity(state.nonce) };
+      case 'eth_getBlockByNumber': {
+        const tag = params[0];
+        const block = tag === 'finalized' ? state.finalized ?? state.block : tag === 'latest' ? state.block : Number(BigInt(String(tag)));
+        return { result: block > state.block ? null : { number: toQuantity(block), hash: hashAt(block), timestamp: toQuantity(state.timestamp - (state.block - block) * 2), baseFeePerGas: toQuantity(state.baseFee) } };
+      }
+      case 'eth_getTransactionCount': return { result: toQuantity(params[1] === 'latest' ? state.nonce : state.finalizedNonce ?? state.nonce) };
       case 'eth_getBalance': return { result: toQuantity(state.balance) };
       case 'eth_getTransactionReceipt': return { result: receipt(String(params[0])) };
       case 'eth_call': return call(params);

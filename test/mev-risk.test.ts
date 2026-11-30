@@ -79,18 +79,18 @@ test('出价：同一个 nonce 上的替换交易两项费用都比上一笔高�
 });
 
 test('发送前的账户级检查：熔断与余额停实盘，预算只是放不下这一笔时不停', () => {
-  const input = { settings: DEFAULT_SETTINGS, spentTodayWei: 0n, reservedWei: 0n, worstCostWei: 6n * 10n ** 14n, walletWei: 10n ** 16n, consecutiveReverts: 0 };
+  const input = { settings: DEFAULT_SETTINGS, spentTodayWei: 0n, requiredWei: 6n * 10n ** 14n, walletWei: 10n ** 16n, consecutiveReverts: 0 };
   assert.equal(gate(input), null);
   assert.deepEqual(gate({ ...input, consecutiveReverts: 5 }), { reason: '连续 5 笔上链回滚', halt: true });
   const low = gate({ ...input, walletWei: 10n ** 15n });
   assert.ok(low && low.halt && /低于下限/.test(low.reason));
   // 预算 0.003 ETH：已花 0.002、预留 0.0005，再来 0.0006 放不下，但预算没用完。
-  const tight = gate({ ...input, spentTodayWei: 2n * 10n ** 15n, reservedWei: 5n * 10n ** 14n });
+  const tight = gate({ ...input, spentTodayWei: 2n * 10n ** 15n, requiredWei: 11n * 10n ** 14n });
   assert.ok(tight && !tight.halt && /预算/.test(tight.reason));
   const spent = gate({ ...input, spentTodayWei: 3n * 10n ** 15n });
   assert.ok(spent && spent.halt);
-  assert.equal(gate({ ...input, spentTodayWei: 2n * 10n ** 15n, reservedWei: 4n * 10n ** 14n }), null, '刚好等于预算可以发');
-  const short = gate({ ...input, settings: { ...DEFAULT_SETTINGS, dailyGasBudgetEth: 1 }, walletWei: 3n * 10n ** 15n, reservedWei: 25n * 10n ** 14n });
+  assert.equal(gate({ ...input, spentTodayWei: 2n * 10n ** 15n, requiredWei: 10n ** 15n }), null, '刚好等于预算可以发');
+  const short = gate({ ...input, settings: { ...DEFAULT_SETTINGS, dailyGasBudgetEth: 1 }, walletWei: 3n * 10n ** 15n, requiredWei: 31n * 10n ** 14n });
   assert.deepEqual(short, { reason: '热钱包余额不够支付这一笔的最坏费用', halt: false });
   assert.equal(utcDayStart(Date.UTC(2026, 10, 25, 23, 59)), Date.UTC(2026, 10, 25));
 });

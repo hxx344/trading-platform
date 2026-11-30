@@ -603,11 +603,13 @@ done
 # Keep the full installer in test mode. Only the existing DEX status branch uses this isolated service model.
 fault_bin="$tmp/dex-rollback-bin"; mkdir "$fault_bin"
 awk '
+  /^stop_unrestored_dex\(\) \{$/ { stopping=1 }
+  stopping && /^  \[\[ "\$TEST_MODE" != 1 \]\] \|\| return 0$/ { stopping=0; stopguard++; next }
   /^healthy_dex\(\) \{$/ { print; print "  return 1"; health++; next }
   /^if \(\(keep_unconfigured\)\); then$/ { missing=1 }
   missing && /^  if \[\[ "\$TEST_MODE" != 1 \]\]; then$/ { print "  if true; then"; status++; missing=0; next }
   { print }
-  END { if (health != 1 || status != 1) exit 1 }
+  END { if (health != 1 || status != 1 || stopguard != 1) exit 1 }
 ' "$install_sh" >"$tmp/dex-rollback-installer.sh"
 cat >"$fault_bin/systemctl" <<'SH'
 #!/usr/bin/env bash
@@ -630,10 +632,14 @@ cat >"$fault_bin/sync" <<'SH'
 #!/usr/bin/env bash
 if [[ $# == 3 && $1 == "$TP_APP_DIR"/.config-recovery.*/.dex-keys ]]; then printf '%s\n' "${1%/*}" >"$TP_CI_DEX_FAULT/backup"; fi
 if [[ ${TP_CI_DEX_FAULT##*/} == inactive && $# == 1 && $1 == "$TP_DEX_CONF_DIR" ]]; then touch "$TP_CI_DEX_FAULT/fail-restore"; exit 1; fi
+if [[ ${TP_CI_DEX_FAULT##*/} == autorestart && $# == 1 && $1 == "$TP_DEX_CONF_DIR" ]]; then
+  echo active >"$TP_CI_DEX_FAULT/state"; echo 303 >"$TP_CI_DEX_FAULT/pid"
+  cp -- "$TP_DEX_CONF_DIR/keys.env" "$TP_CI_DEX_FAULT/loaded"; touch "$TP_CI_DEX_FAULT/fail-restore"; exit 1
+fi
 exec /usr/bin/sync "$@"
 SH
 chmod 700 "$fault_bin/"{systemctl,mv,sync}
-for fault in active inactive stop-error; do
+for fault in active inactive autorestart stop-error; do
   fault_dir="$tmp/$fault"; mkdir "$fault_dir"; cp -p -- "$tmp/keys.set" "$TP_DEX_CONF_DIR/keys.env"
   if [[ $fault == inactive ]]; then echo inactive >"$fault_dir/state"; echo 0 >"$fault_dir/pid"
   else echo active >"$fault_dir/state"; echo 101 >"$fault_dir/pid"; fi
@@ -642,7 +648,7 @@ for fault in active inactive stop-error; do
   retained=$(cat "$fault_dir/backup")
   check "账户原件恢复失败（$fault）时报告目录并保留完整私有原件" '[[ $status -ne 0 && $(stat -c %a "$retained") == 700 ]] && grep -Fq "$retained" "$tmp/out" && cmp -s "$tmp/keys.set" "$retained/.dex-keys.original"'
   case "$fault" in
-    active) check '回滚失败终止已载入候选账户的进程' 'cmp -s "$fault_dir/loaded" "$TP_DEX_CONF_DIR/keys.env" && ! cmp -s "$fault_dir/loaded" "$tmp/keys.set" && [[ -f "$fault_dir/stop" && $(cat "$fault_dir/pid") == 0 ]] && grep -q "已停止候选 DEX 服务" "$tmp/out"' ;;
+    active|autorestart) check "回滚失败终止已载入候选账户的进程（$fault）" 'cmp -s "$fault_dir/loaded" "$TP_DEX_CONF_DIR/keys.env" && ! cmp -s "$fault_dir/loaded" "$tmp/keys.set" && [[ -f "$fault_dir/stop" && $(cat "$fault_dir/pid") == 0 ]] && grep -q "已停止候选 DEX 服务" "$tmp/out"' ;;
     inactive) check '原来已停的 DEX 不被启动或干预' '[[ ! -e "$fault_dir/loaded" && ! -e "$fault_dir/stop" && $(cat "$fault_dir/state") == inactive ]]' ;;
     stop-error) check '停止失败如实报告候选仍未确认停止' '[[ -f "$fault_dir/stop" && $(cat "$fault_dir/state") == active ]] && grep -q "未能确认候选 DEX 服务已停止（ActiveState=active，MainPID=202）" "$tmp/out" && ! grep -q "已停止候选 DEX 服务" "$tmp/out"' ;;
   esac

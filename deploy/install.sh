@@ -121,7 +121,6 @@ config_backup_names=()
 config_backup_present=()
 restore_failed=0
 dex_keys_applied=0
-dex_candidate_restart=0
 # What the backup undoes, for the messages: 导入, 设置密码 or both.
 backup_what=''
 interrupted=0
@@ -139,8 +138,13 @@ mark_dex_restart() {
   fi
 }
 stop_unrestored_dex() {
-  ((dex_candidate_restart)) || return 0
+  ((dex_keys_applied)) || return 0
+  [[ "$TEST_MODE" != 1 ]] || return 0
   local state pid stopped=0
+  # A systemd restart can load the candidate as soon as the file is replaced, before our own restart.
+  state=$(systemctl show -p ActiveState --value "$DEX") || state=''
+  pid=$(systemctl show -p MainPID --value "$DEX") || pid=''
+  if [[ "$state" == inactive && "$pid" == 0 ]]; then return 0; fi
   if steady systemctl stop "$DEX"; then stopped=1; fi
   state=$(systemctl show -p ActiveState --value "$DEX") || state=''
   pid=$(systemctl show -p MainPID --value "$DEX") || pid=''
@@ -185,9 +189,8 @@ restore_import() {
     if ((!dex_had_keys)) || [[ -f "$backup_dir/.dex-keys.original" ]]; then
       replace_saved_file "$backup_dir/.dex-keys.original" "$DEX_KEYS_FILE" && sync "$DEX_CONF_DIR" || failed+=("$DEX_KEYS_FILE")
     else failed+=("$backup_dir/.dex-keys.original"); fi
-    dex_keys_applied=0
   fi
-  if ((${#failed[@]} == 0)); then dex_candidate_restart=0; log "已恢复${backup_what}前的配置文件。"; return 0; fi
+  if ((${#failed[@]} == 0)); then dex_keys_applied=0; log "已恢复${backup_what}前的配置文件。"; return 0; fi
   restore_failed=1
   stop_unrestored_dex
   printf '恢复%s前的配置失败：%s。恢复目录已保留在 %s，请以 root 核对原件与清单后恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
@@ -1540,7 +1543,6 @@ restart_checked_dex() {
   local before=''
   [[ -f "$3" && -r "$3" ]] || return 1
   if dex_unit_takes_keys "$3"; then before=$(dex_file_generation) || return 1; else [[ $? == 1 ]] || return 1; fi
-  if ((dex_keys_applied)); then dex_candidate_restart=1; fi
   steady systemctl restart "$DEX" && healthy_dex "$1" "$2" || return 1
   if [[ -z "$before" ]]; then
     # An earlier release can run while an account file is retained for a subsequent upgrade.

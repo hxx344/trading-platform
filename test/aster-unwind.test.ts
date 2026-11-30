@@ -8,6 +8,7 @@ import { AsterClient, RequestBudget } from '../src/aster/client.ts';
 import { AsterOrderError, AsterTradingConnector, limitOrderReport, orderStreamUpdate } from '../src/aster/trading.ts';
 import { createAsterDepthStream, DEPTH_STREAM_BASE, type AsterDepthStream } from '../src/aster/depth-stream.ts';
 import { createAsterUnwind } from '../src/aster/unwind.ts';
+import { openUnwindStore } from '../src/aster/unwind-store.ts';
 import type { SocketLike } from '../src/service/stream.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createExecutorServer } from '../src/http.ts';
@@ -866,9 +867,14 @@ test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈�
       ? json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: add(stalePosLong, '20'), positionAmt: add(stalePosLong, '20'), entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '350', updateTime: lag.fake.clockNow }])
       : json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${lag.fake.posShort}`, positionAmt: `-${lag.fake.posShort}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: lag.fake.clockNow }]);
     lag.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply);
-    await lagEngine.tick(); // L054 detects stale lagged positionRisk even >10s after lastSceneAt, retries cleanly on next tick!
+    await lagEngine.tick(); // L054 detects stale lagged positionRisk even >10s after lastSceneAt and enters 3s backoff!
+    const riskCallsDuringBackoff = lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
     lag.advance(1_500);
-    await lagEngine.tick(); // now positionRisk reflects post-fill qty and commits cleanly!
+    await lagEngine.tick(); // within 3s lag backoff: MUST NOT hammer positionRisk every 1s
+    assert.equal(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskCallsDuringBackoff);
+    lag.advance(1_600);
+    await lagEngine.tick(); // >= 3s elapsed: positionRisk reflects post-fill qty and commits cleanly!
+    assert.ok(lag.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length > riskCallsDuringBackoff);
     const t = lagEngine.views.state('xau').activeTask!;
     assert.equal(t.status, 'running');
     assert.equal(t.sellLong.filledQty, '100');
@@ -1505,5 +1511,727 @@ test('HIDDEN 隐藏单瞬时吃单：发单在途盘口跳穿直接成交时正�
   } finally {
     engine.close();
     ctx.cleanup();
+  }
+});
+
+test('0 成交撤单、WS 先达竞态与 HTTP 200 EXPIRED 不误触发 refreshScene；真实成交必须重读现场', async () => {
+  const ctx = setupUnwind();
+  ctx.fake.extAsk = '44.20';
+  const engine = ctx.makeEngine();
+  try {
+    const pv = await engine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 3_000 }, SESSION);
+    engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await engine.tick(); // places sell + buy and caches scene
+
+    const riskCount = () => ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
+    const openCount = () => ctx.fake.calls.filter(c => c.path === '/fapi/v3/openOrders').length;
+    const postCount = () => ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    const pushCanceled = (ord: { clientOrderId: string; orderId?: number | null; side: 'BUY' | 'SELL'; positionSide: string; price: string; origQty: string }) => {
+      const account = ord.side === 'SELL' ? LONG.user : SHORT.user;
+      ctx.trading.push(account, {
+        e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow, T: ctx.fake.clockNow,
+        o: { c: ord.clientOrderId, i: ord.orderId ?? 900_000_099, s: 'XAGUSD1', S: ord.side, ps: ord.positionSide, p: ord.price, q: ord.origQty, z: '0', ap: '0', X: 'CANCELED', T: ctx.fake.clockNow },
+      });
+    };
+    const cancelBookZero = (clientOrderId: string) => {
+      const ord = ctx.fake.bookOrders.get(clientOrderId)!;
+      ord.status = 'CANCELED';
+      ord.updateTime = ctx.fake.clockNow;
+      ctx.fake.orders.set(clientOrderId, { ...ord });
+      ctx.fake.syncOpenOrders();
+      return ord;
+    };
+
+    // 1. Plain 0-fill REST reprice cancel -> zero scene reads, immediate same-tick replacement!
+    let r0 = riskCount(), o0 = openCount(), p0 = postCount();
+    ctx.advance(3_500); // < SCENE_REFRESH_MS (15_000)
+    ctx.fake.extBid = '44.03';
+    ctx.fake.extAsk = '44.20';
+    await engine.tick();
+    assert.equal(riskCount(), r0);
+    assert.equal(openCount(), o0);
+    assert.equal(postCount(), p0 + 1);
+
+    // 2. WS CANCELED (0-fill) arrives BEFORE DELETE REST response, BEFORE -2011, and BEFORE DELETE 500 error!
+    // (a) WS wins ahead of DELETE 200:
+    ctx.advance(3_500);
+    ctx.fake.extBid = '44.04';
+    const buyA = engine.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    r0 = riskCount(); o0 = openCount(); p0 = postCount();
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      const ord = cancelBookZero(call.params.origClientOrderId!);
+      pushCanceled(ord);
+      return json(ord);
+    });
+    await engine.tick();
+    assert.equal(riskCount(), r0);
+    assert.equal(openCount(), o0);
+    assert.equal(postCount(), p0 + 1);
+    assert.equal(engine.views.state('xau').activeTask!.status, 'running');
+
+    // (b) WS wins ahead of DELETE -2011: must NOT run extra GET /fapi/v3/order or refreshScene!
+    ctx.advance(3_500);
+    ctx.fake.extBid = '44.05';
+    r0 = riskCount(); o0 = openCount(); p0 = postCount();
+    let getOrdAtDelete = 0;
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      getOrdAtDelete = ctx.fake.calls.filter(c => c.method === 'GET' && c.path === '/fapi/v3/order').length;
+      const ord = cancelBookZero(call.params.origClientOrderId!);
+      pushCanceled(ord);
+      return json({ code: -2011, msg: 'Unknown order sent.' }, 400);
+    });
+    await engine.tick();
+    assert.equal(ctx.fake.calls.filter(c => c.method === 'GET' && c.path === '/fapi/v3/order').length, getOrdAtDelete);
+    assert.equal(riskCount(), r0);
+    assert.equal(openCount(), o0);
+    assert.equal(postCount(), p0 + 1);
+
+    // (c) WS wins ahead of DELETE 500 error: must treat as settled, NOT increment cancels or halt!
+    ctx.advance(5_000); // > 15s total -> refreshes scene cleanly to reset window
+    ctx.fake.extBid = '44.06';
+    await engine.tick();
+    let lastSceneTickAt = ctx.fake.clockNow;
+    ctx.advance(3_100);
+    ctx.fake.extBid = '44.07';
+    r0 = riskCount(); o0 = openCount(); p0 = postCount();
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      const ord = cancelBookZero(call.params.origClientOrderId!);
+      pushCanceled(ord);
+      return json({ code: -1000, msg: 'temp cancel error' }, 500);
+    });
+    await engine.tick();
+    assert.equal(riskCount(), r0);
+    assert.equal(openCount(), o0);
+    assert.equal(postCount(), p0 + 1);
+    assert.equal(engine.views.state('xau').activeTask!.status, 'running');
+    assert.ok(buyA); // kept active chain cleanly
+
+    // 3. HTTP 200 EXPIRED (0-fill) from POST and 0-fill settleOneOrder CANCELED must NOT delete lastSceneReadAt!
+    ctx.advance(3_100);
+    ctx.fake.extBid = '44.08';
+    r0 = riskCount();
+    ctx.fake.script('POST /fapi/v3/order', call => json({
+      clientOrderId: call.params.newClientOrderId, orderId: 900_999_001, symbol: 'XAGUSD1',
+      side: call.params.side, positionSide: call.params.positionSide, price: call.params.price,
+      origQty: call.params.quantity, executedQty: '0', avgPrice: '0', status: 'EXPIRED', timeInForce: 'GTX',
+      updateTime: ctx.fake.clockNow,
+    }));
+    await engine.tick(); // cancels old buy & POST replacement returns HTTP 200 EXPIRED (0-fill)
+    ctx.advance(3_100); // still < 15s since last scene read!
+    await engine.tick(); // MUST NOT trigger refreshScene for 0-fill EXPIRED, places replacement cleanly
+    assert.equal(riskCount(), r0);
+
+    // Also test settleOneOrder returning 0-fill CANCELED (after -2011 without prior WS push) -> zero scene refresh!
+    ctx.advance(3_100);
+    ctx.fake.extBid = '44.09';
+    ctx.fake.extAsk = '44.20';
+    p0 = postCount();
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      cancelBookZero(call.params.origClientOrderId!);
+      return json({ code: -2011, msg: 'Unknown order sent.' }, 400);
+    });
+    await engine.tick(); // settleOneOrder queries GET /fapi/v3/order -> CANCELED (0-fill) -> replaces immediately
+    assert.equal(riskCount(), r0);
+    assert.ok(postCount() > p0);
+
+    // 4. Contrast: partial fill pushed via WS during DELETE MUST trigger refreshScene & skip same-tick placement!
+    ctx.advance(3_100);
+    ctx.fake.extBid = '44.10';
+    ctx.fake.extAsk = '44.20';
+    // Reset scene window first if needed so we know refreshScene below is caused specifically by partial fill.
+    if (ctx.fake.clockNow - lastSceneTickAt >= 12_000) {
+      await engine.tick();
+      lastSceneTickAt = ctx.fake.clockNow;
+      ctx.advance(3_100);
+      ctx.fake.extBid = '44.11';
+    }
+    r0 = riskCount();
+    p0 = postCount();
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      const ord = ctx.fake.fillRestingOrder(call.params.origClientOrderId!, '25', undefined);
+      ctx.trading.push(ord.accountId, {
+        e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow, T: ctx.fake.clockNow,
+        o: { c: ord.clientOrderId, i: ord.orderId, s: ord.symbol, S: ord.side, ps: ord.positionSide, p: ord.price, q: ord.origQty, z: '25', ap: ord.price, X: 'PARTIALLY_FILLED', T: ctx.fake.clockNow },
+      });
+      ord.status = 'CANCELED';
+      ctx.fake.orders.set(ord.clientOrderId, { ...ord });
+      ctx.fake.syncOpenOrders();
+      return json(ord);
+    });
+    await engine.tick();
+    assert.equal(postCount(), p0); // aborted same-tick placement due to fill!
+    ctx.advance(500);
+    await engine.tick();
+    assert.ok(riskCount() > r0); // genuine fill DID force refreshScene!
+  } finally {
+    engine.close();
+    ctx.cleanup();
+  }
+});
+
+test('窄间距与 1-tick 盘口抖动零误撤、真实 >=2-tick 跌落立即急撤；Phase A 不因未改单对侧理论价假冲突', async () => {
+  const ctx = setupUnwind();
+  const wsSockets: FakeDepthSocket[] = [];
+  let wsSeq = 1;
+  const depthStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => ctx.fake.clockNow,
+    connect: url => {
+      const socket = new FakeDepthSocket(url);
+      wsSockets.push(socket);
+      queueMicrotask(() => socket.emit('open'));
+      return socket;
+    },
+    log: () => undefined,
+  });
+  const pushWs = (bid: string, ask: string) => {
+    wsSockets.at(-1)!.emit('message', JSON.stringify({
+      e: 'depthUpdate', E: ctx.fake.clockNow, T: ctx.fake.clockNow, s: 'XAGUSD1', u: wsSeq++,
+      b: [[bid, '2000'], [sub(bid, '0.02'), '1000']],
+      a: [[ask, '2000'], [add(ask, '0.02'), '1000']],
+    }));
+  };
+  ctx.fake.posLong = '1000';
+  ctx.fake.posShort = '1000';
+  ctx.fake.extBid = '43.79';
+  ctx.fake.extAsk = '43.84';
+  ctx.fake.syncPositions();
+  const engine = ctx.makeEngine({ depthStream });
+  try {
+    const pv = await engine.views.preview({ ...DEFAULT_BODY, improveTicks: 2, minGapTicks: 1, clipQty: '100', maxImbalanceQty: '200', intervalMs: 5_000 }, SESSION);
+    engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    pushWs('43.79', '43.84');
+
+    let stopLoop = false;
+    const loopDone = engine.loop({
+      stopped: () => stopLoop,
+      pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    });
+    try {
+      for (let i = 0; i < 40; i++) {
+        if (engine.views.state('xau').activeOrders.filter(o => o.state === 'open').length === 2) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      // Quotes on 43.79/43.84 with improveTicks=2 -> buy 43.81, sell 43.82.
+      const openSell = engine.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+      const openBuy = engine.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+      assert.equal(openBuy.price, '43.81');
+      assert.equal(openSell.price, '43.82');
+
+      const deletesBefore = ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+      // Push 1-tick micro-jitters (including 43.80/43.84 where theoretical buy=43.82 touches resting sell=43.82, and 43.78/43.84):
+      // within minRestMs, buy does not move -> sell MUST NOT false-cancel on theoretical buy=43.82!
+      ctx.advance(400);
+      ctx.fake.extBid = '43.80';
+      ctx.fake.extAsk = '43.84';
+      pushWs('43.80', '43.84');
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      ctx.advance(400);
+      ctx.fake.extBid = '43.78';
+      ctx.fake.extAsk = '43.84';
+      pushWs('43.78', '43.84');
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      ctx.advance(400);
+      ctx.fake.extBid = '43.79';
+      ctx.fake.extAsk = '43.83';
+      pushWs('43.79', '43.83');
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      assert.equal(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, deletesBefore);
+
+      // Push >= 2-tick adverse drop (43.77/43.82 -> want buy=43.79, 2 ticks below resting 43.81) -> wakes & cancels immediately!
+      ctx.advance(400);
+      ctx.fake.extBid = '43.77';
+      ctx.fake.extAsk = '43.82';
+      pushWs('43.77', '43.82');
+      for (let i = 0; i < 40; i++) {
+        if (ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deletesBefore) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.ok(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deletesBefore);
+      assert.equal(ctx.fake.stpViolations.length, 0);
+    } finally {
+      stopLoop = true;
+      engine.beginStop();
+      await loopDone;
+    }
+  } finally {
+    engine.close();
+    ctx.cleanup();
+  }
+});
+
+test('额度与限流错误进入 5 秒退避，退避期不刷请求；人工暂停/结束立即解除退避并撤单', async () => {
+  const ctx = setupUnwind({ limit: 150, reserve: 50 }); // normal ceiling = 100
+  const wsSockets: FakeDepthSocket[] = [];
+  let wsSeq = 1;
+  const depthStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => ctx.fake.clockNow,
+    connect: url => {
+      const socket = new FakeDepthSocket(url);
+      wsSockets.push(socket);
+      queueMicrotask(() => socket.emit('open'));
+      return socket;
+    },
+    log: () => undefined,
+  });
+  const engine = ctx.makeEngine({ depthStream });
+  try {
+    const pv = await engine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 2_000 }, SESSION);
+    engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    await engine.tick(); // places resting orders and warms scene
+
+    // Exhaust normal ceiling (100) via budget token consumption so next unwind call hits budget limit cleanly.
+    const remToExhaust = 100 - ctx.budget.state().usedLastMinute;
+    if (remToExhaust > 0) assert.equal(ctx.budget.take(remToExhaust, 'normal'), null);
+
+    ctx.advance(3_000);
+    ctx.fake.extBid = '43.95';
+    ctx.fake.extAsk = '44.00';
+    await engine.tick(); // hits budget error -> enters 5s backoff
+    assert.match(engine.views.state('xau').activeTask!.reason ?? '', /额度已用完/);
+
+    const callsInBackoff = ctx.fake.calls.length;
+    // WS urgent push and repeated ticks within 5s MUST NOT fire REST calls.
+    ctx.advance(2_000);
+    wsSockets.at(-1)!.emit('message', JSON.stringify({
+      e: 'depthUpdate', E: ctx.fake.clockNow, T: ctx.fake.clockNow, s: 'XAGUSD1', u: wsSeq++,
+      b: [['43.80', '2000']], a: [['43.85', '2000']],
+    }));
+    await engine.tick();
+    assert.equal(ctx.fake.calls.length, callsInBackoff);
+
+    // Advance past 5s backoff (and minute window rolls past 60s so budget refills) -> auto recovers cleanly!
+    ctx.advance(60_000);
+    await engine.tick();
+    assert.ok(ctx.fake.calls.length > callsInBackoff);
+    assert.equal(engine.views.state('xau').activeTask!.status, 'running');
+
+    // Verify operator pause/cancel bypasses active 5s task backoff immediately even before 5s expires.
+    const ctx2 = setupUnwind({ limit: 150, reserve: 50 }); // normal ceiling = 100
+    const eng2 = ctx2.makeEngine();
+    try {
+      const pv2 = await eng2.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 2_000 }, SESSION);
+      eng2.views.start({ requestId: randomUUID(), previewId: pv2.previewId }, SESSION);
+      await eng2.tick();
+      const fillTo99 = 99 - ctx2.budget.state().usedLastMinute;
+      if (fillTo99 > 0) assert.equal(ctx2.budget.take(fillTo99, 'normal'), null);
+
+      // Advance 58s (> 15s scene refresh, still holds t=0 budget usage inside 60s sliding window) -> refreshScene hits ceiling -> 5s backoff until 63s.
+      ctx2.advance(58_000);
+      await eng2.tick();
+      assert.match(eng2.views.state('xau').activeTask!.reason ?? '', /额度已用完/);
+
+      // Advance 2.5s (t = 60.5s): t=0 budget already slid out (available again!), while task backoff [58s..63s] still blocks running ticks.
+      ctx2.advance(2_500);
+      const callsBeforeSkip = ctx2.fake.calls.length;
+      await eng2.tick();
+      assert.equal(ctx2.fake.calls.length, callsBeforeSkip);
+
+      // Operator pause immediately clears backoff inside [58s..63s] and cancels orders on the very next tick!
+      eng2.views.pause(eng2.views.state('xau').activeTask!.id, { requestId: randomUUID() }, SESSION);
+      assert.equal(eng2.views.state('xau').activeTask!.status, 'pausing');
+      await eng2.tick();
+      assert.ok(ctx2.fake.calls.length > callsBeforeSkip);
+      assert.equal(eng2.views.state('xau').activeTask!.status, 'paused');
+
+      // Resume from paused clears any stale backoff and resumes cleanly.
+      eng2.views.resume(eng2.views.state('xau').recentTasks.concat(eng2.views.state('xau').activeTask ?? []).find(t => t.status === 'paused')!.id, { requestId: randomUUID() }, SESSION);
+      assert.equal(eng2.views.state('xau').activeTask!.status, 'running');
+      await eng2.tick();
+      assert.equal(eng2.views.state('xau').activeOrders.filter(o => o.state === 'open').length, 2);
+    } finally {
+      eng2.close();
+      ctx2.cleanup();
+    }
+  } finally {
+    engine.close();
+    ctx.cleanup();
+  }
+});
+
+test('R3 审查补充回归：持仓滞后期间存活挂单保护撤单、-2011 转查 WS 竞态、403/429 限流退避与 loop 调度', async () => {
+  // 1. P1 regression: during 3s sceneRetryAfter with an active opposite order still open,
+  //    benign ticks skip refreshScene & placement, while WS adverse jump immediately triggers Phase A cancel without placing new orders!
+  const p1Ctx = setupUnwind();
+  const wsSockets: FakeDepthSocket[] = [];
+  let wsSeq = 1;
+  const depthStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => p1Ctx.fake.clockNow,
+    connect: url => {
+      const socket = new FakeDepthSocket(url);
+      wsSockets.push(socket);
+      queueMicrotask(() => socket.emit('open'));
+      return socket;
+    },
+    log: () => undefined,
+  });
+  const pushWs = (bid: string, ask: string) => {
+    wsSockets.at(-1)!.emit('message', JSON.stringify({
+      e: 'depthUpdate', E: p1Ctx.fake.clockNow, T: p1Ctx.fake.clockNow, s: 'XAGUSD1', u: wsSeq++,
+      b: [[bid, '2000'], [sub(bid, '0.02'), '1000']],
+      a: [[ask, '2000'], [add(ask, '0.02'), '1000']],
+    }));
+  };
+  p1Ctx.fake.posLong = '200';
+  p1Ctx.fake.posShort = '200';
+  p1Ctx.fake.extBid = '44.02';
+  p1Ctx.fake.extAsk = '44.10';
+  p1Ctx.fake.syncPositions();
+  const p1Engine = p1Ctx.makeEngine({ depthStream });
+  try {
+    const pv = await p1Engine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 5_000 }, SESSION);
+    p1Engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    pushWs('44.02', '44.10');
+    await p1Engine.tick(); // places openSell @ 44.09 and openBuy @ 44.03
+
+    const openBuy = p1Engine.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    const preFillShort = p1Ctx.fake.posShort;
+    const done = p1Ctx.fake.fillRestingOrder(openBuy.clientOrderId, openBuy.quantity, openBuy.price);
+    p1Ctx.trading.push(SHORT.user, {
+      e: 'ORDER_TRADE_UPDATE', E: p1Ctx.fake.clockNow, T: p1Ctx.fake.clockNow,
+      o: { c: done.clientOrderId, i: done.orderId, s: done.symbol, S: done.side, ps: done.positionSide, p: done.price, q: done.origQty, z: done.executedQty, ap: done.avgPrice, X: 'FILLED', T: p1Ctx.fake.clockNow },
+    });
+    const lagReply = (call: { params: Record<string, string> }) => call.params.user === SHORT.user
+      ? json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${preFillShort}`, positionAmt: `-${preFillShort}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: p1Ctx.fake.clockNow }])
+      : json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: p1Ctx.fake.posLong, positionAmt: p1Ctx.fake.posLong, entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '350', updateTime: p1Ctx.fake.clockNow }]);
+    p1Ctx.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply);
+    await p1Engine.tick(); // hits hasLag -> sets sceneRetryAfter = now + 3_000 while openSell @ 44.09 stays resting!
+
+    const riskInBackoff = p1Ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
+    const postInBackoff = p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    const delInBackoff = p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+
+    // Benign tick at +1000ms skips refreshScene & skips placement while keeping openSell protected.
+    p1Ctx.advance(1_000);
+    await p1Engine.tick();
+    assert.equal(p1Ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskInBackoff);
+    assert.equal(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postInBackoff);
+    assert.equal(p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, delInBackoff);
+
+    // Within remaining 3s sceneRetryAfter window, run real loop() and push WS crossing extBid >= openSell (44.09)!
+    // MUST wake immediately and cancel openSell in Phase A, while STILL blocking Step 5 placement until >3s!
+    let stopP1Loop = false;
+    const p1Loop = p1Engine.loop({
+      stopped: () => stopP1Loop,
+      pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 40));
+      p1Ctx.advance(500);
+      p1Ctx.fake.extBid = '44.10';
+      p1Ctx.fake.extAsk = '44.16';
+      pushWs('44.10', '44.16');
+      for (let i = 0; i < 30; i++) {
+        if (p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delInBackoff) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(p1Ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > delInBackoff);
+      assert.equal(p1Ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, riskInBackoff);
+      assert.equal(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postInBackoff);
+    } finally {
+      stopP1Loop = true;
+      p1Engine.beginStop();
+      await p1Loop;
+    }
+
+    // After >3s elapses, tick() refreshes fresh positionRisk cleanly and resumes placing orders.
+    p1Ctx.advance(2_000);
+    p1Engine.close();
+    const p1Engine2 = p1Ctx.makeEngine();
+    try {
+      const taskId = p1Engine2.views.state('xau').activeTask!.id;
+      if (p1Engine2.views.state('xau').activeTask!.status !== 'running') {
+        p1Engine2.views.resume(taskId, { requestId: randomUUID() }, SESSION);
+      }
+      await p1Engine2.tick();
+      assert.ok(p1Ctx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length > riskInBackoff);
+      assert.ok(p1Ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length > postInBackoff);
+    } finally {
+      p1Engine2.close();
+    }
+  } finally {
+    p1Engine.close();
+    p1Ctx.cleanup();
+  }
+
+  // 2. P2-1 regression: cancelOneOrder gets -2011 -> during async queryOrder inside settleOneOrder, WS 0-fill CANCELED arrives ->
+  //    MUST settle in same tick and place replacement immediately with zero refreshScene!
+  const raceCtx = setupUnwind();
+  raceCtx.fake.posLong = '500';
+  raceCtx.fake.posShort = '500';
+  raceCtx.fake.extBid = '44.02';
+  raceCtx.fake.extAsk = '44.20';
+  raceCtx.fake.syncPositions();
+  const raceEng = raceCtx.makeEngine();
+  try {
+    const pv = await raceEng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 5_000 }, SESSION);
+    raceEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await raceEng.tick();
+
+    const risk0 = raceCtx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length;
+    const post0 = raceCtx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    raceCtx.advance(1_000); // < intervalMs (5s) -> Step 1 does NOT call GET /order
+    raceCtx.fake.extBid = '44.00'; // 2-tick adverse drop triggers immediate Phase A cancel
+    raceCtx.fake.script('DELETE /fapi/v3/order', call => {
+      const ord = raceCtx.fake.bookOrders.get(call.params.origClientOrderId!)!;
+      ord.status = 'CANCELED';
+      ord.updateTime = raceCtx.fake.clockNow;
+      raceCtx.fake.orders.set(ord.clientOrderId, { ...ord });
+      raceCtx.fake.syncOpenOrders();
+      return json({ code: -2011, msg: 'Unknown order sent.' }, 400);
+    });
+    raceCtx.fake.script('GET /fapi/v3/order', call => {
+      const ord = raceCtx.fake.bookOrders.get(call.params.origClientOrderId!)!;
+      // WS 0-fill CANCELED arrives right inside settleOneOrder's async queryOrder while inFlightCancels is active!
+      raceCtx.trading.push(ord.accountId, {
+        e: 'ORDER_TRADE_UPDATE', E: raceCtx.fake.clockNow, T: raceCtx.fake.clockNow,
+        o: { c: ord.clientOrderId, i: ord.orderId, s: ord.symbol, S: ord.side, ps: ord.positionSide, p: ord.price, q: ord.origQty, z: '0', ap: '0', X: 'CANCELED', T: raceCtx.fake.clockNow },
+      });
+      return json({ ...ord, executedQty: '0', avgPrice: '0', status: 'NEW' });
+    });
+    await raceEng.tick();
+    assert.equal(raceCtx.fake.calls.filter(c => c.path === '/fapi/v3/positionRisk').length, risk0);
+    assert.equal(raceCtx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, post0 + 1);
+  } finally {
+    raceEng.close();
+    raceCtx.cleanup();
+  }
+
+  // 3. P2-2 + P2-3 regression:
+  //    (a) placeOneOrder hitting budget not-sent stops same-round opposite placement (no spam) and sets 5s backoff (~5000ms loop wait)
+  //    (b) HTTP 403 does NOT reset unknownMissingReads (L093) and triggers 5s backoff when hit in placeOneOrder
+  //    (c) cancelOneOrder hitting HTTP 429/-1003 does NOT consume MAX_CANCEL_ATTEMPTS, enters backoff, and >60s cap still halts cleanly
+  //    (d) loop() nextWaitMs() ~5000ms (rateLimit) / ~3000ms (sceneRetryAfter) and cancel() clears backoff immediately
+  const limCtx = setupUnwind({ limit: 150, reserve: 50 }); // normal ceiling = 100
+  const limSockets: FakeDepthSocket[] = [];
+  const limWs = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => limCtx.fake.clockNow,
+    connect: url => {
+      const sock = new FakeDepthSocket(url);
+      limSockets.push(sock);
+      queueMicrotask(() => sock.emit('open'));
+      return sock;
+    },
+    log: () => undefined,
+  });
+  const pushLimWs = (bid: string, ask: string, seq: number) => {
+    limSockets.at(-1)!.emit('message', JSON.stringify({
+      e: 'depthUpdate', E: limCtx.fake.clockNow, T: limCtx.fake.clockNow, s: 'XAGUSD1', u: seq,
+      b: [[bid, '2000']], a: [[ask, '2000']],
+    }));
+  };
+  limCtx.fake.posLong = '500';
+  limCtx.fake.posShort = '500';
+  limCtx.fake.syncPositions();
+  const limEng = limCtx.makeEngine({ depthStream: limWs });
+  try {
+    const pv = await limEng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 2_000 }, SESSION);
+    limEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await new Promise(resolve => setImmediate(resolve));
+    pushLimWs('44.02', '44.10', 1);
+
+    // 1st tick: script 1st POST (sellLong) -> HTTP 200 EXPIRED (0-fill), 2nd POST (buyShort) -> rests normally.
+    // Result: scene cached & fresh, sellLong open slot empty ready for placeOneOrder!
+    limCtx.fake.script('POST /fapi/v3/order', call => json({
+      clientOrderId: call.params.newClientOrderId, orderId: 900_888_001, symbol: 'XAGUSD1',
+      side: call.params.side, positionSide: call.params.positionSide, price: call.params.price,
+      origQty: call.params.quantity, executedQty: '0', avgPrice: '0', status: 'EXPIRED', timeInForce: 'GTX',
+      updateTime: limCtx.fake.clockNow,
+    }));
+    await limEng.tick();
+    assert.equal(limEng.views.state('xau').activeOrders.filter(o => o.state === 'open').length, 1);
+
+    // (a) Exhaust remaining budget cleanly to 100 -> WS depth is fresh (0 REST weight) + scene fresh ->
+    //     placeOneOrder(sellLong) hits not-sent, triggers 5s backoff and writes no extra not-sent spam!
+    const rem = 100 - limCtx.budget.state().usedLastMinute;
+    if (rem > 0) assert.equal(limCtx.budget.take(rem, 'normal'), null);
+    await limEng.tick();
+    assert.match(limEng.views.state('xau').activeTask!.reason ?? '', /额度已用完/);
+    assert.equal(limEng.views.state('xau').activeOrders.filter(o => o.state === 'not-sent').length, 1);
+
+    // Verify nextWaitMs reports 5000ms while rateLimitUntil is active!
+    const waitRate = limEng.nextWaitMs();
+    assert.ok(waitRate >= 4_500 && waitRate <= 5_000, `expected ~5000ms rate-limit backoff, got ${waitRate}`);
+
+    // Also verify loop() waits > 200ms while in 5s backoff and wakes immediately on operator cancel() without sleeping 5s!
+    let loopStopped = false;
+    const cancelWakeStart = Date.now();
+    const cancelLoopDone = limEng.loop({ stopped: () => loopStopped, pause: () => Promise.resolve() });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    // Note: loop() ran initial tick() while still in 5s backoff -> zero new REST orders, now sleeping inside pauseFor(5000).
+    assert.equal(limEng.views.state('xau').activeOrders.filter(o => o.state === 'not-sent').length, 1);
+    loopStopped = true;
+    limEng.beginStop();
+    await cancelLoopDone;
+    assert.ok(Date.now() - cancelWakeStart < 1_500);
+    limEng.close();
+
+    // Re-open on same dir after beginStop()/shutdown() to verify (b)(c)(d) cleanly!
+    limCtx.advance(61_000); // roll budget window before restarting so shutdown's pausing order cancels to paused
+    const limEng2 = limCtx.makeEngine({ depthStream: limWs });
+    try {
+      await limEng2.tick(); // pausing -> paused cleanly once residual buyShort cancels
+      const tid = limEng2.views.state('xau').activeTask!.id;
+      limEng2.views.resume(tid, { requestId: randomUUID() }, SESSION);
+
+      // (b) Next tick places sellLong -> script HTTP 403 -> marks unknown + enters 5s backoff!
+      pushLimWs('44.02', '44.10', 2);
+      limCtx.fake.script('POST /fapi/v3/order', () => json({ msg: 'Forbidden' }, 403));
+      await limEng2.tick();
+      const u403 = limEng2.views.state('xau').activeOrders.find(o => o.state === 'unknown')!;
+      assert.ok(u403);
+      assert.match(limEng2.views.state('xau').activeTask!.reason ?? '', /HTTP 403/);
+      assert.ok(limEng2.nextWaitMs() >= 4_500 && limEng2.nextWaitMs() <= 5_000);
+
+      // Advance past 30s gateway cooldown (HTTP 403 cooldown=30s) & 15s min unknown age:
+      // 1st -2013 read sets unknownMissingReads=1; intermediate GET HTTP 403 MUST NOT reset unknownMissingReads!
+      limCtx.advance(31_000);
+      await limEng2.tick(); // 1st -2013 read -> unknownMissingReads=1
+      limCtx.fake.script('GET /fapi/v3/order', () => json({ msg: 'Forbidden' }, 403));
+      await limEng2.tick(); // 403 must keep unknownMissingReads=1 (and enters 5s backoff + 30s cooldown)
+      limCtx.advance(31_000);
+      pushLimWs('44.02', '44.10', 3);
+      await limEng2.tick(); // 2nd -2013 read immediately settles to not-created & places replacement sellLong!
+      assert.equal(limEng2.views.state('xau').activeOrders.find(o => o.clientOrderId === u403.clientOrderId)!.state, 'not-created');
+
+      // (c) cancelOneOrder hitting HTTP 429/-1003 does NOT increment cancels, enters backoff, and >60s cap halts cleanly;
+      //     and operator cancel() clears backoff immediately! Keep extAsk unchanged (44.10) so Phase A cancels ONLY buyFor429!
+      const buyFor429 = limEng2.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+      limCtx.advance(3_000);
+      limCtx.fake.extBid = '43.90';
+      limCtx.fake.extAsk = '44.10';
+      pushLimWs('43.90', '44.10', 4);
+      limCtx.fake.script('DELETE /fapi/v3/order', () => json({ code: -1003, msg: 'Too many requests' }, 429));
+      await limEng2.tick();
+      const after429Ord = limEng2.views.state('xau').activeOrders.find(o => o.clientOrderId === buyFor429.clientOrderId)!;
+      assert.equal(after429Ord.state, 'canceling');
+      assert.match(after429Ord.note ?? '', /撤单因限流待重试/);
+      assert.match(limEng2.views.state('xau').activeTask!.reason ?? '', /429|-1003/);
+      const checkStore = openUnwindStore(limCtx.dir);
+      try {
+        assert.equal(checkStore.getOrder(buyFor429.clientOrderId)!.cancels, 0);
+      } finally {
+        checkStore.close();
+      }
+
+      // Within 60s cap (after 5s backoff -> hits client cooldown not-sent), keeps canceling; past 60s -> bounded halt!
+      limCtx.advance(6_000);
+      await limEng2.tick();
+      assert.equal(limEng2.views.state('xau').activeTask!.status, 'running');
+      limCtx.advance(56_000);
+      await limEng2.tick();
+      assert.equal(limEng2.views.state('xau').activeTask!.status, 'halted');
+
+      // (d) Operator cancel() clears backoff (nextWaitMs drops back to 1000ms) and finishes after cooldown ends.
+      limCtx.advance(185_000);
+      limEng2.views.cancel(limEng2.views.state('xau').activeTask!.id, { requestId: randomUUID() }, SESSION);
+      assert.equal(limEng2.nextWaitMs(), 1_000);
+      await limEng2.tick();
+      assert.equal(limEng2.views.state('xau').activeTask, null);
+      assert.equal(limEng2.views.state('xau').recentTasks[0]!.status, 'canceled');
+    } finally {
+      limEng2.close();
+    }
+  } finally {
+    limEng.close();
+    limCtx.cleanup();
+  }
+
+  // Dedicated nextWaitMs check for 3s sceneRetryAfter when no open orders remain.
+  const lagWaitCtx = setupUnwind();
+  lagWaitCtx.fake.posLong = '100';
+  lagWaitCtx.fake.posShort = '100';
+  lagWaitCtx.fake.syncPositions();
+  const lagWaitEng = lagWaitCtx.makeEngine();
+  try {
+    const pv = await lagWaitEng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 2_000 }, SESSION);
+    lagWaitEng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await lagWaitEng.tick();
+    const open = lagWaitEng.views.state('xau').activeOrders.filter(o => o.state === 'open');
+    const preShort = lagWaitCtx.fake.posShort;
+    for (const o of open) {
+      const done = lagWaitCtx.fake.fillRestingOrder(o.clientOrderId, o.quantity, o.price);
+      lagWaitCtx.trading.push(o.leg === 'sellLong' ? LONG.user : SHORT.user, {
+        e: 'ORDER_TRADE_UPDATE', E: lagWaitCtx.fake.clockNow, T: lagWaitCtx.fake.clockNow,
+        o: { c: done.clientOrderId, i: done.orderId, s: done.symbol, S: done.side, ps: done.positionSide, p: done.price, q: done.origQty, z: done.executedQty, ap: done.avgPrice, X: 'FILLED', T: lagWaitCtx.fake.clockNow },
+      });
+    }
+    const lagReply = (call: { params: Record<string, string> }) => call.params.user === SHORT.user
+      ? json([{ symbol: 'XAGUSD1', positionSide: 'SHORT', amount: `-${preShort}`, positionAmt: `-${preShort}`, entryPrice: '43.76', markPrice: '44.05', unRealizedProfit: '-390', updateTime: lagWaitCtx.fake.clockNow }])
+      : json([{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: '0', positionAmt: '0', entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '0', updateTime: lagWaitCtx.fake.clockNow }]);
+    lagWaitCtx.fake.script('GET /fapi/v3/positionRisk', lagReply, lagReply);
+    await lagWaitEng.tick(); // hits hasLag with 0 open orders -> enters 3s sceneRetryAfter
+    const waitLag = lagWaitEng.nextWaitMs();
+    assert.ok(waitLag >= 2_500 && waitLag <= 3_000, `expected ~3000ms lag backoff, got ${waitLag}`);
+  } finally {
+    lagWaitEng.close();
+    lagWaitCtx.cleanup();
+  }
+
+  // 4. R2 P2 regression: on 5th -2013 read with lagged openOrders returning stillOpen, WS settlement during openOrders
+  //    MUST prevent false haltTask and settle cleanly without waiting!
+  const q5Ctx = setupUnwind();
+  q5Ctx.fake.posLong = '300';
+  q5Ctx.fake.posShort = '300';
+  q5Ctx.fake.extBid = '44.02';
+  q5Ctx.fake.extAsk = '44.20';
+  q5Ctx.fake.syncPositions();
+  const q5Eng = q5Ctx.makeEngine();
+  try {
+    const pv = await q5Eng.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200', intervalMs: 2_000 }, SESSION);
+    q5Eng.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await q5Eng.tick(); // t=0: places sell + buy
+    const buyOrd = q5Eng.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    const buyBook = q5Ctx.fake.bookOrders.get(buyOrd.clientOrderId)!;
+
+    // 4 consecutive -2013 reads while openOrders stays stillOpen -> queries increments to 4 (< 5).
+    for (let i = 0; i < 4; i++) {
+      q5Ctx.advance(2_100);
+      q5Ctx.fake.script('GET /fapi/v3/order', call => call.params.origClientOrderId === buyOrd.clientOrderId
+        ? json({ code: -2013, msg: 'Order does not exist.' }, 400)
+        : json(q5Ctx.fake.orders.get(call.params.origClientOrderId!)!));
+      // When buy is checked first or second, script handles both calls cleanly.
+      q5Ctx.fake.script('GET /fapi/v3/order', call => call.params.origClientOrderId === buyOrd.clientOrderId
+        ? json({ code: -2013, msg: 'Order does not exist.' }, 400)
+        : json(q5Ctx.fake.orders.get(call.params.origClientOrderId!)!));
+      await q5Eng.tick();
+    }
+    assert.equal(q5Eng.views.state('xau').activeTask!.status, 'running');
+
+    // 5th -2013 read: openOrdersFor returns lagged stillOpen=[buyBook] while pushing WS 0-fill CANCELED mid-flight!
+    q5Ctx.advance(2_100);
+    q5Ctx.fake.script('GET /fapi/v3/order', call => call.params.origClientOrderId === buyOrd.clientOrderId
+      ? json({ code: -2013, msg: 'Order does not exist.' }, 400)
+      : json(q5Ctx.fake.orders.get(call.params.origClientOrderId!)!));
+    q5Ctx.fake.script('GET /fapi/v3/order', call => call.params.origClientOrderId === buyOrd.clientOrderId
+      ? json({ code: -2013, msg: 'Order does not exist.' }, 400)
+      : json(q5Ctx.fake.orders.get(call.params.origClientOrderId!)!));
+    q5Ctx.fake.script('GET /fapi/v3/openOrders', () => {
+      q5Ctx.trading.push(SHORT.user, {
+        e: 'ORDER_TRADE_UPDATE', E: q5Ctx.fake.clockNow, T: q5Ctx.fake.clockNow,
+        o: { c: buyBook.clientOrderId, i: buyBook.orderId, s: buyBook.symbol, S: buyBook.side, ps: buyBook.positionSide, p: buyBook.price, q: buyBook.origQty, z: '0', ap: '0', X: 'CANCELED', T: q5Ctx.fake.clockNow },
+      });
+      return json([{
+        symbol: buyBook.symbol, clientOrderId: buyBook.clientOrderId, orderId: buyBook.orderId,
+        side: buyBook.side, positionSide: buyBook.positionSide, price: buyBook.price,
+        origQty: buyBook.origQty, executedQty: '0', status: 'NEW',
+      }]);
+    });
+    await q5Eng.tick();
+    const tAfter = q5Eng.views.state('xau').activeTask!;
+    assert.equal(tAfter.status, 'running');
+    assert.equal(q5Eng.views.state('xau').activeOrders.find(o => o.clientOrderId === buyOrd.clientOrderId)!.state, 'canceled');
+  } finally {
+    q5Eng.close();
+    q5Ctx.cleanup();
   }
 });

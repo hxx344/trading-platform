@@ -225,7 +225,31 @@ test('改单迟滞判断：不利移动、踩线或间距冲突立即撤单；�
     oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
   }) ?? '', /追近/);
 
-  // Adverse drop (resting 44.05 while want fell to 44.03) -> cancel immediately regardless of age.
+  // 1-tick adverse move without crossing opposite BBO or violating anti-STP -> hold within minRestMs, re-quote after minRestMs.
+  assert.equal(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 1_000, now, minRestMs: 3_000,
+    want: { price: '44.02', quantity: '300' }, extBid: '44.01', extAsk: '44.10',
+    oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
+  }), null);
+  assert.match(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 3_100, now, minRestMs: 3_000,
+    want: { price: '44.02', quantity: '300' }, extBid: '44.01', extAsk: '44.10',
+    oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
+  }) ?? '', /外移且已满最小挂单时长/);
+
+  // 1-tick move that crosses opposite BBO (buy >= extAsk or sell <= extBid) -> cancel immediately regardless of age.
+  assert.match(shouldCancelOpenOrder({
+    side: 'buy', orderPrice: '44.03', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
+    want: { price: '44.02', quantity: '300' }, extBid: '44.01', extAsk: '44.03',
+    oppositeOrderPrice: '44.09', oppositeWantPrice: '44.09', minGapTicks: 1, tickSize: '0.01',
+  }) ?? '', /立即撤单/);
+  assert.match(shouldCancelOpenOrder({
+    side: 'sell', orderPrice: '44.03', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
+    want: { price: '44.04', quantity: '300' }, extBid: '44.03', extAsk: '44.10',
+    oppositeOrderPrice: '44.01', oppositeWantPrice: '44.01', minGapTicks: 1, tickSize: '0.01',
+  }) ?? '', /立即撤单/);
+
+  // >= 2-tick adverse drop (resting 44.05 while want fell to 44.03) -> cancel immediately regardless of age.
   assert.match(shouldCancelOpenOrder({
     side: 'buy', orderPrice: '44.05', remainingQty: '300', createdAt: now - 100, now, minRestMs: 3_000,
     want: { price: '44.03', quantity: '300' }, extBid: '44.02', extAsk: '44.10',

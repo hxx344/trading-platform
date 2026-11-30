@@ -33,7 +33,7 @@ const refusedWith = (pattern: RegExp) => (error: unknown) => error instanceof Co
 test('服务配置：默认值、预留额度与配对校验；密钥文件须覆盖用到的账户', () => {
   const config = parseServiceConfig(configRaw());
   assert.equal(config.port, 4720);
-  assert.deepEqual(config.budget, { limitPerMinute: 600, adlReserve: 100 });
+  assert.deepEqual(config.budget, { limitPerMinute: 1200, adlReserve: 200 });
   assert.deepEqual(config.pairs[0]!.transfer, { ...DEFAULT_TRANSFER_CONFIG });
   assert.throws(() => parseServiceConfig({ ...configRaw(), secretsFile: 'relative.json' }), /绝对路径/);
   assert.throws(() => parseServiceConfig(configRaw([{ id: 'p1', main: 'main', long: 'a', short: 'a' }])), /三个不同/);

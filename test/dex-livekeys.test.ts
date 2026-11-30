@@ -230,19 +230,39 @@ test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败
     await tick();
     assert.equal(calls, 2, '刚补核过不重复');
 
-    // 被取代的较晚拒绝：后台补核 R 在途时重新启用（S）取代它；R 先返回拒绝，更早记住的成功也不能再用。
+    const entropyProblem = () => engine.views.orderBench().venues.find(v => v.venue === 'entropy')?.venueProblem ?? null;
+    // 被取代的拒绝先到：后台补核 R 在途时重新启用（S）取代它；R 先返回拒绝，记住的成功不能再用，拒绝之前发出的 S 成功也不记下。
     const prepared = await engine.entropyAgentGuard();
     time += 30_000; mode = 'hold';
     await tick();
     const later = enable(); await settle();
     assert.equal(held.length, 2);
     prepared();
+    time += 1;
     held[0]!(true); await settle();
-    assert.throws(prepared, /失效或过期/);
+    assert.throws(prepared, /失效或过期/, '被取代的拒绝作废记住的成功');
+    assert.equal(entropyProblem(), null, '被取代的拒绝不设失败状态');
     held[1]!(false);
     assert.equal((await later).status, 200);
-    (await engine.entropyAgentGuard())();
     mode = 'ok';
+    let before = calls;
+    (await engine.entropyAgentGuard())();
+    assert.equal(calls, before + 1, '拒绝之前发出的成功不记下，下单当场重新核对');
+    // 被取代的拒绝后到：取代者 S 先成功并记下，R 的拒绝随后到达，S 的成功同样作废。
+    time += 30_000; mode = 'hold'; held.length = 0;
+    await tick();
+    const later2 = enable(); await settle();
+    assert.equal(held.length, 2);
+    held[1]!(false);
+    assert.equal((await later2).status, 200);
+    const fromS = await engine.entropyAgentGuard();
+    fromS();
+    held[0]!(true); await settle();
+    assert.throws(fromS, /失效或过期/, '取代者已记下的成功也被随后到达的拒绝作废');
+    assert.equal(entropyProblem(), null);
+    mode = 'ok'; before = calls;
+    (await engine.entropyAgentGuard())();
+    assert.equal(calls, before + 1);
 
     assert.equal((await settings({ on: false })).status, 200);
     const off = calls;

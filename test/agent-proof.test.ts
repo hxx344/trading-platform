@@ -114,3 +114,15 @@ test('在途的是别的凭据时当场核对；记录时刻晚于此刻（时�
   t.cache.record(t.state.key!, 1, t.state.t + 5_000, valid);
   assert.equal(t.cache.usable(t.state.key!), false);
 });
+
+test('观测到拒绝之后，在它之前发出的核对成功不再记下；之后发出的照常记下', () => {
+  const s = setup(), key = s.state.key!;
+  s.cache.record(key, 1, 900, valid);
+  assert.equal(s.cache.usable(key), true);
+  s.cache.deny(1_000);
+  assert.equal(s.cache.usable(key), false);
+  s.cache.record(key, 1, 999, valid);
+  assert.equal(s.cache.usable(key), false, '拒绝之前发出的成功不记下');
+  s.cache.record(key, 1, 1_000, valid);
+  assert.equal(s.cache.usable(key), true);
+});

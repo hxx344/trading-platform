@@ -20,6 +20,8 @@ interface Proof<K> { key: K; revision: number | undefined; at: number; requireVa
 export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, refreshMs }: { freshMs: number; refreshMs: number }) {
   let proof: Proof<K> | null = null;
   let flight: { key: K; verified: Promise<() => void> } | null = null;
+  /** 最近一次明确拒绝被观测到的时刻：在它之前发出的成功不再记下（L209）。 */
+  let deniedAt = -Infinity;
 
   function usable(key: K): Proof<K> | null {
     const hit = proof;
@@ -43,8 +45,12 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
 
   return {
     /** 现用凭据一次成功的核对；at 是那次核对发出前的时刻。 */
-    record(key: K, revision: number | undefined, at: number, requireValid: () => void): void { proof = { key, revision, at, requireValid }; },
+    record(key: K, revision: number | undefined, at: number, requireValid: () => void): void {
+      proof = at < deniedAt ? null : { key, revision, at, requireValid };
+    },
     clear(): void { proof = null; },
+    /** 观测到明确拒绝：清掉记住的结果，此刻之前发出的核对即使随后成功也不再记下。 */
+    deny(at: number): void { proof = null; deniedAt = Math.max(deniedAt, at); },
     /** 登记一次现用凭据的核对在途，结束后自动撤下。 */
     track(key: K, verified: Promise<() => void>): void {
       const entry = { key, verified };

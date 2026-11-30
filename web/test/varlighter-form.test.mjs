@@ -383,7 +383,7 @@ test('live exec form round-trips with server readLiveExecSettings and formats tr
   const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && key !== 'stopConfirmMs'));
   assert.deepEqual(parseLiveExec(liveExecForm(v118Exec), liveExecFields(v118Exec)), { ok: true, value: v118Exec }, 'v0.118 字段集合原样提交，不夹带新键');
   // 比 v0.118 更旧的服务连旧 6 键也没有。
-  const oldExec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && !['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps'].includes(key)));
+  const oldExec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && !['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps', 'stopConfirmMs'].includes(key)));
   assert.deepEqual(liveExecFields(oldExec).map(field => field.key), ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'maxLeverage']);
   assert.equal(liveExecFields(DEFAULT_LIVE_EXEC).length, LIVE_EXEC_FIELDS.length);
   assert.deepEqual(parseLiveExec(liveExecForm(oldExec), liveExecFields(oldExec)), { ok: true, value: oldExec });

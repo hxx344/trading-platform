@@ -399,20 +399,18 @@ export const filterAccountFunding = (funding: readonly AccountFunding[], filter:
 export function selectedEquitySeries(
   view: Pick<AccountsView, 'venues' | 'equityCurve' | 'equityComplete'>,
   filter: AccountVenueFilter,
-): { points: { t: number; value: number }[]; complete: boolean; currency: string } {
-  if (filter === 'all') {
-    return {
-      points: view.equityCurve.map(item => ({ t: item.t, value: item.equity })),
-      complete: view.equityComplete,
-      currency: 'USD',
-    };
-  }
+): { points: { t: number; value: number | null }[]; complete: boolean; currency: string } {
   const venue = view.venues.find(item => item.venue === filter);
-  const points = (venue?.equityCurve ?? []).map(item => ({ t: item.t, value: item.equity }));
+  const curve = filter === 'all' ? view.equityCurve : venue?.equityCurve ?? [];
+  const points: { t: number; value: number | null }[] = [];
+  for (const item of curve) {
+    if (item.gapBefore !== undefined) points.push({ t: item.gapBefore, value: null });
+    points.push({ t: item.t, value: item.equity });
+  }
   return {
     points,
-    complete: points.length >= 2,
-    currency: venue?.collateralAsset ?? 'USDC',
+    complete: filter === 'all' ? view.equityComplete : (venue?.equityCoverage?.samples ?? curve.length) >= 2,
+    currency: filter === 'all' ? 'USD' : venue?.collateralAsset ?? 'USDC',
   };
 }
 

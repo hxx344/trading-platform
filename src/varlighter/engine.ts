@@ -20,6 +20,7 @@ import { LEAD_DB_FILE } from './lead-store.ts';
 import { createTickRecorder, directTickSink, workerTickSink } from './recorder.ts';
 import { TICK_DB_FILE, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
+import { accountCurve, sampleEquity, sampleExtrema } from './account-curves.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
 import { KEY_VENUES, configuredVenues, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
@@ -2053,57 +2054,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     return { markPrice: null, markEstimated: false };
   }
 
-  function downsampleCurve<T>(points: readonly T[], max: number): T[] {
-    if (max <= 0) return [];
-    if (points.length <= max) return [...points];
-    if (max === 1) return [points.at(-1)!];
-    const result: T[] = [points[0]!];
-    const step = (points.length - 1) / (max - 1);
-    for (let index = 1; index < max - 1; index++) result.push(points[Math.round(index * step)]!);
-    result.push(points.at(-1)!);
-    return result;
-  }
-
-  function buildCombinedEquityCurve(
-    configured: readonly KeyVenue[],
-    byVenue: ReadonlyMap<KeyVenue, readonly { t: number; equity: number }[]>,
-    maxPoints = ACCOUNT_CURVE_POINTS_MAX,
-  ): { points: { t: number; equity: number }[]; complete: boolean } {
-    if (!configured.length) return { points: [], complete: false };
-    if (configured.length === 1) {
-      const single = byVenue.get(configured[0]!) ?? [];
-      return { points: downsampleCurve(single, maxPoints), complete: single.length >= 2 };
-    }
-    const allTimes: number[] = [];
-    for (const venue of configured) {
-      const list = byVenue.get(venue) ?? [];
-      if (!list.length) return { points: [], complete: false };
-      for (const point of list) allTimes.push(point.t);
-    }
-    allTimes.sort((a, b) => a - b);
-    const rounds: number[] = [];
-    for (const t of allTimes) {
-      const prev = rounds.at(-1);
-      if (prev !== undefined && t - prev <= 30_000) rounds[rounds.length - 1] = t;
-      else rounds.push(t);
-    }
-    const cursors = new Map<KeyVenue, number>(configured.map(venue => [venue, -1]));
-    const points: { t: number; equity: number }[] = [];
-    for (const t of rounds) {
-      let sum = 0, ok = true;
-      for (const venue of configured) {
-        const list = byVenue.get(venue)!;
-        let idx = cursors.get(venue)!;
-        while (idx + 1 < list.length && list[idx + 1]!.t <= t) idx++;
-        cursors.set(venue, idx);
-        const point = idx >= 0 ? list[idx]! : null;
-        if (!point || t - point.t > ACCOUNT_STALE_MS) { ok = false; break; }
-        sum += point.equity;
-      }
-      if (ok) points.push({ t, equity: sum });
-    }
-    return { points: downsampleCurve(points, maxPoints), complete: points.length >= 2 };
-  }
 
   const boundedInt = (raw: unknown, name: string, min: number, max: number, fallback: number): number => {
     if (raw === undefined || raw === null || raw === '') return fallback;
@@ -2154,6 +2104,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       const hasTradingKey = !keysRead?.problem && Boolean(keysRead?.keys[venue]) && (!accounts[venue] || (venue === 'entropy' ? keysRead?.keys.entropy?.address === accounts.entropy?.address : keysRead?.keys[venue]?.accountIndex === accounts[venue]?.accountIndex));
       const rawCurve = isConf && hash ? store.accountSnapshots(venue, hash, cutoff).map(row => ({ t: row.at, equity: row.equity })) : [];
       curveByVenue.set(venue, rawCurve);
+      const singleCurve = accountCurve([rawCurve], ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
       const histSnap = hist?.snapshot ?? null;
       const historyAt = hist?.at ?? null;
       const historyStale = isConf ? !(historyAt !== null && time - historyAt <= ACCOUNT_HISTORY_STALE_MS) : false;
@@ -2186,8 +2137,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
         tradesTruncated: histSnap?.tradesTruncated ?? false,
         fundingTruncated: histSnap?.fundingTruncated ?? false,
         summary,
-        equityCurve: downsampleCurve(rawCurve, pointsLimit),
-        pnlCurve: downsampleCurve(histSnap?.pnlSeries ?? [], pointsLimit),
+        equityCurve: sampleEquity(singleCurve.points, pointsLimit),
+        equityCoverage: singleCurve.coverage,
+        pnlCurve: sampleExtrema(histSnap?.pnlSeries ?? [], pointsLimit, point => point.at, point => point.pnlUsd),
       });
 
       if (snap) {
@@ -2229,7 +2181,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     const feeList = withHistory.filter(item => !item.tradesError && item.summary.feeUsd !== null);
     const realizedList = withHistory.filter(item => !item.tradesError && item.summary.realizedPnlUsd !== null);
     const fundingSummaryList = withHistory.filter(item => !item.fundingError && item.summary.fundingUsd !== null);
-    const combinedCurve = buildCombinedEquityCurve(configured, curveByVenue, pointsLimit);
+    const combinedCurve = accountCurve(configured.map(venue => curveByVenue.get(venue) ?? []), ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
     const liveData = liveTrader?.view() ?? null;
     const elapsedSinceRefresh = time - lastManualRefreshAt;
     const cooldownMs = elapsedSinceRefresh >= 0 && elapsedSinceRefresh < ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS
@@ -2275,8 +2227,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       positions: positionsList,
       trades: tradesList.slice(0, tradesLimit),
       funding: fundingList.slice(0, fundingLimit),
-      equityCurve: combinedCurve.points,
-      equityComplete: combinedCurve.complete,
+      equityCurve: sampleEquity(combinedCurve.points, pointsLimit),
+      equityCoverage: combinedCurve.coverage,
+      equityComplete: combinedCurve.coverage.samples >= 2,
       liveTrades: includeLive ? (liveData?.trades ?? []) : [],
       venueNames: VENUE_NAMES,
     };

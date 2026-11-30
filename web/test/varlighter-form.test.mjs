@@ -246,6 +246,8 @@ test('accounts tab helpers: route, filters, series selection and formatting', ()
   const trades = [{ venue: 'lighter', id: '1' }, { venue: 'rh', id: '2' }];
   const funding = [{ venue: 'rh', id: 'f1' }, { venue: 'entropy', id: 'f2' }];
   assert.equal(filterAccountPositions(positions, 'all').length, 2);
+  const broken = selectedEquitySeries({ equityComplete: true, venues: [], equityCurve: [{ t: 10, equity: 0 }, { t: 30, equity: 3, gapBefore: 20 }] }, 'all');
+  assert.deepEqual(broken.points, [{ t: 10, value: 0 }, { t: 20, value: null }, { t: 30, value: 3 }]);
   assert.deepEqual(filterAccountPositions(positions, 'entropy').map(x => x.symbol), ['io:NVDA']);
   assert.deepEqual(filterAccountTrades(trades, 'lighter').map(x => x.id), ['1']);
   assert.deepEqual(filterAccountFunding(funding, 'rh').map(x => x.id), ['f1']);

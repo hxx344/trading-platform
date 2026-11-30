@@ -1,6 +1,7 @@
 // DEX 价差模块（原 Var/Lighter）各接口的应答结构（docs/varlighter.md 第 9 节、docs/dexspread.md 第 6 节）。只有类型，引擎按这些类型返回，
 // 页面按这些类型读取；不引用 node 模块，前端类型检查可以直接导入。
 import type { KeyVenue } from '../dex/keys.ts';
+import type { CurveCoverage, EquityPoint } from './account-curves.ts';
 import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade } from './accounts.ts';
 import type { BacktestResult } from './backtest.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
@@ -242,7 +243,8 @@ export interface VenueAccountView {
   tradesTruncated: boolean;
   fundingTruncated: boolean;
   summary: AccountHistorySummary;
-  equityCurve: { t: number; equity: number }[];
+  equityCurve: EquityPoint[];
+  equityCoverage?: CurveCoverage;
   pnlCurve: AccountPnlPoint[];
 }
 
@@ -285,7 +287,8 @@ export interface AccountsView {
   positions: VenuePositionView[];
   trades: AccountTrade[];
   funding: AccountFunding[];
-  equityCurve: { t: number; equity: number }[];
+  equityCurve: EquityPoint[];
+  equityCoverage?: CurveCoverage;
   equityComplete: boolean;
   liveTrades: LivePosition[];
   venueNames: Record<VenueId, string>;

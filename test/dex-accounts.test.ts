@@ -7,7 +7,28 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DexAccountsState } from '../src/dex/keys.ts';
+import { accountCurve, sampleEquity, sampleExtrema } from '../src/varlighter/account-curves.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
+
+test('权益采样保留同桶的回撤和峰值，低点数仍保留缺口，盈亏按自身读数采样', () => {
+  const minute = 60_000;
+  const values = [100, 50, 180, 110, 105, 99, 107, 100];
+  const list = values.map((equity, i) => ({ t: i * 5 * minute, equity }));
+  assert.deepEqual(sampleEquity(list, 4).map(p => p.equity), [100, 50, 180, 100]);
+  assert.deepEqual(sampleEquity(list, 1), [list.at(-1)]);
+  assert.deepEqual(sampleEquity(list, 0), []);
+  const pnl = list.map(p => ({ at: p.t, pnlUsd: p.equity - 100 }));
+  assert.deepEqual(sampleExtrema(pnl, 4, p => p.at, p => p.pnlUsd).map(p => p.pnlUsd), [0, -50, 80, 0]);
+  const slow = list.filter((_, i) => i !== 3 && i !== 4);
+  for (const series of [[slow], [list, slow], [slow, slow]]) {
+    const curve = accountCurve(series, 3 * minute, 5 * minute);
+    assert.equal(curve.coverage.gaps, 1);
+    assert.deepEqual(curve.coverage.lastGap, { from: 10 * minute, to: 25 * minute });
+    const [first, last] = sampleEquity(curve.points, 2);
+    assert.equal(first?.t, 0);
+    assert.ok(last && last.gapBefore! > 10 * minute && last.gapBefore! < 25 * minute);
+  }
+});
 import { readTokenAllows, readTokenScope } from '../src/read-token.ts';
 import {
   ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS, ACCOUNT_SNAPSHOT_GAP_MS, ACCOUNT_STALE_MS, createVarLighterEngine,

@@ -103,7 +103,7 @@ const VALUE_LAYERS: PlotLayer[] = [{ kind: 'line', key: 'value', color: 'var(--a
 const EQUITY_MARGIN = { top: 12, right: 104, bottom: 30 };
 /** 账户权益或盈亏折线图（悬停查看单点读数）。 */
 export function EquityLineChart({ points, label, valueLabel = '账户权益', formatValue, currency, zeroRef = false }: {
-  points: readonly { t: number; value: number }[];
+  points: readonly { t: number; value: number | null }[];
   label: string;
   valueLabel?: string;
   formatValue: (value: number) => string;
@@ -113,7 +113,8 @@ export function EquityLineChart({ points, label, valueLabel = '账户权益', fo
   const rows = useMemo(() => points.map(point => ({ time: point.t, value: point.value })), [points]);
   if (rows.length < 2) return null;
   const from = rows[0]!.time, to = rows.at(-1)!.time;
-  const values = rows.map(row => row.value);
+  const values = rows.flatMap(row => row.value === null ? [] : [row.value]);
+  if (!values.length) return null;
   const low = zeroRef ? Math.min(0, ...values) : Math.min(...values);
   const high = zeroRef ? Math.max(0, ...values) : Math.max(...values);
   const axis = niceAxis(low, high);
@@ -125,5 +126,5 @@ export function EquityLineChart({ points, label, valueLabel = '账户权益', fo
   return <SvgPlot rows={rows} xDomain={[from, to > from ? to : from + 60_000]} yDomain={axis.domain} yTicks={axis.ticks}
     yTick={value => formatTick(Math.abs(value) < step / 1e6 ? 0 : value)} xTick={timeTick(to - from)}
     layers={VALUE_LAYERS} references={zeroRef ? [{ y: 0, color: 'var(--surface-6)' }] : []} margin={currency ? EQUITY_MARGIN : MARGIN} height={200} label={label}
-    tooltip={row => { const item = row as { time: number; value: number }; return <div className="vl-tip"><b>{stampText(item.time)}</b><span>{valueLabel}</span><span>{formatValue(item.value)}</span></div>; }} />;
+    tooltip={row => { const item = row as { time: number; value: number | null }; return <div className="vl-tip"><b>{stampText(item.time)}</b><span>{valueLabel}</span><span>{item.value === null ? '缺少同期快照' : formatValue(item.value)}</span></div>; }} />;
 }

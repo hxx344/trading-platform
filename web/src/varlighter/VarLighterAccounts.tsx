@@ -75,6 +75,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
   const trades = filterAccountTrades(data.trades, filter);
   const funding = filterAccountFunding(data.funding, filter);
   const equitySeries = selectedEquitySeries(data, filter);
+  const coverage = filter === 'all' ? data.equityCoverage : selectedVenue?.equityCoverage;
   const pnlSeries = selectedVenuePnlCurve(data, filter);
   const activeChart = chartKind === 'pnl' && pnlSeries ? pnlSeries : null;
   const busy = write.busy !== null || data.refreshing;
@@ -194,6 +195,10 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
           : equitySeries.points.length >= 2
             ? <div className="vl-chart small"><EquityLineChart points={equitySeries.points} label="账户权益走势" valueLabel="账户权益" formatValue={v => formatCurrencyAmount(v, equitySeries.currency)} currency={equitySeries.currency} /></div>
             : <TableEmpty>{filter === 'all' && data.totals.configured > 1 && !equitySeries.complete ? '需要所有已配置场所至少 2 次同轮快照才绘制合计权益曲线（可点上方单个场所查看）' : '至少 2 个账户快照后显示走势曲线（服务每 5 分钟记录一次）'}</TableEmpty>}
+        {!activeChart && coverage && coverage.from !== null && coverage.to !== null ? <p className="vl-note">
+          快照覆盖 {stampText(coverage.from)} 至 {stampText(coverage.to)}（{coverage.samples} 个有效时点）。
+          {coverage.lastGap ? `期间有 ${coverage.gaps} 段缺测，最近一段为 ${stampText(coverage.lastGap.from)} 至 ${stampText(coverage.lastGap.to)}。` : ''}
+        </p> : null}
       </section>
 
       <section className="panel" aria-label="交易与盈亏汇总">

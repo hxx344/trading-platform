@@ -55,7 +55,7 @@ function parseReceipt(raw: unknown, hash: string, operator: string): Receipt | n
 /** 读一次账户与全部未结清交易的回执，并把能下结论的结清。传输失败或应答无效时抛出，库不变。 */
 export async function settleOpen(rpc: RpcClient, store: MevStore, operator: string, now: number, timeoutMs?: number): Promise<SettleResult> {
   const pending = store.openTxs();
-  const legacy = pending.length < 16 ? store.legacyGroups() : [];
+  const legacy = store.legacyGroups();
   const open = [...pending, ...legacy];
   const outcomes = await rpc.batch([
     { method: 'eth_blockNumber', params: [] },

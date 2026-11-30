@@ -306,6 +306,23 @@ test('旧账本逐原哈希复核：nonce 已用时，规范链可能是本笔�
   }
 });
 
+test('升级时同 nonce 已有 16 条过期替换，观察模式仍推进更早的旧账核对', async t => {
+  const s = setup(t);
+  await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const first = s.store.openTxs()[0]!;
+  s.chain.mine(first.hash, 'success');
+  s.store.settleTx(first.hash, 'success', first.createdAt, { block: s.chain.state.block, profit: 0n });
+  for (let i = 1; i <= 16; i++) {
+    const hash = '0x' + i.toString(16).padStart(64, '0');
+    s.store.recordTx({ ...first, hash, nonce: 1, deadlineBlock: 900 });
+    s.store.setTxStatus(hash, 'expired');
+  }
+  await s.step();
+  assert.equal(s.store.hasLegacyReceipts(), false);
+  assert.equal(s.store.openTxs().length, 16);
+  await s.goLive();
+});
+
 test('回执乱序时按规范 nonce 计算连续回滚，迟到的旧成功不能重置新计数', async t => {
   const s = setup(t);
   await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, maxConsecutiveReverts: 2 } });

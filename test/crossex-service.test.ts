@@ -385,7 +385,7 @@ test('执行锁失效：立即提醒；旧运行时停完后在进程内重建�
     await watch();
     assert.equal(runtime.live, fourth);
     assert.equal(sent.at(-1), 'crossex:lock-foreign');
-    assert.deepEqual(runtime.store.prepare('SELECT owner FROM live_owner WHERE singleton=1').get(), { owner: 'another-instance' });
+    assert.equal((runtime.store.prepare('SELECT owner FROM live_owner WHERE singleton=1').get() as { owner: string }).owner, 'another-instance');
     (views.state(false, false, false) as { live: { reasons: string[] } }).live.reasons.includes('本实例未持有执行锁') || assert.fail('the lost runtime still answers reads');
     runtime.store.prepare('DELETE FROM live_owner').run();
   } finally { await closeCrossex(runtime); rmSync(dir, { recursive: true, force: true }); }

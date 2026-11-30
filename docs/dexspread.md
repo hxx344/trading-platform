@@ -1339,3 +1339,9 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - 分支 CI 手动运行三次，分别在 `a2259ea`（[46244137727](https://github.com/hxx344/trading-platform/actions/runs/46244137727)）、`7efd95b`（[46245124665](https://github.com/hxx344/trading-platform/actions/runs/46245124665)）、`325012e`（[46246080324](https://github.com/hxx344/trading-platform/actions/runs/46246080324)）上，全部通过。测试在 `test/dex-ticks.test.ts`（录制库、写入与清理、主线程缓冲、工作线程写库与起不来后重新拉起、引擎录制与只读视图、库文件损坏），`test/mcp-readonly.test.ts` 与 `test/read-token.test.ts` 补了两个新接口。
 - 三轮独立只读审查（`r3-reviewer`），记录在 [reviews/2026-11-29-dexspread-tick-record.md](reviews/2026-11-29-dexspread-tick-record.md)。
 - 没有验证：真实行情下的写入量、库大小与对事件循环的影响；真实工作线程下应答的时序。登记在 [live-results.md](live-results.md)。
+
+## 31. 实盘账户与测速未决订单
+
+这次 R3 改动涉及实盘凭据、两腿下单意图、成交核对与测速。Entropy 在录入、主动启用和实际发送前通过公开的 `userRole` 核对签名地址的 agent 身份和所属主账户。具名授权查询原账户 `extraAgents.validUntil`，默认授权查询 `webData2.agentAddress/agentValidUntil`。先发其他场所的一腿时，同样先核对 Entropy 对冲资格。两腿持仓和在途订单分别保存账户指纹，允许同一账户轮换 API 密钥。账户变化或旧持仓缺少归属时，执行器停止推进。先在交易所按两腿标的和订单自编号核实并处理敞口，再在实盘页人工结清。[Hyperliquid 账户角色](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-a-users-role) [官方 SDK 的 extra_agents](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py)
+
+每笔测速在发送前独立保存原场所、账户指纹、市场、自编号和委托数量。结果未知和意外成交保留在「待核对测速单」，重启、清空历史和历史滚动均保留对应标的的开仓与测速阻塞。可用原账户核对成交，或在交易所处理完订单及持仓后逐笔人工结清。退回 v0.131.0 前先关闭实盘和测速，逐笔核对并处理所有未决订单和持仓，再停止服务和回退。

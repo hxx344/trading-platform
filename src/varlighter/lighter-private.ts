@@ -30,6 +30,7 @@ export type LighterWsSendResult =
 
 export interface PrivateOrderEvent {
   clientId: number;
+  marketId: number | null;
   outcome: Extract<OrderOutcome, { kind: 'done' }> & { confirmAt: number; confirmSource: 'ws' };
   confirmAt: number;
 }
@@ -465,25 +466,28 @@ export class LighterPrivateStream {
     }
     if (type === 'subscribed/account_all_orders' || type === 'update/account_all_orders') {
       const channel = typeof parsed.channel === 'string' ? parsed.channel : '';
-      if (channel && !channel.startsWith('account_all_orders')) return;
+      if (channel !== `account_all_orders:${this.options.accountIndex}` && channel !== `account_all_orders/${this.options.accountIndex}`) return;
       if (type === 'subscribed/account_all_orders') {
         this.state.subscribed = true;
         this.subscribedAt ??= time;
         this.state.lastError = null;
       }
       const rawOrders = parsed.orders;
-      const groups = Array.isArray(rawOrders) ? [rawOrders] : isRecord(rawOrders) ? Object.values(rawOrders) : [];
-      for (const group of groups) {
+      const groups = Array.isArray(rawOrders) ? [['', rawOrders]] : isRecord(rawOrders) ? Object.entries(rawOrders) : [];
+      for (const [key, group] of groups) {
         if (!Array.isArray(group)) continue;
         for (const row of group) {
           if (!isRecord(row) || !lighterFinal(row.status)) continue;
+          const groupMarket = numberOf(key), rowMarket = numberOf(row.market_index);
+          if (groupMarket !== null && rowMarket !== null && rowMarket !== groupMarket) continue;
+          if (row.owner_account_index !== undefined && numberOf(row.owner_account_index) !== this.options.accountIndex) continue;
           const clientId = numberOf(row.client_order_index);
           const filled = numberOf(row.filled_base_amount);
           const quote = numberOf(row.filled_quote_amount);
           if (clientId === null || !Number.isSafeInteger(clientId) || clientId <= 0) continue;
           if (filled === null || filled < 0) continue;
           const event: PrivateOrderEvent = {
-            clientId,
+            clientId, marketId: rowMarket ?? groupMarket,
             confirmAt: time,
             outcome: {
               kind: 'done',

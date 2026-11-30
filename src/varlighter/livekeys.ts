@@ -3,7 +3,7 @@
 // 页面只能看到「哪个场所已配置」。删除文件或在页面移除即吊销，每次取用都核对文件仍在（L207）。
 // 这里放的应当是不能提币的交易密钥：Lighter 的 API 私钥、Hyperliquid 的 API 钱包（agent）私钥，不是主钱包私钥。
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { addressOf } from '../aster/eip712.ts';
 import { KEY_VENUES, parseEntropyAccount, parseLighterAccount, type DexAccounts, type KeyVenue } from '../dex/keys.ts';
@@ -14,6 +14,11 @@ const VERSION = 1;
 export interface LighterKey { accountIndex: number; apiKeyIndex: number; /** 40 字节，十六进制，不带 0x。 */ privateKey: string }
 export interface EntropyKey { /** 主账户地址（小写）。 */ address: string; /** API 钱包私钥，0x 加 64 位十六进制。 */ privateKey: string }
 export interface LiveKeys { lighter?: LighterKey; rh?: LighterKey; entropy?: EntropyKey }
+/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。 */
+export function accountHashOf(venue: KeyVenue, accounts: DexAccounts): string | null {
+  const raw = venue === 'entropy' ? accounts.entropy?.address.toLowerCase() : accounts[venue]?.accountIndex;
+  return raw === undefined ? null : createHash('sha256').update(`${venue}:${raw}`).digest('hex').slice(0, 16);
+}
 /** 页面能看到的：每个场所是否已配置，不带任何标识。 */
 export type LiveKeysView = Record<KeyVenue, boolean>;
 
@@ -40,7 +45,7 @@ function lighterKey(value: unknown, venue: 'lighter' | 'rh'): LighterKey {
   if (!/^[0-9a-f]{80}$/.test(key)) return fail(`${name} API 私钥须为 80 位十六进制（40 字节）；这是 API 密钥的私钥，不是钱包私钥`);
   return { accountIndex, apiKeyIndex: apiKeyIndex(value.apiKeyIndex, venue), privateKey: key };
 }
-function entropyKey(value: unknown): EntropyKey {
+export function entropyKey(value: unknown): EntropyKey {
   if (!isRecord(value)) return fail('Entropy 凭据格式无效');
   only(value, ['address', 'privateKey'], 'Entropy 凭据');
   let address: string;

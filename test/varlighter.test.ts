@@ -23,7 +23,7 @@ import { MIGRATED_KEY, openVarLighterStore } from '../src/varlighter/store.ts';
 import { AUTO_JITTER_MS, COOLDOWN_KEY, ENTROPY_FEE_DEFAULT_MIGRATED_KEY, LEGACY_UPGRADE, SETTINGS_KEY, createVarLighterEngine, customKey, downsample, readCustomPair, upgradeSettings } from '../src/varlighter/engine.ts';
 import { READ_TOKEN_MAX_BYTES } from '../src/read-token.ts';
 import { localDexForward, openVarLighter, varLighterLoop, varLighterViews } from '../src/dex/host.ts';
-import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { accountHashOf, createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
 
 /** 本文件既有实盘用例验证 v0.118.0 及以前的行为；第 24 节的默认刹车在 dex-live.test.ts 单独覆盖。 */
@@ -2315,7 +2315,7 @@ test('两腿行情流的配对按策略信号驱动实盘（docs/dexspread.md �
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
   store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   // 库里预置的实盘持仓（带开仓时的策略读数）。实际成交的入场价差 40 基点，记下的信号价差 80 基点——判断按实际成交。
-  const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
+  const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, accountHash: accountHashOf(venue, keys.read().keys)!, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
   const held: LivePosition = { id: 'l-1', symbol: key, paperId: 'p-legacy', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openedAt: T0 - 60_000, updatedAt: T0 - 60_000, closedAt: null,
     a: leg('rh', 'sell', 100.4), b: leg('lighter', 'buy', 100), plan: { qty: 1, limit: 100.1 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
     strategy: { notionalUsd: 100, entrySpread: 80, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false, rules: { exitBps: 0, stopBps: 60, maxHoldMinutes: 1440 } } };

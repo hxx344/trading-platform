@@ -52,6 +52,8 @@ export interface VarLighterViews {
   orderBench(): unknown;
   orderBenchStart(body: unknown): unknown;
   orderBenchStop(body: unknown): unknown;
+  orderBenchReconcile(body: unknown): unknown;
+  orderBenchSettle(body: unknown): unknown;
   orderBenchClear(): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
 }
@@ -106,6 +108,8 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     orderBench: () => engine().views.orderBench(),
     orderBenchStart: body => engine().views.orderBenchStart(body),
     orderBenchStop: body => engine().views.orderBenchStop(body),
+    orderBenchReconcile: body => engine().views.orderBenchReconcile(body),
+    orderBenchSettle: body => engine().views.orderBenchSettle(body),
     orderBenchClear: () => engine().views.orderBenchClear(),
     failure(error) {
       if (error instanceof VarLighterError || error instanceof LeadError || error instanceof OrderBenchError) {
@@ -206,9 +210,9 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'settings') return { status: 200, body: views.settings(body) };
     if (method === 'GET' && path === 'live') return { status: 200, body: views.live() };
     // 凭据的请求体带私钥：这里不记、不回显，出错时也只给固定文案。
-    if (method === 'POST' && path === 'live/keys') return { status: 200, body: views.liveKeys(body) };
+    if (method === 'POST' && path === 'live/keys') return { status: 200, body: await views.liveKeys(body) };
     if (method === 'POST' && path === 'live/keys/remove') return { status: 200, body: views.liveKeysRemove(body) };
-    if (method === 'POST' && path === 'live/settings') return { status: 200, body: views.liveSettings(body) };
+    if (method === 'POST' && path === 'live/settings') return { status: 200, body: await views.liveSettings(body) };
     if (method === 'POST' && path === 'live/close') return { status: 200, body: views.liveClose(body) };
     if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body) };
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
@@ -236,6 +240,8 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'GET' && path === 'order-bench') return { status: 200, body: views.orderBench() };
     if (method === 'POST' && path === 'order-bench/start') return { status: 200, body: views.orderBenchStart(body) };
     if (method === 'POST' && path === 'order-bench/stop') return { status: 200, body: views.orderBenchStop(body) };
+    if (method === 'POST' && path === 'order-bench/reconcile') return { status: 200, body: await views.orderBenchReconcile(body) };
+    if (method === 'POST' && path === 'order-bench/settle') return { status: 200, body: await views.orderBenchSettle(body) };
     if (method === 'POST' && path === 'order-bench/clear') return { status: 200, body: views.orderBenchClear() };
   } catch (error) {
     const failure = views.failure(error);

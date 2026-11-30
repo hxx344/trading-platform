@@ -3,7 +3,6 @@
 // 实盘默认关闭，录了凭据、开了总开关后才在启用且勾选实盘的配对上下真实订单；其余配对只采集、算基线与回测。
 // 有 Var 腿的配对跟着每分钟一次的 Var 报价采样（样本时刻 = Var 报价时刻，另一腿回看那一刻的行情流）；两腿都是行情流的配对
 // 由本机每秒检查一次，启用或有持仓的每 5 秒、其余每 20 秒采一条（样本时刻 = 本机采样时刻）。
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
@@ -22,7 +21,7 @@ import { createTickRecorder, directTickSink, workerTickSink } from './recorder.t
 import { TICK_DB_FILE, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
-import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
+import { KEY_VENUES, configuredVenues, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
   bothLive, bucketOf, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
@@ -30,9 +29,9 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LiveError, createLiveTrader, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
-import { LiveKeysError, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
-import { createEntropyTrader, createLighterTrader, scrub, type VenueTrader } from './orders.ts';
+import { createEntropyTrader, createLighterTrader, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
@@ -211,12 +210,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     if (pageProblem) return { accounts: {}, problem: pageProblem };
     if (!Object.keys(page).length) return base;
     return { accounts: { ...(base.problem ? {} : base.accounts), ...page }, problem: null };
-  };
-  const accountHashOf = (venue: KeyVenue, accounts: DexAccounts): string | null => {
-    const entry = accounts[venue];
-    if (!entry) return null;
-    const raw = venue === 'entropy' ? (entry as { address: string }).address.toLowerCase() : String((entry as { accountIndex: number }).accountIndex);
-    return createHash('sha256').update(`${venue}:${raw}`).digest('hex').slice(0, 16);
   };
   const readSeq = new Map<KeyVenue, number>();
   const histSeq = new Map<KeyVenue, number>();
@@ -546,12 +539,22 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     accountHistories.delete(venue);
     lastSnapshotAt.delete(venue);
   }
+  let rejectedAgent: { key: EntropyKey; reason: string } | null = null;
+  async function checkEntropy(key: EntropyKey, signal: AbortSignal) {
+    try { await verifyEntropyAgent(key, fetchImpl, signal, now); rejectedAgent = null; }
+    catch (error) { const reason = error instanceof Error ? error.message : '未能核实 Entropy 授权'; rejectedAgent = { key, reason }; throw new Error(reason); }
+  }
+  function venueProblem(venue: KeyVenue): string | null {
+    if (venue !== 'entropy') return signerProblem();
+    const key = liveKeys?.read().keys.entropy;
+    return key && rejectedAgent && key.address === rejectedAgent.key.address && key.privateKey === rejectedAgent.key.privateKey ? rejectedAgent.reason : null;
+  }
   function traderFor(venue: KeyVenue, keys: LiveKeys): VenueTrader {
     if (traders) return traders(venue, keys);
     const id = JSON.stringify(keys[venue]), hit = traderCache.get(venue);
     if (hit && hit.id === id) return hit.trader;
     let trader: VenueTrader;
-    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now, monoNow, execStream: entropyExecFor() });
+    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now, monoNow, execStream: entropyExecFor(), verifyAgent: checkEntropy });
     else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!), wsSendTx: useWsSendTx });
     traderCache.set(venue, { id, trader });
     return trader;
@@ -559,15 +562,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   let orderBencher: ReturnType<typeof createOrderBencher> | null = null;
   const liveTrader: LiveTrader | null = liveKeys ? createLiveTrader({
     store, keys: liveKeys, now, log, trader: traderFor,
-    venueProblem: venue => venue === 'entropy' ? null : signerProblem(),
+    venueProblem, verifyEntropy: checkEntropy,
     pairOf: key => pairsByKey.get(key),
     quote: leg => {
       const stream = isLive(leg.venue) ? live.get(leg.venue)!.stream : undefined, time = now(), top = stream?.topAt(leg.market.id, time) ?? null;
       return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at, changedAt: stream?.topChangedAt?.(leg.market.id, time) ?? top.at } : null;
     },
     takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
-    account: venue => { const read = accountReads.get(venue); return read && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
-    readAccount: (venue, signal) => fetchAccount(fetchImpl, signal, venue, accountSource().accounts),
+    account: venue => { const read = accountReads.get(venue); return read && read.hash === accountHashOf(venue, liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
+    readAccount: (venue, signal, accounts) => fetchAccount(fetchImpl, signal, venue, accounts),
     privateStreams: () => {
       const out: Partial<Record<'lighter' | 'rh', LighterPrivateStatus>> = {};
       for (const [venue, entry] of privateStreams) out[venue] = entry.stream.status();
@@ -586,9 +589,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     stopped: () => liveStop.signal.aborted,
     wake: delayMs => { const timer = setTimeout(() => { if (!liveStop.signal.aborted) liveTrader?.tick(); }, delayMs); timer.unref?.(); },
     recheck: (symbol, delayMs) => scheduleQuietRecheck(symbol, delayMs),
-    onOrderSent: ({ cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
-      const address = entropyAddress();
-      if (!address) return;
+    onOrderSent: ({ address, cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
       store.saveEntropyOrderLink({
         cloid, accountHash: entropyAccountHashOf(address), positionId, purpose,
         coin: leg.market.coin ?? `io:${leg.symbol}`, assumedFeeBps,
@@ -608,7 +609,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     log,
     fetchImpl,
     trader: traderFor,
-    venueProblem: venue => venue === 'entropy' ? null : signerProblem(),
+    venueProblem,
     markets: venue => live.get(venue)?.markets ?? [],
     market: (venue, symbol) => live.get(venue)?.bySymbol.get(symbol),
     quote: (venue, symbol) => {
@@ -663,31 +664,46 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       deviation: spread && baseline ? deviationToClose(position.direction, spread, baseline.median) : null,
       exitBps: rules.exitBps, stopBps: rules.stopBps, maxHoldMinutes: rules.maxHoldMinutes,
     };
-  }  /** 录入一个场所的凭据：请求体是 { venue, ...该场所的字段 }。应答只说哪些场所已配置。 */
+  }
+  const keyRevision = new Map<KeyVenue, number>();
+  /** 录入一个场所的凭据。Entropy 的授权查询可能与启动测速、开仓或移除凭据并发。 */
   function setLiveKeys(body: unknown) {
     liveOf();
     const venue = venueOf(body), { venue: _venue, ...fields } = body as Record<string, unknown>;
     void _venue;
-    if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再更换凭据`, 409);
-    // 这个场所还有实盘持仓时只能给同一个账户换密钥：换成别的账户，查单、对账、平仓都会落到新账户上，旧账户的持仓就没人管了。
-    const held = liveKeys!.read().keys[venue];
-    if (liveOf().venueInUse(venue) && held) {
-      const same = venue === 'entropy' ? String(fields.address ?? '').trim().toLowerCase() === (held as { address: string }).address : String(fields.accountIndex ?? '').trim() === String((held as { accountIndex: number }).accountIndex);
-      if (!same) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，只能给同一个账户换密钥；要换账户先平掉持仓`, 409);
+    let candidate: LiveKeys;
+    try { candidate = parseLiveKeys({ version: 1, [venue]: fields }); } catch (error) { return liveFailure(error); }
+    const hash = accountHashOf(venue, candidate);
+    function checkBinding() {
+      if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再更换凭据`, 409);
+      for (const position of liveOf().active()) for (const leg of [position.a, position.b]) {
+        if (leg.venue === venue && leg.accountHash !== hash) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
+      }
     }
-    try { liveKeys!.set(venue, fields); } catch (error) { return liveFailure(error); }
-    dropVenueCaches(venue);
-    syncPrivateStreams();
-    scheduleImmediateAccountsRefresh();
-    if (venue === 'entropy') nextEntropyCost = now();
-    store.event(now(), 'live', null, `已录入 ${VENUE_NAMES[venue]} 的实盘凭据`);
-    return { keys: liveKeys!.view() };
+    checkBinding();
+    const revision = (keyRevision.get(venue) ?? 0) + 1;
+    keyRevision.set(venue, revision);
+    function commit() {
+      if (keyRevision.get(venue) !== revision || liveStop.signal.aborted) return reject('busy', '实盘凭据请求已过期，请刷新', 409);
+      checkBinding();
+      try { liveKeys!.set(venue, fields); } catch (error) { return liveFailure(error); }
+      dropVenueCaches(venue);
+      syncPrivateStreams();
+      scheduleImmediateAccountsRefresh();
+      if (venue === 'entropy') nextEntropyCost = now();
+      store.event(now(), 'live', null, `已录入 ${VENUE_NAMES[venue]} 的实盘凭据`);
+      return { keys: liveKeys!.view() };
+    }
+    if (!candidate.entropy) return commit();
+    return checkEntropy(candidate.entropy, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS))
+      .then(commit, error => reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权'));
   }
   function removeLiveKeys(body: unknown) {
     const trader = liveOf(), venue = venueOf(body);
     if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
     if (trader.venueInUse(venue)) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
     try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
+    keyRevision.set(venue, (keyRevision.get(venue) ?? 0) + 1);
     dropVenueCaches(venue);
     syncPrivateStreams();
     scheduleImmediateAccountsRefresh();
@@ -695,11 +711,31 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     return { keys: liveKeys!.view() };
   }
   const liveCall = <T>(work: (trader: LiveTrader) => T): T => { const trader = liveOf(); try { return work(trader); } catch (error) { return liveFailure(error); } };
-  const liveSettings = (body: unknown) => {
+  let liveSettingsRevision = 0;
+  const commitLiveSettings = (body: unknown) => {
     const next = liveCall(trader => trader.update(body, key => pairsByKey.has(key) || parsePairKey(key) !== null));
     syncPrivateStreams();
     queueActiveBaselines();
     return next;
+  };
+  const liveSettings = (body: unknown) => {
+    const revision = ++liveSettingsRevision;
+    const current = liveOf().settings();
+    if (!isObject(body) || body.on === false || (body.on !== true && !(current.on && 'pairs' in body))) return commitLiveSettings(body);
+    const pairs = Array.isArray(body.pairs) ? body.pairs : current.pairs;
+    const usesEntropy = pairs.some(k => { const p = typeof k === 'string' ? parsePairKey(k) : null; return p?.a.venue === 'entropy' || p?.b.venue === 'entropy'; });
+    const key = liveKeys!.read().keys.entropy;
+    if (!usesEntropy && (pairs.length || !key)) return commitLiveSettings(body);
+    if (!key) return reject('invalid_keys', '启用 Entropy 配对前请录入原账户的 API 钱包');
+    const revisionOfKey = keyRevision.get('entropy');
+    return checkEntropy(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).then(() => {
+      const latest = liveKeys!.read().keys.entropy;
+      if (revision !== liveSettingsRevision || liveStop.signal.aborted || revisionOfKey !== keyRevision.get('entropy') || latest?.address !== key.address || latest.privateKey !== key.privateKey) return reject('busy', '核对期间设置或凭据已变化，已取消启用', 409);
+      return commitLiveSettings(body);
+    }, error => {
+      if (revision === liveSettingsRevision && current.on && !liveStop.signal.aborted) commitLiveSettings({ on: false });
+      return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权');
+    });
   };
   const liveClose = (body: unknown) => liveCall(trader => trader.close(body));
   const liveDismiss = (body: unknown) => liveCall(trader => trader.dismiss(body));
@@ -2294,6 +2330,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       orderBench: () => orderBencher.view(),
       orderBenchStart: (body: unknown) => orderBencher.start(body),
       orderBenchStop: (body: unknown) => orderBencher.stop(body),
+      orderBenchReconcile: (body: unknown) => orderBencher.reconcile(body),
+      orderBenchSettle: (body: unknown) => orderBencher.settle(body),
       orderBenchClear: () => orderBencher.clear() },
     /**
      * 后台循环：连上用到的行情流（一档、标记价、资金费与启用配对的盘口都走行情流）并在后台每 10 分钟取各场所目录，然后每分钟拉 Var 报价（连同询价），

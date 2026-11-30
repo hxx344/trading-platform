@@ -288,7 +288,10 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
         <th className="num" title="已持有 / 最长持有">持有</th><th className="num">A 腿 数量 @ 均价</th><th className="num">B 腿 数量 @ 均价</th><th className="vl-stick" /></tr></thead>
       <tbody>{view.positions.map(position => { const label = pairLabel(position.symbol), cells = positionMarkCells(view.marks?.[position.id], view.now - position.openedAt, position); return <tr key={position.id}>
         <td><a className="vl-symbol" href={varLighterHref('detail', position.symbol)}>{label.symbol}</a><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></td>
-        <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>{position.pending && position.pendingB ? <small>两腿并行确认中</small> : (position.pending || position.pendingB) ? <small>有一笔订单在确认结果</small> : null}{position.note ? <small className="vl-live-note">{position.note}</small> : null}</td>
+        <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
+          {[position.pending, position.pendingB].map(order => order && <small key={order.clientId}>{position[order.leg].venue} · {position[order.leg].symbol} · 订单 {order.clientId}</small>)}
+          {position.state === 'stuck' && [position.a, position.b].map(leg => <small key={leg.venue}>{leg.venue} · 原账户指纹 {leg.accountHash ?? '旧记录未保存'}</small>)}
+          {position.note ? <small className="vl-live-note">{position.note}</small> : null}</td>
         <td className={`num${cells.pnlTone ? ` vl-${cells.pnlTone}` : ''}`}>{cells.pnl}{cells.pnlFoot ? <small>{cells.pnlFoot}</small> : null}</td>
         <td className="num">{cells.entry}{cells.entryFoot ? <small>{cells.entryFoot}</small> : null}</td>
         <td className="num" title={cells.exitTitle || undefined}>{cells.exit}{cells.exitFoot ? <small>{cells.exitFoot}</small> : null}</td>

@@ -3,6 +3,8 @@
 // 贯穿的要求（L039、L093、L212）：发出去了但没有确定应答的单只能是 unknown，绝不能当成没成交；「查不到」（absent）与「没查成」（unknown）要分开，
 // 连接器自己不凭时间把「查不到」判成没成交，那要由 live.ts 结合账户持仓与订单过期时限决定。
 import test from 'node:test';
+import { agentResponse } from './fixtures/dex-agent.ts';
+import { addressOf } from '../src/aster/eip712.ts';
 import assert from 'node:assert/strict';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS } from '../src/varlighter/feeds.ts';
 import { signL1Action, type PackValue } from '../src/varlighter/hyperliquid.ts';
@@ -51,6 +53,8 @@ function entropyHarness(start = T0) {
   let status: () => Response | Promise<Response> = () => json({ status: 'unknownOid' });
   const fetchImpl = async (url: string, init: RequestInit) => {
     const raw = String(init.body ?? ''), body = raw ? JSON.parse(raw) : null;
+    const identity = agentResponse(body?.type, ADDRESS);
+    if (identity) return identity;
     calls.push({ url, body, raw });
     assert.equal(init.method, 'POST');
     assert.ok(init.signal instanceof AbortSignal, '每个请求都带时限信号');
@@ -69,6 +73,49 @@ function entropyHarness(start = T0) {
 }
 const filled = (size: string, price: string) => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: size, avgPx: price, oid: 77 } }] } } });
 const IO = market('entropy', 3, { coin: 'io:NVDA' });
+
+test('Entropy 发送时按签名地址验证 agent 的原账户和有效期，具名与默认钱包均可轮换，错误时 HTTP 和 WS 都零发送', async () => {
+  const agent = addressOf(ENTROPY_KEY);
+  const socket = makeMockSocket();
+  const stream = new EntropyExecStream({ connect: () => socket, now: () => T0 });
+  let role: unknown = { role: 'agent', data: { user: ADDRESS } };
+  let named: unknown = [], primary: unknown = null, exchange = 0;
+  let beforeSend: (() => void) | undefined;
+  const trader = createEntropyTrader({ key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => T0, execStream: stream,
+    fetchImpl: async (url, init) => {
+      const req = JSON.parse(String(init.body));
+      if (url === EXCHANGE) { exchange++; return filled('0.5', '100'); }
+      if (req.type === 'perpDexs') return json([null, { name: 'io' }]);
+      if (req.type === 'userRole') { assert.equal(req.user, agent); return json(role); }
+      assert.equal(req.user, ADDRESS);
+      return json(req.type === 'extraAgents' ? named : primary);
+    },
+  });
+  const place = () => trader.place(order(IO, 821, { beforeSend }), signalFor);
+  try {
+    named = [{ address: agent, name: 'first', validUntil: T0 + 1 }];
+    assert.equal((await place()).kind, 'done');
+    named = []; primary = { user: ADDRESS, agentAddress: agent, agentValidUntil: T0 + 10 };
+    assert.equal((await place()).kind, 'done');
+    assert.equal(exchange, 2);
+    stream.start(); socket.triggerOpen();
+    for (const [r, agents, main] of [
+      [{ role: 'user' }, [], null], [{ role: 'missing' }, [], null], [{ role: 'agent', data: { user: agent } }, [], null],
+      [role, [{ address: agent, validUntil: T0 }], null], [role, [], { user: ADDRESS, agentAddress: agent, agentValidUntil: T0 - 1 }],
+      [role, [], { user: ADDRESS, agentAddress: ADDRESS, agentValidUntil: T0 + 100 }], [role, {}, null],
+    ]) {
+      role = r; named = agents; primary = main;
+      const res = await place();
+      assert.ok(res.kind === 'done' && res.filledQty === 0 && res.note.startsWith('没有发出'));
+    }
+    role = { role: 'agent', data: { user: ADDRESS } }; named = [{ address: agent, validUntil: T0 + 100 }];
+    beforeSend = () => { throw new Error('凭据已更换'); };
+    const stopped = await place();
+    assert.ok(stopped.kind === 'done' && stopped.note.includes('凭据'));
+    assert.equal(exchange, 2);
+    assert.equal(socket.sent.length, 0);
+  } finally { stream.close(); }
+});
 
 test('Entropy 下单：成交回报给出数量与均价；请求体带自编号与对得上的签名，不带私钥', async () => {
   const h = entropyHarness();
@@ -264,6 +311,25 @@ function lighterHarness(venue: 'lighter' | 'rh' = 'lighter', start = T0) {
 }
 const lighterOrder = (clientId: number, state: string, base: string, quote: string, extra: Record<string, unknown> = {}) => ({ order_index: 5, client_order_index: clientId, market_index: 7, status: state, filled_base_amount: base, filled_quote_amount: quote, ...extra });
 const orders = (...items: unknown[]): Answer => () => json({ code: 200, orders: items });
+
+test('原订单确认校验场所、市场、自编号、方向、数量和受权账户', async () => {
+  const hl = entropyHarness(), strict = order(IO, 421, { verifyIdentity: true });
+  const row = { coin: 'io:NVDA', cloid: cloidOf(421), side: 'B', origSz: '0.5', sz: '0.5' };
+  for (const change of [{ coin: 'io:OTHER' }, { cloid: cloidOf(422) }, { origSz: '0.1' }, { side: 'A' }]) {
+    hl.status = () => json({ status: 'order', order: { status: 'canceled', order: { ...row, ...change } } });
+    assert.equal((await hl.trader.resolve(strict, T0, signalFor)).kind, 'unknown');
+  }
+  hl.status = () => json({ status: 'order', order: { status: 'canceled', order: row } });
+  assert.equal((await hl.trader.resolve(strict, T0, signalFor)).kind, 'done');
+  const l = lighterHarness(), lo = order(M7, 421, { verifyIdentity: true });
+  const correct = { owner_account_index: ACCOUNT, is_ask: false, initial_base_amount: '0.5' };
+  for (const change of [{ market_index: 8 }, { owner_account_index: ACCOUNT + 1 }, { initial_base_amount: '0.1' }, { is_ask: true }]) {
+    l.fallback = orders(lighterOrder(421, 'canceled', '0', '0', { ...correct, ...change }));
+    assert.equal((await l.trader.resolve(lo, T0, signalFor)).kind, 'unknown');
+  }
+  l.fallback = orders(lighterOrder(421, 'canceled', '0', '0', correct));
+  assert.equal((await l.trader.resolve(lo, T0, signalFor)).kind, 'done');
+});
 
 test('Lighter 下单：取 nonce、签名、发送、按自编号查到成交；交易被接受不等于成交', async () => {
   const h = lighterHarness();
@@ -677,6 +743,8 @@ test('Entropy 下单耗时测量（monoNow）：正常零成交、前置拒绝�
     now: () => T0,
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(String(init.body ?? '{}')) as { type?: string };
+      const identity = agentResponse(body.type, ADDRESS);
+      if (identity) return identity;
       if (body.type === 'perpDexs') {
         mono += 20;
         return json([null, { name: ENTROPY_ENDPOINTS.dex }]);
@@ -829,6 +897,8 @@ test('EntropyExecStream 与 createEntropyTrader：WS 发单命中、400 拒单�
   let clock = T0;
   const fetchImpl = async (url: string, init: RequestInit) => {
     const body = init.body ? JSON.parse(String(init.body)) as { type?: string } : null;
+    const identity = agentResponse(body?.type, ADDRESS);
+    if (identity) return identity;
     if (url === EXCHANGE) {
       exchangeCalls++;
       return json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.1' } }] } } });

@@ -275,6 +275,9 @@ a.vl-symbol:hover{color:var(--accent)}
 @media (max-width:650px){.vl-lead-form{grid-template-columns:minmax(0,1fr)}}
 
 /* 下单测速（VarLighterOrderBench.tsx） */
+.vl-bench-pending{padding:12px 14px;overflow-wrap:anywhere}
+.vl-bench-pending+.vl-bench-pending{border-top:1px solid var(--surface-4)}
+.vl-bench-pending p{margin:4px 0 8px;color:var(--text-secondary)}
 .vl-bench-venues{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .vl-bench-venue{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px 14px}
 .vl-bench-venue-head{display:flex;align-items:center;justify-content:space-between;gap:8px}

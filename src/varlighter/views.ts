@@ -679,6 +679,11 @@ export interface OrderBenchVenueView {
   markets: OrderBenchMarketOption[];
 }
 
+export interface OrderBenchPendingView {
+  clientId: number; venue: KeyVenue; symbol: string; accountHash: string | null;
+  marketId: number | null; coin: string | null; sentAt: number; qty: number; limit: number;
+  status: 'pending' | 'unknown' | 'filled'; filledQty: number | null;
+}
 export interface OrderBenchView {
   now: number;
   maxCount: number;
@@ -688,4 +693,5 @@ export interface OrderBenchView {
   venues: OrderBenchVenueView[];
   active: OrderBenchRunView | null;
   history: OrderBenchRunView[];
+  pending: OrderBenchPendingView[];
 }

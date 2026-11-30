@@ -11,7 +11,7 @@ import type { KeyVenue } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
-import type { LiveKeys, LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, parsePairKey, type LegInfo, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
@@ -91,6 +91,7 @@ function execParts(exec: LiveExecSettings): { legacy: Partial<LiveExecSettings>;
 type LegName = 'a' | 'b';
 type Side = 'buy' | 'sell';
 export interface LiveLeg {
+  /** 旧持仓可能没有归属证据。 */ accountHash?: string;
   venue: KeyVenue; /** 账户持仓里的代码（Entropy 带 io: 前缀）。 */ symbol: string; /** 开仓方向。 */ side: Side;
   /** 开仓成交量与成交额（数量 × 价格之和）。 */ qty: number; entryQuote: number;
   /** 已平掉的数量与成交额。 */ exitQty: number; exitQuote: number;
@@ -117,6 +118,7 @@ export interface HedgeWindow {
 /** 开仓信号：方向、名义、持续确认时刻与策略读数。 */
 export interface LiveSignal { direction: Direction; notionalUsd: number; signalAt?: number; check?: LiveEntryCheck; strategy: Omit<LiveStrategy, 'notionalUsd'> }
 export interface PendingOrder {
+  accountHash?: string;
   leg: LegName; purpose: 'open' | 'hedge' | 'flatten' | 'close'; side: Side; qty: number; limit: number; reduceOnly: boolean; clientId: number; sentAt: number;
   expectedPrice?: number; signalAt?: number;
 }
@@ -189,12 +191,13 @@ export interface LiveDeps {
   store: LiveStore; keys: LiveKeysStore; now: () => number; log: (line: string) => void;
   /** 某场所当前凭据对应的下单连接器。 */ trader(venue: KeyVenue, keys: LiveKeys): VenueTrader;
   /** 签名器等前置条件缺什么（null 为齐全）。 */ venueProblem(venue: KeyVenue): string | null;
+  verifyEntropy?(key: EntropyKey, signal: AbortSignal): Promise<void>;
   pairOf(key: string): PairInfo | undefined;
   /** 一条腿此刻的一档：at 是最近确认、changedAt 是最近变价的本机接收时刻（太旧时为 null）。 */
   quote(leg: LegInfo): { bid: number; ask: number; at: number; changedAt: number } | null;
   takerFeeBps(leg: LegInfo): number;
   /** 最近一次定时读到的账户。 */ account(venue: KeyVenue): { at: number; snapshot: AccountSnapshot } | null;
-  /** 现读一次账户（核对结果未知的单时用）。 */ readAccount(venue: KeyVenue, signal: AbortSignal): Promise<AccountSnapshot>;
+  /** 现读意图原账户的持仓。 */ readAccount(venue: KeyVenue, signal: AbortSignal, accounts: LiveKeys): Promise<AccountSnapshot>;
   /** Lighter / RH 私有订单 WS 状态。 */ privateStreams?: () => Partial<Record<'lighter' | 'rh', LighterPrivateStatus>>;
   /** Entropy 专用 WS 下单通道状态。 */ entropyExec?: () => EntropyExecStatus | null;
   /** 有成交或人工处理后的配对冷却时间。未开成按实盘执行设置取值。 */
@@ -207,7 +210,7 @@ export interface LiveDeps {
   /** 开仓只因对冲腿静默期被挡下：过这么多毫秒（静默期满）请引擎对这个配对重新判断一次；没有时等下一次行情推送或采样（docs/dexspread.md 第 25 节）。 */
   recheck?: (symbol: string, delayMs: number) => void;
   /** 记录发出 Entropy 实盘单的关联信息（写盘失败只记日志，不阻止发单）。 */
-  onOrderSent?: (info: { venue: KeyVenue; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
+  onOrderSent?: (info: { venue: KeyVenue; address: string; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
   onEntropyFill?: () => void;
   /** 外部开仓阻塞检查（如对应场所标的正在下单测速或存在未核对测速异常，L039/L205）。 */
@@ -577,9 +580,25 @@ export function createLiveTrader(deps: LiveDeps) {
   }
 
   interface SendSpec { slot: 'pending' | 'pendingB'; info: LegInfo; order: Omit<PendingOrder, 'clientId' | 'sentAt'> }
+  function bindingProblem(position: LivePosition, keys: LiveKeys): string | null {
+    for (const name of ['a', 'b'] as const) {
+      const leg = position[name];
+      const original = leg.accountHash;
+      if (original && !keys[leg.venue]) return '交易凭据已不在，无法继续下单';
+      if (!original || accountHashOf(leg.venue, keys) !== original) return `${VENUE_NAMES[leg.venue]} 原账户指纹缺失或与当前凭据不符，请核对原账户的订单与持仓后人工结清`;
+      const current = deps.pairOf(position.symbol)?.[name];
+      if (current && leg.market && (current.venue !== leg.venue || current.market.id !== leg.market.id || current.market.symbol !== leg.market.symbol || current.market.coin !== leg.market.coin)) return '配对市场与原订单不符，请核对并人工结清';
+    }
+    for (const order of [position.pending, position.pendingB]) {
+      if (order && order.accountHash !== position[order.leg].accountHash) return '在途订单缺少原账户归属，请按自编号核对后人工结清';
+    }
+    return null;
+  }
   /** 原子持久化一到两笔意图后发出（平仓双腿并发，开仓单腿顺序）；任一腿返回 unknown 时保留对应槽位等下一轮查单。 */
   async function sendBatch(position: LivePosition, specs: readonly SendSpec[], beforeCommit?: () => void, rollback?: () => void): Promise<boolean> {
     const keys = deps.keys.read().keys;
+    const binding = bindingProblem(position, keys);
+    if (binding) { stuck(position, binding); return false; }
     for (const spec of specs) {
       const venue = position[spec.order.leg].venue;
       if (!keys[venue]) throw new NotSentError(`${VENUE_NAMES[venue]} 的凭据已不在`);
@@ -588,7 +607,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (deps.stopped?.()) throw new NotSentError('服务正在停止');
     const at = now();
     const committed = specs.map(spec => {
-      const pend: PendingOrder = { ...spec.order, clientId: lastClientId = Math.max(lastClientId + 1, at), sentAt: at };
+      const pend: PendingOrder = { ...spec.order, accountHash: position[spec.order.leg].accountHash, clientId: lastClientId = Math.max(lastClientId + 1, at), sentAt: at };
       return { ...spec, venue: position[spec.order.leg].venue, pend };
     });
     runtime.lastClientId = lastClientId;
@@ -615,12 +634,20 @@ export function createLiveTrader(deps: LiveDeps) {
     // 先发单上路（place 同步完成序列化、签名与 WS/HTTP 发包至第一个 await），再在等待回包间隙记录订单关联。
     const placePromises = committed.map(async entry => ({
       entry,
-      outcome: sane(await deps.trader(entry.venue, keys).place(orderOf(entry.pend, entry.info), deps.signalFor), entry.pend, entry.info),
+      outcome: sane(await deps.trader(entry.venue, keys).place({ ...orderOf(entry.pend, entry.info), beforeSend() {
+        const current = deps.keys.read().keys;
+        if (bindingProblem(position, current) || current[entry.venue]?.privateKey !== keys[entry.venue]?.privateKey) throw new Error('发送前交易凭据已变化');
+        if (deps.stopped?.() || entry.pend.purpose === 'open' && (!settings.on || !settings.pairs.includes(position.symbol) || runtime.halt)) throw new Error('发送前已停止开仓');
+        if (entry.pend.purpose === 'open') {
+          const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? quoteProblem(entry.info, entry.pend.side, entry.pend.limit);
+          if (changed) throw new Error(changed);
+        }
+      } }, deps.signalFor), entry.pend, entry.info),
     }));
     for (const entry of committed) {
       if (entry.venue === 'entropy' && deps.onOrderSent) {
         try {
-          deps.onOrderSent({ venue: entry.venue, cloid: cloidOf(entry.pend.clientId), positionId: position.id, purpose: entry.pend.purpose, leg: entry.info, assumedFeeBps: deps.takerFeeBps(entry.info), at: entry.pend.sentAt });
+          deps.onOrderSent({ venue: entry.venue, address: keys.entropy!.address, cloid: cloidOf(entry.pend.clientId), positionId: position.id, purpose: entry.pend.purpose, leg: entry.info, assumedFeeBps: deps.takerFeeBps(entry.info), at: entry.pend.sentAt });
         } catch (error) {
           log(`varlighter: 实盘保存 Entropy 订单关联失败：${message(error)}`);
         }
@@ -660,7 +687,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (outcome.kind === 'done' && !(outcome.filledQty >= 0 && outcome.filledQty <= pending.qty + stepOf(info) / 2)) return { kind: 'unknown', reason: '回报的成交量超过委托量' };
     return outcome;
   }
-  const orderOf = (pending: PendingOrder, info: LegInfo): VenueOrder => ({ market: info.market, side: pending.side, qty: pending.qty, limit: pending.limit, reduceOnly: pending.reduceOnly, clientId: pending.clientId });
+  const orderOf = (pending: PendingOrder, info: LegInfo): VenueOrder => ({ market: info.market, side: pending.side, qty: pending.qty, limit: pending.limit, reduceOnly: pending.reduceOnly, clientId: pending.clientId, verifyIdentity: true });
 
   /** 记录里（不含这笔在途的单）某场所某代码应有的带符号持仓。 */
   function expected(venue: KeyVenue, symbol: string): number {
@@ -673,8 +700,10 @@ export function createLiveTrader(deps: LiveDeps) {
   /** 查已有的订单，登记已确认成交。超时先停开新仓，等同批查询结束后再把持仓交给人工。 */
   async function resolvePending(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, info: LegInfo): Promise<string | null> {
     const keys = deps.keys.read().keys, leg = position[pending.leg], venue = leg.venue, age = now() - pending.sentAt;
+    const binding = bindingProblem(position, keys);
+    if (binding) return binding;
     let queried: ResolveOutcome;
-    try { queried = sane<ResolveOutcome>(keys[venue] ? await deps.trader(venue, keys).resolve(orderOf(pending, info), pending.sentAt, deps.signalFor) : { kind: 'unknown', reason: '凭据已不在' }, pending, info); }
+    try { queried = sane<ResolveOutcome>(await deps.trader(venue, keys).resolve(orderOf(pending, info), pending.sentAt, deps.signalFor), pending, info); }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     const queryNote = queried.kind === 'done' ? '' : queried.reason;
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queryNote };
@@ -685,7 +714,7 @@ export function createLiveTrader(deps: LiveDeps) {
       //   Entropy 没有过期机制，还要求查单这一次读成功且查无此单。
       // - 其余（反向、超过委托量）：对不上，继续等，到时限交给人。
       try {
-        const snapshot = await deps.readAccount(venue, deps.signalFor());
+        const snapshot = await deps.readAccount(venue, deps.signalFor(), keys);
         const delta = (actual(snapshot, leg.symbol) - expected(venue, leg.symbol)) * (pending.side === 'buy' ? 1 : -1), tolerance = stepOf(info) / 2;
         if (delta > tolerance && delta <= pending.qty + tolerance) outcome = { kind: 'done', filledQty: Math.min(pending.qty, delta), avgPrice: null, note: '按账户持仓核对', confirmAt: now() };
         else if (Math.abs(delta) <= tolerance) {
@@ -694,6 +723,8 @@ export function createLiveTrader(deps: LiveDeps) {
         } else outcome = { kind: 'unknown', reason: '账户持仓与记录对不上' };
       } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${scrub(error instanceof Error ? error.message : String(error))}` }; }
     }
+    const changed = bindingProblem(position, deps.keys.read().keys);
+    if (changed) return changed;
     if (outcome.kind === 'unknown') {
       if (age >= UNKNOWN_STUCK_MS) {
         const reason = `${VENUE_NAMES[venue]} 有一笔单的结果一直定不下来（${outcome.reason}）`;
@@ -730,21 +761,19 @@ export function createLiveTrader(deps: LiveDeps) {
   async function advance(position: LivePosition): Promise<void> {
     try {
       for (let guard = 0; guard < 40; guard++) {
-        if (deps.stopped?.() || now() < position.retryAt) return;
+        if (deps.stopped?.()) return;
         if (position.finishPending) { finish(position, position.finishPending.reason, position.finishPending.note); return; }
         if (position.state === 'closed' || position.state === 'stuck') return;
+        const binding = bindingProblem(position, deps.keys.read().keys);
+        if (binding) {
+          if (binding === '交易凭据已不在，无法继续下单' && position.state === 'opening' && position.step === 'a' && !position.pending && !position.pendingB && !position.orders?.length && !position.a.qty && !position.b.qty && position.a.accountHash && position.b.accountHash) finish(position, 'not_filled', '凭据已不在，没有下单');
+          else stuck(position, binding);
+          return;
+        }
+        if (now() < position.retryAt) return;
         const a = legInfo(position, 'a'), b = legInfo(position, 'b');
       // 目录还没取到（刚启动）时等。
       if (!a || !b) return;
-      if (position.state !== 'open' || position.pending || position.pendingB) {
-        const keys = deps.keys.read().keys;
-        if (!keys[position.a.venue] || !keys[position.b.venue]) {
-          // 凭据被移除或文件读不懂：什么都还没发的直接放弃，其余的没法继续，交给人处理。
-          if (position.state === 'opening' && position.step === 'a' && !position.pending && !position.pendingB) finish(position, 'not_filled', '凭据已不在，没有下单');
-          else stuck(position, '交易凭据已不在，无法继续下单');
-          return;
-        }
-      }
       const pendings = ([['pending', position.pending], ['pendingB', position.pendingB ?? null]] as const)
         .filter((item): item is ['pending' | 'pendingB', PendingOrder] => item[1] !== null);
       if (pendings.length) {
@@ -771,6 +800,14 @@ export function createLiveTrader(deps: LiveDeps) {
           if ([...active.values()].some(other => other.finishPending)) { finish(position, 'not_filled', FINISH_BLOCK); return; }
           if (store.liveNetSince(dayStart(now())) <= -settings.limits.dailyLossUsd) {
             finish(position, 'not_filled', '当日已实现亏损达到上限，没有下单'); return;
+          }
+          // 先发其他场所时，也应先证实此后能用原 Entropy 账户对冲，再重新看报价。
+          if (hedge.venue === 'entropy' && deps.verifyEntropy) {
+            const key = deps.keys.read().keys.entropy;
+            if (!key) { stuck(position, 'Entropy 原账户凭据已移除'); return; }
+            try { await deps.verifyEntropy(key, deps.signalFor()); }
+            catch (error) { finish(position, 'not_filled', scrub(message(error))); return; }
+            if (!settings.on || !settings.pairs.includes(position.symbol) || runtime.halt || deps.stopped?.()) { finish(position, 'not_filled', '核对授权期间已停止开仓'); return; }
           }
           const stale = quoteProblem(a, position.a.side, position.plan.limit) ?? (position.plan.bLimit === undefined ? null : quoteProblem(b, position.b.side, position.plan.bLimit));
           const spreadReason = stale ?? marketBrakeProblem(position.symbol, a, b, lead, hedge, leadLeg.side)
@@ -1302,7 +1339,9 @@ export function createLiveTrader(deps: LiveDeps) {
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
         const brake = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side, requestRecheck(pair.key));
         if (brake) { skip(pair.key, brake); return; }
-        const leg = (info: LegInfo, side: Side): LiveLeg => ({ venue: info.venue as KeyVenue, symbol: positionSymbol(info), side, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
+        const keys = deps.keys.read().keys;
+        if (!accountHashOf(pair.a.venue as KeyVenue, keys) || !accountHashOf(pair.b.venue as KeyVenue, keys)) { skip(pair.key, '交易凭据已变化'); return; }
+        const leg = (info: LegInfo, side: Side): LiveLeg => ({ venue: info.venue as KeyVenue, accountHash: accountHashOf(info.venue as KeyVenue, keys)!, symbol: positionSymbol(info), side, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
         const id = `l${time.toString(36)}-${(++sequence).toString(36)}`;
         const position: LivePosition = {
           // paperId 取自己的编号：本版本不读它；回滚到 v0.111.2 时旧版本找不到这个编号的模拟持仓，会立即只减仓平掉（docs/dexspread.md 18.3）。

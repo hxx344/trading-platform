@@ -9,7 +9,7 @@ import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { KeyVenue } from '../../../src/dex/keys.ts';
-import type { OrderBenchRunView, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
+import type { OrderBenchPendingView, OrderBenchRunView, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { VARLIGHTER_BASE, age, price, usd, varLighterHref } from './varlighter-form.ts';
 import {
@@ -188,6 +188,19 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     );
   };
 
+  const handlePending = async (item: OrderBenchPendingView, manual: boolean) => {
+    if (writeBusyRef.current !== null) return;
+    if (manual && !await dialog.confirm(`已在原账户核对 ${item.venue} ${item.symbol} 订单 ${item.clientId}，并已处理对应成交与持仓？确认后将解除这笔订单的阻塞。`, {
+      title: '人工结清测速单', confirmLabel: '已核对并结清', tone: 'danger',
+    })) return;
+    if (!dialog.isAlive() || writeBusyRef.current !== null) return;
+    const body = { venue: item.venue, symbol: item.symbol, clientId: item.clientId, ...(manual && { confirm: String(item.clientId) }) };
+    void write.run(`pending-${item.clientId}`, () => api<OrderBenchView>(`${ORDER_BENCH_PATH}/${manual ? 'settle' : 'reconcile'}`, { body }), res => {
+      live.commit(res);
+      return res.pending.some(p => p.clientId === item.clientId) ? '已核实成交，请在原账户处理敞口后人工结清' : '该测速单已结清';
+    });
+  };
+
   return <>
     {live.error ? (
       <p className="vl-note err" role="status">
@@ -201,6 +214,19 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     </Callout>
 
     {data.keysProblem ? <Callout tone="error">{data.keysProblem}</Callout> : null}
+
+    {data.pending?.length > 0 && <section className="panel" aria-label="待核对测速单">
+      <div className="panel-heading"><h2>待核对测速单</h2></div>
+      {data.pending.map(item => <div className="vl-bench-pending" key={item.clientId}>
+        <strong>{venues.find(v => v.venue === item.venue)?.name ?? item.venue} · {item.symbol}</strong>
+        <p>订单 {item.clientId} · {stampText(item.sentAt)} · 买入 {item.qty}，限价 {price(item.limit)}</p>
+        <p>原账户指纹 {item.accountHash ?? '旧记录未保存'} · {item.status === 'filled' ? `已成交 ${item.filledQty ?? '数量待核实'}` : '结果待核对'}</p>
+        <div className="vl-actions vl-bench-head-actions">
+          <button type="button" className="button secondary" disabled={busy || activeRun?.venue === item.venue || !item.accountHash} onClick={() => void handlePending(item, false)}>查询原订单</button>
+          <button type="button" className="button danger" disabled={busy || activeRun?.venue === item.venue} onClick={() => void handlePending(item, true)}>人工结清</button>
+        </div>
+      </div>)}
+    </section>}
 
     <section className="vl-bench-venues" aria-label="各场所测速就绪状态">
       {data.venues.map(venue => <VenueReadyCard key={venue.venue} venue={venue} activeVenue={activeRun?.venue ?? null} />)}

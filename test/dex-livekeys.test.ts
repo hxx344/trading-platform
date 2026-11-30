@@ -6,8 +6,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { addressOf } from '../src/aster/eip712.ts';
-import { LIVE_KEYS_FILE, LiveKeysError, createLiveKeysStore, parseLiveKeys } from '../src/varlighter/livekeys.ts';
+import { LIVE_KEYS_FILE, LiveKeysError, accountHashOf, createLiveKeysStore, parseLiveKeys } from '../src/varlighter/livekeys.ts';
+import { agentResponse } from './fixtures/dex-agent.ts';
 import { VarLighterError, createVarLighterEngine } from '../src/varlighter/engine.ts';
+import { localDexForward, varLighterViews } from '../src/dex/host.ts';
 import type { LivePosition } from '../src/varlighter/live.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
@@ -39,6 +41,48 @@ function noSecret(text: string, label: string, extra: string[] = []): void {
   // 整串与任意 16 位的片段都不能出现（片段取开头，假值是重复的两位十六进制）。
   for (const secret of [...SECRETS, ...extra]) assert.ok(!lower.includes(secret.toLowerCase().slice(0, 16)), `${label}：输出里带了私钥`);
 }
+
+test('旧文件、撤销、停用竞争及同一主账户的实际 agent 轮换通过正式录入和启用入口核对', async t => {
+  const dir = temp(t, 'dex-bind-agent-'), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
+  const owner = ADDRESS.toLowerCase();
+  let activeAgent = addressOf('0x' + ENTROPY_KEY), enabled = true;
+  let waitRole: Promise<void> | null = null;
+  const checked: string[] = [];
+  const engine = createVarLighterEngine({ store, liveKeys: keys, now: () => 1000, signerProblem: () => null,
+    fetchImpl: async (_url, init) => {
+      const req = JSON.parse(String(init.body ?? '{}'));
+      if (req.type === 'userRole') { checked.push(req.user); if (waitRole) await waitRole; return Response.json(enabled && req.user === activeAgent ? { role: 'agent', data: { user: owner } } : { role: 'missing' }); }
+      if (req.type === 'extraAgents') return Response.json([{ address: activeAgent, name: 'test', validUntil: 20_000 }]);
+      throw new Error('这个测试只允许授权查询');
+    }, connect: () => ({ readyState: 3, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  const host = localDexForward(varLighterViews({engine, error: null}), () => {});
+  const post = (path: string, body: unknown) => host.page({ method: 'POST', path, body, query: [] });
+  const on = { on: true, pairs: ['lighter:NVDA|entropy:NVDA'] };
+  try {
+    keys.set('entropy', entropy());
+    enabled = false;
+    assert.equal((await post('live/settings', on)).status, 400);
+    assert.equal(engine.views.live().settings.on, false);
+    assert.equal((await post('live/keys', { venue: 'entropy', ...entropy({ address: activeAgent }) })).status, 400);
+    const newKey = '22'.repeat(32);
+    activeAgent = addressOf('0x' + newKey); enabled = true;
+    assert.equal((await post('live/keys', { venue: 'entropy', ...entropy({ privateKey: newKey }) })).status, 200);
+    let release!: () => void;
+    waitRole = new Promise<void>(resolve => { release = resolve; });
+    const pending = post('live/settings', on);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal((await post('live/settings', { on: false })).status, 200);
+    release(); waitRole = null;
+    assert.equal((await pending).status, 409);
+    assert.equal(engine.views.live().settings.on, false);
+    assert.equal((await post('live/settings', on)).status, 200);
+    enabled = false;
+    assert.equal((await post('live/settings', on)).status, 400);
+    assert.equal(engine.views.live().settings.on, false);
+    assert.ok(checked.includes(activeAgent));
+  } finally { engine.close(); }
+});
 
 test('实盘凭据：Lighter 字段严格解析，API 密钥编号与账户编号的保留值被拒', t => {
   const store = createLiveKeysStore(temp(t, 'dex-livekeys-a-'));
@@ -194,21 +238,21 @@ test('实盘凭据：文件读不懂时不使用、说明原因，录入与移�
   assert.deepEqual(createLiveKeysStore(path.join(odd, 'x')).read(), { keys: {}, problem: null }, '数据目录不可用时读不到凭据，不抛错');
 });
 
-test('实盘接口：场所有实盘持仓时只能给同一个账户换密钥，换账户与移除都 409 且不改文件；只读令牌能读的视图不含实盘事件', t => {
+test('实盘接口：场所有实盘持仓时只能给同一个账户换密钥，换账户与移除都 409 且不改文件；只读令牌能读的视图不含实盘事件', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dex-livekeys-e-'));
   const keys = createLiveKeysStore(dir), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   keys.set('lighter', lighter());
   keys.set('entropy', entropy());
   // 库里已有一笔 Lighter 对 Entropy 的实盘持仓。
-  const leg = (venue: 'lighter' | 'entropy', side: 'buy' | 'sell') => ({ venue, symbol: venue === 'entropy' ? 'io:NVDA' : 'NVDA', side, qty: 1, entryQuote: 100, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
+  const leg = (venue: 'lighter' | 'entropy', side: 'buy' | 'sell') => ({ venue, accountHash: accountHashOf(venue, keys.read().keys)!, symbol: venue === 'entropy' ? 'io:NVDA' : 'NVDA', side, qty: 1, entryQuote: 100, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
   const held: LivePosition = { id: 'l-1', symbol: 'lighter:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openedAt: 1, updatedAt: 1, closedAt: null,
     a: leg('lighter', 'sell'), b: leg('entropy', 'buy'), plan: { qty: 1, limit: 100 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '' };
   store.saveLive(held);
   store.event(1, 'live', null, '实盘开仓：测试');
   const silent = (): SocketLike => { const s: SocketLike = { readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() { s.readyState = 3; } }; return s; };
   const engine = createVarLighterEngine({ store, connect: silent, now: () => 10_000, liveKeys: keys, signerProblem: () => null,
-    fetchImpl: async () => new Response('{}', { status: 500 }), traders: () => { throw new Error('不该下单'); } });
+    fetchImpl: async (_url, init) => agentResponse(JSON.parse(String(init.body ?? '{}')).type, ADDRESS) ?? new Response('{}', { status: 500 }), traders: () => { throw new Error('不该下单'); } });
   const status = (work: () => unknown): number | null => { try { work(); } catch (error) { assert.ok(error instanceof VarLighterError, String(error)); noSecret(error.message, 'error'); return error.status; } return null; };
   const file = path.join(dir, LIVE_KEYS_FILE), before = readFileSync(file, 'utf8');
   assert.equal(status(() => engine.views.liveKeys({ venue: 'lighter', ...lighter({ accountIndex: ACCOUNT + 1, apiKeyIndex: 8 }) })), 409, '换成别的账户');
@@ -217,7 +261,7 @@ test('实盘接口：场所有实盘持仓时只能给同一个账户换密钥�
   assert.equal(readFileSync(file, 'utf8'), before, '被拒时文件不动');
   // 同一个账户换一把新的 API 密钥：允许（地址大小写不同也算同一个）。
   assert.equal(status(() => engine.views.liveKeys({ venue: 'lighter', ...lighter({ apiKeyIndex: 9 }) })), null);
-  assert.equal(status(() => engine.views.liveKeys({ venue: 'entropy', ...entropy({ address: ADDRESS.toUpperCase().replace('0X', '0x') }) })), null);
+  await engine.views.liveKeys({ venue: 'entropy', ...entropy({ address: ADDRESS.toUpperCase().replace('0X', '0x') }) });
   assert.equal(keys.read().keys.lighter!.apiKeyIndex, 9);
   // 没有持仓的场所随便换。
   assert.equal(status(() => engine.views.liveKeys({ venue: 'rh', ...lighter({ accountIndex: RH_ACCOUNT, privateKey: RH_KEY }) })), null);

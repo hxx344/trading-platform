@@ -3,10 +3,10 @@
 // `unknown` 的单绝不重发（L039、L093）：由 resolve 按自编号去查。查单有三种结果：有最终结果（done）、读成功但交易所没有这笔单的最终结果（absent）、
 // 没读成（unknown）。连接器自己不凭「过了多久」认定没成交：absent 与 unknown 都交给上层，等订单过期后再读账户、持仓上没有痕迹才算没成交。
 // 报错文案先去掉长的十六进制串与长数字（地址、账户编号），再给日志与页面。
-import { warmSecp256k1 } from '../aster/eip712.ts';
+import { addressOf, warmSecp256k1 } from '../aster/eip712.ts';
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import type { EntropyExecStream } from './entropy-exec.ts';
-import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, type FetchLike } from './feeds.ts';
+import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
 import { hip3Asset, iocOrderAction, signL1Action } from './hyperliquid.ts';
 import type { LighterPrivateStream } from './lighter-private.ts';
 import type { LighterKey, EntropyKey } from './livekeys.ts';
@@ -15,6 +15,10 @@ import type { MarketSpec } from './model.ts';
 
 export interface VenueOrder {
   market: MarketSpec; side: 'buy' | 'sell';
+  /** 检查等待签名、nonce 或 WS 后，凭据仍属于本次实际发送。 */
+  beforeSend?: () => void;
+  /** 对旧意图作审计核对时，只接受包含原市场、自编号等字段的回报。 */
+  verifyIdentity?: boolean;
   /** 数量与限价，已按该市场的精度取整。买单的限价是愿意付的最高价，卖单是最低价。 */ qty: number; limit: number;
   reduceOnly: boolean;
   /** 自编号：本进程内单调递增的正整数（小于 2^48），两个场所都用它查单。 */ clientId: number;
@@ -73,7 +77,31 @@ const elapsedMs = (start: number, end: number) => Math.max(0, Math.round(end - s
 // ---- Entropy（Hyperliquid HIP-3 io 盘） ----
 export const cloidOf = (clientId: number): string => '0x' + clientId.toString(16).padStart(32, '0');
 
-export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream = null }: { key: EntropyKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null }): VenueTrader {
+export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, signal: AbortSignal, now: () => number = Date.now): Promise<void> {
+  const agent = addressOf(key.privateKey).toLowerCase();
+  if (agent === key.address.toLowerCase()) throw new Error('Entropy 要求使用主账户授权的 API 钱包');
+  let role: unknown;
+  try { role = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'userRole', user: agent }); }
+  catch { throw new Error('暂时无法向 Entropy 核实 API 钱包授权'); }
+  if (!isRecord(role) || role.role !== 'agent' || !isRecord(role.data) || typeof role.data.user !== 'string'
+    || role.data.user.toLowerCase() !== key.address.toLowerCase()) throw new Error('Entropy 未确认该 API 钱包属于所填主账户');
+  // userRole 只有归属。具名 agent 的有效期在 extraAgents，默认 agent 在原主账户 webData2 中。
+  let expires: unknown;
+  try {
+    const agents = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'extraAgents', user: key.address });
+    if (!Array.isArray(agents)) throw new Error();
+    const named = agents.find(a => isRecord(a) && typeof a.address === 'string' && a.address.toLowerCase() === agent);
+    if (named) expires = named.validUntil;
+    else {
+      const main = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 6 * 1024 * 1024, {}, { type: 'webData2', user: key.address });
+      if (isRecord(main) && typeof main.user === 'string' && main.user.toLowerCase() === key.address.toLowerCase()
+        && typeof main.agentAddress === 'string' && main.agentAddress.toLowerCase() === agent) expires = main.agentValidUntil;
+    }
+  } catch { throw new Error('暂时无法向 Entropy 核实 API 钱包有效期'); }
+  if (!Number.isSafeInteger(expires) || (expires as number) <= now()) throw new Error('Entropy API 钱包授权缺失或已过期');
+}
+
+export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<void> }): VenueTrader {
   let dexIndex: number | null = null, lastNonce = 0;
   let dexIndexInFlight: Promise<number> | null = null;
   /** io 盘在 perpDexs 里的序号（第 0 项是主盘，为 null）：资产编号要用它，不写死。 */
@@ -135,6 +163,8 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
       let sendSignal: AbortSignal;
       try {
         const asset = hip3Asset(await indexOfDex(signalFor()), order.market.id);
+        await verifyAgent(key, signalFor());
+        order.beforeSend?.();
         const action = iocOrderAction([{ asset, isBuy: order.side === 'buy', price: order.limit, size: order.qty, reduceOnly: order.reduceOnly, cloid: cloidOf(order.clientId) }]);
         const nonce = lastNonce = Math.max(lastNonce + 1, now());
         payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
@@ -183,6 +213,7 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
       }
       const request: RequestInit = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
       let answer: { status: number; body: unknown };
+      try { order.beforeSend?.(); } catch (error) { return done(0, null, `没有发出：${reasonOf(error)}`); }
       try { answer = await call(fetchImpl, EXCHANGE_URL, request); }
       catch (error) {
         if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });
@@ -213,6 +244,9 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
       // 还挂着说明这笔单还活着、随时可能成交：不是「查不到」，保持不明，不进入判零。
       if (wrapper.status === 'open' || wrapper.status === 'triggered') return unknown('这笔单还挂着');
       const original = numberOf(inner.origSz), remaining = numberOf(inner.sz);
+      if (order.verifyIdentity && (inner.cloid !== cloidOf(order.clientId) || inner.coin !== (order.market.coin ?? `io:${order.market.symbol}`)
+        || inner.side !== (order.side === 'buy' ? 'B' : 'A') || original !== order.qty)) return unknown('查单应答与原订单标的、自编号或委托不符');
+      if (typeof wrapper.status !== 'string' || !/^(?:filled|canceled|rejected|[A-Za-z]+(?:Canceled|Rejected))$/.test(wrapper.status)) return unknown('交易所尚未确认订单终态');
       if (original === null || remaining === null || remaining < 0 || remaining > original) return unknown('查单应答缺少数量');
       return done(original - remaining, null, `查单结果：${scrub(String(wrapper.status))}`, { confirmAt: now(), confirmSource: 'rest' });
     },
@@ -250,6 +284,8 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
     if (status !== 200 || !isRecord(body) || body.code !== 200 || !Array.isArray(body.orders)) throw new Error(`查单应答读不懂（HTTP ${status}）`);
     const found = (body.orders as unknown[]).find(item => isRecord(item) && Number(item.client_order_index) === order.clientId);
     if (!isRecord(found) || !lighterFinal(found.status)) return null;
+    if (order.verifyIdentity && (numberOf(found.market_index) !== order.market.id || numberOf(found.owner_account_index) !== key.accountIndex
+      || found.is_ask !== (order.side === 'sell') || numberOf(found.initial_base_amount) !== order.qty)) throw new Error('查单应答与原账户、市场或委托不符');
     const filled = numberOf(found.filled_base_amount), quote = numberOf(found.filled_quote_amount);
     if (filled === null || filled < 0) throw new Error('查单应答缺少成交数量');
     return done(filled, filled > 0 && quote !== null && quote > 0 ? quote / filled : null, found.status === 'filled' ? '已成交' : `交易所撤销：${scrub(found.status)}`);
@@ -291,6 +327,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
         });
         signedTxType = signed.txType;
         signedTxInfo = signed.txInfo;
+        order.beforeSend?.();
       } catch (error) {
         nonce = null;
         if (monoNow) { const totalMs = elapsedMs(t0, monoNow()); return done(0, null, `没有发出：${reasonOf(error)}`, { prepMs: totalMs, totalMs }); }
@@ -335,6 +372,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
       if (rejectedResult) return rejectedResult;
       if (unknownResult) return unknownResult;
       if (!accepted) {
+        try { order.beforeSend?.(); } catch (error) { waiter?.cancel(); nonce = null; return done(0, null, `没有发出：${reasonOf(error)}`); }
         form = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo });
         let answer: { status: number; body: unknown };
         try { answer = await call(fetchImpl, `${rest}/sendTx`, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString(), signal: signalFor() }); }
@@ -370,7 +408,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
       const ackAt = now();
       const wsStartedSubscribed = privateStream?.isSubscribed() === true;
       const wsEvent = waiter ? await waiter.wait(wsWaitMs, signalFor) : null;
-      if (wsEvent) {
+      if (wsEvent && (!order.verifyIdentity || wsEvent.marketId === order.market.id)) {
         return {
           ...wsEvent.outcome, ackAt, confirmAt: wsEvent.confirmAt, confirmSource: 'ws',
           ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
@@ -395,7 +433,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
     }),
     async resolve(order, _sentAt, signalFor) {
       nonce = null;
-      const wsEvent = privateStream?.getRecent(order.clientId);
+      const wsEvent = order.verifyIdentity ? null : privateStream?.getRecent(order.clientId);
       if (wsEvent) return wsEvent.outcome;
       return poll(order, signalFor, 2, 0);
     },

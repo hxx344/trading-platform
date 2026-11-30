@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { agentResponse } from './fixtures/dex-agent.ts';
 import { Wallet } from 'ethers';
-import { warmSecp256k1 } from '../src/aster/eip712.ts';
+import { addressOf, warmSecp256k1 } from '../src/aster/eip712.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { actionHash, hip3Asset, iocOrderAction, signL1Action } from '../src/varlighter/hyperliquid.ts';
 import { createLeadTesterWorkerProxy, proxyEnvOnly } from '../src/varlighter/lead-runtime-worker.ts';
@@ -387,6 +388,8 @@ test('R3 回归（P1）：syncPrivateStreams 异步预热在同 tick 删钥/换�
     fetchImpl: async (url, init) => {
       if (url.includes('/nextNonce')) { nonceCalls++; return new Response(JSON.stringify({ code: 200, nonce: 1 })); }
       const raw = init?.body ? String(init.body) : '';
+      const identity = agentResponse(raw ? JSON.parse(raw).type : null, ADDRESS, addressOf(ENTROPY_KEY));
+      if (identity) return identity;
       if (raw.includes('perpDexs')) { perpDexCalls++; return new Response(JSON.stringify([null, { name: 'xyz' }, { name: 'io' }])); }
       return new Response(JSON.stringify({ code: 200, order_book_details: [market] }));
     },
@@ -396,7 +399,7 @@ test('R3 回归（P1）：syncPrivateStreams 异步预热在同 tick 删钥/换�
   try {
     engine.startStreams();
     // 1. 先排队异步 warm，并在 setImmediate 执行前同步删除两个场所凭据。
-    engine.views.liveSettings({ on: true });
+    await engine.views.liveSettings({ on: true });
     engine.views.liveKeysRemove({ venue: 'lighter' });
     engine.views.liveKeysRemove({ venue: 'entropy' });
     await new Promise(resolve => setImmediate(resolve));

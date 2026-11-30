@@ -10,7 +10,7 @@ import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from '
 import { floatToWire } from './hyperliquid.ts';
 import { median, quantile } from './lead.ts';
 import type { LiveAlert } from './live.ts';
-import type { LiveKeys, LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type MarketSpec } from './model.ts';
 import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
 import { roundTo, significant } from './plan.ts';
@@ -18,6 +18,7 @@ import type {
   OrderBenchClassification,
   OrderBenchLatencyStatsView,
   OrderBenchMarketOption,
+  OrderBenchPendingView,
   OrderBenchProbeView,
   OrderBenchRunView,
   OrderBenchSummaryView,
@@ -27,6 +28,7 @@ import type {
 
 export const ORDER_BENCH_RUNTIME_KEY = 'orderBenchRuntime';
 export const ORDER_BENCH_HISTORY_KEY = 'orderBenchHistory';
+export const ORDER_BENCH_PENDING_KEY = 'orderBenchPending';
 export const ORDER_BENCH_VENUES: readonly KeyVenue[] = ['entropy', 'lighter', 'rh'];
 export const ORDER_BENCH_MAX_COUNT = 10;
 export const ORDER_BENCH_MIN_INTERVAL_MS = 500;
@@ -65,6 +67,8 @@ export interface OrderBenchRequest {
 export interface OrderBenchStore {
   state<T>(key: string): T | null;
   setState(key: string, value: unknown, at: number): void;
+  saveLiveState?(key: string, value: unknown, at: number): void;
+  writeLiveTransaction?(work: () => void): void;
   event?(at: number, kind: string, symbol: string | null, message: string): void;
 }
 
@@ -333,7 +337,48 @@ function loadHistory(store: OrderBenchStore): OrderBenchRunView[] {
 export function createOrderBencher(deps: OrderBenchDeps) {
   const { store, now, monoNow, log, fetchImpl, stopSignal } = deps;
   let history: OrderBenchRunView[] = loadHistory(store);
-  let lastClientId = BENCH_CLIENT_ID_BASE;
+  const durable = store.saveLiveState ?? store.setState;
+  let pending: OrderBenchPendingView[] = [];
+  let ledgerProblem: string | null = null;
+  function savePending(next: OrderBenchPendingView[]) {
+    durable(ORDER_BENCH_PENDING_KEY, next, now());
+    pending = next;
+  }
+  function settlePending(item: OrderBenchPendingView, detail: string) {
+    const next = pending.filter(p => p.clientId !== item.clientId), at = now();
+    const commit = () => {
+      durable(ORDER_BENCH_PENDING_KEY, next, at);
+      store.event?.(at, 'order-bench', item.symbol, `${detail}，${VENUE_NAMES[item.venue]} ${item.symbol} 订单 ${item.clientId}，原账户指纹 ${item.accountHash ?? '未保存'}`);
+    };
+    if (store.writeLiveTransaction) store.writeLiveTransaction(commit);
+    else commit();
+    pending = next;
+  }
+  try {
+    const stored = store.state<unknown>(ORDER_BENCH_PENDING_KEY);
+    if (stored === null) {
+      const older: OrderBenchPendingView[] = [];
+      for (const run of history) for (const p of run.probes) {
+        if (p.classification !== 'filled' && p.classification !== 'unknown') continue;
+        older.push({ clientId: p.clientId, venue: run.venue, symbol: run.symbol, accountHash: null, marketId: null,
+          coin: null, sentAt: p.sentAt, qty: p.qty, limit: p.limit, status: p.classification, filledQty: null });
+      }
+      if (older.length) savePending(older);
+    } else {
+      if (!Array.isArray(stored) || !stored.every(p => isRecord(p) && Number.isSafeInteger(p.clientId)
+        && ORDER_BENCH_VENUES.includes(p.venue as KeyVenue) && typeof p.symbol === 'string' && SYMBOL_RE.test(p.symbol)
+        && (p.accountHash === null || typeof p.accountHash === 'string' && /^[a-f0-9]{16}$/.test(p.accountHash))
+        && (p.marketId === null || Number.isSafeInteger(p.marketId)) && (p.coin === null || typeof p.coin === 'string')
+        && typeof p.qty === 'number' && p.qty > 0 && typeof p.limit === 'number' && p.limit > 0 && Number.isFinite(p.sentAt)
+        && ['pending', 'unknown', 'filled'].includes(String(p.status)) && (p.filledQty === null || typeof p.filledQty === 'number' && p.filledQty >= 0))
+        || new Set(stored.map(p => p.clientId)).size !== stored.length) throw new Error('记录格式无效');
+      pending = stored as OrderBenchPendingView[];
+    }
+  } catch {
+    ledgerProblem = '测速未决记录读取失败，已停止新开仓和测速。请从备份核对并修复记录';
+    log(`varlighter: ${ledgerProblem}`);
+  }
+  let lastClientId = pending.reduce((max, p) => Math.max(max, p.clientId), BENCH_CLIENT_ID_BASE);
   for (const run of history) {
     for (const probe of run.probes) {
       if (Number.isSafeInteger(probe.clientId) && probe.clientId > lastClientId) lastClientId = probe.clientId;
@@ -352,6 +397,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   let activeStopRequested = false;
   let activePromise: Promise<void> | null = null;
   const benchAlerts: LiveAlert[] = [];
+  for (const item of pending) pushAlert(`orderbench:pending:${item.clientId}`, `【DEX 测速单待核对】${VENUE_NAMES[item.venue]} ${item.symbol} 自编号 ${item.clientId}，请在下单测速页核对`);
 
   function pushAlert(key: string, text: string): void {
     if (benchAlerts.some(item => item.key === key)) return;
@@ -363,7 +409,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     const next = Math.max(lastClientId + 1, BENCH_CLIENT_ID_BASE);
     if (next > 2 ** 48 - 1) fail(500, 'client_id_overflow', '测速自编号超出上限');
     lastClientId = next;
-    store.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId }, at);
+    durable(ORDER_BENCH_RUNTIME_KEY, { lastClientId }, at);
     return next;
   }
 
@@ -413,6 +459,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     market: MarketSpec,
     runStop: AbortController,
     shutdownStop: AbortController,
+    accountHash: string,
   ): Promise<void> {
     let consecRejected = 0;
     try {
@@ -456,9 +503,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           break;
         }
         const curKeys = deps.keys?.read();
-        if (!curKeys || curKeys.problem || !curKeys.keys[req.venue]) {
+        if (!curKeys || curKeys.problem || accountHashOf(req.venue, curKeys.keys) !== accountHash) {
           run.status = 'aborted';
-          run.error = curKeys?.problem ?? `${VENUE_NAMES[req.venue]} 下单凭据已失效或移除`;
+          run.error = curKeys?.problem ?? `${VENUE_NAMES[req.venue]} 原账户凭据已失效、移除或更换`;
           break;
         }
         const vProblem = deps.venueProblem(req.venue);
@@ -499,8 +546,20 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           limit: orderSpec.limit,
           reduceOnly: false,
           clientId,
+          verifyIdentity: true,
+          beforeSend() {
+            const current = deps.keys?.read().keys;
+            if (!current || accountHashOf(req.venue, current) !== accountHash || current[req.venue]?.privateKey !== curKeys.keys[req.venue]?.privateKey) throw new Error('发送前交易凭据已变化');
+            const quote = deps.quote(req.venue, curMarket.symbol);
+            if (runStop.signal.aborted || stopSignal.aborted || deps.hasActivePosition(req.venue, curMarket.symbol)
+              || !quote || now() - quote.at > ORDER_BENCH_QUOTE_MAX_AGE_MS || !(quote.ask > quote.bid && quote.bid > orderSpec.limit)) throw new Error('发送前测速条件或远价盘口已变化');
+          },
         };
         const sentAt = now();
+        const intent: OrderBenchPendingView = { clientId, venue: req.venue, symbol: curMarket.symbol, accountHash, marketId: curMarket.id,
+          coin: curMarket.coin ?? null, sentAt, qty: order.qty, limit: order.limit, status: 'pending', filledQty: null };
+        try { savePending([...pending, intent]); }
+        catch { run.status = 'aborted'; run.error = '保存测速下单意图失败，未发单'; break; }
         const tStart = monoNow();
         let outcome: OrderOutcome;
         try {
@@ -520,6 +579,15 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         const submitTransport: OrderSubmitTransport | null = outcome.submitTransport ?? null;
         const classification = classifyBenchOutcome(req.venue, outcome);
         const statusText = outcome.kind === 'done' ? outcome.note : `结果未知：${outcome.reason}`;
+        try {
+          const next = pending.filter(p => p.clientId !== clientId);
+          if (classification === 'unknown' || classification === 'filled') next.push({ ...intent, status: classification, filledQty: outcome.kind === 'done' ? outcome.filledQty : null });
+          savePending(next);
+        } catch {
+          run.status = 'aborted'; run.error = '测速结果未能落盘，请逐笔核对原账户';
+          pushAlert(`orderbench:save:${clientId}`, `【DEX 测速单待核对】${VENUE_NAMES[req.venue]} ${curMarket.symbol} 自编号 ${clientId}，保存结果失败`);
+          break;
+        }
 
         run.probes.push({
           seq,
@@ -663,10 +731,11 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       maxCount: ORDER_BENCH_MAX_COUNT,
       maxNotionalUsd: ORDER_BENCH_MAX_NOTIONAL_USD,
       historyLimit: ORDER_BENCH_HISTORY_LIMIT,
-      keysProblem: deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据',
+      keysProblem: ledgerProblem ?? (deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据'),
       venues,
       active: activeRun ? cloneRun(activeRun) : null,
       history: history.map(cloneRun),
+      pending: pending.map(p => ({ ...p })),
     };
   }
 
@@ -685,6 +754,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
 
     const market = findMarket(req.venue, req.symbol);
     if (!market) fail(400, 'unknown_market', `${VENUE_NAMES[req.venue]} 市场目录中找不到标的 ${req.symbol}`);
+    const block = liveBlock(req.venue, market.symbol);
+    if (block) fail(409, 'bench_pending', block.reason);
     if (deps.hasActivePosition(req.venue, market.symbol)) {
       fail(409, 'live_position_active', `${market.symbol} 在 ${VENUE_NAMES[req.venue]} 存在未结束的实盘持仓，请先平仓后再测速`);
     }
@@ -733,7 +804,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     activeStopRequested = false;
     try { deps.syncPrivateStreams?.(); } catch { /* 忽略 */ }
 
-    activePromise = executeRun(run, req, market, runStop, shutdownStop)
+    activePromise = executeRun(run, req, market, runStop, shutdownStop, accountHashOf(req.venue, keysRead.keys)!)
       .catch(error => {
         log(`varlighter: 下单测速异常退出：${scrub(error instanceof Error ? error.message : String(error))}`);
       })
@@ -770,18 +841,48 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   }
 
   function liveBlock(venue: KeyVenue, symbol: string): { reason: string; attention: boolean } | null {
+    if (ledgerProblem) return { reason: ledgerProblem, attention: true };
     if (activeRun && activeRun.venue === venue) {
       return { reason: `正在对 ${VENUE_NAMES[venue]}（${activeRun.symbol}）执行下单测速，暂停实盘开新仓`, attention: false };
     }
     const target = normalizeBenchSymbol(venue, symbol);
-    const hazard = history.find(item => item.venue === venue && (item.unexpectedFill || item.unknownOutcome) && normalizeBenchSymbol(venue, item.symbol) === target);
+    const hazard = pending.find(item => item.venue === venue && normalizeBenchSymbol(venue, item.symbol) === target);
     if (hazard) {
       return {
-        reason: `下单测速曾在 ${VENUE_NAMES[venue]} ${hazard.symbol} 出现${hazard.unexpectedFill ? '意外成交' : '结果未知'}，请核对交易所账户后到测速页清空历史`,
+        reason: `下单测速在 ${VENUE_NAMES[venue]} ${hazard.symbol} 有${hazard.status === 'filled' ? '意外成交' : '结果未知的订单'}，请到测速页逐笔核对`,
         attention: true,
       };
     }
     return null;
+  }
+
+  const checking = new Set<number>();
+  async function resolveProbe(raw: unknown, manual: boolean): Promise<OrderBenchView> {
+    if (ledgerProblem) fail(503, 'storage_unavailable', ledgerProblem);
+    if (!isRecord(raw) || !Number.isSafeInteger(raw.clientId)) fail(400, 'invalid_body', '请提供待核对订单的自编号');
+    const item = pending.find(p => p.clientId === raw.clientId && p.venue === raw.venue && p.symbol === raw.symbol);
+    if (!item) fail(409, 'order_changed', '待核对测速单已变化，请刷新');
+    if (activeRun?.venue === item.venue || checking.has(item.clientId)) fail(409, 'busy', '该测速单仍在处理中，请稍后再试');
+    if (manual && raw.confirm !== String(item.clientId)) fail(400, 'confirmation_required', '人工结清需要确认该订单的完整自编号');
+    const without = () => pending.filter(p => p.clientId !== item.clientId);
+    if (manual) {
+      settlePending(item, '已人工核对并结清');
+      return view();
+    }
+    const keys = deps.keys?.read().keys;
+    if (!keys || !item.accountHash || accountHashOf(item.venue, keys) !== item.accountHash) fail(409, 'account_mismatch', '请配置原账户凭据；旧记录没有账户指纹时请在交易所人工核对并结清');
+    const market = findMarket(item.venue, item.symbol);
+    if (!market || market.id !== item.marketId || (market.coin ?? null) !== item.coin) fail(409, 'market_mismatch', '当前目录无法核实原标的，请在交易所人工核对');
+    checking.add(item.clientId);
+    try {
+      const result = await deps.trader(item.venue, keys).resolve({ market, side: 'buy', qty: item.qty, limit: item.limit, reduceOnly: false, clientId: item.clientId, verifyIdentity: true }, item.sentAt, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
+      if (accountHashOf(item.venue, deps.keys?.read().keys ?? {}) !== item.accountHash) fail(409, 'account_mismatch', '核对期间账户已变化，请重新配置原账户');
+      if (result.kind !== 'done' || !(result.filledQty >= 0 && result.filledQty <= item.qty)) fail(409, 'order_unconfirmed', '未取得原订单的明确终态，请继续核对原账户');
+      if (result.filledQty > 0) savePending([...without(), { ...item, status: 'filled', filledQty: Math.max(item.filledQty ?? 0, result.filledQty) }]);
+      else if (item.status === 'filled') fail(409, 'fill_recorded', '已有成交记录，请在交易所处理敞口后人工结清');
+      else settlePending(item, '原订单终态确认零成交');
+      return view();
+    } finally { checking.delete(item.clientId); }
   }
 
   return {
@@ -789,6 +890,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     start,
     stop,
     clear,
+    reconcile: (raw: unknown) => resolveProbe(raw, false),
+    settle: (raw: unknown) => resolveProbe(raw, true),
     idle,
     activeVenue: (): KeyVenue | null => activeRun?.venue ?? null,
     liveBlock,

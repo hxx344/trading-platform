@@ -12,7 +12,7 @@ import { routePage, varLighterViews } from '../src/dex/host.ts';
 import type { KeyVenue } from '../src/dex/keys.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
-import type { LiveKeys } from '../src/varlighter/livekeys.ts';
+import { accountHashOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { hedgeBound } from '../src/varlighter/plan.ts';
@@ -187,7 +187,7 @@ function harness(t: test.TestContext) {
 }
 /** 一笔刚落库、还没发出第一腿的开仓意图（进程在落库与发送之间退出时库里就是这样）。 */
 const intent = (openedAt: number): LivePosition => {
-  const side = (info: LegInfo, way: 'buy' | 'sell') => ({ venue: info.venue as KeyVenue, symbol: positionSymbol(info), side: way, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
+  const side = (info: LegInfo, way: 'buy' | 'sell') => ({ venue: info.venue as KeyVenue, accountHash: accountHashOf(info.venue as KeyVenue, ALL_KEYS)!, symbol: positionSymbol(info), side: way, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
   return { id: 'lseed-1', symbol: NVDA.key, direction: 'a_rich', ratio: 1, state: 'opening', step: 'a', openedAt, updatedAt: openedAt, closedAt: null, a: side(NVDA.a, 'sell'), b: side(NVDA.b, 'buy'),
     plan: { qty: 1, limit: 99.97 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '' };
 };
@@ -197,6 +197,39 @@ const sig = (direction: Direction, notionalUsd: number): LiveSignal => ({ direct
 const commit = (result: string | (() => void)): string | null => { if (typeof result === 'string') return result; result(); return null; };
 const near = (actual: number | null, expected: number, label = '') => assert.ok(actual !== null && Math.abs(actual - expected) < 1e-6, `${label} 实际 ${actual}，应为 ${expected}`);
 const liveError = (work: () => unknown): [string, number] | null => { try { work(); } catch (error) { assert.ok(error instanceof LiveError, `应为 LiveError：${String(error)}`); return [error.code, error.status]; } return null; };
+
+test('重启的原账户指纹约束查单、账户判零、对冲和平仓；旧记录转人工且能逐笔结清', async t => {
+  for (const fault of ['other-account', 'legacy-leg', 'legacy-intent', 'different-intent', 'rotated-key']) {
+    const h = harness(t), live = h.boot();
+    h.enable(live, [NVDA]);
+    h.s.place.lighter.push(lost('all'));
+    await h.open(live, NVDA);
+    const saved = h.store.liveActive()[0]!;
+    assert.equal(saved.pending!.accountHash, saved.a.accountHash);
+    assert.equal(saved.b.accountHash, accountHashOf('entropy', ALL_KEYS));
+    if (fault === 'other-account') h.s.keys = { ...ALL_KEYS, lighter: { ...ALL_KEYS.lighter!, accountIndex: ACCOUNT + 1 } };
+    if (fault === 'legacy-leg') delete saved.b.accountHash;
+    if (fault === 'legacy-intent') delete saved.pending!.accountHash;
+    if (fault === 'different-intent') saved.pending!.accountHash = saved.b.accountHash;
+    if (fault === 'rotated-key') h.s.keys = { ...ALL_KEYS, lighter: { ...ALL_KEYS.lighter!, privateKey: 'ef'.repeat(40), apiKeyIndex: 9 } };
+    h.store.saveLive(saved);
+    h.s.resolve.lighter.push({ kind: 'done', filledQty: saved.pending!.qty, avgPrice: saved.pending!.limit, note: '原单' });
+    const recovered = h.boot();
+    await h.step(recovered, ORDER_EXPIRY_MS.lighter + 1);
+    if (fault === 'rotated-key') {
+      assert.equal(h.position(recovered).state, 'open'); assert.equal(h.s.resolved.length, 1); assert.equal(h.s.sent.length, 2);
+      h.s.keys = { ...ALL_KEYS, lighter: { ...ALL_KEYS.lighter!, accountIndex: ACCOUNT + 1 } };
+      recovered.close({ id: saved.id }); await recovered.idle();
+      assert.equal(h.s.sent.length, 2); assert.equal(h.position(recovered).state, 'stuck');
+    } else {
+      assert.equal(h.position(recovered).state, 'stuck', fault);
+      assert.deepEqual([h.s.resolved.length, h.s.reads.length, h.s.sent.length], [0, 0, 1]);
+      assert.throws(() => recovered.resume(), /先处理/);
+      recovered.dismiss({ id: saved.id, confirm: 'DISMISS' }); recovered.resume();
+      assert.equal(h.trades(recovered)[0]!.closeReason, 'dismissed');
+    }
+  }
+});
 
 test('实盘开平仓：先下 A、按 A 的实际成交量乘乘数下 B，跟随模拟盘平仓；净盈亏含两腿手续费，名义取模拟名义与单笔上限的较小值', async t => {
   const h = harness(t), live = h.boot();
@@ -1066,13 +1099,14 @@ test('持仓途中凭据被移除或凭据文件读不懂：还没发过单的�
   assert.deepEqual(g.alerts().map(item => item.key.split(':')[0]), ['stuck', 'halt']);
   g.check();
 
-  // 持仓中另一条腿的凭据被移除：持有期间不动，平仓信号来了平不了，转人工；一笔平仓单都不发（不留半边）。
+  // 持仓中另一条腿的凭据被移除：下一轮即转人工，平仓信号不再发送半边订单。
   const e = harness(t), third = e.boot();
   e.enable(third, [NVDA]);
   await e.open(third, NVDA);
   e.s.keys = { lighter: ALL_KEYS.lighter };
   await e.run(third, 30_000, 5_000);
-  assert.deepEqual([e.position(third).state, third.view().halt], ['open', null]);
+  assert.equal(e.position(third).state, 'stuck');
+  assert.match(third.view().halt!, /交易凭据已不在/);
   await e.closeSignal(third, NVDA);
   assert.deepEqual([e.s.sent.length, e.position(third).state, e.position(third).note], [2, 'stuck', '交易凭据已不在，无法继续下单']);
   e.check();

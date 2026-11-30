@@ -3,6 +3,7 @@
 // 意外成交与结果未知立即中止告警（L039/L212）、runId 绑定停止（L202）、同标的实盘持仓隔离、
 // clientId >= 2^46 跨重启持久且不污染 entropy_cost，以及通过 openVarLighter + localDexForward 的路由闭环。
 import test from 'node:test';
+import { agentResponse } from './fixtures/dex-agent.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,6 +18,7 @@ import { pairKey, type MarketSpec, type PairInfo } from '../src/varlighter/model
 import {
   BENCH_CLIENT_ID_BASE,
   ORDER_BENCH_HISTORY_KEY,
+  ORDER_BENCH_PENDING_KEY,
   ORDER_BENCH_RUNTIME_KEY,
   OrderBenchError,
   classifyBenchOutcome,
@@ -25,7 +27,7 @@ import {
   readOrderBenchRequest,
   summarizeBenchProbes,
 } from '../src/varlighter/order-bench.ts';
-import { createEntropyTrader, type OrderOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
+import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import type { OrderBenchRunView, OrderBenchView } from '../src/varlighter/views.ts';
 
@@ -82,6 +84,79 @@ async function waitDone(viewFn: () => OrderBenchView, timeoutMs = 4_000): Promis
   }
   throw new Error('等待下单测速完成超时');
 }
+
+test('测速意图在发送前单独落盘，模拟进程退出、滚动历史、换账户和错标的都不能解封，原单零成交或人工结清可释放', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-bench-recover-'));
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE)), keys = setupKeys(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const request = { confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 1, intervalMs: 500 };
+  const stopSignal = new AbortController().signal;
+  let placeCount = 0, resolveCount = 0, marketId = 110;
+  let result: ResolveOutcome = { kind: 'absent', reason: '未找到' };
+  let entered!: () => void;
+  const enteredPlace = new Promise<void>(r => { entered = r; });
+  const make = () => createOrderBencher({
+    store, keys, now: () => T0, monoNow: () => 1000, stopped: () => false, stopSignal, log() {},
+    fetchImpl: async () => Response.json({ code: 200 }), venueProblem: () => null,
+    markets: () => [MARKET_NVDA('lighter', { id: marketId })], market: () => MARKET_NVDA('lighter', { id: marketId }),
+    quote: () => ({ bid: 182.10, ask: 182.20, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
+    trader: (_venue, bound) => ({
+      async place(order) {
+        const [saved] = store.state<OrderBenchView['pending']>(ORDER_BENCH_PENDING_KEY)!;
+        assert.equal(saved!.clientId, order.clientId);
+        assert.equal(saved!.qty, order.qty); assert.equal(saved!.status, 'pending'); assert.ok(saved!.accountHash);
+        placeCount++; entered(); return new Promise<OrderOutcome>(() => {});
+      },
+      async resolve(order) {
+        resolveCount++; assert.equal(bound.lighter?.accountIndex, 1001);
+        assert.equal(order.market.id, 110); assert.equal(order.verifyIdentity, true);
+        assert.equal(order.clientId, BENCH_CLIENT_ID_BASE + 1); return result;
+      },
+    }),
+  });
+  const crashed = make();
+  crashed.start(request); await enteredPlace;
+  assert.equal(store.state(ORDER_BENCH_HISTORY_KEY), null);
+  const recovered = make(), [item] = recovered.view().pending;
+  assert.equal(item!.status, 'pending');
+  recovered.clear();
+  assert.ok(make().liveBlock('lighter', 'NVDA')?.attention);
+  assert.throws(() => recovered.start(request), /结果未知/);
+  keys.set('lighter', { accountIndex: 1002, apiKeyIndex: 7, privateKey: LIGHTER_KEY });
+  await assert.rejects(recovered.reconcile(item), /原账户/);
+  keys.set('lighter', { accountIndex: 1001, apiKeyIndex: 8, privateKey: 'cd'.repeat(40) });
+  marketId = 111; await assert.rejects(recovered.reconcile(item), /原标的/); marketId = 110;
+  assert.equal(resolveCount, 0);
+  await assert.rejects(recovered.reconcile(item), /明确终态/);
+  const recorded = store.state<OrderBenchView['pending']>(ORDER_BENCH_PENDING_KEY)!;
+  result = { kind: 'done', filledQty: 0, avgPrice: null, note: '原单已撤' };
+  await recovered.reconcile(item); assert.equal(recovered.liveBlock('lighter', 'NVDA'), null);
+  store.setState(ORDER_BENCH_PENDING_KEY, recorded, T0);
+  const recoveredFill = make();
+  result = { kind: 'done', filledQty: 0.01, avgPrice: 176, note: '部分成交' };
+  await recoveredFill.reconcile(item);
+  assert.equal(make().view().pending[0]!.filledQty, 0.01);
+  result = { kind: 'done', filledQty: 0, avgPrice: null, note: '矛盾回执' };
+  await assert.rejects(recoveredFill.reconcile(item), /已有成交/);
+  await assert.rejects(recoveredFill.settle({ ...item, symbol: 'OTHER', confirm: String(item!.clientId) }), /已变化/);
+  const event = store.event;
+  store.event = () => { throw new Error('audit disk full'); };
+  await assert.rejects(recoveredFill.settle({ ...item, confirm: String(item!.clientId) }), /disk full/);
+  assert.equal(make().view().pending[0]!.status, 'filled');
+  store.event = event;
+  await recoveredFill.settle({ ...item, confirm: String(item!.clientId) });
+  assert.deepEqual(make().view().pending, []); assert.equal(placeCount, 1);
+  store.setState(ORDER_BENCH_PENDING_KEY, { corrupt: true }, T0);
+  const unreadable = make(); assert.throws(() => unreadable.start(request), /未决记录读取失败/);
+  assert.ok(unreadable.liveBlock('rh', 'BTC')?.attention);
+  store.setState(ORDER_BENCH_PENDING_KEY, [], T0);
+  const save = store.saveLiveState;
+  store.saveLiveState = (key, value, at) => { if (key === ORDER_BENCH_PENDING_KEY) throw new Error('disk full'); save(key, value, at); };
+  const failed = make(); failed.start(request);
+  const stopped = await waitDone(failed.view);
+  assert.equal(stopped.history[0]!.error, '保存测速下单意图失败，未发单');
+  assert.equal(placeCount, 1);
+});
 
 class MockSocket implements SocketLike {
   readyState = 0;
@@ -321,6 +396,10 @@ test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 �
     assert.equal(viewFill.history[0]!.unexpectedFill, true);
     assert.equal(viewFill.history[0]!.probes.length, 1);
     assert.ok(bencher2.alerts().some(a => a.key.startsWith('orderbench:fill:') && a.text.includes('意外成交')));
+    const filled = viewFill.pending[0]!;
+    await assert.rejects(bencher2.settle({ ...filled, confirm: 'other' }), /自编号/);
+    assert.throws(() => bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA' }), /意外成交/);
+    await bencher2.settle({ ...filled, confirm: String(filled.clientId) });
 
     // 6. 结果未知立即中止并触发带自编号告警（L039/L212）
     scripts.push(async () => ({ kind: 'unknown', reason: 'HTTP 504 网关超时', prepMs: 3, totalMs: 5000 }));
@@ -331,6 +410,9 @@ test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 �
     assert.equal(unkRun.unknownOutcome, true);
     assert.equal(unkRun.probes.length, 1);
     assert.ok(bencher2.alerts().some(a => a.key.startsWith('orderbench:unknown:') && a.text.includes(String(unkRun.probes[0]!.clientId))));
+    const unknown = viewUnk.pending[0]!;
+    await assert.rejects(bencher2.reconcile(unknown), /明确终态/);
+    await bencher2.settle({ ...unknown, confirm: String(unknown.clientId) });
 
     // 7. 绑定 runId 停止与 idle() 停服收口
     const stopStart = bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 5, intervalMs: 3_000 });
@@ -576,6 +658,8 @@ test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期
     assert.equal(vThrow.history[0]!.status, 'aborted');
     assert.equal(vThrow.history[0]!.unknownOutcome, true);
     assert.ok(bencher.alerts().some(a => a.text.includes('结果未知') && !a.text.includes(ADDRESS)));
+    const interrupted = vThrow.pending[0]!;
+    await bencher.settle({ ...interrupted, confirm: String(interrupted.clientId) });
     scriptMode = 'ok';
 
     bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500 });
@@ -618,6 +702,8 @@ test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () =>
     now: () => T0,
     fetchImpl: (async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      const identity = agentResponse(body.type, ADDRESS);
+      if (identity) return identity;
       if (body.type === 'perpDexs') {
         dexCalls++;
         await gateDex;
@@ -757,7 +843,10 @@ test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () =>
     assert.ok(afterUnknown && afterUnknown.reason.includes('结果未知') && afterUnknown.attention === true);
 
     views.orderBenchClear();
-    assert.deepEqual(engine.live()!.blocker(pair, 20), { reason: '实盘持仓已到上限 20 笔', attention: false }, '清空测速历史后实盘开仓解除阻塞');
+    assert.match(engine.live()!.blocker(pair, 20)!.reason, /结果未知/, '清空历史保留阻塞');
+    const [pending] = (views.orderBench() as OrderBenchView).pending;
+    assert.equal((await forward.page({ method: 'POST', path: 'order-bench/settle', query: [], body: { ...pending, confirm: String(pending!.clientId) } })).status, 200);
+    assert.deepEqual(engine.live()!.blocker(pair, 20), { reason: '实盘持仓已到上限 20 笔', attention: false });
   } finally {
     holder?.engine?.close();
     rmSync(dir, { recursive: true, force: true });

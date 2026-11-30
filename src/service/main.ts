@@ -18,6 +18,7 @@ import { holdAccountLocks } from '../live/setup.ts';
 import { AsterClient, RequestBudget, type AsterCredentials } from '../aster/client.ts';
 import { AsterTransferConnector } from '../aster/transfer.ts';
 import { AsterTradingConnector } from '../aster/trading.ts';
+import { createAsterDepthStream } from '../aster/depth-stream.ts';
 import { createAsterUnwind } from '../aster/unwind.ts';
 import type { WebApp } from '../web-assets.ts';
 import { readComponentBuild } from '../component-build.ts';
@@ -460,10 +461,15 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
-  // ASTER 配对双边错价 GTX 拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite。
+  // ASTER 配对双边错价挂单拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite + 按需盘口 WS。
+  const asterDepthStream = createAsterDepthStream({
+    ...(connect ? { connect } : {}),
+    log: line => process.stderr.write(`${line}\n`),
+  });
   const asterUnwind = createAsterUnwind({
     dir,
     trading,
+    depthStream: asterDepthStream,
     pairs: () => executor.transferPairAccounts(),
     positionsView: () => executor.asterPositions(),
     hasOpenAdl: pairId => executor.adlPairs().some(pair => pair.pairId === pairId && pair.incident !== null),

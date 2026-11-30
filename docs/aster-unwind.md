@@ -1,21 +1,29 @@
-# ASTER 配对双边错价 GTX 拆单平仓
+# ASTER 配对双边错价挂单拆单平仓
 
 用于解决 ASTER 配对组同一主账户下两个子账号持有相反方向仓位（无论 A 多 B 空如 `XAGUSD1`，还是 A 空 B 多如 `XAUUSD1` / `CRCLUSD1`）时，双边市价平仓损耗过大、且直接同价对敲会被交易所自成交防卫（STP）取消的问题。
 
 ## 1. 范围与回滚
 
-- **首发版本**：`v0.131.0`
-- **回滚版本**：`v0.130.0`（`sudo bash install.sh --version v0.130.0`）
-- **存储隔离**：任务、委托与幂等命令写入数据目录独立的 `aster-unwind.sqlite`，**不修改主库 `executor-live.sqlite` 结构**，也不修改 `config.json` 与 `secrets.json`。回退前在页面暂停并结束拆单任务、确认交易所已无 `unw-*` 挂单即可，无需迁移库或配置。
-- **请求额度**：所有读取、挂单、撤单、查单与深度读取全部走 `priority: 'normal'`，绝不占用 `adlReserve`。
+- **首发版本**：`v0.131.0`（`v0.132.0` 新增按需 WS 盘口实时推送与 `HIDDEN` 隐藏单选项）
+- **回滚版本**：`v0.131.0`（`sudo bash install.sh --version v0.131.0`）
+- **存储隔离**：任务、委托与幂等命令写入数据目录独立的 `aster-unwind.sqlite`（结构版本保持 `1`，仅在 JSON 载荷中扩展可选字段 `config.timeInForce`、`market.source` 与 `order.timeInForce`），**不修改主库 `executor-live.sqlite` 结构**，也不修改 `config.json` 与 `secrets.json`。回退前在页面暂停并结束运行中的拆单任务（尤其是采用 `HIDDEN` 的任务）、确认交易所已无 `unw-*` 挂单即可，无需迁移库或配置。
+- **请求额度**：所有读取、挂单、撤单、查单与 REST 兜底深度读取全部走 `priority: 'normal'`，绝不占用 `adlReserve`。
 
-## 2. 报价与防自成交机制
+## 2. 盘口来源、报价与防自成交机制
 
-### 2.1 剥离己方挂单深度（`stripOwnBook`）
-每轮读取公开盘口 `GET /fapi/v3/depth?symbol=<合约>&limit=10` 后，按价格精确扣除当前本任务两侧未成交挂单（`quantity - filledQuantity`）的数量，再取剩余买一/卖一作为真实外部对手盘（`extBid` / `extAsk`），避免自己抬高或压低报价。
+### 2.1 按需 WS 盘口推送、剥离己方深度（`stripOwnBook`）与 REST 兜底
+- **按需盘口流（`depth-stream.ts`）**：仅当存在 `running` 拆单任务时，按合约按需连接公开深度流 `wss://fstream.asterdex.com/ws/<合约小写>@depth10@500ms`（任务暂停、停止或结束后自动断连）。沿用 30 秒 `LIST_SUBSCRIPTIONS` 应用层保活与 95 秒无响应重连；一旦收到错误、断线或畸形帧**立即清空内存快照**。
+- **主用与兜底**：若当前连接健康且最近一帧本地接收时间距今 `<= 3000 ms`，直接采用 WS 快照（`market.source = 'ws'`）并将该轮公开 `depth` REST 权重降为 0；断线、重连中或快照超过 3000 ms 自动回退 REST `GET /fapi/v3/depth?symbol=<合约>&limit=10`（`market.source = 'rest'`）。
+- **急撤唤醒与节流**：每次收到 WS 盘口更新后，在内存中用当前挂单执行 `stripOwnBook`（仅对可见单）+ `computeQuotes` + `shouldCancelOpenOrder(..., minRestMs = ∞)` 预判：仅当触发**立即撤单条件**（对手一档贴近/穿过、防自成交间距不足、目标暂停/完成、剩余量超允许敞口或盘口不利外移）时立即唤醒撤单；若命中每任务 250 ms 冷却窗口，则通过 `scheduleWsWake` 合并调度剩余冷却时长的单次尾随定时器，绝不丢弃急撤信号或落入 `intervalMs` 长睡；良性波动或有利追价不提前唤醒，仍受 `minRestMs = max(3000 ms, intervalMs)` 节流。
+- **发单前 WS 新鲜度复核**：Phase A 撤单结束后进入 Phase B/C 发新单前，复核当前 WS 快照代次与连接状态：若 WS 断线失效或盘口逆向移动/踩穿对手盘/可用敞口收窄，立刻放弃本轮旧价发单并通过 `scheduleWsWake` 唤醒重算（冷却期内亦安排 ≤ 250 ms 尾随重试）。
+- **己方深度扣除边界**：
+  - `GTX`（可见挂单）须先经 `stripOwnBook` 按价格精确扣除当前本任务未成交挂单（`quantity - filledQuantity`）数量，再取外部买一/卖一（`extBid` / `extAsk`）；
+  - `HIDDEN`（隐藏单）不会进入交易所公开深度，读取公开盘口后**跳过 `stripOwnBook` 扣减**，避免误把同价位外部对手流动性扣掉。
 
-### 2.2 双边错价与库存偏移（`computeQuotes`）
-- 全程仅下 `type: LIMIT`、`timeInForce: GTX`（Post-Only）只减仓限价单：
+### 2.2 挂单方式（`GTX` / `HIDDEN`）、双边错价与库存偏移（`computeQuotes`）
+- 全程仅下 `type: LIMIT` 只减仓限价单，支持按任务选择 `timeInForce`：
+  - **`GTX`（默认，Post-Only）**：仅当交易所支持 `GTX` 时可用；进入盘口即吃单会被 `-5022` / `EXPIRED` 免费拒单，零 Taker 手续费风险。
+  - **`HIDDEN`（隐藏单）**：仅当 `exchangeInfo.timeInForce` 明确包含 `HIDDEN` 时允许预览与下单；盘口不可见可减少被抢跑压价，但**与 `GTX` 互斥且无交易所级 Post-Only 保护**——发单在途数十到数百毫秒内若盘口跳穿挂单价，会直接按对手盘吃单成交（`FILLED` / `PARTIALLY_FILLED`）并计入平仓进度、跳过同轮旧现场另一侧发单。若发生结果未知（`unknown` / `-2013`），`openOrders + positionRisk` 双重复核看到持仓下降会立即 `halted` 转人工，不会误判未创建。
   - 双向持仓模式（`LONG` / `SHORT`）按 `positionSide` 减仓，不传 `reduceOnly`；
   - 单向持仓模式（`BOTH`）附带 `reduceOnly: 'true'`。
 - **库存偏移与敞口上限**：设 `netShift = buyRemaining - sellRemaining`。
@@ -25,11 +33,11 @@
 - **防自成交硬性约束**：
   1. 买价严格小于 `extAsk`，卖价严格大于 `extBid`；
   2. 双边同时存在时强制满足 `sellPrice - buyPrice >= minGapTicks * tickSize`（`minGapTicks >= 1`）；
-  3. 每轮按 **Phase A（先撤冲突/过时挂单并确认终态）→ Phase B/C（校验间隔后再发新单）** 顺序执行；只要有撤单尚未结清或撤单途中发生新成交，本轮立即结束，绝不在旧现场或单边未知态下发新单；
+  3. 每轮按 **Phase A（先撤冲突/过时挂单并确认终态）→ Phase B/C（校验最新盘口与间隔后再发新单）** 顺序执行；只要有撤单尚未结清或撤单途中发生新成交，本轮立即结束，绝不在旧现场或单边未知态下发新单；
   4. 任何一侧存在 `unknown` / `canceling` 委托时暂停双侧发新单。
 
 ### 2.3 改单迟滞（`shouldCancelOpenOrder`）
-- 目标暂停、剩余量超允许敞口、踩到外部对手盘、与对侧价差小于 `minGapTicks` 或盘口反向移动时**立即撤单**；
+- 目标暂停、剩余量超允许敞口、踩到外部对手盘、与对侧价差小于 `minGapTicks` 或盘口反向移动时**立即撤单**（含 WS 推来触发立刻唤醒）；
 - 盘口向有利方向拉开且未破安全边界时，需至少静置 `max(3000 ms, intervalMs)` 才撤旧追近，减少无意义撤挂权重。
 
 ## 3. 状态机、联动守卫与故障恢复
@@ -41,7 +49,7 @@
   - 检测到任何非本任务追踪的外部挂单（含人工挂单或遗留孤儿 `unw-*` 挂单）；
   - 连续 15 次因 `-5022` / `EXPIRED` 无法挂入盘口（防空转限流）；
   - 连续 5 次撤单失败或连续 60 秒因失租/断流无法发出撤单（达到上限后停止自动重发撤单与重复告警，保留每 30 秒只读查单，并在操作者点击「结束任务」后再次做一次有界核对）；
-  - 未知委托超 120 秒仍未结清，或连续 2 次 `-2013` 查无（中间若遇实际读取失败归零重计）且 `openOrders` / `positionRisk` 复核发现持仓与预期不一致（L091/L093）；说明：`LIMIT + GTX` 不会立即吃单成交且任何后续滞后挂单均会被 `foreign` 检查拦截，故最小未创建核对窗采用 15 秒而非 60 秒；
+  - 未知委托超 120 秒仍未结清，或连续 2 次 `-2013` 查无（中间若遇实际读取失败归零重计）且 `openOrders` / `positionRisk` 复核发现持仓与预期不一致（L091/L093）；说明：`LIMIT + GTX` 不会立即吃单成交且任何后续滞后挂单均会被 `foreign` 检查拦截，故最小未创建核对窗采用 15 秒而非 60 秒（对 `HIDDEN` 而言，即使发生瞬间吃单，`positionRisk` 持仓也会下降并触发人工核对暂停，若挂出未成仍可在 `openOrders` 查到，同样安全）；
   - 任一子账号在同合约新开双向对锁持仓；
   - 遇到不可恢复的交易拒单（如保证金或权限异常）。
 - **服务停机与重启**：

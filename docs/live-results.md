@@ -233,6 +233,15 @@
 - `view=ticks` 读出的一档与同一时刻 `view=samples` 的 `aBid0`/`aAsk0`/`bBid0`/`bAsk0` 是否一致；`view=signals` 的条数与 `view=live` 跳过统计、`sources.push.recheck` 是否对得上。
 - 服务重启前后的缺口有多长（停止时最后不到一秒的行可能丢，重启后第一条由每秒核对补上）。
 
+## 待实测：DEX 价差止损持续确认（[dexspread.md](dexspread.md) 第 31 节，v0.133.0）
+
+只在单元测试、替身后端的本地预览与周末逐笔录制的离线核对上验证过。上线后经只读 MCP 的 `varlighter` 核对，结果回填本节与 [dexspread.md](dexspread.md) 第 31 节：
+
+- `view=state` 的 `sources.push.stopConfirm`：`recovered` 占 `pending` 的比例（被过滤的插针有多少），`confirmed` 后实际平仓价相对触线时多亏了多少基点。
+- 确认是靠连续确认还是靠 3 倍总时长上限达成的大致比例（同价不推的冷门腿会常拖到上限），上限是否需要调。
+- 实盘事件里「止损线触及后 N 毫秒内恢复，不平仓」的分布；有没有确认期间价差持续恶化、1 秒后以更差价格止损的情形，据此决定 1000 毫秒是否要调。
+- 工作日行情下按第 31.6 节同样方法复核对冲腿静默期与 Entropy 第一腿滑点（周末只有 6 笔真实开仓）；若把 `openLegASlippageBps` 调到 3，核对首腿成交率与开仓偏离的变化。
+
 ## 待实测：ASTER 双边挂单平仓（GTX，[aster-unwind.md](aster-unwind.md)，v0.131.0）
 
 只在替身交易所（含跨子账号 STP 校验）与单元测试上验证过，尚未在真实 ASTER 账户上实盘挂单平仓。上线后先用小单量核对，结果回填本节与 [aster-unwind.md](aster-unwind.md)：
@@ -240,3 +249,8 @@
 - **GTX 与只减仓参数**：双向持仓（`LONG` / `SHORT`）不带 `reduceOnly`、单向持仓（`BOTH`）带 `reduceOnly=true` 的 `LIMIT + GTX` 委托在 `XAGUSD1` 上被交易所正常接受；触及对手盘时交易所是否稳定返回 `-5022` 或立即 `EXPIRED`。
 - **剥离己方深度与用户推送**：`ORDER_TRADE_UPDATE` 实时推送对 `unw-*` 限价成交与撤单的到达延时（能否在下一轮 3s 轮询前触发快速追平），以及 `-2011` 撤单查重在部分成交后撤单场景下的终态核对。
 - **多轮平仓实现价差**：在欧美白银时段用小单跑数批 `XAGUSD1` 拆单，核对页面展示的双边成交均价、实现价差与账户 `positionRisk`/成交流水的一致性，以及 120s 出口 IP 请求权重余量（确认不挤占保证金划转与 ADL 预留）。
+
+### v0.132.0 新增待实测（WS 盘口推送 + HIDDEN 隐藏单）
+
+- **按需盘口 WS 保活与回退**：核实服务器日志中 `wss://fstream.asterdex.com/ws/<symbol>@depth10@500ms` 的 30 秒 `LIST_SUBSCRIPTIONS` 保活稳定性（长跑无每 4–7 分钟 1006 断连）、启动/暂停时的即时建连/断连状态，以及触发急撤后的实际撤单响应延迟与 `GET /fapi/v3/depth` REST 权重节省幅度。
+- **`HIDDEN` 隐藏单实盘行为**：用极小单量在 `XAGUSD1` 实测 `LIMIT + HIDDEN` 委托回报、实际 Maker / Taker 费率及撮合优先级（对比公开 `GTX` 的成交速度与是否出现发单在途跳穿吃单）。

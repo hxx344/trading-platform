@@ -58,6 +58,7 @@ export interface LimitOrderRequest {
   symbol: string;
   side: 'buy' | 'sell';
   positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  timeInForce?: 'GTX' | 'HIDDEN';
   price: string;
   quantity: string;
 }
@@ -87,6 +88,8 @@ export interface LimitMarketRule {
   minNotional: string;
   quoteAsset: string;
   tradable: boolean;
+  supportsGtx: boolean;
+  supportsHidden: boolean;
 }
 
 export interface AsterDepth {
@@ -167,8 +170,8 @@ export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
   } catch { return null; }
 }
 
-/** Price, lot and min-notional filters for LIMIT + GTX orders. */
-export function limitMarketRule(row: Record<string, unknown>): Omit<LimitMarketRule, 'symbol' | 'quoteAsset' | 'tradable'> {
+/** Price, lot and min-notional filters for LIMIT (GTX / HIDDEN) orders. */
+export function limitMarketRule(row: Record<string, unknown>): Omit<LimitMarketRule, 'symbol' | 'quoteAsset' | 'tradable' | 'supportsGtx' | 'supportsHidden'> {
   const filters = new Map<string, Record<string, unknown>>();
   for (const item of list(row.filters, '交易过滤器', 100)) {
     const filter = record(item, '交易过滤器');
@@ -426,7 +429,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
     }, false);
   }
 
-  /** Contract rules for LIMIT + GTX orders (normal priority, never spends the ADL reserve). */
+  /** Contract rules for LIMIT (GTX / HIDDEN) orders (normal priority, never spends the ADL reserve). */
   async limitRule(symbol: string, { signal }: CallOptions): Promise<LimitMarketRule> {
     const symbols = await this.loadExchangeInfo('normal', signal);
     const row = symbols.get(symbol);
@@ -437,11 +440,15 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
       const tif = row.timeInForce;
       if (tif !== undefined && (!Array.isArray(tif) || tif.some(kind => typeof kind !== 'string'))) throw new ShapeError(`${symbol} 有效方式无效`);
       if (typeof row.quoteAsset !== 'string') throw new ShapeError(`${symbol} 计价资产无效`);
-      const supportsGtx = !Array.isArray(tif) || tif.length === 0 || tif.includes('GTX');
+      const tradingLimit = row.status === 'TRADING' && types.includes('LIMIT');
+      const supportsGtx = tradingLimit && (!Array.isArray(tif) || tif.length === 0 || tif.includes('GTX'));
+      const supportsHidden = tradingLimit && Array.isArray(tif) && tif.includes('HIDDEN');
       return {
         symbol,
         ...limitMarketRule(row),
-        tradable: row.status === 'TRADING' && types.includes('LIMIT') && supportsGtx,
+        tradable: supportsGtx || supportsHidden,
+        supportsGtx,
+        supportsHidden,
         quoteAsset: row.quoteAsset,
       };
     }, false);
@@ -495,14 +502,15 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
     }), false);
   }
 
-  /** Post-only (GTX) reduce-only limit order (normal priority). */
+  /** Limit reduce-only order (GTX post-only by default, or HIDDEN; normal priority). */
   async placeLimit(accountId: string, request: LimitOrderRequest, { signal, beforeSend }: SendOptions): Promise<LimitOrderReport> {
+    const timeInForce = request.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX';
     const params: Record<string, string> = {
       symbol: request.symbol,
       side: request.side === 'buy' ? 'BUY' : 'SELL',
       positionSide: request.positionSide,
       type: 'LIMIT',
-      timeInForce: 'GTX',
+      timeInForce,
       price: request.price,
       quantity: request.quantity,
       newClientOrderId: request.clientOrderId,

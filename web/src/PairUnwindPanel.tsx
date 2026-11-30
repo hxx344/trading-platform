@@ -40,6 +40,8 @@ function ActiveTaskView({
   const [actionError, setActionError] = useState<string | null>(null);
   const busyRef = useRef(false);
   const spreadSummary = formatSpreadSummary(task);
+  const tif = task.config.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX';
+  const sourceTag = task.market?.source === 'ws' ? ' · WS 实时' : task.market?.source === 'rest' ? ' · REST 兜底' : '';
   const canPause = task.status === 'running';
   const canResume = (task.status === 'paused' || task.status === 'halted') && pairEnabled && !hasOpenAdl;
   const canCancel = task.status !== 'completed' && task.status !== 'canceled' && task.status !== 'stopping';
@@ -48,7 +50,7 @@ function ActiveTaskView({
     if (busyRef.current) return;
     if (op === 'cancel') {
       const ok = await dialog.confirm(
-        `确认结束 ${task.symbol} 双边拆单任务？服务端会撤销全部在途 GTX 挂单并结束任务（已成交部分保留）。`,
+        `确认结束 ${task.symbol} 双边拆单任务？服务端会撤销全部在途 ${tif} 挂单并结束任务（已成交部分保留）。`,
         { title: '确认结束拆单任务', confirmLabel: '结束任务', tone: 'danger' },
       );
       if (!ok || !dialog.isAlive()) return;
@@ -81,12 +83,12 @@ function ActiveTaskView({
     <div className="pair-adl-summary unwind-summary">
       <div>
         <span className="muted">合约与状态</span>
-        <strong>{task.symbol} · <span className={statusTone(task.status)}>{UNWIND_STATUS_LABELS[task.status]}</span></strong>
+        <strong>{task.symbol} · {tif} · <span className={statusTone(task.status)}>{UNWIND_STATUS_LABELS[task.status]}</span></strong>
       </div>
       <div>
-        <span className="muted">外部盘口（去己方）</span>
+        <span className="muted">{tif === 'HIDDEN' ? '外部盘口（隐藏单不扣己方）' : '外部盘口（去己方）'}</span>
         <strong>{task.market?.extBid ?? '—'} / {task.market?.extAsk ?? '—'}</strong>
-        <small className="muted">点差 {extSpread} {task.quoteAsset}{task.market ? ` · ${clock(task.market.at)}` : ''}</small>
+        <small className="muted">点差 {extSpread} {task.quoteAsset}{task.market ? ` · ${clock(task.market.at)}${sourceTag}` : ''}</small>
       </div>
       <div>
         <span className="muted">当前净偏差 / 上限</span>
@@ -252,11 +254,11 @@ export function PairUnwindPanel({
     }
   };
 
-  return <section className="panel pair-unwind-panel" aria-label="双边挂单平仓（错价 GTX）" data-unwind-pair={pair.id}>
+  return <section className="panel pair-unwind-panel" aria-label="双边挂单平仓（错价挂单）" data-unwind-pair={pair.id}>
     <div className="section-head">
       <div>
-        <h2>双边挂单平仓（错价 GTX）</h2>
-        <span className="muted">全程只下 Post-Only 只减仓限价单，绝不主动市价吃单，保持间距防自成交</span>
+        <h2>双边挂单平仓（错价挂单）</h2>
+        <span className="muted">支持 Post-Only (GTX) 与隐藏单 (HIDDEN)，WS 盘口实时联动、保持间距防自成交</span>
       </div>
       <span className="small-note">{activeTask ? UNWIND_STATUS_LABELS[activeTask.status] : data?.available ? '空闲' : '不可用'}</span>
     </div>
@@ -300,6 +302,19 @@ export function PairUnwindPanel({
             <option value="symmetric">对称减仓（两边各平相同数量）</option>
           </select>
           <small>全平会自动先通过落后侧买/卖单拉平初始差额。</small>
+        </label>
+
+        <label htmlFor={`${pair.id}-unwind-tif`}>
+          挂单方式
+          <select id={`${pair.id}-unwind-tif`} data-slot="select-trigger" data-unwind-field="timeInForce"
+            value={form.timeInForce} disabled={busy}
+            onChange={event => edit({ timeInForce: event.target.value === 'HIDDEN' ? 'HIDDEN' : 'GTX' })}>
+            <option value="GTX">GTX 仅挂单（Post-Only，默认）</option>
+            <option value="HIDDEN">HIDDEN 隐藏单（盘口不可见，无 Post-Only）</option>
+          </select>
+          <small>{form.timeInForce === 'HIDDEN'
+            ? '盘口不可见且不做己方深度扣除；与 GTX 互斥，无 Post-Only 保护，在途跳穿可能直接吃单。'
+            : '默认推荐：盘口跳穿会由交易所免费拒单，绝不主动吃单并自动扣除己方挂单深度。'}</small>
         </label>
 
         {form.mode === 'symmetric' ? <label htmlFor={`${pair.id}-unwind-target`}>
@@ -374,7 +389,7 @@ export function PairUnwindPanel({
             {data.recentTasks.map(item => <tr key={item.id}>
               <td>{stamp(item.createdAt)}</td>
               <td>{item.symbol}</td>
-              <td>{item.config.mode === 'flatten' ? '全平' : '对称'}</td>
+              <td>{item.config.mode === 'flatten' ? '全平' : '对称'} · {item.config.timeInForce ?? 'GTX'}</td>
               <td className="number">{fmt(item.sellLong.filledQty)} @ {item.sellLong.avgPrice ?? '—'}</td>
               <td className="number">{fmt(item.buyShort.filledQty)} @ {item.buyShort.avgPrice ?? '—'}</td>
               <td>{formatSpreadSummary(item).text}</td>

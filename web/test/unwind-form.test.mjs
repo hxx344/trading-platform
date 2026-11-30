@@ -12,6 +12,7 @@ test('默认表单按持仓规模计算单笔量并填充初始参数', () => {
   });
   assert.equal(big.symbol, 'XAGUSD1');
   assert.equal(big.mode, 'flatten');
+  assert.equal(big.timeInForce, 'GTX');
   assert.equal(big.clipQty, '300');
   assert.equal(big.maxImbalanceQty, '600');
   assert.equal(big.minGapTicks, '1');
@@ -36,6 +37,7 @@ test('表单校验拒绝无效数值与非法边界并生成后端兼容请求�
   const draft = {
     symbol: 'XAGUSD1',
     mode: 'symmetric',
+    timeInForce: 'GTX',
     targetQty: '5000',
     clipQty: '300',
     maxImbalanceQty: '500',
@@ -49,6 +51,7 @@ test('表单校验拒绝无效数值与非法边界并生成后端兼容请求�
     pairId: 'xau',
     symbol: 'XAGUSD1',
     mode: 'symmetric',
+    timeInForce: 'GTX',
     targetQty: '5000',
     clipQty: '300',
     maxImbalanceQty: '500',
@@ -57,6 +60,9 @@ test('表单校验拒绝无效数值与非法边界并生成后端兼容请求�
     minGapTicks: 1,
     intervalMs: 3_000,
   });
+
+  const hiddenReq = parseUnwindPreviewBody('xau', { ...draft, timeInForce: 'HIDDEN' });
+  assert.equal(hiddenReq.timeInForce, 'HIDDEN');
 
   assert.deepEqual(parseUnwindPreviewBody('xau', { ...draft, symbol: '' }), { error: '请选择要平仓的合约' });
   assert.deepEqual(parseUnwindPreviewBody('xau', { ...draft, maxImbalanceQty: '200' }), { error: '最大净敞口不能小于单笔挂单量' });
@@ -97,6 +103,35 @@ test('确认文案与状态标签、价差摘要正确渲染', () => {
   assert.ok(text.includes('44.09 × 183.43'));
   assert.ok(text.includes('44.05 × 300'));
   assert.ok(text.includes('Post-Only (GTX)'));
+  assert.ok(text.includes('挂单方式：GTX（Post-Only 仅挂单）'));
+
+  const hiddenText = unwindConfirmText({
+    previewId: 'p1h',
+    pairId: 'xau',
+    symbol: 'XAGUSD1',
+    quoteAsset: 'USD1',
+    expiresAt: 0,
+    config: { mode: 'flatten', timeInForce: 'HIDDEN', targetQty: null, clipQty: '300', maxImbalanceQty: '500', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3000 },
+    rule: { symbol: 'XAGUSD1', tickSize: '0.01', quantityStep: '0.01', minQuantity: '0.01', maxQuantity: '100000', minNotional: '5', quoteAsset: 'USD1' },
+    longPairSide: 'long',
+    shortPairSide: 'short',
+    longQty: '13147',
+    longPositionSide: 'LONG',
+    shortQty: '13463.57',
+    shortPositionSide: 'SHORT',
+    sellTargetQty: '13147',
+    buyTargetQty: '13463.57',
+    initialGap: '316.57',
+    extBid: '44.02',
+    extBidQty: '1000',
+    extAsk: '44.10',
+    extAskQty: '2000',
+    spread: '0.08',
+    initialQuotes: { sellPrice: '44.09', sellQty: '183.43', buyPrice: '44.05', buyQty: '300', pauseReason: { buy: null, sell: null } },
+    notes: [],
+  });
+  assert.ok(hiddenText.includes('HIDDEN（隐藏单，盘口不可见）'));
+  assert.ok(hiddenText.includes('无交易所级 Post-Only 保护'));
 
   const reversedText = unwindConfirmText({
     previewId: 'p2',

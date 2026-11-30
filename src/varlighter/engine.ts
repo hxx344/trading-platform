@@ -334,7 +334,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   const varSource: SourceState = { at: null, ok: null, error: null, count: 0 };
   let lastPoll: PollStats | null = null, lastLive: LiveStats | null = null;
   const recheckStats = { scheduled: 0, traded: 0, gone: 0, blocked: 0 };
-  const pushStats: PushStats = { checks: 0, trades: 0, lastTradeAt: null, lastBlocked: null, recheck: recheckStats };
+  const stopConfirmStats = { pending: 0, confirmed: 0, recovered: 0 };
+  const pushStats: PushStats = { checks: 0, trades: 0, lastTradeAt: null, lastBlocked: null, recheck: recheckStats, stopConfirm: stopConfirmStats };
   /** 行情流的腿（场所:市场编号）→ 用到它、两腿都是行情流的配对。 */
   let pushPairs = new Map<string, PairInfo[]>();
   const pushErrorAt = new Map<string, number>();
@@ -1148,13 +1149,104 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
    * 每个配对最多一个定时器，新的替换旧的；到点走的是与行情推送相同的判断，全部开仓检查照旧。
    */
   const quietTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * 止损持续确认（docs/dexspread.md 第 31 节）：配对 → 一段触线的状态。episodeAt 是这一段第一次触线的时刻（总时长上限从它算），
+   * runAt 是当前连续触线的开始，triggerLeg / triggerAt 是 runAt 时一档最新的那条腿及其一档时刻（确认要求这条腿此后有新一档），
+   * recoveredAt 是最近一次回到止损线内的时刻（恢复须持续满 stopConfirmMs 才结束这一段）。
+   */
+  const pendingStops = new Map<string, { positionId: string; episodeAt: number; runAt: number; triggerLeg: 'a' | 'b'; triggerAt: number; recoveredAt: number | null; confirmed: boolean }>();
+  const stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 一段触线从第一次触线起最长再等多久：超过 STOP_CONFIRM_MAX_FACTOR × stopConfirmMs 后，只要这次判断仍是止损就平。 */
+  const STOP_CONFIRM_MAX_FACTOR = 3;
   const clearAllPendingSignals = (): void => {
     pendingSignals.clear();
     for (const timer of confirmTimers.values()) clearTimeout(timer);
     confirmTimers.clear();
     for (const timer of quietTimers.values()) clearTimeout(timer);
     quietTimers.clear();
+    pendingStops.clear();
+    for (const timer of stopTimers.values()) clearTimeout(timer);
+    stopTimers.clear();
   };
+  /** 作废一个配对的止损计时。recovered 为真表示这一段已恢复满时长：计入恢复并写一条事件。 */
+  function clearPendingStop(key: string, recovered = false): void {
+    const pending = pendingStops.get(key);
+    if (!pending) return;
+    pendingStops.delete(key);
+    const timer = stopTimers.get(key);
+    if (timer) { clearTimeout(timer); stopTimers.delete(key); }
+    if (!recovered || pending.recoveredAt === null) return;
+    stopConfirmStats.recovered++;
+    try { store.event(now(), 'live', key, `止损线触及后 ${Math.max(0, Math.round(pending.recoveredAt - pending.episodeAt))} 毫秒内恢复，不平仓`); }
+    catch (error) { log(`varlighter: 止损恢复事件写入失败：${message(error)}`); }
+  }
+  /** 到 at 时刻按当时两腿的一档复判一次；每个配对最多一个定时器，新的替换旧的。 */
+  function scheduleStopRecheck(key: string, at: number, time: number): void {
+    if (!running) return;
+    const previous = stopTimers.get(key);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      stopTimers.delete(key);
+      const pair = pairOf(key);
+      if (running && !liveStop.signal.aborted && pair && pendingStops.has(key)) evaluatePushPair(pair, now(), held());
+    }, Math.max(1, Math.ceil(at - time)));
+    timer.unref?.();
+    stopTimers.set(key, timer);
+  }
+  /**
+   * 平仓信号是否现在交给实盘。回归、超时立即平；止损须在同一笔持有中的持仓上连续成立 stopConfirmMs、且触线那条腿此后有新一档才平，
+   * 一段触线从第一次触线起超过 STOP_CONFIRM_MAX_FACTOR × stopConfirmMs 时只看这次判断（0 为立即）。还没满时排一次到期复判。
+   * 调用方只对持有中的持仓、按这次判断的结果调用。
+   */
+  function closeConfirmed(key: string, current: LivePosition, decision: Extract<ReturnType<typeof decide>, { kind: 'close' }>, sample: Sample, time: number): boolean {
+    if (decision.reason !== 'stop') { clearPendingStop(key); return true; }
+    const confirmMs = liveTrader?.exec().stopConfirmMs ?? 0;
+    if (confirmMs <= 0) { clearPendingStop(key); return true; }
+    // 止损与超时同时成立时 decide() 给出止损；已超过最长持有时间的照超时立即平，不等确认。
+    if (sample.t - current.openedAt >= holdParams(current).maxHoldMinutes * 60_000) { clearPendingStop(key); return true; }
+    const triggerLeg: 'a' | 'b' = sample.aAt >= sample.bAt ? 'a' : 'b', triggerAt = triggerLeg === 'a' ? sample.aAt : sample.bAt;
+    let pending = pendingStops.get(key);
+    if (pending && (pending.positionId !== current.id || (pending.recoveredAt !== null && time - pending.recoveredAt >= confirmMs))) {
+      // 换了一笔持仓，或上一段已恢复满时长：上一段结束，这次另起一段。
+      clearPendingStop(key, pending.positionId === current.id);
+      pending = undefined;
+    }
+    if (!pending) {
+      pending = { positionId: current.id, episodeAt: time, runAt: time, triggerLeg, triggerAt, recoveredAt: null, confirmed: false };
+      pendingStops.set(key, pending);
+      stopConfirmStats.pending++;
+    } else if (pending.recoveredAt !== null) {
+      // 恢复还没满时长又触线：同一段续算，连续触线从这次重新计。
+      Object.assign(pending, { runAt: time, triggerLeg, triggerAt, recoveredAt: null });
+    }
+    const legAt = pending.triggerLeg === 'a' ? sample.aAt : sample.bAt;
+    const sustained = time - pending.runAt >= confirmMs && legAt > pending.triggerAt, capAt = pending.episodeAt + STOP_CONFIRM_MAX_FACTOR * confirmMs;
+    if (sustained || time >= capAt) {
+      // 计时留到持仓离开持有中才清：这次若没能交出平仓（同一毫秒已有样本、样本没写进库），下一次判断仍立即平。
+      if (!pending.confirmed) { pending.confirmed = true; stopConfirmStats.confirmed++; }
+      const timer = stopTimers.get(key);
+      if (timer) { clearTimeout(timer); stopTimers.delete(key); }
+      return true;
+    }
+    // 连续时长还没满时到满时（不晚于总时长上限）复判；已满但触线那条腿还没有新一档时等下一次价变推送或定时采样，最迟到总时长上限复判。
+    // 同价确认只追加一档时刻、不触发判断，冷门市场上持续的止损常要到上限才平（docs/dexspread.md 31.3）。
+    scheduleStopRecheck(key, time - pending.runAt < confirmMs ? Math.min(pending.runAt + confirmMs, capAt) : capAt, time);
+    return false;
+  }
+  /**
+   * 这次判断之后的止损计时：止损与回归、超时由 closeConfirmed 处理；等待（看不清这一笔）保留原样；持有记为回到止损线内，
+   * 持续满 stopConfirmMs 才结束这一段并计入恢复。没有持有中持仓的作废。
+   */
+  function settleStopAfter(key: string, current: LivePosition | undefined, decision: ReturnType<typeof decide>, time: number): void {
+    const pending = pendingStops.get(key);
+    if (!pending) return;
+    if (!current || current.state !== 'open' || pending.positionId !== current.id) { clearPendingStop(key); return; }
+    if (decision.kind !== 'hold') return;
+    const confirmMs = liveTrader?.exec().stopConfirmMs ?? 0;
+    if (pending.recoveredAt === null) pending.recoveredAt = time;
+    if (time - pending.recoveredAt >= confirmMs) { clearPendingStop(key, true); return; }
+    scheduleStopRecheck(key, pending.recoveredAt + confirmMs, time);
+  }
   function scheduleQuietRecheck(key: string, delayMs: number): void {
     if (!running || !Number.isFinite(delayMs)) return;
     const previous = quietTimers.get(key);
@@ -1227,15 +1319,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       try {
         const current = open.get(pair.key);
         // 开仓中、平仓中、需要人工处理的实盘持仓：不判断，也不开新仓。
-        if (current && current.state !== 'open') { clearPendingSignal(pair.key); sample.decisionAt = now(); passive.push(sample); continue; }
+        if (current && current.state !== 'open') { clearPendingSignal(pair.key); clearPendingStop(pair.key); sample.decisionAt = now(); passive.push(sample); continue; }
         const params = paramsOf(pair.key);
         // 没有持仓、也不会开实盘的配对（带 Var 腿、没启用或没勾实盘）：只留样本，不为它现读库预热基线。
-        if (!current && !tradable(pair, params)) { clearPendingSignal(pair.key); sample.decisionAt = now(); passive.push(sample); continue; }
+        if (!current && !tradable(pair, params)) { clearPendingSignal(pair.key); clearPendingStop(pair.key); sample.decisionAt = now(); passive.push(sample); continue; }
         const track = tracker(pair), position = current ? strategyOf(current) : null;
         const baseline = track.value(sample.regime, sample.t), decision = decide(sample, baseline, current ? holdParams(current) : params, position);
         const isOpenTradable = !current && decision.kind === 'open' && tradable(pair, params);
         const signalAt = isOpenTradable ? confirmSignalPersistence(pair.key, decision, true, sample.t) : (clearPendingSignal(pair.key), null);
-        if ((isOpenTradable && signalAt !== null) || (decision.kind === 'close' && position)) {
+        settleStopAfter(pair.key, current, decision, sample.t);
+        const closing = decision.kind === 'close' && !!position && !!current && closeConfirmed(pair.key, current, decision, sample, sample.t);
+        if ((isOpenTradable && signalAt !== null) || closing) {
           active.push({ pair, sample, params, position, baseline, decision, signalAt });
         } else { sample.decisionAt = now(); passive.push(sample); }
       } catch (error) {
@@ -1351,7 +1445,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
    */
   function evaluatePushPair(pair: PairInfo, time: number, open: ReadonlyMap<string, LivePosition>): 'traded' | 'blocked' | 'none' | 'other' {
     const current = open.get(pair.key);
-    if (current ? current.state !== 'open' : !tradable(pair, storedOf(pair.key))) { clearPendingSignal(pair.key); return 'other'; }
+    if (current ? current.state !== 'open' : !tradable(pair, storedOf(pair.key))) { clearPendingSignal(pair.key); clearPendingStop(pair.key); return 'other'; }
     try {
       const a = liveLeg(pair.a, time, time, undefined, PUSH_DEPTH_REUSE_MS), b = liveLeg(pair.b, time, time, undefined, PUSH_DEPTH_REUSE_MS);
       if (!a || !b) { clearPendingSignal(pair.key); return 'other'; }
@@ -1360,7 +1454,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       const baseline = tracker(pair).value(sample.regime, time), decision = decide(sample, baseline, current ? holdParams(current) : params, position);
       const isOpenTradable = !current && decision.kind === 'open' && tradable(pair, params);
       const signalAt = isOpenTradable ? confirmSignalPersistence(pair.key, decision, true, time) : (clearPendingSignal(pair.key), null);
-      if (!((isOpenTradable && signalAt !== null) || (decision.kind === 'close' && position))) return current || isOpenTradable ? 'other' : 'none';
+      settleStopAfter(pair.key, current, decision, time);
+      const closing = decision.kind === 'close' && !!position && !!current && closeConfirmed(pair.key, current, decision, sample, time);
+      if (!((isOpenTradable && signalAt !== null) || closing)) return current || isOpenTradable ? 'other' : 'none';
       const prevT = Math.max(latest.get(pair.key)?.t ?? -Infinity, lastLiveAt.get(pair.key) ?? -Infinity);
       if (sample.t === prevT) return current ? 'other' : 'blocked';
       const apply = tradeDecision({ pair, sample, params, position, baseline, decision, signalAt });

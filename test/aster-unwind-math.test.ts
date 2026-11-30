@@ -8,6 +8,7 @@ import {
 
 const baseConfig: UnwindConfig = {
   mode: 'flatten',
+  timeInForce: 'GTX',
   targetQty: null,
   clipQty: '300',
   maxImbalanceQty: '500',
@@ -27,13 +28,22 @@ const xagRule = {
   minNotional: '5',
 };
 
-test('参数校验：严格校验模式、数量步长、最大净敞口与防自成交间距', () => {
+test('参数校验：严格校验模式、挂单方式、数量步长、最大净敞口与防自成交间距', () => {
   const valid = parseUnwindConfig(baseConfig, xagRule);
   assert.equal(valid.mode, 'flatten');
+  assert.equal(valid.timeInForce, 'GTX');
 
-  const parsedReq = parseUnwindPreviewRequest({ pairId: 'xau', symbol: 'XAGUSD1', ...baseConfig });
+  const { timeInForce: _omitted, ...withoutTif } = baseConfig;
+  assert.equal(parseUnwindConfig(withoutTif, xagRule).timeInForce, 'GTX');
+  assert.equal(parseUnwindConfig({ ...baseConfig, timeInForce: 'HIDDEN' }, xagRule).timeInForce, 'HIDDEN');
+
+  const parsedReq = parseUnwindPreviewRequest({ pairId: 'xau', symbol: 'XAGUSD1', ...baseConfig, timeInForce: 'HIDDEN' });
   assert.equal(parsedReq.pairId, 'xau');
   assert.equal(parsedReq.symbol, 'XAGUSD1');
+  assert.equal(parsedReq.config.timeInForce, 'HIDDEN');
+
+  assert.throws(() => parseUnwindConfig({ ...baseConfig, timeInForce: 'GTC' }, xagRule), /挂单方式/);
+  assert.throws(() => parseUnwindConfig({ ...baseConfig, timeInForce: 'IOC' }, xagRule), /挂单方式/);
 
   assert.throws(() => parseUnwindConfig({ ...baseConfig, targetQty: '100' }, xagRule), /目标平仓量须为空/);
   assert.throws(() => parseUnwindConfig({ ...baseConfig, maxImbalanceQty: '200' }, xagRule), /最大净敞口不能小于单笔挂单量/);

@@ -7,6 +7,8 @@ import type { LimitOrderStatus } from './trading.ts';
 
 export const UNWIND_MODES = ['symmetric', 'flatten'] as const;
 export type UnwindMode = typeof UNWIND_MODES[number];
+export const UNWIND_TIME_IN_FORCE = ['GTX', 'HIDDEN'] as const;
+export type UnwindTimeInForce = typeof UNWIND_TIME_IN_FORCE[number];
 export type UnwindLeg = 'sellLong' | 'buyShort';
 export type UnwindTaskStatus = 'running' | 'pausing' | 'paused' | 'stopping' | 'halted' | 'completed' | 'canceled';
 export type UnwindOrderState = 'prepared' | 'sending' | 'open' | 'canceling' | 'unknown' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'not-sent' | 'not-created';
@@ -18,6 +20,7 @@ export const UNWIND_PREVIEW_TTL_MS = 30_000;
 
 export interface UnwindConfig {
   mode: UnwindMode;
+  timeInForce: UnwindTimeInForce;
   targetQty: string | null;
   clipQty: string;
   maxImbalanceQty: string;
@@ -45,6 +48,7 @@ export interface UnwindRuleBounds {
 
 export const DEFAULT_UNWIND_PARAMS = Object.freeze({
   mode: 'flatten' as UnwindMode,
+  timeInForce: 'GTX' as UnwindTimeInForce,
   improveTicks: 1,
   skewTicks: 2,
   minGapTicks: 1,
@@ -52,8 +56,9 @@ export const DEFAULT_UNWIND_PARAMS = Object.freeze({
 });
 
 export function parseUnwindConfig(value: unknown, rule?: Pick<UnwindRuleBounds, 'quantityStep' | 'minQuantity' | 'maxQuantity'>): UnwindConfig {
-  const raw = exactKeys(value, ['mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs']);
+  const raw = exactKeys(value, ['mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs'], ['timeInForce']);
   const mode = oneOf(raw.mode, UNWIND_MODES, '平仓模式');
+  const timeInForce: UnwindTimeInForce = raw.timeInForce === undefined ? 'GTX' : oneOf(raw.timeInForce, UNWIND_TIME_IN_FORCE, '挂单方式');
   let targetQty: string | null = null;
   if (raw.targetQty !== null && raw.targetQty !== undefined) {
     targetQty = decimalField(raw.targetQty, '目标平仓量');
@@ -75,11 +80,11 @@ export function parseUnwindConfig(value: unknown, rule?: Pick<UnwindRuleBounds, 
       if (cmp(targetQty, rule.minQuantity) < 0) reject('invalid_value', `目标平仓量不能小于最小下单量 ${rule.minQuantity}`, 400);
     }
   }
-  return { mode, targetQty, clipQty, maxImbalanceQty, improveTicks, skewTicks, minGapTicks, intervalMs };
+  return { mode, timeInForce, targetQty, clipQty, maxImbalanceQty, improveTicks, skewTicks, minGapTicks, intervalMs };
 }
 
 export function parseUnwindPreviewRequest(value: unknown): UnwindPreviewInput {
-  const raw = exactKeys(value, ['pairId', 'symbol', 'mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs']);
+  const raw = exactKeys(value, ['pairId', 'symbol', 'mode', 'targetQty', 'clipQty', 'maxImbalanceQty', 'improveTicks', 'skewTicks', 'minGapTicks', 'intervalMs'], ['timeInForce']);
   const pairId = text(raw.pairId, '配对编号', PAIR_ID);
   const symbol = text(raw.symbol, '合约', ADL_SYMBOL);
   const { pairId: _p, symbol: _s, ...configRaw } = raw;

@@ -25,6 +25,8 @@ export const LIVE_EXEC_KEY = 'liveExec', LIVE_SKIP_STATS_KEY = 'liveSkipStats';
 export const LIVE_EXEC_MORE_KEY = 'liveExecMore';
 /** v0.119.0 起新增的开仓刹车另存一个键，前两个键的字段集合保持不变。 */
 export const LIVE_EXEC_BRAKES_KEY = 'liveExecBrakes';
+/** v0.133.0 起的止损持续确认另存一个键，前三个键的字段集合保持不变（docs/dexspread.md 第 31 节）。 */
+export const LIVE_EXEC_STOP_KEY = 'liveExecStop';
 export interface LiveLimits { /** 单笔名义（美元）。 */ perTradeUsd: number; /** 同时持有的实盘笔数。 */ maxOpen: number; /** 当日已实现亏损到这个数就不再开仓。 */ dailyLossUsd: number; /** 开仓对冲腿与平仓的限价保护（基点）。 */ slippageBps: number }
 export interface LiveSettings { on: boolean; pairs: string[]; limits: LiveLimits }
 export const DEFAULT_LIVE_SETTINGS: LiveSettings = { on: false, pairs: [], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } };
@@ -61,31 +63,35 @@ export interface LiveExecSettings {
   /** 10 分钟内第一腿发出但未成交达到这么多次就自动暂停（默认 3，0 关闭）。 */ missPauseCount: number;
   /** 漏单自动暂停秒数（默认 300）。 */ missPauseSec: number;
   /** 第一腿 2 秒不利动量达到这么多基点就不开仓（默认 0 关闭）。 */ momentumBlockBps: number;
+  /** 止损须连续成立这么多毫秒才平仓（默认 1000，0 关闭即一笔触线立即平仓）。 */ stopConfirmMs: number;
 }
 export const DEFAULT_LIVE_EXEC: LiveExecSettings = {
   openLegASlippageBps: 2, confirmMs: 0, notFilledCooldownSec: 30, autoSizeByBalance: true, maxLeverage: 1,
   firstLeg: 'entropy', hedgeWaitSec: 3, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, revertMinNetBps: 0,
   hedgeQuietMs: 300, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 2_000,
   volatilityPauseBps: 100, volatilityPauseSec: 300, missPauseCount: 3, missPauseSec: 300, momentumBlockBps: 0,
+  stopConfirmMs: 1_000,
 };
 export const LIVE_EXEC_RANGES = {
   openLegASlippageBps: [0, 30], confirmMs: [0, 10_000], notFilledCooldownSec: [5, 3_600], maxLeverage: [1, 5],
   hedgeWaitSec: [0, 30], hedgeRetryMs: [200, 5_000], hedgeAbortBps: [1, 300], hedgeEdgeBps: [0, 100], revertMinNetBps: [-100, 100],
   hedgeQuietMs: [0, 5_000], openQuoteMaxAgeMs: [0, 60_000], openSignalMaxLagMs: [0, 15_000],
   volatilityPauseBps: [0, 1_000], volatilityPauseSec: [1, 3_600], missPauseCount: [0, 20], missPauseSec: [1, 3_600], momentumBlockBps: [0, 100],
+  stopConfirmMs: [0, 5_000],
 } as const;
 export const LIVE_FIRST_LEGS = ['a', 'entropy'] as const;
 const LEGACY_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'autoSizeByBalance', 'maxLeverage'];
 const V0118_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps'];
-const INTEGER_EXEC_KEYS: readonly string[] = ['confirmMs', 'notFilledCooldownSec', 'hedgeRetryMs', 'hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec'];
-/** 三个键各自保持对应版本的字段集合，单独回滚时旧服务仍能读懂自己的两组。 */
-function execParts(exec: LiveExecSettings): { legacy: Partial<LiveExecSettings>; more: Partial<LiveExecSettings>; brakes: Partial<LiveExecSettings> } {
-  const legacy: Record<string, unknown> = {}, more: Record<string, unknown> = {}, brakes: Record<string, unknown> = {};
+const INTEGER_EXEC_KEYS: readonly string[] = ['confirmMs', 'notFilledCooldownSec', 'hedgeRetryMs', 'hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'stopConfirmMs'];
+const V0133_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['stopConfirmMs'];
+/** 四个键各自保持对应版本的字段集合，单独回滚时旧服务仍能读懂自己的那几组。 */
+function execParts(exec: LiveExecSettings): { legacy: Partial<LiveExecSettings>; more: Partial<LiveExecSettings>; brakes: Partial<LiveExecSettings>; stop: Partial<LiveExecSettings> } {
+  const legacy: Record<string, unknown> = {}, more: Record<string, unknown> = {}, brakes: Record<string, unknown> = {}, stop: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(exec)) {
     const name = key as keyof LiveExecSettings;
-    (LEGACY_EXEC_KEYS.includes(name) ? legacy : V0118_EXEC_KEYS.includes(name) ? more : brakes)[key] = value;
+    (LEGACY_EXEC_KEYS.includes(name) ? legacy : V0118_EXEC_KEYS.includes(name) ? more : V0133_EXEC_KEYS.includes(name) ? stop : brakes)[key] = value;
   }
-  return { legacy, more, brakes };
+  return { legacy, more, brakes, stop };
 }
 
 type LegName = 'a' | 'b';
@@ -338,7 +344,7 @@ export function createLiveTrader(deps: LiveDeps) {
   let execSettings: LiveExecSettings = (() => {
     let next = DEFAULT_LIVE_EXEC;
     // 各版本的执行参数分别校验，读不懂的那一组用默认值。
-    for (const key of [LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_BRAKES_KEY]) {
+    for (const key of [LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_STOP_KEY]) {
       try { const saved = store.state<unknown>(key); if (saved) next = readLiveExecSettings(saved, next); } catch { /* 用默认值 */ }
     }
     return next;
@@ -1425,10 +1431,11 @@ export function createLiveTrader(deps: LiveDeps) {
         store.writeLiveTransaction(() => {
           if (hasBase) save(LIVE_SETTINGS_KEY, next, time);
           if (hasExec) {
-            const { legacy, more, brakes } = execParts(nextExec);
+            const { legacy, more, brakes, stop } = execParts(nextExec);
             save(LIVE_EXEC_KEY, legacy, time);
             save(LIVE_EXEC_MORE_KEY, more, time);
             save(LIVE_EXEC_BRAKES_KEY, brakes, time);
+            save(LIVE_EXEC_STOP_KEY, stop, time);
           }
         });
       }
@@ -1437,7 +1444,7 @@ export function createLiveTrader(deps: LiveDeps) {
       execSettings = nextExec;
       pruneBrakeHistory();
       if (hasBase) event(null, `实盘设置已更新：总开关${next.on ? '开' : '关'}，配对 ${next.pairs.length} 个，单笔 ${fmt(next.limits.perTradeUsd, 0)} 美元、最多 ${next.limits.maxOpen} 笔、当日亏损上限 ${fmt(next.limits.dailyLossUsd, 0)} 美元`);
-      if (hasExec) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps、对冲腿静默 ${nextExec.hedgeQuietMs} ms、开仓报价年龄 ${nextExec.openQuoteMaxAgeMs} ms、信号延迟 ${nextExec.openSignalMaxLagMs} ms、波幅暂停 ${nextExec.volatilityPauseBps} bps/${nextExec.volatilityPauseSec} s、漏单暂停 ${nextExec.missPauseCount} 次/${nextExec.missPauseSec} s、动量过滤 ${nextExec.momentumBlockBps} bps`);
+      if (hasExec) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps、对冲腿静默 ${nextExec.hedgeQuietMs} ms、开仓报价年龄 ${nextExec.openQuoteMaxAgeMs} ms、信号延迟 ${nextExec.openSignalMaxLagMs} ms、波幅暂停 ${nextExec.volatilityPauseBps} bps/${nextExec.volatilityPauseSec} s、漏单暂停 ${nextExec.missPauseCount} 次/${nextExec.missPauseSec} s、动量过滤 ${nextExec.momentumBlockBps} bps、止损确认 ${nextExec.stopConfirmMs} ms`);
       if (turnedOn) log('varlighter: 实盘总开关已打开');
       return settings;
     },

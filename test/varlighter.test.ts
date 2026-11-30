@@ -24,7 +24,7 @@ import { AUTO_JITTER_MS, COOLDOWN_KEY, ENTROPY_FEE_DEFAULT_MIGRATED_KEY, LEGACY_
 import { READ_TOKEN_MAX_BYTES } from '../src/read-token.ts';
 import { localDexForward, openVarLighter, varLighterLoop, varLighterViews } from '../src/dex/host.ts';
 import { accountHashOf, createLiveKeysStore } from '../src/varlighter/livekeys.ts';
-import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
+import { LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_STOP_KEY, LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
 
 /** 本文件既有实盘用例验证 v0.118.0 及以前的行为；第 24 节的默认刹车在 dex-live.test.ts 单独覆盖。 */
 const LEGACY_OPEN_BRAKES = { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 } as const;
@@ -2314,6 +2314,8 @@ test('两腿行情流的配对按策略信号驱动实盘（docs/dexspread.md �
   store.addSamples([sample(T0 - 1_000, 100.5, 100, { symbol: key })]);
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
   store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
+  // 本测试验证一笔触线即止损的旧行为（第 31 节的持续确认关闭）。
+  store.setState(LIVE_EXEC_STOP_KEY, { stopConfirmMs: 0 }, T0);
   // 库里预置的实盘持仓（带开仓时的策略读数）。实际成交的入场价差 40 基点，记下的信号价差 80 基点——判断按实际成交。
   const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, accountHash: accountHashOf(venue, keys.read().keys)!, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
   const held: LivePosition = { id: 'l-1', symbol: key, paperId: 'p-legacy', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openedAt: T0 - 60_000, updatedAt: T0 - 60_000, closedAt: null,
@@ -2394,6 +2396,131 @@ test('两腿行情流的配对按策略信号驱动实盘（docs/dexspread.md �
     push('rh', T0 + 71_000, 101.8);
     assert.equal(stats().checks, before, '实盘没勾的配对不判断');
   } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** 第 31 节止损持续确认的引擎替身：持有中的 rh 卖 / lighter 买持仓，止损 60 基点；rh 中间价超过约 101 即触线。 */
+async function stopConfirmRig(confirmMs: number, rules: { maxHoldMinutes?: number; openedAgoMs?: number } = {}) {
+  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-stop-confirm-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
+  // 假值私钥，不对应任何真实账户。
+  keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
+  keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
+  store.setState(SETTINGS_KEY, settings2({ [key]: { ...DEFAULT_SYMBOL, enabled: true, cooldownMinutes: 0, stopBps: 5000 } }, { ...DEFAULT_GLOBAL, minSamples: 10 }, ['rh|lighter']), T0);
+  store.addSamples(Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 60_000, 100, 100, { symbol: key })));
+  store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+  store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
+  // 实际成交的入场价差 40 基点，开仓时记下的止损 60 基点；买回 A 的价差超过约 100 基点即触线。
+  const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
+  const openedAt = T0 - (rules.openedAgoMs ?? 60_000);
+  const held: LivePosition = { id: 'l-1', symbol: key, paperId: 'p-1', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openedAt, updatedAt: openedAt, closedAt: null,
+    a: leg('rh', 'sell', 100.4), b: leg('lighter', 'buy', 100), plan: { qty: 1, limit: 100.1 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    strategy: { notionalUsd: 100, entrySpread: 80, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false, rules: { exitBps: -5000, stopBps: 60, maxHoldMinutes: rules.maxHoldMinutes ?? 1440 } } };
+  store.saveLive(held);
+  const rig = { clock: T0, placed: [] as string[] };
+  const trader = (venue: string) => ({
+    async place(order: { side: string; qty: number; limit: number; reduceOnly: boolean }) {
+      rig.placed.push(`${venue} ${order.side} ${order.qty}${order.reduceOnly ? ' R' : ''}`);
+      return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' };
+    },
+    async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
+  });
+  const sockets = new Map<string, FakeSocket>();
+  const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, taker_fee: '0', mark_price: '100' };
+  const engine = createVarLighterEngine({ store, now: () => rig.clock, fetchImpl: async () => Response.json({ code: 200, order_book_details: [market] }),
+    connect: url => { const socket = new FakeSocket(); sockets.set(venueOf(url), socket); return socket; },
+    liveKeys: keys, signerProblem: () => null, traders: venue => trader(venue) as never });
+  /** bid / ask 给出时按原样推（可构造交叉盘口），否则按中间价 ±0.01。 */
+  const push = (venue: string, at: number, mid: number, type = 'update', bid = mid - 0.01, ask = mid + 0.01) => {
+    rig.clock = at;
+    sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: String(bid), best_ask_price: String(ask), mark_price: String(mid) } } });
+  };
+  assert.equal(engine.live()!.exec().stopConfirmMs, 1_000, '默认 1 秒');
+  engine.views.liveSettings({ exec: { stopConfirmMs: confirmMs } });
+  engine.startStreams();
+  for (const socket of sockets.values()) socket.open();
+  for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
+  push('rh', T0, 100.5, 'subscribed'); push('lighter', T0, 100, 'subscribed');
+  return {
+    rig, store, engine, push,
+    confirm: () => engine.views.state().sources.push!.stopConfirm!,
+    liveEvents: () => store.events(200).filter(item => item.kind === 'live').map(item => item.message),
+    state: () => store.liveActive()[0]?.state,
+    /** 把时钟拨到 at 再真实等 ms 毫秒，让到期复判的定时器跑完。 */
+    async wait(at: number, ms: number) { rig.clock = at; await new Promise(resolve => setTimeout(resolve, ms)); await engine.live()!.idle(); },
+    cleanup() { engine.close(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+test('第 31 节 止损持续确认：单笔插针触线后恢复满时长不平仓并记事件，持续满时长由到期复判平仓，持仓结束后不残留计时', async () => {
+  const h = await stopConfirmRig(300);
+  try {
+    assert.deepEqual([h.state(), h.rig.placed, h.confirm()], ['open', [], { pending: 0, confirmed: 0, recovered: 0 }]);
+
+    // 1. 单笔插针：触线开始计时、不平仓；200 毫秒后回到线内，恢复持续满 300 毫秒才结束这一段并记事件。
+    h.push('rh', T0 + 1_000, 101.2);
+    assert.deepEqual([h.state(), h.rig.placed, h.confirm().pending], ['open', [], 1], '触线只开始计时');
+    h.push('rh', T0 + 1_200, 100.5);
+    assert.deepEqual([h.state(), h.rig.placed, h.confirm().recovered], ['open', [], 0], '刚回到线内还不算恢复');
+    await h.wait(T0 + 1_600, 400);
+    assert.deepEqual([h.state(), h.rig.placed, h.confirm().recovered], ['open', [], 1], '恢复满时长由到期复判结束这一段');
+    assert.ok(h.liveEvents().includes('止损线触及后 200 毫秒内恢复，不平仓'), h.liveEvents().join(' | '));
+
+    // 2. 持续触线：未满时长的推送不平；没有新推送时到期复判平仓，原因是止损。
+    h.push('rh', T0 + 2_000, 101.2);
+    h.push('rh', T0 + 2_100, 101.25);
+    assert.deepEqual([h.state(), h.rig.placed, h.confirm().pending], ['open', [], 2], '同一段触线不重复计数，未满 300 毫秒不平');
+    await h.wait(T0 + 2_300, 350);
+    assert.deepEqual([h.rig.placed, h.store.liveClosed(5)[0]?.closeReason, h.confirm()], [['rh buy 1 R', 'lighter sell 1 R'], 'stop', { pending: 2, confirmed: 1, recovered: 1 }]);
+    assert.ok(h.liveEvents().some(text => text.startsWith('平仓信号（止损）')));
+
+    // 3. 持仓已结束：之后的推送不再有计时残留，也不会再下单。
+    h.push('rh', T0 + 3_000, 101.3);
+    assert.deepEqual([h.rig.placed.length, h.store.liveActive().length, h.confirm().confirmed], [2, 0, 1]);
+  } finally { h.cleanup(); }
+});
+
+test('第 31 节 止损持续确认：一档缺失不算恢复，触线那条腿没有新一档时到总时长上限才平，反复插针也在上限处平，超时照旧立即平', async () => {
+  // 交叉的一档（卖价不高于买价）在行情流里记为一档缺失，这一笔不判断：保留触线时刻，不计恢复；之后仍触线且已满时长立即平。
+  const crossed = await stopConfirmRig(300);
+  try {
+    crossed.push('rh', T0 + 1_000, 101.2);
+    crossed.push('rh', T0 + 1_100, 101.2, 'update', 101.6, 100.8);
+    assert.deepEqual([crossed.state(), crossed.confirm()], ['open', { pending: 1, confirmed: 0, recovered: 0 }], '一档缺失不是恢复');
+    crossed.push('rh', T0 + 1_350, 101.2);
+    await crossed.engine.live()!.idle();
+    assert.deepEqual([crossed.rig.placed, crossed.confirm()], [['rh buy 1 R', 'lighter sell 1 R'], { pending: 1, confirmed: 1, recovered: 0 }], '触线时刻从第一笔算起');
+  } finally { crossed.cleanup(); }
+
+  // 触线那条腿（rh）之后没有新一档，只有另一条腿在推：满 300 毫秒也不确认，到 3 × 300 毫秒的上限才平。
+  const stale = await stopConfirmRig(300);
+  try {
+    stale.push('rh', T0 + 1_000, 101.2);
+    stale.push('lighter', T0 + 1_400, 100.02);
+    assert.deepEqual([stale.state(), stale.rig.placed], ['open', []], '只有另一条腿的新一档不能证明触线还在');
+    await stale.wait(T0 + 1_800, 350);
+    assert.deepEqual([stale.state(), stale.rig.placed], ['open', []], '上限之前不平');
+    await stale.wait(T0 + 1_900, 700);
+    assert.deepEqual([stale.rig.placed, stale.confirm()], [['rh buy 1 R', 'lighter sell 1 R'], { pending: 1, confirmed: 1, recovered: 0 }], '到上限由到期复判平仓');
+  } finally { stale.cleanup(); }
+
+  // 反复插针：每次回到线内都不满 300 毫秒，同一段续算，到上限时这一笔仍是止损就平。
+  const flicker = await stopConfirmRig(300);
+  try {
+    for (const [offset, mid] of [[1_000, 101.2], [1_200, 100.5], [1_400, 101.2], [1_600, 100.5], [1_800, 101.2]] as const) flicker.push('rh', T0 + offset, mid);
+    assert.deepEqual([flicker.state(), flicker.rig.placed, flicker.confirm()], ['open', [], { pending: 1, confirmed: 0, recovered: 0 }]);
+    flicker.push('rh', T0 + 1_950, 100.5);
+    flicker.push('rh', T0 + 2_000, 101.2);
+    await flicker.engine.live()!.idle();
+    assert.deepEqual([flicker.rig.placed, flicker.confirm()], [['rh buy 1 R', 'lighter sell 1 R'], { pending: 1, confirmed: 1, recovered: 0 }], '从第一次触线起满 900 毫秒即平');
+  } finally { flicker.cleanup(); }
+
+  // T0 时还差 0.5 秒到最长持有时间，T0 + 1 秒时已超过又在止损线下：decide() 给出止损，照超时立即平，不等确认。
+  const expired = await stopConfirmRig(1_000, { maxHoldMinutes: 1, openedAgoMs: 59_500 });
+  try {
+    expired.push('rh', T0 + 1_000, 101.2);
+    await expired.engine.live()!.idle();
+    assert.deepEqual([expired.rig.placed, expired.confirm()], [['rh buy 1 R', 'lighter sell 1 R'], { pending: 0, confirmed: 0, recovered: 0 }]);
+  } finally { expired.cleanup(); }
 });
 
 test('回测只读线程：并发未提交写入进行中仍读到一致快照并完成回测', async () => {

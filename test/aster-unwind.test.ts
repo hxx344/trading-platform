@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AsterClient, RequestBudget } from '../src/aster/client.ts';
 import { AsterOrderError, AsterTradingConnector, limitOrderReport, orderStreamUpdate } from '../src/aster/trading.ts';
+import { createAsterDepthStream, DEPTH_STREAM_BASE, type AsterDepthStream } from '../src/aster/depth-stream.ts';
 import { createAsterUnwind } from '../src/aster/unwind.ts';
+import type { SocketLike } from '../src/service/stream.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
@@ -22,6 +24,7 @@ interface BookOrder {
   symbol: string;
   side: 'BUY' | 'SELL';
   positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  timeInForce: 'GTX' | 'HIDDEN';
   price: string;
   origQty: string;
   executedQty: string;
@@ -30,13 +33,25 @@ interface BookOrder {
   updateTime: number;
 }
 
+class FakeDepthSocket implements SocketLike {
+  listeners: Record<string, ((event: any) => void)[]> = {};
+  closed = false;
+  sent: string[] = [];
+  readonly url: string;
+  constructor(url: string) { this.url = url; }
+  addEventListener(type: string, listener: (event: any) => void): void { (this.listeners[type] ??= []).push(listener); }
+  emit(type: string, data?: unknown, extra: Record<string, unknown> = {}): void { for (const listener of this.listeners[type] ?? []) listener({ data, ...extra }); }
+  send(data: string): void { this.sent.push(data); }
+  close(): void { if (!this.closed) { this.closed = true; this.emit('close', undefined, { code: 1000, reason: '' }); } }
+}
+
 class UnwindFakeAster extends FakeAster {
   extBid = '44.02';
   extAsk = '44.10';
   extQty = '2000';
   nextOrderId = 900_000_001;
   stpViolations: string[] = [];
-  actionLog: { at: number; method: string; path: string; accountId?: string; side?: string; price?: string; clientOrderId?: string }[] = [];
+  actionLog: { at: number; method: string; path: string; accountId?: string; side?: string; price?: string; timeInForce?: string; clientOrderId?: string }[] = [];
   bookOrders = new Map<string, BookOrder>();
   posLong = '1314.70';
   posShort = '1346.35';
@@ -120,7 +135,7 @@ class UnwindFakeAster extends FakeAster {
     const params: Record<string, string> = {};
     for (const [k, v] of new URLSearchParams(raw)) params[k] = v;
     if (parsed.pathname === '/fapi/v3/order') {
-      this.actionLog.push({ at: this.clockNow, method, path: parsed.pathname, accountId: params.user, side: params.side, price: params.price, clientOrderId: params.newClientOrderId ?? params.origClientOrderId });
+      this.actionLog.push({ at: this.clockNow, method, path: parsed.pathname, accountId: params.user, side: params.side, price: params.price, timeInForce: params.timeInForce, clientOrderId: params.newClientOrderId ?? params.origClientOrderId });
     }
     const scripted = this.scripted.get(`${method} ${parsed.pathname}`)?.shift();
     if (scripted) {
@@ -129,7 +144,7 @@ class UnwindFakeAster extends FakeAster {
     }
     if (method === 'GET' && parsed.pathname === '/fapi/v3/depth') {
       this.calls.push({ method, path: parsed.pathname, params, signed: false });
-      const active = [...this.bookOrders.values()].filter(o => o.symbol === params.symbol && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED'));
+      const active = [...this.bookOrders.values()].filter(o => o.symbol === params.symbol && o.timeInForce === 'GTX' && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED'));
       const bidMap = new Map<string, string>([[this.extBid, this.extQty], [sub(this.extBid, '0.02'), '1000']]);
       const askMap = new Map<string, string>([[this.extAsk, this.extQty], [add(this.extAsk, '0.02'), '1000']]);
       for (const o of active) {
@@ -144,18 +159,21 @@ class UnwindFakeAster extends FakeAster {
     if (method === 'POST' && parsed.pathname === '/fapi/v3/order' && params.type === 'LIMIT') {
       // Enforce signature & nonce via base fetch with scripted intercept.
       this.scripted.set('POST /fapi/v3/order', [() => {
-        if (params.timeInForce !== 'GTX') throw new Error('must use GTX');
+        if (params.timeInForce !== 'GTX' && params.timeInForce !== 'HIDDEN') throw new Error('must use GTX or HIDDEN');
+        const tif = params.timeInForce as 'GTX' | 'HIDDEN';
         if ((params.positionSide === 'LONG' || params.positionSide === 'SHORT') && 'reduceOnly' in params) {
           throw new Error('hedge mode must not send reduceOnly');
         }
         if (params.positionSide === 'BOTH' && params.reduceOnly !== 'true') {
           throw new Error('one-way mode must send reduceOnly=true');
         }
-        if (params.side === 'BUY' && cmp(params.price!, this.extAsk) >= 0) {
-          return json({ code: -5022, msg: 'Post Only order will be rejected' }, 400);
-        }
-        if (params.side === 'SELL' && cmp(params.price!, this.extBid) <= 0) {
-          return json({ code: -5022, msg: 'Post Only order will be rejected' }, 400);
+        if (tif === 'GTX') {
+          if (params.side === 'BUY' && cmp(params.price!, this.extAsk) >= 0) {
+            return json({ code: -5022, msg: 'Post Only order will be rejected' }, 400);
+          }
+          if (params.side === 'SELL' && cmp(params.price!, this.extBid) <= 0) {
+            return json({ code: -5022, msg: 'Post Only order will be rejected' }, 400);
+          }
         }
         // Strict cross-account STP assertion!
         const oppositeActive = [...this.bookOrders.values()].filter(o => o.accountId !== params.user && o.symbol === params.symbol && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED'));
@@ -169,6 +187,32 @@ class UnwindFakeAster extends FakeAster {
             return json({ code: -5022, msg: 'STP crossed own sub-account' }, 400);
           }
         }
+        const immediateFillPrice = tif === 'HIDDEN'
+          ? (params.side === 'BUY' && cmp(params.price!, this.extAsk) >= 0 ? this.extAsk
+            : params.side === 'SELL' && cmp(params.price!, this.extBid) <= 0 ? this.extBid : null)
+          : null;
+        if (immediateFillPrice !== null) {
+          if (params.side === 'SELL') this.posLong = cmp(this.posLong, params.quantity!) > 0 ? sub(this.posLong, params.quantity!) : '0';
+          else this.posShort = cmp(this.posShort, params.quantity!) > 0 ? sub(this.posShort, params.quantity!) : '0';
+          const filledOrder: BookOrder = {
+            clientOrderId: params.newClientOrderId!,
+            orderId: this.nextOrderId++,
+            accountId: params.user!,
+            symbol: params.symbol!,
+            side: params.side as 'BUY' | 'SELL',
+            positionSide: params.positionSide as 'LONG' | 'SHORT' | 'BOTH',
+            timeInForce: tif,
+            price: params.price!,
+            origQty: params.quantity!,
+            executedQty: params.quantity!,
+            avgPrice: immediateFillPrice,
+            status: 'FILLED',
+            updateTime: this.clockNow,
+          };
+          this.orders.set(filledOrder.clientOrderId, { ...filledOrder });
+          this.syncPositions();
+          return json(filledOrder);
+        }
         const order: BookOrder = {
           clientOrderId: params.newClientOrderId!,
           orderId: this.nextOrderId++,
@@ -176,6 +220,7 @@ class UnwindFakeAster extends FakeAster {
           symbol: params.symbol!,
           side: params.side as 'BUY' | 'SELL',
           positionSide: params.positionSide as 'LONG' | 'SHORT' | 'BOTH',
+          timeInForce: tif,
           price: params.price!,
           origQty: params.quantity!,
           executedQty: '0',
@@ -245,9 +290,10 @@ function setupUnwind({ limit = 2400, reserve = 200 } = {}) {
     }],
   });
 
-  const makeEngine = () => createAsterUnwind({
+  const makeEngine = (opts?: { depthStream?: AsterDepthStream }) => createAsterUnwind({
     dir,
     trading,
+    ...(opts?.depthStream ? { depthStream: opts.depthStream } : {}),
     pairs: () => [{ id: 'xau', enabled: pairEnabled, mainAccountId: MAIN.user, long: LONG.user, short: SHORT.user }],
     positionsView: positionsSnapshot,
     hasOpenAdl: () => openAdl,
@@ -291,10 +337,50 @@ test('连接器限价扩展：priority=normal 不占 ADL 预留、双向/单向 
     // Hedge mode omits reduceOnly; one-way mode sends reduceOnly=true; -5022 is rejected with venueCode.
     const full = setupUnwind();
     try {
+      const ruleBoth = await full.trading.limitRule('XAGUSD1', { signal: new AbortController().signal });
+      assert.equal(ruleBoth.supportsGtx, true);
+      assert.equal(ruleBoth.supportsHidden, true);
+
+      full.fake.info = [symbolInfo({
+        symbol: 'XAGUSD1', quoteAsset: 'USD1', marginAsset: 'USD1', timeInForce: ['GTC', 'IOC', 'GTX'],
+        filters: [
+          { filterType: 'PRICE_FILTER', minPrice: '0.01', maxPrice: '2000', tickSize: '0.01' },
+          { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+          { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      })];
+      const noHidden = setupUnwind();
+      noHidden.fake.info = full.fake.info;
+      const ruleGtxOnly = await noHidden.trading.limitRule('XAGUSD1', { signal: new AbortController().signal });
+      assert.equal(ruleGtxOnly.supportsGtx, true);
+      assert.equal(ruleGtxOnly.supportsHidden, false);
+      noHidden.cleanup();
+
+      const omittedTif = setupUnwind();
+      omittedTif.fake.info = [symbolInfo({
+        symbol: 'XAGUSD1', quoteAsset: 'USD1', marginAsset: 'USD1',
+        filters: [
+          { filterType: 'PRICE_FILTER', minPrice: '0.01', maxPrice: '2000', tickSize: '0.01' },
+          { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+          { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      })];
+      const ruleOmitted = await omittedTif.trading.limitRule('XAGUSD1', { signal: new AbortController().signal });
+      assert.equal(ruleOmitted.supportsGtx, true);
+      assert.equal(ruleOmitted.supportsHidden, false);
+      omittedTif.cleanup();
+
       const rep = await full.trading.placeLimit(LONG.user, {
         clientOrderId: 'unw-000000000000000000000001', symbol: 'XAGUSD1', side: 'sell', positionSide: 'LONG', price: '44.09', quantity: '10',
       }, { signal: new AbortController().signal, beforeSend: () => undefined });
       assert.equal(rep.status, 'new');
+      const hiddenRep = await full.trading.placeLimit(LONG.user, {
+        clientOrderId: 'unw-000000000000000000000004', symbol: 'XAGUSD1', side: 'sell', positionSide: 'LONG', timeInForce: 'HIDDEN', price: '44.09', quantity: '10',
+      }, { signal: new AbortController().signal, beforeSend: () => undefined });
+      assert.equal(hiddenRep.status, 'new');
+      assert.equal(full.fake.actionLog.at(-1)?.timeInForce, 'HIDDEN');
       const oneWay = await full.trading.placeLimit(SHORT.user, {
         clientOrderId: 'unw-000000000000000000000002', symbol: 'XAGUSD1', side: 'buy', positionSide: 'BOTH', price: '44.03', quantity: '10',
       }, { signal: new AbortController().signal, beforeSend: () => undefined });
@@ -751,6 +837,7 @@ test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈�
       const order = {
         clientOrderId: call.params.newClientOrderId!, orderId: 900777888, accountId: call.params.user!,
         symbol: 'XAGUSD1', side: call.params.side as 'BUY' | 'SELL', positionSide: call.params.positionSide as 'LONG' | 'SHORT',
+        timeInForce: 'GTX' as const,
         price: call.params.price!, origQty: call.params.quantity!, executedQty: '20', avgPrice: call.params.price!, status: 'PARTIALLY_FILLED' as const, updateTime: lag.fake.clockNow,
       };
       lag.fake.bookOrders.set(order.clientOrderId, order);
@@ -819,7 +906,7 @@ test('联动安全边界：ADL 触发、配对停用、外部挂单、停服撤�
     // 2. Foreign open order halts and cancels our orders.
     ctx.fake.bookOrders.set('manual-foreign-1', {
       clientOrderId: 'manual-foreign-1', orderId: 777, accountId: LONG.user, symbol: 'XAGUSD1',
-      side: 'SELL', positionSide: 'LONG', price: '45.00', origQty: '5', executedQty: '0', avgPrice: '0', status: 'NEW', updateTime: ctx.fake.clockNow,
+      side: 'SELL', positionSide: 'LONG', timeInForce: 'GTX', price: '45.00', origQty: '5', executedQty: '0', avgPrice: '0', status: 'NEW', updateTime: ctx.fake.clockNow,
     });
     ctx.fake.syncOpenOrders();
     ctx.advance(16_000);
@@ -1040,7 +1127,7 @@ test('反向持仓（A=空 / B=多）全平、双向对锁歧义拒绝、孤儿 
     // Inject orphaned `unw-orphan1` not present in unwind_orders.
     ctx.fake.bookOrders.set('unw-orphan000001', {
       clientOrderId: 'unw-orphan000001', orderId: 888, accountId: LONG.user, symbol: 'XAGUSD1',
-      side: 'SELL', positionSide: 'LONG', price: '45.50', origQty: '5', executedQty: '0', avgPrice: '0', status: 'NEW', updateTime: ctx.fake.clockNow,
+      side: 'SELL', positionSide: 'LONG', timeInForce: 'GTX', price: '45.50', origQty: '5', executedQty: '0', avgPrice: '0', status: 'NEW', updateTime: ctx.fake.clockNow,
     });
     ctx.fake.syncOpenOrders();
     ctx.advance(16_000);
@@ -1089,5 +1176,334 @@ test('反向持仓（A=空 / B=多）全平、双向对锁歧义拒绝、孤儿 
   } finally {
     dustEngine.close();
     dust.cleanup();
+  }
+});
+
+test('WS 盘口推送集成：零 REST 深度主推、断线/超 3 秒自动回退 REST、急撤立即唤醒与 Phase A 跳价防护', async () => {
+  const ctx = setupUnwind();
+  const wsSockets: FakeDepthSocket[] = [];
+  let wsSeq = 1;
+  const depthStream = createAsterDepthStream({
+    retryInitialMs: 20,
+    now: () => ctx.fake.clockNow,
+    connect: url => {
+      const socket = new FakeDepthSocket(url);
+      wsSockets.push(socket);
+      queueMicrotask(() => socket.emit('open'));
+      return socket;
+    },
+    log: () => undefined,
+  });
+  const pushWsDepth = (bid: string, ask: string, socket = wsSockets.at(-1)!) => {
+    socket.emit('message', JSON.stringify({
+      e: 'depthUpdate',
+      E: ctx.fake.clockNow,
+      T: ctx.fake.clockNow,
+      s: 'XAGUSD1',
+      u: wsSeq++,
+      b: [[bid, '2000'], [sub(bid, '0.02'), '1000']],
+      a: [[ask, '2000'], [add(ask, '0.02'), '1000']],
+    }));
+  };
+  const engine = ctx.makeEngine({ depthStream });
+  try {
+    const pv = await engine.views.preview({ ...DEFAULT_BODY, intervalMs: 30_000 }, SESSION);
+    const depthCallsAfterPreview = ctx.fake.count('/fapi/v3/depth');
+    engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    assert.equal(wsSockets.length, 1);
+    assert.equal(wsSockets[0]!.url, `${DEPTH_STREAM_BASE}xagusd1@depth10@500ms`);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // 1. Fresh WS depth -> consumes WS directly with zero REST depth calls.
+    pushWsDepth('44.02', '44.10');
+    await engine.tick();
+    assert.equal(ctx.fake.count('/fapi/v3/depth'), depthCallsAfterPreview);
+    assert.equal(engine.views.state('xau').activeTask!.market?.source, 'ws');
+    assert.equal(engine.views.state('xau').activeOrders.filter(o => o.state === 'open').length, 2);
+
+    // 2. Stale (> 3s without WS update) -> falls back to REST automatically; fresh frame resumes WS.
+    ctx.advance(3_500);
+    await engine.tick();
+    assert.equal(ctx.fake.count('/fapi/v3/depth'), depthCallsAfterPreview + 1);
+    assert.equal(engine.views.state('xau').activeTask!.market?.source, 'rest');
+
+    pushWsDepth('44.02', '44.10');
+    await engine.tick();
+    assert.equal(ctx.fake.count('/fapi/v3/depth'), depthCallsAfterPreview + 1);
+    assert.equal(engine.views.state('xau').activeTask!.market?.source, 'ws');
+
+    // 3. Socket close/error clears WS cache -> next tick immediately falls back to REST, then auto-reconnects to WS.
+    wsSockets[0]!.close();
+    await engine.tick();
+    assert.equal(ctx.fake.count('/fapi/v3/depth'), depthCallsAfterPreview + 2);
+    assert.equal(engine.views.state('xau').activeTask!.market?.source, 'rest');
+
+    // 4. Wait for real reconnect -> Phase A race: WS jumps adversely during Phase A cancelOneOrder -> Phase B MUST abort stale placement!
+    for (let i = 0; i < 30 && wsSockets.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(wsSockets.length, 2);
+    await new Promise(resolve => setImmediate(resolve));
+    const liveSock = wsSockets[1]!;
+    pushWsDepth('44.02', '44.10', liveSock);
+    await engine.tick();
+    assert.equal(engine.views.state('xau').activeTask!.market?.source, 'ws');
+
+    // Trigger Phase A adverse retreat on buy leg while keeping interval check active; during DELETE, WS jumps down!
+    pushWsDepth('44.00', '44.10', liveSock);
+    const postBeforeJump = ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      pushWsDepth('43.95', '44.02', liveSock); // stale sell/buy from 44.00/44.10 is now unsafe for new quotes!
+      const ord = ctx.fake.bookOrders.get(call.params.origClientOrderId!)!;
+      ord.status = 'CANCELED';
+      ord.updateTime = ctx.fake.clockNow;
+      ctx.fake.orders.set(ord.clientOrderId, { ...ord });
+      ctx.fake.syncOpenOrders();
+      return json(ord);
+    });
+    await engine.tick();
+    assert.equal(ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforeJump);
+
+    // Next tick immediately quotes cleanly from 43.95 / 44.02 without touching REST!
+    ctx.fake.extBid = '43.95';
+    ctx.fake.extAsk = '44.02';
+    ctx.advance(300);
+    await engine.tick();
+    assert.equal(ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforeJump + 1);
+
+    // Also test Phase A WS disconnect fallback guard: Phase A cancels while WS closes -> Phase B aborts stale WS quote & next tick falls back to REST.
+    const postBeforeDrop = ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    ctx.advance(31_000);
+    ctx.fake.extBid = '44.02';
+    ctx.fake.extAsk = '44.10';
+    pushWsDepth('44.02', '44.10', liveSock);
+    await engine.tick(); // sell now at 44.09, buy replaced at 44.04/44.05 (freshly placed at clockNow).
+    const activeBuy = engine.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    assert.ok(cmp(activeBuy.price, '44.03') >= 0);
+
+    // Push adverse retreat to enter Phase A cancel, and drop liveSock during DELETE.
+    pushWsDepth('43.98', '44.10', liveSock);
+    ctx.fake.script('DELETE /fapi/v3/order', call => {
+      liveSock.close();
+      const ord = ctx.fake.bookOrders.get(call.params.origClientOrderId!)!;
+      ord.status = 'CANCELED';
+      ord.updateTime = ctx.fake.clockNow;
+      ctx.fake.orders.set(ord.clientOrderId, { ...ord });
+      ctx.fake.syncOpenOrders();
+      return json(ord);
+    });
+    await engine.tick();
+    assert.equal(ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforeDrop + 1); // canceled & replaced? wait NO: aborted replacement after WS close!
+    const depthCallsBeforeFallback = ctx.fake.count('/fapi/v3/depth');
+    ctx.advance(300);
+    await engine.tick(); // falls back to REST while WS reconnects
+    assert.equal(ctx.fake.count('/fapi/v3/depth'), depthCallsBeforeFallback + 1);
+    assert.equal(engine.views.state('xau').activeTask!.market?.source, 'rest');
+
+    // Wait for reconnect -> push 44.02 / 44.10 and ensure buy is resting freshly at 44.04/44.05 before loop test.
+    for (let i = 0; i < 40 && wsSockets.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(wsSockets.length, 3);
+    await new Promise(resolve => setImmediate(resolve));
+    const loopSock = wsSockets[2]!;
+    ctx.advance(300);
+    pushWsDepth('44.02', '44.10', loopSock);
+    await engine.tick();
+
+    // 5. Loop urgent wake vs benign throttle: wait for loop's 30s sleep, emit benign jump (no wake), then adverse drop (instant cancel!).
+    let stopLoop = false;
+    const deleteBeforeLoop = ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    const loopDone = engine.loop({
+      stopped: () => stopLoop,
+      pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      // Benign favorable bid nudge within minRestMs (44.02->44.03) -> NOT urgent!
+      ctx.advance(300);
+      pushWsDepth('44.03', '44.10', loopSock);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, deleteBeforeLoop);
+
+      // Adverse drop (bid/ask drop to 43.98 / 44.02 so resting buy >= extAsk 44.02) -> wakes immediately inside 30s sleep and cancels!
+      ctx.advance(300);
+      ctx.fake.extBid = '43.98';
+      ctx.fake.extAsk = '44.02';
+      pushWsDepth('43.98', '44.02', loopSock);
+      for (let i = 0; i < 30; i++) {
+        if (ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deleteBeforeLoop) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deleteBeforeLoop);
+
+      // P1 cooldown regression inside real loop():
+      // (a) Place sell+buy at 43.98/44.02, then within < 250ms push adverse jump -> Phase A DELETE sees mid-flight WS jump ->
+      //     isQuoteStillSafeForWs aborts old quote AND coalesced cooldown timer MUST wake inside ~300ms (NOT 30s!) and place replacement.
+      ctx.advance(1_000);
+      const deletesBeforeRace = ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+      const postsBeforeRace = ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+      // Wait briefly until loop settles replacements at 43.98/44.02.
+      for (let i = 0; i < 30; i++) {
+        if (ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length > postsBeforeRace) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const postsSettled = ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+      ctx.fake.script('DELETE /fapi/v3/order', call => {
+        // Mid-cancel (< 250ms cooldown!), WS jumps again to 43.90 / 43.96.
+        ctx.advance(30);
+        ctx.fake.extBid = '43.90';
+        ctx.fake.extAsk = '43.96';
+        pushWsDepth('43.90', '43.96', loopSock);
+        const ord = ctx.fake.bookOrders.get(call.params.origClientOrderId!)!;
+        ord.status = 'CANCELED';
+        ord.updateTime = ctx.fake.clockNow;
+        ctx.fake.orders.set(ord.clientOrderId, { ...ord });
+        ctx.fake.syncOpenOrders();
+        return json(ord);
+      });
+      ctx.advance(300);
+      pushWsDepth('43.95', '44.02', loopSock);
+      for (let i = 0; i < 40; i++) {
+        if (ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length > postsSettled) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.ok(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deletesBeforeRace);
+      assert.ok(ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length > postsSettled, 'Phase B 冷却期拦截后必须在 250ms 内尾随唤醒重报');
+
+      // (b) Burst urgent push inside 250ms cooldown window MUST NOT be dropped even when no more WS frames arrive!
+      const deletesBeforeBurst = ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+      ctx.advance(50); // still inside 250ms cooldown after (a)
+      ctx.fake.extBid = '43.82';
+      ctx.fake.extAsk = '43.88';
+      pushWsDepth('43.82', '43.88', loopSock);
+      for (let i = 0; i < 40; i++) {
+        if (ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deletesBeforeBurst) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.ok(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length > deletesBeforeBurst, '冷却期内的连续急撤不得被静默丢弃');
+    } finally {
+      stopLoop = true;
+      engine.beginStop();
+      await loopDone;
+    }
+    assert.equal(loopSock.closed, true, '停止服务后自动关闭盘口 WS');
+  } finally {
+    engine.close();
+    ctx.cleanup();
+  }
+});
+
+test('HIDDEN 隐藏单模式：合约能力校验、跳过己方深度扣除、瞬间吃单入账与零 STP 完结', async () => {
+  const ctx = setupUnwind();
+  ctx.fake.posLong = '20';
+  ctx.fake.posShort = '20';
+  ctx.fake.syncPositions();
+  const engine = ctx.makeEngine();
+  try {
+    // 1. Fail-closed when exchangeInfo lacks HIDDEN (explicit array or omitted field).
+    ctx.fake.info = [symbolInfo({
+      symbol: 'XAGUSD1', quoteAsset: 'USD1', marginAsset: 'USD1',
+      filters: [
+        { filterType: 'PRICE_FILTER', minPrice: '0.01', maxPrice: '2000', tickSize: '0.01' },
+        { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+        { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+        { filterType: 'MIN_NOTIONAL', notional: '5' },
+      ],
+    })];
+    await assert.rejects(engine.views.preview({ ...DEFAULT_BODY, timeInForce: 'HIDDEN', clipQty: '10', maxImbalanceQty: '20' }, SESSION), /不支持 LIMIT \+ HIDDEN/);
+
+    ctx.advance(31_000);
+    ctx.fake.info = [symbolInfo({
+      symbol: 'XAGUSD1', quoteAsset: 'USD1', marginAsset: 'USD1', timeInForce: ['GTC', 'IOC', 'GTX'],
+      filters: [
+        { filterType: 'PRICE_FILTER', minPrice: '0.01', maxPrice: '2000', tickSize: '0.01' },
+        { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+        { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+        { filterType: 'MIN_NOTIONAL', notional: '5' },
+      ],
+    })];
+    await assert.rejects(engine.views.preview({ ...DEFAULT_BODY, timeInForce: 'HIDDEN', clipQty: '10', maxImbalanceQty: '20' }, SESSION), /不支持 LIMIT \+ HIDDEN/);
+
+    // 2. Restore HIDDEN capability & expire 30s exchangeInfo cache -> preview & start.
+    ctx.advance(31_000);
+    ctx.fake.info = [symbolInfo({
+      symbol: 'XAGUSD1', quoteAsset: 'USD1', marginAsset: 'USD1', timeInForce: ['GTC', 'IOC', 'GTX', 'HIDDEN'],
+      filters: [
+        { filterType: 'PRICE_FILTER', minPrice: '0.01', maxPrice: '2000', tickSize: '0.01' },
+        { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+        { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+        { filterType: 'MIN_NOTIONAL', notional: '5' },
+      ],
+    })];
+    const preview = await engine.views.preview({ ...DEFAULT_BODY, timeInForce: 'HIDDEN', clipQty: '10', maxImbalanceQty: '20' }, SESSION);
+    assert.equal(preview.config.timeInForce, 'HIDDEN');
+    assert.ok(preview.notes.some(n => n.includes('与 GTX 互斥')));
+
+    const started = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+    assert.equal(started.task.config.timeInForce, 'HIDDEN');
+
+    await engine.tick();
+    let state = engine.views.state('xau');
+    assert.equal(state.activeOrders.length, 2);
+    assert.ok(state.activeOrders.every(o => o.timeInForce === 'HIDDEN'));
+    assert.ok(ctx.fake.actionLog.filter(a => a.method === 'POST').every(a => a.timeInForce === 'HIDDEN'));
+
+    // Verify public depth at extBid === resting HIDDEN buy price is NOT subtracted!
+    const restingBuy = state.activeOrders.find(o => o.leg === 'buyShort')!;
+    ctx.fake.extBid = restingBuy.price; // external trader ALSO sits at exact same price 44.03 with 2000 qty!
+    ctx.fake.extQty = '2000';
+    ctx.advance(3_500);
+    await engine.tick();
+    const afterSameLevel = engine.views.state('xau').activeTask!;
+    assert.equal(afterSameLevel.market?.extBid, restingBuy.price);
+    assert.equal(afterSameLevel.market?.extBidQty, '2000', 'HIDDEN 挂单不得误扣同价位外部公开深度');
+
+    // 3. Complete remaining 10 / 10 cleanly with zero STP violations.
+    ctx.fake.extBid = '44.02';
+    ctx.fake.extAsk = '44.10';
+    for (const o of engine.views.state('xau').activeOrders.filter(x => x.state === 'open')) {
+      ctx.fake.fillRestingOrder(o.clientOrderId, o.quantity, o.price);
+    }
+    ctx.advance(16_000);
+    await engine.tick();
+    for (const o of engine.views.state('xau').activeOrders.filter(x => x.state === 'open')) {
+      ctx.fake.fillRestingOrder(o.clientOrderId, o.quantity, o.price);
+    }
+    ctx.advance(3_500);
+    await engine.tick();
+    assert.equal(engine.views.state('xau').activeTask, null);
+    assert.equal(engine.views.state('xau').recentTasks[0]!.status, 'completed');
+    assert.equal(ctx.fake.stpViolations.length, 0);
+  } finally {
+    engine.close();
+    ctx.cleanup();
+  }
+});
+
+test('HIDDEN 隐藏单瞬时吃单：发单在途盘口跳穿直接成交时正确入账并跳过旧现场对侧挂单', async () => {
+  const ctx = setupUnwind();
+  ctx.fake.posLong = '20';
+  ctx.fake.posShort = '20';
+  ctx.fake.syncPositions();
+  const engine = ctx.makeEngine();
+  try {
+    const preview = await engine.views.preview({ ...DEFAULT_BODY, timeInForce: 'HIDDEN', clipQty: '10', maxImbalanceQty: '20' }, SESSION);
+    engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+    // Depth returns 44.02 / 44.10 -> quotes sell @ 44.09 then buy @ 44.03.
+    // Right during GET /depth resolution, external bid jumps to 44.12 so SELL @ 44.09 crosses and FILLS immediately inside POST!
+    ctx.fake.script('GET /fapi/v3/depth', () => {
+      const resp = json({ lastUpdateId: 201, T: ctx.fake.clockNow, bids: [['44.02', '2000']], asks: [['44.10', '2000']] });
+      ctx.fake.extBid = '44.12';
+      ctx.fake.extAsk = '44.15';
+      return resp;
+    });
+    await engine.tick();
+    const state = engine.views.state('xau');
+    assert.equal(state.activeTask!.sellLong.filledQty, '10');
+    assert.equal(state.activeOrders[0]!.state, 'filled');
+    // Immediately returned FILLED incremented fillSeq -> MUST NOT place buy leg using old pre-fill depth in same tick!
+    assert.equal(state.activeOrders.filter(o => o.leg === 'buyShort').length, 0);
+    assert.equal(ctx.fake.stpViolations.length, 0);
+  } finally {
+    engine.close();
+    ctx.cleanup();
   }
 });

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { AdlPositionSide } from '../adl-contracts.ts';
-import type { UnwindConfig, UnwindLeg, UnwindOrderState, UnwindTaskStatus } from './unwind-contracts.ts';
+import type { UnwindConfig, UnwindLeg, UnwindOrderState, UnwindTaskStatus, UnwindTimeInForce } from './unwind-contracts.ts';
 
 export const UNWIND_DB_FILE = 'aster-unwind.sqlite';
 const UNWIND_SCHEMA_VERSION = 1;
@@ -29,6 +29,7 @@ export interface UnwindMarketSnapshot {
   extAsk: string | null;
   extAskQty: string | null;
   at: number;
+  source?: 'ws' | 'rest';
 }
 
 export interface UnwindTaskRecord {
@@ -64,6 +65,7 @@ export interface UnwindOrderRecord {
   symbol: string;
   side: 'buy' | 'sell';
   positionSide: AdlPositionSide;
+  timeInForce?: UnwindTimeInForce;
   price: string;
   quantity: string;
   orderId: string | null;

@@ -616,7 +616,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       });
       if (guard) return guard;
       if (!params.directions.includes(position.direction) || saved && (regime !== saved.entryRegime || params.notionalUsd < saved.notionalUsd)
-        || check && (params.entryBps !== check.entryBps || params.exitBps !== check.exitBps || global.slippageBps !== check.slippageBps
+        || check && (params.entryBps !== check.entryBps || params.exitBps !== check.exitBps || params.stopBps !== check.stopBps || global.slippageBps !== check.slippageBps
           || global.minNetBps !== check.minNetBps || fees?.aFeeBps !== saved.aFeeBps || fees.bFeeBps !== saved.bFeeBps)) return '开仓时段或策略参数已变化';
       return null;
     },
@@ -1536,7 +1536,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       direction: signal.direction,
       notionalUsd: params.notionalUsd,
       signalAt: signalAt ?? sample.decisionAt,
-      check: { entryBps: params.entryBps, exitBps: params.exitBps, slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+      check: { entryBps: params.entryBps, exitBps: params.exitBps, stopBps: params.stopBps, slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
       strategy: {
         settingsRevision: settings.revision,
         entrySpread: signal.entrySpread, entryBaseline: signal.entryBaseline, entryRegime: signal.entryRegime,

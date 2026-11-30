@@ -251,11 +251,13 @@ export function fundingEstimate(position: Position, until: number, aHourly: numb
   return sign * aHourly * hours * position.qty * position.aEntry - sign * bHourly * hours * bQtyInA(position) * position.bEntry;
 }
 
+type OpenQuote = { deviation: number; spread: Pick<Spread, 'sellA' | 'buyA'> };
+
 /**
  * 这次开仓的预期净利（基点）：平仓时中间价回到「基线 + 出场偏离」，可成交价还差半个往返成本，再扣四次成交
  * （两腿开平各一次）的滑点与手续费。往返成本按开仓时的算。
  */
-export function expectedNetBps(decision: Extract<Decision, { kind: 'open' }>, params: Pick<SymbolParams, 'exitBps'>, costs: Pick<GlobalParams, 'slippageBps'> & LegFees): number {
+export function expectedNetBps(decision: OpenQuote, params: Pick<SymbolParams, 'exitBps'>, costs: Pick<GlobalParams, 'slippageBps'> & LegFees): number {
   const halfCost = (decision.spread.buyA - decision.spread.sellA) / 2;
   return decision.deviation - params.exitBps - halfCost - 4 * costs.slippageBps - 2 * (costs.aFeeBps + costs.bFeeBps);
 }
@@ -314,8 +316,14 @@ export const ATTENTION_BLOCKS: ReadonlySet<string> = new Set([SPEC_BLOCK, FEE_BL
  * `quoted`：报价时刻（复核前）的开仓决定，只在样本带 Var token 询价时传（不带询价时与 v0.81.0 相同，只看复核后的）。开仓后的止损仍按公开报价的样本判断，所以成本门槛取复核后与报价时刻两种口径里
  * 较大的往返成本：按 token 询价复核后成本很小、公开档位成本却已到止损线的仓，开了下一个样本就会止损。
  */
-export const openEconomics = (decision: Extract<Decision, { kind: 'open' }>, params: Pick<SymbolParams, 'exitBps'>, costs: Pick<GlobalParams, 'slippageBps'> & LegFees, quoted?: Extract<Decision, { kind: 'open' }>) =>
+export const openEconomics = (decision: OpenQuote, params: Pick<SymbolParams, 'exitBps'>, costs: Pick<GlobalParams, 'slippageBps'> & LegFees, quoted?: OpenQuote) =>
   ({ expectedNetBps: expectedNetBps(decision, params, costs), costBps: Math.max(decision.spread.buyA - decision.spread.sellA, quoted ? quoted.spread.buyA - quoted.spread.sellA : -Infinity) });
+/** 信号、回测和发包前按同一止损与净利门槛放行。 */
+export function openEconomicsBlock(context: Pick<GateContext, 'costBps' | 'expectedNetBps'>, stopBps: number, minNetBps: number): string | null {
+  if (context.costBps !== undefined && context.costBps >= stopBps) return COST_BLOCK;
+  if (context.expectedNetBps !== undefined && context.expectedNetBps < minNetBps) return THIN_BLOCK;
+  return null;
+}
 export function openBlocker(sample: Pick<Sample, 'regime' | 't'>, params: SymbolParams, global: GlobalParams, context: GateContext): string | null {
   if (global.paused) return '已暂停';
   if (!params.enabled) return '未启用';
@@ -325,8 +333,8 @@ export function openBlocker(sample: Pick<Sample, 'regime' | 't'>, params: Symbol
   if (context.fallbackBaseline) return FALLBACK_BLOCK;
   if (sample.t < context.cooldownUntil) return '冷却中';
   if (context.feeUnknown) return FEE_BLOCK;
-  if (context.costBps !== undefined && context.costBps >= params.stopBps) return COST_BLOCK;
-  if (context.expectedNetBps !== undefined && context.expectedNetBps < global.minNetBps) return THIN_BLOCK;
+  const economics = openEconomicsBlock(context, params.stopBps, global.minNetBps);
+  if (economics) return economics;
   if (context.legBusy) return BUSY_BLOCK;
   if (context.openPositions >= global.maxOpenPositions) return '持仓数已满';
   if (context.openNotionalUsd + params.notionalUsd > global.maxTotalNotionalUsd) return '名义合计将超上限';

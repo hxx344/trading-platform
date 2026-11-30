@@ -1315,8 +1315,8 @@ test('开仓意图落库后没能马上发出（进程重启）：还新鲜且�
   }
 });
 
-test('Entropy 首腿等待授权期间，对冲腿变价、日亏触线或关闭实盘都会拦住真实发包', async t => {
-  for (const scenario of ['hedge', 'loss', 'disabled'] as const) {
+test('Entropy 首腿等待授权期间，对冲腿变价、往返成本触及止损、日亏触线或关闭实盘都会拦住发包', async t => {
+  for (const scenario of ['hedge', 'cost', 'loss', 'disabled'] as const) {
     const h = harness(t), { s } = h, live = h.boot();
     h.enable(live, [NVDA]);
     live.update({ exec: { firstLeg: 'entropy' } }, () => true);
@@ -1330,15 +1330,18 @@ test('Entropy 首腿等待授权期间，对冲腿变价、日亏触线或关闭
       if (req.type === 'userRole') { roleCalls++; entered(); await gate; }
       return agentResponse(req.type, ADDRESS) ?? assert.fail('未知授权请求');
     } });
-    const opening = h.open(live, NVDA);
+    const signal = { ...sig('a_rich', 100), check: { entryBps: 5, exitBps: -20, stopBps: 10, slippageBps: 0, minNetBps: 0 } };
+    assert.equal(commit(live.prepare(NVDA, signal, sample(NVDA.key, s.clock, 100.3, 100))), null);
     await waiting;
     if (scenario === 'hedge') s.quotes.set('lighter:NVDA', { bid: 99, ask: 99.02 });
+    // 卖 A、买 B 的价格和净利仍过线，只有此时买回 A 的成本越过止损。
+    if (scenario === 'cost') s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.56 });
     if (scenario === 'loss') t.mock.method(h.store, 'liveNetSince', () => -1_000);
     if (scenario === 'disabled') live.update({ on: false }, () => true);
-    release(); await opening;
+    release(); await live.idle();
     assert.equal(roleCalls, 1);
     assert.deepEqual([exchangeCalls, h.orders(), live.active().length], [0, [], 0]);
-    const reason = { hedge: /Lighter.*买一.*越过限价/, loss: /当日已实现亏损/, disabled: /开仓意图已过期/ }[scenario];
+    const reason = { hedge: /Lighter.*买一.*越过限价/, cost: /往返成本已达止损线/, loss: /当日已实现亏损/, disabled: /开仓意图已过期/ }[scenario];
     assert.match(h.trades(live)[0]?.orders?.[0]?.status ?? '', reason);
   }
 });
@@ -1787,7 +1790,7 @@ test('v0.113.0 执行优化：余额 95% 自动缩量与回滚键隔离、实时
   // 2. 下单前实时双腿价差复算：在 prepare 与 advance step=a 两关拦截已塌缩信号，且持久化 skipStats。
   const checkSig: LiveSignal = {
     direction: 'a_rich', notionalUsd: 400, signalAt: s.clock - 100,
-    check: { entryBps: 15, exitBps: -2, slippageBps: 1, minNetBps: 3 },
+    check: { entryBps: 15, exitBps: -2, stopBps: 60, slippageBps: 1, minNetBps: 3 },
     strategy: { entrySpread: 30, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false },
   };
   // 样本本身过关，但提交前盘口 BBO 已塌缩到 10 bps（还在 2bp/30bp 单腿限价容差附近但总价差不足入场线）：
@@ -1864,7 +1867,7 @@ test('v0.113.0 执行优化：余额 95% 自动缩量与回滚键隔离、实时
   await h.closeSignal(reborn, GOLD, 'revert');
   const netSig: LiveSignal = {
     direction: 'a_rich', notionalUsd: 200,
-    check: { entryBps: 15, exitBps: 0, slippageBps: 1, minNetBps: 15 },
+    check: { entryBps: 15, exitBps: 0, stopBps: 60, slippageBps: 1, minNetBps: 15 },
     strategy: { entrySpread: 16, entryBaseline: 0, entryRegime: 'all', aFeeBps: 2, bFeeBps: 2, estimated: false },
   };
   s.quotes.set('lighter:NVDA', { bid: 100.16, ask: 100.17 });

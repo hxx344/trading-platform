@@ -179,7 +179,7 @@ test('live.ts 热路径：单次 saveLiveIntent 开仓、onOrderSent 后置于 p
       s,
       sig: {
         direction: 'a_rich', notionalUsd: 50, signalAt: t,
-        check: { entryBps: 5, exitBps: 5, slippageBps: 1, minNetBps: 0 },
+        check: { entryBps: 5, exitBps: 5, stopBps: 60, slippageBps: 1, minNetBps: 0 },
         strategy: { entrySpread: 50, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false, signalBbo: { aBid: s.aBid0, aAsk: s.aAsk0, bBid: s.bBid0, bAsk: s.bAsk0, at: t } },
       },
     };
@@ -472,7 +472,7 @@ test('R3 第 2 轮 P2 回归：live busy 写库失败不残留在途草稿、>16
       s,
       sig: {
         direction: 'a_rich' as const, notionalUsd: 50, signalAt: clock,
-        check: { entryBps: 5, exitBps: 5, slippageBps: 1, minNetBps: 0 },
+        check: { entryBps: 5, exitBps: 5, stopBps: 60, slippageBps: 1, minNetBps: 0 },
         strategy: { entrySpread: 50, entryBaseline: 0, entryRegime: 'all' as const, aFeeBps: 0, bFeeBps: 0, estimated: false, signalBbo: { aBid: s.aBid0, aAsk: s.aAsk0, bBid: s.bBid0, bAsk: s.bAsk0, at: clock } },
       },
     };

@@ -17,7 +17,7 @@ import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOut
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
-import type { Direction } from './strategy.ts';
+import { openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
 
 export const LIVE_SETTINGS_KEY = 'liveSettings', LIVE_RUNTIME_KEY = 'liveRuntime';
 export const LIVE_EXEC_KEY = 'liveExec', LIVE_SKIP_STATS_KEY = 'liveSkipStats';
@@ -105,7 +105,7 @@ export interface LiveLeg {
   /** 开仓时的合约规格与代码：配对后来被移出目录时，平仓仍按它下单。 */ market?: MarketSpec; code?: string;
 }
 /** 开仓门槛上下文（来自引擎规则）：用于在提交前与发 A 腿前按最新盘口复算两腿实时价差与预期净利。 */
-export interface LiveEntryCheck { entryBps: number; exitBps: number; slippageBps: number; minNetBps: number }
+export interface LiveEntryCheck { entryBps: number; exitBps: number; stopBps: number; slippageBps: number; minNetBps: number }
 /** 开仓那一刻的策略读数（第 18、19 节）：引擎据此把实盘持仓还原成策略持仓来判断平仓与记录遥测。 */
 export interface LiveStrategy {
   /** 决策使用的策略设置版本；首腿等待授权或签名时设置变化会取消本次开仓。 */
@@ -762,9 +762,10 @@ export function createLiveTrader(deps: LiveDeps) {
     const check = strategy.check;
     if (check) {
       if (deviation < check.entryBps) return `实时价差偏离 ${fmt(deviation, 1)} 基点低于入场阈值 ${fmt(check.entryBps, 1)}`;
-      const halfCost = (buyA - sellA) / 2;
-      const net = deviation - check.exitBps - halfCost - 4 * check.slippageBps - 2 * (strategy.aFeeBps + strategy.bFeeBps);
-      if (net < check.minNetBps) return `实时预期净利 ${fmt(net, 1)} 基点不足 ${fmt(check.minNetBps, 1)}`;
+      if (!Number.isFinite(check.stopBps)) return '没有本次开仓的止损门槛，等待新信号';
+      const economics = openEconomics({ deviation, spread: { buyA, sellA } }, check, { slippageBps: check.slippageBps, aFeeBps: strategy.aFeeBps, bFeeBps: strategy.bFeeBps });
+      const reason = openEconomicsBlock(economics, check.stopBps, check.minNetBps);
+      return reason === THIN_BLOCK ? `实时预期净利 ${fmt(economics.expectedNetBps, 1)} 基点不足 ${fmt(check.minNetBps, 1)}` : reason;
     }
     return null;
   }

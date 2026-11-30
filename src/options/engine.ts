@@ -227,6 +227,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   let performanceError: string | null = null;
   const autoOpen = settings.autoOpen ?? DEFAULT_AUTO_OPEN;
   const autoOpenEnabled = (): boolean => state.schedule.enabled ?? autoOpen.enabled;
+  let scheduleRevision = 0;
   /** This day's opening time; the window is [start, start + windowSeconds) on a Friday (UTC) and never runs past midnight. */
   const windowStart = (at: number): number => { const day = new Date(at); return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), autoOpen.hourUtc, autoOpen.minuteUtc); };
   const inOpenWindow = (at = now()): boolean => new Date(at).getUTCDay() === 5 && at - windowStart(at) >= 0 && at - windowStart(at) < autoOpen.windowSeconds * 1000;
@@ -671,7 +672,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   const taskResponse = (task: Task) => ({ taskId: task.id, status: task.status, operation: task.type, planId: task.planId });
 
-  async function startTask(request: TaskRequest, { scheduled = false }: { scheduled?: boolean } = {}) {
+  async function startTask(request: TaskRequest, { scheduled = false, revision = scheduleRevision }: { scheduled?: boolean; revision?: number } = {}) {
     const fingerprint = sortedJson([request.planId, request.requestId, request.confirmLive, request.minNetIncomeUsd ?? null, request.maxNetCostUsd ?? null]);
     for (const task of Object.values(state.tasks)) {
       if (task.requestId !== request.requestId) continue;
@@ -687,6 +688,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const plan = saved.plan;
       if ((plan.operation === 'open' && request.maxNetCostUsd !== undefined) || (plan.operation === 'close' && request.minNetIncomeUsd !== undefined)) invalid('net_limit_mismatch', '净价限制与计划方向不符');
       let risk: Task['risk'] = null;
+      let openingBaseline: PmBaseline | null = null;
       if (plan.operation === 'open') {
         if (Object.keys(state.tracked.sizes).length) await syncPositions();
         if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '跟踪持仓变了，请重新生成计划');
@@ -697,7 +699,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (view.mode !== plan.mode || legIdentity(view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty))) !== legIdentity(plan.legs)) conflict('strategy_changed', '选中的合约变了，请重新生成并确认计划');
         validateRisk(view);
         validateEntry(view);
-        await capturePmBaseline('manual_open');
+        openingBaseline = await readPmBaseline('manual_open');
         validatePlan(saved);
         risk = initialRisk(view);
       } else {
@@ -716,9 +718,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (final !== legIdentity(plan.legs)) conflict('strategy_changed', '选中的合约变了，请重新生成并确认计划');
       }
       for (const leg of plan.legs) if (legIdentity([planLeg(leg.symbol, leg.side, leg.qty)]) !== legIdentity([leg])) conflict('instrument_changed', '已确认合约的参数变了，请重新生成计划');
-      if (scheduled && (shutdown || plan.operation !== 'open' || !inOpenWindow())) conflict('window_closed', shutdown ? '服务正在停止，本次定时开仓不受理' : '定时开仓窗口已结束');
       freshSnapshot();
-      const id = newId().slice(0, 16), accepted = now();
+      const accepted = now();
+      if (scheduled) {
+        if (shutdown || plan.operation !== 'open' || !inOpenWindow(accepted)) conflict('window_closed', shutdown ? '服务正在停止，本次定时开仓不受理' : '定时开仓窗口已结束');
+        if (!autoOpenEnabled() || revision !== scheduleRevision) conflict('schedule_changed', '定时开仓开关已变化，本轮不受理');
+      }
+      const id = newId().slice(0, 16);
       const task: Task = {
         id, type: plan.operation, status: 'accepted', planId: plan.planId, requestId: request.requestId, fingerprint,
         acceptedAt: accepted, startedAt: null, finishedAt: null, stopRequested: false, stopRequestedAt: null, mode: plan.mode,
@@ -734,6 +740,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         ...(scheduled ? { scheduled: true } : {}),
       };
       state.tasks[id] = task;
+      if (plan.operation === 'open') state.pmBaseline = openingBaseline;
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
       if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
       save(); // Durable admission precedes dispatch.
@@ -843,22 +850,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       };
       check();
       const priorRisk = rfq.risk, priorBaseline = state.pmBaseline;
-      await capturePmBaseline('rfq_open');
-      let risk: ReturnType<typeof check>;
-      try {
-        risk = check(); // The baseline read awaited: the quote, the RFQ and the chain are checked again.
-        if (shutdown) conflict('shutting_down', '服务正在停止');
-      } catch (error) {
-        state.pmBaseline = priorBaseline; // Nothing was sent: the baseline of this attempt goes with it.
-        save();
-        throw error;
-      }
+      const openingBaseline = await readPmBaseline('rfq_open');
+      const risk = check(); // The baseline read awaited: the quote, the RFQ and the chain are checked again.
+      if (shutdown) conflict('shutting_down', '服务正在停止');
       const approvedSnapshot = freshSnapshot(), approvedEpoch = client.marketEpoch?.();
       const executionChain = Object.fromEntries(rfq.legs.map(leg => [leg.symbol, chainFor(leg.side, rowOf(leg.symbol)) ?? leg.referencePrice]));
       Object.assign(rfq, {
         status: 'ExecutionUnknown', selectedQuoteId: chosen.quoteId, selectedDesk: chosen.deskCode, selectedPrices: prices, executionChain,
         executionStartedAt: now(), executionResolved: false, error: null, risk: { ...rfq.risk, ...risk },
       });
+      state.pmBaseline = openingBaseline;
       touchRfq(rfq); // Durable before it is sent.
       log(`期权询价 ${rfqId} 执行报价 ${chosen.quoteId}（${chosen.deskCode || '做市商'}）`);
       // Nothing executed: the RFQ waits for another quote, with the risk and the margin baseline it had before this one.
@@ -869,6 +870,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       try {
         const reply = await client.executeQuote(rfqId, chosen.quoteId, AbortSignal.timeout(READ_MS), () => {
           const at = now();
+          if (shutdown) throw new VenueError('not-sent', '服务正在停止');
           if (approvedEpoch !== client.marketEpoch?.() || approvedSnapshot.at > at || at - approvedSnapshot.at > QUOTE_STALE_MS
             || Math.min(rfq.expiresAt ?? 0, chosen.expiresAt) - at < QUOTE_MIN_LEFT_MS) throw new VenueError('not-sent', '询价或行情依据已经失效');
         });
@@ -1371,14 +1373,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     try { notify(text); task.notified.push(tag); save(); } catch (error) { log(`期权飞书通知未能写入：${describe(error)}`); }
   }
 
-  async function capturePmBaseline(context: string): Promise<void> {
+  async function readPmBaseline(context: string): Promise<PmBaseline | null> {
     try {
       const signal = AbortSignal.timeout(READ_MS);
       const account = await client.accountInfo(signal);
-      if (account.marginMode !== 'PORTFOLIO_MARGIN') { state.pmBaseline = null; return; }
-      state.pmBaseline = { ...pmMetrics(await client.portfolioMargin(signal)), capturedAt: now(), context };
-      save();
-    } catch (error) { log(`开仓前组合保证金基线读取失败：${describe(error)}`); }
+      if (account.marginMode !== 'PORTFOLIO_MARGIN') return null;
+      return { ...pmMetrics(await client.portfolioMargin(signal)), capturedAt: now(), context };
+    } catch (error) { log(`开仓前组合保证金基线读取失败：${describe(error)}`); return state.pmBaseline; }
   }
 
   // Quantities come from the complete SQLite ledger, including fills outside the recent-100 view.
@@ -1605,11 +1606,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (settings.strategyMode === 'trend_m50') return;
     const at = now(), week = isoWeek(at), schedule = state.schedule;
     if (autoOpenEnabled() && !shutdown && inOpenWindow(at) && schedule.lastOpenWeek !== week) {
+      const revision = scheduleRevision;
       try {
         const plan = await createPlan({ operation: 'open' });
-        await startTask({ planId: plan.planId, requestId: `scheduled-${week}`, confirmLive: true }, { scheduled: true });
+        if (revision !== scheduleRevision || shutdown) return;
+        await startTask({ planId: plan.planId, requestId: `scheduled-${week}`, confirmLive: true }, { scheduled: true, revision });
         log(`期权定时开仓已确认（${week}）`);
       } catch (error) {
+        if (revision !== scheduleRevision || shutdown) return;
         const message = describe(error);
         if (schedule.attemptWeek !== week || schedule.lastError !== message) log(`期权定时开仓未执行（${week}）：${message}`);
         Object.assign(schedule, { attemptWeek: week, lastError: message, lastAttemptAt: now() });
@@ -1631,6 +1635,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   /** The page's switch; it outlives restarts and overrides config.json until changed again. */
   function setAutoOpen(enabled: boolean) {
+    if (autoOpenEnabled() !== enabled) scheduleRevision++;
     state.schedule.enabled = enabled;
     state.schedule.enabledAt = enabled ? now() : null;
     save();

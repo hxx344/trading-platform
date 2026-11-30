@@ -43,6 +43,8 @@ export type TransferBudgets = Record<typeof TRANSFER_BUDGET_KEYS[number], number
 
 export interface PairRecord extends TransferPairInput {
   enabled: boolean;
+  /** Most recent switch request. Only this request can finish an outstanding ownership check. */
+  switchRequest?: { id: string; checking: boolean };
   /** Hash of the pair id and its three accounts; a transfer settles against the identity it was sent under. */
   identity: string;
   createdAt: number;
@@ -677,6 +679,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
         const changed = existing.identity !== identity;
         const reason = changed ? busy?.(parsed.id) ?? null : null;
         if (reason) reject('adl_incident_open', reason, 409);
+        if (changed) delete existing.switchRequest;
         Object.assign(existing, parsed, { identity }, changed ? { enabled: false, balances: null, note: '配对账户已更换，已停用；核对后重新启用', noteIdle: false } : {});
         savePair(existing);
       }
@@ -697,22 +700,34 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
       if (existing && (existing.digest !== payload || existing.session !== session)) reject('request_reused', '请求编号已用于其他内容', 409);
       return !!existing;
     };
-    if (replayed()) return pairView(requirePair(pairId));
-    const pair = requirePair(pairId);
+    // Reserve the request before awaiting the venue. A retry of a superseded enable must not start a new enable,
+    // including after a restart. The current pending request may retry its checks if the first read failed.
+    const pair = write(() => {
+      const existing = replayed(), current = requirePair(pairId);
+      if (existing) return current;
+      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'transfer-enable', payload, session, pairId, now());
+      current.switchRequest = { id: requestId, checking: enabled };
+      if (!enabled) {
+        current.enabled = false;
+        event(null, 'transfer-pair-switched', { pair: pairId, enabled, requestId });
+      }
+      savePair(current);
+      return current;
+    });
+    if (pair.switchRequest?.id !== requestId || !pair.switchRequest.checking) return pairView(pair);
     // Taken before the checks read anything, so whatever they did not see is still ahead of the ADL watch.
     const checksFrom = now();
-    if (enabled) {
-      await verifyOwnership(pair);
-      await enableGuard?.(pair);
-    }
+    await verifyOwnership(pair);
+    await enableGuard?.(pair);
     return write(() => {
-      if (replayed()) return pairView(requirePair(pairId));
       const current = requirePair(pairId);
-      if (enabled && current.identity !== pair.identity) reject('pair_changed', '配对账户已变化，请重新启用', 409);
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'transfer-enable', payload, session, pairId, now());
-      const switchedOn = enabled && !current.enabled;
-      current.enabled = enabled;
-      if (enabled) { current.nextCheckAt = 0; current.note = null; current.noteIdle = false; }
+      if (current.identity !== pair.identity) reject('pair_changed', '配对账户已变化，请重新启用', 409);
+      if (current.switchRequest?.id !== requestId) return reject('pair_switch_changed', '配对开关已有更新的操作，本次启用已取消', 409);
+      if (!current.switchRequest.checking) return pairView(current);
+      current.switchRequest.checking = false;
+      const switchedOn = !current.enabled;
+      current.enabled = true;
+      current.nextCheckAt = 0; current.note = null; current.noteIdle = false;
       if (switchedOn) onEnabled?.(current, checksFrom);
       savePair(current);
       event(null, 'transfer-pair-switched', { pair: pairId, enabled, requestId });

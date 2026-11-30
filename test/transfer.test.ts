@@ -582,6 +582,36 @@ test('开关：停用后不新发，未结清的划转照常结算；重放旧�
   assert.deepEqual([last(h).state, last(h).amount], ['confirmed', '50']);
 }));
 
+test('开关：另一会话停用使等待归属核查的启用和同编号重试失效', () => withHarness(async h => {
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  for (const reopen of [false, true]) {
+    const enable = { pairId: PAIR, enabled: true, requestId: randomUUID() };
+    const reads = h.aster.calls['sub-accounts'];
+    h.aster.inject({ operation: 'sub-accounts', mode: 'hang' });
+    const slow = h.ex.setTransferEnabled(enable, SESSION);
+    await waitFor(() => h.aster.calls['sub-accounts'] > reads, '旧启用开始查归属');
+    await h.ex.setTransferEnabled({ pairId: PAIR, enabled: false, requestId: randomUUID() }, 'other-session');
+    assert.equal((await h.ex.setTransferEnabled(enable, SESSION)).enabled, false);
+    if (reopen) assert.equal((await flip(h, true)).enabled, true);
+    h.aster.releaseHung();
+    await assert.rejects(slow, code('pair_switch_changed'));
+    assert.equal((await h.ex.setTransferEnabled(enable, SESSION)).enabled, reopen);
+    assert.equal(pairOf(h).enabled, reopen);
+    if (!reopen) { await h.ex.tick(); assert.equal(h.aster.calls.transfer, 0); }
+  }
+}));
+
+test('开关：当前启用核查失败可用原编号重试，须重新核实账户后才能启用', () => withHarness(async h => {
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const request = { pairId: PAIR, enabled: true, requestId: randomUUID() };
+  h.aster.unlist(LONG);
+  await assert.rejects(h.ex.setTransferEnabled(request, SESSION), code('sub_account_missing'));
+  assert.equal(pairOf(h).enabled, false);
+  h.aster.unlist(LONG, false);
+  assert.equal((await h.ex.setTransferEnabled(request, SESSION)).enabled, true);
+  assert.equal(h.aster.calls['sub-accounts'], 2);
+}));
+
 
 test('契约：aster 不是交易场所，交易意图与账户绑定都拒绝；配对与配置越界被拒绝', () => withHarness(async h => {
   bindAccounts(h.ex);

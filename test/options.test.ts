@@ -557,6 +557,41 @@ test('期权定时开仓：页面开关覆盖配置并在重启后保留；关�
   } finally { s.dispose(); }
 });
 
+test('期权定时开仓：准备计划或受理前关掉开关，迟到的读取不会占用本周名额', async () => {
+  for (const [path, reopen] of [['/v5/market/tickers', false], ['/v5/asset/portfolio-margin', true]] as const) {
+    const s = setup({ base: OPENING(1_000), autoOpen: AUTO(true) });
+    let release!: () => void, reading = false;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    try {
+      s.fake.marginMode = 'PORTFOLIO_MARGIN';
+      s.hooks.reply = (url, init) => {
+        if (url.pathname !== path) return;
+        reading = true;
+        return wait.then(() => s.fake.fetch(url.href, init));
+      };
+      const attempt = s.engine.autoOpenTick();
+      await until(() => reading);
+      s.engine.setAutoOpen(false);
+      if (reopen) s.engine.setAutoOpen(true);
+      release();
+      await attempt;
+      assert.deepEqual(Object.keys(s.engine.state().tasks), []);
+      assert.equal(s.engine.state().schedule.lastOpenWeek, null);
+      assert.equal(s.engine.state().schedule.attemptWeek, null);
+      assert.equal(s.engine.state().pmBaseline, null);
+      assert.equal(s.fake.creates, 0);
+      if (reopen) {
+        s.hooks.reply = undefined;
+        await s.engine.autoOpenTick();
+        const [task] = Object.values(s.engine.state().tasks);
+        await finished(s, task.id);
+        assert.equal(s.engine.state().schedule.lastOpenWeek, '2026-W46');
+        assert.equal(s.fake.creates, 4);
+      }
+    } finally { release(); await s.engine.close(); s.dispose(); }
+  }
+});
+
 test('期权定时开仓：被拒绝时窗口内重试、同一原因只记一次日志；窗口结束发一次飞书', async () => {
   const s = setup({ base: OPENING(100), autoOpen: AUTO(true, 1), maxRiskUsd: 1_000 });
   try {
@@ -1164,6 +1199,39 @@ async function activeRfq(s: Setup) {
   assert.equal(created.status, 'Active');
   return created.rfqId!;
 }
+
+test('询价：校时期间停服保留首次时间戳拒绝，继续运行则按同一报价重发一次', async () => {
+  for (const stop of [true, false]) {
+    const s = setup();
+    let release!: () => void, syncing = false, writes = 0;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const rfqId = await activeRfq(s), quoteId = s.fake.addQuote();
+      s.hooks.reply = (url, init) => {
+        if (url.pathname === '/v5/rfq/execute-quote' && ++writes === 1) return fail(10002);
+        if (url.pathname !== '/v5/market/time') return;
+        syncing = true;
+        return wait.then(() => s.fake.fetch(url.href, init));
+      };
+      const execution = s.engine.executeQuote({ rfqId, quoteId, confirmLive: true });
+      await until(() => syncing);
+      const closing = stop ? s.engine.close() : null;
+      release();
+      const result = await execution;
+      await closing;
+      assert.equal(writes, stop ? 1 : 2);
+      if (stop) {
+        const rfq = s.engine.state().rfq!;
+        assert.equal(result.status, 'Active');
+        assert.match(rfq.error ?? '', /时间戳被拒后未重发.*正在停止/);
+        assert.equal(rfq.selectedQuoteId, null);
+        assert.equal(s.fake.rfq!.status, 'Active');
+      } else {
+        assert.equal(s.fake.rfq!.status, 'Filled');
+      }
+    } finally { release(); await s.engine.close(); s.dispose(); }
+  }
+});
 
 test('询价：创建发给做市商、交易被锁定；执行报价成交后成为跟踪中的开仓任务，成交明细按订单号归到该任务', async () => {
   const s = setup();

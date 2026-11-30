@@ -1136,7 +1136,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       if (timer) { clearTimeout(timer); stopTimers.delete(key); }
       return true;
     }
-    // 连续时长还没满时到满时复判；已满但触线那条腿还没有新一档时等新推送，最迟到总时长上限复判。
+    // 连续时长还没满时到满时（不晚于总时长上限）复判；已满但触线那条腿还没有新一档时等下一次价变推送或定时采样，最迟到总时长上限复判。
+    // 同价确认只追加一档时刻、不触发判断，冷门市场上持续的止损常要到上限才平（docs/dexspread.md 31.3）。
     scheduleStopRecheck(key, time - pending.runAt < confirmMs ? Math.min(pending.runAt + confirmMs, capAt) : capAt, time);
     return false;
   }

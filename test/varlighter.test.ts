@@ -2479,13 +2479,13 @@ test('第 31 节 止损持续确认：单笔插针触线后恢复满时长不平
   } finally { h.cleanup(); }
 });
 
-test('第 31 节 止损持续确认：看不清的一笔不算恢复，触线那条腿没有新一档时到总时长上限才平，反复插针也在上限处平，超时照旧立即平', async () => {
-  // 交叉盘口（按量取价买价低于卖价）判断为等待：保留触线时刻，不计恢复；之后仍触线且已满时长立即平。
+test('第 31 节 止损持续确认：一档缺失不算恢复，触线那条腿没有新一档时到总时长上限才平，反复插针也在上限处平，超时照旧立即平', async () => {
+  // 交叉的一档（卖价不高于买价）在行情流里记为一档缺失，这一笔不判断：保留触线时刻，不计恢复；之后仍触线且已满时长立即平。
   const crossed = await stopConfirmRig(300);
   try {
     crossed.push('rh', T0 + 1_000, 101.2);
     crossed.push('rh', T0 + 1_100, 101.2, 'update', 101.6, 100.8);
-    assert.deepEqual([crossed.state(), crossed.confirm()], ['open', { pending: 1, confirmed: 0, recovered: 0 }], '等待不是恢复');
+    assert.deepEqual([crossed.state(), crossed.confirm()], ['open', { pending: 1, confirmed: 0, recovered: 0 }], '一档缺失不是恢复');
     crossed.push('rh', T0 + 1_350, 101.2);
     await crossed.engine.live()!.idle();
     assert.deepEqual([crossed.rig.placed, crossed.confirm()], [['rh buy 1 R', 'lighter sell 1 R'], { pending: 1, confirmed: 1, recovered: 0 }], '触线时刻从第一笔算起');
@@ -2495,7 +2495,7 @@ test('第 31 节 止损持续确认：看不清的一笔不算恢复，触线那
   const stale = await stopConfirmRig(300);
   try {
     stale.push('rh', T0 + 1_000, 101.2);
-    stale.push('lighter', T0 + 1_400, 100);
+    stale.push('lighter', T0 + 1_400, 100.02);
     assert.deepEqual([stale.state(), stale.rig.placed], ['open', []], '只有另一条腿的新一档不能证明触线还在');
     await stale.wait(T0 + 1_800, 350);
     assert.deepEqual([stale.state(), stale.rig.placed], ['open', []], '上限之前不平');

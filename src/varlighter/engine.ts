@@ -10,6 +10,8 @@ import { TOKEN_QUOTE_CONCURRENCY, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, 
 import { Worker } from 'node:worker_threads';
 import { backtestRequest } from './backtest.ts';
 import type { ReplayJob } from './replay-worker.ts';
+import { scalpRequest } from './scalp.ts';
+import type { ScalpJob } from './scalp-worker.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
 import { EntropyExecStream } from './entropy-exec.ts';
@@ -41,7 +43,7 @@ import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsErr
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, AutoView, BacktestView, CatalogEntry, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, AutoView, BacktestView, CatalogEntry, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -1959,25 +1961,45 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   }
 
   let replayWorker: Worker | null = null;
-  async function backtest(body: unknown): Promise<BacktestView> {
-    const request = backtestRequest(body, settings.symbols, settings.global);
-    const pair = pairOf(request.symbol) ?? reject('unknown_symbol', '不是当前采集中的配对');
-    const time = now(), from = time - request.hours * 3_600_000;
-    const fees = [legFeeBps(request.global, pair.a.venue, pair.a.market.takerFeeBps), legFeeBps(request.global, pair.b.venue, pair.b.market.takerFeeBps)];
+  /** 在工作线程里跑一次回测；同时只跑一个（配对回测与剥头皮回测共用），110 秒后终止。 */
+  async function runReplay<T>(file: URL, job: unknown): Promise<T> {
     if (replayWorker) return reject('backtest_busy', '已有回测进行中，请稍后重试', 429);
-    const job: ReplayJob = { file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, params: request.params, global: request.global,
-      fees: fees[0] === null || fees[1] === null ? null : { aFeeBps: fees[0], bFeeBps: fees[1] } };
-    const worker = new Worker(new URL('./replay-worker.ts', import.meta.url), { workerData: job, env: {}, execArgv: [] });
+    const worker = new Worker(file, { workerData: job, env: {}, execArgv: [] });
     replayWorker = worker;
     const timer = setTimeout(() => { void worker.terminate(); }, 110_000);
     try {
-      return await new Promise<BacktestView>((resolve, fail) => {
-        let view: BacktestView | undefined;
+      return await new Promise<T>((resolve, fail) => {
+        let view: T | undefined;
         worker.once('message', result => { view = result; });
         worker.once('error', fail);
         worker.once('exit', code => code === 0 && view ? resolve(view) : fail(new Error('回测未完成')));
       });
     } finally { clearTimeout(timer); replayWorker = null; }
+  }
+  /** Entropy 单边剥头皮回测（docs/dexspread.md 第 35 节）：读逐笔录制库，Entropy 腿交易、另一条腿领先。 */
+  async function scalpBacktest(body: unknown): Promise<ScalpView> {
+    const request = scalpRequest(body, key => {
+      const pair = pairOf(key), parsed = parsePairKey(key), leg = pair ? (pair.a.venue === 'entropy' ? pair.a : pair.b) : null;
+      return parsed ? legFeeBps(settings.global, 'entropy', leg?.venue === 'entropy' ? leg.market.takerFeeBps : null) : null;
+    });
+    const parsed = parsePairKey(request.symbol) ?? reject('invalid_symbol', KEY_HINT);
+    const entropy = parsed.a.venue === 'entropy' ? parsed.a : parsed.b.venue === 'entropy' ? parsed.b : null;
+    const lead = entropy === parsed.a ? parsed.b : parsed.a;
+    if (!entropy || lead.venue === 'entropy') return reject('invalid_symbol', '剥头皮回测要求配对正好一条腿是 Entropy');
+    if (!isLive(lead.venue)) return reject('invalid_symbol', '领先腿须是行情流场所（Var 腿没有逐笔录制）');
+    if (resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return reject('ticks_unavailable', '还没有逐笔录制库，没有可回测的数据', 404);
+    const time = now();
+    const job: ScalpJob = { file: resolvedTickFile, symbol: request.symbol, leadLeg: legKey(lead), entropyLeg: legKey(entropy), from: time - request.hours * 3_600_000, to: time, params: request.params };
+    return runReplay<ScalpView>(new URL('./scalp-worker.ts', import.meta.url), job);
+  }
+  async function backtest(body: unknown): Promise<BacktestView> {
+    const request = backtestRequest(body, settings.symbols, settings.global);
+    const pair = pairOf(request.symbol) ?? reject('unknown_symbol', '不是当前采集中的配对');
+    const time = now(), from = time - request.hours * 3_600_000;
+    const fees = [legFeeBps(request.global, pair.a.venue, pair.a.market.takerFeeBps), legFeeBps(request.global, pair.b.venue, pair.b.market.takerFeeBps)];
+    const job: ReplayJob = { file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, params: request.params, global: request.global,
+      fees: fees[0] === null || fees[1] === null ? null : { aFeeBps: fees[0], bFeeBps: fees[1] } };
+    return runReplay<BacktestView>(new URL('./replay-worker.ts', import.meta.url), job);
   }
 
   /**
@@ -2478,7 +2500,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     },
     /** 测试用：立即执行一次后台补核检查（定时器每 AGENT_TICK_MS 执行的同一函数）。 */
     entropyAgentTick: agentRefreshTick,
-    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, settings: updateSettings, readiness,
+    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),

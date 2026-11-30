@@ -375,10 +375,10 @@ test('live exec form round-trips with server readLiveExecSettings and formats tr
   assert.deepEqual(BRAKE_EXEC_KEYS, ['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps']);
   assert.deepEqual(liveExecFields(DEFAULT_LIVE_EXEC).filter(field => !BRAKE_EXEC_KEYS.includes(field.key)).map(field => field.key),
     ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'maxLeverage', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps', 'stopConfirmMs']);
-  // v0.131 有 v0.118 与 v0.119 的键、没有止损确认：页面不显示也不提交它。
-  const v131Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => key !== 'stopConfirmMs'));
-  assert.equal(liveExecFields(v131Exec).some(field => field.key === 'stopConfirmMs'), false);
-  assert.deepEqual(parseLiveExec(liveExecForm(v131Exec), liveExecFields(v131Exec)), { ok: true, value: v131Exec }, 'v0.131 字段集合原样提交，不夹带止损确认');
+  // v0.132 有 v0.118 与 v0.119 的键、没有止损确认：页面不显示也不提交它。
+  const v132Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => key !== 'stopConfirmMs'));
+  assert.equal(liveExecFields(v132Exec).some(field => field.key === 'stopConfirmMs'), false);
+  assert.deepEqual(parseLiveExec(liveExecForm(v132Exec), liveExecFields(v132Exec)), { ok: true, value: v132Exec }, 'v0.132 字段集合原样提交，不夹带止损确认');
   assert.deepEqual(parseLiveExec({ ...form, stopConfirmMs: '0' }), { ok: true, value: { ...DEFAULT_LIVE_EXEC, stopConfirmMs: 0 } });
   const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && key !== 'stopConfirmMs'));
   assert.deepEqual(parseLiveExec(liveExecForm(v118Exec), liveExecFields(v118Exec)), { ok: true, value: v118Exec }, 'v0.118 字段集合原样提交，不夹带新键');

@@ -25,7 +25,7 @@ export const LIVE_EXEC_KEY = 'liveExec', LIVE_SKIP_STATS_KEY = 'liveSkipStats';
 export const LIVE_EXEC_MORE_KEY = 'liveExecMore';
 /** v0.119.0 起新增的开仓刹车另存一个键，前两个键的字段集合保持不变。 */
 export const LIVE_EXEC_BRAKES_KEY = 'liveExecBrakes';
-/** v0.132.0 起的止损持续确认另存一个键，前三个键的字段集合保持不变（docs/dexspread.md 第 31 节）。 */
+/** v0.133.0 起的止损持续确认另存一个键，前三个键的字段集合保持不变（docs/dexspread.md 第 31 节）。 */
 export const LIVE_EXEC_STOP_KEY = 'liveExecStop';
 export interface LiveLimits { /** 单笔名义（美元）。 */ perTradeUsd: number; /** 同时持有的实盘笔数。 */ maxOpen: number; /** 当日已实现亏损到这个数就不再开仓。 */ dailyLossUsd: number; /** 开仓对冲腿与平仓的限价保护（基点）。 */ slippageBps: number }
 export interface LiveSettings { on: boolean; pairs: string[]; limits: LiveLimits }
@@ -83,13 +83,13 @@ export const LIVE_FIRST_LEGS = ['a', 'entropy'] as const;
 const LEGACY_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'autoSizeByBalance', 'maxLeverage'];
 const V0118_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps'];
 const INTEGER_EXEC_KEYS: readonly string[] = ['confirmMs', 'notFilledCooldownSec', 'hedgeRetryMs', 'hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'stopConfirmMs'];
-const V0132_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['stopConfirmMs'];
+const V0133_EXEC_KEYS: readonly (keyof LiveExecSettings)[] = ['stopConfirmMs'];
 /** 四个键各自保持对应版本的字段集合，单独回滚时旧服务仍能读懂自己的那几组。 */
 function execParts(exec: LiveExecSettings): { legacy: Partial<LiveExecSettings>; more: Partial<LiveExecSettings>; brakes: Partial<LiveExecSettings>; stop: Partial<LiveExecSettings> } {
   const legacy: Record<string, unknown> = {}, more: Record<string, unknown> = {}, brakes: Record<string, unknown> = {}, stop: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(exec)) {
     const name = key as keyof LiveExecSettings;
-    (LEGACY_EXEC_KEYS.includes(name) ? legacy : V0118_EXEC_KEYS.includes(name) ? more : V0132_EXEC_KEYS.includes(name) ? stop : brakes)[key] = value;
+    (LEGACY_EXEC_KEYS.includes(name) ? legacy : V0118_EXEC_KEYS.includes(name) ? more : V0133_EXEC_KEYS.includes(name) ? stop : brakes)[key] = value;
   }
   return { legacy, more, brakes, stop };
 }

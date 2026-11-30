@@ -1,6 +1,6 @@
 # DEX 价差止损持续确认审查
 
-2026-11-30，R3（改的是实盘止损信号到平仓下单的时机，并新增执行参数状态键 `liveExecStop`）。基线 `f3166fe`（v0.131.0），回滚版本 `v0.131.0`。范围：`845212f`、`b7a23b3`、`d9e5e00`、`c281117`、`8a964d6`，文件为 `src/varlighter/{engine,live,views}.ts`、`web/src/varlighter/varlighter-form.ts`，测试在 `test/{varlighter,dex-live}.test.ts`、`web/test/varlighter-form.test.mjs`，文档在 [dexspread.md](../dexspread.md) 第 31 节与 [live-results.md](../live-results.md)。没有 `varlighter.sqlite` 库表与下单路径本身的改动。
+2026-11-30，R3（改的是实盘止损信号到平仓下单的时机，并新增执行参数状态键 `liveExecStop`）。基线 `ea27c14`（v0.132.0；审查与分支 CI 时的基线是 `f3166fe` v0.131.0，之后变基到 v0.132.0 之上，期间主线只改了 ASTER 拆单，与本批文件无交集），回滚版本 `v0.132.0`。范围：`845212f`、`b7a23b3`、`d9e5e00`、`c281117`、`8a964d6`，文件为 `src/varlighter/{engine,live,views}.ts`、`web/src/varlighter/varlighter-form.ts`，测试在 `test/{varlighter,dex-live}.test.ts`、`web/test/varlighter-form.test.mjs`，文档在 [dexspread.md](../dexspread.md) 第 31 节与 [live-results.md](../live-results.md)。没有 `varlighter.sqlite` 库表与下单路径本身的改动。
 
 两轮独立只读审查（`r3-reviewer`，每轮新开，与作者上下文隔离，只给差异范围、code-review.md 与待核查重点）。第一轮看 `f3166fe..b7a23b3`：0 个 P0、0 个 P1、5 个 P2、2 个 P3。第二轮看增量 `b7a23b3..c281117`：0 个 P0、0 个 P1、2 个 P2、3 个 P3。第二轮的修复（`8a964d6`）只改用例、注释与文档，不再开第三轮。
 
@@ -25,7 +25,7 @@
 - 计时有界：定时器只排到 `runAt + stopConfirmMs`、总时长上限、`recoveredAt + stopConfirmMs` 三个固定时刻，每个配对最多一个，新的替换旧的；到点检查 `running`、中止信号与计时仍在；循环退出与 `close()` 经 `clearAllPendingSignals` 清掉。
 - 不重复平仓：交出平仓后持仓进入平仓中，下一次判断作废计时；平仓中不会回到持有中。确认后计时保留到持仓离开持有中，没交出的平仓下一次判断立即重试。
 - 回归、超时与手动平仓照旧立即执行；`stopConfirmMs = 0` 与旧行为一致；中途改参数按新值生效。
-- 状态键 `liveExecStop` 与另外三个执行参数键同一事务写入，逐键校验，一组损坏只这一组回默认；旧的三个键不含新字段，回滚到 v0.131.0 后旧服务读写设置不受影响。页面按服务端返回的字段显示，旧服务端不显示也不提交新字段。
+- 状态键 `liveExecStop` 与另外三个执行参数键同一事务写入，逐键校验，一组损坏只这一组回默认；旧的三个键不含新字段，回滚到 v0.132.0 后旧服务读写设置不受影响。页面按服务端返回的字段显示，旧服务端不显示也不提交新字段。
 - 回测与模拟盘不经过实盘确认，没有其他实盘止损入口。
 
 已运行：

@@ -2439,7 +2439,7 @@ test('第 31 节 止损持续确认：独立落在 liveExecStop，其余三个�
   }
   live.update({ exec: { stopConfirmMs: 0, hedgeQuietMs: 100 } }, () => true);
   assert.deepEqual(h.store.state(LIVE_EXEC_STOP_KEY), { stopConfirmMs: 0 });
-  assert.equal('stopConfirmMs' in (h.store.state<Record<string, unknown>>(LIVE_EXEC_BRAKES_KEY) ?? {}), false, '刹车键不夹带新字段，回滚到 v0.131 仍读得懂');
+  assert.equal('stopConfirmMs' in (h.store.state<Record<string, unknown>>(LIVE_EXEC_BRAKES_KEY) ?? {}), false, '刹车键不夹带新字段，回滚到 v0.132 仍读得懂');
   assert.deepEqual(h.store.state(LIVE_EXEC_BRAKES_KEY), { ...Object.fromEntries(['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps'].map(key => [key, DEFAULT_LIVE_EXEC[key as keyof typeof DEFAULT_LIVE_EXEC]])), hedgeQuietMs: 100 });
   assert.deepEqual(h.boot().exec(), { ...DEFAULT_LIVE_EXEC, stopConfirmMs: 0, hedgeQuietMs: 100 });
   h.store.setState(LIVE_EXEC_STOP_KEY, { stopConfirmMs: 99_999 }, h.s.clock);

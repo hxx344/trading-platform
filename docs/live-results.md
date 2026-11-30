@@ -233,7 +233,7 @@
 - `view=ticks` 读出的一档与同一时刻 `view=samples` 的 `aBid0`/`aAsk0`/`bBid0`/`bAsk0` 是否一致；`view=signals` 的条数与 `view=live` 跳过统计、`sources.push.recheck` 是否对得上。
 - 服务重启前后的缺口有多长（停止时最后不到一秒的行可能丢，重启后第一条由每秒核对补上）。
 
-## 待实测：DEX 价差止损持续确认（[dexspread.md](dexspread.md) 第 31 节，v0.132.0）
+## 待实测：DEX 价差止损持续确认（[dexspread.md](dexspread.md) 第 31 节，v0.133.0）
 
 只在单元测试、替身后端的本地预览与周末逐笔录制的离线核对上验证过。上线后经只读 MCP 的 `varlighter` 核对，结果回填本节与 [dexspread.md](dexspread.md) 第 31 节：
 

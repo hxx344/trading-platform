@@ -283,6 +283,81 @@ test('旧账本的孤块成交可在最终区块证明 nonce 未被使用后恢�
   assert.equal(s.store.settledSince(0).feeWei, 0n);
 });
 
+test('旧账本逐原哈希复核：nonce 已用时，规范链可能是本笔回滚或另一笔替换', async t => {
+  for (const replaced of [false, true]) {
+    const s = setup(t);
+    await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+    const tx = s.store.openTxs()[0]!;
+    const nextHash = '0x' + 'ab'.repeat(32);
+    if (replaced) {
+      s.store.recordTx({ ...tx, hash: nextHash });
+      s.store.settleTx(nextHash, 'replaced', tx.createdAt);
+    }
+    s.store.settleTx(tx.hash, 'success', tx.createdAt, { block: s.chain.state.block, profit: 73n, feeWei: 6n });
+    s.chain.mine(replaced ? nextHash : tx.hash, 'reverted');
+    s.closeFirst();
+    const again = s.open();
+    await s.step(again.engine);
+    assert.equal(again.store.recentTxs(10).find(row => row.hash === tx.hash)?.status, replaced ? 'replaced' : 'reverted');
+    assert.equal(again.store.settledSince(0).success, 0);
+    assert.equal(again.store.settledSince(0).reverted, 1);
+    assert.equal(again.engine.views.state().consecutiveReverts, 1);
+    assert.equal(again.store.hasLegacyReceipts(), false);
+  }
+});
+
+test('回执乱序时按规范 nonce 计算连续回滚，迟到的旧成功不能重置新计数', async t => {
+  const s = setup(t);
+  await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, maxConsecutiveReverts: 2 } });
+  await s.goLive(); await s.step();
+  const first = s.store.openTxs()[0]!;
+  s.chain.state.finalized = s.chain.state.block - 1; s.chain.state.finalizedNonce = 0;
+  s.chain.mine(first.hash, 'success');
+  await s.step();
+  const second = s.store.openTxs().find(tx => tx.nonce === 1)!;
+  s.chain.mine(second.hash, 'reverted');
+  const missing = s.chain.state.receipts.get(first.hash)!;
+  s.chain.state.receipts.delete(first.hash);
+  s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
+  await s.step();
+  assert.equal(s.store.settledSince(0).reverted, 0);
+  s.chain.state.receipts.set(first.hash, missing);
+  await s.step();
+  assert.equal(s.engine.views.state().consecutiveReverts, 1);
+  const third = s.store.openTxs().find(tx => tx.nonce === 2)!;
+  s.chain.mine(third.hash, 'reverted');
+  await s.step();
+  assert.equal(s.engine.isLive(), false);
+  assert.equal(sends(s.chain), 3);
+  s.closeFirst();
+  assert.equal(s.open().engine.views.state().consecutiveReverts, 2);
+});
+
+test('UTC 午夜之后补全的回执会更新原交易日汇总，重启后不丢失或重复投递', async t => {
+  const s = setup(t);
+  s.advanceClock(12 * 3_600_000 - 20_000);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  const first = s.store.openTxs()[0]!;
+  s.chain.mine(first.hash, 'success');
+  await s.step();
+  const second = s.store.openTxs()[0]!;
+  s.chain.mine(second.hash, 'reverted', { l1Fee: null });
+  s.engine.views.stop();
+  await s.step(s.engine, 7);
+  const reports = () => s.notices.filter(text => text.includes('日汇总'));
+  assert.match(reports()[0]!, /2026-11-25.*成功 1、回滚 0/);
+  s.closeFirst();
+  s.chain.state.receipts.get(second.hash)!.l1Fee = 9n;
+  const again = s.open();
+  await s.step(again.engine);
+  await s.step(again.engine);
+  assert.equal(reports().length, 2);
+  assert.match(reports()[1]!, /汇总更新.*2026-11-25.*成功 1、回滚 1/);
+  assert.equal(again.engine.views.state().today.reverted, 0);
+});
+
 test('替换费用按 nonce 取最大值；另一个 nonce 单独预留，实际余额不够时仍拦截', async t => {
   for (const [nonce, walletShort] of [[0, false], [1, false], [0, true]] as const) {
     const s = setup(t);

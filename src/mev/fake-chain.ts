@@ -157,7 +157,7 @@ export function createFakeChain(options: FakeChainOptions) {
     const entry = state.receipts.get(hash);
     if (!entry) return null;
     return {
-      transactionHash: hash, status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), blockHash: entry.blockHash, gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
+      transactionHash: hash, from: operator, to: executor, status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), blockHash: entry.blockHash, gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
       ...(entry.l1Fee === undefined ? {} : { l1Fee: entry.l1Fee === null ? null : toQuantity(entry.l1Fee) }),
       logs: entry.status === 'success' ? [{ address: executor, topics: [EXECUTED_TOPIC, word(0n)], data: abiEncode(['uint', 'uint'], [0n, entry.profit]) }] : [],
     };

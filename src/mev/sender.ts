@@ -3,9 +3,10 @@
 // - 结论只来自同一批读取里的三样：回执、热钱包的已上链交易数（nonce）、节点的最新区块号。
 //   没有回执不等于没上链：nonce 没被占用且节点区块已越过 deadlineBlock 加宽限，才记为 expired
 //   （此后上链只会因过期回滚）；nonce 已被占用却连续多次查不到本模块任何一笔的回执，才记为 lost 并报故障。
-import { AbiReader, lower, quantity, toQuantity } from './codec.ts';
+import { AbiReader, isAddress, lower, quantity, toQuantity } from './codec.ts';
 import { RpcError, unwrap, type RpcClient } from './rpc.ts';
 import { EXECUTED_TOPIC } from './simulate.ts';
+import { utcDayStart } from './risk.ts';
 import type { MevStore, ReceiptStatus, StoredTx, TxStatus } from './store.ts';
 
 /** 过了 deadlineBlock 之后再等多少个区块才认定过期（Base 约 2 秒一块）。 */
@@ -19,7 +20,7 @@ const WAITING_FINALITY = '已收到规范链回执，等待区块最终确认';
 
 export interface ChainAccount { head: number; nonce: number; balance: bigint }
 export interface Settled { tx: StoredTx; status: TxStatus }
-export interface SettleResult { account: ChainAccount; settled: Settled[]; fault: string | null }
+export interface SettleResult { account: ChainAccount; settled: Settled[]; fault: string | null; checkedLegacy: boolean }
 
 interface Receipt { status: ReceiptStatus; block: number; blockHash: string; feeWei: bigint | null; profit: bigint | null }
 
@@ -33,11 +34,13 @@ function blockOf(raw: unknown) {
   return { height: Number(quantity(row.number)), hash: blockHash(row.hash), at: Number(quantity(row.timestamp)) * 1000 };
 }
 
-function parseReceipt(raw: unknown, hash: string, executor: string): Receipt | null {
+function parseReceipt(raw: unknown, hash: string, operator: string): Receipt | null {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object') throw new TypeError('回执格式无效');
   const receipt = raw as Record<string, unknown>;
   if (typeof receipt.transactionHash !== 'string' || lower(receipt.transactionHash) !== hash) throw new TypeError('回执的交易哈希对不上');
+  if (!isAddress(receipt.from) || lower(receipt.from) !== operator || !isAddress(receipt.to)) throw new TypeError('回执的发送账户或执行合约无效');
+  const executor = lower(receipt.to);
   if (receipt.status !== '0x1' && receipt.status !== '0x0') throw new TypeError('回执没有状态');
   const executionFee = quantity(receipt.gasUsed) * quantity(receipt.effectiveGasPrice);
   const feeWei = receipt.l1Fee == null ? null : executionFee + quantity(receipt.l1Fee);
@@ -50,8 +53,10 @@ function parseReceipt(raw: unknown, hash: string, executor: string): Receipt | n
 }
 
 /** 读一次账户与全部未结清交易的回执，并把能下结论的结清。传输失败或应答无效时抛出，库不变。 */
-export async function settleOpen(rpc: RpcClient, store: MevStore, operator: string, executor: string, now: number, timeoutMs?: number): Promise<SettleResult> {
-  const open = store.openTxs();
+export async function settleOpen(rpc: RpcClient, store: MevStore, operator: string, now: number, timeoutMs?: number): Promise<SettleResult> {
+  const pending = store.openTxs();
+  const legacy = pending.length < 16 ? store.legacyGroups() : [];
+  const open = [...pending, ...legacy];
   const outcomes = await rpc.batch([
     { method: 'eth_blockNumber', params: [] },
     { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
@@ -62,11 +67,10 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   const results = unwrap(outcomes);
   const account: ChainAccount = { head: Number(quantity(results[0])), nonce: Number(quantity(results[1])), balance: quantity(results[2]) };
   // 先把全部回执解析完再动库：任何一份无效都整轮不结清。
-  const receipts = open.map((tx, index) => parseReceipt(results[3 + index], tx.hash, executor));
+  const receipts = open.map((tx, index) => parseReceipt(results[3 + index], tx.hash, operator));
   const settled: Settled[] = [];
   let fault: string | null = null;
-  const ownMined = store.maxMinedNonce() ?? -1;
-  if (!open.length && account.nonce > ownMined) return { account, settled, fault };
+  if (!open.length) return { account, settled, fault, checkedLegacy: false };
   const heights = new Set<number>();
   open.forEach((tx, index) => {
     if (tx.block !== null) heights.add(tx.block);
@@ -74,7 +78,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     if (receipt) heights.add(receipt.block);
   });
   const blockHeights = [...heights];
-  const final = blockOf(open.length ? results.at(-1) : await rpc.request('eth_getBlockByNumber', ['finalized', false], timeoutMs));
+  const final = blockOf(results.at(-1));
   const [finalCount, ...blocks] = unwrap(await rpc.batch([
     { method: 'eth_getTransactionCount', params: [operator, toQuantity(final.height)] },
     ...blockHeights.map(height => ({ method: 'eth_getBlockByNumber', params: [toQuantity(height), false] })),
@@ -87,12 +91,32 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     if (block.height !== height || (height === final.height && block.hash !== final.hash)) throw new TypeError('节点返回的规范区块不一致');
     canonical.set(height, block);
   });
+  const verifiedNonces = new Set<number>();
+  const unchangedLegacy = new Map<number, { hash: string; blockHash: string; at: number }>();
+  open.forEach((tx, i) => {
+    const r = receipts[i], block = r ? canonical.get(r.block) : undefined;
+    if (!r || !block || block.hash !== r.blockHash || r.feeWei === null || r.block > final.height || tx.nonce >= finalNonce) return;
+    if (verifiedNonces.has(tx.nonce)) throw new TypeError('同一 nonce 的规范回执互相冲突');
+    verifiedNonces.add(tx.nonce);
+    if (tx.blockHash === null && tx.status === r.status && tx.feeWei === r.feeWei && tx.profit === r.profit &&
+        tx.block === r.block && tx.settledAt !== null && utcDayStart(tx.settledAt) === utcDayStart(block.at)) {
+      unchangedLegacy.set(tx.nonce, { hash: tx.hash, blockHash: r.blockHash, at: block.at });
+    }
+  });
   store.transaction(() => {
-    if (account.nonce <= ownMined) store.reopenLegacyReceipts(finalNonce, final.height);
     const minedNonces = new Set<number>();
     const waitingNonces = new Set<number>();
     const visible = new Set<string>();
+    for (const tx of legacy) {
+      const confirmed = unchangedLegacy.get(tx.nonce);
+      if (!confirmed) { store.reopenLegacy(tx); continue; }
+      if (confirmed.hash === tx.hash) store.identifyLegacy(tx.hash, confirmed.blockHash, confirmed.at);
+      visible.add(tx.hash); minedNonces.add(tx.nonce);
+    }
+    let firstUnresolved = Infinity;
+    for (const { nonce } of open) if (!verifiedNonces.has(nonce) && !store.hasMinedNonce(nonce)) firstUnresolved = Math.min(firstUnresolved, nonce);
     open.forEach((tx, index) => {
+      if (visible.has(tx.hash)) return;
       const receipt = receipts[index];
       const block = receipt ? canonical.get(receipt.block) : undefined;
       if (!receipt || !block || block.hash !== receipt.blockHash) {
@@ -104,7 +128,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
       }
       if (waitingNonces.has(tx.nonce) || minedNonces.has(tx.nonce)) throw new TypeError('同一 nonce 的规范回执互相冲突');
       visible.add(tx.hash);
-      if (receipt.feeWei === null || receipt.block > final.height || finalNonce <= tx.nonce) {
+      if (receipt.feeWei === null || receipt.block > final.height || finalNonce <= tx.nonce || tx.nonce > firstUnresolved) {
         store.observeReceipt(tx.hash, receipt.block, receipt.blockHash, receipt.status, receipt.feeWei, receipt.feeWei === null ? MISSING_FEE : WAITING_FINALITY);
         waitingNonces.add(tx.nonce);
         return;
@@ -130,7 +154,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
       if (tx.status !== 'expired' && account.head > tx.deadlineBlock + EXPIRE_GRACE_BLOCKS) { store.setTxStatus(tx.hash, 'expired', tx.error); settled.push({ tx, status: 'expired' }); }
     });
   });
-  return { account, settled, fault };
+  return { account, settled, fault, checkedLegacy: legacy.length > 0 };
 }
 
 /** 发出一笔已入库的交易。返回节点是否接受；不接受或结果不明时状态记为 unknown，由 settleOpen 给结论。 */

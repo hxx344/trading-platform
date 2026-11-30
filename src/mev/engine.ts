@@ -89,7 +89,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   const executor = lower(executorAddress), owner = lower(ownerAddress), operator = addressOf(privateKey);
 
   let settings: Settings = storedSettings(store.readState('settings'));
-  let consecutiveReverts = store.readState<number>('consecutiveReverts') ?? 0;
+  let consecutiveReverts = store.consecutiveReverts();
   let fault = store.readState<string | null>('fault') ?? null;
   let verification: { ok: boolean; reason: string | null; checkedAt: number } = { ok: false, reason: '尚未核对合约', checkedAt: 0 };
   let live = false, liveSince: number | null = null, haltReason: string | null = null, sendRejects = 0;
@@ -129,6 +129,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       consecutiveReverts = 0; fault = null;
       store.writeState('consecutiveReverts', 0, now()); store.writeState('fault', null, now());
       store.writeState('identityAt', now(), now());
+      store.writeState('revertResetNonce', -1, now());
       log(`mev: 热钱包已更换，结清旧钱包留下的 ${stale.length} 笔未结清交易`);
     }
     if (bound !== operator) store.writeState('identity', operator, now());
@@ -280,13 +281,9 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     + `（${cycle.hops.map(hop => factoryLabel(hop.pool.factory)).join('、')}）`;
 
   async function settle(at: number): Promise<void> {
-    const result = await settleOpen(rpc, store, operator, executor, at);
+    const result = await settleOpen(rpc, store, operator, at);
     account = result.account;
-    for (const { status } of result.settled) {
-      if (status === 'success') consecutiveReverts = 0;
-      else if (status === 'reverted') consecutiveReverts++;
-    }
-    if (result.settled.some(entry => entry.status === 'success' || entry.status === 'reverted')) persist('consecutiveReverts', consecutiveReverts);
+    if (result.checkedLegacy || result.settled.length) consecutiveReverts = store.consecutiveReverts();
     if (result.fault) { fault = result.fault; persist('fault', fault); halt(result.fault); }
     if (consecutiveReverts >= settings.maxConsecutiveReverts) halt(`连续 ${consecutiveReverts} 笔上链回滚`);
     if (weiToEth(account.balance) < settings.minWalletEth) halt(`热钱包余额 ${weiToEth(account.balance).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`);
@@ -366,16 +363,21 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   }
 
   function dailySummary(at: number): void {
-    const today = utcDayStart(at), last = store.readState<number>('summaryDay');
-    if (last === today) return;
-    persist('summaryDay', today);
-    if (last === null) return;
-    const all = store.settledSince(today - 86_400_000), todayPart = store.settledSince(today);
-    const success = all.success - todayPart.success, reverted = all.reverted - todayPart.reverted, feeWei = all.feeWei - todayPart.feeWei;
-    if (!success && !reverted) return;
+    const due = store.dueReports(utcDayStart(at));
+    if (!due.length) return;
     const tokens = tokenMap();
-    const profits = [...all.profits].map(([address, amount]) => { const token = tokens.get(address), net = amount - (todayPart.profits.get(address) ?? 0n); return token && net > 0n ? `${formatUnits(net, token.decimals)} ${token.symbol}` : null; }).filter(Boolean);
-    say(`mev:daily:${today}`, `【MEV 套利日汇总】昨日（UTC）上链 ${success + reverted} 笔：成功 ${success}、回滚 ${reverted}；gas 支出 ${weiToEth(feeWei).toFixed(6)} ETH；利润 ${profits.join('、') || '无'}`);
+    for (const { day, revision, reported } of due) {
+      const { success, reverted, feeWei, profits } = store.settledSince(day, day + 86_400_000);
+      const amounts = [...profits].flatMap(([address, amount]) => {
+        const token = tokens.get(address);
+        return token && amount > 0n ? [`${formatUnits(amount, token.decimals)} ${token.symbol}`] : [];
+      });
+      const date = new Date(day).toISOString().slice(0, 10);
+      try {
+        notify(`mev:daily:${day}:${revision}`, `【MEV 套利日汇总${reported ? '更新' : ''}】${date}（UTC）上链 ${success + reverted} 笔，成功 ${success}、回滚 ${reverted}。gas 支出 ${weiToEth(feeWei).toFixed(6)} ETH，利润 ${amounts.join('、') || '无'}`);
+      } catch { return; }
+      store.reportSent(day, revision);
+    }
   }
 
   function updatePoolStates(snapshot: Map<string, PoolState>): void {
@@ -406,9 +408,9 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     states.clear(); prices.clear(); usable.clear();
     counters.blocks++;
     lagging = at / 1000 - block.timestamp > MAX_HEAD_LAG_SEC;
-    dailySummary(at);
     // 未结清的交易不论合约核对是否通过都继续核对：预留的费用不会一直占着。
     await settle(at);
+    dailySummary(at);
     if (live && at - verification.checkedAt >= REVERIFY_MS) await verify(true);
     if (!verification.ok) return true;
     const directoryInterval = directoryError === null ? DIRECTORY_REFRESH_MS : DIRECTORY_RETRY_MS;
@@ -484,13 +486,14 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       if (command !== liveCommand) throw new MevError(409, 'stale', '核对期间已有新的启停操作，请刷新后重新确认');
       if (!verified || !verification.ok) throw new MevError(409, 'not_verified', verification.reason ?? '合约核对未通过');
       if (!account || !head) throw new MevError(409, 'not_ready', '还没有读到链上状态，稍后再试');
+      if (store.hasLegacyReceipts()) throw new MevError(409, 'not_ready', '正在逐批核对旧交易的规范链回执，完成后再启动实盘');
       if (lagging) throw new MevError(409, 'lagging', '节点的最新区块落后，暂不能开始');
       if (weiToEth(account.balance) < settings.minWalletEth) throw new MevError(409, 'low_balance', `热钱包余额低于下限 ${settings.minWalletEth} ETH`);
       // 确认要绑定操作者看到的状态：页面数据可能是几秒前的，另一个标签页可能停在故障发生之前。
       // 请求带上页面所见的故障记录与停止原因，和现在的不一样就不清除、不开始，让页面刷新后重新确认。
       if ((seen.fault ?? null) !== fault || (seen.haltReason ?? null) !== haltReason) throw new MevError(409, 'stale', '页面上的故障记录或停止原因已不是最新的，请刷新后重新确认');
       consecutiveReverts = 0; sendRejects = 0; fault = null; haltReason = null;
-      persist('consecutiveReverts', 0); persist('fault', null);
+      persist('revertResetNonce', store.maxMinedNonce() ?? -1); persist('consecutiveReverts', 0); persist('fault', null);
       live = true; liveSince = now();
       log('mev: 实盘开始');
       say(`mev:start:${liveSince}`, `【MEV 套利开始实盘】热钱包 ${operator}，余额 ${weiToEth(account.balance).toFixed(6)} ETH，每日 gas 预算 ${settings.dailyGasBudgetEth} ETH`);

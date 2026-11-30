@@ -1,10 +1,10 @@
 // 交易的发送与结清（docs/mev.md 第 1.4 节）。规则：
 // - 交易先入库再发送；发送结果不明或被节点拒绝都记为 unknown，不换 nonce 重发，等链上给结论。
-// - 结论只来自同一批读取里的三样：回执、热钱包的已上链交易数（nonce）、节点的最新区块号。
+// - 每轮先读完整的回执、热钱包 nonce 和规范区块，再一次性落账。
 //   没有回执不等于没上链：nonce 没被占用且节点区块已越过 deadlineBlock 加宽限，才记为 expired
 //   （此后上链只会因过期回滚）；nonce 已被占用却连续多次查不到本模块任何一笔的回执，才记为 lost 并报故障。
 import { AbiReader, isAddress, lower, quantity, toQuantity } from './codec.ts';
-import { RpcError, unwrap, type RpcClient } from './rpc.ts';
+import { RpcError, unwrap, type RpcCall, type RpcClient } from './rpc.ts';
 import { EXECUTED_TOPIC } from './simulate.ts';
 import { utcDayStart } from './risk.ts';
 import type { MevStore, ReceiptStatus, StoredTx, TxStatus } from './store.ts';
@@ -17,6 +17,15 @@ export const MISSING_LIMIT = 5;
 export const MAX_OPEN_PER_NONCE = 3;
 const MISSING_FEE = '回执缺少 L1 数据费，保留费用预留并继续核对';
 const WAITING_FINALITY = '已收到规范链回执，等待区块最终确认';
+const RECEIPT_BATCH_SIZE = 20;
+
+async function readBatches(rpc: RpcClient, calls: RpcCall[], timeoutMs?: number): Promise<unknown[]> {
+  const results: unknown[] = [];
+  for (let start = 0; start < calls.length; start += RECEIPT_BATCH_SIZE) {
+    results.push(...unwrap(await rpc.batch(calls.slice(start, start + RECEIPT_BATCH_SIZE), timeoutMs)));
+  }
+  return results;
+}
 
 export interface ChainAccount { head: number; nonce: number; balance: bigint }
 export interface Settled { tx: StoredTx; status: TxStatus }
@@ -57,17 +66,16 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   const pending = store.openTxs();
   const legacy = store.legacyGroups();
   const open = [...pending, ...legacy];
-  const outcomes = await rpc.batch([
+  const results = await readBatches(rpc, [
     { method: 'eth_blockNumber', params: [] },
     { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
     { method: 'eth_getBalance', params: [operator, 'latest'] },
-    ...open.map(tx => ({ method: 'eth_getTransactionReceipt', params: [tx.hash] })),
     ...(open.length ? [{ method: 'eth_getBlockByNumber', params: ['finalized', false] }] : []),
+    ...open.map(tx => ({ method: 'eth_getTransactionReceipt', params: [tx.hash] })),
   ], timeoutMs);
-  const results = unwrap(outcomes);
   const account: ChainAccount = { head: Number(quantity(results[0])), nonce: Number(quantity(results[1])), balance: quantity(results[2]) };
   // 先把全部回执解析完再动库：任何一份无效都整轮不结清。
-  const receipts = open.map((tx, index) => parseReceipt(results[3 + index], tx.hash, operator));
+  const receipts = open.map((tx, index) => parseReceipt(results[4 + index], tx.hash, operator));
   const settled: Settled[] = [];
   let fault: string | null = null;
   if (!open.length) return { account, settled, fault, checkedLegacy: false };
@@ -78,11 +86,12 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     if (receipt) heights.add(receipt.block);
   });
   const blockHeights = [...heights];
-  const final = blockOf(results.at(-1));
-  const [finalCount, ...blocks] = unwrap(await rpc.batch([
+  const final = blockOf(results[3]);
+  if (final.height > account.head) throw new TypeError('节点的最终区块高于最新区块');
+  const [finalCount, ...blocks] = await readBatches(rpc, [
     { method: 'eth_getTransactionCount', params: [operator, toQuantity(final.height)] },
     ...blockHeights.map(height => ({ method: 'eth_getBlockByNumber', params: [toQuantity(height), false] })),
-  ], timeoutMs));
+  ], timeoutMs);
   const finalNonce = Number(quantity(finalCount));
   const canonical = new Map<number, ReturnType<typeof blockOf>>();
   blockHeights.forEach((height, i) => {

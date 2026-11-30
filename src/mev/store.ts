@@ -107,14 +107,20 @@ export function openMevStore(file: string) {
     }
     db.exec(`CREATE INDEX IF NOT EXISTS transactions_nonce ON transactions(nonce,created_at);
       CREATE INDEX IF NOT EXISTS transactions_legacy ON transactions(nonce,created_at) WHERE block_hash IS NULL AND status IN ('success','reverted');`);
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'daily_reports'").get()) {
+    db.exec(`CREATE TABLE IF NOT EXISTS daily_reports (day INTEGER PRIMARY KEY, revision INTEGER NOT NULL, reported INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS daily_reports_due ON daily_reports(day) WHERE reported < revision;
+      CREATE TABLE IF NOT EXISTS legacy_report_entries (hash TEXT PRIMARY KEY);`);
+    // 回退到旧程序时，它只更新 transactions 和 summaryDay。按原哈希登记一次，避免重启重复追加同一天的修订。
+    const untracked = `FROM transactions AS tx WHERE tx.block_hash IS NULL AND tx.status IN ('success','reverted')
+      AND tx.settled_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM legacy_report_entries WHERE hash=tx.hash)`;
+    if (db.prepare(`SELECT 1 ${untracked} LIMIT 1`).get()) {
       db.exec(`BEGIN IMMEDIATE;
-        CREATE TABLE daily_reports (day INTEGER PRIMARY KEY, revision INTEGER NOT NULL, reported INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX daily_reports_due ON daily_reports(day) WHERE reported < revision;
-        INSERT INTO daily_reports(day,revision)
-          SELECT (settled_at / 86400000) * 86400000, COUNT(*) FROM transactions
-          WHERE status IN ('success','reverted') AND settled_at >= (SELECT CAST(json AS INTEGER) FROM state WHERE key='summaryDay')
-          GROUP BY 1;
+        INSERT INTO daily_reports(day,revision,reported)
+          SELECT (settled_at / 86400000) * 86400000, 1,
+            CASE WHEN (settled_at / 86400000) * 86400000 < (SELECT CAST(json AS INTEGER) FROM state WHERE key='summaryDay') THEN 1 ELSE 0 END
+          ${untracked} GROUP BY 1
+          ON CONFLICT(day) DO UPDATE SET revision=daily_reports.revision+1;
+        INSERT INTO legacy_report_entries(hash) SELECT tx.hash ${untracked};
         COMMIT;`);
     }
     // 旧版本可能在用户移出代币后把在途目录写回，启动时清掉其中失效的池子。
@@ -123,7 +129,7 @@ export function openMevStore(file: string) {
 
   const transaction = <T>(work: () => T): T => {
     db.exec('BEGIN IMMEDIATE');
-    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); reverts = null; throw error; }
   };
   const placeholders = OPEN_STATUSES.map(() => '?').join(', ');
   const upsertToken = db.prepare('INSERT INTO tokens(address, symbol, decimals, added_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET symbol = excluded.symbol, decimals = excluded.decimals');
@@ -145,12 +151,14 @@ export function openMevStore(file: string) {
   const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, fee_wei = ?, error = ?, missing_checks = 0 WHERE hash = ?");
   const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, receipt_status = NULL, fee_wei = NULL, profit = NULL, missing_checks = 0, error = '回执已脱离规范链，按原交易重新核对'";
   const forgetReceipt = db.prepare(`UPDATE transactions SET ${resetFields} WHERE hash = ?`);
-  const legacyNonces = "SELECT DISTINCT nonce FROM transactions WHERE block_hash IS NULL AND status IN ('success','reverted') AND created_at >= $since ORDER BY nonce DESC LIMIT 8";
-  const legacyGroups = db.prepare(`SELECT * FROM transactions WHERE created_at >= $since AND nonce IN (${legacyNonces}) AND status IN ('success','reverted','replaced') ORDER BY nonce,created_at`);
+  const walletScope = 'created_at >= $since AND rowid > $walletRow';
+  const legacyNonces = `SELECT DISTINCT nonce FROM transactions WHERE block_hash IS NULL AND status IN ('success','reverted') AND ${walletScope} ORDER BY nonce DESC LIMIT 8`;
+  const legacyGroups = db.prepare(`SELECT * FROM transactions WHERE ${walletScope} AND nonce IN (${legacyNonces}) AND status IN ('success','reverted','replaced') ORDER BY nonce,created_at`);
   const hasLegacy = db.prepare(`SELECT 1 FROM (${legacyNonces}) LIMIT 1`);
   const identifyLegacy = db.prepare('UPDATE transactions SET block_hash=?, receipt_status=status, settled_at=? WHERE hash=?');
-  const orderedOutcomes = db.prepare("SELECT status FROM transactions WHERE status IN ('success','reverted') AND block_hash IS NOT NULL AND nonce > ? AND created_at >= ? ORDER BY nonce DESC");
-  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, receipt_status = ?, fee_wei = ?, profit = ?, error = ? WHERE hash = ?');
+  const forgetLegacyReport = db.prepare('DELETE FROM legacy_report_entries WHERE hash=?');
+  const orderedOutcomes = db.prepare("SELECT nonce,status FROM transactions WHERE status IN ('success','reverted') AND block_hash IS NOT NULL AND nonce > ? AND created_at >= ? AND rowid > ? ORDER BY nonce");
+  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, receipt_status = ?, fee_wei = ?, profit = ?, error = ? WHERE hash = ? RETURNING nonce');
   const setMissing = db.prepare('UPDATE transactions SET missing_checks = ? WHERE hash = ?');
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
   const recentTxs = db.prepare('SELECT * FROM transactions ORDER BY created_at DESC LIMIT ?');
@@ -158,8 +166,8 @@ export function openMevStore(file: string) {
   const changedDay = db.prepare('INSERT INTO daily_reports(day,revision) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET revision=revision+1');
   const unreported = db.prepare('SELECT day,revision,reported FROM daily_reports WHERE day < ? AND reported < revision ORDER BY day LIMIT 8');
   const markReported = db.prepare('UPDATE daily_reports SET reported=? WHERE day=? AND revision=?');
-  const maxMined = db.prepare("SELECT MAX(nonce) AS n FROM transactions WHERE status IN ('success', 'reverted') AND created_at >= ?");
-  const minedNonce = db.prepare("SELECT 1 FROM transactions WHERE nonce = ? AND status IN ('success', 'reverted') AND block_hash IS NOT NULL AND created_at >= ? LIMIT 1");
+  const maxMined = db.prepare(`SELECT MAX(nonce) AS n FROM transactions WHERE status IN ('success', 'reverted') AND ${walletScope}`);
+  const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND block_hash IS NOT NULL AND ${walletScope} LIMIT 1`);
   const totals = db.prepare("SELECT status, COUNT(*) AS n FROM transactions GROUP BY status");
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
@@ -167,6 +175,25 @@ export function openMevStore(file: string) {
     const row = readState.get(key) as { json: string } | undefined;
     return row ? Number(JSON.parse(row.json)) : fallback;
   };
+  const wallet = () => {
+    const walletRow = stateNumber('identityTxRow', -1);
+    return { walletRow, since: walletRow < 0 ? stateNumber('identityAt', 0) : 0 };
+  };
+  let reverts: { reset: number; walletAt: number; walletRow: number; nonce: number; tail: number; peak: number } | null = null;
+  function revertRuns() {
+    const reset = stateNumber('revertResetNonce', -1), { since: walletAt, walletRow } = wallet();
+    if (!reverts || reverts.reset !== reset || reverts.walletAt !== walletAt || reverts.walletRow !== walletRow) {
+      reverts = { reset, walletAt, walletRow, nonce: reset, tail: 0, peak: 0 };
+    }
+    // 正常只读新结清的 nonce。旧账迟到或重定规范结果后才从会话起点重算，不能越过还不清楚的 nonce 拼接连续段。
+    for (const row of orderedOutcomes.iterate(reverts.nonce, walletAt, walletRow)) {
+      const nonce = Number(row.nonce);
+      reverts.tail = row.status === 'reverted' ? (nonce === reverts.nonce + 1 ? reverts.tail + 1 : 1) : 0;
+      reverts.peak = Math.max(reverts.peak, reverts.tail);
+      reverts.nonce = nonce;
+    }
+    return { tail: reverts.tail, peak: reverts.peak };
+  }
 
   return {
     tokens: (): TokenInfo[] => (allTokens.all() as unknown as TokenInfo[]).map(row => ({ address: row.address, symbol: row.symbol, decimals: row.decimals })),
@@ -208,23 +235,22 @@ export function openMevStore(file: string) {
       observeReceipt.run(block, blockHash, status, feeWei?.toString() ?? null, reason, hash);
     },
     forgetReceipt(hash: string): void { forgetReceipt.run(hash); },
-    legacyGroups(): StoredTx[] { return (legacyGroups.all({ since: stateNumber('identityAt', 0) }) as TxRow[]).map(txOf); },
-    hasLegacyReceipts(): boolean { return Boolean(hasLegacy.get({ since: stateNumber('identityAt', 0) })); },
-    identifyLegacy(hash: string, canonicalHash: string, at: number): void { identifyLegacy.run(canonicalHash, at, hash); },
+    legacyGroups(): StoredTx[] { return (legacyGroups.all(wallet()) as TxRow[]).map(txOf); },
+    hasLegacyReceipts(): boolean { return Boolean(hasLegacy.get(wallet())); },
+    identifyLegacy(hash: string, canonicalHash: string, at: number): void {
+      identifyLegacy.run(canonicalHash, at, hash); forgetLegacyReport.run(hash); reverts = null;
+    },
     reopenLegacy(tx: StoredTx): void {
       if ((tx.status === 'success' || tx.status === 'reverted') && tx.settledAt !== null) changedDay.run(utcDayStart(tx.settledAt));
       forgetReceipt.run(tx.hash);
+      forgetLegacyReport.run(tx.hash);
+      reverts = null;
     },
-    consecutiveReverts(): number {
-      let count = 0;
-      for (const row of orderedOutcomes.iterate(stateNumber('revertResetNonce', -1), stateNumber('identityAt', 0))) {
-        if (row.status === 'success') break;
-        count++;
-      }
-      return count;
-    },
+    revertRuns,
+    lastTxRow: (): number => Number(db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions').get()!.id),
     settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; blockHash?: string; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
-      settleTx.run(status, at, detail.block ?? null, detail.blockHash ?? null, status === 'success' || status === 'reverted' ? status : null, detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
+      const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, status === 'success' || status === 'reverted' ? status : null, detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
+      if (row && reverts && Number(row.nonce) <= reverts.nonce) reverts = null;
       if (status === 'success' || status === 'reverted') changedDay.run(utcDayStart(at));
     },
     dueReports(today: number) { return unreported.all(today) as { day: number; revision: number; reported: number }[]; },
@@ -243,11 +269,11 @@ export function openMevStore(file: string) {
       return { feeWei, profits, success, reverted };
     },
     hasMinedNonce(nonce: number): boolean {
-      return Boolean(minedNonce.get(nonce, stateNumber('identityAt', 0)));
+      return Boolean(minedNonce.get({ ...wallet(), nonce }));
     },
     /** 当前热钱包已上链交易的最大 nonce：只算换上这把热钱包（state 的 identityAt）之后入库的交易，旧钱包的 nonce 不相干。 */
     maxMinedNonce(): number | null {
-      return (maxMined.get(stateNumber('identityAt', 0)) as { n: number | null }).n;
+      return (maxMined.get(wallet()) as { n: number | null }).n;
     },
     txTotals(): Record<string, number> { return Object.fromEntries((totals.all() as { status: string; n: number }[]).map(row => [row.status, row.n])); },
     readState<T>(key: string): T | null {

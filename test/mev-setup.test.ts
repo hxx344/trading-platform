@@ -40,7 +40,7 @@ function setup(t: { after(fn: () => void): void }, source: MevSource = {}, chain
   let mev = open();
   const start = () => { stopped = false; running = mev.loop({ stopped: () => stopped, pause: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5))) }); };
   const stop = async () => { stopped = true; mev.shutdown(); await running; running = null; };
-  t.after(() => { stopped = true; mev.shutdown(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await stop(); rmSync(dir, { recursive: true, force: true }); });
   const state = () => mev.views.state() as State;
   const until = async (done: (view: State) => boolean, what: string) => {
     for (let i = 0; i < 2_000; i++) { if (done(state())) return state(); await new Promise(resolve => setTimeout(resolve, 5)); }

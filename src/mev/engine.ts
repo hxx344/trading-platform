@@ -89,10 +89,10 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   const executor = lower(executorAddress), owner = lower(ownerAddress), operator = addressOf(privateKey);
 
   let settings: Settings = storedSettings(store.readState('settings'));
-  let consecutiveReverts = store.consecutiveReverts();
+  let { tail: consecutiveReverts, peak: longestReverts } = store.revertRuns();
   let fault = store.readState<string | null>('fault') ?? null;
   let verification: { ok: boolean; reason: string | null; checkedAt: number } = { ok: false, reason: '尚未核对合约', checkedAt: 0 };
-  let live = false, liveSince: number | null = null, haltReason: string | null = null, sendRejects = 0;
+  let live = false, liveSince: number | null = null, haltReason = store.readState<string>('revertHalt'), sendRejects = 0;
   let liveCommand = 0;
   /** 白名单每改一次加一：在途的目录刷新据此知道自己读的名单已经过时。 */
   let tokenGeneration = 0;
@@ -125,14 +125,17 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     const bound = store.readState<string>('identity');
     if (bound !== null && bound !== operator) {
       const stale = store.openTxs();
-      store.transaction(() => { for (const tx of stale) store.settleTx(tx.hash, 'lost', now(), { error: '热钱包已更换，这笔交易不再核对' }); });
-      consecutiveReverts = 0; fault = null;
-      store.writeState('consecutiveReverts', 0, now()); store.writeState('fault', null, now());
-      store.writeState('identityAt', now(), now());
-      store.writeState('revertResetNonce', -1, now());
+      store.transaction(() => {
+        for (const tx of stale) store.settleTx(tx.hash, 'lost', now(), { error: '热钱包已更换，这笔交易不再核对' });
+        store.writeState('consecutiveReverts', 0, now()); store.writeState('fault', null, now());
+        store.writeState('identityAt', now(), now()); store.writeState('identityTxRow', store.lastTxRow(), now());
+        store.writeState('revertResetNonce', -1, now()); store.writeState('revertHalt', null, now());
+        store.writeState('identity', operator, now());
+      });
+      consecutiveReverts = 0; longestReverts = 0; fault = null; haltReason = null;
       log(`mev: 热钱包已更换，结清旧钱包留下的 ${stale.length} 笔未结清交易`);
     }
-    if (bound !== operator) store.writeState('identity', operator, now());
+    if (bound === null) store.writeState('identity', operator, now());
   }
   let verifyFailures = 0;
   let pendingVerification: { command: number; result: Promise<boolean> } | null = null;
@@ -283,9 +286,12 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   async function settle(at: number): Promise<void> {
     const result = await settleOpen(rpc, store, operator, at);
     account = result.account;
-    if (result.checkedLegacy || result.settled.length) consecutiveReverts = store.consecutiveReverts();
+    if (result.checkedLegacy || result.settled.length) ({ tail: consecutiveReverts, peak: longestReverts } = store.revertRuns());
     if (result.fault) { fault = result.fault; persist('fault', fault); halt(result.fault); }
-    if (consecutiveReverts >= settings.maxConsecutiveReverts) halt(`连续 ${consecutiveReverts} 笔上链回滚`);
+    if (live && longestReverts >= settings.maxConsecutiveReverts) {
+      const reason = `连续 ${longestReverts} 笔上链回滚`;
+      persist('revertHalt', reason); halt(reason);
+    }
     if (weiToEth(account.balance) < settings.minWalletEth) halt(`热钱包余额 ${weiToEth(account.balance).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`);
   }
 
@@ -364,7 +370,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
 
   function dailySummary(at: number): void {
     const due = store.dueReports(utcDayStart(at));
-    if (!due.length) return;
+    if (!due.length || store.hasLegacyReceipts()) return;
     const tokens = tokenMap();
     for (const { day, revision, reported } of due) {
       const { success, reverted, feeWei, profits } = store.settledSince(day, day + 86_400_000);
@@ -492,8 +498,11 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       // 确认要绑定操作者看到的状态：页面数据可能是几秒前的，另一个标签页可能停在故障发生之前。
       // 请求带上页面所见的故障记录与停止原因，和现在的不一样就不清除、不开始，让页面刷新后重新确认。
       if ((seen.fault ?? null) !== fault || (seen.haltReason ?? null) !== haltReason) throw new MevError(409, 'stale', '页面上的故障记录或停止原因已不是最新的，请刷新后重新确认');
-      consecutiveReverts = 0; sendRejects = 0; fault = null; haltReason = null;
-      persist('revertResetNonce', store.maxMinedNonce() ?? -1); persist('consecutiveReverts', 0); persist('fault', null);
+      store.transaction(() => {
+        persist('revertResetNonce', store.maxMinedNonce() ?? -1); persist('consecutiveReverts', 0);
+        persist('fault', null); persist('revertHalt', null);
+      });
+      consecutiveReverts = 0; longestReverts = 0; sendRejects = 0; fault = null; haltReason = null;
       live = true; liveSince = now();
       log('mev: 实盘开始');
       say(`mev:start:${liveSince}`, `【MEV 套利开始实盘】热钱包 ${operator}，余额 ${weiToEth(account.balance).toFixed(6)} ETH，每日 gas 预算 ${settings.dailyGasBudgetEth} ETH`);

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Transaction } from 'ethers';
 import { BASE_CHAIN_ID, DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_AERO_V2, KIND_V2, USDC, WETH, type FactoryInfo, type TokenInfo } from '../src/mev/chain.ts';
 import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/codec.ts';
@@ -12,7 +13,7 @@ import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_H
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
 import { createRpc } from '../src/mev/rpc.ts';
-import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT } from '../src/mev/sender.ts';
+import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, settleOpen } from '../src/mev/sender.ts';
 import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
 import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall } from '../src/mev/pools.ts';
 import { callData, selector } from '../src/mev/codec.ts';
@@ -350,6 +351,99 @@ test('回执乱序时按规范 nonce 计算连续回滚，迟到的旧成功不�
   assert.equal(s.open().engine.views.state().consecutiveReverts, 2);
 });
 
+test('短重组把前两笔改为回滚，后续成功同轮或次轮确认都不能盖过已触发的熔断', async t => {
+  for (const split of [false, true]) {
+    const s = setup(t);
+    await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, maxConsecutiveReverts: 2 } });
+    await s.goLive(); await s.step();
+    const tx = (nonce: number) => s.store.openTxs().find(row => row.nonce === nonce)!;
+    s.chain.state.finalized = s.chain.state.block - 1; s.chain.state.finalizedNonce = 0;
+    const first = tx(0); s.chain.mine(first.hash, 'success'); await s.step();
+    const second = tx(1); s.chain.mine(second.hash, 'success'); await s.step();
+    const third = tx(2); s.chain.mine(third.hash, 'success');
+    for (const item of [first, second]) {
+      const receipt = s.chain.state.receipts.get(item.hash)!;
+      receipt.blockHash = '0x' + (90 + item.nonce).toString(16).repeat(32);
+      s.chain.state.blockHashes.set(receipt.block, receipt.blockHash);
+      receipt.status = 'reverted';
+    }
+    if (split) {
+      s.chain.state.finalized = s.chain.state.receipts.get(first.hash)!.block; s.chain.state.finalizedNonce = 1;
+      await s.step(); assert.equal(s.engine.views.state().consecutiveReverts, 1);
+    }
+    s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
+    await s.step();
+    assert.deepEqual(s.store.revertRuns(), { tail: 0, peak: 2 });
+    assert.match(s.engine.views.state().haltReason ?? '', /连续 2 笔/);
+    assert.equal(s.engine.isLive(), false); assert.equal(sends(s.chain), 3);
+    await s.step(); assert.equal(sends(s.chain), 3);
+    s.closeFirst();
+    const again = s.open(); await s.ready(again.engine);
+    assert.match(again.engine.views.state().haltReason ?? '', /连续 2 笔/);
+    await s.goLive(again.engine); assert.deepEqual(again.store.revertRuns(), { tail: 0, peak: 0 });
+    await s.step(again.engine); assert.equal(sends(s.chain), 4);
+  }
+});
+
+test('迟到的未决 nonce 隔开回滚段，规范结果补齐后跨原缺口连接；换钱包同毫秒从新台账起算', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const first = s.store.openTxs()[0]!, canonical = { block: 101, blockHash: '0x' + '12'.repeat(32), feeWei: 1n };
+  const hashes = [first.hash, '0x' + 'a1'.repeat(32), '0x' + 'a2'.repeat(32)];
+  for (let nonce = 1; nonce < hashes.length; nonce++) s.store.recordTx({ ...first, nonce, hash: hashes[nonce]! });
+  s.store.settleTx(hashes[0]!, 'reverted', first.createdAt, canonical);
+  s.store.settleTx(hashes[2]!, 'reverted', first.createdAt, canonical);
+  assert.deepEqual(s.store.revertRuns(), { tail: 1, peak: 1 });
+  s.store.settleTx(hashes[1]!, 'reverted', first.createdAt, canonical);
+  assert.deepEqual(s.store.revertRuns(), { tail: 3, peak: 3 });
+  s.store.writeState('revertResetNonce', 2, first.createdAt);
+  s.store.recordTx({ ...first, nonce: 3, hash: '0x' + 'a3'.repeat(32) });
+  s.store.settleTx('0x' + 'a3'.repeat(32), 'reverted', first.createdAt, canonical);
+  s.store.settleTx(hashes[0]!, 'success', first.createdAt, canonical);
+  assert.deepEqual(s.store.revertRuns(), { tail: 1, peak: 1 }, '迟到的旧单不越过人工启动检查点');
+  s.closeFirst();
+  const next = s.open('0x' + '11'.repeat(32));
+  assert.deepEqual(next.store.revertRuns(), { tail: 0, peak: 0 });
+  assert.equal(next.store.maxMinedNonce(), null);
+  const newHash = '0x' + 'b1'.repeat(32);
+  next.store.recordTx({ ...first, hash: newHash });
+  next.store.settleTx(newHash, 'reverted', first.createdAt, canonical);
+  assert.deepEqual(next.store.revertRuns(), { tail: 1, peak: 1 });
+});
+
+test('旧 nonce 的大量替换与多高度回执在限批节点分别拆批，中间任何一批失败都不部分记账', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const first = s.store.openTxs()[0]!, hash = (i: number) => '0x' + i.toString(16).padStart(64, '0');
+  s.store.settleTx(first.hash, 'success', first.createdAt, { block: s.chain.state.block, feeWei: 1n });
+  for (let i = 1; i <= 47; i++) {
+    s.store.recordTx({ ...first, hash: hash(i) });
+    s.store.settleTx(hash(i), 'replaced', first.createdAt);
+  }
+  s.chain.mine(hash(47), 'reverted');
+  for (let nonce = 1; nonce <= 22; nonce++) {
+    s.store.recordTx({ ...first, nonce, hash: hash(100 + nonce) });
+    s.chain.advance(); s.chain.mine(hash(100 + nonce), 'success');
+  }
+  let down: 'receipt' | 'block' | null = 'receipt';
+  const widths: number[] = [];
+  const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: async (url, init) => {
+    const items = JSON.parse(String(init.body)) as { method: string }[];
+    widths.push(items.length);
+    if (items.length > 25) return new Response('batch limit', { status: 400 });
+    if (down === 'receipt' && items.every(item => item.method === 'eth_getTransactionReceipt')
+      || down === 'block' && items.every(item => item.method === 'eth_getBlockByNumber')) return new Response('incomplete batch', { status: 503 });
+    return s.chain.fetchImpl(url, init);
+  } });
+  const before = s.store.recentTxs(100);
+  for (const phase of ['receipt', 'block'] as const) {
+    down = phase; await assert.rejects(settleOpen(rpc, s.store, OPERATOR, first.createdAt), /503/);
+    assert.deepEqual(s.store.recentTxs(100), before); assert.ok(s.store.hasLegacyReceipts());
+  }
+  down = null; await settleOpen(rpc, s.store, OPERATOR, first.createdAt);
+  assert.equal(s.store.hasLegacyReceipts(), false); assert.equal(s.store.openTxs().length, 0);
+  assert.deepEqual(s.store.txTotals(), { replaced: 47, reverted: 1, success: 22 });
+  assert.ok(Math.max(...widths) <= 20);
+});
+
 test('UTC 午夜之后补全的回执会更新原交易日汇总，重启后不丢失或重复投递', async t => {
   const s = setup(t);
   s.advanceClock(12 * 3_600_000 - 20_000);
@@ -373,6 +467,50 @@ test('UTC 午夜之后补全的回执会更新原交易日汇总，重启后不�
   assert.equal(reports().length, 2);
   assert.match(reports()[1]!, /汇总更新.*2026-11-25.*成功 1、回滚 1/);
   assert.equal(again.engine.views.state().today.reverted, 0);
+});
+
+test('已有新版日报表后回退旧版：午夜前再次升级照报原日，旧版已报告的日期只在新增结算后更正一次', async t => {
+  for (const previouslyReported of [false, true]) {
+    const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+    const first = s.store.openTxs()[0]!, extra = '0x' + 'dc'.repeat(32);
+    const day = Date.UTC(2026, 10, 25), nextDay = day + 86_400_000;
+    s.store.recordTx({ ...first, hash: extra, nonce: 1 });
+    s.chain.mine(first.hash, 'success');
+    const receipt = s.chain.state.receipts.get(first.hash)!;
+    const fee = String(receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+    // v0.131.0 只写这些交易字段和 summaryDay，不会更新已存在的 daily_reports 表。
+    function oldSettlement(hash: string, status: 'success' | 'reverted', oldDay: number) {
+      const db = new DatabaseSync(join(s.dir, MEV_FILE));
+      try {
+        db.prepare('UPDATE transactions SET status=?,settled_at=?,block=?,fee_wei=?,profit=? WHERE hash=?')
+          .run(status, first.createdAt, receipt.block, fee, status === 'success' ? '0' : null, hash);
+        db.prepare('INSERT OR REPLACE INTO state(key,json,updated_at) VALUES(?,?,?)').run('summaryDay', String(oldDay), oldDay);
+      } finally { db.close(); }
+    }
+    s.closeFirst();
+    oldSettlement(first.hash, 'success', previouslyReported ? nextDay : day);
+    if (previouslyReported) { s.advanceClock(12 * 3_600_000); s.chain.advance(21_600); }
+    const upgraded = s.open();
+    await s.step(upgraded.engine);
+    const reports = () => s.notices.filter(text => text.includes('日汇总'));
+    assert.deepEqual(reports(), []);
+    if (!previouslyReported) {
+      await s.step(upgraded.engine, 21_600);
+      assert.equal(reports().length, 1); assert.match(reports()[0]!, /日汇总】2026-11-25.*成功 1、回滚 0/);
+    }
+    const restarted = s.open();
+    await s.step(restarted.engine);
+    assert.equal(reports().length, previouslyReported ? 0 : 1);
+    // 再次回退期间旧程序补了一笔同日成交。此前已投递的日报需要更正。
+    s.chain.state.receipts.set(extra, { ...receipt, status: 'reverted' });
+    s.chain.state.nonce = 2;
+    oldSettlement(extra, 'reverted', nextDay);
+    const corrected = s.open();
+    await s.step(corrected.engine);
+    assert.match(reports().at(-1)!, /日汇总更新】2026-11-25.*成功 1、回滚 1/);
+    await s.step(s.open().engine);
+    assert.equal(reports().length, previouslyReported ? 1 : 2);
+  }
 });
 
 test('替换费用按 nonce 取最大值；另一个 nonce 单独预留，实际余额不够时仍拦截', async t => {

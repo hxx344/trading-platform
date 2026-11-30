@@ -401,9 +401,9 @@ exec 9>"$APP_DIR/.install.lock"
 flock -n 9 || fail '另一个安装进程正在运行。'
 in_legacy_update_unit() {
   # Old root helpers pass only --version. Kernel membership and PID 1 identify the unit, including an overridden Slice.
-  local unit="$SERVICE-update.service" hierarchy controllers group expected
+  local unit="$SERVICE-update.service" controllers group expected
   [[ -r /proc/self/cgroup ]] || fail '无法读取当前进程的 systemd 归属'
-  while IFS=: read -r hierarchy controllers group; do
+  while IFS=: read -r _ controllers group; do
     [[ -z "$controllers" || ",$controllers," == *,name=systemd,* ]] || continue
     [[ "$group/" == *"/$unit/"* ]] || continue
     expected=$(systemctl show -p ControlGroup --value "$unit") && [[ -n "$expected" && "$group/" == "$expected/"* ]] ||
@@ -726,9 +726,10 @@ select_managed_secret() {
   if [[ "$name" != secrets.json && -e "$file" ]]; then
     config_owner=$(stat -c %u -- "$CONF_DIR/config.json"); target_owner=$(stat -c %u -- "$file")
     if [[ "$target_owner" != "$service_uid" ]]; then
-      [[ "$config_owner" == "$(id -u)" && "$target_owner" == "$config_owner" ]] &&
-        (( (8#$(stat -c %a -- "$CONF_DIR/config.json") & 0022) == 0 && (8#$(stat -c %a -- "$file") & 0022) == 0 )) ||
+      if [[ "$config_owner" != "$(id -u)" || "$target_owner" != "$config_owner" ]] ||
+        (( (8#$(stat -c %a -- "$CONF_DIR/config.json") & 0022) != 0 || (8#$(stat -c %a -- "$file") & 0022) != 0 )); then
         fail '服务配置不能接管其他账户的自定义密钥文件，请由管理员确认属主'
+      fi
       # For first adoption, validate the explicitly provisioned pair on root-private copies. This
       # also works with older release parsers that check the caller's UID when opening secrets.
       "$NODE_BIN" --input-type=module - "$release_dir" "$CONF_DIR/config.json" "$file" "$work_dir" <<'JS' || fail '自定义密钥文件与服务配置未通过校验，已保留原属主和权限'
@@ -771,7 +772,8 @@ backup_names() {
     for existing in "${config_backup_names[@]}"; do [[ "$name" != "$existing" ]] || continue 2; done
     present=0
     if [[ -f "$CONF_DIR/$name" ]]; then
-      cp --preserve=all -- "$CONF_DIR/$name" "$backup_dir/$name" && sync "$backup_dir/$name" || fail '无法保存配置原件'
+      cp --preserve=all -- "$CONF_DIR/$name" "$backup_dir/$name" || fail '无法保存配置原件'
+      sync "$backup_dir/$name" || fail '无法同步配置原件'
       present=1
     fi
     printf '%s\n' "$name" >>"$backup_dir/.files" || fail '无法记录配置原件'
@@ -788,9 +790,10 @@ backup_conf_files() {
 # value belongs to the private key. Preserve quoting for systemd and never pass private values on a command line.
 project_environment() {
   if [[ -e "$CONF_DIR/environment" || -L "$CONF_DIR/environment" ]]; then
-    plain_or_absent "$CONF_DIR/environment" && [[ "$(stat -c %u -- "$CONF_DIR/environment")" == "$(id -u)" ]] &&
-      (( (8#$(stat -c %a -- "$CONF_DIR/environment") & 0022) == 0 )) ||
-      { log 'environment 须由安装账户所有、只有一个硬链接且组和其他人不可写'; return 1; }
+    if ! plain_or_absent "$CONF_DIR/environment" || [[ "$(stat -c %u -- "$CONF_DIR/environment")" != "$(id -u)" ]] ||
+      (( (8#$(stat -c %a -- "$CONF_DIR/environment") & 0022) != 0 )); then
+      log 'environment 须由安装账户所有、只有一个硬链接且组和其他人不可写'; return 1
+    fi
   fi
   "$NODE_BIN" --input-type=module - "$CONF_DIR/environment" "$1" <<'JS'
 import { createHash } from 'node:crypto';
@@ -951,8 +954,10 @@ dex_had_keys=0
 if ((dex_keys_change)); then
   dex_candidate="$work_dir/dex-keys.next"
   if [[ -e "$DEX_CONF_DIR" || -L "$DEX_CONF_DIR" ]]; then
-    [[ -d "$DEX_CONF_DIR" && ! -L "$DEX_CONF_DIR" && "$(stat -c %u -- "$DEX_CONF_DIR")" == "$(id -u)" ]] &&
-      (( (8#$(stat -c %a -- "$DEX_CONF_DIR") & 0022) == 0 )) || fail 'DEX 账户目录须由安装账户所有且组和其他人不可写'
+    if [[ ! -d "$DEX_CONF_DIR" || -L "$DEX_CONF_DIR" || "$(stat -c %u -- "$DEX_CONF_DIR")" != "$(id -u)" ]] ||
+      (( (8#$(stat -c %a -- "$DEX_CONF_DIR") & 0022) != 0 )); then
+      fail 'DEX 账户目录须由安装账户所有且组和其他人不可写'
+    fi
   fi
   plain_or_absent "$DEX_KEYS_FILE" || fail 'DEX 场所账户须为单链接普通文件'
   if [[ -f "$DEX_KEYS_FILE" ]]; then
@@ -1190,7 +1195,8 @@ fi
 if ((dex_keys_changed)); then
   ensure_backup_dir
   if ((dex_had_keys)); then
-    cp --preserve=all -- "$DEX_KEYS_FILE" "$backup_dir/.dex-keys.original" && sync "$backup_dir/.dex-keys.original" || fail '无法保存 DEX 场所账户原件'
+    cp --preserve=all -- "$DEX_KEYS_FILE" "$backup_dir/.dex-keys.original" || fail '无法保存 DEX 场所账户原件'
+    sync "$backup_dir/.dex-keys.original" || fail '无法同步 DEX 场所账户原件'
   fi
   printf '%s\n%s\n' "$DEX_KEYS_FILE" "$dex_had_keys" >"$backup_dir/.dex-keys"
   sync "$backup_dir/.dex-keys" "$backup_dir" "$APP_DIR" || fail '无法持久保存 DEX 场所账户原件'
@@ -1552,7 +1558,10 @@ if ((keep_unconfigured)); then
   dex_pin=''
   legacy_dex_unit=0
   if [[ "$TEST_MODE" != 1 ]]; then
-    dex_status=$(systemctl show -p ActiveState --value "$DEX") || { [[ $? == 4 && ! -e "$UNIT_DIR/$DEX.service" ]] && dex_status=inactive || fail '无法核实 DEX 服务状态'; }
+    dex_status=$(systemctl show -p ActiveState --value "$DEX") || {
+      if [[ $? == 4 && ! -e "$UNIT_DIR/$DEX.service" ]]; then dex_status=inactive
+      else fail '无法核实 DEX 服务状态'; fi
+    }
     case "$dex_status" in
       active|activating|reloading)
         dex_pin=$(readlink -f -- "$APP_DIR/dex") && [[ "$dex_pin" == "$APP_DIR/releases/"* && -f "$dex_pin/src/dex/probe.ts" ]] || fail '无法核实当前 DEX 程序，已保留原账户'

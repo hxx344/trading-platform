@@ -308,6 +308,33 @@ export function unwindConfirmText(preview: UnwindPreviewView): string {
   ].join('\n');
 }
 
+export const UNWIND_PREFS_STORAGE_KEY = 'trading-platform.aster-unwind.prefs.v1';
+
+export interface StoredUnwindSymbolPrefs {
+  mode: UnwindMode;
+  timeInForce: UnwindTimeInForce;
+  markGuard: boolean;
+  targetQty: string;
+  clipQty: string;
+  maxImbalanceQty: string;
+  improveTicks: string;
+  skewTicks: string;
+  minGapTicks: string;
+  intervalSec: string;
+  baseTaskId: string | null;
+}
+
+export interface StoredUnwindPairPrefs {
+  lastSymbol?: string;
+  lastSymbolBaseTaskId?: string | null;
+  symbols: Record<string, StoredUnwindSymbolPrefs>;
+}
+
+export interface StoredUnwindPrefs {
+  version: 1;
+  pairs: Record<string, StoredUnwindPairPrefs>;
+}
+
 export function formatSpreadSummary(task: Pick<UnwindTaskView, 'realizedSpread' | 'realizedMatchedQty' | 'realizedPnlEstimate' | 'quoteAsset'>): {
   text: string;
   tone: 'mint' | 'amber' | 'muted';
@@ -324,4 +351,366 @@ export function formatSpreadSummary(task: Pick<UnwindTaskView, 'realizedSpread' 
     return { text: `实现价差 ${sign}${task.realizedSpread} ${task.quoteAsset}${pnlPart}`, tone: 'mint' };
   }
   return { text: `实现价差 ${task.realizedSpread} ${task.quoteAsset}${pnlPart}`, tone: 'amber' };
+}
+
+function formatIntervalSec(intervalMs: number): string {
+  return (intervalMs / 1000).toFixed(3).replace(/\.?0+$/, '');
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const normalizeTaskId = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+
+const emptyStoredPrefs = (): StoredUnwindPrefs => ({ version: 1, pairs: {} });
+
+export function draftFromTaskConfig(symbol: string, config: UnwindConfigView): UnwindDraft {
+  const mode: UnwindMode = config.mode === 'symmetric' ? 'symmetric' : 'flatten';
+  return {
+    symbol,
+    mode,
+    timeInForce: config.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX',
+    markGuard: config.markGuard !== false,
+    targetQty: mode === 'symmetric' && typeof config.targetQty === 'string' ? config.targetQty : '',
+    clipQty: config.clipQty,
+    maxImbalanceQty: config.maxImbalanceQty,
+    improveTicks: String(config.improveTicks),
+    skewTicks: String(config.skewTicks),
+    minGapTicks: String(config.minGapTicks),
+    intervalSec: formatIntervalSec(config.intervalMs),
+  };
+}
+
+function toStoredSymbolPrefs(
+  draft: UnwindDraft,
+  baseTaskId: string | null,
+): StoredUnwindSymbolPrefs | null {
+  if (
+    (draft.mode !== 'flatten' && draft.mode !== 'symmetric')
+    || (draft.timeInForce !== 'GTX' && draft.timeInForce !== 'HIDDEN')
+    || typeof draft.markGuard !== 'boolean'
+    || typeof draft.targetQty !== 'string'
+    || typeof draft.clipQty !== 'string'
+    || typeof draft.maxImbalanceQty !== 'string'
+    || typeof draft.improveTicks !== 'string'
+    || typeof draft.skewTicks !== 'string'
+    || typeof draft.minGapTicks !== 'string'
+    || typeof draft.intervalSec !== 'string'
+  ) {
+    return null;
+  }
+  const parsed = parseUnwindPreviewBody('_check', draft);
+  if ('error' in parsed) return null;
+  return {
+    mode: parsed.mode,
+    timeInForce: parsed.timeInForce,
+    markGuard: parsed.markGuard,
+    targetQty: parsed.mode === 'symmetric' ? (parsed.targetQty ?? '') : '',
+    clipQty: parsed.clipQty,
+    maxImbalanceQty: parsed.maxImbalanceQty,
+    improveTicks: String(parsed.improveTicks),
+    skewTicks: String(parsed.skewTicks),
+    minGapTicks: String(parsed.minGapTicks),
+    intervalSec: formatIntervalSec(parsed.intervalMs),
+    baseTaskId: normalizeTaskId(baseTaskId),
+  };
+}
+
+function draftFromStored(symbol: string, saved: StoredUnwindSymbolPrefs): UnwindDraft {
+  return {
+    symbol,
+    mode: saved.mode,
+    timeInForce: saved.timeInForce,
+    markGuard: saved.markGuard,
+    targetQty: saved.mode === 'flatten' ? '' : saved.targetQty,
+    clipQty: saved.clipQty,
+    maxImbalanceQty: saved.maxImbalanceQty,
+    improveTicks: saved.improveTicks,
+    skewTicks: saved.skewTicks,
+    minGapTicks: saved.minGapTicks,
+    intervalSec: saved.intervalSec,
+  };
+}
+
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const isSafeKey = (key: string): boolean => key !== '' && !UNSAFE_KEYS.has(key);
+
+function ownGet<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  if (!record || !isSafeKey(key) || !Object.prototype.hasOwnProperty.call(record, key)) return undefined;
+  return record[key];
+}
+
+function comparePositiveDecimal(aRaw: string, bRaw: string): number {
+  const split = (s: string): [string, string] => {
+    const [intRaw = '0', fracRaw = ''] = s.trim().split('.');
+    const intPart = intRaw.replace(/^0+/, '') || '0';
+    const fracPart = fracRaw.replace(/0+$/, '');
+    return [intPart, fracPart];
+  };
+  const [ai, af] = split(aRaw);
+  const [bi, bf] = split(bRaw);
+  if (ai.length !== bi.length) return ai.length < bi.length ? -1 : 1;
+  if (ai !== bi) return ai < bi ? -1 : 1;
+  const maxFrac = Math.max(af.length, bf.length);
+  const afPad = af.padEnd(maxFrac, '0');
+  const bfPad = bf.padEnd(maxFrac, '0');
+  if (afPad === bfPad) return 0;
+  return afPad < bfPad ? -1 : 1;
+}
+
+function clampSymmetricTarget(draft: UnwindDraft, candidate: UnwindCandidate): UnwindDraft {
+  if (draft.mode !== 'symmetric' || !draft.targetQty) return draft;
+  const smaller = comparePositiveDecimal(candidate.longQty, candidate.shortQty) <= 0
+    ? candidate.longQty
+    : candidate.shortQty;
+  if (comparePositiveDecimal(draft.targetQty, smaller) > 0) {
+    return { ...draft, targetQty: '' };
+  }
+  return draft;
+}
+
+export function parseStoredUnwindPrefs(raw: string | null): StoredUnwindPrefs {
+  if (!raw || raw.trim() === '') return emptyStoredPrefs();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return emptyStoredPrefs();
+  }
+  if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.pairs)) {
+    return emptyStoredPrefs();
+  }
+  const pairs: Record<string, StoredUnwindPairPrefs> = {};
+  for (const [pairId, pairVal] of Object.entries(parsed.pairs)) {
+    const cleanPairId = pairId.trim();
+    if (!isSafeKey(cleanPairId) || !isRecord(pairVal)) continue;
+    const symbols: Record<string, StoredUnwindSymbolPrefs> = {};
+    if (isRecord(pairVal.symbols)) {
+      for (const [symbol, symVal] of Object.entries(pairVal.symbols)) {
+        const cleanSymbol = symbol.trim();
+        if (!isSafeKey(cleanSymbol) || !isRecord(symVal)) continue;
+        if (
+          (symVal.mode !== 'flatten' && symVal.mode !== 'symmetric')
+          || (symVal.timeInForce !== 'GTX' && symVal.timeInForce !== 'HIDDEN')
+          || typeof symVal.markGuard !== 'boolean'
+          || typeof symVal.targetQty !== 'string'
+          || typeof symVal.clipQty !== 'string'
+          || typeof symVal.maxImbalanceQty !== 'string'
+          || typeof symVal.improveTicks !== 'string'
+          || typeof symVal.skewTicks !== 'string'
+          || typeof symVal.minGapTicks !== 'string'
+          || typeof symVal.intervalSec !== 'string'
+        ) {
+          continue;
+        }
+        const entry = toStoredSymbolPrefs({
+          symbol: cleanSymbol,
+          mode: symVal.mode,
+          timeInForce: symVal.timeInForce,
+          markGuard: symVal.markGuard,
+          targetQty: symVal.mode === 'flatten' ? '' : symVal.targetQty,
+          clipQty: symVal.clipQty,
+          maxImbalanceQty: symVal.maxImbalanceQty,
+          improveTicks: symVal.improveTicks,
+          skewTicks: symVal.skewTicks,
+          minGapTicks: symVal.minGapTicks,
+          intervalSec: symVal.intervalSec,
+        }, normalizeTaskId(symVal.baseTaskId));
+        if (entry) symbols[cleanSymbol] = entry;
+      }
+    }
+    const lastSymbol = typeof pairVal.lastSymbol === 'string' && isSafeKey(pairVal.lastSymbol.trim())
+      ? pairVal.lastSymbol.trim()
+      : undefined;
+    if (lastSymbol || Object.keys(symbols).length > 0) {
+      pairs[cleanPairId] = {
+        ...(lastSymbol ? { lastSymbol, lastSymbolBaseTaskId: normalizeTaskId(pairVal.lastSymbolBaseTaskId) } : {}),
+        symbols,
+      };
+    }
+  }
+  return { version: 1, pairs };
+}
+
+export function serializeStoredUnwindPrefs(prefs: StoredUnwindPrefs): string {
+  return JSON.stringify(prefs);
+}
+
+export function saveSymbolUnwindPrefs(
+  prefs: StoredUnwindPrefs,
+  pairId: string,
+  draft: UnwindDraft,
+  baseTaskId: string | null,
+  latestPairTaskId: string | null,
+): StoredUnwindPrefs {
+  const cleanPairId = pairId.trim();
+  const parsed = parseUnwindPreviewBody(cleanPairId, draft);
+  if (!isSafeKey(cleanPairId) || 'error' in parsed || !isSafeKey(parsed.symbol)) return prefs;
+  const entry = toStoredSymbolPrefs(draft, baseTaskId);
+  if (!entry) return prefs;
+  const prevPair = ownGet(prefs.pairs, cleanPairId);
+  return {
+    version: 1,
+    pairs: {
+      ...prefs.pairs,
+      [cleanPairId]: {
+        symbols: {
+          ...(prevPair?.symbols ?? {}),
+          [parsed.symbol]: entry,
+        },
+        lastSymbol: parsed.symbol,
+        lastSymbolBaseTaskId: normalizeTaskId(latestPairTaskId),
+      },
+    },
+  };
+}
+
+export function clearSymbolUnwindPrefs(
+  prefs: StoredUnwindPrefs,
+  pairId: string,
+  symbol: string,
+  latestPairTaskId: string | null,
+): StoredUnwindPrefs {
+  const cleanPairId = pairId.trim();
+  const cleanSymbol = symbol.trim();
+  if (!isSafeKey(cleanPairId) || !isSafeKey(cleanSymbol)) return prefs;
+  const prevPair = ownGet(prefs.pairs, cleanPairId);
+  if (!prevPair || !ownGet(prevPair.symbols, cleanSymbol)) return prefs;
+  const nextSymbols: Record<string, StoredUnwindSymbolPrefs> = {};
+  for (const [k, v] of Object.entries(prevPair.symbols)) {
+    if (k !== cleanSymbol && isSafeKey(k)) nextSymbols[k] = v;
+  }
+  return {
+    version: 1,
+    pairs: {
+      ...prefs.pairs,
+      [cleanPairId]: {
+        ...(prevPair.lastSymbol ? { lastSymbol: prevPair.lastSymbol, lastSymbolBaseTaskId: normalizeTaskId(latestPairTaskId ?? prevPair.lastSymbolBaseTaskId) } : {}),
+        symbols: nextSymbols,
+      },
+    },
+  };
+}
+
+export function saveLastUnwindSymbol(
+  prefs: StoredUnwindPrefs,
+  pairId: string,
+  symbol: string,
+  latestPairTaskId: string | null,
+): StoredUnwindPrefs {
+  const cleanPairId = pairId.trim();
+  const cleanSymbol = symbol.trim();
+  if (!isSafeKey(cleanPairId) || !isSafeKey(cleanSymbol)) return prefs;
+  const prevPair = ownGet(prefs.pairs, cleanPairId);
+  return {
+    version: 1,
+    pairs: {
+      ...prefs.pairs,
+      [cleanPairId]: {
+        symbols: prevPair?.symbols ?? {},
+        lastSymbol: cleanSymbol,
+        lastSymbolBaseTaskId: normalizeTaskId(latestPairTaskId),
+      },
+    },
+  };
+}
+
+export function mergePairUnwindPrefs(
+  diskPrefs: StoredUnwindPrefs,
+  memoryPrefs: StoredUnwindPrefs,
+  pairId: string,
+): StoredUnwindPrefs {
+  const cleanPairId = pairId.trim();
+  if (!isSafeKey(cleanPairId)) return diskPrefs;
+  const nextPair = ownGet(memoryPrefs.pairs, cleanPairId);
+  if (!nextPair) return diskPrefs;
+  return {
+    version: 1,
+    pairs: {
+      ...diskPrefs.pairs,
+      [cleanPairId]: nextPair,
+    },
+  };
+}
+
+export function resolveDefaultUnwindSymbol(input: {
+  pairId: string;
+  candidates: readonly UnwindCandidate[];
+  recentTasks: readonly UnwindTaskView[];
+  prefs: StoredUnwindPrefs;
+}): string {
+  const { pairId, candidates, recentTasks, prefs } = input;
+  if (!candidates.length) return '';
+  const candidateSet = new Set(candidates.map(c => c.symbol));
+  const latestPairTaskId = normalizeTaskId(recentTasks[0]?.id);
+  const pairPrefs = ownGet(prefs.pairs, pairId.trim());
+  if (
+    pairPrefs?.lastSymbol
+    && candidateSet.has(pairPrefs.lastSymbol)
+    && (pairPrefs.lastSymbolBaseTaskId ?? null) === latestPairTaskId
+  ) {
+    return pairPrefs.lastSymbol;
+  }
+  const recentCandidate = recentTasks.find(t => candidateSet.has(t.symbol));
+  if (recentCandidate) return recentCandidate.symbol;
+  if (pairPrefs?.lastSymbol && candidateSet.has(pairPrefs.lastSymbol)) {
+    return pairPrefs.lastSymbol;
+  }
+  return candidates[0]!.symbol;
+}
+
+export function resolveUnwindDraft(input: {
+  pairId: string;
+  candidate: UnwindCandidate | null;
+  recentTasks: readonly UnwindTaskView[];
+  prefs: StoredUnwindPrefs;
+}): { draft: UnwindDraft; source: 'saved' | 'recent' | 'default' } {
+  const { pairId, candidate, recentTasks, prefs } = input;
+  const fallback = defaultUnwindDraft(candidate);
+  if (!candidate) return { draft: fallback, source: 'default' };
+
+  const cleanPairId = pairId.trim();
+  const recentForSymbol = recentTasks.find(t => t.symbol === candidate.symbol) ?? null;
+  const recentTaskId = normalizeTaskId(recentForSymbol?.id);
+  const pairPrefs = ownGet(prefs.pairs, cleanPairId);
+  const saved = ownGet(pairPrefs?.symbols, candidate.symbol) ?? null;
+
+  const savedDraft = saved ? draftFromStored(candidate.symbol, saved) : null;
+  const savedValid = savedDraft && !('error' in parseUnwindPreviewBody(cleanPairId, savedDraft))
+    ? clampSymmetricTarget(savedDraft, candidate)
+    : null;
+  if (saved && savedValid && (saved.baseTaskId ?? null) === recentTaskId) {
+    return { draft: savedValid, source: 'saved' };
+  }
+
+  if (recentForSymbol) {
+    const recentDraft = draftFromTaskConfig(candidate.symbol, recentForSymbol.config);
+    if (!('error' in parseUnwindPreviewBody(cleanPairId, recentDraft))) {
+      return { draft: clampSymmetricTarget(recentDraft, candidate), source: 'recent' };
+    }
+  }
+
+  if (savedValid) {
+    return { draft: savedValid, source: 'saved' };
+  }
+
+  return { draft: fallback, source: 'default' };
+}
+
+export function unwindDraftEquals(a: UnwindDraft, b: UnwindDraft): boolean {
+  return (
+    a.symbol === b.symbol
+    && a.mode === b.mode
+    && a.timeInForce === b.timeInForce
+    && a.markGuard === b.markGuard
+    && a.targetQty === b.targetQty
+    && a.clipQty === b.clipQty
+    && a.maxImbalanceQty === b.maxImbalanceQty
+    && a.improveTicks === b.improveTicks
+    && a.skewTicks === b.skewTicks
+    && a.minGapTicks === b.minGapTicks
+    && a.intervalSec === b.intervalSec
+  );
 }

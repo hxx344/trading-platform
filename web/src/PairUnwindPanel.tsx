@@ -6,13 +6,37 @@ import { RequestIds } from './request-ids.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import { clock, stamp } from './labels.ts';
 import {
-  UNWIND_ORDER_STATE_LABELS, UNWIND_STATUS_LABELS, defaultUnwindDraft, formatSpreadSummary,
-  parseUnwindPreviewBody, sideTag, unwindConfirmText,
-  type UnwindDraft, type UnwindPreviewView, type UnwindStateView, type UnwindTaskView,
+  UNWIND_ORDER_STATE_LABELS, UNWIND_PREFS_STORAGE_KEY, UNWIND_STATUS_LABELS, clearSymbolUnwindPrefs,
+  defaultUnwindDraft, formatSpreadSummary, mergePairUnwindPrefs, parseStoredUnwindPrefs, parseUnwindPreviewBody,
+  resolveDefaultUnwindSymbol, resolveUnwindDraft, saveLastUnwindSymbol, saveSymbolUnwindPrefs,
+  serializeStoredUnwindPrefs, sideTag, unwindConfirmText, unwindDraftEquals,
+  type StoredUnwindPrefs, type UnwindDraft, type UnwindPreviewView, type UnwindStateView, type UnwindTaskView,
 } from './unwind-form.ts';
 import type { AdlPairView, PairView } from './types.ts';
 
 const requests = new RequestIds();
+
+type ScopedDraft = {
+  pairId: string;
+  marker: string;
+  value: UnwindDraft;
+};
+
+function readStoredUnwindPrefs(): { prefs: StoredUnwindPrefs; readable: boolean } {
+  try {
+    return { prefs: parseStoredUnwindPrefs(localStorage.getItem(UNWIND_PREFS_STORAGE_KEY)), readable: true };
+  } catch {
+    return { prefs: parseStoredUnwindPrefs(null), readable: false };
+  }
+}
+
+function writeStoredUnwindPrefs(prefs: StoredUnwindPrefs): void {
+  try {
+    localStorage.setItem(UNWIND_PREFS_STORAGE_KEY, serializeStoredUnwindPrefs(prefs));
+  } catch {
+    /* 浏览器未允许持久化或容量不足时仅本次打开有效 */
+  }
+}
 
 function statusTone(status: UnwindTaskView['status']): string {
   if (status === 'running' || status === 'completed') return 'mint';
@@ -202,18 +226,72 @@ export function PairUnwindPanel({
   }, [activeTask?.id, activeTask?.status]);
 
   const candidates = data?.candidates ?? [];
-  const [draft, setDraft] = useState<UnwindDraft | null>(null);
+  const recentTasks = data?.recentTasks ?? [];
+  const latestPairTaskId = recentTasks[0]?.id ?? null;
+  const currentMarker = `${activeTask?.id ?? ''}|${latestPairTaskId ?? ''}`;
+  const [scopedDraft, setScopedDraft] = useState<ScopedDraft | null>(null);
+  const [prefs, setPrefs] = useState<StoredUnwindPrefs>(() => readStoredUnwindPrefs().prefs);
+  const prefsRef = useRef<StoredUnwindPrefs>(prefs);
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const busyRef = useRef(false);
 
-  // Reset draft when switching pair or when candidates first load.
-  useEffect(() => { setDraft(null); setFormError(null); }, [pair.id]);
-  const selectedCandidate = candidates.find(c => c.symbol === (draft?.symbol ?? '')) ?? candidates[0] ?? null;
-  const form = draft ?? defaultUnwindDraft(selectedCandidate);
-  const edit = (patch: Partial<UnwindDraft>) => {
-    setDraft({ ...form, ...patch });
+  const commitPrefs = (buildNext: (base: StoredUnwindPrefs) => StoredUnwindPrefs) => {
+    const built = buildNext(prefsRef.current);
+    if (built === prefsRef.current) return;
+    const disk = readStoredUnwindPrefs();
+    const next = disk.readable ? mergePairUnwindPrefs(disk.prefs, built, pair.id) : built;
+    prefsRef.current = next;
+    writeStoredUnwindPrefs(next);
+    setPrefs(next);
+  };
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== UNWIND_PREFS_STORAGE_KEY && event.key !== null) return;
+      const disk = readStoredUnwindPrefs();
+      if (!disk.readable) return;
+      prefsRef.current = disk.prefs;
+      setPrefs(disk.prefs);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  // 切换配对、或活动/历史任务代次变化时清除内存草稿，避免旧草稿覆盖新任务参数或默认持仓估算。
+  useEffect(() => {
+    setScopedDraft(null);
     setFormError(null);
+  }, [pair.id, currentMarker]);
+
+  const draft = scopedDraft && scopedDraft.pairId === pair.id && scopedDraft.marker === currentMarker
+    ? scopedDraft.value
+    : null;
+  const draftCandidate = draft ? candidates.find(c => c.symbol === draft.symbol) ?? null : null;
+  const defaultSymbol = resolveDefaultUnwindSymbol({ pairId: pair.id, candidates, recentTasks, prefs });
+  const selectedCandidate = draftCandidate ?? candidates.find(c => c.symbol === defaultSymbol) ?? candidates[0] ?? null;
+  const symbolTaskId = selectedCandidate ? (recentTasks.find(t => t.symbol === selectedCandidate.symbol)?.id ?? null) : null;
+  const resolved = resolveUnwindDraft({ pairId: pair.id, candidate: selectedCandidate, recentTasks, prefs });
+  const form = (draft && (!selectedCandidate || draft.symbol === selectedCandidate.symbol)) ? draft : resolved.draft;
+  const isDefault = !selectedCandidate || unwindDraftEquals(form, defaultUnwindDraft(selectedCandidate));
+  const edit = (patch: Partial<UnwindDraft>) => {
+    const nextDraft: UnwindDraft = { ...form, ...patch, symbol: selectedCandidate?.symbol ?? form.symbol };
+    setScopedDraft({ pairId: pair.id, marker: currentMarker, value: nextDraft });
+    setFormError(null);
+    if (data && selectedCandidate) {
+      commitPrefs(base => saveSymbolUnwindPrefs(base, pair.id, nextDraft, symbolTaskId, latestPairTaskId));
+    }
+  };
+  const resetToDefault = () => {
+    if (!selectedCandidate) return;
+    const nextDraft = defaultUnwindDraft(selectedCandidate);
+    setScopedDraft(null);
+    setFormError(null);
+    if (data) {
+      commitPrefs(base => (symbolTaskId
+        ? saveSymbolUnwindPrefs(base, pair.id, nextDraft, symbolTaskId, latestPairTaskId)
+        : clearSymbolUnwindPrefs(base, pair.id, selectedCandidate.symbol, latestPairTaskId)));
+    }
   };
 
   const hasOpenAdl = Boolean(adl?.incident || data?.hasOpenAdl);
@@ -225,7 +303,8 @@ export function PairUnwindPanel({
 
   const submitPreviewAndStart = async () => {
     if (busyRef.current || stale || startBlocked) return;
-    const body = parseUnwindPreviewBody(pair.id, { ...form, symbol: selectedCandidate?.symbol ?? form.symbol });
+    const effectiveDraft: UnwindDraft = { ...form, symbol: selectedCandidate?.symbol ?? form.symbol };
+    const body = parseUnwindPreviewBody(pair.id, effectiveDraft);
     if ('error' in body) { setFormError(body.error); return; }
 
     busyRef.current = true;
@@ -242,7 +321,10 @@ export function PairUnwindPanel({
       await requests.run(`unwind-start:${pair.id}`, preview.previewId, requestId =>
         api('/api/aster/unwind/start', { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }));
       if (dialog.isAlive()) {
-        setDraft(null);
+        if (data && selectedCandidate) {
+          commitPrefs(base => saveSymbolUnwindPrefs(base, pair.id, effectiveDraft, symbolTaskId, latestPairTaskId));
+        }
+        setScopedDraft(null);
         void live.refresh();
         onChanged();
       }
@@ -281,7 +363,10 @@ export function PairUnwindPanel({
             value={selectedCandidate?.symbol ?? ''} disabled={busy || !candidates.length}
             onChange={event => {
               const next = candidates.find(c => c.symbol === event.target.value) ?? null;
-              setDraft(defaultUnwindDraft(next));
+              if (next && data) {
+                commitPrefs(base => saveLastUnwindSymbol(base, pair.id, next.symbol, latestPairTaskId));
+              }
+              setScopedDraft(null);
               setFormError(null);
             }}>
             {candidates.length
@@ -385,6 +470,11 @@ export function PairUnwindPanel({
         <button type="submit" className="button primary" data-slot="button" data-unwind-preview={pair.id}
           disabled={busy || stale || Boolean(startBlocked)} title={startBlocked ?? undefined}>
           {busy ? '正在获取实时盘口…' : '预览并启动拆单'}
+        </button>
+        <button type="button" className="button secondary" data-slot="button" data-unwind-reset={pair.id}
+          disabled={busy || !selectedCandidate || isDefault} title="恢复按当前持仓估算的默认参数"
+          onClick={resetToDefault}>
+          恢复默认
         </button>
       </div>
     </form>}

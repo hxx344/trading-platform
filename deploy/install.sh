@@ -121,6 +121,7 @@ config_backup_names=()
 config_backup_present=()
 restore_failed=0
 dex_keys_applied=0
+dex_candidate_restart=0
 # What the backup undoes, for the messages: 导入, 设置密码 or both.
 backup_what=''
 interrupted=0
@@ -136,6 +137,18 @@ mark_dex_restart() {
   if [[ "$TEST_MODE" != 1 && ( -f "$STATE/dex" || -f "$candidate/dex" || -f "$UNIT_DIR/$DEX.service" ) ]]; then
     : >"$APP_DIR/.restarting-dex" && sync "$APP_DIR/.restarting-dex" "$APP_DIR" || return 1
   fi
+}
+stop_unrestored_dex() {
+  ((dex_candidate_restart)) || return 0
+  local state pid stopped=0
+  if steady systemctl stop "$DEX"; then stopped=1; fi
+  state=$(systemctl show -p ActiveState --value "$DEX") || state=''
+  pid=$(systemctl show -p MainPID --value "$DEX") || pid=''
+  [[ "$state" =~ ^[a-z-]+$ ]] || state='未知'
+  [[ "$pid" =~ ^[0-9]+$ ]] || pid='未知'
+  if ((stopped)) && [[ "$state" == inactive && "$pid" == 0 ]]; then
+    log '已停止候选 DEX 服务，确认没有主进程。'
+  else log "未能确认候选 DEX 服务已停止（ActiveState=$state，MainPID=$pid），请立即核实 trading-platform-dex.service 的状态。"; fi
 }
 restore_import() {
   ((restore_failed == 0)) || return 1
@@ -156,6 +169,7 @@ restore_import() {
     done
     if ((${#failed[@]})); then
       restore_failed=1
+      stop_unrestored_dex
       printf '恢复%s前的配置失败：%s。原件已保留在 %s，请以 root 检查并恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
       return 1
     fi
@@ -173,9 +187,10 @@ restore_import() {
     else failed+=("$backup_dir/.dex-keys.original"); fi
     dex_keys_applied=0
   fi
-  if ((${#failed[@]} == 0)); then log "已恢复${backup_what}前的配置文件。"; return 0; fi
+  if ((${#failed[@]} == 0)); then dex_candidate_restart=0; log "已恢复${backup_what}前的配置文件。"; return 0; fi
   restore_failed=1
-  printf '恢复%s前的配置失败：%s。完整原件及文件清单已保留在 %s，请以 root 检查并恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
+  stop_unrestored_dex
+  printf '恢复%s前的配置失败：%s。恢复目录已保留在 %s，请以 root 核对原件与清单后恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
   return 1
 }
 usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -415,7 +430,12 @@ trap 'exit 130' INT TERM HUP
 # ---- 1. 校验清单与程序包 ----------------------------------------------------------
 # Changing only the password or the heartbeat keeps the installed release: nothing is downloaded and the program does
 # not change. An installed release from before the heartbeat existed cannot switch it, so that case takes the latest.
-installed_sha=$(cat "$APP_DIR/current/.package-sha256" 2>/dev/null || true)
+installed_root="$APP_DIR/current"
+if ((dex_keys_change)) && [[ -z "$version$package_dir" && ! -f "$CONF_DIR/config.json" && ! -d "$installed_root" && -f "$APP_DIR/.deployment/current" ]]; then
+  installed_root=$(cat -- "$APP_DIR/.deployment/current") || fail '无法读取已部署的程序目录'
+  [[ "$installed_root" == "$APP_DIR/releases/"* && -d "$installed_root" && "$(readlink -f -- "$installed_root")" == "$installed_root" ]] || fail '部署记录中的程序目录不可用，已保留原配置与数据'
+fi
+installed_sha=$(cat "$installed_root/.package-sha256" 2>/dev/null || true)
 keep_installed=0
 if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
   if ((set_password)) || { ((watch_change)) && [[ -f "$APP_DIR/current/src/service/watch-config.ts" ]]; } ||
@@ -425,7 +445,7 @@ if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
   # Turning it off never changes the release: on one from before the module there is nothing to remove.
   if ((unset_mev)); then keep_installed=1; fi
   # The venue accounts follow the same rule: keep the installed release when it can hold them, removal never moves it.
-  if ((set_dex_keys)); then if [[ -f "$APP_DIR/current/src/dex/keys-setup.ts" ]]; then keep_installed=1; else keep_installed=0; fi; fi
+  if ((set_dex_keys)); then if [[ -f "$installed_root/src/dex/keys-setup.ts" ]]; then keep_installed=1; else keep_installed=0; fi; fi
   if ((unset_dex_keys)); then keep_installed=1; fi
 fi
 if ((keep_installed)); then
@@ -454,6 +474,7 @@ if [[ -L "$APP_DIR/current" ]]; then
   [[ "$target" == "$APP_DIR/releases/"* && -d "$target" ]] && previous_dir=$target
 fi
 if ((keep_installed)); then
+  if [[ "$installed_root" != "$APP_DIR/current" ]]; then previous_dir=$installed_root; fi
   [[ -n "$previous_dir" && "$(cat "$previous_dir/.package-sha256" 2>/dev/null)" == "$expected" ]] || fail '找不到当前已装版本的目录，请加 --version 或 --package 指定要用的版本'
   release_dir=$previous_dir
 fi
@@ -872,8 +893,12 @@ if ((import_workbench)); then
   ) || fail '从工作台导入配置失败'
 fi
 # A first setup without an import starts on a config with no pairs, so the page is up to import them from.
+keep_unconfigured=0
 if [[ ! -e "$CONF_DIR/config.json" && ! -L "$CONF_DIR/config.json" ]]; then
-  if [[ -e "$CONF_DIR/secrets.json" || -L "$CONF_DIR/secrets.json" ]]; then
+  if ((dex_keys_change)) && [[ -e "$APP_DIR/current" || -L "$APP_DIR/current" || -e "$APP_DIR/.deployment" || -L "$APP_DIR/.deployment" ]]; then
+    keep_unconfigured=1
+    log '已有部署，单独设置场所账户时保留缺失的主配置。'
+  elif [[ -e "$CONF_DIR/secrets.json" || -L "$CONF_DIR/secrets.json" ]]; then
     log "$CONF_DIR/secrets.json 已存在但没有 config.json，未生成空配置；请先确认它的内容。"
   elif compgen -G "$DATA_DIR/executor*.sqlite" >/dev/null; then
     # A service that ran before and lost its config would start with no pairs and disable every pair it knew.
@@ -983,7 +1008,7 @@ fi
 # ---- 4. 校验配置 ----------------------------------------------------------------------
 STATE="$APP_DIR/.deployment"
 RECORDS="$APP_DIR/.deployments"
-as_root_dir "$RECORDS" 700
+if ((!keep_unconfigured)); then as_root_dir "$RECORDS" 700; fi
 candidate="$work_dir/candidate"
 mkdir -m 700 "$candidate"
 switch_link() { # real directory, link in the root-owned application directory
@@ -999,13 +1024,13 @@ save_record() {
 }
 # An explicitly restored monolith may have been activated by its own installer, which predates our record.
 external_legacy=0
-if [[ -d "$STATE" && -n "$previous_dir" && "$previous_dir" != "$(read_value "$STATE/current")" &&
+if ((!keep_unconfigured)) && [[ -d "$STATE" && -n "$previous_dir" && "$previous_dir" != "$(read_value "$STATE/current")" &&
       ! -f "$previous_dir/.executor-sha256" && ! -e "$APP_DIR/.restarting-executor" ]] &&
    grep -qF "$APP_DIR/current/src/service/main.ts" "$UNIT_FILE" &&
    { [[ "$TEST_MODE" == 1 ]] || { systemctl is-active --quiet "$SERVICE" && ! systemctl is-active --quiet "$SERVICE-control"; }; }; then
   external_legacy=1
 fi
-if [[ ! -d "$STATE" ]] || ((external_legacy)); then
+if ((!keep_unconfigured)) && { [[ ! -d "$STATE" ]] || ((external_legacy)); }; then
   initial="$work_dir/previous"
   mkdir -m 700 "$initial"
   printf '%s\n' "$previous_dir" >"$initial/current"
@@ -1063,7 +1088,6 @@ config_hash() {
 }
 node_identity="$NODE_BIN $(stat -Lc '%d:%i:%s:%Y:%Z' "$NODE_BIN")"
 applied=''
-keep_unconfigured=0
 if ((configured)); then
   applied=$(config_hash)
   printf '%s\n' "$expected" "$applied" "$node_identity" >"$candidate/check-key"
@@ -1080,7 +1104,7 @@ if ((configured)); then
   # A new password ends the sessions and revokes every read-only token (docs/mcp.md 8.4); the service refuses them as
   # soon as the file is gone and never writes it back.
   if ((set_password)); then rm -f "$DATA_DIR/http-session" "$DATA_DIR/read-token.json"; fi
-elif [[ -n "$previous_dir" || -L "$APP_DIR/current" ]]; then
+elif ((keep_unconfigured)) || [[ -n "$previous_dir" || -L "$APP_DIR/current" ]]; then
   log '尚无 config.json，已保留当前程序、服务及数据。'
   ((dex_keys_change)) || exit 0
   keep_unconfigured=1
@@ -1346,7 +1370,7 @@ activate() {
         changes+=('DEX 价差库已交回执行服务')
       fi
     fi
-    rm -f "$UNIT_DIR/$DEX.service" "$APP_DIR/dex" "$APP_DIR/dex.env" "$APP_DIR/.restarting-dex" || return 1
+    rm -f "$UNIT_DIR/$DEX.service" "$APP_DIR/dex" "$APP_DIR/dex.env" "$APP_DIR/.restarting-dex" "$APP_DIR/.dex-loaded-generation" || return 1
     changes_unit=1
   fi
   # Persist a requested restart before changing its files. This covers interruption during rollback even when
@@ -1446,10 +1470,11 @@ activate() {
       changes+=('DEX 价差库已移到独立服务')
       action_dex=start
     elif ! systemctl is-active --quiet "$DEX"; then action_dex=start
-    elif ((change_dex)) || ! running_from "$DEX" "$dex" || ! probe_dex "$target" "$dex"; then action_dex=restart; fi
+    elif ((change_dex)) || ! running_from "$DEX" "$dex" || ! probe_dex "$target" "$dex" ||
+        { dex_unit_takes_keys "$to/dex.service" && ! dex_received_keys; }; then action_dex=restart; fi
     if [[ -n "$action_dex" ]]; then
       steady systemctl reset-failed "$DEX" 2>/dev/null || true
-      steady systemctl restart "$DEX" && healthy_dex "$target" "$dex" || return 1
+      restart_checked_dex "$target" "$dex" "$to/dex.service" || return 1
       rm -f "$APP_DIR/.restarting-dex" || return 1
       changes+=("DEX 价差服务已$([[ $action_dex == start ]] && echo 启动 || echo 重启)")
     else skipped+=('DEX 价差服务（运行正常）'); fi
@@ -1476,31 +1501,65 @@ report_dex_keys() {
     if ((dex_keys_changed)); then log 'DEX 价差场所账户已去掉'; else log 'DEX 价差场所账户（本来就没有）'; fi
   fi
 }
-dex_received_keys() {
-  local pid
+dex_file_generation() {
+  plain_or_absent "$DEX_KEYS_FILE" || return 1
+  if [[ -f "$DEX_KEYS_FILE" ]]; then LC_ALL=C TZ=UTC stat -c '%d:%i:%s:%y:%z' -- "$DEX_KEYS_FILE"
+  else printf 'absent\n'; fi
+}
+dex_unit_takes_keys() {
+  grep -Fxq -e "EnvironmentFile=-$DEX_KEYS_FILE" -e "EnvironmentFile=$DEX_KEYS_FILE" -- "$1"
+}
+dex_received_keys() { # check or remember the exact process and file verified after restart
+  local mode=${1:-check} pid stamp
   pid=$(systemctl show -p MainPID --value "$DEX") && [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  "$NODE_BIN" --input-type=module - "$pid" "$DEX_KEYS_FILE" <<'JS'
+  stamp=$(dex_file_generation) || return 1
+  "$NODE_BIN" --input-type=module - "$pid" "$DEX_KEYS_FILE" "$stamp" >"$work_dir/dex-loaded-generation" <<'JS' || return 1
 import { existsSync, readFileSync } from 'node:fs';
 try {
-  const [pid, file] = process.argv.slice(2);
+  const [pid, file, stamp] = process.argv.slice(2);
   const received = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter(item => item.startsWith('TP_DEX_KEYS='));
-  process.exitCode = existsSync(file) ? Number(received.length !== 1 || received[0] + '\n' !== readFileSync(file, 'utf8')) : Number(received.length !== 0);
+  if (existsSync(file) ? received.length !== 1 || received[0] + '\n' !== readFileSync(file, 'utf8') : received.length !== 0) throw new Error();
+  const proc = readFileSync(`/proc/${pid}/stat`, 'utf8'), boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  const started = proc.slice(proc.lastIndexOf(') ') + 2).split(' ')[19];
+  if (!/^\d+$/.test(started) || !boot) throw new Error();
+  process.stdout.write(JSON.stringify([boot, pid, started, stamp]));
 } catch { process.exitCode = 1; }
 JS
+  [[ "$(dex_file_generation)" == "$stamp" && "$(systemctl show -p MainPID --value "$DEX")" == "$pid" ]] || return 1
+  if [[ "$mode" == remember ]]; then
+    [[ "$stamp" == "$2" ]] && put_file "$work_dir/dex-loaded-generation" "$APP_DIR/.dex-loaded-generation" 600
+  else cmp -s -- "$work_dir/dex-loaded-generation" "$APP_DIR/.dex-loaded-generation"; fi
+}
+restart_checked_dex() {
+  local before=''
+  [[ -f "$3" && -r "$3" ]] || return 1
+  if dex_unit_takes_keys "$3"; then before=$(dex_file_generation) || return 1; else [[ $? == 1 ]] || return 1; fi
+  if ((dex_keys_applied)); then dex_candidate_restart=1; fi
+  steady systemctl restart "$DEX" && healthy_dex "$1" "$2" || return 1
+  if [[ -z "$before" ]]; then
+    # An earlier release can run while an account file is retained for a subsequent upgrade.
+    rm -f -- "$APP_DIR/.dex-loaded-generation"
+  else
+    dex_received_keys remember "$before"
+  fi
 }
 refresh_installed_dex() {
   steady systemctl reset-failed "$DEX" 2>/dev/null || true
-  steady systemctl restart "$DEX" && healthy_dex "$1" "$1" && dex_received_keys && rm -f -- "$APP_DIR/.restarting-dex"
+  restart_checked_dex "$1" "$1" "$UNIT_DIR/$DEX.service" && rm -f -- "$APP_DIR/.restarting-dex"
 }
 if ((keep_unconfigured)); then
   # No replacement deployment can be prepared. Operate only on the account file and the installed DEX generation.
   dex_pin=''
+  legacy_dex_unit=0
   if [[ "$TEST_MODE" != 1 ]]; then
     dex_status=$(systemctl show -p ActiveState --value "$DEX") || { [[ $? == 4 && ! -e "$UNIT_DIR/$DEX.service" ]] && dex_status=inactive || fail '无法核实 DEX 服务状态'; }
     case "$dex_status" in
       active|activating|reloading)
         dex_pin=$(readlink -f -- "$APP_DIR/dex") && [[ "$dex_pin" == "$APP_DIR/releases/"* && -f "$dex_pin/src/dex/probe.ts" ]] || fail '无法核实当前 DEX 程序，已保留原账户'
-        if ((!dex_keys_changed)) && [[ ! -e "$APP_DIR/.restarting-dex" ]] && dex_received_keys; then dex_pin=''; fi ;;
+        [[ -f "$UNIT_DIR/$DEX.service" && -r "$UNIT_DIR/$DEX.service" ]] || fail '无法核实已安装的 DEX 服务单元'
+        if dex_unit_takes_keys "$UNIT_DIR/$DEX.service"; then legacy_dex_unit=0
+        elif [[ $? == 1 ]]; then legacy_dex_unit=1; else fail '无法读取当前 DEX 场所账户投递设置'; fi
+        if ((!dex_keys_changed)) && [[ ! -e "$APP_DIR/.restarting-dex" ]] && { ((legacy_dex_unit)) || dex_received_keys; }; then dex_pin=''; fi ;;
       inactive|failed) ;;
       *) fail "DEX 服务正在切换状态（$dex_status），请稍后重试" ;;
     esac
@@ -1508,7 +1567,8 @@ if ((keep_unconfigured)); then
   if apply_dex_keys && { [[ -z "$dex_pin" ]] || refresh_installed_dex "$dex_pin"; }; then
     dex_keys_applied=0
     report_dex_keys
-    if [[ -n "$dex_pin" ]]; then log '已确认当前 DEX 进程重新读取了场所账户。'; fi
+    if ((legacy_dex_unit)); then log '当前 DEX 单元尚不支持场所账户投递，已保留指定的文件状态。'
+    elif [[ -n "$dex_pin" ]]; then log '已确认当前 DEX 进程重新读取了场所账户。'; fi
     exit 0
   fi
   restore_import || fail '未能完整恢复原 DEX 账户，已保留恢复目录'

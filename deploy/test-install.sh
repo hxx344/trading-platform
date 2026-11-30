@@ -588,6 +588,71 @@ printf '3456789\n\n\n' | TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/var2" run --s
 check '已装但主配置缺失时，单独预置账户并保留程序与部署记录' '[[ $status -eq 0 && ! -e "$tmp/etc2/config.json" && "$(readlink "$TP_APP_DIR/current")" == "$kept" && "$(readlink "$TP_APP_DIR/.deployment")" == "$recorded" ]] && grep -q "^TP_DEX_KEYS=" "$TP_DEX_CONF_DIR/keys.env"'
 TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/var2" run --unset-dex-keys && status=0 || status=$?
 check '主配置缺失时显式撤销账户，保留已有数据' '[[ $status -eq 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" && ! -e "$tmp/etc2/config.json" && -f "$tmp/var2/executor-live.sqlite" ]] && grep -q "DEX 价差场所账户已去掉" "$tmp/out"'
+mkdir "$tmp/no-main-data"
+for hidden in current .deployment; do
+  mv -- "$TP_APP_DIR/$hidden" "$tmp/hidden-deployment-marker"
+  for option in --set-dex-keys --unset-dex-keys; do
+    if [[ $option == --set-dex-keys ]]; then
+      printf '3456789\n\n\n' | TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/no-main-data" run "$option" --dex-keys-stdin && status=0 || status=$?
+    else TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/no-main-data" run "$option" && status=0 || status=$?; fi
+    check "$option 在只剩一份部署标记且配置、密钥、库全部缺失时保留缺失状态" '[[ $status -eq 0 && ! -L "$TP_APP_DIR/$hidden" && ! -e "$tmp/etc2/config.json" && ! -e "$tmp/etc2/secrets.json" ]] && { [[ $option == --set-dex-keys && -s "$TP_DEX_CONF_DIR/keys.env" ]] || [[ $option == --unset-dex-keys && ! -e "$TP_DEX_CONF_DIR/keys.env" ]]; }'
+  done
+  mv -- "$tmp/hidden-deployment-marker" "$TP_APP_DIR/$hidden"
+done
+
+# Keep the full installer in test mode. Only the existing DEX status branch uses this isolated service model.
+fault_bin="$tmp/dex-rollback-bin"; mkdir "$fault_bin"
+awk '
+  /^healthy_dex\(\) \{$/ { print; print "  return 1"; health++; next }
+  /^if \(\(keep_unconfigured\)\); then$/ { missing=1 }
+  missing && /^  if \[\[ "\$TEST_MODE" != 1 \]\]; then$/ { print "  if true; then"; status++; missing=0; next }
+  { print }
+  END { if (health != 1 || status != 1) exit 1 }
+' "$install_sh" >"$tmp/dex-rollback-installer.sh"
+cat >"$fault_bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+set -eu
+d=$TP_CI_DEX_FAULT
+case "$1" in
+  show) case "$3" in ActiveState) cat "$d/state";; MainPID) cat "$d/pid";; *) exit 1;; esac ;;
+  reset-failed) ;;
+  restart) echo active >"$d/state"; echo 202 >"$d/pid"; cp -- "$TP_DEX_CONF_DIR/keys.env" "$d/loaded"; touch "$d/fail-restore" ;;
+  stop) touch "$d/stop"; [[ ${d##*/} != stop-error ]] || exit 1; echo inactive >"$d/state"; echo 0 >"$d/pid" ;;
+  *) exit 1 ;;
+esac
+SH
+cat >"$fault_bin/mv" <<'SH'
+#!/usr/bin/env bash
+if [[ ${!#} == "$TP_DEX_CONF_DIR/keys.env" && -f "$TP_CI_DEX_FAULT/fail-restore" ]]; then exit 1; fi
+exec /usr/bin/mv "$@"
+SH
+cat >"$fault_bin/sync" <<'SH'
+#!/usr/bin/env bash
+if [[ $# == 3 && $1 == "$TP_APP_DIR"/.config-recovery.*/.dex-keys ]]; then printf '%s\n' "${1%/*}" >"$TP_CI_DEX_FAULT/backup"; fi
+if [[ ${TP_CI_DEX_FAULT##*/} == inactive && $# == 1 && $1 == "$TP_DEX_CONF_DIR" ]]; then touch "$TP_CI_DEX_FAULT/fail-restore"; exit 1; fi
+exec /usr/bin/sync "$@"
+SH
+chmod 700 "$fault_bin/"{systemctl,mv,sync}
+for fault in active inactive stop-error; do
+  fault_dir="$tmp/$fault"; mkdir "$fault_dir"; cp -p -- "$tmp/keys.set" "$TP_DEX_CONF_DIR/keys.env"
+  if [[ $fault == inactive ]]; then echo inactive >"$fault_dir/state"; echo 0 >"$fault_dir/pid"
+  else echo active >"$fault_dir/state"; echo 101 >"$fault_dir/pid"; fi
+  printf '1234567\n\n\n' | PATH="$fault_bin:$PATH" TP_CI_DEX_FAULT="$fault_dir" TP_CONF_DIR="$tmp/etc2" TP_DATA_DIR="$tmp/no-main-data" \
+    bash "$tmp/dex-rollback-installer.sh" --set-dex-keys --dex-keys-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  retained=$(cat "$fault_dir/backup")
+  check "账户原件恢复失败（$fault）时报告目录并保留完整私有原件" '[[ $status -ne 0 && $(stat -c %a "$retained") == 700 ]] && grep -Fq "$retained" "$tmp/out" && cmp -s "$tmp/keys.set" "$retained/.dex-keys.original"'
+  case "$fault" in
+    active) check '回滚失败终止已载入候选账户的进程' 'cmp -s "$fault_dir/loaded" "$TP_DEX_CONF_DIR/keys.env" && ! cmp -s "$fault_dir/loaded" "$tmp/keys.set" && [[ -f "$fault_dir/stop" && $(cat "$fault_dir/pid") == 0 ]] && grep -q "已停止候选 DEX 服务" "$tmp/out"' ;;
+    inactive) check '原来已停的 DEX 不被启动或干预' '[[ ! -e "$fault_dir/loaded" && ! -e "$fault_dir/stop" && $(cat "$fault_dir/state") == inactive ]]' ;;
+    stop-error) check '停止失败如实报告候选仍未确认停止' '[[ -f "$fault_dir/stop" && $(cat "$fault_dir/state") == active ]] && grep -q "未能确认候选 DEX 服务已停止（ActiveState=active，MainPID=202）" "$tmp/out" && ! grep -q "已停止候选 DEX 服务" "$tmp/out"' ;;
+  esac
+  mv -- "$retained" "$fault_dir/retained"
+done
+rm -f -- "$TP_DEX_CONF_DIR/keys.env"
+fresh="$tmp/fresh-dex"; mkdir "$fresh"
+printf '3456789\n\n\n' | TP_APP_DIR="$fresh/opt" TP_CONF_DIR="$fresh/etc" TP_DEX_CONF_DIR="$fresh/dex" TP_DATA_DIR="$fresh/data" \
+  TP_UNIT_FILE="$fresh/unit.service" TP_IMPORT_DIR="$fresh/import" TP_UPDATE_DIR="$fresh/update" run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
+check '全新程序目录可首次安装并同时设置 DEX 账户' '[[ $status -eq 0 && -L "$fresh/opt/current" && -f "$fresh/etc/config.json" && -f "$fresh/etc/secrets.json" && -s "$fresh/dex/keys.env" ]]'
 
 # Login password: one line on stdin outside a terminal; only the digest lands, private, and older page sessions go.
 printf 'test-password-123\n' | run --set-password && status=0 || status=$?

@@ -484,6 +484,16 @@ cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$dex_now/environ" | grep '^TP
 key_identity=$(stat -c '%i:%z' "$dex_conf/keys.env")
 printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 [[ $(pid "$dex") == "$dex_now" && $(stat -c '%i:%z' "$dex_conf/keys.env") == "$key_identity" ]]
+# The DEX guards the inode as well as the bytes. Replacing it externally requires exactly one verified restart.
+install -m 600 "$dex_conf/keys.env" "$dex_conf/equivalent"; mv -Tf "$dex_conf/equivalent" "$dex_conf/keys.env"
+[[ $(stat -c '%i:%z' "$dex_conf/keys.env") != "$key_identity" ]]
+printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+dex_after_replacement=$(pid "$dex")
+[[ $dex_after_replacement != "$dex_now" && $(stat -c '%U:%a' "$app/.dex-loaded-generation") == root:600 ]]
+journalctl --sync
+journalctl -q -u "$dex" "_PID=$dex_after_replacement" --no-pager -o cat | grep -Fq '场所账户：已取到 1 个场所'
+printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+[[ $(pid "$dex") == "$dex_after_replacement" && $(pid "$service") == "$executor_pid" ]]
 printf '[Service]\nExecStartPre=/usr/bin/test -f %s/keys.env\n' "$dex_conf" >"$unitdir/$dex.service.d/ci-require-keys.conf"
 systemctl daemon-reload
 if bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1; then echo 'Failed DEX reload reported success' >&2; exit 1; fi
@@ -541,6 +551,29 @@ grep -q '已回退到 v99.1.13 并确认运行正常' "$fixture/out"
 dex_probe "$app/dex"
 assert_page v99.1.13
 cp "$fixture/good-dex" "$source/src/dex/main.ts"
+echo 'A configured instance repairs metadata-only drift; a legacy unit works without certifying delivery'
+printf '4567890\n\n\n' | bash "$root/deploy/install.sh" --package "$fixture/release-13" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+dex_before=$(pid "$dex"); key_identity=$(stat -c '%i:%z' "$dex_conf/keys.env")
+chmod 600 "$dex_conf/keys.env"
+[[ $(stat -c '%i:%z' "$dex_conf/keys.env") != "$key_identity" ]]
+install_release 13
+dex_now=$(pid "$dex")
+[[ $dex_now != "$dex_before" && $(pid "$control") == "$control_pid" && $(pid "$service") == "$executor_pid" ]]
+install_release 13
+[[ $(pid "$dex") == "$dex_now" ]]
+cp -- "$source/deploy/$dex.service" "$fixture/modern-dex.service"
+sed -i '/^EnvironmentFile=.*\/keys\.env$/d; s/ --keys-file [^ ]*\/keys\.env$//' "$source/deploy/$dex.service"
+build 93
+install_release 93
+dex_legacy=$(pid "$dex")
+[[ -s "$dex_conf/keys.env" && ! -e "$app/.dex-loaded-generation" && $dex_legacy != "$dex_now" ]]
+if tr '\0' '\n' <"/proc/$dex_legacy/environ" | grep -q '^TP_DEX_KEYS='; then echo 'Old unit received unsupported account data' >&2; exit 1; fi
+install_release 93
+[[ $(pid "$dex") == "$dex_legacy" ]]
+cp -- "$fixture/modern-dex.service" "$source/deploy/$dex.service"
+install_release 13
+cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep '^TP_DEX_KEYS=')
+bash "$root/deploy/install.sh" --package "$fixture/release-13" --unset-dex-keys >"$fixture/out" 2>&1
 fi
 
 if runs execution; then

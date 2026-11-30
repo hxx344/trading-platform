@@ -444,7 +444,9 @@ if part_is 7; then
 if [[ $part == 7 ]]; then
   TP_WORKBENCH_ENV="$tmp/wb/workbench.env" prepare --package "$tmp/a" --import-workbench
   TP_WORKBENCH_ENV="$tmp/wb/workbench.env" prepare --package "$tmp/a" --import-workbench --oil
-  grep -q "\"wb-gold\"" "$TP_CONF_DIR/config.json" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json" || { printf '前置步骤没有导入配对与原油账户\n'; exit 1; }
+  if ! { grep -q "\"wb-gold\"" "$TP_CONF_DIR/config.json" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"; }; then
+    printf '前置步骤没有导入配对与原油账户\n'; exit 1
+  fi
   cp "$TP_CONF_DIR/config.json" "$tmp/config.before"
 fi
 run --package "$tmp/a" --monitor && status=0 || status=$?

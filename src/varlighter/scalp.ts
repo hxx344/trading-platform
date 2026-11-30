@@ -22,6 +22,8 @@ export const SCALP_HOURS_MAX = 72;
 /** 回放结束时最后一行距今超过这么久就当不知道价（录制每 60 秒至少一条关键帧，第 30.2 节）。 */
 export const SCALP_STALE_MS = 65_000;
 export const SCALP_TRADES_SHOWN = 200;
+/** 两条腿合计读入的逐笔行数上限：每行 24 字节，约 240 MB；工作线程与实盘同一个 DEX 进程，超过就拒绝、请缩短小时数。 */
+export const SCALP_ROWS_MAX = 10_000_000;
 
 const RANGES: Record<Exclude<keyof ScalpParams, 'exit'>, [min: number, max: number, label: string]> = {
   triggerBps: [0.5, 200, '开仓阈值（基点）'], exitBps: [0.5, 200, '平仓阈值（基点）'], windowMs: [100, 10_000, '判断窗口（毫秒）'], latencyMs: [0, 5000, '下单延迟（毫秒）'],
@@ -129,8 +131,8 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
     const t = lead.t[i]!;
     if (t > to) break;
     if (t < busyUntil) continue;
+    if (t > to - p.latencyMs) continue; // 撮合会落在回放区间之外（to 之后没有数据）：不再开、平或反手，持仓留到期末平
     if (pos && t - pos.at >= hold) { close(t, 'timeout'); continue; }
-    if (!pos && t > to - p.latencyMs) continue; // 撮合落在回放区间之外的不再开
     const a1 = scalpTop(lead, t), a0 = scalpTop(lead, t - p.windowMs), e1 = scalpTop(ent, t), e0 = scalpTop(ent, t - p.windowMs);
     if (!a1 || !a0 || !e1 || !e0) { unknown++; continue; }
     const move = (a1.mid - a0.mid) / a0.mid * 10_000, dir = Math.sign(move);
@@ -158,9 +160,9 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   }
   const open = pos as { dir: number; px: number; at: number } | null;
   if (open) {
-    // 回放结束：按 to 及以前最后一行平掉（「期末」）；这一行是断点就记为没能平掉。
-    const last = Math.min(to, ent.n ? ent.t[ent.n - 1]! : to), j = indexAt(ent, last);
-    if (j >= 0 && !Number.isNaN(ent.bid[j]!) && !Number.isNaN(ent.ask[j]!) && last >= open.at) record(last, open.dir > 0 ? ent.bid[j]! : ent.ask[j]!, 'end');
+    // 回放结束：按 to 时刻的一档平掉（「期末」），取价规则同 scalpTop；不知道价就记为没能平掉。
+    const fill = scalpTop(ent, to);
+    if (fill) record(Math.max(to, open.at), open.dir > 0 ? fill.bid : fill.ask, 'end');
     else unclosed = true;
   }
   const equity: { t: number; net: number }[] = [];

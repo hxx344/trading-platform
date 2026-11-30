@@ -45,6 +45,8 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
     /** 现用凭据一次成功的核对；at 是那次核对发出前的时刻。 */
     record(key: K, revision: number | undefined, at: number, requireValid: () => void): void { proof = { key, revision, at, requireValid }; },
     clear(): void { proof = null; },
+    /** 一次被取代、但比记住的成功更晚发出的明确拒绝：仍作废那次更早的成功（L209），不动失败状态。 */
+    clearOlder(key: K, at: number): void { if (proof && ctx.same(proof.key, key) && proof.at <= at) proof = null; },
     /** 登记一次现用凭据的核对在途，结束后自动撤下。 */
     track(key: K, verified: Promise<() => void>): void {
       const entry = { key, verified };

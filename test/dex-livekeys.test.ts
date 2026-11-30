@@ -196,6 +196,72 @@ test('Entropy 下单复用 60 秒内的授权核对：命中不查询、核对�
   } finally { engine.close(); }
 });
 
+test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败期间与停服后不补核；被取代的较晚拒绝也作废更早的成功', async t => {
+  const dir = temp(t, 'dex-agent-refresh-'), store = openVarLighterStore(path.join(dir, 'state.sqlite')), keys = createLiveKeysStore(dir);
+  keys.set('entropy', entropy());
+  let time = 1_000, calls = 0, mode: 'ok' | 'deny' | 'hold' = 'ok';
+  const held: Array<(deny: boolean) => void> = [];
+  const engine = createVarLighterEngine({ store, liveKeys: keys, now: () => time, signerProblem: () => null,
+    connect: () => ({ readyState: 3, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+    fetchImpl: async (_url, init) => {
+      const req = JSON.parse(String(init.body));
+      if (req.type === 'userRole') {
+        calls++;
+        let deny = mode === 'deny';
+        if (mode === 'hold') deny = await new Promise<boolean>(resolve => held.push(resolve));
+        if (deny) return Response.json({ role: 'missing' });
+      }
+      return agentResponse(req.type, ADDRESS) ?? assert.fail('仅允许离线授权核对');
+    } });
+  const forward = localDexForward(varLighterViews({ engine, error: null }), () => {});
+  const settings = (body: unknown) => forward.page({ method: 'POST', path: 'live/settings', query: [], body });
+  const enable = () => settings({ on: true, pairs: ['lighter:NVDA|entropy:NVDA'] });
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const tick = async () => { engine.entropyAgentTick(); await settle(); };
+  let open = true;
+  try {
+    engine.startStreams();
+    assert.equal((await enable()).status, 200);
+    assert.equal(calls, 1);
+    time += 29_999; await tick();
+    assert.equal(calls, 1, '未满 30 秒不补核');
+    time += 1; await tick();
+    assert.equal(calls, 2, '满 30 秒补核');
+    await tick();
+    assert.equal(calls, 2, '刚补核过不重复');
+
+    // 被取代的较晚拒绝：后台补核 R 在途时重新启用（S）取代它；R 先返回拒绝，更早记住的成功也不能再用。
+    const prepared = await engine.entropyAgentGuard();
+    time += 30_000; mode = 'hold';
+    await tick();
+    const later = enable(); await settle();
+    assert.equal(held.length, 2);
+    held[0]!(true); await settle();
+    assert.throws(prepared, /失效或过期/);
+    held[1]!(false);
+    assert.equal((await later).status, 200);
+    (await engine.entropyAgentGuard())();
+    mode = 'ok';
+
+    assert.equal((await settings({ on: false })).status, 200);
+    const off = calls;
+    time += 31_000; await tick();
+    assert.equal(calls, off, '实盘关着、没有 Entropy 持仓与测速时不补核');
+
+    assert.equal((await enable()).status, 200);
+    mode = 'deny'; time += 31_000; await tick();
+    const denied = calls;
+    time += 31_000; await tick();
+    assert.equal(calls, denied, '有待重试的失败时后台不补核');
+    mode = 'ok'; time += 61_000;
+    assert.equal((await enable()).status, 200);
+    engine.close(); open = false;
+    const closed = calls;
+    time += 31_000; await tick();
+    assert.equal(calls, closed, '停服后不补核');
+  } finally { if (open) engine.close(); }
+});
+
 test('实盘凭据：Lighter 字段严格解析，API 密钥编号与账户编号的保留值被拒', t => {
   const store = createLiveKeysStore(temp(t, 'dex-livekeys-a-'));
   const bad: [string, unknown, RegExp][] = [

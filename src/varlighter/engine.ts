@@ -592,7 +592,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
         requireValid();
       };
     }, error => {
-      if (!current()) return superseded();
+      if (!current()) {
+        if (active && error instanceof EntropyAgentDenied && revision === keyRevision.get('entropy')) agentProofs.clearOlder(key, startedAt);
+        return superseded();
+      }
       if (active) {
         agentProofs.clear();
         const attempts = agentFailure && sameAgent(agentFailure.key, key) ? agentFailure.attempts + 1 : 1;
@@ -621,13 +624,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     if (orderBencher?.activeVenue() === 'entropy') return true;
     if (!liveTrader) return false;
     const settings = liveTrader.settings();
-    return (settings.on && settings.pairs.some(pairUsesEntropy)) || liveTrader.active().some(p => pairUsesEntropy(p.symbol));
+    return (settings.on && settings.pairs.some(pairUsesEntropy)) || liveTrader.venueInUse('entropy');
   }
-  const agentRefreshTimer = setInterval(() => {
+  function agentRefreshTick(): void {
     const key = liveKeys?.read().keys.entropy;
     if (!key || traders || !running) return;
     if (entropyOrdersExpected()) refreshAgentProof(key);
-  }, AGENT_TICK_MS);
+  }
+  const agentRefreshTimer = setInterval(agentRefreshTick, AGENT_TICK_MS);
   agentRefreshTimer.unref?.();
   function venueProblem(venue: KeyVenue): string | null {
     if (venue !== 'entropy') return signerProblem();
@@ -2471,6 +2475,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       const key = liveKeys?.read().keys.entropy;
       return key ? checkEntropy(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)) : Promise.reject(new Error('没有 Entropy 凭据'));
     },
+    /** 测试用：立即执行一次后台补核检查（定时器每 AGENT_TICK_MS 执行的同一函数）。 */
+    entropyAgentTick: agentRefreshTick,
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,

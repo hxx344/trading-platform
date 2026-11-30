@@ -207,7 +207,7 @@ test('过渡数组没有核对水位时回查旧结清事件；无证据或水�
   } finally { db.close(); }
 });
 
-test('过渡库仅有逐笔人工结清事件时，只释放该编号', async t => {
+test('过渡库仅有逐笔结清事件时，无水位或水位落后都只释放该编号', async t => {
   const { make, legacyWrite, legacyRun, file } = recoveryFixture(t), base = BENCH_CLIENT_ID_BASE;
   const first = legacyRun(base + 1, 'filled'), second = legacyRun(base + 2, 'unknown', 'rh');
   legacyWrite(base + 2, [second, first]);
@@ -216,13 +216,17 @@ test('过渡库仅有逐笔人工结清事件时，只释放该编号', async t 
   const one = before.view().pending.find(item => item.clientId === base + 1)!;
   await before.settle({ ...one, confirm: String(one.clientId) });
   const db = new DatabaseSync(file);
-  try { db.prepare('DELETE FROM state WHERE key = ?').run(ORDER_BENCH_REVIEWED_KEY); }
-  finally { db.close(); }
-  const restored = make();
-  assert.equal(restored.view().legacy, undefined);
-  assert.equal(restored.liveBlock('lighter', 'NVDA'), null);
-  assert.ok(restored.liveBlock('rh', 'NVDA')?.attention);
-  assert.deepEqual(restored.view().pending.map(order => order.clientId), [base + 2]);
+  try {
+    for (const previous of [null, base]) {
+      if (previous === null) db.prepare('DELETE FROM state WHERE key = ?').run(ORDER_BENCH_REVIEWED_KEY);
+      else db.prepare('UPDATE state SET json = ? WHERE key = ?').run(JSON.stringify(previous), ORDER_BENCH_REVIEWED_KEY);
+      const restored = make();
+      assert.equal(restored.view().legacy, undefined);
+      assert.equal(restored.liveBlock('lighter', 'NVDA'), null);
+      assert.ok(restored.liveBlock('rh', 'NVDA')?.attention);
+      assert.deepEqual(restored.view().pending.map(order => order.clientId), [base + 2]);
+    }
+  } finally { db.close(); }
 });
 
 test('测速意图在发送前单独落盘，模拟进程退出、滚动历史、换账户和错标的都不能解封，原单零成交或人工结清可释放', async t => {

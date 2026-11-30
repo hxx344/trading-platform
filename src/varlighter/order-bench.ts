@@ -424,7 +424,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     let marker: unknown;
     try { marker = store.state<unknown>(ORDER_BENCH_REVIEWED_KEY); } catch { marker = undefined; }
     const invalidMarker = marker !== null && (!highWater(marker) || !hasLedger || marker > lastClientId);
-    const previousProof = hasLedger && (marker === null || invalidMarker) && lastClientId > BENCH_CLIENT_ID_BASE
+    // 过渡版本会写结清事件，但即使库里已有新版水位，也不会推进它。
+    const previousProof = hasLedger && (marker !== lastClientId || invalidMarker) && lastClientId > BENCH_CLIENT_ID_BASE
       ? readBenchSettlements(store.file) : null;
     const reviewed = Math.max(!invalidMarker && highWater(marker) ? marker : BENCH_CLIENT_ID_BASE,
       legacy?.knownHighWater ?? BENCH_CLIENT_ID_BASE, previousProof?.verified ?? BENCH_CLIENT_ID_BASE);

@@ -25,7 +25,15 @@ check() { if eval "$2"; then printf 'ok   %s\n' "$1"; else printf 'FAIL %s\n' "$
 run() { bash "$install_sh" "$@" >"$tmp/out" 2>&1; }
 # The packages built from modified copies are fixtures and their compression level is not under test: gzip -9 spends
 # over two seconds on each, mostly on the Lighter signer. The first package keeps the production packager as it is.
-fast_gzip() { [[ $(grep -c 'gzip -n -9' "$1/deploy/package.sh") == 1 ]] && sed -i 's/gzip -n -9/gzip -n -1/' "$1/deploy/package.sh"; }
+fast_gzip() {
+  [[ $(grep -c 'gzip -n -9' "$1/deploy/package.sh") == 1 ]] || { printf '%s 里的 gzip -n -9 不是恰好一处\n' "$1/deploy/package.sh" >&2; exit 1; }
+  sed -i 's/gzip -n -9/gzip -n -1/' "$1/deploy/package.sh"
+}
+# A step that a part run alone needs from an earlier part: its failure ends the run with the installer's output.
+prepare() { run "$@" || { printf '前置步骤失败：%s\n' "$*"; cat "$tmp/out"; exit 1; }; }
+# The venue account of the DEX checks in parts 4 and 6.
+dex_account=7654321
+dex_address=0x00000000000000000000000000000000000E0E0E
 
 bash "$root/deploy/package.sh" "$tmp/a" >/dev/null
 if part_is 1; then
@@ -142,8 +150,6 @@ run --package "$tmp/a" && status=0 || status=$?
 check '去掉 varLighter: false 后重新安装恢复 DEX 价差单元' '[[ $status -eq 0 && -f "$tmp/trading-platform-dex.service" && -L "$TP_APP_DIR/dex" && -f "$TP_APP_DIR/.deployment/dex" ]]'
 # Venue accounts for DEX live trading (docs/dexspread.md 12.13): three hidden lines, a root-only file outside the
 # service's directories, never echoed; a change moves only the DEX component key, removal needs nothing from the release.
-dex_account=7654321
-dex_address=0x00000000000000000000000000000000000E0E0E
 cp "$TP_APP_DIR/.deployment/dex-key" "$tmp/dex-key.none"; cp "$TP_APP_DIR/.deployment/executor-key" "$tmp/executor-key.none"
 run --package "$tmp/a" --dex-keys-stdin </dev/null && status=0 || status=$?
 check '--dex-keys-stdin 须和 --set-dex-keys 一起用' '[[ $status -ne 0 ]] && grep -q -- "须和 --set-dex-keys 一起使用" "$tmp/out"'
@@ -434,9 +440,11 @@ check '--options 在工作台没有期权密钥时跳过且不改配置' '[[ $st
 fi
 
 if part_is 7; then
-# Run alone, this part first reaches the configuration the pair and oil imports of part 2 leave behind.
+# Run alone, this part first reaches the configuration part 2 leaves behind: the pair, then the oil accounts.
 if [[ $part == 7 ]]; then
-  TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil
+  TP_WORKBENCH_ENV="$tmp/wb/workbench.env" prepare --package "$tmp/a" --import-workbench
+  TP_WORKBENCH_ENV="$tmp/wb/workbench.env" prepare --package "$tmp/a" --import-workbench --oil
+  grep -q "\"wb-gold\"" "$TP_CONF_DIR/config.json" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json" || { printf '前置步骤没有导入配对与原油账户\n'; exit 1; }
   cp "$TP_CONF_DIR/config.json" "$tmp/config.before"
 fi
 run --package "$tmp/a" --monitor && status=0 || status=$?
@@ -617,9 +625,9 @@ fi
 if part_is 6; then
 # Run alone, this part makes the venue account file that part 4 saves for the rollback faults below.
 if [[ ! -f "$tmp/keys.set" ]]; then
-  printf '7654321\n\n0x00000000000000000000000000000000000E0E0E\n' | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin
+  printf '%s\n\n%s\n' "$dex_account" "$dex_address" | prepare --package "$tmp/a" --set-dex-keys --dex-keys-stdin
   cp "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set"
-  run --package "$tmp/a" --unset-dex-keys </dev/null
+  prepare --package "$tmp/a" --unset-dex-keys </dev/null
 fi
 # No current link (data and config left from an earlier install): installs and points current at the release.
 rm "$TP_APP_DIR/current"

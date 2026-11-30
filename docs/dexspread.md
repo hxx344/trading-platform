@@ -392,7 +392,7 @@ DEX 这一步在 `activate` 里的位置是：**执行面健康之后、控制�
 
 - **`test/dex-service.test.ts`**：token 只接受更大的 `seq`、同序号与旧序号被丢弃、租约过期后 `status` 不再带 token、过期后更小的序号也收、空 token 立即生效；只报告 24 小时内的崩溃记录；执行面在 `status` 读失败时照推、确知不兼容时停推；执行面 http 层在写请求应答丢失时断开页面连接（不回 503）；转发在 DEX 正常时原样返回、未知路径 404、DEX 停了以后读写都是 503、协议不兼容时 503；POST 发出后应答丢失时写操作抛「结果未知」、回测得 504、读得 503；库复制核对行数、原有库改名为备份且只留 3 份、篡改的输入被拒绝且目标不变、源端没有库时目标改名为备份；有连接持有写锁时导出立即失败；目标处的库被占用或收到的库含触发器时导入失败且目标不变；文本扫描 `src/` 下除 `src/varlighter/`、`src/dex/` 以外的文件，静态与动态导入都不得指向 `varlighter/`。
 - **原有测试**：`test/varlighter.test.ts`、`test/varlighter-local.test.ts` 里经 `http.ts` 的接口测试改为经转发（`localDexForward`）跑一遍。
-- **`deploy/test-install.sh` 第 1 部分**：发布包含 DEX 入口、探针、复制工具、单元与 `.dex-sha256`；DEX 单元与执行面单元的渲染（账户、通信组、状态目录 0700、执行面补充组与 `--dex-socket`、`dex.env` 0600）；只改 `src/varlighter/` 时执行面、控制面、行情指纹不变，只有 DEX 的变；执行面导入 `src/varlighter/` 时打包失败并给出原因；写 `"varLighter": false` 重装后 DEX 单元、链接与记录去掉，去掉开关后恢复。测试模式不建账户、不调 systemctl，所以账户核验与复制在真实 systemd 验收里测。
+- **`deploy/test-install.sh` 第 1 部分（发布内容、组件指纹）与第 4 部分（`varLighter` 开关），单元渲染在每个部分的首次安装后都检查**：发布包含 DEX 入口、探针、复制工具、单元与 `.dex-sha256`；DEX 单元与执行面单元的渲染（账户、通信组、状态目录 0700、执行面补充组与 `--dex-socket`、`dex.env` 0600）；只改 `src/varlighter/` 时执行面、控制面、行情指纹不变，只有 DEX 的变；执行面导入 `src/varlighter/` 时打包失败并给出原因；写 `"varLighter": false` 重装后 DEX 单元、链接与记录去掉，去掉开关后恢复。测试模式不建账户、不调 systemctl，所以账户核验与复制在真实 systemd 验收里测。
 - **`deploy/test-platform-systemd.sh`**：DEX 单元也只能连本机；迁移组断言 DEX 以专用账户运行、套接字与目录权限、状态目录 0700、标记为 `dex`、DEX 账户读不到配置与执行数据、不能给执行进程发信号，行情账户读不到 DEX 状态目录，各账户只能连自己有权的套接字，探针通过；每次用新安装器降级后断言 DEX 单元、链接、套接字都没了、标记回到 `executor`、DEX 不在运行。迁移组与拓扑组在执行面数据目录的库里先写 37 行标记表，升级后在 DEX 状态目录、降级后在数据目录各以属主身份数出 37 行；组件组用一个启动即抛错的 DEX 候选断言整体回退到上一版、其余三个进程 PID 不变、标记仍是 `dex`、探针通过。
 - 安装改动按 AGENTS.md 手动跑 `ci.yml` 的 `install_full=true`，并跑真实 systemd 验收。
 

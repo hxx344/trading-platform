@@ -382,7 +382,7 @@ cat > "$scratch/command" <<CMD
 case "\$1" in
   check) exec $python_bin -I $root/main_watch.py --config $config --check ;;
   # 探测会读服务账号写的心跳记录，与测试消息一样以服务账号运行。
-  probe|test) exec runuser -u $service -- $python_bin -I $root/main_watch.py --config $config --"\$1" ;;
+  probe|test) cd / || exit 1; exec runuser -u $service -- $python_bin -I $root/main_watch.py --config $config --"\$1" ;;
   status) systemctl list-timers main-watch.timer --no-pager; exec systemctl status main-watch.service main-watch-heartbeat.service --no-pager ;;
   logs) exec journalctl -u main-watch.service -u main-watch-heartbeat.service -n "\${2:-50}" --no-pager ;;
   *) echo "用法: sudo main-watch check|probe|test|status|logs [行数]" >&2; exit 2 ;;
@@ -414,7 +414,7 @@ if ((${#heartbeat[@]})); then
 elif systemctl is-active --quiet main-watch-heartbeat.service; then healthy=0; fi
 if ((${#changed[@]} == 0 && healthy)); then
   say "版本 $revision_label：程序、配置与服务均未变化，跳过部署。"
-  if ((send_test)); then runuser -u "$service" -- "$python_bin" -I "$root/main_watch.py" --config "$config" --test 9>&-; fi
+  if ((send_test)); then "$command_path" test 9>&-; fi
   exit 0
 fi
 
@@ -438,7 +438,7 @@ for index in "${changed[@]}"; do if ((index == config_index)); then config_chang
 
 if ((send_test || config_changed)); then
   say '发送飞书测试消息，确认告警通道可用。'
-  runuser -u "$service" -- "$python_bin" -I "$root/main_watch.py" --config "$config" --test 9>&- || die '飞书测试消息发送失败，请检查 Webhook 与签名密钥。'
+  "$command_path" test 9>&- || die '飞书测试消息发送失败，请检查 Webhook 与签名密钥。'
 fi
 receiver_up() {
   # 只认本服务的应答（GET 返回 404 且 Server 为 main-watch），端口被其他程序占用不算启动成功。
@@ -473,7 +473,7 @@ systemctl restart main-watch.timer || { journalctl -u main-watch.timer -n 20 --n
 systemctl is-active --quiet main-watch.timer || die '定时器未能启动。'
 switched=0
 say "已部署版本 $revision_label，每分钟巡检一次。当前探测结果："
-runuser -u "$service" -- "$python_bin" -I "$root/main_watch.py" --config "$config" --probe 9>&- || say '注意：有目标当前不可达。若主服务器实际正常，请检查心跳推送是否已开启、安全组是否放通，或 --main / --checks 的地址。'
+"$command_path" probe 9>&- || say '注意：有目标当前不可达。若主服务器实际正常，请检查心跳推送是否已开启、安全组是否放通，或 --main / --checks 的地址。'
 if ((${#heartbeat[@]} && config_changed)); then
   host=${heartbeat[0]%:*}
   case $host in 0.0.0.0|'[::]') host='<副服务器公网IP>' ;; esac

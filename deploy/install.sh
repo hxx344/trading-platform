@@ -415,8 +415,8 @@ in_legacy_update_unit() {
   while IFS=: read -r _ controllers group; do
     [[ -z "$controllers" || ",$controllers," == *,name=systemd,* ]] || continue
     [[ "$group/" == *"/$unit/"* ]] || continue
-    expected=$(systemctl show -p ControlGroup --value "$unit") && [[ -n "$expected" && "$group/" == "$expected/"* ]] ||
-      fail '无法确认页面更新单元的 systemd 归属'
+    expected=$(systemctl show -p ControlGroup --value "$unit") || fail '无法读取页面更新单元的 systemd 归属'
+    [[ -n "$expected" && "$group/" == "$expected/"* ]] || fail '无法确认页面更新单元的 systemd 归属'
     return 0
   done </proc/self/cgroup
   return 1
@@ -1572,7 +1572,8 @@ if ((keep_unconfigured)); then
     }
     case "$dex_status" in
       active|activating|reloading)
-        dex_pin=$(readlink -f -- "$APP_DIR/dex") && [[ "$dex_pin" == "$APP_DIR/releases/"* && -f "$dex_pin/src/dex/probe.ts" ]] || fail '无法核实当前 DEX 程序，已保留原账户'
+        dex_pin=$(readlink -f -- "$APP_DIR/dex") || fail '无法解析当前 DEX 程序，已保留原账户'
+        [[ "$dex_pin" == "$APP_DIR/releases/"* && -f "$dex_pin/src/dex/probe.ts" ]] || fail '无法核实当前 DEX 程序，已保留原账户'
         [[ -f "$UNIT_DIR/$DEX.service" && -r "$UNIT_DIR/$DEX.service" ]] || fail '无法核实已安装的 DEX 服务单元'
         if dex_unit_takes_keys "$UNIT_DIR/$DEX.service"; then legacy_dex_unit=0
         elif [[ $? == 1 ]]; then legacy_dex_unit=1; else fail '无法读取当前 DEX 场所账户投递设置'; fi

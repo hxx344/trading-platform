@@ -97,6 +97,11 @@ assert state[f'http://127.0.0.1:{sys.argv[2]}/api/ready']['fails'] == 0, state
 assert state[f'http://127.0.0.1:{sys.argv[2]}/down']['alerted'] is True, state
 PY
 grep -q '失败 http://127.0.0.1:.*/down' "$fixture/first.log"
+grep -q '正常 http://127.0.0.1:.*/api/ready' "$fixture/first.log"
+mkdir -m 700 "$fixture/root-only"
+(cd "$fixture/root-only" && /usr/local/bin/main-watch probe >"$fixture/probe-private.log") || true
+grep -q '正常 http://127.0.0.1:.*/api/ready' "$fixture/probe-private.log"
+grep -q '失败 http://127.0.0.1:.*/down.*HTTP 503' "$fixture/probe-private.log"
 
 echo '== repeat without arguments is a no-op that keeps configuration'
 before=$(posts)

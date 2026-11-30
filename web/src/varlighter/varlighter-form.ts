@@ -441,6 +441,7 @@ export const LIVE_EXEC_RANGES = {
   hedgeWaitSec: [0, 30], hedgeRetryMs: [200, 5_000], hedgeAbortBps: [1, 300], hedgeEdgeBps: [0, 100], revertMinNetBps: [-100, 100],
   hedgeQuietMs: [0, 5_000], openQuoteMaxAgeMs: [0, 60_000], openSignalMaxLagMs: [0, 15_000],
   volatilityPauseBps: [0, 1_000], volatilityPauseSec: [1, 3_600], missPauseCount: [0, 20], missPauseSec: [1, 3_600], momentumBlockBps: [0, 100],
+  stopConfirmMs: [0, 5_000],
 } as const;
 /** v0.119.0 的开仓刹车字段，页面单独分组；其余仍显示在「执行优化」。 */
 export const BRAKE_EXEC_KEYS: readonly (keyof typeof LIVE_EXEC_RANGES)[] = ['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps'];
@@ -468,6 +469,7 @@ export const LIVE_EXEC_FIELDS: readonly RangeField<LiveExecNumberKey>[] = [
   { key: 'hedgeAbortBps', label: '等待中放弃（基点）', min: LIVE_EXEC_RANGES.hedgeAbortBps[0], max: LIVE_EXEC_RANGES.hedgeAbortBps[1], hint: '默认 10（1–300）；等第二腿期间第一腿回补价不利超过它就立刻回补' },
   { key: 'hedgeEdgeBps', label: '第二腿经济边界（基点）', min: LIVE_EXEC_RANGES.hedgeEdgeBps[0], max: LIVE_EXEC_RANGES.hedgeEdgeBps[1], hint: '默认 5（0–100）；按第一腿实际成交价，对冲后离基线至少还剩这么多时可比限价保护更宽' },
   { key: 'revertMinNetBps', label: '回归平仓保利（基点）', min: LIVE_EXEC_RANGES.revertMinNetBps[0], max: LIVE_EXEC_RANGES.revertMinNetBps[1], hint: '默认 0（-100 到 100）；回归平仓前两次的限价按最坏成交仍保住这么多净利收紧，-100 为关闭' },
+  { key: 'stopConfirmMs', label: '止损持续确认（毫秒）', min: LIVE_EXEC_RANGES.stopConfirmMs[0], max: LIVE_EXEC_RANGES.stopConfirmMs[1], integer: true, hint: '默认 1000（0–5000 的整数）；止损须连续成立这么久才平仓，过滤单笔插针，0 为一笔触线立即平仓' },
   { key: 'hedgeQuietMs', label: '对冲腿静默（毫秒）', min: 0, max: 5_000, integer: true, hint: '默认 300（0–5000 的整数）；对冲腿一档刚变价时不开仓，0 为关闭' },
   { key: 'openQuoteMaxAgeMs', label: '开仓报价年龄上限（毫秒）', min: 0, max: 60_000, integer: true, hint: '默认 15000（0–60000 的整数）；两腿一档超过这么久没有确认就不开仓，0 为关闭' },
   { key: 'openSignalMaxLagMs', label: '开仓信号延迟上限（毫秒）', min: 0, max: 15_000, integer: true, hint: '默认 2000（0–15000 的整数）；决策到预演或提交超过它就不开仓，0 为关闭' },

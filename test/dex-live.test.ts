@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import type { KeyVenue } from '../src/dex/keys.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
-import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
+import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import type { LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
@@ -1136,7 +1136,7 @@ test('实盘设置：未知字段、越界、未知配对键一律拒绝且不�
   h.check();
 });
 
-const settingKeys = [LIVE_SETTINGS_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_BRAKES_KEY];
+const settingKeys = [LIVE_SETTINGS_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_STOP_KEY];
 const savedBase = { ...DEFAULT_LIVE_SETTINGS, pairs: [GOLD.key] };
 const savedExec = { ...DEFAULT_LIVE_EXEC, maxLeverage: 2, hedgeWaitSec: 1, hedgeQuietMs: 50 };
 const requestedBase = { on: true, pairs: [NVDA.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 200 } };
@@ -1167,7 +1167,7 @@ for (const includeBase of [false, true]) {
   const nextBase = includeBase ? requestedBase : savedBase;
   const committed = (previous: ReturnType<typeof reopenedSettings>) => ({
     settings: nextBase, exec: { ...savedExec, ...requestedExec },
-    rows: [nextBase, { ...previous.rows[1], maxLeverage: 3 }, { ...previous.rows[2], hedgeWaitSec: 8 }, { ...previous.rows[3], hedgeQuietMs: 900 }],
+    rows: [nextBase, { ...previous.rows[1], maxLeverage: 3 }, { ...previous.rows[2], hedgeWaitSec: 8 }, { ...previous.rows[3], hedgeQuietMs: 900 }, previous.rows[4]],
   });
 
   test(`#108 ${label}：逐键写完或 COMMIT 失败后，API、内存、数据库与重启一致`, async t => {
@@ -2427,6 +2427,23 @@ test('第 24 节 执行参数：刹车独立落在 liveExecBrakes，前两个键
   assert.deepEqual(h.boot().exec(), { ...DEFAULT_LIVE_EXEC, ...exec });
   h.store.setState(LIVE_EXEC_BRAKES_KEY, { missPauseCount: -2 }, h.s.clock);
   assert.deepEqual(h.boot().exec(), DEFAULT_LIVE_EXEC, '只有刹车这组损坏时退回默认');
+  h.check();
+});
+test('第 31 节 止损持续确认：独立落在 liveExecStop，其余三个键字段集合不变；非法值拒绝，损坏只重置这一组', t => {
+  const h = harness(t);
+  h.s.legacyExec = false;
+  const live = h.boot();
+  assert.equal(DEFAULT_LIVE_EXEC.stopConfirmMs, 1_000);
+  for (const bad of [{ stopConfirmMs: -1 }, { stopConfirmMs: 5_001 }, { stopConfirmMs: 0.5 }, { stopConfirmMs: '1000' }]) {
+    assert.deepEqual(liveError(() => live.update({ exec: bad }, () => true)), ['invalid_params', 400], JSON.stringify(bad));
+  }
+  live.update({ exec: { stopConfirmMs: 0, hedgeQuietMs: 100 } }, () => true);
+  assert.deepEqual(h.store.state(LIVE_EXEC_STOP_KEY), { stopConfirmMs: 0 });
+  assert.equal('stopConfirmMs' in (h.store.state<Record<string, unknown>>(LIVE_EXEC_BRAKES_KEY) ?? {}), false, '刹车键不夹带新字段，回滚到 v0.131 仍读得懂');
+  assert.deepEqual(h.store.state(LIVE_EXEC_BRAKES_KEY), { ...Object.fromEntries(['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps'].map(key => [key, DEFAULT_LIVE_EXEC[key as keyof typeof DEFAULT_LIVE_EXEC]])), hedgeQuietMs: 100 });
+  assert.deepEqual(h.boot().exec(), { ...DEFAULT_LIVE_EXEC, stopConfirmMs: 0, hedgeQuietMs: 100 });
+  h.store.setState(LIVE_EXEC_STOP_KEY, { stopConfirmMs: 99_999 }, h.s.clock);
+  assert.deepEqual(h.boot().exec(), { ...DEFAULT_LIVE_EXEC, hedgeQuietMs: 100 }, '只有止损确认这组损坏时这组退回默认');
   h.check();
 });
 test('第 23 节 等待中意图落不了库与参考价缺失：重试与回补的意图都落不了库时一分钟告警、十分钟转人工；第一腿当时没有报价时参考价后补，不利放弃照样生效', async t => {

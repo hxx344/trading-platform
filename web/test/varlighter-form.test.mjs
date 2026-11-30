@@ -357,12 +357,12 @@ test('live exec form round-trips with server readLiveExecSettings and formats tr
   assert.deepEqual(parseLiveExec({ ...form, revertMinNetBps: '\u22125' }), { ok: true, value: { ...DEFAULT_LIVE_EXEC, revertMinNetBps: -5 } }, '全角减号按负号读');
   assert.equal(parseLiveExec({ ...form, revertMinNetBps: '-' }).ok, false);
   const execCases = [{ hedgeWaitSec: '31' }, { hedgeRetryMs: '199' }, { hedgeRetryMs: '500.5' }, { hedgeAbortBps: '0' }, { hedgeEdgeBps: '101' }, { revertMinNetBps: '-101' },
-    { hedgeQuietMs: '300.5' }, { openQuoteMaxAgeMs: '60001' }, { openSignalMaxLagMs: '15001' }, { volatilityPauseBps: '1001' }, { volatilityPauseSec: '0' }, { missPauseCount: '2.5' }, { missPauseSec: '0' }, { momentumBlockBps: '101' }];
+    { hedgeQuietMs: '300.5' }, { openQuoteMaxAgeMs: '60001' }, { openSignalMaxLagMs: '15001' }, { volatilityPauseBps: '1001' }, { volatilityPauseSec: '0' }, { missPauseCount: '2.5' }, { missPauseSec: '0' }, { momentumBlockBps: '101' }, { stopConfirmMs: '5001' }, { stopConfirmMs: '-1' }];
   for (const patch of execCases) {
     assert.equal(parseLiveExec({ ...form, ...patch }).ok, false, JSON.stringify(patch));
     assert.throws(() => readLiveExecSettings({ ...DEFAULT_LIVE_EXEC, ...Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, Number(value)])) }), undefined, `服务端同样拒绝 ${JSON.stringify(patch)}`);
   }
-  for (const [key, value] of Object.entries({ confirmMs: 0.5, notFilledCooldownSec: 5.5, hedgeRetryMs: 500.5, hedgeQuietMs: 300.5, openQuoteMaxAgeMs: 15000.5, openSignalMaxLagMs: 2000.5, volatilityPauseSec: 300.5, missPauseCount: 2.5, missPauseSec: 300.5 })) {
+  for (const [key, value] of Object.entries({ confirmMs: 0.5, notFilledCooldownSec: 5.5, hedgeRetryMs: 500.5, hedgeQuietMs: 300.5, openQuoteMaxAgeMs: 15000.5, openSignalMaxLagMs: 2000.5, volatilityPauseSec: 300.5, missPauseCount: 2.5, missPauseSec: 300.5, stopConfirmMs: 1000.5 })) {
     assert.equal(parseLiveExec({ ...form, [key]: String(value) }).ok, false, `页面拒绝整数参数的小数 ${key}`);
     assert.throws(() => readLiveExecSettings({ ...DEFAULT_LIVE_EXEC, [key]: value }), undefined, `服务端同样拒绝 ${key}`);
   }
@@ -374,8 +374,13 @@ test('live exec form round-trips with server readLiveExecSettings and formats tr
   // 独立锁定本批 8 键；直接回滚目标 v0.118 有旧 6 键、没有这 8 键。
   assert.deepEqual(BRAKE_EXEC_KEYS, ['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps']);
   assert.deepEqual(liveExecFields(DEFAULT_LIVE_EXEC).filter(field => !BRAKE_EXEC_KEYS.includes(field.key)).map(field => field.key),
-    ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'maxLeverage', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps']);
-  const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key)));
+    ['openLegASlippageBps', 'confirmMs', 'notFilledCooldownSec', 'maxLeverage', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps', 'stopConfirmMs']);
+  // v0.131 有 v0.118 与 v0.119 的键、没有止损确认：页面不显示也不提交它。
+  const v131Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => key !== 'stopConfirmMs'));
+  assert.equal(liveExecFields(v131Exec).some(field => field.key === 'stopConfirmMs'), false);
+  assert.deepEqual(parseLiveExec(liveExecForm(v131Exec), liveExecFields(v131Exec)), { ok: true, value: v131Exec }, 'v0.131 字段集合原样提交，不夹带止损确认');
+  assert.deepEqual(parseLiveExec({ ...form, stopConfirmMs: '0' }), { ok: true, value: { ...DEFAULT_LIVE_EXEC, stopConfirmMs: 0 } });
+  const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && key !== 'stopConfirmMs'));
   assert.deepEqual(parseLiveExec(liveExecForm(v118Exec), liveExecFields(v118Exec)), { ok: true, value: v118Exec }, 'v0.118 字段集合原样提交，不夹带新键');
   // 比 v0.118 更旧的服务连旧 6 键也没有。
   const oldExec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && !['firstLeg', 'hedgeWaitSec', 'hedgeRetryMs', 'hedgeAbortBps', 'hedgeEdgeBps', 'revertMinNetBps'].includes(key)));
@@ -465,7 +470,7 @@ test('live switch form follows the server only while the user has no unsaved edi
   const otherLeg = { ...base, exec: { ...base.exec, firstLeg: 'a' } };
   assert.equal(sameLiveForm(otherLeg, base), false, '先发腿也算修改');
   assert.equal(followServerForm(otherLeg, base, next), false);
-  const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key)));
+  const v118Exec = Object.fromEntries(Object.entries(DEFAULT_LIVE_EXEC).filter(([key]) => !BRAKE_EXEC_KEYS.includes(key) && key !== 'stopConfirmMs'));
   const v118 = liveSwitchForm(settings, v118Exec);
   assert.equal(sameLiveForm(base, v118), false, '字段集合变化不是同一份表单');
   assert.equal(followServerForm(v118, v118, base), true, '旧字段集合没有未保存修改时跟随新服务');

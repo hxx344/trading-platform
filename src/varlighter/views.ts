@@ -34,7 +34,9 @@ export interface LiveStats { at: number; due: number; written: number; noTop: nu
 /** 按行情流推送做的开平仓判断（服务启动以来）：判断次数、交给实盘开平仓的次数、最近一次成交的时刻，以及最近一次达到开仓条件却被挡住的配对与原因。 */
 export interface PushStats { checks: number; trades: number; lastTradeAt: number | null; lastBlocked: { at: number; symbol: string; reason: string } | null;
   /** v0.121.0 起：对冲腿静默期满复判（启动以来）。scheduled 排了多少次，traded 复判后提交开仓，gone 入场信号已消失，blocked 被其他检查或再次被静默挡下。 */
-  recheck?: { scheduled: number; traded: number; gone: number; blocked: number } }
+  recheck?: { scheduled: number; traded: number; gone: number; blocked: number };
+  /** v0.132.0 起：止损持续确认（启动以来，docs/dexspread.md 第 31 节）。pending 开始计时次数，confirmed 满时长后交给平仓，recovered 期间恢复而没平。 */
+  stopConfirm?: { pending: number; confirmed: number; recovered: number } }
 export type TokenStatus = 'missing' | 'expired' | 'ready' | 'rejected' | 'unavailable';
 /** Var token 询价的状态：不含 token。`lagMs` 是最近一次成功询价收到时距 Var 报价时刻的毫秒数。 */
 export interface TokenView { status: TokenStatus; statusName: string; expiresAt: number | null; error: string | null; okAt: number | null; lagMs: number | null }

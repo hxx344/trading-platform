@@ -233,7 +233,7 @@
 - `view=ticks` 读出的一档与同一时刻 `view=samples` 的 `aBid0`/`aAsk0`/`bBid0`/`bAsk0` 是否一致；`view=signals` 的条数与 `view=live` 跳过统计、`sources.push.recheck` 是否对得上。
 - 服务重启前后的缺口有多长（停止时最后不到一秒的行可能丢，重启后第一条由每秒核对补上）。
 
-## 待实测：ASTER 双边挂单平仓（GTX，[aster-unwind.md](aster-unwind.md)，v0.128.0）
+## 待实测：ASTER 双边挂单平仓（GTX，[aster-unwind.md](aster-unwind.md)，v0.131.0）
 
 只在替身交易所（含跨子账号 STP 校验）与单元测试上验证过，尚未在真实 ASTER 账户上实盘挂单平仓。上线后先用小单量核对，结果回填本节与 [aster-unwind.md](aster-unwind.md)：
 

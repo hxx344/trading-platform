@@ -922,7 +922,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **结构与安全边界**：顶部安全说明与三场所就绪徽章（凭据、签名器、Entropy 账户模式、可用市场数）→ 测速表单（场所、标的、探针数 1–10、间隔 ms、偏离买一 bps、备注）与单笔预演（买一价、限价、数量、估算名义额与 `$30` 超限提醒）、二次确认弹窗启动与按 `runId` 绑定的立即停止 → 选中运行的延迟指标卡（REST 基线、HTTP P50/P90、确认 P50/P90、冷首单/热中位、账户模式、分类计数）、异常醒目提示条与逐笔明细表 → 最近 30 次历史测速对比表与清空历史确认弹窗。回滚版本 `v0.121.0`。
 - **浏览器验收**：已在对应页面代码上通过 `node scripts/dev-varlighter.ts --port 4761` 在 `1280×900` 与 `390×844` 复验 `#/varlighter/order-bench` 与 `#/varlighter/accounts`（0 控制台/CSP/`/api/varlighter/*` 错误，根容器宽度 `1269.6px / 380px` 无横向溢出，详情标题徽章与 390px KPI 模式短标签折行正常，历史行点击切换、确认启动 3 笔探针完成与精度展示正常）；全过程审查记录见 [2026-11-29-dexspread-mcp-lead-and-order-bench.md](reviews/2026-11-29-dexspread-mcp-lead-and-order-bench.md)。
 
-## ASTER 配对：双边挂单平仓（错价 GTX，v0.128.0，回滚版本 v0.127.1）
+## ASTER 配对：双边挂单平仓（错价 GTX，v0.131.0，回滚版本 v0.130.0）
 
 - **位置与参照**：挂在配对组（`#/`、`#/pair/<配对>`）左侧「两侧多空核对」面板下方（`web/src/PairUnwindPanel.tsx`、`web/src/unwind-form.ts`）。工作台无对应功能，复用本仓库 `aster.css` 的 `.panel` / `.section-head` / `.pair-settings-form` / `.settings-form-grid` / `.pair-adl-summary` / `.table-scroll`、`useLiveResource`（运行中 2s、空闲 5s 轮询）、`useDialogGuard()` 与 `RequestIds`，另在 `web/src/styles.css` 末尾追加 `.pair-unwind-panel` 纯设计令牌样式，无内联样式与脚本。`/api/aster/unwind/preview` 已加入 `web/src/api.ts` 只读查询白名单。
 - **表单与展示**：空闲态选择两侧持有相反方向的候选合约，配置模式（双边全平含初始差额 / 对称减仓）、目标量、单笔挂单量、最大净敞口、内缩与追平跳动点、最小防自成交间距和轮询间隔，点击「预览并启动拆单」先获取实时盘口并在模态确认框核对首批拟挂价后提交；运行/暂停态展示去己方外部 BBO 点差、当前净偏差、双腿已平（含动态 A/B 侧标识）/均价、已匹配平仓价差与在途/历史委托表，所有操作（暂停撤单、继续、结束任务）绑定具体任务编号。表单校验与格式化单测见 `web/test/unwind-form.test.mjs`。

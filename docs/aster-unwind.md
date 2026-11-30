@@ -4,8 +4,8 @@
 
 ## 1. 范围与回滚
 
-- **首发版本**：`v0.128.0`
-- **回滚版本**：`v0.127.1`（`sudo bash install.sh --version v0.127.1`）
+- **首发版本**：`v0.131.0`
+- **回滚版本**：`v0.130.0`（`sudo bash install.sh --version v0.130.0`）
 - **存储隔离**：任务、委托与幂等命令写入数据目录独立的 `aster-unwind.sqlite`，**不修改主库 `executor-live.sqlite` 结构**，也不修改 `config.json` 与 `secrets.json`。回退前在页面暂停并结束拆单任务、确认交易所已无 `unw-*` 挂单即可，无需迁移库或配置。
 - **请求额度**：所有读取、挂单、撤单、查单与深度读取全部走 `priority: 'normal'`，绝不占用 `adlReserve`。
 

@@ -1,5 +1,6 @@
 // MEV 模块的链上编码（docs/mev.md）：十六进制、RLP、EIP-1559 交易的编码与签名、最小的 ABI 编解码。
 // 不带运行时依赖；test/mev-codec.test.ts 把每个函数与 ethers 逐字节对照。签名用 src/aster/eip712.ts 里已核对过的 secp256k1。
+import { createECDH } from 'node:crypto';
 import { addressOf, keccak256, signDigest } from '../aster/eip712.ts';
 
 export type Hex = string;
@@ -82,6 +83,63 @@ export function signTransaction(tx: Eip1559Transaction, privateKey: string): { r
 }
 
 export { addressOf };
+
+/** 首次升级的旧库没有发送者列。读取 EIP-1559 的原签名，核对钱包、原始交易哈希和 nonce。 */
+export function signedByWallet(raw: string, hash: string, nonce: number, privateKey: string): boolean {
+  if (raw.length > 131_072 || !raw.startsWith('0x02') || !/^0x[0-9a-f]{64}$/i.test(hash) || !Number.isSafeInteger(nonce) || nonce < 0) return false;
+  try {
+    const bytes = bytesOf(raw);
+    function item(offset: number) {
+      const prefix = bytes[offset];
+      if (prefix === undefined) throw new Error('RLP 截断');
+      const list = prefix >= 0xc0, base = list ? 0xc0 : 0x80;
+      if (prefix < 0x80) return { list, start: offset, end: offset + 1 };
+      let start = offset + 1, length = prefix - base;
+      if (length > 55) {
+        const width = length - 55;
+        if (width > 4 || start + width > bytes.length) throw new Error('无效 RLP 长度');
+        length = 0;
+        for (let i = 0; i < width; i++) length = length * 256 + bytes[start++]!;
+      }
+      if (start + length > bytes.length) throw new Error('RLP 截断');
+      return { list, start, end: start + length };
+    }
+    const envelope = item(1);
+    if (!envelope.list || envelope.end !== bytes.length) return false;
+    let cursor = envelope.start, unsignedEnd = cursor;
+    const fields: Uint8Array[] = [];
+    for (let i = 0; i < 12; i++) {
+      const field = item(cursor);
+      if (field.list !== (i === 8) || i === 8 && field.start !== field.end) return false;
+      fields.push(bytes.subarray(field.start, field.end));
+      cursor = field.end;
+      if (i === 8) unsignedEnd = cursor;
+    }
+    if (cursor !== envelope.end) return false;
+    if ([1, 9, 10, 11].some(i => fields[i]!.length > 32)) return false;
+    const integer = (i: number) => fields[i]!.length ? BigInt(hexOf(fields[i]!)) : 0n;
+    if (integer(1) !== BigInt(nonce) || hexOf(keccak256(bytes)) !== hash.toLowerCase()) return false;
+    const order = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const parity = integer(9), r = integer(10), s = integer(11);
+    if (parity > 1n || r === 0n || r >= order || s === 0n || s > order / 2n) return false;
+    const body = bytes.subarray(envelope.start, unsignedEnd);
+    const digest = BigInt(hexOf(keccak256(concatBytes(Uint8Array.of(2), rlpLength(body.length, 0xc0), body))));
+    // ECDSA 的原签名满足 s·R = (digest + r·d)·G。由候选钱包 d 还原 R，比较完整的压缩点（含奇偶）。
+    let a = s, b = order, x = 1n, y = 0n;
+    while (b) {
+      const quotient = a / b;
+      [a, b] = [b, a % b];
+      [x, y] = [y, x - quotient * y];
+    }
+    const walletScalar = BigInt('0x' + privateKey.replace(/^0x/, ''));
+    const inverseS = (x + order) % order;
+    const k = ((digest + r * walletScalar) % order) * inverseS % order;
+    if (!k) return false;
+    const point = createECDH('secp256k1');
+    point.setPrivateKey(minimalBytes(k));
+    return point.getPublicKey('hex', 'compressed') === (parity === 0n ? '02' : '03') + r.toString(16).padStart(64, '0');
+  } catch { return false; }
+}
 
 /** 函数选择器：`name(type,...)` 的 keccak 前 4 字节。 */
 export const selector = (signature: string): Hex => hexOf(keccak256(utf8(signature)).subarray(0, 4));

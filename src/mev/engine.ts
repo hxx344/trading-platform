@@ -1,7 +1,7 @@
 // MEV 套利引擎（docs/mev.md）：按区块读池子状态、粗筛环路、用执行合约模拟定量，观察模式只记录，
 // 实盘模式过风控后签名发送。实盘只存在内存里：服务重启后回到观察，须在页面重新开始。
-// 私钥只在本文件签名时使用，不进日志、视图与错误文本。
-import { AbiReader, addressOf, callData, isAddress, lower, quantity, selector, signTransaction, toQuantity } from './codec.ts';
+// 热钱包私钥用于交易签名及旧台账的账户归属核对，不进日志、视图与错误文本。
+import { AbiReader, addressOf, callData, isAddress, lower, quantity, selector, signedByWallet, signTransaction, toQuantity } from './codec.ts';
 import { DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_V2, START_TOKENS, USDC, WETH, factoryLabel, type TokenInfo } from './chain.ts';
 import { enumerateCycles, poolDepthUsd, rankCandidates, tokenPricesUsd, type Candidate, type Cycle } from './cycles.ts';
 import { EXECUTOR_OWNER_OFFSETS, EXECUTOR_RUNTIME_CODE } from './executor-artifact.ts';
@@ -89,7 +89,6 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   const executor = lower(executorAddress), owner = lower(ownerAddress), operator = addressOf(privateKey);
 
   let settings: Settings = storedSettings(store.readState('settings'));
-  let { tail: consecutiveReverts, peak: longestReverts } = store.revertRuns();
   let fault = store.readState<string | null>('fault') ?? null;
   let verification: { ok: boolean; reason: string | null; checkedAt: number } = { ok: false, reason: '尚未核对合约', checkedAt: 0 };
   let live = false, liveSince: number | null = null, haltReason = store.readState<string>('revertHalt'), sendRejects = 0;
@@ -118,13 +117,13 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     store.writeState('seeded', true, now());
   };
 
-  // 库绑定热钱包：--set-mev 换了热钱包后，旧钱包留下的未结清交易按新钱包的 nonce 核对不出结论，这里直接结清
-  // （旧钱包上它们最多因过期回滚、花旧钱包的 gas），连续回滚计数与故障记录也不带到新钱包；identityAt 之前入库的
-  // 交易属于旧钱包，不参与新钱包的 nonce 比较。只换执行合约时 nonce 空间没变，未结清交易与故障照常核对。
+  const checkWalletHistory = () => store.checkWalletHistory((raw, hash, nonce) => signedByWallet(raw, hash, nonce, privateKey), now());
+  let checkingWallet = false;
+  // 换钱包时，按旧钱包的 nonce 已不能核对旧的在途交易。切换 identity 的数据库写入同时记录新钱包的起始行。
   {
     const bound = store.readState<string>('identity');
-    const walletAt = store.readState<number>('identityAt') ?? 0;
-    const scope = store.readState<{ owner: string; at: number }>('identityTxScope');
+    const changedAt = store.readState<number>('identityAt'), walletAt = changedAt ?? 0;
+    const scope = store.readState<{ owner: string; at: number; row: number; checking?: boolean }>('identityTxScope');
     if (bound !== null && bound !== operator) {
       const stale = store.openTxs();
       const at = now();
@@ -132,24 +131,23 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
         for (const tx of stale) store.settleTx(tx.hash, 'lost', now(), { error: '热钱包已更换，这笔交易不再核对' });
         store.writeState('consecutiveReverts', 0, now()); store.writeState('fault', null, now());
         store.writeState('identityAt', at, at);
-        store.writeState('identityTxScope', { owner: operator, at, row: store.lastTxRow() }, at);
-        store.writeState('revertResetNonce', -1, now()); store.writeState('revertHalt', null, now());
         store.writeState('identity', operator, now());
       });
-      consecutiveReverts = 0; longestReverts = 0; fault = null; haltReason = null;
+      fault = null; haltReason = null;
       log(`mev: 热钱包已更换，结清旧钱包留下的 ${stale.length} 笔未结清交易`);
-    } else if (!scope || scope.owner !== operator || scope.at !== walletAt) {
-      // 老程序可能在回退期间更换了热钱包，只会改 identity 和 identityAt。新钱包沿用旧程序的时间边界。
-      const previousRow = store.readState<number>('identityTxRow');
-      const stale = !!scope || previousRow !== null;
+    } else if (!scope || scope.owner !== operator || scope.at !== walletAt || !Number.isSafeInteger(scope.row)) {
+      // 旧库从没换过钱包时，所有记录都属于它。旧库有过切换且当时尚未安装触发器时，不能用时间猜账户。
+      const row = changedAt !== null || bound === null ? store.lastTxRow() : 0;
       store.transaction(() => {
         if (bound === null) store.writeState('identity', operator, now());
-        store.writeState('identityTxScope', { owner: operator, at: walletAt, row: null }, now());
-        if (stale) { store.writeState('revertResetNonce', -1, now()); store.writeState('revertHalt', null, now()); }
+        store.writeState('identityTxScope', { owner: operator, at: walletAt, row, checking: row > 0 }, now());
+        store.writeState('revertResetNonce', -1, now()); store.writeState('revertHalt', null, now());
       });
-      if (stale) { ({ tail: consecutiveReverts, peak: longestReverts } = store.revertRuns()); haltReason = null; }
-    }
+      haltReason = null;
+      if (row > 0) checkingWallet = checkWalletHistory();
+    } else if (scope.checking) checkingWallet = checkWalletHistory();
   }
+  let { tail: consecutiveReverts, peak: longestReverts } = store.revertRuns();
   let verifyFailures = 0;
   let pendingVerification: { command: number; result: Promise<boolean> } | null = null;
   let stopping = false;
@@ -297,6 +295,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     + `（${cycle.hops.map(hop => factoryLabel(hop.pool.factory)).join('、')}）`;
 
   async function settle(at: number): Promise<void> {
+    if (checkingWallet) checkingWallet = checkWalletHistory();
     const result = await settleOpen(rpc, store, operator, at);
     account = result.account;
     if (result.checkedLegacy || result.settled.length) ({ tail: consecutiveReverts, peak: longestReverts } = store.revertRuns());

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AbiCoder, Transaction, Wallet, encodeRlp, id } from 'ethers';
-import { AbiReader, abiEncode, addressOf, bytesOf, callData, decodeAggregate3, eventTopic, hexOf, isAddress, quantity, rlpEncode, selector, signTransaction, toQuantity, unsignedTransaction, type Eip1559Transaction } from '../src/mev/codec.ts';
+import { AbiReader, abiEncode, addressOf, bytesOf, callData, decodeAggregate3, eventTopic, hexOf, isAddress, quantity, rlpEncode, selector, signedByWallet, signTransaction, toQuantity, unsignedTransaction, type Eip1559Transaction } from '../src/mev/codec.ts';
 import { executeData } from '../src/mev/simulate.ts';
 import { KIND_V3 } from '../src/mev/chain.ts';
 
@@ -45,6 +45,16 @@ test('EIP-1559 签名与 ethers 逐字节一致，地址推导一致', async () 
     assert.equal(parsed.hash, ours.hash);
     assert.equal(parsed.from?.toLowerCase(), addressOf(KEY));
     assert.equal(hexOf(unsignedTransaction(tx)), parsed.unsignedSerialized);
+    assert.ok(signedByWallet(theirs, parsed.hash!, Number(tx.nonce), KEY));
+    assert.ok(signedByWallet(theirs, parsed.hash!, Number(tx.nonce), KEY.slice(2)));
+    assert.equal(signedByWallet(theirs, parsed.hash!, Number(tx.nonce), '0x' + '22'.repeat(32)), false);
+    assert.equal(signedByWallet(theirs, parsed.hash!, Number(tx.nonce) + 1, KEY), false);
+    assert.equal(signedByWallet(theirs, '0x' + '00'.repeat(32), Number(tx.nonce), KEY), false);
+    assert.equal(signedByWallet(theirs.slice(0, -2), parsed.hash!, Number(tx.nonce), KEY), false);
+    const other = Transaction.from(theirs), signature = parsed.signature!;
+    other.signature = { r: signature.r, s: signature.s, v: signature.v === 27 ? 28 : 27 };
+    assert.notEqual(other.from, parsed.from);
+    assert.equal(signedByWallet(other.serialized, other.hash!, Number(tx.nonce), KEY), false);
   }
   assert.throws(() => signTransaction({ ...txs[0]!, to: '0x12' }, KEY), /to 不是地址/);
 });

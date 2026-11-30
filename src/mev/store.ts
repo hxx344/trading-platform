@@ -65,6 +65,7 @@ export interface StoredOpportunity {
 type TxRow = Record<string, unknown>;
 const big = (value: unknown): bigint => BigInt(value as string);
 const optionalBig = (value: unknown): bigint | null => typeof value === 'string' ? BigInt(value) : null;
+interface WalletScope { owner: string; at: number; row: number; checking?: boolean }
 const txOf = (row: TxRow): StoredTx => ({
   hash: row.hash as string, nonce: row.nonce as number, raw: row.raw as string, createdAt: row.created_at as number, deadlineBlock: row.deadline_block as number,
   status: row.status as TxStatus, maxFeePerGas: big(row.max_fee), maxPriorityFeePerGas: big(row.max_tip), worstCostWei: big(row.worst_cost),
@@ -121,6 +122,15 @@ export function openMevStore(file: string) {
     }
     db.exec(`CREATE INDEX IF NOT EXISTS transactions_nonce ON transactions(nonce,created_at);
       CREATE INDEX IF NOT EXISTS transactions_unverified ON transactions(nonce,created_at) WHERE receipt_final=0 AND status IN ('success','reverted');`);
+    // v0.133 的程序也通过 state 的 upsert 换钱包。让这笔写入与旧账户最后一行、熔断重置一起提交，独立于系统时间。
+    db.exec(`CREATE TRIGGER IF NOT EXISTS mev_wallet_changed AFTER UPDATE OF json ON state
+      WHEN NEW.key='identity' AND NEW.json<>OLD.json BEGIN
+        INSERT INTO state(key,json,updated_at) VALUES('identityTxScope',json_object('owner',json_extract(NEW.json,'$'),
+          'at',COALESCE((SELECT CAST(json AS INTEGER) FROM state WHERE key='identityAt'),0),
+          'row',(SELECT COALESCE(MAX(rowid),0) FROM transactions)),NEW.updated_at),
+          ('revertResetNonce','-1',NEW.updated_at),('revertHalt','null',NEW.updated_at)
+          ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at;
+      END;`);
     // 旧版在跨午夜时先写 summaryDay，再汇总当时台账中的昨日收入和费用。记录这一刻覆盖的原哈希，
     // 区分随后才补上的成交。首轮写入（没有上次日期）按旧版规则只建立日期，不产生日报。
     db.exec(`CREATE TRIGGER IF NOT EXISTS legacy_summary_first AFTER INSERT ON state WHEN NEW.key='summaryDay' BEGIN
@@ -220,10 +230,11 @@ export function openMevStore(file: string) {
   }
   const wallet = () => {
     const since = stateNumber('identityAt', 0), owner = stateValue<string>('identity');
-    const scope = stateValue<{ owner: string; at: number; row: number | null }>('identityTxScope');
-    if (scope && scope.owner === owner && scope.at === since && scope.row !== null && Number.isSafeInteger(scope.row) && scope.row >= 0) return { walletRow: scope.row, since: 0 };
+    const scope = stateValue<WalletScope>('identityTxScope');
+    if (scope && scope.owner === owner && scope.at === since && Number.isSafeInteger(scope.row) && scope.row >= 0) return { walletRow: scope.row, since: 0 };
     return { walletRow: -1, since };
   };
+  const walletPage = db.prepare('SELECT rowid AS id,raw,hash,nonce FROM transactions WHERE rowid<=? ORDER BY rowid DESC LIMIT 8');
   let reverts: { reset: number; walletAt: number; walletRow: number; nonce: number; tail: number; peak: number } | null = null;
   function revertRuns() {
     const reset = stateNumber('revertResetNonce', -1), { since: walletAt, walletRow } = wallet();
@@ -281,7 +292,20 @@ export function openMevStore(file: string) {
     },
     forgetReceipt(hash: string): void { forgetReceipt.run(hash); },
     legacyGroups(): StoredTx[] { return (legacyGroups.all(wallet()) as TxRow[]).map(txOf); },
-    hasLegacyReceipts(): boolean { return Boolean(hasLegacy.get(wallet())); },
+    hasLegacyReceipts(): boolean { return stateValue<WalletScope>('identityTxScope')?.checking === true || Boolean(hasLegacy.get(wallet())); },
+    /** 首次直接从旧库升级，倒序逐批找当前钱包连续写入的交易；已确认的行跨服务重启保留。 */
+    checkWalletHistory(owns: (raw: string, hash: string, nonce: number) => boolean, at: number): boolean {
+      const scope = stateValue<WalletScope>('identityTxScope');
+      if (!scope?.checking) return false;
+      let row = 0, checking = false;
+      for (const tx of walletPage.iterate(scope.row)) {
+        const id = Number(tx.id);
+        if (!owns(String(tx.raw), String(tx.hash), Number(tx.nonce))) { row = id; checking = false; break; }
+        row = id - 1; checking = row > 0;
+      }
+      writeState.run('identityTxScope', JSON.stringify({ owner: scope.owner, at: scope.at, row, checking }), at);
+      return checking;
+    },
     identifyLegacy(hash: string, canonicalHash: string, at: number): void {
       identifyLegacy.run(canonicalHash, at, hash); forgetLegacyReport.run(hash); reverts = null;
     },
@@ -318,7 +342,7 @@ export function openMevStore(file: string) {
     hasMinedNonce(nonce: number): boolean {
       return Boolean(minedNonce.get({ ...wallet(), nonce }));
     },
-    /** 当前热钱包已上链交易的最大 nonce：只算换上这把热钱包（state 的 identityAt）之后入库的交易，旧钱包的 nonce 不相干。 */
+    /** 当前热钱包这一代已上链交易的最大 nonce。 */
     maxMinedNonce(): number | null {
       return (maxMined.get(wallet()) as { n: number | null }).n;
     },

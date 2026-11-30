@@ -597,28 +597,56 @@ test('旧版午夜已报告新版 A 与旧版 B 时再次升级不会重复，�
   await s.step(s.open().engine); assert.equal(reports().length, 1);
 });
 
-test('新版 A 换 B 后旧版再换 C：旧身份时间覆盖 B 的行号与人工重置，C 从自身 nonce 开始', async t => {
-  const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
-  const sample = s.store.openTxs()[0]!, bKey = '0x' + '22'.repeat(32), cKey = '0x' + '33'.repeat(32);
-  s.closeFirst();
-  const b = s.open(bKey), bHash = '0x' + 'bc'.repeat(32);
-  b.store.recordTx({ ...sample, hash: bHash, nonce: 18 });
-  b.store.settleTx(bHash, 'reverted', sample.createdAt, { block: 22, blockHash: '0x' + 'aa'.repeat(32), feeWei: 1n });
-  b.store.writeState('revertResetNonce', 17, sample.createdAt);
-  b.store.writeState('revertHalt', '旧钱包连续回滚', sample.createdAt);
-  const at = sample.createdAt + 1000, c = addressOf(cKey), cHash = '0x' + 'ce'.repeat(32);
+function walletTx(key: string, nonce: number, at: number) {
+  const signed = signTransaction({ chainId: BASE_CHAIN_ID, nonce: BigInt(nonce), maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, key);
+  return { ...signed, nonce, createdAt: at, deadlineBlock: 25, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, worstCostWei: 42_000n, opportunityId: null, start: WETH, path: '', expectedProfit: 0n };
+}
+
+test('新版与旧版往返及直接升级旧库：同毫秒切换或时间回拨仍保留 C 的交易，排除 B 的 nonce 和熔断', t => {
+  const bKey = '0x' + '22'.repeat(32), cKey = '0x' + '33'.repeat(32), c = addressOf(cKey), at = Date.UTC(2026, 10, 25, 12);
+  for (const captured of [true, false]) for (const offset of [0, -60_000]) {
+    const s = setup(t); s.closeFirst();
+    const b = s.open(bKey), txB = walletTx(bKey, 18, at), txC = walletTx(cKey, 0, at + offset), pendingC = walletTx(cKey, 1, at + offset);
+    b.store.recordTx(txB);
+    const db = new DatabaseSync(join(s.dir, MEV_FILE));
+    try {
+      if (!captured) { db.exec("DROP TRIGGER mev_wallet_changed; DELETE FROM state WHERE key='identityTxScope'"); }
+      if (captured) b.store.settleTx(txB.hash, 'reverted', at, { block: 22, blockHash: '0x' + 'aa'.repeat(32), feeWei: 1n });
+      else legacySettle(db, txB.hash, 'reverted', at, 22, '1', null);
+      b.store.writeState('revertResetNonce', 17, at); b.store.writeState('revertHalt', '旧钱包连续回滚', at);
+      for (const [key, value] of [['consecutiveReverts', 0], ['fault', null], ['identityAt', at + offset], ['identity', c]] as const) legacyState(db, key, value, at + offset);
+      if (captured) assert.deepEqual(b.store.readState('identityTxScope'), { owner: c, at: at + offset, row: 1 });
+      b.store.recordTx(txC); legacySettle(db, txC.hash, 'success', at + offset, 24, '7', '0');
+      b.store.recordTx(pendingC);
+    } finally { db.close(); }
+    const restored = s.open(cKey);
+    assert.equal(restored.store.maxMinedNonce(), 0); assert.equal(restored.store.hasMinedNonce(18), false);
+    assert.deepEqual(restored.store.legacyGroups().map(tx => tx.hash), [txC.hash]);
+    assert.deepEqual(restored.store.openTxs().map(tx => tx.hash), [pendingC.hash]);
+    assert.deepEqual(restored.store.revertRuns(), { tail: 0, peak: 0 });
+    assert.equal(restored.store.readState('revertResetNonce'), -1); assert.equal(restored.engine.views.state().haltReason, null);
+  }
+});
+
+test('无行号的旧钱包原始交易逐批核对，重启从已核对位置继续', async t => {
+  const s = setup(t), cKey = '0x' + '33'.repeat(32), at = Date.UTC(2026, 10, 25, 12);
+  const previous = walletTx(KEY, 28, at);
+  s.store.recordTx(previous); s.store.settleTx(previous.hash, 'reverted', at, { block: 20, blockHash: '0x' + 'aa'.repeat(32), feeWei: 1n });
   const db = new DatabaseSync(join(s.dir, MEV_FILE));
   try {
-    for (const [key, value] of [['consecutiveReverts', 0], ['fault', null], ['identityAt', at], ['identity', c]] as const) legacyState(db, key, value, at);
-    db.prepare('INSERT INTO transactions(hash,nonce,raw,created_at,deadline_block,status,max_fee,max_tip,worst_cost,start,path,expected_profit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(cHash, 0, sample.raw, at, 25, 'recorded', '1', '1', '1', sample.start, sample.path, '0');
-    legacySettle(db, cHash, 'success', at, 24, '7', '0');
+    db.exec("DROP TRIGGER mev_wallet_changed; DELETE FROM state WHERE key='identityTxScope'");
+    legacyState(db, 'identityAt', at, at); legacyState(db, 'identity', addressOf(cKey), at);
   } finally { db.close(); }
-  const restored = s.open(cKey);
-  assert.equal(restored.store.maxMinedNonce(), 0); assert.equal(restored.store.hasMinedNonce(18), false);
-  assert.deepEqual(restored.store.legacyGroups().map(tx => tx.hash), [cHash]);
-  assert.deepEqual(restored.store.revertRuns(), { tail: 0, peak: 0 });
-  assert.equal(restored.engine.views.state().haltReason, null);
+  for (let nonce = 0; nonce < 20; nonce++) { const tx = walletTx(cKey, nonce, at); s.store.recordTx(tx); s.store.settleTx(tx.hash, 'lost', at); }
+  s.closeFirst();
+  const first = s.open(cKey);
+  assert.equal(first.store.readState<{ row: number }>('identityTxScope')?.row, 13); assert.equal(first.store.hasLegacyReceipts(), true);
+  const next = s.open(cKey);
+  assert.equal(next.store.readState<{ row: number }>('identityTxScope')?.row, 5);
+  await s.step(next.engine);
+  assert.equal(next.store.readState<{ row: number }>('identityTxScope')?.row, 1);
+  assert.equal(next.store.hasLegacyReceipts(), false); assert.equal(next.store.maxMinedNonce(), null);
+  assert.deepEqual(s.open(cKey).store.readState('identityTxScope'), next.store.readState('identityTxScope'));
 });
 
 test('替换费用按 nonce 取最大值；另一个 nonce 单独预留，实际余额不够时仍拦截', async t => {

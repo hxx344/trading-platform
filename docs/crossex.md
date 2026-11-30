@@ -4,6 +4,18 @@
 
 方案对照的工作台代码：`project-aggregation` main `7745181` 的 `modules/crossex`（来源 `hxx344/gate-crossex-arbitrage@804d284`，另合入 `640df2f` 资金费机会补丁）。
 
+### 页面性能、图形与字号（R2，基线 v0.128.0）
+
+对照工作台 `modules/crossex`（提交 `7745181`，此后没有新提交）复查后，在已接入的页面上做的提升。不改下单、撤单、凭据与库结构；回滚版本 v0.128.0（`sudo bash install.sh --version v0.128.0`，不涉及数据迁移）。
+
+- 状态读取：`GET /api/crossex/state` 加 `history=0`，应答不带 `recentTrades` 与 `accountBook`（各最多 200 条），两份的 `AsOf` / `Error` 字段照常返回；不带这个参数时与原来一致。页面只有持仓子页读完整状态，交易、对冲、订单、设置四个子页带 `history=0`。服务自己的摘要行与 5 秒巡检也不再读这两份记录。运行时的改动在 `src/vendor/crossex/live-runtime.mjs` 的 `view({ includeHistory })`，文件头已注明。
+- 重渲染：页面每秒走一次时钟。`DecimalValue` 加 `memo`；开仓容量的修订号按配置、订单、持仓记忆，不再每次渲染序列化；K 线的持仓线按内容记忆。价差趋势的采样留在模块里，切换子页或页签后不再清空（仍只属于本次页面会话）。
+- 图形：K 线画满已加载的 240 根（原来只画最近 90 根），加最新价线，以及当前合约持仓腿的开仓均价线与强平价线；价格落在图表范围之外的线不拉伸纵轴，在图下用文字注明。读数改用指针事件，触屏可用。价差趋势加开仓价差参考线。收益构成由环形图改为带方向的横条，亏损时也画。账户总览给可用保证金、初始保证金加占比条，维持保证金率的条按 50% 与 80% 分档变色并配文字；分档只是页面提示，不是交易所的强平条件。订单与执行的状态改为带颜色分组的标签，委托与各腿加成交进度条；未识别的状态一律归入“待确认”一组。
+- 文案与字号：页面上的“Monitor”改为“行情监控”。复制来的样式里 8–10 px 的字号统一抬到 11 px（外壳的下限），见 [frontend.md](frontend.md)《CrossEx 页》。
+- 本地预览：`pnpm build:web` 后 `node scripts/dev-crossex.ts [--port 4733]`，真实外壳与 CSP 加替身数据，预览、下单、撤单一律拒绝；重新构建后要重启预览。
+
+登记而未做的事项（需另行确认，均为 R3）：执行队列没有长度上限；执行锁丢失后只表现为账户数据不更新，没有单独告警与自动恢复；`live_trades` 缺按时间的索引，几张历史表只增不删。
+
 ### v0.67.0 公开行情与交易执行（R3）
 
 行情服务收集终端公开推送、各交易所原生深度（含 Kraken、Lighter 的临时 WebSocket）、公开 K 线和资金费。终端最多订阅 12 个不同合约，共用一条 Gate 公开连接。历史 K 线使用固定周期和 240 根目标窗口，历史资金费限制查询区间及向交易所请求的页数。公开协议只传合约身份和对应查询参数，保留来源时间。
@@ -109,7 +121,7 @@
   - 实现：另有 `GET /api/crossex/bootstrap`（`{ now, config, connection, limits }`），`settings` 同时接受 `PUT` 与 `POST`；`state`、`bootstrap`、`settings`、`refresh` 的应答多一个 `limits`（`config.json` 的硬上限）。`state` 的查询参数 `opportunities=0` 不算机会、`funding=1` 在轻量持仓读取中返回所持合约的原生资金费。设置超过硬上限返回 400 “…不能超过服务配置的上限 … （config.json crossex.limits）”；带 `monitorPassword` / `clearMonitorPassword` 返回 400（本机行情源无需密码）。应答不含 csrfToken、`apiKey`、`apiSecret` 与标记，连接视图保留密钥末四位 `keySuffix`（页面显示用）。没有模拟盘、hub 与健康检查接口。运行时的 `AppError` 原样带状态码，`requestStatus: 'not_submitted'` 时 `code` 为 `not_submitted`；其他错误 500 “操作未完成，请检查服务状态”。
 - 飞书：执行确认、完成、结果未知、待人工、读取失败超过 5 分钟各一条，同一执行同一状态只发一次，沿用原油的事件表 → 发件箱与 `once` 去重（`once` 记录保留 7 天）；定时摘要加一行 CrossEx 持仓组数、总名义金额与待处理订单数。
   - 实现：去重键 `crossex:<执行编号>:confirmed|unknown|attention|finished` 与 `crossex:read-failure:<开始时刻>`，经通知器新增的 `notifyOnce`；只提 24 小时内有变化的执行，避免 `once` 表 7 天清理后重发已结束的执行。结果未知的订单在核对期间一直更新变化时间，所以若 7 天后仍未核对完，会再提醒一次（约每周一次）。摘要行在定时摘要卡片的固定行之后。
-- 页面：顶部“CrossEx”标签（`#/crossex`）只在 `GET /api/crossex/state` 有应答时出现。五栏照工作台：持仓（账户概览、持仓组合、资金费、平仓）、交易（下单终端）、对冲（两腿手动对冲）、订单（挂单与历史、撤单）、设置（只显示账户与硬上限，可改页面设置，不填密钥）。样式从工作台复制，规则见 [frontend.md](frontend.md)《页面开发规则》；读取走 use-live-resource（页面隐藏时暂停、失败保留上次结果并标注、401 提示重新登录）。
+- 页面：顶部“CrossEx”标签（`#/crossex`）只在 `GET /api/crossex/state` 有应答时出现。五栏照工作台：持仓（账户概览、持仓组合、资金费、平仓）、交易（下单终端）、对冲（两腿手动对冲）、订单（挂单与历史、撤单）、设置（只显示账户与硬上限，可改页面设置，不填密钥）。样式从工作台复制，规则见 [frontend.md](frontend.md)《页面开发规则》；读取在 `CrossexPage.tsx` 里链式轮询（`live-loading.ts` 给出各子页的读取路径，`page-activity.ts` 在页面隐藏或离线时暂停；失败保留上次结果并标注、401 提示重新登录）。
 - 导入：`install.sh --import-workbench --crossex` 与页面导入面板的“导入 CrossEx 账户”勾选框。
   - 只读工作台 `<数据目录>/modules/crossex/crossex.sqlite` 的 `live_connection`，用同目录 `credentials.key`（32 字节）以 AES-256-GCM 解密；以库属主身份在子进程里读，拒绝符号链接与非普通文件，WAL / `-shm` 规则同原油导入。任何失败只报固定原因，不回显密钥、密文或字段内容。
   - 拒绝并说明：未连接或已断开、记录格式错误、无法解密、没有 UID（“须在工作台重新验证”）、有未结束的执行（不是已完成或已取消）、有结果未知、发送中或撤单中的订单。

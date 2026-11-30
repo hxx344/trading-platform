@@ -4,7 +4,8 @@ import { CROSSEX_STATE_PATH } from './crossex-api.ts';
 
 export const CATALOG_CACHE_MS = 5 * 60_000;
 export const BOOTSTRAP_REFRESH_MS = 30_000;
-export const stateReadPath = (tab: string) => tab === 'hedge' ? CROSSEX_STATE_PATH : tab === 'positions' ? `${CROSSEX_STATE_PATH}?opportunities=0&funding=1` : `${CROSSEX_STATE_PATH}?opportunities=0`;
+// 本服务：只有持仓页显示成交与流水（各 200 行），其余子页带 history=0 不取。
+export const stateReadPath = (tab: string) => tab === 'hedge' ? `${CROSSEX_STATE_PATH}?history=0` : tab === 'positions' ? `${CROSSEX_STATE_PATH}?opportunities=0&funding=1` : `${CROSSEX_STATE_PATH}?opportunities=0&history=0`;
 export const needsCatalog = (tab: string) => ['trade', 'hedge', 'positions'].includes(tab);
 export const readRetryDelay = (failures: number) => Math.min(30_000, 3000 * 2 ** Math.max(0, Math.min(failures - 1, 4)));
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);

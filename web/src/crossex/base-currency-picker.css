@@ -12,7 +12,7 @@
 .base-currency-dropdown ul{max-height:260px;overflow-y:auto;list-style:none;margin:0;padding:4px}
 .base-currency-dropdown li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 10px;min-height:38px;border-radius:3px;color:var(--text-primary);cursor:pointer;font-size:12px}
 .base-currency-dropdown li.highlighted{background:var(--surface-4);color:var(--green)}
-.base-currency-dropdown li small{font-size:9px;color:var(--green)}
-.base-currency-dropdown p{margin:0!important;padding:10px!important;font-size:10px!important;line-height:1.6;color:var(--text-secondary)!important}
+.base-currency-dropdown li small{font-size:11px;color:var(--green)}
+.base-currency-dropdown p{margin:0!important;padding:10px!important;font-size:11px!important;line-height:1.6;color:var(--text-secondary)!important}
 @media(max-width:600px){.base-currency-picker{width:165px;max-width:100%}}
 }

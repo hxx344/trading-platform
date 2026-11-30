@@ -6,7 +6,7 @@
 .position-action-current,.position-action-input,.position-action-estimates{display:grid;gap:12px;min-width:0}
 .position-action-current .review-legs{margin:0}
 .position-action-current .review-leg{min-width:0;overflow-wrap:anywhere}
-.position-action-current .review-leg p{font-size:10px;margin-bottom:12px;overflow-wrap:anywhere}
+.position-action-current .review-leg p{font-size:11px;margin-bottom:12px;overflow-wrap:anywhere}
 .position-action-dialog .review-leg dd{text-align:right}
 .position-action-dialog .ticket-details{min-width:0}
 .position-action-dialog .ticket-details dd{text-align:right;overflow-wrap:anywhere;min-width:0}

@@ -479,11 +479,24 @@
 - 工作台的 12 个样式文件（account-history、adl-indicator、base-currency-picker、dark-theme、design-tokens、hedge-leg-selector、holding-scenario、open-capacity、position-actions、position-metrics、relayout、styles）原样复制到 `web/src/crossex/`，文件头写明来源与提交号，只删掉本页没用到的规则（Monitor 与机会列表、资金费表、连接表单等）。
 - 隔离：每个文件整份包在 `.aster-desk .crossex-page { … }` 里，`:root` 与 `body` 改成 `&`；Vite 构建时把嵌套展开成带前缀的普通选择器。页面根是 `<div class="crossex-page"><div class="app hub-embedded">`，工作台 `.hub-embedded …` 的规则照样生效。
 - 工作台规则里的 `main` 选择器改为 `.crossex-main`（styles.css 4 处、relayout.css 1 处），对应页面内容区不再是 `<main>`；所有这类规则一起多一个类，彼此的先后不变。
-- `web/src/crossex/crossex.css` 按工作台的引入顺序汇总这些文件，在 `main.tsx` 里排在 `aster.css` 之后引入：CrossEx 的规则多一个 `.crossex-page` 类，权重总比外壳的 `.aster-desk .xxx` 高。`styles.css` 末尾的 CrossEx 一节是本服务自己的规则：FillBar 的尺寸与颜色、设置页硬上限列表占满一行。
+- `web/src/crossex/crossex.css` 按工作台的引入顺序汇总这些文件，由 `CrossexPage.tsx` 引入，随页面分包加载，排在 `aster.css` 之后：CrossEx 的规则多一个 `.crossex-page` 类，权重总比外壳的 `.aster-desk .xxx` 高。`styles.css` 末尾的 CrossEx 一节是本服务自己的规则：FillBar 的尺寸与颜色、设置页硬上限列表占满一行。
 
 **验证**：`node --test --test-reporter=dot 'web/test/crossex/*.test.mjs'`（工作台界面测试迁移版）。浏览器：`scripts/dev-monitor.ts` 提供真实外壳与 CSP，Playwright 拦截 `/api/crossex/*` 返回替身数据（取自工作台 `tests/crossex-position-metrics.browser.mjs`），五个子页在 1280 与 390 宽度下没有 CSP 报错、没有横向溢出；设置页超过硬上限时显示服务的拒绝提示，保存成功显示「已保存」。
 
 **回滚**：先删掉 `config.json` 的 `crossex` 与 secrets.json 的 `gate`，再 `sudo bash install.sh --version v0.34.0`。
+
+**性能、图形与字号（基线 v0.128.0）**
+
+范围与读取上的改动见 [crossex.md](crossex.md) 开头一节。页面上：
+
+- 本服务另加、工作台没有的图形：K 线的最新价线与持仓线（`live-display.ts` 的 `positionMarks`）、价差趋势的开仓价差参考线（`SvgPlot` 的 `references`）、收益构成的方向条、账户总览的占比条与分档色、订单与执行的状态标签（`statusTone`）和成交进度条（`FillBar`）。样式都写在 `styles.css` 末尾 CrossEx 一节，只用设计令牌；颜色旁边都有文字或方向，不只靠颜色区分。
+- 规则 3 的例外：复制来的 8 个样式文件里 `font-size` 为 8、9、10 px 的 83 处直接改成 11 px，其余内容不动。理由是外壳的字号下限是 11 px，这些文字在 1280 宽度下难以辨认；逐条覆盖要写 83 条同名规则。以后从工作台同步这些文件时，先同步再重做这一步替换。
+- CrossEx 的样式随页面分包加载，排在 `styles.css` 之后；`styles.css` 里覆盖工作台同名规则的选择器要比 `.crossex-page .xxx` 多一个类（收益构成的两条即如此）。
+- K 线在 390 宽度下整图按比例缩小，坐标文字随之变小，沿用工作台的画法，没有另做手机版坐标。
+
+**验证**：`pnpm build:web` 后 `node scripts/dev-crossex.ts`（真实外壳与 CSP、替身数据），五个子页在 1280 与 375 宽度（浏览器面板的手机预设，比 390 更窄）下无横向溢出、无 CSP 报错、没有小于 11 px 的文字；交易页切到有持仓的合约能看到开仓线与图外强平价的说明，持仓详情能看到开仓价差说明与亏损时的构成条，订单页能看到状态标签与进度条。`web/test/crossex/*.test.mjs` 114 项通过。
+
+**回滚**：`sudo bash install.sh --version v0.128.0`。
 
 ## 行情监控页：合约价差（Monitor M-4b，v0.37.0）
 

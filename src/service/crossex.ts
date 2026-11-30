@@ -264,7 +264,7 @@ export function createReadFailureWatch(startedAt = Date.now()) {
 /** The summary card's line: held legs grouped by coin, their USDT notional (last account round) and the orders not settled. */
 export function crossexSummaryLine(runtime: CrossexRuntime): string {
   try {
-    const live = runtime.live.view({ includeOpportunities: false }).live as { positions?: { canonicalBase?: string }[]; stale?: boolean; partial?: boolean };
+    const live = runtime.live.view({ includeOpportunities: false, includeHistory: false }).live as { positions?: { canonicalBase?: string }[]; stale?: boolean; partial?: boolean };
     const positions = live.positions ?? [];
     const groups = new Set(positions.map(position => position.canonicalBase).filter(Boolean)).size;
     const total = Number(runtime.notionalUSDT ?? NaN);
@@ -306,7 +306,7 @@ export function crossexLoops(runtime: CrossexRuntime, context: { stopped(): bool
       catch { log('CrossEx 账户本轮读取未完成，等待下一次检查'); }
       runtime.notionalUSDT = await valueHeld(runtime);
       const at = now();
-      const live = runtime.live.view({ includeOpportunities: false }).live as { executions?: Execution[]; asOf?: number | null };
+      const live = runtime.live.view({ includeOpportunities: false, includeHistory: false }).live as { executions?: Execution[]; asOf?: number | null };
       for (const alert of executionAlerts(live.executions ?? [], at)) notifyOnce(alert.key, alert.text);
       const failing = readFailure(runtime.live.connectionView().error, at, typeof live.asOf === 'number' ? live.asOf : null);
       if (failing) notifyOnce(failing.key, failing.text);
@@ -331,7 +331,8 @@ export function crossexFailure(error: unknown): CrossexFailure {
 }
 
 export interface CrossexViews {
-  state(opportunities: boolean, funding: boolean): unknown;
+  /** `history` false leaves out the recent trades and the account book (200 rows each), which only the positions page's two tabs show. */
+  state(opportunities: boolean, funding: boolean, history?: boolean): unknown;
   bootstrap(): unknown;
   settings(body: unknown): unknown;
   refresh(): Promise<unknown>;
@@ -349,7 +350,7 @@ export function crossexViews(runtime: CrossexRuntime): CrossexViews {
   const { live, market, terminal, config } = runtime;
   const limits = () => ({ ...config.limits });
   return {
-    state: (opportunities, funding) => ({ ...live.view({ includeOpportunities: opportunities, ...(funding ? { includeFundingOpportunities: true } : {}) }), limits: limits() }),
+    state: (opportunities, funding, history = true) => ({ ...live.view({ includeOpportunities: opportunities, ...(funding ? { includeFundingOpportunities: true } : {}), ...(history ? {} : { includeHistory: false }) }), limits: limits() }),
     bootstrap: () => ({ now: Date.now(), config: market.config(), connection: live.connectionView(), limits: limits() }),
     settings(body) {
       // The opportunity source is the local monitor; there is no configurable remote credential.
@@ -425,7 +426,7 @@ export function createCrossexSupervisor(config: CrossexServiceConfig, credential
     runtime: () => runtime,
     problem: () => problem,
     views: {
-      state: (opportunities, funding) => current().state(opportunities, funding),
+      state: (opportunities, funding, history) => current().state(opportunities, funding, history),
       bootstrap: () => current().bootstrap(),
       settings: body => current().settings(body),
       refresh: async () => current().refresh(),

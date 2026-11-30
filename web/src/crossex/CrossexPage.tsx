@@ -5,7 +5,7 @@
 // 指向本仓库（运行版本的源代码）；写入只在服务明确拒绝时换请求编号（write-outcome.ts），401 立即提示重新登录。
 // 子页面地址为 #/crossex[/trade|/hedge|/orders|/settings]。
 import './crossex.css';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, ArrowLeftRight, RefreshCw, LayoutDashboard, CandlestickChart, ListOrdered, Settings2 } from 'lucide-react';
 import { api } from '../api.ts';
 import { cleanHubQuery } from '../../../src/vendor/hub-navigation.mjs';
@@ -245,9 +245,11 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
   const openingDisabled = tradingDisabled || !!state?.config.entryPaused;
   const positionPreviewInvalid = !!preview && !!positionPreview && (previewInvalidated || !live || positionPreviewChanged(positionPreview, live));
   useEffect(() => { if (positionPreviewInvalid) setPreviewInvalidated(true); }, [positionPreviewInvalid]);
+  // The clock re-renders this page every second; the orders and positions only change with an account read.
+  const config = state?.config, orders = live?.orders, positions = live?.positions, pending = !!pendingRequest;
+  const revision = useMemo(() => JSON.stringify([config, pending, orders?.map(o => [o.id, o.status, o.filledQuantity]), positions?.map(p => [p.id, p.quantity])]), [config, pending, orders, positions]);
   const capacityContext = live && state ? { live: { ...live, stale: accountStale }, active: hub.readActive, background: hub.background,
-    now, readNow: serverClock.current.now,
-    revision: JSON.stringify([state.config, !!pendingRequest, live.orders.map(o => [o.id, o.status, o.filledQuantity]), live.positions.map(p => [p.id, p.quantity])]) } : null;
+    now, readNow: serverClock.current.now, revision } : null;
   const extraAlerts = live?.alerts.map(item => typeof item === 'string' ? item : item.message || item.reason).filter((item): item is string => !!item && !live.reasons.includes(item) && item !== live.connection.error) || [];
   const accountWarnings = live ? [...(accountStale && live.connection.configured ? [live.partial ? '账户数据不完整，保留上次已知数据，暂停交易。' : '账户数据待更新，保留上次已知数据，暂停交易。'] : []), ...live.reasons, ...(live.connection.error ? [live.connection.error] : [])].filter((item, index, all) => all.indexOf(item) === index) : [];
   // Every source here blocks or pauses trading (server reasons gate tradingAllowed; alerts carry no severity), so all stay fully visible.

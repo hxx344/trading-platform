@@ -939,7 +939,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (!views?.crossex) return send(response, 404, { code: 'not_found', message: '本服务没有配置 CrossEx 模块' });
       const crossex = views.crossex, path = url.pathname.slice('/api/crossex/'.length);
       try {
-        if (request.method === 'GET' && path === 'state') return send(response, 200, crossex.state(url.searchParams.get('opportunities') !== '0', url.searchParams.get('funding') === '1'));
+        if (request.method === 'GET' && path === 'state') return send(response, 200, crossex.state(url.searchParams.get('opportunities') !== '0', url.searchParams.get('funding') === '1', url.searchParams.get('history') !== '0'));
         if (request.method === 'GET' && path === 'bootstrap') return send(response, 200, crossex.bootstrap());
         if ((request.method === 'PUT' || request.method === 'POST') && path === 'settings') return send(response, 200, crossex.settings(await readJson(request)));
         if (request.method === 'POST' && path === 'refresh') { await readJson(request); return send(response, 200, await crossex.refresh()); }

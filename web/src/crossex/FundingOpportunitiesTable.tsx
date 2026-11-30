@@ -27,7 +27,7 @@ export default function FundingOpportunitiesTable({ rows, instruments, now, moni
           <td data-label="操作"><button disabled={!!reason} onClick={() => onSelect(row)}>填入对冲组合</button></td>
         </tr>;
       })}</tbody>
-    </table></div> : <div className="empty compact"><span>{monitorStale ? 'Monitor 行情待更新，暂无法比较资金费机会。' : '暂无匹配的正资金费差机会。'}</span><small>需要两所同币合约的有效费率与明确结算周期；缺失数据不按零计算。</small></div>}
+    </table></div> : <div className="empty compact"><span>{monitorStale ? '行情监控数据待更新，暂无法比较资金费机会。' : '暂无匹配的正资金费差机会。'}</span><small>需要两所同币合约的有效费率与明确结算周期；缺失数据不按零计算。</small></div>}
     <p className="footnote">8h 等效费率差 =（空腿费率 ÷ 空腿周期 − 多腿费率 ÷ 多腿周期）× 8 × 10000 bp；公式中费率使用比例值，周期使用小时，按单腿相同名义额比较。正值表示该方向的资金费优势，不代表下次结算净收入；两腿结算时间、名义额及实际费率可能不同。资本效率按两腿 3x、20% 保证金缓冲、24 小时连续外推估算，同数量双腿资金费按各自名义金额加权：ROC = 持有期资金费 ÷ 所需资本，未扣交易费、滑点、借币利息或换汇成本；资金费年化只外推当前两腿费率，不是保证收益。最多显示 60 项。</p>
   </>;
 }

@@ -229,6 +229,46 @@ table.data.history{min-width:0}
 .crossex-page .book-row.sell>.fill-bar rect{fill:var(--error-soft)}
 .crossex-page .position-quantity-track .fill-bar rect{fill:var(--accent)}
 .crossex-page .position-quantity-comparison>div:nth-child(2) .position-quantity-track .fill-bar rect{fill:var(--amber)}
+/* 本服务另加的图形（工作台没有）：账户总览的占比条与分档色、K 线上的最新价与持仓线、收益构成的方向条、
+   订单与执行的状态标签和成交进度。颜色旁边都有文字，不只靠颜色区分。 */
+.crossex-page .kpi .meter.share .fill-bar rect{fill:var(--accent)}
+.crossex-page .kpi .meter.used .fill-bar rect{fill:var(--text-tertiary)}
+.crossex-page .kpi .meter.watch .fill-bar rect{fill:var(--amber)}
+.crossex-page .kpi .meter.danger .fill-bar rect{fill:var(--red)}
+.crossex-page .kpi>small.rate-level.watch{color:var(--amber)}
+.crossex-page .kpi>small.rate-level.danger{color:var(--red)}
+.crossex-page .candle-chart svg{touch-action:pan-y}
+.crossex-page .last-price line{stroke-width:1;stroke-dasharray:2 3}
+.crossex-page .last-price text{fill:var(--surface-0);font-size:11px;font-family:var(--font-mono);font-weight:600}
+.crossex-page .last-price.up line{stroke:var(--green)}
+.crossex-page .last-price.up rect{fill:var(--green)}
+.crossex-page .last-price.down line{stroke:var(--red)}
+.crossex-page .last-price.down rect{fill:var(--red)}
+.crossex-page .price-mark line{stroke-width:1;stroke-dasharray:6 4}
+.crossex-page .price-mark text{font-size:11px;font-family:var(--font-mono);paint-order:stroke;stroke:var(--surface-1);stroke-width:3px}
+.crossex-page .price-mark.long line{stroke:var(--green)}
+.crossex-page .price-mark.long text{fill:var(--green)}
+.crossex-page .price-mark.short line{stroke:var(--red)}
+.crossex-page .price-mark.short text{fill:var(--red)}
+.crossex-page .price-mark.liquidation line{stroke:var(--amber);stroke-dasharray:2 3}
+.crossex-page .price-mark.liquidation text{fill:var(--amber)}
+.crossex-page .chart-marks-outside{margin:0;padding:0 13px 8px;font-size:11px;color:var(--text-tertiary)}
+.crossex-page .position-trend-entry{margin-left:8px;font-size:11px;color:var(--text-tertiary)}
+.crossex-page .position-composition-chart rect.gain{fill:var(--green)}
+.crossex-page .position-composition-chart rect.loss{fill:var(--red)}
+.crossex-page .position-composition-chart rect.zero{fill:var(--text-tertiary)}
+/* crossex.css nests its rules under .crossex-page and loads later, so these two need one more class to win. */
+.crossex-page .position-advanced .position-composition{grid-template-columns:1fr}
+.crossex-page .position-composition .position-composition-chart{grid-column:1;grid-row:auto;display:grid;gap:6px;margin-top:4px}
+.crossex-page .position-composition-chart>div{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:center;gap:8px;font-size:11px;color:var(--text-tertiary)}
+.crossex-page .position-composition-chart svg{display:block;width:100%;height:8px;border-radius:2px;background:var(--surface-3)}
+.crossex-page .status-tag{display:inline-flex;align-items:center;padding:2px 6px;border:1px solid var(--surface-6);border-radius:4px;font-size:11px;font-weight:600;white-space:nowrap;color:var(--text-secondary)}
+.crossex-page .status-tag.done{color:var(--green);background:var(--emerald-soft);border-color:var(--emerald-border)}
+.crossex-page .status-tag.active{color:var(--accent);border-color:var(--accent)}
+.crossex-page .status-tag.uncertain{color:var(--amber);border-color:var(--amber)}
+.crossex-page .status-tag.failed{color:var(--red);background:var(--error-soft);border-color:var(--error-border)}
+.crossex-page .fill-progress{display:block;height:3px;margin-top:4px;border-radius:2px;background:var(--surface-4);overflow:hidden}
+.crossex-page .fill-progress .fill-bar rect{fill:var(--accent)}
 /* The read-only hard caps sit in the settings disconnect-row (a wrapping flex row); take the full width like its label. */
 .crossex-page .disconnect-row>.ticket-details{width:100%}
 .crossex-page .count{margin-left:0}

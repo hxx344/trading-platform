@@ -1,4 +1,5 @@
 import Decimal from './decimal.mjs';
+import type { LivePosition } from './live-types.ts';
 const ExactDecimal = Decimal.clone({ precision: 100 });
 
 /** Preserve exchange decimal strings instead of rounding them through Number. */
@@ -91,3 +92,33 @@ export function visibleOrders<T extends { status: string }>(orders: T[], showClo
     hiddenClosed: showClosed ? Math.max(0, closed.length - CLOSED_ORDER_DISPLAY_LIMIT) + Math.max(0, serverOmitted) : 0 };
 }
 export const stateIsUncertain = (state: string) => ['UNKNOWN', 'SENDING', 'SUBMITTING', 'CANCEL_PENDING', 'RECONCILING', 'INVALID'].includes(state.toUpperCase());
+
+/** Colour group of an order, leg or execution state; the label next to it always carries the meaning in words.
+ *  Everything stateIsUncertain names (INVALID included: it freezes writes until checked) and any unlisted state is 'uncertain'. */
+export function statusTone(status: string): 'done' | 'active' | 'uncertain' | 'failed' | 'ended' {
+  const s = status.toUpperCase();
+  if (['FILLED', 'COMPLETED'].includes(s)) return 'done';
+  if (['NEW', 'OPEN', 'PARTIALLY_FILLED', 'PARTIALLYFILLED', 'SUBMITTED', 'PREPARED'].includes(s)) return 'active';
+  if (['FAIL', 'FAILED', 'REJECT', 'REJECTED', 'BLOCKED'].includes(s)) return 'failed';
+  if (['CANCELLED', 'CANCELED', 'EXPIRED', 'UNSENT'].includes(s)) return 'ended';
+  return 'uncertain';
+}
+/** Filled share of an order in percent, null when either quantity is missing or the order has no size. */
+export function filledPercent(quantity: string | null | undefined, filled: string | null | undefined): number | null {
+  try {
+    if (quantity == null || filled == null || quantity === '' || filled === '') return null;
+    const total = new Decimal(quantity).abs();
+    return total.gt(0) ? Decimal.min(100, new Decimal(filled).abs().div(total).mul(100)).toNumber() : null;
+  } catch { return null; }
+}
+
+export type PriceMark = { key: string; label: string; value: string; tone: 'long' | 'short' | 'liquidation' };
+/** The held legs of one contract as chart lines: the entry price of each side and, where the venue gives one, the liquidation price. */
+export function positionMarks(positions: readonly Pick<LivePosition, 'id' | 'symbol' | 'side' | 'entryPrice' | 'liquidationPrice'>[], symbol: string | undefined): PriceMark[] {
+  const priced = (value: string | null | undefined): value is string => { try { return !!value && new Decimal(value).gt(0); } catch { return false; } };
+  return positions.filter(p => p.symbol === symbol && ['LONG', 'SHORT'].includes(p.side.toUpperCase())).flatMap(p => {
+    const long = p.side.toUpperCase() === 'LONG', side = long ? '多' : '空';
+    return [...(priced(p.entryPrice) ? [{ key: p.id + ':entry', label: side + '开仓 ', value: p.entryPrice, tone: long ? 'long' as const : 'short' as const }] : []),
+      ...(priced(p.liquidationPrice) ? [{ key: p.id + ':liquidation', label: side + '强平 ', value: p.liquidationPrice, tone: 'liquidation' as const }] : [])];
+  });
+}

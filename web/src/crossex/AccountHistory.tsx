@@ -14,12 +14,14 @@ function Amounts({ values, signed = false }: { values: HistoryAmount[]; signed?:
 }
 
 export default function AccountHistory({ live, kind }: { live: LiveView; kind: 'trades' | 'book' }) {
-  const trade = kind === 'trades', records = (trade ? live.recentTrades : live.accountBook) || EMPTY;
+  const trade = kind === 'trades', loaded = trade ? live.recentTrades : live.accountBook, records = loaded || EMPTY;
+  // Other sub-pages read the state without the two history lists; until this tab's own read arrives the list is unknown, not empty.
+  const waiting = loaded === undefined;
   const groups = useMemo(() => groupAccountHistory(records, kind), [records, kind]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const detailId = useId(), historyError = trade ? live.recentTradesError : live.accountBookError;
   const toggle = (key: string) => setExpanded(previous => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next; });
-  return <section className="panel account-history"><div className="section-heading"><div><h2>{trade ? '真实成交' : '资金流水'}</h2><p>按委托聚合 · {records.length} 条原始记录 · 来源时间 {time(trade ? live.recentTradesAsOf : live.accountBookAsOf)}</p></div><span className="count">{groups.length} 组</span></div>
+  return <section className="panel account-history"><div className="section-heading"><div><h2>{trade ? '真实成交' : '资金流水'}</h2><p>按委托聚合 · {waiting ? '正在读取' : `${records.length} 条原始记录`} · 来源时间 {time(trade ? live.recentTradesAsOf : live.accountBookAsOf)}</p></div><span className="count">{groups.length} 组</span></div>
     {historyError && <p className="inline-state warning">{historyError} · 保留上次已知记录</p>}
     {groups.length ? <div className="table-wrap"><table className="responsive-table"><thead>{trade
       ? <tr><th>委托 / 合约</th><th>方向</th><th>成交总量</th><th>成交均价</th><th>手续费合计</th><th>已实现盈亏</th><th>时间 / 明细</th></tr>
@@ -31,7 +33,7 @@ export default function AccountHistory({ live, kind }: { live: LiveView; kind: '
         <td data-label="时间 / 明细"><small>{time(group.lastAt)}</small>{group.firstAt !== group.lastAt && <small>起于 {time(group.firstAt)}</small>}<button aria-expanded={open} aria-controls={id} onClick={() => toggle(group.key)}>{open ? '收起' : '展开'} {group.rows.length} 笔明细</button></td></tr>
         {open && <tr className="account-history-detail" id={id}><td colSpan={trade ? 7 : 4}><RawHistory rows={group.rows} trade={trade}/></td></tr>}
       </Fragment>;
-    })}</tbody></table></div> : <div className="empty">{historyError ? '暂时无法读取记录。' : '尚无可显示的交易所记录。'}</div>}
+    })}</tbody></table></div> : <div className="empty" role="status">{waiting ? '正在读取记录…' : historyError ? '暂时无法读取记录。' : '尚无可显示的交易所记录。'}</div>}
     <p className="footnote">最多显示 150 组，汇总当前已加载的近期记录，可能未覆盖委托全部成交。金额按原币种分别合计；缺失值显示「—」。资金费结算、划转及无委托编号的流水独立显示。</p>
   </section>;
 }

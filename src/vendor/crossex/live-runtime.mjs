@@ -1,4 +1,4 @@
-// 复制自 project-aggregation 工作台 modules/crossex/server/live-runtime.mjs（提交 7745181），改动：仅把 import 路径 ../../../server/asset-identity.mjs 改为同目录 ./asset-identity.mjs。
+// 复制自 project-aggregation 工作台 modules/crossex/server/live-runtime.mjs（提交 7745181），改动：把 import 路径 ../../../server/asset-identity.mjs 改为同目录 ./asset-identity.mjs；view() 接受 includeHistory: false，此时不读也不返回 recentTrades 与 accountBook（各 200 行，只有持仓页的两个页签用），其余字段不变。
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './model.mjs';
 import { D } from './money.mjs';
@@ -1045,8 +1045,8 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
       positions: held.map(p => positionView(p, cache.asOf, details.adl || [])),
       orders: [...current.map(o => orderView(o)), ...externalOrders.map(o => orderView(o, true)), ...closedOrders.map(o => orderView(o))],
       closedOrdersOmitted: Math.max(0, closedCount - CLOSED_ORDER_LIMIT),
-      recentTrades: historyRows('live_trades', record?.version), recentTradesAsOf: details.recentTradesAsOf ?? null, recentTradesError: details.recentTradesError ?? null,
-      accountBook: historyRows('live_account_book', record?.version), accountBookAsOf: details.accountBookAsOf ?? null, accountBookError: details.accountBookError ?? null,
+      ...(options?.includeHistory === false ? {} : { recentTrades: historyRows('live_trades', record?.version), accountBook: historyRows('live_account_book', record?.version) }), recentTradesAsOf: details.recentTradesAsOf ?? null, recentTradesError: details.recentTradesError ?? null,
+      accountBookAsOf: details.accountBookAsOf ?? null, accountBookError: details.accountBookError ?? null,
       fees: details.fees || [], feesAsOf: details.feesAsOf ?? null, feesError: details.feesError ?? null, adlAsOf: details.adlAsOf ?? null, adlError: details.adlError ?? null,
       executions: executions.map(execution => executionView(execution, byExecution.get(execution.id) || [])), alerts: reasons, updatedAt: clock() } };
   }

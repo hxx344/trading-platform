@@ -19,6 +19,8 @@ import { legQuantityDiff } from './position-actions.ts';
 const COLUMNS = 11;
 type GroupFilter = 'all' | 'hedge' | 'single';
 const filterLabels: [GroupFilter, string][] = [['all', '全部'], ['hedge', '对冲组'], ['single', '单腿']];
+/** 本服务：价差采样留在模块里，切到别的子页或账户页签再回来仍在（账户或连接版本变化时由 updatePositionHistory 清空）；刷新页面即清空，不落盘。 */
+let keptHistory: PositionHistoryState | null = null;
 const sideMark = (side: string) => side.toUpperCase() === 'LONG' ? '多' : side.toUpperCase() === 'SHORT' ? '空' : null;
 
 export default function PositionsPanel({ live, instruments, disabled, close, now, fundingOpportunities, positionFundingRates, marketStale, ...actionProps }: PositionActionProps & {
@@ -35,9 +37,10 @@ export default function PositionsPanel({ live, instruments, disabled, close, now
   const filterCounts = { all: allGroups.length, hedge: allGroups.filter(group => group.legs.length > 1).length, single: allGroups.filter(group => group.legs.length === 1).length };
   const groups = useMemo(() => allGroups.filter(group => (filter === 'all' || (filter === 'hedge') === (group.legs.length > 1))
     && `${group.base} ${group.legs.map(p => p.exchange + ' ' + p.symbol).join(' ')}`.toUpperCase().includes(search.trim().toUpperCase())), [allGroups, search, filter]);
-  const [history, setHistory] = useState<PositionHistoryState | null>(null);
+  // The samples outlive this panel (keptHistory): leaving for another sub-page or account tab used to empty every trend.
+  const [history, setHistory] = useState<PositionHistoryState | null>(keptHistory);
   useEffect(() => {
-    setHistory(previous => updatePositionHistory(previous, allGroups, { scope, at: live.asOf, now, stale, partial: live.partial }));
+    setHistory(previous => keptHistory = updatePositionHistory(previous, allGroups, { scope, at: live.asOf, now, stale, partial: live.partial }));
   }, [allGroups, scope, live.asOf, now, stale, live.partial]);
   const pages = Math.max(1, Math.ceil(groups.length / 20)), shownPage = Math.min(page, pages - 1), shown = groups.slice(shownPage * 20, (shownPage + 1) * 20);
   const toggle = (base: string) => setExpanded(previous => { const next = new Set(previous); if (next.has(base)) next.delete(base); else next.add(base); return next; });

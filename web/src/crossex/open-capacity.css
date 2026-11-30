@@ -4,7 +4,7 @@
 .open-capacity{grid-column:1/-1;padding:14px;border:1px solid var(--surface-5);border-left:3px solid var(--accent);border-radius:5px;background:var(--surface-1);min-width:0}
 .capacity-heading,.capacity-leg-name,.capacity-total{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .capacity-heading h3{font-size:12px;color:var(--text-secondary);font-weight:600}
-.capacity-heading>span,.capacity-leg-name>span{font-size:10px;color:var(--text-tertiary)}
+.capacity-heading>span,.capacity-leg-name>span{font-size:11px;color:var(--text-tertiary)}
 .capacity-maximum{display:flex;align-items:baseline;gap:7px;margin-top:9px;font-variant-numeric:tabular-nums}
 .capacity-maximum strong{font-size:24px;line-height:1.2;color:var(--text-primary);overflow-wrap:anywhere}
 .capacity-maximum>span{font-size:12px;color:var(--text-secondary)}
@@ -21,6 +21,6 @@
 .capacity-state,.capacity-limits,.capacity-note,.capacity-empty{font-size:11px;line-height:1.6;margin-top:8px;overflow-wrap:anywhere}
 .capacity-limits{color:var(--text-secondary)}
 .capacity-note,.capacity-empty,.capacity-time{color:var(--text-tertiary)}
-.capacity-time{display:block;margin-top:8px;font-size:10px}
+.capacity-time{display:block;margin-top:8px;font-size:11px}
 .hedge-ticket .open-capacity{grid-column:1/-1;grid-row:auto}
 }

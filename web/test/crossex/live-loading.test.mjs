@@ -28,9 +28,9 @@ test('administrative actions use the newest authoritative configuration', () => 
 });
 
 test('heavy opportunities and the instrument catalogue are requested only by relevant views', () => {
-  assert.equal(stateReadPath('hedge'), '/api/crossex/state');
+  assert.equal(stateReadPath('hedge'), '/api/crossex/state?history=0');
   assert.equal(stateReadPath('positions'), '/api/crossex/state?opportunities=0&funding=1');
-  for (const tab of ['trade', 'orders', 'settings']) assert.equal(stateReadPath(tab), '/api/crossex/state?opportunities=0');
+  for (const tab of ['trade', 'orders', 'settings']) assert.equal(stateReadPath(tab), '/api/crossex/state?opportunities=0&history=0');
   for (const tab of ['trade', 'positions', 'hedge']) assert.equal(needsCatalog(tab), true);
   for (const tab of ['settings', 'orders']) assert.equal(needsCatalog(tab), false);
 });

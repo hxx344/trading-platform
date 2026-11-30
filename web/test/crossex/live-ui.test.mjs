@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { exact, formatDecimal, formatSigned, signedAmount, netBaseQuantity, positiveQuantity, stateIsUncertain, sideLabel, liquidationPrice, visibleOrders, CLOSED_ORDER_DISPLAY_LIMIT } from '../../src/crossex/live-display.ts';
+import { exact, formatDecimal, formatSigned, signedAmount, netBaseQuantity, positiveQuantity, stateIsUncertain, sideLabel, liquidationPrice, visibleOrders, CLOSED_ORDER_DISPLAY_LIMIT, statusTone, filledPercent, positionMarks } from '../../src/crossex/live-display.ts';
 const { fractionQuantity, groupPositions, instrumentFees, sumNative, weightedPrice, percentage } = await import('../../src/crossex/position-view.ts');
 const { readPendingRequest, writePendingRequest, requestStorageKey, readRequestStatus, resolveRequestStatus } = await import('../../src/crossex/live-requests.ts');
 
@@ -180,4 +180,31 @@ test('fee display prioritizes symbol overrides and retains rebates and absent fi
   assert.deepEqual(instrumentFees(fees, 'BINANCE_PERP_BTC_USDT'), { maker: '0.0001', taker: '0.0005' });
   assert.deepEqual(instrumentFees(fees, 'BINANCE_PERP_ETH_USDT'), { maker: '-0.00001', taker: '0.0005' });
   assert.deepEqual(instrumentFees(fees, 'OKX_PERP_BTC_USDT'), { maker: null, taker: null });
+});
+
+test('status tags group order, leg and execution states; an unknown state is never shown as finished', () => {
+  assert.equal(statusTone('FILLED'), 'done');
+  assert.equal(statusTone('completed'), 'done');
+  assert.equal(statusTone('partially_filled'), 'active');
+  assert.equal(statusTone('REJECTED'), 'failed');
+  assert.equal(statusTone('canceled'), 'ended');
+  for (const state of ['UNKNOWN', 'SENDING', 'SUBMITTING', 'CANCEL_PENDING', 'RECONCILING', 'INVALID', 'needs_review', 'something_new']) {
+    assert.equal(statusTone(state), 'uncertain');
+  }
+  for (const state of ['FILLED', 'completed', 'partially_filled', 'REJECTED', 'canceled']) assert.equal(stateIsUncertain(state), false);
+});
+
+test('the filled share is exact, capped at 100 and absent without both quantities', () => {
+  assert.equal(filledPercent('400', '120'), 30);
+  assert.equal(filledPercent('0.02', '0.02'), 100);
+  assert.equal(filledPercent('1', '3'), 100);
+  assert.equal(filledPercent('-6', '0'), 0);
+  for (const [quantity, filled] of [['0', '0'], [null, '1'], ['1', undefined], ['', '1'], ['x', '1']]) assert.equal(filledPercent(quantity, filled), null);
+});
+
+test('chart marks come only from held legs of the shown contract with usable prices', () => {
+  const leg = (id, symbol, side, entryPrice, liquidationPrice) => ({ id, symbol, side, entryPrice, liquidationPrice });
+  const marks = positionMarks([leg('a', 'X', 'LONG', '100', '80'), leg('b', 'X', 'short', '101.5', null), leg('c', 'Y', 'LONG', '5', '4'), leg('d', 'X', 'NONE', '7', '6'), leg('e', 'X', 'LONG', '0', 'bad')], 'X');
+  assert.deepEqual(marks.map(mark => [mark.key, mark.value, mark.tone]), [['a:entry', '100', 'long'], ['a:liquidation', '80', 'liquidation'], ['b:entry', '101.5', 'short']]);
+  assert.deepEqual(positionMarks([leg('a', 'X', 'LONG', '100', '80')], undefined), []);
 });

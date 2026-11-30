@@ -203,6 +203,12 @@ test('路由：bootstrap / state 不含密钥；超过上限的设置 400；页�
       const stateText = await state.text();
       noKey(stateText);
       assert.deepEqual((JSON.parse(stateText) as { limits: unknown }).limits, LIMITS);
+      // The trades and the account book come by default; history=0 (every sub-page but positions) leaves just those two out.
+      const withHistory = (JSON.parse(stateText) as { live: Record<string, unknown> }).live;
+      assert.ok(Array.isArray(withHistory.recentTrades) && Array.isArray(withHistory.accountBook));
+      const lean = ((await (await call('GET', '/api/crossex/state?opportunities=0&history=0')).json()) as { live: Record<string, unknown> }).live;
+      assert.ok(!('recentTrades' in lean) && !('accountBook' in lean));
+      assert.deepEqual(Object.keys(withHistory).filter(key => !(key in lean)).sort(), ['accountBook', 'recentTrades']);
 
       const over = await call('PUT', '/api/crossex/settings', { config: { notionalPerLeg: 101 } });
       assert.equal(over.status, 400);

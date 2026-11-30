@@ -2410,7 +2410,7 @@ async function stopConfirmRig(confirmMs: number, rules: { maxHoldMinutes?: numbe
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
   store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   // 实际成交的入场价差 40 基点，开仓时记下的止损 60 基点；买回 A 的价差超过约 100 基点即触线。
-  const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
+  const leg = (venue: 'rh' | 'lighter', side: 'buy' | 'sell', entry: number) => ({ venue, accountHash: accountHashOf(venue, keys.read().keys)!, symbol: 'BTC', side, qty: 1, entryQuote: entry, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false });
   const openedAt = T0 - (rules.openedAgoMs ?? 60_000);
   const held: LivePosition = { id: 'l-1', symbol: key, paperId: 'p-1', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle', openedAt, updatedAt: openedAt, closedAt: null,
     a: leg('rh', 'sell', 100.4), b: leg('lighter', 'buy', 100), plan: { qty: 1, limit: 100.1 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',

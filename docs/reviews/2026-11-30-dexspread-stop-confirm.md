@@ -32,7 +32,7 @@
 
 - 本机 `pnpm check`（每个代码提交上一次，通过）、`pnpm build:web`。
 - 替身后端浏览器（`845212f`）：实盘准备页新字段默认 1000；改为 1500 保存后服务端回读一致、事件写入「止损确认 1500 ms」，`sources.push.stopConfirm` 出现；6000 被页面拦下不提交；1024 与 390 宽无横向溢出，没有 CSP 报错（替身后端不提供 `/api/host`、`/api/update`、`/api/read-token`，404 与本次无关）。
-- 分支 CI：`845212f` 上 [46409932910](https://github.com/hxx344/trading-platform/actions/runs/46409932910) 只有页面单测一处失败（更旧服务端字段集合漏排除新字段，`d9e5e00` 修复）；`c281117` 上 [46411778861](https://github.com/hxx344/trading-platform/actions/runs/46411778861) 全部通过；`8a964d6` 上 [46412857858](https://github.com/hxx344/trading-platform/actions/runs/46412857858) 通过（`watch` 任务首次读巡检配置时偶发 Permission denied，与本次改动无关，只重跑该任务后通过）。
+- 分支 CI：`845212f` 上 [46409932910](https://github.com/hxx344/trading-platform/actions/runs/46409932910) 只有页面单测一处失败（更旧服务端字段集合漏排除新字段，`d9e5e00` 修复）；`c281117` 上 [46411778861](https://github.com/hxx344/trading-platform/actions/runs/46411778861) 全部通过；`8a964d6` 上 [46412857858](https://github.com/hxx344/trading-platform/actions/runs/46412857858) 通过（`watch` 任务首次读巡检配置时偶发 Permission denied，与本次改动无关，只重跑该任务后通过）。变基到 v0.132.0 后在 `cd81f85` 上 [46413608399](https://github.com/hxx344/trading-platform/actions/runs/46413608399) 全部通过。
 - 离线回放（只读 MCP 逐笔录制，周末约 19 小时）：结论见 [dexspread.md](../dexspread.md) 31.6。
 
 未运行：

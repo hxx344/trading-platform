@@ -1399,6 +1399,6 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 31.7 验证
 
 - 本机：`pnpm check`（每个代码提交上一次）、`pnpm build:web`。替身后端浏览器（`node scripts/dev-varlighter.ts`）：实盘准备页「止损持续确认（毫秒）」默认 1000，保存 1500 后服务端回读一致并写设置事件，`sources.push.stopConfirm` 出现；越界值被页面拦下；1024 与 390 宽无横向溢出、无 CSP 报错。
-- 分支 CI（变基到 v0.132.0 之前的提交号，对应见审查记录）：`845212f` 上只有页面单测一处失败（更旧服务端字段集合漏排除新字段，`d9e5e00` 修复）；`c281117`、`8a964d6` 上通过；变基后在发布前的最后一个提交上再跑一次（`8a964d6` 的 `watch` 任务首次读巡检配置时偶发 Permission denied，只重跑该任务后通过）。用例在 `test/varlighter.test.ts`（恢复须满时长、到期复判平仓、一档缺失不算恢复、触线腿没有新一档到上限才平、反复插针到上限平、超时与止损同时成立立即平）、`test/dex-live.test.ts`（状态键）、`web/test/varlighter-form.test.mjs`（字段与旧服务端兼容）。
+- 分支 CI（变基到 v0.132.0 之前的提交号，对应见审查记录）：`845212f` 上只有页面单测一处失败（更旧服务端字段集合漏排除新字段，`d9e5e00` 修复）；`c281117`、`8a964d6` 上通过；变基后在 `cd81f85` 上 [46413608399](https://github.com/hxx344/trading-platform/actions/runs/46413608399) 全部通过（`8a964d6` 的 `watch` 任务首次读巡检配置时偶发 Permission denied，只重跑该任务后通过）。用例在 `test/varlighter.test.ts`（恢复须满时长、到期复判平仓、一档缺失不算恢复、触线腿没有新一档到上限才平、反复插针到上限平、超时与止损同时成立立即平）、`test/dex-live.test.ts`（状态键）、`web/test/varlighter-form.test.mjs`（字段与旧服务端兼容）。
 - 两轮独立只读审查（`r3-reviewer`），记录在 [reviews/2026-11-30-dexspread-stop-confirm.md](reviews/2026-11-30-dexspread-stop-confirm.md)。
 - 没有验证：真实行情下的过滤效果与延迟代价，登记在 [live-results.md](live-results.md)。

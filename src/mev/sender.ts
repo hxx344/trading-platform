@@ -6,7 +6,7 @@
 import { AbiReader, lower, quantity } from './codec.ts';
 import { RpcError, type RpcClient } from './rpc.ts';
 import { EXECUTED_TOPIC } from './simulate.ts';
-import type { MevStore, StoredTx, TxStatus } from './store.ts';
+import type { MevStore, ReceiptStatus, StoredTx, TxStatus } from './store.ts';
 
 /** 过了 deadlineBlock 之后再等多少个区块才认定过期（Base 约 2 秒一块）。 */
 export const EXPIRE_GRACE_BLOCKS = 15;
@@ -14,12 +14,13 @@ export const EXPIRE_GRACE_BLOCKS = 15;
 export const MISSING_LIMIT = 5;
 /** 一次实盘期间，同一个 nonce 上过期未上链的交易到这个数就停实盘。 */
 export const MAX_OPEN_PER_NONCE = 3;
+const MISSING_FEE = '回执缺少 L1 数据费，保留费用预留并继续核对';
 
 export interface ChainAccount { head: number; nonce: number; balance: bigint }
 export interface Settled { tx: StoredTx; status: TxStatus }
 export interface SettleResult { account: ChainAccount; settled: Settled[]; fault: string | null }
 
-interface Receipt { status: TxStatus; block: number; feeWei: bigint; profit: bigint | null }
+interface Receipt { status: ReceiptStatus; block: number; feeWei: bigint | null; profit: bigint | null }
 
 function parseReceipt(raw: unknown, hash: string, executor: string): Receipt | null {
   if (raw === null) return null;
@@ -27,8 +28,8 @@ function parseReceipt(raw: unknown, hash: string, executor: string): Receipt | n
   const receipt = raw as Record<string, unknown>;
   if (typeof receipt.transactionHash !== 'string' || lower(receipt.transactionHash) !== hash) throw new TypeError('回执的交易哈希对不上');
   if (receipt.status !== '0x1' && receipt.status !== '0x0') throw new TypeError('回执没有状态');
-  const l1Fee = receipt.l1Fee === undefined || receipt.l1Fee === null ? 0n : quantity(receipt.l1Fee);
-  const feeWei = quantity(receipt.gasUsed) * quantity(receipt.effectiveGasPrice) + l1Fee;
+  const executionFee = quantity(receipt.gasUsed) * quantity(receipt.effectiveGasPrice);
+  const feeWei = receipt.l1Fee == null ? null : executionFee + quantity(receipt.l1Fee);
   let profit: bigint | null = null;
   if (receipt.status === '0x1' && Array.isArray(receipt.logs)) for (const log of receipt.logs as Record<string, unknown>[]) {
     if (typeof log?.address !== 'string' || lower(log.address) !== executor || !Array.isArray(log.topics) || log.topics[0] !== EXECUTED_TOPIC || typeof log.data !== 'string') continue;
@@ -57,15 +58,21 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   const ownMined = store.maxMinedNonce() ?? -1;
   store.transaction(() => {
     const minedNonces = new Set<number>();
+    const waitingNonces = new Set<number>();
     open.forEach((tx, index) => {
       const receipt = receipts[index];
       if (!receipt) return;
-      store.settleTx(tx.hash, receipt.status, now, { block: receipt.block, feeWei: receipt.feeWei, profit: receipt.profit, error: tx.error });
+      if (receipt.feeWei === null) {
+        store.observeReceipt(tx.hash, receipt.block, receipt.status, MISSING_FEE);
+        waitingNonces.add(tx.nonce);
+        return;
+      }
+      store.settleTx(tx.hash, receipt.status, now, { block: receipt.block, feeWei: receipt.feeWei, profit: receipt.profit, error: tx.error === MISSING_FEE ? null : tx.error });
       settled.push({ tx, status: receipt.status });
       minedNonces.add(tx.nonce);
     });
     open.forEach((tx, index) => {
-      if (receipts[index]) return;
+      if (receipts[index] || waitingNonces.has(tx.nonce)) return;
       if (minedNonces.has(tx.nonce) || tx.nonce <= ownMined) { store.settleTx(tx.hash, 'replaced', now, { error: tx.error }); settled.push({ tx, status: 'replaced' }); return; }
       if (tx.nonce < account.nonce) {
         // nonce 已被占用，但这一笔没有回执：可能是回执索引滞后，也可能是别的交易占了这个 nonce。

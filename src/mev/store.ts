@@ -16,6 +16,7 @@ const OPPORTUNITY_MAX_ROWS = 20_000;
  */
 export type TxStatus = 'recorded' | 'sent' | 'unknown' | 'expired' | 'success' | 'reverted' | 'replaced' | 'lost';
 export const OPEN_STATUSES: readonly TxStatus[] = ['recorded', 'sent', 'unknown', 'expired'];
+export type ReceiptStatus = 'success' | 'reverted';
 
 export interface StoredTx {
   hash: string;
@@ -34,6 +35,7 @@ export interface StoredTx {
   error: string | null;
   settledAt: number | null;
   block: number | null;
+  receiptStatus: ReceiptStatus | null;
   feeWei: bigint | null;
   profit: bigint | null;
   /** nonce 已被占用但查不到回执的连续次数。 */
@@ -65,7 +67,8 @@ const txOf = (row: TxRow): StoredTx => ({
   hash: row.hash as string, nonce: row.nonce as number, raw: row.raw as string, createdAt: row.created_at as number, deadlineBlock: row.deadline_block as number,
   status: row.status as TxStatus, maxFeePerGas: big(row.max_fee), maxPriorityFeePerGas: big(row.max_tip), worstCostWei: big(row.worst_cost),
   opportunityId: row.opportunity_id as number | null, start: row.start as string, path: row.path as string, expectedProfit: big(row.expected_profit), error: row.error as string | null,
-  settledAt: row.settled_at as number | null, block: row.block as number | null, feeWei: optionalBig(row.fee_wei), profit: optionalBig(row.profit), missingChecks: row.missing_checks as number,
+  settledAt: row.settled_at as number | null, block: row.block as number | null, receiptStatus: row.receipt_status as ReceiptStatus | null,
+  feeWei: optionalBig(row.fee_wei), profit: optionalBig(row.profit), missingChecks: row.missing_checks as number,
 });
 const opportunityOf = (row: TxRow): StoredOpportunity => ({
   id: row.id as number, at: row.at as number, block: row.block as number, cycleId: row.cycle_id as string, path: row.path as string, start: row.start as string,
@@ -93,6 +96,9 @@ export function openMevStore(file: string) {
     CREATE INDEX IF NOT EXISTS transactions_status ON transactions(status);
     CREATE INDEX IF NOT EXISTS transactions_created ON transactions(created_at);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL);`);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name = 'receipt_status'").get()) {
+      db.exec('ALTER TABLE transactions ADD COLUMN receipt_status TEXT');
+    }
     // 旧版本可能在用户移出代币后把在途目录写回，启动时清掉其中失效的池子。
     pruneUnlistedPools();
   } catch (error) { db.close(); throw error; }
@@ -118,6 +124,7 @@ export function openMevStore(file: string) {
   const insertTx = db.prepare(`INSERT INTO transactions(hash, nonce, raw, created_at, deadline_block, status, max_fee, max_tip, worst_cost, opportunity_id, start, path, expected_profit)
     VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?)`);
   const setStatus = db.prepare('UPDATE transactions SET status = ?, error = ? WHERE hash = ?');
+  const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, receipt_status = ?, error = ?, missing_checks = 0 WHERE hash = ?");
   const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, fee_wei = ?, profit = ?, error = ? WHERE hash = ?');
   const setMissing = db.prepare('UPDATE transactions SET missing_checks = ? WHERE hash = ?');
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
@@ -164,6 +171,7 @@ export function openMevStore(file: string) {
         tx.opportunityId, tx.start, tx.path, tx.expectedProfit.toString());
     },
     setTxStatus(hash: string, status: TxStatus, error: string | null = null): void { setStatus.run(status, error, hash); },
+    observeReceipt(hash: string, block: number, status: ReceiptStatus, reason: string): void { observeReceipt.run(block, status, reason, hash); },
     settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
       settleTx.run(status, at, detail.block ?? null, detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
     },

@@ -178,6 +178,32 @@ test('开始实盘须带热钱包地址确认；发送一笔、等结论、上�
   assert.equal(s.engine.views.state().today.reverted, 1);
 });
 
+test('Base 回执需含明确的 L1 费用；跨重启保留预算，费用补全后只结算一次', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  const [tx] = s.store.openTxs();
+  assert.ok(tx);
+  s.chain.mine(tx.hash, 'success', { l1Fee: null });
+  await s.step();
+  const receipt = s.chain.state.receipts.get(tx.hash)!;
+  delete receipt.l1Fee;
+  s.closeFirst();
+  const restored = s.open();
+  await s.step(restored.engine);
+  assert.equal(restored.store.openTxs()[0]?.hash, tx.hash);
+  assert.equal(restored.store.openTxs()[0]?.receiptStatus, 'success');
+  assert.equal(restored.engine.views.state().today.reservedEth, Number(tx.worstCostWei) / 1e18);
+  assert.equal(restored.engine.views.state().today.success, 0);
+  receipt.l1Fee = 0n;
+  await s.step(restored.engine);
+  await s.step(restored.engine);
+  assert.equal(restored.store.openTxs().length, 0);
+  assert.equal(restored.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice);
+  assert.equal(restored.engine.views.state().today.success, 1);
+});
+
 test('发送结果不明时不重发；过期后在同一个 nonce 上加价重发，先上链的一笔成功，另一笔记为被替换', async t => {
   const s = setup(t);
   await s.ready();

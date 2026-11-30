@@ -1407,7 +1407,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ## 32. 实盘账户与测速未决订单
 
-这次 R3 改动涉及实盘凭据、两腿下单意图、成交核对与测速。Entropy 在录入、主动启用和实际发送前通过公开的 `userRole` 核对签名地址的 agent 身份和所属主账户（v0.136.1 起下单用 60 秒内最近一次成功的核对，见第 34 节）。具名授权查询原账户 `extraAgents.validUntil`，默认授权查询 `webData2.agentAddress/agentValidUntil`。先发其他场所的一腿时，同样先核对 Entropy 对冲资格。两腿持仓和在途订单分别保存账户指纹，允许同一账户轮换 API 密钥。账户变化或旧持仓缺少归属时，执行器停止推进。先在交易所按两腿标的和订单自编号核实并处理敞口，再在实盘页人工结清。[Hyperliquid 账户角色](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-a-users-role) [官方 SDK 的 extra_agents](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py)
+这次 R3 改动涉及实盘凭据、两腿下单意图、成交核对与测速。Entropy 在录入、主动启用和实际发送前通过公开的 `userRole` 核对签名地址的 agent 身份和所属主账户（v0.137.1 起下单用 60 秒内最近一次成功的核对，见第 34 节）。具名授权查询原账户 `extraAgents.validUntil`，默认授权查询 `webData2.agentAddress/agentValidUntil`。先发其他场所的一腿时，同样先核对 Entropy 对冲资格。两腿持仓和在途订单分别保存账户指纹，允许同一账户轮换 API 密钥。账户变化或旧持仓缺少归属时，执行器停止推进。先在交易所按两腿标的和订单自编号核实并处理敞口，再在实盘页人工结清。[Hyperliquid 账户角色](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-a-users-role) [官方 SDK 的 extra_agents](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py)
 
 每笔测速在发送前独立保存原场所、账户指纹、市场、自编号和委托数量。结果未知和意外成交保留在「待核对测速单」，重启、清空历史和历史滚动均保留对应标的的开仓与测速阻塞。可用原账户核对成交，或在交易所处理完订单及持仓后逐笔人工结清。退回 v0.134.0 前先关闭实盘和测速，逐笔核对并处理所有未决订单和持仓，再停止服务和回退。
 
@@ -1454,7 +1454,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 见 [reviews/2026-12-01-read-token-bulk-export.md](reviews/2026-12-01-read-token-bulk-export.md)。
 
-## 34. Entropy 授权核对改为缓存（v0.136.1，R3，回滚版本 v0.136.0）
+## 34. Entropy 授权核对改为缓存（v0.137.1，R3，回滚版本 v0.137.0）
 
 ### 34.1 为什么做
 
@@ -1477,7 +1477,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 34.4 影响面与回滚
 
 - 新增 `src/varlighter/agent-proof.ts`（缓存状态机，`test/agent-proof.test.ts` 覆盖）；引擎接线由 `test/dex-livekeys.test.ts` 的「Entropy 下单复用 60 秒内的授权核对」与「Entropy 授权后台补核」两条用例经测试入口 `entropyAgentGuard`、`entropyAgentTick` 覆盖（Entropy 持仓这一补核条件复用 `venueInUse`，没有单独用例），`src/varlighter/engine.ts` 改为经它调度 Entropy 授权核对；`verifyEntropyAgent` 本身、录入与启用路径、库结构、设置项都不变。
-- 回滚到 v0.136.0：直接回退，回到每笔核对。
+- 回滚到 v0.137.0：直接回退，回到每笔核对。
 
 ### 34.5 验证
 

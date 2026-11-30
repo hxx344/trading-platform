@@ -80,6 +80,13 @@ const jsonPost = (body: unknown, signal: AbortSignal): RequestInit => ({ method:
 
 const elapsedMs = (start: number, end: number) => Math.max(0, Math.round(end - start));
 
+function notSent(error: unknown, started: number, monoNow?: () => number): OrderOutcome {
+  const note = `没有发出：${reasonOf(error)}`;
+  if (!monoNow) return done(0, null, note);
+  const totalMs = elapsedMs(started, monoNow());
+  return done(0, null, note, { prepMs: totalMs, totalMs });
+}
+
 // ---- Entropy（Hyperliquid HIP-3 io 盘） ----
 export const cloidOf = (clientId: number): string => '0x' + clientId.toString(16).padStart(32, '0');
 
@@ -190,17 +197,16 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
         payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
         bodyText = JSON.stringify(payload);
         sendSignal = signalFor();
-        order.beforeSend?.();
-        requireAgent();
       } catch (error) {
-        if (monoNow) { const totalMs = elapsedMs(t0, monoNow()); return done(0, null, `没有发出：${reasonOf(error)}`, { prepMs: totalMs, totalMs }); }
-        return done(0, null, `没有发出：${reasonOf(error)}`);
+        return notSent(error, t0, monoNow);
       }
+      const beforeSend = () => { order.beforeSend?.(); requireAgent(); };
       const tHttpStart = monoNow ? monoNow() : 0;
       const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
       if (execStream) {
         if (execStream.isReady()) {
-          const wsRes = await execStream.postAction(payload, sendSignal);
+          const wsRes = await execStream.postAction(payload, sendSignal, beforeSend);
+          if (wsRes.kind === 'notSent') return notSent(wsRes.reason, t0, monoNow);
           if (wsRes.kind !== 'unavailable') {
             const tWsEnd = monoNow ? monoNow() : 0;
             const ackAt = now();
@@ -231,13 +237,15 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
               : unknown(wsRes.reason, { submitTransport: 'ws' });
           }
         }
-        execStream.noteHttpFallback();
       }
       const request: RequestInit = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
       let answer: { status: number; body: unknown };
-      try { order.beforeSend?.(); requireAgent(); } catch (error) { return done(0, null, `没有发出：${reasonOf(error)}`); }
-      try { answer = await call(fetchImpl, EXCHANGE_URL, request); }
-      catch (error) {
+      try { beforeSend(); sendSignal.throwIfAborted(); } catch (error) { return notSent(error, t0, monoNow); }
+      try {
+        const response = call(fetchImpl, EXCHANGE_URL, request);
+        execStream?.noteHttpFallback();
+        answer = await response;
+      } catch (error) {
         if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });
         return unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined);
       }
@@ -340,7 +348,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
       const t0 = monoNow ? monoNow() : 0;
       const includeTransport = Boolean(monoNow || wsSendTx);
       const sizeDecimals = order.market.sizeDecimals ?? 0, priceDecimals = order.market.priceDecimals ?? 0;
-      let signedTxType: number, signedTxInfo: string, form: URLSearchParams | null = null;
+      let signedTxType: number, signedTxInfo: string;
       try {
         const used = await nextNonce(signalFor());
         const signed = (await signer()).signCreateOrder({
@@ -349,20 +357,26 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
         });
         signedTxType = signed.txType;
         signedTxInfo = signed.txInfo;
-        order.beforeSend?.();
       } catch (error) {
         nonce = null;
-        if (monoNow) { const totalMs = elapsedMs(t0, monoNow()); return done(0, null, `没有发出：${reasonOf(error)}`, { prepMs: totalMs, totalMs }); }
-        return done(0, null, `没有发出：${reasonOf(error)}`);
+        return notSent(error, t0, monoNow);
       }
       const waiter = privateStream?.prepareWait(order.clientId) ?? null;
+      const cancelUnsent = (error: unknown) => {
+        waiter?.cancel();
+        nonce = null;
+        return notSent(error, t0, monoNow);
+      };
       const tHttpStart = monoNow ? monoNow() : 0;
       const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
       let accepted = false, submitTransport: OrderSubmitTransport = 'http', ackHttpEnd = tHttpStart;
       let rejectedResult: OrderOutcome | null = null, unknownResult: OrderOutcome | null = null;
       if (wsSendTx && privateStream) {
         if (privateStream.canSendTx()) {
-          const wsRes = await privateStream.sendTx(signedTxType, signedTxInfo, signalFor());
+          let signal: AbortSignal;
+          try { signal = signalFor(); } catch (error) { return cancelUnsent(error); }
+          const wsRes = await privateStream.sendTx(signedTxType, signedTxInfo, signal, () => order.beforeSend?.());
+          if (wsRes.kind === 'notSent') return cancelUnsent(wsRes.reason);
           if (wsRes.kind !== 'unavailable') {
             submitTransport = 'ws';
             ackHttpEnd = monoNow ? monoNow() : 0;
@@ -384,21 +398,26 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
                 ? unknown(wsRes.reason, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'ws' })
                 : unknown(wsRes.reason, { submitTransport: 'ws' });
             }
-          } else {
-            privateStream.noteWsSendFallback();
           }
-        } else {
-          privateStream.noteWsSendFallback();
         }
       }
       if (rejectedResult) return rejectedResult;
       if (unknownResult) return unknownResult;
       if (!accepted) {
-        try { order.beforeSend?.(); } catch (error) { waiter?.cancel(); nonce = null; return done(0, null, `没有发出：${reasonOf(error)}`); }
-        form = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo });
+        let request: RequestInit;
+        try {
+          const body = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo }).toString();
+          const signal = signalFor();
+          request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body, signal };
+          order.beforeSend?.();
+          signal.throwIfAborted();
+        } catch (error) { return cancelUnsent(error); }
         let answer: { status: number; body: unknown };
-        try { answer = await call(fetchImpl, `${rest}/sendTx`, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString(), signal: signalFor() }); }
-        catch (error) {
+        try {
+          const response = call(fetchImpl, `${rest}/sendTx`, request);
+          if (wsSendTx) privateStream?.noteWsSendFallback();
+          answer = await response;
+        } catch (error) {
           waiter?.cancel(); nonce = null;
           if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });
           return unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined);

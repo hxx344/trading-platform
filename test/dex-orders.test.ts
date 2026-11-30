@@ -3,6 +3,7 @@
 // 贯穿的要求（L039、L093、L212）：发出去了但没有确定应答的单只能是 unknown，绝不能当成没成交；「查不到」（absent）与「没查成」（unknown）要分开，
 // 连接器自己不凭时间把「查不到」判成没成交，那要由 live.ts 结合账户持仓与订单过期时限决定。
 import test from 'node:test';
+import { getEventListeners } from 'node:events';
 import { agentResponse } from './fixtures/dex-agent.ts';
 import { addressOf } from '../src/aster/eip712.ts';
 import assert from 'node:assert/strict';
@@ -906,6 +907,124 @@ function makeMockSocket() {
   };
   return sock;
 }
+
+// 两个正式 WS 连接器都在帧编码完毕后才登记应答监听。让模拟时钟在登记时越过截止点。
+function signalAtWsBoundary(advance: () => void): AbortSignal {
+  const signal = signalFor();
+  const add = signal.addEventListener.bind(signal);
+  signal.addEventListener = (...args: Parameters<AbortSignal['addEventListener']>) => {
+    add(...args);
+    if (args[0] === 'abort') advance();
+  };
+  return signal;
+}
+
+test('Entropy 在 WS 帧和 HTTP 请求均已就绪时核对订单与 agent 截止，发送尝试后抛错保留未知', async () => {
+  const socket = makeMockSocket(), stream = new EntropyExecStream({ connect: () => socket });
+  const agent = addressOf(ENTROPY_KEY), deadline = T0 + 10;
+  let clock = T0, authorizationRead = false, orderAllowed = true, httpAttempts = 0, wsAttempts = 0, authCalls = 0;
+  const trader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => clock, execStream: stream,
+    fetchImpl: async (url, init) => {
+      if (url === EXCHANGE) { httpAttempts++; return filled('0.5', '100'); }
+      const { type } = JSON.parse(String(init.body));
+      if (type === 'perpDexs') return json([null, { name: 'io' }]);
+      if (type === 'userRole') { authCalls++; return json({ role: 'agent', data: { user: ADDRESS } }); }
+      assert.equal(type, 'extraAgents');
+      authorizationRead = true;
+      return json([{ address: agent, validUntil: deadline }]);
+    },
+  });
+  const place = (id: number, sendSignal: () => AbortSignal) => {
+    clock = T0; authorizationRead = false; orderAllowed = true;
+    return trader.place(order(IO, id, { beforeSend() { if (!orderAllowed) throw new Error('开仓条件已变化'); } }),
+      () => authorizationRead ? sendSignal() : signalFor());
+  };
+  try {
+    stream.start(); socket.triggerOpen();
+    socket.send = () => { wsAttempts++; throw new Error('写入后连接中断'); };
+    const expire = signalAtWsBoundary(() => { clock = deadline; });
+    const expired = await place(5101, () => expire);
+    assert.ok(expired.kind === 'done' && expired.filledQty === 0 && expired.note.includes('授权缺失或已过期'));
+    const changed = signalAtWsBoundary(() => { orderAllowed = false; });
+    const cancelled = await place(5102, () => changed);
+    assert.ok(cancelled.kind === 'done' && cancelled.filledQty === 0 && cancelled.note.includes('开仓条件已变化'));
+    assert.deepEqual([getEventListeners(expire, 'abort').length, getEventListeners(changed, 'abort').length], [0, 0]);
+    assert.deepEqual([wsAttempts, httpAttempts, stream.status().wsSendFallbacks], [0, 0, 0]);
+
+    const uncertain = await place(5103, signalFor);
+    assert.ok(uncertain.kind === 'unknown' && uncertain.submitTransport === 'ws');
+    stream.close();
+    const httpExpired = await place(5104, () => { clock = deadline; return signalFor(); });
+    assert.ok(httpExpired.kind === 'done' && httpExpired.filledQty === 0 && httpExpired.note.includes('已过期'));
+    const httpCancelled = await place(5105, () => AbortSignal.abort());
+    assert.ok(httpCancelled.kind === 'done' && httpCancelled.filledQty === 0 && httpCancelled.note.includes('没有发出'));
+    assert.deepEqual([authCalls, wsAttempts, httpAttempts, stream.status().wsSendFallbacks], [5, 1, 0, 0]);
+  } finally { stream.close(); }
+});
+
+test('Lighter 在 WS 帧和 HTTP 表单准备后核对委托截止，取消释放 waiter 并重新取 nonce', async t => {
+  const socket = makeMockSocket(), deadline = T0 + 10;
+  let clock = T0, signed = false, wsAttempts = 0, httpAttempts = 0, nonceReads = 0, cancellations = 0;
+  const signer = async (): Promise<LighterSigner> => ({
+    createAuthToken: () => 'offline',
+    signCreateOrder(input) { signed = true; return { txType: 14, txInfo: JSON.stringify({ cid: input.clientOrderIndex }), txHash: 'offline' }; },
+  });
+  const stream = new LighterPrivateStream({ venue: 'lighter', accountIndex: ACCOUNT, connect: () => socket, signer });
+  const prepare = stream.prepareWait.bind(stream);
+  t.mock.method(stream, 'prepareWait', (id: number) => {
+    const waiter = prepare(id);
+    return { ...waiter, cancel() { cancellations++; waiter.cancel(); } };
+  });
+  const trader = createLighterTrader({
+    venue: 'lighter', key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY }, signer,
+    now: () => clock, privateStream: stream, wsSendTx: true,
+    fetchImpl: async url => {
+      if (url.includes('/nextNonce')) return json({ code: 200, nonce: ++nonceReads });
+      assert.ok(url.endsWith('/sendTx'));
+      httpAttempts++;
+      return json({ code: 21502, message: 'rejected' });
+    },
+  });
+  const place = (id: number, sendSignal: () => AbortSignal) => {
+    signed = false; clock = T0;
+    return trader.place(order(M7, id, { beforeSend() { if (clock >= deadline) throw new Error('对冲授权已过期'); } }),
+      () => signed ? sendSignal() : signalFor());
+  };
+  try {
+    stream.start(); socket.triggerOpen();
+    await new Promise(resolve => setImmediate(resolve));
+    socket.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+    assert.ok(stream.canSendTx());
+    socket.send = () => { wsAttempts++; throw new Error('写入后连接中断'); };
+    const expire = signalAtWsBoundary(() => { clock = deadline; });
+    const wsExpired = await place(6101, () => expire);
+    assert.ok(wsExpired.kind === 'done' && wsExpired.filledQty === 0 && wsExpired.note.includes('对冲授权已过期'));
+    assert.equal(getEventListeners(expire, 'abort').length, 0);
+    assert.deepEqual([wsAttempts, httpAttempts, nonceReads, cancellations, stream.status().wsSendFallbacks], [0, 0, 1, 1, 0]);
+
+    const uncertain = await place(6102, signalFor);
+    assert.ok(uncertain.kind === 'unknown' && uncertain.submitTransport === 'ws');
+    stream.tripWsSendBreaker();
+    const httpExpired = await place(6103, () => { clock = deadline; return signalFor(); });
+    assert.ok(httpExpired.kind === 'done' && httpExpired.filledQty === 0 && httpExpired.note.includes('对冲授权已过期'));
+    const encode = URLSearchParams.prototype.toString;
+    const encoding = t.mock.method(URLSearchParams.prototype, 'toString', function (this: URLSearchParams) {
+      const body = encode.call(this);
+      if (this.has('tx_info')) clock = deadline;
+      return body;
+    });
+    const expiredWhileEncoding = await place(6104, signalFor);
+    encoding.mock.restore();
+    assert.ok(expiredWhileEncoding.kind === 'done' && expiredWhileEncoding.filledQty === 0 && expiredWhileEncoding.note.includes('对冲授权已过期'));
+    const httpAborted = await place(6105, () => AbortSignal.abort());
+    assert.ok(httpAborted.kind === 'done' && httpAborted.filledQty === 0 && httpAborted.note.includes('没有发出'));
+    assert.deepEqual([wsAttempts, httpAttempts, nonceReads, cancellations, stream.status().wsSendFallbacks], [1, 0, 5, 5, 0]);
+    const sent = await place(6106, signalFor);
+    assert.ok(sent.kind === 'done' && sent.submitTransport === 'http' && sent.note.includes('交易所拒绝'));
+    assert.deepEqual([wsAttempts, httpAttempts, nonceReads, stream.status().wsSendFallbacks], [1, 1, 6, 1]);
+  } finally { stream.close(); }
+});
 
 test('EntropyExecStream 与 createEntropyTrader：WS 发单命中、400 拒单、熔断、在途断线不重发、未就绪回退 HTTP 与 warm 预热', async t => {
   const sockets: ReturnType<typeof makeMockSocket>[] = [];

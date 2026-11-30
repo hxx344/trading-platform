@@ -19,6 +19,7 @@ export interface EntropyExecStatus {
 
 export type EntropyWsPostResult =
   | { kind: 'unavailable' }
+  | { kind: 'notSent'; reason: string }
   | { kind: 'action'; payload: unknown }
   | { kind: 'error'; message: string }
   | { kind: 'unknown'; reason: string };
@@ -143,20 +144,23 @@ export class EntropyExecStream {
     this.drop(null);
   }
 
-  async postAction(payload: unknown, signal: AbortSignal): Promise<EntropyWsPostResult> {
-    if (!this.isReady() || signal.aborted) return { kind: 'unavailable' };
+  async postAction(payload: unknown, signal: AbortSignal, beforeSend?: () => void): Promise<EntropyWsPostResult> {
+    if (signal.aborted) return { kind: 'notSent', reason: '请求超时或被中止' };
+    if (!this.isReady()) return { kind: 'unavailable' };
     const socket = this.socket;
     if (!socket || socket.readyState !== 1) return { kind: 'unavailable' };
     const id = ++this.postId;
-    const frame = JSON.stringify({ method: 'post', id, request: { type: 'action', payload } });
+    let frame: string;
+    try { frame = JSON.stringify({ method: 'post', id, request: { type: 'action', payload } }); }
+    catch (error) { return { kind: 'notSent', reason: cleanText(error instanceof Error ? error.message : String(error)) }; }
     return new Promise<EntropyWsPostResult>(resolve => {
-      let settled = false;
+      let settled = false, sendAttempted = false;
       const finish = (result: EntropyWsPostResult) => {
         if (settled) return;
         settled = true;
         if (this.pending.get(id) === entry) this.pending.delete(id);
         signal.removeEventListener('abort', onAbort);
-        resolve(result);
+        resolve(!sendAttempted && result.kind === 'unknown' ? { kind: 'notSent', reason: result.reason } : result);
       };
       const onAbort = () => {
         finish({ kind: 'unknown', reason: '请求超时或被中止' });
@@ -167,10 +171,15 @@ export class EntropyExecStream {
       this.pending.set(id, entry);
       signal.addEventListener('abort', onAbort, { once: true });
       try {
+        beforeSend?.();
+        signal.throwIfAborted();
+        if (settled) return;
+        sendAttempted = true;
         socket.send(frame);
       } catch (error) {
-        // socket.send() 抛出后无法确定帧是否已进底层缓冲区，按 L039/L212 保守记为 unknown，绝不回退重发。
-        finish({ kind: 'unknown', reason: `WS 发送异常：${cleanText(error instanceof Error ? error.message : String(error))}` });
+        const reason = cleanText(error instanceof Error ? error.message : String(error));
+        // 一旦进入 socket.send，抛错也不能排除帧已入底层缓冲区。
+        finish(sendAttempted ? { kind: 'unknown', reason: `WS 发送异常：${reason}` } : { kind: 'notSent', reason });
         return;
       }
       if (signal.aborted) onAbort();

@@ -24,6 +24,7 @@ export interface LighterPrivateStatus {
 
 export type LighterWsSendResult =
   | { kind: 'unavailable' }
+  | { kind: 'notSent'; reason: string }
   | { kind: 'accepted' }
   | { kind: 'rejected'; code: number; message: string }
   | { kind: 'unknown'; reason: string };
@@ -269,9 +270,10 @@ export class LighterPrivateStream {
     return { cancel, wait };
   }
 
-  /** 通过已鉴权私有 WS 直接提交签名交易（jsonapi/sendtx）；发送前未就绪返 unavailable，发出后异常一律 unknown（L039/L212）。 */
-  async sendTx(txType: number, txInfo: string, signal: AbortSignal): Promise<LighterWsSendResult> {
-    if (!this.canSendTx() || signal.aborted) return { kind: 'unavailable' };
+  /** 通过已鉴权私有 WS 提交签名交易；本地取消不回退，尝试发送后的异常一律 unknown（L039/L212）。 */
+  async sendTx(txType: number, txInfo: string, signal: AbortSignal, beforeSend?: () => void): Promise<LighterWsSendResult> {
+    if (signal.aborted) return { kind: 'notSent', reason: 'WS 发单超时或被中止' };
+    if (!this.canSendTx()) return { kind: 'unavailable' };
     const socket = this.socket;
     if (!socket || socket.readyState !== 1) return { kind: 'unavailable' };
     if (typeof txInfo !== 'string' || !Number.isSafeInteger(txType) || txType < 0) return { kind: 'unavailable' };
@@ -288,13 +290,13 @@ export class LighterPrivateStream {
     const id = `tx-${++this.txSeq}`;
     const frame = `{"type":"jsonapi/sendtx","data":{"id":${JSON.stringify(id)},"tx_type":${txType},"tx_info":${trimmed}}}`;
     return new Promise<LighterWsSendResult>(resolve => {
-      let settled = false;
+      let settled = false, sendAttempted = false;
       const finish = (result: LighterWsSendResult) => {
         if (settled) return;
         settled = true;
         if (this.pendingTxs.get(id) === entry) this.pendingTxs.delete(id);
         signal.removeEventListener('abort', onAbort);
-        resolve(result);
+        resolve(!sendAttempted && result.kind === 'unknown' ? { kind: 'notSent', reason: result.reason } : result);
       };
       const onAbort = () => {
         finish({ kind: 'unknown', reason: 'WS 发单超时或被中止' });
@@ -303,9 +305,14 @@ export class LighterPrivateStream {
       this.pendingTxs.set(id, entry);
       signal.addEventListener('abort', onAbort, { once: true });
       try {
+        beforeSend?.();
+        signal.throwIfAborted();
+        if (settled) return;
+        sendAttempted = true;
         socket.send(frame);
       } catch (error) {
-        finish({ kind: 'unknown', reason: `WS 发单异常：${this.cleanError(error)}` });
+        const reason = this.cleanError(error);
+        finish(sendAttempted ? { kind: 'unknown', reason: `WS 发单异常：${reason}` } : { kind: 'notSent', reason });
         return;
       }
       if (signal.aborted) onAbort();

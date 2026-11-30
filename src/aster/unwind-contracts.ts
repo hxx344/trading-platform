@@ -357,9 +357,16 @@ export function shouldCancelOpenOrder(input: CancelDecisionInput): string | null
 
   const diff = cmp(orderPrice, want.price);
   if (diff === 0) return null;
-  // Retreat immediately when market moves against us; only chase toward mid after minRestMs.
-  if ((side === 'buy' && diff > 0) || (side === 'sell' && diff < 0)) return '盘口外移，立即撤单跟价';
-  if (now - createdAt >= minRestMs) return '盘口拉开且已满最小挂单时长，改价追近';
+  const tickU = units(tickSize);
+  const wantU = units(want.price);
+  const adverse = (side === 'buy' && diff > 0) || (side === 'sell' && diff < 0);
+  // Only retreat immediately on >= 2-tick adverse drift (1-tick crossing is already caught above); 1-tick noise respects minRestMs.
+  if ((side === 'buy' && priceU - wantU >= 2n * tickU) || (side === 'sell' && wantU - priceU >= 2n * tickU)) {
+    return '盘口外移，立即撤单跟价';
+  }
+  if (now - createdAt >= minRestMs) {
+    return adverse ? '盘口外移且已满最小挂单时长，改价跟单' : '盘口拉开且已满最小挂单时长，改价追近';
+  }
   return null;
 }
 

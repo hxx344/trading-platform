@@ -12,6 +12,7 @@
 // Retry-After（5–120 秒）暂停全部 REST。
 import { EQN_REST, EQN_WS, FLASH_CHANNEL, MOVE_CHANNELS, newestFirst, parsePushFrame, parseRestPage, type MoveChannel, type NewsItem } from './eqn.ts';
 import { anySignal } from '../any-signal.mjs';
+import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 
 export interface NewsSocket {
   addEventListener(type: 'open', listener: () => void): void;
@@ -95,7 +96,8 @@ export function createNewsFeed({ fetchImpl = fetch, connect = url => new WebSock
   async function readPage(channel: string, limit: number): Promise<NewsItem[]> {
     const wait = cooldownUntil - now();
     if (wait > 0) throw new Error(`EQN 接口限流，${Math.ceil(wait / 1_000)} 秒后重试`);
-    const response = await fetchImpl(`${EQN_REST}/news?channel=${encodeURIComponent(channel)}&limit=${limit}`, { headers: { accept: 'application/json' }, signal: anySignal([stopped.signal], REST_TIMEOUT_MS) });
+    const signal = anySignal([stopped.signal], REST_TIMEOUT_MS);
+    const response = await fetchImpl(`${EQN_REST}/news?channel=${encodeURIComponent(channel)}&limit=${limit}`, { headers: { accept: 'application/json' }, signal });
     if (response.status === 429) {
       // 没有 Retry-After 或不是秒数（HTTP 日期）时按 10 秒。
       const header = response.headers.get('retry-after'), retry = header === null || header.trim() === '' ? NaN : Number(header);
@@ -107,13 +109,15 @@ export function createNewsFeed({ fetchImpl = fetch, connect = url => new WebSock
       await response.body?.cancel().catch(() => {});
       throw new Error(`EQN 快讯接口返回 ${response.status}`);
     }
-    // 先按 content-length 拒掉大应答；没有这个头时读完再按字符数比较（读取受 8 秒超时约束）。
-    if (Number(response.headers.get('content-length')) > BODY_MAX) { await response.body?.cancel().catch(() => {}); throw new Error('EQN 快讯应答过大'); }
-    const body = await response.text();
-    if (body.length > BODY_MAX) throw new Error('EQN 快讯应答过大');
-    let parsed: unknown;
-    try { parsed = JSON.parse(body); } catch { throw new Error('EQN 快讯应答不是 JSON'); }
-    return parseRestPage(parsed);
+    try {
+      return parseRestPage(await readJsonResponse(response, { maxBytes: BODY_MAX, signal }));
+    } catch (error) {
+      if (error instanceof ExchangeResponseError) {
+        if (error.code === 'response_limit') throw new Error('EQN 快讯应答过大');
+        if (error.code === 'invalid_data') throw new Error('EQN 快讯应答不是 JSON');
+      }
+      throw error;
+    }
   }
 
   // ---- 快讯 ----

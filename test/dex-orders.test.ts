@@ -74,6 +74,19 @@ function entropyHarness(start = T0) {
 const filled = (size: string, price: string) => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: size, avgPx: price, oid: 77 } }] } } });
 const IO = market('entropy', 3, { coin: 'io:NVDA' });
 
+test('交易回报按流的字节上限中止，已发送订单保留未知状态', async () => {
+  const h = entropyHarness(), chunk = new TextEncoder().encode('测'.repeat(20_000));
+  let blocks = 0, cancelled = false;
+  h.exchange = () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) { if (++blocks <= 10) controller.enqueue(chunk); else controller.close(); },
+    cancel() { cancelled = true; },
+  }));
+  const outcome = await h.trader.place(order(IO, T0), signalFor);
+  assert.equal(outcome.kind, 'unknown');
+  assert.equal(h.sent().length, 1);
+  assert.ok(cancelled && blocks < 10);
+});
+
 test('Entropy 发送时按签名地址验证 agent 的原账户和有效期，具名与默认钱包均可轮换，错误时 HTTP 和 WS 都零发送', async () => {
   const agent = addressOf(ENTROPY_KEY);
   const socket = makeMockSocket();

@@ -42,6 +42,22 @@ function harness({ pages = {} as Record<string, unknown[]>, status = 200, retryA
   return { feed, sockets, requests, logs, state };
 }
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+test('快讯没有长度头时按多字节分块中止并保留错误', async t => {
+  const chunk = new TextEncoder().encode('测'.repeat(32_768));
+  let blocks = 0, cancelled = false;
+  const feed = createNewsFeed({
+    connect: url => new FakeSocket(url), log: () => {},
+    fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) { if (++blocks <= 30) controller.enqueue(chunk); else controller.close(); },
+      cancel() { cancelled = true; },
+    })),
+  });
+  t.after(() => feed.close());
+  await settle();
+  assert.match(feed.flash().rest.error ?? '', /应答过大/);
+  assert.ok(cancelled && blocks < 30);
+});
 async function advance(ms: number) { mock.timers.tick(ms); await settle(); }
 
 test('解析：REST 条目、链接只收 https、AI 摘要与总览、格式不对的条目跳过', () => {

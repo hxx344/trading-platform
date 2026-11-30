@@ -5,6 +5,7 @@
 // 报错文案先去掉长的十六进制串与长数字（地址、账户编号），再给日志与页面。
 import { addressOf, warmSecp256k1 } from '../aster/eip712.ts';
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
+import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import type { EntropyExecStream } from './entropy-exec.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
 import { hip3Asset, iocOrderAction, signL1Action } from './hyperliquid.ts';
@@ -64,11 +65,16 @@ const absent = (reason: string): { kind: 'absent'; reason: string } => ({ kind: 
 /** 发一个请求并读回 JSON：返回 HTTP 状态与应答体（不是 JSON 时 body 为 null）。网络错误与超时照常抛出。 */
 async function call(fetchImpl: FetchLike, url: string, init: RequestInit): Promise<{ status: number; body: unknown }> {
   const response = await fetchImpl(url, init);
-  const text = await response.text();
-  if (text.length > RESPONSE_LIMIT) throw new Error('响应过大');
-  let body: unknown = null;
-  try { body = JSON.parse(text) as unknown; } catch { /* 不是 JSON */ }
-  return { status: response.status, body };
+  try {
+    const body = await readJsonResponse(response, { maxBytes: RESPONSE_LIMIT, ...(init.signal ? { signal: init.signal } : {}) });
+    return { status: response.status, body };
+  } catch (error) {
+    if (error instanceof ExchangeResponseError) {
+      if (error.code === 'invalid_data') return { status: response.status, body: null };
+      if (error.code === 'response_limit') throw new Error('响应过大');
+    }
+    throw error;
+  }
 }
 const jsonPost = (body: unknown, signal: AbortSignal): RequestInit => ({ method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
 

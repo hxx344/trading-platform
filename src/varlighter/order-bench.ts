@@ -3,6 +3,7 @@
 // - 测速前自动记录公共 REST 基线延时与 Entropy 的 userAbstraction 账户模式（统一账户 unifiedAccount vs 标准分账 default/disabled）；
 // - 严格防冲突：共享实盘 VenueTrader 队列、2^46 起独立 clientId 号段、不记入 entropy_cost、禁止同标的活跃持仓并发、$30 硬上限、
 //   意外成交或结果未知立即中止并告警、连续 3 次前置拒绝提前结束且不混入成功分布（L039、L202、L203、L206、L212）。
+import { DatabaseSync } from 'node:sqlite';
 import type { KeyVenue } from '../dex/keys.ts';
 import { anySignal } from '../any-signal.mjs';
 import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
@@ -30,6 +31,7 @@ import type {
 export const ORDER_BENCH_RUNTIME_KEY = 'orderBenchRuntime';
 export const ORDER_BENCH_HISTORY_KEY = 'orderBenchHistory';
 export const ORDER_BENCH_PENDING_KEY = 'orderBenchPending';
+export const ORDER_BENCH_REVIEWED_KEY = 'orderBenchReviewedThrough';
 export const ORDER_BENCH_VENUES: readonly KeyVenue[] = ['entropy', 'lighter', 'rh'];
 export const ORDER_BENCH_MAX_COUNT = 10;
 export const ORDER_BENCH_MIN_INTERVAL_MS = 500;
@@ -69,6 +71,7 @@ export interface OrderBenchRequest {
 }
 
 export interface OrderBenchStore {
+  file?: string;
   state<T>(key: string): T | null;
   setState(key: string, value: unknown, at: number): void;
   saveLiveState?(key: string, value: unknown, at: number): void;
@@ -338,6 +341,27 @@ function loadHistory(store: OrderBenchStore): OrderBenchRunView[] {
   }
 }
 
+// Transitional on-disk arrays had no reviewed-through number. Stream only their settlement evidence;
+// regular starts and migrations directly from v0.133.0 never open this reader.
+function readBenchSettlements(file: string | undefined): { settled: Set<number>; verified: number } {
+  const settled = new Set<number>();
+  let verified = BENCH_CLIENT_ID_BASE;
+  if (!file || file === ':memory:') return { settled, verified };
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const rows = db.prepare(`SELECT message FROM events WHERE kind = 'order-bench' AND (
+      message GLOB '已人工核对并结清，*' OR message GLOB '原订单终态确认零成交，*' OR message GLOB '已人工核对所有原账户的旧版测速记录，*')`);
+    for (const row of rows.iterate()) {
+      if (typeof row.message !== 'string') continue;
+      const single = /^(?:已人工核对并结清|原订单终态确认零成交)，.+ 订单 (\d+)，原账户指纹 /.exec(row.message);
+      const group = /^已人工核对所有原账户的旧版测速记录，待核对起号 \d+，确认最高自编号 (\d+)$/.exec(row.message);
+      if (single && benchId(Number(single[1]))) settled.add(Number(single[1]));
+      if (group && highWater(Number(group[1]))) verified = Math.max(verified, Number(group[1]));
+    }
+  } finally { db.close(); }
+  return { settled, verified };
+}
+
 export function createOrderBencher(deps: OrderBenchDeps) {
   const { store, now, monoNow, log, fetchImpl, stopSignal } = deps;
   let history: OrderBenchRunView[] = loadHistory(store);
@@ -345,16 +369,23 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   let pending: OrderBenchPendingView[] = [];
   let legacy: OrderBenchLegacyView | null = null;
   let ledgerProblem: string | null = null;
-  let lastClientId = BENCH_CLIENT_ID_BASE, runtimeUnknown = false;
+  let lastClientId = BENCH_CLIENT_ID_BASE, runtimeUnknown = false, runtimeId: number | null = null;
   for (const run of history) for (const probe of run.probes) {
     if (benchId(probe.clientId)) lastClientId = Math.max(lastClientId, probe.clientId);
   }
   try {
     const runtime = store.state<unknown>(ORDER_BENCH_RUNTIME_KEY);
-    if (isRecord(runtime) && highWater(runtime.lastClientId)) lastClientId = Math.max(lastClientId, runtime.lastClientId);
+    if (isRecord(runtime) && highWater(runtime.lastClientId)) {
+      runtimeId = runtime.lastClientId;
+      lastClientId = Math.max(lastClientId, runtimeId);
+    }
     else runtimeUnknown = runtime !== null || history.length > 0;
   } catch { runtimeUnknown = true; }
   const ledger = (items: OrderBenchPendingView[]) => legacy ? { version: 2, pending: items, legacy } : items;
+  function together(commit: () => void) {
+    if (store.writeLiveTransaction) store.writeLiveTransaction(commit);
+    else commit();
+  }
   function savePending(next: OrderBenchPendingView[]) {
     durable(ORDER_BENCH_PENDING_KEY, ledger(next), now());
     pending = next;
@@ -365,36 +396,13 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       durable(ORDER_BENCH_PENDING_KEY, ledger(next), at);
       store.event?.(at, 'order-bench', item.symbol, `${detail}，${VENUE_NAMES[item.venue]} ${item.symbol} 订单 ${item.clientId}，原账户指纹 ${item.accountHash ?? '未保存'}`);
     };
-    if (store.writeLiveTransaction) store.writeLiveTransaction(commit);
-    else commit();
+    together(commit);
     pending = next;
   }
   try {
     let stored = store.state<unknown>(ORDER_BENCH_PENDING_KEY);
-    if (stored === null) {
-      const older: OrderBenchPendingView[] = [];
-      const covered = new Set<number>();
-      for (const run of history) for (const p of run.probes) {
-        if (!benchId(p.clientId) || !ORDER_BENCH_VENUES.includes(run.venue) || !SYMBOL_RE.test(run.symbol)
-          || !(Number.isFinite(p.qty) && p.qty > 0 && Number.isFinite(p.limit) && p.limit > 0 && Number.isFinite(p.sentAt))
-          || !['ok', 'rejected', 'filled', 'unknown'].includes(p.classification)) continue;
-        covered.add(p.clientId);
-        if (p.classification !== 'filled' && p.classification !== 'unknown') continue;
-        older.push({ clientId: p.clientId, venue: run.venue, symbol: run.symbol, accountHash: null, marketId: null,
-          coin: null, sentAt: p.sentAt, qty: p.qty, limit: p.limit, status: p.classification, filledQty: null });
-      }
-      // 旧版先持久化连续编号，然后才可能发包，整轮结束才写历史。只遍历有限的历史，避免按高水位大小循环。
-      let next = BENCH_CLIENT_ID_BASE + 1, firstMissing: number | null = null, lastMissing: number | null = null;
-      for (const id of [...covered].sort((a, b) => a - b)) {
-        if (id > next) { firstMissing ??= next; lastMissing = id - 1; }
-        next = id + 1;
-      }
-      if (next <= lastClientId) { firstMissing ??= next; lastMissing = lastClientId; }
-      if (runtimeUnknown || firstMissing !== null) legacy = { firstClientId: firstMissing ?? Math.min(next, MAX_CLIENT_ID),
-        lastClientId: runtimeUnknown ? null : lastMissing, knownHighWater: lastClientId };
-      // 空数组同样是已迁移标记。全局缺口和可定位单用同一耐久写入保存或一起失败。
-      savePending(older);
-    } else {
+    const hasLedger = stored !== null;
+    if (hasLedger) {
       if (isRecord(stored) && stored.version === 2 && isRecord(stored.legacy)) {
         const gap = stored.legacy;
         if (!benchId(gap.firstClientId) || !highWater(gap.knownHighWater)
@@ -412,10 +420,52 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         || new Set(stored.map(p => p.clientId)).size !== stored.length) throw new Error('记录格式无效');
       pending = stored as OrderBenchPendingView[];
       for (const p of pending) lastClientId = Math.max(lastClientId, p.clientId);
-      if (!legacy && runtimeUnknown) {
-        legacy = { firstClientId: Math.min(lastClientId + 1, MAX_CLIENT_ID), lastClientId: null, knownHighWater: lastClientId };
-        savePending(pending);
+    }
+    let marker: unknown;
+    try { marker = store.state<unknown>(ORDER_BENCH_REVIEWED_KEY); } catch { marker = undefined; }
+    const invalidMarker = marker !== null && (!highWater(marker) || !hasLedger || marker > lastClientId);
+    const previousProof = hasLedger && (marker === null || invalidMarker) && lastClientId > BENCH_CLIENT_ID_BASE
+      ? readBenchSettlements(store.file) : null;
+    const reviewed = Math.max(!invalidMarker && highWater(marker) ? marker : BENCH_CLIENT_ID_BASE,
+      legacy?.knownHighWater ?? BENCH_CLIENT_ID_BASE, previousProof?.verified ?? BENCH_CLIENT_ID_BASE);
+    for (const id of previousProof?.settled ?? []) lastClientId = Math.max(lastClientId, id);
+    lastClientId = Math.max(lastClientId, reviewed);
+    runtimeUnknown ||= invalidMarker || (runtimeId ?? BENCH_CLIENT_ID_BASE) < lastClientId;
+    const previousGap = legacy;
+    const recorded = new Set(pending.map(p => p.clientId));
+    for (const id of previousProof?.settled ?? []) recorded.add(id);
+    const known = new Set(recorded);
+    for (const run of history) for (const p of run.probes) {
+      if (!benchId(p.clientId) || p.clientId <= reviewed || !ORDER_BENCH_VENUES.includes(run.venue) || !SYMBOL_RE.test(run.symbol)
+        || !(Number.isFinite(p.qty) && p.qty > 0 && Number.isFinite(p.limit) && p.limit > 0 && Number.isFinite(p.sentAt))
+        || !['ok', 'rejected', 'filled', 'unknown'].includes(p.classification)) continue;
+      if (!recorded.has(p.clientId) && (p.classification === 'filled' || p.classification === 'unknown')) {
+        pending.push({ clientId: p.clientId, venue: run.venue, symbol: run.symbol, accountHash: null, marketId: null,
+          coin: null, sentAt: p.sentAt, qty: p.qty, limit: p.limit, status: p.classification, filledQty: null });
+        recorded.add(p.clientId);
       }
+      known.add(p.clientId);
+    }
+    // Only the bounded history and known orders are examined, even if a legacy counter jumped by billions.
+    let next = reviewed + 1, firstMissing: number | null = null, lastMissing: number | null = null;
+    for (const id of [...known].filter(id => id > reviewed && id <= lastClientId).sort((a, b) => a - b)) {
+      if (id > next) { firstMissing ??= next; lastMissing = id - 1; }
+      next = id + 1;
+    }
+    if (next <= lastClientId) { firstMissing ??= next; lastMissing = lastClientId; }
+    if (legacy || runtimeUnknown || firstMissing !== null) {
+      legacy = {
+        firstClientId: Math.min(legacy?.firstClientId ?? MAX_CLIENT_ID, firstMissing ?? (runtimeUnknown ? Math.min(next, MAX_CLIENT_ID) : MAX_CLIENT_ID)),
+        lastClientId: runtimeUnknown || legacy?.lastClientId === null ? null : Math.max(legacy?.lastClientId ?? 0, lastMissing ?? 0),
+        knownHighWater: lastClientId,
+      };
+    }
+    if (!hasLedger || marker !== lastClientId || runtimeUnknown && previousGap?.lastClientId !== null) {
+      const at = now();
+      together(() => {
+        durable(ORDER_BENCH_PENDING_KEY, ledger(pending), at);
+        durable(ORDER_BENCH_REVIEWED_KEY, lastClientId, at);
+      });
     }
   } catch {
     ledgerProblem = '测速未决记录读取失败，已停止新开仓和测速。请从备份核对并修复记录';
@@ -435,14 +485,6 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     if (benchAlerts.some(item => item.key === key)) return;
     benchAlerts.push({ key, text });
     if (benchAlerts.length > MAX_ALERTS) benchAlerts.shift();
-  }
-
-  function allocateClientId(at: number): number {
-    const next = Math.max(lastClientId + 1, BENCH_CLIENT_ID_BASE);
-    if (next > MAX_CLIENT_ID) fail(500, 'client_id_overflow', '测速自编号超出上限');
-    lastClientId = next;
-    durable(ORDER_BENCH_RUNTIME_KEY, { lastClientId }, at);
-    return next;
   }
 
   function saveHistory(at: number): void {
@@ -562,12 +604,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           break;
         }
 
-        let clientId: number;
-        try {
-          clientId = allocateClientId(now());
-        } catch (error) {
+        const clientId = lastClientId + 1;
+        if (clientId > MAX_CLIENT_ID) {
           run.status = 'aborted';
-          run.error = `保存测速编号失败，未发单：${scrub(error instanceof Error ? error.message : String(error))}`;
+          run.error = '测速自编号超出上限，未发单';
           break;
         }
 
@@ -590,7 +630,16 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         const sentAt = now();
         const intent: OrderBenchPendingView = { clientId, venue: req.venue, symbol: curMarket.symbol, accountHash, marketId: curMarket.id,
           coin: curMarket.coin ?? null, sentAt, qty: order.qty, limit: order.limit, status: 'pending', filledQty: null };
-        try { savePending([...pending, intent]); }
+        try {
+          const next = [...pending, intent];
+          together(() => {
+            durable(ORDER_BENCH_RUNTIME_KEY, { lastClientId: clientId }, sentAt);
+            durable(ORDER_BENCH_PENDING_KEY, ledger(next), sentAt);
+            durable(ORDER_BENCH_REVIEWED_KEY, clientId, sentAt);
+          });
+          lastClientId = clientId;
+          pending = next;
+        }
         catch { run.status = 'aborted'; run.error = '保存测速下单意图失败，未发单'; break; }
         const tStart = monoNow();
         let outcome: OrderOutcome;
@@ -902,9 +951,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         durable(ORDER_BENCH_RUNTIME_KEY, { lastClientId: verified }, at);
         store.event?.(at, 'order-bench', null, `已人工核对所有原账户的旧版测速记录，待核对起号 ${gap.firstClientId}，确认最高自编号 ${verified}`);
         durable(ORDER_BENCH_PENDING_KEY, pending, at);
+        durable(ORDER_BENCH_REVIEWED_KEY, verified, at);
       };
-      if (store.writeLiveTransaction) store.writeLiveTransaction(commit);
-      else commit();
+      together(commit);
       lastClientId = verified; legacy = null;
       const alert = benchAlerts.findIndex(item => item.key === 'orderbench:legacy');
       if (alert !== -1) benchAlerts.splice(alert, 1);

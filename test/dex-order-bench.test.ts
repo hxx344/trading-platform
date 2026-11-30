@@ -2,7 +2,7 @@
 // 覆盖远价 IOC 限价与 $30 硬上限校验、monoNow/baseline/账户模式采集、前置拒单排除与 3 连拒中止、
 // 意外成交与结果未知立即中止告警（L039/L212）、runId 绑定停止（L202）、同标的实盘持仓隔离、
 // clientId >= 2^46 跨重启持久且不污染 entropy_cost，以及通过 openVarLighter + localDexForward 的路由闭环。
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { agentResponse } from './fixtures/dex-agent.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -19,6 +19,7 @@ import {
   BENCH_CLIENT_ID_BASE,
   ORDER_BENCH_HISTORY_KEY,
   ORDER_BENCH_PENDING_KEY,
+  ORDER_BENCH_REVIEWED_KEY,
   ORDER_BENCH_RUNTIME_KEY,
   OrderBenchError,
   classifyBenchOutcome,
@@ -29,7 +30,7 @@ import {
 } from '../src/varlighter/order-bench.ts';
 import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
-import type { OrderBenchRunView, OrderBenchView } from '../src/varlighter/views.ts';
+import type { OrderBenchProbeView, OrderBenchRunView, OrderBenchView } from '../src/varlighter/views.ts';
 
 const T0 = Date.parse('2026-11-28T10:00:00Z');
 const ENTROPY_KEY = '0x' + '11'.repeat(32);
@@ -85,21 +86,41 @@ async function waitDone(viewFn: () => OrderBenchView, timeoutMs = 4_000): Promis
   throw new Error('等待下单测速完成超时');
 }
 
+function recoveryFixture(t: TestContext) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-legacy-gap-')), file = path.join(dir, VARLIGHTER_FILE);
+  const store = openVarLighterStore(file), keys = setupKeys(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const make = () => createOrderBencher({
+    store, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
+    fetchImpl: async () => assert.fail('未决期间不能访问交易所'), trader: () => assert.fail('未决期间不能发单'),
+    venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
+    quote: () => ({ bid: 182, ask: 182.2, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
+  });
+  // v0.133.0 only writes runtime.lastClientId and the completed run. It never touches the newer ledger.
+  const legacyRun = (id: number, classification: OrderBenchProbeView['classification'], venue: 'lighter' | 'rh' = 'lighter'): OrderBenchRunView => {
+    const probe: OrderBenchProbeView = { seq: 1, sentAt: T0, clientId: id, cloid: null, bid: 182, ask: 182.2, limit: 180, qty: 0.01,
+      notionalUsd: 1.8, prepMs: 2, httpMs: 8, totalMs: 10, confirmSource: classification === 'unknown' ? null : 'sync',
+      submitTransport: 'http', classification, status: classification };
+    return { id: `ob-${T0.toString(36)}-${id}`, venue, venueName: venue === 'rh' ? 'Lighter RH' : 'Lighter', symbol: 'NVDA', method: 'far_ioc',
+      count: 1, intervalMs: 500, offsetBps: 300, note: '', startedAt: T0, finishedAt: T0, infoRttMs: null, accountMode: null,
+      accountModeLabel: null, privateWsSubscribed: false, status: classification === 'filled' || classification === 'unknown' ? 'aborted' : 'completed',
+      unexpectedFill: classification === 'filled', unknownOutcome: classification === 'unknown', error: null, summary: summarizeBenchProbes([probe]), probes: [probe] };
+  };
+  const legacyWrite = (lastClientId: number, runs: OrderBenchRunView[]) => {
+    store.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId }, T0);
+    store.setState(ORDER_BENCH_HISTORY_KEY, runs, T0);
+  };
+  return { store, file, make, legacyRun, legacyWrite };
+}
+
 test('旧测速高水位迁移：新库、已有新账本、完整旧历史与缺失历史分别处理，人工结清后跨重启不重复上锁', async t => {
   const base = BENCH_CLIENT_ID_BASE;
   function fixture(high: number | null, ids: number[], established = false, filled = 0) {
-    const dir = mkdtempSync(path.join(tmpdir(), 'dex-legacy-gap-')), store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE)), keys = setupKeys(dir);
-    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const { store, make } = recoveryFixture(t);
     if (high !== null) store.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId: base + high }, T0);
-    if (established) store.setState(ORDER_BENCH_PENDING_KEY, [], T0);
+    if (established) { store.setState(ORDER_BENCH_PENDING_KEY, [], T0); store.setState(ORDER_BENCH_REVIEWED_KEY, base + high!, T0); }
     store.setState(ORDER_BENCH_HISTORY_KEY, ids.map(id => ({ id: String(id), venue: 'lighter', symbol: 'NVDA', summary: {},
       probes: [{ seq: 1, totalMs: 10, at: T0, sentAt: T0, qty: 0.01, limit: 180, clientId: base + id, classification: id === filled ? 'filled' : 'ok' }] })), T0);
-    const make = () => createOrderBencher({
-      store, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
-      fetchImpl: async () => assert.fail('未决期间不能访问交易所'), trader: () => assert.fail('未决期间不能发单'),
-      venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
-      quote: () => ({ bid: 182, ask: 182.2, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
-    });
     return { store, make };
   }
   for (const clean of [fixture(null, []), fixture(42, [], true), fixture(3, [3, 2, 1])]) {
@@ -134,6 +155,56 @@ test('旧测速高水位迁移：新库、已有新账本、完整旧历史与�
     await assert.rejects(again.settle(confirmation), /已变化/);
     assert.ok(missing.store.events(10).some(e => e.kind === 'order-bench' && e.message.includes(String(top))));
   }
+});
+
+test('新版空账本回退再升级：同毫秒旧成交与未知各自阻塞，清历史和跳号全局核对，结清后不重锁', async t => {
+  const { make, legacyWrite, legacyRun, store } = recoveryFixture(t), base = BENCH_CLIENT_ID_BASE;
+  make(); assert.equal(store.state(ORDER_BENCH_REVIEWED_KEY), base);
+  const filled = legacyRun(base + 1, 'filled');
+  legacyWrite(base + 1, [filled]);
+  const upgraded = make(), [order] = upgraded.view().pending;
+  assert.ok(upgraded.liveBlock('lighter', 'NVDA')?.attention); assert.equal(upgraded.liveBlock('rh', 'NVDA'), null);
+  assert.equal(order?.status, 'filled'); assert.equal(order?.accountHash, null);
+  await upgraded.settle({ ...order, confirm: String(base + 1) });
+  const unknown = legacyRun(base + 2, 'unknown', 'rh');
+  legacyWrite(base + 2, [unknown, filled]);
+  const twice = make();
+  assert.equal(twice.liveBlock('lighter', 'NVDA'), null);
+  assert.deepEqual(twice.view().pending.map(p => [p.clientId, p.status]), [[base + 2, 'unknown']]);
+  legacyWrite(base + 4, []); // The old version cleared its history. Its allocated sequence still survives.
+  const gap = make().view().legacy!;
+  assert.deepEqual(gap, { firstClientId: base + 3, lastClientId: base + 4, knownHighWater: base + 4 });
+  const top = base + 100_000_000;
+  legacyWrite(top, [legacyRun(top, 'ok')]);
+  const app = make(), extended = app.view().legacy!;
+  assert.deepEqual(extended, { firstClientId: base + 3, lastClientId: top - 1, knownHighWater: top });
+  assert.ok(app.liveBlock('entropy', 'OTHER')?.attention);
+  await app.settle({ legacy: true, ...extended, highWater: top, confirm: String(top) });
+  app.clear(); legacyWrite(top, [filled, unknown]);
+  const last = make(); assert.equal(last.view().legacy, undefined); assert.equal(last.liveBlock('lighter', 'NVDA'), null);
+  assert.ok(last.liveBlock('rh', 'NVDA')?.attention); assert.equal(store.state(ORDER_BENCH_REVIEWED_KEY), top);
+});
+
+test('过渡数组没有核对水位时回查旧结清事件；无证据或水位损坏不能放行', async t => {
+  const { make, legacyWrite, legacyRun, store, file } = recoveryFixture(t), base = BENCH_CLIENT_ID_BASE;
+  store.setState(ORDER_BENCH_PENDING_KEY, [], T0);
+  const first = legacyRun(base + 1, 'filled');
+  legacyWrite(base + 2, [first]);
+  const app = make(), p = app.view().pending[0]!, gap = app.view().legacy!;
+  assert.equal(gap.firstClientId, base + 2);
+  await app.settle({ legacy: true, ...gap, highWater: base + 2, confirm: String(base + 2) });
+  await app.settle({ ...p, confirm: String(p.clientId) });
+  const db = new DatabaseSync(file);
+  try {
+    db.prepare('DELETE FROM state WHERE key = ?').run(ORDER_BENCH_REVIEWED_KEY);
+    legacyWrite(base + 3, [legacyRun(base + 3, 'unknown', 'rh'), first]);
+    const noMarker = make(); assert.equal(noMarker.view().legacy, undefined); assert.equal(noMarker.liveBlock('lighter', 'NVDA'), null);
+    assert.ok(noMarker.liveBlock('rh', 'NVDA')?.attention);
+    db.prepare('UPDATE state SET json = ? WHERE key = ?').run('{broken', ORDER_BENCH_REVIEWED_KEY);
+    const damaged = make(); assert.ok(damaged.liveBlock('entropy', 'OTHER')?.attention);
+    assert.equal(damaged.view().legacy?.lastClientId, null);
+    assert.deepEqual(make().view().legacy, damaged.view().legacy);
+  } finally { db.close(); }
 });
 
 test('测速意图在发送前单独落盘，模拟进程退出、滚动历史、换账户和错标的都不能解封，原单零成交或人工结清可释放', async t => {

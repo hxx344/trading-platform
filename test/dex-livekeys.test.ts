@@ -77,6 +77,14 @@ test('旧文件、撤销、停用竞争及同一主账户的实际 agent 轮换�
     assert.equal((await pending).status, 409);
     assert.equal(engine.views.live().settings.on, false);
     assert.equal((await post('live/settings', on)).status, 200);
+    waitRole = new Promise<void>(resolve => { release = resolve; });
+    const oldSettings = post('live/settings', on);
+    await new Promise(resolve => setImmediate(resolve));
+    waitRole = null;
+    assert.equal((await post('live/keys', { venue: 'entropy', ...entropy({ privateKey: newKey }) })).status, 200);
+    release();
+    assert.equal((await oldSettings).status, 409);
+    assert.equal(engine.views.live().settings.on, true, '较早的核对不能撤销已通过的新凭据或关闭总开关');
     enabled = false;
     assert.equal((await post('live/settings', on)).status, 400);
     assert.equal(engine.views.live().settings.on, false);
@@ -116,7 +124,7 @@ test('Entropy 授权限流后自动重查；较早的成功不能覆盖较新的
     mode = 'slow';
     const earlier = enable(); await waiting;
     mode = 'deny'; assert.equal((await enable()).status, 400);
-    release(); assert.notEqual((await earlier).status, 200);
+    release(); assert.equal((await earlier).status, 409);
     assert.match(problem() ?? '', /未确认/);
     assert.equal(engine.views.live().settings.on, false);
     mode = 'ok'; time += 30_000; problem();
@@ -124,6 +132,14 @@ test('Entropy 授权限流后自动重查；较早的成功不能覆盖较新的
     time += 30_000; problem();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual([calls, problem()], [5, null]);
+    assert.equal((await enable()).status, 200);
+    mode = 'limit';
+    assert.equal((await enable()).status, 400);
+    assert.match(problem() ?? '', /暂时无法/);
+    assert.equal(engine.views.live().settings.on, true, '刷新已开服务遭遇限流时，暂停相关场所并保留现有总开关');
+    mode = 'ok'; time += 1_000; problem();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(problem(), null);
   } finally { engine.close(); }
 });
 

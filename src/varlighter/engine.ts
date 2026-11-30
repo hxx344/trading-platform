@@ -559,18 +559,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     retryingAgent = true;
     void checkEntropy(failure.key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).catch(() => {}).finally(() => { retryingAgent = false; });
   }
-  async function checkEntropy(key: EntropyKey, signal: AbortSignal) {
-    // 未写入的新凭据只验证本次录入。它不能清除现用凭据的拒绝，录入提交另核对代次。
-    if (!sameAgent(liveKeys?.read().keys.entropy, key)) return verifyEntropyAgent(key, fetchImpl, signal, now);
-    const attempt = ++agentAttempt, revision = keyRevision.get('entropy');
-    const current = () => attempt === agentAttempt && revision === keyRevision.get('entropy')
-      && !liveStop.signal.aborted && sameAgent(liveKeys?.read().keys.entropy, key);
-    try {
-      await verifyEntropyAgent(key, fetchImpl, signal, now);
-      if (!current()) throw new Error('本次 Entropy 授权核对已被更新的请求取代');
-      clearAgentFailure();
-    } catch (error) {
-      if (current()) {
+  function startAgentCheck(key: EntropyKey, signal: AbortSignal) {
+    const active = sameAgent(liveKeys?.read().keys.entropy, key), revision = keyRevision.get('entropy');
+    const attempt = active ? ++agentAttempt : null;
+    // 新凭据只验证本次录入。现用凭据的查询、开关和就绪状态共用同一代次。
+    const current = () => revision === keyRevision.get('entropy') && !liveStop.signal.aborted
+      && (!active || (attempt === agentAttempt && sameAgent(liveKeys?.read().keys.entropy, key)));
+    const superseded = () => reject('busy', '本次 Entropy 授权核对已被更新的请求取代', 409);
+    const verified = verifyEntropyAgent(key, fetchImpl, signal, now).then(() => {
+      if (!current()) return superseded();
+      if (active) clearAgentFailure();
+    }, error => {
+      if (!current()) return superseded();
+      if (active) {
         const attempts = agentFailure && sameAgent(agentFailure.key, key) ? agentFailure.attempts + 1 : 1;
         const delay = error instanceof EntropyAgentDenied ? 60_000 : Math.min(30_000, 1_000 * 2 ** Math.min(5, attempts - 1));
         const reason = error instanceof Error ? error.message : '未能核实 Entropy 授权';
@@ -580,8 +581,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
         agentTimer.unref();
       }
       throw error;
-    }
+    });
+    return { verified, current, superseded };
   }
+  const checkEntropy = (key: EntropyKey, signal: AbortSignal) => startAgentCheck(key, signal).verified;
   function venueProblem(venue: KeyVenue): string | null {
     if (venue !== 'entropy') return signerProblem();
     const key = liveKeys?.read().keys.entropy;
@@ -751,8 +754,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       return { keys: liveKeys!.view() };
     }
     if (!candidate.entropy) return commit();
-    return checkEntropy(candidate.entropy, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS))
-      .then(commit, error => reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权'));
+    const check = startAgentCheck(candidate.entropy, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS));
+    return check.verified.then(() => check.current() ? commit() : check.superseded(), error => {
+      if (!check.current()) return check.superseded();
+      return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权');
+    });
   }
   function removeLiveKeys(body: unknown) {
     const trader = liveOf(), venue = venueOf(body);
@@ -784,13 +790,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     const key = liveKeys!.read().keys.entropy;
     if (!usesEntropy && (pairs.length || !key)) return commitLiveSettings(body);
     if (!key) return reject('invalid_keys', '启用 Entropy 配对前请录入原账户的 API 钱包');
-    const revisionOfKey = keyRevision.get('entropy');
-    return checkEntropy(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).then(() => {
-      const latest = liveKeys!.read().keys.entropy;
-      if (revision !== liveSettingsRevision || liveStop.signal.aborted || revisionOfKey !== keyRevision.get('entropy') || latest?.address !== key.address || latest.privateKey !== key.privateKey) return reject('busy', '核对期间设置或凭据已变化，已取消启用', 409);
-      return commitLiveSettings(body);
-    }, error => {
-      if (revision === liveSettingsRevision && current.on && !liveStop.signal.aborted) commitLiveSettings({ on: false });
+    const check = startAgentCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS));
+    const applicable = () => revision === liveSettingsRevision && check.current();
+    return check.verified.then(() => applicable() ? commitLiveSettings(body) : check.superseded(), error => {
+      if (!applicable()) return check.superseded();
+      if (current.on && error instanceof EntropyAgentDenied) commitLiveSettings({ on: false });
       return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权');
     });
   };

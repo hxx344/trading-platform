@@ -582,6 +582,32 @@ test('开关：停用后不新发，未结清的划转照常结算；重放旧�
   assert.deepEqual([last(h).state, last(h).amount], ['confirmed', '50']);
 }));
 
+test('开关：评估等待归属核查时停用再启用，旧计划不落盘，也不推迟新一轮', () => withHarness(async h => {
+  await start(h);
+  const reads = h.aster.calls['sub-accounts'];
+  h.aster.inject({ operation: 'sub-accounts', mode: 'hang' });
+  const tick = h.ex.tick();
+  await waitFor(() => h.aster.calls['sub-accounts'] > reads, '划转评估正在核对归属');
+  await flip(h, false);
+  await flip(h, true);
+  h.aster.releaseHung();
+  await tick;
+  assert.deepEqual(transfers(h), []);
+  assert.equal(pairOf(h).nextCheckAt, 0);
+  await h.ex.tick();
+  assert.deepEqual([last(h).state, h.aster.arrived.transfer], ['confirmed', 1]);
+}, { budgets: { callTimeoutMs: 3_000 } }));
+
+test('开关：已到交易所但回执丢失，停用后按原配对两侧流水确认且仅发送一次', () => withHarness(async h => {
+  const sent = await sendUnknown(h, 'lost-response');
+  assert.equal(h.aster.arrived.transfer, 1);
+  await flip(h, false);
+  await run(h, READY_MS);
+  const settled = last(h);
+  assert.deepEqual([settled.id, settled.state, settled.basis, settled.receipt], [sent.id, 'confirmed', 'late_receipt_confirmed', h.aster.ledger[0].tranId]);
+  assert.equal(h.aster.calls.transfer, 1);
+}));
+
 test('开关：另一会话停用使等待归属核查的启用和同编号重试失效', () => withHarness(async h => {
   h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
   for (const reopen of [false, true]) {

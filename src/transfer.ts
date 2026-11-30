@@ -356,23 +356,27 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
   }
 
   // ---- planning and sending ----------------------------------------------------
+  function sameActivation(current: PairRecord | null, started: PairRecord): current is PairRecord {
+    return current !== null && current.enabled
+      && current.identity === started.identity && current.switchRequest?.id === started.switchRequest?.id;
+  }
   /**
-   * Records why nothing was sent and waits one check interval. A pair re-registered meanwhile is left alone.
+   * Records why nothing was sent and waits one check interval while this activation is still current.
    * idle: the plan found nothing worth sending (the gap within the threshold and the like); the alerts judge the gap
    * from the balances themselves, so such a note is not a problem in its own right.
    */
   function defer(pair: PairRecord, note: string, balances?: Record<PairSide, TransferBalance>, idle = false): void {
     write(() => {
       const current = readPair(pair.id);
-      if (!current || current.identity !== pair.identity) return;
+      if (!sameActivation(current, pair)) return;
       current.nextCheckAt = Math.max(current.nextCheckAt, now() + current.config.checkIntervalMs); current.note = note.slice(0, 300); current.noteIdle = idle;
       if (balances) current.balances = balances;
       savePair(current);
     });
   }
-  async function evaluate(pairId: string): Promise<void> {
-    const pair = readPair(pairId), at = now();
-    if (!pair || !pair.enabled || at < pair.cooldownUntil || at < pair.nextCheckAt || blockedBy(pair)) return;
+  async function evaluate(pair: PairRecord): Promise<void> {
+    const at = now();
+    if (!pair.enabled || at < pair.cooldownUntil || at < pair.nextCheckAt || blockedBy(pair)) return;
     const reducing = adlSending?.(pair.id);
     // ADL owns the pair while it reduces and reports on its own; the margin gap still speaks for itself.
     if (reducing) { defer(pair, `${reducing}，本轮不划转`, undefined, true); return; }
@@ -411,7 +415,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     // idle: the pair moved on under this evaluation (switched off, a shared account's cooldown, new settings, ADL), not a fault.
     const refusal = write((): { note: string; idle: boolean } | null => {
       const current = readPair(pair.id);
-      if (!current || !current.enabled || current.identity !== transfer.identity || now() < current.cooldownUntil) return { note: '配对状态已变化，本次不划转', idle: true };
+      if (!sameActivation(current, pair) || now() < current.cooldownUntil) return { note: '配对状态已变化，本次不划转', idle: true };
       // The amount was planned under the settings read when this evaluation began.
       if (JSON.stringify(current.config) !== JSON.stringify(pair.config)) return { note: '配对配置在评估途中已更改，本次不划转，下一轮按新配置规划', idle: true };
       const blocked = blockedBy(current) ?? staleness(current, balances);
@@ -429,7 +433,11 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     write(() => { const sentAt = now(); Object.assign(transfer, { state: 'sending', sentAt, readyAt: sentAt + expiryMs(target) }); saveTransfer(transfer); });
     let ack: TransferAck | null = null, failure: unknown = null;
     const { source, destination, asset, amount } = transfer;
-    const beforeSend = assertWriter;
+    const beforeSend = () => {
+      assertWriter();
+      // The main wallet may have queued this request behind another signature.
+      if (!sameActivation(readPair(pair.id), pair)) throw new VenueError('not-sent', '配对账户或开关已变更，本次划转未发送');
+    };
     try { ack = parseTransferAck(await callVenue('write', signal => target.transfer(transfer.mainAccountId, { source, destination, asset, amount }, { signal, beforeSend }))); }
     catch (error) { failure = error; }
     const state = write(() => {
@@ -438,7 +446,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
       const at = now(), owner = readPair(current.pairId), sentAt = current.sentAt ?? at;
       if (failure instanceof VenueError && failure.kind === 'not-sent') {
         Object.assign(current, { state: 'not-sent', settledAt: at, note: failure.message.slice(0, 200) });
-        if (owner) backOff(owner, at);
+        if (sameActivation(owner, pair)) { backOff(owner, at); savePair(owner); }
       } else {
         if (owner) owner.notSentStreak = 0;
         if (ack?.confirmed) {
@@ -449,9 +457,9 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
           if (owner) owner.cooldownUntil = Math.max(owner.cooldownUntil, sentAt + owner.config.cooldownMs);
         // Any other outcome, including an answer that fails validation or does not confirm success, leaves the result unknown.
         } else Object.assign(current, { state: 'unknown', tranId: ack?.tranId ?? null, note: `结果未知（${failure ? why(failure) : '回执未确认成功'}）；划转无客户端编号，不重发，原请求过期后核对流水结算` });
+        if (owner) savePair(owner);
       }
       saveTransfer(current);
-      if (owner) savePair(owner);
       event(null, 'transfer-sent', { pair: current.pairId, transfer: current.id, state: current.state, ...(current.tranId ? { tranId: current.tranId } : {}) });
       return current.state;
     });
@@ -606,10 +614,11 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     }
   }
   async function planPair(pairId: string): Promise<void> {
-    try { await evaluate(pairId); }
+    let pair: PairRecord | null = null;
+    try { pair = readPair(pairId); if (pair) await evaluate(pair); }
     catch (error) {
       if (isWriterLost(error)) throw error;
-      try { const pair = readPair(pairId); if (pair) defer(pair, `本轮处理失败：${why(error)}`); }
+      try { if (pair) defer(pair, `本轮处理失败：${why(error)}`); }
       catch (inner) { if (isWriterLost(inner)) throw inner; }
     }
   }

@@ -2,6 +2,7 @@
 // request budget, answer classification as in the Python client, and every value passing the executor's own parsers.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { AsterClient, RequestBudget, classify, parseAsterCredentials, ORDER_REJECTIONS, TRANSFER_REJECTIONS } from '../src/aster/client.ts';
 import { pythonUrlencode, signAsterMessage } from '../src/aster/eip712.ts';
 import { AsterTransferConnector, INCOME_PAGE_ROWS } from '../src/aster/transfer.ts';
@@ -376,3 +377,62 @@ test('ASTER 签名串行队列：同 API 钱包并发签名严格排队避免 no
   // Aborted p3 never charged budget weight (p2 + p4 added 1 + 1 = 2).
   assert.equal(budget.state().usedLastMinute, usedBeforeRelease + 2);
 });
+
+for (const change of ['保持启用', '停用', '停用后重新启用', '更换空侧账户后重新启用'] as const) {
+  test(`ASTER 划转：主账户签名队列等待时${change}，出队时核对原开关`, async () => {
+    const h = createHarness({ budgets: { callTimeoutMs: 3_000 } });
+    const { fake, transfers } = setup();
+    const pairId = 'queued-transfer', post = '/fapi/v3/subAccountTransfer', replacement = '0x' + 'ab'.repeat(20);
+    const switchPair = (enabled: boolean) => h.ex.setTransferEnabled({ pairId, enabled, requestId: randomUUID() }, 'queue-test-session');
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let blocker: Promise<unknown> | undefined, tick: Promise<void> | undefined;
+    try {
+      for (const [wallet, available] of [[LONG, '600'], [SHORT, '400']] as const) {
+        h.aster.openSubAccount(MAIN.user, wallet.user, { available });
+        h.asterTrading.openAccount(wallet.user);
+      }
+      h.ex.registerTransferPair({ id: pairId, mainAccountId: MAIN.user, long: LONG.user, short: SHORT.user });
+      await switchPair(true);
+
+      const occupied = new Promise<void>(resolve => {
+        fake.script('GET /fapi/v3/getSubAccountList', async () => { resolve(); await hold; return json(fake.subAccounts); });
+      });
+      blocker = transfers.subAccounts(MAIN.user, { signal: signal() });
+      await occupied;
+      // The simulated executor plans normally, then hands the mutation to the real signing queue with a fake HTTP transport.
+      const queued = new Promise<void>(resolve => {
+        h.aster.transfer = (...args) => { const pending = transfers.transfer(...args); resolve(); return pending; };
+      });
+      tick = h.ex.tick();
+      await Promise.race([queued, tick.then(() => assert.fail('划转未进入签名队列'))]);
+      assert.equal(h.ex.recentTransfers(1)[0].state, 'sending');
+      assert.equal(fake.count(post), 0);
+      if (change === '停用' || change === '停用后重新启用') await switchPair(false);
+      if (change === '更换空侧账户后重新启用') {
+        h.aster.openSubAccount(MAIN.user, replacement, { available: '400' });
+        h.asterTrading.openAccount(replacement);
+        h.ex.registerTransferPair({ id: pairId, mainAccountId: MAIN.user, long: LONG.user, short: replacement });
+      }
+      if (change === '停用后重新启用' || change === '更换空侧账户后重新启用') await switchPair(true);
+      release();
+      await Promise.all([blocker, tick]);
+
+      const transfer = h.ex.recentTransfers(1)[0];
+      if (change === '保持启用') {
+        assert.deepEqual([transfer.state, fake.count(post)], ['confirmed', 1]);
+      } else {
+        assert.deepEqual([transfer.state, fake.count(post)], ['not-sent', 0]);
+        assert.match(transfer.note ?? '', /配对账户或开关已变更/);
+        await h.ex.tick();
+        assert.equal(fake.count(post), change === '停用' ? 0 : 1);
+        if (change !== '停用') {
+          const fresh = h.ex.recentTransfers(1)[0];
+          assert.notEqual(fresh.id, transfer.id);
+          assert.equal(fresh.state, 'confirmed');
+          assert.equal(fake.calls.find(call => call.path === post)?.params.toAccountAddress, change === '更换空侧账户后重新启用' ? replacement : SHORT.user);
+        }
+      }
+    } finally { release(); await Promise.allSettled([blocker, tick]); h.dispose(); }
+  });
+}

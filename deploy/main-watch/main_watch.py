@@ -8,6 +8,10 @@
 来源：project-aggregation 的 tools/main-watch/main_watch.py（提交 7745181），说明见 docs/watch.md。
 """
 import argparse, base64, hashlib, hmac, http.server, io, ipaddress, json, os, re, socket, sys, threading, time, urllib.error, urllib.request
+from collections import deque
+from functools import partial
+from multiprocessing import get_context
+from multiprocessing.connection import wait
 from urllib.parse import urlsplit
 
 KEYS = ('FEISHU_WEBHOOK', 'FEISHU_SECRET', 'NAME', 'MAIN', 'CHECKS', 'HEARTBEAT_LISTEN', 'HEARTBEAT_TOKEN', 'FAIL_THRESHOLD', 'REMIND_MINUTES', 'TIMEOUT')
@@ -17,6 +21,9 @@ SENDER_KEYS = ('HEARTBEAT_URL', 'HEARTBEAT_TOKEN', 'READY_URL', 'TIMEOUT')
 SENDER_DEFAULTS = {'READY_URL': 'http://127.0.0.1:4720/api/ready', 'TIMEOUT': '10'}
 SEND_TIMEOUT = 10
 MAX_CHECKS = 20
+PROBE_WORKERS = 6
+PROBE_SECONDS = 35
+ROUND_SECONDS = 55
 STATE_DIR = '/var/lib/main-watch'
 HEARTBEAT_FILE = 'heartbeat.json'
 HEARTBEAT_STALE = 90  # 发送端每 30 秒一次，连丢两次以上才算本轮失败
@@ -229,15 +236,92 @@ def heartbeat_error(path, now, listen, timeout):
     return None if ready else f'主服务器自检未就绪：{detail}'[:200]
 
 
-def checker(config, state_dir, clock=time.time):
-    """心跳目标读心跳记录，其余目标走网络探测。"""
-    path = os.path.join(state_dir, HEARTBEAT_FILE)
+def check(heartbeat, path, listen, target, timeout):
+    if target == heartbeat:
+        return heartbeat_error(path, time.time(), listen, timeout)
+    return probe(target, timeout)
 
-    def check(target, timeout):
-        if target == config['heartbeat']:
-            return heartbeat_error(path, clock(), config['listen'], timeout)
-        return probe(target, timeout)
-    return check
+
+def check_child(sender, check_fn, target, timeout):
+    try:
+        try:
+            result = check_fn(target, timeout)
+        except Exception as error:
+            result = f'{type(error).__name__}: {error}'[:200]
+        sender.send((time.monotonic(), result))
+    finally:
+        sender.close()
+
+
+def probe_batches(targets, timeout, deadline, check_fn, early=False):
+    """按剩余时间分配各批的探测上限，强制结束逾期的子进程，包括阻塞在 DNS 的请求。"""
+    context = get_context('spawn')
+    pending, active, results = deque(targets), {}, {}
+    first_report = time.monotonic() + 1 if early else None
+
+    def finish(reader):
+        _, process, _ = active.pop(reader)
+        try:
+            if process.is_alive():
+                process.kill()
+            process.join()
+        finally:
+            reader.close()
+            process.close()
+
+    def receive(reader, expires):
+        try:
+            finished, result = reader.recv()
+            return result if finished <= expires else '探测超过时限'
+        except (OSError, EOFError):
+            return '探测进程未返回结果'
+
+    try:
+        while (pending or active) and time.monotonic() < deadline:
+            while pending and len(active) < PROBE_WORKERS:
+                now = time.monotonic()
+                waves = (len(pending) + len(active) + PROBE_WORKERS - 1) // PROBE_WORKERS
+                allotted = min(timeout, (deadline - now) / waves)
+                if allotted <= 0:
+                    break
+                target = pending.popleft()
+                reader, sender = context.Pipe(duplex=False)
+                process = context.Process(target=check_child, args=(sender, check_fn, target, allotted), daemon=True)
+                try:
+                    process.start()
+                except BaseException:
+                    reader.close()
+                    raise
+                finally:
+                    sender.close()
+                active[reader] = target, process, now + allotted
+            if not active:
+                break
+            wake = min(expires for _, _, expires in active.values())
+            if results and first_report is not None:
+                wake = min(wake, first_report)
+            ready = wait(active, timeout=max(0, wake - time.monotonic()))
+            now = time.monotonic()
+            for reader, (target, _, expires) in list(active.items()):
+                if reader in ready:
+                    results[target] = receive(reader, expires)
+                elif now >= expires:
+                    results[target] = '探测超过时限'
+                else:
+                    continue
+                finish(reader)
+            if first_report is not None and results and now >= first_report and (pending or active):
+                first_report = None
+                yield results
+                results = {}
+        for reader, (target, _, expires) in list(active.items()):
+            results[target] = receive(reader, expires) if reader.poll() else '探测超过本轮时限'
+            finish(reader)
+    finally:
+        for reader in list(active):
+            finish(reader)
+    if results:
+        yield results
 
 
 def serve(config, state_dir, log, ready=None):
@@ -393,14 +477,14 @@ def feishu_body(text, secret, now):
     return body
 
 
-def send(config, text):
+def send(config, text, timeout=SEND_TIMEOUT):
     """单次发送，超时 10 秒，不在本轮重试；失败由下一轮（约 1 分钟后）重发。"""
     data = json.dumps(feishu_body(text, config['secret'], time.time()), ensure_ascii=False).encode()
     request = urllib.request.Request(config['webhook'], data, {'Content-Type': 'application/json; charset=utf-8'})
-    with urllib.request.urlopen(request, timeout=SEND_TIMEOUT) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         result = json.loads(response.read(65536) or b'{}')
     code = result.get('code', result.get('StatusCode'))
-    if code != 0:
+    if type(code) is not int or code != 0:
         raise RuntimeError(f'飞书拒绝消息：code={code} {result.get("msg", "")}'.strip())
 
 
@@ -424,17 +508,10 @@ def entry_of(value):
     return entry
 
 
-def run_round(config, state, now, probe_fn, send_fn, log):
-    """巡检一轮并返回新状态。告警发送失败不记为已告警，下一轮会重发。"""
-    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
-    if probe_fn(control_target(config['webhook']), config['timeout']) is not None:
-        log(f'{stamp} 本机连不上飞书，跳过本轮，不计入主服务器失败')
-        return state
-    state = {target: entry_of(state.get(target)) for target in config['checks']}
+def apply_results(config, state, now, stamp, results, send_fn, log):
     down, recovered = [], []
-    for target in config['checks']:
+    for target, error in results.items():
         entry = state[target]
-        error = probe_fn(target, config['timeout'])
         if error is None:
             if entry['alerted']:
                 recovered.append((target, f'• {target}（中断约 {duration(now - entry["since"])}）'))
@@ -469,6 +546,30 @@ def run_round(config, state, now, probe_fn, send_fn, log):
             for target, line in recovered:
                 state[target]['recovery'] = line
             log(f'{stamp} 飞书恢复通知发送失败，下一轮重发：{error}')
+
+
+def run_round(config, state, now, probe_fn, send_fn, log, batches=probe_batches):
+    """心跳先判定，普通目标分批并发。未启动的目标保留上轮状态。"""
+    start = time.monotonic()
+    deadline = start + PROBE_SECONDS
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+    control, heartbeat = control_target(config['webhook']), config['heartbeat']
+    priority = [control, heartbeat] if heartbeat else [control]
+    first = {}
+    for results in batches(priority, min(config['timeout'], 6), min(deadline, start + 6), probe_fn):
+        first.update(results)
+    if first.pop(control, '告警通道探测超时') is not None:
+        log(f'{stamp} 本机连不上飞书，跳过本轮，不计入主服务器失败')
+        return state
+    state = {target: entry_of(state.get(target)) for target in config['checks']}
+    if first:
+        apply_results(config, state, now, stamp, first, send_fn, log)
+    normal = [target for target in config['checks'] if target != heartbeat]
+    if normal:
+        # 若机器太忙，少数目标来不及启动，每分钟轮换起点。
+        offset = int(now // 60) % len(normal)
+        for results in batches(normal[offset:] + normal[:offset], config['timeout'], deadline, probe_fn, early=True):
+            apply_results(config, state, now, stamp, results, send_fn, log)
     return state
 
 
@@ -544,15 +645,28 @@ def main(argv=None):
             return 2
         serve(config, state_dir, lambda text: print(text, flush=True))
         return 0
-    check = checker(config, state_dir)
+    probe_fn = partial(check, config['heartbeat'], os.path.join(state_dir, HEARTBEAT_FILE), config['listen'])
     if args.probe:
+        observed = {}
+        for results in probe_batches(config['checks'], config['timeout'], time.monotonic() + PROBE_SECONDS, probe_fn):
+            observed.update(results)
         failed = 0
         for target in config['checks']:
-            error = check(target, config['timeout'])
+            error = observed.get(target, '本轮超时，未完成探测')
             failed += error is not None
             print(f'{"正常" if error is None else "失败"} {target}' + (f'：{error}' if error else ''))
         return 1 if failed else 0
-    state = run_round(config, load_state(state_path), time.time(), check, lambda text: send(config, text), print)
+    deadline = time.monotonic() + ROUND_SECONDS
+    feishu = {key: config[key] for key in ('webhook', 'secret')}
+
+    def post(text):
+        for results in probe_batches([text], SEND_TIMEOUT, min(deadline, time.monotonic() + SEND_TIMEOUT), partial(send, feishu)):
+            if results[text] is None:
+                return
+            raise RuntimeError(results[text])
+        raise RuntimeError('本轮已到时限，等待下轮投递')
+
+    state = run_round(config, load_state(state_path), time.time(), probe_fn, post, print)
     save_state(state_path, state)
     return 0
 

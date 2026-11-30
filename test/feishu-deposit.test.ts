@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
-import { createNotifier } from '../src/service/feishu.ts';
+import { createNotifier, sendFeishu } from '../src/service/feishu.ts';
 
 const route = 'gate:arbitrum:0x' + 'ab'.repeat(20) + ':spot', key = 'chain-arb-deposit:' + route;
 const sample = '【链上折价套利】ARB · Arbitrum One\n经充值地址模拟的样本';
-function fixture(t: TestContext) {
+function fixture(t: TestContext, reply?: () => Response) {
   const dir = mkdtempSync(join(tmpdir(), 'deposit-outbox-')), file = join(dir, 'notify.sqlite');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = { at: 2_000_000_000_000, fail: false };
@@ -17,11 +17,34 @@ function fixture(t: TestContext) {
     file, events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null, log: () => {},
     feishu: { webhook: 'https://example.invalid', secret: null }, now: () => state.at, chainArbNotificationExpiry: check,
     fetchImpl: async (_url, init) => {
-      sent.push(JSON.parse(String(init.body)).content.text); return Response.json({ code: state.fail ? 1 : 0 });
+      sent.push(JSON.parse(String(init.body)).content.text); return reply?.() ?? Response.json({ code: state.fail ? 1 : 0 });
     },
   });
   return { file, state, sent, open };
 }
+
+test('普通飞书告警仅在整数零回执后标记送达，未知回执留在发件箱退避', async t => {
+  let body = '';
+  const reply = () => new Response(body);
+  const { file, open, state } = fixture(t, reply), notifier = open(), db = new DatabaseSync(file);
+  try {
+    notifier.notify('需人工核对');
+    const row = db.prepare('SELECT sent_at, attempts, next_at FROM outbox');
+    let attempts = 0;
+    for (body of ['', '<html>ok</html>', '{}', 'null', '{"code":"0"}', '{"code":false}']) {
+      await assert.rejects(sendFeishu({ webhook: 'https://example.invalid', secret: null }, {}, { fetchImpl: async () => reply() }), /业务状态码/);
+      await notifier.flush();
+      const saved = row.get()!;
+      assert.equal(saved.sent_at, null);
+      assert.equal(saved.attempts, ++attempts);
+      assert.ok(Number(saved.next_at) > state.at);
+      state.at = Number(saved.next_at);
+    }
+    body = '{"StatusCode":0}';
+    await notifier.flush();
+    assert.equal(row.get()!.sent_at, state.at);
+  } finally { db.close(); notifier.close(); }
+});
 
 test('升级前积压的诊断在历史列表和重试投递前脱敏', async t => {
   const { file, open, state, sent } = fixture(t);

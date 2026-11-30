@@ -104,6 +104,7 @@ export function applyPlan(book: PaperBook, steps: readonly PlanStep[], costRate:
     }
     if (!step.base || !step.symbol || !step.price || !step.qty) continue;
     const held = account.positions[step.base], price = step.price;
+    if (held && held.symbol !== step.symbol) throw new StateFormatError('模拟持仓与规划订单的合约不一致');
     const change = step.close && held ? -held.qty : step.side === 'buy' ? step.qty : -step.qty;
     const fee = Math.abs(change) * price * costRate(step.account);
     account.cash -= fee; account.fees += fee;

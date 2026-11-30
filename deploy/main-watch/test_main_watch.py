@@ -1,6 +1,8 @@
 """巡检逻辑与真实 HTTP 收发检查：只用标准库，在任意系统可运行。"""
 import base64, hashlib, hmac, http.server, json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request
+import multiprocessing, time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import main_watch as watch  # noqa: E402
@@ -26,11 +28,21 @@ class Fake:
         self.sent.append(text)
 
 
+def immediate_batches(targets, timeout, deadline, check, early=False):
+    yield {target: check(target, timeout) for target in targets}
+
+
+def delayed_probe(target, timeout):
+    if 'slow-' in target:
+        time.sleep(30)
+    return None if 'feishu' in target else '测试目标断开'
+
+
 def rounds(fake, count, state=None, start=1000, config=None):
     config = config or watch.validate(BASE)
     state = state or {}
     for index in range(count):
-        state = watch.run_round(config, state, start + index * 60, fake.probe, fake.send, lambda _: None)
+        state = watch.run_round(config, state, start + index * 60, fake.probe, fake.send, lambda _: None, immediate_batches)
     return state
 
 
@@ -68,6 +80,36 @@ class ConfigTests(unittest.TestCase):
 
 
 class RoundTests(unittest.TestCase):
+    def test_slow_targets_cannot_delay_heartbeat_or_outlive_round(self):
+        checks = ' '.join(f'tcp://slow-{i}:80' for i in range(4))
+        config = watch.validate({**BASE, 'CHECKS': f'{checks} {PORT}', 'FAIL_THRESHOLD': '1',
+                                 'HEARTBEAT_LISTEN': '127.0.0.1:8792', 'HEARTBEAT_TOKEN': TOKEN, 'TIMEOUT': '30'})
+        child_ids = {p.pid for p in multiprocessing.active_children()}
+        sent = []
+        start = time.monotonic()
+        with patch.object(watch, 'PROBE_SECONDS', 3.5), patch.object(watch, 'PROBE_WORKERS', 2):
+            state = watch.run_round(config, {}, 0, delayed_probe, lambda msg: sent.append((time.monotonic(), msg)), lambda _: None)
+        self.assertLess(time.monotonic() - start, 6)
+        self.assertIn(config['heartbeat'], sent[0][1]); self.assertNotIn('slow-', sent[0][1])
+        self.assertLess(sent[0][0], sent[-1][0])
+        for target in config['checks']:
+            self.assertEqual(state[target]['fails'], 1, target)
+            self.assertTrue(state[target]['alerted'], target)
+            self.assertEqual(sum(msg.count(target) for _, msg in sent), 1)
+        self.assertEqual({p.pid for p in multiprocessing.active_children()}, child_ids)
+        fake = Fake()
+        rounds(fake, 2, state, config=config)
+        self.assertEqual(len(fake.sent), 2, '心跳恢复先发，普通目标的恢复合并，本轮之后不重复')
+
+    def test_all_slow_probes_are_terminated_and_unstarted_targets_are_not_counted(self):
+        targets = [f'tcp://slow-{i}:80' for i in range(4)]
+        with patch.object(watch, 'PROBE_WORKERS', 2):
+            results = dict(item for group in watch.probe_batches(targets, 30, time.monotonic() + 1.5, delayed_probe)
+                           for item in group.items())
+        self.assertEqual(set(results), set(targets))
+        self.assertTrue(all('时限' in error for error in results.values()))
+        self.assertEqual(list(watch.probe_batches(targets, 30, time.monotonic() - 1, delayed_probe)), [])
+
     def test_alerts_once_after_threshold_then_reminds_and_recovers(self):
         fake = Fake(down=[READY])
         state = rounds(fake, 2)

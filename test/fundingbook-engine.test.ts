@@ -8,6 +8,7 @@ import { createFundingBookEngine, FundingBookError, type FundingBookEngine, type
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/fundingbook/model.ts';
 import { DAY, HOUR } from '../src/fundingbook/stats.ts';
 import { openFundingBookStore, type FundingBookStore } from '../src/fundingbook/store.ts';
+import type { PaperBook } from '../src/fundingbook/paper.ts';
 
 const START = Date.UTC(2026, 0, 15, 12, 30);
 // 每条腿的年化资金费（多头付为正）：Lighter 的 BTC 明显高，其余接近；ETH 各所几乎一样（没有息差）。
@@ -351,9 +352,9 @@ for (const cause of ['小时历史缺失', '共同收益不足', '缩短窗口',
 });
 
 /** 在独立临时库先规划出真实的模拟持仓与轮次，再停引擎、注入坏记录并重新打开同一个库。 */
-async function persistedFixture(t: { after(fn: () => void): void }, paperAuto = true) {
+async function persistedFixture(t: { after(fn: () => void): void }, paperAuto = true, accounts = DEFAULT_SETTINGS.accounts) {
   const h = harness(t);
-  h.engine.views.settings(settingsFor({ bases: ['BTC'], volDays: 7 }));
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], volDays: 7, accounts }));
   await h.until(() => !!h.engine.views.state().round);
   h.engine.views.settings({ ...h.engine.views.state().settings, paperAuto });
   const saved = h.engine.views.state();
@@ -543,6 +544,51 @@ for (const applied of [true, false]) test(`已保存轮次 applied=${applied}：
     assert.deepEqual(engine.views.state().book, previous.book);
     engine.views.plan(); await oneTick(engine);
     assert.ok(engine.views.state().book!.accounts.some(a => a.id === 'added'));
+  } finally { f.close(); }
+});
+
+test('同场所的两账户持有不同 BTC 合约，按各自原合约估值、采集、结算与平仓', async t => {
+  const bybit = DEFAULT_SETTINGS.accounts.find(account => account.venue === 'bybit')!;
+  const f = await persistedFixture(t, false, ['a', 'b'].map(id => ({ ...bybit, id })));
+  try {
+    const raw = f.db.prepare("SELECT json FROM state WHERE key='book'").get()!;
+    const book = JSON.parse(String(raw.json)) as PaperBook;
+    book.accounts.a!.positions.BTC = { symbol: 'BTC-PERP-A', qty: 2, entry: 100, fundingAt: START - 2 * HOUR };
+    book.accounts.b!.positions.BTC = { symbol: 'BTC-PERP-B', qty: -2, entry: 100, fundingAt: START - 2 * HOUR };
+    f.db.prepare("UPDATE state SET json=? WHERE key='book'").run(JSON.stringify(book));
+    const { source } = f.market, initialQuotes = source.quotes, originalFunding = source.funding;
+    const requested = new Set<string>();
+    let firstVisible = false;
+    source.quotes = () => {
+      const quotes = initialQuotes(), btc = quotes.find(q => q.exchange === 'bybit' && q.base === 'BTC')!;
+      return [...quotes, { ...btc, symbol: 'BTC-PERP-B', mark: 120 }, ...(firstVisible ? [{ ...btc, symbol: 'BTC-PERP-A', mark: 80 }] : [])];
+    };
+    source.funding = async (venue, symbol, range, signal) => {
+      if (!symbol.startsWith('BTC-PERP-')) return originalFunding(venue, symbol, range, signal);
+      requested.add(symbol);
+      const time = START - HOUR;
+      return range.from <= time && range.to >= time ? [{ time, rate: symbol.endsWith('-A') ? 0.01 : 0.02 }] : [];
+    };
+    const engine = f.restart();
+    engine.views.plan(); await oneTick(engine);
+    const blocked = engine.views.state();
+    assert.match(blocked.roundError ?? '', /BTC-PERP-A/);
+    assert.equal(blocked.round, null); assert.equal(blocked.book!.equity, null);
+    assert.deepEqual(blocked.book!.accounts.map(account => account.positions[0]!.unrealized), [null, -40]);
+    assert.deepEqual(blocked.legs.map(l => [l.symbol, l.price]), [['BTC-PERP-A', null], ['BTC-PERP-B', 120]]);
+    assert.deepEqual([...requested].sort(), ['BTC-PERP-A', 'BTC-PERP-B']);
+
+    firstVisible = true;
+    assert.deepEqual(engine.views.state().book!.accounts.map(account => account.positions[0]!.price), [80, 120]);
+    engine.views.settings({ ...f.saved.settings, bases: ['ETH'], paperAuto: true });
+    engine.views.plan(); await oneTick(engine);
+    const closed = engine.views.state();
+    assert.equal(closed.roundError, null);
+    const orders = closed.round!.steps.filter(step => step.kind === 'order' && step.base === 'BTC');
+    assert.deepEqual(orders.map(step => [step.account, step.symbol, step.price, step.close]).sort(),
+      [['a', 'BTC-PERP-A', 80, true], ['b', 'BTC-PERP-B', 120, true]]);
+    assert.deepEqual(closed.book!.accounts.map(account => account.funding), [-1.6, 4.8]);
+    assert.ok(closed.book!.accounts.every(account => !account.positions.some(position => position.base === 'BTC')));
   } finally { f.close(); }
 });
 

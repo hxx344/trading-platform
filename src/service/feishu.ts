@@ -424,7 +424,8 @@ export async function sendFeishu(feishu: FeishuSecret, message: Record<string, u
     if (code !== 0) throw new Error(`飞书拒绝本次提醒（业务码 ${String(code)}）`);
     return;
   }
-  if (!response.ok || (code !== undefined && code !== 0)) throw new Error(`飞书返回 HTTP ${response.status}${code !== undefined ? ` code ${redactDiagnostic(String(code)).slice(0, 12)}` : ''}${typeof answer.msg === 'string' ? ` ${redactDiagnostic(answer.msg).slice(0, 80)}` : ''}`);
+  if (response.ok && !Number.isInteger(code)) throw new Error('飞书未返回可确认的业务状态码');
+  if (!response.ok || code !== 0) throw new Error(`飞书返回 HTTP ${response.status}${Number.isInteger(code) ? ` code ${code}` : ''}${typeof answer?.msg === 'string' ? ` ${redactDiagnostic(answer.msg).slice(0, 80)}` : ''}`);
 }
 
 export function createNotifier({ file, events, latestSeq, pairs, incidentPair, job, feishu, now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {

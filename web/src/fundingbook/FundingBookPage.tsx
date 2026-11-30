@@ -102,7 +102,7 @@ function Overview({ view }: { view: StateView }) {
         <div className="panel-heading"><h2>各腿资金费（年化）</h2><span className="muted">多头付为正 · 短 {view.settings.shortDays} 天 / 长 {view.settings.longDays} 天</span></div>
         {view.legs.length ? <div className="vl-table"><table>
           <thead><tr><th>场所 · 合约</th><th className="num">价格</th><th className="num">当前</th><th className="num">短窗口</th><th className="num">长窗口</th><th className="num">调整均值</th><th>状态</th></tr></thead>
-          <tbody>{view.legs.map(leg => <tr key={`${leg.venue}|${leg.base}`}>
+          <tbody>{view.legs.map(leg => <tr key={`${leg.venue}|${leg.base}|${leg.symbol}`}>
             <td><span className="vl-symbol">{leg.base}</span><small>{view.venues.find(venue => venue.id === leg.venue)?.name ?? leg.venue} · {leg.symbol || '—'}</small></td>
             <td className="num">{price(leg.price)}</td>
             <td className="num">{percent(leg.currentApr)}</td>
@@ -202,7 +202,7 @@ function PaperTab({ view, write, onChanged }: { view: StateView; write: Write; o
   const points = book ? [...view.rounds].reverse().map(item => ({ t: item.at, net: item.capital - book.initialCapital })) : [];
   return <>
     <section className="vl-metrics" aria-label="模拟盘">
-      <Metric label="权益" value={usd(book?.equity, 2)} tone={tone(profit)} foot={book ? `本金 ${usd(book.initialCapital)} · 自 ${stamp(book.startedAt)}` : view.recovery.book ? '账本不可用' : '第一轮规划时建立'} />
+      <Metric label="权益" value={book?.equity === null ? '待估值' : usd(book?.equity, 2)} tone={tone(profit)} foot={book ? `本金 ${usd(book.initialCapital)} · 自 ${stamp(book.startedAt)}` : view.recovery.book ? '账本不可用' : '第一轮规划时建立'} />
       <Metric label="累计盈亏" value={signedUsd(profit)} tone={tone(profit)} foot={profit !== null && book && days >= 1 ? `折年化 ${percent(profit / book.initialCapital / days * 365)}（${days.toFixed(1)} 天）` : '满 1 天后给出折年化'} />
       <Metric label="资金费" value={signedUsd(book?.funding)} tone={tone(book?.funding)} foot="按已结算记录逐笔计入" />
       <Metric label="手续费与滑点" value={usd(book?.fees, 2)} foot={`已实现价差盈亏 ${signedUsd(book?.realized)}`} />
@@ -218,7 +218,7 @@ function PaperTab({ view, write, onChanged }: { view: StateView; write: Write; o
         <tbody>{book.accounts.flatMap(account => [
           <tr key={account.id}>
             <td><span className="vl-symbol">{account.id}</span><small>现金 {usd(account.cash, 2)}</small></td>
-            <td className="num" colSpan={4}>权益 {usd(account.equity, 2)}</td>
+            <td className="num" colSpan={4}>权益 {account.equity === null ? '待估值' : usd(account.equity, 2)}</td>
             <td className="num" />
             <td className="num">{signedUsd(account.funding)}<small>成本 {usd(account.fees, 2)}</small></td>
           </tr>,

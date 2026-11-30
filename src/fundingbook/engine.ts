@@ -65,6 +65,8 @@ const legKey = (venue: string, symbol: string): string => `${venue}:${symbol}`;
 
 interface Target { key: string; kind: 'funding' | 'price'; venue: string; symbol: string; base: string; want: number; segment: number }
 interface LegInfo { view: LegView; key: string; stats: FundingStats | null; usable: boolean }
+type QuoteLookup = (venue: string, base: string, symbol?: string) => SourceQuote | null;
+interface SelectedLeg { id: string; venue: string; base: string; symbol: string; quote: SourceQuote | null }
 
 /** 旧轮次中的账户身份可作为同次写入账本的旁证。只使用完整、无重复的账户与场所清单。 */
 function savedRoundAccounts(round: RoundView | null): RoundAccount[] | null {
@@ -121,7 +123,6 @@ export function createFundingBookEngine(options: EngineOptions) {
   function heldBases(): string[] {
     return [...new Set(Object.values(book?.accounts ?? {}).flatMap(account => Object.keys(account.positions)))];
   }
-  const venuesInUse = (): string[] => [...new Set(settings.accounts.map(account => account.venue))];
   function riskBases(): string[] { return [...new Set([...settings.bases, ...heldBases()])]; }
   function heldRiskError(model: RiskModel | null): string | null {
     const missing = model ? heldBases().filter(base => !model.bases.includes(base)) : [];
@@ -129,42 +130,56 @@ export function createFundingBookEngine(options: EngineOptions) {
   }
 
   /** 每个（场所，标的）选一个合约：按场所的计价币顺序取第一个可比、没在下架的。 */
-  function index(market: MarketSource): (venue: string, base: string) => SourceQuote | null {
+  function index(market: MarketSource): QuoteLookup {
     const wanted = new Set(riskBases());
     const found = new Map<string, SourceQuote[]>();
     for (const quote of market.quotes()) {
-      if (!wanted.has(quote.base) || quote.comparable === false || quote.delisting) continue;
+      if (!wanted.has(quote.base) || quote.comparable === false) continue;
       const key = `${quote.exchange}|${quote.base}`, list = found.get(key);
       if (list) list.push(quote); else found.set(key, [quote]);
     }
-    return (venue, base) => {
+    return (venue, base, symbol) => {
       const list = found.get(`${venue}|${base}`), spec = venueSpec(venue);
       if (!list || !spec) return null;
-      for (const currency of spec.quotes) { const quote = list.find(item => item.quoteCurrency === currency); if (quote) return quote; }
+      if (symbol !== undefined) return list.find(item => item.symbol === symbol && spec.quotes.some(currency => currency === item.quoteCurrency)) ?? null;
+      for (const currency of spec.quotes) { const quote = list.find(item => item.quoteCurrency === currency && !item.delisting); if (quote) return quote; }
       return null;
     };
   }
 
-  function heldPriceError(pick: ReturnType<typeof index> | null): string | null {
+  function selectedLegs(pick: QuoteLookup): Map<string, SelectedLeg> {
+    const result = new Map<string, SelectedLeg>(), bases = riskBases();
+    for (const { id, venue } of settings.accounts) for (const base of bases) {
+      const held = book?.accounts[id]?.positions?.[base]?.symbol;
+      if (!held && !settings.bases.includes(base)) continue;
+      const quote = pick(venue, base, held), symbol = held ?? quote?.symbol ?? '';
+      result.set(`${id}|${base}`, { id: `${venue}|${base}|${symbol}`, venue, base, symbol, quote });
+    }
+    return result;
+  }
+
+  function heldPriceError(pick: QuoteLookup | null): string | null {
     if (!book) return null;
     for (const { id, venue } of settings.accounts) {
       if (!Object.hasOwn(book.accounts, id)) continue;
-      for (const base of Object.keys(book.accounts[id]!.positions)) {
-        const quote = pick?.(venue, base);
-        if (!quote || quotePrice(quote) === null) return `账户 ${id} 的 ${base} 模拟持仓拿不到价格，本轮不规划`;
+      for (const [base, position] of Object.entries(book.accounts[id]!.positions)) {
+        const quote = pick?.(venue, base, position.symbol);
+        if (!quote || quotePrice(quote) === null) return `账户 ${id} 的 ${base} 模拟持仓拿不到价格（${venue} ${position.symbol}），本轮不规划`;
       }
     }
     return null;
   }
 
-  function targets(pick: ReturnType<typeof index>, at: number): Target[] {
+  function targets(pick: QuoteLookup, at: number): Target[] {
     const list: Target[] = [];
+    const funding = new Set<string>();
+    for (const { venue, base, symbol } of selectedLegs(pick).values()) {
+      const key = `funding:${legKey(venue, symbol)}`;
+      if (!symbol || funding.has(key)) continue;
+      funding.add(key);
+      list.push({ key, kind: 'funding', venue, symbol, base, want: at - settings.longDays * DAY, segment: fundingSegment(venue) });
+    }
     for (const base of riskBases()) {
-      for (const venue of venuesInUse()) {
-        if (!settings.bases.includes(base) && !settings.accounts.some(account => account.venue === venue && book?.accounts[account.id]?.positions?.[base])) continue;
-        const quote = pick(venue, base);
-        if (quote) list.push({ key: `funding:${legKey(venue, quote.symbol)}`, kind: 'funding', venue, symbol: quote.symbol, base, want: at - settings.longDays * DAY, segment: fundingSegment(venue) });
-      }
       for (const venue of PRICE_VENUES) {
         const quote = pick(venue, base);
         if (!quote) continue;
@@ -239,17 +254,19 @@ export function createFundingBookEngine(options: EngineOptions) {
   }
 
   /** 每条腿的统计与本轮能不能用。 */
-  function computeLegs(pick: ReturnType<typeof index>, model: RiskModel, at: number): Map<string, LegInfo> {
+  function computeLegs(selected: ReadonlyMap<string, SelectedLeg>, model: RiskModel, at: number): Map<string, LegInfo> {
     const result = new Map<string, LegInfo>();
-    for (const venue of venuesInUse()) for (const base of settings.bases) {
-      const quote = pick(venue, base), id = `${venue}|${base}`;
+    for (const { id, venue, base, symbol, quote } of selected.values()) {
+      if (result.has(id)) continue;
       if (!quote) {
-        result.set(id, { key: '', stats: null, usable: false, view: { venue, base, symbol: '', price: null, currentApr: null, shortApr: null, longApr: null, adjustedApr: null, settlements: 0, coverageDays: 0, note: '行情里没有这个合约' } });
+        result.set(id, { key: '', stats: null, usable: false, view: { venue, base, symbol, price: null, currentApr: null, shortApr: null, longApr: null, adjustedApr: null, settlements: 0, coverageDays: 0, note: '行情里没有这个合约' } });
         continue;
       }
       const key = legKey(venue, quote.symbol), coverage = store.coverage(`funding:${key}`), price = quotePrice(quote);
       const stats = fundingStats(store.funding(key, at - settings.longDays * DAY), coverage?.from ?? null, at, settings);
       const note = price === null ? '没有价格'
+        : !settings.bases.includes(base) ? '已从规划标的中移出'
+        : quote.delisting ? '持仓合约正在下架'
         : coverage?.to == null ? (coverage?.error ? `资金费读取失败：${coverage.error}` : '资金费历史还在回补')
         : at - coverage.to > STALE_FUNDING_MS ? `资金费数据已过期${coverage.error ? `：${coverage.error}` : ''}`
         : !stats ? '资金费历史还没有覆盖短窗口'
@@ -266,7 +283,7 @@ export function createFundingBookEngine(options: EngineOptions) {
   function refreshViews(market: MarketSource): void {
     const at = now(), model = computeRisk(at);
     risk = model;
-    legsView = [...computeLegs(index(market), model, at).values()].map(info => info.view);
+    legsView = [...computeLegs(selectedLegs(index(market)), model, at).values()].map(info => info.view);
   }
 
   /** 求解占 CPU：隔几毫秒让出一次事件循环，同进程的其他循环不被卡住。 */
@@ -281,7 +298,7 @@ export function createFundingBookEngine(options: EngineOptions) {
 
   async function round(market: MarketSource): Promise<void> {
     const at = now(), rev = revision, current = settings;
-    const pick = index(market), model = computeRisk(at), legs = computeLegs(pick, model, at);
+    const pick = index(market), selected = selectedLegs(pick), model = computeRisk(at), legs = computeLegs(selected, model, at);
     risk = model; legsView = [...legs.values()].map(info => info.view);
     const missingRisk = heldRiskError(model);
     if (missingRisk) throw new FundingBookError(409, 'unknown_risk', missingRisk);
@@ -293,7 +310,8 @@ export function createFundingBookEngine(options: EngineOptions) {
 
     // 这里只保留有真实协方差的标的。仍有持仓的已移出标的也参与风险计算，目标为平仓。
     const bases = model.bases;
-    const prices = accounts.map(account => bases.map(base => { const quote = pick(account.venue, base); return quote ? quotePrice(quote) : null; }));
+    const contracts = accounts.map(account => bases.map(base => selected.get(`${account.id}|${base}`)));
+    const prices = contracts.map(row => row.map(item => item?.quote ? quotePrice(item.quote) : null));
     for (const [a, account] of accounts.entries()) for (const [base, position] of Object.entries(working.accounts[account.id]!.positions)) {
       const price = prices[a]![bases.indexOf(base)]!;
       accrueFunding(working.accounts[account.id]!, base, store.funding(legKey(account.venue, position.symbol), position.fundingAt), price, at);
@@ -303,7 +321,7 @@ export function createFundingBookEngine(options: EngineOptions) {
     if (!(capital > 0)) throw new FundingBookError(409, 'no_capital', '模拟盘的权益已经不为正，重置模拟盘后再规划');
 
     const cov = model.cov;
-    const leg = (a: number, b: number): LegInfo | undefined => legs.get(`${accounts[a]!.venue}|${bases[b]}`);
+    const leg = (a: number, b: number): LegInfo | undefined => legs.get(contracts[a]![b]?.id ?? '');
     const apr = accounts.map((_, a) => bases.map((__, b) => { const info = leg(a, b); return info?.usable && info.stats ? info.stats.adjustedApr : null; }));
     // 当前仓位按每个标的同一个参考价折成名义金额：各场所自己的价格有基差，按各自的价格折，数量配平的两腿名义金额
     // 合计不为零，求解会去「修」它，出单腿订单。目标名义金额也按参考价折回数量，所以各账户的数量合计为零。
@@ -321,8 +339,8 @@ export function createFundingBookEngine(options: EngineOptions) {
     if (rev !== revision || closed) return;
     const net = (value: Solution): number => value.income - value.cost;
 
-    const planLegs: (PlanLeg | null)[][] = accounts.map((account, a) => bases.map((base, b) => {
-      const price = prices[a]![b], symbol = working.accounts[account.id]!.positions[base]?.symbol ?? leg(a, b)?.view.symbol;
+    const planLegs: (PlanLeg | null)[][] = contracts.map((row, a) => row.map((item, b) => {
+      const price = prices[a]![b], symbol = item?.symbol;
       return price != null && symbol && ref[b] != null ? { symbol, price, ref: ref[b]! } : null;
     }));
     let targetEquity = allocate(solution.risk, capital);
@@ -382,7 +400,7 @@ export function createFundingBookEngine(options: EngineOptions) {
     roundError = null; nextRoundAt = at + current.roundMinutes * 60_000;
   }
 
-  function bookView(pick: ReturnType<typeof index> | null): BookView | null {
+  function bookView(pick: QuoteLookup | null): BookView | null {
     if (!book) return null;
     const venues = new Map(settings.accounts.map(account => [account.id, account.venue]));
     let equity: number | null = 0, funding = 0, fees = 0, realized = 0;
@@ -390,7 +408,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       const venue = venues.get(id);
       let own: number | null = account.cash;
       const positions = Object.entries(account.positions).map(([base, position]) => {
-        const quote = pick && venue ? pick(venue, base) : null, price = quote ? quotePrice(quote) : null;
+        const quote = pick && venue ? pick(venue, base, position.symbol) : null, price = quote ? quotePrice(quote) : null;
         const floating = price === null ? null : unrealized(position, price);
         own = own === null || floating === null ? null : own + floating;
         return { base, symbol: position.symbol, qty: position.qty, entry: position.entry, price, notional: price === null ? null : position.qty * price, unrealized: floating };

@@ -9,7 +9,7 @@ import { varLighterViews } from '../src/dex/host.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { SCALP_HOURS_MAX, SCALP_STALE_MS, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
-import { readLeg } from '../src/varlighter/scalp-worker.ts';
+import { readLeg, scalpJob, type ScalpJob } from '../src/varlighter/scalp-worker.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
 import type { ScalpView } from '../src/varlighter/views.ts';
@@ -56,10 +56,12 @@ test('反向触发就平：按延迟后的对价开平，扣两边手续费', ()
 test('Entropy 已经跟上就不开；mirror 要求 Entropy 没跟上才平', () => {
   // Entropy 与领先腿同时涨：已跟上，不开。
   assert.equal(run({}, LEAD, [[0, 100], [10_000, 100.1], [40_000, 99.98], [60_000, 99.98]]).summary.sent, 0);
-  // 下跌时 Entropy 已跟：mirror 不平，到期末按最后一行平掉。
+  // 下跌时 Entropy 已跟：mirror 不平，到期末按回放终点 to 的一档平掉。
   const r = run({ exit: 'mirror' }, LEAD, [[0, 100], [11_000, 100.1], [40_000, 99.98], [60_000, 99.98]]);
   assert.deepEqual(r.trades.map(trade => trade.how), ['end']);
-  assert.equal(r.trades[0]!.closedAt, T0 + 60_000);
+  assert.deepEqual([r.trades[0]!.closedAt, r.trades[0]!.exit], [T0 + 70_000, 99.97]);
+  // 终点前 latencyMs 内的信号不再处理（撮合会落在 to 之后），持仓留到期末。
+  assert.deepEqual(run({}, LEAD, ENT, 40_500).trades.map(trade => [trade.how, trade.closedAt]), [['end', T0 + 40_500]]);
 });
 
 test('IOC 没成交：撮合时对价越过限价', () => {
@@ -70,7 +72,7 @@ test('IOC 没成交：撮合时对价越过限价', () => {
   assert.equal(run({ limitBps: 10 }, LEAD, jumped, 30_000).summary.filled, 1);
 });
 
-test('反手：2 倍 IOC 成交则平旧开新，期末按最后一行平', () => {
+test('反手：2 倍 IOC 成交则平旧开新，期末按回放终点的一档平', () => {
   const r = run({ exit: 'flip' });
   assert.deepEqual(r.trades.map(trade => [trade.how, trade.side]), [['flip', 'long'], ['end', 'short']]);
   assert.deepEqual([r.summary.flipSent, r.summary.flipFilled], [1, 1]);
@@ -147,4 +149,15 @@ test('工作线程读录制库：按腿键与时段读逐笔，经同一个回�
   assert.equal(((await views.backtest({ ...body, symbol: 'entropy:SNDK|lighter:SNDK' })) as ScalpView).lead.leg, 'lighter:SNDK');
   await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'lighter:SNDK|rh:SNDK' })), /正好一条腿是 Entropy/);
   await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'var:SNDK|entropy:SNDK' })), /Var 腿没有逐笔录制/);
+  // 不带手续费：先报配对不对，而不是「手续费未知」。
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ mode: 'scalp', symbol: 'lighter:SNDK|rh:SNDK', hours: 1 })), /正好一条腿是 Entropy/);
+
+  // 两条腿合计行数超过上限：拒绝并提示缩短，不读入内存。
+  const job: ScalpJob = { file: tickFile, symbol: 'lighter:SNDK|entropy:SNDK', leadLeg: 'lighter:SNDK', entropyLeg: 'entropy:SNDK', from: T0, to: T0 + 70_000, params: { ...P } };
+  assert.deepEqual(scalpJob(job, 7), { rejected: { code: 'range_too_large', message: '所选时段两条腿共 1 万行逐笔，超过 0.0007 万行上限，请缩短小时数', status: 400 } });
+  assert.equal((scalpJob(job, 8) as ScalpView).summary.trades, 1);
+  // 库文件在、表还没建（录制线程刚建好文件）：按暂时读不了答 503。
+  const bare = path.join(dir, 'bare.sqlite'), raw = new DatabaseSync(bare);
+  raw.exec('PRAGMA user_version = 1'); raw.close();
+  assert.deepEqual(scalpJob({ ...job, file: bare }), { rejected: { code: 'ticks_unavailable', message: '逐笔录制库还没建好，稍后重试', status: 503 } });
 });

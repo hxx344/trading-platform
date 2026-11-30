@@ -11,7 +11,7 @@ import { Worker } from 'node:worker_threads';
 import { backtestRequest } from './backtest.ts';
 import type { ReplayJob } from './replay-worker.ts';
 import { scalpRequest } from './scalp.ts';
-import type { ScalpJob } from './scalp-worker.ts';
+import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
 import { EntropyExecStream } from './entropy-exec.ts';
@@ -1976,21 +1976,29 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       });
     } finally { clearTimeout(timer); replayWorker = null; }
   }
-  /** Entropy 单边剥头皮回测（docs/dexspread.md 第 35 节）：读逐笔录制库，Entropy 腿交易、另一条腿领先。 */
-  async function scalpBacktest(body: unknown): Promise<ScalpView> {
-    const request = scalpRequest(body, key => {
-      const pair = pairOf(key), parsed = parsePairKey(key), leg = pair ? (pair.a.venue === 'entropy' ? pair.a : pair.b) : null;
-      return parsed ? legFeeBps(settings.global, 'entropy', leg?.venue === 'entropy' ? leg.market.takerFeeBps : null) : null;
-    });
-    const parsed = parsePairKey(request.symbol) ?? reject('invalid_symbol', KEY_HINT);
+  /** 剥头皮回测的配对：正好一条腿是 Entropy、另一条腿是行情流场所（docs/dexspread.md 第 35.3 节）。 */
+  function scalpPair(key: string) {
+    const parsed = parsePairKey(key) ?? reject('invalid_symbol', KEY_HINT);
     const entropy = parsed.a.venue === 'entropy' ? parsed.a : parsed.b.venue === 'entropy' ? parsed.b : null;
     const lead = entropy === parsed.a ? parsed.b : parsed.a;
     if (!entropy || lead.venue === 'entropy') return reject('invalid_symbol', '剥头皮回测要求配对正好一条腿是 Entropy');
     if (!isLive(lead.venue)) return reject('invalid_symbol', '领先腿须是行情流场所（Var 腿没有逐笔录制）');
+    return { entropy, lead };
+  }
+  /** Entropy 单边剥头皮回测（docs/dexspread.md 第 35 节）：读逐笔录制库，Entropy 腿交易、另一条腿领先。 */
+  async function scalpBacktest(body: unknown): Promise<ScalpView> {
+    // 先校验配对再取默认费率：非 Entropy 配对报配对不对，而不是「手续费未知」。
+    const request = scalpRequest(body, key => {
+      scalpPair(key);
+      const pair = pairOf(key), leg = pair ? (pair.a.venue === 'entropy' ? pair.a : pair.b) : null;
+      return legFeeBps(settings.global, 'entropy', leg?.venue === 'entropy' ? leg.market.takerFeeBps : null);
+    });
+    const { entropy, lead } = scalpPair(request.symbol);
     if (resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return reject('ticks_unavailable', '还没有逐笔录制库，没有可回测的数据', 404);
     const time = now();
     const job: ScalpJob = { file: resolvedTickFile, symbol: request.symbol, leadLeg: legKey(lead), entropyLeg: legKey(entropy), from: time - request.hours * 3_600_000, to: time, params: request.params };
-    return runReplay<ScalpView>(new URL('./scalp-worker.ts', import.meta.url), job);
+    const view = await runReplay<ScalpView | ScalpRejected>(new URL('./scalp-worker.ts', import.meta.url), job);
+    return 'rejected' in view ? reject(view.rejected.code, view.rejected.message, view.rejected.status) : view;
   }
   async function backtest(body: unknown): Promise<BacktestView> {
     const request = backtestRequest(body, settings.symbols, settings.global);

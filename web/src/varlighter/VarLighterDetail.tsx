@@ -6,7 +6,7 @@ import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveTradeView } from '../../../src/varlighter/views.ts';
 import type { BacktestView, ScalpView, StateView, SymbolView } from '../../../src/varlighter/views.ts';
-import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampText, useWrite } from './parts.tsx';
+import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, stampText, useWrite } from './parts.tsx';
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type SymbolForm,
@@ -183,6 +183,8 @@ function ScalpPanel({ data }: { data: SymbolView }) {
   const [result, setResult] = useState<ScalpView | null>(null);
   const write = useWrite(), clearMessage = write.clear;
   useEffect(() => { if (loadedFor !== data.key) { setForm(scalpForm(fee)); setLoadedFor(data.key); setResult(null); clearMessage(); } }, [data.key, fee, loadedFor, clearMessage]);
+  // 首屏费率还没到、之后才拿到：手续费仍空着就补上，用户已填的不动。
+  useEffect(() => { if (fee !== null) setForm(current => current.feeBps === '' ? { ...current, feeBps: String(fee) } : current); }, [fee]);
   const body = scalpBody(data.key, hours, form);
   const set = (patch: Partial<ScalpForm>) => setForm(current => ({ ...current, ...patch }));
   const run = () => {
@@ -206,7 +208,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
       {!body.ok ? <Callout tone="warning" role="status">{body.error}</Callout> : null}
       {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
     </div>
-    {result ? <ScalpResultView result={result} /> : <p className="vl-note">领先腿在判断窗口内走了开仓阈值、Entropy 还没跟上，就在 Entropy 同方向发 IOC，按下单延迟后的一档判断是否成交；平仓按所选方式。不模拟挂单量、排队与部分成交，结果偏乐观，见 docs/dexspread.md 第 35 节。</p>}
+    {result && result.symbol === data.key ? <ScalpResultView result={result} /> : <p className="vl-note">领先腿在判断窗口内走了开仓阈值、Entropy 还没跟上，就在 Entropy 同方向发 IOC，按下单延迟后的一档判断是否成交；平仓按所选方式。不模拟挂单量、排队与部分成交，结果偏乐观，见 docs/dexspread.md 第 35 节。</p>}
   </section>;
 }
 
@@ -232,7 +234,7 @@ function ScalpResultView({ result }: { result: ScalpView }) {
     {result.trades.length ? <div className="vl-table"><table>
       <thead><tr><th>平仓时间</th><th>方向</th><th className="num">开仓 / 平仓价</th><th className="num">持有</th><th>方式</th><th className="num">净</th></tr></thead>
       <tbody>{[...result.trades].reverse().slice(0, 50).map(trade => <tr key={`${trade.openedAt}-${trade.closedAt}-${trade.how}`}>
-        <td>{stampText(trade.closedAt)}<small>开 {stampText(trade.openedAt)}</small></td>
+        <td>{stampMsText(trade.closedAt)}<small>开 {stampMsText(trade.openedAt)}</small></td>
         <td>{trade.side === 'long' ? '做多' : '做空'}</td>
         <td className="num">{price(trade.entry)} / {price(trade.exit)}</td>
         <td className="num">{holdText(trade.closedAt - trade.openedAt)}</td>

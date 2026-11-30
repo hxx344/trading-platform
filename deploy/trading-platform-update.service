@@ -9,7 +9,7 @@ Description=统一交易平台：在线更新（页面请求）
 [Service]
 Type=oneshot
 # The same proxy settings as the service: curl and install.sh read HTTPS_PROXY from here.
-EnvironmentFile=-@CONF_DIR@/environment
+EnvironmentFile=-@APP_DIR@/helper-proxy.env
 ExecStart=@NODE@ @APP_DIR@/current/src/service/update-helper.ts --dir @UPDATE_DIR@ --app-dir @APP_DIR@ --data-dir @DATA_DIR@ --request-uid @CONTROL_UID@ --request-gid @CONTROL_GID@
 ExecStopPost=@NODE@ @APP_DIR@/current/src/service/update-helper.ts --recover --dir @UPDATE_DIR@ --app-dir @APP_DIR@ --data-dir @DATA_DIR@ --request-uid @CONTROL_UID@ --request-gid @CONTROL_GID@
 TimeoutStartSec=1800

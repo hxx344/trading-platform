@@ -35,7 +35,7 @@ import { operatorEnv, optionalSourceText, sourceEntry, sourceWorkerImport, workb
 import { inspectPerpetualImport, stagePerpetualImport } from './import-perpetual-settings.ts';
 import { spawnSync } from 'node:child_process';
 import { createDecipheriv } from 'node:crypto';
-import { closeSync, fchownSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, fchownSync, fsyncSync, linkSync, lstatSync, openSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs, parseEnv } from 'node:util';
@@ -43,6 +43,7 @@ import { parseAsterCredentials, type AsterCredentials } from '../aster/client.ts
 import { ACCOUNT_MODES, VENUES, VENUE_NAMES, parseTransferConfig, type Venue } from '../contracts.ts';
 import { parseAdlConfig } from '../adl-contracts.ts';
 import { parsePrivateJson } from '../live/setup.ts';
+import { readBounded } from './handoff-file.ts';
 import { validCredentials, validPassphrase, type LiveCredentials } from '../live/values.ts';
 import { MODULE_KEYS, assertDistinctSigners, parseServiceConfig, parseServiceSecrets } from './config.ts';
 import { parseOilSecrets } from './oil-config.ts';
@@ -659,9 +660,30 @@ export function replaceOne(path: string, text: string, owner?: FileOwner): void 
 
 /** Reads one of this service's files as JSON; a parse error never quotes the text (it holds keys). */
 function readText(path: string, name: string): string {
-  // A link is not ours to replace (install.sh does not take linked files over either).
   if (lstatSync(path).isSymbolicLink()) throw new Error(`${name} ${path} 是符号链接，不自动改写；请换成普通文件或手动合并`);
-  return readFileSync(path, 'utf8');
+  const text = readBounded(path, 64 * 1024, stat => {
+    if (stat.nlink !== 1) throw new Error(`${name} 的硬链接数须为 1，不自动改写`);
+  });
+  if (text === null) throw new Error(`${name} 不存在`);
+  return text;
+}
+
+/** Root writers may replace service keys only. A custom file owned by a different user needs
+ * a root-owned config that explicitly names it. Also applies when settling a previous import. */
+export function checkSecretsTarget(configFile: string, secretsFile: string): void {
+  const dir = dirname(configFile), name = secretsFile.slice(dir.length + 1);
+  if (!isAbsolute(secretsFile) || resolve(secretsFile) !== secretsFile) throw new Error('密钥文件使用了路径别名，不自动改写');
+  if (dirname(secretsFile) !== dir) throw new Error(`现有 secretsFile 不在 ${dir} 下，不自动改写；请手动合并`);
+  if (!name || name.startsWith('.') || /[\x00-\x1f\x7f]/u.test(name) || ['config.json', 'login-password', 'environment', 'config.example.json', 'secrets.example.json'].includes(name) || /\.import(?:-old)?\./u.test(name))
+    throw new Error('密钥文件须使用独立文件名，不能使用配置目录中的保留名称');
+  const target = lstatSync(secretsFile, { throwIfNoEntry: false });
+  if (target?.isSymbolicLink()) throw new Error('现有密钥文件是符号链接，不自动改写；请换成普通文件或手动合并');
+  if (target && (!target.isFile() || target.nlink !== 1)) throw new Error('密钥文件须为普通文件，不能使用符号链接或多个硬链接');
+  if (name !== 'secrets.json' && target && process.getuid?.() === 0) {
+    const config = lstatSync(configFile);
+    if (config.uid === 0 ? ((config.mode | target.mode) & 0o022) !== 0 : target.uid !== config.uid)
+      throw new Error('服务配置不能接管其他账户的自定义密钥文件');
+  }
 }
 
 /** This service's files as they are now: parsed for planning, and the exact text for putting them back. */
@@ -684,7 +706,7 @@ export function readExisting(configPath: string): ExistingFiles {
     if (!isRecord(config) || typeof config.secretsFile !== 'string') throw new Error('现有 config.json 无法读取 secretsFile');
     secretsFile = config.secretsFile;
     // Only a key file of this directory is rewritten; one elsewhere (say the workbench's) is left alone.
-    if (dirname(resolve(secretsFile)) !== confDir) throw new Error(`现有 secretsFile ${secretsFile} 不在 ${confDir} 下，不自动改写；请手动合并`);
+    checkSecretsTarget(configFile, secretsFile);
     const secretsText = present(secretsFile) ? readText(secretsFile, '现有密钥文件') : null;
     const secrets = secretsText === null ? { accounts: {} } : parsePrivateJson(secretsText, '现有密钥文件');
     if (!isRecord(secrets)) throw new Error('现有密钥文件不是 JSON 对象');

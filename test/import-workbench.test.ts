@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseEnv } from 'node:util';
-import { fileText, planImport, readWorkbench, readerIdentity } from '../src/service/import-workbench.ts';
+import { fileText, planImport, readExisting, readWorkbench, readerIdentity } from '../src/service/import-workbench.ts';
 import { optionalSourceText, withDatabasePath } from '../src/service/workbench-source.ts';
 import { REQUEST_FILE, RESULT_FILE, RUNNING_STALE_MS, parseImportBody, readImportResult, submitImportRequest, takeImportRequest, writeImportResult } from '../src/service/import-channel.ts';
 import { assertNonRootOwner, runImportHelper } from '../src/service/import-helper.ts';
@@ -22,6 +22,25 @@ const key = (byte: string) => '0x' + byte.repeat(32);
 const S2 = { user: '0x' + '4d'.repeat(20), signer: addressOf(key('24')), privateKey: key('24') };
 const env = (prefix: string, wallet: { user: string; signer: string; privateKey: string }) =>
   `${prefix}_USER=${wallet.user}\n${prefix}_SIGNER=${wallet.signer}\n${prefix}_PRIVATE_KEY="${wallet.privateKey}"\n`;
+
+test('导入只改写独立密钥文件，拒绝保留名称、别名和硬链接', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-import-target-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, 'config.json'), custom = join(dir, 'venue-keys.json');
+  const select = (path: string) => writeFileSync(config, JSON.stringify({ pairs: [], secretsFile: path }), { mode: 0o600 });
+  writeFileSync(custom, '{"accounts":{}}', { mode: 0o600 });
+  select(custom);
+  assert.equal(readExisting(config).secretsFile, custom);
+  for (const name of ['config.json', 'environment', 'login-password', '.import-undo.json', 'secrets.example.json']) {
+    select(join(dir, name));
+    assert.throws(() => readExisting(config), /保留名称/);
+  }
+  select(dir + '/sub/../venue-keys.json');
+  assert.throws(() => readExisting(config), /路径别名/);
+  linkSync(custom, join(dir, 'other-name.json'));
+  select(custom);
+  assert.throws(() => readExisting(config), /硬链接/);
+});
 
 function workbench() {
   const root = mkdtempSync(join(tmpdir(), 'tp-import-'));

@@ -103,6 +103,7 @@ HTTP_PROXY=private-marker
 ENV
 run --package "$tmp/a"
 check '代理与公开行情变量分别投影，私有多行配置留在执行面' 'grep -Fxq "COINGECKO_DEMO_API_KEY=first" "$TP_APP_DIR/market.env" && [[ $(wc -l <"$TP_APP_DIR/market.env") == 3 && $(cat "$TP_APP_DIR/control-proxy.env") == "NO_PROXY=localhost" ]] && ! grep -q private-marker "$TP_APP_DIR/control-proxy.env" "$TP_APP_DIR/market.env"'
+check 'root 助手只加载同一份代理白名单' 'cmp -s "$TP_APP_DIR/control-proxy.env" "$TP_APP_DIR/helper-proxy.env" && [[ $(stat -c %a "$TP_APP_DIR/helper-proxy.env") == 600 ]] && grep -Fxq "EnvironmentFile=-$TP_APP_DIR/helper-proxy.env" "$tmp/trading-platform-update.service" && grep -Fxq "EnvironmentFile=-$TP_APP_DIR/helper-proxy.env" "$tmp/trading-platform-import.service"'
 cp "$TP_APP_DIR/.deployment/executor-key" "$tmp/exec.env.before"
 cp "$TP_APP_DIR/.deployment/control-key" "$tmp/control.env.before"
 cp "$TP_APP_DIR/.deployment/market-key" "$tmp/market.env.before"
@@ -215,6 +216,25 @@ sed -i "s|$TP_CONF_DIR/secrets.json|$tmp/outside/secrets.json|" "$TP_CONF_DIR/co
 run --package "$tmp/a" && status=0 || status=$?
 check '目录外的密钥文件不改权限' '[[ "$(stat -c %a "$tmp/outside/secrets.json")" == 640 ]] && grep -q "未调整属主与权限" "$tmp/out"'
 sed -i "s|$tmp/outside/secrets.json|$TP_CONF_DIR/secrets.json|" "$TP_CONF_DIR/config.json"
+cp -p "$TP_CONF_DIR/config.json" "$tmp/original-config"
+select_keys() { node -e 'const fs=require("fs"), [file,key]=process.argv.slice(1), cfg=JSON.parse(fs.readFileSync(file)); cfg.secretsFile=key; fs.writeFileSync(file,JSON.stringify(cfg));' "$TP_CONF_DIR/config.json" "$1"; }
+printf 'CI_PRIVATE=fixture\n' >"$TP_CONF_DIR/environment"; chmod 640 "$TP_CONF_DIR/environment"
+before=$(stat -c '%u:%g:%a:%i' "$TP_CONF_DIR/environment")
+for alias in environment './environment' 'sub/../environment'; do
+  select_keys "$TP_CONF_DIR/$alias"
+  run --package "$tmp/a" && status=0 || status=$?
+  check '保留文件及路径别名在接管前被拒绝' '[[ $status -ne 0 && $(stat -c "%u:%g:%a:%i" "$TP_CONF_DIR/environment") == "$before" && $(cat "$TP_CONF_DIR/environment") == CI_PRIVATE=fixture ]]'
+done
+ln "$TP_CONF_DIR/environment" "$TP_CONF_DIR/linked.json"
+select_keys "$TP_CONF_DIR/linked.json"
+run --package "$tmp/a" && status=0 || status=$?
+check '密钥硬链接不改变原处权限' '[[ $status -ne 0 && $(stat -c "%u:%g:%a:%i" "$TP_CONF_DIR/environment") == "$before" ]] && grep -q "硬链接" "$tmp/out"'
+rm "$TP_CONF_DIR/linked.json" "$TP_CONF_DIR/environment"
+cp -p "$TP_CONF_DIR/secrets.json" "$TP_CONF_DIR/venue-keys.json"
+select_keys "$TP_CONF_DIR/venue-keys.json"
+run --package "$tmp/a" && status=0 || status=$?
+check '合法的同目录自定义密钥文件可正常使用' '[[ $status -eq 0 ]] && cmp -s "$TP_CONF_DIR/secrets.json" "$TP_CONF_DIR/venue-keys.json"'
+cp -p "$tmp/original-config" "$TP_CONF_DIR/config.json"; rm "$TP_CONF_DIR/venue-keys.json"
 fi
 
 if part_is 2; then
@@ -240,6 +260,18 @@ current_before=$(readlink -f "$TP_APP_DIR/current")
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench && status=0 || status=$?
 check '导入后检查失败时恢复导入前的配置' '[[ $status -ne 0 ]] && grep -q "导入配对 wb-gold" "$tmp/out" && grep -q "已恢复导入前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json" && [[ "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '导入后检查失败时仍是原版本' '[[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
+mkdir "$tmp/restore-fault"
+cat >"$tmp/restore-fault/mv" <<'SH'
+#!/usr/bin/env bash
+if [[ ${!#} == "$TP_CONF_DIR/secrets.json" && "$*" == *"/.restore."* ]]; then exit 1; fi
+exec /usr/bin/mv "$@"
+SH
+chmod +x "$tmp/restore-fault/mv"
+PATH="$tmp/restore-fault:$PATH" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/c" --import-workbench && status=0 || status=$?
+saved=("$TP_APP_DIR"/.config-recovery.*)
+check '一项恢复失败时保留完整私有原件并标出位置' '[[ $status -ne 0 && ${#saved[@]} == 1 && $(stat -c %a "${saved[0]}") == 700 ]] && grep -Fq "${saved[0]}" "$tmp/out" && cmp -s "$tmp/config.before" "${saved[0]}/config.json" && cmp -s "$tmp/secrets.before" "${saved[0]}/secrets.json" && [[ $(stat -c "%u:%g:%a" "${saved[0]}/secrets.json") == "$(stat -c "%u:%g:%a" "$tmp/secrets.before")" ]]'
+check '失败的原子替换保留完整目标，已恢复项可正常读取' 'cmp -s "$TP_CONF_DIR/config.json" "$tmp/config.before" && node -e "JSON.parse(require(\"fs\").readFileSync(process.argv[1]))" "$TP_CONF_DIR/secrets.json" && [[ -z $(find "$TP_CONF_DIR" -name ".restore.*" -print -quit) ]]'
+cp -p "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"
 # Stopped by a signal while the new program checks the imported files: they are put back all the same.
 mkdir -p "$tmp/src-d/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-d/deploy/main-watch/"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-d/"

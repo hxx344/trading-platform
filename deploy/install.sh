@@ -112,23 +112,34 @@ log() { printf '%s\n' "$*" 2>/dev/null || true; }
 # Runs a command a signal must not cut short (Ctrl-C reaches the whole foreground group); ignored signals survive exec.
 steady() { ( trap '' INT TERM HUP; exec "$@" ); }
 join() { local out='' item; for item in "$@"; do out+="${out:+、}$item"; done; printf '%s' "$out"; }
-fail() { restore_import; printf '安装失败：%s\n' "$*" >&2; exit 1; }
+fail() { restore_import || true; printf '安装失败：%s\n' "$*" >&2; exit 1; }
 # Set while config.json and its key file hold what an import wrote and the service has not run on them yet: any failure
 # from then on puts the files back as they were, so neither the old program nor a rollback is left with them.
 import_backup=''
+backup_dir=''
+restore_failed=0
 # What the backup undoes, for the messages: 导入, 设置密码 or both.
 backup_what=''
 interrupted=0
 restore_import() {
   [[ -n "$import_backup" ]] || return 0
-  local name failed=()
+  local name temporary failed=()
   while IFS= read -r name; do
-    if [[ -f "$import_backup/$name" ]]; then cp -p "$import_backup/$name" "$CONF_DIR/$name" || failed+=("$name")
-    else rm -f "$CONF_DIR/$name" || failed+=("$name"); fi
+    if [[ -f "$import_backup/$name" ]]; then
+      temporary=$(mktemp "$CONF_DIR/.restore.XXXXXXXX") || { failed+=("$name"); continue; }
+      if ! cp --preserve=all -- "$import_backup/$name" "$temporary" || ! sync "$temporary" ||
+          ! mv -Tf -- "$temporary" "$CONF_DIR/$name"; then
+        failed+=("$name")
+        rm -f -- "$temporary" || true
+      fi
+    else rm -f -- "$CONF_DIR/$name" || failed+=("$name"); fi
   done <"$import_backup/.files"
+  sync "$CONF_DIR" || failed+=("$CONF_DIR")
   import_backup=''
-  if ((${#failed[@]} == 0)); then log "已恢复${backup_what}前的配置文件。"
-  else printf '恢复%s前的配置失败：%s 可能仍是%s后的内容，请检查后手工改回\n' "$backup_what" "$(join "${failed[@]}")" "$backup_what" >&2; fi
+  if ((${#failed[@]} == 0)); then log "已恢复${backup_what}前的配置文件。"; return 0; fi
+  restore_failed=1
+  printf '恢复%s前的配置失败：%s。完整原件及文件清单已保留在 %s，请以 root 检查并恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
+  return 1
 }
 usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
@@ -312,7 +323,13 @@ fi
 as_root_dir() { # path mode [owner group]
   if [[ "$TEST_MODE" == 1 ]]; then install -d -m "$2" "$1"; else install -d -m "$2" -o "${3:-root}" -g "${4:-root}" "$1"; fi
 }
-as_user() { local user=$1; shift; if [[ "$TEST_MODE" == 1 ]]; then (cd / && "$@" 9>&-); else (cd / && runuser -u "$user" -- "$@" 9>&-); fi; }
+# Clear the environment before switching identities, including for the runuser and timeout processes.
+clean_path=/usr/sbin:/usr/bin:/sbin:/bin
+as_user() {
+  local user=$1; shift
+  if [[ "$TEST_MODE" == 1 ]]; then (cd / && env -i PATH="$PATH" TP_TEST_MARK="${TP_TEST_MARK:-}" "$@" 9>&-)
+  else (cd / && env -i PATH="$clean_path" runuser -u "$user" -- "$@" 9>&-); fi
+}
 as_service() { as_user "$SERVICE_USER" "$@"; }
 fetch() { # url target
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 600 --retry 3 --retry-delay 2 "$1" -o "$2" \
@@ -328,7 +345,7 @@ flock -n 9 || fail '另一个安装进程正在运行。'
 work_dir=$(mktemp -d)
 # An exit that bypasses fail (set -e, a signal) still puts imported files back before the backup goes with work_dir;
 # the backup is cleared only once the service runs on them. A signal becomes an exit, so the EXIT trap runs.
-trap 'trap "" INT TERM HUP; restore_import; rm -rf "$work_dir"; flock -u 9' EXIT
+trap 'trap "" INT TERM HUP; restore_import || true; if [[ -n "$backup_dir" && "$restore_failed" == 0 ]]; then rm -rf -- "$backup_dir"; fi; rm -rf -- "$work_dir"; flock -u 9' EXIT
 trap 'exit 130' INT TERM HUP
 
 # ---- 1. 校验清单与程序包 ----------------------------------------------------------
@@ -592,24 +609,132 @@ for name in config secrets; do
   example="$release_dir/deploy/$name.example.json"
   if ! cmp -s "$example" "$CONF_DIR/$name.example.json"; then install -m 644 "$example" "$CONF_DIR/$name.example.json"; fi
 done
-# Saves config.json and the key file it names (always in this directory) the first time it is called, so that whatever
-# an import or a heartbeat change writes can be put back; $1 names the change for the messages.
-backup_conf_files() {
-  local name
-  if [[ ! -d "$work_dir/conf-before" ]]; then
-    mkdir "$work_dir/conf-before"
-    {
-      printf '%s\n' config.json secrets.json
-      if [[ -f "$CONF_DIR/config.json" ]]; then
-        "$NODE_BIN" -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).secretsFile; const p = require("path"); if (typeof v === "string" && p.dirname(p.resolve(v)) === p.resolve(process.argv[2])) process.stdout.write(p.basename(v) + "\n"); } catch {}' "$CONF_DIR/config.json" "$CONF_DIR"
-      fi
-    } | sort -u >"$work_dir/conf-before/.files"
-    while IFS= read -r name; do
-      if [[ -f "$CONF_DIR/$name" ]]; then cp -p "$CONF_DIR/$name" "$work_dir/conf-before/$name"; fi
-    done <"$work_dir/conf-before/.files"
+plain_or_absent() {
+  [[ ! -L "$1" && ( ! -e "$1" || ( -f "$1" && "$(stat -c %h -- "$1")" == 1 ) ) ]]
+}
+# Config and its parent are fixed by the installer. A service-owned config must never nominate another
+# account's file for takeover. A root-provisioned config can explicitly name a new custom key file beside it.
+managed_secret=''
+select_managed_secret() {
+  local file name config_owner target_owner
+  managed_secret=''
+  for file in config.json secrets.json login-password; do
+    plain_or_absent "$CONF_DIR/$file" || fail "$file 须为普通文件且只有一个硬链接"
+  done
+  [[ -f "$CONF_DIR/config.json" ]] || return 0
+  file=$("$NODE_BIN" -e 'try { const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).secretsFile;
+    if(typeof s==="string"){ if(/[\x00-\x1f\x7f]/u.test(s)) process.exit(1); process.stdout.write(s); } } catch {}' "$CONF_DIR/config.json") || fail '密钥文件路径含无效字符'
+  [[ -n "$file" ]] || return 0
+  [[ "$file" == /* && "$file" != *//* && "$file/" != */./* && "$file/" != */../* ]] || fail '密钥文件须使用规范的绝对路径'
+  if [[ "$file" != "$CONF_DIR/"* ]]; then
+    log "密钥文件在配置目录之外，未调整属主与权限；仅由服务账户按原权限读取。"
+    return 0
   fi
-  import_backup="$work_dir/conf-before"
-  backup_what=${backup_what:+$backup_what与}$1
+  name=${file#"$CONF_DIR/"}
+  case "$name" in ''|.*|*/*|config.json|login-password|environment|config.example.json|secrets.example.json|*.import.*|*.import-old.*)
+    fail '密钥文件须为配置目录内独立的普通文件，不能使用保留名称、子目录或路径别名' ;; esac
+  plain_or_absent "$file" || fail '密钥文件须为普通文件且只有一个硬链接'
+  if [[ "$name" != secrets.json && -e "$file" ]]; then
+    config_owner=$(stat -c %u -- "$CONF_DIR/config.json"); target_owner=$(stat -c %u -- "$file")
+    if [[ "$target_owner" != "$service_uid" ]]; then
+      [[ "$config_owner" == "$(id -u)" && "$target_owner" == "$config_owner" ]] &&
+        (( (8#$(stat -c %a -- "$CONF_DIR/config.json") & 0022) == 0 && (8#$(stat -c %a -- "$file") & 0022) == 0 )) ||
+        fail '服务配置不能接管其他账户的自定义密钥文件，请由管理员确认属主'
+      # For first adoption, validate the explicitly provisioned pair on root-private copies. This
+      # also works with older release parsers that check the caller's UID when opening secrets.
+      "$NODE_BIN" --input-type=module - "$release_dir" "$CONF_DIR/config.json" "$file" "$work_dir" <<'JS' || fail '自定义密钥文件与服务配置未通过校验，已保留原属主和权限'
+import { copyFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [root, config, keys, work] = process.argv.slice(2);
+const dir = mkdtempSync(join(work, 'check-keys-'));
+try {
+  if ([config, keys].some(path => statSync(path).size > 65536)) throw new Error();
+  const { parseServiceConfig, loadServiceSecrets } = await import(pathToFileURL(join(root, 'src/service/config.ts')));
+  const parsed = parseServiceConfig(JSON.parse(readFileSync(config, 'utf8')));
+  if (parsed.secretsFile !== keys) throw new Error();
+  const copy = join(dir, 'keys');
+  copyFileSync(keys, copy); chmodSync(copy, 0o600);
+  loadServiceSecrets({ ...parsed, secretsFile: copy });
+} catch { process.exitCode = 1; }
+finally { rmSync(dir, { recursive: true, force: true }); }
+JS
+    fi
+  fi
+  managed_secret=$name
+}
+if [[ "$TEST_MODE" == 1 ]]; then service_uid=$(id -u); else service_uid=$(id -u "$SERVICE_USER"); fi
+select_managed_secret
+
+# The originals stay behind a root-only directory on persistent storage. A manifest entry without
+# a matching file means the original was absent. Ownership and permissions are part of the backup.
+backup_names() {
+  local what=$1 name; shift
+  if [[ -z "$backup_dir" ]]; then
+    backup_dir=$(mktemp -d "$APP_DIR/.config-recovery.XXXXXXXX") || fail '无法创建私有配置恢复目录'
+    : >"$backup_dir/.files"
+  fi
+  for name in "$@"; do
+    [[ -n "$name" ]] || continue
+    if grep -Fxq -- "$name" "$backup_dir/.files"; then continue; fi
+    if [[ -f "$CONF_DIR/$name" ]]; then
+      cp --preserve=all -- "$CONF_DIR/$name" "$backup_dir/$name" && sync "$backup_dir/$name" || fail '无法保存配置原件'
+    fi
+    printf '%s\n' "$name" >>"$backup_dir/.files" || fail '无法记录配置原件'
+  done
+  sync "$backup_dir/.files" "$backup_dir" "$APP_DIR" || fail '无法持久保存配置原件'
+  import_backup="$backup_dir"
+  backup_what=${backup_what:+$backup_what与}$what
+}
+backup_conf_files() {
+  backup_names "$1" config.json secrets.json "$managed_secret"
+}
+# Copy only whole EnvironmentFile assignments. An allowed-looking line inside a private quoted or continued
+# value belongs to the private key. Preserve quoting for systemd and never pass private values on a command line.
+project_environment() {
+  if [[ -e "$CONF_DIR/environment" || -L "$CONF_DIR/environment" ]]; then
+    plain_or_absent "$CONF_DIR/environment" && [[ "$(stat -c %u -- "$CONF_DIR/environment")" == "$(id -u)" ]] &&
+      (( (8#$(stat -c %a -- "$CONF_DIR/environment") & 0022) == 0 )) ||
+      { log 'environment 须由安装账户所有、只有一个硬链接且组和其他人不可写'; return 1; }
+  fi
+  "$NODE_BIN" --input-type=module - "$CONF_DIR/environment" "$1" <<'JS'
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [file, out] = process.argv.slice(2);
+const source = existsSync(file) ? readFileSync(file, 'utf8').split('\0', 1)[0] : '';
+const proxyKeys = new Set(['NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
+const marketKeys = new Set(['COINGECKO_DEMO_API_KEY', 'PERPETUAL_COIN_IDS']);
+const execution = createHash('sha256');
+let proxy = '', market = '';
+const newline = ch => ch === '\n' || ch === '\r';
+for (let start = 0; start < source.length;) {
+  let lineEnd = start;
+  while (lineEnd < source.length && !newline(source[lineEnd])) lineEnd++;
+  const line = source.slice(start, lineEnd), equals = line.indexOf('=');
+  if (equals < 0 || /^[\t\v\f ]*[#;]/.test(line)) { start = lineEnd + 1; continue; }
+  const key = line.slice(0, equals).trim();
+  let end = start + equals + 1, mode = 'leading';
+  for (; end < source.length; end++) {
+    const ch = source[end];
+    if (ch === '\\' && mode !== "'") { if (mode === 'leading') mode = 'raw'; end++; continue; }
+    if (mode === '"' || mode === "'") { if (ch === mode) mode = 'leading'; continue; }
+    if (newline(ch)) break;
+    if (mode === 'leading' && !/[\t\v\f ]/.test(ch)) mode = ch === '"' || ch === "'" ? ch : 'raw';
+  }
+  const record = source.slice(start, end) + '\n';
+  if (proxyKeys.has(key)) proxy += record;
+  if (proxyKeys.has(key) || marketKeys.has(key)) market += record;
+  if (!marketKeys.has(key)) execution.update(record);
+  start = end + 1;
+}
+writeFileSync(join(out, 'control-proxy.env'), proxy, { mode: 0o600 });
+if (existsSync(join(out, 'dex'))) writeFileSync(join(out, 'dex.env'), proxy, { mode: 0o600 });
+if (existsSync(join(out, 'market'))) {
+  writeFileSync(join(out, 'market.env'), market, { mode: 0o600 });
+  writeFileSync(join(out, 'executor-env-key'), execution.digest('hex') + '\n', { mode: 0o600 });
+}
+JS
 }
 # Run as root: it reads the workbench's database and environment, and writes both files as root 600; the takeover
 # below then hands them to the service account. A failed import writes nothing and stops the install.
@@ -649,6 +774,8 @@ if ((import_workbench)); then
   (
     cd /
     if [[ -f "$CONF_DIR/environment" ]]; then
+      mkdir "$work_dir/import-proxy"
+      project_environment "$work_dir/import-proxy" || exit 1
       while IFS= read -r env_line || [[ -n "$env_line" ]]; do
         env_line=${env_line%$'\r'}
         [[ "$env_line" =~ ^[[:space:]]*(NODE_USE_ENV_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)=(.*)$ ]] || continue
@@ -665,7 +792,7 @@ if ((import_workbench)); then
           all_proxy) export all_proxy="$env_value" ;;
           no_proxy) export no_proxy="$env_value" ;;
         esac
-      done <"$CONF_DIR/environment"
+      done <"$work_dir/import-proxy/control-proxy.env"
     fi
     exec "$NODE_BIN" "$release_dir/src/service/import-workbench.ts" "${import_args[@]}" 9>&-
   ) || fail '从工作台导入配置失败'
@@ -739,16 +866,8 @@ configured=0
 if [[ -f "$CONF_DIR/config.json" ]]; then
   configured=1
   # The service reads both files only when they belong to its account and nobody else can read them.
-  secrets_file=$("$NODE_BIN" -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).secretsFile; if (typeof v === "string") process.stdout.write(v); } catch {}' "$CONF_DIR/config.json")
-  # Only files of this directory are taken over: a secretsFile pointing elsewhere (say the workbench's own key file)
-  # is left as it is, and the service refuses it unless it already belongs to the service account with mode 600.
-  if [[ -n "$secrets_file" ]]; then
-    conf_real=$(readlink -f "$CONF_DIR")
-    if [[ -L "$secrets_file" || ! -f "$secrets_file" || "$(readlink -f "$secrets_file")" != "$conf_real/"* ]]; then
-      log "密钥文件 $secrets_file 不是 $CONF_DIR 下的普通文件，未调整属主与权限；请自行确认它只归服务账户所有且为 600。"
-      secrets_file=''
-    fi
-  fi
+  select_managed_secret
+  secrets_file=${managed_secret:+"$CONF_DIR/$managed_secret"}
   # The login password's digest is written below when asked for; set the hard way, it is taken over the same.
   if ((set_password)); then
     grep -q "'hash-password'" "$release_dir/src/service/main.ts" || fail "所选版本 $new_version 不支持 --set-password：先执行 sudo bash install.sh 升级（或加 --version 指定 v0.4.0 及以后的版本）再设置"
@@ -756,16 +875,11 @@ if [[ -f "$CONF_DIR/config.json" ]]; then
     new_password=''
     [[ "$password_hash" == scrypt:* ]] || fail '密码摘要格式不对'
     # Undone like an import until the service runs on it: a failed check or start puts the old password back.
-    if [[ ! -d "$work_dir/conf-before" ]]; then mkdir "$work_dir/conf-before"; : >"$work_dir/conf-before/.files"; fi
-    if ! grep -qx login-password "$work_dir/conf-before/.files"; then
-      if [[ -f "$CONF_DIR/login-password" ]]; then cp -p "$CONF_DIR/login-password" "$work_dir/conf-before/login-password"; fi
-      printf 'login-password\n' >>"$work_dir/conf-before/.files"
-    fi
-    import_backup="$work_dir/conf-before"
-    backup_what=${backup_what:+$backup_what与}设置密码
-    ( umask 077; printf '%s\n' "$password_hash" >"$CONF_DIR/.login-password.tmp" ) || fail '无法写入登录密码'
-    [[ "$TEST_MODE" == 1 ]] || chown "$SERVICE_USER:$SERVICE_USER" "$CONF_DIR/.login-password.tmp"
-    mv -f "$CONF_DIR/.login-password.tmp" "$CONF_DIR/login-password"
+    backup_names 设置密码 login-password
+    password_tmp=$(mktemp "$CONF_DIR/.login-password.XXXXXXXX") || fail '无法准备登录密码文件'
+    printf '%s\n' "$password_hash" >"$password_tmp" || { rm -f -- "$password_tmp"; fail '无法写入登录密码'; }
+    [[ "$TEST_MODE" == 1 ]] || chown "$SERVICE_USER:$SERVICE_USER" "$password_tmp"
+    mv -Tf -- "$password_tmp" "$CONF_DIR/login-password"
     changes+=('登录密码（已打开的页面须重新登录，只读接口令牌已全部吊销）')
   fi
   for file in "$CONF_DIR/config.json" ${secrets_file:+"$secrets_file"} "$CONF_DIR/login-password"; do
@@ -897,48 +1011,6 @@ render_to() {
     -e "s|@IMPORT_DIR@|$IMPORT_DIR|g" -e "s|@UPDATE_DIR@|$UPDATE_DIR|g" -e "s|@CONTROL_UID@|$CONTROL_UID|g" -e "s|@CONTROL_GID@|$CONTROL_GID|g" \
     -e "s|@FLOCK@|$FLOCK_BIN|g" -e "s|@WORKBENCH_ENV@|$WORKBENCH_ENV|g" -e "s|@DEX_CONF_DIR@|$DEX_CONF_DIR|g" "$1" >"$2" && [[ -s "$2" ]]
 }
-# Copy only whole EnvironmentFile assignments. An allowed-looking line inside a private quoted or continued
-# value belongs to the private key. Preserve quoting for systemd and never pass private values on a command line.
-project_environment() {
-  "$NODE_BIN" --input-type=module - "$CONF_DIR/environment" "$1" <<'JS'
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-const [file, out] = process.argv.slice(2);
-const source = existsSync(file) ? readFileSync(file, 'utf8').split('\0', 1)[0] : '';
-const proxyKeys = new Set(['NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
-const marketKeys = new Set(['COINGECKO_DEMO_API_KEY', 'PERPETUAL_COIN_IDS']);
-const execution = createHash('sha256');
-let proxy = '', market = '';
-const newline = ch => ch === '\n' || ch === '\r';
-for (let start = 0; start < source.length;) {
-  let lineEnd = start;
-  while (lineEnd < source.length && !newline(source[lineEnd])) lineEnd++;
-  const line = source.slice(start, lineEnd), equals = line.indexOf('=');
-  if (equals < 0 || /^[\t\v\f ]*[#;]/.test(line)) { start = lineEnd + 1; continue; }
-  const key = line.slice(0, equals).trim();
-  let end = start + equals + 1, mode = 'leading';
-  for (; end < source.length; end++) {
-    const ch = source[end];
-    if (ch === '\\' && mode !== "'") { if (mode === 'leading') mode = 'raw'; end++; continue; }
-    if (mode === '"' || mode === "'") { if (ch === mode) mode = 'leading'; continue; }
-    if (newline(ch)) break;
-    if (mode === 'leading' && !/[\t\v\f ]/.test(ch)) mode = ch === '"' || ch === "'" ? ch : 'raw';
-  }
-  const record = source.slice(start, end) + '\n';
-  if (proxyKeys.has(key)) proxy += record;
-  if (proxyKeys.has(key) || marketKeys.has(key)) market += record;
-  if (!marketKeys.has(key)) execution.update(record);
-  start = end + 1;
-}
-writeFileSync(join(out, 'control-proxy.env'), proxy, { mode: 0o600 });
-if (existsSync(join(out, 'dex'))) writeFileSync(join(out, 'dex.env'), proxy, { mode: 0o600 });
-if (existsSync(join(out, 'market'))) {
-  writeFileSync(join(out, 'market.env'), market, { mode: 0o600 });
-  writeFileSync(join(out, 'executor-env-key'), execution.digest('hex') + '\n', { mode: 0o600 });
-}
-JS
-}
 # Build both forward and rollback records against the configuration that will actually remain on disk. The fixed
 # code pins survive page releases; public listen settings and the expected runtime config must match the same files.
 prepare_record() {
@@ -994,7 +1066,14 @@ JS
   for unit in "${HELPER_UNITS[@]}"; do
     if [[ -f "$target/deploy/$unit" ]]; then render_to "$target/deploy/$unit" "$out/$unit" || return 1
     elif [[ -f "$pins/$unit" ]]; then cp "$pins/$unit" "$out/$unit" || return 1; fi
+    # Older releases and saved rollback units used the full execution environment. Keep the
+    # root helpers on the proxy projection even when activating their older code.
+    if [[ "$unit" == *.service && -f "$out/$unit" ]]; then
+      awk -v file="$APP_DIR/helper-proxy.env" '/^EnvironmentFile=/ { next } { print } /^\[Service\]$/ { print "EnvironmentFile=-" file }' \
+        "$out/$unit" >"$out/$unit.next" && mv -Tf "$out/$unit.next" "$out/$unit" || return 1
+    fi
   done
+  if [[ ! -f "$out/control-proxy.env" ]]; then project_environment "$out" || return 1; fi
 }
 prepare_record "$release_dir" "$STATE" "$candidate" || fail '无法准备所选版本的服务单元与生效配置，未切换版本。'
 helper_changed=0
@@ -1016,7 +1095,7 @@ ensure_import_path() {
   else rm -f "$UPDATE_READY"; fi
 }
 put_file() { # atomically replace a file in a root-owned directory
-  cmp -s "$1" "$2" && [[ $(stat -c %a "$2") == "$3" ]] && return 0
+  [[ ! -L "$2" ]] && cmp -s "$1" "$2" && [[ $(stat -c '%u %a %h' "$2") == "$(id -u) $3 1" ]] && return 0
   install -m "$3" "$1" "$2.next" && mv -Tf "$2.next" "$2"
 }
 running_from() { # WorkingDirectory pins the real package of the running process, even after an interrupted update.
@@ -1063,7 +1142,7 @@ healthy_control() {
 }
 probe_market() {
   # Match the execution unit's UID and its dedicated group for this socket; ordinary login sessions lack that group.
-  (cd / && runuser -u "$SERVICE_USER" -g "$MARKET_IPC_GROUP" -- timeout --kill-after=1 4 "$NODE_BIN" \
+  (cd / && env -i PATH="$clean_path" runuser -u "$SERVICE_USER" -g "$MARKET_IPC_GROUP" -- timeout --kill-after=1 4 "$NODE_BIN" \
     "$1/src/market/probe.ts" --socket "$MARKET_SOCKET" --root "$2" 9>&-) >"$work_dir/market-probe.log" 2>&1
 }
 healthy_market() {
@@ -1075,7 +1154,7 @@ healthy_market() {
   return 1
 }
 probe_dex() {
-  (cd / && runuser -u "$SERVICE_USER" -g "$DEX_IPC_GROUP" -- timeout --kill-after=1 4 "$NODE_BIN" \
+  (cd / && env -i PATH="$clean_path" runuser -u "$SERVICE_USER" -g "$DEX_IPC_GROUP" -- timeout --kill-after=1 4 "$NODE_BIN" \
     "$1/src/dex/probe.ts" --socket "$DEX_SOCKET" --root "$2" 9>&-) >"$work_dir/dex-probe.log" 2>&1
 }
 healthy_dex() {
@@ -1099,8 +1178,8 @@ copy_dex_db() { # tool release, from user, from dir, to user, to dir
   [[ -f "$tool" ]] || { log "找不到 $tool，无法复制 DEX 价差库。"; return 1; }
   steady systemctl stop "$DEX" 2>/dev/null || true
   if systemctl is-active --quiet "$DEX"; then log 'DEX 价差服务未能停止，未复制库。'; return 1; fi
-  if (cd / && steady runuser -u "$2" -- timeout --kill-after=5 600 env -i "$NODE_BIN" "$tool" export --dir "$3" 9>&- 2>"$work_dir/move-db-export.log" |
-      steady runuser -u "$4" -- timeout --kill-after=5 600 env -i "$NODE_BIN" "$tool" import --dir "$5" 9>&- 2>"$work_dir/move-db.log"); then
+  if (cd / && steady env -i PATH="$clean_path" runuser -u "$2" -- timeout --kill-after=5 600 env -i "$NODE_BIN" "$tool" export --dir "$3" 9>&- 2>"$work_dir/move-db-export.log" |
+      steady env -i PATH="$clean_path" runuser -u "$4" -- timeout --kill-after=5 600 env -i "$NODE_BIN" "$tool" import --dir "$5" 9>&- 2>"$work_dir/move-db.log"); then
     log "DEX 价差库：$(tail -n 1 "$work_dir/move-db.log")"
     return 0
   fi
@@ -1176,6 +1255,7 @@ activate() {
     if [[ -n "$dex" ]] && ((change_dex)); then : >"$APP_DIR/.restarting-dex" || return 1; fi
   fi
   put_file "$to/executor.service" "$UNIT_FILE" 644 || return 1
+  put_file "$to/control-proxy.env" "$APP_DIR/helper-proxy.env" 600 || return 1
   helper_changed=0
   for unit in "${HELPER_UNITS[@]}"; do
     [[ -f "$to/$unit" ]] || continue
@@ -1299,7 +1379,7 @@ if activate "$candidate" "$STATE"; then
   if ((configured)); then printf '%s\n' "$applied" >"$work_dir/applied"; put_file "$work_dir/applied" "$APP_DIR/.applied-config" 600; fi
 else
   log '服务没有正常启动，最近日志：'; journal_tail
-  restore_import
+  restore_import || fail '自动恢复配置未完成，未使用部分恢复的配置重新激活服务'
   if [[ -n "$previous_dir" && -d "$previous_dir" && -f "$CONF_DIR/config.json" ]]; then
     read -r previous_version _ <"$previous_dir/VERSION"
     if ! previous_check=$(as_service "$NODE_BIN" "$previous_dir/src/service/main.ts" --config "$CONF_DIR/config.json" --check-config 2>&1); then

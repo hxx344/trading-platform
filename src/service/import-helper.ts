@@ -21,7 +21,8 @@ import { parseArgs } from 'node:util';
 import { REQUEST_STALE_MS, readImportResult, takeImportRequest, writeImportResult, type ImportRequest, type ImportResult } from './import-channel.ts';
 import { assertNonRootOwner } from './take-handoff.ts';
 export { assertNonRootOwner };
-import { fileText, filesUnchanged, planImport, previewImport, readExisting, readWorkbench, readWorkbenchOil, readerIdentity, replaceOne, restoreFiles, variationalInput, writeBoth, WORKBENCH_ENV, type FileOwner, type OilSource, type VariationalInput } from './import-workbench.ts';
+import { checkSecretsTarget, fileText, filesUnchanged, planImport, previewImport, readExisting, readWorkbench, readWorkbenchOil, readerIdentity, replaceOne, restoreFiles, variationalInput, writeBoth, WORKBENCH_ENV, type FileOwner, type OilSource, type VariationalInput } from './import-workbench.ts';
+import { readBounded } from './handoff-file.ts';
 import { VENUE_NAMES } from '../contracts.ts';
 import type { FetchLike } from '../live/http.ts';
 import { readWorkbenchOptions, resolveOptionsAccount, type OptionsSource } from './import-options.ts';
@@ -100,17 +101,23 @@ interface Undo {
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 const bootId = (): string | null => { try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return null; } };
-const currentText = (path: string): string | null => { try { return readFileSync(path, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
+const currentText = (path: string): string | null => readBounded(path, 64 * 1024, stat => {
+  if (stat.nlink !== 1) throw new Error('待恢复的配置文件有多个硬链接，保留原件供检查');
+});
 
 function readUndo(path: string, configFile: string): Undo | null {
   if (!existsSync(path)) return null;
-  if (!lstatSync(path).isFile()) throw new Error(`${path} 不是普通文件`);
-  const undo = JSON.parse(readFileSync(path, 'utf8')) as Undo;
+  const raw = readBounded(path, 1024 * 1024, stat => {
+    if (stat.nlink !== 1 || (process.getuid?.() === 0 && (stat.uid !== 0 || (stat.mode & 0o077) !== 0))) throw new Error('撤销记录的属主、链接或权限异常');
+  });
+  if (raw === null) return null;
+  const undo = JSON.parse(raw) as Undo;
   const text = (value: unknown): value is string | null => value === null || typeof value === 'string';
   const hash = (value: unknown): boolean => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
   const config = resolve(configFile);
   if (typeof undo?.requestId !== 'string' || undo.configFile !== config || typeof undo.secretsFile !== 'string' || dirname(resolve(undo.secretsFile)) !== dirname(config)
     || !text(undo.bootId) || !Number.isSafeInteger(undo.at) || !text(undo.text?.config) || !text(undo.text?.secrets) || !hash(undo.written?.config) || !hash(undo.written?.secrets)) throw new Error(`${path} 内容无效`);
+  checkSecretsTarget(config, undo.secretsFile);
   return undo;
 }
 

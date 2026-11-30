@@ -30,7 +30,7 @@ dex_socket=/run/trading-platform-dex/dex.sock
 dex_state=/var/lib/trading-platform-dex
 dex_conf=/etc/trading-platform-dex
 units=("$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service")
-for path in "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
+for path in "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "Fixture target already exists: $path" >&2; exit 1; }
 done
 for account in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$dex" "$dex-ipc" "$extra_user"; do
@@ -81,7 +81,7 @@ JS
   systemctl daemon-reload || true
   for account in "$extra_user" "$dex" "$market" "$control" "$service"; do userdel "$account" >/dev/null 2>&1 || true; done
   for group in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$dex" "$dex-ipc"; do groupdel "$group" >/dev/null 2>&1 || true; done
-  rm -rf "$app" "$conf" "$data" "$handoff" "$updates" "$unitdir/$service.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "$dex_state" "$dex_conf" "$fixture"
+  rm -rf "$app" "$conf" "$data" "$handoff" "$updates" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "$dex_state" "$dex_conf" "$fixture"
   exit "$result"
 }
 trap cleanup EXIT
@@ -124,6 +124,21 @@ source="$fixture/source"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$root/deploy" "$root/scripts" "$source/"
 mkdir "$source/web"
 cp -R "$root/web/dist" "$source/web/"
+# The fixture probe reports only pass/fail under its real control UID. Enable observation for
+# a single package installation by the root update unit, after its process environment is set.
+if runs port; then
+  cat >>"$source/src/control/probe.ts" <<'JS'
+if (import.meta.main && process.argv.includes('--listen-file')) {
+  const fs = await import('node:fs');
+  const dir = '/var/lib/trading-platform-update';
+  if (fs.existsSync(dir + '/ci-check-probe')) {
+    const ok = process.getuid?.() === fs.statSync(dir + '/ci-check-probe').uid &&
+      !['CI_EXECUTION_ONLY', 'COINGECKO_DEMO_API_KEY', 'CI_UPDATE_PARENT_ONLY'].some(key => key in process.env);
+    fs.writeFileSync(dir + '/ci-probe-result', ok ? 'ok' : 'failed', { mode: 0o600 });
+  }
+}
+JS
+fi
 # A scenario builds up to seven candidates and the archive's compression level is not under test: gzip -9 spends over
 # two seconds on each, mostly on the Lighter signer.
 [[ $(grep -c 'gzip -n -9' "$source/deploy/package.sh") == 1 ]]
@@ -558,6 +573,16 @@ write_environment fixture-market-key
 install_release 8
 login
 assert_page v99.1.8
+echo 'An execution-owned config cannot transfer reserved or other root-owned files, even on a failed install'
+cp -p -- "$conf/config.json" "$fixture/config-ownership-before"
+cp -- "$conf/secrets.json" "$conf/fixture-private.json"; chmod 600 "$conf/fixture-private.json"
+for selected in environment fixture-private.json; do
+  original=$(stat -c '%u:%g:%a:%i' "$conf/$selected")
+  node -e 'const fs=require("fs"),[file,key]=process.argv.slice(1),c=JSON.parse(fs.readFileSync(file)); c.secretsFile=key; fs.writeFileSync(file,JSON.stringify(c));' "$conf/config.json" "$conf/$selected"
+  if install_release 8; then echo 'Untrusted configuration was accepted' >&2; exit 1; fi
+  [[ $(stat -c '%u:%g:%a:%i' "$conf/$selected") == "$original" && $(stat -c %U "$conf/config.json") == "$service" ]]
+done
+cp -p -- "$fixture/config-ownership-before" "$conf/config.json"; rm -- "$conf/fixture-private.json"
 control_pid=$(pid "$control")
 tr '\0' '\n' <"/proc/$control_pid/environ" >"$fixture/control-env"
 grep -qx 'NODE_USE_ENV_PROXY=1' "$fixture/control-env"
@@ -567,6 +592,27 @@ grep -qx 'COINGECKO_DEMO_API_KEY=fixture-market-key' "$fixture/market-env"
 if grep -q CI_EXECUTION_ONLY "$fixture/market-env" "$fixture/control-env" || grep -q COINGECKO_DEMO_API_KEY "$fixture/control-env"; then
   echo 'The environment crossed a service boundary' >&2; exit 1
 fi
+echo 'The real update unit receives proxy settings, and its temporary control probe has a clean environment'
+runuser -u "$control" -- touch "$updates/ci-check-probe"
+cat >"$fixture/check-helper-env" <<'SH'
+#!/bin/sh
+test "$NODE_USE_ENV_PROXY" = 1 && test "$NO_PROXY" = 127.0.0.1 &&
+  test -z "${CI_EXECUTION_ONLY+x}${COINGECKO_DEMO_API_KEY+x}" && test "$CI_UPDATE_PARENT_ONLY" = fixture
+SH
+chmod 700 "$fixture/check-helper-env"
+mkdir "$unitdir/$service-update.service.d"
+cat >"$unitdir/$service-update.service.d/ci-probe.conf" <<UNIT
+[Service]
+Environment="PATH=$PATH" "TP_WORKBENCH_ENV=$TP_WORKBENCH_ENV" CI_UPDATE_PARENT_ONLY=fixture
+ExecStartPre=$fixture/check-helper-env
+ExecStartPost=/usr/bin/bash $root/deploy/install.sh --package $fixture/release-8
+UNIT
+systemctl daemon-reload
+systemctl start "$service-update.service"
+[[ $(cat "$updates/ci-probe-result") == ok && $(stat -c %U "$updates/ci-probe-result") == "$control" ]]
+rm "$unitdir/$service-update.service.d/ci-probe.conf" "$updates/ci-check-probe" "$updates/ci-probe-result"
+rmdir "$unitdir/$service-update.service.d"
+systemctl daemon-reload
 executor_pid=$(pid "$service")
 market_pid=$(pid "$market")
 sed -i 's/^COINGECKO_DEMO_API_KEY=fixture-market-key$/COINGECKO_DEMO_API_KEY=changed-market-key/' "$conf/environment"

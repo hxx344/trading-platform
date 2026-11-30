@@ -111,6 +111,12 @@ UPDATE_READY="$APP_DIR/.update-helper"
 log() { printf '%s\n' "$*" 2>/dev/null || true; }
 # Runs a command a signal must not cut short (Ctrl-C reaches the whole foreground group); ignored signals survive exec.
 steady() { ( trap '' INT TERM HUP; exec "$@" ); }
+mode_denies_other_writers() {
+  local mode
+  mode=$(stat -c %a -- "$1") || return 1
+  [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 1
+  (( (8#$mode & 0022) == 0 ))
+}
 join() { local out='' item; for item in "$@"; do out+="${out:+、}$item"; done; printf '%s' "$out"; }
 fail() { restore_import || true; printf '安装失败：%s\n' "$*" >&2; exit 1; }
 # Set while config.json and its key file hold what an import wrote and the service has not run on them yet: any failure
@@ -614,7 +620,7 @@ if ((split)) || [[ -f "$APP_DIR/control/.control-sha256" ]]; then
   [[ "$TEST_MODE" != 1 ]] || expected_owner=$(id -u)
   update_parent=$(dirname -- "$UPDATE_DIR")
   if [[ ! -d "$update_parent" || -L "$update_parent" || "$(stat -c %u -- "$update_parent")" != "$expected_owner" ]] ||
-      (( (8#$(stat -c %a -- "$update_parent") & 0022) != 0 )); then
+      ! mode_denies_other_writers "$update_parent"; then
     fail "更新交接目录的父目录 $update_parent 须已存在、由安装账户所有，且不是符号链接，组和其他人不可写。"
   fi
   # Never take over another existing directory (including paths used by an older install with other overrides).
@@ -730,7 +736,7 @@ select_managed_secret() {
     config_owner=$(stat -c %u -- "$CONF_DIR/config.json"); target_owner=$(stat -c %u -- "$file")
     if [[ "$target_owner" != "$service_uid" ]]; then
       if [[ "$config_owner" != "$(id -u)" || "$target_owner" != "$config_owner" ]] ||
-        (( (8#$(stat -c %a -- "$CONF_DIR/config.json") & 0022) != 0 || (8#$(stat -c %a -- "$file") & 0022) != 0 )); then
+        ! mode_denies_other_writers "$CONF_DIR/config.json" || ! mode_denies_other_writers "$file"; then
         fail '服务配置不能接管其他账户的自定义密钥文件，请由管理员确认属主'
       fi
       # For first adoption, validate the explicitly provisioned pair on root-private copies. This
@@ -794,7 +800,7 @@ backup_conf_files() {
 project_environment() {
   if [[ -e "$CONF_DIR/environment" || -L "$CONF_DIR/environment" ]]; then
     if ! plain_or_absent "$CONF_DIR/environment" || [[ "$(stat -c %u -- "$CONF_DIR/environment")" != "$(id -u)" ]] ||
-      (( (8#$(stat -c %a -- "$CONF_DIR/environment") & 0022) != 0 )); then
+      ! mode_denies_other_writers "$CONF_DIR/environment"; then
       log 'environment 须由安装账户所有、只有一个硬链接且组和其他人不可写'; return 1
     fi
   fi
@@ -958,7 +964,7 @@ if ((dex_keys_change)); then
   dex_candidate="$work_dir/dex-keys.next"
   if [[ -e "$DEX_CONF_DIR" || -L "$DEX_CONF_DIR" ]]; then
     if [[ ! -d "$DEX_CONF_DIR" || -L "$DEX_CONF_DIR" || "$(stat -c %u -- "$DEX_CONF_DIR")" != "$(id -u)" ]] ||
-      (( (8#$(stat -c %a -- "$DEX_CONF_DIR") & 0022) != 0 )); then
+      ! mode_denies_other_writers "$DEX_CONF_DIR"; then
       fail 'DEX 账户目录须由安装账户所有且组和其他人不可写'
     fi
   fi

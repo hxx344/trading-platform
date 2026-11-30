@@ -86,6 +86,19 @@ for unsafe_queue in "$TP_APP_DIR/releases" "$TP_APP_DIR/runtime/updates" "$TP_CO
   TP_UPDATE_DIR="$unsafe_queue" run --package "$tmp/a" && status=0 || status=$?
   check '拒绝更新交接目录与运行目录重叠且保持其权限' '[[ $status -ne 0 && "$(stat -c "%u:%g %a" "$unsafe_queue" 2>/dev/null || echo absent)" == "$before_mode" ]] && grep -q "更新交接目录须与" "$tmp/out"'
 done
+mkdir -m 700 "$tmp/mode-parent" "$tmp/mode-reader"
+cat >"$tmp/mode-reader/stat" <<'SH'
+#!/usr/bin/env bash
+if [[ ${2-} == %a && ${!#} == "$TP_CI_MODE_PARENT" ]]; then
+  case "$TP_CI_MODE_RESULT" in error) exit 1 ;; empty) exit 0 ;; invalid) echo 888; exit 0 ;; esac
+fi
+exec /usr/bin/stat "$@"
+SH
+chmod 700 "$tmp/mode-reader/stat"
+for result in error empty invalid; do
+  PATH="$tmp/mode-reader:$PATH" TP_CI_MODE_PARENT="$tmp/mode-parent" TP_CI_MODE_RESULT="$result" TP_UPDATE_DIR="$tmp/mode-parent/queue" run --package "$tmp/a" && status=0 || status=$?
+  check "权限读数无法验证（$result）时不接管目录" '[[ $status -ne 0 && ! -e "$tmp/mode-parent/queue" ]] && grep -q "须已存在、由安装账户所有" "$tmp/out"'
+done
 unsafe_queue="$TP_DATA_DIR/legacy-queue"
 TP_DATA_DIR="$tmp/other-data" TP_UPDATE_DIR="$unsafe_queue" run --package "$tmp/a" && status=0 || status=$?
 check '修改目录参数时保护已安装单元的交易数据目录' '[[ $status -ne 0 && ! -e "$TP_DATA_DIR/legacy-queue" ]] && grep -q "更新交接目录须与" "$tmp/out"'

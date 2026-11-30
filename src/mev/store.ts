@@ -105,23 +105,60 @@ export function openMevStore(file: string) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name = 'block_hash'").get()) {
       db.exec('ALTER TABLE transactions ADD COLUMN block_hash TEXT');
     }
-    db.exec(`CREATE INDEX IF NOT EXISTS transactions_nonce ON transactions(nonce,created_at);
-      CREATE INDEX IF NOT EXISTS transactions_legacy ON transactions(nonce,created_at) WHERE block_hash IS NULL AND status IN ('success','reverted');`);
+    const newFinalMarker = !db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name='receipt_final'").get();
     db.exec(`CREATE TABLE IF NOT EXISTS daily_reports (day INTEGER PRIMARY KEY, revision INTEGER NOT NULL, reported INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS daily_reports_due ON daily_reports(day) WHERE reported < revision;
-      CREATE TABLE IF NOT EXISTS legacy_report_entries (hash TEXT PRIMARY KEY);`);
+      CREATE TABLE IF NOT EXISTS legacy_report_entries (hash TEXT PRIMARY KEY);
+      INSERT OR IGNORE INTO state(key,json,updated_at) VALUES('legacySummaryBeforeTracking',COALESCE((SELECT json FROM state WHERE key='summaryDay'),'null'),0);`);
+    if (newFinalMarker) {
+      db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE transactions ADD COLUMN receipt_final INTEGER NOT NULL DEFAULT 0;
+        INSERT OR IGNORE INTO legacy_report_entries(hash)
+          SELECT tx.hash FROM transactions tx JOIN daily_reports r ON r.day=(tx.settled_at/86400000)*86400000
+          WHERE tx.status IN ('success','reverted') AND tx.receipt_status=tx.status AND tx.block_hash IS NOT NULL AND tx.fee_wei IS NOT NULL
+            AND (r.reported<r.revision OR NOT EXISTS (SELECT 1 FROM state WHERE key='summaryDay'));
+        COMMIT;`);
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS transactions_nonce ON transactions(nonce,created_at);
+      CREATE INDEX IF NOT EXISTS transactions_unverified ON transactions(nonce,created_at) WHERE receipt_final=0 AND status IN ('success','reverted');`);
+    // 旧版在跨午夜时先写 summaryDay，再汇总当时台账中的昨日收入和费用。记录这一刻覆盖的原哈希，
+    // 区分随后才补上的成交。首轮写入（没有上次日期）按旧版规则只建立日期，不产生日报。
+    db.exec(`CREATE TRIGGER IF NOT EXISTS legacy_summary_first AFTER INSERT ON state WHEN NEW.key='summaryDay' BEGIN
+        INSERT INTO state(key,json,updated_at) VALUES('legacySummarySeen',NEW.json,NEW.updated_at)
+          ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at;
+      END;
+      CREATE TRIGGER IF NOT EXISTS legacy_summary_coverage AFTER UPDATE OF json ON state WHEN NEW.key='summaryDay'
+        AND CAST(NEW.json AS INTEGER)>CAST(OLD.json AS INTEGER) BEGIN
+        INSERT INTO daily_reports(day,revision,reported)
+          SELECT CAST(NEW.json AS INTEGER)-86400000,1,1 WHERE EXISTS(SELECT 1 FROM transactions WHERE status IN ('success','reverted')
+            AND settled_at>=CAST(NEW.json AS INTEGER)-86400000 AND settled_at<CAST(NEW.json AS INTEGER))
+          ON CONFLICT(day) DO UPDATE SET reported=revision;
+        INSERT INTO legacy_report_entries(hash) SELECT hash FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted')
+          AND settled_at>=CAST(NEW.json AS INTEGER)-86400000 AND settled_at<CAST(NEW.json AS INTEGER) ON CONFLICT(hash) DO NOTHING;
+        INSERT INTO state(key,json,updated_at) VALUES('legacySummarySeen',NEW.json,NEW.updated_at)
+          ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at;
+      END;`);
     // 回退到旧程序时，它只更新 transactions 和 summaryDay。按原哈希登记一次，避免重启重复追加同一天的修订。
-    const untracked = `FROM transactions AS tx WHERE tx.block_hash IS NULL AND tx.status IN ('success','reverted')
+    const untracked = `FROM transactions AS tx WHERE tx.receipt_final=0 AND tx.status IN ('success','reverted')
       AND tx.settled_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM legacy_report_entries WHERE hash=tx.hash)`;
-    if (db.prepare(`SELECT 1 ${untracked} LIMIT 1`).get()) {
+    const summaryDay = (db.prepare("SELECT CAST(json AS INTEGER) AS day FROM state WHERE key='summaryDay'").get()?.day ?? null) as number | null;
+    const previous = db.prepare("SELECT CAST(json AS INTEGER) AS day FROM state WHERE key='legacySummarySeen'").get()?.day ?? null;
+    const advanced = summaryDay !== null && (previous === null || summaryDay > Number(previous));
+    if (advanced || db.prepare(`SELECT 1 ${untracked} LIMIT 1`).get()) {
       db.exec(`BEGIN IMMEDIATE;
         INSERT INTO daily_reports(day,revision,reported)
           SELECT (settled_at / 86400000) * 86400000, 1,
-            CASE WHEN (settled_at / 86400000) * 86400000 < (SELECT CAST(json AS INTEGER) FROM state WHERE key='summaryDay') THEN 1 ELSE 0 END
+            CASE WHEN (settled_at / 86400000) * 86400000 < (SELECT CAST(json AS INTEGER) FROM state WHERE key='legacySummaryBeforeTracking') THEN 1 ELSE 0 END
           ${untracked} GROUP BY 1
           ON CONFLICT(day) DO UPDATE SET revision=daily_reports.revision+1;
         INSERT INTO legacy_report_entries(hash) SELECT tx.hash ${untracked};
-        COMMIT;`);
+        `);
+      if (advanced) {
+        // v0.131.0 将 summaryDay 前移时读取刚结束那天的全部终态，包括先前新版写入的记录。
+        db.prepare('UPDATE daily_reports SET reported=revision WHERE day=?').run(summaryDay - 86_400_000);
+        db.prepare("INSERT OR REPLACE INTO state(key,json,updated_at) VALUES('legacySummarySeen',?,?)").run(String(summaryDay), summaryDay);
+      }
+      db.exec('COMMIT');
     }
     // 旧版本可能在用户移出代币后把在途目录写回，启动时清掉其中失效的池子。
     pruneUnlistedPools();
@@ -148,26 +185,27 @@ export function openMevStore(file: string) {
   const insertTx = db.prepare(`INSERT INTO transactions(hash, nonce, raw, created_at, deadline_block, status, max_fee, max_tip, worst_cost, opportunity_id, start, path, expected_profit)
     VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?)`);
   const setStatus = db.prepare('UPDATE transactions SET status = ?, error = ? WHERE hash = ?');
-  const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, fee_wei = ?, error = ?, missing_checks = 0 WHERE hash = ?");
-  const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, receipt_status = NULL, fee_wei = NULL, profit = NULL, missing_checks = 0, error = '回执已脱离规范链，按原交易重新核对'";
+  const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, receipt_final=0, fee_wei = ?, error = ?, missing_checks = 0 WHERE hash = ?");
+  const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, receipt_status = NULL, receipt_final=0, fee_wei = NULL, profit = NULL, missing_checks = 0, error = '回执已脱离规范链，按原交易重新核对'";
   const forgetReceipt = db.prepare(`UPDATE transactions SET ${resetFields} WHERE hash = ?`);
   const walletScope = 'created_at >= $since AND rowid > $walletRow';
-  const legacyNonces = `SELECT DISTINCT nonce FROM transactions WHERE block_hash IS NULL AND status IN ('success','reverted') AND ${walletScope} ORDER BY nonce DESC LIMIT 8`;
+  const legacyNonces = `SELECT DISTINCT nonce FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted') AND ${walletScope} ORDER BY nonce DESC LIMIT 8`;
   const legacyGroups = db.prepare(`SELECT * FROM transactions WHERE ${walletScope} AND nonce IN (${legacyNonces}) AND status IN ('success','reverted','replaced') ORDER BY nonce,created_at`);
   const hasLegacy = db.prepare(`SELECT 1 FROM (${legacyNonces}) LIMIT 1`);
-  const identifyLegacy = db.prepare('UPDATE transactions SET block_hash=?, receipt_status=status, settled_at=? WHERE hash=?');
+  const identifyLegacy = db.prepare('UPDATE transactions SET block_hash=?, receipt_status=status, receipt_final=1, settled_at=? WHERE hash=?');
   const forgetLegacyReport = db.prepare('DELETE FROM legacy_report_entries WHERE hash=?');
-  const orderedOutcomes = db.prepare("SELECT nonce,status FROM transactions WHERE status IN ('success','reverted') AND block_hash IS NOT NULL AND nonce > ? AND created_at >= ? AND rowid > ? ORDER BY nonce");
-  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, receipt_status = ?, fee_wei = ?, profit = ?, error = ? WHERE hash = ? RETURNING nonce');
+  const orderedOutcomes = db.prepare("SELECT nonce,status FROM transactions WHERE status IN ('success','reverted') AND receipt_final=1 AND nonce > ? AND created_at >= ? AND rowid > ? ORDER BY nonce");
+  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, receipt_status = ?, receipt_final=?, fee_wei = ?, profit = ?, error = ? WHERE hash = ? RETURNING nonce');
   const setMissing = db.prepare('UPDATE transactions SET missing_checks = ? WHERE hash = ?');
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
   const recentTxs = db.prepare('SELECT * FROM transactions ORDER BY created_at DESC LIMIT ?');
-  const settledSince = db.prepare("SELECT fee_wei, profit, start, status FROM transactions WHERE settled_at >= ? AND settled_at < ? AND status IN ('success', 'reverted')");
+  const settledSince = db.prepare(`SELECT fee_wei, profit, start, status FROM transactions WHERE settled_at >= $from AND settled_at < $until
+    AND status IN ('success','reverted') AND (receipt_final=1 OR NOT (${walletScope}))`);
   const changedDay = db.prepare('INSERT INTO daily_reports(day,revision) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET revision=revision+1');
   const unreported = db.prepare('SELECT day,revision,reported FROM daily_reports WHERE day < ? AND reported < revision ORDER BY day LIMIT 8');
   const markReported = db.prepare('UPDATE daily_reports SET reported=? WHERE day=? AND revision=?');
   const maxMined = db.prepare(`SELECT MAX(nonce) AS n FROM transactions WHERE status IN ('success', 'reverted') AND ${walletScope}`);
-  const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND block_hash IS NOT NULL AND ${walletScope} LIMIT 1`);
+  const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND receipt_final=1 AND ${walletScope} LIMIT 1`);
   const totals = db.prepare("SELECT status, COUNT(*) AS n FROM transactions GROUP BY status");
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
@@ -175,9 +213,16 @@ export function openMevStore(file: string) {
     const row = readState.get(key) as { json: string } | undefined;
     return row ? Number(JSON.parse(row.json)) : fallback;
   };
+  function stateValue<T>(key: string): T | null {
+    const row = readState.get(key) as { json: string } | undefined;
+    if (!row) return null;
+    try { return JSON.parse(row.json) as T; } catch { return null; }
+  }
   const wallet = () => {
-    const walletRow = stateNumber('identityTxRow', -1);
-    return { walletRow, since: walletRow < 0 ? stateNumber('identityAt', 0) : 0 };
+    const since = stateNumber('identityAt', 0), owner = stateValue<string>('identity');
+    const scope = stateValue<{ owner: string; at: number; row: number | null }>('identityTxScope');
+    if (scope && scope.owner === owner && scope.at === since && scope.row !== null && Number.isSafeInteger(scope.row) && scope.row >= 0) return { walletRow: scope.row, since: 0 };
+    return { walletRow: -1, since };
   };
   let reverts: { reset: number; walletAt: number; walletRow: number; nonce: number; tail: number; peak: number } | null = null;
   function revertRuns() {
@@ -249,7 +294,9 @@ export function openMevStore(file: string) {
     revertRuns,
     lastTxRow: (): number => Number(db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions').get()!.id),
     settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; blockHash?: string; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
-      const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, status === 'success' || status === 'reverted' ? status : null, detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
+      const receipt = status === 'success' || status === 'reverted' ? status : null;
+      const final = Boolean(receipt && detail.blockHash && detail.block != null && detail.feeWei != null);
+      const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, receipt, Number(final), detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
       if (row && reverts && Number(row.nonce) <= reverts.nonce) reverts = null;
       if (status === 'success' || status === 'reverted') changedDay.run(utcDayStart(at));
     },
@@ -262,7 +309,7 @@ export function openMevStore(file: string) {
     settledSince(since: number, until = Number.MAX_SAFE_INTEGER): { feeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number } {
       let feeWei = 0n, success = 0, reverted = 0;
       const profits = new Map<string, bigint>();
-      for (const row of settledSince.all(since, until) as { fee_wei: string | null; profit: string | null; start: string; status: string }[]) {
+      for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; profit: string | null; start: string; status: string }[]) {
         if (row.fee_wei) feeWei += BigInt(row.fee_wei);
         if (row.status === 'success') { success++; if (row.profit) profits.set(row.start, (profits.get(row.start) ?? 0n) + BigInt(row.profit)); } else reverted++;
       }
@@ -276,11 +323,7 @@ export function openMevStore(file: string) {
       return (maxMined.get(wallet()) as { n: number | null }).n;
     },
     txTotals(): Record<string, number> { return Object.fromEntries((totals.all() as { status: string; n: number }[]).map(row => [row.status, row.n])); },
-    readState<T>(key: string): T | null {
-      const row = readState.get(key) as { json: string } | undefined;
-      if (!row) return null;
-      try { return JSON.parse(row.json) as T; } catch { return null; }
-    },
+    readState: stateValue,
     writeState(key: string, value: unknown, at: number): void { writeState.run(key, JSON.stringify(value), at); },
     transaction,
     close(): void { db.close(); },

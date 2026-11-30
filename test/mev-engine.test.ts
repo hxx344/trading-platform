@@ -23,6 +23,15 @@ const OPERATOR = addressOf(KEY), EXECUTOR = '0x000000000000000000000000000000000
 const AERO = '0x940181a94a35a4569e4529a3cdfb74e38fd98631';
 const TOKENS: TokenInfo[] = [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }, { address: AERO, symbol: 'AERO', decimals: 18 }];
 const USD: Record<string, number> = { [WETH]: 3_400, [USDC]: 1, [AERO]: 1.1 };
+// v0.131.0 的原始写入列。使用旧版的 UPDATE 与 upsert，以便 SQLite 观察到与实际降级一致的操作。
+function legacyState(db: DatabaseSync, key: string, value: unknown, at: number) {
+  db.prepare('INSERT INTO state(key,json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json,updated_at=excluded.updated_at')
+    .run(key, JSON.stringify(value), at);
+}
+function legacySettle(db: DatabaseSync, hash: string, status: 'success' | 'reverted', at: number, block: number, fee: string, profit: string | null) {
+  db.prepare('UPDATE transactions SET status=?,settled_at=?,block=?,fee_wei=?,profit=?,error=? WHERE hash=?')
+    .run(status, at, block, fee, profit, null, hash);
+}
 const decimalsOf = (address: string): number => TOKENS.find(token => token.address === address)!.decimals;
 const factoryNamed = (label: string): FactoryInfo => FACTORIES.find(factory => factory.label === label)!;
 const uniswap = factoryNamed('Uniswap v3'), slipstream = factoryNamed('Aerodrome Slipstream'), aeroV2 = factoryNamed('Aerodrome v2');
@@ -479,16 +488,20 @@ test('已有新版日报表后回退旧版：午夜前再次升级照报原日�
     const receipt = s.chain.state.receipts.get(first.hash)!;
     const fee = String(receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
     // v0.131.0 只写这些交易字段和 summaryDay，不会更新已存在的 daily_reports 表。
-    function oldSettlement(hash: string, status: 'success' | 'reverted', oldDay: number) {
+    function oldSettlement(hash: string, status: 'success' | 'reverted') {
       const db = new DatabaseSync(join(s.dir, MEV_FILE));
       try {
-        db.prepare('UPDATE transactions SET status=?,settled_at=?,block=?,fee_wei=?,profit=? WHERE hash=?')
-          .run(status, first.createdAt, receipt.block, fee, status === 'success' ? '0' : null, hash);
-        db.prepare('INSERT OR REPLACE INTO state(key,json,updated_at) VALUES(?,?,?)').run('summaryDay', String(oldDay), oldDay);
+        legacySettle(db, hash, status, first.createdAt, receipt.block, fee, status === 'success' ? '0' : null);
       } finally { db.close(); }
     }
+    function oldDate(value: number) {
+      const db = new DatabaseSync(join(s.dir, MEV_FILE));
+      try { legacyState(db, 'summaryDay', value, value); } finally { db.close(); }
+    }
     s.closeFirst();
-    oldSettlement(first.hash, 'success', previouslyReported ? nextDay : day);
+    oldDate(day);
+    oldSettlement(first.hash, 'success');
+    if (previouslyReported) oldDate(nextDay);
     if (previouslyReported) { s.advanceClock(12 * 3_600_000); s.chain.advance(21_600); }
     const upgraded = s.open();
     await s.step(upgraded.engine);
@@ -502,15 +515,110 @@ test('已有新版日报表后回退旧版：午夜前再次升级照报原日�
     await s.step(restarted.engine);
     assert.equal(reports().length, previouslyReported ? 0 : 1);
     // 再次回退期间旧程序补了一笔同日成交。此前已投递的日报需要更正。
+    if (!previouslyReported) oldDate(nextDay);
     s.chain.state.receipts.set(extra, { ...receipt, status: 'reverted' });
     s.chain.state.nonce = 2;
-    oldSettlement(extra, 'reverted', nextDay);
+    oldSettlement(extra, 'reverted');
     const corrected = s.open();
     await s.step(corrected.engine);
     assert.match(reports().at(-1)!, /日汇总更新】2026-11-25.*成功 1、回滚 1/);
     await s.step(s.open().engine);
     assert.equal(reports().length, previouslyReported ? 1 : 2);
   }
+});
+
+test('回退旧版结算观察回执：同高度同状态也要最终证明，缺 L1 费用和孤块不入最终账', async t => {
+  for (const previousSchema of [false, true]) {
+    const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+    const tx = s.store.openTxs()[0]!;
+    s.chain.state.finalized = s.chain.state.block - 1;
+    s.chain.state.finalizedNonce = 0;
+    s.chain.mine(tx.hash, 'success', previousSchema ? { l1Fee: null } : {});
+    const receipt = s.chain.state.receipts.get(tx.hash)!;
+    await s.step();
+    assert.equal(s.store.openTxs()[0]!.blockHash, receipt.blockHash);
+    s.closeFirst();
+    const db = new DatabaseSync(join(s.dir, MEV_FILE));
+    try {
+      if (previousSchema) {
+        // 早期新版曾写观察区块哈希，但没有独立的最终确认字段。
+        db.exec('DROP TRIGGER legacy_summary_first; DROP TRIGGER legacy_summary_coverage; DROP INDEX transactions_unverified; ALTER TABLE transactions DROP COLUMN receipt_final;');
+      }
+      legacySettle(db, tx.hash, 'success', tx.createdAt, receipt.block, String(receipt.gasUsed * receipt.gasPrice + (receipt.l1Fee ?? 0n)), '0');
+    } finally { db.close(); }
+    const restored = s.open();
+    assert.ok(restored.store.hasLegacyReceipts());
+    assert.equal(restored.store.hasMinedNonce(0), false);
+    assert.equal(restored.store.settledSince(0).success, 0);
+    await s.step(restored.engine);
+    assert.equal(restored.store.openTxs()[0]?.hash, tx.hash);
+    assert.equal(restored.store.settledSince(0).success, 0);
+    receipt.status = 'reverted'; receipt.l1Fee = 9n; receipt.blockHash = '0x' + 'ad'.repeat(32);
+    s.chain.state.blockHashes.set(receipt.block, receipt.blockHash);
+    s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
+    await s.step(restored.engine);
+    const verified = restored.store.recentTxs(1)[0]!;
+    assert.deepEqual([verified.status, verified.blockHash, verified.feeWei], ['reverted', receipt.blockHash, receipt.gasUsed * receipt.gasPrice + 9n]);
+    assert.deepEqual(restored.store.revertRuns(), { tail: 1, peak: 1 });
+    const reopening = s.open();
+    assert.equal(reopening.store.hasLegacyReceipts(), false);
+    const reads = s.chain.state.calls.filter(method => method === 'eth_getTransactionReceipt').length;
+    await s.step(reopening.engine);
+    assert.equal(s.chain.state.calls.filter(method => method === 'eth_getTransactionReceipt').length, reads);
+  }
+});
+
+test('旧版午夜已报告新版 A 与旧版 B 时再次升级不会重复，晚到的同日费用仍更正', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const a = s.store.openTxs()[0]!, b = '0x' + 'b8'.repeat(32), late = '0x' + 'c8'.repeat(32);
+  s.chain.mine(a.hash, 'success'); await s.step();
+  const day = Date.UTC(2026, 10, 25), nextDay = day + 86_400_000;
+  assert.deepEqual(s.store.dueReports(nextDay).map(row => ({ ...row })), [{ day, revision: 1, reported: 0 }]);
+  s.store.recordTx({ ...a, hash: b, nonce: 1 });
+  s.store.recordTx({ ...a, hash: late, nonce: 2 });
+  s.chain.mine(b, 'success');
+  s.chain.mine(late, 'reverted', { l1Fee: null });
+  const br = s.chain.state.receipts.get(b)!;
+  s.closeFirst();
+  const db = new DatabaseSync(join(s.dir, MEV_FILE));
+  try {
+    legacyState(db, 'summaryDay', day, day);
+    legacySettle(db, b, 'success', a.createdAt, br.block, String(br.gasUsed * br.gasPrice + br.l1Fee!), '0');
+    legacyState(db, 'summaryDay', nextDay, nextDay);
+  } finally { db.close(); }
+  const again = s.open();
+  s.advanceClock(12 * 3_600_000); s.chain.advance(21_600); await s.step(again.engine);
+  const reports = () => s.notices.filter(text => text.includes('日汇总'));
+  assert.deepEqual(reports(), []);
+  assert.equal(again.store.settledSince(day, nextDay).success, 2);
+  s.chain.state.receipts.get(late)!.l1Fee = 11n;
+  await s.step(again.engine);
+  assert.equal(reports().length, 1); assert.match(reports()[0]!, /日汇总更新】2026-11-25.*成功 2、回滚 1/);
+  await s.step(s.open().engine); assert.equal(reports().length, 1);
+});
+
+test('新版 A 换 B 后旧版再换 C：旧身份时间覆盖 B 的行号与人工重置，C 从自身 nonce 开始', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const sample = s.store.openTxs()[0]!, bKey = '0x' + '22'.repeat(32), cKey = '0x' + '33'.repeat(32);
+  s.closeFirst();
+  const b = s.open(bKey), bHash = '0x' + 'bc'.repeat(32);
+  b.store.recordTx({ ...sample, hash: bHash, nonce: 18 });
+  b.store.settleTx(bHash, 'reverted', sample.createdAt, { block: 22, blockHash: '0x' + 'aa'.repeat(32), feeWei: 1n });
+  b.store.writeState('revertResetNonce', 17, sample.createdAt);
+  b.store.writeState('revertHalt', '旧钱包连续回滚', sample.createdAt);
+  const at = sample.createdAt + 1000, c = addressOf(cKey), cHash = '0x' + 'ce'.repeat(32);
+  const db = new DatabaseSync(join(s.dir, MEV_FILE));
+  try {
+    for (const [key, value] of [['consecutiveReverts', 0], ['fault', null], ['identityAt', at], ['identity', c]] as const) legacyState(db, key, value, at);
+    db.prepare('INSERT INTO transactions(hash,nonce,raw,created_at,deadline_block,status,max_fee,max_tip,worst_cost,start,path,expected_profit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(cHash, 0, sample.raw, at, 25, 'recorded', '1', '1', '1', sample.start, sample.path, '0');
+    legacySettle(db, cHash, 'success', at, 24, '7', '0');
+  } finally { db.close(); }
+  const restored = s.open(cKey);
+  assert.equal(restored.store.maxMinedNonce(), 0); assert.equal(restored.store.hasMinedNonce(18), false);
+  assert.deepEqual(restored.store.legacyGroups().map(tx => tx.hash), [cHash]);
+  assert.deepEqual(restored.store.revertRuns(), { tail: 0, peak: 0 });
+  assert.equal(restored.engine.views.state().haltReason, null);
 });
 
 test('替换费用按 nonce 取最大值；另一个 nonce 单独预留，实际余额不够时仍拦截', async t => {

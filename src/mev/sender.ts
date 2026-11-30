@@ -107,7 +107,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     if (!r || !block || block.hash !== r.blockHash || r.feeWei === null || r.block > final.height || tx.nonce >= finalNonce) return;
     if (verifiedNonces.has(tx.nonce)) throw new TypeError('同一 nonce 的规范回执互相冲突');
     verifiedNonces.add(tx.nonce);
-    if (tx.blockHash === null && tx.status === r.status && tx.feeWei === r.feeWei && tx.profit === r.profit &&
+    if (tx.status === r.status && tx.feeWei === r.feeWei && tx.profit === r.profit &&
         tx.block === r.block && tx.settledAt !== null && utcDayStart(tx.settledAt) === utcDayStart(block.at)) {
       unchangedLegacy.set(tx.nonce, { hash: tx.hash, blockHash: r.blockHash, at: block.at });
     }
@@ -118,7 +118,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     const visible = new Set<string>();
     for (const tx of legacy) {
       const confirmed = unchangedLegacy.get(tx.nonce);
-      if (!confirmed) { store.reopenLegacy(tx); continue; }
+      if (!confirmed || confirmed.hash !== tx.hash && tx.status !== 'replaced') { store.reopenLegacy(tx); continue; }
       if (confirmed.hash === tx.hash) store.identifyLegacy(tx.hash, confirmed.blockHash, confirmed.at);
       visible.add(tx.hash); minedNonces.add(tx.nonce);
     }

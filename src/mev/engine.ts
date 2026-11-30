@@ -123,19 +123,32 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   // 交易属于旧钱包，不参与新钱包的 nonce 比较。只换执行合约时 nonce 空间没变，未结清交易与故障照常核对。
   {
     const bound = store.readState<string>('identity');
+    const walletAt = store.readState<number>('identityAt') ?? 0;
+    const scope = store.readState<{ owner: string; at: number }>('identityTxScope');
     if (bound !== null && bound !== operator) {
       const stale = store.openTxs();
+      const at = now();
       store.transaction(() => {
         for (const tx of stale) store.settleTx(tx.hash, 'lost', now(), { error: '热钱包已更换，这笔交易不再核对' });
         store.writeState('consecutiveReverts', 0, now()); store.writeState('fault', null, now());
-        store.writeState('identityAt', now(), now()); store.writeState('identityTxRow', store.lastTxRow(), now());
+        store.writeState('identityAt', at, at);
+        store.writeState('identityTxScope', { owner: operator, at, row: store.lastTxRow() }, at);
         store.writeState('revertResetNonce', -1, now()); store.writeState('revertHalt', null, now());
         store.writeState('identity', operator, now());
       });
       consecutiveReverts = 0; longestReverts = 0; fault = null; haltReason = null;
       log(`mev: 热钱包已更换，结清旧钱包留下的 ${stale.length} 笔未结清交易`);
+    } else if (!scope || scope.owner !== operator || scope.at !== walletAt) {
+      // 老程序可能在回退期间更换了热钱包，只会改 identity 和 identityAt。新钱包沿用旧程序的时间边界。
+      const previousRow = store.readState<number>('identityTxRow');
+      const stale = !!scope || previousRow !== null;
+      store.transaction(() => {
+        if (bound === null) store.writeState('identity', operator, now());
+        store.writeState('identityTxScope', { owner: operator, at: walletAt, row: null }, now());
+        if (stale) { store.writeState('revertResetNonce', -1, now()); store.writeState('revertHalt', null, now()); }
+      });
+      if (stale) { ({ tail: consecutiveReverts, peak: longestReverts } = store.revertRuns()); haltReason = null; }
     }
-    if (bound === null) store.writeState('identity', operator, now());
   }
   let verifyFailures = 0;
   let pendingVerification: { command: number; result: Promise<boolean> } | null = null;

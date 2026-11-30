@@ -5,6 +5,7 @@ export interface CurveCoverage {
   lastGap: { from: number; to: number } | null;
 }
 export interface AccountCurve { points: EquityPoint[]; coverage: CurveCoverage }
+export const EQUITY_ROUND_MERGE_MS = 30_000;
 
 export function sampleExtrema<T>(points: readonly T[], max: number, time: (point: T) => number, value: (point: T) => number): T[] {
   if (!points.length || max <= 0) return [];
@@ -69,7 +70,7 @@ export function accountCurve(series: readonly (readonly EquityPoint[])[], staleM
   const indices = series.map(() => -1);
   for (let i = 0; i < times.length; i++) {
     const t = times[i]!;
-    if (i + 1 < times.length && times[i + 1]! - t <= 30_000) continue;
+    if (i + 1 < times.length && times[i + 1]! - t <= EQUITY_ROUND_MERGE_MS) continue;
     let equity = 0, valid = true;
     for (const [v, list] of series.entries()) {
       let cursor = indices[v]!;

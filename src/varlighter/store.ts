@@ -75,6 +75,7 @@ export interface AccountSnapshotRow {
   unrealizedPnl: number | null;
   positions: number;
 }
+export interface AccountCurveScope { venue: string; hash: string }
 export const ACCOUNT_SNAPSHOT_RETENTION_DAYS = 30;
 export interface StoredEntropyFill {
   accountHash: string; tid: number; oid: number; cloid: string | null; time: number; coin: string; side: 'B' | 'A'; dir: string | null;
@@ -261,6 +262,33 @@ export function openVarLighterStore(file: string) {
   const pruneEvents = db.prepare('DELETE FROM events WHERE at < ?');
   const insertSnapshot = db.prepare('INSERT OR IGNORE INTO account_snapshots(venue, account_hash, at, equity, collateral, available, unrealized_pnl, positions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const selectSnapshots = db.prepare('SELECT venue, account_hash AS accountHash, at, equity, collateral, available, unrealized_pnl AS unrealizedPnl, positions FROM account_snapshots WHERE venue = ? AND account_hash = ? AND at >= ? ORDER BY at');
+  const selectEquity = db.prepare('SELECT at AS t, equity FROM account_snapshots WHERE venue = ? AND account_hash = ? AND at >= ? ORDER BY at');
+  const snapshotBounds = db.prepare(`SELECT
+    (SELECT at FROM account_snapshots WHERE venue=$venue AND account_hash=$hash AND at >= $since ORDER BY at LIMIT 1) AS first,
+    (SELECT at FROM account_snapshots WHERE venue=$venue AND account_hash=$hash AND at >= $since ORDER BY at DESC LIMIT 1) AS last`);
+  const roundQueries = new Map<number, RangeStatement>();
+  // 将各账户的时间索引倒序归并，找到两个完整轮次就停止。单独扫描采样偏早的场所可能翻完整月才找到轮末。
+  function roundQuery(count: number): RangeStatement {
+    const known = roundQueries.get(count);
+    if (known) return known;
+    const indices = Array.from({ length: count }, (_, i) => i);
+    const targets = indices.map(i => `($v${i}, $h${i})`).join(', ');
+    const sources = indices.map(i => `SELECT at FROM account_snapshots WHERE venue=$v${i} AND account_hash=$h${i} AND at BETWEEN $lower AND $upper`);
+    const stmt = db.prepare(`WITH targets(v,h) AS (VALUES ${targets}),
+      candidates(t) AS (${sources.join(' UNION ')} ORDER BY 1 DESC LIMIT -1)
+      SELECT t FROM candidates WHERE NOT EXISTS (
+        SELECT 1 FROM targets WHERE NOT EXISTS (SELECT 1 FROM account_snapshots AS a
+          WHERE a.venue=targets.v AND a.account_hash=targets.h AND a.at BETWEEN MAX($since,t-$stale) AND t)
+      ) AND NOT EXISTS (
+        SELECT 1 FROM targets WHERE EXISTS (SELECT 1 FROM account_snapshots AS b
+          WHERE b.venue=targets.v AND b.account_hash=targets.h AND b.at > t AND b.at <= t+$merge)
+      ) LIMIT 2`);
+    roundQueries.set(count, stmt);
+    return stmt;
+  }
+  const externalVersion = db.prepare('PRAGMA data_version');
+  const snapshotRevisions = new Map<string, number>();
+  let pruneRevision = 0;
   const pruneSnapshots = db.prepare('DELETE FROM account_snapshots WHERE at < ?');
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
@@ -407,12 +435,34 @@ export function openVarLighterStore(file: string) {
     /** 删掉 30 天前的事件。 */
     pruneEvents(now: number): void { pruneEvents.run(now - 30 * 86_400_000); },
     addAccountSnapshot(row: AccountSnapshotRow): void {
-      insertSnapshot.run(row.venue, row.accountHash, row.at, row.equity, row.collateral, row.available, row.unrealizedPnl, row.positions);
+      const inserted = insertSnapshot.run(row.venue, row.accountHash, row.at, row.equity, row.collateral, row.available, row.unrealizedPnl, row.positions);
+      if (inserted.changes) {
+        const key = `${row.venue}:${row.accountHash}`;
+        snapshotRevisions.set(key, (snapshotRevisions.get(key) ?? 0) + 1);
+      }
     },
     accountSnapshots(venue: string, accountHash: string, since: number): AccountSnapshotRow[] {
       return selectSnapshots.all(venue, accountHash, since) as unknown as AccountSnapshotRow[];
     },
-    pruneAccountSnapshots(now: number): void { pruneSnapshots.run(now - ACCOUNT_SNAPSHOT_RETENTION_DAYS * 86_400_000); },
+    accountEquityVersion(scopes: readonly AccountCurveScope[]): string {
+      return JSON.stringify([externalVersion.get()!.data_version, pruneRevision, ...scopes.map(s => {
+        const key = `${s.venue}:${s.hash}`; return [key, snapshotRevisions.get(key) ?? 0];
+      })]);
+    },
+    accountEquityPoints(scope: AccountCurveScope, since: number): { t: number; equity: number }[] {
+      return selectEquity.all(scope.venue, scope.hash, since) as { t: number; equity: number }[];
+    },
+    accountEquityBounds(scope: AccountCurveScope, since: number): { first: number | null; last: number | null } {
+      return snapshotBounds.get({ ...scope, since }) as { first: number | null; last: number | null };
+    },
+    accountCompleteRounds(scopes: AccountCurveScope[], since: number, lower: number, upper: number, stale: number, merge: number): number[] {
+      const params: Record<string, string | number> = { since, lower, upper, stale, merge };
+      scopes.forEach((scope, i) => { params[`v${i}`] = scope.venue; params[`h${i}`] = scope.hash; });
+      return roundQuery(scopes.length).all(params).map(row => Number(row.t));
+    },
+    pruneAccountSnapshots(now: number): void {
+      if (pruneSnapshots.run(now - ACCOUNT_SNAPSHOT_RETENTION_DAYS * 86_400_000).changes) { pruneRevision++; snapshotRevisions.clear(); }
+    },
     positions(): Position[] { return parse<Position>(allPositions.all()); },
     savePosition(position: Position): void { upsertPosition.run(position.id, position.symbol, JSON.stringify(position)); },
     /** 平仓时持仓、成交、事件和冷却一起提交。 */

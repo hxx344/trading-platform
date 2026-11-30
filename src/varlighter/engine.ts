@@ -20,7 +20,8 @@ import { LEAD_DB_FILE } from './lead-store.ts';
 import { createTickRecorder, directTickSink, workerTickSink } from './recorder.ts';
 import { TICK_DB_FILE, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
-import { accountCurve, sampleEquity, sampleExtrema } from './account-curves.ts';
+import { createAccountCurveReader } from './account-curve-cache.ts';
+import { sampleExtrema } from './account-curves.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
 import { KEY_VENUES, configuredVenues, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
@@ -2071,6 +2072,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     return reject('invalid_params', `${name} 须为 0 或 1`);
   };
 
+  const readEquityCurves = createAccountCurveReader(store, ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
   function accountsView(options?: { trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
     const tradesLimit = boundedInt(options?.trades, 'trades', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
     const fundingLimit = boundedInt(options?.funding, 'funding', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
@@ -2085,7 +2087,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     const positionsList: VenuePositionView[] = [];
     const tradesList: AccountTrade[] = [];
     const fundingList: AccountFunding[] = [];
-    const curveByVenue = new Map<KeyVenue, { t: number; equity: number }[]>();
+    const curves = readEquityCurves(configured.map(venue => ({ venue, hash: accountHashOf(venue, accounts)! })), cutoff, pointsLimit);
 
     for (const venue of KEY_VENUES) {
       const isConf = configuredSet.has(venue);
@@ -2102,9 +2104,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       const posRealizedKnown = snap && (snap.positions.length === 0 || snap.positions.every(item => item.realizedPnl !== null && item.realizedPnl !== undefined));
       const positionRealizedPnl = snap && posRealizedKnown ? snap.positions.reduce((sum, item) => sum + (item.realizedPnl ?? 0), 0) : null;
       const hasTradingKey = !keysRead?.problem && Boolean(keysRead?.keys[venue]) && (!accounts[venue] || (venue === 'entropy' ? keysRead?.keys.entropy?.address === accounts.entropy?.address : keysRead?.keys[venue]?.accountIndex === accounts[venue]?.accountIndex));
-      const rawCurve = isConf && hash ? store.accountSnapshots(venue, hash, cutoff).map(row => ({ t: row.at, equity: row.equity })) : [];
-      curveByVenue.set(venue, rawCurve);
-      const singleCurve = accountCurve([rawCurve], ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
+      const singleCurve = curves.venues.get(venue);
       const histSnap = hist?.snapshot ?? null;
       const historyAt = hist?.at ?? null;
       const historyStale = isConf ? !(historyAt !== null && time - historyAt <= ACCOUNT_HISTORY_STALE_MS) : false;
@@ -2137,8 +2137,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
         tradesTruncated: histSnap?.tradesTruncated ?? false,
         fundingTruncated: histSnap?.fundingTruncated ?? false,
         summary,
-        equityCurve: sampleEquity(singleCurve.points, pointsLimit),
-        equityCoverage: singleCurve.coverage,
+        equityCurve: singleCurve?.points ?? [],
+        ...(pointsLimit > 0 && { equityCoverage: singleCurve?.coverage ?? { from: null, to: null, samples: 0, gaps: 0, lastGap: null } }),
         pnlCurve: sampleExtrema(histSnap?.pnlSeries ?? [], pointsLimit, point => point.at, point => point.pnlUsd),
       });
 
@@ -2181,7 +2181,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     const feeList = withHistory.filter(item => !item.tradesError && item.summary.feeUsd !== null);
     const realizedList = withHistory.filter(item => !item.tradesError && item.summary.realizedPnlUsd !== null);
     const fundingSummaryList = withHistory.filter(item => !item.fundingError && item.summary.fundingUsd !== null);
-    const combinedCurve = accountCurve(configured.map(venue => curveByVenue.get(venue) ?? []), ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
     const liveData = liveTrader?.view() ?? null;
     const elapsedSinceRefresh = time - lastManualRefreshAt;
     const cooldownMs = elapsedSinceRefresh >= 0 && elapsedSinceRefresh < ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS
@@ -2227,9 +2226,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       positions: positionsList,
       trades: tradesList.slice(0, tradesLimit),
       funding: fundingList.slice(0, fundingLimit),
-      equityCurve: sampleEquity(combinedCurve.points, pointsLimit),
-      equityCoverage: combinedCurve.coverage,
-      equityComplete: combinedCurve.coverage.samples >= 2,
+      equityCurve: curves.combined?.points ?? [],
+      ...(curves.combined && { equityCoverage: curves.combined.coverage }),
+      equityComplete: curves.complete,
       liveTrades: includeLive ? (liveData?.trades ?? []) : [],
       venueNames: VENUE_NAMES,
     };

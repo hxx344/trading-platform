@@ -4,10 +4,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DexAccountsState } from '../src/dex/keys.ts';
 import { accountCurve, sampleEquity, sampleExtrema } from '../src/varlighter/account-curves.ts';
+import { createAccountCurveReader } from '../src/varlighter/account-curve-cache.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 
 test('权益采样保留同桶的回撤和峰值，低点数仍保留缺口，盈亏按自身读数采样', () => {
@@ -38,7 +40,7 @@ import {
   parseLighterAccount, parseLighterFunding, parseLighterPnl, parseLighterTrades,
 } from '../src/varlighter/accounts.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
-import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { accountHashOf, createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 
 const T0 = Date.parse('2026-11-27T15:00:00Z');
@@ -49,6 +51,82 @@ const AUTH_SECRET = 'lighter-secret-auth-token-998877';
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const silent = (): SocketLike => { const s: SocketLike = { readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() { s.readyState = 3; } }; return s; };
+
+test('零点权益摘要与全量合计的同轮规则一致，覆盖同刻、30 秒连锁合并、错开时间与空场所', t => {
+  const store = openVarLighterStore(':memory:');
+  t.after(() => store.close());
+  const cases: number[][][] = [[[]], [[0]], [[0, 1]], [[0, 300], []], [[0, 600, 1200], [241, 841, 1441]],
+    [[0, 300], [0, 300]], [[0, 300, 600], [26, 327, 620], [48, 350, 648]], [[0, 300], [180, 480]], [[0, 300], [181, 481]]];
+  let seed = 41;
+  const random = () => (seed = (seed * 48271) % 2147483647);
+  for (let n = 0; n < 32; n++) cases.push(Array.from({ length: 2 + n % 2 }, () => Array.from({ length: 6 }, () => random() % 1500)));
+  for (const [n, series] of cases.entries()) {
+    const scopes = series.map((_, i) => ({ venue: ['rh', 'entropy', 'lighter'][i]!, hash: String(n) }));
+    const points = series.map((list, i) => [...new Set(list)].sort((a, b) => a - b).map(time => {
+      const at = T0 + time * 1000, equity = i + 1, scope = scopes[i]!;
+      store.addAccountSnapshot({ venue: scope.venue, accountHash: scope.hash, at, equity, collateral: 100, available: 100, unrealizedPnl: 0, positions: 0 });
+      return { t: at, equity };
+    }));
+    for (const since of [T0 - 1, T0 + 50_000]) {
+      const actual = createAccountCurveReader(store, ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS)(scopes, since, 0);
+      const expected = accountCurve(points.map(rows => rows.filter(row => row.t >= since)), ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
+      assert.equal(actual.complete, expected.coverage.samples >= 2, `case ${n} cutoff ${since}`);
+    }
+  }
+});
+
+test('25,908 行权益：零点冷读只取索引摘要、300 点冷读两列，10 秒轮询复用结果并随换号、窗口、补录与清理失效', t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-equity-')), file = path.join(dir, 'varlighter.sqlite');
+  const store = openVarLighterStore(file), state: DexAccountsState = { accounts: { lighter: { accountIndex: 31 }, rh: { accountIndex: 32 }, entropy: { address: ADDRESS } }, problem: null };
+  let clock = T0;
+  const engine = createVarLighterEngine({ store, accounts: () => state, now: () => clock, connect: silent, fetchImpl: async () => { throw new Error('离线用例'); } });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  const indices = ['lighter', 'rh', 'entropy'] as const;
+  const since = T0 - 30 * 86_400_000, start = since + 8 * 60_000;
+  const put = (venue: typeof indices[number], at: number, equity: number) => store.addAccountSnapshot({ venue, accountHash: accountHashOf(venue, state.accounts)!, at, equity, collateral: 100, available: 100, unrealizedPnl: 0, positions: 0 });
+  store.writeLiveTransaction(() => {
+    for (const [n, venue] of indices.entries()) for (let i = 0; i < 8636; i++) put(venue, start + i * 300_000 + n * 5_000, 100 + Math.sin(i));
+  });
+  const wide = t.mock.method(store, 'accountSnapshots'), points = t.mock.method(store, 'accountEquityPoints');
+  const bounds = t.mock.method(store, 'accountEquityBounds'), rounds = t.mock.method(store, 'accountCompleteRounds');
+  const view = (max: number) => engine.views.accounts({ points: max, trades: 0, funding: 0, live: false });
+  const timing = (name: string, work: () => void) => { const before = performance.now(); work(); t.diagnostic(`${name}: ${(performance.now() - before).toFixed(3)} ms`); };
+  timing('25,908 行冷读 points=0', () => { const result = view(0); assert.ok(result.equityComplete); assert.equal(result.equityCoverage, undefined); assert.deepEqual(result.equityCurve, []); });
+  assert.equal(bounds.mock.callCount(), 3); assert.equal(points.mock.callCount(), 0);
+  assert.equal(rounds.mock.callCount(), 1);
+  assert.deepEqual(rounds.mock.calls.map(call => call.result?.length), [2]);
+  timing('25,908 行冷读 points=300', () => {
+    const result = view(300); assert.ok(result.equityComplete); assert.equal(result.equityCoverage!.samples, 8636);
+    assert.ok(result.equityCurve.length <= 300);
+  });
+  const projected = points.mock.calls.flatMap(call => call.result ?? []);
+  assert.equal(projected.length, 25_908); assert.deepEqual(Object.keys(projected[0]!).sort(), ['equity', 't']);
+  timing('模拟 20 次十秒轮询（points=0 和 300 交替）', () => {
+    for (let n = 0; n < 20; n++) { clock += 10_000; assert.ok(view(n % 2 ? 300 : 0).equityComplete); }
+  });
+  assert.deepEqual([points.mock.callCount(), bounds.mock.callCount(), wide.mock.callCount()], [3, 3, 0]);
+  // 同一时刻重复写不改变结果；其他账户的写入也不清空当前账户的展示结果。
+  put('lighter', start, 900);
+  store.addAccountSnapshot({ venue: 'lighter', accountHash: 'different', at: clock, equity: 50, collateral: 50, available: 50, unrealizedPnl: 0, positions: 0 });
+  view(300); assert.equal(points.mock.callCount(), 3);
+  put('lighter', start + 60_000, 9999);
+  assert.ok(view(300).venues.find(v => v.venue === 'lighter')!.equityCurve.some(p => p.equity === 9999));
+  assert.equal(points.mock.callCount(), 6);
+  clock = T0 + 8 * 60_000 + 1;
+  assert.equal(view(300).venues.find(v => v.venue === 'lighter')!.equityCoverage!.from, start + 60_000);
+  assert.equal(points.mock.callCount(), 9);
+  state.accounts.rh = { accountIndex: 99 };
+  assert.equal(view(0).equityComplete, false);
+  assert.deepEqual(view(300).venues.find(v => v.venue === 'rh')!.equityCurve, []);
+  state.accounts.rh = { accountIndex: 32 }; assert.ok(view(0).equityComplete);
+  const raw = new DatabaseSync(file);
+  try { raw.prepare('DELETE FROM account_snapshots WHERE venue=? AND account_hash=?').run('rh', accountHashOf('rh', state.accounts)!); }
+  finally { raw.close(); }
+  assert.equal(view(300).equityComplete, false, '另一连接的实际变更使旧图失效');
+  store.pruneAccountSnapshots(clock + 30 * 86_400_000);
+  assert.equal(view(300).venues.find(v => v.venue === 'lighter')!.equityCurve.length, 0);
+  assert.equal(wide.mock.callCount(), 0);
+});
 
 test('完整账户解析：Lighter 权益/杠杆/强平价/资产与异常可选字段回退', () => {
   const lighter = parseLighterAccount({

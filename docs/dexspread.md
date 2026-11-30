@@ -724,6 +724,7 @@ DEX 这一步在 `activate` 里的位置是：**执行面健康之后、控制�
 
 ### 14.2 存储、缓存与边界（D1–D4）
 
+- 账户视图使用原账户的 30 天窗口。请求 `points=0` 时，通过各账户的时间索引核对是否至少有两个完整轮次，省略覆盖明细。请求曲线时仅读取时间和权益，按同一时间口径计算覆盖、缺口与极值；轮询复用最近四种点数的结果。切换账户、新增快照、窗口跨过首条记录或实际清理快照都会使相关结果失效。
 - **库表**：`varlighter.sqlite` 只加不改的新表 `account_snapshots`（`PRIMARY KEY (venue, account_hash, at)`，30 天保留随 `pruneSamples` 清理），不改动已有表与执行器库；回滚至 `v0.107.0` 无需迁移数据。
 - **刷新、并发与失效**：账户资产每 60 秒读取并按最小 5 分钟间隔落盘快照；成交/资金费/盈亏历史每 3 分钟在后台轮询（完成后计算下一次时刻，L049）。每次回包核对凭据代次与 `account_hash`（`sha256("${venue}:${id}").slice(0, 16)`），移除或更换账户后立即使在途读取与签名/令牌缓存失效（L089、L207）。
 - **IPC 与限流防护**：`POST /api/varlighter/accounts/refresh` 仅限浏览器会话；`GET /api/varlighter/accounts` 初版曾不加入白名单，自 `v0.124.0` 起放行至 `portfolio` 范围的只读令牌与 MCP（支持 `trades`/`funding`/`points`/`live` 裁剪，见第 27 节）。`POST accounts/refresh` 带 10 秒冷却、仅重置并异步触发后台刷新后立即返回，避免占用执行面 10 秒 IPC 超时（`DexOutcomeUnknown`）。所有响应、报错、日志与数据库均不含账户编号、钱包地址、API 密钥编号、私钥或鉴权令牌，报错文本经 `scrub()` 脱敏。

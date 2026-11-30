@@ -33,7 +33,7 @@ import { LiveError, createLiveTrader, type BlockerMemo, type LiveBlock, type Liv
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
-import { createEntropyTrader, createLighterTrader, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
+import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
@@ -541,15 +541,52 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     accountHistories.delete(venue);
     lastSnapshotAt.delete(venue);
   }
-  let rejectedAgent: { key: EntropyKey; reason: string } | null = null;
+  const keyRevision = new Map<KeyVenue, number>();
+  let agentAttempt = 0, retryingAgent = false;
+  let agentFailure: { key: EntropyKey; reason: string; attempts: number; retryAt: number } | null = null;
+  let agentTimer: ReturnType<typeof setTimeout> | undefined;
+  const sameAgent = (left: EntropyKey | undefined, right: EntropyKey) => left?.address === right.address && left.privateKey === right.privateKey;
+  function clearAgentFailure() {
+    clearTimeout(agentTimer);
+    agentFailure = null;
+  }
+  liveStop.signal.addEventListener('abort', clearAgentFailure, { once: true });
+  function retryAgent() {
+    const failure = agentFailure;
+    if (!failure || retryingAgent || liveStop.signal.aborted || now() < failure.retryAt) return;
+    if (!sameAgent(liveKeys?.read().keys.entropy, failure.key)) { clearAgentFailure(); return; }
+    retryingAgent = true;
+    void checkEntropy(failure.key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).catch(() => {}).finally(() => { retryingAgent = false; });
+  }
   async function checkEntropy(key: EntropyKey, signal: AbortSignal) {
-    try { await verifyEntropyAgent(key, fetchImpl, signal, now); rejectedAgent = null; }
-    catch (error) { const reason = error instanceof Error ? error.message : '未能核实 Entropy 授权'; rejectedAgent = { key, reason }; throw new Error(reason); }
+    // 未写入的新凭据只验证本次录入。它不能清除现用凭据的拒绝，录入提交另核对代次。
+    if (!sameAgent(liveKeys?.read().keys.entropy, key)) return verifyEntropyAgent(key, fetchImpl, signal, now);
+    const attempt = ++agentAttempt, revision = keyRevision.get('entropy');
+    const current = () => attempt === agentAttempt && revision === keyRevision.get('entropy')
+      && !liveStop.signal.aborted && sameAgent(liveKeys?.read().keys.entropy, key);
+    try {
+      await verifyEntropyAgent(key, fetchImpl, signal, now);
+      if (!current()) throw new Error('本次 Entropy 授权核对已被更新的请求取代');
+      clearAgentFailure();
+    } catch (error) {
+      if (current()) {
+        const attempts = agentFailure && sameAgent(agentFailure.key, key) ? agentFailure.attempts + 1 : 1;
+        const delay = error instanceof EntropyAgentDenied ? 60_000 : Math.min(30_000, 1_000 * 2 ** Math.min(5, attempts - 1));
+        const reason = error instanceof Error ? error.message : '未能核实 Entropy 授权';
+        agentFailure = { key, reason, attempts, retryAt: now() + delay };
+        clearTimeout(agentTimer);
+        agentTimer = setTimeout(retryAgent, delay);
+        agentTimer.unref();
+      }
+      throw error;
+    }
   }
   function venueProblem(venue: KeyVenue): string | null {
     if (venue !== 'entropy') return signerProblem();
     const key = liveKeys?.read().keys.entropy;
-    return key && rejectedAgent && key.address === rejectedAgent.key.address && key.privateKey === rejectedAgent.key.privateKey ? rejectedAgent.reason : null;
+    if (!agentFailure || !sameAgent(key, agentFailure.key)) return null;
+    retryAgent();
+    return agentFailure?.reason ?? null;
   }
   function traderFor(venue: KeyVenue, keys: LiveKeys): VenueTrader {
     if (traders) return traders(venue, keys);
@@ -566,6 +603,22 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     store, keys: liveKeys, now, log, trader: traderFor,
     venueProblem, verifyEntropy: checkEntropy,
     pairOf: key => pairsByKey.get(key),
+    strategyProblem: (pair, position, time, dailyNetUsd) => {
+      const params = paramsOf(pair.key), fees = feesOf(pair), saved = position.strategy;
+      if (saved?.settingsRevision !== undefined && saved.settingsRevision !== settings.revision) return '开仓策略设置已变化';
+      const check = saved?.check, global = settings.global, regime = regimeOf(pair.kind, time);
+      const open = (liveTrader?.active() ?? []).filter(other => other.id !== position.id);
+      const guard = openBlocker({ t: time, regime }, params, global, {
+        openPositions: open.length, openNotionalUsd: open.reduce((sum, other) => sum + strategyOf(other).notionalUsd, 0),
+        dailyNetUsd, cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair), legBusy: legBusy(pair, open.map(other => other.symbol)),
+        feeUnknown: !fees, autoPending: autoPending(pair.key), fallbackBaseline: baselineOf(pair, time)?.fallback,
+      });
+      if (guard) return guard;
+      if (!params.directions.includes(position.direction) || saved && (regime !== saved.entryRegime || params.notionalUsd < saved.notionalUsd)
+        || check && (params.entryBps !== check.entryBps || params.exitBps !== check.exitBps || global.slippageBps !== check.slippageBps
+          || global.minNetBps !== check.minNetBps || fees?.aFeeBps !== saved.aFeeBps || fees.bFeeBps !== saved.bFeeBps)) return '开仓时段或策略参数已变化';
+      return null;
+    },
     quote: leg => {
       const stream = isLive(leg.venue) ? live.get(leg.venue)!.stream : undefined, time = now(), top = stream?.topAt(leg.market.id, time) ?? null;
       return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at, changedAt: stream?.topChangedAt?.(leg.market.id, time) ?? top.at } : null;
@@ -667,7 +720,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       exitBps: rules.exitBps, stopBps: rules.stopBps, maxHoldMinutes: rules.maxHoldMinutes,
     };
   }
-  const keyRevision = new Map<KeyVenue, number>();
   /** 录入一个场所的凭据。Entropy 的授权查询可能与启动测速、开仓或移除凭据并发。 */
   function setLiveKeys(body: unknown) {
     liveOf();
@@ -689,6 +741,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       if (keyRevision.get(venue) !== revision || liveStop.signal.aborted) return reject('busy', '实盘凭据请求已过期，请刷新', 409);
       checkBinding();
       try { liveKeys!.set(venue, fields); } catch (error) { return liveFailure(error); }
+      if (venue === 'entropy') clearAgentFailure();
       dropVenueCaches(venue);
       syncPrivateStreams();
       scheduleImmediateAccountsRefresh();
@@ -705,6 +758,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
     if (trader.venueInUse(venue)) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
     try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
+    if (venue === 'entropy') clearAgentFailure();
     keyRevision.set(venue, (keyRevision.get(venue) ?? 0) + 1);
     dropVenueCaches(venue);
     syncPrivateStreams();
@@ -1388,6 +1442,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       signalAt: signalAt ?? sample.decisionAt,
       check: { entryBps: params.entryBps, exitBps: params.exitBps, slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
       strategy: {
+        settingsRevision: settings.revision,
         entrySpread: signal.entrySpread, entryBaseline: signal.entryBaseline, entryRegime: signal.entryRegime,
         aFeeBps: signal.aFeeBps, bFeeBps: signal.bFeeBps, estimated: signal.estimated,
         ...(signal.entryCostBps !== undefined && { entryCostBps: signal.entryCostBps }),
@@ -2345,6 +2400,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
             nextEntropyCost = time + ENTROPY_COST_POLL_MS;
             background('entropy-cost', () => entropyCost.sync(false).then(() => undefined));
           }
+          retryAgent();
           liveTrader?.tick();
           if (warmQueue.size && !busy.has('warm')) background('warm', () => warmTrackers(() => context.stopped()));
           if (time >= nextLive) { nextLive = time + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }

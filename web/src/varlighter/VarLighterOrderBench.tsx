@@ -53,6 +53,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
 
   const [form, setForm] = useState<OrderBenchForm>(DEFAULT_ORDER_BENCH_FORM);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [verifiedHigh, setVerifiedHigh] = useState('');
 
   useEffect(() => {
     setFastPoll(Boolean(data?.active));
@@ -81,9 +82,10 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     () => previewProbeOrder(form.venue, selectedMarket, form.offsetBps),
     [form.venue, selectedMarket, form.offsetBps],
   );
+  const startProblem = data?.keysProblem ?? (data?.legacy ? '请先核对旧版测速记录' : null);
   const validation = useMemo(
-    () => validateOrderBenchForm(form, selectedVenueView, data?.keysProblem ?? null, Boolean(activeRun)),
-    [form, selectedVenueView, data?.keysProblem, activeRun],
+    () => validateOrderBenchForm(form, selectedVenueView, startProblem, Boolean(activeRun)),
+    [form, selectedVenueView, startProblem, activeRun],
   );
 
   // 确认弹窗期间可能轮询刷新过盘口或任务状态，引用最新快照二次核对后再发请求。
@@ -91,8 +93,8 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   formRef.current = form;
   const venuesRef = useRef(venues);
   venuesRef.current = venues;
-  const keysProblemRef = useRef(data?.keysProblem ?? null);
-  keysProblemRef.current = data?.keysProblem ?? null;
+  const keysProblemRef = useRef(startProblem);
+  keysProblemRef.current = startProblem;
   const activeRunRef = useRef(activeRun);
   activeRunRef.current = activeRun;
   const writeBusyRef = useRef(write.busy);
@@ -201,6 +203,21 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     });
   };
 
+  const gap = data.legacy;
+  const verified = gap?.lastClientId === null ? (/^\d+$/.test(verifiedHigh.trim()) ? Number(verifiedHigh) : undefined) : gap?.knownHighWater;
+  const canSettleGap = !!gap && verified !== undefined && Number.isSafeInteger(verified) && verified >= gap.knownHighWater && verified < 2 ** 48;
+  const settleLegacy = async () => {
+    if (!gap || !canSettleGap || writeBusyRef.current !== null) return;
+    if (!await dialog.confirm(`已核对旧版测速使用过的所有交易账户，逐笔检查订单、成交和持仓，并处理了敞口？确认最高自编号为 ${verified}。`, {
+      title: '结清旧版测速记录', confirmLabel: '已核对所有原账户', tone: 'danger',
+    })) return;
+    if (!dialog.isAlive() || writeBusyRef.current !== null) return;
+    const body = { legacy: true, ...gap, highWater: verified, confirm: String(verified) };
+    void write.run('legacy', () => api<OrderBenchView>(`${ORDER_BENCH_PATH}/settle`, { body }), res => {
+      live.commit(res); setVerifiedHigh(''); return '旧版测速记录已人工结清';
+    });
+  };
+
   return <>
     {live.error ? (
       <p className="vl-note err" role="status">
@@ -214,6 +231,18 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     </Callout>
 
     {data.keysProblem ? <Callout tone="error">{data.keysProblem}</Callout> : null}
+
+    {gap && <section className="panel" aria-label="旧版测速记录待核对">
+      <div className="panel-heading"><h2>旧版测速记录待核对</h2></div>
+      <div className="vl-bench-pending">
+        <strong>所有场所已暂停新开仓和测速</strong>
+        <p>从自编号 {gap.firstClientId}{gap.lastClientId !== null ? ` 至 ${gap.lastClientId}` : ' 起'} 缺少部分订单记录。请在旧版测速使用过的每个账户核对订单、成交和持仓，处理对应敞口。</p>
+        {gap.lastClientId === null && <label>核实后的最高自编号（至少 {gap.knownHighWater}）
+          <input inputMode="numeric" value={verifiedHigh} onChange={event => setVerifiedHigh(event.target.value)} />
+        </label>}
+        <div className="vl-toolbar"><button type="button" className="button danger" disabled={busy || !canSettleGap} onClick={() => void settleLegacy()}>结清旧版测速记录</button></div>
+      </div>
+    </section>}
 
     {data.pending?.length > 0 && <section className="panel" aria-label="待核对测速单">
       <div className="panel-heading"><h2>待核对测速单</h2></div>

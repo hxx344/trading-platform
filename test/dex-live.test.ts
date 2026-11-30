@@ -14,12 +14,13 @@ import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import { accountHashOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
-import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
+import { createEntropyTrader, ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import { hedgeBound } from '../src/varlighter/plan.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { Direction } from '../src/varlighter/strategy.ts';
 import type { LiveView } from '../src/varlighter/views.ts';
 import { openSettingsEngine } from './fixtures/dex-live-settings.ts';
+import { agentResponse } from './fixtures/dex-agent.ts';
 
 const T0 = Date.parse('2026-11-27T15:00:00Z');
 // 假凭据：编号与地址挑不会偶然出现在别处的值，用来核对输出里不带它们。
@@ -84,6 +85,7 @@ function harness(t: test.TestContext) {
     readFails: false, fees: { lighter: 2, rh: 2, entropy: 5 } as Record<KeyVenue, number>,
     place: { lighter: [], rh: [], entropy: [] } as Record<KeyVenue, Script[]>, resolve: { lighter: [], rh: [], entropy: [] } as Record<KeyVenue, ResolveOutcome[]>, stopped: false,
     resolveGate: {} as Partial<Record<KeyVenue, Promise<void>>>,
+    realTrader: {} as Partial<Record<KeyVenue, VenueTrader>>,
     sent: [] as Sent[], resolved: [] as { venue: KeyVenue; clientId: number; sentAt: number; at: number }[], reads: [] as KeyVenue[], logs: [] as string[], traders: [] as LiveTrader[],
     maxConcurrent: 0,
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
@@ -136,7 +138,7 @@ function harness(t: test.TestContext) {
       recheck: (symbol, delayMs) => { if (s.recheckFails) throw new Error('替身：复判排不上'); s.rechecks.push({ symbol, delayMs }); },
       store, stopped: () => s.stopped, now: () => s.clock, log: line => { s.logs.push(line); },
       keys: { read: () => ({ keys: s.keysProblem ? {} : s.keys, problem: s.keysProblem }), view: () => ({ lighter: !!s.keys.lighter, rh: !!s.keys.rh, entropy: !!s.keys.entropy }), accounts: () => ({}), set() { assert.fail('状态机不改凭据'); }, remove() { assert.fail('状态机不改凭据'); } },
-      trader: (venue, keys) => { assert.ok(keys[venue], '没有凭据的场所不该取连接器'); return traders[venue]; },
+      trader: (venue, keys) => { assert.ok(keys[venue], '没有凭据的场所不该取连接器'); return s.realTrader[venue] ?? traders[venue]; },
       venueProblem: venue => s.venueProblem[venue] ?? null,
       pairOf: key => s.catalog ? s.pairs.get(key) : undefined,
       quote,
@@ -1310,6 +1312,34 @@ test('开仓意图落库后没能马上发出（进程重启）：还新鲜且�
     live.tick(); await live.idle();
     assert.deepEqual([h.s.sent.length, live.view().positions.length, h.trades(live)[0]!.note], [0, 0, '开仓意图已过期，没有下单'], label);
     h.check();
+  }
+});
+
+test('Entropy 首腿等待授权期间，对冲腿变价、日亏触线或关闭实盘都会拦住真实发包', async t => {
+  for (const scenario of ['hedge', 'loss', 'disabled'] as const) {
+    const h = harness(t), { s } = h, live = h.boot();
+    h.enable(live, [NVDA]);
+    live.update({ exec: { firstLeg: 'entropy' } }, () => true);
+    let entered!: () => void, release!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+    let exchangeCalls = 0, roleCalls = 0;
+    s.realTrader.entropy = createEntropyTrader({ key: s.keys.entropy!, now: () => s.clock, fetchImpl: async (url, init) => {
+      const req = JSON.parse(String(init.body));
+      if (String(url).endsWith('/exchange')) { exchangeCalls++; return Response.json({ status: 'err', response: 'unexpected order' }); }
+      if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+      if (req.type === 'userRole') { roleCalls++; entered(); await gate; }
+      return agentResponse(req.type, ADDRESS) ?? assert.fail('未知授权请求');
+    } });
+    const opening = h.open(live, NVDA);
+    await waiting;
+    if (scenario === 'hedge') s.quotes.set('lighter:NVDA', { bid: 99, ask: 99.02 });
+    if (scenario === 'loss') t.mock.method(h.store, 'liveNetSince', () => -1_000);
+    if (scenario === 'disabled') live.update({ on: false }, () => true);
+    release(); await opening;
+    assert.equal(roleCalls, 1);
+    assert.deepEqual([exchangeCalls, h.orders(), live.active().length], [0, [], 0]);
+    const reason = { hedge: /Lighter.*买一.*越过限价/, loss: /当日已实现亏损/, disabled: /开仓意图已过期/ }[scenario];
+    assert.match(h.trades(live)[0]?.orders?.[0]?.status ?? '', reason);
   }
 });
 

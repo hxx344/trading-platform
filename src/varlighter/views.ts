@@ -687,6 +687,10 @@ export interface OrderBenchPendingView {
   marketId: number | null; coin: string | null; sentAt: number; qty: number; limit: number;
   status: 'pending' | 'unknown' | 'filled'; filledQty: number | null;
 }
+/** 首次从旧测速历史迁移时，缺少逐笔记录的自编号区间。末端为空表示旧高水位也无法读取。 */
+export interface OrderBenchLegacyView {
+  firstClientId: number; lastClientId: number | null; knownHighWater: number;
+}
 export interface OrderBenchView {
   now: number;
   maxCount: number;
@@ -697,4 +701,5 @@ export interface OrderBenchView {
   active: OrderBenchRunView | null;
   history: OrderBenchRunView[];
   pending: OrderBenchPendingView[];
+  legacy?: OrderBenchLegacyView;
 }

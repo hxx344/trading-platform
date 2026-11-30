@@ -85,6 +85,57 @@ async function waitDone(viewFn: () => OrderBenchView, timeoutMs = 4_000): Promis
   throw new Error('等待下单测速完成超时');
 }
 
+test('旧测速高水位迁移：新库、已有新账本、完整旧历史与缺失历史分别处理，人工结清后跨重启不重复上锁', async t => {
+  const base = BENCH_CLIENT_ID_BASE;
+  function fixture(high: number | null, ids: number[], established = false, filled = 0) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'dex-legacy-gap-')), store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE)), keys = setupKeys(dir);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    if (high !== null) store.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId: base + high }, T0);
+    if (established) store.setState(ORDER_BENCH_PENDING_KEY, [], T0);
+    store.setState(ORDER_BENCH_HISTORY_KEY, ids.map(id => ({ id: String(id), venue: 'lighter', symbol: 'NVDA', summary: {},
+      probes: [{ seq: 1, totalMs: 10, at: T0, sentAt: T0, qty: 0.01, limit: 180, clientId: base + id, classification: id === filled ? 'filled' : 'ok' }] })), T0);
+    const make = () => createOrderBencher({
+      store, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
+      fetchImpl: async () => assert.fail('未决期间不能访问交易所'), trader: () => assert.fail('未决期间不能发单'),
+      venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
+      quote: () => ({ bid: 182, ask: 182.2, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
+    });
+    return { store, make };
+  }
+  for (const clean of [fixture(null, []), fixture(42, [], true), fixture(3, [3, 2, 1])]) {
+    const app = clean.make();
+    assert.equal(app.view().legacy, undefined); assert.equal(app.liveBlock('rh', 'BTC'), null);
+    app.clear(); assert.equal(clean.make().view().legacy, undefined);
+    assert.deepEqual(clean.store.state(ORDER_BENCH_PENDING_KEY), []);
+  }
+  for (const missing of [fixture(1, []), fixture(5, [1]), fixture(5, [1, 3, 4], false, 3)]) {
+    const app = missing.make(), gap = app.view().legacy!;
+    const top = missing.store.state<{ lastClientId: number }>(ORDER_BENCH_RUNTIME_KEY)!.lastClientId;
+    assert.deepEqual(gap, { firstClientId: top === base + 1 ? top : base + 2, lastClientId: top, knownHighWater: top });
+    for (const venue of ['lighter', 'rh', 'entropy'] as const) {
+      assert.ok(app.liveBlock(venue, 'ANOTHER')?.attention);
+      assert.throws(() => app.start({ venue, confirmed: true, symbol: 'NVDA', count: 1 }), /旧版测速/);
+    }
+    app.clear();
+    const restarted = missing.make();
+    assert.deepEqual(restarted.view().legacy, gap);
+    const confirmation = { legacy: true, ...gap, highWater: top, confirm: String(top) };
+    await assert.rejects(restarted.settle({ ...confirmation, lastClientId: top - 1 }), /已变化/);
+    await assert.rejects(restarted.settle({ ...confirmation, highWater: top + 1, confirm: String(top + 1) }), /最高自编号/);
+    const event = missing.store.event;
+    missing.store.event = () => { throw new Error('audit disk full'); };
+    await assert.rejects(restarted.settle(confirmation), /disk full/);
+    assert.deepEqual(missing.make().view().legacy, gap);
+    missing.store.event = event;
+    const after = await restarted.settle(confirmation);
+    const again = missing.make(); assert.equal(again.view().legacy, undefined);
+    assert.equal(again.liveBlock('rh', 'NVDA'), null);
+    assert.equal(Boolean(again.liveBlock('lighter', 'NVDA')), after.pending.length > 0, '单笔已知成交仍独立锁定');
+    await assert.rejects(again.settle(confirmation), /已变化/);
+    assert.ok(missing.store.events(10).some(e => e.kind === 'order-bench' && e.message.includes(String(top))));
+  }
+});
+
 test('测速意图在发送前单独落盘，模拟进程退出、滚动历史、换账户和错标的都不能解封，原单零成交或人工结清可释放', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dex-bench-recover-'));
   const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE)), keys = setupKeys(dir);
@@ -643,13 +694,18 @@ test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期
       stopSignal: ac.signal,
     });
 
+    const recoveredGap = bencher.view().legacy!;
+    assert.deepEqual(recoveredGap, { firstClientId: BENCH_CLIENT_ID_BASE + 1, lastClientId: null, knownHighWater: BENCH_CLIENT_ID_BASE + 55 });
+    assert.throws(() => bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 1 }), /旧版测速/);
+    await assert.rejects(bencher.settle({ legacy: true, ...recoveredGap, highWater: BENCH_CLIENT_ID_BASE + 54, confirm: String(BENCH_CLIENT_ID_BASE + 54) }), /最高自编号/);
+    await bencher.settle({ legacy: true, ...recoveredGap, highWater: BENCH_CLIENT_ID_BASE + 57, confirm: String(BENCH_CLIENT_ID_BASE + 57) });
     bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 1, intervalMs: 500 });
     const v1 = await waitDone(() => bencher.view());
     assert.equal(v1.history[0]!.status, 'completed');
     assert.equal(v1.history[0]!.infoRttMs, null);
     assert.match(v1.history[0]!.error ?? '', /基线接口探测失败/);
     assert.equal(v1.history[0]!.privateWsSubscribed, true, '测速途中 WS 建连应回填 privateWsSubscribed');
-    assert.equal(v1.history[0]!.probes[0]!.clientId, BENCH_CLIENT_ID_BASE + 56);
+    assert.equal(v1.history[0]!.probes[0]!.clientId, BENCH_CLIENT_ID_BASE + 58);
     assert.deepEqual(v1.history[1]!.summary.confirmSources, { sync: 0, ws: 0, rest: 0 });
 
     scriptMode = 'throw';

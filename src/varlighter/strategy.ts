@@ -316,7 +316,7 @@ export const ATTENTION_BLOCKS: ReadonlySet<string> = new Set([SPEC_BLOCK, FEE_BL
  */
 export const openEconomics = (decision: Extract<Decision, { kind: 'open' }>, params: Pick<SymbolParams, 'exitBps'>, costs: Pick<GlobalParams, 'slippageBps'> & LegFees, quoted?: Extract<Decision, { kind: 'open' }>) =>
   ({ expectedNetBps: expectedNetBps(decision, params, costs), costBps: Math.max(decision.spread.buyA - decision.spread.sellA, quoted ? quoted.spread.buyA - quoted.spread.sellA : -Infinity) });
-export function openBlocker(sample: Sample, params: SymbolParams, global: GlobalParams, context: GateContext): string | null {
+export function openBlocker(sample: Pick<Sample, 'regime' | 't'>, params: SymbolParams, global: GlobalParams, context: GateContext): string | null {
   if (global.paused) return '已暂停';
   if (!params.enabled) return '未启用';
   if (!context.eligible) return SPEC_BLOCK;

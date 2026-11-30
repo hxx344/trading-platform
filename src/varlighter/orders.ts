@@ -83,14 +83,19 @@ const elapsedMs = (start: number, end: number) => Math.max(0, Math.round(end - s
 // ---- Entropy（Hyperliquid HIP-3 io 盘） ----
 export const cloidOf = (clientId: number): string => '0x' + clientId.toString(16).padStart(32, '0');
 
+/** 交易所明确报告归属不符、撤销或过期。网络和应答结构错误只能表示暂时无法核实。 */
+export class EntropyAgentDenied extends Error {}
+
 export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, signal: AbortSignal, now: () => number = Date.now): Promise<void> {
   const agent = addressOf(key.privateKey).toLowerCase();
-  if (agent === key.address.toLowerCase()) throw new Error('Entropy 要求使用主账户授权的 API 钱包');
+  if (agent === key.address.toLowerCase()) throw new EntropyAgentDenied('Entropy 要求使用主账户授权的 API 钱包');
   let role: unknown;
   try { role = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'userRole', user: agent }); }
   catch { throw new Error('暂时无法向 Entropy 核实 API 钱包授权'); }
-  if (!isRecord(role) || role.role !== 'agent' || !isRecord(role.data) || typeof role.data.user !== 'string'
-    || role.data.user.toLowerCase() !== key.address.toLowerCase()) throw new Error('Entropy 未确认该 API 钱包属于所填主账户');
+  if (!isRecord(role) || typeof role.role !== 'string' || !['agent', 'user', 'vault', 'subAccount', 'missing'].includes(role.role)) throw new Error('暂时无法向 Entropy 核实 API 钱包归属');
+  if (role.role !== 'agent') throw new EntropyAgentDenied('Entropy 未确认该 API 钱包属于所填主账户');
+  if (!isRecord(role.data) || typeof role.data.user !== 'string') throw new Error('暂时无法向 Entropy 核实 API 钱包归属');
+  if (role.data.user.toLowerCase() !== key.address.toLowerCase()) throw new EntropyAgentDenied('Entropy 未确认该 API 钱包属于所填主账户');
   // userRole 只有归属。具名 agent 的有效期在 extraAgents，默认 agent 在原主账户 webData2 中。
   let expires: unknown;
   try {
@@ -100,11 +105,16 @@ export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, 
     if (named) expires = named.validUntil;
     else {
       const main = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 6 * 1024 * 1024, {}, { type: 'webData2', user: key.address });
-      if (isRecord(main) && typeof main.user === 'string' && main.user.toLowerCase() === key.address.toLowerCase()
-        && typeof main.agentAddress === 'string' && main.agentAddress.toLowerCase() === agent) expires = main.agentValidUntil;
+      if (!isRecord(main) || typeof main.user !== 'string' || main.user.toLowerCase() !== key.address.toLowerCase()) throw new Error();
+      if (typeof main.agentAddress !== 'string' || main.agentAddress.toLowerCase() !== agent) throw new EntropyAgentDenied('Entropy API 钱包授权缺失或已过期');
+      expires = main.agentValidUntil;
     }
-  } catch { throw new Error('暂时无法向 Entropy 核实 API 钱包有效期'); }
-  if (!Number.isSafeInteger(expires) || (expires as number) <= now()) throw new Error('Entropy API 钱包授权缺失或已过期');
+  } catch (error) {
+    if (error instanceof EntropyAgentDenied) throw error;
+    throw new Error('暂时无法向 Entropy 核实 API 钱包有效期');
+  }
+  if (typeof expires !== 'number' || !Number.isSafeInteger(expires)) throw new Error('暂时无法向 Entropy 核实 API 钱包有效期');
+  if (expires <= now()) throw new EntropyAgentDenied('Entropy API 钱包授权缺失或已过期');
 }
 
 export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<void> }): VenueTrader {

@@ -84,6 +84,49 @@ test('旧文件、撤销、停用竞争及同一主账户的实际 agent 轮换�
   } finally { engine.close(); }
 });
 
+test('Entropy 授权限流后自动重查；较早的成功不能覆盖较新的拒绝', async t => {
+  const dir = temp(t, 'dex-agent-retry-'), store = openVarLighterStore(path.join(dir, 'state.sqlite')), keys = createLiveKeysStore(dir);
+  keys.set('entropy', entropy());
+  let entered!: () => void, release!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+  let time = 1_000, calls = 0, mode: 'limit' | 'ok' | 'slow' | 'deny' = 'limit';
+  const engine = createVarLighterEngine({ store, liveKeys: keys, now: () => time, signerProblem: () => null, fetchImpl: async (_url, init) => {
+    const req = JSON.parse(String(init.body));
+    if (req.type === 'userRole') {
+      calls++;
+      if (mode === 'limit') return new Response(null, { status: 429 });
+      if (mode === 'deny') return Response.json({ role: 'missing' });
+      if (mode === 'slow') { entered(); await gate; }
+    }
+    return agentResponse(req.type, ADDRESS) ?? assert.fail('仅允许离线授权核对');
+  } });
+  const forward = localDexForward(varLighterViews({ engine, error: null }), () => {});
+  const enable = () => forward.page({ method: 'POST', path: 'live/settings', query: [], body: { on: true, pairs: ['lighter:NVDA|entropy:NVDA'] } });
+  const problem = () => engine.views.orderBench().venues.find(v => v.venue === 'entropy')?.venueProblem;
+  try {
+    assert.equal((await enable()).status, 400);
+    assert.match(problem() ?? '', /暂时无法/);
+    mode = 'ok'; time += 999;
+    assert.match(problem() ?? '', /暂时无法/);
+    assert.equal(calls, 1);
+    time++;
+    for (let i = 0; i < 8; i++) problem();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([calls, problem()], [2, null], '读数自动核实，轮询没有重复派发');
+    mode = 'slow';
+    const earlier = enable(); await waiting;
+    mode = 'deny'; assert.equal((await enable()).status, 400);
+    release(); assert.notEqual((await earlier).status, 200);
+    assert.match(problem() ?? '', /未确认/);
+    assert.equal(engine.views.live().settings.on, false);
+    mode = 'ok'; time += 30_000; problem();
+    assert.equal(calls, 4, '交易所明确拒绝采用较长退避');
+    time += 30_000; problem();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([calls, problem()], [5, null]);
+  } finally { engine.close(); }
+});
+
 test('实盘凭据：Lighter 字段严格解析，API 密钥编号与账户编号的保留值被拒', t => {
   const store = createLiveKeysStore(temp(t, 'dex-livekeys-a-'));
   const bad: [string, unknown, RegExp][] = [

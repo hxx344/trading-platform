@@ -566,9 +566,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     const current = () => revision === keyRevision.get('entropy') && !liveStop.signal.aborted
       && (!active || (attempt === agentAttempt && sameAgent(liveKeys?.read().keys.entropy, key)));
     const superseded = () => reject('busy', '本次 Entropy 授权核对已被更新的请求取代', 409);
-    const verified = verifyEntropyAgent(key, fetchImpl, signal, now).then(() => {
+    const verified = verifyEntropyAgent(key, fetchImpl, signal, now).then(requireValid => {
       if (!current()) return superseded();
       if (active) clearAgentFailure();
+      return () => {
+        if (!current()) return superseded();
+        requireValid();
+      };
     }, error => {
       if (!current()) return superseded();
       if (active) {

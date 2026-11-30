@@ -92,9 +92,9 @@ test('Entropy 发送时按签名地址验证 agent 的原账户和有效期，�
   const socket = makeMockSocket();
   const stream = new EntropyExecStream({ connect: () => socket, now: () => T0 });
   let role: unknown = { role: 'agent', data: { user: ADDRESS } };
-  let named: unknown = [], primary: unknown = null, exchange = 0;
+  let named: unknown = [], primary: unknown = null, exchange = 0, clock = T0;
   let beforeSend: (() => void) | undefined;
-  const trader = createEntropyTrader({ key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => T0, execStream: stream,
+  const trader = createEntropyTrader({ key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => clock, execStream: stream,
     fetchImpl: async (url, init) => {
       const req = JSON.parse(String(init.body));
       if (url === EXCHANGE) { exchange++; return filled('0.5', '100'); }
@@ -125,6 +125,9 @@ test('Entropy 发送时按签名地址验证 agent 的原账户和有效期，�
     beforeSend = () => { throw new Error('凭据已更换'); };
     const stopped = await place();
     assert.ok(stopped.kind === 'done' && stopped.note.includes('凭据'));
+    beforeSend = () => { clock = T0 + 100; };
+    const expired = await place();
+    assert.ok(expired.kind === 'done' && expired.filledQty === 0 && expired.note.includes('已过期'));
     assert.equal(exchange, 2);
     assert.equal(socket.sent.length, 0);
   } finally { stream.close(); }

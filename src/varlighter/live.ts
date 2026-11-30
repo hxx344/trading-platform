@@ -199,7 +199,7 @@ export interface LiveDeps {
   store: LiveStore; keys: LiveKeysStore; now: () => number; log: (line: string) => void;
   /** 某场所当前凭据对应的下单连接器。 */ trader(venue: KeyVenue, keys: LiveKeys): VenueTrader;
   /** 签名器等前置条件缺什么（null 为齐全）。 */ venueProblem(venue: KeyVenue): string | null;
-  verifyEntropy?(key: EntropyKey, signal: AbortSignal): Promise<void>;
+  verifyEntropy?(key: EntropyKey, signal: AbortSignal): Promise<() => void>;
   pairOf(key: string): PairInfo | undefined;
   strategyProblem?(pair: PairInfo, position: LivePosition, time: number, dailyNetUsd: number): string | null;
   /** 一条腿此刻的一档：at 是最近确认、changedAt 是最近变价的本机接收时刻（太旧时为 null）。 */
@@ -590,7 +590,7 @@ export function createLiveTrader(deps: LiveDeps) {
     log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[leg.venue]} ${pending.purpose} ${pending.side} ${pending.qty}：成交 ${filled}，${outcome.note}`);
   }
 
-  interface SendSpec { slot: 'pending' | 'pendingB'; info: LegInfo; order: Omit<PendingOrder, 'clientId' | 'sentAt'> }
+  interface SendSpec { slot: 'pending' | 'pendingB'; info: LegInfo; order: Omit<PendingOrder, 'clientId' | 'sentAt'>; requireHedgeAgent?: () => void }
   function bindingProblem(position: LivePosition, keys: LiveKeys): string | null {
     for (const name of ['a', 'b'] as const) {
       const leg = position[name];
@@ -653,6 +653,7 @@ export function createLiveTrader(deps: LiveDeps) {
           if ((position.a.venue === 'entropy' || position.b.venue === 'entropy') && current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Entropy 授权凭据已变化');
           const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
           if (changed) throw new Error(changed);
+          entry.requireHedgeAgent?.();
         }
       } }, deps.signalFor), entry.pend, entry.info),
     }));
@@ -691,8 +692,8 @@ export function createLiveTrader(deps: LiveDeps) {
   }
 
   /** 发一笔单：先落意图，再发送。返回 false 表示结果未知（pending 留着，下一轮去查）。 */
-  async function send(position: LivePosition, info: LegInfo, order: Omit<PendingOrder, 'clientId' | 'sentAt'>, beforeCommit?: () => void, rollback?: () => void): Promise<boolean> {
-    return sendBatch(position, [{ slot: 'pending', info, order }], beforeCommit, rollback);
+  async function send(position: LivePosition, info: LegInfo, order: Omit<PendingOrder, 'clientId' | 'sentAt'>, beforeCommit?: () => void, rollback?: () => void, requireHedgeAgent?: () => void): Promise<boolean> {
+    return sendBatch(position, [{ slot: 'pending', info, order, requireHedgeAgent }], beforeCommit, rollback);
   }
   /** 成交量比委托量还多的回报不可信（单位或字段读错了）：按结果未知处理，交给账户持仓核对。 */
   function sane<T extends ResolveOutcome>(outcome: T, pending: PendingOrder, info: LegInfo): T | { kind: 'unknown'; reason: string } {
@@ -825,10 +826,11 @@ export function createLiveTrader(deps: LiveDeps) {
         const toLead = (qty: number) => leadName === 'a' ? qty / position.ratio : qty * position.ratio;
         if (position.step === 'a') {
           // 先发其他场所时，也应先证实此后能用原 Entropy 账户对冲，再重新看报价。
+          let requireHedgeAgent: (() => void) | undefined;
           if (hedge.venue === 'entropy' && deps.verifyEntropy) {
             const key = deps.keys.read().keys.entropy;
             if (!key) { stuck(position, 'Entropy 原账户凭据已移除'); return; }
-            try { await deps.verifyEntropy(key, deps.signalFor()); }
+            try { requireHedgeAgent = await deps.verifyEntropy(key, deps.signalFor()); }
             catch (error) { finish(position, 'not_filled', scrub(message(error))); return; }
             if (deps.stopped?.()) return;
           }
@@ -845,6 +847,7 @@ export function createLiveTrader(deps: LiveDeps) {
             { leg: leadName, purpose: 'open', side: leadLeg.side, qty, limit, expectedPrice, signalAt, reduceOnly: false },
             () => { position.step = 'b'; },
             () => { position.step = 'a'; },
+            requireHedgeAgent,
           );
           if (!sentFirst) return;
           continue;

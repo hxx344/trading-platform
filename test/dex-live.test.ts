@@ -14,7 +14,7 @@ import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import { accountHashOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
-import { createEntropyTrader, ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
+import { createEntropyTrader, createLighterTrader, verifyEntropyAgent, ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import { hedgeBound } from '../src/varlighter/plan.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { Direction } from '../src/varlighter/strategy.ts';
@@ -130,7 +130,7 @@ function harness(t: test.TestContext) {
   });
   const traders = { lighter: trader('lighter'), rh: trader('rh'), entropy: trader('entropy') };
   /** 建一个实盘状态机（再调一次相当于进程重启：同一个库，内存状态全部重来）。 */
-  function boot(): LiveTrader {
+  function boot(verifyEntropy?: Parameters<typeof createLiveTrader>[0]['verifyEntropy']): LiveTrader {
     if (s.legacyExec && !store.state(LIVE_EXEC_MORE_KEY)) store.setState(LIVE_EXEC_MORE_KEY, LEGACY_EXEC, s.clock);
     if (s.legacyExec && !store.state(LIVE_EXEC_BRAKES_KEY)) store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_BRAKES, s.clock);
     const live = createLiveTrader({
@@ -140,6 +140,7 @@ function harness(t: test.TestContext) {
       keys: { read: () => ({ keys: s.keysProblem ? {} : s.keys, problem: s.keysProblem }), view: () => ({ lighter: !!s.keys.lighter, rh: !!s.keys.rh, entropy: !!s.keys.entropy }), accounts: () => ({}), set() { assert.fail('状态机不改凭据'); }, remove() { assert.fail('状态机不改凭据'); } },
       trader: (venue, keys) => { assert.ok(keys[venue], '没有凭据的场所不该取连接器'); return s.realTrader[venue] ?? traders[venue]; },
       venueProblem: venue => s.venueProblem[venue] ?? null,
+      verifyEntropy,
       pairOf: key => s.catalog ? s.pairs.get(key) : undefined,
       quote,
       takerFeeBps: info => s.fees[info.venue as KeyVenue],
@@ -1343,6 +1344,31 @@ test('Entropy 首腿等待授权期间，对冲腿变价、往返成本触及止
     assert.deepEqual([exchangeCalls, h.orders(), live.active().length], [0, [], 0]);
     const reason = { hedge: /Lighter.*买一.*越过限价/, cost: /往返成本已达止损线/, loss: /当日已实现亏损/, disabled: /开仓意图已过期/ }[scenario];
     assert.match(h.trades(live)[0]?.orders?.[0]?.status ?? '', reason);
+  }
+});
+
+test('Lighter 等待 nonce 后仅在原 Entropy 对冲授权尚有效时发送首腿，到期当毫秒也拦截', async t => {
+  for (const delay of [99, 100, 150]) {
+    const h = harness(t), { s } = h;
+    let agent = '', sends = 0, signed = 0;
+    const live = h.boot((key, signal) => verifyEntropyAgent(key, async (_url, init) => {
+      const request = JSON.parse(String(init.body));
+      if (request.type === 'userRole') { agent = request.user; return Response.json({ role: 'agent', data: { user: key.address } }); }
+      assert.equal(request.type, 'extraAgents');
+      return Response.json([{ address: agent, validUntil: T0 + 100 }]);
+    }, signal, () => s.clock));
+    s.realTrader.lighter = createLighterTrader({ venue: 'lighter', key: s.keys.lighter!, now: () => s.clock,
+      signer: async () => ({ signCreateOrder() { signed++; return { txType: 1, txInfo: '{}', txHash: 'offline' }; }, createAuthToken: () => 'offline' }),
+      fetchImpl: async url => {
+        if (String(url).includes('/nextNonce?')) { s.clock += delay; return Response.json({ code: 200, nonce: 1 }); }
+        assert.ok(String(url).endsWith('/sendTx')); sends++;
+        return Response.json({ code: 400, message: 'offline rejection' }, { status: 400 });
+      },
+    });
+    h.enable(live, [NVDA]);
+    await h.open(live, NVDA);
+    assert.deepEqual([signed, sends], [1, delay < 100 ? 1 : 0]);
+    if (delay >= 100) assert.match(h.trades(live)[0]?.orders?.[0]?.status ?? '', /授权缺失或已过期/);
   }
 });
 

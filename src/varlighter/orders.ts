@@ -86,7 +86,8 @@ export const cloidOf = (clientId: number): string => '0x' + clientId.toString(16
 /** 交易所明确报告归属不符、撤销或过期。网络和应答结构错误只能表示暂时无法核实。 */
 export class EntropyAgentDenied extends Error {}
 
-export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, signal: AbortSignal, now: () => number = Date.now): Promise<void> {
+/** 返回与这次授权绑定的同步检查，签名排队或传输回退后仍须通过。 */
+export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, signal: AbortSignal, now: () => number = Date.now): Promise<() => void> {
   const agent = addressOf(key.privateKey).toLowerCase();
   if (agent === key.address.toLowerCase()) throw new EntropyAgentDenied('Entropy 要求使用主账户授权的 API 钱包');
   let role: unknown;
@@ -114,10 +115,13 @@ export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, 
     throw new Error('暂时无法向 Entropy 核实 API 钱包有效期');
   }
   if (typeof expires !== 'number' || !Number.isSafeInteger(expires)) throw new Error('暂时无法向 Entropy 核实 API 钱包有效期');
-  if (expires <= now()) throw new EntropyAgentDenied('Entropy API 钱包授权缺失或已过期');
+  const validUntil = expires;
+  const requireValid = () => { if (now() >= validUntil) throw new EntropyAgentDenied('Entropy API 钱包授权缺失或已过期'); };
+  requireValid();
+  return requireValid;
 }
 
-export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<void> }): VenueTrader {
+export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<() => void> }): VenueTrader {
   let dexIndex: number | null = null, lastNonce = 0;
   let dexIndexInFlight: Promise<number> | null = null;
   /** io 盘在 perpDexs 里的序号（第 0 项是主盘，为 null）：资产编号要用它，不写死。 */
@@ -177,15 +181,17 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
       let payload: { action: unknown; nonce: number; signature: unknown; vaultAddress: null };
       let bodyText: string;
       let sendSignal: AbortSignal;
+      let requireAgent: () => void;
       try {
         const asset = hip3Asset(await indexOfDex(signalFor()), order.market.id);
-        await verifyAgent(key, signalFor());
-        order.beforeSend?.();
+        requireAgent = await verifyAgent(key, signalFor());
         const action = iocOrderAction([{ asset, isBuy: order.side === 'buy', price: order.limit, size: order.qty, reduceOnly: order.reduceOnly, cloid: cloidOf(order.clientId) }]);
         const nonce = lastNonce = Math.max(lastNonce + 1, now());
         payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
         bodyText = JSON.stringify(payload);
         sendSignal = signalFor();
+        order.beforeSend?.();
+        requireAgent();
       } catch (error) {
         if (monoNow) { const totalMs = elapsedMs(t0, monoNow()); return done(0, null, `没有发出：${reasonOf(error)}`, { prepMs: totalMs, totalMs }); }
         return done(0, null, `没有发出：${reasonOf(error)}`);
@@ -229,7 +235,7 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
       }
       const request: RequestInit = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
       let answer: { status: number; body: unknown };
-      try { order.beforeSend?.(); } catch (error) { return done(0, null, `没有发出：${reasonOf(error)}`); }
+      try { order.beforeSend?.(); requireAgent(); } catch (error) { return done(0, null, `没有发出：${reasonOf(error)}`); }
       try { answer = await call(fetchImpl, EXCHANGE_URL, request); }
       catch (error) {
         if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });

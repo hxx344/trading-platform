@@ -75,6 +75,8 @@ export interface UnwindOrderRecord {
   cancelNotSentSince: number | null;
   queries: number;
   unknownMissingReads: number;
+  exhausted?: boolean;
+  exhaustedAt?: number | null;
   note: string | null;
   preparedAt: number;
   sentAt: number | null;

@@ -334,3 +334,40 @@ test('执行器：实盘环境接受真实 ASTER 划转、ADL 与持仓连接器
     assert.throws(() => createExecutor({ store: h.store, connectors: [], positions: trading }), refused);
   } finally { h.dispose(); }
 });
+
+test('ASTER 签名串行队列：同 API 钱包并发签名严格排队避免 nonce 乱序，取消排队不占额度', async () => {
+  const { fake, budget, transfers, trading } = setup({ limit: 600, reserve: 0 });
+  fake.risk.set(LONG.user, []);
+  fake.openOrders.set(LONG.user, []);
+  const trace: string[] = [];
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>(resolve => {
+    fake.script('GET /fapi/v3/positionRisk', async () => {
+      trace.push('pos-start');
+      resolve();
+      await new Promise<void>(done => { releaseFirst = done; });
+      trace.push('pos-end');
+      return json([]);
+    });
+  });
+
+  const p1 = trading.positions(LONG.user, { signal: signal() });
+  await firstEntered;
+  // Same signer: p2 MUST wait until p1 settles before entering fetch!
+  const p2 = trading.openOrdersFor(LONG.user, 'BTCUSDT', { signal: signal() }).then(() => { trace.push('open-end'); });
+  const abortedAc = new AbortController();
+  const p3 = trading.queryOrder(LONG.user, 'BTCUSDT', 'unw-missing', { signal: abortedAc.signal });
+  // Different signer (MAIN) runs immediately without waiting on LONG!
+  const pOther = transfers.subAccounts(MAIN.user, { signal: signal() }).then(() => { trace.push('main-end'); });
+  await pOther;
+  abortedAc.abort();
+  await assert.rejects(p3, kind('read-failed'));
+  assert.deepEqual(trace, ['pos-start', 'main-end']);
+  const usedBeforeRelease = budget.state().usedLastMinute;
+  releaseFirst();
+  await Promise.all([p1, p2]);
+  assert.deepEqual(trace, ['pos-start', 'main-end', 'pos-end', 'open-end']);
+  assert.deepEqual(fake.refused, []);
+  // Aborted p3 never charged budget weight (only p2 added weight 1).
+  assert.equal(budget.state().usedLastMinute, usedBeforeRelease + 1);
+});

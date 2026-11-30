@@ -115,7 +115,11 @@ export function limitOrderReport(data: unknown): LimitOrderReport {
   const row = record(data, '限价委托回报');
   const status = ORDER_STATUS[String(row.status)];
   if (!status) throw new ShapeError('委托状态无效');
+  const quantity = num(row.origQty, '委托数量', 'positive');
   const filledQuantity = num(row.executedQty, '成交数量');
+  if (cmp(filledQuantity, quantity) > 0) throw new ShapeError('成交数量超过委托数量');
+  if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('完全成交状态与成交数量不符');
+  if ((status === 'new' || status === 'rejected') && !isZero(filledQuantity)) throw new ShapeError('未成交状态不应包含成交数量');
   return {
     clientOrderId: typeof row.clientOrderId === 'string' ? row.clientOrderId : '',
     orderId: identifier(row.orderId, '交易所订单号'),
@@ -123,7 +127,7 @@ export function limitOrderReport(data: unknown): LimitOrderReport {
     side: sideOf(row.side),
     positionSide: positionSideOf(row.positionSide),
     price: price(row.price, '委托限价'),
-    quantity: num(row.origQty, '委托数量', 'positive'),
+    quantity,
     filledQuantity,
     averagePrice: isZero(filledQuantity) ? null : price(row.avgPrice, '成交均价'),
     status,
@@ -140,7 +144,11 @@ export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
   const status = ORDER_STATUS[String(order.X)];
   if (!status) return null;
   try {
+    const quantity = num(order.q, '委托数量', 'positive');
     const filledQuantity = num(order.z, '累计成交');
+    if (cmp(filledQuantity, quantity) > 0) return null;
+    if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) return null;
+    if ((status === 'new' || status === 'rejected') && !isZero(filledQuantity)) return null;
     const created = time(order.T ?? event.T ?? event.E ?? 0, '委托时间');
     const updated = Math.max(created, time(event.T ?? event.E ?? order.T ?? 0, '事件时间'));
     return {
@@ -150,7 +158,7 @@ export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
       side: sideOf(order.S),
       positionSide: positionSideOf(order.ps),
       price: price(order.p, '委托限价'),
-      quantity: num(order.q, '委托数量', 'positive'),
+      quantity,
       filledQuantity,
       averagePrice: isZero(filledQuantity) ? null : price(order.ap, '成交均价'),
       status,

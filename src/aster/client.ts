@@ -156,6 +156,33 @@ export function classify(reply: HttpReply & { retryAfter?: string | null }, reje
   return { kind: rejections.has(code) ? 'rejected' : 'unknown', code, message };
 }
 
+function waitAbortable(promise: Promise<void>, signal: AbortSignal, mutation: boolean): Promise<void> {
+  if (signal.aborted) return Promise.reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+    );
+  });
+}
+
 // ---- client ---------------------------------------------------------------------------------------
 export interface AsterClientOptions {
   budget: RequestBudget;
@@ -188,6 +215,8 @@ export class AsterClient {
   private readonly base: string;
   /** One nonce sequence for every signer of the process: strictly increasing, microseconds like the Python client. */
   private lastNonce = 0n;
+  /** Serializes signed HTTP calls per API wallet (`signer`) so nonces cannot arrive out of order over the network. */
+  private readonly signerQueues = new Map<string, Promise<void>>();
   constructor({ budget, fetchImpl, timeoutMs = 8_000, microseconds = () => BigInt(Date.now()) * 1000n + BigInt(Math.floor((performance.now() % 1) * 1000)), base = ASTER_REST }: AsterClientOptions) {
     this.budget = budget; this.fetchImpl = fetchImpl ?? ((url, init) => fetch(url, init)); this.timeoutMs = timeoutMs; this.microseconds = microseconds; this.base = base;
   }
@@ -209,17 +238,30 @@ export class AsterClient {
   async signed(credentials: AsterCredentials, request: SignedRequest, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<HttpReply & { retryAfter: string | null }> {
     const mutation = beforeSend !== undefined;
     if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
-    const refused = this.budget.take(request.weight, request.priority);
-    if (refused) throw new VenueError(mutation ? 'not-sent' : 'read-failed', refused);
-    let params: Record<string, string>;
-    try { params = this.sign(credentials, request); }
-    catch (error) { throw error instanceof VenueError ? error : new VenueError(mutation ? 'not-sent' : 'read-failed', '请求无法在本地签名，未发送'); }
-    const encoded = pythonUrlencode(params);
-    const get = request.method === 'GET';
-    return this.send({
-      url: `${this.base}${request.path}${get ? `?${encoded}` : ''}`, method: request.method,
-      headers: get ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' }, ...(get ? {} : { body: encoded }),
-    }, { signal, beforeSend });
+    const key = credentials.signer.toLowerCase();
+    const prev = this.signerQueues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const tail = prev.then(() => gate, () => gate);
+    this.signerQueues.set(key, tail);
+    try {
+      await waitAbortable(prev, signal, mutation);
+      if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
+      const refused = this.budget.take(request.weight, request.priority);
+      if (refused) throw new VenueError(mutation ? 'not-sent' : 'read-failed', refused);
+      let params: Record<string, string>;
+      try { params = this.sign(credentials, request); }
+      catch (error) { throw error instanceof VenueError ? error : new VenueError(mutation ? 'not-sent' : 'read-failed', '请求无法在本地签名，未发送'); }
+      const encoded = pythonUrlencode(params);
+      const get = request.method === 'GET';
+      return await this.send({
+        url: `${this.base}${request.path}${get ? `?${encoded}` : ''}`, method: request.method,
+        headers: get ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' }, ...(get ? {} : { body: encoded }),
+      }, { signal, beforeSend });
+    } finally {
+      release();
+      if (this.signerQueues.get(key) === tail) this.signerQueues.delete(key);
+    }
   }
 
   async public(path: string, params: Record<string, string>, weight: number, priority: Priority, signal: AbortSignal): Promise<HttpReply & { retryAfter: string | null }> {

@@ -163,6 +163,20 @@ test('双边错价报价：宽点差对称内缩、库存偏移追平、净敞�
   assert.equal(merged.buy?.quantity, '300.05');
   assert.equal(merged.sell?.quantity, '300.05');
   assert.equal(sub('300.05', merged.buy!.quantity), '0');
+
+  // Room clamped below minNotional while total remaining >= minNotional: hold leading side instead of sending -4164.
+  const lowRoom = computeQuotes({
+    ...xagRule,
+    extBid: '44.02',
+    extAsk: '44.10',
+    sellRemaining: '100',
+    buyRemaining: '149.95',
+    config: { ...baseConfig, maxImbalanceQty: '50', clipQty: '10' },
+  });
+  // netShift = 49.95 => sell room = 50 - 49.95 = 0.05 (0.05 * 44.1 = 2.205 < 5) => sell pauses!
+  assert.equal(lowRoom.sell, null);
+  assert.match(lowRoom.pauseReason.sell ?? '', /最小名义金额/);
+  assert.equal(lowRoom.buy?.quantity, '10');
 });
 
 test('改单迟滞判断：不利移动、踩线或间距冲突立即撤单；有利追价满最小挂单时长才撤', () => {

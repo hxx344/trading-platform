@@ -69,8 +69,12 @@ function ActiveTaskView({
   };
 
   const openOrders = orders.filter(o => !o.settled);
+  const spreadDigits = (() => {
+    const idx = task.tickSize.indexOf('.');
+    return idx >= 0 ? Math.min(8, Math.max(4, task.tickSize.length - idx - 1)) : 4;
+  })();
   const extSpread = task.market?.extBid && task.market?.extAsk
-    ? (Number(task.market.extAsk) - Number(task.market.extBid)).toFixed(4).replace(/\.?0+$/, '')
+    ? (Number(task.market.extAsk) - Number(task.market.extBid)).toFixed(spreadDigits).replace(/\.?0+$/, '')
     : '—';
 
   return <div className="unwind-active" data-unwind-task={task.id}>

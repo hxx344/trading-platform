@@ -178,10 +178,14 @@ const SEC_TEXT = /^\d+(?:\.\d{1,3})?$/;
 
 export function defaultUnwindDraft(candidate: UnwindCandidate | null): UnwindDraft {
   const smaller = candidate ? Math.min(Number(candidate.longQty), Number(candidate.shortQty)) : 0;
-  const clip = Number.isFinite(smaller) && smaller > 0
-    ? (smaller >= 5000 ? '300' : smaller >= 500 ? '50' : String(Math.max(1, Math.floor(smaller / 5))))
-    : '100';
-  const maxImb = String(Number(clip) * 2);
+  let clip = '100';
+  if (Number.isFinite(smaller) && smaller > 0) {
+    if (smaller >= 5000) clip = '300';
+    else if (smaller >= 500) clip = '50';
+    else if (smaller >= 5) clip = String(Math.max(1, Math.floor(smaller / 5)));
+    else clip = Number((smaller / 5).toFixed(4)).toString();
+  }
+  const maxImb = Number((Number(clip) * 2).toFixed(8)).toString();
   return {
     symbol: candidate?.symbol ?? '',
     mode: 'flatten',

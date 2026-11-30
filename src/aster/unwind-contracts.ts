@@ -165,6 +165,12 @@ function pickClipQuantity(
       if (cmp(merged, rule.minQuantity) >= 0 && cmp(merged, cap) <= 0) qty = merged;
     }
   }
+  // Never emit an order clamped below minNotional by tight imbalance room while overall remaining is still tradable.
+  if (!isZero(rule.minNotional) && cmp(mul(qty, refPrice), rule.minNotional) < 0) {
+    if (cmp(mul(min(remaining, rule.maxQuantity), refPrice), rule.minNotional) >= 0 && cmp(room, remaining) < 0) {
+      return { qty: null, reason: '净敞口接近上限（可用额度不足最小名义金额），等待对侧追平' };
+    }
+  }
   return { qty, reason: null };
 }
 

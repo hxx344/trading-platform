@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AsterClient, RequestBudget } from '../src/aster/client.ts';
-import { AsterOrderError, AsterTradingConnector } from '../src/aster/trading.ts';
+import { AsterOrderError, AsterTradingConnector, limitOrderReport, orderStreamUpdate } from '../src/aster/trading.ts';
 import { createAsterUnwind } from '../src/aster/unwind.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createExecutorServer } from '../src/http.ts';
@@ -501,12 +501,48 @@ test('有界未知恢复（L039/L091/L093/L212）：超时未知阻塞发新单�
     const haltedState = engine.views.state('xau').activeTask!;
     assert.equal(haltedState.status, 'halted');
     assert.match(haltedState.reason ?? '', /持仓从 .* 降至/);
+    // Passive read-only check resets cleanly and clicking cancel on halted task once book cleared closes task.
+    ctx.fake.bookOrders.clear();
+    ctx.fake.syncOpenOrders();
+    ctx.advance(35_000);
+    await engine.tick(); // passive reconcile observes vanished order -> keeps halted until operator cancels
+    engine.views.cancel(haltedState.id, { requestId: randomUUID() }, SESSION);
+    await engine.tick(); // 1st -2013 read after cancel reset
+    ctx.advance(1_500);
+    await engine.tick(); // 2nd -2013 read + openOrders check settles cleanly to canceled
+    assert.equal(engine.views.state('xau').activeTask, null);
+    assert.equal(engine.views.state('xau').recentTasks[0]!.status, 'canceled');
   } finally {
     engine.close();
     ctx.cleanup();
   }
 
-  // Test unknown > 120s timeout when order stays unconfirmable or stuck openOrders check.
+  // Test unknownMissingReads reset on non-budget intermediate read error (L093) + >120s timeout halt.
+  const l093 = setupUnwind();
+  const l093Engine = l093.makeEngine();
+  try {
+    const p0 = await l093Engine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200' }, SESSION);
+    l093Engine.views.start({ requestId: randomUUID(), previewId: p0.previewId }, SESSION);
+    l093.fake.script('POST /fapi/v3/order', () => json({ code: -1000, msg: 'unknown' }, 503));
+    await l093Engine.tick();
+    const u0 = l093Engine.views.state('xau').activeOrders.find(o => o.state === 'unknown')!;
+    // 1st -2013 read (before 15s) -> unknownMissingReads increments to 1.
+    l093.advance(16_000);
+    // Simulate a non-budget read error before the 2nd read: missing count must reset!
+    l093.fake.script('GET /fapi/v3/order', () => json({ code: -1000, msg: 'temp read error' }, 500));
+    await l093Engine.tick();
+    // Next tick returns -2013: only 1 consecutive missing read since reset, so MUST NOT settle not-created yet!
+    await l093Engine.tick();
+    assert.equal(l093Engine.views.state('xau').activeOrders.find(o => o.clientOrderId === u0.clientOrderId)!.state, 'unknown');
+    // 2nd consecutive -2013 read settles cleanly.
+    await l093Engine.tick();
+    assert.equal(l093Engine.views.state('xau').activeOrders.find(o => o.clientOrderId === u0.clientOrderId)!.state, 'not-created');
+  } finally {
+    l093Engine.close();
+    l093.cleanup();
+  }
+
+  // Test unknown > 120s timeout when order stays unconfirmable, and verify NO repeat 1s retries or alerts after halted!
   const tmo = setupUnwind();
   const tmoEngine = tmo.makeEngine();
   try {
@@ -515,19 +551,23 @@ test('有界未知恢复（L039/L091/L093/L212）：超时未知阻塞发新单�
     tmo.fake.script('POST /fapi/v3/order', () => json({ code: -1000, msg: 'unknown' }, 503));
     await tmoEngine.tick();
     tmo.advance(125_000);
-    // Keep returning -2013 for 1st read while openOrders still lists nothing OR script openOrders to return 500 once?
-    // Even simpler: reads=1 (< UNKNOWN_MISSING_READS=2) while age >= 120_000ms triggers UNKNOWN_MAX_AGE_MS halt directly!
     await tmoEngine.tick();
     const tmoTask = tmoEngine.views.state('xau').activeTask!;
     assert.equal(tmoTask.status, 'halted');
     assert.match(tmoTask.reason ?? '', /超过 120 秒/);
+    const notifCount = tmo.notifications.length;
+    const queriesBefore = tmo.fake.calls.filter(c => c.method === 'GET' && c.path === '/fapi/v3/order').length;
+    tmo.advance(3_000);
+    await tmoEngine.tick();
+    assert.equal(tmo.notifications.length, notifCount);
+    assert.equal(tmo.fake.calls.filter(c => c.method === 'GET' && c.path === '/fapi/v3/order').length, queriesBefore);
   } finally {
     tmoEngine.close();
     tmo.cleanup();
   }
 });
 
-test('撤单连续失败达上限暂停告警', async () => {
+test('撤单连续失败达上限暂停告警后不再每轮重发 DELETE 或刷屏通知，且清退后可正常结束', async () => {
   const ctx = setupUnwind();
   const engine = ctx.makeEngine();
   try {
@@ -547,9 +587,140 @@ test('撤单连续失败达上限暂停告警', async () => {
     assert.equal(task.status, 'halted');
     assert.match(task.reason ?? '', /连续撤单失败 5 次/);
     assert.ok(ctx.notifications.some(n => n.includes('连续撤单失败')));
+
+    // Next 2 ticks must NOT send additional DELETE for exhausted canceling order and must NOT duplicate Feishu alerts.
+    const deletesBefore = ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length;
+    const notifsBefore = ctx.notifications.length;
+    ctx.advance(3_500);
+    await engine.tick();
+    ctx.advance(3_500);
+    await engine.tick();
+    assert.equal(ctx.fake.calls.filter(c => c.method === 'DELETE' && c.path === '/fapi/v3/order').length, deletesBefore);
+    assert.equal(ctx.notifications.length, notifsBefore);
   } finally {
     engine.close();
     ctx.cleanup();
+  }
+});
+
+test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈不再超发、refreshScene 撕裂防护、对锁暂停与超量回报拦截', async () => {
+  // 1. Report validation (L212): rejects overfill executedQty > origQty and mismatched FILLED qty.
+  assert.throws(() => limitOrderReport({
+    clientOrderId: 'unw-1', orderId: 1, symbol: 'XAGUSD1', side: 'BUY', positionSide: 'SHORT',
+    price: '44', origQty: '10', executedQty: '12', avgPrice: '44', status: 'PARTIALLY_FILLED', updateTime: NOW,
+  }), /成交数量超过委托数量/);
+  assert.throws(() => limitOrderReport({
+    clientOrderId: 'unw-1', orderId: 1, symbol: 'XAGUSD1', side: 'BUY', positionSide: 'SHORT',
+    price: '44', origQty: '10', executedQty: '5', avgPrice: '44', status: 'FILLED', updateTime: NOW,
+  }), /完全成交状态/);
+  assert.equal(orderStreamUpdate({
+    e: 'ORDER_TRADE_UPDATE', E: NOW, T: NOW,
+    o: { c: 'unw-1', i: 1, s: 'XAGUSD1', S: 'BUY', ps: 'SHORT', p: '44', q: '10', z: '11', ap: '44', X: 'FILLED', T: NOW },
+  }), null);
+
+  // 2. P0: WS fills the remaining target WHILE `await trading.depth()` is in flight -> MUST NOT overshoot symmetric target!
+  const p0 = setupUnwind();
+  p0.fake.posLong = '100';
+  p0.fake.posShort = '100';
+  p0.fake.syncPositions();
+  const p0Engine = p0.makeEngine();
+  try {
+    await assert.rejects(p0Engine.views.preview({
+      pairId: 'xau', symbol: 'XAGUSD1', mode: 'flatten', targetQty: null,
+      clipQty: '0.05', maxImbalanceQty: '10', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3_000,
+    }, SESSION), /不足交易所最小要求/);
+
+    const prev = await p0Engine.views.preview({
+      pairId: 'xau', symbol: 'XAGUSD1', mode: 'symmetric', targetQty: '50',
+      clipQty: '50', maxImbalanceQty: '50', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3_000,
+    }, SESSION);
+    p0Engine.views.start({ requestId: randomUUID(), previewId: prev.previewId }, SESSION);
+    await p0Engine.tick();
+    const sellOrd = p0Engine.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+
+    // On next tick, during GET /depth, push WS FILLED for sellOrd (target 50 reached!).
+    p0.fake.script('GET /fapi/v3/depth', () => {
+      const f = p0.fake.fillRestingOrder(sellOrd.clientOrderId, sellOrd.quantity, sellOrd.price);
+      p0.trading.push(LONG.user, {
+        e: 'ORDER_TRADE_UPDATE', E: p0.fake.clockNow, T: p0.fake.clockNow,
+        o: { c: f.clientOrderId, i: f.orderId, s: f.symbol, S: f.side, ps: f.positionSide, p: f.price, q: f.origQty, z: f.executedQty, ap: f.avgPrice, X: 'FILLED', T: p0.fake.clockNow },
+      });
+      return json({ lastUpdateId: 200, T: p0.fake.clockNow, bids: [['44.02', '2000']], asks: [['44.10', '2000']] });
+    });
+    const postBefore = p0.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    p0.advance(3_500);
+    await p0Engine.tick();
+    // Engine MUST abort placement on that round so sellLong is NOT over-closed past 50!
+    assert.equal(p0.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBefore);
+    p0.advance(3_500);
+    await p0Engine.tick();
+    assert.equal(p0Engine.views.state('xau').activeTask!.sellLong.filledQty, '50');
+
+    // Also verify P0 during Phase A cancelOneOrder: WS fills an order during cancel -> MUST abort Phase B placement!
+    const buyOrd = p0Engine.views.state('xau').activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+    p0.fake.extBid = '44.01'; // push adverse or jump so buyOrd triggers cancel in Phase A
+    p0.fake.extAsk = '44.10';
+    p0.fake.script('DELETE /fapi/v3/order', () => {
+      const f = p0.fake.fillRestingOrder(buyOrd.clientOrderId, buyOrd.quantity, buyOrd.price);
+      p0.trading.push(SHORT.user, {
+        e: 'ORDER_TRADE_UPDATE', E: p0.fake.clockNow, T: p0.fake.clockNow,
+        o: { c: f.clientOrderId, i: f.orderId, s: f.symbol, S: f.side, ps: f.positionSide, p: f.price, q: f.origQty, z: f.executedQty, ap: f.avgPrice, X: 'FILLED', T: p0.fake.clockNow },
+      });
+      return json({ code: -2011, msg: 'Unknown order sent.' }, 400);
+    });
+    const postBeforeCancelRace = p0.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+    p0.advance(3_500);
+    await p0Engine.tick();
+    assert.equal(p0.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length, postBeforeCancelRace);
+  } finally {
+    p0Engine.close();
+    p0.cleanup();
+  }
+
+  // 3. P1: WS fill arrives WHILE refreshScene reads stale pre-fill positionRisk -> must NOT tear filledAtActualQty & false-halt unknown!
+  const p1 = setupUnwind();
+  const p1Engine = p1.makeEngine();
+  try {
+    const pv = await p1Engine.views.preview({ ...DEFAULT_BODY, clipQty: '100', maxImbalanceQty: '200' }, SESSION);
+    p1Engine.views.start({ requestId: randomUUID(), previewId: pv.previewId }, SESSION);
+    await p1Engine.tick();
+    const s1 = p1Engine.views.state('xau').activeOrders.find(o => o.leg === 'sellLong' && o.state === 'open')!;
+
+    p1.advance(16_000); // trigger SCENE_REFRESH_MS
+    // When GET positionRisk runs for LONG inside refreshScene, it returns pre-fill qty AND WS pushes fill immediately after!
+    p1.fake.script('GET /fapi/v3/positionRisk', () => {
+      const preFill = [{ symbol: 'XAGUSD1', positionSide: 'LONG', amount: p1.fake.posLong, positionAmt: p1.fake.posLong, entryPrice: '43.78', markPrice: '44.05', unRealizedProfit: '350', updateTime: p1.fake.clockNow }];
+      const f = p1.fake.fillRestingOrder(s1.clientOrderId, s1.quantity, s1.price);
+      p1.trading.push(LONG.user, {
+        e: 'ORDER_TRADE_UPDATE', E: p1.fake.clockNow, T: p1.fake.clockNow,
+        o: { c: f.clientOrderId, i: f.orderId, s: f.symbol, S: f.side, ps: f.positionSide, p: f.price, q: f.origQty, z: f.executedQty, ap: f.avgPrice, X: 'FILLED', T: p1.fake.clockNow },
+      });
+      return json(preFill);
+    });
+    await p1Engine.tick();
+    // Scene must re-read cleanly on next tick and place replacement without corrupting filledAtActualQty!
+    p1.advance(1_500);
+    p1.fake.script('POST /fapi/v3/order', () => json({ code: -1000, msg: 'unknown' }, 503));
+    await p1Engine.tick();
+    const unk = p1Engine.views.state('xau').activeOrders.find(o => o.state === 'unknown')!;
+    assert.ok(unk);
+    p1.advance(3_000);
+    await p1Engine.tick();
+    p1.advance(16_000);
+    await p1Engine.tick();
+    assert.equal(p1Engine.views.state('xau').activeOrders.find(o => o.clientOrderId === unk.clientOrderId)!.state, 'not-created');
+
+    // Runtime bidirectional lock added on sub-account halts cleanly on next scene refresh!
+    p1.fake.ambiguousSideA = true;
+    p1.fake.syncPositions();
+    p1.advance(16_000);
+    await p1Engine.tick();
+    const locked = p1Engine.views.state('xau').activeTask!;
+    assert.equal(locked.status, 'halted');
+    assert.match(locked.reason ?? '', /双向对锁/);
+  } finally {
+    p1Engine.close();
+    p1.cleanup();
   }
 });
 

@@ -143,6 +143,59 @@ test('Entropy 授权限流后自动重查；较早的成功不能覆盖较新的
   } finally { engine.close(); }
 });
 
+test('Entropy 下单复用 60 秒内的授权核对：命中不查询、核对在途照发、拒绝与过期与移除凭据立即拦下已准备的单', async t => {
+  const dir = temp(t, 'dex-agent-cache-'), store = openVarLighterStore(path.join(dir, 'state.sqlite')), keys = createLiveKeysStore(dir);
+  keys.set('entropy', entropy());
+  let entered!: () => void, release!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+  let time = 1_000, calls = 0, mode: 'ok' | 'slow' | 'deny' = 'ok';
+  const engine = createVarLighterEngine({ store, liveKeys: keys, now: () => time, signerProblem: () => null, fetchImpl: async (_url, init) => {
+    const req = JSON.parse(String(init.body));
+    if (req.type === 'userRole') {
+      calls++;
+      if (mode === 'deny') return Response.json({ role: 'missing' });
+      if (mode === 'slow') { entered(); await gate; }
+    }
+    return agentResponse(req.type, ADDRESS) ?? assert.fail('仅允许离线授权核对');
+  } });
+  const forward = localDexForward(varLighterViews({ engine, error: null }), () => {});
+  const enable = () => forward.page({ method: 'POST', path: 'live/settings', query: [], body: { on: true, pairs: ['lighter:NVDA|entropy:NVDA'] } });
+  try {
+    assert.equal((await enable()).status, 200);
+    assert.equal(calls, 1);
+    const prepared = await engine.entropyAgentGuard();
+    time += 10_000;
+    (await engine.entropyAgentGuard())();
+    prepared();
+    assert.equal(calls, 1, '60 秒内下单不再查询授权');
+    mode = 'slow';
+    const earlier = enable(); await waiting;
+    prepared();
+    (await engine.entropyAgentGuard())();
+    assert.equal(calls, 2, '核对在途时已准备的单照发，取守卫也不等它');
+    mode = 'deny';
+    assert.equal((await enable()).status, 400);
+    assert.throws(prepared, /失效或过期/, '较新的拒绝立即拦下已准备的单');
+    release(); assert.equal((await earlier).status, 409);
+    assert.throws(prepared, /失效或过期/, '被取代的较早成功不能恢复');
+    await assert.rejects(engine.entropyAgentGuard());
+    mode = 'ok'; time += 61_000;
+    assert.equal((await enable()).status, 200);
+    const fresh = await engine.entropyAgentGuard();
+    fresh();
+    time += 60_000;
+    assert.throws(fresh, /失效或过期/, '满 60 秒的结果不再放行');
+    const before = calls;
+    const renewed = await engine.entropyAgentGuard();
+    renewed();
+    assert.equal(calls, before + 1, '过期后下单当场重新核对');
+    await engine.views.liveSettings({ on: false });
+    await engine.views.liveKeysRemove({ venue: 'entropy' });
+    assert.equal(keys.read().keys.entropy, undefined);
+    assert.throws(renewed, /失效或过期/, '移除凭据后已准备的单不发');
+  } finally { engine.close(); }
+});
+
 test('实盘凭据：Lighter 字段严格解析，API 密钥编号与账户编号的保留值被拒', t => {
   const store = createLiveKeysStore(temp(t, 'dex-livekeys-a-'));
   const bad: [string, unknown, RegExp][] = [

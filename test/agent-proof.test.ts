@@ -105,7 +105,7 @@ test('没有可用结果时等同一凭据在途的那次，不重复核对', as
   assert.equal(s.cache.needsRefresh(key), true);
 });
 
-test('在途的是别的凭据时当场核对；计龄按核对发出前的时刻（时钟回拨不算新鲜）', async () => {
+test('在途的是别的凭据时当场核对；记录时刻晚于此刻（时钟回拨）不算新鲜', async () => {
   const s = setup(), key = s.state.key!;
   s.cache.track({ id: 'other' }, new Promise(() => {}));
   void s.cache.acquire(key, s.start, s.refresh);

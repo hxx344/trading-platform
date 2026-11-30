@@ -76,6 +76,8 @@ export const LOST_MS = 30 * 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Entropy 下单复用授权核对结果的时限与后台补核间隔（docs/dexspread.md 第 34 节）。 */
 const AGENT_FRESH_MS = 60_000, AGENT_REFRESH_MS = 30_000;
+/** 后台补核的检查间隔，明显小于 AGENT_REFRESH_MS，免得定时器相位让结果在补核前就过期（L049）。 */
+const AGENT_TICK_MS = 5_000;
 /** 参数里最多保存这么多个配对键（含已停用的）。 */
 const MAX_SAVED_SYMBOLS = 500;
 /** 手动配对上限。 */
@@ -612,12 +614,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
   /** 下单与对冲资格检查用：先用记住的结果（必要时后台补核），否则等在途的那次，再否则当场核对。 */
   const checkEntropy = (key: EntropyKey, signal: AbortSignal) =>
     agentProofs.acquire(key, () => startAgentCheck(key, signal).verified, () => refreshAgentProof(key));
+  /** 配对键是否含 Entropy 腿。 */
+  const pairUsesEntropy = (k: unknown) => { const p = typeof k === 'string' ? parsePairKey(k) : null; return p?.a.venue === 'entropy' || p?.b.venue === 'entropy'; };
+  /** 现在是否会有 Entropy 下单：实盘开着且配对含 Entropy 腿，或 Entropy 腿上有持仓，或 Entropy 正在测速。 */
+  function entropyOrdersExpected(): boolean {
+    if (orderBencher?.activeVenue() === 'entropy') return true;
+    if (!liveTrader) return false;
+    const settings = liveTrader.settings();
+    return (settings.on && settings.pairs.some(pairUsesEntropy)) || liveTrader.active().some(p => pairUsesEntropy(p.symbol));
+  }
   const agentRefreshTimer = setInterval(() => {
     const key = liveKeys?.read().keys.entropy;
     if (!key || traders || !running) return;
-    const needed = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0 || orderBencher?.activeVenue() === 'entropy';
-    if (needed) refreshAgentProof(key);
-  }, AGENT_REFRESH_MS);
+    if (entropyOrdersExpected()) refreshAgentProof(key);
+  }, AGENT_TICK_MS);
   agentRefreshTimer.unref?.();
   function venueProblem(venue: KeyVenue): string | null {
     if (venue !== 'entropy') return signerProblem();
@@ -820,7 +830,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     const current = liveOf().settings();
     if (!isObject(body) || body.on === false || (body.on !== true && !(current.on && 'pairs' in body))) return commitLiveSettings(body);
     const pairs = Array.isArray(body.pairs) ? body.pairs : current.pairs;
-    const usesEntropy = pairs.some(k => { const p = typeof k === 'string' ? parsePairKey(k) : null; return p?.a.venue === 'entropy' || p?.b.venue === 'entropy'; });
+    const usesEntropy = pairs.some(pairUsesEntropy);
     const key = liveKeys!.read().keys.entropy;
     if (!usesEntropy && (pairs.length || !key)) return commitLiveSettings(body);
     if (!key) return reject('invalid_keys', '启用 Entropy 配对前请录入原账户的 API 钱包');
@@ -2456,6 +2466,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
     startStreams(): void { running = true; syncStreams(); },
     pollVar, refreshCatalog, refreshDepth, sampleLive, refreshAccounts, refreshAccountHistory,
     syncEntropyCost: () => entropyCost.sync(true),
+    /** 测试用：按下单路径取现用 Entropy 凭据的发送守卫（缓存命中不再核对，docs/dexspread.md 第 34 节）。 */
+    entropyAgentGuard(): Promise<() => void> {
+      const key = liveKeys?.read().keys.entropy;
+      return key ? checkEntropy(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)) : Promise.reject(new Error('没有 Entropy 凭据'));
+    },
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,

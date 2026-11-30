@@ -118,24 +118,41 @@ fail() { restore_import || true; printf '安装失败：%s\n' "$*" >&2; exit 1; 
 import_backup=''
 backup_dir=''
 restore_failed=0
+dex_keys_applied=0
 # What the backup undoes, for the messages: 导入, 设置密码 or both.
 backup_what=''
 interrupted=0
+replace_saved_file() { # private source (absent means remove), destination in a trusted directory
+  local source=$1 dest=$2 temporary
+  if [[ ! -f "$source" ]]; then rm -f -- "$dest"; return; fi
+  temporary=$(mktemp "${dest%/*}/.restore.XXXXXXXX") || return 1
+  if cp --preserve=all -- "$source" "$temporary" && sync "$temporary" && mv -Tf -- "$temporary" "$dest"; then return 0; fi
+  rm -f -- "$temporary" || true
+  return 1
+}
+mark_dex_restart() {
+  if [[ "$TEST_MODE" != 1 && ( -f "$STATE/dex" || -f "$candidate/dex" ) ]]; then
+    : >"$APP_DIR/.restarting-dex" && sync "$APP_DIR/.restarting-dex" "$APP_DIR" || return 1
+  fi
+}
 restore_import() {
-  [[ -n "$import_backup" ]] || return 0
-  local name temporary failed=()
-  while IFS= read -r name; do
-    if [[ -f "$import_backup/$name" ]]; then
-      temporary=$(mktemp "$CONF_DIR/.restore.XXXXXXXX") || { failed+=("$name"); continue; }
-      if ! cp --preserve=all -- "$import_backup/$name" "$temporary" || ! sync "$temporary" ||
-          ! mv -Tf -- "$temporary" "$CONF_DIR/$name"; then
-        failed+=("$name")
-        rm -f -- "$temporary" || true
-      fi
-    else rm -f -- "$CONF_DIR/$name" || failed+=("$name"); fi
-  done <"$import_backup/.files"
-  sync "$CONF_DIR" || failed+=("$CONF_DIR")
-  import_backup=''
+  [[ -n "$import_backup" || "$dex_keys_applied" == 1 ]] || return 0
+  local name failed=()
+  if [[ -n "$import_backup" ]]; then
+    while IFS= read -r name; do
+      replace_saved_file "$import_backup/$name" "$CONF_DIR/$name" || failed+=("$name")
+    done <"$import_backup/.files"
+    sync "$CONF_DIR" || failed+=("$CONF_DIR")
+    import_backup=''
+  fi
+  if ((dex_keys_applied)); then
+    # The candidate DEX may already have started before a later component failed.
+    mark_dex_restart || failed+=('DEX 重启标记')
+    if ((!dex_had_keys)) || [[ -f "$backup_dir/.dex-keys.original" ]]; then
+      replace_saved_file "$backup_dir/.dex-keys.original" "$DEX_KEYS_FILE" && sync "$DEX_CONF_DIR" || failed+=("$DEX_KEYS_FILE")
+    else failed+=("$backup_dir/.dex-keys.original"); fi
+    dex_keys_applied=0
+  fi
   if ((${#failed[@]} == 0)); then log "已恢复${backup_what}前的配置文件。"; return 0; fi
   restore_failed=1
   printf '恢复%s前的配置失败：%s。完整原件及文件清单已保留在 %s，请以 root 检查并恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
@@ -143,7 +160,10 @@ restore_import() {
 }
 usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
+# TP_PAGE_UPGRADE_GUARD=1
+# A verified installer with this capability enforces --upgrade-from under .install.lock.
 version=''
+upgrade_from=''
 package_dir=''
 import_workbench=0
 workbench_data=''
@@ -206,6 +226,7 @@ while (($#)); do
     --mev-executor) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_executor=$2; shift 2 ;;
     --mev-owner) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_owner=$2; shift 2 ;;
     --version) [[ $# -ge 2 ]] || usage 2; version=$2; shift 2 ;;
+    --upgrade-from) [[ $# -ge 2 && -n "$2" ]] || usage 2; upgrade_from=$2; shift 2 ;;
     --package) [[ $# -ge 2 ]] || usage 2; package_dir=$2; shift 2 ;;
     -h|--help) usage 0 ;;
     *) printf '未知参数：%s\n' "$1" >&2; usage 2 ;;
@@ -213,6 +234,7 @@ while (($#)); do
 done
 [[ -z "$version" || "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '--version 须形如 v0.1.0'
 [[ -z "$version" || -z "$package_dir" ]] || fail '--version 与 --package 只能二选一'
+[[ -z "$upgrade_from" || ( -n "$version" && "$upgrade_from" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ) ]] || fail '页面升级须同时指定有效的起始版本与目标版本'
 ((import_workbench)) || [[ -z "$workbench_data$import_pairs" ]] || fail '--workbench-data 与 --pairs 须和 --import-workbench 一起使用'
 ((import_workbench || !import_oil)) || fail '--oil 须和 --import-workbench 一起使用'
 ((import_workbench || !import_options)) || fail '--options 须和 --import-workbench 一起使用'
@@ -342,6 +364,12 @@ skipped=()
 as_root_dir "$APP_DIR" 755
 exec 9>"$APP_DIR/.install.lock"
 flock -n 9 || fail '另一个安装进程正在运行。'
+if [[ -n "$upgrade_from" ]]; then
+  locked_version=''
+  if [[ -f "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi
+  [[ "$locked_version" == "$upgrade_from" ]] || fail "确认更新时为 $upgrade_from，当前版本为 ${locked_version:-未知}，请重新确认"
+  printf '%s\n' "$upgrade_from" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
+fi
 work_dir=$(mktemp -d)
 # An exit that bypasses fail (set -e, a signal) still puts imported files back before the backup goes with work_dir;
 # the backup is cleared only once the service runs on them. A signal becomes an exit, so the EXIT trap runs.
@@ -413,6 +441,10 @@ else
   mv "$release_dir.staging" "$release_dir"
 fi
 new_version=$(head -n1 "$release_dir/VERSION")
+if [[ -n "$upgrade_from" ]]; then
+  read -r packaged_version _ <<<"$new_version"
+  [[ "$packaged_version" == "$version" ]] || fail "程序包版本 $packaged_version 与页面确认的 $version 不一致"
+fi
 read_value() { if [[ -f "$1" ]]; then cat "$1"; fi; }
 split=0
 if [[ -e "$release_dir/src/control" || -e "$release_dir/deploy/$CONTROL.service" || -e "$release_dir/.control-sha256" ]]; then
@@ -668,12 +700,15 @@ select_managed_secret
 
 # The originals stay behind a root-only directory on persistent storage. A manifest entry without
 # a matching file means the original was absent. Ownership and permissions are part of the backup.
-backup_names() {
-  local what=$1 name; shift
+ensure_backup_dir() {
   if [[ -z "$backup_dir" ]]; then
     backup_dir=$(mktemp -d "$APP_DIR/.config-recovery.XXXXXXXX") || fail '无法创建私有配置恢复目录'
     : >"$backup_dir/.files"
   fi
+}
+backup_names() {
+  local what=$1 name; shift
+  ensure_backup_dir
   for name in "$@"; do
     [[ -n "$name" ]] || continue
     if grep -Fxq -- "$name" "$backup_dir/.files"; then continue; fi
@@ -845,20 +880,31 @@ if ((mev_change)); then
   fi
   mev_input=''
 fi
-# Venue accounts for DEX live trading (docs/dexspread.md 12.13). The file lives in a root-owned directory the service
-# account cannot write, so root may write it by path (L201). Its digest is part of the DEX component key below, so a
-# change restarts only the DEX service.
+# Plan against a private copy. The running DEX invalidates its accounts on any change to the live inode.
+dex_candidate="$DEX_KEYS_FILE"
+dex_keys_changed=0
+dex_had_keys=0
 if ((dex_keys_change)); then
-  if ((unset_dex_keys)); then
-    # Removal needs nothing from the release: a rollback target without the helper must still be able to drop the file.
-    if [[ -e "$DEX_KEYS_FILE" || -L "$DEX_KEYS_FILE" ]]; then rm -f "$DEX_KEYS_FILE" || fail '去掉 DEX 价差场所账户失败'; changes+=('DEX 价差场所账户已去掉'); else skipped+=('DEX 价差场所账户（本来就没有）'); fi
-  else
+  dex_candidate="$work_dir/dex-keys.next"
+  if [[ -e "$DEX_CONF_DIR" || -L "$DEX_CONF_DIR" ]]; then
+    [[ -d "$DEX_CONF_DIR" && ! -L "$DEX_CONF_DIR" && "$(stat -c %u -- "$DEX_CONF_DIR")" == "$(id -u)" ]] &&
+      (( (8#$(stat -c %a -- "$DEX_CONF_DIR") & 0022) == 0 )) || fail 'DEX 账户目录须由安装账户所有且组和其他人不可写'
+  fi
+  plain_or_absent "$DEX_KEYS_FILE" || fail 'DEX 场所账户须为单链接普通文件'
+  if [[ -f "$DEX_KEYS_FILE" ]]; then
+    [[ "$(stat -c %u -- "$DEX_KEYS_FILE")" == "$(id -u)" ]] || fail 'DEX 场所账户文件须由安装账户所有'
+    dex_had_keys=1
+  fi
+  if ((set_dex_keys)); then
     [[ -f "$release_dir/src/dex/keys-setup.ts" ]] || fail "版本 $new_version 不支持录入 DEX 价差场所账户，请用最新版本"
-    as_root_dir "$DEX_CONF_DIR" 755
-    dex_keys_out=$(printf '%s\n' "$dex_keys_input" | (cd / && "$NODE_BIN" "$release_dir/src/dex/keys-setup.ts" --file "$DEX_KEYS_FILE" 9>&-)) || fail '录入 DEX 价差场所账户失败'
-    # The helper creates the file 0600. Nothing here may touch an unchanged file: the running service compares its ctime,
-    # and an unchanged digest means no restart, so even a no-op chmod would leave it refusing the accounts.
-    log "$dex_keys_out"
+    if ((dex_had_keys)); then
+      [[ $(stat -c %s -- "$DEX_KEYS_FILE") -le 16384 ]] || fail 'DEX 场所账户文件过大'
+      install -m 600 -- "$DEX_KEYS_FILE" "$dex_candidate" || fail '无法准备 DEX 场所账户副本'
+    fi
+    dex_keys_out=$(printf '%s\n' "$dex_keys_input" | (cd / && "$NODE_BIN" "$release_dir/src/dex/keys-setup.ts" --file "$dex_candidate" 9>&-)) || fail '录入 DEX 价差场所账户失败'
+  fi
+  if ((dex_had_keys)) || [[ -f "$dex_candidate" ]]; then
+    cmp -s -- "$dex_candidate" "$DEX_KEYS_FILE" || dex_keys_changed=1
   fi
   dex_keys_input=''
 fi
@@ -1000,11 +1046,6 @@ elif [[ -n "$previous_dir" ]]; then
 fi
 
 # ---- 5. 准备独立组件和页面版本 --------------------------------------------------------
-# The DEX spread module runs unless config.json says "varLighter": false; turning it on or off takes a rerun of this
-# script (docs/dexspread.md 11.9). Read as the service account, like the other configuration reads.
-dex_enabled=0
-if ((configured)) && as_service "$NODE_BIN" -e 'process.exitCode = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).varLighter === false ? 1 : 0' \
-    "$CONF_DIR/config.json" 2>/dev/null; then dex_enabled=1; fi
 FLOCK_BIN=$(command -v flock)
 render_to() {
   [[ -f "$1" ]] && sed -e "s|@NODE@|$NODE_BIN|g" -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@CONF_DIR@|$CONF_DIR|g" -e "s|@DATA_DIR@|$DATA_DIR|g" \
@@ -1014,7 +1055,10 @@ render_to() {
 # Build both forward and rollback records against the configuration that will actually remain on disk. The fixed
 # code pins survive page releases; public listen settings and the expected runtime config must match the same files.
 prepare_record() {
-  local target=$1 pins=$2 out=$3 name existing unit
+  local target=$1 pins=$2 out=$3 keys=$4 name existing unit dex_enabled=0
+  if ((configured)) && [[ -f "$target/.dex-sha256" ]]; then
+    dex_enabled=$(as_service "$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).varLighter === false ? 0 : 1)' "$CONF_DIR/config.json") || return 1
+  fi
   printf '%s\n' "$target" >"$out/current" || return 1
   render_to "$target/deploy/trading-platform.service" "$out/executor.service" || return 1
   if [[ -f "$target/.control-sha256" ]]; then
@@ -1052,7 +1096,7 @@ JS
       render_to "$target/deploy/$DEX.service" "$out/dex.service" || return 1
       # The venue accounts reach the service only at start, so a changed or removed file must restart it.
       { printf '%s\n' "$node_identity"; cat "$target/.dex-sha256"; sha256sum <"$out/dex.service"; sha256sum <"$out/dex.env"
-        if [[ -f "$DEX_KEYS_FILE" ]]; then sha256sum <"$DEX_KEYS_FILE"; fi; } \
+        if [[ -f "$keys" ]]; then sha256sum <"$keys"; fi; } \
         | sha256sum | cut -d' ' -f1 >"$out/dex-key" || return 1
     fi
   fi
@@ -1075,7 +1119,23 @@ JS
   done
   if [[ ! -f "$out/control-proxy.env" ]]; then project_environment "$out" || return 1; fi
 }
-prepare_record "$release_dir" "$STATE" "$candidate" || fail '无法准备所选版本的服务单元与生效配置，未切换版本。'
+prepare_record "$release_dir" "$STATE" "$candidate" "$dex_candidate" || fail '无法准备所选版本的服务单元与生效配置，未切换版本。'
+if ((dex_keys_changed)); then
+  ensure_backup_dir
+  if ((dex_had_keys)); then
+    cp --preserve=all -- "$DEX_KEYS_FILE" "$backup_dir/.dex-keys.original" && sync "$backup_dir/.dex-keys.original" || fail '无法保存 DEX 场所账户原件'
+  fi
+  printf '%s\n%s\n' "$DEX_KEYS_FILE" "$dex_had_keys" >"$backup_dir/.dex-keys"
+  sync "$backup_dir/.dex-keys" "$backup_dir" "$APP_DIR" || fail '无法持久保存 DEX 场所账户原件'
+fi
+apply_dex_keys() {
+  ((dex_keys_changed)) || return 0
+  if [[ ! -d "$DEX_CONF_DIR" ]]; then as_root_dir "$DEX_CONF_DIR" 755 || return 1; fi
+  mark_dex_restart && replace_saved_file "$dex_candidate" "$DEX_KEYS_FILE" || return 1
+  dex_keys_applied=1
+  backup_what=${backup_what:+$backup_what与}设置DEX场所账户
+  sync "$DEX_CONF_DIR"
+}
 helper_changed=0
 arm_path() { # unit, description
   local unit=$1 what=$2
@@ -1102,7 +1162,7 @@ running_from() { # WorkingDirectory pins the real package of the running process
   local pid
   pid=$(systemctl show -p MainPID --value "$1") && [[ "$pid" =~ ^[1-9][0-9]*$ && "$(readlink "/proc/$pid/cwd")" == "$2" ]]
 }
-journal_tail() { steady journalctl -u "$SERVICE" -u "$CONTROL" -u "$MARKET" -u "$DEX" -n 40 --no-pager -o cat 2>/dev/null || true; }
+journal_tail() { if [[ "$TEST_MODE" != 1 ]]; then steady journalctl -u "$SERVICE" -u "$CONTROL" -u "$MARKET" -u "$DEX" -n 40 --no-pager -o cat 2>/dev/null || true; fi; }
 healthy_executor() {
   local expected_dir=$1 deadline=$((SECONDS + HEALTH_WAIT_S)) pid
   while ((SECONDS < deadline)); do
@@ -1367,10 +1427,18 @@ activate() {
 # Hold signals until either the candidate or its predecessor has been verified, including control-only reloads.
 trap 'interrupted=1; log "收到停止信号：版本正在切换，检查结束后再退出"' INT TERM HUP
 trap '' PIPE
-if activate "$candidate" "$STATE"; then
-  import_backup=''
+activate_candidate() {
+  apply_dex_keys && activate "$candidate" "$STATE" || return 1
   if [[ ! -d "$STATE" ]] || ! diff -qr "$candidate" "$STATE/" >/dev/null; then
-    save_record "$candidate" || fail '程序已启动，但无法保存部署状态；请重新执行安装。'
+    save_record "$candidate" || { log '无法保存候选部署状态，将恢复上一部署。'; return 1; }
+  fi
+}
+if activate_candidate; then
+  import_backup=''
+  dex_keys_applied=0
+  if ((set_dex_keys)); then log "$dex_keys_out"
+  elif ((unset_dex_keys)); then
+    if ((dex_keys_changed)); then changes+=('DEX 价差场所账户已去掉'); else skipped+=('DEX 价差场所账户（本来就没有）'); fi
   fi
   # Once more after the restart: the old process could have written the tokens back between its check that the file
   # is there and its rename (docs/mcp.md 8.4); the new process notices the file gone at its next request.
@@ -1389,7 +1457,7 @@ else
     mkdir -m 700 "$fallback" || fail '无法准备回退记录。'
     ensure_market_account "$previous_dir" || fail "新版本 $new_version 启动失败，上一版本 $previous_version 的行情账户未通过核验，无法重新启用。"
     ensure_dex_account "$previous_dir" || fail "新版本 $new_version 启动失败，上一版本 $previous_version 的 DEX 价差账户未通过核验，无法重新启用。"
-    if prepare_record "$previous_dir" "$STATE" "$fallback" && activate "$fallback" "$candidate"; then
+    if prepare_record "$previous_dir" "$STATE" "$fallback" "$DEX_KEYS_FILE" && activate "$fallback" "$candidate"; then
       save_record "$fallback" || fail '已切回上一版，但无法保存部署状态。'
       if ((set_password)); then rm -f "$DATA_DIR/read-token.json"; fi
       if [[ "$TEST_MODE" != 1 ]]; then ensure_import_path "$previous_dir"; fi

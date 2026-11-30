@@ -274,10 +274,10 @@ function helperLayout() {
   for (const path of [join(app, 'releases', 'old'), join(app, 'releases', 'new'), dir, data]) mkdirSync(path, { recursive: true });
   writeFileSync(join(app, 'releases', 'old', 'VERSION'), 'v0.49.1 abcdef123456\n');
   writeFileSync(join(app, 'releases', 'new', 'VERSION'), 'v0.50.0 0123456789ab\n');
-  symlinkSync(join(app, 'releases', 'old'), join(app, 'current'));
+  symlinkSync(join(app, 'releases', 'old'), join(app, 'current'), 'junction');
   const request = (version: string, at = Date.now()) => { const id = randomUUID(); writeFileSync(join(dir, UPDATE_REQUEST_FILE), JSON.stringify({ id, version, at }), { mode: 0o600 }); return id; };
-  const switchTo = (name: string) => { rmSync(join(app, 'current')); symlinkSync(join(app, 'releases', name), join(app, 'current')); };
-  const script = '#!/usr/bin/env bash\necho installed\n';
+  const switchTo = (name: string) => { rmSync(join(app, 'current')); symlinkSync(join(app, 'releases', name), join(app, 'current'), 'junction'); };
+  const script = readFileSync(new URL('../deploy/install.sh', import.meta.url), 'utf8');
   const sums = (text = script) => `${createHash('sha256').update(text).digest('hex')}  install.sh\n${'0'.repeat(64)}  trading-platform.tar.gz\n`;
   const download = (files: Record<string, string>) => (url: string, target: string) => {
     const name = url.split('/').at(-1)!;
@@ -287,16 +287,16 @@ function helperLayout() {
   return { root, app, dir, data, request, switchTo, script, sums, download, result: () => readUpdateResult(dir) };
 }
 
-test('在线更新助手：核对 install.sh 后以 --version 执行，成功写“已更新”并带输出', async () => {
+test('在线更新助手：核对 install.sh 后传入持锁升级条件，成功写“已更新”并带输出', async () => {
   const l = helperLayout();
   try {
     const id = l.request('v0.50.0');
-    const runs: { script: string; version: string; text: string }[] = [];
+    const runs: { args: string[]; appDir: string; text: string }[] = [];
     const handled = await runUpdateHelper({
       dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined,
       download: l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script }),
-      runInstaller: async (script, version, onLine) => {
-        runs.push({ script, version, text: readFileSync(script, 'utf8') });
+      runInstaller: async (script, args, onLine, appDir) => {
+        runs.push({ args, appDir, text: readFileSync(script, 'utf8') });
         const running = l.result();
         assert.equal(running?.phase, 'running');
         assert.equal(running?.step, 'install');
@@ -308,7 +308,8 @@ test('在线更新助手：核对 install.sh 后以 --version 执行，成功写
     });
     assert.equal(handled, true);
     assert.equal(runs.length, 1);
-    assert.equal(runs[0]!.version, 'v0.50.0');
+    assert.deepEqual(runs[0]!.args, ['--version', 'v0.50.0', '--upgrade-from', 'v0.49.1']);
+    assert.equal(runs[0]!.appDir, l.app);
     assert.equal(runs[0]!.text, l.script);
     const done = l.result();
     assert.equal(done?.id, id);
@@ -319,6 +320,50 @@ test('在线更新助手：核对 install.sh 后以 --version 执行，成功写
     assert.deepEqual(done?.output, ['下载程序包（版本 v0.50.0）。', '版本：v0.50.0'], '去掉了颜色控制符');
     assert.equal(existsSync(join(l.dir, UPDATE_REQUEST_FILE)), false, '请求已取走');
     assert.equal(await runUpdateHelper({ dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined }), false, '没有请求时什么也不做');
+  } finally { rmSync(l.root, { recursive: true, force: true }); }
+});
+
+test('在线更新助手：下载期间命令行升到更高版本后保留当前部署并要求重新确认', async () => {
+  const l = helperLayout();
+  try {
+    const id = l.request('v0.50.0');
+    const download = l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script });
+    let installs = 0;
+    await runUpdateHelper({
+      dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined,
+      download(url, dest) {
+        download(url, dest);
+        if (url.endsWith('/install.sh')) {
+          writeFileSync(join(l.app, 'releases', 'new', 'VERSION'), 'v0.51.0 0123456789ab\n');
+          l.switchTo('new');
+        }
+      },
+      async runInstaller() { installs++; return 1; },
+    });
+    assert.equal(installs, 0);
+    assert.equal(l.result()?.id, id);
+    assert.equal(l.result()?.phase, 'failed');
+    assert.equal(l.result()?.installed, 'v0.51.0');
+    assert.match(l.result()?.message ?? '', /下载期间.*重新确认/);
+    assert.equal(readInstalledVersion(join(l.app, 'current')).version, 'v0.51.0');
+  } finally { rmSync(l.root, { recursive: true, force: true }); }
+});
+
+test('在线更新助手：通过 SHA 校验的旧安装器缺少锁内校验时不执行', async () => {
+  const l = helperLayout();
+  try {
+    l.request('v0.50.0');
+    const legacy = '#!/usr/bin/env bash\nexit 0\n';
+    let installs = 0;
+    await runUpdateHelper({
+      dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined,
+      download: l.download({ SHA256SUMS: l.sums(legacy), 'install.sh': legacy }),
+      async runInstaller() { installs++; return 0; },
+    });
+    assert.equal(installs, 0);
+    assert.equal(l.result()?.phase, 'failed');
+    assert.equal(l.result()?.installed, 'v0.49.1');
+    assert.match(l.result()?.message ?? '', /不支持持锁核对/);
   } finally { rmSync(l.root, { recursive: true, force: true }); }
 });
 

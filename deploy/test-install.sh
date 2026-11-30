@@ -52,6 +52,7 @@ mkdir -p "$tmp/src-b/web" && cp -R "$root/web/dist" "$tmp/src-b/web/"
 mkdir -p "$tmp/src-b/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$tmp/src-b/scripts/"
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-b/deploy/"
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
+node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version="9999.0.2"; fs.writeFileSync(file,JSON.stringify(pkg));' "$tmp/src-b/package.json"
 bash "$tmp/src-b/deploy/package.sh" "$tmp/b" >/dev/null
 fi
 # A program whose config check always fails, used by every part: the files a run changes are put back, the old release stays current.
@@ -136,12 +137,31 @@ printf '%s\n\n%s\n' "$dex_account" "$dex_address" | run --package "$tmp/a" --set
 check '--set-dex-keys 写入场所账户文件（600），输出不带账户编号与地址' '[[ $status -eq 0 && "$(stat -c %a "$TP_DEX_CONF_DIR/keys.env")" == 600 ]] && grep -q "DEX 价差实盘账户：已配置 Lighter、Entropy" "$tmp/out" && ! grep -Eqi "$dex_account|$dex_address" "$tmp/out" && grep -Eqx "TP_DEX_KEYS=[A-Za-z0-9_-]+" "$TP_DEX_CONF_DIR/keys.env"'
 check '场所账户不进配置与密钥文件' '! grep -Eqi "$dex_account|$dex_address|TP_DEX_KEYS" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"'
 check '场所账户变了只动 DEX 的组件键，执行面的不变' '! cmp -s "$tmp/dex-key.none" "$TP_APP_DIR/.deployment/dex-key" && cmp -s "$tmp/executor-key.none" "$TP_APP_DIR/.deployment/executor-key"'
-cp "$TP_APP_DIR/.deployment/dex-key" "$tmp/dex-key.set"; cp "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set"; dex_keys_ctime=$(stat -c %z "$TP_DEX_CONF_DIR/keys.env")
+cp "$TP_APP_DIR/.deployment/dex-key" "$tmp/dex-key.set"; cp "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set"; dex_keys_identity=$(stat -c '%i %z' "$TP_DEX_CONF_DIR/keys.env")
+cp -p "$TP_CONF_DIR/config.json" "$tmp/dex-config.valid"
+node -e 'const fs=require("fs"),file=process.argv[1],c=JSON.parse(fs.readFileSync(file)); c.pairs="invalid"; fs.writeFileSync(file,JSON.stringify(c));' "$TP_CONF_DIR/config.json"
+for option in --set-dex-keys --unset-dex-keys; do
+  if [[ "$option" == --set-dex-keys ]]; then printf '1234567\n\n\n' | run "$option" --dex-keys-stdin && status=0 || status=$?
+  else run "$option" </dev/null && status=0 || status=$?; fi
+  check "$option 候选预检失败保留正在使用的账户、inode 和部署记录" '[[ $status -ne 0 && $(stat -c "%i %z" "$TP_DEX_CONF_DIR/keys.env") == "$dex_keys_identity" ]] && grep -q "配置检查未通过" "$tmp/out" && cmp -s "$tmp/keys.set" "$TP_DEX_CONF_DIR/keys.env" && cmp -s "$tmp/dex-key.set" "$TP_APP_DIR/.deployment/dex-key"'
+done
+cp -p "$tmp/dex-config.valid" "$TP_CONF_DIR/config.json"
 printf '\n\n\n' | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
 check '三项都留空时沿用已保存的值，文件与组件键不变' '[[ $status -eq 0 ]] && grep -q "与现有配置相同，未改动" "$tmp/out" && cmp -s "$tmp/keys.set" "$TP_DEX_CONF_DIR/keys.env" && cmp -s "$tmp/dex-key.set" "$TP_APP_DIR/.deployment/dex-key"'
-check '没有改动时连文件的元数据也不碰（运行中的服务按 ctime 核对，碰了会停用账户）' '[[ "$(stat -c %z "$TP_DEX_CONF_DIR/keys.env")" == "$dex_keys_ctime" ]]'
+check '没有改动时连文件的元数据也不碰（运行中的服务按 ctime 核对，碰了会停用账户）' '[[ "$(stat -c "%i %z" "$TP_DEX_CONF_DIR/keys.env")" == "$dex_keys_identity" ]]'
 run --package "$tmp/a" && status=0 || status=$?
 check '普通重装保留场所账户文件' '[[ $status -eq 0 ]] && cmp -s "$tmp/keys.set" "$TP_DEX_CONF_DIR/keys.env" && cmp -s "$tmp/dex-key.set" "$TP_APP_DIR/.deployment/dex-key"'
+mkdir "$tmp/dex-sync-fault"
+cat >"$tmp/dex-sync-fault/sync" <<'SH'
+#!/usr/bin/env bash
+if [[ $# == 1 && $1 == "$TP_DEX_CONF_DIR" ]]; then exit 1; fi
+exec /usr/bin/sync "$@"
+SH
+chmod +x "$tmp/dex-sync-fault/sync"
+PATH="$tmp/dex-sync-fault:$PATH" run --unset-dex-keys </dev/null && status=0 || status=$?
+dex_saved=("$TP_APP_DIR"/.config-recovery.*)
+check '清除或恢复账户时无法落盘，保留私有原件并告知恢复位置' '[[ $status -ne 0 && ${#dex_saved[@]} == 1 && $(stat -c %a "${dex_saved[0]}") == 700 ]] && grep -Fq "${dex_saved[0]}" "$tmp/out" && cmp -s "${dex_saved[0]}/.dex-keys.original" "$tmp/keys.set" && cmp -s "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set" && [[ $(stat -c "%u:%g:%a" "${dex_saved[0]}/.dex-keys.original") == "$(stat -c "%u:%g:%a" "$TP_DEX_CONF_DIR/keys.env")" ]] && grep -Fxq "$TP_DEX_CONF_DIR/keys.env" "${dex_saved[0]}/.dex-keys"'
+if [[ -d "${dex_saved[0]}" ]]; then mv -- "${dex_saved[0]}" "$tmp/dex-failed-recovery"; fi
 run --package "$tmp/a" --unset-dex-keys </dev/null && status=0 || status=$?
 check '--unset-dex-keys 删除文件，DEX 的组件键回到没有账户时' '[[ $status -eq 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" ]] && grep -q "DEX 价差场所账户已去掉" "$tmp/out" && cmp -s "$tmp/dex-key.none" "$TP_APP_DIR/.deployment/dex-key"'
 run --package "$tmp/a" --unset-dex-keys </dev/null && status=0 || status=$?
@@ -198,13 +218,35 @@ check '配置无效时安装失败' '[[ $status -ne 0 ]] && grep -q "配置检�
 check '配置无效时仍是原版本' '[[ "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
 
 sed -i 's/"short": "long-1"/"short": "short-1"/' "$TP_CONF_DIR/config.json"
-run --package "$tmp/b" && status=0 || status=$?
+mkdir "$tmp/release-bin"
+cat >"$tmp/release-bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -eu
+for arg in "$@"; do
+  case "$arg" in */download/*/SHA256SUMS|*/download/*/trading-platform.tar.gz) cp -- "$TP_FIXTURE_ASSETS/${arg##*/}" "${!#}"; exit; esac
+done
+exit 1
+SH
+chmod +x "$tmp/release-bin/curl"
+run_release() { local assets=$1; shift; TP_FIXTURE_ASSETS="$assets" PATH="$tmp/release-bin:$PATH" run "$@"; }
+read -r original_tag _ <"$first/VERSION"
+run_release "$tmp/b" --version v9999.0.3 --upgrade-from "$original_tag" && status=0 || status=$?
+check '页面核对实际程序包版本，包与目标不符时保留原版' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "与页面确认的.*不一致" "$tmp/out"'
+run_release "$tmp/b" --version v9999.0.2 --upgrade-from "$original_tag" && status=0 || status=$?
 check '升级成功' '[[ $status -eq 0 ]] && grep -q "已更新：程序 v" "$tmp/out"'
 check '升级后指向新包且保留旧包' '[[ "$(readlink -f "$TP_APP_DIR/current")" != "$first" && -d "$first" ]] && grep -q "升级测试" "$TP_APP_DIR/current/README.md"'
 check '升级保留配置' 'grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json"'
 
-run --package "$tmp/a" && status=0 || status=$?
-check '可装回上一版本' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
+second=$(readlink -f "$TP_APP_DIR/current")
+# The download completed against the previous release. Another maintenance process wins the installation lock.
+( flock -x 8; run_release "$tmp/a" --version v9999.0.1 --upgrade-from "$original_tag" ) 8>"$TP_APP_DIR/.install.lock" && status=0 || status=$?
+check '页面须先取得安装锁才能判断当前版本' '[[ $status -ne 0 ]] && grep -q "另一个安装进程" "$tmp/out"'
+run_release "$tmp/a" --version v9999.0.1 --upgrade-from "$original_tag" && status=0 || status=$?
+check '锁内发现命令行已切到更高版本，拒绝过期页面请求' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "当前版本为 v9999.0.2，请重新确认" "$tmp/out"'
+run_release "$tmp/a" --version "$original_tag" --upgrade-from v9999.0.2 && status=0 || status=$?
+check '页面即使提供当前起始版本也不能降级' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "须高于已装版本" "$tmp/out"'
+run_release "$tmp/a" --version "$original_tag" && status=0 || status=$?
+check '命令行显式指定 --version 可装回上一版本' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
 
 run --version 0.1.0 && status=0 || status=$?
 check '版本号格式校验' '[[ $status -ne 0 ]] && grep -q "须形如 v0.1.0" "$tmp/out"'

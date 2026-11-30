@@ -152,6 +152,7 @@ install_release() { bash "$root/deploy/install.sh" --package "$fixture/release-$
 # stable-PID checks and rollback all run unchanged. Match the package actually passed to the selected probe.
 expect_unhealthy_release() {
   local version=$1 component=$2 exception=$3 unit good_sha bad_sha since began=$SECONDS
+  shift 3
   local check="healthy_$component" installer="$fixture/check-$version.sh" trace="$fixture/health-$version"
   case "$component" in
     executor) unit=$service; good_sha=$(cat "$app/executor/.package-sha256") ;;
@@ -176,7 +177,7 @@ PROBE
     sed "s/^$check() {$/ci_original_health() {/" "$root/deploy/install.sh"
   } >"$installer"
   since=$(date +%s)
-  if bash "$installer" --package "$fixture/release-$version" >"$fixture/out" 2>&1; then echo "Broken $component accepted" >&2; return 1; fi
+  if bash "$installer" --package "$fixture/release-$version" "$@" >"$fixture/out" 2>&1; then echo "Broken $component accepted" >&2; return 1; fi
   # A short timeout alone is not proof of the intended fault. Require the candidate's own exception and both
   # results from the original probe: the bad generation timed out, and the previous one passed with the full budget.
   journalctl -q -u "$unit" --since "@$since" --grep "Error: $exception" -n 1 --no-pager -o cat | grep -Fq "Error: $exception"
@@ -489,9 +490,13 @@ echo 'A broken market-only package restores the previous market and preserves bo
 cp "$source/src/market/main.ts" "$fixture/good-market"
 sed -i '1i if (import.meta.main) throw new Error("模拟行情服务启动失败");' "$source/src/market/main.ts"
 build 14
-expect_unhealthy_release 14 market '模拟行情服务启动失败'
+dex_before=$(pid "$dex")
+[[ ! -e "$dex_conf/keys.env" ]]
+printf '2345678\n\n\n' | expect_unhealthy_release 14 market '模拟行情服务启动失败' --set-dex-keys --dex-keys-stdin
 grep -q '已回退到 v99.1.13 并确认运行正常' "$fixture/out"
 [[ $(pid "$service") == "$executor_pid" && $(pid "$control") == "$control_pid" ]]
+[[ ! -e "$dex_conf/keys.env" && $(pid "$dex") != "$dex_before" ]]
+if tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep -q '^TP_DEX_KEYS='; then echo 'Rollback retained the candidate accounts' >&2; exit 1; fi
 market_probe "$app/market"
 assert_page v99.1.13
 cp "$fixture/good-market" "$source/src/market/main.ts"
@@ -530,12 +535,28 @@ install_release 6
 grep -q '无变化' "$fixture/out"
 
 echo 'A control activation that exits keeps the execution PID and restores the known-good page and control code'
+printf '%s\n\n%s\n' 3456789 0x00000000000000000000000000000000000E0E0E |
+  bash "$root/deploy/install.sh" --package "$fixture/release-6" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+cp -p "$dex_conf/keys.env" "$fixture/pre-control-keys"
+dex_before=$(pid "$dex")
+journalctl --sync
+dex_cursor=$(journalctl -q -u "$dex" -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p')
+[[ -n "$dex_cursor" ]]
 cp "$source/src/control/main.ts" "$fixture/good-control"
 sed -i '1i if (import.meta.main) throw new Error("模拟控制面启动失败");' "$source/src/control/main.ts"
 build 7
-expect_unhealthy_release 7 control '模拟控制面启动失败'
+expect_unhealthy_release 7 control '模拟控制面启动失败' --unset-dex-keys
 grep -q '已回退到 v99.1.6 并确认运行正常' "$fixture/out"
 [[ $(pid "$service") == "$executor_pid" ]]
+dex_after=$(pid "$dex")
+[[ "$dex_after" != "$dex_before" && $(stat -c '%u:%g:%a' "$dex_conf/keys.env") == "$(stat -c '%u:%g:%a' "$fixture/pre-control-keys")" ]]
+cmp -s "$fixture/pre-control-keys" "$dex_conf/keys.env"
+cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$dex_after/environ" | grep '^TP_DEX_KEYS=')
+journalctl --sync
+[[ $(journalctl -q -u "$dex" --after-cursor="$dex_cursor" --grep '^DEX 价差服务已就绪$' --no-pager -o cat | wc -l) == 2 ]]
+journalctl -q -u "$dex" "_PID=$dex_after" --no-pager -o cat | grep -Fq '场所账户：已取到 2 个场所'
+dex_probe "$app/dex"
+bash "$root/deploy/install.sh" --package "$fixture/release-6" --unset-dex-keys >"$fixture/out" 2>&1
 assert_page v99.1.6
 control_pid=$(pid "$control")
 cp "$fixture/good-control" "$source/src/control/main.ts"
@@ -626,6 +647,10 @@ fi
 
 if runs topology; then
 echo 'Downgrade frees TCP for the original unit and can migrate forward again'
+before_legacy=$(readlink "$app/current")
+if bash "$old/install.sh" --version v0.63.0 --upgrade-from v0.62.0 >"$fixture/out" 2>&1; then echo 'Legacy installer ignored the page upgrade condition' >&2; exit 1; fi
+grep -Fq -- '--upgrade-from' "$fixture/out"
+[[ $(readlink "$app/current") == "$before_legacy" ]]
 bash "$root/deploy/install.sh" --package "$old" >"$fixture/out" 2>&1
 [[ ! -e "$unitdir/$control.service" && ! -e "$app/control" && ! -e /run/trading-platform/execution.sock ]]
 assert_market_absent

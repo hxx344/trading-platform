@@ -1,6 +1,6 @@
 # 在线更新
 
-页面侧栏「系统」组的「系统更新」：查看当前版本与最新正式版，确认后由服务器上的 root 更新助手执行一次 `install.sh --version <最新版>`。对照工作台的同名功能（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`、`src/updates.css` 提交 `9222ed6`、`docs/deployment.md`），按本服务已有的「从工作台导入」root 助手方式做成更轻的一套。
+页面侧栏「系统」组的「系统更新」可查看当前版本与最新正式版。确认后，服务器上的 root 更新助手执行一次带起始版本校验的安装。对照工作台的同名功能（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`、`src/updates.css` 提交 `9222ed6`、`docs/deployment.md`），按本服务已有的「从工作台导入」root 助手方式做成更轻的一套。
 
 ## 公开行情独立更新（R3）
 
@@ -13,6 +13,10 @@
 命令行导入、更换登录密码或设置巡检、MEV 时，安装器将原件和权限存入 root 专属的 `/opt/trading-platform/.config-recovery.*`。恢复时逐文件用同目录的临时文件原子替换。恢复不完整或断电时可从这个目录取回原件，`.files` 中有名称但没有相应副本表示该文件原先不存在。自动恢复失败会打印保留位置并结束，管理员可在修复存储问题后恢复原件。成功生效或成功恢复后安装器清理本次备份。
 
 本批 R3 权限修复可用当前安装脚本执行 `sudo bash install.sh --version v0.131.0` 回退。该命令保留既有恢复目录，旧版助手单元由当前安装器继续投递白名单代理。
+
+页面确认更新后，助手下载并校验该版本的脚本，安装器取得安装锁后再次核对已装版本。下载期间命令行已经切换了版本时，页面保留实际运行的版本，提示重新确认。命令行显式指定 `--version` 仍可回退。校验通过的旧安装器缺少持锁升级标记时，助手在执行前结束请求并说明原因。
+
+设置或清除独立 DEX 场所账户时，安装器先在私有目录计算候选 `keys.env`，用它生成 DEX 部署记录。候选配置与组件单元通过预检后才更换正式文件。重复录入相同账户和预检失败均保留正式文件的 inode。组件启动失败时，安装器从本次恢复目录还原原账户与权限，并在回退时重启 DEX 让它读取恢复后的文件。恢复目录中的 `.dex-keys` 第一行是目标路径，第二行是原文件是否存在（1 或 0）。存在时，原件存为 `.dex-keys.original`。
 
 安装器增加 `trading-platform-market.service`。从 v0.66.0 等双进程版本首次升级时，安装器先启动并核验行情进程，再有序切换执行服务。交易凭据、账户锁、订单核对、数据库和导入文件继续使用原账户和路径。行情中断期间，执行服务继续核对已受理的委托。行情采集的范围和恢复方式见 [行情监控](monitor.md)。
 
@@ -111,7 +115,7 @@ v0.90.0 起 DEX 价差（`varLighter`）也是独立组件：`trading-platform-d
 
 - 启动先把上次遗留的“进行中”结果标为中断（`--recover` 也由 `ExecStopPost` 调用，助手超时或被停止时同样处理）。
 - 取请求：文件须为普通文件、单链接、属服务账户，否则删掉并写失败结果；取走即删除。请求超过 2 分钟、版本格式不对、本机不是程序包安装、版本不比已装的新，都写失败结果并说明原因，不下载。
-- 下载 `releases/download/<版本>/SHA256SUMS` 与 `install.sh` 到临时目录（curl 只走 https、TLS 1.2 以上、重试 3 次），核对 `install.sh` 的 SHA-256 后以 `bash install.sh --version <版本>` 执行；输出去掉颜色控制符、每行最多 300 字、保留最近 40 行，有变化时每 2 秒、否则每 20 秒写一次 `update-result.json`（改归服务账户，600）。
+- 下载 `releases/download/<版本>/SHA256SUMS` 与 `install.sh` 到临时目录（curl 只走 https、TLS 1.2 以上、重试 3 次），核对 SHA-256 后以 `bash install.sh --version <目标> --upgrade-from <已装版本>` 执行。安装器持锁校验起始版本、升级方向和程序包版本。输出去掉颜色控制符、每行最多 300 字、保留最近 40 行，有变化时每 2 秒、否则每 20 秒写一次 `update-result.json`（改归服务账户，600）。
 - 退出码为 0 且 `current/VERSION` 已是目标版本才算成功；否则取输出里最后一条“安装失败：”（没有时取最后一行）作为原因，附当前版本。
 
 **部署**：新单元 `deploy/trading-platform-update.path`（`PathChanged=@IMPORT_DIR@/update-request.json`）与 `deploy/trading-platform-update.service`（`Type=oneshot`、`TimeoutStartSec=1800`、`TimeoutStopSec=300`（超时停止时 `install.sh` 正在健康检查或回退，给它做完的时间；服务端把运行超过 2160 秒的结果算中断）、`PrivateTmp=yes`、读 `/etc/trading-platform/environment` 的代理设置）。`install.sh` 把它们并入导入助手的单元循环（`HELPER_UNITS`：渲染、安装、变更判断与 daemon-reload），`arm_path` 启用并启动两个 `.path`；所装版本带 `update-helper.ts` 且更新 `.path` 启用成功时写就绪标记。`package.sh` 把两个模板放进程序包。服务单元与命令行参数不变（沿用 `--import-dir`）。

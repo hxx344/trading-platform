@@ -46,8 +46,8 @@ export interface UpdateHelperOptions {
   releaseBase?: string;
   /** Fetches `url` to `target`; throws with the reason. curl by default. */
   download?: (url: string, target: string) => void;
-  /** Runs the checked install.sh for `version`, handing over each line it prints; resolves its exit code. */
-  runInstaller?: (script: string, version: string, onLine: (line: string) => void) => Promise<number>;
+  /** Runs the checked install.sh with the upgrade precondition, handing over each line it prints. */
+  runInstaller?: (script: string, args: string[], onLine: (line: string) => void, appDir: string) => Promise<number>;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -99,9 +99,9 @@ function curl(url: string, target: string): void {
   if (run.status !== 0) throw new Error(`下载失败：${url}（${(run.stderr || `curl 退出代码 ${run.status}`).trim().slice(0, 200)}）`);
 }
 
-function bash(script: string, version: string, onLine: (line: string) => void): Promise<number> {
+function bash(script: string, args: string[], onLine: (line: string) => void, appDir: string): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn('bash', [script, '--version', version], { cwd: '/', stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('bash', [script, ...args], { cwd: '/', env: { ...process.env, TP_APP_DIR: appDir }, stdio: ['ignore', 'pipe', 'pipe'] });
     for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream, crlfDelay: Infinity }).on('line', onLine);
     child.on('error', reject);
     child.on('close', code => { resolve(code ?? 1); });
@@ -183,10 +183,18 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
       download(`${releaseBase}/download/${request.version}/install.sh`, script);
       const expected = checksumOf(readFileSync(join(work, 'SHA256SUMS'), 'utf8'), 'install.sh');
       if (!expected) throw new Error(`${request.version} 的 SHA256SUMS 里没有 install.sh`);
-      if (createHash('sha256').update(readFileSync(script)).digest('hex') !== expected) throw new Error(`${request.version} 的 install.sh 与 SHA256SUMS 不一致`);
+      const bytes = readFileSync(script);
+      if (createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error(`${request.version} 的 install.sh 与 SHA256SUMS 不一致`);
+      if (!/^# TP_PAGE_UPGRADE_GUARD=1$/m.test(bytes.toString('utf8'))) throw new Error(`${request.version} 的安装器不支持持锁核对起始版本。要安装该版本，请在服务器上显式指定 --version`);
     } catch (error) {
-      answer({ phase: 'failed', from, step, installed: from, message: message(error), output });
+      const current = installedVersion(appDir);
+      answer({ phase: 'failed', from, step, ...(current ? { installed: current } : {}), message: message(error), output });
       log(`在线更新失败：${message(error)}`);
+      return true;
+    }
+    const current = installedVersion(appDir);
+    if (current !== from) {
+      answer({ phase: 'failed', from, step, ...(current ? { installed: current } : {}), message: `下载期间已装版本从 ${from} 变为 ${current ?? '未知'}，请重新确认`, output });
       return true;
     }
     step = 'install'; status = `正在执行 ${request.version} 的 install.sh`;
@@ -199,14 +207,15 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
     }, WRITE_EVERY_MS);
     let code: number;
     try {
-      code = await runInstaller(script, request.version, raw => {
+      // An older installer rejects this mandatory argument before doing any work.
+      code = await runInstaller(script, ['--version', request.version, '--upgrade-from', from], raw => {
         const line = clean(raw);
         if (!line) return;
         output.push(line);
         if (output.length > OUTPUT_LINES) output.splice(0, output.length - OUTPUT_LINES);
         status = line; dirty = true;
         log(`install.sh: ${line}`);
-      });
+      }, appDir);
     } catch (error) { code = -1; output.push(`无法运行 install.sh：${message(error)}`); }
     finally { clearInterval(timer); }
     const installed = installedVersion(appDir);

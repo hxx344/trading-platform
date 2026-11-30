@@ -31,6 +31,19 @@ export interface Plan {
   planId: string; operation: 'open' | 'close'; mode: StrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
+  /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full. */
+  hedge?: PlanHedge;
+}
+export interface PlanHedge {
+  ratioPct: number; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
+  referencePrice: string | null; notionalUsd: number | null; note: string | null;
+}
+export type HedgeStatus = 'pending' | 'skipped' | 'sending' | 'unknown' | 'filled' | 'partial' | 'unfilled' | 'not_sent';
+/** The BTC perpetual beside an M50 opening, as the task carries it (src/options/hedge.ts). */
+export interface Hedge {
+  ratioPct: number; symbol: string; side: Side; link: string; status: HedgeStatus;
+  optionQty: string | null; targetQty: string | null; heldQty: string | null; orderQty: string | null; price: string | null;
+  orderId: string; filledQty: string; avgPrice: string | null; message: string | null; updatedAt: number;
 }
 export interface TaskAccepted { taskId: string; status: TaskStatus; operation: 'open' | 'close'; planId: string }
 
@@ -43,6 +56,7 @@ export interface Task {
   scheduled?: boolean;
   /** An opening filled by an RFQ quote (G2c); absent on ordinary tasks. */
   rfq?: { rfqId: string; quoteId: string; deskCode: string };
+  hedge?: Hedge;
 }
 export interface OrderRow {
   link: string; taskId: string; symbol: string; side: Side; qty: string; reduceOnly: boolean; status: string; terminal: boolean;

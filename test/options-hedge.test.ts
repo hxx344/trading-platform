@@ -1,0 +1,286 @@
+// M50 同时开 BTC 永续 (docs/options.md): sizing against the held position, the one IOC after the option leg, what sends
+// nothing, and a lost answer that is only read back. Uses the Bybit stand-in of options-fake.ts.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContractError } from '../src/contracts.ts';
+import { createOptionsClient } from '../src/options/client.ts';
+import { createOptionsEngine, type OptionsEngine, type TaskStatus } from '../src/options/engine.ts';
+import { hedgePrice, hedgeSide, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge } from '../src/options/hedge.ts';
+import { createOptionMarket } from '../src/options/market.ts';
+import { openOptionsStore, type OptionsStore } from '../src/options/store.ts';
+import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
+import { optionsViews } from '../src/service/options.ts';
+import { FRIDAY, FakeOptions, UID } from './options-fake.ts';
+
+const TERMINAL: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed', 'recovery_needed'];
+const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
+const INSTRUMENT = { qtyStep: '0.001', minQty: '0.001', maxQty: '100', tick: '0.1' };
+
+interface Setup { fake: FakeOptions; market: ReturnType<typeof createOptionMarket>; engine: OptionsEngine; store: OptionsStore; notes: string[]; logs: string[]; make(): OptionsEngine; dispose(): void }
+async function setup({ side = 'Put' as 'Put' | 'Call', missingSettleMs }: { side?: 'Put' | 'Call'; missingSettleMs?: number } = {}): Promise<Setup> {
+  const started = Date.now();
+  const now = () => FRIDAY + (Date.now() - started);
+  const fake = new FakeOptions(now);
+  fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+  // The index is 100 000: closes below it sell a Put, above it a Call.
+  fake.dailyClose = side === 'Put' ? 90_000 : 110_000;
+  const client = createOptionsClient({ credentials: { apiKey: 'options-test-key', apiSecret: 'options-test-secret' }, fetchImpl: async (url, init) => fake.fetch(url, init) });
+  const market = createOptionMarket(client, { now });
+  const dir = mkdtempSync(join(tmpdir(), 'options-hedge-'));
+  const store = openOptionsStore(join(dir, 'options.sqlite'));
+  const notes: string[] = [], logs: string[] = [];
+  const make = () => createOptionsEngine({
+    client, market, store, uid: UID, now, notify: text => { notes.push(text); }, log: line => logs.push(line),
+    sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 20, sampleMs: 40, ...(missingSettleMs === undefined ? {} : { missingSettleMs }),
+    settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'trend_m50', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  const engine = make();
+  await market.refresh();
+  await engine.trendTick();
+  return { fake, market, engine, store, notes, logs, make, dispose: () => { try { store.close(); } catch { /* closed */ } rmSync(dir, { recursive: true, force: true }); } };
+}
+async function until(check: () => boolean, ms = 8_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('等待超时');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+let seq = 0;
+async function open(s: Setup, hedgeRatioPct: number | undefined, engine = s.engine) {
+  const plan = await engine.createPlan({ operation: 'open', ...(hedgeRatioPct === undefined ? {} : { hedgeRatioPct }) });
+  const started = await engine.startTask({ planId: plan.planId, requestId: `hedge-${String(++seq).padStart(8, '0')}`, confirmLive: true });
+  await until(() => TERMINAL.includes(engine.state().tasks[started.taskId]!.status));
+  return { plan, task: engine.state().tasks[started.taskId]! };
+}
+
+test('永续数量：按期权数量的百分比向下取到步长，只补同向持仓的差额，反向或已满足不下单', () => {
+  assert.equal(hedgeSide('Call'), 'Buy');
+  assert.equal(hedgeSide('Put'), 'Sell');
+  assert.deepEqual(sizeHedge('1', 50, 'Buy', '0', INSTRUMENT), { targetQty: '0.5', orderQty: '0.5', note: null });
+  assert.deepEqual(sizeHedge('0.33', 33, 'Sell', '0', INSTRUMENT), { targetQty: '0.108', orderQty: '0.108', note: null }, '0.1089 向下取到 0.001');
+  const more = sizeHedge('1', 50, 'Buy', '0.3', INSTRUMENT);
+  assert.deepEqual([more.targetQty, more.orderQty], ['0.5', '0.2']);
+  assert.match(more.note!, /只补差额/);
+  assert.equal(sizeHedge('1', 50, 'Sell', '-0.2004', INSTRUMENT).orderQty, '0.299', '差额 0.2996 向下取整，不会超过目标');
+  for (const held of ['0.5', '0.7']) assert.equal(sizeHedge('1', 50, 'Buy', held, INSTRUMENT).orderQty, '0', '同向持仓已满足');
+  assert.equal(sizeHedge('1', 50, 'Sell', '-0.5', INSTRUMENT).orderQty, '0');
+  const opposite = sizeHedge('1', 50, 'Buy', '-0.1', INSTRUMENT);
+  assert.equal(opposite.orderQty, '0');
+  assert.match(opposite.note!, /反向/);
+  assert.match(sizeHedge('1', 100, 'Sell', '0.001', INSTRUMENT).note!, /反向/);
+  assert.match(sizeHedge('0.01', 5, 'Buy', '0', INSTRUMENT).note!, /数量步长/, '0.0005 不足一个步长');
+  assert.match(sizeHedge('1', 50, 'Buy', '0.4995', INSTRUMENT).note!, /最小下单量/);
+  assert.match(sizeHedge('500', 100, 'Buy', '0', INSTRUMENT).note!, /单笔上限/);
+  for (const ratio of [0, 101, 1.5, Number.NaN]) assert.throws(() => sizeHedge('1', ratio, 'Buy', '0', INSTRUMENT));
+});
+
+test('永续读数：双向持仓模式、无效数量和非交易状态都拒绝；IOC 限价在对手价外 10 个基点以内', () => {
+  assert.equal(perpHeld([{ symbol: 'BTCUSDT', positionIdx: 0, side: '', size: '0' }]), '0');
+  assert.equal(perpHeld([]), '0');
+  assert.equal(perpHeld([{ symbol: 'BTCUSDT', positionIdx: 0, side: 'Sell', size: '0.25' }]), '-0.25');
+  assert.throws(() => perpHeld([{ symbol: 'BTCUSDT', positionIdx: 1, side: 'Buy', size: '0' }]), /双向持仓/);
+  assert.throws(() => perpHeld([{ symbol: 'BTCUSDT', positionIdx: 0, side: '', size: '0.1' }]));
+  assert.throws(() => perpHeld([{ symbol: 'ETHUSDT', positionIdx: 0, side: 'Buy', size: '1' }]));
+  assert.throws(() => perpHeld([{ symbol: 'BTCUSDT', positionIdx: 0, side: 'Buy', size: 'x' }]));
+  assert.throws(() => parsePerpInstrument({ symbol: 'BTCUSDT', status: 'Closed', lotSizeFilter: { minOrderQty: '0.001', qtyStep: '0.001', maxOrderQty: '100' }, priceFilter: { tickSize: '0.1' } }), /交易状态/);
+  assert.throws(() => parsePerpInstrument({ symbol: 'BTCUSDT', status: 'Trading', lotSizeFilter: { minOrderQty: '0', qtyStep: '0.001', maxOrderQty: '100' }, priceFilter: { tickSize: '0.1' } }));
+  const ticker = { bid1Price: '99990', ask1Price: '100010' };
+  assert.equal(hedgePrice(ticker, 'Buy', '0.1'), '100110', '100010 × 1.001 = 100110.01，向下取');
+  assert.equal(hedgePrice(ticker, 'Sell', '0.1'), '99890.1', '99990 × 0.999 = 99890.01，向上取');
+  assert.equal(hedgePrice({ bid1Price: '', ask1Price: '0' }, 'Buy', '0.1'), null);
+  const sent = { link: 'tph-1', side: 'Buy' as const, orderQty: '0.5', orderId: '', filledQty: '0' };
+  const row = { symbol: 'BTCUSDT', orderLinkId: 'tph-1', side: 'Buy', qty: '0.5', cumExecQty: '0.5', orderId: 'p1', orderStatus: 'Filled', avgPrice: '100000' };
+  assert.deepEqual(perpOutcome(row, sent), { terminal: true, status: 'filled', filledQty: '0.5', orderId: 'p1', avgPrice: '100000' });
+  assert.equal(perpOutcome({ ...row, cumExecQty: '0', orderStatus: 'Cancelled' }, sent).status, 'unfilled');
+  for (const orderStatus of ['PartiallyFilledCanceled', 'Cancelled']) assert.equal(perpOutcome({ ...row, cumExecQty: '0.2', orderStatus }, sent).status, 'partial', orderStatus);
+  assert.equal(perpOutcome({ ...row, cumExecQty: '0', orderStatus: 'New' }, sent).terminal, false);
+  for (const wrong of [{ side: 'Sell' }, { qty: '0.6' }, { cumExecQty: '0.6' }, { orderLinkId: 'tph-2' }, { orderId: '' }, { cumExecQty: '0.4' }]) assert.throws(() => perpOutcome({ ...row, ...wrong }, sent), JSON.stringify(wrong));
+  assert.throws(() => perpOutcome(row, { ...sent, orderId: 'p9' }), '与已见订单号不同');
+});
+
+test('M50 卖 Put 同时开空：期权成交后发一张 IOC 卖单，数量为期权数量的 50%', async () => {
+  const s = await setup();
+  try {
+    const { plan, task } = await open(s, 50);
+    assert.deepEqual([plan.hedge!.side, plan.hedge!.targetQty, plan.hedge!.heldQty, plan.hedge!.orderQty, plan.hedge!.referencePrice, plan.hedge!.note], ['Sell', '0.5', '0', '0.5', '99890.1', null]);
+    assert.equal(task.status, 'completed');
+    assert.deepEqual([task.hedge!.status, task.hedge!.optionQty, task.hedge!.targetQty, task.hedge!.orderQty, task.hedge!.filledQty, task.hedge!.price], ['filled', '1', '0.5', '0.5', '0.5', '99890.1']);
+    assert.equal(s.fake.perpCreates.length, 1);
+    const sent = s.fake.perpCreates[0]!;
+    assert.deepEqual([sent.category, sent.symbol, sent.side, sent.qty, sent.price, sent.timeInForce, sent.orderType, sent.reduceOnly, sent.positionIdx, sent.orderLinkId], ['linear', 'BTCUSDT', 'Sell', '0.5', '99890.1', 'IOC', 'Limit', false, 0, `tph-${task.id}`]);
+    assert.equal(s.fake.perpSize, -0.5);
+    // The option leg went first: its create precedes the perpetual's.
+    const creates = s.fake.calls.filter(call => call.path === '/v5/order/create').map(call => call.body!.category);
+    assert.deepEqual(creates, ['option', 'linear']);
+    assert.match(s.notes.at(-1)!, /已完成.*BTC 永续（期权数量的 50%）：卖出开空 0\.5 BTCUSDT 已成交/);
+    assert.equal(s.engine.stateView().tasks[0]!.hedge!.status, 'filled');
+    assert.deepEqual(Object.keys(s.engine.state().tracked.sizes).length, 1, '永续不计入期权跟踪');
+  } finally { await s.engine.close(); s.dispose(); }
+});
+
+test('M50 卖 Call 同时开多：已有多单只补差额，已满足或反向持仓都不下单', async () => {
+  for (const [held, order, pattern] of [[0.3, '0.2', /只补差额/], [0.5, null, /已满足目标/], [0.9, null, /已满足目标/], [-0.1, null, /反向/]] as const) {
+    const s = await setup({ side: 'Call' });
+    try {
+      s.fake.perpSize = held;
+      const { plan, task } = await open(s, 50);
+      assert.equal(plan.hedge!.side, 'Buy');
+      assert.equal(plan.hedge!.orderQty, order ?? '0');
+      assert.match(plan.hedge!.note!, pattern);
+      assert.equal(task.status, 'completed', '期权照常开仓');
+      assert.equal(task.hedge!.heldQty, String(held));
+      assert.match(task.hedge!.message!, pattern);
+      if (order) {
+        assert.deepEqual([task.hedge!.status, task.hedge!.filledQty], ['filled', order]);
+        assert.match(s.notes.at(-1)!, pattern, '飞书带上只补差额的说明');
+        assert.deepEqual([s.fake.perpCreates[0]!.side, s.fake.perpCreates[0]!.qty, s.fake.perpCreates[0]!.price], ['Buy', order, '100110']);
+        assert.equal(s.fake.perpSize, 0.5);
+      } else {
+        assert.equal(task.hedge!.status, 'skipped');
+        assert.equal(s.fake.perpCreates.length, 0);
+        assert.equal(s.fake.perpSize, held);
+      }
+    } finally { await s.engine.close(); s.dispose(); }
+  }
+});
+
+test('不勾选时不读永续、不下永续单；非 M50、平仓、越界比例、缺合约权限、双向持仓模式都拒绝计划', async () => {
+  const s = await setup();
+  try {
+    const views = optionsViews(s.engine);
+    for (const value of [0, 101, 12.5, '50']) await assert.rejects(views.plan({ operation: 'open', hedgeRatioPct: value }), refused('invalid_value'));
+    await assert.rejects(views.plan({ operation: 'close', hedgeRatioPct: 50 }), refused('invalid_value'));
+    await assert.rejects(s.engine.createPlan({ operation: 'open', mode: 'short_strangle', hedgeRatioPct: 50 }), refused('hedge_mode'));
+    await assert.rejects(s.engine.createPlan({ operation: 'open', hedgeRatioPct: 0 }), refused('hedge_ratio'));
+    s.fake.permissions = { ContractTrade: ['Order'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    await assert.rejects(s.engine.createPlan({ operation: 'open', hedgeRatioPct: 50 }), refused('hedge_permission'));
+    s.fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    s.fake.perpIdx = 1;
+    await assert.rejects(s.engine.createPlan({ operation: 'open', hedgeRatioPct: 50 }), (error: unknown) => refused('hedge_unavailable')(error) && /双向持仓/.test((error as Error).message));
+    s.fake.perpIdx = 0;
+    const before = s.fake.calls.length;
+    const { plan, task } = await open(s, undefined);
+    assert.equal(plan.hedge, undefined);
+    assert.equal(task.hedge, undefined);
+    assert.equal(task.status, 'completed');
+    assert.equal(s.fake.perpCreates.length, 0);
+    assert.equal(s.fake.calls.slice(before).filter(call => call.params.get('category') === 'linear' && call.path !== '/v5/market/tickers').length, 0);
+  } finally { await s.engine.close(); s.dispose(); }
+});
+
+test('期权没成交不下永续单；期权只成交一半时永续按已成交数量算', async () => {
+  const none = await setup();
+  try {
+    none.fake.fillMode = 'rest';
+    const { task } = await open(none, 100);
+    assert.equal(task.status, 'failed');
+    assert.equal(task.hedge!.status, 'skipped');
+    assert.match(task.hedge!.message!, /期权没有成交/);
+    assert.equal(none.fake.perpCreates.length, 0);
+  } finally { await none.engine.close(); none.dispose(); }
+  const half = await setup();
+  try {
+    half.fake.fillMode = 'partial';
+    const { plan, task } = await open(half, 100);
+    assert.equal(plan.hedge!.orderQty, '1', '计划按全部成交展示');
+    assert.equal(task.status, 'partial');
+    assert.deepEqual([task.hedge!.status, task.hedge!.optionQty, task.hedge!.orderQty, task.hedge!.filledQty], ['filled', '0.5', '0.5', '0.5']);
+    assert.equal(half.fake.perpSize, -0.5);
+  } finally { await half.engine.close(); half.dispose(); }
+});
+
+test('永续单被拒、没成交或只成交一部分：期权任务照常结束，飞书写明须手动处理，不重发', async () => {
+  for (const [mode, status, filled, pattern] of [['refused', 'not_sent', '0', /未下单/], ['rest', 'unfilled', '0', /没有成交/], ['partial', 'partial', '0.25', /只成交 0\.25/]] as const) {
+    const s = await setup();
+    try {
+      s.fake.perpMode = mode;
+      const { task } = await open(s, 50);
+      assert.equal(task.status, 'completed');
+      assert.deepEqual([task.hedge!.status, task.hedge!.filledQty], [status, filled]);
+      assert.match(s.notes.at(-1)!, pattern);
+      await s.engine.reconcileOnce();
+      assert.equal(s.fake.perpCreates.length, 1, '只发一次');
+      assert.equal(s.engine.stateView().busy, false);
+    } finally { await s.engine.close(); s.dispose(); }
+  }
+});
+
+test('永续下单应答丢失：任务转人工核对并拦下新交易，重启后只查不发，读到委托后按成交结算', async () => {
+  const s = await setup({ missingSettleMs: 400 });
+  let engine = s.engine;
+  try {
+    s.fake.perpMode = 'lost';
+    const { task } = await open(s, 50);
+    assert.equal(task.status, 'recovery_needed');
+    assert.equal(task.hedge!.status, 'unknown');
+    assert.ok(task.hedge!.lastPossibleSendAt);
+    assert.equal(s.fake.perpSize, -0.5, '交易所其实已成交');
+    await assert.rejects(engine.createPlan({ operation: 'close' }), refused('operation_active'));
+    await new Promise(resolve => setTimeout(resolve, 450));
+    await engine.reconcileOnce();
+    assert.equal(engine.state().tasks[task.id]!.hedge!.status, 'unknown', '过了接收时限、查不到委托但有成交记录，不按未下单结算');
+    assert.match(engine.state().tasks[task.id]!.hedge!.message!, /有成交记录/);
+    assert.equal(s.fake.perpCreates.length, 1);
+    assert.match(engine.stateView().reconciliation.error!, /BTC 永续单状态仍未确认/);
+    await engine.close();
+    engine = s.make();
+    assert.equal(engine.state().tasks[task.id]!.status, 'recovering');
+    s.fake.perpVisible = true;
+    await engine.reconcileOnce();
+    const after = engine.state().tasks[task.id]!;
+    assert.deepEqual([after.status, after.hedge!.status, after.hedge!.filledQty], ['completed', 'filled', '0.5']);
+    assert.equal(s.fake.perpCreates.length, 1, '没有重发');
+    assert.match(s.notes.at(-1)!, /已完成.*卖出开空 0\.5 BTCUSDT 已成交/);
+    assert.doesNotMatch(s.notes.at(-1)!, /状态未知|有成交记录/, '结算后不再带未确认时的说明');
+    assert.equal(after.hedge!.message, null);
+    assert.equal(engine.stateView().busy, false);
+  } finally { await engine.close(); s.dispose(); }
+});
+
+test('永续下单没到交易所（应答 503）：接收时限内保持未知，过后连续查无委托与成交才按未下单结算', async () => {
+  const s = await setup({ missingSettleMs: 400 });
+  try {
+    s.fake.perpMode = 'dropped';
+    const { task } = await open(s, 50);
+    assert.deepEqual([task.status, task.hedge!.status], ['recovery_needed', 'unknown']);
+    await new Promise(resolve => setTimeout(resolve, 450));
+    await s.engine.reconcileOnce();
+    const after = s.engine.state().tasks[task.id]!;
+    assert.deepEqual([after.status, after.hedge!.status, after.hedge!.filledQty], ['completed', 'not_sent', '0']);
+    assert.match(after.hedge!.message!, /按未下单结算/);
+    assert.equal(s.fake.perpCreates.length, 1);
+    assert.equal(s.fake.perpSize, 0);
+  } finally { await s.engine.close(); s.dispose(); }
+});
+
+test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手动平', async () => {
+  const stopped = await setup();
+  try {
+    stopped.fake.fillMode = 'partial';
+    const plan = await stopped.engine.createPlan({ operation: 'open', hedgeRatioPct: 100 });
+    const started = await stopped.engine.startTask({ planId: plan.planId, requestId: 'hedge-stop-0001', confirmLive: true });
+    await until(() => stopped.fake.creates === 1);
+    stopped.engine.stopTask(started.taskId);
+    await until(() => TERMINAL.includes(stopped.engine.state().tasks[started.taskId]!.status));
+    const task = stopped.engine.state().tasks[started.taskId]!;
+    assert.deepEqual([task.status, task.hedge!.status], ['partial', 'skipped']);
+    assert.match(task.hedge!.message!, /任务已停止/);
+    assert.equal(stopped.fake.perpCreates.length, 0);
+  } finally { await stopped.engine.close(); stopped.dispose(); }
+  const s = await setup();
+  try {
+    await open(s, 50);
+    const plan = await s.engine.createPlan({ operation: 'close' });
+    assert.equal(plan.hedge, undefined);
+    const started = await s.engine.startTask({ planId: plan.planId, requestId: 'hedge-close-0001', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[started.taskId]!.status));
+    assert.equal(s.engine.state().tasks[started.taskId]!.status, 'completed');
+    assert.equal(s.fake.perpCreates.length, 1, '平仓没有下永续单');
+    assert.equal(s.fake.perpSize, -0.5);
+    assert.match(s.notes.at(-1)!, /卖出的 0\.5 BTC 永续不会自动平仓/);
+  } finally { await s.engine.close(); s.dispose(); }
+});

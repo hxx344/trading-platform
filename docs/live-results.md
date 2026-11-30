@@ -107,6 +107,13 @@
 - 首次 M50 开仓由用户在页面确认：单腿卖出、非周日到期的期权限价单被接受，保证金占用与预览估算的偏差。
 - 换边：平仓（reduceOnly 买回）后再开反方向；持有到期后交割退役，次日提示开仓；飞书每天最多一条建议。
 
+## 待实测：M50 同时开 BTC 永续（options.md「M50 同时开 BTC 永续」，v0.137.0）
+
+只在替身 Bybit（`test/options-fake.ts`）与替身后端浏览器上验证过。以下要在真实 Bybit 账户上用最小数量确认，结果回填本节与 [options.md](options.md)：
+
+- 期权密钥 `query-api` 的 `ContractTrade` 取值是否为 `Order`、`Position`；统一账户只列 `Derivatives` 时方案会被拒绝，需要按真实返回调整权限判断。
+- `BTCUSDT` 永续的 `position/list`（单向模式的 `positionIdx`、空仓时的 `side`）、`instruments-info`（`status`、数量与价格步长）、`order/realtime` 与 `order/history` 对已撤 IOC 单的返回，以及 `execution/list` 按 `orderLinkId` 查询的返回是否带 `category`。
+- 首次带永续的 M50 开仓：IOC 限价单被接受并成交，任务卡片的成交数量、均价与 Bybit 一致；已有同向持仓时只补差额。
 ## 待实测：DEX 价差场所账户只读（dexspread.md 第 12.13 节，v0.101.0）
 
 只在替身应答与真实 systemd 的一次性 runner 上验证过，没有接过真实账户。用户在服务器上执行 `sudo bash install.sh --set-dex-keys` 录入后确认，结果回填本节与 [dexspread.md](dexspread.md)：

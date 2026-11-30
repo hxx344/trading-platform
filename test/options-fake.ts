@@ -61,6 +61,15 @@ export class FakeOptions {
   rfqHistory = true;
   /** The trade list lags (empty) or disagrees (a leg's qty halved). */
   tradeMode: 'ok' | 'empty' | 'mismatch' | 'error' = 'ok';
+  /** The BTCUSDT perpetual beside an M50 opening: the signed one-way position, the book and how the IOC fares. */
+  perpSize = 0;
+  perpIdx = 0;
+  perpBid = 99_990;
+  perpAsk = 100_010;
+  /** lost: fills, but the answer is a 503 and the order cannot be read until perpVisible; refused: 110007; dropped: a 503, nothing done. */
+  perpMode: 'fill' | 'partial' | 'rest' | 'lost' | 'refused' | 'dropped' = 'fill';
+  perpVisible = true;
+  perpCreates: Row[] = [];
   private seq = 0;
   /** Returns the fake's clock (ms); the tests shift it to a Friday. */
   private readonly clock: () => number;
@@ -132,7 +141,7 @@ export class FakeOptions {
     const list = (rows: Row[]) => ok({ ...(params.has('category') ? { category: params.get('category') } : {}), list: rows, nextPageCursor: '' });
     switch (path) {
       case '/v5/market/time': return ok({ timeNano: `${BigInt(Date.now()) * 1_000_000n}` });
-      case '/v5/market/instruments-info': return list(this.rows().map(row => ({ symbol: row.symbol, deliveryTime: String(row.expiry), optionsType: row.type === 'C' ? 'Call' : 'Put', lotSizeFilter: { minOrderQty: '0.01', qtyStep: '0.01', maxOrderQty: '500' }, priceFilter: { tickSize: '5' } })));
+      case '/v5/market/instruments-info': if (params.get('category') === 'linear') return list([{ symbol: 'BTCUSDT', status: 'Trading', lotSizeFilter: { minOrderQty: '0.001', qtyStep: '0.001', maxOrderQty: '100' }, priceFilter: { tickSize: '0.1' } }]); return list(this.rows().map(row => ({ symbol: row.symbol, deliveryTime: String(row.expiry), optionsType: row.type === 'C' ? 'Call' : 'Put', lotSizeFilter: { minOrderQty: '0.01', qtyStep: '0.01', maxOrderQty: '500' }, priceFilter: { tickSize: '5' } })));
       case '/v5/market/index-price-kline': {
         if (this.dailyClose === null) return fail(10016, 503);
         const today = Math.floor(this.clock() / 86_400_000) * 86_400_000;
@@ -141,7 +150,7 @@ export class FakeOptions {
         return ok({ symbol: 'BTCUSDT', category: 'linear', list: rows });
       }
       case '/v5/market/tickers': {
-        if (params.get('category') === 'linear') return list([{ symbol: 'BTCUSDT', indexPrice: String(this.index), markPrice: String(this.index) }]);
+        if (params.get('category') === 'linear') return list([{ symbol: 'BTCUSDT', indexPrice: String(this.index), markPrice: String(this.index), bid1Price: String(this.perpBid), ask1Price: String(this.perpAsk) }]);
         const symbol = params.get('symbol');
         if (symbol && this.tickerGate) await this.tickerGate;
         return list((symbol ? [symbol] : this.rows().map(row => row.symbol as string)).map(item => this.quote(item)));
@@ -150,18 +159,19 @@ export class FakeOptions {
       case '/v5/account/info': return ok({ unifiedMarginStatus: 5, marginMode: this.marginMode });
       case '/v5/account/wallet-balance': return list([{ totalEquity: '10000', totalAvailableBalance: '8000', totalMarginBalance: '9000', totalWalletBalance: '10000', totalInitialMargin: '1000', totalMaintenanceMargin: '500', accountIMRate: '0.1', accountMMRate: '0.05' }]);
       case '/v5/asset/portfolio-margin': return ok({ wallet: { accountIM: '1200', accountMM: '600' }, assetPnlRange: [] });
-      case '/v5/position/list': return list(this.hidePositions ? [] : [...this.positions.values()].map(item => ({ symbol: item.symbol, side: item.side, size: String(item.size), avgPrice: '100', markPrice: '100', unrealisedPnl: '0' })));
+      case '/v5/position/list': if (params.get('category') === 'linear') return list([{ symbol: 'BTCUSDT', positionIdx: this.perpIdx, side: this.perpSize > 0 ? 'Buy' : this.perpSize < 0 ? 'Sell' : '', size: String(Math.abs(this.perpSize)) }]); return list(this.hidePositions ? [] : [...this.positions.values()].map(item => ({ symbol: item.symbol, side: item.side, size: String(item.size), avgPrice: '100', markPrice: '100', unrealisedPnl: '0' })));
       case '/v5/order/realtime': case '/v5/order/history': {
         const order = this.orders.get(params.get('orderLinkId') ?? '');
         const open = order && !['Filled', 'Cancelled', 'PartiallyFilledCanceled'].includes(order.status);
-        const show = order && order.visible && (path === '/v5/order/realtime' ? open : !open);
-        return list(show ? [{ symbol: order.symbol, side: order.side, qty: order.qty, orderLinkId: order.link, orderId: order.orderId, orderStatus: order.status, cumExecQty: order.cumExecQty, price: order.price }] : []);
+        const perp = order?.symbol === 'BTCUSDT';
+        const show = order && (perp ? this.perpVisible : order.visible) && (path === '/v5/order/realtime' ? open : !open);
+        return list(show ? [{ symbol: order.symbol, side: order.side, qty: order.qty, orderLinkId: order.link, orderId: order.orderId, orderStatus: order.status, cumExecQty: order.cumExecQty, price: order.price, ...(perp ? { avgPrice: order.price } : {}) }] : []);
       }
       case '/v5/execution/list': {
         if (this.failExecutions) return fail(10016, 503);
         const matches = this.executions.filter(row => params.has('orderId') ? row.orderId === params.get('orderId') : row.orderLinkId === params.get('orderLinkId'));
         const start = Number(params.get('cursor') ?? '0'), end = start + Number(params.get('limit') ?? '50');
-        return ok({ category: 'option', list: matches.slice(start, end), nextPageCursor: end < matches.length ? String(end) : '' });
+        return ok({ category: params.get('category') ?? 'option', list: matches.slice(start, end), nextPageCursor: end < matches.length ? String(end) : '' });
       }
       case '/v5/rfq/config': return ok({ deskCode: 'ME', maxLegs: 25, maxLP: 2, maxProviders: 25, counterparties: [{ traderName: 'a', deskCode: 'DESK1', type: 'LP' }, { traderName: 'b', deskCode: 'DESK2', type: 'LP' }, { traderName: 'c', deskCode: 'DESK3', type: 'LP' }], strategyTypes: [{ strategyName: 'Iron_Condor' }, { strategyName: 'Strangle' }] });
       case '/v5/rfq/create-rfq': {
@@ -205,6 +215,22 @@ export class FakeOptions {
         return list(this.closed.filter(row => row.symbol === params.get('symbol') && Number(row.closeTime) >= start && Number(row.closeTime) <= end));
       }
       case '/v5/order/create': {
+        if (body!.category === 'linear') {
+          this.perpCreates.push(body!);
+          if (this.perpMode === 'refused') return fail(110007);
+          if (this.perpMode === 'dropped') return fail(10016, 503);
+          const order: FakeOrder = { symbol: 'BTCUSDT', side: body!.side as 'Buy' | 'Sell', qty: String(body!.qty), price: String(body!.price), link: String(body!.orderLinkId), reduceOnly: false, orderId: `p${++this.seq}`, status: 'Cancelled', cumExecQty: '0', visible: true };
+          this.orders.set(order.link, order);
+          const filled = this.perpMode === 'rest' ? 0 : this.perpMode === 'partial' ? Number(order.qty) / 2 : Number(order.qty);
+          if (filled > 0) {
+            order.cumExecQty = String(filled);
+            order.status = filled === Number(order.qty) ? 'Filled' : 'PartiallyFilledCanceled';
+            this.perpSize = Number((this.perpSize + (order.side === 'Buy' ? filled : -filled)).toFixed(8));
+            this.executions.push({ execId: `e${++this.seq}`, symbol: 'BTCUSDT', side: order.side, orderId: order.orderId, orderLinkId: order.link, execPrice: order.price, execQty: String(filled), execTime: String(this.clock()), execType: 'Trade' });
+          }
+          if (this.perpMode === 'lost') { this.perpVisible = false; return fail(10016, 503); }
+          return ok({ orderId: order.orderId, orderLinkId: order.link });
+        }
         this.creates++;
         const mode = this.modes.get(String(body!.symbol)) ?? this.fillMode;
         if (mode === 'dropped') return fail(10016, 503);

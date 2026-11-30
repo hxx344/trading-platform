@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  autoOpenConfirm, chainLines, isActive, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
+  autoOpenConfirm, chainLines, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
   signedMoney, startBody, startRefused, STATUS_TEXT, scheduleTime, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
 } from './options-form.ts';
 import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
@@ -204,7 +204,12 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
         <td data-label="状态阶段"><span className="order-phase" data-tone={phase.tone}>{phase.label}</span>{order.message ? <small className="order-exchange-status">{order.message}</small> : null}</td>
         <td data-label="时间 · UTC"><div className="order-values order-times"><span><small>更新</small><b>{utcTime(order.updatedAt)}</b></span><span><small>创建</small><b>{utcTime(order.createdAt)}</b></span></div></td>
       </tr>; })}</tbody></table></div></details>
-    </div>)}</div>
+    </div>)}{task.hedge ? (() => { const line = hedgeTaskLine(task.hedge); return <div className="execution-leg execution-hedge">
+      <div><strong>{task.hedge.symbol} 永续</strong><span>{task.hedge.side === 'Buy' ? '买入开多' : '卖出开空'}</span></div>
+      <div className="execution-leg-quantity"><span>{line.detail}</span><span className={line.tone}>{line.label}</span></div>
+      {task.hedge.message ? <p className="execution-caveat">{task.hedge.message}</p> : null}
+      {task.hedge.orderQty !== null ? <small className="muted">关联 {task.hedge.link} · 交易所 {task.hedge.orderId || '--'}</small> : null}
+    </div>; })() : null}</div>
     <details className="execution-identifiers"><summary>执行标识与时间</summary><p>任务 {task.id}<br />请求 {task.requestId}<br />方案 {task.planId}<br />创建 {utcTime(task.acceptedAt)} UTC{task.finishedAt ? <><br />结束 {utcTime(task.finishedAt)} UTC</> : null}</p></details>
   </article>;
 }
@@ -242,13 +247,13 @@ function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit
       <div className="dialog-head"><div><div className="kicker">确认固定交易方案</div><h2 id="planTitle">{closing ? '核对平仓方案' : '核对开仓方案'}</h2></div><button className="link-button" type="button" onClick={onClose}>关闭</button></div>
       <p className="plan-environment">主网实盘 · {closing ? '跟踪持仓的实际剩余数量' : strategyName(plan.mode)}</p>
       <p className="plan-expiry" role="timer" aria-live="off">{left > 0 ? `方案 ${left} 秒后过期，过期后须重新核对` : pending ? '方案已过期；上次提交结果未知，仍可点确认用同一请求编号核对' : '方案已过期，请关闭后重新核对'}</p>
-      <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {leg.strike.toLocaleString('en-US')} · {leg.optionType}</small><small>参考价 {number(leg.referencePrice)} USD</small></div>)}</div>
+      <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {leg.strike.toLocaleString('en-US')} · {leg.optionType}</small><small>参考价 {number(leg.referencePrice)} USD</small></div>)}{plan.hedge ? (() => { const lines = hedgePlanLines(plan.hedge); return <div className="plan-leg plan-hedge"><strong>{plan.hedge.symbol} 永续</strong><span className={`order-side${Number(plan.hedge.orderQty) > 0 ? plan.hedge.side === 'Buy' ? ' buy' : ' sell' : ''}`}>{lines.order}</span><small>{lines.detail}</small>{lines.note ? <small className="loss">{lines.note}</small> : null}</div>; })() : null}</div>
       <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(plan.estimatedGrossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(plan.estimatedFeeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(plan.estimatedNetUsd)}</strong></div><div><span>预估保证金</span><strong>{money(plan.estimatedMarginUsd)}</strong></div></div>
       <label id="planNetLabel" htmlFor="planNetLimit">{closing ? '最多接受的平仓净支出（含预估手续费）· USD' : '最低接受的开仓净收入（扣预估手续费）· USD'}</label>
       <input id="planNetLimit" type="text" inputMode="decimal" autoComplete="off" value={limit} readOnly={pending} onChange={event => setLimit(event.target.value)} aria-describedby="planRisk planError" />
-      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : ''}各腿分别执行；净价限制不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{closing ? '净支出为负数表示平仓应取得净收入。' : ''}{!closing && fallback ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的最低净收入限制。' : ''}</p>
+      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : ''}各腿分别执行；净价限制不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{closing ? '净支出为负数表示平仓应取得净收入。' : ''}{!closing && fallback ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的最低净收入限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量和届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
       <p id="planError" className="loss" role="status">{error ?? ''}</p>
-      <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmed(event.target.checked)} /><span>{closing ? '我确认按以上合约、方向和实际剩余数量平仓。' : `我确认以上固定合约、方向、数量与净价限制${plan.unboundedLoss ? '，并了解无保护腿、亏损无上限' : '及组合风险'}。`}</span></label>
+      <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmed(event.target.checked)} /><span>{closing ? '我确认按以上合约、方向和实际剩余数量平仓。' : `我确认以上固定合约、方向、数量与净价限制${plan.unboundedLoss ? '，并了解无保护腿、亏损无上限' : '及组合风险'}${plan.hedge ? '，以及同时下的 BTC 永续单' : ''}。`}</span></label>
       <button className="button primary" type="button" disabled={!confirmed || sending || expired} data-busy={sending ? '' : undefined} onClick={() => onSubmit(limit)}>{sending ? '提交中…' : `确认并${closing ? '平仓' : '开仓'}`}</button>
     </> : null}
   </dialog>;
@@ -269,6 +274,9 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   const [stops, setStops] = useState<Set<string>>(() => new Set());
   const [performanceChoice, setPerformanceChoice] = useState<PerformanceChoice>(() => ({ currency: null, expanded: new Set() }));
   const [toggling, setToggling] = useState(false);
+  // M50: the BTC perpetual beside the opening, off unless picked; 'custom' takes the typed percentage.
+  const [hedgePreset, setHedgePreset] = useState<string>('off');
+  const [hedgeCustom, setHedgeCustom] = useState('100');
   const ids = useRef(new RequestIds());
   const dialog = useDialogGuard();
   const sendingRef = useRef(false);
@@ -308,14 +316,16 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   const hero = activeTasks[0];
   const positionsCount = data?.positions?.rows.length ?? 0;
   // A change of strategy or quantity invalidates the risk check, as the workbench does.
-  useEffect(() => { setRiskChecked(false); }, [strategy, quantity, m50Key]);
+  const hedgeWanted = strategy === 'trend_m50' && hedgePreset !== 'off';
+  const hedgeRatio = hedgeWanted ? parseHedgeRatio(hedgePreset === 'custom' ? hedgeCustom : hedgePreset) : null;
+  useEffect(() => { setRiskChecked(false); }, [strategy, quantity, m50Key, hedgeWanted, hedgeRatio]);
   const refresh = useCallback(() => { void state.refresh(); void market.refresh(); void previewRead.refresh(); }, [state, market, previewRead]);
 
   async function prepare(operation: 'open' | 'close') {
     setPreparing(operation);
     setNotice(null);
     try {
-      const created = await api<Plan>('/api/options/plans', { body: planBody(operation, quantity ?? '1', strategy), timeoutMs: WRITE_TIMEOUT_MS });
+      const created = await api<Plan>('/api/options/plans', { body: planBody(operation, quantity ?? '1', strategy, hedgeRatio), timeoutMs: WRITE_TIMEOUT_MS });
       setPlanError(null);
       setPlan(created);
     } catch (error) { setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` }); }
@@ -393,7 +403,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   if (missed) strip.push(`本周定时开仓未执行（${missed.week}）：${missed.message ?? '原因未知'}`);
   const schedule = data?.schedule ?? null;
   const m50 = m50Summary(data?.m50);
-  const canOpen = !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && !(data?.tracked.legs.length);
+  const canOpen = !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && !(data?.tracked.legs.length) && (!hedgeWanted || hedgeRatio !== null);
   const canClose = !busy && preparing === null && (data?.tracked.legs.length ?? 0) > 0;
   return <div className="options-desk">
     <header className="ph">
@@ -442,6 +452,11 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
                       {QUANTITY_PRESETS.map(value => <option key={value} value={value}>{Number(value).toFixed(2)}</option>)}<option value="custom">自定义</option></select>
                       <input id="optionsQuantity" aria-label="自定义每腿数量" type="text" inputMode="decimal" value={preset === 'custom' ? custom : quantityInput} onChange={event => { setPreset('custom'); setCustom(event.target.value); }} /></div>
                     <small className="field-hint">调整数量后，自动重算保证金与交易成本。</small></div>
+                  {strategy === 'trend_m50' ? <div className="field"><label htmlFor="optionsHedge">同时开 BTC 永续 <span>% OF QTY</span></label>
+                    <div className="quantity-row"><select id="optionsHedge" value={hedgePreset} onChange={event => { if (event.target.value === 'custom' && hedgePreset !== 'off' && hedgePreset !== 'custom') setHedgeCustom(hedgePreset); setHedgePreset(event.target.value); }}>
+                      <option value="off">不开</option>{HEDGE_PRESETS.map(value => <option key={value} value={value}>{value}%</option>)}<option value="custom">自定义</option></select>
+                      <input aria-label="BTC 永续占期权数量的百分比" type="text" inputMode="numeric" disabled={!hedgeWanted} aria-invalid={hedgeWanted && hedgeRatio === null} value={!hedgeWanted ? '' : hedgePreset === 'custom' ? hedgeCustom : hedgePreset} placeholder={hedgeWanted ? '1–100' : '—'} onChange={event => { setHedgePreset('custom'); setHedgeCustom(event.target.value); }} /></div>
+                    <small className="field-hint" role="status">{!hedgeWanted ? '选择比例后，期权成交时同时开 BTCUSDT 永续：卖 Call 开多，卖 Put 开空。' : hedgeRatio === null ? '比例须为 1 到 100 的整数。' : `${preview?.legs[0]?.optionType === 'Call' ? '卖 Call 开多' : preview?.legs[0]?.optionType === 'Put' ? '卖 Put 开空' : '卖 Call 开多 / 卖 Put 开空'}，目标为期权成交数量的 ${hedgeRatio}%。已有同向持仓只补差额，已满足或持仓反向时不下单；平仓时永续须手动平。`}</small></div> : null}
                 </div>
                 <label className="confirm"><input type="checkbox" checked={riskChecked} onChange={event => setRiskChecked(event.target.checked)} /><span>{strategy === 'short_strangle' ? '我已核对两腿、报价和保证金上限，了解亏损无上限' : strategy === 'trend_m50' ? `我已核对信号方向、合约、报价和保证金上限，了解无保护腿${preview?.unboundedLoss ? '、亏损无上限' : ''}` : '我已核对四腿、报价和风险上限'}</span></label>
                 <button type="button" className="button primary" disabled={!canOpen} data-busy={preparing === 'open' ? '' : undefined} onClick={() => void prepare('open')}>{preparing === 'open' ? '正在生成方案…' : `实盘开仓${legWord(strategy)}`}</button>

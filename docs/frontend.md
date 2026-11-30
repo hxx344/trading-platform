@@ -228,6 +228,8 @@
 
 **G2c 组合询价（v0.17.0）**：对照工作台 `modules/greeks/app/static/index.html` 的 `pane-rfq`（第 153–176 行）、`app.js` 的 `renderRfq` / `quoteLegComparison` 与 `style.css` 的 `rfq-*` 规则（提交 2f0593d）。第五个标签“组合询价”（`#/options/rfq`，组件 `web/src/OptionsRfq.tsx`）：标题与状态标签，说明行加“创建 RFQ ↗”“取消询价”，询价 ID / 类型 / 有效期 / 报价数，每家报价一张卡（做市商与覆盖腿数、到期与剩余秒数、报价净额、链净额差、预估手续费、执行按钮、不能执行的原因，逐腿对比），执行确认对话框沿用 `trade-dialog`（腿与价格、三项金额、风险说明、勾选后提交）。差异：创建用执行台当前的策略与数量，发起前 `confirm()`；报价是否可执行、净额与手续费由服务算好，页面不自己算；确认绑定报价内容指纹（`quoteFingerprint`），报价更新后取消勾选并提示，报价消失或已提交时自动关闭；剩余秒数按服务时钟换算。读取在询价未结束时每 2 s、否则每 5 s，切走本标签即停。创建沿用 RequestIds，应答丢失时再点用同一请求编号核对。纯函数在 `options-form.ts`（`rfqCreateBody`、`rfqExecuteBody`、`rfqCreateProblem`、`rfqOpen`、`quoteFingerprint`、`quoteSecondsLeft`）。样式按原规则复制到 `options.css`，多选择器规则只取 rfq 部分，加 `.options-desk ` 前缀。回滚：先确认没有未结束的询价，再 `sudo bash install.sh --version v0.16.0`。
 
+**M50 同时开 BTC 永续（v0.137.0）**：工作台没有对应页面，是本服务新增的，范围与行为见 [options.md](options.md)「M50 同时开 BTC 永续」。执行台在结构选 M50 时多一栏（沿用 `.field` 与 `.quantity-row`：下拉「不开 / 25% / 50% / 75% / 100% / 自定义」加百分比输入，默认不开、不持久化），比例无效时开仓按钮禁用，改比例会取消风险勾选；确认框的 `.plan-legs` 里多一行永续（沿用 `.plan-leg`，不下单时方向标记不着色），风险说明与勾选文字各加一句；「组合执行」任务卡片多一行永续（沿用 `.execution-leg`）。全部沿用已有样式，没有新增 CSS。纯函数在 `options-form.ts`（`parseHedgeRatio`、`hedgePlanLines`、`hedgeTaskLine`，`planBody` 多一个参数）。回滚：`sudo bash install.sh --version v0.136.0`（先看 options.md 该节的回滚说明）。
+
 ## 行情监控页（Monitor M-1）
 
 **对照的工作台页面**：`modules/monitor/app/anthropic-panel.tsx`（提交 `35ebb94`）与 `spread-chart.tsx`（`4be9aa4`），按它在工作台 Hub 里嵌入显示的样子（不显示工作台顶栏）。数据规则复制自 `lib/anthropic-history.ts`（`35ebb94`）、`lib/market.ts` 与 `lib/chart-ranges.ts`（`8470785`）、`lib/chart-sampling.ts`（`7581e78`），放在 `web/src/monitor-history.ts`；走势图用已复制的 `svg-plot.tsx`。

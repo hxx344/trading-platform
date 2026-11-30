@@ -12,6 +12,7 @@ import type { FetchLike } from '../live/http.ts';
 import { bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from '../live/permissions.ts';
 import { describe, type LiveCredentials } from '../live/values.ts';
 import { createOptionsClient, type OptionsClient } from '../options/client.ts';
+import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, validHedgeRatio } from '../options/hedge.ts';
 import { SCHEDULE_TICK_MS, createOptionsEngine, type OptionsEngine } from '../options/engine.ts';
 import { MARKET_REFRESH_MS, createOptionMarket, type OptionMarket } from '../options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../options/store.ts';
@@ -139,11 +140,12 @@ export function optionsViews(engine: OptionsEngine) {
     state: () => engine.stateView(),
     performance: () => engine.performanceView(),
     plan: async (body: unknown) => {
-      const value = exactKeys(body, ['operation'], ['quantity', 'mode']);
+      const value = exactKeys(body, ['operation'], ['quantity', 'mode', 'hedgeRatioPct']);
       if (value.operation !== 'open' && value.operation !== 'close') reject('invalid_value', 'operation 须为 open 或 close');
-      if (value.operation === 'close' && (value.quantity !== undefined || value.mode !== undefined)) reject('invalid_value', '平仓计划不接受数量或策略');
+      if (value.operation === 'close' && (value.quantity !== undefined || value.mode !== undefined || value.hedgeRatioPct !== undefined)) reject('invalid_value', '平仓计划不接受数量、策略或永续比例');
+      if (value.hedgeRatioPct !== undefined && !validHedgeRatio(value.hedgeRatioPct)) reject('invalid_value', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
       const qty = quantity(value.quantity), strategy = mode(value.mode);
-      return engine.createPlan({ operation: value.operation as 'open' | 'close', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}) });
+      return engine.createPlan({ operation: value.operation as 'open' | 'close', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}), ...(value.hedgeRatioPct === undefined ? {} : { hedgeRatioPct: value.hedgeRatioPct as number }) });
     },
     start: async (body: unknown) => {
       const value = exactKeys(body, ['planId', 'requestId', 'confirmLive'], ['minNetIncomeUsd', 'maxNetCostUsd']);

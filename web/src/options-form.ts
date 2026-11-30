@@ -2,7 +2,7 @@
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
 // 2f0593d).
-import type { ChainRow, Execution, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, ScheduleView, StrategyMode, Task, TaskStatus, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
+import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, ScheduleView, StrategyMode, Task, TaskStatus, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
 
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'];
 export const isActive = (task: Pick<Task, 'status'>): boolean => ACTIVE_STATUSES.includes(task.status);
@@ -35,8 +35,38 @@ export function parseQuantity(text: string): string | null {
   return QUANTITY.test(value) && Number(value) > 0 ? value.replace(/^0+(?=\d)/, '') : null;
 }
 
-export function planBody(operation: 'open' | 'close', quantity: string, mode: StrategyMode): Record<string, unknown> {
-  return operation === 'open' ? { operation, quantity, mode } : { operation };
+/** hedgeRatioPct: M50 opening only, the BTC perpetual as a percentage of the option quantity; null leaves it out. */
+export function planBody(operation: 'open' | 'close', quantity: string, mode: StrategyMode, hedgeRatioPct: number | null = null): Record<string, unknown> {
+  return operation === 'open' ? { operation, quantity, mode, ...(mode === 'trend_m50' && hedgeRatioPct !== null ? { hedgeRatioPct } : {}) } : { operation };
+}
+
+export const HEDGE_PRESETS = ['25', '50', '75', '100'] as const;
+/** The perpetual's share of the option quantity: a whole percentage from 1 to 100, or null. */
+export function parseHedgeRatio(text: string): number | null {
+  const value = text.trim();
+  return /^\d{1,3}$/.test(value) && Number(value) >= 1 && Number(value) <= 100 ? Number(value) : null;
+}
+const hedgeSideWord = (side: 'Buy' | 'Sell'): string => side === 'Buy' ? '买入开多' : '卖出开空';
+const heldWord = (held: string | null): string => held === null ? '未读取' : Number(held) === 0 ? '无' : `${Number(held) > 0 ? '多' : '空'} ${held.replace(/^-/, '')}`;
+/** The confirmation's lines for the perpetual: what will be sent if the option leg fills in full. */
+export function hedgePlanLines(hedge: PlanHedge): { order: string; detail: string; note: string } {
+  const sends = Number(hedge.orderQty) > 0;
+  return {
+    order: sends ? `${hedgeSideWord(hedge.side)} ${hedge.orderQty} BTC` : '不下单',
+    detail: `目标 ${hedge.targetQty} BTC（期权数量的 ${hedge.ratioPct}%）· 现有持仓 ${heldWord(hedge.heldQty)}${sends && hedge.referencePrice ? ` · IOC 限价约 ${hedge.referencePrice}${hedge.notionalUsd === null ? '' : `，名义 ${money(hedge.notionalUsd)}`}` : ''}`,
+    note: hedge.note ?? '',
+  };
+}
+/** The task card's line for the perpetual. */
+export function hedgeTaskLine(hedge: Hedge): { label: string; tone: 'profit' | 'loss' | 'muted'; detail: string } {
+  const label = hedge.status === 'filled' ? '已成交' : hedge.status === 'partial' ? '部分成交，其余已撤' : hedge.status === 'unfilled' ? '未成交，已撤' : hedge.status === 'not_sent' ? '未下单'
+    : hedge.status === 'skipped' ? '未下单' : hedge.status === 'pending' ? '等待期权腿结束' : hedge.status === 'sending' ? '正在下单' : '状态未确认，请到交易所核对';
+  const tone = hedge.status === 'filled' ? 'profit' : hedge.status === 'pending' || hedge.status === 'skipped' || hedge.status === 'sending' ? 'muted' : 'loss';
+  const parts = [`期权数量的 ${hedge.ratioPct}%`];
+  if (hedge.targetQty !== null) parts.push(`目标 ${hedge.targetQty}`);
+  if (hedge.heldQty !== null) parts.push(`下单前持仓 ${heldWord(hedge.heldQty)}`);
+  if (hedge.orderQty !== null) parts.push(`委托 ${hedge.orderQty} @ ${hedge.price ?? '--'}`, `成交 ${hedge.filledQty}${hedge.avgPrice ? ` @ ${hedge.avgPrice}` : ''}`);
+  return { label, tone, detail: parts.join(' · ') };
 }
 
 /**

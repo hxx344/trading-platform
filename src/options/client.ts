@@ -14,6 +14,7 @@ export const BYBIT_HOST = 'https://api.bybit.com';
 const RECV_WINDOW = '5000';
 const MAX_CLOCK_OFFSET_MS = 300_000;
 const DAY_MS = 86_400_000;
+const PERP_SYMBOL = 'BTCUSDT';
 
 // Only codes that prove a refusal before execution; anything else (server timeout or internal error, duplicate request,
 // orderLinkId already exists, order still processing, undocumented codes) stays unknown. Copied from bybit.py.
@@ -94,6 +95,15 @@ export interface OptionsClient {
   rfqTrades(rfqId: string, signal: AbortSignal): Promise<Row[]>;
   amend(symbol: string, link: string, price: string, signal: AbortSignal, beforeSend?: () => void): Promise<Row>;
   cancel(symbol: string, link: string, signal: AbortSignal): Promise<Row>;
+  // ---- The BTCUSDT perpetual beside an M50 opening (hedge.ts) --------------------------------------------------------
+  perpInstrument(signal: AbortSignal): Promise<Row>;
+  /** Every BTCUSDT position row, read to the end of the list. */
+  perpPositions(signal: AbortSignal): Promise<Row[]>;
+  /** One IOC limit in one-way mode; never reduce-only. */
+  perpCreate(order: { side: 'Buy' | 'Sell'; qty: string; price: string; link: string }, signal: AbortSignal, beforeSend: () => void): Promise<Row>;
+  /** As order(), for the perpetual: null only when the open list and the history were both read to the end and lack it. */
+  perpOrder(link: string, signal: AbortSignal): Promise<Row | null>;
+  perpExecutions(link: string, signal: AbortSignal): Promise<Row[]>;
 }
 
 export interface OptionsClientOptions { marketClient?: MarketClient; credentials: LiveCredentials; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string }
@@ -193,6 +203,24 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     return data.list as Row[];
   };
 
+  // Closed records can leave the open list after a venue restart; absence from both is unknown, never a cancellation.
+  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string) => void, requireEnd?: boolean): Promise<Row | null> {
+    for (const path of ['/v5/order/realtime', '/v5/order/history']) {
+      let count = 0;
+      const rows = await pages(path, { category, symbol, orderLinkId: link, limit: '50' }, ['orderId'], signal, page => {
+        for (const row of page) if (row.orderLinkId === link) {
+          seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '');
+        }
+        count += page.length;
+        if (count > 1 || page.some(row => row.orderLinkId !== link || row.symbol !== symbol || typeof row.orderId !== 'string' || !row.orderId.trim())) {
+          throw new VenueError('read-failed', 'Bybit 按关联号查询的订单身份不一致、缺失或重复');
+        }
+      }, requireEnd);
+      if (rows.length) return rows[0]!;
+    }
+    return null;
+  }
+
   return {
     syncClock,
     ...(marketClient ? { marketEpoch: () => marketClient.epoch() } : {}),
@@ -212,23 +240,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     portfolioMargin: signal => signed('GET', '/v5/asset/portfolio-margin', { baseCoin: 'BTC' }, signal),
     positions: signal => pages('/v5/position/list', { category: 'option', baseCoin: 'BTC', limit: '200' }, ['symbol', 'side'], signal),
     openOrders: signal => pages('/v5/order/realtime', { category: 'option', baseCoin: 'BTC', limit: '50' }, ['orderId'], signal),
-    order: async (symbol, link, signal, seen, requireEnd) => {
-      // Closed records can leave the open list after a venue restart; absence from both is unknown, never a cancellation.
-      for (const path of ['/v5/order/realtime', '/v5/order/history']) {
-        let count = 0;
-        const rows = await pages(path, { category: 'option', symbol, orderLinkId: link, limit: '50' }, ['orderId'], signal, page => {
-          for (const row of page) if (row.orderLinkId === link) {
-            seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '');
-          }
-          count += page.length;
-          if (count > 1 || page.some(row => row.orderLinkId !== link || row.symbol !== symbol || typeof row.orderId !== 'string' || !row.orderId.trim())) {
-            throw new VenueError('read-failed', 'Bybit 按关联号查询的订单身份不一致、缺失或重复');
-          }
-        }, requireEnd);
-        if (rows.length) return rows[0]!;
-      }
-      return null;
-    },
+    order: (symbol, link, signal, seen, requireEnd) => orderBy('option', symbol, link, signal, seen, requireEnd),
     executions: (link, signal, onPage) => pages('/v5/execution/list', { category: 'option', baseCoin: 'BTC', orderLinkId: link, limit: '50' }, ['execId'], signal, onPage, true),
     closedPositions: async (symbol, startMs, endMs, signal) => {
       // At most seven days per query.
@@ -260,5 +272,17 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     executeQuote: (rfqId, quoteId, signal, guard) => signed('POST', '/v5/rfq/execute-quote', { rfqId, quoteId, quoteSide: 'Sell' }, signal, guard),
     cancelRfq: (rfqId, signal) => signed('POST', '/v5/rfq/cancel-rfq', { rfqId }, signal),
     rfqTrades: async (rfqId, signal) => listOf(await signed('GET', '/v5/rfq/trade-list', { traderType: 'request', rfqId }, signal), '询价成交'),
+    perpInstrument: async signal => {
+      const reply = await exchange(fetchImpl, timeoutMs, { url: `${host}/v5/market/instruments-info?${new URLSearchParams({ category: 'linear', symbol: PERP_SYMBOL })}`, method: 'GET' }, { signal });
+      const code = codeOf(reply);
+      if (reply.status !== 200 || code !== 0) throw new VenueError('read-failed', failureText(reply, code));
+      const row = listOf(result(reply, 'read-failed'), '永续合约信息').find(item => item.symbol === PERP_SYMBOL);
+      if (!row) throw new VenueError('read-failed', 'Bybit 没有返回 BTCUSDT 永续合约信息');
+      return row;
+    },
+    perpPositions: signal => pages('/v5/position/list', { category: 'linear', symbol: PERP_SYMBOL, limit: '200' }, ['symbol', 'side'], signal, undefined, true),
+    perpCreate: ({ side, qty, price, link }, signal, guard) => signed('POST', '/v5/order/create', { category: 'linear', symbol: PERP_SYMBOL, side, orderType: 'Limit', qty, price, timeInForce: 'IOC', orderLinkId: link, positionIdx: 0, reduceOnly: false }, signal, guard),
+    perpOrder: (link, signal) => orderBy('linear', PERP_SYMBOL, link, signal, undefined, true),
+    perpExecutions: (link, signal) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, undefined, true),
   };
 }

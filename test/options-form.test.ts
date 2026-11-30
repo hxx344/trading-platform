@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLines, legWord, m50Summary, rfqStrategyLabel, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, taskSummary } from '../web/src/options-form.ts';
+import { autoOpenConfirm, chainLines, hedgePlanLines, hedgeTaskLine, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, taskSummary } from '../web/src/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options-types.ts';
 
 const PLAN: Plan = {
@@ -221,4 +221,24 @@ test('M50 页面文案：信号、建议动作与开仓按钮的腿数；计划�
   assert.deepEqual(planBody('open', '0.5', 'trend_m50'), { operation: 'open', quantity: '0.5', mode: 'trend_m50' });
   const views = optionsViews({ createPlan: async (request: unknown) => request } as unknown as OptionsEngine);
   return views.plan(planBody('open', '0.5', 'trend_m50')).then(request => assert.deepEqual(request, { operation: 'open', quantity: '0.5', mode: 'trend_m50' }));
+});
+
+test('M50 同时开 BTC 永续：比例只接受 1–100 的整数，只有 M50 开仓带上；确认框与任务卡片的说明', async () => {
+  for (const [text, value] of [['50', 50], [' 100 ', 100], ['1', 1], ['0', null], ['101', null], ['12.5', null], ['', null], ['abc', null], ['050', 50], ['５０', null], ['+50', null], ['1e2', null], ['0100', null]] as const) assert.equal(parseHedgeRatio(text), value, text);
+  assert.deepEqual(planBody('open', '0.5', 'trend_m50', 50), { operation: 'open', quantity: '0.5', mode: 'trend_m50', hedgeRatioPct: 50 });
+  assert.deepEqual(planBody('open', '0.5', 'trend_m50', null), { operation: 'open', quantity: '0.5', mode: 'trend_m50' });
+  assert.deepEqual(planBody('open', '0.5', 'iron_condor', 50), { operation: 'open', quantity: '0.5', mode: 'iron_condor' }, '其他结构不带');
+  assert.deepEqual(planBody('close', '0.5', 'trend_m50', 50), { operation: 'close' });
+  const views = optionsViews({ createPlan: async (request: unknown) => request } as unknown as OptionsEngine);
+  assert.deepEqual(await views.plan(planBody('open', '0.5', 'trend_m50', 50)), { operation: 'open', quantity: '0.5', mode: 'trend_m50', hedgeRatioPct: 50 });
+  const plan = { ratioPct: 50, symbol: 'BTCUSDT', side: 'Buy' as const, targetQty: '0.5', heldQty: '0.3', orderQty: '0.2', referencePrice: '100110', notionalUsd: 20_022, note: '已有 BTC 永续多单 0.3，只补差额' };
+  assert.deepEqual(hedgePlanLines(plan), { order: '买入开多 0.2 BTC', detail: '目标 0.5 BTC（期权数量的 50%）· 现有持仓 多 0.3 · IOC 限价约 100110，名义 $20,022', note: '已有 BTC 永续多单 0.3，只补差额' });
+  assert.deepEqual(hedgePlanLines({ ...plan, side: 'Sell', heldQty: '0.1', orderQty: '0', referencePrice: null, notionalUsd: null, note: '反向' }), { order: '不下单', detail: '目标 0.5 BTC（期权数量的 50%）· 现有持仓 多 0.1', note: '反向' });
+  const hedge = { ratioPct: 50, symbol: 'BTCUSDT', side: 'Sell' as const, link: 'tph-1', status: 'filled' as const, optionQty: '1', targetQty: '0.5', heldQty: '0', orderQty: '0.5', price: '99890.1', orderId: 'p1', filledQty: '0.5', avgPrice: '99990', message: null, updatedAt: 1 };
+  assert.deepEqual(hedgeTaskLine(hedge), { label: '已成交', tone: 'profit', detail: '期权数量的 50% · 目标 0.5 · 下单前持仓 无 · 委托 0.5 @ 99890.1 · 成交 0.5 @ 99990' });
+  assert.deepEqual([hedgeTaskLine({ ...hedge, status: 'unknown' }).label, hedgeTaskLine({ ...hedge, status: 'unknown' }).tone], ['状态未确认，请到交易所核对', 'loss']);
+  assert.deepEqual([hedgeTaskLine({ ...hedge, status: 'sending' }).label, hedgeTaskLine({ ...hedge, status: 'sending' }).tone], ['正在下单', 'muted']);
+  assert.deepEqual([hedgeTaskLine({ ...hedge, status: 'partial' }).tone, hedgeTaskLine({ ...hedge, status: 'unfilled' }).tone, hedgeTaskLine({ ...hedge, status: 'not_sent' }).tone], ['loss', 'loss', 'loss']);
+  assert.deepEqual(hedgeTaskLine({ ...hedge, status: 'pending', optionQty: null, targetQty: null, heldQty: null, orderQty: null, price: null, filledQty: '0', avgPrice: null }), { label: '等待期权腿结束', tone: 'muted', detail: '期权数量的 50%' });
+  assert.equal(hedgeTaskLine({ ...hedge, status: 'skipped', heldQty: '-0.7', orderQty: null }).detail, '期权数量的 50% · 目标 0.5 · 下单前持仓 空 0.7');
 });

@@ -27,7 +27,7 @@ const valid = () => {};
 
 test('记住的核对在 60 秒内直接给守卫，不再核对；30 秒起顺带补核一次', async () => {
   const s = setup(), key = s.state.key!;
-  s.cache.record(key, 1, s.state.t, valid);
+  s.cache.record(key, 1, s.state.t, 1, valid);
   s.state.t += 10_000;
   const guard = await s.cache.acquire(key, s.start, s.refresh);
   guard();
@@ -39,20 +39,20 @@ test('记住的核对在 60 秒内直接给守卫，不再核对；30 秒起顺�
 
 test('满 60 秒后重新核对，已准备的守卫也不再放行', async () => {
   const s = setup(), key = s.state.key!;
-  s.cache.record(key, 1, s.state.t, valid);
+  s.cache.record(key, 1, s.state.t, 1, valid);
   const old = await s.cache.acquire(key, s.start, s.refresh);
   s.state.t += 60_000;
   assert.throws(old, /失效或过期/);
   const next = s.cache.acquire(key, s.start, s.refresh);
   assert.equal(s.counts().starts, 1);
   s.pending[0]!(s.cache.guard(key));
-  s.cache.record(key, 1, s.state.t, valid);
+  s.cache.record(key, 1, s.state.t, 1, valid);
   (await next)();
 });
 
 test('补核在途时已准备的守卫照常放行；补核失败（clear）后立即拦下', async () => {
   const s = setup(), key = s.state.key!;
-  s.cache.record(key, 1, s.state.t, valid);
+  s.cache.record(key, 1, s.state.t, 1, valid);
   const guard = await s.cache.acquire(key, s.start, s.refresh);
   s.cache.track(key, new Promise(() => {}));
   guard();
@@ -69,7 +69,7 @@ test('有未恢复的失败、换凭据、代次变化或停止时，守卫都�
     (st: ReturnType<typeof setup>['state']) => { st.stopped = true; },
   ]) {
     const s = setup(), key = s.state.key!;
-    s.cache.record(key, 1, s.state.t, valid);
+    s.cache.record(key, 1, s.state.t, 1, valid);
     const guard = await s.cache.acquire(key, s.start, s.refresh);
     change(s.state);
     assert.throws(guard, /失效或过期/);
@@ -80,7 +80,7 @@ test('有未恢复的失败、换凭据、代次变化或停止时，守卫都�
 test('授权有效期在缓存期内到期：发送时仍被拦下', async () => {
   const s = setup(), key = s.state.key!;
   let expired = false;
-  s.cache.record(key, 1, s.state.t, () => { if (expired) throw new Error('Entropy API 钱包授权已到期'); });
+  s.cache.record(key, 1, s.state.t, 1, () => { if (expired) throw new Error('Entropy API 钱包授权已到期'); });
   const guard = await s.cache.acquire(key, s.start, s.refresh);
   guard();
   expired = true;
@@ -94,7 +94,7 @@ test('没有可用结果时等同一凭据在途的那次，不重复核对', as
   s.cache.track(key, flight);
   const a = s.cache.acquire(key, s.start, s.refresh), b = s.cache.acquire(key, s.start, s.refresh);
   assert.equal(s.counts().starts, 0);
-  s.cache.record(key, 1, s.state.t, valid);
+  s.cache.record(key, 1, s.state.t, 1, valid);
   resolve(s.cache.guard(key));
   (await a)();
   (await b)();
@@ -111,18 +111,19 @@ test('在途的是别的凭据时当场核对；记录时刻晚于此刻（时�
   void s.cache.acquire(key, s.start, s.refresh);
   assert.equal(s.counts().starts, 1);
   const t = setup();
-  t.cache.record(t.state.key!, 1, t.state.t + 5_000, valid);
+  t.cache.record(t.state.key!, 1, t.state.t + 5_000, 1, valid);
   assert.equal(t.cache.usable(t.state.key!), false);
 });
 
-test('观测到拒绝之后，在它之前发出的核对成功不再记下；之后发出的照常记下', () => {
+test('观测到拒绝之后，此刻已发出的核对成功不再记下；之后发出的照常记下，与墙钟无关', () => {
   const s = setup(), key = s.state.key!;
-  s.cache.record(key, 1, 900, valid);
+  s.cache.record(key, 1, s.state.t, 1, valid);
   assert.equal(s.cache.usable(key), true);
-  s.cache.deny(1_000);
+  s.cache.deny(3);
   assert.equal(s.cache.usable(key), false);
-  s.cache.record(key, 1, 999, valid);
-  assert.equal(s.cache.usable(key), false, '拒绝之前发出的成功不记下');
-  s.cache.record(key, 1, 1_000, valid);
-  assert.equal(s.cache.usable(key), true);
+  s.cache.record(key, 1, s.state.t, 3, valid);
+  assert.equal(s.cache.usable(key), false, '拒绝时已发出的成功不记下');
+  s.state.t -= 500;
+  s.cache.record(key, 1, s.state.t, 4, valid);
+  assert.equal(s.cache.usable(key), true, '时钟回拨后新发出的核对照常记下');
 });

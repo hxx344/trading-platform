@@ -9,9 +9,9 @@
 - 测试：`test/agent-proof.test.ts`（新增）、`test/dex-livekeys.test.ts`（两条引擎用例）
 - 文档：`docs/dexspread.md` 第 32、34 节
 
-提交：`82dedf7`、`4d91b3d`、`3230d5e`、`5d108e6` 与第 4 轮的修复提交。
+提交：`82dedf7`、`4d91b3d`、`3230d5e`、`5d108e6`、`f48cda4` 与第 5 轮的修复提交。
 
-审查共五轮，每轮新开一个只读 `r3-reviewer` 子代理，只交给它差异范围与待核查重点，不附作者的结论。
+审查共六轮，每轮新开一个只读 `r3-reviewer` 子代理，只交给它差异范围与待核查重点，不附作者的结论。
 
 | 轮次与级别 | 问题 | 处理 |
 | --- | --- | --- |
@@ -29,13 +29,15 @@
 | 第 4 轮 P2（待核实） | 反方向的到达顺序：R 的拒绝先到并清掉缓存，S 的成功后到又被记下。S 是在拒绝被观测到之前发出的，按 L209 不该恢复放行 | 已修：明确拒绝时记下观测时刻 `deniedAt`，此前发出的成功不再记下（`agent-proof.ts` 的 `deny`、`record`）；补单测和"拒绝先到"引擎断言。对两处改动各做一次变异（去掉 `deniedAt` 判断、去掉被取代时的 `deny`），对应用例都会失败 |
 | 第 4 轮 P2 | 文档第 34.2 节第 5 条只写了取代者仍在途的情形 | 已修：补上取代者已经返回的情形，以及 `deniedAt` 的规则 |
 | 第 4 轮 P2 | 审查记录指向的"文末"内容缺失，也没有写 5d108e6 的 CI 结果 | 已修：补全本记录 |
-| 第 5 轮 | 见文末 | 见文末 |
+| 第 5 轮 P2 | `deniedAt` 用的是墙钟，而且不分凭据。时钟回拨之后，新发出的核对成功也记不下，守卫在发送前抛错，Entropy 腿持续发不出单；换凭据窗口里旧凭据迟到的拒绝，会作废新凭据的成功 | 已修：改用单调的核对序号（`agentAttempt`），观测到拒绝时，序号不大于当时最大序号的成功不再记下；只认仍是现用凭据、同一代次的被取代拒绝；当前核对自己被拒时只清缓存。补单测，并在引擎用例里补"拒绝之后时钟回拨，新核对照常记下"的断言 |
+| 第 5 轮 P2 | 文档没有写拒收之后，正在等待的下单和启用实盘会怎样 | 已修：第 34.2 节第 5 条补上：等待者在发送前被拦下，下一笔重新核对；启用实盘仍然成功，但结果不记下 |
+| 第 6 轮 | 见文末 | 见文末 |
 
 已运行：
 
 - `pnpm check`、`pnpm build:web`；
 - 本机 `node --test test/agent-proof.test.ts`（8/8 通过），以及 `test/dex-livekeys.test.ts` 中的 Entropy 授权用例（4/4 通过）；
-- 分支 CI：`82dedf7` 通过（[46507806566](https://github.com/hxx344/trading-platform/actions/runs/46507806566)）；`4d91b3d` 通过（[46509366454](https://github.com/hxx344/trading-platform/actions/runs/46509366454)，systemd 拓扑组首次偶发失败，curl 返回 618，重跑后通过）；`3230d5e` 的 Test (1) 失败（即第 3 轮 P1）；`5d108e6` 通过（[46511360772](https://github.com/hxx344/trading-platform/actions/runs/46511360772)）；最后一个提交见文末。
+- 分支 CI：`82dedf7` 通过（[46507806566](https://github.com/hxx344/trading-platform/actions/runs/46507806566)）；`4d91b3d` 通过（[46509366454](https://github.com/hxx344/trading-platform/actions/runs/46509366454)，systemd 拓扑组首次偶发失败，curl 返回 618，重跑后通过）；`3230d5e` 的 Test (1) 失败（即第 3 轮 P1）；`5d108e6` 通过（[46511360772](https://github.com/hxx344/trading-platform/actions/runs/46511360772)）；`f48cda4` 通过（[46512041484](https://github.com/hxx344/trading-platform/actions/runs/46512041484)）；最后一个提交见文末。
 
 未运行与限制：
 

@@ -263,6 +263,11 @@ test('Entropy 授权后台补核：只在会有 Entropy 下单时补核，失败
     mode = 'ok'; before = calls;
     (await engine.entropyAgentGuard())();
     assert.equal(calls, before + 1);
+    time -= 10_000;
+    (await engine.entropyAgentGuard())();
+    (await engine.entropyAgentGuard())();
+    assert.equal(calls, before + 2, '拒绝之后时钟回拨：新发出的核对照常记下，下单不会每笔都核对');
+    time += 10_000;
 
     assert.equal((await settings({ on: false })).status, 200);
     const off = calls;

@@ -584,7 +584,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       if (!current()) return superseded();
       if (active) {
         clearAgentFailure();
-        agentProofs.record(key, revision, startedAt, requireValid);
+        agentProofs.record(key, revision, startedAt, attempt!, requireValid);
         return agentProofs.guard(key);
       }
       return () => {
@@ -593,12 +593,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, fe
       };
     }, error => {
       if (!current()) {
-        // 被取代的明确拒绝仍作废记住的成功，且此刻之前发出的核对随后成功也不再记下（L209）；失败状态交给取代它的核对。
-        if (active && error instanceof EntropyAgentDenied && revision === keyRevision.get('entropy')) agentProofs.deny(now());
+        // 被取代的明确拒绝仍作废记住的成功，且此刻已发出的核对随后成功也不再记下（L209）；只认仍是现用凭据、同一代次的拒绝。失败状态交给取代它的核对。
+        if (active && error instanceof EntropyAgentDenied && revision === keyRevision.get('entropy') && sameAgent(liveKeys?.read().keys.entropy, key)) agentProofs.deny(agentAttempt);
         return superseded();
       }
       if (active) {
-        if (error instanceof EntropyAgentDenied) agentProofs.deny(now()); else agentProofs.clear();
+        agentProofs.clear();
         const attempts = agentFailure && sameAgent(agentFailure.key, key) ? agentFailure.attempts + 1 : 1;
         const delay = error instanceof EntropyAgentDenied ? 60_000 : Math.min(30_000, 1_000 * 2 ** Math.min(5, attempts - 1));
         const reason = error instanceof Error ? error.message : '未能核实 Entropy 授权';

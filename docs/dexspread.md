@@ -1453,3 +1453,50 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 33.7 验证
 
 见 [reviews/2026-12-01-read-token-bulk-export.md](reviews/2026-12-01-read-token-bulk-export.md)。
+
+## 35. Entropy 单边剥头皮回测（R2，回滚版本为发布前的上一版）
+
+### 35.1 为什么做
+
+2026-12-01 用本机拉下的逐笔一档离线试过：领先所（Lighter 主网，和 Binance 永续的领先只差约 40 ms）1 秒内走了 X 基点、Entropy 还没跟，就在 Entropy 同方向吃单；平仓等领先所反向触发。结论随下单延迟变化很大（700 ms 下多数参数亏、350 ms 下稳定赚），参数也多，需要能在平台上对新录的数据反复回测，而不是每次都拉数据、跑临时脚本。本节把这个模型做成平台回测。只回测，不下单，不改实盘。
+
+### 35.2 回测模型
+
+数据是第 30 节的逐笔录制（`ticks.sqlite`），配对的两条腿：**Entropy 腿**是交易的那条，**另一条腿**作领先所（必须是行情流场所，Var 腿没有逐笔）。两条腿的时刻都是本机接收时刻，同一时钟。
+
+- **取价**：某时刻的一档 = 该腿在这个时刻及以前的最后一行。这一行是断点、下一行是断点（断点前一行到断点后第一条有价的行都按不知道，第 30.2 节）、或这已是最后一行而距今超过 65 秒，都算「不知道」，这一刻不判断（不开、不平，计入 `unknown`）。
+- **开仓**：空仓时，每条领先腿的逐笔行判断一次：领先腿中间价在过去 `windowMs` 内走了不少于 `triggerBps`，同一窗口内 Entropy 中间价朝同方向走了不到 `triggerBps × followShare`（还没跟上），就发 IOC：限价 = 信号时 Entropy 对价 ± `limitBps`；`latencyMs` 后 Entropy 的对价不越过限价算成交，按那一刻的对价成交，否则算没成交。发单后到撮合之前不再判断。
+- **平仓**（`exit` 四选一）：
+  - `hold`：只按最长持有平（固定持有，作对照）。
+  - `reverse`：领先腿反向走了不少于 `exitBps` 就吃单平仓，不看 Entropy。
+  - `mirror`：反向走了不少于 `exitBps`、且 Entropy 同窗口反向跟了不到 `exitBps × followShare` 才平。
+  - `flip`：同 `mirror` 的条件触发时发 2 倍数量的 IOC（限价规则同开仓），成交则平旧仓并开反向仓，没成交就继续持有旧仓。
+  - 四种都有最长持有 `maxHoldSec`，到时吃单平仓。平仓是吃单不设限价，`latencyMs` 后按对价成交。回放结束仍持有的按最后可用一档平掉，记为「期末」。
+- **成本**：每边 `feeBps`（默认取该配对 Entropy 腿的吃单费率，与配对回测同一来源），一笔往返两次。金额 = 基点 × `notionalUsd` / 10000。
+- **不模拟**：一档挂单量与部分成交、其他抢单的人、Entropy 撮合延迟的波动（固定 `latencyMs`）、资金费、领先所换成 Binance（领先测速的网格只有 100 ms 中间价，另行登记）。所以结果是乐观的上限，同一模型对价差策略的实盘每笔约高估 6 基点（2026-12-01 离线对比）。
+
+### 35.3 接口与页面
+
+- 复用 `POST /api/varlighter/backtest`，请求带 `mode: 'scalp'`：`{ mode, symbol, hours, params }`。`hours` 1–72（逐笔量大，7 天两条腿可到上千万行）；`params` 缺的字段用默认值：`triggerBps` 8、`exitBps` 与 `triggerBps` 相同、`windowMs` 1000、`latencyMs` 700、`limitBps` 2、`followShare` 0.5、`exit` `flip`、`maxHoldSec` 300、`notionalUsd` 1000、`feeBps` 取 Entropy 腿的吃单费率。配对必须一条腿是 Entropy、另一条腿是行情流场所。
+- 复用这条路径，执行面的转发、120 秒超时与 504 提示（第 11.7 节）、页面的只读请求白名单都不用改。旧版 DEX 收到 `mode` 字段会答「回测请求包含未知字段」。
+- 在 DEX 服务里起工作线程 `scalp-worker.ts`（`env: {}`，只读打开 `ticks.sqlite`，`query_only`），和配对回测共用「同时只跑一个回测」的限制，110 秒后终止。主线程只校验参数、起线程。
+- 应答：汇总（发单与成交次数、平仓笔数、每笔均值与标准误、胜率、持有中位、净盈亏、最大回撤、按平仓方式分组）、稳健性拆分（前后两半时间各自的笔数与盈亏、去掉最好 5 笔后的盈亏、最好与最差一笔）、累计净盈亏曲线（同配对回测的抽点）、最近 200 笔明细、两条腿的读入行数与覆盖时间、因不知道价而跳过的次数。
+- 页面：标的详情页「参数与回测」下面新增「单边剥头皮回测」面板，只在配对一条腿是 Entropy、另一条腿不是 Var 时显示。表单在 `varlighter-form.ts` 里转成请求（单测在 `web/test/varlighter-form.test.mjs`），样式沿用本页已有的 `vl-fields`、`vl-actions`、`vl-metrics` 与成交表，不加新样式。
+
+### 35.4 影响面与回滚
+
+- 新增 `src/varlighter/scalp.ts`（模型与参数校验，纯函数）、`src/varlighter/scalp-worker.ts`；`dex/host.ts` 的 `backtest` 视图按 `mode` 分流到 `engine.ts` 新增的 `scalpBacktest`（两种回测共用 `runReplay` 起线程）；`views.ts` 加应答类型；页面改 `VarLighterDetail.tsx`、`varlighter-form.ts`。不改库结构、设置项、执行面、实盘与录制。
+- 代价：回测期间工作线程把两条腿所选时段的逐笔读进内存（每行领先腿 16 字节、Entropy 腿 24 字节，72 小时约一两百 MB，线程结束即释放），并与录制写入共享 `ticks.sqlite` 的读锁（WAL 下读不挡写）。
+- 回滚到上一版：直接回退，没有数据迁移。
+
+### 35.5 验证
+
+- 单测 `test/dex-scalp.test.ts`：取价的「不知道」规则、反向平仓的成交与盈亏、已跟上不开仓、`mirror` 条件、IOC 没成交与放宽限价后成交、`flip` 与期末平仓、`hold` 到时平仓、参数校验；经 `varLighterViews` 走完整请求路径（空库、两腿对调、非 Entropy 配对、Var 领先腿报错）。
+- 与离线脚本对照：同一份 28 小时三个标的的数据，引擎结果与离线脚本逐项一致（700 ms 下 ≥8 反手 196 笔 $261、≥5 反向 1370 笔 $56；350 ms 下 ≥5 反向 2960 笔 $1425；固定持有 2 秒 7018 笔 −$590），28 小时三个标的约 1 秒跑完。
+- 页面：`scripts/dev-varlighter.ts` 造 6 小时 `lighter:NVDA`/`entropy:NVDA` 逐笔（Entropy 落后 600 ms），1280 与 375 宽度下面板、指标、曲线与明细正常，无横向溢出、无 CSP 报错。
+
+### 35.6 本次不做（登记）
+
+- 用领先测速（`lead.sqlite`）的 Binance 永续网格作领先腿。
+- 参数扫描（一次跑一组参数）；本机工具 `tools/varlighter/` 与只读 MCP 的剥头皮回测。
+- 一档挂单量、排队与部分成交。

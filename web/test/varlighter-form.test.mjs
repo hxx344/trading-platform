@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readSymbolParams, readGlobalParams, DEFAULT_SYMBOL, DEFAULT_GLOBAL } from '../../src/varlighter/strategy.ts';
 import { backtestRequest } from '../../src/varlighter/backtest.ts';
+import { scalpRequest } from '../../src/varlighter/scalp.ts';
 import { pairKey, parsePairKey } from '../../src/varlighter/model.ts';
 import { readCustomPair } from '../../src/varlighter/engine.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_RANGES as SERVER_EXEC_RANGES, LIVE_LIMIT_RANGES as SERVER_LIMIT_RANGES, readLiveExecSettings, readLiveSettings } from '../../src/varlighter/live.ts';
@@ -21,6 +22,7 @@ import {
   SIMPLE_SORT_KEYS, directionSides, entryProgress, matchesCombo, pairLabel, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch, quickEnableBody,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary,
+  SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
   baselineMissing, blockedAtEntry, breakdownRows, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
@@ -104,6 +106,30 @@ test('settings and backtest bodies carry exactly what the server reads', () => {
   assert.equal(request.params.entryBps, 20);
   assert.equal(request.hours, 168);
   assert.equal(backtestBody(key, 400, symbolForm(DEFAULT_SYMBOL), DEFAULT_GLOBAL).ok, false);
+});
+
+test('scalp backtest form: defaults match the server, field ranges agree, only Entropy-vs-stream pairs', () => {
+  const key = 'lighter:SNDK|entropy:SNDK';
+  const body = scalpBody(key, 24, scalpForm(0.25));
+  assert.ok(body.ok);
+  const request = scalpRequest(body.value, () => null);
+  assert.deepEqual(request, scalpRequest({ mode: 'scalp', symbol: key, hours: 24, params: { feeBps: 0.25 } }, () => null), '默认表单与服务端默认值一致');
+  for (const field of SCALP_FIELDS) {
+    for (const value of [field.min, field.max]) assert.ok(scalpRequest(scalpBody(key, 24, { ...scalpForm(0.25), [field.key]: String(value) }).value, () => null), `${field.key}=${value} 服务端也收`);
+    const below = scalpBody(key, 24, { ...scalpForm(0.25), [field.key]: String(field.min - 1) });
+    assert.equal(below.ok, false, `${field.key} 低于下限`);
+    assert.throws(() => scalpRequest({ mode: 'scalp', symbol: key, hours: 24, params: { feeBps: 0.25, [field.key]: field.min - 1 } }, () => null), new RegExp('须在'), `${field.key} 服务端同样拒绝`);
+  }
+  for (const hours of SCALP_HOURS) assert.equal(scalpRequest(scalpBody(key, hours, scalpForm(0)).value, () => null).hours, hours);
+  assert.equal(scalpBody(key, 168, scalpForm(0)).ok, false);
+  assert.equal(scalpBody(key, 24, scalpForm(null)).ok, false, '手续费未知要填');
+  assert.equal(scalpBody(key, 24, { ...scalpForm(0), exit: 'mirror' }).value.params.exit, 'mirror');
+  assert.deepEqual(scalpLegs('lighter', 'entropy'), { entropy: 'b', lead: 'lighter' });
+  assert.deepEqual(scalpLegs('entropy', 'rh'), { entropy: 'a', lead: 'rh' });
+  assert.equal(scalpLegs('var', 'entropy'), null);
+  assert.equal(scalpLegs('rh', 'lighter'), null);
+  assert.equal(scalpLegs('entropy', 'entropy'), null);
+  assert.deepEqual([holdText(700), holdText(12_400), holdText(86_000), holdText(null)], ['0.7 秒', '12 秒', '1 分钟', '—']);
 });
 
 test('custom pair form: same key as the server, rejects what the server rejects', () => {

@@ -17,6 +17,7 @@ import { createDexClient } from '../src/dex/ipc.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { DEFAULT_LEAD_WATCHER_PARAMS, LEAD_GRID_STEP_MS, type PersistLeadEvent, type PersistLeadGrid } from '../src/varlighter/lead.ts';
 import { LEAD_DB_FILE, openLeadStore } from '../src/varlighter/lead-store.ts';
+import { TICK_DB_FILE, TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
 import { ENTROPY_COST_SYNC_KEY, accountHashOf } from '../src/varlighter/entropy-cost.ts';
 import { runBacktest } from '../src/varlighter/backtest.ts';
 import { KNOWN_KINDS, REVIEW_KINDS, pairKey, regimeOf, varHourly, type Leg, type LiveVenue, type Sample } from '../src/varlighter/model.ts';
@@ -385,6 +386,25 @@ const now = Date.now();
   leadStore.flushBatch(seedEvents, seedGrid);
   leadStore.endRun(runId, gridEnd + LEAD_GRID_STEP_MS);
   leadStore.close();
+}
+
+// 预写入逐笔录制库（ticks.sqlite，第 30 节）：主网与 Entropy 的 NVDA 最近 6 小时，Entropy 比主网晚约 600 毫秒跟上，供剥头皮回测预览（第 35 节）。
+{
+  const ticks = openTickStore(join(dir, TICK_DB_FILE));
+  let seed = 7, mid = 182.25;
+  const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+  const lead: [number, number][] = [];
+  for (let t = now - 6 * 3_600_000; t < now - 1_000; t += 200) {
+    const jump = random() < 0.01 ? (random() < 0.5 ? -1 : 1) * (8 + random() * 15) : (random() - 0.5) * 1.2;
+    mid = Number((mid * (1 + jump / 10_000)).toFixed(3));
+    lead.push([t, mid]);
+  }
+  const rows: [string, number, number, number][] = [];
+  const quote = (value: number, lagged: number): [number, number] => [Number((value - 0.01).toFixed(3)), Number((lagged + 0.01).toFixed(3))];
+  for (const [t, value] of lead) rows.push(['lighter:NVDA', t * TICK_SEQ, ...quote(value, value)]);
+  for (const [t, value] of lead) { const late = value * (1 + (random() - 0.5) * 0.6 / 10_000); rows.push(['entropy:NVDA', (t + 600) * TICK_SEQ, ...quote(late, late)]); }
+  ticks.appendTicks(rows);
+  ticks.close();
 }
 
 /** 替身 WebSocket 的公共部分。 */
@@ -850,6 +870,7 @@ const dex = startDex({
     traders: createPreviewTraders(),
     lighterAuth: async venue => venue === 'lighter' ? 'preview-lighter-token' : null,
     connect: connectMockSocket,
+    tickStoreFile: join(dir, TICK_DB_FILE),
   },
 });
 await dex.ready;

@@ -19,7 +19,7 @@ import type { VariationalFetcher } from '../vendor/variational-market.mjs';
  * `variationalFetch`：Var token 询价的传输（默认经 python3 传输脚本），测试里换成替身。`tokenSource`：Var token 的来源；
  * DEX 服务里是执行面推来的内存值，不给就读 `dir` 里的 token 文件（本机测试）。
  */
-export interface VarLighterOptions { liveKeys?: import('../varlighter/livekeys.ts').LiveKeysStore; traders?: import('../varlighter/engine.ts').EngineOptions['traders']; signerProblem?: () => string | null; lighterAuth?: import('../varlighter/engine.ts').EngineOptions['lighterAuth']; leadStoreFile?: string; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; monoNow?: () => number; variationalFetch?: VariationalFetcher; tokenSource?: () => TokenSource; /** 实盘场所账户；不给就是没有配置。 */ accounts?: DexAccountsSource }
+export interface VarLighterOptions { liveKeys?: import('../varlighter/livekeys.ts').LiveKeysStore; traders?: import('../varlighter/engine.ts').EngineOptions['traders']; signerProblem?: () => string | null; lighterAuth?: import('../varlighter/engine.ts').EngineOptions['lighterAuth']; leadStoreFile?: string; /** 逐笔录制库路径；正式运行不给（同目录 ticks.sqlite），本地预览给。 */ tickStoreFile?: string; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; monoNow?: () => number; variationalFetch?: VariationalFetcher; tokenSource?: () => TokenSource; /** 实盘场所账户；不给就是没有配置。 */ accounts?: DexAccountsSource }
 export interface VarLighterHolder { engine: VarLighterEngine | null; error: string | null }
 
 export interface VarLighterViews {
@@ -84,7 +84,8 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     samples: (symbol, after, limit) => engine().views.samples(symbol, after, limit),
     ticks: (symbol, leg, after, limit) => engine().views.ticks(symbol, leg, after, limit),
     signals: (symbol, after, limit) => engine().views.signals(symbol, after, limit),
-    backtest: body => engine().views.backtest(body),
+    // 剥头皮回测走同一个接口，按 mode 分流（docs/dexspread.md 第 35 节）：执行面的超时与 504 提示照旧适用。
+    backtest: body => body !== null && typeof body === 'object' && (body as { mode?: unknown }).mode === 'scalp' ? engine().views.scalpBacktest(body) : engine().views.backtest(body),
     readiness: () => engine().views.readiness(),
     accounts: options => engine().views.accounts(options),
     accountsRefresh: () => engine().views.accountsRefresh(),

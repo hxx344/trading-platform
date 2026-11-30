@@ -5,6 +5,7 @@ import type { AccountFunding, AccountTrade } from '../../../src/varlighter/accou
 import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
+import type { ScalpExit, ScalpHow, ScalpParams } from '../../../src/varlighter/scalp.ts';
 import type { AccountsView, LiveBreakdownRow, LiveOutcomeCounts, LivePositionMark, LiveView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
@@ -326,6 +327,52 @@ export function backtestBody(symbol: string, hours: number, form: SymbolForm, gl
   if (!params.ok) return params;
   const { enabled: _enabled, ...rest } = params.value;
   return { ok: true, value: { symbol, hours, params: rest, global } };
+}
+
+// ---- 单边剥头皮回测（docs/dexspread.md 第 35 节）----
+export const SCALP_HOURS: readonly number[] = [6, 24, 48, 72];
+export const SCALP_EXIT_OPTIONS: readonly { id: ScalpExit; label: string }[] = [
+  { id: 'flip', label: '反向且 Entropy 没跟上时反手' }, { id: 'mirror', label: '反向且 Entropy 没跟上才平' }, { id: 'reverse', label: '领先腿反向就平' }, { id: 'hold', label: '只按最长持有平（对照）' },
+];
+export const SCALP_HOW_LABELS: Record<ScalpHow, string> = { reverse: '反向平仓', flip: '反手', timeout: '到最长持有', end: '期末' };
+type ScalpNumber = Exclude<keyof ScalpParams, 'exit'>;
+/** 与服务端 scalpRequest 同样的范围（服务端仍会再校验）。 */
+export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
+  { key: 'triggerBps', label: '开仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿在判断窗口内走了至少这么多' },
+  { key: 'exitBps', label: '平仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿反向走了至少这么多' },
+  { key: 'windowMs', label: '判断窗口', min: 100, max: 10_000, integer: true, unit: '毫秒' },
+  { key: 'followShare', label: '已跟上比例', min: 0, max: 1, unit: '', hint: 'Entropy 同窗口已走了阈值的这个比例就算跟上' },
+  { key: 'latencyMs', label: '下单延迟', min: 0, max: 5000, integer: true, unit: '毫秒', hint: '发单到撮合，开平仓都按它' },
+  { key: 'limitBps', label: '限价余量', min: 0, max: 100, unit: '基点', hint: 'IOC 限价比信号时的对价再让这么多' },
+  { key: 'maxHoldSec', label: '最长持有', min: 1, max: 86_400, integer: true, unit: '秒' },
+  { key: 'notionalUsd', label: '每笔名义金额', min: 1, max: 1_000_000, unit: '美元' },
+  { key: 'feeBps', label: '每边手续费', min: 0, max: 50, unit: '基点' },
+];
+export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit };
+/** 默认表单：同服务端默认值；手续费取 Entropy 腿的吃单费率，未知时留空要填。 */
+export function scalpForm(feeBps: number | null): ScalpForm {
+  return { triggerBps: '8', exitBps: '8', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: feeBps === null ? '' : String(feeBps), exit: 'flip' };
+}
+/** Entropy 那条腿与领先腿；配对不是「一条 Entropy、另一条行情流场所」时为 null（不显示剥头皮回测）。 */
+export function scalpLegs(a: VenueId, b: VenueId): { entropy: 'a' | 'b'; lead: VenueId } | null {
+  if ((a === 'entropy') === (b === 'entropy')) return null;
+  const lead = a === 'entropy' ? b : a;
+  return lead === 'var' ? null : { entropy: a === 'entropy' ? 'a' : 'b', lead };
+}
+/** 剥头皮的持有时间：一分钟以内按秒（多为几秒），否则同 duration。 */
+export function holdText(ms: number | null | undefined): string {
+  if (!finite(ms) || ms < 0) return '—';
+  return ms < 60_000 ? `${ms < 10_000 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000)} 秒` : duration(ms);
+}
+export function scalpBody(symbol: string, hours: number, form: ScalpForm): Parsed<Record<string, unknown>> {
+  if (!SCALP_HOURS.includes(hours)) return { ok: false, error: '回测时长须为 6、24、48 或 72 小时' };
+  const params: Record<string, unknown> = { exit: form.exit };
+  for (const field of SCALP_FIELDS) {
+    const parsed = readNumber(field, form[field.key]);
+    if (!parsed.ok) return parsed;
+    params[field.key] = parsed.value;
+  }
+  return { ok: true, value: { mode: 'scalp', symbol, hours, params } };
 }
 
 // ---- 走势图 ----

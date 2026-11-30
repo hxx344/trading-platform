@@ -6,6 +6,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["scripts/dev-crossex.ts", "--port", "4733"],
       "port": 4733
+    },
+    {
+      "name": "varlighter-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-varlighter.ts", "--port", "4746"],
+      "port": 4746
     }
   ]
 }

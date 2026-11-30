@@ -5,11 +5,12 @@ import { api } from '../api.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveTradeView } from '../../../src/varlighter/views.ts';
-import type { BacktestView, StateView, SymbolView } from '../../../src/varlighter/views.ts';
+import type { BacktestView, ScalpView, StateView, SymbolView } from '../../../src/varlighter/views.ts';
 import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampText, useWrite } from './parts.tsx';
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type SymbolForm,
+  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm, scalpLegs, type ScalpForm,
 } from './varlighter-form.ts';
 
 const RANGES: readonly { hours: number; label: string }[] = [{ hours: 6, label: '6 小时' }, { hours: 24, label: '1 天' }, { hours: 72, label: '3 天' }, { hours: 168, label: '7 天' }, { hours: 336, label: '14 天' }];
@@ -67,6 +68,7 @@ function Detail({ data, view, onChanged }: { data: SymbolView; view: StateView; 
       <ParamsPanel data={data} view={view} onChanged={onChanged} />
       <PlanPanel data={data} />
     </div>
+    {scalpLegs(data.a.venue, data.b.venue) ? <ScalpPanel data={data} /> : null}
     <TradesPanel title={`${data.symbol} · ${pairName} 实盘成交`} trades={data.trades} empty="这个范围内没有两腿都成交并平掉的实盘持仓（没开成、单腿的在实盘准备页）" />
   </>;
 }
@@ -169,6 +171,74 @@ function BacktestResultView({ result }: { result: BacktestView }) {
       {blocked.length ? `；达到入场但没开仓：${blocked.map(([key, count]) => `${key} ${count}`).join('，')}` : ''}
       {result.truncated ? '；成交超过 1000 笔，只列最近 1000 笔' : ''}。</p>
     {result.trades.length ? <TradeTable trades={result.trades.slice(-50).reverse()} /> : null}
+  </div>;
+}
+
+function ScalpPanel({ data }: { data: SymbolView }) {
+  const legs = scalpLegs(data.a.venue, data.b.venue)!;
+  const fee = legs.entropy === 'a' ? data.fees.a : data.fees.b;
+  const [form, setForm] = useState<ScalpForm>(() => scalpForm(fee));
+  const [loadedFor, setLoadedFor] = useState(data.key);
+  const [hours, setHours] = useState(24);
+  const [result, setResult] = useState<ScalpView | null>(null);
+  const write = useWrite(), clearMessage = write.clear;
+  useEffect(() => { if (loadedFor !== data.key) { setForm(scalpForm(fee)); setLoadedFor(data.key); setResult(null); clearMessage(); } }, [data.key, fee, loadedFor, clearMessage]);
+  const body = scalpBody(data.key, hours, form);
+  const set = (patch: Partial<ScalpForm>) => setForm(current => ({ ...current, ...patch }));
+  const run = () => {
+    if (!body.ok) return;
+    void write.run('scalp', () => api<ScalpView>(`${VARLIGHTER_BASE}/backtest`, { body: body.value, timeoutMs: 125_000 }),
+      value => { setResult(value); return `回测完成：${value.summary.trades} 笔，净 ${signedUsd(value.summary.netUsd)}`; });
+  };
+  return <section className="panel" aria-label="单边剥头皮回测">
+    <div className="panel-heading"><h2>单边剥头皮回测（Entropy 腿）</h2><span className="muted">{venueShort(legs.lead)} 逐笔领先触发，只在 Entropy 吃单 · 用实盘逐笔录制，最多 72 小时 · 只回测，不下单</span></div>
+    <div className="vl-fields">
+      {SCALP_FIELDS.map(field => <label className="vl-field" key={field.key}>{field.label}{field.unit ? `（${field.unit}）` : ''}
+        <input inputMode="decimal" value={form[field.key]} onChange={event => set({ [field.key]: event.target.value } as Partial<ScalpForm>)} />
+        {field.hint ? <small>{field.hint}</small> : null}</label>)}
+      <label className="vl-field">平仓方式<select value={form.exit} onChange={event => set({ exit: event.target.value as ScalpForm['exit'] })}>
+        {SCALP_EXIT_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select>
+        <small>四种都在最长持有到时吃单平仓</small></label>
+    </div>
+    <div className="vl-actions">
+      <label className="vl-field">回测范围<select value={hours} onChange={event => setHours(Number(event.target.value))}>{SCALP_HOURS.map(value => <option key={value} value={value}>最近 {value} 小时</option>)}</select></label>
+      <button type="button" className="button secondary" disabled={!body.ok || write.busy !== null} onClick={run}>{write.busy === 'scalp' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}回测</button>
+      {!body.ok ? <Callout tone="warning" role="status">{body.error}</Callout> : null}
+      {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
+    </div>
+    {result ? <ScalpResultView result={result} /> : <p className="vl-note">领先腿在判断窗口内走了开仓阈值、Entropy 还没跟上，就在 Entropy 同方向发 IOC，按下单延迟后的一档判断是否成交；平仓按所选方式。不模拟挂单量、排队与部分成交，结果偏乐观，见 docs/dexspread.md 第 35 节。</p>}
+  </section>;
+}
+
+function ScalpResultView({ result }: { result: ScalpView }) {
+  const s = result.summary;
+  const coverage = (side: ScalpView['lead']) => side.rows ? `${side.leg} ${side.rows.toLocaleString()} 行（${stampText(side.firstAt!)} 至 ${stampText(side.lastAt!)}）` : `${side.leg} 没有逐笔`;
+  const hows = (Object.keys(SCALP_HOW_LABELS) as (keyof typeof SCALP_HOW_LABELS)[]).filter(how => s.byHow[how].trades > 0);
+  return <div aria-label="剥头皮回测结果">
+    <div className="vl-metrics inset">
+      <Metric label="净盈亏" value={signedUsd(s.netUsd)} tone={tone(s.netUsd)} foot={`每笔 ${usd(result.params.notionalUsd, 0)} · 每边手续费 ${plain(result.params.feeBps, 2)} 基点已扣`} />
+      <Metric label="平仓" value={`${s.trades} 笔`} foot={`胜率 ${percent(s.winRate)} · 持有中位 ${holdText(s.medianHoldMs)}`} />
+      <Metric label="每笔均值" value={`${bps(s.avgNetBps)} 基点`} foot={s.stdErrBps === null ? '笔数不足，没有标准误' : `标准误 ±${plain(s.stdErrBps, 2)} 基点`} />
+      <Metric label="最大回撤" value={usd(s.maxDrawdownUsd)} foot={`去掉最好 5 笔 ${signedUsd(s.withoutTop5Usd)}`} />
+    </div>
+    {result.equity.length > 1 ? <div className="vl-chart small"><EquityChart points={result.equity} label="剥头皮回测累计净盈亏" /></div> : null}
+    <p className="vl-note">开仓发单 {s.sent.toLocaleString()} 次，成交 {s.filled.toLocaleString()} 次（{percent(s.sent ? s.filled / s.sent : null)}）
+      {result.params.exit === 'flip' ? `；反手发单 ${s.flipSent.toLocaleString()} 次，成交 ${s.flipFilled.toLocaleString()} 次` : ''}
+      {hows.length ? `；按平仓方式：${hows.map(how => `${SCALP_HOW_LABELS[how]} ${s.byHow[how].trades} 笔 ${signedUsd(s.byHow[how].netUsd)}`).join('，')}` : ''}。</p>
+    <p className="vl-note">前半段 {s.halves[0].trades} 笔 {signedUsd(s.halves[0].netUsd)}，后半段 {s.halves[1].trades} 笔 {signedUsd(s.halves[1].netUsd)}
+      {s.bestBps !== null && s.worstBps !== null ? `；最好一笔 ${bps(s.bestBps)} 基点，最差 ${bps(s.worstBps)} 基点` : ''}。</p>
+    <p className="vl-note">数据：领先腿 {coverage(result.lead)}；Entropy {coverage(result.entropy)}。{s.unknown ? `${s.unknown.toLocaleString()} 次因某条腿价格不知道（断线、录制缺口）没判断。` : ''}
+      {s.unclosed ? '期末持仓找不到可用一档，没有计入。' : ''}{result.truncated ? `成交只列最近 ${result.trades.length} 笔，汇总按全部。` : ''}</p>
+    {result.trades.length ? <div className="vl-table"><table>
+      <thead><tr><th>平仓时间</th><th>方向</th><th className="num">开仓 / 平仓价</th><th className="num">持有</th><th>方式</th><th className="num">净</th></tr></thead>
+      <tbody>{[...result.trades].reverse().slice(0, 50).map(trade => <tr key={`${trade.openedAt}-${trade.closedAt}-${trade.how}`}>
+        <td>{stampText(trade.closedAt)}<small>开 {stampText(trade.openedAt)}</small></td>
+        <td>{trade.side === 'long' ? '做多' : '做空'}</td>
+        <td className="num">{price(trade.entry)} / {price(trade.exit)}</td>
+        <td className="num">{holdText(trade.closedAt - trade.openedAt)}</td>
+        <td>{SCALP_HOW_LABELS[trade.how]}</td>
+        <td className={`num vl-${tone(trade.netUsd) || 'dim'}`}>{signedUsd(trade.netUsd)}<small>{bps(trade.netBps)} 基点</small></td>
+      </tr>)}</tbody></table></div> : <TableEmpty>这个范围内没有成交</TableEmpty>}
   </div>;
 }
 

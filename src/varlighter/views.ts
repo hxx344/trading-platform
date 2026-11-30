@@ -4,6 +4,7 @@ import type { KeyVenue } from '../dex/keys.ts';
 import type { CurveCoverage, EquityPoint } from './account-curves.ts';
 import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade } from './accounts.ts';
 import type { BacktestResult } from './backtest.ts';
+import type { ScalpResult } from './scalp.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
 import type { RecordStats } from './recorder.ts';
@@ -141,6 +142,8 @@ export interface SymbolView {
 export type LiveTradeView = Omit<ClosedTrade, 'reason'> & { reason: string };
 
 export type BacktestView = BacktestResult & { truncated: boolean };
+/** 剥头皮回测的应答（docs/dexspread.md 第 35 节）：trades 只带最近 SCALP_TRADES_SHOWN 笔，truncated 表示更早的没带；汇总按全部成交。 */
+export type ScalpView = ScalpResult & { mode: 'scalp'; truncated: boolean };
 
 export interface StoredEventView { id: number; at: number; kind: string; symbol: string | null; message: string }
 

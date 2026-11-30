@@ -1,0 +1,150 @@
+// Entropy 单边剥头皮回测（docs/dexspread.md 第 35 节）：取价规则、开平仓与反手、参数校验、工作线程读录制库。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { varLighterViews } from '../src/dex/host.ts';
+import { createVarLighterEngine } from '../src/varlighter/engine.ts';
+import type { SocketLike } from '../src/varlighter/feeds.ts';
+import { SCALP_HOURS_MAX, SCALP_STALE_MS, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
+import { readLeg } from '../src/varlighter/scalp-worker.ts';
+import { openVarLighterStore } from '../src/varlighter/store.ts';
+import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
+import type { ScalpView } from '../src/varlighter/views.ts';
+
+const T0 = 1_700_000_000_000;
+const fix = (value: number) => Math.round(value * 1e6) / 1e6;
+type Row = [t: number, mid: number | null];
+/** 逐笔：每行 [时刻（相对 T0）, 中间价]，买卖价各差 0.01；中间价为 null 是断点。 */
+function leg(rows: readonly Row[]): ScalpLeg {
+  const n = rows.length, out: ScalpLeg = { t: new Float64Array(n), bid: new Float64Array(n), ask: new Float64Array(n), n };
+  rows.forEach(([t, mid], i) => { out.t[i] = T0 + t; out.bid[i] = mid === null ? Number.NaN : fix(mid - 0.01); out.ask[i] = mid === null ? Number.NaN : fix(mid + 0.01); });
+  return out;
+}
+const P: ScalpParams = { triggerBps: 8, exitBps: 8, windowMs: 1000, latencyMs: 700, limitBps: 2, followShare: 0.5, exit: 'reverse', maxHoldSec: 300, notionalUsd: 1000, feeBps: 0.2 };
+// 领先腿 10s 时涨 10 基点，40s 时跌 12 基点；Entropy 11s 才跟上涨、41s 才跟下跌。
+const LEAD: Row[] = [[0, 100], [10_000, 100.1], [40_000, 99.98], [60_000, 99.98]];
+const ENT: Row[] = [[0, 100], [11_000, 100.1], [41_000, 99.98], [60_000, 99.98]];
+const run = (over: Partial<ScalpParams>, lead = LEAD, ent = ENT, to = 70_000) => runScalp('lighter:X|entropy:X', { lead: 'lighter:X', entropy: 'entropy:X' }, leg(lead), leg(ent), T0, T0 + to, { ...P, ...over });
+const near = (actual: number, expected: number, label: string) => assert.ok(Math.abs(actual - expected) < 1e-6, `${label}: ${actual} ≠ ${expected}`);
+
+test('取价：断点、断点之前那一段、最后一行太旧都算不知道', () => {
+  const l = leg([[0, 100], [1_000, 101], [2_000, null], [3_000, 102]]);
+  assert.equal(scalpTop(l, T0 - 1), null, '第一行之前');
+  assert.deepEqual(scalpTop(l, T0 + 500), { bid: 99.99, ask: 100.01, mid: 100 });
+  assert.equal(scalpTop(l, T0 + 1_500), null, '下一行是断点：这一段不知道');
+  assert.equal(scalpTop(l, T0 + 2_500), null, '断点本身');
+  assert.equal(scalpTop(l, T0 + 3_000)!.mid, 102);
+  assert.equal(scalpTop(l, T0 + 3_000 + SCALP_STALE_MS)!.mid, 102);
+  assert.equal(scalpTop(l, T0 + 3_001 + SCALP_STALE_MS), null, '最后一行超过 65 秒');
+});
+
+test('反向触发就平：按延迟后的对价开平，扣两边手续费', () => {
+  const r = run({});
+  assert.equal(r.summary.sent, 1); assert.equal(r.summary.filled, 1); assert.equal(r.trades.length, 1);
+  const [trade] = r.trades;
+  assert.deepEqual([trade!.side, trade!.how, trade!.openedAt, trade!.closedAt, trade!.entry, trade!.exit], ['long', 'reverse', T0 + 10_700, T0 + 40_700, 100.01, 100.09]);
+  near(trade!.netBps, (100.09 - 100.01) / 100.01 * 1e4 - 0.4, '每笔基点');
+  near(r.summary.netUsd, trade!.netBps / 10, '名义 1000 美元');
+  assert.deepEqual(r.summary.byHow.reverse, { trades: 1, netUsd: r.summary.netUsd });
+  assert.equal(r.summary.halves[0].trades + r.summary.halves[1].trades, 1);
+  assert.equal(r.equity.length, 1);
+});
+
+test('Entropy 已经跟上就不开；mirror 要求 Entropy 没跟上才平', () => {
+  // Entropy 与领先腿同时涨：已跟上，不开。
+  assert.equal(run({}, LEAD, [[0, 100], [10_000, 100.1], [40_000, 99.98], [60_000, 99.98]]).summary.sent, 0);
+  // 下跌时 Entropy 已跟：mirror 不平，到期末按最后一行平掉。
+  const r = run({ exit: 'mirror' }, LEAD, [[0, 100], [11_000, 100.1], [40_000, 99.98], [60_000, 99.98]]);
+  assert.deepEqual(r.trades.map(trade => trade.how), ['end']);
+  assert.equal(r.trades[0]!.closedAt, T0 + 60_000);
+});
+
+test('IOC 没成交：撮合时对价越过限价', () => {
+  const jumped: Row[] = [[0, 100], [10_500, 100.1], [41_000, 99.98], [60_000, 99.98]];
+  const r = run({}, LEAD, jumped, 30_000);
+  assert.deepEqual([r.summary.sent, r.summary.filled, r.trades.length], [1, 0, 0]);
+  // 限价放宽到越过的幅度就成交。
+  assert.equal(run({ limitBps: 10 }, LEAD, jumped, 30_000).summary.filled, 1);
+});
+
+test('反手：2 倍 IOC 成交则平旧开新，期末按最后一行平', () => {
+  const r = run({ exit: 'flip' });
+  assert.deepEqual(r.trades.map(trade => [trade.how, trade.side]), [['flip', 'long'], ['end', 'short']]);
+  assert.deepEqual([r.summary.flipSent, r.summary.flipFilled], [1, 1]);
+  assert.equal(r.trades[1]!.entry, 100.09); assert.equal(r.trades[1]!.exit, 99.99);
+  near(r.summary.withoutTop5Usd, 0, '只有两笔');
+});
+
+test('固定持有与最长持有：到时吃单平', () => {
+  const r = run({ exit: 'hold', maxHoldSec: 5 });
+  assert.deepEqual(r.trades.map(trade => [trade.how, trade.closedAt]), [['timeout', T0 + 40_700]], '持有期满后下一条领先腿逐笔时平');
+});
+
+test('不知道价的时刻不判断，计入 unknown', () => {
+  const r = run({}, [[0, 100], [9_500, null], [10_000, 100.1], [40_000, 99.98], [60_000, 99.98]], ENT, 30_000);
+  assert.equal(r.summary.sent, 0, '窗口起点落在断点之前那一段');
+  assert.ok(r.summary.unknown >= 1);
+  const gone = run({}, LEAD, [[0, 100], [11_000, 100.1], [12_000, null]], 70_000);
+  assert.equal(gone.trades.length, 0); assert.equal(gone.summary.unclosed, true, '期末 Entropy 是断点：没能平掉');
+});
+
+test('参数：缺省补默认、平仓阈值随开仓阈值、手续费未知必须给、越界与未知字段被拒', () => {
+  const fee = () => 0.25;
+  const request = scalpRequest({ mode: 'scalp', symbol: 'lighter:SNDK|entropy:SNDK', hours: 24, params: { triggerBps: 5 } }, fee);
+  assert.deepEqual(request, { symbol: 'lighter:SNDK|entropy:SNDK', hours: 24, params: { triggerBps: 5, exitBps: 5, windowMs: 1000, latencyMs: 700, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 1000, feeBps: 0.25 } });
+  const bad: [unknown, RegExp][] = [
+    [{ mode: 'scalp', symbol: 'x', hours: 1 }, /配对键无效/], [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: SCALP_HOURS_MAX + 1 }, /1 到 72 小时/],
+    [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, extra: 1 }, /未知字段 extra/], [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { foo: 1 } }, /未知字段 foo/],
+    [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { exit: 'x' } }, /平仓方式/], [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { latencyMs: -1 } }, /下单延迟/],
+    [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { followShare: 2 } }, /已跟上比例/], [null, /格式无效/],
+  ];
+  for (const [body, message] of bad) assert.throws(() => scalpRequest(body, fee), message);
+  assert.throws(() => scalpRequest({ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1 }, () => null), /每边手续费（基点）未知/);
+  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { feeBps: 0 } }, () => null).params.feeBps, 0);
+});
+
+class FakeSocket implements SocketLike {
+  readyState = 0;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  send() { /* 不需要 */ }
+  close() { this.readyState = 3; }
+}
+
+test('工作线程读录制库：按腿键与时段读逐笔，经同一个回测接口返回', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-scalp-'));
+  const tickFile = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, connect: () => new FakeSocket(), now: () => T0 + 70_000 });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  const views = varLighterViews({ engine, error: null });
+  const body = { mode: 'scalp', symbol: 'lighter:SNDK|entropy:SNDK', hours: 1, params: { feeBps: 0.2, exit: 'reverse' } };
+  const empty = await views.backtest(body) as ScalpView;
+  assert.deepEqual([empty.lead.rows, empty.entropy.rows, empty.summary.trades, empty.summary.avgNetBps], [0, 0, 0, null], '还没录到东西：空结果，不报错');
+
+  const ticks = openTickStore(tickFile);
+  const rowsOf = (key: string, rows: Row[]) => rows.map(([at, mid]) => [key, (T0 + at) * TICK_SEQ, mid === null ? null : fix(mid - 0.01), mid === null ? null : fix(mid + 0.01)] as [string, number, number | null, number | null]);
+  ticks.appendTicks([...rowsOf('lighter:SNDK', LEAD), ...rowsOf('entropy:SNDK', ENT), ...rowsOf('lighter:OTHER', [[10_000, 1]])]);
+  ticks.close();
+
+  const db = new DatabaseSync(tickFile, { readOnly: true });
+  try {
+    const read = readLeg(db, 'lighter:SNDK', T0 + 5_000, T0 + 40_000);
+    assert.deepEqual([...read.t], [T0 + 10_000, T0 + 40_000], '只读时段内、这条腿的行');
+    assert.equal(readLeg(db, 'rh:SNDK', T0, T0 + 70_000).n, 0, '没录过的腿');
+  } finally { db.close(); }
+
+  const view = await views.backtest(body) as ScalpView;
+  assert.equal(view.mode, 'scalp');
+  assert.deepEqual([view.lead.leg, view.entropy.leg, view.lead.rows, view.entropy.rows], ['lighter:SNDK', 'entropy:SNDK', 4, 4]);
+  assert.deepEqual(view.trades.map(trade => [trade.side, trade.how, trade.entry, trade.exit]), [['long', 'reverse', 100.01, 100.09]]);
+  assert.equal(view.truncated, false);
+  // A、B 两腿换位也认（Entropy 在 A 腿）。
+  assert.equal(((await views.backtest({ ...body, symbol: 'entropy:SNDK|lighter:SNDK' })) as ScalpView).lead.leg, 'lighter:SNDK');
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'lighter:SNDK|rh:SNDK' })), /正好一条腿是 Entropy/);
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'var:SNDK|entropy:SNDK' })), /Var 腿没有逐笔录制/);
+});

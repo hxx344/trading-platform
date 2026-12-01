@@ -29,8 +29,9 @@ import {
 import { parseRoute } from '../src/route-parse.ts';
 
 test('录制启用、等待首批、丢弃后的恢复、存储保护与上次快照分别显示', () => {
-  const record = { on: true, full: false, error: null, legs: 2, written: 7, signals: 1, dropped: 0, pending: 3, lastWriteAt: 1234 };
-  const status = patch => recordingStatus({ ...record, ...patch }, true).text;
+  const now = 130_000, storage = { checkedAt: now, full: false, error: null };
+  const record = { on: true, full: false, error: null, legs: 2, written: 7, signals: 1, dropped: 0, pending: 3, lastWriteAt: 1234, storage, policy: { maintenanceMs: 60_000 } };
+  const status = patch => recordingStatus({ ...record, ...patch }, true, now).text;
   assert.equal(status({}), '已启用');
   assert.equal(status({ on: false }), '未启用');
   assert.equal(status({ legs: 0, lastWriteAt: null }), '已启用 · 等待配对');
@@ -38,19 +39,28 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   assert.equal(status({ error: '录制线程退出', dropped: 3, pending: 0 }), '录制异常');
   assert.equal(status({ error: null, dropped: 3, pending: 0 }), '已启用', '累计丢弃在恢复后仍可非零');
   assert.equal(status({ on: false, error: '录制库打不开' }), '未能启动');
-  assert.equal(status({ full: true, error: null }), '存储保护已停写', '停写时仍可能有已确认的历史写入');
-  assert.equal(recordingStatus(record, false).text, '状态待更新');
-  assert.equal(recordingStatus({ on: true }, true).text, '状态未上报');
+  assert.equal(status({ storage: { ...storage, full: true } }), '存储保护已停写', '无需新的双腿批次');
+  assert.equal(status({ full: true }), '已启用', '独立维护已经恢复，旧批次仍为停写');
+  assert.equal(status({ storage: undefined, full: true }), '上次批次回报停写');
+  assert.equal(status({ storage: null, full: true, lastWriteAt: null }), '已启用 · 等待首次写入', '新线程没有测量前不借旧批次判定');
+  assert.equal(status({ storage: { ...storage, full: true, checkedAt: 10_000 } }), '维护读数待更新');
+  assert.equal(status({ storage: { ...storage, checkedAt: now + 1 } }), '维护读数待更新');
+  assert.equal(status({ storage: { ...storage, full: true, error: '维护失败' } }), '存储维护失败');
+  assert.equal(recordingStatus(record, false, now).text, '状态待更新');
+  assert.equal(recordingStatus({ on: true }, true, now).text, '状态未上报');
 });
 
 test('Binance 的连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分', () => {
-  const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0 };
-  assert.equal(binanceRecordingConnection(undefined, true).text, '未收到工作线程报告');
-  assert.equal(binanceRecordingConnection({ ...ref, pairs: 0, connected: false }, true).text, '等待配对');
-  assert.equal(binanceRecordingConnection({ ...ref, connected: false, error: '目录取不到' }, true).text, '行情未连接');
-  assert.equal(binanceRecordingConnection(ref, false).text, '连接待更新');
-  assert.equal(binanceRecordingConnection({ ...ref, connected: undefined }, true).text, '连接状态未上报');
-  assert.equal(binanceRecordingConnection({ ...ref, written: 0, matched: 0 }, true).text, '行情已连接');
+  const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0, reportedAt: 130_000 };
+  const connection = (view, fresh = true) => binanceRecordingConnection(view, fresh, 130_000, 60_000).text;
+  assert.equal(connection(undefined), '未收到工作线程报告');
+  assert.equal(connection({ ...ref, pairs: 0, connected: false }), '等待配对');
+  assert.equal(connection({ ...ref, connected: false, error: '目录取不到' }), '行情未连接');
+  assert.equal(connection(ref, false), '连接待更新');
+  assert.equal(connection({ ...ref, connected: undefined }), '连接状态未上报');
+  assert.equal(connection({ ...ref, written: 0, matched: 0 }), '行情已连接');
+  assert.equal(connection({ ...ref, reportedAt: 10_000 }), '参考腿报告已过期');
+  assert.equal(connection({ ...ref, reportedAt: undefined }), '上次报告已连接');
   assert.equal(formatDbBytes(undefined, 'iec'), '—');
   assert.equal(formatDbBytes(0, 'iec'), '0 B');
   assert.equal(formatDbBytes(384 * 1024, 'iec'), '384 KiB');

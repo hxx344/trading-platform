@@ -106,7 +106,7 @@ export interface OrphanRow {
 }
 export interface RecordingView extends RecordStats {
   /** 写入端的保留期与容量保护阈值。旧版状态没有这一项。 */
-  policy?: { retentionDays: number; maxBytes: number; minFreeBytes: number };
+  policy?: { retentionDays: number; maxBytes: number; minFreeBytes: number; maintenanceMs?: number };
 }
 export interface StateView {
   now: number; startedAt: number;

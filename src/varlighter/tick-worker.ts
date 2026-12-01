@@ -5,14 +5,21 @@ import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { BinanceRefPair, BinanceTickFeed, BinanceTickStats } from './binance-ticks.ts';
 import type { Connect } from './feeds.ts';
 import { hostBinanceFeed } from './recorder.ts';
-import { createTickWriter, freeBytesOf, openTickStore, type TickAck, type TickBatch } from './tick-store.ts';
+import { TICK_MAINTENANCE_MS, createTickWriter, freeBytesOf, openTickStore, type TickAck, type TickBatch, type TickStorageStatus } from './tick-store.ts';
 
 export interface TickWorkerData { tickFile: string }
 export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'refs'; pairs: BinanceRefPair[] } | { type: 'close' };
-export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats };
+export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats } | { type: 'storage'; status: TickStorageStatus };
 
-const MAINTAIN_MS = 60_000, FEED_MS = 1_000;
+const FEED_MS = 1_000;
 const isJob = (data: unknown): data is TickWorkerData => data !== null && typeof data === 'object' && typeof (data as TickWorkerData).tickFile === 'string';
+
+/** 启动与每分钟维护都独立回报，包括两腿没有批次、只有参考腿在写的时候。 */
+export function startTickMaintenance(maintain: (at: number) => TickStorageStatus, report: (status: TickStorageStatus) => void) {
+  const run = () => report(maintain(Date.now()));
+  run();
+  return setInterval(run, TICK_MAINTENANCE_MS);
+}
 
 if (!isMainThread && parentPort && isJob(workerData)) {
   const port = parentPort, reply = (message: TickWorkerReply) => port.postMessage(message);
@@ -20,14 +27,15 @@ if (!isMainThread && parentPort && isJob(workerData)) {
   const tickFile = workerData.tickFile;
   const log = (line: string) => reply({ type: 'log', line });
   const writer = createTickWriter(store, log, undefined, undefined, () => freeBytesOf(tickFile));
-  writer.maintain(Date.now());
-  const timer = setInterval(() => writer.maintain(Date.now()), MAINTAIN_MS);
-  let feed: BinanceTickFeed | null = null, sentStats = '';
+  const timer = startTickMaintenance(writer.maintain, status => reply({ type: 'storage', status }));
+  let feed: BinanceTickFeed | null = null, sentStats = '', reportedAt = -Infinity;
   const feedTimer = setInterval(() => {
     if (!feed) return;
     feed.tick();
-    const stats = feed.status(), encoded = JSON.stringify(stats);
-    if (encoded !== sentStats) { sentStats = encoded; reply({ type: 'binance', stats }); }
+    const stats = feed.status(), encoded = JSON.stringify(stats), now = Date.now();
+    if (encoded !== sentStats || now < reportedAt || now - reportedAt >= TICK_MAINTENANCE_MS) {
+      sentStats = encoded; reportedAt = now; reply({ type: 'binance', stats: { ...stats, reportedAt } });
+    }
   }, FEED_MS);
   port.on('message', (message: TickWorkerRequest) => {
     if (message.type === 'batch') { reply({ type: 'ack', ack: writer.write(message.batch) }); return; }

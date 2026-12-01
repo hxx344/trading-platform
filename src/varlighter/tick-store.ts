@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 export const TICK_DB_FILE = 'ticks.sqlite';
 export const TICK_RETENTION_DAYS = 7;
+export const TICK_MAINTENANCE_MS = 60_000;
 /** 库的在用页超过这个字节数就停止写入逐笔一档，降到 90% 以下恢复。 */
 export const TICK_MAX_BYTES = 20 * 1024 ** 3;
 /** 库所在磁盘的剩余空间低于这个字节数也停止写入（同盘还有交易状态要落盘），回到 1.1 倍以上恢复。 */
@@ -193,6 +194,8 @@ export type TickReader = ReturnType<typeof openTickReader>;
 export interface TickBatch { seq: number; ticks: TickRow[]; signals: SignalRow[] }
 /** 一批的写入结果：rows 是交来的逐笔行数，written 是实际写入的；bytes 是最近一次清理时量的在用字节数。 */
 export interface TickAck { seq: number; rows: number; written: number; signals: number; bytes: number | null; full: boolean; error: string | null }
+/** 本线程最近一次成功维护的读数。维护失败仍保留原时刻与读数，error 对应本次尝试。 */
+export interface TickStorageStatus { checkedAt: number | null; bytes: number | null; freeBytes: number | null; full: boolean | null; error: string | null }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
@@ -200,6 +203,7 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * 86_400_000,
   /** 库所在磁盘的剩余字节数；读不到返回 null（这时只按库的大小判断）。 */ freeBytes: () => number | null = () => null, minFreeBytes = TICK_MIN_FREE_BYTES) {
   let full = false, tooBig = false, diskLow = false, bytes: number | null = null, fullLogAt = -Infinity;
+  let checkedAt: number | null = null, lastFree: number | null = null;
   return {
     write(batch: TickBatch): TickAck {
       let written = 0, signals = 0, error: string | null = null;
@@ -210,7 +214,8 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
       }
       return { seq: batch.seq, rows: batch.ticks.length, written, signals, bytes, full, error };
     },
-    maintain(t: number): void {
+    maintain(t: number): TickStorageStatus {
+      let error: string | null = null;
       try {
         store.prune(t - retentionMs);
         bytes = store.bytes();
@@ -220,11 +225,13 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
         tooBig = bytes > (tooBig ? maxBytes * 0.9 : maxBytes);
         diskLow = free !== null && free < (diskLow ? minFreeBytes * 1.1 : minFreeBytes);
         full = tooBig || diskLow;
+        checkedAt = t; lastFree = free;
         if (full && t - fullLogAt >= 600_000) {
           fullLogAt = t;
           log(tooBig ? `varlighter: 逐笔录制库已到 ${Math.round(bytes / 1024 ** 2)} MiB 上限，暂停写入` : `varlighter: 磁盘剩余 ${Math.round((free ?? 0) / 1024 ** 2)} MiB，暂停写入逐笔录制库`);
         }
-      } catch (error) { log(`varlighter: 逐笔录制库清理失败：${errorText(error)}`); }
+      } catch (failure) { error = errorText(failure); log(`varlighter: 逐笔录制库清理失败：${error}`); }
+      return { checkedAt, bytes, freeBytes: lastFree, full: checkedAt === null ? null : full, error };
     },
   };
 }

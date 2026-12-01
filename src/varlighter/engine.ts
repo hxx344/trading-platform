@@ -21,7 +21,7 @@ import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
 import type { BinanceRefPair } from './binance-ticks.ts';
 import { createTickRecorder, directTickSink, workerTickSink } from './recorder.ts';
-import { TICK_DB_FILE, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
+import { TICK_DB_FILE, TICK_MAINTENANCE_MS, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
 import { sampleExtrema } from './account-curves.ts';
@@ -413,9 +413,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       });
   // 逐笔一档录制（第 30 节）：正式运行时由工作线程写库，主线程只攒批。
   const resolvedTickFile = tickStoreFile ?? (useLeadWorker ? join(dirname(store.file), TICK_DB_FILE) : null);
-  const makeTickSink = tickSink ?? (useLeadWorker ? workerTickSink : directTickSink);
   const recorder = createTickRecorder({
-    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined),
+    sink: resolvedTickFile === null ? null : handlers => {
+      if (useLeadWorker && !tickSink) return workerTickSink(resolvedTickFile, handlers, now);
+      return (tickSink ?? directTickSink)(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined);
+    },
     log,
   });
   /** 在录的腿：「场所:市场编号」→ 腿键。 */
@@ -1744,7 +1746,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
         })),
         live: lastLive, push: { ...pushStats },
-        record: { ...recorder.status(), policy: { retentionDays: TICK_RETENTION_DAYS, maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES } },
+        record: { ...recorder.status(), policy: { retentionDays: TICK_RETENTION_DAYS, maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES, maintenanceMs: TICK_MAINTENANCE_MS } },
         combos: COMBOS.map(combo => ({ combo, name: comboName(combo), enabled: settings.combos.includes(combo), pairs: pairs.filter(pair => !pair.custom && `${pair.a.venue}|${pair.b.venue}` === combo).length })),
       },
       firstSampleAt: firstSample === undefined ? (firstSample = store.firstSampleAt()) : firstSample,

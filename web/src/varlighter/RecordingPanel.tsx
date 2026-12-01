@@ -1,6 +1,6 @@
 import type { RecordingView } from '../../../src/varlighter/views.ts';
 import { Badge } from './parts.tsx';
-import { binanceRecordingConnection, recordingStatus } from './varlighter-form.ts';
+import { binanceRecordingConnection, recordingReportFresh, recordingStatus } from './varlighter-form.ts';
 import { formatDbBytes } from './varlighter-lead-form.ts';
 
 const counts = new Intl.NumberFormat('zh-CN');
@@ -8,13 +8,15 @@ const clock = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 });
 const count = (value: number | undefined) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? counts.format(value) : '—';
-const time = (value: number | undefined) => typeof value === 'number' && Number.isFinite(new Date(value).getTime()) ? clock.format(value) : '—';
+const time = (value: number | null | undefined) => typeof value === 'number' && Number.isFinite(new Date(value).getTime()) ? clock.format(value) : '—';
 
-/** 状态与快照时间都来自总览的同一次读取。bytes/full 是双腿批次带回的共享库维护结果。 */
+/** 复用总览快照，分别按工作线程维护与参考腿报告自己的时刻判断时效。 */
 export function RecordingPanel({ record, now, fresh }: { record?: RecordingView; now: number; fresh: boolean }) {
-  const status = record && recordingStatus(record, fresh);
-  const ref = record?.binance, connection = binanceRecordingConnection(ref, fresh);
-  const policy = record?.policy;
+  const status = record && recordingStatus(record, fresh, now);
+  const policy = record?.policy, storage = record?.storage, ref = record?.binance;
+  const connection = binanceRecordingConnection(ref, fresh, now, policy?.maintenanceMs);
+  const currentStorage = fresh && storage && !storage.error && recordingReportFresh(storage.checkedAt, now, policy?.maintenanceMs);
+  const currentRef = fresh && recordingReportFresh(ref?.reportedAt, now, policy?.maintenanceMs);
   return <section className="panel vl-record" aria-label="逐笔录制">
     <header className="panel-heading">
       <h2>逐笔录制 {status ? <Badge tone={status.tone}>{status.text}</Badge> : null}</h2>
@@ -28,19 +30,24 @@ export function RecordingPanel({ record, now, fresh }: { record?: RecordingView;
         <div><dt>累计丢弃（逐笔与信号）</dt><dd>{count(record.dropped)} 条</dd></div>
         <div><dt>已确认逐笔</dt><dd>{count(record.written)} 行</dd></div>
         <div><dt>已确认信号</dt><dd>{count(record.signals)} 条</dd></div>
-        <div><dt>最近成功写入</dt><dd>{record.lastWriteAt === null ? '本次尚无写入' : time(record.lastWriteAt)}</dd></div>
+        <div><dt>最近成功写入（主循环采样时刻）</dt><dd>{record.lastWriteAt === null ? '本次尚无写入' : time(record.lastWriteAt)}</dd></div>
       </dl>
       <div className="vl-record-line">
-        <strong>共享录制库</strong><span>最近维护时在用 <b>{formatDbBytes(record.bytes, 'iec')}</b></span>
+        <strong>共享录制库</strong>
+        {storage === undefined ? <span>上次批次回报在用 <b>{formatDbBytes(record.bytes, 'iec')}</b>，维护时刻未上报{record.full === true ? '，当时已停写' : ''}。</span>
+          : storage?.checkedAt == null ? <span>尚无本次工作线程的成功维护读数。</span>
+            : <><span>在用 <b>{formatDbBytes(storage.bytes, 'iec')}</b> · 磁盘可用 {storage.freeBytes == null ? '未测得' : formatDbBytes(storage.freeBytes, 'iec')}</span>
+              <span>成功维护 {time(storage.checkedAt)} · {currentStorage ? '' : '上次判定'}{storage.full === true ? '存储保护停写' : storage.full === false ? '允许写入' : '保护状态未上报'}</span></>}
         {policy ? <span>保留 {count(policy.retentionDays)} 天。库在用超过 {formatDbBytes(policy.maxBytes, 'iec')} 或磁盘可用低于 {formatDbBytes(policy.minFreeBytes, 'iec')} 时停写。</span> : <span>服务未提供保留期与保护阈值。</span>}
-        {!fresh && record.full ? <span>上次上报已触发存储保护</span> : null}
       </div>
+      {storage?.error ? <p className="vl-note err" role="status">上次存储维护错误：{storage.error}</p> : null}
       <div className="vl-record-line">
         <strong>Binance 参考腿</strong><Badge tone={connection.tone}>{connection.text}</Badge>
         {ref ? <><span>本次工作线程启动以来 · 已确认逐笔 {count(ref.written)} 行 · 丢弃 {count(ref.dropped)} 行</span>
-          <span>已核价 {count(ref.matched)} / {count(ref.pairs)} 对 · {count(ref.symbols)} 个合约</span></> : null}
+          <span>已核价 {count(ref.matched)} / {count(ref.pairs)} 对 · {count(ref.symbols)} 个合约</span>
+          <span>参考腿报告 {time(ref.reportedAt)} · 最近一档 {ref.lastTickAt === null ? '尚无' : time(ref.lastTickAt)}</span></> : null}
       </div>
-      {ref?.error ? <p className="vl-note err" role="status">{fresh ? 'Binance 参考腿错误' : '上次 Binance 参考腿错误'}：{ref.error}</p> : null}
+      {ref?.error ? <p className="vl-note err" role="status">{currentRef ? 'Binance 参考腿错误' : '上次 Binance 参考腿错误'}：{ref.error}</p> : null}
     </>}
   </section>;
 }

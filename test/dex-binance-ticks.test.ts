@@ -220,18 +220,24 @@ test('工作线程：只有在录的配对、还没有两腿批次时也启动�
   const saved = { use: process.env.NODE_USE_ENV_PROXY, proxy: process.env.HTTPS_PROXY };
   process.env.NODE_USE_ENV_PROXY = '1'; process.env.HTTPS_PROXY = 'http://127.0.0.1:9';
   const seen: (BinanceTickStats | null)[] = [];
-  const sink = workerTickSink(file, { ack: () => {}, lost: () => {}, log: () => {}, binance: stats => { seen.push(stats); } });
+  const maintenance: (number | null)[] = [];
+  let acks = 0;
+  const sink = workerTickSink(file, { ack: () => { acks++; }, lost: () => {}, log: () => {}, binance: stats => { seen.push(stats); },
+    storage: report => { maintenance.push(report?.checkedAt ?? null); } });
   try {
     sink.refs!([]);
     assert.equal(existsSync(file), false, '没有配对要录时不为此启动线程');
     sink.refs!([{ pair: NVDA, bases: [{ symbol: 'ZZZNOPE', mark: 1 }] }]);
     for (let waited = 0; !seen.some(stats => stats?.pairs === 1) && waited < 20_000; waited += 50) await new Promise(resolve => setTimeout(resolve, 50));
-    assert.ok(seen.some(stats => stats?.pairs === 1 && stats.matched === 0), '线程收到了这份配对');
+    assert.ok(seen.some(stats => stats?.pairs === 1 && stats.matched === 0 && Number.isFinite(stats.reportedAt)), '线程回报参考腿自己的状态时刻');
+    assert.ok(maintenance.some(at => at !== null && at > 0), '没有两腿批次也收到了工作线程的维护时刻');
+    assert.equal(acks, 0);
   } finally {
     await sink.close();
     for (const [key, value] of [['NODE_USE_ENV_PROXY', saved.use], ['HTTPS_PROXY', saved.proxy]] as const) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
   assert.equal(seen.at(-1), null);
+  assert.equal(maintenance.at(-1), null);
   const reader = openTickReader(file);
   try { assert.equal(reader.refOf(NVDA), null); } finally { reader.close(); }
 });

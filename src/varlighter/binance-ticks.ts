@@ -22,6 +22,7 @@ export interface BinanceTickStats {
   /** 在录的配对数、其中已经对上并核过价的配对数、在录的合约数。 */
   pairs: number; matched: number; symbols: number; connected: boolean; written: number; dropped: number;
   lastTickAt: number | null; catalogAt: number | null; error: string | null;
+  /** 工作线程发送状态的时刻。行情不变也每分钟回报，旧服务没有此项。 */ reportedAt?: number;
 }
 export interface BinanceTickFeedOptions {
   connect: Connect; fetchImpl: FetchLike; now: () => number; monoNow: () => number; log: (line: string) => void;

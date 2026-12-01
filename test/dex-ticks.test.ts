@@ -3,6 +3,7 @@
 // 行情、下单与账户全是替身，库是临时目录里的真实 SQLite；不连任何外部服务。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,7 +17,8 @@ import type { Sample } from '../src/varlighter/model.ts';
 import { SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
-import { TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
+import { TICK_MAINTENANCE_MS, TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
+import { startTickMaintenance, type TickWorkerRequest } from '../src/varlighter/tick-worker.ts';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z'); // 周一纽约 10:00（盘中）
 const DAY = 86_400_000;
@@ -186,6 +188,55 @@ function fakeSink() {
   return { state, make, ack };
 }
 
+test('没有双腿批次时，维护独立回报收紧与恢复、保留失败前的时刻，线程退出撤销其读数', t => {
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const store = openTickStore(':memory:');
+  let free = 2_000;
+  const writer = createTickWriter(store, () => {}, 2 ** 30, 7 * DAY, () => free, 1_000);
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: T0 });
+  assert.equal(recorder.status().storage, null);
+  const timer = startTickMaintenance(writer.maintain, status => sink.state.handlers!.storage!(status));
+  try {
+    const initial = recorder.status().storage!;
+    assert.deepEqual(initial, { checkedAt: T0, bytes: store.bytes(), freeBytes: 2_000, full: false, error: null });
+    free = 500; t.mock.timers.tick(TICK_MAINTENANCE_MS);
+    const stopped = recorder.status().storage!;
+    assert.deepEqual(stopped, { ...initial, checkedAt: T0 + TICK_MAINTENANCE_MS, freeBytes: 500, full: true });
+    t.mock.method(store, 'prune', () => { throw new Error('维护替身失败'); }, { times: 1 });
+    t.mock.timers.tick(TICK_MAINTENANCE_MS);
+    assert.deepEqual(recorder.status().storage, { ...stopped, error: '维护替身失败' });
+    free = 1_100; t.mock.timers.tick(TICK_MAINTENANCE_MS);
+    assert.deepEqual(recorder.status().storage, { ...initial, checkedAt: T0 + 3 * TICK_MAINTENANCE_MS, freeBytes: 1_100 });
+    assert.deepEqual([sink.state.batches.length, recorder.status().lastWriteAt], [0, null]);
+    sink.state.handlers!.lost();
+    assert.equal(recorder.status().storage, null);
+  } finally { clearInterval(timer); store.close(); }
+});
+
+test('同步构造 Worker 失败只结算一次丢弃，实际收到新线程维护报告后恢复', async () => {
+  let now = T0, attempts = 0;
+  const worker = Object.assign(new EventEmitter(), {
+    postMessage(message: TickWorkerRequest) { if (message.type === 'close') queueMicrotask(() => worker.emit('exit', 0)); },
+  });
+  const recorder = createTickRecorder({ sink: handlers => workerTickSink('unused', handlers, () => now, () => {
+    if (++attempts === 1) throw new Error('构造失败替身');
+    return worker as unknown as Worker;
+  }) });
+  recorder.signal(signal(now)); recorder.flush(now);
+  assert.match(recorder.status().error!, /启动失败：构造失败替身/);
+  assert.deepEqual([recorder.status().pending, recorder.status().dropped, recorder.status().storage], [0, 1, null]);
+  now += 2_000; recorder.signal(signal(now)); recorder.flush(now);
+  assert.deepEqual([attempts, recorder.status().dropped], [1, 2], '退避期间不重复拉起');
+  now = T0 + TICK_RESPAWN_MS;
+  recorder.setRefPairs([{ pair: LIVE_BTC, bases: [{ symbol: 'BTC', mark: 1 }] }]);
+  assert.equal(attempts, 2);
+  assert.match(recorder.status().error!, /构造失败替身/, '启动线程后仍等真实报告');
+  worker.emit('message', { type: 'storage', status: { checkedAt: now, bytes: 4096, freeBytes: null, full: false, error: null } });
+  assert.deepEqual([recorder.status().error, recorder.status().storage?.checkedAt, recorder.status().lastWriteAt, recorder.status().dropped], [null, now, null, 2]);
+  await recorder.close(now);
+  assert.equal(recorder.status().storage, null);
+});
+
 test('主线程缓冲：每条腿的第一行之前先记断点；同一毫秒按序号区分、时钟回拨不倒退；每秒核对补漏掉的变化、断点与关键帧', async () => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
   const tops: Record<string, TopQuote | null> = { 'rh:BTC': { bid: 100, ask: 100.02 }, 'lighter:BTC': null };
@@ -196,7 +247,7 @@ test('主线程缓冲：每条腿的第一行之前先记断点；同一毫秒�
   recorder.tick('entropy:BTC', 1, 2, T0); // 不在录的腿
   recorder.tick('rh:BTC', 0, 1, T0); recorder.tick('rh:BTC', 2, 1, T0); recorder.tick('rh:BTC', Number.NaN, 1, T0); // 不成立的一档
   recorder.signal(signal(T0));
-  assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 0, signals: 0, dropped: 0, pending: 5, lastWriteAt: null, bytes: null, full: false, error: null });
+  assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 0, signals: 0, dropped: 0, pending: 5, lastWriteAt: null, bytes: null, full: false, error: null, storage: null });
 
   tops['rh:BTC'] = { bid: 100.02, ask: 100.04 };
   recorder.flush(T0 + 1_000);
@@ -206,7 +257,7 @@ test('主线程缓冲：每条腿的第一行之前先记断点；同一毫秒�
   assert.deepEqual(sink.state.batches[0]!.signals, [signal(T0)]);
   assert.equal(recorder.status().pending, 5, '四条逐笔和一个信号交出未应答，全部算在途');
   sink.ack(sink.state.batches[0]!);
-  assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 4, signals: 1, dropped: 0, pending: 0, lastWriteAt: T0 + 1_000, bytes: 4096, full: false, error: null });
+  assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 4, signals: 1, dropped: 0, pending: 0, lastWriteAt: T0 + 1_000, bytes: 4096, full: false, error: null, storage: null });
 
   // 推送漏掉的变化、新出现的腿由核对补上；一档不可用记一条断点，之后不重复记。
   tops['rh:BTC'] = { bid: 100.5, ask: 100.52 }; tops['lighter:BTC'] = { bid: 99.9, ask: 100 };
@@ -729,8 +780,8 @@ test('引擎：没有给录制库路径的测试引擎不录，状态如实显�
   const { dir, closing } = tempDir(t);
   const engine = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'varlighter.sqlite')), connect: () => new FakeSocket(), now: () => T0 });
   closing(() => engine.close());
-  assert.deepEqual(engine.views.state().sources.record, { on: false, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null,
-    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3 } });
+  assert.deepEqual(engine.views.state().sources.record, { on: false, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null, storage: null,
+    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3, maintenanceMs: 60_000 } });
   assert.equal(existsSync(path.join(dir, 'ticks.sqlite')), false);
   assert.deepEqual(engine.views.ticks(LIVE_BTC, 'a', null, null).rows, []);
 });

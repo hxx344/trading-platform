@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced in a subshell by the disposable systemd downgrade scenario, using its active services and signed-off packages.
+# Sourced in a subshell by the disposable systemd downgrade scenario, using its active services and verified packages.
 # shellcheck disable=SC2154  # Paths, service names and probe functions come from that scenario.
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then echo 'Run deploy/test-platform-systemd.sh downgrade on the disposable CI runner.' >&2; exit 2; fi
 
@@ -162,6 +162,7 @@ position "$service" "$data" read 2
 dex_writer=$(pid "$dex")
 apply_package "$current_package"
 [[ $(pid "$dex") == "$dex_writer" ]]
+only_writer "$dex" "$dex_state" "$data"
 position "$dex" "$dex_state" read 3
 
 interrupt_at replace "$before_split"
@@ -181,5 +182,10 @@ position "$dex" "$dex_state" read 3
 executor_writer=$(pid "$service")
 apply_package "$before_split"
 [[ $(pid "$service") == "$executor_writer" ]]
+only_writer "$service" "$data" "$dex_state"
 position "$service" "$data" read 4
+curl --noproxy '*' -fsS --max-time 5 -b "$fixture/cookie" "$(url /api/varlighter/paper)" |
+  node -e 'const rows = JSON.parse(require("node:fs").readFileSync(0, "utf8")).positions;
+    const matches = rows.filter(p => p.id === "ci-handoff-open" && p.symbol === "var:CI-HANDOFF|rh:CI-HANDOFF");
+    if (matches.length !== 1 || matches[0].qty !== 4) throw new Error("Restored paper position is missing or stale in the running executor");'
 echo 'DEX handoff recovered all four interruptions and kept one writer on upgrade and downgrade'

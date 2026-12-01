@@ -438,6 +438,28 @@ for (const mode of ['撤后恢复', '当批恰好成交完', '重启接管', '�
   assert.deepEqual([h.binance.calls.cancel, h.binance.arrived.cancel, h.bybit.calls.place], [2, 1, hedgeSizes.length]);
 }));
 
+for (const venueStatus of ['expired', 'filled'] as const) test(`撤首腿收到 ${venueStatus} 终态但累计只部分成交：摘要仅说明已停止新增委托`, () => withHarness(async h => {
+  const { jobId, lead } = await partiallyFilledBatch(h);
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'CLUSDT', 'long', '0.1');
+  const cancel = h.binance.cancel.bind(h.binance);
+  h.binance.cancel = (binding, request, options) => cancel(binding, request, { ...options, beforeSend() {
+    options.beforeSend();
+    // The venue closes the order before matching the cancel. Its public report retains the real IDs and cumulative fill.
+    h.binance.fillResting(request.clientOrderId, '0.1');
+    lead.status = venueStatus;
+  } });
+  await h.ex.tickJobs();
+  const op = h.ex.jobView(jobId).legs[0].operation;
+  assert.deepEqual([op?.clientOrderId, op?.remoteId, op?.venueStatus, op?.state, op?.quantity, op?.filledQuantity],
+    [lead.request.clientOrderId, lead.remoteId, venueStatus, venueStatus === 'expired' ? 'canceled' : 'filled', '0.5', '0.3']);
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'CLUSDT', 'long', '0');
+  const view = await settle(h, jobId);
+  assert.equal(view.reason, '对冲腿一度无法发送，已停止新增首腿委托；两腿各成交 0.3 桶，计划 1 桶');
+  assert.deepEqual([view.status, view.locked, view.batches?.current], ['completed', false, 1]);
+  assert.deepEqual([h.binance.position(SIM_ACCOUNTS.binance, 'CLUSDT', 'long'), h.bybit.position(SIM_ACCOUNTS.bybit, 'CLUSDT', 'short')], ['0.3', '0.3']);
+  assert.deepEqual([h.binance.calls.place, h.binance.arrived.cancel, h.bybit.calls.place], [1, 1, 1]);
+}));
+
 test('首腿挂单期间对冲腿被拒：先撤首腿挂单再转人工，不让后续成交无人对冲', () => withHarness(async h => {
   const { jobId } = await previewAndConfirm(h, leadIntent({ quantity: '2' }));
   await tick(h);

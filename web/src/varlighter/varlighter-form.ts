@@ -6,7 +6,7 @@ import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSet
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { ScalpExit, ScalpHow, ScalpParams } from '../../../src/varlighter/scalp.ts';
-import type { AccountsView, LiveBreakdownRow, LiveOutcomeCounts, LivePositionMark, LiveView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
+import type { AccountsView, LiveBreakdownRow, LiveOutcomeCounts, LivePositionMark, LiveView, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
 export const VARLIGHTER_BASE = '/api/varlighter';
@@ -110,6 +110,27 @@ export function parseState(raw: unknown): StateView {
   if (value.rows.every(row => row.directions !== undefined)) return value;
   return { ...value, rows: value.rows.map(row => row.directions !== undefined ? row
     : { ...row, directions: value.settings.symbols?.[row.key]?.directions ?? ALL_DIRECTIONS }) };
+}
+
+type RecordingBadge = { text: string; tone: 'info' | 'warn' | 'bad' | '' };
+/** on 是录制已启用。是否成功落库要看批次应答，线程退出或存储保护时 on 仍可为真。 */
+export function recordingStatus(record: RecordingView, fresh: boolean): RecordingBadge {
+  if (!fresh) return { text: '状态待更新', tone: 'warn' };
+  if (record.full === true) return { text: '存储保护已停写', tone: 'bad' };
+  if (record.error) return { text: record.on === false ? '未能启动' : '录制异常', tone: 'bad' };
+  if (record.on === false) return { text: '未启用', tone: '' };
+  if (record.on !== true || record.full !== false || record.error !== null) return { text: '状态未上报', tone: '' };
+  if (record.legs === 0) return { text: '已启用 · 等待配对', tone: '' };
+  if (record.lastWriteAt === null) return { text: '已启用 · 等待首次写入', tone: '' };
+  return { text: '已启用', tone: 'info' };
+}
+
+export function binanceRecordingConnection(ref: RecordingView['binance'], fresh: boolean): RecordingBadge {
+  if (!ref) return { text: '未收到工作线程报告', tone: '' };
+  if (!fresh) return { text: '连接待更新', tone: 'warn' };
+  if (ref.connected === true) return { text: '行情已连接', tone: 'info' };
+  if (ref.connected !== false) return { text: '连接状态未上报', tone: '' };
+  return ref.pairs === 0 && !ref.error ? { text: '等待配对', tone: '' } : { text: '行情未连接', tone: 'warn' };
 }
 
 type SignalRow = Pick<StateRow, 'rich' | 'cheap' | 'entryBps' | 'directions'>;

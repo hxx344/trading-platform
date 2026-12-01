@@ -272,12 +272,13 @@ export function formatEventVenue(entry: LeadEventVenueView | undefined): { text:
   return { text: FOLLOW_STATUS_LABELS[entry.status], tone: 'warn' };
 }
 
-export function formatDbBytes(bytes: number | null): string {
+export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'short'): string {
   if (!finite(bytes) || bytes < 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  const power = bytes >= 1024 ** 3 ? 3 : bytes >= 1024 ** 2 ? 2 : 1;
+  const size = (bytes / 1024 ** power).toFixed(power === 3 ? 2 : 1);
+  const prefix = ['', 'K', 'M', 'G'][power];
+  return units === 'iec' ? `${Number(size)} ${prefix}iB` : `${size} ${prefix}B`;
 }
 
 export function catalogSummaryText(catalog: LeadCatalogStatusView): string {

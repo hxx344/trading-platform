@@ -21,12 +21,42 @@ import {
   EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalForm, globalRequest, parseState,
   SIMPLE_SORT_KEYS, directionSides, entryProgress, matchesCombo, pairLabel, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch, quickEnableBody,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
-  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary,
+  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, recordingStatus, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
   baselineMissing, blockedAtEntry, breakdownRows, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
+
+test('录制启用、等待首批、丢弃后的恢复、存储保护与上次快照分别显示', () => {
+  const record = { on: true, full: false, error: null, legs: 2, written: 7, signals: 1, dropped: 0, pending: 3, lastWriteAt: 1234 };
+  const status = patch => recordingStatus({ ...record, ...patch }, true).text;
+  assert.equal(status({}), '已启用');
+  assert.equal(status({ on: false }), '未启用');
+  assert.equal(status({ legs: 0, lastWriteAt: null }), '已启用 · 等待配对');
+  assert.equal(status({ written: 0, signals: 0, lastWriteAt: null }), '已启用 · 等待首次写入');
+  assert.equal(status({ error: '录制线程退出', dropped: 3, pending: 0 }), '录制异常');
+  assert.equal(status({ error: null, dropped: 3, pending: 0 }), '已启用', '累计丢弃在恢复后仍可非零');
+  assert.equal(status({ on: false, error: '录制库打不开' }), '未能启动');
+  assert.equal(status({ full: true, error: null }), '存储保护已停写', '停写时仍可能有已确认的历史写入');
+  assert.equal(recordingStatus(record, false).text, '状态待更新');
+  assert.equal(recordingStatus({ on: true }, true).text, '状态未上报');
+});
+
+test('Binance 的连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分', () => {
+  const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0 };
+  assert.equal(binanceRecordingConnection(undefined, true).text, '未收到工作线程报告');
+  assert.equal(binanceRecordingConnection({ ...ref, pairs: 0, connected: false }, true).text, '等待配对');
+  assert.equal(binanceRecordingConnection({ ...ref, connected: false, error: '目录取不到' }, true).text, '行情未连接');
+  assert.equal(binanceRecordingConnection(ref, false).text, '连接待更新');
+  assert.equal(binanceRecordingConnection({ ...ref, connected: undefined }, true).text, '连接状态未上报');
+  assert.equal(binanceRecordingConnection({ ...ref, written: 0, matched: 0 }, true).text, '行情已连接');
+  assert.equal(formatDbBytes(undefined, 'iec'), '—');
+  assert.equal(formatDbBytes(0, 'iec'), '0 B');
+  assert.equal(formatDbBytes(384 * 1024, 'iec'), '384 KiB');
+  assert.equal(formatDbBytes(2.5 * 1024 ** 2, 'iec'), '2.5 MiB');
+  assert.equal(formatDbBytes(20 * 1024 ** 3, 'iec'), '20 GiB');
+});
 
 test('symbol form round-trips the saved params and the server accepts what it sends', () => {
   const form = symbolForm(DEFAULT_SYMBOL);

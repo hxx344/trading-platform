@@ -104,12 +104,16 @@ export interface OrphanRow {
   key: string; a: LegRef | null; b: LegRef | null; venue: VenueId | null; venueName: string; symbol: string; reason: string; enabled: boolean; lastSampleAt: number | null;
   position: PositionSummary | null;
 }
+export interface RecordingView extends RecordStats {
+  /** 写入端的保留期与容量保护阈值。旧版状态没有这一项。 */
+  policy?: { retentionDays: number; maxBytes: number; minFreeBytes: number };
+}
 export interface StateView {
   now: number; startedAt: number;
   sources: {
     /** Var 没有组合或手动配对用到时 enabled 为假。 */
     var: SourceState & { enabled: boolean; poll: PollStats | null; quoteAgeMedianMs: number | null; /** 引擎没有接询价器时为 null。 */ token: TokenView | null };
-    venues: VenueStatus[]; live: LiveStats | null; /** v0.94.0 起。 */ push?: PushStats; /** 逐笔一档录制的状态（v0.127.0 起，docs/dexspread.md 第 30 节）。 */ record?: RecordStats; combos: ComboView[];
+    venues: VenueStatus[]; live: LiveStats | null; /** v0.94.0 起。 */ push?: PushStats; /** 逐笔一档录制的状态（v0.127.0 起，docs/dexspread.md 第 30 节）。 */ record?: RecordingView; combos: ComboView[];
   };
   firstSampleAt: number | null;
   rows: StateRow[];

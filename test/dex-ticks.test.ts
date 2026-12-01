@@ -729,7 +729,8 @@ test('引擎：没有给录制库路径的测试引擎不录，状态如实显�
   const { dir, closing } = tempDir(t);
   const engine = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'varlighter.sqlite')), connect: () => new FakeSocket(), now: () => T0 });
   closing(() => engine.close());
-  assert.deepEqual(engine.views.state().sources.record, { on: false, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null });
+  assert.deepEqual(engine.views.state().sources.record, { on: false, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null,
+    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3 } });
   assert.equal(existsSync(path.join(dir, 'ticks.sqlite')), false);
   assert.deepEqual(engine.views.ticks(LIVE_BTC, 'a', null, null).rows, []);
 });

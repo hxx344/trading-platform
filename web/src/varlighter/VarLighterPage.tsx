@@ -11,6 +11,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import { readFailure } from '../live-resource.ts';
 import type { OrphanRow, PositionSummary, StateRow, StateView, VenueStatus } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, useWrite } from './parts.tsx';
+import { RecordingPanel } from './RecordingPanel.tsx';
 import { VarLighterAccounts } from './VarLighterAccounts.tsx';
 import { VarLighterDetail } from './VarLighterDetail.tsx';
 import { VarLighterLead } from './VarLighterLead.tsx';
@@ -118,6 +119,7 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
     </section>
     {view.orphans?.length ? <Orphans view={view} rows={view.orphans} write={orphanWrite} onChanged={onChanged} />
       : orphanWrite.message ? <div className="vl-actions"><Callout tone={orphanWrite.message.tone}>{orphanWrite.message.text}</Callout><button type="button" className="button secondary" onClick={orphanWrite.clear}>知道了</button></div> : null}
+    <RecordingPanel record={view.sources.record} now={view.now} fresh={signalTime !== null} />
     <section className="panel" aria-label="价差总览">
       <div className="panel-heading"><h2>价差总览</h2><span className="muted">单位：基点（1 基点 = 0.01%）{view.firstSampleAt ? <span title={new Date(view.firstSampleAt).toLocaleString()}> · 数据自 {age(view.firstSampleAt, view.now)}开始采集</span> : ' · 还没有样本'}</span></div>
       <div className="vl-toolbar">

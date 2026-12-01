@@ -21,7 +21,7 @@ import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
 import type { BinanceRefPair } from './binance-ticks.ts';
 import { createTickRecorder, directTickSink, workerTickSink } from './recorder.ts';
-import { TICK_DB_FILE, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
+import { TICK_DB_FILE, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
 import { sampleExtrema } from './account-curves.ts';
@@ -1743,7 +1743,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           depth: [...runtime.depth].map(([key, entry]): DepthStatus => ({ key, marketId: entry.leg.market.id, at: entry.at, error: entry.error })),
           pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
         })),
-        live: lastLive, push: { ...pushStats }, record: recorder.status(),
+        live: lastLive, push: { ...pushStats },
+        record: { ...recorder.status(), policy: { retentionDays: TICK_RETENTION_DAYS, maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES } },
         combos: COMBOS.map(combo => ({ combo, name: comboName(combo), enabled: settings.combos.includes(combo), pairs: pairs.filter(pair => !pair.custom && `${pair.a.venue}|${pair.b.venue}` === combo).length })),
       },
       firstSampleAt: firstSample === undefined ? (firstSample = store.firstSampleAt()) : firstSample,

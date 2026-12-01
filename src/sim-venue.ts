@@ -2,7 +2,7 @@
 // network code; it only models the observable behavior the executor relies on.
 import { randomUUID } from 'node:crypto';
 import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
-import { VENUE_READ_SYMBOLS, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
+import { BOOK_SYMBOLS, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
 import {
   VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
 } from './connector.ts';
@@ -189,7 +189,7 @@ export class SimulatedVenue implements VenueConnector {
   }
   async account(binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions): Promise<AccountSnapshot> {
     this.enter('account', signal); this.readFault('account');
-    const account = this.requireAccount(binding.accountId), wanted = new Set(symbols.filter(symbol => VENUE_READ_SYMBOLS[this.venue].includes(symbol)));
+    const account = this.requireAccount(binding.accountId), wanted = new Set(symbols.filter(symbol => BOOK_SYMBOLS[this.venue].includes(symbol)));
     const positions = [...account.positions].flatMap(([key, quantity]) => {
       const [symbol, side] = key.split(':') as [string, PositionSide];
       return wanted.has(symbol) && cmp(quantity, '0') > 0 ? [{ symbol, side, quantity }] : [];

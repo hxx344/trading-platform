@@ -13,6 +13,8 @@ import {
 } from './connector.ts';
 import type { Store } from './store.ts';
 import { nearestBarrels, quantityForBarrels, splitBarrels } from './barrels.ts';
+import { createNativeRules } from './native-spread/rules.ts';
+import { nativeIntent, parseNativeTicket, type NativeTicket } from './native-spread/model.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from './four-leg-fill.ts';
 import { midOf, proportionalHedge, quantityForNotional, splitSteps } from './hynix/sizing.ts';
 import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './hynix/balance.ts';
@@ -155,7 +157,7 @@ interface PreviewBase {
   batches?: string[];
   notes: string[];
 }
-export interface PairPreview extends PreviewBase { intent: PairIntent; legs: PairLegs; rebalance?: undefined }
+export interface PairPreview extends PreviewBase { intent: PairIntent; legs: PairLegs; rebalance?: undefined; nativeOpenCap?: string }
 /** before and after: USDT notional at the preview's book midpoints; after is the estimate once the order fills in full. */
 export interface RebalancePreview extends PreviewBase {
   intent: RebalanceIntent;
@@ -177,6 +179,9 @@ export interface FourLegPreview {
 /** The two jobs of one four-leg confirm: id is the group's, index the venue's place in the intent, peer the other job. */
 export interface JobGroup { id: string; index: 0 | 1; peer: string }
 interface JobBase {
+  market?: 'native';
+  /** Server-owned rule budget, rechecked on both books before sending the opening lead. */
+  nativeOpenCap?: string;
   id: string;
   status: JobStatus;
   reason: string | null;
@@ -184,7 +189,7 @@ interface JobBase {
    * Why a job that filled nothing ended, when a caller may act on it: 'price_moved' (a book past its bound before the first
    * lead was sent) or 'lead_unfilled' (the protected market lead's IOC expired unfilled). Absent otherwise and in older rows.
    */
-  endCode?: 'price_moved' | 'lead_unfilled';
+  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget';
   createdAt: number;
   deadlineAt: number;
   previewId: string;
@@ -312,6 +317,8 @@ function sameQuoteWindow(books: readonly Quote[], window: number): boolean {
 }
 
 export interface ExecutorOptions {
+  /** Only the service that owns these accounts and its rule journal can accept native spread orders. */
+  nativeSpreads?: boolean;
   store: Store;
   connectors: readonly VenueConnector[];
   environment?: Environment;
@@ -394,7 +401,7 @@ const averageOf = (ops: readonly Pick<Operation, 'filledQuantity' | 'averagePric
 /** `pa1-` + 24 hex + `-` + leg index, plus `r` + attempt for a later order of the leg (at most three digits: both legs stop at chaseOrderLimit ≤ 999). */
 const CLIENT_ORDER_ID_LENGTH = 34;
 
-export function createExecutor({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: ExecutorOptions) {
+export function createExecutor({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, nativeSpreads = false, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: ExecutorOptions) {
   // Caps are optional; a malformed cap stops the start instead of being ignored.
   const limits = notionalLimits ? parseNotionalLimits(notionalLimits) : null;
   // A standalone live executor can share the account while using a different data directory from the rule owner.
@@ -832,7 +839,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     }
     return { baseline, positionMode };
   }
-  function checkQuantity(leg: Pick<PlannedLeg, 'venue' | 'symbol' | 'quantity' | 'orderType' | 'limitPrice'> & { index?: 0 | 1 }, instrument: Instrument, quote: Quote, action: Action): void {
+  function checkQuantity(leg: Pick<PlannedLeg, 'venue' | 'symbol' | 'quantity' | 'orderType' | 'limitPrice'> & { index?: 0 | 1 }, instrument: Instrument, quote: Pick<Quote, 'bid'>, action: Action): void {
     const name = `${VENUE_NAMES[leg.venue]} ${leg.symbol}`;
     // A chasing hedge may end with the rest at market, so it fits the market limit too.
     const maximum = leg.orderType === 'market' || (leg.index === 1 && leg.orderType === 'local-chase') ? (cmp(instrument.maxMarketQuantity, instrument.maxQuantity) < 0 ? instrument.maxMarketQuantity : instrument.maxQuantity) : instrument.maxQuantity;
@@ -948,14 +955,19 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     // of every leg's steps is refused with the nearest counts both legs can take.
     // Hynix and gold-oil notional becomes each leg's quantity at the book midpoint just read, floored to the step
     // (docs/hynix.md 2, docs/goldoil.md 2). `byNotional`: every market but oil sizes by notional, oil by barrels.
-    const byNotional = intent.market !== 'oil';
+    const native = intent.native;
+    const byNotional = intent.market === 'hynix' || intent.market === 'goldoil';
     const quantities = intent.legs.map((leg, index) => leg.quantity
-      ?? (leg.notional != null ? quantityForNotional(leg.notional, midOf(reads[index].quote.bid, reads[index].quote.ask), reads[index].instrument) : quantityForBarrels(leg.barrels as string, reads[index].instrument)));
+      ?? (leg.notional != null ? quantityForNotional(leg.notional, midOf(reads[index].quote.bid, reads[index].quote.ask), reads[index].instrument) : quantityForBarrels(native?.quantity ?? leg.barrels as string, reads[index].instrument)));
     intent.legs.forEach((leg, index) => {
       const quantity = quantities[index], { instrument } = reads[index];
       if (leg.notional != null && quantity !== null && cmp(quantity, instrument.minQuantity) < 0) reject('notional_too_small', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 每腿 ${leg.notional} USDT 按中间价折算不足最小数量 ${instrument.minQuantity}（数量步长 ${instrument.quantityStep}）`);
     });
     if (quantities.some(quantity => quantity === null)) {
+      if (native) {
+        const [low, high] = nearestBarrels(native.quantity, reads.map(read => read.instrument));
+        reject('native_step', `每腿 ${native.quantity} ${native.symbol.slice(0, -4)} 无法同时满足两所数量步长，可用相邻数量 ${low} 或 ${high}`);
+      }
       const barrels = intent.legs[0].barrels as string, [low, high] = nearestBarrels(barrels, reads.map(read => read.instrument));
       const rules = intent.legs.map((leg, index) => `${VENUE_NAMES[leg.venue]} ${leg.symbol} 每步 ${mul(reads[index].instrument.quantityStep, reads[index].instrument.contractSize)} 桶`).join('、');
       reject('barrels_step', `${barrels} 桶换算不成整数倍的下单数量（${rules}）；按步长最近的桶数为 ${low} 或 ${high}（仍须满足最小名义金额与数量上限）`);
@@ -1004,10 +1016,14 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     const bounded = intent.legs.some(leg => leg.priceBound !== undefined);
     const notional = jobNotional(legs);
     checkNotional(notional, intent.action);
+    if (native?.automation) {
+      if (legs.some(leg => !isZero(leg.baseline))) reject('native_position', '启动自动规则需要两腿的同方向持仓均为零', 409);
+      if (cmp(notional, native.automation.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
+    }
     const capNote = !limits ? null
       : `名义金额按价格保护界限计 ${notional} USDT；单笔上限 ${limits.perJob} USDT，累计开仓上限 ${limits.totalOpen} USDT（确认时按当时累计再核一次，超限拒绝；对冲腿市价成交可能高于此估算）。`;
     const value: PairPreview = {
-      id: randomUUID(), expiresAt: at + budgets.previewTtlMs, writerGeneration: generation, intent, legs, notional, ...(byNotional ? {} : { barrels: fromUnits(a) }), ...(batches ? { batches } : {}),
+      id: randomUUID(), expiresAt: at + budgets.previewTtlMs, writerGeneration: generation, intent, legs, notional, ...(intent.market === 'oil' ? { barrels: fromUnits(a) } : {}), ...(batches ? { batches } : {}),
       notes: [
         byNotional
           ? `先发送 ${legLabel(legs, 0)} 腿，成交确认后按计划比例（对冲腿 ${legs[1].quantity} ÷ 首腿 ${legs[0].quantity}）换算其成交量，向下取整到步长后发送 ${legLabel(legs, 1)} 对冲腿；取整留下的差额不超过对冲腿一个数量步长 ${legs[1].instrument.quantityStep}。`
@@ -1117,26 +1133,35 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   }
 
   // ---- confirm -----------------------------------------------------------------
+  function currentPreview(id: string, session: string): Preview {
+    if (draining) reject('shutting_down', '服务正在停止，不再受理新任务', 503);
+    const record = db.prepare('SELECT session,expires_at,consumed_job,json FROM previews WHERE id=?').get(id);
+    if (!record || record.session !== session || Number(record.expires_at) <= now() || record.consumed_job) return reject('preview_invalid', '预览已过期、已提交或不属于本会话，请重新预览', 409);
+    const plan = JSON.parse(record.json as string) as Preview;
+    if (plan.writerGeneration !== generation) reject('preview_generation', '执行器已重启或换代，请重新预览', 409);
+    if (Object.hasOwn(plan, 'fourLeg')) reject('preview_invalid', '四腿预览须用四腿确认', 409);
+    return plan;
+  }
   function confirm(input: unknown, session: string): { accepted: true; duplicate: boolean; job: ReturnType<typeof jobView> } {
     const body = parseConfirm(input);
+    return write(() => confirmInTransaction(body, session));
+  }
+  function confirmInTransaction(body: ReturnType<typeof parseConfirm>, session: string) {
     const payload = digest({ kind: 'confirm', previewId: body.previewId, confirmLive: body.confirmLive });
-    return write(() => {
-      const existing = db.prepare('SELECT * FROM commands WHERE request_id = ?').get(body.requestId) as { kind: string; digest: string; session: string; job_id: string } | undefined;
-      if (existing) {
-        if (existing.kind !== 'confirm' || existing.digest !== payload || existing.session !== session) reject('request_reused', '请求编号已用于其他内容', 409);
-        return { accepted: true as const, duplicate: true, job: jobView(existing.job_id) };
-      }
-      if (draining) reject('shutting_down', '服务正在停止，不再受理新任务', 503);
-      const record = db.prepare('SELECT * FROM previews WHERE id = ?').get(body.previewId) as { session: string; expires_at: number; consumed_job: string | null; json: string } | undefined;
-      if (!record || record.session !== session || record.expires_at <= now() || record.consumed_job) reject('preview_invalid', '预览已过期、已提交或不属于本会话，请重新预览', 409);
-      const plan = JSON.parse((record as { json: string }).json) as Preview;
-      if (plan.writerGeneration !== generation) reject('preview_generation', '执行器已重启或换代，请重新预览', 409);
-      if (Object.hasOwn(plan, 'fourLeg')) reject('preview_invalid', '四腿预览须用四腿确认', 409);
-      const job = insertJob(plan, plan.id, body.requestId);
-      db.prepare('UPDATE previews SET consumed_job = ? WHERE id = ?').run(job.id, plan.id);
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(body.requestId, 'confirm', payload, session, job.id, now());
-      return { accepted: true as const, duplicate: false, job: jobView(job.id) };
-    });
+    const existing = db.prepare('SELECT * FROM commands WHERE request_id = ?').get(body.requestId) as { kind: string; digest: string; session: string; job_id: string } | undefined;
+    if (existing) {
+      if (existing.kind !== 'confirm' || existing.digest !== payload || existing.session !== session) reject('request_reused', '请求编号已用于其他内容', 409);
+      return { accepted: true as const, duplicate: true, job: jobView(existing.job_id) };
+    }
+    const plan = currentPreview(body.previewId, session);
+    if (plan.intent.market === 'native' && plan.intent.native) {
+      if (plan.intent.native.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
+      requireNative().guard(plan.intent.native, session);
+    }
+    const job = insertJob(plan, plan.id, body.requestId);
+    db.prepare('UPDATE previews SET consumed_job = ? WHERE id = ?').run(job.id, plan.id);
+    db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(body.requestId, 'confirm', payload, session, job.id, now());
+    return { accepted: true as const, duplicate: false, job: jobView(job.id) };
   }
   /**
    * Inside confirm's write transaction: the plan's accounts as previewed and its symbols free, then the job, its locks and
@@ -1154,7 +1179,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     const action = plan.rebalance ? REBALANCE_ACTION[plan.rebalance.method] : plan.intent.action;
     // Inside the write transaction, so two confirms cannot both fit under the running total.
     checkNotional(jobNotional(plan.legs), action);
-    const base = { id: group?.jobId ?? randomUUID(), status: 'accepted' as const, reason: null, createdAt: now(), deadlineAt: now() + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
+    const base = { id: group?.jobId ?? randomUUID(), ...(plan.intent.market === 'native' ? { market: 'native' as const } : {}), ...(!plan.rebalance && plan.nativeOpenCap ? { nativeOpenCap: plan.nativeOpenCap } : {}), status: 'accepted' as const, reason: null, createdAt: now(), deadlineAt: now() + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
     const job: Job = plan.rebalance
       ? { ...base, legs: plan.legs, rebalance: { method: plan.rebalance.method, counter: plan.rebalance.counter } }
       : { ...base, legs: plan.legs, ...(plan.batches && plan.intent.batches ? { batches: plan.batches, batchIntervalMs: plan.intent.batches.intervalMs, batchDoneAt: null } : {}), ...(group ? { group: { id: group.id, index: group.index, peer: group.peer }, peerHalt: null } : {}) };
@@ -1430,6 +1455,72 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     ...value,
     legs: value.legs.map(({ accountKey: _key, accountId, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
   });
+
+  let nativeRules: ReturnType<typeof createNativeRules> | undefined, nativeError: string | null = null;
+  const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户以启用原生跨所套利', 503);
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string): Promise<PairPreview> {
+    assertWriter();
+    if (draining) reject('shutting_down', '服务正在停止', 503);
+    requireNative().guard(ticket, session);
+    if (!venues.has(ticket.longVenue) || !venues.has(ticket.shortVenue)) reject('account_missing', '请先导入两家交易所的执行账户', 409);
+    const plan = await planPair(nativeIntent(ticket, bounds));
+    if (openCap && ticket.action === 'open') plan.nativeOpenCap = openCap;
+    requireNative().guard(ticket, session);
+    return storePreview(plan, session);
+  }
+  if (nativeSpreads) {
+    try {
+      // Like the store's read indexes, older versions can open the same database unchanged.
+      db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
+      nativeRules = createNativeRules(db, {
+        now, fence: write, preview: prepareNative, confirmInTransaction, job: jobView,
+        async books(pair) {
+          assertWriter();
+          const books = await Promise.all([readQuote(pair.longVenue, pair.symbol), readQuote(pair.shortVenue, pair.symbol)]);
+          const at = now();
+          for (const quote of books) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
+          if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', '两腿盘口不在同一时间窗', 409);
+          return books;
+        },
+      });
+    } catch { nativeError = '原生规则库无法打开，请检查执行服务的数据目录'; }
+  }
+  function startNative(input: unknown, session: string) {
+    return requireNative().start(input, session, id => {
+      const plan = currentPreview(id, session);
+      if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
+      for (const leg of plan.legs) {
+        bindingStillValid(leg);
+        if (db.prepare('SELECT 1 FROM locks WHERE resource=?').get(`${leg.accountKey}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409);
+      }
+      return plan as PairPreview;
+    });
+  }
+  /** Read-only resolution. An old tab may have outlived its login, its preview, or command retention. */
+  function nativeRequestStatus(input: unknown, session: string) {
+    const body = exactKeys(input, ['kind', 'requestId', 'previewId']);
+    if (body.kind !== 'manual' && body.kind !== 'auto') reject('native_request', '请求类型无效');
+    const previewId = text(body.previewId, '预览编号', UUID), requestId = text(body.requestId, '请求编号', UUID);
+    if (body.kind === 'auto') {
+      const prior = requireNative().requestStatus(previewId, requestId, session);
+      if (prior) return prior;
+    } else {
+      const prior = db.prepare('SELECT session,kind,digest,job_id FROM commands WHERE request_id=?').get(requestId);
+      if (prior) {
+        if (prior.session === session && prior.kind === 'confirm' && prior.digest === digest({ kind: 'confirm', previewId, confirmLive: true })
+          && readJob(String(prior.job_id)).market === 'native') return { state: 'accepted', id: String(prior.job_id) };
+        return { state: 'unknown' };
+      }
+    }
+    const row = db.prepare('SELECT session,expires_at,consumed_job,json FROM previews WHERE id=?').get(previewId);
+    if (!row || row.session !== session || row.consumed_job) return { state: 'unknown' };
+    const plan: Preview | FourLegPreview = JSON.parse(String(row.json));
+    if ('fourLeg' in plan || plan.rebalance || !plan.intent.native || !!plan.intent.native.automation !== (body.kind === 'auto')) return { state: 'unknown' };
+    // A restart may follow an independent journal restore. A missing acceptance from another writer cannot prove refusal.
+    if (plan.writerGeneration !== generation) return { state: 'unknown' };
+    if (Number(row.expires_at) <= now()) return { state: 'expired' };
+    return { state: 'available', preview: publicPreview(plan) };
+  }
   function bindingStillValid(leg: PlannedLeg): AccountBinding {
     const row = accountFor(leg.venue);
     if (!row || row.account_key !== leg.accountKey || row.credential_version !== leg.credentialVersion || row.account_mode !== leg.accountMode) reject('binding_changed', `${VENUE_NAMES[leg.venue]} 账户绑定已变化，本任务不再发送`, 409);
@@ -1445,7 +1536,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
     const checks = await Promise.all(job.legs.map(async leg => {
       const binding = bindingStillValid(leg);
-      const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol)]);
+      const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol), checkNativeRules(job, leg)]);
       return { leg, quote, snapshot };
     }));
     const at = now();
@@ -1456,6 +1547,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     const own = opsOf(job.id);
     for (const { leg, quote, snapshot } of checks) {
       const price = leg.orderSide === 'buy' ? quote.ask : quote.bid, bound = leg.priceBound ?? null;
+      if (job.nativeOpenCap && cmp(legNotional({ ...leg, quote }), job.nativeOpenCap) > 0) reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
       const posting = leg.index === 0 && leg.orderType === 'local-chase';
       if (!posting && bound !== null && (leg.orderSide === 'buy' ? cmp(price, bound) > 0 : cmp(price, bound) < 0)) reject('price_moved', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 盘口 ${price} 已越过价格保护界限 ${bound}，未发送`, 409);
       const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: unfilledOf(job, leg.index) }, snapshot, job.action, own);
@@ -1524,12 +1616,30 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
    * The hedge reduces the lead's exposure: only the account basis that decides its quantity is required (L084).
    * A resumed hedge expects the preview baseline moved by the fills of this job's earlier hedge orders.
    */
-  async function guardHedge(job: PairJob): Promise<void> {
-    const leg = job.legs[1], binding = bindingStillValid(leg), snapshot = await readAccount(binding, leg.symbol);
+  async function guardHedge(job: PairJob, quantity: string): Promise<void> {
+    const leg = job.legs[1], binding = bindingStillValid(leg);
+    const [snapshot] = await Promise.all([readAccount(binding, leg.symbol), checkNativeRules(job, leg, quantity)]);
     // This job's own orders may still show in a snapshot read just after they ended (as in guardLead): a chasing hedge's post cancelled a moment ago.
     const own = opsOf(job.id);
     const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: '0' }, snapshot, job.action, own);
     if (cmp(baseline, expectedPosition(job, 1)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，对冲腿未发送`, 409);
+  }
+  async function checkNativeRules(job: PairJob, leg: PlannedLeg, hedgeQuantity?: string) {
+    if (job.market !== 'native') return;
+    const current = await readInstrument(leg.venue, leg.symbol);
+    if (cmp(current.contractSize, leg.instrument.contractSize) !== 0 || (!hedgeQuantity && current.catalogVersion !== leg.instrument.catalogVersion)) {
+      reject('native_instrument', '原生合约目录规则已变化，请重新核对', 409);
+    }
+    // After a lead fill, a harmless catalog revision must not prevent a market hedge.
+    if (hedgeQuantity && current.catalogVersion !== leg.instrument.catalogVersion) {
+      let quote = leg.quote;
+      if (job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0) {
+        const currentBook = await readQuote(leg.venue, leg.symbol);
+        checkBook(currentBook, now(), budgets.sendQuoteMaxAgeMs);
+        quote = currentBook;
+      }
+      checkQuantity({ ...leg, quantity: hedgeQuantity }, current, quote, job.action);
+    }
   }
 
   async function send(job: Job, index: 0 | 1, quantity: string, attempt = 0, lead: { batch: number; price: string | null; books?: readonly Quote[] } = { batch: 0, price: null }): Promise<void> {
@@ -1971,7 +2081,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         const reason = error instanceof Error ? error.message.slice(0, 200) : '发送前检查失败';
         const retry = error instanceof ContractError && ['venue_read_failed', 'quote_window', 'four_leg_peer'].includes(error.code);
         if (retry && now() < job.deadlineAt) { write(() => { const current = readJob(job.id); if (current.reason !== reason) { current.reason = reason; saveJob(current); } }); return; }
-        write(() => finish(readJob(job.id), 'failed', reason, error instanceof ContractError && error.code === 'price_moved' ? 'price_moved' : undefined)); return;
+        write(() => finish(readJob(job.id), 'failed', reason, error instanceof ContractError && (error.code === 'price_moved' || error.code === 'native_budget') ? error.code : undefined)); return;
       }
       try { await sendLead(job, books, 0, 0); }
       catch (error) {
@@ -2040,11 +2150,12 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         await escalate(`对冲腿已有 ${short >= budgets.hedgeAttempts ? `${short} 笔未全部成交` : `${hedges.length} 笔委托`}，仍差 ${remaining}，不再补发；首腿敞口保留，需人工处理`);
         return;
       }
-      try { await guardHedge(job); }
+      try { await guardHedge(job, hedgeNow); }
       catch (error) {
         // A position that disagrees may be the venue lagging behind the last fill (L110); it must persist through the grace before a person is called.
         const waiting = error instanceof ContractError && error.code === 'venue_read_failed' ? '账户读取'
-          : error instanceof ContractError && error.code === 'position_changed' ? '持仓核对' : null;
+          : error instanceof ContractError && error.code === 'position_changed' ? '持仓核对'
+          : job.market === 'native' && error instanceof ContractError && ['quote_stale', 'quote_incomplete', 'quote_future'].includes(error.code) ? '合约最小名义额的新盘口' : null;
         if (waiting) {
           const message = error instanceof Error ? error.message : '未知';
           // A wait recorded by a previous writer restarts at the takeover, so a fresh process still gets the full grace.
@@ -2257,7 +2368,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   const orphanReason = (orphan: Operation): string => `${VENUE_NAMES[orphan.venue]} 追价策略创建结果未知（交易所无客户编号，无法自动核对；${(orphan.note ?? '无回报').slice(0, 100)}），不再发送；需人工填写策略编号认领、在观察窗后确认未创建，或强制释放`;
 
   /** From all the legs, never the first alone: a gold-oil job may lead with CLUSDT (docs/goldoil.md 2). */
-  const marketOfJob = (job: { legs: readonly { symbol: string }[] }): Market => marketOfSymbols(job.legs.map(leg => leg.symbol));
+  const marketOfJob = (job: { market?: 'native'; legs: readonly { symbol: string }[] }): Market => job.market ?? marketOfSymbols(job.legs.map(leg => leg.symbol));
   /** Hedge the lead's actual fill in the planned proportion, floored to the hedge venue's step. */
   function hedgeQuantityFor(job: PairJob, leadFilled: string): string {
     const [lead, hedge] = job.legs;
@@ -2284,7 +2395,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? lead?.state ?? '未发送'}），未发送对冲腿`, expired && !stopped ? 'lead_unfilled' : undefined);
       return;
     }
-    if (marketOfJob(job) !== 'oil') {
+    if (job.market !== 'native' && marketOfJob(job) !== 'oil') {
       // Hynix and gold-oil legs hedge in the planned proportion: done when the hedge filled exactly what the lead's fill asks for.
       const target = hedgeQuantityFor(job, filled(0)), missing = sub(target, filled(1));
       if (isZero(missing)) {
@@ -2297,15 +2408,16 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       return;
     }
     const gap = sub(leadExposure, hedgeExposure);
+    const unit = job.market === 'native' ? job.legs[0].symbol.slice(0, -4) : '桶';
     if (isZero(gap)) {
       // Level but short of the plan (an IOC partly filled, a chase or batches cut off): say how far it got.
       const planned = exposure(job.legs[0].quantity, job.legs[0].instrument);
-      const short = cmp(leadExposure, planned) < 0 ? `两腿各成交 ${leadExposure} 桶，计划 ${planned} 桶` : null;
+      const short = cmp(leadExposure, planned) < 0 ? `两腿各成交 ${leadExposure} ${unit}，计划 ${planned} ${unit}` : null;
       finish(job, 'completed', [note, short].filter(Boolean).join('；') || null);
       return;
     }
     const why = refused?.state === 'rejected' && !isPostedHedge(refused) ? `对冲腿被交易所拒绝（${(refused.note ?? '').slice(0, 80)}），不再补发；` : stopRequested(job.id) ? '已请求停止，不再补发对冲腿；' : '';
-    finish(job, 'attention', `${why}两腿成交不平衡：${legLabel(job.legs, 0)} ${filled(0)}，${legLabel(job.legs, 1)} ${filled(1)}，未对冲 ${gap} 桶；敞口保留，需人工处理`);
+    finish(job, 'attention', `${why}两腿成交不平衡：${legLabel(job.legs, 0)} ${filled(0)}，${legLabel(job.legs, 1)} ${filled(1)}，未对冲 ${gap} ${unit}；敞口保留，需人工处理`);
   }
 
   /** A partial fill still levels part of the gap and leaves no new exposure, so it completes; nothing is sent for the rest. */
@@ -2510,6 +2622,27 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
 
   return {
     owner,
+    nativeConfigured: () => nativeSpreads,
+    nativeRequestStatus,
+    nativeState: () => {
+      const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
+        (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
+        UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
+      return { venues: [...venues.keys()].filter(venue => nativeRules && accountFor(venue)), error: nativeError,
+        transport: environment === 'mainnet' ? 'live' : 'simulated', rules: nativeRules?.view() ?? [],
+        jobs: rows.map(row => jobView(String(row.id))).sort((a,b) => b.createdAt - a.createdAt) };
+    },
+    nativePreview: async (input: unknown, session: string) => publicPreview(await prepareNative(parseNativeTicket(input), session)),
+    startNative,
+    stopNative: (id: string) => requireNative().stop(id),
+    tickNative: () => draining || !held || retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
+    async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
+      while (!context.stopped() && nativeRules && !retired) {
+        try { if (!draining) await nativeRules.tick(); }
+        catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
+        await context.pause(5000);
+      }
+    },
     get generation() { return generation; },
     get retired() { return retired; },
     get leaseLossDetail() { return leaseLossDetail; },
@@ -2598,6 +2731,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     close() {
       if (closed) return;
       closed = true;
+      nativeRules?.close();
       adl.close();
       positions.close();
       if (held && !retired) {

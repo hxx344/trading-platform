@@ -283,3 +283,7 @@
 - **非 `growthMode` 目录与费率**：核实 `xyz` 目录 `growthMode === 'enabled' / 'disabled'` 与 `deployerFeeScale` 的实盘返回值、10× 费率拦截日志及与后台 `xyzFeeBps` 覆盖的账单对账。
 - **`unifiedAccount` 共享保证金与曲线去重**：在真实同一地址下同时持有 `io` 与 `xyz` 仓位/挂单时，核实现货 USDC `token === 0` 可用额对半分配、HL-Lighter `committedSinceRead` 扣减及 `sharedMarginWith` 曲线去重统计精度。
 - **回滚前平清演练与只读接口**：确认平清全部 `xyz` 仓位及在途切片后回滚至 `v0.140.0` 的完整性；核实开启 `portfolio` 只读令牌后 `GET /api/varlighter/arb` 的响应体积（< 512 KiB）。
+
+## 原生跨所套利待实测
+
+待核实 Binance、Bybit、OKX 原生账户上的首次开平仓、部分成交后的实际对冲和断线恢复。交易规则与操作入口见 [原生跨所套利](native-spread.md)。

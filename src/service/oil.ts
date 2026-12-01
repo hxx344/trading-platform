@@ -47,7 +47,7 @@ export async function prepareOil(config: OilConfig, keys: Map<Venue, LiveCredent
   const locks = await holdAccountLocks(config.accounts);
   try {
     const venues = new Set(config.accounts.map(account => account.venue));
-    const connectors = createLiveConnectors(config, keys, { ...(fetchImpl ? { fetchImpl } : {}), now }).filter(connector => venues.has(connector.venue));
+    const connectors = createLiveConnectors(config, keys, { nativeSpreads: true, ...(fetchImpl ? { fetchImpl } : {}), now }).filter(connector => venues.has(connector.venue));
     if (marketClient) for (const connector of connectors) useMarketBooks(connector, marketClient);
     await preflightLive(config, connectors, ...(preflightTimeoutMs === undefined ? [] : [preflightTimeoutMs]));
     const books = { connectors, accounts: config.accounts, now, ...(pushed ? { pushed } : {}), ...(marketClient ? { marketEpoch: () => marketClient.epoch() } : {}) };
@@ -67,10 +67,10 @@ export function registerOilAccounts(oil: OilRuntime, executor: Executor): void {
 export function strandedOilJobs(executor: Pick<Executor, 'unfinished' | 'jobView'>, config: OilConfig | undefined): string[] {
   const configured = new Set<Venue>(config?.accounts.map(account => account.venue) ?? []);
   return executor.unfinished().flatMap(id => {
-    const legs = executor.jobView(id).legs, missing = [...new Set(legs.map(leg => leg.venue))].filter(venue => !configured.has(venue));
+    const job = executor.jobView(id), legs = job.legs, missing = [...new Set(legs.map(leg => leg.venue))].filter(venue => !configured.has(venue));
     if (!missing.length) return [];
     const where = config ? `没有 ${missing.map(venue => VENUE_NAMES[venue]).join('、')} 执行账户` : '已没有 oil';
-    return [`${MARKET_NAMES[marketOfSymbols(legs.map(leg => leg.symbol))]}任务 ${id} 尚未结束，但配置里${where}：本服务不再推进或核对它，交易所上可能仍有敞口；请把配置加回后重启，处理完再删除`];
+    return [`${MARKET_NAMES[job.market ?? marketOfSymbols(legs.map(leg => leg.symbol))]}任务 ${id} 尚未结束，但配置里${where}：本服务不再推进或核对它，交易所上可能仍有敞口；请把配置加回后重启，处理完再删除`];
   });
 }
 

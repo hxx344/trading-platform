@@ -114,7 +114,7 @@ export async function holdAccountLocks(accounts: readonly { venue: string; accou
  * Live connectors whose key resolves only for the configured account and credential version, so a stale binding in the
  * database can never borrow the key of another account.
  */
-export function createLiveConnectors(config: Pick<LiveConfig, 'accounts'>, keys: Map<Venue, LiveCredentials>, options: { fetchImpl?: FetchLike; now?: () => number } = {}): VenueConnector[] {
+export function createLiveConnectors(config: Pick<LiveConfig, 'accounts'>, keys: Map<Venue, LiveCredentials>, options: { nativeSpreads?: boolean; fetchImpl?: FetchLike; now?: () => number } = {}): VenueConnector[] {
   const credentials = (binding: AccountBinding): LiveCredentials => {
     const account = config.accounts.find(item => item.venue === binding.venue);
     const key = keys.get(binding.venue);

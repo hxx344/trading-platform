@@ -1274,3 +1274,7 @@ node scripts/perpetual-equities.mjs           # 重写清单，随后跑 test/pe
 **测试**：`test/perpetual/equity-catalog.test.mjs` 通过离线目录和独立临时文件核对分页、清单生成、归组、命名、边界与 Pre-IPO 优先级。`test/perpetual/equities.test.mjs` 核对真实适配器的分类、乘数、独立合约及已发布清单格式。`test/perpetual/equity-units.test.mjs` 覆盖目录字段变化、拆股与换口径、可保留的价差、缺失与过期的参考价、汇率换算、增量排名和复核恢复。
 
 **影响面（R2）**：只改公开合约目录的归类与 Bitget 的采集范围，不碰凭据、下单与数据库结构。其它模块按交易所合约名读采集器的盘口（原油、海力士、金油），不依赖这里的标的命名。回滚：`sudo bash install.sh --version v0.127.1`，不需要改配置；回滚后这些合约恢复为平台独立标的，升级期间对股票组合登记的持仓跟踪记录可能因合约身份变化而无法继续估算（未实测），届时删除后重建。
+
+## 原生跨所交易入口
+
+支持的同标的 USDT 永续组合可在机会列表或展开详情中带入原生交易页。切换到交易页后重新读取两所可成交盘口。手动和按阈值自动开平仓见 [原生跨所套利](native-spread.md)。

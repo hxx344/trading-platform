@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
-import { createSimulatedVenues } from '../src/simulation.ts';
+import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { parseMonitorConfig } from '../src/service/monitor-config.ts';
@@ -47,16 +47,18 @@ const alertHooks = {
 const monitor = openMonitor(parseMonitorConfig({ anthropic: {}, oil: {}, goldoil: {}, hynix: {}, perpetual: {} }), dir, { fetchImpl: venues.fetch, WebSocketImpl: venues.WebSocket, variationalFetch: venues.variationalFetch, alertHooks, perpetualOptions: fakePerpetualVenues(), chainArbFetch: chainArbFixture(), gateLedger: testGateLedger() });
 const store = openStore(join(dir, 'executor.sqlite'));
 const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
-const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const executor = createExecutor({ store, nativeSpreads: true, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
+
+for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
 // EQN 快讯与异动行情（docs/news.md）也用替身。
 const news = { feed: null };
 const run = runExecutor({
-  executor, store, dir, port, app, passes: [],
+  executor, store, dir, port, app, passes: ['jobs'],
   views: { monitor: monitorViews(monitor), news: newsViews(news), status: () => ({ monitor: { available: true, error: null, ...monitorStatus(monitor) } }) },
   startedMessage: `行情监控预览（替身行情）已启动，数据目录 ${dir}`,
-  background: context => [...monitorLoops(monitor, context), newsLoop(news, fakeNews(), context)],
+  background: context => [executor.nativeLoop(context), ...monitorLoops(monitor, context), newsLoop(news, fakeNews(), context)],
   onStopping: () => stopMonitor(monitor),
   onStopped: async () => { await settleMonitor(monitor); closeMonitor(monitor); },
 });

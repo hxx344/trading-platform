@@ -1,9 +1,10 @@
+import { NATIVE_SYMBOLS } from '../native-spread/symbols.ts';
 // Real Bybit V5 connector (3.0b): linear orders by orderLinkId and the native chase strategy (/v5/strategy/*). Endpoints
 // and the codes that prove a refusal mirror the production client server/trading-execution-exchanges.mjs; the chase shapes
 // follow the real-account report in docs/unified-platform-phase0-inventory.md item 47.
 import { bybitAuthHeaders } from '../vendor/bybit.mjs';
 import { createHash } from 'node:crypto';
-import { VENUE_EXECUTION_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
+import { ORDER_SYMBOLS, VENUE_EXECUTION_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
 import {
   STRATEGY_ID, VenueError, checkOrderOwner, type CallOptions, type ChaseConnector, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlPosition, type PnlSnapshot, type OrderRequest, type OrderStatus, type SendOptions,
   type StrategyAck, type StrategyReport, type StrategyRequest,
@@ -14,6 +15,7 @@ import { PreflightError, bybitAccountProblem, bybitIpProblem, bybitPermissionPro
 import { ShapeError, amount, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
 
 export interface BybitConnectorOptions {
+  nativeSpreads?: boolean;
   /** Resolves the key for one binding; a throw refuses the call before anything is sent. */
   credentials: (binding: AccountBinding) => LiveCredentials;
   fetchImpl?: FetchLike;
@@ -86,6 +88,7 @@ const positionIdx = (mode: Mode, side: PositionSide): number => mode === 'one-wa
 const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide => (side === 'buy') !== reduceOnly ? 'long' : 'short';
 
 export function createBybitConnector(options: BybitConnectorOptions): ChaseConnector {
+  const orderSymbols = options.nativeSpreads ? ORDER_SYMBOLS : VENUE_EXECUTION_SYMBOLS.bybit;
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now, timeoutMs = options.timeoutMs ?? 10_000, ruleTtlMs = options.ruleTtlMs ?? 60_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('Bybit 连接器单次请求超时须在 100–15000 毫秒之间');
@@ -412,13 +415,14 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
     }),
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => {
-      if (!VENUE_EXECUTION_SYMBOLS.bybit.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Bybit 可读合约内`);
+      if (!orderSymbols.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Bybit 可读合约内`);
       const cached = rules.get(symbol), time = now();
       if (cached && time >= cached.expiresAt - ruleTtlMs && time < cached.expiresAt) return { ...cached.instrument };
       const result = await publicRead('/v5/market/instruments-info', { category: 'linear', symbol }, signal);
       const rows = list(result.list, '合约目录', 2);
       if (result.category !== 'linear' || rows.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
       const row = record(rows[0], '合约');
+      if (NATIVE_SYMBOLS.includes(symbol) && row.baseCoin !== symbol.slice(0, -4)) throw new ShapeError(`${symbol} 基础币身份不符`);
       if (row.symbol !== symbol || row.status !== 'Trading' || row.contractType !== 'LinearPerpetual' || row.quoteCoin !== 'USDT' || row.settleCoin !== 'USDT' || row.unifiedMarginTrade !== true) throw new ShapeError(`${symbol} 当前不可交易或不是 USDT 永续`);
       const price = record(row.priceFilter, '价格规则'), lot = record(row.lotSizeFilter, '数量规则');
       const fields = {
@@ -434,7 +438,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       (await import('../market/books.ts')).readPublicBook('bybit', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
-      if (symbols.length === 0 || symbols.some(symbol => !VENUE_EXECUTION_SYMBOLS.bybit.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
+      if (symbols.length === 0 || symbols.some(symbol => !orderSymbols.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const accountId = await readIdentity(binding, signal);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>(), seenStrategies = new Set<string>();
       for (const symbol of symbols) {
@@ -471,7 +475,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, ackOnly, positionMode }: PlaceOptions): Promise<OrderReport> {
       const refuse = (message: string): never => { throw new VenueError('not-sent', `Bybit 委托未发送：${message}`); };
-      if (!VENUE_EXECUTION_SYMBOLS.bybit.includes(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
+      if (!orderSymbols.includes(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
       if (!ORDER_LINK_ID.test(request.clientOrderId)) refuse('客户订单号格式无效');
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
       if (request.type === 'market' && (request.limitPrice !== null || request.timeInForce === 'gtc')) refuse('市价单不带限价，只能 IOC');
@@ -502,13 +506,13 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, positionMode }: OrderLookupOptions): Promise<OrderReport | null> {
-      if (!VENUE_EXECUTION_SYMBOLS.bybit.includes(request.symbol)) throw new VenueError('read-failed', `${request.symbol} 不是可执行合约`);
+      if (!orderSymbols.includes(request.symbol)) throw new VenueError('read-failed', `${request.symbol} 不是可执行合约`);
       const row = await findOrder(binding, request, signal, remoteId);
       return row === null ? null : orderReport(row, request, 'read-failed', remoteId, positionMode);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
-      if (!VENUE_EXECUTION_SYMBOLS.bybit.includes(request.symbol) || !ORDER_LINK_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Bybit 撤单未发送：合约或客户订单号无效');
+      if (!orderSymbols.includes(request.symbol) || !ORDER_LINK_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Bybit 撤单未发送：合约或客户订单号无效');
       const ack = await signed(binding, 'POST', '/v5/order/cancel', { category: 'linear', symbol: request.symbol, ...orderKey(request, remoteId) }, { signal, beforeSend });
       let canceledId: string;
       try { canceledId = checkedOrderId(ack.orderId, remoteId); }

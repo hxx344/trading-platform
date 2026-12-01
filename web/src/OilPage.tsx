@@ -494,7 +494,7 @@ type ActionKind = 'stop' | 'acknowledge' | 'adopt' | 'notcreated' | 'release';
 function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJob; busy: boolean; strategyId: string; onStrategyId: (value: string) => void; onAction: (job: OilJob, kind: ActionKind) => void }) {
   const actions = jobActions(job);
   // Hynix and gold-oil legs are sized in contract quantities; oil in barrels.
-  const hynix = job.market === 'hynix', goldoil = job.market === 'goldoil', byQuantity = hynix || goldoil;
+  const hynix = job.market === 'hynix', goldoil = job.market === 'goldoil', byQuantity = hynix || goldoil || job.market === 'native';
   const rebalance = isRebalance(job);
   const title = rebalance ? `${venueName(job.legs[0]?.venue ?? '')} 调平 · ${job.rebalance?.method === 'add' ? '加仓' : '减仓'}`
     : `${job.preset === 'same-exchange' ? `${venueName(job.legs[0]?.venue ?? '')} 同所${hynix ? '溢价' : goldoil ? '金油比' : '价差'}` : '跨所同合约'}${job.action === 'open' ? '开仓' : '平仓'}`;
@@ -512,7 +512,7 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
       <tbody>{job.legs.map((leg, index) => <tr key={index}>
         <th scope="row"><strong>{venueName(leg.venue)} {legName(leg.symbol)}</strong><span className={`execution-side ${leg.side}`}>{operation(job.action, leg.side)}</span></th>
         <td data-label="已成交 / 计划">{byQuantity
-          ? <span><strong>{leg.filledQuantity}</strong> / {leg.plannedQuantity}<small>{leg.symbol}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>
+          ? <span><strong>{leg.filledQuantity}</strong> / {leg.plannedQuantity}<small>{job.market === 'native' ? `${leg.filledBarrels} / ${leg.plannedBarrels} ${leg.symbol.slice(0, -4)}` : leg.symbol}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>
           : <span><strong>{leg.filledBarrels}</strong> / {leg.plannedBarrels} 桶<small>合约 {leg.filledQuantity} / {leg.plannedQuantity}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>}</td>
         <td data-label="成交均价">{leg.averagePrice ?? '—'}</td>
         <td data-label="当前委托 / 策略"><span className={leg.operation?.state === 'unknown' ? 'execution-warning' : undefined}>{operationStatus(leg.operation)}</span>

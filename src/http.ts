@@ -7,7 +7,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ContractError, TRANSFER_CONFIG_KEYS, VENUES, exactKeys, parsePage, type Venue } from './contracts.ts';
+import { ContractError, TRANSFER_CONFIG_KEYS, UUID, VENUES, exactKeys, parsePage, type Venue } from './contracts.ts';
 import type { Executor } from './executor.ts';
 import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
@@ -606,7 +606,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (request.method === 'GET' && url.pathname === '/api/shell') {
       return send(response, 200, {
         generation: executor.generation, retired: executor.retired, transport: executor.environment === 'mainnet' ? 'live' : 'simulated',
-        modules: { oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
+        modules: { ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
           crossex: !!views?.crossex, ondo: !!views?.ondo, news: !!views?.news, varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook },
         monitor: monitorScopes(views?.monitor?.state()),
       } satisfies ShellView);
@@ -1151,6 +1151,15 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const venue = url.searchParams.get('venue') ?? '', symbol = url.searchParams.get('symbol') ?? '';
       if (!(VENUES as readonly string[]).includes(venue)) return send(response, 400, { code: 'venue', message: '交易所无效' });
       return send(response, 200, await executor.observe(venue as Venue, symbol));
+    }
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/request-status') return send(response, 200, executor.nativeRequestStatus(await readJson(request), sessionId(request)));
+    if (request.method === 'GET' && url.pathname === '/api/native-spread/state') return send(response, 200, executor.nativeState());
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/preview') return send(response, 200, await executor.nativePreview(await readJson(request), sessionId(request)));
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/start') return send(response, 200, executor.startNative(await readJson(request), sessionId(request)));
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/stop') {
+      const body = exactKeys(await readJson(request), ['id', 'requestId']);
+      if (typeof body.id !== 'string' || !UUID.test(body.id) || typeof body.requestId !== 'string' || !UUID.test(body.requestId)) throw new ContractError(400, 'native_rule', '规则或请求编号无效');
+      return send(response, 200, executor.stopNative(body.id));
     }
     if (request.method === 'POST' && url.pathname === '/api/preview') return send(response, 200, executor.publicPreview(await executor.preview(await readJson(request), sessionId(request))));
     if (request.method === 'POST' && url.pathname === '/api/confirm') return send(response, 200, executor.confirm(await readJson(request), sessionId(request)));

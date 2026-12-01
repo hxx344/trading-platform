@@ -1,7 +1,7 @@
 // O7 (docs/oil.md section 12): the oil and hynix book readers take a leg's best bid and ask from the market monitor's perpetual
 // collector (public WebSockets, src/monitor/perpetual.ts) when it has a recent one, and read the venue over REST otherwise.
 // This file maps a venue and contract to the collector's key and decides whether its book can stand in for a REST read.
-import type { Venue } from '../contracts.ts';
+import { VENUE_READ_SYMBOLS, type Venue } from '../contracts.ts';
 import { INSTRUMENT_IDS } from '../live/instrument-ids.ts';
 import { QUOTE_FUTURE_MS } from './rules.ts';
 
@@ -21,7 +21,8 @@ export type PushedBooks = ((venue: Venue, symbol: string) => PushedBook | null) 
 
 /** The collector's symbol for a contract: OKX lists instrument ids, Binance and Bybit the contract name itself. */
 export function collectorSymbol(venue: Venue, symbol: string): string | null {
-  return venue === 'okx' ? INSTRUMENT_IDS[symbol] ?? null : symbol;
+  if (venue !== 'okx') return symbol;
+  return VENUE_READ_SYMBOLS.okx.includes(symbol) ? INSTRUMENT_IDS[symbol] ?? null : null;
 }
 
 /** A positive price as a plain decimal string; exponent notation (a number this code never expects) is refused. */

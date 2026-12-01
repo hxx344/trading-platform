@@ -12,10 +12,11 @@ const ORIGIN = VARIATIONAL_ORIGIN;
 const PATHS = new Map([
   ['/api/me', 'GET'],
   ['/api/quotes/indicative', 'POST'],
+  ['/api/auth/refresh', 'POST'],
   ['/api/funding/v2?underlying=BZ&instrument_type=perpetual_rwa_future', 'GET'],
   ['/api/funding/v2?underlying=CL&instrument_type=perpetual_rwa_future', 'GET'],
 ]);
-const HEADER_NAMES = new Set(['accept', 'user-agent', 'cache-control', 'referer', 'content-type', 'cookie']);
+const HEADER_NAMES = new Set(['accept', 'user-agent', 'cache-control', 'referer', 'content-type', 'cookie', 'origin', 'vr-connected-address']);
 const RESPONSE_HEADERS = new Set(['content-type', 'x-omni-auth', 'cf-mitigated']);
 const MAX_BODY_BYTES = 2_000_000, MAX_STDOUT_BYTES = 3_000_000, MAX_STDERR_BYTES = 16_384;
 const fail = (message = 'Variational 标准行情传输暂不可用，请稍后重试。', code = 'VARIATIONAL_TRANSPORT_FAILURE', name = 'Error') => Object.assign(new Error(message), { code, name });
@@ -24,7 +25,52 @@ const timeoutError = () => fail('Variational 数据请求超时，请稍后重�
 const abortError = (signal: AbortSignal) => signal.reason?.name === 'TimeoutError' ? timeoutError() : fail('Variational 数据请求已取消。', 'VARIATIONAL_ABORTED', 'AbortError');
 const plainObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const sameKeys = (value: unknown, names: string[]): value is Record<string, unknown> => plainObject(value) && Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
+const JWT_VALUE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const LL_VALUE = /^[A-Za-z0-9._~+/-]{16,4094}={0,2}$/;
+const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const LL_ADDR_COOKIE = /^vr-ll-token-0x[0-9a-f]{40}$/;
+const SET_COOKIE_ALLOWED = /^(?:vr-token|vr-ll-token(?:-0x[0-9a-f]{40})?)=/i;
 const jwtCookie = (value: string | null): boolean => typeof value === 'string' && value.length <= 8201 && /^vr-token=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value);
+
+function validateRefreshCookie(cookie: string | null, connectedAddress: string | null): boolean {
+  if (typeof cookie !== 'string' || cookie.length < 16 || cookie.length > 16_384) return false;
+  if (connectedAddress !== null && !EVM_ADDRESS.test(connectedAddress)) return false;
+  const parts = cookie.split('; ');
+  if (!parts.length) return false;
+  const seen = new Map<string, string>();
+  let addrLlSuffix: string | null = null;
+  for (const part of parts) {
+    if (!part || part.trim() !== part) return false;
+    const eq = part.indexOf('=');
+    if (eq <= 0) return false;
+    const key = part.slice(0, eq), value = part.slice(eq + 1);
+    if (seen.has(key)) return false;
+    if (key === 'vr-token') {
+      if (value.length > 8192 || !JWT_VALUE.test(value)) return false;
+    } else if (key === 'vr-ll-token') {
+      if (value.length < 16 || value.length > 4096 || !LL_VALUE.test(value)) return false;
+    } else if (key === 'vr-connected-address') {
+      if (!EVM_ADDRESS.test(value)) return false;
+    } else if (LL_ADDR_COOKIE.test(key)) {
+      if (addrLlSuffix !== null || value.length < 16 || value.length > 4096 || !LL_VALUE.test(value)) return false;
+      addrLlSuffix = key.slice('vr-ll-token-'.length);
+    } else {
+      return false;
+    }
+    seen.set(key, value);
+  }
+  const llToken = seen.get('vr-ll-token');
+  if (!llToken) return false;
+  if (addrLlSuffix !== null && seen.get(`vr-ll-token-${addrLlSuffix}`) !== llToken) return false;
+  const cookieAddress = seen.get('vr-connected-address') ?? null;
+  if (connectedAddress !== null) {
+    if (cookieAddress !== null && cookieAddress !== connectedAddress) return false;
+    if (addrLlSuffix !== null && addrLlSuffix !== connectedAddress.toLowerCase()) return false;
+  } else if (cookieAddress !== null || addrLlSuffix !== null) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * The only instruments an indicative quote may name, rebuilt field by field (scripts/variational-request.py checks again):
@@ -47,43 +93,64 @@ function indicativeQty(qty: unknown): string {
   return qty;
 }
 
-function requestPayload(input: string, init: RequestInit): string {
+function requestPayload(input: string, init: RequestInit): { payload: string; allowSetCookies: boolean } {
   try {
     const url = new URL(input), path = url.pathname + url.search, method = PATHS.get(path);
     if (url.origin !== ORIGIN || url.username || url.password || url.hash || !method || (init.method !== undefined && String(init.method).toUpperCase() !== method)) throw invalid();
     if (init.redirect !== undefined && init.redirect !== 'error') throw invalid();
+    const isRefresh = path === '/api/auth/refresh';
     const incoming = new Headers(init.headers);
     for (const [name, value] of incoming) {
-      if (!HEADER_NAMES.has(name) || !/^[\x20-\x7e]*$/.test(value) || value.length > (name === 'cookie' ? 8201 : 1024)) throw invalid();
+      if (!HEADER_NAMES.has(name) || !/^[\x20-\x7e]*$/.test(value) || value.length > (name === 'cookie' ? (isRefresh ? 16_384 : 8201) : 1024)) throw invalid();
+      if (!isRefresh && (name === 'origin' || name === 'vr-connected-address')) throw invalid();
     }
-    for (const [name, expected] of [['accept', 'application/json'], ['content-type', 'application/json'], ['cache-control', 'no-cache'], ['referer', `${ORIGIN}/`]] as const) {
+    for (const [name, expected] of [['accept', 'application/json'], ['content-type', 'application/json'], ['cache-control', 'no-cache'], ['referer', `${ORIGIN}/`], ...(isRefresh ? [['origin', ORIGIN]] as const : [])] as const) {
       if (incoming.has(name) && incoming.get(name) !== expected) throw invalid();
     }
     const cookie = incoming.get('cookie');
+    const connectedAddress = incoming.get('vr-connected-address');
     const authenticated = path === '/api/me' || path === '/api/quotes/indicative';
-    if (authenticated ? !jwtCookie(cookie) : cookie !== null) throw invalid();
+    if (isRefresh) {
+      if (!validateRefreshCookie(cookie, connectedAddress)) throw invalid();
+    } else if (authenticated ? !jwtCookie(cookie) : cookie !== null) {
+      throw invalid();
+    }
     const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT, 'Cache-Control': 'no-cache', Referer: `${ORIGIN}/` };
     if (cookie !== null) headers.Cookie = cookie;
     let body: unknown = null;
-    if (method === 'POST') {
+    if (isRefresh) {
+      if (init.body !== undefined && init.body !== null) throw invalid();
+      headers.Origin = ORIGIN;
+      headers['Content-Type'] = 'application/json';
+      if (connectedAddress !== null) headers['Vr-Connected-Address'] = connectedAddress;
+    } else if (method === 'POST') {
       if (typeof init.body !== 'string' || Buffer.byteLength(init.body) > 16_384) throw invalid();
       const submitted: unknown = JSON.parse(init.body);
       if (!sameKeys(submitted, ['instrument', 'qty'])) throw invalid();
       body = { instrument: indicativeInstrument(submitted.instrument), qty: indicativeQty(submitted.qty) };
       headers['Content-Type'] = 'application/json';
     } else if (init.body !== undefined && init.body !== null) throw invalid();
-    return JSON.stringify({ url: `${ORIGIN}${path}`, method, headers, body });
+    return { payload: JSON.stringify({ url: `${ORIGIN}${path}`, method, headers, body }), allowSetCookies: isRefresh };
   } catch { throw invalid(); }
 }
 
-function responseFromOutput(output: string): Response {
+function responseFromOutput(output: string, allowSetCookies: boolean): Response {
   try {
     const value: unknown = JSON.parse(output);
-    if (!sameKeys(value, ['status', 'headers', 'body']) || !Number.isInteger(value.status) || (value.status as number) < 200 || (value.status as number) > 599 || !plainObject(value.headers) || typeof value.body !== 'string' || value.body.length > Math.ceil(MAX_BODY_BYTES / 3) * 4) throw fail();
-    const headers: Record<string, string> = {};
+    const hasSetCookies = plainObject(value) && Object.hasOwn(value, 'set_cookies');
+    const expectedKeys = hasSetCookies ? ['status', 'headers', 'body', 'set_cookies'] : ['status', 'headers', 'body'];
+    if ((hasSetCookies && !allowSetCookies) || !sameKeys(value, expectedKeys) || !Number.isInteger(value.status) || (value.status as number) < 200 || (value.status as number) > 599 || !plainObject(value.headers) || typeof value.body !== 'string' || value.body.length > Math.ceil(MAX_BODY_BYTES / 3) * 4) throw fail();
+    const headers = new Headers();
     for (const [name, item] of Object.entries(value.headers)) {
       if (!RESPONSE_HEADERS.has(name) || typeof item !== 'string' || item.length > 1024 || !/^[\x20-\x7e]*$/.test(item)) throw fail();
-      headers[name] = item;
+      headers.set(name, item);
+    }
+    if (hasSetCookies) {
+      if (!Array.isArray(value.set_cookies) || value.set_cookies.length > 6) throw fail();
+      for (const item of value.set_cookies) {
+        if (typeof item !== 'string' || item.length < 1 || item.length > 8500 || !/^[\x20-\x7e]+$/.test(item) || !SET_COOKIE_ALLOWED.test(item)) throw fail();
+        headers.append('set-cookie', item);
+      }
     }
     const body = Buffer.from(value.body, 'base64');
     if (body.length > MAX_BODY_BYTES || body.toString('base64') !== value.body) throw fail();
@@ -98,7 +165,7 @@ export function createVariationalFetch({ spawnImpl = spawn as unknown as SpawnIm
   const duration = Number.isFinite(timeoutMs) ? Math.min(10_000, Math.max(1, timeoutMs)) : 10_000;
   return async function fetchVariational(input: string, init: RequestInit = {}): Promise<Response> {
     if (typeof input !== 'string') throw invalid();
-    const payload = requestPayload(input, init), signal = init.signal;
+    const { payload, allowSetCookies } = requestPayload(input, init), signal = init.signal;
     if (signal !== undefined && signal !== null && !(signal instanceof AbortSignal)) throw invalid();
     if (signal?.aborted) throw abortError(signal);
     return new Promise<Response>((resolve, reject) => {
@@ -143,7 +210,7 @@ export function createVariationalFetch({ spawnImpl = spawn as unknown as SpawnIm
         child.once('close', (code: number | null) => {
           if (settled) return;
           if (code !== 0) { finish(code === 3 ? timeoutError() : fail()); return; }
-          try { finish(undefined, responseFromOutput(Buffer.concat(chunks).toString('utf8'))); }
+          try { finish(undefined, responseFromOutput(Buffer.concat(chunks).toString('utf8'), allowSetCookies)); }
           catch { finish(fail()); }
         });
         timer = setTimeout(() => finish(timeoutError(), undefined, true), duration);

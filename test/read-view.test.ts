@@ -331,3 +331,34 @@ test('一次性原表预览的坏正文和超时提示重选文件，确认导�
   await assert.rejects(api(path, { body: { apply: false }, timeoutMs: 5 }), /预览超时，请重新选择文件/);
   await assert.rejects(api(path, { body: { apply: true }, timeoutMs: 5 }), /结果未知/);
 });
+
+test('Var 自动续期写入（session/refresh）会作废同范围原油展示读取的在途与已缓存版本', async t => {
+  const quotePath = '/api/monitor/oil/exchanges/variational';
+  const server = new ReadViewCache(), sent: string[] = [];
+  const oldRead = gate();
+  let reads = 0, stallThirdRead = false;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url !== quotePath) return Response.json({ rotated: true });
+    const known = new Headers(init.headers).get(READ_CACHE)!;
+    sent.push(known);
+    reads++;
+    if (stallThirdRead) {
+      stallThirdRead = false;
+      await oldRead.wait;
+    }
+    const answer = readViewReply(server, quotePath, known, { step: reads <= 2 ? 1 : 2 });
+    return new Response(answer.status === 204 ? null : answer.text, { status: answer.status, headers: answer.headers });
+  });
+  await api(quotePath);
+  await api(quotePath);
+  assert.equal(sent[0], '1');
+  assert.ok(versionLength(sent[1]!) > 0, '第二次读取携带已缓存版本');
+  stallThirdRead = true;
+  const read = api<{ step: number }>(quotePath);
+  await api('/api/monitor/oil/exchanges/variational/session/refresh', { body: { revision: 1 } });
+  oldRead.open();
+  await assert.rejects(read, /重新读取/);
+  assert.deepEqual(await api<{ step: number }>(quotePath), { step: 2 });
+  assert.equal(sent.at(-1), '1', '已缓存版本基准在 session/refresh 后重置为 1');
+  assert.equal(reads, 4);
+});

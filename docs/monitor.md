@@ -798,6 +798,39 @@ Anthropic 详情的成交标记不做（A-5 范围外，登记在 asset.md）；
 
 **实施记录（v0.34.0）**：照上文实现。页面：导入面板行情监控一节下加 Var token 表（`#importVariationalTable`）与勾选项（`#importVariationalPick`），版式照同一面板的告警档位表，时间按 UTC 显示（与原因文字、对比表一致）；勾选 token 时请求体自动带上 `monitor: true`。独立审查（后端、页面两路）无 P0/P1，P2 与 P3 的处理见 `docs/reviews/2026-11-14-monitor-m3d2.md`。剩余已知限制：写入子进程的“改名前复核”与改名之间仍有微秒级窗口，没有跨进程锁；落在这个窗口里时，页面刚保存的 token 会被导入的盖掉（日志里有两次写入，重新保存即可）。
 
+### M-3d-3：vr-ll-token 自动续期（v0.148.0）
+
+**用户可见的变化**：
+
+- 「更新 Var token」表单新增可选密码框「自动续期 vr-ll-token（可选，约 7 天有效）」，用于填写从 `omni.variational.io` 浏览器 Cookie 复制的长期续期凭证。
+- 状态栏增加自动续期状态（未配置 / 已启用 / vr-ll-token 已失效 / 自动续期暂不可用）、最近续期时刻（UTC）与（当响应 `Set-Cookie` 给出 `Max-Age`/`Expires` 时）`vr-ll-token` 到期时间；留空提交会清除旧 `vr-ll-token` 并关闭自动续期。
+- 已启用自动续期时显示「立即续期」按钮，可手动触发一次 `POST /api/monitor/oil/exchanges/variational/session/refresh`。
+- 后台在 `vr-token` 到期前 120 秒或读取器报告 `rejected`（401 且 `x-omni-auth: r`）时自动调用 `POST /api/auth/refresh` 换发新 `vr-token` 并落盘；DEX 价差服务的每 15 秒推送只读 `monitor-variational-session.json` 中的 `token`（从不携带 `llToken`），因此原油对比与 DEX 价差询价同步跨过 1 小时过期期。
+
+**接口**（与 M-3d-1 同在登录检查与 `x-pa-executor` 校验之后，原油监控关闭时回 423）：
+
+- `POST /api/monitor/oil/exchanges/variational/session`：请求体扩展为 `{ token, revision, llToken? }`。`vr-ll-token` 按不透明字符串校验（16–4096 字符，拒收整段 Cookie 或 `vr-ll-token=` 前缀）；`/api/me` 校验通过后同时提取并校验以太坊地址（优先 `/api/me` 返回的 `address`，其次 `vr-token` JWT 载荷中的 `address` / `sub`），写入同一 600 文件。
+- `POST /api/monitor/oil/exchanges/variational/session/refresh`：请求体只能是 `{ revision }`，用于手动触发一次续期（版本不符 409、未配置 `vr-ll-token` 400、3 秒限频 429、失效 400、拦截或暂不可用 502），返回当前 `VariationalSessionView` 加 `rotated`。
+
+**传输与存放（R3）**：
+
+- `src/monitor/variational-transport.ts` 与 `scripts/variational-request.py` 对等开放 `POST /api/auth/refresh`：仅该路径允许 `Origin: https://omni.variational.io`、可选 `Vr-Connected-Address` 与最多 16 KiB 固定白名单 Cookie（`vr-token`、`vr-ll-token`、`vr-ll-token-<小写地址>`、`vr-connected-address`），POST 请求体必须为空（Python 传 `data=b""` 保证 `Content-Length: 0`）；响应只透传名以 `vr-token=`、`vr-ll-token=` 或 `vr-ll-token-0x<40位>=` 开头的 `Set-Cookie`（最多 6 条）。原有 `/api/me`、`/api/quotes/indicative`、`/api/funding/v2` 白名单与请求头限制完全不变。
+- `monitor-variational-session.json` 保持 `version: 1`，新增可选字段 `llToken`、`address`、`llUpdatedAt`、`llExpiresAt`、`lastRefreshedAt`；`src/redact-diagnostic.ts` 同时对诊断日志中的 `vr-ll-token` 与 `vr-ll-token-0x...` 打码；密钥不进视图响应、日志、报错文本、React 状态、浏览器存储或 DEX IPC 推送。
+- 后台续期循环在 `src/service/monitor.ts` 注册进 `monitorLoops`，中止信号统一用 `anySignal`（L206），并在写盘前经同一串行队列与文件身份比对（`expect`）确保用户同时手动保存或删除文件（L089、L207）时不会覆盖或复活。
+
+**失败路径与回滚**：
+
+- 服务端处于 28 秒换发窗之外而 200 返回同一 `vr-token` 时不计错误，按剩余时间等到临近 28 秒窗再尝试（进入窗口后每 5 秒重试）；若携带已过期的旧 `vr-token` 被拒（401），自动退避为仅带 `vr-ll-token` 再试一次。
+- Cloudflare 拦截（403 / `cf-mitigated: challenge` / HTML）或网络异常不标 `vr-ll-token` 失效，只记 `unavailable` 并退避（拦截固定停 5 分钟，一般失败按 30s→60s→120s→300s 退避）；非拦截 401 标为 `rejected` 后停止后台重试，等待页面重新保存。
+- **回滚**：`sudo bash install.sh --version v0.147.0`，无需迁移数据或改配置；`v0.147.0` 的 `readVariationalSessionFile` 仅读取 `version`、`revision`、`token`、`updatedAt` 并忽略新增可选字段。
+
+**本次不做（登记）**：
+
+- 资产账本（`src/asset/` 与 `scripts/variational-balance.py`）和工作台导入（`import-monitor-variational.ts`）暂不接入 `vr-ll-token`。
+- 真实线上 `omni.variational.io/api/auth/refresh` 的服务器连通性、1 小时 token 实际换发窗口与 `vr-ll-token` 滑动续期行为待实测，登记于 [live-results.md](live-results.md)。
+
+**实施记录（v0.148.0）**：已按上述设计实现并完成本地类型检查、构建、定向单测（不含依赖 Linux `0o600` 的 Windows 平台权限断言）与替身后端浏览器 1280/390 验收，经三轮独立审查闭环，详情见 [2026-12-02-var-token-auto-refresh.md](reviews/2026-12-02-var-token-auto-refresh.md)。
+
 ## M-4：合约价差（永续全市场报价）
 
 对照工作台 `modules/monitor/server/perpetual-service.mjs`、`modules/monitor/modules/perpetual/`（交易所适配、采集策略）与 `app/perpetual-panel.tsx`（工作台提交 `c84ba27`）。工作台的 M04 是其后 M05–M08（质量、机会、纸面、告警等）的数据源，这里只搬报价本身，其余留给 M-5。

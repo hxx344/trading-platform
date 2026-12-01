@@ -154,8 +154,8 @@ export interface ServiceViews {
     scanChainArb?(input: unknown, scope: string, signal: AbortSignal): Promise<unknown>;
     chainArbBackground?: { view(): unknown; update(body: unknown): unknown; enabled(): boolean };
     setControl?(market: keyof typeof MONITOR_NAMES, body: unknown): unknown;
-    /** M-3d: the saved Variational token (state without the token, and the page's save); undefined when oil is not configured. */
-    variationalSession?(): { view(): unknown; update(body: unknown): Promise<unknown> } | undefined;
+    /** M-3d: the saved Variational token (state without the token, and the page's save / refresh); undefined when oil is not configured. */
+    variationalSession?(): { view(): unknown; update(body: unknown): Promise<unknown>; refreshNow?(body: unknown): Promise<unknown> } | undefined;
     /** M-4a: the perpetual collector's table, summary and SSE stream; undefined when it is not configured. */
     perpetual?(): {
       snapshot(): unknown; summary(): unknown; stream(request: IncomingMessage, response: ServerResponse): void;
@@ -809,6 +809,12 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (!session) return send(response, 404, { code: 'not_found', message: '本服务没有配置原油行情监控' });
       if (request.method === 'GET') return send(response, 200, session.view());
       return send(response, 200, await session.update(await readJson(request)));
+    }
+    if (url.pathname === '/api/monitor/oil/exchanges/variational/session/refresh' && request.method === 'POST') {
+      if (!views?.monitor) return send(response, 404, { code: 'not_found', message: '本服务没有配置行情监控' });
+      const session = views.monitor.state().markets.includes('oil') ? views.monitor.variationalSession?.() : undefined;
+      if (!session?.refreshNow) return send(response, 404, { code: 'not_found', message: '本服务没有配置原油行情监控' });
+      return send(response, 200, await session.refreshNow(await readJson(request)));
     }
     const exchangeRoute = request.method === 'GET' ? /^\/api\/monitor\/(oil|hynix)\/exchanges\/([a-z]{1,20})$/.exec(url.pathname) : null;
     if (exchangeRoute) {

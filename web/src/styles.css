@@ -408,3 +408,12 @@ span.news-coin{cursor:default}
 .vl-record-line+.vl-record-line,.vl-record-facts+.vl-record-line{border-top:1px solid var(--surface-4)}
 .vl-record-line .vl-badge{margin-left:0}
 .vl-record .vl-note{overflow-wrap:anywhere}
+
+/* Var token 自动续期表单扩展（MonitorVariationalSession.tsx，M-3d-3） */
+.monitor-desk .variational-session-stack{display:grid;gap:12px}
+.monitor-desk .variational-session-field input{width:100%;height:44px;padding:10px 12px;border:1px solid var(--border);border-radius:5px;background:var(--card);color:var(--foreground);font:inherit;min-width:0;box-sizing:border-box}
+.monitor-desk .variational-session-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.monitor-desk .variational-session-actions button{flex:none;min-height:44px;border:1px solid var(--primary);border-radius:5px;padding:9px 14px;background:var(--primary);color:var(--primary-foreground);font-size:12px}
+.monitor-desk .variational-session-actions .variational-session-reload{border-color:var(--border);background:var(--card);color:var(--foreground)}
+.monitor-desk .variational-session-actions button:disabled{cursor:default}
+@media(max-width:780px){.monitor-desk .variational-session-field input{font-size:16px}.monitor-desk .variational-session-actions button{flex:1 1 auto}}

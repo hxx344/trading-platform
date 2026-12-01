@@ -59,9 +59,9 @@ export const VARIATIONAL_AUTH_SHIFT = 0.05;
 /** The Variational stand-in's annualized predicted funding per base, and its 8 h interval. */
 export const VARIATIONAL_ANNUAL_RATE: Record<string, number> = { BZ: 0.1095, CL: -0.0438 };
 /** A vr-token shaped JWT declaring expiry `exp` (ms); `id` makes distinct tokens. */
-export function fakeVariationalToken(exp: number, id = 'a'): string {
+export function fakeVariationalToken(exp: number, id = 'a', address?: string): string {
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-  return `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ exp: Math.floor(exp / 1000), sub: id })}.${Buffer.from(`sig-${id}`).toString('base64url')}`;
+  return `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ exp: Math.floor(exp / 1000), sub: id, ...(address ? { address } : {}) })}.${Buffer.from(`sig-${id}`).toString('base64url')}`;
 }
 /** A comparison venue's mark for a contract base (BZ, CL, SKHY, SKHYNIX) at `time`: the shared wave, a few tenths of a percent off. */
 export function venuePrice(venue: string, base: string, time: number): number {
@@ -143,9 +143,15 @@ export function fakeAnthropicVenues({ now = Date.now, listedAt = {} }: FakeVenue
     /** M-3d: how the authenticated Variational endpoints answer the token: accept it, reject it (401 x-omni-auth: r), or
      * challenge every omni.variational.io request (403 cf-mitigated: challenge); funding down answers its reads HTTP 500. */
     variationalMode: 'accept' as 'accept' | 'reject' | 'challenge',
+    variationalAddress: '0xabc',
+    variationalRefreshMode: 'rotate' as 'rotate' | 'same' | 'reject' | 'reject-with-token' | 'challenge' | 'error',
+    variationalRefreshTtlMs: 3_600_000,
+    variationalRotateLlToken: null as string | null,
+    variationalRotateLlMaxAge: 7 * DAY,
     variationalFundingDown: false,
     /** The tokens the authenticated requests carried, in order. */
     variationalTokens: [] as string[],
+    variationalRefreshCalls: [] as { cookie: string; address: string | null }[],
     /** Requests by kind ('quote:binance', 'candles:xyz', ...), and the most of one kind in flight at once. */
     requests: new Map<string, number>(),
     maxInFlight: new Map<string, number>(),
@@ -308,15 +314,18 @@ export function fakeAnthropicVenues({ now = Date.now, listedAt = {} }: FakeVenue
     if (state.hold) await held(state.hold, signal);
     if (state.delayMs) await wait(state.delayMs, signal);
   };
-  /** The Python transport's stand-in: the same Response shape for the three omni.variational.io reads. */
+  /** The Python transport's stand-in: the same Response shape for the omni.variational.io reads and refresh. */
+  let refreshSeq = 0;
   const variationalFetch = async (href: string, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(href), path = url.pathname, headers = new Headers(init.headers);
     if (url.hostname !== 'omni.variational.io') throw new Error(`unexpected request ${href}`);
-    const kind = path === '/api/me' ? 'me' : path === '/api/quotes/indicative' ? 'indicative' : path === '/api/funding/v2' ? 'funding' : null;
+    const kind = path === '/api/me' ? 'me' : path === '/api/quotes/indicative' ? 'indicative' : path === '/api/auth/refresh' ? 'refresh' : path === '/api/funding/v2' ? 'funding' : null;
     if (!kind) throw new Error(`unexpected request ${href}`);
     count(`variational:${kind}`);
     await pause(init.signal);
-    if (state.variationalMode === 'challenge') return new Response('<html></html>', { status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' } });
+    if (state.variationalMode === 'challenge' || (kind === 'refresh' && state.variationalRefreshMode === 'challenge')) {
+      return new Response('<html></html>', { status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' } });
+    }
     const t = now();
     if (kind === 'funding') {
       if (headers.has('cookie')) throw new Error('public funding carried a token');
@@ -325,11 +334,34 @@ export function fakeAnthropicVenues({ now = Date.now, listedAt = {} }: FakeVenue
       const next = (Math.floor(t / (8 * HOUR)) + 1) * 8 * HOUR;
       return ok({ underlying: base, predicted_funding_rate: String(VARIATIONAL_ANNUAL_RATE[base]), funding_interval_s: 28_800, next_funding_time: new Date(next).toISOString() });
     }
+    if (kind === 'refresh') {
+      const cookie = headers.get('cookie') ?? '';
+      const connectedAddress = headers.get('vr-connected-address');
+      state.variationalRefreshCalls.push({ cookie, address: connectedAddress });
+      const hasLl = /(?:^|;\s*)vr-ll-token=[^;]+/.test(cookie);
+      const existingToken = /(?:^|;\s*)vr-token=([^;]+)/.exec(cookie)?.[1] ?? '';
+      if (!hasLl || state.variationalRefreshMode === 'reject' || (state.variationalRefreshMode === 'reject-with-token' && Boolean(existingToken))) {
+        return new Response(JSON.stringify({ message: 'Unable to refresh session' }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      if (state.variationalRefreshMode === 'error') return fail(500);
+      const evm = /^0x[0-9a-fA-F]{40}$/.test(state.variationalAddress) ? state.variationalAddress : undefined;
+      const nextToken = state.variationalRefreshMode === 'same' && existingToken
+        ? existingToken
+        : fakeVariationalToken(t + state.variationalRefreshTtlMs, `ref${++refreshSeq}`, evm);
+      const resHeaders = new Headers({ 'content-type': 'application/json' });
+      resHeaders.append('set-cookie', `vr-token=${nextToken}; Path=/; HttpOnly; Secure; SameSite=Strict`);
+      if (state.variationalRotateLlToken) {
+        const maxAge = Math.floor(state.variationalRotateLlMaxAge / 1000);
+        resHeaders.append('set-cookie', `vr-ll-token=${state.variationalRotateLlToken}; Max-Age=${maxAge}; Path=/; HttpOnly; Secure; SameSite=Strict`);
+        if (evm) resHeaders.append('set-cookie', `vr-ll-token-${evm.toLowerCase()}=${state.variationalRotateLlToken}; Max-Age=${maxAge}; Path=/; HttpOnly; Secure; SameSite=Strict`);
+      }
+      return new Response(JSON.stringify({ token: nextToken, ...(evm ? { address: evm } : {}) }), { status: 200, headers: resHeaders });
+    }
     const token = /^vr-token=(.+)$/.exec(headers.get('cookie') ?? '')?.[1];
     if (!token) throw new Error('authenticated request without a token');
     state.variationalTokens.push(token);
     if (state.variationalMode === 'reject') return new Response('{}', { status: 401, headers: { 'content-type': 'application/json', 'x-omni-auth': 'r' } });
-    if (kind === 'me') return ok({ address: '0xabc', token });
+    if (kind === 'me') return ok({ address: state.variationalAddress, token });
     const instrument = (JSON.parse(String(init.body)) as { instrument: { underlying: string } }).instrument;
     const mark = Math.round((venuePrice('variational', instrument.underlying, t) + VARIATIONAL_AUTH_SHIFT) * 1000) / 1000;
     return ok({ instrument, qty: '1', mark_price: String(mark), bid: String(mark - 0.01), ask: String(mark + 0.01), timestamp: new Date(t - 1000).toISOString() });

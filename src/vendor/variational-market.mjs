@@ -20,6 +20,8 @@ const MAX_RESPONSE_BYTES = 2_000_000;
 const YEAR_SECONDS = 365 * 24 * 3600;
 /** A token is treated as expired this long before its declared expiry. */
 export const VARIATIONAL_EXPIRY_MARGIN_MS = 30_000;
+export const VARIATIONAL_LL_TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]{16,4094}={0,2}$/;
+export const VARIATIONAL_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 
 /** The JWT's declared expiry in ms; throws the page's reason for anything that is not a single vr-token value. */
 export function variationalTokenExpiry(token) {
@@ -30,6 +32,103 @@ export function variationalTokenExpiry(token) {
     if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= 0 || claims.exp >= 253402300799) throw Error();
     return claims.exp * 1000;
   } catch { throw Error('Var token 格式无效，请仅粘贴 vr-token 的值。'); }
+}
+
+/** Validates an opaque vr-ll-token cookie value (never a full Cookie header or key=value pair). */
+export function validateVariationalLlToken(token) {
+  if (typeof token !== 'string' || token.length < 16 || token.length > 4096 || !VARIATIONAL_LL_TOKEN_PATTERN.test(token)) {
+    throw Error('Var 自动续期凭据（vr-ll-token）格式无效，请仅粘贴 vr-ll-token 的值。');
+  }
+  return token;
+}
+
+/** Extracts an EVM address from a vr-token JWT's claims (`address` or `sub`) when valid, else null. */
+export function variationalTokenAddress(token) {
+  try {
+    variationalTokenExpiry(token);
+    const encoded = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const claims = JSON.parse(atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=')));
+    for (const candidate of [claims?.address, claims?.sub]) {
+      if (typeof candidate === 'string' && VARIATIONAL_ADDRESS_PATTERN.test(candidate)) return candidate;
+    }
+    return null;
+  } catch { return null; }
+}
+
+/** Prefers the verified /api/me address when it is a valid EVM address, else falls back to the JWT claims. */
+export function extractVariationalAddress(meResult, token) {
+  const fromMe = meResult && typeof meResult === 'object' && !Array.isArray(meResult) ? meResult.address : null;
+  if (typeof fromMe === 'string' && VARIATIONAL_ADDRESS_PATTERN.test(fromMe)) return fromMe;
+  return variationalTokenAddress(token);
+}
+
+/** Builds the Cookie header sent to POST /api/auth/refresh, matching Omni's browser session cookies. */
+export function buildVariationalRefreshCookie({ token = null, llToken, address = null }) {
+  validateVariationalLlToken(llToken);
+  const parts = [];
+  if (token !== null && token !== '') {
+    variationalTokenExpiry(token);
+    parts.push(`vr-token=${token}`);
+  }
+  parts.push(`vr-ll-token=${llToken}`);
+  if (address !== null && address !== '') {
+    if (typeof address !== 'string' || !VARIATIONAL_ADDRESS_PATTERN.test(address)) {
+      throw Error('Var 钱包地址格式无效。');
+    }
+    parts.push(`vr-ll-token-${address.toLowerCase()}=${llToken}`);
+    parts.push(`vr-connected-address=${address}`);
+  }
+  return parts.join('; ');
+}
+
+/** Parses filtered vr-token / vr-ll-token Set-Cookie headers from a refresh response. */
+export function parseVariationalSetCookies(headers, now = Date.now()) {
+  const rawList = typeof headers?.getSetCookie === 'function'
+    ? headers.getSetCookie()
+    : (headers?.get?.('set-cookie') ? [headers.get('set-cookie')] : []);
+  let token = null, tokenExp = -Infinity;
+  let llToken = null, llExpiresAt = null;
+  for (const line of rawList) {
+    if (typeof line !== 'string' || !line.trim()) continue;
+    const segments = line.split(';');
+    const first = segments[0] ?? '';
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim().toLowerCase();
+    const value = first.slice(eq + 1).trim();
+    if (!value) continue;
+    if (name === 'vr-token') {
+      try {
+        const exp = variationalTokenExpiry(value);
+        if (exp > tokenExp) { token = value; tokenExp = exp; }
+      } catch { /* ignore invalid token cookie */ }
+      continue;
+    }
+    if (name === 'vr-ll-token' || /^vr-ll-token-0x[0-9a-f]{40}$/.test(name)) {
+      try { validateVariationalLlToken(value); } catch { continue; }
+      let maxAgeMs = null, expiresMs = null;
+      for (const attr of segments.slice(1)) {
+        const attrEq = attr.indexOf('=');
+        if (attrEq <= 0) continue;
+        const key = attr.slice(0, attrEq).trim().toLowerCase();
+        const attrVal = attr.slice(attrEq + 1).trim();
+        if (key === 'max-age' && /^-?\d+$/.test(attrVal)) {
+          const sec = Number(attrVal);
+          if (Number.isFinite(sec)) maxAgeMs = sec <= 0 ? 0 : now + sec * 1000;
+        } else if (key === 'expires') {
+          const parsed = Date.parse(attrVal);
+          if (Number.isFinite(parsed)) expiresMs = parsed;
+        }
+      }
+      const chosen = maxAgeMs ?? expiresMs;
+      if (chosen !== null && chosen <= now) continue;
+      if (llToken === null || name === 'vr-ll-token') llToken = value;
+      if (chosen !== null && chosen < 253402300799000) {
+        if (llExpiresAt === null || name === 'vr-ll-token') llExpiresAt = new Date(chosen).toISOString();
+      }
+    }
+  }
+  return { token, llToken, llExpiresAt };
 }
 
 export const VARIATIONAL_PATHS = Object.freeze(['/me', '/quotes/indicative',
@@ -83,9 +182,81 @@ export async function requestVariational(path, token, { fetcher, body, signal } 
 export function variationalRequestError(error) {
   const rejected = Boolean(error && typeof error === 'object' && 'rejected' in error && error.rejected === true);
   const blocked = Boolean(error && typeof error === 'object' && 'blocked' in error && error.blocked === true);
+  const invalidReply = Boolean(error && typeof error === 'object' && 'invalidReply' in error && error.invalidReply === true);
   const missingRuntime = Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'VARIATIONAL_PYTHON_MISSING');
   const timedOut = Boolean(error && typeof error === 'object' && 'name' in error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
-  return Object.assign(Error(rejected ? 'Variational 未通过会话认证，请更新 token。' : blocked ? '服务器访问 Variational 被拦截，请稍后重试；这不代表 token 已过期。' : missingRuntime ? 'Variational 请求需要 Python 3，请重新运行一键部署或安装 Python 3。' : timedOut ? 'Variational 请求超时，请稍后重试。' : 'Variational 暂不可用，请稍后重试。'), { rejected, blocked, status: rejected ? 400 : 502, variational: true });
+  return Object.assign(Error(rejected ? 'Variational 未通过会话认证，请更新 token。' : blocked ? '服务器访问 Variational 被拦截，请稍后重试；这不代表 token 已过期。' : invalidReply ? 'Variational 未返回有效的新 token。' : missingRuntime ? 'Variational 请求需要 Python 3，请重新运行一键部署或安装 Python 3。' : timedOut ? 'Variational 请求超时，请稍后重试。' : 'Variational 暂不可用，请稍后重试。'), { rejected, blocked, status: rejected ? 400 : 502, variational: true });
+}
+
+/** Calls POST /api/auth/refresh with vr-ll-token (and optional current vr-token / connected address). */
+export async function refreshVariationalToken({ token = null, llToken, address = null }, { fetcher, signal, now = Date.now } = {}) {
+  const cookie = buildVariationalRefreshCookie({ token, llToken, address });
+  const headers = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': VARIATIONAL_USER_AGENT,
+    Referer: `${VARIATIONAL_ORIGIN}/`,
+    Origin: VARIATIONAL_ORIGIN,
+    'Cache-Control': 'no-cache',
+    Cookie: cookie,
+    ...(address ? { 'Vr-Connected-Address': address } : {}),
+  };
+  try {
+    const response = await fetcher(`${VARIATIONAL_ORIGIN}/api/auth/refresh`, {
+      method: 'POST',
+      headers,
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    });
+    const challenged = response.headers.get('cf-mitigated') === 'challenge' || /text\/html/i.test(response.headers.get('content-type') || '');
+    if (!response.ok || challenged) {
+      await response.body?.cancel();
+      throw Object.assign(Error('Variational 会话续期失败。'), {
+        rejected: !challenged && response.status === 401,
+        blocked: challenged || response.status === 403,
+      });
+    }
+    const reader = response.body?.getReader();
+    let parsedBody = null;
+    if (reader) {
+      const decoder = new TextDecoder();
+      let text = '', size = 0;
+      try {
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          size += chunk.value.byteLength;
+          if (size > MAX_RESPONSE_BYTES) throw Error();
+          text += decoder.decode(chunk.value, { stream: true });
+        }
+        text += decoder.decode();
+        if (text.trim()) {
+          const parsed = JSON.parse(text);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error();
+          parsedBody = parsed;
+        }
+      } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    }
+    const cookies = parseVariationalSetCookies(response.headers, now());
+    const candidates = [];
+    for (const candidate of [parsedBody?.token, cookies.token]) {
+      if (typeof candidate !== 'string' || !candidate) continue;
+      try { candidates.push({ token: candidate, expiresAt: variationalTokenExpiry(candidate) }); }
+      catch { /* ignore malformed candidate */ }
+    }
+    if (!candidates.length) throw Object.assign(Error('Variational 未返回有效的新 token。'), { invalidReply: true });
+    candidates.sort((a, b) => b.expiresAt - a.expiresAt);
+    const chosen = candidates[0];
+    return {
+      token: chosen.token,
+      expiresAt: chosen.expiresAt,
+      llToken: cookies.llToken,
+      llExpiresAt: cookies.llExpiresAt,
+      address: extractVariationalAddress(parsedBody, chosen.token) ?? (address && VARIATIONAL_ADDRESS_PATTERN.test(address) ? address : null),
+    };
+  } catch (error) {
+    throw variationalRequestError(error);
+  }
 }
 
 const instrument = symbol => ({ underlying: symbol, instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: 'commodity' });

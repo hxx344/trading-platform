@@ -9,13 +9,28 @@ export type VariationalPath = '/me' | '/quotes/indicative'
 export interface VariationalError extends Error { rejected: boolean; blocked: boolean; status: number; variational: true }
 export interface VariationalFunding { fundingRate: number; fundingIntervalHours: number; nextFundingAt: string }
 export interface VariationalPublicFunding { left: VariationalFunding; right: VariationalFunding; fetchedAt: string }
+export interface VariationalRefreshResult {
+  token: string;
+  expiresAt: number;
+  llToken: string | null;
+  llExpiresAt: string | null;
+  address: string | null;
+}
 
 export const VARIATIONAL_ORIGIN: string;
 export const VARIATIONAL_STATS: string;
 export const VARIATIONAL_USER_AGENT: string;
 export const VARIATIONAL_EXPIRY_MARGIN_MS: number;
+export const VARIATIONAL_LL_TOKEN_PATTERN: RegExp;
+export const VARIATIONAL_ADDRESS_PATTERN: RegExp;
 export const VARIATIONAL_PATHS: readonly VariationalPath[];
 export function variationalTokenExpiry(token: unknown): number;
+export function validateVariationalLlToken(token: unknown): string;
+export function variationalTokenAddress(token: unknown): string | null;
+export function extractVariationalAddress(meResult: unknown, token: unknown): string | null;
+export function buildVariationalRefreshCookie(options: { token?: string | null; llToken: string; address?: string | null }): string;
+export function parseVariationalSetCookies(headers: Headers | { getSetCookie?(): string[]; get?(name: string): string | null }, now?: number): { token: string | null; llToken: string | null; llExpiresAt: string | null };
+export function refreshVariationalToken(credentials: { token?: string | null; llToken: string; address?: string | null }, options: { fetcher: VariationalFetcher; signal?: AbortSignal; now?: () => number }): Promise<VariationalRefreshResult>;
 export function requestVariational(path: VariationalPath, token: string | null, options: { fetcher: VariationalFetcher; body?: unknown; signal?: AbortSignal }): Promise<unknown>;
 export function variationalIndicativeBody(symbol: 'BZ' | 'CL'): { instrument: { underlying: 'BZ' | 'CL'; instrument_type: string; settlement_asset: string; kind: string }; qty: '1' };
 export function parseVariationalMark(input: unknown, symbol: 'BZ' | 'CL', now?: number): { price: number; sourceTime: number };

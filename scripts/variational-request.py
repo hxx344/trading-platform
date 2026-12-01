@@ -12,10 +12,12 @@ import urllib.error
 import urllib.request
 
 ORIGIN = "https://omni.variational.io"
+REFRESH_URL = ORIGIN + "/api/auth/refresh"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
 PATHS = {
     "/api/me": "GET",
     "/api/quotes/indicative": "POST",
+    "/api/auth/refresh": "POST",
     "/api/funding/v2?underlying=BZ&instrument_type=perpetual_rwa_future": "GET",
     "/api/funding/v2?underlying=CL&instrument_type=perpetual_rwa_future": "GET",
 }
@@ -25,6 +27,61 @@ RESPONSE_HEADERS = ("content-type", "x-omni-auth", "cf-mitigated")
 UNDERLYING = re.compile(r"[A-Z0-9]{1,16}\Z")
 QTY = re.compile(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,8})?\Z")
 COOKIE = re.compile(r"vr-token=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
+JWT_VALUE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
+LL_VALUE = re.compile(r"[A-Za-z0-9._~+/-]{16,4094}={0,2}\Z")
+EVM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}\Z")
+LL_ADDR_COOKIE = re.compile(r"vr-ll-token-0x[0-9a-f]{40}\Z")
+SET_COOKIE_ALLOWED = re.compile(r"(?:vr-token|vr-ll-token(?:-0x[0-9a-f]{40})?)=", re.IGNORECASE)
+
+
+def validate_refresh_cookie(cookie, connected_address):
+    if not isinstance(cookie, str) or len(cookie) < 16 or len(cookie) > 16_384:
+        raise ValueError()
+    if connected_address is not None and (not isinstance(connected_address, str) or EVM_ADDRESS.fullmatch(connected_address) is None):
+        raise ValueError()
+    parts = cookie.split("; ")
+    if not parts:
+        raise ValueError()
+    seen = {}
+    addr_ll_suffix = None
+    for part in parts:
+        if not part or part.strip() != part:
+            raise ValueError()
+        eq = part.find("=")
+        if eq <= 0:
+            raise ValueError()
+        key, val = part[:eq], part[eq + 1:]
+        if key in seen:
+            raise ValueError()
+        if key == "vr-token":
+            if len(val) > 8192 or JWT_VALUE.fullmatch(val) is None:
+                raise ValueError()
+        elif key == "vr-ll-token":
+            if not (16 <= len(val) <= 4096) or LL_VALUE.fullmatch(val) is None:
+                raise ValueError()
+        elif key == "vr-connected-address":
+            if EVM_ADDRESS.fullmatch(val) is None:
+                raise ValueError()
+        elif LL_ADDR_COOKIE.fullmatch(key) is not None:
+            if addr_ll_suffix is not None or not (16 <= len(val) <= 4096) or LL_VALUE.fullmatch(val) is None:
+                raise ValueError()
+            addr_ll_suffix = key[len("vr-ll-token-"):]
+        else:
+            raise ValueError()
+        seen[key] = val
+    ll_token = seen.get("vr-ll-token")
+    if not ll_token:
+        raise ValueError()
+    if addr_ll_suffix is not None and seen.get("vr-ll-token-" + addr_ll_suffix) != ll_token:
+        raise ValueError()
+    cookie_address = seen.get("vr-connected-address")
+    if connected_address is not None:
+        if cookie_address is not None and cookie_address != connected_address:
+            raise ValueError()
+        if addr_ll_suffix is not None and addr_ll_suffix != connected_address.lower():
+            raise ValueError()
+    elif cookie_address is not None or addr_ll_suffix is not None:
+        raise ValueError()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -60,22 +117,38 @@ def request_definition(value):
     if value["method"] != method or not isinstance(value["headers"], dict):
         raise ValueError()
     headers = value["headers"]
+    is_refresh = value["url"] == REFRESH_URL
     expected = {"Accept": "application/json", "User-Agent": USER_AGENT,
                 "Cache-Control": "no-cache", "Referer": ORIGIN + "/"}
     if method == "POST":
         expected["Content-Type"] = "application/json"
-    authenticated = value["url"] in {ORIGIN + "/api/me", ORIGIN + "/api/quotes/indicative"}
-    if "Cookie" in headers:
-        cookie = headers["Cookie"]
-        if not authenticated or not isinstance(cookie, str) or len(cookie) > 8201 or COOKIE.fullmatch(cookie) is None:
-            raise ValueError()
+    if is_refresh:
+        expected["Origin"] = ORIGIN
+        connected_address = headers.get("Vr-Connected-Address")
+        if "Vr-Connected-Address" in headers:
+            if not isinstance(connected_address, str) or EVM_ADDRESS.fullmatch(connected_address) is None:
+                raise ValueError()
+            expected["Vr-Connected-Address"] = connected_address
+        cookie = headers.get("Cookie")
+        validate_refresh_cookie(cookie, connected_address)
         expected["Cookie"] = cookie
-    elif authenticated:
-        raise ValueError()
+    else:
+        authenticated = value["url"] in {ORIGIN + "/api/me", ORIGIN + "/api/quotes/indicative"}
+        if "Cookie" in headers:
+            cookie = headers["Cookie"]
+            if not authenticated or not isinstance(cookie, str) or len(cookie) > 8201 or COOKIE.fullmatch(cookie) is None:
+                raise ValueError()
+            expected["Cookie"] = cookie
+        elif authenticated:
+            raise ValueError()
     if headers != expected:
         raise ValueError()
     body = None
-    if method == "POST":
+    if is_refresh:
+        if value["body"] is not None:
+            raise ValueError()
+        body = b""
+    elif method == "POST":
         submitted = value["body"]
         if not isinstance(submitted, dict) or set(submitted) != {"instrument", "qty"}:
             raise ValueError()
@@ -112,7 +185,20 @@ def fetch_response(value):
                 if not isinstance(item, str) or len(item) > 1024 or any(ord(char) < 32 or ord(char) > 126 for char in item):
                     raise ValueError()
                 headers[name] = item
-        return {"status": status, "headers": headers, "body": base64.b64encode(body).decode("ascii")}
+        answer = {"status": status, "headers": headers, "body": base64.b64encode(body).decode("ascii")}
+        if request.full_url == REFRESH_URL:
+            raw_cookies = response.headers.get_all("Set-Cookie") or []
+            kept = []
+            for item in raw_cookies:
+                if not isinstance(item, str) or len(item) < 1 or len(item) > 8500 or any(ord(char) < 32 or ord(char) > 126 for char in item):
+                    continue
+                if SET_COOKIE_ALLOWED.match(item) is not None:
+                    kept.append(item)
+                    if len(kept) >= 6:
+                        break
+            if kept:
+                answer["set_cookies"] = kept
+        return answer
 
 
 def unique_object(pairs):

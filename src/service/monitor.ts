@@ -268,6 +268,7 @@ export const monitorLoops = (monitor: MonitorRuntime, context: LoopContext, log:
       return collector ? [marketLoops(loopContext => collector.loops(loopContext), context, on(market), log)] : [];
     }),
     ...(Object.entries(monitor.alerts) as [AlertMarket, AlertService][]).map(([market, service]) => alertLoop(service, context, on(market), log)),
+    ...(monitor.variational ? [monitor.variational.loop(context).catch(error => { log(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`); })] : []),
     ...(monitor.chainArbBackground ? [monitor.chainArbBackground.loop(context)] : []),
     ...(monitor.perpetual ? [perpetualLoop(monitor.perpetual, context, on('perpetual')).catch(error => { log(`合约价差循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`); })] : []),
   ];

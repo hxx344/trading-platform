@@ -6,16 +6,58 @@
 import { ApiError } from './api.ts';
 
 export const VARIATIONAL_SESSION_ENDPOINT = '/api/monitor/oil/exchanges/variational/session';
+export const VARIATIONAL_SESSION_REFRESH_ENDPOINT = '/api/monitor/oil/exchanges/variational/session/refresh';
 export type SessionStatus = 'missing' | 'ready' | 'expired' | 'rejected' | 'unavailable';
-export type SessionView = { available: boolean; configured: boolean; revision: number; expiresAt: string | null; updatedAt: string | null; status: SessionStatus; error: string };
+export type AutoRefreshStatus = 'disabled' | 'ready' | 'rejected' | 'unavailable';
+export type AutoRefreshView = {
+  configured: boolean; status: AutoRefreshStatus; updatedAt: string | null; expiresAt: string | null; lastRefreshedAt: string | null; error: string;
+};
+export type SessionView = {
+  available: boolean; configured: boolean; revision: number; expiresAt: string | null; updatedAt: string | null; status: SessionStatus; error: string;
+  autoRefresh: AutoRefreshView;
+};
 
 export const SESSION_STATUS_LABELS: Record<SessionStatus, string> = { missing: '尚未配置', ready: '已配置 · 有效性以后台采集结果为准', expired: '已过期，请更新 token', rejected: '会话已失效，请更新 token', unavailable: '认证行情暂不可用' };
+export const AUTO_REFRESH_LABELS: Record<AutoRefreshStatus, string> = {
+  disabled: '未配置（到期需手动更新）',
+  ready: '已启用（到期前自动续期）',
+  rejected: 'vr-ll-token 已失效，请重新保存',
+  unavailable: '自动续期暂不可用',
+};
+
+const isOptionalDate = (input: unknown) => input === null || (typeof input === 'string' && Number.isFinite(Date.parse(input)));
+
+function parseAutoRefreshView(value: unknown): AutoRefreshView {
+  if (value === undefined) return { configured: false, status: 'disabled', updatedAt: null, expiresAt: null, lastRefreshedAt: null, error: '' };
+  const data = value as Partial<AutoRefreshView> | null;
+  if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.configured !== 'boolean'
+    || typeof data.status !== 'string' || !Object.hasOwn(AUTO_REFRESH_LABELS, data.status)
+    || !isOptionalDate(data.updatedAt) || !isOptionalDate(data.expiresAt) || !isOptionalDate(data.lastRefreshedAt)
+    || typeof data.error !== 'string') {
+    throw new Error('配置返回格式不正确，请刷新配置。');
+  }
+  return {
+    configured: data.configured, status: data.status, updatedAt: data.updatedAt!,
+    expiresAt: data.expiresAt!, lastRefreshedAt: data.lastRefreshedAt!, error: data.error,
+  };
+}
 
 export function parseSessionView(value: unknown): SessionView {
   const data = value as Partial<SessionView> | null;
-  const date = (input: unknown) => input === null || (typeof input === 'string' && Number.isFinite(Date.parse(input)));
-  if (!data || typeof data !== 'object' || typeof data.available !== 'boolean' || typeof data.configured !== 'boolean' || !Number.isSafeInteger(data.revision) || Number(data.revision) < 0 || !date(data.expiresAt) || !date(data.updatedAt) || typeof data.status !== 'string' || !Object.hasOwn(SESSION_STATUS_LABELS, data.status) || typeof data.error !== 'string') throw new Error('配置返回格式不正确，请刷新配置。');
-  return { available: data.available, configured: data.configured, revision: data.revision!, expiresAt: data.expiresAt!, updatedAt: data.updatedAt!, status: data.status, error: data.error };
+  if (!data || typeof data !== 'object' || typeof data.available !== 'boolean' || typeof data.configured !== 'boolean' || !Number.isSafeInteger(data.revision) || Number(data.revision) < 0 || !isOptionalDate(data.expiresAt) || !isOptionalDate(data.updatedAt) || typeof data.status !== 'string' || !Object.hasOwn(SESSION_STATUS_LABELS, data.status) || typeof data.error !== 'string') throw new Error('配置返回格式不正确，请刷新配置。');
+  return { available: data.available, configured: data.configured, revision: data.revision!, expiresAt: data.expiresAt!, updatedAt: data.updatedAt!, status: data.status, error: data.error, autoRefresh: parseAutoRefreshView(data.autoRefresh) };
+}
+
+export function parseRefreshReply(value: unknown): { view: SessionView; rotated: boolean } {
+  const view = parseSessionView(value);
+  const rotated = (value as { rotated?: unknown } | null)?.rotated;
+  if (typeof rotated !== 'boolean') throw new Error('续期返回格式不正确，请刷新配置。');
+  return { view, rotated };
+}
+
+export function buildSessionSaveBody(token: string, llToken: string, revision: number): { token: string; revision: number; llToken?: string } {
+  const trimmedToken = token.trim(), trimmedLl = llToken.trim();
+  return trimmedLl ? { token: trimmedToken, llToken: trimmedLl, revision } : { token: trimmedToken, revision };
 }
 
 /** The status shown: a ready token whose declared expiry has passed is shown as expired. */

@@ -297,3 +297,11 @@
 ## 原生跨所套利待实测
 
 待核实 Binance、Bybit、OKX 原生账户上的首次开平仓、部分成交后的实际对冲和断线恢复。交易规则与操作入口见 [原生跨所套利](native-spread.md)。
+
+## 待实测：Variational `vr-ll-token` 自动续期（[monitor.md](monitor.md)「M-3d-3」，v0.148.0）
+
+只在替身 `omni.variational.io`（`test/monitor-fake.ts`）、本机 Windows 进程与替身后端浏览器上验证过，尚未在真实服务器上用真实 Variational 会话实测。部署后在页面写入一对真实 `vr-token` 与 `vr-ll-token`，从日志与页面状态确认以下事项：
+
+- 服务器经 `python3 -I -B scripts/variational-request.py` 调用 `POST https://omni.variational.io/api/auth/refresh` 是否通过 Cloudflare（不返回 `403 cf-mitigated: challenge`），以及是否需要携带或轮换其它 Cookie。
+- 当前 1 小时过期口径的 `vr-token` 实际提前多少秒允许换发新 token（目前预设提前 120 秒试探、28 秒窗内每 5 秒重试）。
+- `POST /api/auth/refresh` 是否在 `Set-Cookie` 中返回新的 `vr-ll-token`（滑动续期），或保持原 7 天有效期直到到期。

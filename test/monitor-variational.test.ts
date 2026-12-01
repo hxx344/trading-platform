@@ -14,12 +14,17 @@ import type { AddressInfo } from 'node:net';
 import { calculateExchangeSpread, validateExchangeQuote } from '../src/vendor/exchange-comparison.mjs';
 import { createBinanceGate } from '../src/vendor/anthropic-market.mjs';
 import {
-  parseVariationalFunding, parseVariationalMark, parseVariationalOilQuote, readVariationalAuthenticatedMarks, requestVariational, variationalTokenExpiry,
+  buildVariationalRefreshCookie, extractVariationalAddress, parseVariationalFunding, parseVariationalMark,
+  parseVariationalOilQuote, parseVariationalSetCookies, readVariationalAuthenticatedMarks, refreshVariationalToken,
+  requestVariational, validateVariationalLlToken, variationalTokenExpiry,
 } from '../src/vendor/variational-market.mjs';
 import { createExchangeReader } from '../src/monitor/exchanges.ts';
 import { createMonitorStore } from '../src/monitor/store.ts';
-import { VARIATIONAL_SESSION_FILE, createVariationalSession, type VariationalSession } from '../src/monitor/variational-session.ts';
+import {
+  VARIATIONAL_SESSION_FILE, createVariationalSession, readVariationalSessionFile, writeVariationalSessionFile, type VariationalSession,
+} from '../src/monitor/variational-session.ts';
 import { VARIATIONAL_HELPER, createVariationalFetch, type SpawnImpl } from '../src/monitor/variational-transport.ts';
+import { readTokenPush } from '../src/service/dex.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorViews, openMonitor, stopMonitor } from '../src/service/monitor.ts';
 import { createExecutorServer } from '../src/http.ts';
@@ -193,7 +198,10 @@ test('token 文件：保存前先经 /me 确认，写成 600；版本冲突 409�
   const s = setup();
   try {
     const file = join(s.dir, VARIATIONAL_SESSION_FILE);
-    assert.deepEqual(s.variational.view(), { available: true, configured: false, revision: 0, expiresAt: null, updatedAt: null, status: 'missing', error: '' });
+    assert.deepEqual(s.variational.view(), {
+      available: true, configured: false, revision: 0, expiresAt: null, updatedAt: null, status: 'missing', error: '',
+      autoRefresh: { configured: false, status: 'disabled', updatedAt: null, expiresAt: null, lastRefreshedAt: null, error: '' },
+    });
     const code = (operation: Promise<unknown>) => operation.then(() => 'ok', (error: { status: number; code: string }) => `${error.status} ${error.code}`);
     const token = fakeVariationalToken(T0 + DAY);
     assert.equal(await code(s.variational.update({ token, revision: 0, extra: 1 })), '400 invalid_session');
@@ -456,17 +464,448 @@ test('接口：状态与保存在登录之后，保存须带页面请求标记�
 });
 
 test('页面：Var token 表单只认完整的状态应答；到期时间已过的“已配置”显示为已过期；409 要求先刷新，无应答时结果未知', async () => {
-  const { parseSessionView, shownStatus, saveFailure } = await import('../web/src/monitor-variational.ts');
+  const { parseSessionView, parseRefreshReply, buildSessionSaveBody, shownStatus, saveFailure } = await import('../web/src/monitor-variational.ts');
   const { ApiError } = await import('../web/src/api.ts');
-  const view = { available: true, configured: true, revision: 2, expiresAt: new Date(T0 + 60_000).toISOString(), updatedAt: new Date(T0).toISOString(), status: 'ready', error: '' };
-  assert.deepEqual(parseSessionView(view), view);
-  for (const bad of [null, [], { ...view, status: 'ok' }, { ...view, revision: -1 }, { ...view, expiresAt: 'soon' }, { ...view, error: undefined }]) {
+  const disabledAuto = { configured: false, status: 'disabled', updatedAt: null, expiresAt: null, lastRefreshedAt: null, error: '' };
+  const legacyView = { available: true, configured: true, revision: 2, expiresAt: new Date(T0 + 60_000).toISOString(), updatedAt: new Date(T0).toISOString(), status: 'ready', error: '' };
+  assert.deepEqual(parseSessionView(legacyView), { ...legacyView, autoRefresh: disabledAuto });
+  const withAuto = {
+    ...legacyView,
+    autoRefresh: { configured: true, status: 'ready', updatedAt: new Date(T0).toISOString(), expiresAt: new Date(T0 + 7 * DAY).toISOString(), lastRefreshedAt: new Date(T0 + 10_000).toISOString(), error: '' },
+  };
+  assert.deepEqual(parseSessionView(withAuto), withAuto);
+  assert.deepEqual(parseRefreshReply({ ...withAuto, rotated: true }), { view: withAuto, rotated: true });
+  assert.throws(() => parseRefreshReply(withAuto), /续期返回格式不正确/);
+  assert.deepEqual(buildSessionSaveBody(' tok ', '  ', 3), { token: 'tok', revision: 3 });
+  assert.deepEqual(buildSessionSaveBody(' tok ', ' ll_tok ', 3), { token: 'tok', llToken: 'll_tok', revision: 3 });
+  for (const bad of [null, [], { ...legacyView, status: 'ok' }, { ...legacyView, revision: -1 }, { ...legacyView, expiresAt: 'soon' }, { ...legacyView, error: undefined }, { ...legacyView, autoRefresh: { ...disabledAuto, status: 'ok' } }]) {
     assert.throws(() => parseSessionView(bad), /配置返回格式不正确/);
   }
-  const parsed = parseSessionView(view);
+  const parsed = parseSessionView(legacyView);
   assert.deepEqual([shownStatus(parsed, T0), shownStatus(parsed, T0 + 60_000), shownStatus({ ...parsed, status: 'rejected' }, T0 + 60_000)], ['ready', 'expired', 'rejected']);
   assert.deepEqual(saveFailure(new ApiError('x', 409, 'session_conflict')), { message: '配置已被其他页面更新，请先刷新配置，再确认后保存。', reload: true });
   assert.deepEqual(saveFailure(new ApiError('Variational 未通过会话认证，请更新 token。 原配置未修改。', 400, 'session_rejected')), { message: 'Variational 未通过会话认证，请更新 token。 原配置未修改。', reload: false });
   assert.deepEqual(saveFailure(new ApiError('请求失败（HTTP 502）', 502)), { message: '保存结果未确认，请刷新配置后再重试。', reload: true });
   assert.deepEqual(saveFailure(new DOMException('请求超时', 'TimeoutError')), { message: '保存结果未确认，请刷新配置后再重试。', reload: true });
+});
+
+test('续期协议：vr-ll-token 校验、地址提取、Cookie 组装与 Set-Cookie 解析', async () => {
+  const addr = '0x440d2cff632c3211000000000000000000000001';
+  const ll = 'feguKj1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ==';
+  assert.equal(validateVariationalLlToken(ll), ll);
+  for (const bad of ['', 'short', `vr-ll-token=${ll}`, `${ll} extra`, `${ll}\n`, 'a'.repeat(4097)]) {
+    assert.throws(() => validateVariationalLlToken(bad), /vr-ll-token/, String(bad).slice(0, 30));
+  }
+  const tok = fakeVariationalToken(T0 + 3_600_000, 'addr', addr);
+  assert.equal(extractVariationalAddress({ address: 'bad' }, tok), addr);
+  assert.equal(extractVariationalAddress({ address: addr }, fakeVariationalToken(T0 + 3_600_000, 'noaddr')), addr);
+  const cookie = buildVariationalRefreshCookie({ token: tok, llToken: ll, address: addr });
+  assert.equal(cookie, `vr-token=${tok}; vr-ll-token=${ll}; vr-ll-token-${addr.toLowerCase()}=${ll}; vr-connected-address=${addr}`);
+
+  const newerTok = fakeVariationalToken(T0 + 7_200_000, 'newer', addr);
+  const headers = new Headers();
+  headers.append('set-cookie', `vr-token=${newerTok}; Path=/; HttpOnly`);
+  headers.append('set-cookie', `vr-ll-token=nextLlTokenValue_1234567890; Max-Age=604800; Path=/; HttpOnly`);
+  headers.append('set-cookie', `vr-ll-token-${addr.toLowerCase()}=ignored_when_primary_set; Max-Age=0; Path=/`);
+  const parsed = parseVariationalSetCookies(headers, T0);
+  assert.deepEqual(parsed, { token: newerTok, llToken: 'nextLlTokenValue_1234567890', llExpiresAt: new Date(T0 + 604_800_000).toISOString() });
+
+  // Past Expires (even non-epoch 1970-01-01 00:00:01) must be skipped; valid Expires & address-only cookie accepted.
+  const pastAndAddr = new Headers();
+  pastAndAddr.append('set-cookie', 'vr-ll-token=revokedPastCookieValue_123456; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Path=/');
+  assert.deepEqual(parseVariationalSetCookies(pastAndAddr, T0), { token: null, llToken: null, llExpiresAt: null });
+  const addrOnly = new Headers();
+  const futureExpiry = new Date(T0 + 86_400_000).toUTCString();
+  addrOnly.append('set-cookie', `vr-ll-token-${addr.toLowerCase()}=addrOnlyLlValue_1234567890; Expires=${futureExpiry}; Path=/`);
+  assert.deepEqual(parseVariationalSetCookies(addrOnly, T0), {
+    token: null, llToken: 'addrOnlyLlValue_1234567890', llExpiresAt: new Date(Date.parse(futureExpiry)).toISOString(),
+  });
+
+  // refreshVariationalToken classifies challenge vs 401 vs missing token.
+  const callRefresh = (fetcher: (u: string, i: RequestInit) => Promise<Response>) => refreshVariationalToken({ token: tok, llToken: ll, address: addr }, { fetcher, now: () => T0 });
+  await assert.rejects(callRefresh(async () => new Response('<html></html>', { status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' } })), (e: { blocked?: boolean; rejected?: boolean }) => e.blocked === true && e.rejected === false);
+  await assert.rejects(callRefresh(async () => new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } })), (e: { blocked?: boolean; rejected?: boolean }) => e.rejected === true && e.blocked === false);
+  await assert.rejects(callRefresh(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })), /未返回有效的新 token/);
+});
+
+test('续期传输：TS 与真实 Python 白名单对 /api/auth/refresh 完全对等且只回传允许的 Set-Cookie', {
+  skip: spawnSync(testPython, ['--version']).status !== 0 && '本机没有 Python 3',
+}, async () => {
+  const addr = '0x440d2cff632c3211000000000000000000000001';
+  const tok = fakeVariationalToken(T0 + 3_600_000, 'tr', addr);
+  const ll = 'feguKj1234567890abcdefghijklmnopqrstuvwxyz123456';
+  const refreshUrl = 'https://omni.variational.io/api/auth/refresh';
+  const goodCookie = buildVariationalRefreshCookie({ token: tok, llToken: ll, address: addr });
+  const captured = fakeSpawn(child => {
+    child.stdout.end(JSON.stringify({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ token: tok })).toString('base64'),
+      set_cookies: [`vr-token=${tok}; Path=/; HttpOnly`, `vr-ll-token=${ll}; Max-Age=604800; Path=/`],
+    }));
+    child.emit('close', 0);
+  });
+  const fetcher = createVariationalFetch({ spawnImpl: captured.spawnImpl, helper: VARIATIONAL_HELPER });
+  const res = await fetcher(refreshUrl, {
+    method: 'POST',
+    redirect: 'error',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', 'Vr-Connected-Address': addr, Cookie: goodCookie },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.getSetCookie().length, 2);
+  const sentPayload = JSON.parse(captured.calls[0]!.input);
+  assert.equal(sentPayload.headers.Origin, 'https://omni.variational.io');
+  assert.equal(sentPayload.headers['Vr-Connected-Address'], addr);
+  assert.equal(sentPayload.body, null);
+
+  // Non-refresh path must reject Origin, Vr-Connected-Address, and set_cookies.
+  const meFetcher = createVariationalFetch({ spawnImpl: fakeSpawn(child => {
+    child.stdout.end(JSON.stringify({ status: 200, headers: { 'content-type': 'application/json' }, body: '', set_cookies: ['vr-token=abc'] }));
+    child.emit('close', 0);
+  }).spawnImpl });
+  await assert.rejects(meFetcher('https://omni.variational.io/api/me', { method: 'GET', headers: { Cookie: `vr-token=${tok}` } }), /传输暂不可用/);
+  await assert.rejects(fetcher('https://omni.variational.io/api/me', { method: 'GET', headers: { Origin: 'https://omni.variational.io', Cookie: `vr-token=${tok}` } }), /不支持的 Variational 数据请求/);
+
+  // Parity check against Python request_definition.
+  const otherAddr = '0x1111111111111111111111111111111111111111';
+  const cases: { init: RequestInit; ok: boolean }[] = [
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', 'Vr-Connected-Address': addr, Cookie: goodCookie } }, ok: true },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', Cookie: `vr-ll-token=${ll}` } }, ok: true },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', Cookie: `vr-token=${tok}` } }, ok: false },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', Cookie: `vr-ll-token=${ll}; vr-ll-token=${ll}` } }, ok: false },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', Cookie: `vr-ll-token=${ll}; evil=1` } }, ok: false },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', 'Vr-Connected-Address': addr, Cookie: `vr-ll-token=${ll}; vr-connected-address=${otherAddr}` } }, ok: false },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', 'Vr-Connected-Address': addr, Cookie: `vr-ll-token=${ll}; vr-ll-token-${otherAddr}=${ll}` } }, ok: false },
+    { init: { method: 'POST', redirect: 'error', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Origin: 'https://omni.variational.io', Cookie: `vr-ll-token=${ll}` }, body: '{}' }, ok: false },
+  ];
+  const pyPayloads: unknown[] = [];
+  for (const item of cases) {
+    const hdrs = new Headers(item.init.headers);
+    if (item.ok) await fetcher(refreshUrl, item.init);
+    else await assert.rejects(fetcher(refreshUrl, item.init), /不支持的 Variational 数据请求/);
+    pyPayloads.push({
+      url: refreshUrl,
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36',
+        'Cache-Control': 'no-cache',
+        Referer: 'https://omni.variational.io/',
+        'Content-Type': 'application/json',
+        Origin: 'https://omni.variational.io',
+        ...(hdrs.has('vr-connected-address') ? { 'Vr-Connected-Address': hdrs.get('vr-connected-address') } : {}),
+        ...(hdrs.has('cookie') ? { Cookie: hdrs.get('cookie') } : {}),
+      },
+      body: item.init.body ?? null,
+    });
+  }
+  const pyScript = `
+import json, runpy, sys
+check = runpy.run_path(sys.argv[1], run_name="helper")["request_definition"]
+out = []
+for v in json.load(sys.stdin):
+    try:
+        req = check(v)
+        out.append(req.data == b"")
+    except ValueError:
+        out.append(False)
+print(json.dumps(out))
+`;
+  const pyRun = spawnSync(testPython, ['-I', '-B', '-c', pyScript, VARIATIONAL_HELPER], { input: JSON.stringify(pyPayloads), encoding: 'utf8', timeout: 10_000 });
+  assert.equal(pyRun.status, 0, pyRun.stderr);
+  assert.deepEqual(JSON.parse(pyRun.stdout), cases.map(c => c.ok));
+});
+
+test('自动续期：保存与清空 vr-ll-token、定时续期换发并保留 600、窗口外相同 token 等待、过期回退、被拦截退避、失效停试与并发写覆盖保护', async () => {
+  let t = T0;
+  const now = () => t, logs: string[] = [];
+  const addr = '0x440d2cff632c3211000000000000000000000001';
+  const ll1 = 'feguKj1234567890abcdefghijklmnopqrstuvwxyz111111';
+  const ll2 = 'feguKj1234567890abcdefghijklmnopqrstuvwxyz222222';
+  const venues = fakeAnthropicVenues({ now });
+  venues.variationalAddress = addr;
+  venues.variationalRotateLlToken = null;
+  const dir = temp();
+  const refreshTimes: number[] = [];
+  const session = createVariationalSession({
+    dir,
+    fetcher: (u, i) => {
+      if (u.endsWith('/api/auth/refresh')) refreshTimes.push(t);
+      return venues.variationalFetch(u, i);
+    },
+    now,
+    log: line => logs.push(line),
+    timing: { leadMs: 120_000, windowMs: 28_000, sameRetryMs: 5_000, blockedMs: 300_000, backoffMs: [30_000, 60_000], rejectedCooldownMs: 15_000, pollMs: 15_000 },
+  });
+  try {
+    const initial = fakeVariationalToken(t + 180_000, 'init', addr);
+    const saved = await session.update({ token: initial, llToken: ll1, revision: 0 });
+    assert.deepEqual([saved.revision, saved.autoRefresh.configured, saved.autoRefresh.status], [1, true, 'ready']);
+    const file = join(dir, VARIATIONAL_SESSION_FILE);
+    const disk = JSON.parse(readFileSync(file, 'utf8'));
+    assert.deepEqual([disk.llToken, disk.address], [ll1, addr]);
+    // DEX push must carry only token, never llToken (POSIX 0600 enforced on non-Windows).
+    const dexPush = readTokenPush(dir, 1);
+    if (process.platform !== 'win32') assert.equal(dexPush.token, initial);
+    assert.equal(Object.hasOwn(dexPush, 'llToken'), false);
+
+    // Start loop; advance into lead window while server rotates vr-ll-token alongside same vr-token (120s..28s: no tight spin),
+    // then keep returning same vr-token + new vr-ll-token inside 28s window (no false expiry), then rotate vr-token.
+    let stopped = false;
+    const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+    const ctx = { stopped: () => stopped, pause: async (ms: number) => { t += ms; await new Promise<void>(r => setImmediate(r)); } };
+    venues.variationalRefreshMode = 'same';
+    venues.variationalRotateLlToken = ll2;
+    const loopDone = session.loop(ctx);
+    const waitFor = async (cond: () => boolean, label: string) => {
+      const deadline = Date.now() + 3_000;
+      while (!cond() && Date.now() < deadline) await new Promise<void>(r => setImmediate(r));
+      assert.ok(cond(), label);
+    };
+    await waitFor(() => venues.variationalRefreshCalls.length >= 1, '进入提前窗口先试探');
+    const firstCalls = venues.variationalRefreshCalls.length;
+    await waitFor(() => session.view().revision >= 2, '同 vr-token 下轮换 vr-ll-token 也同步落盘');
+    await waitFor(() => t >= T0 + 145_000, '窗口外不重复重问直到临近 28 秒窗');
+    assert.equal(venues.variationalRefreshCalls.length, firstCalls, '仅轮换 vr-ll-token 后仍等待进 28 秒窗，不紧循环');
+    // Inside the 28s window (remaining < 30s margin), rotate vr-ll-token again while vr-token stays same -> must NOT fail expiry check.
+    const ll3 = 'feguKj1234567890abcdefghijklmnopqrstuvwxyz333333';
+    venues.variationalRotateLlToken = ll3;
+    await waitFor(() => venues.variationalRefreshCalls.length >= firstCalls + 2, '进入 28 秒窗内按 5 秒重试且不误报不可用');
+    assert.deepEqual([session.view().autoRefresh.status, session.view().revision], ['ready', 3]);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).llToken, ll3);
+    venues.variationalRefreshMode = 'rotate';
+    venues.variationalRotateLlToken = ll2;
+    await waitFor(() => session.view().revision >= 4, '自动续期换发成功');
+    // report(revision, 'rejected') wakes loop immediately even far from expiry.
+    const revBeforeReject = session.view().revision;
+    session.report(revBeforeReject, 'rejected');
+    await waitFor(() => session.view().revision >= revBeforeReject + 1, '被拒反馈立刻唤醒自动续期');
+    // Metadata-only refresh under rejected observation keeps observation='rejected' and obeys rejectedCooldownMs.
+    venues.variationalRefreshMode = 'same';
+    venues.variationalRotateLlToken = ll1;
+    const rejectedMetaBefore = session.view().revision;
+    const rejectedCallIndex = refreshTimes.length;
+    session.report(rejectedMetaBefore, 'rejected');
+    await waitFor(() => session.view().revision >= rejectedMetaBefore + 1, 'rejected 下仅轮换 vr-ll-token 正常落盘');
+    assert.deepEqual([session.view().status, session.current().token], ['rejected', null], '同 vr-token 仅换发 llToken 不清除 rejected 状态');
+    venues.variationalRefreshMode = 'rotate';
+    venues.variationalRotateLlToken = ll2;
+    await waitFor(() => session.view().status === 'ready', '冷却过后换发新 vr-token 并恢复 ready');
+    assert.ok(refreshTimes.length >= rejectedCallIndex + 2);
+    assert.ok(refreshTimes[rejectedCallIndex + 1]! - refreshTimes[rejectedCallIndex]! >= 15_000, 'rejected + !rotatedToken 按 rejectedCooldownMs 等待，不紧循环');
+    stopped = true;
+    await loopDone;
+
+    // Startup with an already-expired vr-token + valid llToken recovers automatically on the first loop tick.
+    const expiredDir = temp();
+    try {
+      let et = T0;
+      const expiredVenues = fakeAnthropicVenues({ now: () => et });
+      expiredVenues.variationalAddress = addr;
+      const expiredTok = fakeVariationalToken(et - 60_000, 'expired_start', addr);
+      await writeVariationalSessionFile(join(expiredDir, VARIATIONAL_SESSION_FILE), {
+        version: 1, revision: 1, token: expiredTok, updatedAt: new Date(et - 3_600_000).toISOString(), llToken: ll1, address: addr,
+      });
+      const expiredSession = createVariationalSession({ dir: expiredDir, fetcher: expiredVenues.variationalFetch, now: () => et, log: () => undefined });
+      if (process.platform !== 'win32') assert.equal(expiredSession.view().status, 'expired');
+      // On Windows statSync mode check ignores 0o666 disk files at boot; simulate in-memory expired token via reject-with-token recovery too.
+      let estop = false;
+      const eLoop = expiredSession.loop({ stopped: () => estop, pause: async (ms: number) => { et += ms; await new Promise<void>(r => setImmediate(r)); } });
+      if (process.platform !== 'win32') {
+        const d = Date.now() + 2_000;
+        while (expiredSession.view().status !== 'ready' && Date.now() < d) await new Promise<void>(r => setImmediate(r));
+        assert.equal(expiredSession.view().status, 'ready');
+      }
+      estop = true;
+      expiredSession.stop();
+      await eLoop;
+    } finally {
+      rmSync(expiredDir, { recursive: true, force: true });
+    }
+
+    const afterAuto = session.view();
+    assert.equal(afterAuto.status, 'ready');
+    assert.ok(afterAuto.autoRefresh.lastRefreshedAt !== null);
+    assert.ok(afterAuto.autoRefresh.expiresAt !== null);
+    const diskAfter = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(diskAfter.llToken, ll2, 'Set-Cookie 轮换的 vr-ll-token 落盘');
+    assert.ok(!JSON.stringify(afterAuto).includes(ll2) && !logs.some(line => line.includes(ll1) || line.includes(ll2)), '视图与日志不带密钥');
+
+    // Saving without llToken clears auto-refresh.
+    t += 4_000;
+    const noLl = fakeVariationalToken(t + 3_600_000, 'noll', addr);
+    const disabled = await session.update({ token: noLl, revision: afterAuto.revision });
+    assert.deepEqual([disabled.autoRefresh.configured, disabled.autoRefresh.status], [false, 'disabled']);
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(file, 'utf8')), 'llToken'), false);
+
+    // Challenge does not reject llToken (and expiring past llExpiresAt overrides unavailable to rejected); reject marks llToken rejected.
+    t += 4_000;
+    const shortTok = fakeVariationalToken(t + 3_600_000, 'short', addr);
+    venues.variationalRotateLlToken = ll2;
+    venues.variationalRotateLlMaxAge = 30_000;
+    const s2 = await session.update({ token: shortTok, llToken: ll1, revision: disabled.revision });
+    venues.variationalRefreshMode = 'same';
+    const llWithExpiry = await session.refreshNow({ revision: s2.revision });
+    assert.ok(llWithExpiry.autoRefresh.expiresAt !== null);
+    t += 4_000;
+    venues.variationalRefreshMode = 'challenge';
+    await assert.rejects(session.refreshNow({ revision: llWithExpiry.revision }), (e: { status: number; code: string; message: string }) => e.status === 502 && e.code === 'refresh_unavailable' && /被拦截/.test(e.message));
+    assert.deepEqual([session.view().autoRefresh.status, session.view().autoRefresh.configured], ['unavailable', true]);
+    t += 40_000;
+    assert.equal(session.view().autoRefresh.status, 'rejected', '跨越 llExpiresAt 后不再保留 unavailable 而转为 rejected');
+    // Confirm loop() also stops attempting refreshes once llExpiresAt has passed.
+    let expStop = false, expTicks = 0;
+    const callsBeforeExpLoop = venues.variationalRefreshCalls.length;
+    const expLoop = session.loop({ stopped: () => expStop, pause: async (ms: number) => { t += ms; expTicks++; await new Promise<void>(r => setImmediate(r)); } });
+    await waitFor(() => expTicks >= 3, 'llExpiresAt 过期后 loop 仅空转等待');
+    expStop = true;
+    await expLoop;
+    assert.equal(venues.variationalRefreshCalls.length, callsBeforeExpLoop, 'vr-ll-token 过期后不再触发续期请求');
+
+    t += 4_000;
+    const s3 = await session.update({ token: fakeVariationalToken(t + 3_600_000, 'short3', addr), llToken: ll1, revision: llWithExpiry.revision });
+    venues.variationalRefreshMode = 'reject-with-token';
+    venues.variationalRotateLlToken = null;
+    const recovered = await session.refreshNow({ revision: s3.revision });
+    assert.deepEqual([recovered.rotated, recovered.autoRefresh.status], [true, 'ready']);
+
+    t += 4_000;
+    venues.variationalRefreshMode = 'reject';
+    await assert.rejects(session.refreshNow({ revision: recovered.revision }), (e: { status: number; code: string }) => e.status === 400 && e.code === 'refresh_rejected');
+    assert.equal(session.view().autoRefresh.status, 'rejected');
+
+    // L089 race: user saves new session while auto-refresh is in flight -> stale refresh result is discarded,
+    // and new revision's refreshNow does NOT reuse the stale revision's in-flight rejection.
+    let gateRelease!: () => void;
+    const gate = new Promise<void>(r => { gateRelease = r; });
+    const raceDir = temp();
+    let rt = T0, raceRefreshCount = 0;
+    const raceVenues = fakeAnthropicVenues({ now: () => rt });
+    raceVenues.variationalAddress = addr;
+    const raceSession = createVariationalSession({
+      dir: raceDir,
+      fetcher: async (u, i) => {
+        if (u.endsWith('/api/auth/refresh') && raceRefreshCount++ === 0) await gate;
+        return raceVenues.variationalFetch(u, i);
+      },
+      now: () => rt,
+      log: () => undefined,
+      timing: { leadMs: 120_000, pollMs: 1_000 },
+    });
+    try {
+      const oldTok = fakeVariationalToken(rt + 60_000, 'old', addr);
+      await raceSession.update({ token: oldTok, llToken: ll1, revision: 0 });
+      const userTok = fakeVariationalToken(rt + 7_200_000, 'user', addr);
+      const pendingManual = raceSession.refreshNow({ revision: 1 });
+      await sleep(10);
+      rt += 4_000;
+      await raceSession.update({ token: userTok, llToken: ll2, revision: 1 });
+      // New revision's refreshNow must start its own request rather than blocking on / reusing revision 1's in-flight promise.
+      const freshWhileOldInFlight = await raceSession.refreshNow({ revision: 2 });
+      assert.equal(freshWhileOldInFlight.rotated, true);
+      const userTokAfterRefresh = raceSession.current().token!;
+      gateRelease();
+      await assert.rejects(pendingManual, (e: { status: number; code: string }) => e.status === 409 && e.code === 'session_conflict');
+      assert.equal(raceSession.current().token, userTokAfterRefresh, '页面更新的新 token 不被迟到的续期覆盖');
+      assert.equal(JSON.parse(readFileSync(join(raceDir, VARIATIONAL_SESSION_FILE), 'utf8')).llToken, ll2);
+
+      // L207: deleting session file while refresh is in flight or idle must NEVER resurrect file on subsequent loop ticks.
+      let delRelease!: () => void;
+      const delGate = new Promise<void>(r => { delRelease = r; });
+      const delDir = temp();
+      let dt = T0;
+      const delSession = createVariationalSession({
+        dir: delDir,
+        fetcher: async (u, i) => {
+          if (u.endsWith('/api/auth/refresh')) await delGate;
+          return venues.variationalFetch(u, i);
+        },
+        now: () => dt,
+        log: () => undefined,
+        timing: { leadMs: 120_000, backoffMs: [10_000], pollMs: 5_000 },
+      });
+      venues.variationalRefreshMode = 'rotate';
+      await delSession.update({ token: fakeVariationalToken(dt + 60_000, 'del', addr), llToken: ll1, revision: 0 });
+      const delRefresh = delSession.refreshNow({ revision: 1 });
+      await sleep(10);
+      rmSync(join(delDir, VARIATIONAL_SESSION_FILE));
+      delRelease();
+      await assert.rejects(delRefresh, /已被删除或无效/);
+      let dstop = false;
+      let dTicks = 0;
+      const dLoop = delSession.loop({ stopped: () => dstop, pause: async (ms: number) => { dt += ms; dTicks++; await new Promise<void>(r => setImmediate(r)); } });
+      await waitFor(() => dTicks >= 5, '删文件后经历多轮周期也不复活');
+      dstop = true;
+      await dLoop;
+      assert.throws(() => statSync(join(delDir, VARIATIONAL_SESSION_FILE)), /ENOENT/);
+      assert.equal(delSession.view().autoRefresh.status, 'unavailable', '磁盘文件缺失时页面显式提示自动续期暂停');
+      await assert.rejects(delSession.refreshNow({ revision: 1 }), /已被删除或无效/);
+      assert.throws(() => statSync(join(delDir, VARIATIONAL_SESSION_FILE)), /ENOENT/);
+      // Corrupting a session file must not be overwritten by loop/refreshNow, and update() restores diskReady.
+      const badJson = '{broken-json';
+      writeFileSync(join(delDir, VARIATIONAL_SESSION_FILE), badJson, { mode: 0o600 });
+      dt += 4_000;
+      await assert.rejects(delSession.refreshNow({ revision: 1 }), /已被删除或无效/);
+      assert.equal(readFileSync(join(delDir, VARIATIONAL_SESSION_FILE), 'utf8'), badJson, '损坏的文件不被自动续期覆盖');
+      await delSession.update({ token: fakeVariationalToken(dt + 3_600_000, 'restored', addr), llToken: ll1, revision: 1 });
+      dt += 4_000;
+      const afterRestore = await delSession.refreshNow({ revision: 2 });
+      assert.equal(afterRestore.rotated, true);
+      delSession.stop();
+      rmSync(delDir, { recursive: true, force: true });
+    } finally {
+      raceSession.stop();
+      rmSync(raceDir, { recursive: true, force: true });
+    }
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('手动续期接口：登录与请求头保护、原油关闭时 423、未配置 400、版本冲突 409、限流 429 与正常返回', async () => {
+  const dir = temp();
+  let t = T0;
+  const venues = fakeAnthropicVenues({ now: () => t });
+  const addr = '0x440d2cff632c3211000000000000000000000001';
+  const ll = 'feguKj1234567890abcdefghijklmnopqrstuvwxyz123456';
+  venues.variationalAddress = addr;
+  const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { oil: {}, hynix: {} } }).monitor!;
+  const runtime = openMonitor(config, dir, { fetchImpl: venues.fetch, WebSocketImpl: venues.WebSocket, variationalFetch: venues.variationalFetch, now: () => t, log: () => undefined });
+  const h = createHarness();
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'monitor-refresh-001', views: { monitor: monitorViews(runtime) } });
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const cookie = ((await fetch(`${url}/login?token=monitor-refresh-001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const call = async (path: string, body?: unknown, headers: Record<string, string> = { 'x-pa-executor': '1', 'content-type': 'application/json' }) => {
+      const response = await fetch(url + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(body) });
+      return { status: response.status, text: await response.text() };
+    };
+    const refreshPath = '/api/monitor/oil/exchanges/variational/session/refresh';
+    const sessionPath = '/api/monitor/oil/exchanges/variational/session';
+    assert.equal((await fetch(url + refreshPath, { method: 'POST', headers: { 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}' })).status, 401);
+    assert.equal((await call(refreshPath, { revision: 0 }, { 'content-type': 'application/json' })).status, 403);
+
+    const token = fakeVariationalToken(t + 3_600_000, 'http', addr);
+    assert.equal((await call(sessionPath, { token, revision: 0 })).status, 200);
+    assert.equal(JSON.parse((await call(refreshPath, { revision: 1 })).text).code, 'refresh_not_configured');
+
+    t += 4_000;
+    assert.equal((await call(sessionPath, { token, llToken: ll, revision: 1 })).status, 200);
+    assert.equal(JSON.parse((await call(refreshPath, { revision: 1 })).text).code, 'session_conflict');
+    const okReply = await call(refreshPath, { revision: 2 });
+    assert.equal(okReply.status, 200);
+    const parsedReply = JSON.parse(okReply.text);
+    assert.deepEqual([parsedReply.rotated, parsedReply.revision, parsedReply.autoRefresh.status], [true, 3, 'ready']);
+    assert.ok(!okReply.text.includes(ll) && !okReply.text.includes(parsedReply.expiresAt + ll), '应答不泄露凭据');
+    assert.equal(JSON.parse((await call(refreshPath, { revision: 3 })).text).code, 'session_rate_limited');
+
+    await call('/api/monitor/oil/control', { enabled: false, revision: 0 });
+    assert.equal((await call(refreshPath, { revision: 3 })).status, 423);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    h.dispose(); stopMonitor(runtime); runtime.store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

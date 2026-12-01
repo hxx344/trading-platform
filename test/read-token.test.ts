@@ -337,8 +337,8 @@ test('打码：字段名不分大小写与下划线；地址类字段里的地�
   assert.equal(out.price, '1.25');
   assert.equal(out.label, 'xau');
   const article = 'https://eqn.news/main/1234';
-  const details = redact({ text: '失败 https://example.test/private 来自 192.0.2.7、2001:db8::8 vr-token=example', link: article });
-  assert.deepEqual(details, { text: '失败 [URL] 来自 [IP]、[IP] vr-token=[隐藏]', link: article });
+  const details = redact({ text: '失败 https://example.test/private 来自 192.0.2.7、2001:db8::8 vr-token=example vr-ll-token=ll_secret vr-ll-token-0x440d2cff632c3211000000000000000000000001=ll_addr', link: article });
+  assert.deepEqual(details, { text: '失败 [URL] 来自 [IP]、[IP] vr-token=[隐藏] vr-ll-token=[隐藏] vr-ll-token=[隐藏]', link: article });
   const words = redact({ text: '子账户 50000 USDT 已划转；UID 88776655 已暂停；账户 1234567 的余额 12.5%', users: 3, user: 123456 }) as Record<string, unknown>;
   assert.match(String(words.text), /^子账户 50000 USDT 已划转；UID acct-[0-9a-f]{8} 已暂停；账户 acct-[0-9a-f]{8} 的余额/, '数字后跟单位是金额，不打码');
   assert.equal(words.users, 3, '计数字段的数字不打码');

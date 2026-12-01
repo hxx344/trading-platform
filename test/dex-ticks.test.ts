@@ -177,10 +177,10 @@ test('写入与清理：过期行每次维护清掉；库到上限或磁盘剩�
 
 /** 写入端替身：记下交来的批次，由测试决定何时应答。 */
 function fakeSink() {
-  const state = { batches: [] as TickBatch[], accept: true, closed: 0, handlers: null as TickSinkHandlers | null };
+  const state = { batches: [] as TickBatch[], accept: true, closed: 0, graceMs: undefined as number | undefined, handlers: null as TickSinkHandlers | null };
   const make = (handlers: TickSinkHandlers): TickSink => {
     state.handlers = handlers;
-    return { post(batch) { if (!state.accept) return false; state.batches.push(batch); return true; }, async close() { state.closed++; } };
+    return { post(batch) { if (!state.accept) return false; state.batches.push(batch); return true; }, async close(graceMs) { state.closed++; state.graceMs = graceMs; } };
   };
   const ack = (batch: TickBatch, extra: Partial<TickAck> = {}) => state.handlers!.ack({ seq: batch.seq, rows: batch.ticks.length, written: batch.ticks.length, signals: batch.signals.length, bytes: 4096, full: false, error: null, ...extra });
   return { state, make, ack };
@@ -423,17 +423,37 @@ test('只有信号且 Worker 长时间不回 ACK：总量与批次均有界，�
   await recorder.close(T0 + 13_000_000);
 });
 
-test('停服等待前批时先处理失败应答再交最后一批，重复关闭共享同一次收尾', async () => {
+test('停服等待前批时先处理失败应答再交最后一批，重复关闭与写入端共享 1.5 秒宽限', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
   recorder.signal(signal(T0)); recorder.flush(T0);
   recorder.signal(signal(T0 + 2_000));
   const close = recorder.close(T0 + 2_000);
   assert.equal(recorder.close(T0 + 2_001), close);
   assert.deepEqual([sink.state.batches.length, sink.state.closed], [1, 0]);
+  elapsed = 1_400;
+  t.mock.timers.tick(1_400);
   sink.ack(sink.state.batches[0]!, { signals: 0, error: 'disk full' });
   await close;
+  assert.equal(sink.state.graceMs, 100, '前批用了 1.4 秒，关闭写入端剩 100 毫秒');
   assert.deepEqual(sink.state.batches.map(batch => batch.signals.map(row => row.t)), [[T0], [T0 + 2_000]]);
   assert.deepEqual([sink.state.closed, recorder.status().pending, recorder.status().dropped], [1, 0, 2], '关闭后仍无应答的末批同样记入丢弃');
+});
+
+test('停服宽限内前批一直没有应答：不交后批，两批都结算一次', async t => {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  recorder.signal(signal(T0)); recorder.flush(T0); recorder.signal(signal(T0 + 2_000));
+  const closed = recorder.close(T0 + 2_000);
+  elapsed = 1_500; t.mock.timers.tick(elapsed);
+  await closed;
+  sink.ack(sink.state.batches[0]!);
+  assert.deepEqual([sink.state.batches.length, sink.state.closed, sink.state.graceMs], [1, 1, 0]);
+  assert.deepEqual([recorder.status().pending, recorder.status().signals, recorder.status().dropped], [0, 0, 2]);
 });
 
 test('真实录制 Worker 忽略关闭请求时，1.5 秒后仅强制终止一次', { timeout: 15_000 }, async t => {
@@ -624,7 +644,7 @@ test('引擎通过真实 Worker 录制提交取消与定时采样开仓，主循
     const sink = workerTickSink(file, handlers, now);
     return {
       post(batch) { batches.push(batch.seq); return sink.post(batch); },
-      async close() { closed++; await sink.close(); exited = true; },
+      async close(graceMs) { closed++; await sink.close(graceMs); exited = true; },
     };
   });
   assert.ok((freeBytesOf(h.tickFile) ?? 0) >= TICK_MIN_FREE_BYTES, '真实录制线程需要临时库所在磁盘剩余至少 2 GiB');

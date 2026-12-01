@@ -3110,7 +3110,10 @@ test('静默先到期时仍须等新一段信号确认，行情过期或取消�
     assert.deepEqual([placed.length, recheck().traded], [0, 0], '静默期已满，新信号仅持续 20 毫秒');
     t.mock.timers.tick(19);
     assert.equal(engine.sampleLive().written, 1);
-    t.mock.timers.tick(1); quote('rh', 101.07);
+    t.mock.timers.tick(1);
+    await engine.live()!.idle();
+    assert.deepEqual(placed, [T0 + 1_120], '持续确认定时器自行提交，无需下一次行情推送');
+    quote('rh', 101.07);
     await engine.live()!.idle();
     assert.deepEqual(placed, [T0 + 1_120]);
 
@@ -3122,6 +3125,9 @@ test('静默先到期时仍须等新一段信号确认，行情过期或取消�
       t.mock.timers.tick(40);
       const scheduled = recheck().scheduled;
       assert.equal(scheduled, end === 'stale' ? 2 : 3);
+      t.mock.timers.tick(10); quote('rh', 100.01);
+      t.mock.timers.tick(30); quote('rh', 101.06);
+      // 原静默复判还剩 20 毫秒，新信号刚排上 40 毫秒持续确认。两者到期前令行情过期或取消。
       if (end === 'stale') t.mock.timers.setTime(Date.now() + 60_000);
       else engine.views.liveSettings({ pairs: [] });
       t.mock.timers.tick(100);

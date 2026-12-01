@@ -2111,7 +2111,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       write(() => { const current = readJob(job.id); if (current.batchDoneAt != null || current.reason !== null) { current.batchDoneAt = null; current.reason = null; saveJob(current); } });
       return;
     }
-    write(() => settleJob(readJob(job.id), upcoming?.end ?? (job.peerHalt ? `四腿联动停止（${job.peerHalt}），首腿不再发送` : deviation ? `四腿首腿偏离计划（${deviation}），两所都不再发送首腿` : job.leadWithdraw ? '对冲腿一度无法发送，已撤销首腿挂单' : undefined)));
+    write(() => settleJob(readJob(job.id), upcoming?.end ?? (job.peerHalt ? `四腿联动停止（${job.peerHalt}），首腿不再发送` : deviation ? `四腿首腿偏离计划（${deviation}），两所都不再发送首腿` : undefined)));
   }
 
   /**
@@ -2272,6 +2272,11 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     const leadExposure = exposure(filled(0), job.legs[0].instrument), hedgeExposure = exposure(filled(1), job.legs[1].instrument);
     const leadsOf = ops.filter(item => item.leg === 0), lead = [...leadsOf].sort((a, b) => attemptOf(a) - attemptOf(b)).at(-1);
     const refused = ops.filter(item => item.leg === 1).sort((a, b) => attemptOf(a) - attemptOf(b)).at(-1);
+    if (note === undefined && job.leadWithdraw) {
+      const fullyFilled = lead?.venueStatus === 'filled' && historicalDecimal(() => cmp(lead.filledQuantity, lead.request?.quantity) === 0, false);
+      const outcome = fullyFilled ? '该笔首腿挂单已全部成交' : lead?.venueStatus === 'canceled' ? '已撤销首腿挂单' : '已停止新增首腿委托';
+      note = `对冲腿一度无法发送，${outcome}`;
+    }
     if (isZero(leadExposure) && isZero(hedgeExposure)) {
       // A protected market lead is an IOC at its bound: every lead order expiring unfilled says the book was past it.
       const expired = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'canceled' && isZero(item.filledQuantity));

@@ -1,6 +1,7 @@
 // Oil O3: Binance local chase (post-only orders the executor moves to the best same-side price) and batched leads.
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { ContractError, parseIntent, parsePairIntent } from '../src/contracts.ts';
 import { cmp } from '../src/decimal.ts';
@@ -281,6 +282,162 @@ const sameChase = (barrels: string) => ({
   legs: [{ venue: 'binance', symbol: 'CLUSDT', side: 'long', orderType: 'local-chase', barrels }, { venue: 'binance', symbol: 'BZUSDT', side: 'short', orderType: 'market', barrels }],
 });
 
+/** First of two 0.5 CL batches, partially filled, before the hedge has been checked. */
+async function partiallyFilledBatch(h: Harness) {
+  const { jobId } = await previewAndConfirm(h, leadIntent({ batches: { count: 2, intervalMs: 0 }, timeoutMs: 600_000 }));
+  await h.ex.tickJobs();
+  const lead = lastOrder(h.binance);
+  h.binance.fillResting(lead.request.clientOrderId, '0.2');
+  return { jobId, lead };
+}
+
+/** A separate SQLite connection only sees the withdrawal once its transaction has committed. */
+function recordedWithdrawal(h: Harness, jobId: string) {
+  const db = new DatabaseSync(h.file, { readOnly: true });
+  try {
+    return db.prepare("SELECT json_extract(json, '$.leadWithdraw') AS cause, json_extract(json, '$.reason') AS reason FROM jobs WHERE id = ?")
+      .get(jobId) as { cause: string | null; reason: string | null };
+  } finally { db.close(); }
+}
+
+for (const fault of ['外部委托', '账户读取', '持仓核对'] as const) test(`对冲发送前${fault}受阻：撤首腿前已持久化原因，等待类故障给足宽限`, () => withHarness(async h => {
+  const { jobId, lead } = await partiallyFilledBatch(h);
+  const cancel = h.binance.cancel.bind(h.binance);
+  const attempts: { cause: string | null; reason: string | null; account: string; symbol: string; client: string; remote?: string | null }[] = [];
+  h.binance.cancel = (binding, request, options) => {
+    attempts.push({ ...recordedWithdrawal(h, jobId), account: binding.accountId, symbol: request.symbol, client: request.clientOrderId, remote: options.remoteId });
+    return cancel(binding, request, options);
+  };
+  if (fault === '外部委托') h.bybit.addForeignOrder(SIM_ACCOUNTS.bybit, 'CLUSDT');
+  if (fault === '账户读取') h.bybit.inject({ operation: 'account', mode: 'read-fail', times: 8 });
+  if (fault === '持仓核对') h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'CLUSDT', 'short', '0.1');
+  if (fault !== '外部委托') {
+    await h.ex.tickJobs();
+    h.advance(h.ex.budgets.unresolvedGraceMs - 1);
+    await h.ex.tickJobs();
+    assert.match(h.ex.jobView(jobId).reason ?? '', new RegExp(`对冲腿等待${fault}`));
+    assert.equal(recordedWithdrawal(h, jobId).cause, null);
+    assert.deepEqual([h.binance.calls.cancel, h.bybit.calls.place], [0, 0]);
+    h.advance(1);
+  }
+  await h.ex.tickJobs();
+  assert.equal(attempts.length, 1);
+  const { account, symbol, client, remote, cause, reason } = attempts[0];
+  assert.deepEqual([account, symbol, client, remote], [SIM_ACCOUNTS.binance, 'CLUSDT', lead.request.clientOrderId, lead.remoteId]);
+  const failure = fault === '外部委托' ? /对冲腿未发送.*本任务之外的活动委托/ : new RegExp(`对冲腿持续无法发送.*${fault}`);
+  assert.match(cause ?? '', failure);
+  assert.equal(reason, `正在撤销首腿挂单：${cause}`);
+  const view = await settle(h, jobId);
+  assert.deepEqual([view.status, view.locked, lead.status, view.batches?.current], ['attention', true, 'canceled', 1]);
+  assert.match(view.reason ?? '', failure);
+  assert.deepEqual([h.binance.calls.place, h.binance.arrived.cancel, h.bybit.calls.place], [1, 1, 0]);
+}));
+
+test('撤首腿回报丢失：查无时保留原挂单待核对，读到终态后才确认已撤', () => withHarness(async h => {
+  const { jobId, lead } = await partiallyFilledBatch(h);
+  h.bybit.addForeignOrder(SIM_ACCOUNTS.bybit, 'CLUSDT');
+  h.binance.inject({ operation: 'cancel', mode: 'lost-response', clientOrderId: lead.request.clientOrderId });
+  await h.ex.tickJobs();
+  assert.equal(lead.status, 'canceled', '替身交易所已撤单，执行器未收到回报');
+  h.binance.inject({ operation: 'query', mode: 'not-found', clientOrderId: lead.request.clientOrderId });
+  await h.ex.tickJobs();
+  const pending = h.ex.jobView(jobId);
+  assert.deepEqual([pending.status, pending.locked, pending.legs[0].operation?.state, pending.legs[0].operation?.remoteId], ['running', true, 'open', lead.remoteId]);
+  assert.match(pending.reason ?? '', /正在撤销首腿挂单.*本任务之外的活动委托/);
+  assert.equal(pending.legs[0].filledQuantity, '0.2');
+  await h.ex.tickJobs();
+  const view = h.ex.jobView(jobId);
+  assert.deepEqual([view.status, view.locked, view.legs[0].operation?.state], ['attention', true, 'canceled']);
+  assert.match(view.reason ?? '', /对冲腿未发送.*本任务之外的活动委托/);
+  assert.deepEqual([h.binance.calls.place, h.binance.calls.cancel, h.bybit.calls.place], [1, 1, 0]);
+}));
+
+for (const blocked of [false, true]) test(`撤首腿${blocked ? '被发送前守卫持续阻止' : '被交易所持续拒绝'}：按时转人工并保留最初的对冲故障`, () => withHarness(async h => {
+  const { jobId, lead } = await partiallyFilledBatch(h);
+  h.bybit.addForeignOrder(SIM_ACCOUNTS.bybit, 'CLUSDT');
+  if (blocked) {
+    // The simulated connector classifies a local beforeSend refusal as not-sent before the matching engine sees it.
+    const cancel = h.binance.cancel.bind(h.binance);
+    h.binance.cancel = (binding, request, options) => cancel(binding, request, { ...options, beforeSend() {
+      options.beforeSend();
+      throw new Error('本地账户写入守卫拒绝撤单');
+    } });
+  } else h.binance.inject({ operation: 'cancel', mode: 'reject', times: 20, clientOrderId: lead.request.clientOrderId });
+  const { cancelAttempts, cancelRetryMs, unresolvedGraceMs } = h.ex.budgets;
+  const limit = cancelAttempts * cancelRetryMs + (blocked ? unresolvedGraceMs : 0);
+  for (let elapsed = 0; elapsed < limit; elapsed += cancelRetryMs) {
+    await h.ex.tickJobs();
+    const tries = h.binance.calls.cancel;
+    h.advance(cancelRetryMs - 1);
+    await h.ex.tickJobs();
+    assert.deepEqual([h.ex.jobView(jobId).status, h.binance.calls.cancel], ['running', tries], '两次撤单之间至少间隔一个重试周期');
+    h.advance(1);
+  }
+  await h.ex.tickJobs();
+  const view = h.ex.jobView(jobId);
+  assert.deepEqual([view.status, view.locked, view.legs[0].operation?.state, lead.status], ['attention', true, 'open', 'partially-filled']);
+  assert.match(view.reason ?? '', /^撤首腿挂单（对冲腿未发送.*本任务之外的活动委托/);
+  assert.match(view.reason ?? '', blocked ? /撤单连续未能发送.*本地账户写入守卫拒绝撤单.*仍在挂单/ : /首腿撤单 2 次仍未确认.*可能仍在挂单/);
+  const counted = h.store.db.prepare("SELECT json_extract(json, '$.cancelSent') AS n FROM operations WHERE client_order_id = ?").get(lead.request.clientOrderId)!.n;
+  assert.equal(counted, blocked ? 0 : cancelAttempts);
+  const triesAtHandoff = h.binance.calls.cancel;
+  for (let i = 0; i <= cancelAttempts; i++) {
+    h.advance(cancelRetryMs);
+    await h.ex.tickJobs();
+  }
+  const triesAfter = h.binance.calls.cancel;
+  assert.ok(triesAfter - triesAtHandoff <= cancelAttempts, '转人工后对重新核实的原挂单至多再尝试有限次数');
+  h.advance(2 * cancelRetryMs);
+  await h.ex.tickJobs();
+  assert.equal(h.binance.calls.cancel, triesAfter);
+  assert.deepEqual([h.binance.arrived.cancel, h.binance.calls.place, h.bybit.calls.place], [blocked ? 0 : cancelAttempts, 1, 0]);
+}, { budgets: { cancelAttempts: 2, cancelRetryMs: 5_000, unresolvedGraceMs: 5_000 } }));
+
+for (const mode of ['撤后恢复', '当批恰好成交完', '重启接管', '显式停止'] as const) test(`撤首腿期间追加成交（${mode}）：按原单实际成交收尾，禁止重挂和新增批次`, () => withHarness(async h => {
+  const { jobId, lead } = await partiallyFilledBatch(h);
+  await h.ex.tickJobs(); // The first 0.2 is already hedged when the next fill arrives.
+  h.binance.fillResting(lead.request.clientOrderId, '0.1');
+  h.bybit.inject({ operation: 'account', mode: 'read-fail', times: 2 });
+  h.binance.inject({ operation: 'cancel', mode: 'lost-request', clientOrderId: lead.request.clientOrderId });
+  await h.ex.tickJobs();
+  h.advance(h.ex.budgets.unresolvedGraceMs);
+  await h.ex.tickJobs();
+  const { cause } = recordedWithdrawal(h, jobId);
+  assert.match(cause ?? '', /对冲腿持续无法发送.*账户读取/);
+  assert.deepEqual([h.binance.calls.cancel, h.binance.arrived.cancel, h.bybit.calls.place], [1, 0, 1]);
+  if (mode === '重启接管') {
+    h.ex.close();
+    h.store.close();
+    h.restart();
+    assert.equal(h.ex.acquire(), true);
+    assert.equal(recordedWithdrawal(h, jobId).cause, cause);
+    assert.equal(h.ex.jobView(jobId).holdNewSends, true);
+  }
+  if (mode === '显式停止') h.ex.requestStop(jobId, randomUUID(), SESSION);
+  h.binance.setBook('CLUSDT', { bid: '70.05', ask: '70.07' });
+  // The fill is later than the executor's last query. Only the cancel report contains its cumulative quantity.
+  const fullBatch = mode === '当批恰好成交完';
+  const cancel = h.binance.cancel.bind(h.binance);
+  h.binance.cancel = (binding, request, options) => cancel(binding, request, { ...options, beforeSend() {
+    options.beforeSend();
+    h.binance.fillResting(request.clientOrderId, fullBatch ? '0.2' : '0.1');
+  } });
+  h.advance(h.ex.budgets.cancelRetryMs);
+  const view = await settle(h, jobId, { ticks: 8 });
+  const filled = fullBatch ? '0.5' : '0.4', stopped = mode === '显式停止';
+  const hedgeSizes = stopped ? ['0.2'] : ['0.2', fullBatch ? '0.3' : '0.2'];
+  assert.equal(h.binance.calls.place, 1, '撤单后不能重挂首腿或开启下一批');
+  assert.deepEqual([view.status, view.locked, view.batches?.current, lead.filled, lead.status],
+    [stopped ? 'attention' : 'completed', stopped, 1, filled, fullBatch ? 'filled' : 'canceled']);
+  if (stopped) assert.match(view.reason ?? '', /已请求停止，不再补发对冲腿.*未对冲 0\.2 桶/);
+  else assert.match(view.reason ?? '', fullBatch ? /该笔首腿挂单已全部成交/ : /已撤销首腿挂单/);
+  assert.equal(view.legs[0].operation?.venueStatus, lead.status);
+  assert.deepEqual(view.legs.map(leg => leg.filledQuantity), [filled, stopped ? '0.2' : filled]);
+  assert.deepEqual([h.binance.position(SIM_ACCOUNTS.binance, 'CLUSDT', 'long'), h.bybit.position(SIM_ACCOUNTS.bybit, 'CLUSDT', 'short')], [filled, stopped ? '0.2' : filled]);
+  assert.deepEqual([...h.bybit.orders.values()].map(order => [order.request.symbol, order.request.side, order.filled]), hedgeSizes.map(size => ['CLUSDT', 'sell', size]));
+  assert.deepEqual([h.binance.calls.cancel, h.binance.arrived.cancel, h.bybit.calls.place], [2, 1, hedgeSizes.length]);
+}));
+
 test('首腿挂单期间对冲腿被拒：先撤首腿挂单再转人工，不让后续成交无人对冲', () => withHarness(async h => {
   const { jobId } = await previewAndConfirm(h, leadIntent({ quantity: '2' }));
   await tick(h);
@@ -360,6 +517,40 @@ test('改价重挂的空档里，攒着的小额成交不拿去对冲，随首�
   const view = await settle(h, jobId);
   assert.equal(view.status, 'completed', view.reason ?? '');
   assert.equal(h.binance.position(SIM_ACCOUNTS.binance, 'BZUSDT', 'short'), '1');
+}));
+
+for (const small of [false, true]) test(`分批首腿等待至截止：${small ? '余量低于最小名义，保留敞口转人工' : '余量够一笔，仅对冲余量'}`, () => withHarness(async h => {
+  const intervalMs = 4_000, firstFill = small ? '0.05' : '0.5';
+  const { jobId } = await previewAndConfirm(h, { ...sameChase(small ? '0.24' : '1'), batches: { count: 2, intervalMs }, timeoutMs: 30_000 });
+  await h.ex.tickJobs();
+  const lead = lastOrder(h.binance);
+  h.binance.fillResting(lead.request.clientOrderId, firstFill);
+  // 0.05 out of 0.12 leaves a CL remainder too small to repost. Both scenarios can now advance to the next batch.
+  h.binance.setBook('CLUSDT', { bid: '70.05', ask: '70.07' });
+  h.advance(h.ex.budgets.chaseRepriceMs);
+  await h.ex.tickJobs();
+  await h.ex.tickJobs();
+  assert.equal(lead.status, small ? 'canceled' : 'filled');
+  h.binance.setBook('CLUSDT', { ageMs: 120_000 });
+  h.advance(intervalMs);
+  await h.ex.tickJobs();
+  const deadline = h.ex.jobView(jobId).deadlineAt;
+  h.advance(deadline - h.clock.now - 1);
+  await h.ex.tickJobs();
+  const waiting = h.ex.jobView(jobId);
+  assert.match(waiting.reason ?? '', /首腿等待发送.*盘口已过期/);
+  assert.deepEqual([waiting.status, waiting.batches?.current, h.binance.calls.place, waiting.legs[1].filledQuantity],
+    ['running', 1, small ? 1 : 2, small ? '0' : '0.41']);
+  h.advance(1);
+  const view = await settle(h, jobId);
+  assert.equal(view.status, small ? 'attention' : 'completed', view.reason ?? '');
+  assert.equal(view.locked, small);
+  if (small) assert.match(view.reason ?? '', /首腿结束后未对冲 0\.05.*低于Binance最小名义金额 5.*只减仓/);
+  const hedges = small ? [] : ['0.41', '0.09'];
+  assert.deepEqual([...h.binance.orders.values()].map(order => [order.request.symbol, order.request.quantity, order.filled]),
+    [['CLUSDT', small ? '0.12' : '0.5', firstFill], ...hedges.map(size => ['BZUSDT', size, size])]);
+  assert.deepEqual([view.legs[0].filledQuantity, view.legs[1].filledQuantity, view.batches?.current, h.binance.calls.place],
+    [firstFill, small ? '0' : firstFill, 1, 1 + hedges.length]);
 }));
 
 test('首腿结束时未对冲量低于最小名义金额：不发必被拒的对冲单，写明原因转人工', () => withHarness(async h => {

@@ -13,7 +13,11 @@ const priceFields = new Set(['bid', 'ask', 'mark', 'equityIndex', 'last']);
 const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
 const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
 const catalogFields = new Set(['delisting', 'delistingAt', ...feeFields, ...identityFields]);
-const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
+const equitySourceFields = { bid: 'bidSourceAt', ask: 'askSourceAt', mark: 'markSourceAt', equityIndex: 'equityIndexSourceAt' };
+// Across an unclocked update the current value loses its source time, but late packets must still respect the last known one.
+// Object spread retains this collector-only information; JSON snapshots and frames omit it.
+const previousEquitySources = Symbol('previousEquitySources');
+const streamValueFields = [...fields, ...Object.values(equitySourceFields), 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
 const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
 const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
@@ -97,12 +101,20 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
     receivedAt: now, sourceTime, transport: 'ws',
   };
   let changed = false, rateUpdated = false;
+  const equity = ranksAsEquity(update);
   for (const field of fields) {
     if (!Object.hasOwn(update, field)) continue;
     const value = update[field];
     if (value !== null && (!Number.isFinite(value) || (priceFields.has(field) && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
     const stamp = priceFields.has(field) ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
     if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
+    const sourceField = equity && equitySourceFields[field];
+    if (sourceField) {
+      const previousSource = next[sourceField] ?? next[previousEquitySources]?.[field];
+      if (sourceTime !== null && sourceTime < previousSource) continue;
+      if (sourceTime === null && Number.isFinite(next[sourceField])) next[previousEquitySources] = { ...next[previousEquitySources], [field]: next[sourceField] };
+      next[sourceField] = sourceTime;
+    }
     // A delayed rate must not revive a value from before the current interval.
     if (field === 'fundingRate' && Number.isFinite(next.fundingIntervalHoursUpdatedAt) && time < next.fundingIntervalHoursUpdatedAt) continue;
     if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateUpdated) next.fundingRate = null;

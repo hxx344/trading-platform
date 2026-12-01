@@ -15,6 +15,7 @@ export interface PerpetualQuote {
   fundingRate: number | null; fundingIntervalHours: number | null; nextFundingAt: number | null;
   sourceTime: number | null; receivedAt: number; transport: 'ws' | 'rest';
   bidAt?: number; askAt?: number; bidAskAt?: number; markAt?: number; lastAt?: number; fundingAt?: number;
+  bidSourceAt?: number | null; askSourceAt?: number | null; markSourceAt?: number | null; equityIndexSourceAt?: number | null;
   fundingIntervalHoursUpdatedAt?: number; nextFundingAtUpdatedAt?: number;
   displayBase?: string; contractUnit?: string; collateralCurrency?: string; marketId?: number;
   historyIdentity?: string | null; comparable?: boolean; assetClass?: string | null; identitySource?: string | null; identityVerified?: boolean | null;

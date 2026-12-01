@@ -11,6 +11,8 @@ const quote = (exchange, mid, extra = {}) => ({
   exchange, symbol: exchange === 'entropy' ? 'io:SOXL' : 'SOXLUSDT', base: 'EQUITY:SOXL',
   quoteCurrency: 'USDT', comparable: true, bid: mid - 0.01, ask: mid + 0.01, mark: mid,
   bidAskAt: now, markAt: now, receivedAt: now, fundingRate: 0.0001, fundingIntervalHours: 8, fundingAt: now,
+  bidSourceAt: extra.bidAt ?? extra.bidAskAt ?? now, askSourceAt: extra.askAt ?? extra.bidAskAt ?? now,
+  markSourceAt: extra.markAt ?? now, equityIndexSourceAt: extra.equityIndexAt,
   ...extra,
 });
 const snapshot = quotes => ({
@@ -47,7 +49,7 @@ test('真实盘口价差可保留；变价前的指数、相差过久或已失�
   const b = quote('entropy', 200, { equityIndex: 101, equityIndexAt: now - 1 });
   assert.deepEqual(select(snapshot([a, b]), filters, now), []);
   assert.match(select.equityReviews()[0], /缺少变价后同步/);
-  const aligned = { ...b, equityIndexAt: now };
+  const aligned = { ...b, equityIndexAt: now, equityIndexSourceAt: now };
   assert.equal(select(snapshot([a, aligned]), filters, now).length, 2, '盘口约差一倍，两个独立指数对当前报价的确认相符');
   assert.deepEqual(select.equityReviews(), []);
   assert.equal(select(snapshot([a, quote('gate', 112)]), filters, now).length, 2, '合法的 12% 波动保留');
@@ -111,7 +113,7 @@ test('标记价排名以盘口中间价复核时，两腿所有参与的买卖�
   const right = quote('gate', 100, { mark: 100, markAt: now + 5_000, bidAt: now + 6_000, askAt: now + 6_100, bidAskAt: now + 6_000, receivedAt: now + 6_100 });
   const select = createPerpetualRankingSelector(), options = { ...filters, priceMode: 'mark' };
   assert.deepEqual(select(snapshot([left, right]), options, now + 6_100), [], '两边较老的价格刚好相差五秒，但最晚的卖一超出');
-  const synchronized = { ...left, bidAt: now + 1_101, bidAskAt: now + 1_101 };
+  const synchronized = { ...left, bidAt: now + 1_101, bidAskAt: now + 1_101, bidSourceAt: now + 1_101 };
   assert.equal(select(snapshot([synchronized, right]), options, now + 6_100).length, 2);
 });
 
@@ -175,7 +177,7 @@ test('同一五秒帧内的股票参考和两边盘口同价重确认，浏览�
     compare(32_000, 0, 0, []);
     const renewedAt = now + 32_001;
     current = update(current, 32_001, largeBook);
-    peer = { ...peer, bidAt: renewedAt, askAt: renewedAt, bidAskAt: renewedAt, markAt: renewedAt, receivedAt: renewedAt };
+    peer = quote('gate', 100, { bidAt: renewedAt, askAt: renewedAt, bidAskAt: renewedAt, markAt: renewedAt, receivedAt: renewedAt });
     compare(32_001, 2, 0, [key, 'gate:SOXLUSDT']);
   }
   for (const base of ['BTC', 'EQUITY:SOXL']) {
@@ -186,6 +188,47 @@ test('同一五秒帧内的股票参考和两边盘口同价重确认，浏览�
     assert.deepEqual(createPerpetualChangedPatch(data, new Map([[key, next]]), previous, [key]).patches, [], '其它标的、仅资金费确认沿用原节流');
     assert.deepEqual(createPerpetualDelta(data, previous).updates, []);
   }
+});
+
+test('Binance 时钟领先时按场所各字段的源顺序复核，迟到及缺少时间的消息不能放行旧依据', () => {
+  const market = { exchange: 'binance', symbol: 'SOXLUSDT', base: 'EQUITY:SOXL', quoteCurrency: 'USDT' };
+  const peer = quote('gate', 100, { bidAt: now, askAt: now, equityIndex: 100, equityIndexAt: now + 1_300, receivedAt: now + 1_300 });
+  const book = (source, bid, ask) => ({ e: 'bookTicker', s: market.symbol, T: now + source, b: String(bid), a: String(ask), B: '1', A: '1' });
+  const index = (source, value = 100) => ({ e: 'markPriceUpdate', s: market.symbol, E: source === null ? undefined : now + source, i: String(value) });
+  const merge = (prev, message, receivedAt) => mergePerpetualQuote(prev, parseMessage('binance', message, [market], receivedAt)[0], receivedAt);
+  let current = merge(merge(undefined, book(0, 99, 101), now), index(0), now), sequence = 0;
+  const wire = value => JSON.parse(JSON.stringify(value));
+  const full = at => ({ ...snapshot([current, peer]), generatedAt: at, schemaVersion: 1, monitorId: 'perpetual', streamId: 'equity-source-order', sequence });
+  const key = 'binance:SOXLUSDT', baseline = new Map([[key, current]]), apply = createPerpetualSnapshotAccumulator(), select = createPerpetualRankingSelector();
+  apply(wire(full(now)));
+  const step = (message, received, count) => {
+    const at = now + received;
+    current = merge(current, message, at); sequence++;
+    const data = full(at), frame = createPerpetualChangedPatch(data, new Map([[key, current]]), baseline, [key]);
+    const expected = rankPerpetualSpreads(data, filters, at);
+    assert.equal(expected.length, count, 'full @' + received);
+    assert.deepEqual(select(apply(wire({ ...frame, baseSequence: sequence - 1 })), filters, at), wire(expected), 'patch @' + received);
+    assert.equal(select.equityReviews().length, count ? 0 : 1);
+    return current;
+  };
+  step(book(1_700, 199, 201), 1_200, 0);
+  const oldIndex = step(index(1_500), 1_300, 0);
+  assert.equal(oldIndex.bidAt, now + 1_200);
+  assert.equal(oldIndex.equityIndexAt, now + 1_300, '新鲜度仍使用本机收到时间的上界');
+  assert.strictEqual(step(book(1_600, 99, 101), 1_400, 0), oldIndex, '迟到的旧盘口不能覆盖当前盘口');
+  const confirmed = step(index(1_800), 1_450, 2);
+  assert.strictEqual(step(index(1_600, 200), 1_500, 2), confirmed, '迟到的旧指数不能覆盖新指数');
+  const unknown = step(index(null), 1_600, 0);
+  assert.strictEqual(step(index(1_750), 1_650, 0), unknown, '来源缺失以后仍拒绝比最后已知源时间早的同字段更新');
+  step(index(1_900), 1_700, 2);
+  step(index(2_300), 1_770, 2);
+  step(book(2_200, 195, 205), 1_800, 2);
+  step(book(2_400, 195, 205), 1_900, 0);
+  step(index(2_350), 1_900, 0);
+  step(index(2_450), 1_900, 2); // Only the original source stamp changes on this frame.
+  const legacy = { ...current };
+  for (const field of ['bidSourceAt', 'askSourceAt', 'equityIndexSourceAt']) delete legacy[field];
+  assert.deepEqual(rankPerpetualSpreads(snapshot([legacy, peer]), filters, now + 1_900), [], '旧快照的整条消息时间不能代替三个字段的依据');
 });
 
 test('按目录隔离标的变化，即使原股票被平台重新分类为普通合约，也保留待复核原因', async () => {

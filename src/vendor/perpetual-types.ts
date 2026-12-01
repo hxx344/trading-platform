@@ -40,6 +40,11 @@ export interface PerpetualQuote {
   transport: "ws" | "rest";
   bidAt?: number;
   askAt?: number;
+  /** Equity evidence on the venue clock, before bounding freshness by local receipt. */
+  bidSourceAt?: number | null;
+  askSourceAt?: number | null;
+  markSourceAt?: number | null;
+  equityIndexSourceAt?: number | null;
   bidAskAt?: number;
   markAt?: number;
   fundingAt?: number;

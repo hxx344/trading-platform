@@ -122,13 +122,16 @@ function equityUnitReview(left: PerpetualQuote, right: PerpetualQuote, mode: Per
   if (ratio < EQUITY_RECHECK_RATIO) return null;
   const reference = (quote: PerpetualQuote, side: "bid" | "ask") => {
     const primaryAt = mode === "mark" ? quotePriceTime(quote, "mark") : lastBookObservation(quote, bothMids ? "both" : side);
-    const [value, stamp, source] = quote.equityIndexAt != null
-      ? [quote.equityIndex, quote.equityIndexAt, "指数"] as const
-      : mode === "book" ? [quote.mark, quote.markAt, "标记价"] as const : [bookMid(quote), quote.bidAskAt, "盘口中间价"] as const;
+    const bidSource = quote.bidSourceAt ?? NaN, askSource = quote.askSourceAt ?? NaN;
+    const primarySource = mode === "mark" ? quote.markSourceAt ?? NaN : bothMids ? Math.max(bidSource, askSource) : side === "bid" ? bidSource : askSource;
+    const [value, stamp, source, referenceSource] = quote.equityIndexAt != null
+      ? [quote.equityIndex, quote.equityIndexAt, "指数", quote.equityIndexSourceAt ?? NaN] as const
+      : mode === "book" ? [quote.mark, quote.markAt, "标记价", quote.markSourceAt ?? NaN] as const : [bookMid(quote), quote.bidAskAt, "盘口中间价", Math.min(bidSource, askSource)] as const;
     const firstAt = Math.min(quote.receivedAt, stamp ?? NaN);
     const lastAt = source === "盘口中间价" ? lastBookObservation(quote, "both") : firstAt;
-    // Every side of the reference must have been observed after the complete primary price formed.
-    if (typeof value !== "number" || !positive(value) || !(firstAt >= primaryAt && lastAt >= firstAt && lastAt <= now + 5_000 && lastAt - primaryAt <= 5_000)) return null;
+    // Receipt-capped times measure freshness across venues. Only venue times establish order within one venue.
+    const localSpan = Math.max(lastAt, primaryAt) - Math.min(firstAt, primaryAt);
+    if (typeof value !== "number" || !positive(value) || !(primarySource > 0 && referenceSource >= primarySource && lastAt >= firstAt && lastAt <= now + 5_000 && localSpan <= 5_000)) return null;
     return { value, firstAt, lastAt, source };
   };
   const first = reference(left, sellLeft >= sellRight ? "bid" : "ask"), second = reference(right, sellLeft >= sellRight ? "ask" : "bid");

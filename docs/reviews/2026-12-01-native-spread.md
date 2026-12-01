@@ -26,3 +26,5 @@
 真实账户签名下单、真实盘口滑点与交易所断连恢复留待实测。本机 Windows 不支持生产的 Linux 账户进程锁与目录 fsync，相关启动验收由 Ubuntu CI 执行。
 
 兼容性验收实际调用 v0.142.0 提交中的 `openStore` 打开带原生规则的主库，确认迁移版本仍为 4，重新升级后保留已停止的规则。SQLite 查询计划确认使用 `jobs_unfinished` 和 `read_native_jobs_created`。
+
+首次 Ubuntu 分支 CI 发现原油推送盘口复用了扩大的 OKX 合约编号表。固定增量 `ca71c2f → 499b74c9` 按 R2 复核：原油、海力士和金油推送继续使用原有读取范围，原生账户与公开盘口仍可使用新增合约。Windows 原生运行 `test/oil-pushed.test.ts` 与 `test/native-spread.test.ts`，22 项通过，后端 TypeScript 检查通过。

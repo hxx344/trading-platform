@@ -13,6 +13,7 @@ import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } 
 import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
 import { canonicalBase } from './asset-identity.mjs';
 import { verifiedEquityTicker, verifiedEquityUnderlying } from './perpetual-equities.mjs';
+import { equitySourceWindow } from './perpetual-stream.mjs';
 
 import { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
 import { anySignal } from '../any-signal.mjs';
@@ -414,9 +415,13 @@ function checkProtocolError(exchangeId, message) {
   }
 }
 
-function quote(row, receivedAt, sourceTime, fields) {
+function quote(row, receivedAt, sourceTime, fields, venueTime = sourceTime, unit = 'ms') {
   if (!row) return null;
   const result = { id: row.id || `${row.exchange}:${row.symbol}`, exchange: row.exchange, symbol: row.symbol, base: row.base, quoteCurrency: row.quoteCurrency, multiplier: row.multiplier || 1, receivedAt, sourceTime: timestamp(sourceTime), transport: 'ws' };
+  if (row.base.startsWith('EQUITY:')) {
+    result.equitySourceUs = equitySourceWindow(venueTime, unit);
+    if (result.equitySourceUs) result.sourceTime = Math.floor(result.equitySourceUs[0] / 1_000);
+  }
   for (const key of ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource']) if (row[key] !== undefined) result[key] = row[key];
   let hasFields = false;
   for (const [key, raw] of Object.entries(fields)) {
@@ -512,7 +517,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
   }
   const bySymbol = context.marketIndex;
   const out = [];
-  const add = (symbol, time, fields) => { const item = quote(bySymbol.get(symbol), receivedAt, time, fields); if (item) out.push(item); };
+  const add = (symbol, time, fields, venueTime = time, unit = 'ms') => { const item = quote(bySymbol.get(symbol), receivedAt, time, fields, venueTime, unit); if (item) out.push(item); };
   if (exchangeId === 'binance' || exchangeId === 'aster') {
     const data = decoded.stream ? decoded.data : decoded;
     for (const row of Array.isArray(data) ? data : [data]) {
@@ -555,9 +560,12 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     const entries = Array.isArray(decoded.result) ? decoded.result : [decoded.result];
     for (const row of entries) {
       if (!row) continue;
-      if (decoded.channel === 'futures.book_ticker') add(row.s, row.t ?? decoded.time_ms, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) });
+      if (decoded.channel === 'futures.book_ticker') {
+        const ms = row.t ?? decoded.time_ms;
+        add(row.s, ms, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) }, ms ?? decoded.time, ms == null ? 's' : 'ms');
+      }
       else if (decoded.channel === 'futures.tickers') add(row.contract, decoded.time_ms ?? timestamp(decoded.time, 's'), { mark: row.mark_price, equityIndex: row.index_price, last: row.last, fundingRate: row.funding_rate, fundingIntervalHours: bySymbol.get(row.contract)?.fundingIntervalHours,
-        nextFundingAt: row.funding_next_apply === undefined ? undefined : timestamp(row.funding_next_apply, 's') });
+        nextFundingAt: row.funding_next_apply === undefined ? undefined : timestamp(row.funding_next_apply, 's') }, decoded.time_ms ?? decoded.time, decoded.time_ms == null ? 's' : 'ms');
     }
   } else if (exchangeId === 'hyperliquid') {
     const row = decoded.data;
@@ -571,7 +579,8 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     const byMarket = context.marketIdIndex;
     if (decoded.channel?.startsWith('ticker:') && decoded.ticker) {
       const row = decoded.ticker, m = byMarket.get(decoded.channel.split(':')[1]);
-      if (m && (row.s === undefined || row.s === m.symbol)) add(m.symbol, decoded.timestamp ?? timestamp(row.last_updated_at ?? decoded.last_updated_at, 'us'), { bid: bestPrice(row.b?.price ?? null, row.b?.size), ask: bestPrice(row.a?.price ?? null, row.a?.size) });
+      const us = row.last_updated_at ?? decoded.last_updated_at;
+      if (m && (row.s === undefined || row.s === m.symbol)) add(m.symbol, decoded.timestamp ?? timestamp(us, 'us'), { bid: bestPrice(row.b?.price ?? null, row.b?.size), ask: bestPrice(row.a?.price ?? null, row.a?.size) }, us ?? decoded.timestamp, us == null ? 'ms' : 'us');
     } else if (decoded.channel?.startsWith('market_stats:') && decoded.market_stats) {
       const stats = decoded.market_stats;
       const entries = stats.market_id !== undefined ? [stats] : Object.values(stats);

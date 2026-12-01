@@ -1,6 +1,6 @@
 // 来自工作台 c84ba27 的 modules/monitor/lib/perpetual-spreads.ts；页面屏蔽沿用服务端的币种别名。
 import { isBaseBlocked } from "./asset-identity.mjs";
-import type { PerpetualExchange, PerpetualPairMode, PerpetualPriceMode, PerpetualQuote, PerpetualSnapshot } from "./perpetual-types.ts";
+import type { EquityPriceField, PerpetualExchange, PerpetualPairMode, PerpetualPriceMode, PerpetualQuote, PerpetualSnapshot } from "./perpetual-types.ts";
 import { contractFeeMaxAgeMs, defaultQualityBudget, resolveTakerFee, validFeePercent, type QualityBudget } from "./perpetual-fees.ts";
 import { quoteCurrencyFx, type PerpetualFxSnapshot } from "./perpetual-fx.ts";
 
@@ -116,28 +116,37 @@ function equityUnitReview(left: PerpetualQuote, right: PerpetualQuote, mode: Per
   const sellLeft = positive(left.bid) && positive(right.ask) ? left.bid * leftRate / (right.ask * rightRate) : 0;
   const sellRight = positive(right.bid) && positive(left.ask) ? right.bid * rightRate / (left.ask * leftRate) : 0;
   const executableRatio = Math.max(sellLeft, sellRight);
+  const names = () => [`${left.exchange}/${left.symbol}`, `${right.exchange}/${right.symbol}`].sort().join("、");
+  if ([left, right].some(quote => mode === "mark" ? quote.equityEvidence?.mark?.ambiguous : quote.equityEvidence?.bid?.ambiguous || quote.equityEvidence?.ask?.ambiguous)) {
+    return `${left.base.slice(7)} · ${names()} · ${mode === "mark" ? "标记价" : "盘口"}的不同报价落在重叠的源时间内，等待下一次可排序的报价`;
+  }
   if (mode === "book" && executableRatio < EQUITY_RECHECK_RATIO) return null;
   const bothMids = positive(a) && positive(b);
   const ratio = bothMids ? priceRatio(a * leftRate, b * rightRate) : executableRatio;
   if (ratio < EQUITY_RECHECK_RATIO) return null;
   const reference = (quote: PerpetualQuote, side: "bid" | "ask") => {
     const primaryAt = mode === "mark" ? quotePriceTime(quote, "mark") : lastBookObservation(quote, bothMids ? "both" : side);
-    const bidSource = quote.bidSourceAt ?? NaN, askSource = quote.askSourceAt ?? NaN;
-    const primarySource = mode === "mark" ? quote.markSourceAt ?? NaN : bothMids ? Math.max(bidSource, askSource) : side === "bid" ? bidSource : askSource;
-    const [value, stamp, source, referenceSource] = quote.equityIndexAt != null
-      ? [quote.equityIndex, quote.equityIndexAt, "指数", quote.equityIndexSourceAt ?? NaN] as const
-      : mode === "book" ? [quote.mark, quote.markAt, "标记价", quote.markSourceAt ?? NaN] as const : [bookMid(quote), quote.bidAskAt, "盘口中间价", Math.min(bidSource, askSource)] as const;
+    const primary: EquityPriceField[] = mode === "mark" ? ["mark"] : bothMids ? ["bid", "ask"] : [side];
+    const [value, stamp, source, referenceFields] = quote.equityIndexAt != null
+      ? [quote.equityIndex, quote.equityIndexAt, "指数", ["equityIndex"]] as const
+      : mode === "book" ? [quote.mark, quote.markAt, "标记价", ["mark"]] as const : [bookMid(quote), quote.bidAskAt, "盘口中间价", ["bid", "ask"]] as const;
     const firstAt = Math.min(quote.receivedAt, stamp ?? NaN);
     const lastAt = source === "盘口中间价" ? lastBookObservation(quote, "both") : firstAt;
-    // Receipt-capped times measure freshness across venues. Only venue times establish order within one venue.
+    // A row proves co-observation only for fields actually accepted from it. Separate rows need disjoint venue-clock intervals.
+    const ordered = referenceFields.every(field => {
+      const ref = quote.equityEvidence?.[field];
+      return ref?.row && primary.every(field => {
+        const price = quote.equityEvidence?.[field];
+        return price?.row && (price.row === ref.row || ref.confirmedFromUs > price.throughUs);
+      });
+    });
     const localSpan = Math.max(lastAt, primaryAt) - Math.min(firstAt, primaryAt);
-    if (typeof value !== "number" || !positive(value) || !(primarySource > 0 && referenceSource >= primarySource && lastAt >= firstAt && lastAt <= now + 5_000 && localSpan <= 5_000)) return null;
+    if (!ordered || typeof value !== "number" || !positive(value) || !(lastAt >= firstAt && lastAt <= now + 5_000 && localSpan <= 5_000)) return null;
     return { value, firstAt, lastAt, source };
   };
   const first = reference(left, sellLeft >= sellRight ? "bid" : "ask"), second = reference(right, sellLeft >= sellRight ? "ask" : "bid");
-  const names = [`${left.exchange}/${left.symbol}`, `${right.exchange}/${right.symbol}`].sort().join("、");
   const priceKind = mode === "mark" ? "标记价" : a !== null && b !== null ? "盘口中间价" : "两腿可成交报价";
-  const evidence = `${left.base.slice(7)} · ${names} · ${priceKind}相差 ${ratio.toFixed(2)} 倍`;
+  const evidence = `${left.base.slice(7)} · ${names()} · ${priceKind}相差 ${ratio.toFixed(2)} 倍`;
   if (!first || !second || Math.max(first.lastAt, second.lastAt) - Math.min(first.firstAt, second.firstAt) > 5_000) return `${evidence}，缺少变价后同步的指数或参考报价`;
   const referenceRatio = priceRatio(first.value * leftRate, second.value * rightRate);
   if (referenceRatio <= EQUITY_REFERENCE_AGREEMENT) return null;

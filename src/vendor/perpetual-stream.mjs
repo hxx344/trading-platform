@@ -13,15 +13,30 @@ const priceFields = new Set(['bid', 'ask', 'mark', 'equityIndex', 'last']);
 const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
 const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
 const catalogFields = new Set(['delisting', 'delistingAt', ...feeFields, ...identityFields]);
-const equitySourceFields = { bid: 'bidSourceAt', ask: 'askSourceAt', mark: 'markSourceAt', equityIndex: 'equityIndexSourceAt' };
-// Across an unclocked update the current value loses its source time, but late packets must still respect the last known one.
-// Object spread retains this collector-only information; JSON snapshots and frames omit it.
-const previousEquitySources = Symbol('previousEquitySources');
-const streamValueFields = [...fields, ...Object.values(equitySourceFields), 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
+const equityFields = new Set(['bid', 'ask', 'mark', 'equityIndex']);
+const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
 const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
 const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
 const historyIdentities = new WeakMap();
+
+/** Inclusive venue-clock interval in integer microseconds, at the precision actually supplied by the channel. */
+export function equitySourceWindow(value, unit = 'ms') {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return null;
+  const n = Number(value), width = unit === 'us' ? 1 : unit === 's' ? 1_000_000 : 1_000;
+  const from = n * width, through = from + width - 1;
+  return n > 0 && Number.isSafeInteger(n) && Number.isSafeInteger(from) && Number.isSafeInteger(through) ? [from, through] : null;
+}
+
+function sameEquityEvidence(a, b) {
+  if (a === b || (a == null && b == null)) return true;
+  if (!a || !b || a.sequence !== b.sequence) return false;
+  for (const field of equityFields) {
+    const x = a[field], y = b[field];
+    if (x !== y && (!x || !y || x.fromUs !== y.fromUs || x.throughUs !== y.throughUs || x.confirmedFromUs !== y.confirmedFromUs || x.row !== y.row || x.ambiguous !== y.ambiguous)) return false;
+  }
+  return true;
+}
 
 /** Only changed fields cross the wire. The retained baseline is exactly what readers received. */
 export function createPerpetualPatch(snapshot, previous, freshnessMs = 5_000) {
@@ -33,6 +48,7 @@ export function createPerpetualPatch(snapshot, previous, freshnessMs = 5_000) {
     if (!old) { patches.push([key, quote]); previous.set(key, quote); continue; }
     const changes = {};
     for (const field of streamValueFields) if (old[field] !== quote[field]) changes[field] = quote[field] ?? null;
+    if (!sameEquityEvidence(old.equityEvidence, quote.equityEvidence)) changes.equityEvidence = quote.equityEvidence ?? null;
     const confirmed = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs);
     const equity = ranksAsEquity(quote);
     // A price change includes its own original timestamp. Unchanged book/mark/rate
@@ -75,7 +91,7 @@ export function createPerpetualDelta(snapshot, previous, freshnessMs = 5_000) {
   for (const quote of snapshot.quotes) {
     const key = `${quote.exchange}:${quote.symbol}`, old = previous.get(key);
     seen.add(key);
-    if (!old || streamValueFields.some(field => old[field] !== quote[field]) || Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
+    if (!old || streamValueFields.some(field => old[field] !== quote[field]) || !sameEquityEvidence(old.equityEvidence, quote.equityEvidence) || Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
       || (ranksAsEquity(quote) && equityUnitTimes.some(field => old[field] !== quote[field]))) {
       updates.push(quote); previous.set(key, quote);
     }
@@ -102,19 +118,38 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
   };
   let changed = false, rateUpdated = false;
   const equity = ranksAsEquity(update);
+  const raw = update.equitySourceUs;
+  const range = equity && Array.isArray(raw) && raw.length === 2 && raw[0] > 0 && raw[1] >= raw[0] && raw.every(Number.isSafeInteger)
+    && Math.floor(raw[0] / 1_000) === sourceTime ? raw : null;
+  const previousEvidence = next.equityEvidence, row = (previousEvidence?.sequence ?? 0) + 1;
+  function record(field, evidence) {
+    if (next.equityEvidence === previousEvidence) next.equityEvidence = { ...previousEvidence, sequence: row };
+    next.equityEvidence[field] = evidence;
+    changed = true;
+  }
   for (const field of fields) {
     if (!Object.hasOwn(update, field)) continue;
     const value = update[field];
     if (value !== null && (!Number.isFinite(value) || (priceFields.has(field) && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
     const stamp = priceFields.has(field) ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
-    if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
-    const sourceField = equity && equitySourceFields[field];
-    if (sourceField) {
-      const previousSource = next[sourceField] ?? next[previousEquitySources]?.[field];
-      if (sourceTime !== null && sourceTime < previousSource) continue;
-      if (sourceTime === null && Number.isFinite(next[sourceField])) next[previousEquitySources] = { ...next[previousEquitySources], [field]: next[sourceField] };
-      next[sourceField] = sourceTime;
-    }
+    if (equity && equityFields.has(field)) {
+      const old = previousEvidence?.[field];
+      if (range && old && range[1] < old.fromUs) continue;
+      if (range && old && range[0] <= old.throughUs) {
+        // Overlapping observations cannot order different values or attach replayed values to the new row.
+        // Their bounds strengthen the watermark for later packets, never the confirmed lower bound used by the ranking.
+        const fromUs = Math.max(old.fromUs, range[0]), throughUs = Math.max(old.throughUs, range[1]);
+        const ambiguous = old.ambiguous || next[field] !== value;
+        if (ambiguous !== old.ambiguous || fromUs !== old.fromUs || throughUs !== old.throughUs) {
+          record(field, { ...old, fromUs, throughUs, row: ambiguous ? 0 : old.row, ambiguous });
+        }
+        continue;
+      }
+      // Without a venue clock, retain the watermark across snapshots. Only a strictly newer interval can restore proof.
+      if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
+      record(field, { fromUs: range?.[0] ?? old?.fromUs ?? 0, throughUs: range?.[1] ?? old?.throughUs ?? 0, confirmedFromUs: range?.[0] ?? 0,
+        row: range ? row : 0, ambiguous: !range && (old?.ambiguous ?? false) });
+    } else if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
     // A delayed rate must not revive a value from before the current interval.
     if (field === 'fundingRate' && Number.isFinite(next.fundingIntervalHoursUpdatedAt) && time < next.fundingIntervalHoursUpdatedAt) continue;
     if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateUpdated) next.fundingRate = null;

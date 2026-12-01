@@ -7,14 +7,25 @@ import { createPerpetualSnapshotAccumulator } from '../../web/src/perpetual-feed
 
 const now = 1_800_000_000_000;
 const filters = { ...defaultPerpetualFilters, applyNumericThresholds: false };
-const quote = (exchange, mid, extra = {}) => ({
-  exchange, symbol: exchange === 'entropy' ? 'io:SOXL' : 'SOXLUSDT', base: 'EQUITY:SOXL',
-  quoteCurrency: 'USDT', comparable: true, bid: mid - 0.01, ask: mid + 0.01, mark: mid,
-  bidAskAt: now, markAt: now, receivedAt: now, fundingRate: 0.0001, fundingIntervalHours: 8, fundingAt: now,
-  bidSourceAt: extra.bidAt ?? extra.bidAskAt ?? now, askSourceAt: extra.askAt ?? extra.bidAskAt ?? now,
-  markSourceAt: extra.markAt ?? now, equityIndexSourceAt: extra.equityIndexAt,
-  ...extra,
-});
+function quote(exchange, mid, extra = {}) {
+  const q = {
+    exchange, symbol: exchange === 'entropy' ? 'io:SOXL' : 'SOXLUSDT', base: 'EQUITY:SOXL',
+    quoteCurrency: 'USDT', comparable: true, bid: mid - 0.01, ask: mid + 0.01, mark: mid,
+    bidAskAt: now, markAt: now, receivedAt: now, fundingRate: 0.0001, fundingIntervalHours: 8, fundingAt: now, ...extra,
+  };
+  // Build the synthetic leg's field observations through the same sparse ticker decoder and merger as live quotes.
+  const packets = new Map(), market = { ...q, exchange: 'bybit' };
+  for (const [at, fields] of [
+    [q.bidAt ?? q.bidAskAt, { bid1Price: q.bid, bid1Size: 1 }], [q.askAt ?? q.bidAskAt, { ask1Price: q.ask, ask1Size: 1 }],
+    [q.markAt, { markPrice: q.mark }], [q.equityIndexAt, { indexPrice: q.equityIndex }],
+  ]) if (at !== undefined) packets.set(at, { ...packets.get(at), ...fields });
+  let current;
+  for (const [at, fields] of [...packets].sort(([a], [b]) => a - b)) {
+    const [delta] = parseMessage('bybit', { topic: 'tickers.' + q.symbol, ts: at, data: { symbol: q.symbol, ...fields } }, [market], at);
+    current = mergePerpetualQuote(current, delta, at);
+  }
+  return current?.equityEvidence ? { ...q, equityEvidence: current.equityEvidence } : q;
+}
 const snapshot = quotes => ({
   status: 'live', staleAfterMs: 30_000,
   exchanges: quotes.map(q => ({ id: q.exchange, kind: q.exchange === 'entropy' ? 'dex' : 'cex', status: 'live' })), quotes,
@@ -49,7 +60,7 @@ test('真实盘口价差可保留；变价前的指数、相差过久或已失�
   const b = quote('entropy', 200, { equityIndex: 101, equityIndexAt: now - 1 });
   assert.deepEqual(select(snapshot([a, b]), filters, now), []);
   assert.match(select.equityReviews()[0], /缺少变价后同步/);
-  const aligned = { ...b, equityIndexAt: now, equityIndexSourceAt: now };
+  const aligned = quote('entropy', 200, { equityIndex: 101, equityIndexAt: now });
   assert.equal(select(snapshot([a, aligned]), filters, now).length, 2, '盘口约差一倍，两个独立指数对当前报价的确认相符');
   assert.deepEqual(select.equityReviews(), []);
   assert.equal(select(snapshot([a, quote('gate', 112)]), filters, now).length, 2, '合法的 12% 波动保留');
@@ -104,7 +115,7 @@ test('稀疏盘口在指数之后才形成：旧指数不放行，重新确认�
   const askChanged = update(askOnly, 1_800, { ask1Price: '50', ask1Size: '1' });
   assert.deepEqual(select(snapshot([askChanged, peer]), filters, now + 1_800), [], '单边报价须核对实际采用的一边');
 
-  const legacy = { ...newBook, bidAt: undefined, askAt: undefined };
+  const legacy = { ...newBook, bidAt: undefined, askAt: undefined, equityEvidence: undefined };
   assert.deepEqual(select(snapshot([legacy, peer]), filters, now + 1_500), [], '仅有较老 bidAskAt 的旧快照不能证明指数晚于两边');
 });
 
@@ -113,7 +124,7 @@ test('标记价排名以盘口中间价复核时，两腿所有参与的买卖�
   const right = quote('gate', 100, { mark: 100, markAt: now + 5_000, bidAt: now + 6_000, askAt: now + 6_100, bidAskAt: now + 6_000, receivedAt: now + 6_100 });
   const select = createPerpetualRankingSelector(), options = { ...filters, priceMode: 'mark' };
   assert.deepEqual(select(snapshot([left, right]), options, now + 6_100), [], '两边较老的价格刚好相差五秒，但最晚的卖一超出');
-  const synchronized = { ...left, bidAt: now + 1_101, bidAskAt: now + 1_101, bidSourceAt: now + 1_101 };
+  const synchronized = quote('bybit', 100, { ...left, bidAt: now + 1_101, bidAskAt: now + 1_101 });
   assert.equal(select(snapshot([synchronized, right]), options, now + 6_100).length, 2);
 });
 
@@ -182,12 +193,17 @@ test('同一五秒帧内的股票参考和两边盘口同价重确认，浏览�
   }
   for (const base of ['BTC', 'EQUITY:SOXL']) {
     const prior = quote('gate', 100, { base, bidAt: now, askAt: now });
-    const next = { ...prior, receivedAt: now + 100, fundingAt: now + 100 };
+    const next = { ...structuredClone(prior), receivedAt: now + 100, fundingAt: now + 100 };
     if (base === 'BTC') Object.assign(next, { markAt: now + 100, bidAt: now + 100, askAt: now + 100, bidAskAt: now + 100 });
     const key = 'gate:SOXLUSDT', previous = new Map([[key, prior]]), data = snapshot([next]);
     assert.deepEqual(createPerpetualChangedPatch(data, new Map([[key, next]]), previous, [key]).patches, [], '其它标的、仅资金费确认沿用原节流');
     assert.deepEqual(createPerpetualDelta(data, previous).updates, []);
   }
+  const key = 'gate:SOXLUSDT', former = quote('gate', 100), ordinary = quote('gate', 100, { base: 'SOXL' });
+  const previous = new Map([[key, former]]);
+  const patch = q => createPerpetualChangedPatch(snapshot([q]), new Map([[key, q]]), previous, [key]).patches;
+  assert.equal(patch(ordinary)[0][1].equityEvidence, null);
+  assert.deepEqual(patch({ ...ordinary, receivedAt: now + 100 }), [], '退出每股组后的无关确认仍受节流');
 });
 
 test('Binance 时钟领先时按场所各字段的源顺序复核，迟到及缺少时间的消息不能放行旧依据', () => {
@@ -218,8 +234,9 @@ test('Binance 时钟领先时按场所各字段的源顺序复核，迟到及缺
   assert.strictEqual(step(book(1_600, 99, 101), 1_400, 0), oldIndex, '迟到的旧盘口不能覆盖当前盘口');
   const confirmed = step(index(1_800), 1_450, 2);
   assert.strictEqual(step(index(1_600, 200), 1_500, 2), confirmed, '迟到的旧指数不能覆盖新指数');
-  const unknown = step(index(null), 1_600, 0);
+  const unknown = step(index(null, 200), 1_600, 0);
   assert.strictEqual(step(index(1_750), 1_650, 0), unknown, '来源缺失以后仍拒绝比最后已知源时间早的同字段更新');
+  assert.equal(step(index(1_800), 1_675, 0).equityIndex, 200, '精确重放同一毫秒的旧快照也不能覆盖无时钟报价或恢复证明');
   step(index(1_900), 1_700, 2);
   step(index(2_300), 1_770, 2);
   step(book(2_200, 195, 205), 1_800, 2);
@@ -227,8 +244,99 @@ test('Binance 时钟领先时按场所各字段的源顺序复核，迟到及缺
   step(index(2_350), 1_900, 0);
   step(index(2_450), 1_900, 2); // Only the original source stamp changes on this frame.
   const legacy = { ...current };
-  for (const field of ['bidSourceAt', 'askSourceAt', 'equityIndexSourceAt']) delete legacy[field];
+  delete legacy.equityEvidence;
   assert.deepEqual(rankPerpetualSpreads(snapshot([legacy, peer]), filters, now + 1_900), [], '旧快照的整条消息时间不能代替三个字段的依据');
+  assert.equal(rankPerpetualSpreads(snapshot([{ ...legacy, bid: 99, ask: 101 }, peer]), filters, now + 1_900).length, 2, '旧快照的普通价差继续可用');
+});
+
+// Exercise the venue wire protocol, the collector and both materialized browser stream formats at every step.
+function replayVenue(market) {
+  const peer = quote('bybit', 100, { bidAt: now, askAt: now, equityIndex: 100, equityIndexAt: now });
+  if (market.exchange === 'bybit') peer.exchange = 'gate';
+  const markets = [market], context = {}, key = market.exchange + ':' + market.symbol;
+  const baseline = new Map(), deltaBaseline = new Map(), applyPatch = createPerpetualSnapshotAccumulator(), applyDelta = createPerpetualSnapshotAccumulator();
+  const selectPatch = createPerpetualRankingSelector(), selectDelta = createPerpetualRankingSelector();
+  const wire = value => JSON.parse(JSON.stringify(value));
+  let current, sequence = 0;
+  const full = (at, quotes) => ({ ...snapshot(quotes), generatedAt: at, schemaVersion: 1, monitorId: 'perpetual', streamId: 'venue-order', sequence });
+  const initial = full(now, [peer]);
+  applyPatch(wire(initial)); applyDelta(wire(initial)); deltaBaseline.set(peer.exchange + ':' + peer.symbol, peer);
+  return (message, received, count) => {
+    const at = now + received;
+    for (const update of parseMessage(market.exchange, message, markets, at, context)) current = mergePerpetualQuote(current, update, at);
+    sequence++;
+    const data = full(at, [peer, current]);
+    const patch = createPerpetualChangedPatch(data, new Map([[key, current]]), baseline, [key]);
+    const expected = rankPerpetualSpreads(data, filters, at);
+    assert.equal(expected.length, count, market.exchange + ' full @' + received);
+    // Funding schedule confirmations keep their ordinary 5-second pacing on sparse stock patches.
+    const ranked = rows => wire(rows.map(({ long, short, ...values }) => ({ ...values, legs: [long, short].map(q =>
+      [q.exchange, q.symbol, q.bid, q.ask, q.mark, q.equityIndex, q.bidAt, q.askAt, q.markAt, q.equityIndexAt, q.equityEvidence]) })));
+    assert.deepEqual(ranked(selectPatch(applyPatch(wire({ ...patch, baseSequence: sequence - 1 })), filters, at)), ranked(expected), market.exchange + ' patch @' + received);
+    assert.deepEqual(selectDelta(applyDelta(wire(createPerpetualDelta(data, deltaBaseline))), filters, at), wire(expected), market.exchange + ' delta @' + received);
+    assert.equal(selectPatch.equityReviews().length, count ? 0 : 1);
+    assert.deepEqual(selectDelta.equityReviews(), selectPatch.equityReviews());
+    return current;
+  };
+}
+
+for (const exchange of ['lighter', 'rh-lighter']) test(exchange + ' 实际微秒盘口、毫秒统计的重叠、确定乱序及两种抵达顺序', () => {
+  const market = { id: exchange + ':SOXL', exchange, symbol: 'SOXL', base: 'EQUITY:SOXL', marketId: 7, quoteCurrency: 'USDT' };
+  const step = replayVenue(market);
+  const book = (ms, us, bid, ask) => ({ channel: 'ticker:7', type: 'update/ticker', timestamp: now + ms + 100,
+    ticker: { s: market.symbol, last_updated_at: String((now + ms) * 1_000 + us), b: { price: bid, size: 1 }, a: { price: ask, size: 1 } } });
+  const stats = (ms, bid, ask) => ({ channel: 'market_stats:7', type: 'update/market_stats', timestamp: now + ms,
+    market_stats: { market_id: 7, symbol: market.symbol, index_price: '100', ...(bid === undefined ? {} : { best_bid_price: bid, best_ask_price: ask }) } });
+  step(stats(0, 99, 101), 0, 2);
+  const newest = step(book(1_000, 900, 199, 201), 1_100, 0);
+  assert.equal(newest.bidAt, now + 1_000, '内层盘口微秒优先于较新的外层消息时间');
+  assert.strictEqual(step(book(1_000, 400, 99, 101), 1_101, 0), newest, '同一毫秒内早 500 微秒的盘口不能回写');
+  step(stats(1_000), 1_102, 0);
+  step(stats(1_001), 1_103, 2);
+  step(stats(1_010, 199, 201), 1_110, 2);
+  step(book(2_000, 900, 99, 101), 2_100, 2);
+  const ambiguous = step(stats(2_000, 199, 201), 2_101, 0);
+  assert.equal(ambiguous.bid, 99, '保留用于显示的近价，小价差快捷路径也须等歧义解除');
+  step(book(2_000, 950, 199, 201), 2_102, 0);
+  step(stats(2_001, 99, 101), 2_103, 2);
+  step(stats(3_000, 99, 101), 3_100, 2);
+  step(book(3_000, 400, 199, 201), 3_101, 0);
+  step(book(3_000, 200, 99, 101), 3_102, 0);
+  step(stats(3_001, 199, 201), 3_103, 2);
+  const malformed = book(4_000, 0, 299, 301);
+  malformed.ticker.last_updated_at += '.5';
+  step(malformed, 4_100, 0);
+  step(stats(4_001), 4_101, 0);
+  step(stats(4_102, 299, 301), 4_102, 2);
+  const [crypto] = parseMessage(exchange, book(1_000, 400, 99, 101), [{ ...market, base: 'BTC' }], now + 1_100, {});
+  assert.equal(Object.hasOwn(crypto, 'equitySourceUs'), false);
+  assert.equal(crypto.sourceTime, now + (exchange === 'lighter' ? 1_100 : 1_000), '非股票保留原渠道的毫秒口径');
+});
+
+test('Bybit 同毫秒的分帧和同一市场行只为实际采纳的字段提供证明', () => {
+  const market = { exchange: 'bybit', symbol: 'SOXLUSDT', base: 'EQUITY:SOXL', quoteCurrency: 'USDT' }, step = replayVenue(market);
+  const packet = (ms, fields) => ({ topic: 'tickers.' + market.symbol, ts: now + ms, data: { symbol: market.symbol, ...fields } });
+  const bbo = { bid1Price: '199', bid1Size: '1', ask1Price: '201', ask1Size: '1' }, ref = { indexPrice: '100' };
+  step(packet(0, { ...bbo, bid1Price: '99', ask1Price: '101', ...ref }), 0, 2);
+  step(packet(1_000, bbo), 1_000, 0);
+  step(packet(1_000, { ...bbo, ...ref }), 1_001, 0);
+  step(packet(1_001, { ...bbo, ...ref }), 1_002, 2);
+  step(packet(1_001, { ...bbo, indexPrice: '200' }), 1_003, 0);
+  step(packet(1_002, ref), 1_004, 2);
+});
+
+test('Gate 秒级回退代表整秒，缺少源时刻和重叠的毫秒不能作顺序证明', () => {
+  const market = { exchange: 'gate', symbol: 'SOXL_USDT', base: 'EQUITY:SOXL', quoteCurrency: 'USDT' }, step = replayVenue(market);
+  const book = (ms, b, a) => ({ channel: 'futures.book_ticker', event: 'update', result: { s: market.symbol, t: now + ms, b, B: 1, a, A: 1 } });
+  const ref = (time, time_ms) => ({ channel: 'futures.tickers', event: 'update', time, time_ms, result: [{ contract: market.symbol, index_price: 100 }] });
+  step(book(0, 99, 101), 0, 2);
+  step(book(1_500, 199, 201), 1_510, 0);
+  step(ref((now + 1_000) / 1000), 1_520, 0);
+  step(ref(undefined, now + 1_600), 1_610, 0); // Same-value overlap cannot strengthen the original reference's proof.
+  step(ref((now + 2_000) / 1000), 2_010, 2);
+  step(ref(undefined), 2_020, 0);
+  step(ref((now + 2_000) / 1000), 2_030, 0);
+  step(ref((now + 3_000) / 1000), 3_010, 2);
 });
 
 test('按目录隔离标的变化，即使原股票被平台重新分类为普通合约，也保留待复核原因', async () => {

@@ -4,6 +4,7 @@
 import { AUXILIARY_BOOK_POLL_MS, RH_LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { verifiedEquityTicker } from './perpetual-equities.mjs';
+import { equitySourceWindow } from './perpetual-stream.mjs';
 export { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
 
 const RH_API = 'https://api.rh.lighter.xyz';
@@ -24,8 +25,9 @@ function timestamp(value) {
   if (number === null) return null;
   return number > 1e14 ? Math.floor(number / 1000) : number < 1e11 ? number * 1000 : number;
 }
-function quote(market, receivedAt, sourceTime, fields) {
-  return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime, transport: 'ws', ...fields };
+function quote(market, receivedAt, sourceTime, fields, venueTime = sourceTime, unit = 'ms') {
+  const equity = market.base.startsWith('EQUITY:'), range = equity ? equitySourceWindow(venueTime, unit) : null;
+  return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime: range ? Math.floor(range[0] / 1_000) : sourceTime, ...(equity ? { equitySourceUs: range } : {}), transport: 'ws', ...fields };
 }
 async function request(url, options, fetchImpl, signal) {
   const response = await fetchImpl(url, { ...options, signal: anySignal([signal], 15000) });
@@ -127,7 +129,8 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       if (sourceTime !== null && sourceTime < (context.bboTimes.get(market.id) ?? 0)) return [];
       if (sourceTime !== null) context.bboTimes.set(market.id, sourceTime);
       const side = value => price(value?.size) === null ? null : price(value?.price);
-      return [quote(market, receivedAt, sourceTime, { bid: side(payload.ticker.b), ask: side(payload.ticker.a) })];
+      const us = payload.ticker.last_updated_at ?? payload.last_updated_at;
+      return [quote(market, receivedAt, sourceTime, { bid: side(payload.ticker.b), ask: side(payload.ticker.a) }, us ?? payload.timestamp, us == null ? 'ms' : 'us')];
     }
     if (!/^market_stats:(?:all|\d+)$/.test(payload.channel ?? '') || !['subscribed/market_stats', 'update/market_stats'].includes(payload.type) || !payload.market_stats) return [];
     const stats = payload.channel === 'market_stats:all' ? Object.values(payload.market_stats) : [payload.market_stats];
@@ -147,7 +150,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       }
       // Only present price fields confirm a book. Mark/funding-only frames
       // remain partial and cannot refresh a cached price.
-      return Object.keys(fields).length ? [quote(market, receivedAt, timestamp(payload.timestamp), fields)] : [];
+      return Object.keys(fields).length ? [quote(market, receivedAt, timestamp(payload.timestamp), fields, payload.timestamp)] : [];
     });
   }
   if (exchangeId === 'entropy') {

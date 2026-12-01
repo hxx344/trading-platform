@@ -15,7 +15,7 @@ export interface PerpetualQuote {
   fundingRate: number | null; fundingIntervalHours: number | null; nextFundingAt: number | null;
   sourceTime: number | null; receivedAt: number; transport: 'ws' | 'rest';
   bidAt?: number; askAt?: number; bidAskAt?: number; markAt?: number; lastAt?: number; fundingAt?: number;
-  bidSourceAt?: number | null; askSourceAt?: number | null; markSourceAt?: number | null; equityIndexSourceAt?: number | null;
+  equityEvidence?: import('./perpetual-types.ts').EquityEvidence;
   fundingIntervalHoursUpdatedAt?: number; nextFundingAtUpdatedAt?: number;
   displayBase?: string; contractUnit?: string; collateralCurrency?: string; marketId?: number;
   historyIdentity?: string | null; comparable?: boolean; assetClass?: string | null; identitySource?: string | null; identityVerified?: boolean | null;
@@ -33,7 +33,7 @@ export interface PerpetualPatch extends Omit<PerpetualSnapshot, 'quotes'> {
 export interface PerpetualDelta extends Omit<PerpetualSnapshot, 'quotes'> { type: 'delta'; updates: PerpetualQuote[]; removed: string[] }
 
 /** A parser's partial update: the fields it carries replace older ones (by their own times). */
-export type PerpetualUpdate = Partial<PerpetualQuote> & { exchange: string; symbol: string; base: string; quoteCurrency: string };
+export type PerpetualUpdate = Partial<PerpetualQuote> & { exchange: string; symbol: string; base: string; quoteCurrency: string; equitySourceUs?: [number, number] | null };
 /** A contract from a venue's directory (discoverMarkets). */
 export interface PerpetualMarket {
   id: string; exchange: string; symbol: string; base: string; quoteCurrency: string; multiplier?: number; contractUnit?: string;
@@ -42,6 +42,7 @@ export interface PerpetualMarket {
 
 export const MAX_FUTURE_MS: number;
 export const PERPETUAL_STALE_MS: number;
+export function equitySourceWindow(value: unknown, unit?: 'ms' | 'us' | 's'): [number, number] | null;
 export function perpetualPriceIdentity(market: PerpetualMarket): string;
 export function createPerpetualPatch(snapshot: PerpetualSnapshot, previous: Map<string, PerpetualQuote>, freshnessMs?: number): PerpetualPatch;
 export function createPerpetualChangedPatch(metadata: Omit<PerpetualSnapshot, 'quotes'> | PerpetualSnapshot, quotes: Map<string, PerpetualQuote>, previous: Map<string, PerpetualQuote>, keys: Iterable<string>, freshnessMs?: number): PerpetualPatch;

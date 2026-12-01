@@ -18,6 +18,12 @@ export interface PerpetualExchange {
   missingBookCount?: number;
 }
 
+export type EquityPriceField = "bid" | "ask" | "mark" | "equityIndex";
+/** Inclusive venue-clock watermarks (µs). A positive row identifies one accepted market observation within this quote. */
+export type EquityEvidence = { sequence: number } & Partial<Record<EquityPriceField, {
+  fromUs: number; throughUs: number; confirmedFromUs: number; row: number; ambiguous: boolean;
+}>>;
+
 export interface PerpetualQuote {
   exchange: string;
   symbol: string;
@@ -40,11 +46,7 @@ export interface PerpetualQuote {
   transport: "ws" | "rest";
   bidAt?: number;
   askAt?: number;
-  /** Equity evidence on the venue clock, before bounding freshness by local receipt. */
-  bidSourceAt?: number | null;
-  askSourceAt?: number | null;
-  markSourceAt?: number | null;
-  equityIndexSourceAt?: number | null;
+  equityEvidence?: EquityEvidence;
   bidAskAt?: number;
   markAt?: number;
   fundingAt?: number;

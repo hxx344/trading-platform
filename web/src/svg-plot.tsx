@@ -5,7 +5,7 @@ import { bandPath, clampedBandY, dotsPath, inPlotDomain, linePath, plotValue } f
 
 type Row = { time: number };
 export type PlotLayer =
-  | { kind: "line"; key: string; color: string; width: number; dash?: string; opacity?: number; active?: boolean; dots?: number; step?: boolean }
+  | { kind: "line"; key: string; color: string; width: number; dash?: string; opacity?: number; active?: boolean; dots?: number; step?: boolean; filter?: string }
   | { kind: "area"; key: string; lower: string | number; fill: string; opacity?: number };
 export type PlotScales = { x: (time: number) => number; y: (value: number) => number };
 
@@ -37,7 +37,7 @@ export function nearestTimeIndex(rows: readonly Row[], target: number): number {
  * Hand-drawn SVG plot: `rows` (possibly sampled) are drawn, `hoverRows` (every record) are inspected,
  * so tooltips never land on a dropped hour. Missing values break lines and areas.
  */
-export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, yDomain, yTicks, yTick, xTick = date, layers, references = [], zones = [], margin, label, height, hover, tooltip, overlay, defs }: {
+export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, yDomain, yTicks, yTick, xTick = date, layers, references = [], zones = [], underlay, margin, label, height, hover, tooltip, overlay, defs }: {
   rows: readonly Row[];
   hoverRows?: readonly Row[];
   xDomain: readonly [number, number];
@@ -49,6 +49,7 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
   layers: readonly PlotLayer[];
   references?: readonly { y: number; color: string; dash?: string }[];
   zones?: readonly { from: number; to: number; fill: string; opacity: number }[];
+  underlay?: (scales: PlotScales, plotRect: { x: number; y: number; width: number; height: number }) => ReactNode;
   margin: { top: number; right: number; bottom: number };
   label: string;
   height: number;
@@ -129,6 +130,7 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
       <defs>{defs}<clipPath id={clip}><rect x={geometry.left} y={geometry.top - 2} width={Math.max(0, geometry.right - geometry.left)} height={geometry.bottom - geometry.top + 4}/></clipPath></defs>
       <g clipPath={`url(#${clip})`}>
       {zones.map((zone, key) => { const band = clampedBandY(zone.from, zone.to, geometry.y, geometry.top, geometry.bottom); return <rect key={key} x={geometry.left} width={Math.max(0, geometry.right - geometry.left)} y={band.y} height={band.height} fill={zone.fill} fillOpacity={zone.opacity}/>; })}
+      {underlay?.({ x: geometry.x, y: geometry.y }, { x: geometry.left, y: geometry.top, width: Math.max(0, geometry.right - geometry.left), height: geometry.bottom - geometry.top })}
       </g>
       {yTicks.map(value => { const y = geometry.y(value); return <g key={value}>
         <line x1={geometry.left} x2={geometry.right} y1={y} y2={y} stroke="var(--border)" strokeDasharray="3 5"/>
@@ -140,7 +142,7 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
       {layers.map((layer, key) => layer.kind === "area"
         ? <path key={key} data-series={layer.key} d={geometry.paths[key]} fill={layer.fill} fillOpacity={layer.opacity} stroke="none"/>
         : <g key={key} data-series={layer.key}>
-          <path d={geometry.paths[key]} fill="none" stroke={layer.color} strokeWidth={layer.width} strokeDasharray={layer.dash} strokeOpacity={layer.opacity} strokeLinecap={layer.dash ? "butt" : "round"} strokeLinejoin="round"/>
+          <path d={geometry.paths[key]} fill="none" stroke={layer.color} strokeWidth={layer.width} strokeDasharray={layer.dash} strokeOpacity={layer.opacity} filter={layer.filter} strokeLinecap={layer.dash ? "butt" : "round"} strokeLinejoin="round"/>
           {layer.dots ? <path d={geometry.dots[key]} fill="none" stroke={layer.color} strokeWidth={layer.dots * 2 + layer.width} strokeLinecap="round"/> : null}
         </g>)}
       </g>

@@ -17,6 +17,9 @@ import {
   ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry,
   type ArbTelemetryPosition,
 } from '../src/varlighter/arb-adaptive.ts';
+import {
+  capArbHistory, replayArbHistory, summarizeArbHistory, toArbReplayPair, type ArbHistoryPoint,
+} from '../src/varlighter/arb-history.ts';
 import { runBacktest } from '../src/varlighter/backtest.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import {
@@ -31,6 +34,7 @@ import {
 import { ORDER_EXPIRY_MS, createEntropyTrader, createLighterTrader, verifyEntropyAgent, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
+import { VarLighterError } from '../src/varlighter/engine.ts';
 
 const T0 = Date.parse('2026-11-30T15:00:00Z');
 const MAIN_ADDR = '0x1111111111111111111111111111111111111111';
@@ -715,6 +719,13 @@ test('runBacktest 因果步进自适应与多切片：growthMode=disabled 拦截
     { aFeeBps: 0.2, bFeeBps: 0.2 }, cfg, { aGrowthMode: 'enabled', bGrowthMode: 'enabled', aMinQuote: 10, bMinQuote: 10 },
   );
   assert.ok(normalBt.summary.trades >= 1, 'growthMode=enabled 在基差脉冲下至少完成 1 笔往返');
+  assert.ok((normalBt.adaptiveTrace?.length ?? 0) >= 2, '自适应回测应附带参数演化轨迹');
+  const plainBt = runBacktest(
+    'xyz:NVDA|entropy:NVDA', 'equity', samples, T0 - 40 * 60_000, T0,
+    DEFAULT_SYMBOL, { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 1, minNetBps: 2 },
+    { aFeeBps: 0.2, bFeeBps: 0.2 },
+  );
+  assert.equal(plainBt.adaptiveTrace, undefined, '非自适应回测不附带 adaptiveTrace');
 
   const blockedBt = runBacktest(
     'xyz:GOLD|entropy:GOLD', 'metal', samples.map(s => ({ ...s, symbol: 'xyz:GOLD|entropy:GOLD' })), T0 - 40 * 60_000, T0,
@@ -1398,4 +1409,288 @@ test('v0.142.0 去冗余收口：computeSyncedLivePairs、syncLivePairs 联动�
   assert.equal(okSyncRes.status, 200);
   assert.deepEqual(engine.live()!.settings().pairs, ['xyz:AAPL|entropy:AAPL', 'xyz:NVDA|entropy:NVDA']);
   assert.deepEqual(engine.views.arb().config.pairs, ['xyz:AAPL|entropy:AAPL', 'xyz:NVDA|entropy:NVDA']);
+});
+
+test('v0.143.0 自适应参数因果演化：replayArbHistory 因果性、capArbHistory 边界、Worker/缓存失效与 host/read-token 端点', async t => {
+  const pair = makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA'));
+  const cfg = readArbConfig({
+    enabled: true,
+    pairs: [pair.key],
+    clipUsd: 600,
+    minEntryBps: 6,
+    maxEntryBps: 80,
+    fundingWeight: 0.8,
+    maxFundingTiltBps: 3,
+    refreshSec: 300,
+  });
+
+  // 1) 构造跨时段、资金费反转、1k 盘口冲击飙升与数据缺口的严格因果样本流
+  const baseStart = Date.parse('2026-11-30T14:00:00Z');
+  const samples: Sample[] = [];
+  for (let i = 0; i < 120; i++) {
+    const t = baseStart + i * 60_000 + (i >= 90 ? 180_000 : 0); // i=90 制造 3 分钟采样断点
+    const regime = i < 40 ? 'ext' : 'rth';
+    const swing = ((i % 7) - 3) * 0.04;
+    const fundingShift = i >= 60 ? 0.00012 : -0.00012; // 前负后正，资金费倾斜应翻转方向
+    const spike1k = i >= 75 && i < 85 ? 0.12 : 0.015; // i=75..84 制造 1k 高盘口冲击
+    samples.push(sampleAt(t, 180 + swing, 180, {
+      regime,
+      aFunding: fundingShift,
+      bFunding: 0,
+      aBid1k: 180 + swing - spike1k,
+      aAsk1k: 180 + swing + spike1k,
+      bBid1k: 180 - spike1k,
+      bAsk1k: 180 + spike1k,
+    }));
+  }
+
+  // 一笔发生在末段的未来已平仓单腿赔钱记录：前段历史点不得提前吸收其 telemetryAdjBps
+  const futureClosedAt = baseStart + 100 * 60_000;
+  const closedPositions: ArbTelemetryPosition[] = [1, 2, 3, 4].map(n => ({
+    symbol: pair.key,
+    openedAt: futureClosedAt - 30_000 + n * 1_000,
+    updatedAt: futureClosedAt + n * 1_000,
+    closedAt: futureClosedAt + n * 1_000,
+    closeReason: 'single_leg',
+    singleLeg: n <= 2,
+    netUsd: -8,
+    a: { qty: 1, entryQuote: 180, exitQty: 1 },
+    b: { qty: 1, exitQty: 1 },
+    plan: { qty: 1, limit: 180 },
+    strategy: { notionalUsd: 180 },
+  }));
+
+  const replayed = replayArbHistory({
+    pair: toArbReplayPair(pair),
+    samples,
+    from: baseStart + 25 * 60_000,
+    to: samples.at(-1)!.t,
+    baselineWindowMs: 72 * 3_600_000,
+    autoWindowMs: 72 * 3_600_000,
+    minSamples: 15,
+    gapMs: 55_000,
+    gapBeforeMs: 90_000,
+    maxPoints: 240,
+    config: cfg,
+    globalCosts: { slippageBps: 1, minNetBps: 2 },
+    liveLimitsSlippageBps: 30,
+    livePerTradeUsd: 600,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 },
+    refEntryBps: 8,
+    closedPositions,
+  });
+
+  assert.ok(replayed.points.length >= 6);
+  assert.ok(replayed.summary.regimeTransitions >= 1, '应记录时段切换');
+  const earlyPoint = replayed.points.find(p => p.t < futureClosedAt && p.ready)!;
+  const latePoint = replayed.points.find(p => p.t > futureClosedAt + 10_000 && p.ready)!;
+  assert.equal(earlyPoint.telemetryAdjBps, 0, '未平仓前的历史点不得泄漏未来单腿惩罚');
+  assert.ok((latePoint.telemetryAdjBps ?? 0) > 0, '平仓之后的点应吸收 24h 遥测惩罚');
+  assert.ok(replayed.points.some(p => p.fundingTiltRichBps !== null && p.fundingTiltRichBps > 0), '前段负费差推高卖A倾斜');
+  assert.ok(replayed.points.some(p => p.fundingTiltRichBps !== null && p.fundingTiltRichBps < 0), '后段正费差反转倾斜');
+  assert.ok(replayed.points.some(p => p.clipUsd !== null && p.clipUsd < 600), '高盘口冲击时段自动缩量切片');
+  assert.ok(replayed.points.some(p => p.gapBefore === true), '3 分钟缺口之后应保留 gapBefore 标记');
+
+  // growthMode=disabled、样本不足、fees=null 受阻时不返回 failSnapshot 占位假数；clipUsd < minFloorUsd 时保留真实 breakdown
+  const disabledPair = makePair(spec('xyz', 'NVDA', { growthMode: 'disabled' }), spec('entropy', 'NVDA'));
+  for (const args of [
+    { pair: toArbReplayPair(disabledPair), minSamples: 15, fees: { aFeeBps: 0.2, bFeeBps: 0.2 } },
+    { pair: toArbReplayPair(pair), minSamples: 999, fees: { aFeeBps: 0.2, bFeeBps: 0.2 } },
+    { pair: toArbReplayPair(pair), minSamples: 15, fees: null },
+  ]) {
+    const blockedReplay = replayArbHistory({
+      pair: args.pair,
+      samples,
+      from: baseStart + 25 * 60_000,
+      to: samples.at(-1)!.t,
+      baselineWindowMs: 72 * 3_600_000,
+      autoWindowMs: 72 * 3_600_000,
+      minSamples: args.minSamples,
+      gapMs: 55_000,
+      gapBeforeMs: 90_000,
+      maxPoints: 240,
+      config: cfg,
+      globalCosts: { slippageBps: 1, minNetBps: 2 },
+      liveLimitsSlippageBps: 30,
+      livePerTradeUsd: 600,
+      fees: args.fees,
+      refEntryBps: 8,
+      closedPositions: [],
+    });
+    assert.ok(blockedReplay.points.every(p => !p.ready && p.entryBpsRich === null && p.clipUsd === null && p.costFloorBps === null));
+  }
+  const minFloorPair = makePair(spec('xyz', 'NVDA', { minQuote: 200 }), spec('entropy', 'NVDA', { minQuote: 200 }));
+  const floorReplay = replayArbHistory({
+    pair: toArbReplayPair(minFloorPair),
+    samples,
+    from: baseStart + 25 * 60_000,
+    to: samples.at(-1)!.t,
+    baselineWindowMs: 72 * 3_600_000,
+    autoWindowMs: 72 * 3_600_000,
+    minSamples: 15,
+    gapMs: 55_000,
+    gapBeforeMs: 90_000,
+    maxPoints: 240,
+    config: readArbConfig({ ...cfg, clipUsd: 50 }),
+    globalCosts: { slippageBps: 1, minNetBps: 2 },
+    liveLimitsSlippageBps: 30,
+    livePerTradeUsd: 50,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 },
+    refEntryBps: 8,
+    closedPositions: [],
+  });
+  const floorPt = floorReplay.points.find(p => p.costFloorBps !== null)!;
+  assert.equal(floorPt.ready, false);
+  assert.ok(floorPt.entryBpsRich !== null && floorPt.clipUsd === 50);
+
+  // 2) capArbHistory 边界（limit=0 / limit=1 / 多切换迫使中间 gapBefore 点被丢弃并向后传播）
+  assert.deepEqual(capArbHistory(replayed.points, 0), []);
+  assert.equal(capArbHistory(replayed.points, 1).length, 1);
+  assert.equal(capArbHistory(replayed.points, 1)[0]!.t, replayed.points.at(-1)!.t);
+  const gapSynthetic: ArbHistoryPoint[] = Array.from({ length: 12 }, (_, idx) => ({
+    ...replayed.points[0]!,
+    t: baseStart + idx * 60_000,
+    entryBpsRich: 10 + idx,
+    regime: idx % 2 === 0 ? 'rth' : 'ext',
+    ready: true,
+    ...(idx === 5 ? { gapBefore: true as const } : {}),
+  }));
+  const capped = capArbHistory(gapSynthetic, 4);
+  assert.equal(capped.length, 4);
+  assert.equal(capped.some(p => p.t === baseStart + 5 * 60_000), false, '索引 5 在多切换下应被抽稀丢弃');
+  assert.ok(capped.some(p => p.t > baseStart + 5 * 60_000 && p.gapBefore === true), '被丢弃中间点的 gapBefore 须传播到下一个保留点');
+  const sumCheck = summarizeArbHistory(gapSynthetic);
+  assert.equal(sumCheck.deltaEntryRich, 11);
+
+  // 3) 真实临时库 Worker、points=0、400 参数校验、目录变更缓存失效、host 路由与 read-token 权限
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-arb-hist-worker-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  let clock = samples.at(-1)!.t + 5_000;
+  let xyzGrowthMode: 'enabled' | 'disabled' = 'enabled';
+  let xyzFeeRate = 0.00045;
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 1, minNetBps: 2 },
+    symbols: {},
+    confirmed: ['xyz:NVDA|entropy:NVDA'],
+    combos: ['xyz|entropy', 'var|rh'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...cfg }, clock);
+  store.addSamples(samples);
+
+  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input instanceof Request ? input.url : input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (url.includes('variational.io')) {
+      return Response.json({ listings: [{ ticker: 'NVDA', name: 'NVIDIA', mark_price: '180' }] });
+    }
+    if (url.includes('/orderBookDetails')) {
+      return Response.json({
+        code: 200,
+        order_book_details: [{ symbol: 'NVDA', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', taker_fee: '0', mark_price: '180' }],
+      });
+    }
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        {
+          universe: [{ name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: dex === 'xyz' ? xyzGrowthMode : 'enabled' }],
+          collateralToken: 0,
+        },
+        [{ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' }],
+      ]);
+    }
+    if (body.type === 'userFees') return Response.json({ userCrossRate: String(xyzFeeRate) });
+    return Response.json({});
+  };
+  const fakeSock = (): SocketLike => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} });
+  const engine = createVarLighterEngine({
+    store,
+    now: () => clock,
+    fetchImpl: fetchImpl as typeof fetch,
+    connect: () => fakeSock(),
+  });
+  await engine.pollVar(new AbortController().signal);
+  await engine.refreshCatalog(new AbortController().signal, 'rh');
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+  // arbView().candidates[].spark 随快照累积填充
+  const view0 = engine.views.arb();
+  assert.ok((view0.candidates.find(c => c.key === pair.key)?.spark?.length ?? 0) >= 1);
+
+  let stopped = false;
+  const loopPromise = engine.loop({
+    stopped: () => stopped,
+    pause: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 20))),
+  });
+  await new Promise(resolve => setTimeout(resolve, 35));
+
+  try {
+    const [w1, w2] = await Promise.all([
+      engine.views.arbHistory(pair.key, '4', '120'),
+      engine.views.arbHistory(pair.key, '4', '120'),
+    ]);
+    assert.deepEqual(w2, w1, '并发同窗口 arbHistory 应去重且完全一致');
+    assert.ok(w1.points.length >= 2);
+    assert.equal(w1.symbol, pair.key);
+
+    const zeroPts = await engine.views.arbHistory(pair.key, '4', '0');
+    assert.deepEqual(zeroPts.points, []);
+    assert.ok(zeroPts.summary.totalPoints >= 2, 'points=0 时仍保留 summary 统计');
+
+    // 目录切换 growthMode 后缓存应立刻失效
+    xyzGrowthMode = 'disabled';
+    await engine.refreshCatalog(new AbortController().signal, 'xyz');
+    const afterDisabled = await engine.views.arbHistory(pair.key, '4', '120');
+    assert.equal(afterDisabled.current.ready, false);
+    assert.ok(afterDisabled.points.every(p => p.entryBpsRich === null));
+
+    xyzGrowthMode = 'enabled';
+    await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+    // P1 回归：arbHistoryViewAsync await worker 期间目录切换为 disabled，返回后不得把旧 enabled 快照回写污染 arbSnapshots
+    const pendingHist = engine.views.arbHistory(pair.key, '4', '120');
+    xyzGrowthMode = 'disabled';
+    await engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await pendingHist;
+    assert.equal(engine.views.arb().candidates.find(c => c.key === pair.key)?.adaptive?.ready, false, 'await 完成后实时快照仍保持最新 disabled 拦截状态');
+    xyzGrowthMode = 'enabled';
+    await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+    // host.ts 路由与参数校验（未知配对 / 已知 Var 腿拒绝 / hours & points 边界）
+    const holder = { engine, error: null };
+    const views = varLighterViews(holder);
+    const okRes = await routePage(views, { method: 'GET', path: 'arb/history', query: [['symbol', pair.key], ['hours', '4'], ['points', '60']], body: undefined }, () => {});
+    assert.equal(okRes.status, 200);
+    const badExtra = await routePage(views, { method: 'GET', path: 'arb/history', query: [['symbol', pair.key], ['foo', '1']], body: undefined }, () => {});
+    assert.equal(badExtra.status, 400);
+    for (const badH of ['0', '1.5', '169']) {
+      const res = await routePage(views, { method: 'GET', path: 'arb/history', query: [['symbol', pair.key], ['hours', badH]], body: undefined }, () => {});
+      assert.equal(res.status, 400, `hours=${badH} 应返回 400`);
+    }
+    for (const badP of ['-1', '1.5', '361']) {
+      const res = await routePage(views, { method: 'GET', path: 'arb/history', query: [['symbol', pair.key], ['points', badP]], body: undefined }, () => {});
+      assert.equal(res.status, 400, `points=${badP} 应返回 400`);
+    }
+    await assert.rejects(
+      () => engine.views.arbHistory('var:NVDA|rh:NVDA', '4'),
+      (err: unknown) => err instanceof VarLighterError && err.code === 'invalid_params',
+      '已知含 Var 腿配对须以 invalid_params 拒绝',
+    );
+    await assert.rejects(
+      () => engine.views.arbHistory('xyz:UNKNOWN|entropy:UNKNOWN', '4'),
+      (err: unknown) => err instanceof VarLighterError && err.code === 'unknown_symbol',
+    );
+    assert.equal(readTokenScope(new URL('http://localhost/api/varlighter/arb/history?symbol=a&hours=24&points=120')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb/history?symbol=a&hours=24&points=120')), true);
+    assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb/history?symbol=a&extra=1')), false);
+  } finally {
+    stopped = true;
+    await loopPromise;
+    engine.close();
+  }
 });

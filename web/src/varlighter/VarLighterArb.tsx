@@ -1,14 +1,15 @@
 // 自适应套利页签（#/varlighter/arb，docs/dexspread.md 第 37 节）：
 // 基于 0xde2f5bdd 策略（双腿并发保护 IOC、0 挂单、资金费非对称倾斜、快回归过冲平仓、分档切片、growthMode 10× 费率拦截）
 // 展示自适应实时参数、实盘切片/成交质量遥测与因果步进回测。
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, LoaderCircle, Play, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { ArbConfig } from '../../../src/varlighter/arb-adaptive.ts';
-import type { ArbCandidateView, ArbView, BacktestView, StateView } from '../../../src/varlighter/views.ts';
+import type { ArbCandidateView, ArbSparkPoint, ArbView, BacktestView, StateView } from '../../../src/varlighter/views.ts';
+import { ArbAdaptivePanel, ArbBacktestTraceChart, ArbMiniSpark } from './ArbAdaptivePanel.tsx';
 import { Badge, EquityChart, Metric, useWrite } from './parts.tsx';
 import {
   ARB_ADVANCED_KEYS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
@@ -50,7 +51,24 @@ export function VarLighterArb({
   const [advOpen, setAdvOpen] = useState(false);
   const [btSymbol, setBtSymbol] = useState('');
   const [btHours, setBtHours] = useState(72);
-  const [btResult, setBtResult] = useState<{ symbol: string; view: BacktestView } | null>(null);
+  const [btResult, setBtResult] = useState<{ symbol: string; view: BacktestView; config: ArbConfig } | null>(null);
+  const [selectedVizKey, setSelectedVizKey] = useState('');
+  const [hydratedSparks, setHydratedSparks] = useState<Record<string, ArbSparkPoint[]>>({});
+  const arbTuningSig = data
+    ? JSON.stringify([
+        data.config,
+        data.livePerTradeUsd,
+        data.liveSlippageBps,
+        data.candidates.map(c => `${c.key}:${c.a.growthMode ?? ''}:${c.b.growthMode ?? ''}:${c.feeRoundTripBps ?? ''}`),
+      ])
+    : '';
+  useEffect(() => {
+    setHydratedSparks({});
+  }, [arbTuningSig]);
+  const handleSparkHydrated = useCallback((sym: string, spark: ArbSparkPoint[]) => {
+    setHydratedSparks(prev => ({ ...prev, [sym]: spark }));
+  }, []);
+  const vizPanelRef = useRef<HTMLDivElement | null>(null);
   const btWrite = useWrite();
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
@@ -87,6 +105,14 @@ export function VarLighterArb({
     setBtSymbol(prev => {
       if (prev && data.candidates.some(c => c.key === prev)) return prev;
       return data.candidates[0]!.key;
+    });
+    setSelectedVizKey(prev => {
+      if (prev && data.candidates.some(c => c.key === prev)) return prev;
+      const preferred = data.candidates.find(c => c.arbSelected && c.adaptive?.ready)
+        ?? data.candidates.find(c => c.arbSelected)
+        ?? data.candidates.find(c => c.adaptive?.ready)
+        ?? data.candidates[0]!;
+      return preferred.key;
     });
   }, [data?.candidates]);
 
@@ -162,6 +188,7 @@ export function VarLighterArb({
             diverged: false,
           };
         });
+        setHydratedSparks({});
         void Promise.all([live.refresh(), onStateChanged()]);
         const syncHint = supportsSync && syncLivePairs ? (savedCfg.enabled ? '，已同步实盘白名单' : '，模块未启用未新增白名单') : '';
         return `自适应套利参数已保存（${savedCfg.enabled ? '已启用' : '已关闭'}，入选 ${savedCfg.pairs.length} 个配对${syncHint}）`;
@@ -183,12 +210,13 @@ export function VarLighterArb({
 
   const runBacktest = (targetSymbol: string) => {
     if (!targetSymbol || !parsed.ok) return;
+    const submittedConfig = parsed.value;
     setBtSymbol(targetSymbol);
     void btWrite.run(
       'backtest',
-      () => api<BacktestView>(`${ARB_PATH}/backtest`, { body: { symbol: targetSymbol, hours: btHours, config: parsed.value }, timeoutMs: 125_000 }),
+      () => api<BacktestView>(`${ARB_PATH}/backtest`, { body: { symbol: targetSymbol, hours: btHours, config: submittedConfig }, timeoutMs: 125_000 }),
       result => {
-        setBtResult({ symbol: targetSymbol, view: result });
+        setBtResult({ symbol: targetSymbol, view: result, config: submittedConfig });
         return `已完成 ${targetSymbol} 近 ${btHours} 小时因果步进自适应回测（${result.summary.trades} 笔）`;
       },
     );
@@ -367,6 +395,20 @@ export function VarLighterArb({
       </div>
     </section>
 
+    <div ref={vizPanelRef}>
+      <ArbAdaptivePanel
+        candidates={data.candidates}
+        selectedKey={selectedVizKey}
+        onSelectKey={setSelectedVizKey}
+        config={data.config}
+        livePerTradeUsd={data.livePerTradeUsd}
+        liveSlippageBps={data.liveSlippageBps}
+        regimeNames={data.regimeNames}
+        onExpired={onExpired}
+        onSparkHydrated={handleSparkHydrated}
+      />
+    </div>
+
     <section className="panel" aria-label="自适应配对面板">
       <div className="panel-heading">
         <h2>配对自适应面板</h2>
@@ -389,7 +431,7 @@ export function VarLighterArb({
       </div>
 
       {sortedCandidates.length ? (
-        <div className="vl-table">
+        <div className="vl-table vl-arb-cand-table">
           <table>
             <thead>
               <tr>
@@ -411,6 +453,10 @@ export function VarLighterArb({
                 const aGrowth = growthModeLabel(row.a.growthMode);
                 const bGrowth = growthModeLabel(row.b.growthMode);
                 const isExpanded = expandedKey === row.key;
+                const isInspected = selectedVizKey === row.key;
+                const rowWithSpark = (!row.spark || row.spark.length < 2) && hydratedSparks[row.key]?.length
+                  ? { ...row, spark: hydratedSparks[row.key] }
+                  : row;
                 const statusBadge = !adapt
                   ? <Badge>计算中</Badge>
                   : adapt.ready
@@ -450,6 +496,7 @@ export function VarLighterArb({
                         <small>
                           {adapt ? `出场 ${bps(adapt.exitBpsRich)} / ${bps(adapt.exitBpsCheap)} · 止损 ${plain(adapt.stopBps, 0)}` : '—'}
                         </small>
+                        <ArbMiniSpark row={rowWithSpark} />
                       </td>
                       <td className="num">
                         {data.config.openMode === 'sequential' ? '顺序（实盘配置）' : adapt ? `${plain(adapt.iocSlippageBps)} bps` : '—'}
@@ -481,6 +528,16 @@ export function VarLighterArb({
                       </td>
                       <td>
                         <div className="vl-actions">
+                          <button
+                            type="button"
+                            className={`button ${isInspected ? 'primary' : 'secondary'}`}
+                            onClick={() => {
+                              setSelectedVizKey(row.key);
+                              vizPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                            }}
+                          >
+                            演化
+                          </button>
                           <button type="button" className="button secondary" onClick={() => setExpandedKey(isExpanded ? null : row.key)}>
                             {isExpanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />} 明细
                           </button>
@@ -570,6 +627,23 @@ export function VarLighterArb({
               拦截分布：{Object.entries(btResult.view.summary.blocked).sort((x, y) => y[1] - x[1]).slice(0, 6).map(([k, n]) => `${k} ${n} 次`).join(' · ')}
             </p>
           ) : null}
+          {btResult.view.adaptiveTrace && btResult.view.adaptiveTrace.length >= 2 ? (() => {
+            const btCand = data.candidates.find(c => c.key === btResult.symbol);
+            const btMinFloor = btCand ? Math.max(15, Math.ceil(btCand.a.minQuote * 1.2), Math.ceil(btCand.b.minQuote * 1.2)) : 15;
+            return (
+              <ArbBacktestTraceChart
+                symbol={btResult.symbol}
+                trace={btResult.view.adaptiveTrace}
+                from={btResult.view.from}
+                to={btResult.view.to}
+                config={btResult.config}
+                livePerTradeUsd={btResult.config.clipUsd}
+                liveSlippageBps={Math.max(btResult.config.maxIocSlippageBps, stateView.settings.global.slippageBps)}
+                minFloorUsd={btMinFloor}
+                regimeNames={data.regimeNames}
+              />
+            );
+          })() : null}
         </div>
       ) : (
         <TableEmpty>点击上方任意候选行「回测」或在工具栏选择配对运行因果步进回测。</TableEmpty>

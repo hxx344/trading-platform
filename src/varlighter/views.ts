@@ -4,6 +4,7 @@ import type { KeyVenue } from '../dex/keys.ts';
 import type { CurveCoverage, EquityPoint } from './account-curves.ts';
 import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade, AccountVenue } from './accounts.ts';
 import type { AdaptiveSnapshot, ArbConfig, ArbTelemetry } from './arb-adaptive.ts';
+import type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint } from './arb-history.ts';
 import type { BacktestResult } from './backtest.ts';
 import type { ScalpResult } from './scalp.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
@@ -720,6 +721,28 @@ export interface OrderBenchView {
 }
 
 // ---- 自适应套利（#/varlighter/arb，docs/dexspread.md 第 37 节） ----
+export type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint } from './arb-history.ts';
+
+export interface ArbHistoryView {
+  symbol: string;
+  name: string;
+  now: number;
+  hours: number;
+  from: number;
+  to: number;
+  refreshSec: number;
+  evalStepMs: number;
+  openMode: ArbConfig['openMode'];
+  windowHours: number;
+  sampleCount: number;
+  telemetryTrades24h: number;
+  note: string;
+  current: AdaptiveSnapshot;
+  configBounds: ArbConfigBounds;
+  summary: ArbHistorySummary;
+  points: ArbHistoryPoint[];
+}
+
 export interface ArbCandidateView {
   key: string;
   symbol: string;
@@ -747,6 +770,7 @@ export interface ArbCandidateView {
   bFundingHourly: number | null;
   baseline: BaselineView | null;
   adaptive: AdaptiveSnapshot | null;
+  spark?: ArbSparkPoint[];
   telemetry: ArbTelemetry;
   openClips: number;
   openNotionalUsd: number;

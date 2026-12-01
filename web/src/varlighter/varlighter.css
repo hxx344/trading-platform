@@ -317,3 +317,146 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-ready-check{border-top:0}
 @media (max-width:1100px){.vl-arb-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:650px){.vl-arb-grid{grid-template-columns:minmax(0,1fr)}.vl-arb-mode{width:100%;flex-direction:column;align-items:stretch}.vl-arb-mode select{max-width:100%;width:100%}}
+
+/* 自适应参数量化示波器（ArbAdaptivePanel.tsx，全量采用 tokens.css 变量与零内联 style） */
+.vl-arb-viz{
+  --gauge-accent:var(--accent);
+  --gauge-emerald:var(--emerald);
+  --gauge-purple:var(--chart-5);
+  --gauge-warning:var(--warning);
+  --gauge-muted:var(--text-tertiary);
+  background:
+    radial-gradient(ellipse at 12% 0%,var(--accent-subtle),transparent 52%),
+    radial-gradient(ellipse at 88% 0%,var(--emerald-soft),transparent 48%),
+    var(--surface-2);
+  border-color:var(--surface-5);
+  box-shadow:var(--panel-highlight),var(--shadow-md);
+  overflow:hidden;
+}
+.vl-arb-viz-top{display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-bottom:1px solid var(--surface-4);background:var(--surface-1)}
+.vl-arb-viz-headline{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.vl-arb-viz-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.vl-arb-viz-title h2{margin:0;font-size:.9375rem;font-weight:650;color:var(--text-primary);letter-spacing:.01em}
+.vl-arb-viz-title .vl-badge{margin-left:0}
+.vl-arb-viz-icon{color:var(--accent)}
+.vl-arb-viz-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.vl-arb-pair-rail{display:flex;flex-wrap:wrap;gap:6px;max-width:100%}
+.vl-arb-pair-pill{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;
+  border:1px solid var(--surface-5);border-radius:var(--radius-sm);
+  background:var(--surface-2);color:var(--text-secondary);
+  font-size:.75rem;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease;
+  max-width:100%;
+}
+.vl-arb-pair-pill:hover{background:var(--surface-3);color:var(--text-primary)}
+.vl-arb-pair-pill.active{border-color:var(--accent);background:var(--accent-subtle);color:var(--text-primary)}
+.vl-arb-pair-pill small{color:var(--text-tertiary);font-size:.6875rem}
+.vl-arb-pair-pill em{font-style:normal;font-family:var(--font-mono);font-size:.6875rem;color:var(--accent)}
+.vl-arb-dot{width:7px;height:7px;border-radius:var(--radius-circle);background:var(--off);flex-shrink:0}
+.vl-arb-dot.ok{background:var(--emerald);box-shadow:0 0 8px var(--emerald)}
+.vl-arb-dot.warn{background:var(--warning)}
+.vl-arb-dot.bad{background:var(--error)}
+.vl-arb-viz-alert{padding:10px 14px 0}
+.vl-arb-hud-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:12px 14px}
+.vl-arb-gauge{
+  display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0;
+  padding:10px 10px 9px;border:1px solid var(--surface-4);border-radius:var(--radius-md);
+  background:var(--surface-1);box-shadow:var(--panel-highlight);text-align:center;
+}
+.vl-arb-gauge.tone-accent{border-top:2px solid var(--accent)}
+.vl-arb-gauge.tone-emerald{border-top:2px solid var(--emerald)}
+.vl-arb-gauge.tone-purple{border-top:2px solid var(--chart-5)}
+.vl-arb-gauge.tone-warning{border-top:2px solid var(--warning)}
+.vl-arb-gauge-title{font-size:.75rem;font-weight:500;color:var(--text-secondary);max-width:100%;overflow-wrap:anywhere}
+.vl-arb-gauge-ring{position:relative;width:124px;height:74px;display:flex;align-items:flex-end;justify-content:center}
+.vl-arb-gauge-ring svg{position:absolute;inset:0;width:124px;height:74px;overflow:visible}
+.vl-arb-gauge-center{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;line-height:1.1;padding-bottom:6px;max-width:74px}
+.vl-arb-gauge-center strong{font-family:var(--font-mono);font-size:.875rem;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text-primary)}
+.vl-arb-cand-table th,.vl-arb-cand-table td{padding:8px 8px}
+.vl-arb-cand-table td .vl-actions{gap:4px;padding:0;flex-wrap:nowrap}
+.vl-arb-cand-table td .vl-actions .button{padding:4px 8px;font-size:.75rem;min-height:28px}
+.vl-arb-gauge-center span{font-size:.625rem;color:var(--text-tertiary);margin-top:2px}
+.vl-arb-gauge-sub{font-size:.6875rem;color:var(--text-tertiary);line-height:1.45;overflow-wrap:anywhere}
+
+/* 公式拆解能量条 */
+.vl-arb-formula{
+  margin:0 14px 12px;padding:10px 12px;
+  border:1px solid var(--surface-4);border-radius:var(--radius-md);
+  background:var(--surface-1);display:flex;flex-direction:column;gap:8px;
+}
+.vl-arb-formula-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px}
+.vl-arb-formula-title{display:inline-flex;align-items:center;gap:6px;font-size:.75rem;font-weight:600;color:var(--text-secondary)}
+.vl-arb-formula-title svg{color:var(--accent)}
+.vl-arb-formula-badge{padding:2px 8px;border-radius:var(--radius-pill);background:var(--accent-subtle);color:var(--accent);font-size:.6875rem;font-weight:600}
+.vl-arb-formula-badge.blocked{background:var(--error-soft);color:var(--error)}
+.vl-arb-formula-body{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 14px}
+.vl-arb-formula-lane,.vl-arb-formula-tilt{display:flex;flex-direction:column;gap:5px;min-width:0}
+.vl-arb-formula-labels{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 8px;font-size:.6875rem;color:var(--text-secondary)}
+.vl-arb-formula-labels b{font-family:var(--font-mono);color:var(--text-primary)}
+.vl-arb-formula-parts{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 8px;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
+.vl-arb-formula-parts .dot{display:inline-block;width:6px;height:6px;border-radius:var(--radius-circle)}
+.vl-arb-formula-parts .dot.book{background:var(--chart-2)}
+.vl-arb-formula-parts .dot.fee{background:var(--accent)}
+.vl-arb-formula-parts .dot.slip{background:var(--warning)}
+.vl-arb-formula-parts .dot.net{background:var(--emerald)}
+.vl-arb-formula-parts .dot.stat{background:var(--info)}
+.vl-arb-formula-parts .dot.tel{background:var(--error)}
+.vl-arb-formula-parts .dot.imp{background:var(--chart-5)}
+.vl-arb-energy-svg,.vl-arb-tilt-svg{display:block;width:100%;overflow:hidden}
+
+/* 示波器三轨区域 */
+.vl-arb-viz-canvas{display:flex;flex-direction:column;gap:10px;padding:0 14px 12px}
+.vl-arb-viz-loading{display:flex;align-items:center;justify-content:center;gap:8px;min-height:180px;color:var(--text-secondary);font-size:.8125rem}
+.vl-arb-tracks{display:flex;flex-direction:column;gap:10px;min-width:0}
+.vl-arb-track-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0}
+.vl-arb-track{
+  border:1px solid var(--surface-4);border-radius:var(--radius-md);
+  background:var(--surface-0);padding:8px 10px 4px;min-width:0;
+}
+.vl-arb-track-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 10px;margin-bottom:4px}
+.vl-arb-track-head strong{font-size:.75rem;font-weight:600;color:var(--text-secondary)}
+.vl-arb-legend-inline{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:.6875rem;color:var(--text-tertiary)}
+.vl-arb-legend-inline span{display:inline-flex;align-items:center;gap:4px}
+.vl-arb-legend-inline .sw{display:inline-block;width:12px;height:0;border-top:2px solid var(--text-tertiary)}
+.vl-arb-legend-inline .sw.accent{border-color:var(--accent)}
+.vl-arb-legend-inline .sw.emerald{border-color:var(--emerald)}
+.vl-arb-legend-inline .sw.warning{border-color:var(--warning)}
+.vl-arb-legend-inline .sw.purple{border-color:var(--chart-5)}
+.vl-arb-legend-inline .sw.info{border-color:var(--info)}
+.vl-arb-legend-inline .sw.error{border-color:var(--error)}
+.vl-arb-legend-inline .sw.muted{border-color:var(--chart-2)}
+.vl-arb-legend-inline .sw.dashed{border-top-style:dashed}
+.vl-arb-legend-inline .sw.glow{box-shadow:0 0 6px currentColor}
+.vl-arb-legend-inline .sw.blocked{height:8px;width:10px;border:1px solid var(--error-border);background:var(--error-soft)}
+.vl-arb-plot-box{width:100%;min-width:0}
+.vl-arb-plot-box.tall{height:220px}
+.vl-arb-plot-box.mid{height:145px}
+.vl-arb-plot-box.low{height:138px}
+
+/* 行内火花线与尾部摘要 */
+.vl-arb-spark-cell{display:inline-flex;flex-direction:column;align-items:flex-end;gap:2px;margin-top:4px}
+.vl-arb-spark-svg,.vl-arb-spark-bar{display:block;border-radius:3px;background:var(--surface-0);border:1px solid var(--surface-4);padding:1px}
+.vl-arb-spark-delta{font-size:.625rem;color:var(--text-tertiary);font-family:var(--font-mono)}
+.vl-arb-viz-footer{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.vl-arb-viz-stats{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:.6875rem;color:var(--text-secondary)}
+.vl-arb-viz-stats b{font-family:var(--font-mono);color:var(--text-primary)}
+.vl-arb-viz-note{margin:0;font-size:.6875rem;color:var(--text-tertiary);line-height:1.5}
+.vl-arb-viz-bt{margin-top:12px;border-top:1px solid var(--surface-4);padding-top:8px}
+.vl-arb-viz-bt .panel-heading h3{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:.8125rem;font-weight:600;color:var(--text-primary)}
+
+@media (max-width:1100px){
+  .vl-arb-hud-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .vl-arb-formula-body{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:900px){
+  .vl-arb-track-pair{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:650px){
+  .vl-arb-hud-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:10px}
+  .vl-arb-gauge{padding:8px 6px}
+  .vl-arb-gauge-ring{transform:scale(.92)}
+  .vl-arb-formula{margin:0 10px 10px}
+  .vl-arb-viz-canvas{padding:0 10px 10px}
+  .vl-arb-plot-box.tall{height:190px}
+  .vl-arb-plot-box.mid,.vl-arb-plot-box.low{height:132px}
+}

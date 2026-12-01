@@ -1,7 +1,8 @@
 // 单标的回测（docs/varlighter.md 第 6 节）：用已采集的对齐样本按时间重放，与模拟盘同一套基线、开平仓与风控规则。
 // 基线在每个样本判断之后才把该样本计入，不看未来；from 之前的样本只用来预热基线。
 import { computeAdaptiveParams, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
-import { bothLive, parsePairKey, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
+import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
+import { bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, symbolStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 
@@ -21,6 +22,8 @@ export interface BacktestResult {
   trades: ClosedTrade[]; open: Position | null;
   /** 每笔平仓后的累计净盈亏。 */ equity: { t: number; net: number }[];
   summary: BacktestSummary;
+  /** 自适应回测模式下因果步进重算的参数演化轨迹（其余模式不返回）。 */
+  adaptiveTrace?: ArbHistoryPoint[];
 }
 
 /** Send the whole equity period at display resolution, retaining both endpoints and chronological bucket extremes. */
@@ -98,6 +101,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
   const telemetryRecords: ArbTelemetryPosition[] = [];
   let cachedAdaptive: AdaptiveSnapshot | null = null;
   let lastAdaptiveAt = -Infinity;
+  const adaptiveTrace: ArbHistoryPoint[] = [];
 
   for (const sample of samples) {
     if (sample.t > to) break;
@@ -147,6 +151,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             const regimeStats = stats.find(item => item.regime === sample.regime) ?? null;
             const allStats = stats.at(-1) ?? null;
             const telemetry = summarizeArbTelemetry(telemetryRecords, symbol, sample.t - 86_400_000, sample.t);
+            const prevAdaptive = cachedAdaptive;
             cachedAdaptive = computeAdaptiveParams({
               config: adaptive, pair, regime: sample.regime, stats: regimeStats, allStats,
               minSamples: global.minSamples, fees, globalCosts: { slippageBps: global.slippageBps, minNetBps: global.minNetBps },
@@ -155,6 +160,14 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
               telemetry, previous: cachedAdaptive, now: sample.t,
             });
             lastAdaptiveAt = sample.t;
+            const spread = spreadOf(sample, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
+            adaptiveTrace.push(adaptivePointFromSnapshot({
+              snap: cachedAdaptive,
+              medianBps: baseline?.median ?? null,
+              richDeviation: baseline && spread ? Math.round((spread.sellA - baseline.median) * 100) / 100 : null,
+              cheapDeviation: baseline && spread ? Math.round((baseline.median - spread.buyA) * 100) / 100 : null,
+              smoothed: Boolean(prevAdaptive?.ready && cachedAdaptive.breakdown !== null && prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback),
+            }));
           }
           const lastOpenAt = openClips.reduce((max, item) => Math.max(max, item.pos.openedAt), -Infinity);
           const clipSpacingOk = openClips.length === 0 || sample.t - lastOpenAt >= adaptive.clipCooldownSec * 1_000;
@@ -258,6 +271,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
       avgHoldMinutes: trades.length ? sum(trade => trade.closedAt - trade.openedAt) / trades.length / 60_000 : null,
       maxDrawdownUsd: maxDrawdown, openMarkUsd, openMarkEstimated, openMarkVarSource, alignedSamples, alignedOpens, unknownDecisionSamples, evaluated, blocked, reasons,
     },
+    ...(adaptive ? { adaptiveTrace: capArbHistory(adaptiveTrace, 240) } : {}),
   };
 }
 

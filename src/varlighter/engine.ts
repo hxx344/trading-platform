@@ -16,6 +16,8 @@ import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, 
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
 import { EntropyExecStream } from './entropy-exec.ts';
 import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
+import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
+import { capArbHistory, minOrderFloorUsd, replayArbHistory, toArbReplayPair, toArbSparkPoint } from './arb-history.ts';
 import { createLeadTester } from './lead-streams.ts';
 import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
@@ -40,12 +42,12 @@ import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, ve
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
-import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig } from './arb-adaptive.ts';
+import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -350,6 +352,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   })();
   let arbConfigRev = 0;
   const arbSnapshots = new Map<string, { at: number; configRev: number; settingsRev: number; snapshot: AdaptiveSnapshot }>();
+  const ARB_SPARK_MAX = 36;
+  const arbSparkRing = new Map<string, ArbSparkPoint[]>();
+  function recordArbSpark(key: string, snapshot: AdaptiveSnapshot): void {
+    const pt = toArbSparkPoint(snapshot);
+    const ring = arbSparkRing.get(key) ?? [];
+    if (ring.length && ring.at(-1)!.t === pt.t) ring[ring.length - 1] = pt;
+    else {
+      ring.push(pt);
+      if (ring.length > ARB_SPARK_MAX) ring.splice(0, ring.length - ARB_SPARK_MAX);
+    }
+    arbSparkRing.set(key, ring);
+  }
   if (!store.state(ENTROPY_FEE_DEFAULT_MIGRATED_KEY)) {
     const tMigrate = now();
     let applied = false;
@@ -750,6 +764,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     onFinished: (position, committedCooldown) => {
       cooldown = committedCooldown;
       arbSnapshots.delete(position.symbol);
+      arbSparkRing.delete(position.symbol);
+      historyEpochByPair.set(position.symbol, (historyEpochByPair.get(position.symbol) ?? 0) + 1);
+      for (const [id, entry] of arbHistoryCache) if (entry.key === position.symbol) arbHistoryCache.delete(id);
       updateDepth();
       syncPrivateStreams();
       // 余额与持仓变了：下一轮循环马上重读账户，不等每分钟一次的轮询。
@@ -892,7 +909,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const commitLiveSettings = (body: unknown) => {
     const hadXyz = accountReads.has('xyz');
     const next = liveCall(trader => trader.update(body, key => pairsByKey.has(key) || parsePairKey(key) !== null));
-    arbSnapshots.clear();
+    clearArbCaches();
     syncPrivateStreams();
     queueActiveBaselines();
     if (!hadXyz && xyzConfigured()) scheduleImmediateAccountsRefresh();
@@ -1055,6 +1072,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       now: time,
     });
     arbSnapshots.set(pair.key, { at: time, configRev: arbConfigRev, settingsRev: settings.revision, snapshot });
+    recordArbSpark(pair.key, snapshot);
     return snapshot;
   }
   /**
@@ -1124,7 +1142,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     pairs = sortPairs(built);
     pairsByKey = new Map(pairs.map(pair => [pair.key, pair]));
-    arbSnapshots.clear();
+    clearArbCaches();
     pushPairs = new Map();
     for (const pair of pairs) {
       if (pair.identity === 'mismatch' || !isLive(pair.a.venue) || !isLive(pair.b.venue)) continue;
@@ -1862,6 +1880,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (historyCache.size) {
         for (const [id, entry] of historyCache) if (changed.has(entry.key)) historyCache.delete(id);
       }
+      if (arbHistoryCache.size) {
+        for (const [id, entry] of arbHistoryCache) if (changed.has(entry.key)) arbHistoryCache.delete(id);
+      }
     }
     for (const sample of samples) {
       const counted = recent.get(sample.symbol);
@@ -1882,6 +1903,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   async function pruneSamples(time: number, stopped: () => boolean): Promise<void> {
     while (!stopped() && store.pruneSamples(time, PRUNE_BATCH) === PRUNE_BATCH) await new Promise(resolve => setImmediate(resolve));
     historyCache.clear();
+    arbHistoryCache.clear();
     historyEpochAll++;
     store.pruneEvents(time);
     store.pruneAccountSnapshots(time);
@@ -2194,6 +2216,280 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const pointsLimit = pointsRaw === undefined || pointsRaw === null || pointsRaw === '' ? 1500 : Number(pointsRaw);
     if (!Number.isInteger(pointsLimit) || pointsLimit < 0 || pointsLimit > 1500) reject('invalid_points', '点数须为 0 到 1500 之间的整数');
     return { pair, hours, pointsLimit };
+  }
+
+  type ArbHistoryCached = Pick<ArbHistoryView, 'points' | 'summary' | 'sampleCount' | 'evalStepMs' | 'telemetryTrades24h'>;
+  const arbHistoryCache = new Map<string, { key: string; from: number; expires: number; value: ArbHistoryCached }>();
+  const arbHistoryInflight = new Map<string, Promise<ArbHistoryCached>>();
+  function clearArbCaches(): void {
+    arbSnapshots.clear();
+    arbSparkRing.clear();
+    arbHistoryCache.clear();
+    historyEpochAll++;
+  }
+  function serializeArbClosed(pairKey: string, closedPositions: readonly LivePosition[]): { closed: ArbTelemetryPosition[]; sig: string } {
+    const closed: ArbTelemetryPosition[] = [];
+    let maxClosedAt = 0;
+    let orderCount = 0;
+    for (const pos of closedPositions) {
+      if (pos.symbol !== pairKey || pos.strategy?.arb !== true) continue;
+      maxClosedAt = Math.max(maxClosedAt, pos.closedAt ?? pos.updatedAt);
+      orderCount += pos.orders?.length ?? 0;
+      closed.push({
+        symbol: pos.symbol,
+        openedAt: pos.openedAt,
+        updatedAt: pos.updatedAt,
+        closedAt: pos.closedAt,
+        closeReason: pos.closeReason,
+        singleLeg: pos.singleLeg,
+        netUsd: pos.netUsd,
+        a: { qty: pos.a.qty, entryQuote: pos.a.entryQuote, exitQty: pos.a.exitQty },
+        b: { qty: pos.b.qty, exitQty: pos.b.exitQty },
+        plan: { qty: pos.plan.qty, limit: pos.plan.limit },
+        ...(pos.orders ? {
+          orders: pos.orders.map(o => ({ role: o.role, filledQty: o.filledQty, slippageBps: o.slippageBps, confirmAt: o.confirmAt })),
+        } : {}),
+        ...(pos.strategy ? { strategy: { notionalUsd: pos.strategy.notionalUsd } } : {}),
+      });
+    }
+    return { closed, sig: `${closed.length}:${maxClosedAt}:${orderCount}` };
+  }
+  function arbHistoryCacheId(
+    pair: PairInfo, hours: number, pointsLimit: number, fees: LegFees | null,
+    liveLimitsSlippageBps: number, livePerTradeUsd: number, refEntryBps: number, closedSig: string,
+  ): string {
+    return JSON.stringify([
+      pair.key, hours, pointsLimit, pair.kind, pair.ratio,
+      pair.a.market.growthMode ?? null, pair.b.market.growthMode ?? null,
+      pair.a.market.minQuote, pair.b.market.minQuote,
+      fees?.aFeeBps ?? null, fees?.bFeeBps ?? null,
+      arbConfigRev, settings.revision, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, closedSig,
+    ]);
+  }
+  function cacheArbHistoryValue(
+    id: string, key: string, from: number, span: number, loadWindowMs: number, time: number,
+    firstSampleAt: number | null, firstInRangeAt: number | null, nextAt: number | null,
+    value: ArbHistoryCached, hadHit: boolean,
+  ): ArbHistoryCached {
+    const expires = Math.min(
+      (firstSampleAt ?? Infinity) + span + loadWindowMs,
+      (firstInRangeAt ?? Infinity) + span,
+      nextAt !== null ? nextAt - 1 : Infinity,
+      time + VAR_POLL_MS,
+    );
+    if (!hadHit && arbHistoryCache.size >= 16) arbHistoryCache.delete(arbHistoryCache.keys().next().value!);
+    arbHistoryCache.set(id, { key, from, expires, value });
+    return value;
+  }
+  function parseArbHistoryArgs(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown) {
+    const key = upgradeKey(String(keyRaw ?? ''));
+    const pair = key ? pairOf(key) : undefined;
+    if (!pair) return reject('unknown_symbol', '不是当前采集中的配对（或该场所组合未开启）');
+    if (!isLive(pair.a.venue) || !isLive(pair.b.venue)) {
+      return reject('invalid_params', '自适应套利参数演化仅支持双实时行情流配对');
+    }
+    let hours = 24;
+    if (hoursRaw !== undefined && hoursRaw !== null && hoursRaw !== '') {
+      const raw = String(hoursRaw);
+      if (!/^\d{1,4}$/.test(raw)) return reject('invalid_hours', '时长须为 1 到 168 小时的整数');
+      hours = Number(raw);
+      if (!Number.isInteger(hours) || hours < 1 || hours > 168) return reject('invalid_hours', '时长须为 1 到 168 小时的整数');
+    }
+    let pointsLimit = 240;
+    if (pointsRaw !== undefined && pointsRaw !== null && pointsRaw !== '') {
+      const raw = String(pointsRaw);
+      if (!/^\d{1,4}$/.test(raw)) return reject('invalid_points', '点数须为 0 到 360 之间的整数');
+      pointsLimit = Number(raw);
+      if (!Number.isInteger(pointsLimit) || pointsLimit < 0 || pointsLimit > 360) return reject('invalid_points', '点数须为 0 到 360 之间的整数');
+    }
+    return { pair, hours, pointsLimit };
+  }
+  function arbHistorySync(
+    pair: PairInfo, hours: number, pointsLimit: number, time: number,
+    closedPositions: readonly LivePosition[], fees: LegFees | null,
+    liveLimitsSlippageBps: number, livePerTradeUsd: number, refEntryBps: number,
+  ): ArbHistoryCached {
+    const span = hours * 3_600_000, from = time - span;
+    const baselineWindowMs = settings.global.windowHours * 3_600_000;
+    const autoWindowMs = Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
+    const loadWindowMs = Math.max(baselineWindowMs, autoWindowMs);
+    const { closed, sig } = serializeArbClosed(pair.key, closedPositions);
+    const id = arbHistoryCacheId(pair, hours, pointsLimit, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, sig);
+    const hit = arbHistoryCache.get(id);
+    if (hit && from >= hit.from && time <= hit.expires) return hit.value;
+    const samples = store.samples(pair.key, from - loadWindowMs, time);
+    const livePair = bothLive(pair.key);
+    const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
+    const gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
+    const replayed = replayArbHistory({
+      pair: toArbReplayPair(pair),
+      samples,
+      from,
+      to: time,
+      baselineWindowMs,
+      autoWindowMs,
+      minSamples: settings.global.minSamples,
+      gapMs,
+      gapBeforeMs,
+      maxPoints: pointsLimit,
+      config: arbConfig,
+      globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+      liveLimitsSlippageBps,
+      livePerTradeUsd,
+      fees,
+      refEntryBps,
+      closedPositions: closed,
+    });
+    const next = store.samplesAfter(pair.key, time, 1)[0];
+    const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
+    const value: ArbHistoryCached = {
+      points: replayed.points,
+      summary: replayed.summary,
+      sampleCount: replayed.sampleCount,
+      evalStepMs: replayed.evalStepMs,
+      telemetryTrades24h,
+    };
+    return cacheArbHistoryValue(id, pair.key, from, span, loadWindowMs, time, replayed.firstSampleAt, replayed.firstInRangeAt, next?.t ?? null, value, Boolean(hit));
+  }
+  async function arbHistoryAsync(
+    pair: PairInfo, hours: number, pointsLimit: number, time: number,
+    closedPositions: readonly LivePosition[], fees: LegFees | null,
+    liveLimitsSlippageBps: number, livePerTradeUsd: number, refEntryBps: number,
+  ): Promise<ArbHistoryCached> {
+    const span = hours * 3_600_000, from = time - span;
+    const baselineWindowMs = settings.global.windowHours * 3_600_000;
+    const autoWindowMs = Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
+    const loadWindowMs = Math.max(baselineWindowMs, autoWindowMs);
+    const { closed, sig } = serializeArbClosed(pair.key, closedPositions);
+    const id = arbHistoryCacheId(pair, hours, pointsLimit, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, sig);
+    const hit = arbHistoryCache.get(id);
+    if (hit && from >= hit.from && time <= hit.expires) return hit.value;
+    if (!looping || store.file === ':memory:') {
+      return arbHistorySync(pair, hours, pointsLimit, time, closedPositions, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
+    }
+    const active = arbHistoryInflight.get(id);
+    if (active) return active;
+    const startAllEpoch = historyEpochAll;
+    const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
+    const startConfigRev = arbConfigRev;
+    const startSettingsRev = settings.revision;
+    const startLiveRev = liveSettingsRevision;
+    const livePair = bothLive(pair.key);
+    const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
+    const gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
+    const job: ArbHistoryJob = {
+      file: store.file,
+      pair: toArbReplayPair(pair),
+      from,
+      to: time,
+      baselineWindowMs,
+      autoWindowMs,
+      minSamples: settings.global.minSamples,
+      gapMs,
+      gapBeforeMs,
+      maxPoints: pointsLimit,
+      config: arbConfig,
+      globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+      liveLimitsSlippageBps,
+      livePerTradeUsd,
+      fees,
+      refEntryBps,
+      closedPositions: closed,
+    };
+    const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
+    const promise = new Promise<ArbHistoryCached>((resolve, fail) => {
+      const worker = new Worker(new URL('./arb-history-worker.ts', import.meta.url), { workerData: job, env: {}, execArgv: [] });
+      historyWorkers.add(worker);
+      let result: ArbHistoryWorkerResult | undefined, timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, HISTORY_WORKER_TIMEOUT_MS);
+      timer.unref?.();
+      worker.once('message', msg => { result = msg as ArbHistoryWorkerResult; });
+      worker.once('error', error => {
+        clearTimeout(timer);
+        historyWorkers.delete(worker);
+        fail(error);
+      });
+      worker.once('exit', code => {
+        clearTimeout(timer);
+        historyWorkers.delete(worker);
+        if (timedOut) return fail(new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'));
+        if (code === 0 && result) {
+          const value: ArbHistoryCached = {
+            points: result.points,
+            summary: result.summary,
+            sampleCount: result.sampleCount,
+            evalStepMs: result.evalStepMs,
+            telemetryTrades24h,
+          };
+          const fresh = startAllEpoch === historyEpochAll
+            && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
+            && startConfigRev === arbConfigRev
+            && startSettingsRev === settings.revision
+            && startLiveRev === liveSettingsRevision;
+          resolve(fresh
+            ? cacheArbHistoryValue(id, pair.key, from, span, loadWindowMs, time, result.firstSampleAt, result.firstInRangeAt, result.nextAt, value, Boolean(hit))
+            : value);
+          return;
+        }
+        fail(new Error('自适应参数演化加载未完成'));
+      });
+    }).finally(() => { if (arbHistoryInflight.get(id) === promise) arbHistoryInflight.delete(id); });
+    arbHistoryInflight.set(id, promise);
+    return promise;
+  }
+  async function arbHistoryViewAsync(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): Promise<ArbHistoryView> {
+    const { pair, hours, pointsLimit } = parseArbHistoryArgs(keyRaw, hoursRaw, pointsRaw);
+    const time = now();
+    const from = time - hours * 3_600_000;
+    const fees = feesOf(pair);
+    const limits = liveTrader?.settings().limits;
+    const liveLimitsSlippageBps = limits?.slippageBps ?? settings.global.slippageBps;
+    const livePerTradeUsd = limits?.perTradeUsd ?? arbConfig.clipUsd;
+    const refEntryBps = storedOf(pair.key).entryBps;
+    const closedAll = store.liveClosed(400);
+    const arbClosed = closedAll.filter(item => item.strategy?.arb === true);
+    // await worker 前先同步固定此刻完整快照与配置边界，避免 await 返回后用过期 pair/arbClosed 覆写 live arbSnapshots（P1 修复）。
+    const current = arbSnapshotFor(pair, time, false, arbClosed);
+    const configBounds: ArbConfigBounds = {
+      minEntryBps: arbConfig.minEntryBps,
+      maxEntryBps: arbConfig.maxEntryBps,
+      minExitBps: arbConfig.minExitBps,
+      maxExitBps: arbConfig.maxExitBps,
+      minIocSlippageBps: arbConfig.minIocSlippageBps,
+      maxIocSlippageBps: arbConfig.maxIocSlippageBps,
+      clipUsd: arbConfig.clipUsd,
+      livePerTradeUsd,
+      liveSlippageBps: liveLimitsSlippageBps,
+      maxPairNotionalUsd: arbConfig.maxPairNotionalUsd,
+      maxClipsPerPair: arbConfig.maxClipsPerPair,
+      clipStepBps: arbConfig.clipStepBps,
+      maxFundingTiltBps: arbConfig.maxFundingTiltBps,
+      minFloorUsd: minOrderFloorUsd(pair),
+      openMode: arbConfig.openMode,
+    };
+    const refreshSec = arbConfig.refreshSec;
+    const openMode = arbConfig.openMode;
+    const windowHours = Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS);
+    const data = await arbHistoryAsync(pair, hours, pointsLimit, time, arbClosed, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
+    return {
+      symbol: pair.key,
+      name: pair.name,
+      now: time,
+      hours,
+      from,
+      to: time,
+      refreshSec,
+      evalStepMs: data.evalStepMs,
+      openMode,
+      windowHours,
+      sampleCount: data.sampleCount,
+      telemetryTrades24h: data.telemetryTrades24h,
+      note: '按当时已到达样本与已平仓自适应成交因果重放；1k 盘口冲击取自历史样本，合约费率与 growthMode 状态按当前目录口径评估。',
+      current,
+      configBounds,
+      summary: data.summary,
+      points: data.points,
+    };
   }
 
   function buildSymbolView(pair: PairInfo, hours: number, pointsLimit: number, time: number, history: History): SymbolView {
@@ -2515,7 +2811,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         syncStreams(); rebuildPairs();
         if (!accountReads.has('xyz') && xyzConfigured()) scheduleImmediateAccountsRefresh();
       }
-      arbSnapshots.clear();
+      clearArbCaches();
       updateDepth();
       queueActiveBaselines();
       return settings;
@@ -2924,6 +3220,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         bFundingHourly: sample?.bFunding ?? pair.b.market.fundingHourly,
         baseline: baseline ? { median: baseline.median, sigma: baseline.sigma, samples: baseline.samples, regime: baseline.regime, fallback: baseline.fallback } : null,
         adaptive,
+        spark: arbSparkRing.get(pair.key)?.slice(-24) ?? [],
         telemetry,
         openClips: clips.length,
         openNotionalUsd: openClipNotional,
@@ -3001,7 +3298,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
     arbConfig = next;
     arbConfigRev++;
-    arbSnapshots.clear();
+    clearArbCaches();
     updateDepth();
     syncPrivateStreams();
     queueActiveBaselines();
@@ -3067,7 +3364,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
-      arb: arbView, arbConfig: updateArbConfig, arbBacktest,
+      arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
       entropyCostSync: () => entropyCost.sync(true),
       lead: (options?: { compact?: boolean; fetchCatalog?: boolean }) => leadTester.view(options),

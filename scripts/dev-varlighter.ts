@@ -115,11 +115,26 @@ function varFields(market: Market, t: number): LegFields {
   return { At: t, Mark: mid, Index: null, Funding: varHourly(VAR_FUNDING_ANNUAL(market)), Bid0: mid - h, Ask0: mid + h, Bid1k: mid - h1k, Ask1k: mid + h1k, Bid100k: mid - h100k, Ask100k: mid + h100k,
     BidRx: null, AskRx: null, RxAt: null, BidTk: null, AskTk: null, TkAt: null, TkQty: null, TkReceivedAt: null };
 }
-function liveFields(market: Market, venue: LiveVenue, t: number): LegFields {
-  const mid = liveMid(market, venue, step(market, t).price, t), h = half(mid, crypto(market) ? 1 : 3);
-  return { At: t, Mark: mid, Index: mid, Funding: crypto(market) ? 0.0000125 : 0.000005, Bid0: mid - h, Ask0: mid + h, Bid1k: mid - h * 1.2, Ask1k: mid + h * 1.2, Bid100k: mid - h * 3, Ask100k: mid + h * 3,
-    BidRx: mid - h, AskRx: mid + h, RxAt: t, BidTk: null, AskTk: null, TkAt: null, TkQty: null, TkReceivedAt: null };
-}
+const liveFields = (market: Market, venue: LiveVenue, t: number): LegFields => {
+  const mid = liveMid(market, venue, step(market, t).price, t);
+  const spreadScale = 1 + 0.55 * (0.5 + 0.5 * Math.sin(t / 10_800_000 + (venue === 'xyz' ? 1.1 : 0.3)));
+  const h = half(mid, (crypto(market) ? 1 : 3) * spreadScale);
+  // 随时间模拟盘口冲击峰值与资金费率正负反转，使自适应阈值/倾斜/切片缩量可观
+  const impactWave = 1.2 + 2.4 * Math.max(0, Math.sin(t / 7_200_000 + (market.symbol === 'NVDA' ? 0.5 : 1.7)));
+  const fundingBase = crypto(market) ? 0.0000125 : 0.000018;
+  const venueTilt = venue === 'xyz'
+    ? Math.sin(t / 14_400_000) * 0.000045
+    : venue === 'entropy'
+      ? -Math.cos(t / 18_000_000) * 0.000025
+      : 0;
+  return {
+    At: t, Mark: mid, Index: mid, Funding: fundingBase + venueTilt,
+    Bid0: mid - h, Ask0: mid + h,
+    Bid1k: mid - h * impactWave, Ask1k: mid + h * impactWave,
+    Bid100k: mid - h * (impactWave + 2.2), Ask100k: mid + h * (impactWave + 2.2),
+    BidRx: mid - h, AskRx: mid + h, RxAt: t, BidTk: null, AskTk: null, TkAt: null, TkQty: null, TkReceivedAt: null,
+  };
+};
 const legFields = (leg: Leg, t: number) => { const market = bySymbol.get(leg.symbol)!; return leg.venue === 'var' ? varFields(market, t) : liveFields(market, leg.venue, t); };
 function sampleOf([a, b]: [Leg, Leg], t: number): Sample {
   const prefixed = (side: 'a' | 'b', fields: LegFields) => Object.fromEntries(Object.entries(fields).map(([key, value]) => [`${side}${key}`, value]));
@@ -221,6 +236,22 @@ const now = Date.now();
     ]),
     symbol: 'xyz:NVDA|entropy:NVDA', openMode: 'parallel_ioc',
     strategy: { notionalUsd: 273.15, entrySpread: 9.8, entryBaseline: 0.2, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true },
+  });
+  store.saveLive({
+    ...liveTrade('preview-live-arb-2', 28_800_000, liveLeg('xyz', 'xyz:NVDA', 'buy', 1.4, 181.62, 181.92), liveLeg('entropy', 'io:NVDA', 'sell', 1.4, 181.88, 181.9), -0.18, false, 'stop', '', [
+      { role: 'openA', leg: 'a', venue: 'xyz', side: 'buy', clientId: 10035, qty: 1.4, filledQty: 1.4, expectedPrice: 181.55, limitPrice: 181.9, avgPrice: 181.62, slippageBps: 3.85, signalAt: now - 28_800_000, sentAt: now - 28_799_990, ackAt: now - 28_799_860, confirmAt: now - 28_799_860, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+      { role: 'openB', leg: 'b', venue: 'entropy', side: 'sell', clientId: 10036, qty: 1.4, filledQty: 1.4, expectedPrice: 181.94, limitPrice: 181.5, avgPrice: 181.88, slippageBps: 3.3, signalAt: now - 28_800_000, sentAt: now - 28_799_990, ackAt: now - 28_799_850, confirmAt: now - 28_799_850, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+    ]),
+    symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_cheap', openMode: 'parallel_ioc',
+    strategy: { notionalUsd: 254.27, entrySpread: 11.4, entryBaseline: 0.1, entryRegime: 'ext', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true },
+  });
+  store.saveLive({
+    ...liveTrade('preview-live-arb-3', 14_400_000, liveLeg('xyz', 'xyz:AAPL', 'sell', 1.2, 228.4, 228.35), liveLeg('entropy', 'io:AAPL', 'buy', 0, 0, 0), -0.11, true, 'single_leg', '', [
+      { role: 'openA', leg: 'a', venue: 'xyz', side: 'sell', clientId: 10037, qty: 1.2, filledQty: 1.2, expectedPrice: 228.42, limitPrice: 228.1, avgPrice: 228.4, slippageBps: 0.88, signalAt: now - 14_400_000, sentAt: now - 14_399_990, ackAt: now - 14_399_870, confirmAt: now - 14_399_870, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+      { role: 'openB', leg: 'b', venue: 'entropy', side: 'buy', clientId: 10038, qty: 1.2, filledQty: 0, expectedPrice: 228.12, limitPrice: 228.32, avgPrice: null, slippageBps: null, signalAt: now - 14_400_000, sentAt: now - 14_399_990, ackAt: now - 14_399_860, confirmAt: now - 14_399_860, confirmSource: 'sync', status: '未成交：价格已离开限价', submitTransport: 'ws' },
+    ]),
+    symbol: 'xyz:AAPL|entropy:AAPL', openMode: 'parallel_ioc',
+    strategy: { notionalUsd: 274.08, entrySpread: 10.6, entryBaseline: 0.3, entryRegime: 'ext', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true },
   });
   store.setState(LIVE_EXEC_KEY, DEFAULT_LIVE_EXEC, now);
   store.setState(LIVE_SKIP_STATS_KEY, { day: Math.floor(now / 86_400_000) * 86_400_000, total: 14, byReason: { '实时价差已缩窄': 9, '价格已越过限价': 5 } }, now);

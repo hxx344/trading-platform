@@ -41,6 +41,7 @@ export interface VarLighterViews {
   liveDismiss(body: unknown): unknown;
   liveResume(): unknown;
   arb(): unknown;
+  arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
   arbConfig(body: unknown): Promise<unknown> | unknown;
   arbBacktest(body: unknown): Promise<unknown> | unknown;
   entropyCost(from: string | null, to: string | null, limit: string | null): unknown;
@@ -101,6 +102,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveDismiss: body => engine().views.liveDismiss(body),
     liveResume: () => engine().views.liveResume(),
     arb: () => engine().views.arb(),
+    arbHistory: (symbol, hours, points) => engine().views.arbHistory(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     arbConfig: body => engine().views.arbConfig(body),
     arbBacktest: body => engine().views.arbBacktest(body),
     entropyCost: (from, to, limit) => engine().views.entropyCost(from, to, limit),
@@ -155,6 +157,14 @@ function parseAccountsQuery(query: URLSearchParams): { trades?: string | null; f
     if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `账户查询包含未知参数 ${key.slice(0, 40)}`);
   }
   return { trades: query.get('trades'), funding: query.get('funding'), points: query.get('points'), live: query.get('live') };
+}
+
+function parseArbHistoryQuery(query: URLSearchParams): { symbol: string | null; hours: string | null; points: string | null } {
+  const allowed = new Set(['symbol', 'hours', 'points']);
+  for (const key of query.keys()) {
+    if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `自适应参数历史查询包含未知参数 ${key.slice(0, 40)}`);
+  }
+  return { symbol: query.get('symbol'), hours: query.get('hours'), points: query.get('points') };
 }
 
 function parseLeadAnalyzeQuery(query: URLSearchParams): { body: Record<string, unknown>; events: number; series: number } {
@@ -224,6 +234,10 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body) };
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
     if (method === 'GET' && path === 'arb') return { status: 200, body: views.arb() };
+    if (method === 'GET' && path === 'arb/history') {
+      const q = parseArbHistoryQuery(query);
+      return { status: 200, body: await views.arbHistory(q.symbol, q.hours, q.points) };
+    }
     if (method === 'POST' && path === 'arb/config') return { status: 200, body: await views.arbConfig(body) };
     if (method === 'POST' && path === 'arb/backtest') return { status: 200, body: await views.arbBacktest(body) };
     if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit')) };

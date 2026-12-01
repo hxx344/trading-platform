@@ -1630,3 +1630,21 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 - **回测与接口**：[backtest.ts](../src/varlighter/backtest.ts) 对 `ArbConfig` 严格按时间因果推进（先决策后入窗），[engine.ts](../src/varlighter/engine.ts) `arbBacktest` 与 `backtest` / `scalpBacktest` 共用单槽 `runReplay` 与 110 秒超时。[host.ts](../src/dex/host.ts) 新增 `GET /api/varlighter/arb`（录入 [read-token.ts](../src/read-token.ts) `portfolio` 作用域：空查询、`noFetch`、512 KiB 上限）、`POST /api/varlighter/arb/config` 与 `POST /api/varlighter/arb/backtest`；[ipc.ts](../src/dex/ipc.ts) 为 `arb/backtest` 启用 `120_000 ms` `DEX_BACKTEST_TIMEOUT_MS` 及 `504 dex_timeout`。
 - **回滚约束（回滚版本 `v0.140.0`）**：SQLite 表结构未改，`v0.140.0` 可忽略新状态键；但**回滚前必须先平清全部 `xyz` 实盘持仓并结清所有未决切片**（否则旧版 `bindingProblem` 会将含 `xyz` 持仓置为 `stuck`，且旧 `settle` 在 `b.qty > 0 && a.qty === 0` 时会误结清）。审查详情见 [2026-12-01-dexspread-xyz-adaptive-arb.md](reviews/2026-12-01-dexspread-xyz-adaptive-arb.md)。
+
+## 38. 实盘准备与自适应套利去冗余收口（v0.142.0，R3，回滚版本 v0.141.0）
+
+### 38.1 单一实盘风控基准与向后兼容隐藏字段
+
+- **单一风控来源**：[engine.ts](../src/varlighter/engine.ts) 新增 `liveRiskGlobal()`，当服务挂载 `liveTrader` 时，在 `strategyProblem`、`tradeDecision` 与 `gateOf` 中将 `settings.global` 里的 `maxOpenPositions`、`maxTotalNotionalUsd`、`dailyLossLimitUsd` 放宽为 `Number.MAX_SAFE_INTEGER`，由 [live.ts](../src/varlighter/live.ts) `liveSettings.limits`（单笔名义上限、同时持有笔数、当日亏损上限、对冲滑点）及余额/杠杆硬校验统一裁决，避免两套重叠限额二次截断或出现「全局 1 美元亏损先拦截、实盘 20 美元未生效」的冲突。
+- **保留历史暂停兜底与无损回滚**：`liveRiskGlobal()` 完整保留 `settings.global.paused`（仍在实盘与策略链路最前级立即生效），且 `readiness()` 中 `limits` 条目改为直接汇总 `liveTrader.settings().limits`。前端 `globalRequest` 与 `globalBaseFields` 在页面上收口为「基线与成本参数」，隐藏上述 3 项旧风控及常规暂停开关，保存时仍通过旧全局值回传保留字段，仅当服务端 `global.paused === true` 时在页内展示解除暂停警告与按钮，确保回滚到 `v0.141.0` 时旧配置语义无损兼容。
+
+### 38.2 白名单一步联动、并发原子性与执行口径收敛
+
+- **`syncLivePairs` 联动**：[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts) 导出 `computeSyncedLivePairs(currentLivePairs, prevArbPairs, nextArbPairs, nextEnabled, isNormalEnabled)`：开启自适应时自动将新增配对并入 `liveSettings.pairs`；取消勾选且未在「总览」开启普通策略的配对同步移出实盘白名单，普通策略仍启用的配对予以保留；关闭自适应模块时不提前把新选配对写入实盘白名单。[host.ts](../src/dex/host.ts) 将 `POST /api/varlighter/arb/config` 改为 `await views.arbConfig(body)`，[engine.ts](../src/varlighter/engine.ts) 校验可选布尔参数 `syncLivePairs`（不落盘进 `arbConfig`）并交由内部 `applyLiveSettings` 执行 Hyperliquid 代理授权核验（复用第 34/37 节并发保护）后，通过 `arbConfigSaveSeq` 与 `beforeCommit: () => assertArbDepthLimit(next)` 原子提交——核验失败、腿数超限或被更新保存取代时返回 `400` / `409 superseded`，绝不污染 `liveSettings.pairs`。
+- **冲突暴露与死选项收敛**：[views.ts](../src/varlighter/views.ts) 在 `ArbView` 补充 `liveMaxOpen`、`liveDailyLossUsd`、`liveOpenLegASlippageBps`，`StateRow` 与 `LiveCandidate` 补充 `arb?: boolean`；`readiness()` 计入纯 `arbConfig` 启用配对（补齐 `v0.141.0` 遗留条目）。`sequential` 模式下，自适应页隐藏仅对 `parallel_ioc` 生效的 `minIocSlippageBps`/`maxIocSlippageBps`，并在候选表列明「顺序（实盘配置）」，实盘页标明 `firstLeg` 与 `openLegASlippageBps` 仅顺序模式生效。
+- **纯化自适应统计**：`arbSnapshotFor()` 与 `arbView()`（含 `summary`、候选行 24 小时执行遥测及自适应阈值计算）统一按 `strategy?.arb === true` 过滤自适应活跃切片与近 400 笔自适应已平仓成交，不混入普通实盘信号仓位。
+
+### 38.3 核对与回滚
+
+- **验证范围**：`test/dex-arb-adaptive.test.ts` 新增 `computeSyncedLivePairs` 纯函数、400 非法参数、`syncLivePairs` 不落盘、HL 代理拒绝/关闭与 409 并发隔离（不污染 `liveSettings.pairs`）、`liveRiskGlobal()` 单一风控与 `global.paused` 兜底、`arbView` 纯化统计与 `readiness()` 验证；`test/dex-spread-hotpath.test.ts` 更新为验证旧全局 `dailyLossLimitUsd` 不越权拦截而由 `liveSettings.limits.dailyLossUsd` 统一拦截；`web/test/varlighter-arb-form.test.mjs` 与 `web/test/varlighter-form.test.mjs` 验证表单校验拆分与旧字段透传兼容。
+- **回滚约束（回滚版本 `v0.141.0`）**：`arbConfig`、`settings` 与 `liveSettings` 键结构与 `v0.141.0` 完全兼容，未改 SQLite 表结构，可直接降级至 `v0.141.0` 并恢复旧页面与双边风控逻辑。审查详情见 [2026-12-01-dexspread-dedup-ready-arb.md](reviews/2026-12-01-dexspread-dedup-ready-arb.md)。

@@ -101,6 +101,7 @@ export interface StateRow {
   /** 两腿每小时资金费率（小数，多头付费为正）。 */ aFunding: number | null; bFunding: number | null;
   /** 两腿手续费（基点，手动值或目录费率）；取不到为 null（不开仓）。 */ aFeeBps: number | null; bFeeBps: number | null;
   /** v0.114.0 起；旧服务没有这个字段。 */ gate?: GateView | null;
+  /** 已纳入自适应套利且模块启用时为 true（v0.142.0 起）。 */ arb?: boolean;
   /** 基线还在后台预热（服务刚启动或刚改了基线窗口）：baseline 暂时为 null，不是样本不足。v0.114.0 起。 */ baselineWarming?: boolean;
 }
 export interface OrphanRow {
@@ -161,7 +162,7 @@ export interface TicksView { leg: string; columns: ['t', 'bid', 'ask']; rows: [n
 /** 到线信号的一页（第 30 节）：next 是本页最后一条的 id，读完为 null。 */
 export interface SignalsView { symbol: string | null; rows: SignalRecord[]; next: number | null; retentionDays: number }
 /** 实盘页（docs/dexspread.md 第 13 节）：设置、凭据是否已录入（不含任何凭据内容）、持仓、成交与事件。 */
-export interface LiveCandidate { key: string; symbol: string; a: LegRef; b: LegRef; /** 总览里是否启用了这个配对（实盘还要求启用）。 */ enabled: boolean }
+export interface LiveCandidate { key: string; symbol: string; a: LegRef; b: LegRef; /** 总览里是否启用了这个配对（实盘还要求启用）。 */ enabled: boolean; /** 已纳入自适应套利且模块启用时为 true（v0.142.0 起）。 */ arb?: boolean }
 /** 一笔未结束的实盘持仓按最新样本的估值与它的平仓线（v0.114.0 起）。 */
 export interface LivePositionMark {
   /** 估值所用样本的时刻；没有样本为 null。 */ at: number | null;
@@ -774,6 +775,9 @@ export interface ArbView {
   liveHalt: string | null;
   livePerTradeUsd: number;
   liveSlippageBps: number;
+  liveMaxOpen?: number;
+  liveDailyLossUsd?: number;
+  liveOpenLegASlippageBps?: number;
   hlAccountMode: string | null;
   hlSharedMargin: boolean;
   xyzComboEnabled: boolean;

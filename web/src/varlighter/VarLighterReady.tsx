@@ -10,7 +10,7 @@ import type { CatalogEntry, ReadinessView, StateView, VenueStatus } from '../../
 import { Badge, useWrite } from './parts.tsx';
 import { VarLighterLive } from './VarLighterLive.tsx';
 import {
-  COMBO_OPTIONS, EMPTY_PAIR_FORM, IDENTITY_LABELS, KIND_OPTIONS, VARLIGHTER_BASE, VENUE_OPTIONS, age, bytesPerDay, comboLabel, customPairKey, customPairRequest, globalFields, globalForm, globalRequest,
+  COMBO_OPTIONS, EMPTY_PAIR_FORM, IDENTITY_LABELS, KIND_OPTIONS, VARLIGHTER_BASE, VENUE_OPTIONS, age, bytesPerDay, comboLabel, customPairKey, customPairRequest, globalBaseFields, globalForm, globalRequest,
   plain, price, settingsBody, toggleConfirmed, varLighterHref, venueShort, type CustomPairForm, type GlobalForm,
 } from './varlighter-form.ts';
 
@@ -26,31 +26,33 @@ export function VarLighterReady({ view, onChanged, onExpired }: { view: StateVie
   return <>
     <VarLighterLive onExpired={onExpired} />
     <div className="vl-columns">
-      <section className="panel" aria-label="实盘前核对">
-        <div className="panel-heading"><h2>实盘前核对</h2>{data ? <span className="muted">已就绪 {counts.ok} · 待完成 {counts.warn} · 待接入 {counts.todo}</span> : null}</div>
-        {!data ? live.error ? <StatePanel kind="error" title="读取核对清单失败" detail={live.error.message} /> : <StatePanel kind="loading" title="加载中…" />
-          : <ul className="vl-checklist">{data.items.map(item => { const Icon = STATUS_ICON[item.status]; return <li key={item.key} className={item.status}>
-            <Icon size={16} aria-label={STATUS_TEXT[item.status]} /><div><strong>{item.label}</strong> <Badge tone={item.status === 'ok' ? 'ok' : item.status === 'warn' ? 'warn' : ''}>{STATUS_TEXT[item.status]}</Badge><p>{item.detail}</p></div></li>; })}</ul>}
-        <p className="vl-note">这张清单只作参考，不拦实盘：是否下真实订单只看上面的实盘总开关与勾选的配对。「待接入」是还没有做的事项（Var 没有下单接口，带 Var 腿的配对不上实盘）。</p>
-      </section>
-      <div className="vl-stack">
-        <GlobalPanel view={view} onChanged={refresh} />
-        <CombosPanel view={view} onChanged={refresh} />
-      </div>
+      <GlobalPanel view={view} onChanged={refresh} />
+      <CombosPanel view={view} onChanged={refresh} />
     </div>
     <PairsPanel view={view} markets={data?.markets ?? null} onChanged={refresh} />
     <IdentityPanel view={view} onChanged={refresh} />
     <SourcesPanel view={view} />
+    <section className="panel" aria-label="上线前核对清单">
+      <details className="vl-help vl-ready-check">
+        <summary>
+          上线前核对清单（{data ? `已就绪 ${counts.ok} · 待完成 ${counts.warn} · 待接入 ${counts.todo}` : live.error ? '读取失败' : '加载中…'}）
+          <span className="muted"> · 仅作诊断参考，不拦实盘</span>
+        </summary>
+        {!data ? live.error ? <StatePanel kind="error" title="读取核对清单失败" detail={live.error.message} /> : <StatePanel kind="loading" title="加载中…" />
+          : <ul className="vl-checklist">{data.items.map(item => { const Icon = STATUS_ICON[item.status]; return <li key={item.key} className={item.status}>
+            <Icon size={16} aria-label={STATUS_TEXT[item.status]} /><div><strong>{item.label}</strong> <Badge tone={item.status === 'ok' ? 'ok' : item.status === 'warn' ? 'warn' : ''}>{STATUS_TEXT[item.status]}</Badge><p>{item.detail}</p></div></li>; })}</ul>}
+      </details>
+    </section>
   </>;
 }
 
 function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Promise<void> }) {
   const current = view.settings.global;
-  const fields = globalFields(current);
+  const fields = globalBaseFields(current);
   const [draft, setDraft] = useState<{ revision: number; fields: Partial<GlobalForm> } | null>(null);
   const form = { ...globalForm(current), ...draft?.fields };
   const write = useWrite();
-  const parsed = globalRequest(form, fields);
+  const parsed = globalRequest(form, fields, current);
   const dirty = !!draft && (!parsed.ok || fields.some(({ key }) => parsed.value[key] !== current[key]));
   const changed = dirty && draft.revision !== view.settings.revision;
   const updateField = (key: (typeof fields)[number]['key'], value: string) => {
@@ -67,13 +69,16 @@ function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
       if (saving) setDraft(previous => previous === draft ? null : previous);
     }, () => done);
   };
-  return <section className="panel" aria-label="全局参数与风控">
-    <div className="panel-heading"><h2>全局参数与风控</h2><span className="muted">版本 {view.settings.revision}</span></div>
-    <div className="vl-actions vl-pause">
-      {current.paused ? <Badge tone="warn">已暂停</Badge> : <Badge tone="ok">运行中</Badge>}
-      <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => submit({ ...current, paused: !current.paused }, current.paused ? '策略已恢复开仓' : '策略已暂停开仓')}>{current.paused ? '恢复开仓' : '暂停开仓'}</button>
-      <span className="muted">暂停只停开新仓，已有持仓照常按规则平仓</span>
-    </div>
+  return <section className="panel" aria-label="基线与成本参数">
+    <div className="panel-heading"><h2>基线与成本参数</h2><span className="muted">版本 {view.settings.revision} · 实盘开关与限额在上方「实盘」统一配置</span></div>
+    {current.paused ? <div className="vl-actions vl-pause">
+      <Callout tone="warning" role="status">
+        检测到旧版全局暂停开仓仍生效（已拦截所有开仓），解除后统一由上方「实盘总开关」控制。
+        <div className="vl-live-inline">
+          <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => submit({ ...current, paused: false }, '已解除旧版全局暂停')}>解除暂停</button>
+        </div>
+      </Callout>
+    </div> : null}
     <div className="vl-fields">
       {fields.map(field => <label className="vl-field" key={field.key}>{field.label}（{field.unit}）
         <input inputMode="decimal" value={form[field.key]} disabled={write.busy === 'save'} onChange={event => updateField(field.key, event.target.value)} />
@@ -83,7 +88,7 @@ function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
       <button type="button" className="button secondary" disabled={write.busy === 'save'} onClick={() => setDraft(null)}>放弃草稿</button>
     </Callout> : null}
     <div className="vl-actions">
-      <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={() => parsed.ok && submit({ ...parsed.value, paused: current.paused }, '全局参数已保存', true)}>{write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存</button>
+      <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={() => parsed.ok && submit(parsed.value, '基线与成本参数已保存', true)}>{write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存</button>
       {!parsed.ok ? <Callout tone="warning" role="status">{parsed.error}</Callout> : null}
       {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
     </div>

@@ -123,6 +123,28 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   return next;
 }
 
+/**
+ * 计算保存自适应套利配置后联动同步的实盘配对白名单（不修改原数组）：
+ * - 自适应模块启用时，将 nextArbPairs 全部并入实盘白名单；
+ * - 明确从 prevArbPairs 移除且未启用普通策略的配对，从实盘白名单移出；
+ * - 自适应模块关闭时保留未移除的已有白名单，仅清理明确取消勾选且未启用普通策略的配对。
+ */
+export function computeSyncedLivePairs(
+  currentLivePairs: readonly string[],
+  prevArbPairs: readonly string[],
+  nextArbPairs: readonly string[],
+  nextEnabled: boolean,
+  isNormalEnabled: (key: string) => boolean,
+): string[] {
+  const nextSet = new Set(nextArbPairs);
+  const removed = new Set(prevArbPairs.filter(key => !nextSet.has(key) && !isNormalEnabled(key)));
+  const merged = new Set(currentLivePairs.filter(key => !removed.has(key)));
+  if (nextEnabled) {
+    for (const key of nextArbPairs) merged.add(key);
+  }
+  return [...merged].sort();
+}
+
 export interface ArbTelemetryPosition {
   symbol: string;
   openedAt: number;

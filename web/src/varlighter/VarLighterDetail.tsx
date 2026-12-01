@@ -119,6 +119,7 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
   };
   return <section className="panel" aria-label="参数与回测">
     <div className="panel-heading"><h2>参数与回测</h2><span className="muted">{saved ? '与已保存参数一致' : '有未保存的修改'}</span></div>
+    {view.rows.find(item => item.key === data.key)?.arb ? <div className="vl-actions vl-pause"><Callout tone="info">该配对当前由 <a href={varLighterHref('arb')}>自适应套利</a> 接管运行（实盘按自适应参数与切片控制），下方参数仅作固定参数回测与备用。</Callout></div> : null}
     <div className={`vl-auto${auto.on ? ' on' : ''}`} aria-label="自动配置">
       <label><input type="checkbox" checked={auto.on} disabled={write.busy !== null} onChange={event => setAuto(event.target.checked)} />自动配置<Badge tone={auto.on ? recommended && data.params.enabled ? 'info' : 'warn' : ''}>{auto.on ? !recommended ? '等待样本' : data.params.enabled ? '使用中' : '已选用 · 配对未启用' : '未使用'}</Badge></label>
       {recommended ? <>

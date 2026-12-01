@@ -283,9 +283,13 @@ export function symbolForm(params: SymbolParams): SymbolForm {
   for (const field of SYMBOL_FIELDS) form[field.key] = text(params[field.key]);
   return form;
 }
+export const LEGACY_GLOBAL_RISK_KEYS: readonly (keyof GlobalParams)[] = ['maxOpenPositions', 'maxTotalNotionalUsd', 'dailyLossLimitUsd'];
 /** 服务端当前认识的全局参数字段（旧服务端不含 xyzFeeBps 时不渲染也不提交，防止 unknown-key 拒绝）。 */
 export const globalFields = (params: Partial<GlobalParams>): readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] =>
   GLOBAL_FIELDS.filter(field => field.key !== 'xyzFeeBps' || params[field.key] !== undefined);
+/** 实盘准备页仅编辑基线与成本字段（持仓数/名义/当日亏损限额已收口到实盘限额，不在全局重复配置）。 */
+export const globalBaseFields = (params: Partial<GlobalParams>): readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] =>
+  globalFields(params).filter(field => !LEGACY_GLOBAL_RISK_KEYS.includes(field.key));
 export function globalForm(params: Partial<GlobalParams> & Pick<GlobalParams, 'paused'>): GlobalForm {
   const form = { paused: params.paused } as GlobalForm;
   for (const field of GLOBAL_FIELDS) form[field.key] = params[field.key] === undefined ? '' : text(params[field.key]!);
@@ -318,8 +322,14 @@ export function symbolRequest(form: SymbolForm): Parsed<SymbolParams> {
 export function globalRequest(
   form: GlobalForm,
   fields: readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] = GLOBAL_FIELDS,
+  base?: Partial<GlobalParams>,
 ): Parsed<GlobalParams> {
-  const out = { paused: form.paused } as GlobalParams;
+  const out = { paused: base?.paused ?? form.paused } as GlobalParams;
+  if (base) {
+    for (const key of LEGACY_GLOBAL_RISK_KEYS) {
+      if (base[key] !== undefined) (out as unknown as Record<string, number | null>)[key] = base[key] as number;
+    }
+  }
   for (const field of fields) {
     const parsed = readNumber(field, form[field.key]);
     if (!parsed.ok) return parsed;
@@ -529,6 +539,8 @@ export const LIVE_EXEC_RANGES = {
   volatilityPauseBps: [0, 1_000], volatilityPauseSec: [1, 3_600], missPauseCount: [0, 20], missPauseSec: [1, 3_600], momentumBlockBps: [0, 100],
   stopConfirmMs: [0, 5_000],
 } as const;
+/** 实盘「资金与杠杆」主区保留字段；其余低频参数收进高级折叠区。 */
+export const CORE_EXEC_KEYS: readonly (keyof typeof LIVE_EXEC_RANGES)[] = ['maxLeverage'];
 /** v0.119.0 的开仓刹车字段，页面单独分组；其余仍显示在「执行优化」。 */
 export const BRAKE_EXEC_KEYS: readonly (keyof typeof LIVE_EXEC_RANGES)[] = ['hedgeQuietMs', 'openQuoteMaxAgeMs', 'openSignalMaxLagMs', 'volatilityPauseBps', 'volatilityPauseSec', 'missPauseCount', 'missPauseSec', 'momentumBlockBps'];
 /** 开仓先发哪条腿（与 src/varlighter/live.ts 的 LIVE_FIRST_LEGS 一致）。 */
@@ -546,7 +558,7 @@ export const LIVE_LIMIT_FIELDS: readonly RangeField<keyof LiveLimits>[] = [
 type LiveExecNumberKey = keyof typeof LIVE_EXEC_RANGES;
 export type LiveExecForm = Record<LiveExecNumberKey, string> & { autoSizeByBalance: boolean; firstLeg: LiveExecSettings['firstLeg'] | undefined };
 export const LIVE_EXEC_FIELDS: readonly RangeField<LiveExecNumberKey>[] = [
-  { key: 'openLegASlippageBps', label: '开仓第一腿滑点（基点）', min: LIVE_EXEC_RANGES.openLegASlippageBps[0], max: LIVE_EXEC_RANGES.openLegASlippageBps[1], hint: '默认 2（0–30），收紧第一腿限价减少逆向吃单' },
+  { key: 'openLegASlippageBps', label: '开仓第一腿滑点（基点）', min: LIVE_EXEC_RANGES.openLegASlippageBps[0], max: LIVE_EXEC_RANGES.openLegASlippageBps[1], hint: '默认 2（0–30），仅顺序模式生效；收紧第一腿限价减少逆向吃单' },
   { key: 'confirmMs', label: '信号持续确认（毫秒）', min: LIVE_EXEC_RANGES.confirmMs[0], max: LIVE_EXEC_RANGES.confirmMs[1], integer: true, hint: '默认 0 不延迟（0–10000 的整数）；设 >0 需信号连续维持该时长才开仓' },
   { key: 'notFilledCooldownSec', label: '第一腿未成冷却（秒）', min: LIVE_EXEC_RANGES.notFilledCooldownSec[0], max: LIVE_EXEC_RANGES.notFilledCooldownSec[1], integer: true, hint: '默认 30 秒（5–3600 的整数），与真实成交冷却分离' },
   { key: 'maxLeverage', label: '保证金倍率上限', min: LIVE_EXEC_RANGES.maxLeverage[0], max: LIVE_EXEC_RANGES.maxLeverage[1], hint: '默认 1（1–5×），>1 按可用余额 × 倍率 × 95% 估算上限；须先在各交易所设好 >= 该倍率杠杆' },
@@ -613,9 +625,9 @@ export function parseLiveExec(form: LiveExecForm, fields: readonly RangeField<Li
 }
 
 /** 配对行的状态可以并存：自动暂停不能遮住手动暂停、缺凭据或策略未启用。 */
-export function liveCandidateStatus(input: { paused?: string; brake?: string; missing?: string; enabled: boolean }): string {
+export function liveCandidateStatus(input: { paused?: string; brake?: string; missing?: string; enabled: boolean; arb?: boolean }): string {
   const parts = [input.paused ? `手动暂停：${input.paused}` : null, input.brake ?? null, input.missing ?? null, input.enabled ? null : '策略未启用（总览勾选），不会开仓'];
-  return parts.filter((part): part is string => !!part).join('；') || '策略已启用';
+  return parts.filter((part): part is string => !!part).join('；') || (input.arb ? '自适应套利已启用' : '策略已启用');
 }
 
 /** 实盘开关面板的整份表单：实盘配对、限额与执行优化一起保存。 */

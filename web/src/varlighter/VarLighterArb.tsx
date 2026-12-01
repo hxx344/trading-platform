@@ -1,20 +1,21 @@
 // 自适应套利页签（#/varlighter/arb，docs/dexspread.md 第 37 节）：
 // 基于 0xde2f5bdd 策略（双腿并发保护 IOC、0 挂单、资金费非对称倾斜、快回归过冲平仓、分档切片、growthMode 10× 费率拦截）
 // 展示自适应实时参数、实盘切片/成交质量遥测与因果步进回测。
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, LoaderCircle, Play, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api.ts';
+import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { ArbConfig } from '../../../src/varlighter/arb-adaptive.ts';
 import type { ArbCandidateView, ArbView, BacktestView, StateView } from '../../../src/varlighter/views.ts';
 import { Badge, EquityChart, Metric, useWrite } from './parts.tsx';
 import {
-  ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, followServerArbForm,
-  growthModeLabel, parseArbConfigForm, sameArbForm, sortArbCandidates, toggleArbPair,
+  ARB_ADVANCED_KEYS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
+  followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates, toggleArbPair,
   type ArbCandidateFilter, type ArbConfigForm,
 } from './varlighter-arb-form.ts';
-import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_BASE, age, bps, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
+import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_BASE, age, bps, pairLabel, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
 
 const ARB_PATH = `${VARLIGHTER_BASE}/arb`;
 const ARB_REFRESH_MS = 5_000;
@@ -39,15 +40,22 @@ export function VarLighterArb({
 }) {
   const live = useLiveResource<ArbView>(ARB_PATH, { intervalMs: ARB_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseArbView, onExpired });
   const data = live.data;
+  const dialog = useDialogGuard();
   const write = useWrite();
   const comboWrite = useWrite();
   const [filter, setFilter] = useState<ArbCandidateFilter>('all');
   const [query, setQuery] = useState('');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [syncLivePairs, setSyncLivePairs] = useState(true);
+  const [advOpen, setAdvOpen] = useState(false);
   const [btSymbol, setBtSymbol] = useState('');
   const [btHours, setBtHours] = useState(72);
   const [btResult, setBtResult] = useState<{ symbol: string; view: BacktestView } | null>(null);
   const btWrite = useWrite();
+  const writeBusyRef = useRef(write.busy);
+  writeBusyRef.current = write.busy;
+  const parsedRef = useRef<ReturnType<typeof parseArbConfigForm> | null>(null);
+  const formRef = useRef<ArbConfigForm | null>(null);
 
   const savedConfig = data?.config ?? null;
   const savedText = savedConfig ? JSON.stringify(savedConfig) : '';
@@ -82,6 +90,12 @@ export function VarLighterArb({
     });
   }, [data?.candidates]);
 
+  const errors = formState ? arbFieldErrors(formState.form) : {};
+  const hasAdvErrors = hasArbErrorsIn(errors, ARB_ADVANCED_KEYS);
+  useEffect(() => {
+    if (hasAdvErrors) setAdvOpen(true);
+  }, [hasAdvErrors]);
+
   if (!data || !formState) {
     return live.error
       ? <StatePanel kind="error" title="读取自适应套利失败" detail={live.error.message} />
@@ -97,16 +111,45 @@ export function VarLighterArb({
   };
 
   const dirty = !sameArbForm(form, base);
-  const errors = arbFieldErrors(form);
   const parsed = parseArbConfigForm(form);
+  parsedRef.current = parsed;
+  formRef.current = form;
+  const supportsSync = data.liveMaxOpen !== undefined;
+  const visible = arbVisibleFields(form.openMode, errors);
+  const conflicts = arbLimitConflicts(form, {
+    perTradeUsd: data.livePerTradeUsd,
+    maxOpen: data.liveMaxOpen,
+    slippageBps: data.liveSlippageBps,
+  });
+  const advErrors = ARB_ADVANCED_KEYS.filter(key => Boolean(errors[key])).length;
+  const savedUnlinked = data.candidates.filter(c => c.arbSelected && !c.liveSelected);
+  const draftUnlinked = data.candidates.filter(c => (parsed.ok ? parsed.value.pairs.includes(c.key) : c.arbSelected) && !c.liveSelected);
+  const needsSync = supportsSync && syncLivePairs && parsed.ok && parsed.value.enabled && draftUnlinked.length > 0;
   const sortedCandidates = sortArbCandidates(data.candidates, query, filter);
 
-  const saveConfig = () => {
-    if (!parsed.ok) return;
-    const submittedForm = form;
+  const saveConfig = async () => {
+    if (!parsed.ok || writeBusyRef.current !== null) return;
+    const confirmedValue = parsed.value;
+    const confirmedText = JSON.stringify(confirmedValue);
+    const confirmedForm = form;
+    const newLivePairs = supportsSync && syncLivePairs && data.liveOn && confirmedValue.enabled
+      ? confirmedValue.pairs.filter(key => { const row = data.candidates.find(item => item.key === key); return !row?.liveSelected; })
+      : [];
+    if (newLivePairs.length > 0) {
+      const names = newLivePairs.map(key => `${pairLabel(key).symbol}（${pairLabel(key).short}）`).join('、');
+      if (!await dialog.confirm(`实盘总开关已打开，保存将把新增配对同步纳入实盘白名单并按自适应信号下真实订单：${names}。确认保存？`, { title: '确认同步到实盘白名单', confirmLabel: '确认保存并同步', tone: 'danger' })) return;
+      if (!dialog.isAlive() || writeBusyRef.current !== null) return;
+      const latestParsed = parsedRef.current;
+      if (!latestParsed?.ok || JSON.stringify(latestParsed.value) !== confirmedText) {
+        void dialog.alert('参数在确认期间已修改，请核对后再试', { title: '配置已变更', tone: 'warning' });
+        return;
+      }
+    }
+    const submittedForm = formRef.current ?? confirmedForm;
+    const payload = supportsSync ? { ...confirmedValue, syncLivePairs } : confirmedValue;
     void write.run(
       'save',
-      () => api<ArbConfig>(`${ARB_PATH}/config`, { body: parsed.value }),
+      () => api<ArbConfig>(`${ARB_PATH}/config`, { body: payload }),
       savedCfg => {
         const nextBase = arbConfigForm(savedCfg), nextText = JSON.stringify(savedCfg);
         setFormState(prev => {
@@ -120,7 +163,8 @@ export function VarLighterArb({
           };
         });
         void Promise.all([live.refresh(), onStateChanged()]);
-        return `自适应套利参数已保存（${savedCfg.enabled ? '已启用' : '已关闭'}，入选 ${savedCfg.pairs.length} 个配对）`;
+        const syncHint = supportsSync && syncLivePairs ? (savedCfg.enabled ? '，已同步实盘白名单' : '，模块未启用未新增白名单') : '';
+        return `自适应套利参数已保存（${savedCfg.enabled ? '已启用' : '已关闭'}，入选 ${savedCfg.pairs.length} 个配对${syncHint}）`;
       },
     );
   };
@@ -173,7 +217,11 @@ export function VarLighterArb({
     ) : null}
 
     {data.config.enabled && !data.liveOn ? (
-      <Callout tone="warning">自适应套利开关已打开，但全局「实盘总开关」关闭或未在实盘配对中勾选对应配对，目前仅计算参数与观察信号。请前往 <a href={varLighterHref('ready')}>实盘准备</a> 打开实盘总开关。</Callout>
+      <Callout tone="warning">自适应套利开关已打开，但全局「实盘总开关」关闭，目前仅计算参数与观察信号。请前往 <a href={varLighterHref('ready')}>实盘准备</a> 打开实盘总开关。</Callout>
+    ) : null}
+
+    {data.config.enabled && data.liveOn && savedUnlinked.length ? (
+      <Callout tone="warning">有 {savedUnlinked.length} 个已入选配对尚未加入实盘白名单（{savedUnlinked.map(item => item.symbol).join('、')}），保存时勾选下方「同步到实盘白名单」或前往 <a href={varLighterHref('ready')}>实盘准备</a> 勾选。</Callout>
     ) : null}
 
     {data.hlSharedMargin ? (
@@ -184,15 +232,15 @@ export function VarLighterArb({
       <Metric
         label="已入选 / 就绪配对"
         value={`${summary.selectedPairs} / ${summary.readyPairs}`}
-        foot={`模式 ${data.config.openMode === 'parallel_ioc' ? '并发保护 IOC（0 挂单）' : '顺序对冲'} · 单次切片 ${usd(data.config.clipUsd, 0)}`}
+        foot={`模式 ${data.config.openMode === 'parallel_ioc' ? '并发 IOC' : '顺序对冲'} · 生效切片 ${usd(Math.min(data.config.clipUsd, data.livePerTradeUsd), 0)}${data.config.clipUsd > data.livePerTradeUsd ? `（受实盘 ${usd(data.livePerTradeUsd, 0)} 截断）` : ''}`}
       />
       <Metric
-        label="在持切片 / 名义总额"
+        label="自适应在持切片"
         value={`${summary.openPositions} 笔 · ${usd(summary.openNotionalUsd, 0)}`}
-        foot={`单配对上限 ${data.config.maxClipsPerPair} 笔 / ${usd(data.config.maxPairNotionalUsd, 0)}`}
+        foot={`单配对上限 ${data.config.maxClipsPerPair} 笔 / ${usd(data.config.maxPairNotionalUsd, 0)}${data.liveMaxOpen !== undefined ? ` · 实盘同时 ≤ ${data.liveMaxOpen} 笔` : ''}`}
       />
       <Metric
-        label="实盘净盈亏（今日 / 累计）"
+        label="自适应净盈亏（今日 / 近 400 笔）"
         value={`${signedUsd(summary.todayNetUsd)} / ${signedUsd(summary.totalNetUsd)}`}
         tone={summary.totalNetUsd > 0 ? 'up' : summary.totalNetUsd < 0 ? 'down' : ''}
         foot={`${summary.trades} 笔已平 · 胜率 ${summary.trades ? percent(summary.wins / summary.trades) : '—'}`}
@@ -227,17 +275,37 @@ export function VarLighterArb({
           />
           <span>拦截非 growthMode 10× 费率合约（如 GOLD 等未开减费标的）</span>
         </label>
+        {supportsSync ? (
+          <label className="vl-live-checkrow">
+            <input
+              type="checkbox"
+              checked={syncLivePairs}
+              onChange={e => setSyncLivePairs(e.target.checked)}
+            />
+            <span>保存时同步配对到实盘白名单</span>
+          </label>
+        ) : null}
         <label className="vl-arb-mode">
           <span>开仓执行方式</span>
           <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
             {ARB_OPEN_MODE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
           </select>
+          {form.openMode === 'sequential' ? <small>沿用实盘准备的第一腿滑点（{data.liveOpenLegASlippageBps ?? 2} bps）与第二腿限价保护（{data.liveSlippageBps} bps）</small> : null}
         </label>
       </div>
 
+      {Object.keys(conflicts).length ? (
+        <div className="vl-actions vl-pause">
+          <Callout tone="warning" role="status">
+            部分配置超出 <a href={varLighterHref('ready')}>实盘限额</a>（单笔 ≤ {usd(data.livePerTradeUsd, 0)}、同时 ≤ {data.liveMaxOpen ?? '—'} 笔、保护 {data.liveSlippageBps} bps），开仓与发单时会自动按实盘限额截断。
+          </Callout>
+        </div>
+      ) : null}
+
       <div className="vl-arb-grid">
-        {ARB_NUMBER_FIELDS.map(field => {
+        {visible.core.map(field => {
           const err = errors[field.key];
+          const conflict = conflicts[field.key];
           return (
             <label className="vl-field" key={field.key}>
               <span>{field.label}（{field.unit}）</span>
@@ -247,11 +315,35 @@ export function VarLighterArb({
                 value={form[field.key]}
                 onChange={e => setForm(v => ({ ...v, [field.key]: e.target.value }))}
               />
-              <small className={err ? 'vl-warn' : undefined}>{err ?? field.hint}</small>
+              <small className={err || conflict ? 'vl-warn' : undefined}>{err ?? conflict ?? field.hint}</small>
             </label>
           );
         })}
       </div>
+
+      <details className="vl-help vl-arb-adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}>
+        <summary>
+          高级调参边界（{visible.advanced.length} 项：入场 / 出场上下限、资金费倾斜与重算周期）
+          {hasAdvErrors ? <span className="vl-warn"> · {advErrors} 项格式错误</span> : null}
+        </summary>
+        <div className="vl-arb-grid">
+          {visible.advanced.map(field => {
+            const err = errors[field.key];
+            return (
+              <label className="vl-field" key={field.key}>
+                <span>{field.label}（{field.unit}）</span>
+                <input
+                  inputMode={field.min < 0 ? 'text' : 'decimal'}
+                  aria-invalid={err ? true : undefined}
+                  value={form[field.key]}
+                  onChange={e => setForm(v => ({ ...v, [field.key]: e.target.value }))}
+                />
+                <small className={err ? 'vl-warn' : undefined}>{err ?? field.hint}</small>
+              </label>
+            );
+          })}
+        </div>
+      </details>
 
       {formState.diverged ? (
         <Callout tone="warning" role="status">
@@ -261,9 +353,9 @@ export function VarLighterArb({
       ) : null}
 
       <div className="vl-actions">
-        <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={saveConfig}>
+        <button type="button" className="button primary" disabled={!parsed.ok || (!dirty && !needsSync) || write.busy !== null} onClick={() => void saveConfig()}>
           {write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
-          {dirty ? `保存套利设置（已选 ${form.pairs.length} 对）` : '参数已同步'}
+          {dirty ? `保存套利设置（已选 ${form.pairs.length} 对）` : needsSync ? '同步实盘白名单' : '参数已同步'}
         </button>
         {dirty ? (
           <button type="button" className="button secondary" disabled={write.busy !== null} onClick={resetDraft}>
@@ -278,7 +370,7 @@ export function VarLighterArb({
     <section className="panel" aria-label="自适应配对面板">
       <div className="panel-heading">
         <h2>配对自适应面板</h2>
-        <span className="muted">展示双实时行情流配对；勾选后别忘了点击上方或右侧「保存套利设置」生效，并确保在 <a href={varLighterHref('ready')}>实盘准备</a> 勾选对应实盘配对</span>
+        <span className="muted">展示双实时行情流配对；勾选后点击保存即可生效{supportsSync ? '（已选白名单同步）' : <>，并确保在 <a href={varLighterHref('ready')}>实盘准备</a> 勾选对应实盘配对</>}</span>
       </div>
       <div className="vl-toolbar">
         <div className="vl-seg" role="group" aria-label="配对筛选">
@@ -288,10 +380,10 @@ export function VarLighterArb({
         </div>
         <label>搜索<input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="代码 / 名称" /></label>
         <span className="grow" />
-        {dirty ? (
-          <button type="button" className="button primary" disabled={!parsed.ok || write.busy !== null} onClick={saveConfig}>
+        {dirty || needsSync ? (
+          <button type="button" className="button primary" disabled={!parsed.ok || write.busy !== null} onClick={() => void saveConfig()}>
             {write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
-            保存配对选择（{form.pairs.length}）
+            {dirty ? `保存配对选择（${form.pairs.length}）` : '同步实盘白名单'}
           </button>
         ) : null}
       </div>
@@ -344,7 +436,7 @@ export function VarLighterArb({
                           ? <Badge tone="bad">10× 费率</Badge>
                           : (aGrowth.tone === 'ok' || bGrowth.tone === 'ok') ? <Badge tone="ok">growth</Badge> : null}
                         {!row.eligible ? <Badge tone="warn">{IDENTITY_LABELS[row.identity]}</Badge> : null}
-                        <small>{row.kindName} · {REGIME_LABELS[row.regime]}{row.liveSelected ? ' · 实盘已勾' : ' · 实盘未勾'}</small>
+                        <small>{row.kindName} · {REGIME_LABELS[row.regime]}{row.liveSelected ? ' · 实盘已勾' : <span className={row.arbSelected ? 'vl-warn' : undefined}> · 实盘未勾</span>}</small>
                       </td>
                       <td className="num">
                         {bps(row.richDeviation)} / {bps(row.cheapDeviation)}
@@ -360,7 +452,7 @@ export function VarLighterArb({
                         </small>
                       </td>
                       <td className="num">
-                        {adapt ? `${plain(adapt.iocSlippageBps)} bps` : '—'}
+                        {data.config.openMode === 'sequential' ? '顺序（实盘配置）' : adapt ? `${plain(adapt.iocSlippageBps)} bps` : '—'}
                         <small>{adapt ? `${usd(adapt.clipUsd, 0)} USD · 底 ${Math.ceil(Math.max(15, row.a.minQuote * 1.2, row.b.minQuote * 1.2))}` : '—'}</small>
                       </td>
                       <td className="num">
@@ -375,14 +467,16 @@ export function VarLighterArb({
                           <span>{row.openClips}/{data.config.maxClipsPerPair} 笔</span>
                           {row.openClips > 0 ? <small>名义 {usd(row.openNotionalUsd, 0)}</small> : null}
                         </div>
-                        <small className={adapt && !adapt.ready ? 'vl-warn' : undefined}>
+                        <small className={(adapt && !adapt.ready) || (row.arbSelected && !row.liveSelected) ? 'vl-warn' : undefined}>
                           {adapt && !adapt.ready
                             ? adapt.blockedReason
-                            : row.gate?.blocker
-                              ? row.gate.blocker
-                              : row.telemetry.sentCount > 0
-                                ? `24h 成交 ${percent(row.telemetry.fillRate, 0)} · 单腿 ${percent(row.telemetry.singleLegRate, 0)}`
-                                : '就绪，等待价差越线'}
+                            : row.arbSelected && !row.liveSelected
+                              ? '尚未同步到实盘白名单（保存时同步或去实盘准备勾选）'
+                              : row.gate?.blocker
+                                ? row.gate.blocker
+                                : row.telemetry.sentCount > 0
+                                  ? `24h 成交 ${percent(row.telemetry.fillRate, 0)} · 单腿 ${percent(row.telemetry.singleLegRate, 0)}`
+                                  : '就绪，等待价差越线'}
                         </small>
                       </td>
                       <td>

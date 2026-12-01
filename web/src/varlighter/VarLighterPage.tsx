@@ -219,15 +219,17 @@ function EnableCell({ row, now, busy, onToggle }: EnableProps) {
   // 规格没确认或不同的配对服务端不让启用；已启用的总能停用。
   const locked = !row.enabled && !row.eligible;
   const hint = locked ? row.identity === 'mismatch' ? '两边合约规格不同，不能启用' : '两边规格还没确认，先到实盘准备页确认'
+    : row.arb ? '该配对当前由自适应套利接管；此处仍可勾选开启普通策略（或停用普通策略）'
     : row.enabled ? '取消勾选即停用，已有持仓照常平仓' : '勾选即启用策略，入场、出场、止损与最长持有按推荐值自动配置；实盘准备页勾选的配对才下真实订单';
   return <td>
     <label className={`vl-check${row.enabled ? ' on' : ''}`} title={hint}>
       <input type="checkbox" checked={row.enabled} disabled={busy || locked} onChange={event => onToggle(row, event.target.checked)} aria-label={`${row.symbol} ${venueShort(row.a.venue)}↔${venueShort(row.b.venue)} 策略`} />
       {row.enabled ? '已启用' : '启用'}</label>
-    {row.enabled && row.auto ? <Badge tone={row.autoPending ? 'warn' : 'info'}>自动</Badge> : null}{row.position ? <Badge tone={row.position.state === 'stuck' ? 'bad' : 'info'}>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'}{row.position.clipCount && row.position.clipCount > 1 ? ` ×${row.position.clipCount}` : ''}</Badge> : null}
+    {row.arb ? <Badge tone="info">自适应</Badge> : row.enabled && row.auto ? <Badge tone={row.autoPending ? 'warn' : 'info'}>自动</Badge> : null}{row.position ? <Badge tone={row.position.state === 'stuck' ? 'bad' : 'info'}>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'}{row.position.clipCount && row.position.clipCount > 1 ? ` ×${row.position.clipCount}` : ''}</Badge> : null}
     {row.position ? <small title={directionLabel(row.position.direction, row.a.venue, row.b.venue)}>{directionShort(row.position.direction, row.a.venue)} · {positionPnl(row.position) ?? '—'}</small>
-      : row.enabled && row.autoPending ? <small className="vl-warn">样本不足，暂不开仓</small>
-        : row.enabled && row.cooldownUntil ? <small>冷却至 {clockOrDate(row.cooldownUntil, now)}</small> : locked ? <small>{row.identity === 'mismatch' ? '规格不同' : '规格待确认'}</small> : null}
+      : row.arb ? <small>自适应套利接管中</small>
+        : row.enabled && row.autoPending ? <small className="vl-warn">样本不足，暂不开仓</small>
+          : row.enabled && row.cooldownUntil ? <small>冷却至 {clockOrDate(row.cooldownUntil, now)}</small> : locked ? <small>{row.identity === 'mismatch' ? '规格不同' : '规格待确认'}</small> : null}
   </td>;
 }
 

@@ -300,8 +300,9 @@ a.vl-symbol:hover{color:var(--accent)}
 
 /* 自适应套利（VarLighterArb.tsx） */
 .vl-arb-toggles{display:flex;flex-wrap:wrap;align-items:center;gap:10px 20px;padding:12px 14px 4px}
-.vl-arb-mode{display:inline-flex;align-items:center;gap:8px;color:var(--text-secondary);font-size:.75rem}
+.vl-arb-mode{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px 8px;color:var(--text-secondary);font-size:.75rem}
 .vl-arb-mode select{max-width:260px}
+.vl-arb-mode small{flex-basis:100%;color:var(--text-tertiary);font-size:.6875rem}
 .vl-arb-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 16px;padding:10px 14px 14px}
 .vl-arb-detail-row>td{padding:0;background:var(--surface-1);white-space:normal}
 .vl-arb-detail{padding:12px 14px;display:flex;flex-direction:column;gap:10px}
@@ -310,5 +311,9 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-arb-kv dd{margin:2px 0 0;color:var(--text-primary);font-size:.8125rem;font-weight:600;font-family:var(--font-mono);font-variant-numeric:tabular-nums}
 .vl-arb-reasons{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;color:var(--text-secondary);font-size:.75rem;line-height:1.55}
 .vl-arb-bt{padding-bottom:8px}
+.vl-arb-adv summary,.vl-live-adv summary{font-weight:500}
+.vl-arb-adv .vl-arb-grid{padding-top:4px}
+.vl-live-adv .vl-fields{padding-top:4px}
+.vl-ready-check{border-top:0}
 @media (max-width:1100px){.vl-arb-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:650px){.vl-arb-grid{grid-template-columns:minmax(0,1fr)}.vl-arb-mode{width:100%;flex-direction:column;align-items:stretch}.vl-arb-mode select{max-width:100%;width:100%}}

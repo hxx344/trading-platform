@@ -14,7 +14,7 @@ import { DexOutcomeUnknown, createDexClient } from '../src/dex/ipc.ts';
 import { readTokenAllows, readTokenScope } from '../src/read-token.ts';
 import { fetchAccount, type AccountSnapshot } from '../src/varlighter/accounts.ts';
 import {
-  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, readArbConfig, summarizeArbTelemetry,
+  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry,
   type ArbTelemetryPosition,
 } from '../src/varlighter/arb-adaptive.ts';
 import { runBacktest } from '../src/varlighter/backtest.ts';
@@ -1148,4 +1148,254 @@ test('P1/P2 引擎回归：allStats 回退命中 300s 缓存、updateSettings �
   // 未增新腿的全局参数修改照旧放行
   const updated = engine.views.settings({ revision: 1, global: { slippageBps: 2 } }) as { revision: number; global: { slippageBps: number } };
   assert.equal(updated.global.slippageBps, 2);
+});
+
+test('v0.142.0 去冗余收口：computeSyncedLivePairs、syncLivePairs 联动鉴权、单一风控基准、arbView 纯化统计与 readiness', async t => {
+  // 1) 纯函数 computeSyncedLivePairs 行为
+  assert.deepEqual(
+    computeSyncedLivePairs(['lighter:BTC|entropy:BTC', 'xyz:GOLD|entropy:GOLD'], ['xyz:GOLD|entropy:GOLD'], ['xyz:NVDA|entropy:NVDA'], true, () => false),
+    ['lighter:BTC|entropy:BTC', 'xyz:NVDA|entropy:NVDA'],
+    '启用自适应时同步新增配对，未开普通策略的移除配对一起移出实盘白名单',
+  );
+  assert.deepEqual(
+    computeSyncedLivePairs(['xyz:GOLD|entropy:GOLD'], ['xyz:GOLD|entropy:GOLD'], [], true, key => key === 'xyz:GOLD|entropy:GOLD'),
+    ['xyz:GOLD|entropy:GOLD'],
+    '普通策略仍启用的配对，在自适应取消勾选时不误删实盘白名单',
+  );
+  assert.deepEqual(
+    computeSyncedLivePairs(['lighter:BTC|entropy:BTC'], [], ['xyz:NVDA|entropy:NVDA'], false, () => false),
+    ['lighter:BTC|entropy:BTC'],
+    '自适应模块关闭时，选入新配对不提前写入实盘白名单',
+  );
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-dedup-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  keys.set('lighter', ALL_KEYS.lighter!);
+
+  let clock = T0;
+  let roleMode: 'agent' | 'missing' = 'agent';
+  let holdRoleGate = () => {};
+  let holdNextRole = false;
+  let holdingRole = false;
+  let roleCalls = 0;
+  const sockets: IntegrationFakeSocket[] = [];
+
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        {
+          universe: [
+            { name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+            { name: `${dex}:AAPL`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+          ],
+          collateralToken: 0,
+        },
+        [
+          { markPx: '180.0', oraclePx: '180.0', funding: '0.00001' },
+          { markPx: '228.0', oraclePx: '228.0', funding: '0.00001' },
+        ],
+      ]);
+    }
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+    if (body.type === 'userRole') {
+      roleCalls++;
+      const snapshotRole = roleMode;
+      if (holdNextRole) {
+        holdNextRole = false;
+        holdingRole = true;
+        await new Promise<void>(resolve => { holdRoleGate = () => { holdingRole = false; resolve(); }; });
+      }
+      return Response.json(snapshotRole === 'agent' ? { role: 'agent', data: { user: MAIN_ADDR } } : { role: 'missing' });
+    }
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, name: 'test', validUntil: 4_102_444_800_000 }]);
+    if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '2000.0', hold: '0' }] });
+    if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '2000.0', totalMarginUsed: '0' }, withdrawable: '2000.0', assetPositions: [] });
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding' || body.type === 'userFees') {
+      return Response.json(body.type === 'userFees' ? { userCrossRate: '0.00045' } : []);
+    }
+    return Response.json({});
+  };
+
+  // 全局参数刻意设置极小风控限额（1 笔 / 100 美元 / 1 美元亏损），验证实盘路径改为唯一由 liveSettings.limits 决定
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 10, slippageBps: 1, minNetBps: 1, maxOpenPositions: 1, maxTotalNotionalUsd: 100, dailyLossLimitUsd: 1, paused: false },
+    symbols: {},
+    confirmed: ['xyz:NVDA|entropy:NVDA', 'xyz:AAPL|entropy:AAPL'],
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(LIVE_SETTINGS_KEY, {
+    ...DEFAULT_LIVE_SETTINGS,
+    on: false,
+    pairs: [],
+    limits: { perTradeUsd: 500, maxOpen: 3, dailyLossUsd: 50, slippageBps: 30 },
+  }, clock);
+
+  const nvdaSamples = Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180.0, 180.0));
+  const aaplSamples = Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 228.0, 228.0, { symbol: 'xyz:AAPL|entropy:AAPL' }));
+  store.addSamples([...nvdaSamples, ...aaplSamples]);
+
+  // 写入 1 笔非自适应亏损单（-5 美元，已超 global.dailyLossLimitUsd=1，但未超 live.dailyLossUsd=50）与 1 笔自适应盈利单（+12.5 美元）
+  const legClosed = (venue: LiveVenue, sym: string, side: 'buy' | 'sell'): LivePosition['a'] => ({
+    venue, symbol: hyperliquidCoinOf(venue as 'entropy' | 'xyz', sym), side, qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 185, feesUsd: 0.1, estimated: false,
+  });
+  store.saveLive({
+    id: 'non-arb-loss', symbol: 'xyz:AAPL|entropy:AAPL', direction: 'a_rich', ratio: 1, state: 'closed', step: 'settle',
+    openedAt: T0 - 50_000, updatedAt: T0 - 40_000, closedAt: T0 - 40_000,
+    a: legClosed('xyz', 'AAPL', 'sell'), b: legClosed('entropy', 'AAPL', 'buy'),
+    plan: { qty: 1, limit: 228 }, pending: null, tries: 1, retryAt: 0, closeReason: 'stop', singleLeg: false, netUsd: -5, note: '',
+    strategy: { notionalUsd: 228, entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false },
+  });
+  // 同配对再写入 1 笔带 orders 与 singleLeg=true 的非自适应亏损单（-4 美元），验证 arbSnapshotFor 与 candidates.telemetry 同样彻底隔离
+  store.saveLive({
+    id: 'non-arb-nvda-loss', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1, state: 'closed', step: 'settle',
+    openedAt: T0 - 45_000, updatedAt: T0 - 35_000, closedAt: T0 - 35_000,
+    a: legClosed('xyz', 'NVDA', 'sell'), b: legClosed('entropy', 'NVDA', 'buy'),
+    plan: { qty: 1, limit: 180 }, pending: null, tries: 1, retryAt: 0, closeReason: 'single_leg', singleLeg: true, netUsd: -4, note: '',
+    orders: [{
+      role: 'openA', leg: 'a', venue: 'xyz', side: 'sell', clientId: 1, qty: 1, filledQty: 1,
+      expectedPrice: 180, limitPrice: 180, avgPrice: 180.4, slippageBps: 22,
+      signalAt: T0 - 45_000, sentAt: T0 - 44_900, ackAt: T0 - 44_800, confirmAt: T0 - 44_700, confirmSource: 'ws', status: 'filled',
+    }],
+    strategy: { notionalUsd: 180, entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false },
+  });
+  store.saveLive({
+    id: 'arb-win-1', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_rich', ratio: 1, state: 'closed', step: 'settle',
+    openedAt: T0 - 30_000, updatedAt: T0 - 20_000, closedAt: T0 - 20_000,
+    a: legClosed('xyz', 'NVDA', 'sell'), b: legClosed('entropy', 'NVDA', 'buy'),
+    plan: { qty: 1, limit: 180 }, pending: null, tries: 1, retryAt: 0, closeReason: 'revert', singleLeg: false, netUsd: 12.5, note: '',
+    strategy: { notionalUsd: 180, entrySpread: 15, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true },
+  });
+
+  const engine = createVarLighterEngine({
+    store,
+    fetchImpl: fetchImpl as typeof fetch,
+    now: () => clock,
+    signerProblem: () => null,
+    liveKeys: keys,
+    connect: () => { const s = new IntegrationFakeSocket(); sockets.push(s); return s; },
+    accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
+  });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  const pushBbo = (xyzMid: number, ioMid: number) => {
+    for (const sock of sockets) {
+      const coins = sock.sent
+        .map(m => (m as { subscription?: { coin?: string } }).subscription?.coin)
+        .filter((c): c is string => typeof c === 'string');
+      if (coins.includes('xyz:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'xyz:NVDA', time: clock, bbo: [{ px: String(xyzMid - 0.01), sz: '50', n: 1 }, { px: String(xyzMid + 0.01), sz: '50', n: 1 }] } });
+      }
+      if (coins.includes('io:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: String(ioMid - 0.01), sz: '50', n: 1 }, { px: String(ioMid + 0.01), sz: '50', n: 1 }] } });
+      }
+    }
+  };
+  engine.startStreams();
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  for (const s of sockets) if (s.readyState === 0) s.open();
+  await engine.refreshAccounts(() => new AbortController().signal);
+  pushBbo(180.50, 180.00);
+  engine.sampleLive();
+  const views = varLighterViews(
+    { engine, error: null },
+  );
+
+  // 2) arbView 纯化统计：仅统计 strategy.arb === true，不混入 AAPL(-5) 与同配对 NVDA 非自适应单腿单(-4, 22 bps)
+  const v0 = engine.views.arb();
+  assert.equal(v0.summary.trades, 1);
+  assert.equal(v0.summary.wins, 1);
+  assert.equal(v0.summary.totalNetUsd, 12.5);
+  assert.equal(v0.summary.todayNetUsd, 12.5);
+  assert.equal(v0.summary.singleLegRate, null);
+  assert.equal(v0.summary.ewmaSlippageBps, null);
+  const nvdaCand = v0.candidates.find(c => c.key === 'xyz:NVDA|entropy:NVDA')!;
+  assert.equal(nvdaCand.telemetry.sentCount, 0, '候选行遥测不混入同配对非自适应下单样本');
+  assert.equal(nvdaCand.telemetry.singleLegCount, 0, '候选行遥测不混入同配对非自适应单腿记录');
+  assert.equal(nvdaCand.telemetry.trades, 1, '候选行仅计入本配对自适应成交，不计入非自适应 -4 单');
+  assert.equal(nvdaCand.adaptive?.breakdown?.telemetryAdjBps, 0, '自适应阈值快照不被非自适应单腿遥测污染');
+  assert.equal(v0.liveMaxOpen, 3);
+  assert.equal(v0.liveDailyLossUsd, 50);
+  assert.equal(v0.liveOpenLegASlippageBps, 2);
+
+  // 3) 非布尔 syncLivePairs 返回 400
+  const badSyncRes = await routePage(views, { method: 'POST', path: 'arb/config', query: [], body: { syncLivePairs: 'yes' } }, () => {});
+  assert.equal(badSyncRes.status, 400);
+
+  // 4) 实盘关闭时 syncLivePairs 同步写入 liveSettings.pairs 且不把 syncLivePairs 落盘
+  const syncOffRes = await routePage(views, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'], clipUsd: 250, syncLivePairs: true },
+  }, () => {});
+  assert.equal(syncOffRes.status, 200);
+  assert.deepEqual(engine.live()!.settings().pairs, ['xyz:NVDA|entropy:NVDA']);
+  const savedRaw = store.state<Record<string, unknown>>(ARB_CONFIG_KEY)!;
+  assert.equal('syncLivePairs' in savedRaw, false, 'syncLivePairs 不落盘到 arbConfig');
+  assert.equal(engine.views.state().rows.find(r => r.key === 'xyz:NVDA|entropy:NVDA')?.arb, true);
+  assert.equal(engine.views.live().candidates.find(c => c.key === 'xyz:NVDA|entropy:NVDA')?.arb, true);
+
+  // 5) readiness 计入纯 arbConfig 配对且 limits 显示实盘限额
+  const readyView = engine.views.readiness();
+  assert.match(readyView.items.find(i => i.key === 'enabled')!.detail, /NVDA/);
+  assert.match(readyView.items.find(i => i.key === 'limits')!.detail, /同时最多 3 笔，当日亏损 ≤ 50 美元/);
+
+  // 6) 单一风控来源验证：打开实盘后（此时今日真实汇总 +12.5 - 5 = +7.5，且先测试加一笔历史亏损让今日净亏到 -5，超过旧 global.dailyLossLimitUsd=1）
+  store.saveLive({
+    id: 'non-arb-loss-2', symbol: 'xyz:AAPL|entropy:AAPL', direction: 'a_rich', ratio: 1, state: 'closed', step: 'settle',
+    openedAt: T0 - 15_000, updatedAt: T0 - 10_000, closedAt: T0 - 10_000,
+    a: legClosed('xyz', 'AAPL', 'sell'), b: legClosed('entropy', 'AAPL', 'buy'),
+    plan: { qty: 1, limit: 228 }, pending: null, tries: 1, retryAt: 0, closeReason: 'stop', singleLeg: false, netUsd: -20, note: '',
+    strategy: { notionalUsd: 228, entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false },
+  });
+  await engine.views.liveSettings({ on: true });
+  const gateOpen = engine.views.state().rows.find(r => r.key === 'xyz:NVDA|entropy:NVDA')!.gate!;
+  assert.equal(gateOpen.blocker, null, '全局旧 dailyLossLimitUsd=1 与 maxTotalNotionalUsd=100 不再越权拦截实盘开仓');
+
+  // 历史 global.paused = true 兜底仍立即生效
+  const s1 = engine.views.settings({ revision: 1, global: { paused: true } }) as { revision: number };
+  assert.equal(engine.views.state().rows.find(r => r.key === 'xyz:NVDA|entropy:NVDA')!.gate?.blocker, '已暂停');
+  engine.views.settings({ revision: s1.revision, global: { paused: false } });
+
+  // 7) 实盘开启时 syncLivePairs 触发 HL 代理授权核验：失败时拒绝且不写 arbConfig；并发乱序返回 409
+  roleMode = 'missing';
+  const deniedSyncRes = await routePage(views, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { enabled: true, pairs: ['xyz:NVDA|entropy:NVDA', 'xyz:AAPL|entropy:AAPL'], syncLivePairs: true },
+  }, () => {});
+  assert.equal(deniedSyncRes.status, 400);
+  assert.equal(engine.live()!.settings().on, false, '同步触发代理核验被拒时联动关闭实盘总开关');
+  assert.deepEqual(engine.views.arb().config.pairs, ['xyz:NVDA|entropy:NVDA'], '代理核验失败时不提交新 arbConfig');
+
+  roleMode = 'agent';
+  await engine.views.liveSettings({ on: true });
+  holdNextRole = true;
+  const pendingReq = routePage(views, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { enabled: true, pairs: ['xyz:NVDA|entropy:NVDA', 'xyz:AAPL|entropy:AAPL'], syncLivePairs: true },
+  }, () => {});
+  while (!holdingRole) await new Promise(resolve => setTimeout(resolve, 1));
+  // 异步核验在途时并发保存另一次不同步改动，应让在途的旧保存返回 409 superseded
+  const racingRes = await routePage(views, { method: 'POST', path: 'arb/config', query: [], body: { clipUsd: 333 } }, () => {});
+  assert.equal(racingRes.status, 200);
+  holdRoleGate();
+  const supersededRes = await pendingReq;
+  assert.equal(supersededRes.status, 409);
+  assert.deepEqual(engine.live()!.settings().pairs, ['xyz:NVDA|entropy:NVDA'], '被取代的异步同步不得污染实盘白名单');
+  assert.equal(engine.views.arb().config.clipUsd, 333);
+
+  // 正常异步联动成功
+  const okSyncRes = await routePage(views, {
+    method: 'POST', path: 'arb/config', query: [],
+    body: { enabled: true, pairs: ['xyz:NVDA|entropy:NVDA', 'xyz:AAPL|entropy:AAPL'], syncLivePairs: true },
+  }, () => {});
+  assert.equal(okSyncRes.status, 200);
+  assert.deepEqual(engine.live()!.settings().pairs, ['xyz:AAPL|entropy:AAPL', 'xyz:NVDA|entropy:NVDA']);
+  assert.deepEqual(engine.views.arb().config.pairs, ['xyz:AAPL|entropy:AAPL', 'xyz:NVDA|entropy:NVDA']);
 });

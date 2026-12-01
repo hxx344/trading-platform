@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ARB_CONFIG_RANGES, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
-  ARB_MAX_PAIRS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
-  followServerArbForm, growthModeLabel, parseArbConfigForm, sameArbForm, sortArbCandidates, toggleArbPair,
+  ARB_ADVANCED_KEYS, ARB_MAX_PAIRS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
+  arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates, toggleArbPair,
 } from '../src/varlighter/varlighter-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairLabel } from '../src/varlighter/varlighter-form.ts';
@@ -104,4 +104,33 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.deepEqual(sortArbCandidates(rows, '', 'selected').map(r => r.key), ['xyz:NVDA|entropy:NVDA']);
   assert.deepEqual(sortArbCandidates(rows, 'gold', 'xyz').map(r => r.key), ['xyz:GOLD|entropy:GOLD']);
   assert.equal(ARB_NUMBER_FIELDS.length, 14);
+
+  // 分组显示（顺序模式隐藏 IOC 滑点）与实盘上限冲突提醒
+  const parallelFields = arbVisibleFields('parallel_ioc');
+  const seqFields = arbVisibleFields('sequential');
+  const seqErrFields = arbVisibleFields('sequential', { minIocSlippageBps: '最小保护 IOC 滑点须在 2 到 100 之间' });
+  const seqCrossErrors = arbFieldErrors({ ...edited, openMode: 'sequential', minIocSlippageBps: '40', maxIocSlippageBps: '20', minEntryBps: '90', maxEntryBps: '80' });
+  const seqCrossFields = arbVisibleFields('sequential', seqCrossErrors);
+  assert.equal(parallelFields.core.length + parallelFields.advanced.length, 14);
+  assert.equal(seqFields.core.some(f => f.key === 'minIocSlippageBps' || f.key === 'maxIocSlippageBps'), false);
+  assert.equal(seqFields.core.length, 5);
+  assert.equal(seqErrFields.core.length, 7, '顺序模式下若 IOC 滑点字段仍有格式错误，保留显示以便修正');
+  assert.equal(seqCrossFields.core.length, 7, '顺序模式下若 IOC 滑点存在 min > max 跨字段错误，同样保留显示');
+  assert.equal(hasArbErrorsIn(seqCrossErrors, ARB_ADVANCED_KEYS), true, 'minEntry >= maxEntry 触发高级区自动展开错误标志');
+
+  const conflictsParallel = arbLimitConflicts(
+    { openMode: 'parallel_ioc', clipUsd: '500', maxClipsPerPair: '3', maxIocSlippageBps: '35' },
+    { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
+  );
+  assert.match(conflictsParallel.clipUsd ?? '', /100/);
+  assert.match(conflictsParallel.maxClipsPerPair ?? '', /1/);
+  assert.match(conflictsParallel.maxIocSlippageBps ?? '', /30/);
+
+  const conflictsSeq = arbLimitConflicts(
+    { openMode: 'sequential', clipUsd: '100', maxClipsPerPair: '1', maxIocSlippageBps: '50' },
+    { perTradeUsd: 100, maxOpen: 1, slippageBps: 30 },
+  );
+  assert.deepEqual(conflictsSeq, {}, '顺序模式下不报 IOC 滑点截断冲突');
+  assert.equal(hasArbErrorsIn({ minEntryBps: 'bad' }, ARB_ADVANCED_KEYS), true);
+  assert.equal(hasArbErrorsIn({ clipUsd: 'bad' }, ARB_ADVANCED_KEYS), false);
 });

@@ -40,7 +40,7 @@ import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, ve
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
-import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, computeAdaptiveParams, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig } from './arb-adaptive.ts';
+import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -706,6 +706,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     strategyProblem: (pair, position, time, dailyNetUsd) => {
       const fees = feesOf(pair), saved = position.strategy;
       if (saved?.arb) {
+        if (settings.global.paused) return '已暂停';
         if (!arbConfig.enabled || !arbConfig.pairs.includes(pair.key)) return '自适应套利已关闭或已移除该配对';
         if (arbConfig.requireGrowthMode && [pair.a, pair.b].some(leg => isHyperliquidVenue(leg.venue) && leg.market.growthMode === 'disabled')) {
           return '非 growthMode 合约（10× 手续费），已禁止新开或补仓';
@@ -714,13 +715,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (!eligible(pair)) return '合约规格尚未确认';
         if (!fees) return '两腿手续费未知';
         if (legBusy(pair, open.map(other => other.symbol))) return '有一条腿已被别的实盘持仓占用';
-        if (dailyNetUsd <= -settings.global.dailyLossLimitUsd) return '当日亏损已达上限';
         if (fees.aFeeBps !== saved.aFeeBps || fees.bFeeBps !== saved.bFeeBps) return '手续费已变化';
         return null;
       }
       const params = paramsOf(pair.key);
       if (saved?.settingsRevision !== undefined && saved.settingsRevision !== settings.revision) return '开仓策略设置已变化';
-      const check = saved?.check, global = settings.global, regime = regimeOf(pair.kind, time);
+      const check = saved?.check, global = liveRiskGlobal(), regime = regimeOf(pair.kind, time);
       const open = (liveTrader?.active() ?? []).filter(other => other.id !== position.id);
       const guard = openBlocker({ t: time, regime }, params, global, {
         openPositions: open.length, openNotionalUsd: open.reduce((sum, other) => sum + strategyOf(other).notionalUsd, 0),
@@ -816,7 +816,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return {
       ...base, marks: Object.fromEntries(base.positions.map(position => [position.id, liveMarkOf(position, base.now)])), keys: liveKeys!.view(), keysProblem: read.problem, signerProblem: signerProblem(), venueNames: VENUE_NAMES,
       // 能开实盘的配对：两腿都是下单场所。
-      candidates: pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var').map(pair => ({ key: pair.key, symbol: pair.symbol, a: legRef(pair.a), b: legRef(pair.b), enabled: paramsOf(pair.key).enabled || isArbPair(pair.key) })),
+      candidates: pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var').map(pair => ({
+        key: pair.key, symbol: pair.symbol, a: legRef(pair.a), b: legRef(pair.b),
+        enabled: paramsOf(pair.key).enabled || isArbPair(pair.key),
+        ...(isArbPair(pair.key) && { arb: true }),
+      })),
       events: store.events(1000).filter(item => item.kind === 'live').slice(0, 40),
     };
   }
@@ -894,23 +898,34 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!hadXyz && xyzConfigured()) scheduleImmediateAccountsRefresh();
     return next;
   };
-  const liveSettings = (body: unknown) => {
+  const applyLiveSettings = (body: unknown, hooks?: { applicable?: () => boolean; beforeCommit?: () => void }) => {
     const revision = ++liveSettingsRevision;
     const current = liveOf().settings();
-    if (!isObject(body) || body.on === false || (body.on !== true && !(current.on && 'pairs' in body))) return commitLiveSettings(body);
+    if (!isObject(body) || body.on === false || (body.on !== true && !(current.on && 'pairs' in body))) {
+      hooks?.beforeCommit?.();
+      return commitLiveSettings(body);
+    }
     const pairs = Array.isArray(body.pairs) ? body.pairs : current.pairs;
     const usesEntropy = pairs.some(pairUsesEntropy);
     const key = liveKeys!.read().keys.entropy;
-    if (!usesEntropy && (pairs.length || !key)) return commitLiveSettings(body);
+    if (!usesEntropy && (pairs.length || !key)) {
+      hooks?.beforeCommit?.();
+      return commitLiveSettings(body);
+    }
     if (!key) return reject('invalid_keys', '启用 Entropy 配对前请录入原账户的 API 钱包');
     const check = startAgentCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS));
-    const applicable = () => revision === liveSettingsRevision && check.current();
-    return check.verified.then(() => applicable() ? commitLiveSettings(body) : check.superseded(), error => {
+    const applicable = () => revision === liveSettingsRevision && check.current() && (hooks?.applicable ? hooks.applicable() : true);
+    return check.verified.then(() => {
+      if (!applicable()) return check.superseded();
+      hooks?.beforeCommit?.();
+      return commitLiveSettings(body);
+    }, error => {
       if (!applicable()) return check.superseded();
       if (current.on && error instanceof EntropyAgentDenied) commitLiveSettings({ on: false });
       return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权');
     });
   };
+  const liveSettings = (body: unknown) => applyLiveSettings(body);
   const liveClose = (body: unknown) => liveCall(trader => trader.close(body));
   const liveDismiss = (body: unknown) => liveCall(trader => trader.dismiss(body));
   const liveResume = () => liveCall(trader => trader.resume());
@@ -986,6 +1001,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   const held = (): Map<string, LivePosition> => new Map([...heldByPair()].map(([key, list]) => [key, list[0]!]));
   const isArbPair = (key: string): boolean => arbConfig.enabled && arbConfig.pairs.includes(key);
+  /** 有实盘模块时，持仓笔数、总额与当日亏损统一以「实盘限额」为准，不再受旧版全局参数的三项重复限额二次截断；保留 paused 兜底。 */
+  function liveRiskGlobal(): GlobalParams {
+    if (!liveTrader) return settings.global;
+    return {
+      ...settings.global,
+      maxOpenPositions: Number.MAX_SAFE_INTEGER,
+      maxTotalNotionalUsd: Number.MAX_SAFE_INTEGER,
+      dailyLossLimitUsd: Number.MAX_SAFE_INTEGER,
+    };
+  }
   const arbClipPolicyFor = (): ArbClipPolicy => ({
     isArb: true,
     maxClipsPerPair: arbConfig.maxClipsPerPair,
@@ -1009,7 +1034,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const regimeStats = stats.find(item => item.regime === regime) ?? null;
     const allStats = stats.at(-1) ?? null;
     const sample = latest.get(pair.key) ?? null;
-    const closed = closedPositions ?? store.liveClosed(400);
+    const closed = (closedPositions ?? store.liveClosed(400)).filter(item => item.strategy?.arb === true);
     const telemetry = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time);
     const limits = liveTrader?.settings().limits;
     const snapshot = computeAdaptiveParams({
@@ -1792,9 +1817,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (decision.kind !== 'open' || !baseline) throw new Error('缺少开仓信号或基线');
     if (!liveTrader) return '这个服务没有开启实盘';
     const open = liveTrader.active(), fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
-    const effectiveGlobal = adaptive
-      ? { ...settings.global, maxOpenPositions: Math.max(settings.global.maxOpenPositions, arbConfig.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.global.maxTotalNotionalUsd, arbConfig.maxPairNotionalUsd) }
-      : settings.global;
+    const effectiveGlobal = liveRiskGlobal();
     const risk = {
       openPositions: open.length, openNotionalUsd: open.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0),
       dailyNetUsd: store.liveNetSince(dayStart(sample.t)), cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair), legBusy: legBusy(pair, open.map(item => item.symbol)),
@@ -1901,9 +1924,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const arb = isArbPair(pair.key);
     const snap = arb ? arbSnapshotFor(pair, time, false, closedPositions) : null;
     const tierShift = clips.length * arbConfig.clipStepBps;
-    const effectiveGlobal = arb
-      ? { ...settings.global, maxOpenPositions: Math.max(settings.global.maxOpenPositions, arbConfig.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.global.maxTotalNotionalUsd, arbConfig.maxPairNotionalUsd) }
-      : settings.global;
+    const effectiveGlobal = liveRiskGlobal();
     const effectiveParams: SymbolParams = snap
       ? {
           ...params,
@@ -1989,6 +2010,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         aFunding: sample?.aFunding ?? pair.a.market.fundingHourly, bFunding: sample?.bFunding ?? pair.b.market.fundingHourly,
         aFeeBps, bFeeBps,
         gate: (params.enabled || isArbPair(pair.key)) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time) : null,
+        ...(isArbPair(pair.key) && { arb: true }),
         ...(!track && { baselineWarming: true }),
       };
     });
@@ -2510,7 +2532,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   function readiness(): ReadinessView {
     const time = now(), view = state();
-    const enabled = view.rows.filter(row => row.enabled);
+    const enabled = view.rows.filter(row => row.enabled || row.arb);
     const items: ReadinessItem[] = [];
     const varFresh = varSource.ok !== null && time - varSource.ok < 3 * VAR_POLL_MS;
     const active = view.sources.venues.filter(item => item.enabled);
@@ -2543,7 +2565,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         ? `判断时刻用 token 询价，收到时距 Var 报价时刻 ${fmt(token.lagMs! / 1000, 1)} 秒；信号仍按公开报价发现，${publicAge}`
         : `${publicAge}；${tokenNote}实盘须每个带 Var 腿的配对都有实时询价` });
     }
-    items.push({ key: 'limits', status: 'ok', label: '风控限额', detail: `最多 ${settings.global.maxOpenPositions} 笔，名义合计 ≤ ${fmt(settings.global.maxTotalNotionalUsd, 0)} 美元，当日亏损 ≤ ${fmt(settings.global.dailyLossLimitUsd, 0)} 美元` });
+    const liveLimitSnap = liveTrader?.settings().limits;
+    items.push({ key: 'limits', status: 'ok', label: '风控限额',
+      detail: liveLimitSnap
+        ? `单笔 ≤ ${fmt(liveLimitSnap.perTradeUsd, 0)} 美元，同时最多 ${liveLimitSnap.maxOpen} 笔，当日亏损 ≤ ${fmt(liveLimitSnap.dailyLossUsd, 0)} 美元`
+        : `最多 ${settings.global.maxOpenPositions} 笔，名义合计 ≤ ${fmt(settings.global.maxTotalNotionalUsd, 0)} 美元，当日亏损 ≤ ${fmt(settings.global.dailyLossLimitUsd, 0)} 美元` });
     const orderVenues = [...new Set(enabled.flatMap(row => [row.a.venue, row.b.venue]))].filter(venue => venue !== 'var').map(venue => VENUE_NAMES[venue]);
     // 实盘只在两腿都是行情流场所的配对上做；没有这样的已启用配对时按四个基准账户来核对。
     const liveRows = enabled.filter(row => row.a.venue !== 'var' && row.b.venue !== 'var');
@@ -2827,6 +2853,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const todayNetUsd = store.liveNetSince(dayStart(time));
     const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
     const closed = store.liveClosed(400);
+    const arbClosed = closed.filter(item => item.strategy?.arb === true);
+    const arbOpen = allOpen.filter(item => item.strategy?.arb === true);
+    const arbOpenNotionalUsd = arbOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
     const liveCfg = liveTrader?.settings() ?? null;
     const liveSet = new Set(liveCfg?.pairs ?? []);
     const arbSet = new Set(arbConfig.pairs);
@@ -2843,7 +2872,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
     const candidates: ArbCandidateView[] = [];
     let readyPairs = 0, sentSum = 0, filledSum = 0, singleSum = 0, slipSum = 0, slipCount = 0;
-    let histTotalNetUsd = 0, histTodayNetUsd = 0, histTrades = 0, histWins = 0;
 
     for (const pair of candidatePairs) {
       const sample = latest.get(pair.key) ?? null;
@@ -2858,21 +2886,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const midBps = sample ? midBasis(sample) : null;
       const fees = feesOf(pair);
       const feeRoundTripBps = fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : null;
-      const adaptive = arbSnapshotFor(pair, time, false, closed);
+      const adaptive = arbSnapshotFor(pair, time, false, arbClosed);
       if (adaptive.ready) readyPairs++;
-      const telemetry = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time);
+      const telemetry = summarizeArbTelemetry(arbClosed, pair.key, time - 86_400_000, time);
       if (arbSet.has(pair.key) || telemetry.sentCount > 0) {
         sentSum += telemetry.sentCount;
         filledSum += telemetry.filledCount;
         singleSum += telemetry.singleLegCount;
         if (telemetry.ewmaSlippageBps !== null) { slipSum += telemetry.ewmaSlippageBps; slipCount++; }
-        histTotalNetUsd += telemetry.totalNetUsd;
-        histTodayNetUsd += telemetry.todayNetUsd;
-        histTrades += telemetry.trades;
-        histWins += telemetry.wins;
       }
       const showGate = arbSet.has(pair.key) && clips.length < arbConfig.maxClipsPerPair;
-      const gate = showGate ? gateOf(pair, stored, sample, baseline, !track, risk, time, clips, closed) : null;
+      const gate = showGate ? gateOf(pair, stored, sample, baseline, !track, risk, time, clips, arbClosed) : null;
       candidates.push({
         key: pair.key,
         symbol: pair.symbol,
@@ -2908,17 +2932,31 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       });
     }
 
+    const todayCutoff = dayStart(time);
+    let arbTodayNetUsd = 0, arbTotalNetUsd = 0, arbTrades = 0, arbWins = 0;
+    for (const pos of arbClosed) {
+      if (pos.closedAt === null) continue;
+      const hasOpenFill = pos.a.qty > 0 || pos.b.qty > 0;
+      if (!hasOpenFill || pos.netUsd === null || !Number.isFinite(pos.netUsd)) continue;
+      arbTotalNetUsd += pos.netUsd;
+      if ((pos.closedAt ?? pos.updatedAt) >= todayCutoff) arbTodayNetUsd += pos.netUsd;
+      if (pos.a.qty > 0 && pos.b.qty > 0 && pos.a.exitQty > 0 && pos.b.exitQty > 0) {
+        arbTrades++;
+        if (pos.netUsd > 0) arbWins++;
+      }
+    }
+
     const entropySnap = accountReads.get('entropy')?.snapshot ?? accountReads.get('xyz')?.snapshot ?? null;
     const hlAccountMode = entropySnap?.accountMode ?? null;
     const summary: ArbSummaryView = {
       selectedPairs: arbConfig.pairs.length,
       readyPairs,
-      openPositions: allOpen.length,
-      openNotionalUsd,
-      todayNetUsd: liveTrader ? todayNetUsd : histTodayNetUsd,
-      totalNetUsd: liveTrader ? liveTrader.view().totals.netUsd : histTotalNetUsd,
-      trades: liveTrader ? liveTrader.view().totals.trades : histTrades,
-      wins: liveTrader ? liveTrader.view().totals.wins : histWins,
+      openPositions: arbOpen.length,
+      openNotionalUsd: arbOpenNotionalUsd,
+      todayNetUsd: arbTodayNetUsd,
+      totalNetUsd: arbTotalNetUsd,
+      trades: arbTrades,
+      wins: arbWins,
       fillRate: sentSum >= 1 ? filledSum / sentSum : null,
       singleLegRate: filledSum >= 1 ? singleSum / filledSum : null,
       ewmaSlippageBps: slipCount > 0 ? slipSum / slipCount : null,
@@ -2930,6 +2968,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       liveHalt: liveTrader?.view().halt ?? null,
       livePerTradeUsd: liveCfg?.limits.perTradeUsd ?? arbConfig.clipUsd,
       liveSlippageBps: liveCfg?.limits.slippageBps ?? settings.global.slippageBps,
+      liveMaxOpen: liveCfg?.limits.maxOpen ?? arbConfig.maxClipsPerPair,
+      liveDailyLossUsd: liveCfg?.limits.dailyLossUsd ?? settings.global.dailyLossLimitUsd,
+      liveOpenLegASlippageBps: liveTrader?.exec().openLegASlippageBps ?? 2,
       hlAccountMode,
       hlSharedMargin: hlAccountMode === 'unifiedAccount',
       xyzComboEnabled: settings.combos.includes('xyz|entropy') || settings.combos.includes('lighter|xyz'),
@@ -2940,28 +2981,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
   }
 
-  function updateArbConfig(body: unknown): ArbConfig {
-    let next: ArbConfig;
-    try { next = readArbConfig(body, arbConfig); }
-    catch (error) { if (error instanceof ParamsError) return reject('invalid_params', error.message); throw error; }
-    for (const key of next.pairs) {
-      const parsed = parsePairKey(key);
-      if (!parsed || parsed.a.venue === 'var' || parsed.b.venue === 'var') {
-        return reject('invalid_params', `自适应套利仅支持双实时行情流配对：${key}`);
+  function assertArbDepthLimit(next: ArbConfig): void {
+    if (!next.enabled) return;
+    const holding = [...held().keys()];
+    const overviewEnabled = Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key);
+    for (const venue of LIVE_VENUES) {
+      const legsOf = (keys: string[]) => new Set([...new Set([...keys, ...holding])].flatMap(legsOfKey).filter(leg => leg.startsWith(`${venue}:`)));
+      const before = legsOf([...overviewEnabled, ...(arbConfig.enabled ? arbConfig.pairs : [])]);
+      const after = legsOf([...overviewEnabled, ...next.pairs]);
+      if (after.size > MAX_DEPTH_MARKETS && [...after].some(leg => !before.has(leg))) {
+        return reject('too_many', `${VENUE_NAMES[venue]} 一侧启用、自适应套利或有持仓的市场最多 ${MAX_DEPTH_MARKETS} 个（各订阅完整盘口），先减少配对`);
       }
     }
-    if (next.enabled) {
-      const holding = [...held().keys()];
-      const overviewEnabled = Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key);
-      for (const venue of LIVE_VENUES) {
-        const legsOf = (keys: string[]) => new Set([...new Set([...keys, ...holding])].flatMap(legsOfKey).filter(leg => leg.startsWith(`${venue}:`)));
-        const before = legsOf([...overviewEnabled, ...(arbConfig.enabled ? arbConfig.pairs : [])]);
-        const after = legsOf([...overviewEnabled, ...next.pairs]);
-        if (after.size > MAX_DEPTH_MARKETS && [...after].some(leg => !before.has(leg))) {
-          return reject('too_many', `${VENUE_NAMES[venue]} 一侧启用、自适应套利或有持仓的市场最多 ${MAX_DEPTH_MARKETS} 个（各订阅完整盘口），先减少配对`);
-        }
-      }
-    }
+  }
+
+  function commitArbConfig(next: ArbConfig): ArbConfig {
     const time = now();
     store.setState(ARB_CONFIG_KEY, next, time);
     store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
@@ -2977,6 +3011,43 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (entropyKey) refreshAgentProof(entropyKey);
     }
     return next;
+  }
+
+  let arbConfigSaveSeq = 0;
+  function updateArbConfig(body: unknown): ArbConfig | Promise<ArbConfig> {
+    if (!isObject(body)) return reject('invalid_params', '自适应套利设置须为对象');
+    const { syncLivePairs, ...configBody } = body;
+    if (syncLivePairs !== undefined && typeof syncLivePairs !== 'boolean') {
+      return reject('invalid_params', 'syncLivePairs 须为布尔值');
+    }
+    let next: ArbConfig;
+    try { next = readArbConfig(configBody, arbConfig); }
+    catch (error) { if (error instanceof ParamsError) return reject('invalid_params', error.message); throw error; }
+    for (const key of next.pairs) {
+      const parsed = parsePairKey(key);
+      if (!parsed || parsed.a.venue === 'var' || parsed.b.venue === 'var') {
+        return reject('invalid_params', `自适应套利仅支持双实时行情流配对：${key}`);
+      }
+    }
+    assertArbDepthLimit(next);
+    if (syncLivePairs === true && liveTrader) {
+      const currentLive = liveTrader.settings();
+      const syncedPairs = computeSyncedLivePairs(currentLive.pairs, arbConfig.pairs, next.pairs, next.enabled, key => settings.symbols[key]?.enabled === true);
+      const sameSet = syncedPairs.length === currentLive.pairs.length && syncedPairs.every(key => currentLive.pairs.includes(key));
+      if (!sameSet) {
+        const seq = ++arbConfigSaveSeq;
+        const liveResult = applyLiveSettings(
+          { pairs: syncedPairs },
+          { applicable: () => seq === arbConfigSaveSeq, beforeCommit: () => assertArbDepthLimit(next) },
+        );
+        if (liveResult && typeof (liveResult as Promise<unknown>).then === 'function') {
+          return Promise.resolve(liveResult).then(() => commitArbConfig(next));
+        }
+        return commitArbConfig(next);
+      }
+    }
+    ++arbConfigSaveSeq;
+    return commitArbConfig(next);
   }
 
   return {

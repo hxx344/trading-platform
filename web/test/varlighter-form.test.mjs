@@ -18,13 +18,13 @@ import {
   formFromConfig, formatDbBytes, formatEventVenue, formatLagMs, lagTone, lagVerdict, leadWatcherRequest,
 } from '../src/varlighter/varlighter-lead-form.ts';
 import {
-  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalFields, globalForm, globalRequest, parseState,
+  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
   SIMPLE_SORT_KEYS, directionSides, entryProgress, matchesCombo, pairLabel, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch, quickEnableBody,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, recordingStatus, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
   baselineMissing, blockedAtEntry, breakdownRows, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
-  tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
+  tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
@@ -907,4 +907,21 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
     venues: [{ venue: 'xyz', name: 'XYZ', collateralAsset: 'USDC', equityCurve: [], pnlCurve: [{ at: 1000, pnlUsd: 3.2, equityUsd: null }], pnlError: null }],
   }, 'xyz');
   assert.equal(xyzCurve?.title, 'XYZ 累计交易净盈亏（含资金费与手续费）');
+
+  // 基线与成本字段剔除重复的 3 个旧风控字段并透传原有值；资金与杠杆主区仅保留 maxLeverage
+  const baseFields = globalBaseFields(DEFAULT_GLOBAL);
+  assert.equal(baseFields.some(f => ['maxOpenPositions', 'maxTotalNotionalUsd', 'dailyLossLimitUsd'].includes(f.key)), false);
+  assert.equal(baseFields.some(f => f.key === 'xyzFeeBps'), true);
+  assert.equal(globalBaseFields(legacyGlobal).some(f => f.key === 'xyzFeeBps'), false);
+  const customOld = { ...DEFAULT_GLOBAL, maxOpenPositions: 12, maxTotalNotionalUsd: 50_000, dailyLossLimitUsd: 777, paused: true };
+  const baseEdited = globalRequest({ ...globalForm(customOld), windowHours: '48' }, baseFields, customOld);
+  assert.equal(baseEdited.ok, true);
+  if (baseEdited.ok) {
+    assert.deepEqual(
+      [baseEdited.value.windowHours, baseEdited.value.maxOpenPositions, baseEdited.value.maxTotalNotionalUsd, baseEdited.value.dailyLossLimitUsd, baseEdited.value.paused],
+      [48, 12, 50_000, 777, true],
+    );
+  }
+  assert.deepEqual(CORE_EXEC_KEYS, ['maxLeverage']);
+  assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利已启用');
 });

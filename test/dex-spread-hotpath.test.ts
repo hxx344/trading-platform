@@ -289,8 +289,12 @@ test('总览的「为什么没开仓」：实盘总开关没开、没启用的�
   assert.deepEqual([row().gate?.blocker, row().gate?.attention], ['已暂停', false], '策略风控排在实盘检查前面');
 
   store.saveLive(closedLive('loss', LIVE_BTC, T0 - 1_000, { reason: 'stop', qty: 1, netUsd: -5 }));
+  // 有实盘模块后，亏损上限统一以实盘限额为准，旧版全局参数里的 dailyLossLimitUsd 不再二次拦截。
   engine.views.settings({ revision: paused.revision, global: { paused: false, dailyLossLimitUsd: 1 } });
-  assert.deepEqual([row().gate?.blocker, row().gate?.attention], [LOSS_BLOCK, true], '当日亏损上限要人处理');
+  assert.deepEqual([row().gate?.blocker, row().gate?.attention], ['实盘总开关未开', false], '实盘限额未开着前仍按总开关未开处理');
+  await engine.refreshAccounts(() => AbortSignal.timeout(1000));
+  await engine.views.liveSettings({ on: true, limits: { ...engine.live()!.settings().limits, dailyLossUsd: 1 } });
+  assert.deepEqual([row().gate?.blocker, row().gate?.attention], ['当日已实现亏损达到上限 1 美元', true], '当日亏损上限由实盘限额统一拦截并提示处理');
 });
 
 test('运行中才打开实盘：之前不预热的配对，第一次开仓判断当场从库里建完整基线', async t => {

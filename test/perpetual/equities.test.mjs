@@ -62,8 +62,10 @@ test('不在清单里的股票代码保持隔离：同名不同标的（Gate 的
   assert.equal(verifiedEquityTicker('gate', 'ANTA_USDT'), null);
   assert.deepEqual(classifyMarketIdentity('gate', 'ANTA', { ...rows.gate, name: 'ANTA_USDT' }), { base: 'GATE:STOCKS:ANTA', displayBase: 'ANTA', multiplier: 1, assetClass: 'stocks', comparable: false, contractUnit: '平台独立标的与合约单位；不按同名代码跨平台配对', identitySource: 'contract_type=stocks;is_pre_market=false' });
   assert.equal(classifyMarketIdentity('binance', 'NEWLISTING9', { ...rows.binance, symbol: 'NEWLISTING9USDT' }).comparable, false);
-  // 加密合约不受影响：清单只对官方标为股票的行生效。
-  assert.deepEqual(classifyMarketIdentity('gate', 'SOXL', { name: 'SOXL_USDT', contract_type: '', is_pre_market: false }), { assetClass: 'crypto', identitySource: 'contract_type=crypto;is_pre_market=false' });
+  // 普通加密合约继续按原类别归组。已核对的同一股票合约若突然标成加密，则需要重新确认标的。
+  assert.deepEqual(classifyMarketIdentity('gate', 'BTC', { name: 'BTC_USDT', contract_type: '', is_pre_market: false }), { assetClass: 'crypto', identitySource: 'contract_type=crypto;is_pre_market=false' });
+  const changed = classifyMarketIdentity('gate', 'SOXL', { name: 'SOXL_USDT', contract_type: '', is_pre_market: false });
+  assert.deepEqual([changed.base, changed.comparable], ['GATE:EQUITY-REVIEW:SOXL', false]);
 });
 
 test('与加密货币重名的代码按该所官方的标的代码归并（Bybit 的 AMDSTOCK 对应 AMD）', () => {

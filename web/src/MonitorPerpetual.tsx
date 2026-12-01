@@ -55,6 +55,7 @@ const pageSize = 30;
 const emptyQuotes: PerpetualQuote[] = [];
 const emptyExchanges: PerpetualExchange[] = [];
 const emptySpreads: PerpetualSpread[] = [];
+const emptyRanking = { ranking: emptySpreads, equityReviews: [] as string[] };
 const exchangeLabels = { connecting: "连接中", live: "实时", stale: "已过期", error: "连接异常", disabled: "未启用" };
 const clockFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const delistingFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -159,7 +160,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable }: { onExpired: () 
   const marketActive = workspace !== "positions";
   const crossex = usePerpetualCrossExSettings(marketActive, onExpired);
   const blockedKey = crossex.data ? JSON.stringify([crossex.data.revision, crossex.data.config]) : "";
-  const [inspection, setInspection] = useState<{ key: string; base: string; snapshot: PerpetualSnapshot; ranking: PerpetualSpread[]; page: number; blockedKey: string } | null>(null);
+  const [inspection, setInspection] = useState<{ key: string; base: string; snapshot: PerpetualSnapshot; ranking: PerpetualSpread[]; equityReviews: string[]; page: number; blockedKey: string } | null>(null);
   // Release frozen rows when the policy changes; metadata polling still applies below.
   if (inspection && inspection.blockedKey !== blockedKey) setInspection(null);
   const paused = opportunitiesActive && inspection !== null;
@@ -239,7 +240,12 @@ export function PerpetualPanel({ onExpired, crossExAvailable }: { onExpired: () 
   const selectQuotes = useMemo(() => createPerpetualQuoteSelector(), []);
   const selectScannerPairs = useMemo(() => createScannerDataPairSelector(), []);
   const rankingFilters = useMemo(() => ({ ...filters, search, applyNumericThresholds: false }), [filters, search]);
-  const fullRanking = useMemo(() => paused ? inspection.ranking : opportunitiesActive && view === "rank" && visibleData && now ? selectRanking(visibleData, rankingFilters, now, qualityBudget, fx) : emptySpreads, [paused, inspection, opportunitiesActive, view, visibleData, rankingFilters, now, selectRanking, qualityBudget, fx]);
+  const { ranking: fullRanking, equityReviews } = useMemo(() => {
+    if (paused) return inspection;
+    if (!opportunitiesActive || view !== "rank" || !visibleData || !now) return emptyRanking;
+    const ranking = selectRanking(visibleData, rankingFilters, now, qualityBudget, fx);
+    return { ranking, equityReviews: selectRanking.equityReviews() };
+  }, [paused, inspection, opportunitiesActive, view, visibleData, rankingFilters, now, selectRanking, qualityBudget, fx]);
   const qualifiedRanking = useMemo(() => filterCrossExRanking(fullRanking, crossex.error ? null : crossex.data, crossex.spotTransferPairs, now), [fullRanking, crossex.data, crossex.error, crossex.spotTransferPairs, now]);
   const categoryRanking = useMemo(() => qualifiedRanking.filter(row => categorySet.has(scannerPairCategory(row)) && (!hubPair.longExchange || row.long.exchange === hubPair.longExchange) && (!hubPair.shortExchange || row.short.exchange === hubPair.shortExchange)), [qualifiedRanking, hubPair, categorySet]);
   // Apply inexpensive quote conditions first; the data queue always sees all
@@ -459,7 +465,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable }: { onExpired: () 
     const key = perpetualSpreadKey(row), base = row.base;
     if (toggle && expanded === key) { setInspection(null); return; }
     setDetailTab(tab);
-    if (data) setInspection(previous => previous ? { ...previous, key, base } : { key, base, snapshot: data, ranking, page: visiblePage, blockedKey });
+    if (data) setInspection(previous => previous ? { ...previous, key, base } : { key, base, snapshot: data, ranking, equityReviews, page: visiblePage, blockedKey });
     requestAnimationFrame(() => { const table = document.querySelector(".scanner-table-wrap"); if (table) table.scrollLeft = 0; });
   }
   function updateFilters(update: Partial<PerpetualFilters>) {
@@ -567,6 +573,11 @@ export function PerpetualPanel({ onExpired, crossExAvailable }: { onExpired: () 
       {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <><span>筛选范围：全部 {categoryRanking.length} 个候选组合</span><span>匹配 {ranking.length}</span>{rangeSelection.pending > 0 ? <span className="scanner-filter-pending">{!ranges.needsMetrics && ranges.historyHours.length === 1 && ranges.historyHours[0] === 720 ? "30天历史待补齐" : "待采集"} {rangeSelection.pending}{scannerLoading ? " · 自动补齐中" : ""}</span> : null}{rangeSelection.missing > 0 ? <span>缺失或过期 {rangeSelection.missing}</span> : null}{(scannerData?.progress?.deferred ?? 0) > 0 ? <span>部分数据稍后重试</span> : null}</>}
     </div> : null}
     {problem ? <div className="perp-notice" role="status">{problem}</div> : null}
+    {view === "rank" && equityReviews.length > 0 ? <details className="perp-notice">
+      <summary>每股报价口径待复核 · {equityReviews.length} 个组合暂停排名</summary>
+      <ul>{equityReviews.slice(0, 50).map(reason => <li key={reason}>{reason}</li>)}</ul>
+      {equityReviews.length > 50 ? <p>当前列出前 50 项，可按股票代码筛选。</p> : null}
+    </details> : null}
     {view === "rank" && scannerSort ? <div className="scanner-filter-progress" role="status" aria-label="全量排序状态"><span>排序：{SCANNER_COLUMNS.find(column => column.id === scannerSort.column)?.label}{scannerSort.leg ? ` · ${scannerSort.leg === "long" ? "多腿" : "空腿"}` : ""} · {scannerSort.direction === "desc" ? "从高到低" : "从低到高"}</span><span>{sortRequirements.needsFx ? "按 USDT 等值比较，显示保留原币；" : ""}缺失或过期置后</span>{needsScannerData && (scannerData?.progress?.pending ?? 0) > 0 ? <span className="scanner-filter-pending">排序数据待采集 {scannerData?.progress?.pending}{scannerLoading ? " · 自动补齐中" : ""}</span> : null}</div> : null}
     {data?.storageError ? <div className="perp-notice" role="status">快照保存异常：{data.storageError}</div> : null}
     {crossex.error || crossex.saveError ? <div className="perp-notice" role="alert">{crossex.saveError || crossex.error}</div> : null}

@@ -183,7 +183,16 @@ function equityIdentity(exchange, raw, metadata) {
   } else if (exchange === 'lighter') {
     if (number(metadata.funding_premium_multiplier) === 50 && number(metadata.multiplier) === 1 && number(metadata.quote_multiplier) === 1) evidence = 'funding_premium_multiplier=50;multiplier=1;quote_multiplier=1';
   }
-  if (!evidence) return null;
+  if (!evidence) {
+    const fields = { bybit: ['symbolType', 'marketRegion', 'underlyingTicker', 'isPreListing'], binance: ['contractType', 'underlyingType'],
+      aster: ['symbolType', 'underlyingSubType'], okx: ['instCategory', 'ruleType', 'ctValCcy', 'settleCcy', 'ctVal', 'ctMult'],
+      bitget: ['isRwa'], gate: ['contract_type', 'is_pre_market'], lighter: ['funding_premium_multiplier', 'multiplier', 'quote_multiplier'] }[exchange];
+    if (!fields) return null;
+    const actual = fields.map(field => `${field}=${String(metadata[field] ?? '缺失')}`).join(', ');
+    const expected = exchange === 'bybit' ? `，已核对的标的为 ${verifiedEquityUnderlying(exchange, symbol)}` : '';
+    return { base: `${exchange.toUpperCase()}:EQUITY-REVIEW:${raw}`, displayBase: raw, assetClass: 'equity', multiplier: 1, comparable: false,
+      contractUnit: `每股口径待复核（目录字段已变化：${actual}${expected}）`, identitySource: actual };
+  }
   return { base: `EQUITY:${ticker}`, displayBase: ticker, assetClass: 'equity', multiplier: 1, comparable: true, contractUnit: '每股', identitySource: `${evidence};cross-venue per-share price check (scripts/perpetual-equities.mjs)` };
 }
 
@@ -260,7 +269,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       return assertArray(data.data, exchangeId)
         .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && STABLE_QUOTES.has(row.quoteCoin))
         // RWA rows carry no stock / commodity / index field: keep only the verified share contracts.
-        .map(row => ({ row, identity: row.isRwa !== 'YES' ? {} : productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null })).filter(item => item.identity)
+        .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : {}) })).filter(item => item.identity)
         .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
     if (results.every(result => result.status === 'rejected')) throw results[0].reason;
@@ -411,9 +420,9 @@ function quote(row, receivedAt, sourceTime, fields) {
   for (const key of ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource']) if (row[key] !== undefined) result[key] = row[key];
   let hasFields = false;
   for (const [key, raw] of Object.entries(fields)) {
-    if (raw === undefined) continue;
+    if (raw === undefined || (key === 'equityIndex' && !row.base.startsWith('EQUITY:'))) continue;
     hasFields = true;
-    if (['bid', 'ask', 'mark', 'last'].includes(key)) {
+    if (['bid', 'ask', 'mark', 'equityIndex', 'last'].includes(key)) {
       const value = number(raw, true);
       result[key] = value === null ? null : value / result.multiplier;
     } else result[key] = raw === null ? null : number(raw);
@@ -452,7 +461,7 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
         if (!market) continue;
         const update = quote(market, now, timestamp(row.ts) ?? result.value.responseTime, {
           bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz),
-          mark: row.markPrice, last: row.lastPr, fundingRate: row.fundingRate,
+          mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPr, fundingRate: row.fundingRate,
           fundingIntervalHours: row.fundingRate === undefined ? undefined : market.fundingIntervalHours,
           nextFundingAt: row.nextFundingTime,
         });
@@ -474,7 +483,7 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
     if (!market) continue;
     const fields = exchangeId === 'bybit'
       ? {
-        bid: bestPrice(row.bid1Price, row.bid1Size), ask: bestPrice(row.ask1Price, row.ask1Size),
+        bid: bestPrice(row.bid1Price, row.bid1Size), ask: bestPrice(row.ask1Price, row.ask1Size), equityIndex: row.indexPrice,
         fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
         fundingIntervalHours: row.fundingIntervalHour === undefined
           ? (row.fundingRate === undefined ? undefined : market.fundingIntervalHours)
@@ -509,7 +518,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     for (const row of Array.isArray(data) ? data : [data]) {
       if (!row || (row.st !== undefined && row.st !== 1)) continue;
       if (row.e === 'bookTicker') add(row.s, row.T ?? row.E, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) });
-      else if (row.e === 'markPriceUpdate') add(row.s, row.E, { mark: row.p, fundingRate: row.r, nextFundingAt: row.T, fundingIntervalHours: bySymbol.get(row.s)?.fundingIntervalHours });
+      else if (row.e === 'markPriceUpdate') add(row.s, row.E, { mark: row.p, equityIndex: row.i, fundingRate: row.r, nextFundingAt: row.T, fundingIntervalHours: bySymbol.get(row.s)?.fundingIntervalHours });
       else if (row.e === '24hrTicker') add(row.s, row.E, { last: row.c });
     }
   } else if (exchangeId === 'bybit' && decoded.topic?.startsWith('orderbook.1.')) {
@@ -523,7 +532,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     const row = decoded.data;
     if (row && !Array.isArray(row)) {
       const symbol = row.symbol || decoded.topic.slice(8);
-      add(symbol, decoded.ts, { bid: row.bid1Price === undefined ? undefined : bestPrice(row.bid1Price, row.bid1Size), ask: row.ask1Price === undefined ? undefined : bestPrice(row.ask1Price, row.ask1Size), mark: row.markPrice, last: row.lastPrice, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
+      add(symbol, decoded.ts, { bid: row.bid1Price === undefined ? undefined : bestPrice(row.bid1Price, row.bid1Size), ask: row.ask1Price === undefined ? undefined : bestPrice(row.ask1Price, row.ask1Size), mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPrice, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
         fundingIntervalHours: row.fundingIntervalHour ?? (row.fundingRate !== undefined ? bySymbol.get(symbol)?.fundingIntervalHours : undefined) });
     }
   } else if (exchangeId === 'okx' && Array.isArray(decoded.data)) {
@@ -540,14 +549,14 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
   } else if (exchangeId === 'bitget' && decoded.arg?.channel === 'ticker' && Array.isArray(decoded.data)) {
     for (const row of decoded.data) {
       const symbol = row.instId || decoded.arg.instId;
-      add(symbol, row.ts ?? decoded.ts, { bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz), mark: row.markPrice, last: row.lastPr, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime, fundingIntervalHours: bySymbol.get(symbol)?.fundingIntervalHours });
+      add(symbol, row.ts ?? decoded.ts, { bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz), mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPr, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime, fundingIntervalHours: bySymbol.get(symbol)?.fundingIntervalHours });
     }
   } else if (exchangeId === 'gate' && decoded.event === 'update') {
     const entries = Array.isArray(decoded.result) ? decoded.result : [decoded.result];
     for (const row of entries) {
       if (!row) continue;
       if (decoded.channel === 'futures.book_ticker') add(row.s, row.t ?? decoded.time_ms, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) });
-      else if (decoded.channel === 'futures.tickers') add(row.contract, decoded.time_ms ?? timestamp(decoded.time, 's'), { mark: row.mark_price, last: row.last, fundingRate: row.funding_rate, fundingIntervalHours: bySymbol.get(row.contract)?.fundingIntervalHours,
+      else if (decoded.channel === 'futures.tickers') add(row.contract, decoded.time_ms ?? timestamp(decoded.time, 's'), { mark: row.mark_price, equityIndex: row.index_price, last: row.last, fundingRate: row.funding_rate, fundingIntervalHours: bySymbol.get(row.contract)?.fundingIntervalHours,
         nextFundingAt: row.funding_next_apply === undefined ? undefined : timestamp(row.funding_next_apply, 's') });
     }
   } else if (exchangeId === 'hyperliquid') {
@@ -573,7 +582,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
         // Stats rates are percentage points, hourly. Last paid funding_rate is
         // intentionally not substituted for estimated current_funding_rate.
         const rate = number(row.current_funding_rate);
-        add(m.symbol, decoded.timestamp, { bid: row.best_bid_price, ask: row.best_ask_price, mark: row.mark_price, last: row.last_trade_price, fundingRate: row.current_funding_rate === undefined ? undefined : rate === null ? null : rate / 100,
+        add(m.symbol, decoded.timestamp, { bid: row.best_bid_price, ask: row.best_ask_price, mark: row.mark_price, equityIndex: row.index_price, last: row.last_trade_price, fundingRate: row.current_funding_rate === undefined ? undefined : rate === null ? null : rate / 100,
           fundingIntervalHours: 1, nextFundingAt: Math.floor((timestamp(decoded.timestamp) || receivedAt) / HOUR + 1) * HOUR });
       }
     }

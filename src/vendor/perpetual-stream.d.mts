@@ -11,7 +11,7 @@ export interface PerpetualExchange {
 /** One contract's public quote; prices per base asset (the contract multiplier taken out), rates decimal per interval, times epoch ms. */
 export interface PerpetualQuote {
   exchange: string; symbol: string; base: string; quoteCurrency: string; multiplier?: number;
-  bid: number | null; ask: number | null; mark: number | null; last: number | null;
+  bid: number | null; ask: number | null; mark: number | null; last: number | null; equityIndex?: number | null; equityIndexAt?: number;
   fundingRate: number | null; fundingIntervalHours: number | null; nextFundingAt: number | null;
   sourceTime: number | null; receivedAt: number; transport: 'ws' | 'rest';
   bidAt?: number; askAt?: number; bidAskAt?: number; markAt?: number; lastAt?: number; fundingAt?: number;

@@ -94,6 +94,43 @@ function compatiblePair(long: PerpetualExchange, short: PerpetualExchange, mode:
   return true;
 }
 
+// In multiplicative distance this is halfway between parity and a 3-for-2 split.
+// Only a separate, current venue reference can explain a larger dislocation as a price spread.
+const EQUITY_RECHECK_RATIO = Math.sqrt(1.5);
+const EQUITY_REFERENCE_AGREEMENT = 1.03;
+const priceRatio = (a: number, b: number) => Math.max(a, b) / Math.min(a, b);
+
+function equityUnitReview(left: PerpetualQuote, right: PerpetualQuote, mode: PerpetualPriceMode, leftRate: number, rightRate: number, now: number): string | null {
+  const bookMid = (quote: PerpetualQuote) => positive(quote.bid) && positive(quote.ask) && quote.ask >= quote.bid ? (quote.bid + quote.ask) / 2 : null;
+  const a = mode === "mark" ? left.mark : bookMid(left), b = mode === "mark" ? right.mark : bookMid(right);
+  // With only one book side, compare only a genuine non-overlapping bid/ask. A wide or incomplete
+  // book cannot manufacture evidence of a unit change from an arbitrary side taken as its midpoint.
+  const executableRatio = Math.max(
+    positive(left.bid) && positive(right.ask) ? left.bid * leftRate / (right.ask * rightRate) : 0,
+    positive(right.bid) && positive(left.ask) ? right.bid * rightRate / (left.ask * leftRate) : 0);
+  if (mode === "book" && executableRatio < EQUITY_RECHECK_RATIO) return null;
+  const ratio = positive(a) && positive(b) ? priceRatio(a * leftRate, b * rightRate) : executableRatio;
+  if (ratio < EQUITY_RECHECK_RATIO) return null;
+  const reference = (quote: PerpetualQuote) => {
+    const primaryAt = quotePriceTime(quote, mode);
+    const [value, stamp, source] = quote.equityIndexAt !== undefined
+      ? [quote.equityIndex, quote.equityIndexAt, "指数"] as const
+      : mode === "book" ? [quote.mark, quote.markAt, "标记价"] as const : [bookMid(quote), quote.bidAskAt, "盘口中间价"] as const;
+    const at = Math.min(quote.receivedAt, stamp ?? NaN);
+    // A reference from before the price jump cannot reconfirm its unit, even if still within the usual age limit.
+    return typeof value === "number" && positive(value) && at <= now + 5_000 && at >= primaryAt && at - primaryAt <= 5_000 ? { value, at, source } : null;
+  };
+  const first = reference(left), second = reference(right);
+  const names = [`${left.exchange}/${left.symbol}`, `${right.exchange}/${right.symbol}`].sort().join("、");
+  const priceKind = mode === "mark" ? "标记价" : a !== null && b !== null ? "盘口中间价" : "两腿可成交报价";
+  const evidence = `${left.base.slice(7)} · ${names} · ${priceKind}相差 ${ratio.toFixed(2)} 倍`;
+  if (!first || !second || Math.abs(first.at - second.at) > 5_000) return `${evidence}，缺少变价后同步的指数或参考报价`;
+  const referenceRatio = priceRatio(first.value * leftRate, second.value * rightRate);
+  if (referenceRatio <= EQUITY_REFERENCE_AGREEMENT) return null;
+  const sources = [...new Set([first.source, second.source])].sort().join("与");
+  return `${evidence}，两所${sources}相差 ${referenceRatio.toFixed(2)} 倍`;
+}
+
 export function rankPerpetualSpreads(snapshot: PerpetualSnapshot, filters: PerpetualFilters, now: number, budget: QualityBudget = defaultQualityBudget, fx: PerpetualFxSnapshot | null = null): PerpetualSpread[] {
   return collectPerpetualSpreads(snapshot, filters, now, false, budget, fx);
 }
@@ -117,7 +154,7 @@ function rankingContext(snapshot: PerpetualSnapshot, filters: PerpetualFilters, 
   const compare = (a: PerpetualSpread, b: PerpetualSpread) =>
     (fundingSort ? comparableMetric(b.fundingSpread8h) - comparableMetric(a.fundingSpread8h) : netSort ? comparableMetric(b.netSpreadPercent) - comparableMetric(a.netSpreadPercent) : b.spreadPercent - a.spreadPercent)
     || compareText(a.base, b.base) || compareLegs(a.long, a.short, b.long, b.short);
-  return { compare, collect(base: string, source: Iterable<PerpetualQuote>, bestPerBase: boolean): PerpetualSpread[] {
+  return { compare, collect(base: string, source: Iterable<PerpetualQuote>, bestPerBase: boolean, reviews?: Set<string>): PerpetualSpread[] {
     if (snapshot.status === "unavailable" || (search && !base.includes(search))) return [];
     if (filters.favoritesOnly && !favorites.has(base) && favoritePairs.size === 0) return [];
     const quotes = [];
@@ -146,6 +183,16 @@ function rankingContext(snapshot: PerpetualSnapshot, filters: PerpetualFilters, 
         if (sellPrice === null) continue;
         // Never compare unlike currency units directly or silently assume a stablecoin peg.
         if (crossCurrency && (!longLeg.fx || !shortLeg.fx)) continue;
+        if (blockedPairs.size || (filters.favoritesOnly && !favorites.has(base))) {
+          const key = perpetualSpreadKey({ base, long, short });
+          if (blockedPairs.has(key) || (filters.favoritesOnly && !favorites.has(base) && !favoritePairs.has(key))) continue;
+        }
+        if (base.startsWith("EQUITY:")) {
+          const longRate = crossCurrency ? (longLeg.fx!.bid + longLeg.fx!.ask) / 2 : 1;
+          const shortRate = crossCurrency ? (shortLeg.fx!.bid + shortLeg.fx!.ask) / 2 : 1;
+          const review = equityUnitReview(long, short, filters.priceMode, longRate, shortRate, now);
+          if (review) { reviews?.add(review); continue; }
+        }
         const referenceBuyPrice = crossCurrency ? buyPrice * longLeg.fx!.ask : buyPrice;
         const referenceSellPrice = crossCurrency ? sellPrice * shortLeg.fx!.bid : sellPrice;
         const spreadPercent = (referenceSellPrice / referenceBuyPrice - 1) * 100;
@@ -159,10 +206,6 @@ function rankingContext(snapshot: PerpetualSnapshot, filters: PerpetualFilters, 
         if (applyNumericThresholds) {
           if (metric === null) continue;
           if (fundingSort ? !Number.isFinite(metric) || metric <= 0 || metric < (filters.minFundingSpreadPercent ?? 0) : metric < filters.minSpreadPercent) continue;
-        }
-        if (blockedPairs.size || (filters.favoritesOnly && !favorites.has(base))) {
-          const key = perpetualSpreadKey({ base, long, short });
-          if (blockedPairs.has(key) || (filters.favoritesOnly && !favorites.has(base) && !favoritePairs.has(key))) continue;
         }
         const orderingMetric = comparableMetric(metric);
         if (best && (orderingMetric < bestMetric || (orderingMetric === bestMetric && compareLegs(long, short, best.long, best.short) >= 0))) continue;
@@ -286,7 +329,8 @@ export function createPerpetualRankingSelector() {
   let previousStaleAfter = 0;
   let previousNow = 0;
   let result: PerpetualSpread[] = [];
-  return (snapshot: PerpetualSnapshot, filters: PerpetualFilters, now: number, budget: QualityBudget = defaultQualityBudget, fx: PerpetualFxSnapshot | null = null): PerpetualSpread[] => {
+  const reviews = new Map<string, Set<string>>();
+  const select = (snapshot: PerpetualSnapshot, filters: PerpetualFilters, now: number, budget: QualityBudget = defaultQualityBudget, fx: PerpetualFxSnapshot | null = null): PerpetualSpread[] => {
     const venueKey = snapshot.exchanges.map(exchange => `${exchange.id}:${exchange.kind}:${exchange.status}`).join("|");
     const statusKey = snapshot.status === "unavailable" ? "unavailable" : "available";
     if (filters !== previousFilters || budget !== previousBudget) settingsKey = JSON.stringify([filters, budget]);
@@ -325,10 +369,13 @@ export function createPerpetualRankingSelector() {
       const changedRows: PerpetualSpread[] = [];
       let changedGroupCount = 0;
       for (const base of dirty) {
+        reviews.delete(base);
         const group = groups.get(base);
         if (!group) continue;
         changedGroupCount++;
-        group.rows = context.collect(base, group.quotes.values(), false);
+        const reasons = base.startsWith("EQUITY:") ? new Set<string>() : undefined;
+        group.rows = context.collect(base, group.quotes.values(), false, reasons);
+        if (reasons?.size) reviews.set(base, reasons);
         changedRows.push(...group.rows);
         group.nextExpiry = Infinity;
         for (const quote of group.quotes.values()) group.nextExpiry = Math.min(group.nextExpiry, quoteRankingExpiry(quote, filters.priceMode, snapshot.staleAfterMs, now));
@@ -362,6 +409,7 @@ export function createPerpetualRankingSelector() {
     previousStatus = statusKey; previousStaleAfter = snapshot.staleAfterMs; previousNow = now;
     return result;
   };
+  return Object.assign(select, { equityReviews: () => [...reviews.values()].flatMap(reasons => [...reasons]).sort() });
 }
 
 export const defaultPerpetualFilters: PerpetualFilters = {

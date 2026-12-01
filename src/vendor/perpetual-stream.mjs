@@ -8,13 +8,13 @@ export const perpetualPriceIdentity = (market) => JSON.stringify([market.exchang
 
 export const PERPETUAL_STALE_MS = 30_000;
 export const MAX_FUTURE_MS = 5_000;
-const fields = ['bid', 'ask', 'mark', 'last', 'fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
-const priceFields = new Set(['bid', 'ask', 'mark', 'last']);
+const fields = ['bid', 'ask', 'mark', 'equityIndex', 'last', 'fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
+const priceFields = new Set(['bid', 'ask', 'mark', 'equityIndex', 'last']);
 const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
 const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
 const catalogFields = new Set(['delisting', 'delistingAt', ...feeFields, ...identityFields]);
 const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
-const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
+const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const historyIdentities = new WeakMap();
 
 /** Only changed fields cross the wire. The retained baseline is exactly what readers received. */

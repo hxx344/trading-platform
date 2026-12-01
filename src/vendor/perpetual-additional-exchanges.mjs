@@ -33,6 +33,14 @@ async function request(url, options, fetchImpl, signal) {
   return response.json();
 }
 
+export function entropyShareIdentity(symbol, verifiedTicker = verifiedEquityTicker) {
+  const displayBase = symbol.slice(3);
+  const preipo = ['OAI', 'ANTH'].includes(displayBase);
+  const share = !preipo && (ENTROPY_EQUITIES.has(displayBase) || verifiedTicker('entropy', symbol) === displayBase);
+  const base = share ? `EQUITY:${displayBase}` : `ENTROPY:${displayBase}:${preipo ? 'MARKETCAP' : 'CONTRACT'}`;
+  return { base, displayBase, comparable: share, contractUnit: share ? '每股' : preipo ? '每 1 美元报价代表 10 亿美元市值' : 'Entropy 独立合约规格' };
+}
+
 export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch, signal, now = Date.now() } = {}) {
   if (exchangeId === 'rh-lighter') {
     const data = await request(`${RH_API}/api/v1/orderBookDetails`, {}, fetchImpl, signal);
@@ -40,21 +48,28 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
     return data.order_book_details.filter(item => item.market_type === 'perp' && item.status === 'active' && Number.isInteger(item.market_id) && typeof item.symbol === 'string' && item.symbol.length > 0).map(item => {
       const crypto = RH_CRYPTO.has(item.symbol), preipo = RH_PREIPO.has(item.symbol);
       // The hand-checked lists above win; the price-checked list only adds RWA-tier contracts they do not name.
-      const share = RH_EQUITIES.has(item.symbol) || (!crypto && !preipo && Number(item.funding_premium_multiplier) === 50 && Number(item.multiplier) === 1 && Number(item.quote_multiplier) === 1 && verifiedEquityTicker('rh-lighter', item.symbol) === item.symbol);
+      const verifiedUnits = Number(item.funding_premium_multiplier) === 50 && Number(item.multiplier) === 1 && Number(item.quote_multiplier) === 1;
+      // Older manual entries predate these directory fields. An explicitly changed unit invalidates that evidence.
+      const manual = RH_EQUITIES.has(item.symbol);
+      const unitConflict = (item.funding_premium_multiplier !== undefined && Number(item.funding_premium_multiplier) !== 50)
+        || (item.multiplier !== undefined && Number(item.multiplier) !== 1) || (item.quote_multiplier !== undefined && Number(item.quote_multiplier) !== 1);
+      const share = manual ? !unitConflict : !crypto && !preipo && verifiedUnits && verifiedEquityTicker('rh-lighter', item.symbol) === item.symbol;
       const base = share ? `EQUITY:${item.symbol}` : crypto ? item.symbol : `RH-LIGHTER:${item.symbol}:${preipo ? 'PREIPO' : 'CONTRACT'}`;
       // The public directory reports percentage units for the Standard tier.
       // Premium/Plus account fees are different and require an account override.
       // https://apidocs.rh.lighter.xyz/reference/orderbooks
       const feePercent = finite(item.taker_fee);
       const takerFeeRate = feePercent !== null && feePercent >= 0 && feePercent <= 10 ? feePercent / 100 : null;
-      return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, fundingIntervalHours: 1, marketId: item.market_id, contractUnit: share ? '每股' : crypto ? '每枚' : preipo ? '平台独立 Pre-IPO 规格' : 'rh-Lighter 独立合约规格', comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
+      const contractUnit = manual && unitConflict ? `每股口径待复核（资金费档 ${item.funding_premium_multiplier}，乘数 ${item.multiplier}，报价乘数 ${item.quote_multiplier}）`
+        : share ? '每股' : crypto ? '每枚' : preipo ? '平台独立 Pre-IPO 规格' : 'rh-Lighter 独立合约规格';
+      return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, fundingIntervalHours: 1, marketId: item.market_id, contractUnit, comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
     });
   }
   if (exchangeId === 'entropy') {
     const data = await request(HL_API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'meta', dex: 'io' }) }, fetchImpl, signal);
     if (!Array.isArray(data.universe) || data.collateralToken !== 0) throw new Error('Entropy 合约目录或抵押资产发生变化');
     return data.universe.filter(item => !item.isDelisted && typeof item.name === 'string' && /^io:[A-Za-z0-9._-]+$/.test(item.name)).map(item => {
-      const symbol = item.name, displayBase = symbol.slice(3), preipo = ['OAI', 'ANTH'].includes(displayBase), share = ENTROPY_EQUITIES.has(displayBase) || (!preipo && verifiedEquityTicker('entropy', symbol) === displayBase);
+      const symbol = item.name;
       // Tier-0 API fees on USDC collateral; market-specific deployer and growth
       // multipliers are read from the existing directory, never assumed.
       // https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees
@@ -64,7 +79,7 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
         ? 0.00045 * (deployerScale < 1 ? 1 + deployerScale : 2 * deployerScale) * (item.growthMode === 'enabled' ? 0.1 : 1) : null;
       // New markets and market-cap contracts must not collide with unrelated CEX
       // tokens or similarly named per-share products. Review their specs first.
-      return { id: `entropy:${symbol}`, exchange: 'entropy', symbol, base: share ? `EQUITY:${displayBase}` : `ENTROPY:${displayBase}:${preipo ? 'MARKETCAP' : 'CONTRACT'}`, displayBase, quoteCurrency: 'USDC', collateralCurrency: 'USDC', multiplier: 1, fundingIntervalHours: 1, dex: 'io', contractUnit: share ? '每股' : preipo ? '每 1 美元报价代表 10 亿美元市值' : 'Entropy 独立合约规格', comparable: share, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'entropy-standard' };
+      return { id: `entropy:${symbol}`, exchange: 'entropy', symbol, ...entropyShareIdentity(symbol), quoteCurrency: 'USDC', collateralCurrency: 'USDC', multiplier: 1, fundingIntervalHours: 1, dex: 'io', takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'entropy-standard' };
     });
   }
   throw new Error(`不支持的合约平台: ${exchangeId}`);
@@ -122,6 +137,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       if (present(item.best_bid_price)) fields.bid = price(item.best_bid_price);
       if (present(item.best_ask_price)) fields.ask = price(item.best_ask_price);
       if (present(item.mark_price)) fields.mark = price(item.mark_price);
+      if (market.base.startsWith('EQUITY:') && present(item.index_price)) fields.equityIndex = price(item.index_price);
       if (present(item.last_trade_price)) fields.last = price(item.last_trade_price);
       if (present(item.current_funding_rate)) {
         const rate = finite(item.current_funding_rate);
@@ -151,6 +167,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
     if (payload.channel === 'activeAssetCtx' && data.ctx) {
       const fields = {};
       if (present(data.ctx.markPx)) fields.mark = price(data.ctx.markPx);
+      if (market.base.startsWith('EQUITY:') && present(data.ctx.oraclePx)) fields.equityIndex = price(data.ctx.oraclePx);
       if (present(data.ctx.funding)) { fields.fundingRate = finite(data.ctx.funding); fields.fundingIntervalHours = 1; }
       return Object.keys(fields).length ? [quote(market, receivedAt, null, fields)] : [];
     }

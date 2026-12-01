@@ -28,6 +28,9 @@ export interface PerpetualQuote {
   bid: number | null;
   ask: number | null;
   mark: number | null;
+  /** Exchange index/oracle from the public equity contract feed, when supplied. */
+  equityIndex?: number | null;
+  equityIndexAt?: number;
   last: number | null;
   fundingRate: number | null;
   fundingIntervalHours: number | null;

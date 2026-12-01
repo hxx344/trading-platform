@@ -11,14 +11,14 @@ import { addressOf } from '../src/aster/eip712.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { DexOutcomeUnknown, createDexClient } from '../src/dex/ipc.ts';
-import { readTokenAllows, readTokenScope } from '../src/read-token.ts';
+import { READ_TOKEN_MAX_BYTES, readTokenAllows, readTokenScope } from '../src/read-token.ts';
 import { fetchAccount, type AccountSnapshot } from '../src/varlighter/accounts.ts';
 import {
-  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry,
+  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, computeSyncedLivePairs, formatAdaptiveReasons, readArbConfig, summarizeArbTelemetry,
   type ArbTelemetryPosition,
 } from '../src/varlighter/arb-adaptive.ts';
 import {
-  capArbHistory, replayArbHistory, summarizeArbHistory, toArbReplayPair, type ArbHistoryPoint,
+  adaptivePointFromSnapshot, capArbHistory, replayArbHistory, summarizeArbHistory, toArbReplayPair, type ArbHistoryPoint,
 } from '../src/varlighter/arb-history.ts';
 import { runBacktest } from '../src/varlighter/backtest.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
@@ -218,6 +218,81 @@ test('computeAdaptiveParams 覆盖 growthMode 拦截、成本底线、资金费�
     latestSample: latestWithImpact, telemetry, previous: first, now: T0 + 300_000,
   });
   assert.ok(next.entryBpsRich - first.entryBpsRich <= 2.5 + 1e-9, '单次更新受 EMA ±2.5 bps 步长约束');
+  assert.equal(first.breakdown?.minNetBps, 3);
+  assert.equal(first.breakdown?.fastReversion, true);
+  assert.equal(first.breakdown?.halfLifeMin, 25);
+  assert.equal(first.breakdown?.singleLegPenaltyBps, 3);
+  assert.ok(typeof first.breakdown?.devBlendBps === 'number' && typeof first.breakdown?.sigmaBps === 'number');
+
+  // 历史快照经 adaptivePointFromSnapshot 与 formatAdaptiveReasons 还原出的说明应与实时快照 reasons 严格一致
+  const round1 = (v: number) => Math.round(v * 10) / 10;
+  const nextPoint = adaptivePointFromSnapshot({ snap: next, smoothed: true });
+  assert.deepEqual(
+    formatAdaptiveReasons({
+      costFloorBps: nextPoint.costFloorBps!,
+      halfBookBps: round1((nextPoint.bookCostBps ?? 0) / 2),
+      feeRoundTripBps: nextPoint.feeRoundTripBps ?? 0,
+      slip4xBps: round1(4 * (nextPoint.effSlippageBps ?? 0)),
+      minNetBps: nextPoint.minNetBps!,
+      statTargetBps: nextPoint.statTargetBps!,
+      devBlendBps: nextPoint.devBlendBps,
+      sigmaBps: nextPoint.sigmaBps,
+      halfLifeMin: nextPoint.halfLifeMin,
+      fastReversion: nextPoint.fastReversion,
+      samples: nextPoint.samples,
+      hourlyCarryRichBps: nextPoint.hourlyCarryRichBps ?? 0,
+      fundingTiltRichBps: nextPoint.fundingTiltRichBps ?? 0,
+      fundingTiltCheapBps: nextPoint.fundingTiltCheapBps ?? 0,
+      telemetryAdjBps: nextPoint.telemetryAdjBps ?? 0,
+      singleLegPenaltyBps: nextPoint.singleLegPenaltyBps,
+      impact1kBps: nextPoint.impact1kBps,
+      clipUsd: nextPoint.clipUsd,
+      fillRatePct: nextPoint.fillRatePct,
+      iocSlippageBps: nextPoint.iocSlippageBps,
+      smoothed: Boolean(nextPoint.smoothed),
+    }),
+    next.reasons,
+    '历史点还原的拆解说明应与实时快照 reasons 逐字一致',
+  );
+
+  // 低成交率场景（sentCount >= 5 且 fillRate < 0.7）校验 fillRatePct 与自适应放宽滑点往返
+  const lowFillSnap = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair: pairOk, regime: 'rth',
+    stats: { regime: 'rth', samples: 300, median: 0, mean: 0, sigma: 7, std: 8, p05: -10, p25: -4, p75: 5, p95: 13, costMedian: 2, halfLifeMin: 25, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 6, deviation90: 15, deviation95: 19 },
+    allStats: null, minSamples: 60, fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: latestWithImpact,
+    telemetry: { ...telemetry, sentCount: 5, filledCount: 3, fillRate: 0.6 }, previous: first, now: T0 + 600_000,
+  });
+  assert.equal(lowFillSnap.breakdown?.fillRatePct, 60);
+  const lowFillPt = adaptivePointFromSnapshot({ snap: lowFillSnap, smoothed: true });
+  assert.equal(lowFillPt.fillRatePct, 60);
+  assert.ok(lowFillSnap.reasons.some(r => r.includes('近期成交率 60%')));
+  assert.deepEqual(
+    formatAdaptiveReasons({
+      costFloorBps: lowFillPt.costFloorBps!,
+      halfBookBps: round1((lowFillPt.bookCostBps ?? 0) / 2),
+      feeRoundTripBps: lowFillPt.feeRoundTripBps ?? 0,
+      slip4xBps: round1(4 * (lowFillPt.effSlippageBps ?? 0)),
+      minNetBps: lowFillPt.minNetBps!,
+      statTargetBps: lowFillPt.statTargetBps!,
+      devBlendBps: lowFillPt.devBlendBps,
+      sigmaBps: lowFillPt.sigmaBps,
+      halfLifeMin: lowFillPt.halfLifeMin,
+      fastReversion: lowFillPt.fastReversion,
+      samples: lowFillPt.samples,
+      hourlyCarryRichBps: lowFillPt.hourlyCarryRichBps ?? 0,
+      fundingTiltRichBps: lowFillPt.fundingTiltRichBps ?? 0,
+      fundingTiltCheapBps: lowFillPt.fundingTiltCheapBps ?? 0,
+      telemetryAdjBps: lowFillPt.telemetryAdjBps ?? 0,
+      singleLegPenaltyBps: lowFillPt.singleLegPenaltyBps,
+      impact1kBps: lowFillPt.impact1kBps,
+      clipUsd: lowFillPt.clipUsd,
+      fillRatePct: lowFillPt.fillRatePct,
+      iocSlippageBps: lowFillPt.iocSlippageBps,
+      smoothed: Boolean(lowFillPt.smoothed),
+    }),
+    lowFillSnap.reasons,
+  );
 
   // minQuote 下限拦截
   const floorBlocked = computeAdaptiveParams({
@@ -1490,6 +1565,93 @@ test('v0.143.0 自适应参数因果演化：replayArbHistory 因果性、capArb
   assert.ok(replayed.points.some(p => p.fundingTiltRichBps !== null && p.fundingTiltRichBps < 0), '后段正费差反转倾斜');
   assert.ok(replayed.points.some(p => p.clipUsd !== null && p.clipUsd < 600), '高盘口冲击时段自动缩量切片');
   assert.ok(replayed.points.some(p => p.gapBefore === true), '3 分钟缺口之后应保留 gapBefore 标记');
+  assert.ok(
+    earlyPoint.minNetBps === 2 && typeof earlyPoint.devBlendBps === 'number' && typeof earlyPoint.sigmaBps === 'number' && typeof earlyPoint.fastReversion === 'boolean',
+    '就绪历史点应携带轻量拆解诊断字段以支持悬停还原',
+  );
+
+  // points=360 满配完整 ArbHistoryView 响应体积应远低于 READ_TOKEN_MAX_BYTES（512 KiB）
+  const dense360 = Array.from({ length: 360 }, (_, idx) => ({ ...earlyPoint, t: earlyPoint.t + idx * 60_000 }));
+  const fullViewEnvelope = {
+    symbol: pair.key,
+    name: pair.name,
+    now: replayed.points.at(-1)!.t,
+    hours: 24,
+    from: baseStart,
+    to: samples.at(-1)!.t,
+    refreshSec: cfg.refreshSec,
+    evalStepMs: replayed.evalStepMs,
+    openMode: cfg.openMode,
+    windowHours: 72,
+    sampleCount: replayed.sampleCount,
+    telemetryTrades24h: 3,
+    note: '按当时已到达样本与已平仓自适应成交因果重放；1k 盘口冲击取自历史样本，合约费率与 growthMode 状态按当前目录口径评估。',
+    current: {
+      ready: earlyPoint.ready,
+      blockedReason: earlyPoint.blockedReason,
+      at: earlyPoint.t,
+      regime: earlyPoint.regime,
+      fallback: earlyPoint.fallback,
+      samples: earlyPoint.samples,
+      entryBpsRich: earlyPoint.entryBpsRich!,
+      entryBpsCheap: earlyPoint.entryBpsCheap!,
+      exitBpsRich: earlyPoint.exitBpsRich!,
+      exitBpsCheap: earlyPoint.exitBpsCheap!,
+      stopBps: earlyPoint.stopBps!,
+      maxHoldMinutesRich: earlyPoint.maxHoldMinutesRich!,
+      maxHoldMinutesCheap: earlyPoint.maxHoldMinutesCheap!,
+      iocSlippageBps: earlyPoint.iocSlippageBps!,
+      clipUsd: earlyPoint.clipUsd!,
+      breakdown: {
+        costFloorBps: earlyPoint.costFloorBps!,
+        bookCostBps: earlyPoint.bookCostBps!,
+        feeRoundTripBps: earlyPoint.feeRoundTripBps!,
+        statTargetBps: earlyPoint.statTargetBps!,
+        telemetryAdjBps: earlyPoint.telemetryAdjBps!,
+        effSlippageBps: earlyPoint.effSlippageBps!,
+        hourlyCarryRichBps: earlyPoint.hourlyCarryRichBps!,
+        fundingTiltRichBps: earlyPoint.fundingTiltRichBps!,
+        fundingTiltCheapBps: earlyPoint.fundingTiltCheapBps!,
+        impact1kBps: earlyPoint.impact1kBps,
+        minNetBps: earlyPoint.minNetBps,
+        devBlendBps: earlyPoint.devBlendBps,
+        sigmaBps: earlyPoint.sigmaBps,
+        halfLifeMin: earlyPoint.halfLifeMin,
+        fastReversion: earlyPoint.fastReversion,
+      },
+      reasons: formatAdaptiveReasons({
+        costFloorBps: earlyPoint.costFloorBps!,
+        halfBookBps: Math.round((earlyPoint.bookCostBps ?? 0) / 2 * 10) / 10,
+        feeRoundTripBps: earlyPoint.feeRoundTripBps ?? 0,
+        slip4xBps: Math.round(4 * (earlyPoint.effSlippageBps ?? 0) * 10) / 10,
+        minNetBps: earlyPoint.minNetBps ?? 2,
+        statTargetBps: earlyPoint.statTargetBps!,
+        devBlendBps: earlyPoint.devBlendBps,
+        sigmaBps: earlyPoint.sigmaBps,
+        halfLifeMin: earlyPoint.halfLifeMin,
+        fastReversion: earlyPoint.fastReversion,
+        samples: earlyPoint.samples,
+        hourlyCarryRichBps: earlyPoint.hourlyCarryRichBps ?? 0,
+        fundingTiltRichBps: earlyPoint.fundingTiltRichBps ?? 0,
+        fundingTiltCheapBps: earlyPoint.fundingTiltCheapBps ?? 0,
+        telemetryAdjBps: earlyPoint.telemetryAdjBps ?? 0,
+        impact1kBps: earlyPoint.impact1kBps,
+        clipUsd: earlyPoint.clipUsd,
+        iocSlippageBps: earlyPoint.iocSlippageBps,
+        smoothed: Boolean(earlyPoint.smoothed),
+      }),
+    },
+    configBounds: {
+      minEntryBps: cfg.minEntryBps, maxEntryBps: cfg.maxEntryBps, minExitBps: cfg.minExitBps, maxExitBps: cfg.maxExitBps,
+      minIocSlippageBps: cfg.minIocSlippageBps, maxIocSlippageBps: cfg.maxIocSlippageBps,
+      clipUsd: cfg.clipUsd, livePerTradeUsd: 600, liveSlippageBps: 30,
+      maxPairNotionalUsd: cfg.maxPairNotionalUsd, maxClipsPerPair: cfg.maxClipsPerPair,
+      clipStepBps: cfg.clipStepBps, maxFundingTiltBps: cfg.maxFundingTiltBps, minFloorUsd: 15, openMode: cfg.openMode,
+    },
+    summary: replayed.summary,
+    points: dense360,
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(fullViewEnvelope), 'utf8') < READ_TOKEN_MAX_BYTES * 0.55);
 
   // growthMode=disabled、样本不足、fees=null 受阻时不返回 failSnapshot 占位假数；clipUsd < minFloorUsd 时保留真实 breakdown
   const disabledPair = makePair(spec('xyz', 'NVDA', { growthMode: 'disabled' }), spec('entropy', 'NVDA'));
@@ -1517,7 +1679,7 @@ test('v0.143.0 自适应参数因果演化：replayArbHistory 因果性、capArb
       refEntryBps: 8,
       closedPositions: [],
     });
-    assert.ok(blockedReplay.points.every(p => !p.ready && p.entryBpsRich === null && p.clipUsd === null && p.costFloorBps === null));
+    assert.ok(blockedReplay.points.every(p => !p.ready && p.entryBpsRich === null && p.clipUsd === null && p.costFloorBps === null && p.minNetBps === undefined && p.devBlendBps === undefined && p.fastReversion === undefined));
   }
   const minFloorPair = makePair(spec('xyz', 'NVDA', { minQuote: 200 }), spec('entropy', 'NVDA', { minQuote: 200 }));
   const floorReplay = replayArbHistory({

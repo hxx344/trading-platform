@@ -289,7 +289,7 @@ function ArbFormulaBar({
         </p>
       )}
 
-      {hud.reasons.length ? (
+      {bd && hud.reasons.length ? (
         <ul className="vl-arb-reasons">
           {hud.reasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
         </ul>

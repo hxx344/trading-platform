@@ -118,14 +118,74 @@ test('resolveArbHudState P1 integrity: hover single-point snap and never stitchi
   assert.equal(liveWithBd.clipUsd, 12);
   assert.equal(liveWithBd.smoothed, true);
 
-  // Hover snaps cleanly to nearest single point without cross-point mixing
-  const hovered = resolveArbHudState(blockedCurrent, pts, t2 + 30_000);
-  assert.equal(hovered.mode, 'hover');
-  assert.equal(hovered.at, t2);
-  assert.equal(hovered.regime, 'ext');
-  assert.equal(hovered.entryBpsRich, 22.0);
-  assert.equal(hovered.breakdown?.telemetryAdjBps, 3.0);
-  assert.equal(hovered.smoothed, true);
+  // Hover onto legacy historical point (without optional diagnostic fields) degrades cleanly without inventing regression mode
+  const hoveredLegacy = resolveArbHudState(blockedCurrent, pts, t2 + 30_000);
+  assert.equal(hoveredLegacy.mode, 'hover');
+  assert.equal(hoveredLegacy.at, t2);
+  assert.equal(hoveredLegacy.regime, 'ext');
+  assert.equal(hoveredLegacy.entryBpsRich, 22.0);
+  assert.equal(hoveredLegacy.breakdown?.telemetryAdjBps, 3.0);
+  assert.equal(hoveredLegacy.smoothed, true);
+  assert.ok(hoveredLegacy.reasons.some(r => r.startsWith('成本底线 9.2 bps')));
+  assert.ok(hoveredLegacy.reasons.some(r => r.includes('统计分布 目标 18.5 bps（样本 120）')));
+  assert.ok(hoveredLegacy.reasons.some(r => r === '实盘反馈抬高阈值 +3 bps'));
+  assert.ok(hoveredLegacy.reasons.some(r => r === '已应用 EMA 平滑滞后防抖动'));
+  assert.ok(!hoveredLegacy.reasons.some(r => r.includes('回归') || r.includes('近期样本不足')));
+
+  // Hover onto full historical point restores complete breakdown reasons strictly from that point (never mixing current.reasons)
+  const fullPt = sampleHistoryPoint(t2 + 60_000, {
+    costFloorBps: 14.4,
+    bookCostBps: 10.4,
+    feeRoundTripBps: 2.2,
+    effSlippageBps: 1.0,
+    minNetBps: 3,
+    statTargetBps: 3.5,
+    devBlendBps: 5.7,
+    sigmaBps: 1.9,
+    halfLifeMin: 24.5,
+    fastReversion: true,
+    hourlyCarryRichBps: -0.1,
+    fundingTiltRichBps: 0.1,
+    fundingTiltCheapBps: -0.1,
+    telemetryAdjBps: 4.5,
+    singleLegPenaltyBps: 3,
+    impact1kBps: 3.2,
+    clipUsd: 375,
+    fillRatePct: 62,
+    iocSlippageBps: 19,
+    smoothed: true,
+  });
+  const hoveredFull = resolveArbHudState({
+    ...blockedCurrent,
+    reasons: ['实时快照独家干扰文案-绝不能混入悬停'],
+  }, [pts[0], fullPt, pts[2]], fullPt.t);
+  assert.equal(hoveredFull.mode, 'hover');
+  assert.equal(hoveredFull.reasons.length, 8);
+  assert.equal(hoveredFull.reasons[0], '成本底线 14.4 bps（半盘口 5.2 + 往返费率 2.2 + 4×滑点 4 + 净利 3）');
+  assert.equal(hoveredFull.reasons[1], '统计分布 目标 3.5 bps（P90/95 混权 5.7, σ=1.9, 半衰期 24.5m）');
+  assert.equal(hoveredFull.reasons[2], '快回归显著（半衰期≤45m 且穿越≥4/天），启用强过冲平仓');
+  assert.equal(hoveredFull.reasons[3], '资金费差（卖A买B -0.1 bps/h）：卖A倾斜 0.1 bps，买A倾斜 -0.1 bps');
+  assert.equal(hoveredFull.reasons[4], '实盘反馈抬高阈值 +4.5 bps（单腿 3 / 净利 1.5）');
+  assert.equal(hoveredFull.reasons[5], '1k 盘口冲击 3.2 bps，切片自动缩量至 375 USD');
+  assert.equal(hoveredFull.reasons[6], '近期成交率 62%，保护滑点放宽至 19 bps');
+  assert.equal(hoveredFull.reasons[7], '已应用 EMA 平滑滞后防抖动');
+  assert.ok(!hoveredFull.reasons.some(r => r.includes('实时快照独家干扰文案')));
+
+  // Hover onto blocked historical point with valid breakdown (e.g. clipUsd < minFloor) keeps breakdown reasons and excludes blockedReason
+  const floorBlockedPt = sampleHistoryPoint(t2 + 120_000, {
+    ready: false,
+    blockedReason: '自适应切片 12 USD 低于两腿最小下单额 15 USD',
+    clipUsd: 12,
+    costFloorBps: 9.0,
+    minNetBps: 2,
+    devBlendBps: 8.5,
+    sigmaBps: 3.1,
+    fastReversion: false,
+  });
+  const hoverFloorBlocked = resolveArbHudState(realBlocked, [floorBlockedPt], floorBlockedPt.t);
+  assert.equal(hoverFloorBlocked.ready, false);
+  assert.ok(hoverFloorBlocked.reasons.length >= 3);
+  assert.ok(!hoverFloorBlocked.reasons.some(r => r.includes('低于两腿最小下单额')));
 
   // Hover onto blocked historical point with null breakdown keeps null values and emits empty reasons
   const hoverBlocked = resolveArbHudState(realBlocked, pts, t3);
@@ -189,6 +249,28 @@ test('buildArbPlotSeries gap breaks, arbRegimeBands, arbAxisBounds, formula, gau
   const sumShares = seg.floorShares.halfBook + seg.floorShares.feeRt + seg.floorShares.slip4x + seg.floorShares.minNet;
   assert.ok(Math.abs(sumShares - 1) < 1e-6);
   assert.ok(seg.tiltRichRatio < 0 && seg.tiltCheapRatio > 0);
+  const segExplicitNet = arbFormulaSegments({
+    costFloorBps: 14.4,
+    bookCostBps: 10.3,
+    feeRoundTripBps: 2.2,
+    statTargetBps: 3.5,
+    telemetryAdjBps: 0,
+    effSlippageBps: 1.0,
+    hourlyCarryRichBps: 0,
+    fundingTiltRichBps: 0,
+    fundingTiltCheapBps: 0,
+    impact1kBps: null,
+    minNetBps: 3,
+  });
+  assert.equal(segExplicitNet.minNetBps, 3);
+  const explicitSum = segExplicitNet.floorShares.halfBook + segExplicitNet.floorShares.feeRt + segExplicitNet.floorShares.slip4x + segExplicitNet.floorShares.minNet;
+  assert.ok(Math.abs(explicitSum - 1) < 1e-6);
+  const segZero = arbFormulaSegments({
+    costFloorBps: 0, bookCostBps: -0, feeRoundTripBps: 0, statTargetBps: 0, telemetryAdjBps: 0,
+    effSlippageBps: 0, hourlyCarryRichBps: -0, fundingTiltRichBps: -0, fundingTiltCheapBps: 0, impact1kBps: null, minNetBps: -0,
+  });
+  assert.equal(segZero.floorShares.halfBook + segZero.floorShares.feeRt + segZero.floorShares.slip4x + segZero.floorShares.minNet, 0);
+  assert.equal(segZero.floorRatio, 0);
   assert.equal(arbFormulaSegments(null).dominantSource, 'none');
 
   // Gauge arc geometry and clamping (including negative same-sign range & zero-pivot bipolar)

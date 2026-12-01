@@ -282,6 +282,84 @@ export interface AdaptiveBreakdown {
   fundingTiltRichBps: number;
   fundingTiltCheapBps: number;
   impact1kBps: number | null;
+  minNetBps?: number;
+  devBlendBps?: number;
+  sigmaBps?: number;
+  halfLifeMin?: number | null;
+  fastReversion?: boolean;
+  singleLegPenaltyBps?: number;
+  fillRatePct?: number;
+}
+
+export interface AdaptiveReasonInput {
+  costFloorBps: number;
+  halfBookBps: number;
+  feeRoundTripBps: number;
+  slip4xBps: number;
+  minNetBps: number;
+  statTargetBps: number;
+  devBlendBps?: number | null;
+  sigmaBps?: number | null;
+  halfLifeMin?: number | null;
+  fastReversion?: boolean | null;
+  samples?: number;
+  hourlyCarryRichBps: number;
+  fundingTiltRichBps: number;
+  fundingTiltCheapBps: number;
+  telemetryAdjBps: number;
+  singleLegPenaltyBps?: number | null;
+  impact1kBps: number | null;
+  clipUsd: number | null;
+  fillRatePct?: number | null;
+  iocSlippageBps: number | null;
+  smoothed?: boolean;
+}
+
+/** 统一生成实时快照与历史回放共用的自适应参数合成说明，保证多端文案与单源数值严格一致。 */
+export function formatAdaptiveReasons(input: AdaptiveReasonInput): string[] {
+  const norm1 = (v: number): number => {
+    const r = round1(v);
+    return Object.is(r, -0) ? 0 : r;
+  };
+  const minNet = Object.is(input.minNetBps, -0) ? 0 : input.minNetBps;
+  const reasons: string[] = [
+    `成本底线 ${norm1(input.costFloorBps)} bps（半盘口 ${norm1(input.halfBookBps)} + 往返费率 ${norm1(input.feeRoundTripBps)} + 4×滑点 ${norm1(input.slip4xBps)} + 净利 ${minNet}）`,
+    input.devBlendBps != null && input.sigmaBps != null
+      ? `统计分布 目标 ${norm1(input.statTargetBps)} bps（P90/95 混权 ${norm1(input.devBlendBps)}, σ=${norm1(input.sigmaBps)}${input.halfLifeMin != null ? `, 半衰期 ${norm1(input.halfLifeMin)}m` : ''}）`
+      : `统计分布 目标 ${norm1(input.statTargetBps)} bps${input.samples !== undefined ? `（样本 ${input.samples}）` : ''}`,
+  ];
+  if (typeof input.fastReversion === 'boolean') {
+    reasons.push(
+      input.fastReversion
+        ? '快回归显著（半衰期≤45m 且穿越≥4/天），启用强过冲平仓'
+        : '常规回归，保守过冲平仓',
+    );
+  }
+  const carry = norm1(input.hourlyCarryRichBps);
+  const tiltRich = norm1(input.fundingTiltRichBps);
+  const tiltCheap = norm1(input.fundingTiltCheapBps);
+  if (carry !== 0 || tiltRich !== 0 || tiltCheap !== 0) {
+    const carryPrefix = carry > 0 || (carry === 0 && input.hourlyCarryRichBps >= 0) ? '+' : '';
+    reasons.push(`资金费差（卖A买B ${carryPrefix}${carry} bps/h）：卖A倾斜 ${tiltRich} bps，买A倾斜 ${tiltCheap} bps`);
+  }
+  const tel = norm1(input.telemetryAdjBps);
+  if (tel > 0) {
+    if (input.singleLegPenaltyBps != null) {
+      const single = norm1(input.singleLegPenaltyBps);
+      const net = Math.max(0, norm1(tel - single));
+      reasons.push(`实盘反馈抬高阈值 +${tel} bps（单腿 ${single} / 净利 ${net}）`);
+    } else {
+      reasons.push(`实盘反馈抬高阈值 +${tel} bps`);
+    }
+  }
+  if (input.impact1kBps !== null && input.impact1kBps > 2 && input.clipUsd !== null) {
+    reasons.push(`1k 盘口冲击 ${norm1(input.impact1kBps)} bps，切片自动缩量至 ${input.clipUsd} USD`);
+  }
+  if (input.fillRatePct != null && input.iocSlippageBps !== null) {
+    reasons.push(`近期成交率 ${input.fillRatePct}%，保护滑点放宽至 ${input.iocSlippageBps} bps`);
+  }
+  if (input.smoothed) reasons.push('已应用 EMA 平滑滞后防抖动');
+  return reasons;
 }
 
 export interface AdaptiveSnapshot {
@@ -472,25 +550,6 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const clipUsd = Math.floor(rawClip);
   const minFloor = Math.max(15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
 
-  const reasons: string[] = [
-    `成本底线 ${round1(costFloor)} bps（半盘口 ${round1(cost / 2)} + 往返费率 ${round1(feeRt)} + 4×滑点 ${round1(4 * effSlip)} + 净利 ${globalCosts.minNetBps}）`,
-    `统计分布 目标 ${round1(statTarget)} bps（P90/95 混权 ${round1(devBlend)}, σ=${round1(sigma)}${chosen.halfLifeMin !== null ? `, 半衰期 ${round1(chosen.halfLifeMin)}m` : ''}）`,
-    fastReversion ? '快回归显著（半衰期≤45m 且穿越≥4/天），启用强过冲平仓' : '常规回归，保守过冲平仓',
-  ];
-  if (hourlyCarryRich !== 0) {
-    reasons.push(`资金费差（卖A买B ${hourlyCarryRich >= 0 ? '+' : ''}${round1(hourlyCarryRich)} bps/h）：卖A倾斜 ${round1(tiltRich)} bps，买A倾斜 ${round1(tiltCheap)} bps`);
-  }
-  if (telemetryAdj > 0) {
-    reasons.push(`实盘反馈抬高阈值 +${round1(telemetryAdj)} bps（单腿 ${singleLegPenalty} / 净利 ${round1(netPenalty)}）`);
-  }
-  if (impact1kBps !== null && impact1kBps > 2) {
-    reasons.push(`1k 盘口冲击 ${round1(impact1kBps)} bps，切片自动缩量至 ${clipUsd} USD`);
-  }
-  if (telemetry.fillRate !== null && telemetry.fillRate < 0.7) {
-    reasons.push(`近期成交率 ${Math.round(telemetry.fillRate * 100)}%，保护滑点放宽至 ${iocSlippageBps} bps`);
-  }
-  if (smooth) reasons.push('已应用 EMA 平滑滞后防抖动');
-
   const breakdown: AdaptiveBreakdown = {
     costFloorBps: round1(costFloor),
     bookCostBps: round1(cost),
@@ -502,7 +561,37 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     fundingTiltRichBps: round1(tiltRich),
     fundingTiltCheapBps: round1(tiltCheap),
     impact1kBps: impact1kBps !== null ? round1(impact1kBps) : null,
+    minNetBps: globalCosts.minNetBps,
+    devBlendBps: round1(devBlend),
+    sigmaBps: round1(sigma),
+    ...(chosen.halfLifeMin !== null ? { halfLifeMin: round1(chosen.halfLifeMin) } : {}),
+    fastReversion,
+    ...(round1(telemetryAdj) > 0 ? { singleLegPenaltyBps: singleLegPenalty } : {}),
+    ...(telemetry.fillRate !== null && telemetry.fillRate < 0.7 ? { fillRatePct: Math.round(telemetry.fillRate * 100) } : {}),
   };
+  const reasons = formatAdaptiveReasons({
+    costFloorBps: breakdown.costFloorBps,
+    halfBookBps: round1(breakdown.bookCostBps / 2),
+    feeRoundTripBps: breakdown.feeRoundTripBps,
+    slip4xBps: round1(4 * breakdown.effSlippageBps),
+    minNetBps: breakdown.minNetBps ?? globalCosts.minNetBps,
+    statTargetBps: breakdown.statTargetBps,
+    devBlendBps: breakdown.devBlendBps,
+    sigmaBps: breakdown.sigmaBps,
+    halfLifeMin: breakdown.halfLifeMin,
+    fastReversion: breakdown.fastReversion,
+    samples: chosen.samples,
+    hourlyCarryRichBps: breakdown.hourlyCarryRichBps,
+    fundingTiltRichBps: breakdown.fundingTiltRichBps,
+    fundingTiltCheapBps: breakdown.fundingTiltCheapBps,
+    telemetryAdjBps: breakdown.telemetryAdjBps,
+    singleLegPenaltyBps: breakdown.singleLegPenaltyBps,
+    impact1kBps: breakdown.impact1kBps,
+    clipUsd,
+    fillRatePct: breakdown.fillRatePct,
+    iocSlippageBps,
+    smoothed: smooth,
+  });
 
   if (clipUsd < minFloor) {
     return {

@@ -403,6 +403,7 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-arb-formula-parts .dot.tel{background:var(--error)}
 .vl-arb-formula-parts .dot.imp{background:var(--chart-5)}
 .vl-arb-energy-svg,.vl-arb-tilt-svg{display:block;width:100%;overflow:hidden}
+.vl-arb-formula .vl-arb-reasons{min-height:136px}
 
 /* 示波器三轨区域 */
 .vl-arb-viz-canvas{display:flex;flex-direction:column;gap:10px;padding:0 14px 12px}
@@ -456,6 +457,7 @@ a.vl-symbol:hover{color:var(--accent)}
   .vl-arb-gauge{padding:8px 6px}
   .vl-arb-gauge-ring{transform:scale(.92)}
   .vl-arb-formula{margin:0 10px 10px}
+  .vl-arb-formula .vl-arb-reasons{min-height:0}
   .vl-arb-viz-canvas{padding:0 10px 10px}
   .vl-arb-plot-box.tall{height:190px}
   .vl-arb-plot-box.mid,.vl-arb-plot-box.low{height:132px}

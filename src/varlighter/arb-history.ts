@@ -73,6 +73,13 @@ export interface ArbHistoryPoint {
   fundingTiltRichBps: number | null;
   fundingTiltCheapBps: number | null;
   impact1kBps: number | null;
+  minNetBps?: number;
+  devBlendBps?: number;
+  sigmaBps?: number;
+  halfLifeMin?: number;
+  fastReversion?: boolean;
+  singleLegPenaltyBps?: number;
+  fillRatePct?: number;
   // 同刻可观测价差偏离对照
   medianBps: number | null;
   richDeviation: number | null;
@@ -261,6 +268,13 @@ export function adaptivePointFromSnapshot(input: {
     fundingTiltRichBps: bd ? bd.fundingTiltRichBps : null,
     fundingTiltCheapBps: bd ? bd.fundingTiltCheapBps : null,
     impact1kBps: bd ? bd.impact1kBps : null,
+    ...(bd?.minNetBps !== undefined ? { minNetBps: bd.minNetBps } : {}),
+    ...(bd?.devBlendBps !== undefined ? { devBlendBps: bd.devBlendBps } : {}),
+    ...(bd?.sigmaBps !== undefined ? { sigmaBps: bd.sigmaBps } : {}),
+    ...(bd?.halfLifeMin !== undefined && bd.halfLifeMin !== null ? { halfLifeMin: bd.halfLifeMin } : {}),
+    ...(bd?.fastReversion !== undefined ? { fastReversion: bd.fastReversion } : {}),
+    ...(bd?.singleLegPenaltyBps !== undefined ? { singleLegPenaltyBps: bd.singleLegPenaltyBps } : {}),
+    ...(bd?.fillRatePct !== undefined ? { fillRatePct: bd.fillRatePct } : {}),
     medianBps: input.medianBps ?? null,
     richDeviation: input.richDeviation ?? null,
     cheapDeviation: input.cheapDeviation ?? null,

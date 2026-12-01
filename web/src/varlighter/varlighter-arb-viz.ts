@@ -2,7 +2,7 @@
 // - HUD 状态解析（严格单一源：hover 锁定唯一历史点，live 仅展示完整当前快照，绝不跨时刻混拼）
 // - 三轨示波器坐标域、断点插空、时段背景条带
 // - 220° 发光弧形仪表几何、公式拆解能量条、行内迷你火花线几何
-import type { AdaptiveBreakdown, AdaptiveSnapshot } from '../../../src/varlighter/arb-adaptive.ts';
+import { formatAdaptiveReasons, type AdaptiveBreakdown, type AdaptiveSnapshot } from '../../../src/varlighter/arb-adaptive.ts';
 import type { Regime } from '../../../src/varlighter/model.ts';
 import type { ArbHistoryPoint, ArbSparkPoint } from '../../../src/varlighter/views.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
@@ -144,6 +144,7 @@ export function resolveArbHudState(
   if (hoverTime !== null && points.length > 0) {
     const pt = points[nearestPointIndex(points, hoverTime)]!;
     const valid = pt.costFloorBps !== null;
+    const round1 = (v: number) => Math.round(v * 10) / 10;
     const breakdown: AdaptiveBreakdown | null = valid
       ? {
           costFloorBps: pt.costFloorBps!,
@@ -156,8 +157,43 @@ export function resolveArbHudState(
           fundingTiltRichBps: pt.fundingTiltRichBps ?? 0,
           fundingTiltCheapBps: pt.fundingTiltCheapBps ?? 0,
           impact1kBps: pt.impact1kBps,
+          ...(pt.minNetBps !== undefined ? { minNetBps: pt.minNetBps } : {}),
+          ...(pt.devBlendBps !== undefined ? { devBlendBps: pt.devBlendBps } : {}),
+          ...(pt.sigmaBps !== undefined ? { sigmaBps: pt.sigmaBps } : {}),
+          ...(pt.halfLifeMin !== undefined ? { halfLifeMin: pt.halfLifeMin } : {}),
+          ...(pt.fastReversion !== undefined ? { fastReversion: pt.fastReversion } : {}),
+          ...(pt.singleLegPenaltyBps !== undefined ? { singleLegPenaltyBps: pt.singleLegPenaltyBps } : {}),
+          ...(pt.fillRatePct !== undefined ? { fillRatePct: pt.fillRatePct } : {}),
         }
       : null;
+    const reasons = breakdown
+      ? formatAdaptiveReasons({
+          costFloorBps: breakdown.costFloorBps,
+          halfBookBps: round1(breakdown.bookCostBps / 2),
+          feeRoundTripBps: breakdown.feeRoundTripBps,
+          slip4xBps: round1(4 * breakdown.effSlippageBps),
+          minNetBps: breakdown.minNetBps ?? Math.max(
+            0,
+            round1(breakdown.costFloorBps - round1(breakdown.bookCostBps / 2) - round1(breakdown.feeRoundTripBps) - round1(4 * breakdown.effSlippageBps)),
+          ),
+          statTargetBps: breakdown.statTargetBps,
+          devBlendBps: breakdown.devBlendBps,
+          sigmaBps: breakdown.sigmaBps,
+          halfLifeMin: breakdown.halfLifeMin,
+          fastReversion: breakdown.fastReversion,
+          samples: pt.samples,
+          hourlyCarryRichBps: breakdown.hourlyCarryRichBps,
+          fundingTiltRichBps: breakdown.fundingTiltRichBps,
+          fundingTiltCheapBps: breakdown.fundingTiltCheapBps,
+          telemetryAdjBps: breakdown.telemetryAdjBps,
+          singleLegPenaltyBps: breakdown.singleLegPenaltyBps,
+          impact1kBps: breakdown.impact1kBps,
+          clipUsd: valid ? pt.clipUsd : null,
+          fillRatePct: breakdown.fillRatePct,
+          iocSlippageBps: valid ? pt.iocSlippageBps : null,
+          smoothed: Boolean(pt.smoothed),
+        })
+      : [];
     return {
       mode: 'hover',
       at: pt.t,
@@ -177,7 +213,7 @@ export function resolveArbHudState(
       iocSlippageBps: valid ? pt.iocSlippageBps : null,
       clipUsd: valid ? pt.clipUsd : null,
       breakdown,
-      reasons: [],
+      reasons,
     };
   }
 
@@ -361,7 +397,9 @@ export function arbFormulaSegments(
   const halfBookBps = Math.max(0, round1(breakdown.bookCostBps / 2));
   const feeRtBps = Math.max(0, round1(breakdown.feeRoundTripBps));
   const slip4xBps = Math.max(0, round1(4 * breakdown.effSlippageBps));
-  const minNetBps = Math.max(0, round1(breakdown.costFloorBps - (halfBookBps + feeRtBps + slip4xBps)));
+  const minNetBps = breakdown.minNetBps !== undefined
+    ? Math.max(0, round1(breakdown.minNetBps))
+    : Math.max(0, round1(breakdown.costFloorBps - (halfBookBps + feeRtBps + slip4xBps)));
   const floorSum = Math.max(1e-6, halfBookBps + feeRtBps + slip4xBps + minNetBps);
   const statWithTel = Math.max(0, breakdown.statTargetBps + breakdown.telemetryAdjBps);
   const refMax = Math.max(1e-6, breakdown.costFloorBps, statWithTel);

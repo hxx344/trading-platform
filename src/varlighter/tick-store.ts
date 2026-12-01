@@ -30,6 +30,10 @@ export function freeBytesOf(file: string): number | null {
 
 const num = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
 
+// 旧库没有记录已删除的最大 id。为升级后的新行保留独立编号段，保留旧行及客户端手里的游标。
+// 旧录制器每秒至多交 1 万个信号，发到这个编号需要 890 多年；新编号仍是 JS 安全整数。
+const LEGACY_SIGNAL_CURSOR_FLOOR = 2 ** 48;
+
 /** 写入端：建表、追加、清理。file 可以是 ':memory:'（测试）。 */
 export function openTickStore(file: string) {
   const db = new DatabaseSync(file);
@@ -39,6 +43,10 @@ export function openTickStore(file: string) {
       PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=2000;
       PRAGMA journal_size_limit=16777216;
+      BEGIN IMMEDIATE;
+    `);
+    const hadSignals = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'signals'").get();
+    db.exec(`
       CREATE TABLE IF NOT EXISTS legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
       CREATE TABLE IF NOT EXISTS ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS signals (
@@ -47,6 +55,20 @@ export function openTickStore(file: string) {
       );
       CREATE INDEX IF NOT EXISTS signals_t ON signals (t);
       CREATE TABLE IF NOT EXISTS pair_refs (pair TEXT PRIMARY KEY, leg TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS signal_cursor (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), floor INTEGER NOT NULL);
+    `);
+    db.prepare('INSERT OR IGNORE INTO signal_cursor (singleton, floor) VALUES (1, ?)').run(hadSignals ? LEGACY_SIGNAL_CURSOR_FLOOR : 0);
+    // 仅在清理抬高水位或 SQLite 要复用编号时写额外数据。触发器随库保留，回退后的旧写入程序同样遵守。
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS signal_cursor_delete AFTER DELETE ON signals
+      WHEN OLD.id > (SELECT floor FROM signal_cursor WHERE singleton = 1) BEGIN
+        UPDATE signal_cursor SET floor = OLD.id WHERE singleton = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS signal_cursor_insert AFTER INSERT ON signals
+      WHEN NEW.id <= (SELECT floor FROM signal_cursor WHERE singleton = 1) BEGIN
+        UPDATE signals SET id = (SELECT floor + 1 FROM signal_cursor WHERE singleton = 1) WHERE id = NEW.id;
+      END;
+      COMMIT;
     `);
   } catch (error) { db.close(); throw error; }
   const legIds = new Map<string, number>();

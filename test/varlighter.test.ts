@@ -2451,6 +2451,70 @@ async function stopConfirmRig(confirmMs: number, rules: { maxHoldMinutes?: numbe
   };
 }
 
+test('止损确认中策略返回 wait：双腿有一档但剩余数量无法估值，不计恢复，重新能估值时沿用触线计时', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = await stopConfirmRig(300);
+  try {
+    h.push('rh', T0 + 10, 101.2);
+    const live = h.engine.live()!, [held] = live.active();
+    // 展示一腿剩余量为零的现场，另一腿仍有敞口。两腿的报价始终新鲜，实际 decide 运行到 wait。
+    const unavailable = { ...held!, b: { ...held!.b, exitQty: held!.b.qty } };
+    const read = t.mock.method(live, 'active', () => [unavailable]);
+    h.rig.clock = T0 + 20;
+    assert.equal(h.engine.sampleLive().written, 1);
+    const saved = h.store.latest(held!.symbol)!;
+    assert.ok(saved.aBid0 > 0 && saved.bBid0 > 0);
+    assert.equal(decide(saved, null, DEFAULT_SYMBOL, position(held!.symbol, { bQty: 0 })).kind, 'wait');
+    h.push('rh', T0 + 330, 101.25);
+    assert.deepEqual([h.confirm(), h.rig.placed, h.liveEvents().filter(line => line.includes('恢复，不平仓'))], [{ pending: 1, confirmed: 0, recovered: 0 }, [], []]);
+    read.mock.restore();
+    h.push('rh', T0 + 331, 101.26);
+    await live.idle();
+    assert.deepEqual([h.confirm(), h.rig.placed], [{ pending: 1, confirmed: 1, recovered: 0 }, ['rh buy 1 R', 'lighter sell 1 R']]);
+  } finally { h.cleanup(); }
+});
+
+test('止损确认后的首次落盘失败：同毫秒另一档可立即重试，交出后不多发平仓', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = await stopConfirmRig(300);
+  try {
+    h.push('rh', T0 + 10, 101.2);
+    const live = h.engine.live()!, signalClose = t.mock.method(live, 'signalClose');
+    const fail = t.mock.method(h.store, 'addNewSamples', () => { throw new Error('写入样本失败'); }, { times: 1 });
+    h.push('rh', T0 + 310, 101.21);
+    assert.deepEqual([fail.mock.callCount(), signalClose.mock.callCount(), h.state(), h.confirm().confirmed], [1, 0, 'open', 1]);
+    h.push('rh', T0 + 310, 101.22);
+    h.push('rh', T0 + 310, 101.23);
+    await live.idle();
+    assert.deepEqual([signalClose.mock.callCount(), h.confirm(), h.rig.placed], [1, { pending: 1, confirmed: 1, recovered: 0 }, ['rh buy 1 R', 'lighter sell 1 R']]);
+  } finally { h.cleanup(); }
+});
+
+test('同一配对换持仓：新持仓不能继承旧持仓的触线或恢复，旧定时器到期不产生判断', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = await stopConfirmRig(300);
+  try {
+    h.push('rh', T0 + 10, 101.2);
+    t.mock.timers.tick(50);
+    h.push('rh', T0 + 60, 100.5);
+    const live = h.engine.live()!, [old] = live.active();
+    const replacement = { ...old!, id: 'l-2', openedAt: T0 + 65 };
+    t.mock.method(live, 'active', () => [replacement]);
+    // 换仓后的第一档从新 ID 起算，不把旧仓回到线内的 50 毫秒记成恢复。
+    t.mock.timers.tick(50);
+    h.push('rh', T0 + 110, 101.2);
+    assert.deepEqual(h.confirm(), { pending: 2, confirmed: 0, recovered: 0 });
+    const checks = h.engine.views.state().sources.push!.checks;
+    h.rig.clock = T0 + 360; t.mock.timers.tick(250);
+    assert.equal(h.engine.views.state().sources.push!.checks, checks, '旧持仓原定的恢复复判已取消');
+    h.push('rh', T0 + 361, 101.21);
+    assert.deepEqual([h.rig.placed, h.liveEvents().filter(line => line.includes('恢复，不平仓'))], [[], []]);
+    const delivered = t.mock.method(live, 'signalClose', () => {});
+    h.push('rh', T0 + 410, 101.22);
+    assert.deepEqual([delivered.mock.callCount(), h.confirm()], [1, { pending: 2, confirmed: 1, recovered: 0 }], '新持仓满自己的 300 毫秒后才确认');
+  } finally { h.cleanup(); }
+});
+
 test('第 31 节 止损持续确认：单笔插针触线后恢复满时长不平仓并记事件，持续满时长由到期复判平仓，持仓结束后不残留计时', async () => {
   const h = await stopConfirmRig(300);
   try {
@@ -2881,43 +2945,50 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
   } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动判断，信号还在才开仓，已消失的计入统计，停服后不再判断', async () => {
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-quiet-recheck-'));
+async function quietRecheckRig(now: () => number, symbols = ['BTC']) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-quiet-recheck-'));
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
   keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
-  store.setState(SETTINGS_KEY, settings2({ [key]: { ...DEFAULT_SYMBOL, enabled: true, entryBps: 15, cooldownMinutes: 5 } }, { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, ['rh|lighter']), T0);
-  store.addSamples(Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 55_000, 100, 100, { symbol: key })));
-  store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
-  let clock = T0;
+  const pairs = symbols.map(symbol => `rh:${symbol}|lighter:${symbol}`);
+  const params = { ...DEFAULT_SYMBOL, enabled: true, entryBps: 15, cooldownMinutes: 5 };
+  store.setState(SETTINGS_KEY, { ...settings2(Object.fromEntries(pairs.map(key => [key, params])), { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, ['rh|lighter']), confirmed: pairs }, T0);
+  store.addSamples(pairs.flatMap((key, index) => Array.from({ length: 12 }, (_, i) => sample(T0 - (12 - i) * 55_000, 100, 100, { symbol: key, regime: symbols[index] === 'BTC' ? 'all' : 'rth' }))));
+  store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: pairs.slice(0, 50), limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
   const placed: number[] = [];
   const trader = () => ({
-    async place() { placed.push(clock); return { kind: 'done' as const, filledQty: 0, avgPrice: null, note: '未成交' }; },
+    async place() { placed.push(now()); return { kind: 'done' as const, filledQty: 0, avgPrice: null, note: '未成交' }; },
     async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
   });
   const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
-  const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' };
+  const markets = symbols.map((symbol, i) => ({ symbol, market_id: i + 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' }));
   const sockets = new Map<string, FakeSocket>();
-  const engine = createVarLighterEngine({ store, now: () => clock,
-    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: [market] }),
+  const engine = createVarLighterEngine({ store, now,
+    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: markets }),
     connect: url => { const s = new FakeSocket(); sockets.set(venueOf(url), s); return s; },
     liveKeys: keys, signerProblem: () => null, traders: trader as never });
-  const push = (venue: string, at: number, mid: number, type = 'update') => {
-    clock = at;
-    sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: String(mid - 0.01), best_ask_price: String(mid + 0.01), mark_price: String(mid) } } });
+  const quote = (venue: string, mid: number, type = 'update', id = 1) => {
+    sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { [id]: { market_id: id, best_bid_price: String(mid - 0.01), best_ask_price: String(mid + 0.01), mark_price: String(mid) } } });
   };
+  engine.views.liveSettings({ exec: { ...LEGACY_OPEN_BRAKES, confirmMs: 0, notFilledCooldownSec: 30, hedgeQuietMs: 100 } });
+  engine.startStreams();
+  for (const s of sockets.values()) s.open();
+  for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
+  await engine.refreshAccounts(() => AbortSignal.timeout(1000));
+  for (let id = 1; id <= pairs.length; id++) {
+    quote('rh', 100, id === 1 ? 'subscribed' : 'update', id);
+    quote('lighter', 100, id === 1 ? 'subscribed' : 'update', id);
+  }
   const recheck = () => engine.views.state().sources.push!.recheck!;
-  let closed = false;
+  return { engine, store, pairs, quote, recheck, placed, dir };
+}
+
+test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动判断，信号还在才开仓，已消失的计入统计，停服后不再判断', async () => {
+  let clock = T0, closed = false;
+  const { engine, store, pairs: [key], quote, recheck, placed, dir } = await quietRecheckRig(() => clock);
+  const push = (venue: string, at: number, mid: number) => { clock = at; quote(venue, mid); };
   const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   try {
-    // 没有 Entropy 腿：先发 A（RH），对冲腿是 B（Lighter）。静默 100 毫秒，其余刹车关掉。
-    engine.views.liveSettings({ exec: { confirmMs: 0, notFilledCooldownSec: 30, hedgeQuietMs: 100, openQuoteMaxAgeMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 } });
-    engine.startStreams();
-    for (const s of sockets.values()) s.open();
-    for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
-    await engine.refreshAccounts(() => AbortSignal.timeout(1000));
-    push('rh', T0, 100, 'subscribed'); push('lighter', T0, 100, 'subscribed');
-
     // 1. 对冲腿刚变价 10 毫秒时出现信号：被静默挡下并排一次复判；此后没有任何推送，静默期满时自动判断并开仓。
     clock = T0 + 1_000;
     push('lighter', clock, 100.01);
@@ -2996,6 +3067,99 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     await wait(250);
     assert.equal(placed.length, 2);
     assert.deepEqual({ ...stats }, atClose, '停服后定时器不再触发');
+  } finally { if (!closed) engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('静默复判与持续确认交错：定时采样先到期，复判后同一信号只提交一次', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: T0 });
+  const { engine, quote, recheck, placed, dir } = await quietRecheckRig(() => Date.now());
+  try {
+    engine.views.liveSettings({ exec: { confirmMs: 40, hedgeQuietMs: 100 } });
+    t.mock.timers.tick(1_000);
+    quote('lighter', 100.01);
+    let sampled: ReturnType<typeof engine.sampleLive> | undefined;
+    // 先登记采样，让它与持续确认同时到期时先进入 ingest → prepare。
+    setTimeout(() => { sampled = engine.sampleLive(); }, 40);
+    quote('rh', 101.05);
+    t.mock.timers.tick(40);
+    assert.deepEqual([sampled?.written, Object.values(sampled?.blocked ?? {}), recheck().scheduled, placed.length], [1, [1], 1, 0]);
+    assert.match(Object.keys(sampled!.blocked)[0]!, /对冲腿 Lighter 一档刚变价/);
+    t.mock.timers.tick(59);
+    assert.equal(placed.length, 0);
+    t.mock.timers.tick(1);
+    quote('rh', 101.06);
+    engine.sampleLive();
+    await engine.live()!.idle();
+    assert.deepEqual(placed, [T0 + 1_100]);
+    assert.deepEqual(recheck(), { scheduled: 1, traded: 1, gone: 0, blocked: 0 });
+  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('静默先到期时仍须等新一段信号确认，行情过期或取消勾选时两个定时器均不开仓', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: T0 });
+  const { engine, quote, recheck, placed, dir } = await quietRecheckRig(() => Date.now());
+  try {
+    engine.views.liveSettings({ exec: { confirmMs: 40, hedgeQuietMs: 100 } });
+    t.mock.timers.tick(1_000);
+    quote('lighter', 100.01); quote('rh', 101.05);
+    t.mock.timers.tick(40);
+    assert.equal(recheck().scheduled, 1);
+    t.mock.timers.tick(10); quote('rh', 100.01);
+    t.mock.timers.tick(30); quote('rh', 101.06);
+    t.mock.timers.tick(20);
+    assert.deepEqual([placed.length, recheck().traded], [0, 0], '静默期已满，新信号仅持续 20 毫秒');
+    t.mock.timers.tick(19);
+    assert.equal(engine.sampleLive().written, 1);
+    t.mock.timers.tick(1); quote('rh', 101.07);
+    await engine.live()!.idle();
+    assert.deepEqual(placed, [T0 + 1_120]);
+
+    // 冷却过后再制造两次交错。第一段在复判前数据源失去新报价，第二段在复判前取消配对。
+    t.mock.timers.tick(60_000);
+    for (const end of ['stale', 'disabled']) {
+      await engine.refreshAccounts(() => AbortSignal.timeout(1000));
+      quote('rh', 100); quote('lighter', end === 'stale' ? 100.02 : 100.03); quote('rh', 101.05);
+      t.mock.timers.tick(40);
+      const scheduled = recheck().scheduled;
+      assert.equal(scheduled, end === 'stale' ? 2 : 3);
+      if (end === 'stale') t.mock.timers.setTime(Date.now() + 60_000);
+      else engine.views.liveSettings({ pairs: [] });
+      t.mock.timers.tick(100);
+      await engine.live()!.idle();
+      assert.equal(placed.length, 1);
+      assert.deepEqual(recheck(), { scheduled, traded: 0, gone: 0, blocked: 0 });
+    }
+  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('静默复判容量按未到期的不同配对计：替换不占位，切换勾选累计 65 个，释放后能再排', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: T0 });
+  const symbols = Array.from({ length: 65 }, (_, index) => `STOCK${index + 1}`);
+  const { engine, quote, recheck, placed, pairs, dir } = await quietRecheckRig(() => Date.now(), symbols);
+  let closed = false;
+  try {
+    t.mock.timers.tick(1_000);
+    for (let id = 1; id <= 65; id++) {
+      if (id === 51) engine.views.liveSettings({ pairs: [pairs[0], ...pairs.slice(50)] });
+      quote('lighter', 100.01, 'update', id);
+      quote('rh', 101.05, 'update', id);
+      assert.equal(recheck().scheduled, Math.min(id, 64), `第 ${id} 个配对`);
+    }
+    t.mock.timers.tick(1);
+    quote('lighter', 100.02, 'update', 1);
+    assert.equal(recheck().scheduled, 64, '满额后已有配对仍可替换');
+    engine.views.liveSettings({ pairs: [pairs[0], pairs[64]] });
+    t.mock.timers.tick(99);
+    assert.deepEqual(recheck(), { scheduled: 64, traded: 0, gone: 0, blocked: 0 }, '第一个配对的旧期限已过，不应被旧定时器复判或再排');
+    engine.views.liveSettings({ pairs: [pairs[64]] });
+    t.mock.timers.tick(1);
+    assert.deepEqual([placed.length, recheck()], [0, { scheduled: 64, traded: 0, gone: 0, blocked: 0 }], '已取消的 64 个和未排上的第 65 个都不执行');
+    quote('lighter', 100.02, 'update', 65);
+    const counts = recheck();
+    assert.equal(counts.scheduled, 65, '旧定时器释放后，第 65 个重新得到名额');
+    engine.close(); closed = true;
+    t.mock.timers.tick(200);
+    assert.deepEqual([placed.length, counts], [0, { scheduled: 65, traded: 0, gone: 0, blocked: 0 }]);
   } finally { if (!closed) engine.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

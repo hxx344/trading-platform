@@ -7,7 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer, type ServiceViews } from '../src/http.ts';
+import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
+import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
+import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
 import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
@@ -15,12 +18,13 @@ import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
 
-async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio']) {
+async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter']) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-'));
   const h = createHarness();
   bindAccounts(h.ex);
   const server = createExecutorServer({ executor: h.ex, accessToken: 'mcp-access-0001', session: 'mcp-session-0001', readTokens: createReadTokens({ dir, log: () => {} }), log: () => {},
     views: {
+      varlighter,
       status: () => ({ wallet: ADDRESS }),
       logs: (filter, before, limit) => ({ items: [{ id: '9', at: 1, level: filter === 'problems' ? 'problem' : 'info', text: `签名者 ${ADDRESS} before=${before} limit=${limit}` }], next: null }),
       oil: { market: () => ({}), state: () => ({ accountId: '***1234' }), pnl: (range, page) => ({ range, page }) },
@@ -56,6 +60,43 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
     // The session still sees the original, so the masking happened on the server.
     assert.match(await (await fetch(`${p.base}/api/status`, { headers: { cookie: p.cookie } })).text(), new RegExp(ADDRESS));
   } finally { await p.close(); }
+});
+
+test('MCP：DEX 信号被保留期清空后，沿原 HTTP 游标恰好读到一次新信号并遮盖原因中的地址', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-signals-')), tickFile = join(dir, 'ticks.sqlite');
+  const now = Date.now(), cutoff = now - TICK_RETENTION_DAYS * 86_400_000;
+  const holder = openVarLighter(dir, { tickStoreFile: tickFile, now: () => now, fetchImpl: async () => { throw new Error('不应联网'); } }, () => {});
+  const writer = openTickStore(tickFile);
+  let p: Awaited<ReturnType<typeof platform>> | undefined;
+  try {
+    assert.ok(holder.engine, holder.error ?? 'DEX 引擎启动失败');
+    p = await platform(['portfolio'], localDexForward(varLighterViews(holder)));
+    const get = platformGet({ base: new URL(p.base), token: p.token });
+    const pair = 'rh:BTC|lighter:BTC';
+    const read = async (after: number, limit: number): Promise<SignalsView> => {
+      const reply = await call(get, 'varlighter', { view: 'signals', symbol: pair, after, limit });
+      assert.equal(reply.result?.isError, undefined, reply.result?.content[0]?.text);
+      return JSON.parse(reply.result!.content[0]!.text) as SignalsView;
+    };
+    const signal = (t: number): SignalRow => ({ t, pair, direction: 'a_rich', outcome: 'blocked', reason: `账户 ${ADDRESS}`,
+      deviation: 25, baseline: 1, entryBps: 15, aBid: 101, aAsk: 102, bBid: 99, bAsk: 100 });
+    writer.appendSignals([signal(cutoff - 3), signal(cutoff - 2), signal(cutoff - 1)]);
+    const first = await read(0, 3);
+    assert.deepEqual([first.rows.map(row => row.id), first.next], [[1, 2, 3], 3]);
+    assert.equal(writer.prune(cutoff), 3);
+    const cursor = first.next!;
+    assert.deepEqual((await read(cursor, 1)).rows, []);
+    writer.appendSignals([signal(now)]);
+    const next = await read(cursor, 1);
+    assert.deepEqual(next.rows.map(row => [row.id, row.t, row.deviation]), [[4, now, 25]]);
+    assert.equal(next.next, 4);
+    assert.match(next.rows[0].reason!, /^账户 addr-[0-9a-f]{8}$/);
+    assert.deepEqual((await read(next.next, 1)).rows, []);
+    const response = await fetch(`${p.base}/api/varlighter/signals?after=${cursor}&limit=1`, { headers: { cookie: p.cookie } });
+    assert.equal(response.status, 200);
+    const session = await response.json() as SignalsView;
+    assert.equal(session.rows[0].reason, `账户 ${ADDRESS}`);
+  } finally { await p?.close(); writer.close(); holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 // v0.83.0 的工具单独一个平台和令牌：与上面的合在一起会超过令牌每分钟 30 次。

@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import { SETTINGS_KEY, TICKS_PAGE_MAX, createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
@@ -14,7 +16,7 @@ import type { Sample } from '../src/varlighter/model.ts';
 import { SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
-import { TICK_SEQ, createTickWriter, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
+import { TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z'); // 周一纽约 10:00（盘中）
 const DAY = 86_400_000;
@@ -68,6 +70,55 @@ test('录制库：一批一个事务、主键重复忽略、按游标分页、�
   assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 10).map(row => row.k), [k(T0 + 9), k(T0 + 10), k(T0 + 12)]);
   assert.deepEqual(reader.signalsAfter(null, 0, 10), []);
   assert.deepEqual(reader.range('lighter:BTC'), { firstAt: null, lastAt: null });
+});
+
+test('信号游标：先删最大编号、删光再重启，分页与按配对续拉都不复用已发出的编号', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite'), other = 'lighter:NVDA|entropy:NVDA';
+  let store = openTickStore(file);
+  closing(() => store.close());
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  store.appendSignals([signal(T0 + 2), signal(T0 + 3, { pair: other }), signal(T0)]);
+  const ids = (after: number, limit: number, pair: string | null = null) => reader.signalsAfter(pair, after, limit).map(row => row.id);
+  assert.deepEqual(ids(0, 3), [1, 2, 3]);
+  assert.equal(store.prune(T0 + 1), 1);
+  store.appendSignals([signal(T0 + 4)]);
+  assert.deepEqual(ids(3, 1), [4]);
+  assert.equal(store.prune(T0 + 5), 3);
+  assert.deepEqual(ids(4, 2), []);
+  store.close(); store = openTickStore(file);
+  store.appendSignals([signal(T0 + 6, { pair: other }), signal(T0 + 7), signal(T0 + 8)]);
+  assert.deepEqual(ids(4, 2), [5, 6]);
+  assert.deepEqual(ids(6, 2), [7]);
+  assert.deepEqual(ids(4, 2, LIVE_BTC), [6, 7]);
+  assert.deepEqual(ids(7, 2, LIVE_BTC), []);
+});
+
+test('升级旧录制库：保留现存行和数值游标，旧表此前已清空时也能续拉，回退的写入端继续遵守水位', t => {
+  const { dir } = tempDir(t);
+  for (const emptied of [false, true]) {
+    const file = path.join(dir, emptied ? 'empty.sqlite' : 'kept.sqlite');
+    const old = new DatabaseSync(file);
+    const oldInsert = "INSERT INTO signals(t,pair,direction,outcome) VALUES (1,'old','short_a','opened')";
+    try {
+      old.exec(`CREATE TABLE signals (id INTEGER PRIMARY KEY, t INTEGER NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT, deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL)`);
+      for (let i = 0; i < 3; i++) old.exec(oldInsert);
+      old.exec(emptied ? 'DELETE FROM signals' : 'DELETE FROM signals WHERE id > 1');
+    } finally { old.close(); }
+    const store = openTickStore(file), reader = openTickReader(file);
+    try {
+      assert.deepEqual(reader.signalsAfter(null, 0, 10).map(row => row.id), emptied ? [] : [1]);
+      store.appendSignals([signal(T0)]);
+      const next = reader.signalsAfter(null, 3, 1)[0]!.id;
+      assert.ok(next > 3 && Number.isSafeInteger(next));
+      assert.deepEqual(reader.signalsAfter(null, next, 1), []);
+      store.prune(T0 + 1);
+      const rollback = new DatabaseSync(file);
+      try { rollback.exec(oldInsert); } finally { rollback.close(); }
+      assert.deepEqual(reader.signalsAfter(null, next, 1).map(row => row.id), [next + 1]);
+    } finally { reader.close(); store.close(); }
+  }
 });
 
 test('写入与清理：过期行每次维护清掉；库到上限或磁盘剩余空间不足后停写，应答如实报出', () => {
@@ -145,7 +196,7 @@ test('主线程缓冲：每条腿的第一行之前先记断点；同一毫秒�
   recorder.tick('entropy:BTC', 1, 2, T0); // 不在录的腿
   recorder.tick('rh:BTC', 0, 1, T0); recorder.tick('rh:BTC', 2, 1, T0); recorder.tick('rh:BTC', Number.NaN, 1, T0); // 不成立的一档
   recorder.signal(signal(T0));
-  assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 0, signals: 0, dropped: 0, pending: 4, lastWriteAt: null, bytes: null, full: false, error: null });
+  assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 0, signals: 0, dropped: 0, pending: 5, lastWriteAt: null, bytes: null, full: false, error: null });
 
   tops['rh:BTC'] = { bid: 100.02, ask: 100.04 };
   recorder.flush(T0 + 1_000);
@@ -153,7 +204,7 @@ test('主线程缓冲：每条腿的第一行之前先记断点；同一毫秒�
   assert.deepEqual(sink.state.batches[0]!.ticks, [['rh:BTC', k(T0), null, null], ['rh:BTC', k(T0, 1), 100, 100.02], ['rh:BTC', k(T0, 2), 100.01, 100.03], ['rh:BTC', k(T0, 3), 100.02, 100.04]],
     '开始录的第一行之前先记一条断点（它之前的价不知道）；价格没变、没到关键帧间隔时核对不加行；还没有过一档的腿先不记');
   assert.deepEqual(sink.state.batches[0]!.signals, [signal(T0)]);
-  assert.equal(recorder.status().pending, 4, '交出未应答的仍算在途');
+  assert.equal(recorder.status().pending, 5, '四条逐笔和一个信号交出未应答，全部算在途');
   sink.ack(sink.state.batches[0]!);
   assert.deepEqual(recorder.status(), { on: true, legs: 2, written: 4, signals: 1, dropped: 0, pending: 0, lastWriteAt: T0 + 1_000, bytes: 4096, full: false, error: null });
 
@@ -162,29 +213,35 @@ test('主线程缓冲：每条腿的第一行之前先记断点；同一毫秒�
   recorder.flush(T0 + 2_000);
   assert.deepEqual(sink.state.batches[1]!.ticks, [['rh:BTC', k(T0 + 2_000), 100.5, 100.52], ['lighter:BTC', k(T0 + 2_000), null, null], ['lighter:BTC', k(T0 + 2_000, 1), 99.9, 100]]);
   tops['rh:BTC'] = null; tops['lighter:BTC'] = { bid: 5, ask: 4 };
+  sink.ack(sink.state.batches[1]!);
   recorder.flush(T0 + 3_000);
   assert.deepEqual(sink.state.batches[2]!.ticks, [['rh:BTC', k(T0 + 3_000), null, null], ['lighter:BTC', k(T0 + 3_000), null, null]], '买卖价倒挂的一档按不可用');
   recorder.flush(T0 + 4_000);
   assert.equal(sink.state.batches.length, 3, '没有新行时不交批');
+  sink.ack(sink.state.batches[2]!);
   tops['rh:BTC'] = { bid: 100.5, ask: 100.52 };
   recorder.flush(T0 + 5_000);
   assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 5_000), 100.5, 100.52]]);
   // 核对与推送落在同一毫秒：序号接着排。
+  sink.ack(sink.state.batches[3]!);
   recorder.tick('rh:BTC', 100.6, 100.62, T0 + 5_000);
   tops['rh:BTC'] = { bid: 100.6, ask: 100.62 };
   recorder.flush(T0 + 5_000);
   assert.deepEqual(sink.state.batches[4]!.ticks, [['rh:BTC', k(T0 + 5_000, 1), 100.6, 100.62]]);
   recorder.flush(T0 + 5_000 + TICK_KEYFRAME_MS - 1);
   assert.equal(sink.state.batches.length, 5);
+  sink.ack(sink.state.batches[4]!);
   recorder.flush(T0 + 5_000 + TICK_KEYFRAME_MS);
   assert.deepEqual(sink.state.batches[5]!.ticks, [['rh:BTC', k(T0 + 5_000 + TICK_KEYFRAME_MS), 100.6, 100.62]], '一分钟没有记录的腿补一条同价的关键帧');
 
   // 不再用到的腿停录；读一档的函数抛错按不可用。
+  sink.ack(sink.state.batches[5]!);
   recorder.setLegs(new Map([['rh:BTC', () => { throw new Error('流已关闭'); }]]));
   recorder.tick('lighter:BTC', 99.9, 100, T0 + 70_000);
   recorder.flush(T0 + 70_000);
   assert.deepEqual(sink.state.batches[6]!.ticks, [['rh:BTC', k(T0 + 70_000), null, null]]);
   assert.equal(recorder.status().legs, 1);
+  sink.ack(sink.state.batches[6]!);
 
   recorder.tick('rh:BTC', 101, 101.02, T0 + 71_000);
   await recorder.close(T0 + 71_000);
@@ -238,6 +295,7 @@ test('主线程缓冲：在途行数到上限后丢弃并计数；批次交不�
   recorder.tick('rh:BTC', 500, 501, T0 + 7_000);
   recorder.flush(T0 + 7_500);
   assert.deepEqual(sink.state.batches.at(-1)!.ticks, [['rh:BTC', k(T0 + 7_000), 500, 501]]);
+  sink.ack(sink.state.batches.at(-1)!);
 
   // 信号：同一配对、方向、原因连续被挡时一秒内只记第一条；原因变了、发单之后重新计；没写进去的信号也计入丢弃。
   const before = recorder.status().dropped;
@@ -289,10 +347,11 @@ test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一�
   recorder.flush(T0 + 3_000);
   assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 2_100), null, null], ['rh:BTC', k(T0 + 3_000), 18, 19]]);
   sink.ack(sink.state.batches[3]!);
-  // 另一条腿：价没变，到关键帧时先记断点再记价。
+  // 另一条腿的报价未出现在失败批次中，关键帧保持连续。
   recorder.flush(T0 + TICK_KEYFRAME_MS);
-  assert.deepEqual(sink.state.batches[4]!.ticks.filter(row => row[0] === 'lighter:BTC'), [['lighter:BTC', k(T0 + TICK_KEYFRAME_MS), null, null], ['lighter:BTC', k(T0 + TICK_KEYFRAME_MS, 1), 20, 21]]);
+  assert.deepEqual(sink.state.batches[4]!.ticks.filter(row => row[0] === 'lighter:BTC'), [['lighter:BTC', k(T0 + TICK_KEYFRAME_MS), 20, 21]]);
   assert.deepEqual([recorder.status().dropped, recorder.status().written], [2, 4 + 1 + 2]);
+  sink.ack(sink.state.batches[4]!);
   // 只丢信号、逐笔行都写进去时不标缺口。
   recorder.signal(signal(T0 + 70_000, { reason: '实时价差偏离 12.3 基点低于入场阈值' }));
   recorder.signal(signal(T0 + 70_001, { reason: '实时价差偏离 9.85 基点低于入场阈值' }));
@@ -308,6 +367,103 @@ test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一�
   recorder.flush(T0 + 72_000);
   assert.deepEqual(sink.state.batches.at(-1)!.ticks, [['rh:BTC', k(T0 + 71_100), 32, 33]]);
   assert.equal(recorder.status().dropped, 5);
+});
+
+test('前批应答晚过两轮或连续失败：后批留在缓冲，恢复后两条腿的第一段有效价格之前都有断点', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const store = openTickStore(file), reader = openTickReader(file);
+  closing(() => store.close()); closing(() => reader.close());
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const writer = createTickWriter(store, () => {});
+  const legs = ['rh:BTC', 'lighter:BTC'];
+  let bid = 10;
+  recorder.setLegs(new Map(legs.map(leg => [leg, () => ({ bid, ask: bid + 1 })])));
+  const tickBoth = (time: number) => {
+    bid++;
+    for (const leg of legs) recorder.tick(leg, bid, bid + 1, time);
+  };
+  recorder.flush(T0);
+  sink.state.handlers!.ack(writer.write(sink.state.batches[0]!));
+  tickBoth(T0 + 1_000); recorder.flush(T0 + 1_000);
+  for (const ms of [2_000, 3_000]) { tickBoth(T0 + ms); recorder.flush(T0 + ms); }
+  assert.equal(sink.state.batches.length, 2, '前批还没确认，后两轮数据均未交给不可修改的 Worker 队列');
+  sink.ack(sink.state.batches[1]!, { written: 0, error: 'I/O' });
+  recorder.flush(T0 + 3_001);
+  tickBoth(T0 + 4_000); recorder.flush(T0 + 4_000);
+  tickBoth(T0 + 5_000); recorder.flush(T0 + 5_000);
+  assert.equal(sink.state.batches.length, 3);
+  sink.ack(sink.state.batches[2]!, { written: 0, error: 'I/O' });
+  sink.ack(sink.state.batches[1]!); // 迟到的重复 ACK 不得恢复上一段
+  recorder.flush(T0 + 5_001);
+  sink.state.handlers!.ack(writer.write(sink.state.batches[3]!));
+  for (const leg of legs) assert.deepEqual(reader.ticksAfter(leg, 0, 20).map(row => [row.k, row.bid]), [
+    [k(T0), null], [k(T0, 1), 10], [k(T0 + 4_000), null], [k(T0 + 5_000), 15],
+  ]);
+  assert.equal(recorder.status().pending, 0);
+});
+
+test('只有信号且 Worker 长时间不回 ACK：总量与批次均有界，部分应答、重复应答和退出后准确归还额度', async () => {
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const send = (n: number) => { recorder.signal(signal(T0 + n * 1_000)); recorder.flush(T0 + n * 1_000); };
+  for (let i = 0; i < 12_000; i++) send(i);
+  assert.deepEqual([sink.state.batches.length, recorder.status().pending, recorder.status().dropped], [1, 10_000, 2_000]);
+  const first = sink.state.batches[0]!;
+  sink.ack(first); sink.ack(first);
+  send(12_000);
+  const second = sink.state.batches[1]!;
+  assert.equal(second.signals.length, 10_000);
+  sink.ack(second, { signals: 237 });
+  sink.ack(second);
+  assert.deepEqual([recorder.status().pending, recorder.status().signals, recorder.status().dropped], [0, 238, 11_763]);
+  send(12_001);
+  sink.state.handlers!.lost(); sink.ack(sink.state.batches[2]!);
+  send(12_002);
+  sink.ack(sink.state.batches[3]!);
+  assert.deepEqual([recorder.status().pending, recorder.status().signals, recorder.status().dropped], [0, 239, 11_764]);
+  await recorder.close(T0 + 13_000_000);
+});
+
+test('停服等待前批时先处理失败应答再交最后一批，重复关闭共享同一次收尾', async () => {
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  recorder.signal(signal(T0)); recorder.flush(T0);
+  recorder.signal(signal(T0 + 2_000));
+  const close = recorder.close(T0 + 2_000);
+  assert.equal(recorder.close(T0 + 2_001), close);
+  assert.deepEqual([sink.state.batches.length, sink.state.closed], [1, 0]);
+  sink.ack(sink.state.batches[0]!, { signals: 0, error: 'disk full' });
+  await close;
+  assert.deepEqual(sink.state.batches.map(batch => batch.signals.map(row => row.t)), [[T0], [T0 + 2_000]]);
+  assert.deepEqual([sink.state.closed, recorder.status().pending, recorder.status().dropped], [1, 0, 2], '关闭后仍无应答的末批同样记入丢弃');
+});
+
+test('真实录制 Worker 忽略关闭请求时，1.5 秒后仅强制终止一次', { timeout: 15_000 }, async t => {
+  const { dir } = tempDir(t);
+  let ready!: () => void;
+  const wrote = new Promise<void>(resolve => { ready = resolve; });
+  const sink = workerTickSink(path.join(dir, 'ticks.sqlite'), { ack: ready, lost() {}, log() {} });
+  try {
+    assert.ok(sink.post({ seq: 1, ticks: [], signals: [signal(Date.now())] }));
+    await wrote;
+    const post = Worker.prototype.postMessage;
+    let closeRequests = 0;
+    t.mock.method(Worker.prototype, 'postMessage', function (this: Worker, message: { type: string }) {
+      if (message.type === 'close') { closeRequests++; return; }
+      post.call(this, message);
+    });
+    const terminate = t.mock.method(Worker.prototype, 'terminate');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const closing = sink.close();
+    assert.equal(closing, sink.close());
+    t.mock.timers.tick(1_499);
+    assert.deepEqual([closeRequests, terminate.mock.callCount()], [1, 0]);
+    t.mock.timers.tick(1);
+    await closing;
+    assert.equal(terminate.mock.callCount(), 1);
+    assert.equal(sink.post({ seq: 2, ticks: [], signals: [] }), false);
+  } finally {
+    t.mock.timers.tick(1_500);
+    await sink.close();
+  }
 });
 
 test('工作线程写库：批次经线程落进库文件并应答；关闭后线程退出，库可读', async t => {
@@ -359,36 +515,45 @@ function sample(symbol: string, t: number, mid: number): Sample {
   };
 }
 
-test('引擎：启用配对的每条腿在一档推送时录下，到线被挡与发单各记一条信号；关闭时落库，只读视图按游标分页', async t => {
+function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typeof createVarLighterEngine>[0]['tickSink']) {
   const { dir, closing } = tempDir(t), tickFile = path.join(dir, 'ticks.sqlite');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
   keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
-  store.setState(SETTINGS_KEY, { revision: 3, global: { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, symbols: { [LIVE_BTC]: { ...DEFAULT_SYMBOL, enabled: true, notionalUsd: 1000, entryBps: 15, exitBps: 5, cooldownMinutes: 0 } }, confirmed: [], combos: ['rh|lighter'], pairs: [] }, T0);
-  store.addSamples(Array.from({ length: 12 }, (_, index) => sample(LIVE_BTC, T0 - (12 - index) * 60_000, 100)));
-  store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [LIVE_BTC], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
-  store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 }, T0);
-  const state = { clock: T0, placed: [] as string[], logs: [] as string[] };
+  store.setState(SETTINGS_KEY, { revision: 3, global: { ...DEFAULT_GLOBAL, minSamples: 10, minNetBps: 0, slippageBps: 0 }, symbols: { [LIVE_BTC]: { ...DEFAULT_SYMBOL, enabled: true, notionalUsd: 1000, entryBps: 15, exitBps: 5, cooldownMinutes: 0 } }, confirmed: [], combos: ['rh|lighter'], pairs: [] }, at);
+  store.addSamples(Array.from({ length: 12 }, (_, index) => sample(LIVE_BTC, at - (12 - index) * 60_000, 100)));
+  store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [LIVE_BTC], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, at);
+  store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 }, at);
+  const state = { clock: at, placed: [] as string[], logs: [] as string[] };
   const trader = (venue: string) => ({
     async place(order: { side: string; qty: number; limit: number }) { state.placed.push(`${venue} ${order.side}`); return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' }; },
     async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
   });
   const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
   const sockets = new Map<string, FakeSocket>();
-  const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, now: () => state.clock, log: line => { state.logs.push(line); },
+  const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, tickSink, now: () => state.clock, log: line => { state.logs.push(line); },
     fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: [MARKET] }),
     connect: url => { const socket = new FakeSocket(); sockets.set(venueOf(url), socket); return socket; },
     liveKeys: keys, signerProblem: () => null, traders: venue => trader(venue) as never });
   let closed = false;
-  closing(() => { if (!closed) engine.close(); });
+  const close = () => { if (!closed) { closed = true; engine.close(); } };
+  closing(close);
+  async function start() {
+    engine.startStreams();
+    for (const socket of sockets.values()) socket.open();
+    for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
+    for (const venue of ['rh', 'lighter']) { sockets.get(venue)!.push(stats(100, 'subscribed')); sockets.get(venue)!.push(bookOf(100)); }
+  }
+  return { dir, closing, tickFile, engine, store, sockets, state, start, close };
+}
+
+test('引擎：启用配对的每条腿在一档推送时录下，到线被挡与发单各记一条信号；关闭时落库，只读视图按游标分页', async t => {
+  const { dir, closing, tickFile, engine, sockets, state, start, close } = recordingEngine(t);
   assert.deepEqual(engine.views.ticks(LIVE_BTC, 'a', null, null), { leg: 'rh:BTC', columns: ['t', 'bid', 'ask'], rows: [], next: null, firstAt: null, lastAt: null, retentionDays: 7 }, '还没录到东西');
   assert.deepEqual(engine.views.signals(null, null, null), { symbol: null, rows: [], next: null, retentionDays: 7 });
 
-  engine.startStreams();
-  for (const socket of sockets.values()) socket.open();
-  for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
-  for (const venue of ['rh', 'lighter']) { sockets.get(venue)!.push(stats(100, 'subscribed')); sockets.get(venue)!.push(bookOf(100)); }
+  await start();
   assert.deepEqual([engine.views.state().sources.record?.on, engine.views.state().sources.record?.legs], [true, 2]);
 
   // RH 冲高约 100 基点：到线，账户读数还没有，被实盘检查挡下。
@@ -401,8 +566,7 @@ test('引擎：启用配对的每条腿在一档推送时录下，到线被挡�
   await engine.live()!.idle();
   assert.deepEqual(state.placed, ['rh sell', 'lighter buy']);
   assert.ok(engine.views.state().sources.record!.pending >= 3, '主循环没在跑时行留在缓冲里');
-  engine.close(); closed = true;
-  await new Promise(resolve => setTimeout(resolve, 30));
+  close();
   assert.deepEqual(state.logs.filter(line => line.includes('逐笔录制')), []);
 
   const reader = openTickReader(tickFile);
@@ -450,6 +614,52 @@ test('引擎：启用配对的每条腿在一档推送时录下，到线被挡�
     [() => second.views.ticks(LIVE_BTC, 'a', null, String(TICKS_PAGE_MAX + 1)), /limit 须为/], [() => second.views.signals('x', null, null), /配对键无效/],
     [() => second.views.signals(null, null, '1001'), /limit 须为/], [() => second.views.signals(null, 'abc', null), /after 须为非负整数/],
   ] as [() => unknown, RegExp][]) assert.throws(call, pattern);
+});
+
+test('引擎通过真实 Worker 录制提交取消与定时采样开仓，主循环退出等待尾批落盘，只读视图可续读', async t => {
+  const at = Date.now(), batches: number[] = [];
+  let stopped = false, wake = () => {}, closed = 0, exited = false;
+  const paused = new Promise<void>(resolve => { wake = resolve; });
+  const h = recordingEngine(t, at, (file, handlers, now) => {
+    const sink = workerTickSink(file, handlers, now);
+    return {
+      post(batch) { batches.push(batch.seq); return sink.post(batch); },
+      async close() { closed++; await sink.close(); exited = true; },
+    };
+  });
+  assert.ok((freeBytesOf(h.tickFile) ?? 0) >= TICK_MIN_FREE_BYTES, '真实录制线程需要临时库所在磁盘剩余至少 2 GiB');
+  await h.start();
+  await h.engine.refreshAccounts(() => AbortSignal.timeout(1000));
+  const loop = h.engine.loop({ stopped: () => stopped, pause: () => paused });
+  try {
+    const add = h.store.addNewSamples;
+    const withdraw = t.mock.method(h.store, 'addNewSamples', (rows: readonly Sample[]) => {
+      const written = add(rows);
+      h.engine.views.liveSettings({ pairs: [] });
+      return written;
+    }, { times: 1 });
+    // 预演已通过，样本写入后撤销勾选，真实提交闭包必须拒绝这一笔。
+    h.state.clock = at + 1_000;
+    h.sockets.get('rh')!.push(bookOf(101));
+    assert.deepEqual([withdraw.mock.callCount(), h.state.placed, h.engine.views.live().lastSkip?.reason], [1, [], '这个配对没有开实盘']);
+
+    h.state.clock = at + 6_000;
+    h.sockets.get('lighter')!.push(bookOf(100)); h.sockets.get('rh')!.push(bookOf(101));
+    h.engine.views.liveSettings({ pairs: [LIVE_BTC] });
+    assert.deepEqual(h.engine.sampleLive(), { at: at + 6_000, due: 1, written: 1, noTop: 0, blocked: {} });
+    await h.engine.live()!.idle();
+    assert.deepEqual(h.state.placed, ['rh sell', 'lighter buy']);
+    assert.deepEqual(batches, [1], '下一轮主循环尚未运行，两条信号留给 finally 交付');
+  } finally { stopped = true; wake(); await loop; }
+  assert.deepEqual([exited, closed, batches], [true, 1, [1, 2]]);
+  assert.deepEqual(h.engine.views.state().sources.record?.signals, 2, '尾批的 ACK 也已计入');
+  const first = h.engine.views.signals(LIVE_BTC, null, '1');
+  assert.deepEqual(first.rows.map(row => [row.t, row.outcome]), [[at + 1_000, 'unsent']]);
+  const next = h.engine.views.signals(null, String(first.next), null);
+  assert.deepEqual(next.rows.map(row => [row.t, row.outcome]), [[at + 6_000, 'opened']]);
+  assert.ok(h.engine.views.ticks(LIVE_BTC, 'a', null, null).rows.some(row => row[0] === at + 1_000));
+  h.close();
+  assert.equal(closed, 1, '主循环收尾后关闭引擎不再关闭同一工作线程');
 });
 
 test('工作线程起不来：批次计入丢弃并记日志，主线程不受影响；过了重试间隔重新拉起并恢复写入', async t => {

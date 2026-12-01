@@ -218,9 +218,8 @@ async function pullTicks(get: Get, dir: string, pair: string, side: TickSide, le
 }
 
 /**
- * All the signals after the local cursor. Their id is SQLite's rowid without AUTOINCREMENT, so it starts over from 1
- * once the retention has emptied the table (or the recording database is rebuilt), and is handed out again when the
- * highest one was cleaned up: when the server's oldest signal has an id at or below the cursor but is newer than the
+ * All the signals after the local cursor. Older servers could reuse a deleted id, and rebuilding the entire recording
+ * database still starts a new cursor space. When the server's oldest signal has an id at or below the cursor but is newer than the
  * local last one, the pull starts from the beginning, keeping the local file. The same condition can hold without any
  * id handed out again (a signal's t is its sample's time, not strictly in id order), so the rows read again with an id
  * at or below the old cursor are left out when the file already has them (same id, t and pair).

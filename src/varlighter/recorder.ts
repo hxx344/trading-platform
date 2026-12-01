@@ -15,7 +15,7 @@ export const TICK_MAX_PENDING = 200_000;
 export const TICK_RESPAWN_MS = 30_000;
 /** 同一配对、结果、方向、原因（数字不计）的没开成的信号在这段时间里只记第一条。 */
 export const SIGNAL_REPEAT_MS = 1_000;
-const LOG_MS = 60_000, MAX_SIGNALS = 10_000;
+const LOG_MS = 60_000, MAX_SIGNALS = 10_000, CLOSE_MS = 1_500;
 
 export interface TopQuote { bid: number; ask: number }
 /** 状态视图里的录制状态（服务启动以来，只在内存）。 */
@@ -25,7 +25,7 @@ export interface RecordStats {
   /** Binance 合约参考腿（第 36 节）：写入端还没起这条腿、或写入端不带它时没有这一项。 */ binance?: BinanceTickStats;
 }
 /** 写入端：post 返回 false 表示这一批没有交出去（由调用方计入丢弃）。 */
-export interface TickSink { post(batch: TickBatch): boolean; /** 在录的配对（第 36 节）：写入端据此录 Binance 合约参考腿；不带这条腿的写入端没有它。 */ refs?(pairs: readonly BinanceRefPair[]): void; close(): Promise<void> }
+export interface TickSink { post(batch: TickBatch): boolean; /** 在录的配对（第 36 节）：写入端据此录 Binance 合约参考腿；不带这条腿的写入端没有它。 */ refs?(pairs: readonly BinanceRefPair[]): void; close(graceMs?: number): Promise<void> }
 export interface TickSinkHandlers { ack(ack: TickAck): void; /** 写入端失联：已交出未确认的批次不会再有应答。 */ lost(): void; log(line: string): void; binance?(stats: BinanceTickStats | null): void }
 export interface BinanceFeedDeps { connect: Connect; fetchImpl: FetchLike; now: () => number; monoNow: () => number; log: (line: string) => void }
 
@@ -107,7 +107,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       if (running) { try { running.postMessage({ type: 'refs', pairs: [...pairs] } satisfies TickWorkerRequest); } catch (error) { handlers.log(`varlighter: 逐笔录制的配对没有交给线程：${text(error)}`); } }
       else if (pairs.length) spawn();
     },
-    close() {
+    close(graceMs = CLOSE_MS) {
       if (closing) return closing;
       closed = true;
       const current = worker;
@@ -115,7 +115,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       return closing = new Promise<void>(resolve => {
         let settled = false;
         const done = () => { if (settled) return; settled = true; clearTimeout(force); if (worker === current) worker = null; resolve(); };
-        const force = setTimeout(() => { void current.terminate().then(done, done); }, 1_500);
+        const force = setTimeout(() => { void current.terminate().then(done, done); }, graceMs);
         force.unref?.();
         current.once('exit', done);
         try { current.postMessage({ type: 'close' } satisfies TickWorkerRequest); } catch { void current.terminate().then(done, done); }
@@ -137,27 +137,33 @@ export interface TickRecorderOptions {
 export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending = TICK_MAX_PENDING }: TickRecorderOptions) {
   const legs = new Map<string, LegState>();
   let ticks: TickRow[] = [], signals: SignalRow[] = [];
-  const unacked = new Map<number, { rows: number; signals: number }>();
+  // 下一批留在可补断点的缓冲中，直到写入端确认这一批。交易和行情入口从不等待 ACK。
+  let inFlight: TickBatch | null = null;
+  let closing: Promise<void> | null = null, onSettled: (() => void) | undefined;
   /** 最近一次记下的「被挡」信号：配对 → 方向与原因、时刻。 */
   const lastBlocked = new Map<string, { key: string; t: number }>();
   /**
    * 有逐笔行没写进库：之后的第一行之前要有断点。工作线程的应答是异步的，丢失的那一批交出之后缓冲里可能已经有新行，
    * 所以把缓冲里每条腿的第一行改成断点（那一行的价由下一秒的核对补回）；缓冲里没有行的腿等下一行之前再记。
    */
-  const markGaps = (): void => {
+  const markGaps = (missing: readonly TickRow[]): void => {
+    if (!missing.length) return;
+    const affected = new Set(missing.map(row => row[0]));
     const counts = new Map<string, number>();
     for (let index = 0; index < ticks.length; index++) {
       const row = ticks[index]!, count = counts.get(row[0]) ?? 0;
+      if (!affected.has(row[0])) continue;
       if (count === 0) ticks[index] = [row[0], row[1], null, null];
       counts.set(row[0], count + 1);
     }
     for (const [key, state] of legs) {
+      if (!affected.has(key)) continue;
       const count = counts.get(key);
       if (count === undefined) state.gap = true;
       else if (count === 1) { state.bid = null; state.ask = null; state.gap = false; }
     }
   };
-  let seq = 0, pending = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '';
+  let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '';
   const stats: RecordStats = { on: makeSink !== null, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null };
   const note = (line: string, error: string): void => {
     stats.error = error;
@@ -166,20 +172,24 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
   };
   const handlers: TickSinkHandlers = {
     ack(ack) {
-      const sent = unacked.get(ack.seq);
-      if (sent === undefined) return;
-      unacked.delete(ack.seq); pending -= sent.rows;
-      const lostRows = Math.max(0, sent.rows - ack.written);
-      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lostRows + Math.max(0, sent.signals - ack.signals);
-      if (lostRows) markGaps();
+      const sent = inFlight;
+      if (!sent || sent.seq !== ack.seq) return;
+      inFlight = null;
+      const lostRows = sent.ticks.length - ack.written;
+      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lostRows + sent.signals.length - ack.signals;
+      if (lostRows > 0) markGaps(sent.ticks);
       stats.bytes = ack.bytes; stats.full = ack.full;
       if (ack.written || ack.signals) stats.lastWriteAt = clock;
       if (ack.error) note(`varlighter: 逐笔录制写库失败：${ack.error}`, ack.error); else stats.error = null;
+      onSettled?.();
     },
     lost() {
-      for (const sent of unacked.values()) stats.dropped += sent.rows + sent.signals;
-      unacked.clear(); pending = 0; markGaps();
+      if (inFlight) {
+        stats.dropped += inFlight.ticks.length + inFlight.signals.length;
+        markGaps(inFlight.ticks); inFlight = null;
+      }
       stats.error = '录制线程退出';
+      onSettled?.();
     },
     binance(next) { if (next) stats.binance = next; else delete stats.binance; },
     log,
@@ -193,7 +203,7 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     // 同一毫秒内按序号区分；时钟回拨时沿用上一条的毫秒，保证同一条腿的 k 单调递增。
     if (state.seen && t <= state.ms) state.n++; else { state.ms = t; state.n = 0; }
     state.seen = true;
-    if (state.n >= TICK_SEQ || ticks.length + pending >= maxPending) { stats.dropped++; state.gap = true; return false; }
+    if (state.n >= TICK_SEQ || ticks.length + (inFlight?.ticks.length ?? 0) >= maxPending) { stats.dropped++; state.gap = true; return false; }
     ticks.push([key, state.ms * TICK_SEQ + state.n, bid, ask]);
     return true;
   }
@@ -207,6 +217,17 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     }
     if (!emit(key, state, t, bid, ask)) return;
     state.bid = bid; state.ask = ask; state.at = t;
+  }
+
+  function postBuffered(): void {
+    if (!sink || inFlight || (!ticks.length && !signals.length)) return;
+    const batch: TickBatch = { seq: ++seq, ticks, signals };
+    ticks = []; signals = []; inFlight = batch;
+    let posted = false;
+    try { posted = sink.post(batch); } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }
+    if (!posted && inFlight === batch) {
+      inFlight = null; stats.dropped += batch.ticks.length + batch.signals.length; markGaps(batch.ticks);
+    }
   }
 
   return {
@@ -248,7 +269,7 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
           if (lastBlocked.size > 1_000) lastBlocked.clear();
           lastBlocked.set(row.pair, { key, t: row.t });
         } else lastBlocked.delete(row.pair);
-        if (signals.length < MAX_SIGNALS) signals.push(row); else stats.dropped++;
+        if (signals.length + (inFlight?.signals.length ?? 0) < MAX_SIGNALS) signals.push(row); else stats.dropped++;
       } catch { stats.dropped++; }
     },
     /** 主循环每秒调用：核对每条腿（补点、断点、关键帧），再把缓冲交给写入端。 */
@@ -261,28 +282,32 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
           try { top = state.read(); } catch { top = null; }
           if (top && !(top.bid > 0 && top.ask >= top.bid)) top = null;
           if (!top) { if (state.bid !== null) push(key, state, t, null, null); continue; }
-          if (state.bid !== top.bid || state.ask !== top.ask || t - state.at >= TICK_KEYFRAME_MS) push(key, state, t, top.bid, top.ask);
+          if (state.gap || state.bid !== top.bid || state.ask !== top.ask || t - state.at >= TICK_KEYFRAME_MS) push(key, state, t, top.bid, top.ask);
         }
-        if (!ticks.length && !signals.length) return;
-        const batch: TickBatch = { seq: ++seq, ticks, signals }, size = ticks.length, lostIfUnsent = size + signals.length;
-        ticks = []; signals = [];
-        unacked.set(batch.seq, { rows: size, signals: batch.signals.length }); pending += size;
-        // 进程内写入会在 post 里同步应答，这时批次已经从 unacked 里拿走。
-        let posted = false;
-        try { posted = sink.post(batch); } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }
-        if (!posted && unacked.delete(batch.seq)) { pending -= size; stats.dropped += lostIfUnsent; markGaps(); }
+        postBuffered();
       } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }
     },
-    status: (): RecordStats => ({ ...stats, pending: pending + ticks.length }),
-    /** 把缓冲交出去后关闭写入端。 */
-    async close(t: number): Promise<void> {
-      if (closed) return;
-      clock = t;
-      try {
-        if (sink && (ticks.length || signals.length)) { const batch: TickBatch = { seq: ++seq, ticks, signals }; ticks = []; signals = []; sink.post(batch); }
-      } catch { /* 正在停止 */ }
-      closed = true;
-      try { await sink?.close(); } catch (error) { log(`varlighter: 逐笔录制关闭失败：${text(error)}`); }
+    status: (): RecordStats => ({ ...stats, pending: ticks.length + signals.length + (inFlight?.ticks.length ?? 0) + (inFlight?.signals.length ?? 0) }),
+    /** 最后一批也经过相同的应答和计数。等待前批与关线程共用停服宽限。 */
+    close(t: number): Promise<void> {
+      if (closing) return closing;
+      closed = true; clock = t;
+      closing = (async () => {
+        const deadline = performance.now() + CLOSE_MS;
+        if (inFlight && (ticks.length || signals.length)) {
+          await new Promise<void>(resolve => {
+            const timeout = setTimeout(resolve, CLOSE_MS);
+            onSettled = () => { clearTimeout(timeout); resolve(); };
+          });
+          onSettled = undefined;
+        }
+        postBuffered();
+        stats.dropped += ticks.length + signals.length; ticks = []; signals = [];
+        try { await sink?.close(Math.max(0, Math.ceil(deadline - performance.now()))); }
+        catch (error) { log(`varlighter: 逐笔录制关闭失败：${text(error)}`); }
+        if (inFlight) { stats.dropped += inFlight.ticks.length + inFlight.signals.length; inFlight = null; }
+      })();
+      return closing;
     },
   };
 }

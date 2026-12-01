@@ -126,6 +126,7 @@ export { COOLDOWN_KEY, SETTINGS_KEY };
 export const ENTROPY_FEE_DEFAULT_MIGRATED_KEY = 'entropy_fee_default_02';
 
 export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; /** 逐笔一档录制库路径（docs/dexspread.md 第 30 节）：不给时正式运行写在 store 同目录的 ticks.sqlite，测试（注入了连接、时钟或内存库）不录；给了路径而不满足正式运行条件时在进程内同步写。 */ tickStoreFile?: string; /** 进程内同步写时也录 Binance 合约参考腿（第 36 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickBinance?: boolean; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
+  /** 指定录制写入端以便在替身行情下验证工作线程的真实交付与关闭。 */ tickSink?: typeof directTickSink;
   /** 页面录入的实盘凭据（第 13 节）；不给就没有实盘。 */ liveKeys?: LiveKeysStore;
   /** 下单连接器（测试里换成替身）。 */ traders?: (venue: KeyVenue, keys: LiveKeys) => VenueTrader;
   /** Lighter 签名器缺什么（测试里换成 null）。 */ signerProblem?: () => string | null;
@@ -209,7 +210,7 @@ interface VenueRuntime {
 }
 interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
-export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
+export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, tickSink, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
   const now = customNow ?? Date.now;
   const monoNow = customMonoNow ?? (customNow ?? (() => performance.now()));
   const useWsSendTx = wsSendTx ?? (!connect && fetchImpl === fetch);
@@ -412,8 +413,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       });
   // 逐笔一档录制（第 30 节）：正式运行时由工作线程写库，主线程只攒批。
   const resolvedTickFile = tickStoreFile ?? (useLeadWorker ? join(dirname(store.file), TICK_DB_FILE) : null);
+  const makeTickSink = tickSink ?? (useLeadWorker ? workerTickSink : directTickSink);
   const recorder = createTickRecorder({
-    sink: resolvedTickFile === null ? null : handlers => useLeadWorker ? workerTickSink(resolvedTickFile, handlers) : directTickSink(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined),
+    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined),
     log,
   });
   /** 在录的腿：「场所:市场编号」→ 腿键。 */

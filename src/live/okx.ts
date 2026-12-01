@@ -3,7 +3,7 @@
 // server/trading-okx-execution.mjs at 7745181); the bill types follow server/trading-okx-readonly.mjs.
 import { okxAuthHeaders } from '../vendor/okx.mjs';
 import { createHash } from 'node:crypto';
-import { VENUE_EXECUTION_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
+import { ORDER_SYMBOLS, VENUE_EXECUTION_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
 import { VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
@@ -11,6 +11,7 @@ import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem }
 import { ShapeError, amount, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
 
 export interface OkxConnectorOptions {
+  nativeSpreads?: boolean;
   /** Resolves the key for one binding; a throw refuses the call before anything is sent. */
   credentials: (binding: AccountBinding) => LiveCredentials;
   fetchImpl?: FetchLike;
@@ -106,6 +107,7 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise((r
 interface AccountConfig { uid: string; mode: Mode; perm: unknown; ip: unknown; acctLv: unknown; posMode: unknown }
 
 export function createOkxConnector(options: OkxConnectorOptions): VenueConnector {
+  const orderSymbols = options.nativeSpreads ? ORDER_SYMBOLS : VENUE_EXECUTION_SYMBOLS.okx;
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now, monotonic = options.monotonic ?? (options.now ? options.now : () => performance.now()), timeoutMs = options.timeoutMs ?? 10_000, ruleTtlMs = options.ruleTtlMs ?? 60_000, billSpacingMs = options.billSpacingMs ?? 420;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('OKX 连接器单次请求超时须在 100–15000 毫秒之间');
@@ -202,7 +204,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
 
   function instrumentId(symbol: string): string {
     const id = INSTRUMENT_IDS[symbol];
-    if (!id || !VENUE_EXECUTION_SYMBOLS.okx.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 OKX 可读合约内`);
+    if (!id || !orderSymbols.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 OKX 可读合约内`);
     return id;
   }
 
@@ -363,7 +365,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       (await import('../market/books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
-      if (symbols.length === 0 || symbols.some(symbol => !VENUE_EXECUTION_SYMBOLS.okx.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
+      if (symbols.length === 0 || symbols.some(symbol => !orderSymbols.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const config = await readConfig(binding, signal);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>();
       for (const symbol of symbols) {
@@ -402,7 +404,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, ackOnly, positionMode }: PlaceOptions): Promise<OrderReport> {
       const refuse = (message: string): never => { throw new VenueError('not-sent', `OKX 委托未发送：${message}`); };
-      if (!VENUE_EXECUTION_SYMBOLS.okx.includes(request.symbol) || !INSTRUMENT_IDS[request.symbol]) refuse(`${request.symbol} 不是可执行合约`);
+      if (!orderSymbols.includes(request.symbol) || !INSTRUMENT_IDS[request.symbol]) refuse(`${request.symbol} 不是可执行合约`);
       const clOrdId = toClOrdId(request.clientOrderId);
       if (!clOrdId) return refuse('客户订单号格式无效');
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
@@ -428,14 +430,14 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, positionMode }: OrderLookupOptions): Promise<OrderReport | null> {
-      if (!VENUE_EXECUTION_SYMBOLS.okx.includes(request.symbol)) throw new VenueError('read-failed', `${request.symbol} 不是可执行合约`);
+      if (!orderSymbols.includes(request.symbol)) throw new VenueError('read-failed', `${request.symbol} 不是可执行合约`);
       const row = await findOrder(binding, request, signal, remoteId);
       return row === null ? null : orderReport(row, binding, request, positionMode ?? null, 'read-failed', remoteId);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       const clOrdId = toClOrdId(request.clientOrderId);
-      if (!VENUE_EXECUTION_SYMBOLS.okx.includes(request.symbol) || !INSTRUMENT_IDS[request.symbol] || !clOrdId) throw new VenueError('not-sent', 'OKX 撤单未发送：合约或客户订单号无效');
+      if (!orderSymbols.includes(request.symbol) || !INSTRUMENT_IDS[request.symbol] || !clOrdId) throw new VenueError('not-sent', 'OKX 撤单未发送：合约或客户订单号无效');
       const target = remoteId == null ? { clOrdId } : { ordId: remoteId };
       const canceledId = ackOf(await signed(binding, 'POST', '/api/v5/trade/cancel-order', { instId: INSTRUMENT_IDS[request.symbol], ...target }, { signal, beforeSend }), clOrdId, '撤单', remoteId);
       // The cancel answers only an acknowledgement; without a readable order the outcome stays open and is read again later.

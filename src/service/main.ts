@@ -117,7 +117,9 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   // A new check interval from the page must fit the request budget, like the config's do at start.
   const transferConfigGuard = (pairId: string, next: Readonly<TransferConfig>, pairs: readonly { id: string; enabled: boolean; config: TransferConfig }[]): void => checkIntervalBudget(config, pairs, pairId, next.checkIntervalMs);
   // With oil, the Binance/Bybit/OKX connectors; without it, no order venue at all. No notional caps either way.
+  const nativeSpreads = !!oil || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
   const executor: Executor = createExecutor({ store, connectors: oil?.connectors ?? [], environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
+    nativeSpreads,
     checkHynixRebalance(venue, key) {
       const rules = getOilRules?.();
       if (!rules) throw new ContractError(503, 'rules_unavailable', '无法核对海力士规则持仓，暂不能手动调平');
@@ -556,6 +558,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         push: (id, event) => { streams.onMessage(id); trading.push(id, event); }, onState: (connected, reason) => streams.onState(accountId, connected, reason),
       })),
       ...(oil ? oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text)) : []),
+      ...(executor.nativeConfigured() ? [executor.nativeLoop(context)] : []),
       ...(monitor ? monitorLoops(monitor, context) : []),
       ...(options ? [options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text), notify: text => notifier.notify(text) })] : []),
       ...(crossex ? [crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text), notify: text => notifier.notify(text), log: line => process.stderr.write(`${line}\n`) })] : []),

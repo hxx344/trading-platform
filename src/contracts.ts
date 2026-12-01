@@ -2,6 +2,8 @@
 // process, venue or storage boundary goes through one of these checks; the
 // TypeScript types alone are not trusted (plan 5.2).
 import { decimal, cmp } from './decimal.ts';
+import { NATIVE_SYMBOLS } from './native-spread/symbols.ts';
+import type { NativeTicket } from './native-spread/model.ts';
 
 export class ContractError extends Error {
   readonly status: number;
@@ -21,10 +23,10 @@ export const HYNIX_ADR = 'SKHYUSDT', HYNIX_ORDINARY = 'SKHYNIXUSDT';
 /** Gold against oil (docs/goldoil.md): XAUUSDT with one of the oil contracts, which it shares with the oil market. */
 export const GOLD_SYMBOL = 'XAUUSDT';
 export const GOLDOIL_SYMBOLS = [GOLD_SYMBOL, ...OIL_SYMBOLS] as const;
-export type Market = 'oil' | 'hynix' | 'goldoil';
+export type Market = 'oil' | 'hynix' | 'goldoil' | 'native';
 export const MARKETS = ['oil', 'hynix', 'goldoil'] as const satisfies readonly Market[];
-export const MARKET_SYMBOLS: Record<Market, readonly string[]> = { oil: OIL_SYMBOLS, hynix: HYNIX_SYMBOLS, goldoil: GOLDOIL_SYMBOLS };
-export const MARKET_NAMES: Record<Market, string> = { oil: '原油', hynix: '海力士', goldoil: '金油' };
+export const MARKET_SYMBOLS: Record<Market, readonly string[]> = { oil: OIL_SYMBOLS, hynix: HYNIX_SYMBOLS, goldoil: GOLDOIL_SYMBOLS, native: NATIVE_SYMBOLS };
+export const MARKET_NAMES: Record<Market, string> = { oil: '原油', hynix: '海力士', goldoil: '金油', native: '原生跨所' };
 /**
  * The market of a job from all its legs' contracts, never from the first alone: a gold-oil job may lead with its oil leg
  * (CLUSDT), so gold anywhere makes it gold-oil, hynix anywhere hynix, and the rest is oil (docs/goldoil.md 2).
@@ -32,6 +34,9 @@ export const MARKET_NAMES: Record<Market, string> = { oil: '原油', hynix: '海
 export const marketOfSymbols = (symbols: readonly string[]): Market => symbols.includes(GOLD_SYMBOL) ? 'goldoil'
   : symbols.some(symbol => (HYNIX_SYMBOLS as readonly string[]).includes(symbol)) ? 'hynix' : 'oil';
 const EXECUTION_SYMBOLS = [...OIL_SYMBOLS, ...HYNIX_SYMBOLS, GOLD_SYMBOL];
+/** Order/market connectors also serve the native spread desk. Legacy intent and strategy scopes stay separate. */
+export const ORDER_SYMBOLS = [...EXECUTION_SYMBOLS, ...NATIVE_SYMBOLS];
+export const BOOK_SYMBOLS: Record<Venue, readonly string[]> = { binance: [...ORDER_SYMBOLS, 'ANTUSDT'], bybit: ORDER_SYMBOLS, okx: ORDER_SYMBOLS };
 export const VENUE_EXECUTION_SYMBOLS: Record<Venue, readonly string[]> = { binance: EXECUTION_SYMBOLS, bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
 export const VENUE_READ_SYMBOLS: Record<Venue, readonly string[]> = { binance: [...EXECUTION_SYMBOLS, 'ANTUSDT'], bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
 export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'] };
@@ -244,7 +249,7 @@ export type Preset = typeof PRESETS[number];
  * only): when the quantities cannot be split into count batches, the most batches they can be split into, down to one.
  */
 export interface BatchIntent { count: number; intervalMs: number; fit?: true }
-export interface PairIntent { market: Market; preset: Preset; symbol: string | null; action: Action; timeoutMs: number; maxSlippageBps: number | null; legs: [LegIntent, LegIntent]; batches?: BatchIntent }
+export interface PairIntent { market: Market; preset: Preset; symbol: string | null; action: Action; timeoutMs: number; maxSlippageBps: number | null; legs: [LegIntent, LegIntent]; batches?: BatchIntent; native?: NativeTicket }
 /** reduce closes part of the larger hynix leg, add opens more of the smaller one (docs/hynix.md 7.3). */
 export const REBALANCE_METHODS = ['reduce', 'add'] as const;
 /**

@@ -38,6 +38,7 @@ const OndoPage = lazy(() => import('./ondo/OndoPage.tsx').then(m => ({ default: 
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
+const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
 const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
 const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: m.StatusPage })));
@@ -55,7 +56,7 @@ function readCollapsed(): boolean {
 }
 
 const ALWAYS: readonly NavEntry[] = ['pairs', 'chain-arb', 'status', 'logs', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { asset: Wallet, positions: Layers, monitor: Activity, news: Newspaper, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, status: Server, logs: ScrollText, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, monitor: Activity, news: Newspaper, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -120,6 +121,7 @@ export function App() {
     }
     if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
     if (state.modules.asset) available.add('positions');
+    if (state.modules.nativeSpread || state.modules.oil || state.monitor?.perpetual) available.add('native-spread');
     if (state.monitor !== null) available.add('monitor');
   }
   const current = entryOf(route), crumb = breadcrumbOf(route);
@@ -174,6 +176,7 @@ export function App() {
       case 'varlighter': return <VarLighterPage tab={route.tab} symbol={route.symbol} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
+      case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'crossex': return <CrossexPage tab={route.tab} onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;

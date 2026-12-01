@@ -93,7 +93,7 @@ export interface JobSummary {
   status: string;
   reason: string | null;
   /** Absent in summaries made before hynix existed: oil. */
-  market?: 'oil' | 'hynix' | 'goldoil';
+  market?: 'oil' | 'hynix' | 'goldoil' | 'native';
   /** One of the two jobs of a four-leg confirm (docs/oil.md 11); absent or null on every other job. */
   group?: { id: string; index: 0 | 1; peer: string } | null;
   legs: { venue: string; symbol: string; side: 'long' | 'short'; orderSide: 'buy' | 'sell'; plannedBarrels: string; filledBarrels: string; plannedQuantity?: string; filledQuantity?: string; averagePrice: string | null; previewQuote: { bid: string; ask: string } }[];
@@ -210,6 +210,11 @@ function describePairJob(summary: JobSummary | null, jobId: string, status: stri
   const [a, b] = summary.legs as [JobSummary['legs'][0], JobSummary['legs'][0]];
   const sideText = (side: string) => side === 'long' ? '多' : '空';
   const action = summary.action === 'open' ? '开仓' : '平仓';
+  if (summary.market === 'native') {
+    const unit = a.symbol.slice(0, -4), title = (JOB_TITLES[status] ?? status).replace('原油', '原生跨所');
+    const legs = [a, b].map(leg => `${VENUE_TEXT[leg.venue] ?? leg.venue} ${sideText(leg.side)} ${clip(leg.filledBarrels, 24)} / ${clip(leg.plannedBarrels, 24)} ${unit}`);
+    return `【${title}】${a.symbol} ${action} · ${legs.join('、')} · 任务 ${short(jobId)}${tail}`;
+  }
   const same = summary.preset === 'same-exchange';
   const bz = same ? (a.symbol === 'BZUSDT' ? a : b) : null, cl = same ? (a.symbol === 'BZUSDT' ? b : a) : null;
   const where = same

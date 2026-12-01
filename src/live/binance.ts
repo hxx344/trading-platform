@@ -1,8 +1,9 @@
 // Real Binance USDT-M connector (3.0b). Endpoints, the recvWindow and the list of codes that prove a refusal mirror the
 // production client server/trading-execution-exchanges.mjs, which stays unchanged; only orders by client id are used here.
 import { createHash } from 'node:crypto';
+import { NATIVE_SYMBOLS } from '../native-spread/symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
-import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
+import { VENUE_EXECUTION_SYMBOLS, ORDER_SYMBOLS, BOOK_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
 import { VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { cmp, isZero, sub } from '../decimal.ts';
 import { exchange, type FetchLike, type HttpReply } from './http.ts';
@@ -11,6 +12,7 @@ import { ShapeError, amount, checkedOrderId, describe, hedgeClose, identifier, l
 
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
+  nativeSpreads?: boolean;
   /** Resolves the key for one binding; a throw refuses the call before anything is sent. */
   credentials: (binding: AccountBinding) => LiveCredentials;
   fetchImpl?: FetchLike;
@@ -101,6 +103,8 @@ function untilAborted<T>(flight: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 export function createBinanceConnector(options: BinanceConnectorOptions): VenueConnector {
+  const readSymbols = options.nativeSpreads ? BOOK_SYMBOLS.binance : VENUE_READ_SYMBOLS.binance;
+  const orderSymbols = options.nativeSpreads ? ORDER_SYMBOLS : VENUE_EXECUTION_SYMBOLS.binance;
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now, timeoutMs = options.timeoutMs ?? 10_000, ruleTtlMs = options.ruleTtlMs ?? 60_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 20_000) throw new Error('Binance 连接器单次请求超时须在 100–20000 毫秒之间');
@@ -244,7 +248,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const flight = (async (): Promise<RuleCatalog> => {
       const info = await publicRead('/fapi/v1/exchangeInfo', {}, signal, 16 * 1024 * 1024);
       const expiresAt = now() + ruleTtlMs, loaded: RuleCatalog = { instruments: new Map(), failures: new Map() };
-      for (const symbol of VENUE_READ_SYMBOLS.binance) {
+      for (const symbol of readSymbols) {
         try {
           const instrument = parseInstrument(info, symbol);
           loaded.instruments.set(symbol, instrument);
@@ -267,6 +271,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const matches = list(record(info, '合约目录').symbols, '合约目录').filter(row => (row as { symbol?: unknown })?.symbol === symbol);
     if (matches.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
     const row = record(matches[0], '合约');
+    if (NATIVE_SYMBOLS.includes(symbol) && (row.baseAsset !== symbol.slice(0, -4) || row.contractType !== 'PERPETUAL')) throw new ShapeError(`${symbol} 基础币或永续合约身份不符`);
     if (row.status !== 'TRADING' || !['PERPETUAL', 'TRADIFI_PERPETUAL'].includes(row.contractType as string) || row.quoteAsset !== 'USDT' || row.marginAsset !== 'USDT') throw new ShapeError(`${symbol} 当前不可交易或不是 USDT 永续`);
     const orderTypes = list(row.orderTypes, '委托类型'), timeInForce = list(row.timeInForce, '有效方式');
     if (!orderTypes.includes('LIMIT') || !orderTypes.includes('MARKET') || !timeInForce.includes('GTC') || !timeInForce.includes('IOC')) throw new ShapeError(`${symbol} 不支持限价、市价或 IOC/GTC`);
@@ -291,7 +296,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
 
   function checkOrder(request: OrderRequest): void {
     const refuse = (message: string): never => { throw new VenueError('not-sent', `Binance 委托未发送：${message}`); };
-    if (!VENUE_EXECUTION_SYMBOLS.binance.includes(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
+    if (!orderSymbols.includes(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
     if (!CLIENT_ID.test(request.clientOrderId)) refuse('客户订单号格式无效');
     try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
     if (request.type === 'market' && (request.limitPrice !== null || request.timeInForce === 'gtc')) refuse('市价单不带限价，只能 IOC');
@@ -381,7 +386,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     }),
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async () => {
-      if (!VENUE_READ_SYMBOLS.binance.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Binance 可读合约内`);
+      if (!readSymbols.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Binance 可读合约内`);
       for (;;) {
         const cached = rules.get(symbol), time = now();
         if (cached && time >= cached.expiresAt - ruleTtlMs && time < cached.expiresAt) return { ...cached.instrument };
@@ -404,7 +409,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       (await import('../market/books.ts')).readPublicBook('binance', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
-      if (symbols.length === 0 || symbols.some(symbol => !VENUE_READ_SYMBOLS.binance.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
+      if (symbols.length === 0 || symbols.some(symbol => !readSymbols.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const routes = endpoints(binding.accountMode);
       const [accountId, mode] = await Promise.all([readIdentity(binding, signal), readMode(binding, signal)]);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {};
@@ -470,7 +475,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
-      if (!VENUE_EXECUTION_SYMBOLS.binance.includes(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Binance 撤单未发送：合约或客户订单号无效');
+      if (!orderSymbols.includes(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Binance 撤单未发送：合约或客户订单号无效');
       return orderReport(await signed(binding, endpoints(binding.accountMode).cancel, orderParams(request, remoteId), { signal, beforeSend }), request, 'uncertain', remoteId, positionMode);
     },
   };

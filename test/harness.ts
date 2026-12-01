@@ -42,7 +42,7 @@ DROP TABLE IF EXISTS adl_pairs;
 DELETE FROM commands WHERE kind IN ('adl-config', 'adl-restart');
 DELETE FROM schema_migrations WHERE version = 4;`;
 
-export function createHarness({ budgets = {}, notionalLimits, transferConfigGuard, checkHynixRebalance }: { budgets?: Partial<Budgets>; notionalLimits?: ExecutorOptions['notionalLimits']; transferConfigGuard?: ExecutorOptions['transferConfigGuard']; checkHynixRebalance?: ExecutorOptions['checkHynixRebalance'] } = {}): Harness {
+export function createHarness({ nativeSpread = false, budgets = {}, notionalLimits, transferConfigGuard, checkHynixRebalance }: { nativeSpread?: boolean; budgets?: Partial<Budgets>; notionalLimits?: ExecutorOptions['notionalLimits']; transferConfigGuard?: ExecutorOptions['transferConfigGuard']; checkHynixRebalance?: ExecutorOptions['checkHynixRebalance'] } = {}): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'pa-executor-'));
   const file = join(dir, 'executor.sqlite');
   const clock = { now: START };
@@ -52,7 +52,7 @@ export function createHarness({ budgets = {}, notionalLimits, transferConfigGuar
   const make = (extra: Partial<Budgets> = {}) => {
     const store = openStore(file);
     stores.push(store);
-    return { store, ex: createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading, now, budgets: { ...FAST, ...budgets, ...extra }, notionalLimits, transferConfigGuard, checkHynixRebalance }) };
+    return { store, ex: createExecutor({ store, nativeSpreads: nativeSpread, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading, now, budgets: { ...FAST, ...budgets, ...extra }, notionalLimits, transferConfigGuard, checkHynixRebalance }) };
   };
   const first = make();
   first.ex.acquire();

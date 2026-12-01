@@ -44,4 +44,4 @@ Linux 顶栏内存使用率采用同次读取的 `/proc/meminfo` 中的 `MemAvai
 
 ## 4 读索引（`src/store.ts` 的 `READ_INDEXES`）
 
-`operations` 未结算部分、`jobs.created_at`、`transfers.created_at` 三个索引用 `CREATE INDEX IF NOT EXISTS` 在迁移之后建立，不改结构版本号，回退旧版不会因“数据库版本更新”拒绝启动。README《回滚》里的退回语句不删这几个索引，留着对旧版无影响（要删可执行 `DROP INDEX IF EXISTS read_jobs_created` 等）。累计开仓名义金额在事务外按 `total_changes()` 与 `PRAGMA data_version` 缓存，任何已提交的写入（本连接或别的连接）都会让它重算；确认任务的事务内始终重算。
+`operations` 未结算部分、`jobs.created_at`、`transfers.created_at` 三个索引用 `CREATE INDEX IF NOT EXISTS` 在迁移之后建立，不改结构版本号，回退旧版不会因“数据库版本更新”拒绝启动。README《回滚》里的退回语句不删这几个索引，留着对旧版无影响（要删可执行 `DROP INDEX IF EXISTS read_jobs_created` 等）。启用原生跨所执行时，执行器还会为原生任务的创建时间建立部分索引，供页面按最近成交读取。累计开仓名义金额在事务外按 `total_changes()` 与 `PRAGMA data_version` 缓存，任何已提交的写入（本连接或别的连接）都会让它重算；确认任务的事务内始终重算。

@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createLeadTester } from './lead-streams.ts';
 import { LeadError } from './lead.ts';
+import { proxyEnvOnly } from './proxy-env.ts';
 import { ParamsError } from './strategy.ts';
 import type { Connect } from './feeds.ts';
 import type { MarketSpec } from './model.ts';
@@ -28,16 +29,7 @@ type WorkerMessage =
   | { type: 'rpc'; id: number; ok: true; result: unknown }
   | { type: 'rpc'; id: number; ok: false; error: { kind?: 'lead' | 'params'; status?: number; code?: string; message: string } };
 
-const PROXY_ENV_KEYS = ['NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'] as const;
-
-export function proxyEnvOnly(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const key of PROXY_ENV_KEYS) {
-    const value = source[key];
-    if (typeof value === 'string' && value !== '') out[key] = value;
-  }
-  return out;
-}
+export { proxyEnvOnly };
 
 if (!isMainThread && parentPort && workerData && typeof (workerData as WorkerInitData).leadStoreFile === 'string' && !('file' in (workerData as object))) {
   const init = workerData as WorkerInitData;

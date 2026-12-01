@@ -97,6 +97,8 @@ export interface TickPullResult { leg: string; added: number; last: number | nul
  * so a line is never written twice. A data file without its cursor is refused rather than started over, so local history
  * older than the server's retention is never cut away.
  */
+type TickSide = 'a' | 'b' | 'binance';
+const BINANCE_LEG = /^binance:[A-Z0-9._-]{1,36}$/;
 interface Tail { after: number; size: number }
 const cursorFile = (file: string): string => `${file}.cursor.json`;
 
@@ -192,8 +194,8 @@ async function pullPages<P extends { rows: unknown[]; next: number | null }>(fil
   return Math.max(0, appended - dropped);
 }
 
-/** One leg of `pair` (side a or b), appended after the local file's cursor. */
-async function pullTicks(get: Get, dir: string, pair: string, side: 'a' | 'b', leg: string, sleep: (seconds: number) => Promise<void>): Promise<TickPullResult> {
+/** One leg of `pair` (side a or b, or its Binance reference leg), appended after the local file's cursor. */
+async function pullTicks(get: Get, dir: string, pair: string, side: TickSide, leg: string, sleep: (seconds: number) => Promise<void>): Promise<TickPullResult> {
   const file = tickFile(dir, leg);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   return locked(file, async () => {
@@ -316,7 +318,7 @@ export async function pull({ get, dir: root, symbols = [], enabled = false, tick
   let signals: { added: number; file: string; restarted: boolean } | null = null;
   if (ticks) {
     // A leg shared by several pairs is pulled once.
-    const legs = new Map<string, [string, 'a' | 'b']>();
+    const legs = new Map<string, [string, TickSide]>();
     for (const symbol of wanted) {
       const parsed = parsePairKey(symbol);
       if (!parsed) continue;
@@ -324,6 +326,16 @@ export async function pull({ get, dir: root, symbols = [], enabled = false, tick
         const leg = legKey(side === 'a' ? parsed.a : parsed.b);
         if (!legs.has(leg)) legs.set(leg, [symbol, side]);
       }
+    }
+    // Each pair's Binance futures reference leg (docs/dexspread.md 36): the leg key is the one the platform recorded.
+    // A pair without one answers 404; a platform older than v0.139.0 refuses the leg with 400.
+    for (const symbol of wanted) {
+      if (!parsePairKey(symbol)) continue;
+      let leg: string;
+      try { leg = String((await patient(get, `/api/varlighter/ticks?symbol=${encodeURIComponent(symbol)}&leg=binance&after=0&limit=1`, sleep) as TicksView).leg); }
+      catch (error) { if (error instanceof PlatformError && (error.status === 404 || error.status === 400)) continue; throw error; }
+      if (!BINANCE_LEG.test(leg)) throw new Error(`逐笔应答的 Binance 腿键无效：${leg.slice(0, 60)}`);
+      if (!legs.has(leg)) legs.set(leg, [symbol, 'binance']);
     }
     for (const [leg, [symbol, side]] of legs) {
       const result = await pullTicks(get, dir, symbol, side, leg, sleep);

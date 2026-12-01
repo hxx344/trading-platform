@@ -475,6 +475,7 @@ test('本机拉逐笔与信号：每条腿只拉一次，按游标增量续拉�
         const found = signals.filter(item => item.id > after).slice(0, limit);
         return { symbol: null, rows: found, next: found.length === limit ? found.at(-1)!.id : null, retentionDays: 7 };
       }
+      if (url.searchParams.get('leg') === 'binance') throw new PlatformError('404', 404);
       requested.push(`${url.searchParams.get('symbol')}|${url.searchParams.get('leg')}|${limit}`);
       if (limit > 800) throw new PlatformError('413', 413);
       const [a, b] = url.searchParams.get('symbol')!.split('|');
@@ -548,5 +549,36 @@ test('本机拉逐笔与信号：每条腿只拉一次，按游标增量续拉�
     assert.throws(() => readTail(tickFile(local, 'rh:BTC')), /比游标记下的短/);
     writeFileSync(`${tickFile(local, 'rh:BTC')}.cursor.json`, '{');
     assert.throws(() => readTail(tickFile(local, 'rh:BTC')), /已损坏/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('本机拉逐笔：配对对应的 Binance 腿按平台记下的腿键拉，多个配对同一合约只拉一次；没有对应（404）与旧平台（400）跳过，腿键不合规报错', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-binance-'));
+  try {
+    const PAIR2 = 'lighter:BTC|rh:BTC', OLD = 'lighter:ETH|rh:ETH', NONE = 'lighter:SOL|rh:SOL';
+    const refRows = Array.from({ length: 10 }, (_, i) => ({ k: (T0 + i) * 1000, row: [T0 + i, 100 + i, 101 + i] }));
+    const state = { legKey: 'binance:BTCUSDT', probes: [] as string[] };
+    const get = Object.assign(async (path: string): Promise<unknown> => {
+      if (path === '/api/varlighter/state') return { rows: [], orphans: [], settings: { revision: 1, global: GLOBAL, symbols: {}, confirmed: [], combos: ['var|rh'], pairs: [] } };
+      const url = new URL(path, 'http://x'), after = Number(url.searchParams.get('after')), limit = Number(url.searchParams.get('limit'));
+      const symbol = url.searchParams.get('symbol')!, side = url.searchParams.get('leg');
+      if (url.pathname === '/api/varlighter/samples') return { symbol, format: 2, columns: ['symbol', 't'], rows: [], next: null, firstAt: null, retentionDays: 14 };
+      if (url.pathname === '/api/varlighter/signals') return { symbol: null, rows: [], next: null, retentionDays: 7 };
+      if (side !== 'binance') return { leg: symbol.split('|')[side === 'a' ? 0 : 1], columns: ['t', 'bid', 'ask'], rows: [], next: null, firstAt: null, lastAt: null, retentionDays: 7 };
+      if (limit === 1) state.probes.push(symbol);
+      if (symbol === OLD) throw new PlatformError('400', 400);
+      if (symbol === NONE) throw new PlatformError('404', 404);
+      const found = refRows.filter(item => item.k > after).slice(0, limit);
+      return { leg: state.legKey, columns: ['t', 'bid', 'ask'], rows: found.map(item => item.row), next: found.length === limit ? found.at(-1)!.k : null, firstAt: T0, lastAt: T0 + 9, retentionDays: 7 };
+    }, { source: 'https://test.invalid' });
+    const local = sourceCache(dir, get.source).dir;
+    const first = await pull({ get, dir, symbols: [KEY, PAIR2, OLD, NONE], ticks: true, sleep: async () => {} });
+    assert.deepEqual(first.ticks!.filter(item => item.leg.startsWith('binance:')).map(item => [item.leg, item.added]), [['binance:BTCUSDT', 10]]);
+    assert.deepEqual(readFileSync(tickFile(local, 'binance:BTCUSDT'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as unknown), refRows.map(item => item.row));
+    assert.deepEqual(state.probes, [KEY, PAIR2, OLD, NONE], '每个配对各问一次腿键');
+    const again = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.deepEqual(again.ticks!.filter(item => item.leg.startsWith('binance:')).map(item => item.added), [0], '按游标续拉，不重复');
+    state.legKey = 'binance:../../x';
+    await assert.rejects(pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} }), /Binance 腿键无效/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

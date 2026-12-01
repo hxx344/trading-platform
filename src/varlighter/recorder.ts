@@ -1,6 +1,9 @@
 // 实盘逐笔一档录制的主线程一侧（docs/dexspread.md 第 30 节）：把行攒进内存缓冲，由主循环每秒交给写入端。
 // 这里的每个入口都不抛错、不做磁盘写：录制出任何问题只计数与限频记日志，不影响推送判断与下单。
 import { Worker } from 'node:worker_threads';
+import { createBinanceTickFeed, type BinanceRefPair, type BinanceTickFeed, type BinanceTickStats } from './binance-ticks.ts';
+import type { Connect, FetchLike } from './feeds.ts';
+import { proxyEnvOnly } from './proxy-env.ts';
 import { TICK_SEQ, createTickWriter, freeBytesOf, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow } from './tick-store.ts';
 import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-worker.ts';
 
@@ -19,52 +22,73 @@ export interface TopQuote { bid: number; ask: number }
 export interface RecordStats {
   on: boolean; legs: number; written: number; signals: number; dropped: number; pending: number;
   lastWriteAt: number | null; bytes: number | null; full: boolean; error: string | null;
+  /** Binance 合约参考腿（第 36 节）：写入端还没起这条腿、或写入端不带它时没有这一项。 */ binance?: BinanceTickStats;
 }
 /** 写入端：post 返回 false 表示这一批没有交出去（由调用方计入丢弃）。 */
-export interface TickSink { post(batch: TickBatch): boolean; close(): Promise<void> }
-export interface TickSinkHandlers { ack(ack: TickAck): void; /** 写入端失联：已交出未确认的批次不会再有应答。 */ lost(): void; log(line: string): void }
+export interface TickSink { post(batch: TickBatch): boolean; /** 在录的配对（第 36 节）：写入端据此录 Binance 合约参考腿；不带这条腿的写入端没有它。 */ refs?(pairs: readonly BinanceRefPair[]): void; close(): Promise<void> }
+export interface TickSinkHandlers { ack(ack: TickAck): void; /** 写入端失联：已交出未确认的批次不会再有应答。 */ lost(): void; log(line: string): void; binance?(stats: BinanceTickStats | null): void }
+export interface BinanceFeedDeps { connect: Connect; fetchImpl: FetchLike; now: () => number; monoNow: () => number; log: (line: string) => void }
+
+/** 在写入端里起 Binance 参考腿（第 36 节）：它自己的录制缓冲每秒直接写同一个库，断点、关键帧与游标的规则和两腿相同。 */
+export function hostBinanceFeed(deps: BinanceFeedDeps, write: (batch: TickBatch) => TickAck, saveRefs: (rows: readonly { pair: string; leg: string }[], t: number) => void): BinanceTickFeed {
+  const recorder = createTickRecorder({ sink: handlers => ({ post(batch) { handlers.ack(write(batch)); return true; }, async close() {} }), log: deps.log });
+  return createBinanceTickFeed({ ...deps, recorder, saveRefs });
+}
 
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
-/** 进程内写入（测试用）：同步写、同步应答。 */
-export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number): TickSink {
+/** 进程内写入（测试用）：同步写、同步应答。给了 binance 才带 Binance 参考腿，每次交批时推进它一次。 */
+export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number, binance?: Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'>): TickSink {
   const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
-  let closed = false, maintainedAt = -Infinity;
+  let closed = false, maintainedAt = -Infinity, feed: BinanceTickFeed | null = null;
   return {
     post(batch) {
       if (closed) return false;
       const t = now();
       if (t - maintainedAt >= 60_000) { maintainedAt = t; writer.maintain(t); }
+      if (feed) { feed.tick(); handlers.binance?.(feed.status()); }
       handlers.ack(writer.write(batch));
       return true;
     },
-    async close() { if (!closed) { closed = true; store.close(); } },
+    refs(pairs) {
+      if (closed || !binance) return;
+      if (!feed && pairs.length) feed = hostBinanceFeed({ ...binance, now, monoNow: now, log: handlers.log }, batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
+      feed?.setPairs(pairs);
+    },
+    async close() { if (!closed) { closed = true; try { feed?.close(); } finally { store.close(); } } },
   };
 }
 
-/** 工作线程写入：第一批到来时才启动线程；线程退出后 TICK_RESPAWN_MS 内的批次不交出。 */
+/** 工作线程写入：第一批（或第一份在录的配对）到来时才启动线程；线程退出后 TICK_RESPAWN_MS 内的批次不交出。 */
 export function workerTickSink(file: string, handlers: TickSinkHandlers, now: () => number = Date.now): TickSink {
   let worker: Worker | null = null, closed = false, retryAt = -Infinity, closing: Promise<void> | null = null;
+  /** 最近一份在录的配对：线程每次启动后先交给它。 */
+  let refPairs: readonly BinanceRefPair[] = [];
   const spawn = (): Worker | null => {
     if (worker) return worker;
     if (now() < retryAt) return null;
     let started: Worker;
-    try { started = new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile: file } satisfies TickWorkerData, env: {}, execArgv: [] }); }
+    try { started = new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile: file } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] }); }
     catch (error) { retryAt = now() + TICK_RESPAWN_MS; handlers.log(`varlighter: 逐笔录制线程启动失败：${text(error)}`); return null; }
     worker = started;
     started.on('message', (message: TickWorkerReply) => {
-      try { if (message.type === 'ack') handlers.ack(message.ack); else if (message.type === 'log') handlers.log(message.line); }
+      try {
+        if (message.type === 'ack') handlers.ack(message.ack); else if (message.type === 'log') handlers.log(message.line);
+        else if (message.type === 'binance') handlers.binance?.(message.stats);
+      }
       catch { /* 应答处理出错不影响后续批次 */ }
     });
     started.on('error', error => handlers.log(`varlighter: 逐笔录制线程出错：${text(error)}`));
     started.on('exit', code => {
       if (worker !== started) return;
       worker = null;
+      try { handlers.binance?.(null); } catch { /* 只是状态 */ }
       if (closed) return;
       retryAt = now() + TICK_RESPAWN_MS;
       handlers.log(`varlighter: 逐笔录制线程退出（code ${code}），${TICK_RESPAWN_MS / 1000} 秒后重试`);
       try { handlers.lost(); } catch { /* 只是计数 */ }
     });
+    if (refPairs.length) { try { started.postMessage({ type: 'refs', pairs: [...refPairs] } satisfies TickWorkerRequest); } catch { /* 下一次配对变化时再交 */ } }
     return started;
   };
   return {
@@ -74,6 +98,14 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       if (!target) return false;
       try { target.postMessage({ type: 'batch', batch } satisfies TickWorkerRequest); return true; }
       catch (error) { handlers.log(`varlighter: 逐笔录制批次没有交出：${text(error)}`); return false; }
+    },
+    refs(pairs) {
+      if (closed) return;
+      refPairs = pairs;
+      // 线程刚启动时已经在 spawn 里收到这份配对；没有配对要录时不为此启动线程。
+      const running = worker;
+      if (running) { try { running.postMessage({ type: 'refs', pairs: [...pairs] } satisfies TickWorkerRequest); } catch (error) { handlers.log(`varlighter: 逐笔录制的配对没有交给线程：${text(error)}`); } }
+      else if (pairs.length) spawn();
     },
     close() {
       if (closing) return closing;
@@ -125,7 +157,7 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
       else if (count === 1) { state.bid = null; state.ask = null; state.gap = false; }
     }
   };
-  let seq = 0, pending = 0, logAt = -Infinity, clock = 0, closed = false;
+  let seq = 0, pending = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '';
   const stats: RecordStats = { on: makeSink !== null, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null };
   const note = (line: string, error: string): void => {
     stats.error = error;
@@ -149,6 +181,7 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
       unacked.clear(); pending = 0; markGaps();
       stats.error = '录制线程退出';
     },
+    binance(next) { if (next) stats.binance = next; else delete stats.binance; },
     log,
   };
   let sink: TickSink | null = null;
@@ -186,6 +219,16 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
           if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, bid: null, ask: null, at: -Infinity, seen: false, gap: true });
         }
         stats.legs = legs.size;
+      } catch { /* 录制不影响调用方 */ }
+    },
+    /** 在录的配对（第 36 节）：有变化才交给写入端。 */
+    setRefPairs(pairs: readonly BinanceRefPair[]): void {
+      if (!sink || closed) return;
+      try {
+        const encoded = JSON.stringify(pairs);
+        if (encoded === refsSent) return;
+        refsSent = encoded;
+        sink.refs?.(pairs);
       } catch { /* 录制不影响调用方 */ }
     },
     /** 行情流通知一档变化时调用。 */

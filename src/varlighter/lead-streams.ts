@@ -19,6 +19,8 @@ import {
   TICKER_AHEAD_MS,
 } from './feeds.ts';
 import {
+  BINANCE_FAPI_EXCHANGE_INFO,
+  BINANCE_FSTREAM_WS,
   LEAD_MAX_WATCHERS,
   LEAD_REF_NAMES,
   LEAD_REF_SOURCES,
@@ -58,13 +60,12 @@ import type {
   LeadWatcherView,
 } from './views.ts';
 
-export const BINANCE_FAPI_EXCHANGE_INFO = 'https://fapi.binance.com/fapi/v1/exchangeInfo';
+export { BINANCE_FAPI_EXCHANGE_INFO, BINANCE_FSTREAM_WS };
 export const BINANCE_SPOT_BOOK_TICKERS = 'https://data-api.binance.vision/api/v3/ticker/bookTicker';
 export const OKX_SWAP_INSTRUMENTS = 'https://www.okx.com/api/v5/public/instruments?instType=SWAP';
 export const BYBIT_LINEAR_INSTRUMENTS = 'https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000';
 export const COINBASE_PRODUCTS = 'https://api.exchange.coinbase.com/products';
 
-export const BINANCE_FSTREAM_WS = 'wss://fstream.binance.com/public/ws';
 export const BINANCE_SPOT_WS = 'wss://stream.binance.com:9443/ws';
 export const BINANCE_EQUITY_WS = 'wss://nbstream.binance.com/equity/ws';
 export const COINBASE_WS = 'wss://advanced-trade-ws.coinbase.com';

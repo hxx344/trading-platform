@@ -445,7 +445,7 @@ test('引擎：启用配对的每条腿在一档推送时录下，到线被挡�
   assert.deepEqual(second.views.signals('lighter:NVDA|entropy:NVDA', null, null).rows, []);
   for (const [call, pattern] of [
     [() => second.views.ticks('BTC|', 'a', null, null), /配对键无效/], [() => second.views.ticks(null, 'a', null, null), /配对键无效/],
-    [() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a 或 b/], [() => second.views.ticks(LIVE_BTC, 'a', '-1', null), /after 须为非负整数/],
+    [() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b 或 binance/], [() => second.views.ticks(LIVE_BTC, 'a', '-1', null), /after 须为非负整数/],
     [() => second.views.ticks(LIVE_BTC, 'a', '1e3', null), /after 须为非负整数/], [() => second.views.ticks(LIVE_BTC, 'a', null, '0'), /limit 须为/],
     [() => second.views.ticks(LIVE_BTC, 'a', null, String(TICKS_PAGE_MAX + 1)), /limit 须为/], [() => second.views.signals('x', null, null), /配对键无效/],
     [() => second.views.signals(null, null, '1001'), /limit 须为/], [() => second.views.signals(null, 'abc', null), /after 须为非负整数/],

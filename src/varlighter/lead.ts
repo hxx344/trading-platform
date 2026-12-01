@@ -69,6 +69,9 @@ export const LEAD_CODE_TO_SOURCE: Record<number, LeadSource> = Object.fromEntrie
   Object.entries(LEAD_SOURCE_CODES).map(([source, code]) => [code, source as LeadSource]),
 );
 
+export const BINANCE_FAPI_EXCHANGE_INFO = 'https://fapi.binance.com/fapi/v1/exchangeInfo';
+export const BINANCE_FSTREAM_WS = 'wss://fstream.binance.com/public/ws';
+
 export const LEAD_MAX_WATCHERS = 3;
 export const LEAD_RETENTION_DAYS = 7;
 export const LEAD_RECENT_WINDOW_MS = 30 * 60_000;
@@ -443,7 +446,7 @@ function canonicalBase(rawBase: string): string {
   return plain;
 }
 
-function lookupWithVariants(base: string, map: ReadonlyMap<string, string>): string | undefined {
+export function lookupWithVariants(base: string, map: ReadonlyMap<string, string>): string | undefined {
   const exact = map.get(base);
   if (exact) return exact;
   for (const alias of aliasCandidates(base)) {
@@ -454,7 +457,7 @@ function lookupWithVariants(base: string, map: ReadonlyMap<string, string>): str
   return map.get(scaled);
 }
 
-function indexRefCatalog(entries: readonly LeadRefCatalogEntry[]): Map<string, string> {
+export function indexRefCatalog(entries: readonly LeadRefCatalogEntry[]): Map<string, string> {
   const map = new Map<string, string>();
   // 优先保留 USDT / USD 计价，再备选 USDC
   for (const item of entries) {

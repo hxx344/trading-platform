@@ -240,6 +240,16 @@
 - `view=ticks` 读出的一档与同一时刻 `view=samples` 的 `aBid0`/`aAsk0`/`bBid0`/`bAsk0` 是否一致；`view=signals` 的条数与 `view=live` 跳过统计、`sources.push.recheck` 是否对得上。
 - 服务重启前后的缺口有多长（停止时最后不到一秒的行可能丢，重启后第一条由每秒核对补上）。
 
+## 待实测：逐笔录制的 Binance 合约参考腿（[dexspread.md](dexspread.md) 第 36 节，v0.139.0）
+
+只在单元测试与替身连接上验证过；开发机连不上 Binance，真实工作线程只走到「目录请求超时」这条失败路径。上线后经只读 MCP 的 `varlighter` 核对，结果回填本节与 [dexspread.md](dexspread.md) 第 36 节：
+
+- 服务器能否连上 `fapi.binance.com` 与 `fstream.binance.com`（经不经代理）：`view=state` 的 `sources.record.binance` 里 `connected`、`catalogAt`、`error`。
+- `pairs`、`matched`、`symbols` 是否与在录配对相符；对上的合约是不是同一个标的，有没有该录的配对被 5% 核价挡掉（日志里的「不录」）。
+- `view=ticks`、`leg=binance` 每个合约每天的行数、`dropped` 是否为 0、`ticks.sqlite` 的增长速度，Binance 腿占库的比例（它与两条腿共用 20 GiB 上限，写满时两条腿也停写）。
+- 服务器经代理出网时，工作线程里的行情连接是否走了代理。
+- 这条腿与两腿在本机接收时间上的对齐情况，和领先测速（`view=lead_analyze`）对同一标的给出的领先延迟是否一致。
+- 工作线程多一条连接后服务的内存与 `/api/host` 事件循环延迟有没有变化。
 ## 待实测：DEX 价差止损持续确认（[dexspread.md](dexspread.md) 第 31 节，v0.133.0）
 
 只在单元测试、替身后端的本地预览与周末逐笔录制的离线核对上验证过。上线后经只读 MCP 的 `varlighter` 核对，结果回填本节与 [dexspread.md](dexspread.md) 第 31 节：

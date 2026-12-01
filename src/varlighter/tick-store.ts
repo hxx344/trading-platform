@@ -46,6 +46,7 @@ export function openTickStore(file: string) {
         deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL
       );
       CREATE INDEX IF NOT EXISTS signals_t ON signals (t);
+      CREATE TABLE IF NOT EXISTS pair_refs (pair TEXT PRIMARY KEY, leg TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
     `);
   } catch (error) { db.close(); throw error; }
   const legIds = new Map<string, number>();
@@ -54,6 +55,8 @@ export function openTickStore(file: string) {
   const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask) VALUES (?, ?, ?, ?)');
   const addSignal = db.prepare('INSERT INTO signals (t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
+  const addRef = db.prepare('INSERT INTO pair_refs (pair, leg, at) VALUES (?, ?, ?) ON CONFLICT(pair) DO UPDATE SET leg = excluded.leg, at = excluded.at');
+  const pruneRefs = db.prepare('DELETE FROM pair_refs WHERE at < ?');
   const pages = db.prepare('PRAGMA page_count'), freePages = db.prepare('PRAGMA freelist_count'), pageSize = db.prepare('PRAGMA page_size');
   const idOf = (key: string): number => {
     const known = legIds.get(key);
@@ -89,8 +92,14 @@ export function openTickStore(file: string) {
         return rows.length;
       });
     },
-    /** 删掉 cutoff（毫秒）之前的行；返回删除的行数。 */
+    /** 配对对应的参考腿（第 36 节）：同一配对只留最新的一条，at 是最近一次确认的时刻。 */
+    saveRefs(rows: readonly { pair: string; leg: string }[], t: number): void {
+      if (!rows.length) return;
+      transaction(() => { for (const row of rows) addRef.run(String(row.pair), String(row.leg), Math.trunc(t)); });
+    },
+    /** 删掉 cutoff（毫秒）之前的行；返回删除的逐笔与信号行数。 */
     prune(cutoff: number): number {
+      pruneRefs.run(cutoff);
       let deleted = Number(pruneSignals.run(cutoff).changes);
       for (const row of allLegs.all() as { id: number }[]) deleted += Number(pruneTicks.run(row.id, cutoff * TICK_SEQ).changes);
       return deleted;
@@ -121,6 +130,7 @@ export function openTickReader(file: string) {
   })();
   const { legId, page, first, last, signalsAll, signalsPair } = prepared;
   const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
+  let refStatement: typeof first | null = null;
   const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
   return {
     ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null }[] {
@@ -133,6 +143,17 @@ export function openTickReader(file: string) {
       if (id === null) return { firstAt: null, lastAt: null };
       const a = kOf(first, id), b = kOf(last, id);
       return { firstAt: a === null ? null : Math.floor(a / TICK_SEQ), lastAt: b === null ? null : Math.floor(b / TICK_SEQ) };
+    },
+    /** 配对对应的参考腿腿键（第 36 节）；没有对应、或库是还没有这张表的旧版本建的，为 null。 */
+    refOf(pair: string): string | null {
+      try {
+        refStatement ??= db.prepare('SELECT leg FROM pair_refs WHERE pair = ?');
+        const row = refStatement.get(pair) as { leg: unknown } | undefined;
+        return row && typeof row.leg === 'string' ? row.leg : null;
+      } catch (error) {
+        if (error instanceof Error && /no such table/i.test(error.message)) return null;
+        throw error;
+      }
     },
     signalsAfter(pair: string | null, after: number, limit: number): SignalRecord[] {
       const rows = (pair === null ? signalsAll.all(after, limit) : signalsPair.all(pair, after, limit)) as Record<string, unknown>[];

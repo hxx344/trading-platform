@@ -1,26 +1,48 @@
 // 逐笔一档录制的写库工作线程（docs/dexspread.md 第 30 节）：主线程每秒交来一批，这里一批一个事务写进 ticks.sqlite，并每分钟清理过期行。
-// 不联网、不读环境变量（主线程以 env: {} 启动，L211）。
+// 有在录的配对时另连 Binance 合约的公开行情，把参考腿的一档直接写进同一个库（第 36 节）。
+// 环境变量只有代理项（主线程以 proxyEnvOnly() 启动，L211），不带任何凭据。
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import type { BinanceRefPair, BinanceTickFeed, BinanceTickStats } from './binance-ticks.ts';
+import type { Connect } from './feeds.ts';
+import { hostBinanceFeed } from './recorder.ts';
 import { createTickWriter, freeBytesOf, openTickStore, type TickAck, type TickBatch } from './tick-store.ts';
 
 export interface TickWorkerData { tickFile: string }
-export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'close' };
-export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string };
+export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'refs'; pairs: BinanceRefPair[] } | { type: 'close' };
+export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats };
 
-const MAINTAIN_MS = 60_000;
+const MAINTAIN_MS = 60_000, FEED_MS = 1_000;
 const isJob = (data: unknown): data is TickWorkerData => data !== null && typeof data === 'object' && typeof (data as TickWorkerData).tickFile === 'string';
 
 if (!isMainThread && parentPort && isJob(workerData)) {
   const port = parentPort, reply = (message: TickWorkerReply) => port.postMessage(message);
   const store = openTickStore(workerData.tickFile);
   const tickFile = workerData.tickFile;
-  const writer = createTickWriter(store, line => reply({ type: 'log', line }), undefined, undefined, () => freeBytesOf(tickFile));
+  const log = (line: string) => reply({ type: 'log', line });
+  const writer = createTickWriter(store, log, undefined, undefined, () => freeBytesOf(tickFile));
   writer.maintain(Date.now());
   const timer = setInterval(() => writer.maintain(Date.now()), MAINTAIN_MS);
+  let feed: BinanceTickFeed | null = null, sentStats = '';
+  const feedTimer = setInterval(() => {
+    if (!feed) return;
+    feed.tick();
+    const stats = feed.status(), encoded = JSON.stringify(stats);
+    if (encoded !== sentStats) { sentStats = encoded; reply({ type: 'binance', stats }); }
+  }, FEED_MS);
   port.on('message', (message: TickWorkerRequest) => {
     if (message.type === 'batch') { reply({ type: 'ack', ack: writer.write(message.batch) }); return; }
+    if (message.type === 'refs') {
+      if (!feed && message.pairs.length) {
+        feed = hostBinanceFeed({
+          connect: url => new WebSocket(url) as unknown as ReturnType<Connect>, fetchImpl: fetch, now: Date.now, monoNow: () => performance.now(), log,
+        }, batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
+      }
+      feed?.setPairs(message.pairs);
+      return;
+    }
     if (message.type === 'close') {
-      clearInterval(timer);
+      clearInterval(timer); clearInterval(feedTimer);
+      try { feed?.close(); } catch { /* 正在退出 */ }
       try { store.close(); } catch { /* 正在退出 */ }
       port.close();
       process.exit(0);

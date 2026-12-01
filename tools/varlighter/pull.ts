@@ -267,7 +267,7 @@ export async function pull({ get, dir: root, symbols = [], enabled = false, tick
     const view = await patient(get, '/api/varlighter/state', sleep) as StateView;
     const state: LocalState = {
       source, savedAt: Date.now(), settings: view.settings,
-      pairs: view.rows.map(row => ({ key: row.key, kind: row.kind, name: row.name, enabled: row.enabled, position: row.position !== null, aFeeBps: row.aFeeBps ?? null, bFeeBps: row.bFeeBps ?? null })),
+      pairs: view.rows.map(row => ({ key: row.key, kind: row.kind, name: row.name, enabled: row.enabled || row.arb === true, position: row.position !== null, aFeeBps: row.aFeeBps ?? null, bFeeBps: row.bFeeBps ?? null })),
       orphans: view.orphans.map(row => row.key),
     };
     const temp = join(dir, `.${STATE_FILE}.tmp`);

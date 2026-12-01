@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ARB_CONFIG_RANGES, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
+import { ARB_CONFIG_RANGES, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, readArbConfig } from '../../src/varlighter/arb-adaptive.ts';
 import {
-  ARB_ADVANCED_KEYS, ARB_MAX_PAIRS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
-  arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates, toggleArbPair,
+  ARB_ADVANCED_KEYS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour,
+  arbLimitConflicts, arbVisibleFields, followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairLabel } from '../src/varlighter/varlighter-form.ts';
@@ -11,23 +11,22 @@ import { pairLabel } from '../src/varlighter/varlighter-form.ts';
 test('adaptive arb form parsing, bounds and relation validation', () => {
   assert.equal(ARB_OPEN_MODE_OPTIONS[0]?.value, 'parallel_ioc');
   const form = arbConfigForm(DEFAULT_ARB_CONFIG);
-  assert.equal(form.enabled, false);
   assert.equal(form.openMode, 'parallel_ioc');
   assert.equal(form.clipUsd, '500');
+  assert.equal('enabled' in form, false, '调参表单不再耦合配对开关');
+  assert.equal('pairs' in form, false, '调参表单不再包含配对列表');
   assert.equal(Object.keys(arbFieldErrors(form)).length, 0);
 
   const parsed = parseArbConfigForm({
     ...form,
-    enabled: true,
-    pairs: ['xyz:NVDA|entropy:NVDA', 'xyz:NVDA|entropy:NVDA'],
     clipUsd: '800',
     minExitBps: '−4',
   });
   assert.equal(parsed.ok, true);
   if (parsed.ok) {
-    assert.deepEqual(parsed.value.pairs, ['xyz:NVDA|entropy:NVDA']);
     assert.equal(parsed.value.clipUsd, 800);
     assert.equal(parsed.value.minExitBps, -4);
+    assert.equal('pairs' in parsed.value, false);
   }
 
   const badInteger = parseArbConfigForm({ ...form, maxClipsPerPair: '2.5' });
@@ -43,12 +42,10 @@ test('adaptive arb form parsing, bounds and relation validation', () => {
   const badSlipRel = parseArbConfigForm({ ...form, minIocSlippageBps: '40', maxIocSlippageBps: '20' });
   assert.equal(badSlipRel.ok, false);
 
-  // 前后端范围对齐、全字段越界/空值/非有限数失败路径、pairs > 50 上限
+  // 前后端范围对齐、全字段越界/空值/非有限数失败路径与服务端 ARB_MAX_PAIRS
   assert.equal(ARB_MAX_PAIRS, 50);
   const tooManyPairs = Array.from({ length: 51 }, (_, i) => `xyz:SYM${i}|entropy:SYM${i}`);
-  const pairsLimitErr = parseArbConfigForm({ ...form, pairs: tooManyPairs });
-  assert.equal(pairsLimitErr.ok, false);
-  if (!pairsLimitErr.ok) assert.match(pairsLimitErr.error, /最多 50 个/);
+  assert.throws(() => readArbConfig({ ...DEFAULT_ARB_CONFIG, pairs: tooManyPairs }), /最多 50 个/);
 
   for (const field of ARB_NUMBER_FIELDS) {
     const [beMin, beMax] = ARB_CONFIG_RANGES[field.key];
@@ -60,9 +57,9 @@ test('adaptive arb form parsing, bounds and relation validation', () => {
       assert.ok(arbFieldErrors(badForm)[field.key], `${field.key}=${badVal} 应标记字段错误`);
     }
   }
-  const roundTrip = parseArbConfigForm({ ...form, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] });
+  const roundTrip = parseArbConfigForm(form);
   assert.equal(roundTrip.ok, true);
-  if (roundTrip.ok) assert.deepEqual(readArbConfig(roundTrip.value), roundTrip.value);
+  if (roundTrip.ok) assert.deepEqual(readArbConfig(roundTrip.value, DEFAULT_ARB_CONFIG), DEFAULT_ARB_CONFIG);
 });
 
 test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
@@ -75,12 +72,6 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(followServerArbForm(base, base, serverNext), true, '未编辑时跟随服务器更新');
   assert.equal(followServerArbForm(edited, base, serverNext), false, '有未保存编辑时保留草稿');
   assert.equal(followServerArbForm(edited, base, edited), true, '草稿已与服务端新值一致时可收敛');
-
-  assert.deepEqual(toggleArbPair(['lighter:NVDA|entropy:NVDA'], 'xyz:NVDA|entropy:NVDA', true), [
-    'lighter:NVDA|entropy:NVDA',
-    'xyz:NVDA|entropy:NVDA',
-  ]);
-  assert.deepEqual(toggleArbPair(['xyz:NVDA|entropy:NVDA'], 'xyz:NVDA|entropy:NVDA', false), []);
 
   assert.equal(arbFundingCarryBpsPerHour(0.00015, 0.00005)?.toFixed(2), '1.00');
   assert.equal(arbFundingCarryBpsPerHour(null, 0.00005), null);
@@ -102,6 +93,7 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
     'lighter:ETH|entropy:ETH',
   ]);
   assert.deepEqual(sortArbCandidates(rows, '', 'selected').map(r => r.key), ['xyz:NVDA|entropy:NVDA']);
+  assert.deepEqual(sortArbCandidates(rows, '', 'selected', false).map(r => r.key), [], 'arbEnabled=false 时不展示休眠入选');
   assert.deepEqual(sortArbCandidates(rows, 'gold', 'xyz').map(r => r.key), ['xyz:GOLD|entropy:GOLD']);
   assert.equal(ARB_NUMBER_FIELDS.length, 14);
 

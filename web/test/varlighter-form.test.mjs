@@ -19,7 +19,7 @@ import {
 } from '../src/varlighter/varlighter-lead-form.ts';
 import {
   EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
-  SIMPLE_SORT_KEYS, directionSides, entryProgress, matchesCombo, pairLabel, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch, quickEnableBody,
+  SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, recordingStatus, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
@@ -129,11 +129,30 @@ test('settings and backtest bodies carry exactly what the server reads', () => {
   assert.deepEqual(toggleConfirmed(['var:ANT|rh:ANT'], 'var:ANT|lighter:ANT', true), ['var:ANT|lighter:ANT', 'var:ANT|rh:ANT']);
   assert.deepEqual(toggleConfirmed(['var:ANT|rh:ANT', 'var:SPCX|rh:SPCX'], 'var:ANT|rh:ANT', false), ['var:SPCX|rh:SPCX']);
 
-  // 总览勾选：启用并加入自动配置；取消只停用，自动配置的选择留着。
+  // 统一配对模式请求与前端模式识别纯函数
   const NVDA = 'lighter:NVDA|entropy:NVDA', saved = { revision: 5, auto: ['var:ANT|rh:ANT'] };
-  assert.deepEqual(quickEnableBody(saved, NVDA, true), { revision: 5, symbols: { [NVDA]: { enabled: true } }, auto: [NVDA, 'var:ANT|rh:ANT'] });
-  assert.deepEqual(quickEnableBody({ revision: 5, auto: [NVDA] }, NVDA, true).auto, [NVDA], '已在自动配置里不重复');
-  assert.deepEqual(quickEnableBody({ revision: 6, auto: [NVDA] }, NVDA, false), { revision: 6, symbols: { [NVDA]: { enabled: false } } });
+  assert.deepEqual(pairModeBody(NVDA, 'adaptive', { confirmSpec: true, revision: 5 }), { symbol: NVDA, mode: 'adaptive', confirmSpec: true, revision: 5 });
+  assert.deepEqual(pairModeBody(NVDA, 'off'), { symbol: NVDA, mode: 'off' });
+  assert.equal(pairStrategyMode({ enabled: false, arb: true }), 'adaptive');
+  assert.equal(pairStrategyMode({ enabled: true, arb: false }), 'normal');
+  assert.equal(pairStrategyMode({ enabled: false, arb: false }), 'off');
+  assert.equal(isVarPair({ a: { venue: 'var' }, b: { venue: 'rh' } }), true);
+  assert.equal(isVarPair({ a: { venue: 'xyz' }, b: { venue: 'entropy' } }), false);
+  assert.equal(overviewRowMatchesEnabled({ enabled: false, arb: true, position: null }), true);
+  assert.equal(overviewRowMatchesEnabled({ enabled: false, arb: false, position: null }), false);
+  assert.equal(isLegacyUnlinked({ key: NVDA, a: { venue: 'lighter' }, b: { venue: 'entropy' }, enabled: true, arb: false }, []), true);
+  assert.equal(isLegacyUnlinked({ key: 'var:AAPL|rh:AAPL', a: { venue: 'var' }, b: { venue: 'rh' }, enabled: true, arb: false }, []), false);
+  assert.equal(pairModeConfirmOptions({ label: 'NVDA', targetMode: 'off', currentMode: 'adaptive', varPair: false, identity: 'verified', eligible: true, liveOn: true, wasInLive: true }), null);
+  assert.equal(pairModeConfirmOptions({ label: 'NVDA', targetMode: 'adaptive', currentMode: 'off', varPair: false, identity: 'verified', eligible: true, liveOn: false, wasInLive: false }), null);
+  const specOnlyConfirm = pairModeConfirmOptions({ label: 'AAPL', targetMode: 'adaptive', currentMode: 'off', varPair: false, identity: 'review', eligible: false, liveOn: false, wasInLive: false });
+  assert.equal(specOnlyConfirm?.confirmSpec, true);
+  assert.equal(specOnlyConfirm?.tone, 'default');
+  const bothConfirm = pairModeConfirmOptions({ label: 'AAPL', targetMode: 'adaptive', currentMode: 'off', varPair: false, identity: 'review', eligible: false, liveOn: true, wasInLive: false });
+  assert.equal(bothConfirm?.confirmSpec, true);
+  assert.equal(bothConfirm?.tone, 'danger');
+  const liveSwitchConfirm = pairModeConfirmOptions({ label: 'NVDA', targetMode: 'normal', currentMode: 'adaptive', varPair: false, identity: 'verified', eligible: true, liveOn: true, wasInLive: true });
+  assert.equal(liveSwitchConfirm?.confirmSpec, false);
+  assert.equal(liveSwitchConfirm?.tone, 'danger');
   // 详情页开关：打开时带一份空的改动（自动配置只认有保存参数的配对，页面上可能过期的参数不写回），关闭只改列表。
   assert.deepEqual(autoBody(saved, NVDA, true), { revision: 5, symbols: { [NVDA]: {} }, auto: [NVDA, 'var:ANT|rh:ANT'] });
   assert.deepEqual(autoBody({ revision: 5, auto: [NVDA] }, NVDA, false), { revision: 5, auto: [] });
@@ -214,7 +233,7 @@ test('总览从生效方向计算信号、进度和排序，旧应答取同一�
     [old.key]: { directions: ['a_cheap'] }, [current.key]: { directions: ['a_cheap'] },
   } }, sources: {} });
   const [a, b, c, d, e] = view.rows;
-  assert.deepEqual(signal(a), { direction: 'a_cheap', deviation: 4, gap: -6 });
+  assert.deepEqual(signal(a), { direction: 'a_cheap', deviation: 4, entry: 10, gap: -6 });
   assert.equal(entryProgress(a).reached, false, '只有禁止方向过线');
   assert.equal(signal({ ...b, rich: 3 }).gap, -7, '只允许卖 A 时忽略已过线的买 A');
   assert.equal(signal(b).direction, 'a_rich');
@@ -222,13 +241,20 @@ test('总览从生效方向计算信号、进度和排序，旧应答取同一�
   assert.equal(signal(d), null);
   assert.equal(gateNote(c, now), null);
   assert.deepEqual(sortRows(view.rows, 'gap', true, now).map(r => r.symbol), ['B', 'E', 'A', 'C', 'D']);
+
+  // 自适应非对称入场阈值与 arbReady: false 不算开仓机会
+  const asym = row('ASYM', { arb: true, arbReady: true, rich: 14, cheap: 15, entryBpsRich: 12, entryBpsCheap: 18, entryBps: 12, sampleAt: now });
+  assert.deepEqual(signal(asym), { direction: 'a_rich', deviation: 14, entry: 12, gap: 2 });
+  assert.equal(entryProgress(asym)?.reached, true);
+  assert.equal(signal({ ...asym, arbReady: false }), null, '未就绪自适应配对不计入开仓机会');
+  assert.equal(entryProgress({ ...asym, arbReady: false }), null);
 });
 
 test('signal picks the side nearer to entry; sorting keeps rows without data last; combo filter', () => {
   assert.equal(signal(row('A')), null);
-  assert.deepEqual(signal(row('A', { rich: 12, cheap: -20 })), { direction: 'a_rich', deviation: 12, gap: 2 });
-  assert.deepEqual(signal(row('A', { rich: -20, cheap: 4 })), { direction: 'a_cheap', deviation: 4, gap: -6 });
-  assert.deepEqual(signal(row('A', { rich: null, cheap: 4 })), { direction: 'a_cheap', deviation: 4, gap: -6 });
+  assert.deepEqual(signal(row('A', { rich: 12, cheap: -20 })), { direction: 'a_rich', deviation: 12, entry: 10, gap: 2 });
+  assert.deepEqual(signal(row('A', { rich: -20, cheap: 4 })), { direction: 'a_cheap', deviation: 4, entry: 10, gap: -6 });
+  assert.deepEqual(signal(row('A', { rich: null, cheap: 4 })), { direction: 'a_cheap', deviation: 4, entry: 10, gap: -6 });
   const rows = [row('C', { rich: 5, z: -3 }), row('A'), row('B', { rich: 15, z: 1 }), row('D', { cheap: 30, z: 0.5 })];
   assert.deepEqual(sortRows(rows, 'gap', true).map(item => item.symbol), ['D', 'B', 'C', 'A']);
   assert.deepEqual(sortRows(rows, 'gap', false).map(item => item.symbol), ['C', 'B', 'D', 'A'], '升序时没数据的仍在最后');
@@ -528,7 +554,6 @@ test('live switch form follows the server only while the user has no unsaved edi
   const settings = { on: false, pairs: ['b', 'a'], limits: DEFAULT_LIVE_SETTINGS.limits };
   const base = liveSwitchForm(settings, DEFAULT_LIVE_EXEC);
   const next = liveSwitchForm({ ...settings, limits: { ...settings.limits, maxOpen: 3 } }, DEFAULT_LIVE_EXEC);
-  assert.ok(sameLiveForm(base, liveSwitchForm({ ...settings, pairs: ['a', 'b'] }, DEFAULT_LIVE_EXEC)), '配对不计顺序');
   assert.ok(sameLiveForm({ ...base, limits: { ...base.limits, perTradeUsd: '100.0' } }, base), '同一个数的不同写法相同');
   assert.equal(followServerForm(base, base, next), true, '没改过：跟随服务器');
   const edited = { ...base, limits: { ...base.limits, dailyLossUsd: '50' } };
@@ -537,7 +562,7 @@ test('live switch form follows the server only while the user has no unsaved edi
   const submitted = { ...base, exec: { ...base.exec, maxLeverage: '2' } };
   const afterSave = liveSwitchForm(settings, { ...DEFAULT_LIVE_EXEC, maxLeverage: 2 });
   assert.equal(followServerForm(submitted, base, afterSave), true, '保存成功：表单与新值一致，跟随');
-  assert.equal(followServerForm({ ...submitted, pairs: ['a'] }, base, afterSave), false, '保存期间接着改的保留');
+  assert.equal(followServerForm({ ...submitted, exec: { ...submitted.exec, confirmMs: '50' } }, base, afterSave), false, '保存期间接着改的保留');
   assert.equal(followServerForm({ ...base, exec: { ...base.exec, autoSizeByBalance: false } }, base, next), false, '勾选框也算修改');
   const otherLeg = { ...base, exec: { ...base.exec, firstLeg: 'a' } };
   assert.equal(sameLiveForm(otherLeg, base), false, '先发腿也算修改');
@@ -549,14 +574,24 @@ test('live switch form follows the server only while the user has no unsaved edi
   assert.equal(followServerForm(base, base, v118), true, '新字段集合没有未保存修改时也跟随旧服务');
   const editedNewField = { ...base, exec: { ...base.exec, hedgeQuietMs: '400' } };
   assert.equal(followServerForm(editedNewField, base, v118), false, '服务切到旧字段集合也不冲掉新字段的未保存修改');
+
+  const partitioned = partitionLivePairs([
+    { key: 'xyz:NVDA|entropy:NVDA', symbol: 'NVDA', a: { venue: 'xyz' }, b: { venue: 'entropy' }, enabled: true, arb: true },
+    { key: 'lighter:NVDA|entropy:NVDA', symbol: 'NVDA', a: { venue: 'lighter' }, b: { venue: 'entropy' }, enabled: true },
+    { key: 'xyz:AAPL|entropy:AAPL', symbol: 'AAPL', a: { venue: 'xyz' }, b: { venue: 'entropy' }, enabled: false },
+  ], ['xyz:NVDA|entropy:NVDA', 'xyz:AAPL|entropy:AAPL', 'var:OLD|rh:OLD']);
+  assert.deepEqual(partitioned.active.map(item => [item.key, item.mode]), [['xyz:NVDA|entropy:NVDA', 'adaptive']]);
+  assert.deepEqual(partitioned.legacyUnlinked.map(item => [item.key, item.mode]), [['lighter:NVDA|entropy:NVDA', 'normal']]);
+  assert.deepEqual(partitioned.legacyOrphanKeys, ['xyz:AAPL|entropy:AAPL', 'var:OLD|rh:OLD']);
 });
 
 test('live candidate status keeps manual pause, automatic brake, missing keys and disabled strategy composable', () => {
-  assert.equal(liveCandidateStatus({ enabled: true }), '策略已启用');
-  assert.equal(liveCandidateStatus({ enabled: false, brake: '自动暂停至 12:00：波幅' }), '自动暂停至 12:00：波幅；策略未启用（总览勾选），不会开仓');
+  assert.equal(liveCandidateStatus({ enabled: true }), '普通策略运行中');
+  assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利运行中');
+  assert.equal(liveCandidateStatus({ enabled: false, brake: '自动暂停至 12:00：波幅' }), '自动暂停至 12:00：波幅；策略未启用，不会开仓');
   assert.equal(liveCandidateStatus({ enabled: true, missing: '缺凭据：Lighter' }), '缺凭据：Lighter', '旧服务没有 brakes 时仍显示缺凭据');
   assert.equal(liveCandidateStatus({ enabled: false, paused: '连续两次单腿', brake: '自动暂停至 12:00：漏单', missing: '缺凭据：Entropy' }),
-    '手动暂停：连续两次单腿；自动暂停至 12:00：漏单；缺凭据：Entropy；策略未启用（总览勾选），不会开仓');
+    '手动暂停：连续两次单腿；自动暂停至 12:00：漏单；缺凭据：Entropy；策略未启用，不会开仓');
 });
 
 const order = (role, extra = {}) => ({ role, leg: role.endsWith('B') ? 'b' : 'a', venue: 'lighter', side: 'buy', clientId: 1, qty: 1, filledQty: 1, expectedPrice: 100, limitPrice: 100, avgPrice: 100, slippageBps: 1, signalAt: 900, sentAt: 1000, ackAt: 1050, confirmAt: 1200, confirmSource: 'ws', status: '已成交', ...extra });
@@ -923,5 +958,5 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
     );
   }
   assert.deepEqual(CORE_EXEC_KEYS, ['maxLeverage']);
-  assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利已启用');
+  assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利运行中');
 });

@@ -24,7 +24,7 @@ import { runBacktest } from '../src/varlighter/backtest.ts';
 import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import {
   DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY,
-  createLiveTrader, type ArbClipPolicy, type LivePosition, type LiveSignal,
+  createLiveTrader, type ArbClipPolicy, type LivePosition, type LiveSettings, type LiveSignal,
 } from '../src/varlighter/live.ts';
 import { accountHashOf, createLiveKeysStore, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import {
@@ -2367,4 +2367,378 @@ test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META �
   rQuotes.set('entropy:PAXG2', { bid: 100.10, ask: 100.12 });
   await rLiveNoPlan.drive();
   assert.deepEqual(rSent, ['xyz buy 1 R']);
+});
+
+test('v0.146.0 统一策略模式接口 pair-mode：互斥切换、联动实盘白名单、规格原子确认、存量保护、减险绕过代理、并发隔离与状态视图边界', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-pair-mode-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  keys.set('lighter', ALL_KEYS.lighter!);
+
+  let clock = T0;
+  let roleMode: 'agent' | 'missing' = 'agent';
+  let holdNextRole = false;
+  let holdingRole = false;
+  let holdRoleGate = () => {};
+  const sockets: IntegrationFakeSocket[] = [];
+  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input instanceof Request ? input.url : input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (url.includes('variational.io')) {
+      return Response.json({
+        listings: [{
+          ticker: 'AAPL', name: 'Apple', mark_price: '228',
+          quotes: { size_1k: { bid: '227.9', ask: '228.1' } },
+        }],
+      });
+    }
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        {
+          universe: [
+            { name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+            { name: `${dex}:AAPL`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+            { name: `${dex}:TSLA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+          ],
+          collateralToken: 0,
+        },
+        [
+          { markPx: '180.0', oraclePx: '180.0', funding: '0.00001' },
+          { markPx: '228.0', oraclePx: '228.0', funding: '0.00001' },
+          { markPx: '345.0', oraclePx: '345.0', funding: '0.00001' },
+        ],
+      ]);
+    }
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+    if (body.type === 'userRole') {
+      const snapshotRole = roleMode;
+      if (holdNextRole) {
+        holdNextRole = false;
+        holdingRole = true;
+        await new Promise<void>(resolve => { holdRoleGate = () => { holdingRole = false; resolve(); }; });
+      }
+      return Response.json(snapshotRole === 'agent' ? { role: 'agent', data: { user: MAIN_ADDR } } : { role: 'missing' });
+    }
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, name: 'test', validUntil: 4_102_444_800_000 }]);
+    if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '2000.0', hold: '0' }] });
+    if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '2000.0', totalMarginUsed: '0' }, withdrawable: '2000.0', assetPositions: [] });
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding' || body.type === 'userFees') {
+      return Response.json(body.type === 'userFees' ? { userCrossRate: '0.00045' } : []);
+    }
+    return Response.json({});
+  };
+
+  const nvdaKey = 'xyz:NVDA|entropy:NVDA';
+  const aaplKey = 'xyz:AAPL|entropy:AAPL';
+  const tslaKey = 'xyz:TSLA|entropy:TSLA';
+  const varAaplKey = 'var:AAPL|entropy:AAPL';
+
+  // 预置存量配置：
+  // 1) aaplKey 处于待确认规格（未进 confirmed）；
+  // 2) tslaKey 已启用普通策略但故意未进 liveSettings.pairs（模拟存量仅观察配置，不得被切换别的配对顺带拉入实盘）；
+  // 3) arbConfig.enabled = false 但 pairs 里残留 ['xyz:TSLA|entropy:TSLA']（不得在切换 NVDA 时被唤醒）。
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 10, slippageBps: 1, minNetBps: 1 },
+    symbols: {
+      [tslaKey]: { ...DEFAULT_SYMBOL, enabled: true },
+    },
+    confirmed: [nvdaKey, varAaplKey],
+    combos: ['var|entropy', 'xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, {
+    ...DEFAULT_ARB_CONFIG,
+    enabled: false,
+    pairs: [tslaKey],
+  }, clock);
+  store.setState(LIVE_SETTINGS_KEY, {
+    ...DEFAULT_LIVE_SETTINGS,
+    on: false,
+    pairs: [],
+  }, clock);
+  store.addSamples([
+    ...Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180.0, 180.0, { symbol: nvdaKey })),
+    ...Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 228.0, 228.0, { symbol: aaplKey })),
+  ]);
+
+  const engine = createVarLighterEngine({
+    store,
+    fetchImpl: fetchImpl as typeof fetch,
+    now: () => clock,
+    signerProblem: () => null,
+    liveKeys: keys,
+    connect: () => { const s = new IntegrationFakeSocket(); sockets.push(s); return s; },
+    accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
+  });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  engine.startStreams();
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  await engine.pollVar(new AbortController().signal);
+  for (const s of sockets) if (s.readyState === 0) s.open();
+  await engine.refreshAccounts(() => new AbortController().signal);
+  for (const sock of sockets) {
+    const coins = sock.sent.map(m => (m as { subscription?: { coin?: string } }).subscription?.coin).filter((c): c is string => typeof c === 'string');
+    if (coins.includes('xyz:NVDA')) sock.push({ channel: 'bbo', data: { coin: 'xyz:NVDA', time: clock, bbo: [{ px: '179.99', sz: '50', n: 1 }, { px: '180.01', sz: '50', n: 1 }] } });
+    if (coins.includes('io:NVDA')) sock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: '179.99', sz: '50', n: 1 }, { px: '180.01', sz: '50', n: 1 }] } });
+    if (coins.includes('xyz:AAPL')) sock.push({ channel: 'bbo', data: { coin: 'xyz:AAPL', time: clock, bbo: [{ px: '227.99', sz: '50', n: 1 }, { px: '228.01', sz: '50', n: 1 }] } });
+    if (coins.includes('io:AAPL')) sock.push({ channel: 'bbo', data: { coin: 'io:AAPL', time: clock, bbo: [{ px: '227.99', sz: '50', n: 1 }, { px: '228.01', sz: '50', n: 1 }] } });
+  }
+  engine.sampleLive();
+
+  const views = varLighterViews({ engine, error: null });
+
+  // 1) 写接口不得放进只读令牌白名单
+  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/pair-mode')), false);
+
+  // 2) 参数校验与拒绝路径（Var 腿拒自适应、未知字段拒、待确认规格缺 confirmSpec 拒、过期 revision 409）
+  const badField = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: nvdaKey, mode: 'adaptive', extra: 1 } }, () => {});
+  assert.equal(badField.status, 400);
+  const badVarArb = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: varAaplKey, mode: 'adaptive' } }, () => {});
+  assert.equal(badVarArb.status, 400);
+  const unconfirmedRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: aaplKey, mode: 'adaptive' } }, () => {});
+  assert.equal(unconfirmedRes.status, 400);
+  const staleRevRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: nvdaKey, mode: 'adaptive', revision: 99 } }, () => {});
+  assert.equal(staleRevRes.status, 409);
+
+  // 2b) arbConfig.enabled = false 时切换无关 Var 配对不得覆盖或唤醒历史休眠 arbConfig.pairs；且 arbView 统计与 gate 受 enabled 门控（P2-3）
+  const varPreRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: varAaplKey, mode: 'normal' } }, () => {});
+  assert.equal(varPreRes.status, 200);
+  assert.deepEqual(engine.views.arb().config, { ...DEFAULT_ARB_CONFIG, enabled: false, pairs: [tslaKey] }, '非自适应切换不修改休眠中的 arbConfig');
+  const dormantArbView = engine.views.arb();
+  assert.equal(dormantArbView.summary.selectedPairs, 0, '未启用自适应模块时 selectedPairs 计为 0');
+  assert.equal(dormantArbView.candidates.find(c => c.key === tslaKey)?.gate, null, '未启用自适应模块时休眠配对不触发 gate');
+  await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: varAaplKey, mode: 'off' } }, () => {});
+
+  // 3) 切换 NVDA 为自适应：自动入实盘白名单；且不唤醒休眠 tslaKey，也不顺带把 tslaKey 拉入实盘白名单
+  const nvdaArbRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: nvdaKey, mode: 'adaptive', revision: engine.views.state().settings.revision } }, () => {});
+  assert.equal(nvdaArbRes.status, 200);
+  assert.deepEqual(engine.views.arb().config.pairs, [nvdaKey], '不唤醒历史休眠列表里的 tslaKey');
+  assert.deepEqual(engine.live()!.settings().pairs, [nvdaKey], '仅将当前操作的 nvdaKey 加入实盘白名单，不顺带拉入存量 tslaKey');
+  const nvdaRow = engine.views.state().rows.find(r => r.key === nvdaKey)!;
+  assert.equal(nvdaRow.arb, true);
+  assert.equal(nvdaRow.arbReady, true);
+  assert.equal(typeof nvdaRow.entryBpsRich, 'number');
+  assert.equal(typeof nvdaRow.entryBpsCheap, 'number');
+
+  // 4) 切为 normal（普通）：自动从自适应列表移除（且零配对时 arb.enabled 降为 false），自动加入默认自动配置且保留在实盘白名单
+  const nvdaNormRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: nvdaKey, mode: 'normal' } }, () => {});
+  assert.equal(nvdaNormRes.status, 200);
+  assert.equal(engine.views.arb().config.enabled, false);
+  assert.deepEqual(engine.views.arb().config.pairs, []);
+  assert.equal(engine.views.state().settings.symbols[nvdaKey]?.enabled, true);
+  assert.equal(engine.views.state().settings.auto.includes(nvdaKey), true);
+  assert.deepEqual(engine.live()!.settings().pairs, [nvdaKey]);
+
+  // 5) 切 Var 配对为 normal：仅启用采集，绝不加入实盘白名单
+  const varNormRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: varAaplKey, mode: 'normal' } }, () => {});
+  assert.equal(varNormRes.status, 200);
+  assert.equal(engine.views.state().settings.symbols[varAaplKey]?.enabled, true);
+  assert.equal(engine.live()!.settings().pairs.includes(varAaplKey), false, 'Var 腿配对绝不加入实盘白名单');
+
+  // 6) 实盘总开关开启时：带 confirmSpec 的 AAPL 启用会先核验 HL 代理；失败时三者（confirmed / arbConfig / liveSettings）全原子不落盘
+  await engine.views.liveSettings({ on: true });
+  roleMode = 'missing';
+  const deniedAaplRes = await routePage(views, {
+    method: 'POST', path: 'pair-mode', query: [],
+    body: { symbol: aaplKey, mode: 'adaptive', confirmSpec: true },
+  }, () => {});
+  assert.equal(deniedAaplRes.status, 400);
+  assert.equal(engine.views.state().settings.confirmed.includes(aaplKey), false, '代理失败时规格确认也原子回滚');
+  assert.equal(engine.views.arb().config.pairs.includes(aaplKey), false);
+  assert.equal(engine.live()!.settings().pairs.includes(aaplKey), false);
+
+  // 7) 减险路径（mode: 'off'）：即使实盘总开关开启且 HL 代理失效（missing）也必须允许立即停用并移出实盘白名单
+  roleMode = 'agent';
+  await engine.views.liveSettings({ on: true });
+  roleMode = 'missing';
+  const offDuringOutage = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: nvdaKey, mode: 'off' } }, () => {});
+  assert.equal(offDuringOutage.status, 200);
+  assert.equal(engine.views.state().settings.symbols[nvdaKey]?.enabled, false);
+  assert.equal(engine.live()!.settings().pairs.includes(nvdaKey), false);
+
+  // 8) 并发乱序防护：异步 HL 核验期间有更新的操作介入，旧请求返回 409 superseded 且不得污染状态
+  roleMode = 'agent';
+  await engine.views.liveSettings({ on: true });
+  holdNextRole = true;
+  const pendingModeReq = routePage(views, {
+    method: 'POST', path: 'pair-mode', query: [],
+    body: { symbol: aaplKey, mode: 'adaptive', confirmSpec: true },
+  }, () => {});
+  while (!holdingRole) await new Promise(resolve => setTimeout(resolve, 1));
+  const racingModeReq = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: nvdaKey, mode: 'adaptive' } }, () => {});
+  assert.equal(racingModeReq.status, 200);
+  holdRoleGate();
+  const supersededModeRes = await pendingModeReq;
+  assert.equal(supersededModeRes.status, 409);
+  assert.equal(engine.views.state().settings.confirmed.includes(aaplKey), false, '被取代的请求不得写入 confirmed');
+  assert.deepEqual(engine.views.arb().config.pairs, [nvdaKey]);
+  assert.deepEqual(engine.live()!.settings().pairs, [nvdaKey]);
+
+  // 9) 成功确认并启用 AAPL 为自适应，验证 orphans() 支持失联自适应配对停用
+  const okAaplRes = await routePage(views, {
+    method: 'POST', path: 'pair-mode', query: [],
+    body: { symbol: aaplKey, mode: 'adaptive', confirmSpec: true },
+  }, () => {});
+  assert.equal(okAaplRes.status, 200);
+  assert.equal(engine.views.state().settings.confirmed.includes(aaplKey), true);
+  assert.deepEqual(engine.views.arb().config.pairs, [aaplKey, nvdaKey]);
+  assert.deepEqual(engine.live()!.settings().pairs, [aaplKey, nvdaKey]);
+
+  // 9b) arbReady === false 的自适应配对在 StateRow 中不暴露占位 maxEntryBps
+  const unreadyTslaRes = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: { symbol: tslaKey, mode: 'adaptive', confirmSpec: true } }, () => {});
+  assert.equal(unreadyTslaRes.status, 200);
+  const tslaStateRow = engine.views.state().rows.find(r => r.key === tslaKey)!;
+  assert.equal(tslaStateRow.arb, true);
+  assert.equal(tslaStateRow.arbReady, false);
+  assert.equal(tslaStateRow.entryBpsRich, null);
+  assert.equal(tslaStateRow.entryBpsCheap, null);
+  assert.equal(tslaStateRow.entryBps, DEFAULT_SYMBOL.entryBps);
+
+  // 模拟失联配对停用：将一条不存在于目录中的旧自适应配对塞进状态库并验证 mode: 'off' 可清理
+  const goneKey = 'xyz:GONE|entropy:GONE';
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-pair-orphan-'));
+  const store2 = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
+  store2.setState(SETTINGS_KEY, engine.views.state().settings, clock);
+  store2.setState(ARB_CONFIG_KEY, { ...engine.views.arb().config, enabled: true, pairs: [aaplKey, nvdaKey, goneKey] }, clock);
+  const sockets2: IntegrationFakeSocket[] = [];
+  const engine2 = createVarLighterEngine({ store: store2, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null, liveKeys: keys, connect: () => { const s = new IntegrationFakeSocket(); sockets2.push(s); return s; } });
+  t.after(() => { engine2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  engine2.startStreams();
+  await engine2.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine2.refreshCatalog(new AbortController().signal, 'xyz');
+  for (const s of sockets2) if (s.readyState === 0) s.open();
+  for (const sock of sockets2) {
+    const coins = sock.sent.map(m => (m as { subscription?: { coin?: string } }).subscription?.coin).filter((c): c is string => typeof c === 'string');
+    if (coins.includes('xyz:NVDA')) sock.push({ channel: 'bbo', data: { coin: 'xyz:NVDA', time: clock, bbo: [{ px: '179.99', sz: '50', n: 1 }, { px: '180.01', sz: '50', n: 1 }] } });
+    if (coins.includes('io:NVDA')) sock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: '179.99', sz: '50', n: 1 }, { px: '180.01', sz: '50', n: 1 }] } });
+  }
+  const orphanRow = engine2.views.state().orphans.find(o => o.key === goneKey);
+  assert.ok(orphanRow, '失联自适应配对进入 orphans 列表');
+  assert.equal(orphanRow.enabled, true);
+  assert.equal(orphanRow.arb, true);
+  const cleanGoneRes = await routePage(varLighterViews({ engine: engine2, error: null }), { method: 'POST', path: 'pair-mode', query: [], body: { symbol: goneKey, mode: 'off' } }, () => {});
+  assert.equal(cleanGoneRes.status, 200);
+  assert.equal(engine2.views.arb().config.pairs.includes(goneKey), false);
+});
+
+test('pair-mode 达单场所 10 腿上限时原子拒绝且不污染三组配置', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-pair-limit-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const names = Array.from({ length: 11 }, (_, i) => `LIM${i}`);
+  const pairKeys = names.map(sym => `xyz:${sym}|entropy:${sym}`);
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        { universe: names.map(sym => ({ name: `${dex}:${sym}`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' })), collateralToken: 0 },
+        names.map(() => ({ markPx: '100.0', oraclePx: '100.0', funding: '0.00001' })),
+      ]);
+    }
+    return Response.json({});
+  };
+  store.setState(SETTINGS_KEY, { revision: 1, global: DEFAULT_GLOBAL, symbols: {}, confirmed: pairKeys.slice(0, 10), combos: ['xyz|entropy'], pairs: [], auto: [] }, T0);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: pairKeys.slice(0, 10) }, T0);
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: pairKeys.slice(0, 10) }, T0);
+  const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => T0, signerProblem: () => null, liveKeys: keys, connect: () => new IntegrationFakeSocket() });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  const views = varLighterViews({ engine, error: null });
+  const revBefore = engine.views.state().settings.revision;
+  const res = await routePage(views, {
+    method: 'POST', path: 'pair-mode', query: [],
+    body: { symbol: pairKeys[10]!, mode: 'adaptive', confirmSpec: true },
+  }, () => {});
+  assert.equal(res.status, 400);
+  assert.equal(engine.views.state().settings.revision, revBefore, '被 10 腿上限拒绝时 settings.revision 不变');
+  assert.equal(engine.views.state().settings.confirmed.includes(pairKeys[10]!), false, '规格确认也不落盘');
+  assert.deepEqual(engine.views.arb().config.pairs, pairKeys.slice(0, 10));
+  assert.deepEqual(engine.live()!.settings().pairs, pairKeys.slice(0, 10));
+});
+
+test('P1-1 回归：pair-mode 外层事务 COMMIT 失败回滚时，engine 与 liveTrader 内存及 SQLite 三方保持严格一致', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-pair-txfail-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const nvdaKey = 'xyz:NVDA|entropy:NVDA';
+  const aaplKey = 'xyz:AAPL|entropy:AAPL';
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        {
+          universe: [
+            { name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+            { name: `${dex}:AAPL`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' },
+          ],
+          collateralToken: 0,
+        },
+        [
+          { markPx: '180.0', oraclePx: '180.0', funding: '0.00001' },
+          { markPx: '228.0', oraclePx: '228.0', funding: '0.00001' },
+        ],
+      ]);
+    }
+    return Response.json({});
+  };
+  store.setState(SETTINGS_KEY, { revision: 1, global: DEFAULT_GLOBAL, symbols: {}, confirmed: [nvdaKey], combos: ['xyz|entropy'], pairs: [], auto: [] }, T0);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: [nvdaKey] }, T0);
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: [nvdaKey] }, T0);
+  const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => T0, signerProblem: () => null, liveKeys: keys, connect: () => new IntegrationFakeSocket() });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  const views = varLighterViews({ engine, error: null });
+
+  const settingsBefore = structuredClone(engine.views.state().settings);
+  const arbBefore = structuredClone(engine.views.arb().config);
+  const livePairsBefore = [...engine.live()!.settings().pairs];
+
+  const origTx = store.writeLiveTransaction;
+  let failCommitOnce = true;
+  store.writeLiveTransaction = (work: () => void) => {
+    if (!failCommitOnce) {
+      origTx(work);
+      return;
+    }
+    failCommitOnce = false;
+    origTx(() => {
+      work();
+      throw new Error('simulated COMMIT failure');
+    });
+  };
+
+  const failRes = await routePage(views, {
+    method: 'POST',
+    path: 'pair-mode',
+    query: [],
+    body: { symbol: aaplKey, mode: 'adaptive', confirmSpec: true },
+  }, () => {});
+  assert.equal(failRes.status, 500);
+  assert.deepEqual(engine.views.state().settings, settingsBefore, 'COMMIT 失败后 engine.settings 内存不变');
+  assert.deepEqual(engine.views.arb().config, arbBefore, 'COMMIT 失败后 arbConfig 内存不变');
+  assert.deepEqual(engine.live()!.settings().pairs, livePairsBefore, 'COMMIT 失败后 liveTrader 内存白名单不被提前污染');
+  assert.deepEqual(store.state<typeof settingsBefore>(SETTINGS_KEY), settingsBefore, 'SQLite settings 已回滚');
+  assert.deepEqual(store.state<typeof arbBefore>(ARB_CONFIG_KEY), arbBefore, 'SQLite arbConfig 已回滚');
+  assert.deepEqual(store.state<LiveSettings>(LIVE_SETTINGS_KEY)?.pairs, livePairsBefore, 'SQLite liveSettings 已回滚');
+
+  const retryRes = await routePage(views, {
+    method: 'POST',
+    path: 'pair-mode',
+    query: [],
+    body: { symbol: aaplKey, mode: 'adaptive', confirmSpec: true },
+  }, () => {});
+  assert.equal(retryRes.status, 200);
+  assert.deepEqual(engine.live()!.settings().pairs, [aaplKey, nvdaKey], '回滚恢复后再次切换可正常提交');
 });

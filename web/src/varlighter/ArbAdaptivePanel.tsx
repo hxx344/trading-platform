@@ -800,6 +800,7 @@ export function ArbAdaptivePanel({
   livePerTradeUsd,
   liveSlippageBps,
   regimeNames,
+  arbEnabled = true,
   onExpired,
   onSparkHydrated,
 }: {
@@ -810,6 +811,7 @@ export function ArbAdaptivePanel({
   livePerTradeUsd: number;
   liveSlippageBps: number;
   regimeNames: Record<Regime, string>;
+  arbEnabled?: boolean;
   onExpired: () => void;
   onSparkHydrated?: (symbol: string, spark: ArbSparkPoint[]) => void;
 }) {
@@ -819,16 +821,28 @@ export function ArbAdaptivePanel({
   const [error, setError] = useState<string | null>(null);
   const [hover] = useState(createHoverStore);
   const hoverTime = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
+  const [showAllRail, setShowAllRail] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
   const onSparkHydratedRef = useRef(onSparkHydrated);
   onSparkHydratedRef.current = onSparkHydrated;
 
-  const selectedRow = useMemo(
-    () => candidates.find(c => c.key === selectedKey) ?? candidates[0] ?? null,
-    [candidates, selectedKey],
+  const selectedCandidates = useMemo(
+    () => (arbEnabled ? candidates.filter(c => c.arbSelected) : []),
+    [arbEnabled, candidates],
   );
+  const selectedRow = useMemo(
+    () => candidates.find(c => c.key === selectedKey) ?? selectedCandidates[0] ?? candidates[0] ?? null,
+    [candidates, selectedCandidates, selectedKey],
+  );
+  const railCandidates = useMemo(() => {
+    if (!selectedCandidates.length || showAllRail) return candidates;
+    if (selectedRow && !selectedCandidates.some(c => c.key === selectedRow.key)) {
+      return [...selectedCandidates, selectedRow];
+    }
+    return selectedCandidates;
+  }, [candidates, selectedCandidates, selectedRow, showAllRail]);
   const targetKey = selectedRow?.key ?? '';
   const latestRevKey = JSON.stringify([
     config.refreshSec, config.openMode, config.clipUsd, config.maxPairNotionalUsd,
@@ -995,7 +1009,7 @@ export function ArbAdaptivePanel({
         </div>
 
         <div className="vl-arb-pair-rail" role="tablist" aria-label="切换监控配对">
-          {candidates.map(row => {
+          {railCandidates.map(row => {
             const active = row.key === selectedRow.key;
             const rAdapt = row.adaptive;
             return (
@@ -1014,6 +1028,15 @@ export function ArbAdaptivePanel({
               </button>
             );
           })}
+          {selectedCandidates.length > 0 && selectedCandidates.length < candidates.length ? (
+            <button
+              type="button"
+              className="vl-arb-rail-toggle"
+              onClick={() => setShowAllRail(prev => !prev)}
+            >
+              {showAllRail ? `只看已启用 (${selectedCandidates.length})` : `全部候选 (${candidates.length})`}
+            </button>
+          ) : null}
         </div>
       </div>
 

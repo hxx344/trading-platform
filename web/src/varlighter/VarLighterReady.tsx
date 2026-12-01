@@ -24,7 +24,7 @@ export function VarLighterReady({ view, onChanged, onExpired }: { view: StateVie
   const counts = { ok: 0, warn: 0, todo: 0 };
   for (const item of data?.items ?? []) counts[item.status]++;
   return <>
-    <VarLighterLive onExpired={onExpired} />
+    <VarLighterLive stateView={view} onStateChanged={refresh} onExpired={onExpired} />
     <div className="vl-columns">
       <GlobalPanel view={view} onChanged={refresh} />
       <CombosPanel view={view} onChanged={refresh} />
@@ -194,10 +194,10 @@ function PairsPanel({ view, markets, onChanged }: { view: StateView; markets: Re
         <td>{row ? <a className="vl-symbol" href={varLighterHref('detail', key)}>{row.symbol}</a> : <span className="vl-symbol">{pair.a.symbol}{pair.a.symbol === pair.b.symbol ? '' : ` / ${pair.b.symbol}`}</span>}<small>{venueShort(pair.a.venue)} {pair.a.symbol} ↔ {venueShort(pair.b.venue)} {pair.b.symbol}</small></td>
         <td className="num">{pair.ratio}</td>
         <td>{KIND_OPTIONS.find(item => item.id === pair.kind)?.label ?? pair.kind}</td>
-        <td>{row ? <Badge tone={row.identity === 'mismatch' ? 'bad' : row.eligible ? 'ok' : 'warn'}>{row.identity === 'review' && row.eligible ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge> : <Badge>目录里缺一腿</Badge>}{row?.enabled ? <Badge tone="ok">已启用</Badge> : null}</td>
+        <td>{row ? <Badge tone={row.identity === 'mismatch' ? 'bad' : row.eligible ? 'ok' : 'warn'}>{row.identity === 'review' && row.eligible ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge> : <Badge>目录里缺一腿</Badge>}{row?.arb ? <Badge tone="info">自适应</Badge> : row?.enabled ? <Badge tone="ok">已启用</Badge> : null}</td>
         <td className="num">{row ? `${plain(row.gapBps, 0)} 基点` : '—'}</td>
         <td className="wrap">{pair.note || <span className="vl-dim">—</span>}</td>
-        <td><button type="button" className="button secondary" aria-label={`删除 ${key}`} disabled={write.busy !== null || !!row?.enabled || !!row?.position} title={row?.enabled || row?.position ? '先停用并平仓' : undefined} onClick={() => void remove(pair)}><Trash2 size={14} aria-hidden="true" />删除</button></td>
+        <td><button type="button" className="button secondary" aria-label={`删除 ${key}`} disabled={write.busy !== null || !!row?.enabled || !!row?.arb || !!row?.position} title={row?.enabled || row?.arb || row?.position ? '先停用并平仓' : undefined} onClick={() => void remove(pair)}><Trash2 size={14} aria-hidden="true" />删除</button></td>
       </tr>; })}</tbody></table></div> : <TableEmpty>还没有手动配对。例：Var AAPL 对 Entropy AAPL 已是自动配对；不同代码或不同单位的同一资产（如 B 腿每份是 A 的十分之一，乘数填 10）在这里添加</TableEmpty>}
   </section>;
 }
@@ -247,10 +247,13 @@ function IdentityPanel({ view, onChanged }: { view: StateView; onChanged: () => 
   const confirmed = view.settings.confirmed;
   const toggle = (row: StateView['rows'][number], on: boolean) => {
     const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
-    void write.run(`confirm:${row.key}`, () => api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(view.settings, { confirmed: toggleConfirmed(confirmed, row.key, on) }) }), () => { void onChanged(); return on ? `${label} 已确认两边规格相同` : `${label} 已撤销确认`; });
+    void write.run(`confirm:${row.key}`, async () => {
+      await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(view.settings, { confirmed: toggleConfirmed(confirmed, row.key, on) }) });
+      await onChanged().catch(() => {});
+    }, () => (on ? `${label} 已确认两边规格相同` : `${label} 已撤销确认`));
   };
   return <section className="panel" aria-label="规格核对">
-    <div className="panel-heading"><h2>规格核对</h2><span className="muted">已核对的配对不列出；待确认的按配对分别确认，确认后才能启用策略</span></div>
+    <div className="panel-heading"><h2>规格核对</h2><span className="muted">已核对的配对不列出；可在「价差总览」启用策略时弹窗确认，或在此提前核对</span></div>
     {write.message ? <div className="vl-actions"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
     {rows.length ? <div className="vl-table"><table>
       <thead><tr><th>标的</th><th>两腿</th><th>类别</th><th>状态</th><th className="num">两边价格差</th><th>说明</th><th /></tr></thead>
@@ -261,7 +264,7 @@ function IdentityPanel({ view, onChanged }: { view: StateView; onChanged: () => 
         <td><Badge tone={row.identity === 'mismatch' ? 'bad' : on ? 'ok' : 'warn'}>{row.identity === 'review' && on ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge></td>
         <td className="num">{plain(row.gapBps, 0)} 基点</td>
         <td className="wrap">{row.identity === 'mismatch' ? '两边价格相差超过 5%，可能是同名不同物或报价单位不同，不能交易' : row.custom ? '手动配对，先到两边官网核对合约说明与乘数' : row.a.symbol !== row.b.symbol ? '代码别名（两边代码不同、按同一标的自动配对），先到两边官网核对计价单位' : '同名但不在已核对清单（未上市、小市值、可能重名，或 Entropy 不是每股合约），先到两边官网核对合约说明'}</td>
-        <td>{row.identity === 'review' ? <button type="button" className="button secondary" disabled={write.busy !== null || (on && row.enabled)} title={on && row.enabled ? '先停用该标的再撤销' : undefined} onClick={() => toggle(row, !on)}>{on ? '撤销确认' : '确认规格相同'}</button> : null}</td>
+        <td>{row.identity === 'review' ? <button type="button" className="button secondary" disabled={write.busy !== null || (on && (row.enabled || !!row.arb))} title={on && (row.enabled || row.arb) ? '先停用该标的再撤销' : undefined} onClick={() => toggle(row, !on)}>{on ? '撤销确认' : '确认规格相同'}</button> : null}</td>
       </tr>; })}</tbody></table></div> : <TableEmpty>所有配对的规格都已核对</TableEmpty>}
   </section>;
 }

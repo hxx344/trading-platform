@@ -93,18 +93,16 @@ export const hasArbErrorsIn = (errors: Partial<Record<ArbNumberKey, string>>, ke
   keys.some(key => Boolean(errors[key]));
 
 export type ArbConfigForm = {
-  enabled: boolean;
-  pairs: string[];
   openMode: ArbOpenMode;
   requireGrowthMode: boolean;
 } & Record<ArbNumberKey, string>;
 
+export type ArbTuningPayload = Omit<ArbConfig, 'enabled' | 'pairs'>;
+
 export type ArbCandidateFilter = 'all' | 'selected' | 'xyz';
 
-export function arbConfigForm(config: ArbConfig): ArbConfigForm {
+export function arbConfigForm(config: Pick<ArbConfig, 'openMode' | 'requireGrowthMode' | ArbNumberKey>): ArbConfigForm {
   const form = {
-    enabled: config.enabled,
-    pairs: [...config.pairs].sort(),
     openMode: config.openMode,
     requireGrowthMode: config.requireGrowthMode,
   } as ArbConfigForm;
@@ -121,8 +119,6 @@ const normValue = (raw: string): number | string => {
 };
 
 const arbFormKey = (form: ArbConfigForm): string => JSON.stringify([
-  form.enabled,
-  [...new Set(form.pairs)].sort(),
   form.openMode,
   form.requireGrowthMode,
   ARB_NUMBER_FIELDS.map(field => normValue(form[field.key])),
@@ -168,16 +164,11 @@ export function arbFieldErrors(form: ArbConfigForm): Partial<Record<ArbNumberKey
   return out;
 }
 
-export const ARB_MAX_PAIRS = 50;
-
-export function parseArbConfigForm(form: ArbConfigForm): { ok: true; value: ArbConfig } | { ok: false; error: string } {
+export function parseArbConfigForm(form: ArbConfigForm): { ok: true; value: ArbTuningPayload } | { ok: false; error: string } {
   const next = {
-    enabled: form.enabled,
-    pairs: [...new Set(form.pairs)].sort(),
     openMode: form.openMode,
     requireGrowthMode: form.requireGrowthMode,
-  } as ArbConfig;
-  if (next.pairs.length > ARB_MAX_PAIRS) return { ok: false, error: `自适应套利配对最多 ${ARB_MAX_PAIRS} 个` };
+  } as ArbTuningPayload;
   for (const field of ARB_NUMBER_FIELDS) {
     const err = fieldError(field, form[field.key]);
     if (err) return { ok: false, error: err };
@@ -190,23 +181,22 @@ export function parseArbConfigForm(form: ArbConfigForm): { ok: true; value: ArbC
   return { ok: true, value: next };
 }
 
-export const toggleArbPair = (pairs: readonly string[], key: string, on: boolean): string[] =>
-  on ? [...new Set([...pairs, key])].sort() : pairs.filter(item => item !== key);
-
 export function sortArbCandidates(
   rows: readonly ArbCandidateView[],
   query: string,
   filter: ArbCandidateFilter,
+  arbEnabled = true,
 ): ArbCandidateView[] {
   const needle = query.trim().toLowerCase();
+  const isSelected = (row: ArbCandidateView) => arbEnabled && row.arbSelected;
   const filtered = rows.filter(row => {
-    if (filter === 'selected' && !row.arbSelected) return false;
+    if (filter === 'selected' && !isSelected(row)) return false;
     if (filter === 'xyz' && row.a.venue !== 'xyz' && row.b.venue !== 'xyz') return false;
     if (!needle) return true;
     return [row.key, row.symbol, row.name, row.a.name, row.b.name].some(item => item.toLowerCase().includes(needle));
   });
   const rank = (row: ArbCandidateView) => {
-    if (row.arbSelected) return 0;
+    if (isSelected(row)) return 0;
     if (row.a.venue === 'xyz' || row.b.venue === 'xyz') return 1;
     return 2;
   };

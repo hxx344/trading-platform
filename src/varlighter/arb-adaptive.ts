@@ -69,7 +69,7 @@ export const ARB_CONFIG_RANGES = {
 } as const;
 
 const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec']);
-const ARB_MAX_PAIRS = 50;
+export const ARB_MAX_PAIRS = 50;
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
 const round1 = (value: number): number => Math.round(value * 10) / 10;

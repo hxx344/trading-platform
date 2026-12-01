@@ -1537,6 +1537,43 @@ export function createLiveTrader(deps: LiveDeps) {
     return { trades: closedCache.trades, ...(closedCache.tradedMore && { tradedMore: closedCache.tradedMore }) };
   }
 
+  /** 两阶段更新实盘设置：write() 仅在事务内写库，待外层 COMMIT 成功后再执行 apply() 发布内存状态与事件。 */
+  function prepareUpdate(body: unknown, known: (key: string) => boolean): { write: () => void; apply: () => LiveSettings } {
+    if (!isObject(body)) throw new LiveError('invalid_params', '实盘设置格式无效');
+    const { exec: execRaw, ...rest } = body;
+    const hasBase = Object.keys(rest).length > 0, hasExec = 'exec' in body;
+    const next = hasBase
+      ? readLiveSettings({ on: settings.on, pairs: settings.pairs, limits: settings.limits, ...rest }, key => known(key) || (!('pairs' in rest) && settings.pairs.includes(key)))
+      : settings;
+    const nextExec = hasExec ? readLiveExecSettings(execRaw, execSettings) : execSettings;
+    return {
+      write() {
+        if (!hasBase && !hasExec) return;
+        const save = store.saveLiveState ?? store.setState, time = now();
+        store.writeLiveTransaction(() => {
+          if (hasBase) save(LIVE_SETTINGS_KEY, next, time);
+          if (hasExec) {
+            const { legacy, more, brakes, stop } = execParts(nextExec);
+            save(LIVE_EXEC_KEY, legacy, time);
+            save(LIVE_EXEC_MORE_KEY, more, time);
+            save(LIVE_EXEC_BRAKES_KEY, brakes, time);
+            save(LIVE_EXEC_STOP_KEY, stop, time);
+          }
+        });
+      },
+      apply() {
+        const turnedOn = next.on && !settings.on;
+        settings = next;
+        execSettings = nextExec;
+        pruneBrakeHistory();
+        if (hasBase) event(null, `实盘设置已更新：总开关${next.on ? '开' : '关'}，配对 ${next.pairs.length} 个，单笔 ${fmt(next.limits.perTradeUsd, 0)} 美元、最多 ${next.limits.maxOpen} 笔、当日亏损上限 ${fmt(next.limits.dailyLossUsd, 0)} 美元`);
+        if (hasExec) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps、对冲腿静默 ${nextExec.hedgeQuietMs} ms、开仓报价年龄 ${nextExec.openQuoteMaxAgeMs} ms、信号延迟 ${nextExec.openSignalMaxLagMs} ms、波幅暂停 ${nextExec.volatilityPauseBps} bps/${nextExec.volatilityPauseSec} s、漏单暂停 ${nextExec.missPauseCount} 次/${nextExec.missPauseSec} s、动量过滤 ${nextExec.momentumBlockBps} bps、止损确认 ${nextExec.stopConfirmMs} ms`);
+        if (turnedOn) log('varlighter: 实盘总开关已打开');
+        return settings;
+      },
+    };
+  }
+
   return {
     /**
      * 策略给出开仓信号：实盘检查（总开关、勾选、凭据、余额按 95% 缩量、限额、预演、两腿此刻的报价与实时价差）都通过时返回提交开仓的函数，否则返回不开的原因。
@@ -1643,36 +1680,12 @@ export function createLiveTrader(deps: LiveDeps) {
     exec: () => execSettings,
     /** 这个配对开仓先发哪条腿。 */
     firstLeg: firstLegOf,
+    prepareUpdate,
     /** 同一请求的设置一次提交，各键保留旧版认识的字段；提交成功后才发布。 */
     update(body: unknown, known: (key: string) => boolean): LiveSettings {
-      if (!isObject(body)) throw new LiveError('invalid_params', '实盘设置格式无效');
-      const { exec: execRaw, ...rest } = body;
-      const hasBase = Object.keys(rest).length > 0, hasExec = 'exec' in body;
-      const next = hasBase
-        ? readLiveSettings({ on: settings.on, pairs: settings.pairs, limits: settings.limits, ...rest }, key => known(key) || (!('pairs' in rest) && settings.pairs.includes(key)))
-        : settings;
-      const nextExec = hasExec ? readLiveExecSettings(execRaw, execSettings) : execSettings;
-      if (hasBase || hasExec) {
-        const save = store.saveLiveState ?? store.setState, time = now();
-        store.writeLiveTransaction(() => {
-          if (hasBase) save(LIVE_SETTINGS_KEY, next, time);
-          if (hasExec) {
-            const { legacy, more, brakes, stop } = execParts(nextExec);
-            save(LIVE_EXEC_KEY, legacy, time);
-            save(LIVE_EXEC_MORE_KEY, more, time);
-            save(LIVE_EXEC_BRAKES_KEY, brakes, time);
-            save(LIVE_EXEC_STOP_KEY, stop, time);
-          }
-        });
-      }
-      const turnedOn = next.on && !settings.on;
-      settings = next;
-      execSettings = nextExec;
-      pruneBrakeHistory();
-      if (hasBase) event(null, `实盘设置已更新：总开关${next.on ? '开' : '关'}，配对 ${next.pairs.length} 个，单笔 ${fmt(next.limits.perTradeUsd, 0)} 美元、最多 ${next.limits.maxOpen} 笔、当日亏损上限 ${fmt(next.limits.dailyLossUsd, 0)} 美元`);
-      if (hasExec) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps、对冲腿静默 ${nextExec.hedgeQuietMs} ms、开仓报价年龄 ${nextExec.openQuoteMaxAgeMs} ms、信号延迟 ${nextExec.openSignalMaxLagMs} ms、波幅暂停 ${nextExec.volatilityPauseBps} bps/${nextExec.volatilityPauseSec} s、漏单暂停 ${nextExec.missPauseCount} 次/${nextExec.missPauseSec} s、动量过滤 ${nextExec.momentumBlockBps} bps、止损确认 ${nextExec.stopConfirmMs} ms`);
-      if (turnedOn) log('varlighter: 实盘总开关已打开');
-      return settings;
+      const staged = prepareUpdate(body, known);
+      staged.write();
+      return staged.apply();
     },
     /** 手动平一笔实盘持仓。 */
     close(body: unknown): { ok: true } {

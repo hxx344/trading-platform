@@ -6,8 +6,10 @@ import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSet
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { ScalpExit, ScalpHow, ScalpParams } from '../../../src/varlighter/scalp.ts';
-import type { AccountsView, LiveBreakdownRow, LiveOutcomeCounts, LivePositionMark, LiveView, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
+import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
+
+export type { PairModeResult, PairStrategyMode };
 
 export const VARLIGHTER_BASE = '/api/varlighter';
 export const VAR_QUOTE_LABELS: Record<VarPriceSource, string> = { token: '按量询价', '0': '公开一档', '1k': '公开 1 千美元档', '100k': '公开 10 万美元档', interpolated: '公开深度插值', mixed: '公开买卖盘分别取价' };
@@ -143,15 +145,22 @@ export function binanceRecordingConnection(ref: RecordingView['binance'], fresh:
   return ref.pairs === 0 && !ref.error ? { text: '等待配对', tone: '' } : { text: '行情未连接', tone: 'warn' };
 }
 
-type SignalRow = Pick<StateRow, 'rich' | 'cheap' | 'entryBps' | 'directions'>;
-/** 只比较允许开仓的方向。若两侧同时过线，与策略 decide 一样优先卖 A。 */
-export function signal(row: SignalRow): { direction: Direction; deviation: number; gap: number } | null {
+type SignalRow = Pick<StateRow, 'rich' | 'cheap' | 'entryBps' | 'entryBpsRich' | 'entryBpsCheap' | 'arb' | 'arbReady' | 'directions'>;
+/** 只比较允许开仓的方向。若两侧同时过线，与策略 decide 一样优先卖 A；自适应套利未就绪时不计入机会。 */
+export function signal(row: SignalRow): { direction: Direction; deviation: number; entry: number; gap: number } | null {
+  if (row.arb && row.arbReady === false) return null;
   const allowed = row.directions === undefined ? ALL_DIRECTIONS : row.directions;
-  if (!Array.isArray(allowed) || !finite(row.entryBps)) return null;
-  const rich = allowed.includes('a_rich') ? row.rich : null;
-  const cheap = allowed.includes('a_cheap') ? row.cheap : null;
-  if (finite(rich) && (rich >= row.entryBps || !finite(cheap) || rich >= cheap)) return { direction: 'a_rich', deviation: rich, gap: rich - row.entryBps };
-  return finite(cheap) ? { direction: 'a_cheap', deviation: cheap, gap: cheap - row.entryBps } : null;
+  if (!Array.isArray(allowed)) return null;
+  const richEntry = finite(row.entryBpsRich) ? row.entryBpsRich : row.entryBps;
+  const cheapEntry = finite(row.entryBpsCheap) ? row.entryBpsCheap : row.entryBps;
+  const rich = allowed.includes('a_rich') && finite(row.rich) && finite(richEntry)
+    ? { direction: 'a_rich' as const, deviation: row.rich, entry: richEntry, gap: row.rich - richEntry }
+    : null;
+  const cheap = allowed.includes('a_cheap') && finite(row.cheap) && finite(cheapEntry)
+    ? { direction: 'a_cheap' as const, deviation: row.cheap, entry: cheapEntry, gap: row.cheap - cheapEntry }
+    : null;
+  if (rich && (rich.gap >= 0 || !cheap || rich.gap >= cheap.gap)) return rich;
+  return cheap;
 }
 
 export type SortKey = 'symbol' | 'mid' | 'z' | 'gap' | 'cost' | 'samples' | 'kind';
@@ -169,10 +178,10 @@ export const SIMPLE_SORT_KEYS: readonly SortKey[] = ['symbol', 'mid', 'gap', 'co
 /** 离开仓线的进度：ratio 是偏离占开仓线的比例（0 到 1，反向偏离记 0），short 是还差的基点数。 */
 export function entryProgress(row: SignalRow): { direction: Direction; deviation: number; entry: number; ratio: number; short: number; reached: boolean } | null {
   const hit = signal(row);
-  if (!hit || !finite(row.entryBps)) return null;
+  if (!hit) return null;
   const reached = hit.gap >= 0;
-  const ratio = reached ? 1 : row.entryBps > 0 ? Math.min(1, Math.max(0, hit.deviation / row.entryBps)) : 0;
-  return { direction: hit.direction, deviation: hit.deviation, entry: row.entryBps, ratio, short: Math.max(0, -hit.gap), reached };
+  const ratio = reached ? 1 : hit.entry > 0 ? Math.min(1, Math.max(0, hit.deviation / hit.entry)) : 0;
+  return { direction: hit.direction, deviation: hit.deviation, entry: hit.entry, ratio, short: Math.max(0, -hit.gap), reached };
 }
 /** 方向拆成卖出与买入的场所：A 偏贵时卖 A 买 B，反之买 A 卖 B。 */
 export const directionSides = (direction: Direction, a: VenueId, b: VenueId): { sell: VenueId; buy: VenueId } => direction === 'a_rich' ? { sell: a, buy: b } : { sell: b, buy: a };
@@ -352,14 +361,70 @@ export function settingsBody(settings: Pick<Settings, 'revision'>, change: { sym
 export const toggleConfirmed = (confirmed: readonly string[], symbol: string, on: boolean): string[] =>
   on ? [...new Set([...confirmed, symbol])].sort() : confirmed.filter(item => item !== symbol);
 
-// ---- 自动配置 ----
+// ---- 自动配置与统一策略模式切换 ----
 /** 自动配置接管的四项（其余参数总用保存的值）。 */
 export const AUTO_FIELDS: readonly (keyof AutoParams)[] = ['entryBps', 'exitBps', 'stopBps', 'maxHoldMinutes'];
-/** 总览里勾选：启用并交给自动配置；取消勾选只停用，自动配置的选择留着，下次勾选照旧。只带 enabled，服务端在已保存（没有则默认）的参数上改。 */
-export function quickEnableBody(settings: Pick<Settings, 'revision' | 'auto'>, key: string, on: boolean): Record<string, unknown> {
-  const body: Record<string, unknown> = { revision: settings.revision, symbols: { [key]: { enabled: on } } };
-  if (on) body.auto = toggleConfirmed(settings.auto, key, true);
-  return body;
+export const isVarPair = (pair: { a: { venue: VenueId }; b: { venue: VenueId } }): boolean =>
+  pair.a.venue === 'var' || pair.b.venue === 'var';
+export const pairStrategyMode = (row: Pick<StateRow, 'enabled' | 'arb'>): PairStrategyMode =>
+  row.arb ? 'adaptive' : row.enabled ? 'normal' : 'off';
+export const overviewRowMatchesEnabled = (row: Pick<StateRow, 'enabled' | 'arb' | 'position'>): boolean =>
+  row.enabled || row.arb === true || row.position !== null;
+export const isLegacyUnlinked = (row: Pick<StateRow, 'key' | 'a' | 'b' | 'enabled' | 'arb'>, livePairs: readonly string[]): boolean =>
+  !isVarPair(row) && (row.enabled || row.arb === true) && !livePairs.includes(row.key);
+export function pairModeBody(
+  symbol: string,
+  mode: PairStrategyMode,
+  options?: { confirmSpec?: boolean; auto?: boolean; revision?: number },
+): Record<string, unknown> {
+  return {
+    symbol,
+    mode,
+    ...(options?.confirmSpec ? { confirmSpec: true } : {}),
+    ...(options?.auto !== undefined ? { auto: options.auto } : {}),
+    ...(options?.revision !== undefined ? { revision: options.revision } : {}),
+  };
+}
+export function pairModeConfirmOptions(input: {
+  label: string;
+  targetMode: PairStrategyMode;
+  currentMode: PairStrategyMode;
+  varPair: boolean;
+  identity: StateRow['identity'];
+  eligible: boolean;
+  liveOn: boolean;
+  wasInLive?: boolean;
+}): { title: string; message: string; confirmLabel: string; tone: 'danger' | 'default'; confirmSpec: boolean } | null {
+  if (input.targetMode === 'off') return null;
+  const needConfirmSpec = input.identity === 'review' && !input.eligible;
+  const needLiveConfirm = !input.varPair && input.liveOn && (input.targetMode !== input.currentMode || input.wasInLive === false);
+  if (!needConfirmSpec && !needLiveConfirm) return null;
+  const modeLabel = input.targetMode === 'adaptive' ? '自适应套利' : input.varPair ? '仅采集（按普通策略跟踪）' : '普通策略';
+  if (needConfirmSpec && needLiveConfirm) {
+    return {
+      title: '确认规格并开启实盘交易',
+      message: `${input.label} 尚未确认两边合约规格，且当前「实盘总开关」已打开。继续将同时确认两边规格相同、将模式设为「${modeLabel}」并纳入实盘白名单下真实订单。请确认已在交易所官网核对过合约规格与乘数？`,
+      confirmLabel: '确认规格并开启',
+      tone: 'danger',
+      confirmSpec: true,
+    };
+  }
+  if (needLiveConfirm) {
+    return {
+      title: '确认切换实盘策略模式',
+      message: `实盘总开关已打开，将 ${input.label} 设为「${modeLabel}」后会同步纳入实盘白名单并按该策略信号下真实订单。确认切换？`,
+      confirmLabel: '确认切换',
+      tone: 'danger',
+      confirmSpec: false,
+    };
+  }
+  return {
+    title: '确认两边合约规格相同',
+    message: `${input.label} 的合约规格尚未确认。请确认已在两边官网核对合约说明与乘数一致，确认后立即启用「${modeLabel}」？`,
+    confirmLabel: '确认规格并启用',
+    tone: 'default',
+    confirmSpec: true,
+  };
 }
 /** 详情页的自动配置开关：自动配置只认有保存参数的配对，打开时带一份空的改动，服务端沿用已保存的（没有则默认）参数，不覆盖任何字段。 */
 export const autoBody = (settings: Pick<Settings, 'revision' | 'auto'>, key: string, on: boolean): Record<string, unknown> =>
@@ -626,17 +691,41 @@ export function parseLiveExec(form: LiveExecForm, fields: readonly RangeField<Li
 
 /** 配对行的状态可以并存：自动暂停不能遮住手动暂停、缺凭据或策略未启用。 */
 export function liveCandidateStatus(input: { paused?: string; brake?: string; missing?: string; enabled: boolean; arb?: boolean }): string {
-  const parts = [input.paused ? `手动暂停：${input.paused}` : null, input.brake ?? null, input.missing ?? null, input.enabled ? null : '策略未启用（总览勾选），不会开仓'];
-  return parts.filter((part): part is string => !!part).join('；') || (input.arb ? '自适应套利已启用' : '策略已启用');
+  const parts = [input.paused ? `手动暂停：${input.paused}` : null, input.brake ?? null, input.missing ?? null, input.enabled ? null : '策略未启用，不会开仓'];
+  return parts.filter((part): part is string => !!part).join('；') || (input.arb ? '自适应套利运行中' : '普通策略运行中');
 }
 
-/** 实盘开关面板的整份表单：实盘配对、限额与执行优化一起保存。 */
-export interface LiveSwitchForm { pairs: string[]; limits: LiveLimitsForm; exec: LiveExecForm }
-export const liveSwitchForm = (settings: Pick<LiveSettings, 'pairs' | 'limits'>, exec: LiveExecSettings): LiveSwitchForm =>
-  ({ pairs: [...settings.pairs], limits: liveLimitsForm(settings.limits), exec: liveExecForm(exec) });
+export interface LivePairPartitions {
+  active: (LiveCandidate & { mode: 'adaptive' | 'normal' })[];
+  legacyUnlinked: (LiveCandidate & { mode: 'adaptive' | 'normal' })[];
+  legacyOrphanKeys: string[];
+}
+export function partitionLivePairs(candidates: readonly LiveCandidate[], livePairs: readonly string[]): LivePairPartitions {
+  const liveSet = new Set(livePairs);
+  const active: (LiveCandidate & { mode: 'adaptive' | 'normal' })[] = [];
+  const legacyUnlinked: (LiveCandidate & { mode: 'adaptive' | 'normal' })[] = [];
+  const byKey = new Map<string, LiveCandidate>();
+  for (const item of candidates) {
+    byKey.set(item.key, item);
+    if (!item.enabled) continue;
+    const mode = item.arb ? 'adaptive' : 'normal';
+    if (liveSet.has(item.key)) active.push({ ...item, mode });
+    else legacyUnlinked.push({ ...item, mode });
+  }
+  const legacyOrphanKeys = livePairs.filter(key => {
+    const item = byKey.get(key);
+    return !item || !item.enabled;
+  });
+  return { active, legacyUnlinked, legacyOrphanKeys };
+}
+
+/** 实盘开关面板的整份表单：限额与执行优化一起保存（实盘配对改由统一模式接口联动）。 */
+export interface LiveSwitchForm { limits: LiveLimitsForm; exec: LiveExecForm }
+export const liveSwitchForm = (settings: Pick<LiveSettings, 'limits'>, exec: LiveExecSettings): LiveSwitchForm =>
+  ({ limits: liveLimitsForm(settings.limits), exec: liveExecForm(exec) });
 const formValue = (raw: string): number | string => { const trimmed = numberText(raw), value = Number(trimmed); return trimmed && Number.isFinite(value) ? value : trimmed; };
 const liveFormKey = (form: LiveSwitchForm): string => JSON.stringify([
-  [...new Set(form.pairs)].sort(), LIVE_LIMIT_FIELDS.map(field => formValue(form.limits[field.key])), LIVE_EXEC_FIELDS.map(field => formValue(form.exec[field.key])), form.exec.autoSizeByBalance, form.exec.firstLeg,
+  LIVE_LIMIT_FIELDS.map(field => formValue(form.limits[field.key])), LIVE_EXEC_FIELDS.map(field => formValue(form.exec[field.key])), form.exec.autoSizeByBalance, form.exec.firstLeg,
 ]);
 /** 两份表单代表的设置是否相同（配对不计顺序，「100」与「100.0」相同）。 */
 export const sameLiveForm = (a: LiveSwitchForm, b: LiveSwitchForm): boolean => liveFormKey(a) === liveFormKey(b);

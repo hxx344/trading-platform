@@ -28,7 +28,7 @@ import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/va
 import { ORDER_BENCH_HISTORY_KEY, summarizeBenchProbes } from '../src/varlighter/order-bench.ts';
 import { LiveKeysError, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { cloidOf, type VenueTrader } from '../src/varlighter/orders.ts';
-import { DEFAULT_LIVE_EXEC, LIVE_EXEC_KEY, LIVE_SKIP_STATS_KEY, type LiveLeg, type LiveOrderTelemetry, type LivePosition } from '../src/varlighter/live.ts';
+import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, type LiveLeg, type LiveOrderTelemetry, type LivePosition } from '../src/varlighter/live.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4733' } } });
@@ -171,6 +171,7 @@ const now = Date.now();
   };
   store.setState(SETTINGS_KEY, settings, now);
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'], clipUsd: 500, maxPairNotionalUsd: 1500, maxClipsPerPair: 3 }, now);
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: ['lighter:NVDA|entropy:NVDA', 'xyz:NVDA|entropy:NVDA'] }, now);
   // 详情页的实盘成交（第 18 节）：没有 Var 腿的配对按回测结果写成已结束的实盘持仓，带策略读数。
   for (const [key, params] of Object.entries(symbols)) {
     if (key.includes('var:')) continue;

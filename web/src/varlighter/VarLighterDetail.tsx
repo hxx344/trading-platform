@@ -1,7 +1,8 @@
 // 标的详情页签：价差走势与基线、分时段统计与建议阈值、参数（回测与保存）、下单预演、该标的的实盘成交（v0.112.0 起没有模拟盘）。
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, CircleAlert, LoaderCircle, Play, Save } from 'lucide-react';
 import { api } from '../api.ts';
+import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveTradeView } from '../../../src/varlighter/views.ts';
@@ -9,7 +10,7 @@ import type { BacktestView, ScalpView, StateView, SymbolView } from '../../../sr
 import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, stampText, useWrite } from './parts.tsx';
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
-  chartRows, directionLabel, duration, fundingAnnual, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type SymbolForm,
+  chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
   SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm, scalpLegs, type ScalpForm,
 } from './varlighter-form.ts';
 
@@ -17,7 +18,7 @@ const RANGES: readonly { hours: number; label: string }[] = [{ hours: 6, label: 
 
 export function VarLighterDetail({ view, symbol, onChanged, onExpired }: { view: StateView; symbol: string | null; onChanged: () => Promise<void>; onExpired: () => void }) {
   // 没指定标的时先看已启用的，再看离入场最近的。
-  const fallback = useMemo(() => view.rows.find(row => row.enabled)?.key ?? [...view.rows].sort((a, b) => (signal(b)?.gap ?? -1e9) - (signal(a)?.gap ?? -1e9))[0]?.key ?? null, [view.rows]);
+  const fallback = useMemo(() => view.rows.find(row => row.enabled || row.arb)?.key ?? [...view.rows].sort((a, b) => (signal(b)?.gap ?? -1e9) - (signal(a)?.gap ?? -1e9))[0]?.key ?? null, [view.rows]);
   const chosen = symbol ?? fallback;
   const [hours, setHours] = useState(24);
   const live = useLiveResource<SymbolView>(`${VARLIGHTER_BASE}/symbol?symbol=${encodeURIComponent(chosen ?? '')}&hours=${hours}`, { intervalMs: 60_000, timeoutMs: 30_000, enabled: chosen !== null, onExpired });
@@ -90,16 +91,23 @@ function StatsPanel({ data }: { data: SymbolView }) {
 }
 
 function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateView; onChanged: () => Promise<void> }) {
+  const dialog = useDialogGuard();
   const [form, setForm] = useState<SymbolForm>(() => symbolForm(data.params));
   const [loadedFor, setLoadedFor] = useState(data.key);
   const [btHours, setBtHours] = useState(168);
   const [result, setResult] = useState<BacktestView | null>(null);
   const write = useWrite(), clearMessage = write.clear;
+  const writeBusyRef = useRef(write.busy);
+  writeBusyRef.current = write.busy;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const stateRow = view.rows.find(item => item.key === data.key);
+  const enabledNow = view.settings.symbols[data.key]?.enabled ?? stateRow?.enabled ?? false;
   // 换标的时用该标的已保存的参数重填，回测结果清空。
   useEffect(() => { if (loadedFor !== data.key) { setForm(symbolForm(data.params)); setLoadedFor(data.key); setResult(null); clearMessage(); } }, [data.key, data.params, loadedFor, clearMessage]);
-  const parsed = symbolRequest(form);
+  const parsed = symbolRequest({ ...form, enabled: enabledNow });
   // 两边都经 symbolRequest 规整（字段顺序一致），否则服务端字段顺序不同会一直显示“有未保存的修改”。
-  const savedParsed = symbolRequest(symbolForm(data.params));
+  const savedParsed = symbolRequest({ ...symbolForm(data.params), enabled: enabledNow });
   const saved = parsed.ok && savedParsed.ok && JSON.stringify(savedParsed.value) === JSON.stringify(parsed.value);
   const set = (patch: Partial<SymbolForm>) => setForm(current => ({ ...current, ...patch }));
   const runBacktest = () => {
@@ -108,20 +116,95 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
     void write.run('backtest', () => api<BacktestView>(`${VARLIGHTER_BASE}/backtest`, { body: body.value, timeoutMs: 125_000 }), value => { setResult(value); return `回测完成：${value.summary.trades} 笔，净 ${signedUsd(value.summary.netUsd)}`; });
   };
   const auto = data.auto, recommended = auto.params;
+  const varPair = isVarPair(data);
+  const currentMode = pairStrategyMode({ enabled: enabledNow, arb: stateRow?.arb });
+  const legacyUnlinked = isLegacyUnlinked({
+    key: data.key,
+    a: data.a,
+    b: data.b,
+    enabled: enabledNow,
+    arb: stateRow?.arb,
+  }, view.trading.pairs);
+  const changeMode = async (targetMode: PairStrategyMode) => {
+    if (writeBusyRef.current !== null || (targetMode === currentMode && !(legacyUnlinked && targetMode !== 'off'))) return;
+    if (data.identity === 'mismatch' && targetMode !== 'off') return;
+    if (varPair && targetMode === 'adaptive') return;
+    const label = `${data.symbol}（${venueShort(data.a.venue)}↔${venueShort(data.b.venue)}）`;
+    const baseRevision = viewRef.current.settings.revision;
+    const liveOnBefore = viewRef.current.trading.on;
+    const confirmOpts = pairModeConfirmOptions({
+      label,
+      targetMode,
+      currentMode,
+      varPair,
+      identity: data.identity,
+      eligible: data.eligible,
+      liveOn: liveOnBefore,
+      wasInLive: viewRef.current.trading.pairs.includes(data.key),
+    });
+    if (confirmOpts) {
+      const ok = await dialog.confirm(confirmOpts.message, {
+        title: confirmOpts.title,
+        confirmLabel: confirmOpts.confirmLabel,
+        tone: confirmOpts.tone,
+      });
+      if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
+      if (viewRef.current.trading.on !== liveOnBefore) {
+        void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+        return;
+      }
+    }
+    void write.run('mode', async () => {
+      await api(`${VARLIGHTER_BASE}/pair-mode`, {
+        body: pairModeBody(data.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }),
+      });
+      await onChanged().catch(() => {});
+    }, () => targetMode === 'off' ? `${label} 已停用` : `${label} 模式已切换`);
+  };
   const save = () => {
-    if (!parsed.ok) return;
-    void write.run('save', async () => { await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(view.settings, { symbol: { symbol: data.key, params: parsed.value } }) }); await onChanged().catch(() => {}); },
-      () => { return auto.on ? '参数已保存；自动配置开着，入场、出场、止损与最长持有仍用推荐值' : '参数已保存，策略从下一个样本起按新参数运行'; });
+    const snapSettings = viewRef.current.settings;
+    const snapEnabled = snapSettings.symbols[data.key]?.enabled ?? viewRef.current.rows.find(item => item.key === data.key)?.enabled ?? false;
+    const bodyParams = symbolRequest({ ...form, enabled: snapEnabled });
+    if (!bodyParams.ok) return;
+    void write.run('save', async () => {
+      await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(snapSettings, { symbol: { symbol: data.key, params: bodyParams.value } }) });
+      await onChanged().catch(() => {});
+    }, () => { return auto.on ? '参数已保存；自动配置开着，入场、出场、止损与最长持有仍用推荐值' : '参数已保存，策略从下一个样本起按新参数运行'; });
   };
   const setAuto = (on: boolean) => {
-    void write.run('auto', async () => { await api(`${VARLIGHTER_BASE}/settings`, { body: autoBody(view.settings, data.key, on) }); await onChanged().catch(() => {}); },
+    void write.run('auto', async () => { await api(`${VARLIGHTER_BASE}/settings`, { body: autoBody(viewRef.current.settings, data.key, on) }); await onChanged().catch(() => {}); },
       () => { return on ? '已改用自动配置：新开的仓按推荐的入场、出场、止损与最长持有，推荐值随行情更新' : '已关闭自动配置，按下面保存的参数运行'; });
   };
+  const modeOptions: { id: PairStrategyMode; label: string }[] = varPair
+    ? [{ id: 'off', label: '关' }, { id: 'normal', label: '仅采集' }]
+    : [{ id: 'off', label: '关' }, { id: 'adaptive', label: '自适应' }, { id: 'normal', label: '普通' }];
   return <section className="panel" aria-label="参数与回测">
     <div className="panel-heading"><h2>参数与回测</h2><span className="muted">{saved ? '与已保存参数一致' : '有未保存的修改'}</span></div>
-    {view.rows.find(item => item.key === data.key)?.arb ? <div className="vl-actions vl-pause"><Callout tone="info">该配对当前由 <a href={varLighterHref('arb')}>自适应套利</a> 接管运行（实盘按自适应参数与切片控制），下方参数仅作固定参数回测与备用。</Callout></div> : null}
+    <div className="vl-detail-mode" aria-label="策略模式">
+      <span>当前策略模式</span>
+      {data.identity === 'mismatch' && currentMode === 'off'
+        ? <span className="vl-warn">两边合约规格不同，不能启用</span>
+        : <div className="vl-seg vl-mode-seg" role="group" aria-label="策略模式切换">
+            {modeOptions.map(opt => (
+              <button
+                key={opt.id}
+                type="button"
+                className={currentMode === opt.id ? `is-${opt.id}` : undefined}
+                aria-pressed={currentMode === opt.id}
+                disabled={write.busy !== null}
+                onClick={() => void changeMode(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>}
+      {legacyUnlinked
+        ? <span className="vl-warn">尚未纳入实盘 · <button type="button" className="vl-inline-link" disabled={write.busy !== null} onClick={() => void changeMode(currentMode)}>纳入实盘</button></span>
+        : <small>{varPair ? '含 Var 腿不上实盘，仅采集与回测' : '与价差总览同步；启用时自动同步实盘白名单'}</small>}
+    </div>
+    {stateRow?.arb ? <div className="vl-actions vl-pause"><Callout tone="info">该配对当前处于 <a href={varLighterHref('arb')}>自适应套利</a> 模式（实盘按自适应参数与切片控制），下方参数仅作固定参数回测与切换为普通模式后的备用。</Callout></div> : null}
     <div className={`vl-auto${auto.on ? ' on' : ''}`} aria-label="自动配置">
-      <label><input type="checkbox" checked={auto.on} disabled={write.busy !== null} onChange={event => setAuto(event.target.checked)} />自动配置<Badge tone={auto.on ? recommended && data.params.enabled ? 'info' : 'warn' : ''}>{auto.on ? !recommended ? '等待样本' : data.params.enabled ? '使用中' : '已选用 · 配对未启用' : '未使用'}</Badge></label>
+      <label><input type="checkbox" checked={auto.on} disabled={write.busy !== null} onChange={event => setAuto(event.target.checked)} />自动配置<Badge tone={auto.on ? recommended && enabledNow ? 'info' : 'warn' : ''}>{auto.on ? !recommended ? '等待样本' : enabledNow ? '使用中' : '已选用 · 配对未启用' : '未使用'}</Badge></label>
       {recommended ? <>
         <dl>{SYMBOL_FIELDS.filter(field => AUTO_FIELDS.includes(field.key as (typeof AUTO_FIELDS)[number])).map(field => <div key={field.key}><dt>{field.label}</dt><dd>{recommended[field.key as (typeof AUTO_FIELDS)[number]]} {field.unit}</dd></div>)}</dl>
         <p>{auto.on ? '策略按这组推荐值运行' : '当前的推荐值'}：按{auto.regime ? REGIME_LABELS[auto.regime] : ''}最近 {auto.samples.toLocaleString()} 个样本的偏离、往返买卖价差与回归快慢，加上当前的滑点、手续费和最低预期净利算出，{age(auto.at, view.now)}更新，约每 10 分钟重算。名义金额、冷却、时段与方向仍用下面保存的值。
@@ -137,8 +220,6 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
       onChange={event => set({ regimes: event.target.checked ? [...form.regimes, regime] : form.regimes.filter(item => item !== regime) })} />{REGIME_LABELS[regime]}</label>)}</div>
     <div className="vl-options"><b>方向</b>{ALL_DIRECTIONS.map(direction => <label key={direction}><input type="checkbox" checked={form.directions.includes(direction)}
       onChange={event => set({ directions: event.target.checked ? [...form.directions, direction] : form.directions.filter(item => item !== direction) })} />{directionLabel(direction, data.a.venue, data.b.venue)}</label>)}</div>
-    <div className="vl-options"><label><input type="checkbox" checked={form.enabled} disabled={!data.eligible && !form.enabled} onChange={event => set({ enabled: event.target.checked })} />启用该标的的策略（实盘总开关打开、实盘准备页勾选后才下真实订单）</label>
-      {!data.eligible ? <span className="vl-warn">规格确认后才能启用</span> : null}</div>
     <div className="vl-actions">
       <label className="vl-field">回测范围<select value={btHours} onChange={event => setBtHours(Number(event.target.value))}>{BACKTEST_HOURS.map(value => <option key={value} value={value}>最近 {value / 24} 天</option>)}</select></label>
       <button type="button" className="button secondary" disabled={!parsed.ok || write.busy !== null} onClick={runBacktest}>{write.busy === 'backtest' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}按表单参数回测</button>

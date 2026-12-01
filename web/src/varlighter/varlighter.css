@@ -138,6 +138,23 @@ a.vl-symbol:hover{color:var(--accent)}
   .vl-events li{grid-template-columns:minmax(0,1fr);gap:2px}
 }
 
+/* 总览「策略模式」三态切换、实盘活跃配对摘要、详情页顶部切换与示波器条展开控制 */
+.vl-mode-seg button{min-height:24px;padding:0 8px;font-size:.75rem;cursor:pointer}
+.vl-mode-seg button:disabled{cursor:not-allowed;opacity:.55}
+.vl-mode-seg button.is-off[aria-pressed=true]{background:var(--surface-3);color:var(--text-secondary)}
+.vl-mode-seg button.is-adaptive[aria-pressed=true]{background:var(--accent-subtle);color:var(--accent)}
+.vl-mode-seg button.is-normal[aria-pressed=true]{background:var(--emerald-soft);color:var(--emerald)}
+.vl-mode-badges{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px}
+.vl-inline-link{background:none;border:0;padding:0;color:var(--accent);font:inherit;font-size:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.vl-inline-link:disabled{opacity:.55;cursor:not-allowed}
+.vl-live-active-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:12px 14px 0}
+.vl-live-active-head .vl-live-sub{padding:0}
+.vl-live-pairname{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1 1 200px;min-width:0;font-size:.8125rem}
+.vl-detail-mode{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:12px 14px 0;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-1);font-size:.8125rem}
+.vl-detail-mode>span:first-child{color:var(--text-secondary);font-weight:600}
+.vl-detail-mode small{color:var(--text-tertiary);font-size:.75rem}
+.vl-arb-rail-toggle{padding:4px 10px;border:1px dashed var(--surface-5);border-radius:var(--radius-sm);background:transparent;color:var(--text-secondary);font-size:.75rem;cursor:pointer}
+.vl-arb-rail-toggle:hover{border-color:var(--accent);color:var(--accent)}
 /* 价差总览的简洁视图：读数卡强调、行高亮、距开仓进度条、买卖方向标签、指标说明 */
 [data-varlighter] .vl-metric strong{font-size:1.25rem}
 .vl-metric.accent{border-color:var(--emerald);background:var(--emerald-soft)}

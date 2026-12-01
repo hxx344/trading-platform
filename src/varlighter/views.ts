@@ -24,6 +24,17 @@ import type { AutoParams, ClosedTrade, Direction, GlobalParams, Position, Symbol
  * pairs 是手动配对（实盘准备页「配对管理」）。auto 是用自动配置的配对键（v0.93.0）：入场、出场、止损与最长持有按近期统计的推荐值，
  * symbols 里保存的这四项留作关掉自动配置后的值。放在 symbols 外面，旧版本读参数时会忽略它（回退后这些配对按保存的参数运行）。
  */
+export type PairStrategyMode = 'off' | 'normal' | 'adaptive';
+export interface PairModeResult {
+  symbol: string;
+  mode: PairStrategyMode;
+  confirmed: boolean;
+  liveSynced: boolean;
+  settingsRevision: number;
+  arbEnabled: boolean;
+  arbPairs: string[];
+  livePairs: string[];
+}
 export interface Settings { revision: number; global: GlobalParams; symbols: Record<string, SymbolParams>; confirmed: string[]; combos: Combo[]; pairs: CustomPair[]; auto: string[] }
 /** 一个配对的自动配置：on 为是否在用；params 是当前的推荐值，算不出时为 null、reason 写原因；at 是所用统计的计算时刻，regime、samples 是所用统计的时段与样本数。 */
 export interface AutoView { on: boolean; params: AutoParams | null; reason: string | null; at: number | null; regime: Regime | null; samples: number }
@@ -103,10 +114,12 @@ export interface StateRow {
   /** 两腿手续费（基点，手动值或目录费率）；取不到为 null（不开仓）。 */ aFeeBps: number | null; bFeeBps: number | null;
   /** v0.114.0 起；旧服务没有这个字段。 */ gate?: GateView | null;
   /** 已纳入自适应套利且模块启用时为 true（v0.142.0 起）。 */ arb?: boolean;
+  /** 自适应模式下 Rich / Cheap 双方向入场偏离与当前是否就绪（v0.145.0 起）。 */
+  entryBpsRich?: number | null; entryBpsCheap?: number | null; arbReady?: boolean;
   /** 基线还在后台预热（服务刚启动或刚改了基线窗口）：baseline 暂时为 null，不是样本不足。v0.114.0 起。 */ baselineWarming?: boolean;
 }
 export interface OrphanRow {
-  key: string; a: LegRef | null; b: LegRef | null; venue: VenueId | null; venueName: string; symbol: string; reason: string; enabled: boolean; lastSampleAt: number | null;
+  key: string; a: LegRef | null; b: LegRef | null; venue: VenueId | null; venueName: string; symbol: string; reason: string; enabled: boolean; arb?: boolean; lastSampleAt: number | null;
   position: PositionSummary | null;
 }
 export interface RecordingView extends RecordStats {

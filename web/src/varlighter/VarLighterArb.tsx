@@ -13,10 +13,10 @@ import { ArbAdaptivePanel, ArbBacktestTraceChart, ArbMiniSpark } from './ArbAdap
 import { Badge, EquityChart, Metric, useWrite } from './parts.tsx';
 import {
   ARB_ADVANCED_KEYS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
-  followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates, toggleArbPair,
+  followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm,
 } from './varlighter-arb-form.ts';
-import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_BASE, age, bps, pairLabel, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
+import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
 
 const ARB_PATH = `${VARLIGHTER_BASE}/arb`;
 const ARB_REFRESH_MS = 5_000;
@@ -43,11 +43,11 @@ export function VarLighterArb({
   const data = live.data;
   const dialog = useDialogGuard();
   const write = useWrite();
+  const modeWrite = useWrite();
   const comboWrite = useWrite();
-  const [filter, setFilter] = useState<ArbCandidateFilter>('all');
+  const [filter, setFilter] = useState<ArbCandidateFilter>('selected');
   const [query, setQuery] = useState('');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [syncLivePairs, setSyncLivePairs] = useState(true);
   const [advOpen, setAdvOpen] = useState(false);
   const [btSymbol, setBtSymbol] = useState('');
   const [btHours, setBtHours] = useState(72);
@@ -70,13 +70,18 @@ export function VarLighterArb({
   }, []);
   const vizPanelRef = useRef<HTMLDivElement | null>(null);
   const btWrite = useWrite();
+  const stateViewRef = useRef(stateView);
+  stateViewRef.current = stateView;
+  const dataRef = useRef(data);
+  dataRef.current = data;
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
-  const parsedRef = useRef<ReturnType<typeof parseArbConfigForm> | null>(null);
+  const modeBusyRef = useRef(modeWrite.busy);
+  modeBusyRef.current = modeWrite.busy;
   const formRef = useRef<ArbConfigForm | null>(null);
 
   const savedConfig = data?.config ?? null;
-  const savedText = savedConfig ? JSON.stringify(savedConfig) : '';
+  const savedText = savedConfig ? JSON.stringify(arbConfigForm(savedConfig)) : '';
   const [formState, setFormState] = useState<{ text: string; base: ArbConfigForm; form: ArbConfigForm; diverged: boolean } | null>(() =>
     savedConfig ? { text: savedText, base: arbConfigForm(savedConfig), form: arbConfigForm(savedConfig), diverged: false } : null,
   );
@@ -108,13 +113,15 @@ export function VarLighterArb({
     });
     setSelectedVizKey(prev => {
       if (prev && data.candidates.some(c => c.key === prev)) return prev;
-      const preferred = data.candidates.find(c => c.arbSelected && c.adaptive?.ready)
-        ?? data.candidates.find(c => c.arbSelected)
+      const activeFirst = data.config.enabled ? data.candidates.find(c => c.arbSelected && c.adaptive?.ready) : undefined;
+      const activeAny = data.config.enabled ? data.candidates.find(c => c.arbSelected) : undefined;
+      const preferred = activeFirst
+        ?? activeAny
         ?? data.candidates.find(c => c.adaptive?.ready)
         ?? data.candidates[0]!;
       return preferred.key;
     });
-  }, [data?.candidates]);
+  }, [data?.candidates, data?.config.enabled]);
 
   const errors = formState ? arbFieldErrors(formState.form) : {};
   const hasAdvErrors = hasArbErrorsIn(errors, ARB_ADVANCED_KEYS);
@@ -138,9 +145,7 @@ export function VarLighterArb({
 
   const dirty = !sameArbForm(form, base);
   const parsed = parseArbConfigForm(form);
-  parsedRef.current = parsed;
   formRef.current = form;
-  const supportsSync = data.liveMaxOpen !== undefined;
   const visible = arbVisibleFields(form.openMode, errors);
   const conflicts = arbLimitConflicts(form, {
     perTradeUsd: data.livePerTradeUsd,
@@ -148,36 +153,23 @@ export function VarLighterArb({
     slippageBps: data.liveSlippageBps,
   });
   const advErrors = ARB_ADVANCED_KEYS.filter(key => Boolean(errors[key])).length;
-  const savedUnlinked = data.candidates.filter(c => c.arbSelected && !c.liveSelected);
-  const draftUnlinked = data.candidates.filter(c => (parsed.ok ? parsed.value.pairs.includes(c.key) : c.arbSelected) && !c.liveSelected);
-  const needsSync = supportsSync && syncLivePairs && parsed.ok && parsed.value.enabled && draftUnlinked.length > 0;
-  const sortedCandidates = sortArbCandidates(data.candidates, query, filter);
+  const activeSelectedCount = data.config.enabled ? data.candidates.filter(c => c.arbSelected).length : 0;
+  const savedUnlinked = data.config.enabled ? data.candidates.filter(c => c.arbSelected && !c.liveSelected) : [];
+  const dormantPairs = !data.config.enabled && data.config.pairs.length > 0 ? data.config.pairs : [];
+  const sortedCandidates = sortArbCandidates(data.candidates, query, filter, data.config.enabled);
 
-  const saveConfig = async () => {
+  const saveConfig = () => {
     if (!parsed.ok || writeBusyRef.current !== null) return;
-    const confirmedValue = parsed.value;
-    const confirmedText = JSON.stringify(confirmedValue);
-    const confirmedForm = form;
-    const newLivePairs = supportsSync && syncLivePairs && data.liveOn && confirmedValue.enabled
-      ? confirmedValue.pairs.filter(key => { const row = data.candidates.find(item => item.key === key); return !row?.liveSelected; })
-      : [];
-    if (newLivePairs.length > 0) {
-      const names = newLivePairs.map(key => `${pairLabel(key).symbol}（${pairLabel(key).short}）`).join('、');
-      if (!await dialog.confirm(`实盘总开关已打开，保存将把新增配对同步纳入实盘白名单并按自适应信号下真实订单：${names}。确认保存？`, { title: '确认同步到实盘白名单', confirmLabel: '确认保存并同步', tone: 'danger' })) return;
-      if (!dialog.isAlive() || writeBusyRef.current !== null) return;
-      const latestParsed = parsedRef.current;
-      if (!latestParsed?.ok || JSON.stringify(latestParsed.value) !== confirmedText) {
-        void dialog.alert('参数在确认期间已修改，请核对后再试', { title: '配置已变更', tone: 'warning' });
-        return;
-      }
-    }
-    const submittedForm = formRef.current ?? confirmedForm;
-    const payload = supportsSync ? { ...confirmedValue, syncLivePairs } : confirmedValue;
+    const submittedForm = formRef.current ?? form;
     void write.run(
       'save',
-      () => api<ArbConfig>(`${ARB_PATH}/config`, { body: payload }),
+      async () => {
+        const savedCfg = await api<ArbConfig>(`${ARB_PATH}/config`, { body: parsed.value });
+        await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
+        return savedCfg;
+      },
       savedCfg => {
-        const nextBase = arbConfigForm(savedCfg), nextText = JSON.stringify(savedCfg);
+        const nextBase = arbConfigForm(savedCfg), nextText = JSON.stringify(nextBase);
         setFormState(prev => {
           if (!prev) return { text: nextText, base: nextBase, form: nextBase, diverged: false };
           const editedInFlight = !sameArbForm(prev.form, submittedForm);
@@ -189,28 +181,76 @@ export function VarLighterArb({
           };
         });
         setHydratedSparks({});
-        void Promise.all([live.refresh(), onStateChanged()]);
-        const syncHint = supportsSync && syncLivePairs ? (savedCfg.enabled ? '，已同步实盘白名单' : '，模块未启用未新增白名单') : '';
-        return `自适应套利参数已保存（${savedCfg.enabled ? '已启用' : '已关闭'}，入选 ${savedCfg.pairs.length} 个配对${syncHint}）`;
+        return `自适应套利参数已保存（${savedCfg.enabled ? `当前运行 ${savedCfg.pairs.length} 对` : '当前未启用任何配对'}）`;
       },
     );
   };
 
+  const changePairMode = async (row: ArbCandidateView, targetMode: 'adaptive' | 'off') => {
+    if (modeBusyRef.current !== null) return;
+    const currentMode = pairStrategyMode({ enabled: row.strategyEnabled, arb: dataRef.current?.config.enabled && row.arbSelected });
+    const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
+    const baseRevision = stateViewRef.current.settings.revision;
+    const liveOnBefore = dataRef.current?.liveOn ?? false;
+    const confirmOpts = pairModeConfirmOptions({
+      label,
+      targetMode,
+      currentMode,
+      varPair: false,
+      identity: row.identity,
+      eligible: row.eligible,
+      liveOn: liveOnBefore,
+      wasInLive: row.liveSelected,
+    });
+    if (confirmOpts) {
+      const ok = await dialog.confirm(confirmOpts.message, {
+        title: confirmOpts.title,
+        confirmLabel: confirmOpts.confirmLabel,
+        tone: confirmOpts.tone,
+      });
+      if (!ok || !dialog.isAlive() || modeBusyRef.current !== null) return;
+      if ((dataRef.current?.liveOn ?? false) !== liveOnBefore) {
+        void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+        return;
+      }
+    }
+    void modeWrite.run(
+      `mode:${row.key}`,
+      async () => {
+        await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }) });
+        await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
+      },
+      () => targetMode === 'adaptive' ? `${label} 已启用自适应套利并同步实盘白名单` : `${label} 已停用并移出实盘白名单`,
+    );
+  };
+
+  const clearDormantPairs = () => {
+    if (modeBusyRef.current !== null) return;
+    void modeWrite.run(
+      'clear-dormant',
+      async () => {
+        await api(`${ARB_PATH}/config`, { body: { enabled: false, pairs: [] } });
+        await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
+      },
+      () => '已清理旧版未启用的自适应配对列表',
+    );
+  };
+
   const enableXyzCombo = () => {
-    const nextCombos = [...new Set([...stateView.settings.combos, 'xyz|entropy'])] as typeof stateView.settings.combos;
+    const nextCombos = [...new Set([...stateViewRef.current.settings.combos, 'xyz|entropy'])] as typeof stateView.settings.combos;
     void comboWrite.run(
       'combo',
-      () => api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(stateView.settings, { combos: nextCombos }) }),
-      () => {
-        void Promise.all([live.refresh(), onStateChanged()]);
-        return '已开启 XYZ ↔ Entropy 自动配对组合';
+      async () => {
+        await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(stateViewRef.current.settings, { combos: nextCombos }) });
+        await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
+      () => '已开启 XYZ ↔ Entropy 自动配对组合',
     );
   };
 
   const runBacktest = (targetSymbol: string) => {
     if (!targetSymbol || !parsed.ok) return;
-    const submittedConfig = parsed.value;
+    const submittedConfig: ArbConfig = { ...parsed.value, enabled: true, pairs: [targetSymbol] };
     setBtSymbol(targetSymbol);
     void btWrite.run(
       'backtest',
@@ -245,11 +285,22 @@ export function VarLighterArb({
     ) : null}
 
     {data.config.enabled && !data.liveOn ? (
-      <Callout tone="warning">自适应套利开关已打开，但全局「实盘总开关」关闭，目前仅计算参数与观察信号。请前往 <a href={varLighterHref('ready')}>实盘准备</a> 打开实盘总开关。</Callout>
+      <Callout tone="warning">已有 {activeSelectedCount} 个自适应配对处于运行中，但全局「实盘总开关」关闭，目前仅计算参数与观察信号。请前往 <a href={varLighterHref('ready')}>实盘准备</a> 打开实盘总开关。</Callout>
     ) : null}
 
-    {data.config.enabled && data.liveOn && savedUnlinked.length ? (
-      <Callout tone="warning">有 {savedUnlinked.length} 个已入选配对尚未加入实盘白名单（{savedUnlinked.map(item => item.symbol).join('、')}），保存时勾选下方「同步到实盘白名单」或前往 <a href={varLighterHref('ready')}>实盘准备</a> 勾选。</Callout>
+    {savedUnlinked.length ? (
+      <Callout tone="warning">
+        检测到旧版遗留配置：有 {savedUnlinked.length} 个自适应配对尚未加入实盘白名单（{savedUnlinked.map(item => item.symbol).join('、')}）。请在下方点击「纳入实盘」或在 <a href={varLighterHref('overview')}>价差总览</a> 重新切换。
+      </Callout>
+    ) : null}
+
+    {dormantPairs.length ? (
+      <Callout tone="info">
+        检测到旧版停用前保留的 {dormantPairs.length} 个历史自适应配对（当前未启用、不会开仓）。
+        <div className="vl-live-inline">
+          <button type="button" className="button secondary" disabled={modeWrite.busy !== null} onClick={clearDormantPairs}>清理旧历史列表</button>
+        </div>
+      </Callout>
     ) : null}
 
     {data.hlSharedMargin ? (
@@ -287,14 +338,10 @@ export function VarLighterArb({
         <span className="muted">P90/95 分位数 + 成本底线 + 资金费倾斜 + EMA 平滑（0 挂单，仅保护 IOC）</span>
       </div>
       <div className="vl-arb-toggles">
-        <label className="vl-live-checkrow">
-          <input
-            type="checkbox"
-            checked={form.enabled}
-            onChange={e => setForm(v => ({ ...v, enabled: e.target.checked }))}
-          />
-          <span>启用自适应套利模块</span>
-        </label>
+        <span className="vl-arb-mode">
+          <Badge tone={activeSelectedCount > 0 ? 'info' : ''}>{activeSelectedCount > 0 ? `已启用 ${activeSelectedCount} 对` : '暂无启用配对'}</Badge>
+          <small>在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对设为「自适应」即可启停，实盘白名单自动同步</small>
+        </span>
         <label className="vl-live-checkrow">
           <input
             type="checkbox"
@@ -303,16 +350,6 @@ export function VarLighterArb({
           />
           <span>拦截非 growthMode 10× 费率合约（如 GOLD 等未开减费标的）</span>
         </label>
-        {supportsSync ? (
-          <label className="vl-live-checkrow">
-            <input
-              type="checkbox"
-              checked={syncLivePairs}
-              onChange={e => setSyncLivePairs(e.target.checked)}
-            />
-            <span>保存时同步配对到实盘白名单</span>
-          </label>
-        ) : null}
         <label className="vl-arb-mode">
           <span>开仓执行方式</span>
           <select value={form.openMode} onChange={e => setForm(v => ({ ...v, openMode: e.target.value as ArbConfig['openMode'] }))}>
@@ -381,9 +418,9 @@ export function VarLighterArb({
       ) : null}
 
       <div className="vl-actions">
-        <button type="button" className="button primary" disabled={!parsed.ok || (!dirty && !needsSync) || write.busy !== null} onClick={() => void saveConfig()}>
+        <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={saveConfig}>
           {write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
-          {dirty ? `保存套利设置（已选 ${form.pairs.length} 对）` : needsSync ? '同步实盘白名单' : '参数已同步'}
+          {dirty ? '保存自适应调参' : '参数已同步'}
         </button>
         {dirty ? (
           <button type="button" className="button secondary" disabled={write.busy !== null} onClick={resetDraft}>
@@ -404,6 +441,7 @@ export function VarLighterArb({
         livePerTradeUsd={data.livePerTradeUsd}
         liveSlippageBps={data.liveSlippageBps}
         regimeNames={data.regimeNames}
+        arbEnabled={data.config.enabled}
         onExpired={onExpired}
         onSparkHydrated={handleSparkHydrated}
       />
@@ -411,31 +449,26 @@ export function VarLighterArb({
 
     <section className="panel" aria-label="自适应配对面板">
       <div className="panel-heading">
-        <h2>配对自适应面板</h2>
-        <span className="muted">展示双实时行情流配对；勾选后点击保存即可生效{supportsSync ? '（已选白名单同步）' : <>，并确保在 <a href={varLighterHref('ready')}>实盘准备</a> 勾选对应实盘配对</>}</span>
+        <h2>自适应配对</h2>
+        <span className="muted">默认仅看已启用自适应套利的配对；可切「全部候选」预览参数或回测，主选币入口在 <a href={varLighterHref('overview')}>价差总览</a></span>
       </div>
       <div className="vl-toolbar">
         <div className="vl-seg" role="group" aria-label="配对筛选">
-          <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部（{data.candidates.length}）</button>
-          <button type="button" aria-pressed={filter === 'selected'} onClick={() => setFilter('selected')}>已入选（{data.candidates.filter(c => c.arbSelected).length}）</button>
+          <button type="button" aria-pressed={filter === 'selected'} onClick={() => setFilter('selected')}>已启用自适应（{activeSelectedCount}）</button>
+          <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部候选（{data.candidates.length}）</button>
           <button type="button" aria-pressed={filter === 'xyz'} onClick={() => setFilter('xyz')}>含 XYZ</button>
         </div>
         <label>搜索<input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="代码 / 名称" /></label>
         <span className="grow" />
-        {dirty || needsSync ? (
-          <button type="button" className="button primary" disabled={!parsed.ok || write.busy !== null} onClick={() => void saveConfig()}>
-            {write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
-            {dirty ? `保存配对选择（${form.pairs.length}）` : '同步实盘白名单'}
-          </button>
-        ) : null}
+        <span className="muted">{sortedCandidates.length} / {data.candidates.length}</span>
       </div>
+      {modeWrite.message ? <div className="vl-actions vl-pause"><Callout tone={modeWrite.message.tone}>{modeWrite.message.text}</Callout></div> : null}
 
       {sortedCandidates.length ? (
         <div className="vl-table vl-arb-cand-table">
           <table>
             <thead>
               <tr>
-                <th>入选</th>
                 <th>标的 · 两腿</th>
                 <th className="num">当前偏离 / 基线</th>
                 <th className="num">自适应入场 · 出场</th>
@@ -447,7 +480,7 @@ export function VarLighterArb({
             </thead>
             <tbody>
               {sortedCandidates.map(row => {
-                const checked = form.pairs.includes(row.key);
+                const activeArb = data.config.enabled && row.arbSelected;
                 const adapt = row.adaptive;
                 const carry = arbFundingCarryBpsPerHour(row.aFundingHourly, row.bFundingHourly);
                 const aGrowth = growthModeLabel(row.a.growthMode);
@@ -464,25 +497,16 @@ export function VarLighterArb({
                     : <Badge tone={adapt.blockedReason?.includes('growthMode') ? 'bad' : 'warn'}>受阻</Badge>;
                 return (
                   <Fragment key={row.key}>
-                    <tr className={checked ? 'vl-hit' : undefined}>
-                      <td>
-                        <label className={`vl-check${checked ? ' on' : ''}`}>
-                          <input
-                            type="checkbox"
-                            aria-label={`自适应套利入选 ${row.key}`}
-                            checked={checked}
-                            onChange={e => setForm(v => ({ ...v, pairs: toggleArbPair(v.pairs, row.key, e.target.checked) }))}
-                          />
-                        </label>
-                      </td>
+                    <tr className={activeArb ? 'vl-hit' : undefined}>
                       <td>
                         <a className="vl-symbol" href={varLighterHref('detail', row.key)}>{row.symbol}</a>
                         <Badge>{venueShort(row.a.venue)}↔{venueShort(row.b.venue)}</Badge>
+                        {activeArb ? <Badge tone="info">运行中</Badge> : row.strategyEnabled ? <Badge>普通策略</Badge> : null}
                         {aGrowth.tone === 'bad' || bGrowth.tone === 'bad'
                           ? <Badge tone="bad">10× 费率</Badge>
                           : (aGrowth.tone === 'ok' || bGrowth.tone === 'ok') ? <Badge tone="ok">growth</Badge> : null}
                         {!row.eligible ? <Badge tone="warn">{IDENTITY_LABELS[row.identity]}</Badge> : null}
-                        <small>{row.kindName} · {REGIME_LABELS[row.regime]}{row.liveSelected ? ' · 实盘已勾' : <span className={row.arbSelected ? 'vl-warn' : undefined}> · 实盘未勾</span>}</small>
+                        <small>{row.kindName} · {REGIME_LABELS[row.regime]}{activeArb ? (row.liveSelected ? ' · 已入实盘' : ' · 未入实盘') : ''}</small>
                       </td>
                       <td className="num">
                         {bps(row.richDeviation)} / {bps(row.cheapDeviation)}
@@ -514,11 +538,11 @@ export function VarLighterArb({
                           <span>{row.openClips}/{data.config.maxClipsPerPair} 笔</span>
                           {row.openClips > 0 ? <small>名义 {usd(row.openNotionalUsd, 0)}</small> : null}
                         </div>
-                        <small className={(adapt && !adapt.ready) || (row.arbSelected && !row.liveSelected) ? 'vl-warn' : undefined}>
+                        <small className={(adapt && !adapt.ready) || (activeArb && !row.liveSelected) ? 'vl-warn' : undefined}>
                           {adapt && !adapt.ready
                             ? adapt.blockedReason
-                            : row.arbSelected && !row.liveSelected
-                              ? '尚未同步到实盘白名单（保存时同步或去实盘准备勾选）'
+                            : activeArb && !row.liveSelected
+                              ? '尚未纳入实盘白名单（点「纳入实盘」同步）'
                               : row.gate?.blocker
                                 ? row.gate.blocker
                                 : row.telemetry.sentCount > 0
@@ -528,6 +552,19 @@ export function VarLighterArb({
                       </td>
                       <td>
                         <div className="vl-actions">
+                          {activeArb && !row.liveSelected ? (
+                            <button type="button" className="button primary" disabled={modeWrite.busy !== null} onClick={() => void changePairMode(row, 'adaptive')}>
+                              纳入实盘
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="button secondary"
+                            disabled={modeWrite.busy !== null}
+                            onClick={() => void changePairMode(row, activeArb ? 'off' : 'adaptive')}
+                          >
+                            {activeArb ? '停用' : '启用自适应'}
+                          </button>
                           <button
                             type="button"
                             className={`button ${isInspected ? 'primary' : 'secondary'}`}
@@ -549,7 +586,7 @@ export function VarLighterArb({
                     </tr>
                     {isExpanded && adapt ? (
                       <tr className="vl-arb-detail-row">
-                        <td colSpan={8}>
+                        <td colSpan={7}>
                           <ArbBreakdownDetail row={row} />
                         </td>
                       </tr>
@@ -561,7 +598,12 @@ export function VarLighterArb({
           </table>
         </div>
       ) : (
-        <TableEmpty>当前筛选下没有双实时行情流配对；如尚未开启 XYZ ↔ Entropy，请先在顶部开启。</TableEmpty>
+        <TableEmpty>
+          {filter === 'selected' && !query.trim()
+            ? <>还没有启用自适应套利的配对。请在 <a href={varLighterHref('overview')}>价差总览</a> 将双行情流配对切换为「自适应」，或{' '}
+                <button type="button" className="vl-inline-link" onClick={() => setFilter('all')}>查看全部候选</button> 预览参数与回测。</>
+            : '当前筛选下没有双实时行情流配对；如尚未开启 XYZ ↔ Entropy，请先在顶部开启。'}
+        </TableEmpty>
       )}
     </section>
 

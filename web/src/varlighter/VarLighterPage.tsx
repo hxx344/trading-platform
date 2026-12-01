@@ -19,8 +19,8 @@ import { VarLighterLead } from './VarLighterLead.tsx';
 import { VarLighterOrderBench } from './VarLighterOrderBench.tsx';
 import { VarLighterReady } from './VarLighterReady.tsx';
 import {
-  IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_MODES, OVERVIEW_MODE_KEY, REGIME_LABELS, SIMPLE_SORT_KEYS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, blockedAtEntry, sampleStale, bps, comboShort, gateNote, type GateNote, costBreakdown, directionLabel, directionShort, directionSides, entryProgress, fundingAnnual, matchesCombo, matchesQuery, plain,
-  parseState, quickEnableBody, readOverviewMode, settingsBody, signal, signedUsd, sortRows, tone, usd, varLighterHref, venueShort, type ComboFilter, type OverviewMode, type SortKey, type VarLighterTab,
+  IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_MODES, OVERVIEW_MODE_KEY, REGIME_LABELS, SIMPLE_SORT_KEYS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, blockedAtEntry, sampleStale, bps, comboShort, gateNote, type GateNote, costBreakdown, directionLabel, directionShort, directionSides, entryProgress, fundingAnnual, isLegacyUnlinked, isVarPair, matchesCombo, matchesQuery, overviewRowMatchesEnabled, pairModeBody, pairModeConfirmOptions, pairStrategyMode, plain,
+  parseState, readOverviewMode, signal, signedUsd, sortRows, tone, usd, varLighterHref, venueShort, type ComboFilter, type OverviewMode, type PairStrategyMode, type SortKey, type VarLighterTab,
 } from './varlighter-form.ts';
 
 export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
@@ -39,7 +39,7 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
   const failure = readFailure(live);
   return <div className="vl-page" data-varlighter>
     <header className="wb-heading"><div><h1>DEX 价差</h1>
-      <p>比较同一资产在 Var、Lighter RH、Lighter 主网、Entropy 与 XYZ 上的价格。价差明显偏离平时水平时开仓，回到平时水平后平仓；实盘打开并勾选的配对在两个交易所下真实订单。</p></div>
+      <p>比较同一资产在 Var、Lighter RH、Lighter 主网、Entropy 与 XYZ 上的价格。在「价差总览」为配对选择策略模式（自适应 / 普通），系统会自动同步到实盘清单；实盘总开关打开后按信号下真实订单。</p></div>
       {data ? <Sources view={data} /> : null}</header>
     <nav className="vl-tabs" aria-label="DEX 价差页签">
       {VARLIGHTER_TABS.map(item => <a key={item.id} href={varLighterHref(item.id, item.id === 'detail' ? symbol : null)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
@@ -77,14 +77,19 @@ function VenueChip({ status, now }: { status: VenueStatus; now: number }) {
 }
 
 function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime: number | null; onChanged: () => Promise<void> }) {
+  const dialog = useDialogGuard();
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: 'gap', descending: true });
   const [query, setQuery] = useState('');
   const [onlyEnabled, setOnlyEnabled] = useState(false);
   const [mode, setMode] = useState<OverviewMode>(() => { try { return readOverviewMode(localStorage.getItem(OVERVIEW_MODE_KEY)); } catch { return 'simple'; } });
   const orphanWrite = useWrite(), enableWrite = useWrite();
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const writeBusyRef = useRef(enableWrite.busy);
+  writeBusyRef.current = enableWrite.busy;
   const [combo, setCombo] = useState<ComboFilter>('all');
   const deferred = useDeferredValue(query);
-  const rows = sortRows(view.rows.filter(row => matchesQuery(row, deferred) && matchesCombo(row, combo) && (!onlyEnabled || row.enabled || row.position)), sort.key, sort.descending, signalTime);
+  const rows = sortRows(view.rows.filter(row => matchesQuery(row, deferred) && matchesCombo(row, combo) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort.key, sort.descending, signalTime);
   const combos = (view.sources.combos ?? []).filter(item => item.enabled && item.pairs > 0);
   const customCount = view.rows.filter(row => row.custom).length;
   const filters: { id: ComboFilter; label: string }[] = [{ id: 'all', label: '全部' }, ...combos.map(item => ({ id: item.combo, label: comboShort(item.combo) })), ...(customCount ? [{ id: 'custom' as const, label: '手动' }] : [])];
@@ -104,13 +109,61 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
   };
   const header = (key: SortKey, text: string, num = true, hint?: string) => <th className={num ? 'num' : undefined} title={hint} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>
     <button type="button" aria-pressed={sort.key === key} onClick={() => setSort(current => ({ key, descending: current.key === key ? !current.descending : key !== 'symbol' && key !== 'kind' }))}>{text}{sort.key === key ? sort.descending ? ' ↓' : ' ↑' : ''}</button></th>;
-  const toggle = (row: StateRow, on: boolean) => {
+  const changePairMode = async (row: StateRow, targetMode: PairStrategyMode) => {
+    if (writeBusyRef.current !== null) return;
+    const currentMode = pairStrategyMode(row);
+    const unlinked = isLegacyUnlinked(row, viewRef.current.trading.pairs);
+    if (targetMode === currentMode && !unlinked) return;
+    if (row.identity === 'mismatch' && targetMode !== 'off') return;
+    const varPair = isVarPair(row);
+    if (varPair && targetMode === 'adaptive') return;
     const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
-    // 等状态读回来再放开复选框：下一次勾选要带新的版本号。
-    void enableWrite.run(`enable:${row.key}`, async () => { await api(`${VARLIGHTER_BASE}/settings`, { body: quickEnableBody(view.settings, row.key, on) }); await onChanged().catch(() => {}); },
-      () => { return on ? `${label} 已启用策略，入场、出场、止损与最长持有按推荐值自动配置${view.trading.on && view.trading.pairs.includes(row.key) ? '' : '；还要在实盘准备页打开实盘并勾选这个配对才会下单'}` : `${label} 已停用${row.position ? '，已有实盘持仓照常平仓' : ''}`; });
+    const baseRevision = viewRef.current.settings.revision;
+    const liveOnBefore = viewRef.current.trading.on;
+    const confirmOpts = pairModeConfirmOptions({
+      label,
+      targetMode,
+      currentMode,
+      varPair,
+      identity: row.identity,
+      eligible: row.eligible,
+      liveOn: liveOnBefore,
+      wasInLive: viewRef.current.trading.pairs.includes(row.key),
+    });
+    if (confirmOpts) {
+      const ok = await dialog.confirm(confirmOpts.message, {
+        title: confirmOpts.title,
+        confirmLabel: confirmOpts.confirmLabel,
+        tone: confirmOpts.tone,
+      });
+      if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
+      if (viewRef.current.trading.on !== liveOnBefore) {
+        void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+        return;
+      }
+    }
+    const latestRow = viewRef.current.rows.find(item => item.key === row.key);
+    if (!latestRow) return;
+    void enableWrite.run(
+      `mode:${row.key}`,
+      async () => {
+        await api(`${VARLIGHTER_BASE}/pair-mode`, {
+          body: pairModeBody(row.key, targetMode, {
+            confirmSpec: confirmOpts?.confirmSpec,
+            revision: baseRevision,
+          }),
+        });
+        await onChanged().catch(() => {});
+      },
+      () => {
+        if (targetMode === 'off') return `${label} 已停用${latestRow.position ? '，已有实盘持仓照常平仓' : ''}`;
+        if (varPair) return `${label} 已开启仅采集（含 Var 腿不上实盘）`;
+        const modeName = targetMode === 'adaptive' ? '自适应套利' : '普通策略';
+        return `${label} 已设为「${modeName}」${liveOnBefore ? '，已同步实盘白名单并按信号下单' : '，已同步入实盘清单（打开实盘总开关后下单）'}`;
+      },
+    );
   };
-  const enableProps = { now: view.now, signalTime, multi, busy: enableWrite.busy !== null, onToggle: toggle };
+  const enableProps = { now: view.now, signalTime, multi, busy: enableWrite.busy !== null, tradingPairs: trading.pairs, onChangeMode: (row: StateRow, targetMode: PairStrategyMode) => { void changePairMode(row, targetMode); } };
   const pairFoot = [...combos.map(item => `${comboShort(item.combo)} ${item.pairs}`), customCount ? `手动 ${customCount}` : '', counts.review ? `待确认 ${counts.review}` : '', counts.mismatch ? `规格不同 ${counts.mismatch}` : ''].filter(Boolean).join(' · ');
   return <>
     <section className="vl-metrics" aria-label="概览">
@@ -137,9 +190,9 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
       {enableWrite.message ? <div className="vl-actions vl-pause"><Callout tone={enableWrite.message.tone}>{enableWrite.message.text}</Callout></div> : null}
       {rows.length ? <div className="vl-table vl-overview"><table>
         {simple
-          ? <thead><tr>{header('symbol', '标的', false)}<th title="勾选即启用策略，参数按推荐值自动配置；实盘打开并在实盘准备页勾选的配对才会下单">策略</th>{header('mid', '当前价差', true, '两个场所同一资产的价格差')}{header('gap', '距开仓', false, '当前偏离对比开仓线，条满即达到开仓条件')}<th>操作方向</th>
+          ? <thead><tr>{header('symbol', '标的', false)}<th title="一键切换策略模式，并自动同步双行情流配对到实盘白名单">策略模式</th>{header('mid', '当前价差', true, '两个场所同一资产的价格差')}{header('gap', '距开仓', false, '当前偏离对比开仓线，条满即达到开仓条件')}<th>操作方向</th>
             {header('cost', '交易成本', true, '开仓加平仓、两条腿合计，不含滑点；小字分列买卖价差（盘口成本）与往返手续费')}</tr></thead>
-          : <thead><tr>{header('symbol', '标的', false)}<th title="勾选即启用策略，参数按推荐值自动配置；实盘打开并在实盘准备页勾选的配对才会下单">策略</th>{header('kind', '类别 · 时段', false)}{header('mid', '中间价基差')}<th className="num">基线</th>{header('z', '偏离 σ')}
+          : <thead><tr>{header('symbol', '标的', false)}<th title="一键切换策略模式，并自动同步双行情流配对到实盘白名单">策略模式</th>{header('kind', '类别 · 时段', false)}{header('mid', '中间价基差')}<th className="num">基线</th>{header('z', '偏离 σ')}
             <th className="num">卖 A / 买 A</th>{header('cost', '往返成本', true, '开仓加平仓、两条腿合计，不含滑点；小字分列买卖价差（盘口成本）与往返手续费')}{header('gap', '信号')}<th className="num">资金费（年化）</th>{header('samples', '24h 样本')}</tr></thead>}
         <tbody>{rows.map(row => simple ? <SimpleRow key={row.key} row={row} {...enableProps} /> : <Row key={row.key} row={row} {...enableProps} />)}</tbody>
       </table></div> : <TableEmpty>{view.rows.length ? '没有符合筛选的配对' : view.sources.venues.some(item => item.catalog.ok) ? '开着的组合里还没有配对的报价；可在实盘准备页开启组合或添加手动配对' : '正在读取各场所的目录…'}</TableEmpty>}
@@ -147,12 +200,12 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
         <summary>这些数字怎么看</summary>
         {simple ? <dl>
           <dt>当前价差</dt><dd>同一资产在两个场所的价格差（配对里写在前面的场所相对后面的场所，有 Var 时 Var 在前），正数表示前面的更贵。下面的「平时」是近期同一时段的常见水平。</dd>
-          <dt>策略</dt><dd>勾选就启用这个配对的开平仓策略，不用先设参数：入场线、出场、止损和最长持有由系统按这个配对近期的波动和交易成本推荐，约每 10 分钟更新一次（标「自动」）；刚开始采集、样本还不够时先不开仓。取消勾选即停用，已有的持仓照常平仓。策略信号直接下真实订单：实盘要打开，并在实盘准备页勾选这个配对；含 Var 腿的配对只采集与回测，不开仓。想自己定参数，点标的代码进详情页关掉「自动配置」。</dd>
+          <dt>策略模式</dt><dd>这里是所有配对的唯一启停入口。双实时行情流配对可在「关 / 自适应 / 普通」间一键切换：选中「自适应」或「普通」即自动纳入实盘白名单，在「实盘准备」打开实盘总开关后即可按信号下真实订单，无需再到另外两页重复勾选；停用时已有持仓仍照常平仓。含 Var 腿的配对只支持「仅采集」，仅做数据采样与回测。</dd>
           <dt>距开仓</dt><dd>现在的价差比平时偏了多少，对比这个标的的开仓线。进度条满了就到了开仓线，这一行会高亮；真正开仓前还要过风控与实盘限额，也只做该配对参数里允许的方向。数据超过 5 分钟没更新的行不高亮。</dd>
           <dt>操作方向</dt><dd>价差回到平时水平时能赚钱的做法：贵的一边卖出，便宜的一边买入。现在还没有偏离的配对不显示方向。</dd>
           <dt>交易成本</dt><dd>开仓加平仓、两条腿合计要付的成本（不含滑点），小字把它分成两项：「买卖价差」是两个场所买价与卖价之间的差，开仓和平仓各吃一次；「手续费」是两条腿开平共四次成交付给场所的费用。偏离要明显大于合计才有利润；买卖价差写「估算」的是按一档价估算，写「手续费未知」的合计只有买卖价差。</dd>
           <dt>还想看更多</dt><dd>右上角切到「完整」，可以看基线、偏离 σ、两个方向的可成交价差、资金费和样本数。</dd>
-        </dl> : <p>有 Var 腿的每分钟一个 Var 报价、对齐对手腿当时的一档；两腿都是行情流的每 5 秒（未启用每 20 秒），已启用或有持仓的一档一有变化就判断开平仓。策略一列勾选即启用并用自动配置（入场、出场、止损、最长持有取推荐值，约 10 分钟更新），信号列的入场阈值是当前生效的值。A 是配对键里的第一条腿（有 Var 时为 Var）。卖 A 价差 = A 买价 ÷（乘数 × B 卖价）− 1，买 A 价差 = A 卖价 ÷（乘数 × B 买价）− 1，按各配对名义金额取档（≤ 1000 美元用 1k 档）；往返成本 = 买卖价差（买 A 价差 − 卖 A 价差，两腿盘口的往返成本）+ 手续费（两腿开平四次成交，2 ×（A 费率 + B 费率）），不含滑点，小字分列这两项；
+        </dl> : <p>有 Var 腿的每分钟一个 Var 报价、对齐对手腿当时的一档；两腿都是行情流的每 5 秒（未启用每 20 秒），已启用或有持仓的一档一有变化就判断开平仓。策略模式一列统一控制所有配对（双行情流切换「自适应」或「普通」后自动同步实盘白名单），信号列的入场阈值是当前生效的值。A 是配对键里的第一条腿（有 Var 时为 Var）。卖 A 价差 = A 买价 ÷（乘数 × B 卖价）− 1，买 A 价差 = A 卖价 ÷（乘数 × B 买价）− 1，按各配对名义金额取档（≤ 1000 美元用 1k 档）；往返成本 = 买卖价差（买 A 价差 − 卖 A 价差，两腿盘口的往返成本）+ 手续费（两腿开平四次成交，2 ×（A 费率 + B 费率）），不含滑点，小字分列这两项；
           已启用或有持仓的配对订阅行情流腿的完整盘口（WebSocket）算冲击，其余用一档价估算（标「估」）。信号列只比较允许开仓的方向，偏离减入场阈值达到 0 即到线。资金费只作参考，两腿都折成年化。</p>}
       </details>
     </section>
@@ -171,10 +224,10 @@ function Orphans({ view, rows, write, onChanged }: { view: StateView; rows: Orph
   writeBusyRef.current = write.busy;
   const label = (row: OrphanRow) => `${row.symbol}（${row.a && row.b ? `${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}` : row.key}）`;
   const disable = (row: OrphanRow) => {
-    const params = view.settings.symbols[row.key];
-    if (!params) return;
-    void write.run(`disable:${row.key}`, () => api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(view.settings, { symbol: { symbol: row.key, params: { ...params, enabled: false } } }) }),
-      () => { void onChanged(); return `${label(row)} 已停用`; });
+    void write.run(`disable:${row.key}`, async () => {
+      await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, 'off', { revision: view.settings.revision }) });
+      await onChanged().catch(() => {});
+    }, () => `${label(row)} 已停用`);
   };
   const close = async (row: OrphanRow) => {
     if (writeBusyRef.current !== null) return;
@@ -192,7 +245,7 @@ function Orphans({ view, rows, write, onChanged }: { view: StateView; rows: Orph
       <thead><tr><th>标的</th><th>状态</th><th>最后样本</th><th /></tr></thead>
       <tbody>{rows.map(row => <tr key={row.key}>
         <td><span className="vl-symbol">{row.symbol}</span><small>{row.a && row.b ? `${row.a.name} ↔ ${row.b.name}` : row.key}</small></td>
-        <td className="wrap">{row.reason}<small>{row.enabled ? <Badge tone="warn">已启用</Badge> : null} {row.position ? <>{directionShort(row.position.direction, row.a?.venue ?? null)} {row.position.state ? LIVE_STATE_LABELS[row.position.state] ?? row.position.state : '持有'} {positionPnl(row.position)}{row.position.state === 'stuck' ? <> · <a href={varLighterHref('ready')}>到实盘准备页处理</a></> : null}</> : null}</small></td>
+        <td className="wrap">{row.reason}<small>{row.arb ? <Badge tone="info">自适应</Badge> : row.enabled ? <Badge tone="warn">已启用</Badge> : null} {row.position ? <>{directionShort(row.position.direction, row.a?.venue ?? null)} {row.position.state ? LIVE_STATE_LABELS[row.position.state] ?? row.position.state : '持有'} {positionPnl(row.position)}{row.position.state === 'stuck' ? <> · <a href={varLighterHref('ready')}>到实盘准备页处理</a></> : null}</> : null}</small></td>
         <td>{age(row.lastSampleAt, view.now)}</td>
         <td><div className="vl-actions">
           {row.enabled ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => disable(row)}>停用</button> : null}
@@ -214,22 +267,52 @@ function SymbolCell({ row, multi, simple }: { row: StateRow; multi: boolean; sim
     {row.identity !== 'verified' && !(simple && confirmed) ? <Badge tone={row.identity === 'mismatch' ? 'bad' : row.eligible ? 'ok' : 'warn'}>{confirmed ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge> : null}
     <small>{simple ? [row.name, row.kindName].filter(Boolean).join(' · ') : row.name}</small></td>;
 }
-type EnableProps = { row: StateRow; now: number; signalTime: number | null; multi: boolean; busy: boolean; onToggle: (row: StateRow, on: boolean) => void };
-function EnableCell({ row, now, busy, onToggle }: EnableProps) {
-  // 规格没确认或不同的配对服务端不让启用；已启用的总能停用。
-  const locked = !row.enabled && !row.eligible;
-  const hint = locked ? row.identity === 'mismatch' ? '两边合约规格不同，不能启用' : '两边规格还没确认，先到实盘准备页确认'
-    : row.arb ? '该配对当前由自适应套利接管；此处仍可勾选开启普通策略（或停用普通策略）'
-    : row.enabled ? '取消勾选即停用，已有持仓照常平仓' : '勾选即启用策略，入场、出场、止损与最长持有按推荐值自动配置；实盘准备页勾选的配对才下真实订单';
+type EnableProps = { row: StateRow; now: number; signalTime: number | null; multi: boolean; busy: boolean; tradingPairs: readonly string[]; onChangeMode: (row: StateRow, mode: PairStrategyMode) => void };
+function EnableCell({ row, now, busy, tradingPairs, onChangeMode }: EnableProps) {
+  const mode = pairStrategyMode(row);
+  const varPair = isVarPair(row);
+  const mismatchLocked = mode === 'off' && row.identity === 'mismatch';
+  const unlinked = isLegacyUnlinked(row, tradingPairs);
+  const options: { id: PairStrategyMode; label: string; hint: string }[] = varPair
+    ? [
+        { id: 'off', label: '关', hint: '停用采集跟踪' },
+        { id: 'normal', label: '仅采集', hint: '含 Var 腿不上实盘，按推荐参数只采集与回测' },
+      ]
+    : [
+        { id: 'off', label: '关', hint: '停用并移出实盘白名单（已有持仓照常平仓）' },
+        { id: 'adaptive', label: '自适应', hint: '按滚动分位数、成本底线与资金费倾斜跑自适应套利并同步实盘白名单' },
+        { id: 'normal', label: '普通', hint: '按普通策略（推荐参数自动配置）跑信号并同步实盘白名单' },
+      ];
   return <td>
-    <label className={`vl-check${row.enabled ? ' on' : ''}`} title={hint}>
-      <input type="checkbox" checked={row.enabled} disabled={busy || locked} onChange={event => onToggle(row, event.target.checked)} aria-label={`${row.symbol} ${venueShort(row.a.venue)}↔${venueShort(row.b.venue)} 策略`} />
-      {row.enabled ? '已启用' : '启用'}</label>
-    {row.arb ? <Badge tone="info">自适应</Badge> : row.enabled && row.auto ? <Badge tone={row.autoPending ? 'warn' : 'info'}>自动</Badge> : null}{row.position ? <Badge tone={row.position.state === 'stuck' ? 'bad' : 'info'}>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'}{row.position.clipCount && row.position.clipCount > 1 ? ` ×${row.position.clipCount}` : ''}</Badge> : null}
+    {mismatchLocked
+      ? <span className="vl-dim">规格不同</span>
+      : <div className="vl-seg vl-mode-seg" role="group" aria-label={`${row.symbol} ${venueShort(row.a.venue)}↔${venueShort(row.b.venue)} 策略模式`}>
+          {options.map(opt => (
+            <button
+              key={opt.id}
+              type="button"
+              className={mode === opt.id ? `is-${opt.id}` : undefined}
+              aria-pressed={mode === opt.id}
+              disabled={busy}
+              title={opt.hint}
+              onClick={() => onChangeMode(row, opt.id)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>}
+    <span className="vl-mode-badges">
+      {row.arb ? <Badge tone={row.arbReady === false ? 'warn' : 'info'}>{row.arbReady === false ? '自适应·受阻' : '自适应'}</Badge>
+        : row.enabled && row.auto ? <Badge tone={row.autoPending ? 'warn' : 'info'}>自动</Badge> : null}
+      {row.position ? <Badge tone={row.position.state === 'stuck' ? 'bad' : 'info'}>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'}{row.position.clipCount && row.position.clipCount > 1 ? ` ×${row.position.clipCount}` : ''}</Badge> : null}
+    </span>
     {row.position ? <small title={directionLabel(row.position.direction, row.a.venue, row.b.venue)}>{directionShort(row.position.direction, row.a.venue)} · {positionPnl(row.position) ?? '—'}</small>
-      : row.arb ? <small>自适应套利接管中</small>
-        : row.enabled && row.autoPending ? <small className="vl-warn">样本不足，暂不开仓</small>
-          : row.enabled && row.cooldownUntil ? <small>冷却至 {clockOrDate(row.cooldownUntil, now)}</small> : locked ? <small>{row.identity === 'mismatch' ? '规格不同' : '规格待确认'}</small> : null}
+      : unlinked ? <small className="vl-warn">尚未纳入实盘 <button type="button" className="vl-inline-link" disabled={busy} onClick={() => onChangeMode(row, mode)}>纳入实盘</button></small>
+        : row.arb && row.arbReady === false ? <small className="vl-warn">自适应未就绪，暂不开仓</small>
+          : row.enabled && row.autoPending ? <small className="vl-warn">样本不足，暂不开仓</small>
+            : (row.enabled || row.arb) && row.cooldownUntil ? <small>冷却至 {clockOrDate(row.cooldownUntil, now)}</small>
+              : mismatchLocked ? <small>两边合约规格不同</small>
+                : row.identity === 'review' && !row.eligible ? <small>规格待确认（启用时弹窗核对）</small> : null}
   </td>;
 }
 
@@ -264,7 +347,7 @@ function SimpleRow(props: EnableProps) {
       <svg viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label={`偏离 ${plain(progress.deviation)} 基点，开仓线 ${plain(progress.entry)} 基点`}>
         <rect className="track" width="100" height="6" /><rect className="fill" width={Math.round(progress.ratio * 100)} height="6" /></svg>
       <small>偏离 {plain(progress.deviation)} / 开仓线 {plain(progress.entry)}</small>
-    </div> : <span className="vl-dim">数据不足</span>}<GateLine note={gate} /></td>
+    </div> : row.arb && row.arbReady === false ? <span className="vl-warn">暂未就绪</span> : <span className="vl-dim">数据不足</span>}<GateLine note={gate} /></td>
     <td>{sides ? <span className="vl-sides"><span className="vl-side sell">卖 {venueShort(sides.sell)}</span><span className="vl-side buy">买 {venueShort(sides.buy)}</span></span> : <span className="vl-dim">—</span>}</td>
     <CostCell row={row} />
   </tr>;
@@ -285,7 +368,7 @@ function Row(props: EnableProps) {
     <td className={`num ${row.z !== null && Math.abs(row.z) >= 2 ? 'vl-warn' : ''}`}>{row.z === null ? '—' : row.z.toFixed(1)}</td>
     <td className="num">{bps(row.sellA)} / {bps(row.buyA)}{row.estimated ? <Badge>估</Badge> : null}</td>
     <CostCell row={row} />
-    <td className="num">{hit ? <><span className={stale ? 'vl-dim' : hit.gap >= 0 ? 'vl-up' : undefined}>{bps(hit.gap)}</span><small title={directionLabel(hit.direction, row.a.venue, row.b.venue)}>{stale ? '上次 ' : ''}{directionShort(hit.direction, row.a.venue)} {plain(hit.deviation)} / {plain(row.entryBps)}</small></> : '—'}<GateLine note={gate} /></td>
+    <td className="num">{hit ? <><span className={stale ? 'vl-dim' : hit.gap >= 0 ? 'vl-up' : undefined}>{bps(hit.gap)}</span><small title={directionLabel(hit.direction, row.a.venue, row.b.venue)}>{stale ? '上次 ' : ''}{directionShort(hit.direction, row.a.venue)} {plain(hit.deviation)} / {plain(hit.entry)}</small></> : row.arb && row.arbReady === false ? <span className="vl-warn">暂未就绪</span> : '—'}<GateLine note={gate} /></td>
     <td className="num">{funding.a} / {funding.b}<small>{venueShort(row.a.venue)} / {venueShort(row.b.venue)}</small></td>
     <td className="num">{row.samples24h}</td>
   </tr>;

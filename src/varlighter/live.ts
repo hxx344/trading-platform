@@ -11,6 +11,7 @@ import type { KeyVenue } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
 import type { ArbOpenMode } from './arb-adaptive.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
+import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, parsePairKey, type HyperliquidVenue, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
@@ -212,7 +213,9 @@ export interface LiveDeps {
   pairOf(key: string): PairInfo | undefined;
   strategyProblem?(pair: PairInfo, position: LivePosition, time: number, dailyNetUsd: number): string | null;
   /** 一条腿此刻的一档：at 是最近确认、changedAt 是最近变价的本机接收时刻（太旧时为 null）。 */
-  quote(leg: LegInfo): { bid: number; ask: number; at: number; changedAt: number } | null;
+  quote(leg: LegInfo): { bid: number; ask: number; at: number; changedAt: number; bidSz?: number | null; askSz?: number | null } | null;
+  /** 可选：读取一条腿此刻的 L2 盘口深度快照（用于并发 IOC 动态缩量）。 */
+  depth?(leg: LegInfo): DepthSnapshot | { pending: string } | null;
   takerFeeBps(leg: LegInfo): number;
   /** 最近一次定时读到的账户。 */ account(venue: LiveVenue): { at: number; snapshot: AccountSnapshot } | null;
   /** 现读意图原账户的持仓。 */ readAccount(venue: LiveVenue, signal: AbortSignal, accounts: LiveKeys): Promise<AccountSnapshot>;
@@ -244,6 +247,8 @@ const FINISH_BLOCK = '有实盘持仓等待保存结算，暂缓开新仓';
 const MAX_HEDGE_SENDS = 8;
 /** 回归平仓前这么多次按保利限价下单；保利滑点最紧这么多基点（再紧容易一条腿成交、另一条没成交）。 */
 const REVERT_TIGHT_TRIES = 2, REVERT_MIN_SLIPPAGE_BPS = 5;
+/** 并发 IOC 动态缩量：一档起算带宽、折算系数、最大深度年龄，以及缺深度证据时的保守滑点上限。 */
+const PARALLEL_DEPTH_BAND_BPS = 3, PARALLEL_DEPTH_HAIRCUT = 0.8, PARALLEL_DEPTH_MAX_AGE_MS = 15_000, UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS = 30;
 /** 开仓刹车只看内存里的短历史：波幅 60 秒、漏单 10 分钟、动量最多 2 秒。 */
 const VOLATILITY_WINDOW_MS = 60_000, MISS_WINDOW_MS = 10 * 60_000, MOMENTUM_WINDOW_MS = 2_000;
 const QUOTE_HISTORY_LIMIT = 1024, QUOTE_HISTORY_MAX_LEGS = 256, MISS_HISTORY_MAX_PAIRS = 64;
@@ -367,6 +372,7 @@ export function createLiveTrader(deps: LiveDeps) {
   let lastClientId = Math.max(0, Number(runtime.lastClientId) || 0, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]));
   let sequence = 0, busy = false, dirty = false, reschedulePending = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
   const unsavedDrafts = new WeakSet<LivePosition>();
+  const parallelDepthTier = new WeakMap<LivePosition, 'both' | 'partial' | 'unverified'>();
   const unsavedFinishes = new WeakSet<LivePosition>();
   const skipEventAt = new Map<string, number>();
   const autoBrakes = new Map<string, { reason: string; until: number }>();
@@ -443,6 +449,78 @@ export function createLiveTrader(deps: LiveDeps) {
     if (limit === undefined) return null; // 早期草稿可能没有保存第二腿限价，仍核对这条腿的价格和新鲜度。
     const price = side === 'buy' ? quote.ask : quote.bid;
     if (!(Number.isFinite(limit) && limit > 0) || (side === 'buy' ? price > limit : price < limit)) return `${VENUE_NAMES[info.venue]} 此刻的${side === 'buy' ? '卖一' : '买一'} ${+price.toFixed(6)} 已越过限价 ${+limit.toFixed(6)}`;
+    return null;
+  }
+  type ParallelDepthCheck =
+    | { kind: 'blocked'; reason: string }
+    | { kind: 'sized'; verifiedBoth: boolean; notionalUsd: number; aAvailUsd: number | null; bAvailUsd: number | null; aBaseCap: number | null; bBaseCap: number | null; shrunk: boolean }
+    | { kind: 'unverified'; notionalUsd: number };
+  /** 并发 IOC 开仓：结合实时 L1/L2 盘口深度按较薄一腿 80% 折算缩量；已订阅深度但未就绪或已过期且缺一档挂单量时 fail-closed 拦截。 */
+  function parallelDepthBudget(pair: PairInfo, direction: Direction, requestedUsd: number, time: number): ParallelDepthCheck {
+    const quoteA = deps.quote(pair.a), quoteB = deps.quote(pair.b);
+    if (!quoteA || !quoteB) return { kind: 'unverified', notionalUsd: requestedUsd };
+    const aSide: Side = direction === 'a_rich' ? 'sell' : 'buy';
+    const bSide: Side = direction === 'a_rich' ? 'buy' : 'sell';
+    const maxDepthAge = execSettings.openQuoteMaxAgeMs > 0 ? Math.min(execSettings.openQuoteMaxAgeMs, PARALLEL_DEPTH_MAX_AGE_MS) : PARALLEL_DEPTH_MAX_AGE_MS;
+    const inspectLeg = (leg: LegInfo, side: Side, quote: { bid: number; ask: number; at: number; bidSz?: number | null; askSz?: number | null }) => {
+      const raw = deps.depth?.(leg) ?? null;
+      if (raw && 'pending' in raw) {
+        const res = effectiveBookDepth(side, quote, null, time, maxDepthAge, PARALLEL_DEPTH_BAND_BPS);
+        if (res.status === 'ok') return { leg, res };
+        return { leg, blocked: `${VENUE_NAMES[leg.venue]} 实时盘口深度未就绪（${raw.pending}），暂缓并发 IOC 开仓` };
+      }
+      const res = effectiveBookDepth(side, quote, raw, time, maxDepthAge, PARALLEL_DEPTH_BAND_BPS);
+      if (res.status === 'stale') return { leg, blocked: `${VENUE_NAMES[leg.venue]} 实时盘口深度已过期，暂缓并发 IOC 开仓` };
+      if (raw !== null && res.status !== 'ok') return { leg, blocked: `${VENUE_NAMES[leg.venue]} 实时盘口深度失效，暂缓并发 IOC 开仓` };
+      return { leg, res };
+    };
+    const sideA = inspectLeg(pair.a, aSide, quoteA), sideB = inspectLeg(pair.b, bSide, quoteB);
+    if ('blocked' in sideA && sideA.blocked) return { kind: 'blocked', reason: sideA.blocked };
+    if ('blocked' in sideB && sideB.blocked) return { kind: 'blocked', reason: sideB.blocked };
+    const okA = sideA.res?.status === 'ok' ? sideA.res : null;
+    const okB = sideB.res?.status === 'ok' ? sideB.res : null;
+    if (!okA && !okB) return { kind: 'unverified', notionalUsd: requestedUsd };
+    const aAvailUsd = okA ? okA.notionalUsd : null;
+    const bAvailUsd = okB ? okB.notionalUsd : null;
+    const thinAvailUsd = Math.min(aAvailUsd ?? Infinity, bAvailUsd ?? Infinity);
+    const depthCapUsd = thinAvailUsd * PARALLEL_DEPTH_HAIRCUT;
+    const minQuote = Math.max(10, pair.a.market.minQuote, pair.b.market.minQuote);
+    if (!(depthCapUsd > 0) || depthCapUsd < minQuote) {
+      const desc = `A ${aAvailUsd !== null ? fmt(aAvailUsd, 0) : '?'} / B ${bAvailUsd !== null ? fmt(bAvailUsd, 0) : '?'} 美元`;
+      return { kind: 'blocked', reason: `两腿实时盘口深度不足（${desc}，${PARALLEL_DEPTH_BAND_BPS} bps 带宽 80% 折算低于最小下单额）` };
+    }
+    const notionalUsd = Math.min(requestedUsd, depthCapUsd);
+    return {
+      kind: 'sized',
+      verifiedBoth: Boolean(okA && okB),
+      notionalUsd,
+      aAvailUsd,
+      bAvailUsd,
+      aBaseCap: okA ? okA.baseQty * PARALLEL_DEPTH_HAIRCUT : null,
+      bBaseCap: okB ? okB.baseQty * PARALLEL_DEPTH_HAIRCUT : null,
+      shrunk: notionalUsd < requestedUsd - 1e-6,
+    };
+  }
+  /** 并发 IOC 提交/发单前统一深度复核：拦下深度不足、降级退化（verifiedBoth 丢失）与盘口萎缩，供 commit 闭包与 firstLegProblem 共用。 */
+  function parallelDepthProblem(
+    pair: PairInfo,
+    direction: Direction,
+    usd: number,
+    time: number,
+    qtyA: number,
+    qtyB: number,
+    tier: 'both' | 'partial' | 'unverified' | undefined,
+  ): string | null {
+    const lateDepth = parallelDepthBudget(pair, direction, usd, time);
+    if (lateDepth.kind === 'blocked') return lateDepth.reason;
+    const depthShrank = lateDepth.kind === 'sized' && (
+      lateDepth.notionalUsd < usd * 0.99
+      || (lateDepth.aBaseCap !== null && qtyA > lateDepth.aBaseCap + 1e-12)
+      || (lateDepth.bBaseCap !== null && qtyB > lateDepth.bBaseCap + 1e-12)
+    );
+    const degradedBoth = tier === 'both' && (lateDepth.kind !== 'sized' || !lateDepth.verifiedBoth);
+    const lostSized = tier === 'partial' && lateDepth.kind !== 'sized';
+    if (degradedBoth || lostSized || depthShrank) return '实时盘口深度变化，放弃本次机会';
     return null;
   }
   /** 回补第一腿的滑点（基点）：每多试一次放宽一档。 */
@@ -879,6 +957,18 @@ export function createLiveTrader(deps: LiveDeps) {
     const allowed = checkOpen(pair, usd, undefined, position, position.strategy?.clipPolicy, position.direction);
     if ('reason' in allowed) return allowed.reason;
     if (allowed.notionalUsd < usd) return '可用余额变化，放弃本次机会';
+    if (position.openMode === 'parallel_ioc') {
+      const depthProblem = parallelDepthProblem(
+        pair,
+        position.direction,
+        usd,
+        now(),
+        position.plan.qty,
+        position.plan.bQty ?? position.plan.qty * position.ratio,
+        parallelDepthTier.get(position),
+      );
+      if (depthProblem) return depthProblem;
+    }
     const { a, b } = pair, first = position.first ?? 'a';
     return quoteProblem(a, position.a.side, position.plan.limit)
       ?? quoteProblem(b, position.b.side, position.plan.bLimit)
@@ -1138,8 +1228,9 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       position.waitSince = null;
       const wide = Math.min(300, Math.max(50, settings.limits.slippageBps) * (1 + Math.floor(position.tries / 2)));
-      // 回归平仓在两腿都还没有平仓成交时，前几次按保利限价下单（第 23 节）；止损、超时、手动与一条腿已先成交的都用原来的滑点。
-      const tight = position.closeReason === 'revert' && execSettings.revertMinNetBps > LIVE_EXEC_RANGES.revertMinNetBps[0] && position.tries < REVERT_TIGHT_TRIES && remLegs.length === 2
+      // 回归平仓在两腿都还没有平仓成交时，前几次按保利限价下单（第 23 节）；并发 IOC、已发生单腿或止损/超时/手动的都用原来的宽滑点。
+      const tight = position.openMode !== 'parallel_ioc' && !position.singleLeg
+        && position.closeReason === 'revert' && execSettings.revertMinNetBps > LIVE_EXEC_RANGES.revertMinNetBps[0] && position.tries < REVERT_TIGHT_TRIES && remLegs.length === 2
         && !position.orders?.some(item => (item.role === 'closeA' || item.role === 'closeB') && item.filledQty > 0);
       let slippage = wide;
       if (tight) {
@@ -1586,30 +1677,72 @@ export function createLiveTrader(deps: LiveDeps) {
       let reason = signalLagProblem(decisionAt) ?? (typeof checked === 'string' ? checked : null);
       const notionalUsd = typeof checked === 'string' ? requestedUsd : checked.notionalUsd;
       const parallel = signal.openMode === 'parallel_ioc';
-      // 顺序模式第一腿用收紧滑点，第二腿用 limits.slippageBps；并发 IOC 两腿同按自适应保护滑点（不超过 limits.slippageBps）。
+      const depthCheck = parallel && !reason ? parallelDepthBudget(pair, signal.direction, notionalUsd, now()) : null;
+      if (depthCheck?.kind === 'blocked') reason = depthCheck.reason;
+      let effectiveNotionalUsd = depthCheck && depthCheck.kind !== 'blocked' ? depthCheck.notionalUsd : notionalUsd;
+      // 顺序模式第一腿用收紧滑点，第二腿用 limits.slippageBps；并发 IOC 两腿同按自适应保护滑点（不超过 limits.slippageBps，缺深度证据时再收紧至保守上限）。
       const first = firstLegOf(pair);
-      const iocSlip = Math.min(signal.iocSlippageBps ?? settings.limits.slippageBps, settings.limits.slippageBps);
+      const rawIocSlip = Math.min(signal.iocSlippageBps ?? settings.limits.slippageBps, settings.limits.slippageBps);
+      const iocSlip = depthCheck?.kind === 'sized' && depthCheck.verifiedBoth ? rawIocSlip : Math.min(rawIocSlip, UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS);
       const slipA = parallel ? iocSlip : (first === 'a' ? execSettings.openLegASlippageBps : settings.limits.slippageBps);
       const slipB = parallel ? iocSlip : (first === 'b' ? execSettings.openLegASlippageBps : settings.limits.slippageBps);
-      const plan = reason ? null : orderPlan(pair, sample, signal.direction, notionalUsd, slipA, now(), slipB, first, parallel);
+      let plan = reason ? null : orderPlan(pair, sample, signal.direction, effectiveNotionalUsd, slipA, now(), slipB, first, parallel);
+      // L208：折算为离散步长数量后再次核对，不得超过盘口可用基础数量的 80%；若超出一档则按合法最大离散步长反算收敛美元额。
+      if (plan?.ready && depthCheck?.kind === 'sized') {
+        const qtyA = Number(plan.legs[0].qty), qtyB = Number(plan.legs[1].qty);
+        const overA = depthCheck.aBaseCap !== null && qtyA > depthCheck.aBaseCap + 1e-12;
+        const overB = depthCheck.bBaseCap !== null && qtyB > depthCheck.bBaseCap + 1e-12;
+        if (overA || overB) {
+          const stepFloor = (cap: number, dec: number | null) => {
+            if (dec === null) return cap;
+            const scale = 10 ** dec;
+            return Math.floor((cap + 1e-12) * scale) / scale;
+          };
+          const bMid = (sample.bBid0 + sample.bAsk0) / 2;
+          const capUsdA = depthCheck.aBaseCap !== null ? stepFloor(depthCheck.aBaseCap, pair.a.market.sizeDecimals) * pair.ratio * bMid : Infinity;
+          const capUsdB = depthCheck.bBaseCap !== null ? stepFloor(depthCheck.bBaseCap, pair.b.market.sizeDecimals) * bMid : Infinity;
+          const tighterUsd = bMid > 0 ? Math.min(capUsdA, capUsdB) : 0;
+          const minFloor = Math.max(10, pair.a.market.minQuote, pair.b.market.minQuote);
+          if (!(tighterUsd >= minFloor && tighterUsd < effectiveNotionalUsd)) {
+            reason = '两腿实时盘口数量不足，放弃开仓';
+            plan = null;
+          } else {
+            effectiveNotionalUsd = tighterUsd;
+            plan = orderPlan(pair, sample, signal.direction, effectiveNotionalUsd, slipA, now(), slipB, first, parallel);
+            if (plan.ready && ((depthCheck.aBaseCap !== null && Number(plan.legs[0].qty) > depthCheck.aBaseCap + 1e-12) || (depthCheck.bBaseCap !== null && Number(plan.legs[1].qty) > depthCheck.bBaseCap + 1e-12))) {
+              reason = '两腿实时盘口数量不足，放弃开仓';
+              plan = null;
+            }
+          }
+        }
+      }
       if (plan && !plan.ready) reason = plan.checks.find(check => !check.ok)?.label ?? '下单预演没有通过';
       // 样本可能有一腿是旧的：两腿此刻的可成交价都不能比预演的限价差，且实时双腿价差仍满足开仓门槛（L100）。
       if (plan && !reason) {
         reason = quoteProblem(pair.a, plan.legs[0].side, Number(plan.legs[0].limit))
           ?? quoteProblem(pair.b, plan.legs[1].side, Number(plan.legs[1].limit))
-          ?? (signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd, check: signal.check }) : null);
+          ?? (signal.check ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: effectiveNotionalUsd, check: signal.check }) : null);
       }
       if (plan && !reason) {
         const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
         reason = marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? plan.legs[0].side : plan.legs[1].side, requestRecheck(pair.key));
       }
       if (reason || !plan) return skip(pair.key, reason ?? '下单预演没有通过');
+      const depthTier: 'both' | 'partial' | 'unverified' = depthCheck?.kind === 'sized' ? (depthCheck.verifiedBoth ? 'both' : 'partial') : 'unverified';
+      const shrunkByDepth = depthCheck?.kind === 'sized' && (depthCheck.shrunk || effectiveNotionalUsd < notionalUsd - 1e-6);
       return () => {
         const [legA, legB] = plan.legs, time = now();
         // 提交前再看一次：两次调用之间别处可能已在这个配对或这条腿上开了仓。
         const late = resolveBlocker(pair, requestedUsd, signal.clipPolicy, signal.direction);
         if (typeof late === 'string') { skip(pair.key, late); return; }
-        if (late.notionalUsd < notionalUsd) { skip(pair.key, '可用余额变化，放弃本次机会'); return; }
+        if (late.notionalUsd < effectiveNotionalUsd) { skip(pair.key, '可用余额变化，放弃本次机会'); return; }
+        if (parallel) {
+          const depthProblem = parallelDepthProblem(pair, signal.direction, effectiveNotionalUsd, time, Number(legA.qty), Number(legB.qty), depthTier);
+          if (depthProblem) {
+            skip(pair.key, depthProblem);
+            return;
+          }
+        }
         const lateQuote = quoteProblem(pair.a, legA.side, Number(legA.limit)) ?? quoteProblem(pair.b, legB.side, Number(legB.limit));
         if (lateQuote) { skip(pair.key, lateQuote); return; }
         const lateLag = signalLagProblem(decisionAt);
@@ -1629,8 +1762,9 @@ export function createLiveTrader(deps: LiveDeps) {
           ...(!parallel && first === 'b' && { first }),
           plan: { qty: Number(legA.qty), limit: Number(legA.limit), bLimit: Number(legB.limit), expected: legA.expected, ...((parallel || first === 'b') && { bQty: Number(legB.qty), bExpected: legB.expected }) },
           pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
-          strategy: { ...signal.strategy, notionalUsd, ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }), ...(signal.check && { check: signal.check }), ...(signal.clipPolicy?.isArb && { arb: true }), ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }) },
+          strategy: { ...signal.strategy, notionalUsd: effectiveNotionalUsd, ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }), ...(signal.check && { check: signal.check }), ...(signal.clipPolicy?.isArb && { arb: true }), ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }) },
         };
+        if (parallel) parallelDepthTier.set(position, depthTier);
         if (busy) {
           store.saveLive(position);
           active.set(position.id, position);
@@ -1641,7 +1775,8 @@ export function createLiveTrader(deps: LiveDeps) {
           unsavedDrafts.add(position);
           kick();
         }
-        event(pair.key, `实盘开仓信号：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(notionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}`);
+        const depthNote = shrunkByDepth ? `（实时盘口缩量：A ${depthCheck.aAvailUsd !== null ? fmt(depthCheck.aAvailUsd, 0) : '?'} / B ${depthCheck.bAvailUsd !== null ? fmt(depthCheck.bAvailUsd, 0) : '?'} 美元）` : '';
+        event(pair.key, `实盘开仓信号：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(effectiveNotionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}${depthNote}`);
       };
     },
     /** 策略给出平仓信号：这个配对持有中的实盘持仓（或指定 positionId 的单个切片）两腿并发只减仓平掉。 */

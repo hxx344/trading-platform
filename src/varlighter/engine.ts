@@ -749,7 +749,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     quote: leg => {
       const stream = isLive(leg.venue) ? live.get(leg.venue)!.stream : undefined, time = now(), top = stream?.topAt(leg.market.id, time) ?? null;
-      return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at, changedAt: stream?.topChangedAt?.(leg.market.id, time) ?? top.at } : null;
+      return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at, changedAt: stream?.topChangedAt?.(leg.market.id, time) ?? top.at, bidSz: top.bidSz ?? null, askSz: top.askSz ?? null } : null;
+    },
+    depth: leg => {
+      if (!isLive(leg.venue)) return null;
+      const stream = live.get(leg.venue)!.stream;
+      if (!stream) return null;
+      const snapshot = stream.depth(leg.market.id);
+      if (snapshot) return snapshot;
+      const err = stream.depthError(leg.market.id);
+      return err && err !== '未订阅盘口' ? { pending: err } : null;
     },
     takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
     account: venue => { const read = accountReads.get(venue); return read && read.hash === accountHashOf(venue, liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },

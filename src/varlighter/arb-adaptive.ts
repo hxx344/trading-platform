@@ -39,8 +39,8 @@ export const DEFAULT_ARB_CONFIG: ArbConfig = {
   maxClipsPerPair: 3,
   clipCooldownSec: 3,
   clipStepBps: 1.5,
-  minIocSlippageBps: 10,
-  maxIocSlippageBps: 35,
+  minIocSlippageBps: 25,
+  maxIocSlippageBps: 50,
   minEntryBps: 6,
   maxEntryBps: 80,
   minExitBps: -6,
@@ -510,9 +510,11 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const rawExitRich = exitOf('a_rich', rawEntryRich);
   const rawExitCheap = exitOf('a_cheap', rawEntryCheap);
 
-  let rawSlip = cost * 1.5 + 2 * effSlip + 8;
-  if (telemetry.fillRate !== null && telemetry.fillRate < 0.7) rawSlip += 5;
-  if (telemetry.fillRate !== null && telemetry.fillRate < 0.45) rawSlip += 10;
+  const driftBuffer = config.openMode === 'parallel_ioc' ? 22 + 2.5 * sigma : 8;
+  let rawSlip = cost * 1.5 + 2 * effSlip + driftBuffer;
+  if (telemetry.fillRate !== null && telemetry.fillRate < 0.85) rawSlip += 5;
+  if (telemetry.fillRate !== null && telemetry.fillRate < 0.6) rawSlip += 10;
+  if (telemetry.singleLegRate !== null && telemetry.singleLegRate > 0.05) rawSlip += 8;
   const slipUpper = Math.min(config.maxIocSlippageBps, liveLimitsSlippageBps);
   const slipLower = Math.min(config.minIocSlippageBps, slipUpper);
   const rawIocSlip = clamp(rawSlip, slipLower, slipUpper);
@@ -567,7 +569,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     ...(chosen.halfLifeMin !== null ? { halfLifeMin: round1(chosen.halfLifeMin) } : {}),
     fastReversion,
     ...(round1(telemetryAdj) > 0 ? { singleLegPenaltyBps: singleLegPenalty } : {}),
-    ...(telemetry.fillRate !== null && telemetry.fillRate < 0.7 ? { fillRatePct: Math.round(telemetry.fillRate * 100) } : {}),
+    ...(telemetry.fillRate !== null && telemetry.fillRate < 0.85 ? { fillRatePct: Math.round(telemetry.fillRate * 100) } : {}),
   };
   const reasons = formatAdaptiveReasons({
     costFloorBps: breakdown.costFloorBps,

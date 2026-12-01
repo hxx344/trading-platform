@@ -8,7 +8,9 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { addressOf } from '../src/aster/eip712.ts';
-import type { SocketLike } from '../src/varlighter/feeds.ts';
+import {
+  HyperliquidStream, LighterStream, bookDepthNotional, depthSnapshot, effectiveBookDepth, mergeBookSideLevels, type SocketLike,
+} from '../src/varlighter/feeds.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { DexOutcomeUnknown, createDexClient } from '../src/dex/ipc.ts';
 import { READ_TOKEN_MAX_BYTES, readTokenAllows, readTokenScope } from '../src/read-token.ts';
@@ -2741,4 +2743,487 @@ test('P1-1 回归：pair-mode 外层事务 COMMIT 失败回滚时，engine 与 l
   }, () => {});
   assert.equal(retryRes.status, 200);
   assert.deepEqual(engine.live()!.settings().pairs, [aaplKey, nvdaKey], '回滚恢复后再次切换可正常提交');
+});
+
+test('实时盘口深度计算（bookDepthNotional / mergeBookSideLevels / effectiveBookDepth / 实时 bidSz 透传）', () => {
+  // 1) depthSnapshot 保留前 20 档（超出截断）
+  const manyBids: [number, number][] = Array.from({ length: 25 }, (_, i) => [100 - i * 0.1, 1]);
+  const manyAsks: [number, number][] = Array.from({ length: 25 }, (_, i) => [100.1 + i * 0.1, 2]);
+  const snap20 = depthSnapshot({ bids: manyBids, asks: manyAsks }, T0);
+  assert.equal(snap20.bids?.length, 20);
+  assert.equal(snap20.asks?.length, 20);
+  assert.deepEqual(snap20.bids?.[0], [100, 1]);
+  assert.deepEqual(snap20.asks?.[19], [102, 2]);
+
+  // 2) bookDepthNotional：3 bps 带宽边界与 L208 离散档位过滤
+  assert.equal(bookDepthNotional(undefined, 'buy', 3), null);
+  assert.equal(bookDepthNotional([[730, 1]], 'buy', -1), null);
+  const askLevels: [number, number][] = [
+    [730.00, 0.2],      // 0 bps: $146.00
+    [730.219, 0.3],     // +3.00 bps exact boundary (730 * 1.0003 = 730.219): $219.0657
+    [730.220, 10],      // 超出 3 bps，不计入
+  ];
+  const buyDepth = bookDepthNotional(askLevels, 'buy', 3, 730.00)!;
+  assert.ok(Math.abs(buyDepth.baseQty - 0.5) < 1e-12);
+  assert.ok(Math.abs(buyDepth.notionalUsd - (730 * 0.2 + 730.219 * 0.3)) < 1e-9);
+  const bidLevels: [number, number][] = [
+    [731.00, 0.1],
+    [730.781, 0.4],     // 731 * (1 - 3/10000) = 730.7807 → 在边界内
+    [730.780, 10],      // 低于 3 bps 下界，不计入
+  ];
+  const sellDepth = bookDepthNotional(bidLevels, 'sell', 3, 731.00)!;
+  assert.ok(Math.abs(sellDepth.baseQty - 0.5) < 1e-12);
+
+  // 3) mergeBookSideLevels & effectiveBookDepth：更鲜 BBO 吃穿旧 L2 幻影单 + 同价替换 + 过期/回退
+  const staleSnap = depthSnapshot({ bids: [[729.90, 10]], asks: [[730.00, 5], [730.10, 0.5], [730.50, 20]] }, T0);
+  // BBO 更新为 ask=730.10, askSz=0.1（原 730.00 已被吃穿，730.10 上只剩 0.1）
+  const effMerged = effectiveBookDepth('buy', { bid: 730.00, ask: 730.10, at: T0 + 200, bidSz: 1, askSz: 0.1 }, staleSnap, T0 + 300, 15_000, 3);
+  assert.equal(effMerged.status, 'ok');
+  if (effMerged.status === 'ok') {
+    assert.equal(effMerged.source, 'l2');
+    assert.ok(Math.abs(effMerged.baseQty - 0.1) < 1e-12, '已剔除被吃穿的 730.00 并用新 BBO 数量 0.1 覆盖');
+  }
+  // BBO 比 L2 新且出现更优新挂单（ask=729.95, askSz=0.25）→ 前置插入，与 730.00（+0.68 bps）、730.10（+2.05 bps <= 3 bps）合计 5.75
+  const effBetter = effectiveBookDepth('buy', { bid: 729.90, ask: 729.95, at: T0 + 200, askSz: 0.25 }, staleSnap, T0 + 300, 15_000, 3);
+  assert.equal(effBetter.status, 'ok');
+  if (effBetter.status === 'ok') assert.ok(Math.abs(effBetter.baseQty - 5.75) < 1e-12);
+
+  // L2 缺失或过期：有新鲜 askSz 回退 bbo 一档，没有时判 stale 或 unavailable
+  const effBbo = effectiveBookDepth('buy', { bid: 730, ask: 730.5, at: T0 + 20_000, askSz: 0.014 }, staleSnap, T0 + 20_100, 15_000, 3);
+  assert.equal(effBbo.status, 'ok');
+  if (effBbo.status === 'ok') {
+    assert.equal(effBbo.source, 'bbo');
+    assert.ok(Math.abs(effBbo.baseQty - 0.014) < 1e-12);
+  }
+  assert.equal(effectiveBookDepth('buy', { bid: 730, ask: 730.5, at: T0 + 20_000 }, staleSnap, T0 + 20_100, 15_000, 3).status, 'stale');
+  assert.equal(effectiveBookDepth('buy', { bid: 730, ask: 730.5, at: T0, askSz: 0.5 }, null, T0 + 20_100, 15_000, 3).status, 'stale');
+  // 新鲜 L2 全部档位被更鲜缺量 BBO 吃穿且无 topSz：必须返回 stale（fail-closed），不得退化为 unavailable 放行
+  assert.equal(effectiveBookDepth('buy', { bid: 730.9, ask: 731.0, at: T0 + 200 }, staleSnap, T0 + 300, 15_000, 3).status, 'stale');
+  assert.equal(effectiveBookDepth('buy', { bid: 730, ask: 730.5, at: T0 }, null, T0 + 100, 15_000, 3).status, 'unavailable');
+  assert.deepEqual(mergeBookSideLevels([[100, 1], [100.2, 2]], 'buy', 100.1, 0.3), [[100.1, 0.3], [100.2, 2]]);
+
+  // 4) HyperliquidStream 与 LighterStream 实时 bidSz/askSz 透传且不误触发 onTop/topChangedAt
+  let clock = T0;
+  const hlTops: number[] = [];
+  let hlSock!: IntegrationFakeSocket;
+  const hl = new HyperliquidStream({ connect: () => { hlSock = new IntegrationFakeSocket(); return hlSock; }, now: () => clock, onTop: id => hlTops.push(id) });
+  hl.setMarkets(new Map([[1, 'io:MU']]));
+  hl.setDepthMarkets(new Map([[1, 'io:MU']]));
+  hl.start();
+  hlSock.open();
+  hlSock.push({ channel: 'bbo', data: { coin: 'io:MU', time: clock, bbo: [{ px: '730.45', sz: '0.014', n: 1 }, { px: '730.90', sz: '0.5', n: 1 }] } });
+  assert.equal(hl.topAt(1, clock)?.bidSz, 0.014);
+  assert.equal(hl.topAt(1, clock)?.askSz, 0.5);
+  assert.deepEqual(hlTops, [1]);
+  clock += 500;
+  // 同价只改挂单量（l2Book）：实时 topAt(1, clock) 更新挂单量，但不触发 onTop 也不改 topChangedAt
+  hlSock.push({ channel: 'l2Book', data: { coin: 'io:MU', time: clock, levels: [[{ px: '730.45', sz: '0.8', n: 1 }], [{ px: '730.90', sz: '1.2', n: 1 }]] } });
+  assert.equal(hl.topAt(1, clock)?.bidSz, 0.8);
+  assert.equal(hl.topAt(1, clock)?.askSz, 1.2);
+  assert.deepEqual(hlTops, [1], '同价挂单量变化不误触发 onTop');
+  assert.equal(hl.topChangedAt(1, clock), T0, '同价挂单量变化不重置静默期');
+  assert.equal(hl.topAt(1, T0 + 100)?.bidSz, undefined, '回看过去时刻不串用未来实时挂单量');
+  hl.close();
+
+  const lTops: number[] = [];
+  let lSock!: IntegrationFakeSocket;
+  const ls = new LighterStream({ venue: 'rh', connect: () => { lSock = new IntegrationFakeSocket(); return lSock; }, now: () => clock, onTop: id => lTops.push(id) });
+  ls.setDepthMarkets(new Map([[1, '1']]));
+  ls.start();
+  lSock.open();
+  lSock.push({ type: 'subscribed/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: '99.9', best_ask_price: '100.1' } } });
+  lSock.push({ type: 'subscribed/order_book', channel: 'order_book:1', order_book: { code: 0, bids: [{ price: '100', size: '3.5' }], asks: [{ price: '100.2', size: '4.5' }], nonce: 1 } });
+  assert.equal(ls.topAt(1, clock)?.bidSz, 3.5);
+  assert.equal(ls.topAt(1, clock)?.askSz, 4.5);
+  // 退订盘口退回 market_stats 时清掉旧盘口挂单量
+  ls.setDepthMarkets(new Map());
+  assert.equal(ls.topAt(1, clock)?.bidSz, undefined);
+  ls.close();
+});
+
+test('自适应套利默认 IOC 滑点 25/50 bps、波动率漂移缓冲与成交率/单腿率自适应', () => {
+  assert.equal(DEFAULT_ARB_CONFIG.minIocSlippageBps, 25);
+  assert.equal(DEFAULT_ARB_CONFIG.maxIocSlippageBps, 50);
+  const pair = makePair(spec('xyz', 'MU'), spec('entropy', 'MU'));
+  const baseStats = {
+    regime: 'rth' as const, samples: 300, median: 0, mean: 0, sigma: 3, std: 3.5, p05: -5, p25: -2, p75: 2, p95: 5,
+    costMedian: 4, halfLifeMin: 20, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 4, deviation90: 8, deviation95: 10,
+  };
+  // 1) parallel_ioc 正常质量下带入 22 + 2.5 * sigma (=29.5) + 1.5*4 + 2*1 = 37.5 bps，高 sigma/低成交率/高单腿率推至 50 bps 并受 liveLimitsSlippageBps 封顶
+  const normalParallel = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: baseStats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(normalParallel.iocSlippageBps, 37.5);
+  assert.equal(normalParallel.breakdown?.fillRatePct, undefined);
+
+  const highDriftSnap = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: { ...baseStats, sigma: 8 }, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 60, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: { ...EMPTY_ARB_TELEMETRY, fillRate: 0.8, singleLegRate: 0.08 }, previous: null, now: T0,
+  });
+  assert.equal(highDriftSnap.iocSlippageBps, 50, '最高被 DEFAULT_ARB_CONFIG.maxIocSlippageBps=50 封顶');
+  assert.equal(highDriftSnap.breakdown?.fillRatePct, 80, 'fillRate < 0.85 时同步记录 fillRatePct');
+  assert.ok(highDriftSnap.reasons.some(line => line.includes('近期成交率 80%')), '说明文案与 85% 阈值单源一致');
+
+  const cappedByLive = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: { ...baseStats, sigma: 8 }, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(cappedByLive.iocSlippageBps, 30, '仍严格受 liveLimitsSlippageBps 封顶');
+
+  // 2) sequential 模式不加 22 + 2.5 * sigma 漂移缓冲，按旧 8 bps 基准计算（受 minIocSlippageBps=10 钳位时为 16）
+  const seqSnap = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, openMode: 'sequential', minIocSlippageBps: 10, maxIocSlippageBps: 35 }, pair, regime: 'rth',
+    stats: baseStats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(seqSnap.iocSlippageBps, 16, 'sequential 模式下保持 cost*1.5 + 2*effSlip + 8 = 16 bps');
+});
+
+test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄拦截、未核验 30bps 兜底与平仓宽滑点修复', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-depth-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let clock = T0;
+  const muA = spec('xyz', 'MU', { id: 15, sizeDecimals: 3, priceDecimals: 2, minQuote: 10, takerFeeBps: 0.9 });
+  const muB = spec('entropy', 'MU', { id: 19, sizeDecimals: 3, priceDecimals: 2, minQuote: 10, takerFeeBps: 0.2 });
+  const muPair = makePair(muA, muB);
+  const antA = spec('xyz', 'ANT', { id: 16, sizeDecimals: 2, priceDecimals: 2, minQuote: 10, takerFeeBps: 0.9 });
+  const antB = spec('entropy', 'ANTH', { id: 20, sizeDecimals: 3, priceDecimals: 1, minQuote: 10, takerFeeBps: 0.2 });
+  const antPair = makePair(antA, antB, 0.05); // 1 ANT = 0.05 ANTH (A=100, B=2000)
+
+  const quotes = new Map<string, { bid: number; ask: number; bidSz?: number | null; askSz?: number | null }>();
+  const depths = new Map<string, ReturnType<typeof depthSnapshot> | { pending: string } | null>();
+  const sent: { venue: LiveVenue; symbol: string; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean }[] = [];
+  const placeQueue: Record<LiveVenue, ((o: VenueOrder) => OrderOutcome)[]> = { lighter: [], rh: [], entropy: [], xyz: [] };
+
+  store.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, confirmMs: 0, hedgeWaitSec: 3, hedgeRetryMs: 500, hedgeAbortBps: 10, hedgeEdgeBps: 5, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0 }, clock);
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [muPair.key, antPair.key], limits: { perTradeUsd: 1000, maxOpen: 5, dailyLossUsd: 50, slippageBps: 50 } }, clock);
+
+  const live = createLiveTrader({
+    store, now: () => clock, log: () => {},
+    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    trader: venue => ({
+      async place(order: VenueOrder): Promise<OrderOutcome> {
+        order.beforeSend?.();
+        sent.push({ venue, symbol: order.market.symbol, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly });
+        const fn = placeQueue[venue].shift();
+        return fn ? fn(order) : { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'filled', confirmSource: 'sync', confirmAt: clock };
+      },
+      async resolve(): Promise<ResolveOutcome> { return { kind: 'absent', reason: '查无' }; },
+    }),
+    venueProblem: () => null,
+    pairOf: key => key === muPair.key ? muPair : key === antPair.key ? antPair : undefined,
+    quote: info => { const q = quotes.get(`${info.venue}:${info.symbol}`); return q ? { ...q, at: clock, changedAt: clock - 1_000 } : null; },
+    depth: info => depths.get(`${info.venue}:${info.symbol}`) ?? null,
+    takerFeeBps: info => info.market.takerFeeBps ?? 0,
+    account: () => ({ at: clock, snapshot: { collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } }),
+    readAccount: async () => ({ collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+
+  const makeMuSignal = (overrides?: Partial<LiveSignal>): LiveSignal => ({
+    direction: 'a_cheap', notionalUsd: 500, signalAt: clock, openMode: 'parallel_ioc', iocSlippageBps: 50,
+    check: { entryBps: 13.8, exitBps: -1.5, stopBps: 50.6, slippageBps: 1, minNetBps: 3 },
+    strategy: { entrySpread: -12.7, entryBaseline: 1.67, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, rules: { exitBps: -1.5, stopBps: 50.6, maxHoldMinutes: 30 } },
+    ...overrides,
+  });
+  const muSample = () => sampleAt(clock, 730.715, 731.84, { symbol: muPair.key, aBid0: 730.65, aAsk0: 730.78, bBid0: 731.76, bAsk0: 731.92 });
+
+  // 1) 复现 lmx54orhf-1：Entropy 买一只有 0.014（$10.24，80%=$8.19 < minQuote $10）→ 直接拦下不开仓
+  quotes.set('xyz:MU', { bid: 730.65, ask: 730.78, bidSz: 2, askSz: 2 });
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: 0.014, askSz: 1 });
+  depths.set('xyz:MU', depthSnapshot({ bids: [[730.65, 2]], asks: [[730.78, 2]] }, clock));
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, 0.014], [730.45, 5]], asks: [[731.92, 1]] }, clock)); // 730.45 在 -17.9 bps 远超 3 bps 带宽
+  const blockedThin = live.prepare(muPair, makeMuSignal(), muSample());
+  assert.equal(typeof blockedThin, 'string');
+  assert.match(String(blockedThin), /实时盘口深度不足/);
+  assert.equal(sent.length, 0);
+
+  // 2) pending/吃穿无量/过期且无 BBO 挂单量时均 fail-closed 拦截；L2 pending 但有新鲜 BBO 挂单量时可回退放行；minQuote=0 配对 80%<$10 亦被 $10 底线拦截
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
+  depths.set('entropy:MU', { pending: '等待盘口推送' });
+  const blockedPending = live.prepare(muPair, makeMuSignal(), muSample());
+  assert.match(String(blockedPending), /实时盘口深度未就绪/);
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: 2, askSz: 2 });
+  const bboFallbackPending = live.prepare(muPair, makeMuSignal(), muSample());
+  assert.equal(typeof bboFallbackPending, 'function', 'L2 pending 但新鲜 BBO 挂单量充足时可按 L1 深度继续');
+  // 新鲜 L2（731.76）被更鲜但缺量 BBO（bid=731.70）吃穿时 fail-closed 拦截
+  quotes.set('entropy:MU', { bid: 731.70, ask: 731.92 });
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, 2]], asks: [[731.92, 2]] }, clock - 100));
+  const blockedSwept = live.prepare(muPair, makeMuSignal(), muSample());
+  assert.match(String(blockedSwept), /实时盘口深度已过期|实时盘口深度失效/);
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, 2]], asks: [[731.92, 2]] }, clock - 20_000));
+  const blockedStale = live.prepare(muPair, makeMuSignal(), muSample());
+  assert.match(String(blockedStale), /实时盘口深度已过期/);
+
+  // minQuote=0 时仍对齐 checkOpen 的 $10 兜底
+  const zeroMinA = spec('lighter', 'ZEROQ', { id: 41, sizeDecimals: 2, priceDecimals: 2, minQuote: 0, takerFeeBps: 0 });
+  const zeroMinB = spec('entropy', 'ZEROQ', { id: 42, sizeDecimals: 2, priceDecimals: 2, minQuote: 0, takerFeeBps: 0.2 });
+  const zeroMinPair = makePair(zeroMinA, zeroMinB);
+  const zeroPairQuotes = new Map<string, { bid: number; ask: number; bidSz?: number | null; askSz?: number | null }>([
+    ['lighter:ZEROQ', { bid: 100, ask: 100.1, bidSz: 5, askSz: 5 }],
+    ['entropy:ZEROQ', { bid: 100.4, ask: 100.5, bidSz: 0.11, askSz: 5 }], // $11.044 × 80% = $8.835 < $10
+  ]);
+  const zeroStore = openVarLighterStore(path.join(dir, 'zero-min.sqlite'));
+  try {
+    zeroStore.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [zeroMinPair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 50 } }, clock);
+    const zeroLive = createLiveTrader({
+      store: zeroStore, now: () => clock, log: () => {},
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      trader: () => ({ async place() { throw new Error('should not place'); }, async resolve() { return { kind: 'absent', reason: '查无' }; } }),
+      venueProblem: () => null, pairOf: k => k === zeroMinPair.key ? zeroMinPair : undefined,
+      quote: info => { const q = zeroPairQuotes.get(`${info.venue}:${info.symbol}`); return q ? { ...q, at: clock, changedAt: clock - 1_000 } : null; },
+      takerFeeBps: info => info.market.takerFeeBps ?? 0,
+      account: () => ({ at: clock, snapshot: { collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } }),
+      readAccount: async () => ({ collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] }),
+      signalFor: () => new AbortController().signal,
+    });
+    const blockedZeroMin = zeroLive.prepare(zeroMinPair, makeMuSignal(), sampleAt(clock, 100.05, 100.45, { symbol: zeroMinPair.key, aBid0: 100, aAsk0: 100.1, bBid0: 100.4, bAsk0: 100.5 }));
+    assert.match(String(blockedZeroMin), /实时盘口深度不足/);
+  } finally {
+    zeroStore.close();
+  }
+
+  // 3) 较薄一腿 3 bps 深度仅 $150（~0.205 @ 731.76）：目标 $500 自动缩量至 $120（$150 × 80%）且放行 50 bps 滑点
+  clock += 60_000;
+  const thinBQty = 150 / 731.76; // 0.204985... -> 80% = 0.163988... -> orderPlan 向下取整 0.163 @ $119.28
+  quotes.set('xyz:MU', { bid: 730.65, ask: 730.78, bidSz: 2, askSz: 2 });
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: thinBQty, askSz: 2 });
+  depths.set('xyz:MU', depthSnapshot({ bids: [[730.65, 2]], asks: [[730.78, 2]] }, clock));
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, thinBQty]], asks: [[731.92, 2]] }, clock));
+  const commitShrunk = live.prepare(muPair, makeMuSignal(), muSample());
+  assert.equal(typeof commitShrunk, 'function');
+  (commitShrunk as () => void)();
+  await live.idle();
+  assert.equal(sent.length, 2);
+  assert.ok(sent[0]!.qty <= thinBQty * 0.8 + 1e-12 && sent[0]!.qty >= 0.16, `缩量后数量 ${sent[0]!.qty} <= 80% 深度`);
+  // 50 bps 滑点已生效（730.78 * 1.005 = 734.43 -> 有效数字取整）
+  assert.ok(sent[0]!.limit > 734, `双腿核验深度后放行 50 bps 限价 ${sent[0]!.limit}`);
+  assert.ok((live.active()[0]!.strategy?.notionalUsd ?? 999) <= 120.01, 'strategy.notionalUsd 同步记为缩量后金额');
+  const events = store.events(10).map(e => e.message);
+  assert.ok(events.some(m => m.includes('实时盘口缩量')), '记录缩量说明事件');
+
+  // 4) parallel_ioc 持仓触发 revert 平仓时跳过 5 bps 保利紧滑点，使用 >= 50 bps 宽滑点一次全平
+  placeQueue.xyz.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: 730.90, note: 'closeA', confirmSource: 'sync', confirmAt: clock }));
+  placeQueue.entropy.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: 731.70, note: 'closeB', confirmSource: 'sync', confirmAt: clock }));
+  sent.length = 0;
+  quotes.set('xyz:MU', { bid: 730.90, ask: 731.00 });
+  quotes.set('entropy:MU', { bid: 731.60, ask: 731.70 });
+  live.signalClosePosition(live.active()[0]!.id, 'revert', clock);
+  await live.idle();
+  assert.equal(sent.length, 2);
+  // 买平 Entropy 卖一 731.70，若被 5 bps 钳位则是 732.07，放宽至 >=50 bps 则 >= 735.35
+  assert.ok(sent[1]!.venue === 'entropy' && sent[1]!.limit >= 735, `parallel_ioc revert 平仓跳过 5 bps 紧滑点（limit=${sent[1]!.limit}）`);
+
+  // 5) sequential 且未发生 singleLeg 的 revert 仍保留保利紧滑点，但发生过 singleLeg 后也跳过保利紧滑点
+  clock += 6 * 60_000;
+  sent.length = 0;
+  depths.delete('xyz:MU');
+  depths.delete('entropy:MU');
+  quotes.set('xyz:MU', { bid: 730.65, ask: 730.78 });
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
+  // sequential a_cheap 且 firstLeg='entropy'：先卖 entropy 再买 xyz
+  const commitSeq = live.prepare(muPair, makeMuSignal({ openMode: 'sequential', notionalUsd: 500, iocSlippageBps: undefined }), muSample());
+  assert.equal(typeof commitSeq, 'function');
+  (commitSeq as () => void)();
+  await live.idle();
+  assert.equal(live.active().length, 1);
+  assert.equal(sent[0]!.qty, 0.683, 'sequential 模式不触发并发深度缩量');
+  sent.length = 0;
+  live.signalClosePosition(live.active()[0]!.id, 'revert', clock);
+  await live.idle();
+  assert.ok(sent[1]!.limit < 735, `顺序未单腿 revert 仍按保利紧滑点（limit=${sent[1]!.limit}）`);
+
+  // 已发生 singleLeg=true 的持仓（即使非 parallel_ioc）在 revert 平仓时也跳过 5 bps 紧滑点
+  clock += 6 * 60_000;
+  sent.length = 0;
+  placeQueue.xyz.push(
+    o => ({ kind: 'done', filledQty: o.qty, avgPrice: 730.78, note: 'open first', confirmSource: 'sync', confirmAt: clock }),
+    () => ({ kind: 'done', filledQty: 0.583, avgPrice: 730.71, note: 'flatten excess', confirmSource: 'sync', confirmAt: clock }),
+  );
+  placeQueue.entropy.push(
+    () => ({ kind: 'done', filledQty: 0.1, avgPrice: 731.76, note: 'partial', confirmSource: 'sync', confirmAt: clock }),
+  );
+  const commitSingle = live.prepare(muPair, makeMuSignal({ openMode: 'sequential', notionalUsd: 500, iocSlippageBps: undefined }), muSample());
+  (commitSingle as () => void)();
+  await live.idle();
+  // 等 3s 等待窗结束再推一轮 tick 完成单腿回补
+  clock += 3_500;
+  live.tick();
+  await live.idle();
+  assert.equal(live.active()[0]!.singleLeg, true);
+  sent.length = 0;
+  live.signalClosePosition(live.active()[0]!.id, 'revert', clock);
+  await live.idle();
+  assert.ok(sent[1]!.limit >= 735, `singleLeg=true 持仓 revert 平仓跳过 5 bps 紧滑点（limit=${sent[1]!.limit}）`);
+  assert.equal(live.active().length, 0);
+
+  // 6) prepare() 与提交闭包之间深度骤降或由双腿退化为单腿证据时拦截放弃；无深度证据 unverified 时并发 IOC 受 30 bps 兜底限制
+  clock += 6 * 60_000;
+  sent.length = 0;
+  quotes.set('xyz:MU', { bid: 730.65, ask: 730.78, bidSz: 2, askSz: 2 });
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: 2, askSz: 2 });
+  depths.set('xyz:MU', depthSnapshot({ bids: [[730.65, 2]], asks: [[730.78, 2]] }, clock));
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, 2]], asks: [[731.92, 2]] }, clock));
+  const latePrepared = live.prepare(muPair, makeMuSignal(), muSample()) as () => void;
+  assert.equal(typeof latePrepared, 'function');
+  // 提交前盘口深度突然塌缩
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: 0.01, askSz: 2 });
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, 0.01]], asks: [[731.92, 2]] }, clock));
+  latePrepared();
+  await live.idle();
+  assert.equal(sent.length, 0, '提交前深度骤降应直接跳过，0 发单');
+
+  // prepare 时双腿均有深度（verifiedBoth=true，按 50 bps 预演），提交前其中一腿丢失深度退化为仅单边深度也应放弃
+  clock += 1_000;
+  sent.length = 0;
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: 2, askSz: 2 });
+  depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, 2]], asks: [[731.92, 2]] }, clock));
+  const degradedPrepared = live.prepare(muPair, makeMuSignal(), muSample()) as () => void;
+  assert.equal(typeof degradedPrepared, 'function');
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
+  depths.delete('entropy:MU');
+  degradedPrepared();
+  await live.idle();
+  assert.equal(sent.length, 0, '提交前由双腿深度证据退化为单边深度应放弃，避免 50 bps 滑点裸奔');
+
+  // 无深度证据（unverified）时即使信号给 50 bps 滑点，仍被 UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS=30 收紧
+  clock += 6 * 60_000;
+  sent.length = 0;
+  depths.delete('xyz:MU');
+  depths.delete('entropy:MU');
+  quotes.set('xyz:MU', { bid: 730.65, ask: 730.78 });
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
+  const unverifiedCommit = live.prepare(muPair, makeMuSignal(), muSample()) as () => void;
+  unverifiedCommit();
+  await live.idle();
+  assert.equal(sent.length, 2);
+  // 730.78 * 1.003 = 732.97 < 733.5（若放行 50 bps 则 730.78 * 1.005 = 734.43）
+  assert.ok(sent[0]!.limit < 733.2, `无深度证据时限制为 30 bps 兜底上限（limit=${sent[0]!.limit}）`);
+  live.signalClosePosition(live.active()[0]!.id, 'manual', clock);
+  await live.idle();
+
+  // 7) ratio !== 1 (xyz:ANT|entropy:ANTH, ratio=0.05) + L208 离散步长二次紧缩收敛验证 + 异步 verifyEntropy 等待期间深度骤降拦截
+  clock += 6 * 60_000;
+  sent.length = 0;
+  // bMid=1999.5 (bBid0=1999.0, bAsk0=2000.0), B 卖盘 0.2512 ANTH（$502.40, 80%=0.20096 ANTH, depthCapUsd=$401.92）：
+  // 第一遍 orderPlan 401.92 / 1999.5 = 0.20101 -> floorTo = 0.201 > 0.20096 (明确触发 overB=true)，二次按 stepFloor(0.20096,3)=0.200 收紧至 $399.9 → 0.200 ANTH 一次放行！
+  quotes.set('xyz:ANT', { bid: 100.2, ask: 100.3, bidSz: 20, askSz: 20 });
+  quotes.set('entropy:ANTH', { bid: 1999.0, ask: 2000.0, bidSz: 1, askSz: 0.2512 });
+  depths.set('xyz:ANT', depthSnapshot({ bids: [[100.2, 20]], asks: [[100.3, 20]] }, clock));
+  depths.set('entropy:ANTH', depthSnapshot({ bids: [[1999.0, 1]], asks: [[2000.0, 0.2512]] }, clock));
+  const antSig: LiveSignal = {
+    direction: 'a_rich', notionalUsd: 500, signalAt: clock, openMode: 'parallel_ioc', iocSlippageBps: 50,
+    check: { entryBps: 10, exitBps: -1.5, stopBps: 50, slippageBps: 1, minNetBps: 3 },
+    strategy: { entrySpread: 20, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, rules: { exitBps: -1.5, stopBps: 50, maxHoldMinutes: 30 } },
+  };
+  const antSample = sampleAt(clock, 100.25, 1999.5, { symbol: antPair.key, ratio: 0.05, aBid0: 100.2, aAsk0: 100.3, bBid0: 1999.0, bAsk0: 2000.0 });
+  const commitAnt = live.prepare(antPair, antSig, antSample) as () => void;
+  assert.equal(typeof commitAnt, 'function');
+  commitAnt();
+  await live.idle();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.qty, 0.2, `ratio!=1 且 overB 时经 stepFloor 收敛到 0.200 ANTH（实测 ${sent[1]!.qty}）`);
+  live.signalClosePosition(live.active()[0]!.id, 'manual', clock);
+  await live.idle();
+
+  // P2-1 粗步长收敛验证（sizeDecimals=0, a_rich: bMid=10.0, aBid=11.0, aBids=2.4 -> depthCapUsd=21.12, aBaseCap=1.92 -> 第一遍 qty=2 触发 overA，第二遍收敛至 1；aBids=1.0 时 <1 步正确拒单）
+  clock += 6 * 60_000;
+  const coarseA = spec('xyz', 'CRS', { id: 51, sizeDecimals: 0, priceDecimals: 2, minQuote: 10, takerFeeBps: 0.9 });
+  const coarseB = spec('entropy', 'CRS', { id: 52, sizeDecimals: 0, priceDecimals: 2, minQuote: 10, takerFeeBps: 0.2 });
+  const coarsePair = makePair(coarseA, coarseB);
+  const cQuotes = new Map<string, { bid: number; ask: number; bidSz?: number | null; askSz?: number | null }>();
+  const cDepths = new Map<string, ReturnType<typeof depthSnapshot> | null>();
+  const cSent: { side: 'buy' | 'sell'; qty: number }[] = [];
+  const cStore = openVarLighterStore(path.join(dir, 'coarse.sqlite'));
+  try {
+    cStore.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, confirmMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0 }, clock);
+    cStore.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [coarsePair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 50 } }, clock);
+    const cLive = createLiveTrader({
+      store: cStore, now: () => clock, log: () => {},
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      verifyEntropy: async () => () => {},
+      trader: () => ({
+        async place(o) { o.beforeSend?.(); cSent.push({ side: o.side, qty: o.qty }); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok', confirmSource: 'sync', confirmAt: clock }; },
+        async resolve() { return { kind: 'absent', reason: '查无' }; },
+      }),
+      venueProblem: () => null, pairOf: k => k === coarsePair.key ? coarsePair : undefined,
+      quote: info => { const q = cQuotes.get(`${info.venue}:${info.symbol}`); return q ? { ...q, at: clock, changedAt: clock - 1_000 } : null; },
+      depth: info => cDepths.get(`${info.venue}:${info.symbol}`) ?? null,
+      takerFeeBps: info => info.market.takerFeeBps ?? 0,
+      account: () => ({ at: clock, snapshot: { collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } }),
+      readAccount: async () => ({ collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] }),
+      signalFor: () => new AbortController().signal,
+    });
+    cQuotes.set('xyz:CRS', { bid: 11.0, ask: 11.05, bidSz: 2.4, askSz: 10 });
+    cQuotes.set('entropy:CRS', { bid: 9.99, ask: 10.01, bidSz: 10, askSz: 10 });
+    cDepths.set('xyz:CRS', depthSnapshot({ bids: [[11.0, 2.4]], asks: [[11.05, 10]] }, clock));
+    cDepths.set('entropy:CRS', depthSnapshot({ bids: [[9.99, 10]], asks: [[10.01, 10]] }, clock));
+    const cSample = sampleAt(clock, 11.025, 10.0, { symbol: coarsePair.key, aBid0: 11.0, aAsk0: 11.05, bBid0: 9.99, bAsk0: 10.01 });
+    const cSig: LiveSignal = {
+      direction: 'a_rich', notionalUsd: 50, signalAt: clock, openMode: 'parallel_ioc', iocSlippageBps: 50,
+      check: { entryBps: 10, exitBps: -1.5, stopBps: 1500, slippageBps: 1, minNetBps: 3 },
+      strategy: { entrySpread: 990, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, rules: { exitBps: -1.5, stopBps: 1500, maxHoldMinutes: 30 } },
+    };
+    (cLive.prepare(coarsePair, cSig, cSample) as () => void)();
+    await cLive.idle();
+    assert.equal(cSent.length, 2);
+    assert.equal(cSent[0]!.qty, 1, 'sizeDecimals=0 且 aBaseCap=1.92 时从 qty=2 收敛为合法步长 1');
+    cLive.signalClosePosition(cLive.active()[0]!.id, 'manual', clock);
+    await cLive.idle();
+
+    // aBids=1.0 @ 15.0 ($15, 80%=$12 >= $10 minQuote), aBaseCap=0.8 < min step 1 → 通过深度金额校验后在 L208 离散步长校验处拒绝开仓
+    clock += 6 * 60_000;
+    cSent.length = 0;
+    cQuotes.set('xyz:CRS', { bid: 15.0, ask: 15.05, bidSz: 1.0, askSz: 10 });
+    cDepths.set('xyz:CRS', depthSnapshot({ bids: [[15.0, 1.0]], asks: [[15.05, 10]] }, clock));
+    assert.match(String(cLive.prepare(coarsePair, { ...cSig, signalAt: clock }, sampleAt(clock, 15.025, 10.0, { symbol: coarsePair.key, aBid0: 15.0, aAsk0: 15.05, bBid0: 9.99, bAsk0: 10.01 }))), /数量不足/);
+
+    // P1-2：commit() 之后、异步 verifyEntropy 等待期间同价撤单导致深度坍塌（价格未变，quoteProblem 放行），firstLegProblem 仍必须在发送前拦截
+    clock += 6 * 60_000;
+    cSent.length = 0;
+    cQuotes.set('xyz:CRS', { bid: 11.0, ask: 11.05, bidSz: 10, askSz: 10 });
+    cDepths.set('xyz:CRS', depthSnapshot({ bids: [[11.0, 10]], asks: [[11.05, 10]] }, clock));
+    cDepths.set('entropy:CRS', depthSnapshot({ bids: [[9.99, 10]], asks: [[10.01, 10]] }, clock));
+    let unhold!: () => void;
+    const paused = new Promise<void>(resolve => { unhold = resolve; });
+    const cLive2 = createLiveTrader({
+      store: cStore, now: () => clock, log: () => {},
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      verifyEntropy: async () => { await paused; return () => {}; },
+      trader: () => ({
+        async place(o) { o.beforeSend?.(); cSent.push({ side: o.side, qty: o.qty }); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok', confirmSource: 'sync', confirmAt: clock }; },
+        async resolve() { return { kind: 'absent', reason: '查无' }; },
+      }),
+      venueProblem: () => null, pairOf: k => k === coarsePair.key ? coarsePair : undefined,
+      quote: info => { const q = cQuotes.get(`${info.venue}:${info.symbol}`); return q ? { ...q, at: clock, changedAt: clock - 1_000 } : null; },
+      depth: info => cDepths.get(`${info.venue}:${info.symbol}`) ?? null,
+      takerFeeBps: info => info.market.takerFeeBps ?? 0,
+      account: () => ({ at: clock, snapshot: { collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } }),
+      readAccount: async () => ({ collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] }),
+      signalFor: () => new AbortController().signal,
+    });
+    (cLive2.prepare(coarsePair, makeMuSignal({ ...cSig, signalAt: clock, notionalUsd: 50 }), sampleAt(clock, 11.025, 10.0, { symbol: coarsePair.key, aBid0: 11.0, aAsk0: 11.05, bBid0: 9.99, bAsk0: 10.01 })) as () => void)();
+    await new Promise(r => setImmediate(r));
+    // 报价价格不变（11.0 / 11.05 / 9.99 / 10.01），仅卖盘所依赖买一挂单量塌缩至 0.5
+    cQuotes.set('xyz:CRS', { bid: 11.0, ask: 11.05, bidSz: 0.5, askSz: 10 });
+    cDepths.set('xyz:CRS', depthSnapshot({ bids: [[11.0, 0.5]], asks: [[11.05, 10]] }, clock));
+    unhold();
+    await cLive2.idle();
+    assert.equal(cSent.length, 0, 'verifyEntropy 异步等待期间同价撤单导致深度不足，必须在发包前拦截');
+    assert.equal(cLive2.active().length, 0);
+  } finally {
+    cStore.close();
+  }
 });

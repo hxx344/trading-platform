@@ -1693,3 +1693,29 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
   - 保留原有 `POST /settings`、`POST /arb/config` 与 `POST /live/settings` 端点及各自校验逻辑，**不**在启动时自动将既有的仅采集/仅策略配对静默合并进 `liveSettings.pairs`；未入白名单的存量双实时流配对通过前端过渡提示由用户按需点击 `纳入实盘`。
   - 修复统计与展示不一致：`state()` 按 `bucketOf(snap?.ready ? snap.clipUsd : params.notionalUsd)` 取盘口档位并填充非对称 `entryBpsRich` / `entryBpsCheap` 与 `arbReady`（仅 `snap.ready` 时输出数值、`!snap.ready` 时返回 `null` 并回退常规阈值，消除总览入场线与 `GateLine` 偏差），并按 `params.enabled || arb` 计算 `gate`；`arbView()` 对 `summary.selectedPairs`、`showGate`、排序与 24h 遥测统计统一受 `arbConfig.enabled` 门控；`orphans()` 将 `arb` 配对纳入 `enabled: true, arb: true` 并附带 `arb?: true` 标记以便失联停用；`readiness()` 将自适应配对计入已启用策略统计；`tools/varlighter/pull.ts` 的 `--enabled` 过滤改为 `row.enabled || row.arb === true`。
 - **回滚约束（回滚版本 `v0.145.0`）**：未修改 SQLite 表结构，也未向既有状态键写入破坏兼容的必选字段；代码与静态页可直接回退至 `v0.145.0` 并恢复三处独立清单（同时保留 `v0.145.0` 引入的 HL 批量下单与 `parallelHedgeLimit` 硬上限）。审查详情见 [2026-12-02-dexspread-unified-pair-mode.md](reviews/2026-12-02-dexspread-unified-pair-mode.md)。
+
+## 42. 并发 IOC 实时深度动态缩量、漂移滑点护盾与平仓滑点修复（v0.147.0，R3，回滚版本 v0.146.0）
+
+针对 `xyz:MU|entropy:MU` 实盘复盘（`lmx54orhf-1`：0.683 固定 $500 并发 IOC 下在薄盘口 Entropy 仅成 2% 引发单腿强平手续费磨损，且剩余配对回归平仓受 5 bps 保利滑点钳位造成 Entropy 首次平仓落空追价）及 `0xde2f5bdd` 链上深度实证发现（实际吃深宽度中位数仅 `0.1–1.2 bps`，但限价放宽至 `±50 bps` 以扛 ~650–780 ms 在途同向漂移并按较薄腿实时深度动态切单），在不新增配置键与库表结构的前提下升级并发 IOC 深度预算、自适应护盾与平仓保护：
+
+### 42.1 改变的行为
+
+1. **实时 L1+L2 盘口深度暴露与动态缩量（[feeds.ts](../src/varlighter/feeds.ts) / [engine.ts](../src/varlighter/engine.ts) / [live.ts](../src/varlighter/live.ts)）**：
+   - `DepthSnapshot` 附带前 20 档只读 `bids` / `asks`；`TopPoint`、`HyperliquidStream` 与 `LighterStream` 在不改变历史价格事件序列与 `topChangedAt` 静默判定的前提下旁路保存实时一档挂单量（`bidSz` / `askSz`，回退 `market_stats` 时清除）。新增纯函数 `bookDepthNotional`、`mergeBookSideLevels` 与 `effectiveBookDepth`：支持用更鲜 `bbo` 一档价/量剔除已被吃穿的陈旧 `l2Book` 档位并更新最优档数量；`l2Book` 尚未到达时可回退至新鲜 `bbo` 一档挂单量；`l2Book` 过期或待就绪且无新鲜 `bbo` 挂单量时 fail-closed 返回 `stale` / `blocked`。
+   - `live.ts` 新增 `parallelDepthBudget` 与提交/发单前共享核对 `parallelDepthProblem`：仅作用于 `openMode === 'parallel_ioc'`（顺序开仓不受影响）。取两腿开仓成交方向在 `PARALLEL_DEPTH_BAND_BPS = 3` 基点带宽内可用美元深度与基础数量，按较薄一腿 `PARALLEL_DEPTH_HAIRCUT = 0.8`（80% 折算）自动收紧本次开仓目标美元额（低于 `Math.max(10, pair.a.market.minQuote, pair.b.market.minQuote)` 时直接跳过不开仓）。`L208` 离散步长二次核对按合法步长上限（`stepFloor`）反算收敛美元额，确保 `orderPlan` 取整后的两腿基础数量绝不超过可用基础深度 80%，并在提交闭包与 `firstLegProblem`（覆盖 `advance` 异步 `verifyEntropy` 核验后及 `sendBatch` 发包 `beforeSend` 前）持续复核实时深度变化与降级退化；当两侧或单侧缺少真实深度证据时，并发 IOC 滑点仍由 `UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS = 30` bps 保底限制，仅在双腿均获实时深度核验后才允许放宽至用户配置上限 `Math.min(signal.iocSlippageBps ?? settings.limits.slippageBps, settings.limits.slippageBps)`（默认 `50 bps`）。
+2. **自适应保护滑点引入抗同向漂移缓冲并上调默认值（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts) / [varlighter-arb-form.ts](../web/src/varlighter/varlighter-arb-form.ts)）**：
+   - `DEFAULT_ARB_CONFIG` 的 `minIocSlippageBps` 从 `10` 上调至 `25`、`maxIocSlippageBps` 从 `35` 上调至 `50`（配置键、校验上下界与已有已存配置完全兼容；`DEFAULT_LIVE_SETTINGS.limits.slippageBps = 30` 保持不变）。
+   - `computeAdaptiveParams` 在 `parallel_ioc` 模式下按 `22 + 2.5 * sigma` 加入抗在途同向漂移缓冲（`sequential` 模式保留 `8`），并在成交率 `< 85%`（`+5 bps`，同时同步 `breakdown.fillRatePct` 与 `formatAdaptiveReasons` 说明阈值）、`< 60%`（再 `+10 bps`）及单腿率 `> 5%`（`+8 bps`）时自适应上调 `iocSlippageBps`，始终严格受 `Math.min(config.maxIocSlippageBps, liveLimitsSlippageBps)` 约束。
+3. **修复 `parallel_ioc` 与已单腿持仓回归平仓 5 bps 滑点二次单腿缺陷（[live.ts](../src/varlighter/live.ts)）**：
+   - `closing` 分支计算 `tight` 保利限价时，排除 `position.openMode === 'parallel_ioc'` 与 `position.singleLeg` 的持仓：已发生单腿强平的沉没成本不再把剩余配对平仓压缩到 `5 bps`，且并发批量平仓使用宽滑点（首轮 `>= 50 bps`）保护两腿同块全成，避免一腿平掉另一腿 `ioc` 落空追价。顺序开仓且未发生单腿的持仓完整保留既有保利限价逻辑。
+
+### 42.2 影响面、失败、本次不做与回滚
+
+- **影响面**：改动局限于 `src/varlighter/{feeds,arb-adaptive,live,engine}.ts`、`web/src/varlighter/varlighter-arb-form.ts` 与相关测试及文档；未改 SQLite 表结构、`liveSettings` / `liveExec*` / `arbConfig` 键格式，未修改 `DEFAULT_LIVE_SETTINGS.limits.slippageBps`。
+- **失败与恢复**：L2 盘口未就绪/过期且无新鲜 BBO 一档数量时 fail-closed 拦截本次并发开仓，不发出半边或盲单；提交前深度萎缩同样当场放弃；无深度证据测试桩或降级路径下仍维持 `30 bps` 滑点安全上限。
+- **本次不做（登记）**：`0xde2f5bdd` 式连续净库存与跨日资金费 Carry 模式（15–25× 杠杆、700 ms 无冷却连续扫盘、`Long > Short` 单笔直接翻仓）；只读 MCP `varlighter` 工具对 `xyz:` 配对键参数校验放行。
+- **回滚版本 `v0.146.0`**：无数据库迁移或配置格式变化，可直接回退至 `v0.146.0`；已保存在服务器 SQLite 中的既有用户参数（如 `limits.slippageBps = 30`、`arbConfig.maxIocSlippageBps = 35`）升级/回滚均原样保留。
+
+### 42.3 验证与审查
+
+- 已通过 `pnpm check`、`pnpm build:web`、10 组零跳过 DEX/前端单测与 `test/dex-service.test.ts`（9 通过 + Windows 跳过 3 项 Linux 库锁用例，转交 Linux CI）；两轮独立只读 R3 审查第 2 轮结论为 **`通过（0 P0 / 0 P1 / 0 P2 / 0 P3）`**，详情与待实盘验证范围见 [2026-12-02-dexspread-depth-sizing-ioc-drift.md](reviews/2026-12-02-dexspread-depth-sizing-ioc-drift.md)。

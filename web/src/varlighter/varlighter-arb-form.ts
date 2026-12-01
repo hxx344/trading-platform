@@ -29,13 +29,13 @@ export interface ArbNumberField {
 }
 
 export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
-  { key: 'clipUsd', label: '单笔目标切片', min: 10, max: 50_000, unit: '美元', hint: '随 1k 盘口冲击与单腿率自动向下缩量' },
+  { key: 'clipUsd', label: '单笔目标切片', min: 10, max: 50_000, unit: '美元', hint: '单笔目标上限，开仓时按两腿 3 bps 实时盘口深度（80% 折算）与 1k 冲击自动向下缩量' },
   { key: 'maxPairNotionalUsd', label: '单配对总上限', min: 10, max: 500_000, unit: '美元', hint: '同配对全部并行切片的名义总额上限' },
   { key: 'maxClipsPerPair', label: '单配对最大切片数', min: 1, max: 5, integer: true, unit: '笔', hint: '同方向阶梯叠仓切片上限，需先等在途切片成交' },
   { key: 'clipCooldownSec', label: '切片/回归冷却', min: 1, max: 120, integer: true, unit: '秒', hint: '同向叠仓间隔与回归平仓后的短冷却' },
   { key: 'clipStepBps', label: '阶梯递进阈值', min: 0, max: 20, unit: '基点', hint: '第 k 笔切片在基线阈值上额外加 k × 步长' },
   { key: 'minIocSlippageBps', label: '最小保护 IOC 滑点', min: 2, max: 100, unit: '基点', hint: '保护 IOC 限价吃单的滑点下限' },
-  { key: 'maxIocSlippageBps', label: '最大保护 IOC 滑点', min: 2, max: 150, unit: '基点', hint: '成交率下滑时自适应放宽的上限，仍受全局限额约束' },
+  { key: 'maxIocSlippageBps', label: '最大保护 IOC 滑点', min: 2, max: 150, unit: '基点', hint: '并发 IOC 抗在途同向漂移的保护上限（默认 50 bps），仍受实盘限额滑点保护约束' },
   { key: 'minEntryBps', label: '最小入场偏离', min: 2, max: 200, unit: '基点', hint: '仍与实时成本底线取较大值（保本+最低净利）' },
   { key: 'maxEntryBps', label: '最大入场偏离', min: 5, max: 500, unit: '基点', hint: '自适应上调的上限（低于成本底线时按底线拦截）' },
   { key: 'minExitBps', label: '最小出场偏离', min: -20, max: 10, unit: '基点', hint: '负值为跨过基线继续吃到反向价差的过冲平仓' },

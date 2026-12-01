@@ -413,11 +413,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       });
   // 逐笔一档录制（第 30 节）：正式运行时由工作线程写库，主线程只攒批。
   const resolvedTickFile = tickStoreFile ?? (useLeadWorker ? join(dirname(store.file), TICK_DB_FILE) : null);
+  const makeTickSink = tickSink ?? (useLeadWorker ? workerTickSink : directTickSink);
   const recorder = createTickRecorder({
-    sink: resolvedTickFile === null ? null : handlers => {
-      if (useLeadWorker && !tickSink) return workerTickSink(resolvedTickFile, handlers, now);
-      return (tickSink ?? directTickSink)(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined);
-    },
+    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined),
     log,
   });
   /** 在录的腿：「场所:市场编号」→ 腿键。 */

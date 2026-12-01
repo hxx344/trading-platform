@@ -45,7 +45,9 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   assert.equal(status({ storage: null, full: true, lastWriteAt: null }), '已启用 · 等待首次写入', '新线程没有测量前不借旧批次判定');
   assert.equal(status({ storage: { ...storage, full: true, checkedAt: 10_000 } }), '维护读数待更新');
   assert.equal(status({ storage: { ...storage, checkedAt: now + 1 } }), '维护读数待更新');
-  assert.equal(status({ storage: { ...storage, full: true, error: '维护失败' } }), '存储维护失败');
+  const failed = { ...record, storage: { ...storage, full: true, error: '维护失败' } };
+  assert.equal(recordingStatus(failed, true, now).text, '上次存储维护失败');
+  assert.equal(recordingStatus(failed, true, now + 86_400_000).text, '上次存储维护失败');
   assert.equal(recordingStatus(record, false, now).text, '状态待更新');
   assert.equal(recordingStatus({ on: true }, true, now).text, '状态未上报');
 });

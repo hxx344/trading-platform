@@ -123,7 +123,7 @@ export function recordingStatus(record: RecordingView, fresh: boolean, now: numb
   if (record.error) return { text: record.on === false ? '未能启动' : '录制异常', tone: 'bad' };
   if (record.on === false) return { text: '未启用', tone: '' };
   const storage = record.storage;
-  if (storage?.error) return { text: '存储维护失败', tone: 'bad' };
+  if (storage?.error) return { text: '上次存储维护失败', tone: 'bad' };
   if (storage && !recordingReportFresh(storage.checkedAt, now, record.policy?.maintenanceMs)) return { text: '维护读数待更新', tone: 'warn' };
   if (storage?.full === true) return { text: '存储保护已停写', tone: 'bad' };
   if (storage === undefined && record.full === true) return { text: '上次批次回报停写', tone: 'warn' };

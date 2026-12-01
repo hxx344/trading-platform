@@ -67,6 +67,8 @@ export function directTickSink(file: string, handlers: TickSinkHandlers, now: ()
 
 /** 工作线程写入：第一批（或第一份在录的配对）到来时才启动线程；线程退出后 TICK_RESPAWN_MS 内的批次不交出。 */
 export function workerTickSink(file: string, handlers: TickSinkHandlers, now: () => number = Date.now,
+  // 引擎向写入端传递的第四参供进程内参考腿使用。工作线程自行创建行情连接。
+  _binance?: Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'>,
   startWorker = (tickFile: string) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] })): TickSink {
   let worker: Worker | null = null, closed = false, retryAt = -Infinity, closing: Promise<void> | null = null;
   /** 最近一份在录的配对：线程每次启动后先交给它。 */

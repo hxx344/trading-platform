@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { SETTINGS_KEY, TICKS_PAGE_MAX, createVarLighterEngine } from '../src/varlighter/engine.ts';
+import { SETTINGS_KEY, TICKS_PAGE_MAX, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
@@ -218,7 +218,7 @@ test('同步构造 Worker 失败只结算一次丢弃，实际收到新线程维
   const worker = Object.assign(new EventEmitter(), {
     postMessage(message: TickWorkerRequest) { if (message.type === 'close') queueMicrotask(() => worker.emit('exit', 0)); },
   });
-  const recorder = createTickRecorder({ sink: handlers => workerTickSink('unused', handlers, () => now, () => {
+  const recorder = createTickRecorder({ sink: handlers => workerTickSink('unused', handlers, () => now, undefined, () => {
     if (++attempts === 1) throw new Error('构造失败替身');
     return worker as unknown as Worker;
   }) });
@@ -540,7 +540,10 @@ test('真实录制 Worker 忽略关闭请求时，1.5 秒后仅强制终止一�
 test('工作线程写库：批次经线程落进库文件并应答；关闭后线程退出，库可读', async t => {
   const { dir } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
   const acks: TickAck[] = [], logs: string[] = [];
-  const sink = workerTickSink(file, { ack: ack => acks.push(ack), lost: () => logs.push('lost'), log: line => logs.push(line) });
+  const makeSink: NonNullable<EngineOptions['tickSink']> = workerTickSink;
+  const inProcessFeed = () => { throw new Error('工作线程不应调用进程内的行情连接'); };
+  const sink = makeSink(file, { ack: ack => acks.push(ack), lost: () => logs.push('lost'), log: line => logs.push(line) }, Date.now,
+    { connect: inProcessFeed, fetchImpl: inProcessFeed });
   try {
     assert.equal(sink.post({ seq: 1, ticks: [['rh:BTC', k(T0), 100, 100.02], ['rh:BTC', k(T0, 1), 100.01, 100.03]], signals: [signal(T0)] }), true);
     assert.equal(sink.post({ seq: 2, ticks: [['rh:BTC', k(T0, 1), 9, 9], ['lighter:BTC', k(T0 + 1), null, null]], signals: [] }), true);

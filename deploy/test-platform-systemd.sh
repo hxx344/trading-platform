@@ -847,4 +847,9 @@ assert_page v99.1.8
 market_probe "$app/market"
 fi
 
+if runs downgrade; then
+  # shellcheck source=deploy/test-dex-handoff.sh
+  (source "$root/deploy/test-dex-handoff.sh")
+fi
+
 printf 'Real systemd acceptance passed (%s).\n' "$scenario"

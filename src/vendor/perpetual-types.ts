@@ -38,6 +38,8 @@ export interface PerpetualQuote {
   sourceTime: number | null;
   receivedAt: number;
   transport: "ws" | "rest";
+  bidAt?: number;
+  askAt?: number;
   bidAskAt?: number;
   markAt?: number;
   fundingAt?: number;

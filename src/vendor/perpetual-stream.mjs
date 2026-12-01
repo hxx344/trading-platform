@@ -15,6 +15,8 @@ const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
 const catalogFields = new Set(['delisting', 'delistingAt', ...feeFields, ...identityFields]);
 const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
 const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
+const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
+const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
 const historyIdentities = new WeakMap();
 
 /** Only changed fields cross the wire. The retained baseline is exactly what readers received. */
@@ -28,12 +30,13 @@ export function createPerpetualPatch(snapshot, previous, freshnessMs = 5_000) {
     const changes = {};
     for (const field of streamValueFields) if (old[field] !== quote[field]) changes[field] = quote[field] ?? null;
     const confirmed = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs);
+    const equity = ranksAsEquity(quote);
     // A price change includes its own original timestamp. Unchanged book/mark/rate
-    // confirmations stay paced even when an unrelated last-trade price changes.
+    // confirmations stay paced except when their timing is evidence in the equity unit check.
     for (const field of streamTimeFields) {
       const valueField = field === 'fundingAt' ? 'fundingRate' : field.endsWith('UpdatedAt') ? field.slice(0, -9) : field.slice(0, -2);
       const changed = Object.hasOwn(changes, valueField) || (field === 'bidAskAt' && (Object.hasOwn(changes, 'bid') || Object.hasOwn(changes, 'ask')));
-      if ((confirmed || changed) && old[field] !== quote[field]) changes[field] = quote[field] ?? null;
+      if ((confirmed || changed || (equity && equityUnitTimes.includes(field))) && old[field] !== quote[field]) changes[field] = quote[field] ?? null;
     }
     if (!Object.keys(changes).length) continue;
     // Receipt time is transport metadata, never a substitute for field timestamps.
@@ -68,7 +71,8 @@ export function createPerpetualDelta(snapshot, previous, freshnessMs = 5_000) {
   for (const quote of snapshot.quotes) {
     const key = `${quote.exchange}:${quote.symbol}`, old = previous.get(key);
     seen.add(key);
-    if (!old || streamValueFields.some(field => old[field] !== quote[field]) || Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)) {
+    if (!old || streamValueFields.some(field => old[field] !== quote[field]) || Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
+      || (ranksAsEquity(quote) && equityUnitTimes.some(field => old[field] !== quote[field]))) {
       updates.push(quote); previous.set(key, quote);
     }
   }

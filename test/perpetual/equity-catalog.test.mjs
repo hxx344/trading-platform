@@ -52,7 +52,7 @@ test('Entropy 预上市市值合约即使误入清单也隔离，同一清单能
 const anchor = { status: 'Trading', contractType: 'LinearPerpetual', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'X', symbol: 'XUSDT', baseCoin: 'X', settleCoin: 'USDT', quoteCoin: 'USDT' };
 function pagesFrom(pages, cursors) {
   return async url => {
-    if (url.includes('/tickers?')) return { result: { list: [{ symbol: anchor.symbol, bid1Price: '100', ask1Price: '100' }] } };
+    if (url.includes('/tickers?')) return { retCode: 0, result: { list: [{ symbol: anchor.symbol, bid1Price: '100', ask1Price: '100' }] } };
     const cursor = new URL(url).searchParams.get('cursor') ?? '';
     cursors.push(cursor);
     assert.ok(pages.has(cursor), '意外的目录游标 ' + cursor);
@@ -88,5 +88,28 @@ test('截断、循环和异常游标使 --check 及写入模式都在报告差�
     await assert.rejects(generateEquityList({ sources, target, check, log: line => logs.push(line) }), expected);
     assert.deepEqual(logs, []);
     assert.equal(readFileSync(target, 'utf8'), '原清单\n');
+  }
+});
+
+test('Bybit 目录后续页和报价都须返回数值成功码，两种生成模式失败时保留旧文件', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'equity-response-')), target = join(dir, 'catalog.mjs');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(target, '已有股票目录\n');
+  const request = pagesFrom(new Map([['', page([anchor], 'last')], ['last', page([])]]), []);
+  for (const endpoint of ['目录', '报价']) for (const retCode of [undefined, 10001, '0']) {
+    const sources = { bybit: () => readBybitEquities(async url => {
+      const response = await request(url);
+      if (endpoint === '目录' ? new URL(url).searchParams.get('cursor') === 'last' : url.includes('/tickers?')) {
+        return retCode === undefined ? { result: response.result } : { ...response, retCode };
+      }
+      return response;
+    }) };
+    for (const check of [true, false]) {
+      const logs = [];
+      const error = endpoint === '目录' ? /目录.*已取 2 页.*retCode/ : /报价.*retCode/;
+      await assert.rejects(generateEquityList({ sources, target, check, log: line => logs.push(line) }), error);
+      assert.deepEqual(logs, []);
+      assert.equal(readFileSync(target, 'utf8'), '已有股票目录\n');
+    }
   }
 });

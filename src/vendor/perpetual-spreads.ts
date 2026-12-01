@@ -100,31 +100,42 @@ const EQUITY_RECHECK_RATIO = Math.sqrt(1.5);
 const EQUITY_REFERENCE_AGREEMENT = 1.03;
 const priceRatio = (a: number, b: number) => Math.max(a, b) / Math.min(a, b);
 
+// Older snapshots only carry bidAskAt (the older side). Their receipt is an upper bound
+// on formation time, never a lower bound on when either side was actually observed.
+function lastBookObservation(quote: PerpetualQuote, sides: "bid" | "ask" | "both"): number {
+  const bid = sides === "ask" ? -Infinity : quote.bidAt ?? quote.receivedAt;
+  const ask = sides === "bid" ? -Infinity : quote.askAt ?? quote.receivedAt;
+  return Math.min(quote.receivedAt, Math.max(bid, ask));
+}
+
 function equityUnitReview(left: PerpetualQuote, right: PerpetualQuote, mode: PerpetualPriceMode, leftRate: number, rightRate: number, now: number): string | null {
   const bookMid = (quote: PerpetualQuote) => positive(quote.bid) && positive(quote.ask) && quote.ask >= quote.bid ? (quote.bid + quote.ask) / 2 : null;
   const a = mode === "mark" ? left.mark : bookMid(left), b = mode === "mark" ? right.mark : bookMid(right);
   // With only one book side, compare only a genuine non-overlapping bid/ask. A wide or incomplete
   // book cannot manufacture evidence of a unit change from an arbitrary side taken as its midpoint.
-  const executableRatio = Math.max(
-    positive(left.bid) && positive(right.ask) ? left.bid * leftRate / (right.ask * rightRate) : 0,
-    positive(right.bid) && positive(left.ask) ? right.bid * rightRate / (left.ask * leftRate) : 0);
+  const sellLeft = positive(left.bid) && positive(right.ask) ? left.bid * leftRate / (right.ask * rightRate) : 0;
+  const sellRight = positive(right.bid) && positive(left.ask) ? right.bid * rightRate / (left.ask * leftRate) : 0;
+  const executableRatio = Math.max(sellLeft, sellRight);
   if (mode === "book" && executableRatio < EQUITY_RECHECK_RATIO) return null;
-  const ratio = positive(a) && positive(b) ? priceRatio(a * leftRate, b * rightRate) : executableRatio;
+  const bothMids = positive(a) && positive(b);
+  const ratio = bothMids ? priceRatio(a * leftRate, b * rightRate) : executableRatio;
   if (ratio < EQUITY_RECHECK_RATIO) return null;
-  const reference = (quote: PerpetualQuote) => {
-    const primaryAt = quotePriceTime(quote, mode);
-    const [value, stamp, source] = quote.equityIndexAt !== undefined
+  const reference = (quote: PerpetualQuote, side: "bid" | "ask") => {
+    const primaryAt = mode === "mark" ? quotePriceTime(quote, "mark") : lastBookObservation(quote, bothMids ? "both" : side);
+    const [value, stamp, source] = quote.equityIndexAt != null
       ? [quote.equityIndex, quote.equityIndexAt, "指数"] as const
       : mode === "book" ? [quote.mark, quote.markAt, "标记价"] as const : [bookMid(quote), quote.bidAskAt, "盘口中间价"] as const;
-    const at = Math.min(quote.receivedAt, stamp ?? NaN);
-    // A reference from before the price jump cannot reconfirm its unit, even if still within the usual age limit.
-    return typeof value === "number" && positive(value) && at <= now + 5_000 && at >= primaryAt && at - primaryAt <= 5_000 ? { value, at, source } : null;
+    const firstAt = Math.min(quote.receivedAt, stamp ?? NaN);
+    const lastAt = source === "盘口中间价" ? lastBookObservation(quote, "both") : firstAt;
+    // Every side of the reference must have been observed after the complete primary price formed.
+    if (typeof value !== "number" || !positive(value) || !(firstAt >= primaryAt && lastAt >= firstAt && lastAt <= now + 5_000 && lastAt - primaryAt <= 5_000)) return null;
+    return { value, firstAt, lastAt, source };
   };
-  const first = reference(left), second = reference(right);
+  const first = reference(left, sellLeft >= sellRight ? "bid" : "ask"), second = reference(right, sellLeft >= sellRight ? "ask" : "bid");
   const names = [`${left.exchange}/${left.symbol}`, `${right.exchange}/${right.symbol}`].sort().join("、");
   const priceKind = mode === "mark" ? "标记价" : a !== null && b !== null ? "盘口中间价" : "两腿可成交报价";
   const evidence = `${left.base.slice(7)} · ${names} · ${priceKind}相差 ${ratio.toFixed(2)} 倍`;
-  if (!first || !second || Math.abs(first.at - second.at) > 5_000) return `${evidence}，缺少变价后同步的指数或参考报价`;
+  if (!first || !second || Math.max(first.lastAt, second.lastAt) - Math.min(first.firstAt, second.firstAt) > 5_000) return `${evidence}，缺少变价后同步的指数或参考报价`;
   const referenceRatio = priceRatio(first.value * leftRate, second.value * rightRate);
   if (referenceRatio <= EQUITY_REFERENCE_AGREEMENT) return null;
   const sources = [...new Set([first.source, second.source])].sort().join("与");
@@ -308,6 +319,11 @@ function quoteRankingExpiry(quote: PerpetualQuote, mode: PerpetualPriceMode, sta
     if (timestamp + maxAge + 1 > now) expiry = Math.min(expiry, timestamp + maxAge + 1);
   };
   deadline(quotePriceTime(quote, mode), staleAfterMs);
+  if (quote.receivedAt > now + 5_000 && quote.base.startsWith("EQUITY:")) {
+    const referenceAt = quote.equityIndexAt ?? (mode === "book" ? quote.markAt : lastBookObservation(quote, "both"));
+    const lastAt = Math.min(quote.receivedAt, referenceAt ?? NaN);
+    if (lastAt > now + 5_000) expiry = Math.min(expiry, lastAt - 5_000);
+  }
   deadline(quote.fundingAt, 300_000);
   deadline(quote.takerFeeAt, contractFeeMaxAgeMs);
   return expiry;

@@ -574,7 +574,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable }: { onExpired: () 
     </div> : null}
     {problem ? <div className="perp-notice" role="status">{problem}</div> : null}
     {view === "rank" && equityReviews.length > 0 ? <details className="perp-notice">
-      <summary>每股报价口径待复核 · {equityReviews.length} 个组合暂停排名</summary>
+      <summary>每股报价口径待复核 · {equityReviews.length} 个组合暂停排名（类别与多空方向筛选前）</summary>
       <ul>{equityReviews.slice(0, 50).map(reason => <li key={reason}>{reason}</li>)}</ul>
       {equityReviews.length > 50 ? <p>当前列出前 50 项，可按股票代码筛选。</p> : null}
     </details> : null}

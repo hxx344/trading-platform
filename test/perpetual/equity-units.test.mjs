@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyMarketIdentity, discoverMarkets, parseMessage } from '../../src/vendor/perpetual-exchanges.mjs';
 import { createPerpetualRankingSelector, defaultPerpetualFilters, rankBestPerpetualSpreads, rankPerpetualSpreads } from '../../src/vendor/perpetual-spreads.ts';
-import { createPerpetualChangedPatch, mergePerpetualQuote } from '../../src/vendor/perpetual-stream.mjs';
+import { createPerpetualChangedPatch, createPerpetualDelta, mergePerpetualQuote } from '../../src/vendor/perpetual-stream.mjs';
+import { createPerpetualSnapshotAccumulator } from '../../web/src/perpetual-feed.ts';
 
 const now = 1_800_000_000_000;
 const filters = { ...defaultPerpetualFilters, applyNumericThresholds: false };
@@ -72,17 +73,137 @@ test('跨计价币先用本轮有效汇率折算，汇率缺失或失效不提�
   assert.equal(select.equityReviews().length, 1);
 });
 
+test('稀疏盘口在指数之后才形成：旧指数不放行，重新确认后仍保留真实大价差', () => {
+  const market = { exchange: 'bybit', symbol: 'SOXLUSDT', base: 'EQUITY:SOXL', quoteCurrency: 'USDT' };
+  const update = (previous, offset, fields) => {
+    const at = now + offset;
+    const [delta] = parseMessage('bybit', { topic: 'tickers.SOXLUSDT', ts: at, data: { symbol: market.symbol, ...fields } }, [market], at);
+    return mergePerpetualQuote(previous, delta, at);
+  };
+  const peer = quote('gate', 100, { bid: 99, ask: 101, bidAt: now, askAt: now, equityIndex: 100, equityIndexAt: now + 1_200, receivedAt: now + 1_200 });
+  const start = update(undefined, 0, { bid1Price: '99', bid1Size: '1', ask1Price: '101', ask1Size: '1', indexPrice: '100' });
+  const bidChanged = update(start, 1_000, { bid1Price: '49', bid1Size: '1' });
+  const indexChanged = update(bidChanged, 1_200, { indexPrice: '100' });
+  const newBook = update(indexChanged, 1_500, { ask1Price: '51', ask1Size: '1' });
+  assert.deepEqual([newBook.bidAt, newBook.bidAskAt, newBook.equityIndexAt, newBook.askAt], [now + 1_000, now + 1_000, now + 1_200, now + 1_500]);
+  const select = createPerpetualRankingSelector();
+  assert.deepEqual(select(snapshot([newBook, peer]), filters, now + 1_500), []);
+  assert.match(select.equityReviews()[0], /缺少变价后同步/);
+  const confirmed = update(newBook, 1_600, { indexPrice: '100' });
+  let ranked = select(snapshot([confirmed, peer]), filters, now + 1_600);
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].spreadPercent, (99 / 51 - 1) * 100);
+  assert.deepEqual(select.equityReviews(), []);
+
+  const askOnly = update(confirmed, 1_700, { bid1Price: '0', bid1Size: '0' });
+  ranked = select(snapshot([askOnly, peer]), filters, now + 1_700);
+  assert.equal(ranked.length, 1, '只有卖一用于比较，清空买一无需再确认卖一');
+  assert.equal(ranked[0].spreadPercent, (99 / 51 - 1) * 100);
+  const askChanged = update(askOnly, 1_800, { ask1Price: '50', ask1Size: '1' });
+  assert.deepEqual(select(snapshot([askChanged, peer]), filters, now + 1_800), [], '单边报价须核对实际采用的一边');
+
+  const legacy = { ...newBook, bidAt: undefined, askAt: undefined };
+  assert.deepEqual(select(snapshot([legacy, peer]), filters, now + 1_500), [], '仅有较老 bidAskAt 的旧快照不能证明指数晚于两边');
+});
+
+test('标记价排名以盘口中间价复核时，两腿所有参与的买卖价须在同一个五秒窗口内', () => {
+  const left = quote('bybit', 100, { mark: 50, bidAt: now + 1_000, askAt: now + 1_200, bidAskAt: now + 1_000, receivedAt: now + 1_200 });
+  const right = quote('gate', 100, { mark: 100, markAt: now + 5_000, bidAt: now + 6_000, askAt: now + 6_100, bidAskAt: now + 6_000, receivedAt: now + 6_100 });
+  const select = createPerpetualRankingSelector(), options = { ...filters, priceMode: 'mark' };
+  assert.deepEqual(select(snapshot([left, right]), options, now + 6_100), [], '两边较老的价格刚好相差五秒，但最晚的卖一超出');
+  const synchronized = { ...left, bidAt: now + 1_101, bidAskAt: now + 1_101 };
+  assert.equal(select(snapshot([synchronized, right]), options, now + 6_100).length, 2);
+});
+
+test('无新行情时，独立参考价进入允许的时钟偏差窗口后增量排行也恢复', () => {
+  for (const priceMode of ['book', 'mark']) {
+    const primaryAt = now + 2_000, referenceAt = now + 6_000;
+    const pair = ['bybit', 'gate'].map((exchange, i) => priceMode === 'book'
+      ? quote(exchange, i ? 200 : 100, { bidAt: primaryAt, askAt: primaryAt, bidAskAt: primaryAt, equityIndex: 100, equityIndexAt: referenceAt, receivedAt: referenceAt })
+      : quote(exchange, 100, { bidAt: primaryAt, bidAskAt: primaryAt, askAt: referenceAt, mark: i ? 200 : 100, markAt: primaryAt, receivedAt: referenceAt }));
+    const data = snapshot(pair), select = createPerpetualRankingSelector(), options = { ...filters, priceMode };
+    for (const [at, count] of [[now, 0], [now + 999, 0], [now + 1_000, 2]]) {
+      const expected = rankPerpetualSpreads(data, options, at);
+      assert.equal(expected.length, count, priceMode);
+      assert.deepEqual(select(data, options, at), expected);
+      assert.equal(select.equityReviews().length, count ? 0 : 1);
+    }
+  }
+});
+
+test('同一五秒帧内的股票参考和两边盘口同价重确认，浏览器增量排名始终与完整快照一致', () => {
+  for (const ref of ['equityIndex', 'mark']) {
+    const market = { exchange: 'bybit', symbol: 'SOXLUSDT', base: 'EQUITY:SOXL', quoteCurrency: 'USDT' };
+    const reference = ref === 'mark' ? { markPrice: '100' } : { indexPrice: '100' };
+    const update = (previous, offset, fields) => {
+      const at = now + offset;
+      const [delta] = parseMessage('bybit', { topic: 'tickers.SOXLUSDT', ts: at, data: { symbol: market.symbol, ...fields } }, [market], at);
+      return mergePerpetualQuote(previous, delta, at);
+    };
+    let current = update(undefined, 0, { bid1Price: '99', bid1Size: '1', ask1Price: '101', ask1Size: '1', ...reference });
+    let peer = quote('gate', 100, { bidAt: now, askAt: now });
+    const key = 'bybit:SOXLUSDT', baseline = new Map([[key, current], ['gate:SOXLUSDT', peer]]);
+    const previousDelta = new Map(baseline), applyPatch = createPerpetualSnapshotAccumulator(), applyDelta = createPerpetualSnapshotAccumulator();
+    const patchRanking = createPerpetualRankingSelector(), deltaRanking = createPerpetualRankingSelector();
+    let sequence = 0;
+    const full = generatedAt => ({ ...snapshot([current, peer]), generatedAt, schemaVersion: 1, monitorId: 'perpetual', streamId: 'equity-test', sequence });
+    applyPatch(full(now)); applyDelta(full(now));
+    const compare = (offset, count, reviewCount, changedKeys) => {
+      const at = now + offset; sequence++;
+      const data = full(at), quotes = new Map(data.quotes.map(q => [q.exchange + ':' + q.symbol, q]));
+      const frame = createPerpetualChangedPatch(data, quotes, baseline, changedKeys);
+      const patched = applyPatch({ ...frame, baseSequence: sequence - 1 });
+      const materializedDelta = applyDelta(createPerpetualDelta(data, previousDelta));
+      const expected = rankPerpetualSpreads(data, filters, at);
+      assert.equal(expected.length, count, ref + ' full @' + offset);
+      assert.deepEqual(patchRanking(patched, filters, at), expected, ref + ' patch @' + offset);
+      assert.deepEqual(deltaRanking(materializedDelta, filters, at), expected, ref + ' delta @' + offset);
+      assert.equal(patchRanking.equityReviews().length, reviewCount);
+      assert.deepEqual(deltaRanking.equityReviews(), patchRanking.equityReviews());
+    };
+    const largeBook = { bid1Price: '199', bid1Size: '1', ask1Price: '201', ask1Size: '1', ...reference };
+    for (const [offset, fields, count] of [
+      [1_000, largeBook, 2],
+      [1_200, { bid1Price: '199', bid1Size: '1' }, 0],
+      [1_300, reference, 2],
+      [1_400, { ask1Price: '201', ask1Size: '1' }, 0],
+      [1_500, reference, 2],
+    ]) {
+      current = update(current, offset, fields);
+      compare(offset, count, count ? 0 : 1, [key]);
+    }
+    compare(32_000, 0, 0, []);
+    const renewedAt = now + 32_001;
+    current = update(current, 32_001, largeBook);
+    peer = { ...peer, bidAt: renewedAt, askAt: renewedAt, bidAskAt: renewedAt, markAt: renewedAt, receivedAt: renewedAt };
+    compare(32_001, 2, 0, [key, 'gate:SOXLUSDT']);
+  }
+  for (const base of ['BTC', 'EQUITY:SOXL']) {
+    const prior = quote('gate', 100, { base, bidAt: now, askAt: now });
+    const next = { ...prior, receivedAt: now + 100, fundingAt: now + 100 };
+    if (base === 'BTC') Object.assign(next, { markAt: now + 100, bidAt: now + 100, askAt: now + 100, bidAskAt: now + 100 });
+    const key = 'gate:SOXLUSDT', previous = new Map([[key, prior]]), data = snapshot([next]);
+    assert.deepEqual(createPerpetualChangedPatch(data, new Map([[key, next]]), previous, [key]).patches, [], '其它标的、仅资金费确认沿用原节流');
+    assert.deepEqual(createPerpetualDelta(data, previous).updates, []);
+  }
+});
+
 test('按目录隔离标的变化，即使原股票被平台重新分类为普通合约，也保留待复核原因', async () => {
   const changed = classifyMarketIdentity('bybit', 'SOXL', { symbol: 'SOXLUSDT', symbolType: '', underlyingTicker: 'SOXS', marketRegion: 'US' });
   assert.equal(changed.comparable, false);
   assert.match(changed.contractUnit, /underlyingTicker=SOXS.*已核对的标的为 SOXL/);
   const restored = classifyMarketIdentity('bybit', 'SOXL', { symbol: 'SOXLUSDT', symbolType: 'ETF', underlyingTicker: 'SOXL', marketRegion: 'US' });
   assert.equal(restored.base, 'EQUITY:SOXL'); assert.equal(restored.comparable, true);
-  const rh = await discoverMarkets('rh-lighter', { fetchImpl: async () => Response.json({ code: 200, order_book_details: [
-    { symbol: 'NVDA', market_id: 1, status: 'active', market_type: 'perp', funding_premium_multiplier: 50, multiplier: 10, quote_multiplier: 1 },
-  ] }) });
-  assert.equal(rh[0].comparable, false);
-  assert.match(rh[0].contractUnit, /乘数 10/);
+  const symbols = ['NVDA', 'SOXL', 'BTC', 'OPENAI', 'UNKNOWN'];
+  const rh = await discoverMarkets('rh-lighter', { fetchImpl: async () => Response.json({ code: 200, order_book_details: symbols.map((symbol, market_id) =>
+    ({ symbol, market_id, status: 'active', market_type: 'perp', funding_premium_multiplier: 50, multiplier: 10, quote_multiplier: 1 })) }) });
+  for (const item of rh.slice(0, 2)) {
+    assert.equal(item.comparable, false, item.symbol);
+    assert.match(item.contractUnit, /每股口径待复核.*乘数 10/);
+  }
+  assert.deepEqual(rh.slice(2).map(item => [item.base, item.comparable, item.contractUnit]), [
+    ['BTC', true, '每枚'], ['RH-LIGHTER:OPENAI:PREIPO', false, '平台独立 Pre-IPO 规格'], ['RH-LIGHTER:UNKNOWN:CONTRACT', false, 'rh-Lighter 独立合约规格'],
+  ]);
 });
 
 test('真实消息解析、稀疏更新及增量帧保留股票指数和独立的时间戳', () => {

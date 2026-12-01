@@ -24,8 +24,9 @@ export async function readBybitEquities(request = get) {
     const data = await request(`https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
     pages++;
     const incomplete = reason => new Error(`Bybit 股票目录分页未完成（已取 ${pages} 页）：${reason}`);
+    if (data?.retCode !== 0) throw incomplete(`retCode ${data?.retCode ?? '缺失'}`);
     const page = data?.result?.list, next = data?.result?.nextPageCursor;
-    if ((data?.retCode !== undefined && data.retCode !== 0) || !Array.isArray(page) || typeof next !== 'string') throw incomplete('接口返回异常或缺少列表、游标');
+    if (!Array.isArray(page) || typeof next !== 'string') throw incomplete('缺少列表或有效游标');
     if (rows.length + page.length > 20_000) throw incomplete('目录超过 20000 条上限');
     rows.push(...page);
     if (next && seen.has(next)) throw incomplete('游标重复');
@@ -34,7 +35,7 @@ export async function readBybitEquities(request = get) {
   } while (cursor);
   list(rows, 'bybit');
   const book = await request('https://api.bybit.com/v5/market/tickers?category=linear');
-  if (book?.retCode !== undefined && book.retCode !== 0) throw new Error(`Bybit 股票报价读取失败（retCode ${book.retCode}）`);
+  if (book?.retCode !== 0) throw new Error(`Bybit 股票报价读取失败（retCode ${book?.retCode ?? '缺失'}）`);
   const prices = new Map(list(book.result?.list, 'bybit book').map(row => [row.symbol, mid(row.bid1Price, row.ask1Price)]));
   return rows.filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && ['stock', 'ETF'].includes(row.symbolType) && row.marketRegion && row.underlyingTicker && row.settleCoin === row.quoteCoin)
     .map(row => ({ symbol: row.symbol, ticker: row.baseCoin, canonical: row.underlyingTicker, underlying: row.underlyingTicker, region: row.marketRegion, price: prices.get(row.symbol) }));

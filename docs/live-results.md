@@ -284,6 +284,11 @@
 - **`unifiedAccount` 共享保证金与曲线去重**：在真实同一地址下同时持有 `io` 与 `xyz` 仓位/挂单时，核实现货 USDC `token === 0` 可用额对半分配、HL-Lighter `committedSinceRead` 扣减及 `sharedMarginWith` 曲线去重统计精度。
 - **回滚前平清演练与只读接口**：确认平清全部 `xyz` 仓位及在途切片后回滚至 `v0.140.0` 的完整性；核实开启 `portfolio` 只读令牌后 `GET /api/varlighter/arb` 的响应体积（< 512 KiB）。
 
+### v0.145.0 新增待实测（Hyperliquid 同所批量下单与并发 IOC 不追单）
+
+- **Hyperliquid 跨子盘单次批量下单**：在真实账户上验证 `xyz|entropy` `parallel_ioc` 开仓与双腿并发平仓经 `placeBatch` 单次 `/exchange`（含 WS `post`）同时发送 `xyz:*` 与 `io:*` 订单的成单延时、同块相邻 `oid` 率及部分成交/拒单下的 `statuses` 返回。
+- **`parallelHedgeLimit` 单腿回补收敛**：实盘观察 `parallel_ioc` 出现单腿未成交且对手盘跳穿经济边界或直接平第一腿等价边界时，立即停止追高并 `reduceOnly` 平掉已成交腿的实际滑点与单腿净损益表现。
+
 ## 原生跨所套利待实测
 
 待核实 Binance、Bybit、OKX 原生账户上的首次开平仓、部分成交后的实际对冲和断线恢复。交易规则与操作入口见 [原生跨所套利](native-spread.md)。

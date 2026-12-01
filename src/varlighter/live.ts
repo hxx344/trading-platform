@@ -13,8 +13,8 @@ import type { ArbOpenMode } from './arb-adaptive.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
-import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
-import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
+import { VENUE_NAMES, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, parsePairKey, type HyperliquidVenue, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
+import { ORDER_EXPIRY_MS, cloidOf, scrub, type BatchVenueOrder, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
@@ -463,6 +463,35 @@ export function createLiveTrader(deps: LiveDeps) {
     const [widest] = limitPrice(hedge, side, top, flattenSlippage(0));
     return side === 'buy' ? Math.max(slip, Math.min(economic, widest)) : Math.min(slip, Math.max(economic, widest));
   }
+  /**
+   * 并发 IOC 瘸腿后的补对冲硬上限：取「一档 ± 滑点」「经济边界（保留 hedgeEdgeBps）」「直接平第一腿等价边界」三者中最严格的值；
+   * 第一腿成交价是估算值或缺少基线时退回原始开仓计划对冲腿限价。越界或无可用界限时返回 null，立刻平掉多余第一腿而不是追单。
+   */
+  function parallelHedgeLimit(position: LivePosition, leadName: LegName, hedge: LegInfo, side: Side, top: number, leadExit: number | null, prevLimit?: number): number | null {
+    const [slip] = limitPrice(hedge, side, top, settings.limits.slippageBps);
+    const tight = (left: number, right: number) => side === 'buy' ? Math.min(left, right) : Math.max(left, right);
+    let cap = prevLimit !== undefined ? tight(slip, prevLimit) : slip;
+    const leadLeg = position[leadName], baseline = position.strategy?.entryBaseline;
+    if (baseline !== undefined && Number.isFinite(baseline) && leadLeg.qty > 0 && !leadLeg.estimated) {
+      const leadPrice = leadLeg.entryQuote / leadLeg.qty;
+      let requiredEdgeBps = execSettings.hedgeEdgeBps;
+      if (leadExit !== null && leadExit > 0 && leadPrice > 0) {
+        const flattenGrossBps = (leadLeg.side === 'buy' ? leadExit - leadPrice : leadPrice - leadExit) / leadPrice * 1e4;
+        requiredEdgeBps = Math.max(requiredEdgeBps, flattenGrossBps + 2 * deps.takerFeeBps(hedge));
+      }
+      const bound = hedgeBound(position.direction, leadName, leadPrice, position.ratio, baseline, requiredEdgeBps);
+      if (bound === null) return null;
+      let [economic] = limitPrice(hedge, opposite(side), bound, 0);
+      if (side === 'buy' ? economic > bound : economic < bound) [economic] = limitPrice(hedge, opposite(side), bound, 1);
+      if (!(economic > 0)) return null;
+      cap = tight(cap, economic);
+    } else {
+      const planned = leadName === 'a' ? position.plan.bLimit : position.plan.limit;
+      if (planned === undefined || !Number.isFinite(planned) || !(planned > 0)) return null;
+      cap = tight(cap, planned);
+    }
+    return cap > 0 ? cap : null;
+  }
   /** 回补或平仓取不到报价：一分钟后告警，十分钟后交给人处理。返回 true 表示已转人工。 */
   function waitQuote(position: LivePosition, venue: LiveVenue): boolean {
     const since = position.waitSince ??= now();
@@ -653,50 +682,104 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       throw new NotSentError(`保存下单意图失败：${message(error)}`);
     }
-    // 先发单上路（place 同步完成序列化、签名与 WS/HTTP 发包至第一个 await），再在等待回包间隙记录订单关联。
-    let anyPassedBeforeSend = false;
-    const placePromises = committed.map(async entry => ({
-      entry,
-      outcome: sane(await deps.trader(entry.venue, keys).place({ ...orderOf(entry.pend, entry.info), beforeSend() {
-        const current = deps.keys.read().keys;
-        if (bindingProblem(position, current) || current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) throw new Error('发送前交易凭据已变化');
-        if (deps.stopped?.()) throw new Error('服务正在停止');
-        if (entry.openGuard) {
-          if ((isHyperliquidVenue(position.a.venue) || isHyperliquidVenue(position.b.venue)) && current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
-          entry.requireHedgeAgent?.();
-          if (!anyPassedBeforeSend) {
-            const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
-            if (changed) throw new Error(changed);
+    // 先发单上路（place/placeBatch 同步完成序列化、签名与 WS/HTTP 发包至第一个 await），再在等待回包间隙记录订单关联。
+    const linkOrders = () => {
+      for (const entry of committed) {
+        if (entry.venue === 'entropy' && deps.onOrderSent) {
+          try {
+            deps.onOrderSent({ venue: entry.venue, address: keys.entropy!.address, cloid: cloidOf(entry.pend.clientId), positionId: position.id, purpose: entry.pend.purpose, leg: entry.info, assumedFeeBps: deps.takerFeeBps(entry.info), at: entry.pend.sentAt });
+          } catch (error) {
+            log(`varlighter: 实盘保存 Entropy 订单关联失败：${message(error)}`);
           }
         }
-        anyPassedBeforeSend = true;
-      } }, deps.signalFor), entry.pend, entry.info),
-    }));
-    for (const entry of committed) {
-      if (entry.venue === 'entropy' && deps.onOrderSent) {
-        try {
-          deps.onOrderSent({ venue: entry.venue, address: keys.entropy!.address, cloid: cloidOf(entry.pend.clientId), positionId: position.id, purpose: entry.pend.purpose, leg: entry.info, assumedFeeBps: deps.takerFeeBps(entry.info), at: entry.pend.sentAt });
-        } catch (error) {
-          log(`varlighter: 实盘保存 Entropy 订单关联失败：${message(error)}`);
-        }
       }
-    }
-    const settled = await Promise.allSettled(placePromises);
+    };
+    const canBatchHyperliquid = committed.length > 1
+      && committed.every(entry => isHyperliquidVenue(entry.venue) && entry.pend.accountHash === accountHashOf(entry.venue, keys))
+      && new Set(committed.map(entry => keyVenueOf(entry.venue))).size === 1;
+    const batchTrader = canBatchHyperliquid ? deps.trader(committed[0]!.venue, keys) : undefined;
     let anyUnknown = false;
-    for (const [index, result] of settled.entries()) {
-      const entry = committed[index]!;
-      if (result.status === 'rejected') {
+    if (batchTrader?.placeBatch) {
+      const batchOrders: BatchVenueOrder[] = committed.map(entry => ({
+        ...orderOf(entry.pend, entry.info),
+        dex: hyperliquidDexOf(entry.venue as HyperliquidVenue),
+      }));
+      const openEntries = committed.filter(entry => entry.openGuard);
+      const firstOpen = openEntries[0];
+      const batchBeforeSend = () => {
+        const current = deps.keys.read().keys;
+        if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
+        for (const entry of committed) {
+          if (current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) {
+            throw new Error('发送前交易凭据已变化');
+          }
+        }
+        if (deps.stopped?.()) throw new Error('服务正在停止');
+        if (firstOpen) {
+          if (current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+          for (const entry of openEntries) entry.requireHedgeAgent?.();
+          const changed = signalLagProblem(firstOpen.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
+          if (changed) throw new Error(changed);
+        }
+      };
+      const batchPromise = batchTrader.placeBatch(batchOrders, deps.signalFor, batchBeforeSend);
+      linkOrders();
+      try {
+        const rawOutcomes = await batchPromise;
+        if (!Array.isArray(rawOutcomes) || rawOutcomes.length !== committed.length) {
+          anyUnknown = true;
+          log(`varlighter: 实盘 ${position.symbol} 批量下单回报数量不符（按结果未知处理）`);
+        } else {
+          for (const [index, entry] of committed.entries()) {
+            const outcome = sane(rawOutcomes[index]!, entry.pend, entry.info);
+            if (outcome.kind === 'unknown') {
+              anyUnknown = true;
+              log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
+              continue;
+            }
+            apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync');
+          }
+        }
+      } catch (error) {
         anyUnknown = true;
-        log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 下单异常（按结果未知处理）：${message(result.reason)}`);
-        continue;
+        log(`varlighter: 实盘 ${position.symbol} 批量下单异常（按结果未知处理）：${message(error)}`);
       }
-      const { outcome } = result.value;
-      if (outcome.kind === 'unknown') {
-        anyUnknown = true;
-        log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
-        continue;
+    } else {
+      let anyPassedBeforeSend = false;
+      const placePromises = committed.map(async entry => ({
+        entry,
+        outcome: sane(await deps.trader(entry.venue, keys).place({ ...orderOf(entry.pend, entry.info), beforeSend() {
+          const current = deps.keys.read().keys;
+          if (bindingProblem(position, current) || current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) throw new Error('发送前交易凭据已变化');
+          if (deps.stopped?.()) throw new Error('服务正在停止');
+          if (entry.openGuard) {
+            if ((isHyperliquidVenue(position.a.venue) || isHyperliquidVenue(position.b.venue)) && current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+            entry.requireHedgeAgent?.();
+            if (!anyPassedBeforeSend) {
+              const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
+              if (changed) throw new Error(changed);
+            }
+          }
+          anyPassedBeforeSend = true;
+        } }, deps.signalFor), entry.pend, entry.info),
+      }));
+      linkOrders();
+      const settled = await Promise.allSettled(placePromises);
+      for (const [index, result] of settled.entries()) {
+        const entry = committed[index]!;
+        if (result.status === 'rejected') {
+          anyUnknown = true;
+          log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 下单异常（按结果未知处理）：${message(result.reason)}`);
+          continue;
+        }
+        const { outcome } = result.value;
+        if (outcome.kind === 'unknown') {
+          anyUnknown = true;
+          log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
+          continue;
+        }
+        apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync');
       }
-      apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync');
     }
     if (anyUnknown) {
       position.retryAt = now() + 2_000;
@@ -959,19 +1042,31 @@ export function createLiveTrader(deps: LiveDeps) {
         if (window && !window.over) {
           const short = shortOf();
           let retry = position.tries === 0 && leadLeg.exitQty === 0 && short >= minHedge && now() - window.since < waitMs && window.sends < MAX_HEDGE_SENDS;
+          let leadExit: number | null = null;
           if (retry) {
-            const leadQuote = deps.quote(lead), exit = leadQuote ? (leadLeg.side === 'buy' ? leadQuote.bid : leadQuote.ask) : null;
+            const leadQuote = deps.quote(lead);
+            leadExit = leadQuote ? (leadLeg.side === 'buy' ? leadQuote.bid : leadQuote.ask) : null;
             // 开始等待时第一腿没有报价：参考价等报价回来再记（随下一次落库保存）。
-            if (window.ref === undefined) { if (exit !== null) window.ref = exit; }
+            if (window.ref === undefined) { if (leadExit !== null) window.ref = leadExit; }
             // 第一腿所在场所的回补方向价格比开始等待时不利太多：不再等，马上回补。
-            else if (exit !== null && (leadLeg.side === 'buy' ? window.ref - exit : exit - window.ref) / window.ref * 1e4 > execSettings.hedgeAbortBps) retry = false;
+            else if (leadExit !== null && (leadLeg.side === 'buy' ? window.ref - leadExit : leadExit - window.ref) / window.ref * 1e4 > execSettings.hedgeAbortBps) retry = false;
           }
           if (retry) {
             const quote = deps.quote(hedge), side = hedgeLeg.side, top = quote ? (side === 'buy' ? quote.ask : quote.bid) : null;
-            const limit = top === null ? null : window.limit ?? hedgeLimit(position, leadName, hedge, side, top);
+            let limit: number | null = null;
             if (top !== null && short * top < hedge.market.minQuote) retry = false;
-            else if (top === null || limit === null || (side === 'buy' ? top > limit : top < limit)) { waitHedge(); return; }
-            else {
+            else if (parallel) {
+              if (top === null) { waitHedge(); return; }
+              limit = parallelHedgeLimit(position, leadName, hedge, side, top, leadExit, window.limit);
+              if (limit === null || (side === 'buy' ? top > limit : top < limit)) {
+                log(`varlighter: 实盘 ${position.symbol} 并发 IOC ${VENUE_NAMES[hedge.venue]} 一档 ${top} 已越过对冲上限 ${limit ?? '无可用界限'}，直接平掉 ${VENUE_NAMES[lead.venue]} 多余仓位`);
+                retry = false;
+              }
+            } else {
+              limit = top === null ? null : window.limit ?? hedgeLimit(position, leadName, hedge, side, top);
+              if (top === null || limit === null || (side === 'buy' ? top > limit : top < limit)) { waitHedge(); return; }
+            }
+            if (retry && top !== null && limit !== null) {
               const sentHedge = await sendHedge(short, limit, top, window, 'settle');
               hedgeFailSince.delete(position.id);
               if (!sentHedge) { save(position); return; }

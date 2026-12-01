@@ -1393,3 +1393,231 @@ test('R3 回归：Lighter 408/非对象error 保持 unknown，Entropy channel=er
     t.mock.timers.reset();
   }
 });
+
+test('createEntropyTrader.placeBatch：混合 xyz/io 单次签名批量发单、部分异常保留成交与未知、整批失败安全处理', async t => {
+  const sockets: ReturnType<typeof makeMockSocket>[] = [];
+  let clock = T0;
+  let perpDexCalls = 0;
+  let httpExchangeCalls = 0;
+  let nextHttpExchange: (body: Record<string, unknown>) => Response = () => json({});
+  const stream = new EntropyExecStream({
+    connect: () => {
+      const sock = makeMockSocket();
+      sockets.push(sock);
+      return sock;
+    },
+    now: () => clock,
+  });
+  let roleMode: 'agent' | 'missing' = 'agent';
+  const XYZ = market('xyz', 2, { coin: 'xyz:NVDA' });
+  const IO_NVDA = market('entropy', 3, { coin: 'io:NVDA' });
+  const trader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY },
+    dex: 'io',
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url === EXCHANGE) {
+        httpExchangeCalls++;
+        return nextHttpExchange(body);
+      }
+      if (body.type === 'perpDexs') {
+        perpDexCalls++;
+        return json([null, { name: 'xyz' }, { name: 'io' }]);
+      }
+      return agentResponse(roleMode === 'agent' ? String(body.type) : 'missing', ADDRESS) ?? json({ role: 'missing' });
+    },
+    now: () => clock,
+    monoNow: () => clock,
+    execStream: stream,
+  });
+
+  t.after(() => stream.close());
+  stream.start();
+  const sock = sockets[0]!;
+  sock.triggerOpen();
+
+  // 1) WS 混合 xyz + io 批量发单：1 次 perpDexs 缓存两盘、1 个 nonce/签名、statuses=[filled, error]
+  const p1 = trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9001 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9002 },
+  ], signalFor);
+  await new Promise(r => setImmediate(r));
+  assert.equal(perpDexCalls, 1);
+  assert.equal(sock.sent.length, 1);
+  const frame1 = JSON.parse(sock.sent[0]!) as { id: number; request: { payload: { action: { type: string; orders: { a: number; b: boolean; p: string; s: string; r: boolean; c: string }[]; grouping: string }; nonce: number; signature: { r: string; s: string; v: number } } } };
+  const payload1 = frame1.request.payload;
+  assert.equal(payload1.action.orders.length, 2);
+  assert.deepEqual(payload1.action.orders.map(o => [o.a, o.b, o.c]), [
+    [110002, false, cloidOf(9001)],
+    [120003, true, cloidOf(9002)],
+  ]);
+  assert.deepEqual(payload1.signature, signL1Action(payload1.action as PackValue, payload1.nonce, ENTROPY_KEY));
+  sock.push({
+    channel: 'post',
+    data: {
+      id: frame1.id,
+      response: {
+        type: 'action',
+        payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.25' } }, { error: 'Order could not immediately match' }] } } },
+      },
+    },
+  });
+  const res1 = await p1;
+  assert.equal(res1.length, 2);
+  assert.deepEqual([res1[0]!.kind, res1[0]!.kind === 'done' && res1[0]!.filledQty, res1[0]!.kind === 'done' && res1[0]!.avgPrice, res1[0]!.submitTransport], ['done', 0.5, 100.25, 'ws']);
+  assert.deepEqual([res1[1]!.kind, res1[1]!.kind === 'done' && res1[1]!.filledQty, res1[1]!.submitTransport], ['done', 0, 'ws']);
+
+  // 2) WS 部分可解析 + 部分异常（filled + resting）与长度不匹配（1 条对 2 单）
+  const pPartial = trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9003 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9004 },
+  ], signalFor);
+  await new Promise(r => setImmediate(r));
+  const frame2 = JSON.parse(sock.sent[1]!) as { id: number };
+  sock.push({
+    channel: 'post',
+    data: { id: frame2.id, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.2' } }, { resting: { oid: 88 } }] } } } } },
+  });
+  const resPartial = await pPartial;
+  assert.equal(resPartial[0]!.kind, 'done');
+  assert.equal(resPartial[1]!.kind, 'unknown');
+
+  const pMismatch = trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9005 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9006 },
+  ], signalFor);
+  await new Promise(r => setImmediate(r));
+  const frame3 = JSON.parse(sock.sent[2]!) as { id: number };
+  sock.push({
+    channel: 'post',
+    data: { id: frame3.id, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.2' } }] } } } } },
+  });
+  const resMismatch = await pMismatch;
+  assert.deepEqual(resMismatch.map(r => r.kind), ['unknown', 'unknown']);
+
+  // 3) WS 发送后断线：整批 unknown 且不回退 HTTP
+  const pDrop = trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9007 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9008 },
+  ], signalFor);
+  await new Promise(r => setImmediate(r));
+  sock.triggerClose();
+  const resDrop = await pDrop;
+  assert.deepEqual(resDrop.map(r => r.kind), ['unknown', 'unknown']);
+  assert.equal(httpExchangeCalls, 0);
+
+  // 4) WS 未连接退回 HTTP：双成、status='err'、HTTP 429 与 HTTP 502
+  nextHttpExchange = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.2' } }, { filled: { totalSz: '0.5', avgPx: '100.3' } }] } } });
+  const resHttp = await trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: true, clientId: 9009 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: true, clientId: 9010 },
+  ], signalFor);
+  assert.deepEqual(resHttp.map(r => r.kind === 'done' ? [r.filledQty, r.avgPrice, r.submitTransport] : r.kind), [
+    [0.5, 100.2, 'http'],
+    [0.5, 100.3, 'http'],
+  ]);
+
+  nextHttpExchange = () => json({ status: 'err', response: 'Insufficient margin' });
+  const resErr = await trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9011 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9012 },
+  ], signalFor);
+  assert.deepEqual(resErr.map(r => r.kind === 'done' && r.filledQty), [0, 0]);
+
+  nextHttpExchange = () => text('rate limited', 429);
+  const res429 = await trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9013 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9014 },
+  ], signalFor);
+  assert.deepEqual(res429.map(r => r.kind === 'done' && r.filledQty), [0, 0]);
+
+  nextHttpExchange = () => text('bad gateway', 502);
+  const res502 = await trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9015 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9016 },
+  ], signalFor);
+  assert.deepEqual(res502.map(r => r.kind), ['unknown', 'unknown']);
+
+  // 5) 空数组与 WS 就绪态下 beforeSend / agent 失效拦截：整批 notSent，WS 与 HTTP 均 0 发送
+  assert.deepEqual(await trader.placeBatch!([], signalFor), []);
+  const wsSockets: ReturnType<typeof makeMockSocket>[] = [];
+  const wsStream = new EntropyExecStream({ connect: () => { const s = makeMockSocket(); wsSockets.push(s); return s; }, now: () => clock });
+  t.after(() => wsStream.close());
+  let wsHttpCalls = 0;
+  let wsRoleMode: 'agent' | 'missing' = 'agent';
+  const wsTrader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY },
+    dex: 'io',
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url === EXCHANGE) { wsHttpCalls++; return json({}); }
+      if (body.type === 'perpDexs') return json([null, { name: 'xyz' }, { name: 'io' }]);
+      return agentResponse(wsRoleMode === 'agent' ? String(body.type) : 'missing', ADDRESS) ?? json({ role: 'missing' });
+    },
+    now: () => clock,
+    monoNow: () => clock,
+    execStream: wsStream,
+  });
+  wsStream.start();
+  const wsSock = wsSockets[0]!;
+  wsSock.triggerOpen();
+  const wsStopped = await wsTrader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9021 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9022 },
+  ], signalFor, () => { throw new Error('服务正在停止'); });
+  assert.deepEqual(wsStopped.map(r => r.kind === 'done' && r.filledQty === 0 && r.note.startsWith('没有发出')), [true, true]);
+  assert.equal(wsSock.sent.length, 0);
+  assert.equal(wsHttpCalls, 0);
+  wsRoleMode = 'missing';
+  const wsDenied = await wsTrader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9023 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9024 },
+  ], signalFor);
+  assert.deepEqual(wsDenied.map(r => r.kind === 'done' && r.filledQty === 0 && r.note.startsWith('没有发出')), [true, true]);
+  assert.equal(wsSock.sent.length, 0);
+  assert.equal(wsHttpCalls, 0);
+
+  // WS postAction 内部边界时代理恰好过期：prepare 时通过，beforeSend 跨过 validUntil 后由 requireAgent 拦截且 WS/HTTP 0 发送
+  wsRoleMode = 'agent';
+  const expSock = makeMockSocket();
+  const expStream = new EntropyExecStream({ connect: () => expSock, now: () => clock });
+  t.after(() => expStream.close());
+  const expTrader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY },
+    dex: 'io',
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url === EXCHANGE) { wsHttpCalls++; return json({}); }
+      if (body.type === 'perpDexs') return json([null, { name: 'xyz' }, { name: 'io' }]);
+      if (body.type === 'userRole') return json({ role: 'agent', data: { user: ADDRESS } });
+      return json([{ address: addressOf(ENTROPY_KEY), name: 'exp', validUntil: clock + 50 }]);
+    },
+    now: () => clock,
+    monoNow: () => clock,
+    execStream: expStream,
+  });
+  expStream.start();
+  expSock.triggerOpen();
+  const wsExpired = await expTrader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9025 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9026 },
+  ], signalFor, () => { clock += 60; });
+  assert.deepEqual(wsExpired.map(r => r.kind === 'done' && r.filledQty === 0 && r.note.startsWith('没有发出')), [true, true]);
+  assert.equal(expSock.sent.length, 0);
+  assert.equal(wsHttpCalls, 0);
+
+  // 6) HTTP 路径 beforeSend 与 agent 失效拦截：0 发送
+  const httpBeforeBlock = httpExchangeCalls;
+  const resStopped = await trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9017 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9018 },
+  ], signalFor, () => { throw new Error('服务正在停止'); });
+  assert.deepEqual(resStopped.map(r => r.kind === 'done' && r.filledQty === 0 && r.note.startsWith('没有发出')), [true, true]);
+  roleMode = 'missing';
+  const resDenied = await trader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 9019 },
+    { market: IO_NVDA, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 9020 },
+  ], signalFor);
+  assert.deepEqual(resDenied.map(r => r.kind === 'done' && r.filledQty === 0 && r.note.startsWith('没有发出')), [true, true]);
+  assert.equal(httpExchangeCalls, httpBeforeBlock);
+});

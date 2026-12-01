@@ -24,6 +24,10 @@ export interface VenueOrder {
   reduceOnly: boolean;
   /** 自编号：本进程内单调递增的正整数（小于 2^48），两个场所都用它查单。 */ clientId: number;
 }
+export interface BatchVenueOrder extends VenueOrder {
+  /** 同交易所批量下单时显式指定该笔子单所属 Hyperliquid 子盘，缺省沿用 trader 默认盘。 */
+  dex?: 'io' | 'xyz';
+}
 export type OrderConfirmSource = 'ws' | 'rest' | 'sync';
 export type OrderSubmitTransport = 'ws' | 'http';
 export type OrderOutcome =
@@ -37,6 +41,8 @@ export type OrderOutcome =
 export type ResolveOutcome = OrderOutcome | { kind: 'absent'; reason: string };
 export interface VenueTrader {
   place(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderOutcome>;
+  /** 可选同所批量下单：在一次签名、一次请求内原子发多笔单并逐笔返回结果。 */
+  placeBatch?(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, beforeSend?: () => void): Promise<OrderOutcome[]>;
   /** 查一笔结果未知的单。`sentAt` 是发出的时刻。 */
   resolve(order: VenueOrder, sentAt: number, signalFor: () => AbortSignal): Promise<ResolveOutcome>;
   /** 预热签名表、目录序号、nonce 与鉴权令牌（冷启动免首单额外阻塞）。 */
@@ -129,15 +135,17 @@ export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, 
 }
 
 export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; dex?: 'io' | 'xyz'; nextNonce?: () => number; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<() => void> }): VenueTrader {
-  let dexIndex: number | null = null, lastNonce = 0;
-  let dexIndexInFlight: Promise<number> | null = null;
-  const dexLabel = dex === 'xyz' ? 'XYZ' : 'Entropy';
-  /** HIP-3 盘在 perpDexs 里的序号（第 0 项是主盘，为 null）：资产编号要用它，不写死。 */
-  async function indexOfDex(signal: AbortSignal): Promise<number> {
-    if (dexIndex !== null) return dexIndex;
-    while (dexIndexInFlight) {
+  const dexIndices = new Map<string, number>();
+  let lastNonce = 0;
+  let dexesInFlight: Promise<Map<string, number>> | null = null;
+  const dexLabelOf = (target: 'io' | 'xyz') => target === 'xyz' ? 'XYZ' : 'Entropy';
+  /** HIP-3 盘在 perpDexs 里的序号（第 0 项是主盘，为 null）：单次请求缓存全部已命名子盘，不写死。 */
+  async function indexOfDex(targetDex: 'io' | 'xyz', signal: AbortSignal): Promise<number> {
+    const cached = dexIndices.get(targetDex);
+    if (cached !== undefined) return cached;
+    while (dexesInFlight) {
       if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
-      const pending = dexIndexInFlight;
+      const pending = dexesInFlight;
       await new Promise<void>(resolve => {
         const doneWait = () => {
           signal.removeEventListener('abort', doneWait);
@@ -146,29 +154,30 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
         signal.addEventListener('abort', doneWait, { once: true });
         void pending.then(doneWait, doneWait);
       });
-      if (dexIndex !== null) return dexIndex;
+      const hit = dexIndices.get(targetDex);
+      if (hit !== undefined) return hit;
       if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
-      if (dexIndexInFlight === pending) break;
+      if (dexesInFlight === pending) break;
     }
     if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
     const loading = (async () => {
       const { status, body } = await call(fetchImpl, ENTROPY_ENDPOINTS.info, jsonPost({ type: 'perpDexs' }, signal));
-      const index = status === 200 && Array.isArray(body) ? body.findIndex(item => isRecord(item) && item.name === dex) : -1;
-      if (index < 1) throw new Error(`读不到 ${dexLabel} 所在盘的序号`);
-      return dexIndex = index;
+      if (status === 200 && Array.isArray(body)) {
+        for (let i = 1; i < body.length; i++) {
+          const item = body[i];
+          if (isRecord(item) && typeof item.name === 'string') dexIndices.set(item.name, i);
+        }
+      }
+      if (!dexIndices.has(targetDex)) throw new Error(`读不到 ${dexLabelOf(targetDex)} 所在盘的序号`);
+      return dexIndices;
     })();
-    dexIndexInFlight = loading;
-    try { return await loading; }
-    finally { if (dexIndexInFlight === loading) dexIndexInFlight = null; }
+    dexesInFlight = loading;
+    try { return (await loading).get(targetDex)!; }
+    finally { if (dexesInFlight === loading) dexesInFlight = null; }
   }
-  function parseStatus(body: unknown, ackAt: number, timings?: { prepMs: number; httpMs: number; totalMs: number }, submitTransport?: OrderSubmitTransport): OrderOutcome | null {
-    if (!isRecord(body)) return null;
-    const meta = { ackAt, confirmAt: ackAt, confirmSource: 'sync' as const, ...(timings ?? {}), ...(submitTransport ? { submitTransport } : {}) };
-    if (body.status === 'err') return done(0, null, `交易所拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`, meta);
-    const response = isRecord(body.response) ? body.response : null, data = response && isRecord(response.data) ? response.data : null;
-    const statuses = body.status === 'ok' && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
-    if (!statuses || statuses.length !== 1) return null;
-    const item = statuses[0];
+  type OutcomeMeta = { ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource; prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
+  type UnknownMeta = { prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
+  function parseStatusItem(item: unknown, meta: OutcomeMeta): OrderOutcome | null {
     if (!isRecord(item)) return null;
     if (typeof item.error === 'string') return done(0, null, `未成交：${scrub(item.error)}`, meta);
     if (isRecord(item.filled)) {
@@ -178,90 +187,128 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     // IOC 单不会挂着；真出现了按结果未知处理，由上层去查。
     return null;
   }
+  function parseBatchStatuses(body: unknown, count: number, ackAt: number, timings: { prepMs: number; httpMs: number; totalMs: number } | undefined, submitTransport: OrderSubmitTransport | undefined, unknownReason: string, unknownMeta: UnknownMeta | undefined): OrderOutcome[] | null {
+    if (!isRecord(body)) return null;
+    const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(submitTransport ? { submitTransport } : {}) };
+    if (body.status === 'err') {
+      const note = `交易所拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`;
+      return Array.from({ length: count }, () => done(0, null, note, meta));
+    }
+    const response = isRecord(body.response) ? body.response : null, data = response && isRecord(response.data) ? response.data : null;
+    const statuses = body.status === 'ok' && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
+    if (!statuses || statuses.length !== count) return null;
+    const parsed = statuses.map(item => parseStatusItem(item, meta));
+    if (parsed.every(item => item === null)) return null;
+    return parsed.map(item => item ?? unknown(unknownReason, unknownMeta));
+  }
+  async function submitOrders(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, batchBeforeSend?: () => void): Promise<OrderOutcome[]> {
+    if (orders.length === 0) return [];
+    const t0 = monoNow ? monoNow() : 0;
+    const includeTransport = Boolean(monoNow || execStream);
+    let payload: { action: unknown; nonce: number; signature: unknown; vaultAddress: null };
+    let bodyText: string;
+    let sendSignal: AbortSignal;
+    let requireAgent: () => void;
+    try {
+      const targetDexes = [...new Set(orders.map(order => order.dex ?? dex))];
+      const dexMap = new Map<string, number>();
+      for (const target of targetDexes) {
+        const cached = dexIndices.get(target);
+        dexMap.set(target, cached !== undefined ? cached : await indexOfDex(target, signalFor()));
+      }
+      requireAgent = await verifyAgent(key, signalFor());
+      const action = iocOrderAction(orders.map(order => ({
+        asset: hip3Asset(dexMap.get(order.dex ?? dex)!, order.market.id),
+        isBuy: order.side === 'buy',
+        price: order.limit,
+        size: order.qty,
+        reduceOnly: order.reduceOnly,
+        cloid: cloidOf(order.clientId),
+      })));
+      const nonce = nextNonce ? nextNonce() : (lastNonce = Math.max(lastNonce + 1, now()));
+      payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
+      bodyText = JSON.stringify(payload);
+      sendSignal = signalFor();
+    } catch (error) {
+      return orders.map(() => notSent(error, t0, monoNow));
+    }
+    const beforeSend = () => {
+      sendSignal.throwIfAborted();
+      requireAgent();
+      batchBeforeSend?.();
+      for (const order of orders) order.beforeSend?.();
+      requireAgent();
+    };
+    const tHttpStart = monoNow ? monoNow() : 0;
+    const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
+    if (execStream && execStream.isReady()) {
+      const wsRes = await execStream.postAction(payload, sendSignal, beforeSend);
+      if (wsRes.kind === 'notSent') return orders.map(() => notSent(wsRes.reason, t0, monoNow));
+      if (wsRes.kind !== 'unavailable') {
+        const tWsEnd = monoNow ? monoNow() : 0;
+        const ackAt = now();
+        const timings = monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, tWsEnd), totalMs: elapsedMs(t0, tWsEnd) } : undefined;
+        const wsUnknownMeta: UnknownMeta = monoNow
+          ? { prepMs, totalMs: elapsedMs(t0, tWsEnd), submitTransport: 'ws' }
+          : { submitTransport: 'ws' };
+        if (wsRes.kind === 'action') {
+          const parsed = parseBatchStatuses(wsRes.payload, orders.length, ackAt, timings, 'ws', 'WS 下单应答读不懂', wsUnknownMeta);
+          if (parsed) return parsed;
+          return orders.map(() => unknown('WS 下单应答读不懂', wsUnknownMeta));
+        }
+        if (wsRes.kind === 'error') {
+          if (/unknown\s*method|unsupported|invalid\s*request/i.test(wsRes.message)) {
+            execStream.tripCircuitBreaker(5 * 60_000, wsRes.message);
+            return orders.map(() => unknown(`WS 下单不被支持（${wsRes.message}）`, wsUnknownMeta));
+          }
+          if (/^\s*(400|422|429)\b/.test(wsRes.message)) {
+            const note = `交易所没有受理（WS ${scrub(wsRes.message)}）`;
+            const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), submitTransport: 'ws' };
+            return orders.map(() => done(0, null, note, meta));
+          }
+          return orders.map(() => unknown(`WS 下单返回错误（${wsRes.message}）`, wsUnknownMeta));
+        }
+        return orders.map(() => unknown(wsRes.reason, wsUnknownMeta));
+      }
+    }
+    const request: RequestInit = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
+    let answer: { status: number; body: unknown };
+    try { beforeSend(); sendSignal.throwIfAborted(); } catch (error) { return orders.map(() => notSent(error, t0, monoNow)); }
+    try {
+      const response = call(fetchImpl, EXCHANGE_URL, request);
+      execStream?.noteHttpFallback();
+      answer = await response;
+    } catch (error) {
+      return orders.map(() => monoNow
+        ? unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) })
+        : unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined));
+    }
+    const tHttpEnd = monoNow ? monoNow() : 0;
+    const ackAt = now();
+    const timings = monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, tHttpEnd), totalMs: elapsedMs(t0, tHttpEnd) } : undefined;
+    const httpUnknownMeta: UnknownMeta | undefined = monoNow
+      ? { prepMs, totalMs: elapsedMs(t0, tHttpEnd), submitTransport: 'http' }
+      : (includeTransport ? { submitTransport: 'http' } : undefined);
+    const outcomes = parseBatchStatuses(answer.body, orders.length, ackAt, timings, includeTransport ? 'http' : undefined, `应答读不懂（HTTP ${answer.status}）`, httpUnknownMeta);
+    if (outcomes) return outcomes;
+    // 400、422（格式）、429（限流）是交易所明确没有受理；其余读不懂的应答（含中间层的 408、499、5xx）按未知处理。
+    if (answer.status === 400 || answer.status === 422 || answer.status === 429) {
+      const note = `交易所没有受理（HTTP ${answer.status}）`;
+      const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(includeTransport ? { submitTransport: 'http' } : {}) };
+      return orders.map(() => done(0, null, note, meta));
+    }
+    return orders.map(() => unknown(`应答读不懂（HTTP ${answer.status}）`, httpUnknownMeta));
+  }
   return {
     async warm(signalFor) {
       warmSecp256k1();
-      try { await indexOfDex(signalFor()); } catch { /* 预热失败留待下单再取 */ }
+      try { await indexOfDex(dex, signalFor()); } catch { /* 预热失败留待下单再取 */ }
     },
     async place(order, signalFor) {
-      const t0 = monoNow ? monoNow() : 0;
-      const includeTransport = Boolean(monoNow || execStream);
-      let payload: { action: unknown; nonce: number; signature: unknown; vaultAddress: null };
-      let bodyText: string;
-      let sendSignal: AbortSignal;
-      let requireAgent: () => void;
-      try {
-        const asset = hip3Asset(await indexOfDex(signalFor()), order.market.id);
-        requireAgent = await verifyAgent(key, signalFor());
-        const action = iocOrderAction([{ asset, isBuy: order.side === 'buy', price: order.limit, size: order.qty, reduceOnly: order.reduceOnly, cloid: cloidOf(order.clientId) }]);
-        const nonce = nextNonce ? nextNonce() : (lastNonce = Math.max(lastNonce + 1, now()));
-        payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
-        bodyText = JSON.stringify(payload);
-        sendSignal = signalFor();
-      } catch (error) {
-        return notSent(error, t0, monoNow);
-      }
-      const beforeSend = () => { sendSignal.throwIfAborted(); requireAgent(); order.beforeSend?.(); requireAgent(); };
-      const tHttpStart = monoNow ? monoNow() : 0;
-      const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
-      if (execStream) {
-        if (execStream.isReady()) {
-          const wsRes = await execStream.postAction(payload, sendSignal, beforeSend);
-          if (wsRes.kind === 'notSent') return notSent(wsRes.reason, t0, monoNow);
-          if (wsRes.kind !== 'unavailable') {
-            const tWsEnd = monoNow ? monoNow() : 0;
-            const ackAt = now();
-            const timings = monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, tWsEnd), totalMs: elapsedMs(t0, tWsEnd) } : undefined;
-            if (wsRes.kind === 'action') {
-              const parsed = parseStatus(wsRes.payload, ackAt, timings, 'ws');
-              if (parsed) return parsed;
-              return monoNow
-                ? unknown('WS 下单应答读不懂', { prepMs, totalMs: elapsedMs(t0, tWsEnd), submitTransport: 'ws' })
-                : unknown('WS 下单应答读不懂', { submitTransport: 'ws' });
-            }
-            if (wsRes.kind === 'error') {
-              if (/unknown\s*method|unsupported|invalid\s*request/i.test(wsRes.message)) {
-                execStream.tripCircuitBreaker(5 * 60_000, wsRes.message);
-                return monoNow
-                  ? unknown(`WS 下单不被支持（${wsRes.message}）`, { prepMs, totalMs: elapsedMs(t0, tWsEnd), submitTransport: 'ws' })
-                  : unknown(`WS 下单不被支持（${wsRes.message}）`, { submitTransport: 'ws' });
-              }
-              if (/^\s*(400|422|429)\b/.test(wsRes.message)) {
-                return done(0, null, `交易所没有受理（WS ${scrub(wsRes.message)}）`, { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), submitTransport: 'ws' });
-              }
-              return monoNow
-                ? unknown(`WS 下单返回错误（${wsRes.message}）`, { prepMs, totalMs: elapsedMs(t0, tWsEnd), submitTransport: 'ws' })
-                : unknown(`WS 下单返回错误（${wsRes.message}）`, { submitTransport: 'ws' });
-            }
-            return monoNow
-              ? unknown(wsRes.reason, { prepMs, totalMs: elapsedMs(t0, tWsEnd), submitTransport: 'ws' })
-              : unknown(wsRes.reason, { submitTransport: 'ws' });
-          }
-        }
-      }
-      const request: RequestInit = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
-      let answer: { status: number; body: unknown };
-      try { beforeSend(); sendSignal.throwIfAborted(); } catch (error) { return notSent(error, t0, monoNow); }
-      try {
-        const response = call(fetchImpl, EXCHANGE_URL, request);
-        execStream?.noteHttpFallback();
-        answer = await response;
-      } catch (error) {
-        if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });
-        return unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined);
-      }
-      const tHttpEnd = monoNow ? monoNow() : 0;
-      const ackAt = now();
-      const timings = monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, tHttpEnd), totalMs: elapsedMs(t0, tHttpEnd) } : undefined;
-      const outcome = parseStatus(answer.body, ackAt, timings, includeTransport ? 'http' : undefined);
-      if (outcome) return outcome;
-      // 400、422（格式）、429（限流）是交易所明确没有受理；其余读不懂的应答（含中间层的 408、499、5xx）按未知处理。
-      if (answer.status === 400 || answer.status === 422 || answer.status === 429) {
-        return done(0, null, `交易所没有受理（HTTP ${answer.status}）`, { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(includeTransport ? { submitTransport: 'http' } : {}) });
-      }
-      return monoNow
-        ? unknown(`应答读不懂（HTTP ${answer.status}）`, { prepMs, totalMs: elapsedMs(t0, tHttpEnd), submitTransport: 'http' })
-        : unknown(`应答读不懂（HTTP ${answer.status}）`, includeTransport ? { submitTransport: 'http' } : undefined);
+      return (await submitOrders([order], signalFor))[0]!;
+    },
+    placeBatch(orders, signalFor, beforeSend) {
+      return submitOrders(orders, signalFor, beforeSend);
     },
     async resolve(order, _sentAt, signalFor) {
       let answer: { status: number; body: unknown };

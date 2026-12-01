@@ -1657,3 +1657,28 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
   - 缓存 `arbHistoryCache`（FIFO 16）键显式包含配对规格/`growthMode`/`minQuote`、两腿手续费、`arbConfigRev`、`settings.revision`、实盘限额及 `arbClosed` 签名，并在采样写入/过期清理、目录重建、参数保存与实盘成交结束时清空或递增 epoch；轻量内存环 `arbSparkRing` 为 `ArbCandidateView` 补充 `spark` 轨迹。
   - `runBacktest` 在自适应模式下额外记录并返回 `adaptiveTrace`（上限 240 点，通过现有 `replay-worker.ts` 透传），其余回测模式零改动。
 - **验证与回滚约束（回滚版本 `v0.142.0`）**：`test/dex-arb-adaptive.test.ts` 补充覆盖严格因果不泄漏未来遥测、资金费正负反转倾斜、1k 盘口冲击缩量、`growthMode=disabled` 全 null 输出、`capArbHistory` 边界与 `gapBefore` 传播、真实临时库 `arb-history-worker.ts` 并发去重与 `points=0`、目录 `growthMode` 刷新即时失效、`host.ts` 与 `read-token.ts` 白名单及 `runBacktest.adaptiveTrace`；前端 `web/test/varlighter-arb-viz.test.mjs` 覆盖单点 `resolveArbHudState` 防拼接、`buildArbPlotSeries` 断线、`arbRegimeBands`、`arbFormulaSegments` 与仪表几何。因为未变更配置键与 SQLite 结构，回滚到 `v0.142.0` 完全无损；审查详情见 [2026-12-01-dexspread-arb-visualization.md](reviews/2026-12-01-dexspread-arb-visualization.md)。
+
+## 40. Hyperliquid 同所双腿单次批量下单与并发 IOC 瘸腿硬上限（v0.145.0，R3，回滚版本 v0.144.1）
+
+针对 `xyz|entropy` 实盘复盘中暴露出的两条执行短板（两腿分两次独立请求发包导致错块单腿；并发 IOC 瘸腿后 `hedgeLimit` 取“滑点边界与经济边界较宽者”，行情跳涨后仍按一档 `+ 30 bps` 硬追买扩大亏损），在不新增配置键与库表结构的前提下升级下单与补对冲边界。
+
+### 40.1 改变的行为
+
+1. **Hyperliquid 同所双腿合并为单次批量 `order` action**：
+   - [orders.ts](../src/varlighter/orders.ts) 新增 `BatchVenueOrder`（可选 `dex?: 'io' | 'xyz'`）与 `VenueTrader.placeBatch`。`createEntropyTrader` 将单一 `dexIndex` 改为 `dexIndices` 映射，在单飞 `perpDexs` 请求中一次缓存全部命名子盘索引；`submitOrders` 在已命中缓存时直接读取 `dexIndices`（避免重复创建超时信号），为 `place` 与 `placeBatch` 共用单次 `nonce`、单次 L1 `signL1Action` 签名与单次 WS/HTTP 发送。`beforeSend` 与 `requireAgent` 守卫均在发包前统一执行，任一失败整批返 `notSent`（0 发送）；`parseBatchStatuses` 按条目保留已确认成交或拒单，将不可解析条目及 `statuses` 长度不匹配或 WS 断线整批归为 `unknown`，由上层按各自 `cloid` 核对。
+   - [live.ts](../src/varlighter/live.ts) `sendBatch` 在 `committed.length > 1`、全部为 Hyperliquid 场所、每腿 `accountHash` 与当前 `accountHashOf(venue, keys)` 一致且映射为同一 `keyVenueOf`（`'entropy'`）时，保留 `batchTrader` 接收者调用 `batchTrader.placeBatch(batchOrders, ...)` 一次签发双腿开仓与双腿并发平仓（提前单事务落好双槽 `pending`/`pendingB` 与 `onOrderSent` 关联；部分 `unknown` 时已成交腿立刻入账清槽、未决腿留待 `resolvePending`）。跨所配对及顺序模式单腿发单保持原有独立 `place()`。
+2. **并发 IOC 瘸腿硬上限 `parallelHedgeLimit`**：
+   - [live.ts](../src/varlighter/live.ts) 新增 `parallelHedgeLimit` 专用于 `openMode === 'parallel_ioc'` 进入 `settle` 后的未配平腿，取「一档 ± `limits.slippageBps`」「按第一腿均价与开仓基线保留 `exec.hedgeEdgeBps` 的经济边界」「直接平第一腿等价边界（`flattenGrossBps + 2 × takerFeeBps`）」以及已锁 `window.limit` 中最严格的一侧封顶；第一腿成交价为估算值或缺少基线时退回原始入场计划对冲腿限价（`plan.bLimit` / `plan.limit`），算不出正有效边界时 fail-closed 返回 `null`。
+   - 缺失腿当前一档已越过该上限（或无可用界限）时，不再等待 `hedgeWaitSec` 也不再追高发单，立即置 `window.over = true` 并进入同轮 `reduceOnly` 平仓分支，只平掉已成交腿的多余仓位（部分对冲时保留已对冲部分转入 `open`）。顺序开仓模式（`openMode !== 'parallel_ioc'`）完整保留第 23 节既有语义。
+
+### 40.2 影响面、失败、本次不做与回滚
+
+- **影响面**：改动局限于 `src/varlighter/{orders,live}.ts` 与 `test/{dex-orders,dex-arb-adaptive}.test.ts`。未改 SQLite 表结构、`liveSettings` / `liveExec*` / `arbConfig` 配置键或 `LivePosition` / `PendingOrder` 字段集合。
+- **失败与恢复**：批量发送异常、返回值长度不符或单笔 `unknown` 时保留对应 `pending`/`pendingB` 与 `clientId`，重启后由 `resolvePending` 按 `cloid` 独立核对及账户差量兜底；`parallelHedgeLimit` 拦截追单后立刻转入 `settle` 回补分支（受 `MAX_FLATTEN_TRIES = 3` 与 `NO_QUOTE_STUCK_MS` 保护）。
+- **本次不做（登记）**：按实时盘口可用深度动态缩减单笔名义额（当前仍按 1k 深度冲击与 `arbConfig.clipUsd` 计算）；在 Hyperliquid 端强绑定双腿全成/全撤原子撮合（`grouping: 'na'`，协议层面多腿 IOC 仍按订单数组顺序依次撮合）。
+- **回滚版本 `v0.144.1`**：因为无配置键、接口协议及 SQLite 表结构变化，可直接回滚至 `v0.144.1`（在途 `xyz|entropy` 持仓及未决槽位均与 `v0.144.1` 完全兼容）。
+
+### 40.3 验证与审查
+
+- 本地运行通过：`pnpm check`、`pnpm build:web`，以及 `test/{dex-orders,dex-live,dex-arb-adaptive,dex-spread-hotpath,dex-hyperliquid,dex-order-bench,dex-service}.test.ts` 全部用例（涵盖 `placeBatch` 混合 `xyz`/`io` 签名、空批与 WS/HTTP 边界过期、`sendBatch` 异常与长度失配重启恢复、端到端 `xyz|entropy` 合批开平与顺序对比、以及 `parallelHedgeLimit` 四象限、部分成交、估算价缺省/退回 fail-closed、连续两拍收紧与 `ratio = 2` 用例）。
+- 未运行：全仓 `pnpm test`、Linux 安装与 `systemd` 验收（交由 GitHub Actions `ci.yml` 运行）以及真实 Hyperliquid 主网/`xyz` 实盘测试（见 [live-results.md](live-results.md)）。独立只读审查及复核记录见 [2026-12-02-dexspread-hl-batch-hedge-cap.md](reviews/2026-12-02-dexspread-hl-batch-hedge-cap.md)。

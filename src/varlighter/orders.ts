@@ -47,7 +47,7 @@ const EXCHANGE_URL = 'https://api.hyperliquid.xyz/exchange';
 const RESPONSE_LIMIT = 256 * 1024;
 /** 一笔单发出后过这么久就不可能再被执行：Lighter 的交易 10 分钟后过期，在那之前都可能被打包；Entropy 的请求是同步受理的，留一分钟。
  * 上层在这之后读账户、持仓上没有痕迹，才认定没有成交。 */
-export const ORDER_EXPIRY_MS = { entropy: 60_000, lighter: 11 * 60_000, rh: 11 * 60_000 } as const;
+export const ORDER_EXPIRY_MS = { entropy: 60_000, xyz: 60_000, lighter: 11 * 60_000, rh: 11 * 60_000 } as const;
 const LIGHTER_FIRST_POLL_MS = 320, LIGHTER_POLL_TRIES = 10, LIGHTER_POLL_MS = 200, LIGHTER_WS_WAIT_MS = 1_500;
 export const AUTH_TTL_SEC = 3600, AUTH_RENEW_MS = 50 * 60_000;
 
@@ -128,10 +128,11 @@ export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, 
   return requireValid;
 }
 
-export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<() => void> }): VenueTrader {
+export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now, monoNow, execStream = null, verifyAgent = (key, signal) => verifyEntropyAgent(key, fetchImpl, signal, now) }: { key: EntropyKey; dex?: 'io' | 'xyz'; nextNonce?: () => number; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; execStream?: EntropyExecStream | null; verifyAgent?: (key: EntropyKey, signal: AbortSignal) => Promise<() => void> }): VenueTrader {
   let dexIndex: number | null = null, lastNonce = 0;
   let dexIndexInFlight: Promise<number> | null = null;
-  /** io 盘在 perpDexs 里的序号（第 0 项是主盘，为 null）：资产编号要用它，不写死。 */
+  const dexLabel = dex === 'xyz' ? 'XYZ' : 'Entropy';
+  /** HIP-3 盘在 perpDexs 里的序号（第 0 项是主盘，为 null）：资产编号要用它，不写死。 */
   async function indexOfDex(signal: AbortSignal): Promise<number> {
     if (dexIndex !== null) return dexIndex;
     while (dexIndexInFlight) {
@@ -152,8 +153,8 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
     if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
     const loading = (async () => {
       const { status, body } = await call(fetchImpl, ENTROPY_ENDPOINTS.info, jsonPost({ type: 'perpDexs' }, signal));
-      const index = status === 200 && Array.isArray(body) ? body.findIndex(item => isRecord(item) && item.name === ENTROPY_ENDPOINTS.dex) : -1;
-      if (index < 1) throw new Error('读不到 Entropy 所在盘的序号');
+      const index = status === 200 && Array.isArray(body) ? body.findIndex(item => isRecord(item) && item.name === dex) : -1;
+      if (index < 1) throw new Error(`读不到 ${dexLabel} 所在盘的序号`);
       return dexIndex = index;
     })();
     dexIndexInFlight = loading;
@@ -193,14 +194,14 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
         const asset = hip3Asset(await indexOfDex(signalFor()), order.market.id);
         requireAgent = await verifyAgent(key, signalFor());
         const action = iocOrderAction([{ asset, isBuy: order.side === 'buy', price: order.limit, size: order.qty, reduceOnly: order.reduceOnly, cloid: cloidOf(order.clientId) }]);
-        const nonce = lastNonce = Math.max(lastNonce + 1, now());
+        const nonce = nextNonce ? nextNonce() : (lastNonce = Math.max(lastNonce + 1, now()));
         payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
         bodyText = JSON.stringify(payload);
         sendSignal = signalFor();
       } catch (error) {
         return notSent(error, t0, monoNow);
       }
-      const beforeSend = () => { order.beforeSend?.(); requireAgent(); };
+      const beforeSend = () => { sendSignal.throwIfAborted(); requireAgent(); order.beforeSend?.(); requireAgent(); };
       const tHttpStart = monoNow ? monoNow() : 0;
       const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
       if (execStream) {
@@ -274,7 +275,7 @@ export function createEntropyTrader({ key, fetchImpl, now, monoNow, execStream =
       // 还挂着说明这笔单还活着、随时可能成交：不是「查不到」，保持不明，不进入判零。
       if (wrapper.status === 'open' || wrapper.status === 'triggered') return unknown('这笔单还挂着');
       const original = numberOf(inner.origSz), remaining = numberOf(inner.sz);
-      if (order.verifyIdentity && (inner.cloid !== cloidOf(order.clientId) || inner.coin !== (order.market.coin ?? `io:${order.market.symbol}`)
+      if (order.verifyIdentity && (inner.cloid !== cloidOf(order.clientId) || inner.coin !== (order.market.coin ?? `${dex}:${order.market.symbol}`)
         || inner.side !== (order.side === 'buy' ? 'B' : 'A') || original !== order.qty)) return unknown('查单应答与原订单标的、自编号或委托不符');
       if (typeof wrapper.status !== 'string' || !/^(?:filled|canceled|rejected|[A-Za-z]+(?:Canceled|Rejected))$/.test(wrapper.status)) return unknown('交易所尚未确认订单终态');
       if (original === null || remaining === null || remaining < 0 || remaining > original) return unknown('查单应答缺少数量');
@@ -409,6 +410,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
           const body = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo }).toString();
           const signal = signalFor();
           request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body, signal };
+          signal.throwIfAborted();
           order.beforeSend?.();
           signal.throwIfAborted();
         } catch (error) { return cancelUnsent(error); }

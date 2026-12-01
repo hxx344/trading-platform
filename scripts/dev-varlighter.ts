@@ -21,6 +21,7 @@ import { TICK_DB_FILE, TICK_SEQ, openTickStore } from '../src/varlighter/tick-st
 import { ENTROPY_COST_SYNC_KEY, accountHashOf } from '../src/varlighter/entropy-cost.ts';
 import { runBacktest } from '../src/varlighter/backtest.ts';
 import { KNOWN_KINDS, REVIEW_KINDS, pairKey, regimeOf, varHourly, type Leg, type LiveVenue, type Sample } from '../src/varlighter/model.ts';
+import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
@@ -37,9 +38,10 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--por
 /** 替身标的：价格、Var 相对基准价的基差常态（基点）、波动、夜盘偏移；各行情流场所的市场编号与相对基准价的偏移（基点）。
  * OPENAI 两边规格不同，SPCX 待确认；主网只有加密货币与 NVDA；Entropy 只有美股。 */
 const MARKETS = [
-  { symbol: 'AAPL', name: 'Apple', price: 228, basis: 4, noise: 3, overnight: 12, venues: { rh: { id: 1, offset: 0 }, entropy: { id: 0, offset: 1.5 } } },
+  { symbol: 'AAPL', name: 'Apple', price: 228, basis: 4, noise: 3, overnight: 12, venues: { rh: { id: 1, offset: 0 }, entropy: { id: 0, offset: 1.5 }, xyz: { id: 0, offset: 0.4 } } },
   { symbol: 'TSLA', name: 'Tesla', price: 345, basis: -6, noise: 6, overnight: -10, venues: { rh: { id: 2, offset: 0 }, entropy: { id: 1, offset: -2 } } },
-  { symbol: 'NVDA', name: 'NVIDIA', price: 182, basis: 2, noise: 4, overnight: 8, venues: { rh: { id: 3, offset: 0 }, lighter: { id: 110, offset: -3 }, entropy: { id: 2, offset: 2 } } },
+  { symbol: 'NVDA', name: 'NVIDIA', price: 182, basis: 2, noise: 4, overnight: 8, venues: { rh: { id: 3, offset: 0 }, lighter: { id: 110, offset: -3 }, entropy: { id: 2, offset: 2 }, xyz: { id: 1, offset: -1.8 } } },
+  { symbol: 'GOLD', name: 'Gold (非 growth 10×演示)', price: 2_650, basis: 4, noise: 5, overnight: 0, venues: { entropy: { id: 4, offset: 0 }, xyz: { id: 2, offset: 1 } } },
   { symbol: 'SNDK', name: 'Sandisk', price: 61, basis: 8, noise: 7, overnight: 15, venues: { entropy: { id: 3, offset: 0 } } },
   { symbol: 'BTC', name: 'Bitcoin', price: 98_500, basis: 1.5, noise: 2, overnight: 0, venues: { rh: { id: 4, offset: 0 }, lighter: { id: 1, offset: 0.8 } } },
   { symbol: 'ETH', name: 'Ethereum', price: 3_650, basis: -2, noise: 3, overnight: 0, venues: { rh: { id: 5, offset: 0 }, lighter: { id: 0, offset: -1 } } },
@@ -57,8 +59,9 @@ const kindOf = (symbol: string) => KNOWN_KINDS[symbol] ?? REVIEW_KINDS[symbol] ?
 const PAIRS: [Leg, Leg][] = [];
 for (const market of MARKETS) {
   const has = (venue: LiveVenue) => !!venueItem(market, venue);
-  if (market.symbol !== 'OPENAI') for (const venue of ['rh', 'lighter', 'entropy'] as const) if (has(venue)) PAIRS.push([{ venue: 'var', symbol: market.symbol }, { venue, symbol: market.symbol }]);
+  if (market.symbol !== 'OPENAI' && market.symbol !== 'GOLD') for (const venue of ['rh', 'lighter', 'entropy'] as const) if (has(venue)) PAIRS.push([{ venue: 'var', symbol: market.symbol }, { venue, symbol: market.symbol }]);
   if (has('lighter') && has('entropy')) PAIRS.push([{ venue: 'lighter', symbol: market.symbol }, { venue: 'entropy', symbol: market.symbol }]);
+  if (has('xyz') && has('entropy')) PAIRS.push([{ venue: 'xyz', symbol: market.symbol }, { venue: 'entropy', symbol: market.symbol }]);
 }
 PAIRS.push([{ venue: 'rh', symbol: 'ETH' }, { venue: 'lighter', symbol: 'ETH' }]);
 
@@ -88,10 +91,11 @@ const leadPulseBps = (t: number) => {
 };
 /** 行情流场所的中间价：基准价加偏移，再加几个基点的慢摆动（各场所相位不同）与测速周期脉冲。 */
 const liveMid = (market: Market, venue: LiveVenue, price: number, t: number) => {
-  const item = venueItem(market, venue)!, phase = { rh: 0, lighter: 2.1, entropy: 4.2 }[venue];
-  const lagMs = { lighter: 220, entropy: 140, rh: 420 }[venue];
-  const pulse = leadPulseBps(t - lagMs);
-  return price * (1 + (item.offset + pulse + 4 * Math.sin(t / 420_000 + phase + item.id)) / 10_000);
+  const item = venueItem(market, venue)!, phase = { rh: 0, lighter: 2.1, entropy: 4.2, xyz: 4.9 }[venue];
+  const lagMs = { lighter: 220, entropy: 140, xyz: 145, rh: 420 }[venue];
+  const pulse = leadPulseBps(t - lagMs), mod = ((t % 7_200_000) + 7_200_000) % 7_200_000;
+  const xyzWave = venue === 'xyz' && mod < 300_000 ? (Math.floor(t / 7_200_000) % 2 === 0 ? 1 : -1) * 28 : 0;
+  return price * (1 + (item.offset + pulse + xyzWave + 4 * Math.sin(t / 420_000 + phase + item.id)) / 10_000);
 };
 const leadTopOf = (market: Market, leadShiftMs = 0) => {
   const t = Date.now();
@@ -146,11 +150,12 @@ const now = Date.now();
   const gone = { ...history.get('var:AAPL|rh:AAPL')!.at(-120)!, symbol: 'var:DELISTED|rh:DELISTED' };
   store.addSamples([gone]);
   const settings: Settings = {
-    revision: 1, global, symbols: { ...symbols, [gone.symbol]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: [],
-    combos: ['var|rh', 'var|lighter', 'var|entropy', 'lighter|entropy'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
+    revision: 1, global, symbols: { ...symbols, [gone.symbol]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: ['xyz:NVDA|entropy:NVDA'],
+    combos: ['var|rh', 'var|lighter', 'var|entropy', 'lighter|entropy', 'xyz|entropy'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
     auto: ['lighter:NVDA|entropy:NVDA'],
   };
   store.setState(SETTINGS_KEY, settings, now);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'], clipUsd: 500, maxPairNotionalUsd: 1500, maxClipsPerPair: 3 }, now);
   // 详情页的实盘成交（第 18 节）：没有 Var 腿的配对按回测结果写成已结束的实盘持仓，带策略读数。
   for (const [key, params] of Object.entries(symbols)) {
     if (key.includes('var:')) continue;
@@ -207,18 +212,29 @@ const now = Date.now();
     { role: 'closeA', leg: 'a', venue: 'lighter', side: 'buy', clientId: 10023, qty: 0.5, filledQty: 0.5, expectedPrice: 181.77, limitPrice: 182.32, avgPrice: 181.78, slippageBps: 0.55, signalAt: now - 92_700_010, sentAt: now - 92_700_000, ackAt: now - 92_699_950, confirmAt: now - 92_698_800, confirmSource: 'account', status: '已成交' },
     { role: 'closeB', leg: 'b', venue: 'entropy', side: 'sell', clientId: 10024, qty: 0.5, filledQty: 0.5, expectedPrice: 181.7, limitPrice: 181.15, avgPrice: 181.69, slippageBps: 0.55, signalAt: now - 92_700_010, sentAt: now - 92_700_000, ackAt: now - 92_699_945, confirmAt: now - 92_699_945, confirmSource: 'sync', status: '已成交' },
   ]));
+  store.saveLive({
+    ...liveTrade('preview-live-arb-1', 1_800_000, liveLeg('xyz', 'xyz:NVDA', 'sell', 1.5, 182.24, 181.98), liveLeg('entropy', 'io:NVDA', 'buy', 1.5, 182.06, 182.01), 0.34, false, 'revert', '', [
+      { role: 'openA', leg: 'a', venue: 'xyz', side: 'sell', clientId: 10031, qty: 1.5, filledQty: 1.5, expectedPrice: 182.25, limitPrice: 181.89, avgPrice: 182.24, slippageBps: 0.55, signalAt: now - 1_800_000, sentAt: now - 1_799_995, ackAt: now - 1_799_860, confirmAt: now - 1_799_860, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+      { role: 'openB', leg: 'b', venue: 'entropy', side: 'buy', clientId: 10032, qty: 1.5, filledQty: 1.5, expectedPrice: 182.05, limitPrice: 182.41, avgPrice: 182.06, slippageBps: 0.55, signalAt: now - 1_800_000, sentAt: now - 1_799_995, ackAt: now - 1_799_855, confirmAt: now - 1_799_855, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+      { role: 'closeA', leg: 'a', venue: 'xyz', side: 'buy', clientId: 10033, qty: 1.5, filledQty: 1.5, expectedPrice: 181.98, limitPrice: 182.34, avgPrice: 181.98, slippageBps: 0, signalAt: now - 1_200_010, sentAt: now - 1_200_000, ackAt: now - 1_199_880, confirmAt: now - 1_199_880, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+      { role: 'closeB', leg: 'b', venue: 'entropy', side: 'sell', clientId: 10034, qty: 1.5, filledQty: 1.5, expectedPrice: 182.01, limitPrice: 181.65, avgPrice: 182.01, slippageBps: 0, signalAt: now - 1_200_010, sentAt: now - 1_200_000, ackAt: now - 1_199_875, confirmAt: now - 1_199_875, confirmSource: 'sync', status: '已成交', submitTransport: 'ws' },
+    ]),
+    symbol: 'xyz:NVDA|entropy:NVDA', openMode: 'parallel_ioc',
+    strategy: { notionalUsd: 273.15, entrySpread: 9.8, entryBaseline: 0.2, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true },
+  });
   store.setState(LIVE_EXEC_KEY, DEFAULT_LIVE_EXEC, now);
   store.setState(LIVE_SKIP_STATS_KEY, { day: Math.floor(now / 86_400_000) * 86_400_000, total: 14, byReason: { '实时价差已缩窄': 9, '价格已越过限价': 5 } }, now);
   store.event(now - 3_600_000, 'live', 'lighter:NVDA|entropy:NVDA', '（预览）第二腿没有成交，第一腿已反向平掉，记一次单腿');
   // 预写入近两天的账户权益快照（按 sha256("场所:标识").slice(0,16) 隔离），让账户资产页的权益走势图立即可见。
   const hashOf = (venue: string, id: string) => createHash('sha256').update(`${venue}:${id}`).digest('hex').slice(0, 16);
-  const previewHashes = { lighter: hashOf('lighter', '1001'), rh: hashOf('rh', '2002'), entropy: hashOf('entropy', '0x' + 'ab'.repeat(20)) };
+  const previewHashes = { lighter: hashOf('lighter', '1001'), rh: hashOf('rh', '2002'), entropy: hashOf('entropy', '0x' + 'ab'.repeat(20)), xyz: hashOf('xyz', '0x' + 'ab'.repeat(20)) };
   for (let i = 48; i >= 1; i--) {
     const t = now - i * 3_600_000;
     const wave = Math.sin(i / 6) * 2.5;
     store.addAccountSnapshot({ venue: 'lighter', accountHash: previewHashes.lighter, at: t, equity: 302 + (48 - i) * 0.08 + wave, collateral: 300.25, available: 250.5, unrealizedPnl: 1.75 + wave, positions: 1 });
     store.addAccountSnapshot({ venue: 'rh', accountHash: previewHashes.rh, at: t, equity: 60 + wave * 0.2, collateral: 60, available: 60, unrealizedPnl: 0, positions: 0 });
     store.addAccountSnapshot({ venue: 'entropy', accountHash: previewHashes.entropy, at: t, equity: 510 + (48 - i) * 0.05 - wave * 0.6, collateral: 512.4, available: 480.1, unrealizedPnl: 0.3, positions: 1 });
+    store.addAccountSnapshot({ venue: 'xyz', accountHash: previewHashes.xyz, at: t, equity: 510 + (48 - i) * 0.05 - wave * 0.6, collateral: 512.4, available: 480.1, unrealizedPnl: 0.25, positions: 1 });
   }
   const previewHash = accountHashOf('0x' + 'ab'.repeat(20));
   store.addEntropyFeeSnapshot({ accountHash: previewHash, at: now - 300_000, userCrossRate: 0.00045, userAddRate: 0.00015, referralDiscount: 0.04, stakingDiscount: 0, hypePriceUsd: 66.12, assumedFeeBps: 0.2 });
@@ -633,9 +649,10 @@ class FakeEntropy extends FakeSocket {
   }
 }
 const entropyMarket = (coin: string) => {
-  const sym = coin.startsWith('io:') || coin.startsWith('xyz:') ? coin.split(':').slice(1).join(':') : '';
+  const isXyz = coin.startsWith('xyz:');
+  const sym = isXyz || coin.startsWith('io:') ? coin.split(':').slice(1).join(':') : '';
   const market = sym ? bySymbol.get(sym) : undefined;
-  return market && venueItem(market, 'entropy') ? market : null;
+  return market && venueItem(market, isXyz ? 'xyz' : 'entropy') ? market : null;
 };
 function l2Book(coin: string) {
   const found = entropyMarket(coin);
@@ -731,18 +748,24 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
   if (url.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
     const req = JSON.parse(init.body) as { type?: string; dex?: string };
     if (req.type === 'metaAndAssetCtxs' && req.dex === 'xyz') {
-      const listed = onVenue('entropy');
+      const listed = onVenue('xyz');
       return Response.json([
-        { universe: listed.map(({ market }) => ({ name: `xyz:${market.symbol}`, szDecimals: market.price > 100 ? 2 : 1, maxLeverage: 10, deployerFeeScale: '1.0', growthMode: 'enabled' })), collateralToken: 0 },
-        listed.map(({ market }) => { const mid = leadTopOf(market, 40).mid; return { markPx: mid.toFixed(3), oraclePx: (mid * 0.9998).toFixed(3), funding: '0.0000125', openInterest: '1000' }; }),
+        { universe: listed.map(({ market }) => ({ name: `xyz:${market.symbol}`, szDecimals: market.price > 100 ? 2 : 1, maxLeverage: 10, deployerFeeScale: '1.0', growthMode: market.symbol === 'GOLD' ? 'disabled' : 'enabled' })), collateralToken: 0 },
+        listed.map(({ market }) => { const mid = leadTopOf(market, 40).mid; return { markPx: mid.toFixed(3), oraclePx: (mid * 0.9998).toFixed(3), funding: '0.000018', openInterest: '1000' }; }),
       ]);
     }
-    if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+    if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
     if (req.type === 'userAbstraction') return Response.json('unifiedAccount');
     if (req.type === 'spotClearinghouseState') {
       return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '512.40', hold: '32.30' }, { coin: 'HYPE', token: 150, total: '0.02', hold: '0' }] });
     }
     if (req.type === 'clearinghouseState') {
+      if (req.dex === 'xyz') {
+        return Response.json({
+          marginSummary: { accountValue: '0.0', totalMarginUsed: '9.10' }, withdrawable: '0.0',
+          assetPositions: [{ type: 'oneWay', position: { coin: 'xyz:NVDA', szi: '0.2', positionValue: '36.40', entryPx: '182.10', unrealizedPnl: '0.25', liquidationPx: '120.00', leverage: { type: 'isolated', value: 5 } } }],
+        });
+      }
       return Response.json({
         marginSummary: { accountValue: '0.0', totalMarginUsed: '18.20' }, withdrawable: '0.0',
         assetPositions: [{ type: 'oneWay', position: { coin: 'io:NVDA', szi: '-0.2', positionValue: '36.40', entryPx: '183.50', unrealizedPnl: '0.30', liquidationPx: '240.00', leverage: { type: 'isolated', value: 5 } } }],
@@ -752,12 +775,14 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
       return Response.json([
         { tid: 101, oid: 700101, coin: 'io:NVDA', px: '183.50', sz: '0.2', side: 'A', dir: 'Open Short', crossed: true, fee: '0.016', feeToken: 'USDC', builderFee: '0', closedPnl: '0.0', time: tNow - 7_200_000 },
         { tid: 102, oid: 700102, coin: 'io:AAPL', px: '228.40', sz: '0.5', side: 'B', dir: 'Close Short', crossed: true, fee: '0.05', feeToken: 'USDC', builderFee: '0', closedPnl: '1.45', time: tNow - 14_400_000 },
+        { tid: 103, oid: 700103, coin: 'xyz:NVDA', px: '182.10', sz: '0.2', side: 'B', dir: 'Open Long', crossed: true, fee: '0.014', feeToken: 'USDC', builderFee: '0', closedPnl: '0.0', time: tNow - 7_200_000 },
         { tid: 999, oid: 700999, coin: 'BTC', px: '98500', sz: '0.1', side: 'B', dir: 'Open Long', crossed: true, fee: '2.5', feeToken: 'USDC', builderFee: '0', closedPnl: '0.0', time: tNow - 10_000_000 },
       ]);
     }
     if (req.type === 'userFunding') {
       return Response.json([
         { time: tNow - 3_600_000, hash: '0x01', delta: { type: 'funding', coin: 'io:NVDA', usdc: '0.012', szi: '-0.2', fundingRate: '0.00015' } },
+        { time: tNow - 3_600_000, hash: '0x03', delta: { type: 'funding', coin: 'xyz:NVDA', usdc: '-0.008', szi: '0.2', fundingRate: '0.00018' } },
         { time: tNow - 7_200_000, hash: '0x02', delta: { type: 'funding', coin: 'BTC', usdc: '-0.95', szi: '0.1', fundingRate: '0.0001' } },
       ]);
     }
@@ -768,7 +793,7 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
   if (url.includes('hyperliquid.xyz/info')) {
     const listed = onVenue('entropy');
     return Response.json([
-      { universe: listed.map(({ market }) => ({ name: `io:${market.symbol}`, szDecimals: market.price > 100 ? 2 : 1, maxLeverage: 10, deployerFeeScale: '1.0', growthMode: 'enabled' })), collateralToken: 0 },
+      { universe: listed.map(({ market }) => ({ name: `io:${market.symbol}`, szDecimals: market.price > 100 ? 2 : 1, maxLeverage: 10, deployerFeeScale: '1.0', growthMode: market.symbol === 'GOLD' ? 'disabled' : 'enabled' })), collateralToken: 0 },
       listed.map(({ market }) => { const mid = liveMid(market, 'entropy', state.get(market.symbol)!.price, Date.now()); return { markPx: mid.toFixed(3), oraclePx: (mid * 0.9998).toFixed(3), funding: '0.0000125', openInterest: '1000' }; }),
     ]);
   }
@@ -824,15 +849,16 @@ const previewLiveKeys: LiveKeysStore = {
   },
   remove: venue => { delete previewKeysState[venue]; },
 };
-const createPreviewTraders = (): ((venue: 'lighter' | 'rh' | 'entropy') => VenueTrader) => {
+const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
   let seq = 0;
   return venue => ({
     async place(_order, signalFor) {
       const sig = signalFor();
       if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
       const prepMs = 2;
-      const baseHttp = venue === 'entropy' ? 235 + (++seq % 3) * 12 : 41 + (++seq % 3) * 2;
-      const waitMs = venue === 'entropy' ? baseHttp : 155 + (seq % 3) * 8;
+      const isHl = venue === 'entropy' || venue === 'xyz';
+      const baseHttp = isHl ? 235 + (++seq % 3) * 12 : 41 + (++seq % 3) * 2;
+      const waitMs = isHl ? baseHttp : 155 + (seq % 3) * 8;
       await new Promise<void>(resolve => {
         const timer = setTimeout(resolve, waitMs);
         sig.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -843,10 +869,10 @@ const createPreviewTraders = (): ((venue: 'lighter' | 'rh' | 'entropy') => Venue
         kind: 'done',
         filledQty: 0,
         avgPrice: null,
-        note: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
+        note: isHl ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
         ackAt,
         confirmAt: ackAt,
-        confirmSource: venue === 'entropy' ? 'sync' : 'ws',
+        confirmSource: isHl ? 'sync' : 'ws',
         prepMs,
         httpMs: baseHttp,
         totalMs: prepMs + waitMs,

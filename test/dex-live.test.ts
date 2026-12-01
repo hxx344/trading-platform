@@ -9,11 +9,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
-import type { KeyVenue } from '../src/dex/keys.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
-import { accountHashOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
-import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
+import { accountHashOf, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
+import { isHyperliquidVenue, pairKey, type LegInfo, type LiveVenue, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { createEntropyTrader, createLighterTrader, verifyEntropyAgent, ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import { hedgeBound } from '../src/varlighter/plan.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
@@ -56,7 +55,7 @@ function sample(key: string, t: number, aMid: number, bMid: number, ratio = 1, e
   };
 }
 
-interface Sent { venue: KeyVenue; symbol: string; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean; clientId: number; at: number }
+interface Sent { venue: LiveVenue; symbol: string; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean; clientId: number; at: number }
 /** 一笔单的剧本：给状态机的结果，以及交易所那边真实成交了多少（默认与结果一致；结果未知时默认 0）。 */
 type Script = { outcome: OrderOutcome | ((order: VenueOrder) => OrderOutcome); real?: number | ((order: VenueOrder) => number) } | 'hang';
 const done = (filledQty: number, avgPrice: number | null, note = '替身'): OrderOutcome => ({ kind: 'done', filledQty, avgPrice, note });
@@ -74,19 +73,19 @@ function harness(t: test.TestContext) {
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const s = {
-    clock: T0, keys: { ...ALL_KEYS } as LiveKeys, keysProblem: null as string | null, venueProblem: {} as Partial<Record<KeyVenue, string>>,
+    clock: T0, keys: { ...ALL_KEYS } as LiveKeys, keysProblem: null as string | null, venueProblem: {} as Partial<Record<LiveVenue, string>>,
     pairs: new Map(PAIRS.map(pair => [pair.key, pair])), catalog: true,
     quoteAt: new Map<string, number>(), quoteChangedAt: new Map<string, number>(),
     quotes: new Map<string, { bid: number; ask: number } | null>([['lighter:NVDA', { bid: 100.29, ask: 100.31 }], ['entropy:NVDA', { bid: 99.99, ask: 100.01 }], ['rh:XAU', { bid: 200.59, ask: 200.61 }], ['lighter:PAXG', { bid: 99.99, ask: 100.01 }],
       ['rh:NVDA', { bid: 100.29, ask: 100.31 }], ['rh:TSLA', { bid: 100.29, ask: 100.31 }], ['lighter:TSLA', { bid: 99.99, ask: 100.01 }]]),
     /** 交易所那边的真实持仓（场所:代码 → 带符号数量）。 */ book: new Map<string, number>(),
-    available: { lighter: 1000, rh: 1000, entropy: 1000 } as Record<KeyVenue, number>,
-    /** 定时读到账户的时刻：不设就是此刻，null 为还没读到。 */ accountAt: {} as Partial<Record<KeyVenue, number | null>>,
-    readFails: false, fees: { lighter: 2, rh: 2, entropy: 5 } as Record<KeyVenue, number>,
-    place: { lighter: [], rh: [], entropy: [] } as Record<KeyVenue, Script[]>, resolve: { lighter: [], rh: [], entropy: [] } as Record<KeyVenue, ResolveOutcome[]>, stopped: false,
-    resolveGate: {} as Partial<Record<KeyVenue, Promise<void>>>,
-    realTrader: {} as Partial<Record<KeyVenue, VenueTrader>>,
-    sent: [] as Sent[], resolved: [] as { venue: KeyVenue; clientId: number; sentAt: number; at: number }[], reads: [] as KeyVenue[], logs: [] as string[], traders: [] as LiveTrader[],
+    available: { lighter: 1000, rh: 1000, entropy: 1000, xyz: 1000 } as Record<LiveVenue, number>,
+    /** 定时读到账户的时刻：不设就是此刻，null 为还没读到。 */ accountAt: {} as Partial<Record<LiveVenue, number | null>>,
+    readFails: false, fees: { lighter: 2, rh: 2, entropy: 5, xyz: 5 } as Record<LiveVenue, number>,
+    place: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, Script[]>, resolve: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, ResolveOutcome[]>, stopped: false,
+    resolveGate: {} as Partial<Record<LiveVenue, Promise<void>>>,
+    realTrader: {} as Partial<Record<LiveVenue, VenueTrader>>,
+    sent: [] as Sent[], resolved: [] as { venue: LiveVenue; clientId: number; sentAt: number; at: number }[], reads: [] as LiveVenue[], logs: [] as string[], traders: [] as LiveTrader[],
     maxConcurrent: 0,
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
     legacyExec: true, wakes: [] as number[], quoteReads: 0,
@@ -98,14 +97,14 @@ function harness(t: test.TestContext) {
     const key = bookKey(info.venue, info.symbol), value = s.quotes.get(key);
     return value ? { ...value, at: s.quoteAt.get(key) ?? s.clock, changedAt: s.quoteChangedAt.get(key) ?? s.clock - 1_000 } : null;
   };
-  const inFlight: Record<KeyVenue, number> = { lighter: 0, rh: 0, entropy: 0 };
-  const snapshot = (venue: KeyVenue): AccountSnapshot => ({ collateral: 1000, available: s.available[venue],
+  const inFlight: Record<LiveVenue, number> = { lighter: 0, rh: 0, entropy: 0, xyz: 0 };
+  const snapshot = (venue: LiveVenue): AccountSnapshot => ({ collateral: 1000, available: s.available[venue],
     positions: [...s.book].filter(([key, size]) => key.startsWith(`${venue}:`) && Math.abs(size) > 1e-9).map(([key, size]) => ({ symbol: key.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 100 })) });
-  const symbolOf = (venue: KeyVenue, order: VenueOrder) => venue === 'entropy' ? order.market.coin! : order.market.symbol;
-  const trader = (venue: KeyVenue) => ({
+  const symbolOf = (venue: LiveVenue, order: VenueOrder) => isHyperliquidVenue(venue) ? order.market.coin! : order.market.symbol;
+  const trader = (venue: LiveVenue) => ({
     async place(order: VenueOrder): Promise<OrderOutcome> {
       assert.equal(++inFlight[venue], 1, `同一场所 ${venue} 同一时刻只有一笔单在途`);
-      s.maxConcurrent = Math.max(s.maxConcurrent, inFlight.lighter + inFlight.rh + inFlight.entropy);
+      s.maxConcurrent = Math.max(s.maxConcurrent, inFlight.lighter + inFlight.rh + inFlight.entropy + inFlight.xyz);
       s.sent.push({ venue, symbol: symbolOf(venue, order), side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, clientId: order.clientId, at: s.clock });
       try {
         await new Promise(resolve => setImmediate(resolve));
@@ -128,7 +127,7 @@ function harness(t: test.TestContext) {
       return s.resolve[venue].shift() ?? unknown('交易所暂时查不到这笔单');
     },
   });
-  const traders = { lighter: trader('lighter'), rh: trader('rh'), entropy: trader('entropy') };
+  const traders = { lighter: trader('lighter'), rh: trader('rh'), entropy: trader('entropy'), xyz: trader('xyz') };
   /** 建一个实盘状态机（再调一次相当于进程重启：同一个库，内存状态全部重来）。 */
   function boot(verifyEntropy?: Parameters<typeof createLiveTrader>[0]['verifyEntropy']): LiveTrader {
     if (s.legacyExec && !store.state(LIVE_EXEC_MORE_KEY)) store.setState(LIVE_EXEC_MORE_KEY, LEGACY_EXEC, s.clock);
@@ -138,12 +137,12 @@ function harness(t: test.TestContext) {
       recheck: (symbol, delayMs) => { if (s.recheckFails) throw new Error('替身：复判排不上'); s.rechecks.push({ symbol, delayMs }); },
       store, stopped: () => s.stopped, now: () => s.clock, log: line => { s.logs.push(line); },
       keys: { read: () => ({ keys: s.keysProblem ? {} : s.keys, problem: s.keysProblem }), view: () => ({ lighter: !!s.keys.lighter, rh: !!s.keys.rh, entropy: !!s.keys.entropy }), accounts: () => ({}), set() { assert.fail('状态机不改凭据'); }, remove() { assert.fail('状态机不改凭据'); } },
-      trader: (venue, keys) => { assert.ok(keys[venue], '没有凭据的场所不该取连接器'); return s.realTrader[venue] ?? traders[venue]; },
+      trader: (venue, keys) => { assert.ok(keys[keyVenueOf(venue)], '没有凭据的场所不该取连接器'); return s.realTrader[venue] ?? traders[venue]; },
       venueProblem: venue => s.venueProblem[venue] ?? null,
       verifyEntropy,
       pairOf: key => s.catalog ? s.pairs.get(key) : undefined,
       quote,
-      takerFeeBps: info => s.fees[info.venue as KeyVenue],
+      takerFeeBps: info => s.fees[info.venue as LiveVenue],
       account: venue => { const at = s.accountAt[venue]; return at === null ? null : { at: at ?? s.clock, snapshot: snapshot(venue) }; },
       readAccount: async venue => { s.reads.push(venue); if (s.readFails) throw new Error('HTTP 500'); return snapshot(venue); },
       signalFor: () => new AbortController().signal,
@@ -190,7 +189,7 @@ function harness(t: test.TestContext) {
 }
 /** 一笔刚落库、还没发出第一腿的开仓意图（进程在落库与发送之间退出时库里就是这样）。 */
 const intent = (openedAt: number): LivePosition => {
-  const side = (info: LegInfo, way: 'buy' | 'sell') => ({ venue: info.venue as KeyVenue, accountHash: accountHashOf(info.venue as KeyVenue, ALL_KEYS)!, symbol: positionSymbol(info), side: way, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
+  const side = (info: LegInfo, way: 'buy' | 'sell') => ({ venue: info.venue as LiveVenue, accountHash: accountHashOf(info.venue as LiveVenue, ALL_KEYS)!, symbol: positionSymbol(info), side: way, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
   return { id: 'lseed-1', symbol: NVDA.key, direction: 'a_rich', ratio: 1, state: 'opening', step: 'a', openedAt, updatedAt: openedAt, closedAt: null, a: side(NVDA.a, 'sell'), b: side(NVDA.b, 'buy'),
     plan: { qty: 1, limit: 99.97 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '' };
 };
@@ -1704,8 +1703,8 @@ test('Entropy 发单关联与成交钩子：发单前记录 cloid 与假设费�
     keys: { read: () => ({ keys: s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
     trader: (venue) => ({
       async place(order) {
-        s.sent.push({ venue, symbol: venue === 'entropy' ? order.market.coin! : order.market.symbol, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, clientId: order.clientId, at: s.clock });
-        const key = `${venue}:${venue === 'entropy' ? order.market.coin! : order.market.symbol}`;
+        s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? order.market.coin! : order.market.symbol, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, clientId: order.clientId, at: s.clock });
+        const key = `${venue}:${isHyperliquidVenue(venue) ? order.market.coin! : order.market.symbol}`;
         s.book.set(key, (s.book.get(key) ?? 0) + (order.side === 'buy' ? 1 : -1) * order.qty);
         return done(order.qty, order.limit);
       },

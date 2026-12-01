@@ -8,11 +8,11 @@ import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
 import { TOKEN_QUOTE_CONCURRENCY, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, type TokenQuote, type VarQuoter } from './varquote.ts';
 import { Worker } from 'node:worker_threads';
-import { backtestRequest } from './backtest.ts';
+import { backtestRequest, type AdaptiveBacktestMeta } from './backtest.ts';
 import type { ReplayJob } from './replay-worker.ts';
 import { scalpRequest } from './scalp.ts';
 import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
-import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings,
+import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
 import { EntropyExecStream } from './entropy-exec.ts';
 import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
@@ -25,26 +25,27 @@ import { TICK_DB_FILE, TICK_MAINTENANCE_MS, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES,
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
 import { sampleExtrema } from './account-curves.ts';
-import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade } from './accounts.ts';
-import { KEY_VENUES, configuredVenues, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
+import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
+import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
-  bothLive, bucketOf, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
+  bothLive, bucketOf, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
-  type AssetKind, type Combo, type CustomPair, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
+  type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 import { orderPlan, type OrderPlan } from './plan.ts';
-import { LiveError, createLiveTrader, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
+import { LiveError, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
-import { accountHashOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
+import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, computeAdaptiveParams, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, AutoView, BacktestView, CatalogEntry, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -128,7 +129,7 @@ export const ENTROPY_FEE_DEFAULT_MIGRATED_KEY = 'entropy_fee_default_02';
 export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; /** 逐笔一档录制库路径（docs/dexspread.md 第 30 节）：不给时正式运行写在 store 同目录的 ticks.sqlite，测试（注入了连接、时钟或内存库）不录；给了路径而不满足正式运行条件时在进程内同步写。 */ tickStoreFile?: string; /** 进程内同步写时也录 Binance 合约参考腿（第 36 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickBinance?: boolean; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
   /** 指定录制写入端以便在替身行情下验证工作线程的真实交付与关闭。 */ tickSink?: typeof directTickSink;
   /** 页面录入的实盘凭据（第 13 节）；不给就没有实盘。 */ liveKeys?: LiveKeysStore;
-  /** 下单连接器（测试里换成替身）。 */ traders?: (venue: KeyVenue, keys: LiveKeys) => VenueTrader;
+  /** 下单连接器（测试里换成替身）。 */ traders?: (venue: LiveVenue, keys: LiveKeys) => VenueTrader;
   /** Lighter 签名器缺什么（测试里换成 null）。 */ signerProblem?: () => string | null;
   /** Lighter 交易签名器注入（测试里绕过 WASM 替身）。 */ lighterSigner?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<LighterSigner>;
   /** Lighter 历史接口鉴权令牌（测试与本地预览可注入替身，返回 null 表示仅只读）。 */ lighterAuth?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<string | null>;
@@ -222,16 +223,32 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!Object.keys(page).length) return base;
     return { accounts: { ...(base.problem ? {} : base.accounts), ...page }, problem: null };
   };
-  const readSeq = new Map<KeyVenue, number>();
-  const histSeq = new Map<KeyVenue, number>();
+  const readSeq = new Map<AccountVenue, number>();
+  const histSeq = new Map<AccountVenue, number>();
   /** 各场所账户最近一次读取：成功时 at 与 snapshot 一起更新；失败只记 error，旧快照留着但过了时限不算数。 */
-  const accountReads = new Map<KeyVenue, { hash: string; at: number | null; snapshot: AccountSnapshot | null; error: string | null }>();
-  const accountHistories = new Map<KeyVenue, { hash: string; at: number | null; snapshot: AccountHistorySnapshot | null; error: string | null }>();
-  const lastSnapshotAt = new Map<KeyVenue, { hash: string; at: number }>();
+  const accountReads = new Map<AccountVenue, { hash: string; at: number | null; snapshot: AccountSnapshot | null; error: string | null }>();
+  const accountHistories = new Map<AccountVenue, { hash: string; at: number | null; snapshot: AccountHistorySnapshot | null; error: string | null }>();
+  const lastSnapshotAt = new Map<AccountVenue, { hash: string; at: number }>();
+  function hasXyzKey(key: string): boolean {
+    const parsed = parsePairKey(key);
+    return parsed?.a.venue === 'xyz' || parsed?.b.venue === 'xyz';
+  }
+  function xyzConfigured(): boolean {
+    if (usedVenues().has('xyz')) return true;
+    if (arbConfig.pairs.some(hasXyzKey)) return true;
+    if (liveTrader?.settings().pairs.some(hasXyzKey)) return true;
+    if (liveTrader?.active().some(pos => pos.a.venue === 'xyz' || pos.b.venue === 'xyz')) return true;
+    return false;
+  }
+  function activeAccountVenues(accounts: DexAccounts): AccountVenue[] {
+    const venues: AccountVenue[] = [...configuredVenues(accounts)];
+    if (accounts.entropy && xyzConfigured()) venues.push('xyz');
+    return venues;
+  }
   /** 各场所并行读、各用各的时限；用单调序号 + 发起时刻防慢回包/慢失败覆盖新状态，且仅淘汰变化场所的在途读取。 */
   async function refreshAccounts(signalFor: () => AbortSignal): Promise<void> {
     const { accounts, problem } = accountSource();
-    const venues = problem ? [] : configuredVenues(accounts);
+    const venues = problem ? [] : activeAccountVenues(accounts);
     for (const venue of [...accountReads.keys()]) {
       const hash = accountHashOf(venue, accounts);
       if (!venues.includes(venue) || accountReads.get(venue)!.hash !== hash) accountReads.delete(venue);
@@ -276,7 +293,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const marketNamesFor = (venue: LiveVenue): Map<number, string> => new Map((live.get(venue)?.markets ?? []).map(market => [market.id, market.symbol]));
   async function refreshAccountHistory(signalFor: () => AbortSignal): Promise<void> {
     const { accounts, problem } = accountSource();
-    const venues = problem ? [] : configuredVenues(accounts);
+    const venues = problem ? [] : activeAccountVenues(accounts);
     for (const venue of [...accountHistories.keys()]) {
       const hash = accountHashOf(venue, accounts);
       if (!venues.includes(venue) || accountHistories.get(venue)!.hash !== hash) accountHistories.delete(venue);
@@ -323,6 +340,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   if (migrated && migrated.positions + migrated.trades + migrated.skipped > 0) log(`varlighter: 已升级为两腿口径（持仓 ${migrated.positions}、成交 ${migrated.trades}${migrated.skipped ? `、无法识别 ${migrated.skipped}` : ''}）`);
   const savedSettings = store.state<Settings>(SETTINGS_KEY);
   let settings: Settings = normalizeSettings(savedSettings);
+  let arbConfig: ArbConfig = (() => {
+    const saved = store.state<ArbConfig>(ARB_CONFIG_KEY);
+    if (!saved) return DEFAULT_ARB_CONFIG;
+    try { return readArbConfig(saved); } catch (error) {
+      log(`varlighter: 已保存的自适应套利配置无效，改用默认值：${message(error)}`);
+      return DEFAULT_ARB_CONFIG;
+    }
+  })();
+  let arbConfigRev = 0;
+  const arbSnapshots = new Map<string, { at: number; configRev: number; settingsRev: number; snapshot: AdaptiveSnapshot }>();
   if (!store.state(ENTROPY_FEE_DEFAULT_MIGRATED_KEY)) {
     const tMigrate = now();
     let applied = false;
@@ -421,12 +448,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 在录的腿：「场所:市场编号」→ 腿键。 */
   let recordLegs = new Map<string, string>();
   let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity;
-  const traderCache = new Map<KeyVenue, { id: string; trader: VenueTrader }>();
+  const traderCache = new Map<LiveVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
   const lighterTokenCache = new Map<'lighter' | 'rh', { id: string; token: string; at: number }>();
   const privateStreams = new Map<'lighter' | 'rh', { id: string; stream: LighterPrivateStream }>();
   let entropyExecStream: EntropyExecStream | null = null;
-  const warmedTraderId = new Map<KeyVenue, string>();
+  let hlLastNonce = 0;
+  const nextHlNonce = () => (hlLastNonce = Math.max(hlLastNonce + 1, now()));
+  const warmedTraderId = new Map<LiveVenue, string>();
   function signerFor(venue: 'lighter' | 'rh', key: LighterKey): () => Promise<LighterSigner> {
     const id = JSON.stringify(key);
     return () => {
@@ -455,6 +484,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!entropyExecStream) {
       entropyExecStream = new EntropyExecStream({ connect: open, now, log });
       traderCache.delete('entropy');
+      traderCache.delete('xyz');
     }
     return entropyExecStream;
   }
@@ -481,7 +511,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         entropyExecStream.close();
         entropyExecStream = null;
         traderCache.delete('entropy');
+        traderCache.delete('xyz');
         warmedTraderId.delete('entropy');
+        warmedTraderId.delete('xyz');
       }
     } else {
       entropyExecFor()?.start();
@@ -489,10 +521,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
     if (activeBase && keys) {
       const warmSig = () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS);
-      for (const venue of KEY_VENUES) {
-        if (!wantVenue(venue)) continue;
-        if (venue !== 'entropy' && signerProblem()) continue;
-        const key = keys[venue]!;
+      for (const venue of LIVE_VENUES) {
+        const credVenue = keyVenueOf(venue);
+        const want = venue === 'xyz' ? (wantVenue('entropy') && xyzConfigured()) : wantVenue(credVenue);
+        if (!want) continue;
+        if (!isHyperliquidVenue(venue) && signerProblem()) continue;
+        const key = keys[credVenue]!;
         const id = JSON.stringify(key);
         if (warmedTraderId.get(venue) === id) continue;
         warmedTraderId.set(venue, id);
@@ -501,10 +535,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const freshLiveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
           const freshBenchVenue = orderBencher?.activeVenue() ?? null;
           const freshWant = !traders && running && !liveStop.signal.aborted
-            && !!freshKeys && !!freshKeys[venue]
-            && (freshLiveNeeds || freshBenchVenue === venue)
-            && (venue === 'entropy' || !signerProblem());
-          if (!freshWant || warmedTraderId.get(venue) !== id || JSON.stringify(freshKeys[venue]) !== id) {
+            && !!freshKeys && !!freshKeys[credVenue]
+            && (venue === 'xyz' ? freshLiveNeeds && xyzConfigured() : freshLiveNeeds || freshBenchVenue === credVenue)
+            && (isHyperliquidVenue(venue) || !signerProblem());
+          if (!freshWant || warmedTraderId.get(venue) !== id || JSON.stringify(freshKeys[credVenue]) !== id) {
             if (warmedTraderId.get(venue) === id) warmedTraderId.delete(venue);
             return;
           }
@@ -535,10 +569,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return token;
   }
   function dropVenueCaches(venue: KeyVenue): void {
-    readSeq.set(venue, (readSeq.get(venue) ?? 0) + 1);
-    histSeq.set(venue, (histSeq.get(venue) ?? 0) + 1);
-    traderCache.delete(venue);
-    warmedTraderId.delete(venue);
+    const targets: AccountVenue[] = venue === 'entropy' ? ['entropy', 'xyz'] : [venue];
+    for (const target of targets) {
+      readSeq.set(target, (readSeq.get(target) ?? 0) + 1);
+      histSeq.set(target, (histSeq.get(target) ?? 0) + 1);
+      traderCache.delete(target);
+      warmedTraderId.delete(target);
+      accountReads.delete(target);
+      accountHistories.delete(target);
+      lastSnapshotAt.delete(target);
+    }
     if (venue === 'lighter' || venue === 'rh') {
       lighterSignerCache.delete(venue);
       lighterTokenCache.delete(venue);
@@ -548,9 +588,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       entropyExecStream.close();
       entropyExecStream = null;
     }
-    accountReads.delete(venue);
-    accountHistories.delete(venue);
-    lastSnapshotAt.delete(venue);
   }
   const keyRevision = new Map<KeyVenue, number>();
   let agentAttempt = 0, retryingAgent = false;
@@ -623,14 +660,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 下单与对冲资格检查用：先用记住的结果（必要时后台补核），否则等在途的那次，再否则当场核对。 */
   const checkEntropy = (key: EntropyKey, signal: AbortSignal) =>
     agentProofs.acquire(key, () => startAgentCheck(key, signal).verified, () => refreshAgentProof(key));
-  /** 配对键是否含 Entropy 腿。 */
-  const pairUsesEntropy = (k: unknown) => { const p = typeof k === 'string' ? parsePairKey(k) : null; return p?.a.venue === 'entropy' || p?.b.venue === 'entropy'; };
-  /** 现在是否会有 Entropy 下单：实盘开着且配对含 Entropy 腿，或 Entropy 腿上有持仓，或 Entropy 正在测速。 */
+  /** 配对键是否含 Hyperliquid（Entropy / XYZ）腿。 */
+  const pairUsesEntropy = (k: unknown) => {
+    const p = typeof k === 'string' ? parsePairKey(k) : null;
+    return p !== null && (isHyperliquidVenue(p.a.venue) || isHyperliquidVenue(p.b.venue));
+  };
+  /** 现在是否会有 Hyperliquid 下单：实盘开着且配对（含自适应套利）用 Entropy/XYZ 腿，或 Entropy/XYZ 腿上有持仓，或 Entropy 正在测速。 */
   function entropyOrdersExpected(): boolean {
     if (orderBencher?.activeVenue() === 'entropy') return true;
     if (!liveTrader) return false;
     const settings = liveTrader.settings();
-    return (settings.on && settings.pairs.some(pairUsesEntropy)) || liveTrader.venueInUse('entropy');
+    return (settings.on && (settings.pairs.some(pairUsesEntropy) || (arbConfig.enabled && arbConfig.pairs.some(pairUsesEntropy))))
+      || liveTrader.venueInUse('entropy');
   }
   function agentRefreshTick(): void {
     const key = liveKeys?.read().keys.entropy;
@@ -639,19 +680,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   const agentRefreshTimer = setInterval(agentRefreshTick, AGENT_TICK_MS);
   agentRefreshTimer.unref?.();
-  function venueProblem(venue: KeyVenue): string | null {
-    if (venue !== 'entropy') return signerProblem();
+  function venueProblem(venue: LiveVenue): string | null {
+    if (!isHyperliquidVenue(venue)) return signerProblem();
     const key = liveKeys?.read().keys.entropy;
     if (!agentFailure || !sameAgent(key, agentFailure.key)) return null;
     retryAgent();
     return agentFailure?.reason ?? null;
   }
-  function traderFor(venue: KeyVenue, keys: LiveKeys): VenueTrader {
+  function traderFor(venue: LiveVenue, keys: LiveKeys): VenueTrader {
     if (traders) return traders(venue, keys);
-    const id = JSON.stringify(keys[venue]), hit = traderCache.get(venue);
+    const credVenue = keyVenueOf(venue);
+    const id = JSON.stringify(keys[credVenue]), hit = traderCache.get(venue);
     if (hit && hit.id === id) return hit.trader;
     let trader: VenueTrader;
-    if (venue === 'entropy') trader = createEntropyTrader({ key: keys.entropy!, fetchImpl, now, monoNow, execStream: entropyExecFor(), verifyAgent: checkEntropy });
+    if (isHyperliquidVenue(venue)) trader = createEntropyTrader({ key: keys.entropy!, dex: hyperliquidDexOf(venue), nextNonce: nextHlNonce, fetchImpl, now, monoNow, execStream: entropyExecFor(), verifyAgent: checkEntropy });
     else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!), wsSendTx: useWsSendTx });
     traderCache.set(venue, { id, trader });
     return trader;
@@ -662,7 +704,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     venueProblem, verifyEntropy: checkEntropy,
     pairOf: key => pairsByKey.get(key),
     strategyProblem: (pair, position, time, dailyNetUsd) => {
-      const params = paramsOf(pair.key), fees = feesOf(pair), saved = position.strategy;
+      const fees = feesOf(pair), saved = position.strategy;
+      if (saved?.arb) {
+        if (!arbConfig.enabled || !arbConfig.pairs.includes(pair.key)) return '自适应套利已关闭或已移除该配对';
+        if (arbConfig.requireGrowthMode && [pair.a, pair.b].some(leg => isHyperliquidVenue(leg.venue) && leg.market.growthMode === 'disabled')) {
+          return '非 growthMode 合约（10× 手续费），已禁止新开或补仓';
+        }
+        const open = (liveTrader?.active() ?? []).filter(other => other.id !== position.id);
+        if (!eligible(pair)) return '合约规格尚未确认';
+        if (!fees) return '两腿手续费未知';
+        if (legBusy(pair, open.map(other => other.symbol))) return '有一条腿已被别的实盘持仓占用';
+        if (dailyNetUsd <= -settings.global.dailyLossLimitUsd) return '当日亏损已达上限';
+        if (fees.aFeeBps !== saved.aFeeBps || fees.bFeeBps !== saved.bFeeBps) return '手续费已变化';
+        return null;
+      }
+      const params = paramsOf(pair.key);
       if (saved?.settingsRevision !== undefined && saved.settingsRevision !== settings.revision) return '开仓策略设置已变化';
       const check = saved?.check, global = settings.global, regime = regimeOf(pair.kind, time);
       const open = (liveTrader?.active() ?? []).filter(other => other.id !== position.id);
@@ -690,9 +746,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return out;
     },
     entropyExec: () => entropyExecStream?.status() ?? null,
-    cooldownMs: symbol => storedOf(symbol).cooldownMinutes * 60_000,
-    onFinished: (_position, committedCooldown) => {
+    cooldownMs: (symbol, closeReason) => isArbPair(symbol) && closeReason === 'revert' ? arbConfig.clipCooldownSec * 1_000 : storedOf(symbol).cooldownMinutes * 60_000,
+    onFinished: (position, committedCooldown) => {
       cooldown = committedCooldown;
+      arbSnapshots.delete(position.symbol);
       updateDepth();
       syncPrivateStreams();
       // 余额与持仓变了：下一轮循环马上重读账户，不等每分钟一次的轮询。
@@ -702,16 +759,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     stopped: () => liveStop.signal.aborted,
     wake: delayMs => { const timer = setTimeout(() => { if (!liveStop.signal.aborted) liveTrader?.tick(); }, delayMs); timer.unref?.(); },
     recheck: (symbol, delayMs) => scheduleQuietRecheck(symbol, delayMs),
-    onOrderSent: ({ address, cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
+    onOrderSent: ({ venue, address, cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
       store.saveEntropyOrderLink({
         cloid, accountHash: entropyAccountHashOf(address), positionId, purpose,
-        coin: leg.market.coin ?? `io:${leg.symbol}`, assumedFeeBps,
+        coin: leg.market.coin ?? hyperliquidCoinOf(venue === 'xyz' ? 'xyz' : 'entropy', leg.symbol), assumedFeeBps,
         catalogFeeBps: leg.market.takerFeeBps, deployerFeeScale: leg.market.deployerFeeScale ?? null,
         growthMode: leg.market.growthMode ?? null, at,
       });
     },
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
-    externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue, symbol) ?? null,
+    externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue === 'xyz' ? 'entropy' : venue, symbol) ?? null,
   }) : null;
   for (const position of liveTrader?.active() ?? []) { const sample = store.latest(position.symbol); if (sample) latest.set(position.symbol, sample); }
   orderBencher = createOrderBencher({
@@ -732,8 +789,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at } : null;
     },
     hasActivePosition: (venue, symbol) => (liveTrader?.active() ?? []).some(position => {
-      const matchLeg = (leg: { venue: KeyVenue; symbol: string; code?: string }) =>
-        leg.venue === venue && (leg.code === symbol || leg.symbol === symbol || (venue === 'entropy' && leg.symbol === `io:${symbol}`));
+      const matchLeg = (leg: { venue: LiveVenue; symbol: string; code?: string }) =>
+        leg.venue === venue && (leg.code === symbol || leg.symbol === symbol || (isHyperliquidVenue(leg.venue) && leg.symbol === hyperliquidCoinOf(leg.venue, symbol)));
       return matchLeg(position.a) || matchLeg(position.b);
     }),
     privateWsSubscribed: venue => privateStreams.get(venue)?.stream.isSubscribed() ?? false,
@@ -759,7 +816,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return {
       ...base, marks: Object.fromEntries(base.positions.map(position => [position.id, liveMarkOf(position, base.now)])), keys: liveKeys!.view(), keysProblem: read.problem, signerProblem: signerProblem(), venueNames: VENUE_NAMES,
       // 能开实盘的配对：两腿都是下单场所。
-      candidates: pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var').map(pair => ({ key: pair.key, symbol: pair.symbol, a: legRef(pair.a), b: legRef(pair.b), enabled: paramsOf(pair.key).enabled })),
+      candidates: pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var').map(pair => ({ key: pair.key, symbol: pair.symbol, a: legRef(pair.a), b: legRef(pair.b), enabled: paramsOf(pair.key).enabled || isArbPair(pair.key) })),
       events: store.events(1000).filter(item => item.kind === 'live').slice(0, 40),
     };
   }
@@ -785,11 +842,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     void _venue;
     let candidate: LiveKeys;
     try { candidate = parseLiveKeys({ version: 1, [venue]: fields }); } catch (error) { return liveFailure(error); }
-    const hash = accountHashOf(venue, candidate);
     function checkBinding() {
       if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再更换凭据`, 409);
       for (const position of liveOf().active()) for (const leg of [position.a, position.b]) {
-        if (leg.venue === venue && leg.accountHash !== hash) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
+        if (keyVenueOf(leg.venue) === venue && leg.accountHash !== accountHashOf(leg.venue, candidate)) return reject('busy', `${VENUE_NAMES[leg.venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
       }
     }
     checkBinding();
@@ -830,9 +886,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const liveCall = <T>(work: (trader: LiveTrader) => T): T => { const trader = liveOf(); try { return work(trader); } catch (error) { return liveFailure(error); } };
   let liveSettingsRevision = 0;
   const commitLiveSettings = (body: unknown) => {
+    const hadXyz = accountReads.has('xyz');
     const next = liveCall(trader => trader.update(body, key => pairsByKey.has(key) || parsePairKey(key) !== null));
+    arbSnapshots.clear();
     syncPrivateStreams();
     queueActiveBaselines();
+    if (!hadXyz && xyzConfigured()) scheduleImmediateAccountsRefresh();
     return next;
   };
   const liveSettings = (body: unknown) => {
@@ -914,8 +973,65 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const params = paramsOf(position.symbol), kept = position.strategy?.rules;
     return kept ? { ...params, exitBps: kept.exitBps, stopBps: kept.stopBps, maxHoldMinutes: kept.maxHoldMinutes } : params;
   };
-  /** 未结束的实盘持仓，按配对键（第 18 节：策略持仓就是实盘持仓；同一配对同时只有一笔）。 */
-  const held = (): Map<string, LivePosition> => new Map((liveTrader?.active() ?? []).map(position => [position.symbol, position]));
+  /** 未结束的实盘持仓，按配对键分组（自适应多切片按开仓先后排列，其余配对至多一笔）。 */
+  function heldByPair(): Map<string, LivePosition[]> {
+    const map = new Map<string, LivePosition[]>();
+    for (const position of liveTrader?.active() ?? []) {
+      const list = map.get(position.symbol);
+      if (list) list.push(position);
+      else map.set(position.symbol, [position]);
+    }
+    for (const list of map.values()) if (list.length > 1) list.sort((x, y) => x.openedAt - y.openedAt);
+    return map;
+  }
+  const held = (): Map<string, LivePosition> => new Map([...heldByPair()].map(([key, list]) => [key, list[0]!]));
+  const isArbPair = (key: string): boolean => arbConfig.enabled && arbConfig.pairs.includes(key);
+  const arbClipPolicyFor = (): ArbClipPolicy => ({
+    isArb: true,
+    maxClipsPerPair: arbConfig.maxClipsPerPair,
+    maxPairNotionalUsd: arbConfig.maxPairNotionalUsd,
+    clipCooldownMs: arbConfig.clipCooldownSec * 1_000,
+  });
+  function arbSnapshotFor(pair: PairInfo, time = now(), force = false, closedPositions?: readonly LivePosition[]): AdaptiveSnapshot {
+    const regime = regimeOf(pair.kind, time);
+    const hit = arbSnapshots.get(pair.key);
+    if (!force && hit && hit.configRev === arbConfigRev && hit.settingsRev === settings.revision
+      && hit.snapshot.regime === regime && time - hit.at < arbConfig.refreshSec * 1_000) {
+      return hit.snapshot;
+    }
+    const bucket: SizeBucket = arbConfig.clipUsd <= 1_000 ? '1k' : '100k';
+    const gap = bothLive(pair.key) ? LIVE_BASELINE_GAP_MS : 0;
+    const from = time - Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
+    const samples = gap > 0 ? store.samplesSpaced(pair.key, from, time, gap) : store.samples(pair.key, from, time);
+    const refEntry = storedOf(pair.key).entryBps;
+    let stats = symbolStats(pair.kind, samples, refEntry, bucket);
+    if (bucket !== '1k' && stats.at(-1)!.costMedian === null) stats = symbolStats(pair.kind, samples, refEntry, '1k');
+    const regimeStats = stats.find(item => item.regime === regime) ?? null;
+    const allStats = stats.at(-1) ?? null;
+    const sample = latest.get(pair.key) ?? null;
+    const closed = closedPositions ?? store.liveClosed(400);
+    const telemetry = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time);
+    const limits = liveTrader?.settings().limits;
+    const snapshot = computeAdaptiveParams({
+      config: arbConfig,
+      pair,
+      regime,
+      stats: regimeStats,
+      allStats,
+      minSamples: settings.global.minSamples,
+      fees: feesOf(pair),
+      globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+      liveLimitsSlippageBps: limits?.slippageBps ?? settings.global.slippageBps,
+      livePerTradeUsd: limits?.perTradeUsd ?? arbConfig.clipUsd,
+      funding: { aHourly: sample?.aFunding ?? pair.a.market.fundingHourly, bHourly: sample?.bFunding ?? pair.b.market.fundingHourly },
+      latestSample: sample,
+      telemetry,
+      previous: hit?.snapshot ?? null,
+      now: time,
+    });
+    arbSnapshots.set(pair.key, { at: time, configRev: arbConfigRev, settingsRev: settings.revision, snapshot });
+    return snapshot;
+  }
   /**
    * 实盘持仓还原成策略持仓：入场按两腿实际成交均价（B 乘乘数），两腿还没都成交时按开仓信号里的价差；
    * v0.112.0 以前开的仓没有策略读数，名义取 A 腿开仓成交额、基线取当前基线、手续费取当前的。
@@ -939,9 +1055,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ...(saved?.entryCostBps !== undefined && { entryCostBps: saved.entryCostBps }),
     };
   }
-  /** 这个配对会不会开实盘：启用了（总览勾选）、实盘总开关开着且勾选了这个配对、两腿都是下单场所。 */
+  /** 这个配对会不会开实盘：总览启用或纳入自适应套利、实盘总开关开着且勾选了这个配对、两腿都是下单场所。 */
   function tradable(pair: PairInfo, params: SymbolParams): boolean {
-    if (!liveTrader || !params.enabled || pair.a.venue === 'var' || pair.b.venue === 'var') return false;
+    if (!liveTrader || (!params.enabled && !isArbPair(pair.key)) || pair.a.venue === 'var' || pair.b.venue === 'var') return false;
     const current = liveTrader.settings();
     return current.on && current.pairs.includes(pair.key);
   }
@@ -963,8 +1079,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const a = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps), b = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
     return a === null || b === null ? null : { aFeeBps: a, bFeeBps: b };
   }
-  /** 已启用或有实盘持仓的配对键。 */
-  const activeKeys = (): Set<string> => new Set([...held().keys(), ...Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key)]);
+  /** 已启用、纳入自适应套利或有实盘持仓的配对键。 */
+  const activeKeys = (): Set<string> => new Set([
+    ...held().keys(),
+    ...Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key),
+    ...(arbConfig.enabled ? arbConfig.pairs : []),
+  ]);
 
   function rebuildPairs(): void {
     const built: PairInfo[] = [];
@@ -979,14 +1099,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     pairs = sortPairs(built);
     pairsByKey = new Map(pairs.map(pair => [pair.key, pair]));
+    arbSnapshots.clear();
     pushPairs = new Map();
     for (const pair of pairs) {
       if (pair.identity === 'mismatch' || !isLive(pair.a.venue) || !isLive(pair.b.venue)) continue;
       for (const leg of [pair.a, pair.b]) { const key = `${leg.venue}:${leg.market.id}`; pushPairs.set(key, [...pushPairs.get(key) ?? [], pair]); }
     }
-    // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Entropy 要订阅的市场。
+    // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Hyperliquid 要订阅的市场。
     updateDepth();
-    syncEntropyMarkets();
+    syncHyperliquidMarkets();
     queueActiveBaselines();
   }
 
@@ -1060,7 +1181,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       for (const [key, entry] of runtime.depth) if (wanted.get(key)?.market.id !== entry.leg.market.id) runtime.depth.delete(key);
       for (const [key, leg] of wanted) if (!runtime.depth.has(key)) runtime.depth.set(key, { leg, at: null, error: null });
-      runtime.stream?.setDepthMarkets(new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? `io:${leg.symbol}`])));
+      runtime.stream?.setDepthMarkets(new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? (isHyperliquidVenue(leg.venue) ? hyperliquidCoinOf(leg.venue, leg.symbol) : leg.symbol)])));
     }
     syncRecordLegs(active);
   }
@@ -1094,13 +1215,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         aBid: sample.aBid0, aAsk: sample.aAsk0, bBid: sample.bBid0, bAsk: sample.bAsk0 });
     } catch { /* 录制不影响开平仓判断 */ }
   }
-  /** Entropy 行情流订阅配对用到的市场。 */
-  function syncEntropyMarkets(): void {
-    const stream = live.get('entropy')!.stream;
-    if (!(stream instanceof HyperliquidStream)) return;
-    const coins = new Map<number, string>();
-    for (const pair of pairs) for (const leg of [pair.a, pair.b]) if (leg.venue === 'entropy' && pair.identity !== 'mismatch') coins.set(leg.market.id, leg.market.coin ?? `io:${leg.symbol}`);
-    stream.setMarkets(coins);
+  /** Hyperliquid 行情流（Entropy / XYZ）各自订阅配对用到的市场。 */
+  function syncHyperliquidMarkets(target?: HyperliquidVenue): void {
+    const venues: readonly HyperliquidVenue[] = target ? [target] : ['entropy', 'xyz'];
+    for (const venue of venues) {
+      const stream = live.get(venue)!.stream;
+      if (!(stream instanceof HyperliquidStream)) continue;
+      const coins = new Map<number, string>();
+      for (const pair of pairs) for (const leg of [pair.a, pair.b]) {
+        if (leg.venue === venue && pair.identity !== 'mismatch') coins.set(leg.market.id, leg.market.coin ?? hyperliquidCoinOf(venue, leg.symbol));
+      }
+      stream.setMarkets(coins);
+    }
   }
 
   /** 启停各场所的行情流：有组合或手动配对用到的场所才连。 */
@@ -1109,9 +1235,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     for (const runtime of live.values()) {
       const want = running && used.has(runtime.venue);
       if (want && !runtime.stream) {
-        runtime.stream = runtime.venue === 'entropy' ? new HyperliquidStream({ connect: open, now, log, onTop: id => onTop(runtime.venue, id) }) : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id) });
+        runtime.stream = isHyperliquidVenue(runtime.venue)
+          ? new HyperliquidStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id) })
+          : new LighterStream({ venue: runtime.venue, connect: open, now, log, onTop: id => onTop(runtime.venue, id) });
         runtime.stream.start();
-        if (runtime.venue === 'entropy') syncEntropyMarkets();
+        if (isHyperliquidVenue(runtime.venue)) syncHyperliquidMarkets(runtime.venue);
         updateDepth();
       }
       if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); }
@@ -1124,7 +1252,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const runtime = live.get(venue)!;
     runtime.catalog.at = now();
     try {
-      runtime.markets = venue === 'entropy' ? await fetchEntropyMarkets(fetchImpl, signal) : (await fetchRhMarkets(fetchImpl, signal, venue)).map(market => lighterMarket(venue, market));
+      runtime.markets = venue === 'entropy' ? await fetchEntropyMarkets(fetchImpl, signal)
+        : venue === 'xyz' ? await fetchXyzMarkets(fetchImpl, signal)
+        : (await fetchRhMarkets(fetchImpl, signal, venue)).map(market => lighterMarket(venue, market));
       runtime.bySymbol = new Map(runtime.markets.map(market => [market.symbol, market]));
       runtime.catalog.ok = now(); runtime.catalog.error = null; runtime.catalog.count = runtime.markets.length;
       rebuildPairs();
@@ -1216,7 +1346,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * runAt 是当前连续触线的开始，triggerLeg / triggerAt 是 runAt 时一档最新的那条腿及其一档时刻（确认要求这条腿此后有新一档），
    * recoveredAt 是最近一次回到止损线内的时刻（恢复须持续满 stopConfirmMs 才结束这一段）。
    */
-  const pendingStops = new Map<string, { positionId: string; episodeAt: number; runAt: number; triggerLeg: 'a' | 'b'; triggerAt: number; recoveredAt: number | null; confirmed: boolean }>();
+  /**
+   * 止损持续确认（docs/dexspread.md 第 31 节）：持仓编号 → 一段触线的状态（支持同配对多切片各自独立计时）。
+   */
+  const pendingStops = new Map<string, { positionId: string; pairKey: string; episodeAt: number; runAt: number; triggerLeg: 'a' | 'b'; triggerAt: number; recoveredAt: number | null; confirmed: boolean }>();
   const stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 一段触线从第一次触线起最长再等多久：超过 STOP_CONFIRM_MAX_FACTOR × stopConfirmMs 后，只要这次判断仍是止损就平。 */
   const STOP_CONFIRM_MAX_FACTOR = 3;
@@ -1230,84 +1363,76 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     for (const timer of stopTimers.values()) clearTimeout(timer);
     stopTimers.clear();
   };
-  /** 作废一个配对的止损计时。recovered 为真表示这一段已恢复满时长：计入恢复并写一条事件。 */
-  function clearPendingStop(key: string, recovered = false): void {
-    const pending = pendingStops.get(key);
+  /** 作废一笔持仓的止损计时。recovered 为真表示这一段已恢复满时长：计入恢复并写一条事件。 */
+  function clearPendingStop(positionId: string, recovered = false): void {
+    const pending = pendingStops.get(positionId);
     if (!pending) return;
-    pendingStops.delete(key);
-    const timer = stopTimers.get(key);
-    if (timer) { clearTimeout(timer); stopTimers.delete(key); }
+    pendingStops.delete(positionId);
+    const timer = stopTimers.get(positionId);
+    if (timer) { clearTimeout(timer); stopTimers.delete(positionId); }
     if (!recovered || pending.recoveredAt === null) return;
     stopConfirmStats.recovered++;
-    try { store.event(now(), 'live', key, `止损线触及后 ${Math.max(0, Math.round(pending.recoveredAt - pending.episodeAt))} 毫秒内恢复，不平仓`); }
+    try { store.event(now(), 'live', pending.pairKey, `止损线触及后 ${Math.max(0, Math.round(pending.recoveredAt - pending.episodeAt))} 毫秒内恢复，不平仓`); }
     catch (error) { log(`varlighter: 止损恢复事件写入失败：${message(error)}`); }
   }
-  /** 到 at 时刻按当时两腿的一档复判一次；每个配对最多一个定时器，新的替换旧的。 */
-  function scheduleStopRecheck(key: string, at: number, time: number): void {
+  function clearPairStops(pairKey: string): void {
+    for (const [positionId, pending] of pendingStops) if (pending.pairKey === pairKey) clearPendingStop(positionId);
+  }
+  /** 到 at 时刻按当时两腿的一档复判一次；每笔持仓最多一个定时器，新的替换旧的。 */
+  function scheduleStopRecheck(positionId: string, pairKey: string, at: number, time: number): void {
     if (!running) return;
-    const previous = stopTimers.get(key);
+    const previous = stopTimers.get(positionId);
     if (previous) clearTimeout(previous);
     const timer = setTimeout(() => {
-      stopTimers.delete(key);
-      const pair = pairOf(key);
-      if (running && !liveStop.signal.aborted && pair && pendingStops.has(key)) evaluatePushPair(pair, now(), held());
+      stopTimers.delete(positionId);
+      const pair = pairOf(pairKey);
+      if (running && !liveStop.signal.aborted && pair && pendingStops.has(positionId)) evaluatePushPair(pair, now(), heldByPair());
     }, Math.max(1, Math.ceil(at - time)));
     timer.unref?.();
-    stopTimers.set(key, timer);
+    stopTimers.set(positionId, timer);
   }
   /**
    * 平仓信号是否现在交给实盘。回归、超时立即平；止损须在同一笔持有中的持仓上连续成立 stopConfirmMs、且触线那条腿此后有新一档才平，
    * 一段触线从第一次触线起超过 STOP_CONFIRM_MAX_FACTOR × stopConfirmMs 时只看这次判断（0 为立即）。还没满时排一次到期复判。
-   * 调用方只对持有中的持仓、按这次判断的结果调用。
    */
-  function closeConfirmed(key: string, current: LivePosition, decision: Extract<ReturnType<typeof decide>, { kind: 'close' }>, sample: Sample, time: number): boolean {
-    if (decision.reason !== 'stop') { clearPendingStop(key); return true; }
+  function closeConfirmed(current: LivePosition, decision: Extract<ReturnType<typeof decide>, { kind: 'close' }>, sample: Sample, time: number): boolean {
+    if (decision.reason !== 'stop') { clearPendingStop(current.id); return true; }
     const confirmMs = liveTrader?.exec().stopConfirmMs ?? 0;
-    if (confirmMs <= 0) { clearPendingStop(key); return true; }
-    // 止损与超时同时成立时 decide() 给出止损；已超过最长持有时间的照超时立即平，不等确认。
-    if (sample.t - current.openedAt >= holdParams(current).maxHoldMinutes * 60_000) { clearPendingStop(key); return true; }
+    if (confirmMs <= 0) { clearPendingStop(current.id); return true; }
+    if (sample.t - current.openedAt >= holdParams(current).maxHoldMinutes * 60_000) { clearPendingStop(current.id); return true; }
     const triggerLeg: 'a' | 'b' = sample.aAt >= sample.bAt ? 'a' : 'b', triggerAt = triggerLeg === 'a' ? sample.aAt : sample.bAt;
-    let pending = pendingStops.get(key);
-    if (pending && (pending.positionId !== current.id || (pending.recoveredAt !== null && time - pending.recoveredAt >= confirmMs))) {
-      // 换了一笔持仓，或上一段已恢复满时长：上一段结束，这次另起一段。
-      clearPendingStop(key, pending.positionId === current.id);
+    let pending = pendingStops.get(current.id);
+    if (pending && pending.recoveredAt !== null && time - pending.recoveredAt >= confirmMs) {
+      clearPendingStop(current.id, true);
       pending = undefined;
     }
     if (!pending) {
-      pending = { positionId: current.id, episodeAt: time, runAt: time, triggerLeg, triggerAt, recoveredAt: null, confirmed: false };
-      pendingStops.set(key, pending);
+      pending = { positionId: current.id, pairKey: current.symbol, episodeAt: time, runAt: time, triggerLeg, triggerAt, recoveredAt: null, confirmed: false };
+      pendingStops.set(current.id, pending);
       stopConfirmStats.pending++;
     } else if (pending.recoveredAt !== null) {
-      // 恢复还没满时长又触线：同一段续算，连续触线从这次重新计。
       Object.assign(pending, { runAt: time, triggerLeg, triggerAt, recoveredAt: null });
     }
     const legAt = pending.triggerLeg === 'a' ? sample.aAt : sample.bAt;
     const sustained = time - pending.runAt >= confirmMs && legAt > pending.triggerAt, capAt = pending.episodeAt + STOP_CONFIRM_MAX_FACTOR * confirmMs;
     if (sustained || time >= capAt) {
-      // 计时留到持仓离开持有中才清：这次若没能交出平仓（同一毫秒已有样本、样本没写进库），下一次判断仍立即平。
       if (!pending.confirmed) { pending.confirmed = true; stopConfirmStats.confirmed++; }
-      const timer = stopTimers.get(key);
-      if (timer) { clearTimeout(timer); stopTimers.delete(key); }
+      const timer = stopTimers.get(current.id);
+      if (timer) { clearTimeout(timer); stopTimers.delete(current.id); }
       return true;
     }
-    // 连续时长还没满时到满时（不晚于总时长上限）复判；已满但触线那条腿还没有新一档时等下一次价变推送或定时采样，最迟到总时长上限复判。
-    // 同价确认只追加一档时刻、不触发判断，冷门市场上持续的止损常要到上限才平（docs/dexspread.md 31.3）。
-    scheduleStopRecheck(key, time - pending.runAt < confirmMs ? Math.min(pending.runAt + confirmMs, capAt) : capAt, time);
+    scheduleStopRecheck(current.id, current.symbol, time - pending.runAt < confirmMs ? Math.min(pending.runAt + confirmMs, capAt) : capAt, time);
     return false;
   }
-  /**
-   * 这次判断之后的止损计时：止损与回归、超时由 closeConfirmed 处理；等待（看不清这一笔）保留原样；持有记为回到止损线内，
-   * 持续满 stopConfirmMs 才结束这一段并计入恢复。没有持有中持仓的作废。
-   */
-  function settleStopAfter(key: string, current: LivePosition | undefined, decision: ReturnType<typeof decide>, time: number): void {
-    const pending = pendingStops.get(key);
+  function settleStopAfter(current: LivePosition, decision: ReturnType<typeof decide>, time: number): void {
+    const pending = pendingStops.get(current.id);
     if (!pending) return;
-    if (!current || current.state !== 'open' || pending.positionId !== current.id) { clearPendingStop(key); return; }
+    if (current.state !== 'open') { clearPendingStop(current.id); return; }
     if (decision.kind !== 'hold') return;
     const confirmMs = liveTrader?.exec().stopConfirmMs ?? 0;
     if (pending.recoveredAt === null) pending.recoveredAt = time;
-    if (time - pending.recoveredAt >= confirmMs) { clearPendingStop(key, true); return; }
-    scheduleStopRecheck(key, pending.recoveredAt + confirmMs, time);
+    if (time - pending.recoveredAt >= confirmMs) { clearPendingStop(current.id, true); return; }
+    scheduleStopRecheck(current.id, current.symbol, pending.recoveredAt + confirmMs, time);
   }
   function scheduleQuietRecheck(key: string, delayMs: number): void {
     if (!running || !Number.isFinite(delayMs)) return;
@@ -1320,7 +1445,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       quietTimers.delete(key);
       const pair = pairOf(key);
       if (!running || liveStop.signal.aborted || !pair || !liveTrader) return;
-      const outcome = evaluatePushPair(pair, now(), held());
+      const outcome = evaluatePushPair(pair, now(), heldByPair());
       if (outcome === 'traded') {
         recheckStats.traded++;
         try { store.event(now(), 'live', key, '对冲腿静默期满复判后开仓'); } catch (error) { log(`varlighter: 复判事件写入失败：${message(error)}`); }
@@ -1348,7 +1473,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const timer = setTimeout(() => {
           confirmTimers.delete(key);
           const pair = pairOf(key);
-          if (running && pair && pendingSignals.has(key)) evaluatePushPair(pair, now(), held());
+          if (running && pair && pendingSignals.has(key)) evaluatePushPair(pair, now(), heldByPair());
         }, confirmMs);
         timer.unref?.();
         confirmTimers.set(key, timer);
@@ -1361,7 +1486,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const timer = setTimeout(() => {
           confirmTimers.delete(key);
           const pair = pairOf(key);
-          if (running && pair && pendingSignals.has(key)) evaluatePushPair(pair, now(), held());
+          if (running && pair && pendingSignals.has(key)) evaluatePushPair(pair, now(), heldByPair());
         }, remaining);
         timer.unref?.();
         confirmTimers.set(key, timer);
@@ -1372,27 +1497,97 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return time;
   }
 
+  type SampleStep = { pair: PairInfo; sample: Sample; params: SymbolParams; position: Position | null; closeTarget: LivePosition | null; adaptive: AdaptiveSnapshot | null; baseline: Baseline | null; decision: ReturnType<typeof decide>; signalAt: number | null };
+
+  /** 提取单个样本对所有持有中切片的平仓评估与下一笔开仓评估，供定时摄入与行情流推送共用。 */
+  function evaluateSampleSteps(pair: PairInfo, sample: Sample, clips: readonly LivePosition[], time: number): { closeSteps: SampleStep[]; openStep: SampleStep | null; pendingSignal: boolean } {
+    const params = paramsOf(pair.key);
+    const arb = isArbPair(pair.key);
+    const openClips = clips.filter(clip => clip.state === 'open');
+    const openIds = new Set(openClips.map(clip => clip.id));
+    for (const [posId, pending] of pendingStops) {
+      if (pending.pairKey === pair.key && !openIds.has(posId)) clearPendingStop(posId);
+    }
+    const canTryOpen = tradable(pair, params) && (!clips.length || (arb && openClips.length === clips.length && clips.length < arbConfig.maxClipsPerPair));
+    if (!openClips.length && !canTryOpen) {
+      clearPendingSignal(pair.key);
+      return { closeSteps: [], openStep: null, pendingSignal: false };
+    }
+    const track = tracker(pair);
+    const baseline = track.value(sample.regime, time);
+    const closeSteps: SampleStep[] = [];
+    for (const clip of openClips) {
+      const pos = strategyOf(clip);
+      const rules = holdParams(clip);
+      const dec = decide(sample, baseline, rules, pos);
+      settleStopAfter(clip, dec, time);
+      if (dec.kind === 'close' && closeConfirmed(clip, dec, sample, time)) {
+        closeSteps.push({ pair, sample, params: rules, position: pos, closeTarget: clip, adaptive: null, baseline, decision: dec, signalAt: null });
+      }
+    }
+    let openStep: SampleStep | null = null;
+    let pendingSignal = false;
+    if (canTryOpen && !closeSteps.length && clips.every(clip => clip.state === 'open')) {
+      if (arb) {
+        const snap = arbSnapshotFor(pair, time);
+        if (!snap.ready) {
+          clearPendingSignal(pair.key);
+        } else {
+          const tierShift = clips.length * arbConfig.clipStepBps;
+          const allowedDirs = clips.length > 0 ? [clips[0]!.direction] : params.directions;
+          const evalParams: SymbolParams = {
+            ...params,
+            enabled: true,
+            notionalUsd: snap.clipUsd,
+            entryBps: Math.min(snap.entryBpsRich, snap.entryBpsCheap) + tierShift,
+            exitBps: Math.min(snap.exitBpsRich, snap.exitBpsCheap),
+            stopBps: snap.stopBps,
+            maxHoldMinutes: snap.maxHoldMinutesRich,
+            directions: allowedDirs,
+          };
+          const dec = decide(sample, baseline, evalParams, null, undefined, {
+            entryBpsByDir: { a_rich: snap.entryBpsRich + tierShift, a_cheap: snap.entryBpsCheap + tierShift },
+          });
+          pendingSignal = dec.kind === 'open';
+          const signalAt = confirmSignalPersistence(pair.key, dec, pendingSignal, time);
+          if (dec.kind === 'open' && signalAt !== null) {
+            const rich = dec.direction === 'a_rich';
+            const dirParams: SymbolParams = {
+              ...evalParams,
+              entryBps: (rich ? snap.entryBpsRich : snap.entryBpsCheap) + tierShift,
+              exitBps: rich ? snap.exitBpsRich : snap.exitBpsCheap,
+              maxHoldMinutes: rich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
+              directions: [dec.direction],
+            };
+            openStep = { pair, sample, params: dirParams, position: null, closeTarget: null, adaptive: snap, baseline, decision: dec, signalAt };
+          }
+        }
+      } else {
+        const dec = decide(sample, baseline, params, null);
+        pendingSignal = dec.kind === 'open';
+        const signalAt = confirmSignalPersistence(pair.key, dec, pendingSignal, time);
+        if (dec.kind === 'open' && signalAt !== null) {
+          openStep = { pair, sample, params, position: null, closeTarget: null, adaptive: null, baseline, decision: dec, signalAt };
+        }
+      }
+    } else {
+      clearPendingSignal(pair.key);
+    }
+    return { closeSteps, openStep, pendingSignal };
+  }
+
   /** 每个配对每批只有一条样本，先用已有历史判断信号。大多数样本批写，有开平仓动作的按时序逐一决定。 */
   function ingest(fresh: { pair: PairInfo; sample: Sample }[], blocked: Record<string, number>, cursors: Map<string, number>): number {
-    const passive: Sample[] = [], active: SampleStep[] = [], errors: unknown[] = [];
-    const open = held();
+    const passive: Sample[] = [], activeGroups: { pair: PairInfo; sample: Sample; steps: SampleStep[] }[] = [], errors: unknown[] = [];
+    const openByPair = heldByPair();
     fresh.sort((x, y) => x.sample.t - y.sample.t);
     for (const { pair, sample } of fresh) {
       try {
-        const current = open.get(pair.key);
-        // 开仓中、平仓中、需要人工处理的实盘持仓：不判断，也不开新仓。
-        if (current && current.state !== 'open') { clearPendingSignal(pair.key); clearPendingStop(pair.key); sample.decisionAt = now(); passive.push(sample); continue; }
-        const params = paramsOf(pair.key);
-        // 没有持仓、也不会开实盘的配对（带 Var 腿、没启用或没勾实盘）：只留样本，不为它现读库预热基线。
-        if (!current && !tradable(pair, params)) { clearPendingSignal(pair.key); clearPendingStop(pair.key); sample.decisionAt = now(); passive.push(sample); continue; }
-        const track = tracker(pair), position = current ? strategyOf(current) : null;
-        const baseline = track.value(sample.regime, sample.t), decision = decide(sample, baseline, current ? holdParams(current) : params, position);
-        const isOpenTradable = !current && decision.kind === 'open' && tradable(pair, params);
-        const signalAt = isOpenTradable ? confirmSignalPersistence(pair.key, decision, true, sample.t) : (clearPendingSignal(pair.key), null);
-        settleStopAfter(pair.key, current, decision, sample.t);
-        const closing = decision.kind === 'close' && !!position && !!current && closeConfirmed(pair.key, current, decision, sample, sample.t);
-        if ((isOpenTradable && signalAt !== null) || closing) {
-          active.push({ pair, sample, params, position, baseline, decision, signalAt });
+        const clips = openByPair.get(pair.key) ?? [];
+        const { closeSteps, openStep } = evaluateSampleSteps(pair, sample, clips, sample.t);
+        const steps = [...closeSteps, ...(openStep ? [openStep] : [])];
+        if (steps.length) {
+          activeGroups.push({ pair, sample, steps });
         } else { sample.decisionAt = now(); passive.push(sample); }
       } catch (error) {
         dropTracker(pair.key, now()); // The next read rebuilds from all committed quotes, including this one.
@@ -1402,20 +1597,30 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     let written = 0;
     try { written = saveSamples(passive, cursors); } catch (error) { errors.push(error); }
-    for (const step of active) {
-      let apply: ReturnType<typeof tradeDecision> | undefined;
-      try { apply = tradeDecision(step); }
-      catch (error) {
-        step.sample.decisionAt = null;
-        errors.push(error);
+    for (const group of activeGroups) {
+      const resolved: { step: SampleStep; apply: ReturnType<typeof tradeDecision> }[] = [];
+      for (const step of group.steps) {
+        try { resolved.push({ step, apply: tradeDecision(step) }); }
+        catch (error) {
+          step.sample.decisionAt = null;
+          errors.push(error);
+        }
       }
       try {
-        if (!saveSamples([step.sample], cursors)) continue;
+        if (!saveSamples([group.sample], cursors)) continue;
         written++;
-        if (typeof apply === 'string') { blocked[apply] = (blocked[apply] ?? 0) + 1; noteBlocked(step.pair.key, step.sample.t, apply); recordSignal(step, 'blocked', apply); }
-        else if (apply) {
-          apply();
-          if (step.decision.kind === 'open') recordSignal(step, liveTrader?.active().some(item => item.symbol === step.pair.key) ? 'opened' : 'unsent', null);
+        for (const { step, apply } of resolved) {
+          if (typeof apply === 'string') {
+            blocked[apply] = (blocked[apply] ?? 0) + 1;
+            noteBlocked(step.pair.key, step.sample.t, apply);
+            recordSignal(step, 'blocked', apply);
+          } else if (apply) {
+            const countBefore = (heldByPair().get(step.pair.key) ?? []).length;
+            apply();
+            if (step.decision.kind === 'open') {
+              recordSignal(step, (heldByPair().get(step.pair.key) ?? []).length > countBefore ? 'opened' : 'unsent', null);
+            }
+          }
         }
       } catch (error) { errors.push(error); }
     }
@@ -1423,8 +1628,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (errors.length) throw new AggregateError(errors, errors.map(message).join('；'));
     return written;
   }
-
-  type SampleStep = { pair: PairInfo; sample: Sample; params: SymbolParams; position: Position | null; baseline: Baseline | null; decision: ReturnType<typeof decide>; signalAt: number | null };
   /** 成功落盘才推进游标；即使随后成交写失败，行情视图与基线仍和重启后相同。 */
   function saveSamples(samples: readonly Sample[], cursors: Map<string, number>): number {
     if (!samples.length) return 0;
@@ -1505,35 +1708,46 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * 返回这次判断的结果（静默期满复判计数用）：traded 提交了开仓，blocked 有开仓信号但被检查挡下，none 此刻没有开仓信号，
    * other 其余情况（配对不可交易、缺报价、已有持仓、平仓信号、持续确认还没满、出错）。
    */
-  function evaluatePushPair(pair: PairInfo, time: number, open: ReadonlyMap<string, LivePosition>): 'traded' | 'blocked' | 'none' | 'other' {
-    const current = open.get(pair.key);
-    if (current ? current.state !== 'open' : !tradable(pair, storedOf(pair.key))) { clearPendingSignal(pair.key); clearPendingStop(pair.key); return 'other'; }
+  function evaluatePushPair(pair: PairInfo, time: number, openByPair: ReadonlyMap<string, LivePosition[]>): 'traded' | 'blocked' | 'none' | 'other' {
+    const clips = openByPair.get(pair.key) ?? [];
+    const openClips = clips.filter(item => item.state === 'open');
+    const canTryOpen = tradable(pair, storedOf(pair.key)) && (!clips.length || (isArbPair(pair.key) && openClips.length === clips.length && clips.length < arbConfig.maxClipsPerPair));
+    if (!openClips.length && !canTryOpen) { clearPendingSignal(pair.key); clearPairStops(pair.key); return 'other'; }
     try {
       const a = liveLeg(pair.a, time, time, undefined, PUSH_DEPTH_REUSE_MS), b = liveLeg(pair.b, time, time, undefined, PUSH_DEPTH_REUSE_MS);
       if (!a || !b) { clearPendingSignal(pair.key); return 'other'; }
       pushStats.checks++;
-      const sample = makeSample(pair, time, time, a, b), params = paramsOf(pair.key), position = current ? strategyOf(current) : null;
-      const baseline = tracker(pair).value(sample.regime, time), decision = decide(sample, baseline, current ? holdParams(current) : params, position);
-      const isOpenTradable = !current && decision.kind === 'open' && tradable(pair, params);
-      const signalAt = isOpenTradable ? confirmSignalPersistence(pair.key, decision, true, time) : (clearPendingSignal(pair.key), null);
-      settleStopAfter(pair.key, current, decision, time);
-      const closing = decision.kind === 'close' && !!position && !!current && closeConfirmed(pair.key, current, decision, sample, time);
-      if (!((isOpenTradable && signalAt !== null) || closing)) return current || isOpenTradable ? 'other' : 'none';
+      const sample = makeSample(pair, time, time, a, b);
+      const { closeSteps, openStep, pendingSignal } = evaluateSampleSteps(pair, sample, clips, time);
+      const steps = [...closeSteps, ...(openStep ? [openStep] : [])];
+      if (!steps.length) return clips.length || pendingSignal ? 'other' : 'none';
       const prevT = Math.max(latest.get(pair.key)?.t ?? -Infinity, lastLiveAt.get(pair.key) ?? -Infinity);
-      if (sample.t === prevT) return current ? 'other' : 'blocked';
-      const apply = tradeDecision({ pair, sample, params, position, baseline, decision, signalAt });
-      if (typeof apply === 'string') {
-        pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply);
-        recordSignal({ pair, sample, params, baseline, decision }, 'blocked', apply);
-        return current ? 'other' : 'blocked';
+      if (sample.t === prevT) return clips.length && !openStep ? 'other' : 'blocked';
+      const resolved = steps.map(step => ({ step, apply: tradeDecision(step) }));
+      const blockedStep = resolved.find(item => typeof item.apply === 'string');
+      if (resolved.length === 1 && blockedStep) {
+        const reason = blockedStep.apply as string;
+        pushStats.lastBlocked = { at: time, symbol: pair.key, reason }; noteBlocked(pair.key, time, reason);
+        recordSignal(blockedStep.step, 'blocked', reason);
+        return clips.length && !openStep ? 'other' : 'blocked';
       }
-      if (!saveSamples([sample], lastLiveAt)) return current ? 'other' : 'blocked';
-      apply();
+      if (!saveSamples([sample], lastLiveAt)) return clips.length && !openStep ? 'other' : 'blocked';
+      let opened = false;
+      for (const { step, apply } of resolved) {
+        if (typeof apply === 'string') {
+          pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply);
+          recordSignal(step, 'blocked', apply);
+          continue;
+        }
+        const countBefore = (heldByPair().get(pair.key) ?? []).length;
+        apply();
+        if (step.decision.kind === 'open') {
+          opened = (heldByPair().get(pair.key) ?? []).length > countBefore;
+          recordSignal(step, opened ? 'opened' : 'unsent', null);
+        }
+      }
       pushStats.trades++; pushStats.lastTradeAt = time;
-      if (current) return 'other';
-      // 提交函数里还有一次复核（余额、报价、刹车），被它挡下时没有新持仓。
-      const opened = !!liveTrader?.active().some(item => item.symbol === pair.key);
-      recordSignal({ pair, sample, params, baseline, decision }, opened ? 'opened' : 'unsent', null);
+      if (!openStep) return 'other';
       return opened ? 'traded' : 'blocked';
     } catch (error) {
       dropTracker(pair.key, time); // 与定时采样出错时一样，下次用到时从库里重建基线。
@@ -1557,7 +1771,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     const list = pushPairs.get(market);
     if (!list) return;
-    const open = held();
+    const open = heldByPair();
     for (const pair of list) { liveTrader?.notePair(pair.key); evaluatePushPair(pair, time, open); }
   }
 
@@ -1565,40 +1779,45 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * 复核两腿并决定是否开平仓（第 18、19 节）：平仓信号交给实盘两腿并发只减仓平掉；开仓过了策略风控（读数取实盘持仓与实盘当日已实现）后，
    * 再过实盘自己的检查。返回不开的原因，或只负责提交的操作（样本落盘后才调用）。
    */
-  function tradeDecision({ pair, sample, params, position, baseline, decision, signalAt }: SampleStep): string | (() => void) {
+  function tradeDecision({ pair, sample, params, position, closeTarget, adaptive, baseline, decision, signalAt }: SampleStep): string | (() => void) {
     if (decision.kind === 'close' && position) {
       sample.decisionAt = now();
       const mark = markToMarket(position, decision.spread);
       return () => {
-        // 先交给实盘平仓，事件写失败也不影响平仓。
-        liveTrader?.signalClose(pair.key, decision.reason, sample.decisionAt ?? now());
+        liveTrader?.signalClose(pair.key, decision.reason, sample.decisionAt ?? now(), closeTarget?.id);
         try { store.event(now(), 'live', pair.key, `平仓信号（${CLOSE_REASON_NAMES[decision.reason]}）：价差 ${fmt(mark.exitSpread, 1)} 基点，相对入场 ${fmt(mark.pnlBps, 1)} 基点`); }
         catch (error) { log(`varlighter: 平仓信号事件写入失败：${message(error)}`); }
       };
     }
     if (decision.kind !== 'open' || !baseline) throw new Error('缺少开仓信号或基线');
     if (!liveTrader) return '这个服务没有开启实盘';
-    const open = [...held().values()], fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
+    const open = liveTrader.active(), fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
+    const effectiveGlobal = adaptive
+      ? { ...settings.global, maxOpenPositions: Math.max(settings.global.maxOpenPositions, arbConfig.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.global.maxTotalNotionalUsd, arbConfig.maxPairNotionalUsd) }
+      : settings.global;
     const risk = {
       openPositions: open.length, openNotionalUsd: open.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0),
       dailyNetUsd: store.liveNetSince(dayStart(sample.t)), cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair), legBusy: legBusy(pair, open.map(item => item.symbol)),
-      feeUnknown: !fees, fallbackBaseline: baseline.fallback, autoPending: autoPending(pair.key),
+      feeUnknown: !fees, fallbackBaseline: baseline.fallback, autoPending: adaptive ? false : autoPending(pair.key),
     };
     sample.decisionAt = now();
     const confirmed = confirmOpen(sample, baseline, params, decision, settings.global.maxQuoteAgeSec);
     if (typeof confirmed === 'string') return confirmed;
-    const blocker = openBlocker(sample, params, settings.global, {
+    const blocker = openBlocker(sample, params, effectiveGlobal, {
       ...risk, ...openEconomics(confirmed, params, costs, confirmed.spread.varSource === 'token' ? decision : undefined),
     });
     if (blocker) return blocker;
     const signal = openPosition(`s${sample.decisionAt.toString(36)}-${(++sequence).toString(36)}`, sample, params, confirmed, baseline, costs);
-    const rules = autoKeys.has(pair.key) ? { exitBps: params.exitBps, stopBps: params.stopBps, maxHoldMinutes: params.maxHoldMinutes } : undefined;
+    const rules = adaptive || autoKeys.has(pair.key) ? { exitBps: params.exitBps, stopBps: params.stopBps, maxHoldMinutes: params.maxHoldMinutes } : undefined;
     const signalBbo = { aBid: sample.aBid0, aAsk: sample.aAsk0, bBid: sample.bBid0, bAsk: sample.bAsk0, at: sample.t };
+    const clipPolicy = adaptive ? arbClipPolicyFor() : undefined;
     const request: LiveSignal = {
       direction: signal.direction,
       notionalUsd: params.notionalUsd,
       signalAt: signalAt ?? sample.decisionAt,
       check: { entryBps: params.entryBps, exitBps: params.exitBps, stopBps: params.stopBps, slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+      ...(adaptive && { openMode: arbConfig.openMode, iocSlippageBps: adaptive.iocSlippageBps }),
+      ...(clipPolicy && { clipPolicy }),
       strategy: {
         settingsRevision: settings.revision,
         entrySpread: signal.entrySpread, entryBaseline: signal.entryBaseline, entryRegime: signal.entryRegime,
@@ -1654,61 +1873,103 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   // ---- 视图 ----
   function baselineOf(pair: PairInfo, time: number): Baseline | null { return tracker(pair).value(regimeOf(pair.kind, time), time); }
 
-  /** 实盘持仓在总览上的摘要：浮动按最新样本估（两腿都成交、持有中才估）。 */
-  function positionSummary(position: LivePosition | undefined, sample: Sample | null): StateRow['position'] {
-    if (!position) return null;
-    const mark = sample && position.state === 'open' ? markOf(strategyOf(position), sample) : null;
-    return { id: position.id, state: position.state, direction: position.direction, openedAt: position.openedAt, pnlBps: mark?.pnlBps ?? null, estimated: mark?.estimated ?? null };
+  /** 实盘持仓在总览上的摘要：浮动按最新样本估（多切片时汇总名义额与切片数）。 */
+  function positionSummary(clips: readonly LivePosition[] | undefined, sample: Sample | null): StateRow['position'] {
+    const primary = clips?.[0];
+    if (!primary || !clips) return null;
+    const mark = sample && primary.state === 'open' ? markOf(strategyOf(primary), sample) : null;
+    const openNotionalUsd = clips.length > 1 ? clips.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0) : undefined;
+    return {
+      id: primary.id, state: primary.state, direction: primary.direction, openedAt: primary.openedAt,
+      pnlBps: mark?.pnlBps ?? null, estimated: mark?.estimated ?? null,
+      ...(clips.length > 1 && { clipCount: clips.length, openNotionalUsd }),
+    };
   }
 
   /**
-   * 为什么没开仓（总览用，只读，不计入被挡统计）：按 tradeDecision 的顺序走一遍，读数取这个配对最新的样本。
-   * 没到入场线时只报与信号无关的拦截（暂停、规格、冷却、限额、实盘检查等），都没有就是在等信号。
+   * 为什么没开仓（只读，不计入被挡统计）：按 tradeDecision 的顺序走一遍，读数取这个配对最新的样本。
    */
-  function gateOf(pair: PairInfo, params: SymbolParams, sample: Sample | null, baseline: Baseline | null, warming: boolean, risk: { openPositions: number; openNotionalUsd: number; dailyNetUsd: number; openKeys: string[]; memo: BlockerMemo }): GateView {
+  function gateOf(pair: PairInfo, params: SymbolParams, sample: Sample | null, baseline: Baseline | null, warming: boolean, risk: { openPositions: number; openNotionalUsd: number; dailyNetUsd: number; openKeys: string[]; memo: BlockerMemo }, time = now(), clips: readonly LivePosition[] = [], closedPositions?: readonly LivePosition[]): GateView {
     const last = lastBlockedByPair.get(pair.key) ?? null;
     const done = (block: LiveBlock | null, reached = false, deviation: number | null = null, expectedNetBps: number | null = null): GateView =>
       ({ blocker: block?.reason ?? null, attention: block?.attention ?? false, reached, deviation, expectedNetBps, last });
-    // 等一等就会过去的（没有样本、预热、复核没过、信号消失）与这个服务本来就不做的，不用人处理。
     const wait = (reason: string): LiveBlock => ({ reason, attention: false });
     if (!liveTrader) return done(wait('这个服务没有开启实盘'));
     if (pair.a.venue === 'var' || pair.b.venue === 'var') return done(wait('带 Var 腿的配对不上实盘'));
     if (!sample) return done(wait('还没有样本'));
     const fees = feesOf(pair), costs = { slippageBps: settings.global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
+    const arb = isArbPair(pair.key);
+    const snap = arb ? arbSnapshotFor(pair, time, false, closedPositions) : null;
+    const tierShift = clips.length * arbConfig.clipStepBps;
+    const effectiveGlobal = arb
+      ? { ...settings.global, maxOpenPositions: Math.max(settings.global.maxOpenPositions, arbConfig.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.global.maxTotalNotionalUsd, arbConfig.maxPairNotionalUsd) }
+      : settings.global;
+    const effectiveParams: SymbolParams = snap
+      ? {
+          ...params,
+          enabled: true,
+          notionalUsd: snap.clipUsd,
+          entryBps: Math.min(snap.entryBpsRich, snap.entryBpsCheap) + tierShift,
+          exitBps: Math.min(snap.exitBpsRich, snap.exitBpsCheap),
+          stopBps: snap.stopBps,
+          maxHoldMinutes: snap.maxHoldMinutesRich,
+          directions: clips.length > 0 ? [clips[0]!.direction] : params.directions,
+        }
+      : params;
+    const clipPolicy = arb ? arbClipPolicyFor() : undefined;
     const context = {
       openPositions: risk.openPositions, openNotionalUsd: risk.openNotionalUsd, dailyNetUsd: risk.dailyNetUsd, cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair),
-      legBusy: legBusy(pair, risk.openKeys), feeUnknown: !fees, fallbackBaseline: baseline?.fallback ?? false, autoPending: autoPending(pair.key),
+      legBusy: legBusy(pair, risk.openKeys), feeUnknown: !fees, fallbackBaseline: baseline?.fallback ?? false, autoPending: arb ? false : autoPending(pair.key),
     };
-    // 策略风控在前、实盘检查在后，与真正开仓时的顺序相同。
-    const blockOf = (economics?: { expectedNetBps: number; costBps: number }): LiveBlock | null => {
-      const reason = openBlocker(sample, params, settings.global, { ...context, ...economics });
-      return reason === null ? liveTrader.blocker(pair, params.notionalUsd, risk.memo) : { reason, attention: ATTENTION_BLOCKS.has(reason) };
+    const blockOf = (evalParams: SymbolParams, economics?: { expectedNetBps: number; costBps: number }, dir?: Direction): LiveBlock | null => {
+      if (snap && !snap.ready) {
+        const msg = snap.blockedReason ?? '自适应参数未就绪';
+        return { reason: msg, attention: msg.includes('growthMode') || msg.includes('手续费未知') };
+      }
+      const reason = openBlocker(sample, evalParams, effectiveGlobal, { ...context, ...economics });
+      return reason === null ? liveTrader.blocker(pair, evalParams.notionalUsd, risk.memo, clipPolicy, dir) : { reason, attention: ATTENTION_BLOCKS.has(reason) };
     };
-    const decision = warming ? null : decide(sample, baseline, params, null);
+    const decision = warming || (snap && !snap.ready) ? null : decide(
+      sample,
+      baseline,
+      effectiveParams,
+      null,
+      undefined,
+      snap ? { entryBpsByDir: { a_rich: snap.entryBpsRich + tierShift, a_cheap: snap.entryBpsCheap + tierShift } } : undefined,
+    );
     if (decision?.kind === 'open' && baseline) {
-      const confirmed = confirmOpen(sample, baseline, params, decision, settings.global.maxQuoteAgeSec);
+      const rich = decision.direction === 'a_rich';
+      const dirParams: SymbolParams = snap
+        ? {
+            ...effectiveParams,
+            entryBps: (rich ? snap.entryBpsRich : snap.entryBpsCheap) + tierShift,
+            exitBps: rich ? snap.exitBpsRich : snap.exitBpsCheap,
+            maxHoldMinutes: rich ? snap.maxHoldMinutesRich : snap.maxHoldMinutesCheap,
+            directions: [decision.direction],
+          }
+        : effectiveParams;
+      const confirmed = confirmOpen(sample, baseline, dirParams, decision, settings.global.maxQuoteAgeSec);
       if (typeof confirmed === 'string') return done(wait(confirmed), true, decision.deviation);
-      const economics = openEconomics(confirmed, params, costs, confirmed.spread.varSource === 'token' ? decision : undefined);
-      return done(blockOf(economics), true, confirmed.deviation, economics.expectedNetBps);
+      const economics = openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? decision : undefined);
+      return done(blockOf(dirParams, economics, decision.direction), true, confirmed.deviation, economics.expectedNetBps);
     }
-    const standing = blockOf();
+    const standing = blockOf(effectiveParams, undefined, clips[0]?.direction);
     if (warming) return done(standing ?? wait('基线预热中'));
     if (decision?.kind === 'wait') return done(standing ?? wait(decision.reason));
-    // 没到入场线：偏离取允许的方向里较大的。
-    const spread = baseline ? spreadOf(sample, bucketOf(params.notionalUsd)) : null;
-    const sides = spread && baseline ? params.directions.map(direction => direction === 'a_rich' ? spread.sellA - baseline.median : baseline.median - spread.buyA) : [];
+    const spread = baseline ? spreadOf(sample, bucketOf(effectiveParams.notionalUsd)) : null;
+    const sides = spread && baseline ? effectiveParams.directions.map(direction => direction === 'a_rich' ? spread.sellA - baseline.median : baseline.median - spread.buyA) : [];
     return done(standing, false, sides.length ? Math.max(...sides) : null);
   }
   function state(): StateView {
-    const time = now(), open = held();
-    const openNotionalUsd = [...open.values()].reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = store.liveNetSince(dayStart(time));
-    const risk = { openPositions: open.size, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...open.keys()], memo: { venues: new Map() } as BlockerMemo };
+    const time = now(), openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
+    const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = store.liveNetSince(dayStart(time));
+    const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
     const rows = pairs.map((pair): StateRow => {
       const sample = latest.get(pair.key) ?? null, params = paramsOf(pair.key);
       const track = trackerForView(pair), baseline = track ? track.value(regimeOf(pair.kind, time), time) : null;
       const spread = sample ? spreadOf(sample, bucketOf(params.notionalUsd)) : null;
       const mid = sample ? midBasis(sample) : null;
-      const position = open.get(pair.key);
+      const clips = openByPair.get(pair.key);
       const aFeeBps = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps);
       const bFeeBps = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
       const cost = spread ? spread.buyA - spread.sellA : null;
@@ -1724,22 +1985,23 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         rich: baseline && spread ? spread.sellA - baseline.median : null, cheap: baseline && spread ? baseline.median - spread.buyA : null,
         samples24h: recentCount(pair.key, time), firstAt: firstOf(pair.key), cooldownUntil: cooldown[pair.key] > time ? cooldown[pair.key] : null,
         enabled: params.enabled, directions: params.directions, entryBps: params.entryBps, exitBps: params.exitBps, auto: autoKeys.has(pair.key), autoPending: autoPending(pair.key),
-        position: positionSummary(position, sample),
+        position: positionSummary(clips, sample),
         aFunding: sample?.aFunding ?? pair.a.market.fundingHourly, bFunding: sample?.bFunding ?? pair.b.market.fundingHourly,
         aFeeBps, bFeeBps,
-        gate: params.enabled && !position ? gateOf(pair, params, sample, baseline, !track, risk) : null,
+        gate: (params.enabled || isArbPair(pair.key)) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time) : null,
         ...(!track && { baselineWarming: true }),
       };
     });
     refreshDepth();
     const sortedAges = [...ages].sort((a, b) => a - b), used = usedVenues();
+    const xyzInSources = xyzConfigured() || live.get('xyz')!.markets.length > 0 || live.get('xyz')!.catalog.at !== null || live.get('xyz')!.stream !== null;
     return {
       now: time, startedAt,
       sources: {
         var: { ...varSource, enabled: used.has('var'), poll: lastPoll, quoteAgeMedianMs: sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)] : null, token: quoter?.view() ?? null },
-        venues: [...live.values()].map((runtime): VenueStatus => ({
+        venues: [...live.values()].filter(runtime => runtime.venue !== 'xyz' || xyzInSources).map((runtime): VenueStatus => ({
           venue: runtime.venue, name: VENUE_NAMES[runtime.venue], enabled: used.has(runtime.venue), catalog: runtime.catalog,
-          stream: runtime.stream?.status(runtime.venue === 'entropy' ? (runtime.stream as HyperliquidStream).marketCount : runtime.markets.length) ?? null,
+          stream: runtime.stream?.status(isHyperliquidVenue(runtime.venue) ? (runtime.stream as HyperliquidStream).marketCount : runtime.markets.length) ?? null,
           depth: [...runtime.depth].map(([key, entry]): DepthStatus => ({ key, marketId: entry.leg.market.id, at: entry.at, error: entry.error })),
           pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
         })),
@@ -1751,7 +2013,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       rows,
       orphans: orphans(),
       settings,
-      trading: { on: liveTrader?.settings().on ?? false, pairs: liveTrader?.settings().pairs ?? [], open: open.size, openNotionalUsd, todayNetUsd },
+      trading: { on: liveTrader?.settings().on ?? false, pairs: liveTrader?.settings().pairs ?? [], open: allOpen.length, openNotionalUsd, todayNetUsd },
       regimeNames: REGIME_NAMES,
       venueNames: VENUE_NAMES,
     };
@@ -1791,15 +2053,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   /** 已启用或有实盘持仓、但已失联的键：总览里列出来，可以停用或对实盘持仓发手动平仓。 */
   function orphans(): OrphanRow[] {
-    const time = now(), open = held();
+    const time = now(), open = heldByPair();
     return [...activeKeys()].sort().flatMap(key => {
       const reason = lostReason(key, time);
       if (reason === null) return [];
-      const position = open.get(key), sample = lastSample(key), parsed = parsePairKey(key);
+      const clips = open.get(key), sample = lastSample(key), parsed = parsePairKey(key);
       return {
         key, a: parsed ? legRef(parsed.a) : null, b: parsed ? legRef(parsed.b) : null, venue: parsed?.b.venue ?? null, venueName: parsed ? VENUE_NAMES[parsed.b.venue] : '',
         symbol: pairTitle(key), reason, enabled: settings.symbols[key]?.enabled === true, lastSampleAt: sample?.t ?? null,
-        position: positionSummary(position, sample),
+        position: positionSummary(clips, sample),
       };
     });
   }
@@ -1969,7 +2231,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
 
   let replayWorker: Worker | null = null;
-  /** 在工作线程里跑一次回测；同时只跑一个（配对回测与剥头皮回测共用），110 秒后终止。 */
+  /** 在工作线程里跑一次回测；同时只跑一个（配对回测、自适应回测与剥头皮回测共用），110 秒后终止。 */
   async function runReplay<T>(file: URL, job: unknown): Promise<T> {
     if (replayWorker) return reject('backtest_busy', '已有回测进行中，请稍后重试', 429);
     const worker = new Worker(file, { workerData: job, env: {}, execArgv: [] });
@@ -2015,6 +2277,44 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const fees = [legFeeBps(request.global, pair.a.venue, pair.a.market.takerFeeBps), legFeeBps(request.global, pair.b.venue, pair.b.market.takerFeeBps)];
     const job: ReplayJob = { file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, params: request.params, global: request.global,
       fees: fees[0] === null || fees[1] === null ? null : { aFeeBps: fees[0], bFeeBps: fees[1] } };
+    return runReplay<BacktestView>(new URL('./replay-worker.ts', import.meta.url), job);
+  }
+  async function arbBacktest(body: unknown): Promise<BacktestView> {
+    if (!isObject(body)) return reject('invalid_body', '自适应回测请求格式无效');
+    const unknown = Object.keys(body).find(key => !['symbol', 'hours', 'config', 'global'].includes(key));
+    if (unknown) reject('invalid_body', `自适应回测包含未知字段 ${unknown.slice(0, 40)}`);
+    const symbol = typeof body.symbol === 'string' ? upgradeKey(body.symbol) : null;
+    const pair = symbol ? pairOf(symbol) : undefined;
+    if (!pair) return reject('unknown_symbol', '不是当前采集中的配对');
+    if (!isLive(pair.a.venue) || !isLive(pair.b.venue)) return reject('invalid_params', '自适应套利回测仅支持双实时行情流配对');
+    const hours = body.hours;
+    if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > 24 * 14) {
+      return reject('invalid_params', '回测时长须为 1 到 336 小时的整数');
+    }
+    let cfg: ArbConfig;
+    let global: GlobalParams;
+    try {
+      cfg = body.config === undefined ? arbConfig : readArbConfig(body.config, arbConfig);
+      global = body.global === undefined ? settings.global : readGlobalParams(body.global, settings.global);
+    } catch (error) {
+      if (error instanceof ParamsError) return reject('invalid_params', error.message);
+      throw error;
+    }
+    const time = now(), from = time - hours * 3_600_000;
+    const fees = [legFeeBps(global, pair.a.venue, pair.a.market.takerFeeBps), legFeeBps(global, pair.b.venue, pair.b.market.takerFeeBps)];
+    const stored = storedOf(pair.key);
+    const meta: AdaptiveBacktestMeta = {
+      aGrowthMode: pair.a.market.growthMode ?? null,
+      bGrowthMode: pair.b.market.growthMode ?? null,
+      aMinQuote: pair.a.market.minQuote,
+      bMinQuote: pair.b.market.minQuote,
+    };
+    const job: ReplayJob = {
+      file: store.file, symbol: pair.key, kind: pair.kind, from, to: time,
+      params: { ...stored, enabled: true, notionalUsd: cfg.clipUsd }, global,
+      fees: fees[0] === null || fees[1] === null ? null : { aFeeBps: fees[0], bFeeBps: fees[1] },
+      adaptive: cfg, pairMeta: meta,
+    };
     return runReplay<BacktestView>(new URL('./replay-worker.ts', import.meta.url), job);
   }
 
@@ -2156,15 +2456,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const customKeys = new Set(custom.map(customKey));
       const coveredAfter = (key: string) => { const combo = autoComboOf(key); return (combo !== null && combos.includes(combo)) || customKeys.has(key); };
       const coveredBefore = (key: string) => { const combo = autoComboOf(key); return (combo !== null && settings.combos.includes(combo)) || settings.pairs.some(item => customKey(item) === key); };
-      for (const key of [...new Set([...enabled, ...holding])]) {
-        if (coveredBefore(key) && !coveredAfter(key)) reject('pair_busy', `${pairTitle(key)}（${key}）还启用着或有实盘持仓，先停用并平仓再关闭它的组合或删除手动配对`, 409);
+      for (const key of [...new Set([...enabled, ...holding, ...(arbConfig.enabled ? arbConfig.pairs : [])])]) {
+        if (coveredBefore(key) && !coveredAfter(key)) reject('pair_busy', `${pairTitle(key)}（${key}）还启用着、被自适应套利选中或有实盘持仓，先停用并平仓再关闭它的组合或删除手动配对`, 409);
       }
+      const arbKeys = arbConfig.enabled ? arbConfig.pairs : [];
       for (const venue of LIVE_VENUES) {
-        // 有持仓的配对也要订阅盘口，一并计入上限。
-        const legsOf = (keys: string[]) => new Set([...new Set([...keys, ...holding])].flatMap(legsOfKey).filter(leg => leg.startsWith(`${venue}:`)));
+        // 有持仓或自适应套利选中的配对也要订阅盘口，一并计入上限。
+        const legsOf = (keys: string[]) => new Set([...new Set([...keys, ...holding, ...arbKeys])].flatMap(legsOfKey).filter(leg => leg.startsWith(`${venue}:`)));
         const legs = legsOf(enabled), before = legsOf(Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key));
         // 只挡这次让腿变多的保存：升级前留下的超额状态不卡住无关的保存（改全局参数、确认规格）。
-        if (legs.size > MAX_DEPTH_MARKETS && [...legs].some(leg => !before.has(leg))) reject('too_many', `${VENUE_NAMES[venue]} 一侧启用或有实盘持仓的市场最多 ${MAX_DEPTH_MARKETS} 个（各订阅完整盘口），先停用或平掉一些`);
+        if (legs.size > MAX_DEPTH_MARKETS && [...legs].some(leg => !before.has(leg))) reject('too_many', `${VENUE_NAMES[venue]} 一侧启用、自适应套利或有实盘持仓的市场最多 ${MAX_DEPTH_MARKETS} 个（各订阅完整盘口），先停用或平掉一些`);
       }
       for (const key of enabled) {
         const pair = pairOf(key), wasEnabled = settings.symbols[key]?.enabled === true;
@@ -2190,7 +2491,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const used = usedVenues();
         for (const runtime of live.values()) if (used.has(runtime.venue) && !usedBefore.has(runtime.venue)) runtime.nextCatalog = 0;
         syncStreams(); rebuildPairs();
+        if (!accountReads.has('xyz') && xyzConfigured()) scheduleImmediateAccountsRefresh();
       }
+      arbSnapshots.clear();
       updateDepth();
       queueActiveBaselines();
       return settings;
@@ -2202,7 +2505,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   function catalogs(): Record<VenueId, CatalogEntry[]> {
     const entries = (markets: MarketSpec[]) => markets.map(market => ({ symbol: market.symbol, mark: market.mark })).sort((x, y) => x.symbol < y.symbol ? -1 : x.symbol > y.symbol ? 1 : 0);
-    return { var: entries([...varMarkets.values()]), rh: entries(live.get('rh')!.markets), lighter: entries(live.get('lighter')!.markets), entropy: entries(live.get('entropy')!.markets) };
+    return { var: entries([...varMarkets.values()]), rh: entries(live.get('rh')!.markets), lighter: entries(live.get('lighter')!.markets), entropy: entries(live.get('entropy')!.markets), xyz: entries(live.get('xyz')!.markets) };
   }
 
   function readiness(): ReadinessView {
@@ -2242,12 +2545,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     items.push({ key: 'limits', status: 'ok', label: '风控限额', detail: `最多 ${settings.global.maxOpenPositions} 笔，名义合计 ≤ ${fmt(settings.global.maxTotalNotionalUsd, 0)} 美元，当日亏损 ≤ ${fmt(settings.global.dailyLossLimitUsd, 0)} 美元` });
     const orderVenues = [...new Set(enabled.flatMap(row => [row.a.venue, row.b.venue]))].filter(venue => venue !== 'var').map(venue => VENUE_NAMES[venue]);
-    // 实盘只在两腿都是行情流场所的配对上做；没有这样的已启用配对时按三个场所都要用来核对。
+    // 实盘只在两腿都是行情流场所的配对上做；没有这样的已启用配对时按四个基准账户来核对。
     const liveRows = enabled.filter(row => row.a.venue !== 'var' && row.b.venue !== 'var');
-    const needed = (liveRows.length ? [...new Set(liveRows.flatMap(row => [row.a.venue, row.b.venue]))] : [...KEY_VENUES]) as KeyVenue[];
-    const keys = accountSource(), have = keys.problem ? [] : configuredVenues(keys.accounts), missing = needed.filter(venue => !have.includes(venue));
-    const names = (venues: KeyVenue[]) => venues.map(venue => VENUE_NAMES[venue]).join('、');
-    const accountReadFor = (venue: KeyVenue) => {
+    const needed = (liveRows.length ? [...new Set(liveRows.flatMap(row => [row.a.venue, row.b.venue]))] : [...KEY_VENUES]) as AccountVenue[];
+    const keys = accountSource(), have = keys.problem ? [] : activeAccountVenues(keys.accounts), missing = needed.filter(venue => !have.includes(venue));
+    const names = (venues: AccountVenue[]) => venues.map(venue => VENUE_NAMES[venue]).join('、');
+    const accountReadFor = (venue: AccountVenue) => {
       const hash = accountHashOf(venue, keys.accounts);
       const read = hash ? accountReads.get(venue) : undefined;
       return read && read.hash === hash ? read : undefined;
@@ -2260,19 +2563,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const signerIssue = liveTrader ? signerProblem() : null, keyed = liveKeys?.view() ?? null;
     const keyedNames = keyed ? KEY_VENUES.filter(venue => keyed[venue]).map(venue => VENUE_NAMES[venue]) : [];
     items.push({ key: 'lighter_order', status: !liveTrader ? 'todo' : signerIssue || !keyedNames.length ? 'warn' : 'ok', label: '行情流场所的下单连接器',
-      detail: !liveTrader ? '这个服务没有开启实盘下单' : `Lighter 主网、Lighter RH、Entropy 的下单已接入；${signerIssue ? `Lighter 签名器不可用（${signerIssue}），两条 Lighter 链暂时下不了单；` : ''}${keyedNames.length ? `已录入下单凭据：${keyedNames.join('、')}` : '还没有录入下单凭据（在本页「实盘」一栏录入）'}${orderVenues.length ? `；已启用配对用到 ${orderVenues.join('、')}` : ''}；带 Var 腿的配对不上实盘` });
+      detail: !liveTrader ? '这个服务没有开启实盘下单' : `Lighter 主网、Lighter RH、Entropy、XYZ（复用 Hyperliquid 凭据）的下单已接入；${signerIssue ? `Lighter 签名器不可用（${signerIssue}），两条 Lighter 链暂时下不了单；` : ''}${keyedNames.length ? `已录入下单凭据：${keyedNames.join('、')}` : '还没有录入下单凭据（在本页「实盘」一栏录入）'}${orderVenues.length ? `；已启用配对用到 ${orderVenues.join('、')}` : ''}；带 Var 腿的配对不上实盘` });
     if (liveTrader) {
       const current = liveTrader.settings(), stopped = liveTrader.view().halt;
       items.push({ key: 'live', status: current.on && current.pairs.length && !stopped ? 'ok' : 'warn', label: '实盘开关',
-        detail: stopped ? `实盘已停止：${stopped}` : !current.on ? '实盘总开关关着，不会下真实订单' : !current.pairs.length ? '总开关已开，但还没有勾选实盘配对' : `实盘按策略信号开平仓：勾选 ${current.pairs.length} 个配对（还要在总览启用），单笔 ≤ ${fmt(current.limits.perTradeUsd, 0)} 美元，同时 ≤ ${current.limits.maxOpen} 笔，当日亏损 ≤ ${fmt(current.limits.dailyLossUsd, 0)} 美元` });
+        detail: stopped ? `实盘已停止：${stopped}` : !current.on ? '实盘总开关关着，不会下真实订单' : !current.pairs.length ? '总开关已开，但还没有勾选实盘配对' : `实盘按策略信号开平仓：勾选 ${current.pairs.length} 个配对（还要在总览或自适应套利页启用），单笔 ≤ ${fmt(current.limits.perTradeUsd, 0)} 美元，同时 ≤ ${current.limits.maxOpen} 笔，当日亏损 ≤ ${fmt(current.limits.dailyLossUsd, 0)} 美元` });
     }
     if (enabledVar || !enabled.length) items.push({ key: 'var_order', status: 'todo', label: 'Var 下单接口', detail: 'Var 没有公开交易接口；询价已可用 token 读取（各类标的的写法以实盘准备页的询价状态为准），成交接口尚未确认、尚未接入' });
-    if (!have.length) items.push({ key: 'funding', status: 'todo', label: '两边账户资金', detail: `每个用到的场所各需保证金（Lighter 与 Entropy 用 USDC，Lighter RH 用 USDG）；录入场所账户后这里显示各场所的余额，每个场所可用余额至少 ${READY_FUNDING_USD} 才算就绪` });
+    if (!have.length) items.push({ key: 'funding', status: 'todo', label: '两边账户资金', detail: `每个用到的场所各需保证金（Lighter、Entropy 与 XYZ 用 USDC，Lighter RH 用 USDG）；录入场所账户后这里显示各场所的余额，每个场所可用余额至少 ${READY_FUNDING_USD} 才算就绪` });
     else {
       const lines = have.map(venue => {
         const read = accountReadFor(venue), fresh = !!read && read.at !== null && time - read.at <= ACCOUNT_STALE_MS;
         const text = !read || read.at === null || !read.snapshot ? `${VENUE_NAMES[venue]} ${read?.error ? `读取失败（${read.error}）` : '还没有读到'}`
-          : `${VENUE_NAMES[venue]} 可用 ${fmt(read.snapshot.available, 2)}、权益 ${fmt(read.snapshot.collateral, 2)} ${COLLATERAL_ASSET[venue]}，持仓 ${read.snapshot.positions.length} 个${fresh ? '' : `（${read.error ? `读取失败：${read.error}` : '读数已过期'}）`}`;
+          : `${VENUE_NAMES[venue]} 可用 ${fmt(read.snapshot.available, 2)}、权益 ${fmt(read.snapshot.collateral, 2)} ${COLLATERAL_ASSET[venue]}，持仓 ${read.snapshot.positions.length} 个${fresh ? '' : `（${read.error ? `读取失败：${read.error}）` : '读数已过期'}）`}`;
         return { venue, text, ok: fresh && !!read?.snapshot && read.snapshot.available >= READY_FUNDING_USD };
       });
       const short = needed.filter(venue => !lines.some(line => line.venue === venue && line.ok));
@@ -2287,9 +2590,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return DIRECTION_NAMES[direction].replace('A', VENUE_NAMES[pair.a.venue]).replace('B', VENUE_NAMES[pair.b.venue]);
   }
 
-  function markPriceFor(venue: KeyVenue, symbol: string, size: number, valueUsd: number, time: number): { markPrice: number | null; markEstimated: boolean } {
+  function markPriceFor(venue: AccountVenue, symbol: string, size: number, valueUsd: number, time: number): { markPrice: number | null; markEstimated: boolean } {
     const runtime = live.get(venue);
-    const market = runtime?.markets.find(item => (venue === 'entropy' ? (item.coin ?? `io:${item.symbol}`) === symbol || item.symbol === symbol : item.symbol === symbol));
+    const market = runtime?.markets.find(item => (isHyperliquidVenue(venue) ? (item.coin ?? hyperliquidCoinOf(venue, item.symbol)) === symbol || item.symbol === symbol : item.symbol === symbol));
     if (market) {
       const liveMark = runtime?.stream?.topAt(market.id, time)?.mark ?? market.mark;
       if (typeof liveMark === 'number' && Number.isFinite(liveMark) && liveMark > 0) return { markPrice: liveMark, markEstimated: false };
@@ -2324,16 +2627,26 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const includeLive = optionalFlag(options?.live, 'live', true);
     const time = now(), cutoff = time - ACCOUNT_HISTORY_WINDOW_MS;
     const { accounts, problem } = accountSource();
-    const configured = problem ? [] : configuredVenues(accounts);
+    const xyzShown = xyzConfigured() || accountReads.has('xyz') || accountHistories.has('xyz');
+    const venuesToShow = ACCOUNT_VENUES.filter(venue => venue !== 'xyz' || xyzShown);
+    const configured = problem ? [] : activeAccountVenues(accounts);
     const configuredSet = new Set(configured);
+    const xyzHash = configuredSet.has('xyz') ? accountHashOf('xyz', accounts) : null;
+    const entHash = configuredSet.has('entropy') ? accountHashOf('entropy', accounts) : null;
+    const xyzRead = xyzHash ? accountReads.get('xyz') : undefined;
+    const entRead = entHash ? accountReads.get('entropy') : undefined;
+    const xyzUnifiedShared = configuredSet.has('entropy') && configuredSet.has('xyz')
+      && ((xyzRead?.hash === xyzHash && xyzRead.snapshot?.accountMode === 'unifiedAccount')
+        || (entRead?.hash === entHash && entRead.snapshot?.accountMode === 'unifiedAccount'));
     const keysRead = liveKeys?.read();
     const venues: VenueAccountView[] = [];
     const positionsList: VenuePositionView[] = [];
     const tradesList: AccountTrade[] = [];
     const fundingList: AccountFunding[] = [];
-    const curves = readEquityCurves(configured.map(venue => ({ venue, hash: accountHashOf(venue, accounts)! })), cutoff, pointsLimit);
+    const curveScopes = configured.filter(venue => !(venue === 'xyz' && xyzUnifiedShared)).map(venue => ({ venue, hash: accountHashOf(venue, accounts)! }));
+    const curves = readEquityCurves(curveScopes, cutoff, pointsLimit);
 
-    for (const venue of KEY_VENUES) {
+    for (const venue of venuesToShow) {
       const isConf = configuredSet.has(venue);
       const hash = isConf ? accountHashOf(venue, accounts) : null;
       const rawRead = isConf && hash ? accountReads.get(venue) : undefined;
@@ -2347,7 +2660,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const unrealizedPnl = snap ? (snap.unrealizedPnl ?? null) : null;
       const posRealizedKnown = snap && (snap.positions.length === 0 || snap.positions.every(item => item.realizedPnl !== null && item.realizedPnl !== undefined));
       const positionRealizedPnl = snap && posRealizedKnown ? snap.positions.reduce((sum, item) => sum + (item.realizedPnl ?? 0), 0) : null;
-      const hasTradingKey = !keysRead?.problem && Boolean(keysRead?.keys[venue]) && (!accounts[venue] || (venue === 'entropy' ? keysRead?.keys.entropy?.address === accounts.entropy?.address : keysRead?.keys[venue]?.accountIndex === accounts[venue]?.accountIndex));
+      const credVenue = keyVenueOf(venue);
+      const hasTradingKey = !keysRead?.problem && Boolean(keysRead?.keys[credVenue]) && (!accounts[credVenue] || (venue === 'entropy' || venue === 'xyz' ? keysRead?.keys.entropy?.address === accounts.entropy?.address : keysRead?.keys[venue]?.accountIndex === accounts[venue]?.accountIndex));
       const singleCurve = curves.venues.get(venue);
       const histSnap = hist?.snapshot ?? null;
       const historyAt = hist?.at ?? null;
@@ -2361,6 +2675,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         configured: isConf,
         hasTradingKey,
         accountMode: snap?.accountMode ?? null,
+        ...(venue === 'xyz' && xyzUnifiedShared && { sharedMarginWith: 'entropy' as const }),
         at,
         stale,
         error: read?.error ?? null,
@@ -2421,6 +2736,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     fundingList.sort((a, b) => b.at - a.at);
     const configuredViews = venues.filter(item => item.configured);
     const withSnap = configuredViews.filter(item => item.equity !== null);
+    const balanceViews = withSnap.filter(item => item.sharedMarginWith !== 'entropy');
     const withHistory = configuredViews.filter(item => item.historyAt !== null);
     const feeList = withHistory.filter(item => !item.tradesError && item.summary.feeUsd !== null);
     const realizedList = withHistory.filter(item => !item.tradesError && item.summary.realizedPnlUsd !== null);
@@ -2444,9 +2760,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         staleVenues: configuredViews.filter(item => item.stale).map(item => item.venue),
         errorVenues: configuredViews.filter(item => item.error !== null).map(item => item.venue),
         complete: configured.length > 0 && configuredViews.every(item => item.equity !== null && !item.stale),
-        equityUsd: withSnap.length ? withSnap.reduce((sum, item) => sum + item.equity!, 0) : null,
-        collateralUsd: withSnap.length ? withSnap.reduce((sum, item) => sum + item.collateral!, 0) : null,
-        availableUsd: withSnap.length ? withSnap.reduce((sum, item) => sum + item.available!, 0) : null,
+        equityUsd: balanceViews.length ? balanceViews.reduce((sum, item) => sum + item.equity!, 0) : null,
+        collateralUsd: balanceViews.length ? balanceViews.reduce((sum, item) => sum + item.collateral!, 0) : null,
+        availableUsd: balanceViews.length ? balanceViews.reduce((sum, item) => sum + item.available!, 0) : null,
         marginUsedUsd: withSnap.length && withSnap.every(item => item.marginUsed !== null) ? withSnap.reduce((sum, item) => sum + item.marginUsed!, 0) : null,
         unrealizedPnlUsd: withSnap.length && withSnap.every(item => item.unrealizedPnl !== null) ? withSnap.reduce((sum, item) => sum + item.unrealizedPnl!, 0) : null,
         positionsCount: positionsList.length,
@@ -2504,6 +2820,165 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return { triggered: true, cooldownMs: 0, refreshing: true };
   }
 
+  function arbView(): ArbView {
+    const time = now();
+    const openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
+    const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
+    const todayNetUsd = store.liveNetSince(dayStart(time));
+    const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
+    const closed = store.liveClosed(400);
+    const liveCfg = liveTrader?.settings() ?? null;
+    const liveSet = new Set(liveCfg?.pairs ?? []);
+    const arbSet = new Set(arbConfig.pairs);
+    const candidatePairs = pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var' && pair.identity !== 'mismatch');
+    const priority = (pair: PairInfo): number => {
+      if (arbSet.has(pair.key)) return 0;
+      const combo = `${pair.a.venue}|${pair.b.venue}`;
+      if (combo === 'xyz|entropy') return 1;
+      if (combo === 'lighter|xyz') return 2;
+      if (combo === 'lighter|entropy') return 3;
+      return 4;
+    };
+    candidatePairs.sort((x, y) => priority(x) - priority(y) || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+
+    const candidates: ArbCandidateView[] = [];
+    let readyPairs = 0, sentSum = 0, filledSum = 0, singleSum = 0, slipSum = 0, slipCount = 0;
+    let histTotalNetUsd = 0, histTodayNetUsd = 0, histTrades = 0, histWins = 0;
+
+    for (const pair of candidatePairs) {
+      const sample = latest.get(pair.key) ?? null;
+      const stored = storedOf(pair.key);
+      const regime = regimeOf(pair.kind, time);
+      const track = trackerForView(pair);
+      const baseline = track ? track.value(regime, time) : null;
+      const clips = openByPair.get(pair.key) ?? [];
+      const openClipNotional = clips.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
+      const bucket = bucketOf(arbConfig.clipUsd);
+      const spread = sample ? spreadOf(sample, bucket) : null;
+      const midBps = sample ? midBasis(sample) : null;
+      const fees = feesOf(pair);
+      const feeRoundTripBps = fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : null;
+      const adaptive = arbSnapshotFor(pair, time, false, closed);
+      if (adaptive.ready) readyPairs++;
+      const telemetry = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time);
+      if (arbSet.has(pair.key) || telemetry.sentCount > 0) {
+        sentSum += telemetry.sentCount;
+        filledSum += telemetry.filledCount;
+        singleSum += telemetry.singleLegCount;
+        if (telemetry.ewmaSlippageBps !== null) { slipSum += telemetry.ewmaSlippageBps; slipCount++; }
+        histTotalNetUsd += telemetry.totalNetUsd;
+        histTodayNetUsd += telemetry.todayNetUsd;
+        histTrades += telemetry.trades;
+        histWins += telemetry.wins;
+      }
+      const showGate = arbSet.has(pair.key) && clips.length < arbConfig.maxClipsPerPair;
+      const gate = showGate ? gateOf(pair, stored, sample, baseline, !track, risk, time, clips, closed) : null;
+      candidates.push({
+        key: pair.key,
+        symbol: pair.symbol,
+        name: pair.name,
+        a: { ...legRef(pair.a), growthMode: pair.a.market.growthMode ?? null, minQuote: pair.a.market.minQuote },
+        b: { ...legRef(pair.b), growthMode: pair.b.market.growthMode ?? null, minQuote: pair.b.market.minQuote },
+        ratio: pair.ratio,
+        kind: pair.kind,
+        kindName: KIND_NAMES[pair.kind],
+        identity: pair.identity,
+        eligible: eligible(pair),
+        strategyEnabled: stored.enabled,
+        liveSelected: liveSet.has(pair.key),
+        arbSelected: arbSet.has(pair.key),
+        regime,
+        sampleAt: sample?.t ?? null,
+        midBps,
+        sellABps: spread?.sellA ?? null,
+        buyABps: spread?.buyA ?? null,
+        richDeviation: baseline && spread ? spread.sellA - baseline.median : null,
+        cheapDeviation: baseline && spread ? baseline.median - spread.buyA : null,
+        bookCostBps: spread ? spread.buyA - spread.sellA : null,
+        feeRoundTripBps,
+        aFundingHourly: sample?.aFunding ?? pair.a.market.fundingHourly,
+        bFundingHourly: sample?.bFunding ?? pair.b.market.fundingHourly,
+        baseline: baseline ? { median: baseline.median, sigma: baseline.sigma, samples: baseline.samples, regime: baseline.regime, fallback: baseline.fallback } : null,
+        adaptive,
+        telemetry,
+        openClips: clips.length,
+        openNotionalUsd: openClipNotional,
+        openDirection: clips[0]?.direction ?? null,
+        gate,
+      });
+    }
+
+    const entropySnap = accountReads.get('entropy')?.snapshot ?? accountReads.get('xyz')?.snapshot ?? null;
+    const hlAccountMode = entropySnap?.accountMode ?? null;
+    const summary: ArbSummaryView = {
+      selectedPairs: arbConfig.pairs.length,
+      readyPairs,
+      openPositions: allOpen.length,
+      openNotionalUsd,
+      todayNetUsd: liveTrader ? todayNetUsd : histTodayNetUsd,
+      totalNetUsd: liveTrader ? liveTrader.view().totals.netUsd : histTotalNetUsd,
+      trades: liveTrader ? liveTrader.view().totals.trades : histTrades,
+      wins: liveTrader ? liveTrader.view().totals.wins : histWins,
+      fillRate: sentSum >= 1 ? filledSum / sentSum : null,
+      singleLegRate: filledSum >= 1 ? singleSum / filledSum : null,
+      ewmaSlippageBps: slipCount > 0 ? slipSum / slipCount : null,
+    };
+    return {
+      now: time,
+      config: arbConfig,
+      liveOn: liveCfg?.on ?? false,
+      liveHalt: liveTrader?.view().halt ?? null,
+      livePerTradeUsd: liveCfg?.limits.perTradeUsd ?? arbConfig.clipUsd,
+      liveSlippageBps: liveCfg?.limits.slippageBps ?? settings.global.slippageBps,
+      hlAccountMode,
+      hlSharedMargin: hlAccountMode === 'unifiedAccount',
+      xyzComboEnabled: settings.combos.includes('xyz|entropy') || settings.combos.includes('lighter|xyz'),
+      summary,
+      candidates,
+      regimeNames: REGIME_NAMES,
+      venueNames: VENUE_NAMES,
+    };
+  }
+
+  function updateArbConfig(body: unknown): ArbConfig {
+    let next: ArbConfig;
+    try { next = readArbConfig(body, arbConfig); }
+    catch (error) { if (error instanceof ParamsError) return reject('invalid_params', error.message); throw error; }
+    for (const key of next.pairs) {
+      const parsed = parsePairKey(key);
+      if (!parsed || parsed.a.venue === 'var' || parsed.b.venue === 'var') {
+        return reject('invalid_params', `自适应套利仅支持双实时行情流配对：${key}`);
+      }
+    }
+    if (next.enabled) {
+      const holding = [...held().keys()];
+      const overviewEnabled = Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key);
+      for (const venue of LIVE_VENUES) {
+        const legsOf = (keys: string[]) => new Set([...new Set([...keys, ...holding])].flatMap(legsOfKey).filter(leg => leg.startsWith(`${venue}:`)));
+        const before = legsOf([...overviewEnabled, ...(arbConfig.enabled ? arbConfig.pairs : [])]);
+        const after = legsOf([...overviewEnabled, ...next.pairs]);
+        if (after.size > MAX_DEPTH_MARKETS && [...after].some(leg => !before.has(leg))) {
+          return reject('too_many', `${VENUE_NAMES[venue]} 一侧启用、自适应套利或有持仓的市场最多 ${MAX_DEPTH_MARKETS} 个（各订阅完整盘口），先减少配对`);
+        }
+      }
+    }
+    const time = now();
+    store.setState(ARB_CONFIG_KEY, next, time);
+    store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
+    arbConfig = next;
+    arbConfigRev++;
+    arbSnapshots.clear();
+    updateDepth();
+    syncPrivateStreams();
+    queueActiveBaselines();
+    if (!accountReads.has('xyz') && xyzConfigured()) scheduleImmediateAccountsRefresh();
+    if (next.enabled && next.pairs.some(pairUsesEntropy) && liveTrader?.settings().on && running && !traders) {
+      const entropyKey = liveKeys?.read().keys.entropy;
+      if (entropyKey) refreshAgentProof(entropyKey);
+    }
+    return next;
+  }
+
   return {
     /** 某场所的行情流（测试用）；未在采集时为 null。 */
     stream: (venue: LiveVenue = 'rh') => live.get(venue)!.stream,
@@ -2521,6 +2996,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
+      arb: arbView, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
       entropyCostSync: () => entropyCost.sync(true),
       lead: (options?: { compact?: boolean; fetchCatalog?: boolean }) => leadTester.view(options),

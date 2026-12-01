@@ -276,3 +276,10 @@
 
 - **`depth10@100ms` + `markPrice@1s` 合并流稳定性与回退**：实盘验证 `wss://fstream.asterdex.com/stream?streams=<symbol>@depth10@100ms/<symbol>@markPrice@1s` 在 `XAGUSD1` 等合约上的首帧到达时间、长跑保活与无深度时自动回退 `@depth10@500ms` 的真实表现。
 - **标记价防毒流触发率与实盘实现价差**：对比开启/关闭 `markGuard` 在白银高波动时段的买/卖单暂停频率、单边成交后即时追平与紧保护 1-tick 撤单带来的平均平仓实现价差改善幅度（及撤挂权重余量）。
+
+## 待实测：XYZ 场所接入与自适应套利（[dexspread.md](dexspread.md) 第 37 节，v0.141.0）
+
+- **并发 IOC 与代理核对**：在真实 Hyperliquid 双腿（`xyz|entropy`）及跨所配对（`lighter|xyz`）上极小单量核实 `parallel_ioc` 双腿并发 IOC 成单延时、双边滑点分布，以及复用 `agent-proof.ts`（`checkEntropy` / `agentProofs` 60 秒缓存 + 后台 30 秒补核）在并发/顺序发单下的实盘表现与 `settle` 补救路径。
+- **非 `growthMode` 目录与费率**：核实 `xyz` 目录 `growthMode === 'enabled' / 'disabled'` 与 `deployerFeeScale` 的实盘返回值、10× 费率拦截日志及与后台 `xyzFeeBps` 覆盖的账单对账。
+- **`unifiedAccount` 共享保证金与曲线去重**：在真实同一地址下同时持有 `io` 与 `xyz` 仓位/挂单时，核实现货 USDC `token === 0` 可用额对半分配、HL-Lighter `committedSinceRead` 扣减及 `sharedMarginWith` 曲线去重统计精度。
+- **回滚前平清演练与只读接口**：确认平清全部 `xyz` 仓位及在途切片后回滚至 `v0.140.0` 的完整性；核实开启 `portfolio` 只读令牌后 `GET /api/varlighter/arb` 的响应体积（< 512 KiB）。

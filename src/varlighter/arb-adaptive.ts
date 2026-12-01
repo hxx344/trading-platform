@@ -1,0 +1,526 @@
+// DEX 价差「自适应套利」策略核心（docs/dexspread.md 第 37 节）：
+// 基于 0xde2f5bdd 实证模式（宽阈值 + 越过基线平仓 + 资金费倾斜 + 分层切片 + 双腿并发保护 IOC，0 挂单）
+// 加入滚动分时段统计、精确手续费/盘口成本与实盘成交质量遥测的自适应调优（无 I/O，纯计算，引擎与回测共用）。
+import { VENUE_NAMES, isHyperliquidVenue, isLive, upgradeKey, type PairInfo, type Regime, type Sample } from './model.ts';
+import type { RegimeStats } from './stats.ts';
+import { ParamsError, type Direction, type GlobalParams, type LegFees } from './strategy.ts';
+
+export const ARB_CONFIG_KEY = 'arbConfig';
+export type ArbOpenMode = 'parallel_ioc' | 'sequential';
+export const ARB_OPEN_MODES: readonly ArbOpenMode[] = ['parallel_ioc', 'sequential'];
+
+export interface ArbConfig {
+  enabled: boolean;
+  pairs: string[];
+  openMode: ArbOpenMode;
+  clipUsd: number;
+  maxPairNotionalUsd: number;
+  maxClipsPerPair: number;
+  clipCooldownSec: number;
+  clipStepBps: number;
+  minIocSlippageBps: number;
+  maxIocSlippageBps: number;
+  minEntryBps: number;
+  maxEntryBps: number;
+  minExitBps: number;
+  maxExitBps: number;
+  fundingWeight: number;
+  maxFundingTiltBps: number;
+  requireGrowthMode: boolean;
+  refreshSec: number;
+}
+
+export const DEFAULT_ARB_CONFIG: ArbConfig = {
+  enabled: false,
+  pairs: [],
+  openMode: 'parallel_ioc',
+  clipUsd: 500,
+  maxPairNotionalUsd: 2_000,
+  maxClipsPerPair: 3,
+  clipCooldownSec: 3,
+  clipStepBps: 1.5,
+  minIocSlippageBps: 10,
+  maxIocSlippageBps: 35,
+  minEntryBps: 6,
+  maxEntryBps: 80,
+  minExitBps: -6,
+  maxExitBps: 1,
+  fundingWeight: 0.5,
+  maxFundingTiltBps: 2.5,
+  requireGrowthMode: true,
+  refreshSec: 300,
+};
+
+export const ARB_CONFIG_RANGES = {
+  clipUsd: [10, 50_000],
+  maxPairNotionalUsd: [10, 500_000],
+  maxClipsPerPair: [1, 5],
+  clipCooldownSec: [1, 120],
+  clipStepBps: [0, 20],
+  minIocSlippageBps: [2, 100],
+  maxIocSlippageBps: [2, 150],
+  minEntryBps: [2, 200],
+  maxEntryBps: [5, 500],
+  minExitBps: [-20, 10],
+  maxExitBps: [-20, 20],
+  fundingWeight: [0, 1.5],
+  maxFundingTiltBps: [0, 8],
+  refreshSec: [60, 1_800],
+} as const;
+
+const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec']);
+const ARB_MAX_PAIRS = 50;
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
+const round1 = (value: number): number => Math.round(value * 10) / 10;
+const dayStart = (time: number): number => Math.floor(time / 86_400_000) * 86_400_000;
+
+export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONFIG): ArbConfig {
+  const fail = (message: string): never => { throw new ParamsError(message); };
+  if (!isObject(value)) return fail('自适应套利设置须为对象');
+  const allowed = new Set(Object.keys(DEFAULT_ARB_CONFIG));
+  const unknown = Object.keys(value).find(key => !allowed.has(key));
+  if (unknown) return fail(`自适应套利设置包含未知字段 ${unknown.slice(0, 40)}`);
+  const next: ArbConfig = { ...base, pairs: [...base.pairs] };
+  if ('enabled' in value) {
+    if (typeof value.enabled !== 'boolean') return fail('自适应套利开关须为布尔值');
+    next.enabled = value.enabled;
+  }
+  if ('requireGrowthMode' in value) {
+    if (typeof value.requireGrowthMode !== 'boolean') return fail('GrowthMode 护栏开关须为布尔值');
+    next.requireGrowthMode = value.requireGrowthMode;
+  }
+  if ('openMode' in value) {
+    if (typeof value.openMode !== 'string' || !ARB_OPEN_MODES.includes(value.openMode as ArbOpenMode)) {
+      return fail('开仓方式须为 parallel_ioc 或 sequential');
+    }
+    next.openMode = value.openMode as ArbOpenMode;
+  }
+  if ('pairs' in value) {
+    if (!Array.isArray(value.pairs) || value.pairs.length > ARB_MAX_PAIRS) {
+      return fail(`自适应套利配对最多 ${ARB_MAX_PAIRS} 个`);
+    }
+    const cleaned: string[] = [];
+    for (const raw of value.pairs) {
+      const key = typeof raw === 'string' ? upgradeKey(raw) : null;
+      if (!key) return fail('自适应套利配对键格式无效');
+      cleaned.push(key);
+    }
+    next.pairs = [...new Set(cleaned)].sort();
+  }
+  for (const [key, [low, high]] of Object.entries(ARB_CONFIG_RANGES) as [keyof typeof ARB_CONFIG_RANGES, readonly [number, number]][]) {
+    if (!(key in value)) continue;
+    const raw = value[key];
+    const integer = INTEGER_KEYS.has(key);
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < low || raw > high || (integer && !Number.isInteger(raw))) {
+      return fail(`自适应套利参数 ${key} 须在 ${low} 到 ${high} 之间${integer ? '（整数）' : ''}`);
+    }
+    next[key] = raw;
+  }
+  if (next.minIocSlippageBps > next.maxIocSlippageBps) return fail('最小保护滑点不能大于最大保护滑点');
+  if (next.minEntryBps >= next.maxEntryBps) return fail('最小入场偏离须小于最大入场偏离');
+  if (next.minExitBps > next.maxExitBps) return fail('最小出场偏离不能大于最大出场偏离');
+  return next;
+}
+
+export interface ArbTelemetryPosition {
+  symbol: string;
+  openedAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+  closeReason: string | null;
+  singleLeg: boolean;
+  netUsd: number | null;
+  a: { qty: number; entryQuote: number; exitQty: number };
+  b: { qty: number; exitQty: number };
+  plan: { qty: number; limit: number };
+  orders?: readonly {
+    role: string;
+    filledQty: number;
+    slippageBps: number | null;
+    confirmAt: number;
+  }[];
+  strategy?: { notionalUsd: number };
+}
+
+export interface ArbTelemetry {
+  sentCount: number;
+  filledCount: number;
+  fillRate: number | null;
+  singleLegCount: number;
+  singleLegRate: number | null;
+  ewmaSlippageBps: number | null;
+  ewmaNetBps: number | null;
+  trades: number;
+  wins: number;
+  totalNetUsd: number;
+  todayNetUsd: number;
+}
+
+export const EMPTY_ARB_TELEMETRY: ArbTelemetry = {
+  sentCount: 0,
+  filledCount: 0,
+  fillRate: null,
+  singleLegCount: 0,
+  singleLegRate: null,
+  ewmaSlippageBps: null,
+  ewmaNetBps: null,
+  trades: 0,
+  wins: 0,
+  totalNetUsd: 0,
+  todayNetUsd: 0,
+};
+
+const TELEMETRY_ALPHA = 0.3;
+
+export function summarizeArbTelemetry(
+  positions: readonly ArbTelemetryPosition[],
+  pairKey: string,
+  sinceMs: number,
+  nowMs: number = sinceMs + 86_400_000,
+): ArbTelemetry {
+  const closedAtOf = (pos: ArbTelemetryPosition) => pos.closedAt ?? pos.updatedAt;
+  const matched = positions
+    .filter(pos => pos.symbol === pairKey && pos.closedAt !== null && closedAtOf(pos) >= sinceMs)
+    .sort((x, y) => closedAtOf(x) - closedAtOf(y));
+  if (!matched.length) return { ...EMPTY_ARB_TELEMETRY };
+
+  const todayCutoff = dayStart(nowMs);
+  let sentCount = 0;
+  let filledCount = 0;
+  let singleLegCount = 0;
+  let trades = 0;
+  let wins = 0;
+  let totalNetUsd = 0;
+  let todayNetUsd = 0;
+  const slipSamples: number[] = [];
+  const netBpsSamples: number[] = [];
+
+  for (const pos of matched) {
+    const orders = pos.orders ?? [];
+    if (orders.some(order => order.role === 'openA' || order.role === 'openB')) sentCount++;
+    const hasOpenFill = pos.a.qty > 0 || pos.b.qty > 0;
+    if (hasOpenFill) {
+      filledCount++;
+      if (pos.singleLeg) singleLegCount++;
+    }
+    for (const order of orders) {
+      if (order.filledQty > 0 && order.slippageBps !== null && Number.isFinite(order.slippageBps)) {
+        slipSamples.push(order.slippageBps);
+      }
+    }
+    const closedTime = closedAtOf(pos);
+    if (hasOpenFill && pos.netUsd !== null && Number.isFinite(pos.netUsd)) {
+      totalNetUsd += pos.netUsd;
+      if (closedTime >= todayCutoff) todayNetUsd += pos.netUsd;
+      if (pos.a.qty > 0 && pos.b.qty > 0 && pos.a.exitQty > 0 && pos.b.exitQty > 0) {
+        trades++;
+        if (pos.netUsd > 0) wins++;
+        const notional = pos.strategy?.notionalUsd ?? (pos.a.entryQuote > 0 ? pos.a.entryQuote : pos.plan.qty * pos.plan.limit);
+        if (notional > 0 && Number.isFinite(notional)) {
+          netBpsSamples.push(pos.netUsd / notional * 10_000);
+        }
+      }
+    }
+  }
+
+  const ewma = (values: readonly number[]): number | null => {
+    if (!values.length) return null;
+    let acc = values[0]!;
+    for (let i = 1; i < values.length; i++) acc = TELEMETRY_ALPHA * values[i]! + (1 - TELEMETRY_ALPHA) * acc;
+    return acc;
+  };
+
+  const rawSlip = slipSamples.length >= 3 ? ewma(slipSamples) : null;
+  const rawNetBps = netBpsSamples.length >= 5 ? ewma(netBpsSamples) : null;
+
+  return {
+    sentCount,
+    filledCount,
+    fillRate: sentCount >= 5 ? filledCount / sentCount : null,
+    singleLegCount,
+    singleLegRate: filledCount >= 3 ? singleLegCount / filledCount : null,
+    ewmaSlippageBps: rawSlip !== null ? clamp(rawSlip, 0, 15) : null,
+    ewmaNetBps: rawNetBps,
+    trades,
+    wins,
+    totalNetUsd,
+    todayNetUsd,
+  };
+}
+
+export interface AdaptiveBreakdown {
+  costFloorBps: number;
+  bookCostBps: number;
+  feeRoundTripBps: number;
+  statTargetBps: number;
+  telemetryAdjBps: number;
+  effSlippageBps: number;
+  hourlyCarryRichBps: number;
+  fundingTiltRichBps: number;
+  fundingTiltCheapBps: number;
+  impact1kBps: number | null;
+}
+
+export interface AdaptiveSnapshot {
+  ready: boolean;
+  blockedReason: string | null;
+  at: number;
+  regime: Regime;
+  fallback: boolean;
+  samples: number;
+  entryBpsRich: number;
+  entryBpsCheap: number;
+  exitBpsRich: number;
+  exitBpsCheap: number;
+  stopBps: number;
+  maxHoldMinutesRich: number;
+  maxHoldMinutesCheap: number;
+  iocSlippageBps: number;
+  clipUsd: number;
+  breakdown: AdaptiveBreakdown | null;
+  reasons: string[];
+}
+
+export interface AdaptiveInput {
+  config: ArbConfig;
+  pair: PairInfo;
+  regime: Regime;
+  stats: RegimeStats | null;
+  allStats: RegimeStats | null;
+  minSamples: number;
+  fees: LegFees | null;
+  globalCosts: Pick<GlobalParams, 'slippageBps' | 'minNetBps'>;
+  liveLimitsSlippageBps: number;
+  livePerTradeUsd: number;
+  funding: { aHourly: number | null; bHourly: number | null };
+  latestSample: Sample | null;
+  telemetry: ArbTelemetry;
+  previous: AdaptiveSnapshot | null;
+  now: number;
+}
+
+function sampleImpact1kBps(sample: Sample | null, ratio: number): number | null {
+  if (!sample) return null;
+  if (sample.aBid1k === null || sample.aAsk1k === null || sample.bBid1k === null || sample.bAsk1k === null) return null;
+  const bMid = ratio * ((sample.bBid0 + sample.bAsk0) / 2);
+  if (!(bMid > 0) || !(sample.aBid0 > 0) || !(sample.aAsk0 >= sample.aBid0) || !(sample.bBid0 > 0) || !(sample.bAsk0 >= sample.bBid0)) return null;
+  const cost0 = ((sample.aAsk0 - ratio * sample.bBid0) - (sample.aBid0 - ratio * sample.bAsk0)) / bMid * 1e4;
+  const cost1k = ((sample.aAsk1k - ratio * sample.bBid1k) - (sample.aBid1k - ratio * sample.bAsk1k)) / bMid * 1e4;
+  if (!Number.isFinite(cost0) || !Number.isFinite(cost1k)) return null;
+  return Math.max(0, cost1k - cost0);
+}
+
+function smoothStep(prevVal: number, targetVal: number, low: number, high: number, maxStep: number, alpha = 0.35): number {
+  const delta = clamp(alpha * (targetVal - prevVal), -maxStep, maxStep);
+  return round1(clamp(prevVal + delta, low, high));
+}
+
+function failSnapshot(input: AdaptiveInput, regime: Regime, fallback: boolean, samples: number, blockedReason: string): AdaptiveSnapshot {
+  const { config, liveLimitsSlippageBps, livePerTradeUsd, now } = input;
+  const clipUsd = Math.floor(Math.min(config.clipUsd, livePerTradeUsd, config.maxPairNotionalUsd));
+  return {
+    ready: false,
+    blockedReason,
+    at: now,
+    regime,
+    fallback,
+    samples,
+    entryBpsRich: config.maxEntryBps,
+    entryBpsCheap: config.maxEntryBps,
+    exitBpsRich: 0,
+    exitBpsCheap: 0,
+    stopBps: 60,
+    maxHoldMinutesRich: 360,
+    maxHoldMinutesCheap: 360,
+    iocSlippageBps: Math.min(config.minIocSlippageBps, liveLimitsSlippageBps),
+    clipUsd,
+    breakdown: null,
+    reasons: [blockedReason],
+  };
+}
+
+export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
+  const { config, pair, regime, stats, allStats, minSamples, fees, globalCosts, liveLimitsSlippageBps, livePerTradeUsd, funding, latestSample, telemetry, previous, now } = input;
+  if (!isLive(pair.a.venue) || !isLive(pair.b.venue)) {
+    return failSnapshot(input, regime, false, 0, '带 Var 腿的配对暂不支持实时 IOC 套利');
+  }
+  if (fees === null) {
+    return failSnapshot(input, regime, false, stats?.samples ?? 0, '手续费未知（目录缺失且全局手续费为空）');
+  }
+  if (config.requireGrowthMode) {
+    for (const leg of [pair.a, pair.b]) {
+      if (isHyperliquidVenue(leg.venue) && leg.market.growthMode === 'disabled') {
+        return failSnapshot(input, regime, false, stats?.samples ?? 0, `${VENUE_NAMES[leg.venue]} ${leg.symbol} 为非 growthMode 合约（10× 手续费），已自动拦截`);
+      }
+    }
+  }
+
+  let chosen: RegimeStats | null = null;
+  let fallback = false;
+  if (stats && stats.samples >= minSamples) {
+    chosen = stats;
+  } else if (allStats && allStats.samples >= minSamples) {
+    chosen = allStats;
+    fallback = true;
+  }
+  if (!chosen) {
+    const have = Math.max(stats?.samples ?? 0, allStats?.samples ?? 0);
+    return failSnapshot(input, regime, false, have, `近期样本不足（${have} / ${minSamples}）`);
+  }
+  if (chosen.costMedian === null || chosen.deviation95 === null) {
+    return failSnapshot(input, regime, fallback, chosen.samples, '近期样本缺少可成交盘口，算不出自适应参数');
+  }
+
+  const cost = Math.max(0, chosen.costMedian);
+  const feeRt = 2 * (fees.aFeeBps + fees.bFeeBps);
+  const effSlip = telemetry.ewmaSlippageBps !== null ? Math.max(globalCosts.slippageBps, telemetry.ewmaSlippageBps) : globalCosts.slippageBps;
+  const costFloor = cost / 2 + feeRt + 4 * effSlip + globalCosts.minNetBps;
+
+  const dev95 = chosen.deviation95;
+  const dev90 = chosen.deviation90 ?? dev95;
+  const sigma = chosen.sigma ?? Math.max(0.5, dev95 / 1.96);
+  const devBlend = 0.6 * dev95 + 0.4 * dev90;
+  const statTarget = Math.max(devBlend - cost / 2, 1.8 * sigma);
+
+  const singleLegPenalty = telemetry.singleLegRate !== null && telemetry.singleLegRate > 0.15 ? 3.0 : 0;
+  const netPenalty = telemetry.ewmaNetBps !== null && telemetry.ewmaNetBps < 0 ? Math.min(6, Math.abs(telemetry.ewmaNetBps)) : 0;
+  const telemetryAdj = singleLegPenalty + netPenalty;
+
+  const expHoldH = clamp((chosen.halfLifeMin ?? 60) / 60 * 1.5, 0.25, 8);
+  const hourlyCarryRich = funding.aHourly !== null && funding.bHourly !== null ? (funding.aHourly - funding.bHourly) * 1e4 : 0;
+  const carryOf = (dir: Direction) => (dir === 'a_rich' ? hourlyCarryRich : -hourlyCarryRich);
+  const tiltOf = (dir: Direction) => clamp(-carryOf(dir) * expHoldH * config.fundingWeight, -config.maxFundingTiltBps, config.maxFundingTiltBps);
+
+  const entryFloor = Math.max(config.minEntryBps, costFloor);
+  const baseThreshold = Math.max(entryFloor, statTarget + telemetryAdj);
+  const effectiveEntryHigh = Math.max(config.maxEntryBps, entryFloor);
+  const tiltRich = tiltOf('a_rich');
+  const tiltCheap = tiltOf('a_cheap');
+  const rawEntryRich = clamp(baseThreshold + tiltRich, entryFloor, effectiveEntryHigh);
+  const rawEntryCheap = clamp(baseThreshold + tiltCheap, entryFloor, effectiveEntryHigh);
+
+  const fastReversion = chosen.halfLifeMin !== null && chosen.halfLifeMin <= 45 && (chosen.crossingsPerDay ?? 0) >= 4;
+  const baseExit = fastReversion ? -clamp(0.35 * sigma, 1.5, 5.5) : -clamp(0.15 * sigma, 0.5, 2.0);
+  const exitOf = (dir: Direction, entryVal: number) => {
+    const upper = Math.min(config.maxExitBps, entryVal - 2);
+    const lower = Math.min(config.minExitBps, upper);
+    return clamp(baseExit + clamp(-carryOf(dir) * expHoldH * 0.25, -1.5, 1.5), lower, upper);
+  };
+  const rawExitRich = exitOf('a_rich', rawEntryRich);
+  const rawExitCheap = exitOf('a_cheap', rawEntryCheap);
+
+  let rawSlip = cost * 1.5 + 2 * effSlip + 8;
+  if (telemetry.fillRate !== null && telemetry.fillRate < 0.7) rawSlip += 5;
+  if (telemetry.fillRate !== null && telemetry.fillRate < 0.45) rawSlip += 10;
+  const slipUpper = Math.min(config.maxIocSlippageBps, liveLimitsSlippageBps);
+  const slipLower = Math.min(config.minIocSlippageBps, slipUpper);
+  const rawIocSlip = clamp(rawSlip, slipLower, slipUpper);
+
+  let entryBpsRich = round1(rawEntryRich);
+  let entryBpsCheap = round1(rawEntryCheap);
+  let exitBpsRich = round1(rawExitRich);
+  let exitBpsCheap = round1(rawExitCheap);
+  let iocSlippageBps = round1(rawIocSlip);
+
+  const smooth = Boolean(previous?.ready && previous.regime === regime && previous.fallback === fallback);
+  if (smooth && previous) {
+    entryBpsRich = smoothStep(previous.entryBpsRich, rawEntryRich, entryFloor, effectiveEntryHigh, 2.5);
+    entryBpsCheap = smoothStep(previous.entryBpsCheap, rawEntryCheap, entryFloor, effectiveEntryHigh, 2.5);
+    const richExitUpper = Math.min(config.maxExitBps, entryBpsRich - 2);
+    const cheapExitUpper = Math.min(config.maxExitBps, entryBpsCheap - 2);
+    exitBpsRich = smoothStep(previous.exitBpsRich, rawExitRich, Math.min(config.minExitBps, richExitUpper), richExitUpper, 1.0);
+    exitBpsCheap = smoothStep(previous.exitBpsCheap, rawExitCheap, Math.min(config.minExitBps, cheapExitUpper), cheapExitUpper, 1.0);
+    iocSlippageBps = smoothStep(previous.iocSlippageBps, rawIocSlip, slipLower, slipUpper, 5.0);
+  }
+
+  const baseEntry = Math.min(entryBpsRich, entryBpsCheap);
+  const stopBps = round1(clamp(cost + Math.max(3 * baseEntry, 4.5 * sigma), 25, 250));
+  const baseHold = chosen.halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * chosen.halfLifeMin), 30, 720)) : 360;
+  const maxHoldMinutesRich = carryOf('a_rich') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
+  const maxHoldMinutesCheap = carryOf('a_cheap') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
+
+  let rawClip = Math.min(config.clipUsd, livePerTradeUsd, config.maxPairNotionalUsd);
+  const impact1kBps = sampleImpact1kBps(latestSample, pair.ratio);
+  if (impact1kBps !== null) {
+    if (impact1kBps > 4) rawClip *= 0.5;
+    else if (impact1kBps > 2) rawClip *= 0.75;
+  }
+  if (telemetry.singleLegRate !== null && telemetry.singleLegRate > 0.1) rawClip *= 0.65;
+  const clipUsd = Math.floor(rawClip);
+  const minFloor = Math.max(15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
+
+  const reasons: string[] = [
+    `成本底线 ${round1(costFloor)} bps（半盘口 ${round1(cost / 2)} + 往返费率 ${round1(feeRt)} + 4×滑点 ${round1(4 * effSlip)} + 净利 ${globalCosts.minNetBps}）`,
+    `统计分布 目标 ${round1(statTarget)} bps（P90/95 混权 ${round1(devBlend)}, σ=${round1(sigma)}${chosen.halfLifeMin !== null ? `, 半衰期 ${round1(chosen.halfLifeMin)}m` : ''}）`,
+    fastReversion ? '快回归显著（半衰期≤45m 且穿越≥4/天），启用强过冲平仓' : '常规回归，保守过冲平仓',
+  ];
+  if (hourlyCarryRich !== 0) {
+    reasons.push(`资金费差（卖A买B ${hourlyCarryRich >= 0 ? '+' : ''}${round1(hourlyCarryRich)} bps/h）：卖A倾斜 ${round1(tiltRich)} bps，买A倾斜 ${round1(tiltCheap)} bps`);
+  }
+  if (telemetryAdj > 0) {
+    reasons.push(`实盘反馈抬高阈值 +${round1(telemetryAdj)} bps（单腿 ${singleLegPenalty} / 净利 ${round1(netPenalty)}）`);
+  }
+  if (impact1kBps !== null && impact1kBps > 2) {
+    reasons.push(`1k 盘口冲击 ${round1(impact1kBps)} bps，切片自动缩量至 ${clipUsd} USD`);
+  }
+  if (telemetry.fillRate !== null && telemetry.fillRate < 0.7) {
+    reasons.push(`近期成交率 ${Math.round(telemetry.fillRate * 100)}%，保护滑点放宽至 ${iocSlippageBps} bps`);
+  }
+  if (smooth) reasons.push('已应用 EMA 平滑滞后防抖动');
+
+  const breakdown: AdaptiveBreakdown = {
+    costFloorBps: round1(costFloor),
+    bookCostBps: round1(cost),
+    feeRoundTripBps: round1(feeRt),
+    statTargetBps: round1(statTarget),
+    telemetryAdjBps: round1(telemetryAdj),
+    effSlippageBps: round1(effSlip),
+    hourlyCarryRichBps: round1(hourlyCarryRich),
+    fundingTiltRichBps: round1(tiltRich),
+    fundingTiltCheapBps: round1(tiltCheap),
+    impact1kBps: impact1kBps !== null ? round1(impact1kBps) : null,
+  };
+
+  if (clipUsd < minFloor) {
+    return {
+      ready: false,
+      blockedReason: `自适应切片 ${clipUsd} USD 低于两腿最小下单额 ${minFloor} USD`,
+      at: now,
+      regime,
+      fallback,
+      samples: chosen.samples,
+      entryBpsRich,
+      entryBpsCheap,
+      exitBpsRich,
+      exitBpsCheap,
+      stopBps,
+      maxHoldMinutesRich,
+      maxHoldMinutesCheap,
+      iocSlippageBps,
+      clipUsd,
+      breakdown,
+      reasons,
+    };
+  }
+
+  return {
+    ready: true,
+    blockedReason: null,
+    at: now,
+    regime,
+    fallback,
+    samples: chosen.samples,
+    entryBpsRich,
+    entryBpsCheap,
+    exitBpsRich,
+    exitBpsCheap,
+    stopBps,
+    maxHoldMinutesRich,
+    maxHoldMinutesCheap,
+    iocSlippageBps,
+    clipUsd,
+    breakdown,
+    reasons,
+  };
+}

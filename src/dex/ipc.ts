@@ -89,7 +89,7 @@ export function createDexClient(socketPath: string): DexClient {
       if (!compatible) return { status: 503, body: { code: 'dex_unavailable', message: 'DEX 价差服务版本与执行服务不匹配' } };
       const body = Buffer.from(JSON.stringify(input));
       if (body.length > DEX_INPUT_LIMIT) return { status: 413, body: { code: 'body_too_large', message: '请求体过大' } };
-      const timeout = input.method === 'POST' && input.path === 'backtest' ? DEX_BACKTEST_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
+      const timeout = input.method === 'POST' && (input.path === 'backtest' || input.path === 'arb/backtest') ? DEX_BACKTEST_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
       const state = { sent: false };
       try {
         const { res, body: answer } = await exchange(socketPath, DEX_PATH + 'page', body, anySignal([stopped.signal, signal], timeout), state);
@@ -102,7 +102,7 @@ export function createDexClient(socketPath: string): DexClient {
       } catch (error) {
         if (input.method !== 'POST' || !state.sent) return DEX_UNAVAILABLE;
         // 回测不改数据：发出后超时或应答丢失直接告诉页面，不必按结果未知处理。
-        if (input.path === 'backtest') return { status: 504, body: { code: 'dex_timeout', message: '回测没有在限时内完成，请缩短区间后重试' } };
+        if (input.path === 'backtest' || input.path === 'arb/backtest') return { status: 504, body: { code: 'dex_timeout', message: '回测没有在限时内完成，请缩短区间后重试' } };
         throw new DexOutcomeUnknown(error instanceof Error ? error.message.slice(0, 200) : 'DEX 价差服务应答丢失');
       }
     },

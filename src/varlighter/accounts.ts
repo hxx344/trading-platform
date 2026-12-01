@@ -1,9 +1,13 @@
 // 实盘场所账户的只读与历史读取（docs/dexspread.md 第 12、14、15 节）：保证金、权益、可用余额、持仓、成交、资金费与盈亏曲线。
 // 账户余额/持仓及 Entropy 历史均为公开接口，只需要账户编号或地址（Entropy 会按 userAbstraction 区分标准与统一账户）；Lighter 成交、资金费与盈亏需要 API 凭据鉴权令牌。
 // 应答里的账户身份与请求的不一致时按读取失败处理，不采用；错误文本统一经 scrub 脱敏，不泄露编号、地址或密钥。
-import type { DexAccounts, KeyVenue } from '../dex/keys.ts';
-import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
+import type { DexAccounts } from '../dex/keys.ts';
+import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, XYZ_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
+import type { LiveVenue } from './model.ts';
 import { scrub } from './orders.ts';
+
+export type AccountVenue = LiveVenue;
+export const ACCOUNT_VENUES: readonly AccountVenue[] = ['lighter', 'rh', 'entropy', 'xyz'];
 
 export interface AccountAsset { symbol: string; balance: number; locked: number }
 export interface AccountPosition {
@@ -31,7 +35,7 @@ export interface AccountSnapshot {
 }
 export interface AccountTrade {
   id: string;
-  venue: KeyVenue;
+  venue: AccountVenue;
   symbol: string;
   side: 'buy' | 'sell';
   dir: string | null;
@@ -45,7 +49,7 @@ export interface AccountTrade {
 }
 export interface AccountFunding {
   id: string;
-  venue: KeyVenue;
+  venue: AccountVenue;
   symbol: string;
   side: 'long' | 'short' | null;
   positionSize: number | null;
@@ -81,7 +85,7 @@ export interface AccountHistorySnapshot {
 }
 
 /** 各场所的保证金币种：Lighter RH 用 USDG，不是 USDC。 */
-export const COLLATERAL_ASSET: Record<KeyVenue, string> = { lighter: 'USDC', rh: 'USDG', entropy: 'USDC' };
+export const COLLATERAL_ASSET: Record<AccountVenue, string> = { lighter: 'USDC', rh: 'USDG', entropy: 'USDC', xyz: 'USDC' };
 export const ACCOUNT_HISTORY_WINDOW_MS = 30 * 86_400_000;
 export const ACCOUNT_HISTORY_LIMIT = 200;
 
@@ -274,26 +278,26 @@ function parseEntropyMode(mode: unknown): 'separate' | 'unified' {
   throw new Error('Entropy 账户模式应答格式无效');
 }
 
-export function parseEntropyTrades(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex): AccountTrade[] {
-  if (!Array.isArray(value)) throw new Error('Entropy 成交应答格式无效');
+export function parseEntropyTrades(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex, venue: 'entropy' | 'xyz' = 'entropy'): AccountTrade[] {
+  if (!Array.isArray(value)) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 成交应答格式无效`);
   const prefix = `${dex}:`;
   const trades: AccountTrade[] = [];
   for (const item of value) {
-    if (!isRecord(item) || typeof item.coin !== 'string') throw new Error('Entropy 成交格式无效');
+    if (!isRecord(item) || typeof item.coin !== 'string') throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 成交格式无效`);
     if (!item.coin.startsWith(prefix)) continue;
     const price = positiveOrNull(item.px), qty = positiveOrNull(item.sz), at = normalizeTs(item.time);
     const side = item.side === 'B' ? 'buy' : item.side === 'A' ? 'sell' : null;
-    if (price === null || qty === null || at === null || !side) throw new Error('Entropy 成交格式无效');
+    if (price === null || qty === null || at === null || !side) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 成交格式无效`);
     const feeToken = item.feeToken;
     const feeUsd = feeToken === undefined || feeToken === 'USDC' ? optionalNumber(item.fee) : null;
     const id = item.tid !== undefined && item.tid !== null
-      ? `entropy:${String(item.tid)}`
+      ? `${venue}:${String(item.tid)}`
       : typeof item.hash === 'string' && item.hash
-        ? `entropy:${item.hash}:${at}:${side}:${qty}`
-        : `entropy:${at}:${item.coin}:${side}:${qty}:${price}`;
+        ? `${venue}:${item.hash}:${at}:${side}:${qty}`
+        : `${venue}:${at}:${item.coin}:${side}:${qty}:${price}`;
     trades.push({
       id,
-      venue: 'entropy',
+      venue,
       symbol: item.coin.slice(0, 40),
       side,
       dir: typeof item.dir === 'string' && item.dir.trim() ? item.dir.trim().slice(0, 32) : null,
@@ -309,25 +313,25 @@ export function parseEntropyTrades(value: unknown, dex: string = ENTROPY_ENDPOIN
   return trades;
 }
 
-export function parseEntropyFunding(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex): AccountFunding[] {
-  if (!Array.isArray(value)) throw new Error('Entropy 资金费应答格式无效');
+export function parseEntropyFunding(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex, venue: 'entropy' | 'xyz' = 'entropy'): AccountFunding[] {
+  if (!Array.isArray(value)) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费应答格式无效`);
   const prefix = `${dex}:`;
   const funding: AccountFunding[] = [];
   for (const item of value) {
-    if (!isRecord(item) || !isRecord(item.delta)) throw new Error('Entropy 资金费格式无效');
+    if (!isRecord(item) || !isRecord(item.delta)) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费格式无效`);
     if (item.delta.type !== 'funding') continue;
-    if (typeof item.delta.coin !== 'string') throw new Error('Entropy 资金费格式无效');
+    if (typeof item.delta.coin !== 'string') throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费格式无效`);
     if (!item.delta.coin.startsWith(prefix)) continue;
     const at = normalizeTs(item.time), amountUsd = optionalNumber(item.delta.usdc);
-    if (at === null || amountUsd === null) throw new Error('Entropy 资金费格式无效');
+    if (at === null || amountUsd === null) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费格式无效`);
     const positionSize = optionalNumber(item.delta.szi);
     const side = positionSize !== null && positionSize !== 0 ? (positionSize > 0 ? 'long' : 'short') : null;
     const id = typeof item.hash === 'string' && item.hash
-      ? `entropy-f:${item.hash}:${item.delta.coin}:${at}`
-      : `entropy-f:${item.delta.coin}:${at}:${amountUsd}`;
+      ? `${venue}-f:${item.hash}:${item.delta.coin}:${at}`
+      : `${venue}-f:${item.delta.coin}:${at}:${amountUsd}`;
     funding.push({
       id,
-      venue: 'entropy',
+      venue,
       symbol: item.delta.coin.slice(0, 40),
       side,
       positionSize,
@@ -438,13 +442,14 @@ export function parseLighterPnl(value: unknown): AccountPnlPoint[] {
   return [...byTime.values()].sort((a, b) => a.at - b.at);
 }
 
-export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, venue: KeyVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
-  if (venue === 'entropy') {
+export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
+  if (venue === 'entropy' || venue === 'xyz') {
     const account = accounts.entropy;
     if (!account) throw new Error('没有配置账户');
+    const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     // 账户地址放在请求体里，不进地址栏。
     const [state, mode] = await Promise.all([
-      readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'clearinghouseState', user: account.address, dex: ENTROPY_ENDPOINTS.dex }),
+      readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'clearinghouseState', user: account.address, dex }),
       readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'userAbstraction', user: account.address }),
     ]);
     const accountMode = parseEntropyMode(mode);
@@ -470,7 +475,7 @@ export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, ve
 const cleanError = (error: unknown): string => scrub(error instanceof Error ? error.message : String(error));
 const emptySummary = (): AccountHistorySummary => ({ tradeCount: 0, volumeUsd: 0, feeUsd: 0, realizedPnlUsd: null, fundingUsd: 0 });
 
-function summarizeHistory(venue: KeyVenue, trades: readonly AccountTrade[], funding: readonly AccountFunding[], tradesError: string | null, fundingError: string | null): AccountHistorySummary {
+function summarizeHistory(_venue: AccountVenue, trades: readonly AccountTrade[], funding: readonly AccountFunding[], tradesError: string | null, fundingError: string | null): AccountHistorySummary {
   const tradeCount = tradesError ? 0 : trades.length;
   const volumeUsd = tradesError ? 0 : trades.reduce((sum, item) => sum + item.notionalUsd, 0);
   const feeUsd = tradesError ? null : sumOptional(trades.map(item => item.feeUsd));
@@ -521,7 +526,7 @@ async function readLighterAuthed(
 export interface FetchHistoryOptions {
   fetchImpl: FetchLike;
   signalFor: () => AbortSignal;
-  venue: KeyVenue;
+  venue: AccountVenue;
   accounts: DexAccounts;
   now: number;
   marketNames?: ReadonlyMap<number, string>;
@@ -539,15 +544,16 @@ function maxRawTs(list: readonly unknown[]): number | null {
 
 export async function fetchAccountHistory({ fetchImpl, signalFor, venue, accounts, now, marketNames, authToken }: FetchHistoryOptions): Promise<AccountHistorySnapshot> {
   const cutoff = now - ACCOUNT_HISTORY_WINDOW_MS;
-  if (venue === 'entropy') {
+  if (venue === 'entropy' || venue === 'xyz') {
     const account = accounts.entropy;
     if (!account) throw new Error('没有配置账户');
+    const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     const fetchFills = async (): Promise<{ trades: AccountTrade[]; truncated: boolean }> => {
       const byId = new Map<string, AccountTrade>();
       let cursorStart = cutoff, truncated = false;
       for (let page = 0; page < MAX_ENTROPY_PAGES; page++) {
         const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), ACCOUNT_LIMIT, {}, { type: 'userFillsByTime', user: account.address, startTime: cursorStart, endTime: now });
-        const parsed = parseEntropyTrades(raw);
+        const parsed = parseEntropyTrades(raw, dex, venue);
         for (const item of parsed) if (item.at >= cutoff && item.at <= now + 60_000) byId.set(item.id, item);
         const list = raw as unknown[];
         if (list.length < ENTROPY_FILLS_PAGE) break;
@@ -562,7 +568,7 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
       let cursorStart = cutoff, truncated = false;
       for (let page = 0; page < MAX_ENTROPY_PAGES; page++) {
         const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), ACCOUNT_LIMIT, {}, { type: 'userFunding', user: account.address, startTime: cursorStart, endTime: now });
-        const parsed = parseEntropyFunding(raw);
+        const parsed = parseEntropyFunding(raw, dex, venue);
         for (const item of parsed) if (item.at >= cutoff && item.at <= now + 60_000) byId.set(item.id, item);
         const list = raw as unknown[];
         if (list.length < ENTROPY_FUNDING_PAGE) break;
@@ -590,7 +596,7 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
       pnlSeries,
       pnlError,
       authRequired: false,
-      summary: summarizeHistory('entropy', allTrades, allFunding, tradesError, fundingError),
+      summary: summarizeHistory(venue, allTrades, allFunding, tradesError, fundingError),
     };
   }
 

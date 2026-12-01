@@ -23,13 +23,14 @@ export interface SymbolParams {
   directions: Direction[];
 }
 /** 各场所手续费的手动值（基点，每次成交）；null 表示按场所目录（Var 为 0，Lighter 取目录的吃单费率，Entropy 按部署方系数算）。 */
-export const FEE_FIELDS = { var: 'varFeeBps', rh: 'rhFeeBps', lighter: 'lighterFeeBps', entropy: 'entropyFeeBps' } as const satisfies Record<VenueId, string>;
+export const FEE_FIELDS = { var: 'varFeeBps', rh: 'rhFeeBps', lighter: 'lighterFeeBps', entropy: 'entropyFeeBps', xyz: 'xyzFeeBps' } as const satisfies Record<VenueId, string>;
 export interface GlobalParams {
   /** 基线窗口（小时）。 */ windowHours: number;
   /** 基线最少样本数（按每分钟一个计；两腿都是行情流的配对每分钟只计一个）。 */ minSamples: number;
   /** 每次成交的滑点（基点，每条腿每次各计一次）。 */ slippageBps: number;
   varFeeBps: number | null; rhFeeBps: number | null; lighterFeeBps: number | null;
   /** Entropy 单边手续费（基点）：默认 0.2（往返 0.4，含返佣估算）；留空（null）按目录原始费率。 */ entropyFeeBps: number | null;
+  /** XYZ 单边手续费（基点）：留空（null）按目录原始费率（默认无高额官方返佣）。 */ xyzFeeBps: number | null;
   /** 在决策时逐腿核对实际成交报价的最大年龄（秒）。 */ maxQuoteAgeSec: number;
   /** 预期净利（偏离 − 出场 − 半个往返成本 − 四次成交的滑点与手续费，基点）低于这个数不开仓。 */ minNetBps: number;
   maxOpenPositions: number;
@@ -39,7 +40,7 @@ export interface GlobalParams {
 }
 
 export const DEFAULT_SYMBOL: SymbolParams = { enabled: false, notionalUsd: 1000, entryBps: 15, exitBps: 0, stopBps: 60, maxHoldMinutes: 720, cooldownMinutes: 10, regimes: [...REGIMES], directions: [...DIRECTIONS] };
-export const DEFAULT_GLOBAL: GlobalParams = { windowHours: 24, minSamples: 120, slippageBps: 1, varFeeBps: null, rhFeeBps: null, lighterFeeBps: null, entropyFeeBps: 0.2, maxQuoteAgeSec: 30, minNetBps: 3, maxOpenPositions: 5, maxTotalNotionalUsd: 10_000, dailyLossLimitUsd: 100, paused: false };
+export const DEFAULT_GLOBAL: GlobalParams = { windowHours: 24, minSamples: 120, slippageBps: 1, varFeeBps: null, rhFeeBps: null, lighterFeeBps: null, entropyFeeBps: 0.2, xyzFeeBps: null, maxQuoteAgeSec: 30, minNetBps: 3, maxOpenPositions: 5, maxTotalNotionalUsd: 10_000, dailyLossLimitUsd: 100, paused: false };
 /** 一条腿的手续费：手动值优先，其次目录费率；都没有为 null（不开仓）。 */
 export const legFeeBps = (global: GlobalParams, venue: VenueId, catalogBps: number | null): number | null => global[FEE_FIELDS[venue]] ?? catalogBps;
 
@@ -93,7 +94,7 @@ export function readGlobalParams(value: unknown, base: GlobalParams = DEFAULT_GL
     windowHours: num(pick('windowHours'), 1, 24 * 30, '基线窗口', true),
     minSamples: num(pick('minSamples'), 10, 50_000, '基线最少样本', true),
     slippageBps: num(pick('slippageBps'), 0, 100, '滑点'),
-    varFeeBps: fee('var', 'Var '), rhFeeBps: fee('rh', 'Lighter RH '), lighterFeeBps: fee('lighter', 'Lighter '), entropyFeeBps: fee('entropy', 'Entropy '),
+    varFeeBps: fee('var', 'Var '), rhFeeBps: fee('rh', 'Lighter RH '), lighterFeeBps: fee('lighter', 'Lighter '), entropyFeeBps: fee('entropy', 'Entropy '), xyzFeeBps: fee('xyz', 'XYZ '),
     maxQuoteAgeSec: num(pick('maxQuoteAgeSec'), 5, 600, '报价时效', true),
     minNetBps: num(pick('minNetBps'), 0, 500, '最低预期净利'),
     maxOpenPositions: num(pick('maxOpenPositions'), 1, 100, '最多持仓数', true),
@@ -177,8 +178,10 @@ export function positionSpread(sample: Sample, position: Position): Spread | nul
   return targetSpread(sample, position, false)?.spread ?? null;
 }
 
+export interface DecideOverrides { entryBpsByDir?: Partial<Record<Direction, number>>; exitBpsByDir?: Partial<Record<Direction, number>> }
+
 /** 已有持仓：回归、止损、超时；没有持仓：按方向与偏离开仓。时段、报价时效与风控限制由调用方在开仓前另外判断。 */
-export function decide(sample: Sample, baseline: Baseline | null, params: SymbolParams, position: Position | null, spread = position ? positionSpread(sample, position) : spreadOf(sample, bucketOf(params.notionalUsd))): Decision {
+export function decide(sample: Sample, baseline: Baseline | null, params: SymbolParams, position: Position | null, spread = position ? positionSpread(sample, position) : spreadOf(sample, bucketOf(params.notionalUsd)), overrides?: DecideOverrides): Decision {
   if (!spread) return { kind: 'wait', reason: '该档位缺少可成交价格（100k 档需要两腿的完整盘口）' };
   if (position) {
     const { pnlBps } = markToMarket(position, spread);
@@ -186,7 +189,8 @@ export function decide(sample: Sample, baseline: Baseline | null, params: Symbol
     if (sample.t - position.openedAt >= params.maxHoldMinutes * 60_000) return { kind: 'close', reason: 'timeout', spread, deviation: baseline ? deviationToClose(position.direction, spread, baseline.median) : 0 };
     if (!baseline) return { kind: 'hold', deviation: null };
     const deviation = deviationToClose(position.direction, spread, baseline.median);
-    if (deviation <= params.exitBps) {
+    const exitBps = overrides?.exitBpsByDir?.[position.direction] ?? params.exitBps;
+    if (deviation <= exitBps) {
       // 出场价差成本护栏：盘口点差异常拉宽且按当前价差平仓仍浮亏时暂缓回归平仓（绝不拦截止损或超时）。
       const exitCost = spread.buyA - spread.sellA;
       if (exitCost > Math.max(15, 2.5 * Math.max(0, position.entryCostBps ?? 0)) && pnlBps < 0) return { kind: 'hold', deviation };
@@ -196,8 +200,10 @@ export function decide(sample: Sample, baseline: Baseline | null, params: Symbol
   }
   if (!baseline) return { kind: 'wait', reason: '基线样本不足' };
   const rich = spread.sellA - baseline.median, cheap = baseline.median - spread.buyA;
-  if (params.directions.includes('a_rich') && rich >= params.entryBps) return { kind: 'open', direction: 'a_rich', spread, deviation: rich };
-  if (params.directions.includes('a_cheap') && cheap >= params.entryBps) return { kind: 'open', direction: 'a_cheap', spread, deviation: cheap };
+  const richEntry = overrides?.entryBpsByDir?.a_rich ?? params.entryBps;
+  const cheapEntry = overrides?.entryBpsByDir?.a_cheap ?? params.entryBps;
+  if (params.directions.includes('a_rich') && rich >= richEntry) return { kind: 'open', direction: 'a_rich', spread, deviation: rich };
+  if (params.directions.includes('a_cheap') && cheap >= cheapEntry) return { kind: 'open', direction: 'a_cheap', spread, deviation: cheap };
   return { kind: 'hold', deviation: Math.max(rich, cheap) };
 }
 /**

@@ -1,7 +1,7 @@
 // DEX 价差页（docs/varlighter.md 第 10 节、docs/dexspread.md 第 7 节）不依赖 DOM 的部分：读数格式、总览排序、参数表单到请求的转换、
 // 配对键与场所名、手动配对的表单、走势图的行数据。由 web/test/varlighter-form.test.mjs 覆盖。
 import type { KeyVenue } from '../../../src/dex/keys.ts';
-import type { AccountFunding, AccountTrade } from '../../../src/varlighter/accounts.ts';
+import type { AccountFunding, AccountTrade, AccountVenue } from '../../../src/varlighter/accounts.ts';
 import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
@@ -13,22 +13,22 @@ export const VARLIGHTER_BASE = '/api/varlighter';
 export const VAR_QUOTE_LABELS: Record<VarPriceSource, string> = { token: '按量询价', '0': '公开一档', '1k': '公开 1 千美元档', '100k': '公开 10 万美元档', interpolated: '公开深度插值', mixed: '公开买卖盘分别取价' };
 export type { VarLighterTab };
 export const VARLIGHTER_TABS: readonly { id: VarLighterTab; label: string }[] = [
-  { id: 'overview', label: '价差总览' }, { id: 'detail', label: '标的详情' }, { id: 'accounts', label: '账户资产' }, { id: 'ready', label: '实盘准备' }, { id: 'lead', label: '领先测速' }, { id: 'order-bench', label: '下单测速' },
+  { id: 'overview', label: '价差总览' }, { id: 'arb', label: '自适应套利' }, { id: 'detail', label: '标的详情' }, { id: 'accounts', label: '账户资产' }, { id: 'ready', label: '实盘准备' }, { id: 'lead', label: '领先测速' }, { id: 'order-bench', label: '下单测速' },
 ];
 /** 详情页地址里的是配对键「场所:代码|场所:代码[@乘数]」：冒号、竖线与 @ 在地址片段里合法，保留原样便于阅读。 */
 export const varLighterHref = (tab: VarLighterTab, key?: string | null): string =>
   tab === 'overview' ? '#/varlighter' : tab === 'detail' ? `#/varlighter/detail${key ? `/${encodeURIComponent(key).replace(/%3A/g, ':').replace(/%7C/g, '|').replace(/%40/g, '@')}` : ''}` : `#/varlighter/${tab}`;
 /** 场所（与 src/varlighter/model.ts 的 VENUE_IDS、VENUE_NAMES、VENUE_SHORT 一致；页面不引入后端模块的值）。 */
 export const VENUE_OPTIONS: readonly { id: VenueId; label: string; short: string }[] = [
-  { id: 'var', label: 'Var', short: 'Var' }, { id: 'rh', label: 'Lighter RH', short: 'RH' }, { id: 'lighter', label: 'Lighter', short: '主网' }, { id: 'entropy', label: 'Entropy', short: 'Entropy' },
+  { id: 'var', label: 'Var', short: 'Var' }, { id: 'rh', label: 'Lighter RH', short: 'RH' }, { id: 'lighter', label: 'Lighter', short: '主网' }, { id: 'entropy', label: 'Entropy', short: 'Entropy' }, { id: 'xyz', label: 'XYZ', short: 'XYZ' },
 ];
 export const venueShort = (venue: VenueId): string => VENUE_OPTIONS.find(item => item.id === venue)?.short ?? venue;
 export const venueLabel = (venue: VenueId): string => VENUE_OPTIONS.find(item => item.id === venue)?.label ?? venue;
 /** 自动配对的场所组合（与 model.ts 的 COMBOS 同序）。 */
-export const COMBO_OPTIONS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy'];
+export const COMBO_OPTIONS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz'];
 export const comboLabel = (combo: Combo): string => { const [a, b] = combo.split('|') as [VenueId, VenueId]; return `${venueLabel(a)} ↔ ${venueLabel(b)}`; };
 export const comboShort = (combo: Combo): string => { const [a, b] = combo.split('|') as [VenueId, VenueId]; return `${venueShort(a)}↔${venueShort(b)}`; };
-const LEG = /^(var|rh|lighter|entropy):([A-Za-z0-9._-]{1,24})$/;
+const LEG = /^(var|rh|lighter|entropy|xyz):([A-Za-z0-9._-]{1,24})$/;
 /** 配对键拆成两腿：用于成交、持仓等只带配对键的记录；认不出时 a、b 为 null。 */
 export function pairLabel(key: string): { symbol: string; a: VenueId | null; b: VenueId | null; short: string; ratio: number } {
   const [body = '', ratioText] = key.split('@');
@@ -266,6 +266,7 @@ export const GLOBAL_FIELDS: readonly NumberField<Exclude<keyof GlobalParams, 'pa
   { key: 'rhFeeBps', label: 'Lighter RH 手续费', min: 0, max: 100, unit: '基点', optional: true, hint: '留空按目录费率' },
   { key: 'lighterFeeBps', label: 'Lighter 主网手续费', min: 0, max: 100, unit: '基点', optional: true, hint: '留空按目录费率' },
   { key: 'entropyFeeBps', label: 'Entropy 手续费', min: 0, max: 100, unit: '基点', optional: true, hint: '单边每次成交；默认 0.2（往返 0.4，含返佣估算）；留空按目录原始费率' },
+  { key: 'xyzFeeBps', label: 'XYZ 手续费', min: 0, max: 100, unit: '基点', optional: true, hint: 'HIP-3 xyz 单边每次成交；留空按目录费率（growthMode 下含费率折扣）' },
   { key: 'maxQuoteAgeSec', label: '报价时效上限', min: 5, max: 600, integer: true, unit: '秒', hint: '收到时较慢一腿的报价已过去的时间，超过不开仓' },
   { key: 'minNetBps', label: '最低预期净利', min: 0, max: 500, unit: '基点', hint: '偏离 − 出场 − 半个往返买卖价差 − 滑点与手续费，低于这个数不开仓' },
   { key: 'maxOpenPositions', label: '最多持仓数', min: 1, max: 100, integer: true, unit: '笔', hint: '实盘持仓（含开仓中、平仓中）合计' },
@@ -282,9 +283,12 @@ export function symbolForm(params: SymbolParams): SymbolForm {
   for (const field of SYMBOL_FIELDS) form[field.key] = text(params[field.key]);
   return form;
 }
-export function globalForm(params: GlobalParams): GlobalForm {
+/** 服务端当前认识的全局参数字段（旧服务端不含 xyzFeeBps 时不渲染也不提交，防止 unknown-key 拒绝）。 */
+export const globalFields = (params: Partial<GlobalParams>): readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] =>
+  GLOBAL_FIELDS.filter(field => field.key !== 'xyzFeeBps' || params[field.key] !== undefined);
+export function globalForm(params: Partial<GlobalParams> & Pick<GlobalParams, 'paused'>): GlobalForm {
   const form = { paused: params.paused } as GlobalForm;
-  for (const field of GLOBAL_FIELDS) form[field.key] = text(params[field.key]);
+  for (const field of GLOBAL_FIELDS) form[field.key] = params[field.key] === undefined ? '' : text(params[field.key]!);
   return form;
 }
 
@@ -311,9 +315,12 @@ export function symbolRequest(form: SymbolForm): Parsed<SymbolParams> {
   if (!out.directions.length) return { ok: false, error: '至少选择一个方向' };
   return { ok: true, value: out };
 }
-export function globalRequest(form: GlobalForm): Parsed<GlobalParams> {
+export function globalRequest(
+  form: GlobalForm,
+  fields: readonly NumberField<Exclude<keyof GlobalParams, 'paused'>>[] = GLOBAL_FIELDS,
+): Parsed<GlobalParams> {
   const out = { paused: form.paused } as GlobalParams;
-  for (const field of GLOBAL_FIELDS) {
+  for (const field of fields) {
     const parsed = readNumber(field, form[field.key]);
     if (!parsed.ok) return parsed;
     (out as unknown as Record<string, number | null>)[field.key] = parsed.value;
@@ -457,12 +464,13 @@ export function customPairRequest(form: CustomPairForm, existing: readonly strin
 }
 
 // ---- 账户资产 ----
-export type AccountVenueFilter = KeyVenue | 'all';
+export type AccountVenueFilter = AccountVenue | 'all';
 export const ACCOUNT_VENUE_FILTERS: readonly { id: AccountVenueFilter; label: string }[] = [
   { id: 'all', label: '全部场所' },
   { id: 'lighter', label: 'Lighter 主网' },
   { id: 'rh', label: 'Lighter RH' },
   { id: 'entropy', label: 'Entropy' },
+  { id: 'xyz', label: 'XYZ' },
 ];
 
 export const filterAccountPositions = (positions: readonly VenuePositionView[], filter: AccountVenueFilter): VenuePositionView[] =>
@@ -501,7 +509,9 @@ export function selectedVenuePnlCurve(
   if (!venue) return null;
   return {
     points: venue.pnlCurve.map(item => ({ t: item.at, value: item.pnlUsd })),
-    title: venue.venue === 'entropy' ? 'Entropy 累计交易净盈亏（含资金费与手续费）' : `${venue.name} 每日交易盈亏`,
+    title: venue.venue === 'entropy' || venue.venue === 'xyz'
+      ? `${venue.name} 累计交易净盈亏（含资金费与手续费）`
+      : `${venue.name} 每日交易盈亏`,
     error: venue.pnlError,
     currency: venue.collateralAsset,
   };

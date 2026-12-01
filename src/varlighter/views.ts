@@ -2,7 +2,8 @@
 // 页面按这些类型读取；不引用 node 模块，前端类型检查可以直接导入。
 import type { KeyVenue } from '../dex/keys.ts';
 import type { CurveCoverage, EquityPoint } from './account-curves.ts';
-import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade } from './accounts.ts';
+import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade, AccountVenue } from './accounts.ts';
+import type { AdaptiveSnapshot, ArbConfig, ArbTelemetry } from './arb-adaptive.ts';
 import type { BacktestResult } from './backtest.ts';
 import type { ScalpResult } from './scalp.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
@@ -61,6 +62,8 @@ export interface PositionSummary {
   direction: Direction; openedAt: number; pnlBps: number | null;
   /** 开仓或估值使用估算价时为 true；缺估值返回 null，旧服务未提供该字段。 */
   estimated?: boolean | null;
+  /** 同配对并行多切片时的切片数与合计名义额（多于 1 笔时给出）。 */
+  clipCount?: number; openNotionalUsd?: number;
 }
 /**
  * 为什么没开仓（v0.114.0 起；只给已启用、当前没有实盘持仓的配对，其余为 null）：按引擎判断的顺序给出第一个挡住的原因，
@@ -207,7 +210,7 @@ export interface ReadinessView { now: number; items: ReadinessItem[]; ready: boo
 
 /** 账户资产页签（docs/dexspread.md 第 14 节）：交易所实时资产、持仓、成交记录、资金费与盈亏汇总（不含账户标识与私钥）。 */
 export interface VenuePositionView {
-  venue: KeyVenue;
+  venue: AccountVenue;
   venueName: string;
   collateralAsset: string;
   symbol: string;
@@ -226,12 +229,14 @@ export interface VenuePositionView {
 }
 
 export interface VenueAccountView {
-  venue: KeyVenue;
+  venue: AccountVenue;
   name: string;
   collateralAsset: string;
   configured: boolean;
   hasTradingKey: boolean;
   accountMode?: string | null;
+  /** Hyperliquid unifiedAccount 下 XYZ 与 Entropy 共用同一 USDC 池，页面提示且总计不重复计入。 */
+  sharedMarginWith?: 'entropy' | null;
   at: number | null;
   stale: boolean;
   error: string | null;
@@ -260,8 +265,8 @@ export interface VenueAccountView {
 export interface AccountsTotalsView {
   configured: number;
   fresh: number;
-  staleVenues: KeyVenue[];
-  errorVenues: KeyVenue[];
+  staleVenues: AccountVenue[];
+  errorVenues: AccountVenue[];
   complete: boolean;
   equityUsd: number | null;
   collateralUsd: number | null;
@@ -274,9 +279,9 @@ export interface AccountsTotalsView {
   volumeUsd30d: number;
   feeUsd30d: number | null;
   realizedPnlUsd30d: number | null;
-  realizedVenues: KeyVenue[];
+  realizedVenues: AccountVenue[];
   fundingUsd30d: number | null;
-  fundingVenues: KeyVenue[];
+  fundingVenues: AccountVenue[];
   liveTrades: number;
   liveNetUsd: number;
   liveTodayNetUsd: number;
@@ -711,4 +716,69 @@ export interface OrderBenchView {
   history: OrderBenchRunView[];
   pending: OrderBenchPendingView[];
   legacy?: OrderBenchLegacyView;
+}
+
+// ---- 自适应套利（#/varlighter/arb，docs/dexspread.md 第 37 节） ----
+export interface ArbCandidateView {
+  key: string;
+  symbol: string;
+  name: string;
+  a: LegRef & { growthMode: 'enabled' | 'disabled' | null; minQuote: number };
+  b: LegRef & { growthMode: 'enabled' | 'disabled' | null; minQuote: number };
+  ratio: number;
+  kind: AssetKind;
+  kindName: string;
+  identity: Identity;
+  eligible: boolean;
+  strategyEnabled: boolean;
+  liveSelected: boolean;
+  arbSelected: boolean;
+  regime: Regime;
+  sampleAt: number | null;
+  midBps: number | null;
+  sellABps: number | null;
+  buyABps: number | null;
+  richDeviation: number | null;
+  cheapDeviation: number | null;
+  bookCostBps: number | null;
+  feeRoundTripBps: number | null;
+  aFundingHourly: number | null;
+  bFundingHourly: number | null;
+  baseline: BaselineView | null;
+  adaptive: AdaptiveSnapshot | null;
+  telemetry: ArbTelemetry;
+  openClips: number;
+  openNotionalUsd: number;
+  openDirection: Direction | null;
+  gate: GateView | null;
+}
+
+export interface ArbSummaryView {
+  selectedPairs: number;
+  readyPairs: number;
+  openPositions: number;
+  openNotionalUsd: number;
+  todayNetUsd: number;
+  totalNetUsd: number;
+  trades: number;
+  wins: number;
+  fillRate: number | null;
+  singleLegRate: number | null;
+  ewmaSlippageBps: number | null;
+}
+
+export interface ArbView {
+  now: number;
+  config: ArbConfig;
+  liveOn: boolean;
+  liveHalt: string | null;
+  livePerTradeUsd: number;
+  liveSlippageBps: number;
+  hlAccountMode: string | null;
+  hlSharedMargin: boolean;
+  xyzComboEnabled: boolean;
+  summary: ArbSummaryView;
+  candidates: ArbCandidateView[];
+  regimeNames: Record<Regime, string>;
+  venueNames: Record<VenueId, string>;
 }

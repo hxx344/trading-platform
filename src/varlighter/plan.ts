@@ -1,6 +1,6 @@
 // 实盘下单预演（docs/varlighter.md 第 8 节、docs/dexspread.md 第 6 节）：按最新样本算出两腿将要提交的数量与限价，并核对各场所的
 // 最小数量、最小金额与精度。只生成计划，不签名、不发送；实盘（live.ts）用它定两腿的数量与第一腿的限价。
-import { VENUE_NAMES, bucketOf, isLive, spreadOf, type LegInfo, type PairInfo, type Sample, type VenueId } from './model.ts';
+import { VENUE_NAMES, bucketOf, hyperliquidCoinOf, isHyperliquidVenue, isLive, spreadOf, type LegInfo, type PairInfo, type Sample, type VenueId } from './model.ts';
 import type { Direction } from './strategy.ts';
 
 export interface PlanCheck { ok: boolean; label: string }
@@ -32,16 +32,16 @@ const CLOCK_SKEW_MS = 5_000;
 function legFields(leg: LegInfo, side: 'buy' | 'sell', qty: number, qtyText: string, limit: number, limitText: string, slip: number): Record<string, string | number | boolean> {
   const market = leg.market;
   if (leg.venue === 'var') return { underlying: leg.symbol, side, qty: qtyText, max_slippage: slip, order_type: 'market (RFQ)' };
-  if (leg.venue === 'entropy') return { coin: market.coin ?? `io:${leg.symbol}`, is_buy: side === 'buy', sz: qtyText, limit_px: limitText, order_type: 'limit', tif: 'Ioc', reduce_only: false };
+  if (isHyperliquidVenue(leg.venue)) return { coin: market.coin ?? hyperliquidCoinOf(leg.venue, leg.symbol), is_buy: side === 'buy', sz: qtyText, limit_px: limitText, order_type: 'limit', tif: 'Ioc', reduce_only: false };
   const sizeDecimals = market.sizeDecimals ?? 0, priceDecimals = market.priceDecimals ?? 0;
   return { market_index: market.id, base_amount: Math.round(qty * 10 ** sizeDecimals), price: Math.round(limit * 10 ** priceDecimals), is_ask: side === 'sell', order_type: 'LIMIT', time_in_force: 'IMMEDIATE_OR_CANCEL', reduce_only: false };
 }
 
-/** 带滑点保护的限价（数值与按精度写出的文本）：买单向上、卖单向下取整；Entropy 先取 5 位有效数字。 */
+/** 带滑点保护的限价（数值与按精度写出的文本）：买单向上、卖单向下取整；Hyperliquid 盘口先取 5 位有效数字。 */
 export function limitPrice(leg: LegInfo, side: 'buy' | 'sell', expected: number, slippageBps: number): [number, string] {
   const slip = slippageBps / 10_000, raw = side === 'buy' ? expected * (1 + slip) : expected * (1 - slip), decimals = leg.market.priceDecimals;
   if (leg.venue === 'var' || decimals === null) return [raw, raw.toPrecision(8)];
-  const rounded = roundTo(leg.venue === 'entropy' ? significant(raw, 5) : raw, decimals, side === 'buy');
+  const rounded = roundTo(isHyperliquidVenue(leg.venue) ? significant(raw, 5) : raw, decimals, side === 'buy');
   return [rounded, rounded.toFixed(decimals)];
 }
 
@@ -57,7 +57,7 @@ export function hedgeBound(direction: Direction, lead: 'a' | 'b', leadPrice: num
 }
 
 /** maxSlippageBps 与 legBSlippageBps 是 A 腿、B 腿的限价滑点；lead 是两腿都是限价簿时先下哪条（带 Var 腿的配对总是先下 Var）。 */
-export function orderPlan(pair: PairInfo, sample: Sample, direction: Direction, notionalUsd: number, maxSlippageBps: number, now: number, legBSlippageBps = maxSlippageBps, lead: 'a' | 'b' = 'a'): OrderPlan {
+export function orderPlan(pair: PairInfo, sample: Sample, direction: Direction, notionalUsd: number, maxSlippageBps: number, now: number, legBSlippageBps = maxSlippageBps, lead: 'a' | 'b' = 'a', parallel = false): OrderPlan {
   const checks: PlanCheck[] = [], k = pair.ratio, aName = VENUE_NAMES[pair.a.venue], bName = VENUE_NAMES[pair.b.venue];
   const spread = spreadOf(sample, bucketOf(notionalUsd));
   const rich = direction === 'a_rich';
@@ -109,9 +109,13 @@ export function orderPlan(pair: PairInfo, sample: Sample, direction: Direction, 
   const firstText = firstLeg.venue === 'var' ? `1. Var 按询价成交 ${verb(firstLeg.side)} ${firstLeg.qty}，成交价劣于 ${firstLeg.limit} 即放弃本次机会` : `1. ${firstName} 下 IOC 限价单 ${verb(firstLeg.side)} ${firstLeg.qty}，限价 ${firstLeg.limit}，未成交即放弃本次机会`;
   return {
     symbol: pair.key, direction, notionalUsd, at: sample.t, legs, checks, ready: checks.every(check => check.ok),
-    sequence: [
+    sequence: parallel ? [
+      `1. 同时向 ${aName}（IOC ${verb(legs[0].side)} ${legs[0].qty}，限价 ${legs[0].limit}）与 ${bName}（IOC ${verb(legs[1].side)} ${legs[1].qty}，限价 ${legs[1].limit}）并发下单`,
+      `2. 两腿都在交易所立刻撮合（0 挂单）；任一腿少成交或未成时，按对冲重试与多余仓位回补规则自动处理`,
+      `3. 平仓时两腿同时下只减仓（reduce_only）的 IOC 限价单`,
+    ] : [
       firstText,
-      `2. 按 ${firstName} 实际成交数量${k === 1 ? '' : `（× 乘数 ${k}）`}在 ${secondName}${isLive(secondLeg.venue) && pair[second === 0 ? 'a' : 'b'].venue !== 'entropy' ? `（市场 ${pair[second === 0 ? 'a' : 'b'].market.id}）` : ''} 下 IOC 限价单 ${verb(secondLeg.side)}，限价 ${secondLeg.limit}`,
+      `2. 按 ${firstName} 实际成交数量${k === 1 ? '' : `（× 乘数 ${k}）`}在 ${secondName}${isLive(secondLeg.venue) && !isHyperliquidVenue(pair[second === 0 ? 'a' : 'b'].venue) ? `（市场 ${pair[second === 0 ? 'a' : 'b'].market.id}）` : ''} 下 IOC 限价单 ${verb(secondLeg.side)}，限价 ${secondLeg.limit}`,
       `3. ${secondName} 未成交或部分成交：在时限内按同一限价重试，仍没补齐的数量在 ${firstName} 反向平掉，记一次单腿事件；连续两次单腿暂停该配对`,
       `4. 平仓时两腿同时下只减仓（reduce_only）的 IOC 限价单`,
     ],

@@ -15,23 +15,27 @@ export const KIND_NAMES: Record<AssetKind, string> = { equity: '美股', etf: 'E
  * 场所：Var（Variational Omni，每分钟拉一次公开报价，报价自带时刻）；Lighter RH 链与 Lighter 主网（两套独立的账户、目录与行情流）；
  * Entropy（Hyperliquid HIP-3 的 `io` 市场）。后三个是实时行情流（live），Var 是轮询（polled）。
  */
-export type VenueId = 'var' | 'rh' | 'lighter' | 'entropy';
-export const VENUE_IDS: readonly VenueId[] = ['var', 'rh', 'lighter', 'entropy'];
+export type VenueId = 'var' | 'rh' | 'lighter' | 'entropy' | 'xyz';
+export const VENUE_IDS: readonly VenueId[] = ['var', 'rh', 'lighter', 'entropy', 'xyz'];
 /** 有实时行情流的场所（Var 之外）。 */
 export type LiveVenue = Exclude<VenueId, 'var'>;
-export const LIVE_VENUES: readonly LiveVenue[] = ['rh', 'lighter', 'entropy'];
-export const VENUE_NAMES: Record<VenueId, string> = { var: 'Var', rh: 'Lighter RH', lighter: 'Lighter', entropy: 'Entropy' };
-export const VENUE_SHORT: Record<VenueId, string> = { var: 'Var', rh: 'RH', lighter: '主网', entropy: 'Entropy' };
+export const LIVE_VENUES: readonly LiveVenue[] = ['rh', 'lighter', 'entropy', 'xyz'];
+export type HyperliquidVenue = 'entropy' | 'xyz';
+export const isHyperliquidVenue = (venue: VenueId): venue is HyperliquidVenue => venue === 'entropy' || venue === 'xyz';
+export const hyperliquidDexOf = (venue: HyperliquidVenue): 'io' | 'xyz' => venue === 'xyz' ? 'xyz' : 'io';
+export const hyperliquidCoinOf = (venue: HyperliquidVenue, symbol: string): string => `${hyperliquidDexOf(venue)}:${symbol}`;
+export const VENUE_NAMES: Record<VenueId, string> = { var: 'Var', rh: 'Lighter RH', lighter: 'Lighter', entropy: 'Entropy', xyz: 'XYZ' };
+export const VENUE_SHORT: Record<VenueId, string> = { var: 'Var', rh: 'RH', lighter: '主网', entropy: 'Entropy', xyz: 'XYZ' };
 export const isLive = (venue: VenueId): venue is LiveVenue => venue !== 'var';
 /** 兼容旧接口：v0.87.0 以前只有 Var 对两个 Lighter 场所，`Venue` 指 Lighter 一侧。 */
 export type Venue = 'rh' | 'lighter';
 
 /**
  * 自动配对的场所组合「A|B」：两个场所里同代码的永续自动成对（A 在前）。默认开 Var 对 RH、主网、Entropy 与主网对 Entropy；
- * RH 对主网、RH 对 Entropy 可在实盘准备页打开（docs/dexspread.md 第 4 节）。
+ * RH 对主网、RH 对 Entropy、XYZ 对 Entropy、主网对 XYZ 可在实盘准备页或自适应套利页打开（docs/dexspread.md 第 4、37 节）。
  */
-export type Combo = 'var|rh' | 'var|lighter' | 'var|entropy' | 'rh|lighter' | 'rh|entropy' | 'lighter|entropy';
-export const COMBOS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy'];
+export type Combo = 'var|rh' | 'var|lighter' | 'var|entropy' | 'rh|lighter' | 'rh|entropy' | 'lighter|entropy' | 'xyz|entropy' | 'lighter|xyz';
+export const COMBOS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz'];
 export const DEFAULT_COMBOS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'lighter|entropy'];
 export const comboVenues = (combo: Combo): [VenueId, VenueId] => combo.split('|') as [VenueId, VenueId];
 export const comboName = (combo: Combo): string => comboVenues(combo).map(venue => VENUE_NAMES[venue]).join(' ↔ ');
@@ -249,18 +253,23 @@ export const lighterMarket = (venue: Venue, market: RhMarket): MarketSpec => ({
 });
 
 /**
- * Entropy（Hyperliquid HIP-3 `io`）目录与市场状态：`metaAndAssetCtxs`（dex=io）返回 [meta, ctxs]。下架的、抵押不是 USDC（collateralToken 0）的不收。
+ * Hyperliquid HIP-3（`io` Entropy / `xyz` XYZ）目录与市场状态：`metaAndAssetCtxs`（dex=io|xyz）返回 [meta, ctxs]。
+ * 下架的、抵押不是 USDC（collateralToken 0）的不收。
  * 手续费按 src/vendor/perpetual-additional-exchanges.mjs 同样的算法（API 基础档 4.5 基点 × 部署方系数 × 增长模式），字段缺失时为 null（不开仓）。
  */
-export function parseEntropyMarkets(input: unknown): MarketSpec[] {
-  if (!Array.isArray(input) || input.length !== 2) throw new Error('Entropy 目录格式无效');
+export function parseHyperliquidMarkets(input: unknown, venue: HyperliquidVenue = 'entropy'): MarketSpec[] {
+  const label = venue === 'xyz' ? 'XYZ' : 'Entropy';
+  const dex = hyperliquidDexOf(venue);
+  if (!Array.isArray(input) || input.length !== 2) throw new Error(`${label} 目录格式无效`);
   const meta = object(input[0]), contexts = input[1];
-  if (!meta || !Array.isArray(meta.universe) || !Array.isArray(contexts)) throw new Error('Entropy 目录格式无效');
-  if (meta.collateralToken !== 0) throw new Error('Entropy 抵押资产发生变化');
+  if (!meta || !Array.isArray(meta.universe) || !Array.isArray(contexts)) throw new Error(`${label} 目录格式无效`);
+  if (meta.collateralToken !== 0) throw new Error(`${label} 抵押资产发生变化`);
+  const coinRe = new RegExp(`^${dex}:[A-Za-z0-9._-]{1,24}$`);
+  const prefixLen = dex.length + 1;
   const result: MarketSpec[] = [];
   meta.universe.slice(0, 500).forEach((raw, index) => {
     const item = object(raw), context = object(contexts[index]);
-    if (!item || item.isDelisted === true || typeof item.name !== 'string' || !/^io:[A-Za-z0-9._-]{1,24}$/.test(item.name)) return;
+    if (!item || item.isDelisted === true || typeof item.name !== 'string' || !coinRe.test(item.name)) return;
     const sizeDecimals = item.szDecimals;
     if (!Number.isInteger(sizeDecimals) || (sizeDecimals as number) < 0 || (sizeDecimals as number) > 12) return;
     const scale = decimal(item.deployerFeeScale), growth = item.growthMode;
@@ -269,7 +278,7 @@ export function parseEntropyMarkets(input: unknown): MarketSpec[] {
     const takerFeeBps = known ? 4.5 * (scale < 1 ? 1 + scale : 2 * scale) * (growthMode === 'enabled' ? 0.1 : 1) : null;
     const funding = decimal(context?.funding);
     result.push({
-      venue: 'entropy', symbol: item.name.slice(3), name: '', id: index, coin: item.name, mark: positive(context?.markPx), index: positive(context?.oraclePx),
+      venue, symbol: item.name.slice(prefixLen), name: '', id: index, coin: item.name, mark: positive(context?.markPx), index: positive(context?.oraclePx),
       fundingHourly: funding !== null && Math.abs(funding) < 1 ? funding : null,
       // Hyperliquid 永续价格最多 5 位有效数字、小数位不超过 6 − szDecimals。
       sizeDecimals: sizeDecimals as number, priceDecimals: Math.max(0, 6 - (sizeDecimals as number)), minBase: 0, minQuote: 10, takerFeeBps,
@@ -279,13 +288,16 @@ export function parseEntropyMarkets(input: unknown): MarketSpec[] {
   return result;
 }
 
+export const parseEntropyMarkets = (input: unknown): MarketSpec[] => parseHyperliquidMarkets(input, 'entropy');
+
 /** 两腿标记价（B 按乘数折算）的差距，基点；任一边没有标记价为 null。 */
 export function gapOf(a: MarketSpec, b: MarketSpec, ratio: number): number | null {
   return a.mark && b.mark ? (a.mark / (ratio * b.mark) - 1) * 10_000 : null;
 }
-/** 自动配对的规格身份：价差超过 5% 规格不同；已核对表里的、且 Entropy 一侧是每股合约的为已核对；其余待确认。 */
+/** 自动配对的规格身份：价差超过 5% 规格不同；已核对表里的、且 Entropy 一侧是每股合约（不含尚未逐一核对的 XYZ）为已核对；其余待确认。 */
 export function autoIdentity(symbol: string, a: MarketSpec, b: MarketSpec, gapBps: number | null): Identity {
   if (gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS) return 'mismatch';
+  if (a.venue === 'xyz' || b.venue === 'xyz') return 'review';
   const entropy = a.venue === 'entropy' || b.venue === 'entropy';
   return KNOWN_KINDS[symbol] && (!entropy || ENTROPY_SHARES.has(symbol)) ? 'verified' : 'review';
 }

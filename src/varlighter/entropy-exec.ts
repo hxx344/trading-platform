@@ -171,6 +171,8 @@ export class EntropyExecStream {
       this.pending.set(id, entry);
       signal.addEventListener('abort', onAbort, { once: true });
       try {
+        signal.throwIfAborted();
+        if (settled) return;
         beforeSend?.();
         signal.throwIfAborted();
         if (settled) return;

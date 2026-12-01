@@ -13,6 +13,7 @@ import type { OrphanRow, PositionSummary, StateRow, StateView, VenueStatus } fro
 import { Badge, Metric, useWrite } from './parts.tsx';
 import { RecordingPanel } from './RecordingPanel.tsx';
 import { VarLighterAccounts } from './VarLighterAccounts.tsx';
+import { VarLighterArb } from './VarLighterArb.tsx';
 import { VarLighterDetail } from './VarLighterDetail.tsx';
 import { VarLighterLead } from './VarLighterLead.tsx';
 import { VarLighterOrderBench } from './VarLighterOrderBench.tsx';
@@ -38,7 +39,7 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
   const failure = readFailure(live);
   return <div className="vl-page" data-varlighter>
     <header className="wb-heading"><div><h1>DEX 价差</h1>
-      <p>比较同一资产在 Var、Lighter RH、Lighter 主网与 Entropy 上的价格。价差明显偏离平时水平时开仓，回到平时水平后平仓；实盘打开并勾选的配对在两个交易所下真实订单。</p></div>
+      <p>比较同一资产在 Var、Lighter RH、Lighter 主网、Entropy 与 XYZ 上的价格。价差明显偏离平时水平时开仓，回到平时水平后平仓；实盘打开并勾选的配对在两个交易所下真实订单。</p></div>
       {data ? <Sources view={data} /> : null}</header>
     <nav className="vl-tabs" aria-label="DEX 价差页签">
       {VARLIGHTER_TABS.map(item => <a key={item.id} href={varLighterHref(item.id, item.id === 'detail' ? symbol : null)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
@@ -47,11 +48,12 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
     {!data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
-        : tab === 'detail' ? <VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />
-          : tab === 'accounts' ? <VarLighterAccounts onExpired={onExpired} />
-            : tab === 'lead' ? <VarLighterLead onExpired={onExpired} />
-              : tab === 'order-bench' ? <VarLighterOrderBench onExpired={onExpired} />
-                : <VarLighterReady view={data} onChanged={live.refresh} onExpired={onExpired} />}
+        : tab === 'arb' ? <VarLighterArb stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />
+          : tab === 'detail' ? <VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />
+            : tab === 'accounts' ? <VarLighterAccounts onExpired={onExpired} />
+              : tab === 'lead' ? <VarLighterLead onExpired={onExpired} />
+                : tab === 'order-bench' ? <VarLighterOrderBench onExpired={onExpired} />
+                  : <VarLighterReady view={data} onChanged={live.refresh} onExpired={onExpired} />}
   </div>;
 }
 
@@ -222,7 +224,7 @@ function EnableCell({ row, now, busy, onToggle }: EnableProps) {
     <label className={`vl-check${row.enabled ? ' on' : ''}`} title={hint}>
       <input type="checkbox" checked={row.enabled} disabled={busy || locked} onChange={event => onToggle(row, event.target.checked)} aria-label={`${row.symbol} ${venueShort(row.a.venue)}↔${venueShort(row.b.venue)} 策略`} />
       {row.enabled ? '已启用' : '启用'}</label>
-    {row.enabled && row.auto ? <Badge tone={row.autoPending ? 'warn' : 'info'}>自动</Badge> : null}{row.position ? <Badge tone={row.position.state === 'stuck' ? 'bad' : 'info'}>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'}</Badge> : null}
+    {row.enabled && row.auto ? <Badge tone={row.autoPending ? 'warn' : 'info'}>自动</Badge> : null}{row.position ? <Badge tone={row.position.state === 'stuck' ? 'bad' : 'info'}>{row.position.state && row.position.state !== 'open' ? LIVE_STATE_LABELS[row.position.state] : '持仓'}{row.position.clipCount && row.position.clipCount > 1 ? ` ×${row.position.clipCount}` : ''}</Badge> : null}
     {row.position ? <small title={directionLabel(row.position.direction, row.a.venue, row.b.venue)}>{directionShort(row.position.direction, row.a.venue)} · {positionPnl(row.position) ?? '—'}</small>
       : row.enabled && row.autoPending ? <small className="vl-warn">样本不足，暂不开仓</small>
         : row.enabled && row.cooldownUntil ? <small>冷却至 {clockOrDate(row.cooldownUntil, now)}</small> : locked ? <small>{row.identity === 'mismatch' ? '规格不同' : '规格待确认'}</small> : null}

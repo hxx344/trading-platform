@@ -1,7 +1,8 @@
 // 单标的回测（docs/varlighter.md 第 6 节）：用已采集的对齐样本按时间重放，与模拟盘同一套基线、开平仓与风控规则。
 // 基线在每个样本判断之后才把该样本计入，不看未来；from 之前的样本只用来预热基线。
-import { bothLive, upgradeKey, type AssetKind, type Sample, type VarPriceSource } from './model.ts';
-import { BaselineTracker, LIVE_BASELINE_GAP_MS } from './stats.ts';
+import { computeAdaptiveParams, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { bothLive, parsePairKey, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Sample, type VarPriceSource, type VenueId } from './model.ts';
+import { BaselineTracker, LIVE_BASELINE_GAP_MS, symbolStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 
 export interface BacktestSummary {
@@ -40,9 +41,45 @@ export function chartEquity(points: BacktestResult['equity'], limit = 1000) {
   return result;
 }
 
-/** fees：两腿手续费（手动值或场所目录费率）；取不到时为 null，回测照常判断但每次开仓都记「手续费未知」。 */
-export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<Sample>, from: number, to: number, params: SymbolParams, global: GlobalParams, fees: LegFees | null): BacktestResult {
-  const tracker = new BaselineTracker(kind, global.windowHours * 3_600_000, global.minSamples, bothLive(symbol) ? LIVE_BASELINE_GAP_MS : 0);
+export interface AdaptiveBacktestMeta {
+  aGrowthMode?: 'enabled' | 'disabled' | null;
+  bGrowthMode?: 'enabled' | 'disabled' | null;
+  aMinQuote?: number;
+  bMinQuote?: number;
+}
+
+function syntheticPair(symbol: string, kind: AssetKind, meta?: AdaptiveBacktestMeta): PairInfo {
+  const parsed = parsePairKey(symbol);
+  const spec = (venue: VenueId, sym: string, minQuote: number, growthMode?: 'enabled' | 'disabled' | null): MarketSpec => ({
+    venue, symbol: sym, name: sym, id: 0, mark: null, index: null, fundingHourly: null,
+    sizeDecimals: 4, priceDecimals: 4, minBase: 0, minQuote, takerFeeBps: null,
+    ...(growthMode !== undefined && { growthMode }),
+  });
+  const a = parsed?.a ?? { venue: 'lighter' as VenueId, symbol };
+  const b = parsed?.b ?? { venue: 'entropy' as VenueId, symbol };
+  return {
+    key: symbol,
+    a: { ...a, market: spec(a.venue, a.symbol, meta?.aMinQuote ?? 10, meta?.aGrowthMode) },
+    b: { ...b, market: spec(b.venue, b.symbol, meta?.bMinQuote ?? 10, meta?.bGrowthMode) },
+    ratio: parsed?.ratio ?? 1, symbol, name: symbol, kind, identity: 'verified', gapBps: 0, custom: false, note: '',
+  };
+}
+
+function spacedWindow(samples: readonly Sample[], head: number, gapMs: number): Sample[] {
+  if (gapMs <= 0) return samples.slice(head);
+  const out: Sample[] = [];
+  let last = -Infinity;
+  for (let i = head; i < samples.length; i++) {
+    const s = samples[i]!;
+    if (s.t - last >= gapMs) { out.push(s); last = s.t; }
+  }
+  return out;
+}
+
+/** fees：两腿手续费（手动值或场所目录费率）；取不到时为 null，回测照常判断但每次开仓都记「手续费未知」。adaptive 给出时严格按时间向前做自适应参数重算。 */
+export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<Sample>, from: number, to: number, params: SymbolParams, global: GlobalParams, fees: LegFees | null, adaptive?: ArbConfig, meta?: AdaptiveBacktestMeta): BacktestResult {
+  const livePair = bothLive(symbol), gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
+  const tracker = new BaselineTracker(kind, global.windowHours * 3_600_000, global.minSamples, gapMs);
   const costs = { slippageBps: global.slippageBps, aFeeBps: fees?.aFeeBps ?? 0, bFeeBps: fees?.bFeeBps ?? 0 };
   const effective: SymbolParams = { ...params, enabled: true }, settings: GlobalParams = { ...global, paused: false };
   const trades: ClosedTrade[] = [], equity: { t: number; net: number }[] = [];
@@ -51,8 +88,27 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
   let day = -1, dayNet = 0, sequence = 0;
   let alignedSamples = 0, alignedOpens = 0, unknownDecisionSamples = 0;
   let last: Sample | null = null;
+
+  // 自适应回测状态（只在 adaptive 传入时使用；保持纯因果，严格使用当前样本之前已到达的历史）。
+  const pair = adaptive ? syntheticPair(symbol, kind, meta) : null;
+  const historyWindow: Sample[] = [];
+  let historyHead = 0;
+  const statsWindowMs = Math.min(global.windowHours, 72) * 3_600_000;
+  const openClips: { pos: Position; exitBps: number; stopBps: number; maxHoldMinutes: number }[] = [];
+  const telemetryRecords: ArbTelemetryPosition[] = [];
+  let cachedAdaptive: AdaptiveSnapshot | null = null;
+  let lastAdaptiveAt = -Infinity;
+
   for (const sample of samples) {
     if (sample.t > to) break;
+    if (adaptive) {
+      const cutoff = sample.t - statsWindowMs;
+      while (historyHead < historyWindow.length && historyWindow[historyHead]!.t < cutoff) historyHead++;
+      if (historyHead > 2048 && historyHead * 2 > historyWindow.length) {
+        historyWindow.splice(0, historyHead);
+        historyHead = 0;
+      }
+    }
     if (sample.t >= from) {
       counted++;
       if (sample.captureKind === 'aligned') alignedSamples++;
@@ -61,31 +117,127 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
       if (today !== day) { day = today; dayNet = 0; }
       const baseline = tracker.value(sample.regime, sample.t);
       if (baseline) evaluated++;
-      const decision = decide(sample, baseline, effective, position);
-      if (decision.kind === 'close' && position) {
-        const trade = closePosition(position, sample.t, closeSpread(sample, position) ?? decision.spread, decision.reason, settings, fundingEstimate(position, sample.t, sample.aFunding, sample.bFunding));
-        trades.push(trade);
-        cumulative += trade.netUsd; dayNet += trade.netUsd;
-        peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
-        equity.push({ t: sample.t, net: cumulative });
-        position = null;
-        cooldownUntil = sample.t + params.cooldownMinutes * 60_000;
-      } else if (decision.kind === 'open' && baseline) {
-        const confirmed = confirmOpen(sample, baseline, effective, decision, settings.maxQuoteAgeSec);
-        const reason = typeof confirmed === 'string' ? confirmed : openBlocker(sample, effective, settings, {
-          openPositions: 0, openNotionalUsd: 0, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: baseline.fallback, ...openEconomics(confirmed, effective, costs, confirmed.spread.varSource === 'token' ? decision : undefined) });
-        if (reason) blocked[reason] = (blocked[reason] ?? 0) + 1;
-        else if (typeof confirmed !== 'string') {
-          position = openPosition(`bt-${++sequence}`, sample, effective, confirmed, baseline, costs);
-          if (sample.captureKind === 'aligned') alignedOpens++;
+
+      if (adaptive && pair) {
+        for (let i = openClips.length - 1; i >= 0; i--) {
+          const clip = openClips[i]!;
+          const clipParams: SymbolParams = { ...effective, exitBps: clip.exitBps, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
+          const closeDec = decide(sample, baseline, clipParams, clip.pos);
+          if (closeDec.kind === 'close') {
+            const trade = closePosition(clip.pos, sample.t, closeSpread(sample, clip.pos) ?? closeDec.spread, closeDec.reason, settings, fundingEstimate(clip.pos, sample.t, sample.aFunding, sample.bFunding));
+            trades.push(trade);
+            cumulative += trade.netUsd; dayNet += trade.netUsd;
+            peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
+            equity.push({ t: sample.t, net: cumulative });
+            telemetryRecords.push({
+              symbol, openedAt: trade.openedAt, updatedAt: sample.t, closedAt: sample.t, closeReason: trade.reason, singleLeg: false, netUsd: trade.netUsd,
+              a: { qty: trade.qty, entryQuote: trade.qty * trade.aEntry, exitQty: trade.qty },
+              b: { qty: trade.bQty ?? trade.qty * trade.ratio, exitQty: trade.bQty ?? trade.qty * trade.ratio },
+              plan: { qty: trade.qty, limit: trade.aEntry },
+              strategy: { notionalUsd: trade.notionalUsd },
+            });
+            openClips.splice(i, 1);
+            cooldownUntil = sample.t + (closeDec.reason === 'revert' ? adaptive.clipCooldownSec * 1_000 : params.cooldownMinutes * 60_000);
+          }
+        }
+        if (openClips.length < adaptive.maxClipsPerPair) {
+          if (!cachedAdaptive || sample.t - lastAdaptiveAt >= adaptive.refreshSec * 1_000 || cachedAdaptive.regime !== sample.regime) {
+            const past = spacedWindow(historyWindow, historyHead, gapMs);
+            const stats = symbolStats(kind, past, effective.entryBps, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
+            const regimeStats = stats.find(item => item.regime === sample.regime) ?? null;
+            const allStats = stats.at(-1) ?? null;
+            const telemetry = summarizeArbTelemetry(telemetryRecords, symbol, sample.t - 86_400_000, sample.t);
+            cachedAdaptive = computeAdaptiveParams({
+              config: adaptive, pair, regime: sample.regime, stats: regimeStats, allStats,
+              minSamples: global.minSamples, fees, globalCosts: { slippageBps: global.slippageBps, minNetBps: global.minNetBps },
+              liveLimitsSlippageBps: Math.max(adaptive.maxIocSlippageBps, global.slippageBps), livePerTradeUsd: adaptive.clipUsd,
+              funding: { aHourly: sample.aFunding, bHourly: sample.bFunding }, latestSample: historyWindow.at(-1) ?? null,
+              telemetry, previous: cachedAdaptive, now: sample.t,
+            });
+            lastAdaptiveAt = sample.t;
+          }
+          const lastOpenAt = openClips.reduce((max, item) => Math.max(max, item.pos.openedAt), -Infinity);
+          const clipSpacingOk = openClips.length === 0 || sample.t - lastOpenAt >= adaptive.clipCooldownSec * 1_000;
+          if (!cachedAdaptive.ready && baseline) {
+            const reason = cachedAdaptive.blockedReason ?? '自适应未就绪';
+            blocked[reason] = (blocked[reason] ?? 0) + 1;
+          } else if (cachedAdaptive.ready && clipSpacingOk && baseline) {
+            const tierShift = openClips.length * adaptive.clipStepBps;
+            const usedNotional = openClips.reduce((sum, item) => sum + item.pos.notionalUsd, 0);
+            const clipNotional = Math.min(cachedAdaptive.clipUsd, Math.floor(adaptive.maxPairNotionalUsd - usedNotional));
+            const allowedDirs = openClips.length > 0 ? [openClips[0]!.pos.direction] : effective.directions;
+            const evalParams: SymbolParams = {
+              ...effective,
+              notionalUsd: Math.max(10, clipNotional),
+              entryBps: Math.min(cachedAdaptive.entryBpsRich, cachedAdaptive.entryBpsCheap) + tierShift,
+              exitBps: Math.min(cachedAdaptive.exitBpsRich, cachedAdaptive.exitBpsCheap),
+              stopBps: cachedAdaptive.stopBps,
+              maxHoldMinutes: cachedAdaptive.maxHoldMinutesRich,
+              directions: allowedDirs,
+            };
+            const openDec = decide(sample, baseline, evalParams, null, undefined, {
+              entryBpsByDir: { a_rich: cachedAdaptive.entryBpsRich + tierShift, a_cheap: cachedAdaptive.entryBpsCheap + tierShift },
+            });
+            if (openDec.kind === 'open') {
+              const rich = openDec.direction === 'a_rich';
+              const dirEntry = (rich ? cachedAdaptive.entryBpsRich : cachedAdaptive.entryBpsCheap) + tierShift;
+              const dirExit = rich ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap;
+              const dirHold = rich ? cachedAdaptive.maxHoldMinutesRich : cachedAdaptive.maxHoldMinutesCheap;
+              const dirParams: SymbolParams = { ...evalParams, entryBps: dirEntry, exitBps: dirExit, maxHoldMinutes: dirHold, directions: [openDec.direction] };
+              const confirmed = clipNotional < 15 ? '切片名义不足' : confirmOpen(sample, baseline, dirParams, openDec, settings.maxQuoteAgeSec);
+              const reason = typeof confirmed === 'string' ? confirmed : openBlocker(sample, dirParams, { ...settings, maxOpenPositions: Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
+                openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: baseline.fallback,
+                ...openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? openDec : undefined),
+              });
+              if (reason) blocked[reason] = (blocked[reason] ?? 0) + 1;
+              else if (typeof confirmed !== 'string') {
+                const pos = openPosition(`bt-${++sequence}`, sample, dirParams, confirmed, baseline, costs);
+                openClips.push({ pos, exitBps: dirExit, stopBps: cachedAdaptive.stopBps, maxHoldMinutes: dirHold });
+                if (sample.captureKind === 'aligned') alignedOpens++;
+              }
+            }
+          }
+        }
+        position = openClips.at(-1)?.pos ?? null;
+      } else {
+        const decision = decide(sample, baseline, effective, position);
+        if (decision.kind === 'close' && position) {
+          const trade = closePosition(position, sample.t, closeSpread(sample, position) ?? decision.spread, decision.reason, settings, fundingEstimate(position, sample.t, sample.aFunding, sample.bFunding));
+          trades.push(trade);
+          cumulative += trade.netUsd; dayNet += trade.netUsd;
+          peak = Math.max(peak, cumulative); maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
+          equity.push({ t: sample.t, net: cumulative });
+          position = null;
+          cooldownUntil = sample.t + params.cooldownMinutes * 60_000;
+        } else if (decision.kind === 'open' && baseline) {
+          const confirmed = confirmOpen(sample, baseline, effective, decision, settings.maxQuoteAgeSec);
+          const reason = typeof confirmed === 'string' ? confirmed : openBlocker(sample, effective, settings, {
+            openPositions: 0, openNotionalUsd: 0, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: baseline.fallback, ...openEconomics(confirmed, effective, costs, confirmed.spread.varSource === 'token' ? decision : undefined) });
+          if (reason) blocked[reason] = (blocked[reason] ?? 0) + 1;
+          else if (typeof confirmed !== 'string') {
+            position = openPosition(`bt-${++sequence}`, sample, effective, confirmed, baseline, costs);
+            if (sample.captureKind === 'aligned') alignedOpens++;
+          }
         }
       }
       last = sample;
     }
     tracker.push(sample);
+    if (adaptive) historyWindow.push(sample);
   }
   let openMarkUsd: number | null = null, openMarkEstimated: boolean | null = null, openMarkVarSource: VarPriceSource | null = null;
-  if (position && last) {
+  if (adaptive && openClips.length && last) {
+    let totalMark = 0, est = false;
+    for (const clip of openClips) {
+      const spread = closeSpread(last, clip.pos);
+      if (!spread) { totalMark = NaN; break; }
+      const mark = closePosition(clip.pos, last.t, spread, 'manual', settings, null);
+      totalMark += mark.netUsd;
+      est = est || mark.estimated;
+      openMarkVarSource = spread.varSource ?? openMarkVarSource;
+    }
+    if (Number.isFinite(totalMark)) { openMarkUsd = totalMark; openMarkEstimated = est; }
+  } else if (position && last) {
     const spread = closeSpread(last, position);
     if (spread) {
       const mark = closePosition(position, last.t, spread, 'manual', settings, null);

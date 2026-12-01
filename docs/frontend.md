@@ -44,7 +44,7 @@
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
 | 交易中心 | CrossEx | `#/crossex`，子页 `#/crossex/trade`、`#/crossex/hedge`、`#/crossex/orders`、`#/crossex/settings` | 已配置 CrossEx，后台重试期间也显示 | 《CrossEx 页》 |
 | 交易中心 | Ondo 挂单奖励 | `#/ondo` | 服务已接入 Ondo | 《Ondo 挂单奖励页》 |
-| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/detail/<场所:代码|场所:代码[@乘数]>`、`#/varlighter/accounts`、`#/varlighter/ready`、`#/varlighter/lead`、`#/varlighter/order-bench` | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》、《DEX 价差：Binance 领先测速（v0.115.0）》、《DEX 价差：下单测速（v0.122.0）》，内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–26 节 |
+| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/detail/<场所:代码|场所:代码[@乘数]>`、`#/varlighter/accounts`、`#/varlighter/ready`、`#/varlighter/lead`、`#/varlighter/order-bench`、`#/varlighter/arb` | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》、《DEX 价差：Binance 领先测速（v0.115.0）》、《DEX 价差：下单测速（v0.122.0）》、《DEX 价差：XYZ 接入与自适应套利（v0.141.0）》，内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–37 节 |
 | 策略与风险 | 配对组 | `#/`、`#/pair/<配对>` | 总是 | F1–F3、《ASTER 页面按工作台重排（F4）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq` | 已配置期权，后台重试期间也显示 | 《期权页》 |
@@ -948,3 +948,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - **表单记忆与隔离**：`unwind-form.ts` 与 `PairUnwindPanel.tsx` 在浏览器 `localStorage`（键 `trading-platform.aster-unwind.prefs.v1`）按「配对 + 合约」粒度保存上次有效拆单参数与默认选中合约（并监听 `storage` 事件、写入前按配对分片合并，支持只读/禁用存储降级）；若同合约存在更新的服务端历史任务则优先自动回填最近任务配置，历史/本地 `symmetric` 目标量超过当前较窄持仓时自动留空退回「取较小持仓」，切换合约或候选消失时严格隔离、不跨合约串参；活动/历史任务代次推进时自动失效内存草稿；并在提交按钮旁增加「恢复默认」次级按钮（无历史任务时清除该合约缓存以随仓位自适应，有历史任务时按当前任务代次锚定默认参数）。
 - **浏览器验收**：在 `1280×800` 与 `390×844` 替身后端复验历史任务回填、编辑后刷新持久化、切合约 `XAUUSD1 ↔ XAGUSD1` 防串参、预览启动与结束任务后保留参数、「恢复默认」与刷新不回退、手机端底部双按钮并排无横向溢出及 `0` 控制台/CSP 报错，审查记录见 [2026-12-01-aster-unwind-remember-params.md](reviews/2026-12-01-aster-unwind-remember-params.md)。
+
+## DEX 价差：XYZ 接入与自适应套利（v0.141.0，回滚版本 v0.140.0）
+
+- **自适应套利子页（`#/varlighter/arb`）**：新增 `VarLighterArb.tsx`、`varlighter-arb-form.ts` 与响应式样式（零内联 `style`，全走 `tokens.css` 与 `varlighter.css`）。提供 14 项数值参数、`openMode`（`parallel_ioc` / `sequential`）与 `requireGrowthMode` 表单及 `ARB_MAX_PAIRS = 50` 校验；保存通过 `followServerArbForm` 与 POST 返回值即时同步 `base`/`text`，同时按 L089 保留保存到手前的新编辑；候选表支持「全部 / 已入选 / 含 XYZ」筛选、关键词搜索及成本底线/倾斜/阻塞明细展示；因果步进回测请求显式设置 `timeoutMs: 125_000` 并纳入 `web/src/api.ts` 只读白名单，避免误触发写超时与缓存驱逐。
+- **既有子页与降级兼容**：`VarLighterReady.tsx` 与 `varlighter-form.ts` 在旧后端（`v0.140.0`）缺失 `xyzFeeBps` 时自动隐藏且不在保存载荷中提交该字段；`VarLighterAccounts.tsx` 支持 `XYZ` 筛选、显示 `unifiedAccount` 共享保证金/权益去重提示及「`XYZ 累计交易净盈亏（含资金费与手续费）」曲线；`VarLighterLive.tsx` 与 `VarLighterPage.tsx` 补充 `Entropy / XYZ` 共用凭据提示、`并发 IOC`、`自适应` 与多切片 `×N` 徽标。
+- **浏览器验收**：变基整合到 `v0.140.0` 后于本地 `127.0.0.1:4733`（`node scripts/dev-varlighter.ts --port 4733`）完成 `1280×800` 与 `390×844` 复验：`#/varlighter` 下「逐笔录制 已启用」（`RecordingPanel`）、「自适应套利」页签与 `21 / 21` 行「价差总览」共存正常；`#/varlighter/arb` 筛选（`全部（5）`/`已入选（1）`/`含 XYZ` 3 行）与配置保存（`POST /api/varlighter/arb/config` `200`，`310 ms`/`399 ms` 内同步回「参数已同步」）及还原正常；`xyz:NVDA|entropy:NVDA` 168 小时回测返回 `200`（`4,059 ms`，`144` 笔、胜率 `100%`、净盈亏 `+$108.43`、`EquityChart` SVG 正常）；`390×844` 下两页 `html/body/main` 实测宽 `380px`（`0` 横向溢出）；全程 0 console/pageerror/CSP 错误（独立预览未挂载 `/api/update`、`/api/host`、`/api/read-token` 返回 404）；`#/varlighter/accounts` 与 `#/varlighter/ready` 前期亦已验证 `XYZ 累计交易净盈亏` 与 `XYZ 手续费` 展示。

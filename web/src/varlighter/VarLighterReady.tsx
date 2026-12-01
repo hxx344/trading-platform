@@ -10,7 +10,7 @@ import type { CatalogEntry, ReadinessView, StateView, VenueStatus } from '../../
 import { Badge, useWrite } from './parts.tsx';
 import { VarLighterLive } from './VarLighterLive.tsx';
 import {
-  COMBO_OPTIONS, EMPTY_PAIR_FORM, GLOBAL_FIELDS, IDENTITY_LABELS, KIND_OPTIONS, VARLIGHTER_BASE, VENUE_OPTIONS, age, bytesPerDay, comboLabel, customPairKey, customPairRequest, globalForm, globalRequest,
+  COMBO_OPTIONS, EMPTY_PAIR_FORM, IDENTITY_LABELS, KIND_OPTIONS, VARLIGHTER_BASE, VENUE_OPTIONS, age, bytesPerDay, comboLabel, customPairKey, customPairRequest, globalFields, globalForm, globalRequest,
   plain, price, settingsBody, toggleConfirmed, varLighterHref, venueShort, type CustomPairForm, type GlobalForm,
 } from './varlighter-form.ts';
 
@@ -46,13 +46,14 @@ export function VarLighterReady({ view, onChanged, onExpired }: { view: StateVie
 
 function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Promise<void> }) {
   const current = view.settings.global;
+  const fields = globalFields(current);
   const [draft, setDraft] = useState<{ revision: number; fields: Partial<GlobalForm> } | null>(null);
   const form = { ...globalForm(current), ...draft?.fields };
   const write = useWrite();
-  const parsed = globalRequest(form);
-  const dirty = !!draft && (!parsed.ok || GLOBAL_FIELDS.some(({ key }) => parsed.value[key] !== current[key]));
+  const parsed = globalRequest(form, fields);
+  const dirty = !!draft && (!parsed.ok || fields.some(({ key }) => parsed.value[key] !== current[key]));
   const changed = dirty && draft.revision !== view.settings.revision;
-  const updateField = (key: (typeof GLOBAL_FIELDS)[number]['key'], value: string) => {
+  const updateField = (key: (typeof fields)[number]['key'], value: string) => {
     setDraft(previous => {
       const fields = { ...previous?.fields, [key]: value };
       if (value === globalForm(current)[key]) delete fields[key];
@@ -74,7 +75,7 @@ function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
       <span className="muted">暂停只停开新仓，已有持仓照常按规则平仓</span>
     </div>
     <div className="vl-fields">
-      {GLOBAL_FIELDS.map(field => <label className="vl-field" key={field.key}>{field.label}（{field.unit}）
+      {fields.map(field => <label className="vl-field" key={field.key}>{field.label}（{field.unit}）
         <input inputMode="decimal" value={form[field.key]} disabled={write.busy === 'save'} onChange={event => updateField(field.key, event.target.value)} />
         {field.hint ? <small>{field.hint}</small> : null}</label>)}
     </div>
@@ -121,7 +122,7 @@ function CombosPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
       <span className="muted">{item.enabled ? `${item.pairs} 对` : '未开启'}</span>
       {write.busy === `combo:${item.combo}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}
     </li>)}</ul>
-    <p className="vl-note">两腿都是行情流（Lighter、Entropy）的配对每 5 秒采一次（未启用、没有持仓的每 20 秒一次），基线按约一分钟抽一个样本；有 Var 一腿的配对跟着每分钟一次的 Var 报价。已启用或有持仓、两腿都是行情流的配对，一档一有变化就判断开平仓，不等采样。</p>
+    <p className="vl-note">两腿都是行情流（Lighter、Entropy、XYZ）的配对每 5 秒采一次（未启用、没有持仓的每 20 秒一次），基线按约一分钟抽一个样本；有 Var 一腿的配对跟着每分钟一次的 Var 报价。已启用、纳入自适应套利或有持仓、两腿都是行情流的配对，一档一有变化就判断开平仓，不等采样。</p>
   </section>;
 }
 
@@ -218,7 +219,7 @@ function SourcesPanel({ view }: { view: StateView }) {
         {token.status === 'ready' ? null : <small>token 在「行情监控 → 原油」页的 Var token 表单里保存；没有可用 token 时开平仓只按公开报价。</small>}</td></tr> : null}
       {venues.map(status => <VenueRow key={status.venue} status={status} now={now} />)}
     </tbody></table></div>
-    <p className="vl-note">Lighter 与 Entropy 的行情全部走 WebSocket：Lighter 订阅全部市场的一档价、标记价与资金费，Entropy 只订阅配对用到的市场（bbo 一档，长时间无变化时用 l2Book 确认；activeAssetCtx 标记价、预言机价与资金费）；已启用或有持仓的配对的腿另订阅完整盘口（Lighter order_book、Entropy l2Book），每个场所最多 10 条腿。目录每 10 分钟取一次，只用于规格与手续费。流量按解码后的文本折算（线上有压缩）。有可用的 Var token 时带 Var 腿的同一批配对各询一次价。</p>
+    <p className="vl-note">Lighter、Entropy 与 XYZ 的行情全部走 WebSocket：Lighter 订阅全部市场的一档价、标记价与资金费，Entropy 与 XYZ 只订阅配对用到的市场（bbo 一档，长时间无变化时用 l2Book 确认；activeAssetCtx 标记价、预言机价与资金费）；已启用、自适应套利选中或有持仓的配对的腿另订阅完整盘口（Lighter order_book、Hyperliquid l2Book），每个场所最多 10 条腿。目录每 10 分钟取一次，只用于规格与手续费。流量按解码后的文本折算（线上有压缩）。有可用的 Var token 时带 Var 腿的同一批配对各询一次价。</p>
   </section>;
 }
 

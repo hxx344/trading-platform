@@ -110,7 +110,7 @@ export interface RegimeStats {
   /** 偏离中位数的 AR(1) 半衰期（分钟），不回归时为 null。 */ halfLifeMin: number | null;
   /** 每天穿越中位数的次数。 */ crossingsPerDay: number | null;
   /** 卖 A 或买 A 的可成交价差偏离中位数至少 entryBps 的样本占比。 */ opportunityShare: number | null;
-  /** 中间价偏离中位数绝对值的 95 分位（基点）。 */ deviation95: number | null;
+  /** 中间价偏离中位数绝对值的分位数（基点）。 */ deviation75?: number | null; deviation90?: number | null; deviation95: number | null;
 }
 
 /** 相邻样本间隔超过这个值时不当作连续（半衰期回归与穿越计数都跳过）。 */
@@ -156,6 +156,8 @@ export function regimeStats(regime: Regime, samples: readonly Sample[], entryBps
     costMedian: quantileOf(costs, 0.5), halfLifeMin,
     crossingsPerDay: spanMs >= 3_600_000 ? crossings / (spanMs / 86_400_000) : null,
     opportunityShare: priced ? opportunities / priced : null,
+    deviation75: quantileOf(deviations, 0.75),
+    deviation90: quantileOf(deviations, 0.90),
     deviation95: quantileOf(deviations, 0.95),
   };
 }

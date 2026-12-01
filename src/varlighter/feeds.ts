@@ -5,13 +5,14 @@
 // 完整盘口只订阅已启用或有持仓的配对的腿（每个场所最多 MAX_DEPTH_MARKETS 个市场），其余配对只用一档。
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { VARIATIONAL_STATS, VARIATIONAL_USER_AGENT } from '../vendor/variational-market.mjs';
-import { VENUE_NAMES, parseEntropyMarkets, parseRhMarkets, parseVarListings, type MarketSpec, type RhMarket, type VarListing, type Venue } from './model.ts';
+import { VENUE_NAMES, parseEntropyMarkets, parseHyperliquidMarkets, parseRhMarkets, parseVarListings, type HyperliquidVenue, type MarketSpec, type RhMarket, type VarListing, type Venue } from './model.ts';
 
 export const LIGHTER_ENDPOINTS: Record<Venue, { rest: string; stream: string }> = {
   rh: { rest: 'https://api.rh.lighter.xyz/api/v1', stream: 'wss://api.rh.lighter.xyz/stream?readonly=true' },
   lighter: { rest: 'https://mainnet.zklighter.elliot.ai/api/v1', stream: 'wss://mainnet.zklighter.elliot.ai/stream?readonly=true' },
 };
 export const ENTROPY_ENDPOINTS = { info: 'https://api.hyperliquid.xyz/info', stream: 'wss://api.hyperliquid.xyz/ws', dex: 'io' } as const;
+export const XYZ_ENDPOINTS = { info: 'https://api.hyperliquid.xyz/info', stream: 'wss://api.hyperliquid.xyz/ws', dex: 'xyz' } as const;
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 export async function readJson(fetchImpl: FetchLike, url: string, signal: AbortSignal, limit: number, headers: Record<string, string>, body?: unknown): Promise<unknown> {
@@ -34,6 +35,10 @@ export async function fetchRhMarkets(fetchImpl: FetchLike, signal: AbortSignal, 
 /** Entropy 目录与每个市场的标记价、预言机价、每小时资金费（一次请求）。 */
 export async function fetchEntropyMarkets(fetchImpl: FetchLike, signal: AbortSignal): Promise<MarketSpec[]> {
   return parseEntropyMarkets(await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 4_000_000, {}, { type: 'metaAndAssetCtxs', dex: ENTROPY_ENDPOINTS.dex }));
+}
+/** XYZ（Hyperliquid HIP-3 `xyz`）目录与每个市场的标记价、预言机价、每小时资金费（一次请求）。 */
+export async function fetchXyzMarkets(fetchImpl: FetchLike, signal: AbortSignal): Promise<MarketSpec[]> {
+  return parseHyperliquidMarkets(await readJson(fetchImpl, XYZ_ENDPOINTS.info, signal, 4_000_000, {}, { type: 'metaAndAssetCtxs', dex: XYZ_ENDPOINTS.dex }), 'xyz');
 }
 
 // ---- 盘口快照 ----
@@ -700,10 +705,10 @@ export class HyperliquidStream implements LiveStream {
   private postId = 0;
   /** 在途的 l2Book 确认：postId → 发出时的完整代码（应答按代码找编号，编号换了币种也不会记错）。 */
   private readonly posts = new Map<number, string>();
-  private readonly options: { url?: string; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
-  constructor(options: { url?: string; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
+  private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
+  constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
   private now(): number { return (this.options.now ?? Date.now)(); }
-  get venueName(): string { return VENUE_NAMES.entropy; }
+  get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'entropy']; }
   get running(): boolean { return !this.closed && (this.socket !== null || this.retry !== null); }
   get marketCount(): number { return this.coins.size; }
 

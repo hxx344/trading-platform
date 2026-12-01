@@ -1,0 +1,1151 @@
+// 自适应套利（docs/dexspread.md 第 37 节）与 XYZ 场所（Hyperliquid HIP-3 `xyz`）全链路单元测试：
+// 覆盖目录 growthMode 识别与 10× 拦截、共享单调 nonce、自适应数学与滞后、并发保护 IOC 全周期与单腿恢复、
+// 重启 unknown 恢复、unifiedAccount 共享保证金/权益去重、多切片限额与平仓串行、因果回测与 host/read-token 路由。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { addressOf } from '../src/aster/eip712.ts';
+import type { SocketLike } from '../src/varlighter/feeds.ts';
+import { routePage, varLighterViews } from '../src/dex/host.ts';
+import { DexOutcomeUnknown, createDexClient } from '../src/dex/ipc.ts';
+import { readTokenAllows, readTokenScope } from '../src/read-token.ts';
+import { fetchAccount, type AccountSnapshot } from '../src/varlighter/accounts.ts';
+import {
+  ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG, EMPTY_ARB_TELEMETRY, computeAdaptiveParams, readArbConfig, summarizeArbTelemetry,
+  type ArbTelemetryPosition,
+} from '../src/varlighter/arb-adaptive.ts';
+import { runBacktest } from '../src/varlighter/backtest.ts';
+import { createVarLighterEngine, SETTINGS_KEY } from '../src/varlighter/engine.ts';
+import {
+  DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY,
+  createLiveTrader, type ArbClipPolicy, type LivePosition, type LiveSignal,
+} from '../src/varlighter/live.ts';
+import { accountHashOf, createLiveKeysStore, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
+import {
+  COMBOS, comboPairs, hyperliquidCoinOf, isHyperliquidVenue, pairKey, parseHyperliquidMarkets,
+  type LiveVenue, type MarketSpec, type PairInfo, type Sample,
+} from '../src/varlighter/model.ts';
+import { ORDER_EXPIRY_MS, createEntropyTrader, createLighterTrader, verifyEntropyAgent, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
+import { openVarLighterStore } from '../src/varlighter/store.ts';
+import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
+
+const T0 = Date.parse('2026-11-30T15:00:00Z');
+const MAIN_ADDR = '0x1111111111111111111111111111111111111111';
+const AGENT_PK = '0x' + '22'.repeat(32);
+const AGENT_ADDR = addressOf(AGENT_PK).toLowerCase();
+const ALL_KEYS: LiveKeys = {
+  lighter: { accountIndex: 101, apiKeyIndex: 4, privateKey: 'aa'.repeat(40) },
+  rh: { accountIndex: 102, apiKeyIndex: 4, privateKey: 'bb'.repeat(40) },
+  entropy: { address: MAIN_ADDR, privateKey: AGENT_PK },
+};
+
+const spec = (venue: LiveVenue, symbol: string, overrides: Partial<MarketSpec> = {}): MarketSpec => ({
+  venue,
+  symbol,
+  name: symbol,
+  id: venue === 'xyz' ? 1 : 2,
+  mark: 180,
+  index: 180,
+  fundingHourly: 0.00001,
+  sizeDecimals: 2,
+  priceDecimals: 2,
+  minBase: 0.01,
+  minQuote: 10,
+  takerFeeBps: isHyperliquidVenue(venue) ? 0.9 : 0,
+  coin: isHyperliquidVenue(venue) ? hyperliquidCoinOf(venue, symbol) : undefined,
+  ...(isHyperliquidVenue(venue) && { growthMode: 'enabled', deployerFeeScale: 1 }),
+  ...overrides,
+});
+
+const makePair = (a: MarketSpec, b: MarketSpec, ratio = 1): PairInfo => ({
+  key: pairKey({ venue: a.venue, symbol: a.symbol }, { venue: b.venue, symbol: b.symbol }, ratio),
+  a: { venue: a.venue, symbol: a.symbol, market: a },
+  b: { venue: b.venue, symbol: b.symbol, market: b },
+  ratio,
+  symbol: a.symbol,
+  name: a.symbol,
+  kind: 'equity',
+  identity: 'verified',
+  gapBps: 0,
+  custom: false,
+  note: '',
+});
+
+const sampleAt = (t: number, aMid: number, bMid: number, extra: Partial<Sample> = {}): Sample => ({
+  symbol: 'xyz:NVDA|entropy:NVDA',
+  t,
+  receivedAt: t,
+  decisionAt: t,
+  captureKind: 'decision',
+  regime: 'rth',
+  ratio: 1,
+  aAt: t, aMark: aMid, aIndex: aMid, aFunding: 0.00001,
+  aBid0: aMid - 0.01, aAsk0: aMid + 0.01, aBid1k: aMid - 0.015, aAsk1k: aMid + 0.015, aBid100k: aMid - 0.05, aAsk100k: aMid + 0.05,
+  aBidRx: aMid - 0.01, aAskRx: aMid + 0.01, aRxAt: t, aBidTk: null, aAskTk: null, aTkAt: null, aTkQty: null, aTkReceivedAt: null,
+  bAt: t, bMark: bMid, bIndex: bMid, bFunding: 0.00001,
+  bBid0: bMid - 0.01, bAsk0: bMid + 0.01, bBid1k: bMid - 0.015, bAsk1k: bMid + 0.015, bBid100k: bMid - 0.05, bAsk100k: bMid + 0.05,
+  bBidRx: bMid - 0.01, bAskRx: bMid + 0.01, bRxAt: t, bBidTk: null, bAskTk: null, bTkAt: null, bTkQty: null, bTkReceivedAt: null,
+  ...extra,
+});
+
+test('xyz 目录 growthMode 识别、组合配对、账户指纹映射与只读共享', () => {
+  assert.ok(COMBOS.includes('xyz|entropy') && COMBOS.includes('lighter|xyz'));
+  assert.equal(keyVenueOf('xyz'), 'entropy');
+  assert.equal(keyVenueOf('entropy'), 'entropy');
+  assert.notEqual(accountHashOf('xyz', { entropy: { address: MAIN_ADDR } }), accountHashOf('entropy', { entropy: { address: MAIN_ADDR } }));
+
+  const xyzRaw = [
+    {
+      universe: [
+        { name: 'xyz:NVDA', szDecimals: 2, deployerFeeScale: '1', growthMode: 'enabled' },
+        { name: 'xyz:GOLD', szDecimals: 2, deployerFeeScale: '1', growthMode: 'disabled' },
+      ],
+      collateralToken: 0,
+    },
+    [
+      { markPx: '182.10', oraclePx: '182.05', funding: '0.000012' },
+      { markPx: '2650.0', oraclePx: '2650.0', funding: '0.000010' },
+    ],
+  ];
+  const xyzMarkets = parseHyperliquidMarkets(xyzRaw, 'xyz');
+  assert.equal(xyzMarkets.length, 2);
+  assert.equal(xyzMarkets[0]!.venue, 'xyz');
+  assert.equal(xyzMarkets[0]!.coin, 'xyz:NVDA');
+  assert.equal(xyzMarkets[0]!.growthMode, 'enabled');
+  assert.equal(xyzMarkets[0]!.takerFeeBps, 0.9);
+  assert.equal(xyzMarkets[1]!.growthMode, 'disabled');
+  assert.equal(xyzMarkets[1]!.takerFeeBps, 9);
+
+  const ioMarkets = [spec('entropy', 'NVDA'), spec('entropy', 'GOLD', { mark: 2650, growthMode: 'disabled', takerFeeBps: 9 })];
+  const paired = comboPairs('xyz|entropy', xyzMarkets, ioMarkets);
+  assert.equal(paired.length, 2);
+  assert.equal(paired.every(item => item.identity === 'review'), true, '含 XYZ 的组合初始规格待确认');
+});
+
+test('Hyperliquid io 与 xyz 并发下单共享单调递增 nonce', async () => {
+  let lastNonce = 0;
+  const fixedNow = () => 1_796_000_000_000;
+  const nextHlNonce = () => (lastNonce = Math.max(lastNonce + 1, fixedNow()));
+  const observedNonces: { dexAsset: number; nonce: number }[] = [];
+
+  const mockFetch = async (_url: string, init: RequestInit): Promise<Response> => {
+    const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+    if (body.type === 'userRole') return Response.json({ role: 'agent', data: { user: MAIN_ADDR } });
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, validUntil: fixedNow() + 86_400_000 }]);
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+    const action = body.action as { orders?: { a: number }[] } | undefined;
+    observedNonces.push({ dexAsset: action?.orders?.[0]?.a ?? -1, nonce: Number(body.nonce) });
+    return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '1', avgPx: '180.0' } }] } } });
+  };
+
+  const ioTrader = createEntropyTrader({ key: ALL_KEYS.entropy!, dex: 'io', nextNonce: nextHlNonce, fetchImpl: mockFetch, now: fixedNow });
+  const xyzTrader = createEntropyTrader({ key: ALL_KEYS.entropy!, dex: 'xyz', nextNonce: nextHlNonce, fetchImpl: mockFetch, now: fixedNow });
+
+  const [r1, r2] = await Promise.all([
+    ioTrader.place({ market: spec('entropy', 'NVDA', { id: 2 }), side: 'buy', qty: 1, limit: 181, reduceOnly: false, clientId: 10 }, () => new AbortController().signal),
+    xyzTrader.place({ market: spec('xyz', 'NVDA', { id: 1 }), side: 'sell', qty: 1, limit: 179, reduceOnly: false, clientId: 11 }, () => new AbortController().signal),
+  ]);
+  assert.equal(r1.kind, 'done');
+  assert.equal(r2.kind, 'done');
+  assert.equal(observedNonces.length, 2);
+  assert.equal(observedNonces[0]!.nonce === 1_796_000_000_000 || observedNonces[1]!.nonce === 1_796_000_000_000, true);
+  assert.notEqual(observedNonces[0]!.nonce, observedNonces[1]!.nonce, '同毫秒并发 nonce 绝不碰撞');
+  assert.equal(Math.max(observedNonces[0]!.nonce, observedNonces[1]!.nonce) - Math.min(observedNonces[0]!.nonce, observedNonces[1]!.nonce), 1);
+  assert.equal(ORDER_EXPIRY_MS.xyz, ORDER_EXPIRY_MS.entropy);
+});
+
+test('computeAdaptiveParams 覆盖 growthMode 拦截、成本底线、资金费非对称、过冲平仓、冲击缩量与 EMA 平滑', () => {
+  const pairOk = makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA'));
+  const pairNoGrowth = makePair(spec('xyz', 'GOLD', { growthMode: 'disabled' }), spec('entropy', 'GOLD', { growthMode: 'disabled' }));
+
+  const blocked = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair: pairNoGrowth, regime: 'all',
+    stats: { regime: 'all', samples: 200, median: 0, mean: 0, sigma: 8, std: 9, p05: -10, p25: -4, p75: 4, p95: 12, costMedian: 2, halfLifeMin: 20, crossingsPerDay: 10, opportunityShare: 0.2, deviation75: 6, deviation90: 14, deviation95: 18 },
+    allStats: null, minSamples: 60, fees: { aFeeBps: 4.5, bFeeBps: 4.5 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(blocked.ready, false);
+  assert.match(blocked.blockedReason ?? '', /非 growthMode 合约/);
+
+  // 顺风/逆风资金费 + 快回归（halfLifeMin=25, crossings=8） + 高 1k 冲击 + 遥测惩罚
+  const latestWithImpact = sampleAt(T0, 180, 180, {
+    aBid1k: 179.85, aAsk1k: 180.15, bBid1k: 179.92, bAsk1k: 180.08, // 较 0 档额外 > 4 bps 冲击
+  });
+  const badTelemetryPos: ArbTelemetryPosition = {
+    symbol: pairOk.key, openedAt: T0 - 300_000, updatedAt: T0 - 100_000, closedAt: T0 - 100_000, closeReason: 'single_leg', singleLeg: true, netUsd: -2,
+    a: { qty: 1, entryQuote: 180, exitQty: 1 }, b: { qty: 0, exitQty: 0 }, plan: { qty: 1, limit: 180 },
+    orders: [
+      { role: 'openA', filledQty: 1, slippageBps: 4, confirmAt: T0 - 299_000 },
+      { role: 'openA', filledQty: 1, slippageBps: 4, confirmAt: T0 - 250_000 },
+      { role: 'openA', filledQty: 1, slippageBps: 4, confirmAt: T0 - 200_000 },
+    ],
+    strategy: { notionalUsd: 500 },
+  };
+  const telemetry = summarizeArbTelemetry([
+    badTelemetryPos,
+    { ...badTelemetryPos, openedAt: T0 - 80_000, updatedAt: T0 - 50_000, closedAt: T0 - 50_000, singleLeg: false, netUsd: 0.4, b: { qty: 1, exitQty: 1 } },
+    { ...badTelemetryPos, openedAt: T0 - 40_000, updatedAt: T0 - 10_000, closedAt: T0 - 10_000, singleLeg: false, netUsd: 0.5, b: { qty: 1, exitQty: 1 } },
+  ], pairOk.key, T0 - 86_400_000, T0);
+  assert.ok((telemetry.singleLegRate ?? 0) > 0.3);
+
+  const first = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair: pairOk, regime: 'rth',
+    stats: { regime: 'rth', samples: 300, median: 0, mean: 0, sigma: 7, std: 8, p05: -10, p25: -4, p75: 5, p95: 13, costMedian: 2, halfLifeMin: 25, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 6, deviation90: 15, deviation95: 19 },
+    allStats: null, minSamples: 60, fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500,
+    funding: { aHourly: 0.00025, bHourly: 0.00005 }, // hourlyCarryRich = +2 bps/h -> 卖A收资金费，entryBpsRich < entryBpsCheap
+    latestSample: latestWithImpact, telemetry, previous: null, now: T0,
+  });
+  assert.equal(first.ready, true);
+  assert.ok(first.entryBpsRich < first.entryBpsCheap, '顺资金费方向入场阈值应更低');
+  assert.ok(first.exitBpsRich < 0 && first.exitBpsCheap < 0, '快回归启用过冲平仓 exitBps < 0');
+  assert.ok(first.clipUsd < 500, '高 1k 冲击与高单腿率自动缩小单笔切片');
+
+  // EMA 平滑滞后防抖动
+  const next = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair: pairOk, regime: 'rth',
+    stats: { regime: 'rth', samples: 300, median: 0, mean: 0, sigma: 18, std: 20, p05: -20, p25: -8, p75: 12, p95: 25, costMedian: 2, halfLifeMin: 25, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 15, deviation90: 36, deviation95: 42 },
+    allStats: null, minSamples: 60, fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0.00025, bHourly: 0.00005 },
+    latestSample: latestWithImpact, telemetry, previous: first, now: T0 + 300_000,
+  });
+  assert.ok(next.entryBpsRich - first.entryBpsRich <= 2.5 + 1e-9, '单次更新受 EMA ±2.5 bps 步长约束');
+
+  // minQuote 下限拦截
+  const floorBlocked = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG, clipUsd: 12 }, pair: makePair(spec('xyz', 'NVDA', { minQuote: 20 }), spec('entropy', 'NVDA')),
+    regime: 'rth', stats: { regime: 'rth', samples: 300, median: 0, mean: 0, sigma: 7, std: 8, p05: -10, p25: -4, p75: 5, p95: 13, costMedian: 2, halfLifeMin: 25, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 6, deviation90: 15, deviation95: 19 },
+    allStats: null, minSamples: 60, fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(floorBlocked.ready, false);
+  assert.match(floorBlocked.blockedReason ?? '', /低于两腿最小下单额/);
+});
+
+test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称回补与不翻转主腿、重启 unknown 恢复、unifiedAccount 与多切片', async t => {
+  const pair = makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA'));
+  const clipPolicy: ArbClipPolicy = { isArb: true, maxClipsPerPair: 3, maxPairNotionalUsd: 600, clipCooldownMs: 3_000 };
+
+  function makeLiveHarness(accountMode: 'unifiedAccount' | 'disabled' = 'unifiedAccount', autoSizeByBalance = false) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-live-'));
+    const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const s = {
+      clock: T0,
+      available: { lighter: 1000, rh: 1000, entropy: 500, xyz: 500 } as Record<LiveVenue, number>,
+      quotes: new Map<string, { bid: number; ask: number }>([
+        ['xyz:NVDA', { bid: 180.50, ask: 180.52 }],
+        ['entropy:NVDA', { bid: 179.99, ask: 180.01 }],
+      ]),
+      book: new Map<string, number>(),
+      place: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, ((order: VenueOrder) => OrderOutcome)[]>,
+      resolve: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, ResolveOutcome[]>,
+      sent: [] as { venue: LiveVenue; symbol: string; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean; clientId: number; at: number }[],
+      inFlight: { lighter: 0, rh: 0, entropy: 0, xyz: 0 },
+      maxConcurrent: 0,
+      saveIntentCalls: 0,
+      onBeforeSend: null as ((venue: LiveVenue, order: VenueOrder) => Promise<void> | void) | null,
+    };
+    const origSaveIntent = store.saveLiveIntent?.bind(store);
+    if (origSaveIntent) {
+      store.saveLiveIntent = (...args) => { s.saveIntentCalls++; return origSaveIntent(...args); };
+    }
+    const traderFor = (venue: LiveVenue) => ({
+      async place(order: VenueOrder): Promise<OrderOutcome> {
+        try {
+          if (s.onBeforeSend) await s.onBeforeSend(venue, order);
+          order.beforeSend?.();
+        } catch (err) {
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: err instanceof Error ? err.message : String(err), confirmSource: 'sync', confirmAt: s.clock };
+        }
+        s.inFlight[venue]++;
+        s.maxConcurrent = Math.max(s.maxConcurrent, s.inFlight.xyz + s.inFlight.entropy);
+        s.sent.push({ venue, symbol: order.market.coin!, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, clientId: order.clientId, at: s.clock });
+        await new Promise(r => setImmediate(r));
+        s.inFlight[venue]--;
+        const fn = s.place[venue].shift();
+        const outcome: OrderOutcome = fn ? fn(order) : { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'filled', confirmSource: 'sync', confirmAt: s.clock };
+        if (outcome.kind === 'done' && outcome.filledQty > 0) {
+          const bk = `${venue}:${order.market.coin!}`;
+          s.book.set(bk, Math.round(((s.book.get(bk) ?? 0) + (order.side === 'buy' ? 1 : -1) * outcome.filledQty) * 1e8) / 1e8);
+        }
+        return outcome;
+      },
+      async resolve() {
+        return s.resolve[venue].shift() ?? { kind: 'absent', reason: '交易所查无此单' };
+      },
+    });
+    const boot = () => createLiveTrader({
+      store, now: () => s.clock, log: () => {},
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      trader: venue => traderFor(venue),
+      venueProblem: () => null,
+      pairOf: key => key === pair.key ? pair : undefined,
+      quote: info => { const q = s.quotes.get(`${info.venue}:${info.symbol}`); return q ? { ...q, at: s.clock, changedAt: s.clock - 1_000 } : null; },
+      takerFeeBps: () => 0.2,
+      account: venue => ({
+        at: s.clock,
+        snapshot: {
+          collateral: s.available[venue], available: s.available[venue], accountMode,
+          positions: [...s.book].filter(([k, size]) => k.startsWith(`${venue}:`) && Math.abs(size) > 1e-9).map(([k, size]) => ({ symbol: k.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 180 })),
+        },
+      }),
+      readAccount: async venue => ({
+        collateral: s.available[venue], available: s.available[venue], accountMode,
+        positions: [...s.book].filter(([k, size]) => k.startsWith(`${venue}:`) && Math.abs(size) > 1e-9).map(([k, size]) => ({ symbol: k.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 180 })),
+      }),
+      signalFor: () => new AbortController().signal,
+    });
+    store.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, confirmMs: 0, hedgeWaitSec: 2, hedgeRetryMs: 200, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, autoSizeByBalance }, s.clock);
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key], limits: { perTradeUsd: 600, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, s.clock);
+    return { s, store, boot };
+  }
+
+  const arbSig = (notionalUsd: number): LiveSignal => ({
+    direction: 'a_rich', notionalUsd, signalAt: T0, openMode: 'parallel_ioc', iocSlippageBps: 15, clipPolicy,
+    check: { entryBps: 5, exitBps: -2, stopBps: 80, slippageBps: 1, minNetBps: 1 },
+    strategy: { entrySpread: 28, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, rules: { exitBps: -2, stopBps: 80, maxHoldMinutes: 60 } },
+  });
+  const sample = sampleAt(T0, 180.51, 180.0);
+
+  // 1) 并发双成、单事务落两笔 pending、2x unifiedAccount 共享保证金校验（禁止缩量拦截 + 允许缩量自动缩小） + venueInUse('entropy')
+  {
+    const autoH = makeLiveHarness('unifiedAccount', true);
+    const autoLive = autoH.boot();
+    const scaled = autoLive.prepare(pair, arbSig(300), sample);
+    assert.equal(typeof scaled, 'function', '开启余额缩量时自动将 300 缩容到 250 以内放行');
+    (scaled as () => void)();
+    await autoLive.idle();
+    assert.equal(autoLive.active()[0]!.strategy?.notionalUsd, 237);
+
+    const h = makeLiveHarness('unifiedAccount', false);
+    const live = h.boot();
+    // 可用 500 -> dual leg under unifiedAccount => cap = 500/2 = 250; 请求 300 应拦截！
+    const tooBig = live.prepare(pair, arbSig(300), sample);
+    assert.equal(typeof tooBig, 'string');
+    assert.match(tooBig as string, /Hyperliquid 统一账户共享可用余额/);
+
+    const ok1 = live.prepare(pair, arbSig(180), sample);
+    assert.equal(typeof ok1, 'function');
+    (ok1 as () => void)();
+    await live.idle();
+    assert.equal(h.s.maxConcurrent, 2, 'parallel_ioc 同刻并发发出 xyz + entropy 两笔 IOC');
+    assert.equal(h.s.saveIntentCalls, 1, '双笔 pending 仅需单次原子事务');
+    assert.equal(live.active().length, 1);
+    assert.equal(live.active()[0]!.state, 'open');
+    assert.equal(live.venueInUse('entropy'), true, '持有 xyz 仓位时阻止删除 entropy 凭据');
+
+    // 2) 多切片规则：提足共享可用后，冷却期内拒加仓；过冷却后允许同向加第2笔
+    h.s.available.xyz = 1000;
+    h.s.available.entropy = 1000;
+    assert.match(String(live.prepare(pair, arbSig(180), sample)), /加仓间隔冷却中/);
+    h.s.clock += 3_100;
+    const ok2 = live.prepare(pair, arbSig(180), sampleAt(h.s.clock, 180.51, 180.0));
+    assert.equal(typeof ok2, 'function');
+    (ok2 as () => void)();
+    await live.idle();
+    assert.equal(live.active().length, 2);
+
+    // 3) 兄弟切片平仓串行：第1笔平仓返回 unknown 在途，第2笔平仓须等第1笔查清再发
+    const [pos1, pos2] = live.active() as [LivePosition, LivePosition];
+    h.s.place.xyz.push(() => ({ kind: 'unknown', reason: 'timeout' }));
+    live.signalClosePosition(pos1.id, 'revert', h.s.clock);
+    await live.idle();
+    assert.ok(pos1.pending || pos1.pendingB, 'pos1 仍有在途单');
+    const sentBeforePos2 = h.s.sent.length;
+    live.signalClosePosition(pos2.id, 'revert', h.s.clock);
+    await live.idle();
+    assert.equal(h.s.sent.length, sentBeforePos2, 'pos1 在途时 pos2 不发平仓单');
+
+    // pos1 查单确认全平后，pos2 再发平仓单（resolvePending 首次查单须间隔 >= 2000ms）
+    h.s.resolve.xyz.push({ kind: 'done', filledQty: pos1.pending?.qty ?? 1, avgPrice: 180.5, note: 'resolved', confirmSource: 'rest', confirmAt: h.s.clock + 200 });
+    h.s.clock += 2_500;
+    live.tick();
+    await live.idle();
+    h.s.clock += 300;
+    live.tick();
+    await live.idle();
+    assert.equal(live.active().length, 0);
+  }
+
+  // 4) B 腿全成 / A 腿零成交：对称以 B 为主腿尝试补 A，A 仍未成时反向平 B（且在半平仓平局时维持 leadName='b' 不翻转）
+  {
+    const h = makeLiveHarness('disabled'); // 分账模式下 500 允许单腿<=500
+    const live = h.boot();
+    // open: xyz(a)=0, entropy(b)=filled(1.0); settle hedge retry xyz=0 -> flatten entropy(b): first flatten fills 0.6 (leaves bRem=0.4, aRem=0, B continues!), second fills 0.4
+    h.s.place.xyz.push(
+      () => ({ kind: 'done', filledQty: 0, avgPrice: null, note: 'ioc miss', confirmSource: 'sync', confirmAt: h.s.clock }),
+      () => ({ kind: 'done', filledQty: 0, avgPrice: null, note: 'hedge miss', confirmSource: 'sync', confirmAt: h.s.clock + 10 }),
+    );
+    h.s.place.entropy.push(
+      o => ({ kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'b filled', confirmSource: 'sync', confirmAt: h.s.clock }),
+      () => ({ kind: 'done', filledQty: 0.6, avgPrice: 179.95, note: 'flatten part 1', confirmSource: 'sync', confirmAt: h.s.clock + 20 }),
+      () => ({ kind: 'done', filledQty: 0.4, avgPrice: 179.94, note: 'flatten part 2', confirmSource: 'sync', confirmAt: h.s.clock + 2_500 }),
+    );
+    const fn = live.prepare(pair, arbSig(180), sample) as () => void;
+    fn();
+    await live.idle();
+    // Wait out hedgeWaitSec (2s) so settle stops retrying A and flattens B
+    h.s.clock += 2_500;
+    live.tick();
+    await live.idle();
+    h.s.clock += 2_500;
+    live.tick();
+    await live.idle();
+    assert.equal(live.active().length, 0);
+    const closed = h.store.liveClosed(10)[0]!;
+    assert.equal(closed.closeReason, 'single_leg');
+    assert.equal(closed.singleLeg, true);
+    assert.equal(h.s.book.get('entropy:io:NVDA') ?? 0, 0, 'B 腿净持仓平清为零');
+  }
+
+  // 5) 进程重启恢复并发双 unknown：查单核清后顺利转 open
+  {
+    const h = makeLiveHarness('disabled');
+    let live = h.boot();
+    h.s.place.xyz.push(() => ({ kind: 'unknown', reason: 'crash' }));
+    h.s.place.entropy.push(() => ({ kind: 'unknown', reason: 'crash' }));
+    (live.prepare(pair, arbSig(180), sample) as () => void)();
+    await live.idle();
+    assert.ok(live.active()[0]!.pending && live.active()[0]!.pendingB, '两笔并发意图同时保留在 pending & pendingB');
+
+    // 重启状态机
+    live = h.boot();
+    h.s.resolve.xyz.push({ kind: 'done', filledQty: 1, avgPrice: 180.5, note: 'rest fill', confirmSource: 'rest', confirmAt: h.s.clock + 100 });
+    h.s.resolve.entropy.push({ kind: 'done', filledQty: 1, avgPrice: 180.0, note: 'rest fill', confirmSource: 'rest', confirmAt: h.s.clock + 100 });
+    h.s.clock += 2_500;
+    live.tick();
+    await live.idle();
+    assert.equal(live.active()[0]!.state, 'open', '重启后双查单恢复为 open');
+  }
+
+  // 6) parallel_ioc beforeSend 复核超信号延时拦截，且 committedSinceRead 取最新 openA 确认时间
+  {
+    const h = makeLiveHarness('unifiedAccount', false);
+    const live = h.boot();
+    live.update({ exec: { openSignalMaxLagMs: 100 } }, () => true);
+    let shifted = false;
+    h.s.onBeforeSend = () => {
+      if (!shifted) { shifted = true; h.s.clock += 200; }
+    };
+    const fn = live.prepare(pair, { ...arbSig(180), signalAt: h.s.clock }, sampleAt(h.s.clock, 180.51, 180.0)) as () => void;
+    assert.equal(typeof fn, 'function');
+    fn();
+    await live.idle();
+    assert.equal(h.s.sent.length, 0, 'beforeSend 检查超出 openSignalMaxLagMs 后双腿不发单');
+    assert.equal(live.active().length, 0);
+    assert.equal(h.store.liveClosed(10)[0]?.closeReason, 'not_filled');
+
+    // 第 1 次未成 confirmAt < readAt，第 2 次 retry confirmAt >= readAt：committedSinceRead 应取最新 confirmAt 计入占用保证金
+    const hc = makeLiveHarness('disabled', false);
+    const readAt = hc.s.clock;
+    hc.store.saveLive({
+      id: 'l-retry-open', symbol: pair.key, paperId: 'p-retry', direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+      openedAt: readAt - 10_000, updatedAt: readAt, closedAt: null,
+      a: { venue: 'xyz', accountHash: accountHashOf('xyz', ALL_KEYS)!, symbol: 'xyz:NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: pair.a.market, code: 'NVDA' },
+      b: { venue: 'entropy', accountHash: accountHashOf('entropy', ALL_KEYS)!, symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: pair.b.market, code: 'NVDA' },
+      plan: { qty: 1, limit: 180.5 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+      strategy: { notionalUsd: 200, entrySpread: 28, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.2, bFeeBps: 0.2, estimated: false, arb: true, clipPolicy },
+      orders: [
+        { role: 'openA', leg: 'a', venue: 'xyz', side: 'sell', clientId: 1, qty: 1, filledQty: 0, expectedPrice: 180.5, limitPrice: 180.4, avgPrice: null, slippageBps: null, signalAt: null, sentAt: readAt - 6_000, ackAt: null, confirmAt: readAt - 5_000, confirmSource: 'sync', status: 'miss' },
+        { role: 'openA', leg: 'a', venue: 'xyz', side: 'sell', clientId: 2, qty: 1, filledQty: 1, expectedPrice: 180.5, limitPrice: 180.4, avgPrice: 180.5, slippageBps: 0, signalAt: null, sentAt: readAt - 100, ackAt: null, confirmAt: readAt, confirmSource: 'sync', status: 'filled' },
+      ],
+    });
+    const hcLive = hc.boot();
+    const blockedRetry = hcLive.prepare(pair, arbSig(400), sampleAt(readAt, 180.51, 180.0));
+    assert.equal(typeof blockedRetry, 'string');
+    assert.match(blockedRetry as string, /可用余额 300\.00 不足单笔金额 400/);
+
+    // 6b) settle 阶段单腿补救 sendHedge 不受开仓 beforeSend 校验误拦（超时 + 价差收敛但仍在 hedgeLimit 内）
+    const hHedge = makeLiveHarness('disabled', false);
+    const liveHedge = hHedge.boot();
+    liveHedge.update({ exec: { openSignalMaxLagMs: 100, hedgeWaitSec: 2, hedgeRetryMs: 200 } }, () => true);
+    hHedge.s.place.xyz.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'a filled', confirmSource: 'sync', confirmAt: hHedge.s.clock }));
+    hHedge.s.place.entropy.push(
+      () => ({ kind: 'done', filledQty: 0, avgPrice: null, note: 'b miss', confirmSource: 'sync', confirmAt: hHedge.s.clock }),
+      () => ({ kind: 'done', filledQty: 0, avgPrice: null, note: 'b retry 1 miss', confirmSource: 'sync', confirmAt: hHedge.s.clock }),
+    );
+    (liveHedge.prepare(pair, { ...arbSig(180), signalAt: hHedge.s.clock }, sampleAt(hHedge.s.clock, 180.51, 180.0)) as () => void)();
+    await liveHedge.idle();
+    assert.equal(liveHedge.active()[0]!.state, 'opening');
+    // 超过开仓信号有效期且盘口价差已收窄到低于入场线（但 B 腿卖一仍在 hedgeLimit 范围内）
+    hHedge.s.clock += 500;
+    hHedge.s.quotes.set('xyz:NVDA', { bid: 180.01, ask: 180.03 });
+    hHedge.s.quotes.set('entropy:NVDA', { bid: 180.00, ask: 180.02 });
+    await liveHedge.drive();
+    assert.equal(liveHedge.active()[0]!.state, 'open', 'settle sendHedge 不被开仓条件拦下，单腿补救成功');
+    assert.equal(liveHedge.active()[0]!.singleLeg, false);
+
+    // 6c) parallel_ioc 腿 1 已通过 beforeSend 后耗时超限/行情微变，腿 2 不再因 openGuard 误放弃并发对冲
+    const hRace = makeLiveHarness('disabled', false);
+    const liveRace = hRace.boot();
+    liveRace.update({ exec: { openSignalMaxLagMs: 100 } }, () => true);
+    hRace.s.onBeforeSend = async venue => {
+      if (venue === 'entropy') {
+        await new Promise(r => setTimeout(r, 15));
+        hRace.s.clock += 200;
+      }
+    };
+    const raceFn = liveRace.prepare(pair, { ...arbSig(180), signalAt: hRace.s.clock }, sampleAt(hRace.s.clock, 180.51, 180.0)) as () => void;
+    raceFn();
+    await liveRace.idle();
+    assert.equal(hRace.s.sent.length, 2, '首腿已跨过 beforeSend 后，兄弟腿继续发单不制造额外单腿');
+    assert.equal(liveRace.active()[0]?.state, 'open');
+  }
+
+  // 7) 兄弟切片转入 stuck（仍留 pending）后，不阻塞正常兄弟切片的回归/止损平仓
+  {
+    const h = makeLiveHarness('disabled', false);
+    const live = h.boot();
+    (live.prepare(pair, arbSig(180), sample) as () => void)();
+    await live.idle();
+    h.s.clock += 3_100;
+    (live.prepare(pair, arbSig(180), sampleAt(h.s.clock, 180.51, 180.0)) as () => void)();
+    await live.idle();
+    const [pos1, pos2] = live.active() as [LivePosition, LivePosition];
+    h.s.place.xyz.push(() => ({ kind: 'unknown', reason: 'stuck timeout' }));
+    live.signalClosePosition(pos1.id, 'revert', h.s.clock);
+    await live.idle();
+    assert.ok(pos1.pending || pos1.pendingB);
+    h.s.resolve.xyz.push({ kind: 'unknown', reason: 'exchange 502' });
+    h.s.clock += 16 * 60_000;
+    await live.drive();
+    assert.equal(pos1.state, 'stuck');
+    assert.ok(pos1.pending || pos1.pendingB, 'stuck 持仓保留未决意图供人工核对');
+
+    live.signalClosePosition(pos2.id, 'revert', h.s.clock);
+    await live.idle();
+    assert.deepEqual(live.active().map(p => [p.id, p.state]), [[pos1.id, 'stuck']], 'stuck 兄弟不阻塞 pos2 正常平仓');
+  }
+});
+
+test('accountsView 统一账户去重、分账模式独立合计、strategyProblem arb 分支与 host/read-token 端点', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-engine-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  let closeOwner: { close(): void } = store;
+  t.after(() => { closeOwner.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let clock = T0;
+  let mode: 'unifiedAccount' | 'disabled' = 'unifiedAccount';
+  let xyzGrowthMode: 'enabled' | 'disabled' = 'enabled';
+  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input instanceof Request ? input.url : input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (url.includes('/orderBookDetails')) {
+      return Response.json({ code: 200, order_book_details: [{ symbol: 'NVDA', market_id: 110, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_quote_amount: '10', taker_fee: '0', mark_price: '180' }] });
+    }
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      const gm = dex === 'xyz' ? xyzGrowthMode : 'enabled';
+      return Response.json([
+        { universe: [{ name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: gm }], collateralToken: 0 },
+        [{ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' }],
+      ]);
+    }
+    if (body.type === 'userAbstraction') return Response.json(mode);
+    if (body.type === 'spotClearinghouseState') {
+      return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '500.0', hold: '20.0' }] });
+    }
+    if (body.type === 'clearinghouseState') {
+      const isXyz = body.dex === 'xyz';
+      return Response.json({
+        marginSummary: { accountValue: isXyz ? '150.0' : '350.0', totalMarginUsed: isXyz ? '10.0' : '20.0' },
+        withdrawable: isXyz ? '140.0' : '330.0',
+        assetPositions: [{ type: 'oneWay', position: { coin: `${body.dex}:NVDA`, szi: isXyz ? '1' : '-1', positionValue: '180', entryPx: '180', unrealizedPnl: isXyz ? '2.0' : '3.0' } }],
+      });
+    }
+    if (body.type === 'userRole') return Response.json({ role: 'agent', data: { user: MAIN_ADDR } });
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, name: 'test', validUntil: 4_102_444_800_000 }]);
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding' || body.type === 'userFees') {
+      return Response.json(body.type === 'userFees' ? { userCrossRate: '0.00045' } : []);
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 10 },
+    symbols: {},
+    confirmed: ['xyz:NVDA|entropy:NVDA'],
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] }, clock);
+  store.addSamples(Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180.0, 180.0)));
+
+  const engine = createVarLighterEngine({
+    store,
+    fetchImpl: fetchImpl as typeof fetch,
+    now: () => clock,
+    signerProblem: () => null,
+    accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
+  });
+  closeOwner = engine;
+
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  await engine.refreshAccounts(() => new AbortController().signal);
+
+  const unifiedView = engine.views.accounts();
+  const xyzVenue = unifiedView.venues.find(v => v.venue === 'xyz')!;
+  const entVenue = unifiedView.venues.find(v => v.venue === 'entropy')!;
+  assert.equal(xyzVenue.sharedMarginWith, 'entropy');
+  assert.equal(entVenue.sharedMarginWith, undefined);
+  assert.equal(unifiedView.totals.equityUsd, 500, 'unifiedAccount 下不重复加倍共享 USDC 权益');
+  assert.equal(unifiedView.totals.availableUsd, 480, 'unifiedAccount 下不重复加倍可用余额');
+  assert.equal(unifiedView.totals.marginUsedUsd, 30, '各 sub-dex 已用保证金正常合并');
+  assert.equal(unifiedView.totals.unrealizedPnlUsd, 5, '各 sub-dex 未实现盈亏正常合并');
+
+  // 切为 disabled（分账模式）时应正常累加两边账户权益与可用
+  mode = 'disabled';
+  clock += 10_000;
+  await engine.refreshAccounts(() => new AbortController().signal);
+  const separateSnap = await fetchAccount(fetchImpl as typeof fetch, new AbortController().signal, 'xyz', { entropy: { address: MAIN_ADDR } });
+  assert.equal(separateSnap.accountMode, 'disabled');
+  const sepView = engine.views.accounts();
+  assert.equal(sepView.venues.find(v => v.venue === 'xyz')!.sharedMarginWith, undefined);
+  assert.equal(sepView.totals.equityUsd, 500, '分账模式下合计 xyz(150) + entropy(350)');
+  assert.equal(sepView.totals.availableUsd, 470, '分账模式下合计 xyz(140) + entropy(330)');
+
+  // host 路由与 read-token 校验
+  const holder = { engine, error: null };
+  const views = varLighterViews(holder);
+  const getRes = await routePage(views, { method: 'GET', path: 'arb', query: [], body: undefined }, () => {});
+  assert.equal(getRes.status, 200);
+  const postRes = await routePage(views, { method: 'POST', path: 'arb/config', query: [], body: { clipUsd: 650 } }, () => {});
+  assert.equal(postRes.status, 200);
+  assert.equal(engine.views.arb().config.clipUsd, 650);
+
+  const btRes = await routePage(views, { method: 'POST', path: 'arb/backtest', query: [], body: { symbol: 'xyz:NVDA|entropy:NVDA', hours: 2 } }, () => {});
+  assert.equal(btRes.status, 200);
+
+  // refreshCatalog 切换 growthMode 后立即清空 arbSnapshots 缓存（不改 clock / revision）
+  assert.equal(engine.views.arb().candidates[0]!.adaptive?.ready, true);
+  xyzGrowthMode = 'disabled';
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  const invalidatedArb = engine.views.arb().candidates[0]!.adaptive!;
+  assert.equal(invalidatedArb.ready, false);
+  assert.match(invalidatedArb.blockedReason ?? '', /非 growthMode/);
+  xyzGrowthMode = 'enabled';
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+  assert.equal(readTokenScope(new URL('http://localhost/api/varlighter/arb')), 'portfolio');
+  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb')), true);
+  assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb/config')), false);
+
+  // strategyProblem 对 saved.arb 持仓忽略普通设置 revision 变化，仅受 arbConfig 与手续费约束
+  const liveDir = mkdtempSync(path.join(tmpdir(), 'dex-arb-strategy-'));
+  const liveStore = openVarLighterStore(path.join(liveDir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(liveDir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  const credKeys = keys.read().keys;
+  let liveEngine: { close(): void } = liveStore;
+  t.after(() => { liveEngine.close(); rmSync(liveDir, { recursive: true, force: true }); });
+  liveStore.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 10 },
+    symbols: {},
+    confirmed: ['xyz:NVDA|entropy:NVDA'],
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  liveStore.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] }, clock);
+  liveStore.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: ['xyz:NVDA|entropy:NVDA'], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, clock);
+  const makeArbDraft = (id: string): LivePosition => ({
+    id, symbol: 'xyz:NVDA|entropy:NVDA', paperId: `p-${id}`, direction: 'a_rich', ratio: 1, state: 'opening', step: 'a', openMode: 'parallel_ioc',
+    openedAt: clock, updatedAt: clock, closedAt: null,
+    a: { venue: 'xyz', accountHash: accountHashOf('xyz', credKeys)!, symbol: 'xyz:NVDA', side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: spec('xyz', 'NVDA', { id: 0 }), code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: accountHashOf('entropy', credKeys)!, symbol: 'io:NVDA', side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: spec('entropy', 'NVDA', { id: 0 }), code: 'NVDA' },
+    plan: { qty: 0.5, limit: 180.5, bQty: 0.5, bLimit: 180.0 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    strategy: { notionalUsd: 100, entrySpread: 30, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, settingsRevision: 1 },
+  });
+  liveStore.saveLive(makeArbDraft('arb-rev-ok'));
+  const eng1 = createVarLighterEngine({
+    store: liveStore, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null,
+    liveKeys: keys, accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }), traders: () => { throw new Error('不应发单'); },
+  });
+  liveEngine = eng1;
+  await eng1.refreshCatalog(new AbortController().signal, 'entropy');
+  await eng1.refreshCatalog(new AbortController().signal, 'xyz');
+  await eng1.refreshAccounts(() => new AbortController().signal);
+  eng1.views.settings({ revision: 1, symbols: { 'xyz:NVDA|entropy:NVDA': { entryBps: 99 } } });
+  await eng1.live()!.drive();
+  const c1 = liveStore.liveClosed(10).find(p => p.id === 'arb-rev-ok')!;
+  assert.ok(c1, 'arb-rev-ok 推进后因无盘口而终止，未被旧设置拦下');
+  assert.doesNotMatch(c1.note, /开仓策略设置已变化/);
+  assert.match(c1.note, /没有报价/);
+
+  eng1.close();
+  const liveStore2 = openVarLighterStore(path.join(liveDir, 'varlighter.sqlite'));
+  liveEngine = liveStore2;
+  liveStore2.saveLive(makeArbDraft('arb-off'));
+  const eng2 = createVarLighterEngine({
+    store: liveStore2, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null,
+    liveKeys: keys, accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }), traders: () => { throw new Error('不应发单'); },
+  });
+  liveEngine = eng2;
+  await eng2.refreshCatalog(new AbortController().signal, 'entropy');
+  await eng2.refreshCatalog(new AbortController().signal, 'xyz');
+  await eng2.refreshAccounts(() => new AbortController().signal);
+  await eng2.views.arbConfig({ enabled: false });
+  await eng2.live()!.drive();
+  const c2 = liveStore2.liveClosed(10).find(p => p.id === 'arb-off')!;
+  assert.equal(c2?.note, '自适应套利已关闭或已移除该配对');
+});
+
+test('runBacktest 因果步进自适应与多切片：growthMode=disabled 拦截与纯因果阈值演化', () => {
+  const samples: Sample[] = [];
+  for (let i = 0; i < 60; i++) {
+    const t = T0 - (60 - i) * 60_000;
+    const spike = i === 30 || i === 32 ? 0.36 : i === 38 ? -0.10 : 0;
+    samples.push(sampleAt(t, 180 + spike, 180));
+  }
+  const cfg = readArbConfig({ enabled: true, clipUsd: 400, maxClipsPerPair: 2, maxPairNotionalUsd: 800, clipCooldownSec: 3, minEntryBps: 6, maxEntryBps: 60 });
+
+  const normalBt = runBacktest(
+    'xyz:NVDA|entropy:NVDA', 'equity', samples, T0 - 40 * 60_000, T0,
+    DEFAULT_SYMBOL, { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 1, minNetBps: 2 },
+    { aFeeBps: 0.2, bFeeBps: 0.2 }, cfg, { aGrowthMode: 'enabled', bGrowthMode: 'enabled', aMinQuote: 10, bMinQuote: 10 },
+  );
+  assert.ok(normalBt.summary.trades >= 1, 'growthMode=enabled 在基差脉冲下至少完成 1 笔往返');
+
+  const blockedBt = runBacktest(
+    'xyz:GOLD|entropy:GOLD', 'metal', samples.map(s => ({ ...s, symbol: 'xyz:GOLD|entropy:GOLD' })), T0 - 40 * 60_000, T0,
+    DEFAULT_SYMBOL, { ...DEFAULT_GLOBAL, minSamples: 15, slippageBps: 1, minNetBps: 2 },
+    { aFeeBps: 4.5, bFeeBps: 4.5 }, cfg, { aGrowthMode: 'disabled', bGrowthMode: 'disabled', aMinQuote: 10, bMinQuote: 10 },
+  );
+  assert.equal(blockedBt.summary.trades, 0);
+  assert.ok(Object.keys(blockedBt.summary.blocked).some(msg => msg.includes('非 growthMode 合约')));
+});
+
+test('分进程 IPC 转发 POST arb/backtest 应答丢失按 504 dex_timeout 返回，不抛 DexOutcomeUnknown', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-ipc-'));
+  const sock = process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-lost` : path.join(dir, 'lost.sock');
+  const server = createServer(connection => connection.once('data', () => connection.destroy()));
+  await new Promise<void>(resolve => server.listen(sock, resolve));
+  const client = createDexClient(sock);
+  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+
+  assert.equal((await client.page({ method: 'POST', path: 'arb/backtest', query: [], body: {} })).status, 504);
+  await assert.rejects(client.page({ method: 'POST', path: 'arb/config', query: [], body: {} }), DexOutcomeUnknown);
+});
+
+class IntegrationFakeSocket implements SocketLike {
+  readyState = 0;
+  sent: Record<string, unknown>[] = [];
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  send(data: string) { this.sent.push(JSON.parse(data)); }
+  close() { this.readyState = 3; }
+  open() { this.readyState = 1; this.onopen?.({}); }
+  push(message: unknown) { this.onmessage?.({ data: JSON.stringify(message) }); }
+}
+
+test('端到端引擎接线：createVarLighterEngine + agent-proofs 并发/顺序开仓、arbConfig 保活、xyz 校验与迟到授权隔离', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-e2e-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+
+  let clock = T0;
+  let roleMode: 'agent' | 'missing' = 'agent';
+  let userRoleCalls = 0;
+  let holdRoleGate = () => {};
+  let holdNextRole = false;
+  const exchangeReqs: { asset: number; nonce: number; reduceOnly: boolean; cloid: string }[] = [];
+  const sockets: IntegrationFakeSocket[] = [];
+
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        { universe: [{ name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 },
+        [{ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' }],
+      ]);
+    }
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+    if (body.type === 'userRole') {
+      userRoleCalls++;
+      // 先快照发起时的角色状态，确保延迟放行仍准确反映旧请求收到的应答（R4 P3）
+      const roleAtStart = roleMode;
+      if (holdNextRole) {
+        holdNextRole = false;
+        await new Promise<void>(resolve => { holdRoleGate = resolve; });
+      }
+      return Response.json(roleAtStart === 'agent' ? { role: 'agent', data: { user: MAIN_ADDR } } : { role: 'missing' });
+    }
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, name: 'test', validUntil: 4_102_444_800_000 }]);
+    if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '2000.0', hold: '20.0' }] });
+    if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '1000.0', totalMarginUsed: '0' }, withdrawable: '1000.0', assetPositions: [] });
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding' || body.type === 'userFees') {
+      return Response.json(body.type === 'userFees' ? { userCrossRate: '0.00045' } : []);
+    }
+    if (body.action && typeof body.action === 'object') {
+      const orders = (body.action as { orders?: { a: number; r: boolean; s: string; p: string; c: string }[] }).orders ?? [];
+      const order = orders[0]!;
+      exchangeReqs.push({ asset: order.a, nonce: Number(body.nonce), reduceOnly: order.r, cloid: order.c });
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: order.s, avgPx: order.p } }] } } });
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 10, slippageBps: 1, minNetBps: 1 },
+    symbols: {},
+    confirmed: ['xyz:NVDA|entropy:NVDA'],
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, {
+    ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'], clipUsd: 200, minEntryBps: 5, maxEntryBps: 60,
+  }, clock);
+  store.setState(LIVE_SETTINGS_KEY, {
+    ...DEFAULT_LIVE_SETTINGS, on: true, pairs: ['xyz:NVDA|entropy:NVDA'], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 },
+  }, clock);
+  store.addSamples(Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180.0, 180.0)));
+
+  const engine = createVarLighterEngine({
+    store,
+    fetchImpl: fetchImpl as typeof fetch,
+    now: () => clock,
+    signerProblem: () => null,
+    liveKeys: keys,
+    entropyExecWs: false,
+    connect: () => { const s = new IntegrationFakeSocket(); sockets.push(s); return s; },
+    accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
+  });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  await engine.views.liveSettings({
+    exec: { confirmMs: 0, hedgeWaitSec: 2, hedgeRetryMs: 200, hedgeQuietMs: 0, openQuoteMaxAgeMs: 5_000, openSignalMaxLagMs: 1_000, volatilityPauseBps: 0 },
+  });
+
+  const pushBbo = (xyzMid: number, ioMid: number) => {
+    for (const sock of sockets) {
+      const coins = sock.sent
+        .map(m => (m as { subscription?: { coin?: string } }).subscription?.coin)
+        .filter((c): c is string => typeof c === 'string');
+      if (coins.includes('xyz:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'xyz:NVDA', time: clock, bbo: [{ px: String(xyzMid - 0.01), sz: '50', n: 1 }, { px: String(xyzMid + 0.01), sz: '50', n: 1 }] } });
+      }
+      if (coins.includes('io:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: String(ioMid - 0.01), sz: '50', n: 1 }, { px: String(ioMid + 0.01), sz: '50', n: 1 }] } });
+      }
+    }
+  };
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const tick = async () => { engine.entropyAgentTick(); await settle(); };
+
+  engine.startStreams();
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  for (const s of sockets) if (s.readyState === 0) s.open();
+  await engine.refreshAccounts(() => new AbortController().signal);
+
+  // 1) 真实 xyz|entropy parallel_ioc 双 Hyperliquid 并发开仓：agentProofs 单次核对后双腿复用，nonce 严格递增
+  pushBbo(180.50, 180.00);
+  await engine.live()!.idle();
+  assert.equal(exchangeReqs.length, 2, 'parallel_ioc 真实发出 xyz 与 io 两笔开仓单');
+  assert.equal(userRoleCalls, 1, 'parallel_ioc 并发双腿复用同一份 agentProofs 核对，只查 1 次 userRole');
+  assert.ok(exchangeReqs[0]!.nonce !== exchangeReqs[1]!.nonce, '两笔并发单共享单调唯一 nonce');
+  assert.equal(engine.live()!.active().length, 1);
+  assert.equal(engine.live()!.active()[0]!.state, 'open');
+
+  const p1Id = engine.live()!.active()[0]!.id;
+  engine.views.liveClose({ id: p1Id });
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0);
+
+  // 2) 真实 xyz|entropy 顺序模式开仓（60s 内命中同一 agentProofs；过期后也只核对 1 次，verifyEntropy + 两腿 place 不冲突）
+  await engine.views.arbConfig({ enabled: false });
+  engine.views.settings({
+    revision: 1,
+    symbols: { 'xyz:NVDA|entropy:NVDA': { enabled: true, entryBps: 5, exitBps: -2, stopBps: 80, notionalUsd: 200, maxHoldMinutes: 60, cooldownMinutes: 0 } },
+  });
+  exchangeReqs.length = 0;
+  clock += 11 * 60_000;
+  await engine.refreshAccounts(() => new AbortController().signal);
+  pushBbo(180.52, 180.00);
+  await engine.live()!.idle();
+  assert.equal(exchangeReqs.length, 2, '顺序模式 xyz|entropy 不因代理核对自相取代');
+  assert.equal(userRoleCalls, 2, '缓存过期后顺序两腿也仅核对 1 次');
+  assert.equal(engine.live()!.active()[0]?.state, 'open');
+
+  engine.views.liveClose({ id: engine.live()!.active()[0]!.id });
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0);
+
+  // 3a) arbConfig + xyz 后台保活（liveSettings.pairs 为空，仅 arbConfig 含 lighter|xyz 时，满 30s 触发补核；关闭则停止）
+  await engine.views.liveSettings({ on: true, pairs: [] });
+  await engine.views.arbConfig({ enabled: true, pairs: ['lighter:NVDA|xyz:NVDA'] });
+  const beforeTick = userRoleCalls;
+  clock += 29_999; await tick();
+  assert.equal(userRoleCalls, beforeTick, '未满 30 秒不触发后台补核');
+  clock += 1; await tick();
+  assert.equal(userRoleCalls, beforeTick + 1, 'entropyOrdersExpected 覆盖 arbConfig 与 xyz，满 30 秒自动补核');
+  await engine.views.arbConfig({ enabled: false });
+  clock += 30_000; await tick();
+  assert.equal(userRoleCalls, beforeTick + 1, '关闭自适应套利且无 liveSettings HL 配对后停止后台补核');
+
+  // 3b) liveSettings 启用纯 xyz 配对（lighter:NVDA|xyz:NVDA）须走 pairUsesEntropy 校验；启用 arbConfig 时若满 30s 立即预热
+  roleMode = 'missing';
+  const xyzEnableErr = await Promise.resolve().then(() => engine.views.liveSettings({ on: true, pairs: ['lighter:NVDA|xyz:NVDA'] })).catch(err => err);
+  assert.equal((xyzEnableErr as { status?: number })?.status, 400, 'liveSettings 开启 lighter|xyz 触发 Entropy 授权核对并按拒单拦截');
+  roleMode = 'agent';
+  clock += 61_000;
+  await engine.views.liveSettings({ on: true, pairs: ['xyz:NVDA|entropy:NVDA'] });
+  const beforeWarm = userRoleCalls;
+  clock += 30_000;
+  await engine.views.arbConfig({ enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] });
+  await settle();
+  assert.equal(userRoleCalls, beforeWarm + 1, '保存启用含 HL 的 arbConfig 且缓存满 30s 时立即触发预热补核');
+
+  // 3c) 冷缓存拒单 + 被取代的滞后授权成功（R4 P3 + L209）隔离（推进超过 5 分钟 MIN_COOLDOWN_MS 与 60s 缓存时限）
+  clock += 6 * 60_000;
+  await engine.refreshAccounts(() => new AbortController().signal);
+  roleMode = 'missing';
+  exchangeReqs.length = 0;
+  // 前两笔按 IOC 限价成交将 ewmaSlippageBps 推高、使自适应 costFloor 抬至 ~64 bps，用 ~88 bps 跨过入场门槛以触发开仓前冷缓存授权核对
+  pushBbo(181.60, 180.00);
+  await engine.live()!.idle();
+  assert.equal(exchangeReqs.length, 0, '冷缓存授权限流/拒绝后不发任何下单请求');
+  const entropyProb = engine.views.orderBench().venues.find(v => v.venue === 'entropy')?.venueProblem ?? '';
+  assert.match(entropyProb, /未确认该 API 钱包/, '冷缓存核对拒绝写入 agentFailure 并经 venueProblem 暴露');
+  await assert.rejects(engine.entropyAgentGuard(), /未确认该 API 钱包|未能核实/, '拒单后 agentProofs 不可用');
+
+  // 恢复后验证：较早慢请求（发起时 roleAtStart = agent）被较新的拒绝取代，延迟返回 agent 后返 409 且不清除拒绝或写入 agentProofs
+  clock += 61_000;
+  roleMode = 'agent';
+  await engine.views.liveSettings({ on: true, pairs: ['xyz:NVDA|entropy:NVDA'] });
+  holdNextRole = true;
+  const slowSettings = Promise.resolve()
+    .then(() => engine.views.liveSettings({ on: true, pairs: ['xyz:NVDA|entropy:NVDA'] }))
+    .catch(err => err);
+  await new Promise(r => setImmediate(r));
+  roleMode = 'missing';
+  const deniedErr = await Promise.resolve().then(() => engine.views.liveSettings({ on: true, pairs: ['xyz:NVDA|entropy:NVDA'] })).catch(err => err);
+  assert.equal((deniedErr as { status?: number })?.status, 400);
+  holdRoleGate();
+  const slowResult = await slowSettings;
+  assert.equal((slowResult as { status?: number })?.status, 409, '更早发起但返回 agent 的请求已被取代返 409');
+  assert.match(engine.views.orderBench().venues.find(v => v.venue === 'entropy')?.venueProblem ?? '', /未确认该 API 钱包/, '迟到成功不能清除已记录的拒绝状态');
+  await assert.rejects(engine.entropyAgentGuard());
+});
+
+test('P1 回归：createEntropyTrader 在 requireAgent 过期抛错时先于 order.beforeSend 拦截，不污染 parallel_ioc 兄弟腿', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-p1-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let clock = T0;
+  let hlNonce = 0;
+  let entropyHttp = 0;
+  let lighterHttp = 0;
+  const ltKey = { accountIndex: 101, apiKeyIndex: 4, privateKey: 'aa'.repeat(40) };
+  const keys: LiveKeys = { entropy: { address: MAIN_ADDR, privateKey: AGENT_PK }, lighter: ltKey };
+  const xyzLeg = spec('xyz', 'NVDA', { id: 0 });
+  const ltLeg = spec('lighter', 'NVDA', { id: 110, takerFeeBps: 0 });
+  const pair: PairInfo = {
+    key: 'xyz:NVDA|lighter:NVDA', a: { venue: 'xyz', symbol: 'NVDA', market: xyzLeg }, b: { venue: 'lighter', symbol: 'NVDA', market: ltLeg },
+    ratio: 1, symbol: 'NVDA', name: 'NVIDIA', kind: 'equity', identity: 'verified', gapBps: 0, custom: false, note: '',
+  };
+
+  let xyzReady!: () => void;
+  const waitXyz = new Promise<void>(resolve => { xyzReady = resolve; });
+
+  const xyzTrader = createEntropyTrader({
+    key: keys.entropy!, dex: 'xyz',
+    // 签名/nonce 在 verifyAgent (L127 passed at T0 < T0+50) 之后执行：令 clock 跨越 validUntil(T0+50)，但仍在 openSignalMaxLagMs(200) 内
+    nextNonce: () => { clock += 100; xyzReady(); return ++hlNonce; },
+    now: () => clock,
+    verifyAgent: (key, signal) => verifyEntropyAgent(key, async (_u, init) => {
+      const req = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (req.type === 'userRole') return Response.json({ role: 'agent', data: { user: MAIN_ADDR } });
+      return Response.json([{ address: AGENT_ADDR, name: 'test', validUntil: T0 + 50 }]);
+    }, signal, () => clock),
+    fetchImpl: async (_u, init) => {
+      const req = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+      entropyHttp++;
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [] } } });
+    },
+  });
+  const lighterTrader = createLighterTrader({
+    venue: 'lighter', key: ltKey, now: () => clock,
+    signer: async () => ({ signCreateOrder() { return { txType: 14, txInfo: '{}', txHash: '0x1' }; }, createAuthToken: () => 't' }),
+    fetchImpl: async url => {
+      if (String(url).includes('/nextNonce?')) { await waitXyz; clock += 150; return Response.json({ code: 200, nonce: 1 }); }
+      lighterHttp++;
+      return Response.json({ code: 200 });
+    },
+  });
+
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, clock);
+  const live = createLiveTrader({
+    store, now: () => clock, log: () => {},
+    keys: { read: () => ({ keys, problem: null }), view: () => ({ lighter: true, rh: false, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    trader: v => (v === 'xyz' ? xyzTrader : lighterTrader),
+    venueProblem: () => null,
+    pairOf: k => (k === pair.key ? pair : undefined),
+    quote: info => ({ bid: info.venue === 'xyz' ? 180.50 : 179.99, ask: info.venue === 'xyz' ? 180.52 : 180.01, at: clock, changedAt: clock - 1_000 }),
+    takerFeeBps: () => 0.2,
+    account: () => ({ at: clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+    readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  live.update({ exec: { confirmMs: 0, openQuoteMaxAgeMs: 5_000, openSignalMaxLagMs: 200, volatilityPauseBps: 0 } }, () => true);
+
+  const fn = live.prepare(pair, {
+    direction: 'a_rich', notionalUsd: 200, signalAt: T0, openMode: 'parallel_ioc', iocSlippageBps: 15,
+    check: { entryBps: 5, exitBps: -2, stopBps: 80, slippageBps: 1, minNetBps: 1 },
+    strategy: { entrySpread: 28, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0, estimated: false, rules: { exitBps: -2, stopBps: 80, maxHoldMinutes: 60 } },
+  }, sampleAt(T0, 180.51, 180.0, { symbol: pair.key })) as () => void;
+  fn();
+  await live.idle();
+  assert.equal(entropyHttp, 0, 'orders.ts:204 requireAgent 先于 beforeSend 抛错，Entropy/XYZ 未发送');
+  assert.equal(lighterHttp, 0, 'anyPassedBeforeSend 未被污染，Lighter 兄弟腿同样被 signalLagProblem 拦截，0 单到达交易所');
+  assert.equal(live.active().length, 0);
+  assert.equal(store.liveClosed(10)[0]?.closeReason, 'not_filled');
+});
+
+test('P1 回归：allStats 回退保留请求时段 regime 语义、防止缓存穿透与平滑步频错配', () => {
+  const pair = makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA'));
+  const sparseRth = { regime: 'rth' as const, samples: 10, median: 0, mean: 0, sigma: 7, std: 8, p05: -10, p25: -4, p75: 5, p95: 13, costMedian: 2, halfLifeMin: 25, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 6, deviation90: 15, deviation95: 19 };
+  const allBase = { regime: 'all' as const, samples: 200, median: 0, mean: 0, sigma: 7, std: 8, p05: -10, p25: -4, p75: 5, p95: 13, costMedian: 2, halfLifeMin: 25, crossingsPerDay: 8, opportunityShare: 0.2, deviation75: 6, deviation90: 15, deviation95: 19 };
+
+  // 缺盘口成本失败场景同样保留目标时段 regime 与 fallback
+  const noCostFail = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: sparseRth, allStats: { ...allBase, costMedian: null }, minSamples: 60,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(noCostFail.ready, false);
+  assert.equal(noCostFail.fallback, true);
+  assert.equal(noCostFail.regime, 'rth');
+
+  // 1) 回退 allStats 时 snapshot.regime 保持请求时段 'rth' 且 fallback 为 true
+  const s1 = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: sparseRth, allStats: allBase, minSamples: 60,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.equal(s1.ready, true);
+  assert.equal(s1.fallback, true);
+  assert.equal(s1.regime, 'rth');
+
+  // 2) 同回退状态与同时段延续平滑（受 ±2.5 bps 步长约束）
+  const wideAll = { ...allBase, sigma: 18, deviation90: 36, deviation95: 42 };
+  const s2 = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: sparseRth, allStats: wideAll, minSamples: 60,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: s1, now: T0 + 300_000,
+  });
+  assert.equal(s2.fallback, true);
+  assert.equal(s2.regime, 'rth');
+  assert.ok(s2.entryBpsRich - s1.entryBpsRich <= 2.5 + 1e-9, '同回退状态下延续 EMA 平滑步长');
+
+  // 3) 专时段达标切回 fallback=false 或切换时段时不拖滞旧回退平滑值
+  const fullRth = { ...wideAll, regime: 'rth' as const, samples: 120 };
+  const s3 = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'rth', stats: fullRth, allStats: wideAll, minSamples: 60,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: s2, now: T0 + 600_000,
+  });
+  assert.equal(s3.fallback, false);
+  assert.equal(s3.regime, 'rth');
+  assert.ok(s3.entryBpsRich - s2.entryBpsRich > 2.5, '切回专时段不再被旧回退值限制步长');
+
+  const s4 = computeAdaptiveParams({
+    config: DEFAULT_ARB_CONFIG, pair, regime: 'ext', stats: { ...wideAll, regime: 'ext', samples: 10 }, allStats: wideAll, minSamples: 60,
+    fees: { aFeeBps: 0.2, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: s2, now: T0 + 600_000,
+  });
+  assert.equal(s4.regime, 'ext');
+  assert.ok(s4.entryBpsRich - s2.entryBpsRich > 2.5, '跨时段回退不继承另一时段的平滑状态');
+});
+
+test('P1/P2 引擎回归：allStats 回退命中 300s 缓存、updateSettings 计入 arbConfig 10 腿上限', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-quota-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  let clock = T0; // NY 10:00 -> rth
+  const names = Array.from({ length: 11 }, (_, i) => `SYM${i}`);
+  const pairKeys = names.map(sym => `xyz:${sym}|entropy:${sym}`);
+
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        { universe: names.map(sym => ({ name: `${dex}:${sym}`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' })), collateralToken: 0 },
+        names.map(() => ({ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' })),
+      ]);
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, windowHours: 24, minSamples: 40, slippageBps: 1, minNetBps: 1 },
+    symbols: {},
+    confirmed: pairKeys,
+    combos: ['xyz|entropy'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: pairKeys.slice(0, 10), refreshSec: 300 }, clock);
+
+  // overnight 30 条 + rth 15 条 = 45 >= minSamples(40)，但 rth 仅 15 < 40，触发 allStats 回退
+  store.addSamples([
+    ...Array.from({ length: 30 }, (_, i) => sampleAt(T0 - 10 * 3_600_000 + i * 60_000, 180, 180, { symbol: pairKeys[0]!, regime: 'overnight' })),
+    ...Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180, 180, { symbol: pairKeys[0]!, regime: 'rth' })),
+  ]);
+
+  const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+
+  // P1：300s 缓存周期内多次读取不重复扫库（11 个候选首次各读 1 次）
+  const spaced = t.mock.method(store, 'samplesSpaced');
+  const first = engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!;
+  assert.equal(first.ready, true);
+  assert.equal(first.fallback, true);
+  assert.equal(first.regime, 'rth');
+  const afterFirst = spaced.mock.callCount();
+  assert.equal(afterFirst, pairKeys.length, '首次计算每个候选配对各读 1 次历史样本');
+  clock += 30_000;
+  engine.views.arb();
+  clock += 30_000;
+  engine.views.arb();
+  assert.equal(spaced.mock.callCount(), afterFirst, '回退窗口在 300s 缓存期内命中 arbSnapshots，不重复扫库');
+  clock += 240_000;
+  engine.views.arb();
+  assert.equal(spaced.mock.callCount(), afterFirst + pairKeys.length, '超过 refreshSec 后才按候选数重新计算');
+
+  // P2：arbConfig 已占 10 条腿后，updateSettings 新启用第 11 条腿必须按 too_many 拦截
+  assert.throws(
+    () => engine.views.settings({ revision: 1, symbols: { [pairKeys[10]!]: { ...DEFAULT_SYMBOL, enabled: true } } }),
+    error => (error as { code?: string; status?: number }).code === 'too_many' && (error as { status?: number }).status === 400,
+    'updateSettings 计入 arbConfig.pairs 后阻止超出 MAX_DEPTH_MARKETS(10)',
+  );
+  // 未增新腿的全局参数修改照旧放行
+  const updated = engine.views.settings({ revision: 1, global: { slippageBps: 2 } }) as { revision: number; global: { slippageBps: number } };
+  assert.equal(updated.global.slippageBps, 2);
+});

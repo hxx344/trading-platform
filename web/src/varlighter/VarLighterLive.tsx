@@ -21,7 +21,7 @@ const KEY_FIELDS: Record<KeyVenue, { title: string; hint: string; fields: { key:
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
   rh: { title: 'Lighter RH', hint: 'RH 链是另一套账户与密钥，要在 RH 上单独新建。', fields: [
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254，157 保留' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
-  entropy: { title: 'Entropy（Hyperliquid）', hint: '在 Hyperliquid 的 API 页生成 API 钱包并授权，填主账户地址与 API 钱包的私钥。', fields: [
+  entropy: { title: 'Entropy / XYZ（Hyperliquid）', hint: '在 Hyperliquid 的 API 页生成 API 钱包并授权，填主账户地址与 API 钱包的私钥（Entropy 与 XYZ 共用）。', fields: [
     { key: 'address', label: '主账户地址', hint: '0x 开头，40 位十六进制' }, { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥' }] },
 };
 const KEY_VENUES = ['lighter', 'rh', 'entropy'] as const;
@@ -112,7 +112,7 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
   const known = new Set(view.candidates.map(item => item.key));
   const gone = pairs.filter(key => !known.has(key));
   const dirty = !sameLiveForm(form, liveSwitchForm(saved, savedExec));
-  const missing = (key: string) => { const item = view.candidates.find(row => row.key === key); return item ? [item.a.venue, item.b.venue].filter(venue => !view.keys[venue as KeyVenue]) : []; };
+  const missing = (key: string) => { const item = view.candidates.find(row => row.key === key); return item ? [item.a.venue, item.b.venue].filter(venue => !view.keys[(venue === 'xyz' ? 'entropy' : venue) as KeyVenue]) : []; };
   // 总开关只在点「打开实盘」「关闭实盘」时才提交；保存配对与限额不带它，免得用几秒前的视图把别处刚改的开关改回去。
   const send = (body: Record<string, unknown>, done: string) => { void write.run('settings', () => api(`${LIVE_PATH}/settings`, { body }), () => { void onChanged(); return done; }); };
   const save = (done: string) => { if (parsed.ok && parsedExec.ok) send({ pairs, limits: parsed.value, exec: parsedExec.value }, done); };
@@ -169,7 +169,7 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
         <a className="vl-symbol" href={varLighterHref('detail', item.key)}>{item.symbol}</a> {venueShort(item.a.venue)}↔{venueShort(item.b.venue)}</label>
       <span className="muted">{liveCandidateStatus({ paused, brake: brake ? `自动暂停至 ${stampText(brake.until)}：${brake.reason}` : undefined, missing: lack.length ? `缺凭据：${lack.map(venue => view.venueNames[venue]).join('、')}` : undefined, enabled: item.enabled })}</span>
 
-    </li>; })}</ul> : <TableEmpty>没有两腿都能下单的配对。实盘只做 Lighter 主网、Lighter RH、Entropy 之间的配对，带 Var 腿的不上实盘；在下面「自动配对」里开启这些场所的组合。</TableEmpty>}
+    </li>; })}</ul> : <TableEmpty>没有两腿都能下单的配对。实盘只做 Lighter 主网、Lighter RH、Entropy、XYZ 之间的配对，带 Var 腿的不上实盘；在下面「自动配对」或「自适应套利」页开启组合。</TableEmpty>}
     {gone.length ? <p className="vl-note err">已勾选但目录里已经没有的配对：{gone.join('、')} <button type="button" className="button secondary" onClick={() => setPairs(list => list.filter(key => known.has(key)))}>去掉</button></p> : null}
     <h3 className="vl-live-sub">限额</h3>
     <div className="vl-fields">
@@ -185,7 +185,7 @@ function SwitchPanel({ view, onChanged }: { view: LiveView; onChanged: () => Pro
       {execForm.firstLeg === undefined ? null : <label className="vl-field">开仓先发哪条腿
         <select value={execForm.firstLeg} disabled={write.busy !== null} onChange={event => { const firstLeg = event.target.value as LiveExecSettings['firstLeg']; setForm(value => ({ ...value, exec: { ...value.exec, firstLeg } })); }}>
           {LIVE_FIRST_LEG_OPTIONS.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}</select>
-        <small>默认先发 Entropy 腿（下单同步返回成交），另一条腿按它的实际成交量对冲；两腿都不是或都是 Entropy 时先发 A 腿</small>
+        <small>默认先发 Entropy 腿（下单同步返回成交；XYZ 同样复用 Entropy 账户通道），另一条腿按实际成交量对冲；两腿都在或都不在 Entropy 时先发 A 腿</small>
       </label>}
       <label className="vl-field vl-live-check"><span>余额自适应</span>
         <span className="vl-live-checkrow"><input type="checkbox" checked={execForm.autoSizeByBalance} disabled={write.busy !== null} onChange={event => { const on = event.target.checked; setForm(value => ({ ...value, exec: { ...value.exec, autoSizeByBalance: on } })); }} />余额不足按 95% 自动缩量</span>
@@ -216,7 +216,7 @@ function KeysPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promi
     <div className="panel-heading"><h2>下单凭据</h2><span className="muted">保存在服务器上只有 DEX 价差服务能读的文件里；页面与接口都不回显</span></div>
     <div className="vl-actions vl-pause"><Callout tone="warning">只填交易所的 API 密钥私钥或 API 钱包私钥（只能交易、不能提币）。不要填主钱包私钥或助记词。请通过 HTTPS 或可信网络打开本页再录入。</Callout>
       {view.keysProblem ? <Callout tone="error">{view.keysProblem}</Callout> : null}
-      {view.signerProblem ? <Callout tone="warning">Lighter 签名器不可用：{view.signerProblem}。两条 Lighter 链暂时下不了单，Entropy 不受影响。</Callout> : null}</div>
+      {view.signerProblem ? <Callout tone="warning">Lighter 签名器不可用：{view.signerProblem}。两条 Lighter 链暂时下不了单，Entropy / XYZ 不受影响。</Callout> : null}</div>
     <div className="vl-live-keys">{KEY_VENUES.map(venue => <KeyForm key={venue} venue={venue} configured={view.keys[venue]} onChanged={onChanged} />)}</div>
   </section>;
 }
@@ -289,6 +289,8 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
       <tbody>{view.positions.map(position => { const label = pairLabel(position.symbol), cells = positionMarkCells(view.marks?.[position.id], view.now - position.openedAt, position); return <tr key={position.id}>
         <td><a className="vl-symbol" href={varLighterHref('detail', position.symbol)}>{label.symbol}</a><small>{label.short} · {directionLabel(position.direction, label.a, label.b)}</small></td>
         <td><Badge tone={STATE_TONE[position.state]}>{STATE_TEXT[position.state]}</Badge>
+          {position.openMode === 'parallel_ioc' ? <Badge tone="info">并发 IOC</Badge> : null}
+          {position.strategy?.arb ? <Badge>自适应</Badge> : null}
           {[position.pending, position.pendingB].map(order => order && <small key={order.clientId}>{position[order.leg].venue} · {position[order.leg].symbol} · 订单 {order.clientId}</small>)}
           {position.state === 'stuck' && [position.a, position.b].map(leg => <small key={leg.venue}>{leg.venue} · 原账户指纹 {leg.accountHash ?? '旧记录未保存'}</small>)}
           {position.note ? <small className="vl-live-note">{position.note}</small> : null}</td>
@@ -320,7 +322,7 @@ function TradesPanel({ view, traded }: { view: LiveView; traded: LivePosition[] 
       {traded.length ? <div className="vl-table"><table>
         <thead><tr><th>标的 · 方向</th><th className="num">净盈亏</th><th>结束</th><th>原因</th><th className="num">A 开 / 平</th><th className="num">B 开 / 平</th></tr></thead>
         <tbody>{traded.map(trade => { const label = pairLabel(trade.symbol), telemetry = tradeTelemetrySummary(trade); return <tr key={trade.id}>
-          <td>{label.symbol}<small>{label.short} · {directionLabel(trade.direction, label.a, label.b)}{trade.singleLeg ? ' · 单腿' : ''}</small></td>
+          <td>{label.symbol}{trade.openMode === 'parallel_ioc' ? <Badge tone="info">并发 IOC</Badge> : null}{trade.strategy?.arb ? <Badge>自适应</Badge> : null}<small>{label.short} · {directionLabel(trade.direction, label.a, label.b)}{trade.singleLeg ? ' · 单腿' : ''}</small></td>
           <td className={`num vl-${tone(trade.netUsd) || 'dim'}`}>{signedUsd(trade.netUsd)}{trade.a.estimated || trade.b.estimated ? <small>含估算价</small> : null}</td>
           <td>{trade.closedAt ? stampText(trade.closedAt) : '—'}<small>持有 {duration((trade.closedAt ?? trade.updatedAt) - trade.openedAt)}</small></td>
           <td className="wrap">{reasonLabel(trade.closeReason)}{telemetry ? <small>{telemetry}</small> : null}{trade.note ? <small>{trade.note}</small> : null}</td>

@@ -7,16 +7,19 @@ import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { addressOf } from '../aster/eip712.ts';
 import { KEY_VENUES, parseEntropyAccount, parseLighterAccount, type DexAccounts, type KeyVenue } from '../dex/keys.ts';
+import type { LiveVenue } from './model.ts';
 
 export const LIVE_KEYS_FILE = 'live-keys.json';
 const VERSION = 1;
 
+export const keyVenueOf = (venue: LiveVenue): KeyVenue => venue === 'xyz' ? 'entropy' : venue;
+
 export interface LighterKey { accountIndex: number; apiKeyIndex: number; /** 40 字节，十六进制，不带 0x。 */ privateKey: string }
 export interface EntropyKey { /** 主账户地址（小写）。 */ address: string; /** API 钱包私钥，0x 加 64 位十六进制。 */ privateKey: string }
 export interface LiveKeys { lighter?: LighterKey; rh?: LighterKey; entropy?: EntropyKey }
-/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。 */
-export function accountHashOf(venue: KeyVenue, accounts: DexAccounts): string | null {
-  const raw = venue === 'entropy' ? accounts.entropy?.address.toLowerCase() : accounts[venue]?.accountIndex;
+/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。XYZ 复用 Hyperliquid 主账户地址并带独立前缀。 */
+export function accountHashOf(venue: LiveVenue, accounts: DexAccounts): string | null {
+  const raw = venue === 'entropy' || venue === 'xyz' ? accounts.entropy?.address.toLowerCase() : accounts[venue]?.accountIndex;
   return raw === undefined ? null : createHash('sha256').update(`${venue}:${raw}`).digest('hex').slice(0, 16);
 }
 /** 页面能看到的：每个场所是否已配置，不带任何标识。 */

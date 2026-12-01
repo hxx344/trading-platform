@@ -18,7 +18,7 @@ import {
   formFromConfig, formatDbBytes, formatEventVenue, formatLagMs, lagTone, lagVerdict, leadWatcherRequest,
 } from '../src/varlighter/varlighter-lead-form.ts';
 import {
-  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalForm, globalRequest, parseState,
+  EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalFields, globalForm, globalRequest, parseState,
   SIMPLE_SORT_KEYS, directionSides, entryProgress, matchesCombo, pairLabel, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch, quickEnableBody,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, recordingStatus, binanceRecordingConnection,
@@ -305,10 +305,12 @@ test('overview simple view: entry progress, sell and buy venues, stored mode', (
 });
 
 test('accounts tab helpers: route, filters, series selection and formatting', () => {
-  assert.deepEqual(VARLIGHTER_TABS.map(item => item.id), ['overview', 'detail', 'accounts', 'ready', 'lead', 'order-bench']);
-  assert.deepEqual(ACCOUNT_VENUE_FILTERS.map(item => item.id), ['all', 'lighter', 'rh', 'entropy']);
+  assert.deepEqual(VARLIGHTER_TABS.map(item => item.id), ['overview', 'arb', 'detail', 'accounts', 'ready', 'lead', 'order-bench']);
+  assert.deepEqual(ACCOUNT_VENUE_FILTERS.map(item => item.id), ['all', 'lighter', 'rh', 'entropy', 'xyz']);
   assert.equal(varLighterHref('accounts'), '#/varlighter/accounts');
   assert.deepEqual(parseRoute('#/varlighter/accounts'), { page: 'varlighter', tab: 'accounts', symbol: null });
+  assert.deepEqual(parseRoute('#/varlighter/arb'), { page: 'varlighter', tab: 'arb', symbol: null });
+  assert.deepEqual(parseRoute('#/varlighter/detail/xyz:NVDA|entropy:NVDA'), { page: 'varlighter', tab: 'detail', symbol: 'xyz:NVDA|entropy:NVDA' });
 
   const positions = [{ venue: 'lighter', symbol: 'ETH' }, { venue: 'entropy', symbol: 'io:NVDA' }];
   const trades = [{ venue: 'lighter', id: '1' }, { venue: 'rh', id: '2' }];
@@ -887,4 +889,22 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
   assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', offsetBps: '99' }, entropyVenue, null, false).error, /100 到 500/);
   assert.match(validateOrderBenchForm({ ...DEFAULT_ORDER_BENCH_FORM, symbol: 'NVDA', note: 'x'.repeat(61) }, entropyVenue, null, false).error, /60/);
   assert.throws(() => parseOrderBenchView({}), /格式不对/);
+
+  // 旧版 v0.134.1 后端缺少 xyzFeeBps 时不渲染也不提交，且 xyz 盈亏曲线标题口径与 entropy 一致
+  const { xyzFeeBps: _dropped, ...legacyGlobal } = DEFAULT_GLOBAL;
+  void _dropped;
+  const legacyFields = globalFields(legacyGlobal);
+  assert.equal(legacyFields.some(f => f.key === 'xyzFeeBps'), false);
+  const legacyParsed = globalRequest(globalForm({ ...legacyGlobal, paused: false }), legacyFields);
+  assert.equal(legacyParsed.ok, true);
+  if (legacyParsed.ok) {
+    assert.equal('xyzFeeBps' in legacyParsed.value, false);
+    assert.deepEqual(readGlobalParams(legacyParsed.value), DEFAULT_GLOBAL);
+  }
+  assert.equal(globalFields(DEFAULT_GLOBAL).some(f => f.key === 'xyzFeeBps'), true);
+
+  const xyzCurve = selectedVenuePnlCurve({
+    venues: [{ venue: 'xyz', name: 'XYZ', collateralAsset: 'USDC', equityCurve: [], pnlCurve: [{ at: 1000, pnlUsd: 3.2, equityUsd: null }], pnlError: null }],
+  }, 'xyz');
+  assert.equal(xyzCurve?.title, 'XYZ 累计交易净盈亏（含资金费与手续费）');
 });

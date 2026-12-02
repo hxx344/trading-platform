@@ -4,7 +4,7 @@
 
 - 状态：已实施，随 v0.155.0 发布；审查记录 [reviews/2026-12-03-module-switch.md](reviews/2026-12-03-module-switch.md)。
 - 等级：R3（root 导入助手写 `config.json`、服务重启、部署激活；关闭的模块里有下单与划转的执行账户）。
-- 回滚版本：v0.154.0（`sudo bash install.sh --version v0.154.0`）。**回退前先在设置页把关闭的模块全部开启**（或手工删掉 `config.json` 的 `disabledModules`）：v0.154.0 不认识这个键，配置检查失败，安装脚本因此也不会自动回退。`"news": false`、`"varScreener": false` 旧版本认识，不用处理。库结构没有变化。
+- 回滚版本：v0.152.1（`sudo bash install.sh --version v0.152.1`）。**回退前先在设置页把关闭的模块全部开启**（或手工删掉 `config.json` 的 `disabledModules`）：v0.152.1 不认识这个键，配置检查失败，安装脚本因此也不会自动回退。`"news": false`、`"varScreener": false` 旧版本认识，不用处理。库结构没有变化。
 - 影响面：`src/service/config.ts`（新键 `disabledModules`、`activeConfig`）、新增 `src/service/module-switch.ts`（状态与计划）与 `src/service/module-guard.ts`（受理前的拦截）、`src/service/import-channel.ts`（请求 `action: 'modules'`）、`src/service/import-helper.ts`（`handleModules`）、`src/service/main.ts`（启动时去掉关闭的模块、正忙探测、`/api/status` 的 `modules`、`--check-config` 摘要）、`web/src/ModuleSwitches.tsx`、`web/src/module-switch-form.ts`、`web/src/import-request.ts`（从导入面板抽出的请求与轮询）、`web/src/ImportPanel.tsx`、`web/src/SettingsPage.tsx`、`web/src/styles.css`、`scripts/dev-settings.ts`。划转、ADL、各模块的交易逻辑、密钥文件、安装脚本与 systemd 单元都不变。
 
 ## 1 范围

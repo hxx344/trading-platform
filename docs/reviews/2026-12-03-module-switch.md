@@ -1,6 +1,6 @@
 # 设置页模块开关 R3 审查记录
 
-2026-12-03，R3（root 导入助手改写 `config.json`、服务重启、部署激活；可关闭的模块里有下单用的执行账户）。两轮审查基于 `5f8f1ae`（`v0.153.0`），合入前同步 `origin/main`（`7a7d305`，`v0.154.0`），目标版本 `v0.155.0`，回滚版本 `v0.154.0`（`sudo bash install.sh --version v0.154.0`；**回退前先在设置页把关闭的模块全部开启，或手工删掉 `config.json` 的 `disabledModules`**，旧版本不认识这个键）。方案与边界见 [module-switch.md](../module-switch.md)。范围：
+2026-12-03，R3（root 导入助手改写 `config.json`、服务重启、部署激活；可关闭的模块里有下单用的执行账户）。两轮审查基于 `5f8f1ae`（`v0.153.0`），合入前同步 `origin/main`（`7a7d305`，`v0.154.0`），目标版本 `v0.155.0`，回滚版本 `v0.152.1`（`sudo bash install.sh --version v0.152.1`；v0.154.0 与 v0.154.1 仅有标签、对应发布未成功，v0.152.1 是实际可下载的最近旧版；另需按 README 回退表处理跨过版本的既有事项。**回退前先在设置页把关闭的模块全部开启，或手工删掉 `config.json` 的 `disabledModules`**，旧版本不认识这个键）。方案与边界见 [module-switch.md](../module-switch.md)。范围：
 
 - **服务与助手**：`src/service/config.ts`、`src/service/module-switch.ts`、`src/service/module-guard.ts`、`src/service/import-channel.ts`、`src/service/import-helper.ts`、`src/service/main.ts`、`src/service/oil.ts`
 - **页面**：`web/src/ModuleSwitches.tsx`、`web/src/module-switch-form.ts`、`web/src/import-request.ts`、`web/src/ImportPanel.tsx`、`web/src/SettingsPage.tsx`、`web/src/types.ts`、`web/src/styles.css`

@@ -1015,7 +1015,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - 页面：顶部一行说明，有类别关闭时提示「当前关闭了 N 类通知」；每个分组一个面板，标题旁写已开启的类数（只列服务已接入模块的分组，系统与服务、ASTER 配对、MEV 总显示），表格三列：告警与包含的消息（名称，资金与安全类带标记，下面一行说明）、最近修改（宽度不超过 720px 时不显示）、飞书通知（`role="switch"` 的复选框）。点开关立即保存一项（`POST /api/feishu-alerts`，`{category, enabled}`），返回的整页视图直接替换当前内容；关闭带「资金与安全」徽标的类别前弹确认框。未配置告警机器人、设置库打不开时在顶部写明原因，后者禁用全部开关。
 - 纯逻辑在 `web/src/feishu-alerts-form.ts`（分组小计、已关闭数、确认文案、请求体），单测在 `test/feishu-alerts.test.ts`；页面组件 `web/src/FeishuAlertsPage.tsx`；路由登记在 `route-parse.ts`、`workspace-nav.ts`、`App.tsx`。
 - 本地预览：`pnpm build:web; node scripts/dev-monitor.ts`，登录后打开 `#/feishu-alerts`（预览里列出全部分组，改动只打印到终端）。
-## 设置页：模块开关（v0.155.0，R3，回滚版本 v0.154.0）
+## 设置页：模块开关（v0.155.0，R3，回滚版本 v0.152.1）
 
 **对照的工作台页面**：工作台没有对应页面（模块在工作台靠环境变量与部署决定）。面板沿用设置页已有的 `panel` / `section-head` / `table.data` 与 `AppDialog` 确认框。
 

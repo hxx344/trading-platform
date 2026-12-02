@@ -706,6 +706,11 @@ test('live position mark cells and breakdown rows degrade to dashes', () => {
   // 浮亏越过止损线：还差写成负数并警示。
   const past = positionMarkCells({ ...mark, pnlBps: -21 }, 0);
   assert.deepEqual([past.stop, past.stopWarn], ['还差 -1.0', true]);
+  // 出场线随演化/持有变化时，悬停提示应附带原始与当前出场线对照；缺失或未变化时不拼接（兼容旧服务端）。
+  assert.equal(cells.exitTitle.startsWith('出场线'), false);
+  const decayed = positionMarkCells({ ...mark, exitBps: 2.8, baseExitBps: -1.5 }, 0);
+  assert.equal(decayed.exitTitle.startsWith('出场线 -1.5 → 2.8（随演化/持有收紧） · '), true);
+  assert.equal(positionMarkCells({ ...mark, exitBps: 1, baseExitBps: 1.01 }, 0).exitTitle.startsWith('出场线'), false);
   assert.deepEqual(breakdownRows(undefined, 'pair'), []);
   assert.deepEqual(breakdownRows([{ key: 'lighter:NVDA|entropy:NVDA', trades: 4, wins: 3, netUsd: 1.2 }], 'pair'), [{ key: 'lighter:NVDA|entropy:NVDA', label: 'NVDA', sub: '主网↔Entropy', trades: 4, winRate: 0.75, netUsd: 1.2 }]);
   assert.equal(breakdownRows([{ key: 'not_a_reason', trades: 0, wins: 0, netUsd: 0 }], 'reason')[0].winRate, null);

@@ -2,20 +2,40 @@
 // 模拟盘与回测共用 BaselineTracker，任何时刻的基线只用该时刻之前的样本（不看未来）。
 import { midBasis, regimesOf, spreadOf, type AssetKind, type BaselinePoint, type Regime, type Sample, type SizeBucket } from './model.ts';
 
-/** 中位数绝对偏差换算成正态标准差的系数。 */
+/** 稳健离散度比例系数（正态分布下 MAD × 1.4826 ≈ σ）。 */
 const MAD_SCALE = 1.4826;
-/** 离散度每进这么多个样本重算一次（中位数每次都是精确的）。 */
+/** 离散度每进这么多个样本重算一次（中位数按需实时算）。 */
 const DISPERSION_EVERY = 10;
+/** 预计算指数衰减表上限：覆盖常见 24–72h 活跃分钟窗口，超出后即时计算幂次。 */
+const POW_CACHE_LIMIT = 4096;
 
-function insertSorted(sorted: number[], value: number): void {
-  let low = 0, high = sorted.length;
-  while (low < high) { const middle = (low + high) >>> 1; if (sorted[middle] < value) low = middle + 1; else high = middle; }
-  sorted.splice(low, 0, value);
+/** 基线指数衰减半衰期（按窗口内活跃分钟样本数计）：24h 窗口对应 60 活跃分钟，限在 15 到 180 之间。 */
+export const baselineHalfLifeSamples = (windowMs: number): number =>
+  Math.min(180, Math.max(15, Math.round(windowMs / 3_600_000 * 2.5)));
+
+function insertSortedPair(values: number[], seqs: number[], value: number, seq: number): void {
+  let low = 0, high = values.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const midVal = values[middle]!;
+    if (midVal < value || (midVal === value && seqs[middle]! < seq)) low = middle + 1;
+    else high = middle;
+  }
+  values.splice(low, 0, value);
+  seqs.splice(low, 0, seq);
 }
-function removeSorted(sorted: number[], value: number): void {
-  let low = 0, high = sorted.length;
-  while (low < high) { const middle = (low + high) >>> 1; if (sorted[middle] < value) low = middle + 1; else high = middle; }
-  if (low < sorted.length && sorted[low] === value) sorted.splice(low, 1);
+function removeSortedPair(values: number[], seqs: number[], value: number, seq: number): void {
+  let low = 0, high = values.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const midVal = values[middle]!;
+    if (midVal < value || (midVal === value && seqs[middle]! < seq)) low = middle + 1;
+    else high = middle;
+  }
+  if (low < values.length && values[low] === value && seqs[low] === seq) {
+    values.splice(low, 1);
+    seqs.splice(low, 1);
+  }
 }
 export function quantileOf(sorted: readonly number[], q: number): number | null {
   if (!sorted.length) return null;
@@ -23,39 +43,167 @@ export function quantileOf(sorted: readonly number[], q: number): number | null 
   return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower);
 }
 
-/** 时间窗口内数值的滚动分布：按时间先进先出，另存一份有序副本。 */
+/**
+ * 时间窗口内数值的滚动分布：按时间先进先出，另存按 (value, seq) 排序的有序副本。
+ * 当 halfLifeSamples > 0 时按窗口内活跃样本序号做指数衰减加权（半衰期 = halfLifeSamples 个有效样本），
+ * 避免跨夜/休市后首条样本权重塌陷；默认 0 保留精确无权分位数与 MAD。
+ */
 export class RollingWindow {
   private readonly times: number[] = [];
   private readonly values: number[] = [];
+  private readonly seqs: number[] = [];
   private head = 0;
-  private readonly sorted: number[] = [];
+  private nextSeq = 0;
+  private readonly sortedValues: number[] = [];
+  private readonly sortedSeqs: number[] = [];
   private pushes = 0;
-  private dispersion: number | null = null;
+  private cachedMedian: number | null = null;
+  private cachedSigma: number | null = null;
   private readonly windowMs: number;
-  constructor(windowMs: number) { this.windowMs = windowMs; }
+  private readonly halfLifeSamples: number;
+  private readonly decay: number;
+  private readonly powTable: number[];
+  constructor(windowMs: number, halfLifeSamples = 0) {
+    this.windowMs = windowMs;
+    const finiteHalfLife = halfLifeSamples > 0 && Number.isFinite(halfLifeSamples) ? halfLifeSamples : 0;
+    const rawDecay = finiteHalfLife > 0 ? Math.pow(0.5, 1 / finiteHalfLife) : 1;
+    // 若传入极大 halfLifeSamples 导致 float64 舍入为 1，回退精确无权模式避免 1 - decay === 0。
+    if (finiteHalfLife > 0 && rawDecay > 0 && rawDecay < 1) {
+      this.halfLifeSamples = finiteHalfLife;
+      this.decay = rawDecay;
+      this.powTable = [1];
+    } else {
+      this.halfLifeSamples = 0;
+      this.decay = 1;
+      this.powTable = [];
+    }
+  }
+  private weightOf(age: number): number {
+    if (age <= 0 || this.halfLifeSamples === 0) return 1;
+    if (age < this.powTable.length) return this.powTable[age]!;
+    if (age < POW_CACHE_LIMIT) {
+      let prev = this.powTable[this.powTable.length - 1]!;
+      while (this.powTable.length <= age) {
+        prev *= this.decay;
+        this.powTable.push(prev);
+      }
+      return prev;
+    }
+    return Math.pow(this.decay, age);
+  }
   push(time: number, value: number): void {
-    this.times.push(time); this.values.push(value); insertSorted(this.sorted, value);
-    this.evict(time);
-    if (++this.pushes % DISPERSION_EVERY === 0) this.dispersion = null;
+    if (!Number.isFinite(time) || !Number.isFinite(value)) return;
+    const seq = this.nextSeq++;
+    this.times.push(time); this.values.push(value); this.seqs.push(seq);
+    insertSortedPair(this.sortedValues, this.sortedSeqs, value, seq);
+    this.cachedMedian = null;
+    if (++this.pushes % DISPERSION_EVERY === 0) this.cachedSigma = null;
+    this.evict(time, true);
   }
-  evict(now: number): void {
+  evict(now: number, fromPush = false): void {
     const cutoff = now - this.windowMs;
-    while (this.head < this.times.length && this.times[this.head] < cutoff) { removeSorted(this.sorted, this.values[this.head]); this.head++; }
-    if (this.head > 4096 && this.head * 2 > this.times.length) { this.times.splice(0, this.head); this.values.splice(0, this.head); this.head = 0; }
+    let evicted = 0;
+    while (this.head < this.times.length && this.times[this.head]! < cutoff) {
+      removeSortedPair(this.sortedValues, this.sortedSeqs, this.values[this.head]!, this.seqs[this.head]!);
+      this.head++;
+      evicted++;
+    }
+    if (evicted > 0) {
+      this.cachedMedian = null;
+      if (evicted > 1 || !fromPush || this.sortedValues.length < 2) this.cachedSigma = null;
+    }
+    if (this.head > 4096 && this.head * 2 > this.times.length) {
+      this.times.splice(0, this.head);
+      this.values.splice(0, this.head);
+      this.seqs.splice(0, this.head);
+      this.head = 0;
+    }
   }
-  get size(): number { return this.sorted.length; }
-  get oldest(): number | null { return this.head < this.times.length ? this.times[this.head] : null; }
-  median(): number | null { return quantileOf(this.sorted, 0.5); }
-  quantile(q: number): number | null { return quantileOf(this.sorted, q); }
+  get size(): number { return this.sortedValues.length; }
+  get oldest(): number | null { return this.head < this.times.length ? this.times[this.head]! : null; }
+  private weightedQuantile(q: number): number | null {
+    const n = this.sortedValues.length;
+    if (!n) return null;
+    if (n === 1) return this.sortedValues[0]!;
+    const latest = this.nextSeq - 1;
+    const total = (1 - this.weightOf(n)) / (1 - this.decay);
+    const target = total * q;
+    let cum = 0, prevMid = 0, prevVal = 0, seen = false, lastVal = this.sortedValues[n - 1]!;
+    for (let i = 0; i < n; i++) {
+      const w = this.weightOf(latest - this.sortedSeqs[i]!);
+      if (w <= 0) continue;
+      const val = this.sortedValues[i]!;
+      lastVal = val;
+      const mid = cum + 0.5 * w;
+      if (mid >= target) {
+        if (!seen || mid <= prevMid) return val;
+        return prevVal + (val - prevVal) * ((target - prevMid) / (mid - prevMid));
+      }
+      prevMid = mid;
+      prevVal = val;
+      seen = true;
+      cum += w;
+    }
+    return lastVal;
+  }
+  private weightedSigma(center: number): number | null {
+    const n = this.sortedValues.length;
+    if (n < 2) return null;
+    const latest = this.nextSeq - 1;
+    const total = (1 - this.weightOf(n)) / (1 - this.decay);
+    const target = total * 0.5;
+    let low = 0, high = n;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.sortedValues[middle]! < center) low = middle + 1; else high = middle;
+    }
+    let left = low - 1, right = low;
+    let cum = 0, prevMid = 0, prevDist = 0, seen = false, mad = 0;
+    while (left >= 0 || right < n) {
+      const dLeft = left >= 0 ? center - this.sortedValues[left]! : Infinity;
+      const dRight = right < n ? this.sortedValues[right]! - center : Infinity;
+      let d: number, seq: number;
+      if (dLeft < dRight || (dLeft === dRight && this.sortedSeqs[left]! >= this.sortedSeqs[right]!)) {
+        d = dLeft; seq = this.sortedSeqs[left--]!;
+      } else {
+        d = dRight; seq = this.sortedSeqs[right++]!;
+      }
+      const w = this.weightOf(latest - seq);
+      if (w <= 0) continue;
+      mad = d;
+      const mid = cum + 0.5 * w;
+      if (mid >= target) {
+        mad = !seen || mid <= prevMid ? d : prevDist + (d - prevDist) * ((target - prevMid) / (mid - prevMid));
+        return Math.max(0.5, mad * MAD_SCALE);
+      }
+      prevMid = mid;
+      prevDist = d;
+      seen = true;
+      cum += w;
+    }
+    return Math.max(0.5, mad * MAD_SCALE);
+  }
+  median(): number | null {
+    if (this.halfLifeSamples === 0) return quantileOf(this.sortedValues, 0.5);
+    if (this.cachedMedian === null) this.cachedMedian = this.weightedQuantile(0.5);
+    return this.cachedMedian;
+  }
+  quantile(q: number): number | null {
+    return this.halfLifeSamples === 0 ? quantileOf(this.sortedValues, q) : this.weightedQuantile(q);
+  }
   /** 稳健标准差：MAD × 1.4826，下限 0.5 基点（价差长时间不动时避免除以零）。 */
   sigma(): number | null {
-    if (this.sorted.length < 2) return null;
-    if (this.dispersion === null) {
-      const median = this.median()!;
-      const deviations = this.sorted.map(value => Math.abs(value - median)).sort((a, b) => a - b);
-      this.dispersion = Math.max(0.5, quantileOf(deviations, 0.5)! * MAD_SCALE);
+    if (this.sortedValues.length < 2) return null;
+    if (this.cachedSigma === null) {
+      const center = this.median()!;
+      if (this.halfLifeSamples > 0) {
+        this.cachedSigma = this.weightedSigma(center);
+      } else {
+        const deviations = this.sortedValues.map(value => Math.abs(value - center)).sort((a, b) => a - b);
+        this.cachedSigma = Math.max(0.5, quantileOf(deviations, 0.5)! * MAD_SCALE);
+      }
     }
-    return this.dispersion;
+    return this.cachedSigma;
   }
 }
 
@@ -66,7 +214,7 @@ export const LIVE_BASELINE_GAP_MS = 55_000;
 
 /**
  * 一个标的的基线：每个时段一个滚动窗口，另有一个不分时段的窗口。当前时段样本不足时退回全天窗口（标 fallback），
- * 全天窗口也不足时没有基线。
+ * 全天窗口也不足时没有基线。滚动窗口默认启用按活跃样本序号的指数衰减加权。
  */
 export class BaselineTracker {
   private readonly windows = new Map<Regime, RollingWindow>();
@@ -76,10 +224,10 @@ export class BaselineTracker {
   private readonly minGapMs: number;
   private last = -Infinity;
   /** minGapMs：两次计入基线的最短间隔。两腿都是行情流的配对每 5 秒或 20 秒采一次，按约一分钟抽一个，最少样本数与有 Var 的配对同样是「分钟」。 */
-  constructor(kind: AssetKind, windowMs: number, minSamples: number, minGapMs = 0) {
+  constructor(kind: AssetKind, windowMs: number, minSamples: number, minGapMs = 0, halfLifeSamples = baselineHalfLifeSamples(windowMs)) {
     this.kind = kind; this.minSamples = minSamples; this.minGapMs = minGapMs;
-    this.all = new RollingWindow(windowMs);
-    for (const regime of regimesOf(kind)) if (regime !== 'all') this.windows.set(regime, new RollingWindow(windowMs));
+    this.all = new RollingWindow(windowMs, halfLifeSamples);
+    for (const regime of regimesOf(kind)) if (regime !== 'all') this.windows.set(regime, new RollingWindow(windowMs, halfLifeSamples));
   }
   /** 返回这条有没有计入：基差算不出，或离上一条计入的不足 minGapMs 时不计。 */
   push(sample: BaselinePoint): boolean {

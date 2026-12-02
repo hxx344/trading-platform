@@ -901,7 +901,7 @@ v0.113.0 之后复查实盘链路，剩下四类问题：
    - 样本清理移到后台任务，每批 500 行（原 2000），批与批之间让出事件循环。
 3. **「为什么没开仓」**。`state` 的每个已启用且没有持仓的配对多一个 `gate`：`blocker`（现在不会开仓的第一个原因，按引擎开仓判断的顺序走一遍：带 Var 腿、没有样本、开仓复核（报价过期等）、策略风控（暂停、规格、冷却、限额、手续费未知等）、实盘检查（总开关、勾选、凭据、余额等）；没到入场线时只报与信号无关的拦截；null 表示没有东西挡着，只是还没到入场线）、`reached` 与 `deviation`（允许的方向里较大的可成交偏离是否到入场线）、`expectedNetBps`（到线时的预期净利）、`last`（服务启动以来最近一次到线却没开成的时刻与原因，最多记 500 个配对）、`attention`（这个原因要不要人处理）。`attention` 为 false 的是策略本来就会等的（没有样本、基线预热或样本不足、时段、冷却、预期净利不足、信号消失或报价过旧、限额占满、已有持仓或腿被占用）与用户自己的设置（暂停、实盘总开关没开、没勾选、带 Var 腿）；为 true 的是不处理就一直开不了的（规格未确认、手续费未知、往返成本已达止损线、当日亏损上限、实盘已停止、配对被暂停、凭据、签名器、账户读数不够新、余额不足）。分类写在产生原因的地方（`strategy.ts` 的 `ATTENTION_BLOCKS`、`live.ts` 的 `checkOpen`），页面不按文字猜。`gate` 只读：不计入被挡统计，不询价，不下单；一次 `state` 读数里各配对共用凭据文件、签名器检查与当日已实现的读数（各只取一次），下单路径不共用、每次现读。读数取最新定时样本（启用的行情流配对每 5 秒一条），推送判断用的是更新的一档，两者可能差几秒。
 4. **实盘页读数**（`/api/varlighter/live`，字段都是新增的可选字段）。
-   - `marks`：每笔未结束持仓按最新样本的估值与平仓线：浮盈（基点与扣掉四次成交滑点和手续费后的净额）、入场价差（按两腿实际成交均价算的与开仓信号里的）、开仓时与现在的基线、中间价还偏离现在的基线多少、出场线、止损线、最长持有。
+   - `marks`：每笔未结束持仓按最新样本的估值与平仓线：浮盈（基点与扣掉手续费后的净额——`v0.159.0` 起实盘净额不再扣回测用的四次成交模拟滑点，详见第 47 节）、入场价差（按两腿实际成交均价算的与开仓信号里的）、开仓时与现在的基线、中间价还偏离现在的基线多少、出场线（`v0.159.0` 起含动态演化与持有衰减，可选带 `baseExitBps`）、止损线、最长持有。
    - `tradedMore`：`trades` 里排不下的更早的有成交持仓；两者合起来是最近 50 笔有成交的，没成交的再多也挤不掉。
    - `outcomes`：已结束持仓的结果计数（有成交、第一腿没成交、其他没成交、单腿），今天（UTC）与累计各一组。`unsent` 是第一腿没成交里发单前就放弃的笔数（意图过期、发单前的报价或实时价差复核没过、凭据不在）：这些没有发过单，页面的第一腿未成交率不算它们。判断口径是持仓的逐单记录里有没有开仓 A 腿，或说明里写着「第一腿没有成交」（v0.112.x 的记录没有逐单记录）。
    - 汇总启动时读不出来（库里有解析不了的记录等）不拦实盘启动：记一条日志，`outcomes` 与 `breakdown` 不给，累计退回每次读库。
@@ -1847,3 +1847,28 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - **前端展示（[RecordingPanel.tsx](../web/src/varlighter/RecordingPanel.tsx) / [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts) / [VarLighterPage.tsx](../web/src/varlighter/VarLighterPage.tsx)）**：在「逐笔录制」面板顶部提供 `逐笔录制总开关` 与 6 场所复选框（DEX 场所附带实时 `venueLegs` 腿数）、Var 分钟轮询说明，以及「已关闭 / 正在停写 / 已启用 · 仅录参考腿 / 已启用 · 全部场所已关」等状态徽章；写操作通过 `useWrite` 防并发，失败回显 `Callout`，保持零内联样式（strict CSP）。详见 [frontend.md](frontend.md)《DEX 价差页》。
 - **影响面与回滚**：仅新增 `varlighter.sqlite` `state` 表键值 `tickRecording` 与只读可选字段，不改动表结构、`config.json` 或执行隔离边界（`deploy/component-digests.mjs` 确认执行服务不依赖 `src/varlighter/**`）。回滚到 `v0.157.0` 只需直接切换版本：旧版忽略 `state` 中的 `tickRecording` 键，恢复无开关且不录 `var:` 腿的原行为（`ticks.sqlite` 已有 `var:` 行保留，不需清理）。
 - **验证摘要**：最终定稿后本机通过 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`、7 个直接相关测试文件（`dex-ticks`、`dex-binance-ticks`、`dex-scalp`、`varlighter`、`varlighter-local`、`mcp-readonly`、`varlighter-form`，共 180 项用例全部通过）以及 `test/read-token.test.ts` 中新增 `POST /api/varlighter/recording` 的 `403 read_only` / `403 csrf` / `409 recording_unavailable` 路由校验（该文件 21/22 通过，仅既有第 6 项在 Windows NTFS 上无 POSIX `0o600` 权限位）。R1 阶段于 `scripts/dev-varlighter.ts`（`127.0.0.1:4739`）完成无头浏览器 `1280×800` 与 `390×844` 交互与持久化验收（`Var`、`Binance 参考腿` 与总开关 `OFF→刷新→ON→刷新` 生效，无控制台/CSP 报错；移动端 `390` 下录制面板换行正常，既有全局 `.app-shell` 侧栏左偏不属于本次改动；R1 后 `RecordingPanel.tsx` 仅补 2 处提示判断，已重跑构建验证）。两轮独立只读 R3 审查均结论 `PASS`（0 P0 / 0 P1 / 第 2 轮复审 0 P2），详见 [2026-12-03-dex-recording-switch-var.md](reviews/2026-12-03-dex-recording-switch-var.md)；线上实测待核查项见 [live-results.md](live-results.md)。
+
+## 47. 实盘浮盈净额修复、持仓时间衰减与自适应出场演化、指数衰减加权基线（v0.159.0，R3，回滚版本 v0.158.3）
+
+针对实盘运行中暴露的三处策略与估值偏差：(1) 实盘 `markOf` 复用回测 `closePosition(..., settings.global, null)` 导致已按真实成交均价开仓的实盘仓位再被重复扣减 `4 × global.slippageBps` 模拟滑点；(2) 自适应持仓出场线在开仓时固定锁死，且持有至后半程仍死等负值过冲导致回落窗口平不掉、被迫拖到超时；(3) 24 小时无权滚动中位数基线对新近持续中枢抬升反应过慢。在不修改 SQLite 表结构与配置文件的前提下完成以下升级：
+
+### 47.1 改变的行为
+
+1. **实盘浮盈净额与实盘口径对齐（[engine.ts](../src/varlighter/engine.ts) / [views.ts](../src/varlighter/views.ts) / [VarLighterLive.tsx](../web/src/varlighter/VarLighterLive.tsx)）**：
+   - `markOf` 改为传入 `{ slippageBps: 0 }` 调用 `closePosition`：未结束实盘持仓 `netUsd` 仅扣除开平双边手续费，不再叠加回测用全局模拟滑点（覆盖 `liveMarkOf`、`positionSummary` 与详情页 `symbol`），与实盘真实成交结算（[live.ts](../src/varlighter/live.ts) `netOf`）和保利护栏口径一致；`pnlBps` 维持毛浮盈口径以继续与 `stopBps` 止损判定对齐。
+   - 同步收紧 `strategyOf` 对 `bEntry` 与 `aEntry` 的有限性及 `bEntry > 0` 校验，缺失或无效均价时安全回退 `saved?.entrySpread ?? 0`。
+2. **持仓时间衰减出场与自适应出场单向收紧（[strategy.ts](../src/varlighter/strategy.ts) / [engine.ts](../src/varlighter/engine.ts) / [backtest.ts](../src/varlighter/backtest.ts) / [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts)）**：
+   - 新增纯函数 `effectiveExitBps`（`EXIT_DECAY_START_RATIO = 0.3`、`EXIT_DECAY_END_RATIO = 0.9`）：持有不超过最长持有时间 30% 时保持 `baseExitBps`；30%–90% 期间向相对当前基线的保利/保本偏离（`entryOverBase - feeRtBps - halfEntryCost - minNetReserve`）线性收紧，且绝不低于 `baseExitBps`；任一数值非有限或 `maxHoldMinutes <= 0` 时安全回退 `baseExitBps`。`decide()` 在 `stop` 与 `timeout` 之后接入 `effectiveExitBps`，实盘原有的 `revertMinNetBps` 与宽点差防倒亏护栏仍全程生效。
+   - 自适应持仓在持有期间，`holdParams`（及因果自适应回测 `backtest.ts`，在保证仅读取 `< sample.t` 历史与成交的前提下将快照刷新提前至 `openClips` 平仓循环之前）对基础出场线按方向执行**单向收紧**（`Math.max(开仓 exitBps, 当前快照方向 exitBps)`）；`stopBps` 与 `maxHoldMinutes` 仍锁定开仓值，快照未就绪或停用自适应时回退开仓值。
+   - `LivePositionMark` 新增可选只读字段 `baseExitBps?: number`，`liveMarkOf` 与 `evaluateSampleSteps` 共用 `revertCloseOverrides()` 实时展示当前有效 `exitBps`；前端 `positionMarkCells` 在发生收紧时于 `exitTitle` 悬停展示 `出场线 X → Y（随演化/持有收紧）`，兼容缺失 `baseExitBps` 的旧后端。
+3. **指数衰减加权基线（[stats.ts](../src/varlighter/stats.ts)）**：
+   - 新增 `baselineHalfLifeSamples(windowMs) = clamp(Math.round(windowHours * 2.5), 15, 180)`（24h 窗口对应 60 个活跃分钟样本）。`RollingWindow` 默认无权参数保持向后兼容，`BaselineTracker` 启用按窗口内**活跃样本序号** `latest - seq` 的指数衰减加权中位数与零分配双指针加权 MAD（`weightedSigma`），避免美股跨夜/休市后开盘首条样本按墙钟权重塌陷，同时保持对短时极端毛刺的抗干扰及 `(value, seq)` 双键精确淘汰。
+   - `RollingWindow` 对非有限入参自动忽略、极大 `halfLifeSamples` 舍入退化时安全回退无权模式，并维护 `cachedMedian`/`cachedSigma` 在 `push` 与非 `push` `evict` 下的一致失效；实盘引擎、详情页历史、自适应演化与回测全部共用同一 `BaselineTracker`。
+
+### 47.2 影响面、失败、本次不做与回滚
+
+- **影响面**：改动局限于 `src/varlighter/{stats,strategy,engine,backtest,views}.ts`、`web/src/varlighter/{VarLighterLive.tsx,varlighter-form.ts}`、`test/{varlighter,dex-spread-hotpath,dex-arb-adaptive}.test.ts`、`web/test/varlighter-form.test.mjs` 与对应文档；未修改 SQLite 表结构、`config.json`、`settings`/`arbConfig`/`liveExec*` 配置格式及执行隔离边界（`EXECUTOR_HAS_VARLIGHTER=false`）。
+- **失败与恢复**：样本不足时 `BaselineTracker` 返回 `null`；快照未就绪或停用时 `holdParams` 回退开仓 `rules.exitBps`；非有限或缺失旧仓位字段时 `effectiveExitBps` 安全回退 `baseExitBps`。
+- **本次不做（登记）**：不改变 `regimeStats` 的无权分时段统计与 AR(1) 估计口径；不改变回测 `closePosition` 模拟四次成交滑点的口径；不新增持久化配置字段控制衰减比例与基线半衰期。
+- **回滚版本 `v0.158.3`**：无数据库迁移或配置键破坏变更，`baseExitBps` 为只读可选字段，直接降级至 `v0.158.3` 即可无损恢复原基线、固定出场线与旧估值口径。
+- **验证与审查**：最终定稿变基至 `7735413`（`v0.158.3`）后本机通过 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`、`test/architecture.test.ts` 及 17 组关联与前端测试（其中 `test/dex-service.test.ts` 3 项 Linux 库锁用例在 Windows 按平台跳过）；预览服务 `scripts/dev-varlighter.ts`（`127.0.0.1:4745`）于前端定稿后完成 `1280×800` 与 `390×844` 走查（0 Console/Page/CSP 错误、无页面级横向溢出）。两轮独立只读 R3 审查在生产与前端层面均达 `0 P0 / 0 P1 / 0 代码 P2`（第 2 轮指出的测试对照断言空过已修补并复测全绿），详见审查记录 [2026-12-03-dexspread-baseline-exit-pnl.md](reviews/2026-12-03-dexspread-baseline-exit-pnl.md)。

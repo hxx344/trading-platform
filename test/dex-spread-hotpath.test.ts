@@ -264,7 +264,16 @@ test('总览的「为什么没开仓」与实盘页的持仓估值、分组汇�
   const aEntry = opened!.a.entryQuote / opened!.a.qty, bEntry = opened!.b.entryQuote / opened!.b.qty;
   assert.ok(Math.abs(mark.entrySpread! - (aEntry - bEntry) / bEntry * 1e4) < 1e-9, '入场价差按两腿实际成交均价，与信号价差分开给');
   assert.ok(mark.pnlBps !== null && mark.netUsd !== null && mark.baseline !== null && Math.abs(mark.baseline) < 5 && mark.deviation! > 90, '浮盈、现在的基线与离出场线还差多少');
+  assert.equal(mark.baseExitBps, 5);
   assert.deepEqual([view.totals.trades, view.outcomes?.total.traded, view.tradedMore], [0, 0, []]);
+
+  // 即使调高全局模拟滑点（如 2 bps），实盘持仓浮盈 netUsd 也不再扣除 4× 模拟滑点。
+  const rev0 = engine.views.state().settings.revision;
+  const netSlip0 = mark.netUsd!;
+  engine.views.settings({ revision: rev0, global: { slippageBps: 2 } });
+  const netSlip2 = engine.views.live().marks![opened!.id]!.netUsd!;
+  assert.ok(Math.abs(netSlip2 - netSlip0) < 1e-9, `调整全局滑点不得改变实盘持仓 netUsd：slip0=${netSlip0}, slip2=${netSlip2}`);
+  engine.views.settings({ revision: rev0 + 1, global: { slippageBps: 0 } });
 
   // 价差回到基线：回归平仓，结束后冷却至少一分钟。
   state.clock = T0 + 12_000; sockets.get('lighter')!.push(stats(100)); sockets.get('rh')!.push(bookOf(100));
@@ -276,6 +285,26 @@ test('总览的「为什么没开仓」与实盘页的持仓估值、分组汇�
   assert.deepEqual([view.breakdown?.byPair.map(item => [item.key, item.trades]), view.breakdown?.byReason.map(item => item.key), view.breakdown?.byDay.map(item => item.key)], [[[LIVE_BTC, 1]], ['revert'], ['2026-11-23']]);
   assert.ok(Math.abs(view.totals.netUsd - store.liveTotals().netUsd) < 1e-9 && Math.abs(view.breakdown!.byPair[0]!.netUsd - view.trades[0]!.netUsd!) < 1e-9);
   assert.deepEqual([row().gate?.blocker, row().gate?.attention], ['冷却中', false], '冷却是策略本来就会等的');
+});
+
+test('实盘估值净额不扣模拟滑点，持有超过 30% 后 liveMarkOf 返回时间衰减出场线并保留 baseExitBps', async t => {
+  const { store, engine, sockets, state, start } = liveFixture(t, { notionalUsd: 1000, entryBps: 15, exitBps: -2, maxHoldMinutes: 100, cooldownMinutes: 0 }, { minNetBps: 0, slippageBps: 2 });
+  await start();
+  await engine.refreshAccounts(() => AbortSignal.timeout(1000));
+  state.clock = T0 + 6_000;
+  sockets.get('lighter')!.push(stats(100)); sockets.get('rh')!.push(bookOf(101.02));
+  await engine.live()!.idle();
+  const opened = store.liveActive()[0]!;
+  const mark0 = engine.views.live().marks![opened.id]!;
+  assert.deepEqual([mark0.baseExitBps, mark0.exitBps], [-2, -2]);
+
+  // 持有到 80%（80 分钟）：有效出场线随时间衰减显著上移到正值区间，baseExitBps 仍记录 -2。
+  state.clock = T0 + 80 * 60_000;
+  sockets.get('lighter')!.push(stats(100)); sockets.get('rh')!.push(bookOf(100.5));
+  engine.sampleLive();
+  const mark80 = engine.views.live().marks![opened.id]!;
+  assert.equal(mark80.baseExitBps, -2);
+  assert.ok(mark80.exitBps > 0 && mark80.exitBps > mark80.baseExitBps, `持有超 30% 后有效出场线应上移，实际 ${mark80.exitBps}`);
 });
 
 test('总览的「为什么没开仓」：实盘总开关没开、没启用的配对不给、策略暂停排在前面', async t => {

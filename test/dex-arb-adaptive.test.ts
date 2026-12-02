@@ -3485,3 +3485,139 @@ test('v0.156.0 修复回归（规则与引擎端到端）：effSlip 封顶防自
   assert.equal(engine.live()!.active().length, 0);
   assert.equal(store.liveClosed(5)[0]?.closeReason, 'timeout');
 });
+
+test('自适应持仓出场线演化：快照单向收紧、停用/未就绪回退与时间衰减平仓、回测满仓刷新同步', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-exit-evol-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  let clock = T0;
+  class EvolSocket implements SocketLike {
+    readyState = 0;
+    sent: Record<string, unknown>[] = [];
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    send(data: string) { this.sent.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+    open() { this.readyState = 1; this.onopen?.({}); }
+    push(message: unknown) { this.onmessage?.({ data: JSON.stringify(message) }); }
+  }
+  const sockets: EvolSocket[] = [];
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([{ universe: [{ name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 }, [{ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' }]]);
+    }
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+    if (body.type === 'userRole') return Response.json({ role: 'agent', data: { user: MAIN_ADDR } });
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, validUntil: 4_102_444_800_000 }]);
+    if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '5000.0', hold: '0' }] });
+    if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '2000.0', totalMarginUsed: '0' }, withdrawable: '2000.0', assetPositions: [] });
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding' || body.type === 'userFees') return Response.json(body.type === 'userFees' ? { userCrossRate: '0.00045' } : []);
+    if (body.action && typeof body.action === 'object') {
+      const orders = (body.action as { orders?: { s: string; p: string; r: boolean; b?: boolean }[] }).orders ?? [];
+      if (!orders[0]?.r) {
+        return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.b ? '180.00' : '180.40' } })) } } });
+      }
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.p } })) } } });
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, { revision: 1, global: { ...DEFAULT_GLOBAL, windowHours: 72, minSamples: 10, slippageBps: 1, minNetBps: 1 }, symbols: {}, confirmed: ['xyz:NVDA|entropy:NVDA'], combos: ['xyz|entropy'], pairs: [], auto: [] }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'], clipUsd: 200, maxClipsPerPair: 1, minEntryBps: 5, maxEntryBps: 60, minExitBps: -6, maxExitBps: 2, refreshSec: 60 }, clock);
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: ['xyz:NVDA|entropy:NVDA'], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, clock);
+  const warmSamples = Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180.0 + (i % 2 === 0 ? 0.04 : -0.04), 180.0));
+  store.addSamples(warmSamples);
+
+  const engine = createVarLighterEngine({
+    store, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null, liveKeys: keys, entropyExecWs: false,
+    connect: () => { const s = new EvolSocket(); sockets.push(s); return s; },
+    accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
+  });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  await engine.views.liveSettings({ exec: { confirmMs: 0, hedgeQuietMs: 0, openQuoteMaxAgeMs: 60_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, revertMinNetBps: 0, stopConfirmMs: 0 } });
+
+  const pushBoth = (xyzMid: number, ioMid: number) => {
+    for (const sock of sockets) {
+      const coins = sock.sent.map(m => (m as { subscription?: { coin?: string } }).subscription?.coin).filter((c): c is string => typeof c === 'string');
+      if (coins.includes('xyz:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'xyz:NVDA', time: clock, bbo: [{ px: String(xyzMid - 0.01), sz: '50', n: 1 }, { px: String(xyzMid + 0.01), sz: '50', n: 1 }] } });
+        sock.push({ channel: 'l2Book', data: { coin: 'xyz:NVDA', time: clock, levels: [[{ px: String(xyzMid - 0.01), sz: '50', n: 1 }], [{ px: String(xyzMid + 0.01), sz: '50', n: 1 }]] } });
+      }
+      if (coins.includes('io:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: String(ioMid - 0.01), sz: '50', n: 1 }, { px: String(ioMid + 0.01), sz: '50', n: 1 }] } });
+        sock.push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[{ px: String(ioMid - 0.01), sz: '50', n: 1 }], [{ px: String(ioMid + 0.01), sz: '50', n: 1 }]] } });
+      }
+    }
+  };
+
+  engine.startStreams();
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  for (const s of sockets) if (s.readyState === 0) s.open();
+  await engine.refreshAccounts(() => new AbortController().signal);
+
+  pushBoth(180.40, 180.00);
+  await engine.live()!.idle();
+  const opened = engine.live()!.active()[0]!;
+  assert.ok(opened && opened.strategy?.rules);
+  const openRules = opened.strategy!.rules!;
+  const mark0 = engine.views.live().marks![opened.id]!;
+  assert.equal(mark0.baseExitBps, openRules.exitBps);
+
+  // 快照演化的新 exitBps 若更负，不得拉深既有仓位的基础出场线；同时 stopBps/maxHoldMinutes 保持锁定。
+  await engine.views.arbConfig({ minExitBps: -10, maxExitBps: -4 });
+  const markDeep = engine.views.live().marks![opened.id]!;
+  assert.equal(markDeep.exitBps, openRules.exitBps, '更负的新快照不得拉深老仓出场线');
+  assert.deepEqual([markDeep.stopBps, markDeep.maxHoldMinutes], [openRules.stopBps, openRules.maxHoldMinutes]);
+
+  // 快照抬高 exitBps 时单向收紧，且 stopBps 与 maxHoldMinutes 维持开仓值。
+  await engine.views.arbConfig({ minExitBps: 1, maxExitBps: 2 });
+  const markTight = engine.views.live().marks![opened.id]!;
+  assert.ok(markTight.exitBps > openRules.exitBps && markTight.baseExitBps === openRules.exitBps);
+  assert.deepEqual([markTight.stopBps, markTight.maxHoldMinutes], [openRules.stopBps, openRules.maxHoldMinutes]);
+
+  // 自适应开启但 snap.ready === false（切片低于最小下单额）时，holdParams 须回退开仓 rules.exitBps。
+  await engine.views.arbConfig({ clipUsd: 10, minExitBps: 1, maxExitBps: 2 });
+  const markNotReady = engine.views.live().marks![opened.id]!;
+  assert.equal(markNotReady.exitBps, openRules.exitBps, 'snap 未就绪时不得使用未就绪阈值');
+
+  // 恢复 clipUsd 并由快照把出场线收紧到 4~5 bps：在 30% 时间衰减前（只过了 5 秒），偏离 +3.3 bps 直接触发实盘 revert 平仓。
+  await engine.views.arbConfig({ clipUsd: 200, minExitBps: 4, maxExitBps: 5 });
+  clock += 5_000;
+  pushBoth(180.06, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0, '单向收紧后的出场线应在时间衰减前直接驱动 revert 平仓');
+  assert.equal(store.liveClosed(5)[0]?.closeReason, 'revert');
+
+  // 停用自适应时立即回退开仓 rules.exitBps，并验证超 30% 持有时间后靠时间衰减正常回归平仓（不会等超时）。
+  clock += 5_000;
+  await engine.views.arbConfig({ enabled: true, minExitBps: -6, maxExitBps: 2 });
+  await engine.refreshAccounts(() => new AbortController().signal);
+  pushBoth(180.40, 180.00);
+  await engine.live()!.idle();
+  const opened2 = engine.live()!.active()[0]!;
+  assert.ok(opened2 && opened2.strategy?.rules);
+  await engine.views.arbConfig({ enabled: false });
+  clock += Math.floor(opened2.strategy!.rules!.maxHoldMinutes * 0.65) * 60_000;
+  pushBoth(180.06, 180.00); // 偏离约 +3.3 bps，在原负数规则之上，但已被衰减线覆盖且净利 > 0
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0, '回退基础规则并叠加时间衰减后应正常 revert 平仓');
+  assert.equal(store.liveClosed(5)[0]?.closeReason, 'revert');
+
+  // 自适应回测：满仓期间仍刷新 adaptiveTrace，且单向收紧与时间衰减能在回测中实际触发 revert 成交。
+  const btSamples: Sample[] = [...warmSamples];
+  btSamples.push(sampleAt(T0 + 60_000, 180.40, 180.00)); // 触发开仓并占满 1 个切片
+  for (let m = 2; m <= 25; m++) {
+    btSamples.push(sampleAt(T0 + m * 60_000, m >= 20 ? 180.04 : 180.12, 180.00));
+  }
+  const btCfg = readArbConfig({ enabled: true, clipUsd: 200, maxClipsPerPair: 1, maxPairNotionalUsd: 500, minEntryBps: 5, maxEntryBps: 60, refreshSec: 60 });
+  const bt = runBacktest('xyz:NVDA|entropy:NVDA', 'equity', btSamples, T0, T0 + 25 * 60_000, DEFAULT_SYMBOL, { ...DEFAULT_GLOBAL, minSamples: 10, slippageBps: 1, minNetBps: 1 }, { aFeeBps: 0.9, bFeeBps: 0.2 }, btCfg);
+  assert.ok((bt.adaptiveTrace?.length ?? 0) >= 6, `满仓期间也应继续刷新 adaptiveTrace，实际 ${bt.adaptiveTrace?.length}`);
+  assert.ok(bt.trades.length >= 1 && bt.trades[0]!.reason === 'revert', '回测应随时间衰减在回落点完成 revert 平仓');
+});

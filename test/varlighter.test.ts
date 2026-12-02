@@ -14,8 +14,8 @@ import { TOKEN_BLOCK_PAUSE_MS, TOKEN_ERROR_KEEP_MS, TOKEN_SYMBOL_PAUSE_MS, TOKEN
 import { VARIATIONAL_SESSION_FILE } from '../src/monitor/variational-session.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
 import { pairMarkets, parsePairKey, parseRhMarkets, parseVarListings, parseVarQuote, regimeOf, spreadOf, midBasis, type Sample } from '../src/varlighter/model.ts';
-import { BaselineTracker, RollingWindow, regimeStats, suggestedEntryBps } from '../src/varlighter/stats.ts';
-import { AUTO_BLOCK, DEFAULT_GLOBAL, DEFAULT_SYMBOL, closePosition, decide, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, type GlobalParams, type Position, type SymbolParams } from '../src/varlighter/strategy.ts';
+import { BaselineTracker, RollingWindow, baselineHalfLifeSamples, regimeStats, suggestedEntryBps } from '../src/varlighter/stats.ts';
+import { AUTO_BLOCK, DEFAULT_GLOBAL, DEFAULT_SYMBOL, closePosition, decide, effectiveExitBps, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, type GlobalParams, type Position, type SymbolParams } from '../src/varlighter/strategy.ts';
 import { backtestRequest, chartEquity, runBacktest } from '../src/varlighter/backtest.ts';
 import { BOOK_KEEP_LEVELS, CONNECT_TIMEOUT_MS, DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, depthAt, depthSnapshot, vwap, type SocketLike } from '../src/varlighter/feeds.ts';
 import { orderPlan } from '../src/varlighter/plan.ts';
@@ -3436,4 +3436,130 @@ test('采样与实盘准备按当前订阅核对深度：过期后的历史对�
     clock += 2_000; await engine.pollVar(signal);
     assert.deepEqual([store.latest(RH_BTC)!.t, store.latest(RH_BTC)!.bBid0], [clock - 2_000, 99.99]);
   } finally { dispose(); }
+});
+
+test('指数衰减加权基线：半衰期、抗短毛刺、跟踪中枢抬升、跨休市不塌陷、重复值淘汰与清空恢复', () => {
+  assert.deepEqual([baselineHalfLifeSamples(3_600_000), baselineHalfLifeSamples(24 * 3_600_000), baselineHalfLifeSamples(100 * 3_600_000)], [15, 60, 180]);
+
+  const win = new RollingWindow(24 * 3_600_000, 60);
+  // 380 分钟在 [-0.8, +0.8] 内正弦震荡，再加入 3 分钟 +50 bps 极端毛刺：加权中位数几乎不受扰动。
+  for (let i = 0; i < 380; i++) win.push(T0 + i * 60_000, Math.sin(i * 0.7) * 0.8);
+  const stableBefore = win.median()!;
+  assert.ok(Math.abs(stableBefore) < 0.3);
+  for (let i = 0; i < 3; i++) win.push(T0 + (380 + i) * 60_000, 50);
+  assert.ok(Math.abs(win.median()! - stableBefore) < 0.2, `3 分钟毛刺扰动应很小，实际 ${win.median()}`);
+
+  // 重复数值插入与滑动淘汰不会错删 seq 导致权重错位。
+  const dupWin = new RollingWindow(6 * 60_000, 2);
+  for (let i = 0; i < 6; i++) dupWin.push(T0 + i * 60_000, 10);
+  dupWin.push(T0 + 6 * 60_000, 20);
+  dupWin.push(T0 + 7 * 60_000, 20);
+  assert.equal(dupWin.size, 7);
+  assert.ok(dupWin.median()! > 10 && dupWin.median()! < 20, `2 个 20 权重大于剩余 5 个 10 的前段，实际 ${dupWin.median()}`);
+  assert.ok(dupWin.sigma()! >= 0.5);
+
+  // 中枢持续抬升 +6 bps 约 60 分钟：加权基线显著跟上，远快于无权中位数；跨休市首分钟不塌陷。
+  const tracker = new BaselineTracker('equity', 24 * 3_600_000, 10, 0, 60);
+  const unweighted = new RollingWindow(24 * 3_600_000, 0);
+  for (let i = 0; i < 380; i++) {
+    const px = 100 * (1 + ((i % 2 === 0 ? 0.5 : -0.5) / 1e4));
+    tracker.push({ ...sample(T0 + i * 60_000, px), regime: 'rth' });
+    unweighted.push(T0 + i * 60_000, midBasis(sample(T0 + i * 60_000, px)));
+  }
+  // 模拟跨夜 16 小时休市后开盘第 1 分钟：单个 +6 bps 样本不会因墙钟间隔把基线拉塌到 +6。
+  const afterClose = T0 + 380 * 60_000 + 16 * 3_600_000;
+  tracker.push({ ...sample(afterClose, 100.06), regime: 'rth' });
+  const openOne = tracker.value('rth', afterClose)!;
+  assert.ok(openOne.median < 1.0 && openOne.sigma >= 0.5, `跨夜首分钟不能塌陷：median=${openOne.median}, sigma=${openOne.sigma}`);
+
+  // 后续连续 60 分钟保持 +6 bps：加权基线迅速向 +6 收敛，明显超过无权中位数。
+  let lastT = afterClose;
+  for (let i = 1; i <= 60; i++) {
+    lastT = afterClose + i * 60_000;
+    const px = 100 * (1 + ((6 + (i % 2 === 0 ? 0.5 : -0.5)) / 1e4));
+    tracker.push({ ...sample(lastT, px), regime: 'rth' });
+    unweighted.push(lastT, midBasis(sample(lastT, px)));
+  }
+  const shifted = tracker.value('rth', lastT)!;
+  assert.ok(shifted.median > 3.0 && shifted.median > unweighted.median()! + 2.0, `加权=${shifted.median}，无权=${unweighted.median()}`);
+
+  // 全部淘汰后返回 null，再推入新样本可恢复。
+  assert.equal(tracker.value('rth', lastT + 25 * 3_600_000), null);
+  for (let i = 0; i < 12; i++) tracker.push({ ...sample(lastT + (26 * 60 + i) * 60_000, 100.02), regime: 'rth' });
+  assert.ok(tracker.value('rth', lastT + (26 * 60 + 12) * 60_000) !== null);
+
+  // 非 push 调用 evict(now, false) 部分淘汰旧样本时必须失效 cachedSigma 并按剩余样本重算。
+  const evictWin = new RollingWindow(10 * 60_000, 5);
+  for (let i = 0; i < 4; i++) evictWin.push(T0 + i * 60_000, i % 2 === 0 ? -20 : 20);
+  const wideSigma = evictWin.sigma()!;
+  assert.ok(wideSigma > 10, `前 4 条高波动样本 σ 应大于 10，实际 ${wideSigma}`);
+  for (let i = 0; i < 5; i++) evictWin.push(T0 + (5 + i) * 60_000, 0);
+  // 此时总 push 次数为 9（未满 DISPERSION_EVERY=10）且未发生 push 淘汰，缓存仍保持 wideSigma；非 push 淘汰前 4 条后须立即失效回到 0.5。
+  assert.equal(evictWin.sigma(), wideSigma);
+  evictWin.evict(T0 + 14 * 60_000, false);
+  assert.equal(evictWin.size, 5);
+  assert.equal(evictWin.sigma(), 0.5);
+
+  // 通用防御边界：极大 halfLifeSamples 舍入退化时安全回退无权模式，且非有限样本被忽略。
+  const hugeWin = new RollingWindow(10 * 60_000, 1e16);
+  hugeWin.push(T0, 1);
+  hugeWin.push(T0 + 60_000, 3);
+  hugeWin.push(T0 + 90_000, Number.NaN);
+  hugeWin.push(Number.NaN, 100);
+  assert.equal(hugeWin.size, 2);
+  assert.equal(hugeWin.median(), 2);
+  assert.ok(hugeWin.sigma()! >= 0.5);
+});
+
+test('持仓时间衰减出场：30% 前保持基础线，30%-90% 线性向保利位上移且不低于基础线', () => {
+  const richPos: Position = {
+    id: 'decay-1', symbol: RH_BTC, direction: 'a_rich', openedAt: T0, qty: 1, notionalUsd: 100,
+    entrySpread: 12, entryBaseline: 0, entryRegime: 'rth', aEntry: 100.13, bEntry: 100.01,
+    estimated: false, ratio: 1, aFeeBps: 0.9, bFeeBps: 0.2, entryCostBps: 1.2,
+  };
+  // entryOverBase=12, feeRt=2.2, halfCost=0.6 -> 无保利覆写时 decayTarget=9.2；带 revertMinNetBps=0, slip=1（预留 2）时 decayTarget=7.2。
+  assert.equal(effectiveExitBps(richPos, 0, -2, 100, T0 + 30 * 60_000), -2, '30% 时尚未开始衰减');
+  const midNoGuard = effectiveExitBps(richPos, 0, -2, 100, T0 + 60 * 60_000);
+  assert.ok(Math.abs(midNoGuard - 3.6) < 1e-9, `60% 进度半程应为 3.6，实际 ${midNoGuard}`);
+  const endWithGuard = effectiveExitBps(richPos, 0, -2, 100, T0 + 95 * 60_000, { revertMinNetBps: 0, revertSlippageBps: 1 });
+  assert.ok(Math.abs(endWithGuard - 7.2) < 1e-9, `90% 封顶且带保利缓冲应为 7.2，实际 ${endWithGuard}`);
+
+  // 反向 a_cheap 同理验证；缺失 entryCostBps（旧仓兼容）按 0 计。
+  const cheapPos: Position = { ...richPos, id: 'decay-2', direction: 'a_cheap', entrySpread: -12 };
+  assert.ok(Math.abs(effectiveExitBps(cheapPos, 0, -2, 100, T0 + 90 * 60_000) - 9.2) < 1e-9);
+  const legacyNoCost: Position = { ...richPos, id: 'decay-legacy', entryCostBps: undefined };
+  assert.ok(Math.abs(effectiveExitBps(legacyNoCost, 0, -2, 100, T0 + 90 * 60_000) - 9.8) < 1e-9);
+
+  // 非法或非有限输入均安全回退 baseExitBps，不产生 NaN / Infinity。
+  assert.equal(effectiveExitBps(richPos, 0, -2, 0, T0 + 60 * 60_000), -2);
+  assert.equal(effectiveExitBps(richPos, 0, -2, Number.POSITIVE_INFINITY, T0 + 60 * 60_000), -2);
+  assert.equal(effectiveExitBps(richPos, 0, -2, 100, Number.NaN), -2);
+  assert.equal(effectiveExitBps({ ...richPos, entrySpread: Number.POSITIVE_INFINITY }, 0, -2, 100, T0 + 60 * 60_000), -2);
+  assert.equal(effectiveExitBps(richPos, 0, -2, 100, T0 + 60 * 60_000, { revertMinNetBps: Number.NaN, revertSlippageBps: 1 }), -2);
+
+  // 若基线已抬高越过入场价差，衰减目标不得低于 baseExitBps。
+  assert.equal(effectiveExitBps(richPos, 15, -2, 100, T0 + 85 * 60_000), -2);
+
+  // decide 接入：持有 60% 且偏离 3.0（在 -2 之上、但在有效出场线 3.6 之下）直接触发 revert；stop 与 timeout 保持原优先级。
+  const base = { regime: 'rth' as const, median: 0, sigma: 2, samples: 120, since: T0 - 3_600_000, fallback: false };
+  const params: SymbolParams = { ...DEFAULT_SYMBOL, exitBps: -2, stopBps: 40, maxHoldMinutes: 100 };
+  const heldSample = sample(T0 + 60 * 60_000, 100.03, 100, { aBid0: 100.025, aAsk0: 100.035, aBid1k: 100.025, aAsk1k: 100.035, bBid0: 99.995, bAsk0: 100.005, bBid1k: 99.995, bAsk1k: 100.005 });
+  const rev = decide(heldSample, base, params, richPos);
+  assert.deepEqual([rev.kind, rev.kind === 'close' && rev.reason], ['close', 'revert']);
+  assert.deepEqual(
+    [decide({ ...heldSample, t: T0 + 10 * 60_000 }, base, params, richPos).kind, decide({ ...heldSample, t: T0 + 100 * 60_000 }, base, params, richPos).kind],
+    ['hold', 'close'],
+  );
+  // 同时满足止损线与衰减回归出场线时，stop 优先级高于 revert（先验证放宽止损时确实走衰减 revert，再收紧止损验证走 stop）。
+  const overlapPos: Position = { ...richPos, entrySpread: 12, entryCostBps: 12 };
+  const overlapSample = sample(T0 + 60 * 60_000, 100, 100, { aBid0: 99.86, aAsk0: 100.14, aBid1k: 99.86, aAsk1k: 100.14, bBid0: 99.995, bAsk0: 100.005, bBid1k: 99.995, bAsk1k: 100.005 });
+  const revertNotStop = decide(overlapSample, base, { ...params, stopBps: 40 }, overlapPos);
+  assert.deepEqual([revertNotStop.kind, revertNotStop.kind === 'close' && revertNotStop.reason], ['close', 'revert']);
+  const stopAndRevert = decide(overlapSample, base, { ...params, stopBps: 1 }, overlapPos);
+  assert.deepEqual([stopAndRevert.kind, stopAndRevert.kind === 'close' && stopAndRevert.reason], ['close', 'stop']);
+  // 宽点差且平仓浮亏时即便达到衰减出场线（deviation=0 <= 8.27）仍被防倒亏护栏暂缓；同宽点差若入场足够高且不浮亏则放行 revert。
+  const wideLoss = sample(T0 + 85 * 60_000, 100, 100, { aBid0: 99.8, aAsk0: 100.2, aBid1k: 99.8, aAsk1k: 100.2, bBid0: 99.99, bAsk0: 100.01, bBid1k: 99.99, bAsk1k: 100.01 });
+  assert.equal(decide(wideLoss, base, params, { ...richPos, entrySpread: 12 }).kind, 'hold');
+  const wideGain = decide(wideLoss, base, params, { ...richPos, entrySpread: 25 });
+  assert.deepEqual([wideGain.kind, wideGain.kind === 'close' && wideGain.reason], ['close', 'revert']);
 });

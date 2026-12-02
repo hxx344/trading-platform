@@ -44,9 +44,9 @@ import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, s
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
-import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, openEconomics, slippageBudgetBps, legFeeBps,
+import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
-  CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
+  CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
 import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, RecordingView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
@@ -938,19 +938,30 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       events: store.events(1000).filter(item => item.kind === 'live').slice(0, 40),
     };
   }
+  /** 回归平仓保利覆盖参数：实盘未开启保护（取下限）时返回 undefined。 */
+  const revertCloseOverrides = (): Pick<DecideOverrides, 'revertMinNetBps' | 'revertSlippageBps'> | undefined => {
+    const revertFloor = liveTrader?.exec().revertMinNetBps;
+    return revertFloor !== undefined && revertFloor > LIVE_EXEC_RANGES.revertMinNetBps[0]
+      ? { revertMinNetBps: revertFloor, revertSlippageBps: REVERT_MIN_SLIPPAGE_BPS }
+      : undefined;
+  };
   /** 一笔未结束的实盘持仓按最新样本的估值与它的平仓线（实盘页用）。 */
   function liveMarkOf(position: LivePosition, time: number): LivePositionMark {
-    const sample = latest.get(position.symbol) ?? null, pair = pairOf(position.symbol), rules = holdParams(position), entry = strategyOf(position);
+    const sample = latest.get(position.symbol) ?? null, pair = pairOf(position.symbol), rules = holdParams(position, time), entry = strategyOf(position);
     const holding = position.state === 'open', mark = sample && holding ? markOf(entry, sample) : null;
     const baseline = pair ? trackerForView(pair)?.value(regimeOf(pair.kind, time), time) ?? null : null;
     // 回归平仓看的偏离与引擎判断用的同一个价差（按持仓数量取价的中间价）。
     const spread = sample && holding ? positionSpread(sample, entry) : null;
+    const baseExitBps = position.strategy?.rules?.exitBps ?? rules.exitBps;
+    const exitBps = holding && baseline
+      ? effectiveExitBps(entry, baseline.median, rules.exitBps, rules.maxHoldMinutes, sample?.t ?? time, !position.singleLeg ? revertCloseOverrides() : undefined)
+      : rules.exitBps;
     return {
       at: sample?.t ?? null, pnlBps: mark?.pnlBps ?? null, netUsd: mark?.netUsd ?? null, estimated: mark?.estimated ?? null,
       signalSpread: position.strategy?.entrySpread ?? null, entrySpread: position.a.qty > 0 && position.b.qty > 0 ? entry.entrySpread : null,
       entryBaseline: position.strategy?.entryBaseline ?? null, baseline: baseline?.median ?? null,
       deviation: spread && baseline ? deviationToClose(position.direction, spread, baseline.median) : null,
-      exitBps: rules.exitBps, stopBps: rules.stopBps, maxHoldMinutes: rules.maxHoldMinutes,
+      exitBps, baseExitBps, stopBps: rules.stopBps, maxHoldMinutes: rules.maxHoldMinutes,
     };
   }
   /** 录入一个场所的凭据。Entropy 的授权查询可能与启动测速、开仓或移除凭据并发。 */
@@ -1245,10 +1256,25 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return auto ? { ...stored, ...auto } : stored;
   };
   const autoPending = (symbol: string) => autoKeys.has(symbol) && recommendation(symbol).params === null;
-  /** 持仓的平仓规则：自动配置下开的仓沿用开仓时存下的出场、止损与最长持有，推荐值随时段或重算变了也不动已有的仓。 */
-  const holdParams = (position: LivePosition): SymbolParams => {
+  /**
+   * 持仓的平仓规则：自动配置沿用开仓存下的出场、止损与最长持有；自适应持仓保持止损与最长持有锁定开仓值，
+   * 基础出场线随最新就绪自适应快照按方向单向收紧（只抬高不拉深），快照未就绪或已停用时回退开仓值。
+   */
+  const holdParams = (position: LivePosition, time = now()): SymbolParams => {
     const params = paramsOf(position.symbol), kept = position.strategy?.rules;
-    return kept ? { ...params, exitBps: kept.exitBps, stopBps: kept.stopBps, maxHoldMinutes: kept.maxHoldMinutes } : params;
+    if (!kept) return params;
+    let exitBps = kept.exitBps;
+    if (position.strategy?.arb) {
+      const pair = pairOf(position.symbol);
+      if (pair && isArbPair(pair.key)) {
+        const snap = arbSnapshotFor(pair, time);
+        if (snap.ready) {
+          const dirExit = position.direction === 'a_rich' ? snap.exitBpsRich : snap.exitBpsCheap;
+          if (Number.isFinite(dirExit)) exitBps = Math.max(kept.exitBps, dirExit);
+        }
+      }
+    }
+    return { ...params, exitBps, stopBps: kept.stopBps, maxHoldMinutes: kept.maxHoldMinutes };
   };
   /** 未结束的实盘持仓，按配对键分组（自适应多切片按开仓先后排列，其余配对至多一笔）。 */
   function heldByPair(): Map<string, LivePosition[]> {
@@ -1328,7 +1354,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const saved = position.strategy, pair = pairOf(position.symbol), ratio = position.ratio;
     const aEntry = position.a.qty > 0 ? position.a.entryQuote / position.a.qty : null, bEntry = position.b.qty > 0 ? ratio * position.b.entryQuote / position.b.qty : null;
     const remaining = position.a.qty - position.a.exitQty;
-    const entrySpread = aEntry !== null && bEntry !== null ? (aEntry - bEntry) / bEntry * 1e4 : saved?.entrySpread ?? 0;
+    const entrySpread = aEntry !== null && bEntry !== null && aEntry > 0 && bEntry > 0 && Number.isFinite(aEntry) && Number.isFinite(bEntry)
+      ? (aEntry - bEntry) / bEntry * 1e4
+      : saved?.entrySpread ?? 0;
     const fees = saved ?? (pair ? feesOf(pair) : null);
     const baseline = saved?.entryBaseline ?? (pair ? baselineOf(pair, now())?.median : undefined) ?? entrySpread;
     return {
@@ -1743,7 +1771,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (decision.reason !== 'stop') { clearPendingStop(current.id); return true; }
     const confirmMs = liveTrader?.exec().stopConfirmMs ?? 0;
     if (confirmMs <= 0) { clearPendingStop(current.id); return true; }
-    if (sample.t - current.openedAt >= holdParams(current).maxHoldMinutes * 60_000) { clearPendingStop(current.id); return true; }
+    if (sample.t - current.openedAt >= holdParams(current, time).maxHoldMinutes * 60_000) { clearPendingStop(current.id); return true; }
     const triggerLeg: 'a' | 'b' = sample.aAt >= sample.bAt ? 'a' : 'b', triggerAt = triggerLeg === 'a' ? sample.aAt : sample.bAt;
     let pending = pendingStops.get(current.id);
     if (pending && pending.recoveredAt !== null && time - pending.recoveredAt >= confirmMs) {
@@ -1863,14 +1891,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const track = tracker(pair);
     const baseline = track.value(sample.regime, time);
     const closeSteps: SampleStep[] = [];
-    const revertFloor = liveTrader?.exec().revertMinNetBps;
-    const closeOverrides = revertFloor !== undefined && revertFloor > LIVE_EXEC_RANGES.revertMinNetBps[0]
-      ? { revertMinNetBps: revertFloor, revertSlippageBps: REVERT_MIN_SLIPPAGE_BPS }
-      : undefined;
+    const closeOverrides = revertCloseOverrides();
     for (const clip of evalCloseClips) {
       const revertClosing = isRevertClosing(clip);
       const pos = strategyOf(clip);
-      const rules = holdParams(clip);
+      const rules = holdParams(clip, time);
       // 仅对常规未单腿的开放/回归持仓附加实时保利净利底线；已单腿（v0.147.0）及 stop/timeout 绝不拦阻。
       const dec = decide(sample, baseline, rules, pos, undefined, !clip.singleLeg ? closeOverrides : undefined);
       const suppressedRevert = dec.kind === 'close' && dec.reason === 'revert'
@@ -2931,7 +2956,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function markOf(position: Position, sample: Sample): PositionMark | null {
     const spread = closeSpread(sample, position);
     if (!spread) return null;
-    const trade = closePosition(position, sample.t, spread, 'manual', settings.global, null);
+    // 实盘开仓已按两腿实际成交均价、平仓已取盘口对手价，净额只扣开平双边手续费，不再叠加回测用全局模拟滑点。
+    const trade = closePosition(position, sample.t, spread, 'manual', { slippageBps: 0 }, null);
     return { netUsd: trade.netUsd, pnlBps: markToMarket(position, spread).pnlBps, at: sample.t, estimated: trade.estimated, varSource: spread.varSource };
   }
 

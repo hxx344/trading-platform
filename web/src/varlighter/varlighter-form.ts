@@ -795,10 +795,13 @@ export function positionMarkCells(mark: LivePositionMark | null | undefined, hel
   const exitFoot = !finite(mark.deviation) ? held ? '缺样本或基线' : '不在持有中，不估值' : mark.deviation <= mark.exitBps ? '已到出场线' : `还差 ${plain(mark.deviation - mark.exitBps)}`;
   const room = finite(mark.pnlBps) ? mark.pnlBps + mark.stopBps : null;
   const minutes = finite(heldMs) && heldMs >= 0 ? Math.floor(heldMs / 60_000) : null;
+  const exitChange = finite(mark.baseExitBps) && Math.abs(mark.exitBps - mark.baseExitBps) >= 0.05
+    ? `出场线 ${plain(mark.baseExitBps)} → ${plain(mark.exitBps)}（随演化/持有收紧） · `
+    : '';
   return {
     pnl: finite(mark.pnlBps) ? bps(mark.pnlBps) : '—', pnlFoot, pnlTone: tone(finite(mark.pnlBps) ? mark.pnlBps : mark.netUsd),
     entry: plain(mark.entrySpread), entryFoot,
-    exit: `${plain(mark.deviation)} / ${plain(mark.exitBps)}`, exitFoot, exitTitle: `开仓基线 ${bps(mark.entryBaseline)} · 现在基线 ${bps(mark.baseline)} 基点；到出场线后盘口过宽且浮亏时暂缓回归平仓，止损与超时不受影响`,
+    exit: `${plain(mark.deviation)} / ${plain(mark.exitBps)}`, exitFoot, exitTitle: `${exitChange}开仓基线 ${bps(mark.entryBaseline)} · 现在基线 ${bps(mark.baseline)} 基点；到出场线后盘口过宽且浮亏时暂缓回归平仓，止损与超时不受影响`,
     stop: room === null ? '—' : `还差 ${plain(room)}`, stopFoot: `止损线 ${bps(-mark.stopBps)}`, stopWarn: room !== null && room <= mark.stopBps * 0.25,
     hold: minutes === null ? '—' : `${minutes} / ${mark.maxHoldMinutes} 分钟`,
     holdFoot: minutes === null ? '' : minutes >= mark.maxHoldMinutes ? '已到最长持有' : `还剩 ${mark.maxHoldMinutes - minutes} 分钟`,

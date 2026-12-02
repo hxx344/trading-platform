@@ -123,9 +123,37 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
       if (baseline) evaluated++;
 
       if (adaptive && pair) {
+        if (!cachedAdaptive || sample.t - lastAdaptiveAt >= adaptive.refreshSec * 1_000 || cachedAdaptive.regime !== sample.regime) {
+          const past = spacedWindow(historyWindow, historyHead, gapMs);
+          const stats = symbolStats(kind, past, effective.entryBps, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
+          const regimeStats = stats.find(item => item.regime === sample.regime) ?? null;
+          const allStats = stats.at(-1) ?? null;
+          const telemetry = summarizeArbTelemetry(telemetryRecords, symbol, sample.t - 86_400_000, sample.t);
+          const prevAdaptive = cachedAdaptive;
+          cachedAdaptive = computeAdaptiveParams({
+            config: adaptive, pair, regime: sample.regime, stats: regimeStats, allStats,
+            minSamples: global.minSamples, fees, globalCosts: { slippageBps: global.slippageBps, minNetBps: global.minNetBps },
+            liveLimitsSlippageBps: Math.max(adaptive.maxIocSlippageBps, global.slippageBps), livePerTradeUsd: adaptive.clipUsd,
+            funding: { aHourly: sample.aFunding, bHourly: sample.bFunding }, latestSample: historyWindow.at(-1) ?? null,
+            telemetry, previous: cachedAdaptive, now: sample.t,
+          });
+          lastAdaptiveAt = sample.t;
+          const spread = spreadOf(sample, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
+          adaptiveTrace.push(adaptivePointFromSnapshot({
+            snap: cachedAdaptive,
+            medianBps: baseline?.median ?? null,
+            richDeviation: baseline && spread ? Math.round((spread.sellA - baseline.median) * 100) / 100 : null,
+            cheapDeviation: baseline && spread ? Math.round((baseline.median - spread.buyA) * 100) / 100 : null,
+            smoothed: Boolean(prevAdaptive?.ready && cachedAdaptive.breakdown !== null && prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback),
+          }));
+        }
         for (let i = openClips.length - 1; i >= 0; i--) {
           const clip = openClips[i]!;
-          const clipParams: SymbolParams = { ...effective, exitBps: clip.exitBps, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
+          const dirExit = cachedAdaptive.ready
+            ? (clip.pos.direction === 'a_rich' ? cachedAdaptive.exitBpsRich : cachedAdaptive.exitBpsCheap)
+            : null;
+          const baseExit = dirExit !== null && Number.isFinite(dirExit) ? Math.max(clip.exitBps, dirExit) : clip.exitBps;
+          const clipParams: SymbolParams = { ...effective, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
           const closeDec = decide(sample, baseline, clipParams, clip.pos);
           if (closeDec.kind === 'close') {
             const trade = closePosition(clip.pos, sample.t, closeSpread(sample, clip.pos) ?? closeDec.spread, closeDec.reason, settings, fundingEstimate(clip.pos, sample.t, sample.aFunding, sample.bFunding));
@@ -145,30 +173,6 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
           }
         }
         if (openClips.length < adaptive.maxClipsPerPair) {
-          if (!cachedAdaptive || sample.t - lastAdaptiveAt >= adaptive.refreshSec * 1_000 || cachedAdaptive.regime !== sample.regime) {
-            const past = spacedWindow(historyWindow, historyHead, gapMs);
-            const stats = symbolStats(kind, past, effective.entryBps, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
-            const regimeStats = stats.find(item => item.regime === sample.regime) ?? null;
-            const allStats = stats.at(-1) ?? null;
-            const telemetry = summarizeArbTelemetry(telemetryRecords, symbol, sample.t - 86_400_000, sample.t);
-            const prevAdaptive = cachedAdaptive;
-            cachedAdaptive = computeAdaptiveParams({
-              config: adaptive, pair, regime: sample.regime, stats: regimeStats, allStats,
-              minSamples: global.minSamples, fees, globalCosts: { slippageBps: global.slippageBps, minNetBps: global.minNetBps },
-              liveLimitsSlippageBps: Math.max(adaptive.maxIocSlippageBps, global.slippageBps), livePerTradeUsd: adaptive.clipUsd,
-              funding: { aHourly: sample.aFunding, bHourly: sample.bFunding }, latestSample: historyWindow.at(-1) ?? null,
-              telemetry, previous: cachedAdaptive, now: sample.t,
-            });
-            lastAdaptiveAt = sample.t;
-            const spread = spreadOf(sample, adaptive.clipUsd <= 1_000 ? '1k' : '100k');
-            adaptiveTrace.push(adaptivePointFromSnapshot({
-              snap: cachedAdaptive,
-              medianBps: baseline?.median ?? null,
-              richDeviation: baseline && spread ? Math.round((spread.sellA - baseline.median) * 100) / 100 : null,
-              cheapDeviation: baseline && spread ? Math.round((baseline.median - spread.buyA) * 100) / 100 : null,
-              smoothed: Boolean(prevAdaptive?.ready && cachedAdaptive.breakdown !== null && prevAdaptive.regime === sample.regime && prevAdaptive.fallback === cachedAdaptive.fallback),
-            }));
-          }
           const lastOpenAt = openClips.reduce((max, item) => Math.max(max, item.pos.openedAt), -Infinity);
           const clipSpacingOk = openClips.length === 0 || sample.t - lastOpenAt >= adaptive.clipCooldownSec * 1_000;
           if (!cachedAdaptive.ready && baseline) {

@@ -180,6 +180,46 @@ export function positionSpread(sample: Sample, position: Position): Spread | nul
 
 export interface DecideOverrides { entryBpsByDir?: Partial<Record<Direction, number>>; exitBpsByDir?: Partial<Record<Direction, number>>; revertMinNetBps?: number; revertSlippageBps?: number }
 
+/** 持仓时间衰减出场：持有超过 30% 最长持有后，到 90% 期间线性放宽向相对当前基线的保利/保本平仓偏离，避免死等过冲拖到超时。 */
+export const EXIT_DECAY_START_RATIO = 0.3;
+export const EXIT_DECAY_END_RATIO = 0.9;
+
+export function effectiveExitBps(
+  position: Pick<Position, 'direction' | 'openedAt' | 'entrySpread' | 'aFeeBps' | 'bFeeBps' | 'entryCostBps'>,
+  baselineMedian: number,
+  baseExitBps: number,
+  maxHoldMinutes: number,
+  at: number,
+  overrides?: Pick<DecideOverrides, 'revertMinNetBps' | 'revertSlippageBps'>,
+): number {
+  if (
+    !Number.isFinite(maxHoldMinutes) || !(maxHoldMinutes > 0)
+    || !Number.isFinite(baselineMedian) || !Number.isFinite(baseExitBps)
+    || !Number.isFinite(at) || !Number.isFinite(position.openedAt)
+    || !Number.isFinite(position.entrySpread) || !Number.isFinite(position.aFeeBps) || !Number.isFinite(position.bFeeBps)
+  ) return baseExitBps;
+  if (overrides?.revertMinNetBps !== undefined) {
+    if (!Number.isFinite(overrides.revertMinNetBps)) return baseExitBps;
+    if (overrides.revertSlippageBps !== undefined && !Number.isFinite(overrides.revertSlippageBps)) return baseExitBps;
+  }
+  const heldRatio = Math.max(0, at - position.openedAt) / (maxHoldMinutes * 60_000);
+  if (!Number.isFinite(heldRatio) || heldRatio <= EXIT_DECAY_START_RATIO) return baseExitBps;
+  const progress = Math.min(1, (heldRatio - EXIT_DECAY_START_RATIO) / (EXIT_DECAY_END_RATIO - EXIT_DECAY_START_RATIO));
+  const entryOverBase = position.direction === 'a_rich'
+    ? position.entrySpread - baselineMedian
+    : baselineMedian - position.entrySpread;
+  const feeRtBps = 2 * (position.aFeeBps + position.bFeeBps);
+  const halfEntryCost = typeof position.entryCostBps === 'number' && Number.isFinite(position.entryCostBps)
+    ? Math.max(0, position.entryCostBps) / 2
+    : 0;
+  const minNetReserve = overrides?.revertMinNetBps !== undefined
+    ? Math.max(0, overrides.revertMinNetBps) + 2 * Math.max(0, overrides.revertSlippageBps ?? 0)
+    : 0;
+  const decayTarget = Math.max(baseExitBps, entryOverBase - feeRtBps - halfEntryCost - minNetReserve);
+  const result = baseExitBps + progress * (decayTarget - baseExitBps);
+  return Number.isFinite(result) ? result : baseExitBps;
+}
+
 /** 已有持仓：回归、止损、超时；没有持仓：按方向与偏离开仓。时段、报价时效与风控限制由调用方在开仓前另外判断。 */
 export function decide(sample: Sample, baseline: Baseline | null, params: SymbolParams, position: Position | null, spread = position ? positionSpread(sample, position) : spreadOf(sample, bucketOf(params.notionalUsd)), overrides?: DecideOverrides): Decision {
   if (!spread) return { kind: 'wait', reason: '该档位缺少可成交价格（100k 档需要两腿的完整盘口）' };
@@ -189,7 +229,8 @@ export function decide(sample: Sample, baseline: Baseline | null, params: Symbol
     if (sample.t - position.openedAt >= params.maxHoldMinutes * 60_000) return { kind: 'close', reason: 'timeout', spread, deviation: baseline ? deviationToClose(position.direction, spread, baseline.median) : 0 };
     if (!baseline) return { kind: 'hold', deviation: null };
     const deviation = deviationToClose(position.direction, spread, baseline.median);
-    const exitBps = overrides?.exitBpsByDir?.[position.direction] ?? params.exitBps;
+    const baseExit = overrides?.exitBpsByDir?.[position.direction] ?? params.exitBps;
+    const exitBps = effectiveExitBps(position, baseline.median, baseExit, params.maxHoldMinutes, sample.t, overrides);
     if (deviation <= exitBps) {
       if (overrides?.revertMinNetBps !== undefined) {
         const feeRtBps = 2 * (position.aFeeBps + position.bFeeBps);

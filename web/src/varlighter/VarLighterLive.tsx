@@ -376,9 +376,9 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     {write.message ? <div className="vl-actions vl-pause"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
     {view.positions.length ? <div className="vl-table"><table>
       <thead><tr><th>标的 · 方向</th><th>状态</th>
-        <th className="num" title="按可成交价现在平掉相对入场的基点（不含滑点与手续费）；小字是扣掉四次成交滑点与手续费后的净额">浮盈</th>
+        <th className="num" title="按可成交价现在平掉相对入场的基点（不含手续费）；小字是按两腿实际成交均价、扣掉开平双边手续费后的估算净额（不计全局模拟滑点）">浮盈</th>
         <th className="num" title="按两腿实际成交均价算的入场价差；小字是开仓信号里的价差，以及实际成交比信号好还是差多少基点（已按方向换算）">入场价差</th>
-        <th className="num" title="中间价还偏离现在的基线多少 / 出场线：降到出场线及以下回归平仓；悬停看开仓与现在的基线">偏离 / 出场线</th>
+        <th className="num" title="中间价还偏离现在的基线多少 / 当前有效出场线（自适应单向收紧并随持有时间向保利位衰减）；降到出场线及以下回归平仓，悬停看开仓出场线与基线">偏离 / 出场线</th>
         <th className="num" title="浮亏到止损线还差多少基点">距止损</th>
         <th className="num" title="已持有 / 最长持有">持有</th><th className="num">A 腿 数量 @ 均价</th><th className="num">B 腿 数量 @ 均价</th><th className="vl-stick" /></tr></thead>
       <tbody>{view.positions.map(position => { const label = pairLabel(position.symbol), cells = positionMarkCells(view.marks?.[position.id], view.now - position.openedAt, position); return <tr key={position.id}>

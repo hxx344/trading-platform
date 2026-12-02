@@ -188,14 +188,14 @@ export interface LiveCandidate { key: string; symbol: string; a: LegRef; b: LegR
 /** 一笔未结束的实盘持仓按最新样本的估值与它的平仓线（v0.114.0 起）。 */
 export interface LivePositionMark {
   /** 估值所用样本的时刻；没有样本为 null。 */ at: number | null;
-  /** 按可成交价现在平掉的收益：相对入场的基点（不含滑点与手续费）与净额（美元，已扣四次成交的滑点与手续费）；不在持有中或缺可成交价为 null。 */
+  /** 按可成交价现在平掉的收益：相对入场的基点（不含滑点与手续费）与净额（美元，已扣开平双边手续费，不含模拟滑点）；不在持有中或缺可成交价为 null。 */
   pnlBps: number | null; netUsd: number | null; estimated: boolean | null;
   /** 开仓信号里的入场价差与按两腿实际成交均价算的入场价差（基点）；旧记录没有信号读数、两腿没都成交时分别为 null。 */
   signalSpread: number | null; entrySpread: number | null;
   /** 开仓时的基线、现在的基线（基点），以及中间价还偏离现在的基线多少（降到 exitBps 及以下回归平仓）；没有为 null。 */
   entryBaseline: number | null; baseline: number | null; deviation: number | null;
-  /** 这笔仓的平仓规则：出场偏离、止损（基点）、最长持有（分钟）。 */
-  exitBps: number; stopBps: number; maxHoldMinutes: number;
+  /** 这笔仓的平仓规则：当前有效出场偏离（含自适应演化与持有时间衰减）、开仓时记录的基础出场偏离（可选）、止损（基点）、最长持有（分钟）。 */
+  exitBps: number; baseExitBps?: number; stopBps: number; maxHoldMinutes: number;
 }
 /** 有成交的已结束实盘持仓的分组汇总的一行：key 是配对键、UTC 日期（YYYY-MM-DD）或平仓原因。 */
 export interface LiveBreakdownRow { key: string; trades: number; wins: number; netUsd: number }

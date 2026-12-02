@@ -2,7 +2,7 @@
 // network code; it only models the observable behavior the executor relies on.
 import { randomUUID } from 'node:crypto';
 import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
-import { BOOK_SYMBOLS, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
+import { isBookSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
 import {
   VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
 } from './connector.ts';
@@ -67,6 +67,9 @@ export class SimulatedVenue implements VenueConnector {
   }
   openAccount(accountId: string, positionModes: Record<string, 'one-way' | 'hedge'>): void {
     this.accounts.set(accountId, { accountId, positionModes, positions: new Map(), costs: new Map(), ledger: [], foreignOrders: [] });
+  }
+  setPositionMode(accountId: string, symbol: string, mode: 'one-way' | 'hedge'): void {
+    this.requireAccount(accountId).positionModes[symbol] = mode;
   }
   setPosition(accountId: string, symbol: string, side: PositionSide, quantity: string): void { this.requireAccount(accountId).positions.set(`${symbol}:${side}`, quantity); }
   position(accountId: string, symbol: string, side: PositionSide): string { return this.requireAccount(accountId).positions.get(`${symbol}:${side}`) ?? '0'; }
@@ -189,7 +192,7 @@ export class SimulatedVenue implements VenueConnector {
   }
   async account(binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions): Promise<AccountSnapshot> {
     this.enter('account', signal); this.readFault('account');
-    const account = this.requireAccount(binding.accountId), wanted = new Set(symbols.filter(symbol => BOOK_SYMBOLS[this.venue].includes(symbol)));
+    const account = this.requireAccount(binding.accountId), wanted = new Set(symbols.filter(symbol => isBookSymbol(this.venue, symbol)));
     const positions = [...account.positions].flatMap(([key, quantity]) => {
       const [symbol, side] = key.split(':') as [string, PositionSide];
       return wanted.has(symbol) && cmp(quantity, '0') > 0 ? [{ symbol, side, quantity }] : [];

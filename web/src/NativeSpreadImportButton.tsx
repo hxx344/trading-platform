@@ -1,0 +1,31 @@
+import { useId, useState } from 'react';
+import type { PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
+import { prepareNativeSpreadImport, type NativeSpreadImportOptions } from './native-spread-form.ts';
+import { withoutMonitorLink } from './monitor-link.ts';
+export type { NativeSpreadImportOptions } from './native-spread-form.ts';
+
+export function NativeSpreadImportButton({ row, pairLabel, options, readNow }: {
+  row: PerpetualSpread;
+  pairLabel: string;
+  options: NativeSpreadImportOptions;
+  readNow: () => number;
+}) {
+  const reasonId = useId();
+  const [clickFailure, setClickFailure] = useState<{ reason: string; at: number } | null>(null);
+  const selection = prepareNativeSpreadImport(row, options);
+  const reason = selection.reason ?? (clickFailure && options.now < clickFailure.at ? clickFailure.reason : null);
+  return <div className="scanner-crossex-import scanner-native-import" data-native-spread-import="">
+    <button type="button" disabled={Boolean(reason)} aria-label={`导入原生套利：${pairLabel}`} aria-describedby={reason ? reasonId : undefined} onClick={event => {
+      event.stopPropagation();
+      // A retained detail row can expire between the last render and this click.
+      const at = readNow(), current = prepareNativeSpreadImport(row, { ...options, now: at });
+      if (current.reason !== null) { setClickFailure({ reason: current.reason, at }); return; }
+      setClickFailure(null);
+      const url = new URL(withoutMonitorLink(location.href));
+      url.hash = current.href;
+      history.pushState(null, '', url);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    }}>原生套利</button>
+    {reason ? <small id={reasonId}>{reason}</small> : null}
+  </div>;
+}

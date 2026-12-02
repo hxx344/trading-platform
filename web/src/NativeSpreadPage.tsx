@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
 import { spreadPercent, type NativePair, type NativeTicket } from '../../src/native-spread/model.ts';
-import { NATIVE_BASES, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
+import { NATIVE_BASES, isNativeSymbol, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Choice, JobsSection } from './OilPage.tsx';
@@ -53,7 +53,8 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
     return () => { window.removeEventListener('pagehide', hide); window.removeEventListener('pageshow', show); };
   }, [store]);
   const block = (value: boolean) => { sending.current = value; if (dialog.isAlive()) setBusy(value); };
-  const base = form.symbol.slice(0,-4);
+  const validSymbol = isNativeSymbol(form.symbol);
+  const base = validSymbol ? form.symbol.slice(0, -4) : '';
   const unavailable = state.error || (state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' :
     !state.venues.includes(form.longVenue) || !state.venues.includes(form.shortVenue) ? '所选组合有交易所尚未绑定执行账户。' : '');
   const clear = useCallback((command: NativeCommand | 'invalid') => {
@@ -179,14 +180,18 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
       <fieldset disabled={!!plan || busy}><legend className="visually-hidden">原生跨所委托参数</legend>
         <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => set('mode', value)} /></div>
         <div className="execution-row">
-          <label className="execution-choice">USDT 永续合约<select value={form.symbol} onChange={event => set('symbol', event.target.value)}>{NATIVE_BASES.map(base => <option key={base}>{base}USDT</option>)}</select></label>
+          <label className="execution-choice">USDT 永续合约
+            <input type="text" list="native-spread-symbols" autoComplete="off" autoCapitalize="characters" spellCheck={false} maxLength={24} placeholder="如 BTCUSDT、ARBUSDT" value={form.symbol} onChange={event => set('symbol', event.target.value.toUpperCase().replace(/\s+/g, ''))} />
+            <datalist id="native-spread-symbols">{NATIVE_BASES.map(item => <option key={item} value={`${item}USDT`} />)}</datalist>
+          </label>
           {(['longVenue', 'shortVenue'] as const).map(key => <label className="execution-choice" key={key}>{key === 'longVenue' ? '做多交易所' : '做空交易所'}<select value={form[key]} onChange={event => set(key, event.target.value as Venue)}>{VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]}{state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}</select></label>)}
         </div>
-        <div className="execution-row">{input('quantity', `每腿数量（${base}）`)}{input('slippage', '价格保护（bp）')}</div>
+        <div className="execution-row">{input('quantity', base ? `每腿数量（${base}）` : '每腿基础币数量')}{input('slippage', '价格保护（bp）')}</div>
         {form.mode === 'auto' && <div className="execution-row">{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（USDT）')}{input('rounds', '完整开平轮数')}</div>}
         {form.mode === 'auto' && <p className="muted">开仓比较空腿买一与多腿卖一，平仓比较空腿卖一与多腿买一。两项毛价差均以多腿价格为分母，未扣手续费和资金费。规则在服务端运行。</p>}
         {unavailable && <p className="notice" role="status">{unavailable} <a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a></p>}
-        <button type="submit" className="button primary" disabled={!!unavailable || stale || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : '预览双腿委托'}</button>
+        <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : '预览双腿委托'}</button>
+        {!validSymbol && <span role="status"> 请输入有效的 USDT 线性永续合约（如 BTCUSDT、ARBUSDT）。</span>}
         {form.longVenue === form.shortVenue && <span role="status"> 请选择两个不同交易所。</span>}
       </fieldset>
     </form>}

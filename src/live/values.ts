@@ -60,5 +60,26 @@ export const validPassphrase = (value: unknown): value is string => typeof value
 /** Same rule as the production client: a key that cannot be a header value is refused before anything is sent. */
 export const validCredentials = (value: LiveCredentials | null | undefined): boolean => typeof value?.apiKey === 'string' && /^[\x21-\x7e]{1,512}$/.test(value.apiKey)
   && typeof value.apiSecret === 'string' && value.apiSecret.trim() !== '' && value.apiSecret.length <= 1024 && !/[\r\n\0]/.test(value.apiSecret);
+/** Stores an expiring cache entry with a hard cap so dynamic symbol reads stay bounded in memory. */
+export function cacheBounded<V extends { expiresAt: number }>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  currentTime: number,
+  pinned?: ReadonlySet<string>,
+  max = 256,
+): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size <= max) return;
+  for (const [candidate, entry] of map) {
+    if (!pinned?.has(candidate) && currentTime >= entry.expiresAt) map.delete(candidate);
+  }
+  for (const candidate of map.keys()) {
+    if (map.size <= max) break;
+    if (!pinned?.has(candidate)) map.delete(candidate);
+  }
+}
+
 /** In hedge mode the position side alone says whether an order opens or closes: selling a long or buying a short closes. */
 export const hedgeClose = (side: 'buy' | 'sell', positionSide: 'long' | 'short'): boolean => (positionSide === 'long') === (side === 'sell');

@@ -2,7 +2,7 @@
 // process, venue or storage boundary goes through one of these checks; the
 // TypeScript types alone are not trusted (plan 5.2).
 import { decimal, cmp } from './decimal.ts';
-import { NATIVE_SYMBOLS } from './native-spread/symbols.ts';
+import { isNativeSymbol, NATIVE_SYMBOLS } from './native-spread/symbols.ts';
 import type { NativeTicket } from './native-spread/model.ts';
 
 export class ContractError extends Error {
@@ -39,6 +39,12 @@ export const ORDER_SYMBOLS = [...EXECUTION_SYMBOLS, ...NATIVE_SYMBOLS];
 export const BOOK_SYMBOLS: Record<Venue, readonly string[]> = { binance: [...ORDER_SYMBOLS, 'ANTUSDT'], bybit: ORDER_SYMBOLS, okx: ORDER_SYMBOLS };
 export const VENUE_EXECUTION_SYMBOLS: Record<Venue, readonly string[]> = { binance: EXECUTION_SYMBOLS, bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
 export const VENUE_READ_SYMBOLS: Record<Venue, readonly string[]> = { binance: [...EXECUTION_SYMBOLS, 'ANTUSDT'], bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
+export function isOrderSymbol(venue: Venue, symbol: string, nativeSpreads: boolean): boolean {
+  return VENUE_EXECUTION_SYMBOLS[venue].includes(symbol) || (nativeSpreads && isNativeSymbol(symbol));
+}
+export function isBookSymbol(venue: Venue, symbol: string, nativeSpreads = true): boolean {
+  return VENUE_READ_SYMBOLS[venue].includes(symbol) || (nativeSpreads && isNativeSymbol(symbol));
+}
 export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'] };
 /** Venues whose connector places post-only limit orders, so a local chase lead may run there (docs/oil.md sections 8 and 10). */
 export const LOCAL_CHASE_VENUES: readonly Venue[] = ['binance', 'okx'];

@@ -9,6 +9,9 @@ import { bindAccounts, createHarness, SESSION, settle, type Harness } from './ha
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
 import { createOkxConnector } from '../src/live/okx.ts';
+import { cacheBounded } from '../src/live/values.ts';
+import { createBookOperations, readPublicBook } from '../src/market/books.ts';
+import { isNativeSymbol } from '../src/native-spread/symbols.ts';
 import * as bn from './live-fake-binance.ts';
 import * as by from './live-fake-bybit.ts';
 import * as ok from './live-fake-okx.ts';
@@ -290,9 +293,9 @@ test('三所原生签名适配器核对 BTC 合约身份、OKX 面值和原生�
   const bybit = createBybitConnector({ ...common, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: () => b.clock });
   const okx = createOkxConnector({ ...common, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock });
   const signal = new AbortController().signal, send = { signal, beforeSend() {}, ackOnly: true };
-  a.info = [bn.symbolInfo({ symbol, baseAsset: 'WBTC', contractType: 'PERPETUAL' })];
-  b.instruments = [by.instrumentRow({ symbol, baseCoin: 'WBTC' })];
-  c.instruments = [ok.instrumentRow('BTC-USDT-SWAP', { ctValCcy: 'WBTC' })];
+  a.info = [bn.symbolInfo({ symbol, baseAsset: 'WBTC', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoW'], deliveryDate: 4_133_404_800_000 })];
+  b.instruments = [by.instrumentRow({ symbol, baseCoin: 'WBTC', symbolType: '', isPreListing: false, deliveryTime: '0' })];
+  c.instruments = [ok.instrumentRow('BTC-USDT-SWAP', { ctValCcy: 'WBTC', instCategory: '1', ruleType: 'normal', expTime: '' })];
   for (const venue of [binance, bybit, okx]) await assert.rejects(venue.instrument(symbol, { signal }));
   a.info[0]!.baseAsset = 'BTC'; b.instruments[0]!.baseCoin = 'BTC'; c.instruments[0]!.ctValCcy = 'BTC';
   const sizes = await Promise.all([binance, bybit, okx].map(async venue => (await venue.instrument(symbol, { signal })).contractSize));
@@ -300,4 +303,192 @@ test('三所原生签名适配器核对 BTC 合约身份、OKX 面值和原生�
   const binding = ok.binding(), order = ok.order({ symbol });
   await okx.place(binding, order, send);
   assert.equal(c.calls.find(call => call.path === '/api/v5/trade/order' && call.method === 'POST')?.body?.instId, 'BTC-USDT-SWAP');
+});
+
+test('动态支持任意共有 USDT 永续合约并拒绝专用保留合约及跨类型合约', () => fixture(async h => {
+  const arbRules = { symbol: 'ARBUSDT', kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.0001', quantityStep: '1', minQuantity: '1', maxQuantity: '100000', maxMarketQuantity: '10000', minNotional: '5', catalogVersion: 'v1' };
+  h.binance.listInstrument(arbRules, { bid: '0.7080', ask: '0.7090' });
+  h.bybit.listInstrument(arbRules, { bid: '0.7170', ask: '0.7180' });
+  h.binance.setPositionMode(SIM_ACCOUNTS.binance, 'ARBUSDT', 'one-way');
+  h.bybit.setPositionMode(SIM_ACCOUNTS.bybit, 'ARBUSDT', 'one-way');
+  const ticket: NativeTicket = { symbol: 'ARBUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '10', slippageBps: 10 };
+  const plan = await h.ex.nativePreview(ticket, SESSION);
+  const jobId = h.ex.confirm(confirm(plan.id), SESSION).job.id;
+  assert.equal((await settle(h, jobId)).status, 'completed');
+  assert.equal(h.ex.recentJobs(20, 'native')[0]?.id, jobId);
+  const closeManualId = h.ex.confirm(confirm((await h.ex.nativePreview({ ...ticket, action: 'close' }, SESSION)).id), SESSION).job.id;
+  assert.equal((await settle(h, closeManualId)).status, 'completed');
+  const autoArb: NativeTicket = { ...ticket, automation: { openPercent: '1', closePercent: '0.2', maxLegUsdt: '20', rounds: 1 } };
+  h.ex.startNative(confirm((await h.ex.nativePreview(autoArb, SESSION)).id), SESSION);
+  await h.ex.tickNative();
+  const openJob = h.ex.nativeState().jobs.find(item => item.legs[0]?.symbol === 'ARBUSDT' && item.id !== jobId && item.id !== closeManualId)!;
+  await settle(h, openJob.id); await h.ex.tickNative();
+  h.bybit.setBook('ARBUSDT', { bid: '0.7085', ask: '0.7092' });
+  await h.ex.tickNative();
+  const closeJob = h.ex.nativeState().jobs.find(item => item.legs[0]?.symbol === 'ARBUSDT' && item.action === 'close')!;
+  assert.ok(closeJob);
+  await settle(h, closeJob.id); await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]?.phase, 'ended');
+  for (const blocked of ['CLUSDT', 'BZUSDT', 'SKHYUSDT', 'SKHYNIXUSDT', 'XAUUSDT', 'ANTUSDT', 'BTCUSDC', 'USDT', 'ARB-USDT-SWAP', 'LUNAUSDT', '1000PEPEUSDT', '1000000MOGUSDT', '1MBABYDOGEUSDT']) {
+    await assert.rejects(h.ex.nativePreview({ ...ticket, symbol: blocked }, SESSION), /原生 USDT 永续合约无效/);
+  }
+  assert.deepEqual(['LUNAUSDT', '1000PEPEUSDT', '1000000MOGUSDT', '1MBABYDOGEUSDT', '1INCHUSDT', 'LUNA2USDT', 'ARBUSDT'].map(isNativeSymbol), [false, false, false, false, true, true, true]);
+}));
+
+test('三所适配器动态解析与并发共享非白名单原生合约并拒绝 TRADIFI 或未开启 nativeSpreads', async () => {
+  const a = new bn.FakeBinance(), b = new by.FakeBybit(), c = new ok.FakeOkx();
+  const signal = new AbortController().signal, send = { signal, beforeSend() {}, ackOnly: true };
+  const arbBn = bn.symbolInfo({ symbol: 'ARBUSDT', baseAsset: 'ARB', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['Layer-2'], deliveryDate: 4_133_404_800_000 });
+  const ethBn = bn.symbolInfo({ symbol: 'ETHUSDT', baseAsset: 'ETH', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['Layer-1'], deliveryDate: 4_133_404_800_000 });
+  const tradifiArb = bn.symbolInfo({ symbol: 'ARBUSDT', baseAsset: 'ARB', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['Stock'], deliveryDate: 4_133_404_800_000 });
+  a.info = [tradifiArb, ethBn];
+  b.instruments = [by.instrumentRow({ symbol: 'ARBUSDT', baseCoin: 'ARB', symbolType: '', isPreListing: false, deliveryTime: '0' })];
+  c.instruments = [ok.instrumentRow('ARB-USDT-SWAP', { ctValCcy: 'ARB', instCategory: '1', ruleType: 'normal', expTime: '' })];
+
+  const plainBn = createBinanceConnector({ credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: a.fetch, now: () => a.clock });
+  const plainBy = createBybitConnector({ credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: () => b.clock });
+  const plainOk = createOkxConnector({ credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock });
+  for (const [venue, sym] of [[plainBn, 'ARBUSDT'], [plainBn, 'BTCUSDT'], [plainBy, 'ARBUSDT'], [plainOk, 'ARBUSDT']] as const) {
+    await assert.rejects(venue.instrument(sym, { signal }));
+  }
+
+  const binance = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: a.fetch, now: () => a.clock });
+  const bybit = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: () => b.clock });
+  const okx = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock });
+
+  await assert.rejects(binance.instrument('ARBUSDT', { signal }), /永续合约身份不符/);
+  a.info = [arbBn, ethBn];
+  const before = a.count('GET /fapi/v1/exchangeInfo');
+  const [arbInst, ethInst] = await Promise.all([binance.instrument('ARBUSDT', { signal }), binance.instrument('ETHUSDT', { signal })]);
+  assert.equal(arbInst.symbol, 'ARBUSDT'); assert.equal(ethInst.symbol, 'ETHUSDT');
+  assert.equal(a.count('GET /fapi/v1/exchangeInfo'), before + 1);
+  assert.equal((await bybit.instrument('ARBUSDT', { signal })).symbol, 'ARBUSDT');
+  assert.equal((await okx.instrument('ARBUSDT', { signal })).symbol, 'ARBUSDT');
+  await okx.place(ok.binding(), ok.order({ symbol: 'ARBUSDT', quantity: '10' }), send);
+  assert.equal(c.calls.filter(call => call.path === '/api/v5/trade/order' && call.method === 'POST').at(-1)?.body?.instId, 'ARB-USDT-SWAP');
+
+  const ops = createBookOperations(async (url, init) => {
+    const host = new URL(url).hostname;
+    return host === 'fapi.binance.com' ? a.fetch(url, init) : host === 'api.bybit.com' ? b.fetch(url, init) : c.fetch(url, init);
+  });
+  for (const venue of ['binance', 'bybit', 'okx'] as const) {
+    const q = await ops.call('books.quote', { venue, symbol: 'ARBUSDT' }, signal) as { symbol: string };
+    assert.equal(q.symbol, 'ARBUSDT');
+  }
+  assert.equal(c.calls.filter(call => call.path === '/api/v5/market/books').at(-1)?.params.get('instId'), 'ARB-USDT-SWAP');
+  await assert.rejects(ops.call('books.quote', { venue: 'binance', symbol: 'BTCUSDC' }, signal), /合约无效/);
+  await assert.rejects(readPublicBook('okx', 'USDT', signal, c.fetch), /不在可读合约内/);
+});
+
+test('三所连接器拒绝非加密/盘前/下架动态合约、保留专用合约与 OKX ledger 隔离并支持 Binance/Bybit 动态委托闭环', async () => {
+  const signal = new AbortController().signal, nowFn = (clock: () => number) => clock;
+  const bnValid = (symbol = 'NVDAUSDT', extra: bn.Row = {}) => bn.symbolInfo({
+    symbol, baseAsset: symbol.slice(0, -4), contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoW'], deliveryDate: 4_133_404_800_000, ...extra,
+  });
+  for (const badBn of [
+    bn.symbolInfo({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', contractType: 'PERPETUAL' }),
+    bnValid('NVDAUSDT', { underlyingType: 'EQUITY' }),
+    bnValid('NVDAUSDT', { underlyingSubType: ['Pre-Market'] }),
+    bnValid('NVDAUSDT', { underlyingSubType: ['Stock'] }),
+    bnValid('NVDAUSDT', { underlyingSubType: undefined }),
+    bnValid('NVDAUSDT', { deliveryDate: 1_800_100_000_000 }),
+    bnValid('NVDAUSDT', { deliveryDate: undefined }),
+  ]) {
+    const a = new bn.FakeBinance();
+    a.info = [badBn, bn.symbolInfo({ symbol: 'CLUSDT', contractType: 'TRADIFI_PERPETUAL' })];
+    const conn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: a.fetch, now: nowFn(() => a.clock) });
+    await assert.rejects(conn.instrument('NVDAUSDT', { signal }));
+    assert.equal((await conn.instrument('CLUSDT', { signal })).symbol, 'CLUSDT');
+    const readsBefore = a.count('GET /fapi/v1/exchangeInfo');
+    a.clock += 60_000;
+    await conn.instrument('CLUSDT', { signal });
+    assert.equal(a.count('GET /fapi/v1/exchangeInfo'), readsBefore + 1);
+  }
+
+  for (const badBy of [
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'stock', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'xstocks', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: true, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: false, deliveryTime: '1800100000000' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: false, deliveryTime: '0', marketRegion: 'US' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: false, deliveryTime: '0', underlyingTicker: 'NVDA' }),
+  ]) {
+    const b = new by.FakeBybit();
+    b.instruments = [badBy, by.instrumentRow()];
+    const conn = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: nowFn(() => b.clock) });
+    await assert.rejects(conn.instrument('NVDAUSDT', { signal }));
+    assert.equal((await conn.instrument('CLUSDT', { signal })).symbol, 'CLUSDT');
+  }
+  const bInno = new by.FakeBybit();
+  bInno.instruments = [by.instrumentRow({ symbol: 'ARBUSDT', baseCoin: 'ARB', symbolType: 'innovation', isPreListing: false, deliveryTime: '0' })];
+  const byInnoConn = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: bInno.fetch, now: () => bInno.clock });
+  assert.equal((await byInnoConn.instrument('ARBUSDT', { signal })).symbol, 'ARBUSDT');
+
+  for (const badOk of [
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA' }),
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '3', ruleType: 'normal', expTime: '' }),
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '4', ruleType: 'normal', expTime: '' }),
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '1', ruleType: 'pre_market', expTime: '' }),
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '1', ruleType: 'normal', expTime: '1800100000000' }),
+  ]) {
+    const c = new ok.FakeOkx();
+    c.instruments = [badOk, ok.instrumentRow('CL-USDT-SWAP')];
+    const conn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock, billSpacingMs: 0 });
+    await assert.rejects(conn.instrument('NVDAUSDT', { signal }));
+    assert.equal((await conn.instrument('CLUSDT', { signal })).symbol, 'CLUSDT');
+  }
+  const cCat2 = new ok.FakeOkx();
+  cCat2.instruments = [
+    ok.instrumentRow('ARB-USDT-SWAP', { ctValCcy: 'ARB', instCategory: '2', ruleType: 'normal', expTime: '' }),
+    ok.instrumentRow('CL-USDT-SWAP'),
+  ];
+  const okxConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: cCat2.fetch, now: () => cCat2.clock, billSpacingMs: 0 });
+  assert.equal((await okxConn.instrument('ARBUSDT', { signal })).symbol, 'ARBUSDT');
+  await assert.rejects(okxConn.ledger!(ok.binding(), 'ARBUSDT', { from: ok.NOW - 60_000, to: ok.NOW }, { signal }), /合约或时间窗无效/);
+  assert.deepEqual(await okxConn.ledger!(ok.binding(), 'CLUSDT', { from: ok.NOW - 60_000, to: ok.NOW }, { signal }), []);
+
+  const aExec = new bn.FakeBinance(), bExec = new by.FakeBybit();
+  aExec.info = [bnValid('ARBUSDT')];
+  bExec.instruments = [by.instrumentRow({ symbol: 'ARBUSDT', baseCoin: 'ARB', symbolType: '', isPreListing: false, deliveryTime: '0' })];
+  const plainBn = createBinanceConnector({ credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: aExec.fetch, now: () => aExec.clock });
+  const plainBy = createBybitConnector({ credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: bExec.fetch, now: () => bExec.clock });
+  await assert.rejects(plainBn.place(bn.binding(), bn.order({ symbol: 'ARBUSDT', quantity: '10', limitPrice: '0.7' }), { signal, beforeSend() {} }), bn.kind('not-sent'));
+  await assert.rejects(plainBy.account(by.binding(), ['ARBUSDT'], { signal }), by.kind('read-failed'));
+
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: aExec.fetch, now: () => aExec.clock });
+  const byConn = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: bExec.fetch, now: () => bExec.clock });
+  const bnSnap = await bnConn.account(bn.binding(), ['ARBUSDT'], { signal });
+  assert.equal(bnSnap.positionModes.ARBUSDT, 'one-way');
+  const bnReq = bn.order({ clientOrderId: 'pa1-111111111111111111111111-0', symbol: 'ARBUSDT', quantity: '10', limitPrice: '0.7', timeInForce: 'gtc' });
+  const bnAck = await bnConn.place(bn.binding(), bnReq, { signal, beforeSend() {}, ackOnly: true });
+  assert.equal(bnAck.status, 'expired');
+  aExec.orders.get(bnReq.clientOrderId)!.status = 'NEW';
+  assert.equal((await bnConn.query(bn.binding(), bnReq, { signal, remoteId: bnAck.remoteId }))?.status, 'new');
+  assert.equal((await bnConn.cancel(bn.binding(), bnReq, { signal, beforeSend() {}, remoteId: bnAck.remoteId })).status, 'canceled');
+
+  const bySnap = await byConn.account(by.binding(), ['ARBUSDT'], { signal });
+  assert.equal(bySnap.positionModes.ARBUSDT, 'one-way');
+  const byReq = by.order({ clientOrderId: 'pa1-222222222222222222222222-0', symbol: 'ARBUSDT', quantity: '10', limitPrice: '0.7', timeInForce: 'gtc' });
+  const byAck = await byConn.place(by.binding(), byReq, { signal, beforeSend() {}, ackOnly: true });
+  assert.equal(byAck.status, 'acknowledged');
+  bExec.orders.at(-1)!.orderStatus = 'New'; bExec.orders.at(-1)!.cumExecQty = '0';
+  assert.equal((await byConn.query(by.binding(), byReq, { signal, remoteId: byAck.remoteId }))?.status, 'new');
+  assert.equal((await byConn.cancel(by.binding(), byReq, { signal, beforeSend() {}, remoteId: byAck.remoteId })).status, 'canceled');
+});
+
+test('cacheBounded 优先清理过期条目并按 LRU 淘汰非 pin 键且永不淘汰 pinned 键', () => {
+  const pinned = new Set(['PIN1', 'PIN_EXPIRED']);
+  const cache = new Map<string, { value: string; expiresAt: number }>();
+  cacheBounded(cache, 'PIN1', { value: 'p1', expiresAt: 200 }, 100, pinned, 3);
+  cacheBounded(cache, 'PIN_EXPIRED', { value: 'pe', expiresAt: 50 }, 100, pinned, 3);
+  cacheBounded(cache, 'OLD_LIVE', { value: 'old', expiresAt: 300 }, 100, pinned, 3);
+  cacheBounded(cache, 'EXP', { value: 'exp', expiresAt: 80 }, 100, pinned, 4);
+  // Adding a 5th entry with max=4 evicts expired non-pinned 'EXP' before 'OLD_LIVE' or pinned keys.
+  cacheBounded(cache, 'NEW_LIVE', { value: 'new', expiresAt: 300 }, 100, pinned, 4);
+  assert.deepEqual([...cache.keys()], ['PIN1', 'PIN_EXPIRED', 'OLD_LIVE', 'NEW_LIVE']);
+  // Refreshing 'OLD_LIVE' makes 'NEW_LIVE' the oldest live non-pinned key.
+  cacheBounded(cache, 'OLD_LIVE', { value: 'old2', expiresAt: 350 }, 100, pinned, 4);
+  cacheBounded(cache, 'LATEST', { value: 'latest', expiresAt: 350 }, 100, pinned, 4);
+  assert.deepEqual([...cache.keys()], ['PIN1', 'PIN_EXPIRED', 'OLD_LIVE', 'LATEST']);
 });

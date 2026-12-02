@@ -759,8 +759,9 @@
 .perp-scanner .perp-scanner-table > tbody > tr:not(.perp-detail-row) > :is(th, td):not(.perp-expand-cell) { padding-inline: 5px; }
 .perp-scanner .perp-scanner-table > :is(thead, tbody) > tr > [data-column="type"] { width: 32px; min-width: 32px; }
 .perp-scanner .perp-scanner-table [data-column="crossexImport"] { min-width: 0; }
-.perp-scanner [data-column="crossexImport"] > .scanner-crossex-import { width: 120px; max-width: 120px; }
-.perp-scanner [data-column="crossexImport"] > .scanner-crossex-import > small { max-width: 120px; }
+.perp-scanner .scanner-trade-entries { display: inline-grid; grid-auto-flow: column; grid-auto-columns: max-content; align-items: start; gap: 6px; }
+.perp-scanner [data-column="crossexImport"] .scanner-crossex-import { width: auto; max-width: none; }
+.perp-scanner [data-column="crossexImport"] .scanner-crossex-import > small { width: 104px; max-width: 104px; }
 .perp-scanner .scanner-pair { min-width: 0; }
 .perp-scanner .scanner-symbol { max-width: 72px; }
 .perp-scanner .scanner-funding-rate { gap: 4px; }
@@ -772,7 +773,17 @@
 @media (min-width: 701px) {
   .perp-scanner .perp-scanner-table > thead > tr > th:first-child,
   .perp-scanner .perp-scanner-table > tbody > tr:not(.perp-detail-row) > .perp-base-cell { width: 118px; min-width: 118px; }
-  .perp-scanner [data-column="crossexImport"] > .scanner-crossex-import > button { min-height: 30px; padding: 4px 8px; }
+  .perp-scanner [data-column="crossexImport"] .scanner-crossex-import > button { min-height: 30px; padding: 4px 8px; }
+}
+/* —— 本服务补充 —— 合约价差工作区导航链、并列交易入口及预设筛选组 */
+.perp-scanner .perp-workspace-nav a { display: inline-flex; align-items: center; flex: 0 0 auto; min-height: 36px; padding: 8px 1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--scanner-muted); font-size: 12px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.perp-scanner .perp-workspace-nav a:hover { color: var(--scanner-text); }
+.perp-scanner .perp-workspace-nav a:focus-visible { outline: 2px solid var(--scanner-focus); outline-offset: 3px; }
+.perp-scanner .perp-detail-actions { align-items: flex-start; flex-wrap: wrap; }
+.perp-scanner .perp-detail-actions > .scanner-crossex-import { max-width: 164px; }
+.perp-scanner .scanner-venue-presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+@media (max-width: 700px) {
+  .perp-scanner .perp-workspace-nav a { min-height: 40px; }
 }
 /* 内容区默认限宽 1600px（tokens.css 的 --content-max-width），宽屏上排名表也只有约 1518px；合约价差面板在场时放开限宽。 */
 .app-shell > .workspace > .app-content > .app-content-inner:has(.perp-scanner) { max-width: none; }

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
-import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
+import { createSimulatedVenues, SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { parseMonitorConfig } from '../src/service/monitor-config.ts';
@@ -47,6 +47,12 @@ const alertHooks = {
 const monitor = openMonitor(parseMonitorConfig({ anthropic: {}, oil: {}, goldoil: {}, hynix: {}, perpetual: {} }), dir, { fetchImpl: venues.fetch, WebSocketImpl: venues.WebSocket, variationalFetch: venues.variationalFetch, alertHooks, perpetualOptions: fakePerpetualVenues(), chainArbFetch: chainArbFixture(), gateLedger: testGateLedger() });
 const store = openStore(join(dir, 'executor.sqlite'));
 const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
+// Also register a non-top-12 perpetual (ARBUSDT) so browser preview can exercise dynamic native spread import.
+const arbRules = { symbol: 'ARBUSDT', kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.0001', quantityStep: '1', minQuantity: '1', maxQuantity: '100000', maxMarketQuantity: '10000', minNotional: '5', catalogVersion: 'sim-1' };
+binance.listInstrument(arbRules, { bid: '0.7080', ask: '0.7090' });
+bybit.listInstrument(arbRules, { bid: '0.7150', ask: '0.7160' });
+binance.setPositionMode(SIM_ACCOUNTS.binance, 'ARBUSDT', 'one-way');
+bybit.setPositionMode(SIM_ACCOUNTS.bybit, 'ARBUSDT', 'one-way');
 const executor = createExecutor({ store, nativeSpreads: true, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 

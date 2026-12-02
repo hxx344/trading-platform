@@ -2707,6 +2707,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       const order = 'ORDER BY created_at DESC, rowid DESC LIMIT ?';
       const rows = market === 'goldoil' ? db.prepare(`SELECT id FROM jobs WHERE ${gold} ${order}`).all(GOLD_SYMBOL, count)
         : market === 'oil' ? db.prepare(`SELECT id FROM jobs WHERE ${firstIn(OIL_SYMBOLS)} AND NOT ${gold} ${order}`).all(...OIL_SYMBOLS, GOLD_SYMBOL, count)
+        : market === 'native' ? db.prepare(`SELECT id FROM jobs WHERE json_extract(json, '$.market') = 'native' ${order}`).all(count)
         : market ? db.prepare(`SELECT id FROM jobs WHERE ${firstIn(MARKET_SYMBOLS[market])} ${order}`).all(...MARKET_SYMBOLS[market], count)
         : db.prepare(`SELECT id FROM jobs ${order}`).all(count);
       // A four-leg job whose other job fell outside the limit brings it along, so the page always shows the group whole.

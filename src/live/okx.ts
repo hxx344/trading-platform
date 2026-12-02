@@ -3,12 +3,12 @@
 // server/trading-okx-execution.mjs at 7745181); the bill types follow server/trading-okx-readonly.mjs.
 import { okxAuthHeaders } from '../vendor/okx.mjs';
 import { createHash } from 'node:crypto';
-import { ORDER_SYMBOLS, VENUE_EXECUTION_SYMBOLS, accountKey, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
+import { VENUE_EXECUTION_SYMBOLS, accountKey, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
 import { VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
 
 export interface OkxConnectorOptions {
   nativeSpreads?: boolean;
@@ -48,7 +48,8 @@ const PAGE_SIZE = 100;
 const MAX_ORDER_PAGES = 20;
 /** 60 pages at the 420 ms spacing (about 25 s) fit inside the PnL ledger timeout (LEDGER_TIMEOUT_MS, 30 s); more fails the window by name. */
 const BILL_MAX_PAGES = 60;
-import { INSTRUMENT_IDS } from './instrument-ids.ts';
+import { okxInstrumentId } from './instrument-ids.ts';
+import { isNativeSymbol } from '../native-spread/symbols.ts';
 export { INSTRUMENT_IDS } from './instrument-ids.ts';
 /** Strategy orders of any of these kinds can trade on the account at any time; each one counts as foreign activity. */
 const ALGO_TYPES = ['conditional,oco', 'trigger', 'move_order_stop', 'iceberg', 'twap', 'chase'];
@@ -107,7 +108,10 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise((r
 interface AccountConfig { uid: string; mode: Mode; perm: unknown; ip: unknown; acctLv: unknown; posMode: unknown }
 
 export function createOkxConnector(options: OkxConnectorOptions): VenueConnector {
-  const orderSymbols = options.nativeSpreads ? ORDER_SYMBOLS : VENUE_EXECUTION_SYMBOLS.okx;
+  const nativeSpreads = options.nativeSpreads === true;
+  const canOrder = (symbol: string): boolean => isOrderSymbol('okx', symbol, nativeSpreads);
+  const resolveInstId = (symbol: string): string | null => canOrder(symbol) ? okxInstrumentId(symbol, nativeSpreads) : null;
+  const pinnedReadSymbols = new Set<string>(VENUE_EXECUTION_SYMBOLS.okx);
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now, monotonic = options.monotonic ?? (options.now ? options.now : () => performance.now()), timeoutMs = options.timeoutMs ?? 10_000, ruleTtlMs = options.ruleTtlMs ?? 60_000, billSpacingMs = options.billSpacingMs ?? 420;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('OKX 连接器单次请求超时须在 100–15000 毫秒之间');
@@ -203,8 +207,8 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
   }
 
   function instrumentId(symbol: string): string {
-    const id = INSTRUMENT_IDS[symbol];
-    if (!id || !orderSymbols.includes(symbol)) throw new VenueError('read-failed', `${symbol} 不在 OKX 可读合约内`);
+    const id = resolveInstId(symbol);
+    if (!id) throw new VenueError('read-failed', `${symbol} 不在 OKX 可读合约内`);
     return id;
   }
 
@@ -254,7 +258,8 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
   function orderReport(value: unknown, binding: AccountBinding, request: OrderRequest, mode: Mode | null, kind: 'uncertain' | 'read-failed', remoteId?: string | null): OrderReport {
     try {
       const row = record(value, '委托回报');
-      if (row.instId !== INSTRUMENT_IDS[request.symbol] || row.instType !== 'SWAP') throw new ShapeError('委托回报合约与请求不一致');
+      const expectedId = resolveInstId(request.symbol);
+      if (!expectedId || row.instId !== expectedId || row.instType !== 'SWAP') throw new ShapeError('委托回报合约与请求不一致');
       const id = checkedOrderId(row.ordId, remoteId);
       const clOrdId = toClOrdId(request.clientOrderId);
       checkOrderOwner(id, row.clOrdId, remoteId, clOrdId, kind, CLIENT_ID);
@@ -349,6 +354,11 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       const row = record(data[0], '合约');
       // post_only state takes post-only orders only, so its market cap is unusable; only live trades here.
       if (row.instId !== instId || row.instType !== 'SWAP' || row.ctType !== 'linear' || row.settleCcy !== 'USDT' || row.ctValCcy !== symbol.slice(0, -4) || row.state !== 'live') throw new ShapeError(`${instId} 当前不可交易或不是 USDT 线性永续`);
+      if (isNativeSymbol(symbol) && (
+        (row.instCategory !== '1' && row.instCategory !== '2')
+        || row.ruleType !== 'normal'
+        || (row.expTime !== undefined && row.expTime !== '' && row.expTime !== '0' && row.expTime !== 0)
+      )) throw new ShapeError(`${instId} 原生加密永续合约身份不符或即将下架`);
       const fields = {
         contractSize: mul(amount(row.ctVal, '合约面值'), amount(row.ctMult, '合约乘数')), tickSize: amount(row.tickSz, '价格步长'), quantityStep: amount(row.lotSz, '数量步长'),
         minQuantity: amount(row.minSz, '最小数量'), maxQuantity: amount(row.maxLmtSz, '限价最大数量'), maxMarketQuantity: amount(row.maxMktSz, '市价最大数量'),
@@ -357,7 +367,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       };
       if (isZero(fields.contractSize)) throw new ShapeError('合约面值无效');
       const instrument: Instrument = { venue: 'okx', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', ...fields, catalogVersion: `ok-${createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 16)}` };
-      rules.set(symbol, { instrument, expiresAt: now() + ruleTtlMs });
+      cacheBounded(rules, symbol, { instrument, expiresAt: now() + ruleTtlMs }, now(), pinnedReadSymbols);
       return { ...instrument };
     }),
 
@@ -365,7 +375,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       (await import('../market/books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
-      if (symbols.length === 0 || symbols.some(symbol => !orderSymbols.includes(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
+      if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const config = await readConfig(binding, signal);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>();
       for (const symbol of symbols) {
@@ -404,7 +414,8 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, ackOnly, positionMode }: PlaceOptions): Promise<OrderReport> {
       const refuse = (message: string): never => { throw new VenueError('not-sent', `OKX 委托未发送：${message}`); };
-      if (!orderSymbols.includes(request.symbol) || !INSTRUMENT_IDS[request.symbol]) refuse(`${request.symbol} 不是可执行合约`);
+      const instId = resolveInstId(request.symbol);
+      if (!instId) refuse(`${request.symbol} 不是可执行合约`);
       const clOrdId = toClOrdId(request.clientOrderId);
       if (!clOrdId) return refuse('客户订单号格式无效');
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
@@ -416,7 +427,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       if (mode === 'hedge' && hedgeClose(request.side, request.positionSide) !== request.reduceOnly) refuse('双向持仓模式下只减仓标记与仓位方向不一致');
       if (mode === 'one-way' && positionSideOf(request.side, request.reduceOnly) !== request.positionSide) refuse('单向持仓模式下仓位方向与买卖方向、只减仓标记不一致');
       const body = {
-        instId: INSTRUMENT_IDS[request.symbol], tdMode: binding.accountMode, clOrdId, side: request.side, posSide: mode === 'one-way' ? 'net' : request.positionSide,
+        instId, tdMode: binding.accountMode, clOrdId, side: request.side, posSide: mode === 'one-way' ? 'net' : request.positionSide,
         ordType: ordTypeOf(request), sz: request.quantity, ...(request.type === 'limit' ? { px: request.limitPrice } : {}), ...(mode === 'one-way' ? { reduceOnly: request.reduceOnly } : {}),
       };
       const remoteId = ackOf(await signed(binding, 'POST', '/api/v5/trade/order', body, { signal, beforeSend }), clOrdId, '下单');
@@ -430,16 +441,17 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, positionMode }: OrderLookupOptions): Promise<OrderReport | null> {
-      if (!orderSymbols.includes(request.symbol)) throw new VenueError('read-failed', `${request.symbol} 不是可执行合约`);
+      if (!canOrder(request.symbol)) throw new VenueError('read-failed', `${request.symbol} 不是可执行合约`);
       const row = await findOrder(binding, request, signal, remoteId);
       return row === null ? null : orderReport(row, binding, request, positionMode ?? null, 'read-failed', remoteId);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       const clOrdId = toClOrdId(request.clientOrderId);
-      if (!orderSymbols.includes(request.symbol) || !INSTRUMENT_IDS[request.symbol] || !clOrdId) throw new VenueError('not-sent', 'OKX 撤单未发送：合约或客户订单号无效');
+      const instId = resolveInstId(request.symbol);
+      if (!instId || !clOrdId) throw new VenueError('not-sent', 'OKX 撤单未发送：合约或客户订单号无效');
       const target = remoteId == null ? { clOrdId } : { ordId: remoteId };
-      const canceledId = ackOf(await signed(binding, 'POST', '/api/v5/trade/cancel-order', { instId: INSTRUMENT_IDS[request.symbol], ...target }, { signal, beforeSend }), clOrdId, '撤单', remoteId);
+      const canceledId = ackOf(await signed(binding, 'POST', '/api/v5/trade/cancel-order', { instId, ...target }, { signal, beforeSend }), clOrdId, '撤单', remoteId);
       // The cancel answers only an acknowledgement; without a readable order the outcome stays open and is read again later.
       let row: unknown;
       try { row = await findOrder(binding, request, signal, canceledId); } catch (error) { throw new VenueError('uncertain', `OKX 撤单已受理，委托回报读取失败：${describe(error)}`); }
@@ -464,8 +476,8 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
      * fee; isolated margin moves (6) are not PnL. Any other type is refused by name, never left out (L093).
      */
     ledger: (binding: AccountBinding, symbol: string, window: { from: number; to: number }, { signal }: CallOptions) => reading(async (): Promise<LedgerEntry[]> => {
-      const instId = instrumentId(symbol);
-      if (!Number.isSafeInteger(window.from) || !Number.isSafeInteger(window.to) || window.from < 0 || window.to <= window.from) throw new VenueError('read-failed', '账单读取的合约或时间窗无效');
+      const instId = VENUE_EXECUTION_SYMBOLS.okx.includes(symbol) ? okxInstrumentId(symbol, false) : null;
+      if (!instId || !Number.isSafeInteger(window.from) || !Number.isSafeInteger(window.to) || window.from < 0 || window.to <= window.from) throw new VenueError('read-failed', '账单读取的合约或时间窗无效');
       const entries = new Map<string, LedgerEntry>();
       const cash = (value: unknown, name: string): string => value === undefined || value === null || value === '' ? '0' : cashAmount(value, name);
       const put = (entry: LedgerEntry): void => {

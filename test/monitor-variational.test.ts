@@ -282,6 +282,9 @@ test('传输：白名单外的地址、请求头与请求体不启动子进程�
   assert.ok(ok.calls[0]!.input.includes(token) && !ok.calls[0]!.args.join(' ').includes(token), 'token 只在标准输入');
   const invalid = [
     ['https://omni.variational.io/api/portfolio', me],
+    ['https://omni.variational.io/api/portfolio?compute_margin=false', me],
+    ['https://omni.variational.io/api/portfolio?compute_margin=true&extra=1', me],
+    ['https://omni.variational.io/api/portfolio?compute_margin=true', { ...me, method: 'POST', body: '{}' }],
     ['https://evil.example/api/me', me],
     ['https://omni.variational.io/api/me', { ...me, headers: { ...me.headers, 'X-Extra': '1' } }],
     ['https://omni.variational.io/api/me', { ...me, redirect: 'follow' as const }],
@@ -309,6 +312,9 @@ test('传输：白名单外的地址、请求头与请求体不启动子进程�
     const sent = JSON.parse(ok.calls[index + 1]!.input);
     assert.deepEqual([sent.url, sent.method, sent.body], [quoteUrl, 'POST', { instrument, qty }]);
   }
+  const portfolioUrl = 'https://omni.variational.io/api/portfolio?compute_margin=true';
+  const portfolioRes = await fetcher(portfolioUrl, me);
+  assert.deepEqual(await portfolioRes.json(), { echo: portfolioUrl });
 
   const exit = createVariationalFetch({ spawnImpl: fakeSpawn(child => { child.stderr.end(`Traceback ${token}`); child.emit('close', 2); }).spawnImpl });
   await assert.rejects(exit('https://omni.variational.io/api/me', me), (error: Error) => error.message === 'Variational 标准行情传输暂不可用，请稍后重试。');
@@ -406,6 +412,48 @@ print(json.dumps(out))
   const run = spawnSync('python3', ['-I', '-B', '-c', script, VARIATIONAL_HELPER], { input: JSON.stringify(cases.map(item => ({ ...base, body: item.body }))), encoding: 'utf8', timeout: 10_000 });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), cases.map(item => item.ok ? item.body : null));
+});
+
+test('传输脚本：真实 Python 对 /api/portfolio?compute_margin=true 的白名单限制与 TS 一致', { skip: spawnSync(testPython, ['--version']).status !== 0 && '本机没有 Python 3' }, async () => {
+  const token = fakeVariationalToken(T0 + DAY);
+  const captured = fakeSpawn(child => { child.stdout.end(JSON.stringify({ status: 200, headers: {}, body: '' })); child.emit('close', 0); });
+  await createVariationalFetch({ spawnImpl: captured.spawnImpl })('https://omni.variational.io/api/portfolio?compute_margin=true', {
+    method: 'GET',
+    redirect: 'error',
+    headers: { Accept: 'application/json', Cookie: `vr-token=${token}` },
+  });
+  const base = JSON.parse(captured.calls[0]!.input);
+  const cases = [
+    { url: 'https://omni.variational.io/api/portfolio?compute_margin=true', method: 'GET', ok: true },
+    { url: 'https://omni.variational.io/api/portfolio', method: 'GET', ok: false },
+    { url: 'https://omni.variational.io/api/portfolio?compute_margin=false', method: 'GET', ok: false },
+    { url: 'https://omni.variational.io/api/portfolio?compute_margin=true&extra=1', method: 'GET', ok: false },
+    { url: 'https://omni.variational.io/api/portfolio?compute_margin=true', method: 'POST', ok: false },
+  ];
+  const script = `
+import json, runpy, sys
+check = runpy.run_path(sys.argv[1], run_name="helper")["request_definition"]
+out = []
+for item in json.load(sys.stdin):
+    try:
+        req = check(item)
+        out.append([req.get_method(), req.full_url])
+    except ValueError:
+        out.append(None)
+print(json.dumps(out))
+`;
+  const run = spawnSync(testPython, ['-I', '-B', '-c', script, VARIATIONAL_HELPER], {
+    input: JSON.stringify(cases.map(item => ({
+      ...base,
+      url: item.url,
+      method: item.method,
+      body: item.method === 'POST' ? {} : null,
+    }))),
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), cases.map(item => item.ok ? ['GET', item.url] : null));
 });
 
 test('接口：状态与保存在登录之后，保存须带页面请求标记；状态不带 token；原油关闭时 423；只有海力士时 404；Var 没有结算历史', async () => {

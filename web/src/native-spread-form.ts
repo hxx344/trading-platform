@@ -1,5 +1,6 @@
 import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
 import { parseNativeTicket, type NativePair } from '../../src/native-spread/model.ts';
+import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/native-spread/portfolio.ts';
 import { isNativeBase, isNativeSymbol, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
@@ -122,4 +123,93 @@ export function makeNativeTicket(form: NativeForm) {
     quantity: form.quantity.trim(), slippageBps: Number(form.slippage), ...(form.mode === 'auto' ? { automation: {
       openPercent: form.open.trim(), closePercent: form.close.trim(), maxLegUsdt: form.budget.trim(), rounds: Number(form.rounds),
     } } : {}) });
+}
+
+export type NativeSlotState = 'live' | 'stale' | 'loading' | 'error';
+
+export function nativeReadState(
+  slot: Pick<NativeReadSlot<unknown>, 'data' | 'receivedAt' | 'failedAt' | 'error'> | null | undefined,
+  stale: boolean,
+  now: number,
+  maxAgeMs: number,
+): NativeSlotState {
+  if (!slot) return 'loading';
+  if (slot.error !== null && (slot.receivedAt === null || (slot.failedAt !== null && slot.failedAt >= slot.receivedAt))) return 'error';
+  if (slot.receivedAt === null || slot.data === null) return 'loading';
+  if (stale || now - slot.receivedAt > maxAgeMs) return 'stale';
+  return 'live';
+}
+
+export function isPortfolioStale(
+  slot: Pick<NativeReadSlot<unknown>, 'data' | 'receivedAt' | 'failedAt' | 'error'> | null | undefined,
+  stale: boolean,
+  now: number,
+  maxAgeMs: number,
+): boolean {
+  const state = nativeReadState(slot, stale, now, maxAgeMs);
+  return state === 'stale' || state === 'error';
+}
+
+export function formatNativeMoney(value: string | null | undefined, signed = false): string {
+  if (value == null || value.trim() === '') return '—';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '—';
+  const abs = Math.abs(num);
+  const digits = abs > 0 && abs < 1 ? 4 : 2;
+  const formatted = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: digits }).format(num);
+  return signed && num > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted;
+}
+
+export function formatNativeQty(value: string | null | undefined): string {
+  if (value == null) return '—';
+  const trimmed = value.trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) return '—';
+  const negative = trimmed.startsWith('-');
+  const [intPart, rawFrac = ''] = (negative ? trimmed.slice(1) : trimmed).split('.');
+  const frac = rawFrac.replace(/0+$/, '');
+  const groupedInt = intPart!.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${negative && (groupedInt !== '0' || frac !== '') ? '-' : ''}${groupedInt}${frac ? `.${frac}` : ''}`;
+}
+
+export function formatNativePercent(value: string | null | undefined, signed = false): string {
+  if (value == null || value.trim() === '') return '—';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '—';
+  const formatted = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(num);
+  return `${signed && num > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted}%`;
+}
+
+export function prefillNativeClose(
+  prev: NativeForm,
+  pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,
+): NativeForm {
+  return { ...prev, mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
+}
+
+export function hasOkxMarginMismatch(venue: Venue, accountMode: string, positionMarginMode: string | null): boolean {
+  return venue === 'okx' && (positionMarginMode === 'cross' || positionMarginMode === 'isolated') && positionMarginMode !== accountMode;
+}
+
+const MODE_LABELS: Record<string, string> = {
+  standard: '普通 U 本位',
+  'portfolio-margin': '组合保证金',
+  portfolio: '组合保证金',
+  unified: '统一账户',
+  'one-way': '单向全仓',
+  cross: '全仓',
+  isolated: '逐仓',
+};
+
+export function nativeMarginModeLabel(mode: string | null | undefined): string {
+  return mode ? MODE_LABELS[mode] ?? mode : '—';
+}
+
+const CURRENCY_LABELS: Record<BalanceCurrency, string> = {
+  USDT: 'USDT',
+  USD: 'USD 联合估值',
+  USDC: 'USDC',
+};
+
+export function balanceCurrencyLabel(currency: BalanceCurrency): string {
+  return CURRENCY_LABELS[currency] ?? currency;
 }

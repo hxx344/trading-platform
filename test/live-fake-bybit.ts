@@ -56,6 +56,11 @@ export class FakeBybit {
     permissions: { ContractTrade: ['Order', 'Position'], Derivatives: ['DerivativesTrade'], Wallet: [], Spot: [], Options: [], Exchange: [], CopyTrading: [], BlockTrade: [], NFT: [], Affiliate: [], Earn: [] },
   };
   unifiedMarginStatus: unknown = 5;
+  wallet: Row = {
+    accountType: 'UNIFIED', totalEquity: '10000', totalAvailableBalance: '9000', totalWalletBalance: '10000',
+    totalPerpUPL: '0', totalInitialMargin: '1000', totalMaintenanceMargin: '50',
+    coin: [{ coin: 'USDT', equity: '10000', walletBalance: '10000', unrealisedPnl: '0' }],
+  };
   /**
    * Exchange mode for the executor end-to-end test: every order fills in full at once, a chase runs until finishChases,
    * and a one-way position is kept per symbol, which position/list then reports instead of `positions`.
@@ -98,8 +103,23 @@ export class FakeBybit {
     switch (route) {
       case 'GET /v5/user/query-api': return ok(this.apiInfo);
       case 'GET /v5/account/info': return ok({ unifiedMarginStatus: this.unifiedMarginStatus, marginMode: 'REGULAR_MARGIN', isMasterTrader: false, spotHedgingStatus: 'OFF', updatedTime: String(NOW) });
+      case 'GET /v5/account/wallet-balance': return ok({ list: [this.wallet] });
       case 'GET /v5/position/list': {
-        const symbol = p.get('symbol')!, size = this.net.get(symbol) ?? 0;
+        const symbol = p.get('symbol');
+        if (symbol === null) {
+          if (this.fillAll) {
+            return ok({
+              category: 'linear',
+              list: [...this.net.entries()].filter(([, size]) => size !== 0).map(([sym, size]) => ({
+                symbol: sym, positionIdx: 0, side: size > 0 ? 'Buy' : 'Sell', size: Math.abs(size).toFixed(1),
+                avgPrice: '70.11', markPrice: '70.2', positionValue: (Math.abs(size) * 70.2).toFixed(2), unrealisedPnl: '0', leverage: '10', liqPrice: '',
+              })),
+              nextPageCursor: '',
+            });
+          }
+          return ok({ category: 'linear', list: this.positions ?? [], nextPageCursor: '' });
+        }
+        const size = this.net.get(symbol) ?? 0;
         if (this.fillAll) return ok({ category: 'linear', list: [{ symbol, positionIdx: 0, side: size > 0 ? 'Buy' : size < 0 ? 'Sell' : '', size: Math.abs(size).toFixed(1), avgPrice: '70.11' }], nextPageCursor: '' });
         return ok({ category: 'linear', list: this.positions ?? this.flat(symbol), nextPageCursor: '' });
       }

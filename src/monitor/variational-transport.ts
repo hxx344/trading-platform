@@ -13,6 +13,7 @@ const STATIC_PATHS = new Map<string, 'GET' | 'POST'>([
   ['/api/me', 'GET'],
   ['/api/quotes/indicative', 'POST'],
   ['/api/auth/refresh', 'POST'],
+  ['/api/portfolio?compute_margin=true', 'GET'],
   ['/api/positions', 'GET'],
   ['/api/orders/new/market', 'POST'],
 ]);

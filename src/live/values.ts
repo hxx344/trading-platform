@@ -1,6 +1,6 @@
 // Field readers for venue answers. A malformed field throws a ShapeError; each call site decides what it means
 // (read-failed for a read, uncertain for the answer to a write).
-import { decimal, type Sign } from '../decimal.ts';
+import { cmp, decimal, type Sign } from '../decimal.ts';
 import { isRecord } from './http.ts';
 
 export class ShapeError extends Error {}
@@ -34,6 +34,40 @@ export function cashAmount(value: unknown, name: string): string {
   const integer = (point <= 0 ? '0' : digits.slice(0, point).padEnd(point, '0')).replace(/^0+(?=\d)/, '');
   const fraction = (point <= 0 ? '0'.repeat(-point) + digits : digits.slice(point)).replace(/0+$/, '');
   try { return decimal(`${match[1] === '-' ? '-' : ''}${integer}${fraction ? `.${fraction}` : ''}`, 'any'); } catch { return shape(`${name}无效`); }
+}
+/** Optional cash amount: empty is null, finite numbers are accepted, and fractional digits beyond 18 are truncated toward zero for display reads. */
+export function optionalCash(value: unknown, name: string): string | null {
+  if (value === undefined || value === null) return null;
+  let text: string;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return shape(`${name}无效`);
+    text = Object.is(value, -0) ? '0' : String(value);
+  } else if (typeof value === 'string') {
+    text = value.trim();
+    if (text === '') return null;
+  } else {
+    return shape(`${name}无效`);
+  }
+  if (text.length > 100) return shape(`${name}无效`);
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d{1,3}))?$/.exec(text);
+  if (!match) return shape(`${name}无效`);
+  const intPart = match[2] ?? '', fracPart = match[3] ?? match[4] ?? '';
+  const exponent = Number(match[5] ?? 0), digits = intPart + fracPart;
+  const firstNonZero = digits.search(/[1-9]/);
+  if (firstNonZero < 0) return '0';
+  const point = intPart.length + exponent;
+  if (point - firstNonZero > 60) return shape(`${name}无效`);
+  const integer = (point <= 0 ? '0' : digits.slice(0, point).padEnd(point, '0')).replace(/^0+(?=\d)/, '');
+  const rawFraction = point <= 0
+    ? (point <= -18 ? '' : ('0'.repeat(-point) + digits).slice(0, 18))
+    : digits.slice(point, point + 18);
+  const fraction = rawFraction.replace(/0+$/, '');
+  try { return decimal(`${match[1] === '-' ? '-' : ''}${integer}${fraction ? `.${fraction}` : ''}`, 'any'); } catch { return shape(`${name}无效`); }
+}
+/** Optional positive cash amount: empty or non-positive values normalize to null for display prices. */
+export function optionalPositiveCash(value: unknown, name: string): string | null {
+  const parsed = optionalCash(value, name);
+  return parsed !== null && cmp(parsed, '0') > 0 ? parsed : null;
 }
 export function millis(value: unknown, name: string): number {
   const parsed = typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : value;

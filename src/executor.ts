@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from './decimal.ts';
 import {
-  ContractError, HEDGE_CHASE_TIMEOUT_MS, GOLD_SYMBOL, HYNIX_SYMBOLS, MAX_SLIPPAGE_BPS, UUID, marketOfSymbols, MARKET_SYMBOLS, OIL_SYMBOLS, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
+  ContractError, HEDGE_CHASE_TIMEOUT_MS, GOLD_SYMBOL, HYNIX_SYMBOLS, MAX_SLIPPAGE_BPS, UUID, marketOfSymbols, MARKET_SYMBOLS, OIL_SYMBOLS, VENUES, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
   type AccountBinding, type BatchIntent, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type TransferConfig, type Venue,
 } from './contracts.ts';
 import {
@@ -14,7 +14,8 @@ import {
 import type { Store } from './store.ts';
 import { nearestBarrels, quantityForBarrels, splitBarrels } from './barrels.ts';
 import { createNativeRules } from './native-spread/rules.ts';
-import { nativeIntent, parseNativeTicket, type NativeTicket } from './native-spread/model.ts';
+import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativeTicket } from './native-spread/model.ts';
+import { createNativePortfolio, emptyNativePortfolioView } from './native-spread/portfolio.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from './four-leg-fill.ts';
 import { midOf, proportionalHedge, quantityForNotional, splitSteps } from './hynix/sizing.ts';
 import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './hynix/balance.ts';
@@ -446,6 +447,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   };
   /** The last transfer-pass failure written to the event log; the same reason is written at most once a minute. */
   let transferTickFailure: { reason: string; at: number } | null = null, adlTickFailure: { reason: string; at: number } | null = null;
+  let nativePortfolioDirty = false;
   /** Operations whose send is running in this process; any other prepared or sending row was interrupted. */
   const inFlight = new Set<string>();
 
@@ -556,6 +558,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   const readOp = (id: string): Operation => JSON.parse((db.prepare('SELECT json FROM operations WHERE id = ?').get(id) as { json: string }).json) as Operation;
   function saveJob(job: Job): void {
     db.prepare('UPDATE jobs SET status = ?, final = ?, version = version + 1, updated_at = ?, json = ? WHERE id = ?').run(job.status, FINAL_JOB.has(job.status) ? 1 : 0, now(), JSON.stringify(job), job.id);
+    if (job.market === 'native' && FINAL_JOB.has(job.status)) nativePortfolioDirty = true;
   }
   function saveOp(op: Operation): void {
     db.prepare('UPDATE operations SET state = ?, settled = ?, version = version + 1, json = ? WHERE id = ?').run(op.state, SETTLED.has(op.state) ? 1 : 0, JSON.stringify(op), op.id);
@@ -776,6 +779,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         ON CONFLICT(account_key) DO UPDATE SET account_mode = excluded.account_mode, credential_version = excluded.credential_version, updated_at = excluded.updated_at`)
         .run(key, binding.venue, binding.environment, binding.accountId, binding.accountMode, binding.credentialVersion, now());
       event(null, 'account-bound', { accountKey: key, credentialVersion: binding.credentialVersion });
+      nativePortfolioDirty = true;
       return { accountKey: key, credentialVersion: binding.credentialVersion };
     });
   }
@@ -788,6 +792,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       if (lockedBy(current.account_key)) return false;
       db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       event(null, 'account-removed', { accountKey: current.account_key });
+      nativePortfolioDirty = true;
       return true;
     });
   }
@@ -1514,6 +1519,11 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   });
 
   let nativeRules: ReturnType<typeof createNativeRules> | undefined, nativeError: string | null = null;
+  let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
+  const activeNativeBindings = (): AccountBinding[] => VENUES
+    .map(venue => accountFor(venue))
+    .filter((row): row is AccountRow => !!row && venues.get(row.venue)?.available?.() !== false)
+    .map(bindingOf);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
   async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string): Promise<PairPreview> {
     assertWriter();
@@ -1528,6 +1538,12 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     return storePreview(plan, session);
   }
   if (nativeSpreads) {
+    nativePortfolio = createNativePortfolio({
+      connectors: [...venues.values()],
+      accounts: activeNativeBindings,
+      now,
+      timeoutMs: budgets.callTimeoutMs,
+    });
     try {
       // Like the store's read indexes, older versions can open the same database unchanged.
       db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
@@ -1543,6 +1559,19 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         },
       });
     } catch { nativeError = '原生规则库无法打开，请检查执行服务的数据目录'; }
+  }
+  function nativeStateView() {
+    const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
+      (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
+      UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
+    const activeVenues = [...venues.keys()].filter(venue => nativeRules && accountFor(venue) && venues.get(venue)?.available?.() !== false);
+    const rules = nativeRules?.view() ?? [];
+    return {
+      venues: activeVenues, error: nativeError,
+      transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
+      jobs: rows.map(row => jobView(String(row.id))).sort((a, b) => b.createdAt - a.createdAt),
+      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues) : emptyNativePortfolioView(),
+    };
   }
   function startNative(input: unknown, session: string) {
     return requireNative().start(input, session, id => {
@@ -2737,24 +2766,43 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     owner,
     nativeConfigured: () => nativeSpreads,
     nativeRequestStatus,
-    nativeState: () => {
-      const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
-        (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
-        UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
-      return { venues: [...venues.keys()].filter(venue => nativeRules && accountFor(venue) && venues.get(venue)?.available?.() !== false), error: nativeError,
-        transport: environment === 'mainnet' ? 'live' : 'simulated', rules: nativeRules?.view() ?? [],
-        jobs: rows.map(row => jobView(String(row.id))).sort((a,b) => b.createdAt - a.createdAt) };
+    nativeState: () => nativeStateView(),
+    refreshNativePortfolio: async (options: { minIntervalMs?: number } = {}) => {
+      assertWriter();
+      if (draining) reject('shutting_down', '服务正在停止', 503);
+      const portfolio = nativePortfolio;
+      if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
+      await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
+      return nativeStateView();
     },
     nativePreview: async (input: unknown, session: string) => publicPreview(await prepareNative(parseNativeTicket(input), session)),
     startNative,
     stopNative: (id: string) => requireNative().stop(id),
     tickNative: () => draining || !held || retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
     async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
-      while (!context.stopped() && nativeRules && !retired) {
-        try { if (!draining) await nativeRules.tick(); }
-        catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
-        await context.pause(5000);
-      }
+      const rulesLoop = (async () => {
+        while (!context.stopped() && nativeRules && !retired) {
+          try { if (!draining) await nativeRules.tick(); }
+          catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
+          await context.pause(5000);
+        }
+      })();
+      const portfolioLoop = (async () => {
+        let lastRead = -Infinity;
+        while (!context.stopped() && nativePortfolio && !retired) {
+          if (!draining && held) {
+            const current = now();
+            if (nativePortfolioDirty || current - lastRead >= NATIVE_PORTFOLIO_READ_MS) {
+              nativePortfolioDirty = false;
+              lastRead = current;
+              try { await nativePortfolio.refresh(); }
+              catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所仓位与资产读取失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
+            }
+          }
+          await context.pause(500);
+        }
+      })();
+      await Promise.all([rulesLoop, portfolioLoop]);
     },
     get generation() { return generation; },
     get retired() { return retired; },
@@ -2847,6 +2895,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       if (closed) return;
       closed = true;
       nativeRules?.close();
+      nativePortfolio?.close();
       adl.close();
       positions.close();
       if (held && !retired) {

@@ -3,11 +3,12 @@
 import { randomUUID } from 'node:crypto';
 import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
 import { isBookSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
+import { isNativeSymbol } from './native-spread/symbols.ts';
 import {
-  VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
+  VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
 } from './connector.ts';
 
-export type Operation = 'instrument' | 'quote' | 'account' | 'pnl' | 'ledger' | 'place' | 'query' | 'cancel' | 'strategy-place' | 'strategy-query' | 'strategy-stop' | 'strategy-list';
+export type Operation = 'instrument' | 'quote' | 'account' | 'pnl' | 'ledger' | 'native-positions' | 'account-balance' | 'place' | 'query' | 'cancel' | 'strategy-place' | 'strategy-query' | 'strategy-stop' | 'strategy-list';
 /**
  * reject: definitive venue refusal. not-sent: refused before transmission.
  * lost-request: the call fails as uncertain and the venue never saw it.
@@ -28,7 +29,7 @@ interface Book { bid: string; ask: string; ageMs: number; complete: boolean; seq
 interface SimOrder { request: OrderRequest; accountId: string; positionMode: 'one-way' | 'hedge'; remoteId: string; filled: string; notional: string; status: OrderReport['status']; updatedAt: number }
 interface SimStrategy { id: string; accountId: string; request: StrategyRequest; filled: string; notional: string; status: StrategyStatus; childrenSettled: boolean; lagQueries: number; createdAt: number; updatedAt: number }
 /** costs: the entry value (quantity × entry price) of each position, for the PnL reads; ledger: its fills' realized PnL and fees, and injected funding. */
-interface SimAccount { accountId: string; positionModes: Record<string, 'one-way' | 'hedge'>; positions: Map<string, string>; costs: Map<string, string>; ledger: LedgerEntry[]; foreignOrders: { symbol: string; remoteId: string }[] }
+interface SimAccount { accountId: string; positionModes: Record<string, 'one-way' | 'hedge'>; positions: Map<string, string>; costs: Map<string, string>; ledger: LedgerEntry[]; foreignOrders: { symbol: string; remoteId: string }[]; walletBalance: string }
 /** The simulated taker fee, charged on every fill (5 bp of its value). */
 const SIM_FEE_RATE = '0.0005';
 
@@ -44,7 +45,7 @@ export class SimulatedVenue implements VenueConnector {
   readonly strategies = new Map<string, SimStrategy>();
   /** Requests that reached the venue's matching engine, per operation. */
   readonly arrived: Record<'place' | 'cancel' | 'strategy-place' | 'strategy-stop', number> = { place: 0, cancel: 0, 'strategy-place': 0, 'strategy-stop': 0 };
-  readonly calls: Record<Operation, number> = { instrument: 0, quote: 0, account: 0, pnl: 0, ledger: 0, place: 0, query: 0, cancel: 0, 'strategy-place': 0, 'strategy-query': 0, 'strategy-stop': 0, 'strategy-list': 0 };
+  readonly calls: Record<Operation, number> = { instrument: 0, quote: 0, account: 0, pnl: 0, ledger: 0, 'native-positions': 0, 'account-balance': 0, place: 0, query: 0, cancel: 0, 'strategy-place': 0, 'strategy-query': 0, 'strategy-stop': 0, 'strategy-list': 0 };
   connectionGeneration = 1;
   private faults: Fault[] = [];
   private hung: (() => void)[] = [];
@@ -73,13 +74,18 @@ export class SimulatedVenue implements VenueConnector {
     if (!book) throw new Error(`unknown symbol ${symbol}`);
     Object.assign(book, change); book.sequence++;
   }
-  openAccount(accountId: string, positionModes: Record<string, 'one-way' | 'hedge'>): void {
-    this.accounts.set(accountId, { accountId, positionModes, positions: new Map(), costs: new Map(), ledger: [], foreignOrders: [] });
+  openAccount(accountId: string, positionModes: Record<string, 'one-way' | 'hedge'>, walletBalance = '10000'): void {
+    this.accounts.set(accountId, { accountId, positionModes, positions: new Map(), costs: new Map(), ledger: [], foreignOrders: [], walletBalance });
   }
   setPositionMode(accountId: string, symbol: string, mode: 'one-way' | 'hedge'): void {
     this.requireAccount(accountId).positionModes[symbol] = mode;
   }
-  setPosition(accountId: string, symbol: string, side: PositionSide, quantity: string): void { this.requireAccount(accountId).positions.set(`${symbol}:${side}`, quantity); }
+  setBalance(accountId: string, walletBalance: string): void { this.requireAccount(accountId).walletBalance = walletBalance; }
+  setPosition(accountId: string, symbol: string, side: PositionSide, quantity: string, entryPrice?: string): void {
+    const account = this.requireAccount(accountId), key = `${symbol}:${side}`;
+    account.positions.set(key, quantity);
+    if (entryPrice !== undefined) account.costs.set(key, cmp(quantity, '0') > 0 ? mul(quantity, entryPrice) : '0');
+  }
   position(accountId: string, symbol: string, side: PositionSide): string { return this.requireAccount(accountId).positions.get(`${symbol}:${side}`) ?? '0'; }
   /** A ledger row of the account as the venue would book it (a funding settlement, say); time defaults to now. */
   addLedger(accountId: string, entry: Omit<LedgerEntry, 'id' | 'time'> & { time?: number }): void {
@@ -229,6 +235,63 @@ export class SimulatedVenue implements VenueConnector {
   async ledger(binding: AccountBinding, symbol: string, window: { from: number; to: number }, { signal }: CallOptions): Promise<LedgerEntry[]> {
     this.enter('ledger', signal); this.readFault('ledger');
     return this.requireAccount(binding.accountId).ledger.filter(entry => entry.symbol === symbol && entry.time >= window.from && entry.time <= window.to).map(entry => ({ ...entry }));
+  }
+  async nativePositions(binding: AccountBinding, { signal, symbols }: NativePositionsOptions): Promise<NativePositionsSnapshot> {
+    this.enter('native-positions', signal); this.readFault('native-positions');
+    const account = this.requireAccount(binding.accountId);
+    const wanted: (symbol: string) => boolean = symbols ? (() => { const set = new Set(symbols); return sym => set.has(sym); })() : isNativeSymbol;
+    const quoteCurrency: 'USDT' | 'USDC' = this.venue === 'variational' ? 'USDC' : 'USDT';
+    const marginMode: 'cross' | 'isolated' | null = this.venue === 'variational' ? null : binding.accountMode === 'isolated' ? 'isolated' : 'cross';
+    const positions: NativePositionRow[] = [...account.positions].flatMap(([key, contracts]) => {
+      const [symbol, side] = key.split(':') as [string, PositionSide];
+      if (!wanted(symbol) || cmp(contracts, '0') <= 0) return [];
+      const contractSize = this.instruments.get(symbol)?.contractSize ?? '1';
+      const quantity = mul(contracts, contractSize);
+      const book = this.books.get(symbol), cost = account.costs.get(key) ?? '0';
+      const mark = book ? averagePrice(add(book.bid, book.ask), '2') : null;
+      const entry = cmp(cost, '0') > 0 ? averagePrice(cost, contracts) : null;
+      const entryCost = mul(cost, contractSize);
+      const value = mark === null ? entryCost : mul(quantity, mark);
+      return [{
+        symbol, side, quantity, contracts, contractSize, entryPrice: entry, markPrice: mark,
+        notional: cmp(value, '0') > 0 ? value : null,
+        unrealizedPnl: mark === null || cmp(cost, '0') <= 0 ? '0' : side === 'long' ? sub(value, entryCost) : sub(entryCost, value),
+        quoteCurrency,
+        marginMode,
+      }];
+    });
+    return { venue: this.venue, accountId: account.accountId, positions, receivedAt: this.clock() };
+  }
+  async accountBalance(binding: AccountBinding, { signal }: CallOptions): Promise<AccountBalanceSnapshot> {
+    this.enter('account-balance', signal); this.readFault('account-balance');
+    const account = this.requireAccount(binding.accountId);
+    let upl = '0', notional = '0';
+    for (const [key, contracts] of account.positions) {
+      if (cmp(contracts, '0') <= 0) continue;
+      const [symbol, side] = key.split(':') as [string, PositionSide];
+      const contractSize = this.instruments.get(symbol)?.contractSize ?? '1';
+      const quantity = mul(contracts, contractSize), book = this.books.get(symbol), cost = account.costs.get(key) ?? '0';
+      const mark = book ? averagePrice(add(book.bid, book.ask), '2') : null;
+      const entryCost = mul(cost, contractSize), value = mark === null ? entryCost : mul(quantity, mark);
+      notional = add(notional, value);
+      if (mark !== null && cmp(cost, '0') > 0) upl = add(upl, side === 'long' ? sub(value, entryCost) : sub(entryCost, value));
+    }
+    const equity = add(account.walletBalance, upl);
+    const initialMargin = mul(notional, '0.1'), maintMargin = mul(notional, '0.005');
+    const free = sub(equity, initialMargin), available = cmp(free, '0') > 0 ? free : '0';
+    const currency: AccountBalanceSnapshot['currency'] = this.venue === 'variational'
+      ? 'USDC'
+      : this.venue === 'bybit' || binding.accountMode === 'portfolio-margin' || binding.accountMode === 'unified'
+        ? 'USD'
+        : 'USDT';
+    return {
+      venue: this.venue, accountId: account.accountId, currency,
+      equity, available: this.venue === 'variational' ? null : available,
+      walletBalance: this.venue === 'variational' ? null : account.walletBalance,
+      unrealizedPnl: upl, initialMargin, maintMargin,
+      usdt: currency === 'USD' ? { equity, walletBalance: account.walletBalance, available: this.venue === 'bybit' ? null : available, unrealizedPnl: upl } : null,
+      receivedAt: this.clock(),
+    };
   }
   async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode }: PlaceOptions): Promise<OrderReport> {
     this.enter('place', signal);

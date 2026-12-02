@@ -198,6 +198,10 @@ export interface QuoteOptions extends CallOptions {
   /** Optional target base-coin quantity for RFQ venues (Variational) whose quote depends on size. */
   quantity?: string;
 }
+export interface NativePositionsOptions extends CallOptions {
+  /** Optional target symbols; when omitted, connectors return all open 1:1 native perpetual positions. */
+  symbols?: readonly string[];
+}
 
 export interface VenueConnector {
   readonly venue: Venue;
@@ -232,6 +236,10 @@ export interface VenueConnector {
   preflight?(binding: AccountBinding, options: CallOptions): Promise<void>;
   /** Read only (docs/oil.md section 9): the open positions of the symbols with entry, mark and unrealized PnL, for the PnL page. */
   pnlPositions?(binding: AccountBinding, symbols: readonly string[], options: CallOptions): Promise<PnlSnapshot>;
+  /** Read only (docs/native-spread.md): single-shot native perpetual positions normalized to base-coin quantity. */
+  nativePositions?(binding: AccountBinding, options: NativePositionsOptions): Promise<NativePositionsSnapshot>;
+  /** Read only (docs/native-spread.md): account equity, available margin and asset balance. */
+  accountBalance?(binding: AccountBinding, options: CallOptions): Promise<AccountBalanceSnapshot>;
   /**
    * Read only: every funding, realized-PnL and fee entry of one symbol with venue time in [from, to); rows at exactly `to` may
    * be included too (the next window reads them again under the same id). The answer is complete (every page read, every
@@ -243,6 +251,35 @@ export interface VenueConnector {
 /** One open position as the venue values it; unrealizedPnl in USDT, signed (a gain is positive). */
 export interface PnlPosition { symbol: string; side: PositionSide; quantity: string; entryPrice: string | null; markPrice: string | null; unrealizedPnl: string }
 export interface PnlSnapshot { venue: Venue; accountId: string; positions: PnlPosition[]; receivedAt: number }
+/** One open perpetual position normalized to base-coin quantity for the native cross-exchange desk. */
+export interface NativePositionRow {
+  symbol: string;
+  side: PositionSide;
+  quantity: string;
+  contracts: string;
+  contractSize: string;
+  entryPrice: string | null;
+  markPrice: string | null;
+  notional: string | null;
+  unrealizedPnl: string | null;
+  quoteCurrency: 'USDT' | 'USDC';
+  marginMode: 'cross' | 'isolated' | null;
+}
+export interface NativePositionsSnapshot { venue: Venue; accountId: string; positions: NativePositionRow[]; receivedAt: number }
+/** Account equity and margin overview for the native execution desk. */
+export interface AccountBalanceSnapshot {
+  venue: Venue;
+  accountId: string;
+  currency: 'USDT' | 'USD' | 'USDC';
+  equity: string;
+  available: string | null;
+  walletBalance: string | null;
+  unrealizedPnl: string | null;
+  initialMargin: string | null;
+  maintMargin: string | null;
+  usdt: { equity: string | null; walletBalance: string | null; available: string | null; unrealizedPnl: string | null } | null;
+  receivedAt: number;
+}
 /**
  * funding: a settled funding payment; realized: closing PnL; fee: trading fee (charged negative, rebate positive).
  * amount is the signed USDT cash flow into the account. id is unique per account on the venue and stable across reads.

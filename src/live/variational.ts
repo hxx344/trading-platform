@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import {
-  VenueError, type CallOptions, type ConnectorCapabilities, type OrderLookupOptions, type OrderReport,
+  VenueError, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport,
   type OrderRequest, type OrderStatus, type PlaceOptions, type QuoteOptions, type VenueConnector,
 } from '../connector.ts';
 import type { AccountBinding, AccountSnapshot, Instrument, OpenOrder, Position, Quote } from '../contracts.ts';
@@ -16,7 +16,7 @@ import {
 } from '../vendor/variational-market.mjs';
 import { VAR_STATS_V2_URL, parseVarStats } from '../var-screener/model.ts';
 import { exchange, type FetchLike } from './http.ts';
-import { ShapeError, amount, cashAmount, checkedOrderId, describe, list, optionalPrice, record } from './values.ts';
+import { ShapeError, amount, cashAmount, checkedOrderId, describe, list, optionalCash, optionalPositiveCash, optionalPrice, record } from './values.ts';
 
 export interface VariationalStatsEntry {
   symbol: string;
@@ -500,6 +500,97 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       const positionModes: Record<string, 'one-way' | 'hedge'> = {};
       for (const symbol of symbols) positionModes[symbol] = 'one-way';
       return { venue: 'variational', accountId: creds.address, positionModes, positions, openOrders, receivedAt: now() };
+    }),
+
+    nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
+      let wanted: (symbol: string) => boolean = isDynamicNativeSymbol;
+      if (symbols !== undefined) {
+        if (symbols.length === 0 || symbols.some(symbol => !isDynamicNativeSymbol(symbol))) {
+          throw new VenueError('read-failed', 'Variational 原生持仓的合约无效');
+        }
+        const set = new Set(symbols);
+        wanted = symbol => set.has(symbol);
+      }
+      const creds = await requireCreds(false, binding, signal);
+      let rawPositions: unknown;
+      try {
+        rawPositions = await requestVariational('/positions', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
+      } catch (error) {
+        return handleRequestError(error, creds, false, '持仓读取');
+      }
+      session.report(creds.revision, 'ready');
+      const posList = Array.isArray(rawPositions)
+        ? rawPositions
+        : list((record(rawPositions, 'Variational 持仓')).positions ?? [], 'Variational 持仓');
+      const positions: NativePositionRow[] = [];
+      const seenPositions = new Set<string>();
+      for (const item of posList) {
+        const outer = record(item, '持仓记录');
+        const info = outer.position_info && typeof outer.position_info === 'object' ? record(outer.position_info, '持仓信息') : outer;
+        const inst = record(info.instrument, '持仓合约');
+        if (inst.instrument_type !== 'perpetual_future' || inst.settlement_asset !== 'USDC' || typeof inst.underlying !== 'string') continue;
+        const symbol = `${inst.underlying}USDT`;
+        if (!isDynamicNativeSymbol(symbol) || !wanted(symbol)) continue;
+        const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
+        if (isZero(signedQty)) continue;
+        if (seenPositions.has(symbol)) throw new ShapeError(`Variational 持仓包含重复合约 ${symbol}`);
+        seenPositions.add(symbol);
+        const isLong = cmp(signedQty, '0') > 0;
+        const quantity = isLong ? signedQty : sub('0', signedQty);
+        const priceInfo = outer.price_info && typeof outer.price_info === 'object' && !Array.isArray(outer.price_info)
+          ? outer.price_info as Record<string, unknown>
+          : null;
+        const entryPrice = optionalPositiveCash(info.avg_entry_price, '开仓均价');
+        const markPrice = optionalPositiveCash(priceInfo?.price ?? outer.mark_price ?? info.mark_price, '标记价格');
+        const rawValue = optionalCash(outer.value, '持仓名义额');
+        const absValue = rawValue === null ? null : cmp(rawValue, '0') < 0 ? sub('0', rawValue) : rawValue;
+        const notional = absValue !== null && !isZero(absValue) ? absValue : (markPrice ? mul(quantity, markPrice) : null);
+        const unrealizedPnl = optionalCash(outer.upnl ?? info.upnl, '未实现盈亏');
+        positions.push({
+          symbol,
+          side: isLong ? 'long' : 'short',
+          quantity,
+          contracts: quantity,
+          contractSize: '1',
+          entryPrice,
+          markPrice,
+          notional,
+          unrealizedPnl,
+          quoteCurrency: 'USDC',
+          marginMode: null,
+        });
+      }
+      return { venue: 'variational', accountId: creds.address, positions, receivedAt: now() };
+    }),
+
+    accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
+      const creds = await requireCreds(false, binding, signal);
+      let rawPortfolio: unknown;
+      try {
+        rawPortfolio = await requestVariational('/portfolio?compute_margin=true', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
+      } catch (error) {
+        return handleRequestError(error, creds, false, '账户资产读取');
+      }
+      session.report(creds.revision, 'ready');
+      const data = record(rawPortfolio, 'Variational 账户资产');
+      const equity = optionalCash(data.balance, 'Variational 账户净权益');
+      if (equity === null) throw new ShapeError('Variational 账户净权益缺失');
+      const marginUsage = data.margin_usage && typeof data.margin_usage === 'object' && !Array.isArray(data.margin_usage)
+        ? data.margin_usage as Record<string, unknown>
+        : null;
+      return {
+        venue: 'variational',
+        accountId: creds.address,
+        currency: 'USDC',
+        equity,
+        available: null,
+        walletBalance: null,
+        unrealizedPnl: optionalCash(data.upnl, '未实现盈亏'),
+        initialMargin: optionalCash(marginUsage?.initial_margin, '初始保证金'),
+        maintMargin: optionalCash(marginUsage?.maintenance_margin, '维持保证金'),
+        usdt: null,
+        receivedAt: now(),
+      };
     }),
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode }: PlaceOptions): Promise<OrderReport> {

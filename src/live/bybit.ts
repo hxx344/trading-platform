@@ -6,13 +6,13 @@ import { bybitAuthHeaders } from '../vendor/bybit.mjs';
 import { createHash } from 'node:crypto';
 import { VENUE_EXECUTION_SYMBOLS, accountKey, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide } from '../contracts.ts';
 import {
-  STRATEGY_ID, VenueError, checkOrderOwner, type CallOptions, type ChaseConnector, type ConnectorCapabilities, type LedgerEntry, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlPosition, type PnlSnapshot, type OrderRequest, type OrderStatus, type SendOptions,
+  STRATEGY_ID, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ChaseConnector, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlPosition, type PnlSnapshot, type OrderRequest, type OrderStatus, type SendOptions,
   type StrategyAck, type StrategyReport, type StrategyRequest,
 } from '../connector.ts';
-import { add, cmp, isZero, sub } from '../decimal.ts';
+import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
 
 export interface BybitConnectorOptions {
   nativeSpreads?: boolean;
@@ -360,6 +360,76 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         }
       }
       return { venue: 'bybit', accountId, positions, receivedAt: now() };
+    }),
+
+    nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
+      if (!nativeSpreads) throw new VenueError('read-failed', '未启用原生跨所持仓读取');
+      let wanted: (symbol: string) => boolean = isNativeSymbol;
+      if (symbols !== undefined) {
+        if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
+        const set = new Set(symbols);
+        wanted = symbol => set.has(symbol);
+      }
+      const [accountId, items] = await Promise.all([
+        readIdentity(binding, signal),
+        pages(binding, '/v5/position/list', { category: 'linear', settleCoin: 'USDT', limit: String(PAGE_SIZE) }, 'nextPageCursor', signal, 'linear'),
+      ]);
+      const seen = new Set<string>(), positions: NativePositionRow[] = [];
+      for (const item of items) {
+        const row = record(item, '持仓');
+        const symbol = typeof row.symbol === 'string' ? row.symbol : '';
+        if (!wanted(symbol)) continue;
+        const idx = numeric(row.positionIdx, [0, 1, 2] as const, '持仓方向编号');
+        const dedupKey = `${symbol}:${idx}`;
+        if (seen.has(dedupKey)) throw new ShapeError(`持仓方向编号 ${idx} 重复`);
+        seen.add(dedupKey);
+        const quantity = amount(row.size, '持仓数量', 'nonnegative');
+        if (isZero(quantity)) continue;
+        const side = sideOf(row.side);
+        if ((idx === 1 && side !== 'buy') || (idx === 2 && side !== 'sell')) throw new ShapeError('持仓方向与编号不一致');
+        const markPrice = optionalPositiveCash(row.markPrice, '标记价格');
+        const marginMode: 'cross' | 'isolated' | null = row.tradeMode === 1 || row.tradeMode === '1' || row.isIsolated === true
+          ? 'isolated'
+          : row.tradeMode === 0 || row.tradeMode === '0' || row.isIsolated === false
+            ? 'cross'
+            : null;
+        positions.push({
+          symbol, side: side === 'buy' ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
+          entryPrice: optionalPositiveCash(row.avgPrice, '开仓均价'), markPrice,
+          notional: markPrice ? mul(quantity, markPrice) : optionalPositiveCash(row.positionValue, '仓位名义价值'),
+          unrealizedPnl: optionalCash(row.unrealisedPnl, '未实现盈亏'),
+          quoteCurrency: 'USDT', marginMode: marginMode ?? 'cross',
+        });
+      }
+      return { venue: 'bybit', accountId, positions, receivedAt: now() };
+    }),
+
+    accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
+      const [accountId, wallet] = await Promise.all([
+        readIdentity(binding, signal),
+        signed(binding, 'GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED', coin: 'USDT' }, { signal }),
+      ]);
+      const unified = list(wallet.list, '钱包余额', 20).map(item => record(item, '统一账户')).find(row => row.accountType === 'UNIFIED');
+      if (!unified) throw new ShapeError('Bybit 未返回统一账户余额');
+      const equity = optionalCash(unified.totalEquity, '统一账户总权益');
+      if (equity === null) throw new ShapeError('统一账户总权益缺失');
+      const coins = Array.isArray(unified.coin) ? unified.coin.map(item => record(item, '币种余额')) : [];
+      const usdtRow = coins.find(item => item.coin === 'USDT');
+      const usdt = usdtRow ? {
+        equity: optionalCash(usdtRow.equity, 'USDT 权益'),
+        walletBalance: optionalCash(usdtRow.walletBalance, 'USDT 钱包余额'),
+        available: null,
+        unrealizedPnl: optionalCash(usdtRow.unrealisedPnl, 'USDT 未实现盈亏'),
+      } : null;
+      return {
+        venue: 'bybit', accountId, currency: 'USD', equity,
+        available: optionalCash(unified.totalAvailableBalance, '可用保证金'),
+        walletBalance: optionalCash(unified.totalWalletBalance, '钱包余额'),
+        unrealizedPnl: optionalCash(unified.totalPerpUPL, '永续未实现盈亏'),
+        initialMargin: optionalCash(unified.totalInitialMargin, '初始保证金'),
+        maintMargin: optionalCash(unified.totalMaintenanceMargin, '维持保证金'),
+        usdt, receivedAt: now(),
+      };
     }),
 
     ledger: (binding: AccountBinding, symbol: string, window: { from: number; to: number }, { signal }: CallOptions) => reading(async (): Promise<LedgerEntry[]> => {

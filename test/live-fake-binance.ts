@@ -50,6 +50,13 @@ export class FakeBinance {
   };
   canTrade = true;
   uid: number | bigint = 123456789;
+  accountInfo: Row = {
+    totalMarginBalance: '10000', totalWalletBalance: '10000', totalUnrealizedProfit: '0',
+    availableBalance: '9000', totalInitialMargin: '1000', totalMaintMargin: '50', multiAssetsMargin: false,
+    assets: [{ asset: 'USDT', marginBalance: '10000', walletBalance: '10000', availableBalance: '9000', unrealizedProfit: '0' }],
+  };
+  pmAccount: Row = { accountEquity: '15000', actualEquity: '14950', totalAvailableBalance: '12000', accountInitialMargin: '1500', accountMaintMargin: '100' };
+  pmBalance: Row[] = [{ asset: 'USDT', totalWalletBalance: '14800', umUnrealizedPNL: '150' }];
   /**
    * Exchange mode for the executor end-to-end test: every order fills in full at once and moves a one-way position kept
    * per symbol, which positionRisk then reports instead of `positions`.
@@ -74,12 +81,22 @@ export class FakeBinance {
     if (refused) return refused;
     if (call.path === '/sapi/v1/account/apiRestrictions') return json(this.restrictions);
     if (call.path === '/api/v3/account') return json({ uid: this.uid, canTrade: true, balances: [] });
+    if (call.path === '/fapi/v3/account') return json(this.accountInfo);
+    if (call.path === '/papi/v1/account') return json(this.pmAccount);
+    if (call.path === '/papi/v1/balance') return json(this.pmBalance);
     if (call.path.endsWith('/accountConfig')) return json({ canTrade: this.canTrade, dualSidePosition: this.mode === 'hedge', multiAssetsMargin: false });
     if (call.path.endsWith('/openOrders')) return json(this.openOrders);
     if (call.path.endsWith('openAlgoOrders')) return json(this.algoOrders);
     if (call.path.endsWith('/positionRisk')) {
       if (!this.fillAll) return json(this.positions);
-      const symbol = call.params.get('symbol')!, size = this.net.get(symbol) ?? 0;
+      const symbol = call.params.get('symbol');
+      if (symbol === null) {
+        return json([...this.net.entries()].filter(([, size]) => size !== 0).map(([sym, size]) => ({
+          symbol: sym, positionSide: 'BOTH', positionAmt: size.toFixed(3), marginAsset: 'USDT',
+          entryPrice: '70.11', markPrice: '70.2', unRealizedProfit: '0', leverage: '10', liquidationPrice: '0', marginType: 'cross',
+        })));
+      }
+      const size = this.net.get(symbol) ?? 0;
       return json([{ symbol, positionSide: 'BOTH', positionAmt: size.toFixed(3), marginAsset: 'USDT', entryPrice: size === 0 ? '0' : '70.11' }]);
     }
     if (call.path.endsWith('/income')) return json([]);

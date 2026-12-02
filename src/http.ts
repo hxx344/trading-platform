@@ -9,6 +9,7 @@ import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, TRANSFER_CONFIG_KEYS, UUID, VENUES, exactKeys, parsePage, type Venue } from './contracts.ts';
 import { NATIVE_SYMBOLS } from './native-spread/symbols.ts';
+import { NATIVE_MANUAL_REFRESH_MIN_MS } from './native-spread/portfolio.ts';
 import type { Executor } from './executor.ts';
 import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
@@ -1264,6 +1265,10 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     if (request.method === 'POST' && url.pathname === '/api/native-spread/request-status') return send(response, 200, executor.nativeRequestStatus(await readJson(request), sessionId(request)));
     if (request.method === 'GET' && url.pathname === '/api/native-spread/state') return send(response, 200, executor.nativeState());
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/refresh') {
+      exactKeys(await readJson(request), []);
+      return send(response, 200, await executor.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS }));
+    }
     if (request.method === 'POST' && url.pathname === '/api/native-spread/preview') return send(response, 200, await executor.nativePreview(await readJson(request), sessionId(request)));
     if (request.method === 'POST' && url.pathname === '/api/native-spread/start') return send(response, 200, executor.startNative(await readJson(request), sessionId(request)));
     if (request.method === 'POST' && url.pathname === '/api/native-spread/stop') {

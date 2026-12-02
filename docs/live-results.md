@@ -296,9 +296,16 @@
 
 ## 原生跨所套利待实测
 
-## 原生跨所套利待实测
-
 待核实 Binance、Bybit、OKX 与 Variational 原生账户上的首次开平仓、部分成交后的实际对冲与断线恢复；针对 Variational 新增场所，另需实测 OLP 市价开平仓与实际成交滑点（含 `< 1 bp` `slipHeadroom` 拒绝发单路径）、运行中 `vr-token`/`vr-ll-token` 后台刷新与同钱包更新衔接、`cancelable: false` 场所超时转人工核对流程、以及 Variational（USDC）对三所（USDT）跨币结算保证金与实际收益口径。交易规则与操作入口见 [原生跨所套利](native-spread.md)。
+
+### v0.152.0 新增待实测（相关套利仓位与执行账户资产只读核对）
+
+只在四所替身与模拟账户验证过，部署后在真实账户连接 `#/native-spread` 核对以下只读返回与口径：
+
+- **Binance**：普通单币种（`USDT`、`usdt: null`）、联合保证金（`multiAssetsMargin: true`，总权益按 `USD` 与 `usdt` 分项）及组合保证金（`portfolio-margin` 经 `/papi/v1/account` + `/papi/v1/balance` + `/papi/v1/um/positionRisk`）全量读取的字段映射、`notional` 正负取值及与 Binance 页面权益/可用余额一致。
+- **Bybit**：统一账户 `/v5/position/list` `settleCoin=USDT&limit=50` 多页游标翻页与 `/v5/account/wallet-balance` 字段对齐（总权益 `USD` 与 `coin=USDT` 权益/浮盈亏，以及缺钱/缺权时的报错降级）。
+- **OKX**：`/api/v5/account/positions?instType=SWAP` 全量读取下含非加密 TradFi 合约（如美股/商品永续 `instCategory` 跳过而不阻断加密腿）、含 `ctVal` 张数换算（`quantity * markPrice` 与官方一致）及跨全仓/逐仓保证金模式混持时的错配提示与禁手平表现；`/api/v5/account/balance` 与官方账面一致。
+- **Variational**：经 Python 桥调用 `GET /api/portfolio?compute_margin=true` 与 `GET /api/positions` 是否稳定通过 Cloudflare，核实 `balance`（含 `upnl` 与子账户总净权益）、`margin_usage` 与实时仓位 `qty`/`value`/`upnl` 是否与 Omni 官网账户余额及持仓完全一致；验证失效 `401 x-omni-auth: r` 触发立即清槽。
 
 ## 待实测：Variational `vr-ll-token` 自动续期（[monitor.md](monitor.md)「M-3d-3」，v0.148.0）
 

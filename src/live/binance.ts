@@ -4,11 +4,11 @@ import { createHash } from 'node:crypto';
 import { isNativeSymbol } from '../native-spread/symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
-import { VenueError, checkOrderOwner, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
-import { cmp, isZero, sub } from '../decimal.ts';
+import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
+import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
 
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
@@ -67,6 +67,8 @@ function endpoints(accountMode: string) {
     identity: at('/api/v3/account', 'GET', SPOT_HOST),
     permissions: at('/sapi/v1/account/apiRestrictions', 'GET', SPOT_HOST),
     config: at(`${prefix}/accountConfig`),
+    account: at(portfolio ? '/papi/v1/account' : '/fapi/v3/account'),
+    balance: at('/papi/v1/balance'),
     positions: at(portfolio ? `${prefix}/positionRisk` : '/fapi/v3/positionRisk'),
     openOrders: at(`${prefix}/openOrders`),
     openAlgoOrders: at(portfolio ? `${prefix}/algo/openAlgoOrders` : '/fapi/v1/openAlgoOrders'),
@@ -387,6 +389,100 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         }
       }
       return { venue: 'binance', accountId, positions, receivedAt: now() };
+    }),
+
+    nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
+      if (!nativeSpreads) throw new VenueError('read-failed', '未启用原生跨所持仓读取');
+      let wanted: (symbol: string) => boolean = isNativeSymbol;
+      if (symbols !== undefined) {
+        if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
+        const set = new Set(symbols);
+        wanted = symbol => set.has(symbol);
+      }
+      const routes = endpoints(binding.accountMode);
+      const [accountId, rawRows] = await Promise.all([readIdentity(binding, signal), signed(binding, routes.positions, {}, { signal })]);
+      const seen = new Set<string>(), positions: NativePositionRow[] = [];
+      for (const item of list(rawRows, '持仓')) {
+        const row = record(item, '持仓');
+        const symbol = typeof row.symbol === 'string' ? row.symbol : '';
+        if (!wanted(symbol)) continue;
+        if ((binding.accountMode === 'standard' && row.marginAsset !== 'USDT') || (Object.hasOwn(row, 'marginAsset') && row.marginAsset !== 'USDT')) {
+          throw new ShapeError('持仓合约或保证金币种与请求不一致');
+        }
+        const positionSide = row.positionSide;
+        if (positionSide !== 'BOTH' && positionSide !== 'LONG' && positionSide !== 'SHORT') throw new ShapeError('持仓方向无效');
+        const dedupKey = `${symbol}:${positionSide}`;
+        if (seen.has(dedupKey)) throw new ShapeError('持仓记录重复');
+        seen.add(dedupKey);
+        const signedAmount = amount(row.positionAmt, '持仓数量', 'any');
+        if (isZero(signedAmount)) continue;
+        const long = cmp(signedAmount, '0') > 0;
+        if ((positionSide === 'LONG' && !long) || (positionSide === 'SHORT' && long)) throw new ShapeError('持仓数量符号与方向不一致');
+        const quantity = long ? signedAmount : sub('0', signedAmount);
+        const markPrice = optionalPositiveCash(row.markPrice, '标记价格');
+        const rawNotional = optionalCash(row.notional, '持仓名义价值');
+        const absNotional = rawNotional === null ? null : cmp(rawNotional, '0') < 0 ? sub('0', rawNotional) : rawNotional;
+        const notional = absNotional !== null && !isZero(absNotional) ? absNotional : (markPrice ? mul(quantity, markPrice) : null);
+        const rawMargin = typeof row.marginType === 'string' ? row.marginType.toLowerCase() : '';
+        const marginMode: 'cross' | 'isolated' | null = binding.accountMode === 'portfolio-margin'
+          ? (rawMargin === 'isolated' ? 'isolated' : 'cross')
+          : (rawMargin === 'cross' || rawMargin === 'crossed' ? 'cross' : rawMargin === 'isolated' ? 'isolated' : typeof row.isolated === 'boolean' ? (row.isolated ? 'isolated' : 'cross') : null);
+        positions.push({
+          symbol, side: long ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
+          entryPrice: optionalPositiveCash(row.entryPrice, '开仓均价'), markPrice, notional,
+          unrealizedPnl: optionalCash(row.unRealizedProfit, '未实现盈亏'),
+          quoteCurrency: 'USDT', marginMode,
+        });
+      }
+      return { venue: 'binance', accountId, positions, receivedAt: now() };
+    }),
+
+    accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
+      const routes = endpoints(binding.accountMode);
+      if (binding.accountMode === 'portfolio-margin') {
+        const [accountId, acctRaw, balRaw] = await Promise.all([
+          readIdentity(binding, signal),
+          signed(binding, routes.account, {}, { signal }),
+          signed(binding, routes.balance, {}, { signal }),
+        ]);
+        const acct = record(acctRaw, '统一账户信息');
+        const equity = optionalCash(acct.actualEquity, '账户实际权益') ?? optionalCash(acct.accountEquity, '账户权益');
+        if (equity === null) throw new ShapeError('账户权益缺失');
+        const rows = list(balRaw, '统一账户资产');
+        const usdtRow = rows.map(item => record(item, '资产')).find(row => row.asset === 'USDT');
+        const wallet = usdtRow ? optionalCash(usdtRow.totalWalletBalance, 'USDT 钱包余额') : null;
+        const upl = usdtRow ? optionalCash(usdtRow.umUnrealizedPNL, 'USDT 合约未实现盈亏') : null;
+        const usdtEquity = wallet !== null && upl !== null ? add(wallet, upl) : wallet;
+        return {
+          venue: 'binance', accountId, currency: 'USD', equity,
+          available: optionalCash(acct.totalAvailableBalance, '可用余额'), walletBalance: null, unrealizedPnl: null,
+          initialMargin: optionalCash(acct.accountInitialMargin, '初始保证金'), maintMargin: optionalCash(acct.accountMaintMargin, '维持保证金'),
+          usdt: usdtRow ? { equity: usdtEquity, walletBalance: wallet, available: null, unrealizedPnl: upl } : null,
+          receivedAt: now(),
+        };
+      }
+      const [accountId, acctRaw] = await Promise.all([readIdentity(binding, signal), signed(binding, routes.account, {}, { signal })]);
+      const acct = record(acctRaw, '合约账户信息');
+      const equity = optionalCash(acct.totalMarginBalance, '保证金权益');
+      if (equity === null) throw new ShapeError('保证金权益缺失');
+      const multi = acct.multiAssetsMargin === true;
+      const assets = Array.isArray(acct.assets) ? acct.assets.map(item => record(item, '账户资产')) : [];
+      const usdtRow = multi ? assets.find(row => row.asset === 'USDT') : undefined;
+      const usdt = multi && usdtRow ? {
+        equity: optionalCash(usdtRow.marginBalance, 'USDT 保证金权益'),
+        walletBalance: optionalCash(usdtRow.walletBalance, 'USDT 钱包余额'),
+        available: optionalCash(usdtRow.availableBalance, 'USDT 可用余额'),
+        unrealizedPnl: optionalCash(usdtRow.unrealizedProfit, 'USDT 未实现盈亏'),
+      } : null;
+      return {
+        venue: 'binance', accountId, currency: multi ? 'USD' : 'USDT', equity,
+        available: optionalCash(acct.availableBalance, '可用余额'),
+        walletBalance: optionalCash(acct.totalWalletBalance, '钱包余额'),
+        unrealizedPnl: optionalCash(acct.totalUnrealizedProfit, '未实现盈亏'),
+        initialMargin: optionalCash(acct.totalInitialMargin, '初始保证金'),
+        maintMargin: optionalCash(acct.totalMaintMargin, '维持保证金'),
+        usdt, receivedAt: now(),
+      };
     }),
 
     ledger: (binding: AccountBinding, symbol: string, window: { from: number; to: number }, { signal }: CallOptions) => reading(async (): Promise<LedgerEntry[]> => {

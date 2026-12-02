@@ -10,7 +10,8 @@ import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
-import { meetsThreshold, parseNativeTicket, type NativeTicket } from '../src/native-spread/model.ts';
+import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-spread/model.ts';
+import { NATIVE_MANUAL_REFRESH_MIN_MS, createNativePortfolio, summarizeNativePortfolio, type NativeAccountPortfolioView } from '../src/native-spread/portfolio.ts';
 import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../src/native-spread/symbols.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
@@ -1008,5 +1009,350 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     ex.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('跨所聚合配对、三币种与跨币结算隔离、OKX 面值与模式校验、可空盈亏与单边敞口', () => {
+  const accounts: NativeAccountPortfolioView[] = [
+    {
+      venue: 'binance', accountId: '***1001', accountMode: 'standard',
+      balance: { data: { currency: 'USDT', equity: '25000', available: '20000', walletBalance: '24900', unrealizedPnl: '100', initialMargin: '5000', maintMargin: '250', usdt: null }, receivedAt: 1000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'BTCUSDT', side: 'long', quantity: '1', contracts: '1', contractSize: '1', entryPrice: '98000', markPrice: '99000', notional: '99000', unrealizedPnl: '1000', quoteCurrency: 'USDT', marginMode: 'cross' },
+          { symbol: 'ETHUSDT', side: 'long', quantity: '2', contracts: '2', contractSize: '1', entryPrice: '3000', markPrice: '3100', notional: '6200', unrealizedPnl: '200', quoteCurrency: 'USDT', marginMode: 'cross' },
+          { symbol: 'KAITOUSDT', side: 'short', quantity: '100', contracts: '100', contractSize: '1', entryPrice: '2.05', markPrice: '2.00', notional: '200', unrealizedPnl: '5', quoteCurrency: 'USDT', marginMode: 'cross' },
+        ],
+        receivedAt: 1000, failedAt: null, error: null,
+      },
+    },
+    {
+      venue: 'bybit', accountId: '***2002', accountMode: 'unified',
+      balance: { data: { currency: 'USD', equity: '20000', available: '15000', walletBalance: '20100', unrealizedPnl: '-100', initialMargin: '5000', maintMargin: '250', usdt: { equity: '20000', walletBalance: '20100', available: null, unrealizedPnl: '-100' } }, receivedAt: 1000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'BTCUSDT', side: 'short', quantity: '0.6', contracts: '0.6', contractSize: '1', entryPrice: '99000', markPrice: '99500', notional: '59700', unrealizedPnl: '-300', quoteCurrency: 'USDT', marginMode: 'cross' },
+        ],
+        receivedAt: 1000, failedAt: null, error: null,
+      },
+    },
+    {
+      venue: 'okx', accountId: '***3003', accountMode: 'cross',
+      balance: { data: { currency: 'USD', equity: '18000', available: null, walletBalance: null, unrealizedPnl: null, initialMargin: '3000', maintMargin: '150', usdt: { equity: '18000', walletBalance: '18050', available: '15000', unrealizedPnl: '-50' } }, receivedAt: 1000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'BTCUSDT', side: 'short', quantity: '0.3', contracts: '30', contractSize: '0.01', entryPrice: '99960', markPrice: '99990', notional: '29997', unrealizedPnl: '-9', quoteCurrency: 'USDT', marginMode: 'isolated' },
+        ],
+        receivedAt: 1000, failedAt: null, error: null,
+      },
+    },
+    {
+      venue: 'variational', accountId: '***aaaa', accountMode: 'one-way',
+      balance: { data: { currency: 'USDC', equity: '15000', available: null, walletBalance: null, unrealizedPnl: '120', initialMargin: '500', maintMargin: '100', usdt: null }, receivedAt: 1000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'KAITOUSDT', side: 'long', quantity: '200', contracts: '200', contractSize: '1', entryPrice: '1.95', markPrice: '2.00', notional: '400', unrealizedPnl: '10', quoteCurrency: 'USDC', marginMode: null },
+        ],
+        receivedAt: 1000, failedAt: null, error: null,
+      },
+    },
+  ];
+  const activeRule = { id: 'rule-1', phase: 'holding', ticket: { symbol: 'BTCUSDT', longVenue: 'binance' as const, shortVenue: 'bybit' as const } };
+  const view = summarizeNativePortfolio(accounts, [activeRule], ['binance', 'bybit', 'okx', 'variational'], 1000);
+  assert.equal(view.summary.complete, true);
+  assert.equal(view.summary.balanceComplete, true);
+  // 严格分离 USDT / USD / USDC 账户资产与 USDT / USDC 持仓汇总，多配对不重复累计总名义额
+  assert.deepEqual(view.summary.byCurrency.map(c => [c.currency, c.equity, c.available]), [
+    ['USDT', '25000', '20000'],
+    ['USD', '38000', null],
+    ['USDC', '15000', null],
+  ]);
+  assert.deepEqual(view.summary.byPositionCurrency.map(c => [c.currency, c.notional, c.unrealizedPnl, c.legCount]), [
+    ['USDT', '195097', '896', 5],
+    ['USDC', '400', '10', 1],
+  ]);
+  assert.equal(view.pairs.length, 3);
+  const [rulePair, okxPair, kaitoPair] = view.pairs;
+  assert.deepEqual([rulePair!.shortVenue, rulePair!.matchedQuantity, rulePair!.ruleId, rulePair!.canCloseManually, rulePair!.netQuantity], ['bybit', '0.6', 'rule-1', false, '0.1']);
+  assert.deepEqual([okxPair!.shortVenue, okxPair!.matchedQuantity, okxPair!.ruleId, okxPair!.canCloseManually, okxPair!.netQuantity], ['okx', '0.3', null, false, '0.1']);
+  assert.equal(okxPair!.entrySpreadPercent, spreadPercent('open', [{ bid: '98000', ask: '98000' }, { bid: '99960', ask: '99960' }]));
+  assert.equal(okxPair!.markSpreadPercent, spreadPercent('open', [{ bid: '99000', ask: '99000' }, { bid: '99990', ask: '99990' }]));
+  // 跨币结算组合（Variational USDC 多 + Binance USDT 空）禁止合并总额，保留分腿匹配口径
+  assert.equal(kaitoPair!.symbol, 'KAITOUSDT');
+  assert.equal(kaitoPair!.crossSettlement, true);
+  assert.equal(kaitoPair!.quoteCurrency, null);
+  assert.equal(kaitoPair!.notional, null);
+  assert.equal(kaitoPair!.unrealizedPnl, null);
+  assert.equal(kaitoPair!.matchedQuantity, '100');
+  assert.deepEqual([kaitoPair!.long.quoteCurrency, kaitoPair!.long.matchedNotional, kaitoPair!.long.matchedUnrealizedPnl], ['USDC', '200', '5']);
+  assert.deepEqual([kaitoPair!.short.quoteCurrency, kaitoPair!.short.matchedNotional, kaitoPair!.short.matchedUnrealizedPnl], ['USDT', '200', '5']);
+  assert.equal(kaitoPair!.canCloseManually, true);
+  // 剩余未配平敞口：BTC 多 0.1 + ETH 多 2 + KAITO 多 100
+  assert.deepEqual(view.unmatched.map(u => [u.symbol, u.side, u.quantity]), [
+    ['BTCUSDT', 'long', '0.1'],
+    ['ETHUSDT', 'long', '2'],
+    ['KAITOUSDT', 'long', '100'],
+  ]);
+
+  // 缺失未实现盈亏时保留 null（不伪造 '0'），并阻断合计虚报；OKX 模式匹配且无规则时允许一键平仓
+  const okxEthAccount: NativeAccountPortfolioView = {
+    ...accounts[2]!,
+    positions: {
+      data: [{ symbol: 'ETHUSDT', side: 'short', quantity: '2', contracts: '20', contractSize: '0.1', entryPrice: '3050', markPrice: '3100', notional: '6200', unrealizedPnl: null, quoteCurrency: 'USDT', marginMode: 'isolated' }],
+      receivedAt: 1000, failedAt: null, error: null,
+    },
+  };
+  const mismatchView = summarizeNativePortfolio([accounts[0]!, okxEthAccount], [], ['binance', 'okx'], 1000);
+  assert.equal(mismatchView.pairs[0]!.canCloseManually, false);
+  assert.equal(mismatchView.pairs[0]!.unrealizedPnl, null);
+  assert.equal(mismatchView.summary.byPositionCurrency[0]!.unrealizedPnl, null);
+  okxEthAccount.positions.data![0]!.marginMode = 'cross';
+  const alignedView = summarizeNativePortfolio([accounts[0]!, okxEthAccount], [], ['binance', 'okx'], 1000);
+  assert.equal(alignedView.pairs[0]!.canCloseManually, true);
+});
+
+test('原生账户资产与持仓独立容错、身份校验、凭据旋转与下线清槽、节流合流及平仓刷新', () => fixture(async h => {
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.02', '98000');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short', '0.02', '99100');
+
+  // 1) Bybit 余额故障不影响自身持仓与其他所数据
+  h.bybit.inject({ operation: 'account-balance', mode: 'read-fail' });
+  const first = await h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS });
+  assert.equal(first.portfolio.summary.complete, true);
+  assert.equal(first.portfolio.summary.balanceComplete, false);
+  assert.equal(first.portfolio.pairs.length, 1);
+  assert.equal(first.portfolio.accounts[0]!.balance.data?.currency, 'USDT');
+  assert.match(first.portfolio.accounts[1]!.balance.error!, /读取失败/);
+  assert.equal(first.portfolio.accounts[1]!.balance.data, null);
+  assert.equal(first.portfolio.accounts[1]!.positions.data?.length, 1);
+
+  // 2) 恢复余额后注入持仓故障：保留上一版持仓缓存，但 complete 置为 false
+  h.bybit.inject({ operation: 'native-positions', mode: 'read-fail' });
+  h.advance(3000);
+  const partial = await h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS });
+  assert.equal(partial.portfolio.summary.balanceComplete, true);
+  assert.equal(partial.portfolio.summary.complete, false);
+  assert.match(partial.portfolio.accounts[1]!.positions.error!, /读取失败/);
+  assert.equal(partial.portfolio.accounts[1]!.positions.data?.length, 1);
+
+  // 3) 2 秒手动刷新节流、并发合流与新接入账户未读槽位旁路
+  const prevCalls = h.binance.calls['account-balance'];
+  await h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS });
+  assert.equal(h.binance.calls['account-balance'], prevCalls);
+  h.advance(3000);
+  await Promise.all([
+    h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS }),
+    h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS }),
+  ]);
+  assert.equal(h.binance.calls['account-balance'], prevCalls + 1);
+
+  // 4) 账户凭据版本旋转立即清空旧槽位
+  h.ex.registerAccount({ venue: 'binance', environment: 'simulated', accountId: SIM_ACCOUNTS.binance, accountMode: 'standard', credentialVersion: 2 });
+  const rotated = h.ex.nativeState();
+  assert.equal(rotated.portfolio.accounts[0]!.balance.data, null);
+  assert.equal(rotated.portfolio.accounts[0]!.positions.data, null);
+  assert.equal(rotated.portfolio.summary.complete, false);
+  // 新版未读槽位不受 2s 节流拦截，可立即手动刷新补全
+  await h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS });
+  assert.equal(h.ex.nativeState().portfolio.summary.complete, true);
+
+  // 5) 身份不匹配拒绝 + Variational 不可用/下线立即清槽（L207）
+  let varAvailable = true;
+  const customPortfolio = createNativePortfolio({
+    connectors: [
+      {
+        venue: 'binance',
+        capabilities: h.binance.capabilities,
+        instrument: h.binance.instrument.bind(h.binance),
+        quote: h.binance.quote.bind(h.binance),
+        account: h.binance.account.bind(h.binance),
+        place: h.binance.place.bind(h.binance),
+        query: h.binance.query.bind(h.binance),
+        cancel: h.binance.cancel.bind(h.binance),
+        nativePositions: async () => ({ venue: 'binance', accountId: 'WRONG_UID', positions: [], receivedAt: h.clock.now }),
+        accountBalance: async () => ({ venue: 'binance', accountId: 'WRONG_UID', currency: 'USDT', equity: '1', available: '1', walletBalance: '1', unrealizedPnl: '0', initialMargin: '0', maintMargin: '0', usdt: null, receivedAt: h.clock.now }),
+      },
+      {
+        venue: 'variational',
+        available: () => varAvailable,
+        capabilities: { ...h.bybit.capabilities },
+        instrument: h.bybit.instrument.bind(h.bybit),
+        quote: h.bybit.quote.bind(h.bybit),
+        account: h.bybit.account.bind(h.bybit),
+        place: h.bybit.place.bind(h.bybit),
+        query: h.bybit.query.bind(h.bybit),
+        cancel: h.bybit.cancel.bind(h.bybit),
+        nativePositions: async () => ({ venue: 'variational', accountId: '0x111122223333444455556666777788889999aaaa', positions: [{ symbol: 'KAITOUSDT', side: 'long', quantity: '10', contracts: '10', contractSize: '1', entryPrice: '2', markPrice: '2', notional: '20', unrealizedPnl: '0', quoteCurrency: 'USDC', marginMode: null }], receivedAt: h.clock.now }),
+        accountBalance: async () => ({ venue: 'variational', accountId: '0x111122223333444455556666777788889999aaaa', currency: 'USDC', equity: '100', available: null, walletBalance: null, unrealizedPnl: '0', initialMargin: null, maintMargin: null, usdt: null, receivedAt: h.clock.now }),
+      },
+    ],
+    accounts: () => [
+      { venue: 'binance', environment: 'simulated', accountId: SIM_ACCOUNTS.binance, accountMode: 'standard', credentialVersion: 2 },
+      ...(varAvailable ? [{ venue: 'variational' as const, environment: 'simulated' as const, accountId: '0x111122223333444455556666777788889999aaaa', accountMode: 'one-way' as const, credentialVersion: 1 }] : []),
+    ],
+    now: () => h.clock.now,
+  });
+  await customPortfolio.refresh();
+  const badView = customPortfolio.view([], ['binance', 'variational']);
+  assert.match(badView.accounts[0]!.balance.error!, /身份与配置不一致/);
+  assert.match(badView.accounts[0]!.positions.error!, /身份与配置不一致/);
+  assert.equal(badView.accounts[1]!.balance.data?.currency, 'USDC');
+  varAvailable = false;
+  const revokedView = customPortfolio.view([], ['binance']);
+  assert.equal(revokedView.accounts.length, 1);
+  assert.deepEqual(revokedView.legs, []);
+  customPortfolio.close();
+
+  // 6) nativeLoop 与手动平仓终态触发及时刷新
+  let stopped = false;
+  const loop = h.ex.nativeLoop({ stopped: () => stopped, pause: async () => { await new Promise(r => setTimeout(r, 15)); } });
+  const closePreview = await h.ex.nativePreview({ ...manual, quantity: '0.02', action: 'close' }, SESSION);
+  const jobId = h.ex.confirm(confirm(closePreview.id), SESSION).job.id;
+  await settle(h, jobId);
+  for (let i = 0; i < 40 && h.ex.nativeState().portfolio.pairs.length > 0; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(h.ex.nativeState().portfolio.pairs.length, 0);
+  stopped = true;
+  await loop;
+}));
+
+test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优雅跳过与 Variational 账户资产读取', async () => {
+  const a = new bn.FakeBinance(), b = new by.FakeBybit(), c = new ok.FakeOkx();
+  const signal = new AbortController().signal;
+  const binance = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: a.fetch, now: () => a.clock });
+  const bybit = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: () => b.clock });
+  const okx = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock });
+
+  // Binance: 过滤非原生/保留符号，支持动态 ARBUSDT 与空头负 notional 取绝对值/缺失回退，覆盖三种余额模式与 >18 位截断
+  a.positions = [
+    { symbol: 'BTCUSDT_260626', marginAsset: 'USDC', positionSide: 'BOTH', positionAmt: '1' },
+    { symbol: 'CLUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '5' },
+    { symbol: 'ARBUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '-100', entryPrice: '0.70', markPrice: '0.72', notional: '-72', unRealizedProfit: '-2', marginType: 'crossed' },
+    { symbol: 'BTCUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '0.25', entryPrice: '98000', markPrice: '99000', unRealizedProfit: '250', marginType: 'cross' },
+    { symbol: 'ETHUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '0', entryPrice: '0', markPrice: '3000', unRealizedProfit: '0' },
+  ];
+  const bnPos = await binance.nativePositions!(bn.binding(), { signal });
+  assert.equal(bnPos.positions.length, 2);
+  assert.deepEqual(bnPos.positions.map(p => [p.symbol, p.side, p.quantity, p.notional, p.quoteCurrency, p.marginMode]), [
+    ['ARBUSDT', 'short', '100', '72', 'USDT', 'cross'],
+    ['BTCUSDT', 'long', '0.25', '24750', 'USDT', 'cross'],
+  ]);
+
+  const bnStd = await binance.accountBalance!(bn.binding(), { signal });
+  assert.deepEqual([bnStd.currency, bnStd.equity, bnStd.usdt], ['USDT', '10000', null]);
+
+  a.accountInfo = {
+    totalMarginBalance: '25123.12345678901234567899', totalWalletBalance: '24873.12', totalUnrealizedProfit: '250.0034',
+    availableBalance: '19000', totalInitialMargin: '2500', totalMaintMargin: '125', multiAssetsMargin: true,
+    assets: [{ asset: 'USDT', marginBalance: '25123.12', walletBalance: '24873.12', availableBalance: '19000', unrealizedProfit: '250' }],
+  };
+  const bnMulti = await binance.accountBalance!(bn.binding(), { signal });
+  assert.equal(bnMulti.currency, 'USD');
+  assert.equal(bnMulti.equity, '25123.123456789012345678');
+  assert.equal(bnMulti.usdt?.equity, '25123.12');
+
+  a.restrictions.enableFutures = false; a.restrictions.enablePortfolioMarginTrading = true;
+  a.pmAccount = { accountEquity: '30000', actualEquity: '29900.12345678901234567891', totalAvailableBalance: '22000', accountInitialMargin: '3000', accountMaintMargin: '150' };
+  a.pmBalance = [{ asset: 'USDT', totalWalletBalance: '29500', umUnrealizedPNL: '400.12' }];
+  const bnPm = await binance.accountBalance!(bn.binding({ accountMode: 'portfolio-margin' }), { signal });
+  assert.deepEqual([bnPm.currency, bnPm.equity, bnPm.available, bnPm.usdt?.equity], ['USD', '29900.123456789012345678', '22000', '29900.12']);
+
+  // Bybit: limit=50 多页翻页 + 过滤非原生 + UNIFIED 钱包与 10005 错误
+  b.script('GET /v5/position/list',
+    () => by.ok({ category: 'linear', list: [{ symbol: '1000PEPEUSDT', positionIdx: 0, side: 'Buy', size: '1000' }], nextPageCursor: 'page-2' }),
+    () => by.ok({ category: 'linear', list: [{ symbol: 'BTCUSDT', positionIdx: 0, side: 'Sell', size: '0.5', avgPrice: '99500', markPrice: '99000', unrealisedPnl: '250', isIsolated: false }], nextPageCursor: '' }),
+  );
+  const byPos = await bybit.nativePositions!(by.binding(), { signal });
+  const byListCall = b.calls.filter(call => call.path === '/v5/position/list' && !call.params.has('symbol')).at(-1)!;
+  assert.deepEqual([byListCall.params.get('limit'), byListCall.params.get('settleCoin')], ['50', 'USDT']);
+  assert.equal(byPos.positions.length, 1);
+  assert.deepEqual([byPos.positions[0]!.symbol, byPos.positions[0]!.side, byPos.positions[0]!.quantity, byPos.positions[0]!.notional, byPos.positions[0]!.quoteCurrency], ['BTCUSDT', 'short', '0.5', '49500', 'USDT']);
+  b.wallet = { accountType: 'UNIFIED', totalEquity: '20500.99', totalAvailableBalance: '15000', totalWalletBalance: '20250.99', totalPerpUPL: '250', totalInitialMargin: '4950', totalMaintenanceMargin: '247.5', coin: [] };
+  const byBal = await bybit.accountBalance!(by.binding(), { signal });
+  assert.deepEqual([byBal.currency, byBal.equity, byBal.available, byBal.usdt], ['USD', '20500.99', '15000', null]);
+  b.script('GET /v5/account/wallet-balance', () => by.fail(10005, 'Permission denied'));
+  await assert.rejects(bybit.accountBalance!(by.binding(), { signal }), /10005/);
+
+  // OKX: 跳过保留 CL 与 TradFi (instCategory: '3') 合约但不吞 500 错；按 ctVal 换算；名义额按 quantity * markPrice 而非 notionalUsd
+  c.instruments.push(
+    ok.instrumentRow('BTC-USDT-SWAP', { ctVal: '0.01', ctMult: '1', instCategory: '1', ruleType: 'normal' }),
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctVal: '0.1', ctMult: '1', instCategory: '3', ruleType: 'normal' }),
+  );
+  c.positions = [
+    { instType: 'SWAP', instId: 'CL-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '99', avgPx: '70', markPx: '71', upl: '99', ccy: 'USDT' },
+    { instType: 'SWAP', instId: 'NVDA-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '10', avgPx: '120', markPx: '121', upl: '10', ccy: 'USDT' },
+    { instType: 'SWAP', instId: 'BTC-USDT-SWAP', mgnMode: 'isolated', posSide: 'net', pos: '-50', avgPx: '99800', markPx: '99000', notionalUsd: '999999', upl: '400', ccy: 'USDT' },
+  ];
+  const okPos = await okx.nativePositions!(ok.binding({ accountMode: 'cross' }), { signal });
+  assert.equal(okPos.positions.length, 1);
+  assert.deepEqual([okPos.positions[0]!.symbol, okPos.positions[0]!.side, okPos.positions[0]!.contracts, okPos.positions[0]!.contractSize, okPos.positions[0]!.quantity, okPos.positions[0]!.notional, okPos.positions[0]!.marginMode],
+    ['BTCUSDT', 'short', '50', '0.01', '0.5', '49500', 'isolated']);
+
+  c.positions.push({ instType: 'SWAP', instId: 'SOL-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '1', avgPx: '200', markPx: '200', upl: '0', ccy: 'USDT' });
+  c.script('GET /api/v5/public/instruments', () => ok.json({ code: '50000', msg: 'internal error', data: [] }, 500));
+  await assert.rejects(okx.nativePositions!(ok.binding(), { signal, symbols: ['SOLUSDT'] }), /500|internal error/);
+
+  c.balance = {
+    totalEq: '18888.12345678901234567899', imr: '3000', mmr: '150',
+    details: [{ ccy: 'USDT', eq: '18888.12', cashBal: '18488.12', availEq: '', availBal: '15488.12', upl: '400' }],
+  };
+  const okBal = await okx.accountBalance!(ok.binding(), { signal });
+  assert.deepEqual([okBal.currency, okBal.equity, okBal.available, okBal.usdt], [
+    'USD', '18888.123456789012345678', null,
+    { equity: '18888.12', walletBalance: '18488.12', available: '15488.12', unrealizedPnl: '400' },
+  ]);
+
+  // Variational: /positions (USDC + 动态 KAITOUSDT + 空头负 qty/value) 与 /portfolio?compute_margin=true (equity=balance 不重复叠 upnl + 401 会话拒绝)
+  const varDir = mkdtempSync(join(tmpdir(), 'tp-var-port-'));
+  const varNow = Date.UTC(2026, 11, 2, 10, 0, 0);
+  const varAddr = '0x111122223333444455556666777788889999aaaa';
+  const varTok = fakeVariationalToken(varNow + 3_600_000, 'portfolio', varAddr);
+  let portfolio401 = false;
+  const varFetch = async (url: string) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/api/me') {
+      return new Response(JSON.stringify({ token: varTok, address: varAddr }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (`${parsed.pathname}${parsed.search}` === '/api/portfolio?compute_margin=true') {
+      if (portfolio401) return new Response('{}', { status: 401, headers: { 'x-omni-auth': 'r', 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({
+        balance: '15250.5',
+        upnl: '250.5',
+        margin_usage: { initial_margin: '420.25', maintenance_margin: '210.1' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.pathname === '/api/positions') {
+      return new Response(JSON.stringify([
+        { position_info: { instrument: { underlying: 'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC' }, qty: '5', avg_entry_price: '70' }, price_info: { price: '71' }, value: '355', upnl: '5' },
+        { position_info: { instrument: { underlying: '1000PEPE', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '100', avg_entry_price: '0.01' }, price_info: { price: '0.01' }, value: '1', upnl: '0' },
+        { position_info: { instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '-200', avg_entry_price: '2.05' }, price_info: { price: '2.00' }, value: '-400', upnl: '10' },
+      ]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const varSession = createVariationalSession({ dir: varDir, fetcher: varFetch as never, now: () => varNow, log: () => {} });
+  const varConn = createVariationalConnector({ session: varSession, fetcher: varFetch as never, statsFetch: async () => new Response('{"listings":[]}', { status: 200 }), now: () => varNow });
+  try {
+    await varSession.update({ token: varTok, revision: 0 });
+    const varBinding = { venue: 'variational' as const, environment: 'mainnet' as const, accountId: varAddr, accountMode: 'one-way' as const, credentialVersion: 1 };
+    const varPos = await varConn.nativePositions!(varBinding, { signal });
+    assert.equal(varPos.positions.length, 1);
+    assert.deepEqual(varPos.positions[0], {
+      symbol: 'KAITOUSDT', side: 'short', quantity: '200', contracts: '200', contractSize: '1',
+      entryPrice: '2.05', markPrice: '2', notional: '400', unrealizedPnl: '10', quoteCurrency: 'USDC', marginMode: null,
+    });
+    const varBal = await varConn.accountBalance!(varBinding, { signal });
+    assert.deepEqual(varBal, {
+      venue: 'variational', accountId: varAddr, currency: 'USDC',
+      equity: '15250.5', available: null, walletBalance: null, unrealizedPnl: '250.5',
+      initialMargin: '420.25', maintMargin: '210.1', usdt: null, receivedAt: varNow,
+    });
+    portfolio401 = true;
+    await assert.rejects(varConn.accountBalance!(varBinding, { signal }), /未通过会话认证|认证/);
+    assert.equal(varSession.tradingCredentials(), null);
+  } finally {
+    varSession.stop();
+    rmSync(varDir, { recursive: true, force: true });
   }
 });

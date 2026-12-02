@@ -28,8 +28,8 @@ export function createSimulatedVenues(clock: () => number): { binance: Simulated
   bybit.listInstrument({ ...rules, symbol: 'XAUUSDT', quantityStep: '0.01', minQuantity: '0.01' }, { bid: '2650.20', ask: '2650.80' });
   binance.listInstrument({ ...rules, symbol: 'BTCUSDT', quantityStep: '0.001', minQuantity: '0.001' }, { bid: '99000', ask: '99001' });
   bybit.listInstrument({ ...rules, symbol: 'BTCUSDT', quantityStep: '0.001', minQuantity: '0.001' }, { bid: '99992', ask: '99993' });
-  binance.openAccount(SIM_ACCOUNTS.binance, { BTCUSDT: 'one-way', CLUSDT: 'one-way', BZUSDT: 'one-way', ANTUSDT: 'one-way', SKHYUSDT: 'one-way', SKHYNIXUSDT: 'one-way', XAUUSDT: 'one-way' });
-  bybit.openAccount(SIM_ACCOUNTS.bybit, { BTCUSDT: 'one-way', CLUSDT: 'one-way', BZUSDT: 'one-way', SKHYUSDT: 'one-way', SKHYNIXUSDT: 'one-way', XAUUSDT: 'one-way' });
+  binance.openAccount(SIM_ACCOUNTS.binance, { BTCUSDT: 'one-way', CLUSDT: 'one-way', BZUSDT: 'one-way', ANTUSDT: 'one-way', SKHYUSDT: 'one-way', SKHYNIXUSDT: 'one-way', XAUUSDT: 'one-way' }, '25000');
+  bybit.openAccount(SIM_ACCOUNTS.bybit, { BTCUSDT: 'one-way', CLUSDT: 'one-way', BZUSDT: 'one-way', SKHYUSDT: 'one-way', SKHYNIXUSDT: 'one-way', XAUUSDT: 'one-way' }, '20000');
   const aster = new SimulatedAster(clock);
   aster.openSubAccount(SIM_TRANSFER_PAIR.mainAccountId, SIM_TRANSFER_PAIR.long, { available: '600' });
   aster.openSubAccount(SIM_TRANSFER_PAIR.mainAccountId, SIM_TRANSFER_PAIR.short, { available: '400' });

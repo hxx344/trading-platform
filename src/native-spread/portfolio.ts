@@ -1,0 +1,554 @@
+import { accountKey, VENUES, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
+import type { AccountBalanceSnapshot, NativePositionRow, VenueConnector } from '../connector.ts';
+import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
+import { anySignal } from '../any-signal.mjs';
+import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from './model.ts';
+import { nativeBaseOf } from './symbols.ts';
+
+export { NATIVE_PORTFOLIO_READ_MS };
+export const NATIVE_PORTFOLIO_TIMEOUT_MS = 10_000;
+export const NATIVE_MANUAL_REFRESH_MIN_MS = 2_000;
+
+export type PositionQuoteCurrency = 'USDT' | 'USDC';
+export type BalanceCurrency = 'USDT' | 'USD' | 'USDC';
+
+export interface NativeRuleSummary {
+  id: string;
+  phase: string;
+  ticket: { symbol: string; longVenue: Venue; shortVenue: Venue };
+}
+
+export interface NativePositionLegView extends NativePositionRow {
+  venue: Venue;
+  accountId: string;
+  accountMode: string;
+  base: string;
+  ruleId: string | null;
+  unmatchedQuantity: string;
+}
+
+export interface NativeSpreadLegSummary {
+  venue: Venue;
+  accountId: string;
+  accountMode: string;
+  totalQuantity: string;
+  unmatchedQuantity: string;
+  contracts: string;
+  contractSize: string;
+  entryPrice: string | null;
+  markPrice: string | null;
+  notional: string | null;
+  matchedNotional: string | null;
+  unrealizedPnl: string | null;
+  matchedUnrealizedPnl: string | null;
+  quoteCurrency: PositionQuoteCurrency;
+  marginMode: 'cross' | 'isolated' | null;
+}
+
+export interface NativeSpreadPositionPair {
+  id: string;
+  symbol: string;
+  base: string;
+  longVenue: Venue;
+  shortVenue: Venue;
+  matchedQuantity: string;
+  netQuantity: string;
+  crossSettlement: boolean;
+  quoteCurrency: PositionQuoteCurrency | null;
+  long: NativeSpreadLegSummary;
+  short: NativeSpreadLegSummary;
+  entrySpreadPercent: string | null;
+  markSpreadPercent: string | null;
+  notional: string | null;
+  unrealizedPnl: string | null;
+  ruleId: string | null;
+  rulePhase: string | null;
+  canCloseManually: boolean;
+}
+
+export interface NativeUnmatchedPosition {
+  venue: Venue;
+  accountId: string;
+  accountMode: string;
+  symbol: string;
+  base: string;
+  side: 'long' | 'short';
+  quantity: string;
+  totalQuantity: string;
+  entryPrice: string | null;
+  markPrice: string | null;
+  notional: string | null;
+  unrealizedPnl: string | null;
+  quoteCurrency: PositionQuoteCurrency;
+  marginMode: 'cross' | 'isolated' | null;
+  ruleId: string | null;
+}
+
+export interface NativeBalanceView {
+  currency: BalanceCurrency;
+  equity: string;
+  available: string | null;
+  walletBalance: string | null;
+  unrealizedPnl: string | null;
+  initialMargin: string | null;
+  maintMargin: string | null;
+  usdt: { equity: string | null; walletBalance: string | null; available: string | null; unrealizedPnl: string | null } | null;
+}
+
+export interface NativeReadSlot<T> {
+  data: T | null;
+  receivedAt: number | null;
+  failedAt: number | null;
+  error: string | null;
+}
+
+export interface NativeAccountPortfolioView {
+  venue: Venue;
+  accountId: string;
+  accountMode: string;
+  balance: NativeReadSlot<NativeBalanceView>;
+  positions: NativeReadSlot<NativePositionRow[]>;
+}
+
+export interface NativeCurrencySummary {
+  currency: BalanceCurrency;
+  equity: string;
+  available: string | null;
+  accounts: number;
+  complete: boolean;
+}
+
+export interface NativePositionCurrencySummary {
+  currency: PositionQuoteCurrency;
+  notional: string | null;
+  unrealizedPnl: string | null;
+  legCount: number;
+}
+
+export interface NativePortfolioSummary {
+  configuredAccounts: number;
+  complete: boolean;
+  balanceComplete: boolean;
+  byPositionCurrency: NativePositionCurrencySummary[];
+  pairCount: number;
+  legCount: number;
+  unmatchedCount: number;
+  byCurrency: NativeCurrencySummary[];
+}
+
+export interface NativePortfolioView {
+  readAt: number | null;
+  readEveryMs: number;
+  timeoutMs: number;
+  accounts: NativeAccountPortfolioView[];
+  pairs: NativeSpreadPositionPair[];
+  legs: NativePositionLegView[];
+  unmatched: NativeUnmatchedPosition[];
+  summary: NativePortfolioSummary;
+}
+
+const shortMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 160);
+const maskAccountId = (id: string): string => id.length > 4 ? `***${id.slice(-4)}` : '***';
+const venueOrder = (venue: Venue): number => {
+  const index = VENUES.indexOf(venue);
+  return index >= 0 ? index : VENUES.length;
+};
+
+function spreadPct(longPrice: string | null, shortPrice: string | null): string | null {
+  if (!longPrice || !shortPrice) return null;
+  const longUnits = units(longPrice);
+  if (longUnits <= 0n) return null;
+  return fromUnits((units(shortPrice) - longUnits) * units('100') / longUnits);
+}
+
+function shareDecimal(total: string, part: string, whole: string): string {
+  if (cmp(part, whole) === 0) return total;
+  const denom = units(whole);
+  if (denom <= 0n) return '0';
+  return fromUnits(units(total) * units(part) / denom);
+}
+
+export function emptyNativePortfolioView(): NativePortfolioView {
+  return {
+    readAt: null,
+    readEveryMs: NATIVE_PORTFOLIO_READ_MS,
+    timeoutMs: NATIVE_PORTFOLIO_TIMEOUT_MS,
+    accounts: [],
+    pairs: [],
+    legs: [],
+    unmatched: [],
+    summary: {
+      configuredAccounts: 0,
+      complete: false,
+      balanceComplete: false,
+      byPositionCurrency: [],
+      pairCount: 0,
+      legCount: 0,
+      unmatchedCount: 0,
+      byCurrency: [],
+    },
+  };
+}
+
+export function summarizeNativePortfolio(
+  accounts: readonly NativeAccountPortfolioView[],
+  rules: readonly NativeRuleSummary[],
+  configuredVenues: readonly Venue[],
+  readAt: number | null = null,
+  timeoutMs = NATIVE_PORTFOLIO_TIMEOUT_MS,
+): NativePortfolioView {
+  const activeRules = rules.filter(rule => rule.phase !== 'ended');
+  const configured = new Set<Venue>(configuredVenues);
+  const complete = accounts.length > 0 && accounts.every(account => account.positions.data !== null && !account.positions.error);
+  const balanceComplete = accounts.length > 0 && accounts.every(account => account.balance.data !== null && !account.balance.error);
+
+  interface MutableLeg {
+    account: NativeAccountPortfolioView;
+    row: NativePositionRow;
+    base: string;
+    rem: string;
+    ruleId: string | null;
+  }
+
+  const rawLegs: MutableLeg[] = [];
+  for (const account of accounts) {
+    if (!account.positions.data) continue;
+    for (const row of account.positions.data) {
+      if (cmp(row.quantity, '0') <= 0) continue;
+      rawLegs.push({
+        account,
+        row,
+        base: nativeBaseOf(row.symbol) ?? row.symbol.replace(/USDT$/, ''),
+        rem: row.quantity,
+        ruleId: null,
+      });
+    }
+  }
+  rawLegs.sort((a, b) => a.row.symbol.localeCompare(b.row.symbol)
+    || venueOrder(a.account.venue) - venueOrder(b.account.venue)
+    || a.row.side.localeCompare(b.row.side)
+    || (a.row.marginMode ?? '').localeCompare(b.row.marginMode ?? ''));
+
+  // Segregate raw position totals by quoteCurrency (USDT vs USDC) directly from deduplicated legs so split pairings never double count.
+  const byPositionCurrency: NativePositionCurrencySummary[] = [];
+  for (const currency of ['USDT', 'USDC'] as const) {
+    const group = rawLegs.filter(leg => leg.row.quoteCurrency === currency);
+    if (!group.length) continue;
+    let notional: string | null = '0';
+    let unrealizedPnl: string | null = '0';
+    for (const leg of group) {
+      if (notional !== null) {
+        if (leg.row.notional === null) notional = null;
+        else notional = add(notional, leg.row.notional);
+      }
+      if (unrealizedPnl !== null) {
+        if (leg.row.unrealizedPnl === null) unrealizedPnl = null;
+        else unrealizedPnl = add(unrealizedPnl, leg.row.unrealizedPnl);
+      }
+    }
+    byPositionCurrency.push({ currency, notional, unrealizedPnl, legCount: group.length });
+  }
+
+  const pairs: NativeSpreadPositionPair[] = [];
+  const pairIndexByBase = new Map<string, number>();
+
+  const takeMatch = (long: MutableLeg, short: MutableLeg, rule: NativeRuleSummary | null) => {
+    const matchedQuantity = min(long.rem, short.rem);
+    if (cmp(matchedQuantity, '0') <= 0) return;
+    long.rem = sub(long.rem, matchedQuantity);
+    short.rem = sub(short.rem, matchedQuantity);
+    if (rule) {
+      long.ruleId ??= rule.id;
+      short.ruleId ??= rule.id;
+    }
+    const longNotional = long.row.notional === null ? null : shareDecimal(long.row.notional, matchedQuantity, long.row.quantity);
+    const shortNotional = short.row.notional === null ? null : shareDecimal(short.row.notional, matchedQuantity, short.row.quantity);
+    const longPnl = long.row.unrealizedPnl === null ? null : shareDecimal(long.row.unrealizedPnl, matchedQuantity, long.row.quantity);
+    const shortPnl = short.row.unrealizedPnl === null ? null : shareDecimal(short.row.unrealizedPnl, matchedQuantity, short.row.quantity);
+    const crossSettlement = long.row.quoteCurrency !== short.row.quoteCurrency;
+    const quoteCurrency = crossSettlement ? null : long.row.quoteCurrency;
+    const key = `${long.row.symbol}:${long.account.venue}:${short.account.venue}`;
+    const n = (pairIndexByBase.get(key) ?? 0) + 1;
+    pairIndexByBase.set(key, n);
+    const blockedByRule = rule !== null || activeRules.some(active => sameNativePair({
+      symbol: long.row.symbol, longVenue: long.account.venue, shortVenue: short.account.venue,
+    }, active.ticket));
+    const okxModeMismatch = (item: MutableLeg) => item.account.venue === 'okx'
+      && (item.row.marginMode === 'cross' || item.row.marginMode === 'isolated')
+      && item.row.marginMode !== item.account.accountMode;
+    const canCloseManually = !blockedByRule && !okxModeMismatch(long) && !okxModeMismatch(short)
+      && configured.has(long.account.venue) && configured.has(short.account.venue);
+    const legSummary = (item: MutableLeg, matchedNotional: string | null, matchedUnrealizedPnl: string | null): NativeSpreadLegSummary => ({
+      venue: item.account.venue,
+      accountId: item.account.accountId,
+      accountMode: item.account.accountMode,
+      totalQuantity: item.row.quantity,
+      unmatchedQuantity: item.rem,
+      contracts: item.row.contracts,
+      contractSize: item.row.contractSize,
+      entryPrice: item.row.entryPrice,
+      markPrice: item.row.markPrice,
+      notional: item.row.notional,
+      matchedNotional,
+      unrealizedPnl: item.row.unrealizedPnl,
+      matchedUnrealizedPnl,
+      quoteCurrency: item.row.quoteCurrency,
+      marginMode: item.row.marginMode,
+    });
+    pairs.push({
+      id: `${key}:${n}`,
+      symbol: long.row.symbol,
+      base: long.base,
+      longVenue: long.account.venue,
+      shortVenue: short.account.venue,
+      matchedQuantity,
+      netQuantity: '0',
+      crossSettlement,
+      quoteCurrency,
+      long: legSummary(long, longNotional, longPnl),
+      short: legSummary(short, shortNotional, shortPnl),
+      entrySpreadPercent: spreadPct(long.row.entryPrice, short.row.entryPrice),
+      markSpreadPercent: spreadPct(long.row.markPrice, short.row.markPrice),
+      notional: !crossSettlement && longNotional !== null && shortNotional !== null ? add(longNotional, shortNotional) : null,
+      unrealizedPnl: !crossSettlement && longPnl !== null && shortPnl !== null ? add(longPnl, shortPnl) : null,
+      ruleId: rule?.id ?? null,
+      rulePhase: rule?.phase ?? null,
+      canCloseManually,
+    });
+  };
+
+  for (const rule of activeRules) {
+    const longs = rawLegs.filter(leg => leg.row.symbol === rule.ticket.symbol && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
+    const shorts = rawLegs.filter(leg => leg.row.symbol === rule.ticket.symbol && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    for (const long of longs) {
+      for (const short of shorts) {
+        if (cmp(long.rem, '0') <= 0) break;
+        if (cmp(short.rem, '0') <= 0) continue;
+        takeMatch(long, short, rule);
+      }
+    }
+  }
+
+  for (const long of rawLegs) {
+    if (long.row.side !== 'long' || cmp(long.rem, '0') <= 0) continue;
+    for (const short of rawLegs) {
+      if (short.row.symbol !== long.row.symbol || short.row.side !== 'short' || short.account.venue === long.account.venue || cmp(short.rem, '0') <= 0) continue;
+      if (cmp(long.rem, '0') <= 0) break;
+      takeMatch(long, short, null);
+    }
+  }
+
+  // Recompute remaining unmatched quantities on pair leg snapshots after all matches settle.
+  const matchedEntries = new Map<string, MutableLeg>();
+  for (const leg of rawLegs) matchedEntries.set(`${leg.row.symbol}:${leg.account.venue}:${leg.account.accountId}:${leg.row.side}:${leg.row.marginMode ?? ''}`, leg);
+  for (const pair of pairs) {
+    const l = matchedEntries.get(`${pair.symbol}:${pair.long.venue}:${pair.long.accountId}:long:${pair.long.marginMode ?? ''}`);
+    const s = matchedEntries.get(`${pair.symbol}:${pair.short.venue}:${pair.short.accountId}:short:${pair.short.marginMode ?? ''}`);
+    if (l) pair.long.unmatchedQuantity = l.rem;
+    if (s) pair.short.unmatchedQuantity = s.rem;
+    pair.netQuantity = sub(pair.long.unmatchedQuantity, pair.short.unmatchedQuantity);
+  }
+
+  const legs: NativePositionLegView[] = rawLegs.map(leg => ({
+    ...leg.row,
+    venue: leg.account.venue,
+    accountId: leg.account.accountId,
+    accountMode: leg.account.accountMode,
+    base: leg.base,
+    ruleId: leg.ruleId,
+    unmatchedQuantity: leg.rem,
+  }));
+
+  const unmatched: NativeUnmatchedPosition[] = rawLegs
+    .filter(leg => cmp(leg.rem, '0') > 0)
+    .map(leg => ({
+      venue: leg.account.venue,
+      accountId: leg.account.accountId,
+      accountMode: leg.account.accountMode,
+      symbol: leg.row.symbol,
+      base: leg.base,
+      side: leg.row.side,
+      quantity: leg.rem,
+      totalQuantity: leg.row.quantity,
+      entryPrice: leg.row.entryPrice,
+      markPrice: leg.row.markPrice,
+      notional: leg.row.notional === null ? null : shareDecimal(leg.row.notional, leg.rem, leg.row.quantity),
+      unrealizedPnl: leg.row.unrealizedPnl === null ? null : shareDecimal(leg.row.unrealizedPnl, leg.rem, leg.row.quantity),
+      quoteCurrency: leg.row.quoteCurrency,
+      marginMode: leg.row.marginMode,
+      ruleId: leg.ruleId,
+    }));
+
+  const byCurrency: NativeCurrencySummary[] = [];
+  for (const currency of ['USDT', 'USD', 'USDC'] as const) {
+    const matchedAccounts = accounts.filter(account => account.balance.data?.currency === currency);
+    if (!matchedAccounts.length) continue;
+    let equity = '0';
+    let available: string | null = '0';
+    for (const account of matchedAccounts) {
+      const bal = account.balance.data!;
+      equity = add(equity, bal.equity);
+      if (bal.available === null) available = null;
+      else if (available !== null) available = add(available, bal.available);
+    }
+    byCurrency.push({ currency, equity, available, accounts: matchedAccounts.length, complete: balanceComplete });
+  }
+
+  return {
+    readAt,
+    readEveryMs: NATIVE_PORTFOLIO_READ_MS,
+    timeoutMs,
+    accounts: [...accounts],
+    pairs,
+    legs,
+    unmatched,
+    summary: {
+      configuredAccounts: accounts.length,
+      complete,
+      balanceComplete,
+      byPositionCurrency,
+      pairCount: pairs.length,
+      legCount: legs.length,
+      unmatchedCount: unmatched.length,
+      byCurrency,
+    },
+  };
+}
+
+interface AccountSlotState {
+  binding: AccountBinding;
+  balance: NativeReadSlot<NativeBalanceView>;
+  positions: NativeReadSlot<NativePositionRow[]>;
+}
+
+const emptySlot = <T,>(): NativeReadSlot<T> => ({ data: null, receivedAt: null, failedAt: null, error: null });
+
+async function boundedCall<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number, parentSignal: AbortSignal): Promise<T> {
+  const signal = anySignal([parentSignal], timeoutMs);
+  return await new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new Error(parentSignal.aborted ? '已取消读取' : `读取超过 ${timeoutMs} 毫秒`));
+    if (signal.aborted) { abort(); return; }
+    signal.addEventListener('abort', abort, { once: true });
+    work(signal).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+function toBalanceView(snapshot: AccountBalanceSnapshot): NativeBalanceView {
+  return {
+    currency: snapshot.currency,
+    equity: snapshot.equity,
+    available: snapshot.available,
+    walletBalance: snapshot.walletBalance,
+    unrealizedPnl: snapshot.unrealizedPnl,
+    initialMargin: snapshot.initialMargin,
+    maintMargin: snapshot.maintMargin,
+    usdt: snapshot.usdt ? { ...snapshot.usdt } : null,
+  };
+}
+
+export function createNativePortfolio({
+  connectors,
+  accounts,
+  now = Date.now,
+  timeoutMs = NATIVE_PORTFOLIO_TIMEOUT_MS,
+}: {
+  connectors: readonly VenueConnector[];
+  accounts: () => readonly AccountBinding[];
+  now?: () => number;
+  timeoutMs?: number;
+}) {
+  const byVenue = new Map<Venue, VenueConnector>(connectors.map(connector => [connector.venue, connector]));
+  const slots = new Map<string, AccountSlotState>();
+  const lifecycle = new AbortController();
+  let readAt: number | null = null;
+  let lastFinishedAt = -Infinity;
+  let inFlight: Promise<void> | null = null;
+
+  const slotKey = (binding: AccountBinding): string => `${accountKey(binding)}:${binding.credentialVersion}:${binding.accountMode}`;
+
+  function syncSlots(): AccountSlotState[] {
+    const active = [...accounts()].sort((a, b) => venueOrder(a.venue) - venueOrder(b.venue));
+    const keep = new Set<string>();
+    const list: AccountSlotState[] = [];
+    for (const binding of active) {
+      const key = slotKey(binding);
+      keep.add(key);
+      let slot = slots.get(key);
+      if (!slot) {
+        slot = { binding, balance: emptySlot(), positions: emptySlot() };
+        slots.set(key, slot);
+      }
+      list.push(slot);
+    }
+    for (const key of slots.keys()) if (!keep.has(key)) slots.delete(key);
+    return list;
+  }
+
+  async function refreshAccount(slot: AccountSlotState): Promise<void> {
+    const { binding } = slot;
+    const connector = byVenue.get(binding.venue);
+    const readBalance = async () => {
+      try {
+        if (!connector?.accountBalance) throw new Error(`${VENUE_NAMES[binding.venue]} 连接器不支持读取账户余额`);
+        const snapshot = await boundedCall(signal => connector.accountBalance!(binding, { signal }), timeoutMs, lifecycle.signal);
+        if (snapshot.venue !== binding.venue || snapshot.accountId !== binding.accountId) {
+          throw new Error(`${VENUE_NAMES[binding.venue]} 账户身份与配置不一致`);
+        }
+        slot.balance = { data: toBalanceView(snapshot), receivedAt: snapshot.receivedAt, failedAt: slot.balance.failedAt, error: null };
+      } catch (error) {
+        if (lifecycle.signal.aborted) return;
+        slot.balance = { ...slot.balance, failedAt: now(), error: shortMessage(error) };
+      }
+    };
+    const readPositions = async () => {
+      try {
+        if (!connector?.nativePositions) throw new Error(`${VENUE_NAMES[binding.venue]} 连接器不支持读取原生持仓`);
+        const snapshot = await boundedCall(signal => connector.nativePositions!(binding, { signal }), timeoutMs, lifecycle.signal);
+        if (snapshot.venue !== binding.venue || snapshot.accountId !== binding.accountId) {
+          throw new Error(`${VENUE_NAMES[binding.venue]} 账户身份与配置不一致`);
+        }
+        slot.positions = { data: snapshot.positions, receivedAt: snapshot.receivedAt, failedAt: slot.positions.failedAt, error: null };
+      } catch (error) {
+        if (lifecycle.signal.aborted) return;
+        slot.positions = { ...slot.positions, failedAt: now(), error: shortMessage(error) };
+      }
+    };
+    await Promise.all([readBalance(), readPositions()]);
+  }
+
+  async function refresh({ minIntervalMs = 0 }: { minIntervalMs?: number } = {}): Promise<void> {
+    if (lifecycle.signal.aborted) return;
+    if (inFlight) return await inFlight;
+    const targets = syncSlots();
+    const hasUnread = targets.some(slot => slot.balance.receivedAt === null && slot.balance.failedAt === null);
+    if (minIntervalMs > 0 && !hasUnread && now() - lastFinishedAt < minIntervalMs) return;
+    const run = (async () => {
+      await Promise.all(targets.map(refreshAccount));
+      if (!lifecycle.signal.aborted) {
+        const finished = now();
+        readAt = finished;
+        lastFinishedAt = finished;
+      }
+    })().finally(() => { if (inFlight === run) inFlight = null; });
+    inFlight = run;
+    await run;
+  }
+
+  function view(rules: readonly NativeRuleSummary[], configuredVenues: readonly Venue[]): NativePortfolioView {
+    const current = syncSlots().map<NativeAccountPortfolioView>(slot => ({
+      venue: slot.binding.venue,
+      accountId: maskAccountId(slot.binding.accountId),
+      accountMode: slot.binding.accountMode,
+      balance: { ...slot.balance, data: slot.balance.data ? { ...slot.balance.data, usdt: slot.balance.data.usdt ? { ...slot.balance.data.usdt } : null } : null },
+      positions: { ...slot.positions, data: slot.positions.data ? slot.positions.data.map(item => ({ ...item })) : null },
+    }));
+    return summarizeNativePortfolio(current, rules, configuredVenues, readAt, timeoutMs);
+  }
+
+  function close(): void {
+    lifecycle.abort();
+    slots.clear();
+  }
+
+  return { refresh, view, close };
+}

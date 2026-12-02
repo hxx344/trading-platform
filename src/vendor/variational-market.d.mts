@@ -2,7 +2,7 @@
 import type { ExchangeQuote } from './exchange-comparison.mjs';
 
 export type VariationalFetcher = (url: string, init: RequestInit) => Promise<Response>;
-export type VariationalPath = '/me' | '/quotes/indicative' | '/positions' | '/orders/v2' | '/orders/new/market'
+export type VariationalPath = '/me' | '/quotes/indicative' | '/positions' | '/portfolio?compute_margin=true' | '/orders/v2' | '/orders/new/market'
   | `/orders/v2?${string}`
   | `/funding/v2?underlying=${string}&instrument_type=${'perpetual_rwa_future' | 'perpetual_future'}`;
 /** A failed request: `rejected` only for HTTP 401 with x-omni-auth: r on a request that carried a token. */

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nativeOpportunity, nativePair, makeNativeTicket, prepareNativeSpreadImport, varScreenerNativeHref } from '../src/native-spread-form.ts';
+import {
+  balanceCurrencyLabel, formatNativeMoney, formatNativePercent, formatNativeQty, hasOkxMarginMismatch,
+  isPortfolioStale, makeNativeTicket, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
+  prefillNativeClose, prepareNativeSpreadImport, varScreenerNativeHref,
+} from '../src/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
 const NOW = 1_800_000_000_000;
@@ -165,4 +169,37 @@ test('手动平仓与自动开平仓请求各自校验适用的参数', () => {
   for (const badSymbol of ['CLUSDT', 'BZUSDT', 'SKHYUSDT', 'SKHYNIXUSDT', 'XAUUSDT', 'ANTUSDT', 'BTCUSDC', 'USDT', 'ARB-USDT-SWAP', 'LUNAUSDT', '1000PEPEUSDT', '1000000MOGUSDT', '1MBABYDOGEUSDT']) {
     assert.throws(() => makeNativeTicket({ ...form, symbol: badSymbol }), badSymbol);
   }
+});
+
+test('原生组合状态判定、数值格式化、带入平仓、币种标签与 OKX 模式检查', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(nativeReadState(undefined, false, now, 40_000), 'loading');
+  assert.equal(nativeReadState({ data: null, receivedAt: null, failedAt: null, error: null }, false, now, 40_000), 'loading');
+  assert.equal(nativeReadState({ data: { x: 1 }, receivedAt: now - 5_000, failedAt: now - 1_000, error: '超时' }, false, now, 40_000), 'error');
+  assert.equal(nativeReadState({ data: { x: 1 }, receivedAt: now - 5_000, failedAt: now - 10_000, error: null }, false, now, 40_000), 'live');
+  assert.equal(nativeReadState({ data: { x: 1 }, receivedAt: now - 45_000, failedAt: null, error: null }, false, now, 40_000), 'stale');
+  assert.equal(nativeReadState({ data: { x: 1 }, receivedAt: now - 5_000, failedAt: null, error: null }, true, now, 40_000), 'stale');
+  assert.equal(isPortfolioStale(undefined, false, now, 40_000), false);
+  assert.equal(isPortfolioStale({ data: { x: 1 }, receivedAt: now - 5_000, failedAt: null, error: null }, false, now, 40_000), false);
+  assert.equal(isPortfolioStale({ data: { x: 1 }, receivedAt: now - 45_000, failedAt: null, error: null }, false, now, 40_000), true);
+  assert.equal(isPortfolioStale({ data: { x: 1 }, receivedAt: now - 5_000, failedAt: now - 1_000, error: '超时' }, false, now, 40_000), true);
+
+  assert.equal(formatNativeMoney('25000.5', true), '+25,000.50');
+  assert.equal(formatNativeMoney('-0.0045', true), '-0.0045');
+  assert.equal(formatNativeMoney(null), '—');
+  assert.equal(formatNativeQty('1000.00100'), '1,000.001');
+  assert.equal(formatNativeQty('0.0001'), '0.0001');
+  assert.equal(formatNativePercent('1.002', true), '+1.002%');
+  assert.equal(formatNativePercent(null), '—');
+
+  const baseForm = { symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', mode: 'auto', quantity: '1', slippage: '10', open: '1', close: '0.2', budget: '500', rounds: '3' };
+  assert.deepEqual(prefillNativeClose(baseForm, { symbol: 'BTCUSDT', longVenue: 'okx', shortVenue: 'binance', matchedQuantity: '0.05' }), {
+    ...baseForm, mode: 'close', symbol: 'BTCUSDT', longVenue: 'okx', shortVenue: 'binance', quantity: '0.05',
+  });
+  assert.equal(hasOkxMarginMismatch('okx', 'cross', 'isolated'), true);
+  assert.equal(hasOkxMarginMismatch('okx', 'cross', 'cross'), false);
+  assert.equal(hasOkxMarginMismatch('binance', 'standard', 'isolated'), false);
+  assert.equal(nativeMarginModeLabel('portfolio-margin'), '组合保证金');
+  assert.equal(nativeMarginModeLabel('one-way'), '单向全仓');
+  assert.deepEqual(['USDT', 'USD', 'USDC'].map(balanceCurrencyLabel), ['USDT', 'USD 联合估值', 'USDC']);
 });

@@ -552,3 +552,40 @@ span.news-coin{cursor:default}
   .oil-page .variational-session-field input{font-size:16px}
   .oil-page .variational-session-actions button{flex:1 1 auto}
 }
+
+/* 本服务：原生跨所套利账户资产与相关套利仓位。 */
+.native-summary-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;border-block:1px solid var(--surface-4);background:var(--surface-4)}
+.native-summary-card{display:flex;flex-direction:column;gap:4px;min-width:0;padding:12px 16px;background:var(--surface-2)}
+.native-summary-card>span{font-size:11px;color:var(--text-tertiary)}
+.native-summary-card>strong{font-family:var(--font-mono);font-size:1.125rem;font-weight:650;font-variant-numeric:tabular-nums;color:var(--text-primary);overflow-wrap:anywhere}
+.native-summary-card>small{font-size:11px;color:var(--text-tertiary);line-height:1.5;overflow-wrap:anywhere}
+.native-currency-stack{display:flex;flex-direction:column;gap:2px}
+.native-subsection-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--surface-4);background:var(--surface-3)}
+.native-subsection-head h3{font-size:12px;font-weight:600;color:var(--text-primary)}
+.native-subsection-head span{font-size:11px;color:var(--text-tertiary)}
+.native-cell-stack{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.native-cell-stack em{font-style:normal}
+.native-cell-stack small{font-family:var(--font-sans,inherit);font-size:11px;color:var(--text-tertiary)}
+.native-cell-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px}
+.native-tag{display:inline-flex;align-items:center;padding:2px 6px;border-radius:var(--radius-sm);font-size:11px;font-weight:500;background:var(--surface-3);color:var(--text-secondary)}
+.native-tag.warn{background:var(--warning-soft);color:var(--warning)}
+.native-tag.accent{background:var(--accent-subtle);color:var(--accent)}
+.native-table-wide td .button{min-height:28px;padding:4px 10px;font-size:11px}
+@media(min-width:761px){
+  .trading-position-table.native-table-wide th,.trading-position-table.native-table-wide td{padding:8px}
+  .trading-position-table.native-table-wide th:first-child{padding-left:12px}
+  .trading-position-table.native-table-wide td:last-child{padding-right:12px}
+}
+.native-raw-details{border-top:1px solid var(--surface-4)}
+.native-raw-details>summary{padding:11px 16px;font-size:12px;font-weight:550;color:var(--text-secondary);cursor:pointer;list-style:none}
+.native-raw-details>summary:hover{color:var(--text-primary);background:var(--surface-3)}
+@media(max-width:1024px){
+  .native-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:760px){
+  .oil-page .ns-head-actions{width:100%;justify-content:flex-start}
+  .native-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .native-summary-card{padding:11px 14px}
+  .native-cell-stack{align-items:flex-start}
+  .native-table-wide td.native-wide-col{grid-column:1/-1}
+}

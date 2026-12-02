@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
 import { createSimulatedVenues, SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { loadWebApp } from '../src/web-assets.ts';
@@ -19,7 +20,7 @@ import { chainArbFixture, testGateLedger } from '../test/chain-arb-fake.ts';
 import { fakeNews } from '../test/news-fake.ts';
 import { newsLoop, newsViews } from '../src/service/news.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' } } });
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' }, 'seed-native': { type: 'boolean', default: false } } });
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
 const app = loadWebApp();
@@ -53,10 +54,31 @@ binance.listInstrument(arbRules, { bid: '0.7080', ask: '0.7090' });
 bybit.listInstrument(arbRules, { bid: '0.7150', ask: '0.7160' });
 binance.setPositionMode(SIM_ACCOUNTS.binance, 'ARBUSDT', 'one-way');
 bybit.setPositionMode(SIM_ACCOUNTS.bybit, 'ARBUSDT', 'one-way');
-const executor = createExecutor({ store, nativeSpreads: true, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+const variational = new SimulatedVenue('variational', Date.now);
+const connectors = values['seed-native'] ? [binance, bybit, variational] : [binance, bybit];
+const executor = createExecutor({ store, nativeSpreads: true, connectors, transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
+if (values['seed-native']) {
+  const varAddr = '0x111122223333444455556666777788889999aaaa';
+  const rulesUsdt = { kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.01', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: 'sim-1' };
+  const kaitoUsdt = { symbol: 'KAITOUSDT', kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.001', quantityStep: '1', minQuantity: '1', maxQuantity: '100000', maxMarketQuantity: '10000', minNotional: '5', catalogVersion: 'sim-1' };
+  binance.listInstrument({ ...rulesUsdt, symbol: 'ETHUSDT', quantityStep: '0.001', minQuantity: '0.001' }, { bid: '3400.00', ask: '3400.50' });
+  bybit.listInstrument({ ...rulesUsdt, symbol: 'ETHUSDT', quantityStep: '0.001', minQuantity: '0.001' }, { bid: '3410.00', ask: '3410.50' });
+  binance.listInstrument(kaitoUsdt, { bid: '2.020', ask: '2.025' });
+  variational.listInstrument({ ...kaitoUsdt, settleAsset: 'USDC' }, { bid: '2.000', ask: '2.005' });
+  binance.setPositionMode(SIM_ACCOUNTS.binance, 'ETHUSDT', 'one-way');
+  bybit.setPositionMode(SIM_ACCOUNTS.bybit, 'ETHUSDT', 'one-way');
+  binance.setPositionMode(SIM_ACCOUNTS.binance, 'KAITOUSDT', 'one-way');
+  variational.openAccount(varAddr, { KAITOUSDT: 'one-way' }, '15000');
+  executor.registerAccount({ venue: 'variational', environment: 'simulated', accountId: varAddr, accountMode: 'one-way', credentialVersion: 1 });
+  binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.05', '98000');
+  bybit.setPosition(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short', '0.05', '99100');
+  variational.setPosition(varAddr, 'KAITOUSDT', 'long', '200', '1.95');
+  binance.setPosition(SIM_ACCOUNTS.binance, 'KAITOUSDT', 'short', '200', '2.04');
+  binance.setPosition(SIM_ACCOUNTS.binance, 'ETHUSDT', 'long', '0.5', '3350');
+}
 
 // EQN 快讯与异动行情（docs/news.md）也用替身。
 const news = { feed: null };

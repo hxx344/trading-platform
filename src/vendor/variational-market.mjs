@@ -132,6 +132,7 @@ export function parseVariationalSetCookies(headers, now = Date.now()) {
 }
 
 export const VARIATIONAL_PATHS = Object.freeze(['/me', '/quotes/indicative',
+  '/portfolio?compute_margin=true',
   '/positions', '/orders/new/market', '/orders/v2',
   '/funding/v2?underlying=BZ&instrument_type=perpetual_rwa_future',
   '/funding/v2?underlying=CL&instrument_type=perpetual_rwa_future']);

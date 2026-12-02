@@ -34,6 +34,10 @@ export class FakeOkx {
   orders = new Map<string, Row>();
   /** Position rows reported as they are; null reports the one-way `net` position kept per symbol (or flat). */
   positions: Row[] | null = null;
+  balance: Row = {
+    totalEq: '10000', imr: '1000', mmr: '50',
+    details: [{ ccy: 'USDT', eq: '10000', cashBal: '10000', availEq: '9000', availBal: '9000', upl: '0' }],
+  };
   algos: Row[] = [];
   bills: Row[] = [];
   /** How a non-market order fills: in full, one contract then the rest canceled (IOC) or resting, or not at all. */
@@ -81,8 +85,15 @@ export class FakeOkx {
     if (queue?.length) return queue.shift()!(call);
     switch (route) {
       case 'GET /api/v5/account/config': return ok([{ ...this.config, posMode: this.posMode }]);
+      case 'GET /api/v5/account/balance': return ok([this.balance]);
       case 'GET /api/v5/account/positions': {
-        const instId = p.get('instId')!;
+        const instId = p.get('instId');
+        if (instId === null) {
+          if (this.positions) return ok(this.positions);
+          return ok([...this.net.entries()].filter(([, size]) => size !== 0).map(([id, size]) => ({
+            instType: 'SWAP', instId: id, mgnMode: 'cross', posSide: 'net', pos: String(size), avgPx: '70.11', markPx: '70.2', upl: '0.5', ccy: 'USDT',
+          })));
+        }
         if (this.positions) return ok(this.positions.filter(row => row.instId === instId));
         const size = this.net.get(instId) ?? 0;
         return ok(size === 0 ? [] : [{ instType: 'SWAP', instId, mgnMode: 'cross', posSide: 'net', pos: String(size), avgPx: '70.11', markPx: '70.2', upl: '0.5', ccy: 'USDT' }]);

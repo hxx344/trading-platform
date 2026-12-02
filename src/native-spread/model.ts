@@ -42,6 +42,8 @@ export function nativeIntent(ticket: NativeTicket, bounds?: [string, string]): P
   return { market: 'native', preset: 'cross-exchange', symbol: ticket.symbol, action: ticket.action, timeoutMs: 60_000, maxSlippageBps: ticket.slippageBps,
     legs: [leg(ticket.longVenue, 'long', 0), leg(ticket.shortVenue, 'short', 1)], native: ticket };
 }
+export const NATIVE_PORTFOLIO_READ_MS = 15_000;
+
 export function sameNativePair(a: NativePair, b: NativePair): boolean {
   return a.symbol === b.symbol && (a.longVenue === b.longVenue || a.longVenue === b.shortVenue || a.shortVenue === b.longVenue || a.shortVenue === b.shortVenue);
 }

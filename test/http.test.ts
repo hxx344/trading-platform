@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer, sessionCookieName } from '../src/http.ts';
+import { createReadTokens } from '../src/read-token.ts';
 import { openSessionStore } from '../src/sessions.ts';
 import { assertDedicatedDataDir, writeAccessUrl } from '../src/main.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
@@ -79,7 +80,7 @@ test('HTTP：正确令牌 303 下发按端口命名的会话 cookie；登录后�
   assert.equal((await fetch(base + '/api/native-spread/var-session')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/symbols')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/details')).status, 401);
-  for (const path of ['preview', 'start', 'stop', 'request-status', 'var-session', 'var-session/refresh', 'var-session/remove']) {
+  for (const path of ['preview', 'start', 'stop', 'request-status', 'refresh', 'var-session', 'var-session/refresh', 'var-session/remove']) {
     assert.equal((await post(base, '/api/native-spread/' + path, {}, {})).status, 401);
     assert.equal((await fetch(base + '/api/native-spread/' + path, { method: 'POST', headers: { cookie } })).status, 403);
   }
@@ -447,3 +448,53 @@ test('HTTP：划转参数接口须会话与请求标记，字段须齐全且带�
   const state = (await (await fetch(base + '/api/state', { headers: { cookie } })).json()) as { transfers: { pairs: { config: { threshold: string } }[] } };
   assert.equal(state.transfers.pairs[0]!.config.threshold, '30');
 }));
+
+test('HTTP：/api/native-spread/state 返回三币种分离脱敏组合快照，/api/native-spread/refresh 刷新并拒绝非法载荷与只读令牌', async () => {
+  const h = createHarness({ nativeSpread: true });
+  bindAccounts(h.ex);
+  h.binance.setPosition('BN1001', 'BTCUSDT', 'long', '0.03', '98000');
+  h.bybit.setPosition('BY2002', 'BTCUSDT', 'short', '0.03', '99100');
+  const readTokens = createReadTokens({ dir: h.dir, log: () => {} });
+  const issued = readTokens.generate({ name: 'ro', scopes: ['public', 'system', 'portfolio'] });
+  const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, session: SESSION, readTokens });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const cookie = await login(base);
+    assert.equal((await post(base, '/api/native-spread/refresh', { extra: 1 }, { cookie })).status, 400);
+    const roRefresh = await post(base, '/api/native-spread/refresh', {}, { authorization: `Bearer ${issued.token}` });
+    assert.equal(roRefresh.status, 403);
+    assert.equal(((await roRefresh.json()) as { code: string }).code, 'read_only');
+
+    const refreshed = await post(base, '/api/native-spread/refresh', {}, { cookie });
+    assert.equal(refreshed.status, 200);
+    const refreshedText = await refreshed.text();
+    assert.doesNotMatch(refreshedText, /BN1001|BY2002|accountKey/);
+    const body = JSON.parse(refreshedText) as {
+      portfolio: {
+        accounts: { accountId: string; balance: { data: { currency: string; equity: string } | null } }[];
+        pairs: { symbol: string; matchedQuantity: string }[];
+        summary: {
+          complete: boolean;
+          balanceComplete: boolean;
+          pairCount: number;
+          byCurrency: { currency: string }[];
+          byPositionCurrency: { currency: string; legCount: number }[];
+        };
+      };
+    };
+    assert.equal(body.portfolio.summary.complete, true);
+    assert.equal(body.portfolio.summary.balanceComplete, true);
+    assert.equal(body.portfolio.summary.pairCount, 1);
+    assert.deepEqual(body.portfolio.summary.byCurrency.map(c => c.currency), ['USDT', 'USD']);
+    assert.deepEqual(body.portfolio.summary.byPositionCurrency.map(c => [c.currency, c.legCount]), [['USDT', 2]]);
+    assert.equal(body.portfolio.pairs[0]!.matchedQuantity, '0.03');
+    assert.ok(body.portfolio.accounts.every(account => account.accountId.startsWith('***') && account.balance.data !== null));
+    const state = await (await fetch(base + '/api/native-spread/state', { headers: { cookie } })).json() as typeof body;
+    assert.equal(state.portfolio.pairs[0]!.symbol, 'BTCUSDT');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    h.dispose();
+  }
+});

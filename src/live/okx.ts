@@ -78,6 +78,16 @@ const NATIVE_ID = /^pa1([0-9a-f]{24})([01])(r\d{1,3})?$/;
 export const toClOrdId = (clientOrderId: string): string | null => { const match = EXECUTOR_ID.exec(clientOrderId); return match ? `pa1${match[1]}${match[2]}${match[3] ?? ''}` : null; };
 export const fromClOrdId = (clOrdId: string): string | null => { const match = NATIVE_ID.exec(clOrdId); return match ? `pa1-${match[1]}-${match[2]}${match[3] ?? ''}` : null; };
 
+function okxNativeAssetClass(instId: string, symbol: string, row: Record<string, unknown>): 'crypto' | 'equity' | null {
+  const base = symbol.slice(0, -4);
+  const instCategory = row.instCategory === undefined || row.instCategory === null ? '' : String(row.instCategory);
+  const noExp = row.expTime === undefined || row.expTime === '' || row.expTime === '0' || row.expTime === 0;
+  if (row.ruleType !== 'normal' || !noExp) return null;
+  if (instCategory === '1' || instCategory === '2') return 'crypto';
+  if (instCategory === '3' && verifiedEquityBase('okx', instId) === base && Number(row.ctMult) === 1) return 'equity';
+  return null;
+}
+
 type Mode = 'one-way' | 'hedge';
 type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string };
 /** A write that fails answers code 1 with its one row's sCode; that code is the one that counts. */
@@ -365,11 +375,12 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       const row = record(data[0], '合约');
       // post_only state takes post-only orders only, so its market cap is unusable; only live trades here.
       if (row.instId !== instId || row.instType !== 'SWAP' || row.ctType !== 'linear' || row.settleCcy !== 'USDT' || row.ctValCcy !== symbol.slice(0, -4) || row.state !== 'live') throw new ShapeError(`${instId} 当前不可交易或不是 USDT 线性永续`);
-      if (isNativeSymbol(symbol) && (
-        (row.instCategory !== '1' && row.instCategory !== '2')
-        || row.ruleType !== 'normal'
-        || (row.expTime !== undefined && row.expTime !== '' && row.expTime !== '0' && row.expTime !== 0)
-      )) throw new ShapeError(`${instId} 原生加密永续合约身份不符或即将下架`);
+      let assetClass: 'crypto' | 'equity' | undefined;
+      if (isNativeSymbol(symbol)) {
+        const parsedClass = okxNativeAssetClass(instId, symbol, row);
+        if (!parsedClass) throw new ShapeError(`${instId} 原生永续合约身份不符或即将下架`);
+        assetClass = parsedClass;
+      }
       const fields = {
         contractSize: mul(amount(row.ctVal, '合约面值'), amount(row.ctMult, '合约乘数')), tickSize: amount(row.tickSz, '价格步长'), quantityStep: amount(row.lotSz, '数量步长'),
         minQuantity: amount(row.minSz, '最小数量'), maxQuantity: amount(row.maxLmtSz, '限价最大数量'), maxMarketQuantity: amount(row.maxMktSz, '市价最大数量'),
@@ -377,7 +388,15 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         minNotional: '0',
       };
       if (isZero(fields.contractSize)) throw new ShapeError('合约面值无效');
-      const instrument: Instrument = { venue: 'okx', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', ...fields, catalogVersion: `ok-${createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 16)}` };
+      const instrument: Instrument = {
+        venue: 'okx',
+        symbol,
+        kind: 'linear-perpetual',
+        settleAsset: 'USDT',
+        ...fields,
+        catalogVersion: `ok-${createHash('sha256').update(JSON.stringify(assetClass ? [assetClass, fields] : fields)).digest('hex').slice(0, 16)}`,
+        ...(assetClass ? { assetClass } : {}),
+      };
       cacheBounded(rules, symbol, { instrument, expiresAt: now() + ruleTtlMs }, now(), pinnedReadSymbols);
       return { ...instrument };
     }),
@@ -540,7 +559,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
           } catch (error) {
             const msg = error instanceof Error ? error.message : '';
             if (error instanceof VenueError && error.kind === 'read-failed' && (
-              msg.includes('原生加密永续合约身份不符或即将下架')
+              msg.includes('原生永续合约身份不符或即将下架')
               || msg.includes('当前不可交易或不是 USDT 线性永续')
             )) {
               skippedSymbols.add(symbol);
@@ -552,11 +571,12 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         const positions: NativePositionRow[] = [];
         for (const item of matched) {
           if (skippedSymbols.has(item.symbol)) continue;
-          const contractSize = instruments.get(item.symbol)!.contractSize;
+          const inst = instruments.get(item.symbol)!;
+          const contractSize = inst.contractSize;
           const quantity = mul(item.contracts, contractSize);
           const markPrice = optionalPositiveCash(item.row.markPx, '标记价格');
           positions.push({
-            symbol: item.symbol, venueSymbol: item.instId, canonicalBase: item.rawBase, assetClass: 'crypto', tradableNative: true,
+            symbol: item.symbol, venueSymbol: item.instId, canonicalBase: item.rawBase, assetClass: inst.assetClass ?? 'crypto', tradableNative: true,
             side: item.side, quantity, contracts: item.contracts, contractSize,
             entryPrice: optionalPositiveCash(item.row.avgPx, '开仓均价'), markPrice,
             notional: markPrice ? mul(quantity, markPrice) : null,
@@ -584,18 +604,18 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         const isEquity = instCategory === '3' || (instCategory !== '1' && instCategory !== '2' && Boolean(eqTicker));
         const ctValCcy = typeof meta.ctValCcy === 'string' && meta.ctValCcy.trim() ? meta.ctValCcy.trim().toUpperCase() : '';
         const canonicalBase = isEquity ? (eqTicker ?? (ctValCcy || item.rawBase)) : item.rawBase;
-        const isTradableCrypto = !isEquity && isNativeSymbol(item.symbol)
-          && meta.instId === item.instId && meta.instType === 'SWAP' && meta.ctType === 'linear' && meta.settleCcy === 'USDT'
-          && meta.ctValCcy === item.rawBase && meta.state === 'live'
-          && (meta.instCategory === '1' || meta.instCategory === '2')
-          && meta.ruleType === 'normal'
-          && (meta.expTime === undefined || meta.expTime === '' || meta.expTime === '0' || meta.expTime === 0);
+        const tradableBase = meta.instId === item.instId && meta.instType === 'SWAP' && meta.ctType === 'linear' && meta.settleCcy === 'USDT'
+          && meta.ctValCcy === item.rawBase && meta.state === 'live';
+        const nativeClass = isNativeSymbol(item.symbol) && tradableBase ? okxNativeAssetClass(item.instId, item.symbol, meta) : null;
+        const tradableNative = isEquity
+          ? nativeClass === 'equity' && item.instId === `${canonicalBase}-USDT-SWAP`
+          : nativeClass === 'crypto';
         positions.push({
           symbol: `${canonicalBase}USDT`,
           venueSymbol: item.instId,
           canonicalBase,
-          assetClass: isEquity ? 'equity' : isTradableCrypto ? 'crypto' : 'other',
-          tradableNative: isTradableCrypto,
+          assetClass: isEquity ? 'equity' : tradableNative ? 'crypto' : 'other',
+          tradableNative,
           side: item.side, quantity, contracts: item.contracts, contractSize,
           entryPrice: optionalPositiveCash(item.row.avgPx, '开仓均价'), markPrice,
           notional: markPrice ? mul(quantity, markPrice) : null,

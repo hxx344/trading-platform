@@ -210,7 +210,7 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
     <header className="trading-panel-heading">
       <div>
         <h2 id="native-positions-title">相关套利仓位</h2>
-        <p>实时汇总加密与股票/ETF 永续持仓的跨所配对与单腿敞口（不含原油 CL/BZ 与金油 XAU 专用合约）· 1:1 加密原生配对支持一键带入平仓</p>
+        <p>实时汇总加密与股票/ETF 永续持仓的跨所配对与单腿敞口（不含原油 CL/BZ 与金油 XAU 专用合约）· 已核对 1:1 加密及股票/ETF 原生配对支持一键带入平仓</p>
       </div>
     </header>
     {accounts.length ? <>
@@ -242,8 +242,7 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
               const okxMismatch = hasOkxMarginMismatch(pair.long.venue, pair.long.accountMode, pair.long.marginMode)
                 || hasOkxMarginMismatch(pair.short.venue, pair.short.accountMode, pair.short.marginMode);
               const disabledReason = !pair.canCloseManually
-                ? pair.assetClass !== 'crypto' ? '股票/ETF 或非 1:1 加密原生合约仅展示持仓，暂不支持在此带入平仓'
-                  : !pair.tradableNative ? '非 1:1 加密原生可执行合约仅展示持仓，暂不支持在此带入平仓'
+                ? !pair.tradableNative ? '非已核对 1:1 可交易原生永续合约（如非同名股票或其它品类）仅展示持仓，暂不支持在此带入平仓'
                   : okxMismatch ? 'OKX 持仓保证金模式与账户配置不一致，请先到交易所核对'
                   : pair.ruleId ? '自动规则管理中，请先停止规则后再手动管理' : '同币同所存在运行中的自动规则或缺少账户绑定'
                 : stale ? '执行状态已过期，请等待连接恢复后再平仓'
@@ -638,7 +637,7 @@ function Ticket({
       <fieldset disabled={!!plan || busy}><legend className="visually-hidden">原生跨所委托参数</legend>
         <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => set('mode', value)} /></div>
         <div className="execution-row">
-          <label className="execution-choice">1:1 加密永续合约
+          <label className="execution-choice">1:1 原生永续合约
             <input
               type="text"
               list="native-spread-symbols"
@@ -647,7 +646,7 @@ function Ticket({
               spellCheck={false}
               maxLength={24}
               value={form.symbol}
-              placeholder="如 BTCUSDT / KAITO"
+              placeholder="如 BTCUSDT / INTC"
               onChange={event => set('symbol', event.target.value.toUpperCase().replace(/\s+/g, ''))}
               onBlur={() => {
                 const normalized = normalizeNativeSymbol(form.symbol);
@@ -685,7 +684,7 @@ function Ticket({
         {includesVar && <p className="muted">Variational 腿采用 OLP 询价成交（无 clientOrderId）：首腿支持保护价 IOC，对冲腿按市价成交。</p>}
         {unavailable && <p className="notice" role="status">{unavailable} {missingVar ? <button type="button" className="callout-action" onClick={onOpenVarSession}>展开配置 Var 会话</button> : null} {missingCex ? <a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a> : null}</p>}
         <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : '预览双腿委托'}</button>
-        {!validSymbol && <span role="status"> 请输入有效的 1:1 加密线性永续合约（如 BTCUSDT、ARBUSDT）。</span>}
+        {!validSymbol && <span role="status"> 请输入有效的 1:1 加密或股票/ETF 线性永续合约（如 BTCUSDT、INTCUSDT）。</span>}
         {form.longVenue === form.shortVenue && <span role="status"> 请选择两个不同交易所。</span>}
       </fieldset>
     </form>}
@@ -827,7 +826,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   }
   return <div className="trading-page oil-page">
     <header className="trading-panel-heading">
-      <div><h1>原生跨所套利</h1><p>使用各交易所执行账户交易 1:1 加密线性永续，支持 CEX 与 Variational 跨所价差详情。</p></div>
+      <div><h1>原生跨所套利</h1><p>使用各交易所执行账户交易 1:1 加密及已核对股票/ETF 线性永续，支持 CEX 与 Variational 跨所价差详情。</p></div>
       <div className="ns-head-actions">
         <button type="button" className="button secondary" disabled={refreshing || desk.status === 'offline'} onClick={() => void refreshPortfolio()}>
           <RefreshCw size={15} className={refreshing ? 'spin' : undefined} aria-hidden="true" />

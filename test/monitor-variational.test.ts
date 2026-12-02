@@ -298,7 +298,7 @@ test('传输：白名单外的地址、请求头与请求体不启动子进程�
   const rwa = (underlying: string, kind: string) => ({ underlying, instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind });
   const perp = (underlying: string, interval: unknown = 3600) => ({ underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC', funding_interval_s: interval });
   const refused: [unknown, unknown][] = [
-    [rwa('CL', 'fx'), '1'], [rwa('btc', 'commodity'), '1'], [rwa('BTC/USD', 'equity'), '1'], [rwa('A'.repeat(17), 'equity'), '1'],
+    [rwa('CL', 'fx'), '1'], [rwa('SPX', 'index'), '1'], [rwa('btc', 'commodity'), '1'], [rwa('BTC/USD', 'equity'), '1'], [rwa('A'.repeat(17), 'equity'), '1'],
     [{ ...rwa('CL', 'commodity'), extra: 1 }, '1'], [{ ...rwa('CL', 'commodity'), settlement_asset: 'USDT' }, '1'], [{ ...rwa('CL', 'commodity'), instrument_type: 'spot' }, '1'],
     [perp('BTC', 28800), '1'], [perp('BTC', '3600'), '1'], [{ ...perp('BTC'), kind: 'equity' }, '1'], [{ ...rwa('AAPL', 'equity'), funding_interval_s: 3600 }, '1'],
     [rwa('CL', 'commodity'), '0'], [rwa('CL', 'commodity'), '0.0'], [rwa('CL', 'commodity'), '-1'], [rwa('CL', 'commodity'), '1e3'], [rwa('CL', 'commodity'), 1],
@@ -306,7 +306,7 @@ test('传输：白名单外的地址、请求头与请求体不启动子进程�
   ];
   for (const [instrument, qty] of refused) await assert.rejects(post(instrument, qty), /不支持的 Variational 数据请求/, JSON.stringify([instrument, qty]));
   assert.equal(ok.calls.length, 1, '无效请求不启动子进程');
-  const accepted: [Record<string, unknown>, string][] = [[rwa('CL', 'commodity'), '1'], [rwa('AAPL', 'equity'), '5.25'], [perp('BTC'), '0.01538'], [perp('1000PEPE'), '8100000']];
+  const accepted: [Record<string, unknown>, string][] = [[rwa('CL', 'commodity'), '1'], [rwa('AAPL', 'equity'), '5.25'], [rwa('QQQ', 'etf'), '2.5'], [perp('BTC'), '0.01538'], [perp('1000PEPE'), '8100000']];
   for (const [index, [instrument, qty]] of accepted.entries()) {
     await post(instrument, qty);
     const sent = JSON.parse(ok.calls[index + 1]!.input);
@@ -387,9 +387,10 @@ test('传输脚本：真实 python3 对询价请求体的判断与 TS 一侧一�
   const perp = (underlying: string, interval: unknown = 3600) => ({ underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC', funding_interval_s: interval });
   const cases: { body: unknown; ok: boolean }[] = [
     { body: { instrument: rwa('CL', 'commodity'), qty: '1' }, ok: true }, { body: { instrument: rwa('AAPL', 'equity'), qty: '5.25' }, ok: true },
+    { body: { instrument: rwa('QQQ', 'etf'), qty: '2.5' }, ok: true },
     { body: { instrument: perp('BTC'), qty: '0.01538' }, ok: true }, { body: { instrument: perp('1000PEPE'), qty: '8100000' }, ok: true },
     ...[
-      { instrument: rwa('CL', 'fx'), qty: '1' }, { instrument: rwa('btc', 'commodity'), qty: '1' }, { instrument: rwa('BTC/USD', 'equity'), qty: '1' },
+      { instrument: rwa('CL', 'fx'), qty: '1' }, { instrument: rwa('SPX', 'index'), qty: '1' }, { instrument: rwa('btc', 'commodity'), qty: '1' }, { instrument: rwa('BTC/USD', 'equity'), qty: '1' },
       { instrument: { ...rwa('CL', 'commodity'), extra: 1 }, qty: '1' }, { instrument: { ...rwa('CL', 'commodity'), settlement_asset: 'USDT' }, qty: '1' },
       { instrument: perp('BTC', 28800), qty: '1' }, { instrument: perp('BTC', '3600'), qty: '1' }, { instrument: perp('BTC', true), qty: '1' }, { instrument: perp('BTC', 3600.5), qty: '1' },
       { instrument: { ...perp('BTC'), kind: 'equity' }, qty: '1' }, { instrument: rwa('CL', 'commodity'), qty: '0' }, { instrument: rwa('CL', 'commodity'), qty: '0.0' },

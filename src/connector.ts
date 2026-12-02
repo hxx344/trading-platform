@@ -186,12 +186,15 @@ export interface PlaceOptions extends SendOptions {
   positionMode?: 'one-way' | 'hedge';
   /** Return an asynchronous create's receipt before its first status query, so the executor can save the venue ID. */
   ackOnly?: boolean;
+  /** Planned leg's resolved asset class, keeping L084 fallback within the planned contract family. */
+  expectedAssetClass?: 'crypto' | 'equity';
 }
 export interface OrderLookupOptions extends CallOptions {
   /** Use the mode that the original order was prepared for, including after a takeover. */
   positionMode?: 'one-way' | 'hedge';
   /** A known venue ID is the lookup/cancel target. The returned order must still match the original client ID. */
   remoteId?: string | null;
+  expectedAssetClass?: 'crypto' | 'equity';
 }
 
 export interface QuoteOptions extends CallOptions {
@@ -251,7 +254,7 @@ export interface VenueConnector {
 /** One open position as the venue values it; unrealizedPnl in USDT, signed (a gain is positive). */
 export interface PnlPosition { symbol: string; side: PositionSide; quantity: string; entryPrice: string | null; markPrice: string | null; unrealizedPnl: string }
 export interface PnlSnapshot { venue: Venue; accountId: string; positions: PnlPosition[]; receivedAt: number }
-/** Broad asset classification for portfolio position display; order execution remains crypto-only. */
+/** Broad asset classification for portfolio position display; native execution allows verified 1:1 crypto and equity/ETF pairs within the same assetClass. */
 export type NativePositionAssetClass = 'crypto' | 'equity' | 'other';
 /** One open perpetual position normalized to base-coin quantity for the native cross-exchange desk. */
 export interface NativePositionRow {
@@ -261,7 +264,7 @@ export interface NativePositionRow {
   /** Shared canonical ticker used for cross-venue pairing within the same assetClass. */
   canonicalBase?: string;
   assetClass?: NativePositionAssetClass;
-  /** True only when the contract passed the venue's 1:1 crypto native execution eligibility checks. */
+  /** True only when the contract passed the venue's 1:1 crypto or equity/ETF native execution eligibility checks. */
   tradableNative?: boolean;
   side: PositionSide;
   quantity: string;

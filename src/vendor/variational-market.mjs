@@ -222,6 +222,7 @@ export async function requestVariational(path, token, { fetcher, body, signal, a
       throw Object.assign(Error('Variational 数据请求失败。'), {
         rejected: token !== null && !challenged && response.status === 401 && response.headers.get('x-omni-auth') === 'r',
         blocked: challenged || response.status === 403,
+        httpStatus: response.status,
       });
     }
     return await readBoundedJson(response);
@@ -286,7 +287,8 @@ export function variationalRequestError(error) {
   const invalidReply = Boolean(error && typeof error === 'object' && 'invalidReply' in error && error.invalidReply === true);
   const missingRuntime = Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'VARIATIONAL_PYTHON_MISSING');
   const timedOut = Boolean(error && typeof error === 'object' && 'name' in error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
-  return Object.assign(Error(rejected ? 'Variational 未通过会话认证，请更新 token。' : blocked ? '服务器访问 Variational 被拦截，请稍后重试；这不代表 token 已过期。' : invalidReply ? 'Variational 未返回有效的新 token。' : missingRuntime ? 'Variational 请求需要 Python 3，请重新运行一键部署或安装 Python 3。' : timedOut ? 'Variational 请求超时，请稍后重试。' : 'Variational 暂不可用，请稍后重试。'), { rejected, blocked, status: rejected ? 400 : 502, variational: true });
+  const httpStatus = error && typeof error === 'object' && 'httpStatus' in error && Number.isInteger(error.httpStatus) ? error.httpStatus : undefined;
+  return Object.assign(Error(rejected ? 'Variational 未通过会话认证，请更新 token。' : blocked ? '服务器访问 Variational 被拦截，请稍后重试；这不代表 token 已过期。' : invalidReply ? 'Variational 未返回有效的新 token。' : missingRuntime ? 'Variational 请求需要 Python 3，请重新运行一键部署或安装 Python 3。' : timedOut ? 'Variational 请求超时，请稍后重试。' : 'Variational 暂不可用，请稍后重试。'), { rejected, blocked, status: rejected ? 400 : 502, ...(httpStatus !== undefined ? { httpStatus } : {}), variational: true });
 }
 
 /** Calls POST /api/auth/refresh with vr-ll-token (and optional current vr-token / connected address). */

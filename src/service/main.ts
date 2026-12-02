@@ -401,6 +401,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         category: detail.listing.category,
         fundingIntervalS: detail.listing.fundingIntervalS,
         markPrice: detail.livePrice.markPrice ?? detail.listing.markPrice,
+        confirmedRwaKind: detail.confirmedRwaKind ?? null,
       } : null;
     },
   });
@@ -602,7 +603,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
           remove: body => variationalSession.remove(body),
         },
         symbols: () => {
-          const bases = varScreener?.feed?.cryptoBases() ?? [...NATIVE_BASES];
+          const bases = varScreener?.feed?.nativeBases() ?? [...NATIVE_BASES];
           return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: varScreener?.feed ? 'var-screener' : 'static' };
         },
         details: (input, signal) => nativeDetails(input, signal),

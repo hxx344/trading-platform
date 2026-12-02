@@ -29,24 +29,45 @@ test('原生机会保留两所真实合约与方向，排除别名、倍数和�
   for (const change of [{ exchange: 'gate' }, { multiplier: 1000 }, { symbol: 'BTCPUSDT' }, { comparable: false }, { quoteCurrency: 'USDC' }, { delisting: true }]) {
     assert.equal(nativeOpportunity({ ...row, short: { ...short, ...change } }), null);
   }
+  assert.equal(nativeOpportunity({ base: 'EQUITY:INTC', long: { exchange: 'binance', symbol: 'INTCUSDT', base: 'EQUITY:INTC', rawBase: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'okx', symbol: 'INTC-USDT-SWAP', base: 'EQUITY:INTC', rawBase: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' } }), '#/native-spread/INTCUSDT/binance/okx');
+  assert.equal(nativeOpportunity({ base: 'EQUITY:AMD', long: { exchange: 'binance', symbol: 'AMDUSDT', base: 'EQUITY:AMD', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'bybit', symbol: 'AMDSTOCKUSDT', base: 'EQUITY:AMD', quoteCurrency: 'USDT', assetClass: 'equity' } }), null);
+  assert.equal(nativeOpportunity({ base: 'INTC', long: { exchange: 'binance', symbol: 'INTCUSDT', base: 'INTC', quoteCurrency: 'USDT', assetClass: 'equity' }, short: { exchange: 'bybit', symbol: 'INTCUSDT', base: 'INTC', quoteCurrency: 'USDT', assetClass: 'crypto' } }), null);
   assert.deepEqual(nativePair('KAITOUSDT', 'binance', 'variational'), { symbol: 'KAITOUSDT', longVenue: 'binance', shortVenue: 'variational' });
   assert.equal(nativePair('1000PEPEUSDT', 'binance', 'variational'), null);
 });
 
 test('prepareNativeSpreadImport 支持主流与动态 USDT 永续合约并保留方向', () => {
-  for (const [base, longEx, longSym, shortEx, shortSym] of [
-    ['BTC', 'okx', 'BTC-USDT-SWAP', 'binance', 'BTCUSDT'],
-    ['ARB', 'binance', 'ARBUSDT', 'okx', 'ARB-USDT-SWAP'],
-    ['HYPE', 'bybit', 'HYPEUSDT', 'binance', 'HYPEUSDT'],
-    ['1INCH', 'okx', '1INCH-USDT-SWAP', 'bybit', '1INCHUSDT'],
+  for (const [base, longEx, longSym, shortEx, shortSym, extra] of [
+    ['BTC', 'okx', 'BTC-USDT-SWAP', 'binance', 'BTCUSDT', {}],
+    ['ARB', 'binance', 'ARBUSDT', 'okx', 'ARB-USDT-SWAP', {}],
+    ['HYPE', 'bybit', 'HYPEUSDT', 'binance', 'HYPEUSDT', {}],
+    ['1INCH', 'okx', '1INCH-USDT-SWAP', 'bybit', '1INCHUSDT', {}],
+    ['EQUITY:INTC', 'binance', 'INTCUSDT', 'bybit', 'INTCUSDT', { assetClass: 'equity', rawBase: 'INTC' }],
+    ['INTC', 'okx', 'INTC-USDT-SWAP', 'binance', 'INTCUSDT', { assetClass: 'equity', rawBase: 'INTC' }],
   ]) {
-    const row = spreadRow(quote(longEx, longSym, { base }), quote(shortEx, shortSym, { base }));
+    const row = spreadRow(quote(longEx, longSym, { base, ...extra }), quote(shortEx, shortSym, { base, ...extra }));
     const res = prepare(row);
+    const ticker = base.startsWith('EQUITY:') ? base.slice(7) : base;
     assert.equal(res.reason, null, base);
-    assert.deepEqual(res.pair, { symbol: `${base}USDT`, longVenue: longEx, shortVenue: shortEx });
-    assert.equal(res.href, `#/native-spread/${base}USDT/${longEx}/${shortEx}`);
+    assert.deepEqual(res.pair, { symbol: `${ticker}USDT`, longVenue: longEx, shortVenue: shortEx });
+    assert.equal(res.href, `#/native-spread/${ticker}USDT/${longEx}/${shortEx}`);
     assert.deepEqual(parseRoute(res.href), { page: 'native-spread', pair: res.pair });
   }
+  const crossClass = spreadRow(
+    quote('binance', 'INTCUSDT', { base: 'INTC', assetClass: 'equity' }),
+    quote('bybit', 'INTCUSDT', { base: 'INTC', assetClass: 'crypto' }),
+  );
+  assert.match(prepare(crossClass).reason, /资产类别不一致/);
+  const nonOneToOneEquity = spreadRow(
+    quote('binance', 'AMDUSDT', { base: 'EQUITY:AMD', assetClass: 'equity', rawBase: 'AMD' }),
+    quote('bybit', 'AMDSTOCKUSDT', { base: 'EQUITY:AMD', assetClass: 'equity', rawBase: 'AMD' }),
+  );
+  assert.ok(prepare(nonOneToOneEquity).reason);
+  const cryptoWithEquityPrefix = spreadRow(
+    quote('binance', 'ARBUSDT', { base: 'EQUITY:ARB', assetClass: 'crypto', rawBase: 'ARB' }),
+    quote('bybit', 'ARBUSDT', { base: 'EQUITY:ARB', assetClass: 'crypto', rawBase: 'ARB' }),
+  );
+  assert.ok(prepare(cryptoWithEquityPrefix).reason);
 });
 
 test('prepareNativeSpreadImport 拒绝未配置账户、非原生所、专用合约、倍率、别名、非USDT及过期行情', () => {
@@ -118,7 +139,7 @@ test('路由解析和表单构建支持动态 USDT 永续合约并拒绝保留�
   assert.equal(ticket.automation, undefined);
 });
 
-test('Var 筛选跳转链接：仅限 1:1 加密永续（不限资金费周期）并按资费差优先定多空方向', () => {
+test('Var 筛选跳转链接：支持 1:1 加密与已核对 1:1 股票/ETF 永续，排除无匹配外所/非同名/未核对标的', () => {
   const baseItem = {
     symbol: 'KAITO',
     category: 'crypto',
@@ -146,7 +167,27 @@ test('Var 筛选跳转链接：仅限 1:1 加密永续（不限资金费周期�
   }), '#/native-spread/WIFUSDT/variational/okx');
   assert.equal(varScreenerNativeHref({ ...baseItem, fundingIntervalS: null }), '#/native-spread/KAITOUSDT/variational/okx');
   assert.equal(varScreenerNativeHref(baseItem, 'gate'), null);
-  assert.equal(varScreenerNativeHref({ ...baseItem, category: 'equity' }), null);
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    symbol: 'INTC',
+    category: 'equity',
+    fundingIntervalS: 28800,
+    fundingAnnualized: 0.02,
+    externalFunding: [{ venue: 'binance', symbol: 'INTCUSDT', annualized: 0.1, rate: 0.00009, intervalHours: 8, nextAt: null }],
+  }), '#/native-spread/INTCUSDT/variational/binance');
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    symbol: 'EIDO',
+    category: 'etf',
+    fundingIntervalS: 28800,
+    fundingAnnualized: 0.05,
+    externalFunding: [{ venue: 'okx', symbol: 'EIDO-USDT-SWAP', annualized: 0.01, rate: 0.00001, intervalHours: 8, nextAt: null }],
+  }), '#/native-spread/EIDOUSDT/okx/variational');
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'INTC', category: 'equity', externalFunding: [] }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'AMD', category: 'equity', externalFunding: [{ venue: 'bybit', symbol: 'AMDSTOCKUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'FAKEEQ', category: 'equity', externalFunding: [{ venue: 'binance', symbol: 'FAKEEQUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'XAU', category: 'commodity' }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'US500', category: 'index' }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, contractType: 'swap' }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: '1000PEPE', externalFunding: [{ venue: 'binance', symbol: '1000PEPEUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'CL' }), null);

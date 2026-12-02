@@ -402,22 +402,39 @@ test('三所连接器拒绝非加密/盘前/下架动态合约、保留专用合
     bnValid('NVDAUSDT', { underlyingSubType: undefined }),
     bnValid('NVDAUSDT', { deliveryDate: 1_800_100_000_000 }),
     bnValid('NVDAUSDT', { deliveryDate: undefined }),
+    bn.symbolInfo({ symbol: 'ARBUSDT', baseAsset: 'ARB', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'COMMODITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['Pre-Market'], deliveryDate: 4_133_404_800_000 }),
   ]) {
     const a = new bn.FakeBinance();
     a.info = [badBn, bn.symbolInfo({ symbol: 'CLUSDT', contractType: 'TRADIFI_PERPETUAL' })];
     const conn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: a.fetch, now: nowFn(() => a.clock) });
-    await assert.rejects(conn.instrument('NVDAUSDT', { signal }));
+    await assert.rejects(conn.instrument(String((badBn as { symbol: string }).symbol), { signal }));
     assert.equal((await conn.instrument('CLUSDT', { signal })).symbol, 'CLUSDT');
     const readsBefore = a.count('GET /fapi/v1/exchangeInfo');
     a.clock += 60_000;
     await conn.instrument('CLUSDT', { signal });
     assert.equal(a.count('GET /fapi/v1/exchangeInfo'), readsBefore + 1);
   }
+  const bnEqFake = new bn.FakeBinance();
+  bnEqFake.info = [
+    bn.symbolInfo({ symbol: 'INTCUSDT', baseAsset: 'INTC', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'XIAOMIUSDT', baseAsset: 'XIAOMI', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'HK_EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+  ];
+  const bnEqConn = createBinanceConnector({
+    nativeSpreads: true,
+    credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }),
+    fetchImpl: bnEqFake.fetch,
+    now: () => bn.NOW,
+  });
+  assert.equal((await bnEqConn.instrument('INTCUSDT', { signal })).assetClass, 'equity');
+  assert.equal((await bnEqConn.instrument('XIAOMIUSDT', { signal })).assetClass, 'equity');
 
   for (const badBy of [
     by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA' }),
-    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'stock', isPreListing: false, deliveryTime: '0' }),
-    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'xstocks', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'WRONG', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'xstocks', marketRegion: 'US', underlyingTicker: 'NVDA', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'AMDSTOCKUSDT', baseCoin: 'AMD', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'AMD', isPreListing: false, deliveryTime: '0' }),
     by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: true, deliveryTime: '0' }),
     by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: false, deliveryTime: '1800100000000' }),
     by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: '', isPreListing: false, deliveryTime: '0', marketRegion: 'US' }),
@@ -426,34 +443,46 @@ test('三所连接器拒绝非加密/盘前/下架动态合约、保留专用合
     const b = new by.FakeBybit();
     b.instruments = [badBy, by.instrumentRow()];
     const conn = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: nowFn(() => b.clock) });
-    await assert.rejects(conn.instrument('NVDAUSDT', { signal }));
+    await assert.rejects(conn.instrument(String((badBy as { symbol: string }).symbol), { signal }));
     assert.equal((await conn.instrument('CLUSDT', { signal })).symbol, 'CLUSDT');
   }
   const bInno = new by.FakeBybit();
-  bInno.instruments = [by.instrumentRow({ symbol: 'ARBUSDT', baseCoin: 'ARB', symbolType: 'innovation', isPreListing: false, deliveryTime: '0' })];
+  bInno.instruments = [
+    by.instrumentRow({ symbol: 'ARBUSDT', baseCoin: 'ARB', symbolType: 'innovation', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'INTCUSDT', baseCoin: 'INTC', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'INTC', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'QQQUSDT', baseCoin: 'QQQ', symbolType: 'ETF', marketRegion: 'US', underlyingTicker: 'QQQ', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'XIAOMIUSDT', baseCoin: 'XIAOMI', symbolType: 'stock', marketRegion: 'HK', underlyingTicker: '01810', isPreListing: false, deliveryTime: '0' }),
+  ];
   const byInnoConn = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: bInno.fetch, now: () => bInno.clock });
-  assert.equal((await byInnoConn.instrument('ARBUSDT', { signal })).symbol, 'ARBUSDT');
+  assert.equal((await byInnoConn.instrument('ARBUSDT', { signal })).assetClass, 'crypto');
+  assert.equal((await byInnoConn.instrument('INTCUSDT', { signal })).assetClass, 'equity');
+  assert.equal((await byInnoConn.instrument('QQQUSDT', { signal })).assetClass, 'equity');
+  assert.equal((await byInnoConn.instrument('XIAOMIUSDT', { signal })).assetClass, 'equity');
 
-  for (const badOk of [
-    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA' }),
-    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '3', ruleType: 'normal', expTime: '' }),
-    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '4', ruleType: 'normal', expTime: '' }),
-    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '1', ruleType: 'pre_market', expTime: '' }),
-    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '1', ruleType: 'normal', expTime: '1800100000000' }),
-  ]) {
+  for (const [reqSym, badOk] of [
+    ['NVDAUSDT', ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA' })],
+    ['FAKEEQUSDT', ok.instrumentRow('FAKEEQ-USDT-SWAP', { ctValCcy: 'FAKEEQ', instCategory: '3', ruleType: 'normal', expTime: '' })],
+    ['NVDAUSDT', ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '3', ctMult: '2', ruleType: 'normal', expTime: '' })],
+    ['BRKBUSDT', ok.instrumentRow('BRKB-USDT-SWAP', { ctValCcy: 'BRKB', instCategory: '3', ruleType: 'normal', expTime: '' })],
+    ['NVDAUSDT', ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '4', ruleType: 'normal', expTime: '' })],
+    ['NVDAUSDT', ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '3', ruleType: 'pre_market', expTime: '' })],
+    ['NVDAUSDT', ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', instCategory: '1', ruleType: 'normal', expTime: '1800100000000' })],
+  ] as const) {
     const c = new ok.FakeOkx();
     c.instruments = [badOk, ok.instrumentRow('CL-USDT-SWAP')];
     const conn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock, billSpacingMs: 0 });
-    await assert.rejects(conn.instrument('NVDAUSDT', { signal }));
+    await assert.rejects(conn.instrument(reqSym, { signal }));
     assert.equal((await conn.instrument('CLUSDT', { signal })).symbol, 'CLUSDT');
   }
   const cCat2 = new ok.FakeOkx();
   cCat2.instruments = [
     ok.instrumentRow('ARB-USDT-SWAP', { ctValCcy: 'ARB', instCategory: '2', ruleType: 'normal', expTime: '' }),
-    ok.instrumentRow('CL-USDT-SWAP'),
+    ok.instrumentRow('INTC-USDT-SWAP', { ctValCcy: 'INTC', instCategory: '3', ruleType: 'normal', ctMult: '1', expTime: '' }),
+    ok.instrumentRow('CLUSDT'.replace('USDT', '-USDT-SWAP')),
   ];
   const okxConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: cCat2.fetch, now: () => cCat2.clock, billSpacingMs: 0 });
-  assert.equal((await okxConn.instrument('ARBUSDT', { signal })).symbol, 'ARBUSDT');
+  assert.equal((await okxConn.instrument('ARBUSDT', { signal })).assetClass, 'crypto');
+  assert.equal((await okxConn.instrument('INTCUSDT', { signal })).assetClass, 'equity');
   await assert.rejects(okxConn.ledger!(ok.binding(), 'ARBUSDT', { from: ok.NOW - 60_000, to: ok.NOW }, { signal }), /合约或时间窗无效/);
   assert.deepEqual(await okxConn.ledger!(ok.binding(), 'CLUSDT', { from: ok.NOW - 60_000, to: ok.NOW }, { signal }), []);
 
@@ -808,10 +837,13 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
   let marketCalls = 0;
   let btcIntervalS = 28_800;
   let statsMode: 'ok' | '500' | 'malformed' = 'ok';
-  const positions: { underlying: string; qty: string }[] = [];
+  const positions: { underlying: string; instrumentType: 'perpetual_future' | 'perpetual_rwa_future'; kind?: 'equity' | 'etf'; qty: string }[] = [];
+  const ordersById = new Map<string, Record<string, unknown>>();
+  let spcxIndicativeRetries = 0;
 
   const varFetch = async (url: string, init: RequestInit = {}) => {
-    const p = new URL(url).pathname;
+    const parsed = new URL(url);
+    const p = parsed.pathname;
     if (p === '/api/me') {
       return new Response(JSON.stringify({ token: tok, address: addr }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -819,43 +851,82 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       const body = JSON.parse(String(init.body ?? '{}')) as { instrument: Record<string, unknown>; qty: string };
       seenInstruments.push(body.instrument);
       const underlying = String(body.instrument.underlying);
-      const price = underlying === 'BTC' ? '60000' : '0.14';
-      const bid = underlying === 'BTC' ? '59990' : '0.139';
-      const ask = underlying === 'BTC' ? '60010' : '0.141';
+      if (underlying === 'SPCX' && body.instrument.kind === 'etf') {
+        spcxIndicativeRetries++;
+        return new Response(JSON.stringify({ error: 'unsupported kind etf' }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      if (underlying === 'QNT' && body.instrument.instrument_type === 'perpetual_rwa_future') {
+        return new Response(JSON.stringify({ error: 'not an rwa contract' }), { status: 404, headers: { 'content-type': 'application/json' } });
+      }
+      const [price, bid, ask] = underlying === 'BTC'
+        ? ['60000', '59990', '60010']
+        : underlying === 'INTC'
+          ? ['59.12', '59.10', '59.14']
+          : underlying === 'QQQ'
+            ? ['520.2', '520.1', '520.3']
+            : underlying === 'SPCX'
+              ? ['26.0', '25.9', '26.1']
+              : underlying === 'QNT'
+                ? ['100', '99.9', '100.1']
+                : ['0.14', '0.139', '0.141'];
+      const step = ['INTC', 'QQQ', 'SPCX'].includes(underlying) ? '0.1' : '0.001';
       return new Response(JSON.stringify({
-        quote_id: `q-iv-${seenInstruments.length}`,
+        quote_id: `q-iv-${seenInstruments.length}:${underlying}`,
         instrument: body.instrument,
         qty: body.qty,
         bid,
         ask,
         mark_price: price,
         timestamp: new Date(now).toISOString(),
-        qty_limits: { bid: { min_qty: '0.001', max_qty: '100', min_qty_tick: '0.001' }, ask: { min_qty: '0.001', max_qty: '100', min_qty_tick: '0.001' } },
+        qty_limits: { bid: { min_qty: step, max_qty: '100', min_qty_tick: step }, ask: { min_qty: step, max_qty: '100', min_qty_tick: step } },
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (p === '/api/orders/new/market') {
       marketCalls++;
-      const body = JSON.parse(String(init.body ?? '{}')) as { side: 'buy' | 'sell'; is_reduce_only: boolean };
-      const delta = body.side === 'buy' ? 0.1 : -0.1;
-      const existing = positions.find(item => item.underlying === 'BTC');
-      if (existing) existing.qty = String(Number(existing.qty) + delta);
-      else positions.push({ underlying: 'BTC', qty: String(delta) });
-      return new Response(JSON.stringify({
-        rfq_id: `rfq-iv-${marketCalls}`,
+      const body = JSON.parse(String(init.body ?? '{}')) as { quote_id: string; side: 'buy' | 'sell'; is_reduce_only: boolean };
+      const underlying = body.quote_id.split(':')[1] ?? 'BTC';
+      const isRwa = ['INTC', 'QQQ', 'SPCX'].includes(underlying);
+      const qtyDelta = underlying === 'INTC' ? (body.side === 'buy' ? 20 : -20) : (body.side === 'buy' ? 0.1 : -0.1);
+      const qtyStr = underlying === 'INTC' ? '20' : '0.1';
+      const instrument = isRwa
+        ? { underlying, instrument_type: 'perpetual_rwa_future' as const, settlement_asset: 'USDC', kind: (underlying === 'QQQ' ? 'etf' : 'equity') as 'equity' | 'etf' }
+        : { underlying, instrument_type: 'perpetual_future' as const, settlement_asset: 'USDC', funding_interval_s: 3600 };
+      const existing = positions.find(item => item.underlying === underlying);
+      if (existing) existing.qty = String(Number(existing.qty) + qtyDelta);
+      else positions.push({ underlying, instrumentType: instrument.instrument_type, kind: 'kind' in instrument ? instrument.kind : undefined, qty: String(qtyDelta) });
+      const rfqId = `rfq-iv-${marketCalls}`;
+      const row = {
+        rfq_id: rfqId,
+        instrument,
         side: body.side,
-        qty: '0.1',
-        filled_qty: '0.1',
-        execution_price: body.side === 'buy' ? '60010' : '59990',
+        qty: qtyStr,
+        filled_qty: qtyStr,
+        execution_price: underlying === 'INTC' ? (body.side === 'buy' ? '59.14' : '59.10') : (body.side === 'buy' ? '60010' : '59990'),
         status: 'cleared',
         updated_at: new Date(now).toISOString(),
-      }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      ordersById.set(rfqId, row);
+      return new Response(JSON.stringify(row), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (p === '/api/positions') {
       return new Response(JSON.stringify(positions.filter(item => Math.abs(Number(item.qty)) > 1e-12).map(item => ({
-        position_info: { instrument: { underlying: item.underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: item.qty },
+        position_info: {
+          instrument: {
+            underlying: item.underlying,
+            instrument_type: item.instrumentType,
+            ...(item.kind ? { kind: item.kind } : {}),
+            settlement_asset: 'USDC',
+          },
+          qty: item.qty,
+        },
       }))), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (p === '/api/orders/v2') {
+      const rfqId = parsed.searchParams.get('rfq_id');
+      if (rfqId) {
+        const hit = ordersById.get(rfqId);
+        return new Response(JSON.stringify(hit ? [hit] : []), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
       return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response('{}', { status: 404 });
@@ -869,8 +940,13 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       listings: [
         { ticker: 'BTC-PERP', contract_type: 'perpetual', name: 'Bitcoin', mark_price: '60000', funding: { interval_seconds: btcIntervalS, next: { annualized_rate: '0.1095' } } },
         { ticker: 'WIF-PERP', contract_type: 'perpetual', name: 'dogwifhat', mark_price: '0.14', funding: { interval_seconds: 14_400, next: { annualized_rate: '0.1095' } } },
+        { ticker: 'QNT-PERP', contract_type: 'perpetual', name: 'Quant', mark_price: '100', funding: { interval_seconds: 28_800, next: { annualized_rate: '0.05' } } },
+        { ticker: 'INTC-PERP', contract_type: 'perpetual', name: 'Intel Corporation', mark_price: '59.12', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
         { ticker: 'AAPL-PERP', contract_type: 'perpetual', name: 'Apple Inc.', mark_price: '230', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
-        { ticker: 'EIDO-PERP', contract_type: 'perpetual', name: 'iShares ETF', mark_price: '11', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'EIDO-PERP', contract_type: 'perpetual', name: 'iShares MSCI Indonesia ETF', mark_price: '11', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'QQQ-PERP', contract_type: 'perpetual', name: 'Invesco QQQ Trust', mark_price: '520.2', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'SPCX-PERP', contract_type: 'perpetual', name: 'SPAC and New Issue ETF', mark_price: '26', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'FAKEEQ-PERP', contract_type: 'perpetual', name: 'Fake Equity Inc.', mark_price: '45', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
         { ticker: 'US500-PERP', contract_type: 'perpetual', name: 'US 500 Index', mark_price: '6000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
         { ticker: 'GOLD-SWAP', contract_type: 'swap', name: 'Gold Swap', mark_price: '3600', funding: { interval_seconds: 86_400, next: { annualized_rate: '0.02' } } },
         { ticker: 'FOOSWAP-SWAP', contract_type: 'swap', name: 'Foo Crypto Swap', mark_price: '12', funding: { interval_seconds: 86_400, next: { annualized_rate: '0.02' } } },
@@ -886,9 +962,14 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
   fakeBn.info = [
     bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 }),
     bn.symbolInfo({ symbol: 'WIFUSDT', baseAsset: 'WIF', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'INTCUSDT', baseAsset: 'INTC', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
   ];
   const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
-    ? bn.json({ lastUpdateId: 1027024, symbol: 'BTCUSDT', bidPrice: '60020', bidQty: '5', askPrice: '60030', askQty: '5', time: now - 200 })
+    ? (() => {
+        const sym = new URL(String(url)).searchParams.get('symbol') ?? 'BTCUSDT';
+        const isIntc = sym === 'INTCUSDT';
+        return bn.json({ lastUpdateId: 1027024, symbol: sym, bidPrice: isIntc ? '59.13' : '60020', bidQty: '100', askPrice: isIntc ? '59.15' : '60030', askQty: '100', time: now - 200 });
+      })()
     : fakeBn.fetch(String(url), init ?? {});
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
@@ -932,20 +1013,57 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     const closeJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(closePlan.id), SESSION).job.id);
     assert.equal(closeJob.status, 'completed');
 
-    // 3. Sent indicative instruments strictly keep funding_interval_s = 3600
-    assert.ok(seenInstruments.length >= 2);
-    for (const inst of seenInstruments) {
+    // 3. Sent crypto indicative instruments keep funding_interval_s = 3600
+    const cryptoInsts = seenInstruments.filter(inst => (inst as { underlying?: string }).underlying === 'BTC');
+    assert.ok(cryptoInsts.length >= 2);
+    for (const inst of cryptoInsts) {
       assert.deepEqual(Object.keys(inst as object).sort(), ['funding_interval_s', 'instrument_type', 'settlement_asset', 'underlying']);
       assert.equal((inst as { funding_interval_s: number }).funding_interval_s, 3600);
       assert.equal((inst as { instrument_type: string }).instrument_type, 'perpetual_future');
       assert.equal((inst as { settlement_asset: string }).settlement_asset, 'USDC');
     }
 
-    // 4. Reject equity, etf, index, swap (both commodity and crypto-named), >16-char base, and unlisted across instrument/quote/place (both open and reduceOnly)
-    const rejectedNonCrypto = ['AAPLUSDT', 'EIDOUSDT', 'US500USDT', 'GOLDUSDT', 'FOOSWAPUSDT'];
-    for (const sym of rejectedNonCrypto) {
-      await assert.rejects(varConn.instrument(sym, { signal: ac.signal }), /不是 Variational 加密永续合约/);
-      await assert.rejects(varConn.quote(sym, { signal: ac.signal }), /不是 Variational 加密永续合约/);
+    // 3b. Verified 1:1 equity (INTC) & ETF (QQQ) E2E open/close + query; SPCX 400 retry once (etf -> equity) and cache
+    const intcInst = await varConn.instrument('INTCUSDT', { signal: ac.signal });
+    assert.equal(intcInst.assetClass, 'equity');
+    const qqqQuote = await varConn.quote('QQQUSDT', { signal: ac.signal });
+    assert.equal(qqqQuote.bid, '520.1');
+    const spcxQ1 = await varConn.quote('SPCXUSDT', { signal: ac.signal });
+    const spcxQ2 = await varConn.quote('SPCXUSDT', { signal: ac.signal });
+    assert.equal(spcxQ1.bid, '25.9');
+    assert.equal(spcxQ2.bid, '25.9');
+    assert.equal(spcxIndicativeRetries, 1, 'SPCX 应只在首次 400 时按 equity 重试一次并缓存');
+
+    const intcOpenPlan = await ex.nativePreview({ symbol: 'INTCUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'open', quantity: '20', slippageBps: 20 }, SESSION);
+    assert.equal(intcOpenPlan.legs[0]!.symbol, 'INTCUSDT');
+    const intcOpenJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(intcOpenPlan.id), SESSION).job.id);
+    assert.equal(intcOpenJob.status, 'completed');
+    const intcAcc = await varConn.account(varBinding, ['INTCUSDT'], { signal: ac.signal });
+    assert.equal(intcAcc.positions.some(p => p.symbol === 'INTCUSDT' && p.side === 'long' && p.quantity === '20'), true);
+    const intcClosePlan = await ex.nativePreview({ symbol: 'INTCUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'close', quantity: '20', slippageBps: 20 }, SESSION);
+    assert.equal(intcClosePlan.legs[0]!.reduceOnly, true);
+    const intcCloseJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(intcClosePlan.id), SESSION).job.id);
+    assert.equal(intcCloseJob.status, 'completed');
+
+    // Cross-asset mismatch (crypto BTC vs simulated equity MISMATCH) must fail with HTTP 409 asset_class_mismatch
+    fakeBn.info.push(bn.symbolInfo({ symbol: 'QQQUSDT', baseAsset: 'QQQ', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 }));
+    await assert.rejects(
+      ex.nativePreview({ symbol: 'QQQUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'open', quantity: '1', slippageBps: 20 }, SESSION),
+      (err: unknown) => err instanceof Error && 'code' in err && (err as { code: string }).code === 'asset_class_mismatch',
+    );
+
+    // 4. Verified 1:1 equity/ETF AAPL/EIDO accepted; reject index, swap, unverified equity, >16-char base, and unlisted across instrument/quote/place
+    assert.equal((await varConn.instrument('AAPLUSDT', { signal: ac.signal })).assetClass, 'equity');
+    assert.equal((await varConn.instrument('EIDOUSDT', { signal: ac.signal })).assetClass, 'equity');
+    const rejectedNonTradable = [
+      ['US500USDT', /不是 Variational 可交易的加密或股票\/ETF 永续合约/],
+      ['GOLDUSDT', /不是 Variational 可交易的加密或股票\/ETF 永续合约/],
+      ['FOOSWAPUSDT', /不是 Variational 可交易的加密或股票\/ETF 永续合约/],
+      ['FAKEEQUSDT', /未通过 1:1 股票\/ETF 永续核对/],
+    ] as const;
+    for (const [sym, pattern] of rejectedNonTradable) {
+      await assert.rejects(varConn.instrument(sym, { signal: ac.signal }), pattern);
+      await assert.rejects(varConn.quote(sym, { signal: ac.signal }), pattern);
       for (const reduceOnly of [false, true]) {
         await assert.rejects(
           varConn.place(varBinding, { clientOrderId: `bad-${reduceOnly}`, symbol: sym, side: 'buy', positionSide: 'long', quantity: '1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
@@ -968,7 +1086,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
     );
 
-    // 5. L084: reduceOnly place succeeds on both HTTP 500 and HTTP 200 malformed stats (no listings), while non-reduceOnly refuses
+    // 5. L084: reduceOnly place succeeds on both HTTP 500 and HTTP 200 malformed stats (crypto BTC, equity INTC & cold-start colliding QNT), while non-reduceOnly refuses
     for (const mode of ['500', 'malformed'] as const) {
       for (let step = 0; step < 5; step++) {
         now += 13_000; fakeBn.clock = now;
@@ -981,16 +1099,148 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
         { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' },
       );
       assert.equal(reduceReport.status, 'filled');
+      const intcReduce = await varConn.place(
+        varBinding,
+        { clientOrderId: `red-intc-${mode}`, symbol: 'INTCUSDT', side: 'sell', positionSide: 'short', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+        { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' },
+      );
+      assert.equal(intcReduce.status, 'filled');
       await assert.rejects(
         varConn.place(varBinding, { clientOrderId: `open-${mode}`, symbol: 'BTCUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
         (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
       );
     }
+    // Cold-start restart (stats 500 from start): account() retains omitted-kind perpetual_rwa_future (INTC) positions, reduceOnly QNT (crypto colliding with equity table) falls back cleanly and honors expectedAssetClass, and query() recovers RWA order
+    statsMode = '500';
+    for (let i = positions.length - 1; i >= 0; i--) {
+      if (positions[i]!.underlying === 'INTC') positions.splice(i, 1);
+    }
+    positions.push({ underlying: 'INTC', instrumentType: 'perpetual_rwa_future', qty: '20' });
+    const coldConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
+    const coldAcc = await coldConn.account(varBinding, ['BTCUSDT', 'INTCUSDT'], { signal: ac.signal });
+    assert.equal(coldAcc.venue, 'variational');
+    assert.equal(coldAcc.positions.some(p => p.symbol === 'INTCUSDT' && p.side === 'long' && p.quantity === '20'), true);
+    const coldIntcReduce = await coldConn.place(
+      varBinding,
+      { clientOrderId: 'cold-intc-reduce', symbol: 'INTCUSDT', side: 'sell', positionSide: 'short', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+      { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'equity' },
+    );
+    assert.equal(coldIntcReduce.status, 'filled');
+    const qntCallsBefore = seenInstruments.length;
+    const coldQntReduce = await coldConn.place(
+      varBinding,
+      { clientOrderId: 'cold-qnt-reduce', symbol: 'QNTUSDT', side: 'sell', positionSide: 'short', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+      { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'crypto' },
+    );
+    assert.equal(coldQntReduce.status, 'filled');
+    assert.equal((seenInstruments[qntCallsBefore] as { instrument_type?: string }).instrument_type, 'perpetual_future');
+    const coldQntAutoReduce = await coldConn.place(
+      varBinding,
+      { clientOrderId: 'cold-qnt-auto-reduce', symbol: 'QNTUSDT', side: 'sell', positionSide: 'short', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+      { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' },
+    );
+    assert.equal(coldQntAutoReduce.status, 'filled');
+    const coldQueried = await coldConn.query(
+      varBinding,
+      { clientOrderId: 'pa1-intc-open-query-0', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false },
+      { signal: ac.signal, remoteId: [...ordersById.entries()].find(([, row]) => (row.instrument as { underlying?: string })?.underlying === 'INTC')?.[0] ?? 'rfq-iv-3', expectedAssetClass: 'equity' },
+    );
+    assert.equal(coldQueried?.status, 'filled');
+    statsMode = 'ok';
+
+    // Round-2 regressions: expectedAssetClass vs stats mismatch (non-poisoning resolvedSpecs), expired statsCache account() fallback, uppercase kind / rejected perpetual_future kind, query override & delisted recovery
+    await varConn.instrument('QNTUSDT', { signal: ac.signal });
+    await varConn.instrument('INTCUSDT', { signal: ac.signal });
+    await assert.rejects(
+      varConn.place(varBinding, { clientOrderId: 'r2-qnt-mismatch', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'equity' }),
+      (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent' && /与预期 equity 不符/.test(err.message),
+    );
+    await assert.rejects(
+      varConn.place(varBinding, { clientOrderId: 'r2-intc-mismatch', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'crypto' }),
+      (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent' && /与预期 crypto 不符/.test(err.message),
+    );
+    const mismatchReduceIdx = seenInstruments.length;
+    const r2IntcCryptoReduce = await varConn.place(
+      varBinding,
+      { clientOrderId: 'r2-intc-reduce-crypto', symbol: 'INTCUSDT', side: 'sell', positionSide: 'short', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+      { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'crypto' },
+    );
+    assert.equal(r2IntcCryptoReduce.status, 'acknowledged');
+    assert.equal((seenInstruments[mismatchReduceIdx] as { instrument_type?: string }).instrument_type, 'perpetual_future');
+
+    now += 61_000;
+    fakeBn.clock = now;
+    statsMode = '500';
+    const afterMismatchIdx = seenInstruments.length;
+    const r2IntcCachedReduce = await varConn.place(
+      varBinding,
+      { clientOrderId: 'r2-intc-reduce-cached', symbol: 'INTCUSDT', side: 'sell', positionSide: 'short', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+      { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' },
+    );
+    assert.equal(r2IntcCachedReduce.status, 'filled');
+    assert.equal((seenInstruments[afterMismatchIdx] as { instrument_type?: string }).instrument_type, 'perpetual_rwa_future');
+
+    ordersById.set('rfq-upper-eq', {
+      rfq_id: 'rfq-upper-eq',
+      instrument: { underlying: 'INTC', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: 'EQUITY' },
+      side: 'buy',
+      qty: '20',
+      filled_qty: '20',
+      execution_price: '59.14',
+      status: 'cleared',
+      updated_at: new Date(now).toISOString(),
+    });
+    assert.equal((await varConn.query(varBinding, { clientOrderId: 'r2-q-upper', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-upper-eq', expectedAssetClass: 'equity' }))?.status, 'filled');
+    ordersById.set('rfq-bad-crypto-kind', {
+      rfq_id: 'rfq-bad-crypto-kind',
+      instrument: { underlying: 'BTC', instrument_type: 'perpetual_future', settlement_asset: 'USDC', kind: 'equity' },
+      side: 'buy',
+      qty: '0.1',
+      filled_qty: '0.1',
+      execution_price: '60010',
+      status: 'cleared',
+      updated_at: new Date(now).toISOString(),
+    });
+    await assert.rejects(
+      varConn.query(varBinding, { clientOrderId: 'r2-q-bad-crypto', symbol: 'BTCUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-bad-crypto-kind', expectedAssetClass: 'crypto' }),
+      (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'read-failed' && /合约类型与请求不一致/.test(err.message),
+    );
+    ordersById.set('rfq-qnt-rwa', {
+      rfq_id: 'rfq-qnt-rwa',
+      instrument: { underlying: 'QNT', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: 'equity' },
+      side: 'buy',
+      qty: '0.1',
+      filled_qty: '0.1',
+      execution_price: '100',
+      status: 'cleared',
+      updated_at: new Date(now).toISOString(),
+    });
+    await assert.rejects(
+      varConn.query(varBinding, { clientOrderId: 'r2-q-qnt-cached', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-qnt-rwa' }),
+      (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'read-failed' && /合约类型与请求不一致/.test(err.message),
+    );
+    assert.equal((await varConn.query(varBinding, { clientOrderId: 'r2-q-qnt-override', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }))?.status, 'filled');
+
+    const delistConn = createVariationalConnector({
+      session,
+      fetcher: varFetch as never,
+      statsFetch: async () => new Response(JSON.stringify({ listings: [] }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      now: () => now,
+    });
+    assert.equal((await delistConn.query(varBinding, { clientOrderId: 'r2-q-delist', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-upper-eq' }))?.status, 'filled');
+
+    for (let i = positions.length - 1; i >= 0; i--) {
+      if (positions[i]!.underlying === 'QNT') positions.splice(i, 1);
+    }
+    positions.push({ underlying: 'QNT', instrumentType: 'perpetual_rwa_future', kind: 'equity', qty: '5' });
+    const expiredAcc = await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal });
+    assert.equal(expiredAcc.positions.some(p => p.symbol === 'QNTUSDT' && p.quantity === '5'), true);
+    positions.pop();
     statsMode = 'ok';
 
     const sharedMap = new Map([
       ['BTC', { symbol: 'BTC', contractType: 'perpetual', category: 'crypto', fundingIntervalS: 28_800, markPrice: 60_000 }],
-      ['AAPL', { symbol: 'AAPL', contractType: 'perpetual', category: 'equity', fundingIntervalS: 28_800, markPrice: 230 }],
+      ['AAPL', { symbol: 'AAPL', contractType: 'perpetual', category: 'equity', fundingIntervalS: 28_800, markPrice: 230, confirmedRwaKind: 'equity' as const }],
       ['GOLD', { symbol: 'GOLD', contractType: 'swap', category: 'commodity', fundingIntervalS: 86_400, markPrice: 3_600 }],
     ]);
     const sharedConn = createVariationalConnector({
@@ -1001,9 +1251,9 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       now: () => now,
     });
     assert.equal((await sharedConn.instrument('BTCUSDT', { signal: ac.signal })).symbol, 'BTCUSDT');
-    await assert.rejects(sharedConn.instrument('AAPLUSDT', { signal: ac.signal }), /不是 Variational 加密永续合约/);
-    await assert.rejects(sharedConn.instrument('GOLDUSDT', { signal: ac.signal }), /不是 Variational 加密永续合约/);
-    await assert.rejects(sharedConn.quote('AAPLUSDT', { signal: ac.signal }), /不是 Variational 加密永续合约/);
+    assert.equal((await sharedConn.instrument('AAPLUSDT', { signal: ac.signal })).assetClass, 'equity');
+    await assert.rejects(sharedConn.instrument('GOLDUSDT', { signal: ac.signal }), /不是 Variational 可交易的加密或股票\/ETF 永续合约/);
+    assert.equal((await sharedConn.quote('AAPLUSDT', { signal: ac.signal })).bid, '0.139');
   } finally {
     session.stop();
     ex.close();
@@ -1158,6 +1408,35 @@ test('跨所聚合配对、三币种与跨币结算隔离、OKX 面值与模式�
     ['crypto', 'USDE', 'bybit', 'short'],
     ['equity', 'USDE', 'binance', 'long'],
   ]);
+
+  // 已核对 1:1 股票/ETF 永续配对（INTCUSDT Variational + Binance）允许手动带入平仓且受同标的规则锁保护
+  const tradableEquityAccounts: NativeAccountPortfolioView[] = [
+    {
+      venue: 'variational', accountId: '***aaaa', accountMode: 'one-way',
+      balance: { data: { currency: 'USDC', equity: '10000', available: null, walletBalance: null, unrealizedPnl: '0', initialMargin: '300', maintMargin: '50', usdt: null }, receivedAt: 2000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'INTCUSDT', venueSymbol: 'INTC', canonicalBase: 'INTC', assetClass: 'equity', tradableNative: true, side: 'long', quantity: '20', contracts: '20', contractSize: '1', entryPrice: '59.1', markPrice: '59.2', notional: '1184', unrealizedPnl: '2', leverage: null, liquidationPrice: '45', updatedAt: 1700000005000, quoteCurrency: 'USDC', marginMode: null },
+        ],
+        receivedAt: 2000, failedAt: null, error: null,
+      },
+    },
+    {
+      venue: 'binance', accountId: '***1001', accountMode: 'portfolio-margin',
+      balance: { data: { currency: 'USD', equity: '30000', available: '22000', walletBalance: null, unrealizedPnl: null, initialMargin: '3000', maintMargin: '150', usdt: { equity: '30000', walletBalance: '29900', available: null, unrealizedPnl: '100' } }, receivedAt: 2000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'INTCUSDT', venueSymbol: 'INTCUSDT', canonicalBase: 'INTC', assetClass: 'equity', tradableNative: true, side: 'short', quantity: '20', contracts: '20', contractSize: '1', entryPrice: '59.3', markPrice: '59.2', notional: '1184', unrealizedPnl: '2', leverage: '5', liquidationPrice: '75', updatedAt: 1700000005000, quoteCurrency: 'USDT', marginMode: 'cross' },
+        ],
+        receivedAt: 2000, failedAt: null, error: null,
+      },
+    },
+  ];
+  const eqNoRule = summarizeNativePortfolio(tradableEquityAccounts, [], ['variational', 'binance'], 2000);
+  assert.equal(eqNoRule.pairs.length, 1);
+  assert.deepEqual([eqNoRule.pairs[0]!.assetClass, eqNoRule.pairs[0]!.tradableNative, eqNoRule.pairs[0]!.canCloseManually], ['equity', true, true]);
+  const eqWithRule = summarizeNativePortfolio(tradableEquityAccounts, [{ id: 'r-eq', phase: 'holding', ticket: { symbol: 'INTCUSDT', longVenue: 'variational', shortVenue: 'binance' } }], ['variational', 'binance'], 2000);
+  assert.deepEqual([eqWithRule.pairs[0]!.ruleId, eqWithRule.pairs[0]!.canCloseManually], ['r-eq', false]);
 });
 
 test('原生账户资产与持仓独立容错、身份校验、凭据旋转与下线清槽、节流合流及平仓刷新', () => fixture(async h => {
@@ -1321,7 +1600,7 @@ test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮
   const bnPos = await binance.nativePositions!(bn.binding(), { signal });
   assert.equal(bnPos.positions.length, 5);
   assert.deepEqual(bnPos.positions.map(p => [p.symbol, p.assetClass, p.tradableNative, p.side, p.quantity, p.notional, p.leverage, p.liquidationPrice, p.updatedAt, p.marginMode]), [
-    ['TSLAUSDT', 'equity', false, 'long', '3', '765', '5', '180', 1_700_000_001_000, null],
+    ['TSLAUSDT', 'equity', true, 'long', '3', '765', '5', '180', 1_700_000_001_000, null],
     ['BADSTEPUSDT', 'other', false, 'long', '2', '22', null, null, null, 'cross'],
     ['ARBUSDT', 'crypto', true, 'short', '100', '72', null, null, null, 'cross'],
     ['CATUSDT', 'crypto', true, 'long', '1000', '10', null, null, null, 'cross'],
@@ -1383,8 +1662,8 @@ test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮
     ['COINUSDT', 'COINUSDT', 'COIN', 'crypto', true, 'long', '1', null, null, null],
     ['AMDUSDT', 'AMDSTOCKUSDT', 'AMD', 'equity', false, 'short', '10', '5', '190', 1_700_000_002_000],
     ['BRK.BUSDT', 'BRKBUSDT', 'BRK.B', 'equity', false, 'long', '2', null, null, null],
-    ['XIAOMIUSDT', 'XIAOMIUSDT', 'XIAOMI', 'equity', false, 'long', '100', null, null, null],
-    ['NVDAUSDT', 'NVDAUSDT', 'NVDA', 'equity', false, 'long', '5', null, null, null],
+    ['XIAOMIUSDT', 'XIAOMIUSDT', 'XIAOMI', 'equity', true, 'long', '100', null, null, null],
+    ['NVDAUSDT', 'NVDAUSDT', 'NVDA', 'equity', true, 'long', '5', null, null, null],
     ['OMITTEDUSDT', 'OMITTEDUSDT', 'OMITTED', 'other', false, 'long', '3', null, null, null],
     ['BTCUSDT', 'BTCUSDT', 'BTC', 'crypto', true, 'short', '0.5', null, null, null],
   ]);
@@ -1412,7 +1691,7 @@ test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮
   const okPos = await okx.nativePositions!(ok.binding({ accountMode: 'cross' }), { signal });
   assert.equal(okPos.positions.length, 3);
   assert.deepEqual(okPos.positions.map(p => [p.symbol, p.venueSymbol, p.assetClass, p.tradableNative, p.side, p.contracts, p.contractSize, p.quantity, p.notional, p.leverage, p.liquidationPrice, p.updatedAt, p.marginMode]), [
-    ['NVDAUSDT', 'NVDA-USDT-SWAP', 'equity', false, 'long', '10', '0.1', '1', '121', '3', '95', 1_700_000_003_000, 'cross'],
+    ['NVDAUSDT', 'NVDA-USDT-SWAP', 'equity', true, 'long', '10', '0.1', '1', '121', '3', '95', 1_700_000_003_000, 'cross'],
     ['BBUSDT', 'BB-USDT-SWAP', 'crypto', true, 'long', '50', '1', '50', '20.5', null, null, null, 'cross'],
     ['BTCUSDT', 'BTC-USDT-SWAP', 'crypto', true, 'short', '50', '0.01', '0.5', '49500', null, null, null, 'isolated'],
   ]);
@@ -1479,6 +1758,7 @@ test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮
         { ticker: 'STX-PERP', name: 'Stacks', contract_type: 'perpetual', mark_price: 1.55 },
         { ticker: 'USDE-PERP', name: 'Ethena USDe', contract_type: 'perpetual', mark_price: 1.0 },
         { ticker: '1000PEPE-PERP', name: '1000PEPE', contract_type: 'perpetual', mark_price: 0.01 },
+        { ticker: 'NVDA-PERP', name: 'NVIDIA Corporation', contract_type: 'perpetual', mark_price: 144 },
         { ticker: 'MCD-PERP', name: "McDonald's Corporation", contract_type: 'perpetual', mark_price: 292 },
       ],
     }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -1493,7 +1773,7 @@ test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮
     assert.equal(statsCalls, 1);
     assert.equal(varPos.positions.length, 10);
     assert.deepEqual(varPos.positions.map(p => [p.symbol, p.venueSymbol, p.canonicalBase, p.assetClass, p.tradableNative, p.side, p.quantity, p.liquidationPrice, p.updatedAt]), [
-      ['NVDAUSDT', 'NVDA', 'NVDA', 'equity', false, 'short', '5', '185', Date.parse('2026-12-02T10:00:00Z')],
+      ['NVDAUSDT', 'NVDA', 'NVDA', 'equity', true, 'short', '5', '185', Date.parse('2026-12-02T10:00:00Z')],
       ['NVDAUSDT', 'NVDA-SWAP', 'NVDA', 'equity', false, 'long', '3', null, null],
       ['BRK.BUSDT', 'BRKB', 'BRK.B', 'equity', false, 'long', '1', null, null],
       ['SPYUSDT', 'SPY', 'SPY', 'equity', false, 'long', '2', null, null],
@@ -1513,9 +1793,13 @@ test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮
     assert.equal(varDualSummary.legs.filter(l => l.base === 'NVDA').length, 2);
     assert.equal(varDualSummary.unmatched.filter(u => u.base === 'NVDA').length, 2);
 
-    // 指定 symbols 读取时仍严格仅限 1:1 加密永续合约（过滤掉股票 MCD 与未上架 UNLISTED）
-    const kaitoAndStx = await varConn.nativePositions!(varBinding, { signal, symbols: ['KAITOUSDT', 'MCDUSDT', 'STXUSDT', 'UNLISTEDUSDT'] });
-    assert.deepEqual(kaitoAndStx.positions.map(p => p.symbol), ['STXUSDT', 'KAITOUSDT']);
+    // 指定 symbols 读取时放行 1:1 加密与已核对 1:1 RWA 股票永续，仍过滤 perpetual_future 股票 MCD 与未上架 UNLISTED
+    const kaitoNvdaStx = await varConn.nativePositions!(varBinding, { signal, symbols: ['KAITOUSDT', 'NVDAUSDT', 'MCDUSDT', 'STXUSDT', 'UNLISTEDUSDT'] });
+    assert.deepEqual(kaitoNvdaStx.positions.map(p => [p.symbol, p.assetClass, p.tradableNative]), [
+      ['NVDAUSDT', 'equity', true],
+      ['STXUSDT', 'crypto', true],
+      ['KAITOUSDT', 'crypto', true],
+    ]);
 
     // stats 缓存过期后若目录接口 500：无过滤读仓降级 perpetual_future.tradableNative=false 但保留持仓且 STX/CAT 不误归类为股票
     varTime += 120_000;
@@ -1628,4 +1912,75 @@ test('optionalCash 与 optionalPositiveCash 科学计数法、60位整型、18�
   assert.equal(optionalPositiveCash('1.2500', 'p'), '1.25');
   assert.throws(() => optionalPositiveCash('1e60', 'p'), ShapeError);
   assert.throws(() => optionalPositiveCash('bad', 'p'), ShapeError);
+});
+
+test('OKX 股票永续 (ctVal=0.1) 与 Binance 跨所执行器手动开平及自动规则全流程', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-okx-eq-exec-'));
+  let now = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const a = new bn.FakeBinance();
+  const c = new ok.FakeOkx();
+  a.clock = c.clock = now;
+  a.fillAll = true;
+  a.info = [
+    bn.symbolInfo({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+  ];
+  c.instruments = [
+    ok.instrumentRow('NVDA-USDT-SWAP', { ctValCcy: 'NVDA', ctVal: '0.1', ctMult: '1', instCategory: '3', ruleType: 'normal', expTime: '', lotSz: '1', minSz: '1' }),
+  ];
+  let bnBid = '142.00', bnAsk = '142.10';
+  c.book = { bid: '140.00', ask: '140.10' };
+  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
+    ? bn.json({ lastUpdateId: 1027024, symbol: 'NVDAUSDT', bidPrice: bnBid, bidQty: '100', askPrice: bnAsk, askQty: '100', time: now - 200 })
+    : a.fetch(String(url), init ?? {});
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
+  const okxConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => now, billSpacingMs: 0 });
+  const { aster, asterTrading } = createSimulatedVenues(() => now);
+  const liveAster = <T extends { capabilities: { transport: string } }>(x: T): T => Object.assign(Object.create(Object.getPrototypeOf(x)), x, { capabilities: { ...x.capabilities, transport: 'live' as const } });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, okxConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
+  const advance = (ms: number) => { now += ms; a.clock = c.clock = now; ex.acquire(); };
+  try {
+    ex.acquire();
+    ex.registerAccount(bn.binding());
+    ex.registerAccount(ok.binding({ accountMode: 'cross' }));
+
+    // 1. Manual open + close: 5 shares NVDA => 50 contracts on OKX (ctVal=0.1), 5 on Binance
+    const openPlan = await ex.nativePreview({ symbol: 'NVDAUSDT', longVenue: 'okx', shortVenue: 'binance', action: 'open', quantity: '5', slippageBps: 20 }, SESSION);
+    assert.equal(openPlan.legs[0]!.instrument.assetClass, 'equity');
+    const openJob = await settle({ ex, advance } as Harness, ex.confirm(confirm(openPlan.id), SESSION).job.id);
+    assert.equal(openJob.status, 'completed');
+    assert.equal(c.net.get('NVDA-USDT-SWAP'), 50);
+
+    const closePlan = await ex.nativePreview({ symbol: 'NVDAUSDT', longVenue: 'okx', shortVenue: 'binance', action: 'close', quantity: '5', slippageBps: 20 }, SESSION);
+    assert.equal(closePlan.legs[0]!.reduceOnly, true);
+    const closeJob = await settle({ ex, advance } as Harness, ex.confirm(confirm(closePlan.id), SESSION).job.id);
+    assert.equal(closeJob.status, 'completed');
+    assert.equal(c.net.get('NVDA-USDT-SWAP'), 0);
+
+    // 2. Auto rule (1 round): opens at spread > 1%, closes when spread turns negative <= 0.2%
+    const rulePlan = await ex.nativePreview({
+      symbol: 'NVDAUSDT', longVenue: 'okx', shortVenue: 'binance', action: 'open', quantity: '2', slippageBps: 20,
+      automation: { openPercent: '1', closePercent: '0.2', maxLegUsdt: '1000', rounds: 1 },
+    }, SESSION);
+    ex.startNative(confirm(rulePlan.id), SESSION);
+    await ex.tickNative();
+    const ruleOpenJob = ex.nativeState().jobs.find(item => item.action === 'open' && item.id !== openJob.id)!;
+    assert.ok(ruleOpenJob);
+    assert.equal((await settle({ ex, advance } as Harness, ruleOpenJob.id)).status, 'completed');
+    assert.equal(c.net.get('NVDA-USDT-SWAP'), 20);
+    await ex.tickNative();
+
+    bnBid = '139.00'; bnAsk = '139.10';
+    await ex.tickNative();
+    const ruleCloseJob = ex.nativeState().jobs.find(item => item.action === 'close' && item.id !== closeJob.id)!;
+    assert.ok(ruleCloseJob);
+    assert.equal((await settle({ ex, advance } as Harness, ruleCloseJob.id)).status, 'completed');
+    assert.equal(c.net.get('NVDA-USDT-SWAP'), 0);
+    await ex.tickNative();
+    assert.equal(ex.nativeState().rules[0]?.phase, 'ended');
+  } finally {
+    ex.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

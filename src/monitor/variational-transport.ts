@@ -113,11 +113,11 @@ function validateRefreshCookie(cookie: string | null, connectedAddress: string |
 
 /**
  * The only instruments an indicative quote may name, rebuilt field by field (scripts/variational-request.py checks again):
- * the oil pair as before (M-3d), and since v0.82.0 the three shapes the Var/Lighter module quotes (docs/varlighter.md 第 3 节).
+ * the oil pair as before (M-3d), the Var/Lighter shapes (docs/varlighter.md 第 3 节), and verified equity/ETF RWA perpetuals.
  */
 function indicativeInstrument(definition: unknown): Record<string, string | number> {
   if (!plainObject(definition) || typeof definition.underlying !== 'string' || !UNDERLYING.test(definition.underlying) || definition.settlement_asset !== 'USDC') throw invalid();
-  if (definition.instrument_type === 'perpetual_rwa_future' && sameKeys(definition, ['underlying', 'instrument_type', 'settlement_asset', 'kind']) && (definition.kind === 'commodity' || definition.kind === 'equity')) {
+  if (definition.instrument_type === 'perpetual_rwa_future' && sameKeys(definition, ['underlying', 'instrument_type', 'settlement_asset', 'kind']) && (definition.kind === 'commodity' || definition.kind === 'equity' || definition.kind === 'etf')) {
     return { underlying: definition.underlying, instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: definition.kind };
   }
   if (definition.instrument_type === 'perpetual_future' && sameKeys(definition, ['underlying', 'instrument_type', 'settlement_asset', 'funding_interval_s']) && definition.funding_interval_s === 3600) {

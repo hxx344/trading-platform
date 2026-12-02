@@ -6,7 +6,7 @@ export type VariationalPath = '/me' | '/quotes/indicative' | '/positions' | '/po
   | `/orders/v2?${string}`
   | `/funding/v2?underlying=${string}&instrument_type=${'perpetual_rwa_future' | 'perpetual_future'}`;
 /** A failed request: `rejected` only for HTTP 401 with x-omni-auth: r on a request that carried a token. */
-export interface VariationalError extends Error { rejected: boolean; blocked: boolean; orderRejected?: boolean; status: number; variational: true }
+export interface VariationalError extends Error { rejected: boolean; blocked: boolean; orderRejected?: boolean; status: number; httpStatus?: number; variational: true }
 export interface VariationalFunding { fundingRate: number; fundingIntervalHours: number; nextFundingAt: string }
 export interface VariationalPublicFunding { left: VariationalFunding; right: VariationalFunding; fetchedAt: string }
 export interface VariationalRefreshResult {

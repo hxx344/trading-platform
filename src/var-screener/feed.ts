@@ -37,7 +37,7 @@ import {
   type VarStatsPlatformSummary,
   type VarStatsSnapshot,
 } from './model.ts';
-import { NATIVE_BASES, isDynamicNativeSymbol } from '../native-spread/symbols.ts';
+import { NATIVE_BASES, isDynamicNativeSymbol, knownEquityTickerOf } from '../native-spread/symbols.ts';
 
 export interface VarScreenerSocket {
   addEventListener(type: 'open', listener: () => void): void;
@@ -64,6 +64,7 @@ export interface VarListingDetail {
   quotes: VarListingQuotes | null;
   marketStatus: MarketStatus;
   livePrice: VarPriceStateView;
+  confirmedRwaKind?: 'equity' | 'etf' | null;
   fetchedAt: number;
 }
 
@@ -72,6 +73,7 @@ export interface VarScreenerFeed {
   setWatch(symbols: readonly string[]): { watching: string[]; limit: number };
   listingDetail(base: string): VarListingDetail | null;
   cryptoBases(): string[];
+  nativeBases(): string[];
   close(): void;
 }
 
@@ -858,11 +860,16 @@ export function createVarScreenerFeed({
       }
       if (!matched) return null;
       const watchedSet = new Set(watchingSymbols);
+      const confirmedKey = priceEntries.get(matched.symbol)?.confirmedKey ?? null;
+      const confirmedRwaKind = confirmedKey?.startsWith('P-RWA/EQY-') ? 'equity'
+        : confirmedKey?.startsWith('P-RWA/ETF-') ? 'etf'
+        : null;
       return {
         listing: matched,
         quotes: quotesBySymbol.get(matched.symbol) ?? null,
         marketStatus: marketStatuses.get(matched.symbol) ?? 'unknown',
         livePrice: buildPriceView(matched, now(), watchedSet.has(matched.symbol)),
+        confirmedRwaKind,
         fetchedAt: snapshot.fetchedAt,
       };
     },
@@ -874,6 +881,25 @@ export function createVarScreenerFeed({
       for (const item of snapshot?.listings ?? []) {
         if (out.has(item.symbol)) continue;
         if (item.category !== 'crypto' || item.contractType !== 'perpetual') continue;
+        if (item.symbol.length > 16 || !isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
+        out.add(item.symbol);
+        dynamic.push({ symbol: item.symbol, vol: item.volume24hUsd ?? 0 });
+      }
+      dynamic.sort((a, b) => b.vol - a.vol || a.symbol.localeCompare(b.symbol));
+      const core = [...NATIVE_BASES].sort((a, b) => (coreOrder.get(a) ?? 999) - (coreOrder.get(b) ?? 999));
+      return [...core, ...dynamic.map(item => item.symbol)];
+    },
+
+    nativeBases(): string[] {
+      const coreOrder = new Map<string, number>(NATIVE_BASES.map((base, idx) => [base, idx]));
+      const out = new Set<string>(NATIVE_BASES);
+      const dynamic: { symbol: string; vol: number }[] = [];
+      for (const item of snapshot?.listings ?? []) {
+        if (out.has(item.symbol)) continue;
+        if (item.contractType !== 'perpetual') continue;
+        const isCrypto = item.category === 'crypto';
+        const isVerifiedEquity = (item.category === 'equity' || item.category === 'etf') && knownEquityTickerOf(item.symbol) === item.symbol;
+        if (!isCrypto && !isVerifiedEquity) continue;
         if (item.symbol.length > 16 || !isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
         out.add(item.symbol);
         dynamic.push({ symbol: item.symbol, vol: item.volume24hUsd ?? 0 });

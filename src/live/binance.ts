@@ -330,16 +330,34 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const matches = bySymbol.get(symbol) ?? [];
     if (matches.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
     const row = record(matches[0], '合约');
-    if (isNativeSymbol(symbol)) {
-      const validSubTypes = Array.isArray(row.underlyingSubType) && row.underlyingSubType.every(
-        value => typeof value === 'string'
-          && !/pre.?launch|pre.?market|pre.?ipo/i.test(value)
-          && !['stock', 'etf', 'commodities', 'commodity', 'forex', 'index', 'indices', 'tradfi'].includes(value.toLowerCase()),
-      );
+    const isNative = isNativeSymbol(symbol);
+    let assetClass: 'crypto' | 'equity' | undefined;
+    if (isNative) {
+      const base = symbol.slice(0, -4);
+      const allStringSubTypes = Array.isArray(row.underlyingSubType) && row.underlyingSubType.every(value => typeof value === 'string');
+      const subTypes = allStringSubTypes
+        ? (row.underlyingSubType as string[]).map(value => value.toLowerCase())
+        : [];
+      const noPreMarket = allStringSubTypes
+        && subTypes.every(value => !/pre.?launch|pre.?market|pre.?ipo/i.test(value));
       const validDelivery = row.deliveryDate === 4_133_404_800_000 || row.deliveryDate === '4133404800000';
-      if (row.baseAsset !== symbol.slice(0, -4) || row.contractType !== 'PERPETUAL' || row.underlyingType !== 'COIN' || !validSubTypes || !validDelivery) {
+      const isCrypto = row.baseAsset === base
+        && row.contractType === 'PERPETUAL'
+        && row.underlyingType === 'COIN'
+        && noPreMarket
+        && subTypes.every(value => !['stock', 'etf', 'commodities', 'commodity', 'forex', 'index', 'indices', 'tradfi'].includes(value))
+        && validDelivery;
+      const isVerifiedEquity = verifiedEquityBase('binance', symbol) === base
+        && row.baseAsset === base
+        && row.contractType === 'TRADIFI_PERPETUAL'
+        && ['EQUITY', 'HK_EQUITY', 'KR_EQUITY', 'CN_EQUITY'].includes(String(row.underlyingType))
+        && noPreMarket
+        && subTypes.every(value => !['commodities', 'commodity', 'forex', 'index', 'indices'].includes(value))
+        && validDelivery;
+      if (!isCrypto && !isVerifiedEquity) {
         throw new ShapeError(`${symbol} 基础币或永续合约身份不符`);
       }
+      assetClass = isVerifiedEquity ? 'equity' : 'crypto';
     }
     if (row.status !== 'TRADING' || !['PERPETUAL', 'TRADIFI_PERPETUAL'].includes(row.contractType as string) || row.quoteAsset !== 'USDT' || row.marginAsset !== 'USDT') throw new ShapeError(`${symbol} 当前不可交易或不是 USDT 永续`);
     const orderTypes = list(row.orderTypes, '委托类型'), timeInForce = list(row.timeInForce, '有效方式');
@@ -359,8 +377,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       tickSize: amount(price.tickSize, '价格步长'), quantityStep, minQuantity: cmp(marketMin, lotMin) > 0 ? marketMin : lotMin,
       maxQuantity: amount(lot.maxQty, '最大数量'), maxMarketQuantity: amount(market.maxQty, '市价最大数量'), minNotional: amount(notional.notional, '最小名义金额', 'nonnegative'),
     };
-    const catalogVersion = `bn-${createHash('sha256').update(JSON.stringify([row.contractType, fields])).digest('hex').slice(0, 16)}`;
-    return { venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', ...fields, catalogVersion };
+    const catalogVersion = `bn-${createHash('sha256').update(JSON.stringify(assetClass ? [assetClass, row.contractType, fields] : [row.contractType, fields])).digest('hex').slice(0, 16)}`;
+    return { venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', ...fields, catalogVersion, ...(assetClass ? { assetClass } : {}) };
   }
 
   function checkOrder(request: OrderRequest): void {
@@ -464,10 +482,11 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       if (matched.length === 0) return { venue: 'binance', accountId, positions: [], receivedAt: now() };
       if (restricted) {
         const uniqueSymbols = [...new Set(matched.map(item => item.rawSymbol))];
+        const instruments = new Map<string, Instrument>();
         const skippedSymbols = new Set<string>();
         await Promise.all(uniqueSymbols.map(async symbol => {
           try {
-            await connector.instrument(symbol, { signal });
+            instruments.set(symbol, await connector.instrument(symbol, { signal }));
           } catch (error) {
             const msg = error instanceof Error ? error.message : '';
             if (error instanceof VenueError && error.kind === 'read-failed' && (
@@ -483,7 +502,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         const positions: NativePositionRow[] = matched
           .filter(item => !skippedSymbols.has(item.rawSymbol))
           .map(({ rawSymbol, ...row }) => ({
-            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: 'crypto', tradableNative: true,
+            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: instruments.get(rawSymbol)?.assetClass ?? 'crypto', tradableNative: true,
           }));
         return { venue: 'binance', accountId, positions, receivedAt: now() };
       }
@@ -506,13 +525,21 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         const metaBase = typeof rawMeta?.baseAsset === 'string' && rawMeta.baseAsset.trim() ? rawMeta.baseAsset.trim().toUpperCase() : '';
         if (isEquity) {
           const canonicalBase = eqTicker ?? (metaBase || rawSymbol.slice(0, -4));
+          let tradableNative = false;
+          if (rawSymbol === `${canonicalBase}USDT` && isNativeSymbol(rawSymbol)) {
+            try {
+              tradableNative = parseInstrument(bySymbol, rawSymbol).assetClass === 'equity';
+            } catch {
+              tradableNative = false;
+            }
+          }
           return {
             ...row,
             symbol: `${canonicalBase}USDT`,
             venueSymbol: rawSymbol,
             canonicalBase,
             assetClass: 'equity',
-            tradableNative: false,
+            tradableNative,
           };
         }
         let tradableNative = false;

@@ -2,7 +2,7 @@ import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contrac
 import { parseNativeTicket, type NativePair } from '../../src/native-spread/model.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/native-spread/portfolio.ts';
-import { isNativeBase, isNativeSymbol, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
+import { isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../../src/native-spread/symbols.ts';
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
@@ -25,6 +25,10 @@ export interface NativeSpreadImportOptions {
 export type NativeSpreadImportResult = { pair: NativePair; href: string; reason: null } | { pair: null; href: null; reason: string };
 
 const venue = (value: string): value is Venue => VENUES.includes(value as Venue);
+function nativeSpreadTicker(base: string, assetClass?: string): string {
+  return assetClass === 'equity' && base.startsWith('EQUITY:') ? base.slice(7) : base;
+}
+
 export function nativePair(symbol: string, longVenue: string, shortVenue: string): NativePair | null {
   return isNativeSymbol(symbol) && venue(longVenue) && venue(shortVenue) && longVenue !== shortVenue ? { symbol, longVenue, shortVenue } : null;
 }
@@ -32,26 +36,35 @@ export function nativeSpreadHref(pair: NativePair): string {
   return `#/native-spread/${pair.symbol}/${pair.longVenue}/${pair.shortVenue}`;
 }
 export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | 'short'>): string | null {
-  const pair = isNativeBase(row.base) ? nativePair(row.base + 'USDT', row.long.exchange, row.short.exchange) : null;
-  if (!pair || [row.long, row.short].some(leg => leg.base !== row.base || leg.quoteCurrency !== 'USDT' || leg.symbol !== nativeVenueSymbol(leg.exchange, row.base)
-    || leg.delisting || leg.comparable === false || (leg.multiplier ?? 1) !== 1 || leg.contractKind === 'quanto' || (leg.assetClass && leg.assetClass !== 'crypto'))) return null;
+  const longClass = row.long.assetClass ?? 'crypto';
+  const shortClass = row.short.assetClass ?? 'crypto';
+  if (longClass !== shortClass) return null;
+  const ticker = nativeSpreadTicker(row.base, longClass);
+  const pair = isNativeBase(ticker) ? nativePair(ticker + 'USDT', row.long.exchange, row.short.exchange) : null;
+  if (!pair) return null;
+  if ([row.long, row.short].some(leg => leg.base !== row.base || leg.quoteCurrency !== 'USDT' || leg.symbol !== nativeVenueSymbol(leg.exchange, ticker)
+    || leg.delisting || leg.comparable === false || (leg.multiplier ?? 1) !== 1 || leg.contractKind === 'quanto'
+    || !(leg.assetClass === undefined || leg.assetClass === 'crypto' || (leg.assetClass === 'equity' && verifiedEquityBase(leg.exchange, leg.symbol) === ticker)))) return null;
   return nativeSpreadHref(pair);
 }
 
 function checkNativeLeg(quote: PerpetualQuote): string | null {
   if (!venue(quote.exchange)) return '交易所不支持原生';
   if (quote.multiplier !== 1) return '倍率合约暂不支持';
-  if (quote.assetClass !== 'crypto' || quote.comparable === false) return '仅支持可比加密合约';
+  const ticker = nativeSpreadTicker(quote.base, quote.assetClass);
+  const isCrypto = quote.assetClass === 'crypto';
+  const isVerifiedEquity = quote.assetClass === 'equity' && verifiedEquityBase(quote.exchange, quote.symbol) === ticker;
+  if ((!isCrypto && !isVerifiedEquity) || quote.comparable === false) return '仅支持可比加密或已核对 1:1 股票/ETF 合约';
   if (typeof quote.identitySource !== 'string' || !quote.identitySource.trim()) return '合约身份资料不足';
   if (quote.delisting === true || (typeof quote.delistingAt === 'number' && Number.isFinite(quote.delistingAt) && quote.delistingAt > 0)) return '合约已公告下架';
   if (quote.quoteCurrency !== 'USDT' || quote.contractKind === 'quanto') return '仅支持 USDT 线性永续';
   if ((quote.counterCurrency !== undefined && quote.counterCurrency !== 'USDT')
     || (quote.settlementCurrency !== undefined && quote.settlementCurrency !== 'USDT')
     || (quote.collateralCurrency !== undefined && quote.collateralCurrency !== 'USDT')) return '结算或计价币非 USDT';
-  if (!isNativeBase(quote.base)) return '不在原生永续范围';
-  if (quote.symbol !== nativeVenueSymbol(quote.exchange, quote.base)) return '原生合约代码不匹配';
-  if (canonicalBase(quote.exchange, quote.base) !== quote.base) return '别名合约暂不支持';
-  if (quote.rawBase !== undefined && (typeof quote.rawBase !== 'string' || quote.rawBase !== quote.base)) return '原生币名不匹配';
+  if (!isNativeBase(ticker)) return '不在原生永续范围';
+  if (quote.symbol !== nativeVenueSymbol(quote.exchange, ticker)) return '原生合约代码不匹配';
+  if (canonicalBase(quote.exchange, ticker) !== ticker) return '别名合约暂不支持';
+  if (quote.rawBase !== undefined && (typeof quote.rawBase !== 'string' || quote.rawBase !== ticker)) return '原生币名不匹配';
   return null;
 }
 
@@ -62,8 +75,10 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
   if (longProblem) return unavailable(`多腿：${longProblem}`);
   const shortProblem = checkNativeLeg(row.short);
   if (shortProblem) return unavailable(`空腿：${shortProblem}`);
+  if (row.long.assetClass !== row.short.assetClass) return unavailable('双腿资产类别不一致，不可跨类配对');
   if (row.long.exchange === row.short.exchange || row.long.base !== row.short.base || row.base !== row.long.base) return unavailable('双腿非同标的跨所组合');
-  const pair = nativePair(row.long.base + 'USDT', row.long.exchange, row.short.exchange);
+  const ticker = nativeSpreadTicker(row.long.base, row.long.assetClass);
+  const pair = nativePair(ticker + 'USDT', row.long.exchange, row.short.exchange);
   if (!pair) return unavailable('组合暂不支持原生跨所');
   for (const [side, quote] of [['多腿', row.long], ['空腿', row.short]] as const) {
     const sourceAt = options.priceMode === 'book' ? quote.bidAskAt : quote.markAt;
@@ -79,13 +94,19 @@ export function varScreenerNativeHref(
   item: Pick<VarStatsListing, 'symbol' | 'category' | 'contractType' | 'fundingAnnualized'> & { externalFunding: readonly ExternalVenueFunding[] },
   preferredExtVenue?: string,
 ): string | null {
-  if (item.category !== 'crypto' || item.contractType !== 'perpetual') return null;
+  if (item.contractType !== 'perpetual') return null;
+  const isCrypto = item.category === 'crypto';
+  const isVerifiedEquity = (item.category === 'equity' || item.category === 'etf') && knownEquityTickerOf(item.symbol) === item.symbol;
+  if (!isCrypto && !isVerifiedEquity) return null;
   if (item.symbol.length > 16) return null;
   const symbol = `${item.symbol}USDT`;
   if (!isNativeSymbol(symbol)) return null;
 
   const eligibleExt = item.externalFunding.filter((ext): ext is ExternalVenueFunding & { venue: CexVenue } =>
-    (CEX_VENUES as readonly string[]).includes(ext.venue) && ext.symbol === nativeVenueSymbol(ext.venue, item.symbol));
+    (CEX_VENUES as readonly string[]).includes(ext.venue)
+    && ext.symbol === nativeVenueSymbol(ext.venue, item.symbol)
+    && (!isVerifiedEquity || verifiedEquityBase(ext.venue, ext.symbol) === item.symbol));
+  if (isVerifiedEquity && eligibleExt.length === 0) return null;
 
   let matched: (ExternalVenueFunding & { venue: CexVenue }) | null = null;
   if (preferredExtVenue !== undefined) {

@@ -1,4 +1,4 @@
-import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
+import { verifiedEquityTicker, verifiedEquityUnderlying } from '../vendor/perpetual-equities.mjs';
 
 /** Exact same-underlying USDT perpetuals on the native execution connectors. */
 export const NATIVE_BASES = ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'LTC', 'BCH', 'DOT', 'SUI'] as const;
@@ -39,6 +39,10 @@ export function isDedicatedCommodityBase(base: string): boolean {
 /** Resolves the verified shared equity/ETF ticker for one venue contract symbol, or null when unverified. */
 export function verifiedEquityBase(venue: string, venueSymbol: string): string | null {
   return verifiedEquityTicker(venue, venueSymbol);
+}
+/** Resolves the venue's official equity underlying ticker for one verified contract symbol, or null when unverified. */
+export function verifiedEquityUnderlyingOf(venue: string, venueSymbol: string): string | null {
+  return verifiedEquityUnderlying(venue, venueSymbol);
 }
 /** Resolves the shared equity/ETF ticker (e.g. BRKB -> BRK.B) if `base` matches any verified listing across venues. */
 export function knownEquityTickerOf(base: string): string | null {

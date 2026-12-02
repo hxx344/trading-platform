@@ -195,17 +195,22 @@ const KNOWN_INDEX = new Set([
   'US500', 'US100', 'US30', 'US2K', 'US400', 'VXI', 'DXI', 'CNA50', 'TWI', 'USFNG', 'DXY',
 ]);
 const KNOWN_ETF = new Set([
-  'SPY', 'QQQ', 'IWM', 'DIA', 'SOXL', 'TQQQ', 'SQQQ', 'UVXY', 'VXX', 'EWY', 'EWJ', 'EWZ',
-  'EEM', 'FXI', 'KWEB', 'TLT', 'TBT', 'TMF', 'GLD', 'SLV', 'GDX', 'GDXJ', 'USO', 'UNG',
-  'XLF', 'XLK', 'XLE', 'XLV', 'XLI', 'ARKK', 'SMH', 'SOXX', 'IBIT', 'ETHA', 'EIDO', 'SPCX',
+  'SPY', 'QQQ', 'IWM', 'SOXL', 'TQQQ', 'SQQQ', 'UVXY', 'VXX', 'EWY', 'EWJ', 'EWZ',
+  'EWZS', 'EWT', 'EEM', 'FXI', 'KWEB', 'TLT', 'TBT', 'TMF', 'GLD', 'SLV', 'GDX', 'GDXJ', 'USO', 'UNG',
+  'XLF', 'XLK', 'XLE', 'XLV', 'XLI', 'XBI', 'XLU', 'IGV', 'ARKK', 'SMH', 'SOXX', 'SOXS',
+  'IBIT', 'ETHA', 'BITO', 'EIDO', 'SPCX', 'CONL', 'NVDL', 'TSLL', 'MSFU', 'MSTU', 'MUU', 'AMDL', 'AMZU',
+  'TZA', 'URNM', 'KORU', 'KSTR', 'KODEX200', 'CSOPSAMSUNG2L', 'CSOPSKHYNIX2L',
 ]);
 const KNOWN_EQUITY = new Set([
   'AAPL', 'AMZN', 'GOOGL', 'GOOG', 'META', 'MSFT', 'NVDA', 'TSLA', 'ORCL', 'BABA', 'COIN',
   'CRCL', 'AMD', 'INTC', 'MU', 'CRWV', 'PLTR', 'MCD', 'UBER', 'TSM', 'ASTS', 'IREN', 'SMCI',
-  'SOFI', 'AMC', 'SNDK', 'SKHY', 'ARM', 'ASML', 'AVGO', 'DELL', 'GME', 'HOOD', 'IBM', 'MRVL',
+  'SOFI', 'AMC', 'SNDK', 'SKHY', 'SKHYNIX', 'ARM', 'ASML', 'AVGO', 'DELL', 'GME', 'HOOD', 'IBM', 'MRVL',
   'MSTR', 'NBIS', 'NOW', 'QCOM', 'RKLB', 'TTWO', 'MRNA', 'DIS', 'KO', 'SHOP', 'CRWD', 'BX',
   'GLW', 'EBAY', 'NFLX', 'ADBE', 'PYPL', 'XYZ', 'SQ', 'SNOW', 'NET', 'PANW', 'CVNA', 'BMNR',
   'AAOI', 'LITE', 'STRC', 'ALAB', 'BE', 'USAR', 'IONQ', 'GPRO',
+  'BRKB', 'XIAOMI', 'TENCENT', 'MEITUAN', 'SAMSUNG', 'SAMSUNGEM', 'LENOVO', 'POPMART', 'MINIMAX',
+  'HANMI', 'HYUNDAI', 'KUAISHOU', 'LAOPU', 'SHEIN', 'UNITREE', 'ZHONGJI', 'ZHIPU', 'GIGADEVICE',
+  'LGELECTRONICS', 'NAVER', 'PDD', 'JD', 'FUTU', 'MELI', 'SPOT', 'SONY', 'NVO', 'NOK', 'TXN', 'JPM', 'BSP',
 ]);
 
 const object = (value: unknown): Record<string, unknown> | null =>
@@ -277,10 +282,10 @@ export function classifyAsset(symbol: string, name: string, contractType: Contra
   if (KNOWN_ETF.has(symbol)) return 'etf';
   if (KNOWN_COMMODITY.has(symbol)) return 'commodity';
   if (KNOWN_EQUITY.has(symbol)) return 'equity';
-  if (/\b(?:ETF|iShares|ProShares|SPDR|Invesco|Vanguard|Trust|Fund)\b/i.test(name)) return 'etf';
+  if (/\b(?:ETF|iShares|ProShares|SPDR|Invesco|Vanguard|Direxion|KraneShares|Roundhill|GraniteShares|Defiance)\b|\b(?:Index|Investment|Income|Bond|Treasury|Equity|Bitcoin|Ethereum|Series\s+\d+)\s+(?:Trust|Fund)\b/i.test(name)) return 'etf';
   if (/\b(?:Index|Spot|US\d+|S&P|Nasdaq|Dow|Volatility|FANG\+)\b/i.test(name) || /Index$/i.test(name)) return 'index';
   if (/\b(?:Crude|Brent|WTI|Gold|Silver|Oil|Natural Gas|Gasoline|Heating Oil|Copper|Cocoa|Platinum|Palladium)\b/i.test(name)) return 'commodity';
-  if (/\b(?:Inc\.?|Corp\.?|Corporation|Company|Holdings|Group|Limited|Ltd\.?|Plc|NV|AG|SE|SA|Common Stock)\b/i.test(name)) return 'equity';
+  if (/\b(?:Inc\.?|Corp\.?|Corporation|Incorporated|Company|Holdings|Group|Limited|Ltd\.?|Plc|NV|N\.V\.|AG|SE|SA|S\.p\.A\.?|A\/S|Oyj|PBC|Common Stock)\b|&\s*Co\.?/i.test(name)) return 'equity';
   if (contractType === 'swap') return 'other';
   return 'crypto';
 }

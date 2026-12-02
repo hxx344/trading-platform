@@ -236,7 +236,7 @@ export function NativeSpreadDetails({
   if (!validQuery) {
     return <section className="trading-panel execution-panel ns-details-panel">
       <header className="trading-panel-heading"><h2>标的跨所详情</h2></header>
-      <p className="execution-message">请先选择有效的 1:1 加密线性永续合约及两个不同的交易所。</p>
+      <p className="execution-message">请先选择有效的 1:1 加密或股票/ETF 线性永续合约及两个不同的交易所。</p>
     </section>;
   }
 

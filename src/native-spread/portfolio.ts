@@ -311,14 +311,15 @@ export function summarizeNativePortfolio(
     const key = `${long.assetClass}:${long.base}:${long.account.venue}:${short.account.venue}`;
     const n = (pairIndexByBase.get(key) ?? 0) + 1;
     pairIndexByBase.set(key, n);
-    const blockedByRule = rule !== null || (long.assetClass === 'crypto' && activeRules.some(active => sameNativePair({
+    const tradableNative = (long.assetClass === 'crypto' || long.assetClass === 'equity')
+      && long.assetClass === short.assetClass
+      && long.tradableNative && short.tradableNative;
+    const blockedByRule = rule !== null || (tradableNative && activeRules.some(active => sameNativePair({
       symbol: pairSymbol, longVenue: long.account.venue, shortVenue: short.account.venue,
     }, active.ticket)));
     const okxModeMismatch = (item: MutableLeg) => item.account.venue === 'okx'
       && (item.row.marginMode === 'cross' || item.row.marginMode === 'isolated')
       && item.row.marginMode !== item.account.accountMode;
-    const tradableNative = long.assetClass === 'crypto' && short.assetClass === 'crypto'
-      && long.tradableNative && short.tradableNative;
     const canCloseManually = tradableNative
       && !blockedByRule && !okxModeMismatch(long) && !okxModeMismatch(short)
       && configured.has(long.account.venue) && configured.has(short.account.venue);
@@ -368,10 +369,11 @@ export function summarizeNativePortfolio(
   };
 
   for (const rule of activeRules) {
-    const longs = rawLegs.filter(leg => leg.assetClass === 'crypto' && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
-    const shorts = rawLegs.filter(leg => leg.assetClass === 'crypto' && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    const longs = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
+    const shorts = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
     for (const long of longs) {
       for (const short of shorts) {
+        if (short.assetClass !== long.assetClass) continue;
         if (cmp(long.rem, '0') <= 0) break;
         if (cmp(short.rem, '0') <= 0) continue;
         takeMatch(long, short, rule);

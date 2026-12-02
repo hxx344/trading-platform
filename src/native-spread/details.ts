@@ -18,7 +18,7 @@ import {
 import {
   VARIATIONAL_USER_AGENT, requestVariational, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
-import { isDynamicNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from './symbols.ts';
+import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from './symbols.ts';
 
 export interface DepthLevel {
   price: string;
@@ -129,6 +129,7 @@ export interface NativeLegDetail {
   funding: LegFundingDetail;
   spec: LegSpecDetail;
   position: LegPositionDetail | null;
+  assetClass?: 'crypto' | 'equity' | null;
   warnings: string[];
 }
 
@@ -411,10 +412,10 @@ function normalizeQuery(input: unknown): { symbol: string; base: string; longVen
   const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue'], ['quantity']);
   if (typeof row.symbol !== 'string') return reject('symbol', '合约代码缺失');
   const normalized = normalizeNativeSymbol(row.symbol);
-  if (!normalized || !isDynamicNativeSymbol(normalized)) return reject('symbol', '合约代码无效，须为 1:1 加密线性永续合约');
+  if (!normalized || !isDynamicNativeSymbol(normalized)) return reject('symbol', '合约代码无效，须为 1:1 加密或股票/ETF 线性永续合约');
   const symbol: string = normalized;
   const base = nativeBaseOf(symbol);
-  if (!base) return reject('symbol', '合约代码无效，须为 1:1 加密线性永续合约');
+  if (!base) return reject('symbol', '合约代码无效，须为 1:1 加密或股票/ETF 线性永续合约');
   const longVenue = oneOf(row.longVenue, VENUES, '做多交易所');
   const shortVenue = oneOf(row.shortVenue, VENUES, '做空交易所');
   if (longVenue === shortVenue) return reject('same_venue', '多空两腿须选择不同交易所');
@@ -459,7 +460,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     return reply.data;
   }
 
-  async function getInstrumentCached(venue: Venue, symbol: string, signal: AbortSignal): Promise<Instrument | null> {
+  async function getInstrumentCached(venue: Venue, symbol: string, signal: AbortSignal, warnings?: string[]): Promise<Instrument | null> {
     const key = `${venue}:${symbol}`;
     const time = now();
     const hit = instrumentCache.get(key);
@@ -471,7 +472,10 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       const inst = await connector.instrument(symbol, { signal: anySignal([signal], timeoutMs) });
       instrumentCache.set(key, { instrument: inst, expiresAt: now() + INSTRUMENT_TTL_MS });
       return inst;
-    } catch {
+    } catch (error) {
+      if (warnings && !signal.aborted) {
+        warnings.push(`${VENUE_NAMES[venue]} 合约核验未通过：${describe(error)}`);
+      }
       return null;
     }
   }
@@ -619,7 +623,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const monitor = monitorQuoteOf(venue, venueSymbol, base);
 
     const [instrument, position, bookAndFund] = await Promise.all([
-      getInstrumentCached(venue, symbol, signal),
+      getInstrumentCached(venue, symbol, signal, warnings),
       getPositionCached(venue, binding, symbol, signal, warnings),
       (async () => {
         if (venue === 'binance') {
@@ -947,6 +951,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       funding,
       spec,
       position,
+      assetClass: instrument?.assetClass ?? null,
       warnings,
     };
   }
@@ -983,13 +988,20 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       : 1;
   }
 
-  async function readVarFunding(base: string, fallbackListing: VarStatsListing | null, signal: AbortSignal, warnings: string[]): Promise<LegFundingDetail> {
+  async function readVarFunding(
+    base: string,
+    instType: 'perpetual_future' | 'perpetual_rwa_future',
+    fallbackListing: VarStatsListing | null,
+    signal: AbortSignal,
+    warnings: string[],
+  ): Promise<LegFundingDetail> {
     const time = now();
-    const hit = varFundingCache.get(base);
+    const cacheKey = `${base}:${instType}`;
+    const hit = varFundingCache.get(cacheKey);
     if (hit && time < hit.expiresAt) return hit.funding;
     try {
       // L207: public /funding/v2 must strictly never attach cookie (token = null).
-      const raw = await requestVariational(`/funding/v2?underlying=${encodeURIComponent(base)}&instrument_type=perpetual_future`, null, {
+      const raw = await requestVariational(`/funding/v2?underlying=${encodeURIComponent(base)}&instrument_type=${instType}`, null, {
         fetcher: deps.variationalFetch,
         signal: anySignal([signal], timeoutMs),
       });
@@ -1012,7 +1024,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       const nums = fundingNumbers(rate, intervalHours);
       if (nums.rate !== null) {
         const result: LegFundingDetail = { ...nums, nextAt, source: 'rest' };
-        varFundingCache.set(base, { funding: result, expiresAt: now() + VAR_FUNDING_TTL_MS });
+        varFundingCache.set(cacheKey, { funding: result, expiresAt: now() + VAR_FUNDING_TTL_MS });
         return result;
       }
     } catch (error) {
@@ -1048,22 +1060,34 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       warnings.push(`Variational 公开统计读取失败：${describe(error)}`);
     }
     const listing = detail?.listing ?? null;
-    const isCryptoPerp = listing !== null
-      ? listing.category === 'crypto' && listing.contractType === 'perpetual'
-      : !statsReadOk;
-    if (listing !== null && !isCryptoPerp) {
-      warnings.push(`${base} 不是 Variational 加密永续合约，已跳过加密永续询价与资金费读取`);
-    } else if (statsReadOk && listing === null) {
-      warnings.push(`Variational 未上架 ${base} 永续合约，已跳过加密永续询价与资金费读取`);
+    let varAssetClass: 'crypto' | 'equity' | null = null;
+    if (listing !== null) {
+      if (listing.contractType === 'perpetual' && listing.category === 'crypto') {
+        varAssetClass = 'crypto';
+      } else if (listing.contractType === 'perpetual' && (listing.category === 'equity' || listing.category === 'etf')) {
+        if (knownEquityTickerOf(base) === base) {
+          varAssetClass = 'equity';
+        } else {
+          warnings.push(`${base} 未通过 1:1 股票/ETF 永续核对，已跳过实时询价与资金费读取`);
+        }
+      } else {
+        warnings.push(`${base} 不是 Variational 可交易的加密或股票/ETF 永续合约，已跳过实时询价与资金费读取`);
+      }
+    } else if (!statsReadOk) {
+      varAssetClass = null;
+    } else {
+      warnings.push(`Variational 未上架 ${base} 永续合约，已跳过实时询价与资金费读取`);
     }
+    const varTradable = varAssetClass !== null || !statsReadOk;
+    const varFundingInstType = varAssetClass === 'equity' ? 'perpetual_rwa_future' : 'perpetual_future';
 
     const knownMark = detail?.livePrice.markPrice ?? listing?.markPrice ?? undefined;
     const probeQty = targetQty ?? variationalProbeQty(knownMark);
 
     const [fundingRes, instRes, quoteRes, posRes] = await Promise.allSettled([
-      isCryptoPerp ? readVarFunding(base, listing, signal, warnings) : Promise.resolve<LegFundingDetail>({ rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null }),
-      isCryptoPerp && hasSession ? getInstrumentCached('variational', symbol, signal) : Promise.resolve(null),
-      isCryptoPerp && hasSession && varConnector ? varConnector.quote(symbol, { signal: anySignal([signal], timeoutMs), quantity: probeQty }) : Promise.resolve(null),
+      varTradable ? readVarFunding(base, varFundingInstType, listing, signal, warnings) : Promise.resolve<LegFundingDetail>({ rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null }),
+      varTradable && hasSession ? getInstrumentCached('variational', symbol, signal) : Promise.resolve(null),
+      varTradable && hasSession && varConnector ? varConnector.quote(symbol, { signal: anySignal([signal], timeoutMs), quantity: probeQty }) : Promise.resolve(null),
       getPositionCached('variational', binding, symbol, signal, warnings),
     ]);
 
@@ -1115,7 +1139,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
 
     const fundingFromRest = fundingRes.status === 'fulfilled' && fundingRes.value.rate !== null ? fundingRes.value : null;
     const statsHours = intervalSecondsToHours(listing?.fundingIntervalS);
-    const funding: LegFundingDetail = !isCryptoPerp
+    const funding: LegFundingDetail = !varTradable
       ? { rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null }
       : fundingFromRest
         ?? (listing?.fundingAnnualized !== null && listing?.fundingAnnualized !== undefined
@@ -1175,6 +1199,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         tickSize: inst?.tickSize ?? '0.00000001',
       },
       position,
+      assetClass: inst?.assetClass ?? varAssetClass,
       warnings,
     };
   }
@@ -1196,6 +1221,11 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       : readCexLeg(side, venue, query.symbol, query.base, query.quantity, activeAccounts.get(venue), signal);
 
     const [long, short] = await Promise.all([readLeg('long', query.longVenue), readLeg('short', query.shortVenue)]);
+    if (long.assetClass && short.assetClass && long.assetClass !== short.assetClass) {
+      const msg = '两腿合约资产类别不一致（加密与股票/ETF 不可跨类配对），无法下单';
+      long.warnings.push(msg);
+      short.warnings.push(msg);
+    }
 
     const open = pctAndBps(short.bid, long.ask);
     const close = pctAndBps(short.ask, long.bid);

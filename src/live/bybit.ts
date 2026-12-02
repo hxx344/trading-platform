@@ -1,4 +1,4 @@
-import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from '../native-spread/symbols.ts';
 // Real Bybit V5 connector (3.0b): linear orders by orderLinkId and the native chase strategy (/v5/strategy/*). Endpoints
 // and the codes that prove a refusal mirror the production client server/trading-execution-exchanges.mjs; the chase shapes
 // follow the real-account report in docs/unified-platform-phase0-inventory.md item 47.
@@ -39,6 +39,29 @@ const MAX_REMEMBERED_STRATEGIES = 1_000;
 const ORDER_LINK_ID = /^[A-Za-z0-9_-]{1,36}$/;
 const ORDER_TERMINAL: Record<string, OrderStatus> = { Filled: 'filled', Cancelled: 'canceled', PartiallyFilledCanceled: 'canceled', Deactivated: 'canceled', Rejected: 'rejected' };
 const ORDER_PENDING: Record<string, OrderStatus> = { Created: 'acknowledged', New: 'new', PartiallyFilled: 'partially-filled' };
+function bybitNativeAssetClass(symbol: string, row: Record<string, unknown>): 'crypto' | 'equity' | null {
+  const base = symbol.slice(0, -4);
+  if (row.baseCoin !== base) return null;
+  if (row.isPreListing !== undefined && row.isPreListing !== false) return null;
+  if (row.deliveryTime !== '0' && row.deliveryTime !== 0) return null;
+  const symType = typeof row.symbolType === 'string' ? row.symbolType.toLowerCase() : null;
+  if (symType === null) return null;
+  if (['', 'crypto', 'innovation'].includes(symType) && !row.marketRegion && !row.underlyingTicker) {
+    return 'crypto';
+  }
+  const expectedUnderlying = verifiedEquityUnderlyingOf('bybit', symbol);
+  if (
+    verifiedEquityBase('bybit', symbol) === base
+    && expectedUnderlying !== null
+    && (symType === 'stock' || symType === 'etf')
+    && Boolean(row.marketRegion)
+    && row.underlyingTicker === expectedUnderlying
+  ) {
+    return 'equity';
+  }
+  return null;
+}
+
 /** Strategy status: 2 running, 3 and 4 ended, 5 and 6 paused by the venue. Child status 2 and 4 are still open. */
 const STRATEGY_STATES = [2, 3, 4, 5, 6] as const;
 const CHILD_STATES = [2, 3, 4, 5, 6, 7] as const;
@@ -426,10 +449,11 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (matched.length === 0) return { venue: 'bybit', accountId, positions: [], receivedAt: now() };
       const uniqueSymbols = [...new Set(matched.map(item => item.rawSymbol))];
       if (restricted) {
+        const instruments = new Map<string, Instrument>();
         const skippedSymbols = new Set<string>();
         await Promise.all(uniqueSymbols.map(async symbol => {
           try {
-            await connector.instrument(symbol, { signal });
+            instruments.set(symbol, await connector.instrument(symbol, { signal }));
           } catch (error) {
             const msg = error instanceof Error ? error.message : '';
             if (error instanceof VenueError && error.kind === 'read-failed' && (
@@ -445,7 +469,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         const positions: NativePositionRow[] = matched
           .filter(item => !skippedSymbols.has(item.rawSymbol))
           .map(({ rawSymbol, ...row }) => ({
-            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: 'crypto', tradableNative: true,
+            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: instruments.get(rawSymbol)?.assetClass ?? 'crypto', tradableNative: true,
           }));
         return { venue: 'bybit', accountId, positions, receivedAt: now() };
       }
@@ -459,6 +483,14 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         const symType = typeof meta?.symbolType === 'string' ? meta.symbolType.toLowerCase() : '';
         const underlying = typeof meta?.underlyingTicker === 'string' ? meta.underlyingTicker.trim() : '';
         const baseCoin = typeof meta?.baseCoin === 'string' ? meta.baseCoin.trim().toUpperCase() : '';
+        const isTradableBase = isNativeSymbol(rawSymbol) && meta !== null
+          && meta.symbol === rawSymbol
+          && meta.status === 'Trading'
+          && meta.contractType === 'LinearPerpetual'
+          && meta.quoteCoin === 'USDT'
+          && meta.settleCoin === 'USDT'
+          && meta.unifiedMarginTrade === true;
+        const nativeClass = isTradableBase ? bybitNativeAssetClass(rawSymbol, meta!) : null;
         const isExplicitCryptoType = symType === 'crypto' || symType === 'innovation';
         const isEquity = ['stock', 'etf', 'xstocks', 'mstocks'].includes(symType)
           || (Boolean(meta?.marketRegion) && Boolean(underlying))
@@ -469,30 +501,17 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
             : '';
           const canonicalBase = eqTicker
             ?? (/^[A-Z][A-Z0-9._-]{0,19}$/i.test(underlying) ? underlying.toUpperCase() : stripped || baseCoin || rawSymbol.slice(0, -4));
+          const tradableNative = nativeClass === 'equity' && rawSymbol === `${canonicalBase}USDT`;
           return {
             ...row,
             symbol: `${canonicalBase}USDT`,
             venueSymbol: rawSymbol,
             canonicalBase,
             assetClass: 'equity',
-            tradableNative: false,
+            tradableNative,
           };
         }
-        const isTradableCrypto = isNativeSymbol(rawSymbol) && meta !== null
-          && meta.symbol === rawSymbol
-          && meta.status === 'Trading'
-          && meta.contractType === 'LinearPerpetual'
-          && meta.quoteCoin === 'USDT'
-          && meta.settleCoin === 'USDT'
-          && meta.unifiedMarginTrade === true
-          && meta.baseCoin === rawSymbol.slice(0, -4)
-          && typeof meta.symbolType === 'string'
-          && ['', 'crypto', 'innovation'].includes(meta.symbolType.toLowerCase())
-          && (meta.isPreListing === undefined || meta.isPreListing === false)
-          && (meta.deliveryTime === '0' || meta.deliveryTime === 0)
-          && !meta.marketRegion
-          && !meta.underlyingTicker;
-        if (isTradableCrypto) {
+        if (nativeClass === 'crypto') {
           return {
             ...row,
             symbol: rawSymbol,
@@ -604,20 +623,28 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       const rows = list(result.list, '合约目录', 2);
       if (result.category !== 'linear' || rows.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
       const row = record(rows[0], '合约');
-      if (isNativeSymbol(symbol) && (
-        row.baseCoin !== symbol.slice(0, -4)
-        || typeof row.symbolType !== 'string' || !['', 'crypto', 'innovation'].includes(row.symbolType.toLowerCase())
-        || (row.isPreListing !== undefined && row.isPreListing !== false)
-        || (row.deliveryTime !== '0' && row.deliveryTime !== 0)
-        || Boolean(row.marketRegion) || Boolean(row.underlyingTicker)
-      )) throw new ShapeError(`${symbol} 基础币或永续合约身份不符`);
+      let assetClass: 'crypto' | 'equity' | undefined;
+      if (isNativeSymbol(symbol)) {
+        const parsedClass = bybitNativeAssetClass(symbol, row);
+        if (!parsedClass) throw new ShapeError(`${symbol} 基础币或永续合约身份不符`);
+        assetClass = parsedClass;
+      }
       if (row.symbol !== symbol || row.status !== 'Trading' || row.contractType !== 'LinearPerpetual' || row.quoteCoin !== 'USDT' || row.settleCoin !== 'USDT' || row.unifiedMarginTrade !== true) throw new ShapeError(`${symbol} 当前不可交易或不是 USDT 永续`);
       const price = record(row.priceFilter, '价格规则'), lot = record(row.lotSizeFilter, '数量规则');
       const fields = {
         tickSize: amount(price.tickSize, '价格步长'), quantityStep: amount(lot.qtyStep, '数量步长'), minQuantity: amount(lot.minOrderQty, '最小数量'), maxQuantity: amount(lot.maxOrderQty, '最大数量'),
         maxMarketQuantity: amount(lot.maxMktOrderQty, '市价最大数量'), minNotional: amount(lot.minNotionalValue, '最小名义金额', 'nonnegative'),
       };
-      const instrument: Instrument = { venue: 'bybit', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', ...fields, catalogVersion: `by-${createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 16)}` };
+      const instrument: Instrument = {
+        venue: 'bybit',
+        symbol,
+        kind: 'linear-perpetual',
+        settleAsset: 'USDT',
+        contractSize: '1',
+        ...fields,
+        catalogVersion: `by-${createHash('sha256').update(JSON.stringify(assetClass ? [assetClass, fields] : fields)).digest('hex').slice(0, 16)}`,
+        ...(assetClass ? { assetClass } : {}),
+      };
       cacheBounded(rules, symbol, { instrument, expiresAt: now() + ruleTtlMs }, now(), pinnedReadSymbols);
       return { ...instrument };
     }),

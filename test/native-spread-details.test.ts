@@ -229,7 +229,7 @@ test('跨所详情：OKX 盘口按 ctVal 精确换算基础币深度，缺少合
     assert.equal(depthFailed.long.topBids.length, 0);
     assert.ok(depthFailed.long.warnings.some(w => /深度读取失败/.test(w)));
     for (const blocked of ['1000PEPEUSDT', 'LUNAUSDT', 'USDTUSDT']) {
-      await assert.rejects(noConnDetails({ symbol: blocked, longVenue: 'okx', shortVenue: 'binance' }), /1:1 加密线性永续/);
+      await assert.rejects(noConnDetails({ symbol: blocked, longVenue: 'okx', shortVenue: 'binance' }), /1:1 加密或股票\/ETF 线性永续合约/);
     }
   } finally {
     session.stop();
@@ -419,40 +419,60 @@ test('HTTP 原生跨所未启用时 /api/native-spread/details 与 /symbols 返�
   }
 });
 
-test('跨所详情：Variational 28800s/14400s 资金费换算与 stats 回退、认证询价与非加密拦截', async () => {
+test('跨所详情：Variational 28800s/14400s 资金费换算、1:1 股票/ETF 询价与 RWA 资金费、非核对拦截及跨类冲突告警', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-details-btc-8h-'));
   let now = Date.UTC(2026, 11, 2, 11, 0, 0);
   const addr = '0x33334444555566667777888899990000aaaabbbb';
   const token = fakeVariationalToken(now + 3_600_000, 'd8h', addr);
   let failFunding = false;
+  let failStats = false;
   let meCalls = 0;
   let fundingCalls = 0;
   let indicativeCalls = 0;
+  const fundingQueries: string[] = [];
 
   const varFetch = async (url: string, init: RequestInit = {}) => {
     const u = new URL(url);
     if (u.pathname === '/api/me') { meCalls++; return json({ token, address: addr }); }
     if (u.pathname === '/api/funding/v2') {
       fundingCalls++;
+      fundingQueries.push(`${u.searchParams.get('underlying')}:${u.searchParams.get('instrument_type')}`);
       if (failFunding) return new Response('funding down', { status: 500 });
       const base = u.searchParams.get('underlying');
       const intervalS = base === 'WIF' ? 14_400 : 28_800;
-      return json({ underlying: base, predicted_funding_rate: '0.1095', funding_interval_s: intervalS, next_funding_time: now + 3_600_000 });
+      const rate = base === 'INTC' || base === 'QQQ' ? '0.02' : '0.1095';
+      return json({ underlying: base, predicted_funding_rate: rate, funding_interval_s: intervalS, next_funding_time: now + 3_600_000 });
     }
     if (u.pathname === '/api/quotes/indicative') {
       indicativeCalls++;
       const body = JSON.parse(String(init.body ?? '{}')) as { instrument: Record<string, unknown>; qty: string };
-      assert.equal(body.instrument.funding_interval_s, 3600);
-      const isWif = body.instrument.underlying === 'WIF';
+      const uSym = String(body.instrument.underlying);
+      if (uSym === 'INTC' || uSym === 'QQQ') {
+        assert.equal(body.instrument.instrument_type, 'perpetual_rwa_future');
+        assert.equal(body.instrument.kind, uSym === 'QQQ' ? 'etf' : 'equity');
+      } else {
+        assert.equal(body.instrument.funding_interval_s, 3600);
+      }
+      const isWif = uSym === 'WIF';
+      const isIntc = uSym === 'INTC';
+      const isQqq = uSym === 'QQQ';
+      const [bid, ask, mark] = isWif
+        ? ['0.139', '0.141', '0.14']
+        : isIntc
+          ? ['59.10', '59.14', '59.12']
+          : isQqq
+            ? ['520.1', '520.3', '520.2']
+            : ['59990', '60010', '60000'];
+      const step = isIntc || isQqq ? '0.1' : '0.001';
       return json({
         quote_id: `q-${indicativeCalls}`,
         instrument: body.instrument,
         qty: body.qty,
-        bid: isWif ? '0.139' : '59990',
-        ask: isWif ? '0.141' : '60010',
-        mark_price: isWif ? '0.14' : '60000',
+        bid,
+        ask,
+        mark_price: mark,
         timestamp: new Date(now).toISOString(),
-        qty_limits: { bid: { min_qty: '0.001', max_qty: '50', min_qty_tick: '0.001' }, ask: { min_qty: '0.001', max_qty: '50', min_qty_tick: '0.001' } },
+        qty_limits: { bid: { min_qty: step, max_qty: '50', min_qty_tick: step }, ask: { min_qty: step, max_qty: '50', min_qty_tick: step } },
       });
     }
     if (u.pathname === '/api/positions' || u.pathname === '/api/orders/v2') return json([]);
@@ -462,14 +482,15 @@ test('跨所详情：Variational 28800s/14400s 资金费换算与 stats 回退�
   const publicFetch = async (url: string) => {
     const u = new URL(url);
     if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/depth') {
-      return json({ E: now - 200, bids: [['59985', '2']], asks: [['59995', '2']] });
+      return json({ E: now - 200, bids: [['59.13', '100']], asks: [['59.15', '100']] });
     }
     if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/premiumIndex') {
       const sym = u.searchParams.get('symbol') ?? 'BTCUSDT';
-      return json({ symbol: sym, markPrice: '59990', indexPrice: '59988', lastFundingRate: '0.0001', nextFundingTime: now + 3_600_000, time: now });
+      return json({ symbol: sym, markPrice: '59.14', indexPrice: '59.14', lastFundingRate: '0.0001', nextFundingTime: now + 3_600_000, time: now });
     }
     if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/fundingInfo') return json([]);
     if (u.hostname.includes('variational.io') && u.pathname === '/metadata/v2/stats') {
+      if (failStats) return new Response('stats down', { status: 500 });
       return json({
         listings: [
           {
@@ -485,10 +506,28 @@ test('跨所详情：Variational 28800s/14400s 资金费换算与 stats 回退�
             quotes: { updated_at: new Date(now).toISOString(), base: { bid: '0.139', ask: '0.141' } },
           },
           {
-            ticker: 'AAPL-PERP', contract_type: 'perpetual', name: 'Apple Inc.', mark_price: '230',
+            ticker: 'INTC-PERP', contract_type: 'perpetual', name: 'Intel Corporation', mark_price: '59.12',
+            volume_24h: '1200000', open_interest: { long_open_interest: '500000', short_open_interest: '450000' },
+            funding: { interval_seconds: 28_800, next: { annualized_rate: '0.02' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '59.09', ask: '59.15' } },
+          },
+          {
+            ticker: 'QQQ-PERP', contract_type: 'perpetual', name: 'Invesco QQQ Trust', mark_price: '520.2',
+            volume_24h: '3200000', open_interest: { long_open_interest: '900000', short_open_interest: '800000' },
+            funding: { interval_seconds: 28_800, next: { annualized_rate: '0.02' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '520.0', ask: '520.4' } },
+          },
+          {
+            ticker: 'FAKEEQ-PERP', contract_type: 'perpetual', name: 'Fake Equity Inc.', mark_price: '230',
             volume_24h: '41000', open_interest: { long_open_interest: '18000', short_open_interest: '16000' },
             funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } },
             quotes: { updated_at: new Date(now).toISOString(), base: { bid: '229.9', ask: '230.1' } },
+          },
+          {
+            ticker: 'MISMATCH-PERP', contract_type: 'perpetual', name: 'Mismatch Crypto Token', mark_price: '59.12',
+            volume_24h: '41000', open_interest: { long_open_interest: '18000', short_open_interest: '16000' },
+            funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '59.09', ask: '59.15' } },
           },
           {
             ticker: 'FOOSWAP-SWAP', contract_type: 'swap', name: 'Foo Crypto Swap', mark_price: '12',
@@ -505,19 +544,30 @@ test('跨所详情：Variational 28800s/14400s 资金费换算与 stats 回退�
   const session = createVariationalSession({ dir, fetcher: varFetch as never, now: () => now, log: () => {} });
   const fakeBn = new bn.FakeBinance();
   fakeBn.info = [
-    bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL' }),
-    bn.symbolInfo({ symbol: 'WIFUSDT', baseAsset: 'WIF', contractType: 'PERPETUAL' }),
-    bn.symbolInfo({ symbol: 'AAPLUSDT', baseAsset: 'AAPL', contractType: 'PERPETUAL' }),
-    bn.symbolInfo({ symbol: 'FOOSWAPUSDT', baseAsset: 'FOOSWAP', contractType: 'PERPETUAL' }),
-    bn.symbolInfo({ symbol: 'NOTLISTEDUSDT', baseAsset: 'NOTLISTED', contractType: 'PERPETUAL' }),
+    bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'WIFUSDT', baseAsset: 'WIF', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'INTCUSDT', baseAsset: 'INTC', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'QQQUSDT', baseAsset: 'QQQ', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'FAKEEQUSDT', baseAsset: 'FAKEEQ', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'FOOSWAPUSDT', baseAsset: 'FOOSWAP', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'NOTLISTEDUSDT', baseAsset: 'NOTLISTED', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'MISMATCHUSDT', baseAsset: 'MISMATCH', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
   ];
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
+  const originalBnInstrument = bnConn.instrument.bind(bnConn);
+  const patchedBnConn = {
+    ...bnConn,
+    async instrument(symbol: string, opts: { signal: AbortSignal }) {
+      const inst = await originalBnInstrument(symbol, opts);
+      return symbol === 'MISMATCHUSDT' ? { ...inst, assetClass: 'equity' as const } : inst;
+    },
+  };
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch: publicFetch as never, now: () => now });
   const readDetails = createNativeSpreadDetails({
     fetchImpl: publicFetch as never,
     variationalFetch: varFetch as never,
     variationalSession: session,
-    connectors: [bnConn, varConn],
+    connectors: [patchedBnConn, varConn],
     accounts: () => [],
     now: () => now,
   });
@@ -551,23 +601,103 @@ test('跨所详情：Variational 28800s/14400s 资金费换算与 stats 回退�
     assert.equal(wifStatsFallback.short.funding.intervalHours, 4);
     assert.ok(Math.abs((wifStatsFallback.short.funding.rate ?? 0) - (0.1095 * 4) / 8760) < 1e-12);
 
-    // 4. Non-crypto RWA (AAPL), crypto-named swap (FOOSWAP), and unlisted (NOTLISTED) must skip /api/funding/v2, /api/quotes/indicative, and /api/me
+    // 4. Verified 1:1 equity (INTC) & ETF (QQQ) read perpetual_rwa_future funding + indicative + step size with zero non-crypto warning
     failFunding = false;
+    const intcDetail = await readDetails({ symbol: 'INTCUSDT', longVenue: 'variational', shortVenue: 'binance', quantity: '20' });
+    assert.equal(intcDetail.long.assetClass, 'equity');
+    assert.equal(intcDetail.short.assetClass, 'equity');
+    assert.equal(intcDetail.long.indicative?.bid, '59.1');
+    assert.equal(intcDetail.long.spec.quantityStep, '0.1');
+    assert.equal(intcDetail.short.spec.quantityStep, '0.1');
+    assert.equal(intcDetail.long.funding.source, 'rest');
+    assert.equal(intcDetail.long.warnings.length, 0);
+    assert.equal(fundingQueries.includes('INTC:perpetual_rwa_future'), true);
+
+    const qqqDetail = await readDetails({ symbol: 'QQQUSDT', longVenue: 'binance', shortVenue: 'variational', quantity: '5' });
+    assert.equal(qqqDetail.short.assetClass, 'equity');
+    assert.equal(qqqDetail.short.indicative?.bid, '520.1');
+    assert.equal(qqqDetail.short.funding.source, 'rest');
+    assert.equal(qqqDetail.short.warnings.length, 0);
+    assert.equal(fundingQueries.includes('QQQ:perpetual_rwa_future'), true);
+
+    // 5. Unverified equity (FAKEEQ), crypto-named swap (FOOSWAP), and unlisted (NOTLISTED) must skip /api/me, /api/funding/v2, and /api/quotes/indicative
     const meBefore = meCalls;
     const fundingBefore = fundingCalls;
     const indicativeBefore = indicativeCalls;
-    const aaplDetail = await readDetails({ symbol: 'AAPLUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    const fakeEqDetail = await readDetails({ symbol: 'FAKEEQUSDT', longVenue: 'binance', shortVenue: 'variational' });
     const swapDetail = await readDetails({ symbol: 'FOOSWAPUSDT', longVenue: 'binance', shortVenue: 'variational' });
     const unlistedDetail = await readDetails({ symbol: 'NOTLISTEDUSDT', longVenue: 'binance', shortVenue: 'variational' });
-    assert.equal(meCalls, meBefore, '非加密/swap/未上架不得调用 /api/me');
-    assert.equal(fundingCalls, fundingBefore, '非加密/swap/未上架不得调用 /api/funding/v2');
-    assert.equal(indicativeCalls, indicativeBefore, '非加密/swap/未上架不得调用 /api/quotes/indicative');
-    assert.equal(aaplDetail.short.indicative, null);
+    assert.equal(meCalls, meBefore, '未核对/swap/未上架不得调用 /api/me');
+    assert.equal(fundingCalls, fundingBefore, '未核对/swap/未上架不得调用 /api/funding/v2');
+    assert.equal(indicativeCalls, indicativeBefore, '未核对/swap/未上架不得调用 /api/quotes/indicative');
+    assert.equal(fakeEqDetail.short.indicative, null);
     assert.equal(swapDetail.short.indicative, null);
     assert.equal(unlistedDetail.short.indicative, null);
-    assert.ok(aaplDetail.short.warnings.some(w => /不是 Variational 加密永续合约/.test(w)));
-    assert.ok(swapDetail.short.warnings.some(w => /不是 Variational 加密永续合约/.test(w)));
+    assert.ok(fakeEqDetail.short.warnings.some(w => /未通过 1:1 股票\/ETF 永续核对/.test(w)));
+    assert.ok(swapDetail.short.warnings.some(w => /不是 Variational 可交易的加密或股票\/ETF 永续合约/.test(w)));
     assert.ok(unlistedDetail.short.warnings.some(w => /未上架 NOTLISTED 永续合约/.test(w)));
+
+    // 6. Cross-asset mismatch emits warning; transient stats failure must NOT fabricate false crypto mismatch warning
+    const mismatchDetail = await readDetails({ symbol: 'MISMATCHUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    assert.ok(mismatchDetail.long.warnings.some(w => /两腿合约资产类别不一致/.test(w)));
+    assert.ok(mismatchDetail.short.warnings.some(w => /两腿合约资产类别不一致/.test(w)));
+
+    now += 150_000;
+    failStats = true;
+    const bnDetailsOnly = createNativeSpreadDetails({
+      fetchImpl: publicFetch as never,
+      variationalFetch: varFetch as never,
+      variationalSession: session,
+      connectors: [patchedBnConn],
+      accounts: () => [],
+      now: () => now,
+    });
+    const noStatsDetail = await bnDetailsOnly({ symbol: 'INTCUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    assert.equal(noStatsDetail.short.assetClass, null);
+    assert.equal(noStatsDetail.long.warnings.some(w => /两腿合约资产类别不一致/.test(w)), false);
+
+    // 7. CEX+CEX 1:1 equity pair (OKX ctVal=0.1 + Binance) & explicit CEX rejection warning surfacing
+    const okCex = new ok.FakeOkx();
+    okCex.instruments = [
+      ok.instrumentRow('INTC-USDT-SWAP', { ctValCcy: 'INTC', ctVal: '0.1', ctMult: '1', instCategory: '3', ruleType: 'normal', expTime: '' }),
+    ];
+    const okConnCex = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: okCex.fetch, now: () => now, billSpacingMs: 0 });
+    const cexDetailsFetch = async (url: string) => {
+      const u = new URL(url);
+      if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/public/instruments') {
+        return json({ code: '0', data: [{ instId: 'INTC-USDT-SWAP', instType: 'SWAP', ctType: 'linear', settleCcy: 'USDT', state: 'live', expTime: '', ctValCcy: 'INTC', ctVal: '0.1', ctMult: '1', lotSz: '1', minSz: '1', tickSz: '0.01', maxMktSz: '10000' }] });
+      }
+      if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/market/books') {
+        return json({ code: '0', data: [{ ts: String(now), bids: [['59.11', '500']], asks: [['59.13', '500']] }] });
+      }
+      if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/public/funding-rate') {
+        return json({ code: '0', data: [{ instId: 'INTC-USDT-SWAP', fundingRate: '0.00005', fundingTime: String(now + 3600_000), nextFundingTime: String(now + 32400_000) }] });
+      }
+      if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/public/mark-price') {
+        return json({ code: '0', data: [{ instId: 'INTC-USDT-SWAP', markPx: '59.12', ts: String(now) }] });
+      }
+      return publicFetch(url);
+    };
+    const cexDetails = createNativeSpreadDetails({
+      fetchImpl: cexDetailsFetch as never,
+      variationalFetch: varFetch as never,
+      variationalSession: session,
+      connectors: [patchedBnConn, okConnCex],
+      accounts: () => [],
+      now: () => now,
+    });
+    const okBnIntc = await cexDetails({ symbol: 'INTCUSDT', longVenue: 'okx', shortVenue: 'binance', quantity: '20' });
+    assert.equal(okBnIntc.long.assetClass, 'equity');
+    assert.equal(okBnIntc.short.assetClass, 'equity');
+    assert.equal(okBnIntc.long.topBids[0]?.quantity, '50');
+    assert.equal(okBnIntc.long.warnings.length, 0);
+    assert.equal(okBnIntc.short.warnings.length, 0);
+
+    // Pre-Market contract rejected by Binance connector must emit visible CEX warning rather than failing silently
+    fakeBn.info.push(bn.symbolInfo({ symbol: 'RIVNUSDT', baseAsset: 'RIVN', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['Pre-Market'], deliveryDate: 4_133_404_800_000 }));
+    const rejectedCexDetail = await cexDetails({ symbol: 'RIVNUSDT', longVenue: 'binance', shortVenue: 'okx' });
+    assert.equal(rejectedCexDetail.long.assetClass, null);
+    assert.ok(rejectedCexDetail.long.warnings.some(w => /Binance 合约核验未通过/.test(w)));
   } finally {
     session.stop();
     rmSync(dir, { recursive: true, force: true });

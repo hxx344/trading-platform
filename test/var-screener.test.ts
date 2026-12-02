@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import {
   VAR_WS_MARKET_STATUS_URL,
   VAR_WS_PRICES_URL,
+  classifyAsset,
   instrumentCandidates,
   instrumentKeyOf,
   parseMarketStatusFrame,
@@ -208,6 +209,19 @@ test('解析：stats 拒绝负数 100k 买价和倒挂，WS 状态帧与价格�
   }, T0);
   assert.equal(fallbackSnap.listings[0]!.spreadBaseBps, 10);
   assert.equal(fallbackSnap.listings[0]!.totalOiUsd, null);
+
+  assert.equal(classifyAsset('DIA', 'DIA', 'perpetual'), 'crypto');
+  assert.equal(classifyAsset('TWT', 'Trust Wallet Token', 'perpetual'), 'crypto');
+  assert.equal(classifyAsset('GIGGLE', 'Giggle Fund', 'perpetual'), 'crypto');
+  assert.equal(classifyAsset('BSP', 'Banca Sistema S.p.A.', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('JPM', 'JPMorgan Chase & Co.', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('NVO', 'Novo Nordisk A/S', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('NOK', 'Nokia Oyj', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('TXN', 'Texas Instruments Incorporated', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('BRKB', 'Berkshire Hathaway', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('XIAOMI', 'Xiaomi', 'perpetual'), 'equity');
+  assert.equal(classifyAsset('NVDL', 'GraniteShares 2x Long', 'perpetual'), 'etf');
+  assert.equal(classifyAsset('QQQ', 'Invesco QQQ Trust', 'perpetual'), 'etf');
 });
 
 test('滚动历史：1 分钟去重、24h 窗口裁剪、奇偶中位数与下架清理', () => {
@@ -812,33 +826,63 @@ test('外所资金费状态机：单所 451/429 降级、空闲休眠、监控�
   bigFeed.close();
 });
 
-test('cryptoBases 包含 28800s 与 14400s 的 1:1 加密永续，同时排除非加密/swap/倍率合约', async () => {
+test('cryptoBases 仅含加密永续，nativeBases 另含已核对 1:1 股票/ETF 且 confirmedRwaKind 透传实测 RWA 类型', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const sockets: FakeSocket[] = [];
   const feed = createVarScreenerFeed({
     fetchImpl: async () => new Response(JSON.stringify({
       listings: [
         { ticker: 'WIF-PERP', contract_type: 'perpetual', name: 'dogwifhat', mark_price: '0.14', volume_24h: '5000000', funding: { interval_seconds: 14_400, next: { annualized_rate: '0.1' } } },
         { ticker: 'ARB-PERP', contract_type: 'perpetual', name: 'Arbitrum', mark_price: '0.5', volume_24h: '8000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0.1' } } },
+        { ticker: 'INTC-PERP', contract_type: 'perpetual', name: 'Intel Corporation', mark_price: '59', volume_24h: '12000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'EIDO-PERP', contract_type: 'perpetual', name: 'iShares MSCI Indonesia ETF', mark_price: '11', volume_24h: '4000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
         { ticker: 'AAPL-PERP', contract_type: 'perpetual', name: 'Apple Inc.', mark_price: '230', volume_24h: '9000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'UNVERIFIEDEQ-PERP', contract_type: 'perpetual', name: 'Unverified Eq Inc.', mark_price: '40', volume_24h: '15000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'US500-PERP', contract_type: 'perpetual', name: 'US 500 Index', mark_price: '6000', volume_24h: '15000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
         { ticker: 'XAU-SWAP', contract_type: 'swap', name: 'Swap on Gold Spot', mark_price: '3600', volume_24h: '9000000', funding: { interval_seconds: 86_400, next: { annualized_rate: '0.03' } } },
         { ticker: '1000PEPE-PERP', contract_type: 'perpetual', name: '1000PEPE', mark_price: '0.01', volume_24h: '9000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0.1' } } },
       ],
     }), { status: 200 }),
-    connect: url => new FakeSocket(url),
+    connect: url => { const sock = new FakeSocket(url); sockets.push(sock); return sock; },
+    externalFundingFallback: false,
     log: () => {},
   });
-  try {
-    await settle();
-    const bases = feed.cryptoBases();
-    assert.ok(bases.includes('BTC'));
-    assert.ok(bases.includes('ARB'), '应包含 28800s 周期的动态加密永续');
-    assert.ok(bases.includes('WIF'), '应包含 14400s 周期的动态加密永续');
-    assert.equal(bases.indexOf('ARB') < bases.indexOf('WIF'), true, '动态合约按 24h 成交额降序排列');
-    assert.equal(bases.includes('AAPL'), false);
-    assert.equal(bases.includes('XAU'), false);
-    assert.equal(bases.includes('1000PEPE'), false);
-  } finally {
-    feed.close();
-  }
+  t.after(() => { feed.close(); mock.timers.reset(); });
+  await settle();
+  const bases = feed.cryptoBases();
+  assert.ok(bases.includes('BTC'));
+  assert.ok(bases.includes('ARB'), '应包含 28800s 周期的动态加密永续');
+  assert.ok(bases.includes('WIF'), '应包含 14400s 周期的动态加密永续');
+  assert.equal(bases.indexOf('ARB') < bases.indexOf('WIF'), true, '动态合约按 24h 成交额降序排列');
+  assert.equal(bases.includes('AAPL'), false);
+  assert.equal(bases.includes('INTC'), false);
+  assert.equal(bases.includes('XAU'), false);
+  assert.equal(bases.includes('1000PEPE'), false);
+
+  const nBases = feed.nativeBases();
+  assert.ok(nBases.includes('BTC'));
+  assert.ok(nBases.includes('INTC'));
+  assert.ok(nBases.includes('AAPL'));
+  assert.ok(nBases.includes('EIDO'));
+  assert.equal(nBases.indexOf('INTC') < nBases.indexOf('AAPL'), true);
+  assert.equal(nBases.includes('UNVERIFIEDEQ'), false, '未核对 1:1 的股票不进入 nativeBases');
+  assert.equal(nBases.includes('US500'), false);
+  assert.equal(nBases.includes('XAU'), false);
+  assert.equal(nBases.includes('1000PEPE'), false);
+
+  assert.equal(feed.listingDetail('INTC')?.confirmedRwaKind, null);
+  feed.setWatch(['INTC', 'EIDO', 'ARB']);
+  await settle();
+  const priceSock = sockets.find(s => s.url === VAR_WS_PRICES_URL)!;
+  priceSock.emit('open');
+  await settle();
+  const ts = new Date(Date.now()).toISOString();
+  priceSock.emit('message', { data: JSON.stringify({ channel: 'instrument_price:P-RWA/EQY-INTC-USDC', pricing: { price: '59.1', timestamp: ts } }) });
+  priceSock.emit('message', { data: JSON.stringify({ channel: 'instrument_price:P-RWA/ETF-EIDO-USDC', pricing: { price: '11.0', timestamp: ts } }) });
+  priceSock.emit('message', { data: JSON.stringify({ channel: 'instrument_price:P-ARB-USDC-3600', pricing: { price: '0.5', timestamp: ts } }) });
+  assert.equal(feed.listingDetail('INTC')?.confirmedRwaKind, 'equity');
+  assert.equal(feed.listingDetail('EIDO')?.confirmedRwaKind, 'etf');
+  assert.equal(feed.listingDetail('ARB')?.confirmedRwaKind, null);
 });
 
 test('P3 回归：open 连接仅发送一次初始订阅，Binance premiumIndex 失败时保留已获取的 fundingInfo，只读令牌不唤醒外所 REST', async t => {

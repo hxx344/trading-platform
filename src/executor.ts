@@ -1011,6 +1011,13 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         return { binding: base.binding, instrument: base.instrument, quote, snapshot: base.snapshot };
       }));
     })();
+    if (native) {
+      const longAssetClass = reads[0]!.instrument.assetClass ?? 'crypto';
+      const shortAssetClass = reads[1]!.instrument.assetClass ?? 'crypto';
+      if (longAssetClass !== shortAssetClass) {
+        reject('asset_class_mismatch', '两腿合约资产类别不一致（加密与股票/ETF 不可跨类配对），禁止下单', 409);
+      }
+    }
     // Barrels become each leg's native quantity here, from the contract rules just read; a count that is not a whole number
     // of every leg's steps is refused with the nearest counts both legs can take.
     // Hynix and gold-oil notional becomes each leg's quantity at the book midpoint just read, floored to the step
@@ -1811,7 +1818,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     };
     try {
       if (request.type === 'chase') strategyId = parseStrategyAck(await callVenue('write', signal => chaseConnector(leg.venue).placeChase(binding, strategyRequestOf(request), { signal, beforeSend }))).strategyId;
-      else report = parseOrderReport(await callVenue('write', signal => connectorFor(leg.venue).place(binding, request, { signal, beforeSend, ackOnly: true, positionMode: leg.positionMode })), request, null, { matchClientOrderId: hasClientOrderId(leg.venue) });
+      else report = parseOrderReport(await callVenue('write', signal => connectorFor(leg.venue).place(binding, request, { signal, beforeSend, ackOnly: true, positionMode: leg.positionMode, ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}) })), request, null, { matchClientOrderId: hasClientOrderId(leg.venue) });
     } catch (error) { failure = error; }
     const ackAt = now();
     if (strategyId !== null) {
@@ -1916,7 +1923,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     const binding = bindingOf(row), request = op.request as OrderRequest;
     let report: OrderReport | null;
     try {
-      const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, { signal, remoteId: op.remoteId, positionMode: leg.positionMode }));
+      const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, { signal, remoteId: op.remoteId, positionMode: leg.positionMode, ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}) }));
       report = value === null ? null : parseOrderReport(value, request, op.remoteId, { matchClientOrderId: hasClientOrderId(op.venue) });
     }
     catch (error) {

@@ -256,7 +256,7 @@ export class SimulatedVenue implements VenueConnector {
         symbol,
         venueSymbol: symbol,
         canonicalBase: nativeBaseOf(symbol) ?? symbol.replace(/USDT$/, ''),
-        assetClass: 'crypto',
+        assetClass: this.instruments.get(symbol)?.assetClass ?? 'crypto',
         tradableNative: isNativeSymbol(symbol),
         side,
         quantity,

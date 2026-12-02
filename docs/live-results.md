@@ -307,6 +307,13 @@
 - **OKX**：`/api/v5/account/positions?instType=SWAP` 全量读取下含非加密 TradFi 合约（如美股/商品永续 `instCategory` 跳过而不阻断加密腿）、含 `ctVal` 张数换算（`quantity * markPrice` 与官方一致）及跨全仓/逐仓保证金模式混持时的错配提示与禁手平表现；`/api/v5/account/balance` 与官方账面一致。
 - **Variational**：经 Python 桥调用 `GET /api/portfolio?compute_margin=true` 与 `GET /api/positions` 是否稳定通过 Cloudflare，核实 `balance`（含 `upnl` 与子账户总净权益）、`margin_usage` 与实时仓位 `qty`/`value`/`upnl` 是否与 Omni 官网账户余额及持仓完全一致；验证失效 `401 x-omni-auth: r` 触发立即清槽。
 
+### v0.153.0 新增待实测（1:1 股票与 ETF 永续原生跨所交易）
+
+已在 Variational 公开 `/metadata/v2/stats` 与 WS `/prices` 及三家 CEX 公开合约目录上核对元数据字段，但尚未连接真实交易账户下过真实股票/ETF 订单。部署后用最小数量确认：
+
+- **Variational `perpetual_rwa_future`**：认证询价（`/api/quotes/indicative`）、下单（`/api/orders/new/market`）、持仓读取（`/api/positions`，含可能省略 `kind` 字段的美股/ETF 行）与查单（`/api/orders/v2`）在 `kind: 'equity'`（如 `INTC`、`SPCX`）与 `kind: 'etf'`（如 `QQQ`、`EIDO`）上的实盘表现；美股休市时段下单与 `400/404/422` 单次切换重试行为。
+- **CEX 1:1 股票/ETF 永续**：Binance `TRADIFI_PERPETUAL`（美/港/韩/A 股标的市场交易时段及步长精度）、Bybit `stock`/`ETF`（`underlyingTicker` 与 `minOrderQty`）及 OKX `instCategory: '3'`（含 `ctVal !== 1` 如 `0.1` 的张数折算）跨所双腿开仓、手动「带入平仓」与 `reduceOnly` 自动规则闭环成交。
+
 ## 待实测：Variational `vr-ll-token` 自动续期（[monitor.md](monitor.md)「M-3d-3」，v0.148.0）
 
 只在替身 `omni.variational.io`（`test/monitor-fake.ts`）、本机 Windows 进程与替身后端浏览器上验证过，尚未在真实服务器上用真实 Variational 会话实测。部署后在页面写入一对真实 `vr-token` 与 `vr-ll-token`，从日志与页面状态确认以下事项：

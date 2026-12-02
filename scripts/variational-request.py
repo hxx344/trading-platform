@@ -156,15 +156,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def indicative_instrument(instrument):
-    """The only instruments a quote may name, rebuilt field by field: the oil pair, and the three shapes
-    the Var/Lighter module quotes (src/monitor/variational-transport.ts checks the same)."""
+    """The only instruments a quote may name, rebuilt field by field: the oil pair, the Var/Lighter shapes,
+    and verified equity/ETF RWA perpetuals (src/monitor/variational-transport.ts checks the same)."""
     if not isinstance(instrument, dict) or instrument.get("settlement_asset") != "USDC":
         raise ValueError()
     underlying = instrument.get("underlying")
     if not isinstance(underlying, str) or UNDERLYING.fullmatch(underlying) is None:
         raise ValueError()
     kind, interval = instrument.get("kind"), instrument.get("funding_interval_s")
-    if (instrument.get("instrument_type") == "perpetual_rwa_future" and isinstance(kind, str) and kind in ("commodity", "equity")
+    if (instrument.get("instrument_type") == "perpetual_rwa_future" and isinstance(kind, str) and kind in ("commodity", "equity", "etf")
             and set(instrument) == {"underlying", "instrument_type", "settlement_asset", "kind"}):
         return {"underlying": underlying, "instrument_type": "perpetual_rwa_future", "settlement_asset": "USDC", "kind": kind}
     if (instrument.get("instrument_type") == "perpetual_future" and type(interval) is int and interval == 3600

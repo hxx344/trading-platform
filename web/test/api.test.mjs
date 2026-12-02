@@ -22,6 +22,7 @@ test('api：只读预览与反查 POST 路由超时不误报实盘未知，空�
     '/api/monitor/perpetual/depth',
     '/api/monitor/perpetual/exit',
     '/api/aster/unwind/preview',
+    '/api/var-screener/watch',
   ];
 
   for (const path of queryPaths) {

@@ -58,11 +58,13 @@ import { clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } 
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { newsLoop, newsViews, type NewsHolder } from './news.ts';
+import { varScreenerLoop, varScreenerViews, type VarScreenerHolder } from './var-screener.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { mevSummary } from './mev-config.ts';
 import { DEX_TOKEN_TICK_MS, createDexLink } from './dex.ts';
 import type { NewsOptions } from '../news/feed.ts';
+import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
 const NOTIFY_MS = 2_000;
 const SUMMARY_TICK_MS = 5_000;
@@ -269,6 +271,8 @@ export interface StartOptions {
   watchOptions?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; firstMs?: number; intervalMs?: number };
   /** EQN 快讯与异动行情（docs/news.md）；不给就不连。命令行入口在 config.json 没写 `"news": false` 时给出。 */
   news?: NewsOptions;
+  /** Var 标的筛选（docs/var-screener.md）；不给就不连。命令行入口在 config.json 没写 `"varScreener": false` 时给出。 */
+  varScreener?: VarScreenerOptions;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
   dexSocketPath?: string;
   /** 测试替换 MEV 套利模块的节点传输（只在 config.mev 存在时有用）。 */
@@ -297,7 +301,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, password, app, oilFetch, monitorFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, password, app, oilFetch, monitorFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -459,6 +463,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const readTokens = createReadTokens({ dir });
   // 快讯连接随后台循环开关，启动失败时不会留下连接。
   const news: NewsHolder | null = newsOptions ? { feed: null } : null;
+  // Var 标的筛选随后台循环开关，停服时一并关闭连接。
+  const varScreener: VarScreenerHolder | null = varScreenerOptions ? { feed: null } : null;
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。
   const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
@@ -503,6 +509,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       ...(updates ? { update: updates } : {}),
       ...(news ? { news: newsViews(news) } : {}),
+      ...(varScreener ? { varScreener: varScreenerViews(varScreener) } : {}),
       ...(dex ? { varlighter: dex.forward } : {}),
       mev: mev.views,
       fundingbook: fundingbook.views,
@@ -565,6 +572,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       // Samples the reward markets; on stop it withdraws a live session's quotes inside the drain.
       ...(ondo ? [ondo.loop(context)] : []),
       ...(news && newsOptions ? [newsLoop(news, newsOptions, context)] : []),
+      ...(varScreener && varScreenerOptions ? [varScreenerLoop(varScreener, {
+        externalFunding: () => monitor?.perpetual ? {
+          running: () => monitor.perpetual!.running(),
+          quotes: () => monitor.perpetual!.liveQuotes(),
+        } : null,
+        ...varScreenerOptions,
+      }, context)] : []),
       ...(dex ? [(async () => {
         try {
           while (!context.stopped()) {
@@ -660,7 +674,7 @@ async function main(): Promise<void> {
   if (marketSocketPath !== undefined && !isAbsolute(marketSocketPath)) throw new Error('--market-socket 必须是绝对路径');
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
-  await startService({ config, secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), ...(config.news === false ? {} : { news: {} }), ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config, secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), ...(config.news === false ? {} : { news: {} }), ...(config.varScreener === false ? {} : { varScreener: {} }), ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

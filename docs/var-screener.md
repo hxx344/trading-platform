@@ -1,0 +1,68 @@
+# Var 标的筛选（`var-screener`）
+
+在 Variational Omni 全市场中持续采集各标的持仓量（OI）、三档点差与开休市状态，在页面查看期间按候选名单订阅 WebSocket 实时标记价，并同步对比其他交易所永续资金费率，筛出 **OI 与点差同时处于低位** 及存在跨所费差的品种。
+
+## 1 范围与定级
+
+- **风险等级**：R2（新增公开只读外部数据源、内存滚动统计、只读 HTTP 接口与前端页面；不碰下单、划转、凭据、鉴权边界、主库或部署脚本）。
+- **默认开启**：随执行服务默认启用；在 `config.json` 中写 `"varScreener": false` 可关闭（关闭后不建连接、`/api/var-screener*` 返回 `404`、侧栏入口不显示）。
+- **不进「从工作台导入」**：本模块仅访问 Variational 及各交易所公开免鉴权行情接口，不依赖工作台数据或任何账户密钥，无需导入向导。
+- **对照页面**：工作台没有同功能页面；按 [frontend.md](frontend.md)《页面开发规则》第 2 条复用本服务 `.aster-module` 面板（`.panel` + `.section-head` + `.connection` + `.table-wrap` + `table.data` + `StateViews.tsx` + `use-live-resource.ts`）。
+- **回滚版本**：`v0.148.0`（`sudo bash install.sh --version v0.148.0`）。本模块无持久化数据库与密钥文件；回退前若 `config.json` 中显式写过 `"varScreener"` 字段，须先删除该键（旧版本 `exactKeys` 不认识该键）。
+- **组件隔离边界**：后端代码全部位于 `src/var-screener/` 与 `src/service/var-screener.ts`，不导入 `src/varlighter/**`、`perpetual-feed.ts` 或 `perpetual-exchanges.mjs`（满足 `deploy/component-digests.mjs` 对执行面指纹的隔离检查）。
+
+## 2 上游接口与数据口径
+
+### 2.1 Variational 公开数据源
+
+2026-12-02 实测 Variational Omni 公开接口后确定的混合采集分工：
+
+| 来源 | 地址 | 频率/方式 | 返回内容与已知限制 |
+| --- | --- | --- | --- |
+| 公开统计 REST | `https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/v2/stats` | 每 30 秒顺延拉取（Dedupe/扣除请求耗时） | 全量标的（实测 597 个，含永续 `perpetual` 与差价/指数 `swap`）的 `open_interest.{long_open_interest, short_open_interest}`（单边交易者 USDC 持仓）、`base_spread_bps`、`quotes.{updated_at, base, size_1k, size_100k}`、`mark_price`、`volume_24h`、`funding`、`contract_type`；平台总 `open_interest` 为双边（交易者 + OLP）；边缘缓存约 30–60 秒；低流动性标的 `size_100k.bid` 可能为负数（实测如 `-0.002021`），解析为无效（`null`，界面显示 `—`） |
+| 市场状态 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/market_status` | 常驻一条公开 WS | 连接即推全量状态数组 `[[symbol, "open" \| "closed"], ...]`，实时区分开盘与休市标的 |
+| 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价并仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
+
+说明：实测 `wss://omni-ws-server.prod.ap-northeast-1.variational.io` 仅开放 `/events`、`/portfolio`、`/prices`、`/market_status` 四条路径（非官方 `/quotes/simple` 已下线），故采用 REST 与双 WS 混合采集。
+
+### 2.2 其他交易所永续资金费率（`src/var-screener/external-funding.ts`）
+
+- **双层数据源优先级**：
+  1. **优先复用行情监控（`source: 'monitor'`）**：若服务配置并正在运行 `monitor.perpetual`（`running() === true`），直接从 `liveQuotes()` 零开销汇总最多 **11 家交易所**（`Binance`、`Bybit`、`OKX`、`Bitget`、`Gate`、`Hyperliquid`、`Lighter`、`Aster`、`Kraken`、`rh-Lighter`、`Entropy`），并自动停止兜底轮询；仅采纳 `comparable !== false`、`delisting !== true` 且 `fundingAt` 在 5 分钟内（且不超前本机 5 秒以上）的报价。
+  2. **按需公开 REST 兜底（`source: 'public_rest'`）**：当 `monitor.perpetual` 未配置或未运行时，在页面活跃查看期间按 60 秒周期并行拉取 **Binance**（`/fapi/v1/premiumIndex` + `/fapi/v1/fundingInfo`）、**Bybit**（`/v5/market/tickers?category=linear`）、**Gate**（`/api/v4/futures/usdt/contracts`）与 **Hyperliquid**（`POST /info` `metaAndAssetCtxs`）；无人查看空闲 120 秒后随 WS `/prices` 一起休眠并中止在途请求。
+- **失败隔离与防猜测规则**：
+  - Binance `fundingInfo` 缓存 10 分钟（容忍最旧 1 小时且优先保留已拉到的 `fundingInfo` 即使同轮 `premiumIndex` 失败）；若 `fundingInfo` 不可用且无 1 小时内有效缓存，拒绝猜测默认 8h 周期并对 Binance 本轮报失败。
+  - Bybit 跳过未进入 `verifiedEquityTicker` 的 `*STOCKUSDT`/`*STOCKUSDC`；Gate 排除 `EDGE_USDT`（Base 上的 Definitive）、`is_pre_market`、`in_delisting: true` 与非 `crypto` 的 `contract_type`；Hyperliquid 校验 `collateralToken === 0` 并跳过 `isDelisted` 与含 `:` 的 HIP-3 合约。
+  - 单所响应上限 `4 MB`、`anySignal` 绑定 10 秒超时；返回 `418`/`429` 按 `Retry-After`（5–120 秒，默认 60 秒）进入单所冷却；`451` 地域受限或超时只降级该所并提示中文原因，不阻塞其余交易所与 Var 主统计。
+- **统一年化口径与命名空间隔离**：
+  - 所有单期费率统一折算为年化小数：`annualized = rate × (8760 / intervalHours)`（校验 `|rate| < 1`、`0 < intervalHours <= 168`、`|annualized| < 100`），与 Variational `fundingAnnualized` 同口径对比；`diff = ext.annualized - varAnnualized`（`> 0` 对应 `多Var/空外所`，`< 0` 对应 `空Var/多外所`）。
+  - **加密与股票/ETF 严格命名空间隔离**：Var `crypto` 映射到 `crypto:<normalizeCryptoBase>`（兼容 `1000PEPE`/`kPEPE`、`kraken:XBT -> BTC`、`gate/okx:LUNA -> LUNA2`）；Var `equity`/`etf` 仅按 `equity:<SYMBOL>` 匹配监控 `EQUITY:<SYMBOL>` 或 `src/vendor/perpetual-equities.mjs` 的 `verifiedEquityTicker`；`commodity`（如 `XAU`）、`index`（如 `US500`）与 `other` 返回 `null` 不按代码瞎猜匹配。同所多计价币按 `USDT > USDC > USD > USDG > USD1`、较新时间戳与合约名字典序去重，每所每标的至多一条。
+
+## 3 24h 内存滚动统计与双低评分
+
+- **滚动统计（`src/var-screener/history.ts`）**：纯内存环形缓冲，不建 SQLite；每个标的按不短于 60 秒的步长写入当前总 OI 与三档点差，保留最近 24 小时（最多 1440 个样本点），自动清理超过 24 小时未出现的下架标的。服务重启后重新积累。
+- **双低综合分**：在全市场有效基准池（开市或状态未知、OI 与选中口径点差均有效）内，分别按总 OI 升序和选中档位/口径点差升序计算百分位排名（0–100，越低越靠前）：
+  - `双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2`（0–100 分，越高表示 OI 与点差同时处于越低位置）。
+
+## 4 服务端与接口
+
+- **后台采集（`src/var-screener/feed.ts`、`src/service/var-screener.ts`）**：
+  - REST 轮询完成本轮后才排期下一轮（扣除请求耗时，L049）；每次请求用 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时（不使用原生 `AbortSignal.any`，L206）；`429` 按 `Retry-After`（5–120 秒，默认 30 秒）冷却；失败保留上次快照与中文原因。
+  - 页面读写（`view({ touch: true })` / `setWatch`）触发 `touchViewer()` 唤醒 `/prices` WS 与兜底多所 REST，空闲 120 秒休眠；显式关注列表（最多 20 个标的）2 分钟未续期时回退到按默认双低规则自动挑出的前 20 个开市标的。
+- **HTTP 接口（`src/http.ts`，均须登录）**：
+  - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
+  - `POST /api/var-screener/watch`：须带会话与 `x-pa-executor: 1`；接收 `{ symbols: string[] }`（最多 20 个 `/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/` 且剥离 `-PERP`/`-SWAP` 后非空，与 `VALID_WATCH_SYMBOL` 一致），同步 `/prices` 实时监控名单并返回 `{ watching, limit }`；前端 `web/src/api.ts` 已将其纳入只读查询类 POST 白名单（不误报写操作状态未知）。
+
+## 5 页面（`#/var-screener`）
+
+- **入口**：侧栏「市场与机会 → Var 标的筛选」（位于「快讯」之后），`GET /api/shell` 返回 `modules.varScreener: true` 时显示。
+- **能力**：页头 4 个状态胶囊（REST 统计更新时间、开休市 WS、按需实时价 WS、他所资金费来源与可用所数）；4 格 KPI 摘要（含已匹配他所数量与当前最大跨所费差）；筛选区支持搜索、Base/1k/100k 点差档位、当前/24h 中位口径、资产类别、合约类型、他所资金费筛选（`全部` / `仅有他所费率` / 11 个指定交易所）、多列排序（含「跨所资金费差」）、总 OI 上下限与点差上限及快捷预设、最低 24h 成交额与三条质量开关；表格第 9/10 列展示 Var 年化/周期与跨所最佳费差方向、最多 4 个芯片（`+N`）及可点击展开的明细卡片网格（含单期费率、周期与下次结算时间）。
+- **本地预览**：`pnpm build:web; node scripts/dev-var-screener.ts --port 4735`（使用 `test/var-screener-fake.ts` 替身数据，不连真实外网）。
+
+## 6 验证记录
+
+- **类型检查与构建**：`pnpm check`（`tsc -p tsconfig.json && tsc -p web/tsconfig.json`）通过；`pnpm build:web`（Vite 构建 `web/dist`）通过。
+- **组件依赖隔离**：`node deploy/component-digests.mjs .` 通过，无 `src/varlighter/` 或非 `src/` 依赖进入执行面指纹。
+- **单元测试（Windows 本机）**：`test/var-screener.test.ts`、`test/var-screener-page.test.ts`、`test/read-view.test.ts`、`test/news-page.test.ts`、`web/test/api.test.mjs` 共 52 项全部通过；`test/read-token.test.ts` `--test-name-pattern "白名单"` 通过；覆盖 REST 负数 100k 过滤、24h 中位数、WS `/market_status` 与 `/prices`（退订/断线/休眠清除旧价、晚到退订帧丢弃、`unsupported` 降级、首次 `open` 单次订阅）、多所年化换算与命名空间隔离、Binance `fundingInfo` 缺失拒绝猜 8h 及失败缓存保留、418/429/451 降级、热切换、`ReadViewCache` 204 与 `< 1 MiB` / `?compact=1` `< 512 KiB`、以及鉴权/CSRF/只读令牌 `touch: false`。
+- **双视口浏览器验收**：在 `node scripts/dev-var-screener.ts --port 4735` 替身服务上完成 `1280×800` 与 `390×844` 实测（页头 4 胶囊与 4 KPI 含「有他所费率」「最大费差 33.9% (ALT1/BN)」、`ALT1` 5 所展开/收起卡片网格与 `MCD`/`EIDO` 股票/ETF 匹配、`#vs-ext-venue` 与 `#vs-sort` 筛选排序及「恢复默认」、`390×844` 下 2×2 KPI、`html/body` 宽度 `380px` 无整页溢出且 `.table-wrap` 独立滚动；零 console/pageerror/CSP 错误，零 `[style]` 属性）。
+- **独立审查与 Linux CI**：经两轮独立只读 R2 审查，第 2 轮结论为 **P0 = 0、P1 = 0**，全部 P2/P3 已在同批关闭并复验，详情见 [2026-12-02-var-screener.md](reviews/2026-12-02-var-screener.md)。本机 Windows 跳过的全套 Linux 语义单测与安装测试交由 GitHub Actions Ubuntu CI 运行验证；真实 Variational 与四所生产网络延迟、451 实际可用性待服务器上线后观察。

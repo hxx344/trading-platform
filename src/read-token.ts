@@ -357,6 +357,8 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // Reading the moves keeps the EQN poll going for another 90 seconds (src/news/feed.ts): public, bounded, no credential.
   { path: '/api/news', scope: 'public', query: [] },
   { path: '/api/news/moves', scope: 'public', query: [] },
+  // 令牌读取不唤醒按需 WS / 公开 REST（touch: false），只读当前内存快照；支持 compact=1 / onlyOpen=1 避免超 512 KiB。
+  { path: '/api/var-screener', scope: 'public', query: ['compact', 'onlyOpen'] },
 ];
 
 /**

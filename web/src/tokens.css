@@ -36,6 +36,7 @@
   --error-border:rgba(242,98,107,.35);
   --info:#6EA8FE;
   --info-soft:rgba(110,168,254,.13);
+  --info-border:rgba(110,168,254,.35);
   --off:#8C96A3;
   --up:var(--emerald);
   --down:var(--error);

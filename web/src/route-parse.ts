@@ -2,7 +2,7 @@
 // link opens the same view. Kept free of the DOM so the server-side tests can import it.
 import type { NativePair } from '../../src/native-spread/model.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'settings' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'crossex'; tab: CrossexTab } | { page: 'ondo' } | { page: 'news' } | { page: 'varlighter'; tab: VarLighterTab; symbol: string | null } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'fundingbook'; tab: FundingBookTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'settings' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'crossex'; tab: CrossexTab } | { page: 'ondo' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab; symbol: string | null } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'fundingbook'; tab: FundingBookTab };
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings';
@@ -30,6 +30,7 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/crossex') return { page: 'crossex', tab: 'positions' };
   if (hash === '#/ondo') return { page: 'ondo' };
   if (hash === '#/news') return { page: 'news' };
+  if (hash === '#/var-screener') return { page: 'var-screener' };
   if (hash === '#/varlighter') return { page: 'varlighter', tab: 'overview', symbol: null };
   // v0.112.0 去掉了模拟盘页签，旧链接回到总览。
   if (hash === '#/varlighter/paper') return { page: 'varlighter', tab: 'overview', symbol: null };

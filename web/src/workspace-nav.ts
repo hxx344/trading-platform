@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'options' | 'status' | 'logs' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'options' | 'status' | 'logs' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -23,6 +23,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   monitor: { workspace: 'market', text: '行情监控', href: '#/monitor' },
   // EQN 快讯（docs/news.md）：/api/news 有应答时显示（config.json 写了 "news": false 时没有）。
   news: { workspace: 'market', text: '快讯', href: '#/news' },
+  // Var 标的筛选（docs/var-screener.md）：/api/var-screener 有应答时显示（config.json 写了 "varScreener": false 时没有）。
+  'var-screener': { workspace: 'market', text: 'Var 标的筛选', href: '#/var-screener' },
   oil: { workspace: 'trading', text: '原油', href: '#/oil' },
   hynix: { workspace: 'trading', text: '海力士', href: '#/hynix' },
   // 金油（docs/goldoil.md）：与原油共用执行账户，与海力士同条件显示。

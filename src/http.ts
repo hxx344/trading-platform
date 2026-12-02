@@ -30,6 +30,7 @@ import type { OndoViews } from './service/ondo.ts';
 import { DexOutcomeUnknown } from './dex/ipc.ts';
 import type { DexForward } from './service/dex.ts';
 import type { MevViews } from './service/mev.ts';
+import type { VarScreenerViews } from './service/var-screener.ts';
 import type { FundingBookViews } from './service/fundingbook.ts';
 import type { UnwindViews } from './aster/unwind.ts';
 import { AssetConflict } from './asset/sync-lock.ts';
@@ -201,6 +202,8 @@ export interface ServiceViews {
   update?: { status(): unknown; check(): Promise<unknown>; apply(body: unknown): unknown };
   /** EQN 快讯与异动行情（service/news.ts，docs/news.md）；config.json 写了 `"news": false` 时没有。读取在连接开始前为 null。 */
   news?: { flash(): { items: readonly { url: string | null }[] } | null; moves(): { items: readonly { url: string | null }[] } | null };
+  /** Var 标的筛选（service/var-screener.ts，docs/var-screener.md）；config.json 写了 `"varScreener": false` 时没有。 */
+  varScreener?: VarScreenerViews;
   /** DEX 价差（docs/dexspread.md 第 11 节）：转发给 DEX 价差服务；config.json 写了 `"varLighter": false` 或没有 DEX 套接字时没有。 */
   varlighter?: DexForward;
   /** MEV 套利（service/mev.ts，docs/mev.md）；执行服务总是提供，还没启用时只有启用向导的状态。 */
@@ -606,7 +609,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (request.method === 'GET' && url.pathname === '/api/shell') {
       return send(response, 200, {
         generation: executor.generation, retired: executor.retired, transport: executor.environment === 'mainnet' ? 'live' : 'simulated',
-        modules: { ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
+        modules: { ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), ...(views?.varScreener ? { varScreener: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
           crossex: !!views?.crossex, ondo: !!views?.ondo, news: !!views?.news, varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook },
         monitor: monitorScopes(views?.monitor?.state()),
       } satisfies ShellView);
@@ -1107,6 +1110,56 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const view = url.pathname === '/api/news' ? views.news.flash() : views.news.moves();
       if (view === null) return send(response, 503, { code: 'not_ready', message: 'EQN 快讯正在启动' });
       return send(response, 200, tokenAnswers.has(response) ? readTokenNewsView(view) : view);
+    }
+    if (url.pathname === '/api/var-screener' || url.pathname === '/api/var-screener/watch') {
+      if (!views?.varScreener) return send(response, 404, { code: 'not_found', message: '本服务没有开启 Var 标的筛选' });
+      if (request.method === 'GET' && url.pathname === '/api/var-screener') {
+        const onlyOpenParam = url.searchParams.get('onlyOpen');
+        const compactParam = url.searchParams.get('compact');
+        if (onlyOpenParam !== null && onlyOpenParam !== '0' && onlyOpenParam !== '1') {
+          return send(response, 400, { code: 'invalid_query', message: 'onlyOpen 须为 0 或 1' });
+        }
+        if (compactParam !== null && compactParam !== '0' && compactParam !== '1') {
+          return send(response, 400, { code: 'invalid_query', message: 'compact 须为 0 或 1' });
+        }
+        const rawView = views.varScreener.view({ touch: !tokenAnswers.has(response) });
+        if (rawView === null) return send(response, 503, { code: 'not_ready', message: 'Var 标的筛选正在启动' });
+        let items = rawView.items;
+        if (onlyOpenParam === '1') items = items.filter(item => item.marketStatus !== 'closed');
+        if (compactParam === '1') {
+          items = items.map(item => {
+            let topExt = item.externalFunding;
+            if (topExt.length > 1) {
+              const ref = item.fundingAnnualized ?? 0;
+              let best = topExt[0]!;
+              let bestGap = Math.abs(best.annualized - ref);
+              for (let i = 1; i < topExt.length; i++) {
+                const candidate = topExt[i]!;
+                const gap = Math.abs(candidate.annualized - ref);
+                if (gap > bestGap) { best = candidate; bestGap = gap; }
+              }
+              topExt = [best];
+            }
+            return { ...item, name: '', externalFunding: topExt };
+          });
+        }
+        const replyView = items === rawView.items ? rawView : { ...rawView, items };
+        return send(response, 200, replyView);
+      }
+      if (request.method === 'POST' && url.pathname === '/api/var-screener/watch') {
+        const { symbols } = exactKeys(await readJson(request), ['symbols']);
+        if (
+          !Array.isArray(symbols)
+          || symbols.length > 20
+          || symbols.some(item => typeof item !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/.test(item) || !item.replace(/-(?:PERP|SWAP)$/i, ''))
+        ) {
+          return send(response, 400, { code: 'invalid_symbols', message: 'symbols 须为最多 20 个标的代码字符串的数组' });
+        }
+        const res = views.varScreener.setWatch(symbols);
+        if (res === null) return send(response, 503, { code: 'not_ready', message: 'Var 标的筛选正在启动' });
+        return send(response, 200, res);
+      }
+      return send(response, 404, { code: 'not_found', message: '不存在' });
     }
     if (request.method === 'GET' && (url.pathname === '/api/logs' || url.pathname === '/api/logs/problems')) {
       if (!views?.logs) return send(response, 404, { code: 'not_found', message: '本服务没有页面日志' });

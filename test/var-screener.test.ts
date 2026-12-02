@@ -1,0 +1,863 @@
+// Var 标的筛选后端测试（docs/var-screener.md）：
+// 覆盖 REST/WS 解析（含负数 100k 买价）、24h 内存滚动统计、REST 限流顺延调度、WS /market_status、
+// 按需 WS /prices（哨兵、时间戳去重、不支持编码降级黑名单、空闲关闭）、服务配置与 HTTP 接口。
+import { test, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AddressInfo } from 'node:net';
+import {
+  VAR_WS_MARKET_STATUS_URL,
+  VAR_WS_PRICES_URL,
+  instrumentCandidates,
+  instrumentKeyOf,
+  parseMarketStatusFrame,
+  parsePriceFrame,
+  parseSymbolFromInstrumentKey,
+  parseVarStats,
+} from '../src/var-screener/model.ts';
+import { HISTORY_STEP_MS, HISTORY_WINDOW_MS, VarScreenerHistory } from '../src/var-screener/history.ts';
+import {
+  PRICES_IDLE_MS,
+  RETRY_MAX_MS,
+  STATS_POLL_MS,
+  UNSUPPORTED_TTL_MS,
+  createVarScreenerFeed,
+  type VarScreenerSocket,
+} from '../src/var-screener/feed.ts';
+import {
+  BINANCE_FUNDING_INFO_URL,
+  BINANCE_PREMIUM_INDEX_URL,
+  BYBIT_LINEAR_TICKERS_URL,
+  EXTERNAL_FUNDING_STALE_MS,
+  EXTERNAL_POLL_MS,
+  GATE_USDT_CONTRACTS_URL,
+  HYPERLIQUID_INFO_URL,
+  annualizeFunding,
+  indexMonitorQuotes,
+  listingLookupKey,
+  normalizeCryptoBase,
+  parseBinanceBulkFunding,
+  parseBinanceFundingInfoMap,
+  parseBybitBulkFunding,
+  parseGateBulkFunding,
+  parseHyperliquidBulkFunding,
+  type ExternalFundingQuote,
+} from '../src/var-screener/external-funding.ts';
+import { fakeExternalRestFetch } from './var-screener-fake.ts';
+import { varScreenerLoop, varScreenerViews, type VarScreenerHolder } from '../src/service/var-screener.ts';
+import { parseServiceConfig } from '../src/service/config.ts';
+
+const T0 = Date.parse('2026-12-02T07:00:00Z');
+
+class FakeSocket implements VarScreenerSocket {
+  listeners: Record<string, ((event: any) => void)[]> = {};
+  sent: string[] = [];
+  closed = false;
+  readonly url: string;
+  constructor(url: string) { this.url = url; }
+  addEventListener(type: string, listener: (event: any) => void): void { (this.listeners[type] ??= []).push(listener); }
+  emit(type: string, event: unknown = {}): void { for (const fn of this.listeners[type] ?? []) fn(event); }
+  send(data: string): void { this.sent.push(data); }
+  close(): void { this.closed = true; }
+}
+
+const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+async function advance(ms: number) { mock.timers.tick(ms); await settle(); }
+
+function makeListing(ticker: string, opts: {
+  name?: string;
+  type?: string;
+  mark?: string;
+  longOi?: string;
+  shortOi?: string;
+  baseSpread?: string;
+  bid1k?: string;
+  ask1k?: string;
+  bid100k?: string;
+  ask100k?: string;
+  updatedAt?: string;
+} = {}) {
+  return {
+    ticker,
+    contract_type: opts.type ?? (ticker.endsWith('-SWAP') ? 'swap' : 'perpetual'),
+    name: opts.name ?? ticker,
+    mark_price: opts.mark ?? '100',
+    volume_24h: '50000',
+    open_interest: { long_open_interest: opts.longOi ?? '10000', short_open_interest: opts.shortOi ?? '15000' },
+    funding: { next: { annualized_rate: '0.05' }, interval_seconds: 28800 },
+    base_spread_bps: opts.baseSpread ?? '5',
+    quotes: {
+      updated_at: opts.updatedAt ?? new Date(T0 - 10_000).toISOString(),
+      base: { bid: '99.975', ask: '100.025' },
+      size_1k: { bid: opts.bid1k ?? '99.96', ask: opts.ask1k ?? '100.04' },
+      size_100k: { bid: opts.bid100k ?? '99.5', ask: opts.ask100k ?? '100.5' },
+    },
+  };
+}
+
+function createHarness(initialListings: unknown[] = [makeListing('MCD-PERP', { name: "McDonald's Corporation" })]) {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const sockets: FakeSocket[] = [];
+  const requests: string[] = [];
+  const logs: string[] = [];
+  const state = {
+    listings: initialListings,
+    status: 200,
+    retryAfter: null as string | null,
+    throwBody: false,
+  };
+  const fetchImpl = async (url: string) => {
+    requests.push(url);
+    if (state.status !== 200) {
+      return new Response(JSON.stringify({ error: 'fail' }), {
+        status: state.status,
+        headers: state.retryAfter ? { 'retry-after': state.retryAfter } : {},
+      });
+    }
+    return new Response(JSON.stringify({
+      total_volume_24h: '1000000',
+      cumulative_volume: '50000000',
+      tvl: '20000000',
+      open_interest: '15000000',
+      num_markets: state.listings.length,
+      listings: state.listings,
+    }), { status: 200 });
+  };
+  const feed = createVarScreenerFeed({
+    fetchImpl,
+    connect: url => { const sock = new FakeSocket(url); sockets.push(sock); return sock; },
+    random: () => 0.5,
+    log: line => logs.push(line),
+    externalFundingFallback: false,
+  });
+  return { feed, sockets, requests, logs, state };
+}
+
+test('解析：stats 拒绝负数 100k 买价和倒挂，WS 状态帧与价格帧正确解码', () => {
+  const snap = parseVarStats({
+    total_volume_24h: '1234',
+    open_interest: '5678',
+    num_markets: 3,
+    listings: [
+      makeListing('XNY-PERP', { name: 'Codatta', mark: '0.004625', longOi: '33775.1', shortOi: '5415.8', baseSpread: '101.608', bid1k: '0.004575', ask1k: '0.004782', bid100k: '-0.002021', ask100k: '0.0121' }),
+      makeListing('BAD-PERP', { mark: '10', bid1k: '11', ask1k: '9' }),
+      makeListing('NO-MARK', { mark: '-1' }),
+      { ticker: 'XAU-SWAP', contract_type: 'swap', name: 'Swap on Gold Spot', mark_price: '3600', open_interest: { long_open_interest: '100', short_open_interest: '200' } },
+    ],
+  }, T0);
+  assert.equal(snap.listings.length, 3);
+  const xny = snap.listings.find(x => x.ticker === 'XNY-PERP')!;
+  assert.equal(xny.symbol, 'XNY');
+  assert.equal(xny.category, 'crypto');
+  assert.equal(xny.totalOiUsd, 39190.9);
+  assert.ok(xny.spread1kBps !== null && xny.spread1kBps > 400);
+  assert.equal(xny.spread100kBps, null, '负数 size_100k.bid 必须判为无效 null');
+
+  const bad = snap.listings.find(x => x.ticker === 'BAD-PERP')!;
+  assert.equal(bad.spread1kBps, null, '倒挂盘口不计入');
+
+  const xau = snap.listings.find(x => x.ticker === 'XAU-SWAP')!;
+  assert.equal(xau.contractType, 'swap');
+  assert.equal(xau.category, 'commodity');
+
+  assert.throws(() => parseVarStats({ nope: true }, T0), /格式无效/);
+
+  const statusMap = parseMarketStatusFrame([['MCD', 'open'], ['AAPL', 'closed'], ['BAD', 'other']]);
+  assert.equal(statusMap?.get('MCD'), 'open');
+  assert.equal(statusMap?.get('AAPL'), 'closed');
+  assert.equal(statusMap?.get('BAD'), undefined);
+
+  const tick = parsePriceFrame({
+    channel: 'instrument_price:P-RWA/EQY-MCD-USDC',
+    pricing: { price: '273.5', underlying_price: '273.4', timestamp: new Date(T0).toISOString() },
+  }, T0);
+  assert.deepEqual(tick, {
+    kind: 'tick',
+    instrumentKey: 'P-RWA/EQY-MCD-USDC',
+    symbol: 'MCD',
+    markPrice: 273.5,
+    indexPrice: 273.4,
+    timestamp: new Date(T0).toISOString(),
+    at: T0,
+  });
+
+  assert.equal(
+    instrumentKeyOf(instrumentCandidates('MCD', 'equity', 'perpetual')[0]!),
+    'P-RWA/EQY-MCD-USDC',
+  );
+  assert.equal(
+    instrumentKeyOf(instrumentCandidates('BTC', 'crypto', 'perpetual')[0]!),
+    'P-BTC-USDC-3600',
+  );
+  // 含 '-' 的代码不可被 split('-') 截断。
+  assert.equal(parseSymbolFromInstrumentKey('instrument_price:P-FOO-BAR-USDC-3600'), 'FOO-BAR');
+  assert.equal(parseSymbolFromInstrumentKey('P-RWA/EQY-FOO-BAR-USDC'), 'FOO-BAR');
+
+  // 缺失 base_spread_bps 时回退至 quotes.base，缺失 open_interest 时 totalOiUsd 为 null。
+  const fallbackSnap = parseVarStats({
+    listings: [
+      {
+        ticker: 'FBK-PERP',
+        name: 'Fallback Asset',
+        mark_price: '100',
+        quotes: { updated_at: new Date(T0).toISOString(), base: { bid: '99.95', ask: '100.05' } },
+      },
+    ],
+  }, T0);
+  assert.equal(fallbackSnap.listings[0]!.spreadBaseBps, 10);
+  assert.equal(fallbackSnap.listings[0]!.totalOiUsd, null);
+});
+
+test('滚动历史：1 分钟去重、24h 窗口裁剪、奇偶中位数与下架清理', () => {
+  const history = new VarScreenerHistory();
+  const baseSnap = parseVarStats({
+    listings: [
+      makeListing('MCD-PERP', { longOi: '100', shortOi: '100', baseSpread: '4' }),
+      makeListing('DELIST-PERP', { longOi: '50', shortOi: '50', baseSpread: '8' }),
+    ],
+  }, T0);
+  history.record(baseSnap.listings, T0);
+  // 同分钟内第二次不记录。
+  history.record(parseVarStats({ listings: [makeListing('MCD-PERP', { longOi: '999', shortOi: '999', baseSpread: '99' })] }, T0 + 10_000).listings, T0 + 10_000);
+  assert.equal(history.statsOf('MCD-PERP', T0 + 10_000).samples, 1);
+
+  history.record(parseVarStats({ listings: [makeListing('MCD-PERP', { longOi: '200', shortOi: '200', baseSpread: '8' })] }, T0 + HISTORY_STEP_MS).listings, T0 + HISTORY_STEP_MS);
+  const st2 = history.statsOf('MCD-PERP', T0 + HISTORY_STEP_MS);
+  assert.equal(st2.samples, 2);
+  assert.equal(st2.oiMedian24h, 300);
+  assert.equal(st2.spreadBaseMedian24h, 6);
+
+  history.record(parseVarStats({ listings: [makeListing('MCD-PERP', { longOi: '300', shortOi: '300', baseSpread: '10' })] }, T0 + 2 * HISTORY_STEP_MS).listings, T0 + 2 * HISTORY_STEP_MS);
+  assert.equal(history.statsOf('MCD-PERP', T0 + 2 * HISTORY_STEP_MS).spreadBaseMedian24h, 8);
+
+  // 超过 24h（跨过前面全部 3 个样本点）后旧点与未再出现标的一并淘汰。
+  const tLate = T0 + HISTORY_WINDOW_MS + 3 * HISTORY_STEP_MS;
+  history.record(parseVarStats({ listings: [makeListing('MCD-PERP', { longOi: '500', shortOi: '500', baseSpread: '2' })] }, tLate).listings, tLate);
+  assert.equal(history.statsOf('DELIST-PERP', tLate).samples, 0);
+  assert.equal(history.statsOf('MCD-PERP', tLate).oiMedian24h, 1000);
+});
+
+test('采集器：REST 429 冷却保旧快照，/prices 按需启动、哨兵保留、timestamp 去重、unsupported 降级黑名单及空闲休眠', async t => {
+  const h = createHarness([
+    makeListing('MCD-PERP', { name: "McDonald's Corporation", mark: '100', longOi: '1000', shortOi: '1000' }),
+    makeListing('UNSUP-PERP', { name: 'Crypto Unsup', mark: '10', longOi: '500', shortOi: '500' }),
+    makeListing('BTC-PERP', { name: 'Bitcoin', mark: '60000', longOi: '5000000', shortOi: '5000000' }),
+  ]);
+  t.after(() => { h.feed.close(); mock.timers.reset(); });
+  await settle();
+
+  // 启动时只连 /market_status，无人查看时不连 /prices。
+  assert.equal(h.sockets.length, 1);
+  assert.equal(h.sockets[0]!.url, VAR_WS_MARKET_STATUS_URL);
+  assert.equal(h.requests.length, 1);
+
+  h.sockets[0]!.emit('open');
+  h.sockets[0]!.emit('message', { data: JSON.stringify([['MCD', 'open'], ['UNSUP', 'open'], ['BTC', 'open']]) });
+
+  // 触发 429 后应冷却并保留上一轮快照。
+  h.state.status = 429;
+  h.state.retryAfter = '45';
+  await advance(STATS_POLL_MS);
+  let v = h.feed.view();
+  assert.equal(v.items.length, 3);
+  assert.match(v.rest.error ?? '', /429/);
+
+  // 首次查看已唤醒 /prices。
+  assert.equal(h.sockets.length, 2);
+  const priceSock = h.sockets[1]!;
+  assert.equal(priceSock.url, VAR_WS_PRICES_URL);
+  priceSock.emit('open');
+  await settle();
+
+  const firstSub = JSON.parse(priceSock.sent[0]!);
+  assert.equal(firstSub.action, 'subscribe');
+  assert.ok(firstSub.instruments.some((x: { underlying: string }) => x.underlying === 'BTC'), '永久包含哨兵 BTC');
+
+  // 重复 timestamp 不更新 receivedAt，新 timestamp 更新并算漂移。
+  const ts1 = new Date(Date.now()).toISOString();
+  priceSock.emit('message', { data: JSON.stringify({ channel: 'instrument_price:P-RWA/EQY-MCD-USDC', pricing: { price: '101', underlying_price: '100', timestamp: ts1 } }) });
+  const tFirst = Date.now();
+  await advance(1_000);
+  priceSock.emit('message', { data: JSON.stringify({ channel: 'instrument_price:P-RWA/EQY-MCD-USDC', pricing: { price: '102', underlying_price: '100', timestamp: ts1 } }) });
+  v = h.feed.view();
+  const mcd = v.items.find(x => x.symbol === 'MCD')!;
+  assert.equal(mcd.livePrice.state, 'live');
+  assert.equal(mcd.livePrice.markPrice, 101, '重复 timestamp 被去重');
+  assert.equal(mcd.livePrice.receivedAt, tFirst);
+  assert.equal(mcd.livePrice.driftBps, 100);
+
+  // unsupported instrument 应降级尝试下一个候选编码，全部耗尽进入 1 小时黑名单。
+  h.feed.setWatch(['UNSUP']);
+  await settle();
+  const candidates = instrumentCandidates('UNSUP', 'crypto', 'perpetual');
+  for (let i = 0; i < candidates.length; i++) {
+    priceSock.emit('message', { data: `unsupported instrument: ${instrumentKeyOf(candidates[i]!)}` });
+    await advance(550);
+  }
+  const unsup = h.feed.view().items.find(x => x.symbol === 'UNSUP')!;
+  assert.equal(unsup.livePrice.state, 'unsupported');
+  // 切换 watch 回 MCD，验证哨兵 BTC 未被退订。
+  h.feed.setWatch(['MCD']);
+  const unsubs = priceSock.sent.map(s => JSON.parse(s)).filter(f => f.action === 'unsubscribe');
+  assert.ok(unsubs.every(f => f.instruments.every((inst: { underlying: string }) => inst.underlying !== 'BTC')));
+
+  // 空闲超过 PRICES_IDLE_MS 后自动休眠关闭 /prices，且历史实时价立即失效（P1 回归）。
+  await advance(PRICES_IDLE_MS + 1_000);
+  assert.ok(priceSock.closed);
+  v = h.feed.view();
+  const afterSleepMcd = v.items.find(x => x.symbol === 'MCD')!;
+  assert.notEqual(afterSleepMcd.livePrice.state, 'live');
+  assert.equal(afterSleepMcd.livePrice.markPrice, null);
+  assert.equal(v.pricesWs.confirmedCount, 0);
+  assert.equal(UNSUPPORTED_TTL_MS, 3_600_000);
+});
+
+test('P1/P2 回归：退订与断线重连失效旧实时价；confirmedKey 突遭不支持顺延；先 watch 后收快照切换类别；唤醒与 120s 过期回退', async t => {
+  const h = createHarness([]);
+  t.after(() => { h.feed.close(); mock.timers.reset(); });
+  await settle();
+
+  // snapshot 尚未包含任何标的时先 setWatch(['MCD'])，此时只会有哨兵 BTC。
+  h.feed.setWatch(['MCD']);
+  let v = h.feed.view();
+  assert.equal(h.sockets.length, 2);
+  let priceSock = h.sockets.filter(s => s.url === VAR_WS_PRICES_URL).at(-1)!;
+  priceSock.emit('open');
+  await settle();
+
+  // 15 秒时给一个心跳维持连接不断；30 秒时首个包含 MCD (equity) 与 ALT (crypto) 的 snapshot 到达。
+  await advance(15_000);
+  priceSock.emit('message', { data: JSON.stringify({ type: 'heartbeat', timestamp: new Date(Date.now()).toISOString() }) });
+  h.state.listings = [
+    makeListing('MCD-PERP', { name: "McDonald's Corporation", mark: '200', longOi: '1000', shortOi: '1000' }),
+    makeListing('ALT-PERP', { name: 'Alt Token', mark: '10', longOi: '500', shortOi: '500' }),
+    makeListing('BTC-PERP', { name: 'Bitcoin', mark: '60000', longOi: '9000000', shortOi: '9000000' }),
+  ];
+  await advance(STATS_POLL_MS - 15_000);
+  priceSock = h.sockets.filter(s => s.url === VAR_WS_PRICES_URL).at(-1)!;
+  const subAfterSnap = priceSock.sent.map(s => JSON.parse(s)).filter(f => f.action === 'subscribe').at(-1)!;
+  assert.ok(subAfterSnap.instruments.some((inst: { underlying: string; instrument_type: string }) => inst.underlying === 'MCD' && inst.instrument_type === 'perpetual_rwa_future'));
+
+  // MCD 收到实时报价。
+  priceSock.emit('message', {
+    data: JSON.stringify({
+      channel: 'instrument_price:P-RWA/EQY-MCD-USDC',
+      pricing: { price: '201', underlying_price: '200', timestamp: new Date(Date.now()).toISOString() },
+    }),
+  });
+  v = h.feed.view();
+  assert.equal(v.items.find(x => x.symbol === 'MCD')!.livePrice.state, 'live');
+  assert.equal(v.pricesWs.confirmedCount, 1);
+
+  // 退订 MCD（改 watch 为 ALT），MCD 实时价必须立刻失效，且退订后晚到的在途 MCD 帧被丢弃。
+  h.feed.setWatch(['ALT']);
+  await settle();
+  priceSock.emit('message', {
+    data: JSON.stringify({
+      channel: 'instrument_price:P-RWA/EQY-MCD-USDC',
+      pricing: { price: '209', underlying_price: '200', timestamp: new Date(Date.now() + 100).toISOString() },
+    }),
+  });
+  h.feed.setWatch(['MCD']);
+  await settle();
+  v = h.feed.view();
+  const resubsMcd = v.items.find(x => x.symbol === 'MCD')!;
+  assert.equal(resubsMcd.livePrice.markPrice, null, '退订后的在途旧帧不得写入缓存');
+  h.feed.setWatch(['ALT']);
+  await settle();
+  v = h.feed.view();
+  const unsubMcd = v.items.find(x => x.symbol === 'MCD')!;
+  assert.equal(unsubMcd.livePrice.state, 'idle');
+  assert.equal(unsubMcd.livePrice.markPrice, null);
+  assert.equal(v.pricesWs.confirmedCount, 0);
+
+  // ALT 确认成功后突遭 unsupported instrument，应清空 confirmedKey 并尝试下一候选。
+  priceSock.emit('message', {
+    data: JSON.stringify({
+      channel: 'instrument_price:P-ALT-USDC-3600',
+      pricing: { price: '10.1', underlying_price: '10', timestamp: new Date(Date.now()).toISOString() },
+    }),
+  });
+  assert.equal(h.feed.view().items.find(x => x.symbol === 'ALT')!.livePrice.state, 'live');
+  priceSock.emit('message', { data: 'unsupported instrument: P-ALT-USDC-3600' });
+  await advance(550);
+  const nextAltSub = priceSock.sent.map(s => JSON.parse(s)).filter(f => f.action === 'subscribe').at(-1)!;
+  assert.ok(nextAltSub.instruments.some((inst: { underlying: string; instrument_type: string }) => inst.underlying === 'ALT' && inst.instrument_type === 'perpetual_rwa_future'));
+
+  // WS 断线后所有实时价立即失效，并在重连后恢复；explicitWatch 120s 过期后自动切回默认榜单（含 MCD）。
+  priceSock.emit('close', { code: 1006 });
+  await settle();
+  assert.equal(h.feed.view().pricesWs.state, 'retrying');
+  assert.equal(h.feed.view().pricesWs.confirmedCount, 0);
+
+  await advance(PRICES_IDLE_MS + 5_000);
+  // 重新 view() 唤醒连接，此时 explicitWatch 已超过 120s 失效，默认榜单应选中低 OI 低点差的 MCD/ALT/BTC。
+  v = h.feed.view();
+  assert.equal(v.pricesWs.active, true);
+  assert.ok(v.pricesWs.watching.includes('MCD'));
+  assert.ok(h.sockets.length >= 3);
+});
+
+test('容错：REST 500/非 JSON 恢复与 /market_status WS 断线重连退避', async t => {
+  const h = createHarness([makeListing('MCD-PERP', { name: "McDonald's Corporation" })]);
+  t.after(() => { h.feed.close(); mock.timers.reset(); });
+  await settle();
+
+  const statusSocks = () => h.sockets.filter(s => s.url === VAR_WS_MARKET_STATUS_URL);
+  const statusSock1 = statusSocks()[0]!;
+  statusSock1.emit('open');
+  statusSock1.emit('message', { data: JSON.stringify([['MCD', 'open']]) });
+  await advance(31_000); // 超过 STABLE_MS 重置退避
+  statusSock1.emit('close', { code: 1006 });
+  await settle();
+  assert.equal(h.feed.view().marketStatusWs.state, 'retrying');
+  assert.equal(h.feed.view().marketStatusWs.reconnects, 1);
+  await advance(1_500);
+  assert.equal(statusSocks().length, 2, 'WS /market_status 断线后重连成功');
+  statusSocks()[1]!.emit('open');
+  assert.equal(h.feed.view().marketStatusWs.state, 'open');
+
+  // REST 500 保留旧数据并报告错误，恢复 200 后清除错误且 stale=false。
+  h.state.status = 500;
+  await advance(STATS_POLL_MS);
+  let v = h.feed.view();
+  assert.equal(v.items.length, 1);
+  assert.match(v.rest.error ?? '', /500/);
+
+  h.state.status = 200;
+  await advance(STATS_POLL_MS);
+  v = h.feed.view();
+  assert.equal(v.rest.error, null);
+  assert.equal(v.rest.stale, false);
+  assert.ok(RETRY_MAX_MS >= 60_000);
+});
+
+test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、204 协商及只读令牌白名单', async () => {
+  const baseCfg = { secretsFile: '/etc/trading-platform/secrets.json', pairs: [] };
+  assert.equal(parseServiceConfig(baseCfg).varScreener, undefined);
+  assert.equal(parseServiceConfig({ ...baseCfg, varScreener: true }).varScreener, undefined);
+  assert.equal(parseServiceConfig({ ...baseCfg, varScreener: false }).varScreener, false);
+  assert.throws(() => parseServiceConfig({ ...baseCfg, varScreener: 'no' }), /varScreener 须为 true 或 false/);
+
+  // 停服循环关闭连接。
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const closedSockets: FakeSocket[] = [];
+  const holder: VarScreenerHolder = { feed: null };
+  let stopped = false;
+  let wake = () => {};
+  const loop = varScreenerLoop(holder, {
+    fetchImpl: async () => new Response(JSON.stringify({ listings: [] }), { status: 200 }),
+    connect: url => { const s = new FakeSocket(url); closedSockets.push(s); return s; },
+    log: () => {},
+    externalFundingFallback: false,
+  }, { stopped: () => stopped, pause: () => new Promise<void>(resolve => { wake = resolve; }) });
+  await settle();
+  assert.notEqual(varScreenerViews(holder).view(), null);
+  stopped = true;
+  wake();
+  await loop;
+  mock.timers.reset();
+  assert.ok(closedSockets.every(s => s.closed));
+
+  // HTTP 集成。
+  const { createExecutorServer } = await import('../src/http.ts');
+  const { createHarness: createExecHarness } = await import('./harness.ts');
+  const { createReadTokens } = await import('../src/read-token.ts');
+  const eh = createExecHarness();
+  const tokenDir = mkdtempSync(join(tmpdir(), 'tp-vs-token-'));
+  const httpHolder: VarScreenerHolder = { feed: null };
+  const views: { varScreener?: ReturnType<typeof varScreenerViews> } = {};
+  const server = createExecutorServer({
+    executor: eh.ex,
+    accessToken: 'vs-token-0001',
+    views,
+    readTokens: createReadTokens({ dir: tokenDir, log: () => {} }),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const cookie = ((await fetch(`${base}/login?token=vs-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const get = (path: string, withCookie = true) => fetch(base + path, { headers: withCookie ? { cookie } : {} });
+
+    assert.equal((await get('/api/var-screener', false)).status, 401);
+    assert.equal((await get('/api/var-screener')).status, 404);
+    assert.equal((await (await get('/api/shell')).json() as { modules: { varScreener?: boolean } }).modules.varScreener, undefined);
+
+    views.varScreener = varScreenerViews(httpHolder);
+    assert.equal((await (await get('/api/shell')).json() as { modules: { varScreener?: boolean } }).modules.varScreener, true);
+    assert.equal((await get('/api/var-screener')).status, 503);
+
+    httpHolder.feed = createVarScreenerFeed({
+      fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('MCD-PERP', { name: "McDonald's Corporation" })] }), { status: 200 }),
+      connect: url => new FakeSocket(url),
+      log: () => {},
+      externalFundingFallback: false,
+    });
+    await settle();
+
+    const first = await fetch(`${base}/api/var-screener`, { headers: { cookie, 'x-pa-read-cache': '1' } });
+    assert.equal(first.status, 200);
+    const version = first.headers.get('x-pa-read-version');
+    assert.ok(version);
+    const cached = await fetch(`${base}/api/var-screener`, { headers: { cookie, 'x-pa-read-cache': version! } });
+    assert.equal(cached.status, 204);
+
+    // POST watch 校验 CSRF、参数格式与正常响应。
+    const noCsrf = await fetch(`${base}/api/var-screener/watch`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ symbols: ['MCD'] }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const badBody = await fetch(`${base}/api/var-screener/watch`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ symbols: ['INVALID!'] }),
+    });
+    assert.equal(badBody.status, 400);
+
+    const dashPerp = await fetch(`${base}/api/var-screener/watch`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ symbols: ['-PERP'] }),
+    });
+    assert.equal(dashPerp.status, 400);
+
+    const okWatch = await fetch(`${base}/api/var-screener/watch`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ symbols: ['MCD'] }),
+    });
+    assert.equal(okWatch.status, 200);
+    assert.deepEqual(await okWatch.json(), { watching: ['MCD'], limit: 20 });
+
+    // ?compact=1 / ?onlyOpen=1 参数校验。
+    assert.equal((await get('/api/var-screener?onlyOpen=2')).status, 400);
+    assert.equal((await get('/api/var-screener?compact=yes')).status, 400);
+    assert.equal((await get('/api/var-screener?compact=1&onlyOpen=1')).status, 200);
+
+    // 只读令牌：public 范围允许 GET /api/var-screener（含 compact / onlyOpen），禁止未列参数与 POST watch，且不触发外部唤醒。
+    const { token } = await (await fetch(`${base}/api/read-token/generate`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ name: 'vs', scopes: ['public'] }),
+    })).json() as { token: string };
+    assert.equal((await fetch(`${base}/api/var-screener`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal((await fetch(`${base}/api/var-screener?compact=1&onlyOpen=1`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal((await fetch(`${base}/api/var-screener?extra=1`, { headers: { authorization: `Bearer ${token}` } })).status, 403);
+    assert.equal((await fetch(`${base}/api/var-screener/watch`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{"symbols":["MCD"]}' })).status, 403);
+  } finally {
+    httpHolder.feed?.close();
+    await new Promise(resolve => server.close(resolve));
+    eh.dispose();
+    rmSync(tokenDir, { recursive: true, force: true });
+  }
+});
+
+test('外所资金费：年化换算、越界保护、命名空间隔离、monitor 过滤与计价币去重', () => {
+  assert.equal(annualizeFunding(0.0001, 8), 0.1095);
+  assert.equal(annualizeFunding(0.0000125, 1), 0.1095);
+  assert.equal(annualizeFunding(-0.0002, 4), -0.438);
+  assert.equal(annualizeFunding(1.5, 8), null);
+  assert.equal(annualizeFunding(0.05, 1), null, '年化超过 100 倍截断为 null');
+  assert.equal(annualizeFunding(0.0001, 200), null);
+
+  assert.equal(normalizeCryptoBase('kPEPE', 'hyperliquid'), 'PEPE');
+  assert.equal(normalizeCryptoBase('1000PEPE'), 'PEPE');
+  assert.equal(normalizeCryptoBase('10000BONK'), 'BONK');
+  assert.equal(normalizeCryptoBase('1INCH'), '1INCH');
+  assert.equal(normalizeCryptoBase('XBT', 'kraken'), 'BTC');
+  assert.equal(normalizeCryptoBase('LUNA', 'gate'), 'LUNA2');
+
+  assert.equal(listingLookupKey({ symbol: '1000PEPE', category: 'crypto' }), 'crypto:PEPE');
+  assert.equal(listingLookupKey({ symbol: 'MCD', category: 'equity' }), 'equity:MCD');
+  assert.equal(listingLookupKey({ symbol: 'EIDO', category: 'etf' }), 'equity:EIDO');
+  assert.equal(listingLookupKey({ symbol: 'XAU', category: 'commodity' }), null);
+  assert.equal(listingLookupKey({ symbol: 'US500', category: 'index' }), null);
+
+  const mq = (over: Partial<ExternalFundingQuote>): ExternalFundingQuote => ({
+    exchange: 'binance',
+    symbol: 'BTCUSDT',
+    base: 'BTC',
+    quoteCurrency: 'USDT',
+    fundingRate: 0.0001,
+    fundingIntervalHours: 8,
+    nextFundingAt: T0 + 3_600_000,
+    fundingAt: T0 - 5_000,
+    comparable: true,
+    assetClass: 'crypto',
+    delisting: false,
+    ...over,
+  });
+
+  const indexed = indexMonitorQuotes([
+    mq({ symbol: 'BTCUSDC', quoteCurrency: 'USDC', fundingRate: 0.0005, fundingAt: T0 - 1_000 }),
+    mq({ symbol: 'BTCUSDT', quoteCurrency: 'USDT', fundingRate: 0.0001, fundingAt: T0 - 4_000 }),
+    mq({ exchange: 'bybit', symbol: 'BTCUSDT', fundingRate: 0.0002, fundingAt: T0 - EXTERNAL_FUNDING_STALE_MS - 1 }),
+    mq({ exchange: 'okx', symbol: 'BTC-USDT-SWAP', fundingRate: 0.0001, fundingAt: T0 + 10_000 }),
+    mq({ exchange: 'gate', symbol: 'MCD_USDT', base: 'EQUITY:MCD', assetClass: 'equity', fundingRate: 0.0001 }),
+    mq({ exchange: 'bitget', symbol: 'MCDUSDT', base: 'MCD', assetClass: 'rwa', fundingRate: 0.0009 }),
+    mq({ exchange: 'aster', symbol: 'MCDUSDT', base: 'EQUITY:MCD', comparable: false, fundingRate: 0.0009 }),
+    mq({ exchange: 'lighter', symbol: 'PEPE', base: 'PEPE', delisting: true, fundingRate: 0.0009 }),
+    mq({ exchange: 'hyperliquid', symbol: 'xyz:NVDA', base: 'xyz:NVDA', assetClass: 'crypto', fundingRate: 0.0009 }),
+  ], T0);
+
+  assert.equal(indexed.summary.source, 'monitor');
+  const btcList = indexed.byKey.get('crypto:BTC') ?? [];
+  assert.equal(btcList.length, 1, 'USDT 优先于 USDC 且过期/未来时间戳被丢弃');
+  assert.equal(btcList[0]!.symbol, 'BTCUSDT');
+  assert.equal(btcList[0]!.annualized, 0.1095);
+
+  const mcdList = indexed.byKey.get('equity:MCD') ?? [];
+  assert.equal(mcdList.length, 1, 'EQUITY:MCD 命中且 comparable:false / rwa 被排除');
+  assert.equal(mcdList[0]!.venue, 'gate');
+  assert.equal(indexed.byKey.get('crypto:PEPE'), undefined, 'delisting 被过滤');
+  assert.equal(indexed.byKey.get('crypto:NVDA'), undefined, 'HIP-3 命名空间不归并');
+});
+
+test('外所资金费 REST 解析：Binance 周期缺失不猜 8h、Bybit/Gate/Hyperliquid 过滤规则', () => {
+  assert.throws(() => parseBinanceBulkFunding([{ symbol: 'BTCUSDT', lastFundingRate: '0.0001', nextFundingTime: T0 + 1000 }], null, T0), /不猜测 8h/);
+  const bnInfo = parseBinanceFundingInfoMap([{ symbol: 'ALT1USDT', fundingIntervalHours: 4 }]);
+  const bn = parseBinanceBulkFunding([
+    { symbol: 'BTCUSDT', lastFundingRate: '0.0001', nextFundingTime: T0 + 3600_000, time: T0 - 1_000 },
+    { symbol: 'BTCUSDC', lastFundingRate: '0.0003', nextFundingTime: T0 + 3600_000, time: T0 - 500 },
+    { symbol: 'ALT1USDT', lastFundingRate: '0.0002', nextFundingTime: T0 + 3600_000, time: T0 - 1_000 },
+    { symbol: 'AAPLUSDT', lastFundingRate: '0.00005', nextFundingTime: T0 + 3600_000, time: T0 - 1_000 },
+    { symbol: 'BTCUSDT_261225', lastFundingRate: '0', nextFundingTime: 0, time: T0 - 1_000 },
+    { symbol: 'STALEUSDT', lastFundingRate: '0.0001', nextFundingTime: T0 + 3600_000, time: T0 - 400_000 },
+  ], bnInfo, T0);
+  assert.equal(bn.get('crypto:BTC')?.symbol, 'BTCUSDT');
+  assert.equal(bn.get('crypto:BTC')?.intervalHours, 8);
+  assert.equal(bn.get('crypto:ALT1')?.annualized, 0.438);
+  assert.equal(bn.get('equity:AAPL')?.annualized, 0.05475);
+  assert.equal(bn.has('crypto:STALE'), false);
+
+  const bb = parseBybitBulkFunding({
+    retCode: 0,
+    time: T0 - 500,
+    result: {
+      list: [
+        { symbol: 'MCDUSDT', fundingRate: '0.0001', fundingIntervalHour: '8', nextFundingTime: String(T0 + 3600_000) },
+        { symbol: 'UNVERIFIEDSTOCKUSDT', fundingRate: '0.0002', fundingIntervalHour: '8', nextFundingTime: String(T0 + 3600_000) },
+        { symbol: 'BTC-26DEC26', fundingRate: '', fundingIntervalHour: '', nextFundingTime: '0' },
+      ],
+    },
+  }, T0);
+  assert.equal(bb.get('equity:MCD')?.annualized, 0.1095);
+  assert.equal(bb.has('crypto:UNVERIFIEDSTOCK'), false);
+
+  const gt = parseGateBulkFunding([
+    { name: 'EDGE_USDT', type: 'direct', in_delisting: false, is_pre_market: false, funding_rate: '0.0001', funding_interval: 28800, funding_next_apply: Math.floor(T0 / 1000) + 3600 },
+    { name: 'PRE_USDT', type: 'direct', in_delisting: false, is_pre_market: true, funding_rate: '0.0001', funding_interval: 28800 },
+    { name: 'DEL_USDT', type: 'direct', in_delisting: true, position_size: '0', funding_rate: '0.0001', funding_interval: 28800 },
+    { name: '1000PEPE_USDT', type: 'direct', in_delisting: false, is_pre_market: false, funding_rate: '0.0001', funding_interval: 14400, funding_next_apply: Math.floor(T0 / 1000) + 3600 },
+  ], T0);
+  assert.equal(gt.has('crypto:EDGE'), false);
+  assert.equal(gt.has('crypto:PRE'), false);
+  assert.equal(gt.has('crypto:DEL'), false);
+  assert.equal(gt.get('crypto:PEPE')?.annualized, 0.219);
+
+  const hl = parseHyperliquidBulkFunding([
+    { collateralToken: 0, universe: [{ name: 'kPEPE' }, { name: 'DEAD', isDelisted: true }, { name: 'xyz:AAPL' }] },
+    [{ funding: '0.0000125' }, { funding: '0.001' }, { funding: '0.001' }],
+  ], T0);
+  assert.equal(hl.get('crypto:PEPE')?.intervalHours, 1);
+  assert.equal(hl.get('crypto:PEPE')?.annualized, 0.1095);
+  assert.equal(hl.has('crypto:DEAD'), false);
+  assert.equal(hl.has('crypto:xyz:AAPL'), false);
+});
+
+test('外所资金费状态机：单所 451/429 降级、空闲休眠、监控热切换、204 缓存与载荷 <1MB', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  let monitorActive = false;
+  let extRequests = 0;
+  const fallbackFetch = fakeExternalRestFetch(() => Date.now());
+
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => {
+      const listings = [
+        makeListing('BTC-PERP', { name: 'Bitcoin', longOi: '500000', shortOi: '500000' }),
+        makeListing('ALT1-PERP', { name: 'Alt One', longOi: '2000', shortOi: '3000' }),
+        makeListing('MCD-PERP', { name: "McDonald's Corporation", longOi: '10000', shortOi: '10000' }),
+        makeListing('XAU-SWAP', { name: 'Swap on Gold Spot', type: 'swap' }),
+      ];
+      return new Response(JSON.stringify({ listings }), { status: 200 });
+    },
+    connect: url => {
+      const sock = new FakeSocket(url);
+      if (url === VAR_WS_PRICES_URL) {
+        setTimeout(() => {
+          sock.emit('open');
+          sock.emit('message', { data: JSON.stringify({ type: 'heartbeat', timestamp: new Date(Date.now()).toISOString() }) });
+        }, 10);
+      }
+      return sock;
+    },
+    externalFunding: () => ({
+      running: () => monitorActive,
+      quotes: () => [
+        {
+          exchange: 'okx',
+          symbol: 'BTC-USDT-SWAP',
+          base: 'BTC',
+          quoteCurrency: 'USDT',
+          fundingRate: 0.0002,
+          fundingIntervalHours: 8,
+          nextFundingAt: Date.now() + 3_600_000,
+          fundingAt: Date.now() - 1_000,
+          assetClass: 'crypto',
+        },
+      ],
+    }),
+    externalFetchImpl: async (url: string) => {
+      extRequests++;
+      if (url === HYPERLIQUID_INFO_URL) return new Response('geo', { status: 451 });
+      if (url === GATE_USDT_CONTRACTS_URL) return new Response('limit', { status: 429, headers: { 'retry-after': '50' } });
+      if (url === BINANCE_FUNDING_INFO_URL) return new Response('err', { status: 500 });
+      return fallbackFetch(url);
+    },
+    log: () => {},
+  });
+  t.after(() => { feed.close(); mock.timers.reset(); });
+  await settle();
+
+  // 未查看页面前外所不发起公开 REST 轮询。
+  assert.equal(extRequests, 0);
+
+  // 首次查看唤醒兜底轮询：Binance 缺 fundingInfo、HL 451、Gate 429 仅各所降级，Bybit 正常入库。
+  feed.view();
+  await settle();
+  const vRest = feed.view();
+  assert.equal(vRest.externalFunding.source, 'public_rest');
+  assert.equal(vRest.externalFunding.venues.find(v => v.id === 'bybit')?.ok, true);
+  assert.equal(vRest.externalFunding.venues.find(v => v.id === 'bybit')?.count, 2);
+  assert.match(vRest.externalFunding.venues.find(v => v.id === 'binance')?.error ?? '', /不猜测 8h/);
+  assert.match(vRest.externalFunding.venues.find(v => v.id === 'hyperliquid')?.error ?? '', /451/);
+  assert.match(vRest.externalFunding.venues.find(v => v.id === 'gate')?.error ?? '', /429/);
+
+  const btc = vRest.items.find(x => x.symbol === 'BTC')!;
+  const mcd = vRest.items.find(x => x.symbol === 'MCD')!;
+  const xau = vRest.items.find(x => x.symbol === 'XAU')!;
+  assert.deepEqual(btc.externalFunding.map(e => e.venue), ['bybit']);
+  assert.deepEqual(mcd.externalFunding.map(e => e.venue), ['bybit']);
+  assert.deepEqual(xau.externalFunding, []);
+
+  // 同周期内重复 view() 序列化结果字节一致，满足 ReadViewCache 204；60 秒后再次轮询，Gate 仍在 50s 冷却时不重复请求。
+  const json1 = JSON.stringify(feed.view());
+  const json2 = JSON.stringify(feed.view());
+  assert.equal(json1, json2);
+  assert.ok(Buffer.byteLength(json1) < 1_048_576);
+
+  // 空闲超过 PRICES_IDLE_MS 后兜底定时器休眠，不再请求外所接口。
+  const countBeforeIdle = extRequests;
+  await advance(PRICES_IDLE_MS + 1_000);
+  const countAfterIdle = extRequests;
+  await advance(EXTERNAL_POLL_MS * 2);
+  assert.equal(extRequests, countAfterIdle, '空闲休眠后停止外所 REST 轮询');
+  assert.ok(countAfterIdle >= countBeforeIdle);
+
+  // 切换到 monitor.perpetual 运行态，立即改读 monitor 数据，且不再触发兜底 REST。
+  monitorActive = true;
+  const vMon = feed.view();
+  assert.equal(vMon.externalFunding.source, 'monitor');
+  assert.deepEqual(vMon.items.find(x => x.symbol === 'BTC')?.externalFunding.map(e => e.venue), ['okx']);
+  await advance(EXTERNAL_POLL_MS);
+  assert.equal(extRequests, countAfterIdle, 'monitor 运行时不再触发外所兜底请求');
+
+  // 直接测试采集器与完整 VarScreenerView 在 600 标的大快照下的体积：<1MB 且 compact+onlyOpen < 512 KiB（只读令牌上限）。
+  const fakeList = Array.from({ length: 600 }, (_, i) => makeListing(`T${i}-PERP`, {
+    name: `Token ${i}`,
+    longOi: '1000',
+    shortOi: '1000',
+  }));
+  let bigFetchCount = 0;
+  const bigFeed = createVarScreenerFeed({
+    fetchImpl: async () => new Response(JSON.stringify({ listings: fakeList }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    externalFunding: () => ({
+      running: () => true,
+      quotes: () => fakeList.flatMap(row => {
+        const sym = row.ticker.slice(0, -5);
+        return ['binance', 'bybit', 'okx', 'bitget', 'gate', 'hyperliquid'].map(ex => ({
+          exchange: ex,
+          symbol: `${sym}USDT`,
+          base: sym,
+          quoteCurrency: 'USDT',
+          fundingRate: 0.0001,
+          fundingIntervalHours: 8,
+          nextFundingAt: Date.now() + 3_600_000,
+          fundingAt: Date.now() - 1_000,
+          assetClass: 'crypto',
+        }));
+      }),
+    }),
+    externalFetchImpl: async () => { bigFetchCount++; return new Response('[]', { status: 500 }); },
+    log: () => {},
+  });
+  await settle();
+  // 只读视图模式（touch: false）不触发任何公开 REST 或 WS /prices。
+  const bigFullView = bigFeed.view({ touch: false });
+  assert.equal(bigFetchCount, 0);
+  assert.equal(bigFullView.pricesWs.active, false);
+  assert.equal(bigFullView.items.length, 600);
+  assert.ok(Buffer.byteLength(JSON.stringify(bigFullView)) < 1_048_576, '完整 600 标的视图应小于 1 MiB 缓存上限');
+  const compactView = {
+    ...bigFullView,
+    items: bigFullView.items.map(item => ({ ...item, name: '', externalFunding: item.externalFunding.slice(0, 1) })),
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(compactView)) < 524_288, 'compact=1 下 600 标的视图应小于 512 KiB 只读令牌上限');
+  bigFeed.close();
+});
+
+test('P3 回归：open 连接仅发送一次初始订阅，Binance premiumIndex 失败时保留已获取的 fundingInfo，只读令牌不唤醒外所 REST', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const sockets: FakeSocket[] = [];
+  let premiumFails = true;
+  let infoCalls = 0;
+  let extCalls = 0;
+  const fallbackFetch = fakeExternalRestFetch(() => Date.now());
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('BTC-PERP', { name: 'Bitcoin' })] }), { status: 200 }),
+    connect: url => { const s = new FakeSocket(url); sockets.push(s); return s; },
+    externalFetchImpl: async (url: string) => {
+      extCalls++;
+      if (url === BINANCE_FUNDING_INFO_URL) {
+        infoCalls++;
+        return new Response(JSON.stringify([{ symbol: 'BTCUSDT', fundingIntervalHours: 4 }]), { status: 200 });
+      }
+      if (url === BINANCE_PREMIUM_INDEX_URL && premiumFails) {
+        return new Response('err', { status: 500 });
+      }
+      return fallbackFetch(url);
+    },
+    log: () => {},
+  });
+  t.after(() => { feed.close(); mock.timers.reset(); });
+  await settle();
+
+  // touch: false 不启动 WS /prices 也不启动兜底 REST。
+  assert.equal(feed.view({ touch: false }).pricesWs.active, false);
+  assert.equal(sockets.length, 1);
+  assert.equal(extCalls, 0);
+
+  // touch: true 唤醒连接；open 时只发送一次初始订阅帧。
+  feed.setWatch(['BTC']);
+  feed.view();
+  const priceSock = sockets.find(s => s.url === VAR_WS_PRICES_URL)!;
+  priceSock.emit('open');
+  await settle();
+  const subFrames = priceSock.sent.map(s => JSON.parse(s)).filter(f => f.action === 'subscribe');
+  assert.equal(subFrames.length, 1, 'open 建立时仅发送一次 subscribe 帧');
+
+  // 第 1 轮 Binance premiumIndex 失败但 fundingInfo 已入缓存，第 2 轮不再重复请求 fundingInfo 且按 4h 周期生效。
+  assert.equal(infoCalls, 1);
+  assert.match(feed.view().externalFunding.venues.find(v => v.id === 'binance')?.error ?? '', /500/);
+  premiumFails = false;
+  await advance(EXTERNAL_POLL_MS);
+  assert.equal(infoCalls, 1, '沿用上一轮已缓存的 fundingInfo');
+  const bnEntry = feed.view().items.find(x => x.symbol === 'BTC')?.externalFunding.find(e => e.venue === 'binance');
+  assert.equal(bnEntry?.intervalHours, 4);
+});

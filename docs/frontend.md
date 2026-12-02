@@ -39,6 +39,7 @@
 | 总览与资产 | 持仓 | `#/positions` | 同资产 | 《持仓页与成交标记（Asset A-5）》 |
 | 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控 | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
 | 市场与机会 | 快讯 | `#/news` | 已启用快讯，后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
+| 市场与机会 | Var 标的筛选 | `#/var-screener` | 已启用 Var 标的筛选（默认开启，`"varScreener": false` 关闭） | 《Var 标的筛选页》，做法见 [var-screener.md](var-screener.md) |
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
@@ -982,3 +983,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 ## 合约价差原生跨所套利
 
 机会表及展开详情的「原生套利」带入精确的交易所、合约和多空方向。「交易中心 → 原生跨所套利」可单独管理规则、手动开平仓和跟踪任务。沿用原油、海力士页面的交易表单、幂等确认和成交进度。运行语义与回退步骤见 [原生跨所套利](native-spread.md)。
+
+## Var 标的筛选页（回滚版本 v0.148.0）
+
+- **入口与参照**：`web/src/route-parse.ts` 登记 `#/var-screener`，`web/src/workspace-nav.ts` 在「市场与机会 → 快讯」之后新增「Var 标的筛选」（`GET /api/shell` 返回 `modules.varScreener: true` 时显示）。工作台没有同功能页面，沿用 `.aster-module` 面板（`.panel` / `.section-head` / `.connection` / `.table-wrap` / `table.data` / `StatePanel` / `TableEmpty`、`useLiveResource` 3s 轮询与 `api.ts`）；纯筛选、评分、他所资金费率对比与文案格式化逻辑抽离至无 DOM 的 `web/src/var-screener.ts`，样式写在 `web/src/styles.css` 末尾《Var 标的筛选》节（全用 `tokens.css` 根变量，并在 `tokens.css` 补入 `--info-border`，零内联样式与脚本）。`POST /api/var-screener/watch` 同步副作用按 `watchKey` 依赖防 3s 轮询打断并纳入 `web/src/api.ts` 只读查询白名单；陈旧判定优先使用服务端 `rest.at` 与 `quoteStale`。
+- **页面结构**：页头 4 状态胶囊（REST 统计更新时间、常驻 WS `/market_status` 开休市计数、按需 WS `/prices` 实时价订阅进度、他所资金费来源与可用所数）→ 4 格 KPI 摘要（新增已匹配他所数量与当前最大跨所费差）→ 筛选区（搜索、Base/1k/100k 点差档位、当前/24h 中位口径、资产类别、合约类型、他所资金费筛选、多列排序含跨所费差、总 OI 上下限与点差上限及快捷预设、最低 24h 成交额、三条质量开关）→ 双低排序与跨所费率表（默认前 100 条可展开全部；第 9/10 列展示 Var 年化/周期、跨所最佳费差方向、最多 4 所芯片及可展开卡片网格；自动将前 20 个开市候选同步给 `POST /api/var-screener/watch`）。回滚版本 `v0.148.0`，详情见 [var-screener.md](var-screener.md)。
+- **浏览器验收**：在本地 `http://127.0.0.1:4735/#/var-screener`（`node scripts/dev-var-screener.ts --port 4735` 替身服务）完成 `1280×800` 与 `390×844` 双视口实测：两视口全程 `0` console error / pageerror / CSP 错误、`0` 个 `[style]` 属性（除替身未挂载宿主路由 `/api/update`、`/api/host`、`/api/read-token` 404 外业务请求均 `200`）；1280 宽下 `ALT1` 正常渲染 5 所芯片与展开 5 张 `.var-ext-detail-card` 卡片、股票/ETF（`MCD`/`EIDO`）隔离匹配、商品/指数（`XAU`/`US500`）保持 `—`、他所筛选与费差排序及「恢复默认」正常；390 宽下 `html/body` 宽度 `380px`（展开明细后仍 `0` 整页横向溢出）、KPI 呈 2×2 网格、`.table-wrap`（`354.4px`）内宽表（`1227.05px`）独立横向滚动。两轮独立审查记录见 [2026-12-02-var-screener.md](reviews/2026-12-02-var-screener.md)。

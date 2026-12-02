@@ -338,7 +338,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
     chase: true,
   };
 
-  return {
+  const connector: ChaseConnector = {
     venue: 'bybit',
     capabilities,
 
@@ -374,7 +374,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         readIdentity(binding, signal),
         pages(binding, '/v5/position/list', { category: 'linear', settleCoin: 'USDT', limit: String(PAGE_SIZE) }, 'nextPageCursor', signal, 'linear'),
       ]);
-      const seen = new Set<string>(), positions: NativePositionRow[] = [];
+      const seen = new Set<string>(), matched: NativePositionRow[] = [];
       for (const item of items) {
         const row = record(item, '持仓');
         const symbol = typeof row.symbol === 'string' ? row.symbol : '';
@@ -393,7 +393,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
           : row.tradeMode === 0 || row.tradeMode === '0' || row.isIsolated === false
             ? 'cross'
             : null;
-        positions.push({
+        matched.push({
           symbol, side: side === 'buy' ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
           entryPrice: optionalPositiveCash(row.avgPrice, '开仓均价'), markPrice,
           notional: markPrice ? mul(quantity, markPrice) : optionalPositiveCash(row.positionValue, '仓位名义价值'),
@@ -401,6 +401,24 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
           quoteCurrency: 'USDT', marginMode: marginMode ?? 'cross',
         });
       }
+      const uniqueSymbols = [...new Set(matched.map(item => item.symbol))];
+      const skippedSymbols = new Set<string>();
+      await Promise.all(uniqueSymbols.map(async symbol => {
+        try {
+          await connector.instrument(symbol, { signal });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : '';
+          if (error instanceof VenueError && error.kind === 'read-failed' && (
+            msg.includes('基础币或永续合约身份不符')
+            || msg.includes('当前不可交易或不是 USDT 永续')
+          )) {
+            skippedSymbols.add(symbol);
+            return;
+          }
+          throw error;
+        }
+      }));
+      const positions = matched.filter(item => !skippedSymbols.has(item.symbol));
       return { venue: 'bybit', accountId, positions, receivedAt: now() };
     }),
 
@@ -687,4 +705,5 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       return [...found.values()];
     }),
   };
+  return connector;
 }

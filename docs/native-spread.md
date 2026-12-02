@@ -20,11 +20,11 @@ Variational（`variational`）接入口径如下：
 ### 执行账户资产与相关套利仓位（`v0.152.0`）
 
 `#/native-spread` 页面上方展示「执行账户资产」与「相关套利仓位」（数据来自 `src/native-spread/portfolio.ts` 挂载于 `GET /api/native-spread/state` 的 `portfolio` 字段，支持头部「刷新持仓与资产」触发 `POST /api/native-spread/refresh`，手动刷新带 2 秒节流与并发去重，未读新绑定自动旁路节流，不改动任何执行或下单状态机）：
-- **四所全量只读覆盖与动态合约**：并发读取 Binance（`/fapi/v3/positionRisk` + `/fapi/v3/account` 或 Portfolio Margin `/papi/v1/account` + `/papi/v1/balance` + `/papi/v1/um/positionRisk`）、Bybit（`/v5/position/list` 按 `limit=50` 分页 + `/v5/account/wallet-balance`）、OKX（`/api/v5/account/positions?instType=SWAP` 按 `ctVal * ctMult` 换算并计算 `quantity * markPrice`、按 `connector.instrument()` 优雅跳过非加密 TradFi 合约而保留真实网络/500 错误 + `/api/v5/account/balance`）及 Variational（`/api/positions` 与 `/api/portfolio?compute_margin=true`，其中 `equity = balance` 不重复叠加 `upnl`）；仅过滤并汇总符合 1:1 加密线性永续规则（含动态合约）的持仓。
+- **四所全量只读覆盖与动态合约**：并发读取 Binance（`/fapi/v3/positionRisk` + `/fapi/v3/account` 或 Portfolio Margin `/papi/v1/account` + `/papi/v1/balance` + `/papi/v1/um/positionRisk`）、Bybit（`/v5/position/list` 按 `limit=50` 分页 + `/v5/account/wallet-balance`）、OKX（`/api/v5/account/positions?instType=SWAP` 按 `ctVal * ctMult` 换算并计算 `quantity * markPrice` + `/api/v5/account/balance`）及 Variational（`/api/positions` 按 `variationalBase` 16 字符上限过滤 + `/api/portfolio?compute_margin=true`，其中 `equity = balance` 不重复叠加 `upnl`）；Binance、Bybit、OKX 对非零动态永续均通过 `connector.instrument()` 优雅跳过非加密 TradFi 合约而保留真实网络/500 错误，确保仅汇总符合 1:1 加密线性永续规则的持仓。
 - **三币种严格分离与跨币结算隔离**：账户权益按 `USDT`（Binance 普通单币）、`USD`（OKX、Bybit 及 Binance 联合/组合保证金）与 `USDC`（Variational）分列汇总，持仓名义额与未实现盈亏按 `USDT` 与 `USDC` 分离汇总，缺失未实现盈亏时保留 `null`（不伪造 `0`）；配对优先匹配未结束自动规则，再按确定性自然配对合并跨所多空腿，多组配对拆腿时不重算总持仓汇总；当多空分属 `USDC` 与 `USDT`（如 Variational 对 Binance/Bybit/OKX）时标记 `crossSettlement: true`（界面显示 `跨币结算`），组合总名义/盈亏置 `null` 而保留分腿 `matchedNotional` 与 `matchedUnrealizedPnl`。
 - **故障域隔离、L207 吊销清槽与平仓保护**：每所余额与持仓各有独立槽位与失败时间戳（单侧失败不影响另一侧与历史快照）；`credentialVersion` 变更或 Variational 会话撤销 / `available() === false` 时立即清除对应槽位；运行中的自动规则占用组合、或 OKX 持仓 `marginMode` 与绑定 `accountMode` 不一致时保留可见但禁用「带入平仓」按钮；其余可平配对支持一键「带入平仓」（切换手动平仓并回填标的、多空场所与配对量），终态任务与账户变更置脏并在后台循环触发刷新。
 
-**回退说明（`v0.152.0`）**：本次为纯只读展示与查询接口增量（不改数据库结构与执行状态机），回退基线为 **`v0.151.1`**。可在系统更新直接切回 `v0.151.1`，保留原有数据目录与账户配置。
+**回退说明（`v0.152.0`）**：本次为纯只读展示与查询接口增量（不改数据库结构与执行状态机），回退基线为 **`v0.151.2`**。可在系统更新直接切回 `v0.151.2`，保留原有数据目录与账户配置。
 
 自动开仓看空腿买一相对多腿卖一的溢价，自动平仓看空腿卖一相对多腿买一的溢价，两者均为百分比毛价差。达到开仓下限或平仓上限后重新预览，在确认过的账户上执行。实际成交后按已确认成交量对冲。回报未知沿原客户订单号核对，残余风险转人工。规则、轮数、持仓与任务共用执行器账本。每次触发在同一 SQLite 事务内受理双腿任务并写入规则的在途记录，任何一步失败都会整体回滚。使用模块独有的附加表，v0.143.0 可照常打开原主库。首腿发送前再次核对两腿名义额，任一腿超过开仓预算时等下次机会。首腿已有成交时，对冲腿按市价成交，实际名义额可能超过当时估算。盘口移动或 IOC 零成交的任务在确认两腿均无成交后恢复等待。持仓或执行账本无法核对时，页面保留原因和任务编号，持仓标为待核对。页面中的等量持仓为上次核对记录；主动停止后，实际持仓交由用户在两家交易所核对。关闭浏览器不影响已启动规则。页面刷新后按原请求编号查询手动委托或规则的受理结果。
 

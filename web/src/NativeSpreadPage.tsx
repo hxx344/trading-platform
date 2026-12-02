@@ -27,6 +27,10 @@ const READ_STATUS_TEXT: Record<NativeSlotState, string> = { live: '实时', stal
 const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 const pct = (value: string) => Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 6 }) + '%';
 const polarity = (value: string | null | undefined) => !value || !/[1-9]/.test(value) ? undefined : value.startsWith('-') ? 'trading-negative' : 'trading-positive';
+const moneyWithCurrency = (value: string | null | undefined, currency: string | null | undefined, signed = false) => {
+  const formatted = formatNativeMoney(value, signed);
+  return formatted === '—' || !currency ? formatted : `${formatted} ${currency}`;
+};
 interface RuleView {
   id: string; ticket: NativeTicket; phase: keyof typeof phases; held: string; completed: number; stopping: boolean; note: string;
   positionVerified: boolean; jobId: string | null; observation: { percent: string; at: number; action: 'open' | 'close' } | null;
@@ -84,7 +88,7 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
           <span>持仓名义汇总（分币种）</span>
           {summary.byPositionCurrency.length ? <strong className="native-currency-stack">
             {summary.byPositionCurrency.map(item => <span key={item.currency}>
-              {item.notional === null ? '—' : formatNativeMoney(item.notional)} {item.currency}
+              {moneyWithCurrency(item.notional, item.currency)}
             </span>)}
           </strong> : <strong>0</strong>}
           <small>{summary.complete ? '全部 1:1 原生永续合计' : '部分账户持仓未同步，可能不完整'}</small>
@@ -93,7 +97,7 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
           <span>持仓未实现盈亏（分币种）</span>
           {summary.byPositionCurrency.length ? <strong className="native-currency-stack">
             {summary.byPositionCurrency.map(item => <span key={item.currency} className={polarity(item.unrealizedPnl)}>
-              {formatNativeMoney(item.unrealizedPnl, true)} {item.currency}
+              {moneyWithCurrency(item.unrealizedPnl, item.currency, true)}
             </span>)}
           </strong> : <strong>0</strong>}
           <small>{summary.legCount} 条原生永续持仓腿</small>
@@ -150,10 +154,10 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
               <td data-label="分币资产 / 浮盈亏">
                 {bal?.usdt ? <div className="native-cell-stack">
                   <span>USDT 权益 {formatNativeMoney(bal.usdt.equity)} / 钱包 {formatNativeMoney(bal.usdt.walletBalance)}</span>
-                  <small className={polarity(bal.usdt.unrealizedPnl)}>USDT 浮盈亏 {formatNativeMoney(bal.usdt.unrealizedPnl, true)} USDT</small>
+                  <small className={polarity(bal.usdt.unrealizedPnl)}>USDT 浮盈亏 {moneyWithCurrency(bal.usdt.unrealizedPnl, 'USDT', true)}</small>
                 </div> : bal ? <div className="native-cell-stack">
                   <span>{bal.walletBalance !== null ? `钱包 ${formatNativeMoney(bal.walletBalance)} ${bal.currency}` : `${bal.currency} 单币账户`}</span>
-                  <small className={polarity(bal.unrealizedPnl)}>浮盈亏 {formatNativeMoney(bal.unrealizedPnl, true)} {bal.currency}</small>
+                  <small className={polarity(bal.unrealizedPnl)}>浮盈亏 {moneyWithCurrency(bal.unrealizedPnl, bal.currency, true)}</small>
                 </div> : '—'}
               </td>
               <td data-label="保证金占用">
@@ -251,14 +255,14 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                   <div className="native-cell-stack">
                     <span><span className="trading-side">多</span> {formatNativeQty(pair.long.totalQuantity)} {pair.base}</span>
                     <small>均价 {formatNativeQty(pair.long.entryPrice)} · 标记 {formatNativeQty(pair.long.markPrice)}</small>
-                    <small className={polarity(pair.long.matchedUnrealizedPnl)}>浮盈亏 {formatNativeMoney(pair.long.matchedUnrealizedPnl, true)} {pair.long.quoteCurrency}</small>
+                    <small className={polarity(pair.long.matchedUnrealizedPnl)}>浮盈亏 {moneyWithCurrency(pair.long.matchedUnrealizedPnl, pair.long.quoteCurrency, true)}</small>
                   </div>
                 </td>
                 <td data-label="空腿（做空）">
                   <div className="native-cell-stack">
                     <span><span className="trading-side short">空</span> {formatNativeQty(pair.short.totalQuantity)} {pair.base}</span>
                     <small>均价 {formatNativeQty(pair.short.entryPrice)} · 标记 {formatNativeQty(pair.short.markPrice)}</small>
-                    <small className={polarity(pair.short.matchedUnrealizedPnl)}>浮盈亏 {formatNativeMoney(pair.short.matchedUnrealizedPnl, true)} {pair.short.quoteCurrency}</small>
+                    <small className={polarity(pair.short.matchedUnrealizedPnl)}>浮盈亏 {moneyWithCurrency(pair.short.matchedUnrealizedPnl, pair.short.quoteCurrency, true)}</small>
                   </div>
                 </td>
                 <td data-label="开仓 / 当前毛价差">
@@ -272,8 +276,8 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                     <span>多 {formatNativeMoney(pair.long.matchedNotional)} {pair.long.quoteCurrency} · <em className={polarity(pair.long.matchedUnrealizedPnl)}>{formatNativeMoney(pair.long.matchedUnrealizedPnl, true)}</em></span>
                     <small>空 {formatNativeMoney(pair.short.matchedNotional)} {pair.short.quoteCurrency} · <em className={polarity(pair.short.matchedUnrealizedPnl)}>{formatNativeMoney(pair.short.matchedUnrealizedPnl, true)}</em></small>
                   </div> : <div className="native-cell-stack">
-                    <span>{pair.notional === null ? '—' : `${formatNativeMoney(pair.notional)} ${pair.quoteCurrency}`}</span>
-                    <small className={polarity(pair.unrealizedPnl)}>{formatNativeMoney(pair.unrealizedPnl, true)} {pair.quoteCurrency}</small>
+                    <span>{moneyWithCurrency(pair.notional, pair.quoteCurrency)}</span>
+                    <small className={polarity(pair.unrealizedPnl)}>{moneyWithCurrency(pair.unrealizedPnl, pair.quoteCurrency, true)}</small>
                   </div>}
                 </td>
                 <td data-label="操作" className="native-wide-col">
@@ -331,8 +335,8 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                     <small>标记 {formatNativeQty(item.markPrice)}</small>
                   </div>
                 </td>
-                <td data-label="敞口名义">{item.notional === null ? '—' : `${formatNativeMoney(item.notional)} ${item.quoteCurrency}`}</td>
-                <td data-label="未实现盈亏" className={polarity(item.unrealizedPnl)}>{formatNativeMoney(item.unrealizedPnl, true)} {item.quoteCurrency}</td>
+                <td data-label="敞口名义">{moneyWithCurrency(item.notional, item.quoteCurrency)}</td>
+                <td data-label="未实现盈亏" className={polarity(item.unrealizedPnl)}>{moneyWithCurrency(item.unrealizedPnl, item.quoteCurrency, true)}</td>
               </tr>;
             })}</tbody>
           </table>
@@ -384,8 +388,8 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                     <small>标记 {formatNativeQty(leg.markPrice)}</small>
                   </div>
                 </td>
-                <td data-label="名义价值">{leg.notional === null ? '—' : `${formatNativeMoney(leg.notional)} ${leg.quoteCurrency}`}</td>
-                <td data-label="未实现盈亏" className={polarity(leg.unrealizedPnl)}>{formatNativeMoney(leg.unrealizedPnl, true)} {leg.quoteCurrency}</td>
+                <td data-label="名义价值">{moneyWithCurrency(leg.notional, leg.quoteCurrency)}</td>
+                <td data-label="未实现盈亏" className={polarity(leg.unrealizedPnl)}>{moneyWithCurrency(leg.unrealizedPnl, leg.quoteCurrency, true)}</td>
               </tr>;
             })}</tbody>
           </table>
@@ -658,6 +662,7 @@ function Ticket({
 }
 
 const emptyPortfolio: NativePortfolioView = {
+  now: 0,
   readAt: null,
   readEveryMs: NATIVE_PORTFOLIO_READ_MS,
   timeoutMs: 10_000,
@@ -744,7 +749,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   if (!desk.data) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = desk.data, stale = !!desk.error || desk.status === 'offline' || desk.status === 'paused';
   const portfolio = state.portfolio ?? emptyPortfolio;
-  const now = Date.now();
+  const now = portfolio.now;
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
   const jobs = pastJob ? [pastJob, ...state.jobs] : state.jobs;
   const availableSymbols = symbolsRes.data?.symbols ?? NATIVE_SYMBOLS;

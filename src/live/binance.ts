@@ -365,7 +365,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     requestValidityMs: 10_000,
   };
 
-  return {
+  const connector: VenueConnector = {
     venue: 'binance',
     capabilities,
 
@@ -401,7 +401,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       }
       const routes = endpoints(binding.accountMode);
       const [accountId, rawRows] = await Promise.all([readIdentity(binding, signal), signed(binding, routes.positions, {}, { signal })]);
-      const seen = new Set<string>(), positions: NativePositionRow[] = [];
+      const seen = new Set<string>();
+      const matched: NativePositionRow[] = [];
       for (const item of list(rawRows, '持仓')) {
         const row = record(item, '持仓');
         const symbol = typeof row.symbol === 'string' ? row.symbol : '';
@@ -427,13 +428,31 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         const marginMode: 'cross' | 'isolated' | null = binding.accountMode === 'portfolio-margin'
           ? (rawMargin === 'isolated' ? 'isolated' : 'cross')
           : (rawMargin === 'cross' || rawMargin === 'crossed' ? 'cross' : rawMargin === 'isolated' ? 'isolated' : typeof row.isolated === 'boolean' ? (row.isolated ? 'isolated' : 'cross') : null);
-        positions.push({
+        matched.push({
           symbol, side: long ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
           entryPrice: optionalPositiveCash(row.entryPrice, '开仓均价'), markPrice, notional,
           unrealizedPnl: optionalCash(row.unRealizedProfit, '未实现盈亏'),
           quoteCurrency: 'USDT', marginMode,
         });
       }
+      const uniqueSymbols = [...new Set(matched.map(item => item.symbol))];
+      const skippedSymbols = new Set<string>();
+      await Promise.all(uniqueSymbols.map(async symbol => {
+        try {
+          await connector.instrument(symbol, { signal });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : '';
+          if (error instanceof VenueError && error.kind === 'read-failed' && (
+            msg.includes('基础币或永续合约身份不符')
+            || msg.includes('当前不可交易或不是 USDT 永续')
+          )) {
+            skippedSymbols.add(symbol);
+            return;
+          }
+          throw error;
+        }
+      }));
+      const positions = matched.filter(item => !skippedSymbols.has(item.symbol));
       return { venue: 'binance', accountId, positions, receivedAt: now() };
     }),
 
@@ -627,5 +646,6 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       return orderReport(await signed(binding, endpoints(binding.accountMode).cancel, orderParams(request, remoteId), { signal, beforeSend }), request, 'uncertain', remoteId, positionMode);
     },
   };
+  return connector;
 }
 

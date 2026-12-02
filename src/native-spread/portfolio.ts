@@ -137,6 +137,7 @@ export interface NativePortfolioSummary {
 }
 
 export interface NativePortfolioView {
+  now: number;
   readAt: number | null;
   readEveryMs: number;
   timeoutMs: number;
@@ -168,8 +169,9 @@ function shareDecimal(total: string, part: string, whole: string): string {
   return fromUnits(units(total) * units(part) / denom);
 }
 
-export function emptyNativePortfolioView(): NativePortfolioView {
+export function emptyNativePortfolioView(now = Date.now()): NativePortfolioView {
   return {
+    now,
     readAt: null,
     readEveryMs: NATIVE_PORTFOLIO_READ_MS,
     timeoutMs: NATIVE_PORTFOLIO_TIMEOUT_MS,
@@ -196,6 +198,7 @@ export function summarizeNativePortfolio(
   configuredVenues: readonly Venue[],
   readAt: number | null = null,
   timeoutMs = NATIVE_PORTFOLIO_TIMEOUT_MS,
+  serverNow = readAt ?? Date.now(),
 ): NativePortfolioView {
   const activeRules = rules.filter(rule => rule.phase !== 'ended');
   const configured = new Set<Venue>(configuredVenues);
@@ -395,6 +398,7 @@ export function summarizeNativePortfolio(
   }
 
   return {
+    now: serverNow,
     readAt,
     readEveryMs: NATIVE_PORTFOLIO_READ_MS,
     timeoutMs,
@@ -516,11 +520,21 @@ export function createNativePortfolio({
     await Promise.all([readBalance(), readPositions()]);
   }
 
+  const hasUnreadSlot = (targets: readonly AccountSlotState[]) =>
+    targets.some(slot => slot.balance.receivedAt === null && slot.balance.failedAt === null);
+
   async function refresh({ minIntervalMs = 0 }: { minIntervalMs?: number } = {}): Promise<void> {
     if (lifecycle.signal.aborted) return;
-    if (inFlight) return await inFlight;
+    if (inFlight) {
+      await inFlight;
+      if (lifecycle.signal.aborted || !hasUnreadSlot(syncSlots())) return;
+      if (inFlight) {
+        await inFlight;
+        return;
+      }
+    }
     const targets = syncSlots();
-    const hasUnread = targets.some(slot => slot.balance.receivedAt === null && slot.balance.failedAt === null);
+    const hasUnread = hasUnreadSlot(targets);
     if (minIntervalMs > 0 && !hasUnread && now() - lastFinishedAt < minIntervalMs) return;
     const run = (async () => {
       await Promise.all(targets.map(refreshAccount));
@@ -542,7 +556,7 @@ export function createNativePortfolio({
       balance: { ...slot.balance, data: slot.balance.data ? { ...slot.balance.data, usdt: slot.balance.data.usdt ? { ...slot.balance.data.usdt } : null } : null },
       positions: { ...slot.positions, data: slot.positions.data ? slot.positions.data.map(item => ({ ...item })) : null },
     }));
-    return summarizeNativePortfolio(current, rules, configuredVenues, readAt, timeoutMs);
+    return summarizeNativePortfolio(current, rules, configuredVenues, readAt, timeoutMs, now());
   }
 
   function close(): void {

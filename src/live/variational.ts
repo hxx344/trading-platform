@@ -503,9 +503,9 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }),
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
-      let wanted: (symbol: string) => boolean = isDynamicNativeSymbol;
+      let wanted: (symbol: string) => boolean = symbol => variationalBase(symbol) !== null;
       if (symbols !== undefined) {
-        if (symbols.length === 0 || symbols.some(symbol => !isDynamicNativeSymbol(symbol))) {
+        if (symbols.length === 0 || symbols.some(symbol => variationalBase(symbol) === null)) {
           throw new VenueError('read-failed', 'Variational 原生持仓的合约无效');
         }
         const set = new Set(symbols);
@@ -530,7 +530,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         const inst = record(info.instrument, '持仓合约');
         if (inst.instrument_type !== 'perpetual_future' || inst.settlement_asset !== 'USDC' || typeof inst.underlying !== 'string') continue;
         const symbol = `${inst.underlying}USDT`;
-        if (!isDynamicNativeSymbol(symbol) || !wanted(symbol)) continue;
+        if (!variationalBase(symbol) || !wanted(symbol)) continue;
         const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
         if (isZero(signedQty)) continue;
         if (seenPositions.has(symbol)) throw new ShapeError(`Variational 持仓包含重复合约 ${symbol}`);

@@ -17,7 +17,7 @@ import { bindAccounts, createHarness, SESSION, settle, type Harness } from './ha
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
 import { createOkxConnector } from '../src/live/okx.ts';
-import { cacheBounded } from '../src/live/values.ts';
+import { ShapeError, cacheBounded, optionalCash, optionalPositiveCash } from '../src/live/values.ts';
 import { createBookOperations, readPublicBook } from '../src/market/books.ts';
 import { isNativeSymbol } from '../src/native-spread/symbols.ts';
 import * as bn from './live-fake-binance.ts';
@@ -1058,7 +1058,8 @@ test('跨所聚合配对、三币种与跨币结算隔离、OKX 面值与模式�
     },
   ];
   const activeRule = { id: 'rule-1', phase: 'holding', ticket: { symbol: 'BTCUSDT', longVenue: 'binance' as const, shortVenue: 'bybit' as const } };
-  const view = summarizeNativePortfolio(accounts, [activeRule], ['binance', 'bybit', 'okx', 'variational'], 1000);
+  const view = summarizeNativePortfolio(accounts, [activeRule], ['binance', 'bybit', 'okx', 'variational'], 1000, undefined, 1500);
+  assert.equal(view.now, 1500);
   assert.equal(view.summary.complete, true);
   assert.equal(view.summary.balanceComplete, true);
   // 严格分离 USDT / USD / USDC 账户资产与 USDT / USDC 持仓汇总，多配对不重复累计总名义额
@@ -1156,8 +1157,13 @@ test('原生账户资产与持仓独立容错、身份校验、凭据旋转与�
   await h.ex.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS });
   assert.equal(h.ex.nativeState().portfolio.summary.complete, true);
 
-  // 5) 身份不匹配拒绝 + Variational 不可用/下线立即清槽（L207）
+  // 5) 身份不匹配拒绝 + inFlight 并发期间新加入未读槽位自动补读 + Variational 不可用/下线立即清槽（L207）
   let varAvailable = true;
+  let releasePendingBalance!: () => void;
+  let releaseFirstWait!: () => void;
+  let blockFirstBalance = true;
+  const firstBalanceStarted = new Promise<void>(resolve => { releaseFirstWait = resolve; });
+  const firstBalanceGate = new Promise<void>(resolve => { releasePendingBalance = resolve; });
   const customPortfolio = createNativePortfolio({
     connectors: [
       {
@@ -1170,7 +1176,14 @@ test('原生账户资产与持仓独立容错、身份校验、凭据旋转与�
         query: h.binance.query.bind(h.binance),
         cancel: h.binance.cancel.bind(h.binance),
         nativePositions: async () => ({ venue: 'binance', accountId: 'WRONG_UID', positions: [], receivedAt: h.clock.now }),
-        accountBalance: async () => ({ venue: 'binance', accountId: 'WRONG_UID', currency: 'USDT', equity: '1', available: '1', walletBalance: '1', unrealizedPnl: '0', initialMargin: '0', maintMargin: '0', usdt: null, receivedAt: h.clock.now }),
+        accountBalance: async () => {
+          if (blockFirstBalance) {
+            blockFirstBalance = false;
+            releaseFirstWait();
+            await firstBalanceGate;
+          }
+          return { venue: 'binance', accountId: 'WRONG_UID', currency: 'USDT', equity: '1', available: '1', walletBalance: '1', unrealizedPnl: '0', initialMargin: '0', maintMargin: '0', usdt: null, receivedAt: h.clock.now };
+        },
       },
       {
         venue: 'variational',
@@ -1188,12 +1201,19 @@ test('原生账户资产与持仓独立容错、身份校验、凭据旋转与�
     ],
     accounts: () => [
       { venue: 'binance', environment: 'simulated', accountId: SIM_ACCOUNTS.binance, accountMode: 'standard', credentialVersion: 2 },
-      ...(varAvailable ? [{ venue: 'variational' as const, environment: 'simulated' as const, accountId: '0x111122223333444455556666777788889999aaaa', accountMode: 'one-way' as const, credentialVersion: 1 }] : []),
+      ...(includeVarInFlight && varAvailable ? [{ venue: 'variational' as const, environment: 'simulated' as const, accountId: '0x111122223333444455556666777788889999aaaa', accountMode: 'one-way' as const, credentialVersion: 1 }] : []),
     ],
     now: () => h.clock.now,
   });
-  await customPortfolio.refresh();
+  let includeVarInFlight = false;
+  const firstRefresh = customPortfolio.refresh();
+  await firstBalanceStarted;
+  includeVarInFlight = true;
+  const throttledWithUnread = customPortfolio.refresh({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS });
+  releasePendingBalance();
+  await Promise.all([firstRefresh, throttledWithUnread]);
   const badView = customPortfolio.view([], ['binance', 'variational']);
+  assert.equal(badView.now, h.clock.now);
   assert.match(badView.accounts[0]!.balance.error!, /身份与配置不一致/);
   assert.match(badView.accounts[0]!.positions.error!, /身份与配置不一致/);
   assert.equal(badView.accounts[1]!.balance.data?.currency, 'USDC');
@@ -1224,10 +1244,16 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
   const bybit = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: () => b.clock });
   const okx = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock });
 
-  // Binance: 过滤非原生/保留符号，支持动态 ARBUSDT 与空头负 notional 取绝对值/缺失回退，覆盖三种余额模式与 >18 位截断
+  // Binance: 过滤非原生/保留及 TradFi (TRADIFI_PERPETUAL) 合约且不吞 500 错，支持动态 ARBUSDT 与空头负 notional 取绝对值/缺失回退
+  a.info = [
+    bn.symbolInfo({ symbol: 'ARBUSDT', baseAsset: 'ARB', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['Layer-2'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoW'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'TSLAUSDT', baseAsset: 'TSLA', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['Stock'], deliveryDate: 4_133_404_800_000 }),
+  ];
   a.positions = [
     { symbol: 'BTCUSDT_260626', marginAsset: 'USDC', positionSide: 'BOTH', positionAmt: '1' },
     { symbol: 'CLUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '5' },
+    { symbol: 'TSLAUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '3', entryPrice: '250', markPrice: '255', unRealizedProfit: '15' },
     { symbol: 'ARBUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '-100', entryPrice: '0.70', markPrice: '0.72', notional: '-72', unRealizedProfit: '-2', marginType: 'crossed' },
     { symbol: 'BTCUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '0.25', entryPrice: '98000', markPrice: '99000', unRealizedProfit: '250', marginType: 'cross' },
     { symbol: 'ETHUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '0', entryPrice: '0', markPrice: '3000', unRealizedProfit: '0' },
@@ -1238,6 +1264,9 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
     ['ARBUSDT', 'short', '100', '72', 'USDT', 'cross'],
     ['BTCUSDT', 'long', '0.25', '24750', 'USDT', 'cross'],
   ]);
+  a.positions.push({ symbol: 'SOLUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '1', entryPrice: '200', markPrice: '200', unRealizedProfit: '0' });
+  a.script('GET /fapi/v1/exchangeInfo', () => bn.json({ code: -1000, msg: 'exchangeInfo down' }, 500));
+  await assert.rejects(binance.nativePositions!(bn.binding(), { signal, symbols: ['SOLUSDT'] }), /500|exchangeInfo down/);
 
   const bnStd = await binance.accountBalance!(bn.binding(), { signal });
   assert.deepEqual([bnStd.currency, bnStd.equity, bnStd.usdt], ['USDT', '10000', null]);
@@ -1258,9 +1287,13 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
   const bnPm = await binance.accountBalance!(bn.binding({ accountMode: 'portfolio-margin' }), { signal });
   assert.deepEqual([bnPm.currency, bnPm.equity, bnPm.available, bnPm.usdt?.equity], ['USD', '29900.123456789012345678', '22000', '29900.12']);
 
-  // Bybit: limit=50 多页翻页 + 过滤非原生 + UNIFIED 钱包与 10005 错误
+  // Bybit: limit=50 多页翻页 + 过滤非原生与 TradFi (symbolType: 'tradfi') 且不吞 500 错 + UNIFIED 钱包与 10005 错误
+  b.instruments = [
+    by.instrumentRow({ symbol: 'BTCUSDT', baseCoin: 'BTC', symbolType: '', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'tradfi', isPreListing: false, deliveryTime: '0' }),
+  ];
   b.script('GET /v5/position/list',
-    () => by.ok({ category: 'linear', list: [{ symbol: '1000PEPEUSDT', positionIdx: 0, side: 'Buy', size: '1000' }], nextPageCursor: 'page-2' }),
+    () => by.ok({ category: 'linear', list: [{ symbol: '1000PEPEUSDT', positionIdx: 0, side: 'Buy', size: '1000' }, { symbol: 'NVDAUSDT', positionIdx: 0, side: 'Buy', size: '5', avgPrice: '120', markPrice: '121' }], nextPageCursor: 'page-2' }),
     () => by.ok({ category: 'linear', list: [{ symbol: 'BTCUSDT', positionIdx: 0, side: 'Sell', size: '0.5', avgPrice: '99500', markPrice: '99000', unrealisedPnl: '250', isIsolated: false }], nextPageCursor: '' }),
   );
   const byPos = await bybit.nativePositions!(by.binding(), { signal });
@@ -1268,6 +1301,9 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
   assert.deepEqual([byListCall.params.get('limit'), byListCall.params.get('settleCoin')], ['50', 'USDT']);
   assert.equal(byPos.positions.length, 1);
   assert.deepEqual([byPos.positions[0]!.symbol, byPos.positions[0]!.side, byPos.positions[0]!.quantity, byPos.positions[0]!.notional, byPos.positions[0]!.quoteCurrency], ['BTCUSDT', 'short', '0.5', '49500', 'USDT']);
+  b.script('GET /v5/position/list', () => by.ok({ category: 'linear', list: [{ symbol: 'ETHUSDT', positionIdx: 0, side: 'Buy', size: '1', markPrice: '3000' }], nextPageCursor: '' }));
+  b.script('GET /v5/market/instruments-info', () => by.json({ retCode: 10001, retMsg: 'instruments error', result: {} }, 500));
+  await assert.rejects(bybit.nativePositions!(by.binding(), { signal, symbols: ['ETHUSDT'] }), /500|instruments error/);
   b.wallet = { accountType: 'UNIFIED', totalEquity: '20500.99', totalAvailableBalance: '15000', totalWalletBalance: '20250.99', totalPerpUPL: '250', totalInitialMargin: '4950', totalMaintenanceMargin: '247.5', coin: [] };
   const byBal = await bybit.accountBalance!(by.binding(), { signal });
   assert.deepEqual([byBal.currency, byBal.equity, byBal.available, byBal.usdt], ['USD', '20500.99', '15000', null]);
@@ -1326,6 +1362,7 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
       return new Response(JSON.stringify([
         { position_info: { instrument: { underlying: 'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC' }, qty: '5', avg_entry_price: '70' }, price_info: { price: '71' }, value: '355', upnl: '5' },
         { position_info: { instrument: { underlying: '1000PEPE', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '100', avg_entry_price: '0.01' }, price_info: { price: '0.01' }, value: '1', upnl: '0' },
+        { position_info: { instrument: { underlying: 'ABCDEFGHIJKLMNOPQ', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '2', avg_entry_price: '1' }, price_info: { price: '1' }, value: '2', upnl: '0' },
         { position_info: { instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '-200', avg_entry_price: '2.05' }, price_info: { price: '2.00' }, value: '-400', upnl: '10' },
       ]), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -1348,6 +1385,7 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
       equity: '15250.5', available: null, walletBalance: null, unrealizedPnl: '250.5',
       initialMargin: '420.25', maintMargin: '210.1', usdt: null, receivedAt: varNow,
     });
+    await assert.rejects(varConn.nativePositions!(varBinding, { signal, symbols: ['ABCDEFGHIJKLMNOPQUSDT'] }), /合约无效/);
     portfolio401 = true;
     await assert.rejects(varConn.accountBalance!(varBinding, { signal }), /未通过会话认证|认证/);
     assert.equal(varSession.tradingCredentials(), null);
@@ -1355,4 +1393,30 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
     varSession.stop();
     rmSync(varDir, { recursive: true, force: true });
   }
+});
+
+test('optionalCash 与 optionalPositiveCash 科学计数法、60位整型、18位截断与边界校验', () => {
+  assert.equal(optionalCash(undefined, 'c'), null);
+  assert.equal(optionalCash(null, 'c'), null);
+  assert.equal(optionalCash('', 'c'), null);
+  assert.equal(optionalCash('   ', 'c'), null);
+  assert.equal(optionalCash(-0, 'c'), '0');
+  assert.equal(optionalCash('-0', 'c'), '0');
+  assert.equal(optionalCash('-0.0000000000000000009', 'c'), '0');
+  assert.equal(optionalCash('1e59', 'c'), `1${'0'.repeat(59)}`);
+  assert.equal(optionalCash('1e-18', 'c'), '0.000000000000000001');
+  assert.equal(optionalCash('1.9e-18', 'c'), '0.000000000000000001');
+  assert.equal(optionalCash('1e-19', 'c'), '0');
+  assert.equal(optionalCash('-1.2345678901234567899', 'c'), '-1.234567890123456789');
+
+  for (const bad of ['1e60', 1e60, 'abc', '1e', '1.2.3', '+Infinity', Number.NaN, Number.POSITIVE_INFINITY, {}]) {
+    assert.throws(() => optionalCash(bad, 'c'), ShapeError, String(bad));
+  }
+
+  assert.equal(optionalPositiveCash('0', 'p'), null);
+  assert.equal(optionalPositiveCash('-1', 'p'), null);
+  assert.equal(optionalPositiveCash('0.0000000000000000001', 'p'), null);
+  assert.equal(optionalPositiveCash('1.2500', 'p'), '1.25');
+  assert.throws(() => optionalPositiveCash('1e60', 'p'), ShapeError);
+  assert.throws(() => optionalPositiveCash('bad', 'p'), ShapeError);
 });

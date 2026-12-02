@@ -16,7 +16,7 @@ interface ResultLeg { venue: string; symbol: string; side: string; filledBarrels
 interface Hooks {
   now(): number;
   fence<T>(work: () => T): T;
-  books(pair: NativePair): Promise<NativeBooks>;
+  books(pair: NativePair, quantity: string): Promise<NativeBooks>;
   preview(ticket: NativeTicket, session: string, bounds: [string, string], openCap?: string): Promise<PairPreview>;
   confirmInTransaction(body: Confirm, session: string): { job: { id: string } };
   job(id: string): { status: string; reason: string | null; endCode?: string | null; legs: ResultLeg[] };
@@ -126,16 +126,25 @@ export function createNativeRules(db: DatabaseSync, hooks: Hooks) {
     save(rule);
   }
   let flight: Promise<void> | null = null, closed = false;
+  const lastVarPollAt = new Map<string, number>();
+  const VAR_POLL_INTERVAL_MS = 4_000;
   async function evaluate(rule: Rule) {
     if (inFlight(rule.phase)) { reconcile(rule); return; }
     if (rule.phase === 'review') return;
+    if (rule.ticket.longVenue === 'variational' || rule.ticket.shortVenue === 'variational') {
+      const currentAt = hooks.now();
+      const prevAt = lastVarPollAt.get(rule.id) ?? -Infinity;
+      if (currentAt - prevAt < VAR_POLL_INTERVAL_MS) return;
+      lastVarPollAt.set(rule.id, currentAt);
+    }
     const action: Action = rule.phase === 'holding' ? 'close' : 'open', spec = rule.ticket.automation!;
     const current = () => {
       if (closed) return false;
       const latest = read(rule.id);
       return !latest.stopping && latest.phase === rule.phase;
     };
-    const books = await hooks.books(rule.ticket);
+    const obsQuantity = action === 'open' ? rule.ticket.quantity : rule.held;
+    const books = await hooks.books(rule.ticket, obsQuantity);
     if (!current()) return;
     observations.set(rule.id, { percent: spreadPercent(action, books), at: hooks.now(), action });
     const threshold = action === 'open' ? spec.openPercent : spec.closePercent;

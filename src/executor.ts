@@ -262,6 +262,7 @@ export interface Operation {
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
+  reasonCode?: 'price_moved';
   /** Set by a venue report of a working order or strategy. Older open rows require another read. */
   verifiedWorking?: true;
   preparedAt: number;
@@ -449,6 +450,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   const inFlight = new Set<string>();
 
   const connectorFor = (venue: Venue): VenueConnector => venues.get(venue) ?? reject('venue_unavailable', `${VENUE_NAMES[venue]} 连接器不可用`, 503);
+  const hasClientOrderId = (venue: Venue): boolean => connectorFor(venue).capabilities.clientOrderId !== false;
   const chaseConnector = (venue: Venue): ChaseConnector => {
     const connector = connectorFor(venue);
     return supportsChase(connector) ? connector : reject('chase_unsupported', `${VENUE_NAMES[venue]} 连接器不支持原生追价策略`, 409);
@@ -746,8 +748,8 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   }
 
   /** Applies to a repost too when the venue has never accepted a lead of this group. */
-  async function groupLeadBooks(job: PairJob): Promise<Quote[]> {
-    const [books, peer] = await Promise.all([guardLead(job), peerFirstLeadEvidence(job)]);
+  async function groupLeadBooks(job: PairJob, leadQuantity?: string): Promise<Quote[]> {
+    const [books, peer] = await Promise.all([guardLead(job, leadQuantity), peerFirstLeadEvidence(job)]);
     if (typeof peer === 'string') return reject('four_leg_peer', `四腿另一交易所首腿暂不能发送（${peer}），本所首腿等待`, 409);
     return [...books, ...peer];
   }
@@ -775,6 +777,18 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         .run(key, binding.venue, binding.environment, binding.accountId, binding.accountMode, binding.credentialVersion, now());
       event(null, 'account-bound', { accountKey: key, credentialVersion: binding.credentialVersion });
       return { accountKey: key, credentialVersion: binding.credentialVersion };
+    });
+  }
+
+  /** Removes a dynamic venue binding when no open lock holds it (e.g. Var session removed, L207). */
+  function unregisterAccount(venue: Venue): boolean {
+    return write(() => {
+      const current = accountFor(venue);
+      if (!current) return true;
+      if (lockedBy(current.account_key)) return false;
+      db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
+      event(null, 'account-removed', { accountKey: current.account_key });
+      return true;
     });
   }
 
@@ -810,8 +824,26 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     checkQuoteFresh(quote, at, maxAge, budgets.futureToleranceMs);
     if (connectorFor(quote.venue).quoteCurrent?.(quote) === false) reject('quote_incomplete', '行情连接已切换，请等待新盘口', 409);
   }
-  async function readQuote(venue: Venue, symbol: string): Promise<Quote> {
-    try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal })), venue, symbol); } catch (error) { return readFailure(error); }
+  async function readQuote(venue: Venue, symbol: string, quantity?: string): Promise<Quote> {
+    try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal, ...(quantity !== undefined ? { quantity } : {}) })), venue, symbol); } catch (error) { return readFailure(error); }
+  }
+  /** Reads variational RFQ quote(s) before CEX quote(s) so CEX timestamps stay tight within pairQuoteWindowMs. */
+  async function readPairQuotes(requests: readonly { venue: Venue; symbol: string; quantity?: string }[]): Promise<Quote[]> {
+    if (!requests.some(item => item.venue === 'variational')) {
+      return Promise.all(requests.map(item => readQuote(item.venue, item.symbol, item.quantity)));
+    }
+    const results = new Array<Quote>(requests.length);
+    const varIndices: number[] = [], otherIndices: number[] = [];
+    requests.forEach((item, index) => (item.venue === 'variational' ? varIndices : otherIndices).push(index));
+    await Promise.all(varIndices.map(async index => {
+      const req = requests[index]!;
+      results[index] = await readQuote(req.venue, req.symbol, req.quantity);
+    }));
+    await Promise.all(otherIndices.map(async index => {
+      const req = requests[index]!;
+      results[index] = await readQuote(req.venue, req.symbol, req.quantity);
+    }));
+    return results;
   }
   async function readAccount(binding: AccountBinding, symbol: string): Promise<AccountSnapshot> {
     let snapshot: AccountSnapshot;
@@ -834,7 +866,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     for (const order of snapshot.openOrders) {
       if (order.symbol !== leg.symbol) continue;
       const known = own.some(op => op.venue === leg.venue && op.request?.symbol === order.symbol && op.identityMismatchAt == null
-        && op.clientOrderId === order.clientOrderId && op.remoteId === order.remoteId);
+        && op.remoteId === order.remoteId && (hasClientOrderId(op.venue) ? op.clientOrderId === order.clientOrderId : op.remoteId !== null));
       if (!known) reject('external_orders', `${name} 存在本任务之外的活动委托`, 409);
     }
     return { baseline, positionMode };
@@ -942,20 +974,42 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   /** A same-exchange or cross-exchange plan from the books, rules and accounts just read; stored by the caller. */
   async function planPair(intent: PairIntent): Promise<PairPreview> {
     const accounts = intent.legs.map(leg => accountFor(leg.venue) ?? reject('account_missing', `${VENUE_NAMES[leg.venue]} 尚未绑定已核验的账户`, 409));
-    for (const leg of intent.legs) if (connectorFor(leg.venue).capabilities.maxClientOrderIdLength < CLIENT_ORDER_ID_LENGTH) reject('client_order_id', `${VENUE_NAMES[leg.venue]} 客户订单号长度上限不足`, 409);
+    for (const leg of intent.legs) {
+      const cap = connectorFor(leg.venue).capabilities;
+      if (cap.clientOrderId !== false && cap.maxClientOrderIdLength < CLIENT_ORDER_ID_LENGTH) reject('client_order_id', `${VENUE_NAMES[leg.venue]} 客户订单号长度上限不足`, 409);
+    }
     for (const leg of intent.legs) if (leg.orderType === 'chase') chaseConnector(leg.venue);
     for (const leg of intent.legs) if (leg.orderType === 'local-chase' && connectorFor(leg.venue).capabilities.postOnly !== true) reject('chase_unsupported', `${VENUE_NAMES[leg.venue]} 连接器不支持只挂单，不能本地追价`, 409);
     intent.legs.forEach((leg, index) => { if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${accounts[index].account_key}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409); });
-    const reads = await Promise.all(intent.legs.map(async (leg, index) => {
-      const binding = bindingOf(accounts[index]);
-      const [instrument, quote, snapshot] = await Promise.all([readInstrument(leg.venue, leg.symbol), readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol)]);
-      return { binding, instrument, quote, snapshot };
-    }));
+    const native = intent.native;
+    const reads = await (async () => {
+      if (!intent.legs.some(leg => leg.venue === 'variational')) {
+        return Promise.all(intent.legs.map(async (leg, index) => {
+          const binding = bindingOf(accounts[index]!);
+          const [instrument, quote, snapshot] = await Promise.all([readInstrument(leg.venue, leg.symbol), readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity), readAccount(binding, leg.symbol)]);
+          return { binding, instrument, quote, snapshot };
+        }));
+      }
+      // Run slow Variational reads in parallel with CEX instrument/account, then read CEX quote right after Var resolves so quotes stay within pairQuoteWindowMs.
+      const baseReads = await Promise.all(intent.legs.map(async (leg, index) => {
+        const binding = bindingOf(accounts[index]!);
+        const [instrument, snapshot, quote] = await Promise.all([
+          readInstrument(leg.venue, leg.symbol),
+          readAccount(binding, leg.symbol),
+          leg.venue === 'variational' ? readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity) : Promise.resolve(null),
+        ]);
+        return { binding, instrument, snapshot, quote };
+      }));
+      return Promise.all(intent.legs.map(async (leg, index) => {
+        const base = baseReads[index]!;
+        const quote = base.quote ?? await readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity);
+        return { binding: base.binding, instrument: base.instrument, quote, snapshot: base.snapshot };
+      }));
+    })();
     // Barrels become each leg's native quantity here, from the contract rules just read; a count that is not a whole number
     // of every leg's steps is refused with the nearest counts both legs can take.
     // Hynix and gold-oil notional becomes each leg's quantity at the book midpoint just read, floored to the step
     // (docs/hynix.md 2, docs/goldoil.md 2). `byNotional`: every market but oil sizes by notional, oil by barrels.
-    const native = intent.native;
     const byNotional = intent.market === 'hynix' || intent.market === 'goldoil';
     const quantities = intent.legs.map((leg, index) => leg.quantity
       ?? (leg.notional != null ? quantityForNotional(leg.notional, midOf(reads[index].quote.bid, reads[index].quote.ask), reads[index].instrument) : quantityForBarrels(native?.quantity ?? leg.barrels as string, reads[index].instrument)));
@@ -1045,6 +1099,8 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
           ? `对冲腿本地追价：首腿成交后只挂单挂在${legs[1].orderSide === 'buy' ? '买一' : '卖一'}，盘口变化或首腿又有成交时撤单重挂（挂满 ${budgets.chaseRepriceMs / 1000} 秒后才改），${legs[1].orderSide === 'buy' ? '最高' : '最低'}追到 ${legs[1].priceBound}${legs[1].chaseCeiling ? `，最高挂到 ${legs[1].chaseCeiling}` : ''}；一段未对冲量追价超过 ${(legs[1].chaseTimeoutMs ?? HEDGE_CHASE_TIMEOUT_MS) / 1000} 秒、挂单连续 ${budgets.chaseFailureLimit} 次未成功、到截止时间或服务重启接管后，撤单并把剩余按市价补齐（不设价格限制）；对冲挂单期间首腿不改价、不发下一批；请求停止则撤单且不再补发对冲腿。`
           : '对冲腿按市价发送；首腿成交后，包括服务重启接管后，按已落盘成交量补发对冲腿，补发不设价格限制。',
         ...(capNote ? [capNote] : []),
+        ...(legs.some(leg => leg.venue === 'variational')
+          ? ['Variational 经市价询价成交（USDC 结算），接口无客户订单号；如提交结果未知，任务将暂停后续委托并转人工核对实际持仓与成交。'] : []),
         environment === 'mainnet' ? '实盘传输：确认后委托会发送到真实交易所账户。' : '模拟传输：不会访问任何真实交易所。',
       ],
     };
@@ -1065,7 +1121,8 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   async function previewRebalance(intent: RebalanceIntent, session: string): Promise<RebalancePreview> {
     const { venue, method } = intent, venueName = VENUE_NAMES[venue];
     const account = accountFor(venue) ?? reject('account_missing', `${venueName} 尚未绑定已核验的账户`, 409);
-    if (connectorFor(venue).capabilities.maxClientOrderIdLength < CLIENT_ORDER_ID_LENGTH) reject('client_order_id', `${venueName} 客户订单号长度上限不足`, 409);
+    const cap = connectorFor(venue).capabilities;
+    if (cap.clientOrderId !== false && cap.maxClientOrderIdLength < CLIENT_ORDER_ID_LENGTH) reject('client_order_id', `${venueName} 客户订单号长度上限不足`, 409);
     for (const symbol of HYNIX_SYMBOLS) if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${account.account_key}:${symbol}`)) reject('symbol_locked', `${venueName} ${symbol} 已有未结束任务，调平须两个合约都空闲`, 409);
     requireRebalanceAuthority(venue, account.account_key);
     const binding = bindingOf(account);
@@ -1440,7 +1497,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
 
   /** Read-only market and position view. ANT is observable on Binance only and never executable here. */
   async function observe(venue: Venue, symbol: string): Promise<{ instrument: Instrument; quote: Quote; ageMs: number; position: { long: string; short: string } | null }> {
-    if (!VENUE_READ_SYMBOLS[venue]?.includes(symbol)) reject('venue_symbol', `${VENUE_NAMES[venue] ?? venue} 不提供 ${symbol} 数据`, 400);
+    if (venue === 'variational' || !VENUE_READ_SYMBOLS[venue].includes(symbol)) reject('venue_symbol', `${VENUE_NAMES[venue] ?? venue} 不提供 ${symbol} 数据`, 400);
     const row = accountFor(venue);
     const [instrument, quote, snapshot] = await Promise.all([readInstrument(venue, symbol), readQuote(venue, symbol), row ? readAccount(bindingOf(row), symbol) : Promise.resolve(null)]);
     return { instrument, quote, ageMs: now() - quote.receivedAt, position: snapshot ? { long: positionOf(snapshot, symbol, 'long'), short: positionOf(snapshot, symbol, 'short') } : null };
@@ -1457,12 +1514,14 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   });
 
   let nativeRules: ReturnType<typeof createNativeRules> | undefined, nativeError: string | null = null;
-  const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户以启用原生跨所套利', 503);
+  const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
   async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string): Promise<PairPreview> {
     assertWriter();
     if (draining) reject('shutting_down', '服务正在停止', 503);
     requireNative().guard(ticket, session);
-    if (!venues.has(ticket.longVenue) || !venues.has(ticket.shortVenue)) reject('account_missing', '请先导入两家交易所的执行账户', 409);
+    if (!venues.has(ticket.longVenue) || !venues.has(ticket.shortVenue) || connectorFor(ticket.longVenue).available?.() === false || connectorFor(ticket.shortVenue).available?.() === false) {
+      reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
+    }
     const plan = await planPair(nativeIntent(ticket, bounds));
     if (openCap && ticket.action === 'open') plan.nativeOpenCap = openCap;
     requireNative().guard(ticket, session);
@@ -1474,13 +1533,13 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
       nativeRules = createNativeRules(db, {
         now, fence: write, preview: prepareNative, confirmInTransaction, job: jobView,
-        async books(pair) {
+        async books(pair, quantity) {
           assertWriter();
-          const books = await Promise.all([readQuote(pair.longVenue, pair.symbol), readQuote(pair.shortVenue, pair.symbol)]);
+          const books = await readPairQuotes([{ venue: pair.longVenue, symbol: pair.symbol, quantity }, { venue: pair.shortVenue, symbol: pair.symbol, quantity }]);
           const at = now();
           for (const quote of books) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
           if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', '两腿盘口不在同一时间窗', 409);
-          return books;
+          return [books[0]!, books[1]!];
         },
       });
     } catch { nativeError = '原生规则库无法打开，请检查执行服务的数据目录'; }
@@ -1532,13 +1591,33 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
    * the first order). A local chase lead posts on its own side, so only the hedge's taker price is held to its bound here;
    * its post price is checked by chaseTarget. Both books remain evidence until transmission.
    */
-  async function guardLead(job: PairJob): Promise<Quote[]> {
+  async function guardLead(job: PairJob, leadQuantity?: string): Promise<Quote[]> {
     if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
-    const checks = await Promise.all(job.legs.map(async leg => {
-      const binding = bindingStillValid(leg);
-      const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol), checkNativeRules(job, leg)]);
-      return { leg, quote, snapshot };
-    }));
+    const hasVar = job.legs.some(leg => leg.venue === 'variational');
+    const quoteQty = (leg: PlannedLeg) => leg.index === 0 && leadQuantity ? leadQuantity : unfilledOf(job, leg.index);
+    const checks = await (async () => {
+      if (!hasVar) {
+        return Promise.all(job.legs.map(async leg => {
+          const binding = bindingStillValid(leg);
+          const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol), checkNativeRules(job, leg)]);
+          return { leg, quote, snapshot };
+        }));
+      }
+      const initial = await Promise.all(job.legs.map(async leg => {
+        const binding = bindingStillValid(leg);
+        const [snapshot, , quote] = await Promise.all([
+          readAccount(binding, leg.symbol),
+          checkNativeRules(job, leg),
+          leg.venue === 'variational' ? readQuote(leg.venue, leg.symbol, quoteQty(leg)) : Promise.resolve(null),
+        ]);
+        return { leg, snapshot, quote };
+      }));
+      return Promise.all(initial.map(async item => ({
+        leg: item.leg,
+        snapshot: item.snapshot,
+        quote: item.quote ?? await readQuote(item.leg.venue, item.leg.symbol),
+      })));
+    })();
     const at = now();
     // A stale or broken book is a refusal; only two fresh books read too far apart are retried, like a failed read.
     for (const { quote } of checks) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
@@ -1703,7 +1782,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     };
     try {
       if (request.type === 'chase') strategyId = parseStrategyAck(await callVenue('write', signal => chaseConnector(leg.venue).placeChase(binding, strategyRequestOf(request), { signal, beforeSend }))).strategyId;
-      else report = parseOrderReport(await callVenue('write', signal => connectorFor(leg.venue).place(binding, request, { signal, beforeSend, ackOnly: true, positionMode: leg.positionMode })), request);
+      else report = parseOrderReport(await callVenue('write', signal => connectorFor(leg.venue).place(binding, request, { signal, beforeSend, ackOnly: true, positionMode: leg.positionMode })), request, null, { matchClientOrderId: hasClientOrderId(leg.venue) });
     } catch (error) { failure = error; }
     const ackAt = now();
     if (strategyId !== null) {
@@ -1719,10 +1798,11 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       if (report) applyReport(current, report);
       else if (answer && 'report' in answer) applyStrategy(current, answer.report);
       else if (answer && 'unread' in answer) Object.assign(current, { state: 'open', remoteId: strategyId, strategyStatus: null, identityVerifiedAt: null, lastCheckedAt: now(), note: answer.unread });
-      else if (failure instanceof VenueError && failure.kind === 'not-sent') Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200) });
+      else if (failure instanceof VenueError && failure.kind === 'not-sent') Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200), ...(failure.reasonCode ? { reasonCode: failure.reasonCode } : {}) });
       else if (failure instanceof VenueError && failure.kind === 'rejected') Object.assign(current, { state: 'rejected', note: failure.message.slice(0, 200) });
       // Any other outcome, including a report that fails validation, leaves the result unknown.
       else if (isStrategy(current)) Object.assign(current, { state: 'unknown', note: `追价策略创建结果未知（${answer && 'orphan' in answer ? answer.orphan : failure instanceof Error ? failure.message.slice(0, 120) : '无回报'}）；交易所无客户编号，不重发` });
+      else if (!hasClientOrderId(current.venue)) Object.assign(current, { state: 'unknown', note: `${VENUE_NAMES[current.venue]} 委托结果未知（接口无客户订单号，不自动重发）：${failure instanceof Error ? failure.message.slice(0, 140) : '无回报'}` });
       else Object.assign(current, { state: 'unknown', note: `结果未知：${failure instanceof Error ? failure.message.slice(0, 160) : '无回报'}` });
       saveOp(current);
       event(job.id, 'operation-sent', { op: op.id, state: current.state, filled: current.filledQuantity, ...(strategyId !== null ? { strategyId } : {}) });
@@ -1788,7 +1868,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       if (inFlight.has(current.id) || (current.state !== 'prepared' && current.state !== 'sending')) return;
       Object.assign(current, current.state === 'prepared'
         ? { state: 'not-sent', note: '落盘后发送标记未写入，传输未调用' }
-        : { state: 'unknown', note: isStrategy(current) ? `追价策略发送结果未能写入，结果未知；交易所无客户编号，需人工认领或确认未创建${ackHint(current)}` : '发送结果未能写入，按原客户订单号核对' });
+        : { state: 'unknown', note: isStrategy(current) ? `追价策略发送结果未能写入，结果未知；交易所无客户编号，需人工认领或确认未创建${ackHint(current)}` : !hasClientOrderId(current.venue) ? `发送结果未能写入，且 ${VENUE_NAMES[current.venue]} 无客户订单号，无法按客户编号自动核对` : '发送结果未能写入，按原客户订单号核对' });
       saveOp(current); event(op.jobId, 'operation-recovered', { op: op.id, state: current.state });
     });
   }
@@ -1801,12 +1881,14 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     // Reconciling on another principal could find nothing and wrongly conclude not-created.
     if (!row || row.account_key !== leg.accountKey) { write(() => { const current = readOp(op.id); current.note = '账户绑定已变化，暂停核对'; saveOp(current); }); return; }
     if (isStrategy(op)) return reconcileStrategy(job, op, bindingOf(row));
+    // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
+    if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
     if (op.identityMismatchAt != null) return;
     const binding = bindingOf(row), request = op.request as OrderRequest;
     let report: OrderReport | null;
     try {
       const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, { signal, remoteId: op.remoteId, positionMode: leg.positionMode }));
-      report = value === null ? null : parseOrderReport(value, request, op.remoteId);
+      report = value === null ? null : parseOrderReport(value, request, op.remoteId, { matchClientOrderId: hasClientOrderId(op.venue) });
     }
     catch (error) {
       write(() => {
@@ -2013,6 +2095,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     }
     if (FINAL_JOB.has(readJob(job.id).status)) return;
     if (holdOrphan(job.id)) return;
+    if (holdUnverifiableOrder(job.id)) return;
     // The grace starts no earlier than this writer's takeover, so a long outage still gets full checks before escalation.
     const unresolved = opsOf(job.id).find(item => item.state === 'unknown' && now() >= Math.max(createSettledAt(item), heldSince) + budgets.unresolvedGraceMs);
     if (unresolved) {
@@ -2027,7 +2110,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     // After a takeover nothing new is sent, so resting orders are withdrawn instead of waiting for the deadline; so too when the hedge cannot go on.
     const withdraw = stop || pastDeadline || job.holdNewSends || !!job.leadWithdraw || !!job.peerHalt;
     for (const op of opsOf(job.id).filter(item => item.state === 'open')) {
-      if (!wantsStop(op, withdraw)) continue;
+      if (!wantsStop(op, withdraw) || connectorFor(op.venue).capabilities.cancelable === false) continue;
       const latest = readJob(job.id);
       if (FINAL_JOB.has(latest.status)) return;
       await cancel(latest, op, withdraw ? undefined : '追价策略被交易所暂停，已停止；按实际成交对冲');
@@ -2035,6 +2118,12 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     job = readJob(job.id);
     const deviation = job.leadDeviation ?? null;
     if (FINAL_JOB.has(job.status)) return;
+    const uncancelable = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && connectorFor(item.venue).capabilities.cancelable === false
+      && now() >= Math.max(item.sentAt ?? item.preparedAt, heldSince) + budgets.unresolvedGraceMs);
+    if (uncancelable) {
+      write(() => finish(readJob(job.id), 'attention', `${VENUE_NAMES[uncancelable.venue]} 委托不支持撤单且超过 ${budgets.unresolvedGraceMs} 毫秒仍未确认终态；需人工核对`));
+      return;
+    }
     // A chasing hedge's post whose cancels ran out waits while a lead order is still being withdrawn, so the job does not go to a
     // person while that lead may still fill; the lead's own cancels are bounded by the same check. The wait itself is bounded too
     // (a cancel that is never sent does not count), after which the post goes to a person whatever the lead's state.
@@ -2089,6 +2178,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         write(() => finish(readJob(job.id), 'failed', error.message.slice(0, 200), 'price_moved')); return;
       }
       holdOrphan(job.id);
+      holdUnverifiableOrder(job.id);
       return;
     }
     // A strategy, or an order whose state is not known, is waited out; under an order of the job's own that rests, what it filled is hedged.
@@ -2168,7 +2258,11 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       }
       // Each wait is bounded on its own: an earlier wait that cleared must not shorten the next one.
       if (job.hedgeWaitSince != null) write(() => { const current = readJob(job.id); current.hedgeWaitSince = null; saveJob(current); });
-      if (!hedgeChasing) { await send(job, 1, hedgeNow, hedges.length); return; }
+      if (!hedgeChasing) {
+        await send(job, 1, hedgeNow, hedges.length);
+        holdUnverifiableOrder(job.id);
+        return;
+      }
       // The chase time of this gap starts before its first post, so a book that cannot be read is bounded by it too.
       if (job.hedgeChaseSince == null) write(() => { const current = readJob(job.id); current.hedgeChaseSince ??= now(); saveJob(current); });
       let price: string, quote: Quote;
@@ -2203,7 +2297,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         if (now() < doneAt + (job.batchIntervalMs ?? 0)) return;
       }
       let quote: Quote[];
-      try { quote = await groupLeadBooks(job); }
+      try { quote = await groupLeadBooks(job, next.quantity); }
       catch (error) {
         if (error instanceof WriterLostError) throw error;
         if (error instanceof ContractError && error.code === 'binding_changed') { write(() => settleJob(readJob(job.id), error.message.slice(0, 120))); return; }
@@ -2218,6 +2312,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         write(() => { const current = readJob(job.id); current.reason = `首腿等待发送：${error.message.slice(0, 160)}`; saveJob(current); });
         return;
       }
+      holdUnverifiableOrder(job.id);
       // Cleared once the order is out, so a send that waits keeps the interval already served.
       write(() => { const current = readJob(job.id); if (current.batchDoneAt != null || current.reason !== null) { current.batchDoneAt = null; current.reason = null; saveJob(current); } });
       return;
@@ -2366,6 +2461,23 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     return true;
   }
   const orphanReason = (orphan: Operation): string => `${VENUE_NAMES[orphan.venue]} 追价策略创建结果未知（交易所无客户编号，无法自动核对；${(orphan.note ?? '无回报').slice(0, 100)}），不再发送；需人工填写策略编号认领、在观察窗后确认未创建，或强制释放`;
+  const isUnverifiableOrder = (op: Operation): boolean => op.kind === 'order' && !hasClientOrderId(op.venue) && op.state === 'unknown' && op.remoteId === null && op.releasedAt == null;
+  const unverifiableOrderReason = (op: Operation): string => `${VENUE_NAMES[op.venue]} 委托结果未知（接口无客户订单号，无法自动核对；${(op.note ?? '无回报').slice(0, 100)}），不再发送；请先在交易所核对实际持仓与成交后再人工确认`;
+  /** Stops at once and escalates to manual review when a venue without clientOrderId leaves an unknown create without remoteId (L039/L093/L212). */
+  function holdUnverifiableOrder(jobId: string): boolean {
+    const unknownOrder = opsOf(jobId).find(isUnverifiableOrder);
+    if (!unknownOrder) return false;
+    const reason = unverifiableOrderReason(unknownOrder);
+    if (restingLeadOrder(jobId)) {
+      holdLead(jobId, reason);
+      return false;
+    }
+    write(() => {
+      const current = readJob(jobId);
+      if (!FINAL_JOB.has(current.status)) finish(current, 'attention', reason);
+    });
+    return true;
+  }
 
   /** From all the legs, never the first alone: a gold-oil job may lead with CLUSDT (docs/goldoil.md 2). */
   const marketOfJob = (job: { market?: 'native'; legs: readonly { symbol: string }[] }): Market => job.market ?? marketOfSymbols(job.legs.map(leg => leg.symbol));
@@ -2391,8 +2503,9 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     if (isZero(leadExposure) && isZero(hedgeExposure)) {
       // A protected market lead is an IOC at its bound: every lead order expiring unfilled says the book was past it.
       const expired = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'canceled' && isZero(item.filledQuantity));
+      const priceMoved = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'not-sent' && item.reasonCode === 'price_moved' && isZero(item.filledQuantity));
       const stopped = stopRequested(job.id) || !!job.peerHalt;
-      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? lead?.state ?? '未发送'}），未发送对冲腿`, expired && !stopped ? 'lead_unfilled' : undefined);
+      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? lead?.state ?? '未发送'}），未发送对冲腿`, !stopped ? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined) : undefined);
       return;
     }
     if (job.market !== 'native' && marketOfJob(job) !== 'oil') {
@@ -2628,7 +2741,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
         (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
         UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
-      return { venues: [...venues.keys()].filter(venue => nativeRules && accountFor(venue)), error: nativeError,
+      return { venues: [...venues.keys()].filter(venue => nativeRules && accountFor(venue) && venues.get(venue)?.available?.() !== false), error: nativeError,
         transport: environment === 'mainnet' ? 'live' : 'simulated', rules: nativeRules?.view() ?? [],
         jobs: rows.map(row => jobView(String(row.id))).sort((a,b) => b.createdAt - a.createdAt) };
     },
@@ -2651,6 +2764,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     prune,
     maintain,
     registerAccount,
+    unregisterAccount,
     preview,
     publicPreview,
     confirm,

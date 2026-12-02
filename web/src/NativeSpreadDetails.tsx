@@ -1,0 +1,298 @@
+import { useEffect, useRef, useState } from 'react';
+import type { Venue } from '../../src/contracts.ts';
+import type { DepthLevel, NativeLegDetail, NativeSpreadDetails } from '../../src/native-spread/details.ts';
+import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../src/native-spread/symbols.ts';
+import { useLiveResource } from './use-live-resource.ts';
+
+function timeLabel(at: number | null): string {
+  if (!at || !Number.isFinite(at)) return '—';
+  return new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+}
+
+function formatSpreadPct(value: string | null): string {
+  if (value === null) return '—';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return value + '%';
+  return `${num >= 0 ? '+' : ''}${num.toFixed(4)}%`;
+}
+
+function formatBpsSigned(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value >= 0 ? '+' : ''}${value.toFixed(2)} bp`;
+}
+
+function formatBpsAbs(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(2)} bp`;
+}
+
+function formatRatePct(rate: number | null, digits = 4): string {
+  if (rate === null || !Number.isFinite(rate)) return '—';
+  const pct = rate * 100;
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(digits)}%`;
+}
+
+function formatAnnualPct(rate: number | null): string {
+  if (rate === null || !Number.isFinite(rate)) return '—';
+  const pct = rate * 100;
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
+}
+
+function formatUsdCompact(usd: number | string | null): string {
+  if (usd === null || usd === '') return '—';
+  const num = typeof usd === 'number' ? usd : Number(usd);
+  if (!Number.isFinite(num)) return String(usd);
+  if (Math.abs(num) >= 1_000_000) return `$${(num / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(num) >= 1_000) return `$${(num / 1_000).toFixed(2)}k`;
+  return `$${num.toFixed(2)}`;
+}
+
+function formatPriceText(raw: string | null): string {
+  if (raw === null) return '—';
+  const trimmed = raw.trim();
+  if (!trimmed) return '—';
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return trimmed;
+  const abs = Math.abs(n);
+  const maxDecimals = abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 6 : 8;
+  const hasExp = /[eE]/.test(trimmed);
+  const dot = trimmed.indexOf('.');
+  if (!hasExp && (dot < 0 || trimmed.length - dot - 1 <= maxDecimals)) return trimmed;
+  const fixed = n.toFixed(maxDecimals).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+  return fixed === '-0' ? '0' : fixed;
+}
+
+function toneOf(value: number | string | null): string {
+  if (value === null) return '';
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n === 0) return '';
+  return n > 0 ? 'ok' : 'err';
+}
+
+function DepthTable({ leg, base }: { leg: NativeLegDetail; base: string }) {
+  const [showTen, setShowTen] = useState(false);
+  if (leg.depthKind === 'olp_tiers') {
+    return <div className="ns-depth-box">
+      <div className="ns-depth-head">
+        <strong>{leg.venueName} 报价档位</strong>
+        <span className="ns-tag info">OLP 询价分档（非 CLOB 订单簿）</span>
+      </div>
+      {leg.indicative ? <div className="ns-indicative-box">
+        <div>
+          <span className="muted">当前数量认证实时询价（{leg.indicative.qty} {base}）</span>
+          <strong className="mono" title={`${leg.indicative.bid ?? '—'} / ${leg.indicative.ask ?? '—'}`}>{formatPriceText(leg.indicative.bid)} / {formatPriceText(leg.indicative.ask)}</strong>
+        </div>
+        <small className="muted">中间价 {formatPriceText(leg.indicative.mid)} · 买卖点差 {formatBpsAbs(leg.indicative.spreadBps)} · 标记价 {formatPriceText(leg.indicative.markPrice)}</small>
+        {leg.indicative.qtyLimits ? <small className="muted">单笔可交易范围：{leg.indicative.qtyLimits.minQuantity} ~ {leg.indicative.qtyLimits.maxQuantity} {base}（步长 {leg.indicative.qtyLimits.quantityStep}）</small> : null}
+      </div> : leg.authRequired ? <p className="ns-note muted">未登录 Var 会话，当前仅显示公开三档报价；在上方“Variational 交易会话”保存 vr-token 后可按目标数量向 OLP 实时认证询价。</p> : null}
+      {leg.olpTiers && leg.olpTiers.length > 0 ? <div className="table-wrap"><table className="data ns-mini-table">
+        <thead><tr><th>档位</th><th className="num">买一 (USDC)</th><th className="num">卖一 (USDC)</th><th className="num">中间价</th><th className="num">点差</th></tr></thead>
+        <tbody>{leg.olpTiers.map(tier => <tr key={tier.tier}>
+          <td>{tier.label}</td>
+          <td className="num" title={tier.bid ?? undefined}>{formatPriceText(tier.bid)}</td>
+          <td className="num" title={tier.ask ?? undefined}>{formatPriceText(tier.ask)}</td>
+          <td className="num" title={tier.mid ?? undefined}>{formatPriceText(tier.mid)}</td>
+          <td className="num">{formatBpsAbs(tier.spreadBps)}</td>
+        </tr>)}</tbody>
+      </table></div> : <p className="muted">暂无 OLP 档位报价</p>}
+    </div>;
+  }
+
+  const levels = showTen ? 10 : 5;
+  const bids: DepthLevel[] = leg.topBids.slice(0, levels);
+  const asks: DepthLevel[] = leg.topAsks.slice(0, levels);
+  const rowCount = Math.max(bids.length, asks.length);
+  return <div className="ns-depth-box">
+    <div className="ns-depth-head">
+      <strong>{leg.venueName} 订单簿深度</strong>
+      <div className="ns-depth-meta">
+        <span>5档 买/卖：{formatUsdCompact(leg.bidDepth5Usd)} / {formatUsdCompact(leg.askDepth5Usd)}</span>
+        <span>10档 买/卖：{formatUsdCompact(leg.bidDepth10Usd)} / {formatUsdCompact(leg.askDepth10Usd)}</span>
+        {leg.topBids.length > 5 || leg.topAsks.length > 5 ? <button type="button" className="text-button" onClick={() => setShowTen(prev => !prev)}>{showTen ? '只看前 5 档' : '展开前 10 档'}</button> : null}
+      </div>
+    </div>
+    {leg.impacts.length > 0 ? <div className="table-wrap"><table className="data ns-mini-table" aria-label={`${leg.venueName} 吃单滑点估算`}>
+      <thead><tr><th>冲击规模</th><th className="num">买入均价 (VWAP)</th><th className="num">买方冲击</th><th className="num">卖出均价 (VWAP)</th><th className="num">卖方冲击</th></tr></thead>
+      <tbody>{leg.impacts.map(row => <tr key={row.label}>
+        <td>{row.label}{row.targetQuantity ? ` (${row.targetQuantity} ${base})` : ''}</td>
+        <td className="num" title={row.buyVwap ?? undefined}>{formatPriceText(row.buyVwap)}{!row.buySufficient && row.buyVwap ? ' *' : ''}</td>
+        <td className="num">{formatBpsAbs(row.buyImpactBps)}</td>
+        <td className="num" title={row.sellVwap ?? undefined}>{formatPriceText(row.sellVwap)}{!row.sellSufficient && row.sellVwap ? ' *' : ''}</td>
+        <td className="num">{formatBpsAbs(row.sellImpactBps)}</td>
+      </tr>)}</tbody>
+    </table>
+    {leg.impacts.some(row => (!row.buySufficient && row.buyVwap) || (!row.sellSufficient && row.sellVwap)) ? <small className="muted">* 表示当前前 20 档深度不足以完全成交该规模</small> : null}
+    </div> : null}
+    {rowCount > 0 ? <div className="table-wrap"><table className="data ns-mini-table" aria-label={`${leg.venueName} L2 盘口`}>
+      <thead><tr><th>买#</th><th className="num">买价</th><th className="num">买量 ({base})</th><th className="num">卖价</th><th className="num">卖量 ({base})</th></tr></thead>
+      <tbody>{Array.from({ length: rowCount }, (_, i) => <tr key={i}>
+        <td className="num muted">{i + 1}</td>
+        <td className="num ok">{bids[i]?.price ?? '—'}</td>
+        <td className="num">{bids[i]?.quantity ?? '—'}</td>
+        <td className="num err">{asks[i]?.price ?? '—'}</td>
+        <td className="num">{asks[i]?.quantity ?? '—'}</td>
+      </tr>)}</tbody>
+    </table></div> : <p className="muted">暂无 L2 深度数据</p>}
+  </div>;
+}
+
+function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
+  return <article className="ns-leg-card" data-leg={leg.side} data-venue={leg.venue}>
+    <header className="ns-leg-head">
+      <div>
+        <h3>{leg.side === 'long' ? '多腿（买入开多）' : '空腿（卖出开空）'} · {leg.venueName}</h3>
+        <small className="mono muted">{leg.venueSymbol}</small>
+      </div>
+      <div className="ns-badges">
+        <span className={`ns-tag ${leg.settleAsset === 'USDC' ? 'accent' : ''}`}>{leg.settleAsset} 结算</span>
+        <span className={`ns-tag ${leg.bound ? 'ok' : 'muted'}`}>{leg.bound ? '账户已绑定' : '仅公开/未绑定'}</span>
+        {leg.quoteStale ? <span className="ns-tag warn">报价较旧</span> : null}
+      </div>
+    </header>
+    <dl className="ns-kv-grid">
+      <div><dt>买一 / 卖一 ({leg.settleAsset})</dt><dd className="mono" title={`${leg.bid ?? '—'} / ${leg.ask ?? '—'}`}>{formatPriceText(leg.bid)} / {formatPriceText(leg.ask)}</dd></div>
+      <div><dt>买卖价差</dt><dd className="mono" title={leg.bidAskDiff ?? undefined}>{formatPriceText(leg.bidAskDiff)} · {formatBpsAbs(leg.bidAskBps)} {leg.bidAskPct !== null ? `(${leg.bidAskPct.toFixed(4)}%)` : ''}</dd></div>
+      <div><dt>中间价 / 标记价</dt><dd className="mono" title={`${leg.mid ?? '—'} / ${leg.markPrice ?? '—'}`}>{formatPriceText(leg.mid)} / {formatPriceText(leg.markPrice)}</dd></div>
+      <div>
+        <dt>资金费率（{leg.funding.intervalHours !== null ? `${leg.funding.intervalHours}h 周期` : '周期未知'}）</dt>
+        <dd className={`mono ${toneOf(leg.funding.rate)}`}>
+          {formatRatePct(leg.funding.rate)} · 8h {formatRatePct(leg.funding.rate8h)} · 年化 {formatAnnualPct(leg.funding.annualized)}
+        </dd>
+      </div>
+      <div><dt>下次资金费结算</dt><dd className="mono">{timeLabel(leg.funding.nextAt)}</dd></div>
+      <div>
+        <dt>合约规格 / 当前持仓</dt>
+        <dd className="mono">
+          面值 {leg.spec.contractSize ?? '—'} · 步长 {leg.spec.quantityStep ?? '—'} · 持仓 {leg.position ? `${leg.position.side === 'long' ? '多' : '空'} ${leg.position.quantity} ${base}` : leg.bound ? '0' : '未绑定'}
+        </dd>
+      </div>
+      {leg.varMarket ? <div>
+        <dt>Var 市场状态与规模</dt>
+        <dd className="mono">
+          {leg.varMarket.marketStatus === 'open' ? '开市中' : leg.varMarket.marketStatus === 'closed' ? '休市' : '未知'} · OI {formatUsdCompact(leg.varMarket.totalOiUsd)} · 24h {formatUsdCompact(leg.varMarket.volume24hUsd)}
+        </dd>
+      </div> : null}
+    </dl>
+    <footer className="ns-leg-foot muted">
+      <span>来源：{leg.quoteSource ?? '未知'} · {timeLabel(leg.quoteTime)} 北京时间</span>
+    </footer>
+    {leg.warnings.map((w, i) => <p key={i} className="ns-warning-note" role="status">{w}</p>)}
+  </article>;
+}
+
+export function NativeSpreadDetails({
+  symbol,
+  longVenue,
+  shortVenue,
+  quantity,
+  refreshTrigger,
+  onExpired,
+}: {
+  symbol: string;
+  longVenue: Venue;
+  shortVenue: Venue;
+  quantity: string;
+  refreshTrigger: number;
+  onExpired: () => void;
+}) {
+  const [debouncedQty, setDebouncedQty] = useState('');
+  const [debouncedSymbol, setDebouncedSymbol] = useState(() => normalizeNativeSymbol(symbol));
+  useEffect(() => {
+    const trimmed = quantity.trim();
+    const valid = /^\d+(?:\.\d{1,12})?$/.test(trimmed) && Number(trimmed) > 0 ? trimmed : '';
+    const timer = setTimeout(() => setDebouncedQty(valid), 400);
+    return () => clearTimeout(timer);
+  }, [quantity]);
+  useEffect(() => {
+    const normalized = normalizeNativeSymbol(symbol);
+    const timer = setTimeout(() => setDebouncedSymbol(normalized), 350);
+    return () => clearTimeout(timer);
+  }, [symbol]);
+
+  const normalizedSym = normalizeNativeSymbol(symbol);
+  const validQuery = Boolean(normalizedSym && isDynamicNativeSymbol(normalizedSym) && longVenue !== shortVenue);
+  const activeSym = validQuery && debouncedSymbol && isDynamicNativeSymbol(debouncedSymbol) ? debouncedSymbol : null;
+  const queryUrl = activeSym
+    ? `/api/native-spread/details?symbol=${encodeURIComponent(activeSym)}&longVenue=${encodeURIComponent(longVenue)}&shortVenue=${encodeURIComponent(shortVenue)}${debouncedQty ? `&quantity=${encodeURIComponent(debouncedQty)}` : ''}`
+    : null;
+
+  const res = useLiveResource<NativeSpreadDetails>(queryUrl ?? '/api/native-spread/details', {
+    intervalMs: 5_000,
+    timeoutMs: 18_000,
+    enabled: queryUrl !== null,
+    onExpired,
+  });
+
+  const refresh = res.refresh;
+  const lastTrigger = useRef(refreshTrigger);
+  useEffect(() => {
+    if (refreshTrigger !== lastTrigger.current) {
+      lastTrigger.current = refreshTrigger;
+      if (queryUrl !== null) void refresh();
+    }
+  }, [refreshTrigger, queryUrl, refresh]);
+
+  const data = res.data;
+  if (!validQuery) {
+    return <section className="trading-panel execution-panel ns-details-panel">
+      <header className="trading-panel-heading"><h2>标的跨所详情</h2></header>
+      <p className="execution-message">请先选择有效的 1:1 加密线性永续合约及两个不同的交易所。</p>
+    </section>;
+  }
+
+  return <section className="trading-panel execution-panel ns-details-panel" aria-label="双边标的详情">
+    <header className="trading-panel-heading">
+      <div>
+        <h2>双边标的详情 · {normalizedSym}</h2>
+        <p className="muted">对比价差、资金费率、盘口深度、买卖点差与合约持仓。每 5 秒自动更新。</p>
+      </div>
+      <div className="ns-head-actions">
+        {data ? <span className="muted">更新于 {timeLabel(data.fetchedAt)} 北京时间</span> : null}
+        <button type="button" className="button secondary" disabled={res.status === 'loading'} onClick={() => void refresh()}>
+          {res.status === 'loading' ? '读取中…' : '刷新详情'}
+        </button>
+      </div>
+    </header>
+
+    {res.error && !data ? <p className="execution-message warning" role="status">读取标的详情失败：{res.error.message}</p> : null}
+    {res.error && data ? <p className="notice" role="status">详情刷新失败，暂保留上次数据：{res.error.message}</p> : null}
+    {!data && res.status === 'loading' ? <p className="execution-message">正在并发拉取两所盘口、深度与资金费…</p> : null}
+
+    {data ? <>
+      <div className="ns-kpi-grid">
+        <div className="ns-kpi-card">
+          <span>开仓毛价差（空买一 − 多卖一）</span>
+          <strong className={toneOf(data.pair.openSpreadPct)}>{formatSpreadPct(data.pair.openSpreadPct)}</strong>
+          <small>{formatBpsSigned(data.pair.openSpreadBps)}{data.pair.execOpenSpreadPct ? ` · 按 ${data.quantity} ${data.base}：${formatSpreadPct(data.pair.execOpenSpreadPct)} (${formatBpsSigned(data.pair.execOpenSpreadBps)})` : ''}</small>
+        </div>
+        <div className="ns-kpi-card">
+          <span>平仓毛价差 / 中间价差</span>
+          <strong className={toneOf(data.pair.closeSpreadPct)}>{formatSpreadPct(data.pair.closeSpreadPct)}</strong>
+          <small>平仓 {formatBpsSigned(data.pair.closeSpreadBps)} · 中间 {formatSpreadPct(data.pair.midSpreadPct)}</small>
+        </div>
+        <div className="ns-kpi-card">
+          <span>净资金费差（空收 − 多付）</span>
+          <strong className={toneOf(data.pair.funding.netAnnualized)}>
+            {data.pair.funding.netAnnualized !== null ? `${data.pair.funding.direction === 'earn' ? '净收 ' : data.pair.funding.direction === 'pay' ? '净付 ' : ''}年化 ${formatAnnualPct(data.pair.funding.netAnnualized)}` : '—'}
+          </strong>
+          <small>8h 净费差 {formatRatePct(data.pair.funding.net8h)} · 双边买卖点差之和 {formatBpsAbs(data.pair.combinedBidAskBps)}</small>
+        </div>
+        <div className="ns-kpi-card">
+          <span>结算与风控说明</span>
+          <strong className={data.pair.crossSettlement ? 'ns-warn-text' : ''}>{data.pair.crossSettlement ? '跨币结算（USDC / USDT）' : `${data.long.settleAsset} 同币结算`}</strong>
+          <small>{data.pair.settlementNote}</small>
+        </div>
+      </div>
+
+      <div className="ns-legs-grid">
+        <LegDetailCard leg={data.long} base={data.base} />
+        <LegDetailCard leg={data.short} base={data.base} />
+      </div>
+
+      <div className="ns-depth-grid">
+        <DepthTable leg={data.long} base={data.base} />
+        <DepthTable leg={data.short} base={data.base} />
+      </div>
+    </> : null}
+  </section>;
+}

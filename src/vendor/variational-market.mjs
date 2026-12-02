@@ -132,48 +132,148 @@ export function parseVariationalSetCookies(headers, now = Date.now()) {
 }
 
 export const VARIATIONAL_PATHS = Object.freeze(['/me', '/quotes/indicative',
+  '/positions', '/orders/new/market', '/orders/v2',
   '/funding/v2?underlying=BZ&instrument_type=perpetual_rwa_future',
   '/funding/v2?underlying=CL&instrument_type=perpetual_rwa_future']);
 
-/** Credentials only reach these fixed, read-only Variational endpoints. */
-export async function requestVariational(path, token, { fetcher, body, signal } = {}) {
-  // Keep the runtime allowlist as well as the TypeScript constraint.
-  if (!VARIATIONAL_PATHS.includes(path)) throw Error('不支持的 Variational 数据接口。');
-  if (token !== null) variationalTokenExpiry(token);
-  else if (!path.startsWith('/funding/v2?')) throw Error('此 Variational 接口需要有效会话。');
+const VARIATIONAL_UNDERLYING_RE = /^[A-Z0-9]{1,16}$/;
+const VARIATIONAL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const VARIATIONAL_WORD_RE = /^[a-z_]{1,32}$/;
+
+export function isVariationalPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/')) return false;
+  if (VARIATIONAL_PATHS.includes(path)) return true;
+  const qIndex = path.indexOf('?');
+  const pathname = qIndex < 0 ? path : path.slice(0, qIndex);
+  const query = qIndex < 0 ? '' : path.slice(qIndex + 1);
+  if (pathname === '/funding/v2' && query) {
+    const params = new URLSearchParams(query);
+    if (params.size !== 2) return false;
+    const underlying = params.get('underlying'), instType = params.get('instrument_type');
+    if (!underlying || !VARIATIONAL_UNDERLYING_RE.test(underlying)) return false;
+    if (instType !== 'perpetual_rwa_future' && instType !== 'perpetual_future') return false;
+    return path === `/funding/v2?underlying=${underlying}&instrument_type=${instType}`;
+  }
+  if (pathname === '/orders/v2' && query) {
+    const params = new URLSearchParams(query), seen = new Set();
+    for (const [k, v] of params) {
+      if (seen.has(k)) return false;
+      seen.add(k);
+      if (k === 'rfq_id' || k === 'order_id') { if (!VARIATIONAL_ID_RE.test(v)) return false; }
+      else if (k === 'underlying') { if (!VARIATIONAL_UNDERLYING_RE.test(v)) return false; }
+      else if (k === 'status' || k === 'order_by') { if (!VARIATIONAL_WORD_RE.test(v)) return false; }
+      else if (k === 'order') { if (v !== 'asc' && v !== 'desc') return false; }
+      else if (k === 'limit') { if (!/^(?:[1-9]\d?|100)$/.test(v)) return false; }
+      else if (k === 'offset') { if (!/^(?:0|[1-9]\d{0,4})$/.test(v)) return false; }
+      else return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+async function readBoundedJson(response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw Error();
+  const decoder = new TextDecoder();
+  let text = '', size = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) throw Error();
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    return JSON.parse(text + decoder.decode());
+  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+}
+
+/** Credentials only reach allowlisted Variational endpoints; public funding requests never carry a token. */
+export async function requestVariational(path, token, { fetcher, body, signal, address } = {}) {
+  if (!isVariationalPath(path) || path === '/orders/new/market') throw Error('不支持的 Variational 数据接口。');
+  const isPublicFunding = path.startsWith('/funding/v2?');
+  if (isPublicFunding && token !== null) throw Error('公开资金费接口不能附带会话凭据。');
+  if (!isPublicFunding) {
+    if (token === null) throw Error('此 Variational 接口需要有效会话。');
+    variationalTokenExpiry(token);
+  }
+  if (address !== undefined && address !== null && !VARIATIONAL_ADDRESS_PATTERN.test(address)) throw Error('Var 钱包地址格式无效。');
   const post = path === '/quotes/indicative';
   try {
     const response = await fetcher(`${VARIATIONAL_ORIGIN}/api${path}`, {
       method: post ? 'POST' : 'GET',
-      headers: { Accept: 'application/json', ...(token ? { Cookie: `vr-token=${token}` } : {}), 'User-Agent': VARIATIONAL_USER_AGENT, Referer: `${VARIATIONAL_ORIGIN}/`, 'Cache-Control': 'no-cache', ...(post ? { 'Content-Type': 'application/json' } : {}) },
+      headers: {
+        Accept: 'application/json',
+        ...(!isPublicFunding && token ? { Cookie: `vr-token=${token}` } : {}),
+        ...(address && !isPublicFunding && path !== '/me' ? { 'Vr-Connected-Address': address } : {}),
+        'User-Agent': VARIATIONAL_USER_AGENT, Referer: `${VARIATIONAL_ORIGIN}/`, 'Cache-Control': 'no-cache',
+        ...(post ? { 'Content-Type': 'application/json' } : {}),
+      },
       ...(post ? { body: JSON.stringify(body) } : {}),
       redirect: 'error', ...(signal ? { signal } : {}),
     });
     const challenged = response.headers.get('cf-mitigated') === 'challenge' || /text\/html/i.test(response.headers.get('content-type') || '');
     if (!response.ok || challenged) {
       await response.body?.cancel();
-      // Official frontend B2Dt0Djp.js only treats 401 + x-omni-auth:r as
+      // Official frontend B2Dt0Djp.js only treats 401 + x-omni-auth: r as
       // session rejection. A gateway challenge says nothing about the token.
       throw Object.assign(Error('Variational 数据请求失败。'), {
         rejected: token !== null && !challenged && response.status === 401 && response.headers.get('x-omni-auth') === 'r',
         blocked: challenged || response.status === 403,
       });
     }
-    const reader = response.body?.getReader();
-    if (!reader) throw Error();
-    const decoder = new TextDecoder();
-    let text = '', size = 0;
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-        if (size > MAX_RESPONSE_BYTES) throw Error();
-        text += decoder.decode(chunk.value, { stream: true });
-      }
-      return JSON.parse(text + decoder.decode());
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    return await readBoundedJson(response);
   } catch (error) {
+    throw variationalRequestError(error);
+  }
+}
+
+/** Authenticated write call for POST /api/orders/new/market, preserving explicit 400/422 refusal vs uncertain transport errors. */
+export async function requestVariationalWrite(path, token, { fetcher, body, signal, address } = {}) {
+  if (path !== '/orders/new/market') throw Error('不支持的 Variational 下单接口。');
+  variationalTokenExpiry(token);
+  if (address !== undefined && address !== null && !VARIATIONAL_ADDRESS_PATTERN.test(address)) throw Error('Var 钱包地址格式无效。');
+  try {
+    const response = await fetcher(`${VARIATIONAL_ORIGIN}/api${path}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Cookie: `vr-token=${token}`,
+        Origin: VARIATIONAL_ORIGIN,
+        ...(address ? { 'Vr-Connected-Address': address } : {}),
+        'User-Agent': VARIATIONAL_USER_AGENT,
+        Referer: `${VARIATIONAL_ORIGIN}/`,
+        'Cache-Control': 'no-cache',
+      },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    });
+    const contentType = response.headers.get('content-type') || '';
+    const challenged = response.headers.get('cf-mitigated') === 'challenge' || /text\/html/i.test(contentType);
+    if (!challenged && (response.status === 400 || response.status === 422) && /json/i.test(contentType)) {
+      let detail = '';
+      try {
+        const errBody = await readBoundedJson(response);
+        const msg = errBody && typeof errBody === 'object' ? (errBody.message ?? errBody.error ?? errBody.detail) : '';
+        if (typeof msg === 'string') detail = msg.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120);
+      } catch { /* fall through as uncertain if response body unreadable */ }
+      if (detail) {
+        throw Object.assign(Error(`Variational 拒绝委托（${detail}）`), { orderRejected: true, blocked: false, rejected: false, variational: true });
+      }
+    }
+    if (!response.ok || challenged) {
+      await response.body?.cancel();
+      throw Object.assign(Error('Variational 下单请求未确认。'), {
+        rejected: !challenged && response.status === 401 && response.headers.get('x-omni-auth') === 'r',
+        blocked: challenged || response.status === 403,
+      });
+    }
+    return await readBoundedJson(response);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'orderRejected' in error && error.orderRejected === true) throw error;
     throw variationalRequestError(error);
   }
 }

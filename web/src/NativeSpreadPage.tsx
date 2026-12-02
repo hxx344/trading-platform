@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
 import { spreadPercent, type NativePair, type NativeTicket } from '../../src/native-spread/model.ts';
-import { NATIVE_BASES, isNativeSymbol, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
+import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../src/native-spread/symbols.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Choice, JobsSection } from './OilPage.tsx';
@@ -10,8 +10,11 @@ import { errorText, type OrderConfirmMessage } from './order-confirm.ts';
 import { RequestIds } from './request-ids.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
-import { makeNativeTicket, type NativeForm } from './native-spread-form.ts';
+import { makeNativeTicket, VENUE_SETTLE, type NativeForm } from './native-spread-form.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, nativeResolution, nativeWriteRefused, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
+import { NATIVE_VAR_SESSION_ENDPOINTS, parseSessionView, SESSION_STATUS_LABELS, type SessionView } from './monitor-variational.ts';
+import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
+import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 
 const phases = { waiting: '等待开仓', holding: '等待平仓', working: '委托执行中', review: '需人工核对', ended: '已结束' };
 const modes = { open: '手动开仓', close: '手动平仓', auto: '自动开平仓' };
@@ -22,14 +25,48 @@ interface RuleView {
   positionVerified: boolean; jobId: string | null; observation: { percent: string; at: number; action: 'open' | 'close' } | null;
 }
 interface Desk { venues: Venue[]; transport: 'simulated' | 'live'; error: string | null; rules: RuleView[]; jobs: OilJob[] }
+interface SymbolCatalog { symbols: string[]; core: string[]; source: string }
+
+function baseOfSymbol(symbol: string): string {
+  const normalized = normalizeNativeSymbol(symbol);
+  if (normalized) return nativeBaseOf(normalized)!;
+  return symbol.trim().toUpperCase().replace(/USDT$/, '') || 'BTC';
+}
+
+function defaultFormVenues(venues: Venue[]): { longVenue: Venue; shortVenue: Venue } {
+  const first = venues[0] ?? 'binance';
+  const second = venues[1] ?? (first === 'bybit' ? 'binance' : 'bybit');
+  return { longVenue: first, shortVenue: second };
+}
+
 function orderText(ticket: NativeTicket) {
   const rule = ticket.automation;
-  return `${VENUE_NAMES[ticket.longVenue]} 多 / ${VENUE_NAMES[ticket.shortVenue]} 空，每腿 ${ticket.quantity} ${ticket.symbol.slice(0,-4)}。\n`
-    + (rule ? `价差 ≥ ${rule.openPercent}% 开仓，≤ ${rule.closePercent}% 平仓，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} USDT。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
+  const base = baseOfSymbol(ticket.symbol);
+  const cross = VENUE_SETTLE[ticket.longVenue] !== VENUE_SETTLE[ticket.shortVenue];
+  return `${VENUE_NAMES[ticket.longVenue]}（${VENUE_SETTLE[ticket.longVenue]}）多 / ${VENUE_NAMES[ticket.shortVenue]}（${VENUE_SETTLE[ticket.shortVenue]}）空，每腿 ${ticket.quantity} ${base}。\n`
+    + (cross ? '提示：两腿分别为 USDC 与 USDT 结算。\n' : '')
+    + (rule ? `价差 ≥ ${rule.openPercent}% 开仓，≤ ${rule.closePercent}% 平仓，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
 }
-function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePair | null; state: Desk; stale: boolean; onAccepted: (job: string | null) => void; onExpired: () => void }) {
-  const [form, setForm] = useState<NativeForm>(() => ({ symbol: 'BTCUSDT', longVenue: state.venues[0] ?? 'binance', shortVenue: state.venues[1] ?? 'bybit',
-    ...pair, mode: 'open', quantity: '', slippage: '10', open: '', close: '', budget: '', rounds: '1' }));
+
+function Ticket({
+  form,
+  setForm,
+  availableSymbols,
+  state,
+  stale,
+  onOpenVarSession,
+  onAccepted,
+  onExpired,
+}: {
+  form: NativeForm;
+  setForm: Dispatch<SetStateAction<NativeForm>>;
+  availableSymbols: readonly string[];
+  state: Desk;
+  stale: boolean;
+  onOpenVarSession: () => void;
+  onAccepted: (job: string | null) => void;
+  onExpired: () => void;
+}) {
   const [store] = useState(() => nativeCommandStore(location.pathname, () => window.sessionStorage));
   const [record, setRecord] = useState(store.read);
   const pending = isNativeCommand(record) ? record : null;
@@ -54,9 +91,13 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
   }, [store]);
   const block = (value: boolean) => { sending.current = value; if (dialog.isAlive()) setBusy(value); };
   const validSymbol = isNativeSymbol(form.symbol);
-  const base = validSymbol ? form.symbol.slice(0, -4) : '';
-  const unavailable = state.error || (state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' :
-    !state.venues.includes(form.longVenue) || !state.venues.includes(form.shortVenue) ? '所选组合有交易所尚未绑定执行账户。' : '');
+  const base = baseOfSymbol(form.symbol);
+  const missingVar = (form.longVenue === 'variational' || form.shortVenue === 'variational') && !state.venues.includes('variational');
+  const missingCex = [form.longVenue, form.shortVenue].some(v => v !== 'variational' && !state.venues.includes(v));
+  const unavailable = state.error || (missingVar || missingCex
+    ? (missingVar && !missingCex ? '所选方向包含 Variational，尚未绑定可用 Var token 会话。'
+      : state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' : '所选组合有交易所尚未绑定执行账户。')
+    : '');
   const clear = useCallback((command: NativeCommand | 'invalid') => {
     setPlan(null);
     try { store.clear(command); }
@@ -95,12 +136,18 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
     return () => controller.abort();
   }, [lookup, clear, here, onAccepted, onExpired]);
   const set = <K extends keyof NativeForm,>(key: K, value: NativeForm[K]) => { setForm(prev => ({ ...prev, [key]: value })); setMessage(null); };
+  const swapVenues = () => {
+    setForm(prev => ({ ...prev, longVenue: prev.shortVenue, shortVenue: prev.longVenue }));
+    setMessage(null);
+  };
   async function preview() {
     if (sending.current || plan || pending || record === 'invalid' || stale || unavailable) return;
     const epoch = navigation.current;
+    const normalizedSymbol = normalizeNativeSymbol(form.symbol) ?? form.symbol.trim().toUpperCase();
+    if (normalizedSymbol !== form.symbol) set('symbol', normalizedSymbol);
     block(true); setMessage(null);
     try {
-      const result = nativePreview(await api('/api/native-spread/preview', { body: makeNativeTicket(form), timeoutMs: 30_000 }));
+      const result = nativePreview(await api('/api/native-spread/preview', { body: makeNativeTicket({ ...form, symbol: normalizedSymbol }), timeoutMs: 30_000 }));
       if (here(epoch)) setPlan(result);
     } catch (error) {
       if (!here(epoch)) return;
@@ -133,7 +180,6 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
       const result = await api<{ rule?: { id: string }; job?: { id: string } }>(auto ? '/api/native-spread/start' : '/api/confirm',
         { body: { previewId: command.previewId, requestId: command.requestId, confirmLive: true } });
       const id = nativeAcceptedId(command, auto ? result.rule?.id : result.job?.id);
-      // A remounted desk queries the journal itself. Leave its stored command in place when this component has gone.
       if (!here(epoch)) return;
       if (!clear(command)) return;
       setMessage({ tone: 'ok', text: `${auto ? '规则已启动' : '委托已受理'} · ${id.slice(0, 8)}` });
@@ -163,8 +209,10 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
     return <label className="execution-choice">{title}<input required inputMode="decimal" value={form[key]} onChange={event => set(key, event.target.value)} /></label>;
   }
   const expired = plan !== null && Date.now() >= plan.expiresAt;
-  const planTicket = plan?.intent.native, planBase = planTicket?.symbol.slice(0, -4) ?? '';
+  const planTicket = plan?.intent.native, planBase = planTicket ? baseOfSymbol(planTicket.symbol) : '';
   const planUnavailable = !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
+  const includesVar = form.longVenue === 'variational' || form.shortVenue === 'variational';
+  const crossSettle = VENUE_SETTLE[form.longVenue] !== VENUE_SETTLE[form.shortVenue];
   return <section className="trading-panel execution-panel">
     <header className="trading-panel-heading"><h2>双腿委托</h2><span className="execution-badge">{state.transport === 'live' ? '实盘' : '模拟'}</span></header>
     {record === 'unavailable' && <p className="notice" role="status">无法读取此标签页的确认记录。请允许本站使用会话存储，再确认委托。 <button className="button secondary" onClick={readRecord}>重新读取</button></p>}
@@ -180,29 +228,65 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
       <fieldset disabled={!!plan || busy}><legend className="visually-hidden">原生跨所委托参数</legend>
         <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => set('mode', value)} /></div>
         <div className="execution-row">
-          <label className="execution-choice">USDT 永续合约
-            <input type="text" list="native-spread-symbols" autoComplete="off" autoCapitalize="characters" spellCheck={false} maxLength={24} placeholder="如 BTCUSDT、ARBUSDT" value={form.symbol} onChange={event => set('symbol', event.target.value.toUpperCase().replace(/\s+/g, ''))} />
-            <datalist id="native-spread-symbols">{NATIVE_BASES.map(item => <option key={item} value={`${item}USDT`} />)}</datalist>
+          <label className="execution-choice">1:1 加密永续合约
+            <input
+              type="text"
+              list="native-spread-symbols"
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              maxLength={24}
+              value={form.symbol}
+              placeholder="如 BTCUSDT / KAITO"
+              onChange={event => set('symbol', event.target.value.toUpperCase().replace(/\s+/g, ''))}
+              onBlur={() => {
+                const normalized = normalizeNativeSymbol(form.symbol);
+                if (normalized && normalized !== form.symbol) set('symbol', normalized);
+              }}
+            />
+            <datalist id="native-spread-symbols">
+              {availableSymbols.map(sym => <option key={sym} value={sym} />)}
+            </datalist>
           </label>
-          {(['longVenue', 'shortVenue'] as const).map(key => <label className="execution-choice" key={key}>{key === 'longVenue' ? '做多交易所' : '做空交易所'}<select value={form[key]} onChange={event => set(key, event.target.value as Venue)}>{VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]}{state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}</select></label>)}
+          <label className="execution-choice">做多交易所（{VENUE_SETTLE[form.longVenue]}）
+            <select value={form.longVenue} onChange={event => set('longVenue', event.target.value as Venue)}>
+              {VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} ({VENUE_SETTLE[venue]}){state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}
+            </select>
+          </label>
+          <div className="ns-swap-wrap">
+            <button type="button" className="button secondary" title="互换多空交易所方向" onClick={swapVenues}>⇄ 互换方向</button>
+          </div>
+          <label className="execution-choice">做空交易所（{VENUE_SETTLE[form.shortVenue]}）
+            <select value={form.shortVenue} onChange={event => set('shortVenue', event.target.value as Venue)}>
+              {VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} ({VENUE_SETTLE[venue]}){state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}
+            </select>
+          </label>
         </div>
-        <div className="execution-row">{input('quantity', base ? `每腿数量（${base}）` : '每腿基础币数量')}{input('slippage', '价格保护（bp）')}</div>
-        {form.mode === 'auto' && <div className="execution-row">{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（USDT）')}{input('rounds', '完整开平轮数')}</div>}
+        <div className="ns-core-chips" aria-label="常用标的快速切换">
+          {NATIVE_BASES.slice(0, 6).map(itemBase => {
+            const sym = `${itemBase}USDT`;
+            return <button key={sym} type="button" className={`ns-chip${normalizeNativeSymbol(form.symbol) === sym ? ' active' : ''}`} onClick={() => set('symbol', sym)}>{itemBase}</button>;
+          })}
+        </div>
+        <div className="execution-row">{input('quantity', validSymbol ? `每腿数量（${base}）` : '每腿基础币数量')}{input('slippage', '价格保护（bp）')}</div>
+        {form.mode === 'auto' && <div className="execution-row">{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（U）')}{input('rounds', '完整开平轮数')}</div>}
         {form.mode === 'auto' && <p className="muted">开仓比较空腿买一与多腿卖一，平仓比较空腿卖一与多腿买一。两项毛价差均以多腿价格为分母，未扣手续费和资金费。规则在服务端运行。</p>}
-        {unavailable && <p className="notice" role="status">{unavailable} <a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a></p>}
+        {crossSettle && <p className="ns-settlement-note" role="status">跨币结算提醒：{VENUE_NAMES[form.longVenue]} 结算币种为 {VENUE_SETTLE[form.longVenue]}，{VENUE_NAMES[form.shortVenue]} 为 {VENUE_SETTLE[form.shortVenue]}，请注意 USDC/USDT 汇率基差及双边保证金独立管理。</p>}
+        {includesVar && <p className="muted">Variational 腿采用 OLP 询价成交（无 clientOrderId）：首腿支持保护价 IOC，对冲腿按市价成交。</p>}
+        {unavailable && <p className="notice" role="status">{unavailable} {missingVar ? <button type="button" className="callout-action" onClick={onOpenVarSession}>展开配置 Var 会话</button> : null} {missingCex ? <a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a> : null}</p>}
         <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : '预览双腿委托'}</button>
-        {!validSymbol && <span role="status"> 请输入有效的 USDT 线性永续合约（如 BTCUSDT、ARBUSDT）。</span>}
+        {!validSymbol && <span role="status"> 请输入有效的 1:1 加密线性永续合约（如 BTCUSDT、ARBUSDT）。</span>}
         {form.longVenue === form.shortVenue && <span role="status"> 请选择两个不同交易所。</span>}
       </fieldset>
     </form>}
     {plan && <section className="execution-review" aria-label="原生交易预览">
       <div className="execution-review-title"><div><h3>{modes[plan.intent.native.automation ? 'auto' : plan.intent.native.action]}预览</h3><p>有效至 {time(plan.expiresAt)} 北京时间</p></div></div>
       <p>{orderText(plan.intent.native)}</p>
-      <p>当前可成交毛价差 <strong>{pct(spreadPercent(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote]))}</strong> · 每腿最大预估名义额 {plan.notional} USDT</p>
-      <div className="execution-table-wrap"><table className="execution-progress-table"><thead><tr><th scope="col">交易腿 / 账户</th><th scope="col">合约数量</th><th scope="col">买一 / 卖一（USDT）</th><th scope="col">价格界限（USDT）</th></tr></thead><tbody>{plan.legs.map((leg,i) => <tr key={leg.venue}>
-        <th scope="row">{i === 0 ? '多腿' : '空腿'} · {VENUE_NAMES[leg.venue]}<small>{nativeVenueSymbol(leg.venue, planBase)} · {leg.accountId}</small></th>
+      <p>当前可成交毛价差 <strong>{pct(spreadPercent(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote]))}</strong> · 每腿最大预估名义额 {plan.notional} U</p>
+      <div className="execution-table-wrap"><table className="execution-progress-table"><thead><tr><th scope="col">交易腿 / 账户</th><th scope="col">合约数量</th><th scope="col">买一 / 卖一</th><th scope="col">价格界限</th></tr></thead><tbody>{plan.legs.map((leg, i) => <tr key={leg.venue}>
+        <th scope="row">{i === 0 ? '多腿' : '空腿'} · {VENUE_NAMES[leg.venue]}<small>{nativeVenueSymbol(leg.venue, planBase)} · {VENUE_SETTLE[leg.venue]} · {leg.accountId}</small></th>
         <td data-label="合约数量">{leg.orderSide === 'buy' ? '买' : '卖'} {leg.quantity}<small>每单位 {leg.instrument.contractSize} {planBase}{leg.reduceOnly ? ' · 只减仓' : ''}</small></td>
-        <td data-label="买一 / 卖一（USDT）">{leg.quote.bid} / {leg.quote.ask}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限（USDT）">{leg.priceBound}</td>
+        <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask} {VENUE_SETTLE[leg.venue]}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限">{leg.priceBound} {VENUE_SETTLE[leg.venue]}</td>
       </tr>)}</tbody></table></div>
       <p>首腿以保护价 IOC 下单，成交部分由另一所市价对冲。对冲成交价可能越过预览界限。</p>
       <div className="execution-actions"><button className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
@@ -212,39 +296,146 @@ function Ticket({ pair, state, stale, onAccepted, onExpired }: { pair: NativePai
   </section>;
 }
 
-export default function NativeSpreadPage({ pair, onExpired }: { pair: NativePair | null; onExpired: () => void }) {
+export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpired }: { pair: NativePair | null; hasVarScreener?: boolean; onExpired: () => void }) {
   const [tracked, track] = useState<string | null>(null), [error, setError] = useState('');
+  const [showVarSession, setShowVarSession] = useState(false);
+  const [detailRefresh, setDetailRefresh] = useState(0);
   const sessionExpired = useCallback(() => { track(null); setError(''); onExpired(); }, [onExpired]);
+  const closeVarSession = useCallback(() => setShowVarSession(false), []);
   const desk = useLiveResource<Desk>('/api/native-spread/state', { intervalMs: 3000, onExpired: sessionExpired });
+  const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
+  const varSessionRes = useLiveResource<SessionView>(NATIVE_VAR_SESSION_ENDPOINTS.session, {
+    intervalMs: 10_000,
+    parse: parseSessionView,
+    onExpired: sessionExpired,
+  });
+
+  const [form, setForm] = useState<NativeForm>(() => ({
+    symbol: pair?.symbol ?? 'BTCUSDT',
+    longVenue: pair?.longVenue ?? 'binance',
+    shortVenue: pair?.shortVenue ?? 'bybit',
+    mode: 'open',
+    quantity: '',
+    slippage: '10',
+    open: '',
+    close: '',
+    budget: '',
+    rounds: '1',
+  }));
+  const venuesSynced = useRef(Boolean(pair));
+  const setFormSynced: typeof setForm = useCallback(updater => {
+    setForm(prev => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (next.longVenue !== prev.longVenue || next.shortVenue !== prev.shortVenue) venuesSynced.current = true;
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    if (!venuesSynced.current && desk.data) {
+      venuesSynced.current = true;
+      if (desk.data.venues.length > 0) {
+        const defaults = defaultFormVenues(desk.data.venues);
+        setForm(prev => ({ ...prev, ...defaults }));
+      }
+    }
+  }, [desk.data]);
+
   const listed = desk.data?.jobs.some(job => job.id === tracked);
   const historical = useLiveResource<OilJob>(`/api/jobs/${tracked}`, {
     enabled: !!tracked && !!desk.data && !listed, intervalMs: null, onExpired: sessionExpired,
   });
   const dialog = useDialogGuard(), ids = useRef(new RequestIds());
   const refresh = desk.refresh;
+  const refreshVarSession = varSessionRes.refresh;
   const accepted = useCallback((id: string | null) => { track(id); void refresh(); }, [refresh]);
+  const onVarSessionChanged = useCallback(() => {
+    void refresh();
+    void refreshVarSession();
+    setDetailRefresh(n => n + 1);
+  }, [refresh, refreshVarSession]);
+
   if (!desk.data) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = desk.data, stale = !!desk.error || desk.status === 'offline' || desk.status === 'paused';
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
   const jobs = pastJob ? [pastJob, ...state.jobs] : state.jobs;
+  const availableSymbols = symbolsRes.data?.symbols ?? NATIVE_SYMBOLS;
+  const varInfo = varSessionRes.data;
+
   async function stop(rule: RuleView) {
     if (!await dialog.confirm('停止新的开平仓触发，在途任务继续结清。剩余仓位交由手动管理。', { title: '停止这条自动规则', confirmLabel: '停止规则', tone: 'danger' }) || !dialog.isAlive()) return;
     try { await ids.current.run('stop:' + rule.id, rule.id, requestId => api('/api/native-spread/stop', { body: { id: rule.id, requestId } })); setError(''); void desk.refresh(); }
     catch (e) { if (dialog.isAlive()) setError(e instanceof Error ? e.message : '停止规则未收到应答'); }
   }
   return <div className="trading-page oil-page">
-    <header className="trading-panel-heading"><div><h1>原生跨所套利</h1><p>使用各交易所的执行账户交易 USDT 线性永续。</p></div><a className="button secondary" href="?monitor=perpetual#/monitor">合约价差机会</a></header>
+    <header className="trading-panel-heading">
+      <div><h1>原生跨所套利</h1><p>使用各交易所执行账户交易 1:1 加密线性永续，支持 CEX 与 Variational 跨所价差详情。</p></div>
+      <div className="ns-head-actions">
+        {hasVarScreener ? <a className="button secondary" href="#/var-screener">Var 标的筛选</a> : null}
+        <a className="button secondary" href="?monitor=perpetual#/monitor">合约价差机会</a>
+      </div>
+    </header>
     {stale && <p className="notice" role="status">执行状态可能已过期 · {desk.error?.message ?? '等待读取恢复'}</p>}
-    <Ticket pair={pair} state={state} stale={stale} onExpired={sessionExpired} onAccepted={accepted} />
+
+    <section className="trading-panel ns-var-panel" aria-label="Variational 交易会话">
+      <div className="ns-var-bar">
+        <div className="ns-var-summary">
+          <strong>Variational 交易会话（USDC）</strong>
+          <span className="muted">
+            {varInfo
+              ? `${SESSION_STATUS_LABELS[varInfo.status]}${varInfo.addressMasked ? ` · 钱包 ${varInfo.addressMasked}` : ''}`
+              : varSessionRes.error ? '会话读取失败' : '读取会话状态中…'}
+          </span>
+        </div>
+        <button type="button" className="button secondary" aria-expanded={showVarSession} onClick={() => setShowVarSession(prev => !prev)}>
+          {showVarSession ? '收起 Var token 配置' : varInfo?.configured ? '管理 Var token' : '配置 Var token'}
+        </button>
+      </div>
+      {showVarSession ? <VariationalSessionForm
+        id="native-spread-var-session"
+        now={Date.now()}
+        endpoints={NATIVE_VAR_SESSION_ENDPOINTS}
+        allowRemove={true}
+        title="配置或移除 Variational 交易会话"
+        helpText="在网页配置 vr-token 与可选 vr-ll-token（仅存本机 0600 会话文件）。配置后可按当前数量向 OLP 实时询价并参与原生跨所交易；点击移除将立即删除凭据并取消交易绑定。"
+        onClose={closeVarSession}
+        onSaved={onVarSessionChanged}
+        onExpired={sessionExpired}
+      /> : null}
+    </section>
+
+    <Ticket
+      form={form}
+      setForm={setFormSynced}
+      availableSymbols={availableSymbols}
+      state={state}
+      stale={stale}
+      onOpenVarSession={() => setShowVarSession(true)}
+      onExpired={sessionExpired}
+      onAccepted={accepted}
+    />
+
+    <NativeSpreadDetails
+      symbol={form.symbol}
+      longVenue={form.longVenue}
+      shortVenue={form.shortVenue}
+      quantity={form.quantity}
+      refreshTrigger={detailRefresh}
+      onExpired={sessionExpired}
+    />
+
     <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>自动规则</h2></header>
       {state.rules.length === 0 && <p className="execution-message">暂无自动规则</p>}
-      {state.rules.map(rule => <article key={rule.id} className="execution-job"><header><div><h3>{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
-        <p>{phases[rule.phase]} · {rule.note}</p></div>{rule.phase !== 'ended' && <button className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>停止规则</button>}</header>
-        <p>开仓 ≥ {rule.ticket.automation?.openPercent}% · 平仓 ≤ {rule.ticket.automation?.closePercent}% · 已完成 {rule.completed} / {rule.ticket.automation?.rounds} 轮</p>
-        <p>每腿目标 {rule.ticket.quantity} {rule.ticket.symbol.slice(0,-4)} · {rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rule.ticket.symbol.slice(0,-4)}` : '两腿实际持仓待核对'} · 开仓上限 {rule.ticket.automation?.maxLegUsdt} USDT</p>
-        {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
-        {rule.jobId && <button className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
-      </article>)}
+      {state.rules.map(rule => {
+        const rBase = baseOfSymbol(rule.ticket.symbol);
+        const rSettle = VENUE_SETTLE[rule.ticket.longVenue] === VENUE_SETTLE[rule.ticket.shortVenue] ? VENUE_SETTLE[rule.ticket.longVenue] : `${VENUE_SETTLE[rule.ticket.longVenue]}/${VENUE_SETTLE[rule.ticket.shortVenue]}`;
+        return <article key={rule.id} className="execution-job"><header><div><h3>{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
+          <p>{phases[rule.phase]} · {rule.note}</p></div>{rule.phase !== 'ended' && <button className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>停止规则</button>}</header>
+          <p>开仓 ≥ {rule.ticket.automation?.openPercent}% · 平仓 ≤ {rule.ticket.automation?.closePercent}% · 已完成 {rule.completed} / {rule.ticket.automation?.rounds} 轮</p>
+          <p>每腿目标 {rule.ticket.quantity} {rBase} · {rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {rule.ticket.automation?.maxLegUsdt} U（{rSettle}）</p>
+          {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
+          {rule.jobId && <button className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
+        </article>;
+      })}
       {error && <p role="alert" className="execution-message warning">{error}</p>}
     </section>
     <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>执行任务</h2></header>

@@ -5,26 +5,34 @@ a socket timeout; all other failures exit 2 without emitting details. Run as `py
 """
 import base64
 import json
+import math
 import re
 import socket
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ORIGIN = "https://omni.variational.io"
 REFRESH_URL = ORIGIN + "/api/auth/refresh"
+ORDER_URL = ORIGIN + "/api/orders/new/market"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
-PATHS = {
+STATIC_PATHS = {
     "/api/me": "GET",
     "/api/quotes/indicative": "POST",
     "/api/auth/refresh": "POST",
-    "/api/funding/v2?underlying=BZ&instrument_type=perpetual_rwa_future": "GET",
-    "/api/funding/v2?underlying=CL&instrument_type=perpetual_rwa_future": "GET",
+    "/api/positions": "GET",
+    "/api/orders/new/market": "POST",
 }
 MAX_INPUT_BYTES = 32_768
 MAX_BODY_BYTES = 2_000_000
 RESPONSE_HEADERS = ("content-type", "x-omni-auth", "cf-mitigated")
 UNDERLYING = re.compile(r"[A-Z0-9]{1,16}\Z")
+ORDERS_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+QUOTE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+STATUS_WORD = re.compile(r"[a-z_]{1,32}\Z")
+LIMIT_NUM = re.compile(r"(?:[1-9][0-9]?|100)\Z")
+OFFSET_NUM = re.compile(r"(?:0|[1-9][0-9]{0,4})\Z")
 QTY = re.compile(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,8})?\Z")
 COOKIE = re.compile(r"vr-token=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
 JWT_VALUE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
@@ -32,6 +40,63 @@ LL_VALUE = re.compile(r"[A-Za-z0-9._~+/-]{16,4094}={0,2}\Z")
 EVM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}\Z")
 LL_ADDR_COOKIE = re.compile(r"vr-ll-token-0x[0-9a-f]{40}\Z")
 SET_COOKIE_ALLOWED = re.compile(r"(?:vr-token|vr-ll-token(?:-0x[0-9a-f]{40})?)=", re.IGNORECASE)
+
+
+def resolve_allowed_url(raw_url):
+    if not isinstance(raw_url, str) or not raw_url.startswith(ORIGIN + "/"):
+        raise ValueError()
+    path_and_query = raw_url[len(ORIGIN):]
+    if path_and_query in STATIC_PATHS:
+        return STATIC_PATHS[path_and_query], False
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.scheme + "://" + parsed.netloc != ORIGIN or parsed.fragment:
+        raise ValueError()
+    if parsed.path == "/api/funding/v2":
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+        if len(pairs) != 2:
+            raise ValueError()
+        mapping = dict(pairs)
+        if len(mapping) != 2:
+            raise ValueError()
+        underlying = mapping.get("underlying")
+        inst_type = mapping.get("instrument_type")
+        if not underlying or UNDERLYING.fullmatch(underlying) is None:
+            raise ValueError()
+        if inst_type not in ("perpetual_rwa_future", "perpetual_future"):
+            raise ValueError()
+        if parsed.query != f"underlying={underlying}&instrument_type={inst_type}":
+            raise ValueError()
+        return "GET", True
+    if parsed.path == "/api/orders/v2":
+        if parsed.query:
+            pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+            seen = set()
+            for key, val in pairs:
+                if key in seen:
+                    raise ValueError()
+                seen.add(key)
+                if key in ("rfq_id", "order_id"):
+                    if ORDERS_ID.fullmatch(val) is None:
+                        raise ValueError()
+                elif key == "underlying":
+                    if UNDERLYING.fullmatch(val) is None:
+                        raise ValueError()
+                elif key in ("status", "order_by"):
+                    if STATUS_WORD.fullmatch(val) is None:
+                        raise ValueError()
+                elif key == "order":
+                    if val not in ("asc", "desc"):
+                        raise ValueError()
+                elif key == "limit":
+                    if LIMIT_NUM.fullmatch(val) is None:
+                        raise ValueError()
+                elif key == "offset":
+                    if OFFSET_NUM.fullmatch(val) is None:
+                        raise ValueError()
+                else:
+                    raise ValueError()
+        return "GET", False
+    raise ValueError()
 
 
 def validate_refresh_cookie(cookie, connected_address):
@@ -107,17 +172,34 @@ def indicative_instrument(instrument):
     raise ValueError()
 
 
+def market_order_body(submitted):
+    if not isinstance(submitted, dict) or set(submitted) != {"quote_id", "side", "max_slippage", "is_reduce_only"}:
+        raise ValueError()
+    quote_id = submitted["quote_id"]
+    side = submitted["side"]
+    max_slippage = submitted["max_slippage"]
+    is_reduce_only = submitted["is_reduce_only"]
+    if not isinstance(quote_id, str) or QUOTE_ID.fullmatch(quote_id) is None:
+        raise ValueError()
+    if side not in ("buy", "sell"):
+        raise ValueError()
+    if isinstance(max_slippage, bool) or not isinstance(max_slippage, (int, float)) or not math.isfinite(max_slippage) or max_slippage <= 0 or max_slippage > 0.1:
+        raise ValueError()
+    if not isinstance(is_reduce_only, bool):
+        raise ValueError()
+    return {"quote_id": quote_id, "side": side, "max_slippage": max_slippage, "is_reduce_only": is_reduce_only}
+
+
 def request_definition(value):
     if not isinstance(value, dict) or set(value) != {"url", "method", "headers", "body"}:
         raise ValueError()
-    urls = {ORIGIN + path: method for path, method in PATHS.items()}
-    if not isinstance(value["url"], str) or value["url"] not in urls:
-        raise ValueError()
-    method = urls[value["url"]]
+    method, is_public_funding = resolve_allowed_url(value["url"])
     if value["method"] != method or not isinstance(value["headers"], dict):
         raise ValueError()
     headers = value["headers"]
     is_refresh = value["url"] == REFRESH_URL
+    is_order = value["url"] == ORDER_URL
+    allow_context_headers = (not is_public_funding) and value["url"] != (ORIGIN + "/api/me")
     expected = {"Accept": "application/json", "User-Agent": USER_AGENT,
                 "Cache-Control": "no-cache", "Referer": ORIGIN + "/"}
     if method == "POST":
@@ -133,7 +215,7 @@ def request_definition(value):
         validate_refresh_cookie(cookie, connected_address)
         expected["Cookie"] = cookie
     else:
-        authenticated = value["url"] in {ORIGIN + "/api/me", ORIGIN + "/api/quotes/indicative"}
+        authenticated = not is_public_funding
         if "Cookie" in headers:
             cookie = headers["Cookie"]
             if not authenticated or not isinstance(cookie, str) or len(cookie) > 8201 or COOKIE.fullmatch(cookie) is None:
@@ -141,6 +223,16 @@ def request_definition(value):
             expected["Cookie"] = cookie
         elif authenticated:
             raise ValueError()
+        if allow_context_headers:
+            if is_order or "Origin" in headers:
+                if headers.get("Origin") != ORIGIN:
+                    raise ValueError()
+                expected["Origin"] = ORIGIN
+            if "Vr-Connected-Address" in headers:
+                connected_address = headers["Vr-Connected-Address"]
+                if not isinstance(connected_address, str) or EVM_ADDRESS.fullmatch(connected_address) is None:
+                    raise ValueError()
+                expected["Vr-Connected-Address"] = connected_address
     if headers != expected:
         raise ValueError()
     body = None
@@ -150,13 +242,16 @@ def request_definition(value):
         body = b""
     elif method == "POST":
         submitted = value["body"]
-        if not isinstance(submitted, dict) or set(submitted) != {"instrument", "qty"}:
-            raise ValueError()
-        fixed = indicative_instrument(submitted["instrument"])
-        qty = submitted["qty"]
-        if not isinstance(qty, str) or QTY.fullmatch(qty) is None or re.search(r"[1-9]", qty) is None:
-            raise ValueError()
-        body = json.dumps({"instrument": fixed, "qty": qty}, separators=(",", ":")).encode("utf-8")
+        if is_order:
+            body = json.dumps(market_order_body(submitted), separators=(",", ":")).encode("utf-8")
+        else:
+            if not isinstance(submitted, dict) or set(submitted) != {"instrument", "qty"}:
+                raise ValueError()
+            fixed = indicative_instrument(submitted["instrument"])
+            qty = submitted["qty"]
+            if not isinstance(qty, str) or QTY.fullmatch(qty) is None or re.search(r"[1-9]", qty) is None:
+                raise ValueError()
+            body = json.dumps({"instrument": fixed, "qty": qty}, separators=(",", ":")).encode("utf-8")
     elif value["body"] is not None:
         raise ValueError()
     return urllib.request.Request(value["url"], data=body, headers=expected, method=method)

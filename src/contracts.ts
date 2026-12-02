@@ -12,9 +12,11 @@ export class ContractError extends Error {
 }
 export const reject = (code: string, message: string, status = 400): never => { throw new ContractError(status, code, message); };
 
-export const VENUES = ['binance', 'bybit', 'okx'] as const;
+export const CEX_VENUES = ['binance', 'bybit', 'okx'] as const;
+export type CexVenue = typeof CEX_VENUES[number];
+export const VENUES = ['binance', 'bybit', 'okx', 'variational'] as const;
 export type Venue = typeof VENUES[number];
-export const VENUE_NAMES: Record<Venue, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX' };
+export const VENUE_NAMES: Record<Venue, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational' };
 /** Oil contracts each first-batch venue lists in the baseline catalog; ANT is read-only on Binance and absent on Bybit. */
 export const OIL_SYMBOLS = ['CLUSDT', 'BZUSDT'] as const;
 /** SK hynix: the ADR (SKHYUSDT) and the ordinary share (SKHYNIXUSDT); one ordinary share is ten ADRs (docs/hynix.md). */
@@ -36,18 +38,18 @@ export const marketOfSymbols = (symbols: readonly string[]): Market => symbols.i
 const EXECUTION_SYMBOLS = [...OIL_SYMBOLS, ...HYNIX_SYMBOLS, GOLD_SYMBOL];
 /** Order/market connectors also serve the native spread desk. Legacy intent and strategy scopes stay separate. */
 export const ORDER_SYMBOLS = [...EXECUTION_SYMBOLS, ...NATIVE_SYMBOLS];
-export const BOOK_SYMBOLS: Record<Venue, readonly string[]> = { binance: [...ORDER_SYMBOLS, 'ANTUSDT'], bybit: ORDER_SYMBOLS, okx: ORDER_SYMBOLS };
-export const VENUE_EXECUTION_SYMBOLS: Record<Venue, readonly string[]> = { binance: EXECUTION_SYMBOLS, bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
-export const VENUE_READ_SYMBOLS: Record<Venue, readonly string[]> = { binance: [...EXECUTION_SYMBOLS, 'ANTUSDT'], bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
+export const BOOK_SYMBOLS: Record<CexVenue, readonly string[]> = { binance: [...ORDER_SYMBOLS, 'ANTUSDT'], bybit: ORDER_SYMBOLS, okx: ORDER_SYMBOLS };
+export const VENUE_EXECUTION_SYMBOLS: Record<CexVenue, readonly string[]> = { binance: EXECUTION_SYMBOLS, bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
+export const VENUE_READ_SYMBOLS: Record<CexVenue, readonly string[]> = { binance: [...EXECUTION_SYMBOLS, 'ANTUSDT'], bybit: EXECUTION_SYMBOLS, okx: EXECUTION_SYMBOLS };
 export function isOrderSymbol(venue: Venue, symbol: string, nativeSpreads: boolean): boolean {
-  return VENUE_EXECUTION_SYMBOLS[venue].includes(symbol) || (nativeSpreads && isNativeSymbol(symbol));
+  return (venue !== 'variational' && VENUE_EXECUTION_SYMBOLS[venue].includes(symbol)) || (nativeSpreads && isNativeSymbol(symbol));
 }
 export function isBookSymbol(venue: Venue, symbol: string, nativeSpreads = true): boolean {
-  return VENUE_READ_SYMBOLS[venue].includes(symbol) || (nativeSpreads && isNativeSymbol(symbol));
+  return (venue !== 'variational' && VENUE_READ_SYMBOLS[venue].includes(symbol)) || (nativeSpreads && isNativeSymbol(symbol));
 }
-export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'] };
+export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'], variational: ['one-way'] };
 /** Venues whose connector places post-only limit orders, so a local chase lead may run there (docs/oil.md sections 8 and 10). */
-export const LOCAL_CHASE_VENUES: readonly Venue[] = ['binance', 'okx'];
+export const LOCAL_CHASE_VENUES: readonly CexVenue[] = ['binance', 'okx'];
 export type Environment = 'simulated' | 'mainnet';
 
 type Json = Record<string, unknown>;
@@ -113,7 +115,7 @@ export interface Instrument {
   venue: Venue;
   symbol: string;
   kind: 'linear-perpetual';
-  settleAsset: 'USDT';
+  settleAsset: 'USDT' | 'USDC';
   contractSize: string;
   tickSize: string;
   quantityStep: string;
@@ -126,10 +128,11 @@ export interface Instrument {
 export function parseInstrument(value: unknown, venue: Venue, symbol: string): Instrument {
   const raw = exactKeys(value, ['venue', 'symbol', 'kind', 'settleAsset', 'contractSize', 'tickSize', 'quantityStep', 'minQuantity', 'maxQuantity', 'maxMarketQuantity', 'minNotional', 'catalogVersion']);
   if (raw.venue !== venue || raw.symbol !== symbol) reject('instrument_identity', '合约目录身份与请求不一致', 502);
+  const settleAssets = venue === 'variational' ? (['USDC'] as const) : (['USDT'] as const);
   const instrument: Instrument = {
     venue, symbol,
     kind: oneOf(raw.kind, ['linear-perpetual'] as const, '合约类型'),
-    settleAsset: oneOf(raw.settleAsset, ['USDT'] as const, '结算币'),
+    settleAsset: oneOf(raw.settleAsset, settleAssets, '结算币'),
     contractSize: decimalField(raw.contractSize, '合约乘数'),
     tickSize: decimalField(raw.tickSize, '价格步长'),
     quantityStep: decimalField(raw.quantityStep, '数量步长'),
@@ -296,7 +299,7 @@ export function parsePairIntent(value: unknown): PairIntent {
   const legs = (raw.legs as unknown[]).map(item => {
     // Oil sizes by barrels, hynix by USDT notional; each market refuses the other's field as unknown.
     const leg = exactKeys(item, same ? ['venue', 'symbol', 'side', 'orderType'] : ['venue', 'side', 'orderType'], ['quantity', byNotional ? 'notional' : 'barrels', 'limitPrice', 'priceBound', 'chaseTimeoutMs']);
-    const venue = oneOf(leg.venue, VENUES, '交易所');
+    const venue = oneOf(leg.venue, CEX_VENUES, '交易所');
     const legSymbol = symbol ?? oneOf(leg.symbol, symbols, symbolName);
     if (!VENUE_EXECUTION_SYMBOLS[venue].includes(legSymbol)) reject('venue_symbol', `${VENUE_NAMES[venue]} 不支持 ${legSymbol} 执行`);
     const sized = byNotional ? leg.notional : leg.barrels;
@@ -336,13 +339,13 @@ export function parsePairIntent(value: unknown): PairIntent {
   // since it goes to market once its time is up (docs/oil.md 13); it chases to the preview bound only.
   if (legs[1].orderType === 'chase') reject('chase_unsupported', '原生追价只能用于首腿；对冲腿可用市价或本地追价（Binance、OKX）');
   if (legs[1].orderType === 'local-chase') {
-    if (!LOCAL_CHASE_VENUES.includes(legs[1].venue)) reject('chase_unsupported', '对冲腿本地追价只用于 Binance 或 OKX');
+    if (!(LOCAL_CHASE_VENUES as readonly Venue[]).includes(legs[1].venue)) reject('chase_unsupported', '对冲腿本地追价只用于 Binance 或 OKX');
     if (legs[1].limitPrice !== null) reject('limit_price', '对冲腿追价不设界限：追到价格保护界限，超过追价时限后剩余按市价补齐');
     legs[1].chaseTimeoutMs ??= HEDGE_CHASE_TIMEOUT_MS;
   } else if (legs[1].chaseTimeoutMs !== undefined) reject('invalid_value', '只有本地追价的对冲腿可以设追价时限');
   if (legs[0].chaseTimeoutMs !== undefined) reject('invalid_value', '追价时限只用于对冲腿');
   if (legs[0].orderType === 'chase' && legs[0].venue !== 'bybit') reject('chase_unsupported', '只有 Bybit 支持原生追价策略');
-  if (legs[0].orderType === 'local-chase' && !LOCAL_CHASE_VENUES.includes(legs[0].venue)) reject('chase_unsupported', '本地追价只用于 Binance 或 OKX 首腿；Bybit 请用原生追价');
+  if (legs[0].orderType === 'local-chase' && !(LOCAL_CHASE_VENUES as readonly Venue[]).includes(legs[0].venue)) reject('chase_unsupported', '本地追价只用于 Binance 或 OKX 首腿；Bybit 请用原生追价');
   const maxSlippageBps = raw.maxSlippageBps === undefined || raw.maxSlippageBps === null ? null : integer(raw.maxSlippageBps, 1, MAX_SLIPPAGE_BPS, '价格保护基点');
   const timeoutMs = integer(raw.timeoutMs, 30_000, 3_600_000, '最长执行毫秒数');
   let batches: BatchIntent | undefined;
@@ -387,7 +390,7 @@ export function parseFourLegIntent(value: unknown): FourLegIntent {
 function parseRebalanceIntent(value: unknown): RebalanceIntent {
   const raw = exactKeys(value, ['market', 'preset', 'venue', 'method', 'timeoutMs'], ['maxSlippageBps']);
   if (oneOf(raw.market, MARKETS, '品种') !== 'hynix') reject('rebalance_market', '单腿调平只用于海力士');
-  const venue = oneOf(raw.venue, VENUES, '交易所');
+  const venue = oneOf(raw.venue, CEX_VENUES, '交易所');
   for (const symbol of HYNIX_SYMBOLS) if (!VENUE_EXECUTION_SYMBOLS[venue].includes(symbol)) reject('venue_symbol', `${VENUE_NAMES[venue]} 不支持 ${symbol} 执行`);
   const method = oneOf(raw.method, REBALANCE_METHODS, '调平方式');
   const maxSlippageBps = raw.maxSlippageBps === undefined || raw.maxSlippageBps === null ? null : integer(raw.maxSlippageBps, 1, MAX_SLIPPAGE_BPS, '价格保护基点');

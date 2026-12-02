@@ -76,7 +76,10 @@ test('HTTP：正确令牌 303 下发按端口命名的会话 cookie；登录后�
   assert.equal((await fetch(base + '/api/state', { headers: { cookie: `pa_executor_session=${SESSION}` } })).status, 401, '不带端口的旧名称不再通用');
   assert.equal((await fetch(base + '/api/state')).status, 401);
   assert.equal((await fetch(base + '/api/native-spread/state')).status, 401);
-  for (const path of ['preview', 'start', 'stop', 'request-status']) {
+  assert.equal((await fetch(base + '/api/native-spread/var-session')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/symbols')).status, 401);
+  assert.equal((await fetch(base + '/api/native-spread/details')).status, 401);
+  for (const path of ['preview', 'start', 'stop', 'request-status', 'var-session', 'var-session/refresh', 'var-session/remove']) {
     assert.equal((await post(base, '/api/native-spread/' + path, {}, {})).status, 401);
     assert.equal((await fetch(base + '/api/native-spread/' + path, { method: 'POST', headers: { cookie } })).status, 403);
   }

@@ -1,9 +1,17 @@
-import { VENUES, type Venue } from '../../src/contracts.ts';
+import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
 import { parseNativeTicket, type NativePair } from '../../src/native-spread/model.ts';
 import { isNativeBase, isNativeSymbol, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
+import type { ExternalVenueFunding, VarStatsListing } from '../../src/var-screener/model.ts';
+
+export const VENUE_SETTLE: Record<Venue, 'USDT' | 'USDC'> = {
+  binance: 'USDT',
+  bybit: 'USDT',
+  okx: 'USDT',
+  variational: 'USDC',
+};
 
 export interface NativeSpreadImportOptions {
   connected: boolean;
@@ -63,6 +71,49 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
     if (options.opportunityKind === 'funding' && normalizedFunding8h(quote, options.now) === null) return unavailable(`${side}资金费资料不完整`);
   }
   return { pair, href: nativeSpreadHref(pair), reason: null };
+}
+
+export function varScreenerNativeHref(
+  item: Pick<VarStatsListing, 'symbol' | 'category' | 'contractType' | 'fundingIntervalS' | 'fundingAnnualized'> & { externalFunding: readonly ExternalVenueFunding[] },
+  preferredExtVenue?: string,
+): string | null {
+  if (item.category !== 'crypto' || item.contractType !== 'perpetual') return null;
+  const symbol = `${item.symbol}USDT`;
+  if (!isNativeSymbol(symbol)) return null;
+  if (item.fundingIntervalS !== null && item.fundingIntervalS !== 3600) return null;
+
+  const eligibleExt = item.externalFunding.filter((ext): ext is ExternalVenueFunding & { venue: CexVenue } =>
+    (CEX_VENUES as readonly string[]).includes(ext.venue) && ext.symbol === nativeVenueSymbol(ext.venue, item.symbol));
+
+  let matched: (ExternalVenueFunding & { venue: CexVenue }) | null = null;
+  if (preferredExtVenue !== undefined) {
+    matched = eligibleExt.find(ext => ext.venue === preferredExtVenue) ?? null;
+    if (!matched) return null;
+  } else if (eligibleExt.length > 0) {
+    if (item.fundingAnnualized !== null && Number.isFinite(item.fundingAnnualized)) {
+      let bestGap = -1;
+      for (const ext of eligibleExt) {
+        const gap = Math.abs(ext.annualized - item.fundingAnnualized);
+        if (gap > bestGap) { bestGap = gap; matched = ext; }
+      }
+    } else {
+      matched = eligibleExt[0]!;
+    }
+  }
+
+  const cexVenue: CexVenue = matched?.venue ?? 'binance';
+  let longVenue: Venue = cexVenue;
+  let shortVenue: Venue = 'variational';
+  if (matched && item.fundingAnnualized !== null && Number.isFinite(item.fundingAnnualized) && Number.isFinite(matched.annualized) && item.fundingAnnualized !== matched.annualized) {
+    if (matched.annualized > item.fundingAnnualized) {
+      longVenue = 'variational';
+      shortVenue = cexVenue;
+    } else {
+      longVenue = cexVenue;
+      shortVenue = 'variational';
+    }
+  }
+  return `#/native-spread/${symbol}/${longVenue}/${shortVenue}`;
 }
 
 export interface NativeForm extends NativePair { mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string }

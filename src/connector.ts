@@ -15,7 +15,12 @@ import { cmp } from './decimal.ts';
 export type VenueErrorKind = 'not-sent' | 'rejected' | 'uncertain' | 'read-failed';
 export class VenueError extends Error {
   readonly kind: VenueErrorKind;
-  constructor(kind: VenueErrorKind, message: string) { super(message); this.kind = kind; }
+  readonly reasonCode?: 'price_moved';
+  constructor(kind: VenueErrorKind, message: string, options?: { reasonCode?: 'price_moved' }) {
+    super(message);
+    this.kind = kind;
+    if (options?.reasonCode) this.reasonCode = options.reasonCode;
+  }
 }
 /** An order located by its known venue ID is explicitly attributed to a different client order. */
 export class OrderOwnerConflict extends VenueError {}
@@ -32,9 +37,9 @@ export interface ConnectorCapabilities {
   /** live: a real venue (3.0b). The executor still refuses every transport but simulated until live wiring (3.0c). */
   transport: 'simulated' | 'live';
   /** Orders carry a client order id the venue indexes and returns. */
-  clientOrderId: true;
-  queryByClientOrderId: true;
-  cancelByClientOrderId: true;
+  clientOrderId: boolean;
+  queryByClientOrderId: boolean;
+  cancelByClientOrderId: boolean;
   maxClientOrderIdLength: number;
   /** After this long past the send attempt the venue no longer accepts the signed request (Binance recvWindow, Bybit recv_window). */
   requestValidityMs: number;
@@ -45,6 +50,8 @@ export interface ConnectorCapabilities {
   chase?: true;
   /** Limit orders may be post-only (timeInForce gtx): the venue refuses or expires one that would take liquidity. Needed for a local chase lead. */
   postOnly?: true;
+  /** False when placed working orders cannot be canceled via REST/WS (e.g. Variational RFQ/market). Defaults to true. */
+  cancelable?: boolean;
 }
 
 export interface OrderRequest {
@@ -78,7 +85,7 @@ export interface OrderReport {
   updatedAt: number;
 }
 
-export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'clientOrderId' | 'symbol' | 'side' | 'quantity'>, expectedRemoteId: string | null = null): OrderReport {
+export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'clientOrderId' | 'symbol' | 'side' | 'quantity'>, expectedRemoteId: string | null = null, { matchClientOrderId = true }: { matchClientOrderId?: boolean } = {}): OrderReport {
   const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt']);
   const report: OrderReport = {
     clientOrderId: text(raw.clientOrderId, '客户订单号'),
@@ -94,9 +101,9 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   };
   // A report for another order, or one that overstates fills, never settles this operation.
   if (report.symbol !== request.symbol) reject('report_identity', '委托回报的合约与原委托不一致', 409);
-  checkOrderOwner(report.remoteId, report.clientOrderId, expectedRemoteId, request.clientOrderId, 'read-failed');
+  if (matchClientOrderId) checkOrderOwner(report.remoteId, report.clientOrderId, expectedRemoteId, request.clientOrderId, 'read-failed');
   if (expectedRemoteId !== null && report.remoteId !== expectedRemoteId) reject('report_identity', '回报与原交易所委托编号不一致，保留原单待核对', 409);
-  if (report.clientOrderId !== request.clientOrderId || report.side !== request.side || cmp(report.quantity, request.quantity) !== 0) reject('report_identity', '委托回报的身份或数量与本操作不一致', 409);
+  if ((matchClientOrderId && report.clientOrderId !== request.clientOrderId) || report.side !== request.side || cmp(report.quantity, request.quantity) !== 0) reject('report_identity', '委托回报的身份或数量与本操作不一致', 409);
   if (cmp(report.filledQuantity, report.quantity) > 0) reject('report_overfill', '委托回报成交数量超过委托数量', 409);
   if (report.status === 'acknowledged' && cmp(report.filledQuantity, '0') !== 0) reject('report_fill', '仅有订单受理编号的回报不能确认成交', 502);
   if (report.terminal !== ['filled', 'canceled', 'rejected', 'expired'].includes(report.status)) reject('report_terminal', '委托终态与状态不一致', 502);
@@ -187,11 +194,18 @@ export interface OrderLookupOptions extends CallOptions {
   remoteId?: string | null;
 }
 
+export interface QuoteOptions extends CallOptions {
+  /** Optional target base-coin quantity for RFQ venues (Variational) whose quote depends on size. */
+  quantity?: string;
+}
+
 export interface VenueConnector {
   readonly venue: Venue;
   readonly capabilities: ConnectorCapabilities;
+  /** False when dynamic credentials/session for this venue are currently unavailable. */
+  available?(): boolean;
   instrument(symbol: string, options: CallOptions): Promise<Instrument>;
-  quote(symbol: string, options: CallOptions): Promise<Quote>;
+  quote(symbol: string, options: QuoteOptions): Promise<Quote>;
   /** Rechecked before a price-dependent send, including after signing or a venue clock retry. */
   quoteCurrent?(quote: Quote): boolean;
   account(binding: AccountBinding, symbols: readonly string[], options: CallOptions): Promise<AccountSnapshot>;

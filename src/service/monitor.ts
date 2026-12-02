@@ -46,6 +46,8 @@ export interface MonitorRuntime {
   control: MonitorControl;
   /** M-3d: the Variational token the page saves; present when oil runs. */
   variational: VariationalSession | null;
+  /** False when the parent service created and owns variationalSession's lifecycle. */
+  ownsVariational?: boolean;
   /** M-4a: every venue's perpetual quotes, in memory only; present when `perpetual` is configured. */
   perpetual: PerpetualMonitor | null;
   chainArb?: ReturnType<typeof createChainArbMarket>['chainArb'];
@@ -59,9 +61,12 @@ export interface MonitorRuntime {
 export { perpetualQualityEnv } from '../monitor/quality-config.ts';
 
 /** Opens monitor.sqlite and reads the saved history back; throws when the file cannot be opened. */
-export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now, log, WebSocketImpl, alertHooks, variationalFetch, perpetualOptions, chainArbFetch, okxLedger, gateLedger, binanceLedger, bitgetLedger, marketClient, env = process.env }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket; alertHooks?: AlertHooks;
+export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now, log, WebSocketImpl, alertHooks, variationalFetch, variationalSession, perpetualOptions, chainArbFetch, okxLedger, gateLedger, binanceLedger, bitgetLedger, marketClient, env = process.env }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket; alertHooks?: AlertHooks;
   /** The transport to omni.variational.io; python3 and scripts/variational-request.py unless given (tests, the local preview). */
-  variationalFetch?: VariationalFetcher; marketClient?: MarketClient;
+  variationalFetch?: VariationalFetcher;
+  /** Optional shared VariationalSession owned by the parent service. */
+  variationalSession?: VariationalSession;
+  marketClient?: MarketClient;
   /** Stand-ins for the perpetual collector's venues (tests, the local preview). */
   perpetualOptions?: PerpetualOptions;
   chainArbFetch?: AnthropicFetcher;
@@ -82,7 +87,8 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
     const oil = config.oil ? createOilMonitor(options) : null, hynix = config.hynix ? createHynixMonitor(options) : null;
     const goldoil = config.goldoil ? createGoldOilMonitor(options) : null;
     const varFetch = oil ? variationalFetch ?? createVariationalFetch() : undefined;
-    const variational = oil && varFetch ? createVariationalSession({ dir, fetcher: varFetch, ...(now ? { now } : {}), ...(log ? { log } : {}) }) : null;
+    const ownsVariational = Boolean(oil && !variationalSession && varFetch);
+    const variational = oil ? (variationalSession ?? (varFetch ? createVariationalSession({ dir, fetcher: varFetch, ...(now ? { now } : {}), ...(log ? { log } : {}) }) : null)) : null;
     const exchanges = oil || hynix ? createExchangeReader({
       ...(remote && marketClient ? { remote: remote.comparison, epoch: () => marketClient.epoch() } : {}),
       gate, archive, quoteStore: store, controlRevision: market => control.enabled(market) ? control.view(market).revision : null,
@@ -145,7 +151,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
       const chainArbBackground = chain ? createChainArbBackground({ store, scan: chain.scanChainArb, okxResultCurrent: chain.okxResultCurrent,
         gateResultCurrent: chain.gateResultCurrent, binanceResultCurrent: chain.binanceResultCurrent, bitgetResultCurrent: chain.bitgetResultCurrent, okxDepositResultCurrent: chain.okxDepositResultCurrent, now,
         control: () => control.view('perpetual'), hooks: alertHooks }) : undefined;
-      return { config, store, anthropic: config.anthropic ? createAnthropicMonitor(options) : null, oil, goldoil, hynix, exchanges, alerts, control, variational, perpetual, perpetualCache,
+      return { config, store, anthropic: config.anthropic ? createAnthropicMonitor(options) : null, oil, goldoil, hynix, exchanges, alerts, control, variational, ownsVariational, perpetual, perpetualCache,
         chainArb: chain?.chainArb, scanChainArb: chain?.scanChainArb, closeChainArb: () => { chain?.close(); localChain?.closeChainArb(); }, chainArbBackground };
     } catch (error) { perpetualCache?.close(); throw error; }
   } catch (error) { store.close(); throw error; }
@@ -268,14 +274,14 @@ export const monitorLoops = (monitor: MonitorRuntime, context: LoopContext, log:
       return collector ? [marketLoops(loopContext => collector.loops(loopContext), context, on(market), log)] : [];
     }),
     ...(Object.entries(monitor.alerts) as [AlertMarket, AlertService][]).map(([market, service]) => alertLoop(service, context, on(market), log)),
-    ...(monitor.variational ? [monitor.variational.loop(context).catch(error => { log(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`); })] : []),
+    ...(monitor.variational && monitor.ownsVariational !== false ? [monitor.variational.loop(context).catch(error => { log(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`); })] : []),
     ...(monitor.chainArbBackground ? [monitor.chainArbBackground.loop(context)] : []),
     ...(monitor.perpetual ? [perpetualLoop(monitor.perpetual, context, on('perpetual')).catch(error => { log(`合约价差循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`); })] : []),
   ];
 };
 
 /** Ends the requests in flight (at stopping), so the loops finish within the drain. */
-export const stopMonitor = (monitor: MonitorRuntime): void => { monitor.anthropic?.stop(); monitor.oil?.stop(); monitor.goldoil?.stop(); monitor.hynix?.stop(); monitor.exchanges?.stop(); monitor.variational?.stop(); monitor.perpetual?.stop(); monitor.chainArbBackground?.stop(); };
+export const stopMonitor = (monitor: MonitorRuntime): void => { monitor.anthropic?.stop(); monitor.oil?.stop(); monitor.goldoil?.stop(); monitor.hynix?.stop(); monitor.exchanges?.stop(); if (monitor.ownsVariational !== false) monitor.variational?.stop(); monitor.perpetual?.stop(); monitor.chainArbBackground?.stop(); };
 export const closeMonitor = (monitor: MonitorRuntime): void => {
   monitor.closeChainArb?.();
   try { monitor.store.close(); } catch { /* best effort */ }

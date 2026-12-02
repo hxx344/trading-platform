@@ -25,7 +25,14 @@ import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
-import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type TransferConfig } from '../contracts.ts';
+import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
+import type { VenueConnector } from '../connector.ts';
+import { createVariationalConnector } from '../live/variational.ts';
+import { createVariationalSession } from '../monitor/variational-session.ts';
+import { createVariationalFetch } from '../monitor/variational-transport.ts';
+import type { VariationalFetcher } from '../vendor/variational-market.mjs';
+import { NATIVE_BASES, NATIVE_SYMBOLS } from '../native-spread/symbols.ts';
+import { createNativeSpreadDetails } from '../native-spread/details.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { createTakeoverGuard } from './takeover.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
@@ -94,7 +101,7 @@ export interface ServiceWiring {
 }
 
 /** Builds the connectors and the executor on an open store and brings the registered pairs in line with the config. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, enableNativeSpreads, syncVariationalAccount }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void } = {}): Promise<ServiceWiring> {
   assertDistinctSigners(config, secrets);
   const address = (name: string): string => secrets.accounts.get(name)!.user;
   const byAddress = new Map([...secrets.accounts.values()].map(item => [item.user, item]));
@@ -118,9 +125,10 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   };
   // A new check interval from the page must fit the request budget, like the config's do at start.
   const transferConfigGuard = (pairId: string, next: Readonly<TransferConfig>, pairs: readonly { id: string; enabled: boolean; config: TransferConfig }[]): void => checkIntervalBudget(config, pairs, pairId, next.checkIntervalMs);
-  // With oil, the Binance/Bybit/OKX connectors; without it, no order venue at all. No notional caps either way.
-  const nativeSpreads = !!oil || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
-  const executor: Executor = createExecutor({ store, connectors: oil?.connectors ?? [], environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
+  // With oil or Variational / screener, enable native spreads and register available connectors.
+  const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+  const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : [])];
+  const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
     nativeSpreads,
     checkHynixRebalance(venue, key) {
       const rules = getOilRules?.();
@@ -139,7 +147,9 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
       await new Promise(resolve => setTimeout(resolve, 2_000));
     }
     if (oil) registerOilAccounts(oil, executor);
-    for (const text of strandedOilJobs(executor, oil?.config)) { log(text); warnings.push(text); }
+    syncVariationalAccount?.(executor);
+    const extraVenues: Venue[] = variationalConnector && executor.accounts().some(account => account.venue === 'variational') ? ['variational'] : [];
+    for (const text of strandedOilJobs(executor, oil?.config, extraVenues)) { log(text); warnings.push(text); }
     for (const pair of executor.transferPairs()) {
       if (configured.has(pair.id) || !pair.enabled) continue;
       await executor.setTransferEnabled({ pairId: pair.id, enabled: false, requestId: randomUUID() }, CONFIG_SESSION);
@@ -275,6 +285,8 @@ export interface StartOptions {
   varScreener?: VarScreenerOptions;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
   dexSocketPath?: string;
+  /** 测试替换 Variational 会话与执行传输。 */
+  variationalFetch?: VariationalFetcher;
   /** 测试替换 MEV 套利模块的节点传输（只在 config.mev 存在时有用）。 */
   mevOptions?: MevOptions;
 }
@@ -301,7 +313,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, password, app, oilFetch, monitorFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -344,11 +356,69 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   } catch (error) { releaseOil(); throw error; }
   let store: ReturnType<typeof openStore>;
   try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
+  let varScreener: VarScreenerHolder | null = null;
+  let executorRef: Executor | null = null;
+  let notifierRef: Notifier | null = null;
+  const varFetch = variationalFetch ?? createVariationalFetch();
+  const storedVar = store.db.prepare('SELECT account_id, credential_version FROM accounts WHERE venue = ? AND environment = ?').get('variational', 'mainnet') as { account_id: string; credential_version: number } | undefined;
+  const syncVariationalAccount = (exec: Executor | null = executorRef) => {
+    if (!exec) return;
+    executorRef = exec;
+    const tv = variationalSession.tradingView();
+    if (!tv.configured) {
+      const removed = exec.unregisterAccount('variational');
+      if (!removed) notifierRef?.notify('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
+      return;
+    }
+    const creds = variationalSession.tradingCredentials();
+    if (creds?.address) {
+      exec.registerAccount({ venue: 'variational', environment: 'mainnet', accountId: creds.address, accountMode: 'one-way', credentialVersion: creds.credentialVersion });
+    }
+  };
+  const variationalSession = createVariationalSession({
+    dir,
+    fetcher: varFetch,
+    initialEpoch: storedVar?.credential_version ?? 0,
+    beforeSave: (nextAddress, willChangeBinding) => {
+      if (!executorRef) return;
+      const current = store.db.prepare('SELECT account_key, account_id FROM accounts WHERE venue = ? AND environment = ?').get('variational', 'mainnet') as { account_key: string; account_id: string } | undefined;
+      if (current && (willChangeBinding || !nextAddress || current.account_id !== nextAddress)) {
+        const busy = !!store.db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+        if (busy) throw new ContractError(409, 'account_busy', '该 Variational 钱包有未结束任务，先完成核对再更换账号');
+      }
+    },
+    onChange: () => syncVariationalAccount(),
+    log: line => process.stderr.write(`${line}\n`),
+  });
+  const varConnector = createVariationalConnector({
+    session: variationalSession,
+    fetcher: varFetch,
+    statsLookup: base => {
+      const detail = varScreener?.feed?.listingDetail(base);
+      return detail ? {
+        symbol: detail.listing.symbol,
+        contractType: detail.listing.contractType,
+        category: detail.listing.category,
+        fundingIntervalS: detail.listing.fundingIntervalS,
+        markPrice: detail.livePrice.markPrice ?? detail.listing.markPrice,
+      } : null;
+    },
+  });
   let wiring: ServiceWiring;
   let oilRules: OilRulesRuntime | undefined;
-  try { wiring = await wireService(config, secrets, store, { ...(fetchImpl ? { fetchImpl } : {}), ...(leaseWaitMs === undefined ? {} : { leaseWaitMs }), ...(oil ? { oil, getOilRules: () => oilRules } : {}) }); }
+  try {
+    wiring = await wireService(config, secrets, store, {
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...(leaseWaitMs === undefined ? {} : { leaseWaitMs }),
+      ...(oil ? { oil, getOilRules: () => oilRules } : {}),
+      variationalConnector: varConnector,
+      enableNativeSpreads: Boolean(varScreenerOptions || variationalSession.view().configured),
+      syncVariationalAccount,
+    });
+  }
   catch (error) { store.close(); releaseOil(); throw error; }
   const { executor, trading, client, byAddress, streamed, writable, warnings } = wiring;
+  executorRef = executor;
   // One process per account on this host, covering pairs left in the database as well as configured ones; the kernel
   // drops the locks on exit.
   let locks: { release(): void };
@@ -425,6 +495,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   if (config.monitor) {
     const alertHooks = marketAlertHooks({ secrets, notifier, monitorOutbox, monitorOutboxError, send: (secret, text, opportunityReceipt) => sendFeishu(secret, { msg_type: 'text', content: { text } }, { fetchImpl: notifyFetch, opportunityReceipt }) });
     try { monitor = openMonitor(config.monitor, dir, { ...(monitorFetch ? { fetchImpl: monitorFetch } : {}),
+      variationalSession, variationalFetch: varFetch,
       okxLedger: asset ?? undefined, gateLedger: asset ?? undefined, binanceLedger: asset ?? undefined, bitgetLedger: asset ?? undefined, alertHooks, marketClient }); collector = monitor.perpetual; }
     catch (error) { monitorError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情监控库无法打开，行情监控页不可用：${monitorError}\n`); }
   }
@@ -450,6 +521,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`);
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`);
   } catch (error) { dex?.close(); hynixBalance?.close(); oilPnl?.close(); oilRules?.close(); closeMonitorStore(); monitorOutbox?.close(); asset?.close(); samples?.close(); summary.close(); notifier.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
+  notifierRef = notifier;
+  // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
   // The heartbeat for the second server's main-watch; made once the run loop can say whether it is ready.
   let watch: Watch | null = null;
@@ -464,7 +537,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // 快讯连接随后台循环开关，启动失败时不会留下连接。
   const news: NewsHolder | null = newsOptions ? { feed: null } : null;
   // Var 标的筛选随后台循环开关，停服时一并关闭连接。
-  const varScreener: VarScreenerHolder | null = varScreenerOptions ? { feed: null } : null;
+  varScreener = varScreenerOptions ? { feed: null } : null;
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。
   const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
@@ -486,9 +559,26 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     notify: text => notifier.notify(text),
     log: line => process.stderr.write(`${line}\n`),
   });
+  const nativeDetails = createNativeSpreadDetails({
+    ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
+    variationalFetch: varFetch,
+    variationalSession,
+    connectors: [...(oil?.connectors ?? []), varConnector],
+    accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('mainnet') as unknown as {
+      venue: Venue; environment: AccountBinding['environment']; account_id: string; account_mode: AccountBinding['accountMode']; credential_version: number;
+    }[]).map(row => ({
+      venue: row.venue,
+      environment: row.environment,
+      accountId: row.account_id,
+      accountMode: row.account_mode,
+      credentialVersion: row.credential_version,
+    })),
+    perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
+    varScreenerDetail: base => varScreener?.feed?.listingDetail(base) ?? null,
+  });
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
-    ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
+    ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
     views: {
       host: async () => ({ ...await host.read(), connections: health.connections(watch?.status() ?? null) }),
       status: () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
@@ -501,6 +591,22 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       },
       ...(oil ? { oil: oilViews(oil, executor, oilRules, oilPnl), hynix: hynixViews(oil, executor, hynixBalance!), goldoil: goldoilViews(oil, executor) } : {}),
       ...(monitor ? { monitor: monitorViews(monitor) } : {}),
+      nativeSpread: {
+        varSession: {
+          view: () => variationalSession.tradingView(),
+          update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
+          refreshNow: async body => {
+            const reply = await variationalSession.refreshNow(body);
+            return { ...variationalSession.tradingView(), rotated: reply.rotated };
+          },
+          remove: body => variationalSession.remove(body),
+        },
+        symbols: () => {
+          const bases = varScreener?.feed?.cryptoBases() ?? [...NATIVE_BASES];
+          return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: varScreener?.feed ? 'var-screener' : 'static' };
+        },
+        details: (input, signal) => nativeDetails(input, signal),
+      },
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       ...(asset ? { asset } : {}),
       ...(options ? { options: options.views } : {}),
@@ -566,6 +672,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       })),
       ...(oil ? oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text)) : []),
       ...(executor.nativeConfigured() ? [executor.nativeLoop(context)] : []),
+      variationalSession.loop(context).catch(error => { process.stderr.write(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}\n`); }),
       ...(monitor ? monitorLoops(monitor, context) : []),
       ...(options ? [options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text), notify: text => notifier.notify(text) })] : []),
       ...(crossex ? [crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text), notify: text => notifier.notify(text), log: line => process.stderr.write(`${line}\n`) })] : []),
@@ -597,6 +704,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       const text = reason === 'signal' ? '【服务停止】收到停止信号，正常退出' : `【服务异常停止】${detail || reason}。请查看服务日志和运行状态`;
       try { notifier.poll(); } catch { /* A failed event read must not suppress the stop alert. */ }
       try { notifier.notify(text); } catch { /* best effort */ }
+      variationalSession.stop();
       if (monitor) stopMonitor(monitor);
       // A beat or a version check in flight must not hold the stop for its timeout.
       watch?.abort();

@@ -40,7 +40,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs, parseEnv } from 'node:util';
 import { parseAsterCredentials, type AsterCredentials } from '../aster/client.ts';
-import { ACCOUNT_MODES, VENUES, VENUE_NAMES, parseTransferConfig, type Venue } from '../contracts.ts';
+import { ACCOUNT_MODES, CEX_VENUES, VENUE_NAMES, parseTransferConfig, type CexVenue, type Venue } from '../contracts.ts';
 import { parseAdlConfig } from '../adl-contracts.ts';
 import { parsePrivateJson } from '../live/setup.ts';
 import { readBounded } from './handoff-file.ts';
@@ -509,8 +509,8 @@ const MODE_TEXT = /^[a-z][a-z0-9-]{0,31}$/;
 export function oilCandidates(key: Buffer, rows: readonly unknown[]): OilCandidate[] {
   const candidates: OilCandidate[] = [];
   for (const row of rows) {
-    if (!isRecord(row) || typeof row.exchange !== 'string' || !(VENUES as readonly string[]).includes(row.exchange)) continue;
-    const venue = row.exchange as Venue;
+    if (!isRecord(row) || typeof row.exchange !== 'string' || !(CEX_VENUES as readonly string[]).includes(row.exchange)) continue;
+    const venue = row.exchange as CexVenue;
     const accountMode = typeof row.account_mode === 'string' && MODE_TEXT.test(row.account_mode) ? row.account_mode : null;
     const accountId = typeof row.identity === 'string' && ACCOUNT_ID.test(row.identity) ? row.identity : null;
     const credentialVersion = typeof row.revision === 'number' && Number.isSafeInteger(row.revision) && row.revision >= 1 ? row.revision : null;

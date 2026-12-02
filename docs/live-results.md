@@ -296,7 +296,9 @@
 
 ## 原生跨所套利待实测
 
-待核实 Binance、Bybit、OKX 原生账户上的首次开平仓、部分成交后的实际对冲和断线恢复。交易规则与操作入口见 [原生跨所套利](native-spread.md)。
+## 原生跨所套利待实测
+
+待核实 Binance、Bybit、OKX 与 Variational 原生账户上的首次开平仓、部分成交后的实际对冲与断线恢复；针对 Variational 新增场所，另需实测 OLP 市价开平仓与实际成交滑点（含 `< 1 bp` `slipHeadroom` 拒绝发单路径）、运行中 `vr-token`/`vr-ll-token` 后台刷新与同钱包更新衔接、`cancelable: false` 场所超时转人工核对流程、以及 Variational（USDC）对三所（USDT）跨币结算保证金与实际收益口径。交易规则与操作入口见 [原生跨所套利](native-spread.md)。
 
 ## 待实测：Variational `vr-ll-token` 自动续期（[monitor.md](monitor.md)「M-3d-3」，v0.148.0）
 

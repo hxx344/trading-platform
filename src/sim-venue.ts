@@ -51,9 +51,17 @@ export class SimulatedVenue implements VenueConnector {
   private nextRemote = 1;
   private readonly clock: () => number;
 
-  constructor(venue: Venue, clock: () => number, { requestValidityMs = 5000 }: { requestValidityMs?: number } = {}) {
+  constructor(venue: Venue, clock: () => number, { requestValidityMs = 5000, clientOrderId = venue !== 'variational' }: { requestValidityMs?: number; clientOrderId?: boolean } = {}) {
     this.venue = venue; this.clock = clock;
-    this.capabilities = { transport: 'simulated', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36, requestValidityMs, ...(venue === 'bybit' ? { chase: true as const } : { postOnly: true as const }) };
+    this.capabilities = {
+      transport: 'simulated',
+      clientOrderId,
+      queryByClientOrderId: clientOrderId,
+      cancelByClientOrderId: clientOrderId,
+      maxClientOrderIdLength: clientOrderId ? 36 : 0,
+      requestValidityMs,
+      ...(venue === 'bybit' ? { chase: true as const } : venue === 'variational' ? {} : { postOnly: true as const }),
+    };
   }
 
   listInstrument(instrument: Omit<Instrument, 'venue'>, book: { bid: string; ask: string }): void {
@@ -200,7 +208,7 @@ export class SimulatedVenue implements VenueConnector {
     // A working strategy, or an ended one whose child is not settled, shows its child as an order without a client id.
     const children = [...this.strategies.values()].filter(item => item.accountId === account.accountId && (item.status === 'working' || (item.status === 'terminal' && !item.childrenSettled)))
       .map(item => ({ symbol: item.request.symbol, clientOrderId: null, remoteId: `child-${item.id.slice(0, 8)}` }));
-    const openOrders = [...[...this.orders.values()].filter(order => order.accountId === account.accountId && !TERMINAL.has(order.status)).map(order => ({ symbol: order.request.symbol, clientOrderId: order.request.clientOrderId, remoteId: order.remoteId })),
+    const openOrders = [...[...this.orders.values()].filter(order => order.accountId === account.accountId && !TERMINAL.has(order.status)).map(order => ({ symbol: order.request.symbol, clientOrderId: this.capabilities.clientOrderId ? order.request.clientOrderId : null, remoteId: order.remoteId })),
       ...account.foreignOrders.map(order => ({ symbol: order.symbol, clientOrderId: null, remoteId: order.remoteId })), ...children].filter(order => wanted.has(order.symbol));
     const positionModes = Object.fromEntries(Object.entries(account.positionModes).filter(([symbol]) => wanted.has(symbol)));
     return { venue: this.venue, accountId: account.accountId, positionModes, positions, openOrders, receivedAt: this.clock() };
@@ -255,7 +263,15 @@ export class SimulatedVenue implements VenueConnector {
     }, fault);
   }
   private findOrder(binding: AccountBinding, request: OrderRequest, { remoteId, positionMode }: OrderLookupOptions, kind: 'read-failed' | 'uncertain'): SimOrder | undefined {
-    let order = this.orders.get(request.clientOrderId);
+    let order: SimOrder | undefined;
+    if (!this.capabilities.clientOrderId) {
+      if (remoteId == null) return undefined;
+      order = [...this.orders.values()].find(item => item.remoteId === remoteId);
+      if (!order || order.accountId !== binding.accountId || order.request.symbol !== request.symbol) return undefined;
+      if (positionMode !== undefined && order.positionMode !== positionMode) throw new VenueError(kind, '模拟委托回报持仓模式不一致');
+      return order;
+    }
+    order = this.orders.get(request.clientOrderId);
     if (remoteId != null && order?.remoteId !== remoteId) order = [...this.orders.values()].find(item => item.remoteId === remoteId);
     if (!order || order.accountId !== binding.accountId || order.request.symbol !== request.symbol) return;
     checkOrderOwner(order.remoteId, order.request.clientOrderId, remoteId, request.clientOrderId, kind);

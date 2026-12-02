@@ -1,12 +1,17 @@
 import { VenueError } from '../connector.ts';
-import { VENUES, isBookSymbol, exactKeys, oneOf, parseQuote, reject, type Quote, type Venue } from '../contracts.ts';
+import { CEX_VENUES, exactKeys, isBookSymbol, oneOf, parseQuote, reject, type CexVenue, type Quote, type Venue } from '../contracts.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
 import { okxInstrumentId } from '../live/instrument-ids.ts';
 import { amount, list, millis, record, ShapeError } from '../live/values.ts';
 import { MarketError, type MarketOperations } from './protocol.ts';
 
+function isCexVenue(venue: Venue): venue is CexVenue {
+  return venue === 'binance' || venue === 'bybit' || venue === 'okx';
+}
+
 /** A signed account is never needed for these fixed public top-of-book endpoints. */
 export async function readPublicBook(venue: Venue, symbol: string, signal: AbortSignal, fetchImpl: FetchLike = fetch, now = Date.now, timeoutMs = 8000): Promise<Quote> {
+  if (!isCexVenue(venue)) throw new VenueError('read-failed', `${venue} 不支持公开盘口读取`);
   const okxInstId = venue === 'okx' ? okxInstrumentId(symbol, true) : null;
   if (!isBookSymbol(venue, symbol) || (venue === 'okx' && !okxInstId)) throw new VenueError('read-failed', `${symbol} 不在可读合约内`);
   const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/ticker/bookTicker?' + new URLSearchParams({ symbol })
@@ -44,7 +49,7 @@ export function createBookOperations(fetchImpl?: FetchLike): MarketOperations {
     async call(op, input, signal) {
       if (op !== 'books.quote') throw new MarketError('未知盘口读取', 404);
       const body = exactKeys(input, ['venue', 'symbol']);
-      const venue = oneOf(body.venue, VENUES, '交易所');
+      const venue = oneOf(body.venue, CEX_VENUES, '交易所');
       if (typeof body.symbol !== 'string' || !isBookSymbol(venue, body.symbol)) return reject('invalid_value', '合约无效');
       return readPublicBook(venue, body.symbol, signal, fetchImpl);
     },

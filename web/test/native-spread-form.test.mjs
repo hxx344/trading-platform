@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nativeOpportunity, makeNativeTicket, prepareNativeSpreadImport } from '../src/native-spread-form.ts';
+import { nativeOpportunity, nativePair, makeNativeTicket, prepareNativeSpreadImport, varScreenerNativeHref } from '../src/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
 const NOW = 1_800_000_000_000;
@@ -19,9 +19,14 @@ test('原生机会保留两所真实合约与方向，排除别名、倍数和�
   const short = { ...long, exchange: 'binance', symbol: 'BTCUSDT' };
   const row = { base: 'BTC', long, short };
   assert.deepEqual(parseRoute(nativeOpportunity(row)), { page: 'native-spread', pair: { symbol: 'BTCUSDT', longVenue: 'okx', shortVenue: 'binance' } });
+  const kaitoLong = { exchange: 'bybit', symbol: 'KAITOUSDT', base: 'KAITO', quoteCurrency: 'USDT' };
+  const kaitoShort = { exchange: 'okx', symbol: 'KAITO-USDT-SWAP', base: 'KAITO', quoteCurrency: 'USDT' };
+  assert.deepEqual(parseRoute(nativeOpportunity({ base: 'KAITO', long: kaitoLong, short: kaitoShort })), { page: 'native-spread', pair: { symbol: 'KAITOUSDT', longVenue: 'bybit', shortVenue: 'okx' } });
   for (const change of [{ exchange: 'gate' }, { multiplier: 1000 }, { symbol: 'BTCPUSDT' }, { comparable: false }, { quoteCurrency: 'USDC' }, { delisting: true }]) {
     assert.equal(nativeOpportunity({ ...row, short: { ...short, ...change } }), null);
   }
+  assert.deepEqual(nativePair('KAITOUSDT', 'binance', 'variational'), { symbol: 'KAITOUSDT', longVenue: 'binance', shortVenue: 'variational' });
+  assert.equal(nativePair('1000PEPEUSDT', 'binance', 'variational'), null);
 });
 
 test('prepareNativeSpreadImport 支持主流与动态 USDT 永续合约并保留方向', () => {
@@ -107,6 +112,42 @@ test('路由解析和表单构建支持动态 USDT 永续合约并拒绝保留�
   assert.equal(ticket.symbol, 'ARBUSDT');
   assert.equal(ticket.quantity, '15');
   assert.equal(ticket.automation, undefined);
+});
+
+test('Var 筛选跳转链接：仅限 1:1 小时频加密永续并按资费差优先定多空方向', () => {
+  const baseItem = {
+    symbol: 'KAITO',
+    category: 'crypto',
+    contractType: 'perpetual',
+    fundingIntervalS: 3600,
+    fundingAnnualized: 0.2,
+    externalFunding: [
+      { venue: 'binance', symbol: 'KAITOUSDT', annualized: 0.05, rate: 0.00004, intervalHours: 8, nextAt: null },
+      { venue: 'okx', symbol: 'KAITO-USDT-SWAP', annualized: 0.45, rate: 0.0004, intervalHours: 8, nextAt: null },
+    ],
+  };
+  assert.equal(varScreenerNativeHref(baseItem), '#/native-spread/KAITOUSDT/variational/okx');
+  assert.equal(varScreenerNativeHref(baseItem, 'binance'), '#/native-spread/KAITOUSDT/binance/variational');
+  assert.equal(varScreenerNativeHref(baseItem, 'gate'), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, category: 'equity' }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, contractType: 'swap' }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, fundingIntervalS: 14400 }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: '1000PEPE', externalFunding: [{ venue: 'binance', symbol: '1000PEPEUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'CL' }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'LUNA' }), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'USDT' }), null);
+  // Empty externalFunding or null fundingAnnualized falls back safely; non-USDT pairs (e.g. BTCUSDC) are skipped
+  assert.equal(varScreenerNativeHref({ ...baseItem, externalFunding: [] }), '#/native-spread/KAITOUSDT/binance/variational');
+  assert.equal(varScreenerNativeHref({ ...baseItem, fundingAnnualized: null, externalFunding: [{ venue: 'bybit', symbol: 'KAITOUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), '#/native-spread/KAITOUSDT/bybit/variational');
+  assert.equal(varScreenerNativeHref({ ...baseItem, externalFunding: [{ venue: 'binance', symbol: 'KAITOUSDC', annualized: 0.9, rate: 0, intervalHours: 8, nextAt: null }] }, 'binance'), null);
+  assert.equal(nativePair('KAITOUSDT', 'binance', 'binance'), null);
+  assert.equal(nativePair('LUNAUSDT', 'binance', 'bybit'), null);
+  assert.equal(nativePair('USDTUSDT', 'binance', 'bybit'), null);
+});
+
+test('手动平仓与自动开平仓请求各自校验适用的参数', () => {
+  const form = { symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', quantity: '0.0250', mode: 'close', slippage: '10', open: '0.7', close: '-0.05', budget: '200', rounds: '2' };
+  assert.equal(makeNativeTicket(form).quantity, '0.025'); assert.equal(makeNativeTicket(form).automation, undefined);
   assert.deepEqual(makeNativeTicket({ ...form, mode: 'auto' }).automation, { openPercent: '0.7', closePercent: '-0.05', maxLegUsdt: '200', rounds: 2 });
   assert.throws(() => makeNativeTicket({ ...form, mode: 'auto', close: '0.7' }));
   for (const badSymbol of ['CLUSDT', 'BZUSDT', 'SKHYUSDT', 'SKHYNIXUSDT', 'XAUUSDT', 'ANTUSDT', 'BTCUSDC', 'USDT', 'ARB-USDT-SWAP', 'LUNAUSDT', '1000PEPEUSDT', '1000000MOGUSDT', '1MBABYDOGEUSDT']) {

@@ -10,9 +10,20 @@ export function isNativeBase(base: string): boolean {
 export function isNativeSymbol(symbol: string): boolean {
   return symbol.endsWith('USDT') && isNativeBase(symbol.slice(0, -4));
 }
+export const isDynamicNativeSymbol = isNativeSymbol;
 export function nativeBaseOf(symbol: string): string | null {
   return isNativeSymbol(symbol) ? symbol.slice(0, -4) : null;
 }
-export function nativeVenueSymbol(venue: string, base: string): string {
+export function normalizeNativeSymbol(raw: string): string | null {
+  let clean = raw.trim().toUpperCase();
+  if (!clean) return null;
+  if (clean.endsWith('-USDT-SWAP')) clean = clean.slice(0, -'-USDT-SWAP'.length) + 'USDT';
+  else if (clean.endsWith('-USD-PERP')) clean = clean.slice(0, -'-USD-PERP'.length) + 'USDT';
+  else if (!clean.endsWith('USDT') && NATIVE_BASE_PATTERN.test(clean)) clean = clean + 'USDT';
+  return isNativeSymbol(clean) ? clean : null;
+}
+export function nativeVenueSymbol(venue: string, baseOrSymbol: string): string {
+  const base = baseOrSymbol.endsWith('USDT') && baseOrSymbol.length > 4 ? baseOrSymbol.slice(0, -4) : baseOrSymbol;
+  if (venue === 'variational') return base;
   return venue === 'okx' ? base + '-USDT-SWAP' : base + 'USDT';
 }

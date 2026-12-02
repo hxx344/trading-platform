@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import {
   VARIATIONAL_ADDRESS_PATTERN, VARIATIONAL_EXPIRY_MARGIN_MS, extractVariationalAddress, refreshVariationalToken,
-  requestVariational, validateVariationalLlToken, variationalReasonNote, variationalTokenExpiry, type VariationalFetcher,
+  requestVariational, validateVariationalLlToken, variationalReasonNote, variationalTokenAddress, variationalTokenExpiry, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
 import { anySignal } from '../any-signal.mjs';
 
@@ -130,8 +130,24 @@ export async function writeVariationalSessionFile(file: string, next: Saved, exp
   } finally { await handle?.close().catch(() => undefined); await unlink(temporary).catch(() => undefined); }
 }
 
-export function createVariationalSession({ dir, fetcher, now = Date.now, log = line => process.stderr.write(`${line}\n`), timing = {} }: {
+export interface VariationalTradingCredentials {
+  token: string;
+  address: string | null;
+  rawAddress: string | null;
+  revision: number;
+  credentialVersion: number;
+  expiresAt: number;
+}
+
+export interface VariationalTradingView extends VariationalSessionView {
+  addressMasked: string | null;
+  credentialVersion: number;
+  canRemove: boolean;
+}
+
+export function createVariationalSession({ dir, fetcher, now = Date.now, log = line => process.stderr.write(`${line}\n`), timing = {}, initialEpoch = 0, beforeSave, onChange }: {
   dir: string; fetcher: VariationalFetcher; now?: () => number; log?: (line: string) => void; timing?: VariationalSessionTiming;
+  initialEpoch?: number; beforeSave?: (nextAddress: string | null, willChangeBinding: boolean) => void; onChange?: () => void;
 }) {
   const leadMs = timing.leadMs ?? VARIATIONAL_REFRESH_LEAD_MS;
   const windowMs = timing.windowMs ?? VARIATIONAL_REFRESH_WINDOW_MS;
@@ -147,6 +163,8 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   // The file's identity when last read or written, whether a valid file is currently present on disk (L207),
   // and whether the page's save is writing it (then it is not re-read).
   let seen = variationalFileIdentity(file), diskReady = Boolean(loaded.state.token) && !loaded.problem, saving = false, refreshProblem = '';
+  let credentialEpoch = diskReady ? Math.max(1, initialEpoch) : Math.max(0, initialEpoch);
+  let lastMeAddress: { token: string; address: string } | null = loaded.state.token && loaded.state.address ? { token: loaded.state.token, address: loaded.state.address } : null;
   // The last reader's verdict on the current revision ('' until one has been reported).
   let observation: '' | 'ready' | 'rejected' | 'unavailable' = '', observationReason = '';
   let llObservation: '' | 'rejected' | 'unavailable' = '', llObservationReason = '', lastLoggedLlFailure = '';
@@ -164,6 +182,11 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     backoffStep = 0; nextRefreshAt = 0; lastRejectedTriggerAt = -Infinity;
   };
 
+  const safeOnChange = (): void => {
+    try { onChange?.(); }
+    catch (error) { log(`行情监控：同步 Variational 账户状态失败（${(error as Error).message}）`); }
+  };
+
   /** Takes on a token written by someone else (the workbench import) once the file changed; a bad file leaves the current one. */
   const refresh = (): void => {
     if (saving) return;
@@ -172,20 +195,38 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     seen = current;
     const next = readVariationalSessionFile(file);
     if (next.problem || !next.state.token) {
+      const wasDiskReady = diskReady;
       diskReady = false;
       const reason = next.problem || 'Var token 文件已被删除，继续用内存中的 token。';
       if (reason !== refreshProblem) { refreshProblem = reason; log(`行情监控：${reason}`); }
+      if (wasDiskReady) safeOnChange();
       return;
     }
+    const prevRaw = diskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
     diskReady = true;
     refreshProblem = '';
     if (next.state.token === state.token && next.state.llToken === state.llToken && next.state.address === state.address) return;
     // Revisions key the readers' shared results: a different token never takes a revision this process has used (the import
     // writes 1 over a bad or deleted file, and may race a save to the same number).
     state = next.state.revision > state.revision ? next.state : { ...next.state, revision: state.revision + 1 };
+    const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
+    const bindingChanged = !prevRaw || !nextRaw || prevRaw !== nextRaw;
+    if (bindingChanged) credentialEpoch = Math.max(1, credentialEpoch + 1);
     problem = ''; observation = ''; observationReason = '';
     resetRefreshState();
     log(`行情监控：已载入数据目录中的 Var token（版本 ${state.revision}，声明到期 ${new Date(variationalTokenExpiry(state.token)).toISOString()}${state.llToken ? '，已启用自动续期' : ''}）`);
+    if (bindingChanged) safeOnChange();
+  };
+  const resolvedRawAddress = (): string | null => {
+    if (!state.token) return null;
+    if (state.address && VARIATIONAL_ADDRESS_PATTERN.test(state.address)) return state.address;
+    if (lastMeAddress && lastMeAddress.token === state.token && VARIATIONAL_ADDRESS_PATTERN.test(lastMeAddress.address)) return lastMeAddress.address;
+    return variationalTokenAddress(state.token);
+  };
+  const maskAddress = (address: string | null): string | null => {
+    if (!address) return null;
+    const lower = address.toLowerCase();
+    return lower.length > 10 ? `${lower.slice(0, 6)}…${lower.slice(-4)}` : lower;
   };
   const status = (): VariationalStatus => {
     if (!state.token) return 'missing';
@@ -350,9 +391,16 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
             }
             return { ok: false, rejected: false, message, reason: 'unavailable' };
           }
+          const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
           saving = false;
           state = next; problem = ''; if (rotatedToken) { observation = ''; observationReason = ''; } seen = written; diskReady = true; refreshProblem = '';
+          if (next.address && next.token) lastMeAddress = { token: next.token, address: next.address };
           resetRefreshState();
+          const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
+          if (prevRaw && nextRaw && prevRaw !== nextRaw) {
+            credentialEpoch = Math.max(1, credentialEpoch + 1);
+            safeOnChange();
+          }
           if (rotatedToken) {
             log(`行情监控：已自动续期 Var token（版本 ${next.revision}，声明到期 ${new Date(refreshed.expiresAt).toISOString()}）`);
           }
@@ -386,8 +434,44 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     });
   };
 
+  const tradingView = (): VariationalTradingView => {
+    const base = view();
+    const rawAddr = diskReady ? resolvedRawAddress() : null;
+    return {
+      ...base,
+      configured: diskReady && base.configured,
+      status: !diskReady && state.token ? 'missing' : base.status,
+      addressMasked: maskAddress(rawAddr),
+      credentialVersion: diskReady ? Math.max(1, credentialEpoch) : Math.max(0, credentialEpoch),
+      canRemove: diskReady || Boolean(state.token),
+    };
+  };
+
   return {
     view,
+    tradingView,
+    /** L207-strict trading credentials: always checks diskReady so file deletion or removal immediately revokes trading. */
+    tradingCredentials(): VariationalTradingCredentials | null {
+      refresh();
+      if (!diskReady || !state.token) return null;
+      const expiry = variationalTokenExpiry(state.token);
+      if (expiry <= now() + VARIATIONAL_EXPIRY_MARGIN_MS || observation === 'rejected') return null;
+      const rawAddress = resolvedRawAddress();
+      return {
+        token: state.token,
+        address: rawAddress ? rawAddress.toLowerCase() : null,
+        rawAddress,
+        revision: state.revision,
+        credentialVersion: Math.max(1, credentialEpoch),
+        expiresAt: expiry,
+      };
+    },
+    noteAddress(token: string, address: string): void {
+      if (state.token === token && VARIATIONAL_ADDRESS_PATTERN.test(address)) {
+        lastMeAddress = { token, address };
+        onChange?.();
+      }
+    },
     /** The token a reader may use now (null when missing, expired or rejected) and the revision it belongs to. */
     current(): { token: string | null; revision: number; status: VariationalStatus } {
       refresh();
@@ -435,10 +519,15 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           const confirmed = (result as { token?: unknown } | null)?.token;
           if (variationalTokenExpiry(confirmed) <= now() || variationalTokenExpiry(token) <= now() + VARIATIONAL_EXPIRY_MARGIN_MS) throw new Error();
         } catch { throw new ContractError(400, 'session_rejected', 'Variational 未确认有效会话，请重新获取 Var token。原配置未修改。'); }
+        const verifiedAddress = extractVariationalAddress(result, token);
+        const prevRaw = diskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
+        const nextNorm = verifiedAddress ? verifiedAddress.toLowerCase() : null;
+        const willChangeBinding = !prevRaw || !nextNorm || prevRaw !== nextNorm;
+        beforeSave?.(nextNorm, willChangeBinding);
         // An import that landed while Variational was asked is overwritten by this explicit save, under a later revision.
         refresh();
         const nowIso = new Date(now()).toISOString();
-        const address = llToken ? (extractVariationalAddress(result, token) ?? undefined) : undefined;
+        const address = llToken ? (verifiedAddress ?? undefined) : undefined;
         const next: Saved = compactSaved({
           version: 1,
           revision: Math.max(previous.revision, state.revision) + 1,
@@ -452,10 +541,46 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         catch { throw new ContractError(503, 'session_unsaved', 'Var token 保存失败，原配置已保留；请检查数据目录权限和磁盘空间。'); }
         finally { saving = false; }
         state = next; problem = ''; observation = ''; observationReason = ''; seen = written; diskReady = true; refreshProblem = '';
+        lastMeAddress = verifiedAddress ? { token: token as string, address: verifiedAddress } : null;
+        if (willChangeBinding) credentialEpoch = Math.max(1, credentialEpoch + 1);
         resetRefreshState();
         wake();
+        if (willChangeBinding) onChange?.();
         log(`行情监控：已更新 Var token（版本 ${next.revision}，声明到期 ${new Date(expiry).toISOString()}${llToken ? '，已启用自动续期' : ''}）`);
         return view();
+      });
+      queue = operation.catch(() => undefined);
+      return operation;
+    },
+    /** Removes the saved Var token file from disk and clears in-memory trading & monitor credentials (L207). */
+    remove(input: unknown): Promise<VariationalTradingView> {
+      const operation = queue.then(async () => {
+        refresh();
+        const body = input as { revision?: unknown } | null;
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'revision') || !Number.isSafeInteger(body.revision) || (body.revision as number) < 0) {
+          throw new ContractError(400, 'invalid_session', '请提供有效配置版本号。');
+        }
+        if (body.revision !== state.revision) {
+          throw new ContractError(409, 'session_conflict', 'Var token 已被另一页面更新，请先刷新配置后再试。');
+        }
+        saving = true;
+        try {
+          try { await unlink(file); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new ContractError(503, 'session_unsaved', 'Var token 移除失败，请检查数据目录权限。');
+          }
+          state = { version: 1, revision: state.revision + 1, token: '', updatedAt: null };
+          problem = ''; refreshProblem = ''; observation = ''; observationReason = '';
+          seen = ''; diskReady = false; lastMeAddress = null;
+          credentialEpoch = Math.max(1, credentialEpoch + 1);
+          resetRefreshState();
+          wake();
+          onChange?.();
+          log('行情监控：已移除 Var token');
+          return tradingView();
+        } finally {
+          saving = false;
+        }
       });
       queue = operation.catch(() => undefined);
       return operation;

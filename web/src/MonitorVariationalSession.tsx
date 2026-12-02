@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from './api.ts';
+import { useDialogGuard } from './AppDialog.tsx';
 import { utc } from './MonitorFundingHistory.tsx';
 import {
   AUTO_REFRESH_LABELS, SESSION_STATUS_LABELS, VARIATIONAL_SESSION_ENDPOINT, VARIATIONAL_SESSION_REFRESH_ENDPOINT,
@@ -10,11 +11,34 @@ import {
 // (8470785). Changed: times are UTC like the rest of this page; reads, saves and manual refreshes go through api() (POST with
 // the page request header); a 401 hands over to the login page. Both vr-token and optional vr-ll-token stay in password fields only:
 // never in React state, browser storage or the URL, and both fields are cleared after a save and when the form closes.
-type Props = { id: string; now: number; onClose: () => void; onSaved: () => void; onExpired: () => void };
+export type VariationalSessionEndpoints = { session: string; refresh: string; remove?: string };
+type Props = {
+  id: string;
+  now: number;
+  onClose: () => void;
+  onSaved: () => void;
+  onExpired: () => void;
+  endpoints?: VariationalSessionEndpoints;
+  allowRemove?: boolean;
+  title?: string;
+  helpText?: string;
+  onRemoved?: () => void;
+};
 
-export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }: Props) {
+export function VariationalSessionForm({
+  id,
+  now,
+  onClose,
+  onSaved,
+  onExpired,
+  endpoints = { session: VARIATIONAL_SESSION_ENDPOINT, refresh: VARIATIONAL_SESSION_REFRESH_ENDPOINT },
+  allowRemove = false,
+  title = '更新 Var token',
+  helpText = '公开价格和资金费无需 token。需要认证报价时，从已登录 Variational 的浏览器 Cookie 分别复制 vr-token 与（可选）vr-ll-token 的值，均不要粘贴整段 Cookie；填了 vr-ll-token 后后台会在到期前自动续期，留空则关闭自动续期。',
+  onRemoved,
+}: Props) {
   const [view, setView] = useState<SessionView | null>(null);
-  const [busy, setBusy] = useState<'loading' | 'saving' | 'refreshing' | null>('loading');
+  const [busy, setBusy] = useState<'loading' | 'saving' | 'refreshing' | 'removing' | null>('loading');
   const [hasToken, setHasToken] = useState(false);
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
@@ -22,11 +46,18 @@ export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }:
   const input = useRef<HTMLInputElement | null>(null);
   const llInput = useRef<HTMLInputElement | null>(null);
   const pending = useRef<AbortController | null>(null);
+  const callbacks = useRef({ onClose, onSaved, onExpired, onRemoved });
+  callbacks.current = { onClose, onSaved, onExpired, onRemoved };
+  const dialog = useDialogGuard();
 
-  async function run(kind: 'loading' | 'saving' | 'refreshing', body?: unknown) {
+  const run = useCallback(async (kind: 'loading' | 'saving' | 'refreshing' | 'removing', body?: unknown) => {
     const controller = new AbortController(); pending.current = controller;
     setBusy(kind); setError(''); setSuccessMessage('');
-    const endpoint = kind === 'refreshing' ? VARIATIONAL_SESSION_REFRESH_ENDPOINT : VARIATIONAL_SESSION_ENDPOINT;
+    const endpoint = kind === 'refreshing'
+      ? endpoints.refresh
+      : kind === 'removing'
+        ? (endpoints.remove ?? endpoints.session)
+        : endpoints.session;
     try {
       const raw = await api<unknown>(endpoint, { signal: controller.signal, timeoutMs: kind === 'loading' ? 12_000 : 20_000, ...(body === undefined ? {} : { body }) });
       if (controller.signal.aborted) return;
@@ -34,26 +65,33 @@ export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }:
         const { view: nextView, rotated } = parseRefreshReply(raw);
         setView(nextView); setNeedsReload(false);
         setSuccessMessage(rotated
-          ? '已续期 Var token，后台会在下一轮采集时自动使用，通常在 15 秒内更新，无需重启。'
+          ? '已续期 Var token，新会话会立即用于 Variational 报价与下单。'
           : '续期接口正常，当前 token 尚未进入换发窗口，到期前后台将自动续期。');
-        if (rotated) onSaved();
+        if (rotated) callbacks.current.onSaved();
         return;
       }
       const data = parseSessionView(raw);
       if (kind === 'saving') {
         if (!data.available || !data.configured) throw new Error('保存结果未确认');
         setSuccessMessage(data.autoRefresh.configured
-          ? '已保存并启用自动续期，后台会在下一轮采集时自动使用，通常在 15 秒内更新，无需重启。'
-          : '已保存，后台会在下一轮采集时自动使用，通常在 15 秒内更新，无需重启。');
+          ? '已保存并启用自动续期，Variational 认证报价与交易绑定已同步。'
+          : '已保存 Var token，Variational 认证报价与交易绑定已同步。');
         setHasToken(false);
         if (input.current) input.current.value = '';
         if (llInput.current) llInput.current.value = '';
-        onSaved();
+        callbacks.current.onSaved();
+      } else if (kind === 'removing') {
+        setSuccessMessage('已移除本地 Var token，并解除 Variational 交易凭证缓存。');
+        setHasToken(false);
+        if (input.current) input.current.value = '';
+        if (llInput.current) llInput.current.value = '';
+        callbacks.current.onRemoved?.();
+        callbacks.current.onSaved();
       }
       setView(data); setNeedsReload(false);
     } catch (reason) {
       if (controller.signal.aborted) return;
-      if (reason instanceof ApiError && reason.status === 401) { onExpired(); return; }
+      if (reason instanceof ApiError && reason.status === 401) { callbacks.current.onExpired(); return; }
       if (kind === 'loading') { setError('配置读取失败，请刷新配置后重试。'); setNeedsReload(true); return; }
       const failure = saveFailure(reason);
       setError(failure.message);
@@ -61,12 +99,12 @@ export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }:
     } finally {
       if (!controller.signal.aborted && pending.current === controller) { pending.current = null; setBusy(null); }
     }
-  }
+  }, [endpoints.refresh, endpoints.remove, endpoints.session]);
 
   useEffect(() => {
     const field = input.current, llField = llInput.current;
     void run('loading');
-    const hide = () => { if (document.hidden) onClose(); };
+    const hide = () => { if (document.hidden) callbacks.current.onClose(); };
     document.addEventListener('visibilitychange', hide);
     return () => {
       pending.current?.abort(); pending.current = null;
@@ -74,8 +112,8 @@ export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }:
       if (llField) llField.value = '';
       document.removeEventListener('visibilitychange', hide);
     };
-    // Read once when the form opens; run() only sets this form's state.
-  }, [onClose]);
+    // Read once when the form mounts or endpoint paths change; callbacks stay in refs so parent polling cannot reset the form.
+  }, [run]);
 
   const reload = () => { if (!pending.current && !document.hidden) void run('loading'); };
   const save = () => {
@@ -89,13 +127,25 @@ export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }:
     if (pending.current || document.hidden || !view?.available || !view.autoRefresh.configured || needsReload) return;
     void run('refreshing', { revision: view.revision });
   };
+  const removeToken = async () => {
+    if (pending.current || document.hidden || !view?.available || !endpoints.remove || needsReload) return;
+    if (!await dialog.confirm('移除后将立即删除本地凭证并取消 Variational 交易绑定；若有在途 Variational 任务，将转为人工处理。确认移除当前 Var token？', {
+      title: '移除 Variational 会话',
+      confirmLabel: '确认移除',
+      tone: 'danger',
+    })) return;
+    if (!dialog.isAlive() || pending.current || document.hidden) return;
+    void run('removing', { revision: view.revision });
+  };
 
   const status = view ? shownStatus(view, now) : null;
+  const removable = Boolean(allowRemove && endpoints.remove && view?.available && (view.configured || view.canRemove));
   return <section id={id} className="variational-session" aria-labelledby={`${id}-heading`}>
-    <div className="variational-session-heading"><div><h3 id={`${id}-heading`}>更新 Var token</h3><p id={`${id}-help`}>公开价格和资金费无需 token。需要认证报价时，从已登录 Variational 的浏览器 Cookie 分别复制 vr-token 与（可选）vr-ll-token 的值，均不要粘贴整段 Cookie；填了 vr-ll-token 后后台会在到期前自动续期，留空则关闭自动续期。</p></div><button type="button" className="variational-session-close" onClick={onClose} aria-label="收起 Var token 表单">收起</button></div>
+    <div className="variational-session-heading"><div><h3 id={`${id}-heading`}>{title}</h3><p id={`${id}-help`}>{helpText}</p></div><button type="button" className="variational-session-close" onClick={onClose} aria-label="收起 Var token 表单">收起</button></div>
     <div className="variational-session-status" aria-live="polite">
       {view && status ? <>
         <p>{view.available ? SESSION_STATUS_LABELS[status] : '当前环境无法更新会话'}</p>
+        {view.addressMasked ? <p>当前绑定钱包：<span className="mono">{view.addressMasked}</span></p> : null}
         {view.configured ? <p>{view.expiresAt ? `token 声明到期时间：${utc(view.expiresAt)}` : '到期时间未知'}{view.updatedAt ? `；最近保存：${utc(view.updatedAt)}` : ''}</p> : null}
         {view.configured || view.autoRefresh.configured ? <p>自动续期：{AUTO_REFRESH_LABELS[view.autoRefresh.status]}{view.autoRefresh.lastRefreshedAt ? `；最近续期：${utc(view.autoRefresh.lastRefreshedAt)}` : ''}{view.autoRefresh.expiresAt ? `；vr-ll-token 到期：${utc(view.autoRefresh.expiresAt)}` : ''}</p> : null}
         {view.error ? <p className="variational-session-warning">{view.error}</p> : null}
@@ -115,6 +165,7 @@ export function VariationalSessionForm({ id, now, onClose, onSaved, onExpired }:
         <button type="submit" disabled={busy !== null || !view?.available || !hasToken || needsReload}>{busy === 'saving' ? '保存中…' : '保存 token'}</button>
         {view?.autoRefresh.configured ? <button type="button" className="variational-session-reload" disabled={busy !== null || !view?.available || needsReload} onClick={refreshNow}>{busy === 'refreshing' ? '续期中…' : '立即续期'}</button> : null}
         <button type="button" className="variational-session-reload" disabled={busy !== null} onClick={reload}>{busy === 'loading' ? '读取中…' : '刷新配置'}</button>
+        {removable ? <button type="button" className="button danger variational-session-remove" disabled={busy !== null || needsReload} onClick={() => void removeToken()}>{busy === 'removing' ? '移除中…' : '移除 token'}</button> : null}
       </div>
     </form>
     {error ? <p className="variational-session-warning" role="alert">{error}</p> : null}

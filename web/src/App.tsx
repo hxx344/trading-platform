@@ -123,7 +123,7 @@ export function App() {
     if (state.modules.varScreener) available.add('var-screener');
     if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
     if (state.modules.asset) available.add('positions');
-    if (state.modules.nativeSpread || state.modules.oil || state.monitor?.perpetual) available.add('native-spread');
+    if (state.modules.nativeSpread || state.modules.oil || state.modules.varScreener || state.monitor?.perpetual) available.add('native-spread');
     if (state.monitor !== null) available.add('monitor');
   }
   const current = entryOf(route), crumb = breadcrumbOf(route);
@@ -179,7 +179,7 @@ export function App() {
       case 'varlighter': return <VarLighterPage tab={route.tab} symbol={route.symbol} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
-      case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} onExpired={onExpired} />;
+      case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'crossex': return <CrossexPage tab={route.tab} onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;

@@ -9,7 +9,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
   const cases: [string, NavEntry, string][] = [
     ['', 'pairs', '策略与风险'], ['#/', 'pairs', '策略与风险'], ['#/pair/xau', 'pairs', '策略与风险'], ['#/pair/', 'pairs', '策略与风险'],
     ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
-    ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'],
+    ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'], ['#/native-spread/KAITOUSDT/binance/variational', 'native-spread', '交易中心'],
     ['#/crossex', 'crossex', '交易中心'], ['#/crossex/trade', 'crossex', '交易中心'], ['#/crossex/hedge', 'crossex', '交易中心'],
     ['#/crossex/orders', 'crossex', '交易中心'], ['#/crossex/settings', 'crossex', '交易中心'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],

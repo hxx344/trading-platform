@@ -7,6 +7,11 @@ import { ApiError } from './api.ts';
 
 export const VARIATIONAL_SESSION_ENDPOINT = '/api/monitor/oil/exchanges/variational/session';
 export const VARIATIONAL_SESSION_REFRESH_ENDPOINT = '/api/monitor/oil/exchanges/variational/session/refresh';
+export const NATIVE_VAR_SESSION_ENDPOINTS = {
+  session: '/api/native-spread/var-session',
+  refresh: '/api/native-spread/var-session/refresh',
+  remove: '/api/native-spread/var-session/remove',
+} as const;
 export type SessionStatus = 'missing' | 'ready' | 'expired' | 'rejected' | 'unavailable';
 export type AutoRefreshStatus = 'disabled' | 'ready' | 'rejected' | 'unavailable';
 export type AutoRefreshView = {
@@ -15,6 +20,8 @@ export type AutoRefreshView = {
 export type SessionView = {
   available: boolean; configured: boolean; revision: number; expiresAt: string | null; updatedAt: string | null; status: SessionStatus; error: string;
   autoRefresh: AutoRefreshView;
+  addressMasked?: string | null;
+  canRemove?: boolean;
 };
 
 export const SESSION_STATUS_LABELS: Record<SessionStatus, string> = { missing: '尚未配置', ready: '已配置 · 有效性以后台采集结果为准', expired: '已过期，请更新 token', rejected: '会话已失效，请更新 token', unavailable: '认证行情暂不可用' };
@@ -45,7 +52,18 @@ function parseAutoRefreshView(value: unknown): AutoRefreshView {
 export function parseSessionView(value: unknown): SessionView {
   const data = value as Partial<SessionView> | null;
   if (!data || typeof data !== 'object' || typeof data.available !== 'boolean' || typeof data.configured !== 'boolean' || !Number.isSafeInteger(data.revision) || Number(data.revision) < 0 || !isOptionalDate(data.expiresAt) || !isOptionalDate(data.updatedAt) || typeof data.status !== 'string' || !Object.hasOwn(SESSION_STATUS_LABELS, data.status) || typeof data.error !== 'string') throw new Error('配置返回格式不正确，请刷新配置。');
-  return { available: data.available, configured: data.configured, revision: data.revision!, expiresAt: data.expiresAt!, updatedAt: data.updatedAt!, status: data.status, error: data.error, autoRefresh: parseAutoRefreshView(data.autoRefresh) };
+  return {
+    available: data.available,
+    configured: data.configured,
+    revision: data.revision!,
+    expiresAt: data.expiresAt!,
+    updatedAt: data.updatedAt!,
+    status: data.status,
+    error: data.error,
+    autoRefresh: parseAutoRefreshView(data.autoRefresh),
+    ...(typeof data.addressMasked === 'string' || data.addressMasked === null ? { addressMasked: data.addressMasked } : {}),
+    ...(typeof data.canRemove === 'boolean' ? { canRemove: data.canRemove } : {}),
+  };
 }
 
 export function parseRefreshReply(value: unknown): { view: SessionView; rotated: boolean } {
@@ -68,7 +86,7 @@ export function saveFailure(error: unknown): { message: string; reload: boolean 
   // The service always answers a refused save with a code; an answer without one (a gateway's 502 / 504 page) says nothing
   // about whether the save went through.
   if (error instanceof ApiError && error.code) {
-    if (error.status === 409) return { message: '配置已被其他页面更新，请先刷新配置，再确认后保存。', reload: true };
+    if (error.status === 409 && error.code === 'session_conflict') return { message: '配置已被其他页面更新，请先刷新配置，再确认后保存。', reload: true };
     return { message: error.message || '保存失败，请稍后重试。', reload: false };
   }
   // No answer (timeout, network), a gateway's answer, or one that cannot be checked: the outcome is unknown.

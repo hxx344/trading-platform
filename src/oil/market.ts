@@ -4,7 +4,7 @@
 // O7: a leg whose book the market monitor's collector pushed within the last round is taken from there (src/oil/pushed.ts);
 // the other legs are read over REST as before. Each book says which (`source`).
 import { sub } from '../decimal.ts';
-import { OIL_SYMBOLS, VENUES, VENUE_NAMES, accountKey, checkQuoteFresh, parseAccountSnapshot, parseQuote, positionOf, type AccountBinding, type Venue } from '../contracts.ts';
+import { CEX_VENUES, OIL_SYMBOLS, VENUE_NAMES, accountKey, checkQuoteFresh, parseAccountSnapshot, parseQuote, positionOf, type AccountBinding, type Venue } from '../contracts.ts';
 import { QUOTE_FUTURE_MS, QUOTE_MAX_AGE_MS } from './rules.ts';
 import type { VenueConnector } from '../connector.ts';
 import type { PushedBook, PushedBooks } from './pushed.ts';
@@ -137,7 +137,7 @@ export function createMarketReader({ connectors, accounts, symbols, now = Date.n
    * firstOverSecond = first bid − second ask (sell on the first, buy on the second), secondOverFirst the other way.
    */
   const crossExchange = () => {
-    const configured = VENUES.filter(venue => venues.includes(venue));
+    const configured = CEX_VENUES.filter(venue => venues.includes(venue));
     const pairs = configured.flatMap((first, index) => configured.slice(index + 1).map(second => [first, second] as const));
     const spread = (high: BookSlot, low: BookSlot) => high.bid !== null && low.ask !== null ? sub(high.bid, low.ask) : null;
     return pairs.flatMap(([first, second]) => symbols.map(symbol => {

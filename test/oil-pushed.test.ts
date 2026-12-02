@@ -191,7 +191,7 @@ test('读取器（独立行情服务）：推送盘口过了 3 秒而采集器�
   clock.now += 1_000;
   assert.equal(plainBz().error, lost);
   // A lookup that throws counts as a source that no longer holds the leg.
-  const throwing = Object.assign((venue: 'binance' | 'bybit' | 'okx', symbol: string) => source(venue, symbol), { live: () => { throw new Error('采集器异常'); } });
+  const throwing = Object.assign((venue: Parameters<typeof source>[0], symbol: string) => source(venue, symbol), { live: () => { throw new Error('采集器异常'); } });
   const guarded = createOilMarket({ connectors: [rest.connector] as never, accounts: [], now: () => clock.now, pushed: throwing, marketEpoch: () => epoch });
   books['binance:BZUSDT'] = at({ at: clock.now - 100 });
   await guarded.refreshQuotes();

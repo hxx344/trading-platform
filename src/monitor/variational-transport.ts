@@ -9,13 +9,51 @@ import { VARIATIONAL_ORIGIN, VARIATIONAL_USER_AGENT, type VariationalFetcher } f
 
 export const VARIATIONAL_HELPER = fileURLToPath(new URL('../../scripts/variational-request.py', import.meta.url));
 const ORIGIN = VARIATIONAL_ORIGIN;
-const PATHS = new Map([
+const STATIC_PATHS = new Map<string, 'GET' | 'POST'>([
   ['/api/me', 'GET'],
   ['/api/quotes/indicative', 'POST'],
   ['/api/auth/refresh', 'POST'],
-  ['/api/funding/v2?underlying=BZ&instrument_type=perpetual_rwa_future', 'GET'],
-  ['/api/funding/v2?underlying=CL&instrument_type=perpetual_rwa_future', 'GET'],
+  ['/api/positions', 'GET'],
+  ['/api/orders/new/market', 'POST'],
 ]);
+const UNDERLYING = /^[A-Z0-9]{1,16}$/;
+const ORDERS_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const QUOTE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const STATUS_WORD = /^[a-z_]{1,32}$/;
+
+function resolveAllowedPath(pathWithQuery: string): { method: 'GET' | 'POST'; path: string; isPublicFunding: boolean } | null {
+  const staticMethod = STATIC_PATHS.get(pathWithQuery);
+  if (staticMethod) return { method: staticMethod, path: pathWithQuery, isPublicFunding: false };
+  const qIndex = pathWithQuery.indexOf('?');
+  const pathname = qIndex < 0 ? pathWithQuery : pathWithQuery.slice(0, qIndex);
+  const query = qIndex < 0 ? '' : pathWithQuery.slice(qIndex + 1);
+  if (pathname === '/api/funding/v2' && query) {
+    const params = new URLSearchParams(query);
+    if (params.size !== 2) return null;
+    const underlying = params.get('underlying'), instType = params.get('instrument_type');
+    if (!underlying || !UNDERLYING.test(underlying)) return null;
+    if (instType !== 'perpetual_rwa_future' && instType !== 'perpetual_future') return null;
+    if (pathWithQuery !== `/api/funding/v2?underlying=${underlying}&instrument_type=${instType}`) return null;
+    return { method: 'GET', path: pathWithQuery, isPublicFunding: true };
+  }
+  if (pathname === '/api/orders/v2') {
+    if (!query) return { method: 'GET', path: pathname, isPublicFunding: false };
+    const params = new URLSearchParams(query), seen = new Set<string>();
+    for (const [k, v] of params) {
+      if (seen.has(k)) return null;
+      seen.add(k);
+      if (k === 'rfq_id' || k === 'order_id') { if (!ORDERS_ID.test(v)) return null; }
+      else if (k === 'underlying') { if (!UNDERLYING.test(v)) return null; }
+      else if (k === 'status' || k === 'order_by') { if (!STATUS_WORD.test(v)) return null; }
+      else if (k === 'order') { if (v !== 'asc' && v !== 'desc') return null; }
+      else if (k === 'limit') { if (!/^(?:[1-9]\d?|100)$/.test(v)) return null; }
+      else if (k === 'offset') { if (!/^(?:0|[1-9]\d{0,4})$/.test(v)) return null; }
+      else return null;
+    }
+    return { method: 'GET', path: pathWithQuery, isPublicFunding: false };
+  }
+  return null;
+}
 const HEADER_NAMES = new Set(['accept', 'user-agent', 'cache-control', 'referer', 'content-type', 'cookie', 'origin', 'vr-connected-address']);
 const RESPONSE_HEADERS = new Set(['content-type', 'x-omni-auth', 'cf-mitigated']);
 const MAX_BODY_BYTES = 2_000_000, MAX_STDOUT_BYTES = 3_000_000, MAX_STDERR_BYTES = 16_384;
@@ -76,7 +114,6 @@ function validateRefreshCookie(cookie: string | null, connectedAddress: string |
  * The only instruments an indicative quote may name, rebuilt field by field (scripts/variational-request.py checks again):
  * the oil pair as before (M-3d), and since v0.82.0 the three shapes the Var/Lighter module quotes (docs/varlighter.md 第 3 节).
  */
-const UNDERLYING = /^[A-Z0-9]{1,16}$/;
 function indicativeInstrument(definition: unknown): Record<string, string | number> {
   if (!plainObject(definition) || typeof definition.underlying !== 'string' || !UNDERLYING.test(definition.underlying) || definition.settlement_asset !== 'USDC') throw invalid();
   if (definition.instrument_type === 'perpetual_rwa_future' && sameKeys(definition, ['underlying', 'instrument_type', 'settlement_asset', 'kind']) && (definition.kind === 'commodity' || definition.kind === 'equity')) {
@@ -93,23 +130,36 @@ function indicativeQty(qty: unknown): string {
   return qty;
 }
 
+function marketOrderBody(submitted: unknown): { quote_id: string; side: 'buy' | 'sell'; max_slippage: number; is_reduce_only: boolean } {
+  if (!sameKeys(submitted, ['quote_id', 'side', 'max_slippage', 'is_reduce_only'])) throw invalid();
+  const { quote_id, side, max_slippage, is_reduce_only } = submitted;
+  if (typeof quote_id !== 'string' || !QUOTE_ID.test(quote_id)) throw invalid();
+  if (side !== 'buy' && side !== 'sell') throw invalid();
+  if (typeof max_slippage !== 'number' || !Number.isFinite(max_slippage) || max_slippage <= 0 || max_slippage > 0.1) throw invalid();
+  if (typeof is_reduce_only !== 'boolean') throw invalid();
+  return { quote_id, side, max_slippage, is_reduce_only };
+}
+
 function requestPayload(input: string, init: RequestInit): { payload: string; allowSetCookies: boolean } {
   try {
-    const url = new URL(input), path = url.pathname + url.search, method = PATHS.get(path);
-    if (url.origin !== ORIGIN || url.username || url.password || url.hash || !method || (init.method !== undefined && String(init.method).toUpperCase() !== method)) throw invalid();
+    const url = new URL(input), rawPath = url.pathname + url.search, resolved = resolveAllowedPath(rawPath);
+    if (url.origin !== ORIGIN || url.username || url.password || url.hash || !resolved || (init.method !== undefined && String(init.method).toUpperCase() !== resolved.method)) throw invalid();
     if (init.redirect !== undefined && init.redirect !== 'error') throw invalid();
-    const isRefresh = path === '/api/auth/refresh';
+    const { method, path, isPublicFunding } = resolved;
+    const isRefresh = path === '/api/auth/refresh', isOrder = path === '/api/orders/new/market';
+    const allowContextHeaders = !isPublicFunding && url.pathname !== '/api/me';
     const incoming = new Headers(init.headers);
     for (const [name, value] of incoming) {
       if (!HEADER_NAMES.has(name) || !/^[\x20-\x7e]*$/.test(value) || value.length > (name === 'cookie' ? (isRefresh ? 16_384 : 8201) : 1024)) throw invalid();
-      if (!isRefresh && (name === 'origin' || name === 'vr-connected-address')) throw invalid();
+      if ((name === 'origin' || name === 'vr-connected-address') && (isRefresh ? false : !allowContextHeaders)) throw invalid();
     }
-    for (const [name, expected] of [['accept', 'application/json'], ['content-type', 'application/json'], ['cache-control', 'no-cache'], ['referer', `${ORIGIN}/`], ...(isRefresh ? [['origin', ORIGIN]] as const : [])] as const) {
+    for (const [name, expected] of [['accept', 'application/json'], ['content-type', 'application/json'], ['cache-control', 'no-cache'], ['referer', `${ORIGIN}/`], ['origin', ORIGIN]] as const) {
       if (incoming.has(name) && incoming.get(name) !== expected) throw invalid();
     }
     const cookie = incoming.get('cookie');
     const connectedAddress = incoming.get('vr-connected-address');
-    const authenticated = path === '/api/me' || path === '/api/quotes/indicative';
+    if (connectedAddress !== null && !EVM_ADDRESS.test(connectedAddress)) throw invalid();
+    const authenticated = !isPublicFunding && !isRefresh;
     if (isRefresh) {
       if (!validateRefreshCookie(cookie, connectedAddress)) throw invalid();
     } else if (authenticated ? !jwtCookie(cookie) : cookie !== null) {
@@ -117,17 +167,23 @@ function requestPayload(input: string, init: RequestInit): { payload: string; al
     }
     const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT, 'Cache-Control': 'no-cache', Referer: `${ORIGIN}/` };
     if (cookie !== null) headers.Cookie = cookie;
+    if ((isRefresh || isOrder || incoming.has('origin')) && allowContextHeaders) headers.Origin = ORIGIN;
+    if (connectedAddress !== null) headers['Vr-Connected-Address'] = connectedAddress;
     let body: unknown = null;
     if (isRefresh) {
       if (init.body !== undefined && init.body !== null) throw invalid();
       headers.Origin = ORIGIN;
       headers['Content-Type'] = 'application/json';
-      if (connectedAddress !== null) headers['Vr-Connected-Address'] = connectedAddress;
     } else if (method === 'POST') {
       if (typeof init.body !== 'string' || Buffer.byteLength(init.body) > 16_384) throw invalid();
       const submitted: unknown = JSON.parse(init.body);
-      if (!sameKeys(submitted, ['instrument', 'qty'])) throw invalid();
-      body = { instrument: indicativeInstrument(submitted.instrument), qty: indicativeQty(submitted.qty) };
+      if (path === '/api/orders/new/market') {
+        body = marketOrderBody(submitted);
+        headers.Origin = ORIGIN;
+      } else {
+        if (!sameKeys(submitted, ['instrument', 'qty'])) throw invalid();
+        body = { instrument: indicativeInstrument(submitted.instrument), qty: indicativeQty(submitted.qty) };
+      }
       headers['Content-Type'] = 'application/json';
     } else if (init.body !== undefined && init.body !== null) throw invalid();
     return { payload: JSON.stringify({ url: `${ORIGIN}${path}`, method, headers, body }), allowSetCookies: isRefresh };

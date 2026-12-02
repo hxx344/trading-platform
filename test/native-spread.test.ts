@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { SIM_ACCOUNTS } from '../src/simulation.ts';
-import { meetsThreshold, type NativeTicket } from '../src/native-spread/model.ts';
+import { createExecutor } from '../src/executor.ts';
+import { createVariationalConnector } from '../src/live/variational.ts';
+import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
+import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
+import { openStore } from '../src/store.ts';
+import { meetsThreshold, parseNativeTicket, type NativeTicket } from '../src/native-spread/model.ts';
+import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../src/native-spread/symbols.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
@@ -15,6 +22,7 @@ import { isNativeSymbol } from '../src/native-spread/symbols.ts';
 import * as bn from './live-fake-binance.ts';
 import * as by from './live-fake-bybit.ts';
 import * as ok from './live-fake-okx.ts';
+import { fakeVariationalToken } from './monitor-fake.ts';
 
 const manual: NativeTicket = { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 };
 const auto = { ...manual, automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' } };
@@ -491,4 +499,300 @@ test('cacheBounded 优先清理过期条目并按 LRU 淘汰非 pin 键且永不
   cacheBounded(cache, 'OLD_LIVE', { value: 'old2', expiresAt: 350 }, 100, pinned, 4);
   cacheBounded(cache, 'LATEST', { value: 'latest', expiresAt: 350 }, 100, pinned, 4);
   assert.deepEqual([...cache.keys()], ['PIN1', 'PIN_EXPIRED', 'OLD_LIVE', 'LATEST']);
+});
+
+test('动态 1:1 加密合约筛选与拒绝倍数合约/大宗/海力士/ANT/LUNA/USDT', () => {
+  for (const okSym of ['BTCUSDT', 'ETHUSDT', 'KAITOUSDT', 'SUIUSDT', 'SOLUSDT']) {
+    assert.equal(isDynamicNativeSymbol(okSym), true, okSym);
+  }
+  assert.equal(normalizeNativeSymbol('kaito'), 'KAITOUSDT');
+  assert.equal(normalizeNativeSymbol('KAITO-USDT-SWAP'), 'KAITOUSDT');
+  assert.equal(normalizeNativeSymbol('KAITO-USD-PERP'), 'KAITOUSDT');
+  for (const bad of ['1000PEPEUSDT', '1MBABYDOGEUSDT', '1000000MOGUSDT', 'CLUSDT', 'BZUSDT', 'SKHYUSDT', 'SKHYNIXUSDT', 'XAUUSDT', 'ANTUSDT', 'LUNAUSDT', 'USDT']) {
+    assert.equal(isDynamicNativeSymbol(bad), false, bad);
+    assert.throws(() => parseNativeTicket({ ...manual, symbol: bad }));
+  }
+});
+
+test('Variational 原生连接器：首腿与对冲开平、动态币种、未知单转 attention 不查无重发、移除立即撤销凭据', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-var-native-'));
+  let now = Date.UTC(2026, 11, 1, 8, 0, 0);
+  const addr = '0x111122223333444455556666777788889999aaaa';
+  const token1 = fakeVariationalToken(now + 3_600_000, 'v1', addr);
+  const token2 = fakeVariationalToken(now + 7_200_000, 'v2', addr);
+  const llToken = 'll-refresh-token-1234567890abcdefghijklm';
+  let marketCalls = 0;
+  let forceUncertain = false;
+  let lastOrderId = 0;
+  const positions: { underlying: string; qty: string }[] = [];
+
+  const varFetch = async (url: string, init: RequestInit = {}) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/api/me') {
+      return new Response(JSON.stringify({ token: token1, address: addr }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.pathname === '/api/auth/refresh') {
+      return new Response(JSON.stringify({ token: token2 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'set-cookie': `vr-token=${token2}; Path=/; HttpOnly` },
+      });
+    }
+    if (parsed.pathname === '/api/quotes/indicative') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { instrument: { underlying: string }; qty: string };
+      return new Response(JSON.stringify({
+        quote_id: `q-${++lastOrderId}`,
+        instrument: { underlying: body.instrument.underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC', funding_interval_s: 3600 },
+        qty: body.qty,
+        bid: '70.10',
+        ask: '70.12',
+        mark_price: '70.11',
+        timestamp: new Date(now).toISOString(),
+        qty_limits: { bid: { min_qty: '1', max_qty: '100000', min_qty_tick: '1' }, ask: { min_qty: '1', max_qty: '100000', min_qty_tick: '1' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.pathname === '/api/orders/new/market') {
+      marketCalls++;
+      if (forceUncertain) return new Response('gateway error', { status: 502 });
+      const body = JSON.parse(String(init.body ?? '{}')) as { quote_id: string; side: 'buy' | 'sell' };
+      const existing = positions.find(p => p.underlying === 'KAITO');
+      const delta = body.side === 'buy' ? 10 : -10;
+      if (existing) existing.qty = String(Number(existing.qty) + delta);
+      else positions.push({ underlying: 'KAITO', qty: String(delta) });
+      return new Response(JSON.stringify({
+        rfq_id: `rfq-${marketCalls}`,
+        side: body.side,
+        qty: '10',
+        filled_qty: '10',
+        execution_price: body.side === 'buy' ? '70.12' : '70.10',
+        status: 'cleared',
+        updated_at: new Date(now).toISOString(),
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.pathname === '/api/positions') {
+      return new Response(JSON.stringify(positions.filter(p => Number(p.qty) !== 0).map(p => ({
+        position_info: {
+          instrument: { underlying: p.underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC' },
+          qty: p.qty,
+        },
+      }))), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (parsed.pathname === '/api/orders/v2') {
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const statsFetch = async () => new Response(JSON.stringify({
+    listings: [{ ticker: 'KAITO-PERP', contract_type: 'perpetual', name: 'Kaito', mark_price: '2.0015', funding: { interval_seconds: 3600, next: { annualized_rate: '0.1' } } }],
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  const session = createVariationalSession({ dir, fetcher: varFetch as never, now: () => now, log: () => {} });
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const fakeBn = new bn.FakeBinance();
+  fakeBn.clock = now;
+  fakeBn.fillAll = true;
+  fakeBn.info = [bn.symbolInfo({ symbol: 'KAITOUSDT', baseAsset: 'KAITO', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 })];
+  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
+  const { aster, asterTrading } = createSimulatedVenues(() => now);
+  const asterLive = liveAster(aster), asterTradingLive = liveAster(asterTrading);
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
+  const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now, budgets: { callTimeoutMs: 500 } });
+
+  try {
+    ex.acquire();
+    ex.registerAccount(bn.binding());
+    assert.equal(ex.nativeState().venues.includes('variational'), false, '未配置会话时不应暴露 variational 执行');
+    await session.update({ token: token1, llToken, revision: 0 });
+    const creds = session.tradingCredentials()!;
+    ex.registerAccount({ venue: 'variational', environment: 'mainnet', accountId: creds.address!, accountMode: 'one-way', credentialVersion: creds.credentialVersion });
+    assert.ok(ex.nativeState().venues.includes('variational'));
+
+    // 1. Var as lead leg (long Var / short Binance) + manual close (Var hedge or lead)
+    const leadTicket: NativeTicket = { symbol: 'KAITOUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'open', quantity: '10', slippageBps: 50 };
+    const leadPlan = await ex.nativePreview(leadTicket, SESSION);
+    const openJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(leadPlan.id), SESSION).job.id);
+    assert.equal(openJob.status, 'completed');
+    assert.equal(marketCalls, 1);
+
+    // Refresh vr-token in background: credentialVersion preserved, hedge execution succeeds
+    now += 4_000; fakeBn.clock = now;
+    const ref = await session.refreshNow({ revision: 1 });
+    assert.equal(ref.rotated, true);
+    const closeTicket: NativeTicket = { symbol: 'KAITOUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'close', quantity: '10', slippageBps: 50 };
+    const closePlan = await ex.nativePreview(closeTicket, SESSION);
+    const closeJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(closePlan.id), SESSION).job.id);
+    assert.equal(closeJob.status, 'completed');
+
+    // 2. Uncertain POST with remoteId=null must NEVER transition to not-created or resend (L039/L093/L212)
+    forceUncertain = true;
+    const beforeCalls = marketCalls;
+    const uPlan = await ex.nativePreview(leadTicket, SESSION);
+    const uId = ex.confirm(confirm(uPlan.id), SESSION).job.id;
+    const uJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, uId);
+    assert.equal(uJob.status, 'attention');
+    assert.equal(uJob.locked, true);
+    assert.equal(marketCalls, beforeCalls + 1, '未知状态绝不重发');
+    assert.match(uJob.reason ?? '', /无法按客户订单号反查|人工/);
+    await ex.acknowledge(uId, randomUUID(), SESSION);
+
+    // 3. Removing Var token immediately revokes tradingCredentials (L207) and prevents placement
+    forceUncertain = false;
+    await session.remove({ revision: 2 });
+    assert.equal(session.tradingCredentials(), null);
+    assert.equal(varConn.available?.(), false);
+    ex.unregisterAccount('variational');
+    assert.equal(ex.nativeState().venues.includes('variational'), false);
+    await assert.rejects(ex.nativePreview(leadTicket, SESSION), /variational|未连接|账户/i);
+  } finally {
+    session.stop();
+    ex.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Variational 保护价下截断不越界，余量不足拒发置 price_moved 且自动规则保持 waiting；/me 预读失败走 not-sent，无撤单能力超时收敛', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-var-guard-'));
+  let now = Date.UTC(2026, 11, 2, 9, 0, 0);
+  const addr = '0x9999888877776666555544443333222211110000';
+  const tok = fakeVariationalToken(now + 3_600_000, 'guard', addr);
+  let failMe = false;
+  let ackNoStatus = false;
+  let marketCalls = 0;
+  let indicativeCalls = 0;
+  let flipOnPlaceCall = 0;
+  let askQuote = '100.00';
+
+  const varFetch = async (url: string, init: RequestInit = {}) => {
+    const p = new URL(url).pathname;
+    if (p === '/api/me') {
+      if (failMe) return new Response('gateway down', { status: 502 });
+      return new Response(JSON.stringify({ token: tok, address: addr }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/quotes/indicative') {
+      indicativeCalls++;
+      if (flipOnPlaceCall > 0 && indicativeCalls >= flipOnPlaceCall) askQuote = '100.25';
+      const body = JSON.parse(String(init.body ?? '{}')) as { qty: string };
+      return new Response(JSON.stringify({
+        quote_id: `q-g-${now}-${indicativeCalls}`,
+        instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC', funding_interval_s: 3600 },
+        qty: body.qty,
+        bid: '99.95',
+        ask: askQuote,
+        mark_price: '100.00',
+        timestamp: new Date(now).toISOString(),
+        qty_limits: { bid: { min_qty: '1', max_qty: '1000', min_qty_tick: '1' }, ask: { min_qty: '1', max_qty: '1000', min_qty_tick: '1' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/orders/new/market') {
+      marketCalls++;
+      if (ackNoStatus) {
+        return new Response(JSON.stringify({ rfq_id: `ack-only-${marketCalls}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ rfq_id: `m-${marketCalls}`, side: 'buy', qty: '1', filled_qty: '1', execution_price: askQuote, status: 'cleared', updated_at: new Date(now).toISOString() }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/positions' || p === '/api/orders/v2') return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response('{}', { status: 404 });
+  };
+
+  const statsFetch = async () => new Response(JSON.stringify({
+    listings: [{ ticker: 'KAITO-PERP', contract_type: 'perpetual', name: 'Kaito', mark_price: '100', funding: { interval_seconds: 3600, next: { annualized_rate: '0.05' } } }],
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  const session = createVariationalSession({ dir, fetcher: varFetch as never, now: () => now, log: () => {} });
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const fakeBn = new bn.FakeBinance();
+  fakeBn.clock = now; fakeBn.fillAll = true;
+  fakeBn.info = [bn.symbolInfo({ symbol: 'KAITOUSDT', baseAsset: 'KAITO', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 })];
+  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
+    ? bn.json({ lastUpdateId: 1027024, symbol: 'KAITOUSDT', bidPrice: '102.00', bidQty: '31.0', askPrice: '102.10', askQty: '12.5', time: now - 250 })
+    : fakeBn.fetch(String(url), init ?? {});
+  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
+  const { aster, asterTrading } = createSimulatedVenues(() => now);
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
+  const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now, budgets: { callTimeoutMs: 500, unresolvedGraceMs: 200 } });
+
+  try {
+    ex.acquire();
+    ex.registerAccount(bn.binding());
+    await session.update({ token: tok, revision: 0 });
+    const creds = session.tradingCredentials()!;
+    const binding = { venue: 'variational' as const, environment: 'mainnet' as const, accountId: creds.address!, accountMode: 'one-way' as const, credentialVersion: creds.credentialVersion };
+    ex.registerAccount(binding);
+
+    // P0: limitPrice === ask (0 bp headroom) and 0.5 bp (< 1 bp MIN_LEAD_SLIPPAGE) must refuse before send without calling /orders/new/market
+    const ac = new AbortController();
+    for (const tightLimit of ['100.00', '100.005']) {
+      await assert.rejects(
+        varConn.place(binding, { clientOrderId: 'c1', symbol: 'KAITOUSDT', side: 'buy', positionSide: 'long', quantity: '1', type: 'limit', limitPrice: tightLimit, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
+        (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string; reasonCode?: string }).kind === 'not-sent' && (err as { reasonCode?: string }).reasonCode === 'price_moved',
+      );
+    }
+    assert.equal(marketCalls, 0);
+
+    // P2-1: Auto rule with tight ask moving between preview/guard and place() yields price_moved and stays in 'waiting'
+    const autoTicket: NativeTicket = {
+      symbol: 'KAITOUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'open', quantity: '1', slippageBps: 10,
+      automation: { openPercent: '1', closePercent: '0.2', maxLegUsdt: '200', rounds: 1 },
+    };
+    const plan = await ex.nativePreview(autoTicket, SESSION);
+    ex.startNative(confirm(plan.id), SESSION);
+    const rule = ex.nativeState().rules[0]!;
+    askQuote = '100.00';
+    await ex.tickNative();
+    const ruleJobId = ex.nativeState().jobs[0]?.id;
+    assert.ok(ruleJobId);
+    // Next indicative (+1) is guardLead (keeps 100.00); call after (+2) is place() pre-send quote -> flips to 100.25 -> price_moved
+    flipOnPlaceCall = indicativeCalls + 2;
+    const priceJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ruleJobId);
+    assert.equal(priceJob.status, 'failed');
+    assert.equal(priceJob.endCode, 'price_moved');
+    assert.equal(marketCalls, 0);
+    await ex.tickNative();
+    assert.equal(ex.nativeState().rules.find(r => r.id === rule.id)?.phase, 'waiting');
+    ex.stopNative(rule.id);
+    await ex.tickNative();
+
+    // P2-3: cancelable: false + acknowledged (no status) enters withdraw and bounds cleanly to attention without calling cancel()
+    flipOnPlaceCall = 0;
+    askQuote = '100.00';
+    ackNoStatus = true;
+    const ackPlan = await ex.nativePreview({ symbol: 'KAITOUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'open', quantity: '1', slippageBps: 20 }, SESSION);
+    const ackId = ex.confirm(confirm(ackPlan.id), SESSION).job.id;
+    await ex.tick();
+    ex.requestStop(ackId, randomUUID(), SESSION);
+    await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ackId, { stepMs: 250 });
+    const ackJob = ex.recentJobs(10, 'native').find(j => j.id === ackId)!;
+    assert.equal(ackJob.status, 'attention');
+    assert.match(ackJob.reason ?? '', /不支持撤单/);
+    await ex.acknowledge(ackId, randomUUID(), SESSION);
+    assert.equal(varConn.capabilities.cancelable, false);
+
+    // P2-2: requireCreds(true) with missing address & failing /api/me throws 'not-sent' (never 'read-failed')
+    const meDir = mkdtempSync(join(tmpdir(), 'tp-var-me-fail-'));
+    try {
+      const tokNoAddr = fakeVariationalToken(now + 3_600_000, 'noaddr');
+      writeFileSync(join(meDir, VARIATIONAL_SESSION_FILE), JSON.stringify({ version: 1, revision: 1, token: tokNoAddr, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
+      failMe = true;
+      const meSession = createVariationalSession({ dir: meDir, fetcher: varFetch as never, now: () => now, log: () => {} });
+      const meVarConn = createVariationalConnector({ session: meSession, fetcher: varFetch as never, statsFetch, now: () => now });
+      try {
+        await assert.rejects(
+          meVarConn.place({ ...binding, accountId: creds.address! }, { clientOrderId: 'c2', symbol: 'KAITOUSDT', side: 'buy', positionSide: 'long', quantity: '1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
+          (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
+        );
+      } finally {
+        meSession.stop();
+      }
+    } finally {
+      rmSync(meDir, { recursive: true, force: true });
+    }
+  } finally {
+    session.stop();
+    ex.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

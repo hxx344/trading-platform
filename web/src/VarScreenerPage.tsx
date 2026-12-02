@@ -37,6 +37,7 @@ import {
   type VarScreenerFilters,
   type VarScreenerView,
 } from './var-screener.ts';
+import { varScreenerNativeHref } from './native-spread-form.ts';
 
 // Var 标的筛选页（#/var-screener，docs/var-screener.md）：
 // 展示全量 Variational 标的的 OI、三档点差与开休市状态，按「低 OI + 低点差」双低口径筛选并订阅前 20 个候选的 WS 实时标记价。
@@ -520,6 +521,7 @@ export function VarScreenerPage({ onExpired }: { onExpired: () => void }) {
                 const isExpanded = expandedTickers.has(item.ticker);
                 const top4 = visibleExternalFunding.slice(0, 4);
                 const extraCount = visibleExternalFunding.length - top4.length;
+                const nativeHref = varScreenerNativeHref(item);
                 return <Fragment key={item.ticker}>
                   <tr data-ticker={item.ticker}>
                     <td className="num">{idx + 1}</td>
@@ -531,6 +533,7 @@ export function VarScreenerPage({ onExpired }: { onExpired: () => void }) {
                         {item.contractType === 'swap' ? <span className="var-badge swap">{CONTRACT_LABELS.swap}</span> : null}
                         {item.marketStatus === 'closed' ? <span className="var-badge closed">休市</span> : null}
                         {row.staleQuote ? <span className="var-badge stale">报价较旧</span> : null}
+                        {nativeHref ? <a className="var-native-jump" href={nativeHref} title={`跳转原生跨所详情与交易：${item.symbol}`}>跨所</a> : null}
                       </div>
                       <small className="var-screener-sub">{item.name || item.ticker}</small>
                     </td>
@@ -632,11 +635,13 @@ export function VarScreenerPage({ onExpired }: { onExpired: () => void }) {
                         <div className="var-ext-detail-grid">
                           {visibleExternalFunding.map(ext => {
                             const pairGap = computeBestFundingGap(item.fundingAnnualized, [ext]);
+                            const extHref = varScreenerNativeHref(item, ext.venue);
                             return (
                               <div key={ext.venue} className="var-ext-detail-card">
                                 <div className="var-ext-detail-top">
                                   <strong>{venueLabel(ext.venue)}</strong>
                                   <code>{ext.symbol}</code>
+                                  {extHref ? <a className="var-native-jump" href={extHref}>去原生跨所</a> : null}
                                 </div>
                                 <div className="var-ext-detail-mid">
                                   <span className={ext.annualized > 0 ? 'ok' : ext.annualized < 0 ? 'err' : ''}>

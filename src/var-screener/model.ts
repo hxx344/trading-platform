@@ -73,6 +73,19 @@ export interface VarStatsPlatformSummary {
   numMarkets: number | null;
 }
 
+export interface VarQuoteTier {
+  bid: string;
+  ask: string;
+  spreadBps: number;
+}
+
+export interface VarListingQuotes {
+  base: VarQuoteTier | null;
+  size1k: VarQuoteTier | null;
+  size100k: VarQuoteTier | null;
+  updatedAt: number | null;
+}
+
 export interface VarStatsSnapshot {
   fetchedAt: number;
   platform: VarStatsPlatformSummary;
@@ -220,8 +233,16 @@ const nonNegative = (value: unknown): number | null => {
 const round2 = (value: number): number => Math.round(value * 100) / 100;
 const round4 = (value: number): number => Math.round(value * 10_000) / 10_000;
 
+function positiveQuoteString(value: unknown, numeric: number): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) return trimmed;
+  }
+  return numeric >= 1 ? String(numeric) : numeric.toFixed(12).replace(/\.?0+$/, '') || '0';
+}
+
 /** 仅接受正的 bid/ask 且不倒挂；低流动性标的 size_100k.bid 为负数时丢弃为 null。 */
-function spreadBpsFromQuote(rawQuote: unknown): number | null {
+export function quoteTierFromRaw(rawQuote: unknown): VarQuoteTier | null {
   const quote = object(rawQuote);
   if (!quote) return null;
   const bid = positive(quote.bid);
@@ -229,7 +250,15 @@ function spreadBpsFromQuote(rawQuote: unknown): number | null {
   if (bid === null || ask === null || ask < bid) return null;
   const mid = (bid + ask) / 2;
   if (!(mid > 0)) return null;
-  return round4(((ask - bid) / mid) * 10_000);
+  return {
+    bid: positiveQuoteString(quote.bid, bid),
+    ask: positiveQuoteString(quote.ask, ask),
+    spreadBps: round4(((ask - bid) / mid) * 10_000),
+  };
+}
+
+function spreadBpsFromQuote(rawQuote: unknown): number | null {
+  return quoteTierFromRaw(rawQuote)?.spreadBps ?? null;
 }
 
 function parseIsoMs(value: unknown, maxMs: number): number | null {
@@ -256,7 +285,7 @@ export function classifyAsset(symbol: string, name: string, contractType: Contra
   return 'crypto';
 }
 
-export function parseVarStats(input: unknown, receivedAt: number): VarStatsSnapshot {
+export function parseVarStatsWithQuotes(input: unknown, receivedAt: number): { snapshot: VarStatsSnapshot; quotesBySymbol: Map<string, VarListingQuotes> } {
   const root = object(input);
   if (!root || !Array.isArray(root.listings)) {
     throw new Error('Var 公开统计接口格式无效（缺少 listings）');
@@ -272,6 +301,7 @@ export function parseVarStats(input: unknown, receivedAt: number): VarStatsSnaps
   };
 
   const listings: VarStatsListing[] = [];
+  const quotesBySymbol = new Map<string, VarListingQuotes>();
   for (const raw of root.listings.slice(0, 5000)) {
     const row = object(raw);
     if (!row || typeof row.ticker !== 'string' || !RAW_TICKER.test(row.ticker)) continue;
@@ -300,13 +330,24 @@ export function parseVarStats(input: unknown, receivedAt: number): VarStatsSnaps
 
     const quotes = object(row.quotes);
     const quoteUpdatedAt = parseIsoMs(quotes?.updated_at, receivedAt + 60_000);
-    const baseFromQuote = spreadBpsFromQuote(quotes?.base);
+    const baseQuoteTier = quoteTierFromRaw(quotes?.base);
+    const size1kTier = quoteTierFromRaw(quotes?.size_1k);
+    const size100kTier = quoteTierFromRaw(quotes?.size_100k);
     const spreadBaseFromField = nonNegative(row.base_spread_bps);
     const spreadBaseBps = spreadBaseFromField !== null
       ? round4(spreadBaseFromField)
-      : baseFromQuote;
-    const spread1kBps = spreadBpsFromQuote(quotes?.size_1k);
-    const spread100kBps = spreadBpsFromQuote(quotes?.size_100k);
+      : baseQuoteTier?.spreadBps ?? null;
+    const spread1kBps = size1kTier?.spreadBps ?? null;
+    const spread100kBps = size100kTier?.spreadBps ?? null;
+
+    if (!quotesBySymbol.has(symbol) || contractType === 'perpetual') {
+      quotesBySymbol.set(symbol, {
+        base: baseQuoteTier,
+        size1k: size1kTier,
+        size100k: size100kTier,
+        updatedAt: quoteUpdatedAt,
+      });
+    }
 
     const fundingObj = object(row.funding);
     const nextFunding = object(fundingObj?.next);
@@ -337,7 +378,11 @@ export function parseVarStats(input: unknown, receivedAt: number): VarStatsSnaps
       quoteUpdatedAt,
     });
   }
-  return { fetchedAt: receivedAt, platform, listings };
+  return { snapshot: { fetchedAt: receivedAt, platform, listings }, quotesBySymbol };
+}
+
+export function parseVarStats(input: unknown, receivedAt: number): VarStatsSnapshot {
+  return parseVarStatsWithQuotes(input, receivedAt).snapshot;
 }
 
 export function parseMarketStatusFrame(raw: unknown): Map<string, MarketStatus> | null {

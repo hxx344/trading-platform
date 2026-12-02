@@ -464,16 +464,25 @@ test('接口：状态与保存在登录之后，保存须带页面请求标记�
 });
 
 test('页面：Var token 表单只认完整的状态应答；到期时间已过的“已配置”显示为已过期；409 要求先刷新，无应答时结果未知', async () => {
-  const { parseSessionView, parseRefreshReply, buildSessionSaveBody, shownStatus, saveFailure } = await import('../web/src/monitor-variational.ts');
+  const {
+    parseSessionView, parseRefreshReply, buildSessionSaveBody, shownStatus, saveFailure, NATIVE_VAR_SESSION_ENDPOINTS,
+  } = await import('../web/src/monitor-variational.ts');
   const { ApiError } = await import('../web/src/api.ts');
   const disabledAuto = { configured: false, status: 'disabled', updatedAt: null, expiresAt: null, lastRefreshedAt: null, error: '' };
   const legacyView = { available: true, configured: true, revision: 2, expiresAt: new Date(T0 + 60_000).toISOString(), updatedAt: new Date(T0).toISOString(), status: 'ready', error: '' };
   assert.deepEqual(parseSessionView(legacyView), { ...legacyView, autoRefresh: disabledAuto });
   const withAuto = {
     ...legacyView,
+    addressMasked: '0x440d…0001',
+    canRemove: true,
     autoRefresh: { configured: true, status: 'ready', updatedAt: new Date(T0).toISOString(), expiresAt: new Date(T0 + 7 * DAY).toISOString(), lastRefreshedAt: new Date(T0 + 10_000).toISOString(), error: '' },
   };
   assert.deepEqual(parseSessionView(withAuto), withAuto);
+  assert.deepEqual(NATIVE_VAR_SESSION_ENDPOINTS, {
+    session: '/api/native-spread/var-session',
+    refresh: '/api/native-spread/var-session/refresh',
+    remove: '/api/native-spread/var-session/remove',
+  });
   assert.deepEqual(parseRefreshReply({ ...withAuto, rotated: true }), { view: withAuto, rotated: true });
   assert.throws(() => parseRefreshReply(withAuto), /续期返回格式不正确/);
   assert.deepEqual(buildSessionSaveBody(' tok ', '  ', 3), { token: 'tok', revision: 3 });
@@ -481,9 +490,13 @@ test('页面：Var token 表单只认完整的状态应答；到期时间已过�
   for (const bad of [null, [], { ...legacyView, status: 'ok' }, { ...legacyView, revision: -1 }, { ...legacyView, expiresAt: 'soon' }, { ...legacyView, error: undefined }, { ...legacyView, autoRefresh: { ...disabledAuto, status: 'ok' } }]) {
     assert.throws(() => parseSessionView(bad), /配置返回格式不正确/);
   }
+  const extraIgnored = parseSessionView({ ...legacyView, addressMasked: 123, canRemove: 'yes' });
+  assert.equal(extraIgnored.addressMasked, undefined);
+  assert.equal(extraIgnored.canRemove, undefined);
   const parsed = parseSessionView(legacyView);
   assert.deepEqual([shownStatus(parsed, T0), shownStatus(parsed, T0 + 60_000), shownStatus({ ...parsed, status: 'rejected' }, T0 + 60_000)], ['ready', 'expired', 'rejected']);
   assert.deepEqual(saveFailure(new ApiError('x', 409, 'session_conflict')), { message: '配置已被其他页面更新，请先刷新配置，再确认后保存。', reload: true });
+  assert.deepEqual(saveFailure(new ApiError('账户存在任务', 409, 'account_busy')), { message: '账户存在任务', reload: false });
   assert.deepEqual(saveFailure(new ApiError('Variational 未通过会话认证，请更新 token。 原配置未修改。', 400, 'session_rejected')), { message: 'Variational 未通过会话认证，请更新 token。 原配置未修改。', reload: false });
   assert.deepEqual(saveFailure(new ApiError('请求失败（HTTP 502）', 502)), { message: '保存结果未确认，请刷新配置后再重试。', reload: true });
   assert.deepEqual(saveFailure(new DOMException('请求超时', 'TimeoutError')), { message: '保存结果未确认，请刷新配置后再重试。', reload: true });
@@ -906,6 +919,107 @@ test('手动续期接口：登录与请求头保护、原油关闭时 423、未�
   } finally {
     await new Promise(resolve => server.close(resolve));
     h.dispose(); stopMonitor(runtime); runtime.store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Var 交易会话：beforeSave 拦截更换冲突不覆盖原文件，remove 立即删除文件并注销交易凭据 (L207)', async () => {
+  const dir = temp();
+  let t = T0;
+  const addr1 = '0x1000000000000000000000000000000000000001';
+  const addr2 = '0x2000000000000000000000000000000000000002';
+  const venues = fakeAnthropicVenues({ now: () => t });
+  venues.variationalAddress = addr1;
+  let blockSave = false;
+  const session = createVariationalSession({
+    dir,
+    fetcher: venues.variationalFetch,
+    now: () => t,
+    log: () => undefined,
+    beforeSave: next => {
+      if (blockSave && next === addr2) throw new Error('账户存在未完结任务');
+    },
+  });
+  try {
+    const tok1 = fakeVariationalToken(t + 3_600_000, 's1', addr1);
+    const tok2 = fakeVariationalToken(t + 3_600_000, 's2', addr2);
+    await session.update({ token: tok1, revision: 0 });
+    assert.equal(session.tradingCredentials()?.address, addr1);
+    assert.match(session.tradingView().addressMasked ?? '', /^0x1000.*0001$/i);
+
+    blockSave = true;
+    t += 4_000;
+    venues.variationalAddress = addr2;
+    await assert.rejects(session.update({ token: tok2, revision: 1 }), /未完结任务/);
+    assert.equal(session.tradingCredentials()?.token, tok1, 'beforeSave 拦截时保留原会话');
+
+    await assert.rejects(session.remove({ revision: 0 }), /已被另一页面更新/);
+    const cleared = await session.remove({ revision: 1 });
+    assert.equal(cleared.configured, false);
+    assert.equal(cleared.status, 'missing');
+    assert.equal(session.tradingCredentials(), null, 'remove 立即清空内存与磁盘凭据');
+    assert.throws(() => statSync(join(dir, VARIATIONAL_SESSION_FILE)), /ENOENT/);
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Var 交易会话：同钱包更新保留 credentialVersion 不触发锁冲突，后台 refresh 同步失败不退出续期循环', async () => {
+  const dir = temp();
+  let t = T0;
+  const addr1 = '0x1000000000000000000000000000000000000001';
+  const addr2 = '0x2000000000000000000000000000000000000002';
+  const venues = fakeAnthropicVenues({ now: () => t });
+  venues.variationalAddress = addr1;
+  let locked = false;
+  let onChangeCalls = 0;
+  let throwOnChange = false;
+  const session = createVariationalSession({
+    dir,
+    fetcher: venues.variationalFetch,
+    now: () => t,
+    log: () => undefined,
+    beforeSave: (next, willChangeBinding) => {
+      if (locked && (willChangeBinding || next !== addr1)) throw new Error('账户存在未完结任务');
+    },
+    onChange: () => {
+      onChangeCalls++;
+      if (throwOnChange) throw new Error('registerAccount rejected');
+    },
+  });
+  try {
+    const tok1 = fakeVariationalToken(t + 3_600_000, 's1', addr1);
+    const tok1Next = fakeVariationalToken(t + 7_200_000, 's1b', addr1);
+    const tok2 = fakeVariationalToken(t + 3_600_000, 's2', addr2);
+    await session.update({ token: tok1, revision: 0 });
+    const initialVer = session.tradingCredentials()!.credentialVersion;
+    assert.equal(onChangeCalls, 1);
+
+    // Same wallet update while locked succeeds without bumping credentialEpoch or invoking onChange
+    locked = true;
+    t += 4_000;
+    await session.update({ token: tok1Next, revision: 1 });
+    assert.equal(session.tradingCredentials()?.token, tok1Next);
+    assert.equal(session.tradingCredentials()?.credentialVersion, initialVer);
+    assert.equal(onChangeCalls, 1);
+
+    // Different wallet while locked rejected before writing disk
+    venues.variationalAddress = addr2;
+    t += 4_000;
+    await assert.rejects(session.update({ token: tok2, revision: 2 }), /未完结任务/);
+    assert.equal(session.tradingCredentials()?.token, tok1Next);
+
+    // External disk replacement changing address when onChange throws does not crash loop()
+    throwOnChange = true;
+    writeFileSync(join(dir, VARIATIONAL_SESSION_FILE), JSON.stringify({ version: 1, revision: 9, token: tok2, updatedAt: new Date(t).toISOString(), address: addr2 }), { mode: 0o600 });
+    let ticks = 0;
+    let stop = false;
+    const loopTask = session.loop({ stopped: () => stop, pause: async (ms: number) => { t += ms; if (++ticks >= 2) stop = true; } });
+    await loopTask;
+    assert.ok(onChangeCalls >= 2);
+  } finally {
+    session.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });

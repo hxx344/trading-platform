@@ -64,12 +64,12 @@ export function registerOilAccounts(oil: OilRuntime, executor: Executor): void {
  * Oil jobs still open while oil, or one of their venues, is no longer configured: no loop drives or reconciles them and the
  * page cannot show them, so the operator hears it (log and Feishu) at every start until oil is configured again.
  */
-export function strandedOilJobs(executor: Pick<Executor, 'unfinished' | 'jobView'>, config: OilConfig | undefined): string[] {
-  const configured = new Set<Venue>(config?.accounts.map(account => account.venue) ?? []);
+export function strandedOilJobs(executor: Pick<Executor, 'unfinished' | 'jobView'>, config: OilConfig | undefined, extraVenues: readonly Venue[] = []): string[] {
+  const configured = new Set<Venue>([...(config?.accounts.map(account => account.venue) ?? []), ...extraVenues]);
   return executor.unfinished().flatMap(id => {
     const job = executor.jobView(id), legs = job.legs, missing = [...new Set(legs.map(leg => leg.venue))].filter(venue => !configured.has(venue));
     if (!missing.length) return [];
-    const where = config ? `没有 ${missing.map(venue => VENUE_NAMES[venue]).join('、')} 执行账户` : '已没有 oil';
+    const where = config || extraVenues.length ? `没有 ${missing.map(venue => VENUE_NAMES[venue]).join('、')} 执行账户` : '已没有 oil';
     return [`${MARKET_NAMES[job.market ?? marketOfSymbols(legs.map(leg => leg.symbol))]}任务 ${id} 尚未结束，但配置里${where}：本服务不再推进或核对它，交易所上可能仍有敞口；请把配置加回后重启，处理完再删除`];
   });
 }

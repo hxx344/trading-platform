@@ -8,7 +8,7 @@
 // live in oil-rules.sqlite beside the main database, which an older version never opens.
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, VENUES, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
+import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
 import { cmp, decimal, sub } from '../decimal.ts';
 import { comparePremium, premiumPercent } from '../hynix/sizing.ts';
 import {
@@ -108,7 +108,7 @@ export function parseRuleConfig(value: unknown, venues: readonly Venue[]): RuleC
   const market = raw.market === undefined ? 'oil' : oneOf(raw.market, RULE_MARKETS, '品种'), hynix = market === 'hynix';
   const name = raw.name;
   if (typeof name !== 'string' || name.trim().length > 40 || CONTROL.test(name)) reject('invalid_value', '规则名称最多 40 个字符');
-  const venue = oneOf(raw.venue, VENUES, '交易所');
+  const venue = oneOf(raw.venue, CEX_VENUES, '交易所');
   if (!venues.includes(venue)) reject('venue_not_configured', `没有配置 ${VENUE_NAMES[venue]} 执行账户`);
   const direction = oneOf(raw.direction, ['short', 'long'] as const, '开仓方向');
   const openThreshold = bounded(raw.openThreshold, '开仓阈值', THRESHOLD_LOW[market], THRESHOLD_LIMIT, 'any');
@@ -144,7 +144,7 @@ function placeholderConfig(text: string): RuleConfig {
   return {
     market,
     name: typeof raw.name === 'string' && raw.name.length <= 40 && !CONTROL.test(raw.name) ? raw.name : '',
-    venue: (VENUES as readonly unknown[]).includes(raw.venue) ? raw.venue as Venue : 'binance',
+    venue: (CEX_VENUES as readonly unknown[]).includes(raw.venue) ? raw.venue as Venue : 'binance',
     direction: raw.direction === 'long' ? 'long' : 'short',
     openThreshold: text24(raw.openThreshold), closeThreshold: text24(raw.closeThreshold), ...(market === 'hynix' ? { notional: text24(raw.notional) } : { barrels: text24(raw.barrels) }),
     confirmSamples: whole(raw.confirmSamples), maxOpensPerDay: whole(raw.maxOpensPerDay),
@@ -192,7 +192,7 @@ function checkHynixRebalance(db: DatabaseSync, venue: Venue, accountKey: string)
   catch { throw new ContractError(503, 'rules_unavailable', '无法读取海力士规则持仓，暂不能手动调平'); }
   for (const row of rows) {
     let config: RuleConfig | null = null;
-    try { config = parseRuleConfig(JSON.parse(row.config), VENUES); } catch { /* Unknown market or venue may own a position. */ }
+    try { config = parseRuleConfig(JSON.parse(row.config), CEX_VENUES); } catch { /* Unknown market or venue may own a position. */ }
     if (config?.market === 'oil') continue;
     const { mode, live } = stateOf(row.state, 'hynix');
     if (mode !== 'live' || live.phase === 'idle') continue;
@@ -311,7 +311,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const parse = (row: Row | undefined): Rule | null => {
     if (!row) return null;
     let config: RuleConfig;
-    try { config = parseRuleConfig(JSON.parse(row.config), VENUES); invalid.delete(row.id); }
+    try { config = parseRuleConfig(JSON.parse(row.config), CEX_VENUES); invalid.delete(row.id); }
     catch (error) {
       invalid.set(row.id, `规则参数无法读取：${error instanceof Error ? error.message.slice(0, 120) : String(error)}；请修改或删除`);
       config = placeholderConfig(row.config);

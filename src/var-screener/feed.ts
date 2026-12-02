@@ -25,10 +25,11 @@ import {
   parseMarketStatusFrame,
   parsePriceFrame,
   parseSymbolFromInstrumentKey,
-  parseVarStats,
+  parseVarStatsWithQuotes,
   type ConnectionState,
   type MarketStatus,
   type VarInstrumentSpec,
+  type VarListingQuotes,
   type VarPriceStateView,
   type VarScreenerItem,
   type VarScreenerView,
@@ -36,6 +37,7 @@ import {
   type VarStatsPlatformSummary,
   type VarStatsSnapshot,
 } from './model.ts';
+import { NATIVE_BASES, isDynamicNativeSymbol } from '../native-spread/symbols.ts';
 
 export interface VarScreenerSocket {
   addEventListener(type: 'open', listener: () => void): void;
@@ -57,9 +59,19 @@ export interface VarScreenerOptions {
   externalFundingFallback?: boolean;
 }
 
+export interface VarListingDetail {
+  listing: VarStatsListing;
+  quotes: VarListingQuotes | null;
+  marketStatus: MarketStatus;
+  livePrice: VarPriceStateView;
+  fetchedAt: number;
+}
+
 export interface VarScreenerFeed {
   view(options?: { touch?: boolean }): VarScreenerView;
   setWatch(symbols: readonly string[]): { watching: string[]; limit: number };
+  listingDetail(base: string): VarListingDetail | null;
+  cryptoBases(): string[];
   close(): void;
 }
 
@@ -165,6 +177,7 @@ export function createVarScreenerFeed({
 
   const history = new VarScreenerHistory();
   let snapshot: VarStatsSnapshot | null = null;
+  let quotesBySymbol = new Map<string, VarListingQuotes>();
   let restAt: number | null = null;
   let restError: string | null = null;
   let cooldownUntil = 0;
@@ -675,8 +688,9 @@ export function createVarScreenerFeed({
         return;
       }
       const raw = await readJsonResponse(response, { maxBytes: MAX_STATS_BYTES, signal });
-      const parsed = parseVarStats(raw, now());
+      const { snapshot: parsed, quotesBySymbol: parsedQuotes } = parseVarStatsWithQuotes(raw, now());
       snapshot = parsed;
+      quotesBySymbol = parsedQuotes;
       restAt = parsed.fetchedAt;
       restError = null;
       history.record(parsed.listings, parsed.fetchedAt);
@@ -831,6 +845,43 @@ export function createVarScreenerFeed({
       explicitWatchAt = now();
       touchViewer();
       return { watching: [...watchingSymbols], limit: MAX_WATCH_SYMBOLS };
+    },
+
+    listingDetail(base: string): VarListingDetail | null {
+      const target = base.trim().toUpperCase();
+      if (!target || !snapshot) return null;
+      let matched: VarStatsListing | null = null;
+      for (const item of snapshot.listings) {
+        if (item.symbol !== target) continue;
+        matched = item;
+        if (item.contractType === 'perpetual') break;
+      }
+      if (!matched) return null;
+      const watchedSet = new Set(watchingSymbols);
+      return {
+        listing: matched,
+        quotes: quotesBySymbol.get(matched.symbol) ?? null,
+        marketStatus: marketStatuses.get(matched.symbol) ?? 'unknown',
+        livePrice: buildPriceView(matched, now(), watchedSet.has(matched.symbol)),
+        fetchedAt: snapshot.fetchedAt,
+      };
+    },
+
+    cryptoBases(): string[] {
+      const coreOrder = new Map<string, number>(NATIVE_BASES.map((base, idx) => [base, idx]));
+      const out = new Set<string>(NATIVE_BASES);
+      const dynamic: { symbol: string; vol: number }[] = [];
+      for (const item of snapshot?.listings ?? []) {
+        if (out.has(item.symbol)) continue;
+        if (item.category !== 'crypto' || item.contractType !== 'perpetual') continue;
+        if (!isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
+        if (item.fundingIntervalS !== null && item.fundingIntervalS !== 3600) continue;
+        out.add(item.symbol);
+        dynamic.push({ symbol: item.symbol, vol: item.volume24hUsd ?? 0 });
+      }
+      dynamic.sort((a, b) => b.vol - a.vol || a.symbol.localeCompare(b.symbol));
+      const core = [...NATIVE_BASES].sort((a, b) => (coreOrder.get(a) ?? 999) - (coreOrder.get(b) ?? 999));
+      return [...core, ...dynamic.map(item => item.symbol)];
     },
 
     close(): void {

@@ -1,0 +1,621 @@
+// Real Variational Omni connector for native cross-exchange spreads: uses the shared Web session
+// (vr-token + vr-ll-token via scripts/variational-request.py). Execution strictly uses authenticated
+// /api/quotes/indicative and POST /api/orders/new/market (never public 30-60s metadata/stats).
+import { createHash } from 'node:crypto';
+import { anySignal } from '../any-signal.mjs';
+import {
+  VenueError, type CallOptions, type ConnectorCapabilities, type OrderLookupOptions, type OrderReport,
+  type OrderRequest, type OrderStatus, type PlaceOptions, type QuoteOptions, type VenueConnector,
+} from '../connector.ts';
+import type { AccountBinding, AccountSnapshot, Instrument, OpenOrder, Position, Quote } from '../contracts.ts';
+import { cmp, decimal, isMultiple, isZero, mul, sub, units } from '../decimal.ts';
+import type { VariationalSession, VariationalTradingCredentials } from '../monitor/variational-session.ts';
+import { isDynamicNativeSymbol, nativeBaseOf } from '../native-spread/symbols.ts';
+import {
+  VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
+} from '../vendor/variational-market.mjs';
+import { VAR_STATS_V2_URL, parseVarStats } from '../var-screener/model.ts';
+import { exchange, type FetchLike } from './http.ts';
+import { ShapeError, amount, cashAmount, checkedOrderId, describe, list, optionalPrice, record } from './values.ts';
+
+export interface VariationalStatsEntry {
+  symbol: string;
+  contractType: string;
+  category: string;
+  fundingIntervalS: number | null;
+  markPrice?: number;
+}
+
+export interface VariationalConnectorOptions {
+  session: VariationalSession;
+  fetcher: VariationalFetcher;
+  /** Optional shared lookup from Var Screener cache to avoid redundant metadata/stats fetches. */
+  statsLookup?: (base: string) => VariationalStatsEntry | null;
+  /** Fetch implementation only used as fallback for public metadata/stats when statsLookup misses. */
+  statsFetch?: FetchLike;
+  now?: () => number;
+  timeoutMs?: number;
+  ruleTtlMs?: number;
+}
+
+const STATS_CACHE_TTL_MS = 60_000;
+const QUOTE_FRESH_MAX_AGE_MS = 30_000;
+const FUTURE_TOLERANCE_MS = 2_000;
+const DEFAULT_MAX_MARKET_QTY = '1000000';
+const DEFAULT_QTY_STEP = '0.0001';
+const VARIATIONAL_TICK_SIZE = '0.00000001';
+const HEDGE_SLIPPAGE = 0.01;
+const MIN_LEAD_SLIPPAGE = 0.0001;
+const MAX_LEAD_SLIPPAGE = 0.01;
+
+const TERMINAL_STATUS: Record<string, OrderStatus> = {
+  cleared: 'filled',
+  filled: 'filled',
+  settled: 'filled',
+  canceled: 'canceled',
+  cancelled: 'canceled',
+  expired: 'expired',
+  rejected: 'rejected',
+  failed: 'rejected',
+};
+const WORKING_STATUS: Record<string, OrderStatus> = {
+  pending: 'new',
+  open: 'new',
+  new: 'new',
+  submitted: 'new',
+  partially_filled: 'partially-filled',
+  'partially-filled': 'partially-filled',
+};
+
+function decimalFromUnknown(value: unknown, name: string, sign: 'positive' | 'nonnegative' | 'any' = 'positive'): string {
+  if (typeof value === 'string') return cashAmount(value, name);
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const text = cashAmount(String(value), name);
+    return decimal(text, sign);
+  }
+  throw new ShapeError(`${name}缺失或格式无效`);
+}
+
+function positiveAmountFromUnknown(value: unknown, name: string): string {
+  const text = decimalFromUnknown(value, name, 'positive');
+  return amount(text, name, 'positive');
+}
+
+function nonNegativeAmountFromUnknown(value: unknown, name: string): string {
+  if (value === undefined || value === null || value === '') return '0';
+  const text = decimalFromUnknown(value, name, 'nonnegative');
+  return amount(text, name, 'nonnegative');
+}
+
+function timestampMs(value: unknown, name: string): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  throw new ShapeError(`${name}无效`);
+}
+
+function cryptoInstrument(base: string) {
+  return {
+    underlying: base,
+    instrument_type: 'perpetual_future' as const,
+    settlement_asset: 'USDC' as const,
+    funding_interval_s: 3600 as const,
+  };
+}
+
+function parseQtyLimits(rawQuote: Record<string, unknown>): { minQuantity: string; maxQuantity: string; quantityStep: string } {
+  const limits = rawQuote.qty_limits;
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits)) {
+    return { minQuantity: DEFAULT_QTY_STEP, maxQuantity: DEFAULT_MAX_MARKET_QTY, quantityStep: DEFAULT_QTY_STEP };
+  }
+  const obj = limits as Record<string, unknown>;
+  const sides = [obj.bid, obj.ask].filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item));
+  if (sides.length === 0) {
+    return { minQuantity: DEFAULT_QTY_STEP, maxQuantity: DEFAULT_MAX_MARKET_QTY, quantityStep: DEFAULT_QTY_STEP };
+  }
+  let minQty: string | null = null;
+  let maxQty: string | null = null;
+  let step: string | null = null;
+  for (const side of sides) {
+    if (side.min_qty !== undefined && side.min_qty !== null) {
+      const candidate = positiveAmountFromUnknown(side.min_qty, '最小下单量');
+      minQty = minQty === null || cmp(candidate, minQty) > 0 ? candidate : minQty;
+    }
+    if (side.max_qty !== undefined && side.max_qty !== null) {
+      const candidate = positiveAmountFromUnknown(side.max_qty, '最大下单量');
+      maxQty = maxQty === null || cmp(candidate, maxQty) < 0 ? candidate : maxQty;
+    }
+    if (side.min_qty_tick !== undefined && side.min_qty_tick !== null) {
+      const candidate = positiveAmountFromUnknown(side.min_qty_tick, '数量步长');
+      step = step === null || cmp(candidate, step) > 0 ? candidate : step;
+    }
+  }
+  const quantityStep = step ?? DEFAULT_QTY_STEP;
+  const minQuantity = minQty ?? quantityStep;
+  const maxQuantity = maxQty ?? DEFAULT_MAX_MARKET_QTY;
+  if (cmp(minQuantity, maxQuantity) > 0) throw new ShapeError('Variational 数量上下限规则不一致');
+  return { minQuantity, maxQuantity, quantityStep };
+}
+
+function maxQtyFraction(quantity: string): string {
+  // Variational indicative transport requires at most 12 integer and 8 fractional digits.
+  const trimmed = decimal(quantity, 'positive');
+  const dot = trimmed.indexOf('.');
+  if (dot < 0 || trimmed.length - dot - 1 <= 8) return trimmed;
+  return trimmed.slice(0, dot + 9).replace(/\.?0+$/, '') || '0';
+}
+
+export function variationalProbeQty(markPrice?: number): string {
+  if (markPrice === undefined || !Number.isFinite(markPrice) || markPrice <= 0) return '1';
+  if (markPrice >= 5000) return '0.01';
+  if (markPrice >= 500) return '0.1';
+  if (markPrice >= 50) return '1';
+  if (markPrice >= 5) return '10';
+  if (markPrice >= 0.5) return '100';
+  if (markPrice >= 0.05) return '1000';
+  if (markPrice >= 0.005) return '10000';
+  return '100000';
+}
+
+function slipHeadroom(side: 'buy' | 'sell', bid: string, ask: string, limitPrice: string | null): number | null {
+  if (limitPrice === null) return HEDGE_SLIPPAGE;
+  const refStr = side === 'buy' ? ask : bid;
+  try {
+    const diff = side === 'buy' ? sub(limitPrice, refStr) : sub(refStr, limitPrice);
+    if (cmp(diff, '0') <= 0) return null;
+    const refUnits = units(refStr);
+    if (refUnits <= 0n) return null;
+    const ppm = (units(diff) * 1_000_000n) / refUnits;
+    const minPpm = BigInt(Math.round(MIN_LEAD_SLIPPAGE * 1_000_000));
+    const maxPpm = BigInt(Math.round(MAX_LEAD_SLIPPAGE * 1_000_000));
+    if (ppm < minPpm) return null;
+    const capped = ppm > maxPpm ? maxPpm : ppm;
+    return Number(capped) / 1_000_000;
+  } catch {
+    return null;
+  }
+}
+
+export function createVariationalConnector(options: VariationalConnectorOptions): VenueConnector {
+  const { session, fetcher, statsLookup } = options;
+  const statsFetch = options.statsFetch ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const ruleTtlMs = options.ruleTtlMs ?? 30_000;
+
+  const rules = new Map<string, { instrument: Instrument; expiresAt: number }>();
+  let statsCache: { entries: Map<string, VariationalStatsEntry>; expiresAt: number } | null = null;
+
+  const capabilities: ConnectorCapabilities = {
+    transport: 'live',
+    clientOrderId: false,
+    queryByClientOrderId: false,
+    cancelByClientOrderId: false,
+    maxClientOrderIdLength: 0,
+    requestValidityMs: 15_000,
+    cancelable: false,
+  };
+
+  function handleRequestError(error: unknown, creds: VariationalTradingCredentials, mutation: boolean, verb: string): never {
+    const err = error as { rejected?: boolean; blocked?: boolean; orderRejected?: boolean; message?: string; variational?: boolean };
+    if (err?.orderRejected) {
+      throw new VenueError('rejected', err.message || `Variational ${verb}被拒绝`);
+    }
+    if (err?.rejected) {
+      session.report(creds.revision, 'rejected');
+      throw new VenueError(mutation ? 'rejected' : 'read-failed', err.message || 'Variational 会话认证已失效，请更新 token');
+    }
+    const text = err?.variational && err.message ? err.message : `Variational ${verb}失败：${describe(error)}`;
+    session.report(creds.revision, 'unavailable', text);
+    throw new VenueError(mutation ? 'uncertain' : 'read-failed', text);
+  }
+
+  async function requireCreds(mutation: boolean, binding?: AccountBinding, signal?: AbortSignal): Promise<VariationalTradingCredentials & { address: string }> {
+    const fail = (kind: 'not-sent' | 'read-failed', message: string): never => {
+      throw new VenueError(kind, message);
+    };
+    if (binding && (binding.venue !== 'variational' || binding.environment !== 'mainnet' || binding.accountMode !== 'one-way')) {
+      return fail(mutation ? 'not-sent' : 'read-failed', 'Variational 实盘连接器只接受 mainnet 的 Variational 单向持仓账户');
+    }
+    let creds = session.tradingCredentials();
+    if (!creds) {
+      return fail(mutation ? 'not-sent' : 'read-failed', 'Variational 会话未配置、已移除或已过期');
+    }
+    if (!creds.address) {
+      try {
+        const me = await requestVariational('/me', creds.token, { fetcher, signal: anySignal([signal], timeoutMs) });
+        const rawAddr = typeof (me as { address?: unknown } | null)?.address === 'string' ? (me as { address: string }).address : null;
+        if (!rawAddr || !/^0x[0-9a-fA-F]{40}$/.test(rawAddr)) {
+          return fail(mutation ? 'not-sent' : 'read-failed', '无法确认 Variational 钱包地址');
+        }
+        session.noteAddress(creds.token, rawAddr);
+        creds = { ...creds, rawAddress: rawAddr, address: rawAddr.toLowerCase() };
+      } catch (error) {
+        const err = error as { rejected?: boolean; message?: string; variational?: boolean };
+        const text = err?.variational && err.message ? err.message : `Variational 身份读取失败：${describe(error)}`;
+        session.report(creds.revision, err?.rejected ? 'rejected' : 'unavailable', err?.rejected ? '' : text);
+        throw new VenueError(mutation ? 'not-sent' : 'read-failed', text);
+      }
+    }
+    if (binding && creds.address !== binding.accountId) {
+      return fail(mutation ? 'not-sent' : 'read-failed', 'Variational 当前会话钱包与账户绑定不一致');
+    }
+    return creds as VariationalTradingCredentials & { address: string };
+  }
+
+  const knownMarkPrice = (base: string): number | undefined => statsLookup?.(base)?.markPrice ?? statsCache?.entries.get(base)?.markPrice;
+
+  async function loadStatsListing(base: string, signal: AbortSignal): Promise<VariationalStatsEntry> {
+    const fromShared = statsLookup?.(base);
+    if (fromShared) {
+      if (fromShared.category !== 'crypto' || fromShared.contractType !== 'perpetual') {
+        throw new ShapeError(`${base} 不是 Variational 加密永续合约`);
+      }
+      if (fromShared.fundingIntervalS !== null && fromShared.fundingIntervalS !== 3600) {
+        throw new ShapeError(`${base} 资金费周期 (${fromShared.fundingIntervalS}s) 暂不支持原生交易`);
+      }
+      return fromShared;
+    }
+    const time = now();
+    if (statsCache && time < statsCache.expiresAt) {
+      const hit = statsCache.entries.get(base);
+      if (!hit) throw new ShapeError(`Variational 未上架 ${base} 永续合约`);
+      if (hit.category !== 'crypto' || hit.contractType !== 'perpetual') {
+        throw new ShapeError(`${base} 不是 Variational 加密永续合约`);
+      }
+      if (hit.fundingIntervalS !== null && hit.fundingIntervalS !== 3600) {
+        throw new ShapeError(`${base} 资金费周期 (${hit.fundingIntervalS}s) 暂不支持原生交易`);
+      }
+      return hit;
+    }
+    const reply = await exchange(statsFetch, timeoutMs, {
+      url: VAR_STATS_V2_URL,
+      method: 'GET',
+      maxBytes: 4 * 1024 * 1024,
+      headers: { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT },
+    }, { signal });
+    if (reply.status !== 200) throw new VenueError('read-failed', `Variational 合约目录读取失败（HTTP ${reply.status}）`);
+    let parsed: ReturnType<typeof parseVarStats>;
+    try { parsed = parseVarStats(reply.data, now()); }
+    catch (error) { throw new ShapeError(error instanceof Error ? error.message : 'Variational 目录格式无效'); }
+    const entries = new Map<string, VariationalStatsEntry>();
+    for (const item of parsed.listings) {
+      const existing = entries.get(item.symbol);
+      if (existing && existing.contractType === 'perpetual' && item.contractType !== 'perpetual') continue;
+      entries.set(item.symbol, {
+        symbol: item.symbol,
+        contractType: item.contractType,
+        category: item.category,
+        fundingIntervalS: item.fundingIntervalS,
+        markPrice: item.markPrice,
+      });
+    }
+    statsCache = { entries, expiresAt: now() + STATS_CACHE_TTL_MS };
+    const found = entries.get(base);
+    if (!found) throw new ShapeError(`Variational 未上架 ${base} 永续合约`);
+    if (found.category !== 'crypto' || found.contractType !== 'perpetual') {
+      throw new ShapeError(`${base} 不是 Variational 加密永续合约`);
+    }
+    if (found.fundingIntervalS !== null && found.fundingIntervalS !== 3600) {
+      throw new ShapeError(`${base} 资金费周期 (${found.fundingIntervalS}s) 暂不支持原生交易`);
+    }
+    return found;
+  }
+
+  async function askIndicative(creds: VariationalTradingCredentials, base: string, quantity: string, signal: AbortSignal) {
+    const qty = maxQtyFraction(quantity);
+    if (!qty || isZero(qty)) throw new VenueError('not-sent', 'Variational 询价数量超出精度或为零');
+    let raw: unknown;
+    try {
+      raw = await requestVariational('/quotes/indicative', creds.token, {
+        fetcher,
+        address: creds.rawAddress,
+        signal: anySignal([signal], timeoutMs),
+        body: { instrument: cryptoInstrument(base), qty },
+      });
+    } catch (error) {
+      return handleRequestError(error, creds, false, '询价');
+    }
+    session.report(creds.revision, 'ready');
+    const value = record(raw, 'Variational 询价应答');
+    const echoed = record(value.instrument, 'Variational 合约信息');
+    if (echoed.underlying !== base || echoed.instrument_type !== 'perpetual_future' || echoed.settlement_asset !== 'USDC') {
+      throw new ShapeError('Variational 询价合约与请求不一致');
+    }
+    const returnedQty = positiveAmountFromUnknown(value.qty ?? qty, '询价数量');
+    if (cmp(returnedQty, qty) !== 0) throw new ShapeError('Variational 询价数量与请求不一致');
+    const bid = positiveAmountFromUnknown(value.bid, 'Variational 买一价');
+    const ask = positiveAmountFromUnknown(value.ask, 'Variational 卖一价');
+    const markPrice = positiveAmountFromUnknown(value.mark_price, 'Variational 标记价');
+    if (cmp(bid, ask) >= 0) throw new ShapeError('Variational 询价买卖价交叉');
+    const sourceTime = timestampMs(value.timestamp, 'Variational 报价时间');
+    const receivedAt = now();
+    if (sourceTime < receivedAt - QUOTE_FRESH_MAX_AGE_MS || sourceTime > receivedAt + FUTURE_TOLERANCE_MS) {
+      throw new ShapeError('Variational 询价时间无效或已过期');
+    }
+    const quoteId = typeof value.quote_id === 'string' && value.quote_id.length > 0 && value.quote_id.length <= 128
+      ? value.quote_id
+      : (() => { throw new ShapeError('Variational 缺少 quote_id'); })();
+    const limits = parseQtyLimits(value);
+    return { quoteId, bid, ask, markPrice, sourceTime, receivedAt, limits };
+  }
+
+  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, expectedRemoteId: string | null, expectedSide?: 'buy' | 'sell', expectedQuantity?: string): OrderReport {
+    const row = record(rawRow, 'Variational 委托回报');
+    const inst = row.instrument && typeof row.instrument === 'object' ? record(row.instrument, '合约') : null;
+    const underlying = typeof row.underlying === 'string' ? row.underlying : typeof inst?.underlying === 'string' ? inst.underlying : null;
+    if (underlying !== null && underlying !== base) throw new ShapeError('Variational 委托回报合约与请求不一致');
+    if (inst && inst.instrument_type !== undefined && inst.instrument_type !== 'perpetual_future') {
+      throw new ShapeError('Variational 委托回报合约类型与请求不一致');
+    }
+    const rawId = row.rfq_id ?? row.order_id ?? row.id;
+    const remoteId = checkedOrderId(rawId, expectedRemoteId);
+    const side = row.side === 'buy' || row.side === 'sell' ? row.side : (expectedSide ?? (() => { throw new ShapeError('Variational 委托方向无效'); })());
+    if (expectedSide !== undefined && side !== expectedSide) throw new ShapeError('Variational 委托回报方向与请求不一致');
+    const quantity = row.qty !== undefined || row.quantity !== undefined || row.order_qty !== undefined
+      ? positiveAmountFromUnknown(row.qty ?? row.quantity ?? row.order_qty, '委托数量')
+      : (expectedQuantity ?? (() => { throw new ShapeError('Variational 委托数量缺失'); })());
+    if (expectedQuantity !== undefined && cmp(quantity, expectedQuantity) !== 0) {
+      throw new ShapeError('Variational 委托回报数量与请求不一致');
+    }
+    const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : null;
+    const status = statusRaw ? (TERMINAL_STATUS[statusRaw] ?? WORKING_STATUS[statusRaw]) : undefined;
+    if (!status) throw new ShapeError(`Variational 委托状态 ${String(row.status).slice(0, 32)} 无法识别`);
+    const terminal = statusRaw ? Object.hasOwn(TERMINAL_STATUS, statusRaw) : false;
+    const rawFilled = row.filled_qty ?? row.executed_qty ?? row.filledQty;
+    const filledQuantity = rawFilled !== undefined && rawFilled !== null
+      ? nonNegativeAmountFromUnknown(rawFilled, '成交数量')
+      : status === 'filled' ? quantity : '0';
+    if (cmp(filledQuantity, quantity) > 0) throw new ShapeError('Variational 成交数量超过委托数量');
+    if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('Variational 已成交委托成交数量不足');
+    const rawPrice = row.execution_price ?? row.avg_price ?? row.price ?? row.fill_price;
+    const averagePrice = isZero(filledQuantity)
+      ? null
+      : (rawPrice !== undefined && rawPrice !== null && rawPrice !== '' ? optionalPrice(decimalFromUnknown(rawPrice, '成交均价', 'positive'), '成交均价') : null);
+    if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('Variational 有成交但没有成交均价');
+    const updatedRaw = row.updated_at ?? row.executed_at ?? row.created_at ?? row.timestamp;
+    const updatedAt = updatedRaw !== undefined && updatedRaw !== null ? timestampMs(updatedRaw, '委托更新时间') : now();
+    return { clientOrderId, remoteId, symbol, side, quantity, filledQuantity, averagePrice, status, terminal, updatedAt };
+  }
+
+  async function reading<T>(work: () => Promise<T>): Promise<T> {
+    try { return await work(); }
+    catch (error) {
+      if (error instanceof ShapeError) throw new VenueError('read-failed', `Variational 应答无法使用：${error.message}`);
+      throw error;
+    }
+  }
+
+  return {
+    venue: 'variational',
+    capabilities,
+    available: () => session.tradingCredentials() !== null,
+
+    instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => {
+      if (!isDynamicNativeSymbol(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Variational 原生可交易合约内`);
+      const base = nativeBaseOf(symbol)!;
+      const listing = await loadStatsListing(base, signal);
+      const cached = rules.get(symbol), time = now();
+      if (cached && time >= cached.expiresAt - ruleTtlMs && time < cached.expiresAt) return { ...cached.instrument };
+      const creds = await requireCreds(false, undefined, signal);
+      const probeQty = variationalProbeQty(listing.markPrice);
+      const probe = await askIndicative(creds, base, probeQty, signal);
+      const fields = {
+        tickSize: VARIATIONAL_TICK_SIZE,
+        quantityStep: probe.limits.quantityStep,
+        minQuantity: probe.limits.minQuantity,
+        maxQuantity: probe.limits.maxQuantity,
+        maxMarketQuantity: probe.limits.maxQuantity,
+        minNotional: '0',
+      };
+      const instrument: Instrument = {
+        venue: 'variational',
+        symbol,
+        kind: 'linear-perpetual',
+        settleAsset: 'USDC',
+        contractSize: '1',
+        ...fields,
+        catalogVersion: `vr-${createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 16)}`,
+      };
+      rules.set(symbol, { instrument, expiresAt: now() + ruleTtlMs });
+      return { ...instrument };
+    }),
+
+    quote: (symbol: string, { signal, quantity }: QuoteOptions) => reading(async (): Promise<Quote> => {
+      if (!isDynamicNativeSymbol(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Variational 可读合约内`);
+      const base = nativeBaseOf(symbol)!;
+      const creds = await requireCreds(false, undefined, signal);
+      const probeQty = quantity ?? rules.get(symbol)?.instrument.minQuantity ?? variationalProbeQty(knownMarkPrice(base));
+      const quoted = await askIndicative(creds, base, probeQty, signal);
+      return {
+        venue: 'variational',
+        symbol,
+        bid: quoted.bid,
+        ask: quoted.ask,
+        sourceTime: quoted.sourceTime,
+        receivedAt: quoted.receivedAt,
+        connectionGeneration: 0,
+        sequence: null,
+        complete: true,
+      };
+    }),
+
+    account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+      if (symbols.length === 0 || symbols.some(symbol => !isDynamicNativeSymbol(symbol))) {
+        throw new VenueError('read-failed', 'Variational 账户快照的合约无效');
+      }
+      const creds = await requireCreds(false, binding, signal);
+      const wantedBases = new Map<string, string>();
+      for (const symbol of symbols) wantedBases.set(nativeBaseOf(symbol)!, symbol);
+      const [rawPositions, rawOrders] = await (async () => {
+        try {
+          return await Promise.all([
+            requestVariational('/positions', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) }),
+            requestVariational('/orders/v2?limit=50', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) }),
+          ]);
+        } catch (error) {
+          return handleRequestError(error, creds, false, '账户读取');
+        }
+      })();
+      session.report(creds.revision, 'ready');
+      const posList = Array.isArray(rawPositions)
+        ? rawPositions
+        : list((record(rawPositions, 'Variational 持仓')).positions ?? [], 'Variational 持仓');
+      const positions: Position[] = [];
+      const seenPositions = new Set<string>();
+      for (const item of posList) {
+        const outer = record(item, '持仓记录');
+        const info = outer.position_info && typeof outer.position_info === 'object' ? record(outer.position_info, '持仓信息') : outer;
+        const inst = record(info.instrument, '持仓合约');
+        if (inst.instrument_type !== 'perpetual_future' || inst.settlement_asset !== 'USDC' || typeof inst.underlying !== 'string') continue;
+        const symbol = wantedBases.get(inst.underlying);
+        if (!symbol) continue;
+        const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
+        if (isZero(signedQty)) continue;
+        if (seenPositions.has(symbol)) throw new ShapeError(`Variational 持仓包含重复合约 ${symbol}`);
+        seenPositions.add(symbol);
+        const isLong = cmp(signedQty, '0') > 0;
+        positions.push({ symbol, side: isLong ? 'long' : 'short', quantity: isLong ? signedQty : sub('0', signedQty) });
+      }
+      const orderContainer = Array.isArray(rawOrders)
+        ? rawOrders
+        : list((record(rawOrders, 'Variational 委托列表')).result ?? (record(rawOrders, 'Variational 委托列表')).orders ?? [], 'Variational 委托列表');
+      const openOrders: OpenOrder[] = [];
+      for (const item of orderContainer) {
+        const row = record(item, '活动委托');
+        const inst = row.instrument && typeof row.instrument === 'object' ? record(row.instrument, '委托合约') : null;
+        if (inst && inst.instrument_type !== undefined && inst.instrument_type !== 'perpetual_future') continue;
+        const underlying = typeof row.underlying === 'string' ? row.underlying : typeof inst?.underlying === 'string' ? inst.underlying : null;
+        const symbol = underlying ? wantedBases.get(underlying) : undefined;
+        if (!symbol) continue;
+        const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : '';
+        if (Object.hasOwn(TERMINAL_STATUS, statusRaw)) continue;
+        if (!Object.hasOwn(WORKING_STATUS, statusRaw)) throw new ShapeError(`Variational 活动委托状态 ${statusRaw.slice(0, 24)} 无法识别`);
+        const remoteId = checkedOrderId(row.rfq_id ?? row.order_id ?? row.id);
+        openOrders.push({ symbol, clientOrderId: null, remoteId });
+      }
+      const positionModes: Record<string, 'one-way' | 'hedge'> = {};
+      for (const symbol of symbols) positionModes[symbol] = 'one-way';
+      return { venue: 'variational', accountId: creds.address, positionModes, positions, openOrders, receivedAt: now() };
+    }),
+
+    async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode }: PlaceOptions): Promise<OrderReport> {
+      const refuse = (message: string): never => { throw new VenueError('not-sent', `Variational 委托未发送：${message}`); };
+      if (!isDynamicNativeSymbol(request.symbol)) refuse(`${request.symbol} 不是 Variational 可交易合约`);
+      const base = nativeBaseOf(request.symbol)!;
+      const isMarket = request.type === 'market' && request.limitPrice === null;
+      const isProtectedIoc = request.type === 'limit' && request.timeInForce === 'ioc' && request.limitPrice !== null;
+      if (!isMarket && !isProtectedIoc) refuse('Variational 仅支持市价询价成交或带保护价的 IOC 委托');
+      if (positionMode !== undefined && positionMode !== 'one-way') refuse('Variational 只支持单向持仓模式');
+
+      const creds = await requireCreds(true, binding, signal);
+      let quoted: Awaited<ReturnType<typeof askIndicative>>;
+      try {
+        quoted = await askIndicative(creds, base, request.quantity, signal);
+      } catch (error) {
+        if (error instanceof VenueError) throw new VenueError('not-sent', error.message);
+        throw new VenueError('not-sent', `Variational 发送前询价失败：${describe(error)}`);
+      }
+      if (!isMultiple(request.quantity, quoted.limits.quantityStep)) {
+        refuse(`数量 ${request.quantity} 不是最新步长 ${quoted.limits.quantityStep} 的整数倍`);
+      }
+      if (cmp(request.quantity, quoted.limits.minQuantity) < 0 || cmp(request.quantity, quoted.limits.maxQuantity) > 0) {
+        refuse(`数量须在 ${quoted.limits.minQuantity} 至 ${quoted.limits.maxQuantity} 之间`);
+      }
+      if (request.limitPrice !== null) {
+        const quotedPrice = request.side === 'buy' ? quoted.ask : quoted.bid;
+        if (request.side === 'buy' ? cmp(quotedPrice, request.limitPrice) > 0 : cmp(quotedPrice, request.limitPrice) < 0) {
+          throw new VenueError('not-sent', `Variational 委托未发送：最新询价 ${quotedPrice} 已越过保护价 ${request.limitPrice}`, { reasonCode: 'price_moved' });
+        }
+      }
+      const maxSlippage = slipHeadroom(request.side, quoted.bid, quoted.ask, request.limitPrice);
+      if (maxSlippage === null) {
+        throw new VenueError('not-sent', `Variational 委托未发送：最新询价相对保护价 ${request.limitPrice} 滑点空间不足 1 bp`, { reasonCode: 'price_moved' });
+      }
+
+      try { beforeSend(); }
+      catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '发送前守卫拒绝'); }
+
+      let answer: unknown;
+      try {
+        answer = await requestVariationalWrite('/orders/new/market', creds.token, {
+          fetcher,
+          address: creds.rawAddress,
+          signal: anySignal([signal], timeoutMs),
+          body: { quote_id: quoted.quoteId, side: request.side, max_slippage: maxSlippage, is_reduce_only: request.reduceOnly },
+        });
+      } catch (error) {
+        return handleRequestError(error, creds, true, '下单');
+      }
+      try {
+        const row = record(answer, 'Variational 下单回执');
+        const remoteId = checkedOrderId(row.rfq_id ?? row.order_id ?? row.id);
+        if (typeof row.status === 'string') {
+          try {
+            return parseOrderRow(row, request.symbol, base, request.clientOrderId, remoteId, request.side, request.quantity);
+          } catch (inner) {
+            if (!(inner instanceof ShapeError)) throw inner;
+          }
+        }
+        return {
+          clientOrderId: request.clientOrderId,
+          remoteId,
+          symbol: request.symbol,
+          side: request.side,
+          quantity: request.quantity,
+          filledQuantity: '0',
+          averagePrice: null,
+          status: 'acknowledged',
+          terminal: false,
+          updatedAt: now(),
+        };
+      } catch (error) {
+        throw new VenueError('uncertain', `Variational 下单回执无法确认：${describe(error)}`);
+      }
+    },
+
+    async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
+      if (remoteId == null || !isDynamicNativeSymbol(request.symbol)) return null;
+      const base = nativeBaseOf(request.symbol)!;
+      const creds = await requireCreds(false, binding, signal);
+      const fetchList = async (path: `/orders/v2?${string}`) => requestVariational(path, creds.token, {
+        fetcher,
+        address: creds.rawAddress,
+        signal: anySignal([signal], timeoutMs),
+      });
+      const extract = (payload: unknown) => Array.isArray(payload)
+        ? payload
+        : list((record(payload, 'Variational 查单应答')).result ?? (record(payload, 'Variational 查单应答')).orders ?? [], 'Variational 委托列表');
+      const byRemote = (items: unknown[]) => items.filter(item => {
+        if (!item || typeof item !== 'object') return false;
+        const obj = item as Record<string, unknown>;
+        return obj.rfq_id === remoteId || obj.order_id === remoteId || obj.id === remoteId;
+      });
+      let raw: unknown;
+      try {
+        raw = await fetchList(`/orders/v2?rfq_id=${encodeURIComponent(remoteId)}`);
+      } catch (error) {
+        return handleRequestError(error, creds, false, '查单');
+      }
+      session.report(creds.revision, 'ready');
+      return reading(async () => {
+        let matches = byRemote(extract(raw));
+        if (matches.length === 0) {
+          let recent: unknown;
+          try { recent = await fetchList('/orders/v2?limit=50'); }
+          catch (error) { return handleRequestError(error, creds, false, '查单'); }
+          matches = byRemote(extract(recent));
+        }
+        if (matches.length === 0) return null;
+        if (matches.length > 1) throw new ShapeError(`Variational 同一委托编号 ${remoteId} 返回多条记录`);
+        return parseOrderRow(matches[0], request.symbol, base, request.clientOrderId, remoteId, request.side, request.quantity);
+      });
+    },
+
+    async cancel(): Promise<OrderReport> {
+      throw new VenueError('not-sent', 'Variational 仅支持市价询价成交，无挂单可撤');
+    },
+  };
+}

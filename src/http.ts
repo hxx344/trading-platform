@@ -8,6 +8,7 @@ import { isIP } from 'node:net';
 import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, TRANSFER_CONFIG_KEYS, UUID, VENUES, exactKeys, parsePage, type Venue } from './contracts.ts';
+import { NATIVE_SYMBOLS } from './native-spread/symbols.ts';
 import type { Executor } from './executor.ts';
 import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
@@ -212,6 +213,17 @@ export interface ServiceViews {
   fundingbook?: FundingBookViews;
   /** ASTER 配对双边错价 GTX 拆单平仓（aster/unwind.ts，docs/aster-unwind.md）。 */
   asterUnwind?: UnwindViews;
+  /** 原生跨所 Variational 交易会话、可用标的列表与双边标的行情/深度/资金费详情。 */
+  nativeSpread?: {
+    varSession?: {
+      view(): unknown;
+      update(body: unknown): Promise<unknown>;
+      refreshNow?(body: unknown): Promise<unknown>;
+      remove?(body: unknown): Promise<unknown>;
+    };
+    symbols?(): unknown;
+    details?(input: unknown, signal: AbortSignal): Promise<unknown>;
+  };
 }
 
 /** accessToken is exchanged at /login for a session of its own, as is the password (sessions.ts). */
@@ -1210,6 +1222,45 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const venue = url.searchParams.get('venue') ?? '', symbol = url.searchParams.get('symbol') ?? '';
       if (!(VENUES as readonly string[]).includes(venue)) return send(response, 400, { code: 'venue', message: '交易所无效' });
       return send(response, 200, await executor.observe(venue as Venue, symbol));
+    }
+    if (request.method === 'GET' && url.pathname === '/api/native-spread/var-session') {
+      if (!views?.nativeSpread?.varSession) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' });
+      return send(response, 200, views.nativeSpread.varSession.view());
+    }
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/var-session') {
+      if (!views?.nativeSpread?.varSession) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' });
+      return send(response, 200, await views.nativeSpread.varSession.update(await readJson(request)));
+    }
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/var-session/refresh') {
+      if (!views?.nativeSpread?.varSession?.refreshNow) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' });
+      return send(response, 200, await views.nativeSpread.varSession.refreshNow(await readJson(request)));
+    }
+    if (request.method === 'POST' && url.pathname === '/api/native-spread/var-session/remove') {
+      if (!views?.nativeSpread?.varSession?.remove) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' });
+      return send(response, 200, await views.nativeSpread.varSession.remove(await readJson(request)));
+    }
+    if (request.method === 'GET' && url.pathname === '/api/native-spread/symbols') {
+      if (!executor.nativeConfigured()) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所交易' });
+      return send(response, 200, views?.nativeSpread?.symbols ? views.nativeSpread.symbols() : { symbols: [...NATIVE_SYMBOLS], core: [...NATIVE_SYMBOLS], source: 'static' });
+    }
+    if (request.method === 'GET' && url.pathname === '/api/native-spread/details') {
+      if (!executor.nativeConfigured()) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所交易' });
+      if (!views?.nativeSpread?.details) return send(response, 503, { code: 'not_ready', message: '原生跨所详情尚未初始化' });
+      const query = Object.fromEntries(url.searchParams);
+      if (Object.keys(query).length !== url.searchParams.size) return send(response, 400, { code: 'invalid_query', message: '查询参数重复' });
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      const timer = setTimeout(cancel, 20_000);
+      (timer as { unref?: () => void }).unref?.();
+      response.once('close', cancel);
+      try {
+        const result = await views.nativeSpread.details(query, controller.signal);
+        if (!response.destroyed) return send(response, 200, result);
+        return;
+      } finally {
+        clearTimeout(timer);
+        response.off('close', cancel);
+      }
     }
     if (request.method === 'POST' && url.pathname === '/api/native-spread/request-status') return send(response, 200, executor.nativeRequestStatus(await readJson(request), sessionId(request)));
     if (request.method === 'GET' && url.pathname === '/api/native-spread/state') return send(response, 200, executor.nativeState());

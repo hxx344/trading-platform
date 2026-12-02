@@ -1,9 +1,7 @@
-// O7 (docs/oil.md section 12): the oil and hynix book readers take a leg's best bid and ask from the market monitor's perpetual
-// collector (public WebSockets, src/monitor/perpetual.ts) when it has a recent one, and read the venue over REST otherwise.
-// This file maps a venue and contract to the collector's key and decides whether its book can stand in for a REST read.
+// Map a venue contract to the collector's key and decide whether its public book can replace a REST read.
 import { VENUE_READ_SYMBOLS, type Venue } from '../contracts.ts';
 import { INSTRUMENT_IDS } from '../live/instrument-ids.ts';
-import { QUOTE_FUTURE_MS } from './rules.ts';
+import { QUOTE_FUTURE_MS } from './read-timing.ts';
 
 /** A pushed book is used only while its venue time is at most this old (one read round); older legs are read over REST. */
 export const PUSHED_MAX_AGE_MS = 3_000;
@@ -35,8 +33,7 @@ function price(value: number): string | null {
 
 /**
  * The collector's book for this leg when it can replace a REST read now: both sides present and ordered (bid < ask), prices
- * per contract (multiplier 1), and the venue time no older than PUSHED_MAX_AGE_MS nor more than the rules' QUOTE_FUTURE_MS ahead (defensive: the
- * collector already clamps its book time to the local receive time).
+ * per contract (multiplier 1), and the earlier of the two sides' venue times within the allowed clock window.
  */
 export function pushedBook(collector: CollectorBooks | null, venue: Venue, symbol: string, now: number): PushedBook | null {
   const key = collector ? collectorSymbol(venue, symbol) : null;

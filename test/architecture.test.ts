@@ -19,6 +19,7 @@ const execution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', '
 
 function layer(file: string): number {
   if (foundation.has(file) || file.startsWith('src/core/')) return 0;
+  if (file.startsWith('src/dual-leg/')) return 1; // Shared market and position readers sit below execution and business code.
   if (contracts.has(file) || file.startsWith('src/vendor/') || (file.startsWith('src/live/') && file !== 'src/live/canary.ts')) return 1;
   if (execution.has(file) || file.startsWith('src/legs/')) return 2;
   return 3; // Business modules and process wiring. A newly added business directory is covered automatically.
@@ -114,10 +115,11 @@ test('扫描语义：声明级类型、内联类型、重导出、动态导入�
 test('守卫能发现动态回边、同组新增边、自环和基础文件对新业务的引用', () => {
   const graph = runtimeGraph(new Map([
     ['src/core/a.ts', readDependencies('src/core/a.ts', "import '../new/b.ts'; import type { T } from '../new/types.ts';")],
+    ['src/dual-leg/reader.ts', readDependencies('src/dual-leg/reader.ts', "import '../new/b.ts';")],
     ['src/new/b.ts', readDependencies('src/new/b.ts', "export * from './c.ts'; import './b.ts';")],
     ['src/new/c.ts', readDependencies('src/new/c.ts', "void import('../core/a.ts'); import './b.ts';")],
   ]));
-  checkBaseline(upwardEdges(graph), ['src/core/a.ts -> src/new/b.ts']);
+  checkBaseline(upwardEdges(graph), ['src/core/a.ts -> src/new/b.ts', 'src/dual-leg/reader.ts -> src/new/b.ts']);
   checkBaseline(cycleEdges(graph), ['src/core/a.ts -> src/new/b.ts', 'src/new/b.ts -> src/new/c.ts',
     'src/new/c.ts -> src/core/a.ts', 'src/new/c.ts -> src/new/b.ts', 'src/new/b.ts -> src/new/b.ts']);
 });

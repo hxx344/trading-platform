@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
 import { cmp, decimal, sub } from '../decimal.ts';
+import { QUOTE_FUTURE_MS, QUOTE_MAX_AGE_MS } from '../dual-leg/read-timing.ts';
 import { comparePremium, premiumPercent } from '../hynix/sizing.ts';
 import {
   BASE_LEG, BLOCKED_GAP_MS, BLOCKED_NOTIFY_MS, FAILURE_LIMIT, JOB_TIMEOUT_MS, LEG_LABELS, MARKET_LABELS, MAX_RULE_JOB_MS, PHASE_NAMES, PREMIUM_LEG, RETRY_MS, RULE_LEGS, RULE_MARKETS, actionName, beijingDay, idleLive, isFinal, liveOf, opensOn, planLegs, planRows, ruleIntent, ruleSession, sameAccount, settleJob, thresholdBounds,
@@ -21,10 +22,6 @@ export const OIL_RULES_DATABASE = 'oil-rules.sqlite';
 export const RULES_SCHEMA_VERSION = 2;
 export const MAX_RULES = 12;
 export const MAX_EVENTS = 30;
-/** Books older than this, or a gap this long between two readings, are not judged (the workbench's QUOTE_MAX_AGE). */
-export const QUOTE_MAX_AGE_MS = 10_000;
-/** A book stamped further ahead of the server clock than this is not trusted. */
-export const QUOTE_FUTURE_MS = 1_000;
 const THRESHOLD_LIMIT = '1000', BARRELS_LIMIT = '10000', NOTIONAL_LIMIT = '1000000';
 /** Hynix premiums cannot fall below −100 %; the workbench allows −99. */
 const THRESHOLD_LOW: Record<RuleMarket, string> = { oil: `-${THRESHOLD_LIMIT}`, hynix: '-99' };

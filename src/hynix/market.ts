@@ -2,12 +2,18 @@
 // the accounts' hynix positions, read the same way as oil's, and the two legs' notional balance per venue (section 7.4). The
 // spread rules judge on these books (docs/hynix.md 8.2); a preview and a send read their own.
 import { HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, VENUE_NAMES, parseInstrument, type Instrument, type Venue } from '../contracts.ts';
-import { MARKET_READ_MS, MARKET_TIMEOUT_MS, POSITIONS_READ_MS, POSITIONS_TIMEOUT_MS, bounded, createMarketReader, type BookSlot, type OilMarketOptions } from '../oil/market.ts';
+import type { VenueConnector } from '../connector.ts';
+import { createMarketReader, type BookSlot, type MarketReadConnector, type MarketReadOptions } from '../dual-leg/market-reader.ts';
+import { MARKET_READ_MS, MARKET_TIMEOUT_MS, POSITIONS_READ_MS, POSITIONS_TIMEOUT_MS, boundedRead } from '../dual-leg/read-timing.ts';
 import { balanceLevel, pairBalance, rebalanceOrder, type BalanceLevel, type BalanceSettings, type PairBalance, type RebalanceOrder } from './balance.ts';
 import { midOf, premiumPercent } from './sizing.ts';
 
 /** Contract rules change rarely: a good read is kept this long before it is read again (a failed one is retried next round). */
 export const RULES_READ_MS = 10 * 60_000;
+
+interface HynixMarketOptions extends MarketReadOptions {
+  connectors: readonly (MarketReadConnector & Pick<VenueConnector, 'instrument'>)[];
+}
 
 type Rules = Pick<Instrument, 'contractSize' | 'quantityStep' | 'minQuantity'>;
 interface RulesSlot { rules: Rules | null; readAt: number | null; failedAt: number | null; error: string | null }
@@ -25,7 +31,7 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
  * against the ordinary ask (sell the ADR, buy the share: what shorting the premium gets); buy = ADR ask against the
  * ordinary bid (what going long the premium costs). Across venues: one contract's first bid − second ask and back for every two venues, USDT.
  */
-export function createHynixMarket(options: OilMarketOptions) {
+export function createHynixMarket(options: HynixMarketOptions) {
   const reader = createMarketReader({ ...options, symbols: HYNIX_SYMBOLS });
   const { venues, slot, book, oldest } = reader;
   const now = options.now ?? Date.now;
@@ -56,7 +62,7 @@ export function createHynixMarket(options: OilMarketOptions) {
       const target = rules.get(`${connector.venue}:${symbol}`)!;
       if (target.readAt !== null && target.error === null && now() - target.readAt < RULES_READ_MS) return;
       try {
-        const { contractSize, quantityStep, minQuantity } = parseInstrument(await bounded(signal => connector.instrument(symbol, { signal }), positionsTimeoutMs), connector.venue, symbol);
+        const { contractSize, quantityStep, minQuantity } = parseInstrument(await boundedRead(signal => connector.instrument(symbol, { signal }), positionsTimeoutMs), connector.venue, symbol);
         Object.assign(target, { rules: { contractSize, quantityStep, minQuantity }, readAt: now(), error: null });
       } catch (error) { Object.assign(target, { failedAt: now(), error: message(error) }); }
     })));

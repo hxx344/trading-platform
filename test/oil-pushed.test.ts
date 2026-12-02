@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PUSHED_MAX_AGE_MS, collectorSymbol, pushedBook, pushedBooks, type CollectorBook } from '../src/oil/pushed.ts';
+import { PUSHED_MAX_AGE_MS, collectorSymbol, pushedBook, pushedBooks, type CollectorBook } from '../src/dual-leg/pushed-books.ts';
 import { createOilMarket } from '../src/oil/market.ts';
 import { createHynixMarket } from '../src/hynix/market.ts';
 import { createOilRules } from '../src/oil/rules.ts';

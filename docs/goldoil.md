@@ -101,8 +101,8 @@
   - `goldoilViews` 给出 `GET /api/goldoil/market` 与 `GET /api/goldoil/state`。两个接口须登录，未配置 `oil` 时 404；只读令牌放行范围同海力士。
   - `oilLoops` 多「金油盘口读取」（3 秒）与「金油持仓读取」（15 秒）两个循环，失败只记日志，不触发任何规则。
 - **`src/goldoil/market.ts`**：
-  - 用 `createMarketReader` 读三个合约，按第 2 节给出金油比。跨所只列 XAU。
-  - 金油行情自己读一份 CL / BZ 盘口，与原油行情各读各的（REST 时每所每轮多两次公开读取；有推送盘口时取推送）。
+  - 金油用 `GOLDOIL_SYMBOLS` 创建独立的行情与持仓读取器。每所读取 XAU、CL、BZ，按第 2 节计算金油比，跨所只列 XAU。[公共读取器](../src/dual-leg/market-reader.ts)
+  - 金油和原油各自缓存 CL、BZ。每条腿优先采用可用推送，缺少可用推送的腿独立回退 REST。XAU 读取失败时，其他品种的轮询仍按各自的节奏运行。
 - **`src/live/instrument-ids.ts`**：OKX `XAUUSDT` ↔ `XAU-USDT-SWAP`。
 - **模拟交易所**：上架 XAUUSDT（Binance 步长 0.001，Bybit 步长 0.01）。
 - **飞书**：`describeGoldOilJob` 写方向（做多 / 做空金油比）、各腿计划与成交数量、均价和成交比值（XAU 均价 ÷ 油均价）；跨所写价差。

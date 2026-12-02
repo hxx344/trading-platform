@@ -10,7 +10,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { OIL_SYMBOLS, VENUE_NAMES, accountKey, type AccountBinding, type Venue } from '../contracts.ts';
 import type { LedgerEntry, LedgerKind, PnlPosition, VenueConnector } from '../connector.ts';
 import { decimal, fromUnits, units } from '../decimal.ts';
-import { bounded } from './market.ts';
+import { boundedRead } from '../dual-leg/read-timing.ts';
 
 export const OIL_PNL_DATABASE = 'oil-pnl.sqlite';
 const SCHEMA_VERSION = 1;
@@ -234,7 +234,7 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
       const slot = slots[index]!, connector = connectorOf(account.venue);
       try {
         if (!connector?.pnlPositions) throw new Error(`${VENUE_NAMES[account.venue]} 连接器不支持盈亏读取`);
-        const snapshot = await bounded(signal => connector.pnlPositions!(account, OIL_SYMBOLS, { signal }), pnlTimeoutMs);
+        const snapshot = await boundedRead(signal => connector.pnlPositions!(account, OIL_SYMBOLS, { signal }), pnlTimeoutMs);
         if (snapshot.venue !== account.venue || snapshot.accountId !== account.accountId) throw new Error(`${VENUE_NAMES[account.venue]} 账户真实身份与配置不一致`);
         if (!Number.isSafeInteger(snapshot.receivedAt) || snapshot.receivedAt <= 0) throw new Error('盈亏持仓读取时刻无效');
         const rows = snapshot.positions.map(checkedPosition);
@@ -283,7 +283,7 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
           if (!connector?.ledger) throw new Error(`${VENUE_NAMES[account.venue]} 连接器不支持账单读取`);
           for (let from = Math.max(state.start, state.covered_until - LEDGER_REREAD_MS); from < started && !stopped();) {
             const to = Math.min(started, from + LEDGER_WINDOW_MS);
-            const entries = (await bounded(signal => connector.ledger!(account, symbol, { from, to }, { signal }), ledgerTimeoutMs)).map(entry => checkedEntry(entry, symbol, from, to));
+            const entries = (await boundedRead(signal => connector.ledger!(account, symbol, { from, to }, { signal }), ledgerTimeoutMs)).map(entry => checkedEntry(entry, symbol, from, to));
             store(key, entries, symbol, to);
             from = to;
           }

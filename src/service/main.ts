@@ -49,7 +49,7 @@ import { goldoilViews, heldAttentionJobs, hynixBalanceCheck, hynixBusy, hynixVie
 import { oilSummary } from './oil-config.ts';
 import { closeMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor, settleMonitor, stopMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
-import { pushedBooks } from '../oil/pushed.ts';
+import { pushedBooks } from '../dual-leg/pushed-books.ts';
 import { monitorSummary } from './monitor-config.ts';
 import { assetSummary } from './asset-config.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
@@ -322,8 +322,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
-  // O7: the oil and hynix books come from the market monitor's perpetual collector when it has a recent one (oil/pushed.ts);
-  // the monitor opens further down, so the source looks it up on each read (no collector: every leg is read over REST).
+  // Each dual-leg market uses a recent book from the monitor's perpetual collector when available.
+  // The monitor opens further down, so the source looks it up on each read.
   let collector: PerpetualMonitor | null = null;
   const pushed = pushedBooks(() => collector, Date.now);
   // Oil accounts are locked and checked before the store opens: a failed check refuses start (oil.ts).

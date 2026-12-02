@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
 import { createHynixMarket, RULES_READ_MS, type BalanceRow } from '../src/hynix/market.ts';
-import { pushedBooks, type CollectorBook } from '../src/oil/pushed.ts';
+import { pushedBooks, type CollectorBook } from '../src/dual-leg/pushed-books.ts';
 import { DEFAULT_BALANCE_SETTINGS } from '../src/hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../src/hynix/balance-store.ts';
 import { BALANCE_ALERT_DELAY_MS, BALANCE_ALERT_REPEAT_MS, BALANCE_FAILURE_LOG_MS, createBalanceAlerts, fixed2 } from '../src/hynix/balance-alert.ts';
@@ -95,7 +95,8 @@ test('读数不可用：持仓未读到、读取失败或过期，盘口缺失�
   await v.market.refreshQuotes();
   assert.equal(binance().status, 'paired');
 
-  // Books older than 2 × 3 s + 3 s.
+  // The ordinary-share book stops advancing; after 2 × 3 s + 3 s the balance expires.
+  v.clock.now += 9_001;
   v.binance.setBook('SKHYNIXUSDT', { ageMs: 9_001 });
   await v.market.refreshQuotes();
   assert.match(reason(binance()), /^SKHYNIXUSDT 盘口已过期$/);

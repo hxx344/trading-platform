@@ -2,7 +2,7 @@
 // venue and the accounts' positions in them, read the same way as oil's and hynix's. Reads only: a preview and a send read
 // their own books, and no rule judges on these. The oil books are read here apart from the oil market's.
 import { GOLD_SYMBOL, GOLDOIL_SYMBOLS, OIL_SYMBOLS } from '../contracts.ts';
-import { createMarketReader, type BookSlot, type OilMarketOptions } from '../oil/market.ts';
+import { createMarketReader, type BookSlot, type MarketReadOptions } from '../dual-leg/market-reader.ts';
 import { midOf } from '../hynix/sizing.ts';
 import { goldOilRatio } from './ratio.ts';
 
@@ -11,7 +11,7 @@ import { goldOilRatio } from './ratio.ts';
  * shorting the ratio gets); buy = gold ask ÷ oil bid (long gold, short oil: what going long the ratio costs). Across venues
  * only gold: its first bid − second ask and back for every two venues, USDT (oil across venues is the oil page's).
  */
-export function createGoldOilMarket(options: OilMarketOptions) {
+export function createGoldOilMarket(options: MarketReadOptions) {
   const reader = createMarketReader({ ...options, symbols: GOLDOIL_SYMBOLS });
   const { venues, slot, book, oldest } = reader;
   const mid = (item: BookSlot): string | null => item.bid !== null && item.ask !== null ? midOf(item.bid, item.ask) : null;

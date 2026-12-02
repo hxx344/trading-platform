@@ -14,7 +14,7 @@ import { isDedicatedCommodityBase, isDynamicNativeSymbol, knownEquityTickerOf, n
 import {
   VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
-import { VAR_STATS_V2_URL, parseVarStats } from '../var-screener/model.ts';
+import { VAR_STATS_V2_URL, parseVarStats } from '../vendor/variational-stats.ts';
 import { exchange, type FetchLike } from './http.ts';
 import { ShapeError, amount, cashAmount, checkedOrderId, describe, list, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record } from './values.ts';
 

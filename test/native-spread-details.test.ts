@@ -18,12 +18,13 @@ import { openStore } from '../src/store.ts';
 import * as bn from './live-fake-binance.ts';
 import * as ok from './live-fake-okx.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
+import { varStatsFixture, varStatsReceivedAt } from './fixtures/variational-stats.ts';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开 /funding/v2 不带 cookie 与跨币结算提示', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-details-'));
-  const now = Date.UTC(2026, 11, 2, 6, 0, 0);
+  const now = varStatsReceivedAt;
   const addr = '0x1234567890abcdef1234567890abcdef12345678';
   const token = fakeVariationalToken(now + 3_600_000, 'd1', addr);
   const seenVarCookies: { path: string; cookie: string | null }[] = [];
@@ -76,14 +77,7 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
       return json([{ symbol: 'KAITOUSDT', fundingIntervalHours: 4 }]);
     }
     if (u.hostname.includes('variational.io') && u.pathname === '/metadata/v2/stats') {
-      return json({
-        listings: [{
-          ticker: 'KAITO-PERP', contract_type: 'perpetual', name: 'Kaito', mark_price: '2.051',
-          volume_24h: '1250000', open_interest: { long_open_interest: '150000', short_open_interest: '140000' },
-          funding: { interval_seconds: 3600, next: { annualized_rate: '0.1752' } },
-          quotes: { updated_at: new Date(now).toISOString(), base: { bid: '2.049', ask: '2.053' }, size_1k: { bid: '2.048', ask: '2.054' }, size_100k: { bid: '2.040', ask: '2.062' } },
-        }],
-      });
+      return json(varStatsFixture);
     }
     return json({}, 404);
   };
@@ -121,11 +115,22 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
     assert.equal(unauth.long.impacts[3]!.buyVwap, '2.001');
     assert.equal(unauth.long.impacts[3]!.buyImpactBps, 5);
     assert.equal(unauth.short.depthKind, 'olp_tiers');
-    assert.equal(unauth.short.olpTiers?.length, 3);
+    assert.deepEqual(unauth.short.olpTiers?.map(tier => [tier.tier, tier.bid, tier.ask]), [
+      ['base', '2.0490', '2.0530'], ['1k', '2.048', '2.054'], ['100k', '2.040', '2.062'],
+    ]);
+    assert.equal(unauth.short.quoteTime, now - 10_000);
+    assert.equal(unauth.short.varMarket?.totalOiUsd, 290_000.25);
     assert.equal(unauth.short.authRequired, true);
     assert.equal(unauth.short.indicative, null);
     assert.equal(unauth.pair.crossSettlement, true);
     assert.match(unauth.pair.settlementNote, /USDC/);
+
+    const thin = await readDetails({ symbol: 'XNY', longVenue: 'binance', shortVenue: 'variational' });
+    assert.deepEqual(thin.short.olpTiers?.map(tier => tier.tier), ['base']);
+    assert.equal(thin.short.quoteTime, null);
+    assert.equal(thin.short.quoteStale, true);
+    assert.equal(thin.short.varMarket?.longOiUsd, 0);
+    assert.equal(thin.short.varMarket?.totalOiUsd, null);
 
     // Authenticated Variational: includes indicative bid/ask + short position -25 => short 25 + execOpenSpread
     await session.update({ token, revision: 0 });

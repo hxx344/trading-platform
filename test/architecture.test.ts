@@ -60,7 +60,6 @@ test('架构基线：基础设施、交易所接入和通用执行代码的运�
       .map(name => 'src/' + name + '.ts -> src/native-spread/symbols.ts'),
     // The three native connectors use the public REST book reader as a fallback (dynamic imports).
     ...['binance', 'bybit', 'okx'].map(venue => 'src/live/' + venue + '.ts -> src/market/books.ts'),
-    'src/live/variational.ts -> src/var-screener/model.ts', // Var public stats parser.
     'src/executor.ts -> src/hynix/sizing.ts', // Leg sizing/hedge ratios.
     'src/executor.ts -> src/hynix/balance.ts', // Rebalance plan and last check.
     'src/executor.ts -> src/native-spread/model.ts', // Parse tickets and build the native intent.

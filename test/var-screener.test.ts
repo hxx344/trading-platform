@@ -17,7 +17,10 @@ import {
   parsePriceFrame,
   parseSymbolFromInstrumentKey,
   parseVarStats,
+  parseVarStatsWithQuotes as parseLegacyStatsWithQuotes,
 } from '../src/var-screener/model.ts';
+import { parseVarStatsWithQuotes } from '../src/vendor/variational-stats.ts';
+import { varStatsFixture, varStatsReceivedAt } from './fixtures/variational-stats.ts';
 import { HISTORY_STEP_MS, HISTORY_WINDOW_MS, VarScreenerHistory } from '../src/var-screener/history.ts';
 import {
   PRICES_IDLE_MS,
@@ -222,6 +225,51 @@ test('解析：stats 拒绝负数 100k 买价和倒挂，WS 状态帧与价格�
   assert.equal(classifyAsset('XIAOMI', 'Xiaomi', 'perpetual'), 'equity');
   assert.equal(classifyAsset('NVDL', 'GraniteShares 2x Long', 'perpetual'), 'etf');
   assert.equal(classifyAsset('QQQ', 'Invesco QQQ Trust', 'perpetual'), 'etf');
+});
+
+test('Var 公共目录与旧入口、筛选快照使用相同的来源时间、资金费单位和报价分档', async t => {
+  const parsed = parseVarStatsWithQuotes(varStatsFixture, varStatsReceivedAt);
+  assert.deepEqual(parseVarStats(varStatsFixture, varStatsReceivedAt), parsed.snapshot);
+  assert.deepEqual(parseLegacyStatsWithQuotes(varStatsFixture, varStatsReceivedAt), parsed);
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => Response.json(varStatsFixture),
+    connect: url => new FakeSocket(url),
+    now: () => varStatsReceivedAt,
+    externalFundingFallback: false,
+  });
+  t.after(() => feed.close());
+  await settle();
+
+  const { listings, fetchedAt } = parsed.snapshot;
+  assert.equal(fetchedAt, varStatsReceivedAt);
+  const sourceTime = varStatsReceivedAt - 10_000;
+  assert.deepEqual(listings[0], {
+    ticker: 'KAITO-PERP', symbol: 'KAITO', name: 'Kaito', contractType: 'perpetual', category: 'crypto',
+    markPrice: 2.051, volume24hUsd: 1_250_000, longOiUsd: 150_000.12, shortOiUsd: 140_000.12, totalOiUsd: 290_000.25,
+    fundingAnnualized: 0.1752, fundingIntervalS: 28_800,
+    spreadBaseBps: 6.125, spread1kBps: 29.254, spread100kBps: 107.2647, quoteUpdatedAt: sourceTime,
+  });
+  assert.deepEqual(parsed.quotesBySymbol.get('KAITO'), {
+    base: { bid: '2.0490', ask: '2.0530', spreadBps: 19.5027 },
+    size1k: { bid: '2.048', ask: '2.054', spreadBps: 29.254 },
+    size100k: { bid: '2.040', ask: '2.062', spreadBps: 107.2647 },
+    updatedAt: sourceTime,
+  });
+  assert.deepEqual(listings[2], {
+    ticker: 'XNY-PERP', symbol: 'XNY', name: '', contractType: 'perpetual', category: 'crypto',
+    markPrice: 1, volume24hUsd: null, longOiUsd: 0, shortOiUsd: null, totalOiUsd: null,
+    fundingAnnualized: null, fundingIntervalS: null,
+    spreadBaseBps: 120, spread1kBps: null, spread100kBps: null, quoteUpdatedAt: null,
+  });
+  assert.deepEqual(parsed.quotesBySymbol.get('XNY'), {
+    base: { bid: '0.994', ask: '1.006', spreadBps: 120 }, size1k: null, size100k: null, updatedAt: null,
+  });
+  for (const listing of [listings[0]!, listings[2]!]) {
+    const detail = feed.listingDetail(listing.symbol);
+    assert.equal(detail?.fetchedAt, fetchedAt);
+    assert.deepEqual(detail?.listing, listing);
+    assert.deepEqual(detail?.quotes, parsed.quotesBySymbol.get(listing.symbol));
+  }
 });
 
 test('滚动历史：1 分钟去重、24h 窗口裁剪、奇偶中位数与下架清理', () => {

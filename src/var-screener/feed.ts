@@ -5,6 +5,10 @@
 import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import {
+  VAR_STATS_V2_URL, normalizeSymbol, parseVarStatsWithQuotes,
+  type VarListingQuotes, type VarStatsListing, type VarStatsPlatformSummary, type VarStatsSnapshot,
+} from '../vendor/variational-stats.ts';
+import {
   createExternalFundingCollector,
   listingLookupKey,
   type ExternalFundingSource,
@@ -14,28 +18,21 @@ import {
   MAX_WATCH_SYMBOLS,
   QUOTE_STALE_MS,
   VALID_WATCH_SYMBOL,
-  VAR_STATS_V2_URL,
   VAR_USER_AGENT,
   VAR_WS_MARKET_STATUS_URL,
   VAR_WS_PRICES_URL,
   buildLowPercentiles,
   instrumentCandidates,
   instrumentKeyOf,
-  normalizeSymbol,
   parseMarketStatusFrame,
   parsePriceFrame,
   parseSymbolFromInstrumentKey,
-  parseVarStatsWithQuotes,
   type ConnectionState,
   type MarketStatus,
   type VarInstrumentSpec,
-  type VarListingQuotes,
   type VarPriceStateView,
   type VarScreenerItem,
   type VarScreenerView,
-  type VarStatsListing,
-  type VarStatsPlatformSummary,
-  type VarStatsSnapshot,
 } from './model.ts';
 import { NATIVE_BASES, isDynamicNativeSymbol, knownEquityTickerOf } from '../native-spread/symbols.ts';
 

@@ -14,7 +14,7 @@ import type { VariationalSession } from '../monitor/variational-session.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
 import {
   VAR_STATS_V2_URL, parseVarStatsWithQuotes, type VarListingQuotes, type VarQuoteTier, type VarStatsListing,
-} from '../var-screener/model.ts';
+} from '../vendor/variational-stats.ts';
 import {
   VARIATIONAL_USER_AGENT, requestVariational, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';

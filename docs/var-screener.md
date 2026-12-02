@@ -9,7 +9,7 @@
 - **不进「从工作台导入」**：本模块仅访问 Variational 及各交易所公开免鉴权行情接口，不依赖工作台数据或任何账户密钥，无需导入向导。
 - **对照页面**：工作台没有同功能页面；按 [frontend.md](frontend.md)《页面开发规则》第 2 条复用本服务 `.aster-module` 面板（`.panel` + `.section-head` + `.connection` + `.table-wrap` + `table.data` + `StateViews.tsx` + `use-live-resource.ts`）。
 - **回滚版本**：`v0.148.0`（`sudo bash install.sh --version v0.148.0`）。本模块无持久化数据库与密钥文件；回退前若 `config.json` 中显式写过 `"varScreener"` 字段，须先删除该键（旧版本 `exactKeys` 不认识该键）。
-- **组件隔离边界**：后端代码全部位于 `src/var-screener/` 与 `src/service/var-screener.ts`，不导入 `src/varlighter/**`、`perpetual-feed.ts` 或 `perpetual-exchanges.mjs`（满足 `deploy/component-digests.mjs` 对执行面指纹的隔离检查）。
+- **组件隔离边界**：采集、排序和视图位于 `src/var-screener/` 与 `src/service/var-screener.ts`，公开 REST 元数据解析位于 `src/vendor/variational-stats.ts`。筛选器不导入 `src/varlighter/**`、`perpetual-feed.ts` 或 `perpetual-exchanges.mjs`（满足 `deploy/component-digests.mjs` 对执行面指纹的隔离检查）。
 
 ## 2 上游接口与数据口径
 
@@ -22,6 +22,8 @@
 | 公开统计 REST | `https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/v2/stats` | 每 30 秒顺延拉取（Dedupe/扣除请求耗时） | 全量标的（实测 597 个，含永续 `perpetual` 与差价/指数 `swap`）的 `open_interest.{long_open_interest, short_open_interest}`（单边交易者 USDC 持仓）、`base_spread_bps`、`quotes.{updated_at, base, size_1k, size_100k}`、`mark_price`、`volume_24h`、`funding`、`contract_type`；平台总 `open_interest` 为双边（交易者 + OLP）；边缘缓存约 30–60 秒；低流动性标的 `size_100k.bid` 可能为负数（实测如 `-0.002021`），解析为无效（`null`，界面显示 `—`） |
 | 市场状态 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/market_status` | 常驻一条公开 WS | 连接即推全量状态数组 `[[symbol, "open" \| "closed"], ...]`，实时区分开盘与休市标的 |
 | 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价并仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
+
+B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共用。快照记录本地接收时刻 `fetchedAt`，各档报价保留上游带时区的 `updated_at`。缺失、无效或超前接收时刻超过 60 秒的报价时间记为 `null`。OI 和成交额以美元计，持仓任一方向缺失时总 OI 为 `null`。资金费率保留年化小数，结算周期以秒计。Base 点差优先取 `base_spread_bps`，缺失或无效时用 Base 买卖报价计算。三档买卖报价分别校验，倒挂或非正价只使该档失效。旧调用仍可从 `src/var-screener/model.ts` 导入解析函数与类型。[公开元数据解析](../src/vendor/variational-stats.ts)
 
 说明：实测 `wss://omni-ws-server.prod.ap-northeast-1.variational.io` 仅开放 `/events`、`/portfolio`、`/prices`、`/market_status` 四条路径（非官方 `/quotes/simple` 已下线），故采用 REST 与双 WS 混合采集。
 
@@ -56,7 +58,7 @@
 ## 5 页面（`#/var-screener`）
 
 - **入口**：侧栏「市场与机会 → Var 标的筛选」（位于「快讯」之后），`GET /api/shell` 返回 `modules.varScreener: true` 时显示。
-- **分类修正与 `nativeBases()`（`src/var-screener/model.ts`、`src/var-screener/feed.ts`）**：`classifyAsset` 修正误分类——将 `DIA` 从 `KNOWN_ETF` 移除并收窄 `Trust`/`Fund` 正则使 `TWT`/`GIGGLE` 保持 `'crypto'`，扩充企业法律后缀（`Incorporated|S.p.A.|A/S|Oyj|N.V.|PBC|& Co.`）及非冲突白名单代码（如 `BRKB`/`XIAOMI`/`NVDL`）使 `BSP`/`JPM`/`NVO`/`NOK`/`TXN` 等准确识别为 `'equity'`/`'etf'`；`listingDetail()` 透传 `/prices` WS 实测确认的 `confirmedRwaKind`（`P-RWA/EQY-*` → `'equity'`，`P-RWA/ETF-*` → `'etf'`）；`nativeBases()` 额外按 24h 成交额排序补充已核对 1:1 股票/ETF 永续，同时保持 `cryptoBases()` 仅含加密永续；`scripts/variational-request.py` 与 `src/monitor/variational-transport.ts` 同步允许 `perpetual_rwa_future` 携带 `kind: 'etf'`。
+- **分类修正与 `nativeBases()`（`src/vendor/variational-stats.ts`、`src/var-screener/feed.ts`）**：`classifyAsset` 修正误分类——将 `DIA` 从 `KNOWN_ETF` 移除并收窄 `Trust`/`Fund` 正则使 `TWT`/`GIGGLE` 保持 `'crypto'`，扩充企业法律后缀（`Incorporated|S.p.A.|A/S|Oyj|N.V.|PBC|& Co.`）及非冲突白名单代码（如 `BRKB`/`XIAOMI`/`NVDL`）使 `BSP`/`JPM`/`NVO`/`NOK`/`TXN` 等准确识别为 `'equity'`/`'etf'`；`listingDetail()` 透传 `/prices` WS 实测确认的 `confirmedRwaKind`（`P-RWA/EQY-*` → `'equity'`，`P-RWA/ETF-*` → `'etf'`）；`nativeBases()` 额外按 24h 成交额排序补充已核对 1:1 股票/ETF 永续，同时保持 `cryptoBases()` 仅含加密永续；`scripts/variational-request.py` 与 `src/monitor/variational-transport.ts` 同步允许 `perpetual_rwa_future` 携带 `kind: 'etf'`。
 - **能力**：页头 4 个状态胶囊（REST 统计更新时间、开休市 WS、按需实时价 WS、他所资金费来源与可用所数）；4 格 KPI 摘要（含已匹配他所数量与当前最大跨所费差）；筛选区支持搜索、Base/1k/100k 点差档位、当前/24h 中位口径、资产类别、合约类型、他所资金费筛选（`全部` / `仅有他所费率` / 11 个指定交易所）、多列排序（含「跨所资金费差」）、总 OI 上下限与点差上限及快捷预设、最低 24h 成交额与三条质量开关；表格第 9/10 列展示 Var 年化/周期与跨所最佳费差方向、最多 4 个芯片（`+N`）及可点击展开的明细卡片网格（含单期费率、周期与下次结算时间）。当 `modules.nativeSpread` 启用且标的为 1:1 加密永续或通过 `knownEquityTickerOf` 核对的 1:1 股票/ETF 永续（其中股票/ETF 必须至少匹配一家已核对 1:1 的 `binance`/`bybit`/`okx` 外部费率），主行展示「跨所」入口且展开卡片中可点击「去原生跨所」跳转至 `#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，按资金费套利有利方向自动预填多空场所（未启用 `nativeSpread`、非 1:1 股票别名、未核对股票、商品/指数或 `swap` 标的隐藏跳转入口）。
 - **本地预览**：`pnpm build:web; node scripts/dev-var-screener.ts --port 4735`（使用 `test/var-screener-fake.ts` 与替身双边盘口数据，支持直接从 `#/var-screener` 跳转 `#/native-spread` 演练与 Playwright 验证，不连真实外网）。
 

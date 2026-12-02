@@ -1,14 +1,14 @@
 // Real Binance USDT-M connector (3.0b). Endpoints, the recvWindow and the list of codes that prove a refusal mirror the
 // production client server/trading-execution-exchanges.mjs, which stays unchanged; only orders by client id are used here.
 import { createHash } from 'node:crypto';
-import { isNativeSymbol } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from '../native-spread/symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
 import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
 
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
@@ -117,6 +117,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
   let offset = 0;
   const rules = new Map<string, { instrument: Instrument; expiresAt: number }>();
   let ruleFlight: { read: Promise<RuleCatalog>; owner: AbortSignal } | null = null;
+  let catalogCache: { bySymbol: Map<string, unknown[]>; expiresAt: number } | null = null;
   const identities = new Map<string, { uid: string; at: number; apiKey: string }>();
   const modes = new Map<string, { mode: Mode; at: number; apiKey: string }>();
   const bindingKey = (binding: AccountBinding): string => `${accountKey(binding)}:${binding.credentialVersion}:${binding.accountMode}`;
@@ -297,6 +298,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       const bySymbol = indexSymbols(info);
       const expiresAt = now() + ruleTtlMs;
       const loaded: RuleCatalog = { instruments: new Map(), failures: new Map(), bySymbol, expiresAt };
+      catalogCache = { bySymbol, expiresAt };
       for (const symbol of [...pinnedReadSymbols, ...knownDynamicSymbols]) {
         try { storeCatalogSymbol(bySymbol, symbol, expiresAt, loaded); } catch { /* Recorded on loaded.failures. */ }
       }
@@ -307,6 +309,21 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const clear = (): void => { if (ruleFlight === current) ruleFlight = null; };
     flight.then(clear, clear);
     return flight;
+  }
+
+  async function readCatalog(signal: AbortSignal): Promise<Map<string, unknown[]>> {
+    for (;;) {
+      const time = now();
+      if (catalogCache && time >= catalogCache.expiresAt - ruleTtlMs && time < catalogCache.expiresAt) return catalogCache.bySymbol;
+      const joined = ruleFlight;
+      let loaded: RuleCatalog;
+      try { loaded = joined ? await untilAborted(joined.read, signal) : await loadRules(signal); }
+      catch (error) {
+        if (joined?.owner.aborted && !signal.aborted) continue;
+        throw error;
+      }
+      return loaded.bySymbol;
+    }
   }
 
   function parseInstrument(bySymbol: Map<string, unknown[]>, symbol: string): Instrument {
@@ -393,26 +410,32 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       if (!nativeSpreads) throw new VenueError('read-failed', '未启用原生跨所持仓读取');
-      let wanted: (symbol: string) => boolean = isNativeSymbol;
-      if (symbols !== undefined) {
+      const restricted = symbols !== undefined;
+      let wantedSet: Set<string> | null = null;
+      if (restricted) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
-        const set = new Set(symbols);
-        wanted = symbol => set.has(symbol);
+        wantedSet = new Set(symbols);
       }
       const routes = endpoints(binding.accountMode);
       const [accountId, rawRows] = await Promise.all([readIdentity(binding, signal), signed(binding, routes.positions, {}, { signal })]);
       const seen = new Set<string>();
-      const matched: NativePositionRow[] = [];
+      const matched: (NativePositionRow & { rawSymbol: string })[] = [];
       for (const item of list(rawRows, '持仓')) {
         const row = record(item, '持仓');
-        const symbol = typeof row.symbol === 'string' ? row.symbol : '';
-        if (!wanted(symbol)) continue;
+        const rawSymbol = typeof row.symbol === 'string' ? row.symbol : '';
+        if (wantedSet) {
+          if (!wantedSet.has(rawSymbol)) continue;
+        } else {
+          if (!rawSymbol.endsWith('USDT')) continue;
+          const rawBase = rawSymbol.slice(0, -4);
+          if (!rawBase || rawBase === 'USDT' || isDedicatedCommodityBase(rawBase)) continue;
+        }
         if ((binding.accountMode === 'standard' && row.marginAsset !== 'USDT') || (Object.hasOwn(row, 'marginAsset') && row.marginAsset !== 'USDT')) {
           throw new ShapeError('持仓合约或保证金币种与请求不一致');
         }
         const positionSide = row.positionSide;
         if (positionSide !== 'BOTH' && positionSide !== 'LONG' && positionSide !== 'SHORT') throw new ShapeError('持仓方向无效');
-        const dedupKey = `${symbol}:${positionSide}`;
+        const dedupKey = `${rawSymbol}:${positionSide}`;
         if (seen.has(dedupKey)) throw new ShapeError('持仓记录重复');
         seen.add(dedupKey);
         const signedAmount = amount(row.positionAmt, '持仓数量', 'any');
@@ -429,30 +452,98 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
           ? (rawMargin === 'isolated' ? 'isolated' : 'cross')
           : (rawMargin === 'cross' || rawMargin === 'crossed' ? 'cross' : rawMargin === 'isolated' ? 'isolated' : typeof row.isolated === 'boolean' ? (row.isolated ? 'isolated' : 'cross') : null);
         matched.push({
-          symbol, side: long ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
+          rawSymbol, symbol: rawSymbol, side: long ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
           entryPrice: optionalPositiveCash(row.entryPrice, '开仓均价'), markPrice, notional,
           unrealizedPnl: optionalCash(row.unRealizedProfit, '未实现盈亏'),
+          leverage: optionalPositiveCash(row.leverage, '杠杆倍数'),
+          liquidationPrice: optionalPositiveCash(row.liquidationPrice, '强平价'),
+          updatedAt: optionalMillis(row.updateTime, '持仓更新时间'),
           quoteCurrency: 'USDT', marginMode,
         });
       }
-      const uniqueSymbols = [...new Set(matched.map(item => item.symbol))];
-      const skippedSymbols = new Set<string>();
-      await Promise.all(uniqueSymbols.map(async symbol => {
-        try {
-          await connector.instrument(symbol, { signal });
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : '';
-          if (error instanceof VenueError && error.kind === 'read-failed' && (
-            msg.includes('基础币或永续合约身份不符')
-            || msg.includes('当前不可交易或不是 USDT 永续')
-          )) {
-            skippedSymbols.add(symbol);
-            return;
+      if (matched.length === 0) return { venue: 'binance', accountId, positions: [], receivedAt: now() };
+      if (restricted) {
+        const uniqueSymbols = [...new Set(matched.map(item => item.rawSymbol))];
+        const skippedSymbols = new Set<string>();
+        await Promise.all(uniqueSymbols.map(async symbol => {
+          try {
+            await connector.instrument(symbol, { signal });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : '';
+            if (error instanceof VenueError && error.kind === 'read-failed' && (
+              msg.includes('基础币或永续合约身份不符')
+              || msg.includes('当前不可交易或不是 USDT 永续')
+            )) {
+              skippedSymbols.add(symbol);
+              return;
+            }
+            throw error;
           }
-          throw error;
+        }));
+        const positions: NativePositionRow[] = matched
+          .filter(item => !skippedSymbols.has(item.rawSymbol))
+          .map(({ rawSymbol, ...row }) => ({
+            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: 'crypto', tradableNative: true,
+          }));
+        return { venue: 'binance', accountId, positions, receivedAt: now() };
+      }
+      const bySymbol = await readCatalog(signal);
+      const positions: NativePositionRow[] = matched.map(({ rawSymbol, ...row }) => {
+        const candidates = bySymbol.get(rawSymbol) ?? [];
+        const rawMeta = candidates.length === 1 && candidates[0] && typeof candidates[0] === 'object' && !Array.isArray(candidates[0])
+          ? candidates[0] as Record<string, unknown>
+          : null;
+        const eqTicker = verifiedEquityBase('binance', rawSymbol);
+        const subTypes = Array.isArray(rawMeta?.underlyingSubType)
+          ? rawMeta.underlyingSubType.map(value => typeof value === 'string' ? value.toLowerCase() : '')
+          : [];
+        const isExplicitCoinPerp = rawMeta?.contractType === 'PERPETUAL'
+          && rawMeta?.underlyingType === 'COIN'
+          && !subTypes.some(value => value === 'stock' || value === 'etf');
+        const isEquity = (!isExplicitCoinPerp && Boolean(eqTicker))
+          || (rawMeta?.contractType === 'TRADIFI_PERPETUAL' && ['EQUITY', 'HK_EQUITY', 'KR_EQUITY', 'CN_EQUITY'].includes(String(rawMeta?.underlyingType)))
+          || subTypes.some(value => value === 'stock' || value === 'etf');
+        const metaBase = typeof rawMeta?.baseAsset === 'string' && rawMeta.baseAsset.trim() ? rawMeta.baseAsset.trim().toUpperCase() : '';
+        if (isEquity) {
+          const canonicalBase = eqTicker ?? (metaBase || rawSymbol.slice(0, -4));
+          return {
+            ...row,
+            symbol: `${canonicalBase}USDT`,
+            venueSymbol: rawSymbol,
+            canonicalBase,
+            assetClass: 'equity',
+            tradableNative: false,
+          };
         }
-      }));
-      const positions = matched.filter(item => !skippedSymbols.has(item.symbol));
+        let tradableNative = false;
+        if (isNativeSymbol(rawSymbol)) {
+          try {
+            parseInstrument(bySymbol, rawSymbol);
+            tradableNative = true;
+          } catch {
+            tradableNative = false;
+          }
+        }
+        if (tradableNative) {
+          return {
+            ...row,
+            symbol: rawSymbol,
+            venueSymbol: rawSymbol,
+            canonicalBase: rawSymbol.slice(0, -4),
+            assetClass: 'crypto',
+            tradableNative: true,
+          };
+        }
+        const canonicalBase = metaBase || rawSymbol.slice(0, -4);
+        return {
+          ...row,
+          symbol: rawSymbol,
+          venueSymbol: rawSymbol,
+          canonicalBase,
+          assetClass: 'other',
+          tradableNative: false,
+        };
+      });
       return { venue: 'binance', accountId, positions, receivedAt: now() };
     }),
 

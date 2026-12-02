@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
 import { isBookSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
-import { isNativeSymbol } from './native-spread/symbols.ts';
+import { isNativeSymbol, nativeBaseOf } from './native-spread/symbols.ts';
 import {
   VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
 } from './connector.ts';
@@ -253,9 +253,22 @@ export class SimulatedVenue implements VenueConnector {
       const entryCost = mul(cost, contractSize);
       const value = mark === null ? entryCost : mul(quantity, mark);
       return [{
-        symbol, side, quantity, contracts, contractSize, entryPrice: entry, markPrice: mark,
+        symbol,
+        venueSymbol: symbol,
+        canonicalBase: nativeBaseOf(symbol) ?? symbol.replace(/USDT$/, ''),
+        assetClass: 'crypto',
+        tradableNative: isNativeSymbol(symbol),
+        side,
+        quantity,
+        contracts,
+        contractSize,
+        entryPrice: entry,
+        markPrice: mark,
         notional: cmp(value, '0') > 0 ? value : null,
         unrealizedPnl: mark === null || cmp(cost, '0') <= 0 ? '0' : side === 'long' ? sub(value, entryCost) : sub(entryCost, value),
+        leverage: null,
+        liquidationPrice: null,
+        updatedAt: this.clock(),
         quoteCurrency,
         marginMode,
       }];

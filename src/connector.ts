@@ -251,9 +251,18 @@ export interface VenueConnector {
 /** One open position as the venue values it; unrealizedPnl in USDT, signed (a gain is positive). */
 export interface PnlPosition { symbol: string; side: PositionSide; quantity: string; entryPrice: string | null; markPrice: string | null; unrealizedPnl: string }
 export interface PnlSnapshot { venue: Venue; accountId: string; positions: PnlPosition[]; receivedAt: number }
+/** Broad asset classification for portfolio position display; order execution remains crypto-only. */
+export type NativePositionAssetClass = 'crypto' | 'equity' | 'other';
 /** One open perpetual position normalized to base-coin quantity for the native cross-exchange desk. */
 export interface NativePositionRow {
   symbol: string;
+  /** Raw contract identifier returned by the venue (e.g. AMDSTOCKUSDT, NVDA-USDT-SWAP, NVDA). */
+  venueSymbol?: string;
+  /** Shared canonical ticker used for cross-venue pairing within the same assetClass. */
+  canonicalBase?: string;
+  assetClass?: NativePositionAssetClass;
+  /** True only when the contract passed the venue's 1:1 crypto native execution eligibility checks. */
+  tradableNative?: boolean;
   side: PositionSide;
   quantity: string;
   contracts: string;
@@ -262,6 +271,9 @@ export interface NativePositionRow {
   markPrice: string | null;
   notional: string | null;
   unrealizedPnl: string | null;
+  leverage?: string | null;
+  liquidationPrice?: string | null;
+  updatedAt?: number | null;
   quoteCurrency: 'USDT' | 'USDC';
   marginMode: 'cross' | 'isolated' | null;
 }

@@ -1,3 +1,5 @@
+import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
+
 /** Exact same-underlying USDT perpetuals on the native execution connectors. */
 export const NATIVE_BASES = ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'LTC', 'BCH', 'DOT', 'SUI'] as const;
 export const NATIVE_SYMBOLS = NATIVE_BASES.map(base => base + 'USDT');
@@ -26,4 +28,50 @@ export function nativeVenueSymbol(venue: string, baseOrSymbol: string): string {
   const base = baseOrSymbol.endsWith('USDT') && baseOrSymbol.length > 4 ? baseOrSymbol.slice(0, -4) : baseOrSymbol;
   if (venue === 'variational') return base;
   return venue === 'okx' ? base + '-USDT-SWAP' : base + 'USDT';
+}
+/** Venue identifiers used to resolve verified equity/ETF perpetual tickers across venues. */
+const EQUITY_CATALOG_VENUES = ['binance', 'bybit', 'okx', 'bitget', 'gate', 'aster', 'lighter', 'rh-lighter', 'entropy'] as const;
+/** Dedicated oil/gold-oil contracts excluded from native cross-exchange portfolio display. */
+export const DEDICATED_COMMODITY_BASES = new Set(['CL', 'BZ', 'XAU']);
+export function isDedicatedCommodityBase(base: string): boolean {
+  return DEDICATED_COMMODITY_BASES.has(base.trim().toUpperCase());
+}
+/** Resolves the verified shared equity/ETF ticker for one venue contract symbol, or null when unverified. */
+export function verifiedEquityBase(venue: string, venueSymbol: string): string | null {
+  return verifiedEquityTicker(venue, venueSymbol);
+}
+/** Resolves the shared equity/ETF ticker (e.g. BRKB -> BRK.B) if `base` matches any verified listing across venues. */
+export function knownEquityTickerOf(base: string): string | null {
+  const clean = base.trim().toUpperCase();
+  if (!clean) return null;
+  const compact = clean.replace(/\./g, '');
+  const candidates: [string, string][] = [
+    ['lighter', clean],
+    ['rh-lighter', clean],
+    ['entropy', `io:${clean}`],
+    ['binance', `${clean}USDT`],
+    ...(compact !== clean ? [['binance', `${compact}USDT`] as [string, string]] : []),
+    ['bybit', `${clean}USDT`],
+    ['bybit', `${compact}STOCKUSDT`],
+    ...(compact !== clean ? [['bybit', `${compact}USDT`] as [string, string]] : []),
+    ['okx', `${clean}-USDT-SWAP`],
+    ...(compact !== clean ? [['okx', `${compact}-USDT-SWAP`] as [string, string]] : []),
+    ['bitget', `${clean}USDT`],
+    ['bitget', `${compact}STOCKUSDT`],
+    ['gate', `${clean}_USDT`],
+    ['aster', `${clean}USDT`],
+  ];
+  for (const [venue, symbol] of candidates) {
+    const ticker = verifiedEquityTicker(venue, symbol);
+    if (ticker) return ticker;
+  }
+  for (const venue of EQUITY_CATALOG_VENUES) {
+    const ticker = verifiedEquityTicker(venue, clean);
+    if (ticker) return ticker;
+  }
+  return null;
+}
+/** Whether `base` belongs to any verified cross-venue equity/ETF perpetual ticker. */
+export function isKnownEquityTicker(base: string): boolean {
+  return knownEquityTickerOf(base) !== null;
 }

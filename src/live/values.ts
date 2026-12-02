@@ -73,6 +73,20 @@ export function millis(value: unknown, name: string): number {
   const parsed = typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : value;
   return typeof parsed === 'number' && Number.isSafeInteger(parsed) && parsed > 0 && parsed < 8_640_000_000_000_000 ? parsed : shape(`${name}无效`);
 }
+/** Optional millisecond timestamp: accepts epoch ms (int/string) or ISO-8601 with offset; 0/empty returns null. */
+export function optionalMillis(value: unknown, name: string): number | null {
+  if (value === undefined || value === null || value === '' || value === 0 || value === '0') return null;
+  if (typeof value === 'number' || (typeof value === 'string' && /^\d{1,16}$/.test(value.trim()))) {
+    const parsed = typeof value === 'string' ? Number(value.trim()) : value;
+    if (Number.isSafeInteger(parsed) && parsed > 0 && parsed < 8_640_000_000_000_000) return parsed;
+    return shape(`${name}无效`);
+  }
+  if (typeof value === 'string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) {
+    const parsed = Date.parse(value.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return shape(`${name}无效`);
+}
 export function identifier(value: unknown, name: string): string {
   const parsed = typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : value;
   return typeof parsed === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(parsed) ? parsed : shape(`${name}无效`);

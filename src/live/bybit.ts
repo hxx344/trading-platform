@@ -1,4 +1,4 @@
-import { isNativeSymbol } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from '../native-spread/symbols.ts';
 // Real Bybit V5 connector (3.0b): linear orders by orderLinkId and the native chase strategy (/v5/strategy/*). Endpoints
 // and the codes that prove a refusal mirror the production client server/trading-execution-exchanges.mjs; the chase shapes
 // follow the real-account report in docs/unified-platform-phase0-inventory.md item 47.
@@ -10,9 +10,9 @@ import {
   type StrategyAck, type StrategyReport, type StrategyRequest,
 } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
-import { exchange, type FetchLike, type HttpReply } from './http.ts';
+import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
 
 export interface BybitConnectorOptions {
   nativeSpreads?: boolean;
@@ -96,6 +96,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('Bybit 连接器单次请求超时须在 100–15000 毫秒之间');
   let offset = 0;
   const rules = new Map<string, { instrument: Instrument; expiresAt: number }>();
+  const portfolioMeta = new Map<string, { row: Record<string, unknown> | null; expiresAt: number }>();
   const identities = new Map<string, { uid: string; at: number; apiKey: string }>();
   const modes = new Map<string, { mode: Mode; at: number; apiKey: string }>();
   /** Symbol of each strategy created here; a strategy id from elsewhere (a restart, a person) is looked up on every symbol. */
@@ -190,6 +191,18 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (error instanceof ShapeError) throw new VenueError('read-failed', `Bybit 应答无法使用：${error.message}`);
       throw error;
     }
+  }
+
+  async function readLinearMeta(symbol: string, signal: AbortSignal): Promise<Record<string, unknown> | null> {
+    const time = now(), cached = portfolioMeta.get(symbol);
+    if (cached && time >= cached.expiresAt - ruleTtlMs && time < cached.expiresAt) return cached.row;
+    const result = await publicRead('/v5/market/instruments-info', { category: 'linear', symbol }, signal);
+    if (result.category !== 'linear') throw new ShapeError('合约目录分类与请求不一致');
+    const rows = list(result.list, '合约目录', 2);
+    const exact = rows.filter((item): item is Record<string, unknown> => isRecord(item) && item.symbol === symbol);
+    const row = exact.length === 1 ? exact[0]! : exact.length === 0 && rows.length === 1 && isRecord(rows[0]) ? rows[0] : null;
+    cacheBounded(portfolioMeta, symbol, { row, expiresAt: now() + ruleTtlMs }, now(), pinnedReadSymbols);
+    return row;
   }
 
   /** Position rows of one symbol on one page: exactly index 0 (one-way) or exactly 1 and 2 (hedge). */
@@ -364,23 +377,29 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       if (!nativeSpreads) throw new VenueError('read-failed', '未启用原生跨所持仓读取');
-      let wanted: (symbol: string) => boolean = isNativeSymbol;
-      if (symbols !== undefined) {
+      const restricted = symbols !== undefined;
+      let wantedSet: Set<string> | null = null;
+      if (restricted) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
-        const set = new Set(symbols);
-        wanted = symbol => set.has(symbol);
+        wantedSet = new Set(symbols);
       }
       const [accountId, items] = await Promise.all([
         readIdentity(binding, signal),
         pages(binding, '/v5/position/list', { category: 'linear', settleCoin: 'USDT', limit: String(PAGE_SIZE) }, 'nextPageCursor', signal, 'linear'),
       ]);
-      const seen = new Set<string>(), matched: NativePositionRow[] = [];
+      const seen = new Set<string>(), matched: (NativePositionRow & { rawSymbol: string })[] = [];
       for (const item of items) {
         const row = record(item, '持仓');
-        const symbol = typeof row.symbol === 'string' ? row.symbol : '';
-        if (!wanted(symbol)) continue;
+        const rawSymbol = typeof row.symbol === 'string' ? row.symbol : '';
+        if (wantedSet) {
+          if (!wantedSet.has(rawSymbol)) continue;
+        } else {
+          if (!rawSymbol.endsWith('USDT')) continue;
+          const rawBase = rawSymbol.slice(0, -4);
+          if (!rawBase || rawBase === 'USDT' || isDedicatedCommodityBase(rawBase)) continue;
+        }
         const idx = numeric(row.positionIdx, [0, 1, 2] as const, '持仓方向编号');
-        const dedupKey = `${symbol}:${idx}`;
+        const dedupKey = `${rawSymbol}:${idx}`;
         if (seen.has(dedupKey)) throw new ShapeError(`持仓方向编号 ${idx} 重复`);
         seen.add(dedupKey);
         const quantity = amount(row.size, '持仓数量', 'nonnegative');
@@ -394,31 +413,104 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
             ? 'cross'
             : null;
         matched.push({
-          symbol, side: side === 'buy' ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
+          rawSymbol, symbol: rawSymbol, side: side === 'buy' ? 'long' : 'short', quantity, contracts: quantity, contractSize: '1',
           entryPrice: optionalPositiveCash(row.avgPrice, '开仓均价'), markPrice,
           notional: markPrice ? mul(quantity, markPrice) : optionalPositiveCash(row.positionValue, '仓位名义价值'),
           unrealizedPnl: optionalCash(row.unrealisedPnl, '未实现盈亏'),
+          leverage: optionalPositiveCash(row.leverage, '杠杆倍数'),
+          liquidationPrice: optionalPositiveCash(row.liqPrice, '强平价'),
+          updatedAt: optionalMillis(row.updatedTime, '持仓更新时间'),
           quoteCurrency: 'USDT', marginMode: marginMode ?? 'cross',
         });
       }
-      const uniqueSymbols = [...new Set(matched.map(item => item.symbol))];
-      const skippedSymbols = new Set<string>();
-      await Promise.all(uniqueSymbols.map(async symbol => {
-        try {
-          await connector.instrument(symbol, { signal });
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : '';
-          if (error instanceof VenueError && error.kind === 'read-failed' && (
-            msg.includes('基础币或永续合约身份不符')
-            || msg.includes('当前不可交易或不是 USDT 永续')
-          )) {
-            skippedSymbols.add(symbol);
-            return;
+      if (matched.length === 0) return { venue: 'bybit', accountId, positions: [], receivedAt: now() };
+      const uniqueSymbols = [...new Set(matched.map(item => item.rawSymbol))];
+      if (restricted) {
+        const skippedSymbols = new Set<string>();
+        await Promise.all(uniqueSymbols.map(async symbol => {
+          try {
+            await connector.instrument(symbol, { signal });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : '';
+            if (error instanceof VenueError && error.kind === 'read-failed' && (
+              msg.includes('基础币或永续合约身份不符')
+              || msg.includes('当前不可交易或不是 USDT 永续')
+            )) {
+              skippedSymbols.add(symbol);
+              return;
+            }
+            throw error;
           }
-          throw error;
-        }
+        }));
+        const positions: NativePositionRow[] = matched
+          .filter(item => !skippedSymbols.has(item.rawSymbol))
+          .map(({ rawSymbol, ...row }) => ({
+            ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: 'crypto', tradableNative: true,
+          }));
+        return { venue: 'bybit', accountId, positions, receivedAt: now() };
+      }
+      const metaMap = new Map<string, Record<string, unknown> | null>();
+      await Promise.all(uniqueSymbols.map(async symbol => {
+        metaMap.set(symbol, await readLinearMeta(symbol, signal));
       }));
-      const positions = matched.filter(item => !skippedSymbols.has(item.symbol));
+      const positions: NativePositionRow[] = matched.map(({ rawSymbol, ...row }) => {
+        const meta = metaMap.get(rawSymbol) ?? null;
+        const eqTicker = verifiedEquityBase('bybit', rawSymbol);
+        const symType = typeof meta?.symbolType === 'string' ? meta.symbolType.toLowerCase() : '';
+        const underlying = typeof meta?.underlyingTicker === 'string' ? meta.underlyingTicker.trim() : '';
+        const baseCoin = typeof meta?.baseCoin === 'string' ? meta.baseCoin.trim().toUpperCase() : '';
+        const isExplicitCryptoType = symType === 'crypto' || symType === 'innovation';
+        const isEquity = ['stock', 'etf', 'xstocks', 'mstocks'].includes(symType)
+          || (Boolean(meta?.marketRegion) && Boolean(underlying))
+          || (!isExplicitCryptoType && Boolean(eqTicker));
+        if (isEquity) {
+          const stripped = rawSymbol.endsWith('STOCKUSDT')
+            ? (baseCoin.endsWith('STOCK') ? baseCoin.slice(0, -5) : baseCoin) || rawSymbol.slice(0, -'STOCKUSDT'.length)
+            : '';
+          const canonicalBase = eqTicker
+            ?? (/^[A-Z][A-Z0-9._-]{0,19}$/i.test(underlying) ? underlying.toUpperCase() : stripped || baseCoin || rawSymbol.slice(0, -4));
+          return {
+            ...row,
+            symbol: `${canonicalBase}USDT`,
+            venueSymbol: rawSymbol,
+            canonicalBase,
+            assetClass: 'equity',
+            tradableNative: false,
+          };
+        }
+        const isTradableCrypto = isNativeSymbol(rawSymbol) && meta !== null
+          && meta.symbol === rawSymbol
+          && meta.status === 'Trading'
+          && meta.contractType === 'LinearPerpetual'
+          && meta.quoteCoin === 'USDT'
+          && meta.settleCoin === 'USDT'
+          && meta.unifiedMarginTrade === true
+          && meta.baseCoin === rawSymbol.slice(0, -4)
+          && typeof meta.symbolType === 'string'
+          && ['', 'crypto', 'innovation'].includes(meta.symbolType.toLowerCase())
+          && (meta.isPreListing === undefined || meta.isPreListing === false)
+          && (meta.deliveryTime === '0' || meta.deliveryTime === 0)
+          && !meta.marketRegion
+          && !meta.underlyingTicker;
+        if (isTradableCrypto) {
+          return {
+            ...row,
+            symbol: rawSymbol,
+            venueSymbol: rawSymbol,
+            canonicalBase: rawSymbol.slice(0, -4),
+            assetClass: 'crypto',
+            tradableNative: true,
+          };
+        }
+        return {
+          ...row,
+          symbol: rawSymbol,
+          venueSymbol: rawSymbol,
+          canonicalBase: baseCoin || rawSymbol.slice(0, -4),
+          assetClass: 'other',
+          tradableNative: false,
+        };
+      });
       return { venue: 'bybit', accountId, positions, receivedAt: now() };
     }),
 

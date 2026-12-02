@@ -12,12 +12,12 @@ import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-spread/model.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS, createNativePortfolio, summarizeNativePortfolio, type NativeAccountPortfolioView } from '../src/native-spread/portfolio.ts';
-import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../src/native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isDynamicNativeSymbol, isKnownEquityTicker, knownEquityTickerOf, normalizeNativeSymbol, verifiedEquityBase } from '../src/native-spread/symbols.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
 import { createOkxConnector } from '../src/live/okx.ts';
-import { ShapeError, cacheBounded, optionalCash, optionalPositiveCash } from '../src/live/values.ts';
+import { ShapeError, cacheBounded, optionalCash, optionalMillis, optionalPositiveCash } from '../src/live/values.ts';
 import { createBookOperations, readPublicBook } from '../src/market/books.ts';
 import { isNativeSymbol } from '../src/native-spread/symbols.ts';
 import * as bn from './live-fake-binance.ts';
@@ -1110,6 +1110,54 @@ test('跨所聚合配对、三币种与跨币结算隔离、OKX 面值与模式�
   okxEthAccount.positions.data![0]!.marginMode = 'cross';
   const alignedView = summarizeNativePortfolio([accounts[0]!, okxEthAccount], [], ['binance', 'okx'], 1000);
   assert.equal(alignedView.pairs[0]!.canCloseManually, true);
+
+  // 股票/ETF 永续跨所配对（AMDUSDT + AMDSTOCKUSDT、NVDAUSDT + Variational NVDA）、跨资产类别隔离（equity:USDE vs crypto:USDE）及明细透传
+  const equityAccounts: NativeAccountPortfolioView[] = [
+    {
+      venue: 'binance', accountId: '***1001', accountMode: 'portfolio-margin',
+      balance: { data: { currency: 'USD', equity: '30000', available: '22000', walletBalance: null, unrealizedPnl: null, initialMargin: '3000', maintMargin: '150', usdt: { equity: '30000', walletBalance: '29900', available: null, unrealizedPnl: '100' } }, receivedAt: 2000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'AMDUSDT', venueSymbol: 'AMDUSDT', canonicalBase: 'AMD', assetClass: 'equity', tradableNative: false, side: 'long', quantity: '10', contracts: '10', contractSize: '1', entryPrice: '150', markPrice: '152', notional: '1520', unrealizedPnl: '20', leverage: '5', liquidationPrice: '110', updatedAt: 1700000001000, quoteCurrency: 'USDT', marginMode: 'cross' },
+          { symbol: 'NVDAUSDT', venueSymbol: 'NVDAUSDT', canonicalBase: 'NVDA', assetClass: 'equity', tradableNative: false, side: 'long', quantity: '5', contracts: '5', contractSize: '1', entryPrice: '140', markPrice: '144', notional: '720', unrealizedPnl: '20', leverage: '3', liquidationPrice: '90', updatedAt: 1700000002000, quoteCurrency: 'USDT', marginMode: 'cross' },
+          { symbol: 'USDEUSDT', venueSymbol: 'USDEUSDT', canonicalBase: 'USDE', assetClass: 'equity', tradableNative: false, side: 'long', quantity: '3', contracts: '3', contractSize: '1', entryPrice: '10', markPrice: '10', notional: '30', unrealizedPnl: '0', quoteCurrency: 'USDT', marginMode: 'cross' },
+        ],
+        receivedAt: 2000, failedAt: null, error: null,
+      },
+    },
+    {
+      venue: 'bybit', accountId: '***2002', accountMode: 'unified',
+      balance: { data: { currency: 'USD', equity: '20000', available: '15000', walletBalance: '20000', unrealizedPnl: '0', initialMargin: '2000', maintMargin: '100', usdt: null }, receivedAt: 2000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'AMDUSDT', venueSymbol: 'AMDSTOCKUSDT', canonicalBase: 'AMD', assetClass: 'equity', tradableNative: false, side: 'short', quantity: '10', contracts: '10', contractSize: '1', entryPrice: '153', markPrice: '152.5', notional: '1525', unrealizedPnl: '5', leverage: '5', liquidationPrice: '190', updatedAt: 1700000003000, quoteCurrency: 'USDT', marginMode: 'cross' },
+          { symbol: 'USDEUSDT', venueSymbol: 'USDEUSDT', canonicalBase: 'USDE', assetClass: 'crypto', tradableNative: true, side: 'short', quantity: '3', contracts: '3', contractSize: '1', entryPrice: '1.01', markPrice: '1', notional: '3', unrealizedPnl: '0.03', quoteCurrency: 'USDT', marginMode: 'cross' },
+        ],
+        receivedAt: 2000, failedAt: null, error: null,
+      },
+    },
+    {
+      venue: 'variational', accountId: '***aaaa', accountMode: 'one-way',
+      balance: { data: { currency: 'USDC', equity: '10000', available: null, walletBalance: null, unrealizedPnl: '-5', initialMargin: '300', maintMargin: '50', usdt: null }, receivedAt: 2000, failedAt: null, error: null },
+      positions: {
+        data: [
+          { symbol: 'NVDAUSDT', venueSymbol: 'NVDA', canonicalBase: 'NVDA', assetClass: 'equity', tradableNative: false, side: 'short', quantity: '5', contracts: '5', contractSize: '1', entryPrice: '145', markPrice: '145', notional: '725', unrealizedPnl: '0', leverage: null, liquidationPrice: '185', updatedAt: 1700000004000, quoteCurrency: 'USDC', marginMode: null },
+        ],
+        receivedAt: 2000, failedAt: null, error: null,
+      },
+    },
+  ];
+  const equityView = summarizeNativePortfolio(equityAccounts, [], ['binance', 'bybit', 'variational'], 2000);
+  assert.equal(equityView.pairs.length, 2);
+  const amdPair = equityView.pairs.find(p => p.base === 'AMD')!;
+  const nvdaPair = equityView.pairs.find(p => p.base === 'NVDA')!;
+  assert.deepEqual([amdPair.assetClass, amdPair.tradableNative, amdPair.canCloseManually, amdPair.short.venueSymbol, amdPair.long.leverage, amdPair.short.liquidationPrice], ['equity', false, false, 'AMDSTOCKUSDT', '5', '190']);
+  assert.deepEqual([nvdaPair.assetClass, nvdaPair.crossSettlement, nvdaPair.quoteCurrency, nvdaPair.notional, nvdaPair.canCloseManually, nvdaPair.short.venueSymbol, nvdaPair.short.liquidationPrice, nvdaPair.short.updatedAt], ['equity', true, null, null, false, 'NVDA', '185', 1700000004000]);
+  // equity:USDE 与 crypto:USDE 同名跨类别绝不误配，留在未配平单腿敞口
+  assert.deepEqual(equityView.unmatched.map(u => [u.assetClass, u.base, u.venue, u.side]), [
+    ['crypto', 'USDE', 'bybit', 'short'],
+    ['equity', 'USDE', 'binance', 'long'],
+  ]);
 });
 
 test('原生账户资产与持仓独立容错、身份校验、凭据旋转与下线清槽、节流合流及平仓刷新', () => fixture(async h => {
@@ -1237,32 +1285,47 @@ test('原生账户资产与持仓独立容错、身份校验、凭据旋转与�
   await loop;
 }));
 
-test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优雅跳过与 Variational 账户资产读取', async () => {
+test('四所实盘适配器原生与股票/ETF 持仓、单合约降级不拖垮整账户、Bybit 缺 symbolType 容错、OKX 与 Variational 资产持仓', async () => {
   const a = new bn.FakeBinance(), b = new by.FakeBybit(), c = new ok.FakeOkx();
   const signal = new AbortController().signal;
   const binance = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: a.fetch, now: () => a.clock });
   const bybit = createBybitConnector({ nativeSpreads: true, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }), fetchImpl: b.fetch, now: () => b.clock });
   const okx = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => c.clock });
 
-  // Binance: 过滤非原生/保留及 TradFi (TRADIFI_PERPETUAL) 合约且不吞 500 错，支持动态 ARBUSDT 与空头负 notional 取绝对值/缺失回退
+  // Binance: 包含 1:1 加密原生、股票/ETF (TRADIFI_PERPETUAL / verified)、市价限价步长不同降级为 other 不拖垮整账户、仍过滤 CLUSDT 与 BTCUSDT_260626，且保留 500 错
   a.info = [
     bn.symbolInfo({ symbol: 'ARBUSDT', baseAsset: 'ARB', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['Layer-2'], deliveryDate: 4_133_404_800_000 }),
     bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoW'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'CATUSDT', baseAsset: 'CAT', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['Meme'], deliveryDate: 4_133_404_800_000 }),
     bn.symbolInfo({ symbol: 'TSLAUSDT', baseAsset: 'TSLA', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['Stock'], deliveryDate: 4_133_404_800_000 }),
+    {
+      ...bn.symbolInfo({ symbol: 'BADSTEPUSDT', baseAsset: 'BADSTEP', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }),
+      filters: [
+        { filterType: 'PRICE_FILTER', tickSize: '0.01', minPrice: '0.01', maxPrice: '1000' },
+        { filterType: 'LOT_SIZE', stepSize: '0.1', minQty: '0.1', maxQty: '10000' },
+        { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '500' },
+        { filterType: 'MIN_NOTIONAL', notional: '5' },
+      ],
+    },
   ];
   a.positions = [
     { symbol: 'BTCUSDT_260626', marginAsset: 'USDC', positionSide: 'BOTH', positionAmt: '1' },
     { symbol: 'CLUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '5' },
-    { symbol: 'TSLAUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '3', entryPrice: '250', markPrice: '255', unRealizedProfit: '15' },
+    { symbol: 'TSLAUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '3', entryPrice: '250', markPrice: '255', unRealizedProfit: '15', leverage: '5', liquidationPrice: '180', updateTime: 1_700_000_001_000 },
+    { symbol: 'BADSTEPUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '2', entryPrice: '10', markPrice: '11', unRealizedProfit: '2', marginType: 'cross' },
     { symbol: 'ARBUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '-100', entryPrice: '0.70', markPrice: '0.72', notional: '-72', unRealizedProfit: '-2', marginType: 'crossed' },
+    { symbol: 'CATUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '1000', entryPrice: '0.01', markPrice: '0.01', unRealizedProfit: '0', marginType: 'cross' },
     { symbol: 'BTCUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '0.25', entryPrice: '98000', markPrice: '99000', unRealizedProfit: '250', marginType: 'cross' },
     { symbol: 'ETHUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '0', entryPrice: '0', markPrice: '3000', unRealizedProfit: '0' },
   ];
   const bnPos = await binance.nativePositions!(bn.binding(), { signal });
-  assert.equal(bnPos.positions.length, 2);
-  assert.deepEqual(bnPos.positions.map(p => [p.symbol, p.side, p.quantity, p.notional, p.quoteCurrency, p.marginMode]), [
-    ['ARBUSDT', 'short', '100', '72', 'USDT', 'cross'],
-    ['BTCUSDT', 'long', '0.25', '24750', 'USDT', 'cross'],
+  assert.equal(bnPos.positions.length, 5);
+  assert.deepEqual(bnPos.positions.map(p => [p.symbol, p.assetClass, p.tradableNative, p.side, p.quantity, p.notional, p.leverage, p.liquidationPrice, p.updatedAt, p.marginMode]), [
+    ['TSLAUSDT', 'equity', false, 'long', '3', '765', '5', '180', 1_700_000_001_000, null],
+    ['BADSTEPUSDT', 'other', false, 'long', '2', '22', null, null, null, 'cross'],
+    ['ARBUSDT', 'crypto', true, 'short', '100', '72', null, null, null, 'cross'],
+    ['CATUSDT', 'crypto', true, 'long', '1000', '10', null, null, null, 'cross'],
+    ['BTCUSDT', 'crypto', true, 'long', '0.25', '24750', null, null, null, 'cross'],
   ]);
   a.positions.push({ symbol: 'SOLUSDT', marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '1', entryPrice: '200', markPrice: '200', unRealizedProfit: '0' });
   a.script('GET /fapi/v1/exchangeInfo', () => bn.json({ code: -1000, msg: 'exchangeInfo down' }, 500));
@@ -1287,20 +1350,44 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
   const bnPm = await binance.accountBalance!(bn.binding({ accountMode: 'portfolio-margin' }), { signal });
   assert.deepEqual([bnPm.currency, bnPm.equity, bnPm.available, bnPm.usdt?.equity], ['USD', '29900.123456789012345678', '22000', '29900.12']);
 
-  // Bybit: limit=50 多页翻页 + 过滤非原生与 TradFi (symbolType: 'tradfi') 且不吞 500 错 + UNIFIED 钱包与 10005 错误
+  // Bybit: limit=50 多页翻页 + 保留股票 (AMDSTOCKUSDT -> AMD, BRKBUSDT -> BRK.B, 港股 XIAOMIUSDT/01810 -> XIAOMI) + 省略 symbolType 降级为 other 不丢弃且与 instrument() 一致 + 排除 CLUSDT 且不吞 500 错
   b.instruments = [
     by.instrumentRow({ symbol: 'BTCUSDT', baseCoin: 'BTC', symbolType: '', isPreListing: false, deliveryTime: '0' }),
-    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'tradfi', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'COINUSDT', baseCoin: 'COIN', symbolType: 'crypto', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'OMITTEDUSDT', baseCoin: 'OMITTED', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'AMDSTOCKUSDT', baseCoin: 'AMD', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'AMD', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'BRKBUSDT', baseCoin: 'BRKB', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'BRK.B', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'XIAOMIUSDT', baseCoin: 'XIAOMI', symbolType: 'stock', marketRegion: 'HK', underlyingTicker: '01810', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: 'NVDAUSDT', baseCoin: 'NVDA', symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'NVDA', isPreListing: false, deliveryTime: '0' }),
+    by.instrumentRow({ symbol: '1000PEPEUSDT', baseCoin: '1000PEPE', symbolType: 'crypto', isPreListing: false, deliveryTime: '0' }),
   ];
   b.script('GET /v5/position/list',
-    () => by.ok({ category: 'linear', list: [{ symbol: '1000PEPEUSDT', positionIdx: 0, side: 'Buy', size: '1000' }, { symbol: 'NVDAUSDT', positionIdx: 0, side: 'Buy', size: '5', avgPrice: '120', markPrice: '121' }], nextPageCursor: 'page-2' }),
+    () => by.ok({ category: 'linear', list: [
+      { symbol: 'CLUSDT', positionIdx: 0, side: 'Buy', size: '5' },
+      { symbol: '1000PEPEUSDT', positionIdx: 0, side: 'Buy', size: '1000', avgPrice: '0.01', markPrice: '0.01' },
+      { symbol: 'COINUSDT', positionIdx: 0, side: 'Buy', size: '1', avgPrice: '200', markPrice: '205' },
+      { symbol: 'AMDSTOCKUSDT', positionIdx: 0, side: 'Sell', size: '10', avgPrice: '153', markPrice: '152.5', leverage: '5', liqPrice: '190', updatedTime: '1700000002000' },
+      { symbol: 'BRKBUSDT', positionIdx: 0, side: 'Buy', size: '2', avgPrice: '450', markPrice: '455' },
+      { symbol: 'XIAOMIUSDT', positionIdx: 0, side: 'Buy', size: '100', avgPrice: '28', markPrice: '29' },
+      { symbol: 'NVDAUSDT', positionIdx: 0, side: 'Buy', size: '5', avgPrice: '120', markPrice: '121' },
+      { symbol: 'OMITTEDUSDT', positionIdx: 0, side: 'Buy', size: '3', avgPrice: '1', markPrice: '1.1' },
+    ], nextPageCursor: 'page-2' }),
     () => by.ok({ category: 'linear', list: [{ symbol: 'BTCUSDT', positionIdx: 0, side: 'Sell', size: '0.5', avgPrice: '99500', markPrice: '99000', unrealisedPnl: '250', isIsolated: false }], nextPageCursor: '' }),
   );
   const byPos = await bybit.nativePositions!(by.binding(), { signal });
   const byListCall = b.calls.filter(call => call.path === '/v5/position/list' && !call.params.has('symbol')).at(-1)!;
   assert.deepEqual([byListCall.params.get('limit'), byListCall.params.get('settleCoin')], ['50', 'USDT']);
-  assert.equal(byPos.positions.length, 1);
-  assert.deepEqual([byPos.positions[0]!.symbol, byPos.positions[0]!.side, byPos.positions[0]!.quantity, byPos.positions[0]!.notional, byPos.positions[0]!.quoteCurrency], ['BTCUSDT', 'short', '0.5', '49500', 'USDT']);
+  assert.equal(byPos.positions.length, 8);
+  assert.deepEqual(byPos.positions.map(p => [p.symbol, p.venueSymbol, p.canonicalBase, p.assetClass, p.tradableNative, p.side, p.quantity, p.leverage, p.liquidationPrice, p.updatedAt]), [
+    ['1000PEPEUSDT', '1000PEPEUSDT', '1000PEPE', 'other', false, 'long', '1000', null, null, null],
+    ['COINUSDT', 'COINUSDT', 'COIN', 'crypto', true, 'long', '1', null, null, null],
+    ['AMDUSDT', 'AMDSTOCKUSDT', 'AMD', 'equity', false, 'short', '10', '5', '190', 1_700_000_002_000],
+    ['BRK.BUSDT', 'BRKBUSDT', 'BRK.B', 'equity', false, 'long', '2', null, null, null],
+    ['XIAOMIUSDT', 'XIAOMIUSDT', 'XIAOMI', 'equity', false, 'long', '100', null, null, null],
+    ['NVDAUSDT', 'NVDAUSDT', 'NVDA', 'equity', false, 'long', '5', null, null, null],
+    ['OMITTEDUSDT', 'OMITTEDUSDT', 'OMITTED', 'other', false, 'long', '3', null, null, null],
+    ['BTCUSDT', 'BTCUSDT', 'BTC', 'crypto', true, 'short', '0.5', null, null, null],
+  ]);
   b.script('GET /v5/position/list', () => by.ok({ category: 'linear', list: [{ symbol: 'ETHUSDT', positionIdx: 0, side: 'Buy', size: '1', markPrice: '3000' }], nextPageCursor: '' }));
   b.script('GET /v5/market/instruments-info', () => by.json({ retCode: 10001, retMsg: 'instruments error', result: {} }, 500));
   await assert.rejects(bybit.nativePositions!(by.binding(), { signal, symbols: ['ETHUSDT'] }), /500|instruments error/);
@@ -1310,20 +1397,25 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
   b.script('GET /v5/account/wallet-balance', () => by.fail(10005, 'Permission denied'));
   await assert.rejects(bybit.accountBalance!(by.binding(), { signal }), /10005/);
 
-  // OKX: 跳过保留 CL 与 TradFi (instCategory: '3') 合约但不吞 500 错；按 ctVal 换算；名义额按 quantity * markPrice 而非 notionalUsd
+  // OKX: 跳过保留 CL 但保留 TradFi 股票 (instCategory: '3') 并避免 BB instCategory='1' 被股票表误覆盖，按 ctVal 换算与附带杠杆/强平/更新时间，且不吞 500 错
   c.instruments.push(
     ok.instrumentRow('BTC-USDT-SWAP', { ctVal: '0.01', ctMult: '1', instCategory: '1', ruleType: 'normal' }),
+    ok.instrumentRow('BB-USDT-SWAP', { ctVal: '1', ctMult: '1', instCategory: '1', ruleType: 'normal' }),
     ok.instrumentRow('NVDA-USDT-SWAP', { ctVal: '0.1', ctMult: '1', instCategory: '3', ruleType: 'normal' }),
   );
   c.positions = [
     { instType: 'SWAP', instId: 'CL-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '99', avgPx: '70', markPx: '71', upl: '99', ccy: 'USDT' },
-    { instType: 'SWAP', instId: 'NVDA-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '10', avgPx: '120', markPx: '121', upl: '10', ccy: 'USDT' },
+    { instType: 'SWAP', instId: 'NVDA-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '10', avgPx: '120', markPx: '121', upl: '10', lever: '3', liqPx: '95', uTime: '1700000003000', ccy: 'USDT' },
+    { instType: 'SWAP', instId: 'BB-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '50', avgPx: '0.4', markPx: '0.41', upl: '0.5', ccy: 'USDT' },
     { instType: 'SWAP', instId: 'BTC-USDT-SWAP', mgnMode: 'isolated', posSide: 'net', pos: '-50', avgPx: '99800', markPx: '99000', notionalUsd: '999999', upl: '400', ccy: 'USDT' },
   ];
   const okPos = await okx.nativePositions!(ok.binding({ accountMode: 'cross' }), { signal });
-  assert.equal(okPos.positions.length, 1);
-  assert.deepEqual([okPos.positions[0]!.symbol, okPos.positions[0]!.side, okPos.positions[0]!.contracts, okPos.positions[0]!.contractSize, okPos.positions[0]!.quantity, okPos.positions[0]!.notional, okPos.positions[0]!.marginMode],
-    ['BTCUSDT', 'short', '50', '0.01', '0.5', '49500', 'isolated']);
+  assert.equal(okPos.positions.length, 3);
+  assert.deepEqual(okPos.positions.map(p => [p.symbol, p.venueSymbol, p.assetClass, p.tradableNative, p.side, p.contracts, p.contractSize, p.quantity, p.notional, p.leverage, p.liquidationPrice, p.updatedAt, p.marginMode]), [
+    ['NVDAUSDT', 'NVDA-USDT-SWAP', 'equity', false, 'long', '10', '0.1', '1', '121', '3', '95', 1_700_000_003_000, 'cross'],
+    ['BBUSDT', 'BB-USDT-SWAP', 'crypto', true, 'long', '50', '1', '50', '20.5', null, null, null, 'cross'],
+    ['BTCUSDT', 'BTC-USDT-SWAP', 'crypto', true, 'short', '50', '0.01', '0.5', '49500', null, null, null, 'isolated'],
+  ]);
 
   c.positions.push({ instType: 'SWAP', instId: 'SOL-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '1', avgPx: '200', markPx: '200', upl: '0', ccy: 'USDT' });
   c.script('GET /api/v5/public/instruments', () => ok.json({ code: '50000', msg: 'internal error', data: [] }, 500));
@@ -1339,12 +1431,27 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
     { equity: '18888.12', walletBalance: '18488.12', available: '15488.12', unrealizedPnl: '400' },
   ]);
 
-  // Variational: /positions (USDC + 动态 KAITOUSDT + 空头负 qty/value) 与 /portfolio?compute_margin=true (equity=balance 不重复叠 upnl + 401 会话拒绝)
+  // Variational: 冷启动单飞预热 stats、同名加密永续 (STX/USDE/CAT) 不被误判为股票、perpetual_future 无 kind 走 stats 识别为 equity (MCD)、RWA BRKB->BRK.B、同标的不同 instType 区分 venueSymbol，且 stats 异常降级 tradableNative 不丢仓
   const varDir = mkdtempSync(join(tmpdir(), 'tp-var-port-'));
   const varNow = Date.UTC(2026, 11, 2, 10, 0, 0);
   const varAddr = '0x111122223333444455556666777788889999aaaa';
   const varTok = fakeVariationalToken(varNow + 3_600_000, 'portfolio', varAddr);
   let portfolio401 = false;
+  let stats500 = false;
+  let statsCalls = 0;
+  let varPositionsPayload = [
+    { position_info: { instrument: { underlying: 'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC' }, qty: '5', avg_entry_price: '70' }, price_info: { price: '71' }, value: '355', upnl: '5' },
+    { position_info: { instrument: { underlying: 'NVDA', instrument_type: 'perpetual_rwa_future', kind: 'equity', settlement_asset: 'USDC' }, qty: '-5', avg_entry_price: '145', updated_at: '2026-12-02T10:00:00Z' }, price_info: { price: '144' }, value: '-720', upnl: '5', estimated_liquidation_price: '185' },
+    { position_info: { instrument: { underlying: 'NVDA', instrument_type: 'swap', settlement_asset: 'USDC' }, qty: '3', avg_entry_price: '144' }, price_info: { price: '144' }, value: '432', upnl: '0' },
+    { position_info: { instrument: { underlying: 'BRKB', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC' }, qty: '1', avg_entry_price: '450' }, price_info: { price: '455' }, value: '455', upnl: '5' },
+    { position_info: { instrument: { underlying: 'SPY', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC' }, qty: '2', avg_entry_price: '600' }, price_info: { price: '602' }, value: '1204', upnl: '4' },
+    { position_info: { instrument: { underlying: 'MCD', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '4', avg_entry_price: '290' }, price_info: { price: '292' }, value: '1168', upnl: '8' },
+    { position_info: { instrument: { underlying: 'STX', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '100', avg_entry_price: '1.5' }, price_info: { price: '1.55' }, value: '155', upnl: '5' },
+    { position_info: { instrument: { underlying: 'USDE', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '200', avg_entry_price: '1' }, price_info: { price: '1' }, value: '200', upnl: '0' },
+    { position_info: { instrument: { underlying: '1000PEPE', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '100', avg_entry_price: '0.01' }, price_info: { price: '0.01' }, value: '1', upnl: '0' },
+    { position_info: { instrument: { underlying: 'UNLISTED', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '5', avg_entry_price: '2' }, price_info: { price: '2' }, value: '10', upnl: '0' },
+    { position_info: { instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '-200', avg_entry_price: '2.05' }, price_info: { price: '2.00' }, value: '-400', upnl: '10' },
+  ];
   const varFetch = async (url: string) => {
     const parsed = new URL(url);
     if (parsed.pathname === '/api/me') {
@@ -1359,32 +1466,116 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (parsed.pathname === '/api/positions') {
-      return new Response(JSON.stringify([
-        { position_info: { instrument: { underlying: 'CL', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC' }, qty: '5', avg_entry_price: '70' }, price_info: { price: '71' }, value: '355', upnl: '5' },
-        { position_info: { instrument: { underlying: '1000PEPE', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '100', avg_entry_price: '0.01' }, price_info: { price: '0.01' }, value: '1', upnl: '0' },
-        { position_info: { instrument: { underlying: 'ABCDEFGHIJKLMNOPQ', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '2', avg_entry_price: '1' }, price_info: { price: '1' }, value: '2', upnl: '0' },
-        { position_info: { instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '-200', avg_entry_price: '2.05' }, price_info: { price: '2.00' }, value: '-400', upnl: '10' },
-      ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify(varPositionsPayload), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response('{}', { status: 404 });
   };
-  const varSession = createVariationalSession({ dir: varDir, fetcher: varFetch as never, now: () => varNow, log: () => {} });
-  const varConn = createVariationalConnector({ session: varSession, fetcher: varFetch as never, statsFetch: async () => new Response('{"listings":[]}', { status: 200 }), now: () => varNow });
+  const varStatsFetch = async () => {
+    statsCalls += 1;
+    if (stats500) return new Response('{}', { status: 500 });
+    return new Response(JSON.stringify({
+      listings: [
+        { ticker: 'KAITO-PERP', name: 'Kaito', contract_type: 'perpetual', mark_price: 2.0 },
+        { ticker: 'STX-PERP', name: 'Stacks', contract_type: 'perpetual', mark_price: 1.55 },
+        { ticker: 'USDE-PERP', name: 'Ethena USDe', contract_type: 'perpetual', mark_price: 1.0 },
+        { ticker: '1000PEPE-PERP', name: '1000PEPE', contract_type: 'perpetual', mark_price: 0.01 },
+        { ticker: 'MCD-PERP', name: "McDonald's Corporation", contract_type: 'perpetual', mark_price: 292 },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  let varTime = varNow;
+  const varSession = createVariationalSession({ dir: varDir, fetcher: varFetch as never, now: () => varTime, log: () => {} });
+  const varConn = createVariationalConnector({ session: varSession, fetcher: varFetch as never, statsFetch: varStatsFetch as never, now: () => varTime });
   try {
     await varSession.update({ token: varTok, revision: 0 });
     const varBinding = { venue: 'variational' as const, environment: 'mainnet' as const, accountId: varAddr, accountMode: 'one-way' as const, credentialVersion: 1 };
     const varPos = await varConn.nativePositions!(varBinding, { signal });
-    assert.equal(varPos.positions.length, 1);
-    assert.deepEqual(varPos.positions[0], {
-      symbol: 'KAITOUSDT', side: 'short', quantity: '200', contracts: '200', contractSize: '1',
-      entryPrice: '2.05', markPrice: '2', notional: '400', unrealizedPnl: '10', quoteCurrency: 'USDC', marginMode: null,
+    assert.equal(statsCalls, 1);
+    assert.equal(varPos.positions.length, 10);
+    assert.deepEqual(varPos.positions.map(p => [p.symbol, p.venueSymbol, p.canonicalBase, p.assetClass, p.tradableNative, p.side, p.quantity, p.liquidationPrice, p.updatedAt]), [
+      ['NVDAUSDT', 'NVDA', 'NVDA', 'equity', false, 'short', '5', '185', Date.parse('2026-12-02T10:00:00Z')],
+      ['NVDAUSDT', 'NVDA-SWAP', 'NVDA', 'equity', false, 'long', '3', null, null],
+      ['BRK.BUSDT', 'BRKB', 'BRK.B', 'equity', false, 'long', '1', null, null],
+      ['SPYUSDT', 'SPY', 'SPY', 'equity', false, 'long', '2', null, null],
+      ['MCDUSDT', 'MCD', 'MCD', 'equity', false, 'long', '4', null, null],
+      ['STXUSDT', 'STX', 'STX', 'crypto', true, 'long', '100', null, null],
+      ['USDEUSDT', 'USDE', 'USDE', 'crypto', true, 'long', '200', null, null],
+      ['1000PEPEUSDT', '1000PEPE', '1000PEPE', 'other', false, 'long', '100', null, null],
+      ['UNLISTEDUSDT', 'UNLISTED', 'UNLISTED', 'crypto', false, 'long', '5', null, null],
+      ['KAITOUSDT', 'KAITO', 'KAITO', 'crypto', true, 'short', '200', null, null],
+    ]);
+    // 同账户并存 NVDA (perpetual_rwa_future) 与 NVDA-SWAP (swap) 时，summarizeNativePortfolio 保留两条腿不互相覆盖
+    const varDualSummary = summarizeNativePortfolio([{
+      venue: 'variational', accountId: varAddr, accountMode: 'one-way',
+      balance: { data: null, receivedAt: varNow, failedAt: null, error: null },
+      positions: { data: varPos.positions, receivedAt: varNow, failedAt: null, error: null },
+    }], [], ['variational'], varNow);
+    assert.equal(varDualSummary.legs.filter(l => l.base === 'NVDA').length, 2);
+    assert.equal(varDualSummary.unmatched.filter(u => u.base === 'NVDA').length, 2);
+
+    // 指定 symbols 读取时仍严格仅限 1:1 加密永续合约（过滤掉股票 MCD 与未上架 UNLISTED）
+    const kaitoAndStx = await varConn.nativePositions!(varBinding, { signal, symbols: ['KAITOUSDT', 'MCDUSDT', 'STXUSDT', 'UNLISTEDUSDT'] });
+    assert.deepEqual(kaitoAndStx.positions.map(p => p.symbol), ['STXUSDT', 'KAITOUSDT']);
+
+    // stats 缓存过期后若目录接口 500：无过滤读仓降级 perpetual_future.tradableNative=false 但保留持仓且 STX/CAT 不误归类为股票
+    varTime += 120_000;
+    stats500 = true;
+    varPositionsPayload = [
+      { position_info: { instrument: { underlying: 'CAT', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '10', avg_entry_price: '0.5' }, price_info: { price: '0.5' }, value: '5', upnl: '0' },
+      { position_info: { instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: '-20', avg_entry_price: '2' }, price_info: { price: '2' }, value: '-40', upnl: '0' },
+    ];
+    const degradedVar = await varConn.nativePositions!(varBinding, { signal });
+    assert.deepEqual(degradedVar.positions.map(p => [p.symbol, p.assetClass, p.tradableNative]), [
+      ['CATUSDT', 'crypto', false],
+      ['KAITOUSDT', 'crypto', false],
+    ]);
+    // 指定 symbols (strict=true) 在 stats 目录 500 时严格拒绝
+    await assert.rejects(varConn.nativePositions!(varBinding, { signal, symbols: ['KAITOUSDT'] }), /HTTP 500|目录读取失败/);
+
+    // 并发 statsFlight 隔离首个调用方中止：Caller A 中止不影响未中止的 Caller B 正常拿到加密类别；Follower 自身中止不被静默吞掉
+    varTime += 120_000;
+    let firstStatsStarted!: () => void;
+    const firstStatsReady = new Promise<void>(resolve => { firstStatsStarted = resolve; });
+    let statsAttempt = 0;
+    const raceConn = createVariationalConnector({
+      session: varSession,
+      fetcher: varFetch as never,
+      statsFetch: async (_url, init) => {
+        statsAttempt += 1;
+        if (statsAttempt === 1) {
+          firstStatsStarted();
+          await new Promise<void>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+          });
+        }
+        return new Response(JSON.stringify({
+          listings: [{ ticker: 'KAITO-PERP', name: 'Kaito', contract_type: 'perpetual', mark_price: 2.0 }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+      now: () => varTime,
     });
+    const acLead = new AbortController();
+    const acFollow = new AbortController();
+    const acCanceled = new AbortController();
+    const leadRead = raceConn.nativePositions!(varBinding, { signal: acLead.signal, symbols: ['KAITOUSDT'] });
+    await firstStatsReady;
+    const followRead = raceConn.nativePositions!(varBinding, { signal: acFollow.signal });
+    const acCanceledRead = raceConn.instrument('KAITOUSDT', { signal: acCanceled.signal });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    acCanceled.abort();
+    await assert.rejects(acCanceledRead, /已取消/);
+    acLead.abort();
+    await assert.rejects(leadRead, /取消|AbortError|read-failed/);
+    const followPos = await followRead;
+    assert.deepEqual(followPos.positions.map(p => [p.symbol, p.assetClass, p.tradableNative]), [
+      ['CATUSDT', 'crypto', false],
+      ['KAITOUSDT', 'crypto', true],
+    ]);
+
     const varBal = await varConn.accountBalance!(varBinding, { signal });
-    assert.deepEqual(varBal, {
-      venue: 'variational', accountId: varAddr, currency: 'USDC',
-      equity: '15250.5', available: null, walletBalance: null, unrealizedPnl: '250.5',
-      initialMargin: '420.25', maintMargin: '210.1', usdt: null, receivedAt: varNow,
-    });
+    assert.deepEqual([varBal.currency, varBal.equity, varBal.available, varBal.unrealizedPnl, varBal.initialMargin, varBal.maintMargin, varBal.usdt, varBal.receivedAt], [
+      'USDC', '15250.5', null, '250.5', '420.25', '210.1', null, varTime,
+    ]);
     await assert.rejects(varConn.nativePositions!(varBinding, { signal, symbols: ['ABCDEFGHIJKLMNOPQUSDT'] }), /合约无效/);
     portfolio401 = true;
     await assert.rejects(varConn.accountBalance!(varBinding, { signal }), /未通过会话认证|认证/);
@@ -1393,6 +1584,24 @@ test('四所实盘适配器原生持仓、动态合约、分页、OKX TradFi 优
     varSession.stop();
     rmSync(varDir, { recursive: true, force: true });
   }
+});
+
+test('股票/ETF 符号识别、专用大宗排除与 optionalMillis 解析边界', () => {
+  assert.equal(isDedicatedCommodityBase('cl'), true);
+  assert.equal(isDedicatedCommodityBase('BZ'), true);
+  assert.equal(isDedicatedCommodityBase('XAU'), true);
+  assert.equal(isDedicatedCommodityBase('NVDA'), false);
+  assert.equal(verifiedEquityBase('bybit', 'AMDSTOCKUSDT'), 'AMD');
+  assert.equal(verifiedEquityBase('binance', 'BRKBUSDT'), 'BRK.B');
+  assert.equal(knownEquityTickerOf('BRKB'), 'BRK.B');
+  assert.equal(isKnownEquityTicker('NVDA'), true);
+  assert.equal(isKnownEquityTicker('BTC'), false);
+  assert.equal(optionalMillis(undefined, 't'), null);
+  assert.equal(optionalMillis('0', 't'), null);
+  assert.equal(optionalMillis(1_700_000_000_000, 't'), 1_700_000_000_000);
+  assert.equal(optionalMillis('1700000000000', 't'), 1_700_000_000_000);
+  assert.equal(optionalMillis('2026-12-02T10:00:00Z', 't'), Date.parse('2026-12-02T10:00:00Z'));
+  assert.throws(() => optionalMillis('not-a-date', 't'), ShapeError);
 });
 
 test('optionalCash 与 optionalPositiveCash 科学计数法、60位整型、18位截断与边界校验', () => {

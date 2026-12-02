@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   balanceCurrencyLabel, formatNativeMoney, formatNativePercent, formatNativeQty, hasOkxMarginMismatch,
-  isPortfolioStale, makeNativeTicket, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
+  isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prepareNativeSpreadImport, varScreenerNativeHref,
 } from '../src/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -201,5 +201,6 @@ test('原生组合状态判定、数值格式化、带入平仓、币种标签�
   assert.equal(hasOkxMarginMismatch('binance', 'standard', 'isolated'), false);
   assert.equal(nativeMarginModeLabel('portfolio-margin'), '组合保证金');
   assert.equal(nativeMarginModeLabel('one-way'), '单向全仓');
+  assert.deepEqual(['crypto', 'equity', 'other'].map(nativeAssetClassLabel), ['加密永续', '股票/ETF', '其他永续']);
   assert.deepEqual(['USDT', 'USD', 'USDC'].map(balanceCurrencyLabel), ['USDT', 'USD 联合估值', 'USDC']);
 });

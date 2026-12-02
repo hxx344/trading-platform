@@ -1,9 +1,9 @@
 import { accountKey, VENUES, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
-import type { AccountBalanceSnapshot, NativePositionRow, VenueConnector } from '../connector.ts';
+import type { AccountBalanceSnapshot, NativePositionAssetClass, NativePositionRow, VenueConnector } from '../connector.ts';
 import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
 import { anySignal } from '../any-signal.mjs';
 import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from './model.ts';
-import { nativeBaseOf } from './symbols.ts';
+import { isNativeSymbol, nativeBaseOf } from './symbols.ts';
 
 export { NATIVE_PORTFOLIO_READ_MS };
 export const NATIVE_PORTFOLIO_TIMEOUT_MS = 10_000;
@@ -23,6 +23,12 @@ export interface NativePositionLegView extends NativePositionRow {
   accountId: string;
   accountMode: string;
   base: string;
+  venueSymbol: string;
+  assetClass: NativePositionAssetClass;
+  tradableNative: boolean;
+  leverage: string | null;
+  liquidationPrice: string | null;
+  updatedAt: number | null;
   ruleId: string | null;
   unmatchedQuantity: string;
 }
@@ -31,6 +37,7 @@ export interface NativeSpreadLegSummary {
   venue: Venue;
   accountId: string;
   accountMode: string;
+  venueSymbol: string;
   totalQuantity: string;
   unmatchedQuantity: string;
   contracts: string;
@@ -41,6 +48,9 @@ export interface NativeSpreadLegSummary {
   matchedNotional: string | null;
   unrealizedPnl: string | null;
   matchedUnrealizedPnl: string | null;
+  leverage: string | null;
+  liquidationPrice: string | null;
+  updatedAt: number | null;
   quoteCurrency: PositionQuoteCurrency;
   marginMode: 'cross' | 'isolated' | null;
 }
@@ -49,6 +59,8 @@ export interface NativeSpreadPositionPair {
   id: string;
   symbol: string;
   base: string;
+  assetClass: NativePositionAssetClass;
+  tradableNative: boolean;
   longVenue: Venue;
   shortVenue: Venue;
   matchedQuantity: string;
@@ -71,7 +83,10 @@ export interface NativeUnmatchedPosition {
   accountId: string;
   accountMode: string;
   symbol: string;
+  venueSymbol: string;
   base: string;
+  assetClass: NativePositionAssetClass;
+  tradableNative: boolean;
   side: 'long' | 'short';
   quantity: string;
   totalQuantity: string;
@@ -79,6 +94,9 @@ export interface NativeUnmatchedPosition {
   markPrice: string | null;
   notional: string | null;
   unrealizedPnl: string | null;
+  leverage: string | null;
+  liquidationPrice: string | null;
+  updatedAt: number | null;
   quoteCurrency: PositionQuoteCurrency;
   marginMode: 'cross' | 'isolated' | null;
   ruleId: string | null;
@@ -209,6 +227,12 @@ export function summarizeNativePortfolio(
     account: NativeAccountPortfolioView;
     row: NativePositionRow;
     base: string;
+    venueSymbol: string;
+    assetClass: NativePositionAssetClass;
+    tradableNative: boolean;
+    leverage: string | null;
+    liquidationPrice: string | null;
+    updatedAt: number | null;
     rem: string;
     ruleId: string | null;
   }
@@ -218,18 +242,31 @@ export function summarizeNativePortfolio(
     if (!account.positions.data) continue;
     for (const row of account.positions.data) {
       if (cmp(row.quantity, '0') <= 0) continue;
+      const assetClass: NativePositionAssetClass = row.assetClass ?? 'crypto';
+      const base = row.canonicalBase ?? (assetClass === 'crypto' ? nativeBaseOf(row.symbol) : null) ?? row.symbol.replace(/USDT$/, '');
+      const venueSymbol = row.venueSymbol ?? row.symbol;
+      const tradableNative = row.tradableNative ?? (assetClass === 'crypto' && isNativeSymbol(row.symbol));
       rawLegs.push({
         account,
         row,
-        base: nativeBaseOf(row.symbol) ?? row.symbol.replace(/USDT$/, ''),
+        base,
+        venueSymbol,
+        assetClass,
+        tradableNative,
+        leverage: row.leverage ?? null,
+        liquidationPrice: row.liquidationPrice ?? null,
+        updatedAt: row.updatedAt ?? null,
         rem: row.quantity,
         ruleId: null,
       });
     }
   }
-  rawLegs.sort((a, b) => a.row.symbol.localeCompare(b.row.symbol)
+  rawLegs.sort((a, b) => a.assetClass.localeCompare(b.assetClass)
+    || a.base.localeCompare(b.base)
+    || a.row.symbol.localeCompare(b.row.symbol)
     || venueOrder(a.account.venue) - venueOrder(b.account.venue)
     || a.row.side.localeCompare(b.row.side)
+    || a.venueSymbol.localeCompare(b.venueSymbol)
     || (a.row.marginMode ?? '').localeCompare(b.row.marginMode ?? ''));
 
   // Segregate raw position totals by quoteCurrency (USDT vs USDC) directly from deduplicated legs so split pairings never double count.
@@ -270,21 +307,26 @@ export function summarizeNativePortfolio(
     const shortPnl = short.row.unrealizedPnl === null ? null : shareDecimal(short.row.unrealizedPnl, matchedQuantity, short.row.quantity);
     const crossSettlement = long.row.quoteCurrency !== short.row.quoteCurrency;
     const quoteCurrency = crossSettlement ? null : long.row.quoteCurrency;
-    const key = `${long.row.symbol}:${long.account.venue}:${short.account.venue}`;
+    const pairSymbol = long.assetClass === 'crypto' ? long.row.symbol : `${long.base}USDT`;
+    const key = `${long.assetClass}:${long.base}:${long.account.venue}:${short.account.venue}`;
     const n = (pairIndexByBase.get(key) ?? 0) + 1;
     pairIndexByBase.set(key, n);
-    const blockedByRule = rule !== null || activeRules.some(active => sameNativePair({
-      symbol: long.row.symbol, longVenue: long.account.venue, shortVenue: short.account.venue,
-    }, active.ticket));
+    const blockedByRule = rule !== null || (long.assetClass === 'crypto' && activeRules.some(active => sameNativePair({
+      symbol: pairSymbol, longVenue: long.account.venue, shortVenue: short.account.venue,
+    }, active.ticket)));
     const okxModeMismatch = (item: MutableLeg) => item.account.venue === 'okx'
       && (item.row.marginMode === 'cross' || item.row.marginMode === 'isolated')
       && item.row.marginMode !== item.account.accountMode;
-    const canCloseManually = !blockedByRule && !okxModeMismatch(long) && !okxModeMismatch(short)
+    const tradableNative = long.assetClass === 'crypto' && short.assetClass === 'crypto'
+      && long.tradableNative && short.tradableNative;
+    const canCloseManually = tradableNative
+      && !blockedByRule && !okxModeMismatch(long) && !okxModeMismatch(short)
       && configured.has(long.account.venue) && configured.has(short.account.venue);
     const legSummary = (item: MutableLeg, matchedNotional: string | null, matchedUnrealizedPnl: string | null): NativeSpreadLegSummary => ({
       venue: item.account.venue,
       accountId: item.account.accountId,
       accountMode: item.account.accountMode,
+      venueSymbol: item.venueSymbol,
       totalQuantity: item.row.quantity,
       unmatchedQuantity: item.rem,
       contracts: item.row.contracts,
@@ -295,13 +337,18 @@ export function summarizeNativePortfolio(
       matchedNotional,
       unrealizedPnl: item.row.unrealizedPnl,
       matchedUnrealizedPnl,
+      leverage: item.leverage,
+      liquidationPrice: item.liquidationPrice,
+      updatedAt: item.updatedAt,
       quoteCurrency: item.row.quoteCurrency,
       marginMode: item.row.marginMode,
     });
     pairs.push({
       id: `${key}:${n}`,
-      symbol: long.row.symbol,
+      symbol: pairSymbol,
       base: long.base,
+      assetClass: long.assetClass,
+      tradableNative,
       longVenue: long.account.venue,
       shortVenue: short.account.venue,
       matchedQuantity,
@@ -321,8 +368,8 @@ export function summarizeNativePortfolio(
   };
 
   for (const rule of activeRules) {
-    const longs = rawLegs.filter(leg => leg.row.symbol === rule.ticket.symbol && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
-    const shorts = rawLegs.filter(leg => leg.row.symbol === rule.ticket.symbol && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    const longs = rawLegs.filter(leg => leg.assetClass === 'crypto' && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
+    const shorts = rawLegs.filter(leg => leg.assetClass === 'crypto' && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
     for (const long of longs) {
       for (const short of shorts) {
         if (cmp(long.rem, '0') <= 0) break;
@@ -335,7 +382,7 @@ export function summarizeNativePortfolio(
   for (const long of rawLegs) {
     if (long.row.side !== 'long' || cmp(long.rem, '0') <= 0) continue;
     for (const short of rawLegs) {
-      if (short.row.symbol !== long.row.symbol || short.row.side !== 'short' || short.account.venue === long.account.venue || cmp(short.rem, '0') <= 0) continue;
+      if (short.assetClass !== long.assetClass || short.base !== long.base || short.row.side !== 'short' || short.account.venue === long.account.venue || cmp(short.rem, '0') <= 0) continue;
       if (cmp(long.rem, '0') <= 0) break;
       takeMatch(long, short, null);
     }
@@ -343,10 +390,10 @@ export function summarizeNativePortfolio(
 
   // Recompute remaining unmatched quantities on pair leg snapshots after all matches settle.
   const matchedEntries = new Map<string, MutableLeg>();
-  for (const leg of rawLegs) matchedEntries.set(`${leg.row.symbol}:${leg.account.venue}:${leg.account.accountId}:${leg.row.side}:${leg.row.marginMode ?? ''}`, leg);
+  for (const leg of rawLegs) matchedEntries.set(`${leg.assetClass}:${leg.base}:${leg.account.venue}:${leg.account.accountId}:${leg.venueSymbol}:${leg.row.side}:${leg.row.marginMode ?? ''}`, leg);
   for (const pair of pairs) {
-    const l = matchedEntries.get(`${pair.symbol}:${pair.long.venue}:${pair.long.accountId}:long:${pair.long.marginMode ?? ''}`);
-    const s = matchedEntries.get(`${pair.symbol}:${pair.short.venue}:${pair.short.accountId}:short:${pair.short.marginMode ?? ''}`);
+    const l = matchedEntries.get(`${pair.assetClass}:${pair.base}:${pair.long.venue}:${pair.long.accountId}:${pair.long.venueSymbol}:long:${pair.long.marginMode ?? ''}`);
+    const s = matchedEntries.get(`${pair.assetClass}:${pair.base}:${pair.short.venue}:${pair.short.accountId}:${pair.short.venueSymbol}:short:${pair.short.marginMode ?? ''}`);
     if (l) pair.long.unmatchedQuantity = l.rem;
     if (s) pair.short.unmatchedQuantity = s.rem;
     pair.netQuantity = sub(pair.long.unmatchedQuantity, pair.short.unmatchedQuantity);
@@ -358,6 +405,12 @@ export function summarizeNativePortfolio(
     accountId: leg.account.accountId,
     accountMode: leg.account.accountMode,
     base: leg.base,
+    venueSymbol: leg.venueSymbol,
+    assetClass: leg.assetClass,
+    tradableNative: leg.tradableNative,
+    leverage: leg.leverage,
+    liquidationPrice: leg.liquidationPrice,
+    updatedAt: leg.updatedAt,
     ruleId: leg.ruleId,
     unmatchedQuantity: leg.rem,
   }));
@@ -368,8 +421,11 @@ export function summarizeNativePortfolio(
       venue: leg.account.venue,
       accountId: leg.account.accountId,
       accountMode: leg.account.accountMode,
-      symbol: leg.row.symbol,
+      symbol: leg.assetClass === 'crypto' ? leg.row.symbol : `${leg.base}USDT`,
+      venueSymbol: leg.venueSymbol,
       base: leg.base,
+      assetClass: leg.assetClass,
+      tradableNative: leg.tradableNative,
       side: leg.row.side,
       quantity: leg.rem,
       totalQuantity: leg.row.quantity,
@@ -377,6 +433,9 @@ export function summarizeNativePortfolio(
       markPrice: leg.row.markPrice,
       notional: leg.row.notional === null ? null : shareDecimal(leg.row.notional, leg.rem, leg.row.quantity),
       unrealizedPnl: leg.row.unrealizedPnl === null ? null : shareDecimal(leg.row.unrealizedPnl, leg.rem, leg.row.quantity),
+      leverage: leg.leverage,
+      liquidationPrice: leg.liquidationPrice,
+      updatedAt: leg.updatedAt,
       quoteCurrency: leg.row.quoteCurrency,
       marginMode: leg.row.marginMode,
       ruleId: leg.ruleId,

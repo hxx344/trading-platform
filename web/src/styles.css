@@ -577,7 +577,10 @@ span.news-coin{cursor:default}
   .trading-position-table.native-table-wide td:last-child{padding-right:12px}
 }
 .native-raw-details{border-top:1px solid var(--surface-4)}
-.native-raw-details>summary{padding:11px 16px;font-size:12px;font-weight:550;color:var(--text-secondary);cursor:pointer;list-style:none}
+.native-raw-details>summary{display:flex;align-items:center;gap:6px;padding:11px 16px;font-size:12px;font-weight:550;color:var(--text-secondary);cursor:pointer;list-style:none}
+.native-raw-details>summary::-webkit-details-marker{display:none}
+.native-raw-details>summary svg{flex:none;transition:transform .16s ease;transform:rotate(-90deg)}
+.native-raw-details[open]>summary svg{transform:rotate(0deg)}
 .native-raw-details>summary:hover{color:var(--text-primary);background:var(--surface-3)}
 @media(max-width:1024px){
   .native-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}

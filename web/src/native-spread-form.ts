@@ -1,5 +1,6 @@
 import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
 import { parseNativeTicket, type NativePair } from '../../src/native-spread/model.ts';
+import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/native-spread/portfolio.ts';
 import { isNativeBase, isNativeSymbol, nativeVenueSymbol } from '../../src/native-spread/symbols.ts';
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
@@ -212,4 +213,14 @@ const CURRENCY_LABELS: Record<BalanceCurrency, string> = {
 
 export function balanceCurrencyLabel(currency: BalanceCurrency): string {
   return CURRENCY_LABELS[currency] ?? currency;
+}
+
+const ASSET_CLASS_LABELS: Record<NativePositionAssetClass, string> = {
+  crypto: '加密永续',
+  equity: '股票/ETF',
+  other: '其他永续',
+};
+
+export function nativeAssetClassLabel(assetClass: NativePositionAssetClass | null | undefined): string {
+  return assetClass ? ASSET_CLASS_LABELS[assetClass] ?? assetClass : '加密永续';
 }

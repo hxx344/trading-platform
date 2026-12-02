@@ -10,13 +10,13 @@ import {
 import type { AccountBinding, AccountSnapshot, Instrument, OpenOrder, Position, Quote } from '../contracts.ts';
 import { cmp, decimal, isMultiple, isZero, mul, sub, units } from '../decimal.ts';
 import type { VariationalSession, VariationalTradingCredentials } from '../monitor/variational-session.ts';
-import { isDynamicNativeSymbol, nativeBaseOf } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf } from '../native-spread/symbols.ts';
 import {
   VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
 import { VAR_STATS_V2_URL, parseVarStats } from '../var-screener/model.ts';
 import { exchange, type FetchLike } from './http.ts';
-import { ShapeError, amount, cashAmount, checkedOrderId, describe, list, optionalCash, optionalPositiveCash, optionalPrice, record } from './values.ts';
+import { ShapeError, amount, cashAmount, checkedOrderId, describe, list, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record } from './values.ts';
 
 export interface VariationalStatsEntry {
   symbol: string;
@@ -97,6 +97,16 @@ function timestampMs(value: unknown, name: string): number {
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
   throw new ShapeError(`${name}无效`);
+}
+
+/** Waits for an in-flight stats read started by another caller, bounded by this caller's abort signal. */
+function untilStatsAborted<T>(flight: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(new VenueError('read-failed', 'Variational 合约目录读取已取消'));
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    flight.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
 }
 
 /** Variational crypto perpetual contract identity uses fixed `funding_interval_s: 3600` (`P-<SYMBOL>-USDC-3600`), independent of actual funding settlement cadence (1h/4h/8h). */
@@ -198,6 +208,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
   const rules = new Map<string, { instrument: Instrument; expiresAt: number }>();
   let statsCache: { entries: Map<string, VariationalStatsEntry>; expiresAt: number } | null = null;
+  let statsFlight: { read: Promise<Map<string, VariationalStatsEntry>>; owner: AbortSignal } | null = null;
 
   const capabilities: ConnectorCapabilities = {
     transport: 'live',
@@ -265,38 +276,61 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     return entry;
   }
 
+  function startStatsFetch(signal: AbortSignal): Promise<Map<string, VariationalStatsEntry>> {
+    const read = (async () => {
+      const reply = await exchange(statsFetch, timeoutMs, {
+        url: VAR_STATS_V2_URL,
+        method: 'GET',
+        maxBytes: 4 * 1024 * 1024,
+        headers: { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT },
+      }, { signal });
+      if (reply.status !== 200) throw new VenueError('read-failed', `Variational 合约目录读取失败（HTTP ${reply.status}）`);
+      let parsed: ReturnType<typeof parseVarStats>;
+      try { parsed = parseVarStats(reply.data, now()); }
+      catch (error) { throw new ShapeError(error instanceof Error ? error.message : 'Variational 目录格式无效'); }
+      const entries = new Map<string, VariationalStatsEntry>();
+      for (const item of parsed.listings) {
+        const existing = entries.get(item.symbol);
+        if (existing && existing.contractType === 'perpetual' && item.contractType !== 'perpetual') continue;
+        entries.set(item.symbol, {
+          symbol: item.symbol,
+          contractType: item.contractType,
+          category: item.category,
+          fundingIntervalS: item.fundingIntervalS,
+          markPrice: item.markPrice,
+        });
+      }
+      statsCache = { entries, expiresAt: now() + STATS_CACHE_TTL_MS };
+      return entries;
+    })();
+    const current = { read, owner: signal };
+    statsFlight = current;
+    const clear = (): void => { if (statsFlight === current) statsFlight = null; };
+    read.then(clear, clear);
+    return read;
+  }
+
+  async function refreshStatsCache(signal: AbortSignal): Promise<Map<string, VariationalStatsEntry>> {
+    for (;;) {
+      const time = now();
+      if (statsCache && time >= statsCache.expiresAt - STATS_CACHE_TTL_MS && time < statsCache.expiresAt) {
+        if (signal.aborted) throw new VenueError('read-failed', 'Variational 合约目录读取已取消');
+        return statsCache.entries;
+      }
+      const joined = statsFlight;
+      try {
+        return joined ? await untilStatsAborted(joined.read, signal) : await startStatsFetch(signal);
+      } catch (error) {
+        if (joined?.owner.aborted && !signal.aborted) continue;
+        throw error;
+      }
+    }
+  }
+
   async function loadStatsListing(base: string, signal: AbortSignal): Promise<VariationalStatsEntry> {
     const fromShared = statsLookup?.(base);
     if (fromShared) return assertCryptoPerpetual(base, fromShared);
-    const time = now();
-    if (statsCache && time < statsCache.expiresAt) {
-      const hit = statsCache.entries.get(base);
-      if (!hit) throw new StatsRejectionError(`Variational 未上架 ${base} 永续合约`);
-      return assertCryptoPerpetual(base, hit);
-    }
-    const reply = await exchange(statsFetch, timeoutMs, {
-      url: VAR_STATS_V2_URL,
-      method: 'GET',
-      maxBytes: 4 * 1024 * 1024,
-      headers: { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT },
-    }, { signal });
-    if (reply.status !== 200) throw new VenueError('read-failed', `Variational 合约目录读取失败（HTTP ${reply.status}）`);
-    let parsed: ReturnType<typeof parseVarStats>;
-    try { parsed = parseVarStats(reply.data, now()); }
-    catch (error) { throw new ShapeError(error instanceof Error ? error.message : 'Variational 目录格式无效'); }
-    const entries = new Map<string, VariationalStatsEntry>();
-    for (const item of parsed.listings) {
-      const existing = entries.get(item.symbol);
-      if (existing && existing.contractType === 'perpetual' && item.contractType !== 'perpetual') continue;
-      entries.set(item.symbol, {
-        symbol: item.symbol,
-        contractType: item.contractType,
-        category: item.category,
-        fundingIntervalS: item.fundingIntervalS,
-        markPrice: item.markPrice,
-      });
-    }
-    statsCache = { entries, expiresAt: now() + STATS_CACHE_TTL_MS };
+    const entries = await refreshStatsCache(signal);
     const found = entries.get(base);
     if (!found) throw new StatsRejectionError(`Variational 未上架 ${base} 永续合约`);
     return assertCryptoPerpetual(base, found);
@@ -503,13 +537,13 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }),
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
-      let wanted: (symbol: string) => boolean = symbol => variationalBase(symbol) !== null;
-      if (symbols !== undefined) {
+      const restricted = symbols !== undefined;
+      let wantedSet: Set<string> | null = null;
+      if (restricted) {
         if (symbols.length === 0 || symbols.some(symbol => variationalBase(symbol) === null)) {
           throw new VenueError('read-failed', 'Variational 原生持仓的合约无效');
         }
-        const set = new Set(symbols);
-        wanted = symbol => set.has(symbol);
+        wantedSet = new Set(symbols);
       }
       const creds = await requireCreds(false, binding, signal);
       let rawPositions: unknown;
@@ -524,18 +558,32 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         : list((record(rawPositions, 'Variational 持仓')).positions ?? [], 'Variational 持仓');
       const positions: NativePositionRow[] = [];
       const seenPositions = new Set<string>();
-      for (const item of posList) {
-        const outer = record(item, '持仓记录');
-        const info = outer.position_info && typeof outer.position_info === 'object' ? record(outer.position_info, '持仓信息') : outer;
-        const inst = record(info.instrument, '持仓合约');
-        if (inst.instrument_type !== 'perpetual_future' || inst.settlement_asset !== 'USDC' || typeof inst.underlying !== 'string') continue;
-        const symbol = `${inst.underlying}USDT`;
-        if (!variationalBase(symbol) || !wanted(symbol)) continue;
-        const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
-        if (isZero(signedQty)) continue;
-        if (seenPositions.has(symbol)) throw new ShapeError(`Variational 持仓包含重复合约 ${symbol}`);
-        seenPositions.add(symbol);
+      let loadedStats: Map<string, VariationalStatsEntry> | null = null;
+      let statsTried = false;
+      const resolveStats = async (underlying: string, strict: boolean): Promise<VariationalStatsEntry | null> => {
+        const shared = statsLookup?.(underlying);
+        if (shared) return shared;
+        if (!statsTried) {
+          statsTried = true;
+          try {
+            loadedStats = await refreshStatsCache(signal);
+          } catch (error) {
+            if (strict || signal.aborted) throw error;
+          }
+        }
+        return loadedStats?.get(underlying) ?? null;
+      };
+      const appendPosition = (
+        outer: Record<string, unknown>,
+        info: Record<string, unknown>,
+        signedQty: string,
+        meta: { symbol: string; venueSymbol: string; canonicalBase: string; assetClass: 'crypto' | 'equity' | 'other'; tradableNative: boolean },
+      ) => {
         const isLong = cmp(signedQty, '0') > 0;
+        const side = isLong ? 'long' : 'short';
+        const dedupKey = `${meta.assetClass}:${meta.venueSymbol}:${meta.symbol}:${side}`;
+        if (seenPositions.has(dedupKey)) throw new ShapeError(`Variational 持仓包含重复合约 ${meta.symbol}`);
+        seenPositions.add(dedupKey);
         const quantity = isLong ? signedQty : sub('0', signedQty);
         const priceInfo = outer.price_info && typeof outer.price_info === 'object' && !Array.isArray(outer.price_info)
           ? outer.price_info as Record<string, unknown>
@@ -547,8 +595,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         const notional = absValue !== null && !isZero(absValue) ? absValue : (markPrice ? mul(quantity, markPrice) : null);
         const unrealizedPnl = optionalCash(outer.upnl ?? info.upnl, '未实现盈亏');
         positions.push({
-          symbol,
-          side: isLong ? 'long' : 'short',
+          ...meta,
+          side,
           quantity,
           contracts: quantity,
           contractSize: '1',
@@ -556,8 +604,88 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
           markPrice,
           notional,
           unrealizedPnl,
+          leverage: optionalPositiveCash(info.leverage ?? outer.leverage, '杠杆倍数'),
+          liquidationPrice: optionalPositiveCash(outer.estimated_liquidation_price ?? info.estimated_liquidation_price, '强平价'),
+          updatedAt: optionalMillis(info.updated_at ?? outer.updated_at, '持仓更新时间'),
           quoteCurrency: 'USDC',
           marginMode: null,
+        });
+      };
+
+      for (const item of posList) {
+        const outer = record(item, '持仓记录');
+        const info = outer.position_info && typeof outer.position_info === 'object' ? record(outer.position_info, '持仓信息') : outer;
+        const inst = record(info.instrument, '持仓合约');
+        const instType = typeof inst.instrument_type === 'string' ? inst.instrument_type : '';
+        if (inst.settlement_asset !== 'USDC' || typeof inst.underlying !== 'string') continue;
+        const rawUnderlying = inst.underlying.trim().toUpperCase();
+        const rawKind = typeof inst.kind === 'string' ? inst.kind.toLowerCase() : '';
+
+        if (wantedSet) {
+          if (instType !== 'perpetual_future') continue;
+          const symbol = `${rawUnderlying}USDT`;
+          if (!variationalBase(symbol) || !wantedSet.has(symbol)) continue;
+          if (rawKind && rawKind !== 'crypto') continue;
+          const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
+          if (isZero(signedQty)) continue;
+          const statsEntry = await resolveStats(rawUnderlying, true);
+          if (!statsEntry || statsEntry.category !== 'crypto' || statsEntry.contractType !== 'perpetual') continue;
+          appendPosition(outer, info, signedQty, {
+            symbol,
+            venueSymbol: rawUnderlying,
+            canonicalBase: rawUnderlying,
+            assetClass: 'crypto',
+            tradableNative: true,
+          });
+          continue;
+        }
+
+        if (!['perpetual_future', 'perpetual_rwa_future', 'perpetual_cfd', 'swap'].includes(instType)) continue;
+        if (!rawUnderlying || rawUnderlying === 'USDT' || isDedicatedCommodityBase(rawUnderlying)) continue;
+        const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
+        if (isZero(signedQty)) continue;
+        const statsEntry = await resolveStats(rawUnderlying, false);
+        const statsCategory = statsEntry ? statsEntry.category.toLowerCase() : '';
+        let assetClass: 'crypto' | 'equity' | 'other';
+        let tradableNative = false;
+        if (instType === 'perpetual_future') {
+          if (rawKind === 'equity' || rawKind === 'etf') {
+            assetClass = 'equity';
+          } else if (rawKind !== '' && rawKind !== 'crypto') {
+            assetClass = 'other';
+          } else if (statsEntry) {
+            if (statsCategory === 'equity' || statsCategory === 'etf') {
+              assetClass = 'equity';
+            } else if (statsEntry.contractType !== 'perpetual' || statsCategory !== 'crypto') {
+              assetClass = 'other';
+            } else {
+              const isTradable = variationalBase(`${rawUnderlying}USDT`) !== null;
+              assetClass = isTradable ? 'crypto' : 'other';
+              tradableNative = isTradable;
+            }
+          } else {
+            assetClass = variationalBase(`${rawUnderlying}USDT`) !== null ? 'crypto' : 'other';
+            // Downgrade tradableNative when metadata is unavailable or omits the symbol.
+            tradableNative = false;
+          }
+        } else {
+          const explicitNonEquityKind = rawKind !== '' && rawKind !== 'equity' && rawKind !== 'etf';
+          const statsNonEquity = statsCategory !== '' && statsCategory !== 'equity' && statsCategory !== 'etf';
+          const isEquity = rawKind === 'equity' || rawKind === 'etf'
+            || (!explicitNonEquityKind && (statsCategory === 'equity' || statsCategory === 'etf' || (!statsNonEquity && knownEquityTickerOf(rawUnderlying) !== null)));
+          assetClass = isEquity ? 'equity' : 'other';
+        }
+        const canonicalBase = assetClass === 'equity' ? (knownEquityTickerOf(rawUnderlying) ?? rawUnderlying) : rawUnderlying;
+        const symbol = `${canonicalBase}USDT`;
+        const venueSymbol = instType === 'swap' ? `${rawUnderlying}-SWAP`
+          : instType === 'perpetual_cfd' ? `${rawUnderlying}-CFD`
+          : rawUnderlying;
+        appendPosition(outer, info, signedQty, {
+          symbol,
+          venueSymbol,
+          canonicalBase,
+          assetClass,
+          tradableNative,
         });
       }
       return { venue: 'variational', accountId: creds.address, positions, receivedAt: now() };

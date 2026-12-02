@@ -8,7 +8,7 @@ import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOpti
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalPositiveCash, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
 
 export interface OkxConnectorOptions {
   nativeSpreads?: boolean;
@@ -49,7 +49,7 @@ const MAX_ORDER_PAGES = 20;
 /** 60 pages at the 420 ms spacing (about 25 s) fit inside the PnL ledger timeout (LEDGER_TIMEOUT_MS, 30 s); more fails the window by name. */
 const BILL_MAX_PAGES = 60;
 import { okxInstrumentId } from './instrument-ids.ts';
-import { isNativeSymbol } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from '../native-spread/symbols.ts';
 export { INSTRUMENT_IDS } from './instrument-ids.ts';
 /** Strategy orders of any of these kinds can trade on the account at any time; each one counts as foreign activity. */
 const ALGO_TYPES = ['conditional,oco', 'trigger', 'move_order_stop', 'iceberg', 'twap', 'chase'];
@@ -118,6 +118,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
   if (!Number.isSafeInteger(billSpacingMs) || billSpacingMs < 0 || billSpacingMs > 5_000) throw new Error('OKX 账单请求间隔须在 0–5000 毫秒之间');
   let offset = 0, synced: { at: number; mono: number } | null = null, lastBillAt = -Infinity;
   const rules = new Map<string, { instrument: Instrument; expiresAt: number }>();
+  const portfolioMeta = new Map<string, { row: Record<string, unknown>; expiresAt: number }>();
   const configs = new Map<string, { config: AccountConfig; at: number; apiKey: string }>();
   const bindingKey = (binding: AccountBinding): string => `${accountKey(binding)}:${binding.credentialVersion}:${binding.accountMode}`;
 
@@ -148,6 +149,16 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     const failure = classify(reply);
     if (failure) throw new VenueError('read-failed', failure.message);
     return list(record(reply.data, '应答').data, '应答数据');
+  }
+
+  async function readSwapMeta(instId: string, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const time = now(), cached = portfolioMeta.get(instId);
+    if (cached && time >= cached.expiresAt - ruleTtlMs && time < cached.expiresAt) return cached.row;
+    const data = await publicRead('/api/v5/public/instruments', { instType: 'SWAP', instId }, signal);
+    if (data.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${instId}`);
+    const row = record(data[0], '合约');
+    cacheBounded(portfolioMeta, instId, { row, expiresAt: now() + ruleTtlMs }, now(), pinnedReadSymbols);
+    return row;
   }
 
   /**
@@ -472,24 +483,32 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       if (!nativeSpreads) throw new VenueError('read-failed', '未启用原生跨所持仓读取');
-      let wanted: (symbol: string) => boolean = isNativeSymbol;
-      if (symbols !== undefined) {
+      const restricted = symbols !== undefined;
+      let wantedSet: Set<string> | null = null;
+      if (restricted) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
-        const set = new Set(symbols);
-        wanted = symbol => set.has(symbol);
+        wantedSet = new Set(symbols);
       }
       const [config, rawRows] = await Promise.all([
         readConfig(binding, signal),
         rows(binding, '/api/v5/account/positions', { instType: 'SWAP' }, signal),
       ]);
-      const matched: { row: Record<string, unknown>; symbol: string; side: PositionSide; contracts: string; marginMode: 'cross' | 'isolated' }[] = [];
+      const matched: {
+        row: Record<string, unknown>; instId: string; rawBase: string; symbol: string; side: PositionSide;
+        contracts: string; marginMode: 'cross' | 'isolated'; leverage: string | null; liquidationPrice: string | null; updatedAt: number | null;
+      }[] = [];
       const seen = new Set<string>();
       for (const item of rawRows) {
         const row = record(item, '持仓');
         const instId = typeof row.instId === 'string' ? row.instId : '';
         if (!instId.endsWith('-USDT-SWAP')) continue;
-        const symbol = `${instId.slice(0, -'-USDT-SWAP'.length)}USDT`;
-        if (!isNativeSymbol(symbol) || !wanted(symbol)) continue;
+        const rawBase = instId.slice(0, -'-USDT-SWAP'.length);
+        const symbol = `${rawBase}USDT`;
+        if (wantedSet) {
+          if (!isNativeSymbol(symbol) || !wantedSet.has(symbol)) continue;
+        } else {
+          if (!rawBase || rawBase === 'USDT' || isDedicatedCommodityBase(rawBase)) continue;
+        }
         if (row.instType !== 'SWAP') throw new ShapeError('持仓合约类型与请求不一致');
         if (row.mgnMode !== 'cross' && row.mgnMode !== 'isolated') throw new ShapeError('持仓保证金模式无法识别');
         if (!['net', 'long', 'short'].includes(row.posSide as string) || (row.posSide === 'net') !== (config.mode === 'one-way')) throw new ShapeError('持仓方向与账户持仓模式不一致');
@@ -498,41 +517,91 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         if (row.posSide !== 'net' && cmp(signedSize, '0') < 0) throw new ShapeError('双向持仓的数量为负');
         if (isZero(signedSize)) continue;
         const side: PositionSide = row.posSide === 'net' ? (cmp(signedSize, '0') > 0 ? 'long' : 'short') : row.posSide as PositionSide;
-        const dedupKey = `${symbol}:${side}:${row.mgnMode}`;
+        const dedupKey = `${instId}:${side}:${row.mgnMode}`;
         if (seen.has(dedupKey)) throw new ShapeError('同一方向和保证金模式的持仓重复');
         seen.add(dedupKey);
-        matched.push({ row, symbol, side, contracts: cmp(signedSize, '0') < 0 ? sub('0', signedSize) : signedSize, marginMode: row.mgnMode });
+        matched.push({
+          row, instId, rawBase, symbol, side,
+          contracts: cmp(signedSize, '0') < 0 ? sub('0', signedSize) : signedSize,
+          marginMode: row.mgnMode,
+          leverage: optionalPositiveCash(row.lever, '杠杆倍数'),
+          liquidationPrice: optionalPositiveCash(row.liqPx, '强平价'),
+          updatedAt: optionalMillis(row.uTime, '持仓更新时间'),
+        });
       }
-      const uniqueSymbols = [...new Set(matched.map(item => item.symbol))];
-      const instruments = new Map<string, Instrument>();
-      const skippedSymbols = new Set<string>();
-      await Promise.all(uniqueSymbols.map(async symbol => {
-        try {
-          instruments.set(symbol, await connector.instrument(symbol, { signal }));
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : '';
-          if (error instanceof VenueError && error.kind === 'read-failed' && (
-            msg.includes('原生加密永续合约身份不符或即将下架')
-            || msg.includes('当前不可交易或不是 USDT 线性永续')
-          )) {
-            skippedSymbols.add(symbol);
-            return;
+      if (matched.length === 0) return { venue: 'okx', accountId: config.uid, positions: [], receivedAt: now() };
+      if (restricted) {
+        const uniqueSymbols = [...new Set(matched.map(item => item.symbol))];
+        const instruments = new Map<string, Instrument>();
+        const skippedSymbols = new Set<string>();
+        await Promise.all(uniqueSymbols.map(async symbol => {
+          try {
+            instruments.set(symbol, await connector.instrument(symbol, { signal }));
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : '';
+            if (error instanceof VenueError && error.kind === 'read-failed' && (
+              msg.includes('原生加密永续合约身份不符或即将下架')
+              || msg.includes('当前不可交易或不是 USDT 线性永续')
+            )) {
+              skippedSymbols.add(symbol);
+              return;
+            }
+            throw error;
           }
-          throw error;
+        }));
+        const positions: NativePositionRow[] = [];
+        for (const item of matched) {
+          if (skippedSymbols.has(item.symbol)) continue;
+          const contractSize = instruments.get(item.symbol)!.contractSize;
+          const quantity = mul(item.contracts, contractSize);
+          const markPrice = optionalPositiveCash(item.row.markPx, '标记价格');
+          positions.push({
+            symbol: item.symbol, venueSymbol: item.instId, canonicalBase: item.rawBase, assetClass: 'crypto', tradableNative: true,
+            side: item.side, quantity, contracts: item.contracts, contractSize,
+            entryPrice: optionalPositiveCash(item.row.avgPx, '开仓均价'), markPrice,
+            notional: markPrice ? mul(quantity, markPrice) : null,
+            unrealizedPnl: optionalCash(item.row.upl, '未实现盈亏'),
+            leverage: item.leverage, liquidationPrice: item.liquidationPrice, updatedAt: item.updatedAt,
+            quoteCurrency: 'USDT', marginMode: item.marginMode,
+          });
         }
+        return { venue: 'okx', accountId: config.uid, positions, receivedAt: now() };
+      }
+      const uniqueInstIds = [...new Set(matched.map(item => item.instId))];
+      const metaMap = new Map<string, Record<string, unknown>>();
+      await Promise.all(uniqueInstIds.map(async instId => {
+        metaMap.set(instId, await readSwapMeta(instId, signal));
       }));
       const positions: NativePositionRow[] = [];
-      for (const { row, symbol, side, contracts, marginMode } of matched) {
-        if (skippedSymbols.has(symbol)) continue;
-        const contractSize = instruments.get(symbol)!.contractSize;
-        const quantity = mul(contracts, contractSize);
-        const markPrice = optionalPositiveCash(row.markPx, '标记价格');
+      for (const item of matched) {
+        const meta = metaMap.get(item.instId)!;
+        const contractSize = mul(amount(meta.ctVal, '合约面值'), amount(meta.ctMult, '合约乘数'));
+        if (isZero(contractSize)) throw new ShapeError('合约面值无效');
+        const quantity = mul(item.contracts, contractSize);
+        const markPrice = optionalPositiveCash(item.row.markPx, '标记价格');
+        const eqTicker = verifiedEquityBase('okx', item.instId);
+        const instCategory = meta.instCategory === undefined || meta.instCategory === null ? '' : String(meta.instCategory);
+        const isEquity = instCategory === '3' || (instCategory !== '1' && instCategory !== '2' && Boolean(eqTicker));
+        const ctValCcy = typeof meta.ctValCcy === 'string' && meta.ctValCcy.trim() ? meta.ctValCcy.trim().toUpperCase() : '';
+        const canonicalBase = isEquity ? (eqTicker ?? (ctValCcy || item.rawBase)) : item.rawBase;
+        const isTradableCrypto = !isEquity && isNativeSymbol(item.symbol)
+          && meta.instId === item.instId && meta.instType === 'SWAP' && meta.ctType === 'linear' && meta.settleCcy === 'USDT'
+          && meta.ctValCcy === item.rawBase && meta.state === 'live'
+          && (meta.instCategory === '1' || meta.instCategory === '2')
+          && meta.ruleType === 'normal'
+          && (meta.expTime === undefined || meta.expTime === '' || meta.expTime === '0' || meta.expTime === 0);
         positions.push({
-          symbol, side, quantity, contracts, contractSize,
-          entryPrice: optionalPositiveCash(row.avgPx, '开仓均价'), markPrice,
+          symbol: `${canonicalBase}USDT`,
+          venueSymbol: item.instId,
+          canonicalBase,
+          assetClass: isEquity ? 'equity' : isTradableCrypto ? 'crypto' : 'other',
+          tradableNative: isTradableCrypto,
+          side: item.side, quantity, contracts: item.contracts, contractSize,
+          entryPrice: optionalPositiveCash(item.row.avgPx, '开仓均价'), markPrice,
           notional: markPrice ? mul(quantity, markPrice) : null,
-          unrealizedPnl: optionalCash(row.upl, '未实现盈亏'),
-          quoteCurrency: 'USDT', marginMode,
+          unrealizedPnl: optionalCash(item.row.upl, '未实现盈亏'),
+          leverage: item.leverage, liquidationPrice: item.liquidationPrice, updatedAt: item.updatedAt,
+          quoteCurrency: 'USDT', marginMode: item.marginMode,
         });
       }
       return { venue: 'okx', accountId: config.uid, positions, receivedAt: now() };

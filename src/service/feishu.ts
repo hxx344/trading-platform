@@ -6,6 +6,7 @@ import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
+import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
 import { HEDGE_TOLERANCE_BPS } from '../adl-contracts.ts';
 import { cmp, sub } from '../decimal.ts';
 
@@ -143,6 +144,8 @@ export interface NotifierOptions {
   /** An oil job's view for its messages, or null when it cannot be read; absent where the service runs no jobs. */
   job?(id: string): JobSummary | null;
   feishu: FeishuSecret | null;
+  /** The page's switch of a category (feishu-alerts.ts); a message of one switched off is logged and not queued. Absent: all on. */
+  alertEnabled?(category: AlertCategory): boolean;
   now?: () => number;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   log?: (line: string) => void;
@@ -327,11 +330,33 @@ function describeRebalanceJob(summary: JobSummary, jobId: string, status: string
   return `【${title}】${where}，${numbers}（任务 ${short(jobId)}）${tail}`;
 }
 
+/** The alert category of each event type that makes a message; job events and a completed ADL choose theirs below. */
+export const EVENT_CATEGORIES: Readonly<Record<string, AlertCategory>> = {
+  'transfer-sent': 'transfer-fault', 'transfer-recovered': 'transfer-fault', 'transfer-settled': 'transfer-fault', 'transfer-settle-failed': 'transfer-fault', 'transfer-tick-failed': 'transfer-fault',
+  'transfer-pair-config': 'transfer-audit', 'transfer-pair-switched': 'transfer-audit',
+  'adl-incident-opened': 'adl-fault', 'adl-incident-blocked': 'adl-fault', 'adl-incident-halted': 'adl-fault', 'adl-batch-stuck': 'adl-fault', 'adl-batch-verified-unknown': 'adl-fault',
+  'adl-pair-failed': 'adl-fault', 'adl-tick-failed': 'adl-fault', 'adl-push-dropped': 'adl-fault',
+  'adl-incident-completed': 'adl-done', 'adl-incident-restarted': 'adl-done',
+  'job-accepted': 'job-fault', 'job-finished': 'job-fault',
+  'four-leg-unbalanced': 'job-fault', 'operation-mismatch': 'job-fault', 'strategy-identity-mismatch': 'job-fault', 'four-leg-deviation': 'job-fault', 'four-leg-halted': 'job-fault',
+};
+/** A job's confirmation and its ordinary ends go by product; anything else, or a job whose details cannot be read, is a fault. */
+function jobCategory(summary: JobSummary | null, status: string): AlertCategory {
+  if (!summary || !['accepted', 'completed', 'stopped'].includes(status)) return 'job-fault';
+  if (summary.market === 'hynix') return summary.preset === 'rebalance' ? 'job-hynix-rebalance' : 'job-hynix';
+  return summary.market === 'goldoil' ? 'job-goldoil' : summary.market === 'native' ? 'job-native' : 'job-oil';
+}
+
 /**
  * A message for the event, with a key that suppresses repeats of an ongoing problem (repeatKey), or one that lets a message
- * out only once ever (onceKey: one per job and state), or null for routine events.
+ * out only once ever (onceKey: one per job and state), or null for routine events. Each carries its alert category.
  */
-export function describeEvent(row: EventRow, incidentPair: (id: string) => string | null, job?: (id: string) => JobSummary | null): { text: string; repeatKey?: string; onceKey?: string } | null {
+export function describeEvent(row: EventRow, incidentPair: (id: string) => string | null, job?: (id: string) => JobSummary | null): { text: string; category: AlertCategory; repeatKey?: string; onceKey?: string } | null {
+  const message = eventMessage(row, incidentPair, job);
+  // An event type added without a category is treated as a service fault rather than left to a progress switch.
+  return message && { ...message, category: message.category ?? EVENT_CATEGORIES[row.type] ?? 'service-fault' };
+}
+function eventMessage(row: EventRow, incidentPair: (id: string) => string | null, job?: (id: string) => JobSummary | null): { text: string; category?: AlertCategory; repeatKey?: string; onceKey?: string } | null {
   let detail: Record<string, unknown>;
   try { detail = JSON.parse(row.json) as Record<string, unknown>; } catch { detail = {}; }
   const pair = typeof detail.pair === 'string' ? detail.pair : typeof detail.incident === 'string' ? incidentPair(detail.incident) ?? '?' : '?';
@@ -360,7 +385,7 @@ export function describeEvent(row: EventRow, incidentPair: (id: string) => strin
     case 'adl-incident-halted':
       return { text: `【ADL 已暂停，需人工处理】配对 ${pair}：${clip(detail.reason)}；处理后在页面重新开始` };
     case 'adl-incident-completed':
-      return { text: `【ADL 已平衡】配对 ${pair} 事件 ${short(detail.incident)} ${residualNote(detail.residuals) || '两侧已一致'}${Number(detail.unknown) > 0 ? `；有 ${clip(detail.unknown, 8)} 笔减仓单结果未知，进入观察期` : ''}` };
+      return { text: `【ADL 已平衡】配对 ${pair} 事件 ${short(detail.incident)} ${residualNote(detail.residuals) || '两侧已一致'}${Number(detail.unknown) > 0 ? `；有 ${clip(detail.unknown, 8)} 笔减仓单结果未知，进入观察期` : ''}`, ...(Number(detail.unknown) > 0 ? { category: 'adl-fault' as const } : {}) };
     case 'adl-incident-restarted':
       return { text: `【ADL 重新开始】配对 ${pair} 事件 ${short(detail.incident)} 已由人工重新开始` };
     case 'adl-batch-stuck':
@@ -374,7 +399,7 @@ export function describeEvent(row: EventRow, incidentPair: (id: string) => strin
       const status = row.type === 'job-accepted' ? 'accepted' : typeof detail.status === 'string' ? detail.status : '?';
       let summary: JobSummary | null;
       try { summary = job(row.jobId); } catch { summary = null; }
-      return { text: describeJob(summary, row.jobId, status, row.type === 'job-finished' && typeof detail.reason === 'string' ? detail.reason : null), onceKey: `job:${row.jobId}:${status}` };
+      return { text: describeJob(summary, row.jobId, status, row.type === 'job-finished' && typeof detail.reason === 'string' ? detail.reason : null), category: jobCategory(summary, status), onceKey: `job:${row.jobId}:${status}` };
     }
     case 'four-leg-unbalanced':
       // Written once both jobs of a four-leg group are over (docs/oil.md 11.3); one message per group.
@@ -433,7 +458,7 @@ export async function sendFeishu(feishu: FeishuSecret, message: Record<string, u
   if (!response.ok || code !== 0) throw new Error(`飞书返回 HTTP ${response.status}${Number.isInteger(code) ? ` code ${code}` : ''}${typeof answer?.msg === 'string' ? ` ${redactDiagnostic(answer.msg).slice(0, 80)}` : ''}`);
 }
 
-export function createNotifier({ file, events, latestSeq, pairs, incidentPair, job, feishu, now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
+export function createNotifier({ file, events, latestSeq, pairs, incidentPair, job, feishu, alertEnabled, now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
   const db = new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
@@ -463,8 +488,10 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     db.exec('CREATE INDEX IF NOT EXISTS outbox_current_due ON outbox(COALESCE(guarded_due_at, next_at)) WHERE sent_at IS NULL');
   });
   /** The queued message's id, or null without a robot (the text is only logged then). */
-  const insert = (text: string, at: number, repeatKey: string | null = null): number | null => {
+  const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory): number | null => {
     text = redactDiagnostic(text);
+    // Switched off on the page: the line still reaches the log tab, nothing is queued.
+    if (category && alertEnabled && !alertEnabled(category)) { log(`告警：${text}（「${alertCategoryName(category)}」的飞书通知已关闭，未发送）`); return null; }
     // Logged once the row is in (a rolled-back insert would otherwise read as an alert that went out).
     const guarded = repeatKey !== null || text.startsWith('【链上折价套利】');
     const id = feishu ? Number(db.prepare('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at) VALUES (?, ?, ?, ?, ?)')
@@ -511,7 +538,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
       tx(() => {
         for (const row of rows) {
           const message = describeEvent(row, incidentPair, job);
-          if (message && (!message.repeatKey || fresh(message.repeatKey, at)) && (!message.onceKey || first(message.onceKey, at))) insert(message.text, at);
+          if (message && (!message.repeatKey || fresh(message.repeatKey, at)) && (!message.onceKey || first(message.onceKey, at))) insert(message.text, at, null, message.category);
         }
         db.prepare('UPDATE cursor SET seq = ? WHERE id = 1').run(rows.at(-1)!.seq);
       });
@@ -529,7 +556,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
       // Each post counts once its row is queued: a failed insert leaves the entry as it was for the next poll, and the
       // other pairs are still checked this round.
       const queued = (text: string): boolean => {
-        try { tx(() => insert(text, at)); return true; }
+        try { tx(() => insert(text, at, null, 'margin')); return true; }
         catch (error) { log(`保证金平衡告警未能入队，下一轮重试：${error instanceof Error ? redactDiagnostic(error.message).slice(0, 160) : redactDiagnostic(String(error))}`); return false; }
       };
       const pending = recoveries.get(pair.id);
@@ -588,14 +615,17 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     pollMargins(at, true);
   }
 
-  /** Queues a message that does not come from the event log (start, stop, lost lease, market alerts); its outbox id, null without a robot. */
-  function notify(text: string): number | null { return tx(() => insert(text, now())); }
+  /**
+   * Queues a message that does not come from the event log (start, stop, lost lease, market alerts); its outbox id, null
+   * without a robot or when its category is switched off. Messages with a setting of their own name no category.
+   */
+  function notify(text: string, category?: AlertCategory): number | null { return tx(() => insert(text, now(), null, category)); }
   function notifyRepeating(key: string, text: string): void {
     const guarded = key.startsWith('chain-arb-deposit:') || key.startsWith('chain-arb:');
     tx(() => { const at = now(); if (fresh(key, at)) insert(text, at, guarded ? key : null); });
   }
   /** Like notify, once per key while the key is kept (the outbox retention period); false when already sent, true when queued (or only logged without a robot). */
-  function notifyOnce(key: string, text: string): boolean { return tx(() => { const at = now(); if (!first(key, at)) return false; insert(text, at); return true; }); }
+  function notifyOnce(key: string, text: string, category?: AlertCategory): boolean { return tx(() => { const at = now(); if (!first(key, at)) return false; insert(text, at, null, category); return true; }); }
 
   async function post(text: string): Promise<void> {
     if (!feishu) return;

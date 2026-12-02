@@ -194,6 +194,8 @@ export interface ServiceViews {
   logs?(filter: 'all' | 'problems', before: number | null, limit: number): unknown;
   /** The scheduled summary card (summary.ts): the page's interval and a card now; both answer with its status. */
   summary?: { setInterval(minutes: number): unknown; sendNow(): unknown };
+  /** The switches of the Feishu alerts without a setting of their own (service/feishu-alerts.ts, docs/feishu-alerts.md). */
+  feishuAlerts?: { view(): unknown; save(body: unknown): unknown };
   /** The asset ledger's reads and writes (asset/store.ts); absent when the service runs without asset. */
   asset?: Omit<AssetStore, 'close'>;
   /** The Gate CrossEx module's reads and writes (service/crossex.ts); absent when the service runs without crossex, 503 while it has not started. */
@@ -1192,6 +1194,10 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     const adlHistory = request.method === 'GET' ? ADL_HISTORY_PATH.exec(url.pathname) : null;
     if (adlHistory) return send(response, 200, executor.adlHistory(adlHistory[1]!, parsePage(url.searchParams.get('before'), url.searchParams.get('limit'), ADL_PAGE_MAX, 10)));
+    if ((request.method === 'GET' || request.method === 'POST') && url.pathname === '/api/feishu-alerts') {
+      if (!views?.feishuAlerts) return send(response, 404, { code: 'not_found', message: '本服务没有飞书告警设置' });
+      return send(response, 200, request.method === 'GET' ? views.feishuAlerts.view() : views.feishuAlerts.save(await readJson(request)));
+    }
     if (request.method === 'POST' && (url.pathname === '/api/summary/interval' || url.pathname === '/api/summary/send')) {
       if (!views?.summary) return send(response, 404, { code: 'not_found', message: '本服务没有定时运行摘要' });
       if (url.pathname === '/api/summary/send') { exactKeys(await readJson(request), []); return send(response, 200, views.summary.sendNow()); }

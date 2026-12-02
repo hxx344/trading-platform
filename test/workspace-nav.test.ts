@@ -17,7 +17,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'pairs', '策略与风险'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'],
-    ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'pairs', '策略与风险'],
+    ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'pairs', '策略与风险'],
   ];
   for (const [hash, entry, workspace] of cases) {
     const route = parseRoute(hash);
@@ -36,7 +36,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['pairs', 'fundingbook'], '资金费组合在配对组之后');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions'], '持仓在资产之后');
-  assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'settings']);
+  assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'ondo', 'varlighter'], '海力士在原油之后，金油之后依次是原生跨所与 CrossEx，Ondo 之后是 DEX 价差');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'system']);
   // A service with only the ASTER pairs (no oil, options, monitor, asset or CrossEx configured).

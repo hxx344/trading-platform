@@ -592,3 +592,9 @@ span.news-coin{cursor:default}
   .native-cell-stack{align-items:flex-start}
   .native-table-wide td.native-wide-col{grid-column:1/-1}
 }
+/* 飞书告警页（FeishuAlertsPage.tsx，docs/feishu-alerts.md）：名称列换行并带说明，开关旁的状态文字；窄屏不显示最近修改列。 */
+table.data.feishu-alert-table td.alert-name{white-space:normal}
+table.data.feishu-alert-table td small{display:block;margin-top:var(--space-xs)}
+table.data.feishu-alert-table small.alert-detail{color:var(--text-secondary)}
+@media (max-width:720px){table.data.feishu-alert-table{min-width:0}table.data.feishu-alert-table .alert-stamp{display:none}}
+table.data.feishu-alert-table .alert-switch{display:inline-flex;align-items:center;gap:var(--space-sm)}

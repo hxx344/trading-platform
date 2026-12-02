@@ -1,0 +1,208 @@
+// The Feishu alert switches (src/service/feishu-alerts.ts, docs/feishu-alerts.md): the registry, how finished texts are
+// sorted into categories, the store beside the outbox, the notifier leaving out what is switched off, and the page's logic.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../src/contracts.ts';
+import { ALERT_CATEGORIES, ALERT_GROUPS, crossexCategory, healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertCategory, type AlertGroup } from '../src/service/feishu-alerts.ts';
+import { EVENT_CATEGORIES, createNotifier, describeEvent, type EventRow, type JobSummary } from '../src/service/feishu.ts';
+import { STATUS_NAMES } from '../src/options/engine.ts';
+import { hedgeText, type Hedge } from '../src/options/hedge.ts';
+import { groupSummary, mutedCount, switchBody, switchConfirm, type AlertSettingsView as PageView } from '../web/src/feishu-alerts-form.ts';
+
+const ALL = new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]);
+const temp = () => mkdtempSync(join(tmpdir(), 'tp-feishu-alerts-'));
+const refused = (run: () => unknown, status: number, code: string) => assert.throws(run, (error: unknown) => error instanceof ContractError && error.status === status && error.code === code);
+
+test('类别表：编号不重复，每组都有类别，事件表只指向已登记的类别并覆盖全部会发消息的事件', () => {
+  const ids = ALERT_CATEGORIES.map(item => item.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const group of ALL) assert.ok(ALERT_CATEGORIES.some(item => item.group === group), group);
+  for (const [type, category] of Object.entries(EVENT_CATEGORIES)) assert.ok(ids.includes(category), type);
+  const source = readFileSync(new URL('../src/service/feishu.ts', import.meta.url), 'utf8');
+  const body = source.slice(source.indexOf('function eventMessage('), source.indexOf('export const feishuSign'));
+  const cases = [...body.matchAll(/case '([a-z-]+)':/g)].map(match => match[1]!);
+  assert.ok(cases.length >= 20);
+  for (const type of cases) assert.ok(type in EVENT_CATEGORIES, `事件 ${type} 没有登记告警类别`);
+});
+
+test('按标题归类：进度与恢复单列，其余（含没见过的标题）都归到异常', () => {
+  assert.equal(healthCategory('【行情服务不可用】行情进程：连不上，已持续约 30 秒'), 'health-outage');
+  assert.equal(healthCategory('【行情服务不可用仍未恢复】行情进程：连不上'), 'health-outage');
+  assert.equal(healthCategory('【ASTER 用户推送断开】***abcd：断开'), 'health-outage');
+  assert.equal(healthCategory('【行情服务不可用恢复】行情进程，异常共约 2 分钟'), 'health-recovery');
+  assert.equal(healthCategory('【永续行情断流（已恢复）】binance：断流'), 'health-recovery');
+  assert.equal(healthCategory('【DEX 价差服务已重启】DEX 价差进程换了新实例'), 'health-recovery');
+  for (const title of ['已确认', '已结束', '已启动']) assert.equal(crossexCategory(`【CrossEx ${title}】x`), 'crossex-progress', title);
+  for (const title of ['订单结果未知', '需人工处理', '账户读取失败', '执行锁失效', '执行锁已恢复', '执行锁恢复失败', '执行锁恢复未完成', '未启动', '新消息']) assert.equal(crossexCategory(`【CrossEx ${title}】x`), 'crossex-fault', title);
+  assert.equal(unwindCategory('【双边拆单启动】配对 p'), 'unwind-progress');
+  assert.equal(unwindCategory('【双边拆单平仓完成】配对 p'), 'unwind-progress');
+  for (const title of ['暂停告警', '暂停', '停服告警']) assert.equal(unwindCategory(`【双边拆单${title}】x`), 'unwind-fault', title);
+  for (const title of ['', '开始实盘', '日汇总', '日汇总更新']) assert.equal(mevCategory(`【MEV 套利${title}】x`), 'mev-info', title);
+  assert.equal(mevCategory('【MEV 套利已停止实盘】连续回滚'), 'mev-fault');
+  assert.equal(STATUS_NAMES.completed, '已完成', '期权归类按这个状态名匹配');
+  for (const text of ['期权开仓任务 ab12 已确认：BTC-C、BTC-P', '期权定时开仓任务 ab12 结束：已完成', '期权开仓任务 ab12 结束：已完成；BTC 永续（期权数量的 50%）：买入开多 0.1 BTCUSDT 已成交，均价 90000', '期权询价开仓已成交（做市商）：BTC-C', '期权 M50（2026-12-03）：指数 90000，MA50 88000，建议开仓卖 PUT，请到期权页面确认', '【期权已启动】重试后通过启动检查，开始轮询账户']) assert.equal(optionsCategory(text), 'options-progress', text);
+  const hedged = (status: Hedge['status'], extra: Partial<Hedge> = {}) => `期权开仓任务 ab12 结束：已完成；${hedgeText({ symbol: 'BTCUSDT', side: 'Buy', ratioPct: 50, orderQty: '0.1', filledQty: '0.04', avgPrice: null, status, message: null, ...extra } as unknown as Hedge)}`;
+  assert.equal(optionsCategory(hedged('filled', { avgPrice: '90000' })), 'options-progress');
+  for (const status of ['partial', 'unfilled', 'not_sent', 'skipped', 'pending', 'sending', 'unknown'] as const) assert.equal(optionsCategory(hedged(status)), 'options-fault', status);
+  assert.equal(optionsCategory(hedged('filled', { message: '数量按步长取整' })), 'options-fault', '带说明的对冲结果不算进度');
+  assert.equal(optionsCategory('期权平仓任务 ab12 结束：已完成；开仓时买入的 0.1 BTC 永续不会自动平仓，请手动处理'), 'options-fault');
+  assert.equal(optionsCategory('期权开仓任务 ab12 结束：已完成（x）'), 'options-fault');
+  for (const text of ['期权开仓任务 ab12 结束：失败（x）', '期权开仓任务 ab12 结束：部分成交', '期权平仓任务 ab12 结束：已停止', '期权开仓任务 ab12 有订单状态未确认，已停止自动重试', '期权询价 1 选中的报价没有成交：已过期', '期权定时开仓未执行（2026-W49）：原因未知',
+    '期权 M50（2026-12-03）：08:15 后一小时仍没读到均线信号', '【期权未启动】账户检查没有通过']) assert.equal(optionsCategory(text), 'options-fault', text);
+});
+
+test('事件归类：任务的确认与正常结束按品种，转人工、失败与读不到详情归异常；ADL 完成但有结果未知的减仓单归异常', () => {
+  const row = (type: string, detail: object, jobId: string | null = 'job-1'): EventRow => ({ seq: 1, at: 0, type, json: JSON.stringify(detail), jobId });
+  const leg = { venue: 'binance', symbol: 'SKHYUSDT', side: 'long' as const, orderSide: 'buy' as const, plannedBarrels: '1', filledBarrels: '1', averagePrice: '10', previewQuote: { bid: '9', ask: '10' } };
+  const job = (market: JobSummary['market'], preset: JobSummary['preset']) => (): JobSummary => ({ id: 'job-1', preset, action: 'open', status: 'x', reason: null, ...(market ? { market } : {}), legs: preset === 'rebalance' ? [leg] : [leg, { ...leg, symbol: 'SKHYNIXUSDT', side: 'short', orderSide: 'sell' }] });
+  const category = (type: string, detail: object, read?: () => JobSummary | null) => describeEvent(row(type, detail), () => 'p', read)?.category;
+  assert.equal(category('job-accepted', {}, job('hynix', 'rebalance')), 'job-hynix-rebalance');
+  assert.equal(category('job-finished', { status: 'completed' }, job('hynix', 'rebalance')), 'job-hynix-rebalance');
+  assert.equal(category('job-finished', { status: 'stopped' }, job('hynix', 'same-exchange')), 'job-hynix');
+  assert.equal(category('job-accepted', {}, job('goldoil', 'same-exchange')), 'job-goldoil');
+  assert.equal(category('job-accepted', {}, job('native', 'cross-exchange')), 'job-native');
+  assert.equal(category('job-accepted', {}, job('oil', 'same-exchange')), 'job-oil');
+  assert.equal(category('job-accepted', {}, job(undefined, 'same-exchange')), 'job-oil', '没有品种的旧任务是原油');
+  for (const status of ['failed', 'attention', 'whatever']) assert.equal(category('job-finished', { status }, job('hynix', 'rebalance')), 'job-fault', status);
+  assert.equal(category('job-accepted', {}, () => null), 'job-fault', '读不到任务详情');
+  assert.equal(category('job-accepted', {}, () => { throw new Error('x'); }), 'job-fault');
+  assert.equal(category('adl-incident-completed', { incident: 'i', unknown: 0 }), 'adl-done');
+  assert.equal(category('adl-incident-completed', { incident: 'i', unknown: 2 }), 'adl-fault');
+  assert.equal(category('transfer-pair-config', { pair: 'p', before: {}, after: {} }), 'transfer-audit');
+  assert.equal(category('transfer-sent', { pair: 'p', transfer: 't', state: 'unknown' }), 'transfer-fault');
+  assert.equal(category('four-leg-halted', { by: 'j', reason: 'r' }), 'job-fault');
+});
+
+test('设置库：默认全开；关闭后立即生效并在重开后保留；同值不重写；非法请求被拒；只列出已接入模块的分组', () => {
+  const dir = temp();
+  try {
+    const file = join(dir, 'notify.sqlite'), told: string[] = [];
+    let clock = 1_000;
+    const open = (groups: ReadonlySet<AlertGroup> = ALL) => openAlertSettings(file, { robot: true, groups: () => groups, onChange: text => { told.push(text); }, now: () => clock, log: () => {} });
+    let settings = open();
+    assert.ok(ALERT_CATEGORIES.every(item => settings.enabled(item.id)));
+    assert.deepEqual(settings.view().groups.map(group => group.id), Object.keys(ALERT_GROUPS));
+    const view = settings.save({ category: 'job-hynix-rebalance', enabled: false });
+    assert.equal(settings.enabled('job-hynix-rebalance'), false);
+    assert.deepEqual(view.groups.find(group => group.id === 'trading')!.categories.find(item => item.id === 'job-hynix-rebalance'), { id: 'job-hynix-rebalance', name: '海力士调平任务进度', detail: '海力士调平任务已确认、完成、已停止', critical: false, enabled: false, updatedAt: 1_000 });
+    assert.deepEqual(told, ['【飞书告警设置】已关闭「双腿交易（原油、海力士、金油、原生跨所） · 海力士调平任务进度」的飞书通知；关闭期间这类消息只写入日志']);
+    clock = 2_000;
+    settings.save({ category: 'job-hynix-rebalance', enabled: false });
+    assert.equal(told.length, 1, '同值不通知也不改时间');
+    assert.equal(settings.view().groups.flatMap(group => group.categories).find(item => item.id === 'job-hynix-rebalance')!.updatedAt, 1_000);
+    settings.save({ category: 'hynix-balance', enabled: false });
+    assert.match(told[1]!, /海力士两腿失衡.*属于资金与安全相关告警/);
+    refused(() => settings.save({ category: 'nope', enabled: false }), 400, 'alert_category');
+    refused(() => settings.save({ category: 'margin', enabled: 'no' }), 400, 'alert_enabled');
+    assert.throws(() => settings.save({ category: 'margin' }), ContractError);
+    assert.throws(() => settings.save({ category: 'margin', enabled: false, extra: 1 }), ContractError);
+    assert.throws(() => settings.save(null), ContractError);
+    assert.equal(settings.enabled('margin'), true);
+    settings.close();
+    // A row left by a newer version is kept and ignored.
+    const raw = new DatabaseSync(file);
+    raw.prepare('INSERT INTO alert_switches (category, enabled, updated_at) VALUES (?, 0, 1)').run('from-the-future');
+    raw.close();
+    settings = open(new Set<AlertGroup>(['system', 'aster', 'mev']));
+    assert.deepEqual([settings.enabled('job-hynix-rebalance'), settings.enabled('hynix-balance'), settings.enabled('job-hynix')], [false, false, true]);
+    assert.deepEqual(settings.view().groups.map(group => group.id), ['system', 'aster', 'mev']);
+    settings.save({ category: 'job-hynix-rebalance', enabled: true });
+    assert.equal(settings.enabled('job-hynix-rebalance'), true);
+    assert.match(told.at(-1)!, /^【飞书告警设置】已开启「.*海力士调平任务进度」的飞书通知$/);
+    // The notice failing to queue does not undo the save.
+    const failing = openAlertSettings(file, { robot: false, groups: () => ALL, onChange: () => { throw new Error('队列已满'); }, log: () => {} });
+    assert.equal(failing.save({ category: 'read-token', enabled: false }).robot, false);
+    assert.equal(failing.enabled('read-token'), false);
+    failing.close(); settings.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('设置库打不开：所有类别照常发送，页面看到原因，保存答 503', () => {
+  const dir = temp();
+  try {
+    const file = join(dir, 'notify.sqlite'), lines: string[] = [];
+    mkdirSync(file);
+    const settings = openAlertSettings(file, { robot: true, groups: () => ALL, log: line => { lines.push(line); } });
+    assert.ok(ALERT_CATEGORIES.every(item => settings.enabled(item.id)));
+    const view = settings.view();
+    assert.equal(view.available, false);
+    assert.match(view.error!, /飞书告警设置无法打开，所有告警照常发送/);
+    assert.equal(lines.length, 1);
+    refused(() => settings.save({ category: 'margin', enabled: false }), 503, 'settings_unavailable');
+    refused(() => settings.save({ category: 'nope', enabled: false }), 400, 'alert_category');
+    settings.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('通知器：关闭的类别只写日志不入队，去重键与事件游标照常推进；没有类别的消息不受开关影响', () => {
+  const dir = temp();
+  try {
+    const off = new Set<AlertCategory>(['job-hynix-rebalance', 'service-lifecycle']);
+    const lines: string[] = [], rows: EventRow[] = [];
+    const leg = { venue: 'binance', symbol: 'SKHYUSDT', side: 'long' as const, orderSide: 'buy' as const, plannedBarrels: '1', filledBarrels: '1', plannedQuantity: '1', filledQuantity: '1', averagePrice: '10', previewQuote: { bid: '9', ask: '10' } };
+    const notifier = createNotifier({
+      file: join(dir, 'notify.sqlite'), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null }, alertEnabled: category => !off.has(category),
+      events: after => rows.filter(row => row.seq > after), latestSeq: () => 0, pairs: () => [], incidentPair: () => null, log: line => { lines.push(line); },
+      job: id => ({ id, preset: 'rebalance', rebalance: { method: 'reduce' }, action: 'close', status: 'x', reason: null, market: 'hynix', legs: [leg] }),
+    });
+    const texts = () => notifier.status().recent.map(row => row.text).reverse();
+    try {
+    assert.equal(notifier.notify('【服务启动】x', 'service-lifecycle'), null);
+    assert.equal(notifier.pending(), 0);
+    assert.deepEqual(lines, ['告警：【服务启动】x（「系统与服务 · 服务启动与停止」的飞书通知已关闭，未发送）']);
+    assert.equal(typeof notifier.notify('【服务异常停止】y', 'service-fault'), 'number');
+    assert.equal(typeof notifier.notify('【行情监控】没有类别'), 'number');
+    assert.equal(notifier.notifyOnce('k', '【服务启动】z', 'service-lifecycle'), true, '关闭时仍记下去重键');
+    off.delete('service-lifecycle');
+    assert.equal(notifier.notifyOnce('k', '【服务启动】z', 'service-lifecycle'), false);
+    assert.equal(typeof notifier.notify('【服务启动】再开', 'service-lifecycle'), 'number', '重新开启后立即生效');
+    rows.push({ seq: 1, at: 0, type: 'job-accepted', json: '{}', jobId: 'job-aaaa' }, { seq: 2, at: 0, type: 'job-finished', json: JSON.stringify({ status: 'completed' }), jobId: 'job-aaaa' },
+      { seq: 3, at: 0, type: 'job-finished', json: JSON.stringify({ status: 'failed', reason: '盘口过期' }), jobId: 'job-bbbb' });
+    notifier.poll();
+    assert.deepEqual(texts().map(text => text.slice(0, 11)), ['【服务异常停止】y', '【行情监控】没有类别', '【服务启动】再开', '【海力士调平任务失败】'], '调平的确认与完成不入队，失败照发');
+    assert.equal(lines.filter(line => /海力士调平任务(已确认|完成).*飞书通知已关闭，未发送/.test(line)).length, 2);
+    rows.push({ seq: 4, at: 0, type: 'job-accepted', json: '{}', jobId: 'job-cccc' });
+    off.delete('job-hynix-rebalance');
+    notifier.poll();
+    assert.equal(texts().length, 5, '游标已越过关闭期间的事件，重新开启后不补发，只发新的');
+    assert.match(texts().at(-1)!, /^【海力士调平任务已确认】/);
+    } finally { notifier.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('通知器：保证金平衡关闭时不入队，异常与恢复的状态照常维护', () => {
+  const dir = temp();
+  try {
+    let clock = 0, enabled = false, gap = '500';
+    const pair = () => ({ id: 'p1', enabled: true, blocked: null, note: null, noteIdle: false, balancesFresh: true, threshold: '100', balances: { long: { available: gap, receivedAt: clock }, short: { available: '0', receivedAt: clock } } });
+    const notifier = createNotifier({ file: join(dir, 'notify.sqlite'), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null }, alertEnabled: () => enabled,
+      events: () => [], latestSeq: () => 0, pairs: () => [pair()], incidentPair: () => null, now: () => clock, log: () => {} });
+    notifier.poll(); clock = 61_000; notifier.poll();
+    assert.equal(notifier.pending(), 0, '关闭时异常不入队');
+    enabled = true; clock = 200_000; notifier.poll();
+    assert.match(notifier.status().recent[0]!.text, /^【保证金平衡仍异常】配对 p1/, '重新开启后按原有节奏继续提醒');
+    gap = '0'; clock = 210_000; notifier.poll();
+    assert.match(notifier.status().recent[0]!.text, /^【保证金平衡恢复】配对 p1/);
+    notifier.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('页面逻辑：分组计数、关闭数量、资金与安全类别关闭前的确认、请求体', () => {
+  const group = { id: 'trading', name: '双腿交易', categories: [
+    { id: 'job-fault', name: '任务转人工与失败', detail: '转人工或失败', critical: true, enabled: true, updatedAt: null },
+    { id: 'job-oil', name: '原油任务进度', detail: '已确认、完成', critical: false, enabled: false, updatedAt: 5 },
+  ] };
+  const view: PageView = { available: true, error: null, robot: true, groups: [group] };
+  assert.equal(groupSummary(group), '已开启 1 / 2 类');
+  assert.equal(groupSummary({ ...group, categories: [group.categories[0]!] }), '1 类全部开启');
+  assert.deepEqual(mutedCount(view), { muted: 1, critical: 0 });
+  assert.deepEqual(mutedCount({ ...view, groups: [{ ...group, categories: group.categories.map(item => ({ ...item, enabled: false })) }] }), { muted: 2, critical: 1 });
+  assert.match(switchConfirm(group, group.categories[0]!, false)!, /关闭「双腿交易 · 任务转人工与失败」的飞书通知？.*资金与安全相关告警（转人工或失败）/);
+  assert.equal(switchConfirm(group, group.categories[0]!, true), null, '开启不用确认');
+  assert.equal(switchConfirm(group, group.categories[1]!, false), null, '进度类关闭不用确认');
+  assert.deepEqual(switchBody(group.categories[1]!, true), { category: 'job-oil', enabled: true });
+});

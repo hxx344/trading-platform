@@ -19,6 +19,7 @@ import { fakePerpetualVenues } from '../test/perpetual-fake.ts';
 import { chainArbFixture, testGateLedger } from '../test/chain-arb-fake.ts';
 import { fakeNews } from '../test/news-fake.ts';
 import { newsLoop, newsViews } from '../src/service/news.ts';
+import { ALERT_GROUPS, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' }, 'seed-native': { type: 'boolean', default: false } } });
 const port = Number(values.port);
@@ -82,13 +83,18 @@ if (values['seed-native']) {
 
 // EQN 快讯与异动行情（docs/news.md）也用替身。
 const news = { feed: null };
+// The Feishu alert switches (docs/feishu-alerts.md) with every group listed; a change only prints here.
+const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), {
+  robot: true, groups: () => new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]),
+  onChange: text => { process.stdout.write(`[替身飞书·入队] ${text}\n`); },
+});
 const run = runExecutor({
   executor, store, dir, port, app, passes: ['jobs'],
-  views: { monitor: monitorViews(monitor), news: newsViews(news), status: () => ({ monitor: { available: true, error: null, ...monitorStatus(monitor) } }) },
+  views: { monitor: monitorViews(monitor), news: newsViews(news), feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) }, status: () => ({ monitor: { available: true, error: null, ...monitorStatus(monitor) } }) },
   startedMessage: `行情监控预览（替身行情）已启动，数据目录 ${dir}`,
   background: context => [executor.nativeLoop(context), ...monitorLoops(monitor, context), newsLoop(news, fakeNews(), context)],
   onStopping: () => stopMonitor(monitor),
-  onStopped: async () => { await settleMonitor(monitor); closeMonitor(monitor); },
+  onStopped: async () => { await settleMonitor(monitor); closeMonitor(monitor); alertSettings.close(); },
 });
 let link = '';
 for (let i = 0; i < 100 && !link; i++) {

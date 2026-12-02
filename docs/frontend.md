@@ -53,6 +53,7 @@
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
 | 系统 | 运行状态 | `#/status` | 总是 | F2、《日志页与定时摘要状态》 |
 | 系统 | 日志 | `#/logs` | 总是 | 《日志页与定时摘要状态》 |
+| 系统 | 飞书告警 | `#/feishu-alerts` | 总是 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
 | 系统 | 设置 | `#/settings` | 总是 | F3、《定时摘要间隔在设置页修改》、《导入面板：行情监控与资产账本》 |
 | 系统 | 系统更新（侧栏按钮 + 对话框，不是页面） | 无 | `GET /api/update` 不是 404 | 《系统更新（v0.51.0）》，做法见 [update.md](update.md) |
 
@@ -1007,3 +1008,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - **布局与交互（`NativeSpreadPage.tsx` / `native-spread-form.ts` / `api.ts` / `styles.css`）**：在 `#/native-spread` 顶部工具条增加「刷新持仓与资产」（调用 `POST /api/native-spread/refresh`，纳入 `web/src/api.ts` 只读查询 POST 白名单），展示「执行账户资产」（按 `USDT`、`USD 联合估值`、`USDC` 分列且附分所状态徽章 `实时 / 已过期 / 读取中 / 读取失败`，按服务端同源时钟 `portfolio.now` 判定新鲜度）、「相关套利仓位」（配对持仓含 `跨币结算` / `自动规则` / `两腿不等量` 标签与一键「带入平仓」、未配平单腿敞口表、可展开的 `<details>` 各账户原始持仓明细）；OKX 保证金模式错配、规则占用或数据陈旧/表单锁定时禁用「带入平仓」并悬停提示原因；无内联 `style=`，全部样式使用 `tokens.css` 与 `styles.css`（含 761px 以上 `.trading-position-table.native-table-wide` 紧凑单元格留白）。
 - **浏览器验收（`node scripts/dev-monitor.ts --seed-native --port 4749`）**：覆盖 `1280×800` 与 `390×844` 双视口、Binance（`USDT`）/ Bybit（`USD`）/ Variational（`USDC`）资产与持仓、`BTCUSDT` 同币配对、动态跨币结算 `KAITOUSDT`（`跨币结算` 标签不合并总额）、未配平 `ETHUSDT`、展开 5 条原始腿、点击「刷新持仓与资产」（HTTP `200`）、`BTCUSDT` 点击「带入平仓」→「预览双腿委托」（`200`）→「确定发送」（`200`，成交并自动刷新清除 `BTCUSDT`）；`[style]` 属性数为 `0`，两视口页面 `scrollWidth <= innerWidth` 均无整页溢出（并在验收后收紧桌面表格内边距消除 `1280px` 下操作列右缘约 `36px` 表格内滑）。
+
+## 飞书告警页（v0.154.0，R2，回滚版本 v0.153.0）
+
+- 范围：系统工作区新页面「飞书告警」（`#/feishu-alerts`，日志与设置之间，总是显示），集中放此前没有任何页面设置的飞书告警的开关。工作台没有对应页面，版式由本项目已有部件拼成：设置页的面板（`section.panel`）、运行状态页的数据表（`table.data`）与状态徽标，新增样式只有 `table.data.feishu-alert-table` 的几条规则（名称列换行、说明文字、开关、窄屏列）。做法、类别表与关闭后的行为见 [feishu-alerts.md](feishu-alerts.md)。
+- 页面：顶部一行说明，有类别关闭时提示「当前关闭了 N 类通知」；每个分组一个面板，标题旁写已开启的类数（只列服务已接入模块的分组，系统与服务、ASTER 配对、MEV 总显示），表格三列：告警与包含的消息（名称，资金与安全类带标记，下面一行说明）、最近修改（宽度不超过 720px 时不显示）、飞书通知（`role="switch"` 的复选框）。点开关立即保存一项（`POST /api/feishu-alerts`，`{category, enabled}`），返回的整页视图直接替换当前内容；关闭带「资金与安全」徽标的类别前弹确认框。未配置告警机器人、设置库打不开时在顶部写明原因，后者禁用全部开关。
+- 纯逻辑在 `web/src/feishu-alerts-form.ts`（分组小计、已关闭数、确认文案、请求体），单测在 `test/feishu-alerts.test.ts`；页面组件 `web/src/FeishuAlertsPage.tsx`；路由登记在 `route-parse.ts`、`workspace-nav.ts`、`App.tsx`。
+- 本地预览：`pnpm build:web; node scripts/dev-monitor.ts`，登录后打开 `#/feishu-alerts`（预览里列出全部分组，改动只打印到终端）。

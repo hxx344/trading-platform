@@ -863,6 +863,16 @@ test('服务进程：本机页面只含 ASTER 部分，状态接口可读，用�
     const saved = await post('/api/summary/interval', { intervalMinutes: 30 });
     assert.deepEqual([saved.status, saved.body.intervalMinutes, saved.body.fromPage, saved.body.enabled], [200, 30, true, false], '没有机器人时保存间隔但不发送');
     assert.deepEqual([(await post('/api/summary/send', {})).status, (await post('/api/summary/send', {})).body.code], [400, 'summary_no_robot']);
+    // The Feishu alert switches: login and the page's header required, only the groups of the modules this service runs.
+    assert.equal((await get('/api/feishu-alerts', {})).status, 401);
+    assert.equal((await post('/api/feishu-alerts', { category: 'service-lifecycle', enabled: false }, { cookie, 'content-type': 'application/json' })).status, 403);
+    const alerts = await get('/api/feishu-alerts');
+    assert.deepEqual([alerts.status, alerts.body.available, alerts.body.robot, alerts.body.groups.map((group: { id: string }) => group.id)], [200, true, false, ['system', 'aster', 'mev']]);
+    assert.deepEqual([(await post('/api/feishu-alerts', { category: 'nope', enabled: false })).body.code, (await post('/api/feishu-alerts', { category: 'margin' })).status], ['alert_category', 400]);
+    const muted = await post('/api/feishu-alerts', { category: 'service-lifecycle', enabled: false });
+    assert.equal(muted.status, 200);
+    const lifecycle = (body: Record<string, any>) => body.groups[0].categories.find((item: { id: string }) => item.id === 'service-lifecycle').enabled;
+    assert.deepEqual([lifecycle(muted.body), lifecycle((await get('/api/feishu-alerts')).body)], [false, false]);
     const status = (await get('/api/status')).body;
     assert.equal(status.health.schemaVersion, 4, '主库结构不变');
     assert.deepEqual(status.health.loops.map((loop: { name: string }) => loop.name).sort(), ['ADL 循环', '划转循环', '历史清理', '持仓读取'].sort());

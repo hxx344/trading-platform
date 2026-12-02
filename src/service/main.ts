@@ -36,6 +36,7 @@ import { createNativeSpreadDetails } from '../native-spread/details.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { createTakeoverGuard } from './takeover.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
+import { crossexCategory, healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertGroup } from './feishu-alerts.ts';
 import type { AlertHooks, AlertRobot } from '../monitor/alerts.ts';
 import { createStreamStatus, runUserStream, type SocketLike } from './stream.ts';
 import { balanceWindow, createBalanceSamples, type BalanceSamples } from './balance-samples.ts';
@@ -367,7 +368,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     const tv = variationalSession.tradingView();
     if (!tv.configured) {
       const removed = exec.unregisterAccount('variational');
-      if (!removed) notifierRef?.notify('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
+      if (!removed) notifierRef?.notify('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理', 'job-fault');
       return;
     }
     const creds = variationalSession.tradingCredentials();
@@ -432,10 +433,16 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     const current = monitor?.chainArbBackground?.notificationsCurrent(key, text, expires => { deadline = expires; });
     return current ? deadline : null;
   };
+  // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
+  // modules this service runs; they are read on each request, once the modules below exist.
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
+    ...(options ? ['options' as const] : []), ...(crossex ? ['crossex' as const] : []), ...(ondo ? ['ondo' as const] : []), ...(dex ? ['dex' as const] : [])]);
+  const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
+    onChange: text => { if (notifierRef) notifierRef.notify(text); else process.stderr.write(`${text}\n`); } });
   let notifier: Notifier;
   try {
     notifier = createNotifier({
-      file: join(dir, 'notify.sqlite'), feishu: secrets.feishu, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
+      file: join(dir, 'notify.sqlite'), feishu: secrets.feishu, alertEnabled: category => alertSettings.enabled(category), ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
       chainArbNotificationExpiry: secrets.feishuMonitor ? undefined : chainArbNotificationExpiry,
       events: (after, limit) => store.db.prepare('SELECT seq, type, at, json, job_id AS jobId FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as unknown as EventRow[],
       latestSeq: () => (store.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events').get() as { seq: number }).seq,
@@ -443,12 +450,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       incidentPair: id => { try { return executor.adlIncident(id).pairId; } catch { return null; } },
       ...(oil ? { job: (id: string) => executor.jobView(id) } : {}),
     });
-  } catch (error) { executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
+  } catch (error) { alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
   try {
     ondo = config.ondo ? await createOndoModule(config.ondo, secrets.ondo, dir, {
-      notifyRisk: (key, text) => notifier.notifyOnce(key, text), ...ondoOptions, marketClient,
+      notifyRisk: (key, text) => notifier.notifyOnce(key, text, 'ondo-risk'), ...ondoOptions, marketClient,
     }) : undefined;
-  } catch (error) { notifier.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
+  } catch (error) { notifier.close(); alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
   const streams = createStreamStatus(streamed);
   // The scheduled summary card: the workbench's 定时 robot when imported, else the alert robot.
   const names = new Map(config.pairs.map(pair => [pair.id, { long: pair.long, short: pair.short }]));
@@ -472,7 +479,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   try {
     const robot = secrets.feishuScheduled ? { secret: secrets.feishuScheduled, kind: 'scheduled' as const } : secrets.feishu ? { secret: secrets.feishu, kind: 'event' as const } : null;
     summary = createSummary({ file: join(dir, 'notify.sqlite'), intervalMinutes, robot, collect, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
-  } catch (error) { notifier.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
+  } catch (error) { notifier.close(); alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
   // Only the trend chart depends on it: a file that cannot be opened is reported on the status page, the service runs on.
   let samples: BalanceSamples | null = null, samplesError: string | null = null;
   try { samples = createBalanceSamples({ file: join(dir, 'samples.sqlite') }); }
@@ -490,7 +497,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     } catch (error) { monitorOutboxError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情告警的出站队列（${MONITOR_OUTBOX_FILE}）无法打开，行情告警暂停入队：${monitorOutboxError}\n`); }
   }
   // DEX 价差在自己的服务里（docs/dexspread.md 第 11 节）：这里只转发页面请求、推送 Var token 与只读场所账户标识。
-  const dex = dexSocketPath ? createDexLink({ socketPath: dexSocketPath, dir, notifyOnce: (key, text) => { notifier.notifyOnce(key, text); }, log: line => process.stderr.write(`${line}\n`) }) : null;
+  const dex = dexSocketPath ? createDexLink({ socketPath: dexSocketPath, dir, notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'dex-live'); }, log: line => process.stderr.write(`${line}\n`) }) : null;
   // The ledger opens its file on demand, including when it is first imported after startup.
   const asset = config.asset ? createAssetStore(join(dir, ASSET_DB_FILE), dex ? { dexAccounts: () => dex.client.accounts() } : {}) : null;
   if (config.monitor) {
@@ -503,7 +510,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const closeMonitorStore = () => { if (monitor) closeMonitor(monitor); };
   const enabled = executor.transferPairs().filter(pair => pair.enabled).length;
   // The options engine's task messages (and any it sent while starting) go out through the notifier from here on.
-  optionsNotify = text => notifier.notify(`【期权】${text}`);
+  optionsNotify = text => notifier.notify(`【期权】${text}`, optionsCategory(text));
   for (const text of optionsEarly.splice(0)) optionsNotify(text);
   // The rule owner is ready before the executor accepts manual confirmations.
   oilRules = oil ? openOilRules(oil, dir, { executor }) : undefined;
@@ -511,17 +518,17 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const oilPnl = oil ? openOilPnl(oil, dir) : undefined;
   // Hynix balance settings in their own file; one that cannot open keeps the default thresholds and refuses saves.
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
-  const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
+  const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
   const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}${crossex ? `；CrossEx 账户 1 个${crossex.runtime() ? '' : '（未启动，后台重试）'}` : ''}`;
   try {
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only
     // once the report is queued. Keyed, so a marker that could not be removed is not reported again next start.
     const crash = readCrashRecord(dir);
-    if (crash) notifier.notifyOnce(crashReportKey(crash), `【服务上次异常退出】北京时间 ${new Date(crash.at + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}，${crash.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${crash.message}${crash.stack ? `（${crash.stack.split('\n').slice(0, 3).join(' ← ')}）` : ''}。已由 systemd 重启，进行中的委托与划转按启动核对处理`);
+    if (crash) notifier.notifyOnce(crashReportKey(crash), `【服务上次异常退出】北京时间 ${new Date(crash.at + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}，${crash.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${crash.message}${crash.stack ? `（${crash.stack.split('\n').slice(0, 3).join(' ← ')}）` : ''}。已由 systemd 重启，进行中的委托与划转按启动核对处理`, 'service-fault');
     if (crash) clearCrashRecord(dir);
-    notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`);
-    for (const text of warnings) notifier.notify(`【配置未生效】${text}`);
-  } catch (error) { dex?.close(); hynixBalance?.close(); oilPnl?.close(); oilRules?.close(); closeMonitorStore(); monitorOutbox?.close(); asset?.close(); samples?.close(); summary.close(); notifier.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
+    notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`, 'service-lifecycle');
+    for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
+  } catch (error) { dex?.close(); hynixBalance?.close(); oilPnl?.close(); oilRules?.close(); closeMonitorStore(); monitorOutbox?.close(); asset?.close(); samples?.close(); summary.close(); notifier.close(); alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
   notifierRef = notifier;
   // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
@@ -531,7 +538,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const host = createHostStatus({ dataDir: dir, loop: processLoopHistogram() });
   const health: HealthWatch = createHealthWatch({
     ...(marketSocketPath ? { marketSocketPath } : {}), ...(dexSocketPath ? { dexSocketPath } : {}), ...(socketPath !== undefined ? { controlPort: port } : {}),
-    streams: () => streams.view(), perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text),
+    streams: () => streams.view(), perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text, healthCategory(text)),
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
@@ -540,7 +547,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // Var 标的筛选随后台循环开关，停服时一并关闭连接。
   varScreener = varScreenerOptions ? { feed: null } : null;
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。
-  const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text) });
+  const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
   // ASTER 配对双边错价挂单拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite + 按需盘口 WS。
@@ -557,7 +564,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     hasOpenAdl: pairId => executor.adlPairs().some(pair => pair.pairId === pairId && pair.incident !== null),
     isWriterActive: () => !executor.retired,
     assertWriter: () => { if (executor.retired) throw new Error('执行器已失去写入权'); },
-    notify: text => notifier.notify(text),
+    notify: text => notifier.notify(text, unwindCategory(text)),
     log: line => process.stderr.write(`${line}\n`),
   });
   const nativeDetails = createNativeSpreadDetails({
@@ -609,6 +616,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         details: (input, signal) => nativeDetails(input, signal),
       },
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
+      feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
       ...(asset ? { asset } : {}),
       ...(options ? { options: options.views } : {}),
       ...(crossex ? { crossex: crossex.views } : {}),
@@ -628,7 +636,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     background: context => [
       (async () => {
         while (!context.stopped()) {
-          try { readTokens.dueReminders(text => notifier.notify(text)); }
+          try { readTokens.dueReminders(text => notifier.notify(text, 'read-token')); }
           catch (error) { process.stderr.write(`只读接口令牌到期提醒失败：${error instanceof Error ? error.message : String(error)}\n`); }
           try { notifier.poll(); }
           catch (error) { process.stderr.write(`告警巡检失败：${error instanceof Error ? error.message : String(error)}\n`); }
@@ -671,12 +679,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         client, credentials: byAddress.get(accountId)!, accountId, stopped: context.stopped, pause: context.pause, ...(connect ? { connect } : {}),
         push: (id, event) => { streams.onMessage(id); trading.push(id, event); }, onState: (connected, reason) => streams.onState(accountId, connected, reason),
       })),
-      ...(oil ? oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text)) : []),
+      ...(oil ? oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')) : []),
       ...(executor.nativeConfigured() ? [executor.nativeLoop(context)] : []),
       variationalSession.loop(context).catch(error => { process.stderr.write(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}\n`); }),
       ...(monitor ? monitorLoops(monitor, context) : []),
-      ...(options ? [options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text), notify: text => notifier.notify(text) })] : []),
-      ...(crossex ? [crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text), notify: text => notifier.notify(text), log: line => process.stderr.write(`${line}\n`) })] : []),
+      ...(options ? [options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) })] : []),
+      ...(crossex ? [crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) })] : []),
       // Samples the reward markets; on stop it withdraws a live session's quotes inside the drain.
       ...(ondo ? [ondo.loop(context)] : []),
       ...(news && newsOptions ? [newsLoop(news, newsOptions, context)] : []),
@@ -704,7 +712,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     onStopping: (reason, detail) => {
       const text = reason === 'signal' ? '【服务停止】收到停止信号，正常退出' : `【服务异常停止】${detail || reason}。请查看服务日志和运行状态`;
       try { notifier.poll(); } catch { /* A failed event read must not suppress the stop alert. */ }
-      try { notifier.notify(text); } catch { /* best effort */ }
+      try { notifier.notify(text, reason === 'signal' ? 'service-lifecycle' : 'service-fault'); } catch { /* best effort */ }
       variationalSession.stop();
       if (monitor) stopMonitor(monitor);
       // A beat or a version check in flight must not hold the stop for its timeout.
@@ -722,12 +730,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       // Events from the drain (an unknown transfer, an ADL batch) go out now rather than at the next start.
       try { notifier.poll(); } catch { /* best effort */ }
       if (lateLeaseLoss) {
-        try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`); } catch { /* best effort */ }
+        try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
       }
       await Promise.race([Promise.all([notifier.flush(), monitorOutbox?.flush()]), new Promise(resolve => setTimeout(resolve, FINAL_FLUSH_MS).unref())]);
       if (monitor) await settleMonitor(monitor);
       readTokens.flush();
       notifier.close();
+      alertSettings.close();
       monitorOutbox?.close();
       summary.close();
       samples?.close();

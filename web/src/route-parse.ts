@@ -7,7 +7,7 @@ export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings';
 const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', 'settings'];
-export type VarLighterTab = 'overview' | 'arb' | 'detail' | 'accounts' | 'ready' | 'lead' | 'order-bench';
+export type VarLighterTab = 'overview' | 'arb' | 'scalp' | 'detail' | 'accounts' | 'ready' | 'lead' | 'order-bench';
 export type CrossexTab = 'positions' | 'trade' | 'hedge' | 'orders' | 'settings';
 const CROSSEX_TABS: readonly CrossexTab[] = ['trade', 'hedge', 'orders', 'settings'];
 const PAIR_ID = /^[0-9A-Za-z_-]{1,64}$/;
@@ -36,6 +36,7 @@ export function parseRoute(hash: string): Route {
   // v0.112.0 去掉了模拟盘页签，旧链接回到总览。
   if (hash === '#/varlighter/paper') return { page: 'varlighter', tab: 'overview', symbol: null };
   if (hash === '#/varlighter/arb') return { page: 'varlighter', tab: 'arb', symbol: null };
+  if (hash === '#/varlighter/scalp') return { page: 'varlighter', tab: 'scalp', symbol: null };
   if (hash === '#/varlighter/accounts') return { page: 'varlighter', tab: 'accounts', symbol: null };
   if (hash === '#/varlighter/ready') return { page: 'varlighter', tab: 'ready', symbol: null };
   if (hash === '#/varlighter/lead') return { page: 'varlighter', tab: 'lead', symbol: null };

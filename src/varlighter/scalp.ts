@@ -1,7 +1,7 @@
-// Entropy 单边剥头皮回测（docs/dexspread.md 第 35 节）：领先腿逐笔触发、Entropy 腿吃单，平仓等反向触发或到最长持有。
-// 纯函数：两条腿的逐笔数组进、成交与汇总出；读库在 scalp-worker.ts。
+// Entropy 单边剥头皮回测与实盘模型（docs/dexspread.md 第 35、45 节）：领先腿逐笔触发、Entropy 腿吃单，平仓等反向触发或到最长持有。
+// 纯函数：模型、调优预设与严格参数校验；回测读库在 scalp-worker.ts，实盘状态机在 scalp-live.ts。
 import { ParamsError } from './strategy.ts';
-import { upgradeKey } from './model.ts';
+import { isLive, parsePairKey, upgradeKey, type Leg } from './model.ts';
 
 export type ScalpExit = 'hold' | 'reverse' | 'mirror' | 'flip';
 export const SCALP_EXITS: readonly ScalpExit[] = ['hold', 'reverse', 'mirror', 'flip'];
@@ -29,6 +29,271 @@ const RANGES: Record<Exclude<keyof ScalpParams, 'exit'>, [min: number, max: numb
   triggerBps: [0.5, 200, '开仓阈值（基点）'], exitBps: [0.5, 200, '平仓阈值（基点）'], windowMs: [100, 10_000, '判断窗口（毫秒）'], latencyMs: [0, 5000, '下单延迟（毫秒）'],
   limitBps: [0, 100, '限价余量（基点）'], followShare: [0, 1, '已跟上比例'], maxHoldSec: [1, 86_400, '最长持有（秒）'], notionalUsd: [1, 1_000_000, '每笔名义金额（美元）'], feeBps: [0, 50, '每边手续费（基点）'],
 };
+
+// ---- 实盘配置与调优预设（docs/dexspread.md 第 45 节） ----
+export type ScalpPresetId = 'sndk_balanced' | 'sndk_impulse' | 'rh_strict' | 'nvda_short_flip' | 'nvda_conservative_rev';
+
+export interface ScalpLivePairParams {
+  enabled: boolean;
+  presetId: ScalpPresetId | 'custom' | null;
+  triggerBps: number;
+  exitBps: number;
+  windowMs: number;
+  limitBps: number;
+  followShare: number;
+  exit: ScalpExit;
+  maxHoldSec: number;
+  notionalUsd: number;
+  /** 主动平仓或超时平仓的 IOC 保护滑点（基点）。 */
+  closeSlippageBps: number;
+  /** 单笔平仓或未成后的配对冷却秒数。 */
+  cooldownSec: number;
+}
+
+export interface ScalpLiveLimits {
+  maxOpen: number;
+  maxNotionalUsd: number;
+  dailyLossUsd: number;
+  maxQuoteAgeSec: number;
+  maxConsecutiveErrors: number;
+  requireGrowthMode: boolean;
+}
+
+export interface ScalpLiveConfig {
+  on: boolean;
+  limits: ScalpLiveLimits;
+  pairs: Record<string, ScalpLivePairParams>;
+}
+
+export interface ScalpPreset {
+  id: ScalpPresetId;
+  name: string;
+  tagline: string;
+  recommendedFor: readonly string[];
+  note: string;
+  params: Omit<ScalpLivePairParams, 'enabled' | 'presetId'>;
+}
+
+export const SCALP_PRESETS: readonly ScalpPreset[] = [
+  {
+    id: 'sndk_balanced',
+    name: '高波稳健反手',
+    tagline: '推荐 lighter:SNDK · 1000ms / 8bp / 反手 / 限价2bp',
+    recommendedFor: ['lighter:SNDK|entropy:SNDK'],
+    note: '72h 实测 700ms 延迟下 188 笔 +$240.9（均笔 +12.8±3.2 bps，去 Top5 +$161.8），实盘名义 $500 控制穿档。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'sndk_impulse',
+    name: '短窗强脉冲',
+    tagline: '高波短窗高均笔 · 500ms / 10bp / 反手 / 限价1.5bp',
+    recommendedFor: ['lighter:SNDK|entropy:SNDK'],
+    note: '500ms 短窗过滤慢跟随噪音，700ms 实测均笔 18–23 bps，在 650–800ms 延迟区间均稳健盈利。',
+    params: { triggerBps: 10, exitBps: 10, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'rh_strict',
+    name: '严跟价过滤',
+    tagline: '推荐 rh:SNDK · 1000ms / 8bp / 反手 / 跟价比例0.2',
+    recommendedFor: ['rh:SNDK|entropy:SNDK'],
+    note: '将 followShare 收紧至 0.2 过滤宽点差领先腿假信号，rh:SNDK 均笔由 +4.9 提升至 +14.1 bps。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 1.5, followShare: 0.2, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'nvda_short_flip',
+    name: '低点差急动',
+    tagline: '推荐 lighter:NVDA · 500ms / 8bp / 反手 / 限价1.5bp',
+    recommendedFor: ['lighter:NVDA|entropy:NVDA'],
+    note: '适配 NVDA 窄点差与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'nvda_conservative_rev',
+    name: '保守反向试跑',
+    tagline: '推荐 rh:NVDA / 新标的小额试跑 · 500ms / 6bp / 只平不反手',
+    recommendedFor: ['rh:NVDA|entropy:NVDA'],
+    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，rh:NVDA 均笔 +9.9 bps（t=3.7，回撤 $5）。',
+    params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
+  },
+];
+
+export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
+
+export const DEFAULT_SCALP_LIVE_LIMITS: ScalpLiveLimits = {
+  maxOpen: 1,
+  maxNotionalUsd: 1_000,
+  dailyLossUsd: 20,
+  maxQuoteAgeSec: 10,
+  maxConsecutiveErrors: 3,
+  requireGrowthMode: true,
+};
+
+export const DEFAULT_SCALP_LIVE_CONFIG: ScalpLiveConfig = {
+  on: false,
+  limits: { ...DEFAULT_SCALP_LIVE_LIMITS },
+  pairs: {},
+};
+
+export const SCALP_LIVE_LIMIT_RANGES: Record<Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>, [min: number, max: number, integer: boolean, label: string]> = {
+  maxOpen: [1, 20, true, '同时持有上限（笔）'],
+  maxNotionalUsd: [10, 500_000, false, '剥头皮总名义上限（美元）'],
+  dailyLossUsd: [1, 100_000, false, '当日亏损上限（美元）'],
+  maxQuoteAgeSec: [1, 60, false, '盘口有效期（秒）'],
+  maxConsecutiveErrors: [1, 20, true, '连续异常暂停阈值（次）'],
+};
+
+type ScalpPairNumericKey = Exclude<keyof ScalpLivePairParams, 'enabled' | 'presetId' | 'exit'>;
+export const SCALP_LIVE_PAIR_RANGES: Record<ScalpPairNumericKey, [min: number, max: number, integer: boolean, label: string]> = {
+  triggerBps: [0.5, 200, false, '开仓阈值（基点）'],
+  exitBps: [0.5, 200, false, '平仓阈值（基点）'],
+  windowMs: [100, 10_000, true, '判断窗口（毫秒）'],
+  limitBps: [0, 100, false, '限价余量（基点）'],
+  followShare: [0, 1, false, '已跟上比例'],
+  maxHoldSec: [1, 86_400, true, '最长持有（秒）'],
+  notionalUsd: [10, 100_000, false, '单笔名义金额（美元）'],
+  closeSlippageBps: [1, 300, false, '平仓保护滑点（基点）'],
+  cooldownSec: [0, 3_600, true, '冷却时长（秒）'],
+};
+
+/** 校验并拆分剥头皮配对键：必须恰好一条腿是 Entropy，另一条腿是实时行情流场所（不能是 Var 或两条都是 Entropy）。 */
+export function parseScalpPairKey(key: string): { key: string; lead: Leg; entropy: Leg; ratio: number } | null {
+  const upgraded = upgradeKey(key);
+  if (!upgraded) return null;
+  const parsed = parsePairKey(upgraded);
+  if (!parsed) return null;
+  const entropy = parsed.a.venue === 'entropy' ? parsed.a : parsed.b.venue === 'entropy' ? parsed.b : null;
+  const lead = entropy === parsed.a ? parsed.b : parsed.a;
+  if (!entropy || lead.venue === 'entropy' || !isLive(lead.venue)) return null;
+  return { key: upgraded, lead, entropy, ratio: parsed.ratio };
+}
+
+export function recommendedScalpPreset(key: string): ScalpPreset {
+  const parsed = parseScalpPairKey(key);
+  if (parsed) {
+    const exact = SCALP_PRESETS.find(p => p.recommendedFor.includes(parsed.key));
+    if (exact) return exact;
+    if (parsed.entropy.symbol === 'SNDK') return SCALP_PRESET_MAP.get(parsed.lead.venue === 'rh' ? 'rh_strict' : 'sndk_balanced')!;
+    if (parsed.entropy.symbol === 'NVDA') return SCALP_PRESET_MAP.get(parsed.lead.venue === 'lighter' ? 'nvda_short_flip' : 'nvda_conservative_rev')!;
+  }
+  return SCALP_PRESET_MAP.get('nvda_conservative_rev')!;
+}
+
+export function defaultScalpPairParams(key: string, enabled = false): ScalpLivePairParams {
+  const preset = recommendedScalpPreset(key);
+  return { enabled, presetId: preset.id, ...preset.params };
+}
+
+export function parseScalpPairParams(key: string, raw: unknown, fallback?: ScalpLivePairParams): ScalpLivePairParams {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new ParamsError(`配对 ${key} 的参数须为对象`);
+  const obj = raw as Record<string, unknown>;
+  const allowed = new Set(['enabled', 'presetId', 'exit', ...Object.keys(SCALP_LIVE_PAIR_RANGES)]);
+  for (const field of Object.keys(obj)) if (!allowed.has(field)) throw new ParamsError(`配对 ${key} 的参数包含未知字段 ${field.slice(0, 40)}`);
+  const base = fallback ?? defaultScalpPairParams(key, false);
+  let enabled = base.enabled;
+  if ('enabled' in obj) {
+    if (typeof obj.enabled !== 'boolean') throw new ParamsError(`配对 ${key} 的 enabled 须为布尔值`);
+    enabled = obj.enabled;
+  }
+  let exit: ScalpExit = base.exit;
+  if ('exit' in obj) {
+    if (typeof obj.exit !== 'string' || !SCALP_EXITS.includes(obj.exit as ScalpExit)) throw new ParamsError(`配对 ${key} 的平仓方式须为 hold、reverse、mirror 或 flip`);
+    exit = obj.exit as ScalpExit;
+  }
+  let presetId: ScalpLivePairParams['presetId'] = base.presetId;
+  if ('presetId' in obj) {
+    if (obj.presetId !== null && obj.presetId !== 'custom' && (typeof obj.presetId !== 'string' || !SCALP_PRESET_MAP.has(obj.presetId as ScalpPresetId))) {
+      throw new ParamsError(`配对 ${key} 的预设编号无效`);
+    }
+    presetId = obj.presetId as ScalpLivePairParams['presetId'];
+  }
+  const nums = { ...base } as Record<string, unknown>;
+  for (const [field, [min, max, integer, label]] of Object.entries(SCALP_LIVE_PAIR_RANGES)) {
+    if (!(field in obj)) continue;
+    const val = obj[field];
+    if (typeof val !== 'number' || !Number.isFinite(val) || (integer && !Number.isInteger(val)) || val < min || val > max) {
+      throw new ParamsError(`${key} 的${label}须在 ${min} 到 ${max} 之间${integer ? '（整数）' : ''}`);
+    }
+    nums[field] = val;
+  }
+  return {
+    enabled,
+    presetId,
+    exit,
+    triggerBps: nums.triggerBps as number,
+    exitBps: nums.exitBps as number,
+    windowMs: nums.windowMs as number,
+    limitBps: nums.limitBps as number,
+    followShare: nums.followShare as number,
+    maxHoldSec: nums.maxHoldSec as number,
+    notionalUsd: nums.notionalUsd as number,
+    closeSlippageBps: nums.closeSlippageBps as number,
+    cooldownSec: nums.cooldownSec as number,
+  };
+}
+
+export function parseScalpLiveConfig(body: unknown, current: ScalpLiveConfig = DEFAULT_SCALP_LIVE_CONFIG): ScalpLiveConfig {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new ParamsError('剥头皮实盘配置须为对象');
+  const obj = body as Record<string, unknown>;
+  for (const field of Object.keys(obj)) {
+    if (field !== 'on' && field !== 'limits' && field !== 'pairs') throw new ParamsError(`剥头皮配置包含未知字段 ${field.slice(0, 40)}`);
+  }
+  let on = current.on;
+  if ('on' in obj) {
+    if (typeof obj.on !== 'boolean') throw new ParamsError('on 须为布尔值');
+    on = obj.on;
+  }
+  const limits: ScalpLiveLimits = { ...current.limits };
+  if ('limits' in obj) {
+    const rawLim = obj.limits;
+    if (rawLim === null || typeof rawLim !== 'object' || Array.isArray(rawLim)) throw new ParamsError('limits 须为对象');
+    const limObj = rawLim as Record<string, unknown>;
+    for (const field of Object.keys(limObj)) {
+      if (field !== 'requireGrowthMode' && !(field in SCALP_LIVE_LIMIT_RANGES)) throw new ParamsError(`风控限额包含未知字段 ${field.slice(0, 40)}`);
+    }
+    if ('requireGrowthMode' in limObj) {
+      if (typeof limObj.requireGrowthMode !== 'boolean') throw new ParamsError('requireGrowthMode 须为布尔值');
+      limits.requireGrowthMode = limObj.requireGrowthMode;
+    }
+    for (const [field, [min, max, integer, label]] of Object.entries(SCALP_LIVE_LIMIT_RANGES)) {
+      if (!(field in limObj)) continue;
+      const val = limObj[field];
+      if (typeof val !== 'number' || !Number.isFinite(val) || (integer && !Number.isInteger(val)) || val < min || val > max) {
+        throw new ParamsError(`${label}须在 ${min} 到 ${max} 之间${integer ? '（整数）' : ''}`);
+      }
+      (limits as unknown as Record<string, number>)[field] = val;
+    }
+  }
+  const pairs: Record<string, ScalpLivePairParams> = {};
+  if ('pairs' in obj) {
+    const rawPairs = obj.pairs;
+    if (rawPairs === null || typeof rawPairs !== 'object' || Array.isArray(rawPairs)) throw new ParamsError('pairs 须为配对键到参数的映射对象');
+    const pairEntries = Object.entries(rawPairs as Record<string, unknown>);
+    if (pairEntries.length > 100) throw new ParamsError('剥头皮配置配对数不能超过 100 个');
+    for (const [rawKey, rawVal] of pairEntries) {
+      const parsed = parseScalpPairKey(rawKey);
+      if (!parsed) throw new ParamsError(`配对 ${rawKey} 不支持单边剥头皮（须一条腿是 Entropy、另一条腿是实时行情流）`);
+      pairs[parsed.key] = parseScalpPairParams(parsed.key, rawVal, current.pairs[parsed.key]);
+    }
+  } else {
+    for (const [key, val] of Object.entries(current.pairs)) {
+      const parsed = parseScalpPairKey(key);
+      if (parsed) pairs[parsed.key] = { ...val };
+    }
+  }
+  // 同一 Entropy 合约最多同时启用一个领先源，防止在同一净持仓合约上互相打架或反复反手抵消。
+  const seenEntropy = new Map<string, string>();
+  for (const [key, cfg] of Object.entries(pairs)) {
+    if (!cfg.enabled) continue;
+    const parsed = parseScalpPairKey(key)!;
+    const contract = parsed.entropy.symbol.toUpperCase();
+    const existing = seenEntropy.get(contract);
+    if (existing) {
+      throw new ParamsError(`同一 Entropy 合约 ${contract} 只能启用一个剥头皮配对（${existing} 与 ${key} 冲突）`);
+    }
+    seenEntropy.set(contract, key);
+  }
+  return { on, limits, pairs };
+}
 
 export interface ScalpRequest { symbol: string; hours: number; params: ScalpParams }
 /** 页面请求 { mode: 'scalp', symbol, hours, params? }；params 缺的字段用默认值，feeBps 缺省用 defaultFeeBps（Entropy 腿的吃单费率，未知时必须给）。 */

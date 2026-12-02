@@ -16,7 +16,7 @@ import {
   followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm,
 } from './varlighter-arb-form.ts';
-import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
+import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
 
 const ARB_PATH = `${VARLIGHTER_BASE}/arb`;
 const ARB_REFRESH_MS = 5_000;
@@ -164,7 +164,7 @@ export function VarLighterArb({
     void write.run(
       'save',
       async () => {
-        const savedCfg = await api<ArbConfig>(`${ARB_PATH}/config`, { body: parsed.value });
+        const savedCfg = await api<ArbConfig>(`${ARB_PATH}/config`, { body: parsed.value, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
         return savedCfg;
       },
@@ -217,7 +217,7 @@ export function VarLighterArb({
     void modeWrite.run(
       `mode:${row.key}`,
       async () => {
-        await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }) });
+        await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => targetMode === 'adaptive' ? `${label} 已启用自适应套利并同步实盘白名单` : `${label} 已停用并移出实盘白名单`,
@@ -229,7 +229,7 @@ export function VarLighterArb({
     void modeWrite.run(
       'clear-dormant',
       async () => {
-        await api(`${ARB_PATH}/config`, { body: { enabled: false, pairs: [] } });
+        await api(`${ARB_PATH}/config`, { body: { enabled: false, pairs: [] }, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => '已清理旧版未启用的自适应配对列表',

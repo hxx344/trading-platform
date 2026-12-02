@@ -6,14 +6,15 @@ import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoi
 import type { AdaptiveSnapshot, ArbConfig, ArbTelemetry } from './arb-adaptive.ts';
 import type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint } from './arb-history.ts';
 import type { BacktestResult } from './backtest.ts';
-import type { ScalpResult } from './scalp.ts';
+import type { ScalpLiveConfig, ScalpLivePairParams, ScalpPreset, ScalpPresetId, ScalpResult } from './scalp.ts';
+import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSummaryRow, ScalpSkipStats } from './scalp-live.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
 import type { RecordStats } from './recorder.ts';
 import type { SignalRecord } from './tick-store.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
-import type { LiveExecSettings, LivePosition, LiveSettings, LiveSkipStats, LiveState } from './live.ts';
+import type { LiveAlert, LiveBlock, LiveExecSettings, LivePosition, LiveSettings, LiveSkipStats, LiveState } from './live.ts';
 import type { OrderSubmitTransport } from './orders.ts';
 import type { LiveKeysView } from './livekeys.ts';
 import type { RegimeStats } from './stats.ts';
@@ -823,5 +824,66 @@ export interface ArbView {
   summary: ArbSummaryView;
   candidates: ArbCandidateView[];
   regimeNames: Record<Regime, string>;
+  venueNames: Record<VenueId, string>;
+}
+
+// ---- 单边剥头皮实盘（docs/dexspread.md 第 45 节） ----
+export type { ScalpLiveOrder, ScalpLivePosition };
+
+export interface ScalpCandidateView {
+  pairKey: string;
+  symbol: string;
+  lead: LegRef;
+  entropy: LegRef;
+  entropyCoin: string;
+  eligible: boolean;
+  identity: Identity;
+  growthMode: string | null;
+  feeBps: number | null;
+  config: ScalpLivePairParams;
+  recommendedPresetId: ScalpPresetId;
+  blocker: LiveBlock | null;
+  conflict: string | null;
+}
+
+export interface ScalpAccountSummaryView {
+  at: number | null;
+  equity: number | null;
+  collateral: number;
+  available: number;
+  accountMode: string | null;
+  error: string | null;
+}
+
+export interface ScalpLiveEventView {
+  id: number;
+  at: number;
+  kind: string;
+  symbol: string | null;
+  message: string;
+}
+
+export interface ScalpLiveView {
+  now: number;
+  config: ScalpLiveConfig;
+  presets: readonly ScalpPreset[];
+  halt: string | null;
+  paused: Record<string, string>;
+  cooldown: Record<string, number>;
+  errors: Record<string, number>;
+  positions: ScalpLivePosition[];
+  trades: ScalpClosedTrade[];
+  todayNetUsd: number;
+  totals: { trades: number; wins: number; netUsd: number };
+  byPair: ScalpPairSummaryRow[];
+  lastSkip: { at: number; pairKey: string; reason: string } | null;
+  skipStats: ScalpSkipStats;
+  entropyExec: EntropyExecStatus | null;
+  keys: LiveKeysView;
+  keysProblem: string | null;
+  account: ScalpAccountSummaryView | null;
+  candidates: ScalpCandidateView[];
+  events: ScalpLiveEventView[];
+  alerts: LiveAlert[];
   venueNames: Record<VenueId, string>;
 }

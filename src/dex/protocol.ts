@@ -11,6 +11,8 @@ export const DEX_INSTANCE_HEADER = 'x-dex-instance';
 export const DEX_INPUT_LIMIT = 2 * 1024 * 1024;
 export const DEX_OUTPUT_LIMIT = 32 * 1024 * 1024;
 export const DEX_READ_TIMEOUT_MS = 10_000;
+/** 涉及 Hyperliquid 代理核验（engine 内置 20s 超时）的写操作，IPC 等待上限须高于 20s（与前端 30s 严格递增）。 */
+export const DEX_AGENT_CHECK_TIMEOUT_MS = 25_000;
 export const DEX_BACKTEST_TIMEOUT_MS = 120_000;
 /** page 里 path 的写法：`/api/varlighter/` 之后的部分。 */
 export const DEX_PAGE_PATH = /^[a-z][a-z0-9/-]{0,63}$/;

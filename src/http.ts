@@ -1034,7 +1034,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const path = url.pathname.slice('/api/varlighter/'.length);
       if (request.method !== 'GET' && request.method !== 'POST') return send(response, 404, { code: 'not_found', message: '不存在' });
       // 请求体在这里读完（上限与原来一致：参数 64 KB，其余 16 KB），DEX 服务读完整个请求体才处理。
-      const body = request.method === 'POST' ? await readJson(request, path === 'settings' ? 64 * 1024 : undefined) : undefined;
+      const body = request.method === 'POST' ? await readJson(request, path === 'settings' || path === 'scalp/config' ? 64 * 1024 : undefined) : undefined;
       let answer;
       try {
         answer = await views.varlighter.page({

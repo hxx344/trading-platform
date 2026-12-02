@@ -10,7 +10,7 @@ import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/var
 import type { EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
-  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
+  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
   positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LiveSwitchForm,
 } from './varlighter-form.ts';
 
@@ -128,7 +128,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   // 总开关只在点「打开实盘」「关闭实盘」时才提交；保存限额与执行参数不带它，也不改动已同步的配对列表。
   const send = (body: Record<string, unknown>, done: string) => {
     void write.run('settings', async () => {
-      await api(`${LIVE_PATH}/settings`, { body });
+      await api(`${LIVE_PATH}/settings`, { body, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
       await onChanged().catch(() => {});
     }, () => done);
   };
@@ -170,6 +170,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
           ...(confirmSpec ? { confirmSpec: true } : {}),
           ...(baseRevision !== undefined ? { revision: baseRevision } : {}),
         }),
+        timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
       });
       await onChanged().catch(() => {});
     }, () => done);
@@ -329,7 +330,7 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
     const body = { venue, ...Object.fromEntries(spec.fields.map(field => [field.key, form[field.key]!.trim()])) };
     // 无论成败都清掉私钥输入框。
     setForm(value => ({ ...value, privateKey: '' }));
-    void write.run('set', () => api(`${LIVE_PATH}/keys`, { body }), () => { setForm(empty); void onChanged(); return `${spec.title} 的凭据已保存`; });
+    void write.run('set', () => api(`${LIVE_PATH}/keys`, { body, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS }), () => { setForm(empty); void onChanged(); return `${spec.title} 的凭据已保存`; });
   };
   const remove = async () => {
     if (writeBusyRef.current !== null || !configuredRef.current) return;

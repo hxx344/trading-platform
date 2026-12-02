@@ -41,6 +41,11 @@ export interface VarLighterViews {
   liveClose(body: unknown): unknown;
   liveDismiss(body: unknown): unknown;
   liveResume(): unknown;
+  scalp(): unknown;
+  scalpConfig(body: unknown): Promise<unknown> | unknown;
+  scalpClose(body: unknown): unknown;
+  scalpDismiss(body: unknown): unknown;
+  scalpResume(): unknown;
   arb(): unknown;
   arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
   arbConfig(body: unknown): Promise<unknown> | unknown;
@@ -103,6 +108,11 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveClose: body => engine().views.liveClose(body),
     liveDismiss: body => engine().views.liveDismiss(body),
     liveResume: () => engine().views.liveResume(),
+    scalp: () => engine().views.scalp(),
+    scalpConfig: body => engine().views.scalpConfig(body),
+    scalpClose: body => engine().views.scalpClose(body),
+    scalpDismiss: body => engine().views.scalpDismiss(body),
+    scalpResume: () => engine().views.scalpResume(),
     arb: () => engine().views.arb(),
     arbHistory: (symbol, hours, points) => engine().views.arbHistory(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     arbConfig: body => engine().views.arbConfig(body),
@@ -236,6 +246,11 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/close') return { status: 200, body: views.liveClose(body) };
     if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body) };
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
+    if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp() };
+    if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body) };
+    if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body) };
+    if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body) };
+    if (method === 'POST' && path === 'scalp/resume') return { status: 200, body: views.scalpResume() };
     if (method === 'GET' && path === 'arb') return { status: 200, body: views.arb() };
     if (method === 'GET' && path === 'arb/history') {
       const q = parseArbHistoryQuery(query);

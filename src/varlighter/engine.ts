@@ -10,7 +10,7 @@ import { TOKEN_QUOTE_CONCURRENCY, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, 
 import { Worker } from 'node:worker_threads';
 import { backtestRequest, type AdaptiveBacktestMeta } from './backtest.ts';
 import type { ReplayJob } from './replay-worker.ts';
-import { scalpRequest } from './scalp.ts';
+import { SCALP_PRESETS, defaultScalpPairParams, parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset, scalpRequest, type ScalpLiveConfig } from './scalp.ts';
 import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type TopPoint } from './feeds.ts';
@@ -35,6 +35,7 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
+import { createScalpTrader, type ScalpTrader } from './scalp-live.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
@@ -47,7 +48,7 @@ import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsErr
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -388,6 +389,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const pushStats: PushStats = { checks: 0, trades: 0, lastTradeAt: null, lastBlocked: null, recheck: recheckStats, stopConfirm: stopConfirmStats };
   /** 行情流的腿（场所:市场编号）→ 用到它、两腿都是行情流的配对。 */
   let pushPairs = new Map<string, PairInfo[]>();
+  /** 领先腿（场所:市场编号）→ 已配或支持 Entropy 单边剥头皮的配对。 */
+  let scalpPushPairs = new Map<string, PairInfo[]>();
   const pushErrorAt = new Map<string, number>();
   const lastQuoteAt = new Map<string, number>(), lastLiveAt = new Map<string, number>(), latest = new Map<string, Sample>();
   const trackers = new Map<string, BaselineTracker>();
@@ -507,7 +510,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const benchVenue = orderBencher?.activeVenue() ?? null;
     const activeBase = !traders && running && !liveStop.signal.aborted && !!keys;
     const liveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
-    const wantVenue = (venue: KeyVenue): boolean => activeBase && !!keys?.[venue] && (liveNeeds || benchVenue === venue);
+    const scalpNeeds = scalpTrader?.ordersExpected() ?? false;
+    const wantVenue = (venue: KeyVenue): boolean => activeBase && !!keys?.[venue] && (liveNeeds || benchVenue === venue || (venue === 'entropy' && scalpNeeds));
 
     const keepLighter = activeBase && !signerProblem();
     for (const venue of ['lighter', 'rh'] as const) {
@@ -548,9 +552,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const freshKeys = liveKeys?.read().keys;
           const freshLiveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
           const freshBenchVenue = orderBencher?.activeVenue() ?? null;
+          const freshScalpNeeds = scalpTrader?.ordersExpected() ?? false;
           const freshWant = !traders && running && !liveStop.signal.aborted
             && !!freshKeys && !!freshKeys[credVenue]
-            && (venue === 'xyz' ? freshLiveNeeds && xyzConfigured() : freshLiveNeeds || freshBenchVenue === credVenue)
+            && (venue === 'xyz' ? freshLiveNeeds && xyzConfigured() : freshLiveNeeds || freshBenchVenue === credVenue || (venue === 'entropy' && freshScalpNeeds))
             && (isHyperliquidVenue(venue) || !signerProblem());
           if (!freshWant || warmedTraderId.get(venue) !== id || JSON.stringify(freshKeys[credVenue]) !== id) {
             if (warmedTraderId.get(venue) === id) warmedTraderId.delete(venue);
@@ -682,6 +687,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 现在是否会有 Hyperliquid 下单：实盘开着且配对（含自适应套利）用 Entropy/XYZ 腿，或 Entropy/XYZ 腿上有持仓，或 Entropy 正在测速。 */
   function entropyOrdersExpected(): boolean {
     if (orderBencher?.activeVenue() === 'entropy') return true;
+    if (scalpTrader?.ordersExpected()) return true;
     if (!liveTrader) return false;
     const settings = liveTrader.settings();
     return (settings.on && (settings.pairs.some(pairUsesEntropy) || (arbConfig.enabled && arbConfig.pairs.some(pairUsesEntropy))))
@@ -713,6 +719,33 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return trader;
   }
   let orderBencher: ReturnType<typeof createOrderBencher> | null = null;
+  let scalpTrader: ScalpTrader | null = null;
+  const normalizeEntropyContract = (symbol: string): string => symbol.replace(/^io:/i, '').toUpperCase();
+  const liveEntropyConflict = (entropySymbol: string): { reason: string; attention: boolean } | null => {
+    const target = normalizeEntropyContract(entropySymbol);
+    const activeMatch = (liveTrader?.active() ?? []).find(position =>
+      (position.a.venue === 'entropy' && normalizeEntropyContract(position.a.code ?? position.a.symbol) === target)
+      || (position.b.venue === 'entropy' && normalizeEntropyContract(position.b.code ?? position.b.symbol) === target),
+    );
+    if (activeMatch) {
+      return {
+        reason: `双腿实盘在 Entropy ${target} 还有持仓（${activeMatch.symbol}），禁止同合约剥头皮开仓`,
+        attention: activeMatch.state === 'stuck',
+      };
+    }
+    const liveSet = liveTrader?.settings();
+    if (liveSet?.on) {
+      const enabledMatch = liveSet.pairs.find(key => {
+        const parsed = parsePairKey(key);
+        return parsed && ((parsed.a.venue === 'entropy' && normalizeEntropyContract(parsed.a.symbol) === target)
+          || (parsed.b.venue === 'entropy' && normalizeEntropyContract(parsed.b.symbol) === target));
+      });
+      if (enabledMatch) {
+        return { reason: `双腿实盘已启用 ${enabledMatch}，禁止同合约剥头皮开仓`, attention: false };
+      }
+    }
+    return null;
+  };
   const liveTrader: LiveTrader | null = liveKeys ? createLiveTrader({
     store, keys: liveKeys, now, monoNow, log, trader: traderFor,
     venueProblem, verifyEntropy: checkEntropy,
@@ -794,7 +827,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       });
     },
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
-    externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue === 'xyz' ? 'entropy' : venue, symbol) ?? null,
+    externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue === 'xyz' ? 'entropy' : venue, symbol) ?? scalpTrader?.liveBlock(venue, symbol) ?? null,
+    otherExpectedEntropy: symbol => scalpTrader?.expectedEntropy(symbol) ?? 0,
+    otherCommittedEntropy: readAt => scalpTrader?.committedEntropy(readAt) ?? 0,
   }) : null;
   for (const position of liveTrader?.active() ?? []) { const sample = store.latest(position.symbol); if (sample) latest.set(position.symbol, sample); }
   orderBencher = createOrderBencher({
@@ -818,7 +853,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const matchLeg = (leg: { venue: LiveVenue; symbol: string; code?: string }) =>
         leg.venue === venue && (leg.code === symbol || leg.symbol === symbol || (isHyperliquidVenue(leg.venue) && leg.symbol === hyperliquidCoinOf(leg.venue, symbol)));
       return matchLeg(position.a) || matchLeg(position.b);
-    }),
+    }) || (venue === 'entropy' && (scalpTrader?.active() ?? []).some(pos => normalizeEntropyContract(pos.entropyCode) === normalizeEntropyContract(symbol))),
     privateWsSubscribed: venue => privateStreams.get(venue)?.stream.isSubscribed() ?? false,
     entropyWsReady: () => entropyExecStream?.isReady() ?? false,
     cachedAccountMode: () => {
@@ -830,6 +865,53 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     stopped: () => liveStop.signal.aborted,
     stopSignal: liveStop.signal,
   });
+  scalpTrader = liveKeys ? createScalpTrader({
+    stopped: () => liveStop.signal.aborted,
+    store,
+    keys: liveKeys,
+    now,
+    monoNow,
+    log,
+    trader: traderFor,
+    venueProblem: () => venueProblem('entropy'),
+    pairOf: key => pairsByKey.get(key),
+    quoteAt: (leg, at) => {
+      const stream = isLive(leg.venue) ? live.get(leg.venue)!.stream : undefined;
+      const top = stream?.topAt(leg.market.id, at) ?? null;
+      return top && top.bid > 0 && top.ask >= top.bid ? { bid: top.bid, ask: top.ask, at: top.at } : null;
+    },
+    takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
+    account: () => {
+      const read = accountReads.get('entropy');
+      return read && read.hash === accountHashOf('entropy', liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null;
+    },
+    readAccount: (_venue, signal, accounts) => fetchAccount(fetchImpl, signal, 'entropy', accounts),
+    entropyExec: () => entropyExecStream?.status() ?? null,
+    signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
+    onOrderSent: ({ venue, address, cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
+      store.saveEntropyOrderLink({
+        cloid, accountHash: entropyAccountHashOf(address), positionId, purpose,
+        coin: leg.market.coin ?? hyperliquidCoinOf(venue, leg.symbol), assumedFeeBps,
+        catalogFeeBps: leg.market.takerFeeBps, deployerFeeScale: leg.market.deployerFeeScale ?? null,
+        growthMode: leg.market.growthMode ?? null, at,
+      });
+    },
+    onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
+    onFinished: () => {
+      updateDepth();
+      syncPrivateStreams();
+      scheduleImmediateAccountsRefresh();
+    },
+    onConfigChanged: () => {
+      syncStreams();
+      updateDepth();
+      syncPrivateStreams();
+    },
+    externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue, symbol) ?? liveEntropyConflict(symbol),
+    otherExpectedEntropy: symbol => liveTrader?.expectedEntropy(symbol) ?? 0,
+    otherCommittedEntropy: readAt => liveTrader?.committedEntropy(readAt) ?? 0,
+  }) : null;
+  const scalpOf = (): ScalpTrader => scalpTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
   const liveOf = (): LiveTrader => liveTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
   const liveFailure = (error: unknown): never => {
     if (error instanceof LiveError) return reject(error.code, error.message, error.status);
@@ -877,6 +959,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const position of liveOf().active()) for (const leg of [position.a, position.b]) {
         if (keyVenueOf(leg.venue) === venue && leg.accountHash !== accountHashOf(leg.venue, candidate)) return reject('busy', `${VENUE_NAMES[leg.venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
       }
+      if (venue === 'entropy') {
+        for (const pos of scalpTrader?.active() ?? []) {
+          if (pos.accountHash !== accountHashOf('entropy', candidate)) {
+            return reject('busy', 'Entropy 还有剥头皮实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清', 409);
+          }
+        }
+      }
     }
     checkBinding();
     const revision = (keyRevision.get(venue) ?? 0) + 1;
@@ -903,7 +992,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function removeLiveKeys(body: unknown) {
     const trader = liveOf(), venue = venueOf(body);
     if (orderBencher?.activeVenue() === venue) return reject('busy', `${VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
-    if (trader.venueInUse(venue)) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
+    if (trader.venueInUse(venue) || (venue === 'entropy' && scalpTrader?.venueInUse('entropy'))) return reject('busy', `${VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
     try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
     if (venue === 'entropy') { clearAgentFailure(); agentProofs.clear(); }
     keyRevision.set(venue, (keyRevision.get(venue) ?? 0) + 1);
@@ -933,13 +1022,30 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!hadXyz && xyzConfigured()) scheduleImmediateAccountsRefresh();
     return next;
   };
+  const assertNoScalpConflictForLive = (body: unknown, current: { on: boolean; pairs: string[] }): void => {
+    if (!scalpTrader || !isObject(body)) return;
+    const nextOn = typeof body.on === 'boolean' ? body.on : current.on;
+    const nextPairs = Array.isArray(body.pairs) ? body.pairs.filter((item): item is string => typeof item === 'string') : current.pairs;
+    if (!nextOn) return;
+    for (const key of nextPairs) {
+      const parsed = parsePairKey(key);
+      if (!parsed) continue;
+      for (const leg of [parsed.a, parsed.b]) {
+        if (leg.venue !== 'entropy') continue;
+        const blocked = scalpTrader.liveBlock('entropy', leg.symbol);
+        if (blocked) reject('busy', blocked.reason, 409);
+      }
+    }
+  };
   const applyLiveSettings = <T = ReturnType<typeof commitLiveSettings>>(
     body: unknown,
     hooks?: { applicable?: () => boolean; beforeCommit?: () => void; skipAgentCheck?: boolean; runCommit?: (stageLive: () => ReturnType<typeof stageLiveSettings>) => T },
   ): T | Promise<T> => {
     const revision = ++liveSettingsRevision;
     const current = liveOf().settings();
+    assertNoScalpConflictForLive(body, current);
     const run = () => {
+      assertNoScalpConflictForLive(body, liveOf().settings());
       hooks?.beforeCommit?.();
       return hooks?.runCommit ? hooks.runCommit(() => stageLiveSettings(body)) : (commitLiveSettings(body) as T);
     };
@@ -968,6 +1074,117 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const liveClose = (body: unknown) => liveCall(trader => trader.close(body));
   const liveDismiss = (body: unknown) => liveCall(trader => trader.dismiss(body));
   const liveResume = () => liveCall(trader => trader.resume());
+
+  let scalpConfigSaveSeq = 0;
+  function scalpView(): ScalpLiveView {
+    const trader = scalpOf();
+    const base = trader.view();
+    const read = liveKeys!.read();
+    const entRead = accountReads.get('entropy');
+    const account = entRead && entRead.hash === accountHashOf('entropy', read.keys)
+      ? {
+        at: entRead.at,
+        equity: entRead.snapshot ? (entRead.snapshot.equity ?? entRead.snapshot.collateral) : null,
+        collateral: entRead.snapshot?.collateral ?? 0,
+        available: entRead.snapshot?.available ?? 0,
+        accountMode: entRead.snapshot?.accountMode ?? null,
+        error: entRead.error,
+      }
+      : null;
+    const candidates: ScalpCandidateView[] = [];
+    for (const pair of pairs) {
+      const parsed = parseScalpPairKey(pair.key);
+      if (!parsed) continue;
+      const entLeg = pair.a.venue === 'entropy' ? pair.a : pair.b;
+      const leadLeg = entLeg === pair.a ? pair.b : pair.a;
+      const entCoin = entLeg.market.coin ?? hyperliquidCoinOf('entropy', entLeg.symbol);
+      const feeBps = legFeeBps(settings.global, 'entropy', entLeg.market.takerFeeBps);
+      const rec = recommendedScalpPreset(pair.key);
+      const cfg = base.config.pairs[pair.key] ?? defaultScalpPairParams(pair.key);
+      const conflict = liveEntropyConflict(entLeg.symbol)?.reason ?? null;
+      const blocker = cfg.enabled ? trader.pairBlocker(pair) : (conflict ? { reason: conflict, attention: false } : null);
+      candidates.push({
+        pairKey: pair.key,
+        symbol: pair.symbol,
+        lead: legRef(leadLeg),
+        entropy: legRef(entLeg),
+        entropyCoin: entCoin,
+        eligible: eligible(pair),
+        identity: pair.identity,
+        growthMode: entLeg.market.growthMode ?? null,
+        feeBps,
+        config: cfg,
+        recommendedPresetId: rec.id,
+        blocker,
+        conflict,
+      });
+    }
+    return {
+      ...base,
+      presets: SCALP_PRESETS,
+      keys: liveKeys!.view(),
+      keysProblem: read.problem,
+      account,
+      candidates,
+      events: store.events(500).filter(item => item.kind === 'scalp').slice(0, 40),
+      alerts: trader.alerts(),
+      venueNames: VENUE_NAMES,
+    };
+  }
+  function scalpConfig(body: unknown): ScalpLiveConfig | Promise<ScalpLiveConfig> {
+    const trader = scalpOf();
+    const current = trader.config();
+    let preview: ScalpLiveConfig;
+    try { preview = parseScalpLiveConfig(body, current); }
+    catch (error) { return reject('invalid_params', error instanceof Error ? error.message : String(error), 400); }
+    const activeConflict = (entropySymbol: string) => (liveTrader?.active() ?? []).find(position =>
+      (position.a.venue === 'entropy' && normalizeEntropyContract(position.a.code ?? position.a.symbol) === normalizeEntropyContract(entropySymbol))
+      || (position.b.venue === 'entropy' && normalizeEntropyContract(position.b.code ?? position.b.symbol) === normalizeEntropyContract(entropySymbol)),
+    );
+    for (const [key, cfg] of Object.entries(preview.pairs)) {
+      if (!cfg.enabled) continue;
+      const pair = pairsByKey.get(key);
+      if (!pair) return reject('invalid_params', `配对 ${key} 不在当前目录中`, 400);
+      if (pair.identity === 'mismatch') return reject('invalid_params', `配对 ${key} 身份不一致，不能启用实盘`, 400);
+      const parsed = parseScalpPairKey(key)!;
+      const conflict = liveEntropyConflict(parsed.entropy.symbol);
+      if (conflict && (preview.on || activeConflict(parsed.entropy.symbol))) {
+        return reject('busy', conflict.reason, 409);
+      }
+    }
+    const wantsTrading = preview.on && Object.values(preview.pairs).some(cfg => cfg.enabled);
+    const seq = ++scalpConfigSaveSeq;
+    const commit = () => {
+      if (seq !== scalpConfigSaveSeq || liveStop.signal.aborted) return reject('busy', '剥头皮配置请求已过期，请刷新', 409);
+      try {
+        const next = trader.updateConfig(body, key => pairsByKey.get(key), sym => {
+          const hit = liveEntropyConflict(sym);
+          if (!hit) return null;
+          return preview.on || activeConflict(sym) ? hit.reason : null;
+        });
+        updateDepth();
+        syncPrivateStreams();
+        scheduleImmediateAccountsRefresh();
+        return next;
+      } catch (error) {
+        return liveFailure(error);
+      }
+    };
+    if (!wantsTrading) return commit();
+    const key = liveKeys?.read().keys.entropy;
+    if (!key) return reject('invalid_keys', '开启单边剥头皮实盘前请先录入 Entropy API 钱包凭据');
+    const check = startAgentCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS));
+    return check.verified.then(() => check.current() ? commit() : check.superseded(), error => {
+      if (!check.current()) return check.superseded();
+      if (current.on && error instanceof EntropyAgentDenied) {
+        try { trader.updateConfig({ on: false }, key => pairsByKey.get(key)); } catch { /* ignore */ }
+      }
+      return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权');
+    });
+  }
+  const scalpClose = (body: unknown) => { try { return scalpOf().manualClose(body); } catch (error) { return liveFailure(error); } };
+  const scalpDismiss = (body: unknown) => { try { return scalpOf().dismiss(body); } catch (error) { return liveFailure(error); } };
+  const scalpResume = () => { try { return scalpOf().resume(); } catch (error) { return liveFailure(error); } };
 
   function normalizeSettings(saved: Settings | null): Settings {
     if (!saved) return DEFAULT_SETTINGS;
@@ -1132,11 +1349,22 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const legBusy = (pair: PairInfo, open: Iterable<string>) => { const legs = new Set([legKey(pair.a), legKey(pair.b)]); return [...open].some(key => key !== pair.key && legsOfKey(key).some(leg => legs.has(leg))); };
   const marketsOf = (venue: VenueId): MarketSpec[] => venue === 'var' ? [...varMarkets.values()] : live.get(venue)!.markets;
   const marketOf = (leg: Leg): MarketSpec | undefined => leg.venue === 'var' ? varMarkets.get(leg.symbol) : live.get(leg.venue)!.bySymbol.get(leg.symbol);
-  /** 用到的场所：开着的组合与手动配对的两腿。 */
+  /** 用到的场所：开着的组合与手动配对的两腿，外加剥头皮有持仓或启用配对所用到的场所。 */
   function usedVenues(): Set<VenueId> {
     const used = new Set<VenueId>();
     for (const combo of settings.combos) for (const venue of comboVenues(combo)) used.add(venue);
     for (const custom of settings.pairs) { used.add(custom.a.venue); used.add(custom.b.venue); }
+    if (scalpTrader) {
+      for (const pos of scalpTrader.active()) { used.add(pos.leadVenue); used.add('entropy'); }
+      const scalpCfg = scalpTrader.config();
+      if (scalpCfg.on) {
+        for (const [key, cfg] of Object.entries(scalpCfg.pairs)) {
+          if (!cfg.enabled) continue;
+          const parsed = parseScalpPairKey(key);
+          if (parsed) { used.add(parsed.lead.venue); used.add('entropy'); }
+        }
+      }
+    }
     return used;
   }
   /** 两腿手续费：手动值优先，其次目录；任一腿取不到为 null。 */
@@ -1144,11 +1372,23 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const a = legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps), b = legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps);
     return a === null || b === null ? null : { aFeeBps: a, bFeeBps: b };
   }
-  /** 已启用、纳入自适应套利或有实盘持仓的配对键。 */
-  const activeKeys = (): Set<string> => new Set([
+  /** 双腿策略与持仓涉及的配对键（不含仅剥头皮启用，以免剥头皮抢占双腿 l2Book 盘口槽位）。 */
+  const twoLegActiveKeys = (): Set<string> => new Set([
     ...held().keys(),
     ...Object.entries(settings.symbols).filter(([, params]) => params.enabled).map(([key]) => key),
     ...(arbConfig.enabled ? arbConfig.pairs : []),
+  ]);
+  /** 剥头皮正在使用的配对（持仓中，或总开关开着且已启用）。 */
+  const scalpActiveKeys = (): string[] => {
+    if (!scalpTrader) return [];
+    const cfg = scalpTrader.config();
+    const enabled = cfg.on ? Object.entries(cfg.pairs).filter(([, p]) => p.enabled).map(([k]) => k) : [];
+    return [...new Set([...scalpTrader.active().map(pos => pos.pairKey), ...enabled])];
+  };
+  /** 已启用、纳入自适应套利、纳入单边剥头皮或有实盘持仓的配对键（用于采集与逐笔录制）。 */
+  const activeKeys = (): Set<string> => new Set([
+    ...twoLegActiveKeys(),
+    ...scalpActiveKeys(),
   ]);
 
   function rebuildPairs(): void {
@@ -1166,9 +1406,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     pairsByKey = new Map(pairs.map(pair => [pair.key, pair]));
     clearArbCaches();
     pushPairs = new Map();
+    scalpPushPairs = new Map();
     for (const pair of pairs) {
       if (pair.identity === 'mismatch' || !isLive(pair.a.venue) || !isLive(pair.b.venue)) continue;
       for (const leg of [pair.a, pair.b]) { const key = `${leg.venue}:${leg.market.id}`; pushPairs.set(key, [...pushPairs.get(key) ?? [], pair]); }
+      const scalpParsed = parseScalpPairKey(pair.key);
+      if (scalpParsed) {
+        const leadLeg = pair.a.venue === scalpParsed.lead.venue ? pair.a : pair.b;
+        const leadKey = `${leadLeg.venue}:${leadLeg.market.id}`;
+        scalpPushPairs.set(leadKey, [...scalpPushPairs.get(leadKey) ?? [], pair]);
+      }
     }
     // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Hyperliquid 要订阅的市场。
     updateDepth();
@@ -1236,11 +1483,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   /** 订阅完整盘口的腿：启用的与有持仓的配对的行情流腿，每个场所最多 MAX_DEPTH_MARKETS 条；同步给各场所的行情流。 */
   function updateDepth(): void {
-    // 有持仓的配对排在前面：腿数到上限时先保住持仓腿的盘口（平仓滑点要用）。
-    const open = held(), active = [...activeKeys()].sort((x, y) => Number(open.has(y)) - Number(open.has(x)) || (x < y ? -1 : x > y ? 1 : 0));
+    // 有持仓的配对排在前面：腿数到上限时先保住持仓腿的 l2Book 盘口；剥头皮只读一档行情，不挤占 l2Book 槽位。
+    const open = held(), depthActive = [...twoLegActiveKeys()].sort((x, y) => Number(open.has(y)) - Number(open.has(x)) || (x < y ? -1 : x > y ? 1 : 0));
     for (const runtime of live.values()) {
       const wanted = new Map<string, LegInfo>();
-      for (const key of active) {
+      for (const key of depthActive) {
         const pair = pairOf(key);
         for (const leg of pair ? [pair.a, pair.b] : []) if (leg.venue === runtime.venue && wanted.size < MAX_DEPTH_MARKETS) wanted.set(legKey(leg), leg);
       }
@@ -1248,7 +1495,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const [key, leg] of wanted) if (!runtime.depth.has(key)) runtime.depth.set(key, { leg, at: null, error: null });
       runtime.stream?.setDepthMarkets(new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? (isHyperliquidVenue(leg.venue) ? hyperliquidCoinOf(leg.venue, leg.symbol) : leg.symbol)])));
     }
-    syncRecordLegs(active);
+    syncRecordLegs([...activeKeys()]);
   }
   /** 逐笔录制的腿（第 30 节）：启用的与有持仓的配对里，两腿都是行情流、身份没有判为不符的那些的每条腿，不设上限。 */
   function syncRecordLegs(active: readonly string[]): void {
@@ -1847,6 +2094,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       try { const top = live.get(venue)!.stream?.topAt(marketId, time); if (top) recorder.tick(recorded, top.bid, top.ask, time); }
       catch { /* 录制不影响推送判断 */ }
     }
+    const scalpList = scalpPushPairs.get(market);
+    if (scalpList && scalpTrader) {
+      for (const pair of scalpList) scalpTrader.onLeadTick(pair, time);
+    }
     const list = pushPairs.get(market);
     if (!list) return;
     const open = heldByPair();
@@ -2140,7 +2391,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 已启用或有实盘持仓、但已失联的键：总览里列出来，可以停用或对实盘持仓发手动平仓。 */
   function orphans(): OrphanRow[] {
     const time = now(), open = heldByPair();
-    return [...activeKeys()].sort().flatMap(key => {
+    return [...twoLegActiveKeys()].sort().flatMap(key => {
       const reason = lostReason(key, time);
       if (reason === null) return [];
       const clips = open.get(key), sample = lastSample(key), parsed = parsePairKey(key);
@@ -2609,12 +2860,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   /** 剥头皮回测的配对：正好一条腿是 Entropy、另一条腿是行情流场所（docs/dexspread.md 第 35.3 节）。 */
   function scalpPair(key: string) {
-    const parsed = parsePairKey(key) ?? reject('invalid_symbol', KEY_HINT);
-    const entropy = parsed.a.venue === 'entropy' ? parsed.a : parsed.b.venue === 'entropy' ? parsed.b : null;
-    const lead = entropy === parsed.a ? parsed.b : parsed.a;
-    if (!entropy || lead.venue === 'entropy') return reject('invalid_symbol', '剥头皮回测要求配对正好一条腿是 Entropy');
-    if (!isLive(lead.venue)) return reject('invalid_symbol', '领先腿须是行情流场所（Var 腿没有逐笔录制）');
-    return { entropy, lead };
+    const parsed = parseScalpPairKey(key);
+    if (!parsed) {
+      const pair = parsePairKey(key) ?? reject('invalid_symbol', KEY_HINT);
+      const hasEntropy = pair.a.venue === 'entropy' || pair.b.venue === 'entropy';
+      if (!hasEntropy || (pair.a.venue === 'entropy' && pair.b.venue === 'entropy')) return reject('invalid_symbol', '剥头皮回测要求配对正好一条腿是 Entropy');
+      return reject('invalid_symbol', '领先腿须是行情流场所（Var 腿没有逐笔录制）');
+    }
+    return { entropy: parsed.entropy, lead: parsed.lead };
   }
   /** Entropy 单边剥头皮回测（docs/dexspread.md 第 35 节）：读逐笔录制库，Entropy 腿交易、另一条腿领先。 */
   async function scalpBacktest(body: unknown): Promise<ScalpView> {
@@ -2817,8 +3070,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const customKeys = new Set(custom.map(customKey));
       const coveredAfter = (key: string) => { const combo = autoComboOf(key); return (combo !== null && combos.includes(combo)) || customKeys.has(key); };
       const coveredBefore = (key: string) => { const combo = autoComboOf(key); return (combo !== null && settings.combos.includes(combo)) || settings.pairs.some(item => customKey(item) === key); };
-      for (const key of [...new Set([...enabled, ...holding, ...(arbConfig.enabled ? arbConfig.pairs : [])])]) {
-        if (coveredBefore(key) && !coveredAfter(key)) reject('pair_busy', `${pairTitle(key)}（${key}）还启用着、被自适应套利选中或有实盘持仓，先停用并平仓再关闭它的组合或删除手动配对`, 409);
+      for (const key of [...new Set([...enabled, ...holding, ...(arbConfig.enabled ? arbConfig.pairs : []), ...scalpActiveKeys()])]) {
+        if (coveredBefore(key) && !coveredAfter(key)) reject('pair_busy', `${pairTitle(key)}（${key}）还启用着、正在剥头皮或有实盘持仓，先停用并平仓再关闭它的组合或删除手动配对`, 409);
       }
       const arbKeys = arbConfig.enabled ? arbConfig.pairs : [];
       for (const venue of LIVE_VENUES) {
@@ -3615,6 +3868,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
+      scalp: scalpView, scalpConfig, scalpClose, scalpDismiss, scalpResume,
       arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown) => entropyCost.view(from, to, limit),
       entropyCostSync: () => entropyCost.sync(true),
@@ -3693,12 +3947,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           }
           retryAgent();
           liveTrader?.tick();
+          scalpTrader?.tick();
           if (warmQueue.size && !busy.has('warm')) background('warm', () => warmTrackers(() => context.stopped()));
           if (time >= nextLive) { nextLive = time + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }
           if (time >= nextPrune && !busy.has('prune')) { nextPrune = time + PRUNE_MS; background('prune', () => pruneSamples(time, () => context.stopped())); }
           if (time >= nextCheckpoint) {
             nextCheckpoint = time + WAL_CHECKPOINT_MS;
-            if (!liveTrader?.isBusy()) {
+            if (!liveTrader?.isBusy() && !scalpTrader?.isBusy()) {
               try { store.checkpointPassive(); } catch (error) { log(`varlighter: WAL 检查点失败：${message(error)}`); }
             }
           }
@@ -3713,6 +3968,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         liveStop.abort();
         await Promise.allSettled([
           liveTrader?.idle(),
+          scalpTrader?.idle(),
           orderBencher.idle(),
           'idle' in leadTester ? leadTester.idle() : Promise.resolve(),
           recorder.close(now()),
@@ -3723,14 +3979,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
     },
     /** 实盘与下单测速告警（最新及测速高危告警排前，确保执行服务 20 条上限内优先送达）。 */
-    liveAlerts: () => [...[...(orderBencher?.alerts() ?? [])].reverse(), ...[...(liveTrader?.alerts() ?? [])].reverse()],
+    liveAlerts: () => [
+      ...[...(orderBencher?.alerts() ?? [])].reverse(),
+      ...[...(scalpTrader?.alerts() ?? [])].reverse(),
+      ...[...(liveTrader?.alerts() ?? [])].reverse(),
+    ],
     accounts: () => accountSource(),
     live: () => liveTrader,
+    scalp: () => scalpTrader,
     close(): void {
       running = false; clearAllPendingSignals(); leadTester.close(); if (replayWorker) void replayWorker.terminate();
       for (const w of historyWorkers) void w.terminate();
       historyWorkers.clear();
       liveStop.abort();
+      void scalpTrader?.idle();
       void orderBencher.idle();
       void recorder.close(now());
       if (tickReader) { try { tickReader.close(); } catch { /* 正在关闭 */ } tickReader = null; }

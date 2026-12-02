@@ -9,10 +9,12 @@ import type { LiveTradeView } from '../../../src/varlighter/views.ts';
 import type { BacktestView, ScalpView, StateView, SymbolView } from '../../../src/varlighter/views.ts';
 import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, stampText, useWrite } from './parts.tsx';
 import {
-  ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
+  ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
   SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm, scalpLegs, type ScalpForm,
 } from './varlighter-form.ts';
+import { SCALP_PRESETS, recommendedScalpPresetId } from './varlighter-scalp-form.ts';
+import type { ScalpPreset } from '../../../src/varlighter/scalp.ts';
 
 const RANGES: readonly { hours: number; label: string }[] = [{ hours: 6, label: '6 小时' }, { hours: 24, label: '1 天' }, { hours: 72, label: '3 天' }, { hours: 168, label: '7 天' }, { hours: 336, label: '14 天' }];
 
@@ -157,6 +159,7 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
     void write.run('mode', async () => {
       await api(`${VARLIGHTER_BASE}/pair-mode`, {
         body: pairModeBody(data.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }),
+        timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
       });
       await onChanged().catch(() => {});
     }, () => targetMode === 'off' ? `${label} 已停用` : `${label} 模式已切换`);
@@ -268,6 +271,21 @@ function ScalpPanel({ data }: { data: SymbolView }) {
   // 首屏费率还没到、之后才拿到：手续费仍空着就补上，用户已填的不动。
   useEffect(() => { if (fee !== null) setForm(current => current.feeBps === '' ? { ...current, feeBps: String(fee) } : current); }, [fee]);
   const body = scalpBody(data.key, hours, form);
+  const recommendedId = recommendedScalpPresetId(data.key);
+  const applyPreset = (preset: ScalpPreset) => {
+    const p = preset.params;
+    setForm(current => ({
+      ...current,
+      triggerBps: String(p.triggerBps),
+      exitBps: String(p.exitBps),
+      windowMs: String(p.windowMs),
+      limitBps: String(p.limitBps),
+      followShare: String(p.followShare),
+      exit: p.exit,
+      maxHoldSec: String(p.maxHoldSec),
+      notionalUsd: String(p.notionalUsd),
+    }));
+  };
   const set = (patch: Partial<ScalpForm>) => setForm(current => ({ ...current, ...patch }));
   const run = () => {
     if (!body.ok) return;
@@ -276,6 +294,20 @@ function ScalpPanel({ data }: { data: SymbolView }) {
   };
   return <section className="panel" aria-label="单边剥头皮回测">
     <div className="panel-heading"><h2>单边剥头皮回测（Entropy 腿）</h2><span className="muted">{venueShort(legs.lead)} 逐笔领先触发，只在 Entropy 吃单 · 用实盘逐笔录制，最多 72 小时 · 只回测，不下单</span></div>
+    <div className="vl-scalp-quick-presets" role="group" aria-label="快捷填入调优预设">
+      <span className="muted">调优预设一键填入：</span>
+      {SCALP_PRESETS.map(preset => (
+        <button
+          type="button"
+          key={preset.id}
+          className={`button ${preset.id === recommendedId ? 'secondary' : 'ghost'}`}
+          title={preset.note}
+          onClick={() => applyPreset(preset)}
+        >
+          {preset.name}{preset.id === recommendedId ? '（推荐）' : ''}
+        </button>
+      ))}
+    </div>
     <div className="vl-fields">
       {SCALP_FIELDS.map(field => <label className="vl-field" key={field.key}>{field.label}{field.unit ? `（${field.unit}）` : ''}
         <input inputMode="decimal" value={form[field.key]} onChange={event => set({ [field.key]: event.target.value } as Partial<ScalpForm>)} />

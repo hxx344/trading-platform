@@ -321,3 +321,10 @@
 - 服务器经 `python3 -I -B scripts/variational-request.py` 调用 `POST https://omni.variational.io/api/auth/refresh` 是否通过 Cloudflare（不返回 `403 cf-mitigated: challenge`），以及是否需要携带或轮换其它 Cookie。
 - 当前 1 小时过期口径的 `vr-token` 实际提前多少秒允许换发新 token（目前预设提前 120 秒试探、28 秒窗内每 5 秒重试）。
 - `POST /api/auth/refresh` 是否在 `Set-Cookie` 中返回新的 `vr-ll-token`（滑动续期），或保持原 7 天有效期直到到期。
+
+## 待实测：Entropy 单边剥头皮实盘（[dexspread.md](dexspread.md) 第 45 节，v0.157.0）
+
+- 线上实盘开启 `sndk_balanced` / `nvda_conservative_rev` 后，`prePlaceMs` + HTTP 下单全链路实际延迟及真实吃单滑点与 72 小时 700ms 逐笔回测结果的偏差（按 `trades` 遥测字段核对）。
+- `flip` 模式下 2× IOC 反手单在盘口流动性不足时出现部分成交、未满旧仓平仓与刚平完未建满新仓三种分支的真实成交回报与对账精度。
+- 同一 Entropy 合约在双腿实盘、`orderBencher` 测速与单边剥头皮三者之间动态切换/平仓时的跨模块互斥（`409 pair_busy`）与共享 `expectedEntropy`/`committedEntropy` 对账稳态（含 `unifiedAccount` 与 `halt` 触发门槛）。
+- 日亏上限触发 `halt`、`DISMISS` 人工结清卡住持仓及 `dex-live` 飞书分类告警在真实运行中的推送时机与去重表现。

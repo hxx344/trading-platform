@@ -105,7 +105,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args] of [
-      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'readiness' }],
+      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'scalp' }], ['varlighter', { view: 'readiness' }],
       ['varlighter', { view: 'accounts' }], ['varlighter', { view: 'accounts', trades: 10, funding: 5, points: 20, includeLive: true }],
       ['varlighter', { view: 'samples', symbol: 'rh:AAPL' }], ['varlighter', { view: 'samples', symbol: 'lighter:BTC|entropy:BTC', after: 1000, limit: 25 }],
       ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'entropy_cost', from: 1000, to: 2000, limit: 10 }],
@@ -135,6 +135,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'lead', includeCatalog: true });
     await call(recGet, 'varlighter', { view: 'lead_analyze', symbol: 'nvda', leadSource: 'binance_equity', from: 1000, to: 2000, events: 15, series: 10 });
     await call(recGet, 'varlighter', { view: 'order_bench' });
+    await call(recGet, 'varlighter', { view: 'scalp' });
     assert.deepEqual(paths, [
       '/api/varlighter/accounts?trades=50&funding=50&points=0&live=0',
       '/api/varlighter/accounts?trades=12&funding=0&points=30&live=1',
@@ -149,6 +150,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/lead?compact=0',
       '/api/varlighter/lead/analyze?symbol=NVDA&leadSource=binance_equity&from=1000&to=2000&events=15&series=10',
       '/api/varlighter/order-bench',
+      '/api/varlighter/scalp',
     ]);
   } finally { await p.close(); }
 });

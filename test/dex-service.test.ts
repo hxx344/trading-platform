@@ -8,12 +8,12 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createExecutorServer } from '../src/http.ts';
-import { DexOutcomeUnknown, createDexClient, type DexClient, type DexPageRequest } from '../src/dex/ipc.ts';
+import { DexOutcomeUnknown, createDexClient, pageTimeoutMs, type DexClient, type DexPageRequest } from '../src/dex/ipc.ts';
 import { DEX_CRASH_REPORT_MS, startDex } from '../src/dex/main.ts';
 import { CRASH_FILE } from '../src/crash-guard.ts';
 import { createDexLink } from '../src/service/dex.ts';
 import { DB_FILE, KEEP_BACKUPS, exportDb, importDb, tableCounts } from '../src/dex/move-db.ts';
-import { DEX_PATH, DEX_PROTOCOL, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
+import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { createHarness } from './harness.ts';
@@ -110,6 +110,15 @@ test('POST 发出后应答丢失：写操作结果未知，回测返回 504，�
   await assert.rejects(client.page({ method: 'POST', path: 'settings', query: [], body: {} }), DexOutcomeUnknown);
   assert.equal((await client.page({ method: 'POST', path: 'backtest', query: [], body: {} })).status, 504);
   assert.equal((await client.page({ method: 'GET', path: 'state', query: [] })).status, 503);
+
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'scalp/config' }), DEX_AGENT_CHECK_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'live/settings' }), DEX_AGENT_CHECK_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'live/keys' }), DEX_AGENT_CHECK_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'pair-mode' }), DEX_AGENT_CHECK_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'arb/config' }), DEX_AGENT_CHECK_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'backtest' }), DEX_BACKTEST_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'arb/backtest' }), DEX_BACKTEST_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'GET', path: 'scalp' }), DEX_READ_TIMEOUT_MS);
 });
 
 function makeDb(dir: string, rows: number): void {

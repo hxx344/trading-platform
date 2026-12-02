@@ -234,8 +234,12 @@ export interface LiveDeps {
   onOrderSent?: (info: { venue: LiveVenue; address: string; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
   onEntropyFill?: () => void;
-  /** 外部开仓阻塞检查（如对应场所标的正在下单测速或存在未核对测速异常，L039/L205）。 */
+  /** 外部开仓阻塞检查（如对应场所标的正在下单测速或单边剥头皮占用，L039/L205）。 */
   externalBlock?: (venue: LiveVenue, symbol: string) => { reason: string; attention: boolean } | null;
+  /** 同一 Entropy 账户下其他实盘引擎（如单边剥头皮）在某合约上的预期净持仓（只记本引擎之外，防重复递归）。 */
+  otherExpectedEntropy?: (symbol: string) => number;
+  /** 同一 Entropy 账户下其他实盘引擎在 readAt 之后尚未被账户快照反映的已占保证金。 */
+  otherCommittedEntropy?: (readAt: number) => number;
 }
 export class LiveError extends Error { readonly code: string; readonly status: number; constructor(code: string, message: string, status = 400) { super(message); this.code = code; this.status = status; } }
 
@@ -958,11 +962,14 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const orderOf = (pending: PendingOrder, info: LegInfo): VenueOrder => ({ market: info.market, side: pending.side, qty: pending.qty, limit: pending.limit, reduceOnly: pending.reduceOnly, clientId: pending.clientId, verifyIdentity: true });
 
-  /** 记录里（不含这笔在途的单）某场所某代码应有的带符号持仓。 */
-  function expected(venue: LiveVenue, symbol: string): number {
+  /** 记录里（不含这笔在途的单）某场所某代码应有的带符号持仓（仅本执行器）。 */
+  function selfExpected(venue: LiveVenue, symbol: string): number {
     let total = 0;
     for (const position of active.values()) for (const leg of [position.a, position.b]) if (leg.venue === venue && leg.symbol === symbol) total += (leg.side === 'buy' ? 1 : -1) * remainingOf(leg);
     return total;
+  }
+  function expected(venue: LiveVenue, symbol: string): number {
+    return selfExpected(venue, symbol) + (venue === 'entropy' ? deps.otherExpectedEntropy?.(symbol) ?? 0 : 0);
   }
   const actual = (snapshot: AccountSnapshot, symbol: string) => snapshot.positions.filter(item => item.symbol === symbol).reduce((sum, item) => sum + item.size, 0);
 
@@ -1421,8 +1428,8 @@ export function createLiveTrader(deps: LiveDeps) {
     if (++mismatchStreak >= 2) halt(`账户持仓与实盘记录对不上：${[...new Set(problems)].join('；')}`);
   }
 
-  /** 定时账户读数尚未反映到的已占用保证金（仍在开仓中或该场所开仓腿确认晚于/不早于读数时刻，按开仓时倍率折算）。 */
-  function committedSinceRead(venue: LiveVenue, readAt: number, draft?: LivePosition): number {
+  /** 本执行器在定时账户读数尚未反映到的已占用保证金。 */
+  function selfCommittedSinceRead(venue: LiveVenue, readAt: number, draft?: LivePosition): number {
     let used = 0;
     for (const position of active.values()) {
       if (position === draft || position.a.venue !== venue && position.b.venue !== venue) continue;
@@ -1439,6 +1446,9 @@ export function createLiveTrader(deps: LiveDeps) {
       if (Number.isFinite(usd) && usd > 0) used += usd / lev;
     }
     return used;
+  }
+  function committedSinceRead(venue: LiveVenue, readAt: number, draft?: LivePosition): number {
+    return selfCommittedSinceRead(venue, readAt, draft) + (venue === 'entropy' ? deps.otherCommittedEntropy?.(readAt) ?? 0 : 0);
   }
 
   const isSeparateHlMode = (mode: string | null | undefined) => mode === 'default' || mode === 'disabled';
@@ -1988,6 +1998,17 @@ export function createLiveTrader(deps: LiveDeps) {
     },
     /** 某场所的凭据能否移除：还有持仓用着就不能（移除 Entropy 凭据时同时拦截未平的 XYZ 持仓）。 */
     venueInUse: (venue: KeyVenue | LiveVenue) => [...active.values()].some(position => position.a.venue === venue || position.b.venue === venue || keyVenueOf(position.a.venue) === venue || keyVenueOf(position.b.venue) === venue),
+    expectedEntropy: (symbol: string) => {
+      const coin = /^io:/i.test(symbol) ? symbol : hyperliquidCoinOf('entropy', symbol);
+      return selfExpected('entropy', coin);
+    },
+    committedEntropy: (readAt: number) => {
+      let used = selfCommittedSinceRead('entropy', readAt);
+      if (deps.account('entropy')?.snapshot.accountMode === 'unifiedAccount') {
+        used += selfCommittedSinceRead('xyz', readAt);
+      }
+      return used;
+    },
     view() {
       const time = now(), today = dayStart(time);
       if (skipStats.day !== today) skipStats = { day: today, total: 0, byReason: {} };

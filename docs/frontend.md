@@ -1025,3 +1025,11 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - 本地预览：`pnpm build:web; node scripts/dev-settings.ts [--port 4736]`（替身助手，CrossEx 恒为忙，用来看拒绝提示）。
 
 **验证**：无头浏览器 1280 与 390 宽度，见 [module-switch.md](module-switch.md) 第 6 节。
+
+## DEX 价差：Entropy 单边剥头皮实盘页签（v0.157.0，R3，回滚版本 v0.156.0）
+
+- **布局与交互（`VarLighterScalp.tsx` / `varlighter-scalp-form.ts` / `VarLighterDetail.tsx` / `varlighter-form.ts` / `varlighter.css` / `route-parse.ts`）**：
+  - 在 DEX 价差子导航新增「单边剥头皮」（`#/varlighter/scalp`，仅在存在双实时流 Entropy 配对或剥头皮历史数据时展示；同时在 `VarLighterDetail.tsx` 提供 5 套预设参数一键带入及回测联动）。
+  - 页签包含顶部汇总 `.vl-metrics` 栅格（实盘开关/暂停态、当日净盈亏与累计汇总、在途持仓数与保证金占额、全链路发单平均预检/提交延时）、全局开关与风控限额栏、5 套调优预设卡片（「应用到选中标的」）、左侧可搜索配对列表（含孤儿异常配对移除入口与「自定义」徽标）+ 右侧独立参数编辑器（同 Entropy 合约并发启用即时警告，已修改草稿同步后台新增候选配对但不覆盖手改字段）、在途/卡住持仓处置区（手动「平仓」、需输入 `DISMISS` 的人工结清、`halt` 状态恢复确认）、按配对收益排行、去重后的成交及全链路延时遥测表，以及 2 子元素事件日志 `.vl-events li`。
+  - 统一定位 `VARLIGHTER_AGENT_CHECK_TIMEOUT_MS = 30_000`（高过后端 20s 代理校验与 IPC 25s 超时），并应用于 `VarLighterScalp.tsx`、`VarLighterLive.tsx`、`VarLighterDetail.tsx`、`VarLighterPage.tsx` 与 `VarLighterArb.tsx` 的全部 5 个代理核验写接口；无内联 `style=`，遵循严格 CSP，`.vl-page .vl-toolbar .vl-search` 在桌面端保持 `min-width: 210px` 并在窄屏 `<=650px` 回落 `min-width: 0`。
+- **浏览器与构建验收**：在本地预览后端（`node scripts/dev-varlighter.ts --port 4742/4743/4744`）于 `1280×900` 与 `390×844` 双视口完成三轮实测（最终 `cf4eba5` 截图见 `289543f8`）：验证 `.vl-metrics` 桌面 4 列/移动 2×2 栅格、`.vl-events li` 单行左右排版、去重遥测 `"共 3 笔"`（`16.3 / 16.3`）、预设应用与自定义徽标切换、键盘焦点可见性、零内联 `style=`、零 console/pageerror/CSP 错误与两宽度零整页横向溢出；在补充 5 处 `30s` 超时常量、`.vl-search` 选择器权重与变基合入 `origin/main`（`39baa12`）后，已重新通过 `pnpm check` 与 `pnpm build:web`（`2170 modules`，`674ms`），未为纯超时与选择器权重小改重拍浏览器截图。

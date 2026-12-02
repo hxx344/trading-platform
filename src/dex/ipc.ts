@@ -1,12 +1,19 @@
 // 执行服务连 DEX 价差服务的客户端（docs/dexspread.md 第 11.2 节）。只导入协议，不导入 src/varlighter/**（11.3 的打包断言）。
 import { request, type IncomingMessage } from 'node:http';
 import { anySignal } from '../any-signal.mjs';
-import { DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DexError,
+import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DexError,
   type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
 
 export { DEX_PROTOCOL } from './protocol.ts';
 export type { DexAccountsState, DexPageAnswer, DexPageRequest, DexStatus, DexTokenPush } from './protocol.ts';
+
+const DEX_AGENT_CHECK_PATHS = new Set(['scalp/config', 'live/settings', 'live/keys', 'pair-mode', 'arb/config']);
+export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): number {
+  if (input.method !== 'POST') return DEX_READ_TIMEOUT_MS;
+  if (input.path === 'backtest' || input.path === 'arb/backtest') return DEX_BACKTEST_TIMEOUT_MS;
+  return DEX_AGENT_CHECK_PATHS.has(input.path) ? DEX_AGENT_CHECK_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
+}
 
 /** POST 已经发到 DEX、应答丢了或超时：结果未知，调用方断开浏览器连接，不重试（L204）。 */
 export class DexOutcomeUnknown extends Error {}
@@ -89,7 +96,7 @@ export function createDexClient(socketPath: string): DexClient {
       if (!compatible) return { status: 503, body: { code: 'dex_unavailable', message: 'DEX 价差服务版本与执行服务不匹配' } };
       const body = Buffer.from(JSON.stringify(input));
       if (body.length > DEX_INPUT_LIMIT) return { status: 413, body: { code: 'body_too_large', message: '请求体过大' } };
-      const timeout = input.method === 'POST' && (input.path === 'backtest' || input.path === 'arb/backtest') ? DEX_BACKTEST_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
+      const timeout = pageTimeoutMs(input);
       const state = { sent: false };
       try {
         const { res, body: answer } = await exchange(socketPath, DEX_PATH + 'page', body, anySignal([stopped.signal, signal], timeout), state);

@@ -331,7 +331,7 @@ test('overview simple view: entry progress, sell and buy venues, stored mode', (
 });
 
 test('accounts tab helpers: route, filters, series selection and formatting', () => {
-  assert.deepEqual(VARLIGHTER_TABS.map(item => item.id), ['overview', 'arb', 'detail', 'accounts', 'ready', 'lead', 'order-bench']);
+  assert.deepEqual(VARLIGHTER_TABS.map(item => item.id), ['overview', 'arb', 'scalp', 'detail', 'accounts', 'ready', 'lead', 'order-bench']);
   assert.deepEqual(ACCOUNT_VENUE_FILTERS.map(item => item.id), ['all', 'lighter', 'rh', 'entropy', 'xyz']);
   assert.equal(varLighterHref('accounts'), '#/varlighter/accounts');
   assert.deepEqual(parseRoute('#/varlighter/accounts'), { page: 'varlighter', tab: 'accounts', symbol: null });

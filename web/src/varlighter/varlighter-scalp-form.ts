@@ -1,0 +1,400 @@
+// 单边剥头皮实盘页（docs/dexspread.md 第 45 节）不依赖 DOM 的表单与统计工具。
+// 与 src/varlighter/scalp.ts 镜像相同的预设与参数范围（页面只 import type，数值一致性由 web/test/varlighter-scalp-form.test.mjs 断言）。
+import type { VenueId } from '../../../src/varlighter/model.ts';
+import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
+import type { ScalpCandidateView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView } from '../../../src/varlighter/views.ts';
+
+export const SCALP_PATH = '/api/varlighter/scalp';
+
+export const SCALP_PRESETS: readonly ScalpPreset[] = [
+  {
+    id: 'sndk_balanced',
+    name: '高波稳健反手',
+    tagline: '推荐 lighter:SNDK · 1000ms / 8bp / 反手 / 限价2bp',
+    recommendedFor: ['lighter:SNDK|entropy:SNDK'],
+    note: '72h 实测 700ms 延迟下 188 笔 +$240.9（均笔 +12.8±3.2 bps，去 Top5 +$161.8），实盘名义 $500 控制穿档。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'sndk_impulse',
+    name: '短窗强脉冲',
+    tagline: '高波短窗高均笔 · 500ms / 10bp / 反手 / 限价1.5bp',
+    recommendedFor: ['lighter:SNDK|entropy:SNDK'],
+    note: '500ms 短窗过滤慢跟随噪音，700ms 实测均笔 18–23 bps，在 650–800ms 延迟区间均稳健盈利。',
+    params: { triggerBps: 10, exitBps: 10, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'rh_strict',
+    name: '严跟价过滤',
+    tagline: '推荐 rh:SNDK · 1000ms / 8bp / 反手 / 跟价比例0.2',
+    recommendedFor: ['rh:SNDK|entropy:SNDK'],
+    note: '将 followShare 收紧至 0.2 过滤宽点差领先腿假信号，rh:SNDK 均笔由 +4.9 提升至 +14.1 bps。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 1.5, followShare: 0.2, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'nvda_short_flip',
+    name: '低点差急动',
+    tagline: '推荐 lighter:NVDA · 500ms / 8bp / 反手 / 限价1.5bp',
+    recommendedFor: ['lighter:NVDA|entropy:NVDA'],
+    note: '适配 NVDA 窄点差与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'nvda_conservative_rev',
+    name: '保守反向试跑',
+    tagline: '推荐 rh:NVDA / 新标的小额试跑 · 500ms / 6bp / 只平不反手',
+    recommendedFor: ['rh:NVDA|entropy:NVDA'],
+    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，rh:NVDA 均笔 +9.9 bps（t=3.7，回撤 $5）。',
+    params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
+  },
+];
+
+export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
+
+export const DEFAULT_SCALP_LIVE_LIMITS: ScalpLiveLimits = {
+  maxOpen: 1,
+  maxNotionalUsd: 1_000,
+  dailyLossUsd: 20,
+  maxQuoteAgeSec: 10,
+  maxConsecutiveErrors: 3,
+  requireGrowthMode: true,
+};
+
+export const SCALP_LIVE_LIMIT_RANGES: Record<Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>, readonly [min: number, max: number, integer: boolean, label: string]> = {
+  maxOpen: [1, 20, true, '同时持有上限（笔）'],
+  maxNotionalUsd: [10, 500_000, false, '剥头皮总名义上限（美元）'],
+  dailyLossUsd: [1, 100_000, false, '当日亏损上限（美元）'],
+  maxQuoteAgeSec: [1, 60, false, '盘口有效期（秒）'],
+  maxConsecutiveErrors: [1, 20, true, '连续异常暂停阈值（次）'],
+};
+
+export type ScalpPairNumericKey = Exclude<keyof ScalpLivePairParams, 'enabled' | 'presetId' | 'exit'>;
+export const SCALP_LIVE_PAIR_RANGES: Record<ScalpPairNumericKey, readonly [min: number, max: number, integer: boolean, label: string]> = {
+  triggerBps: [0.5, 200, false, '开仓阈值（基点）'],
+  exitBps: [0.5, 200, false, '平仓阈值（基点）'],
+  windowMs: [100, 10_000, true, '判断窗口（毫秒）'],
+  limitBps: [0, 100, false, '限价余量（基点）'],
+  followShare: [0, 1, false, '已跟上比例'],
+  maxHoldSec: [1, 86_400, true, '最长持有（秒）'],
+  notionalUsd: [10, 100_000, false, '单笔名义金额（美元）'],
+  closeSlippageBps: [1, 300, false, '平仓保护滑点（基点）'],
+  cooldownSec: [0, 3_600, true, '冷却时长（秒）'],
+};
+
+export const SCALP_EXIT_SHORT: Record<ScalpExit, string> = {
+  flip: '反手',
+  mirror: '条件平',
+  reverse: '反向平',
+  hold: '持有到期',
+};
+
+export const SCALP_LIVE_REASON_LABELS: Record<string, string> = {
+  reverse: '反向触发平仓',
+  flip: '反手换边',
+  timeout: '最长持有到时',
+  manual: '人工平仓',
+  dismissed: '人工结清',
+  not_filled: '未成交',
+};
+
+export const scalpReasonLabel = (reason: string): string => SCALP_LIVE_REASON_LABELS[reason] ?? reason;
+
+export const SCALP_LIVE_STATE_LABELS: Record<'opening' | 'open' | 'closing' | 'stuck', string> = {
+  opening: '开仓中',
+  open: '持仓中',
+  closing: '平仓中',
+  stuck: '需人工处理',
+};
+
+export type ScalpLimitsForm = Record<Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>, string> & { requireGrowthMode: boolean };
+export type ScalpPairForm = Record<ScalpPairNumericKey, string> & {
+  enabled: boolean;
+  presetId: ScalpPresetId | 'custom' | null;
+  exit: ScalpExit;
+};
+export interface ScalpConfigForm {
+  on: boolean;
+  limits: ScalpLimitsForm;
+  pairs: Record<string, ScalpPairForm>;
+}
+
+const LEG_RE = /^(var|rh|lighter|entropy|xyz):([A-Za-z0-9._-]{1,24})$/;
+export function parseScalpClientPair(key: string): { leadVenue: VenueId; leadSymbol: string; entropySymbol: string } | null {
+  const [body = ''] = key.split('@');
+  const [rawA, rawB] = body.split('|');
+  const a = rawA ? LEG_RE.exec(rawA) : null;
+  const b = rawB ? LEG_RE.exec(rawB) : null;
+  if (!a || !b) return null;
+  const va = a[1] as VenueId, vb = b[1] as VenueId;
+  if ((va === 'entropy') === (vb === 'entropy')) return null;
+  const leadVenue = va === 'entropy' ? vb : va;
+  if (leadVenue === 'var') return null;
+  const leadSymbol = va === 'entropy' ? b[2]! : a[2]!;
+  const entropySymbol = va === 'entropy' ? a[2]! : b[2]!;
+  return { leadVenue, leadSymbol, entropySymbol };
+}
+
+export function recommendedScalpPresetId(key: string): ScalpPresetId {
+  const exact = SCALP_PRESETS.find(p => p.recommendedFor.includes(key));
+  if (exact) return exact.id;
+  const parsed = parseScalpClientPair(key);
+  if (parsed) {
+    if (parsed.entropySymbol === 'SNDK') return parsed.leadVenue === 'rh' ? 'rh_strict' : 'sndk_balanced';
+    if (parsed.entropySymbol === 'NVDA') return parsed.leadVenue === 'lighter' ? 'nvda_short_flip' : 'nvda_conservative_rev';
+  }
+  return 'nvda_conservative_rev';
+}
+
+export function defaultScalpPairForm(key: string, enabled = false): ScalpPairForm {
+  const preset = SCALP_PRESET_MAP.get(recommendedScalpPresetId(key))!;
+  return pairParamsToForm({ enabled, presetId: preset.id, ...preset.params });
+}
+
+export function pairParamsToForm(params: ScalpLivePairParams): ScalpPairForm {
+  return {
+    enabled: params.enabled,
+    presetId: params.presetId,
+    exit: params.exit,
+    triggerBps: String(params.triggerBps),
+    exitBps: String(params.exitBps),
+    windowMs: String(params.windowMs),
+    limitBps: String(params.limitBps),
+    followShare: String(params.followShare),
+    maxHoldSec: String(params.maxHoldSec),
+    notionalUsd: String(params.notionalUsd),
+    closeSlippageBps: String(params.closeSlippageBps),
+    cooldownSec: String(params.cooldownSec),
+  };
+}
+
+export function applyPresetToPairForm(current: ScalpPairForm, presetId: ScalpPresetId): ScalpPairForm {
+  const preset = SCALP_PRESET_MAP.get(presetId);
+  if (!preset) return current;
+  return pairParamsToForm({ enabled: current.enabled, presetId, ...preset.params });
+}
+
+export function detectMatchingPresetId(form: ScalpPairForm): ScalpPresetId | 'custom' {
+  for (const preset of SCALP_PRESETS) {
+    const p = preset.params;
+    if (
+      form.exit === p.exit
+      && Number(form.triggerBps) === p.triggerBps
+      && Number(form.exitBps) === p.exitBps
+      && Number(form.windowMs) === p.windowMs
+      && Number(form.limitBps) === p.limitBps
+      && Number(form.followShare) === p.followShare
+      && Number(form.maxHoldSec) === p.maxHoldSec
+      && Number(form.notionalUsd) === p.notionalUsd
+      && Number(form.closeSlippageBps) === p.closeSlippageBps
+      && Number(form.cooldownSec) === p.cooldownSec
+    ) {
+      return preset.id;
+    }
+  }
+  return 'custom';
+}
+
+export function limitsToForm(limits: ScalpLiveLimits): ScalpLimitsForm {
+  return {
+    maxOpen: String(limits.maxOpen),
+    maxNotionalUsd: String(limits.maxNotionalUsd),
+    dailyLossUsd: String(limits.dailyLossUsd),
+    maxQuoteAgeSec: String(limits.maxQuoteAgeSec),
+    maxConsecutiveErrors: String(limits.maxConsecutiveErrors),
+    requireGrowthMode: limits.requireGrowthMode,
+  };
+}
+
+export function scalpConfigToForm(cfg: ScalpLiveConfig, candidates: readonly ScalpCandidateView[]): ScalpConfigForm {
+  const pairs: Record<string, ScalpPairForm> = {};
+  for (const cand of candidates) {
+    pairs[cand.pairKey] = pairParamsToForm(cfg.pairs[cand.pairKey] ?? cand.config);
+  }
+  for (const [key, val] of Object.entries(cfg.pairs)) {
+    if (!(key in pairs)) pairs[key] = pairParamsToForm(val);
+  }
+  return { on: cfg.on, limits: limitsToForm(cfg.limits), pairs };
+}
+
+function readNum(raw: string, [min, max, integer, label]: readonly [number, number, boolean, string], prefix = ''): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: `${prefix}${label}不能为空` };
+  const val = Number(trimmed);
+  if (!Number.isFinite(val) || (integer && !Number.isInteger(val)) || val < min || val > max) {
+    return { ok: false, error: `${prefix}${label}须在 ${min} 到 ${max} 之间${integer ? '（整数）' : ''}` };
+  }
+  return { ok: true, value: val };
+}
+
+export function findDuplicateEntropyContracts(form: ScalpConfigForm, candidates: readonly ScalpCandidateView[]): Map<string, string> {
+  const seen = new Map<string, string>();
+  const duplicates = new Map<string, string>();
+  for (const [pairKey, pairForm] of Object.entries(form.pairs)) {
+    if (!pairForm.enabled) continue;
+    const cand = candidates.find(c => c.pairKey === pairKey);
+    const parsed = parseScalpClientPair(pairKey);
+    const contract = (cand?.entropy.symbol ?? parsed?.entropySymbol ?? pairKey).toUpperCase();
+    const first = seen.get(contract);
+    if (first) {
+      duplicates.set(pairKey, first);
+      if (!duplicates.has(first)) duplicates.set(first, pairKey);
+    } else {
+      seen.set(contract, pairKey);
+    }
+  }
+  return duplicates;
+}
+
+export function orphanScalpPairs(form: ScalpConfigForm, candidates: readonly ScalpCandidateView[]): { pairKey: string; form: ScalpPairForm }[] {
+  const known = new Set(candidates.map(c => c.pairKey));
+  return Object.entries(form.pairs)
+    .filter(([key]) => !known.has(key))
+    .map(([pairKey, pf]) => ({ pairKey, form: pf }));
+}
+
+export function parseScalpConfigForm(form: ScalpConfigForm, candidates: readonly ScalpCandidateView[]): { ok: true; value: ScalpLiveConfig } | { ok: false; error: string } {
+  const limOut = { requireGrowthMode: form.limits.requireGrowthMode } as Record<string, unknown>;
+  for (const [field, range] of Object.entries(SCALP_LIVE_LIMIT_RANGES) as [Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>, readonly [number, number, boolean, string]][]) {
+    const res = readNum(form.limits[field], range);
+    if (!res.ok) return res;
+    limOut[field] = res.value;
+  }
+
+  const dups = findDuplicateEntropyContracts(form, candidates);
+  if (dups.size > 0) {
+    const [pairA, pairB] = dups.entries().next().value!;
+    return { ok: false, error: `同一 Entropy 合约最多启用一个领先源，当前冲突：${pairA} 与 ${pairB}` };
+  }
+
+  const candByKey = new Map(candidates.map(c => [c.pairKey, c]));
+  const pairsOut: Record<string, ScalpLivePairParams> = {};
+  for (const [key, pairForm] of Object.entries(form.pairs)) {
+    const cand = candByKey.get(key);
+    if (pairForm.enabled) {
+      if (!cand) return { ok: false, error: `${key} 不在当前可用目录中，请先停用或移除后再保存` };
+      if (cand.conflict && (form.on || cand.conflict.includes('还有持仓'))) {
+        return { ok: false, error: `${key} 与双腿实盘冲突：${cand.conflict}` };
+      }
+    }
+    const nums = {} as Record<ScalpPairNumericKey, number>;
+    for (const [field, range] of Object.entries(SCALP_LIVE_PAIR_RANGES) as [ScalpPairNumericKey, readonly [number, number, boolean, string]][]) {
+      const res = readNum(pairForm[field], range, `${key} `);
+      if (!res.ok) return res;
+      nums[field] = res.value;
+    }
+    pairsOut[key] = {
+      enabled: pairForm.enabled,
+      presetId: detectMatchingPresetId(pairForm),
+      exit: pairForm.exit,
+      ...nums,
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      on: form.on,
+      limits: limOut as unknown as ScalpLiveLimits,
+      pairs: pairsOut,
+    },
+  };
+}
+
+export function sameScalpConfigForm(a: ScalpConfigForm, b: ScalpConfigForm): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export interface ScalpDraftState {
+  serverText: string;
+  base: ScalpConfigForm;
+  form: ScalpConfigForm;
+  diverged: boolean;
+}
+
+export function mergeServerIntoDraft(prev: ScalpDraftState | null, serverCfg: ScalpLiveConfig, candidates: readonly ScalpCandidateView[]): ScalpDraftState {
+  const serverText = JSON.stringify(serverCfg);
+  const nextBase = scalpConfigToForm(serverCfg, candidates);
+  if (!prev) return { serverText, base: nextBase, form: nextBase, diverged: false };
+  if (prev.serverText === serverText) {
+    const missingInForm = candidates.some(c => !(c.pairKey in prev.form.pairs));
+    const missingInBase = candidates.some(c => !(c.pairKey in prev.base.pairs));
+    if (!missingInForm && !missingInBase) return prev;
+    const basePairs = { ...prev.base.pairs };
+    const formPairs = { ...prev.form.pairs };
+    for (const cand of candidates) {
+      if (!(cand.pairKey in basePairs)) basePairs[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
+      if (!(cand.pairKey in formPairs)) formPairs[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
+    }
+    return {
+      serverText,
+      base: { ...prev.base, pairs: basePairs },
+      form: { ...prev.form, pairs: formPairs },
+      diverged: prev.diverged,
+    };
+  }
+  const dirty = !sameScalpConfigForm(prev.form, prev.base);
+  const formPairs = { ...prev.form.pairs };
+  for (const cand of candidates) {
+    if (!(cand.pairKey in formPairs)) formPairs[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
+  }
+  return {
+    serverText,
+    base: nextBase,
+    form: dirty ? { ...prev.form, pairs: formPairs } : nextBase,
+    diverged: dirty,
+  };
+}
+
+export function scalpEnableConfirmText(next: ScalpLiveConfig): string | null {
+  if (!next.on) return null;
+  const enabled = Object.entries(next.pairs).filter(([, cfg]) => cfg.enabled);
+  if (!enabled.length) return null;
+  const summary = enabled.map(([key, cfg]) => `${key}（${SCALP_EXIT_SHORT[cfg.exit]} · $${cfg.notionalUsd}）`).join('、');
+  return `确认开启 Entropy 单边剥头皮实盘？将在领先腿推价时按设置自动在 Entropy 发真实订单：\n已启用配对：${summary}\n总名义上限：$${next.limits.maxNotionalUsd}，日亏上限：$${next.limits.dailyLossUsd}`;
+}
+
+export function summarizeOrderLatency(view: ScalpLiveView): {
+  sent: number;
+  filled: number;
+  p50TotalMs: number | null;
+  p90TotalMs: number | null;
+  avgSlippageBps: number | null;
+  recentOrders: { pairKey: string; order: ScalpLiveOrder }[];
+} {
+  const byKey = new Map<string, { pairKey: string; order: ScalpLiveOrder }>();
+  const addOrder = (pairKey: string, order: ScalpLiveOrder) => {
+    const k = `${pairKey}:${order.clientId}`;
+    const existing = byKey.get(k);
+    if (!existing) {
+      byKey.set(k, { pairKey, order: { ...order } });
+      return;
+    }
+    // 同一 clientId 的 flip 单会同时挂在前一笔平仓与后一笔新仓下，遥测按交易所实单去重并累加数量。
+    existing.order = {
+      ...existing.order,
+      qty: existing.order.qty + order.qty,
+      filledQty: existing.order.filledQty + order.filledQty,
+    };
+  };
+  for (const pos of view.positions) {
+    for (const order of pos.orders) addOrder(pos.pairKey, order);
+  }
+  for (const trade of view.trades) {
+    for (const order of trade.orders) addOrder(trade.pairKey, order);
+  }
+  const orders = [...byKey.values()].sort((a, b) => b.order.sentAt - a.order.sentAt);
+  const totals = orders.map(item => item.order.totalMs ?? (item.order.confirmAt - item.order.sentAt)).filter(ms => Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
+  const quantile = (q: number) => totals.length ? totals[Math.min(totals.length - 1, Math.round((totals.length - 1) * q))]! : null;
+  const slips = orders.map(item => item.order.slippageBps).filter((v): v is number => v !== null && Number.isFinite(v));
+  const filled = orders.filter(item => item.order.filledQty > 0).length;
+  return {
+    sent: orders.length,
+    filled,
+    p50TotalMs: quantile(0.5),
+    p90TotalMs: quantile(0.9),
+    avgSlippageBps: slips.length ? slips.reduce((s, v) => s + v, 0) / slips.length : null,
+    recentOrders: orders.slice(0, 40),
+  };
+}
+
+export const activePositionRemaining = (pos: Pick<ScalpLivePosition, 'qty' | 'exitQty'>): number => Math.max(0, pos.qty - pos.exitQty);

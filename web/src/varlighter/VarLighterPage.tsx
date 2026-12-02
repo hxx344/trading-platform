@@ -18,8 +18,9 @@ import { VarLighterDetail } from './VarLighterDetail.tsx';
 import { VarLighterLead } from './VarLighterLead.tsx';
 import { VarLighterOrderBench } from './VarLighterOrderBench.tsx';
 import { VarLighterReady } from './VarLighterReady.tsx';
+import { VarLighterScalp } from './VarLighterScalp.tsx';
 import {
-  IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_MODES, OVERVIEW_MODE_KEY, REGIME_LABELS, SIMPLE_SORT_KEYS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, blockedAtEntry, sampleStale, bps, comboShort, gateNote, type GateNote, costBreakdown, directionLabel, directionShort, directionSides, entryProgress, fundingAnnual, isLegacyUnlinked, isVarPair, matchesCombo, matchesQuery, overviewRowMatchesEnabled, pairModeBody, pairModeConfirmOptions, pairStrategyMode, plain,
+  IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_MODES, OVERVIEW_MODE_KEY, REGIME_LABELS, SIMPLE_SORT_KEYS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, blockedAtEntry, sampleStale, bps, comboShort, gateNote, type GateNote, costBreakdown, directionLabel, directionShort, directionSides, entryProgress, fundingAnnual, isLegacyUnlinked, isVarPair, matchesCombo, matchesQuery, overviewRowMatchesEnabled, pairModeBody, pairModeConfirmOptions, pairStrategyMode, plain,
   parseState, readOverviewMode, signal, signedUsd, sortRows, tone, usd, varLighterHref, venueShort, type ComboFilter, type OverviewMode, type PairStrategyMode, type SortKey, type VarLighterTab,
 } from './varlighter-form.ts';
 
@@ -49,7 +50,8 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
         : tab === 'arb' ? <VarLighterArb stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />
-          : tab === 'detail' ? <VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />
+          : tab === 'scalp' ? <VarLighterScalp onStateChanged={live.refresh} onExpired={onExpired} />
+            : tab === 'detail' ? <VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />
             : tab === 'accounts' ? <VarLighterAccounts onExpired={onExpired} />
               : tab === 'lead' ? <VarLighterLead onExpired={onExpired} />
                 : tab === 'order-bench' ? <VarLighterOrderBench onExpired={onExpired} />
@@ -152,6 +154,7 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
             confirmSpec: confirmOpts?.confirmSpec,
             revision: baseRevision,
           }),
+          timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
         });
         await onChanged().catch(() => {});
       },
@@ -225,7 +228,7 @@ function Orphans({ view, rows, write, onChanged }: { view: StateView; rows: Orph
   const label = (row: OrphanRow) => `${row.symbol}（${row.a && row.b ? `${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}` : row.key}）`;
   const disable = (row: OrphanRow) => {
     void write.run(`disable:${row.key}`, async () => {
-      await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, 'off', { revision: view.settings.revision }) });
+      await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, 'off', { revision: view.settings.revision }), timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
       await onChanged().catch(() => {});
     }, () => `${label(row)} 已停用`);
   };

@@ -1778,3 +1778,43 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 - **已运行**：在最终代码（基于 `v0.155.0` `a430a9d`）上通过 `pnpm check`（`tsc -p tsconfig.json && tsc -p web/tsconfig.json`）、`pnpm build:web`（Vite 8.2.2，2168 modules，`412ms`；`web/` 构建后未再改动）及 14 份 DEX/前端相关单测（`test/{dex-orders,dex-live,dex-arb-adaptive,varlighter,dex-spread-hotpath,dex-fast-pipeline,dex-service,dex-hyperliquid,dex-order-bench,agent-proof}.test.ts` 与 `web/test/{varlighter-form,varlighter-arb-form,varlighter-arb-viz,api}.test.mjs`），全部通过（其中 `test/dex-service.test.ts` 在 Windows 下按平台跳过 3 项 Linux SQLite 库锁用例）。两轮独立只读 R3 审查第 2 轮结论为 **`PASS（0 P0 / 0 P1 / 0 代码 P2 / 2 P3）`**，详情见 [2026-12-03-dexspread-revert-guard-slip-unlock.md](reviews/2026-12-03-dexspread-revert-guard-slip-unlock.md)。
 - **未运行**：独立启动本地 dev 服务器的浏览器端截图验收（页面仅放开已有「平仓」按钮对 `closing(revert)` 的布尔可见性并更新 1 条字段提示，由 `canManualClosePosition` 单元测试与 `pnpm build:web` 覆盖）、全仓 `pnpm test`、Linux `install.sh` / `systemd` 与 `test/dex-service.test.ts` 跳过的 3 项库锁用例（交由 GitHub Actions Ubuntu CI 运行），以及线上真实账户升级后实盘成交与滑点表现复测。
+
+## 45. Entropy 单边剥头皮实盘与多标的调优预设（v0.157.0，R3，回滚版本 v0.156.0）
+
+在第 35 节只读逐笔回测的基础上新增 Entropy 单边剥头皮实时实盘执行引擎，允许为不同配对独立配置触发与平仓参数，并内置基于 72 小时实盘逐笔回测调优的 5 套presets，一键应用于对应或相近标的。
+
+### 45.1 分标的配置与 5 套调优预设（[scalp.ts](../src/varlighter/scalp.ts)）
+
+- **配对准入与规范化（`parseScalpPairKey`）**：仅允许一腿为 `entropy`、另一条领先腿为双实时行情流场所（`lighter` / `rh` 等 `isLive` 场所）；排除含 `var` 腿或双 `entropy` 配对。同一 Entropy 标的同一时刻只允许开启 1 个剥头皮配对。
+- **独立参数（`ScalpLivePairParams`）与全局风控限额（`ScalpLiveLimits`）**：
+  - 单配对字段：`enabled`、`presetId`（预设标识或 `'custom'`）、`triggerBps`（0.5–200）、`exitBps`（0.5–200）、`windowMs`（100–10000 ms）、`limitBps`（0–100）、`followShare`（0–1）、`exit`（`hold | reverse | mirror | flip`）、`maxHoldSec`（1–86400 s）、`notionalUsd`（10–100000）、`closeSlippageBps`（1–300）、`cooldownSec`（0–3600 s）。
+  - 全局默认限额（`DEFAULT_SCALP_LIVE_LIMITS`）：`maxOpen = 1`、`maxNotionalUsd = 1000`、`dailyLossUsd = 20`、`maxQuoteAgeSec = 10`、`maxConsecutiveErrors = 3`、`requireGrowthMode = true`。
+- **5 套调优预设（`SCALP_PRESETS` / `recommendedScalpPreset`）**：
+
+  | 预设 ID | 名称 | 推荐标的 | 核心参数（窗 / 触发 / 平仓 / 模式 / 限价 / 跟上比例 / 名义） |
+  | --- | --- | --- | --- |
+  | `sndk_balanced` | 高波稳健反手 | `lighter:SNDK\|entropy:SNDK` | `1000ms / 8bp / 8bp / flip / 2bp / 0.5 / $500` |
+  | `sndk_impulse` | 短窗强脉冲 | `lighter:SNDK\|entropy:SNDK` | `500ms / 10bp / 10bp / flip / 1.5bp / 0.5 / $500` |
+  | `rh_strict` | 严跟价过滤 | `rh:SNDK\|entropy:SNDK` | `1000ms / 8bp / 8bp / flip / 1.5bp / 0.2 / $500` |
+  | `nvda_short_flip` | 低点差急动 | `lighter:NVDA\|entropy:NVDA` | `500ms / 8bp / 8bp / flip / 1.5bp / 0.5 / $500` |
+  | `nvda_conservative_rev` | 保守反向试跑 | `rh:NVDA\|entropy:NVDA` 及通用默认 | `500ms / 6bp / 6bp / reverse / 1.5bp / 0.5 / $300`（最长持仓 `180s`、冷却 `10s`） |
+
+### 45.2 实盘状态机、互斥与资金安全边界（[scalp-live.ts](../src/varlighter/scalp-live.ts) / [engine.ts](../src/varlighter/engine.ts) / [live.ts](../src/varlighter/live.ts)）
+
+- **零表结构迁移持久化**：全部状态保存在既有 `store.state` 的 5 个键（`scalpLiveConfig`、`scalpLiveRuntime`、`scalpLiveActive`、`scalpLiveHistory`、`scalpLiveSummary`）；局部写盘失败只回滚或保留对应脏标记，不覆盖清空其余未落盘的脏键，`persistState()` 与 `drive()` 会补刷恢复。
+- **自编号空间隔离**：单边剥头皮使用独立客户端委托号区间 `SCALP_CLIENT_ID_BASE = 2^45` 到 `2^46 - 1`，与双腿实盘 `liveTrader`（`< 2^45`）及下单测速 `orderBencher`（`2^46 .. 2^48 - 1`）严格不相交，避免跨模块撤单或成交回报混淆。
+- **跨模块双向互斥与共享对账**：
+  - 与双腿实盘（`live/settings`、`pair-mode`、`arb/config`，通过 `applyLiveSettings` 在 `startAgentCheck` 前后双次核验 `assertNoScalpConflictForLive`）、下单测速（`orderBencher`）及 `settings`（组合/自定义移除保护 `scalpActiveKeys`）双向互斥，冲突时返回 `409`（含 `pair_busy`）；同一 Entropy 合约至多允许一个实盘配对运行。
+  - `live.ts` 与 `scalp-live.ts` 分别暴露 `expectedEntropy` / `committedEntropy` 与注入 `otherExpectedEntropy` / `otherCommittedEntropy`，只统计各自引擎持仓与未反映保证金，防止共享同一 Entropy 账户时对账误停机或保证金重复计提；`unifiedAccount` 模式下 `liveTrader.committedEntropy` 同步计入 `xyz` 腿未反映保证金。
+  - 双腿与剥头皮的活跃配对共用有序的行情流、私有 WS 与 `l2Book` 槽位（`updateSettings` 不驱逐活跃剥头皮盘口订阅）；异常停机/卡仓/日亏/下单失败通过已有 `dex-live` 飞书分类上送，自动受 `#/feishu-alerts` 开关管理。
+- **发送前核验、平仓计数与 `503` 事务回滚**：
+  - 开/平/反手（`flip` 按 2× 仓位净反转）全部使用带 `verifyIdentity: true` 与 `beforeSend` 的同步 IOC 下单，`createEntropyTrader` 在 `notSent` 情景下先置 `beforeSendFailed` 并由 `abortUnsent` 回滚状态、释放草稿且不写入误导性的 `onOrderSent` 关联；
+  - `sendCloseOrder` 通过 `beforeCommit`/`rollback` 在写入 `SCALP_LIVE_ACTIVE_KEY` 前清零并原子落盘 `failSince` 与 `closeNotSentTries`，遭遇 `deps.stopped()` 时直接退出而不误累加失败计数；
+  - `manualClose`、`dismiss`（须带 `{ id, confirm: 'DISMISS' }`）与 `resume` 在 `503` 写盘失败时完整回滚内存状态，`dismiss` 通过 `recordClosed(..., { abortOnSaveFail: true })` 保证写盘失败时不发虚假事件、告警或 `onFinished` 回调。
+- **端到端代理核验超时分层**：涉及 Hyperliquid `startAgentCheck` 的 5 个写接口（`scalp/config`、`live/settings`、`live/keys`、`pair-mode`、`arb/config`）统一保持：后端 `REQUEST_TIMEOUT_MS = 20_000`（[engine.ts](../src/varlighter/engine.ts)） < IPC `DEX_AGENT_CHECK_TIMEOUT_MS = 25_000`（[protocol.ts](../src/dex/protocol.ts) / [ipc.ts](../src/dex/ipc.ts) `pageTimeoutMs`） < 前端 `VARLIGHTER_AGENT_CHECK_TIMEOUT_MS = 30_000`（[varlighter-form.ts](../web/src/varlighter/varlighter-form.ts)） < DEX HTTP `150_000` 与控制面转发 `180_000`。
+
+### 45.3 接口、页面与回滚
+
+- **页面与只读/控制接口**：前端页签 `#/varlighter/scalp`（见 [frontend.md](frontend.md)）；执行面路由（[host.ts](../src/dex/host.ts)）开放 `GET /api/varlighter/scalp`（已加入 [read-token.ts](../src/read-token.ts) `portfolio` 范围脱敏白名单及 MCP `varlighter` `view=scalp`）与会话专用 `POST /api/varlighter/scalp/{config,close,dismiss,resume}`（`scalp/config` 在 [http.ts](../src/http.ts) 放宽为 64 KB 请求体）。
+- **回滚版本 `v0.156.0`（`39baa12`）**：未改动 SQLite 表结构或 `config.json`；**降级回 `v0.156.0` 前必须先在 `#/varlighter/scalp` 关闭剥头皮实盘总开关并将所有在途/卡住的单腿持仓平仓或人工结清**，随后即可直接回退版本。
+- **验证与审查**：4 轮独立只读 R3 审查（`5f8f1ae` 基线，R4 结论 `0 P0 / 0 P1`）加上变基至 `39baa12`（`v0.156.0`）后的独立冲突语义复核（结论 `PASS：0 P0 / 0 P1 / 0 代码 P2 / 3 P3`），详见 [2026-12-03-dexspread-scalp-live.md](reviews/2026-12-03-dexspread-scalp-live.md)；线上真实账户待核查事项见 [live-results.md](live-results.md)。

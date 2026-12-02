@@ -22,6 +22,8 @@ import { ENTROPY_COST_SYNC_KEY, accountHashOf } from '../src/varlighter/entropy-
 import { runBacktest } from '../src/varlighter/backtest.ts';
 import { KNOWN_KINDS, REVIEW_KINDS, pairKey, regimeOf, varHourly, type Leg, type LiveVenue, type Sample } from '../src/varlighter/model.ts';
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
+import { DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP } from '../src/varlighter/scalp.ts';
+import { SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_SUMMARY_KEY, type ScalpClosedTrade } from '../src/varlighter/scalp-live.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
@@ -42,7 +44,7 @@ const MARKETS = [
   { symbol: 'TSLA', name: 'Tesla', price: 345, basis: -6, noise: 6, overnight: -10, venues: { rh: { id: 2, offset: 0 }, entropy: { id: 1, offset: -2 } } },
   { symbol: 'NVDA', name: 'NVIDIA', price: 182, basis: 2, noise: 4, overnight: 8, venues: { rh: { id: 3, offset: 0 }, lighter: { id: 110, offset: -3 }, entropy: { id: 2, offset: 2 }, xyz: { id: 1, offset: -1.8 } } },
   { symbol: 'GOLD', name: 'Gold (非 growth 10×演示)', price: 2_650, basis: 4, noise: 5, overnight: 0, venues: { entropy: { id: 4, offset: 0 }, xyz: { id: 2, offset: 1 } } },
-  { symbol: 'SNDK', name: 'Sandisk', price: 61, basis: 8, noise: 7, overnight: 15, venues: { entropy: { id: 3, offset: 0 } } },
+  { symbol: 'SNDK', name: 'Sandisk', price: 61, basis: 8, noise: 7, overnight: 15, venues: { rh: { id: 8, offset: 1.0 }, lighter: { id: 111, offset: 0.5 }, entropy: { id: 3, offset: 0 } } },
   { symbol: 'BTC', name: 'Bitcoin', price: 98_500, basis: 1.5, noise: 2, overnight: 0, venues: { rh: { id: 4, offset: 0 }, lighter: { id: 1, offset: 0.8 } } },
   { symbol: 'ETH', name: 'Ethereum', price: 3_650, basis: -2, noise: 3, overnight: 0, venues: { rh: { id: 5, offset: 0 }, lighter: { id: 0, offset: -1 } } },
   { symbol: 'SOL', name: 'Solana', price: 182, basis: 3, noise: 4, overnight: 0, venues: { lighter: { id: 2, offset: 0 } } },
@@ -166,7 +168,7 @@ const now = Date.now();
   store.addSamples([gone]);
   const settings: Settings = {
     revision: 1, global, symbols: { ...symbols, [gone.symbol]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: ['xyz:NVDA|entropy:NVDA'],
-    combos: ['var|rh', 'var|lighter', 'var|entropy', 'lighter|entropy', 'xyz|entropy'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
+    combos: ['var|rh', 'var|lighter', 'var|entropy', 'rh|entropy', 'lighter|entropy', 'xyz|entropy'], pairs: [{ a: { venue: 'rh', symbol: 'ETH' }, b: { venue: 'lighter', symbol: 'ETH' }, ratio: 1, kind: 'crypto', note: '预览：两条行情流' }],
     auto: ['lighter:NVDA|entropy:NVDA'],
   };
   store.setState(SETTINGS_KEY, settings, now);
@@ -257,6 +259,74 @@ const now = Date.now();
   store.setState(LIVE_EXEC_KEY, DEFAULT_LIVE_EXEC, now);
   store.setState(LIVE_SKIP_STATS_KEY, { day: Math.floor(now / 86_400_000) * 86_400_000, total: 14, byReason: { '实时价差已缩窄': 9, '价格已越过限价': 5 } }, now);
   store.event(now - 3_600_000, 'live', 'lighter:NVDA|entropy:NVDA', '（预览）第二腿没有成交，第一腿已反向平掉，记一次单腿');
+  const sndkBalanced = SCALP_PRESET_MAP.get('sndk_balanced')!;
+  const nvdaRev = SCALP_PRESET_MAP.get('nvda_conservative_rev')!;
+  store.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: false,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: {
+      'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: sndkBalanced.id, ...sndkBalanced.params },
+      'rh:NVDA|entropy:NVDA': { enabled: false, presetId: nvdaRev.id, ...nvdaRev.params },
+    },
+  }, now);
+  const scalpTrades: ScalpClosedTrade[] = [
+    {
+      id: 'preview-scalp-1',
+      pairKey: 'lighter:SNDK|entropy:SNDK',
+      symbol: 'SNDK',
+      leadVenue: 'lighter',
+      entropySymbol: 'io:SNDK',
+      side: 'buy',
+      openedAt: now - 1_800_000,
+      closedAt: now - 1_785_000,
+      qty: 8.2,
+      entryPrice: 61.02,
+      exitPrice: 61.14,
+      notionalUsd: 500.36,
+      grossUsd: 0.984,
+      feesUsd: 0.02,
+      netUsd: 0.964,
+      netBps: 19.27,
+      reason: 'flip',
+      estimated: false,
+      orders: [
+        { role: 'open', side: 'buy', clientId: 2 ** 45 + 1, qty: 8.2, filledQty: 8.2, expectedPrice: 61.01, limitPrice: 61.03, avgPrice: 61.02, slippageBps: 1.64, leadMoveBps: 9.4, signalAt: now - 1_800_720, sentAt: now - 1_800_700, ackAt: now - 1_800_020, confirmAt: now - 1_800_000, confirmSource: 'sync', status: '已成交', prepMs: 3, httpMs: 680, totalMs: 700, submitTransport: 'ws' },
+        { role: 'flip', side: 'sell', clientId: 2 ** 45 + 2, qty: 8.2, filledQty: 8.2, expectedPrice: 61.15, limitPrice: 61.13, avgPrice: 61.14, slippageBps: 1.64, leadMoveBps: -8.6, signalAt: now - 1_785_730, sentAt: now - 1_785_710, ackAt: now - 1_785_010, confirmAt: now - 1_785_000, confirmSource: 'sync', status: '已成交', prepMs: 2, httpMs: 700, totalMs: 710, submitTransport: 'ws' },
+      ],
+    },
+    {
+      id: 'preview-scalp-2',
+      pairKey: 'lighter:SNDK|entropy:SNDK',
+      symbol: 'SNDK',
+      leadVenue: 'lighter',
+      entropySymbol: 'io:SNDK',
+      side: 'sell',
+      openedAt: now - 1_785_000,
+      closedAt: now - 1_760_000,
+      qty: 8.1,
+      entryPrice: 61.14,
+      exitPrice: 61.19,
+      notionalUsd: 495.23,
+      grossUsd: -0.405,
+      feesUsd: 0.02,
+      netUsd: -0.425,
+      netBps: -8.58,
+      reason: 'reverse',
+      estimated: false,
+      orders: [
+        { role: 'flip', side: 'sell', clientId: 2 ** 45 + 2, qty: 8.1, filledQty: 8.1, expectedPrice: 61.15, limitPrice: 61.13, avgPrice: 61.14, slippageBps: 1.64, leadMoveBps: -8.6, signalAt: now - 1_785_730, sentAt: now - 1_785_710, ackAt: now - 1_785_010, confirmAt: now - 1_785_000, confirmSource: 'sync', status: '已成交', prepMs: 2, httpMs: 700, totalMs: 710, submitTransport: 'ws' },
+        { role: 'close', side: 'buy', clientId: 2 ** 45 + 3, qty: 8.1, filledQty: 8.1, expectedPrice: 61.18, limitPrice: 61.36, avgPrice: 61.19, slippageBps: 1.63, leadMoveBps: 0, signalAt: now - 1_760_720, sentAt: now - 1_760_705, ackAt: now - 1_760_010, confirmAt: now - 1_760_000, confirmSource: 'sync', status: '已成交', prepMs: 2, httpMs: 695, totalMs: 705, submitTransport: 'ws' },
+      ],
+    },
+  ];
+  store.setState(SCALP_LIVE_HISTORY_KEY, scalpTrades, now);
+  store.setState(SCALP_LIVE_SUMMARY_KEY, {
+    day: Math.floor(now / 86_400_000) * 86_400_000,
+    dayNetUsd: 0.539,
+    totals: { trades: 2, wins: 1, netUsd: 0.539 },
+    byPair: { 'lighter:SNDK|entropy:SNDK': { pairKey: 'lighter:SNDK|entropy:SNDK', trades: 2, wins: 1, netUsd: 0.539, grossUsd: 0.579, feesUsd: 0.04 } },
+  }, now);
+  store.event(now - 1_760_000, 'scalp', 'lighter:SNDK|entropy:SNDK', '（预览）剥头皮配置与 2 笔示例成交已加载');
   // 预写入近两天的账户权益快照（按 sha256("场所:标识").slice(0,16) 隔离），让账户资产页的权益走势图立即可见。
   const hashOf = (venue: string, id: string) => createHash('sha256').update(`${venue}:${id}`).digest('hex').slice(0, 16);
   const previewHashes = { lighter: hashOf('lighter', '1001'), rh: hashOf('rh', '2002'), entropy: hashOf('entropy', '0x' + 'ab'.repeat(20)), xyz: hashOf('xyz', '0x' + 'ab'.repeat(20)) };

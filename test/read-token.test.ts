@@ -144,6 +144,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/goldoil/market', 'http://x')), false);
     assert.equal((await s.read(token, '/api/goldoil/market')).status, 403);
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/config', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/entropy-cost?from=0&limit=10', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/symbol?symbol=var:AAPL|rh:AAPL&hours=24&points=0', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/lead?compact=1', 'http://x')), true);
@@ -703,7 +705,22 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
                   ? { status: 200, body: { symbol: 'NVDA', eventCount: 1, wallet: ADDRESS } }
                   : req.path === 'order-bench'
                     ? { status: 200, body: { history: [{ status: 'completed', probes: [{ status: '异常 https://e.local/p 10.0.0.5' }] }], active: null, wallet: ADDRESS, accountIndex: 123456, keysProblem: 'http://10.0.0.5/k', venues: [{ venue: 'entropy', venueProblem: 'ws://192.168.0.1/ws' }] } }
-                    : { status: 404, body: { code: 'not_found' } },
+                    : req.path === 'scalp'
+                      ? {
+                        status: 200,
+                        body: {
+                          config: { on: false },
+                          presets: [],
+                          wallet: ADDRESS,
+                          accountHash: HASH,
+                          accountIndex: 123456,
+                          positions: [{ id: 'p1', accountHash: HASH, note: '异常 https://e.local/p 10.0.0.5' }],
+                          trades: [{ id: 't1', pairKey: 'lighter:SNDK|entropy:SNDK', orders: [{ clientId: 1, status: 'ws://192.168.0.1/ws' }] }],
+                          events: [{ id: 1, message: `账户 ${ADDRESS} 触发 http://10.0.0.5/k` }],
+                          candidates: [],
+                        },
+                      }
+                      : { status: 404, body: { code: 'not_found' } },
       },
     },
   });
@@ -712,6 +729,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     const portToken = await vl.generate(['portfolio'], '组合');
     for (const p of [
       '/api/varlighter/live',
+      '/api/varlighter/scalp',
       '/api/varlighter/accounts?trades=5&points=0&live=1',
       '/api/varlighter/entropy-cost?from=0&limit=10',
       '/api/varlighter/lead?compact=1',
@@ -730,6 +748,9 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     }
     assert.equal((await vl.read(portToken, '/api/varlighter/accounts/refresh', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
     assert.equal((await vl.read(portToken, '/api/varlighter/order-bench/start', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+    for (const p of ['/api/varlighter/scalp/config', '/api/varlighter/scalp/close', '/api/varlighter/scalp/dismiss', '/api/varlighter/scalp/resume']) {
+      assert.equal((await vl.read(portToken, p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403, p);
+    }
   } finally { await vl.close(); }
 
   // 真实引擎挂载下：只读令牌读 GET /api/varlighter/lead（含无参数或 compact=0）、accounts?live=1 与 samples 均绝不触发外网请求；页面会话读 lead 则触发。

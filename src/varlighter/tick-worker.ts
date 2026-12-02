@@ -8,8 +8,9 @@ import { hostBinanceFeed } from './recorder.ts';
 import { TICK_MAINTENANCE_MS, createTickWriter, freeBytesOf, openTickStore, type TickAck, type TickBatch, type TickStorageStatus } from './tick-store.ts';
 
 export interface TickWorkerData { tickFile: string }
-export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'refs'; pairs: BinanceRefPair[] } | { type: 'close' };
-export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats } | { type: 'storage'; status: TickStorageStatus };
+export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'refs'; pairs: BinanceRefPair[] } | { type: 'varCursors'; id: number } | { type: 'close' };
+export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats } | { type: 'storage'; status: TickStorageStatus }
+  | { type: 'varCursors'; id: number; cursors: Map<string, number> } | { type: 'varCursors'; id: number; error: string };
 
 const FEED_MS = 1_000;
 const isJob = (data: unknown): data is TickWorkerData => data !== null && typeof data === 'object' && typeof (data as TickWorkerData).tickFile === 'string';
@@ -38,6 +39,11 @@ if (!isMainThread && parentPort && isJob(workerData)) {
     }
   }, FEED_MS);
   port.on('message', (message: TickWorkerRequest) => {
+    if (message.type === 'varCursors') {
+      try { reply({ type: 'varCursors', id: message.id, cursors: store.varCursors() }); }
+      catch (error) { reply({ type: 'varCursors', id: message.id, error: String(error instanceof Error ? error.message : error).slice(0, 200) }); }
+      return;
+    }
     if (message.type === 'batch') { reply({ type: 'ack', ack: writer.write(message.batch) }); return; }
     if (message.type === 'refs') {
       if (!feed && message.pairs.length) {

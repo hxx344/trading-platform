@@ -95,6 +95,14 @@ export function openTickStore(file: string) {
     catch (error) { try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ } legIds.clear(); throw error; }
   };
   return {
+    /** 逐腿按主键取最后一行，供 DEX 进程重启后恢复 Var 源时间游标。 */
+    varCursors(): Map<string, number> {
+      const rows = db.prepare(`SELECT key,
+        (SELECT max(k) FROM ticks WHERE leg = legs.id) AS k FROM legs WHERE key GLOB 'var:*'`).all();
+      const cursors = new Map<string, number>();
+      for (const { key, k } of rows) if (typeof key === 'string' && typeof k === 'number') cursors.set(key.slice(4), Math.floor(k / TICK_SEQ));
+      return cursors;
+    },
     /** 一批一个事务；返回实际写入的行数（主键重复的被忽略）。 */
     appendTicks(rows: readonly TickRow[]): number {
       if (!rows.length) return 0;

@@ -86,7 +86,16 @@ export interface RecordStats {
   /** Binance 合约参考腿（第 36 节）：写入端还没起这条腿、或写入端不带它时没有这一项。 */ binance?: BinanceTickStats;
 }
 /** 写入端：post 返回 false 表示这一批没有交出去（由调用方计入丢弃）。 */
-export interface TickSink { post(batch: TickBatch): boolean; /** 在录的配对（第 36 节）：写入端据此录 Binance 合约参考腿；不带这条腿的写入端没有它。 */ refs?(pairs: readonly BinanceRefPair[]): void; close(graceMs?: number): Promise<void> }
+export interface TickSink {
+  post(batch: TickBatch): boolean;
+  /** 在录的配对（第 36 节），供写入端录 Binance 合约参考腿。 */
+  refs?(pairs: readonly BinanceRefPair[]): void;
+  /** 主循环每秒给退出的参考腿线程一次恢复机会，即使两条 DEX 腿都没有待写行。 */
+  retryRefs?(): void;
+  /** 恢复 Var 源时间；正式服务由持有录制库的线程读取。 */
+  varCursors?(): Promise<Map<string, number>>;
+  close(graceMs?: number): Promise<void>;
+}
 export interface TickSinkHandlers {
   ack(ack: TickAck): void;
   /** 写入端不可用。已在途且不会收到应答的批次只结算一次。 */ lost(reason?: string): void;
@@ -107,6 +116,7 @@ export function directTickSink(file: string, handlers: TickSinkHandlers, now: ()
   const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
   let closed = false, maintainedAt = -Infinity, feed: BinanceTickFeed | null = null;
   return {
+    async varCursors() { return store.varCursors(); },
     post(batch) {
       if (closed) return false;
       const t = now();
@@ -130,6 +140,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
   _binance?: Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'>,
   startWorker = (tickFile: string) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] })): TickSink {
   let worker: Worker | null = null, closed = false, retryAt = -Infinity, closing: Promise<void> | null = null;
+  let cursorRequestId = 0;
   /** 最近一份在录的配对：线程每次启动后先交给它。 */
   let refPairs: readonly BinanceRefPair[] = [];
   const spawn = (): Worker | null => {
@@ -181,6 +192,34 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       const running = worker;
       if (running) { try { running.postMessage({ type: 'refs', pairs: [...pairs] } satisfies TickWorkerRequest); } catch (error) { handlers.log(`varlighter: 逐笔录制的配对没有交给线程：${text(error)}`); } }
       else if (pairs.length) spawn();
+    },
+    retryRefs() {
+      if (!closed && !worker && refPairs.length) spawn();
+    },
+    async varCursors() {
+      const target = !closed && spawn();
+      if (!target) throw new Error('录制线程暂不可用');
+      const id = ++cursorRequestId;
+      return new Promise<Map<string, number>>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          target.off('message', reply);
+          target.off('exit', exited);
+        };
+        const fail = (error: unknown) => { cleanup(); reject(error); };
+        const exited = () => fail(new Error('录制线程已退出'));
+        const reply = (message: TickWorkerReply) => {
+          if (message.type !== 'varCursors' || message.id !== id) return;
+          cleanup();
+          if ('error' in message) reject(new Error(message.error)); else resolve(message.cursors);
+        };
+        const timer = setTimeout(() => fail(new Error('读取 Var 录制游标超时')), 5_000);
+        timer.unref();
+        target.on('message', reply);
+        target.once('exit', exited);
+        try { target.postMessage({ type: 'varCursors', id } satisfies TickWorkerRequest); }
+        catch (error) { fail(error); }
+      });
     },
     close(graceMs = CLOSE_MS) {
       if (closing) return closing;
@@ -363,6 +402,11 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
 
   return {
     enabled: (): boolean => enabled,
+    async varCursors(): Promise<Map<string, number>> {
+      if (!sink || closed || !enabled) throw new Error('录制已停止');
+      if (!sink.varCursors) throw new Error('写入端不能读取 Var 录制游标');
+      return sink.varCursors();
+    },
     /** 运行期切换总开关：同一时间只推进一次写入端启停，保证旧工作线程退出后才启动新线程。 */
     setEnabled(next: boolean, t: number): Promise<void> {
       if (!makeSink || closed) return Promise.resolve();
@@ -459,6 +503,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
       if (!sink || closed || !enabled) return;
       try {
         clock = t;
+        sink.retryRefs?.();
         for (const [key, state] of legs) {
           if (!state.read) continue;
           let top: TopQuote | null = null;

@@ -1,6 +1,6 @@
 # 交易平台的策略、执行与模块重构方案
 
-设计基线为 2026-12-03 的 `v0.158.0`（`6117836`）。下文的进程职责和源码链接描述现状，迁移批次及其验收条件描述待实施工作。
+设计基线为 2026-12-03 的 `v0.158.0`（`6117836`）。第 5 节列出迁移顺序与验收条件，第 7 节记录 A 批已落地的检查及发布基线。
 
 ## 1. 重构要解决的问题
 
@@ -75,7 +75,7 @@ flowchart TB
 
 ## 5. 实施批次与完成条件
 
-以下均为待实施批次。每个子批先固定受影响行为和上一稳定版本，再选相关检查。改变交易资格、凭据、写权、数据库结构或部署激活的子批按 R3 单独审查。[分级与审查规则](code-review.md)
+每个子批先固定受影响行为和上一稳定版本，再选相关检查。A 批的实现见第 7 节。改变交易资格、凭据、写权、数据库结构或部署激活的子批按 R3 单独审查。[分级与审查规则](code-review.md)
 
 | 批次 | 改动范围 | 交付与验收 |
 | --- | --- | --- |
@@ -103,3 +103,35 @@ A 建立发布影响的基线，B1 和 C 的只读样板是第一轮源码交付
 - **按组件说明影响。** 打包时比较四组件的源码指纹，安装时还要核对 Node 运行时、systemd 单元、配置、环境或场所账户文件等实际激活条件。Worker 路径、前端跨目录导入、`localReaders`、`helperOnly` 和 CI 的路径筛选随受影响的入口更新。涉及真实服务激活时复用现有 Linux CI。[安装器](../deploy/install.sh) · [CI 配置](../.github/workflows/ci.yml)
 - **相邻版本可交接。** 涉及 IPC 或持久状态的批次覆盖旧客户端调用新服务、新客户端调用仍被固定在旧版本的服务。验证上一稳定版能读取当前配置、权威账本及未决任务。若旧版无法解释新增状态，先交付兼容读写，或在停止新受理并结清在途任务后执行有条件的回退。已经发生的成交按交易所现场核对，回退程序时保留最新账本。[DEX 迁移与回退用例](../deploy/test-dex-handoff.sh) · [配置兼容实例](module-switch.md)
 - **用新需求验收。** 同一执行方式增加一个触发策略，应只触及策略、必要的状态或配置、一处装配及其测试。新只读模块能在没有交易写入接口的环境运行。新增录制来源能独立验证采集且无需修改下单状态机。每个样板记录实际改动范围、受影响进程和失败时的恢复结果，供下一业务直接复用。
+
+## 7. A 批的依赖与发布基线
+
+本批按 R1 增加测试。运行 `node --test test/architecture.test.ts` 可以单独核对，`pnpm test` 及其 CI 分片会自动收录。检查只解析源码。散列与激活继续使用部署脚本已有的实现。[依赖扫描](../test/architecture-graph.ts) · [边界及例外清单](../test/architecture.test.ts)
+
+### 源码边界
+
+- 文件图涵盖 `src/` 内的 JS/TS 实现，排除声明文件和 CI 生成的 Go 签名器运行库 `wasm_exec.js`。静态值导入、重导出、字面量动态导入和本地 `require` 构成运行边。声明级 `import type`、`export type` 和类型位置的 `import()` 单列。Node 擦除 `import { type T }` 中的名称后仍加载目标模块。非字面量模块加载会报告位置，须先明确目标才能计入检查。
+- 对每个文件检查能够返回该文件的运行边，覆盖自环、已有循环里新增的边及跨越多个模块的新循环。A 批起点有 14 条循环内引用，分别来自资产同步与工作台导入。清单按具体调用方和目标登记原因，消除引用时同时删去相应例外。
+- 基础文件及 `core/`、交易所接入及公共契约、通用执行代码及 `legs/` 依次划定依赖方向。`live/canary.ts` 是组装入口。其余业务目录作为上层，因此增加业务目录也会受到保护。A 批登记 18 条已有反向运行边；类型引用不触发运行时守卫。分层和例外明细以测试清单为准。
+
+### 独立入口和安装时替换
+
+| 类别 | 实际入口及归属 |
+| --- | --- |
+| DEX Worker | `engine.ts` 按 URL 打开或转交 `history-worker`、`arb-history-worker`、`scalp-worker` 和 `replay-worker`。`lead-streams.ts` 使用 `lead-worker`，`lead-runtime-worker.ts` 在新线程加载自身，`recorder.ts` 使用 `tick-worker`。这 7 个入口计入 DEX 源码摘要，跨线程加载单独检查。CI 生成的 WASM 与 Go 运行库也随 DEX 发布。[入口清单](../test/architecture.test.ts) · [打包脚本](../deploy/package.sh) |
+| Python 子脚本 | 资产读取器使用 `scripts/variational-balance.py`，归执行面。Var 传输使用 `scripts/variational-request.py`，执行面包含它，行情与 DEX 组件在传输模块可达时也包含。`import-workbook.py` 是随包分发的手工转换工具。[组件指纹](../deploy/component-digests.mjs) |
+| 本地读取器 | `localReaders` 按“调用文件 → 被读取文件”逐条列出安装后由行情 IPC 替换的边，包含监控、永续价格与资金费历史、CrossEx 深度和资金费等。删边仅作用于已安装执行面对应的调用点；同一文件经其他运行路径到达时仍计入摘要。[完整引用对](../deploy/component-digests.mjs) |
+| 安装、导入和更新 | root 单元实际启动 `service/import-helper.ts` 和 `service/update-helper.ts`，安装器还调用配置助手、探针和 DEX 库交接工具。`helperOnly` 仅排除未知归属文件的兜底纳入；常驻执行面仍使用 `import-channel.ts`，控制面仍使用 `service/update.ts`。控制探针按现有 `src/control/` 规则归控制面。[导入单元](../deploy/trading-platform-import.service) · [更新单元](../deploy/trading-platform-update.service) · [归属清单](../deploy/component-digests.mjs) |
+
+### 四组件的源码摘要与安装激活
+
+打包从四个常驻入口实际加载的模块出发，结合目录兜底、特殊文件与脚本归属，按相对路径、文件字节及 `package.json` 的运行字段计算摘要。包版本号不在这些字段中。安装器先用源码摘要选择组件固定版本，再用运行环境与现场状态决定重启、重载或沿用。[摘要算法](../deploy/component-digests.mjs) · [安装激活](../deploy/install.sh)
+
+| 组件 | 源码入口或特殊归属 | 除源码外的主要激活因素 |
+| --- | --- | --- |
+| `executor` | `src/service/main.ts`，含兜底归属的源码与两个 Var Python 助手 | Node 身份、执行单元、执行环境摘要。另核对当前运行程序和生效配置。 |
+| `control` | `src/control/main.ts`，含控制目录、静态资源加载代码及更新客户端 | Node 身份、单元、监听配置和代理环境。仅当前发布目录变化时可重载页面。 |
+| `market` | `src/market/main.ts` 的可达模块，按归属含 Var 请求助手 | Node 身份、单元和行情环境，另核对运行目录与探针。 |
+| `dex` | `src/dex/main.ts`，含 DEX 与 Var/Lighter 目录兜底、Worker 和签名器 | Node 身份、单元、DEX 环境及可选场所账户文件摘要，另核对运行目录与探针。 |
+
+单元漂移、组件未运行、被中断的切换与健康检查也会影响最终动作。Linux CI 的 `install (1)` 已验收“只改 DEX 引擎仅 DEX 摘要变化”和“执行面引入 DEX 引擎时打包失败”。涉及部署激活的后续批次另按现有路径筛选执行真实 systemd 验收。[安装用例](../deploy/test-install.sh) · [CI 的平台检查](../.github/workflows/ci.yml)

@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { cycleEdges, readDependencies, readSourceGraph, runtimeGraph } from './architecture-graph.ts';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const source = readSourceGraph(root);
+const runtime = runtimeGraph(source);
+
+// Directories contain both libraries and composition roots: the live canary wires an executor and a store.
+const foundation = new Set([
+  'src/decimal.ts', 'src/any-signal.mjs', 'src/data-dir.ts', 'src/crash-guard.ts', 'src/redact-diagnostic.ts',
+  'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts',
+]);
+const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts']);
+const execution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
+
+function layer(file: string): number {
+  if (foundation.has(file) || file.startsWith('src/core/')) return 0;
+  if (contracts.has(file) || file.startsWith('src/vendor/') || (file.startsWith('src/live/') && file !== 'src/live/canary.ts')) return 1;
+  if (execution.has(file) || file.startsWith('src/legs/')) return 2;
+  return 3; // Business modules and process wiring. A newly added business directory is covered automatically.
+}
+
+function upwardEdges(graph: ReadonlyMap<string, Set<string>>): Set<string> {
+  const result = new Set<string>();
+  for (const [from, targets] of graph) {
+    for (const to of targets) {
+      if (layer(from) < layer(to)) result.add(from + ' -> ' + to);
+    }
+  }
+  return result;
+}
+
+function checkBaseline(actual: Iterable<string>, existing: readonly string[]) {
+  assert.deepEqual([...actual].sort(), [...existing].sort(), '核对具体引用及原因；解除的例外须同时从基线删除');
+}
+
+test('架构基线：既有循环的具体文件边，含旧循环内的新增引用', () => {
+  // The workbench importer calls each module. Five import its readerIdentity, and Ondo imports decryptCredential.
+  const importModules = ['crossex', 'modules', 'monitor-alerts', 'monitor-paper', 'monitor-variational', 'ondo'];
+  checkBaseline(cycleEdges(runtime), [
+    'src/asset/store.ts -> src/asset/sync.ts', // The store owns the sync lock and calls the synchronizer.
+    'src/asset/sync.ts -> src/asset/store.ts', // currentLedger reads the snapshot.
+    ...importModules.flatMap(name => [
+      'src/service/import-workbench.ts -> src/service/import-' + name + '.ts',
+      'src/service/import-' + name + '.ts -> src/service/import-workbench.ts',
+    ]),
+  ]);
+});
+
+test('架构基线：基础设施、交易所接入和通用执行代码的运行时依赖方向', () => {
+  for (const file of [...foundation, ...contracts, ...execution]) assert.ok(source.has(file), '更新已迁移文件的层级：' + file);
+  checkBaseline(upwardEdges(runtime), [
+    // The contract and native venue adapters share symbol identification/mapping with native-spread.
+    ...['contracts', 'live/binance', 'live/bybit', 'live/okx', 'live/instrument-ids', 'live/variational']
+      .map(name => 'src/' + name + '.ts -> src/native-spread/symbols.ts'),
+    // The three native connectors use the public REST book reader as a fallback (dynamic imports).
+    ...['binance', 'bybit', 'okx'].map(venue => 'src/live/' + venue + '.ts -> src/market/books.ts'),
+    'src/live/variational.ts -> src/var-screener/model.ts', // Var public stats parser.
+    'src/executor.ts -> src/hynix/sizing.ts', // Leg sizing/hedge ratios.
+    'src/executor.ts -> src/hynix/balance.ts', // Rebalance plan and last check.
+    'src/executor.ts -> src/native-spread/model.ts', // Parse tickets and build the native intent.
+    'src/executor.ts -> src/native-spread/portfolio.ts', // Account/position read view.
+    'src/executor.ts -> src/native-spread/rules.ts', // Rule and accepted task share a transaction.
+    'src/vendor/crossex/market.mjs -> src/crossex/display-depth.ts', // Shared display depth.
+    'src/vendor/crossex/terminal-market.mjs -> src/crossex/display-depth.ts',
+    'src/vendor/perpetual-crossex-service.mjs -> src/monitor/perpetual-crossex-store.ts', // CrossEx settings validation.
+  ]);
+});
+
+test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {
+  const entries: string[] = [], indirect: string[] = [];
+  for (const [from, deps] of source) {
+    for (const to of deps.programs) {
+      assert.ok(statSync(join(root, to)).isFile(), from + ' -> ' + to);
+      entries.push(from + ' -> ' + to);
+    }
+    for (const arg of deps.indirectWorkers) indirect.push(from + ' -> new Worker(' + arg + ')');
+  }
+  checkBaseline(entries, [
+    'src/asset/sources/variational-python.ts -> scripts/variational-balance.py', // Executor's balance reader.
+    'src/monitor/variational-transport.ts -> scripts/variational-request.py', // Var transport, shared by installed readers.
+    ...['history', 'arb-history', 'scalp', 'replay'].map(name => 'src/varlighter/engine.ts -> src/varlighter/' + name + '-worker.ts'),
+    'src/varlighter/lead-streams.ts -> src/varlighter/lead-worker.ts',
+    'src/varlighter/lead-runtime-worker.ts -> src/varlighter/lead-runtime-worker.ts', // New thread, same source.
+    'src/varlighter/recorder.ts -> src/varlighter/tick-worker.ts',
+  ]);
+  // runReplay receives the scalp/replay URLs listed above. A new computed worker site needs its own ownership check.
+  checkBaseline(indirect, ['src/varlighter/engine.ts -> new Worker(file)']);
+});
+
+test('扫描语义：声明级类型、内联类型、重导出、动态导入与跨线程入口', () => {
+  const deps = readDependencies('src/core/a.ts', [
+    "import type { A } from './decl.ts'; export type { A } from './decl.ts';",
+    "type T = typeof import('./query.ts'); import type C = require('./decl.cts');",
+    "import { type Only } from './inline.ts'; export { type Again } from './inline-export.ts';",
+    "import { value, type Mixed } from './mixed.ts'; export * from './re-export.mjs'; import './side.js';",
+    "const load = () => import('./lazy.ts'); const common = require('./common.cjs');",
+    "new Worker(new URL('./a.ts', import.meta.url)); const url = new URL('./replay.ts', import.meta.url); new Worker(url);",
+    "// import './comment.ts';",
+    "const documentation = \"import('./example.ts')\";",
+  ].join('\n'));
+  checkBaseline(deps.values, ['inline.ts', 'inline-export.ts', 'mixed.ts', 're-export.mjs', 'side.js', 'common.cjs'].map(f => 'src/core/' + f));
+  checkBaseline(deps.types, ['decl.ts', 'query.ts', 'decl.cts', 'inline.ts', 'inline-export.ts', 'mixed.ts'].map(f => 'src/core/' + f));
+  checkBaseline(deps.dynamic, ['src/core/lazy.ts']);
+  checkBaseline(deps.programs, ['src/core/a.ts', 'src/core/replay.ts']);
+  checkBaseline(deps.indirectWorkers, ['url']);
+  assert.throws(() => readDependencies('src/x.ts', 'import(somePath)'), /src\/x\.ts:1/);
+});
+
+test('守卫能发现动态回边、同组新增边、自环和基础文件对新业务的引用', () => {
+  const graph = runtimeGraph(new Map([
+    ['src/core/a.ts', readDependencies('src/core/a.ts', "import '../new/b.ts'; import type { T } from '../new/types.ts';")],
+    ['src/new/b.ts', readDependencies('src/new/b.ts', "export * from './c.ts'; import './b.ts';")],
+    ['src/new/c.ts', readDependencies('src/new/c.ts', "void import('../core/a.ts'); import './b.ts';")],
+  ]));
+  checkBaseline(upwardEdges(graph), ['src/core/a.ts -> src/new/b.ts']);
+  checkBaseline(cycleEdges(graph), ['src/core/a.ts -> src/new/b.ts', 'src/new/b.ts -> src/new/c.ts',
+    'src/new/c.ts -> src/core/a.ts', 'src/new/c.ts -> src/new/b.ts', 'src/new/b.ts -> src/new/b.ts']);
+});

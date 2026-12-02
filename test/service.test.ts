@@ -16,6 +16,7 @@ import { createTakeoverGuard, TAKEOVER_WINDOW_MS } from '../src/service/takeover
 import { FAULT_AFTER_MS, FAULT_REPEAT_MS, createNotifier, marginProblem, describeEvent, feishuSign, type EventRow, type PairState } from '../src/service/feishu.ts';
 import { runUserStream, STREAM_BASE, type SocketLike } from '../src/service/stream.ts';
 import { wireService } from '../src/service/main.ts';
+import { moduleStates } from '../src/service/module-switch.ts';
 import { FakeAster, LONG, MAIN, SHORT, json } from './aster-fake.ts';
 
 /** A switched-on pair with fresh balances read at `at`, threshold 1000, nothing blocked. */
@@ -950,7 +951,7 @@ test('服务进程：没有配对也启动，页面导入接口可用；重启�
   const { mkdirSync, readFileSync, rmSync: remove } = await import('node:fs');
   const importDir = join(dir, 'import');
   mkdirSync(importDir);
-  const start = () => startService({ config: parseServiceConfig(configRaw([])), secrets: { accounts: new Map(), feishu: null }, dir: join(dir, 'data'), port, fetchImpl: fake.fetch, importDir, app: APP });
+  const start = () => startService({ config: parseServiceConfig(configRaw([])), secrets: { accounts: new Map(), feishu: null }, dir: join(dir, 'data'), port, fetchImpl: fake.fetch, importDir, app: APP, modules: moduleStates(configRaw([])) });
   const link = async () => {
     let value = '';
     for (let i = 0; i < 100 && !value; i++) { try { value = readFileSync(join(dir, 'data', 'access-url'), 'utf8').trim(); } catch { await new Promise(resolve => setTimeout(resolve, 20)); } }
@@ -976,6 +977,11 @@ test('服务进程：没有配对也启动，页面导入接口可用；重启�
     assert.match(String(trend.unavailable), /余额采样库无法打开/);
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/transfer-pairs/p1/balances?range=1y`, { headers: { cookie } })).status, 400);
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/import`, { headers: { cookie } })).json(), { result: null });
+    // The settings page's module switches: the states come with the status, and a module never set up is refused before the helper is asked.
+    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['crossex', 'absent'], ['ondo', 'absent'], ['news', 'on'], ['varScreener', 'on']]);
+    const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
+    assert.deepEqual([absent.status, ((await absent.json()) as { code: string }).code], [409, 'module_absent']);
+    assert.ok(!existsSync(join(importDir, 'request.json')), '被拒绝的开关请求不交给导入助手');
     const submitted = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'preview' }) });
     assert.equal(submitted.status, 200);
     const request = JSON.parse(readFileSync(join(importDir, 'request.json'), 'utf8')) as { id: string; action: string };

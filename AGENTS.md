@@ -34,6 +34,7 @@
 | 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、读索引 | [docs/observability.md](docs/observability.md) |
 | 真实账户上已核实与待实测的事项 | [docs/live-results.md](docs/live-results.md)、[docs/plan.md](docs/plan.md) 第 6 节 |
 | 新模块的启用与数据迁移（一律做进设置页「从工作台导入」面板及其命令行，不要求用户手改 `config.json`） | [docs/module-import.md](docs/module-import.md) |
+| 设置页「模块开关」（开启、关闭已配置的模块，`disabledModules`，正忙时拒绝关闭） | [docs/module-switch.md](docs/module-switch.md) |
 
 新模块的页面和后端一样按文档开发：先在文档里写清范围、对照的工作台页面与回滚版本，再动手；做完把实际做法回填到对应文档。
 

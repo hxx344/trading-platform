@@ -598,3 +598,8 @@ table.data.feishu-alert-table td small{display:block;margin-top:var(--space-xs)}
 table.data.feishu-alert-table small.alert-detail{color:var(--text-secondary)}
 @media (max-width:720px){table.data.feishu-alert-table{min-width:0}table.data.feishu-alert-table .alert-stamp{display:none}}
 table.data.feishu-alert-table .alert-switch{display:inline-flex;align-items:center;gap:var(--space-sm)}
+/* 设置页模块开关：影响说明在模块名下换行，状态与按钮两列不折行，窄屏不需要横向滚动。 */
+table.data.module-switch-table{min-width:0}
+table.data.module-switch-table td{white-space:nowrap;vertical-align:middle}
+table.data.module-switch-table td.module-switch-name{white-space:normal;overflow-wrap:anywhere;width:100%}
+table.data.module-switch-table td.module-switch-name>small{display:block;margin-top:var(--space-xs);color:var(--text-tertiary);font-size:.6875rem;line-height:1.5}

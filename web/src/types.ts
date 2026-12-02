@@ -1,4 +1,5 @@
 // The shape of GET /api/state as the page reads it (only the fields shown). The server owns the full contracts.
+import type { ModuleState } from './module-switch-form.ts';
 export type Side = 'long' | 'short';
 export type Direction = 'long' | 'short';
 
@@ -72,6 +73,8 @@ export interface ServiceStatus {
   samples?: { available: boolean; error: string | null };
   /** The heartbeat pushed to the second server's main-watch; only with config.json `watch`. */
   watch?: { url: string; lastOkAt: number | null; lastReady: boolean | null; failures: number; lastError: string | null; lastErrorAt: number | null };
+  /** The modules the settings page can switch on and off; only where the service has the import helper. */
+  modules?: ModuleState[];
 }
 
 /** One line of the service log (GET /api/logs). */

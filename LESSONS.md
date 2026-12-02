@@ -282,6 +282,8 @@ Ubuntu 上还遇到过执行器按 `Content-Length` 收齐请求、返回 200 �
 
 `test/hynix-rules.test.ts` 保留一份开仓前的调平预览，在任务完成、规则尚未记账时确认，并覆盖停用、部分平仓及重启。用模拟交易所验证规则只平掉自己的成交，账户上原有的手动仓位仍可调平。见 [#55](https://github.com/hxx344/trading-platform/issues/55)。
 
+执行任务的终态也不等于可以撤掉处理入口：`attention` 虽计入 `final`，仍保留合约锁，可能还有未核对敞口或结果未知的委托。关闭执行账户或移除场所前，除 `unfinished()` 还要查 `locks` 连 `jobs` 的 `status='attention'`，人工确认释放锁之后才允许关闭。`src/service/oil.ts` 的 `heldAttentionJobs` 与 `test/module-switch.test.ts` 覆盖计数；证据见 `docs/reviews/2026-12-03-module-switch.md`，未在真实账户上验证。
+
 ### L206：长驻进程不用 AbortSignal.any 组合长期信号
 
 Node 24.15 上，`AbortSignal.any()` 的来源里只要有一个长期存在的信号（服务停止信号、连接生命周期），每次调用都会留下垃圾回收收不回的内存：带 `AbortSignal.timeout()` 时约 1.7 KB 一次，不带约 170 B（强制 GC、超时都已触发后测得）。交易服务每次读行情都这样组合，堆随运行时间上涨。重启约 2 小时后开始出现报价读取失败、EQN 推送断开，每小时卡顿次数逐步升到 30–46 次。最后一次全量回收让主线程停了 67–91 秒，写入租约过期，服务退出重启。近 7 天这样重启了 7 次，间隔越来越短。同机其他进程照常出日志，时钟正常。

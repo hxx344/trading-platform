@@ -1,14 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { askHelper } from './import-request.ts';
 import { fullStamp } from './asset-format.ts';
 import { alertsAvailable, assetAvailable, confirmText, defaultAssetOwner, importBody, monitorAvailable, paperAvailable, restarts, variationalAvailable, type AssetItem, type ImportBody, type ImportChoices, type MonitorAlertsItem, type MonitorItem, type MonitorPaperItem, type MonitorVariationalItem } from './import-form.ts';
 
 // The workbench import: the page leaves a request, a root helper on the host answers it (and restarts this service
-// for an import); the answer is polled by request id, and polling carries on while the service restarts.
-// The helper waits up to 100 s for a running install.sh and drops requests older than 2 minutes; an import that fails
-// on start puts the files back and restarts again, all within its 12-minute limit.
-const IMPORT_WAIT_MS = 760_000, IMPORT_PICKUP_MS = 135_000, IMPORT_SLOW_MS = 10_000;
+// for an import); the wait for its answer is in import-request.ts.
 
 interface PreviewItem { id: string; name?: string; marginEnabled: boolean; importable: boolean; detail: string }
 interface ImportedItem { id: string; status: string; detail: string }
@@ -279,11 +277,6 @@ function choicesOf(result: ImportResult | null, picked: Set<string>, picks: Modu
 }
 const NO_PICKS: ModulePicks = { oil: false, options: false, monitor: false, monitorAlerts: false, monitorVariational: false, monitorSettings: false, monitorPaper: false, asset: false, assetOwner: null, crossex: false, ondo: false };
 
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const statusOf = (error: unknown): number | undefined => {
-  const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === 'number' ? status : undefined;
-};
 
 /** Shown only where the service offers it (the ASTER service with the helper's directory); elsewhere the route is 404. */
 export function ImportPanel({ onImported }: { onImported: () => void }) {
@@ -312,44 +305,14 @@ export function ImportPanel({ onImported }: { onImported: () => void }) {
   async function request(body: { action: 'preview' } | ImportBody, text: string): Promise<void> {
     if (waiting.current) return;
     waiting.current = true; setBusy(true);
-    const started = Date.now();
     try {
-      const { id, at } = await api<{ id?: unknown; at?: unknown }>('/api/import', { body });
-      if (typeof id !== 'string' || typeof at !== 'number') throw new Error('请求已发出但应答无法解析，结果未知：请稍后点「读取工作台」核对');
-      setMessage({ tone: 'muted', text: `${text}…` });
-      let found = false, restarting = false;
-      while (Date.now() - started < IMPORT_WAIT_MS) {
-        await pause(1000);
-        if (!mounted.current) return;
-        let latest: ImportResult | null;
-        try { latest = (await api<{ result: ImportResult | null }>('/api/import')).result; }
-        catch (error) {
-          const status = statusOf(error);
-          if (status === 401) throw new Error('会话已失效（服务重启时更换了会话），请刷新页面重新登录（或用数据目录 access-url 里的登录链接）；导入结果可稍后点「读取工作台」核对');
-          if (restarting || status === undefined || status >= 500) { setMessage({ tone: 'muted', text: '服务重启中…' }); continue; }
-          throw error;
-        }
-        // An unreadable request is answered without an id; notices about an earlier, interrupted import carry that one's id.
-        if (!found && latest && latest.id === null && latest.action === null && latest.at >= at) throw new Error(latest.message);
-        if (!latest || latest.id !== id) {
-          if (found) continue;
-          if (Date.now() - started > IMPORT_PICKUP_MS) throw new Error('导入助手没有响应，请求已作废：请确认已用 sudo bash install.sh 安装本版本（systemctl status trading-platform-import.path）');
-          if (Date.now() - started > IMPORT_SLOW_MS) setMessage({ tone: 'muted', text: `${text}…（等待导入助手接手；安装脚本正在运行时最多等 2 分钟）` });
-          continue;
-        }
-        found = true;
-        if (latest.phase === 'running' || latest.phase === 'restarting') {
-          restarting = latest.phase === 'restarting';
-          setMessage({ tone: 'muted', text: `${latest.message}…` });
-          if (restarting) show(latest);
-          continue;
-        }
-        setMessage({ tone: latest.phase === 'done' ? 'ok' : 'err', text: latest.message });
-        show(latest);
-        if (latest.action === 'import') onImported();
-        return;
-      }
-      throw new Error('等待超时：结果未知，请稍后点「读取工作台」查看配置是否已导入');
+      const latest = await askHelper<ImportResult>(body, text, {
+        alive: () => mounted.current, progress: line => setMessage({ tone: 'muted', text: line }), restarting: show, recheck: '请稍后点「读取工作台」核对',
+      });
+      if (!latest) return;
+      setMessage({ tone: latest.phase === 'done' ? 'ok' : 'err', text: latest.message });
+      show(latest);
+      if (latest.action === 'import') onImported();
     } catch (error) {
       if (mounted.current) setMessage({ tone: 'err', text: error instanceof Error ? error.message : String(error) });
     } finally {

@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ImportPanel } from './ImportPanel.tsx';
+import { ModuleSwitches } from './ModuleSwitches.tsx';
 import { ReadTokenSettings } from './ReadTokenSettings.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, type ReadTokenView } from './read-token-form.ts';
 import { stamp } from './labels.ts';
@@ -119,8 +120,9 @@ export function SettingsPage({ onChanged, onExpired }: { onChanged: () => void; 
   const { data, refresh } = useLiveResource<ServiceStatus>('/api/status', { intervalMs: STATUS_REFRESH_MS, onExpired });
   const readToken = useLiveResource<ReadTokenView>(READ_TOKEN_PATH, { intervalMs: READ_TOKEN_REFRESH_MS, onExpired });
   return <div className="feature-stack">
-    <header className="wb-heading"><div><h1>设置</h1><p>工作台导入、飞书定时摘要、只读令牌与登录会话管理</p></div></header>
+    <header className="wb-heading"><div><h1>设置</h1><p>工作台导入、模块开关、飞书定时摘要、只读令牌与登录会话管理</p></div></header>
     <ImportPanel onImported={onChanged} />
+    <ModuleSwitches modules={data?.modules} refresh={refresh} onChanged={onChanged} />
     <SummarySettings summary={data?.summary} refresh={refresh} />
     <ReadTokenSettings resource={readToken} />
     <SessionSettings onExpired={onExpired} />

@@ -1,6 +1,6 @@
 # 行情监控与资产账本：从工作台导入面板启用（方案）
 
-2026-11-13 用户决定：模块的启用与数据迁移一律做进设置页「从工作台导入」面板（及对应的命令行），不要求用户手改 `config.json`。本文是行情监控（[monitor.md](monitor.md)）与资产账本（[asset.md](asset.md)）接入面板的方案，接法照期权账户（[options.md](options.md) §3「导入」）。以后的新模块照本文做。
+2026-11-13 用户决定：模块的启用与数据迁移一律做进设置页「从工作台导入」面板（及对应的命令行），不要求用户手改 `config.json`。本文是行情监控（[monitor.md](monitor.md)）与资产账本（[asset.md](asset.md)）接入面板的方案，接法照期权账户（[options.md](options.md) §3「导入」）。以后的新模块照本文做。导入之后的开启与关闭在设置页「模块开关」面板，见 [module-switch.md](module-switch.md)。
 
 - 状态：已实施，随 v0.15.0 发布；审查记录 [reviews/2026-11-14-module-import.md](reviews/2026-11-14-module-import.md)。
 - 等级：R3（root 导入助手、配置写入、服务重启、往数据目录写库）。

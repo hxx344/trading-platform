@@ -74,13 +74,13 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
 }
 
 export function varScreenerNativeHref(
-  item: Pick<VarStatsListing, 'symbol' | 'category' | 'contractType' | 'fundingIntervalS' | 'fundingAnnualized'> & { externalFunding: readonly ExternalVenueFunding[] },
+  item: Pick<VarStatsListing, 'symbol' | 'category' | 'contractType' | 'fundingAnnualized'> & { externalFunding: readonly ExternalVenueFunding[] },
   preferredExtVenue?: string,
 ): string | null {
   if (item.category !== 'crypto' || item.contractType !== 'perpetual') return null;
+  if (item.symbol.length > 16) return null;
   const symbol = `${item.symbol}USDT`;
   if (!isNativeSymbol(symbol)) return null;
-  if (item.fundingIntervalS !== null && item.fundingIntervalS !== 3600) return null;
 
   const eligibleExt = item.externalFunding.filter((ext): ext is ExternalVenueFunding & { venue: CexVenue } =>
     (CEX_VENUES as readonly string[]).includes(ext.venue) && ext.symbol === nativeVenueSymbol(ext.venue, item.symbol));

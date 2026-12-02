@@ -48,6 +48,9 @@ const HEDGE_SLIPPAGE = 0.01;
 const MIN_LEAD_SLIPPAGE = 0.0001;
 const MAX_LEAD_SLIPPAGE = 0.01;
 
+/** Distinguishes explicit contract-qualification rejections from transient stats/parse failures (L084). */
+class StatsRejectionError extends ShapeError {}
+
 const TERMINAL_STATUS: Record<string, OrderStatus> = {
   cleared: 'filled',
   filled: 'filled',
@@ -96,6 +99,7 @@ function timestampMs(value: unknown, name: string): number {
   throw new ShapeError(`${name}无效`);
 }
 
+/** Variational crypto perpetual contract identity uses fixed `funding_interval_s: 3600` (`P-<SYMBOL>-USDC-3600`), independent of actual funding settlement cadence (1h/4h/8h). */
 function cryptoInstrument(base: string) {
   return {
     underlying: base,
@@ -103,6 +107,13 @@ function cryptoInstrument(base: string) {
     settlement_asset: 'USDC' as const,
     funding_interval_s: 3600 as const,
   };
+}
+
+/** Extracts Variational underlying base and aligns with the transport 16-char upper alphanumeric allowlist. */
+function variationalBase(symbol: string): string | null {
+  if (!isDynamicNativeSymbol(symbol)) return null;
+  const base = nativeBaseOf(symbol);
+  return base !== null && base.length <= 16 ? base : null;
 }
 
 function parseQtyLimits(rawQuote: Record<string, unknown>): { minQuantity: string; maxQuantity: string; quantityStep: string } {
@@ -247,28 +258,21 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
   const knownMarkPrice = (base: string): number | undefined => statsLookup?.(base)?.markPrice ?? statsCache?.entries.get(base)?.markPrice;
 
+  function assertCryptoPerpetual(base: string, entry: VariationalStatsEntry): VariationalStatsEntry {
+    if (entry.category !== 'crypto' || entry.contractType !== 'perpetual') {
+      throw new StatsRejectionError(`${base} 不是 Variational 加密永续合约`);
+    }
+    return entry;
+  }
+
   async function loadStatsListing(base: string, signal: AbortSignal): Promise<VariationalStatsEntry> {
     const fromShared = statsLookup?.(base);
-    if (fromShared) {
-      if (fromShared.category !== 'crypto' || fromShared.contractType !== 'perpetual') {
-        throw new ShapeError(`${base} 不是 Variational 加密永续合约`);
-      }
-      if (fromShared.fundingIntervalS !== null && fromShared.fundingIntervalS !== 3600) {
-        throw new ShapeError(`${base} 资金费周期 (${fromShared.fundingIntervalS}s) 暂不支持原生交易`);
-      }
-      return fromShared;
-    }
+    if (fromShared) return assertCryptoPerpetual(base, fromShared);
     const time = now();
     if (statsCache && time < statsCache.expiresAt) {
       const hit = statsCache.entries.get(base);
-      if (!hit) throw new ShapeError(`Variational 未上架 ${base} 永续合约`);
-      if (hit.category !== 'crypto' || hit.contractType !== 'perpetual') {
-        throw new ShapeError(`${base} 不是 Variational 加密永续合约`);
-      }
-      if (hit.fundingIntervalS !== null && hit.fundingIntervalS !== 3600) {
-        throw new ShapeError(`${base} 资金费周期 (${hit.fundingIntervalS}s) 暂不支持原生交易`);
-      }
-      return hit;
+      if (!hit) throw new StatsRejectionError(`Variational 未上架 ${base} 永续合约`);
+      return assertCryptoPerpetual(base, hit);
     }
     const reply = await exchange(statsFetch, timeoutMs, {
       url: VAR_STATS_V2_URL,
@@ -294,14 +298,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }
     statsCache = { entries, expiresAt: now() + STATS_CACHE_TTL_MS };
     const found = entries.get(base);
-    if (!found) throw new ShapeError(`Variational 未上架 ${base} 永续合约`);
-    if (found.category !== 'crypto' || found.contractType !== 'perpetual') {
-      throw new ShapeError(`${base} 不是 Variational 加密永续合约`);
-    }
-    if (found.fundingIntervalS !== null && found.fundingIntervalS !== 3600) {
-      throw new ShapeError(`${base} 资金费周期 (${found.fundingIntervalS}s) 暂不支持原生交易`);
-    }
-    return found;
+    if (!found) throw new StatsRejectionError(`Variational 未上架 ${base} 永续合约`);
+    return assertCryptoPerpetual(base, found);
   }
 
   async function askIndicative(creds: VariationalTradingCredentials, base: string, quantity: string, signal: AbortSignal) {
@@ -394,8 +392,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     available: () => session.tradingCredentials() !== null,
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => {
-      if (!isDynamicNativeSymbol(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Variational 原生可交易合约内`);
-      const base = nativeBaseOf(symbol)!;
+      const base = variationalBase(symbol);
+      if (!base) throw new VenueError('read-failed', `${symbol} 不在 Variational 原生可交易合约内`);
       const listing = await loadStatsListing(base, signal);
       const cached = rules.get(symbol), time = now();
       if (cached && time >= cached.expiresAt - ruleTtlMs && time < cached.expiresAt) return { ...cached.instrument };
@@ -424,10 +422,11 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }),
 
     quote: (symbol: string, { signal, quantity }: QuoteOptions) => reading(async (): Promise<Quote> => {
-      if (!isDynamicNativeSymbol(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Variational 可读合约内`);
-      const base = nativeBaseOf(symbol)!;
+      const base = variationalBase(symbol);
+      if (!base) throw new VenueError('read-failed', `${symbol} 不在 Variational 可读合约内`);
+      const listing = await loadStatsListing(base, signal);
       const creds = await requireCreds(false, undefined, signal);
-      const probeQty = quantity ?? rules.get(symbol)?.instrument.minQuantity ?? variationalProbeQty(knownMarkPrice(base));
+      const probeQty = quantity ?? rules.get(symbol)?.instrument.minQuantity ?? variationalProbeQty(listing.markPrice ?? knownMarkPrice(base));
       const quoted = await askIndicative(creds, base, probeQty, signal);
       return {
         venue: 'variational',
@@ -443,12 +442,14 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
-      if (symbols.length === 0 || symbols.some(symbol => !isDynamicNativeSymbol(symbol))) {
-        throw new VenueError('read-failed', 'Variational 账户快照的合约无效');
-      }
-      const creds = await requireCreds(false, binding, signal);
       const wantedBases = new Map<string, string>();
-      for (const symbol of symbols) wantedBases.set(nativeBaseOf(symbol)!, symbol);
+      for (const symbol of symbols) {
+        const base = variationalBase(symbol);
+        if (!base) throw new VenueError('read-failed', 'Variational 账户快照的合约无效');
+        wantedBases.set(base, symbol);
+      }
+      if (symbols.length === 0) throw new VenueError('read-failed', 'Variational 账户快照的合约无效');
+      const creds = await requireCreds(false, binding, signal);
       const [rawPositions, rawOrders] = await (async () => {
         try {
           return await Promise.all([
@@ -503,17 +504,28 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode }: PlaceOptions): Promise<OrderReport> {
       const refuse = (message: string): never => { throw new VenueError('not-sent', `Variational 委托未发送：${message}`); };
-      if (!isDynamicNativeSymbol(request.symbol)) refuse(`${request.symbol} 不是 Variational 可交易合约`);
-      const base = nativeBaseOf(request.symbol)!;
+      const base = variationalBase(request.symbol);
+      if (!base) refuse(`${request.symbol} 不是 Variational 可交易合约`);
       const isMarket = request.type === 'market' && request.limitPrice === null;
       const isProtectedIoc = request.type === 'limit' && request.timeInForce === 'ioc' && request.limitPrice !== null;
       if (!isMarket && !isProtectedIoc) refuse('Variational 仅支持市价询价成交或带保护价的 IOC 委托');
       if (positionMode !== undefined && positionMode !== 'one-way') refuse('Variational 只支持单向持仓模式');
 
+      try {
+        await loadStatsListing(base!, signal);
+      } catch (error) {
+        // L084: reduceOnly exits must not be blocked by transient stats HTTP or parse failures,
+        // while explicit non-crypto/swap/unlisted contract rejections still refuse before sending.
+        const isKnownInvalid = error instanceof StatsRejectionError;
+        if (!request.reduceOnly || isKnownInvalid) {
+          throw new VenueError('not-sent', error instanceof Error ? `Variational 委托未发送：${error.message}` : 'Variational 委托未发送：合约目录校验失败');
+        }
+      }
+
       const creds = await requireCreds(true, binding, signal);
       let quoted: Awaited<ReturnType<typeof askIndicative>>;
       try {
-        quoted = await askIndicative(creds, base, request.quantity, signal);
+        quoted = await askIndicative(creds, base!, request.quantity, signal);
       } catch (error) {
         if (error instanceof VenueError) throw new VenueError('not-sent', error.message);
         throw new VenueError('not-sent', `Variational 发送前询价失败：${describe(error)}`);
@@ -554,7 +566,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         const remoteId = checkedOrderId(row.rfq_id ?? row.order_id ?? row.id);
         if (typeof row.status === 'string') {
           try {
-            return parseOrderRow(row, request.symbol, base, request.clientOrderId, remoteId, request.side, request.quantity);
+            return parseOrderRow(row, request.symbol, base!, request.clientOrderId, remoteId, request.side, request.quantity);
           } catch (inner) {
             if (!(inner instanceof ShapeError)) throw inner;
           }
@@ -577,8 +589,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
-      if (remoteId == null || !isDynamicNativeSymbol(request.symbol)) return null;
-      const base = nativeBaseOf(request.symbol)!;
+      const base = variationalBase(request.symbol);
+      if (remoteId == null || !base) return null;
       const creds = await requireCreds(false, binding, signal);
       const fetchList = async (path: `/orders/v2?${string}`) => requestVariational(path, creds.token, {
         fetcher,

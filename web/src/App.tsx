@@ -170,7 +170,7 @@ export function App() {
       case 'status': return <StatusPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'news': return <NewsPage onExpired={onExpired} />;
-      case 'var-screener': return <VarScreenerPage onExpired={onExpired} />;
+      case 'var-screener': return <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
       case 'monitor': return <MonitorPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
       case 'options': return <OptionsPage tab={route.tab} onExpired={onExpired} />;
       case 'asset': return <AssetPage onExpired={onExpired} />;

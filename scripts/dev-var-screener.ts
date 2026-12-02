@@ -59,7 +59,8 @@ const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
   }
   if (path === '/api/funding/v2') {
     const sym = new URL(url).searchParams.get('underlying') ?? 'BTC';
-    return fakeJson({ underlying: sym, predicted_funding_rate: sym === 'ETH' ? '0.09198' : '0.1095', funding_interval_s: 3600, next_funding_time: (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000 });
+    const intervalS = sym === 'BTC' || sym === 'ETH' ? 28_800 : sym === 'ALT1' ? 14_400 : 3_600;
+    return fakeJson({ underlying: sym, predicted_funding_rate: sym === 'ETH' ? '0.09198' : '0.1095', funding_interval_s: intervalS, next_funding_time: (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000 });
   }
   if (path === '/api/quotes/indicative') {
     const body = JSON.parse(String(init.body ?? '{}')) as { instrument?: { underlying?: string }; qty?: string };

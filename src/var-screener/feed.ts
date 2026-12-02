@@ -874,8 +874,7 @@ export function createVarScreenerFeed({
       for (const item of snapshot?.listings ?? []) {
         if (out.has(item.symbol)) continue;
         if (item.category !== 'crypto' || item.contractType !== 'perpetual') continue;
-        if (!isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
-        if (item.fundingIntervalS !== null && item.fundingIntervalS !== 3600) continue;
+        if (item.symbol.length > 16 || !isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
         out.add(item.symbol);
         dynamic.push({ symbol: item.symbol, vol: item.volume24hUsd ?? 0 });
       }

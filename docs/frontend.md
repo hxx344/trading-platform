@@ -995,7 +995,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 ## 原生跨所套利：Variational 接入、Var 筛选跳转与双边详情（v0.151.0，回滚版本 v0.150.0）
 
 - **Var 筛选联动与会话接入（`VarScreenerPage.tsx` / `NativeSpreadPage.tsx` / `MonitorVariationalSession.tsx` / `monitor-variational.ts` / `App.tsx`）**：
-  - `#/var-screener` 在 `hasVarScreener` / `modules.nativeSpread` 均开启时，对匹配的 1:1 小时频加密永续提供行内「跨所」入口与展开卡「去原生跨所」跳转链接（`#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，按资金费套利方向预填多空场所），`nativeSpread` 未启用或股票/ETF/非小时频/无配对标的自动隐藏。
+  - `#/var-screener` 在 `hasVarScreener` / `modules.nativeSpread` 均开启时，对匹配的 1:1 加密永续（不限资金费结算周期）提供行内「跨所」入口与展开卡「去原生跨所」跳转链接（`#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，按资金费套利方向预填多空场所），`nativeSpread` 未启用或股票/ETF/无配对标的自动隐藏。
   - `#/native-spread` 交易所下拉支持 `variational`（Var），并在上方嵌入共享 `MonitorVariationalSession`（`NATIVE_VAR_SESSION_ENDPOINTS`）；通过记忆化 `closeVarSession`、收口 `callbacks` ref 使 effect 仅依赖 `[run]`，修复 3 秒轮询重置表单输入；`saveFailure` 仅对 `code === 'session_conflict'` 置 `reload: true`（保留 `account_busy` 等 `409` 原文错误）；当选中 Variational 对 USDT CEX 时显示 `跨币结算` 提示；`setFormSynced` 锁定用户已选多空交易所防首次 `desk.data` 覆盖。
 - **双边标的详情面板（`NativeSpreadDetails.tsx` / `styles.css`）**：
   - 使用 350ms 标的防抖与 400ms 数量防抖按 5 秒自动刷新（`lastTrigger` ref 响应手动刷新），对比开仓/平仓/中价/按目标数量滑点价差、两腿资金费率（周期/8h/年化/下次结算及净资金费差方向）、L2 前 5/10 档（无边框 `.text-button` 展开收起）与 `$1k`/`$10k`/`$100k`/目标数量吃单 VWAP（前 20 档不足时显示 `*` 及图例说明）、明确标注 **「OLP 询价分档（非 CLOB 订单簿）」** 的 Var 三档分档报价 + 认证实时询价（`indicative`） + `qty_limits` + Var OI/24h 成交量与合约规格持仓；`formatPriceText` 按量级规整小数位数。全部新增样式仅使用 `tokens.css` 变量（`--primary-foreground`、`--info-border` 等）与 `styles.css`，零非图表内联 `style=`。

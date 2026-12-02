@@ -52,3 +52,7 @@
 
 - 真实账户连接 Variational（`omni.variational.io` + `vr-token`/`vr-ll-token`）与三所 CEX 的实盘市价开平仓、USDC/USDT 实际资金核算及超时人工介入演练。
 - 全仓 `pnpm test`、`deploy/test-install.sh`、`deploy/test-platform-systemd.sh` 及 Linux 环境 POSIX `0o600`/进程锁测试（推送分支与主线后由 GitHub Actions Ubuntu CI 实测验收）。
+
+## 逃逸缺陷（合并后补记）
+
+- **2026-12-02 逃逸缺陷**：`v0.151.0` 在 `src/live/variational.ts`、`src/var-screener/feed.ts` 与 `web/src/native-spread-form.ts` 误将合约标识固定字段 `funding_interval_s: 3600`（`P-<SYMBOL>-USDC-3600`）当作市场实际资金费结算周期过滤条件（`fundingIntervalS !== 3600`），导致 Variational 线上占绝大多数的 `28800s`（8h，含 `BTC` 等全部 12 个主流币）与 `14400s`（4h）加密永续在预览交易时报错「`BTC 资金费周期 (28800s) 暂不支持原生交易`」，并从补全列表和 Var 筛选跳转入口隐藏。成因还包含 `test/var-screener-fake.ts` 与 `test/native-spread.test.ts` 将 `BTC-PERP` / `KAITO-PERP` 替身数据写为 `3600s` 而遮蔽该缺陷。已在 `v0.151.2` 移除这 3 处误拒并将替身主币恢复为 `28800s`。

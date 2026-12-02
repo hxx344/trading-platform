@@ -2,14 +2,14 @@
 
 入口包括：
 - 「行情监控 → 合约价差 → 原生跨所套利」及机会表与展开详情中的「原生套利」并列入口（与「导入 CrossEx」同列 `.scanner-trade-entries` / `.perp-detail-actions`），「监控工具与设置」提供「原生三所」筛选预设；
-- 「市场与机会 → Var 标的筛选」（`#/var-screener`）标的列表「跨所」入口与展开卡「去原生跨所」链接（`#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，仅 1:1 小时频加密永续且存在可用 CEX 配对、同时 `modules.nativeSpread` 已启用时展示，按资金费套利有利方向预填多空场所）；
+- 「市场与机会 → Var 标的筛选」（`#/var-screener`）标的列表「跨所」入口与展开卡「去原生跨所」链接（`#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，仅 1:1 加密永续且存在可用 CEX 配对、同时 `modules.nativeSpread` 已启用时展示，按资金费套利有利方向预填多空场所）；
 - 交易中心「原生跨所套利」（`#/native-spread`）使用可编辑合约输入框（保留常用 12 币种 `<datalist>` 建议）与「双边标的详情」工作区。新增交易工作区沿用平台双腿委托的预览、确认和任务进度；手动模式可分别开仓、平仓，自动模式按用户确认的数量、开平阈值和轮数在执行服务运行。配对的买卖场所、开平阈值和额度设计参考 [Astro 的配对说明](https://github.com/astro-btc/Astro/blob/main/SDK-API.md)。
 
 本次为 R3。复用「设置 → 从工作台导入」中的原油执行账户、原生签名连接器和唯一写者，并在原 Binance、Bybit、OKX 三所基础上新增 **Variational（`variational`）** 作为第 4 家原生跨所执行场所（共有标的为四所中任意两所支持的 1:1 加密资产永续合约，Cex 侧仍为 `exchangeInfo` / `instruments-info` / `instruments` 动态校验与加载的 USDT 线性永续）。界面建议列表保留 BTC、ETH、SOL、XRP、DOGE、ADA、AVAX、LINK、LTC、BCH、DOT、SUI；明确排除已独立接入的专用合约（`CL`、`BZ`、`SKHY`、`SKHYNIX`、`XAU`、`ANT`）、`USDT` 本身，拒绝倍数代币、别名合约、非 USDT（CEX 侧）计价、RWA（如 Binance `TRADIFI_PERPETUAL`）及下架中合约；`src/oil/pushed.ts` 与各所历史持仓/账本专用列表保持不变，动态目录缓存采用有界淘汰（`cacheBounded`）。两腿按相同的基础币数量换算各所下单数量；当一边为 Variational（USDC 结算）对另一边 CEX（USDT 结算）时，界面与详情明确提示 `跨币结算` 保证金与计价币种差异（不做自动汇率换算）。每次预览核对交易目录、两腿盘口与账户。倍数代币、RWA、自动划转和杠杆变更另行评估。
 
 Variational（`variational`）接入口径如下：
 - 复用共享 `VariationalSession`（`vr-token` + `vr-ll-token`，通过 Python TLS 桥 `scripts/variational-request.py` 请求 `omni.variational.io`），「原生跨所」页面与合约监控共用会话存储；同钱包更新 token 保留 `credentialEpoch` 且不误触发 `409 account_busy`，切换钱包或移除绑定前在 `beforeSave` 校验 SQLite `locks` 锁冲突，`safeOnChange()` 隔离后台刷新同步回调异常；
-- 下单通过 OLP 认证询价与市价单接口（`POST /api/orders/new/market`），声明 `capabilities.cancelable = false`；`slipHeadroom()` 基于 `decimal.ts` 定点整数下取整至 `1e-6`，低于 `1 bp` 直接拒发并抛出 `VenueError('not-sent', ..., { reasonCode: 'price_moved' })`，绝不向上突破 `limitPrice`；`requireCreds(true)` 在写路径 `/me` 身份读取失败时先标记会话不可用再抛出 `'not-sent'`；
+- 下单通过 OLP 认证询价与市价单接口（`POST /api/orders/new/market`），声明 `capabilities.cancelable = false`；加密永续发给 `/api/quotes/indicative` 的合约编码固定为 `{ underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC', funding_interval_s: 3600 }`（对应 Variational `P-<SYMBOL>-USDC-3600` 标识），不因市场实际资金费结算周期（`1h`/`4h`/`8h`）拒绝交易；`slipHeadroom()` 基于 `decimal.ts` 定点整数下取整至 `1e-6`，低于 `1 bp` 直接拒发并抛出 `VenueError('not-sent', ..., { reasonCode: 'price_moved' })`，绝不向上突破 `limitPrice`；`requireCreds(true)` 在写路径 `/me` 身份读取失败时先标记会话不可用再抛出 `'not-sent'`；
 - 执行器 `src/executor.ts` 对 `capabilities.cancelable === false` 的场所跳过 `progress()` 中的无效 `cancel()` 调用，并在有界 `unresolvedGraceMs` 超时后升级为 `'attention'` 人工介入；自动规则在首腿市价零成交且 `reasonCode === 'price_moved'` 时恢复 `waiting`。
 
 「双边标的详情」（`GET /api/native-spread/details` 与 `NativeSpreadDetails.tsx`）提供双所并发快照对比（350ms 标的防抖 + 400ms 数量防抖，每 5 秒轮询并支持手动刷新）：

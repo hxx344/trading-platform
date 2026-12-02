@@ -977,6 +977,12 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     };
   }
 
+  function intervalSecondsToHours(intervalS: number | null | undefined): number {
+    return intervalS !== null && intervalS !== undefined && intervalS >= 60 && intervalS <= 86_400
+      ? Math.round((intervalS / 3600) * 1000) / 1000
+      : 1;
+  }
+
   async function readVarFunding(base: string, fallbackListing: VarStatsListing | null, signal: AbortSignal, warnings: string[]): Promise<LegFundingDetail> {
     const time = now();
     const hit = varFundingCache.get(base);
@@ -992,7 +998,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         : root?.funding && typeof root.funding === 'object' ? root.funding
         : root) as Record<string, unknown> | null;
       const intervalS = finiteNumber(body?.funding_interval_s ?? body?.interval_seconds ?? root?.funding_interval_s) ?? fallbackListing?.fundingIntervalS ?? 3600;
-      const intervalHours = intervalS >= 60 && intervalS <= 86_400 ? Math.round((intervalS / 3600) * 1000) / 1000 : 1;
+      const intervalHours = intervalSecondsToHours(intervalS);
       const directRate = finiteNumber(body?.funding_rate ?? body?.rate ?? root?.funding_rate);
       const annualizedRaw = finiteNumber(body?.predicted_funding_rate ?? body?.annualized_rate ?? body?.funding_annualized ?? root?.predicted_funding_rate ?? root?.annualized_rate);
       const rate = directRate !== null
@@ -1013,7 +1019,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       warnings.push(`Variational 实时资金费读取失败，回退统计快照：${describe(error)}`);
     }
     if (fallbackListing?.fundingAnnualized !== null && fallbackListing?.fundingAnnualized !== undefined) {
-      const intervalHours = fallbackListing.fundingIntervalS ? Math.round((fallbackListing.fundingIntervalS / 3600) * 1000) / 1000 : 1;
+      const intervalHours = intervalSecondsToHours(fallbackListing.fundingIntervalS);
       const rate = fallbackListing.fundingAnnualized * (intervalHours / 8760);
       const nums = fundingNumbers(rate, intervalHours);
       return { ...nums, nextAt: null, source: 'stats' };
@@ -1033,23 +1039,34 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const varConnector = connectorMap.get('variational');
     const hasSession = deps.variationalSession.tradingCredentials() !== null;
 
-    const screenerEntry = deps.varScreenerDetail?.(base) ?? null;
-    const knownMark = screenerEntry?.livePrice.markPrice ?? screenerEntry?.listing.markPrice ?? undefined;
+    let detail: VarListingDetail | null = null;
+    let statsReadOk = false;
+    try {
+      detail = await readVarStatsEntry(base, signal);
+      statsReadOk = true;
+    } catch (error) {
+      warnings.push(`Variational 公开统计读取失败：${describe(error)}`);
+    }
+    const listing = detail?.listing ?? null;
+    const isCryptoPerp = listing !== null
+      ? listing.category === 'crypto' && listing.contractType === 'perpetual'
+      : !statsReadOk;
+    if (listing !== null && !isCryptoPerp) {
+      warnings.push(`${base} 不是 Variational 加密永续合约，已跳过加密永续询价与资金费读取`);
+    } else if (statsReadOk && listing === null) {
+      warnings.push(`Variational 未上架 ${base} 永续合约，已跳过加密永续询价与资金费读取`);
+    }
+
+    const knownMark = detail?.livePrice.markPrice ?? listing?.markPrice ?? undefined;
     const probeQty = targetQty ?? variationalProbeQty(knownMark);
 
-    const [statsRes, fundingRes, instRes, quoteRes, posRes] = await Promise.allSettled([
-      readVarStatsEntry(base, signal),
-      readVarFunding(base, screenerEntry?.listing ?? null, signal, warnings),
-      hasSession ? getInstrumentCached('variational', symbol, signal) : Promise.resolve(null),
-      hasSession && varConnector ? varConnector.quote(symbol, { signal: anySignal([signal], timeoutMs), quantity: probeQty }) : Promise.resolve(null),
+    const [fundingRes, instRes, quoteRes, posRes] = await Promise.allSettled([
+      isCryptoPerp ? readVarFunding(base, listing, signal, warnings) : Promise.resolve<LegFundingDetail>({ rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null }),
+      isCryptoPerp && hasSession ? getInstrumentCached('variational', symbol, signal) : Promise.resolve(null),
+      isCryptoPerp && hasSession && varConnector ? varConnector.quote(symbol, { signal: anySignal([signal], timeoutMs), quantity: probeQty }) : Promise.resolve(null),
       getPositionCached('variational', binding, symbol, signal, warnings),
     ]);
 
-    const detail = statsRes.status === 'fulfilled' ? statsRes.value : null;
-    if (statsRes.status === 'rejected') {
-      warnings.push(`Variational 公开统计读取失败：${describe(statsRes.reason)}`);
-    }
-    const listing = detail?.listing ?? null;
     const olpTiers: VarOlpTierDetail[] = [];
     const tBase = buildOlpTier('base', 'Base 报价', detail?.quotes?.base ?? null);
     const t1k = buildOlpTier('1k', '$1k 档位', detail?.quotes?.size1k ?? null);
@@ -1097,14 +1114,17 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       : quoteTime === null ? true : now() - quoteTime > VAR_STALE_MS;
 
     const fundingFromRest = fundingRes.status === 'fulfilled' && fundingRes.value.rate !== null ? fundingRes.value : null;
-    const funding: LegFundingDetail = fundingFromRest
-      ?? (listing?.fundingAnnualized !== null && listing?.fundingAnnualized !== undefined
-        ? {
-            ...fundingNumbers(listing.fundingAnnualized * ((listing.fundingIntervalS ? listing.fundingIntervalS / 3600 : 1) / 8760), listing.fundingIntervalS ? listing.fundingIntervalS / 3600 : 1),
-            nextAt: null,
-            source: 'stats',
-          }
-        : { rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null });
+    const statsHours = intervalSecondsToHours(listing?.fundingIntervalS);
+    const funding: LegFundingDetail = !isCryptoPerp
+      ? { rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null }
+      : fundingFromRest
+        ?? (listing?.fundingAnnualized !== null && listing?.fundingAnnualized !== undefined
+          ? {
+              ...fundingNumbers(listing.fundingAnnualized * (statsHours / 8760), statsHours),
+              nextAt: null,
+              source: 'stats',
+            }
+          : { rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null });
 
     const position = posRes.status === 'fulfilled' ? posRes.value : null;
 

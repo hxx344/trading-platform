@@ -141,7 +141,7 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
     // Without explicit targetQty, indicative.qty must match probeQty passed to /api/quotes/indicative (P2-4)
     const defaultSize = await readDetails({ symbol: 'KAITOUSDT', longVenue: 'binance', shortVenue: 'variational' });
     assert.equal(defaultSize.short.indicative?.qty, lastIndicativeReqQty);
-    assert.equal(defaultSize.short.indicative?.qty, '1');
+    assert.equal(defaultSize.short.indicative?.qty, '100');
   } finally {
     session.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -415,6 +415,161 @@ test('HTTP 原生跨所未启用时 /api/native-spread/details 与 /symbols 返�
     await new Promise(resolve => server.close(resolve));
     ex.close();
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('跨所详情：Variational 28800s/14400s 资金费换算与 stats 回退、认证询价与非加密拦截', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ns-details-btc-8h-'));
+  let now = Date.UTC(2026, 11, 2, 11, 0, 0);
+  const addr = '0x33334444555566667777888899990000aaaabbbb';
+  const token = fakeVariationalToken(now + 3_600_000, 'd8h', addr);
+  let failFunding = false;
+  let meCalls = 0;
+  let fundingCalls = 0;
+  let indicativeCalls = 0;
+
+  const varFetch = async (url: string, init: RequestInit = {}) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/me') { meCalls++; return json({ token, address: addr }); }
+    if (u.pathname === '/api/funding/v2') {
+      fundingCalls++;
+      if (failFunding) return new Response('funding down', { status: 500 });
+      const base = u.searchParams.get('underlying');
+      const intervalS = base === 'WIF' ? 14_400 : 28_800;
+      return json({ underlying: base, predicted_funding_rate: '0.1095', funding_interval_s: intervalS, next_funding_time: now + 3_600_000 });
+    }
+    if (u.pathname === '/api/quotes/indicative') {
+      indicativeCalls++;
+      const body = JSON.parse(String(init.body ?? '{}')) as { instrument: Record<string, unknown>; qty: string };
+      assert.equal(body.instrument.funding_interval_s, 3600);
+      const isWif = body.instrument.underlying === 'WIF';
+      return json({
+        quote_id: `q-${indicativeCalls}`,
+        instrument: body.instrument,
+        qty: body.qty,
+        bid: isWif ? '0.139' : '59990',
+        ask: isWif ? '0.141' : '60010',
+        mark_price: isWif ? '0.14' : '60000',
+        timestamp: new Date(now).toISOString(),
+        qty_limits: { bid: { min_qty: '0.001', max_qty: '50', min_qty_tick: '0.001' }, ask: { min_qty: '0.001', max_qty: '50', min_qty_tick: '0.001' } },
+      });
+    }
+    if (u.pathname === '/api/positions' || u.pathname === '/api/orders/v2') return json([]);
+    return json({}, 404);
+  };
+
+  const publicFetch = async (url: string) => {
+    const u = new URL(url);
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/depth') {
+      return json({ E: now - 200, bids: [['59985', '2']], asks: [['59995', '2']] });
+    }
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/premiumIndex') {
+      const sym = u.searchParams.get('symbol') ?? 'BTCUSDT';
+      return json({ symbol: sym, markPrice: '59990', indexPrice: '59988', lastFundingRate: '0.0001', nextFundingTime: now + 3_600_000, time: now });
+    }
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/fundingInfo') return json([]);
+    if (u.hostname.includes('variational.io') && u.pathname === '/metadata/v2/stats') {
+      return json({
+        listings: [
+          {
+            ticker: 'BTC-PERP', contract_type: 'perpetual', name: 'Bitcoin', mark_price: '60000',
+            volume_24h: '420000000', open_interest: { long_open_interest: '80000000', short_open_interest: '40000000' },
+            funding: { interval_seconds: 28_800, next: { annualized_rate: '0.1095' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '59988', ask: '60012' }, size_1k: { bid: '59988', ask: '60012' }, size_100k: { bid: '59985', ask: '60015' } },
+          },
+          {
+            ticker: 'WIF-PERP', contract_type: 'perpetual', name: 'dogwifhat', mark_price: '0.14',
+            volume_24h: '5000000', open_interest: { long_open_interest: '100000', short_open_interest: '100000' },
+            funding: { interval_seconds: 14_400, next: { annualized_rate: '0.1095' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '0.139', ask: '0.141' } },
+          },
+          {
+            ticker: 'AAPL-PERP', contract_type: 'perpetual', name: 'Apple Inc.', mark_price: '230',
+            volume_24h: '41000', open_interest: { long_open_interest: '18000', short_open_interest: '16000' },
+            funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '229.9', ask: '230.1' } },
+          },
+          {
+            ticker: 'FOOSWAP-SWAP', contract_type: 'swap', name: 'Foo Crypto Swap', mark_price: '12',
+            volume_24h: '12000', open_interest: { long_open_interest: '5000', short_open_interest: '5000' },
+            funding: { interval_seconds: 86_400, next: { annualized_rate: '0.02' } },
+            quotes: { updated_at: new Date(now).toISOString(), base: { bid: '11.9', ask: '12.1' } },
+          },
+        ],
+      });
+    }
+    return json({}, 404);
+  };
+
+  const session = createVariationalSession({ dir, fetcher: varFetch as never, now: () => now, log: () => {} });
+  const fakeBn = new bn.FakeBinance();
+  fakeBn.info = [
+    bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL' }),
+    bn.symbolInfo({ symbol: 'WIFUSDT', baseAsset: 'WIF', contractType: 'PERPETUAL' }),
+    bn.symbolInfo({ symbol: 'AAPLUSDT', baseAsset: 'AAPL', contractType: 'PERPETUAL' }),
+    bn.symbolInfo({ symbol: 'FOOSWAPUSDT', baseAsset: 'FOOSWAP', contractType: 'PERPETUAL' }),
+    bn.symbolInfo({ symbol: 'NOTLISTEDUSDT', baseAsset: 'NOTLISTED', contractType: 'PERPETUAL' }),
+  ];
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
+  const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch: publicFetch as never, now: () => now });
+  const readDetails = createNativeSpreadDetails({
+    fetchImpl: publicFetch as never,
+    variationalFetch: varFetch as never,
+    variationalSession: session,
+    connectors: [bnConn, varConn],
+    accounts: () => [],
+    now: () => now,
+  });
+
+  try {
+    await session.update({ token, revision: 0 });
+    // 1. BTC 28800s (8h) via REST + indicative
+    const detail = await readDetails({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'variational', quantity: '0.1' });
+    assert.equal(detail.short.funding.intervalHours, 8);
+    assert.ok(Math.abs((detail.short.funding.rate ?? 0) - 0.0001) < 1e-10);
+    assert.ok(Math.abs((detail.short.funding.annualized ?? 0) - 0.1095) < 1e-12);
+    assert.equal(detail.short.indicative?.bid, '59990');
+    assert.deepEqual(detail.short.indicative?.qtyLimits, { minQuantity: '0.001', maxQuantity: '50', quantityStep: '0.001' });
+    assert.equal(detail.short.spec.quantityStep, '0.001');
+
+    // 2. WIF 14400s (4h) via REST + indicative
+    const wifDetail = await readDetails({ symbol: 'WIFUSDT', longVenue: 'binance', shortVenue: 'variational', quantity: '100' });
+    assert.equal(wifDetail.short.funding.intervalHours, 4);
+    assert.ok(Math.abs((wifDetail.short.funding.rate ?? 0) - (0.1095 * 4) / 8760) < 1e-12);
+    assert.equal(wifDetail.short.indicative?.bid, '0.139');
+
+    // 3. /api/funding/v2 fails -> fallback to stats snapshot preserves 28800s (8h) and 14400s (4h) even without varScreenerDetail
+    now += 20_000;
+    failFunding = true;
+    const btcStatsFallback = await readDetails({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'variational', quantity: '0.1' });
+    assert.equal(btcStatsFallback.short.funding.source, 'stats');
+    assert.equal(btcStatsFallback.short.funding.intervalHours, 8);
+    assert.ok(Math.abs((btcStatsFallback.short.funding.rate ?? 0) - 0.0001) < 1e-10);
+    const wifStatsFallback = await readDetails({ symbol: 'WIFUSDT', longVenue: 'binance', shortVenue: 'variational', quantity: '100' });
+    assert.equal(wifStatsFallback.short.funding.source, 'stats');
+    assert.equal(wifStatsFallback.short.funding.intervalHours, 4);
+    assert.ok(Math.abs((wifStatsFallback.short.funding.rate ?? 0) - (0.1095 * 4) / 8760) < 1e-12);
+
+    // 4. Non-crypto RWA (AAPL), crypto-named swap (FOOSWAP), and unlisted (NOTLISTED) must skip /api/funding/v2, /api/quotes/indicative, and /api/me
+    failFunding = false;
+    const meBefore = meCalls;
+    const fundingBefore = fundingCalls;
+    const indicativeBefore = indicativeCalls;
+    const aaplDetail = await readDetails({ symbol: 'AAPLUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    const swapDetail = await readDetails({ symbol: 'FOOSWAPUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    const unlistedDetail = await readDetails({ symbol: 'NOTLISTEDUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    assert.equal(meCalls, meBefore, '非加密/swap/未上架不得调用 /api/me');
+    assert.equal(fundingCalls, fundingBefore, '非加密/swap/未上架不得调用 /api/funding/v2');
+    assert.equal(indicativeCalls, indicativeBefore, '非加密/swap/未上架不得调用 /api/quotes/indicative');
+    assert.equal(aaplDetail.short.indicative, null);
+    assert.equal(swapDetail.short.indicative, null);
+    assert.equal(unlistedDetail.short.indicative, null);
+    assert.ok(aaplDetail.short.warnings.some(w => /不是 Variational 加密永续合约/.test(w)));
+    assert.ok(swapDetail.short.warnings.some(w => /不是 Variational 加密永续合约/.test(w)));
+    assert.ok(unlistedDetail.short.warnings.some(w => /未上架 NOTLISTED 永续合约/.test(w)));
+  } finally {
+    session.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });

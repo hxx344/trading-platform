@@ -796,3 +796,217 @@ test('Variational 保护价下截断不越界，余量不足拒发置 price_move
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_interval_s=3600；途中切换周期仍可平仓，非加密/swap/超长及 quote/place 均拦截', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-var-intervals-'));
+  let now = Date.UTC(2026, 11, 2, 10, 0, 0);
+  const addr = '0x22223333444455556666777788889999aaaabbbb';
+  const tok = fakeVariationalToken(now + 3_600_000, 'iv', addr);
+  const seenInstruments: unknown[] = [];
+  let statsFetchCalls = 0;
+  let marketCalls = 0;
+  let btcIntervalS = 28_800;
+  let statsMode: 'ok' | '500' | 'malformed' = 'ok';
+  const positions: { underlying: string; qty: string }[] = [];
+
+  const varFetch = async (url: string, init: RequestInit = {}) => {
+    const p = new URL(url).pathname;
+    if (p === '/api/me') {
+      return new Response(JSON.stringify({ token: tok, address: addr }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/quotes/indicative') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { instrument: Record<string, unknown>; qty: string };
+      seenInstruments.push(body.instrument);
+      const underlying = String(body.instrument.underlying);
+      const price = underlying === 'BTC' ? '60000' : '0.14';
+      const bid = underlying === 'BTC' ? '59990' : '0.139';
+      const ask = underlying === 'BTC' ? '60010' : '0.141';
+      return new Response(JSON.stringify({
+        quote_id: `q-iv-${seenInstruments.length}`,
+        instrument: body.instrument,
+        qty: body.qty,
+        bid,
+        ask,
+        mark_price: price,
+        timestamp: new Date(now).toISOString(),
+        qty_limits: { bid: { min_qty: '0.001', max_qty: '100', min_qty_tick: '0.001' }, ask: { min_qty: '0.001', max_qty: '100', min_qty_tick: '0.001' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/orders/new/market') {
+      marketCalls++;
+      const body = JSON.parse(String(init.body ?? '{}')) as { side: 'buy' | 'sell'; is_reduce_only: boolean };
+      const delta = body.side === 'buy' ? 0.1 : -0.1;
+      const existing = positions.find(item => item.underlying === 'BTC');
+      if (existing) existing.qty = String(Number(existing.qty) + delta);
+      else positions.push({ underlying: 'BTC', qty: String(delta) });
+      return new Response(JSON.stringify({
+        rfq_id: `rfq-iv-${marketCalls}`,
+        side: body.side,
+        qty: '0.1',
+        filled_qty: '0.1',
+        execution_price: body.side === 'buy' ? '60010' : '59990',
+        status: 'cleared',
+        updated_at: new Date(now).toISOString(),
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/positions') {
+      return new Response(JSON.stringify(positions.filter(item => Math.abs(Number(item.qty)) > 1e-12).map(item => ({
+        position_info: { instrument: { underlying: item.underlying, instrument_type: 'perpetual_future', settlement_asset: 'USDC' }, qty: item.qty },
+      }))), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p === '/api/orders/v2') {
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const statsFetch = async () => {
+    statsFetchCalls++;
+    if (statsMode === '500') return new Response('unavailable', { status: 500 });
+    if (statsMode === 'malformed') return new Response(JSON.stringify({ error: 'rate limited' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({
+      listings: [
+        { ticker: 'BTC-PERP', contract_type: 'perpetual', name: 'Bitcoin', mark_price: '60000', funding: { interval_seconds: btcIntervalS, next: { annualized_rate: '0.1095' } } },
+        { ticker: 'WIF-PERP', contract_type: 'perpetual', name: 'dogwifhat', mark_price: '0.14', funding: { interval_seconds: 14_400, next: { annualized_rate: '0.1095' } } },
+        { ticker: 'AAPL-PERP', contract_type: 'perpetual', name: 'Apple Inc.', mark_price: '230', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'EIDO-PERP', contract_type: 'perpetual', name: 'iShares ETF', mark_price: '11', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'US500-PERP', contract_type: 'perpetual', name: 'US 500 Index', mark_price: '6000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'GOLD-SWAP', contract_type: 'swap', name: 'Gold Swap', mark_price: '3600', funding: { interval_seconds: 86_400, next: { annualized_rate: '0.02' } } },
+        { ticker: 'FOOSWAP-SWAP', contract_type: 'swap', name: 'Foo Crypto Swap', mark_price: '12', funding: { interval_seconds: 86_400, next: { annualized_rate: '0.02' } } },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const session = createVariationalSession({ dir, fetcher: varFetch as never, now: () => now, log: () => {} });
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const fakeBn = new bn.FakeBinance();
+  fakeBn.clock = now;
+  fakeBn.fillAll = true;
+  fakeBn.info = [
+    bn.symbolInfo({ symbol: 'BTCUSDT', baseAsset: 'BTC', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 }),
+    bn.symbolInfo({ symbol: 'WIFUSDT', baseAsset: 'WIF', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 }),
+  ];
+  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
+    ? bn.json({ lastUpdateId: 1027024, symbol: 'BTCUSDT', bidPrice: '60020', bidQty: '5', askPrice: '60030', askQty: '5', time: now - 200 })
+    : fakeBn.fetch(String(url), init ?? {});
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
+  const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
+  const { aster, asterTrading } = createSimulatedVenues(() => now);
+  const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
+
+  try {
+    ex.acquire();
+    ex.registerAccount(bn.binding());
+    await session.update({ token: tok, revision: 0 });
+    const creds = session.tradingCredentials()!;
+    const varBinding = { venue: 'variational' as const, environment: 'mainnet' as const, accountId: creds.address!, accountMode: 'one-way' as const, credentialVersion: creds.credentialVersion };
+    ex.registerAccount(varBinding);
+
+    const ac = new AbortController();
+    // 1. BTC (28800s) fresh statsFetch & WIF (14400s) statsCache hit
+    const btcInst = await varConn.instrument('BTCUSDT', { signal: ac.signal });
+    assert.equal(btcInst.symbol, 'BTCUSDT');
+    assert.equal(btcInst.settleAsset, 'USDC');
+    const wifInst = await varConn.instrument('WIFUSDT', { signal: ac.signal });
+    assert.equal(wifInst.symbol, 'WIFUSDT');
+    assert.equal(statsFetchCalls, 1, '第 2 次查询应命中 statsCache');
+
+    // 2. Full open + mid-position funding interval change (28800 -> 14400 -> 3600) + manual close completed
+    const openPlan = await ex.nativePreview({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'variational', action: 'open', quantity: '0.1', slippageBps: 20 }, SESSION);
+    assert.ok(openPlan.id);
+    assert.equal(openPlan.legs.length, 2);
+    assert.equal(openPlan.legs[0]!.symbol, 'BTCUSDT');
+    const openJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(openPlan.id), SESSION).job.id);
+    assert.equal(openJob.status, 'completed');
+
+    for (let step = 0; step < 5; step++) {
+      now += 13_000; fakeBn.clock = now;
+      assert.equal(ex.acquire(), true);
+    }
+    btcIntervalS = 14_400;
+    const closePlan = await ex.nativePreview({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'variational', action: 'close', quantity: '0.1', slippageBps: 20 }, SESSION);
+    assert.equal(closePlan.legs[1]!.reduceOnly, true);
+    btcIntervalS = 3_600;
+    const closeJob = await settle({ ex, advance(ms) { now += ms; fakeBn.clock = now; ex.acquire(); } } as Harness, ex.confirm(confirm(closePlan.id), SESSION).job.id);
+    assert.equal(closeJob.status, 'completed');
+
+    // 3. Sent indicative instruments strictly keep funding_interval_s = 3600
+    assert.ok(seenInstruments.length >= 2);
+    for (const inst of seenInstruments) {
+      assert.deepEqual(Object.keys(inst as object).sort(), ['funding_interval_s', 'instrument_type', 'settlement_asset', 'underlying']);
+      assert.equal((inst as { funding_interval_s: number }).funding_interval_s, 3600);
+      assert.equal((inst as { instrument_type: string }).instrument_type, 'perpetual_future');
+      assert.equal((inst as { settlement_asset: string }).settlement_asset, 'USDC');
+    }
+
+    // 4. Reject equity, etf, index, swap (both commodity and crypto-named), >16-char base, and unlisted across instrument/quote/place (both open and reduceOnly)
+    const rejectedNonCrypto = ['AAPLUSDT', 'EIDOUSDT', 'US500USDT', 'GOLDUSDT', 'FOOSWAPUSDT'];
+    for (const sym of rejectedNonCrypto) {
+      await assert.rejects(varConn.instrument(sym, { signal: ac.signal }), /不是 Variational 加密永续合约/);
+      await assert.rejects(varConn.quote(sym, { signal: ac.signal }), /不是 Variational 加密永续合约/);
+      for (const reduceOnly of [false, true]) {
+        await assert.rejects(
+          varConn.place(varBinding, { clientOrderId: `bad-${reduceOnly}`, symbol: sym, side: 'buy', positionSide: 'long', quantity: '1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
+          (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
+        );
+      }
+    }
+    await assert.rejects(varConn.instrument('NOTLISTEDUSDT', { signal: ac.signal }), /未上架 NOTLISTED 永续合约/);
+    await assert.rejects(varConn.quote('NOTLISTEDUSDT', { signal: ac.signal }), /未上架 NOTLISTED 永续合约/);
+    for (const reduceOnly of [false, true]) {
+      await assert.rejects(
+        varConn.place(varBinding, { clientOrderId: `unlisted-${reduceOnly}`, symbol: 'NOTLISTEDUSDT', side: 'buy', positionSide: 'long', quantity: '1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
+        (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
+      );
+    }
+    await assert.rejects(varConn.instrument('ABCDEFGHIJKLMNOPQUSDT', { signal: ac.signal }), /不在 Variational 原生可交易合约内/);
+    await assert.rejects(varConn.quote('ABCDEFGHIJKLMNOPQUSDT', { signal: ac.signal }), /不在 Variational 可读合约内/);
+    await assert.rejects(
+      varConn.place(varBinding, { clientOrderId: 'bad-len', symbol: 'ABCDEFGHIJKLMNOPQUSDT', side: 'buy', positionSide: 'long', quantity: '1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
+      (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
+    );
+
+    // 5. L084: reduceOnly place succeeds on both HTTP 500 and HTTP 200 malformed stats (no listings), while non-reduceOnly refuses
+    for (const mode of ['500', 'malformed'] as const) {
+      for (let step = 0; step < 5; step++) {
+        now += 13_000; fakeBn.clock = now;
+        assert.equal(ex.acquire(), true);
+      }
+      statsMode = mode;
+      const reduceReport = await varConn.place(
+        varBinding,
+        { clientOrderId: `red-${mode}`, symbol: 'BTCUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+        { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' },
+      );
+      assert.equal(reduceReport.status, 'filled');
+      await assert.rejects(
+        varConn.place(varBinding, { clientOrderId: `open-${mode}`, symbol: 'BTCUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' }),
+        (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent',
+      );
+    }
+    statsMode = 'ok';
+
+    const sharedMap = new Map([
+      ['BTC', { symbol: 'BTC', contractType: 'perpetual', category: 'crypto', fundingIntervalS: 28_800, markPrice: 60_000 }],
+      ['AAPL', { symbol: 'AAPL', contractType: 'perpetual', category: 'equity', fundingIntervalS: 28_800, markPrice: 230 }],
+      ['GOLD', { symbol: 'GOLD', contractType: 'swap', category: 'commodity', fundingIntervalS: 86_400, markPrice: 3_600 }],
+    ]);
+    const sharedConn = createVariationalConnector({
+      session,
+      fetcher: varFetch as never,
+      statsLookup: base => sharedMap.get(base) ?? null,
+      statsFetch: async () => { throw new Error('不应走回退 statsFetch'); },
+      now: () => now,
+    });
+    assert.equal((await sharedConn.instrument('BTCUSDT', { signal: ac.signal })).symbol, 'BTCUSDT');
+    await assert.rejects(sharedConn.instrument('AAPLUSDT', { signal: ac.signal }), /不是 Variational 加密永续合约/);
+    await assert.rejects(sharedConn.instrument('GOLDUSDT', { signal: ac.signal }), /不是 Variational 加密永续合约/);
+    await assert.rejects(sharedConn.quote('AAPLUSDT', { signal: ac.signal }), /不是 Variational 加密永续合约/);
+  } finally {
+    session.stop();
+    ex.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

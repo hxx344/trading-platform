@@ -114,7 +114,7 @@ test('路由解析和表单构建支持动态 USDT 永续合约并拒绝保留�
   assert.equal(ticket.automation, undefined);
 });
 
-test('Var 筛选跳转链接：仅限 1:1 小时频加密永续并按资费差优先定多空方向', () => {
+test('Var 筛选跳转链接：仅限 1:1 加密永续（不限资金费周期）并按资费差优先定多空方向', () => {
   const baseItem = {
     symbol: 'KAITO',
     category: 'crypto',
@@ -128,10 +128,22 @@ test('Var 筛选跳转链接：仅限 1:1 小时频加密永续并按资费差�
   };
   assert.equal(varScreenerNativeHref(baseItem), '#/native-spread/KAITOUSDT/variational/okx');
   assert.equal(varScreenerNativeHref(baseItem, 'binance'), '#/native-spread/KAITOUSDT/binance/variational');
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    symbol: 'BTC',
+    fundingIntervalS: 28800,
+    externalFunding: [{ venue: 'binance', symbol: 'BTCUSDT', annualized: 0.05, rate: 0.00004, intervalHours: 8, nextAt: null }],
+  }, 'binance'), '#/native-spread/BTCUSDT/binance/variational');
+  assert.equal(varScreenerNativeHref({
+    ...baseItem,
+    symbol: 'WIF',
+    fundingIntervalS: 14400,
+    externalFunding: [{ venue: 'okx', symbol: 'WIF-USDT-SWAP', annualized: 0.45, rate: 0.0004, intervalHours: 8, nextAt: null }],
+  }), '#/native-spread/WIFUSDT/variational/okx');
+  assert.equal(varScreenerNativeHref({ ...baseItem, fundingIntervalS: null }), '#/native-spread/KAITOUSDT/variational/okx');
   assert.equal(varScreenerNativeHref(baseItem, 'gate'), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, category: 'equity' }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, contractType: 'swap' }), null);
-  assert.equal(varScreenerNativeHref({ ...baseItem, fundingIntervalS: 14400 }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: '1000PEPE', externalFunding: [{ venue: 'binance', symbol: '1000PEPEUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'CL' }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'LUNA' }), null);

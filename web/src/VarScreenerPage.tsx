@@ -76,7 +76,7 @@ function ageLabel(at: number | null, now: number): string {
   return min < 60 ? `${min}m 前` : `${Math.round(min / 60)}h 前`;
 }
 
-export function VarScreenerPage({ onExpired }: { onExpired: () => void }) {
+export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNativeSpread?: boolean; onExpired: () => void }) {
   const live = useLiveResource<VarScreenerView>(VAR_SCREENER_PATH, {
     intervalMs: VAR_SCREENER_REFRESH_MS,
     timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
@@ -521,7 +521,7 @@ export function VarScreenerPage({ onExpired }: { onExpired: () => void }) {
                 const isExpanded = expandedTickers.has(item.ticker);
                 const top4 = visibleExternalFunding.slice(0, 4);
                 const extraCount = visibleExternalFunding.length - top4.length;
-                const nativeHref = varScreenerNativeHref(item);
+                const nativeHref = hasNativeSpread ? varScreenerNativeHref(item) : null;
                 return <Fragment key={item.ticker}>
                   <tr data-ticker={item.ticker}>
                     <td className="num">{idx + 1}</td>
@@ -635,7 +635,7 @@ export function VarScreenerPage({ onExpired }: { onExpired: () => void }) {
                         <div className="var-ext-detail-grid">
                           {visibleExternalFunding.map(ext => {
                             const pairGap = computeBestFundingGap(item.fundingAnnualized, [ext]);
-                            const extHref = varScreenerNativeHref(item, ext.venue);
+                            const extHref = hasNativeSpread ? varScreenerNativeHref(item, ext.venue) : null;
                             return (
                               <div key={ext.venue} className="var-ext-detail-card">
                                 <div className="var-ext-detail-top">

@@ -812,6 +812,35 @@ test('外所资金费状态机：单所 451/429 降级、空闲休眠、监控�
   bigFeed.close();
 });
 
+test('cryptoBases 包含 28800s 与 14400s 的 1:1 加密永续，同时排除非加密/swap/倍率合约', async () => {
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => new Response(JSON.stringify({
+      listings: [
+        { ticker: 'WIF-PERP', contract_type: 'perpetual', name: 'dogwifhat', mark_price: '0.14', volume_24h: '5000000', funding: { interval_seconds: 14_400, next: { annualized_rate: '0.1' } } },
+        { ticker: 'ARB-PERP', contract_type: 'perpetual', name: 'Arbitrum', mark_price: '0.5', volume_24h: '8000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0.1' } } },
+        { ticker: 'AAPL-PERP', contract_type: 'perpetual', name: 'Apple Inc.', mark_price: '230', volume_24h: '9000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0' } } },
+        { ticker: 'XAU-SWAP', contract_type: 'swap', name: 'Swap on Gold Spot', mark_price: '3600', volume_24h: '9000000', funding: { interval_seconds: 86_400, next: { annualized_rate: '0.03' } } },
+        { ticker: '1000PEPE-PERP', contract_type: 'perpetual', name: '1000PEPE', mark_price: '0.01', volume_24h: '9000000', funding: { interval_seconds: 28_800, next: { annualized_rate: '0.1' } } },
+      ],
+    }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    log: () => {},
+  });
+  try {
+    await settle();
+    const bases = feed.cryptoBases();
+    assert.ok(bases.includes('BTC'));
+    assert.ok(bases.includes('ARB'), '应包含 28800s 周期的动态加密永续');
+    assert.ok(bases.includes('WIF'), '应包含 14400s 周期的动态加密永续');
+    assert.equal(bases.indexOf('ARB') < bases.indexOf('WIF'), true, '动态合约按 24h 成交额降序排列');
+    assert.equal(bases.includes('AAPL'), false);
+    assert.equal(bases.includes('XAU'), false);
+    assert.equal(bases.includes('1000PEPE'), false);
+  } finally {
+    feed.close();
+  }
+});
+
 test('P3 回归：open 连接仅发送一次初始订阅，Binance premiumIndex 失败时保留已获取的 fundingInfo，只读令牌不唤醒外所 REST', async t => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   const sockets: FakeSocket[] = [];

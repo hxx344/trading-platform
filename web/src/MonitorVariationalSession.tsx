@@ -10,7 +10,8 @@ import {
 // The Var token form under the Variational row (M-3d-1 + M-3d-3), laid out as the workbench's modules/monitor/app/variational-session.tsx
 // (8470785). Changed: times are UTC like the rest of this page; reads, saves and manual refreshes go through api() (POST with
 // the page request header); a 401 hands over to the login page. Both vr-token and optional vr-ll-token stay in password fields only:
-// never in React state, browser storage or the URL, and both fields are cleared after a save and when the form closes.
+// never in React state, browser storage or the URL. Unlike the workbench, the form stays open across tab switches (visibilitychange)
+// so users can copy vr-token and vr-ll-token in turns, while still clearing both fields on save, remove, manual close/unmount and pagehide.
 export type VariationalSessionEndpoints = { session: string; refresh: string; remove?: string };
 type Props = {
   id: string;
@@ -46,8 +47,8 @@ export function VariationalSessionForm({
   const input = useRef<HTMLInputElement | null>(null);
   const llInput = useRef<HTMLInputElement | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const callbacks = useRef({ onClose, onSaved, onExpired, onRemoved });
-  callbacks.current = { onClose, onSaved, onExpired, onRemoved };
+  const callbacks = useRef({ onSaved, onExpired, onRemoved });
+  callbacks.current = { onSaved, onExpired, onRemoved };
   const dialog = useDialogGuard();
 
   const run = useCallback(async (kind: 'loading' | 'saving' | 'refreshing' | 'removing', body?: unknown) => {
@@ -104,13 +105,16 @@ export function VariationalSessionForm({
   useEffect(() => {
     const field = input.current, llField = llInput.current;
     void run('loading');
-    const hide = () => { if (document.hidden) callbacks.current.onClose(); };
-    document.addEventListener('visibilitychange', hide);
-    return () => {
-      pending.current?.abort(); pending.current = null;
+    const clearFields = () => {
       if (field) field.value = '';
       if (llField) llField.value = '';
-      document.removeEventListener('visibilitychange', hide);
+      setHasToken(false);
+    };
+    window.addEventListener('pagehide', clearFields);
+    return () => {
+      pending.current?.abort(); pending.current = null;
+      clearFields();
+      window.removeEventListener('pagehide', clearFields);
     };
     // Read once when the form mounts or endpoint paths change; callbacks stay in refs so parent polling cannot reset the form.
   }, [run]);

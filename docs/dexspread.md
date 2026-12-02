@@ -1745,5 +1745,5 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ### 43.3 验证与审查
 
-- 已运行：`pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`），定向单测 `test/dex-orders.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-live.test.ts`、`web/test/varlighter-form.test.mjs`（164 通过）与相关测试 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-livekeys.test.ts`、`test/agent-proof.test.ts`（50 通过），以及在 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）下的静态、移动滚动与 2 笔动态下单测速浏览器验收（0 Console/CSP 错误）。
-- 未运行：全仓 `pnpm test`、Linux 安装与 `systemd` 验收（交由 GitHub Actions `ci.yml` 运行）以及线上真实账户下单测速复测；独立只读审查及复核见 [2026-12-02-dex-order-timing.md](reviews/2026-12-02-dex-order-timing.md)。
+- 已运行：在最终源码版本（`f860e74`）上通过 `pnpm check`、`pnpm build:web`、定向单测 `test/dex-orders.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-live.test.ts`、`web/test/varlighter-form.test.mjs`（164 通过）与相关单测 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-livekeys.test.ts`、`test/agent-proof.test.ts`、`test/varlighter.test.ts`（111 通过）；并在 `fcc9cba`（第 1 轮版本）完成 `node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`）及 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）下的静态、移动滚动与 2 笔动态下单测速浏览器验收（0 Console/CSP 错误）。两轮独立只读 R3 审查第 2 轮结论为 **`通过（0 P0 / 0 P1 / 0 P2 / 0 P3）`**，详情见 [2026-12-02-dex-order-timing.md](reviews/2026-12-02-dex-order-timing.md)。
+- 未运行：全仓 `pnpm test`、Linux 安装与 `systemd` 验收（交由 GitHub Actions `ci.yml` 运行）以及线上真实账户下单测速复测。

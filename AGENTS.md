@@ -4,6 +4,13 @@
 
 主任务和各子代理的模型、推理档位默认随运行配置。用户当次另有指定时按其要求执行。
 
+## 开工前同步
+
+新会话或新建工作树可能从落后的本地 `main` 切出。开始读代码、调研或改代码前，先执行 `git fetch origin` 并检查 `git merge-base --is-ancestor origin/main HEAD`：
+
+- 若返回非零且工作区干净：无本分支独有提交（`git log --oneline origin/main..HEAD` 为空）时直接 `git merge --ff-only origin/main` 对齐最新主线再开工；已有本分支提交时先 `git rebase origin/main`（有冲突就停下报告，不自行取舍）。
+- 若工作区已有归属不明的未提交改动，先停下核对，不要直接覆盖或变基。
+
 ## 开发前必读
 
 | 改动涉及 | 先读 |
@@ -52,7 +59,7 @@
 定级、严重级别、审查维度、自审清单、独立审查、合并门槛、审查记录、提交信息格式与流程都在 [docs/code-review.md](docs/code-review.md)。
 
 - 动手前按该文件第 2 节定级 R1/R2/R3；R3（资金、凭据与鉴权、部署激活、数据库结构、唯一写者边界）先写清影响面与回滚再改代码。
-- 合入与发布不开合并请求：改动提交与改版本号的发布提交在本地备齐，本地检查与独立审查通过后，用 `git push --atomic origin HEAD:main v<版本>` 一次推送 main 与标签。这样 main 上只跑一次 ci，发布等的就是这一次；分开推送或走合并请求会让同样的代码多跑几次。ci 没通过时不会发布：偶发失败就重跑 ci 再重跑发布运行里失败的任务，代码有问题就在 main 上修复后用新版本号重新发布。只合入不发布时同样直接推 main。Claude Code 里用 `/release` 按这套流程执行，定义在 `.claude/skills/release/SKILL.md`，规则改动时两处一起改。
+- 合入与发布不开合并请求：改动提交与改版本号的发布提交在本地备齐，本地检查与独立审查通过后，用 `git push --atomic origin HEAD:main v<版本>` 一次推送 main 与标签。这样 main 上只跑一次 ci，发布等的就是这一次；分开推送或走合并请求会让同样的代码多跑几次。ci 没通过时不会发布：偶发失败就重跑 ci 再重跑发布运行里失败的任务，代码有问题就在 main 上修复后用新版本号重新发布。只合入不发布时同样直接推 main。在独立工作树推完 `HEAD:main` 后，若检出本地 `main` 的主工作树工作区干净，顺手快进同步本地 `main`（`git -C <主工作树> merge --ff-only origin/main`；若主工作树有未提交改动或无法快进则跳过并提醒用户），避免后续新会话仍从旧版切出。Claude Code 里用 `/release` 按这套流程执行，定义在 `.claude/skills/release/SKILL.md`，规则改动时两处一起改。
 
 ### Claude Code 的项目配置
 

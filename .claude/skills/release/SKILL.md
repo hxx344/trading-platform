@@ -23,7 +23,7 @@ git log --oneline origin/main..HEAD
 - 工作区有未提交的改动：属于本次任务的，先按 code-review.md《提交信息》提交；归属不明的，停下问用户。
 - `origin/main..HEAD` 为空：没有可发布的内容，告诉用户并结束。
 - HEAD 不在 `origin/main` 之上（`git merge-base --is-ancestor origin/main HEAD` 失败）：`git rebase origin/main`。有冲突就停下报告，不自行取舍。不用裸 `git stash`。
-- 只有纯文档提交：直接 `git push origin HEAD:main`，不改版本号、不打标签，结束。
+- 只有纯文档提交：直接 `git push origin HEAD:main`，不改版本号、不打标签，并按第 7 节同步主工作树本地 `main` 后结束。
 
 ## 2. 核对合并门槛
 
@@ -106,6 +106,7 @@ git push --atomic origin HEAD:main v<版本>
 
 - 被拒（main 已前进）：`git tag -d v<版本>`，`git fetch origin`，`git rebase origin/main`。新进的提交改了代码就回到第 4 步重做检查和分支 CI；只改了文档就重新打标签再推。
 - 不要分开推 main 和标签，也不要开合并请求：那样同样的代码会多跑几次 CI。
+- 推送成功后（含纯文档直接推 `HEAD:main`）：通过 `git worktree list` 找到检出 `[main]` 的主工作树，确认其工作区干净（`git -C <主工作树> status --porcelain` 为空）后执行 `git -C <主工作树> merge --ff-only origin/main` 同步本地 `main`，避免后续新会话仍从旧版切出；若主工作树有未提交改动或无法快进，跳过并在汇报中提醒用户，不要覆盖主工作区。
 
 ## 8. 跟到发布完成
 

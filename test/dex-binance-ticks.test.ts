@@ -15,6 +15,7 @@ import { createTickRecorder, hostBinanceFeed, workerTickSink, type TickSink } fr
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { TICK_SEQ, createTickWriter, openTickReader, openTickStore } from '../src/varlighter/tick-store.ts';
+import { VARIATIONAL_STATS } from '../src/vendor/variational-market.mjs';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z');
 const NVDA = 'lighter:NVDA|entropy:NVDA', TPAIR = 'rh:T|lighter:T', LIVE_BTC = 'rh:BTC|lighter:BTC';
@@ -311,4 +312,61 @@ test('引擎：启用配对对应的 Binance 合约随两腿一起录；只读�
   assert.equal(second.views.ticks(LIVE_BTC, 'a', null, null).leg, 'rh:BTC', '两腿的读法不变');
   assert.throws(() => second.views.ticks('lighter:NVDA|entropy:NVDA', 'binance', null, null), (error: { status?: number; code?: string }) => error.status === 404 && error.code === 'binance_unmapped');
   assert.throws(() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b 或 binance/);
+});
+
+test('引擎：Var 配对也触发 Binance 参考腿录制；关闭 Binance 分场所开关后断开连接，恢复开启重连', async t => {
+  const { dir, closing } = tempDir(t), tickFile = path.join(dir, 'ticks.sqlite'), VAR_BTC = 'var:BTC|rh:BTC';
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  store.setState(SETTINGS_KEY, { revision: 3, global: { ...DEFAULT_GLOBAL }, symbols: { [VAR_BTC]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: [], combos: ['var|rh'], pairs: [] }, T0);
+  const state = { clock: T0, logs: [] as string[], binanceSockets: [] as FakeSocket[], rhSockets: [] as FakeSocket[] };
+  const engine = createVarLighterEngine({
+    store, tickStoreFile: tickFile, tickBinance: true, now: () => state.clock, log: line => { state.logs.push(line); },
+    fetchImpl: async (url: string) => {
+      if (url === BINANCE_FAPI_EXCHANGE_INFO) return Response.json({ symbols: [contract('BTC')] });
+      if (url === VARIATIONAL_STATS) {
+        return Response.json({ listings: [{
+          ticker: 'BTC', name: 'Bitcoin', mark_price: '100', funding_rate: '0.01', funding_interval_s: 3600,
+          quotes: { updated_at: new Date(state.clock - 1_000).toISOString(), base: { bid: '99.98', ask: '100.02' }, size_1k: { bid: '99.95', ask: '100.05' } },
+        }] });
+      }
+      return Response.json({ code: 200, order_book_details: [MARKET] });
+    },
+    connect: url => {
+      const socket = new FakeSocket(url);
+      if (url.includes('binance')) state.binanceSockets.push(socket);
+      else state.rhSockets.push(socket);
+      return socket;
+    },
+  });
+  let closed = false;
+  closing(() => { if (!closed) engine.close(); });
+
+  engine.startStreams();
+  for (const s of state.rhSockets) s.open();
+  await engine.refreshCatalog(new AbortController().signal, 'rh');
+  await engine.pollVar(new AbortController().signal);
+  await settle();
+  assert.equal(state.binanceSockets.length, 1, 'Var 配对进入在录清单后触发 Binance 参考腿连接');
+  const firstBin = state.binanceSockets[0]!;
+  firstBin.open();
+  await engine.views.recording({ venues: { binance: false } });
+  await settle();
+  assert.equal(firstBin.readyState, 3, '关闭 Binance 参考腿后立即断开参考腿连接');
+
+  await engine.views.recording({ venues: { binance: true } });
+  await settle();
+  assert.equal(state.binanceSockets.length, 2, '重新打开 Binance 参考腿后重连');
+  const secondBin = state.binanceSockets[1]!;
+  secondBin.open();
+  state.clock = T0 + 2_000;
+  secondBin.push(ticker('BTCUSDT', '100.03', '100.04'));
+  engine.close(); closed = true;
+  await settle();
+  assert.equal(state.logs.filter(line => line.includes('逐笔录制') || line.includes('Binance')).length, 0);
+
+  const readerEngine = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'second.sqlite')), tickStoreFile: tickFile, connect: () => new FakeSocket(), now: () => T0 + 10_000 });
+  closing(() => readerEngine.close());
+  const binView = readerEngine.views.ticks(VAR_BTC, 'binance', null, null);
+  assert.equal(binView.leg, 'binance:BTCUSDT');
+  assert.deepEqual(binView.rows, [[T0 + 2_000, null, null], [T0 + 2_000, 100.03, 100.04]]);
 });

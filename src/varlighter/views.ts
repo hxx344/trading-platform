@@ -10,7 +10,8 @@ import type { ScalpLiveConfig, ScalpLivePairParams, ScalpPreset, ScalpPresetId, 
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSummaryRow, ScalpSkipStats } from './scalp-live.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
-import type { RecordStats } from './recorder.ts';
+import type { RecordSettings, RecordStats, RecordVenue } from './recorder.ts';
+export type { RecordSettings, RecordVenue };
 import type { SignalRecord } from './tick-store.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
@@ -124,6 +125,12 @@ export interface OrphanRow {
   position: PositionSummary | null;
 }
 export interface RecordingView extends RecordStats {
+  /** 本服务是否具备录制库路径；未配置时无法开启录制。旧版状态没有这一项。 */
+  available?: boolean;
+  /** 持久化录制开关配置（总开关 + 按场所开关）。旧版状态没有这一项。 */
+  settings?: RecordSettings;
+  /** 各 DEX 场所当前正在跟踪的腿数。旧版状态没有这一项。 */
+  venueLegs?: Record<VenueId, number>;
   /** 写入端的保留期与容量保护阈值。旧版状态没有这一项。 */
   policy?: { retentionDays: number; maxBytes: number; minFreeBytes: number; maintenanceMs?: number };
 }

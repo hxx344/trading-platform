@@ -6,10 +6,10 @@ import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSet
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { ScalpExit, ScalpHow, ScalpParams } from '../../../src/varlighter/scalp.ts';
-import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
+import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordSettings, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
-export type { PairModeResult, PairStrategyMode };
+export type { PairModeResult, PairStrategyMode, RecordSettings, RecordVenue };
 
 export const VARLIGHTER_BASE = '/api/varlighter';
 /** 触发 Hyperliquid 代理核验的写接口前端请求超时（高于后端 20s 与 IPC 25s）。 */
@@ -116,6 +116,21 @@ export function parseState(raw: unknown): StateView {
     : { ...row, directions: value.settings.symbols?.[row.key]?.directions ?? ALL_DIRECTIONS }) };
 }
 
+export const RECORD_VENUE_OPTIONS: readonly { id: RecordVenue; label: string }[] = [
+  { id: 'var', label: 'Var' },
+  { id: 'lighter', label: 'Lighter 主网' },
+  { id: 'rh', label: 'Lighter RH' },
+  { id: 'entropy', label: 'Entropy' },
+  { id: 'xyz', label: 'XYZ' },
+  { id: 'binance', label: 'Binance 参考腿' },
+];
+export function recordingToggleBody(change: { enabled?: boolean; venue?: { id: RecordVenue; on: boolean } }): { enabled?: boolean; venues?: Partial<Record<RecordVenue, boolean>> } {
+  return {
+    ...(change.enabled !== undefined ? { enabled: change.enabled } : {}),
+    ...(change.venue !== undefined ? { venues: { [change.venue.id]: change.venue.on } } : {}),
+  };
+}
+
 type RecordingBadge = { text: string; tone: 'info' | 'warn' | 'bad' | '' };
 /** 每分钟报告一次，连续两个周期没有新报告或时钟回拨后，显示上次读数。 */
 export function recordingReportFresh(at: number | null | undefined, now: number, interval: number | undefined): boolean {
@@ -125,6 +140,7 @@ export function recordingReportFresh(at: number | null | undefined, now: number,
 export function recordingStatus(record: RecordingView, fresh: boolean, now: number): RecordingBadge {
   if (!fresh) return { text: '状态待更新', tone: 'warn' };
   if (record.error) return { text: record.on === false ? '未能启动' : '录制异常', tone: 'bad' };
+  if (record.settings?.enabled === false) return record.on === true ? { text: '正在停写', tone: 'warn' } : { text: '已关闭', tone: '' };
   if (record.on === false) return { text: '未启用', tone: '' };
   const storage = record.storage;
   if (storage?.error) return { text: '上次存储维护失败', tone: 'bad' };
@@ -132,12 +148,19 @@ export function recordingStatus(record: RecordingView, fresh: boolean, now: numb
   if (storage?.full === true) return { text: '存储保护已停写', tone: 'bad' };
   if (storage === undefined && record.full === true) return { text: '上次批次回报停写', tone: 'warn' };
   if (record.on !== true || record.error !== null) return { text: '状态未上报', tone: '' };
-  if (record.legs === 0) return { text: '已启用 · 等待配对', tone: '' };
+  if (record.legs === 0) {
+    const venues = record.settings?.venues;
+    if (venues && !venues.var && !venues.lighter && !venues.rh && !venues.entropy && !venues.xyz) {
+      return venues.binance ? { text: '已启用 · 仅录参考腿', tone: 'info' } : { text: '已启用 · 全部场所已关', tone: 'warn' };
+    }
+    return { text: '已启用 · 等待配对', tone: '' };
+  }
   if (record.lastWriteAt === null) return { text: '已启用 · 等待首次写入', tone: '' };
   return { text: '已启用', tone: 'info' };
 }
 
-export function binanceRecordingConnection(ref: RecordingView['binance'], fresh: boolean, now: number, interval: number | undefined): RecordingBadge {
+export function binanceRecordingConnection(ref: RecordingView['binance'], fresh: boolean, now: number, interval: number | undefined, enabled = true): RecordingBadge {
+  if (!enabled) return { text: '已关闭', tone: '' };
   if (!ref) return { text: '未收到工作线程报告', tone: '' };
   if (!fresh) return { text: '连接待更新', tone: 'warn' };
   if (ref.reportedAt !== undefined && !recordingReportFresh(ref.reportedAt, now, interval)) return { text: '参考腿报告已过期', tone: 'warn' };

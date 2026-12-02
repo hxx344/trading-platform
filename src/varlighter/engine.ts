@@ -22,7 +22,7 @@ import { createLeadTester } from './lead-streams.ts';
 import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
 import { LEAD_DB_FILE } from './lead-store.ts';
 import type { BinanceRefPair } from './binance-ticks.ts';
-import { createTickRecorder, directTickSink, workerTickSink } from './recorder.ts';
+import { RECORD_SETTINGS_KEY, RECORD_VENUES, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type RecordSettings } from './recorder.ts';
 import { TICK_DB_FILE, TICK_MAINTENANCE_MS, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type SignalOutcome, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
@@ -48,7 +48,7 @@ import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsErr
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, RecordingView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -455,15 +455,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         log,
         dexMarkets: leadMarketsSnapshot,
       });
-  // 逐笔一档录制（第 30 节）：正式运行时由工作线程写库，主线程只攒批。
+  // 逐笔一档录制（第 30 节）：正式运行时由工作线程写库，主线程只攒批；开关配置持久化在 state 表 RECORD_SETTINGS_KEY。
+  let recordSettings: RecordSettings = normalizeRecordSettings(store.state<unknown>(RECORD_SETTINGS_KEY), log);
   const resolvedTickFile = tickStoreFile ?? (useLeadWorker ? join(dirname(store.file), TICK_DB_FILE) : null);
   const makeTickSink = tickSink ?? (useLeadWorker ? workerTickSink : directTickSink);
   const recorder = createTickRecorder({
     sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined),
+    enabled: recordSettings.enabled,
     log,
   });
-  /** 在录的腿：「场所:市场编号」→ 腿键。 */
+  /** 在录的行情流腿：「场所:市场编号」→ 腿键；在录的 Var 代码；各场所当前跟踪的腿数。 */
   let recordLegs = new Map<string, string>();
+  let recordVarSymbols = new Set<string>();
+  let recordVenueLegs: Record<VenueId, number> = { var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 };
+  const varRecordedAt = new Map<string, number>();
+  let recordingSaveQueue: Promise<void> = Promise.resolve();
   let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity;
   const traderCache = new Map<LiveVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
@@ -1497,32 +1503,58 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     syncRecordLegs([...activeKeys()]);
   }
-  /** 逐笔录制的腿（第 30 节）：启用的与有持仓的配对里，两腿都是行情流、身份没有判为不符的那些的每条腿，不设上限。 */
+  /** 逐笔录制的腿（第 30、46 节）：按总开关与分场所开关纳入已启用、自适应套利、剥头皮或有实盘持仓的非 mismatch 配对（含 Var）。 */
   function syncRecordLegs(active: readonly string[]): void {
     try {
-      const byMarket = new Map<string, string>(), readers = new Map<string, () => { bid: number; ask: number } | null>();
+      const counts: Record<VenueId, number> = { var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 };
+      if (!recordSettings.enabled || !recorder.enabled() || resolvedTickFile === null) {
+        recordLegs = new Map();
+        recordVarSymbols = new Set();
+        recordVenueLegs = counts;
+        recorder.setLegs(new Map());
+        recorder.setRefPairs([]);
+        return;
+      }
+      const byMarket = new Map<string, string>(), readers = new Map<string, (() => { bid: number; ask: number } | null) | null>();
+      const varSymbols = new Set<string>();
       const refs: BinanceRefPair[] = [];
       for (const key of active) {
         const pair = pairOf(key);
-        if (!pair || pair.identity === 'mismatch' || !isLive(pair.a.venue) || !isLive(pair.b.venue)) continue;
+        if (!pair || pair.identity === 'mismatch') continue;
         // Binance 合约参考腿（第 36 节）：两条腿的代码与标记价交给写入端，由它对应合约并核价。
-        refs.push({ pair: pair.key, bases: [pair.a, pair.b].map(leg => ({ symbol: leg.symbol, mark: leg.market.mark })) });
+        if (recordSettings.venues.binance) {
+          refs.push({ pair: pair.key, bases: [pair.a, pair.b].map(leg => ({ symbol: leg.symbol, mark: leg.market.mark })) });
+        }
         for (const leg of [pair.a, pair.b]) {
-          const venue = leg.venue as LiveVenue, id = leg.market.id, name = legKey(leg);
+          if (!recordSettings.venues[leg.venue]) continue;
+          const name = legKey(leg);
+          if (leg.venue === 'var') {
+            if (!varSymbols.has(leg.symbol)) {
+              varSymbols.add(leg.symbol);
+              readers.set(name, null);
+              counts.var++;
+            }
+            continue;
+          }
+          const venue = leg.venue as LiveVenue, id = leg.market.id;
+          if (!readers.has(name)) counts[venue]++;
           byMarket.set(`${venue}:${id}`, name);
           readers.set(name, () => { const stream = live.get(venue)!.stream; return stream?.running ? stream.topAt(id, now()) : null; });
         }
       }
       recordLegs = byMarket;
+      recordVarSymbols = varSymbols;
+      recordVenueLegs = counts;
       recorder.setLegs(readers);
       recorder.setRefPairs(refs);
     } catch (error) { log(`varlighter: 逐笔录制的腿没有更新：${message(error)}`); }
   }
-  /** 记一次到线信号的判断结果（第 30 节）；出错不影响调用方。 */
+  /** 记一次到线信号的判断结果（第 30 节）；总开关关或两腿所在录制场所均关闭时不记；出错不影响调用方。 */
   function recordSignal(step: Pick<SampleStep, 'pair' | 'sample' | 'params' | 'baseline' | 'decision'>, outcome: SignalOutcome, reason: string | null): void {
     try {
       const { pair, sample, params, baseline, decision } = step;
-      if (decision.kind !== 'open') return;
+      if (decision.kind !== 'open' || !recordSettings.enabled) return;
+      if (!recordSettings.venues[pair.a.venue] && !recordSettings.venues[pair.b.venue]) return;
       recorder.signal({ t: sample.t, pair: pair.key, direction: decision.direction, outcome, reason, deviation: decision.deviation, baseline: baseline?.median ?? null, entryBps: params.entryBps,
         aBid: sample.aBid0, aAsk: sample.aAsk0, bBid: sample.bBid0, bAsk: sample.bAsk0 });
     } catch { /* 录制不影响开平仓判断 */ }
@@ -1970,6 +2002,58 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return inserted.length;
   }
 
+  function recordVarFailure(time: number): void {
+    if (!recordSettings.enabled || !recordSettings.venues.var || !recordVarSymbols.size) return;
+    for (const symbol of recordVarSymbols) {
+      const leg = `var:${symbol}`, lastAt = varRecordedAt.get(symbol);
+      if (lastAt !== undefined && time - lastAt > 3 * VAR_POLL_MS) {
+        if (recorder.gap(leg, time)) varRecordedAt.set(symbol, time);
+      } else {
+        recorder.markGap(leg);
+      }
+    }
+  }
+
+  /** 将本轮 Var 报价写入逐笔录制库（有新鲜 token 询价优先用最贴近一档的最小数量询价，否则用公开 metadata/stats 一档）。 */
+  function recordVarQuotes(asked: ReadonlyMap<string, TokenQuote>): void {
+    if (!recordSettings.enabled || !recordSettings.venues.var || !recordVarSymbols.size) return;
+    const checkAt = now();
+    const bestToken = new Map<string, TokenQuote>();
+    for (const key of [...activeKeys()].sort()) {
+      const pair = pairOf(key);
+      if (!pair || pair.identity === 'mismatch') continue;
+      const varSide = pair.a.venue === 'var' ? pair.a : pair.b.venue === 'var' ? pair.b : null;
+      if (!varSide || !recordVarSymbols.has(varSide.symbol)) continue;
+      const token = asked.get(key);
+      if (!token || checkAt - token.at > TOKEN_QUOTE_MAX_AGE_MS || !(token.bid > 0 && token.ask >= token.bid)) continue;
+      const prev = bestToken.get(varSide.symbol);
+      if (!prev || token.qty < prev.qty || (token.qty === prev.qty && token.at > prev.at)) {
+        bestToken.set(varSide.symbol, token);
+      }
+    }
+    for (const symbol of recordVarSymbols) {
+      const leg = `var:${symbol}`, lastAt = varRecordedAt.get(symbol), token = bestToken.get(symbol);
+      if (token) {
+        if (lastAt === undefined || token.at > lastAt) {
+          if (recorder.tick(leg, token.bid, token.ask, token.at)) varRecordedAt.set(symbol, token.at);
+        }
+        continue;
+      }
+      const quote = listings.get(symbol)?.quote ?? null;
+      if (quote && (lastAt === undefined || quote.at > lastAt)) {
+        if (recorder.tick(leg, quote.bid0, quote.ask0, quote.at)) varRecordedAt.set(symbol, quote.at);
+        continue;
+      }
+      if (!quote || (lastAt !== undefined && checkAt - lastAt > 3 * VAR_POLL_MS)) {
+        if (lastAt !== undefined && checkAt - lastAt > 3 * VAR_POLL_MS) {
+          if (recorder.gap(leg, checkAt)) varRecordedAt.set(symbol, checkAt);
+        } else {
+          recorder.markGap(leg);
+        }
+      }
+    }
+  }
+
   /**
    * 每分钟一轮：拉 Var 报价，（有 token 时）询价；有 Var 腿的配对按报价时刻对齐另一腿当时的一档（盘口冲击取行情流的当前盘口），写库、计入基线（带 Var 腿的配对不开仓）。
    */
@@ -1979,13 +2063,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     try { fetched = await fetchVarListings(fetchImpl, signal, now); } catch (error) { varSource.error = message(error); }
     const receivedAt = now();
     const stats: PollStats = { at: receivedAt, listings: fetched?.length ?? 0, fresh: 0, unchanged: 0, noQuote: 0, noTop: 0, written: 0, noLive: 0, blocked: {}, tokenOk: 0, tokenFailed: 0, tokenSkipped: 0 };
-    if (!fetched) return;
+    if (!fetched) { recordVarFailure(receivedAt); return; }
     if (varSource.ok === null || receivedAt - varSource.ok > 3 * VAR_POLL_MS) varHealthySince = receivedAt;
     varSource.ok = receivedAt; varSource.error = null; varSource.count = fetched.length;
     listings = new Map(fetched.map(listing => [listing.ticker, listing]));
     varMarkets = new Map(fetched.map(listing => [listing.ticker, varMarket(listing)]));
     rebuildPairs();
     const asked = await tokenQuotes(signal, stats);
+    recordVarQuotes(asked);
     const fresh: { pair: PairInfo; sample: Sample }[] = [];
     for (const pair of pairs) {
       if (pair.identity === 'mismatch' || (pair.a.venue !== 'var' && pair.b.venue !== 'var')) continue;
@@ -2290,6 +2375,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const sides = spread && baseline ? effectiveParams.directions.map(direction => direction === 'a_rich' ? spread.sellA - baseline.median : baseline.median - spread.buyA) : [];
     return done(standing, false, sides.length ? Math.max(...sides) : null);
   }
+  const recordView = (): RecordingView => ({
+    ...recorder.status(),
+    available: resolvedTickFile !== null,
+    settings: { enabled: recordSettings.enabled, venues: { ...recordSettings.venues } },
+    venueLegs: { ...recordVenueLegs },
+    policy: { retentionDays: TICK_RETENTION_DAYS, maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES, maintenanceMs: TICK_MAINTENANCE_MS },
+  });
+
   function state(): StateView {
     const time = now(), openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
     const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = store.liveNetSince(dayStart(time));
@@ -2343,7 +2436,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
         })),
         live: lastLive, push: { ...pushStats },
-        record: { ...recorder.status(), policy: { retentionDays: TICK_RETENTION_DAYS, maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES, maintenanceMs: TICK_MAINTENANCE_MS } },
+        record: recordView(),
         combos: COMBOS.map(combo => ({ combo, name: comboName(combo), enabled: settings.combos.includes(combo), pairs: pairs.filter(pair => !pair.custom && `${pair.a.venue}|${pair.b.venue}` === combo).length })),
       },
       firstSampleAt: firstSample === undefined ? (firstSample = store.firstSampleAt()) : firstSample,
@@ -2865,7 +2958,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const pair = parsePairKey(key) ?? reject('invalid_symbol', KEY_HINT);
       const hasEntropy = pair.a.venue === 'entropy' || pair.b.venue === 'entropy';
       if (!hasEntropy || (pair.a.venue === 'entropy' && pair.b.venue === 'entropy')) return reject('invalid_symbol', '剥头皮回测要求配对正好一条腿是 Entropy');
-      return reject('invalid_symbol', '领先腿须是行情流场所（Var 腿没有逐笔录制）');
+      return reject('invalid_symbol', '领先腿须是行情流场所（Var 腿仅按分钟轮询录制，不适用于剥头皮回测）');
     }
     return { entropy: parsed.entropy, lead: parsed.lead };
   }
@@ -3851,6 +3944,40 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return commitPlan();
   }
 
+  /** 切换逐笔录制总开关或分场所开关：先持久化配置，再串行启停写入端并同步跟踪腿。 */
+  async function updateRecording(body: unknown): Promise<RecordingView> {
+    if (resolvedTickFile === null) return reject('recording_unavailable', '当前服务未配置逐笔录制库', 409);
+    let next: RecordSettings;
+    try { next = readRecordSettings(body, recordSettings); }
+    catch (error) { if (error instanceof ParamsError) return reject('invalid_params', error.message); throw error; }
+    const changed = next.enabled !== recordSettings.enabled
+      || RECORD_VENUES.some(venue => next.venues[venue] !== recordSettings.venues[venue]);
+    const needsApply = next.enabled !== recorder.enabled();
+    if (!changed && !needsApply) return recordView();
+    if (changed) {
+      const time = now();
+      const disabledVenues = RECORD_VENUES.filter(venue => !next.venues[venue]).join('、') || '无';
+      store.writeLiveTransaction(() => {
+        store.setState(RECORD_SETTINGS_KEY, next, time);
+        store.event(time, 'settings', null, `逐笔录制开关已更新：总开关 ${next.enabled ? '开启' : '关闭'}，停录场所：${disabledVenues}`);
+      });
+      recordSettings = next;
+    }
+    if (!recordSettings.enabled) {
+      recordLegs = new Map();
+      recordVarSymbols = new Set();
+      recordVenueLegs = { var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 };
+    }
+    const step = recordingSaveQueue.catch(() => {}).then(async () => {
+      const want = recordSettings.enabled;
+      if (recorder.enabled() !== want) await recorder.setEnabled(want, now());
+      if (recordSettings.enabled === recorder.enabled()) syncRecordLegs([...activeKeys()]);
+    });
+    recordingSaveQueue = step;
+    await step;
+    return recordView();
+  }
+
   return {
     /** 某场所的行情流（测试用）；未在采集时为 null。 */
     stream: (venue: LiveVenue = 'rh') => live.get(venue)!.stream,
@@ -3865,7 +3992,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     /** 测试用：立即执行一次后台补核检查（定时器每 AGENT_TICK_MS 执行的同一函数）。 */
     entropyAgentTick: agentRefreshTick,
-    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, readiness,
+    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: updateRecording, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       scalp: scalpView, scalpConfig, scalpClose, scalpDismiss, scalpResume,

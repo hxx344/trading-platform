@@ -250,6 +250,14 @@
 - 服务器经代理出网时，工作线程里的行情连接是否走了代理。
 - 这条腿与两腿在本机接收时间上的对齐情况，和领先测速（`view=lead_analyze`）对同一标的给出的领先延迟是否一致。
 - 工作线程多一条连接后服务的内存与 `/api/host` 事件循环延迟有没有变化。
+
+## 待实测：逐笔录制开关与 Var 腿分钟轮询落库（[dexspread.md](dexspread.md) 第 46 节，v0.158.0）
+
+只在单元测试、替身预览端（`dev-varlighter.ts`）与无头浏览器开关交互上验证过，尚未在真实服务器上带实时 Var 行情与登录态 token 跑过。上线后经 `#/varlighter` 页面与只读 MCP `varlighter` 核对并回填本节：
+
+- 在 `#/varlighter` 切换 `逐笔录制总开关` OFF→ON 与单独关闭再打开 `Var` / `Binance 参考腿` 后，`POST /api/varlighter/recording` 的开关状态经 DEX 服务重启是否仍持久保留，且关闭总开关后工作线程退出、重新开启后恢复写入前是否正常带断点且无额外 `dropped`。
+- 开启「仅采集」且规格一致的含 Var 配对后，实际登录态 `TokenQuote`（同代码取最小 `qty`）与公开 `metadata/stats` 回退在 `view=ticks`（`leg=a` 或逆序对 `leg=b`）写下的时间戳是否严格按 60 秒轮询源时刻递增、`60s flush` 未多出假关键帧且 `dropped` 保持为 0。
+- `Binance 参考腿` 在关闭分场所开关时是否立即断连，且仅含 Var 的配对是否正常驱动 Binance 参考腿核价与入库。
 ## 待实测：DEX 价差止损持续确认（[dexspread.md](dexspread.md) 第 31 节，v0.133.0）
 
 只在单元测试、替身后端的本地预览与周末逐笔录制的离线核对上验证过。上线后经只读 MCP 的 `varlighter` 核对，结果回填本节与 [dexspread.md](dexspread.md) 第 31 节：

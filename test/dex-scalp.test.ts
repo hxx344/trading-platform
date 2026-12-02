@@ -148,7 +148,7 @@ test('工作线程读录制库：按腿键与时段读逐笔，经同一个回�
   // A、B 两腿换位也认（Entropy 在 A 腿）。
   assert.equal(((await views.backtest({ ...body, symbol: 'entropy:SNDK|lighter:SNDK' })) as ScalpView).lead.leg, 'lighter:SNDK');
   await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'lighter:SNDK|rh:SNDK' })), /正好一条腿是 Entropy/);
-  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'var:SNDK|entropy:SNDK' })), /Var 腿没有逐笔录制/);
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'var:SNDK|entropy:SNDK' })), /Var 腿仅按分钟轮询录制/);
   // 不带手续费：先报配对不对，而不是「手续费未知」。
   await assert.rejects(Promise.resolve().then(() => views.backtest({ mode: 'scalp', symbol: 'lighter:SNDK|rh:SNDK', hours: 1 })), /正好一条腿是 Entropy/);
 

@@ -177,7 +177,7 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
     </section>
     {view.orphans?.length ? <Orphans view={view} rows={view.orphans} write={orphanWrite} onChanged={onChanged} />
       : orphanWrite.message ? <div className="vl-actions"><Callout tone={orphanWrite.message.tone}>{orphanWrite.message.text}</Callout><button type="button" className="button secondary" onClick={orphanWrite.clear}>知道了</button></div> : null}
-    <RecordingPanel record={view.sources.record} now={view.now} fresh={signalTime !== null} />
+    <RecordingPanel record={view.sources.record} now={view.now} fresh={signalTime !== null} onChanged={onChanged} />
     <section className="panel" aria-label="价差总览">
       <div className="panel-heading"><h2>价差总览</h2><span className="muted">单位：基点（1 基点 = 0.01%）{view.firstSampleAt ? <span title={new Date(view.firstSampleAt).toLocaleString()}> · 数据自 {age(view.firstSampleAt, view.now)}开始采集</span> : ' · 还没有样本'}</span></div>
       <div className="vl-toolbar">
@@ -204,12 +204,13 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
         {simple ? <dl>
           <dt>当前价差</dt><dd>同一资产在两个场所的价格差（配对里写在前面的场所相对后面的场所，有 Var 时 Var 在前），正数表示前面的更贵。下面的「平时」是近期同一时段的常见水平。</dd>
           <dt>策略模式</dt><dd>这里是所有配对的唯一启停入口。双实时行情流配对可在「关 / 自适应 / 普通」间一键切换：选中「自适应」或「普通」即自动纳入实盘白名单，在「实盘准备」打开实盘总开关后即可按信号下真实订单，无需再到另外两页重复勾选；停用时已有持仓仍照常平仓。含 Var 腿的配对只支持「仅采集」，仅做数据采样与回测。</dd>
+          <dt>逐笔录制</dt><dd>可开关录制总开关或单独开关各场所。打开后仅录制「已启用 / 仅采集」或尚有持仓、且规格一致的配对，包含按每分钟轮询时间戳落库的 Var 腿；关闭总开关会停止写入所有逐笔、信号与 Binance 参考腿，已录历史保留。</dd>
           <dt>距开仓</dt><dd>现在的价差比平时偏了多少，对比这个标的的开仓线。进度条满了就到了开仓线，这一行会高亮；真正开仓前还要过风控与实盘限额，也只做该配对参数里允许的方向。数据超过 5 分钟没更新的行不高亮。</dd>
           <dt>操作方向</dt><dd>价差回到平时水平时能赚钱的做法：贵的一边卖出，便宜的一边买入。现在还没有偏离的配对不显示方向。</dd>
           <dt>交易成本</dt><dd>开仓加平仓、两条腿合计要付的成本（不含滑点），小字把它分成两项：「买卖价差」是两个场所买价与卖价之间的差，开仓和平仓各吃一次；「手续费」是两条腿开平共四次成交付给场所的费用。偏离要明显大于合计才有利润；买卖价差写「估算」的是按一档价估算，写「手续费未知」的合计只有买卖价差。</dd>
           <dt>还想看更多</dt><dd>右上角切到「完整」，可以看基线、偏离 σ、两个方向的可成交价差、资金费和样本数。</dd>
         </dl> : <p>有 Var 腿的每分钟一个 Var 报价、对齐对手腿当时的一档；两腿都是行情流的每 5 秒（未启用每 20 秒），已启用或有持仓的一档一有变化就判断开平仓。策略模式一列统一控制所有配对（双行情流切换「自适应」或「普通」后自动同步实盘白名单），信号列的入场阈值是当前生效的值。A 是配对键里的第一条腿（有 Var 时为 Var）。卖 A 价差 = A 买价 ÷（乘数 × B 卖价）− 1，买 A 价差 = A 卖价 ÷（乘数 × B 买价）− 1，按各配对名义金额取档（≤ 1000 美元用 1k 档）；往返成本 = 买卖价差（买 A 价差 − 卖 A 价差，两腿盘口的往返成本）+ 手续费（两腿开平四次成交，2 ×（A 费率 + B 费率）），不含滑点，小字分列这两项；
-          已启用或有持仓的配对订阅行情流腿的完整盘口（WebSocket）算冲击，其余用一档价估算（标「估」）。信号列只比较允许开仓的方向，偏离减入场阈值达到 0 即到线。资金费只作参考，两腿都折成年化。</p>}
+          已启用或有持仓的配对订阅行情流腿的完整盘口（WebSocket）算冲击，其余用一档价估算（标「估」）。信号列只比较允许开仓的方向，偏离减入场阈值达到 0 即到线。资金费只作参考，两腿都折成年化。上方的「逐笔录制」支持总开关与分场所开关；启用 Var 录制时，已开启「仅采集」且规格一致的 Var 配对也会按 60 秒轮询时间戳落库（优先按量询价，无有效询价时回退公开一档）。</p>}
       </details>
     </section>
   </>;

@@ -9,16 +9,20 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { SETTINGS_KEY, TICKS_PAGE_MAX, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
+import { varLighterViews, routePage } from '../src/dex/host.ts';
+import { SETTINGS_KEY, TICKS_PAGE_MAX, VAR_POLL_MS, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { Sample } from '../src/varlighter/model.ts';
-import { SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
+import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
-import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
+import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
 import { TICK_MAINTENANCE_MS, TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
 import { startTickMaintenance, type TickWorkerRequest } from '../src/varlighter/tick-worker.ts';
+import { createVarQuoter, varInstrument } from '../src/varlighter/varquote.ts';
+import { VARIATIONAL_STATS } from '../src/vendor/variational-market.mjs';
+import { fakeVariationalToken } from './monitor-fake.ts';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z'); // 周一纽约 10:00（盘中）
 const DAY = 86_400_000;
@@ -779,12 +783,458 @@ test('引擎：录制库文件损坏时不录、不影响引擎；只读接口�
   assert.equal(engine.views.state().sources.record?.on, false, '引擎照常运行');
 });
 
-test('引擎：没有给录制库路径的测试引擎不录，状态如实显示', t => {
+test('引擎：没有给录制库路径的测试引擎不录，状态如实显示', async t => {
   const { dir, closing } = tempDir(t);
   const engine = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'varlighter.sqlite')), connect: () => new FakeSocket(), now: () => T0 });
   closing(() => engine.close());
-  assert.deepEqual(engine.views.state().sources.record, { on: false, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null, storage: null,
-    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3, maintenanceMs: 60_000 } });
+  assert.deepEqual(engine.views.state().sources.record, {
+    on: false, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null, storage: null,
+    available: false,
+    settings: DEFAULT_RECORD_SETTINGS,
+    venueLegs: { var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 },
+    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3, maintenanceMs: 60_000 },
+  });
   assert.equal(existsSync(path.join(dir, 'ticks.sqlite')), false);
   assert.deepEqual(engine.views.ticks(LIVE_BTC, 'a', null, null).rows, []);
+  await assert.rejects(() => engine.views.recording({ enabled: false }), (error: { status?: number; code?: string }) => error.status === 409 && error.code === 'recording_unavailable');
+});
+
+test('开关校验与兼容：readRecordSettings 局部更新与严格报错，normalizeRecordSettings 兼容回退', () => {
+  assert.deepEqual(RECORD_VENUES, ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance']);
+  const partial = readRecordSettings({ venues: { var: false, binance: false } }, DEFAULT_RECORD_SETTINGS);
+  assert.deepEqual(partial, { enabled: true, venues: { var: false, lighter: true, rh: true, entropy: true, xyz: true, binance: false } });
+  assert.deepEqual(readRecordSettings({ enabled: false }, partial), { ...partial, enabled: false });
+  for (const bad of [null, [], 'x', { extra: true }, { enabled: 'yes' }, { venues: 'all' }, { venues: { okx: false } }, { venues: { var: 1 } }]) {
+    assert.throws(() => readRecordSettings(bad), ParamsError);
+  }
+  const warns: string[] = [];
+  assert.deepEqual(normalizeRecordSettings(null, line => warns.push(line)), DEFAULT_RECORD_SETTINGS);
+  assert.equal(warns.length, 0);
+  const compat = normalizeRecordSettings({ enabled: false, venues: { var: false, future_dex: true } }, line => warns.push(line));
+  assert.deepEqual(compat, { enabled: false, venues: { var: false, lighter: true, rh: true, entropy: true, xyz: true, binance: true } });
+  assert.equal(warns.length, 0, '未来版本新增的场所键静默忽略');
+  const broken = normalizeRecordSettings({ enabled: 'bad', venues: 'bad' }, line => warns.push(line));
+  assert.deepEqual(broken, DEFAULT_RECORD_SETTINGS);
+  assert.equal(warns.length, 2);
+});
+
+test('录制缓冲：快速连切 setEnabled(false)->setEnabled(true) 仍恢复开启；gap() 仅首次写断点时返回 true', async () => {
+  const batches: TickBatch[] = [];
+  let closes = 0;
+  let sinkGen = 0;
+  const recorder = createTickRecorder({
+    sink: handlers => {
+      const id = ++sinkGen;
+      return {
+        post(batch) { batches.push(batch); handlers.ack({ seq: batch.seq, rows: batch.ticks.length, written: batch.ticks.length, signals: batch.signals.length, bytes: 1, full: false, error: null }); return true; },
+        async close() { closes += id > 0 ? 1 : 0; },
+      };
+    },
+  });
+  recorder.setLegs(new Map([['var:BTC', null]]));
+  assert.equal(recorder.tick('var:BTC', 100, 101, T0), true);
+  recorder.flush(T0 + 3 * TICK_KEYFRAME_MS);
+  assert.equal(batches.flatMap(b => b.ticks).length, 2, '轮询腿（read=null）flush 时不补 60 秒假关键帧');
+  assert.equal(recorder.gap('var:BTC', T0 + 1_000), true);
+  assert.equal(recorder.gap('var:BTC', T0 + 2_000), false, '已是断点态不再重复写断点');
+
+  const off = recorder.setEnabled(false, T0 + 3_000);
+  const backOn = recorder.setEnabled(true, T0 + 4_000);
+  assert.equal(recorder.enabled(), false);
+  await Promise.all([off, backOn]);
+  assert.equal(recorder.enabled(), true, '背靠背关后立刻开须恢复启用状态');
+  assert.equal(recorder.status().on, true);
+  assert.equal(recorder.status().legs, 1, '跳过拆卸时保留原跟踪腿与游标，无需重调 setLegs');
+  assert.equal(recorder.tick('var:BTC', 102, 103, T0 + 5_000), true);
+  await recorder.close(T0 + 6_000);
+  assert.equal(closes >= 1, true);
+  assert.deepEqual(batches.flatMap(b => b.ticks).map(r => [r[0], Math.floor(r[1] / TICK_SEQ), r[2], r[3]]), [
+    ['var:BTC', T0, null, null],
+    ['var:BTC', T0, 100, 101],
+    ['var:BTC', T0 + 1_000, null, null],
+    ['var:BTC', T0 + 5_000, 102, 103],
+  ]);
+});
+
+test('录制缓冲：异步 teardownSink 尚在等待 close() 时并发 setEnabled(true)，须等旧 sink 完全退出后再建新 sink', async () => {
+  let opened = 0, closed = 0, releaseClose!: () => void;
+  const closeGate = new Promise<void>(resolve => { releaseClose = resolve; });
+  const recorder = createTickRecorder({
+    sink: handlers => {
+      const id = ++opened;
+      return {
+        post(batch) { handlers.ack({ seq: batch.seq, rows: batch.ticks.length, written: batch.ticks.length, signals: batch.signals.length, bytes: 1, full: false, error: null }); return true; },
+        async close() {
+          if (id === 1) await closeGate;
+          closed++;
+        },
+      };
+    },
+  });
+  assert.equal(opened, 1);
+  const disabling = recorder.setEnabled(false, T0 + 1_000);
+  await new Promise(resolve => setImmediate(resolve));
+  const enabling = recorder.setEnabled(true, T0 + 2_000);
+  assert.equal(opened, 1, '旧 sink.close() 未完成前绝不能提前启动第二个 sink');
+  releaseClose();
+  await Promise.all([disabling, enabling]);
+  assert.deepEqual([opened, closed, recorder.enabled(), recorder.status().on], [2, 1, true, true]);
+  await recorder.close(T0 + 3_000);
+});
+
+test('工作线程写入端：运行时异步 exit 触发 lost 清空维护读数并限频，满 TICK_RESPAWN_MS 后自动重拉起并恢复', async () => {
+  let now = T0, spawns = 0;
+  const workers: (EventEmitter & { postMessage(msg: TickWorkerRequest): void })[] = [];
+  const logs: string[] = [];
+  const recorder = createTickRecorder({
+    log: line => logs.push(line),
+    sink: handlers => workerTickSink('unused', handlers, () => now, undefined, () => {
+      spawns++;
+      const worker = Object.assign(new EventEmitter(), {
+        postMessage(message: TickWorkerRequest) { if (message.type === 'close') queueMicrotask(() => worker.emit('exit', 0)); },
+      });
+      workers.push(worker);
+      return worker as unknown as Worker;
+    }),
+  });
+  recorder.signal(signal(now));
+  recorder.flush(now);
+  assert.equal(spawns, 1);
+  workers[0]!.emit('message', { type: 'storage', status: { checkedAt: now, bytes: 2048, freeBytes: 8192, full: false, error: null } });
+  assert.equal(recorder.status().storage?.bytes, 2048);
+
+  // 工作线程意外退出：触发 lost，清 storage，置 error，进入退避。
+  workers[0]!.emit('exit', 137);
+  assert.equal(recorder.status().storage, null);
+  assert.match(recorder.status().error ?? '', /退出/);
+
+  now += TICK_RESPAWN_MS - 1;
+  recorder.signal({ ...signal(now), outcome: 'opened' });
+  recorder.flush(now);
+  assert.equal(spawns, 1, '退避期内不重拉起');
+
+  now += 1;
+  recorder.signal({ ...signal(now), outcome: 'opened' });
+  recorder.flush(now);
+  assert.equal(spawns, 2, '退避期满后自动拉起新线程');
+  workers[1]!.emit('message', { type: 'storage', status: { checkedAt: now, bytes: 4096, freeBytes: 8192, full: false, error: null } });
+  assert.equal(recorder.status().error, null);
+  assert.equal(recorder.status().storage?.bytes, 4096);
+  await recorder.close(now);
+});
+
+test('引擎：并发重叠开关 Promise.all([off, on]) 最终保持开启并正常续录', async t => {
+  const { tickFile, engine, sockets, state, start, close } = recordingEngine(t);
+  await start();
+  const [r1, r2] = await Promise.all([
+    engine.views.recording({ enabled: false }),
+    engine.views.recording({ enabled: true }),
+  ]);
+  assert.ok(r1 && r2);
+  assert.deepEqual([engine.views.state().sources.record?.on, engine.views.state().sources.record?.settings?.enabled, engine.views.state().sources.record?.legs], [true, true, 2]);
+  state.clock = T0 + 1_000;
+  sockets.get('rh')!.push(bookOf(102.5));
+  close();
+
+  const reader = openTickReader(tickFile);
+  try {
+    const rhTicks = reader.ticksAfter('rh:BTC', 0, 50).map(r => [Math.floor(r.k / TICK_SEQ), round(r.bid), round(r.ask)]);
+    assert.ok(rhTicks.some(r => r[0] === T0 + 1_000 && r[2] === 102.51));
+  } finally { reader.close(); }
+});
+
+test('引擎：总开关关停写入、重启保持关闭、重开写断点、失败可重试与 HTTP 路由', async t => {
+  const { dir, closing, tickFile, engine, store, sockets, state, start, close } = recordingEngine(t);
+  await start();
+  state.clock = T0 + 1_000; sockets.get('rh')!.push(bookOf(101));
+  state.clock = T0 + 5_000;
+  engine.sampleLive();
+  assert.ok(engine.views.state().sources.record!.pending >= 2);
+
+  // 关闭总开关：排空并停止，后续行情和信号不再入库。
+  const offView = await engine.views.recording({ enabled: false });
+  assert.equal(offView.on, false);
+  assert.equal(offView.settings?.enabled, false);
+  assert.equal(offView.legs, 0);
+  const writtenBeforeOff = offView.written;
+  state.clock = T0 + 6_000; sockets.get('rh')!.push(bookOf(103));
+  state.clock = T0 + 10_000; engine.sampleLive();
+  assert.deepEqual([engine.views.state().sources.record?.pending, engine.views.state().sources.record?.written], [0, writtenBeforeOff]);
+  close();
+
+  // 使用同一个 store 重启新引擎：总开关保持关闭。
+  const store2 = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const sockets2 = new Map<string, FakeSocket>();
+  const engine2 = createVarLighterEngine({
+    store: store2, tickStoreFile: tickFile, now: () => state.clock, log: line => { state.logs.push(line); },
+    fetchImpl: async () => Response.json({ code: 200, order_book_details: [MARKET] }),
+    connect: url => { const s = new FakeSocket(); sockets2.set(venueOf(url), s); return s; },
+  });
+  closing(() => engine2.close());
+  assert.equal(engine2.views.state().sources.record?.on, false);
+  assert.equal(engine2.views.state().sources.record?.settings?.enabled, false);
+  engine2.startStreams();
+  for (const s of sockets2.values()) s.open();
+  for (const v of ['rh', 'lighter'] as const) await engine2.refreshCatalog(new AbortController().signal, v);
+  state.clock = T0 + 12_000;
+  for (const v of ['rh', 'lighter']) { sockets2.get(v)!.push(stats(100, 'subscribed')); sockets2.get(v)!.push(bookOf(100)); }
+  assert.equal(engine2.views.state().sources.record?.legs, 0, '重启后开关仍为关时不得起录');
+
+  // 重新开启总开关并推新一档：写入先带 (null, null) 断点或新报价，HTTP 路由 200/400/409 正确。
+  const hostViews = varLighterViews({ engine: engine2, error: null });
+  const okRes = await routePage(hostViews, { method: 'POST', path: 'recording', query: [], body: { enabled: true } }, () => {});
+  assert.equal(okRes.status, 200);
+  assert.equal((okRes.body as { on: boolean }).on, true);
+  assert.equal((okRes.body as { legs: number }).legs, 2);
+  const badRes = await routePage(hostViews, { method: 'POST', path: 'recording', query: [], body: { venues: { okx: false } } }, () => {});
+  assert.equal(badRes.status, 400);
+  state.clock = T0 + 13_000; sockets2.get('rh')!.push(bookOf(102));
+  engine2.close();
+
+  const reader = openTickReader(tickFile);
+  try {
+    const rhTicks = reader.ticksAfter('rh:BTC', 0, 100).map(r => [Math.floor(r.k / TICK_SEQ), round(r.bid), round(r.ask)]);
+    assert.ok(rhTicks.some(r => r[0] === T0 + 1_000 && r[1] === 100.99));
+    assert.equal(rhTicks.some(r => r[0] === T0 + 6_000), false, '关闭期间推的一档不落库');
+    assert.ok(rhTicks.some(r => r[0] === T0 + 13_000 && r[2] === 102.01), '重开总开关后恢复录制');
+  } finally { reader.close(); }
+
+  // 写入端首次开启失败后再次提交 { enabled: true } 允许重试。
+  let failOpen = true;
+  const retryEngine = createVarLighterEngine({
+    store: openVarLighterStore(path.join(dir, 'retry.sqlite')),
+    tickStoreFile: path.join(dir, 'retry-ticks.sqlite'),
+    tickSink: (file, handlers, getNow) => { if (failOpen) throw new Error('boom'); return directTickSink(file, handlers, getNow); },
+    connect: () => new FakeSocket(), now: () => T0,
+  });
+  closing(() => retryEngine.close());
+  assert.equal(retryEngine.views.state().sources.record?.on, false);
+  failOpen = false;
+  const retried = await retryEngine.views.recording({ enabled: true });
+  assert.equal(retried.on, true);
+});
+
+test('引擎：真实 workerTickSink 快速开关总开关 OFF->ON 多次无并发写库错误', async t => {
+  const { tickFile, engine, state, start, close } = recordingEngine(t, T0, (file, handlers, getNow) => workerTickSink(file, handlers, getNow));
+  await start();
+  for (let i = 0; i < 3; i++) {
+    state.clock += 1_000;
+    const off = await engine.views.recording({ enabled: false });
+    const on = await engine.views.recording({ enabled: true });
+    assert.deepEqual([off.on, on.on, on.error], [false, true, null]);
+  }
+  await engine.views.recording({ enabled: false });
+  close();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const reader = openTickReader(tickFile);
+  reader.close();
+  assert.deepEqual(state.logs.filter(line => line.includes('逐笔录制')), []);
+});
+
+test('引擎：分场所开关控制单腿与信号过滤', async t => {
+  const { tickFile, engine, sockets, state, start, close } = recordingEngine(t);
+  await start();
+  // 先关 RH、留 Lighter：信号仍记（因为另一条腿仍在录），但 RH 逐笔停录、Lighter 继续。
+  const partial = await engine.views.recording({ venues: { rh: false } });
+  assert.deepEqual(partial.venueLegs, { var: 0, rh: 0, lighter: 1, entropy: 0, xyz: 0 });
+  state.clock = T0 + 1_000;
+  sockets.get('rh')!.push(bookOf(102));
+  sockets.get('lighter')!.push(bookOf(99.5));
+  state.clock = T0 + 5_000;
+  engine.sampleLive();
+  assert.equal(engine.views.signals(null, null, null).rows.length, 0, '尚未 flush 到库');
+
+  // 再关 Lighter：两腿都关时，信号也不再记录。
+  await engine.views.recording({ venues: { lighter: false } });
+  state.clock = T0 + 10_000;
+  sockets.get('rh')!.push(bookOf(103));
+  engine.sampleLive();
+  // 重开 RH，记入恢复后的新报价。
+  await engine.views.recording({ venues: { rh: true } });
+  state.clock = T0 + 11_000;
+  sockets.get('rh')!.push(bookOf(100.5));
+  close();
+
+  const reader = openTickReader(tickFile);
+  try {
+    const rhTimes = reader.ticksAfter('rh:BTC', 0, 100).map(r => Math.floor(r.k / TICK_SEQ));
+    const lighterTimes = reader.ticksAfter('lighter:BTC', 0, 100).map(r => Math.floor(r.k / TICK_SEQ));
+    assert.equal(rhTimes.includes(T0 + 1_000), false, 'RH 关闭期间一档不录');
+    assert.ok(lighterTimes.includes(T0 + 1_000), 'Lighter 打开期间正常录');
+    assert.ok(rhTimes.includes(T0 + 11_000), 'RH 重开后恢复');
+    const sigs = reader.signalsAfter(null, 0, 20);
+    assert.deepEqual(sigs.map(s => s.t), [T0 + 1_000, T0 + 5_000], '推送与采样在单腿开启时记信号，两腿全关后不再记信号');
+  } finally { reader.close(); }
+});
+
+test('引擎：Var 轮询录制覆盖仅采集/逆序手动对/mismatch 排除、60s 不补假帧、token 询价优先与小量胜出、旧时间戳保护、断档及开关不重算丢弃', async t => {
+  const { dir, closing } = tempDir(t), tickFile = path.join(dir, 'ticks.sqlite');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const BTC_PAIR = 'var:BTC|rh:BTC', BTC_LIGHTER = 'var:BTC|lighter:BTC', ETH_OFF = 'var:ETH|rh:ETH', OPENAI_MIS = 'var:OPENAI|rh:OPENAI', SOL_REV = 'rh:SOL|var:SOL';
+  store.setState(SETTINGS_KEY, {
+    revision: 4,
+    global: { ...DEFAULT_GLOBAL },
+    combos: ['var|rh', 'var|lighter'],
+    pairs: [{ a: { venue: 'rh', symbol: 'SOL' }, b: { venue: 'var', symbol: 'SOL' }, ratio: 1, kind: 'crypto', note: '逆序' }],
+    confirmed: [],
+    symbols: {
+      [BTC_PAIR]: { ...DEFAULT_SYMBOL, enabled: true, notionalUsd: 500 },
+      [BTC_LIGHTER]: { ...DEFAULT_SYMBOL, enabled: true, notionalUsd: 200 },
+      [SOL_REV]: { ...DEFAULT_SYMBOL, enabled: true, notionalUsd: 1000 },
+      [ETH_OFF]: { ...DEFAULT_SYMBOL, enabled: false },
+      [OPENAI_MIS]: { ...DEFAULT_SYMBOL, enabled: true },
+    },
+  }, T0);
+
+  const clock = { now: T0 };
+  const token = fakeVariationalToken(T0 + 86_400_000, 'var-test');
+  const tokenReplies = new Map<string, { bid: string; ask: string; mark: string; atOffsetMs: number }>();
+  const tokenCalls: { underlying: string; qty: string }[] = [];
+  let varFetchOk = true;
+  let statsPayloads: { btcAt: number; btcBid: string; btcAsk: string; solAt: number; solBid: string; solAsk: string } = {
+    btcAt: T0 - 5_000, btcBid: '99.90', btcAsk: '100.10',
+    solAt: T0 - 5_000, solBid: '19.90', solAsk: '20.10',
+  };
+  let omitBtcQuote = false;
+  const rhMarkets = [
+    { ...MARKET, symbol: 'BTC', market_id: 1, mark_price: '100' },
+    { ...MARKET, symbol: 'ETH', market_id: 2, mark_price: '50' },
+    { ...MARKET, symbol: 'SOL', market_id: 3, mark_price: '20' },
+    { ...MARKET, symbol: 'OPENAI', market_id: 4, mark_price: '500' },
+  ];
+  const quoter = createVarQuoter({
+    source: () => ({ token, problem: '' }),
+    now: () => clock.now,
+    fetcher: (async (_url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body)) as { instrument: Record<string, unknown>; qty: string };
+      const sym = String(req.instrument.underlying);
+      tokenCalls.push({ underlying: sym, qty: req.qty });
+      const reply = tokenReplies.get(`${sym}:${req.qty}`) ?? tokenReplies.get(sym);
+      if (!reply) return new Response('no', { status: 404 });
+      return Response.json({
+        instrument: varInstrument('crypto', sym), qty: req.qty, bid: reply.bid, ask: reply.ask, mark_price: reply.mark,
+        timestamp: new Date(clock.now + reply.atOffsetMs).toISOString(),
+      });
+    }) as typeof fetch,
+  });
+  const rhSocket = new FakeSocket(), lighterSocket = new FakeSocket();
+  const engine = createVarLighterEngine({
+    store, tickStoreFile: tickFile, now: () => clock.now, quoter,
+    fetchImpl: async (url: string) => {
+      if (url === VARIATIONAL_STATS) {
+        if (!varFetchOk) return new Response('down', { status: 503 });
+        const btc1k = { bid: String(Number(statsPayloads.btcBid) - 0.1), ask: String(Number(statsPayloads.btcAsk) + 0.1) };
+        const sol1k = { bid: String(Number(statsPayloads.solBid) - 0.1), ask: String(Number(statsPayloads.solAsk) + 0.1) };
+        return Response.json({ listings: [
+          { ticker: 'BTC', name: 'BTC', mark_price: '100', funding_rate: '0', funding_interval_s: 3600,
+            ...(omitBtcQuote ? {} : { quotes: { updated_at: new Date(statsPayloads.btcAt).toISOString(), base: { bid: statsPayloads.btcBid, ask: statsPayloads.btcAsk }, size_1k: btc1k } }) },
+          { ticker: 'ETH', name: 'ETH', mark_price: '50', funding_rate: '0', funding_interval_s: 3600,
+            quotes: { updated_at: new Date(clock.now - 1_000).toISOString(), base: { bid: '49.90', ask: '50.10' }, size_1k: { bid: '49.80', ask: '50.20' } } },
+          { ticker: 'SOL', name: 'SOL', mark_price: '20', funding_rate: '0', funding_interval_s: 3600,
+            quotes: { updated_at: new Date(statsPayloads.solAt).toISOString(), base: { bid: statsPayloads.solBid, ask: statsPayloads.solAsk }, size_1k: sol1k } },
+          { ticker: 'OPENAI', name: 'OPENAI', mark_price: '100', funding_rate: '0', funding_interval_s: 3600,
+            quotes: { updated_at: new Date(clock.now - 1_000).toISOString(), base: { bid: '99.90', ask: '100.10' }, size_1k: { bid: '99.80', ask: '100.20' } } },
+        ] });
+      }
+      return Response.json({ code: 200, order_book_details: rhMarkets });
+    },
+    connect: url => url.includes('mainnet') ? lighterSocket : rhSocket,
+  });
+  let closed = false;
+  closing(() => { if (!closed) engine.close(); });
+
+  engine.startStreams();
+  rhSocket.open();
+  lighterSocket.open();
+  await engine.refreshCatalog(new AbortController().signal, 'rh');
+  await engine.refreshCatalog(new AbortController().signal, 'lighter');
+
+  // 1) 同代码 BTC 有多个启用配对（qty=5 与 qty=2）时，最贴近一档的最小 qty 询价优先；SOL 用公开报价（未配置 tokenReplies）。
+  tokenReplies.set('BTC:5', { bid: '99.90', ask: '100.10', mark: '100', atOffsetMs: -800 });
+  tokenReplies.set('BTC:2', { bid: '99.96', ask: '100.04', mark: '100', atOffsetMs: -500 });
+  await engine.pollVar(new AbortController().signal);
+  assert.ok(tokenCalls.some(c => c.underlying === 'BTC' && c.qty === '2') && tokenCalls.some(c => c.underlying === 'BTC' && c.qty === '5'));
+  assert.deepEqual(engine.views.state().sources.record?.venueLegs, { var: 2, rh: 2, lighter: 1, entropy: 0, xyz: 0 }, '只纳启用非 mismatch 的 BTC（Var 不重复计数）与 SOL');
+
+  // 加一个 200 美元名义（qty=2）配对验证最小 qty 优先：使用自定义手动配对 BTC/rh。
+  // 下一步先测试公开回退时时间戳不倒退（token 失效且 quote.at <= token.at 时跳过）。
+  tokenReplies.clear();
+  clock.now += VAR_POLL_MS;
+  statsPayloads = {
+    btcAt: T0 - 10_000, btcBid: '99.50', btcAsk: '100.50', // 比刚才 token.at = T0 - 500 更旧，不应覆盖
+    solAt: T0 + VAR_POLL_MS - 1_000, solBid: '20.00', solAsk: '20.20',
+  };
+  await engine.pollVar(new AbortController().signal);
+
+  // 公开 quote 更新为更新的时间戳，并推进 Var 轮询失败 > 3 * VAR_POLL_MS：先记一次 gap，再失联时不重复提前 varRecordedAt 导致丢失首个恢复报价。
+  clock.now += VAR_POLL_MS;
+  statsPayloads.btcAt = clock.now - 2_000; statsPayloads.btcBid = '100.10'; statsPayloads.btcAsk = '100.30';
+  await engine.pollVar(new AbortController().signal);
+
+  varFetchOk = false;
+  clock.now += 4 * VAR_POLL_MS;
+  await engine.pollVar(new AbortController().signal); // writes gap at clock.now
+  const gapAt = clock.now;
+  clock.now += 4 * VAR_POLL_MS;
+  await engine.pollVar(new AbortController().signal); // state.bid 已是 null，不得再写 gap 也不会伪造 varRecordedAt
+
+  // 恢复后给出比第一次 gap 晚、但比第二次假想时间早的合法报价：仍能录下！
+  varFetchOk = true;
+  statsPayloads.btcAt = gapAt + 5_000; statsPayloads.btcBid = '101.00'; statsPayloads.btcAsk = '101.20';
+  clock.now += 10_000;
+  await engine.pollVar(new AbortController().signal);
+
+  // 跟上一轮最新报价，再模拟单轮缺失 quote（<= 3 * VAR_POLL_MS）：走 markGap，下一条报价前自动补断点。
+  clock.now += VAR_POLL_MS;
+  const freshAt = clock.now - 1_000;
+  statsPayloads.btcAt = freshAt; statsPayloads.btcBid = '101.50'; statsPayloads.btcAsk = '101.70';
+  await engine.pollVar(new AbortController().signal);
+
+  omitBtcQuote = true;
+  clock.now += VAR_POLL_MS;
+  await engine.pollVar(new AbortController().signal);
+
+  omitBtcQuote = false;
+  clock.now += VAR_POLL_MS;
+  const afterMarkGapAt = clock.now - 500;
+  statsPayloads.btcAt = afterMarkGapAt; statsPayloads.btcBid = '101.80'; statsPayloads.btcAsk = '102.00';
+  await engine.pollVar(new AbortController().signal);
+
+  // 关闭并重开 venues.var：旧 quote.at 跳过不触发主键冲突，新 quote.at 前带断点正常写入。
+  await engine.views.recording({ venues: { var: false } });
+  await engine.views.recording({ venues: { var: true } });
+  clock.now += 5_000;
+  await engine.pollVar(new AbortController().signal);
+  clock.now += VAR_POLL_MS;
+  const afterToggleAt = clock.now - 1_000;
+  statsPayloads.btcAt = afterToggleAt; statsPayloads.btcBid = '102.00'; statsPayloads.btcAsk = '102.20';
+  await engine.pollVar(new AbortController().signal);
+
+  const beforeCloseStats = engine.views.state().sources.record!;
+  assert.equal(beforeCloseStats.dropped, 0, 'Var 重复开关与回退不触发丢弃/主键冲突');
+  await engine.views.recording({ enabled: false });
+  const btcView = engine.views.ticks(BTC_PAIR, 'a', null, null);
+  assert.equal(btcView.leg, 'var:BTC');
+  assert.equal(btcView.rows.length, 10);
+  engine.close(); closed = true;
+
+  const reader = openTickReader(tickFile);
+  try {
+    const btcRows = reader.ticksAfter('var:BTC', 0, 100).map(r => [Math.floor(r.k / TICK_SEQ), round(r.bid), round(r.ask)]);
+    assert.deepEqual(btcRows, [
+      [T0 - 500, null, null],
+      [T0 - 500, 99.96, 100.04],
+      [T0 + 2 * VAR_POLL_MS - 2_000, 100.1, 100.3],
+      [gapAt, null, null],
+      [gapAt + 5_000, 101, 101.2],
+      [freshAt, 101.5, 101.7],
+      [afterMarkGapAt, null, null],
+      [afterMarkGapAt, 101.8, 102],
+      [afterToggleAt, null, null],
+      [afterToggleAt, 102, 102.2],
+    ]);
+    assert.ok(reader.ticksAfter('var:SOL', 0, 20).length >= 2, '逆序手动对里的 Var 腿照样按轮询时刻写入');
+    assert.deepEqual(reader.ticksAfter('var:ETH', 0, 20), [], '未启用配对的 Var 腿不录');
+    assert.deepEqual(reader.ticksAfter('var:OPENAI', 0, 20), [], 'mismatch 配对的 Var 腿不录');
+  } finally { reader.close(); }
 });

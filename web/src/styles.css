@@ -403,6 +403,13 @@ span.news-coin{cursor:default}
 
 /* 本服务：DEX 总览的逐笔录制状态，沿用账户页指标的排版。 */
 .vl-record .vl-record-facts{grid-template-columns:repeat(auto-fit,minmax(8rem,1fr))}
+.vl-record-controls{display:flex;flex-direction:column;gap:var(--space-xs);padding:var(--space-sm) var(--space-lg);border-bottom:1px solid var(--surface-4);background:var(--surface-1);font-size:.75rem}
+.vl-record-master-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-xs) var(--space-md)}
+.vl-record-master{color:var(--text-primary);font-weight:600}
+.vl-record-venues{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-xs) var(--space-md)}
+.vl-record-venues.off{opacity:.72}
+.vl-record-controls .vl-note{margin:0;padding:0}
+.vl-record-feedback{padding-top:var(--space-xs)}
 .vl-record-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-xs) var(--space-md);padding:var(--space-sm) var(--space-lg);color:var(--text-secondary);font-size:.75rem;overflow-wrap:anywhere}
 .vl-record-line strong,.vl-record-line b{color:var(--text-primary)}
 .vl-record-line+.vl-record-line,.vl-record-facts+.vl-record-line{border-top:1px solid var(--surface-4)}

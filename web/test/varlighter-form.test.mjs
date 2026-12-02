@@ -21,7 +21,7 @@ import {
   EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
   SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
-  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, recordingStatus, binanceRecordingConnection,
+  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, recordingStatus, recordingToggleBody, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
   baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
@@ -50,11 +50,21 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   assert.equal(recordingStatus(failed, true, now + 86_400_000).text, '上次存储维护失败');
   assert.equal(recordingStatus(record, false, now).text, '状态待更新');
   assert.equal(recordingStatus({ on: true }, true, now).text, '状态未上报');
+  const allOn = { enabled: true, venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true } };
+  assert.equal(recordingStatus({ ...record, on: false, settings: { ...allOn, enabled: false } }, true, now).text, '已关闭');
+  assert.deepEqual(recordingStatus({ ...record, on: true, settings: { ...allOn, enabled: false } }, true, now), { text: '正在停写', tone: 'warn' });
+  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: true } } }, true, now), { text: '已启用 · 仅录参考腿', tone: 'info' });
+  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: false } } }, true, now), { text: '已启用 · 全部场所已关', tone: 'warn' });
+  assert.equal(RECORD_VENUE_OPTIONS.length, 6);
+  assert.deepEqual(recordingToggleBody({ enabled: false }), { enabled: false });
+  assert.deepEqual(recordingToggleBody({ venue: { id: 'var', on: false } }), { venues: { var: false } });
 });
 
 test('Binance 的连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分', () => {
   const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0, reportedAt: 130_000 };
-  const connection = (view, fresh = true) => binanceRecordingConnection(view, fresh, 130_000, 60_000).text;
+  const connection = (view, fresh = true, enabled = true) => binanceRecordingConnection(view, fresh, 130_000, 60_000, enabled).text;
+  assert.equal(connection(ref, true, false), '已关闭');
+  assert.equal(connection(undefined, true, false), '已关闭');
   assert.equal(connection(undefined), '未收到工作线程报告');
   assert.equal(connection({ ...ref, pairs: 0, connected: false }), '等待配对');
   assert.equal(connection({ ...ref, connected: false, error: '目录取不到' }), '行情未连接');

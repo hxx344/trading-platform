@@ -1291,7 +1291,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - **补点**：主循环每秒核对一次每条腿。当前一档与最后记下的不同（漏了通知、ticker 到期退回盘口）补一条；一档不可用（断线、超过 `TOP_MAX_AGE_MS` 没确认）记一条买卖价为空的断点，恢复后补一条；连续 60 秒没有记录时补一条同价的关键帧，一档可用期间读取方从任意时刻起最多 60 秒就能拿到当时的价（断点之后到恢复之前没有关键帧）。同价的行只说明 `topAt` 这时仍给出这个价，不代表变价。
 - **缺口自描述**：每条腿开始录的第一行之前（进程启动、配对重新启用）先记一条断点；有行没写进库之后（缓冲满、批次没交出去、工作线程退出、写库失败、库满停写），下一行之前也先记一条断点。工作线程的应答晚于后续的行进缓冲时，缓冲里受影响腿的第一行会被改成断点。读法：断点的**前一行**到断点后第一条有价的行之间，价格都按「不知道」处理；两条有价的行之间没有断点，才表示这段时间价格没变。缺口断点多数是在缺口结束时写的（与后一条价同一毫秒；由缓冲行改写成的断点落在那一行原来的时刻，后一条价最晚在下一秒核对时补上），和真实断线的断点分不开，读取方因此最多多丢 60 秒（上一条关键帧到断点）。
 - **到线信号**：可开实盘的配对出现开仓信号并通过持续确认后，每次判断记一条：时刻、配对、方向、偏离、基线、入场线、两腿一档，以及结果 `opened`（提交了开仓）、`blocked`（被策略风控或下单预演挡下，带原因）、`unsent`（提交时的复核没有放行）。行情推送与定时采样两条路径都记。被持续性原因（冷却、当日亏损上限、账户读数不够新）挡住的配对每次一档变化都会判断一次，所以同一配对、结果、方向、原因的 `blocked` 与 `unsent` 在 1 秒内只记第一条（原因里逐笔在变的数字不参与比较）；原因变了或中间发过单就重新记。样本没能落库或判断本身出错的那一次不记。
-- 不录：盘口深度、成交明细、订单（订单遥测已在 `live_positions.json` 与实盘视图里）；没启用的配对；Var 腿。v0.139.0 起另录配对对应的 Binance 合约，见第 36 节。
+- 不录：盘口深度、成交明细、订单（订单遥测已在 `live_positions.json` 与实盘视图里）；没启用的配对；Var 腿（注：v0.158.0 起改为受总开关与分场所开关控制，且含 Var 腿的启用配对纳入按 60 秒轮询时间戳写入，见第 46 节）。v0.139.0 起另录配对对应的 Binance 合约，见第 36 节。
 
 ### 30.3 怎么存
 
@@ -1301,7 +1301,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
   - `signals(id, t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask)`。
 - 写入在独立工作线程（`tick-worker.ts`，环境变量 v0.139.0 前为空、之后只带代理项，见第 36.3 节，L211）。主线程只把行放进内存缓冲，主循环每秒把一批交给工作线程，一批一个事务。主线程不为录制做任何磁盘写。
 - 保留 7 天（`TICK_RETENTION_DAYS`），工作线程每分钟删过期行。库的在用页超过 20 GiB（`TICK_MAX_BYTES`），或库所在磁盘的剩余空间低于 2 GiB（`TICK_MIN_FREE_BYTES`，同盘还有交易状态要落盘）时，停止写入逐笔一档与信号并每 10 分钟记一条日志；库降到上限的 90% 以下、剩余空间回到 2.2 GiB 以上恢复（两个条件各算各的）。按周末约每天一百万条估，7 天远低于上限；美股盘中的实际条数登记待实测。
-- 没有开关：服务运行且有启用的配对就录。停用的办法是回滚版本。
+- 没有开关：服务运行且有启用的配对就录。停用的办法是回滚版本。（v0.158.0 起已新增持久化总开关与分场所开关及页面控制入口，详见第 46 节。）
 
 ### 30.4 失败时会怎样
 
@@ -1335,7 +1335,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 30.7 本次不做（登记）
 
 - 用录制数据重放的延迟回测（各场所下单延迟、先发腿、静默毫秒数、双腿同发）与本机拉取工具。
-- 录制开关与保留天数的页面设置。
+- 录制开关与保留天数的页面设置（注：录制总开关与 6 场所分开关已于第 46 节 v0.158.0 实现，保留天数设置仍不做）。
 - 盘口深度与一档数量的录制。
 - 工作线程长期起不来时的运维告警（现在只有每 30 秒的日志与 `sources.record.error`）。
 - 写入端读的是真实磁盘剩余空间：工作线程与引擎的几条用例要求测试机临时目录剩余 2 GiB 以上（GitHub 托管 runner 满足）。
@@ -1818,3 +1818,32 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - **页面与只读/控制接口**：前端页签 `#/varlighter/scalp`（见 [frontend.md](frontend.md)）；执行面路由（[host.ts](../src/dex/host.ts)）开放 `GET /api/varlighter/scalp`（已加入 [read-token.ts](../src/read-token.ts) `portfolio` 范围脱敏白名单及 MCP `varlighter` `view=scalp`）与会话专用 `POST /api/varlighter/scalp/{config,close,dismiss,resume}`（`scalp/config` 在 [http.ts](../src/http.ts) 放宽为 64 KB 请求体）。
 - **回滚版本 `v0.156.0`（`39baa12`）**：未改动 SQLite 表结构或 `config.json`；**降级回 `v0.156.0` 前必须先在 `#/varlighter/scalp` 关闭剥头皮实盘总开关并将所有在途/卡住的单腿持仓平仓或人工结清**，随后即可直接回退版本。
 - **验证与审查**：4 轮独立只读 R3 审查（`5f8f1ae` 基线，R4 结论 `0 P0 / 0 P1`）加上变基至 `39baa12`（`v0.156.0`）后的独立冲突语义复核（结论 `PASS：0 P0 / 0 P1 / 0 代码 P2 / 3 P3`），详见 [2026-12-03-dexspread-scalp-live.md](reviews/2026-12-03-dexspread-scalp-live.md)；线上真实账户待核查事项见 [live-results.md](live-results.md)。
+
+## 46. 逐笔录制总开关、分场所开关与 Var 交易所接入（v0.158.0，R3，回滚版本 v0.157.0）
+
+在第 30 节与第 36 节基础上，补全 DEX 逐笔录制的运行时总开关、分场所开关（覆盖 5 个 DEX 场所与 Binance 参考腿）以及 Variational（`var`）按分钟轮询落库。
+
+### 46.1 开关模型、持久化与写入端启停（[recorder.ts](../src/varlighter/recorder.ts) / [engine.ts](../src/varlighter/engine.ts)）
+
+- **配置结构与默认值**：`RECORD_SETTINGS_KEY = 'tickRecording'`，保存 `{ enabled, venues }`，其中 `venues` 覆盖 `RECORD_VENUES = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance']`。所有开关默认全部为 `true`，确保老版本升级上来不中断已在录的样本流与参考腿。
+- **升级兼容性与严格校验**：启动加载走 `normalizeRecordSettings`（缺失/布尔外异常值回退默认并告警，忽略未来版本可能残留的未知场所键）；控制写入口 `readRecordSettings` 严格校验对象类型、布尔类型与未知字段（支持局部 `{ enabled }` 或 `{ venues: { var: false } }` patch），失败抛出 `ParamsError` 并映射 HTTP `400 invalid_params`。
+- **事务化落盘与串行启停**：配置保存在 `varlighter.sqlite` 既有 `state` 表，经 `store.writeLiveTransaction` 原子写入 `tickRecording` 与 `settings` 事件（零 SQLite 表结构迁移）。`updateRecording` 经 `recordingSaveQueue` 串行化；`recorder.setEnabled(next, t)` 使用单调 `sinkGen`、`stopping` 标记与 `teardownSink` 保证旧 `workerTickSink` 完成前批排空与句柄释放后才拉起新工作线程（若快速背靠背执行 `OFF → ON` 时旧关闭流程尚未释放，新状态就地恢复 `enabled = true`）。若首次启用写库失败，`enabled` 仍未实际运行（`recorder.enabled() === false`），再次提交 `{ enabled: true }` 允许跳过写库变更检查并重试拉起工作线程。无 `tickStoreFile` 的测试引擎 `available === false`，提交切换返回 `409 recording_unavailable`。
+- **HTTP 与 MCP**：[host.ts](../src/dex/host.ts) 新增会话接口 `POST /api/varlighter/recording`（不进 `read-token.ts` 只读白名单，受原有会话鉴权与 `x-pa-executor: 1` 保护）；[views.ts](../src/varlighter/views.ts) 为 `RecordingView` 新增可选 `available`、`settings` 与 `venueLegs`（保持老视图兼容）；只读 MCP `varlighter` 工具同步补充字段与 `var:` 轮询录制说明。
+
+### 46.2 分场所过滤、信号约束与 Binance 参考腿联动
+
+- **逐条腿按场所过滤**：`syncRecordLegs(active)` 先检查总开关与 `recorder.enabled()`，再对每条活跃非 `mismatch` 配对按 `recordSettings.venues[leg.venue]` 单独决定是否纳入，并维护各 DEX 场所当前跟踪腿数 `venueLegs`。
+- **到线信号过滤**：总开关关闭，或开仓信号涉及的配对两条腿所在录制场所均关闭时，`recordSignal` 不写信号；只要配对中至少一条腿的录制场所开着，保留信号记录用于对照分析。
+- **Binance 参考腿**：`recordSettings.venues.binance` 控制是否向工作线程下发 `setRefPairs`；总开关或 Binance 开关关闭时下发空列表，写入端立即关闭并断开 `BinanceTickFeed` WebSocket，重新打开后自动恢复连接与核价。
+
+### 46.3 Var 交易所按分钟轮询写入
+
+- **纳入范围**：与行情流配对相同，纳入 `activeKeys()` 中所有 `identity !== 'mismatch'` 的启用（「仅采集」含正序自动对与手动逆序配对 `<其他场所>:...|var:...`）或有未平仓记录的含 Var 配对。每个 Var 代码以 `var:<ticker>` 注册为单条腿（同代码多配对不重复计数与写入），并在主表注册 `read = null`，主循环 `flush` 跳过轮询腿、不人为合成 60 秒假关键帧。
+- **报价来源与时间顺序保护**：复用既有 60 秒 `pollVar` 周期。优先采用新鲜有效的登录态 `TokenQuote`（同代码多个在录配对时选最小 `qty`，qty 相同时选最新 `token.at`）；无有效 token 询价时回退公开 `metadata/stats` 的一档价（`quote.bid0`/`quote.ask0` at `quote.at`）。内存映射 `varRecordedAt` 跨开关与重连记住每个代码已写下的最新报价时间戳，跳过旧 `quote.at <= lastAt` 的陈旧回退报价，避免时间戳倒退或主键重复触发虚假 `dropped`。
+- **断档语义**：`pollVar` 失败或单个标的无有效报价且距上次写入不超过 `3 * VAR_POLL_MS` 时调 `recorder.markGap(leg)`，等下一条恢复报价以当时报价时刻先行写 `(null, null)` 断点；停采超过 `3 * VAR_POLL_MS` 时调 `recorder.gap(leg, time)` 立即写入即时断点，并仅在首次从有价转入断点返回 `true` 时推进 `varRecordedAt`，确保连续两轮以上失联不吞掉恢复后的第一条报价。剥头皮回测对含 Var 配对仍拒绝执行，提示更新为「Var 腿仅按分钟轮询录制，不适用于剥头皮回测」。
+
+### 46.4 前端界面、影响面与回滚
+
+- **前端展示（[RecordingPanel.tsx](../web/src/varlighter/RecordingPanel.tsx) / [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts) / [VarLighterPage.tsx](../web/src/varlighter/VarLighterPage.tsx)）**：在「逐笔录制」面板顶部提供 `逐笔录制总开关` 与 6 场所复选框（DEX 场所附带实时 `venueLegs` 腿数）、Var 分钟轮询说明，以及「已关闭 / 正在停写 / 已启用 · 仅录参考腿 / 已启用 · 全部场所已关」等状态徽章；写操作通过 `useWrite` 防并发，失败回显 `Callout`，保持零内联样式（strict CSP）。详见 [frontend.md](frontend.md)《DEX 价差页》。
+- **影响面与回滚**：仅新增 `varlighter.sqlite` `state` 表键值 `tickRecording` 与只读可选字段，不改动表结构、`config.json` 或执行隔离边界（`deploy/component-digests.mjs` 确认执行服务不依赖 `src/varlighter/**`）。回滚到 `v0.157.0` 只需直接切换版本：旧版忽略 `state` 中的 `tickRecording` 键，恢复无开关且不录 `var:` 腿的原行为（`ticks.sqlite` 已有 `var:` 行保留，不需清理）。
+- **验证摘要**：最终定稿后本机通过 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`、7 个直接相关测试文件（`dex-ticks`、`dex-binance-ticks`、`dex-scalp`、`varlighter`、`varlighter-local`、`mcp-readonly`、`varlighter-form`，共 180 项用例全部通过）以及 `test/read-token.test.ts` 中新增 `POST /api/varlighter/recording` 的 `403 read_only` / `403 csrf` / `409 recording_unavailable` 路由校验（该文件 21/22 通过，仅既有第 6 项在 Windows NTFS 上无 POSIX `0o600` 权限位）。R1 阶段于 `scripts/dev-varlighter.ts`（`127.0.0.1:4739`）完成无头浏览器 `1280×800` 与 `390×844` 交互与持久化验收（`Var`、`Binance 参考腿` 与总开关 `OFF→刷新→ON→刷新` 生效，无控制台/CSP 报错；移动端 `390` 下录制面板换行正常，既有全局 `.app-shell` 侧栏左偏不属于本次改动；R1 后 `RecordingPanel.tsx` 仅补 2 处提示判断，已重跑构建验证）。两轮独立只读 R3 审查均结论 `PASS`（0 P0 / 0 P1 / 第 2 轮复审 0 P2），详见 [2026-12-03-dex-recording-switch-var.md](reviews/2026-12-03-dex-recording-switch-var.md)；线上实测待核查项见 [live-results.md](live-results.md)。

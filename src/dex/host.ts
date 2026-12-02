@@ -34,6 +34,7 @@ export interface VarLighterViews {
   accountsRefresh(): unknown;
   settings(body: unknown): unknown;
   pairMode(body: unknown): Promise<unknown> | unknown;
+  recording(body: unknown): Promise<unknown> | unknown;
   live(): unknown;
   liveKeys(body: unknown): unknown;
   liveKeysRemove(body: unknown): unknown;
@@ -101,6 +102,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     accountsRefresh: () => engine().views.accountsRefresh(),
     settings: body => engine().views.settings(body),
     pairMode: body => engine().views.pairMode(body),
+    recording: body => engine().views.recording(body),
     live: () => engine().views.live(),
     liveKeys: body => engine().views.liveKeys(body),
     liveKeysRemove: body => engine().views.liveKeysRemove(body),
@@ -238,6 +240,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'backtest') return { status: 200, body: await views.backtest(body) };
     if (method === 'POST' && path === 'settings') return { status: 200, body: views.settings(body) };
     if (method === 'POST' && path === 'pair-mode') return { status: 200, body: await views.pairMode(body) };
+    if (method === 'POST' && path === 'recording') return { status: 200, body: await views.recording(body) };
     if (method === 'GET' && path === 'live') return { status: 200, body: views.live() };
     // 凭据的请求体带私钥：这里不记、不回显，出错时也只给固定文案。
     if (method === 'POST' && path === 'live/keys') return { status: 200, body: await views.liveKeys(body) };

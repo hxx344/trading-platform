@@ -4,8 +4,67 @@ import { Worker } from 'node:worker_threads';
 import { createBinanceTickFeed, type BinanceRefPair, type BinanceTickFeed, type BinanceTickStats } from './binance-ticks.ts';
 import type { Connect, FetchLike } from './feeds.ts';
 import { proxyEnvOnly } from './proxy-env.ts';
+import type { VenueId } from './model.ts';
+import { ParamsError } from './strategy.ts';
 import { TICK_MAINTENANCE_MS, TICK_SEQ, createTickWriter, freeBytesOf, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow, type TickStorageStatus } from './tick-store.ts';
 import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-worker.ts';
+
+export type RecordVenue = VenueId | 'binance';
+export const RECORD_VENUES: readonly RecordVenue[] = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance'];
+export const RECORD_SETTINGS_KEY = 'tickRecording';
+export interface RecordSettings { enabled: boolean; venues: Record<RecordVenue, boolean> }
+export const DEFAULT_RECORD_SETTINGS: RecordSettings = {
+  enabled: true,
+  venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true },
+};
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const cloneRecordSettings = (value: RecordSettings): RecordSettings => ({ enabled: value.enabled, venues: { ...value.venues } });
+
+/** 校验并合并页面提交的录制开关配置（支持仅传 enabled 或局部 venues patch）。 */
+export function readRecordSettings(value: unknown, base: RecordSettings = DEFAULT_RECORD_SETTINGS): RecordSettings {
+  if (!isPlainObject(value)) throw new ParamsError('录制设置须为对象');
+  const unknown = Object.keys(value).find(key => key !== 'enabled' && key !== 'venues');
+  if (unknown) throw new ParamsError(`录制设置包含未知字段 ${unknown.slice(0, 40)}`);
+  let enabled = base.enabled;
+  if ('enabled' in value) {
+    if (typeof value.enabled !== 'boolean') throw new ParamsError('录制总开关须为布尔值');
+    enabled = value.enabled;
+  }
+  const venues = { ...base.venues };
+  if ('venues' in value) {
+    if (!isPlainObject(value.venues)) throw new ParamsError('场所录制开关须为对象');
+    for (const [key, flag] of Object.entries(value.venues)) {
+      if (!RECORD_VENUES.includes(key as RecordVenue)) throw new ParamsError(`未知录制场所 ${key.slice(0, 40)}`);
+      if (typeof flag !== 'boolean') throw new ParamsError(`${key} 录制开关须为布尔值`);
+      venues[key as RecordVenue] = flag;
+    }
+  }
+  return { enabled, venues };
+}
+
+/** 启动读取持久化的录制开关：缺项与新版本残留的未知场所键兼容回退默认值。 */
+export function normalizeRecordSettings(raw: unknown, warn?: (line: string) => void): RecordSettings {
+  if (raw === null || raw === undefined) return cloneRecordSettings(DEFAULT_RECORD_SETTINGS);
+  if (!isPlainObject(raw)) {
+    warn?.('varlighter: 已保存的录制开关配置无效，已回退默认全开');
+    return cloneRecordSettings(DEFAULT_RECORD_SETTINGS);
+  }
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
+  if ('enabled' in raw && typeof raw.enabled !== 'boolean') warn?.('varlighter: 录制总开关配置无效，已回退默认开启');
+  const venues = { ...DEFAULT_RECORD_SETTINGS.venues };
+  if ('venues' in raw) {
+    if (isPlainObject(raw.venues)) {
+      for (const venue of RECORD_VENUES) {
+        const flag = raw.venues[venue];
+        if (typeof flag === 'boolean') venues[venue] = flag;
+      }
+    } else {
+      warn?.('varlighter: 场所录制开关配置无效，已回退默认全开');
+    }
+  }
+  return { enabled, venues };
+}
 
 /** 连续这么久没有记录的腿补一条同价的关键帧。 */
 export const TICK_KEYFRAME_MS = 60_000;
@@ -141,16 +200,17 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
 }
 
 interface LegState {
-  read: () => TopQuote | null; ms: number; n: number; bid: number | null; ask: number | null; at: number; seen: boolean;
+  read: (() => TopQuote | null) | null; ms: number; n: number; bid: number | null; ask: number | null; at: number; seen: boolean;
   /** 下一行之前要先记一条断点：这条腿刚开始录（进程启动、重新启用），或它前面有行没写进库。 */ gap: boolean;
 }
 
 export interface TickRecorderOptions {
   /** 建写入端；null 表示不录（没有库文件可写）。 */ sink: ((handlers: TickSinkHandlers) => TickSink) | null;
+  /** 初始总开关状态；默认 true。设为 false 时不启动写入端。 */ enabled?: boolean;
   log?: (line: string) => void; maxPending?: number;
 }
 
-export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending = TICK_MAX_PENDING }: TickRecorderOptions) {
+export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = true, log = () => {}, maxPending = TICK_MAX_PENDING }: TickRecorderOptions) {
   const legs = new Map<string, LegState>();
   let ticks: TickRow[] = [], signals: SignalRow[] = [];
   // 下一批留在可补断点的缓冲中，直到写入端确认这一批。交易和行情入口从不等待 ACK。
@@ -181,41 +241,64 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
   };
   let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '';
   let workerError: string | null = null;
-  const stats: RecordStats = { on: makeSink !== null, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null, storage: null };
+  let desiredEnabled = makeSink !== null && initialEnabled;
+  let enabled = desiredEnabled;
+  let sink: TickSink | null = null;
+  let sinkGen = 0, stopping = false;
+  let transition: Promise<void> | null = null;
+  const stats: RecordStats = { on: enabled, legs: 0, written: 0, signals: 0, dropped: 0, pending: 0, lastWriteAt: null, bytes: null, full: false, error: null, storage: null };
   const note = (line: string, error: string): void => {
     stats.error = error;
     if (clock - logAt < LOG_MS) return;
     logAt = clock; log(line);
   };
-  const handlers: TickSinkHandlers = {
-    ack(ack) {
-      const sent = inFlight;
-      if (!sent || sent.seq !== ack.seq) return;
+  const openSink = (): void => {
+    if (!makeSink || closed || !desiredEnabled) return;
+    const gen = ++sinkGen;
+    const handlers: TickSinkHandlers = {
+      ack(ack) {
+        if (gen !== sinkGen) return;
+        const sent = inFlight;
+        if (!sent || sent.seq !== ack.seq) return;
+        workerError = null;
+        inFlight = null;
+        const lostRows = sent.ticks.length - ack.written;
+        stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lostRows + sent.signals.length - ack.signals;
+        if (lostRows > 0) markGaps(sent.ticks);
+        stats.bytes = ack.bytes; stats.full = ack.full;
+        if (ack.written || ack.signals) stats.lastWriteAt = clock;
+        if (ack.error) note(`varlighter: 逐笔录制写库失败：${ack.error}`, ack.error); else stats.error = null;
+        onSettled?.();
+      },
+      lost(reason = '录制线程退出') {
+        if (gen !== sinkGen) return;
+        if (inFlight) {
+          stats.dropped += inFlight.ticks.length + inFlight.signals.length;
+          markGaps(inFlight.ticks); inFlight = null;
+        }
+        stats.storage = null; delete stats.binance;
+        if (!stopping) workerError = reason;
+        onSettled?.();
+      },
+      binance(next) { if (gen !== sinkGen || stopping) return; if (next) stats.binance = next; else delete stats.binance; },
+      storage(next) { if (gen !== sinkGen || stopping) return; stats.storage = next; if (next) workerError = null; },
+      log,
+    };
+    try {
+      sink = makeSink(handlers);
+      enabled = true;
+      stats.on = true;
       workerError = null;
-      inFlight = null;
-      const lostRows = sent.ticks.length - ack.written;
-      stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lostRows + sent.signals.length - ack.signals;
-      if (lostRows > 0) markGaps(sent.ticks);
-      stats.bytes = ack.bytes; stats.full = ack.full;
-      if (ack.written || ack.signals) stats.lastWriteAt = clock;
-      if (ack.error) note(`varlighter: 逐笔录制写库失败：${ack.error}`, ack.error); else stats.error = null;
-      onSettled?.();
-    },
-    lost(reason = '录制线程退出') {
-      if (inFlight) {
-        stats.dropped += inFlight.ticks.length + inFlight.signals.length;
-        markGaps(inFlight.ticks); inFlight = null;
-      }
-      workerError = reason; stats.storage = null; delete stats.binance;
-      onSettled?.();
-    },
-    binance(next) { if (next) stats.binance = next; else delete stats.binance; },
-    storage(next) { stats.storage = next; if (next) workerError = null; },
-    log,
+      stats.error = null;
+    } catch (error) {
+      sink = null;
+      enabled = false;
+      stats.on = false;
+      stats.error = text(error);
+      log(`varlighter: 逐笔录制没有启动：${text(error)}`);
+    }
   };
-  let sink: TickSink | null = null;
-  try { sink = makeSink ? makeSink(handlers) : null; }
-  catch (error) { stats.on = false; stats.error = text(error); log(`varlighter: 逐笔录制没有启动：${text(error)}`); }
+  if (desiredEnabled) openSink();
 
   /** 追加一行并推进这条腿的游标；缓冲已满时丢弃，并让下一行之前先记断点。 */
   function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null): boolean {
@@ -227,15 +310,16 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     return true;
   }
   /** 记一行；没写进缓冲时不更新这条腿「最后记下的价」，下一秒的核对会再补。 */
-  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null): void {
+  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null): boolean {
     if (state.gap) {
       // 缺口自描述：前面可能缺行时先记一条断点，读取方不会把缺口当成「价格没变」。
-      if (!emit(key, state, t, null, null)) return;
+      if (!emit(key, state, t, null, null)) return false;
       state.gap = false; state.bid = null; state.ask = null; state.at = t;
-      if (bid === null) return;
+      if (bid === null) return true;
     }
-    if (!emit(key, state, t, bid, ask)) return;
+    if (!emit(key, state, t, bid, ask)) return false;
     state.bid = bid; state.ask = ask; state.at = t;
+    return true;
   }
 
   function postBuffered(): void {
@@ -249,10 +333,71 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     }
   }
 
+  async function teardownSink(t: number, deadline: number): Promise<void> {
+    clock = t;
+    const target = sink;
+    if (!target) {
+      stats.dropped += ticks.length + signals.length; ticks = []; signals = [];
+      return;
+    }
+    stopping = true;
+    if (inFlight && (ticks.length || signals.length)) {
+      const waitMs = Math.max(0, Math.ceil(deadline - performance.now()));
+      await new Promise<void>(resolve => {
+        const timeout = setTimeout(resolve, waitMs);
+        onSettled = () => { clearTimeout(timeout); resolve(); };
+      });
+      onSettled = undefined;
+    }
+    postBuffered();
+    stats.dropped += ticks.length + signals.length; ticks = []; signals = [];
+    try { await target.close(Math.max(0, Math.ceil(deadline - performance.now()))); }
+    catch (error) { log(`varlighter: 逐笔录制关闭失败：${text(error)}`); }
+    sinkGen++;
+    sink = null;
+    stopping = false;
+    if (inFlight) { stats.dropped += inFlight.ticks.length + inFlight.signals.length; markGaps(inFlight.ticks); inFlight = null; }
+    stats.storage = null;
+    delete stats.binance;
+  }
+
   return {
-    /** 要录的腿：腿键 → 读当前一档的函数。不在新表里的腿停止录制，新加的腿等下一次核对补第一条。 */
-    setLegs(next: ReadonlyMap<string, () => TopQuote | null>): void {
+    enabled: (): boolean => enabled,
+    /** 运行期切换总开关：同一时间只推进一次写入端启停，保证旧工作线程退出后才启动新线程。 */
+    setEnabled(next: boolean, t: number): Promise<void> {
+      if (!makeSink || closed) return Promise.resolve();
+      clock = t;
+      desiredEnabled = next;
+      if (!next) {
+        enabled = false;
+        stats.on = false;
+      }
+      const prev = transition ?? Promise.resolve();
+      const job = prev.catch(() => {}).then(async () => {
+        if (closed) return;
+        if (!desiredEnabled) {
+          legs.clear();
+          stats.legs = 0;
+          refsSent = '';
+          lastBlocked.clear();
+          workerError = null;
+          stats.error = null;
+          stats.storage = null;
+          delete stats.binance;
+          if (sink) await teardownSink(t, performance.now() + CLOSE_MS);
+          if (!desiredEnabled) { workerError = null; stats.error = null; }
+          return;
+        }
+        if (!sink) openSink();
+        else if (!enabled) { enabled = true; stats.on = true; workerError = null; stats.error = null; }
+      }).finally(() => { if (transition === job) transition = null; });
+      transition = job;
+      return job;
+    },
+    /** 要录的腿：腿键 → 读当前一档的函数（null 表示由轮询入口直接调用 tick() 写入）。不在新表里的腿停止录制，新加的腿等下一次核对或轮询补第一条。 */
+    setLegs(next: ReadonlyMap<string, (() => TopQuote | null) | null>): void {
       try {
+        if (!enabled) return;
         for (const key of [...legs.keys()]) if (!next.has(key)) legs.delete(key);
         for (const [key, read] of next) {
           const state = legs.get(key);
@@ -263,7 +408,7 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     },
     /** 在录的配对（第 36 节）：有变化才交给写入端。 */
     setRefPairs(pairs: readonly BinanceRefPair[]): void {
-      if (!sink || closed) return;
+      if (!sink || closed || !enabled) return;
       try {
         const encoded = JSON.stringify(pairs);
         if (encoded === refsSent) return;
@@ -271,14 +416,32 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
         sink.refs?.(pairs);
       } catch { /* 录制不影响调用方 */ }
     },
-    /** 行情流通知一档变化时调用。 */
-    tick(key: string, bid: number, ask: number, t: number): void {
-      if (!sink || closed) return;
-      try { const state = legs.get(key); if (state && bid > 0 && ask >= bid) push(key, state, t, bid, ask); }
-      catch { stats.dropped++; }
+    /** 行情流通知一档变化或轮询腿收到报价时调用；返回是否写入内存缓冲。 */
+    tick(key: string, bid: number, ask: number, t: number): boolean {
+      if (!sink || closed || !enabled) return false;
+      try {
+        const state = legs.get(key);
+        return !!(state && bid > 0 && ask >= bid && push(key, state, t, bid, ask));
+      } catch { stats.dropped++; return false; }
+    },
+    /** 轮询腿单轮漏采时标记缺口，下一条报价到达时先按当时报价时刻写断点。 */
+    markGap(key: string): void {
+      if (!sink || closed || !enabled) return;
+      try {
+        const state = legs.get(key);
+        if (state && state.bid !== null) state.gap = true;
+      } catch { /* 录制不影响调用方 */ }
+    },
+    /** 轮询腿连续失联时立即写一条断点；仅在写入缺口断点时返回 true。 */
+    gap(key: string, t: number): boolean {
+      if (!sink || closed || !enabled) return false;
+      try {
+        const state = legs.get(key);
+        return !!(state && state.bid !== null && push(key, state, t, null, null));
+      } catch { stats.dropped++; return false; }
     },
     signal(row: SignalRow): void {
-      if (!sink || closed) return;
+      if (!sink || closed || !enabled) return;
       try {
         // 被持续性原因挡住的配对每次一档变化都会判断一次：同一配对、结果、方向、原因在 SIGNAL_REPEAT_MS 内只记第一条。
         // 原因里的数字（偏离多少基点、已多少毫秒）逐笔在变，比较时不计。
@@ -291,12 +454,13 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
         if (signals.length + (inFlight?.signals.length ?? 0) < MAX_SIGNALS) signals.push(row); else stats.dropped++;
       } catch { stats.dropped++; }
     },
-    /** 主循环每秒调用：核对每条腿（补点、断点、关键帧），再把缓冲交给写入端。 */
+    /** 主循环每秒调用：核对行情流每条腿（补点、断点、关键帧），再把缓冲（含轮询腿）交给写入端。 */
     flush(t: number): void {
-      if (!sink || closed) return;
+      if (!sink || closed || !enabled) return;
       try {
         clock = t;
         for (const [key, state] of legs) {
+          if (!state.read) continue;
           let top: TopQuote | null = null;
           try { top = state.read(); } catch { top = null; }
           if (top && !(top.bid > 0 && top.ask >= top.bid)) top = null;
@@ -310,23 +474,16 @@ export function createTickRecorder({ sink: makeSink, log = () => {}, maxPending 
     /** 最后一批也经过相同的应答和计数。等待前批与关线程共用停服宽限。 */
     close(t: number): Promise<void> {
       if (closing) return closing;
-      closed = true; clock = t;
-      closing = (async () => {
-        const deadline = performance.now() + CLOSE_MS;
-        if (inFlight && (ticks.length || signals.length)) {
-          await new Promise<void>(resolve => {
-            const timeout = setTimeout(resolve, CLOSE_MS);
-            onSettled = () => { clearTimeout(timeout); resolve(); };
-          });
-          onSettled = undefined;
-        }
-        postBuffered();
-        stats.dropped += ticks.length + signals.length; ticks = []; signals = [];
-        try { await sink?.close(Math.max(0, Math.ceil(deadline - performance.now()))); }
-        catch (error) { log(`varlighter: 逐笔录制关闭失败：${text(error)}`); }
-        if (inFlight) { stats.dropped += inFlight.ticks.length + inFlight.signals.length; inFlight = null; }
+      closed = true; desiredEnabled = false; enabled = false; stats.on = false; clock = t;
+      const deadline = performance.now() + CLOSE_MS;
+      const inflightTransition = transition;
+      if (!inflightTransition) {
+        return closing = teardownSink(t, deadline);
+      }
+      return closing = (async () => {
+        await inflightTransition.catch(() => {});
+        await teardownSink(t, deadline);
       })();
-      return closing;
     },
   };
 }

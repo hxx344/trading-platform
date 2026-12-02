@@ -158,6 +158,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/varlighter/accounts?trades=10&funding=5&points=0&live=0', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/accounts?foo=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/accounts/refresh', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/recording', 'http://x')), false);
   } finally { await s.close(); }
 });
 
@@ -748,7 +749,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     }
     assert.equal((await vl.read(portToken, '/api/varlighter/accounts/refresh', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
     assert.equal((await vl.read(portToken, '/api/varlighter/order-bench/start', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
-    for (const p of ['/api/varlighter/scalp/config', '/api/varlighter/scalp/close', '/api/varlighter/scalp/dismiss', '/api/varlighter/scalp/resume']) {
+    for (const p of ['/api/varlighter/scalp/config', '/api/varlighter/scalp/close', '/api/varlighter/scalp/dismiss', '/api/varlighter/scalp/resume', '/api/varlighter/recording']) {
       assert.equal((await vl.read(portToken, p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403, p);
     }
   } finally { await vl.close(); }
@@ -788,6 +789,17 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       assert.equal(sessionRes.status, 200);
       await new Promise(resolve => setTimeout(resolve, 25));
       assert.ok(fetchCalls >= 1, '页面会话读 GET /api/varlighter/lead 照常按需拉取参考目录');
+
+      // POST /api/varlighter/recording：只读令牌被拒绝，缺 CSRF 头被拒绝，带合法会话与 CSRF 头进入控制器（未配录制库答 409）。
+      const recToken = await leadSrv.read(portToken, '/api/varlighter/recording', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{"enabled":false}' });
+      assert.equal(recToken.status, 403);
+      assert.equal((await recToken.json() as { code: string }).code, 'read_only');
+      const recNoCsrf = await fetch(`${leadSrv.base}/api/varlighter/recording`, { method: 'POST', headers: { cookie: leadSrv.cookie, 'content-type': 'application/json' }, body: '{"enabled":false}' });
+      assert.equal(recNoCsrf.status, 403);
+      assert.equal((await recNoCsrf.json() as { code: string }).code, 'csrf');
+      const recSession = await fetch(`${leadSrv.base}/api/varlighter/recording`, { method: 'POST', headers: { cookie: leadSrv.cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{"enabled":false}' });
+      assert.equal(recSession.status, 409);
+      assert.equal((await recSession.json() as { code: string }).code, 'recording_unavailable');
     } finally { await leadSrv.close(); }
   } finally {
     try { holder?.engine?.close(); } catch { /* ignore */ }

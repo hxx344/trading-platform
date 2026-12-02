@@ -26,6 +26,9 @@ const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bo
 export const MAX_PAIRS = 20;
 /** Top-level blocks of modules besides the ASTER pairs; with any of them configured, pairs may be left out. */
 export const MODULE_KEYS = ['oil', 'options', 'monitor', 'asset', 'crossex', 'ondo', 'mev'] as const;
+/** Modules the settings page can switch off while their block and keys stay in place (docs/module-switch.md). */
+export const PARKABLE_MODULES = ['oil', 'options', 'monitor', 'asset', 'crossex', 'ondo'] as const;
+export type ParkableModule = typeof PARKABLE_MODULES[number];
 
 /** `adl` seeds the pair's ADL settings when it is first registered; afterwards the page owns them. */
 export interface ServicePair { id: string; main: string; long: string; short: string; transfer: TransferConfig; adl?: AdlConfig }
@@ -60,6 +63,11 @@ export interface ServiceConfig {
   varScreener?: boolean;
   /** Var 与 Lighter（RH、主网）价差采集与模拟盘（docs/varlighter.md）；不写为开启，`"varLighter": false` 关闭。 */
   varLighter?: boolean;
+  /**
+   * Modules switched off from the settings page. Their blocks above are still parsed and their keys still checked, so
+   * switching one on again cannot fail on a stale block; the service runs on `activeConfig`, which leaves them out.
+   */
+  disabledModules?: ParkableModule[];
 }
 export interface FeishuSecret { webhook: string; secret: string | null }
 export interface ServiceSecrets {
@@ -144,7 +152,8 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   // pairs may be left out only when another module is there: at least one module must be configured.
   const modules = raw !== null && typeof raw === 'object' ? MODULE_KEYS.filter(key => Object.hasOwn(raw, key)) : [];
   const hasModule = modules.length > 0;
-  const value = exactKeys(raw, hasModule ? ['secretsFile'] : ['secretsFile', 'pairs'], ['port', 'host', 'budget', 'summary', 'watch', 'news', 'varScreener', 'varLighter', ...(hasModule ? ['pairs', ...modules] : [])]);
+  const value = exactKeys(raw, hasModule ? ['secretsFile'] : ['secretsFile', 'pairs'], ['port', 'host', 'budget', 'summary', 'watch', 'news', 'varScreener', 'varLighter', 'disabledModules', ...(hasModule ? ['pairs', ...modules] : [])]);
+  const disabledModules = parseDisabledModules(value.disabledModules, modules);
   const oil = modules.includes('oil') ? parseOilConfig(value.oil) : undefined;
   const options = modules.includes('options') ? parseOptionsConfig(value.options) : undefined;
   const monitor = modules.includes('monitor') ? parseMonitorConfig(value.monitor) : undefined;
@@ -187,7 +196,23 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   if (value.news !== undefined && typeof value.news !== 'boolean') throw new Error('news 须为 true 或 false（EQN 快讯，不写为开启）');
   if (value.varScreener !== undefined && typeof value.varScreener !== 'boolean') throw new Error('varScreener 须为 true 或 false（Var 标的筛选，不写为开启）');
   if (value.varLighter !== undefined && typeof value.varLighter !== 'boolean') throw new Error('varLighter 须为 true 或 false（Var/Lighter 价差，不写为开启）');
-  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...(value.news === false ? { news: false } : {}), ...(value.varScreener === false ? { varScreener: false } : {}), ...(value.varLighter === false ? { varLighter: false } : {}) };
+  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...(value.news === false ? { news: false } : {}), ...(value.varScreener === false ? { varScreener: false } : {}), ...(value.varLighter === false ? { varLighter: false } : {}), ...(disabledModules.length ? { disabledModules } : {}) };
+}
+
+function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule => (PARKABLE_MODULES as readonly unknown[]).includes(item))) throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}`);
+  if (new Set(raw).size !== raw.length) throw new Error('disabledModules 有重复项');
+  const missing = raw.find(key => !configured.includes(key));
+  if (missing !== undefined) throw new Error(`disabledModules 里的 ${missing} 没有对应的配置块`);
+  return [...raw];
+}
+
+/** The config the service starts on: the modules switched off are left out, as if their blocks were not there. */
+export function activeConfig(config: ServiceConfig): ServiceConfig {
+  const { disabledModules, ...active } = config;
+  for (const key of disabledModules ?? []) delete active[key];
+  return active;
 }
 
 export function parseServiceSecrets(raw: unknown, needed: readonly string[], oilVenues: readonly Venue[] = [], options = false, crossex = false, ondo = false): ServiceSecrets {

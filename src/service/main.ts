@@ -23,7 +23,9 @@ import { createAsterUnwind } from '../aster/unwind.ts';
 import type { WebApp } from '../web-assets.ts';
 import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
-import { assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
+import { moduleStates, SWITCH_LABELS, type Json, type ModuleState } from './module-switch.ts';
+import { guardModuleSwitch, type ModuleProbes } from './module-guard.ts';
+import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
@@ -43,7 +45,7 @@ import { balanceWindow, createBalanceSamples, type BalanceSamples } from './bala
 import { readImportResult, submitImportRequest } from './import-channel.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import type { UpdateFetch } from './update.ts';
-import { goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, oilViews, openHynixBalance, openOilPnl, openOilRules, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
+import { goldoilViews, heldAttentionJobs, hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, oilViews, openHynixBalance, openOilPnl, openOilRules, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
 import { closeMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor, settleMonitor, stopMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
@@ -260,6 +262,8 @@ export interface StartOptions {
   leaseWaitMs?: number;
   /** The hand-off directory of the root import helper (install.sh sets it up); without it the page offers no import. */
   importDir?: string;
+  /** Every switchable module's state in config.json, for the settings page; `config` itself is already without the ones switched off. */
+  modules?: ModuleState[];
   password?: PasswordHash;
   /** The combined TCP service serves the built page. The private executor leaves it to the control service. */
   app?: WebApp;
@@ -314,7 +318,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -567,6 +571,49 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     notify: text => notifier.notify(text, unwindCategory(text)),
     log: line => process.stderr.write(`${line}\n`),
   });
+  // Why a module cannot be switched off from the settings page right now (module-guard.ts). Read when the page asks.
+  const moduleProbes: ModuleProbes = {
+    oil: () => {
+      if (!oil) return [];
+      const reasons: string[] = [];
+      const jobs = executor.unfinished().length;
+      if (jobs) reasons.push(`有 ${jobs} 个未结束的执行任务`);
+      const held = heldAttentionJobs(store.db);
+      if (held) reasons.push(`有 ${held} 个待人工处理的任务还占着合约锁，请先在原油 / 海力士 / 金油 / 原生跨所页面确认处理`);
+      // A rule switched off can still hold a position or wait on a job (L205), so those count as much as an enabled one.
+      const rules = oilRules?.view() as { available: boolean; rules: { live: { enabled: boolean; phase: string; held: unknown; pending: unknown; job: unknown } | null }[] } | undefined;
+      if (!rules?.available) reasons.push('自动规则库读不出，无法确认规则与规则持仓');
+      else {
+        const open = rules.rules.filter(rule => rule.live && (rule.live.enabled || rule.live.held || rule.live.pending || rule.live.job || rule.live.phase === 'review')).length;
+        if (open) reasons.push(`有 ${open} 条原油 / 海力士实盘规则仍启用，或留有持仓、待核对的任务`);
+      }
+      if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get()) {
+        const native = (store.db.prepare('SELECT COUNT(*) AS count FROM native_spread_rules WHERE ended=0').get() as { count: number }).count;
+        if (native) reasons.push(`有 ${native} 条原生跨所套利规则未结束（它们用这些执行账户下单）`);
+      }
+      return reasons;
+    },
+    options: () => {
+      if (!options) return [];
+      // Not started (retrying in the background): what its store still holds from the last run cannot be seen from here.
+      const state = options.running()?.engine.stateView();
+      if (!state) return ['期权还没有启动成功，无法确认上次运行留下的任务与委托；启动后再关闭，或手工编辑 config.json 的 disabledModules'];
+      return [state.busy ? '有进行中的任务、委托或 RFQ' : '', state.schedule.enabled ? '定时开仓仍开着，请先在期权页关闭' : ''].filter(Boolean);
+    },
+    crossex: () => {
+      if (!crossex) return [];
+      // It refuses to start over an order whose outcome is unknown (docs/crossex.md): not started is not idle.
+      const runtime = crossex.runtime();
+      if (!runtime) return ['CrossEx 还没有启动成功，无法确认是否有待核实的委托；启动后再关闭，或手工编辑 config.json 的 disabledModules'];
+      const status = runtime.live.updateStatus();
+      return status.busy ? [status.reason ?? '有在途的实盘请求或委托'] : [];
+    },
+    ondo: () => {
+      const state = ondo?.views.state() as { phase: string; live: boolean; recovery?: unknown } | undefined;
+      if (!state) return [];
+      return [state.live && state.phase !== 'stopped' ? '实盘挂单会话还在运行，请先在 Ondo 页停止' : '', state.recovery ? '上次会话的撤单与成交核对还没完成' : ''].filter(Boolean);
+    },
+  };
   const nativeDetails = createNativeSpreadDetails({
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
@@ -590,7 +637,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     views: {
       host: async () => ({ ...await host.read(), connections: health.connections(watch?.status() ?? null) }),
       status: () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
-        ...(watch ? { watch: watch.status() } : {}),
+        ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
         ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) }),
       balanceHistory: (pairId, range) => {
         if (samples) return samples.history(pairId, range);
@@ -630,7 +677,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       fundingbook: fundingbook.views,
       asterUnwind: asterUnwind.views,
     },
-    ...(importDir ? { imports: { submit: (body: unknown) => submitImportRequest(importDir, body), latest: () => readImportResult(importDir),
+    ...(importDir ? { imports: { submit: (body: unknown) => { guardModuleSwitch(body, modules ?? [], moduleProbes); return submitImportRequest(importDir, body); }, latest: () => readImportResult(importDir),
       ...(socketPath !== undefined ? { legacyUpdate: () => legacyUpdateJob(importDir) } : {}) } } : {}),
     startedMessage: `ASTER 服务已启动（${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}）`,
     background: context => [
@@ -778,7 +825,7 @@ async function main(): Promise<void> {
     // Read and validated offline (keys must derive their signers); nothing is sent anywhere.
     // Only noted, not refused: at boot or with Tailscale logged out the address is missing, and 127.0.0.1 still serves.
     const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${crossexSummary(config.crossex)}${ondoSummary(config.ondo, secrets.ondo)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}\n`);
+    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${crossexSummary(config.crossex)}${ondoSummary(config.ondo, secrets.ondo)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
     if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
     return;
   }
@@ -792,7 +839,8 @@ async function main(): Promise<void> {
   if (marketSocketPath !== undefined && !isAbsolute(marketSocketPath)) throw new Error('--market-socket 必须是绝对路径');
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
-  await startService({ config, secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), ...(config.news === false ? {} : { news: {} }), ...(config.varScreener === false ? {} : { varScreener: {} }), ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
+  await startService({ config: activeConfig(config), modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), ...(config.news === false ? {} : { news: {} }), ...(config.varScreener === false ? {} : { varScreener: {} }), ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

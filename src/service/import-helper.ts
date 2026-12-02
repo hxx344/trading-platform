@@ -23,6 +23,7 @@ import { assertNonRootOwner } from './take-handoff.ts';
 export { assertNonRootOwner };
 import { checkSecretsTarget, fileText, filesUnchanged, planImport, previewImport, readExisting, readWorkbench, readWorkbenchOil, readerIdentity, replaceOne, restoreFiles, variationalInput, writeBoth, WORKBENCH_ENV, type FileOwner, type OilSource, type VariationalInput } from './import-workbench.ts';
 import { readBounded } from './handoff-file.ts';
+import { changesText, moduleStates, planModuleSwitch, type SwitchPlan } from './module-switch.ts';
 import { VENUE_NAMES } from '../contracts.ts';
 import type { FetchLike } from '../live/http.ts';
 import { readWorkbenchOptions, resolveOptionsAccount, type OptionsSource } from './import-options.ts';
@@ -97,6 +98,8 @@ interface Undo {
   text: { config: string | null; secrets: string | null };
   /** sha256 of what the import wrote, so files changed since (by install.sh, or by hand) are never rolled back. */
   written: { config: string; secrets: string };
+  /** Set by a module switch (docs/module-switch.md), so an interrupted one is answered as such; absent for an import. */
+  kind?: 'modules';
 }
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
@@ -121,7 +124,7 @@ function readUndo(path: string, configFile: string): Undo | null {
   return undo;
 }
 
-export interface Recovered { requestId: string | null; message: string; restored: boolean; kept?: boolean }
+export interface Recovered { requestId: string | null; message: string; restored: boolean; kept?: boolean; kind?: 'modules' }
 
 /** Past the helper's own limit (TimeoutStartSec=720), an unsettled record is old news rather than an import in flight. */
 const UNDO_FRESH_MS = 15 * 60_000;
@@ -146,18 +149,21 @@ export function recoverInterrupted(configFile: string, owner: FileOwner, check: 
   if (!undo) return null;
   const files = { config: currentText(undo.configFile), secrets: currentText(undo.secretsFile) };
   const ours = (name: 'config' | 'secrets'): boolean => files[name] === undo.text[name] || (files[name] !== null && sha256(files[name]) === undo.written[name]);
-  const settled = (text: string, kept = false): Recovered => { rmSync(path, { force: true }); return { requestId: undo.requestId, restored: false, kept, message: text }; };
-  if (!ours('config') || !ours('secrets')) return settled('上一次页面导入没有完成，但配置之后已被改动，保留现有配置');
-  if (files.config === undo.text.config && files.secrets === undo.text.secrets) return settled('上一次页面导入没有完成，配置未改动');
+  const modules = undo.kind === 'modules';
+  const kind = modules ? { kind: 'modules' as const } : {};
+  const what = modules ? '模块开关修改' : '页面导入';
+  const settled = (text: string, kept = false): Recovered => { rmSync(path, { force: true }); return { requestId: undo.requestId, restored: false, kept, message: text, ...kind }; };
+  if (!ours('config') || !ours('secrets')) return settled(`上一次${what}没有完成，但配置之后已被改动，保留现有配置`);
+  if (files.config === undo.text.config && files.secrets === undo.text.secrets) return settled(`上一次${what}没有完成，配置未改动`);
   // An old record (another boot, or past the helper's limit) may sit under an import the service has run on since:
   // a complete import it accepts stays; a half-written one goes back.
   const complete = files.config !== null && files.secrets !== null && sha256(files.config) === undo.written.config && sha256(files.secrets) === undo.written.secrets;
   if (complete && (undo.bootId !== bootId() || now - undo.at > UNDO_FRESH_MS)) {
-    try { check(undo.configFile, owner); return settled('上一次页面导入没有等到确认，但导入后的配置检查通过、可能已在使用，已保留导入结果', true); } catch { /* put back below */ }
+    try { check(undo.configFile, owner); return settled(modules ? '上一次模块开关修改没有等到确认，但修改后的配置检查通过、可能已在使用，已保留修改' : '上一次页面导入没有等到确认，但导入后的配置检查通过、可能已在使用，已保留导入结果', true); } catch { /* put back below */ }
   }
   restoreFiles(undo, owner);
   rmSync(path, { force: true });
-  return { requestId: undo.requestId, restored: true, message: '上一次页面导入被中断，已恢复导入前的配置' };
+  return { requestId: undo.requestId, restored: true, message: modules ? '上一次模块开关修改被中断，已恢复修改前的配置' : '上一次页面导入被中断，已恢复导入前的配置', ...kind };
 }
 
 /** Temporary files a stopped helper (or import) left next to the config: they may hold keys. */
@@ -227,10 +233,13 @@ export function recoverImportHelper(options: {
   if (done) {
     log(done.message);
     if (done.restored) restartService(unit);
-    safeAnswer(dir, { id: done.requestId, action: 'import', at: Date.now(), phase: done.kept ? 'done' : 'failed', message: `${done.message}${LEDGER_NOTE}${done.restored ? '，正在重启服务；请稍后刷新页面' : ''}` }, owner, log);
+    safeAnswer(dir, { id: done.requestId, action: done.kind ?? 'import', at: Date.now(), phase: done.kept ? 'done' : 'failed', message: `${done.message}${done.kind ? '' : LEDGER_NOTE}${done.restored ? '，正在重启服务；请稍后刷新页面' : ''}` }, owner, log);
   } else if (latest && (latest.phase === 'running' || latest.phase === 'restarting')) {
     // Cut short with nothing to put back (a stuck read, or the restart after putting the files back).
-    safeAnswer(dir, { ...latest, at: Date.now(), phase: 'failed', message: latest.phase === 'restarting' ? '导入助手在重启服务时被中断，导入可能已生效，也可能已恢复；请点「读取工作台」核对，并查看 journalctl -u trading-platform' : '导入助手处理超时被中断，配置未改动（若勾选了资产账本，账本可能已写入并保留，请在资产页核对）；请稍后重试' }, owner, log);
+    const cut = latest.action === 'modules'
+      ? (latest.phase === 'restarting' ? '导入助手在重启服务时被中断，模块开关可能已生效，也可能已恢复；请刷新页面查看模块状态，并查看 journalctl -u trading-platform' : '导入助手处理超时被中断，配置未改动；请稍后重试')
+      : (latest.phase === 'restarting' ? '导入助手在重启服务时被中断，导入可能已生效，也可能已恢复；请点「读取工作台」核对，并查看 journalctl -u trading-platform' : '导入助手处理超时被中断，配置未改动（若勾选了资产账本，账本可能已写入并保留，请在资产页核对）；请稍后重试');
+    safeAnswer(dir, { ...latest, at: Date.now(), phase: 'failed', message: cut }, owner, log);
   }
   sweepLeftovers(configFile, log);
 }
@@ -250,7 +259,7 @@ export async function runImportHelper(options: HelperOptions): Promise<number> {
     log(recovered.message);
     const healthy = !recovered.restored || await options.restart();
     // Answered under the interrupted request's id: a page waiting on a newer request is not told it failed.
-    safeAnswer(dir, { id: recovered.requestId, action: 'import', at: now(), phase: recovered.kept ? 'done' : 'failed', message: `${recovered.message}${LEDGER_NOTE}${!recovered.restored ? '' : healthy ? '并重启了服务' : '，但服务重启后仍未正常运行；请查看 journalctl -u trading-platform'}` }, owner, log);
+    safeAnswer(dir, { id: recovered.requestId, action: recovered.kind ?? 'import', at: now(), phase: recovered.kept ? 'done' : 'failed', message: `${recovered.message}${recovered.kind ? '' : LEDGER_NOTE}${!recovered.restored ? '' : healthy ? '并重启了服务' : '，但服务重启后仍未正常运行；请查看 journalctl -u trading-platform'}` }, owner, log);
   }
   let handled = 0;
   for (; handled < MAX_PER_START && now() - started < TAKE_WINDOW_MS; handled++) {
@@ -276,7 +285,63 @@ function safeAnswer(dir: string, result: ImportResult, owner: FileOwner, log: (l
   try { writeImportResult(dir, result, owner); } catch (error) { log(`无法写入导入结果：${message(error)}`); }
 }
 
+/**
+ * Switches modules on or off (docs/module-switch.md): only config.json changes, through the same undo record, service
+ * check and restart as an import. The key file is not touched, and nothing of the workbench is read.
+ */
+async function handleModules(request: ImportRequest, owner: FileOwner, options: HelperOptions, now: () => number, log: (line: string) => void): Promise<void> {
+  const answer = (result: Omit<ImportResult, 'id' | 'action' | 'at'>): void => safeAnswer(options.dir, { id: request.id, action: request.action, at: now(), ...result }, owner, log);
+  answer({ phase: 'running', message: '正在读取配置' });
+  let files: ReturnType<typeof readExisting>, plan: SwitchPlan;
+  try {
+    files = readExisting(options.configFile);
+    if (!files.existing) throw new Error('本服务还没有 config.json，没有可以开关的模块');
+    plan = planModuleSwitch(files.existing.config, request.modules ?? {});
+  } catch (error) { answer({ phase: 'failed', message: `${message(error)}；配置未改动` }); return; }
+  if (plan.changes.length === 0) { answer({ phase: 'done', message: '所选模块已是目标状态，配置未改动，未重启服务', modules: moduleStates(files.existing.config) }); return; }
+  const what = changesText(plan.changes);
+  const before = moduleStates(files.existing.config);
+  const undo = undoFile(files.configFile);
+  const written = fileText(plan.config);
+  // The key file is not changed: the record holds its text as it is (a recovery writes both files back from `text`, and
+  // removes one whose text is null), and its hash as "written", so only a changed config makes a recovery act.
+  const record: Undo = { requestId: request.id, kind: 'modules', bootId: bootId(), at: now(), configFile: resolve(files.configFile), secretsFile: resolve(files.secretsFile), text: files.text, written: { config: sha256(written), secrets: sha256(files.text.secrets ?? '') } };
+  try { replaceOne(undo, JSON.stringify(record)); }
+  catch (error) { answer({ phase: 'failed', message: `无法记录修改前的配置，配置未改动：${message(error)}`, modules: before }); return; }
+  let unsettled = false;
+  const settle = (): void => {
+    try { rmSync(undo, { force: true }); } catch (error) {
+      log(`无法删除 ${undo}：${message(error)}`);
+      try { renameSync(undo, `${undo}.settled`); } catch (again) { log(`也无法改名：${message(again)}`); unsettled = true; }
+    }
+  };
+  const putBack = (): string | null => { try { replaceOne(files.configFile, files.text.config!, owner); settle(); return null; } catch (error) { return message(error); } };
+  try { replaceOne(files.configFile, written, owner); }
+  catch (error) {
+    const failed = putBack();
+    answer({ phase: 'failed', message: failed ? `写入配置失败（${message(error)}），恢复原配置也失败了（${failed}），请手动检查 ${files.configFile}` : `写入配置失败，已保持原配置：${message(error)}`, modules: before });
+    return;
+  }
+  try { (options.checkConfig ?? checkAsService)(files.configFile, owner); }
+  catch (error) {
+    const failed = putBack();
+    answer({ phase: 'failed', message: `修改后的配置未通过服务检查（${message(error)}），${failed ? `恢复原配置也失败了（${failed}），请手动检查 ${files.configFile}` : '已恢复原配置'}`, modules: before });
+    return;
+  }
+  log(`模块开关：${what}，重启服务`);
+  answer({ phase: 'restarting', message: `已写入配置（${what}），正在重启服务` });
+  if (await options.restart()) {
+    settle();
+    answer({ phase: 'done', message: `已${what}，服务已重启${unsettled ? `。注意：撤销记录 ${undo} 无法删除，请手动删除，否则助手下次停止时会撤销本次修改` : ''}`, modules: moduleStates(plan.config) });
+    return;
+  }
+  const failed = putBack();
+  if (failed) { answer({ phase: 'failed', message: `服务在修改后的配置上没有正常启动，恢复原配置也失败了（${failed}）；请查看 journalctl -u trading-platform 并手动检查 ${files.configFile}` }); return; }
+  const back = await options.restart();
+  answer({ phase: 'failed', message: back ? '服务在修改后的配置上没有正常启动，已恢复原配置并确认服务运行正常；请查看 journalctl -u trading-platform' : '服务在修改后的配置上没有正常启动，已恢复原配置，但服务仍未正常运行；请查看 journalctl -u trading-platform', modules: before });
+}
 async function handle(request: ImportRequest, owner: FileOwner, options: HelperOptions, now: () => number, log: (line: string) => void): Promise<void> {
+  if (request.action === 'modules') return handleModules(request, owner, options, now, log);
   const { dir } = options;
   const base = { id: request.id, action: request.action };
   const answer = (result: Omit<ImportResult, 'id' | 'action' | 'at'>): void => safeAnswer(dir, { ...base, at: now(), ...result }, owner, log);
@@ -339,7 +404,7 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
       const pairsLine = items.length ? `工作台有 ${items.length} 个配对，其中 ${items.filter(item => item.importable).length} 个可以导入` : '工作台里没有 ASTER 保证金平衡配对';
       const oilLine = oil ? `；原油执行账户 ${oilItems.length} 个，其中 ${oilItems.filter(item => item.status === 'added').length} 个可以导入` : '';
       const optionsLine = optionsItem ? `；期权账户${optionsItem.status === 'added' ? '可以导入' : '不能导入'}` : '';
-      const monitorLine = monitorItem ? `；行情监控${monitorItem.status === 'added' ? '可以启用' : monitorItem.enabled ? '已启用' : '不能启用'}` : '';
+      const monitorLine = monitorItem ? `；行情监控${monitorItem.status === 'added' ? '可以启用' : monitorItem.enabled ? (files.existing?.config.disabledModules as unknown[] | undefined)?.includes('monitor') ? '已配置（在「模块开关」里关闭）' : '已启用' : '不能启用'}` : '';
       const alertsLinePreview = alertsItem ? `；行情告警${alertsItem.status === 'added' ? '可以导入' : '不能导入'}` : '';
       const variationalLinePreview = variationalItem ? `；Var token ${variationalItem.status === 'added' ? '可以导入' : '不导入'}` : '';
       const paperLinePreview = paperItem ? `；持仓记录${paperItem.status === 'added' ? `可以导入 ${paperItem.added} 条` : '不导入'}` : '';
@@ -473,14 +538,17 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   const what = [settingsLine, plan.added.length ? `${plan.added.length} 个配对` : '', oilAdded.length ? `原油执行账户（${oilAdded.join('、')}）` : '', optionsAdded ? `期权账户（Bybit ${plan.options?.accountId ?? ''}）` : '',
     monitorAdded ? '行情监控' : '', alertsAdded ? (plan.alertWrite ? (plan.monitorAlerts?.robot.changes ? '行情告警档位与机器人' : '行情告警档位') : plan.monitorAlerts?.robot.changes ? '行情告警机器人' : '') : '', tokenWritten ? 'Var token' : '', recordsLine ? recordsLine : '', assetAdded ? `资产账本（用户 ${plan.asset?.owner ?? ''}）` : '',
     crossexAdded ? `CrossEx 账户（Gate ${plan.crossex?.accountId ?? ''}）` : '', ondoAdded ? 'Ondo 挂单奖励' : ''].filter(Boolean).join('与');
-  const after = [plan.added.length ? '配对登记为停用：先在旧工作台删除该配对，再在本页面启用' : '', oilAdded.length ? '原油执行账户已生效，页面出现「原油」标签' : '', optionsAdded ? '期权账户已生效，页面出现「期权」标签' : '',
-    monitorAdded ? '行情监控已生效，页面出现「行情监控」标签' : '', plan.alertWrite ? '行情监控 10 秒内换上导入的告警档位' : '', tokenWritten ? '行情监控下一次读取即用导入的 Var token' : '', recordsLine ? '导入的持仓记录在服务启动时载入' : '', assetAdded && !assetBefore ? '资产账本已生效，页面出现「资产」标签' : '',
-    crossexAdded ? 'CrossEx 账户已生效，页面出现「CrossEx」标签；请在工作台 CrossEx 设置页断开账户' : '',
-    ondoAdded ? 'Ondo 挂单奖励已生效，页面出现「Ondo 挂单奖励」标签（以观察模式启动）' : ''].filter(Boolean).join('；');
+  // A module switched off in the settings page stays off through an import (docs/module-switch.md): say so instead of "in effect".
+  const off = new Set(moduleStates(plan.config).filter(item => item.state === 'off').map(item => item.key));
+  const parked = (key: 'oil' | 'options' | 'monitor' | 'asset' | 'crossex' | 'ondo', name: string, live: string): string => off.has(key) ? `${name}已写入，但该模块在设置页「模块开关」里是关闭的，开启后生效` : live;
+  const after = [plan.added.length ? '配对登记为停用：先在旧工作台删除该配对，再在本页面启用' : '', oilAdded.length ? parked('oil', '原油执行账户', '原油执行账户已生效，页面出现「原油」标签') : '', optionsAdded ? parked('options', '期权账户', '期权账户已生效，页面出现「期权」标签') : '',
+    monitorAdded ? parked('monitor', '行情监控', '行情监控已生效，页面出现「行情监控」标签') : '', plan.alertWrite ? parked('monitor', '告警档位', '行情监控 10 秒内换上导入的告警档位') : '', tokenWritten ? parked('monitor', 'Var token ', '行情监控下一次读取即用导入的 Var token') : '', recordsLine ? '导入的持仓记录在服务启动时载入' : '', assetAdded && !assetBefore ? parked('asset', '资产账本', '资产账本已生效，页面出现「资产」标签') : '',
+    crossexAdded ? parked('crossex', 'CrossEx 账户', 'CrossEx 账户已生效，页面出现「CrossEx」标签；请在工作台 CrossEx 设置页断开账户') : '',
+    ondoAdded ? parked('ondo', 'Ondo 挂单奖励', 'Ondo 挂单奖励已生效，页面出现「Ondo 挂单奖励」标签（以观察模式启动）') : ''].filter(Boolean).join('；');
   if (filesUnchanged(plan, files.existing)) {
     const doneWhat = [settingsLine, ledgerLine, tiersLine, tokenLine, recordsLine].filter(Boolean).join('与');
-    const effect = [settingsLine ? '合约价差运行时载入，已有设置保留' : '', ledgerLine ? '资产页下次读取即是新账本' : '', tiersLine ? '行情监控 10 秒内换上新档位' : '', tokenLine ? '行情监控下一次读取即用导入的 Var token' : '',
-      recordsLine ? '行情监控下一次检查时载入导入的持仓记录（合约价差采集关闭时在下次开启时）' : ''].filter(Boolean).join('，');
+    const effect = [settingsLine ? '合约价差运行时载入，已有设置保留' : '', ledgerLine ? parked('asset', '资产账本', '资产页下次读取即是新账本') : '', tiersLine ? parked('monitor', '告警档位', '行情监控 10 秒内换上新档位') : '', tokenLine ? parked('monitor', 'Var token ', '行情监控下一次读取即用导入的 Var token') : '',
+      recordsLine ? parked('monitor', '持仓记录', '行情监控下一次检查时载入导入的持仓记录（合约价差采集关闭时在下次开启时）') : ''].filter(Boolean).join('，');
     const declined = [tokenSkipped, recordsSkipped].filter(Boolean).join('；');
     const nothing = declined ? `${declined}；配置未改动，未重启服务` : '工作台的行情告警机器人已在本服务配置中，配置未改动，未重启服务';
     // "Again" only for what this service had already (the ledger, the tiers); the token and the records are plain imports.

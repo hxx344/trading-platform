@@ -54,7 +54,7 @@
 | 系统 | 运行状态 | `#/status` | 总是 | F2、《日志页与定时摘要状态》 |
 | 系统 | 日志 | `#/logs` | 总是 | 《日志页与定时摘要状态》 |
 | 系统 | 飞书告警 | `#/feishu-alerts` | 总是 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
-| 系统 | 设置 | `#/settings` | 总是 | F3、《定时摘要间隔在设置页修改》、《导入面板：行情监控与资产账本》 |
+| 系统 | 设置 | `#/settings` | 总是 | F3、《定时摘要间隔在设置页修改》、《导入面板：行情监控与资产账本》、《设置页：模块开关》 |
 | 系统 | 系统更新（侧栏按钮 + 对话框，不是页面） | 无 | `GET /api/update` 不是 404 | 《系统更新（v0.51.0）》，做法见 [update.md](update.md) |
 
 下面各节按接入批次记录当时的做法；后一批改掉前一批的地方以后一批为准（例如 F4 把总览与配对详情合并成配对组，A-2 去掉了 A-1 的只读提示）。
@@ -1015,3 +1015,13 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - 页面：顶部一行说明，有类别关闭时提示「当前关闭了 N 类通知」；每个分组一个面板，标题旁写已开启的类数（只列服务已接入模块的分组，系统与服务、ASTER 配对、MEV 总显示），表格三列：告警与包含的消息（名称，资金与安全类带标记，下面一行说明）、最近修改（宽度不超过 720px 时不显示）、飞书通知（`role="switch"` 的复选框）。点开关立即保存一项（`POST /api/feishu-alerts`，`{category, enabled}`），返回的整页视图直接替换当前内容；关闭带「资金与安全」徽标的类别前弹确认框。未配置告警机器人、设置库打不开时在顶部写明原因，后者禁用全部开关。
 - 纯逻辑在 `web/src/feishu-alerts-form.ts`（分组小计、已关闭数、确认文案、请求体），单测在 `test/feishu-alerts.test.ts`；页面组件 `web/src/FeishuAlertsPage.tsx`；路由登记在 `route-parse.ts`、`workspace-nav.ts`、`App.tsx`。
 - 本地预览：`pnpm build:web; node scripts/dev-monitor.ts`，登录后打开 `#/feishu-alerts`（预览里列出全部分组，改动只打印到终端）。
+## 设置页：模块开关（v0.155.0，R3，回滚版本 v0.154.0）
+
+**对照的工作台页面**：工作台没有对应页面（模块在工作台靠环境变量与部署决定）。面板沿用设置页已有的 `panel` / `section-head` / `table.data` 与 `AppDialog` 确认框。
+
+- 设置页在「从工作台导入」下加「模块开关」面板（`web/src/ModuleSwitches.tsx`），只在服务有导入助手时显示（`/api/status` 的 `modules`）。每行：模块名与关闭后的影响、状态（已开启 / 已关闭 / 未配置）、「关闭」或「开启」按钮；未配置的写「先导入」。范围、请求、拦截规则与回滚见 [module-switch.md](module-switch.md)。
+- 请求与轮询从导入面板抽到 `web/src/import-request.ts`，两个面板共用；请求体与确认文案在 `web/src/module-switch-form.ts`，由 `test/module-switch.test.ts` 覆盖。
+- 样式：`styles.css` 的 `table.data.module-switch-table`。影响说明放在模块名下的小字里换行，状态与按钮两列不折行，取消 `table.data` 在窄屏的 640px 最小宽度，390 宽度不需要横向滚动。
+- 本地预览：`pnpm build:web; node scripts/dev-settings.ts [--port 4736]`（替身助手，CrossEx 恒为忙，用来看拒绝提示）。
+
+**验证**：无头浏览器 1280 与 390 宽度，见 [module-switch.md](module-switch.md) 第 6 节。

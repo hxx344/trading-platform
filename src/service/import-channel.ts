@@ -10,6 +10,7 @@ import { takeHandoff } from './take-handoff.ts';
 export { readBounded } from './handoff-file.ts';
 import { ContractError, PAIR_ID, exactKeys } from '../contracts.ts';
 import { MAX_PAIRS } from './config.ts';
+import { parseModuleSwitches, type ModuleState, type ModuleSwitches } from './module-switch.ts';
 import type { ImportItem, OilItem, PreviewItem } from './import-workbench.ts';
 import type { OptionsItem } from './import-options.ts';
 import type { AssetItem, MonitorItem } from './import-modules.ts';
@@ -31,8 +32,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** The workbench asset user names the page and install.sh --asset-owner accept. */
 export const ASSET_OWNER = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
 
-export type ImportAction = 'preview' | 'import';
-export interface ImportRequest { id: string; action: ImportAction; pairs?: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string; crossex?: true; ondo?: true; at: number }
+/** modules: switch modules on or off (module-switch.ts); nothing of the workbench is read for it. */
+export type ImportAction = 'preview' | 'import' | 'modules';
+export interface ImportRequest { id: string; action: ImportAction; modules?: ModuleSwitches; pairs?: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string; crossex?: true; ondo?: true; at: number }
 export interface ImportResult {
   /** The request answered; null when the request file itself could not be read. */
   id: string | null;
@@ -79,15 +81,22 @@ export interface ImportResult {
   ondo?: OndoItem;
   /** Why the workbench's Ondo files could not be read. */
   ondoError?: string;
+  /** Every switchable module's state after a `modules` request (before it, when the request failed). */
+  modules?: ModuleState[];
   notes?: string[];
 }
 
-type ImportBody = { action: ImportAction; pairs?: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string; crossex?: true; ondo?: true };
+type ImportBody = { action: ImportAction; modules?: ModuleSwitches; pairs?: string[]; oil?: true; options?: true; monitor?: true; monitorAlerts?: true; monitorVariational?: true; monitorSettings?: true; monitorPaper?: true; asset?: true; assetOwner?: string; crossex?: true; ondo?: true };
 const OPTIONAL_KEYS = ['pairs', 'oil', 'options', 'monitor', 'monitorAlerts', 'monitorVariational', 'monitorPaper', 'monitorSettings', 'asset', 'assetOwner', 'crossex', 'ondo'];
 
 /** What the page may ask for: a preview of everything the workbench has, or importing the chosen parts. */
 export function parseImportBody(raw: unknown): ImportBody {
-  const value = exactKeys(raw, ['action'], OPTIONAL_KEYS);
+  const value = exactKeys(raw, ['action'], [...OPTIONAL_KEYS, 'modules']);
+  if (value.action === 'modules') {
+    if (OPTIONAL_KEYS.some(key => value[key] !== undefined)) throw new ContractError(400, 'import_modules', '模块开关不能和导入内容一起提交');
+    return { action: 'modules', modules: parseModuleSwitches(value.modules) };
+  }
+  if (value.modules !== undefined) throw new ContractError(400, 'import_modules', 'modules 只能用于模块开关');
   if (value.action === 'preview') {
     if (OPTIONAL_KEYS.some(key => value[key] !== undefined)) throw new ContractError(400, 'import_pairs', '预览不选配对');
     return { action: 'preview' };
@@ -120,7 +129,7 @@ export function parseImportBody(raw: unknown): ImportBody {
 }
 
 export function parseImportRequest(raw: unknown): ImportRequest {
-  const value = exactKeys(raw, ['id', 'action', 'at'], OPTIONAL_KEYS);
+  const value = exactKeys(raw, ['id', 'action', 'at'], [...OPTIONAL_KEYS, 'modules']);
   if (typeof value.id !== 'string' || !UUID.test(value.id)) throw new Error('请求编号无效');
   if (typeof value.at !== 'number' || !Number.isSafeInteger(value.at)) throw new Error('请求时间无效');
   const { id: _id, at: _at, ...rest } = value;

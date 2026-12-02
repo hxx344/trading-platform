@@ -74,6 +74,14 @@ export function strandedOilJobs(executor: Pick<Executor, 'unfinished' | 'jobView
   });
 }
 
+/**
+ * Jobs waiting for a person that still hold their contract locks: finished as far as the executor goes, but the
+ * exposure (or an order nobody tracks) is not confirmed handled, and only the oil pages can acknowledge them.
+ */
+export function heldAttentionJobs(db: { prepare(sql: string): { get(): unknown } }): number {
+  return (db.prepare("SELECT COUNT(DISTINCT l.job_id) AS count FROM locks l JOIN jobs j ON j.id = l.job_id WHERE j.status = 'attention'").get() as { count: number }).count;
+}
+
 /** The spread rules as the executor, page and market loop use them. */
 export interface OilRulesRuntime {
   checkHynixRebalance(venue: Venue, accountKey: string): void;

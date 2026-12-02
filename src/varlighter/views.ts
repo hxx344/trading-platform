@@ -676,6 +676,8 @@ export interface OrderBenchRunView {
   startedAt: number;
   finishedAt: number | null;
   infoRttMs: number | null;
+  /** 第 1 笔探针发出前的启动准备总耗时（并发公共基线、账户模式探测与连接器预热，毫秒）。旧记录无此字段。 */
+  setupMs?: number | null;
   accountMode: string | null;
   accountModeLabel: string | null;
   privateWsSubscribed: boolean | null;

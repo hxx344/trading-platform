@@ -206,7 +206,6 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const t0 = monoNow ? monoNow() : 0;
     const includeTransport = Boolean(monoNow || execStream);
     let payload: { action: unknown; nonce: number; signature: unknown; vaultAddress: null };
-    let bodyText: string;
     let sendSignal: AbortSignal;
     let requireAgent: () => void;
     try {
@@ -227,27 +226,30 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
       })));
       const nonce = nextNonce ? nextNonce() : (lastNonce = Math.max(lastNonce + 1, now()));
       payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
-      bodyText = JSON.stringify(payload);
       sendSignal = signalFor();
     } catch (error) {
       return orders.map(() => notSent(error, t0, monoNow));
     }
+    let tSendStart: number | null = null;
     const beforeSend = () => {
       sendSignal.throwIfAborted();
       requireAgent();
       batchBeforeSend?.();
       for (const order of orders) order.beforeSend?.();
       requireAgent();
+      sendSignal.throwIfAborted();
+      if (monoNow) tSendStart = monoNow();
     };
-    const tHttpStart = monoNow ? monoNow() : 0;
-    const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
     if (execStream && execStream.isReady()) {
+      const tPreWs = monoNow ? monoNow() : 0;
       const wsRes = await execStream.postAction(payload, sendSignal, beforeSend);
       if (wsRes.kind === 'notSent') return orders.map(() => notSent(wsRes.reason, t0, monoNow));
       if (wsRes.kind !== 'unavailable') {
         const tWsEnd = monoNow ? monoNow() : 0;
         const ackAt = now();
-        const timings = monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, tWsEnd), totalMs: elapsedMs(t0, tWsEnd) } : undefined;
+        const sendStart = tSendStart ?? tPreWs;
+        const prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
+        const timings = monoNow ? { prepMs, httpMs: elapsedMs(sendStart, tWsEnd), totalMs: elapsedMs(t0, tWsEnd) } : undefined;
         const wsUnknownMeta: UnknownMeta = monoNow
           ? { prepMs, totalMs: elapsedMs(t0, tWsEnd), submitTransport: 'ws' }
           : { submitTransport: 'ws' };
@@ -271,9 +273,18 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
         return orders.map(() => unknown(wsRes.reason, wsUnknownMeta));
       }
     }
-    const request: RequestInit = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
+    tSendStart = null;
+    let request: RequestInit;
+    try {
+      const bodyText = JSON.stringify(payload);
+      request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyText, signal: sendSignal };
+      beforeSend();
+    } catch (error) {
+      return orders.map(() => notSent(error, t0, monoNow));
+    }
+    const sendStart = tSendStart ?? (monoNow ? monoNow() : 0);
+    const prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
     let answer: { status: number; body: unknown };
-    try { beforeSend(); sendSignal.throwIfAborted(); } catch (error) { return orders.map(() => notSent(error, t0, monoNow)); }
     try {
       const response = call(fetchImpl, EXCHANGE_URL, request);
       execStream?.noteHttpFallback();
@@ -285,7 +296,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     }
     const tHttpEnd = monoNow ? monoNow() : 0;
     const ackAt = now();
-    const timings = monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, tHttpEnd), totalMs: elapsedMs(t0, tHttpEnd) } : undefined;
+    const timings = monoNow ? { prepMs, httpMs: elapsedMs(sendStart, tHttpEnd), totalMs: elapsedMs(t0, tHttpEnd) } : undefined;
     const httpUnknownMeta: UnknownMeta | undefined = monoNow
       ? { prepMs, totalMs: elapsedMs(t0, tHttpEnd), submitTransport: 'http' }
       : (includeTransport ? { submitTransport: 'http' } : undefined);
@@ -392,135 +403,150 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
       try { await token(); } catch { /* 预热不报错 */ }
       try { await nextNonce(signalFor()); } catch { /* 预热不报错 */ }
     }),
-    place: (order, signalFor) => serial(async () => {
+    place: (order, signalFor) => {
       const t0 = monoNow ? monoNow() : 0;
-      const includeTransport = Boolean(monoNow || wsSendTx);
-      const sizeDecimals = order.market.sizeDecimals ?? 0, priceDecimals = order.market.priceDecimals ?? 0;
-      let signedTxType: number, signedTxInfo: string;
-      try {
-        const used = await nextNonce(signalFor());
-        const signed = (await signer()).signCreateOrder({
-          marketIndex: order.market.id, clientOrderIndex: order.clientId, baseAmount: Math.round(order.qty * 10 ** sizeDecimals), price: Math.round(order.limit * 10 ** priceDecimals),
-          isAsk: order.side === 'sell', orderType: 1, timeInForce: 0, reduceOnly: order.reduceOnly, triggerPrice: 0, orderExpiry: 0, nonce: used,
-        });
-        signedTxType = signed.txType;
-        signedTxInfo = signed.txInfo;
-      } catch (error) {
-        nonce = null;
-        return notSent(error, t0, monoNow);
-      }
-      const waiter = privateStream?.prepareWait(order.clientId) ?? null;
-      const cancelUnsent = (error: unknown) => {
-        waiter?.cancel();
-        nonce = null;
-        return notSent(error, t0, monoNow);
-      };
-      const tHttpStart = monoNow ? monoNow() : 0;
-      const prepMs = monoNow ? elapsedMs(t0, tHttpStart) : 0;
-      let accepted = false, submitTransport: OrderSubmitTransport = 'http', ackHttpEnd = tHttpStart;
-      let rejectedResult: OrderOutcome | null = null, unknownResult: OrderOutcome | null = null;
-      if (wsSendTx && privateStream) {
-        if (privateStream.canSendTx()) {
-          let signal: AbortSignal;
-          try { signal = signalFor(); } catch (error) { return cancelUnsent(error); }
-          const wsRes = await privateStream.sendTx(signedTxType, signedTxInfo, signal, () => order.beforeSend?.());
-          if (wsRes.kind === 'notSent') return cancelUnsent(wsRes.reason);
-          if (wsRes.kind !== 'unavailable') {
-            submitTransport = 'ws';
-            ackHttpEnd = monoNow ? monoNow() : 0;
-            if (wsRes.kind === 'accepted') {
-              accepted = true;
-            } else if (wsRes.kind === 'rejected') {
-              waiter?.cancel();
-              nonce = null;
-              const ackAt = now();
-              rejectedResult = done(0, null, `交易所拒绝（${wsRes.code}）：${scrub(wsRes.message)}`, {
-                ackAt, confirmAt: ackAt, confirmSource: 'sync',
-                ...(monoNow ? { prepMs, httpMs: elapsedMs(tHttpStart, ackHttpEnd), totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
-                submitTransport: 'ws',
-              });
-            } else {
-              waiter?.cancel();
-              nonce = null;
-              unknownResult = monoNow
-                ? unknown(wsRes.reason, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'ws' })
-                : unknown(wsRes.reason, { submitTransport: 'ws' });
+      return serial(async () => {
+        const includeTransport = Boolean(monoNow || wsSendTx);
+        const sizeDecimals = order.market.sizeDecimals ?? 0, priceDecimals = order.market.priceDecimals ?? 0;
+        let signedTxType: number, signedTxInfo: string;
+        try {
+          const used = await nextNonce(signalFor());
+          const signed = (await signer()).signCreateOrder({
+            marketIndex: order.market.id, clientOrderIndex: order.clientId, baseAmount: Math.round(order.qty * 10 ** sizeDecimals), price: Math.round(order.limit * 10 ** priceDecimals),
+            isAsk: order.side === 'sell', orderType: 1, timeInForce: 0, reduceOnly: order.reduceOnly, triggerPrice: 0, orderExpiry: 0, nonce: used,
+          });
+          signedTxType = signed.txType;
+          signedTxInfo = signed.txInfo;
+        } catch (error) {
+          nonce = null;
+          return notSent(error, t0, monoNow);
+        }
+        const waiter = privateStream?.prepareWait(order.clientId) ?? null;
+        const cancelUnsent = (error: unknown) => {
+          waiter?.cancel();
+          nonce = null;
+          return notSent(error, t0, monoNow);
+        };
+        let tSendStart: number | null = null;
+        let sendStart = t0;
+        let prepMs = 0;
+        let accepted = false, submitTransport: OrderSubmitTransport = 'http', ackHttpEnd = t0;
+        let rejectedResult: OrderOutcome | null = null, unknownResult: OrderOutcome | null = null;
+        if (wsSendTx && privateStream) {
+          if (privateStream.canSendTx()) {
+            let signal: AbortSignal;
+            try { signal = signalFor(); } catch (error) { return cancelUnsent(error); }
+            const tPreWs = monoNow ? monoNow() : 0;
+            const wsRes = await privateStream.sendTx(signedTxType, signedTxInfo, signal, () => {
+              signal.throwIfAborted();
+              order.beforeSend?.();
+              signal.throwIfAborted();
+              if (monoNow) tSendStart = monoNow();
+            });
+            if (wsRes.kind === 'notSent') return cancelUnsent(wsRes.reason);
+            if (wsRes.kind !== 'unavailable') {
+              submitTransport = 'ws';
+              ackHttpEnd = monoNow ? monoNow() : 0;
+              sendStart = tSendStart ?? tPreWs;
+              prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
+              if (wsRes.kind === 'accepted') {
+                accepted = true;
+              } else if (wsRes.kind === 'rejected') {
+                waiter?.cancel();
+                nonce = null;
+                const ackAt = now();
+                rejectedResult = done(0, null, `交易所拒绝（${wsRes.code}）：${scrub(wsRes.message)}`, {
+                  ackAt, confirmAt: ackAt, confirmSource: 'sync',
+                  ...(monoNow ? { prepMs, httpMs: elapsedMs(sendStart, ackHttpEnd), totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
+                  submitTransport: 'ws',
+                });
+              } else {
+                waiter?.cancel();
+                nonce = null;
+                unknownResult = monoNow
+                  ? unknown(wsRes.reason, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'ws' })
+                  : unknown(wsRes.reason, { submitTransport: 'ws' });
+              }
             }
           }
         }
-      }
-      if (rejectedResult) return rejectedResult;
-      if (unknownResult) return unknownResult;
-      if (!accepted) {
-        let request: RequestInit;
-        try {
-          const body = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo }).toString();
-          const signal = signalFor();
-          request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body, signal };
-          signal.throwIfAborted();
-          order.beforeSend?.();
-          signal.throwIfAborted();
-        } catch (error) { return cancelUnsent(error); }
-        let answer: { status: number; body: unknown };
-        try {
-          const response = call(fetchImpl, `${rest}/sendTx`, request);
-          if (wsSendTx) privateStream?.noteWsSendFallback();
-          answer = await response;
-        } catch (error) {
-          waiter?.cancel(); nonce = null;
-          if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });
-          return unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined);
-        }
-        ackHttpEnd = monoNow ? monoNow() : 0;
-        const body = answer.body;
-        if (answer.status === 200 && isRecord(body) && body.code === 200) {
-          accepted = true;
-        } else {
-          waiter?.cancel();
-          nonce = null;
-          // 接口明确拒绝的交易不占用 nonce，也不会被执行。
-          if (isRecord(body) && typeof body.code === 'number' && body.code !== 200 && answer.status < 500) {
-            const ackAt = now();
-            const httpMs = monoNow ? elapsedMs(tHttpStart, ackHttpEnd) : 0;
-            return done(0, null, `交易所拒绝（${body.code}）：${scrub(typeof body.message === 'string' ? body.message : '')}`, {
-              ackAt, confirmAt: ackAt, confirmSource: 'sync',
-              ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
-              ...(includeTransport ? { submitTransport: 'http' } : {}),
-            });
+        if (rejectedResult) return rejectedResult;
+        if (unknownResult) return unknownResult;
+        if (!accepted) {
+          tSendStart = null;
+          let request: RequestInit;
+          try {
+            const body = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo }).toString();
+            const signal = signalFor();
+            request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body, signal };
+            signal.throwIfAborted();
+            order.beforeSend?.();
+            signal.throwIfAborted();
+            if (monoNow) tSendStart = monoNow();
+          } catch (error) { return cancelUnsent(error); }
+          sendStart = tSendStart ?? (monoNow ? monoNow() : 0);
+          prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
+          let answer: { status: number; body: unknown };
+          try {
+            const response = call(fetchImpl, `${rest}/sendTx`, request);
+            if (wsSendTx) privateStream?.noteWsSendFallback();
+            answer = await response;
+          } catch (error) {
+            waiter?.cancel(); nonce = null;
+            if (monoNow) return unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) });
+            return unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined);
           }
-          return monoNow
-            ? unknown(`应答读不懂（HTTP ${answer.status}）`, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'http' })
-            : unknown(`应答读不懂（HTTP ${answer.status}）`, includeTransport ? { submitTransport: 'http' } : undefined);
+          ackHttpEnd = monoNow ? monoNow() : 0;
+          const body = answer.body;
+          if (answer.status === 200 && isRecord(body) && body.code === 200) {
+            accepted = true;
+          } else {
+            waiter?.cancel();
+            nonce = null;
+            // 接口明确拒绝的交易不占用 nonce，也不会被执行。
+            if (isRecord(body) && typeof body.code === 'number' && body.code !== 200 && answer.status < 500) {
+              const ackAt = now();
+              const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
+              return done(0, null, `交易所拒绝（${body.code}）：${scrub(typeof body.message === 'string' ? body.message : '')}`, {
+                ackAt, confirmAt: ackAt, confirmSource: 'sync',
+                ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
+                ...(includeTransport ? { submitTransport: 'http' } : {}),
+              });
+            }
+            return monoNow
+              ? unknown(`应答读不懂（HTTP ${answer.status}）`, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'http' })
+              : unknown(`应答读不懂（HTTP ${answer.status}）`, includeTransport ? { submitTransport: 'http' } : undefined);
+          }
         }
-      }
-      const httpMs = monoNow ? elapsedMs(tHttpStart, ackHttpEnd) : 0;
-      nonce = nonce === null ? null : nonce + 1;
-      const ackAt = now();
-      const wsStartedSubscribed = privateStream?.isSubscribed() === true;
-      const wsEvent = waiter ? await waiter.wait(wsWaitMs, signalFor) : null;
-      if (wsEvent && (!order.verifyIdentity || wsEvent.marketId === order.market.id)) {
-        return {
-          ...wsEvent.outcome, ackAt, confirmAt: wsEvent.confirmAt, confirmSource: 'ws',
-          ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
-          ...(includeTransport ? { submitTransport } : {}),
-        };
-      }
-      privateStream?.noteRestFallback();
-      const wsCompletedWait = wsStartedSubscribed && privateStream?.isSubscribed() === true;
-      const initialPauseMs = wsCompletedWait || now() - ackAt >= LIGHTER_FIRST_POLL_MS ? 0 : LIGHTER_FIRST_POLL_MS;
-      // 交易被接受不等于成交：保证金不足、滑点超限时订单会被撤销，要查成交量。
-      const polled = await poll(order, signalFor, LIGHTER_POLL_TRIES, initialPauseMs);
-      if (polled.kind === 'done') {
-        return {
-          ...polled, ackAt, confirmAt: polled.confirmAt ?? now(), confirmSource: polled.confirmSource ?? 'rest',
-          ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
-          ...(includeTransport ? { submitTransport } : {}),
-        };
-      }
-      return monoNow
-        ? unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, { prepMs, totalMs: elapsedMs(t0, monoNow()), submitTransport })
-        : unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, includeTransport ? { submitTransport } : undefined);
-    }),
+        const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
+        nonce = nonce === null ? null : nonce + 1;
+        const ackAt = now();
+        const wsStartedSubscribed = privateStream?.isSubscribed() === true;
+        const wsEvent = waiter ? await waiter.wait(wsWaitMs, signalFor) : null;
+        if (wsEvent && (!order.verifyIdentity || wsEvent.marketId === order.market.id)) {
+          return {
+            ...wsEvent.outcome, ackAt, confirmAt: wsEvent.confirmAt, confirmSource: 'ws',
+            ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
+            ...(includeTransport ? { submitTransport } : {}),
+          };
+        }
+        privateStream?.noteRestFallback();
+        const wsCompletedWait = wsStartedSubscribed && privateStream?.isSubscribed() === true;
+        const initialPauseMs = wsCompletedWait || now() - ackAt >= LIGHTER_FIRST_POLL_MS ? 0 : LIGHTER_FIRST_POLL_MS;
+        // 交易被接受不等于成交：保证金不足、滑点超限时订单会被撤销，要查成交量。
+        const polled = await poll(order, signalFor, LIGHTER_POLL_TRIES, initialPauseMs);
+        if (polled.kind === 'done') {
+          return {
+            ...polled, ackAt, confirmAt: polled.confirmAt ?? now(), confirmSource: polled.confirmSource ?? 'rest',
+            ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
+            ...(includeTransport ? { submitTransport } : {}),
+          };
+        }
+        return monoNow
+          ? unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, { prepMs, totalMs: elapsedMs(t0, monoNow()), submitTransport })
+          : unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, includeTransport ? { submitTransport } : undefined);
+      });
+    },
     async resolve(order, _sentAt, signalFor) {
       nonce = null;
       const wsEvent = order.verifyIdentity ? null : privateStream?.getRecent(order.clientId);

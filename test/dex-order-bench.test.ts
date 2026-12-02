@@ -1095,3 +1095,123 @@ test('用户点击停止测速不中断在途探针、不误报结果未知；�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/totalMs 含前置落盘且不含间隔暂停，旧历史无 setupMs 兼容加载', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-timing-'));
+  const ac = new AbortController();
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  try {
+    const keys = setupKeys(dir);
+    let wall = T0;
+    let mono = 1000;
+
+    // 1. 预置一条无 setupMs 的旧版历史记录（配合合法水位），验证向后兼容
+    const legacyProbe: OrderBenchProbeView = {
+      seq: 1, sentAt: T0 - 60_000, clientId: BENCH_CLIENT_ID_BASE + 1, cloid: null,
+      bid: 182, ask: 182.2, limit: 176.54, qty: 0.07, notionalUsd: 12.36,
+      prepMs: 2, httpMs: 38, totalMs: 40, confirmSource: 'sync', classification: 'ok', status: 'ok',
+    };
+    store.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId: BENCH_CLIENT_ID_BASE + 1 }, wall);
+    store.setState(ORDER_BENCH_PENDING_KEY, [], wall);
+    store.setState(ORDER_BENCH_REVIEWED_KEY, BENCH_CLIENT_ID_BASE + 1, wall);
+    store.setState(ORDER_BENCH_HISTORY_KEY, [{
+      id: 'ob-legacy-nosetup',
+      venue: 'entropy',
+      venueName: 'Entropy',
+      symbol: 'NVDA',
+      method: 'far_ioc',
+      count: 1,
+      intervalMs: 1500,
+      offsetBps: 300,
+      note: '旧版记录',
+      status: 'completed',
+      startedAt: T0 - 60_000,
+      finishedAt: T0 - 59_900,
+      infoRttMs: 25,
+      accountMode: 'unifiedAccount',
+      accountModeLabel: '统一账户（unifiedAccount）',
+      privateWsSubscribed: null,
+      unexpectedFill: false,
+      unknownOutcome: false,
+      error: null,
+      summary: summarizeBenchProbes([legacyProbe]),
+      probes: [legacyProbe],
+    }], wall);
+
+    // 2. 拦截持久化事务模拟意图落盘 5ms（不含保存结果的第二次 savePending），warm 耗时 35ms > 基线 12ms
+    const origTx = store.writeLiveTransaction.bind(store);
+    store.writeLiveTransaction = work => {
+      mono += 5;
+      origTx(work);
+    };
+
+    const bencher = createOrderBencher({
+      store,
+      keys,
+      now: () => wall,
+      monoNow: () => mono,
+      log: () => {},
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { type?: string } : {};
+        if (body.type === 'perpDexs') { mono += 12; return Response.json([null, { name: 'io' }]); }
+        if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+        throw new Error('unexpected fetch');
+      }) as typeof fetch,
+      trader: () => ({
+        async warm() {
+          await new Promise(resolve => setTimeout(resolve, 10));
+          mono += 35;
+        },
+        async place(order) {
+          order.beforeSend?.();
+          mono += 40;
+          return {
+            kind: 'done',
+            filledQty: 0,
+            avgPrice: null,
+            note: '未成交：Order could not immediately match',
+            ackAt: wall,
+            confirmAt: wall,
+            confirmSource: 'sync',
+            prepMs: 3,
+            httpMs: 37,
+            totalMs: 40,
+          };
+        },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+      }),
+      venueProblem: () => null,
+      markets: venue => [MARKET_NVDA(venue)],
+      market: (venue, symbol) => symbol === 'NVDA' ? MARKET_NVDA(venue) : undefined,
+      quote: () => ({ bid: 182.1, ask: 182.2, at: wall }),
+      hasActivePosition: () => false,
+      privateWsSubscribed: () => false,
+      stopped: () => ac.signal.aborted,
+      stopSignal: ac.signal,
+    });
+
+    const initialView = bencher.view();
+    assert.equal(initialView.history.length, 1);
+    assert.equal(initialView.history[0]!.setupMs, undefined);
+
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500, offsetBps: 300 });
+    const doneView = await waitDone(() => bencher.view());
+    const run = doneView.history[0]!;
+    assert.equal(run.infoRttMs, 12);
+    assert.equal(run.setupMs, 47, 'setupMs 应覆盖基线与 warm 启动阶段总耗时（12 + 35 = 47），且与单笔隔离');
+    assert.equal(run.probes.length, 2);
+    // 每笔：落盘 prePlaceMs=5 + trader.prepMs=3 => prepMs=8；httpMs=37 保持纯提交；totalMs = 5 + 40 = 45；不含 500ms intervalMs
+    for (const p of run.probes) {
+      assert.equal(p.prepMs, 8);
+      assert.equal(p.httpMs, 37);
+      assert.equal(p.totalMs, 45);
+    }
+    assert.equal(run.summary.prepMs?.p50, 8);
+    assert.equal(run.summary.httpMs?.p50, 37);
+    assert.equal(run.summary.totalMs?.p50, 45);
+  } finally {
+    ac.abort();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

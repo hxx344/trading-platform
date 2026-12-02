@@ -1719,3 +1719,31 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 42.3 验证与审查
 
 - 已通过 `pnpm check`、`pnpm build:web`、10 组零跳过 DEX/前端单测与 `test/dex-service.test.ts`（9 通过 + Windows 跳过 3 项 Linux 库锁用例，转交 Linux CI）；两轮独立只读 R3 审查第 2 轮结论为 **`通过（0 P0 / 0 P1 / 0 P2 / 0 P3）`**，详情与待实盘验证范围见 [2026-12-02-dexspread-depth-sizing-ioc-drift.md](reviews/2026-12-02-dexspread-depth-sizing-ioc-drift.md)。
+
+## 43. 修正下单测速与实盘下单计时口径（v0.149.1，R3，回滚版本 v0.149.0）
+
+针对下单测速与实盘遥测中存在的计时漏算与分段失真（启动预热及基线未单列；每笔测速与实盘落盘 `PRAGMA synchronous=FULL` 及前置算单耗时未计入 `prepMs`/`totalMs`；Lighter `serial()` 队列等待未计入准备耗时；`beforeSend()` 发送前复核与 WS/HTTP 序列化耗时被归入 `httpMs`），在不修改下单风控、nonce 队列、签名载荷及 SQLite 表结构的前提下修正分段计时口径：
+
+### 43.1 改变的行为
+
+1. **连接器分段边界对齐（[orders.ts](../src/varlighter/orders.ts)）**：
+   - `createEntropyTrader`（单笔 `place` 与批量 `placeBatch`）仅在 HTTP 回退分支再序列化 JSON，将 `tSendStart` 打点移至 `beforeSend()` 全部校验与 `sendSignal.throwIfAborted()` 通过之后，使 `beforeSend()` 复核与请求组装计入 `prepMs`、不再混入 `httpMs`；`beforeSend()` 抛错返回 `notSent` 时 `prepMs === totalMs` 且覆盖前置耗时。
+   - `createLighterTrader` 将 `t0` 移到 `serial(...)` 排队外部以覆盖同 API 密钥的 nonce 串行等待时间，并在 WS `sendTx` 与 HTTP `/sendTx` 两条分支中同样在 `order.beforeSend?.()` 与 `signal.throwIfAborted()` 之后打 `tSendStart` 切分 `prepMs` 与 `httpMs`。
+2. **测速前置落盘与启动预热计时（[order-bench.ts](../src/varlighter/order-bench.ts) / [views.ts](../src/varlighter/views.ts) / [VarLighterOrderBench.tsx](../web/src/varlighter/VarLighterOrderBench.tsx) / [dev-varlighter.ts](../scripts/dev-varlighter.ts)）**：
+   - `OrderBenchRunView` 新增可选字段 `setupMs?: number | null`，记录第 1 笔发单前的并发公共基线、账户模式探测与 `warm()` 预热总耗时；兼容不含该字段的历史记录。
+   - 每笔探针在 `pauseAbortable(req.intervalMs)` 之后记录 `tProbeStart`，将校验、算单与 `PRAGMA synchronous=FULL` 意图落盘时间（`prePlaceMs`）合并计入该笔 `prepMs` 与 `totalMs`（不包含探针间 `intervalMs` 间隔，`httpMs` 保持纯提交耗时）。
+   - 测速详情页「公共接口基线」卡片副文案补充 `启动预热 xx ms`，「全链路确认 P50」卡片副文案补充 `准备 P50 xx ms`，逐笔表头「准备 / 提交 / 总确认」补充口径说明 `title` 属性。
+3. **实盘下单遥测前置落盘合并（[live.ts](../src/varlighter/live.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+   - `LiveDeps` 增加可选 `monoNow`（`engine.ts` 传入 `monoNow`）；`sendBatch` 从取密钥、绑定校验与 `saveLiveIntent` 落盘前记 `tBatchStart`，将落盘与前置准备耗时 `prePlaceMs` 经 `apply(..., prePlaceMs)` 叠加到对应订单的 `prepMs` 与 `totalMs`（覆盖单腿 `place` 与同所 `placeBatch`；`resolvePending` 查单补录保持默认 `0`）。
+
+### 43.2 影响面、失败、本次不做与回滚
+
+- **影响面**：改动局限于 `src/varlighter/{orders,views,order-bench,live,engine}.ts`、`web/src/varlighter/VarLighterOrderBench.tsx`、`scripts/dev-varlighter.ts` 及对应单测与文档；执行面零新增导入（`EXECUTOR_HAS_VARLIGHTER=false`），未改 SQLite 表结构与配置文件格式。
+- **失败与恢复**：`beforeSend` 拦截、WS 发送尝试后未知处理（`sendAttempted`）、`notSent`、`unknown` 不重发及 `anySignal` 超时控制均保持原语义；旧历史无 `setupMs` 时前端与加载器自动跳过该副文案。
+- **本次不做（登记）**：不取消启动前 `warm()` 预热（仅透明展示 `setupMs`）；不改动前端 `1000 ms` 轮询间隔；不迁移 SQLite 表结构。
+- **回滚版本 `v0.149.0`**：只新增可选字段 `OrderBenchRunView.setupMs`，旧版 `v0.149.0` 读取历史记录与实盘配置完全兼容，直接降级即可回退。
+
+### 43.3 验证与审查
+
+- 已运行：`pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`），定向单测 `test/dex-orders.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-live.test.ts`、`web/test/varlighter-form.test.mjs`（164 通过）与相关测试 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-livekeys.test.ts`、`test/agent-proof.test.ts`（50 通过），以及在 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）下的静态、移动滚动与 2 笔动态下单测速浏览器验收（0 Console/CSP 错误）。
+- 未运行：全仓 `pnpm test`、Linux 安装与 `systemd` 验收（交由 GitHub Actions `ci.yml` 运行）以及线上真实账户下单测速复测；独立只读审查及复核见 [2026-12-02-dex-order-timing.md](reviews/2026-12-02-dex-order-timing.md)。

@@ -303,9 +303,9 @@ const now = Date.now();
         limit: 176.64,
         qty: 0.07,
         notionalUsd: 12.36,
-        prepMs: 3,
+        prepMs: 6,
         httpMs: s.httpMs,
-        totalMs: s.totalMs,
+        totalMs: s.totalMs + 3,
         confirmSource: s.source,
         classification: 'ok',
         status: venue === 'entropy' ? '未成交：Order could not immediately match' : '交易所撤销：canceled-too-much-slippage',
@@ -325,6 +325,7 @@ const now = Date.now();
       startedAt,
       finishedAt: startedAt + samples.length * 1_500 + 400,
       infoRttMs,
+      setupMs: infoRttMs + 4,
       accountMode,
       accountModeLabel,
       privateWsSubscribed,
@@ -887,7 +888,7 @@ const createPreviewTraders = (): ((venue: LiveVenue) => VenueTrader) => {
     async place(_order, signalFor) {
       const sig = signalFor();
       if (sig.aborted) return { kind: 'unknown', reason: '测速已停止' };
-      const prepMs = 2;
+      const prepMs = 6;
       const isHl = venue === 'entropy' || venue === 'xyz';
       const baseHttp = isHl ? 235 + (++seq % 3) * 12 : 41 + (++seq % 3) * 2;
       const waitMs = isHl ? baseHttp : 155 + (seq % 3) * 8;

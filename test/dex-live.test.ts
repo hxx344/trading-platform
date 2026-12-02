@@ -2874,3 +2874,84 @@ test('空闲时提交的草稿先推进旧仓查单，旧仓亏损提交后也�
   assert.equal(s.sent.length, 4, '之前的查单结算已亏过限额，空闲时提交的草稿也不能发首腿');
   assert.match(h.trades(live).find(row => row.symbol === GOLD.key)!.note, /当日已实现亏损/);
 });
+
+test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（单腿 place 与同所 placeBatch）', async t => {
+  const h = harness(t), s = h.s;
+  let mono = 500;
+  const origSaveIntent = h.store.saveLiveIntent.bind(h.store);
+  (h.store as { saveLiveIntent: typeof origSaveIntent }).saveLiveIntent = (k, r, p, at) => {
+    mono += 5;
+    origSaveIntent(k, r, p, at);
+  };
+
+  // 1) 单腿 place：prePlaceMs=5 叠加到 outcome 的 prepMs(2) 和 totalMs(50)，httpMs(48) 不变
+  const singleTraders = {
+    lighter: {
+      async place(): Promise<OrderOutcome> {
+        return { kind: 'done', filledQty: 1, avgPrice: 100.25, note: '成交', ackAt: s.clock, confirmAt: s.clock, confirmSource: 'sync', prepMs: 2, httpMs: 48, totalMs: 50 };
+      },
+      async resolve() { return absent(); },
+    },
+    entropy: {
+      async place(): Promise<OrderOutcome> {
+        return { kind: 'done', filledQty: 1, avgPrice: 100.01, note: '成交', ackAt: s.clock, confirmAt: s.clock, confirmSource: 'sync', prepMs: 3, httpMs: 60, totalMs: 63 };
+      },
+      async resolve() { return absent(); },
+    },
+  };
+  const live1 = createLiveTrader({
+    store: h.store, stopped: () => s.stopped, now: () => s.clock, monoNow: () => mono, log: line => s.logs.push(line),
+    keys: { read: () => ({ keys: s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    trader: venue => singleTraders[venue as 'lighter' | 'entropy'] ?? s.realTrader[venue]!,
+    venueProblem: () => null, pairOf: key => s.pairs.get(key),
+    quote: info => { const value = s.quotes.get(bookKey(info.venue, info.symbol)); return value ? { ...value, at: s.clock, changedAt: s.clock - 1_000 } : null; },
+    takerFeeBps: () => 0,
+    account: () => ({ at: s.clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+    readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  h.enable(live1, [NVDA]);
+  await h.open(live1, NVDA);
+  const pos1 = h.position(live1, NVDA);
+  assert.equal(pos1.orders?.length, 2);
+  assert.deepEqual([pos1.orders![0]!.prepMs, pos1.orders![0]!.httpMs, pos1.orders![0]!.totalMs], [8, 60, 68]);
+  assert.deepEqual([pos1.orders![1]!.prepMs, pos1.orders![1]!.httpMs, pos1.orders![1]!.totalMs], [7, 48, 55]);
+
+  // 2) 同所 placeBatch：双腿并发平仓（xyz + entropy 共用 HL 凭据）各自加上 prePlaceMs=5
+  const h2 = harness(t), s2 = h2.s;
+  const origSaveIntent2 = h2.store.saveLiveIntent.bind(h2.store);
+  (h2.store as { saveLiveIntent: typeof origSaveIntent2 }).saveLiveIntent = (k, r, p, at) => {
+    mono += 5;
+    origSaveIntent2(k, r, p, at);
+  };
+  const XYZ_PAIR = pairOf(leg('xyz', 'NVDA', 2), leg('entropy', 'NVDA', 3));
+  s2.pairs.set(XYZ_PAIR.key, XYZ_PAIR);
+  s2.quotes.set('xyz:NVDA', { bid: 100.29, ask: 100.31 });
+  const batchTrader: VenueTrader = {
+    async place() { return assert.fail('同所双腿应走 placeBatch'); },
+    async placeBatch(orders) {
+      return orders.map(() => ({ kind: 'done' as const, filledQty: 1, avgPrice: 100.1, note: '成交', ackAt: s2.clock, confirmAt: s2.clock, confirmSource: 'sync' as const, prepMs: 2, httpMs: 70, totalMs: 72 }));
+    },
+    async resolve() { return absent(); },
+  };
+  const live2 = createLiveTrader({
+    store: h2.store, stopped: () => s2.stopped, now: () => s2.clock, monoNow: () => mono, log: line => s2.logs.push(line),
+    keys: { read: () => ({ keys: s2.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    trader: () => batchTrader,
+    venueProblem: () => null, pairOf: key => s2.pairs.get(key),
+    quote: info => { const value = s2.quotes.get(bookKey(info.venue, info.symbol)); return value ? { ...value, at: s2.clock, changedAt: s2.clock - 1_000 } : null; },
+    takerFeeBps: () => 0,
+    account: () => ({ at: s2.clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+    readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  h2.enable(live2, [XYZ_PAIR]);
+  assert.equal(commit(live2.prepare(XYZ_PAIR, { ...sig('a_rich', 100), openMode: 'parallel_ioc' }, sample(XYZ_PAIR.key, s2.clock, 100.3, 100))), null);
+  await live2.idle();
+  const pos2 = h2.position(live2, XYZ_PAIR);
+  assert.equal(pos2.orders?.length, 2);
+  assert.deepEqual(pos2.orders!.map(o => [o.prepMs, o.httpMs, o.totalMs]), [
+    [7, 70, 77],
+    [7, 70, 77],
+  ]);
+});

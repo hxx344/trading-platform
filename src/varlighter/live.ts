@@ -206,7 +206,7 @@ export interface LiveStore {
 }
 export interface LiveDeps {
   /** 服务正在停止：不再推进、不再发单。 */ stopped?: () => boolean;
-  store: LiveStore; keys: LiveKeysStore; now: () => number; log: (line: string) => void;
+  store: LiveStore; keys: LiveKeysStore; now: () => number; monoNow?: () => number; log: (line: string) => void;
   /** 某场所当前凭据对应的下单连接器。 */ trader(venue: LiveVenue, keys: LiveKeys): VenueTrader;
   /** 签名器等前置条件缺什么（null 为齐全）。 */ venueProblem(venue: LiveVenue): string | null;
   verifyEntropy?(key: EntropyKey, signal: AbortSignal): Promise<() => void>;
@@ -660,7 +660,7 @@ export function createLiveTrader(deps: LiveDeps) {
     halt(`${title(position)} 需要人工处理：${reason}`);
   }
 
-  function apply(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, outcome: Extract<OrderOutcome, { kind: 'done' }>, info: LegInfo, confirmSourceFallback: OrderConfirmSource | 'account'): void {
+  function apply(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, outcome: Extract<OrderOutcome, { kind: 'done' }>, info: LegInfo, confirmSourceFallback: OrderConfirmSource | 'account', prePlaceMs = 0): void {
     // 成交量超过委托量的回报在进来之前已被拦下（sane），这里只是把容差内的零头收齐。
     const leg = position[pending.leg], filled = Math.max(0, Math.min(outcome.filledQty, pending.qty));
     const price = outcome.avgPrice ?? pending.limit;
@@ -695,9 +695,9 @@ export function createLiveTrader(deps: LiveDeps) {
       confirmAt,
       confirmSource: outcome.confirmSource ?? confirmSourceFallback,
       status: outcome.note,
-      ...(outcome.prepMs !== undefined && { prepMs: outcome.prepMs }),
+      ...(outcome.prepMs !== undefined && { prepMs: outcome.prepMs + prePlaceMs }),
       ...(outcome.httpMs !== undefined && { httpMs: outcome.httpMs }),
-      ...(outcome.totalMs !== undefined && { totalMs: outcome.totalMs }),
+      ...(outcome.totalMs !== undefined && { totalMs: outcome.totalMs + prePlaceMs }),
       ...(outcome.submitTransport !== undefined && { submitTransport: outcome.submitTransport }),
     });
     position[slot] = null;
@@ -725,6 +725,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   /** 原子持久化一到两笔意图后发出（平仓或并发 IOC 开仓双腿并发，顺序开仓单腿发送）；任一腿返回 unknown 时保留对应槽位等下一轮查单。 */
   async function sendBatch(position: LivePosition, specs: readonly SendSpec[], beforeCommit?: () => void, rollback?: () => void): Promise<boolean> {
+    const tBatchStart = deps.monoNow?.();
     const keys = deps.keys.read().keys;
     const binding = bindingProblem(position, keys);
     if (binding) { stuck(position, binding); return false; }
@@ -760,6 +761,10 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       throw new NotSentError(`保存下单意图失败：${message(error)}`);
     }
+    const tPlaceStart = deps.monoNow?.();
+    const prePlaceMs = tBatchStart !== undefined && tPlaceStart !== undefined
+      ? Math.max(0, Math.round(tPlaceStart - tBatchStart))
+      : 0;
     // 先发单上路（place/placeBatch 同步完成序列化、签名与 WS/HTTP 发包至第一个 await），再在等待回包间隙记录订单关联。
     const linkOrders = () => {
       for (const entry of committed) {
@@ -815,7 +820,7 @@ export function createLiveTrader(deps: LiveDeps) {
               log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
               continue;
             }
-            apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync');
+            apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync', prePlaceMs);
           }
         }
       } catch (error) {
@@ -856,7 +861,7 @@ export function createLiveTrader(deps: LiveDeps) {
           log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
           continue;
         }
-        apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync');
+        apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync', prePlaceMs);
       }
     }
     if (anyUnknown) {

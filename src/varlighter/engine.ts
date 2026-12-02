@@ -714,7 +714,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   let orderBencher: ReturnType<typeof createOrderBencher> | null = null;
   const liveTrader: LiveTrader | null = liveKeys ? createLiveTrader({
-    store, keys: liveKeys, now, log, trader: traderFor,
+    store, keys: liveKeys, now, monoNow, log, trader: traderFor,
     venueProblem, verifyEntropy: checkEntropy,
     pairOf: key => pairsByKey.get(key),
     strategyProblem: (pair, position, time, dailyNetUsd) => {

@@ -537,7 +537,7 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
       <Metric
         label="公共接口基线"
         value={formatBenchMs(run.infoRttMs)}
-        foot={run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}
+        foot={`${run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}${run.setupMs !== null && run.setupMs !== undefined ? ` · 启动预热 ${formatBenchMs(run.setupMs)}` : ''}`}
       />
       <Metric
         label="提交耗时 P50"
@@ -547,7 +547,7 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
       <Metric
         label="全链路确认 P50"
         value={formatBenchMs(summary.totalMs?.p50)}
-        foot={summary.totalMs ? `P90 ${summary.totalMs.p90} ms · 同步 ${summary.confirmSources.sync} / WS ${summary.confirmSources.ws} / REST ${summary.confirmSources.rest}` : '暂无成功探针'}
+        foot={summary.totalMs ? `P90 ${summary.totalMs.p90} ms${summary.prepMs ? ` · 准备 P50 ${formatBenchMs(summary.prepMs.p50)}` : ''} · 同步 ${summary.confirmSources.sync} / WS ${summary.confirmSources.ws} / REST ${summary.confirmSources.rest}` : '暂无成功探针'}
       />
       <Metric
         label="首单 vs 预热中位"
@@ -577,9 +577,9 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
           <th className="num">买一</th>
           <th className="num">限价 / 数量</th>
           <th className="num">名义</th>
-          <th className="num">准备</th>
-          <th className="num">提交</th>
-          <th className="num">总确认</th>
+          <th className="num" title="含前置校验、意图落盘、排队、签名与发包前复核">准备</th>
+          <th className="num" title="从实际发包（WS send / HTTP fetch）到收到受理回执">提交</th>
+          <th className="num" title="从单笔探针开始准备到最终确认的完整耗时">总确认</th>
           <th>提交 / 确认</th>
           <th>分类</th>
           <th>回执与自编号</th>

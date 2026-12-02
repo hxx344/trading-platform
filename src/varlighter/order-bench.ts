@@ -538,6 +538,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   ): Promise<void> {
     let consecRejected = 0;
     try {
+      const tSetupStart = monoNow();
       const baseSig = () => anySignal([stopSignal, runStop.signal], BASELINE_TIMEOUT_MS);
       const keysRead = deps.keys?.read();
       const entropyAddress = req.venue === 'entropy' ? keysRead?.keys.entropy?.address ?? null : null;
@@ -549,8 +550,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         entropyAddress ? probeEntropyMode(entropyAddress, baseSig()) : Promise.resolve(null),
         warmPromise,
       ]);
+      const setupMs = Math.max(0, Math.round(monoNow() - tSetupStart));
       if (!runStop.signal.aborted && !stopSignal.aborted) {
         run.infoRttMs = baseline.infoRttMs;
+        run.setupMs = setupMs;
         if (modeProbe) {
           run.accountMode = modeProbe.mode;
           run.accountModeLabel = modeProbe.label;
@@ -571,6 +574,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           if (!ok || stopSignal.aborted || deps.stopped()) break;
         }
         if (runStop.signal.aborted || stopSignal.aborted || deps.stopped()) break;
+        const tProbeStart = monoNow();
 
         if (deps.hasActivePosition(req.venue, market.symbol)) {
           run.status = 'aborted';
@@ -642,7 +646,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           pending = next;
         }
         catch { run.status = 'aborted'; run.error = '保存测速下单意图失败，未发单'; break; }
-        const tStart = monoNow();
+        const tPlaceStart = monoNow();
         let outcome: OrderOutcome;
         try {
           const trader = deps.trader(req.venue, curKeys.keys);
@@ -652,8 +656,11 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         }
         const tEnd = monoNow();
 
-        const totalMs = outcome.totalMs ?? Math.max(0, Math.round(tEnd - tStart));
-        const prepMs = outcome.prepMs ?? null;
+        const prePlaceMs = Math.max(0, Math.round(tPlaceStart - tProbeStart));
+        const totalMs = outcome.totalMs !== undefined
+          ? prePlaceMs + outcome.totalMs
+          : Math.max(0, Math.round(tEnd - tProbeStart));
+        const prepMs = outcome.prepMs !== undefined ? prePlaceMs + outcome.prepMs : null;
         const httpMs = outcome.kind === 'done'
           ? (outcome.httpMs ?? (outcome.ackAt !== undefined ? Math.max(0, outcome.ackAt - sentAt) : null))
           : null;
@@ -862,6 +869,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       startedAt: t,
       finishedAt: null,
       infoRttMs: null,
+      setupMs: null,
       accountMode: cachedMode,
       accountModeLabel: cachedMode ? entropyAccountModeLabel(cachedMode) : null,
       privateWsSubscribed: req.venue === 'entropy' ? null : deps.privateWsSubscribed(req.venue),

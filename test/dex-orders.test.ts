@@ -1621,3 +1621,170 @@ test('createEntropyTrader.placeBatch：混合 xyz/io 单次签名批量发单、
   assert.deepEqual(resDenied.map(r => r.kind === 'done' && r.filledQty === 0 && r.note.startsWith('没有发出')), [true, true]);
   assert.equal(httpExchangeCalls, httpBeforeBlock);
 });
+
+test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter 队列等待计入 prepMs/totalMs', async t => {
+  let clock = T0;
+  let mono = 1_000;
+  const IO = market('entropy', 3, { coin: 'io:NVDA' });
+  const XYZ = market('xyz', 2, { coin: 'xyz:NVDA' });
+
+  // 1) Entropy WS + WS unavailable 回退 HTTP + placeBatch + beforeSend 拦截
+  const sockets: ReturnType<typeof makeMockSocket>[] = [];
+  let allowWs = true;
+  const exStream = new EntropyExecStream({
+    connect: () => { const s = makeMockSocket(); sockets.push(s); return s; },
+    now: () => clock,
+  });
+  t.after(() => exStream.close());
+  exStream.start();
+  const es = sockets[0]!;
+  es.triggerOpen();
+  const origReady = exStream.isReady.bind(exStream);
+  exStream.isReady = () => allowWs && origReady();
+
+  const hlTrader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY },
+    dex: 'io',
+    now: () => clock,
+    monoNow: () => mono,
+    execStream: exStream,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body ?? '{}')) as { type?: string };
+      const id = agentResponse(body.type, ADDRESS);
+      if (id) return id;
+      if (body.type === 'perpDexs') {
+        mono += 12;
+        return json([null, { name: 'xyz' }, { name: 'io' }]);
+      }
+      if (url === EXCHANGE) {
+        mono += 40;
+        return json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Order could not immediately match' }, { error: 'Order could not immediately match' }] } } });
+      }
+      return json({});
+    },
+  });
+
+  // WS 单笔：perpDexs(12) + beforeSend(7) => prepMs = 19, WS 往返(35) => httpMs = 35, totalMs = 54
+  const pWs = hlTrader.place(order(IO, 8101, { beforeSend: () => { mono += 7; } }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  const f1 = JSON.parse(es.sent.at(-1)!) as { id: number };
+  mono += 35;
+  es.push({ channel: 'post', data: { id: f1.id, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Order could not immediately match' }] } } } } } });
+  const rWs = await pWs;
+  assert.equal(rWs.kind, 'done');
+  assert.deepEqual([rWs.prepMs, rWs.httpMs, rWs.totalMs, rWs.submitTransport], [19, 35, 54, 'ws']);
+
+  // WS 批量：beforeSend(7) 计入 prepMs，httpMs 仅含 WS 往返(30)
+  const pBatchWs = hlTrader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 8102 },
+    { market: IO, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 8103 },
+  ], signalFor, () => { mono += 7; });
+  await new Promise(resolve => setImmediate(resolve));
+  const f2 = JSON.parse(es.sent.at(-1)!) as { id: number };
+  mono += 30;
+  es.push({ channel: 'post', data: { id: f2.id, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Order could not immediately match' }, { error: 'Order could not immediately match' }] } } } } } });
+  const rBatchWs = await pBatchWs;
+  assert.deepEqual(rBatchWs.map(r => r.kind === 'done' && [r.prepMs, r.httpMs, r.totalMs, r.submitTransport]), [
+    [7, 30, 37, 'ws'],
+    [7, 30, 37, 'ws'],
+  ]);
+
+  // WS postAction 返回 unavailable 回退 HTTP：beforeSend(7) 计入 prepMs，HTTP 往返(40) 为 httpMs
+  const origPost = exStream.postAction.bind(exStream);
+  exStream.postAction = async () => ({ kind: 'unavailable' });
+  const rFbBatch = await hlTrader.placeBatch!([
+    { market: XYZ, dex: 'xyz', side: 'sell', qty: 0.5, limit: 100.2, reduceOnly: false, clientId: 8104 },
+    { market: IO, dex: 'io', side: 'buy', qty: 0.5, limit: 100.5, reduceOnly: false, clientId: 8105 },
+  ], signalFor, () => { mono += 7; });
+  assert.deepEqual(rFbBatch.map(r => r.kind === 'done' && [r.prepMs, r.httpMs, r.totalMs, r.submitTransport]), [
+    [7, 40, 47, 'http'],
+    [7, 40, 47, 'http'],
+  ]);
+  exStream.postAction = origPost;
+
+  // 纯 HTTP 且 beforeSend 抛错：notSent 记录 prepMs === totalMs 且含前置耗时
+  allowWs = false;
+  const rNotSent = await hlTrader.place(order(IO, 8106, { beforeSend: () => { mono += 9; throw new Error('盘口变化'); } }), signalFor);
+  assert.equal(rNotSent.kind, 'done');
+  assert.match(rNotSent.note, /^没有发出：/);
+  assert.deepEqual([rNotSent.prepMs, rNotSent.totalMs], [9, 9]);
+
+  // 2) Lighter WS + HTTP beforeSend 与 serial() 队列等待
+  const lSock = makeMockSocket();
+  const lSigner = async (): Promise<LighterSigner> => ({
+    signCreateOrder: input => {
+      mono += 4;
+      return { txType: 14, txInfo: JSON.stringify({ cid: input.clientOrderIndex, nonce: input.nonce }), txHash: '0x1' };
+    },
+    createAuthToken: d => `t-${d}`,
+  });
+  const lPriv = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: () => lSock,
+    signer: lSigner,
+    now: () => clock,
+  });
+  t.after(() => lPriv.close());
+  lPriv.start();
+  lSock.triggerOpen();
+  await new Promise(resolve => setImmediate(resolve));
+  lSock.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+
+  let sendTxAllowWs = true;
+  const origCanSendTx = lPriv.canSendTx.bind(lPriv);
+  lPriv.canSendTx = () => sendTxAllowWs && origCanSendTx();
+
+  const lTrader = createLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+    now: () => clock,
+    monoNow: () => mono,
+    signer: lSigner,
+    privateStream: lPriv,
+    wsWaitMs: 30,
+    wsSendTx: true,
+    fetchImpl: async url => {
+      if (url.includes('/nextNonce')) { mono += 10; return json({ code: 200, nonce: 50 }); }
+      if (url.includes('/sendTx')) { mono += 22; return json({ code: 200 }); }
+      return json({ code: 200, orders: [] });
+    },
+  });
+
+  const M7 = market('lighter', 7);
+  // 并发发两笔：第 1 笔签(4)+nextNonce(10)+beforeSend(6)=20 prep，WS sendTx(15)+WS确认等待(50)=65 => 合计推进 85；
+  // 第 2 笔排在 serial() 后等待了 85 ms，加上自身签(4)+beforeSend(6)=10 => prep=95, httpMs=15, total=130
+  const lp1 = lTrader.place(order(M7, 8201, { beforeSend: () => { mono += 6; } }), signalFor);
+  const lp2 = lTrader.place(order(M7, 8202, { beforeSend: () => { mono += 6; } }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  const tx1 = JSON.parse(lSock.sent.at(-1)!) as { data: { id: string } };
+  mono += 15;
+  lSock.push({ type: 'jsonapi/sendtx', id: tx1.data.id, code: 200 });
+  await new Promise(resolve => setImmediate(resolve));
+  mono += 50;
+  lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 11, client_order_index: 8201, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+  const lr1 = await lp1;
+  assert.equal(lr1.kind, 'done');
+  assert.deepEqual([lr1.prepMs, lr1.httpMs, lr1.totalMs, lr1.submitTransport], [20, 15, 85, 'ws']);
+
+  await new Promise(resolve => setImmediate(resolve));
+  const tx2 = JSON.parse(lSock.sent.at(-1)!) as { data: { id: string } };
+  mono += 15;
+  lSock.push({ type: 'jsonapi/sendtx', id: tx2.data.id, code: 200 });
+  await new Promise(resolve => setImmediate(resolve));
+  mono += 20;
+  lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 12, client_order_index: 8202, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+  const lr2 = await lp2;
+  assert.equal(lr2.kind, 'done');
+  assert.deepEqual([lr2.prepMs, lr2.httpMs, lr2.totalMs, lr2.submitTransport], [95, 15, 130, 'ws']);
+
+  // Lighter HTTP 路径 beforeSend 推进计入 prepMs、不计入 httpMs
+  sendTxAllowWs = false;
+  const lp3 = lTrader.place(order(M7, 8203, { beforeSend: () => { mono += 6; } }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  mono += 18;
+  lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 13, client_order_index: 8203, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+  const lr3 = await lp3;
+  assert.equal(lr3.kind, 'done');
+  assert.deepEqual([lr3.prepMs, lr3.httpMs, lr3.totalMs, lr3.submitTransport], [10, 22, 50, 'http']);
+});

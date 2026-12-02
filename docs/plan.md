@@ -68,6 +68,8 @@
 
 ## 3 架构
 
+现有运行单元与目录见下文。新增策略和模块的目标边界、实施顺序与回退条件见[平台架构重构方案](architecture-refactor.md)。
+
 ```
 trading-platform/
   src/            执行器核心（来自 platform/executor）：存储、租约、两腿任务、划转、ADL、

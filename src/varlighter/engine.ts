@@ -34,7 +34,7 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 import { orderPlan, type OrderPlan } from './plan.ts';
-import { LiveError, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
+import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
@@ -1489,10 +1489,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     scheduleStopRecheck(current.id, current.symbol, time - pending.runAt < confirmMs ? Math.min(pending.runAt + confirmMs, capAt) : capAt, time);
     return false;
   }
+  const isRevertClosing = (clip: LivePosition): boolean => clip.state === 'closing' && clip.closeReason === 'revert';
+  const isCloseEvalClip = (clip: LivePosition): boolean => clip.state === 'open' || isRevertClosing(clip);
   function settleStopAfter(current: LivePosition, decision: ReturnType<typeof decide>, time: number): void {
     const pending = pendingStops.get(current.id);
     if (!pending) return;
-    if (current.state !== 'open') { clearPendingStop(current.id); return; }
+    if (!isCloseEvalClip(current)) { clearPendingStop(current.id); return; }
     if (decision.kind !== 'hold') return;
     const confirmMs = liveTrader?.exec().stopConfirmMs ?? 0;
     if (pending.recoveredAt === null) pending.recoveredAt = time;
@@ -1569,23 +1571,33 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const params = paramsOf(pair.key);
     const arb = isArbPair(pair.key);
     const openClips = clips.filter(clip => clip.state === 'open');
-    const openIds = new Set(openClips.map(clip => clip.id));
+    const evalCloseClips = clips.filter(isCloseEvalClip);
+    const evalCloseIds = new Set(evalCloseClips.map(clip => clip.id));
     for (const [posId, pending] of pendingStops) {
-      if (pending.pairKey === pair.key && !openIds.has(posId)) clearPendingStop(posId);
+      if (pending.pairKey === pair.key && !evalCloseIds.has(posId)) clearPendingStop(posId);
     }
     const canTryOpen = tradable(pair, params) && (!clips.length || (arb && openClips.length === clips.length && clips.length < arbConfig.maxClipsPerPair));
-    if (!openClips.length && !canTryOpen) {
+    if (!evalCloseClips.length && !canTryOpen) {
       clearPendingSignal(pair.key);
       return { closeSteps: [], openStep: null, pendingSignal: false };
     }
     const track = tracker(pair);
     const baseline = track.value(sample.regime, time);
     const closeSteps: SampleStep[] = [];
-    for (const clip of openClips) {
+    const revertFloor = liveTrader?.exec().revertMinNetBps;
+    const closeOverrides = revertFloor !== undefined && revertFloor > LIVE_EXEC_RANGES.revertMinNetBps[0]
+      ? { revertMinNetBps: revertFloor, revertSlippageBps: REVERT_MIN_SLIPPAGE_BPS }
+      : undefined;
+    for (const clip of evalCloseClips) {
+      const revertClosing = isRevertClosing(clip);
       const pos = strategyOf(clip);
       const rules = holdParams(clip);
-      const dec = decide(sample, baseline, rules, pos);
-      settleStopAfter(clip, dec, time);
+      // 仅对常规未单腿的开放/回归持仓附加实时保利净利底线；已单腿（v0.147.0）及 stop/timeout 绝不拦阻。
+      const dec = decide(sample, baseline, rules, pos, undefined, !clip.singleLeg ? closeOverrides : undefined);
+      const suppressedRevert = dec.kind === 'close' && dec.reason === 'revert'
+        && (revertClosing || Boolean(liveTrader?.closeBlock?.(clip.id, 'revert')));
+      settleStopAfter(clip, suppressedRevert ? { kind: 'hold', deviation: dec.deviation } : dec, time);
+      if (suppressedRevert) continue;
       if (dec.kind === 'close' && closeConfirmed(clip, dec, sample, time)) {
         closeSteps.push({ pair, sample, params: rules, position: pos, closeTarget: clip, adaptive: null, baseline, decision: dec, signalAt: null });
       }
@@ -1776,8 +1788,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function evaluatePushPair(pair: PairInfo, time: number, openByPair: ReadonlyMap<string, LivePosition[]>): 'traded' | 'blocked' | 'none' | 'other' {
     const clips = openByPair.get(pair.key) ?? [];
     const openClips = clips.filter(item => item.state === 'open');
+    const closeEvalClips = clips.filter(isCloseEvalClip);
     const canTryOpen = tradable(pair, storedOf(pair.key)) && (!clips.length || (isArbPair(pair.key) && openClips.length === clips.length && clips.length < arbConfig.maxClipsPerPair));
-    if (!openClips.length && !canTryOpen) { clearPendingSignal(pair.key); clearPairStops(pair.key); return 'other'; }
+    if (!closeEvalClips.length && !canTryOpen) { clearPendingSignal(pair.key); clearPairStops(pair.key); return 'other'; }
     try {
       const a = liveLeg(pair.a, time, time, undefined, PUSH_DEPTH_REUSE_MS), b = liveLeg(pair.b, time, time, undefined, PUSH_DEPTH_REUSE_MS);
       if (!a || !b) { clearPendingSignal(pair.key); return 'other'; }
@@ -1849,7 +1862,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       sample.decisionAt = now();
       const mark = markToMarket(position, decision.spread);
       return () => {
-        liveTrader?.signalClose(pair.key, decision.reason, sample.decisionAt ?? now(), closeTarget?.id);
+        const accepted = liveTrader ? liveTrader.signalClose(pair.key, decision.reason, sample.decisionAt ?? now(), closeTarget?.id) : true;
+        if (!accepted) return;
         try { store.event(now(), 'live', pair.key, `平仓信号（${CLOSE_REASON_NAMES[decision.reason]}）：价差 ${fmt(mark.exitSpread, 1)} 基点，相对入场 ${fmt(mark.pnlBps, 1)} 基点`); }
         catch (error) { log(`varlighter: 平仓信号事件写入失败：${message(error)}`); }
       };

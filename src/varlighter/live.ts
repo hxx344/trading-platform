@@ -246,7 +246,8 @@ const FINISH_BLOCK = '有实盘持仓等待保存结算，暂缓开新仓';
 /** 第二腿在等待窗口里最多发这么多笔。 */
 const MAX_HEDGE_SENDS = 8;
 /** 回归平仓前这么多次按保利限价下单；保利滑点最紧这么多基点（再紧容易一条腿成交、另一条没成交）。 */
-const REVERT_TIGHT_TRIES = 2, REVERT_MIN_SLIPPAGE_BPS = 5;
+const REVERT_TIGHT_TRIES = 2;
+export const REVERT_MIN_SLIPPAGE_BPS = 1, REVERT_ABORT_COOLDOWN_MS = 20_000, REVERT_ROOM_ABORT_COOLDOWN_MS = 5_000;
 /** 并发 IOC 动态缩量：一档起算带宽、折算系数、最大深度年龄，以及缺深度证据时的保守滑点上限。 */
 const PARALLEL_DEPTH_BAND_BPS = 3, PARALLEL_DEPTH_HAIRCUT = 0.8, PARALLEL_DEPTH_MAX_AGE_MS = 15_000, UNVERIFIED_PARALLEL_IOC_SLIP_CAP_BPS = 30;
 /** 开仓刹车只看内存里的短历史：波幅 60 秒、漏单 10 分钟、动量最多 2 秒。 */
@@ -378,6 +379,7 @@ export function createLiveTrader(deps: LiveDeps) {
   const autoBrakes = new Map<string, { reason: string; until: number }>();
   const missHistory = new Map<string, number[]>();
   const quoteHistory = new Map<string, { at: number; bid: number; ask: number; mid: number }[]>();
+  const revertCooldownUntil = new Map<string, number>();
   let skipSavedAt = -Infinity, skipDirty = false;
   // 实盘页的累计与分组：启动时读一次，之后每结束一笔累加；成交列表到下一笔结束前不变，读一次留着。
   const summary = (() => {
@@ -570,6 +572,78 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     return cap > 0 ? cap : null;
   }
+  const isRevertGuardOn = () => execSettings.revertMinNetBps > LIVE_EXEC_RANGES.revertMinNetBps[0];
+  const isTightRevertTarget = (position: LivePosition): boolean => position.openMode !== 'parallel_ioc' && !position.singleLeg;
+  const flattenFilledQty = (position: LivePosition, leg: LegName): number =>
+    (position.orders ?? []).reduce((sum, item) => sum + (item.role === 'flatten' && item.leg === leg ? item.filledQty : 0), 0);
+  const hasCloseFill = (position: LivePosition): boolean =>
+    Boolean(position.orders?.some(item => (item.role === 'closeA' || item.role === 'closeB') && item.filledQty > 0))
+    || position.a.exitQty - flattenFilledQty(position, 'a') > 1e-11
+    || position.b.exitQty - flattenFilledQty(position, 'b') > 1e-11;
+  function revertRoomBps(
+    position: LivePosition,
+    remLegs: readonly (readonly [LegName, LegInfo])[],
+    quotes: ReadonlyMap<LegName, { bid: number; ask: number }>,
+  ): number {
+    let net = 0, gross = 0;
+    for (const [name, info] of remLegs) {
+      const leg = position[name], quote = quotes.get(name)!, remaining = remainingOf(leg), exit = leg.side === 'buy' ? quote.bid : quote.ask;
+      net += (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote + remaining * exit - leg.entryQuote) - leg.feesUsd - remaining * exit * deps.takerFeeBps(info) / 10_000;
+      gross += remaining * exit;
+    }
+    if (!(gross > 0) || !Number.isFinite(net)) return -Infinity;
+    // 两腿各让 s 基点后净额少 gross × s：解出还能保住最低净额的 s。
+    const room = (net - (position.strategy?.notionalUsd ?? gross / 2) * execSettings.revertMinNetBps / 10_000) / gross * 1e4;
+    return Number.isFinite(room) ? room : -Infinity;
+  }
+  function saveCloseTransition(position: LivePosition, mutate: () => void, afterSave?: () => void): void {
+    const prevState = position.state, prevReason = position.closeReason, prevSignalAt = position.closeSignalAt;
+    const prevTries = position.tries, prevRetryAt = position.retryAt, prevWaitSince = position.waitSince, prevUpdatedAt = position.updatedAt;
+    mutate();
+    try {
+      save(position);
+      afterSave?.();
+    } catch (error) {
+      position.state = prevState;
+      position.closeReason = prevReason;
+      if (prevSignalAt === undefined) delete position.closeSignalAt; else position.closeSignalAt = prevSignalAt;
+      position.tries = prevTries;
+      position.retryAt = prevRetryAt;
+      position.waitSince = prevWaitSince;
+      position.updatedAt = prevUpdatedAt;
+      throw error;
+    }
+  }
+  function revertCloseBlock(position: LivePosition): string | null {
+    if (position.state !== 'open' || !isRevertGuardOn() || position.singleLeg || hasCloseFill(position)) return null;
+    if (now() < (revertCooldownUntil.get(position.id) ?? 0)) return '回归平仓保利冷却中';
+    const a = legInfo(position, 'a'), b = legInfo(position, 'b');
+    if (!a || !b) return '回归平仓缺少行情信息';
+    const remLegs = ([['a', a], ['b', b]] as const).filter(([name, info]) => remainingOf(position[name]) >= stepOf(info) - 1e-12);
+    if (remLegs.length === 2) {
+      const qa = deps.quote(a), qb = deps.quote(b);
+      if (!qa || !qb) return '回归平仓缺少报价';
+      const room = revertRoomBps(position, remLegs, new Map<LegName, { bid: number; ask: number }>([['a', qa], ['b', qb]]));
+      // parallel_ioc / wide 不压缩滑点，执行底线只要求 room >= 0；sequential tight 路径额外保留至少 1 bps 让步空间。
+      const minRoom = isTightRevertTarget(position) ? REVERT_MIN_SLIPPAGE_BPS : 0;
+      if (!Number.isFinite(room) || room < minRoom) return '回归平仓实时净利不足';
+    }
+    return null;
+  }
+  function abortRevertToOpen(position: LivePosition, why: string, cooldownMs = REVERT_ABORT_COOLDOWN_MS): void {
+    if (position.pending || position.pendingB || hasCloseFill(position)) return;
+    saveCloseTransition(position, () => {
+      position.state = 'open';
+      position.closeReason = null;
+      delete position.closeSignalAt;
+      position.tries = 0;
+      position.retryAt = 0;
+      position.waitSince = null;
+    }, () => {
+      revertCooldownUntil.set(position.id, now() + cooldownMs);
+      log(`varlighter: 实盘 ${position.symbol} ${why}，退回持有状态`);
+    });
+  }
   /** 回补或平仓取不到报价：一分钟后告警，十分钟后交给人处理。返回 true 表示已转人工。 */
   function waitQuote(position: LivePosition, venue: LiveVenue): boolean {
     const since = position.waitSince ??= now();
@@ -639,6 +713,7 @@ export function createLiveTrader(deps: LiveDeps) {
     delete position.finishPending;
     active.delete(position.id);
     hedgeFailSince.delete(position.id);
+    revertCooldownUntil.delete(position.id);
     noteFirstLegMiss(position);
     closedCache = null;
     const row = summaryRowOf(position);
@@ -1225,6 +1300,12 @@ export function createLiveTrader(deps: LiveDeps) {
         stuck(position, `${VENUE_NAMES[firstInfo.venue]} 剩余 ${fmt(remainingOf(position[firstName]), 6)} 平不掉`);
         return;
       }
+      const revertGuarded = isTightRevertTarget(position)
+        && position.closeReason === 'revert' && isRevertGuardOn() && remLegs.length === 2 && !hasCloseFill(position);
+      if (revertGuarded && position.tries >= REVERT_TIGHT_TRIES) {
+        abortRevertToOpen(position, '保利限价连续未成交', REVERT_ABORT_COOLDOWN_MS);
+        return;
+      }
       const quotes = new Map<LegName, { bid: number; ask: number }>();
       for (const [name, info] of remLegs) {
         const quote = deps.quote(info);
@@ -1233,21 +1314,23 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       position.waitSince = null;
       const wide = Math.min(300, Math.max(50, settings.limits.slippageBps) * (1 + Math.floor(position.tries / 2)));
-      // 回归平仓在两腿都还没有平仓成交时，前几次按保利限价下单（第 23 节）；并发 IOC、已发生单腿或止损/超时/手动的都用原来的宽滑点。
-      const tight = position.openMode !== 'parallel_ioc' && !position.singleLeg
-        && position.closeReason === 'revert' && execSettings.revertMinNetBps > LIVE_EXEC_RANGES.revertMinNetBps[0] && position.tries < REVERT_TIGHT_TRIES && remLegs.length === 2
-        && !position.orders?.some(item => (item.role === 'closeA' || item.role === 'closeB') && item.filledQty > 0);
+      // 顺序且未单腿的回归平仓在两腿都还没有平仓成交时仅按保利限价下单，净利不足或连试 2 次未成退回持有，不再用宽滑点强平；
+      // 并发 IOC、已发生单腿（v0.147.0）、止损、超时、手动、关闭保利或已有部分平仓成交的立即按 wide 滑点收尾。
+      const tight = revertGuarded;
       let slippage = wide;
       if (tight) {
-        let net = 0, gross = 0;
-        for (const [name, info] of remLegs) {
-          const leg = position[name], quote = quotes.get(name)!, remaining = remainingOf(leg), exit = leg.side === 'buy' ? quote.bid : quote.ask;
-          net += (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote + remaining * exit - leg.entryQuote) - leg.feesUsd - remaining * exit * deps.takerFeeBps(info) / 10_000;
-          gross += remaining * exit;
+        const room = revertRoomBps(position, remLegs, quotes);
+        if (!Number.isFinite(room) || room < REVERT_MIN_SLIPPAGE_BPS) {
+          abortRevertToOpen(position, '平仓时实际净利不足', position.tries > 0 ? REVERT_ABORT_COOLDOWN_MS : REVERT_ROOM_ABORT_COOLDOWN_MS);
+          return;
         }
-        // 两腿各让 s 基点后净额少 gross × s：解出还能保住最低净额的 s。
-        const room = gross > 0 ? (net - (position.strategy?.notionalUsd ?? gross / 2) * execSettings.revertMinNetBps / 10_000) / gross * 1e4 : wide;
-        slippage = Math.min(wide, Math.max(REVERT_MIN_SLIPPAGE_BPS, Number.isFinite(room) ? room : wide));
+        slippage = Math.min(wide, room);
+      } else if (position.closeReason === 'revert' && !position.singleLeg && !hasCloseFill(position) && isRevertGuardOn() && remLegs.length === 2) {
+        const room = revertRoomBps(position, remLegs, quotes);
+        if (!Number.isFinite(room) || room < 0) {
+          abortRevertToOpen(position, '平仓时实际净利不足', position.tries > 0 ? REVERT_ABORT_COOLDOWN_MS : REVERT_ROOM_ABORT_COOLDOWN_MS);
+          return;
+        }
       }
       const signalAt = position.closeSignalAt ?? now();
       const specs: SendSpec[] = remLegs.map(([name, info], index) => {
@@ -1261,6 +1344,7 @@ export function createLiveTrader(deps: LiveDeps) {
         };
       });
       const beforeExitA = position.a.exitQty, beforeExitB = position.b.exitQty, beforeTries = position.tries;
+      const wasRevert = position.closeReason === 'revert';
       let sentClose: boolean;
       try {
         sentClose = await sendBatch(position, specs, () => { position.tries++; }, () => { position.tries = beforeTries; });
@@ -1276,9 +1360,21 @@ export function createLiveTrader(deps: LiveDeps) {
         const prev = legName === 'a' ? beforeExitA : beforeExitB;
         return remainingOf(position[legName]) >= stepOf(spec.info) - 1e-12 && position[legName].exitQty === prev;
       });
-      // 保利限价下一条腿成交、另一条没成交：不等，下一轮立刻按原来的滑点平剩下的。
+      // 保利限价下一条腿成交、另一条没成交：不等，下一轮立刻按原来的滑点平剩下的；
+      // 发送期间若已升级为止损/超时/手动则保持 retryAt=0 立即宽滑点收尾；顺序保利 tries 用尽且零成交时立刻退回持有并进入冷却。
       const moved = position.a.exitQty !== beforeExitA || position.b.exitQty !== beforeExitB;
-      if (stalledLeg && !(tight && moved)) { position.retryAt = now() + RETRY_MS; save(position); }
+      const escalated = wasRevert && position.closeReason !== 'revert';
+      if (escalated) {
+        position.retryAt = 0;
+        save(position);
+      } else if (stalledLeg && !(tight && moved)) {
+        if (tight && position.closeReason === 'revert' && position.tries >= REVERT_TIGHT_TRIES && !hasCloseFill(position)) {
+          abortRevertToOpen(position, '保利限价连续未成交', REVERT_ABORT_COOLDOWN_MS);
+        } else {
+          position.retryAt = now() + RETRY_MS;
+          save(position);
+        }
+      }
     }
     } finally {
       if (unsavedDrafts.has(position) && !position.finishPending && position.state !== 'closed') {
@@ -1596,9 +1692,28 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const kick = () => { void drive().catch(error => log(`varlighter: 实盘推进失败：${message(error)}`)); };
 
-  function requestClose(position: LivePosition, reason: string, signalAt = now()): void {
-    if (position.state === 'open') { position.state = 'closing'; position.closeReason = reason; position.closeSignalAt = signalAt; position.tries = 0; position.retryAt = 0; save(position); }
+  function requestClose(position: LivePosition, reason: string, signalAt = now()): boolean {
+    if (position.state === 'closing' && position.closeReason === 'revert' && reason !== 'revert') {
+      saveCloseTransition(position, () => {
+        position.closeReason = reason;
+        position.closeSignalAt = signalAt;
+        position.retryAt = 0;
+      }, () => {
+        revertCooldownUntil.delete(position.id);
+      });
+      return true;
+    }
+    if (position.state === 'open') {
+      if (reason === 'revert' && revertCloseBlock(position) !== null) return false;
+      saveCloseTransition(position, () => {
+        position.state = 'closing'; position.closeReason = reason; position.closeSignalAt = signalAt; position.tries = 0; position.retryAt = 0;
+      }, () => {
+        revertCooldownUntil.delete(position.id);
+      });
+      return true;
+    }
     // 还在开仓的不动：开仓走完变成持有中后，引擎下一次判断会再给出平仓信号。
+    return false;
   }
   function flushSkipStats(): void {
     if (!skipDirty) return;
@@ -1784,16 +1899,28 @@ export function createLiveTrader(deps: LiveDeps) {
         event(pair.key, `实盘开仓信号：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(effectiveNotionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}${depthNote}`);
       };
     },
-    /** 策略给出平仓信号：这个配对持有中的实盘持仓（或指定 positionId 的单个切片）两腿并发只减仓平掉。 */
-    signalClose(key: string, reason: string, signalAt = now(), positionId?: string): void {
-      for (const position of active.values()) if (position.symbol === key && (!positionId || position.id === positionId)) requestClose(position, reason, signalAt);
-      kick();
-    },
-    /** 按持仓编号触发单笔切片平仓（多切片套利模式用）。 */
-    signalClosePosition(id: string, reason: string, signalAt = now()): void {
+    /** 查询当前仓位是否因回归保利或冷却被挡下（引擎侧用于避免无效刷事件与写样本）。 */
+    closeBlock(id: string, reason: string): string | null {
       const position = active.get(id);
-      if (position) requestClose(position, reason, signalAt);
-      kick();
+      return position && reason === 'revert' ? revertCloseBlock(position) : null;
+    },
+    /** 策略给出平仓信号：这个配对持有中的实盘持仓（或指定 positionId 的单个切片）两腿并发只减仓平掉；返回是否实际受理。 */
+    signalClose(key: string, reason: string, signalAt = now(), positionId?: string): boolean {
+      let accepted = false;
+      for (const position of active.values()) {
+        if (position.symbol === key && (!positionId || position.id === positionId) && requestClose(position, reason, signalAt)) {
+          accepted = true;
+        }
+      }
+      if (accepted) kick();
+      return accepted;
+    },
+    /** 按持仓编号触发单笔切片平仓（多切片套利模式用）；返回是否实际受理。 */
+    signalClosePosition(id: string, reason: string, signalAt = now()): boolean {
+      const position = active.get(id);
+      const accepted = position ? requestClose(position, reason, signalAt) : false;
+      if (accepted) kick();
+      return accepted;
     },
     /** 未结束的实盘持仓（开仓中、持有中、平仓中、需要人工处理）。 */
     active: (): LivePosition[] => [...active.values()],
@@ -1827,11 +1954,14 @@ export function createLiveTrader(deps: LiveDeps) {
       staged.write();
       return staged.apply();
     },
-    /** 手动平一笔实盘持仓。 */
+    /** 手动平一笔实盘持仓（包含可升级为立即强平的保利回归持仓）。 */
     close(body: unknown): { ok: true } {
       const position = isObject(body) && typeof body.id === 'string' ? active.get(body.id) : undefined;
       if (!position) throw new LiveError('not_found', '没有这笔实盘持仓', 404);
-      if (position.state !== 'open') throw new LiveError('busy', position.state === 'stuck' ? '这笔持仓需要人工处理' : '这笔持仓正在开仓或平仓中', 409);
+      if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
+      if (position.state !== 'open' && !(position.state === 'closing' && position.closeReason === 'revert')) {
+        throw new LiveError('busy', position.state === 'stuck' ? '这笔持仓需要人工处理' : '这笔持仓正在开仓或平仓中', 409);
+      }
       requestClose(position, 'manual', now());
       kick();
       return { ok: true };

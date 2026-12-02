@@ -10,7 +10,7 @@ import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/var
 import type { EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
-  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_BASE, age, bps, breakdownRows, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
+  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
   positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LiveSwitchForm,
 } from './varlighter-form.ts';
 
@@ -359,9 +359,9 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
   const close = async (position: LivePosition) => {
-    if (writeBusyRef.current !== null || position.state !== 'open') return;
+    if (writeBusyRef.current !== null || !canManualClosePosition(position)) return;
     if (!await dialog.confirm(`在两个交易所平掉 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）的实盘持仓？`, { title: '平掉实盘持仓', confirmLabel: '确认平仓', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !positionsRef.current.some(item => item.id === position.id && item.state === 'open')) return;
+    if (!dialog.isAlive() || writeBusyRef.current !== null || !positionsRef.current.some(item => item.id === position.id && canManualClosePosition(item))) return;
     void write.run(`close:${position.id}`, () => api(`${LIVE_PATH}/close`, { body: { id: position.id } }), () => { void onChanged(); return '已开始平仓，结果见下方'; });
   };
   const dismiss = async (position: LivePosition) => {
@@ -395,7 +395,7 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
         <td className="num">{cells.hold}{cells.holdFoot ? <small>{cells.holdFoot}</small> : null}</td>
         <td className="num">{price(legQty(position, 'a'))} @ {price(avg(position.a.entryQuote, position.a.qty))}<small>{view.venueNames[position.a.venue]} {position.a.side === 'buy' ? '多' : '空'}{position.a.estimated ? ' · 估' : ''}</small></td>
         <td className="num">{price(legQty(position, 'b'))} @ {price(avg(position.b.entryQuote, position.b.qty))}<small>{view.venueNames[position.b.venue]} {position.b.side === 'buy' ? '多' : '空'}{position.b.estimated ? ' · 估' : ''}</small></td>
-        <td className="vl-stick">{position.state === 'open' ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void close(position)}>{write.busy === `close:${position.id}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <X size={14} aria-hidden="true" />}平仓</button>
+        <td className="vl-stick">{canManualClosePosition(position) ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void close(position)}>{write.busy === `close:${position.id}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <X size={14} aria-hidden="true" />}平仓</button>
           : position.state === 'stuck' ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void dismiss(position)}>已人工处理</button> : null}</td>
       </tr>; })}</tbody></table></div> : <TableEmpty>{view.settings.on ? '没有实盘持仓，等待勾选的配对出现开仓信号' : '实盘关闭，没有实盘持仓'}</TableEmpty>}
   </section>;

@@ -194,6 +194,8 @@ export const EMPTY_ARB_TELEMETRY: ArbTelemetry = {
 };
 
 const TELEMETRY_ALPHA = 0.3;
+/** 实盘滑点 EWMA 对 costFloor 单腿滑点的最大额外加幅（防止 4× 放大锁死入场阈值）。 */
+const MAX_TELEMETRY_SLIP_ADD_BPS = 0.75;
 
 export function summarizeArbTelemetry(
   positions: readonly ArbTelemetryPosition[],
@@ -253,7 +255,7 @@ export function summarizeArbTelemetry(
     return acc;
   };
 
-  const rawSlip = slipSamples.length >= 3 ? ewma(slipSamples) : null;
+  const rawSlip = slipSamples.length >= 6 ? ewma(slipSamples) : null;
   const rawNetBps = netBpsSamples.length >= 5 ? ewma(netBpsSamples) : null;
 
   return {
@@ -411,14 +413,37 @@ function sampleImpact1kBps(sample: Sample | null, ratio: number): number | null 
   return Math.max(0, cost1k - cost0);
 }
 
+const finiteOr = (value: number | null | undefined, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+const finiteOpt = (value: number | null | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+function round1Within(value: number, low: number, high: number): number {
+  const safeLow = Math.min(low, high);
+  const safeHigh = Math.max(low, high);
+  const clamped = clamp(Number.isFinite(value) ? value : safeLow, safeLow, safeHigh);
+  const rounded = round1(clamped);
+  if (rounded > safeHigh) {
+    const floored = Math.floor((safeHigh + 1e-12) * 10) / 10;
+    return floored >= safeLow ? floored : safeHigh;
+  }
+  if (rounded < safeLow) {
+    const ceiled = Math.ceil((safeLow - 1e-12) * 10) / 10;
+    return ceiled <= safeHigh ? ceiled : safeLow;
+  }
+  return rounded;
+}
+
 function smoothStep(prevVal: number, targetVal: number, low: number, high: number, maxStep: number, alpha = 0.35): number {
   const delta = clamp(alpha * (targetVal - prevVal), -maxStep, maxStep);
-  return round1(clamp(prevVal + delta, low, high));
+  return round1Within(prevVal + delta, low, high);
 }
 
 function failSnapshot(input: AdaptiveInput, regime: Regime, fallback: boolean, samples: number, blockedReason: string): AdaptiveSnapshot {
   const { config, liveLimitsSlippageBps, livePerTradeUsd, now } = input;
-  const clipUsd = Math.floor(Math.min(config.clipUsd, livePerTradeUsd, config.maxPairNotionalUsd));
+  const safeLiveSlip = Number.isFinite(liveLimitsSlippageBps) && liveLimitsSlippageBps >= 0 ? liveLimitsSlippageBps : config.maxIocSlippageBps;
+  const safeLivePerTrade = Number.isFinite(livePerTradeUsd) && livePerTradeUsd >= 0 ? livePerTradeUsd : config.clipUsd;
+  const clipUsd = Math.floor(Math.max(0, Math.min(finiteOr(config.clipUsd, 0), safeLivePerTrade, finiteOr(config.maxPairNotionalUsd, Infinity))));
   return {
     ready: false,
     blockedReason,
@@ -426,14 +451,14 @@ function failSnapshot(input: AdaptiveInput, regime: Regime, fallback: boolean, s
     regime,
     fallback,
     samples,
-    entryBpsRich: config.maxEntryBps,
-    entryBpsCheap: config.maxEntryBps,
+    entryBpsRich: finiteOr(config.maxEntryBps, 80),
+    entryBpsCheap: finiteOr(config.maxEntryBps, 80),
     exitBpsRich: 0,
     exitBpsCheap: 0,
     stopBps: 60,
     maxHoldMinutesRich: 360,
     maxHoldMinutesCheap: 360,
-    iocSlippageBps: Math.min(config.minIocSlippageBps, liveLimitsSlippageBps),
+    iocSlippageBps: Math.max(0, Math.min(finiteOr(config.minIocSlippageBps, 25), safeLiveSlip)),
     clipUsd,
     breakdown: null,
     reasons: [blockedReason],
@@ -447,6 +472,9 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   }
   if (fees === null) {
     return failSnapshot(input, regime, false, stats?.samples ?? 0, '手续费未知（目录缺失且全局手续费为空）');
+  }
+  if (!Number.isFinite(fees.aFeeBps) || !Number.isFinite(fees.bFeeBps) || fees.aFeeBps < 0 || fees.bFeeBps < 0) {
+    return failSnapshot(input, regime, false, stats?.samples ?? 0, '手续费数据无效，算不出自适应参数');
   }
   if (config.requireGrowthMode) {
     for (const leg of [pair.a, pair.b]) {
@@ -468,27 +496,42 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     const have = Math.max(stats?.samples ?? 0, allStats?.samples ?? 0);
     return failSnapshot(input, regime, false, have, `近期样本不足（${have} / ${minSamples}）`);
   }
-  if (chosen.costMedian === null || chosen.deviation95 === null) {
+  if (chosen.costMedian === null || chosen.deviation95 === null || !Number.isFinite(chosen.costMedian) || !Number.isFinite(chosen.deviation95)) {
     return failSnapshot(input, regime, fallback, chosen.samples, '近期样本缺少可成交盘口，算不出自适应参数');
   }
 
+  const safeLiveSlip = Number.isFinite(liveLimitsSlippageBps) && liveLimitsSlippageBps >= 0 ? liveLimitsSlippageBps : config.maxIocSlippageBps;
+  const safeLivePerTrade = Number.isFinite(livePerTradeUsd) && livePerTradeUsd >= 0 ? livePerTradeUsd : config.clipUsd;
+  const safeGlobalSlip = Number.isFinite(globalCosts.slippageBps) && globalCosts.slippageBps >= 0 ? globalCosts.slippageBps : 0;
+  const safeMinNet = Number.isFinite(globalCosts.minNetBps) ? globalCosts.minNetBps : 0;
+  const ewmaSlip = finiteOpt(telemetry.ewmaSlippageBps);
+  const ewmaNet = finiteOpt(telemetry.ewmaNetBps);
+  const singleLegRate = finiteOpt(telemetry.singleLegRate);
+  const fillRate = finiteOpt(telemetry.fillRate);
+
   const cost = Math.max(0, chosen.costMedian);
   const feeRt = 2 * (fees.aFeeBps + fees.bFeeBps);
-  const effSlip = telemetry.ewmaSlippageBps !== null ? Math.max(globalCosts.slippageBps, telemetry.ewmaSlippageBps) : globalCosts.slippageBps;
-  const costFloor = cost / 2 + feeRt + 4 * effSlip + globalCosts.minNetBps;
+  const effSlip = ewmaSlip !== null
+    ? Math.min(safeGlobalSlip + MAX_TELEMETRY_SLIP_ADD_BPS, Math.max(safeGlobalSlip, ewmaSlip))
+    : safeGlobalSlip;
+  const costFloor = cost / 2 + feeRt + 4 * effSlip + safeMinNet;
 
   const dev95 = chosen.deviation95;
-  const dev90 = chosen.deviation90 ?? dev95;
-  const sigma = chosen.sigma ?? Math.max(0.5, dev95 / 1.96);
+  const dev90 = finiteOpt(chosen.deviation90) ?? dev95;
+  const sigma = Math.max(0, finiteOpt(chosen.sigma) ?? Math.max(0.5, dev95 / 1.96));
+  const halfLifeMin = finiteOpt(chosen.halfLifeMin);
+  const crossingsPerDay = finiteOpt(chosen.crossingsPerDay);
   const devBlend = 0.6 * dev95 + 0.4 * dev90;
   const statTarget = Math.max(devBlend - cost / 2, 1.8 * sigma);
 
-  const singleLegPenalty = telemetry.singleLegRate !== null && telemetry.singleLegRate > 0.15 ? 3.0 : 0;
-  const netPenalty = telemetry.ewmaNetBps !== null && telemetry.ewmaNetBps < 0 ? Math.min(6, Math.abs(telemetry.ewmaNetBps)) : 0;
+  const singleLegPenalty = singleLegRate !== null && singleLegRate > 0.15 ? 2.0 : 0;
+  const netPenalty = ewmaNet !== null && ewmaNet < 0 ? Math.min(3.0, Math.abs(ewmaNet)) : 0;
   const telemetryAdj = singleLegPenalty + netPenalty;
 
-  const expHoldH = clamp((chosen.halfLifeMin ?? 60) / 60 * 1.5, 0.25, 8);
-  const hourlyCarryRich = funding.aHourly !== null && funding.bHourly !== null ? (funding.aHourly - funding.bHourly) * 1e4 : 0;
+  const expHoldH = clamp((halfLifeMin ?? 60) / 60 * 1.5, 0.25, 8);
+  const aHourly = finiteOpt(funding.aHourly);
+  const bHourly = finiteOpt(funding.bHourly);
+  const hourlyCarryRich = aHourly !== null && bHourly !== null ? (aHourly - bHourly) * 1e4 : 0;
   const carryOf = (dir: Direction) => (dir === 'a_rich' ? hourlyCarryRich : -hourlyCarryRich);
   const tiltOf = (dir: Direction) => clamp(-carryOf(dir) * expHoldH * config.fundingWeight, -config.maxFundingTiltBps, config.maxFundingTiltBps);
 
@@ -500,7 +543,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const rawEntryRich = clamp(baseThreshold + tiltRich, entryFloor, effectiveEntryHigh);
   const rawEntryCheap = clamp(baseThreshold + tiltCheap, entryFloor, effectiveEntryHigh);
 
-  const fastReversion = chosen.halfLifeMin !== null && chosen.halfLifeMin <= 45 && (chosen.crossingsPerDay ?? 0) >= 4;
+  const fastReversion = halfLifeMin !== null && halfLifeMin <= 45 && (crossingsPerDay ?? 0) >= 4;
   const baseExit = fastReversion ? -clamp(0.35 * sigma, 1.5, 5.5) : -clamp(0.15 * sigma, 0.5, 2.0);
   const exitOf = (dir: Direction, entryVal: number) => {
     const upper = Math.min(config.maxExitBps, entryVal - 2);
@@ -512,20 +555,27 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
 
   const driftBuffer = config.openMode === 'parallel_ioc' ? 22 + 2.5 * sigma : 8;
   let rawSlip = cost * 1.5 + 2 * effSlip + driftBuffer;
-  if (telemetry.fillRate !== null && telemetry.fillRate < 0.85) rawSlip += 5;
-  if (telemetry.fillRate !== null && telemetry.fillRate < 0.6) rawSlip += 10;
-  if (telemetry.singleLegRate !== null && telemetry.singleLegRate > 0.05) rawSlip += 8;
-  const slipUpper = Math.min(config.maxIocSlippageBps, liveLimitsSlippageBps);
+  if (fillRate !== null && fillRate < 0.85) rawSlip += 5;
+  if (fillRate !== null && fillRate < 0.6) rawSlip += 10;
+  if (singleLegRate !== null && singleLegRate > 0.05) rawSlip += 8;
+  const slipUpper = Math.max(0, Math.min(config.maxIocSlippageBps, safeLiveSlip));
   const slipLower = Math.min(config.minIocSlippageBps, slipUpper);
   const rawIocSlip = clamp(rawSlip, slipLower, slipUpper);
 
-  let entryBpsRich = round1(rawEntryRich);
-  let entryBpsCheap = round1(rawEntryCheap);
-  let exitBpsRich = round1(rawExitRich);
-  let exitBpsCheap = round1(rawExitCheap);
-  let iocSlippageBps = round1(rawIocSlip);
+  let entryBpsRich = round1Within(rawEntryRich, entryFloor, effectiveEntryHigh);
+  let entryBpsCheap = round1Within(rawEntryCheap, entryFloor, effectiveEntryHigh);
+  const richExitUpperInit = Math.min(config.maxExitBps, entryBpsRich - 2);
+  const cheapExitUpperInit = Math.min(config.maxExitBps, entryBpsCheap - 2);
+  let exitBpsRich = round1Within(rawExitRich, Math.min(config.minExitBps, richExitUpperInit), richExitUpperInit);
+  let exitBpsCheap = round1Within(rawExitCheap, Math.min(config.minExitBps, cheapExitUpperInit), cheapExitUpperInit);
+  let iocSlippageBps = round1Within(rawIocSlip, slipLower, slipUpper);
 
-  const smooth = Boolean(previous?.ready && previous.regime === regime && previous.fallback === fallback);
+  const smooth = Boolean(
+    previous?.ready
+    && previous.regime === regime
+    && previous.fallback === fallback
+    && [previous.entryBpsRich, previous.entryBpsCheap, previous.exitBpsRich, previous.exitBpsCheap, previous.iocSlippageBps].every(Number.isFinite),
+  );
   if (smooth && previous) {
     entryBpsRich = smoothStep(previous.entryBpsRich, rawEntryRich, entryFloor, effectiveEntryHigh, 2.5);
     entryBpsCheap = smoothStep(previous.entryBpsCheap, rawEntryCheap, entryFloor, effectiveEntryHigh, 2.5);
@@ -538,17 +588,17 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
 
   const baseEntry = Math.min(entryBpsRich, entryBpsCheap);
   const stopBps = round1(clamp(cost + Math.max(3 * baseEntry, 4.5 * sigma), 25, 250));
-  const baseHold = chosen.halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * chosen.halfLifeMin), 30, 720)) : 360;
+  const baseHold = halfLifeMin !== null ? Math.round(clamp(Math.ceil(6 * halfLifeMin), 30, 720)) : 360;
   const maxHoldMinutesRich = carryOf('a_rich') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
   const maxHoldMinutesCheap = carryOf('a_cheap') < -0.5 ? Math.max(30, Math.round(baseHold * 0.65)) : baseHold;
 
-  let rawClip = Math.min(config.clipUsd, livePerTradeUsd, config.maxPairNotionalUsd);
+  let rawClip = Math.max(0, Math.min(config.clipUsd, safeLivePerTrade, config.maxPairNotionalUsd));
   const impact1kBps = sampleImpact1kBps(latestSample, pair.ratio);
   if (impact1kBps !== null) {
     if (impact1kBps > 4) rawClip *= 0.5;
     else if (impact1kBps > 2) rawClip *= 0.75;
   }
-  if (telemetry.singleLegRate !== null && telemetry.singleLegRate > 0.1) rawClip *= 0.65;
+  if (singleLegRate !== null && singleLegRate > 0.1) rawClip *= 0.65;
   const clipUsd = Math.floor(rawClip);
   const minFloor = Math.max(15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
 
@@ -563,20 +613,20 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     fundingTiltRichBps: round1(tiltRich),
     fundingTiltCheapBps: round1(tiltCheap),
     impact1kBps: impact1kBps !== null ? round1(impact1kBps) : null,
-    minNetBps: globalCosts.minNetBps,
+    minNetBps: safeMinNet,
     devBlendBps: round1(devBlend),
     sigmaBps: round1(sigma),
-    ...(chosen.halfLifeMin !== null ? { halfLifeMin: round1(chosen.halfLifeMin) } : {}),
+    ...(halfLifeMin !== null ? { halfLifeMin: round1(halfLifeMin) } : {}),
     fastReversion,
     ...(round1(telemetryAdj) > 0 ? { singleLegPenaltyBps: singleLegPenalty } : {}),
-    ...(telemetry.fillRate !== null && telemetry.fillRate < 0.85 ? { fillRatePct: Math.round(telemetry.fillRate * 100) } : {}),
+    ...(fillRate !== null && fillRate < 0.85 ? { fillRatePct: Math.round(fillRate * 100) } : {}),
   };
   const reasons = formatAdaptiveReasons({
     costFloorBps: breakdown.costFloorBps,
     halfBookBps: round1(breakdown.bookCostBps / 2),
     feeRoundTripBps: breakdown.feeRoundTripBps,
     slip4xBps: round1(4 * breakdown.effSlippageBps),
-    minNetBps: breakdown.minNetBps ?? globalCosts.minNetBps,
+    minNetBps: breakdown.minNetBps ?? safeMinNet,
     statTargetBps: breakdown.statTargetBps,
     devBlendBps: breakdown.devBlendBps,
     sigmaBps: breakdown.sigmaBps,

@@ -223,7 +223,7 @@ test('computeAdaptiveParams 覆盖 growthMode 拦截、成本底线、资金费�
   assert.equal(first.breakdown?.minNetBps, 3);
   assert.equal(first.breakdown?.fastReversion, true);
   assert.equal(first.breakdown?.halfLifeMin, 25);
-  assert.equal(first.breakdown?.singleLegPenaltyBps, 3);
+  assert.equal(first.breakdown?.singleLegPenaltyBps, 2);
   assert.ok(typeof first.breakdown?.devBlendBps === 'number' && typeof first.breakdown?.sigmaBps === 'number');
 
   // 历史快照经 adaptivePointFromSnapshot 与 formatAdaptiveReasons 还原出的说明应与实时快照 reasons 严格一致
@@ -434,6 +434,7 @@ test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称�
 
     // 3) 兄弟切片平仓串行：第1笔平仓返回 unknown 在途，第2笔平仓须等第1笔查清再发
     const [pos1, pos2] = live.active() as [LivePosition, LivePosition];
+    h.s.quotes.set('xyz:NVDA', { bid: 179.50, ask: 179.52 });
     h.s.place.xyz.push(() => ({ kind: 'unknown', reason: 'timeout' }));
     live.signalClosePosition(pos1.id, 'revert', h.s.clock);
     await live.idle();
@@ -589,6 +590,7 @@ test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称�
     (live.prepare(pair, arbSig(180), sampleAt(h.s.clock, 180.51, 180.0)) as () => void)();
     await live.idle();
     const [pos1, pos2] = live.active() as [LivePosition, LivePosition];
+    h.s.quotes.set('xyz:NVDA', { bid: 179.50, ask: 179.52 });
     h.s.place.xyz.push(() => ({ kind: 'unknown', reason: 'stuck timeout' }));
     live.signalClosePosition(pos1.id, 'revert', h.s.clock);
     await live.idle();
@@ -599,6 +601,7 @@ test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称�
     assert.equal(pos1.state, 'stuck');
     assert.ok(pos1.pending || pos1.pendingB, 'stuck 持仓保留未决意图供人工核对');
 
+    h.s.quotes.set('xyz:NVDA', { bid: 179.50, ask: 179.52 });
     live.signalClosePosition(pos2.id, 'revert', h.s.clock);
     await live.idle();
     assert.deepEqual(live.active().map(p => [p.id, p.state]), [[pos1.id, 'stuck']], 'stuck 兄弟不阻塞 pos2 正常平仓');
@@ -1964,6 +1967,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
   assert.equal(singleCalls.length, 0);
 
   // 平仓同样合并为 1 次 placeBatch
+  quotes.set('xyz:NVDA', { bid: 179.50, ask: 179.52 });
   live.signalClosePosition(live.active()[0]!.id, 'revert', clock);
   await live.idle();
   assert.equal(batchCalls.length, 2);
@@ -1971,6 +1975,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
   assert.equal(live.active().length, 0);
 
   // 2) 跨所配对（xyz|lighter）不合并 placeBatch，走双腿并发 place
+  quotes.set('xyz:NVDA', { bid: 180.50, ask: 180.52 });
   const crossPos = live.prepare(pairCross, { ...sigHl, signalAt: clock }, sampleAt(clock, 180.51, 180.0, { symbol: pairCross.key })) as () => void;
   crossPos();
   await live.idle();
@@ -1998,6 +2003,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
     assert.equal(live.active()[0]!.state, 'open');
 
     // closing 合批半成（a 平掉）+ 半 unknown（b 保留 pendingB），重启查单平清
+    quotes.set('xyz:NVDA', { bid: 179.50, ask: 179.52 });
     batchQueue.push(orders => [
       { kind: 'done', filledQty: orders[0]!.qty, avgPrice: 180.2, note: 'close a ok', confirmSource: 'sync', confirmAt: clock },
       { kind: 'unknown', reason: 'close b lost' },
@@ -2017,6 +2023,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
     assert.equal(batchCalls.length, prevBatches + 2);
 
     // placeBatch 返回长度不匹配（2 单只回 1 条）：不记部分成交，保留双 pending/pendingB，重启按 cloid 核清
+    quotes.set('xyz:NVDA', { bid: 180.50, ask: 180.52 });
     batchQueue.push(orders => [{ kind: 'done', filledQty: orders[0]!.qty, avgPrice: 180.5, note: 'only 1', confirmSource: 'sync', confirmAt: clock }]);
     clock += 4_000;
     (live.prepare(pairHl, { ...sigHl, signalAt: clock }, sampleAt(clock, 180.51, 180.0)) as () => void)();
@@ -2032,6 +2039,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
     live.tick();
     await live.idle();
     assert.equal(live.active()[0]!.state, 'open');
+    quotes.set('xyz:NVDA', { bid: 179.50, ask: 179.52 });
     live.signalClosePosition(live.active()[0]!.id, 'revert', clock);
     await live.idle();
     assert.equal(live.active().length, 0);
@@ -2039,6 +2047,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
 
   // batchBeforeSend 拦截（超 openSignalMaxLagMs）：placeBatch 被拒返回 notSent，无成交且结束为 not_filled
   {
+    quotes.set('xyz:NVDA', { bid: 180.50, ask: 180.52 });
     const dirLag = mkdtempSync(path.join(tmpdir(), 'dex-arb-lag-'));
     const storeLag = openVarLighterStore(path.join(dirLag, 'varlighter.sqlite'));
     t.after(() => { storeLag.close(); rmSync(dirLag, { recursive: true, force: true }); });
@@ -3002,6 +3011,8 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
   quotes.set('entropy:MU', { bid: 731.76, ask: 731.92, bidSz: thinBQty, askSz: 2 });
   depths.set('xyz:MU', depthSnapshot({ bids: [[730.65, 2]], asks: [[730.78, 2]] }, clock));
   depths.set('entropy:MU', depthSnapshot({ bids: [[731.76, thinBQty]], asks: [[731.92, 2]] }, clock));
+  placeQueue.xyz.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: 730.78, note: 'openA', confirmSource: 'sync', confirmAt: clock }));
+  placeQueue.entropy.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: 731.76, note: 'openB', confirmSource: 'sync', confirmAt: clock }));
   const commitShrunk = live.prepare(muPair, makeMuSignal(), muSample());
   assert.equal(typeof commitShrunk, 'function');
   (commitShrunk as () => void)();
@@ -3026,13 +3037,15 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
   // 买平 Entropy 卖一 731.70，若被 5 bps 钳位则是 732.07，放宽至 >=50 bps 则 >= 735.35
   assert.ok(sent[1]!.venue === 'entropy' && sent[1]!.limit >= 735, `parallel_ioc revert 平仓跳过 5 bps 紧滑点（limit=${sent[1]!.limit}）`);
 
-  // 5) sequential 且未发生 singleLeg 的 revert 仍保留保利紧滑点，但发生过 singleLeg 后也跳过保利紧滑点
+  // 5) sequential 且未发生 singleLeg 的盈利 revert 仍保留保利紧滑点，发生过 singleLeg 或亏损 revert 不放行/跳过紧滑点
   clock += 6 * 60_000;
   sent.length = 0;
   depths.delete('xyz:MU');
   depths.delete('entropy:MU');
   quotes.set('xyz:MU', { bid: 730.65, ask: 730.78 });
   quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
+  placeQueue.entropy.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: 731.76, note: 'open seq b', confirmSource: 'sync', confirmAt: clock }));
+  placeQueue.xyz.push(o => ({ kind: 'done', filledQty: o.qty, avgPrice: 730.78, note: 'open seq a', confirmSource: 'sync', confirmAt: clock }));
   // sequential a_cheap 且 firstLeg='entropy'：先卖 entropy 再买 xyz
   const commitSeq = live.prepare(muPair, makeMuSignal({ openMode: 'sequential', notionalUsd: 500, iocSlippageBps: undefined }), muSample());
   assert.equal(typeof commitSeq, 'function');
@@ -3041,13 +3054,17 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
   assert.equal(live.active().length, 1);
   assert.equal(sent[0]!.qty, 0.683, 'sequential 模式不触发并发深度缩量');
   sent.length = 0;
+  quotes.set('xyz:MU', { bid: 731.40, ask: 731.50 });
+  quotes.set('entropy:MU', { bid: 731.10, ask: 731.20 });
   live.signalClosePosition(live.active()[0]!.id, 'revert', clock);
   await live.idle();
-  assert.ok(sent[1]!.limit < 735, `顺序未单腿 revert 仍按保利紧滑点（limit=${sent[1]!.limit}）`);
+  assert.ok(sent[1]!.limit < 735, `顺序未单腿盈利 revert 仍按保利紧滑点（limit=${sent[1]!.limit}）`);
 
   // 已发生 singleLeg=true 的持仓（即使非 parallel_ioc）在 revert 平仓时也跳过 5 bps 紧滑点
   clock += 6 * 60_000;
   sent.length = 0;
+  quotes.set('xyz:MU', { bid: 730.65, ask: 730.78 });
+  quotes.set('entropy:MU', { bid: 731.76, ask: 731.92 });
   placeQueue.xyz.push(
     o => ({ kind: 'done', filledQty: o.qty, avgPrice: 730.78, note: 'open first', confirmSource: 'sync', confirmAt: clock }),
     () => ({ kind: 'done', filledQty: 0.583, avgPrice: 730.71, note: 'flatten excess', confirmSource: 'sync', confirmAt: clock }),
@@ -3226,4 +3243,245 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
   } finally {
     cStore.close();
   }
+});
+
+test('v0.156.0 修复回归（规则与引擎端到端）：effSlip 封顶防自锁、防倒亏 revert、sequential closing(revert) 升级 stop 与防插针恢复', async t => {
+  const { decide } = await import('../src/varlighter/strategy.ts');
+  const pair = makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA'));
+  const stats = { regime: 'rth' as const, samples: 200, median: 0, mean: 0, sigma: 4, std: 5, p05: -7, p25: -3, p75: 3, p95: 7, costMedian: 2, halfLifeMin: 30, crossingsPerDay: 6, opportunityShare: 0.2, deviation75: 4, deviation90: 8, deviation95: 10 };
+
+  // 1) effSlip 封顶 + slipSamples >= 6 + round1Within + 非有限值防呆 + 保留 v0.147.0 25-50 与 driftBuffer
+  assert.equal(DEFAULT_ARB_CONFIG.minIocSlippageBps, 25);
+  assert.equal(DEFAULT_ARB_CONFIG.maxIocSlippageBps, 50);
+  const makePos = (id: number, slip: number, fillCount = 1): ArbTelemetryPosition => ({
+    symbol: pair.key, openedAt: T0 - 60_000 + id * 1000, updatedAt: T0 - 30_000 + id * 1000, closedAt: T0 - 30_000 + id * 1000,
+    closeReason: 'revert', singleLeg: false, netUsd: -1.5,
+    a: { qty: 1, entryQuote: 180, exitQty: 1 }, b: { qty: 1, exitQty: 1 }, plan: { qty: 1, limit: 180 },
+    orders: Array.from({ length: fillCount }, () => ({ role: 'openA', filledQty: 1, slippageBps: slip, confirmAt: T0 - 40_000 })),
+    strategy: { notionalUsd: 500 },
+  });
+  assert.equal(summarizeArbTelemetry([makePos(1, 12, 4)], pair.key, T0 - 86_400_000, T0).ewmaSlippageBps, null, '4 笔不足 6 笔门槛');
+  const highSlipTel = summarizeArbTelemetry([1, 2, 3, 4, 5, 6].map(i => makePos(i, 12, 1)), pair.key, T0 - 86_400_000, T0);
+  assert.ok(Math.abs((highSlipTel.ewmaSlippageBps ?? 0) - 12) < 1e-9);
+  const cappedSnap = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG }, pair, regime: 'rth', stats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 50, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: highSlipTel, previous: null, now: T0,
+  });
+  assert.equal(cappedSnap.breakdown!.effSlippageBps, 1.8);
+  assert.ok(cappedSnap.breakdown!.costFloorBps <= 1 + 2.2 + 4 * 1.75 + 3 + 0.1, 'effSlip 封顶避免 4× 放大锁死入场阈值');
+
+  const fracUpper = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG }, pair, regime: 'rth', stats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 1.56, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.ok(fracUpper.iocSlippageBps <= 1.56, `round1Within 不越界：${fracUpper.iocSlippageBps}`);
+  const nanSafe = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG }, pair, regime: 'rth', stats: { ...stats, deviation90: NaN, sigma: NaN }, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: Number.NaN, minNetBps: Number.NaN },
+    liveLimitsSlippageBps: Number.POSITIVE_INFINITY, livePerTradeUsd: Number.NaN, funding: { aHourly: Number.NaN, bHourly: 0 }, latestSample: null,
+    telemetry: { ...EMPTY_ARB_TELEMETRY, fillRate: Number.NaN, ewmaSlippageBps: Number.NaN, ewmaNetBps: Number.NaN }, previous: null, now: T0,
+  });
+  assert.ok(Number.isFinite(nanSafe.entryBpsRich) && Number.isFinite(nanSafe.iocSlippageBps) && Number.isFinite(nanSafe.clipUsd));
+
+  // fees 非有限/负值 fail-closed；previous 含 NaN 时跳过 smooth 仍输出有限参数
+  const negFee = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG }, pair, regime: 'rth', stats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: -0.5, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  const nanFee = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG }, pair, regime: 'rth', stats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: Number.NaN, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+  });
+  assert.deepEqual([negFee.ready, nanFee.ready], [false, false]);
+  const badPrev = computeAdaptiveParams({
+    config: { ...DEFAULT_ARB_CONFIG }, pair, regime: 'rth', stats, allStats: null, minSamples: 60,
+    fees: { aFeeBps: 0.9, bFeeBps: 0.2 }, globalCosts: { slippageBps: 1, minNetBps: 3 },
+    liveLimitsSlippageBps: 30, livePerTradeUsd: 500, funding: { aHourly: 0, bHourly: 0 }, latestSample: null,
+    telemetry: EMPTY_ARB_TELEMETRY, previous: { ...fracUpper, entryBpsRich: Number.NaN }, now: T0,
+  });
+  assert.equal(badPrev.ready, true);
+  assert.ok(Number.isFinite(badPrev.entryBpsRich) && Number.isFinite(badPrev.exitBpsRich) && Number.isFinite(badPrev.iocSlippageBps));
+
+  // 2) strategy.decide：开仓大滑点未回本不发 revert，回本后放行，stop/timeout 不拦
+  const basePos = {
+    id: 'p1', symbol: 'xyz:NVDA|entropy:NVDA', direction: 'a_rich' as const, openedAt: T0, ratio: 1,
+    qty: 1, notionalUsd: 180, entrySpread: 4, entryBaseline: 0, entryRegime: 'rth' as const,
+    aEntry: 180.072, bEntry: 180.0, estimated: false, aFeeBps: 0.9, bFeeBps: 0.9,
+  };
+  const base = { median: 0, sigma: 2, samples: 120, since: T0 - 3_600_000, regime: 'rth' as const, fallback: false };
+  const rules = { ...DEFAULT_SYMBOL, exitBps: 0, stopBps: 40, maxHoldMinutes: 30 };
+  assert.equal(decide(sampleAt(T0 + 60_000, 179.98, 180.0), base, rules, basePos, undefined, { revertMinNetBps: 0, revertSlippageBps: 1 }).kind, 'hold');
+  const revOk = decide(sampleAt(T0 + 60_000, 179.94, 180.0), base, rules, basePos, undefined, { revertMinNetBps: 0, revertSlippageBps: 1 });
+  assert.deepEqual([revOk.kind, revOk.kind === 'close' && revOk.reason], ['close', 'revert']);
+  assert.equal(decide(sampleAt(T0 + 60_000, 180.90, 180.0), base, rules, basePos, undefined, { revertMinNetBps: 0, revertSlippageBps: 1 }).kind, 'close');
+
+  // 3) 引擎端到端：a) 大滑点开仓拦倒亏 revert 直至 timeout；b) sequential closing(revert) 经引擎升级 stop；c) 冷却期内被拒 revert 抑制刷样本/事件且恢复 pendingStops 防单笔插针
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-v156-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const keys = createLiveKeysStore(dir);
+  keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+  let clock = T0;
+  let slipMode: 'adverse' | 'good' = 'good';
+  let rejectTightClose = true;
+  class E2ESocket implements SocketLike {
+    readyState = 0;
+    sent: Record<string, unknown>[] = [];
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    send(data: string) { this.sent.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+    open() { this.readyState = 1; this.onopen?.({}); }
+    push(message: unknown) { this.onmessage?.({ data: JSON.stringify(message) }); }
+  }
+  const sockets: E2ESocket[] = [];
+  const fetchImpl = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([{ universe: [{ name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 }, [{ markPx: '180.0', oraclePx: '180.0', funding: '0.00001' }]]);
+    }
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+    if (body.type === 'userRole') return Response.json({ role: 'agent', data: { user: MAIN_ADDR } });
+    if (body.type === 'extraAgents') return Response.json([{ address: AGENT_ADDR, validUntil: 4_102_444_800_000 }]);
+    if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (body.type === 'spotClearinghouseState') return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '5000.0', hold: '0' }] });
+    if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '2000.0', totalMarginUsed: '0' }, withdrawable: '2000.0', assetPositions: [] });
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding' || body.type === 'userFees') return Response.json(body.type === 'userFees' ? { userCrossRate: '0.00045' } : []);
+    if (body.action && typeof body.action === 'object') {
+      const orders = (body.action as { orders?: { s: string; p: string; r: boolean; b?: boolean }[] }).orders ?? [];
+      if (!orders[0]?.r) {
+        if (slipMode === 'adverse') {
+          return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: orders[0]!.s, avgPx: '180.02' } }, { filled: { totalSz: orders[1]!.s, avgPx: '180.00' } }] } } });
+        }
+        return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.b ? '180.00' : '180.40' } })) } } });
+      }
+      const anyStopSlip = orders.some(o => Math.abs(Number(o.p) - 180) > 0.25);
+      if (rejectTightClose && !anyStopSlip) {
+        return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: orders.map(() => ({ error: 'Order could not immediately match' })) } } });
+      }
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.p } })) } } });
+    }
+    return Response.json({});
+  };
+
+  store.setState(SETTINGS_KEY, { revision: 1, global: { ...DEFAULT_GLOBAL, windowHours: 72, minSamples: 10, slippageBps: 1, minNetBps: 1 }, symbols: {}, confirmed: ['xyz:NVDA|entropy:NVDA'], combos: ['xyz|entropy'], pairs: [], auto: [] }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'], clipUsd: 200, maxClipsPerPair: 1, minEntryBps: 5, maxEntryBps: 60 }, clock);
+  store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: ['xyz:NVDA|entropy:NVDA'], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, clock);
+  store.addSamples(Array.from({ length: 15 }, (_, i) => sampleAt(T0 - (20 - i) * 60_000, 180.0, 180.0)));
+  const engine = createVarLighterEngine({
+    store, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null, liveKeys: keys, entropyExecWs: false,
+    connect: () => { const s = new E2ESocket(); sockets.push(s); return s; },
+    accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
+  });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  await engine.views.liveSettings({ exec: { confirmMs: 0, hedgeQuietMs: 0, openQuoteMaxAgeMs: 60_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, revertMinNetBps: 0, stopConfirmMs: 500 } });
+
+  const pushBoth = (xyzMid: number, ioMid: number) => {
+    for (const sock of sockets) {
+      const coins = sock.sent.map(m => (m as { subscription?: { coin?: string } }).subscription?.coin).filter((c): c is string => typeof c === 'string');
+      if (coins.includes('xyz:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'xyz:NVDA', time: clock, bbo: [{ px: String(xyzMid - 0.01), sz: '50', n: 1 }, { px: String(xyzMid + 0.01), sz: '50', n: 1 }] } });
+        sock.push({ channel: 'l2Book', data: { coin: 'xyz:NVDA', time: clock, levels: [[{ px: String(xyzMid - 0.01), sz: '50', n: 1 }], [{ px: String(xyzMid + 0.01), sz: '50', n: 1 }]] } });
+      }
+      if (coins.includes('io:NVDA')) {
+        sock.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: String(ioMid - 0.01), sz: '50', n: 1 }, { px: String(ioMid + 0.01), sz: '50', n: 1 }] } });
+        sock.push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[{ px: String(ioMid - 0.01), sz: '50', n: 1 }], [{ px: String(ioMid + 0.01), sz: '50', n: 1 }]] } });
+      }
+    }
+  };
+  engine.startStreams();
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  await engine.refreshCatalog(new AbortController().signal, 'xyz');
+  for (const s of sockets) if (s.readyState === 0) s.open();
+  await engine.refreshAccounts(() => new AbortController().signal);
+
+  // a) 顺序模式验证 closing(revert) 经引擎 stopConfirmMs 升级 stop + 退回冷却期抑制样本/事件刷屏与恢复 pendingStops
+  await engine.views.arbConfig({ openMode: 'sequential' });
+  pushBoth(180.40, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 1);
+  // 顺序保利 revert 第1次未成，停留 closing(revert)
+  clock += 1_000;
+  pushBoth(179.90, 180.00);
+  await engine.live()!.idle();
+  assert.deepEqual([engine.live()!.active()[0]!.state, engine.live()!.active()[0]!.closeReason], ['closing', 'revert']);
+  // 触发 stop 需持续 stopConfirmMs=500ms 才从 closing(revert) 升级为 stop
+  clock += 1_000;
+  pushBoth(181.20, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active()[0]!.closeReason, 'revert');
+  clock += 600;
+  pushBoth(181.25, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0);
+  assert.equal(store.liveClosed(5)[0]?.closeReason, 'stop');
+
+  // b) 冷却期内被拒 revert 不刷样本与事件 + pendingStops 在 suppressedRevert 下正常恢复防止单笔插针绕过 stopConfirmMs
+  clock += 16 * 60_000;
+  await engine.refreshAccounts(() => new AbortController().signal);
+  pushBoth(180.40, 180.00);
+  await engine.live()!.idle();
+  clock += 1_000;
+  pushBoth(179.90, 180.00);
+  await engine.live()!.idle();
+  clock += 5_500;
+  pushBoth(179.90, 180.00);
+  await engine.live()!.drive();
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active()[0]!.state, 'open', '2 次保利未成退回 open 并进入冷却');
+
+  const samplesBefore = store.samples('xyz:NVDA|entropy:NVDA', 0, clock + 100_000).length;
+  const eventsBefore = store.events(200).filter(e => e.message.includes('平仓信号（回归平仓）')).length;
+  for (let i = 0; i < 4; i++) {
+    clock += 200;
+    pushBoth(179.90 - i * 0.001, 180.00);
+    await engine.live()!.idle();
+  }
+  assert.equal(store.samples('xyz:NVDA|entropy:NVDA', 0, clock + 100_000).length, samplesBefore);
+  assert.equal(store.events(200).filter(e => e.message.includes('平仓信号（回归平仓）')).length, eventsBefore);
+
+  // 单笔插针命中 stop -> 回到 suppressedRevert 超过 stopConfirmMs（并越过 3×capAt=1500ms）-> 再遇单笔插针不平仓，持续满 500ms 才平仓
+  clock += 500;
+  pushBoth(181.20, 180.00);
+  clock += 100;
+  pushBoth(179.90, 180.00);
+  clock += 1_500;
+  pushBoth(181.20, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 1, 'suppressedRevert 期间 pendingStops 正常恢复，单笔插针不绕过防抖');
+  clock += 600;
+  pushBoth(181.25, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0);
+  assert.equal(store.liveClosed(5)[0]?.closeReason, 'stop');
+
+  // c) parallel_ioc 开仓大滑点后 BBO 回到 -2 bps（含费必亏）不触发 revert，超时 timeout 平仓
+  slipMode = 'adverse';
+  rejectTightClose = false;
+  clock += 16 * 60_000;
+  await engine.refreshAccounts(() => new AbortController().signal);
+  await engine.views.arbConfig({ openMode: 'parallel_ioc' });
+  pushBoth(180.40, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 1);
+  clock += 5_000;
+  pushBoth(179.96, 180.00);
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 1, 'parallel_ioc 大滑点未回本时不倒亏触发 revert');
+  clock += 720 * 60_000 + 1_000;
+  pushBoth(179.96, 180.00);
+  engine.sampleLive();
+  await engine.live()!.idle();
+  assert.equal(engine.live()!.active().length, 0);
+  assert.equal(store.liveClosed(5)[0]?.closeReason, 'timeout');
 });

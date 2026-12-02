@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
-import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
+import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, REVERT_ABORT_COOLDOWN_MS, REVERT_ROOM_ABORT_COOLDOWN_MS, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import { accountHashOf, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { isHyperliquidVenue, pairKey, type LegInfo, type LiveVenue, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { createEntropyTrader, createLighterTrader, verifyEntropyAgent, ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
@@ -1726,6 +1726,7 @@ test('Entropy 发单关联与成交钩子：发单前记录 cloid 与假设费�
   assert.match(links[0]!.cloid, /^0x[0-9a-f]{32}$/);
   assert.equal(fillHooks, 1, 'Entropy 成交触发补采钩子');
   assert.equal(h.position(live, NVDA).state, 'open', '钩子抛出异常绝不阻断实盘开仓');
+  s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
   await h.closeSignal(live, NVDA, 'revert');
   assert.deepEqual(links.map(l => l.purpose), ['open', 'close']);
   assert.equal(fillHooks, 2);
@@ -2233,7 +2234,7 @@ test('第 23 节 先发 B 腿、乘数 2：第二腿数量按第一腿成交量�
   h.check();
 });
 
-test('第 23 节 回归平仓保利限价：前两次按最坏成交仍不亏收紧（最紧 5 基点），两次没成交退回原滑点；一条腿先成交时另一条立刻按原滑点平；止损不收紧', async t => {
+test('第 23 节 回归平仓保利限价：已亏损不发出、有利润按保利收紧（最紧 1 基点）、两次未成退回 open + 冷却不强平；止损与部分成交走原滑点', async t => {
   const { h, live, s } = modern(t);
   const open = async () => {
     s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.31 });
@@ -2241,11 +2242,14 @@ test('第 23 节 回归平仓保利限价：前两次按最坏成交仍不亏收
     await h.open(live, NVDA);
     return s.sent.length;
   };
-  // 按此刻的一档平仓已经是亏的：没有可让的空间，用最紧的 5 基点（原来是 50）。
+  // 1) 按此刻一档平仓已是亏损（room < 1）：revert 保持 open 不发倒亏平仓单；止损照常按宽滑点平掉。
   let from = await open();
   await h.closeSignal(live, NVDA, 'revert');
-  assert.deepEqual(sentRows(s, from), ['lighter buy 1 @ 100.37 R', 'entropy sell 1 @ 99.94 R']);
-  // Lighter 回落到 99.81：按一档平仓净赚约 0.32 美元，两腿各让 16 基点后仍不亏。
+  assert.deepEqual(sentRows(s, from), []);
+  assert.equal(h.position(live, NVDA).state, 'open');
+  await h.closeSignal(live, NVDA, 'stop');
+  assert.deepEqual(sentRows(s, from), ['lighter buy 1 @ 100.82 R', 'entropy sell 1 @ 99.49 R']);
+  // 2) Lighter 回落到 99.81：按一档平仓净赚约 0.32 美元，两腿各让 16 基点后仍不亏；前两次未成后退回 open 并冷却，不再按 100 基点强平。
   from = await open();
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
   s.place.lighter.push(miss(), miss()); s.place.entropy.push(miss(), miss());
@@ -2255,20 +2259,37 @@ test('第 23 节 回归平仓保利限价：前两次按最坏成交仍不亏收
   assert.ok(worst > -0.01, `两腿都成交在限价上时净额 ${worst.toFixed(4)}，不亏（差一个价格步长以内）`);
   await h.step(live, RETRY_MS);
   assert.deepEqual(sentRows(s, from + 2), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R'], '第二次仍按保利限价');
+  assert.deepEqual([h.position(live, NVDA).state, h.position(live, NVDA).closeReason, h.position(live, NVDA).tries], ['open', null, 0], '两次未成后退回持有状态');
   await h.step(live, RETRY_MS);
-  assert.deepEqual([sentRows(s, from + 4), h.trades(live)[0]!.closeReason], [['lighter buy 1 @ 100.81 R', 'entropy sell 1 @ 98.99 R'], 'revert'], '第三次退回原来的滑点（此时 100 基点）');
-  // 保利限价下 Entropy 成交、Lighter 没成交：不等 5 秒，同一轮里按原来的 50 基点平 Lighter。
+  assert.equal(sentRows(s, from).length, 4, '退回后不再按 100 bps 倒亏强平');
+  // 冷却期内 revert 拦住，期满后再触发正常平仓
+  await h.closeSignal(live, NVDA, 'revert');
+  assert.equal(sentRows(s, from).length, 4, '冷却期内拦截 revert');
+  s.clock += REVERT_ABORT_COOLDOWN_MS;
+  await h.closeSignal(live, NVDA, 'revert');
+  assert.deepEqual(sentRows(s, from + 4), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R']);
+  assert.equal(live.view().positions.length, 0);
+  // 3) 正在 closing(revert) 等待重试期间触发 stop：立即升级并按宽滑点平仓
+  from = await open();
+  s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+  s.place.lighter.push(miss()); s.place.entropy.push(miss());
+  await h.closeSignal(live, NVDA, 'revert');
+  assert.equal(h.position(live, NVDA).state, 'closing');
+  await h.closeSignal(live, NVDA, 'stop');
+  assert.deepEqual(sentRows(s, from + 2), ['lighter buy 1 @ 100.31 R', 'entropy sell 1 @ 99.49 R']);
+  assert.equal(live.view().positions.length, 0);
+  // 4) 保利限价下 Entropy 成交、Lighter 没成交：不等 5 秒，同一轮里按原来的 50 基点平 Lighter。
   from = await open();
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
   s.place.lighter.push(miss());
   await h.closeSignal(live, NVDA, 'revert');
   assert.deepEqual([sentRows(s, from), s.sent.slice(from).every(item => item.at === s.clock), live.view().positions.length], [['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R', 'lighter buy 1 @ 100.31 R'], true, 0]);
-  // 止损、超时、手动：不收紧。
+  // 5) 止损、超时、手动：不收紧。
   from = await open();
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
   await h.closeSignal(live, NVDA, 'stop');
   assert.deepEqual(sentRows(s, from), ['lighter buy 1 @ 100.31 R', 'entropy sell 1 @ 99.49 R']);
-  // 设到下限 −100：关闭，回归平仓也用原来的滑点。
+  // 6) 设到下限 −100：关闭保护，亏损下 revert 也用原来的滑点。
   live.update({ exec: { revertMinNetBps: -100 } }, () => true);
   from = await open();
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
@@ -2967,6 +2988,7 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   ]);
 
   // 并发平仓部分 unknown + resolvePending 补录：同步腿含 prePlaceMs=5，查单补录腿不叠加（保持 undefined）
+  s2.quotes.set('xyz:NVDA', { bid: 99.79, ask: 99.81 });
   await h2.closeSignal(live2, XYZ_PAIR, 'revert');
   assert.equal(h2.position(live2, XYZ_PAIR).orders?.length, 3);
   await h2.step(live2, UNKNOWN_FIRST_MS);
@@ -2992,4 +3014,305 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
     ['lighter', 2, 48, 50],
     ['entropy', 3, 60, 63],
   ]);
+});
+
+test('v0.156.0 回归：closing(revert) 手动与并发升级不覆写 retryAt、parallel_ioc 亏损拦 revert 与盈利宽滑点、flatten 不误关保利', async t => {
+  const { h, live, s } = modern(t);
+  live.update({ exec: { hedgeWaitSec: 0 } }, () => true);
+
+  // 1) sequential closing(revert) 等待重试期间可直接手动 close({ id }) 升级为 manual 强平
+  s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.31 });
+  s.quotes.set('entropy:NVDA', { bid: 99.99, ask: 100.01 });
+  s.place.entropy.push(fill(1, 100.01));
+  s.place.lighter.push(fill(1, 100.29));
+  await h.open(live, NVDA);
+  s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+  s.place.entropy.push(miss());
+  s.place.lighter.push(miss());
+  assert.equal(live.signalClose(NVDA.key, 'revert'), true);
+  await live.idle();
+  const closingRev = h.position(live, NVDA);
+  assert.deepEqual([closingRev.state, closingRev.closeReason], ['closing', 'revert']);
+  assert.deepEqual(live.close({ id: closingRev.id }), { ok: true });
+  await live.idle();
+  assert.equal(live.active().length, 0);
+  assert.equal(h.trades(live)[0]!.closeReason, 'manual');
+
+  // 2) sendBatch await 期间由 revert 升级为 stop 时保持 retryAt=0，立即用宽滑点平仓
+  s.clock += 65_000;
+  const inflight: { release: (() => void) | null } = { release: null };
+  let interceptLighterClose = true;
+  const h2 = harness(t);
+  const live2 = createLiveTrader({
+    store: h2.store, stopped: () => h2.s.stopped, now: () => h2.s.clock, log: line => h2.s.logs.push(line),
+    keys: { read: () => ({ keys: h2.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    trader: (venue) => ({
+      async place(o) {
+        h2.s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? o.market.coin! : o.market.symbol, side: o.side, qty: o.qty, limit: o.limit, reduceOnly: o.reduceOnly, clientId: o.clientId, at: h2.s.clock });
+        if (interceptLighterClose && o.reduceOnly && venue === 'lighter') {
+          interceptLighterClose = false;
+          await new Promise<void>(resolve => { inflight.release = resolve; });
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: 'missed in flight' };
+        }
+        const script = h2.s.place[venue].shift();
+        if (!script) return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'auto' };
+        if (script === 'hang') return { kind: 'unknown', reason: 'hang' };
+        return typeof script.outcome === 'function' ? script.outcome(o) : script.outcome;
+      },
+      async resolve() { return absent(); },
+    }),
+    venueProblem: () => null, pairOf: key => h2.s.pairs.get(key),
+    quote: info => { const v = h2.s.quotes.get(bookKey(info.venue, info.symbol)); return v ? { ...v, at: h2.s.clock, changedAt: h2.s.clock - 1_000 } : null; },
+    takerFeeBps: () => 0.2,
+    account: () => ({ at: h2.s.clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+    readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  live2.update({ on: true, pairs: [NVDA.key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 }, exec: { revertMinNetBps: 0, hedgeQuietMs: 0, volatilityPauseBps: 0 } }, () => true);
+  h2.s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.31 });
+  await h2.open(live2, NVDA);
+  h2.s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+  h2.s.place.entropy.push(miss());
+  assert.equal(live2.signalClose(NVDA.key, 'revert'), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(inflight.release, '确认已进入 await sendBatch');
+  assert.equal(live2.signalClose(NVDA.key, 'stop'), true);
+  inflight.release();
+  await live2.idle();
+  assert.equal(live2.active().length, 0);
+  assert.equal(h2.trades(live2)[0]!.closeReason, 'stop');
+
+  // 3) parallel_ioc 实盘 BBO 已净亏时拦下 revert，止损仍可执行；盈利 revert 按 v0.147 宽滑点全平
+  h2.s.clock += 65_000;
+  h2.s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.31 });
+  h2.s.quotes.set('entropy:NVDA', { bid: 99.99, ask: 100.01 });
+  h2.s.place.lighter.push(fill(1, 100.29));
+  h2.s.place.entropy.push(fill(1, 100.01));
+  const parFn = live2.prepare(NVDA, { ...sig('a_rich', 100), openMode: 'parallel_ioc', iocSlippageBps: 30 }, sample(NVDA.key, h2.s.clock, 100.3, 100)) as () => void;
+  parFn();
+  await live2.idle();
+  assert.equal(live2.active().length, 1);
+  // 此时 quotes 仍在 100.29/100.01（按 BBO 现平净亏）：parallel_ioc 也拦下倒亏 revert
+  const beforeParRevert = h2.s.sent.length;
+  assert.equal(live2.signalClose(NVDA.key, 'revert'), false);
+  await live2.idle();
+  assert.equal(h2.s.sent.length, beforeParRevert);
+  // 价差有利回归（room >= 0）：parallel_ioc 放行 revert 并按 wide >= 50 bps 成交
+  h2.s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+  assert.equal(live2.signalClose(NVDA.key, 'revert'), true);
+  await live2.idle();
+  assert.equal(live2.active().length, 0);
+  assert.ok(h2.s.sent[beforeParRevert]!.limit >= 100.30, '盈利 parallel_ioc revert 按宽滑点同块全平');
+
+  // 4) hasCloseFill 不把 flatten 误判为平仓成交：仅含 flatten 成交时，sequential 若 singleLeg=false 仍按 tight 处理
+  const fPos: LivePosition = {
+    id: 'lflat-1', symbol: NVDA.key, direction: 'a_rich', ratio: 1, state: 'open', step: 'settle',
+    openedAt: h2.s.clock, updatedAt: h2.s.clock, closedAt: null,
+    a: { venue: 'lighter', accountHash: h2.store.liveClosed(5)[0]!.a.accountHash, symbol: 'NVDA', side: 'sell', qty: 1, entryQuote: 100.40, exitQty: 0, exitQuote: 0, feesUsd: 0.02, estimated: false, market: NVDA.a.market, code: 'NVDA' },
+    b: { venue: 'entropy', accountHash: h2.store.liveClosed(5)[0]!.b.accountHash, symbol: 'io:NVDA', side: 'buy', qty: 1.5, entryQuote: 150.00, exitQty: 0.5, exitQuote: 50.05, feesUsd: 0.03, estimated: false, market: NVDA.b.market, code: 'NVDA' },
+    plan: { qty: 1, limit: 100.3 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    orders: [{ role: 'flatten', leg: 'b', venue: 'entropy', side: 'sell', clientId: 1, qty: 0.5, filledQty: 0.5, expectedPrice: 100.01, limitPrice: 99.01, avgPrice: 100.1, slippageBps: -9, signalAt: h2.s.clock, sentAt: h2.s.clock, ackAt: h2.s.clock, confirmAt: h2.s.clock, confirmSource: 'sync', status: 'filled' }],
+  };
+  h2.s.clock += 65_000;
+  h2.store.saveLive(fPos);
+  const reborn = h2.boot();
+  const h2Rev = createLiveTrader({
+    store: h2.store, stopped: () => h2.s.stopped, now: () => h2.s.clock, log: line => h2.s.logs.push(line),
+    keys: { read: () => ({ keys: h2.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    trader: (venue) => ({
+      async place(o) { h2.s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? o.market.coin! : o.market.symbol, side: o.side, qty: o.qty, limit: o.limit, reduceOnly: o.reduceOnly, clientId: o.clientId, at: h2.s.clock }); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
+      async resolve() { return absent(); },
+    }),
+    venueProblem: () => null, pairOf: key => h2.s.pairs.get(key),
+    quote: info => { const v = h2.s.quotes.get(bookKey(info.venue, info.symbol)); return v ? { ...v, at: h2.s.clock, changedAt: h2.s.clock - 1_000 } : null; },
+    takerFeeBps: () => 0.2,
+    account: () => ({ at: h2.s.clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+    readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  assert.ok(reborn);
+  // 报价亏损时即使 b.exitQty=0.5 也不关闭保利保护
+  h2.s.quotes.set('lighter:NVDA', { bid: 100.59, ask: 100.61 });
+  h2.s.quotes.set('entropy:NVDA', { bid: 99.99, ask: 100.01 });
+  assert.equal(h2Rev.signalClosePosition(fPos.id, 'revert', h2.s.clock), false);
+  await h2Rev.idle();
+  assert.equal(h2Rev.active()[0]!.state, 'open');
+  h2Rev.signalClosePosition(fPos.id, 'stop', h2.s.clock);
+  await h2Rev.idle();
+  h.check();
+  h2.check();
+
+  // 5) REVERT_ROOM_ABORT_COOLDOWN_MS（5s，tries=0 因净利不足退回 open）与 REVERT_ABORT_COOLDOWN_MS（20s）区分
+  {
+    const { h: h5, live: l5, s: s5 } = modern(t);
+    s5.place.lighter.push(fill(1, 100.29));
+    s5.place.entropy.push(fill(1, 100.01));
+    await h5.open(l5, NVDA);
+    const p5 = h5.position(l5, NVDA);
+    h5.store.saveLive({ ...p5, state: 'closing', closeReason: 'revert', closeSignalAt: s5.clock, tries: 0, retryAt: 0 });
+    const sentBefore5 = s5.sent.length;
+    const r5 = h5.boot();
+    r5.tick();
+    await r5.idle();
+    assert.equal(s5.sent.length, sentBefore5);
+    assert.deepEqual([r5.active()[0]!.state, r5.active()[0]!.tries], ['open', 0]);
+    s5.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+    s5.clock += REVERT_ROOM_ABORT_COOLDOWN_MS - 1_000;
+    assert.equal(r5.signalClosePosition(p5.id, 'revert', s5.clock), false);
+    s5.clock += 1_000;
+    assert.equal(r5.signalClosePosition(p5.id, 'revert', s5.clock), true);
+    await r5.idle();
+    assert.equal(r5.active().length, 0);
+    h5.check();
+  }
+
+  // 6) closing(revert) 连续 2 次 unknown 经 resolvePending 归零后触发 abortRevertToOpen 并进入 20s 冷却
+  {
+    const { h: h6, live: l6, s: s6 } = modern(t);
+    l6.update({ exec: { hedgeWaitSec: 0, revertMinNetBps: 0, hedgeQuietMs: 0, volatilityPauseBps: 0 } }, () => true);
+    s6.place.lighter.push(fill(1, 100.29));
+    s6.place.entropy.push(fill(1, 100.01));
+    await h6.open(l6, NVDA);
+    s6.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+    s6.place.entropy.push(miss());
+    s6.place.lighter.push(lost(0));
+    assert.equal(l6.signalClose(NVDA.key, 'revert'), true);
+    await l6.idle();
+    assert.equal(h6.position(l6, NVDA).tries, 1);
+    assert.ok(h6.position(l6, NVDA).pending);
+    s6.resolve.lighter.push(done(0, null, '交易所撤销'));
+    s6.place.entropy.push(miss());
+    s6.place.lighter.push(lost(0));
+    await h6.step(l6, RETRY_MS);
+    assert.equal(h6.position(l6, NVDA).tries, 2);
+    assert.ok(h6.position(l6, NVDA).pending);
+    s6.resolve.lighter.push(done(0, null, '交易所撤销'));
+    await h6.step(l6, RETRY_MS);
+    assert.deepEqual([h6.position(l6, NVDA).state, h6.position(l6, NVDA).closeReason, h6.position(l6, NVDA).tries], ['open', null, 0]);
+    s6.clock += REVERT_ABORT_COOLDOWN_MS - 1_000;
+    assert.equal(l6.signalClose(NVDA.key, 'revert'), false);
+    s6.clock += 1_000;
+    assert.equal(l6.signalClose(NVDA.key, 'revert'), true);
+    await l6.idle();
+    assert.equal(l6.active().length, 0);
+    h6.check();
+  }
+
+  // 7) requestClose 与 abortRevertToOpen 写库失败回滚（内存字段与冷却时间不破坏）
+  {
+    const { h: h7, live: l7, s: s7 } = modern(t);
+    l7.update({ exec: { hedgeWaitSec: 0, revertMinNetBps: 0, hedgeQuietMs: 0, volatilityPauseBps: 0 } }, () => true);
+    s7.place.lighter.push(fill(1, 100.29));
+    s7.place.entropy.push(fill(1, 100.01));
+    await h7.open(l7, NVDA);
+    s7.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+    s7.place.lighter.push(miss(), miss());
+    s7.place.entropy.push(miss(), miss());
+    await h7.closeSignal(l7, NVDA, 'revert');
+    await h7.step(l7, RETRY_MS);
+    assert.equal(h7.position(l7, NVDA).state, 'open');
+
+    const origSave = h7.store.saveLive.bind(h7.store);
+    (h7.store as { saveLive: typeof origSave }).saveLive = () => { throw new Error('disk full'); };
+    assert.throws(() => l7.signalClose(NVDA.key, 'stop'), /disk full/);
+    (h7.store as { saveLive: typeof origSave }).saveLive = origSave;
+    assert.deepEqual([h7.position(l7, NVDA).state, h7.position(l7, NVDA).closeReason, h7.position(l7, NVDA).tries], ['open', null, 0]);
+    assert.equal(l7.signalClose(NVDA.key, 'revert'), false, 'requestClose 落库失败不清除既有冷却');
+
+    s7.clock += REVERT_ABORT_COOLDOWN_MS;
+    s7.place.lighter.push(miss(), miss());
+    s7.place.entropy.push(miss(), miss());
+    await h7.closeSignal(l7, NVDA, 'revert');
+    assert.equal(h7.position(l7, NVDA).state, 'closing');
+    (h7.store as { saveLive: typeof origSave }).saveLive = p => {
+      if (p.state === 'open') throw new Error('disk full');
+      origSave(p);
+    };
+    await h7.step(l7, RETRY_MS);
+    assert.deepEqual([h7.position(l7, NVDA).state, h7.position(l7, NVDA).closeReason, h7.position(l7, NVDA).tries], ['closing', 'revert', 2]);
+    (h7.store as { saveLive: typeof origSave }).saveLive = origSave;
+    await h7.step(l7, RETRY_MS);
+    assert.deepEqual([h7.position(l7, NVDA).state, h7.position(l7, NVDA).closeReason, h7.position(l7, NVDA).tries], ['open', null, 0]);
+    assert.equal(l7.signalClose(NVDA.key, 'revert'), false);
+    s7.clock += REVERT_ABORT_COOLDOWN_MS;
+    assert.equal(l7.signalClose(NVDA.key, 'revert'), true);
+    await l7.idle();
+    assert.equal(l7.active().length, 0);
+    h7.check();
+  }
+
+  // 8) 缺报价 revertCloseBlock fail-closed + parallel_ioc 退回 open 5s 冷却及在途升级 retryAt=0
+  {
+    const h8 = harness(t);
+    h8.s.legacyExec = false;
+    let interceptRev = false;
+    const revFlight: { release: (() => void) | null } = { release: null };
+    const bootCustom = () => createLiveTrader({
+      store: h8.store, stopped: () => h8.s.stopped, now: () => h8.s.clock, log: line => h8.s.logs.push(line),
+      keys: { read: () => ({ keys: h8.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+      trader: (venue) => ({
+        async place(o) {
+          h8.s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? o.market.coin! : o.market.symbol, side: o.side, qty: o.qty, limit: o.limit, reduceOnly: o.reduceOnly, clientId: o.clientId, at: h8.s.clock });
+          if (interceptRev && o.reduceOnly && venue === 'lighter') {
+            interceptRev = false;
+            await new Promise<void>(resolve => { revFlight.release = resolve; });
+            return { kind: 'done', filledQty: 0, avgPrice: null, note: 'missed in flight' };
+          }
+          const script = h8.s.place[venue].shift();
+          if (!script) return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'auto' };
+          return script === 'hang' ? { kind: 'unknown', reason: 'hang' } : (typeof script.outcome === 'function' ? script.outcome(o) : script.outcome);
+        },
+        async resolve() { return absent(); },
+      }),
+      venueProblem: () => null, pairOf: key => h8.s.pairs.get(key),
+      quote: info => { const v = h8.s.quotes.get(bookKey(info.venue, info.symbol)); return v ? { ...v, at: h8.s.clock, changedAt: h8.s.clock - 1_000 } : null; },
+      takerFeeBps: () => 0.2,
+      account: () => ({ at: h8.s.clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+      readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+      signalFor: () => new AbortController().signal,
+    });
+    const l8 = bootCustom();
+    l8.update({ on: true, pairs: [NVDA.key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 }, exec: { revertMinNetBps: 0, hedgeQuietMs: 0, volatilityPauseBps: 0 } }, () => true);
+    h8.s.place.lighter.push(fill(1, 100.29));
+    h8.s.place.entropy.push(fill(1, 100.01));
+    (l8.prepare(NVDA, { ...sig('a_rich', 100), openMode: 'parallel_ioc', iocSlippageBps: 30 }, sample(NVDA.key, h8.s.clock, 100.3, 100)) as () => void)();
+    await l8.idle();
+
+    const savedQuote = h8.s.quotes.get('lighter:NVDA')!;
+    h8.s.quotes.set('lighter:NVDA', null);
+    assert.equal(l8.signalClose(NVDA.key, 'revert'), false, '缺报价时 revertCloseBlock fail-closed');
+    h8.s.quotes.set('lighter:NVDA', savedQuote);
+
+    const p8 = h8.position(l8, NVDA);
+    h8.store.saveLive({ ...p8, state: 'closing', closeReason: 'revert', closeSignalAt: h8.s.clock, tries: 0, retryAt: 0 });
+    const r8 = bootCustom();
+    r8.tick();
+    await r8.idle();
+    assert.deepEqual([r8.active()[0]!.state, r8.active()[0]!.tries], ['open', 0]);
+    h8.s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+    h8.s.clock += REVERT_ROOM_ABORT_COOLDOWN_MS - 1_000;
+    assert.equal(r8.signalClosePosition(p8.id, 'revert', h8.s.clock), false);
+    h8.s.clock += 1_000;
+
+    r8.signalClosePosition(p8.id, 'stop', h8.s.clock);
+    await r8.idle();
+    h8.s.clock += 65_000;
+    h8.s.quotes.set('lighter:NVDA', { bid: 100.29, ask: 100.31 });
+    h8.s.place.lighter.push(fill(1, 100.29));
+    h8.s.place.entropy.push(fill(1, 100.01));
+    (r8.prepare(NVDA, { ...sig('a_rich', 100), openMode: 'parallel_ioc', iocSlippageBps: 30 }, sample(NVDA.key, h8.s.clock, 100.3, 100)) as () => void)();
+    await r8.idle();
+    h8.s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
+    interceptRev = true;
+    h8.s.place.entropy.push(miss());
+    assert.equal(r8.signalClose(NVDA.key, 'revert'), true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(revFlight.release);
+    assert.equal(r8.signalClose(NVDA.key, 'stop'), true);
+    revFlight.release();
+    await r8.idle();
+    assert.equal(r8.active().length, 0);
+    assert.equal(h8.trades(r8)[0]!.closeReason, 'stop');
+    h8.check();
+  }
 });

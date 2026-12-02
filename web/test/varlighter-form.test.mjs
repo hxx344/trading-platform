@@ -23,7 +23,7 @@ import {
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, recordingStatus, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
-  baselineMissing, blockedAtEntry, breakdownRows, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
+  baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -959,4 +959,17 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
   }
   assert.deepEqual(CORE_EXEC_KEYS, ['maxLeverage']);
   assert.equal(liveCandidateStatus({ enabled: true, arb: true }), '自适应套利运行中');
+  assert.equal(canManualClosePosition({ state: 'open', closeReason: null }), true);
+  assert.equal(canManualClosePosition({ state: 'closing', closeReason: 'revert' }), true);
+  for (const blocked of [
+    { state: 'closing', closeReason: 'stop' },
+    { state: 'closing', closeReason: 'timeout' },
+    { state: 'closing', closeReason: 'manual' },
+    { state: 'closing', closeReason: null },
+    { state: 'opening', closeReason: null },
+    { state: 'stuck', closeReason: null },
+    { state: 'closed', closeReason: 'revert' },
+  ]) {
+    assert.equal(canManualClosePosition(blocked), false, `${blocked.state}:${blocked.closeReason}`);
+  }
 });

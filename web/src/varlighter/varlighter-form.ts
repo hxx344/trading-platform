@@ -631,7 +631,7 @@ export const LIVE_EXEC_FIELDS: readonly RangeField<LiveExecNumberKey>[] = [
   { key: 'hedgeRetryMs', label: '第二腿重试间隔（毫秒）', min: LIVE_EXEC_RANGES.hedgeRetryMs[0], max: LIVE_EXEC_RANGES.hedgeRetryMs[1], integer: true, hint: '默认 500（200–5000 的整数）' },
   { key: 'hedgeAbortBps', label: '等待中放弃（基点）', min: LIVE_EXEC_RANGES.hedgeAbortBps[0], max: LIVE_EXEC_RANGES.hedgeAbortBps[1], hint: '默认 10（1–300）；等第二腿期间第一腿回补价不利超过它就立刻回补' },
   { key: 'hedgeEdgeBps', label: '第二腿经济边界（基点）', min: LIVE_EXEC_RANGES.hedgeEdgeBps[0], max: LIVE_EXEC_RANGES.hedgeEdgeBps[1], hint: '默认 5（0–100）；按第一腿实际成交价，对冲后离基线至少还剩这么多时可比限价保护更宽' },
-  { key: 'revertMinNetBps', label: '回归平仓保利（基点）', min: LIVE_EXEC_RANGES.revertMinNetBps[0], max: LIVE_EXEC_RANGES.revertMinNetBps[1], hint: '默认 0（-100 到 100）；回归平仓前两次的限价按最坏成交仍保住这么多净利收紧，-100 为关闭' },
+  { key: 'revertMinNetBps', label: '回归平仓保利（基点）', min: LIVE_EXEC_RANGES.revertMinNetBps[0], max: LIVE_EXEC_RANGES.revertMinNetBps[1], hint: '默认 0（-100 到 100）；回归平仓触发前须满足实际净利不低于此值（含手续费），顺序模式连试 2 次未成自动退回持有等待，-100 为关闭' },
   { key: 'stopConfirmMs', label: '止损持续确认（毫秒）', min: LIVE_EXEC_RANGES.stopConfirmMs[0], max: LIVE_EXEC_RANGES.stopConfirmMs[1], integer: true, hint: '默认 1000（0–5000 的整数）；止损须连续成立这么久才平仓，过滤单笔插针，0 为一笔触线立即平仓' },
   { key: 'hedgeQuietMs', label: '对冲腿静默（毫秒）', min: 0, max: 5_000, integer: true, hint: '默认 300（0–5000 的整数）；对冲腿一档刚变价时不开仓，0 为关闭' },
   { key: 'openQuoteMaxAgeMs', label: '开仓报价年龄上限（毫秒）', min: 0, max: 60_000, integer: true, hint: '默认 15000（0–60000 的整数）；两腿一档超过这么久没有确认就不开仓，0 为关闭' },
@@ -782,6 +782,9 @@ export function positionMarkCells(mark: LivePositionMark | null | undefined, hel
 
 // ---- 实盘成交与结果计数 ----
 type ClosedPosition = Pick<LivePosition, 'id' | 'a' | 'b' | 'closedAt' | 'updatedAt' | 'closeReason' | 'singleLeg' | 'orders' | 'note'>;
+/** 实盘表允许用户手动发起平仓（含正在等待/重试保利回归平仓的持仓，直接升级为 manual 强平）。 */
+export const canManualClosePosition = (position: Pick<LivePosition, 'state' | 'closeReason'>): boolean =>
+  position.state === 'open' || (position.state === 'closing' && position.closeReason === 'revert');
 /** 至少一条腿有开仓成交。 */
 export const hasFill = (position: Pick<LivePosition, 'a' | 'b'>): boolean => position.a.qty > 0 || position.b.qty > 0;
 const closedTime = (position: Pick<LivePosition, 'closedAt' | 'updatedAt'>) => position.closedAt ?? position.updatedAt;

@@ -1026,7 +1026,7 @@ v0.113.0 之后复查实盘链路，剩下四类问题：
 1. **先发哪条腿可选**（`exec.firstLeg`，默认 `entropy`）。原来固定先发 A 腿，`lighter|entropy`、`rh|entropy` 这类组合里 A 是 Lighter：标准账户吃单有约 300 毫秒延迟，第一腿又只给 2 基点滑点，容易白发。现在配对里恰好有一条 Entropy 腿时先发 Entropy（下单同步返回成交量），另一条腿按它的实际成交量对冲；两腿都不是或都是 Entropy 时仍先发 A。设成 `a` 就是原来的顺序。第一腿仍用 `openLegASlippageBps`（页面改叫「第一腿滑点」），第二腿用下面的边界。
 2. **第二腿限价取滑点边界与经济边界里较宽的一个**。滑点边界是原来的做法：第二腿此刻的一档 ± `limits.slippageBps`。经济边界按第一腿的**实际成交均价**算：第二腿成交在这个价以内时，这一对相对开仓时的基线仍留有 `exec.hedgeEdgeBps`（默认 5）基点。经济边界最多放宽到离一档 `min(300, max(100, 3 × slippageBps))` 基点，也就是第一次回补会用的滑点：再宽不如直接回补。默认滑点 30 基点时经济边界很少更宽，它在滑点调小或信号偏离很大时起作用。限价在第一次发第二腿时定下来，之后的重试不再放宽。
 3. **第二腿没补齐先短时重试，再回补第一腿**。原来第二腿一次没成交就立刻把第一腿反向平掉。现在在 `exec.hedgeWaitSec`（默认 3 秒，0 为关闭、与原来相同）内，每隔 `exec.hedgeRetryMs`（默认 500 毫秒）看一次：第二腿的一档回到限价以内就按没补齐的数量再发一笔 IOC，限价不变；一档在限价之外时不发单只等。以下任一情况立刻停止重试、照原流程回补第一腿：到时限；已发满 8 笔；第一腿所在场所的回补方向价格比开始等待时不利超过 `exec.hedgeAbortBps`（默认 10）基点；没补齐的数量低于第二腿的最小数量或最小金额。第二腿一时没有报价也在这个时限内等，原来是直接回补。
-4. **回归平仓的限价按保利收紧**。原来回归平仓与止损、超时、手动共用 `max(50, slippageBps)` 起的滑点。现在回归平仓（`closeReason = revert`）在两腿都还没有平仓成交时，前 2 次按下面的滑点下单：两腿都按这个滑点的最坏价成交后，整笔净额（含已付与将付的手续费）仍不低于名义 × `exec.revertMinNetBps`（默认 0）基点；最紧 5 基点，最宽不超过原来的滑点。这两次占用原来的前两次（原来那两次用的是 `max(50, slippageBps)`），都没成交时第 3 次起接着用原来的阶梯（`max(50, slippageBps) × 2` 起），总次数上限仍是 10。一条腿成交、另一条没成交时不等 5 秒，立刻按原来的滑点平剩下的一条。止损、超时、手动平仓不变。`revertMinNetBps` 设到下限 -100 为关闭。
+4. **回归平仓的限价按保利收紧**。原来回归平仓与止损、超时、手动共用 `max(50, slippageBps)` 起的滑点。现在回归平仓（`closeReason = revert`）在两腿都还没有平仓成交时，前 2 次按下面的滑点下单：两腿都按这个滑点的最坏价成交后，整笔净额（含已付与将付的手续费）仍不低于名义 × `exec.revertMinNetBps`（默认 0）基点；最紧 5 基点，最宽不超过原来的滑点。这两次占用原来的前两次（原来那两次用的是 `max(50, slippageBps)`），都没成交时第 3 次起接着用原来的阶梯（`max(50, slippageBps) × 2` 起），总次数上限仍是 10。一条腿成交、另一条没成交时不等 5 秒，立刻按原来的滑点平剩下的一条。止损、超时、手动平仓不变。`revertMinNetBps` 设到下限 -100 为关闭。（`v0.147.0` 已在第 42 节将并发 IOC 与已单腿持仓移出 5 bps 钳位；`v0.156.0` 第 44 节进一步补充触发前净利护栏，将最紧让步空间下调为 `REVERT_MIN_SLIPPAGE_BPS = 1` bps，并将连续 2 次保利未成从「第 3 次宽滑点强平」改为退回持有加冷却。）
 
 没有照搬的：参考项目的「不亏不平」（没有止损与超时），保证金读数过期时放行，对账后自动采用交易所仓位。
 
@@ -1707,7 +1707,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
    - `DEFAULT_ARB_CONFIG` 的 `minIocSlippageBps` 从 `10` 上调至 `25`、`maxIocSlippageBps` 从 `35` 上调至 `50`（配置键、校验上下界与已有已存配置完全兼容；`DEFAULT_LIVE_SETTINGS.limits.slippageBps = 30` 保持不变）。
    - `computeAdaptiveParams` 在 `parallel_ioc` 模式下按 `22 + 2.5 * sigma` 加入抗在途同向漂移缓冲（`sequential` 模式保留 `8`），并在成交率 `< 85%`（`+5 bps`，同时同步 `breakdown.fillRatePct` 与 `formatAdaptiveReasons` 说明阈值）、`< 60%`（再 `+10 bps`）及单腿率 `> 5%`（`+8 bps`）时自适应上调 `iocSlippageBps`，始终严格受 `Math.min(config.maxIocSlippageBps, liveLimitsSlippageBps)` 约束。
 3. **修复 `parallel_ioc` 与已单腿持仓回归平仓 5 bps 滑点二次单腿缺陷（[live.ts](../src/varlighter/live.ts)）**：
-   - `closing` 分支计算 `tight` 保利限价时，排除 `position.openMode === 'parallel_ioc'` 与 `position.singleLeg` 的持仓：已发生单腿强平的沉没成本不再把剩余配对平仓压缩到 `5 bps`，且并发批量平仓使用宽滑点（首轮 `>= 50 bps`）保护两腿同块全成，避免一腿平掉另一腿 `ioc` 落空追价。顺序开仓且未发生单腿的持仓完整保留既有保利限价逻辑。
+   - `closing` 分支计算 `tight` 保利限价时，排除 `position.openMode === 'parallel_ioc'` 与 `position.singleLeg` 的持仓：已发生单腿强平的沉没成本不再把剩余配对平仓压缩到 `5 bps`，且并发批量平仓使用宽滑点（首轮 `>= 50 bps`）保护两腿同块全成，避免一腿平掉另一腿 `ioc` 落空追价。顺序开仓且未发生单腿的持仓完整保留既有保利限价逻辑（`v0.156.0` 第 44 节另补充 `revert` 触发前实时净利护栏，并将顺序保利滑点下限调整为 `1 bps`、连续未成退回持有状态及允许 `closing(revert)` 升级为 `stop`/`timeout`/`manual`）。
 
 ### 42.2 影响面、失败、本次不做与回滚
 
@@ -1747,3 +1747,34 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 - 已运行：在最终源码版本（`f860e74`）上通过 `pnpm check`、`pnpm build:web`、定向单测 `test/dex-orders.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-live.test.ts`、`web/test/varlighter-form.test.mjs`（164 通过）与相关单测 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-livekeys.test.ts`、`test/agent-proof.test.ts`、`test/varlighter.test.ts`（111 通过）；并在 `fcc9cba`（第 1 轮版本）完成 `node deploy/component-digests.mjs .`（`EXECUTOR_HAS_VARLIGHTER=false`）及 `scripts/dev-varlighter.ts`（`1280×900` / `390×844`）下的静态、移动滚动与 2 笔动态下单测速浏览器验收（0 Console/CSP 错误）。两轮独立只读 R3 审查第 2 轮结论为 **`通过（0 P0 / 0 P1 / 0 P2 / 0 P3）`**，详情见 [2026-12-02-dex-order-timing.md](reviews/2026-12-02-dex-order-timing.md)。
 - 未运行：全仓 `pnpm test`、Linux 安装与 `systemd` 验收（交由 GitHub Actions `ci.yml` 运行）以及线上真实账户下单测速复测。
+
+
+## 44. 防倒亏回归平仓、打破 4× 滑点自锁与顺序保利升级（v0.156.0，R3，回滚版本 v0.155.0）
+
+针对近期 DEX 价差实盘「成交少且亏损放大」复盘暴露的 3 类机制耦合（保留 `v0.145.0–v0.155.0` 的 Hyperliquid 合批、统一模式、`parallelDepthBudget` 实时盘口缩量、`25–50 bps` 抗漂移护盾、`parallel_ioc`/`singleLeg` 宽滑点回归平仓与下单分段计时）：(1) 触发回归 `revert` 前未校验实际入场成交价差与双边手续费，导致开仓遭滑点后价差刚回中性线甚至净亏即反复触发 `revert` 并最终落入宽滑点倒亏强平；(2) 自适应参数按 `4 × effSlip` 对 `costFloor` 加码且仅需 `slipSamples >= 3`，几笔偶发滑点即可把 `entryBps` 长期推高锁定，几乎停开新仓；(3) 顺序保利 `revert` 下 `REVERT_MIN_SLIPPAGE_BPS = 5` 在微利窗口阻断下单后于第 3 次退回 `100 bps` 宽滑点强平，且处于 `closing(revert)` 期间不再响应 `stop` 升级与页面手动平仓。在不改 SQLite 表结构与配置键的前提下完成以下修复：
+
+### 44.1 改变的行为
+
+1. **触发前防倒亏 `revert` 净利护栏（[strategy.ts](../src/varlighter/strategy.ts) / [engine.ts](../src/varlighter/engine.ts) / [live.ts](../src/varlighter/live.ts)）**：
+   - `DecideOverrides` 新增 `revertMinNetBps?: number` 与 `revertSlippageBps?: number`。`decide()` 优先判定 `stop` 与 `timeout` 后，在触发 `'revert'` 前校验 `pnlBps - feeRtBps >= revertMinNetBps + cushionBps`（`cushionBps = 2 * Math.max(0, revertSlippageBps ?? 0)`，实盘传入 `liveTrader.exec().revertMinNetBps` 与 `REVERT_MIN_SLIPPAGE_BPS`；回测与静态门槛计算不传该覆盖项，保持原口径）。
+   - `live.ts` 新增 `revertRoomBps`、`revertCloseBlock`、`flattenFilledQty` 与 `hasCloseFill`：`hasCloseFill` 从 `exitQty` 中减去 `role === 'flatten'` 的开仓回补成交量，防止开仓多余仓位平掉后误关保利保护；在开启保护（`isRevertGuardOn()`）、非 `singleLeg` 且尚无真实平仓成交时，`requestClose(..., 'revert')` 对未满冷却或双腿缺行情/缺报价（fail-closed）或 `room < minRoom`（`sequential` 紧路径 `REVERT_MIN_SLIPPAGE_BPS = 1`，`parallel_ioc` 宽路径 `0`）一律拦截，不进入 `closing`；同时 `advance()` 对 `!tight` 路径在 `closeReason === 'revert'` 且尚无平仓成交时同样校验 `room >= 0`，不满足则调用 `abortRevertToOpen` 退回 `'open'`。`stop`、`timeout` 与 `manual` 全程不受阻拦；一旦盈利 `revert` 放行，并发 `parallel_ioc` 与 `singleLeg` 仍沿用 `v0.147.0` 的 `wide` 滑点保护同块全成。
+2. **打破 `4 × effSlip` 入场阈值自锁与补充数值防呆（[arb-adaptive.ts](../src/varlighter/arb-adaptive.ts)）**：
+   - `summarizeArbTelemetry` 要求 `slipSamples >= 6`（原为 `3`）才统计 `ewmaSlippageBps`；新增 `MAX_TELEMETRY_SLIP_ADD_BPS = 0.75`，`effSlip` 钳位在 `[safeGlobalSlip, safeGlobalSlip + 0.75]`（对 `costFloor` 里的 `4 × effSlip` 最多增加 `3 bps`，避免个别大滑点样本永久锁死入场）；收敛惩罚系数：`singleLegPenalty` 从 `3.0` 降为 `2.0`，`netPenalty` 上限从 `6.0` 降为 `3.0`。
+   - 保留 `v0.147.0` 默认 `25/50 bps` IOC 滑点、`parallel_ioc` `22 + 2.5 * sigma` 抗漂移缓冲与 `formatAdaptiveReasons` 说明；新增 `round1Within` 与 `finiteOr`/`finiteOpt` 守卫 `NaN`/`Infinity`、`fees` 非有限/负值 fail-closed 及 `previous` 非有限时跳过 `smoothStep`。
+3. **顺序保利安全退回、冷却节流与 `closing(revert)` 升级（[live.ts](../src/varlighter/live.ts) / [engine.ts](../src/varlighter/engine.ts) / [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts) / [VarLighterLive.tsx](../web/src/varlighter/VarLighterLive.tsx)）**：
+   - `REVERT_MIN_SLIPPAGE_BPS` 由 `5` 下调为 `1`，导出 `REVERT_ABORT_COOLDOWN_MS = 20_000` 与 `REVERT_ROOM_ABORT_COOLDOWN_MS = 5_000`；`advance()` 在净利空间不足或连续 2 次紧滑点零成交（含 `unknown` 经 `resolvePending` 归零）时，经共享事务回滚包装 `saveCloseTransition` 调用 `abortRevertToOpen` 将持仓安全退回 `'open'` 并记录内存冷却，不再于第 3 次按 `100 bps` 倒亏强平。
+   - 放行 `closing(revert)` 向 `stop` / `timeout` / `manual` 抢占升级：`engine.ts` 新增 `isRevertClosing` / `isCloseEvalClip` 让 `closing(revert)` 持续参与样本与行情推流评估，并用 `wasRevert && position.closeReason !== 'revert'` 在 `advance()` 覆盖 `tight` 与 `!tight`（`parallel_ioc`）两种路径的在途升级，保持 `retryAt = 0` 立即按 `wide` 平仓；`requestClose` 经 `saveCloseTransition` 持久化升级，失败时回滚内存字段并保留冷却。
+   - `engine.ts` 在 `suppressedRevert` 时以 `{ kind: 'hold' }` 调用 `settleStopAfter` 并跳过本次信号/样本落库，既抑制每 200ms BBO 推送刷库与刷事件，又防止单笔止损插针跨 `3 × stopConfirmMs` 窗误绕过防抖。
+   - 前端实盘表单与持仓面板新增 `canManualClosePosition`（`open` 或 `closing(revert)`），同步放开 UI「平仓」按钮与确认框在 `closing(revert)` 期间触发 `manual` 升级强平，并更新 `LIVE_EXEC_FIELDS.revertMinNetBps` 提示文案。
+
+### 44.2 影响面、失败、本次不做与回滚
+
+- **影响面**：改动局限于 `src/varlighter/{strategy,arb-adaptive,live,engine}.ts`、`web/src/varlighter/{varlighter-form.ts,VarLighterLive.tsx}`、`web/test/varlighter-form.test.mjs`、`test/{dex-live,dex-arb-adaptive}.test.ts` 与文档；未修改 SQLite 表结构、`config.json`、`arbConfig` 或 `liveExec*` 键名与字段范围。
+- **失败与恢复**：`revertCloseBlock` 在开启保护且缺腿信息或任一腿缺实时报价时 fail-closed 拒发 `revert`；`saveCloseTransition` 保证 `abortRevertToOpen` 与 `requestClose` 写库失败时持仓内存状态与冷却映射完整回滚，`drive()` 对失败轮次退避 `RETRY_MS`（5s）并在下次推进恢复。
+- **本次不做（登记）**：`requestClose` / `isCloseEvalClip` 对 `finishPending` 持仓的前置短路拦截（仅极罕见落盘瞬时恢复下触发冗余事件日志，不影响下单或结算）与总览页 `Orphans` 孤儿表放开 `closing(revert)` 手动平仓（需扩展 `PositionSummary` 字段，当前可退回 `open` 后或于「实盘准备」页直接平仓）作为 P3 登记保留；不自动修改用户服务器上已保存的 `limits.slippageBps`、`arbConfig` 或 Hyperliquid `unifiedAccount` 账户模式（建议升级后按账户延迟评估是否关闭统一账户并核对 `entropyFeeBps` 与自适应滑点设置）。
+- **回滚版本 `v0.155.0`**：无数据库迁移或配置格式变更，`revertCooldownUntil` 仅存于内存，代码与静态页面可直接降级回 `v0.155.0`。
+
+### 44.3 验证与审查
+
+- **已运行**：在最终代码（基于 `v0.155.0` `a430a9d`）上通过 `pnpm check`（`tsc -p tsconfig.json && tsc -p web/tsconfig.json`）、`pnpm build:web`（Vite 8.2.2，2168 modules，`412ms`；`web/` 构建后未再改动）及 14 份 DEX/前端相关单测（`test/{dex-orders,dex-live,dex-arb-adaptive,varlighter,dex-spread-hotpath,dex-fast-pipeline,dex-service,dex-hyperliquid,dex-order-bench,agent-proof}.test.ts` 与 `web/test/{varlighter-form,varlighter-arb-form,varlighter-arb-viz,api}.test.mjs`），全部通过（其中 `test/dex-service.test.ts` 在 Windows 下按平台跳过 3 项 Linux SQLite 库锁用例）。两轮独立只读 R3 审查第 2 轮结论为 **`PASS（0 P0 / 0 P1 / 0 代码 P2 / 2 P3）`**，详情见 [2026-12-03-dexspread-revert-guard-slip-unlock.md](reviews/2026-12-03-dexspread-revert-guard-slip-unlock.md)。
+- **未运行**：独立启动本地 dev 服务器的浏览器端截图验收（页面仅放开已有「平仓」按钮对 `closing(revert)` 的布尔可见性并更新 1 条字段提示，由 `canManualClosePosition` 单元测试与 `pnpm build:web` 覆盖）、全仓 `pnpm test`、Linux `install.sh` / `systemd` 与 `test/dex-service.test.ts` 跳过的 3 项库锁用例（交由 GitHub Actions Ubuntu CI 运行），以及线上真实账户升级后实盘成交与滑点表现复测。

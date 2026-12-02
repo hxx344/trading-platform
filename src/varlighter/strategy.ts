@@ -178,7 +178,7 @@ export function positionSpread(sample: Sample, position: Position): Spread | nul
   return targetSpread(sample, position, false)?.spread ?? null;
 }
 
-export interface DecideOverrides { entryBpsByDir?: Partial<Record<Direction, number>>; exitBpsByDir?: Partial<Record<Direction, number>> }
+export interface DecideOverrides { entryBpsByDir?: Partial<Record<Direction, number>>; exitBpsByDir?: Partial<Record<Direction, number>>; revertMinNetBps?: number; revertSlippageBps?: number }
 
 /** 已有持仓：回归、止损、超时；没有持仓：按方向与偏离开仓。时段、报价时效与风控限制由调用方在开仓前另外判断。 */
 export function decide(sample: Sample, baseline: Baseline | null, params: SymbolParams, position: Position | null, spread = position ? positionSpread(sample, position) : spreadOf(sample, bucketOf(params.notionalUsd)), overrides?: DecideOverrides): Decision {
@@ -191,6 +191,12 @@ export function decide(sample: Sample, baseline: Baseline | null, params: Symbol
     const deviation = deviationToClose(position.direction, spread, baseline.median);
     const exitBps = overrides?.exitBpsByDir?.[position.direction] ?? params.exitBps;
     if (deviation <= exitBps) {
+      if (overrides?.revertMinNetBps !== undefined) {
+        const feeRtBps = 2 * (position.aFeeBps + position.bFeeBps);
+        // 触发层统一保留 2 * revertSlippageBps（2 bps）防抖缓冲；实盘 live.ts 执行时按 sequential（1 bps）/ parallel_ioc（0 bps）复核底线。
+        const cushionBps = 2 * Math.max(0, overrides.revertSlippageBps ?? 0);
+        if (pnlBps - feeRtBps < overrides.revertMinNetBps + cushionBps) return { kind: 'hold', deviation };
+      }
       // 出场价差成本护栏：盘口点差异常拉宽且按当前价差平仓仍浮亏时暂缓回归平仓（绝不拦截止损或超时）。
       const exitCost = spread.buyA - spread.sellA;
       if (exitCost > Math.max(15, 2.5 * Math.max(0, position.entryCostBps ?? 0)) && pnlBps < 0) return { kind: 'hold', deviation };

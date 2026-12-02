@@ -537,7 +537,7 @@ function RunDetailPanel({ run, now, isActive }: { run: OrderBenchRunView | null;
       <Metric
         label="公共接口基线"
         value={formatBenchMs(run.infoRttMs)}
-        foot={`${run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}${run.setupMs !== null && run.setupMs !== undefined ? ` · 启动预热 ${formatBenchMs(run.setupMs)}` : ''}`}
+        foot={`${run.venue === 'entropy' ? 'POST /info perpDexs（排除纯网络 RTT）' : 'GET orderBookDetails'}${typeof run.setupMs === 'number' && Number.isFinite(run.setupMs) ? ` · 启动预热 ${formatBenchMs(run.setupMs)}` : ''}`}
       />
       <Metric
         label="提交耗时 P50"

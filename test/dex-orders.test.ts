@@ -1787,4 +1787,69 @@ test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter �
   const lr3 = await lp3;
   assert.equal(lr3.kind, 'done');
   assert.deepEqual([lr3.prepMs, lr3.httpMs, lr3.totalMs, lr3.submitTransport], [10, 22, 50, 'http']);
+
+  // Lighter WS sendTx 返回 unavailable 回退 HTTP：重置 tSendStart 后，beforeSend(6) 计入 prepMs，httpMs 仅含 HTTP 往返(22)
+  sendTxAllowWs = true;
+  const origSendTx = lPriv.sendTx.bind(lPriv);
+  lPriv.sendTx = async () => ({ kind: 'unavailable' });
+  const lpFb = lTrader.place(order(M7, 8204, { beforeSend: () => { mono += 6; } }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  mono += 18;
+  lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 14, client_order_index: 8204, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+  const lrFb = await lpFb;
+  assert.equal(lrFb.kind, 'done');
+  assert.deepEqual([lrFb.prepMs, lrFb.httpMs, lrFb.totalMs, lrFb.submitTransport], [10, 22, 50, 'http']);
+  lPriv.sendTx = origSendTx;
+
+  // 并发第 2 笔在 serial() 排队后被 beforeSend 拦截返回 notSent：prepMs === totalMs 含队列等待且重置 nonce 缓存
+  let nextNonceCalls = 0;
+  let sendTxHttpCalls2 = 0;
+  const lTrader2 = createLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+    now: () => clock,
+    monoNow: () => mono,
+    signer: lSigner,
+    privateStream: lPriv,
+    wsWaitMs: 30,
+    wsSendTx: true,
+    fetchImpl: async url => {
+      if (url.includes('/nextNonce')) { nextNonceCalls++; mono += 10; return json({ code: 200, nonce: 60 + nextNonceCalls }); }
+      if (url.includes('/sendTx')) { sendTxHttpCalls2++; mono += 22; return json({ code: 200 }); }
+      return json({ code: 200, orders: [] });
+    },
+  });
+  const lq1 = lTrader2.place(order(M7, 8205, { beforeSend: () => { mono += 6; } }), signalFor);
+  const lq2 = lTrader2.place(order(M7, 8206, { beforeSend: () => { mono += 5; throw new Error('限价已过'); } }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  const txq1 = JSON.parse(lSock.sent.at(-1)!) as { data: { id: string } };
+  mono += 15;
+  lSock.push({ type: 'jsonapi/sendtx', id: txq1.data.id, code: 200 });
+  await new Promise(resolve => setImmediate(resolve));
+  mono += 45;
+  lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 15, client_order_index: 8205, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+  const rQ1 = await lq1;
+  assert.equal(rQ1.kind, 'done');
+  assert.deepEqual([rQ1.prepMs, rQ1.httpMs, rQ1.totalMs], [20, 15, 80]);
+  const rQ2 = await lq2;
+  assert.equal(rQ2.kind, 'done');
+  assert.match(rQ2.note, /^没有发出：/);
+  // 等待 lq1(80) + 自身签名(4) + beforeSend(5) = 89
+  assert.deepEqual([rQ2.prepMs, rQ2.totalMs], [89, 89]);
+  assert.equal(nextNonceCalls, 1);
+
+  // 因 rQ2 cancelUnsent 将 nonce 置空，下一笔须重新请求 nextNonce(10)
+  const lq3 = lTrader2.place(order(M7, 8207), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  const txq3 = JSON.parse(lSock.sent.at(-1)!) as { data: { id: string } };
+  mono += 15;
+  lSock.push({ type: 'jsonapi/sendtx', id: txq3.data.id, code: 200 });
+  await new Promise(resolve => setImmediate(resolve));
+  mono += 10;
+  lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 16, client_order_index: 8207, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
+  const rQ3 = await lq3;
+  assert.equal(rQ3.kind, 'done');
+  assert.equal(nextNonceCalls, 2);
+  assert.equal(sendTxHttpCalls2, 0);
+  assert.deepEqual([rQ3.prepMs, rQ3.httpMs, rQ3.totalMs], [14, 15, 39]);
 });

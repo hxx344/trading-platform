@@ -1145,6 +1145,13 @@ test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/tota
       origTx(work);
     };
 
+    let placeMode: 'done' | 'unknownWithTimings' | 'throw' = 'done';
+    let holdWarm = false;
+    let enteredWarm = () => {};
+    let warmEntered = new Promise<void>(resolve => { enteredWarm = resolve; });
+    let releaseWarm = () => {};
+    let warmGate = new Promise<void>(resolve => { releaseWarm = resolve; });
+
     const bencher = createOrderBencher({
       store,
       keys,
@@ -1159,11 +1166,24 @@ test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/tota
       }) as typeof fetch,
       trader: () => ({
         async warm() {
+          if (holdWarm) {
+            enteredWarm();
+            await warmGate;
+            return;
+          }
           await new Promise(resolve => setTimeout(resolve, 10));
           mono += 35;
         },
         async place(order) {
           order.beforeSend?.();
+          if (placeMode === 'throw') {
+            mono += 12;
+            throw new Error('socket fail');
+          }
+          if (placeMode === 'unknownWithTimings') {
+            mono += 60;
+            return { kind: 'unknown', reason: 'HTTP 504', prepMs: 4, totalMs: 60 };
+          }
           mono += 40;
           return {
             kind: 'done',
@@ -1209,6 +1229,44 @@ test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/tota
     assert.equal(run.summary.prepMs?.p50, 8);
     assert.equal(run.summary.httpMs?.p50, 37);
     assert.equal(run.summary.totalMs?.p50, 45);
+
+    // 3. unknown 带计时时：prepMs/totalMs 叠加 prePlaceMs=5，httpMs 为 null 且不混入成功分布
+    placeMode = 'unknownWithTimings';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500, offsetBps: 300 });
+    const unkView1 = await waitDone(() => bencher.view());
+    const unkRun1 = unkView1.history[0]!;
+    assert.equal(unkRun1.status, 'aborted');
+    assert.equal(unkRun1.probes.length, 1);
+    assert.equal(unkRun1.probes[0]!.prepMs, 9);
+    assert.equal(unkRun1.probes[0]!.httpMs, null);
+    assert.equal(unkRun1.probes[0]!.totalMs, 65);
+    assert.equal(unkRun1.summary.unknownCount, 1);
+    assert.equal(unkRun1.summary.prepMs, null);
+    assert.equal(unkRun1.summary.totalMs, null);
+    await bencher.settle({ ...unkView1.pending[0]!, confirm: String(unkView1.pending[0]!.clientId) });
+
+    // 4. trader.place 抛错（无 prepMs/totalMs）：prepMs 为 null、totalMs 含落盘 prePlaceMs(5) + 异常耗时(12) = 17
+    placeMode = 'throw';
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500, offsetBps: 300 });
+    const unkView2 = await waitDone(() => bencher.view());
+    const unkRun2 = unkView2.history[0]!;
+    assert.equal(unkRun2.status, 'aborted');
+    assert.equal(unkRun2.probes.length, 1);
+    assert.equal(unkRun2.probes[0]!.prepMs, null);
+    assert.equal(unkRun2.probes[0]!.httpMs, null);
+    assert.equal(unkRun2.probes[0]!.totalMs, 17);
+    await bencher.settle({ ...unkView2.pending[0]!, confirm: String(unkView2.pending[0]!.clientId) });
+
+    // 5. setup 阶段被中止时 setupMs 保持 null
+    holdWarm = true;
+    const setupAborted = bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500, offsetBps: 300 });
+    await warmEntered;
+    bencher.stop({ runId: setupAborted.active!.id });
+    releaseWarm();
+    const abortedView = await waitDone(() => bencher.view());
+    assert.equal(abortedView.history[0]!.status, 'stopped');
+    assert.equal(abortedView.history[0]!.setupMs, null);
+    assert.equal(abortedView.history[0]!.probes.length, 0);
   } finally {
     ac.abort();
     store.close();

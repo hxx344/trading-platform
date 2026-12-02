@@ -2917,7 +2917,7 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   assert.deepEqual([pos1.orders![0]!.prepMs, pos1.orders![0]!.httpMs, pos1.orders![0]!.totalMs], [8, 60, 68]);
   assert.deepEqual([pos1.orders![1]!.prepMs, pos1.orders![1]!.httpMs, pos1.orders![1]!.totalMs], [7, 48, 55]);
 
-  // 2) 同所 placeBatch：双腿并发平仓（xyz + entropy 共用 HL 凭据）各自加上 prePlaceMs=5
+  // 2) 同所 placeBatch：双腿并发开仓（parallel_ioc，xyz + entropy 共用 HL 凭据）各自加上 prePlaceMs=5
   const h2 = harness(t), s2 = h2.s;
   const origSaveIntent2 = h2.store.saveLiveIntent.bind(h2.store);
   (h2.store as { saveLiveIntent: typeof origSaveIntent2 }).saveLiveIntent = (k, r, p, at) => {
@@ -2927,12 +2927,23 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   const XYZ_PAIR = pairOf(leg('xyz', 'NVDA', 2), leg('entropy', 'NVDA', 3));
   s2.pairs.set(XYZ_PAIR.key, XYZ_PAIR);
   s2.quotes.set('xyz:NVDA', { bid: 100.29, ask: 100.31 });
+  let batchSeq = 0;
   const batchTrader: VenueTrader = {
     async place() { return assert.fail('同所双腿应走 placeBatch'); },
     async placeBatch(orders) {
-      return orders.map(() => ({ kind: 'done' as const, filledQty: 1, avgPrice: 100.1, note: '成交', ackAt: s2.clock, confirmAt: s2.clock, confirmSource: 'sync' as const, prepMs: 2, httpMs: 70, totalMs: 72 }));
+      batchSeq++;
+      if (batchSeq === 1) {
+        return orders.map(() => ({ kind: 'done' as const, filledQty: 1, avgPrice: 100.1, note: '成交', ackAt: s2.clock, confirmAt: s2.clock, confirmSource: 'sync' as const, prepMs: 2, httpMs: 70, totalMs: 72 }));
+      }
+      // 并发平仓时第 1 腿同步成交、第 2 腿返回 unknown，交由 resolvePending 补录
+      return [
+        { kind: 'done' as const, filledQty: 1, avgPrice: 100.1, note: '成交', ackAt: s2.clock, confirmAt: s2.clock, confirmSource: 'sync' as const, prepMs: 2, httpMs: 70, totalMs: 72 },
+        { kind: 'unknown' as const, reason: 'WS 断线' },
+      ];
     },
-    async resolve() { return absent(); },
+    async resolve() {
+      return { kind: 'done', filledQty: 1, avgPrice: 100.1, note: '查单成交', confirmAt: s2.clock, confirmSource: 'rest' };
+    },
   };
   const live2 = createLiveTrader({
     store: h2.store, stopped: () => s2.stopped, now: () => s2.clock, monoNow: () => mono, log: line => s2.logs.push(line),
@@ -2953,5 +2964,32 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   assert.deepEqual(pos2.orders!.map(o => [o.prepMs, o.httpMs, o.totalMs]), [
     [7, 70, 77],
     [7, 70, 77],
+  ]);
+
+  // 并发平仓部分 unknown + resolvePending 补录：同步腿含 prePlaceMs=5，查单补录腿不叠加（保持 undefined）
+  await h2.closeSignal(live2, XYZ_PAIR, 'revert');
+  assert.equal(h2.position(live2, XYZ_PAIR).orders?.length, 3);
+  await h2.step(live2, UNKNOWN_FIRST_MS);
+  const closed2 = h2.trades(live2)[0]!;
+  assert.equal(closed2.orders?.length, 4);
+  assert.deepEqual([closed2.orders![2]!.role, closed2.orders![2]!.prepMs, closed2.orders![2]!.httpMs, closed2.orders![2]!.totalMs], ['closeA', 7, 70, 77]);
+  assert.deepEqual([closed2.orders![3]!.role, closed2.orders![3]!.confirmSource, closed2.orders![3]!.prepMs, closed2.orders![3]!.totalMs], ['closeB', 'rest', undefined, undefined]);
+
+  // 3) LiveDeps 未传 monoNow 时 prePlaceMs = 0：outcome 字段原样透传不引入假耗时
+  const h3 = harness(t), s3 = h3.s;
+  const origSaveIntent3 = h3.store.saveLiveIntent.bind(h3.store);
+  (h3.store as { saveLiveIntent: typeof origSaveIntent3 }).saveLiveIntent = (k, r, p, at) => {
+    mono += 11;
+    origSaveIntent3(k, r, p, at);
+  };
+  s3.realTrader.lighter = singleTraders.lighter;
+  s3.realTrader.entropy = singleTraders.entropy;
+  const live3 = h3.boot();
+  h3.enable(live3, [NVDA]);
+  await h3.open(live3, NVDA);
+  const pos3 = h3.position(live3, NVDA);
+  assert.deepEqual(pos3.orders!.map(o => [o.venue, o.prepMs, o.httpMs, o.totalMs]), [
+    ['lighter', 2, 48, 50],
+    ['entropy', 3, 60, 63],
   ]);
 });

@@ -273,8 +273,8 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                 </td>
                 <td data-label="配对名义 / 浮盈亏">
                   {pair.crossSettlement ? <div className="native-cell-stack">
-                    <span>多 {formatNativeMoney(pair.long.matchedNotional)} {pair.long.quoteCurrency} · <em className={polarity(pair.long.matchedUnrealizedPnl)}>{formatNativeMoney(pair.long.matchedUnrealizedPnl, true)}</em></span>
-                    <small>空 {formatNativeMoney(pair.short.matchedNotional)} {pair.short.quoteCurrency} · <em className={polarity(pair.short.matchedUnrealizedPnl)}>{formatNativeMoney(pair.short.matchedUnrealizedPnl, true)}</em></small>
+                    <span>多 {moneyWithCurrency(pair.long.matchedNotional, pair.long.quoteCurrency)} · <em className={polarity(pair.long.matchedUnrealizedPnl)}>{formatNativeMoney(pair.long.matchedUnrealizedPnl, true)}</em></span>
+                    <small>空 {moneyWithCurrency(pair.short.matchedNotional, pair.short.quoteCurrency)} · <em className={polarity(pair.short.matchedUnrealizedPnl)}>{formatNativeMoney(pair.short.matchedUnrealizedPnl, true)}</em></small>
                   </div> : <div className="native-cell-stack">
                     <span>{moneyWithCurrency(pair.notional, pair.quoteCurrency)}</span>
                     <small className={polarity(pair.unrealizedPnl)}>{moneyWithCurrency(pair.unrealizedPnl, pair.quoteCurrency, true)}</small>

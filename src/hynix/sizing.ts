@@ -1,7 +1,8 @@
 // SK hynix sizing and premium (docs/hynix.md section 2). The ADR (SKHYUSDT) and the ordinary share (SKHYNIXUSDT) hedge
 // equal USDT notional, not equal units: one ordinary share is ten ADRs. Exact decimals throughout, as in decimal.ts.
-import { floorToStep, fromUnits, units } from '../decimal.ts';
+import { fromUnits, units } from '../decimal.ts';
 import type { Instrument } from '../contracts.ts';
+export { proportionalHedge, splitSteps } from '../legs/sizing.ts';
 
 const SCALE = 10n ** 18n;
 /** ADRs per ordinary share. */
@@ -38,25 +39,4 @@ export function premiumPercent(adr: string, ordinary: string): string | null {
 export function comparePremium(adr: string, ordinary: string, threshold: string): -1 | 0 | 1 {
   const left = units(adr) * HYNIX_RATIO * 100n * SCALE, right = (units(threshold) + 100n * SCALE) * units(ordinary);
   return left > right ? 1 : left < right ? -1 : 0;
-}
-
-/**
- * The hedge for a lead fill in the planned proportion: hedge plan × lead filled ÷ lead plan, floored to the hedge step. The
- * executor hedges and settles hynix jobs by this, and the batch plan sizes each batch's hedge by it (docs/hynix.md 2, 7.2).
- */
-export function proportionalHedge(hedgePlanned: string, leadPlanned: string, leadFilled: string, hedgeStep: string): string {
-  return floorToStep(fromUnits(units(hedgePlanned) * units(leadFilled) / units(leadPlanned)), hedgeStep);
-}
-
-/**
- * A quantity split into count parts on its step, as the workbench's splitQuantity: whole steps spread evenly, the steps
- * left over one each to the first parts. Null when the quantity is not a whole number of steps or has fewer steps than parts.
- */
-export function splitSteps(quantity: string, count: number, step: string): string[] | null {
-  const unit = units(step), total = units(quantity), parts = BigInt(count);
-  if (unit <= 0n || parts <= 0n || total % unit !== 0n) return null;
-  const lots = total / unit;
-  if (lots < parts) return null;
-  const base = lots / parts, extra = lots % parts;
-  return Array.from({ length: count }, (_, index) => fromUnits((base + (BigInt(index) < extra ? 1n : 0n)) * unit));
 }

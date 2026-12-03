@@ -189,6 +189,21 @@ test('海力士四腿：每腿相同名义金额，两个交易所各按比例�
   assert.deepEqual(views.map(view => [view.market, view.preset, view.status]), [['hynix', 'same-exchange', 'completed'], ['hynix', 'same-exchange', 'completed']]);
 }));
 
+test('四腿严格分批：任一交易所无法按步长拆分时整体拒绝', () => withHarness(async h => {
+  let sends = 0;
+  for (const venue of [h.binance, h.bybit]) {
+    const place = venue.place.bind(venue);
+    venue.place = (...args) => { sends++; return place(...args); };
+  }
+  const intent = { ...fourIntent({ barrels: '0.4' }), batches: { count: 5, intervalMs: 0 } };
+  await assert.rejects(h.ex.previewFourLeg(intent, SESSION), (error: unknown) =>
+    error instanceof ContractError && error.status === 400 && error.code === 'batch_size' && /^Bybit：/.test(error.message));
+  const previews = h.store.db.prepare('SELECT COUNT(*) AS count FROM previews').get() as { count: number };
+  assert.equal(previews.count, 0);
+  assert.equal(jobCount(h), 0);
+  assert.equal(sends, 0);
+}));
+
 test('四腿锁冲突：预览后另一交易所的合约被别的任务占用，确认整体拒绝，一个任务也不建、不留锁', () => withHarness(async h => {
   const preview = await h.ex.previewFourLeg(fourIntent(), SESSION);
   const other = await previewAndConfirm(h, { market: 'oil', preset: 'same-exchange', action: 'open', timeoutMs: 60_000, legs: [leg('bybit', 'CLUSDT', 'long', { barrels: '1' }), leg('bybit', 'BZUSDT', 'short', { barrels: '1' })] });

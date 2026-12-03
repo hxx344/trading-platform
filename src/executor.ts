@@ -5,20 +5,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from './decimal.ts';
 import {
   ContractError, HEDGE_CHASE_TIMEOUT_MS, GOLD_SYMBOL, HYNIX_SYMBOLS, MAX_SLIPPAGE_BPS, UUID, marketOfSymbols, MARKET_SYMBOLS, OIL_SYMBOLS, VENUES, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
-  type AccountBinding, type BatchIntent, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type TransferConfig, type Venue,
+  type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type TransferConfig, type Venue,
 } from './contracts.ts';
 import {
   STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, strategyRequestOf, supportsChase,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyIdentity, type StrategyReport, type StrategyStatus, type TransferConnector, type VenueConnector,
 } from './connector.ts';
 import type { Store } from './store.ts';
-import { nearestBarrels, quantityForBarrels, splitBarrels } from './barrels.ts';
+import { nearestBarrels, quantityForBarrels } from './barrels.ts';
 import { createNativeRules } from './native-spread/rules.ts';
 import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativeTicket } from './native-spread/model.ts';
 import { createNativePortfolio, emptyNativePortfolioView } from './native-spread/portfolio.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from './four-leg-fill.ts';
-import { midOf, proportionalHedge, quantityForNotional, splitSteps } from './hynix/sizing.ts';
+import { midOf, quantityForNotional } from './hynix/sizing.ts';
 import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './hynix/balance.ts';
+import { fitBatches } from './legs/preview-batches.ts';
+import { proportionalHedge } from './legs/sizing.ts';
 import { createTransfers, type PairRecord, type TransferDeps } from './transfer.ts';
 import { DEFAULT_ADL_BUDGETS, createAdl, type Adl, type AdlBudgets } from './adl.ts';
 import type { AdlConnector } from './adl-contracts.ts';
@@ -887,59 +889,6 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   }
 
   /**
-   * The batches of a plan, or null for one batch. A close asked to fit (the spread rules', docs/hynix.md 8.2) takes the most
-   * batches its quantities split into, down to one; anything else refuses a count that does not split.
-   */
-  function fitBatches(legs: [PlannedLeg, PlannedLeg], asked: BatchIntent, quotes: readonly Quote[], action: Action): string[] | null {
-    if (!asked.fit) return planBatches(legs, asked.count, quotes, action);
-    for (let count = asked.count; count > 1; count--) {
-      try { return planBatches(legs, count, quotes, action); }
-      catch (error) { if (!(error instanceof ContractError) || error.code !== 'batch_size') throw error; }
-    }
-    return null;
-  }
-  /** Lead quantity of each batch. Every batch is checked as an order on both legs, so no batch is refused at send for its size. */
-  function planBatches(legs: [PlannedLeg, PlannedLeg], count: number, quotes: readonly Quote[], action: Action): string[] {
-    // Hynix and gold-oil legs differ in units and hedge in the planned proportion; only oil splits by barrels.
-    if (marketOfJob({ legs }) !== 'oil') return planHynixBatches(legs, count, quotes, action);
-    const barrels = exposure(legs[0].quantity, legs[0].instrument);
-    const parts = splitBarrels(barrels, count, legs.map(leg => leg.instrument)) ?? reject('batch_size', `${barrels} 桶分不成 ${count} 批：每批须是两腿共同桶数步长的整数倍`);
-    for (const part of parts) {
-      legs.forEach((leg, index) => {
-        const quantity = quantityForBarrels(part, leg.instrument) ?? reject('batch_size', `每批 ${part} 桶换算不成 ${VENUE_NAMES[leg.venue]} ${leg.symbol} 的整数步长`);
-        try { checkQuantity({ ...leg, quantity }, leg.instrument, quotes[index] as Quote, action); }
-        catch (error) {
-          if (error instanceof ContractError) reject('batch_size', `分 ${count} 批后每批约 ${part} 桶：${error.message}`);
-          throw error;
-        }
-      });
-    }
-    return parts.map(part => quantityForBarrels(part, legs[0].instrument) as string);
-  }
-  /**
-   * Hynix (docs/hynix.md 8.2): the lead split evenly on its own step; each batch's hedge is what the planned proportion adds
-   * for that batch's lead (the executor hedges cumulative lead fills by it), so a batch that fills in full is hedged exactly so.
-   */
-  function planHynixBatches(legs: [PlannedLeg, PlannedLeg], count: number, quotes: readonly Quote[], action: Action): string[] {
-    const [lead, hedge] = legs, step = lead.instrument.quantityStep;
-    const parts = splitSteps(lead.quantity, count, step) ?? reject('batch_size', `首腿 ${lead.quantity} 分不成 ${count} 批：每批至少一个数量步长 ${step}`);
-    let done = '0', hedged = '0';
-    parts.forEach((part, batch) => {
-      done = add(done, part);
-      const target = proportionalHedge(hedge.quantity, lead.quantity, done, hedge.instrument.quantityStep), hedgePart = sub(target, hedged);
-      hedged = target;
-      [part, hedgePart].forEach((quantity, index) => {
-        try { checkQuantity({ ...legs[index]!, quantity }, legs[index]!.instrument, quotes[index] as Quote, action); }
-        catch (error) {
-          if (error instanceof ContractError) reject('batch_size', `分 ${count} 批后第 ${batch + 1} 批首腿 ${part}、对冲腿 ${hedgePart}：${error.message}`);
-          throw error;
-        }
-      });
-    });
-    return parts;
-  }
-
-  /**
    * Notional of every opening job accepted so far, priced like at its preview. A job counts from its confirm on and is never
    * given back by fills, cancels or a close; only a job that ended without any order leaving this process (every operation
    * not-sent, or none) is left out. Jobs are never pruned, so the sum survives restarts and cap changes.
@@ -1078,7 +1027,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     // proportion.
     const [a, b] = legs.map(leg => units(exposure(leg.quantity, leg.instrument)));
     if (!byNotional && a !== b) reject('unbalanced', `两腿桶数不相等：${fromUnits(a)} 与 ${fromUnits(b)}`);
-    const batches = intent.batches ? fitBatches(legs, intent.batches, reads.map(read => read.quote), intent.action) : null;
+    const batches = intent.batches ? fitBatches(legs, intent.batches, reads.map(read => read.quote), intent.action, checkQuantity) : null;
     const bounded = intent.legs.some(leg => leg.priceBound !== undefined);
     const notional = jobNotional(legs);
     checkNotional(notional, intent.action);

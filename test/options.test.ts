@@ -67,6 +67,12 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
 }
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
 
+function optionReceiptRoutes(options: ReturnType<typeof optionsViews>) {
+  const tradeRequests = { options: optionsTradeRequests(options) };
+  // The domain worktree mounts the reader directly; the combined executor takes it through its common routes.
+  return { tradeRequests, moduleHttp: registerModuleHttp([tradeRequestStatusHttp(tradeRequests)]) };
+}
+
 test('期权：铁鹰开仓四腿全部成交，跟踪数量、成交明细与飞书消息齐全，同一请求编号幂等', async () => {
   const s = setup();
   try {
@@ -1233,8 +1239,10 @@ test('期权：接口未配置时 404；配置后可读状态、校验请求体�
   const h = createHarness();
   bindAccounts(h.ex);
   const options = optionsViews(s.engine);
-  const moduleHttp = registerModuleHttp([tradeRequestStatusHttp({ options: optionsTradeRequests(options) })]);
-  const servers = [createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001' }), createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001', views: { options }, moduleHttp })];
+  const servers = [
+    createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001' }),
+    createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001', views: { options }, ...optionReceiptRoutes(options) }),
+  ];
   try {
     const [plain, wired] = await Promise.all(servers.map(async server => {
       await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1491,9 +1499,8 @@ test('期权统一查询：主回执写入失败时原撤单仍在原库按编�
         s.store.close();
         reopened = openOptionsStore(file);
         const engine = s.make(reopened), options = optionsViews(engine);
-        const moduleHttp = registerModuleHttp([tradeRequestStatusHttp({ options: optionsTradeRequests(options) })]);
         const sessions = openSessionStore({ seed: [cookie, another] });
-        const running = server = createExecutorServer({ executor: h.ex, accessToken: 'options-test-token', sessions, views: { options }, moduleHttp });
+        const running = server = createExecutorServer({ executor: h.ex, accessToken: 'options-test-token', sessions, views: { options }, ...optionReceiptRoutes(options) });
         await new Promise<void>(resolve => running.listen(0, '127.0.0.1', resolve));
         const port = (running.address() as AddressInfo).port, base = `http://127.0.0.1:${port}`;
         const session = (token: string) => `${sessionCookieName(port)}=${token}`;

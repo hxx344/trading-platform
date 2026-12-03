@@ -1,5 +1,6 @@
 // 剥头皮实盘订单的延时、成交率与没对上原因的汇总（docs/dexspread.md 第 53 节）。
 // 纯函数：只读成交历史与在途持仓里的订单记录，不碰行情、库与状态机。
+import { IOC_MISS_TEXT } from './orders.ts';
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpOpenMiss, ScalpOrderRole } from './scalp-live.ts';
 
 /** 订单记录里 path 的采样间隔与最多格数（覆盖发单后 1.2 秒）。 */
@@ -40,7 +41,6 @@ export interface ScalpStatsView {
 }
 
 // 订单记录带结构化的 iocMiss 时以它为准；v0.167.0 之前的记录没有这一项，退回按回报文字判断。
-const IOC_MISS_TEXT = /could not immediately match/i;
 const isIocMiss = (order: ScalpLiveOrder): boolean => order.iocMiss === true || IOC_MISS_TEXT.test(typeof order.status === 'string' ? order.status : '');
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 

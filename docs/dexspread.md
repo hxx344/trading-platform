@@ -2061,7 +2061,7 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 
 - `GET /api/varlighter/scalp` 的应答多一段 `stats`，排在成交明细之前；`positions`、`trades` 里每笔订单多出撮合时刻与延时拆分（53.3）。页面本版不改。
 - 新发出的订单多记两项（53.2），旧订单没有这两项，统计时按缺失处理。零成交的开仓单以前随持仓一起丢弃、不留记录，本版起另存最近 100 笔，开仓的成交率才算得出来。
-- 只读 MCP 的 `varlighter(view="scalp")` 默认只带最近 15 笔成交明细（`trades` 0–50，0 只看汇总），可用 `symbol`（剥头皮配对键）只看一个配对；不传 `symbol` 时配对参数与候选只留已启用、有持仓、有成交或统计、被暂停或有连续失败计数的，其余只给个数（`configPairsOmitted`、`candidatesOmitted`）。成交明细排在最后；不传 `symbol` 时明细里的订单省略 `quotes` 与 `path`（在途持仓的订单保留），裁剪后仍接近 100 KiB 时从最旧的成交起少给（`tradesShown` 是实际笔数，`tradesTrimmedForSize` 是原本要给的笔数），应答保持是完整的 JSON。
+- 只读 MCP 的 `varlighter(view="scalp")` 默认只带最近 15 笔成交明细（`trades` 0–50，0 只看汇总），可用 `symbol`（剥头皮配对键）只看一个配对；不传 `symbol` 时配对参数与候选只留已启用、有持仓、有成交或统计、被暂停或有连续失败计数的，其余只给个数（`configPairsOmitted`、`candidatesOmitted`）。成交明细排在最后；不传 `symbol` 时明细里的订单省略 `quotes` 与 `path`（在途持仓的订单保留），裁剪后仍接近 100 KiB 时从最旧的成交起少给（`tradesShown` 是实际笔数，`tradesTrimmedForSize` 是原本要给的笔数）；成交以外的部分自己就超预算时（在途持仓攒了很多订单），先省略在途持仓订单的 `quotes` 与 `path`（`orderQuotesOmittedInPositions`），还超就每仓只留最近 5 条订单并给出 `ordersTotal`（`positionOrdersTrimmedForSize`）。参数、候选、事件与汇总本身不裁剪，它们单独超过 100 KiB 时应答仍会被截断（按当前规模远小于此）。
 
 ### 53.2 订单记录新增字段（[scalp-live.ts](../src/varlighter/scalp-live.ts)）
 
@@ -2074,7 +2074,7 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 
 ### 53.3 撮合时刻与汇总（[scalp-stats.ts](../src/varlighter/scalp-stats.ts) / [engine.ts](../src/varlighter/engine.ts)）
 
-- 撮合时刻不落库：读取时按订单自编号（`cloid`）到已同步的 Entropy 成交明细（`entropy_fills`，第 49 节）里取这笔单最早一条成交的交易所时间（专用查询 `entropyFirstFillTimes`：只取自编号与最早时间两列，从统计范围内最早的发单时刻起，最多 10000 个自编号），填进应答里订单的 `matchedAt`，并给出 `sendToMatchMs`（`matchedAt − sentAt`）与 `matchToAckMs`（`ackAt − matchedAt`）。成交明细在成交后约 8 秒、此后每 5 分钟同步一次，同步到之前这三项为 `null`；没成交的订单没有撮合时刻。
+- 撮合时刻不落库：读取时按订单自编号（`cloid`）到已同步的 Entropy 成交明细（`entropy_fills`，第 49 节）里取这笔单最早一条成交的交易所时间（专用查询 `entropyFirstFillTimes`：只取自编号与最早时间两列，从统计范围内最早的发单时刻往前留一分钟起，最多 10000 个自编号；留一分钟是因为起点是本机时刻而库里是交易所时刻，本机时钟偏快时最早几笔的成交会落在起点之前），填进应答里订单的 `matchedAt`，并给出 `sendToMatchMs`（`matchedAt − sentAt`）与 `matchToAckMs`（`ackAt − matchedAt`）。成交明细在成交后约 8 秒、此后每 5 分钟同步一次，同步到之前这三项为 `null`；没成交的订单没有撮合时刻。
 - `sendToMatchMs` 是交易所区块时间减本机时间，含两边时钟的偏差，本版不校正；`httpMs`（发单到回报）只用本机单调时钟，不受影响。
 - `stats.all` 与 `stats.byPair[配对键]` 按内存里全部成交历史（最多 200 笔）、在途持仓与另存的零成交开仓单统计，同一自编号只算一笔（反手成交会同时记在旧仓与新仓上，任一条有成交就按成交算）。`stats.openMisses` 给出计入的零成交开仓单笔数 `n` 与其中最早的发单时刻 `since`：v0.167.0 之前的零成交开仓单没有记录，且只留最近 100 笔，`since` 之前的开仓成交率偏高，比较开仓成交率时只看 `since` 之后的订单。
   - `orders`：发单数、成交数、IOC 没对上数、其他零成交数、成交率，以及按用途（开仓、反手、平仓）分的发单与成交数（用途认不出的订单只进合计）。
@@ -2093,5 +2093,6 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 
 ### 53.5 验证
 
-- `pnpm check`、`pnpm build:web`；`test/dex-scalp-stats.test.ts`（统计口径、同一自编号去重、缺字段的旧订单与脏数据、撮合时刻缺失、零成交开仓单）、`test/dex-scalp-live.test.ts`（零成交订单带 `iocMiss`、`quotes` 与 `path` 并另存、重启后恢复，回报后的写盘失败时零成交开仓单随积压状态在下一次写盘补写、期间不发新单，成交订单只带 `quotes`，回报不带时刻时不补记，行情历史抛错时订单照常入账；引擎视图按成交明细补出撮合时刻、`trades` 排在最后）、`test/mcp-readonly.test.ts`（`view=scalp` 的裁剪、`symbol` 过滤、按字节预算少给成交、旧版平台应答与参数校验）。测试在分支 CI 上运行。
+- `pnpm check`、`pnpm build:web`；`test/dex-scalp-stats.test.ts`（统计口径、同一自编号去重、缺字段的旧订单与脏数据、撮合时刻缺失、零成交开仓单）、`test/dex-scalp-live.test.ts`（零成交订单带 `iocMiss`、`quotes` 与 `path` 并另存、重启后恢复，回报后的写盘失败时零成交开仓单随积压状态在下一次写盘补写、期间不发新单，成交订单只带 `quotes`，回报不带时刻时不补记，行情历史抛错时订单照常入账；引擎视图按成交明细补出撮合时刻、`trades` 排在最后）、`test/mcp-readonly.test.ts`（`view=scalp` 的裁剪、`symbol` 过滤、按字节预算少给成交、在途持仓本身超预算时的两级收紧、旧版平台应答与参数校验）、`test/dex-entropy-cost.test.ts`（`entropyFirstFillTimes`：同一自编号取最早一条、限行数时留最新的自编号、排除没有自编号的行与别的账户）。测试在分支 CI 上运行。
+- 三轮独立审查与各次分支 CI 运行见 [reviews/2026-12-04-dexspread-scalp-latency-telemetry.md](reviews/2026-12-04-dexspread-scalp-latency-telemetry.md)。
 - 真实账户上新字段的取值、写入量与撮合时刻的时钟偏差待实测，登记在 [live-results.md](live-results.md)。

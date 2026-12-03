@@ -816,6 +816,39 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
   assert.deepEqual(single.paused, {});
   assert.deepEqual(single.cooldown, { [K2]: 1796283639000 });
 
+  // 成交以外的部分（在途持仓的订单）自己超预算：先省略其 quotes 与 path，还超就每仓只留最近 5 条；应答仍是完整的 JSON。
+  type Tight = Omit<Shown, 'positions'> & {
+    orderQuotesOmittedInPositions?: boolean; positionOrdersTrimmedForSize?: boolean;
+    positions: { id: string; ordersTotal?: number; orders: Record<string, unknown>[] }[];
+  };
+  const heavy = (count: number) => ({
+    ...scalpStub,
+    positions: Array.from({ length: count }, (_, p) => ({ id: `p-${p}`, pairKey: K1, orders: Array.from({ length: 40 }, (_, j) => orderOf(p * 100 + j)) })),
+  });
+  for (const [count, trades] of [[4, 15], [20, 15], [20, 0]] as const) {
+    const stub = heavy(count);
+    assert.ok(Buffer.byteLength(JSON.stringify({ ...stub, trades: [] })) > OUTPUT_MAX_BYTES, '在途持仓本身就大于 100 KiB');
+    const tightText = (await call(async () => stub, 'varlighter', { view: 'scalp', trades })).result!.content[0]!.text;
+    assert.doesNotMatch(tightText, /已截断/);
+    assert.ok(Buffer.byteLength(tightText) < OUTPUT_MAX_BYTES);
+    const tight = JSON.parse(tightText) as Tight;
+    assert.equal(tight.orderQuotesOmittedInPositions, true);
+    assert.equal(tight.positions.length, count, '持仓一个不少');
+    assert.equal(tight.positions.some(position => position.orders.some(order => 'quotes' in order || 'path' in order)), false);
+    assert.equal(tight.tradesTotal, 50);
+    assert.equal(Object.keys(tight).at(-1), 'trades');
+    if (trades > 0) assert.ok(tight.tradesShown <= trades && tight.trades.length === tight.tradesShown);
+    else { assert.equal(tight.tradesShown, 0); assert.equal(tight.tradesTrimmedForSize, undefined); }
+    if (count === 20) {
+      assert.equal(tight.positionOrdersTrimmedForSize, true);
+      assert.ok(tight.positions.every(position => position.ordersTotal === 40 && position.orders.length === 5));
+      assert.deepEqual(tight.positions[1]!.orders.map(order => order.clientId), [135, 136, 137, 138, 139].map(i => 35184372088832 + i), '留下的是最近 5 条');
+    }
+  }
+  // 没超预算时不动在途持仓，也不出现这两个标记。
+  assert.equal((parsed as unknown as Tight).orderQuotesOmittedInPositions, undefined);
+  assert.equal((parsed as unknown as Tight).positionOrdersTrimmedForSize, undefined);
+
   const none = projectScalpView(scalpStub, { trades: 0 }) as Shown;
   assert.deepEqual(none.trades, []);
   assert.equal(none.tradesTotal, 50);

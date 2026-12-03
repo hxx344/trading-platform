@@ -933,8 +933,10 @@ export interface ScalpLiveView {
   /** 订单带读取时补上的撮合时刻与延时拆分（matchedAt、sendToMatchMs、matchToAckMs），不落库。 */
   positions: (Omit<ScalpLivePosition, 'orders'> & { orders: ScalpTimedOrder[] })[];
   trades: (Omit<ScalpClosedTrade, 'orders'> & { orders: ScalpTimedOrder[] })[];
-  /** 成交历史（最多 200 笔）与在途持仓的订单延时、成交率与没对上原因汇总。 */
-  /** at 为这份汇总的计算时刻：汇总 10 秒内复用，最多比订单明细滞后 10 秒。 */
+  /**
+   * 成交历史（最多 200 笔）与在途持仓的订单延时、成交率与没对上原因汇总。
+   * at 为这份汇总的计算时刻：汇总 10 秒内复用，最多比订单明细滞后 10 秒。
+   */
   stats: ScalpStatsView & { at: number };
   todayNetUsd: number;
   totals: { trades: number; wins: number; netUsd: number };

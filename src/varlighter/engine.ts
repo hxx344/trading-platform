@@ -1196,11 +1196,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   // 查询与汇总都在交易所在的线程上同步执行，所以：查询只取两列并限行数，失败也按空结果缓存一个周期，汇总同样 10 秒内复用。
   const SCALP_MATCH_CACHE_MS = 10_000;
   const SCALP_MATCH_MAX_ORDERS = 10_000; // 成交历史 200 笔 × 每笔最多 40 条订单，再加在途持仓的余量
+  // 起点是本机发单时刻，库里是交易所成交时刻：本机时钟偏快时最早几笔的成交会落在起点之前，所以往前留一分钟。
+  const SCALP_MATCH_FROM_SLACK_MS = 60_000;
   let scalpMatchCache: { at: number; hash: string; from: number; byCloid: Map<string, number> } | null = null;
   let scalpStatsCache: { at: number; hash: string | null; value: ScalpStatsView } | null = null;
   const scalpCacheFresh = (at: number, time: number) => time >= at && time - at <= SCALP_MATCH_CACHE_MS;
-  function scalpMatchedAt(hash: string | null, from: number | null): (clientId: number) => number | null {
-    if (!hash || from === null) return () => null;
+  function scalpMatchedAt(hash: string | null, earliestSentAt: number | null): (clientId: number) => number | null {
+    if (!hash || earliestSentAt === null) return () => null;
+    const from = earliestSentAt - SCALP_MATCH_FROM_SLACK_MS;
     const time = now();
     let cache = scalpMatchCache;
     if (!cache || cache.hash !== hash || cache.from > from || !scalpCacheFresh(cache.at, time)) {

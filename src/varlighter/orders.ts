@@ -54,6 +54,8 @@ const EXCHANGE_URL = 'https://api.hyperliquid.xyz/exchange';
 const RESPONSE_LIMIT = 256 * 1024;
 /** 一笔单发出后过这么久就不可能再被执行：Lighter 的交易 10 分钟后过期，在那之前都可能被打包；Entropy 的请求是同步受理的，留一分钟。
  * 上层在这之后读账户、持仓上没有痕迹，才认定没有成交。 */
+/** Hyperliquid 系交易所对 IOC 到达时没有对手价的回报文字；发单侧与剥头皮统计共用这一份。 */
+export const IOC_MISS_TEXT = /could not immediately match/i;
 export const ORDER_EXPIRY_MS = { entropy: 60_000, xyz: 60_000, lighter: 11 * 60_000, rh: 11 * 60_000 } as const;
 const LIGHTER_FIRST_POLL_MS = 320, LIGHTER_POLL_TRIES = 10, LIGHTER_POLL_MS = 200, LIGHTER_WS_WAIT_MS = 1_500;
 export const AUTH_TTL_SEC = 3600, AUTH_RENEW_MS = 50 * 60_000;
@@ -195,7 +197,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     if (typeof item.error === 'string') {
       const outcome = done(0, null, `未成交：${scrub(item.error)}`, meta);
       // 单笔 error 里既有 IOC 没对上，也有保证金不足、最小金额、价格带等拒单；只把前者标出来，其余按拒单对待。
-      return /could not immediately match/i.test(item.error) ? { ...outcome, iocMiss: true } : outcome;
+      return IOC_MISS_TEXT.test(item.error) ? { ...outcome, iocMiss: true } : outcome;
     }
     if (isRecord(item.filled)) {
       const size = numberOf(item.filled.totalSz), price = numberOf(item.filled.avgPx);

@@ -9,8 +9,11 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
-import { UNWIND_DB_FILE } from '../src/aster/unwind-store.ts';
+import { UNWIND_DB_FILE, commandDigest, openUnwindStore } from '../src/aster/unwind-store.ts';
+import { createControl } from '../src/control/main.ts';
 import { DATABASE_FILES } from '../src/data-dir.ts';
+import { createVarLighterModule } from '../src/dex/modules.ts';
+import { DEX_COMMAND_PATH } from '../src/dex/trade-commands.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import { tokenDigest, type DexTokenPush } from '../src/dex/protocol.ts';
 import type { DexPageRequest } from '../src/dex/ipc.ts';
@@ -36,6 +39,8 @@ import { optionsSwitchBlockers } from '../src/service/options.ts';
 import { varScreenerHttp } from '../src/service/var-screener.ts';
 import { ContractError } from '../src/contracts.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
+import { executorSessionId } from '../src/sessions.ts';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath, type TradeRequestStatus } from '../src/trade-request.ts';
 import { openStore } from '../src/store.ts';
 import type { ShellView } from '../src/shell-view.ts';
 import { createHarness } from './harness.ts';
@@ -799,3 +804,129 @@ for (const enabled of [true, false]) {
     assert.equal(observers.varDirectory?.listingDetail('MCD') ?? null, null);
   });
 }
+
+test('生产回执：control 经执行器到 DEX，独立域按原登录会话和编号查询', { timeout: 20_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-trade-request-wiring-'));
+  const release = join(dir, 'release'), data = join(dir, 'data'), dexData = join(dir, 'dex');
+  const socket = (name: string) => process.platform === 'win32' ? '\\\\.\\pipe\\' + basename(dir) + '-' + name : join(dir, name + '.sock');
+  const executionSocket = socket('executor'), dexSocket = socket('dex');
+  mkdirSync(join(release, 'web', 'dist'), { recursive: true });
+  writeFileSync(join(release, 'web', 'dist', 'index.html'), '<title>控制面回执测试</title>');
+  writeFileSync(join(release, 'VERSION'), 'v0.166.2 0123456789ab\n');
+  mkdirSync(dexData);
+  const service = serviceOptions(data);
+  const dexModule = createVarLighterModule('dex', dexData, {
+    fetchImpl: (async () => { throw new Error('测试禁止访问外部场所'); }) as typeof fetch,
+    connect: () => { throw new Error('测试禁止访问外部场所'); },
+  }, () => {}, Date.now);
+  let submitted = 0, dropResponse = true;
+  const reads: DexPageRequest[] = [];
+  const dex = createDexServer({ ...dexModule.handlers, crash: () => null, async trade(request) {
+    const answer = await dexModule.handlers.trade(request);
+    if (request.method === 'GET') reads.push(request);
+    else {
+      submitted++;
+      if (dropResponse) {
+        dropResponse = false;
+        throw new Error('模拟 DEX 写入后掉答');
+      }
+    }
+    return answer;
+  } }, 'test-wiring');
+  const control = createControl({ current: release, socketPath: executionSocket });
+  let run: ReturnType<typeof runExecutor> | undefined;
+  t.after(async () => {
+    try {
+      if (run) { await run.shutdown(); await run.done; }
+      if (control.server.listening) {
+        control.close();
+        const closed = once(control.server, 'close');
+        control.server.close();
+        control.server.closeAllConnections();
+        await closed;
+      }
+    } finally {
+      if (dex.server.listening) {
+        const closed = once(dex.server, 'close');
+        dex.close();
+        await closed;
+      }
+      await dexModule.run({ stopped: () => true, pause: async () => {} });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  await Promise.all([once(dex.server.listen(dexSocket), 'listening'), once(control.server.listen(0, '127.0.0.1'), 'listening')]);
+  const port = (control.server.address() as AddressInfo).port;
+  const startService = await loadService();
+  run = await startService({ ...service, port, socketPath: executionSocket, dexSocketPath: dexSocket });
+  const { link, cookie } = await serviceLogin(data);
+  const other = (await serviceLogin(data)).cookie;
+  assert.notEqual(other, cookie);
+  const get = (path: string, identity: Record<string, string> = { cookie }) =>
+    fetch(new URL(path, link), { headers: { connection: 'close', ...identity } });
+  const post = (path: string, body: unknown, identity: Record<string, string> = { cookie }) => fetch(new URL(path, link), {
+    method: 'POST', headers: { connection: 'close', 'x-pa-executor': '1', 'content-type': 'application/json', ...identity }, body: JSON.stringify(body),
+  });
+  const statusPath = (domain: string, operation: string, requestId: string) =>
+    TRADE_REQUEST_STATUS_PATH + '?' + new URLSearchParams({ domain, operation, requestId });
+
+  const dexId = randomUUID(), command = { requestId: dexId, input: { revision: 0, global: { paused: true } } };
+  const dexStatus = statusPath('dex', 'settings', dexId);
+  await assert.rejects(post('/api/varlighter/' + DEX_COMMAND_PATH + 'settings', command));
+  assert.equal(submitted, 1);
+  const found = await get(dexStatus);
+  assert.equal(found.status, 200);
+  assert.equal(found.headers.get('cache-control'), 'no-store');
+  const answer = await found.json() as TradeRequestStatus;
+  assert.equal(answer.state, 'accepted');
+  if (answer.state === 'accepted') assert.equal(answer.receipt.reference.kind, 'settings-revision');
+  assert.deepEqual(reads[0]?.query, [['operation', 'settings'], ['requestId', dexId]]);
+  const session = executorSessionId(cookie.slice(cookie.indexOf('=') + 1));
+  assert.equal(reads[0]?.tradeSubject, session);
+  assert.deepEqual(await (await get(dexStatus, { cookie: other })).json(), {
+    domain: 'dex', operation: 'settings', requestId: dexId, version: 1, state: 'unknown',
+  });
+  assert.notEqual(reads[1]?.tradeSubject, session);
+  assert.equal(submitted, 1, '掉答后的查询不向 DEX 重发命令');
+
+  const unwindId = randomUUID(), taskId = randomUUID(), acceptedAt = Date.now();
+  const unwind = openUnwindStore(data);
+  try {
+    unwind.tx(() => unwind.saveCommand({ requestId: unwindId, kind: 'pause', digest: 'fixture-only',
+      sessionDigest: commandDigest(session), taskId, acceptedAt, responseJson: '{}' }));
+  } finally { unwind.close(); }
+  const unwindStatus = statusPath('aster-gtx', 'pause', unwindId);
+  assert.deepEqual(await (await get(unwindStatus)).json(), {
+    domain: 'aster-gtx', operation: 'pause', requestId: unwindId, version: 1, state: 'accepted',
+    receipt: { acceptedAt, reference: { kind: 'aster-unwind-task', id: taskId } }, result: { state: 'unavailable' },
+  });
+  for (const [path, identity] of [[unwindStatus, { cookie: other }], [statusPath('aster-gtx', 'resume', unwindId), { cookie }]] as const) {
+    assert.equal((await (await get(path, identity)).json() as TradeRequestStatus).state, 'unknown');
+  }
+  const token = await (await post('/api/read-token/generate', { name: 'trade-wiring-readonly', scopes: ['public', 'system', 'portfolio'] })).json() as { token: string };
+  const calls = reads.length;
+  for (const path of [dexStatus, unwindStatus]) {
+    assert.equal((await get(path, {})).status, 401);
+    assert.equal((await get(path, { authorization: 'Bearer ' + token.token })).status, 403);
+  }
+  assert.equal(reads.length, calls, '只读令牌和未登录请求不会抵达 DEX');
+
+  for (const [domain, operation] of [['options', 'task-start'], ['crossex', 'confirm'], ['ondo', 'start'], ['mev', 'deploy']] as const) {
+    const id = randomUUID();
+    const noop = await get(statusPath(domain, operation, id));
+    const state = domain === 'mev' ? 'unknown' : 'unavailable';
+    assert.equal(noop.status, domain === 'mev' ? 200 : 503, domain);
+    assert.deepEqual(await noop.json(), { domain, operation, requestId: id, version: 1, state });
+    const otherOperation = await get(statusPath(domain, 'unregistered-operation', id));
+    assert.equal(otherOperation.status, 400, domain);
+  }
+  assert.equal((await get('/api/trade-requests/v0/status')).status, 404);
+  assert.equal((await post(tradeRequestWritePath('/api/crossex/settings'), { requestId: randomUUID() })).status, 404);
+
+  const dexClosed = once(dex.server, 'close');
+  dex.close();
+  await dexClosed;
+  const offlineAnswer = await get(dexStatus);
+  assert.equal(offlineAnswer.status, 503);
+  assert.equal((await offlineAnswer.json() as TradeRequestStatus).state, 'unavailable');
+});

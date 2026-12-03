@@ -65,6 +65,8 @@ import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
 import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
+import { dexTradeRequestReader } from '../dex/http.ts';
+import { independentTradeRequestReaders } from './independent-trade-requests.ts';
 import { asterLedgerModule, asterUnwindModule } from '../aster/module.ts';
 import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
@@ -749,7 +751,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
-    tradeRequests: { 'oil-rules': oilRules?.tradeRequests },
+    tradeRequests: {
+      ...independentTradeRequestReaders({ unwind: asterUnwind.views, options: options?.views, crossex: crossex?.views,
+        ondo: ondo?.views, mev: mev.views }),
+      dex: dexTradeRequestReader(dex?.forward),
+      'oil-rules': oilRules?.tradeRequests,
+    },
     shell: boundModules.shell,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
     views: {

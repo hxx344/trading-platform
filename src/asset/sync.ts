@@ -42,7 +42,7 @@ import {
   hashLighterIndex, hashRhIndex, nextRowAllocation, pruneDexSpreadOnConnect, readDedupIdentities, readDexSpreadState,
   readStoredSetting, updateDedupIdentity, type DexSpreadStoredAccount, type DexSpreadStoredState, type DexVenue,
 } from './dex-spread.ts';
-// store.ts imports this module too; the cycle is safe, nothing is called while the modules load.
+// The ledger is read through ledger-read.ts, so this module does not load the store that calls it.
 import { currentLedger } from './ledger-read.ts';
 import { parseConnection, type AsterAccountInput, type ConnectionExchange, type Credentials } from './validation.ts';
 import { mapConcurrent, settleIndependent } from './sources/concurrency.ts';

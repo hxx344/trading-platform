@@ -143,9 +143,13 @@ test('跨模块引用：资产账本查询、链上套利的资产端接口、�
   ]);
   assert.ok(!reachable('src/market/options-data.ts').has('src/options/client.ts'));
   // The account stream owns the listen key. The depth stream only shares the socket shape.
-  checkBaseline(runtimeEdges('src/aster/', 'src/service/'), []);
   assert.ok(source.get('src/aster/depth-stream.ts')!.types.has('src/aster/socket.ts'));
-  assert.ok(!source.get('src/aster/depth-stream.ts')!.types.has('src/service/stream.ts'));
+  const asterToService: string[] = [];
+  for (const [file, deps] of source) {
+    if (!file.startsWith('src/aster/')) continue;
+    for (const target of [...deps.values, ...deps.dynamic, ...deps.types]) if (target.startsWith('src/service/')) asterToService.push(file + ' -> ' + target);
+  }
+  checkBaseline(asterToService, []);
 });
 
 test('扫描语义：声明级类型、内联类型、重导出、动态导入与跨线程入口', () => {

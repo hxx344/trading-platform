@@ -9,7 +9,6 @@ interface NativeRulePlanLeg {
   credentialVersion: number;
   accountMode: string;
   instrument: { contractSize: string };
-  quote: Pick<Quote, 'connectionGeneration'>;
 }
 
 export interface NativeRulePreview {
@@ -17,6 +16,8 @@ export interface NativeRulePreview {
   intent: { native?: NativeTicket };
   legs: readonly [NativeRulePlanLeg, NativeRulePlanLeg];
   notional: string;
+  /** Actual quote inputs to the internal preview. Continuous opening requires both legs. */
+  quoteEvidence?: NativeRuleBooks;
 }
 
 interface NativeRuleResult {
@@ -40,9 +41,11 @@ export type NativeRuleBooks = readonly [Quote, Quote];
 
 export interface NativeRuleHooks extends NativeRuleExecution {
   now(): number;
+  /** Elapsed milliseconds. The production default is performance.now(). */
+  monotonicNow?(): number;
   fence<T>(work: () => T): T;
   books(pair: NativePair, quantity: string): Promise<NativeRuleBooks>;
-  /** Same whole-pair and connection checks used by books. Required to enable continuous opening. */
+  /** Whole-pair and connection checks with wall-clock freshness. Required for continuous opening. */
   checkBooks?(books: NativeRuleBooks): { at: number; validUntil: number };
 }
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import type { VenueConnector } from '../src/connector.ts';
-import { checkQuoteFresh, reject, type Confirm } from '../src/contracts.ts';
+import { checkQuoteFresh, reject, type Confirm, type Quote } from '../src/contracts.ts';
 import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
 import type { NativeOpenStrategyId, NativeTicket } from '../src/native-contracts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
@@ -15,6 +15,9 @@ const confirm = (previewId: string): Confirm => ({ previewId, requestId: randomU
 interface Controls {
   restart(): void;
   pause(): void;
+  nextPollDelayMs(elapsedMs: number): number;
+  monotonicAt: number;
+  rewriteQuote?: (quote: Quote, preview: boolean) => Quote;
   afterPreview?: () => void;
   receipt: 'known' | 'recovered' | 'missing';
   submitted: { command: Confirm; session: string }[];
@@ -23,22 +26,31 @@ interface Controls {
 
 async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
   const h = createHarness();
-  const { sendQuoteMaxAgeMs, futureToleranceMs } = DEFAULT_BUDGETS;
+  const { sendQuoteMaxAgeMs, futureToleranceMs, pairQuoteWindowMs } = DEFAULT_BUDGETS;
   const venues = [h.binance, h.bybit];
-  for (const venue of venues) (venue as VenueConnector).quoteCurrent = book => book.connectionGeneration === venue.connectionGeneration;
+  const quoteReads = new Map<string, Quote>();
+  let readingPreview = false;
   let rules: ReturnType<typeof createNativeRules>;
   const controls: Controls = {
     pause() { rules.resetOpenObservations(); },
+    nextPollDelayMs: elapsedMs => rules.nextPollDelayMs(elapsedMs),
+    monotonicAt: 0,
     receipt: 'known', submitted: [], lookedUp: [],
     restart() {
       h.ex.close();
       h.ex = createExecutor({ store: h.store, connectors: venues, now: () => h.clock.now, nativeRules(db, hooks) {
         rules = createNativeRules(db, {
           ...hooks,
+          monotonicNow: () => controls.monotonicAt,
           async preview(...args) {
-            const plan = await hooks.preview(...args);
-            controls.afterPreview?.();
-            return plan;
+            readingPreview = true;
+            try {
+              const plan = await hooks.preview(...args);
+              const long = quoteReads.get(args[0].longVenue), short = quoteReads.get(args[0].shortVenue);
+              assert.ok(long && short);
+              controls.afterPreview?.();
+              return { ...plan, quoteEvidence: [long, short] };
+            } finally { readingPreview = false; }
           },
           checkBooks(books) {
             const at = h.clock.now;
@@ -46,6 +58,11 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
               checkQuoteFresh(book, at, sendQuoteMaxAgeMs, futureToleranceMs);
               const venue = venues.find(venue => venue.venue === book.venue);
               if (venue?.connectionGeneration !== book.connectionGeneration) reject('quote_incomplete', '行情连接已切换', 409);
+            }
+            const [long, short] = books;
+            if (Math.abs(long.receivedAt - short.receivedAt) > pairQuoteWindowMs ||
+              Math.abs((long.sourceTime ?? long.receivedAt) - (short.sourceTime ?? short.receivedAt)) > pairQuoteWindowMs) {
+              reject('quote_window', '两腿盘口不在同一时间窗', 409);
             }
             const oldest = Math.min(...books.map(book => Math.min(book.receivedAt, book.sourceTime ?? book.receivedAt)));
             return { at, validUntil: oldest + sendQuoteMaxAgeMs + 1 };
@@ -67,6 +84,18 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
       assert.equal(h.ex.acquire(), true);
     },
   };
+  for (const venue of venues) {
+    (venue as VenueConnector).quoteCurrent = book => book.connectionGeneration === venue.connectionGeneration;
+    const quote = venue.quote.bind(venue);
+    venue.quote = async (...args) => {
+      const raw = await quote(...args);
+      const book = controls.rewriteQuote?.(raw, readingPreview) ?? raw;
+      quoteReads.set(venue.venue, book);
+      return book;
+    };
+  }
+  const advance = h.advance;
+  h.advance = ms => { controls.monotonicAt += ms; advance(ms); };
   try {
     controls.restart();
     bindAccounts(h.ex);
@@ -168,20 +197,23 @@ for (const interruption of ['陈旧报价', '连接换代', '断档', '暂停', 
   }));
 }
 
-for (const failure of ['连接换代', '报价过期'] as const) {
+for (const failure of ['连接换代', '报价过期', '墙钟未见的真实断档', '来源时间回退'] as const) {
   test(`持续策略在二次预览后发现${failure}时不接受任务`, () => fixture(async (h, controls) => {
     h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
     controls.afterPreview = () => {
       controls.afterPreview = undefined;
       if (failure === '连接换代') h.bybit.connectionGeneration++;
-      else h.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1);
+      if (failure === '报价过期') h.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1);
+      if (failure === '墙钟未见的真实断档') controls.monotonicAt += DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1;
     };
+    if (failure === '来源时间回退') controls.rewriteQuote = (quote, preview) => preview ? { ...quote, sourceTime: quote.receivedAt - 2_000 } : quote;
     await sample(h);
     await hold(h);
     assert.deepEqual(controls.submitted, []);
     assert.deepEqual(h.ex.nativeState().jobs, []);
     assert.equal(h.ex.nativeState().rules[0]!.phase, 'waiting');
-    await sample(h);
+    controls.rewriteQuote = undefined;
+    await sample(h, 1);
     await hold(h);
     assert.equal(controls.submitted.length, 1);
   }));
@@ -280,6 +312,73 @@ test('原生持仓规则停发后收到迟到的平仓观测，重启仍按已�
   assert.equal((await settle(h, closing.id)).status, 'completed');
   await sample(h);
   assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.phase, rule.held, rule.completed]), [['ended', '0', 1]]);
+}));
+
+test('墙钟快进 3 秒时，实过 30 秒才在 SQLite 登记持续信号', () => fixture(async (h, controls) => {
+  h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+  await sample(h);
+  for (let step = 0; step < 4; step++) await sample(h, 5_500);
+  h.clock.now += 3_000;
+  await sample(h, 5_500);
+  assert.equal(controls.monotonicAt, 27_500);
+  assert.equal(controls.submitted.length, 0);
+  await sample(h, 2_499);
+  assert.deepEqual(h.ex.nativeState().jobs, []);
+  await sample(h, 1);
+  assert.equal(controls.monotonicAt, 30_000);
+  const [{ command, session }] = controls.submitted;
+  const [rule] = h.ex.nativeState().rules;
+  assert.equal(controls.submitted.length, 1);
+  assert.equal(rule!.jobId, h.ex.confirmedJob(command.requestId, command.previewId, session));
+  assert.equal(rule!.jobId, h.ex.nativeState().jobs[0]!.id);
+}));
+
+for (const scenario of ['两腿乱序', '单腿乱序', '没有来源时刻'] as const) {
+  test(`盘口${scenario}时清空持续累计，保留两腿来源水位`, () => fixture(async (h, controls) => {
+    h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+    await sample(h);
+    for (let step = 0; step < 5; step++) await sample(h, 5_000);
+    const at25 = h.clock.now;
+    controls.rewriteQuote = quote => ({ ...quote, sourceTime: scenario === '没有来源时刻' ? null :
+      at25 + (scenario === '两腿乱序' ? -2_000 : quote.venue === 'binance' ? -500 : 100) });
+    await sample(h, 2_500);
+    assert.match(h.ex.nativeState().rules[0]!.note, scenario === '没有来源时刻' ? /等待两腿可信的交易所来源时间/ : /盘口来源倒序/);
+    await sample(h, 100);
+    assert.equal(h.ex.nativeState().rules[0]!.observation!.at, at25);
+    controls.rewriteQuote = undefined;
+    await sample(h, 2_400);
+    assert.deepEqual(controls.submitted, []);
+    await hold(h);
+    assert.equal(controls.submitted.length, 1);
+  }));
+}
+
+test('两腿重复收包不能完成计时，一腿正常更新且另一腿原报价仍同窗时可继续', () => fixture(async (h, controls) => {
+  h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+  await sample(h);
+  for (const gap of [5_000, 5_000, 5_000, 5_000, 5_000, 4_000]) await sample(h, gap);
+  const lastSource = h.clock.now;
+  controls.rewriteQuote = quote => ({ ...quote, sourceTime: lastSource });
+  await sample(h, 1_000);
+  assert.deepEqual(controls.submitted, []);
+  controls.rewriteQuote = quote => quote.venue === 'bybit' ? { ...quote, sourceTime: lastSource } : quote;
+  await sample(h, 1);
+  assert.equal(controls.submitted.length, 1);
+}));
+
+test('持续开仓等待时，按轮询耗时补 5 秒间隔，长一轮仍保持真实报价时限', () => fixture(async (h, controls) => {
+  assert.equal(controls.nextPollDelayMs(6_000), 5_000);
+  h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+  assert.equal(controls.nextPollDelayMs(2_000), 3_000);
+  const passTime = 12 * 500;
+  const gap = passTime + controls.nextPollDelayMs(passTime);
+  assert.ok(gap >= passTime && gap < DEFAULT_BUDGETS.sendQuoteMaxAgeMs);
+  await sample(h);
+  for (let step = 1; step <= 5; step++) {
+    await sample(h, gap);
+    assert.equal(controls.submitted.length, step === 5 ? 1 : 0);
+  }
+  assert.equal(controls.nextPollDelayMs(2_000), 5_000);
 }));
 
 for (const response of ['recovered', 'missing'] as const) {

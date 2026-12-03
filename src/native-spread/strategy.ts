@@ -1,4 +1,5 @@
 import { meetsThreshold, spreadPrices, type NativeBooks, type NativeOpenStrategyId } from '../native-contracts.ts';
+import type { Quote } from '../contracts.ts';
 
 /** Decides whether an already validated pair of books meets the immediate opening threshold. */
 export function decideNativeOpen(books: NativeBooks, openPercent: string) {
@@ -6,12 +7,41 @@ export function decideNativeOpen(books: NativeBooks, openPercent: string) {
   return { action: 'open' as const, reason: 'open_threshold' as const, bounds: spreadPrices('open', books) };
 }
 
-export interface NativeOpenObservation {
+export interface NativeOpenTime {
+  readonly wallAt: number;
+  /** Exclusive wall-clock end of the already validated pair's freshness window. */
+  readonly wallValidUntil: number;
+  readonly monotonicAt: number;
+}
+
+export interface NativeOpenObservation extends NativeOpenTime {
   readonly books: NativeBooks;
-  readonly at: number;
-  /** Exclusive end of the already validated pair's freshness window. */
-  readonly validUntil: number;
   readonly generations: readonly [number, number];
+  readonly advanced: boolean;
+}
+
+/** Check the earlier quote interval against both clocks. A slower wall clock cannot hide a physical gap. */
+export function coversNextObservation(previous: NativeOpenTime, next: NativeOpenTime): boolean {
+  const remaining = previous.wallValidUntil - previous.wallAt;
+  const wallElapsed = next.wallAt - previous.wallAt;
+  const elapsed = next.monotonicAt - previous.monotonicAt;
+  return wallElapsed >= 0 && wallElapsed < remaining && elapsed >= 0 && elapsed < remaining;
+}
+
+type SourceQuote = Quote & { sourceTime: number };
+
+/** A duplicate retains its original receive time, even when the transport delivers it again. */
+export function checkOpenSource(incoming: Quote, previous?: SourceQuote): { book: SourceQuote; advanced: boolean } | null {
+  if (incoming.sourceTime === null) return null;
+  const book = { ...incoming, sourceTime: incoming.sourceTime };
+  if (!previous || previous.connectionGeneration !== book.connectionGeneration) return { book, advanced: true };
+  const sequenceDelta = book.sequence === null || previous.sequence === null ? 0 : book.sequence - previous.sequence;
+  if (book.sourceTime < previous.sourceTime || sequenceDelta < 0) return null;
+  const advanced = book.sourceTime > previous.sourceTime || sequenceDelta > 0;
+  if (!advanced && (book.bid !== previous.bid || book.ask !== previous.ask)) return null;
+  book.sequence ??= previous.sequence;
+  if (!advanced) book.receivedAt = Math.min(book.receivedAt, previous.receivedAt);
+  return { book, advanced };
 }
 
 type OpenCheck = (observation: NativeOpenObservation) => ReturnType<typeof decideNativeOpen>;
@@ -21,7 +51,7 @@ interface OpenStrategy {
 }
 
 function immediate(openPercent: string): OpenCheck {
-  return frame => frame.at < frame.validUntil ? decideNativeOpen(frame.books, openPercent) : null;
+  return frame => frame.wallAt < frame.wallValidUntil ? decideNativeOpen(frame.books, openPercent) : null;
 }
 
 function sustained(openPercent: string, holdMs: number): OpenCheck {
@@ -29,13 +59,16 @@ function sustained(openPercent: string, holdMs: number): OpenCheck {
   let previous: NativeOpenObservation | undefined;
   let since: number | undefined;
   return frame => {
-    if (previous && (frame.at < previous.at || frame.at >= previous.validUntil ||
-      frame.generations[0] !== previous.generations[0] || frame.generations[1] !== previous.generations[1])) since = undefined;
-    previous = frame;
+    if (previous && (!coversNextObservation(previous, frame) ||
+      frame.generations[0] !== previous.generations[0] || frame.generations[1] !== previous.generations[1])) {
+      since = undefined; previous = undefined;
+    }
     const intent = check(frame);
-    if (!intent) { since = undefined; return null; }
-    since ??= frame.at;
-    return frame.at - since >= holdMs ? intent : null;
+    if (!intent) { since = undefined; previous = undefined; return null; }
+    if (!frame.advanced) return null;
+    previous = frame;
+    since ??= frame.monotonicAt;
+    return frame.monotonicAt - since >= holdMs ? intent : null;
   };
 }
 

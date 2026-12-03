@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spreadPercent, type NativeBooks } from '../src/native-contracts.ts';
-import { decideNativeOpen, nativeOpenStrategy, type NativeOpenObservation } from '../src/native-spread/strategy.ts';
+import type { Quote } from '../src/contracts.ts';
+import { checkOpenSource, decideNativeOpen, nativeOpenStrategy, type NativeOpenObservation } from '../src/native-spread/strategy.ts';
 
 function firstTrigger(frames: readonly NativeOpenObservation[], decide: (frame: NativeOpenObservation) => ReturnType<typeof decideNativeOpen>) {
   for (const frame of frames) {
     const intent = decide(frame);
-    if (intent) return { at: frame.at, intent };
+    if (intent) return { at: frame.monotonicAt, intent };
   }
   return null;
 }
@@ -26,8 +27,10 @@ test('原生价差离线回放：即时与持续 30 秒两个策略共享同一�
       if (scenario === 'missing frames' && second >= 25 && second < 28) continue;
       const at = second * 1_000;
       frames.push({
-        at,
-        validUntil: scenario === 'stale' && second === 25 ? at : at + 1_500,
+        wallAt: at,
+        wallValidUntil: scenario === 'stale' && second === 25 ? at : at + 1_500,
+        monotonicAt: at,
+        advanced: true,
         generations: [scenario === 'long reconnect' && second >= 25 ? 2 : 1, scenario === 'short reconnect' && second >= 25 ? 2 : 1],
         books: scenario === 'below' && second === 25 ? below : qualifying,
       });
@@ -37,10 +40,32 @@ test('原生价差离线回放：即时与持续 30 秒两个策略共享同一�
   }
 });
 
-test('持续策略在时钟回拨后重新开始计算 30 秒', () => {
-  const frame = (at: number): NativeOpenObservation => ({ at, books: qualifying, validUntil: at + 10_001, generations: [1, 2] });
-  const frames = [0, 10_000, 20_000, 15_000, 25_000, 35_000, 44_999, 45_000].map(frame);
-  assert.equal(firstTrigger(frames, nativeOpenStrategy('sustained-30s').create('1'))?.at, 45_000);
+test('持续回放要求单调和墙钟均接续原报价窗口', () => {
+  const frame = (monotonicAt: number, wallAt: number): NativeOpenObservation => ({
+    wallAt, wallValidUntil: wallAt + 10_001, monotonicAt, advanced: true, books: qualifying, generations: [1, 2],
+  });
+  const cases = [
+    [25_000, 15_000], // 墙钟回拨
+    [15_000, 25_000], // 单调时钟反向
+    [31_000, 25_000], // 墙钟尚未报告的真实断档
+    [25_000, 31_000], // 墙钟窗已过期
+  ] as const;
+  for (const [mono, wall] of cases) {
+    const frames = [frame(0, 0), frame(10_000, 10_000), frame(20_000, 20_000), frame(mono, wall),
+      ...[10_000, 20_000, 29_999, 30_000].map(delta => frame(mono + delta, wall + delta))];
+    assert.equal(firstTrigger(frames, nativeOpenStrategy('sustained-30s').create('1'))?.at, mono + 30_000);
+  }
+});
+
+test('可信序列回退失效，同源时间的良好序列可前进，重复沿用最早收包时间', () => {
+  const quote: Quote = { venue: 'binance', symbol: 'BTCUSDT', ...qualifying[0], sourceTime: 100, receivedAt: 101, connectionGeneration: 2, sequence: 8, complete: true };
+  const first = checkOpenSource(quote)!.book;
+  assert.equal(checkOpenSource({ ...quote, sourceTime: 101, sequence: 7 }, first), null);
+  assert.equal(checkOpenSource({ ...quote, ask: '100.1' }, first), null);
+  assert.equal(checkOpenSource({ ...quote, sequence: 9 }, first)?.advanced, true);
+  const duplicate = checkOpenSource({ ...quote, receivedAt: 110 }, first);
+  assert.equal(duplicate?.advanced, false);
+  assert.equal(duplicate?.book.receivedAt, 101);
 });
 
 test('即时开仓用原始盘口精度比较负阈值，恰好达到时触发', () => {

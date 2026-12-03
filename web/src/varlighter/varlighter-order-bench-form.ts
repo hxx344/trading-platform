@@ -9,6 +9,8 @@ import type {
   OrderBenchVenueView,
   OrderBenchView,
 } from '../../../src/varlighter/views.ts';
+import { isOrderBenchRequestId } from '../../../src/dex/order-bench-receipt.ts';
+import { newRequestId } from '../request-ids.ts';
 import { price, usd } from './varlighter-form.ts';
 
 export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
@@ -75,6 +77,35 @@ export function parseOrderBenchView(raw: unknown): OrderBenchView {
     throw new Error('下单测速应答格式不对');
   }
   return value;
+}
+
+type StoredRequest = { id: string } | 'invalid' | 'unavailable' | null;
+
+/** A refresh keeps the original ID. No form values or credentials are stored. */
+export function orderBenchRequestStore(storage: () => Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>) {
+  const key = 'trading-platform:order-bench:start:v1';
+  function read(): StoredRequest {
+    try {
+      const id = storage().getItem(key);
+      return id === null ? null : isOrderBenchRequestId(id) ? { id } : 'invalid';
+    } catch { return 'unavailable'; }
+  }
+  return {
+    read,
+    begin() {
+      if (read() !== null) return null;
+      try {
+        const id = newRequestId();
+        storage().setItem(key, id);
+        return storage().getItem(key) === id ? { id } : null;
+      } catch { return null; }
+    },
+    clear(expected: string) {
+      const current = read();
+      if (expected === 'invalid' ? current !== 'invalid' : typeof current !== 'object' || current?.id !== expected) return;
+      try { storage().removeItem(key); } catch { /* Keep the unresolved request visible. */ }
+    },
+  };
 }
 
 function roundTo(value: number, decimals: number, up: boolean): number {

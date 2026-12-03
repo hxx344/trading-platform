@@ -153,6 +153,20 @@ test('旧 DEX 的裸异常和不完整应答不能代替写入结果，确认的
   assert.equal((await client.page({ method: 'GET', path: 'order-bench/request-status', query: [] })).status, 503);
   status = 200; answer = { status: 404, body: { code: 'not_found', message: '不存在' } };
   assert.deepEqual(await client.page({ method: 'GET', path: 'order-bench/request-status', query: [] }), answer);
+
+  const requestId = '5edb7324-395c-4d95-a87b-2d71b9b88714';
+  const otherId = '3dc77976-f92b-4b6f-ab85-9f7ab9ff4975';
+  const start = () => client.page({ ...post, query: [], body: { requestId } });
+  status = 200;
+  for (const body of [null, { receipt: { requestId: otherId, runId: `ob-${otherId}`, acceptedAt: 1, status: 'running' } },
+    { receipt: { requestId, runId: `ob-${otherId}`, acceptedAt: 1, status: 'running' } }]) {
+    answer = { status: 200, body };
+    await assert.rejects(start(), DexOutcomeUnknown);
+  }
+  answer = { status: 200, body: { receipt: { requestId, runId: `ob-${requestId}`, acceptedAt: 1, status: 'running' } } };
+  assert.deepEqual(await start(), answer);
+  answer = { status: 400, body: { code: 'invalid_body', message: '包含未知参数 requestId' } };
+  assert.deepEqual(await start(), answer, '旧 DEX 明确拒绝带编号的启动');
 });
 
 function makeDb(dir: string, rows: number): void {

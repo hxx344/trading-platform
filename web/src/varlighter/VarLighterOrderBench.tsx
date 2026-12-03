@@ -2,13 +2,15 @@
 // - 通过远价 Buy IOC 零成交探针在实盘连接器与 nonce 队列上实测下单提交与确认延时；
 // - Entropy 自动附带 userAbstraction 账户模式（unifiedAccount vs default/disabled）对照；
 // - 结果写入 varlighter.sqlite 的 state 键，最多保留最近 30 次对比。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
-import { api } from '../api.ts';
+import { readOrderBenchReceipt } from '../../../src/dex/order-bench-receipt.ts';
+import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { confirmRefused } from '../order-confirm.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
-import type { OrderBenchPendingView, OrderBenchRunView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
+import type { OrderBenchPendingView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchStartView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { VARLIGHTER_BASE, age, price, usd, varLighterHref } from './varlighter-form.ts';
 import {
@@ -27,6 +29,7 @@ import {
   formatBenchMs,
   isFreshBenchMarket,
   orderBenchConfirmText,
+  orderBenchRequestStore,
   parseOrderBenchView,
   previewProbeOrder,
   validateOrderBenchForm,
@@ -37,6 +40,13 @@ const ORDER_BENCH_PATH = `${VARLIGHTER_BASE}/order-bench`;
 const IDLE_REFRESH_MS = 5_000;
 const RUNNING_REFRESH_MS = 1_000;
 const READ_TIMEOUT_MS = 15_000;
+const requests = orderBenchRequestStore(() => window.sessionStorage);
+
+function requireReceipt(value: unknown, requestId: string): OrderBenchReceiptView {
+  const receipt = readOrderBenchReceipt(value, requestId);
+  if (!receipt) throw new Error('下单测速应答缺少匹配的受理编号');
+  return receipt;
+}
 
 export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   const [fastPoll, setFastPoll] = useState(false);
@@ -53,6 +63,30 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   const [form, setForm] = useState<OrderBenchForm>(DEFAULT_ORDER_BENCH_FORM);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [verifiedHigh, setVerifiedHigh] = useState('');
+  const [savedRequest, setSavedRequest] = useState(requests.read);
+  const [recoveredRunId, setRecoveredRunId] = useState<string | null>(null);
+  const requestId = typeof savedRequest === 'object' ? savedRequest?.id : undefined;
+  const receipt = useLiveResource<OrderBenchReceiptView>(`${ORDER_BENCH_PATH}/request-status?requestId=${encodeURIComponent(requestId ?? '')}`, {
+    enabled: Boolean(requestId && write.busy !== 'start'),
+    intervalMs: null,
+    timeoutMs: READ_TIMEOUT_MS,
+    parse: raw => requireReceipt(raw, requestId ?? ''),
+    onExpired,
+  });
+  const accepted = receipt.status === 'ready' ? receipt.data : null;
+  const seenRun = accepted && (data?.active?.id === accepted.runId || data?.history.some(item => item.id === accepted.runId));
+  const clearRequest = useCallback((expected: string) => {
+    requests.clear(expected);
+    setSavedRequest(requests.read());
+  }, []);
+  const clearWriteMessage = write.clear;
+  useEffect(() => {
+    if (!requestId || !seenRun || !accepted || accepted.status === null) return;
+    setSelectedRunId(accepted.runId);
+    setRecoveredRunId(accepted.runId);
+    clearWriteMessage();
+    clearRequest(requestId);
+  }, [accepted, clearRequest, clearWriteMessage, requestId, seenRun]);
 
   useEffect(() => {
     setFastPoll(Boolean(data?.active));
@@ -99,10 +133,37 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
 
+  const forgetRequest = async () => {
+    const expected = requestId ?? (savedRequest === 'invalid' ? savedRequest : null);
+    if (!expected || writeBusyRef.current !== null) return;
+    if (!await dialog.confirm('已通过测速历史、原账户订单与持仓核对这次请求？清除待查标记后可再次发起新的测速。', {
+      title: '清除测速待查标记', confirmLabel: '已核对，清除标记', tone: 'danger',
+    })) return;
+    if (dialog.isAlive() && writeBusyRef.current === null) clearRequest(expected);
+  };
+  const recovery = savedRequest && (
+    <section className="panel" aria-label="下单测速请求核对">
+      <div className="panel-heading"><h2>下单测速请求核对</h2></div>
+      <div className="vl-bench-pending">
+        {requestId ? <p>请求编号 <code>{requestId}</code></p> : null}
+        <p role="status">{savedRequest === 'unavailable' ? '无法读取本站的会话存储。请允许会话存储后刷新。'
+          : savedRequest === 'invalid' ? '本地测速编号无法读取，请先手动核对测速历史和原账户。'
+          : write.busy === 'start' ? '正在等待测速受理应答。'
+          : accepted ? '已查到原请求受理记录，正在核对测速结果。'
+          : receipt.status === 'loading' ? '正在按原编号查询。'
+          : '暂未确认测速结果。旧版服务可能不支持原号查询，可在测速历史与原账户核对。'}</p>
+        <div className="vl-actions vl-bench-head-actions">
+          {requestId ? <button type="button" className="button secondary" disabled={write.busy !== null || receipt.status === 'loading'} onClick={() => { void receipt.refresh(); void live.refresh(); }}>查询原请求</button> : null}
+          {savedRequest !== 'unavailable' ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void forgetRequest()}>核对后清除标记</button> : null}
+        </div>
+      </div>
+    </section>
+  );
+
   if (!data) {
-    return live.error
+    return <>{recovery}{live.error
       ? <StatePanel kind="error" title="读取下单测速失败" detail={live.error.message} />
-      : <StatePanel kind="loading" title="加载下单测速中…" />;
+      : <StatePanel kind="loading" title="加载下单测速中…" />}</>;
   }
 
   const displayedRun: OrderBenchRunView | null = activeRun
@@ -117,7 +178,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   };
 
   const handleStart = async () => {
-    if (!validation.ok || writeBusyRef.current !== null) return;
+    if (!validation.ok || savedRequest !== null || writeBusyRef.current !== null) return;
     const confirmedBody = validation.body;
     const msg = orderBenchConfirmText(validation.venueView.name, validation.market, confirmedBody, validation.preview);
     if (!await dialog.confirm(msg, { title: '确认启动下单测速', confirmLabel: '确认发送探针', tone: 'danger' })) return;
@@ -145,12 +206,36 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
       return;
     }
 
+    const pending = requests.begin();
+    setSavedRequest(requests.read());
+    if (!pending) {
+      void dialog.alert('未能保存本次请求编号，请检查会话存储和上次请求。', { title: '测速尚未发送', tone: 'warning' });
+      return;
+    }
+    setRecoveredRunId(null);
     void write.run(
       'start',
-      () => api<OrderBenchView>(`${ORDER_BENCH_PATH}/start`, { body: recheck.body }),
-      res => {
-        live.commit(res);
-        if (res.active) setSelectedRunId(res.active.id);
+      async () => {
+        try {
+          const res = await api<OrderBenchStartView>(`${ORDER_BENCH_PATH}/start`, { body: { ...recheck.body, requestId: pending.id } });
+          const ack = requireReceipt(res.receipt, pending.id);
+          if (ack.status === null) throw new Error('原测速已受理，结果待核对');
+          return { view: parseOrderBenchView(res), ack };
+        } catch (error) {
+          if (error instanceof ApiError && error.code && error.code !== 'request_conflict' && confirmRefused(error)) {
+            clearRequest(pending.id);
+            if (error.status === 400 && error.code === 'invalid_body' && error.message.includes('requestId')) {
+              throw new ApiError('当前 DEX 服务版本不支持带请求编号的测速启动。', error.status, error.code);
+            }
+            throw error;
+          }
+          throw new Error('未收到匹配的测速受理应答，请按原编号查询');
+        }
+      },
+      ({ view, ack }) => {
+        live.commit(view);
+        setSelectedRunId(ack.runId);
+        clearRequest(pending.id);
         return `已启动 ${recheck.venueView.name} ${recheck.market.symbol} 下单测速（${recheck.body.count} 笔）`;
       },
     );
@@ -218,6 +303,8 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   };
 
   return <>
+    {recovery}
+    {recoveredRunId ? <Callout tone="success">已按原请求编号找回测速，运行结果见下方记录。</Callout> : null}
     {live.error ? (
       <p className="vl-note err" role="status">
         刷新失败：{live.error.message}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）
@@ -370,7 +457,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
           <button
             type="button"
             className="button primary"
-            disabled={!validation.ok || busy}
+            disabled={!validation.ok || busy || savedRequest !== null}
             onClick={() => void handleStart()}
           >
             {write.busy === 'start' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}

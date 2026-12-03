@@ -4,6 +4,7 @@ import { anySignal } from '../any-signal.mjs';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DexError,
   type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
+import { missingOrderBenchStartReceipt } from './order-bench-receipt.ts';
 
 export { DEX_PROTOCOL } from './protocol.ts';
 export type { DexAccountsState, DexPageAnswer, DexPageRequest, DexStatus, DexTokenPush } from './protocol.ts';
@@ -103,7 +104,9 @@ export function createDexClient(socketPath: string): DexClient {
         const value = parse(answer) as Partial<DexPageAnswer> & { message?: unknown };
         if (res.statusCode === 200 && Number.isInteger(value?.status) && value.status! >= 200 && value.status! <= 599 && Object.hasOwn(value, 'body')) {
           if (input.method === 'POST' && value.status === 500) throw new DexError('DEX 价差服务未确认写入结果');
-          return { status: value.status!, body: value.body ?? null };
+          const reply = { status: value.status!, body: value.body ?? null };
+          if (missingOrderBenchStartReceipt(input, reply)) throw new DexError('下单测速应答缺少匹配的受理编号');
+          return reply;
         }
         // These bare replies carry format or routing errors from before the page handler ran.
         const beforeDispatch = res.statusCode === 400 || res.statusCode === 404 || res.statusCode === 413 || res.statusCode === 415;

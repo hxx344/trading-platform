@@ -13,8 +13,6 @@ import type { SocketLike } from '../src/service/stream.ts';
 import { createExecutor, type Executor } from '../src/executor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
-import { registerModuleHttp } from '../src/module-routes.ts';
-import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { independentTradeRequestReaders } from '../src/service/independent-trade-requests.ts';
 import { openStore } from '../src/store.ts';
 import { add, cmp, sub } from '../src/decimal.ts';
@@ -1054,7 +1052,7 @@ test('HTTP 鉴权、只读令牌隔离、幂等重放与敏感地址脱敏', asy
     session: cookieValue,
     readTokens,
     views: { asterUnwind: engine.views },
-    moduleHttp: registerModuleHttp([tradeRequestStatusHttp(independentTradeRequestReaders({ unwind: engine.views }))]),
+    tradeRequests: independentTradeRequestReaders({ unwind: engine.views }),
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;

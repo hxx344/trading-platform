@@ -19,7 +19,6 @@ import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
 import { openSessionStore } from '../src/sessions.ts';
-import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { DEFAULT_LIVE_SETTINGS, LIVE_SETTINGS_KEY, type LiveSettings } from '../src/varlighter/live.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
@@ -60,7 +59,8 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
   const executorHttp = () => createExecutorServer({
     executor: h.ex, accessToken: 'test-dex-access-only', readTokens: createReadTokens({ dir, log() {} }), log() {},
     sessions: openSessionStore({ file: join(dir, 'http-session'), log() {} }),
-    moduleHttp: registerModuleHttp([dexHttp(forward), tradeRequestStatusHttp({ dex: dexTradeRequestReader(forward) })]),
+    moduleHttp: registerModuleHttp([dexHttp(forward)]),
+    tradeRequests: { dex: dexTradeRequestReader(forward) },
   });
   let server = executorHttp();
   const stopExecutor = async () => {

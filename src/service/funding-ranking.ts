@@ -1,12 +1,12 @@
 import { ContractError } from '../contracts.ts';
 import type { FundingRankingSnapshot } from '../market/funding-ranking-client.ts';
 import type { ModuleHttp } from '../module-routes.ts';
-import { disabledMonitor, guardMonitorReply, type MonitorHttpViews } from '../monitor/http.ts';
+import { disabledMonitor, guardMonitorReply, type MonitorControlReader } from '../monitor/http.ts';
 
 export type FundingRankingReader = (signal: AbortSignal) => Promise<FundingRankingSnapshot>;
 
 /** The executor forwards a read. The market service owns sampling and the checkpoint. */
-export function fundingRankingHttp(readSnapshot: FundingRankingReader | undefined, monitor?: MonitorHttpViews): ModuleHttp {
+export function fundingRankingHttp(readSnapshot: FundingRankingReader | undefined, monitor?: MonitorControlReader): ModuleHttp {
   return {
     key: 'fundingRanking',
     enabled: () => readSnapshot !== undefined,

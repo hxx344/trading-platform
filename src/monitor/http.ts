@@ -48,12 +48,14 @@ export interface MonitorHttpViews {
   } | undefined;
 }
 
-export function disabledMonitor(monitor: MonitorHttpViews, market: MonitorMarket): ModuleJsonReply | undefined {
+export type MonitorControlReader = Pick<MonitorHttpViews, 'state' | 'enabled'>;
+
+export function disabledMonitor(monitor: MonitorControlReader, market: MonitorMarket): ModuleJsonReply | undefined {
   if (monitor.enabled?.(market) !== false) return undefined;
   return answer(423, { code: 'monitor_disabled', message: market === 'perpetual' ? '合约价差监控已关闭，行情采集已暂停；开启后重新采集' : `${MONITOR_NAMES[market]}监控已关闭，行情采集与自动告警已暂停；开启后恢复` });
 }
 
-export function guardMonitorReply(request: ModuleRequest, monitor: MonitorHttpViews, market: MonitorMarket, revision: number | undefined): void {
+export function guardMonitorReply(request: ModuleRequest, monitor: MonitorControlReader, market: MonitorMarket, revision: number | undefined): void {
   request.guardReply(() => {
     const state = monitor.state(), control = state.controls?.[market];
     if (!state.markets.includes(market)) return answer(404, { code: 'not_found', message: '该行情监控未配置' });

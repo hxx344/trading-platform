@@ -212,6 +212,8 @@ function autoComboOf(key: string): Combo | null {
 interface VenueRuntime {
   venue: LiveVenue; stream: LiveStream | null; markets: MarketSpec[]; bySymbol: Map<string, MarketSpec>; catalog: SourceState; nextCatalog: number;
   depth: Map<string, DepthEntry>;
+  /** 行情流此刻订着完整盘口的市场：depth 里的腿，加上逐笔录制用空余名额订的（第 50 节）。 */
+  tickIds: Set<number>;
 }
 interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
@@ -380,7 +382,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   let autoKeys = new Set(settings.auto);
   /** 自动配置用的统计（各时段与全天），按配对缓存；名义金额档或类别变了就重算。 */
   const autoStats = new Map<string, { at: number; bucket: SizeBucket; kind: AssetKind; stats: RegimeStats[] }>();
-  const live = new Map<LiveVenue, VenueRuntime>(LIVE_VENUES.map(venue => [venue, { venue, stream: null, markets: [], bySymbol: new Map(), catalog: { at: null, ok: null, error: null, count: 0 }, nextCatalog: 0, depth: new Map() }]));
+  const live = new Map<LiveVenue, VenueRuntime>(LIVE_VENUES.map(venue => [venue, { venue, stream: null, markets: [], bySymbol: new Map(), catalog: { at: null, ok: null, error: null, count: 0 }, nextCatalog: 0, depth: new Map(), tickIds: new Set() }]));
   let listings = new Map<string, VarListing>(), varMarkets = new Map<string, MarketSpec>();
   let pairs: PairInfo[] = [], pairsByKey = new Map<string, PairInfo>();
   let running = false;
@@ -496,6 +498,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     store, now, log, varGapMs: 3 * VAR_POLL_MS,
     sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, (tickBinance || tickArcus) ? { connect: open, fetchImpl, binance: tickBinance, arcus: tickArcus } : undefined),
     activeKeys: () => activeKeys(), pairOf: key => pairsByKey.get(key),
+    pairs: () => pairs,
+    marketOf: (venue, symbol) => venue === 'var' ? varMarkets.get(symbol) : live.get(venue)!.bySymbol.get(symbol),
+    depthOn: (venue, marketId) => live.get(venue)!.tickIds.has(marketId),
+    // 名单或开关变了：先重排 Hyperliquid 的市场订阅与 Lighter 的盘口名额，updateDepth 末尾再同步要录的腿。
+    resync: () => { syncHyperliquidMarkets(); updateDepth(); },
     scalpTargets: () => {
       const targets: { pairKey: string; binanceSymbol: string; entropySymbol: string; entropyMark: number | null; marketId?: number }[] = [];
       for (const key of scalpActiveKeys()) {
@@ -1634,7 +1641,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       for (const [key, entry] of runtime.depth) if (wanted.get(key)?.market.id !== entry.leg.market.id) runtime.depth.delete(key);
       for (const [key, leg] of wanted) if (!runtime.depth.has(key)) runtime.depth.set(key, { leg, at: null, error: null });
-      runtime.stream?.setDepthMarkets(new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? (isHyperliquidVenue(leg.venue) ? hyperliquidCoinOf(leg.venue, leg.symbol) : leg.symbol)])));
+      const subscribed = new Map([...runtime.depth.values()].map(({ leg }) => [leg.market.id, leg.market.coin ?? (isHyperliquidVenue(leg.venue) ? hyperliquidCoinOf(leg.venue, leg.symbol) : leg.symbol)]));
+      // 逐笔录制（第 50 节）：Lighter 场所的一档要订完整盘口与 ticker 才有逐笔精度。实盘的腿先占名额，
+      // 录制名单里的币种按名单顺序用剩下的；排不上的仍按全市场行情（约每秒一批）录。Hyperliquid 的一档来自 bbo，不占盘口。
+      if (!isHyperliquidVenue(runtime.venue)) {
+        for (const market of recording.markets(runtime.venue)) {
+          if (subscribed.size >= MAX_DEPTH_MARKETS) break;
+          if (!subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? market.symbol);
+        }
+      }
+      runtime.tickIds = new Set(subscribed.keys());
+      runtime.stream?.setDepthMarkets(subscribed);
     }
     recording.syncLegs();
   }
@@ -1649,6 +1666,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const pair of pairs) for (const leg of [pair.a, pair.b]) {
         if (leg.venue === venue && pair.identity !== 'mismatch') coins.set(leg.market.id, leg.market.coin ?? hyperliquidCoinOf(venue, leg.symbol));
       }
+      // 录制名单里的币种不在任何配对里时也要订一档（第 50 节）。
+      for (const market of recording.markets(venue)) coins.set(market.id, market.coin ?? hyperliquidCoinOf(venue, market.symbol));
       if (venue === 'entropy') {
         for (const t of binanceScalpFeed.targets()) {
           const market = runtime.bySymbol.get(t.entropySymbol);
@@ -1686,7 +1705,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (isHyperliquidVenue(runtime.venue)) syncHyperliquidMarkets(runtime.venue);
         updateDepth();
       }
-      if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); }
+      if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); runtime.tickIds = new Set(); }
     }
     if (scalpFeedWanted()) binanceScalpFeed.start();
     syncPrivateStreams();

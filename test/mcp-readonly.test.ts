@@ -825,7 +825,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
     ...scalpStub,
     positions: Array.from({ length: count }, (_, p) => ({ id: `p-${p}`, pairKey: K1, orders: Array.from({ length: 40 }, (_, j) => orderOf(p * 100 + j)) })),
   });
-  for (const [count, trades] of [[4, 15], [20, 15], [20, 0]] as const) {
+  for (const [count, trades] of [[4, 15], [20, 15], [20, 5], [20, 0]] as const) {
     const stub = heavy(count);
     assert.ok(Buffer.byteLength(JSON.stringify({ ...stub, trades: [] })) > OUTPUT_MAX_BYTES, '在途持仓本身就大于 100 KiB');
     const tightText = (await call(async () => stub, 'varlighter', { view: 'scalp', trades })).result!.content[0]!.text;
@@ -841,6 +841,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
     assert.deepEqual(tight.trades.map(t => t.id), Array.from({ length: tight.tradesShown }, (_, i) => `t-${i}`), '留下的是最近的几笔');
     if (trades > 0) assert.equal(tight.tradesTrimmedForSize, tight.tradesShown < trades ? trades : undefined);
     else { assert.equal(tight.tradesShown, 0); assert.equal(tight.tradesTrimmedForSize, undefined); }
+    if (count === 20 && trades === 5) assert.equal(tight.tradesShown, 5, '在途持仓收紧后要的 5 笔都放得下，不带 tradesTrimmedForSize');
     if (count === 4) {
       // 4 仓去掉逐笔盘口就够了：不走第二级，每仓 40 条订单都在。
       assert.equal(tight.positionOrdersTrimmedForSize, undefined);

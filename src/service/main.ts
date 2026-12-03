@@ -567,22 +567,28 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
   const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
   const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}${crossex ? `；CrossEx 账户 1 个${crossex.runtime() ? '' : '（未启动，后台重试）'}` : ''}`;
-  const closeBeforeRuntime = () => {
-    dex?.close();
-    hynixBalance?.close();
-    oilPnl?.close();
-    oilRules?.close();
-    closeMonitorStore();
-    monitorOutbox?.close();
-    asset?.close();
-    samples?.close();
-    summary.close();
-    notifier.close();
-    alertSettings.close();
-    executor.close();
-    store.close();
-    locks.release();
-    return releaseOil();
+  const closeBeforeRuntime = async () => {
+    const failures: unknown[] = [];
+    for (const close of [
+      () => dex?.close(),
+      () => hynixBalance?.close(),
+      () => oilPnl?.close(),
+      () => oilRules?.close(),
+      closeMonitorStore,
+      () => monitorOutbox?.close(),
+      () => asset?.close(),
+      () => samples?.close(),
+      () => summary.close(),
+      () => notifier.close(),
+      () => alertSettings.close(),
+      () => executor.close(),
+      () => store.close(),
+      () => locks.release(),
+    ]) {
+      try { close(); } catch (error) { failures.push(error); }
+    }
+    try { await releaseOil(); } catch (error) { failures.push(error); }
+    if (failures.length > 0) throw failures[0];
   };
   try {
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only

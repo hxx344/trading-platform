@@ -526,9 +526,17 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
     assert.equal(existsSync(join(dir, 'access-url')), false, '失败装配始终早于监听');
     assertClosed(++refused);
     if (refused === 1) {
-      const moved = mevFile + '.moved';
-      renameSync(mevFile, moved);
-      renameSync(moved, mevFile);
+      assert.equal(closed.get('notify.sqlite'), 3, '摘要、通知和告警设置都已关闭');
+      for (const file of [mevFile, join(dir, DATABASE_FILES.mainnet)]) {
+        const moved = file + '.moved';
+        renameSync(file, moved);
+        renameSync(moved, file);
+      }
+      const logs = new DatabaseSync(join(dir, 'logs.sqlite'), { readOnly: true });
+      try {
+        const cleanupLogs = logs.prepare('SELECT text FROM lines WHERE text LIKE ?').all('执行模块装配失败后清理出错：%');
+        assert.deepEqual(cleanupLogs.map(row => row.text), [`执行模块装配失败后清理出错：${SUMMARY_CLOSE_FAILURE}`]);
+      } finally { logs.close(); }
     }
   }
   const run = await startService(options);
@@ -603,20 +611,46 @@ async function serviceLogin(dir: string) {
   return { link, cookie: login.headers.getSetCookie()[0]!.split(';', 1)[0]! };
 }
 
+const SUMMARY_CLOSE_FAILURE = '摘要关闭替身报错';
+
 /** Run the actual service entry with test-only substitutes for its direct dependencies. */
 async function loadService(scenario?: 'registration-failure' | 'observer-binding-failure' | 'asset-ondo-projection'): Promise<typeof import('../src/service/main.ts')['startService']> {
   const entry = new URL('../src/service/main.ts', import.meta.url);
   if (scenario) entry.searchParams.set('test', scenario);
   const substitutes = new Map<string, string>();
-  if (process.platform !== 'linux') {
+  if (process.platform !== 'linux' || scenario === 'registration-failure') {
     const locks = new URL('../src/live/setup.ts', import.meta.url).href;
     substitutes.set('../live/setup.ts', `export * from ${JSON.stringify(locks)};
+      let held = false;
       export async function holdAccountLocks(accounts) {
         if (accounts.length !== 0) throw new Error('测试不得装配交易账户');
-        return { release() {} };
+        if (held) throw new Error('上一次启动未释放主账户锁');
+        held = ${scenario === 'registration-failure'};
+        return { release() { held = false; } };
       }`);
   }
   if (scenario === 'registration-failure') {
+    for (const [specifier, factory, error] of [
+      ['./summary.ts', 'createSummary', SUMMARY_CLOSE_FAILURE],
+      ['./feishu.ts', 'createNotifier', '通知关闭替身报错'],
+    ]) {
+      const source = JSON.stringify(new URL(specifier, entry).href);
+      substitutes.set(specifier, `import { ${factory} as open } from ${source};
+        export * from ${source};
+        let fail = true;
+        export function ${factory}(options) {
+          const resource = open(options);
+          const close = resource.close;
+          resource.close = () => {
+            close();
+            if (fail) {
+              fail = false;
+              throw new Error(${JSON.stringify(error)});
+            }
+          };
+          return resource;
+        }`);
+    }
     const capabilities = new URL('./executor-capabilities.ts', entry).href;
     substitutes.set('./executor-capabilities.ts', `import { nativeSpreadExecution as project } from ${JSON.stringify(capabilities)};
       export * from ${JSON.stringify(capabilities)};

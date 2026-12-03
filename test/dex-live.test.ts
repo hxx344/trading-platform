@@ -3007,11 +3007,24 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   s2.pairs.set(XYZ_PAIR.key, XYZ_PAIR);
   s2.quotes.set('xyz:NVDA', { bid: 100.29, ask: 100.31 });
   let batchSeq = 0;
+  const dispatchOrder: string[] = [];
   const batchTrader: VenueTrader = {
     async place() { return assert.fail('同所双腿应走 placeBatch'); },
-    async placeBatch(orders) {
+    async placeBatch(orders, _signal, beforeSend) {
       batchSeq++;
       if (batchSeq === 1) {
+        const saved = h2.store.liveActive()[0]!;
+        assert.ok(saved.pending && saved.pendingB, '调用批量适配器前已持久化两个未决槽位');
+        assert.deepEqual(orders.map(order => [order.dex, order.clientId, order.verifyIdentity]), [
+          ['xyz', saved.pending.clientId, true], ['io', saved.pendingB.clientId, true],
+        ]);
+        const runtime = h2.store.state(LIVE_RUNTIME_KEY) as { lastClientId: number };
+        assert.equal(runtime.lastClientId, saved.pendingB.clientId);
+        assert.ok(beforeSend, '批量适配器取得发包前复核');
+        beforeSend();
+        dispatchOrder.push('connector');
+        await Promise.resolve();
+        dispatchOrder.push('reply');
         return orders.map(() => ({ kind: 'done' as const, filledQty: 1, avgPrice: 100.1, note: '成交', ackAt: s2.clock, confirmAt: s2.clock, confirmSource: 'sync' as const, prepMs: 2, httpMs: 70, totalMs: 72 }));
       }
       // 并发平仓时第 1 腿同步成交、第 2 腿返回 unknown，交由 resolvePending 补录
@@ -3031,6 +3044,7 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
     venueProblem: () => null, pairOf: key => s2.pairs.get(key),
     quote: info => { const value = s2.quotes.get(bookKey(info.venue, info.symbol)); return value ? { ...value, at: s2.clock, changedAt: s2.clock - 1_000 } : null; },
     takerFeeBps: () => 0,
+    onOrderSent: () => { dispatchOrder.push('link'); },
     account: () => ({ at: s2.clock, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
     readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
     signalFor: () => new AbortController().signal,
@@ -3039,6 +3053,7 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   assert.equal(commit(live2.prepare(XYZ_PAIR, { ...sig('a_rich', 100), openMode: 'parallel_ioc' }, sample(XYZ_PAIR.key, s2.clock, 100.3, 100))), null);
   await live2.idle();
   const pos2 = h2.position(live2, XYZ_PAIR);
+  assert.deepEqual(dispatchOrder, ['connector', 'link', 'reply']);
   assert.equal(pos2.orders?.length, 2);
   assert.deepEqual(pos2.orders!.map(o => [o.prepMs, o.httpMs, o.totalMs]), [
     [7, 70, 77],

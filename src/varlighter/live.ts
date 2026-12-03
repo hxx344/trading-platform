@@ -14,11 +14,12 @@ import type { EntropyExecStatus } from './entropy-exec.ts';
 import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
-import { VENUE_NAMES, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, parsePairKey, type HyperliquidVenue, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
-import { cloidOf, scrub, type BatchVenueOrder, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
+import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
+import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { pendingVenueOrder, recoverFromAccount, stepOf, validateOrderOutcome } from './live-recovery.ts';
+import { startCommittedOrders } from './live-send.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
 import { openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
 
@@ -844,7 +845,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const prePlaceMs = tBatchStart !== undefined && tPlaceStart !== undefined
       ? Math.max(0, Math.round(tPlaceStart - tBatchStart))
       : 0;
-    // 先发单上路（place/placeBatch 同步完成序列化、签名与 WS/HTTP 发包至第一个 await），再在等待回包间隙记录订单关联。
+    // 启动 place/placeBatch 后、等待回包前记录订单关联。
     const linkOrders = () => {
       for (const entry of committed) {
         if (entry.venue === 'entropy' && deps.onOrderSent) {
@@ -856,38 +857,50 @@ export function createLiveTrader(deps: LiveDeps) {
         }
       }
     };
-    const canBatchHyperliquid = committed.length > 1
-      && committed.every(entry => isHyperliquidVenue(entry.venue) && entry.pend.accountHash === accountHashOf(entry.venue, keys))
-      && new Set(committed.map(entry => keyVenueOf(entry.venue))).size === 1;
-    const batchTrader = canBatchHyperliquid ? deps.trader(committed[0]!.venue, keys) : undefined;
-    let anyUnknown = false;
-    if (batchTrader?.placeBatch) {
-      const batchOrders: BatchVenueOrder[] = committed.map(entry => ({
-        ...pendingVenueOrder(entry.pend, entry.info),
-        dex: hyperliquidDexOf(entry.venue as HyperliquidVenue),
-      }));
-      const openEntries = committed.filter(entry => entry.openGuard);
-      const firstOpen = openEntries[0];
-      const batchBeforeSend = () => {
+    let anyPassedBeforeSend = false;
+    const dispatch = startCommittedOrders(committed, {
+      keys,
+      traderFor: venue => deps.trader(venue, keys),
+      signalFor: deps.signalFor,
+      batchGuard() {
+        const openEntries = committed.filter(entry => entry.openGuard), firstOpen = openEntries[0];
+        return () => {
+          const current = deps.keys.read().keys;
+          if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
+          for (const entry of committed) {
+            if (current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) {
+              throw new Error('发送前交易凭据已变化');
+            }
+          }
+          if (deps.stopped?.()) throw new Error('服务正在停止');
+          if (firstOpen) {
+            if (current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+            for (const entry of openEntries) entry.requireHedgeAgent?.();
+            const changed = signalLagProblem(firstOpen.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
+            if (changed) throw new Error(changed);
+          }
+        };
+      },
+      beforeSend(entry) {
         const current = deps.keys.read().keys;
-        if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
-        for (const entry of committed) {
-          if (current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) {
-            throw new Error('发送前交易凭据已变化');
+        if (bindingProblem(position, current) || current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) throw new Error('发送前交易凭据已变化');
+        if (deps.stopped?.()) throw new Error('服务正在停止');
+        if (entry.openGuard) {
+          if ((isHyperliquidVenue(position.a.venue) || isHyperliquidVenue(position.b.venue)) && current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+          entry.requireHedgeAgent?.();
+          if (!anyPassedBeforeSend) {
+            const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
+            if (changed) throw new Error(changed);
           }
         }
-        if (deps.stopped?.()) throw new Error('服务正在停止');
-        if (firstOpen) {
-          if (current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
-          for (const entry of openEntries) entry.requireHedgeAgent?.();
-          const changed = signalLagProblem(firstOpen.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
-          if (changed) throw new Error(changed);
-        }
-      };
-      const batchPromise = batchTrader.placeBatch(batchOrders, deps.signalFor, batchBeforeSend);
-      linkOrders();
+        anyPassedBeforeSend = true;
+      },
+    });
+    linkOrders();
+    let anyUnknown = false;
+    if (dispatch.mode === 'batch') {
       try {
-        const rawOutcomes = await batchPromise;
+        const rawOutcomes = await dispatch.response;
         if (!Array.isArray(rawOutcomes) || rawOutcomes.length !== committed.length) {
           anyUnknown = true;
           log(`varlighter: 实盘 ${position.symbol} 批量下单回报数量不符（按结果未知处理）`);
@@ -907,26 +920,7 @@ export function createLiveTrader(deps: LiveDeps) {
         log(`varlighter: 实盘 ${position.symbol} 批量下单异常（按结果未知处理）：${message(error)}`);
       }
     } else {
-      let anyPassedBeforeSend = false;
-      const placePromises = committed.map(async entry => ({
-        entry,
-        outcome: validateOrderOutcome(await deps.trader(entry.venue, keys).place({ ...pendingVenueOrder(entry.pend, entry.info), beforeSend() {
-          const current = deps.keys.read().keys;
-          if (bindingProblem(position, current) || current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) throw new Error('发送前交易凭据已变化');
-          if (deps.stopped?.()) throw new Error('服务正在停止');
-          if (entry.openGuard) {
-            if ((isHyperliquidVenue(position.a.venue) || isHyperliquidVenue(position.b.venue)) && current.entropy?.privateKey !== keys.entropy?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
-            entry.requireHedgeAgent?.();
-            if (!anyPassedBeforeSend) {
-              const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
-              if (changed) throw new Error(changed);
-            }
-          }
-          anyPassedBeforeSend = true;
-        } }, deps.signalFor), entry.pend, entry.info),
-      }));
-      linkOrders();
-      const settled = await Promise.allSettled(placePromises);
+      const settled = await Promise.allSettled(dispatch.responses);
       for (const [index, result] of settled.entries()) {
         const entry = committed[index]!;
         if (result.status === 'rejected') {
@@ -934,7 +928,7 @@ export function createLiveTrader(deps: LiveDeps) {
           log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 下单异常（按结果未知处理）：${message(result.reason)}`);
           continue;
         }
-        const { outcome } = result.value;
+        const outcome = result.value;
         if (outcome.kind === 'unknown') {
           anyUnknown = true;
           log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);

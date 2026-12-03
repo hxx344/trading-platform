@@ -1049,7 +1049,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - 实盘准备页「下单凭据」的「Entropy 剥头皮」表单（`VarLighterLive.tsx` 的 `KEY_FIELDS`）新增可选输入「所属主账户地址（仅子账户）」：字段带 `optional` 标记，不参与「必填项填完才能保存」的判断，留空时请求体里是空串，后端当作没填。沿用 `vl-field` 样式，不加新样式。内容见 [dexspread.md](dexspread.md) 第 51 节。
 
-## DEX 价差：剥头皮页显示链路延时（v0.170.0，R1，回滚版本 v0.169.0）
+## DEX 价差：剥头皮页显示链路延时（v0.170.0，R1，回滚版本 v0.169.1）
 
 - `VarLighterScalp.tsx` 的「全链路下单延时与滑点遥测」面板在表格上方加一行 `vl-note`：Binance 行情到达本机的延迟与 Hyperliquid 下单连接往返的中位、P90 和样本数。文字由 `varlighter-scalp-form.ts` 的 `scalpLinkLatency` 拼装，旧版服务没有字段时不显示。不加新样式。内容与浏览器验收见 [dexspread.md](dexspread.md) 55.7。
 

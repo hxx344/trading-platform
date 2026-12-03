@@ -2152,7 +2152,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - 审查记录见 [reviews/2026-12-04-dexspread-feed-latency.md](reviews/2026-12-04-dexspread-feed-latency.md)。
 - 真实服务器上的取值待实测，登记在 [live-results.md](live-results.md)。
 
-### 55.7 页面显示（v0.170.0，R1，回滚版本 v0.169.0）
+### 55.7 页面显示（v0.170.0，R1，回滚版本 v0.169.1）
 
 - 剥头皮页（`#/varlighter/scalp`）「全链路下单延时与滑点遥测」面板的表格上方多一行说明：`Binance 行情到达本机（近 5 分钟）：P50 … / P90 … · N 条；Hyperliquid 下单连接往返（近 1 小时）：P50 … / P90 … · N 次。两项都不含链上撮合时间。`
 - 到达延迟优先显示 `adjustedMs`；没有时钟差估计时显示 `rawMs` 并标「未校正时钟差」；没有样本显示「—」。往返取 `entropyExec.pingRttMs`，下单连接没有建立（没有剥头皮凭据、未连上）时显示「—」。服务端没有这两个字段（v0.169.0 之前）时整行不显示。

@@ -11,9 +11,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
+import { dexHttp } from '../src/dex/http.ts';
 import { createDexClient } from '../src/dex/ipc.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import { createExecutorServer } from '../src/http.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
@@ -719,7 +721,10 @@ test('DEX 测速真实 HTTP 和 IPC：保留旧接口，掉答后按原号恢复
       token: () => false, tokenDigest: () => null, crash: () => null,
     }, 'fixture');
     const client = createDexClient(socket), h = createHarness();
-    const http = createExecutorServer({ executor: h.ex, accessToken: 'bench-access-001', session: 'bench-session-001', log() {}, views: { varlighter: client } });
+    const http = createExecutorServer({
+      executor: h.ex, accessToken: 'bench-access-001', session: 'bench-session-001', log() {},
+      moduleHttp: registerModuleHttp([dexHttp(client)]),
+    });
     try {
       await new Promise<void>(resolve => dex.server.listen(socket, resolve));
       await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));

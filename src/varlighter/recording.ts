@@ -175,6 +175,17 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     }
   }
 
+  /**
+   * 引擎在改盘口订阅之前调用：退订会让行情流立刻把一档改回全市场行情价并推送一次，
+   * 断点要先标上，这一行才落在断点之后。syncLegs 随后看到的状态已一致，不会重复标。
+   */
+  function depthChanging(venue: LiveVenue, marketId: number, deep: boolean): void {
+    const name = marketLegs.get(`${venue}:${marketId}`);
+    if (name === undefined || legDepth.get(name) === deep) return;
+    legDepth.set(name, deep);
+    recorder.markGap(name);
+  }
+
   function onTop(venue: LiveVenue, marketId: number, time: number): void {
     const name = marketLegs.get(`${venue}:${marketId}`);
     if (name === undefined) return;
@@ -318,5 +329,5 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     varSymbols = new Map();
     return recorder.close(now());
   }
-  return { syncLegs, markets, onTop, signal, varFailure, varQuotes, view, update, flush: () => recorder.flush(now()), close };
+  return { syncLegs, markets, depthChanging, onTop, signal, varFailure, varQuotes, view, update, flush: () => recorder.flush(now()), close };
 }

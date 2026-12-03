@@ -323,7 +323,7 @@ interface LiveTopSize { bid: number; ask: number; bidSz: number | null; askSz: n
 
 /**
  * 一个 Lighter 场所的只读行情流：订阅 market_stats/all 拿全市场一档、标记价、指数价与资金费；
- * 已启用或有持仓的配对的腿另订阅 order_book/{编号}（快照后推增量，begin_nonce 对不上前一条的 nonce 就重新订阅）。
+ * 已启用或有持仓的配对的腿（名额有余时加上逐笔录制名单里的币种）另订阅 order_book/{编号}（快照后推增量，begin_nonce 对不上前一条的 nonce 就重新订阅）。
  * 首个快照开一个连续区间，断线或长时间沉默结束区间；区间外的时刻不对齐，避免拿断线前的旧价当当时的行情。
  * 订阅了盘口的市场，一档买卖价取已同步盘口的最优价（market_stats 约每秒一批，实测比盘口晚 0.3 到 9 秒），标记价、指数价与资金费仍取 market_stats；
  * 盘口未同步、倒挂、一侧为空、重订或退订时退回 market_stats 的买卖价。

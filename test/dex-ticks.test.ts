@@ -871,6 +871,44 @@ test('按币种名单录制：名单已保存后不再跟随启用配对，空�
   await recording.close();
 });
 
+test('按币种名单录制：Lighter 腿在盘口逐笔与全市场行情之间切换时，断点写在新口径的第一条价之前', async t => {
+  const { dir, closing } = tempDir(t);
+  const file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, venues: { ...DEFAULT_RECORD_SETTINGS.venues, lighter: false, binance: false, arcus: false }, symbols: ['BTC'] }, T0);
+  let now = T0, deep = true, bid = 99;
+  const recording = createDexRecording({
+    store, sink: handlers => directTickSink(file, handlers, () => now),
+    activeKeys: () => [], pairOf: () => undefined, pairs: () => [],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
+    depthOn: () => deep,
+    streamOf: () => ({ running: true, topAt: (_id, at) => ({ at, bid, ask: bid + 2, mark: null, index: null, funding: null }) }),
+    now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+  });
+  let closed = false;
+  closing(() => { if (!closed) void recording.close(); });
+  recording.syncLegs();
+  recording.onTop('rh', market.marketId, now);
+  // 引擎先通知口径要变，行情流随即推来一条全市场行情价，之后才同步录制腿。
+  now += 1_000; deep = false; bid = 98;
+  recording.depthChanging('rh', market.marketId, false);
+  recording.onTop('rh', market.marketId, now);
+  recording.syncLegs();
+  now += 1_000; bid = 97;
+  recording.onTop('rh', market.marketId, now);
+  // 没有事先通知的切换（行情流重建）由 syncLegs 自己发现。
+  now += 1_000; deep = true; bid = 96;
+  recording.syncLegs();
+  recording.onTop('rh', market.marketId, now);
+  await recording.close(); closed = true;
+  const reader = openTickReader(file);
+  try {
+    assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 20).map(row => row.bid), [null, 99, null, 98, 97, null, 96]);
+  } finally { reader.close(); }
+});
+
 test('按币种名单录制：迁移写库失败时退避重试且不接受名单改动，总开关关着升级后仍是升级时的币种，剥头皮配对取 Entropy 代码', async t => {
   const { dir, closing } = tempDir(t);
   const file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');

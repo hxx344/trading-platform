@@ -1540,7 +1540,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const enabled = cfg.on ? Object.entries(cfg.pairs).filter(([, p]) => p.enabled).map(([k]) => k) : [];
     return [...new Set([...scalpTrader.active().map(pos => pos.pairKey), ...enabled])];
   };
-  /** 已启用、纳入自适应套利、纳入单边剥头皮或有实盘持仓的配对键（用于采集与逐笔录制）。 */
+  /** 已启用、纳入自适应套利、纳入单边剥头皮或有实盘持仓的配对键（用于采集；逐笔录制只在迁移名单与归属 Var 按量询价时用它，见第 50 节）。 */
   const activeKeys = (): Set<string> => new Set([
     ...twoLegActiveKeys(),
     ...scalpActiveKeys(),
@@ -1650,7 +1650,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (!subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? market.symbol);
         }
       }
-      runtime.tickIds = new Set(subscribed.keys());
+      const nextIds = new Set(subscribed.keys());
+      if (!isHyperliquidVenue(runtime.venue)) {
+        // 先给口径要变的录制腿标断点，再改订阅：退订时行情流会同步推一条全市场行情价。
+        for (const id of runtime.tickIds) if (!nextIds.has(id)) recording.depthChanging(runtime.venue, id, false);
+        for (const id of nextIds) if (!runtime.tickIds.has(id)) recording.depthChanging(runtime.venue, id, true);
+      }
+      runtime.tickIds = nextIds;
       runtime.stream?.setDepthMarkets(subscribed);
     }
     recording.syncLegs();

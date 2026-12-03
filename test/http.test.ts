@@ -702,7 +702,8 @@ test('HTTP v1：代理 JSON 409/400 替换已落盘的确认应答时，页面�
       const answer = await tracker.submit({ slot: 'proxy-fixture', label: '确认', domain: 'execution', operation: 'confirm' },
         number => writeTradeRequest('/api/confirm', { requestId: number, previewId: preview.id, confirmLive: true }));
       assert.equal(answer.state, 'recovered');
-      if (answer.state === 'recovered') assert.equal(answer.acceptance.receipt.reference.id, h.ex.recentJobs(10)[0]!.id);
+      assert.equal(answer.acceptance.state, 'accepted');
+      assert.equal(answer.acceptance.receipt.reference.id, h.ex.recentJobs(10)[0]!.id);
       assert.deepEqual(queries, [requestId]);
       assert.equal(writes, 1);
       assert.equal(tracker.snapshot(), null);

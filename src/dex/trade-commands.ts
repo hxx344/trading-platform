@@ -25,7 +25,21 @@ export const DEX_COMMANDS = {
 export type DexOperation = keyof typeof DEX_COMMANDS;
 export const DEX_OPERATIONS = Object.keys(DEX_COMMANDS) as DexOperation[];
 export const isDexOperation = (value: unknown): value is DexOperation => typeof value === 'string' && Object.hasOwn(DEX_COMMANDS, value);
-export const isDexCommandId = (value: unknown): value is string => typeof value === 'string' && value.length === 36 && UUID.test(value);
+type DexCommandIntent = 'stop' | 'write';
+const commandIdPrefix = (operation: DexOperation, intent: DexCommandIntent) => `dex-v1-${operation}-${intent}-`;
+
+export function dexCommandId(operation: DexOperation, intent: DexCommandIntent, nonce: string): string {
+  if (nonce.length !== 36 || !UUID.test(nonce)) throw new Error('DEX 交易请求随机编号无效');
+  return commandIdPrefix(operation, intent) + nonce.toLowerCase();
+}
+
+export function isDexCommandId(value: unknown, operation: DexOperation, intent?: DexCommandIntent): value is string {
+  if (typeof value !== 'string' || !UUID.test(value.slice(-36))) return false;
+  const prefix = value.slice(0, -36);
+  return intent ? prefix === commandIdPrefix(operation, intent)
+    : prefix === commandIdPrefix(operation, 'stop') || prefix === commandIdPrefix(operation, 'write');
+}
+
 export const isTradeSubject = (value: unknown): value is string => typeof value === 'string' && value.length === 43 && /^[\w-]+$/.test(value);
 
 export function dexCommandOperation(path: string): DexOperation | undefined {
@@ -33,9 +47,9 @@ export function dexCommandOperation(path: string): DexOperation | undefined {
   return isDexOperation(operation) ? operation : undefined;
 }
 
-export function isDexTradeStatus(value: unknown, operation: DexOperation, requestId: string): value is TradeRequestStatus {
+export function isDexTradeStatus(value: unknown, operation: DexOperation, requestId: unknown): value is TradeRequestStatus {
   const status = value as TradeRequestStatus | null;
-  if (!status || status.version !== TRADE_REQUEST_VERSION || status.domain !== 'dex'
+  if (!isDexCommandId(requestId, operation) || !status || status.version !== TRADE_REQUEST_VERSION || status.domain !== 'dex'
     || status.operation !== operation || status.requestId !== requestId) return false;
   if (status.state === 'unknown' || status.state === 'unavailable') return true;
   const resolution = tradeRequestResolution(status);
@@ -63,4 +77,10 @@ export function dexReductionInput(operation: DexOperation, input: Record<string,
     default:
       return undefined;
   }
+}
+
+export function isPureDexReduction(operation: DexOperation, input: Record<string, unknown>): boolean {
+  const reduced = dexReductionInput(operation, input);
+  if (!reduced || !Object.keys(input).every(key => Object.hasOwn(reduced, key))) return false;
+  return operation !== 'settings' || Object.keys(input.global as object).length === 1;
 }

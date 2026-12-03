@@ -22,9 +22,10 @@ export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): n
 export class DexOutcomeUnknown extends Error {}
 
 function numberedCommandId(input: DexPageRequest): string | undefined {
-  if (!input.tradeSubject || input.method !== 'POST' || !dexCommandOperation(input.path)) return undefined;
+  if (!input.tradeSubject || input.method !== 'POST') return undefined;
+  const operation = dexCommandOperation(input.path);
   const requestId = (input.body as { requestId?: unknown } | null)?.requestId;
-  return isDexCommandId(requestId) ? requestId : undefined;
+  return operation && isDexCommandId(requestId, operation) ? requestId : undefined;
 }
 
 function unavailableBeforeSending(input: DexPageRequest, message = 'DEX 价差服务未就绪'): DexPageAnswer {
@@ -126,7 +127,7 @@ export function createDexClient(socketPath: string): DexClient {
           const operation = input.tradeSubject && input.method === 'POST' ? dexCommandOperation(input.path) : undefined;
           if (operation && reply.status >= 200 && reply.status < 300) {
             const requestId = (input.body as { requestId?: unknown } | null)?.requestId;
-            if (!isDexCommandId(requestId) || !isDexTradeStatus(reply.body, operation, requestId)) throw new DexError('DEX 未返回相符的交易请求状态');
+            if (!isDexTradeStatus(reply.body, operation, requestId)) throw new DexError('DEX 未返回相符的交易请求状态');
           }
           return reply;
         }

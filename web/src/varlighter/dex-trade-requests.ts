@@ -1,4 +1,4 @@
-import { DEX_COMMAND_PATH, isDexCommandId, isDexOperation, isDexTradeStatus, dexReductionInput, type DexOperation } from '../../../src/dex/trade-commands.ts';
+import { DEX_COMMAND_PATH, dexCommandId, isDexCommandId, isDexOperation, isDexTradeStatus, isPureDexReduction, type DexOperation } from '../../../src/dex/trade-commands.ts';
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
 import { newRequestId } from '../request-ids.ts';
@@ -21,7 +21,7 @@ function readPending(getStorage: () => Storage): Snapshot {
     const ids = new Set<string>();
     const pending: PendingView[] = [];
     for (const item of items) {
-      if (!item || !isDexOperation(item.operation) || !isDexCommandId(item.requestId) || ids.has(item.requestId)
+      if (!item || !isDexOperation(item.operation) || !isDexCommandId(item.requestId, item.operation) || ids.has(item.requestId)
         || typeof item.target !== 'string' || item.target.length > 300) return { storage: 'invalid', items: [] };
       ids.add(item.requestId);
       pending.push({ operation: item.operation, target: item.target, requestId: item.requestId, sending: false });
@@ -38,13 +38,7 @@ function targetOf(operation: DexOperation, input: Input): string {
   return String(input.id ?? input.runId ?? input.clientId ?? input.firstClientId ?? '');
 }
 
-function isPureReduction(operation: DexOperation, input: Input): boolean {
-  const reduced = dexReductionInput(operation, input);
-  if (!reduced || !Object.keys(input).every(key => Object.hasOwn(reduced, key))) return false;
-  return operation !== 'settings' || Object.keys(input.global as object).length === 1;
-}
-
-export function createPendingDexCommands(getStorage: () => Storage, makeId = newRequestId) {
+export function createPendingDexCommands(getStorage: () => Storage, makeNonce = newRequestId) {
   let snapshot: Snapshot | undefined;
   const listeners = new Set<() => void>();
   const getSnapshot = () => snapshot ??= readPending(getStorage);
@@ -62,12 +56,12 @@ export function createPendingDexCommands(getStorage: () => Storage, makeId = new
     begin(operation: DexOperation, body: object): PendingDexCommand {
       const current = getSnapshot();
       const input = body as Input;
-      const canStop = isPureReduction(operation, input);
+      const canStop = isPureDexReduction(operation, input);
       if (current.storage !== 'ready' && !canStop) throw new ApiError('会话存储暂不可用，请先核对待查请求。指令尚未发送', 409);
       const target = targetOf(operation, input).slice(0, 300);
       const existing = current.items.find(item => item.operation === operation && item.target === target);
       if (existing) throw new ApiError(`已有待核对请求 ${existing.requestId}，请先查询原编号`, 409);
-      const pending = { operation, target, requestId: makeId() };
+      const pending = { operation, target, requestId: dexCommandId(operation, canStop ? 'stop' : 'write', makeNonce()) };
       const sending = { ...pending, sending: true };
       if (current.storage === 'ready') {
         try { save([...current.items, sending]); return pending; }

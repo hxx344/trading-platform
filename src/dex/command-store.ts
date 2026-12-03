@@ -4,7 +4,7 @@ import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION, tradeRequestResolut
 } from '../trade-request.ts';
 import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
-import { DEX_COMMANDS, dexReductionInput, isDexCommandId, isDexOperation, type DexOperation } from './trade-commands.ts';
+import { DEX_COMMANDS, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
 
 interface CommandIdentity {
   subject: string;
@@ -122,13 +122,8 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
   }
 
   return {
-    claimState(requestId: string): 'free' | 'claimed' | 'unavailable' {
-      const claim = find(requestId.toLowerCase());
-      if (claim === 'unavailable') return claim;
-      return claim === null ? 'free' : 'claimed';
-    },
-
     read(operation: DexOperation, requestId: string, subject: string, project: Project): TradeRequestResolution {
+      if (!isDexCommandId(requestId, operation)) return unknownRequest;
       const claim = find(requestId.toLowerCase());
       if (claim === 'unavailable') return unavailableRequest;
       return claim?.subject === digest(subject) && claim.operation === operation ? resolve(readRow(claim), project) : unknownRequest;
@@ -136,10 +131,14 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
 
     async submit(operation: DexOperation, raw: unknown, session: string,
       run: (input: Record<string, unknown>, commit?: DexCommandWrite) => Promise<DexPageAnswer>, project: Project): Promise<DexPageAnswer> {
-      if (!record(raw) || !isDexCommandId(raw.requestId)) return refused(400, 'request_id', '交易请求编号无效');
+      if (!record(raw) || !isDexCommandId(raw.requestId, operation)) return refused(400, 'request_id', '交易请求编号无效');
       const { requestId, input } = raw;
       if (Object.keys(raw).length !== 2 || !record(input) || Object.hasOwn(input, 'requestId')) {
         return refused(400, 'invalid_body', '交易参数须为独立对象，且只能指定一个请求编号');
+      }
+      const pureStop = isPureDexReduction(operation, input);
+      if (!isDexCommandId(requestId, operation, pureStop ? 'stop' : 'write')) {
+        return refused(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号的停发范围与提交参数不符，请核对原操作');
       }
       let fingerprint: string;
       try { fingerprint = digest(canonicalJson(input)); }
@@ -178,6 +177,8 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
         } catch {
           const uncertain = find(id);
           if (uncertain !== null) return existingReply(uncertain);
+          // After restart, only a stop id still proves that the command cannot enable trading.
+          if (!pureStop) throw error;
           retainedClaims.set(id, { ...row, rowKey: null });
         }
         return reduce(reduction);

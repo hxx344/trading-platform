@@ -2,7 +2,7 @@ import type { ModuleHttp, ModuleRequest, ModuleReply } from '../module-routes.ts
 import type { DexForward } from '../service/dex.ts';
 import { tradeRequestResolution, type TradeRequestStatusReader } from '../trade-request.ts';
 import { DexOutcomeUnknown } from './ipc.ts';
-import { DEX_COMMAND_PATH, DEX_COMMANDS, DEX_COMMAND_STATUS, DEX_OPERATIONS, dexCommandOperation, isDexOperation, isDexTradeStatus } from './trade-commands.ts';
+import { DEX_COMMAND_PATH, DEX_COMMANDS, DEX_COMMAND_STATUS, DEX_OPERATIONS, dexCommandOperation, isDexCommandId, isDexOperation, isDexTradeStatus } from './trade-commands.ts';
 
 const PREFIX = '/api/varlighter/';
 
@@ -41,6 +41,7 @@ export function dexTradeRequestReader(forward: DexForward | undefined): TradeReq
     operations: DEX_OPERATIONS,
     async read({ operation, requestId }, { subject, signal }) {
       if (!forward || !isDexOperation(operation)) return { state: 'unavailable' };
+      if (!isDexCommandId(requestId, operation)) return { state: 'unknown' };
       const reply = await forward.page({ method: 'GET', path: DEX_COMMAND_STATUS, tradeSubject: subject,
         query: [['operation', operation], ['requestId', requestId]] }, signal);
       return isDexTradeStatus(reply.body, operation, requestId) ? tradeRequestResolution(reply.body) : { state: 'unavailable' };

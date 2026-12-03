@@ -316,7 +316,7 @@ export async function routeDexTrade(views: VarLighterViews, request: DexPageRequ
   if (request.method === 'GET' && request.path === DEX_COMMAND_STATUS) {
     const query = new URLSearchParams(request.query);
     const operation = query.get('operation'), requestId = query.get('requestId');
-    if (query.size !== 2 || !isDexOperation(operation) || !isDexCommandId(requestId)) {
+    if (query.size !== 2 || !isDexOperation(operation) || !isDexCommandId(requestId, operation)) {
       return { status: 400, body: { code: 'trade_request_query', message: '须提供 DEX 交易请求操作和原编号' } };
     }
     try {

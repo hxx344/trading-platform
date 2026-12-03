@@ -1,4 +1,4 @@
-import { exactKeys, reject, text, UUID, VENUES, type Environment, type Quote } from '../contracts.ts';
+import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Environment, type Quote } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { createNativePortfolio, emptyNativePortfolioView } from '../dual-leg/native-portfolio.ts';
 import { commandDigest as digest } from '../legs/acceptance.ts';
@@ -24,7 +24,10 @@ export function createNativeExecution({ db, connectors, environment, executor, p
 
   let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
   let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
-  const activeNativeBindings = () => VENUES.flatMap(venue => pairExecution.availableAccount(venue) ?? []);
+  const byVenue = new Map(connectors.map(connector => [connector.venue, connector]));
+  // Keep a bound account whose connector disappeared so its failed reads are visible in the portfolio.
+  const activeNativeBindings = () => VENUES.map(pairExecution.boundAccount)
+    .filter((binding): binding is AccountBinding => binding !== undefined && byVenue.get(binding.venue)?.available?.() !== false);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
   async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void) {
     assertWriter();
@@ -70,7 +73,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
       (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
       UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
-    const activeVenues = connectors.map(connector => connector.venue).filter(venue => nativeRules && pairExecution.availableAccount(venue));
+    const activeVenues = [...byVenue.keys()].filter(venue => nativeRules && pairExecution.boundAccount(venue) && pairExecution.venueAvailable(venue));
     const rules = nativeRules?.view() ?? [];
     return {
       venues: activeVenues, error: nativeError,
@@ -164,11 +167,11 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   };
   return {
     api,
-    checkPairOwnership(plan: Preview, session: string) {
-      if (plan.intent.market === 'native' && plan.intent.native) {
-        if (plan.intent.native.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
-        requireNative().guard(plan.intent.native, session);
-      }
+    checkManualOwnership(plan: PairPreview, session: string) {
+      const ticket = plan.intent.native;
+      if (!ticket) return;
+      if (ticket.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
+      requireNative().guard(ticket, session);
     },
     accountChanged() { nativePortfolioDirty = true; },
     jobFinalized(job: Job) { if (job.market === 'native') nativePortfolioDirty = true; },

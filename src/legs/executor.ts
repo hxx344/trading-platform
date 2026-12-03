@@ -13,8 +13,8 @@ import type { Store } from '../store.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from '../four-leg-fill.ts';
 import { midOf, proportionalHedge } from './sizing.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
-import { createJobHistory, marketOfJob } from './job-history.ts';
-import type { PairExecutionPolicy } from './pair-policy.ts';
+import { createJobHistory, type PairJobRecords } from './job-history.ts';
+import type { LegRuleReads, PairExecutionPolicies } from './pair-policy.ts';
 import type { RebalanceLegRead, RebalancePolicy } from './rebalance-policy.ts';
 import { commandDigest as digest, createAcceptance, REBALANCE_ACTION } from './acceptance.ts';
 import { commitPlacement, placePrepared, preparePlacement } from './order-placement.ts';
@@ -323,8 +323,6 @@ export interface CoreExecutorOptions {
    * accepted. The live canary sets them; the service runs without, and then no job is bounded by notional.
    */
   notionalLimits?: NotionalLimits;
-  /** Checks rule-owned positions on the bound account synchronously, including inside the confirm transaction. */
-  checkHynixRebalance?: (venue: Venue, accountKey: string) => void;
   /** Extra checks before a transfer pair is switched on (after ownership is proven); throws a ContractError to refuse. */
   enableGuard?: TransferDeps['enableGuard'];
   /** Checks a transfer pair's new settings from the page before they are stored; throws a ContractError to refuse. */
@@ -391,21 +389,22 @@ const averageOf = (ops: readonly Pick<Operation, 'filledQuantity' | 'averagePric
 const CLIENT_ORDER_ID_LENGTH = 34;
 
 interface ExecutionLifecycle {
-  checkPairOwnership(plan: Preview, session: string): void;
   accountChanged(): void;
   jobFinalized(job: Job): void;
   sendingStopped(): void;
   close(): void;
 }
 
-export function createExecutorCore({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: CoreExecutorOptions, policies: { pairs: Record<Market, PairExecutionPolicy>; rebalance: RebalancePolicy }, lifecycle: ExecutionLifecycle) {
-  const { pairs, rebalance } = policies;
+export function createExecutorCore({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: CoreExecutorOptions, policies: {
+  pairs: PairExecutionPolicies;
+  rebalance: RebalancePolicy;
+  records: PairJobRecords;
+  requireRebalanceAuthority(venue: Venue, accountKey: string): void;
+}, lifecycle: ExecutionLifecycle) {
+  const { pairs, rebalance, records, requireRebalanceAuthority } = policies;
+  const { marketOfJob } = records;
   // Caps are optional; a malformed cap stops the start instead of being ignored.
   const limits = notionalLimits ? parseNotionalLimits(notionalLimits) : null;
-  // A standalone live executor can share the account while using a different data directory from the rule owner.
-  const requireRebalanceAuthority = checkHynixRebalance ?? (() => {
-    if (environment === 'mainnet') reject('rebalance_service_required', '手动调平需要核对实盘规则持仓，请使用正式服务的海力士页面', 409);
-  });
   // An override passed as undefined keeps the default instead of turning the budget into NaN arithmetic.
   const budgets: Budgets = { ...DEFAULT_BUDGETS, ...Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined)) };
   // The client order id has three digits for a leg's order index (chaseOrderLimit caps both legs), and the band must stay strictly inside the book.
@@ -834,7 +833,6 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
   async function readQuote(venue: Venue, symbol: string, quantity?: string): Promise<Quote> {
     try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal, ...(quantity !== undefined ? { quantity } : {}) })), venue, symbol); } catch (error) { return readFailure(error); }
   }
-  /** Reads variational RFQ quote(s) before CEX quote(s) so CEX timestamps stay tight within pairQuoteWindowMs. */
   function checkPairBooks(books: readonly [Quote, Quote]): { at: number; validUntil: number } {
     assertWriter();
     const at = now();
@@ -844,6 +842,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
     return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
   }
+  /** Reads Variational RFQs first so CEX timestamps stay tight within pairQuoteWindowMs. */
   async function readPairQuotes(requests: readonly { venue: Venue; symbol: string; quantity?: string }[]): Promise<Quote[]> {
     if (!requests.some(item => item.venue === 'variational')) {
       return Promise.all(requests.map(item => readQuote(item.venue, item.symbol, item.quantity)));
@@ -945,9 +944,10 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     for (const leg of intent.legs) if (leg.orderType === 'chase') chaseConnector(leg.venue);
     for (const leg of intent.legs) if (leg.orderType === 'local-chase' && connectorFor(leg.venue).capabilities.postOnly !== true) reject('chase_unsupported', `${VENUE_NAMES[leg.venue]} 连接器不支持只挂单，不能本地追价`, 409);
     intent.legs.forEach((leg, index) => { if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${accounts[index].account_key}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409); });
-    const native = intent.native;
+    const policy = pairs[intent.market];
+    const quoteQuantity = policy.quoteQuantity?.(intent);
     const readPlanQuote = (leg: PairIntent['legs'][number]) => {
-      const quote = readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity);
+      const quote = readQuote(leg.venue, leg.symbol, leg.quantity ?? quoteQuantity);
       return onQuoteRead ? quote.then(book => { onQuoteRead(); return book; }) : quote;
     };
     const reads = await (async () => {
@@ -974,14 +974,6 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
         return { binding: base.binding, instrument: base.instrument, quote, snapshot: base.snapshot };
       }));
     })();
-    if (native) {
-      const longAssetClass = reads[0]!.instrument.assetClass ?? 'crypto';
-      const shortAssetClass = reads[1]!.instrument.assetClass ?? 'crypto';
-      if (longAssetClass !== shortAssetClass) {
-        reject('asset_class_mismatch', '两腿合约资产类别不一致（加密与股票/ETF 不可跨类配对），禁止下单', 409);
-      }
-    }
-    const policy = pairs[intent.market];
     const quantities = policy.size(intent, [reads[0]!, reads[1]!]);
     const at = now();
     const quoteEvidence = [reads[0]!.quote, reads[1]!.quote] as const;
@@ -1026,10 +1018,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const bounded = intent.legs.some(leg => leg.priceBound !== undefined);
     const notional = jobNotional(legs);
     checkNotional(notional, intent.action);
-    if (native?.automation) {
-      if (legs.some(leg => !isZero(leg.baseline))) reject('native_position', '启动自动规则需要两腿的同方向持仓均为零', 409);
-      if (cmp(notional, native.automation.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
-    }
+    policy.checkPreview?.(intent, { legs, notional });
     const capNote = !limits ? null
       : `名义金额按价格保护界限计 ${notional} USDT；单笔上限 ${limits.perJob} USDT，累计开仓上限 ${limits.totalOpen} USDT（确认时按当时累计再核一次，超限拒绝；对冲腿市价成交可能高于此估算）。`;
     const value: PairPreview = {
@@ -1145,7 +1134,10 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     },
     requireRebalanceAuthority,
     checkPlanNotional: (plan, action) => checkNotional(jobNotional(plan.legs), action),
-    checkPairOwnership: lifecycle.checkPairOwnership,
+    checkPairOwnership(plan, session) {
+      if (!plan.rebalance) pairs[plan.intent.market].checkManualOwnership?.(plan, session);
+    },
+    jobFields: records.jobFields,
     readJob, jobView,
     acceptedEvent: (jobId, detail) => event(jobId, 'job-accepted', detail),
   });
@@ -1402,13 +1394,14 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
    */
   async function guardLead(job: PairJob, leadQuantity?: string): Promise<Quote[]> {
     if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
+    const orderRules = pairs[marketOfJob(job)].orders;
     const hasVar = job.legs.some(leg => leg.venue === 'variational');
     const quoteQty = (leg: PlannedLeg) => leg.index === 0 && leadQuantity ? leadQuantity : unfilledOf(job, leg.index);
     const checks = await (async () => {
       if (!hasVar) {
         return Promise.all(job.legs.map(async leg => {
           const binding = bindingStillValid(leg);
-          const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol), checkNativeRules(job, leg)]);
+          const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol), orderRules?.checkInstrument(job, leg, legRuleReads)]);
           return { leg, quote, snapshot };
         }));
       }
@@ -1416,7 +1409,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
         const binding = bindingStillValid(leg);
         const [snapshot, , quote] = await Promise.all([
           readAccount(binding, leg.symbol),
-          checkNativeRules(job, leg),
+          orderRules?.checkInstrument(job, leg, legRuleReads),
           leg.venue === 'variational' ? readQuote(leg.venue, leg.symbol, quoteQty(leg)) : Promise.resolve(null),
         ]);
         return { leg, snapshot, quote };
@@ -1435,7 +1428,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const own = opsOf(job.id);
     for (const { leg, quote, snapshot } of checks) {
       const price = leg.orderSide === 'buy' ? quote.ask : quote.bid, bound = leg.priceBound ?? null;
-      if (job.nativeOpenCap && cmp(legNotional({ ...leg, quote }), job.nativeOpenCap) > 0) reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
+      orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }));
       const posting = leg.index === 0 && leg.orderType === 'local-chase';
       if (!posting && bound !== null && (leg.orderSide === 'buy' ? cmp(price, bound) > 0 : cmp(price, bound) < 0)) reject('price_moved', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 盘口 ${price} 已越过价格保护界限 ${bound}，未发送`, 409);
       const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: unfilledOf(job, leg.index) }, snapshot, job.action, own);
@@ -1504,29 +1497,22 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
    */
   async function guardHedge(job: PairJob, quantity: string): Promise<void> {
     const leg = job.legs[1], binding = bindingStillValid(leg);
-    const [snapshot] = await Promise.all([readAccount(binding, leg.symbol), checkNativeRules(job, leg, quantity)]);
+    const orderRules = pairs[marketOfJob(job)].orders;
+    const [snapshot] = await Promise.all([readAccount(binding, leg.symbol), orderRules?.checkInstrument(job, leg, legRuleReads, quantity)]);
     // This job's own orders may still show in a snapshot read just after they ended (as in guardLead): a chasing hedge's post cancelled a moment ago.
     const own = opsOf(job.id);
     const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: '0' }, snapshot, job.action, own);
     if (cmp(baseline, expectedPosition(job, 1)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，对冲腿未发送`, 409);
   }
-  async function checkNativeRules(job: PairJob, leg: PlannedLeg, hedgeQuantity?: string) {
-    if (job.market !== 'native') return;
-    const current = await readInstrument(leg.venue, leg.symbol);
-    if (cmp(current.contractSize, leg.instrument.contractSize) !== 0 || (!hedgeQuantity && current.catalogVersion !== leg.instrument.catalogVersion)) {
-      reject('native_instrument', '原生合约目录规则已变化，请重新核对', 409);
-    }
-    // After a lead fill, a harmless catalog revision must not prevent a market hedge.
-    if (hedgeQuantity && current.catalogVersion !== leg.instrument.catalogVersion) {
-      let quote = leg.quote;
-      if (job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0) {
-        const currentBook = await readQuote(leg.venue, leg.symbol);
-        checkBook(currentBook, now(), budgets.sendQuoteMaxAgeMs);
-        quote = currentBook;
-      }
-      checkQuantity({ ...leg, quantity: hedgeQuantity }, current, quote, job.action);
-    }
-  }
+  const legRuleReads: LegRuleReads = {
+    instrument: readInstrument,
+    async freshBook(venue, symbol) {
+      const quote = await readQuote(venue, symbol);
+      checkBook(quote, now(), budgets.sendQuoteMaxAgeMs);
+      return quote;
+    },
+    checkQuantity,
+  };
 
   async function send(job: Job, index: 0 | 1, quantity: string, attempt = 0, lead: { batch: number; price: string | null; books?: readonly Quote[] } = { batch: 0, price: null }): Promise<void> {
     const leg = legAt(job, index);
@@ -1955,7 +1941,9 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
         const reason = error instanceof Error ? error.message.slice(0, 200) : '发送前检查失败';
         const retry = error instanceof ContractError && ['venue_read_failed', 'quote_window', 'four_leg_peer'].includes(error.code);
         if (retry && now() < job.deadlineAt) { write(() => { const current = readJob(job.id); if (current.reason !== reason) { current.reason = reason; saveJob(current); } }); return; }
-        write(() => finish(readJob(job.id), 'failed', reason, error instanceof ContractError && (error.code === 'price_moved' || error.code === 'native_budget') ? error.code : undefined)); return;
+        const code = error instanceof ContractError ? error.code : null;
+        const endCode = code === 'price_moved' ? code : code ? pairs[marketOfJob(job)].orders?.leadEndCode(code) : undefined;
+        write(() => finish(readJob(job.id), 'failed', reason, endCode)); return;
       }
       try { await sendLead(job, books, 0, 0); }
       catch (error) {
@@ -2028,9 +2016,10 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       try { await guardHedge(job, hedgeNow); }
       catch (error) {
         // A position that disagrees may be the venue lagging behind the last fill (L110); it must persist through the grace before a person is called.
-        const waiting = error instanceof ContractError && error.code === 'venue_read_failed' ? '账户读取'
-          : error instanceof ContractError && error.code === 'position_changed' ? '持仓核对'
-          : job.market === 'native' && error instanceof ContractError && ['quote_stale', 'quote_incomplete', 'quote_future'].includes(error.code) ? '合约最小名义额的新盘口' : null;
+        const code = error instanceof ContractError ? error.code : null;
+        const waiting = code === 'venue_read_failed' ? '账户读取'
+          : code === 'position_changed' ? '持仓核对'
+          : code ? pairs[marketOfJob(job)].orders?.hedgeWaitReason(code) : undefined;
         if (waiting) {
           const message = error instanceof Error ? error.message : '未知';
           // A wait recorded by a previous writer restarts at the takeover, so a fresh process still gets the full grace.
@@ -2457,7 +2446,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       };
     });
     return { action: job.action, legs };
-  });
+  }, records.marketCondition);
 
   function jobView(id: string) {
     const job = readJob(id), ops = opsOf(id);
@@ -2587,9 +2576,9 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks,
     venueAvailable,
     recordedMarket: (id: string) => readJob(id).market,
-    availableAccount(venue: Venue): AccountBinding | undefined {
+    boundAccount(venue: Venue): AccountBinding | undefined {
       const row = accountFor(venue);
-      return row && venueAvailable(venue) ? bindingOf(row) : undefined;
+      return row && bindingOf(row);
     },
     checkPreviewLegs(legs: readonly PlannedLeg[]) {
       for (const leg of legs) {

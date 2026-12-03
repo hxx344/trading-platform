@@ -1,6 +1,7 @@
-import { nearestBarrels, quantityForBarrels, splitBarrels } from '../barrels.ts';
-import { VENUE_NAMES, reject, type Instrument, type Market, type PairIntent, type Quote } from '../contracts.ts';
+import { quantityForBarrels, splitBarrels } from '../barrels.ts';
+import { VENUE_NAMES, reject, type Action, type Instrument, type Market, type PairIntent, type Quote, type Venue } from '../contracts.ts';
 import { add, cmp, mul, sub } from '../decimal.ts';
+import type { Job, PairJob, PairPreview, PlannedLeg } from './executor.ts';
 import { midOf, proportionalHedge, quantityForNotional, splitSteps } from './sizing.ts';
 
 export type Pair<T> = readonly [T, T];
@@ -9,8 +10,28 @@ type BatchLeg = Readonly<Pick<Instrument, 'symbol' | 'venue'>> & { readonly quan
 export interface PairBatch { quantities: Pair<string>; description: string }
 export type SplitPairBatches = (legs: Pair<BatchLeg>, count: number) => PairBatch[];
 
+/** Execution authenticates venue reads and applies the same quantity and quote limits to all order policies. */
+export interface LegRuleReads {
+  instrument(venue: Venue, symbol: string): Promise<Instrument>;
+  freshBook(venue: Venue, symbol: string): Promise<Quote>;
+  checkQuantity(leg: PlannedLeg, instrument: Instrument, quote: Pick<Quote, 'bid'>, action: Action): void;
+}
+
+interface PairOrderRules {
+  checkInstrument(job: PairJob, leg: PlannedLeg, reads: LegRuleReads, hedgeQuantity?: string): Promise<void>;
+  checkLeadBudget(job: PairJob, leg: PlannedLeg, notional: () => string): void;
+  leadEndCode(code: string): Job['endCode'];
+  hedgeWaitReason(code: string): string | undefined;
+}
+
 export interface PairExecutionPolicy {
-  size(intent: Readonly<Pick<PairIntent, 'legs' | 'native'>>, reads: Pair<SizingRead>): Pair<string>;
+  size(intent: Readonly<PairIntent>, reads: Pair<SizingRead>): Pair<string>;
+  /** Amount requested from a size-sensitive quote source when the leg has no explicit contract quantity. */
+  quoteQuantity?(intent: PairIntent): string | undefined;
+  checkPreview?(intent: PairIntent, result: Pick<PairPreview, 'legs' | 'notional'>): void;
+  checkManualOwnership?(plan: PairPreview, session: string): void;
+  /** Used for accepted jobs as well as jobs recovered from the ledger. */
+  orders?: PairOrderRules;
   split: SplitPairBatches;
   /** Equal contract-adjusted exposure, or the planned ratio when the legs have different units. */
   exposure: { unit(symbol: string): string; reportBarrels?: true } | null;
@@ -55,18 +76,4 @@ export const notionalPairPolicy: PairExecutionPolicy = {
       return { quantities: [part, hedgePart], description: `分 ${count} 批后第 ${i + 1} 批首腿 ${part}、对冲腿 ${hedgePart}` };
     });
   },
-};
-
-export const nativePairPolicy: PairExecutionPolicy = {
-  // The same physical-size grid applies to quantities in the native contract's base asset.
-  exposure: { unit: symbol => symbol.slice(0, -4) },
-  size(intent, [lead, hedge]) {
-    const ticket = intent.native ?? reject('native_ticket', '原生跨所需要有效的交易意图', 500);
-    const leadQuantity = quantityForBarrels(ticket.quantity, lead.instrument);
-    const hedgeQuantity = quantityForBarrels(ticket.quantity, hedge.instrument);
-    if (leadQuantity !== null && hedgeQuantity !== null) return [leadQuantity, hedgeQuantity];
-    const [low, high] = nearestBarrels(ticket.quantity, [lead.instrument, hedge.instrument]);
-    return reject('native_step', `每腿 ${ticket.quantity} ${ticket.symbol.slice(0, -4)} 无法同时满足两所数量步长，可用相邻数量 ${low} 或 ${high}`);
-  },
-  split: (legs, count) => splitExposureBatches(legs, count, legs[0].symbol.slice(0, -4), '基础币'),
 };

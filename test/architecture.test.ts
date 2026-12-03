@@ -21,6 +21,7 @@ function layer(file: string): number {
   if (foundation.has(file) || file.startsWith('src/core/')) return 0;
   if (file.startsWith('src/dual-leg/')) return 1; // Shared market and position readers sit below execution and business code.
   if (contracts.has(file) || file.startsWith('src/vendor/') || (file.startsWith('src/live/') && file !== 'src/live/canary.ts')) return 1;
+  if (file === 'src/legs/legacy-pair-records.ts') return 3; // Only the facade decodes historical business markers.
   if (execution.has(file) || file.startsWith('src/legs/')) return 2;
   return 3; // Business modules and process wiring. A newly added business directory is covered automatically.
 }
@@ -52,8 +53,9 @@ test('执行器装配入口为生产、模拟和 canary 提供同一套业务政
   assert.equal(layer('src/legs/executor.ts'), 2);
   assert.equal(layer('src/executor.ts'), 3);
   checkBaseline(runtime.get('src/executor.ts')!, [
-    'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/oil/execution-policy.ts',
-    'src/hynix/execution-policy.ts', 'src/goldoil/held.ts', 'src/native-spread/executor-runtime.ts',
+    'src/contracts.ts', 'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/legs/legacy-pair-records.ts',
+    'src/oil/execution-policy.ts', 'src/hynix/execution-policy.ts', 'src/goldoil/held.ts',
+    'src/native-spread/executor-runtime.ts', 'src/native-spread/order-policy.ts',
   ]);
   for (const entry of ['src/service/main.ts', 'src/main.ts', 'src/live/canary.ts']) {
     assert.ok(runtime.get(entry)?.has('src/executor.ts'), entry);

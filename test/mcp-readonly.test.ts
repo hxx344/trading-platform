@@ -837,14 +837,28 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
     assert.equal(tight.positions.some(position => position.orders.some(order => 'quotes' in order || 'path' in order)), false);
     assert.equal(tight.tradesTotal, 50);
     assert.equal(Object.keys(tight).at(-1), 'trades');
-    if (trades > 0) assert.ok(tight.tradesShown <= trades && tight.trades.length === tight.tradesShown);
+    assert.equal(tight.trades.length, tight.tradesShown);
+    assert.deepEqual(tight.trades.map(t => t.id), Array.from({ length: tight.tradesShown }, (_, i) => `t-${i}`), '留下的是最近的几笔');
+    if (trades > 0) assert.equal(tight.tradesTrimmedForSize, tight.tradesShown < trades ? trades : undefined);
     else { assert.equal(tight.tradesShown, 0); assert.equal(tight.tradesTrimmedForSize, undefined); }
+    if (count === 4) {
+      // 4 仓去掉逐笔盘口就够了：不走第二级，每仓 40 条订单都在。
+      assert.equal(tight.positionOrdersTrimmedForSize, undefined);
+      assert.ok(tight.positions.every(position => position.ordersTotal === undefined && position.orders.length === 40));
+    }
     if (count === 20) {
       assert.equal(tight.positionOrdersTrimmedForSize, true);
       assert.ok(tight.positions.every(position => position.ordersTotal === 40 && position.orders.length === 5));
       assert.deepEqual(tight.positions[1]!.orders.map(order => order.clientId), [135, 136, 137, 138, 139].map(i => 35184372088832 + i), '留下的是最近 5 条');
     }
   }
+  // 超预算但在途持仓没有可省的内容时不出现这两个标记。
+  const bulky = projectScalpView({ ...scalpStub, positions: [], note: 'x'.repeat(OUTPUT_MAX_BYTES) }, { trades: 15 }) as Tight;
+  assert.equal(bulky.orderQuotesOmittedInPositions, undefined);
+  assert.equal(bulky.positionOrdersTrimmedForSize, undefined);
+  assert.equal(bulky.tradesShown, 0);
+  assert.equal(bulky.tradesTrimmedForSize, 15);
+  assert.equal(Object.keys(bulky).at(-1), 'trades');
   // 没超预算时不动在途持仓，也不出现这两个标记。
   assert.equal((parsed as unknown as Tight).orderQuotesOmittedInPositions, undefined);
   assert.equal((parsed as unknown as Tight).positionOrdersTrimmedForSize, undefined);

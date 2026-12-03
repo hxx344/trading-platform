@@ -751,8 +751,9 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
       leadMoveBps: 6, signalAt: T0 - 60_701, sentAt: T0 - 60_700, ackAt: T0 - 60_000, confirmAt: T0 - 60_000, confirmSource: 'sync', status: 'filled', prepMs: 3, httpMs: 700,
     }],
   }], T0);
+  // 成交的交易所时间比本机发单时刻早 2 秒（本机时钟偏快）：查询起点往前留了一分钟，仍要取得到。
   engStore.upsertEntropyFills([{
-    accountHash: entropyAccountHashOf(SCALP_ADDRESS), tid: 1, oid: 1, cloid: cloidOf(seedClientId), time: T0 - 60_250, coin: 'io:NVDA', side: 'B', dir: 'Open Long',
+    accountHash: entropyAccountHashOf(SCALP_ADDRESS), tid: 1, oid: 1, cloid: cloidOf(seedClientId), time: T0 - 62_700, coin: 'io:NVDA', side: 'B', dir: 'Open Long',
     crossed: true, px: 180, sz: 1, notionalUsd: 180, feeUsd: 0.015, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: null, livePositionId: null, livePurpose: null,
     assumedFeeBps: null, catalogFeeBps: null, deployerFeeScale: null, growthMode: null, hlCrossRate: null, hlReferralDiscount: null, hlStakingDiscount: null, hypePriceUsd: null,
     recordedAt: T0,
@@ -888,11 +889,11 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   assert.equal(statBody.stats.historyTrades, 1);
   assert.equal(statBody.stats.all.orders.sent, 1);
   assert.equal(statBody.stats.all.latency.httpMs.p50, 700);
-  assert.deepEqual(statBody.stats.all.latency.sendToMatchMs, { n: 1, p50: 450, p90: 450, max: 450 });
-  assert.equal(statBody.stats.all.latency.matchToAckMs.p50, 250);
+  assert.deepEqual(statBody.stats.all.latency.sendToMatchMs, { n: 1, p50: -2000, p90: -2000, max: -2000 });
+  assert.equal(statBody.stats.all.latency.matchToAckMs.p50, 2700);
   assert.deepEqual(Object.keys(statBody.stats.byPair), ['binance:NVDAUSDT|entropy:NVDA']);
-  assert.equal(statBody.trades[0]!.orders[0]!.matchedAt, T0 - 60_250);
-  assert.equal(statBody.trades[0]!.orders[0]!.sendToMatchMs, 450);
+  assert.equal(statBody.trades[0]!.orders[0]!.matchedAt, T0 - 62_700, '成交时刻早于最早发单时刻也取得到');
+  assert.equal(statBody.trades[0]!.orders[0]!.sendToMatchMs, -2000);
   assert.equal(Object.keys(viewRes.body as object).at(-1), 'trades', '成交明细排在应答最后');
   assert.ok(scalpBody.leadFeed.catalogOkAt !== null);
   assert.equal(scalpBody.account.configured, true);

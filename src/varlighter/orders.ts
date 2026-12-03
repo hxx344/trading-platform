@@ -52,10 +52,10 @@ export interface VenueTrader {
 
 const EXCHANGE_URL = 'https://api.hyperliquid.xyz/exchange';
 const RESPONSE_LIMIT = 256 * 1024;
-/** 一笔单发出后过这么久就不可能再被执行：Lighter 的交易 10 分钟后过期，在那之前都可能被打包；Entropy 的请求是同步受理的，留一分钟。
- * 上层在这之后读账户、持仓上没有痕迹，才认定没有成交。 */
 /** Hyperliquid 系交易所对 IOC 到达时没有对手价的回报文字；发单侧与剥头皮统计共用这一份。 */
 export const IOC_MISS_TEXT = /could not immediately match/i;
+/** 一笔单发出后过这么久就不可能再被执行：Lighter 的交易 10 分钟后过期，在那之前都可能被打包；Entropy 的请求是同步受理的，留一分钟。
+ * 上层在这之后读账户、持仓上没有痕迹，才认定没有成交。 */
 export const ORDER_EXPIRY_MS = { entropy: 60_000, xyz: 60_000, lighter: 11 * 60_000, rh: 11 * 60_000 } as const;
 const LIGHTER_FIRST_POLL_MS = 320, LIGHTER_POLL_TRIES = 10, LIGHTER_POLL_MS = 200, LIGHTER_WS_WAIT_MS = 1_500;
 export const AUTH_TTL_SEC = 3600, AUTH_RENEW_MS = 50 * 60_000;

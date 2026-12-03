@@ -312,26 +312,33 @@ export function projectScalpView(raw: unknown, opts: { trades: number; symbol?: 
   out.tradesShown = 0;
   out.trades = [];
   const shownPositions = Array.isArray(out.positions) ? out.positions : null;
+  // 两个标记只在确实省略了内容时出现。
+  const hasOrderQuotes = (position: unknown): boolean => isPlainObject(position) && Array.isArray(position.orders)
+    && position.orders.some(order => isPlainObject(order) && ('quotes' in order || 'path' in order));
   if (shownPositions && sizeOf() > SCALP_OUTPUT_BUDGET_BYTES) {
-    out.positions = shownPositions.map(stripScalpOrderQuotes);
-    out.orderQuotesOmittedInPositions = true;
+    if (shownPositions.some(hasOrderQuotes)) {
+      out.positions = shownPositions.map(stripScalpOrderQuotes);
+      out.orderQuotesOmittedInPositions = true;
+    }
     if (sizeOf() > SCALP_OUTPUT_BUDGET_BYTES) {
+      let trimmed = false;
       out.positions = (out.positions as unknown[]).map(position => {
         if (!isPlainObject(position) || !Array.isArray(position.orders) || position.orders.length <= SCALP_POSITION_ORDERS_KEPT) return position;
+        trimmed = true;
         return { ...position, ordersTotal: position.orders.length, orders: position.orders.slice(-SCALP_POSITION_ORDERS_KEPT) };
       });
-      out.positionOrdersTrimmedForSize = true;
+      if (trimmed) out.positionOrdersTrimmedForSize = true;
     }
   }
-  if (requested === 0) return out;
   // 每笔多算 1 字节逗号；标记字段先写上再量，量出来的是上界。
   const tradeBytes = shownTrades.map(item => Buffer.byteLength(JSON.stringify(item)) + 1);
-  out.tradesTrimmedForSize = requested;
+  if (requested > 0) out.tradesTrimmedForSize = requested;
   let used = sizeOf();
   let keepCount = 0;
   while (keepCount < requested && used + tradeBytes[keepCount]! <= SCALP_OUTPUT_BUDGET_BYTES) used += tradeBytes[keepCount++]!;
   if (keepCount === requested) delete out.tradesTrimmedForSize;
   out.tradesShown = keepCount;
+  // 重新挂一次，成交明细始终是最后一个键（上面新加的标记排在它前面）。
   delete out.trades;
   out.trades = shownTrades.slice(0, keepCount);
   return out;

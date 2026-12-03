@@ -11,10 +11,11 @@ import { ContractError, TRANSFER_CONFIG_KEYS, UUID, VENUES, exactKeys, parsePage
 import { NATIVE_SYMBOLS } from './native-spread/symbols.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS } from './native-spread/portfolio.ts';
 import type { Executor } from './executor.ts';
-import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
+import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
+import { isSettingsPath, serveSettingsRoute } from './http-settings.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
 import { openSessionStore, type SessionInfo, type SessionStore } from './sessions.ts';
-import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, ReadTokenError, readTokenHostView, readTokenNewsView, readTokenScope, readTokenSystemStatus, readTokenUpdateView, type ReadScope, type ReadTokens } from './read-token.ts';
+import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, ReadTokenError, readTokenHostView, readTokenNewsView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens } from './read-token.ts';
 import type { Redactor } from './read-redact.ts';
 import type { WebApp } from './web-assets.ts';
 import type { UpdateView } from './service/update-types.ts';
@@ -1205,26 +1206,10 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (typeof intervalMinutes !== 'number') return send(response, 400, { code: 'summary_interval', message: '间隔须为整数分钟' });
       return send(response, 200, views.summary.setInterval(intervalMinutes));
     }
-    if (url.pathname === '/api/update' || url.pathname === '/api/update/check' || url.pathname === '/api/update/apply') {
-      if (privateSocket && kind !== null) {
-        if (request.headers[LEGACY_UPDATE_HEADER] === '1') {
-          const job = imports?.legacyUpdate?.();
-          if (job && (kind === 'update' || kind === 'check')) return send(response, 200, { job }, { [CONTROL_HEADER]: '1' });
-          const since = Number(request.headers['x-trading-platform-update-since'] ?? 0);
-          if (job?.phase === 'running' && !job.stale && job.startedAt >= since) return send(response, 409, { code: 'update_busy', message: '正在更新，请等待结束' });
-        }
-        return handOff(response);
-      }
-      if (!views?.update) return send(response, 404, { code: 'not_found', message: '本服务没有在线更新' });
-      if (kind === 'update') { const view = views.update.status(); return send(response, 200, tokenAnswers.has(response) ? readTokenUpdateView(view as UpdateView) : view); }
-      if (kind === 'check') { exactKeys(await readJson(request), []); return send(response, 200, await views.update.check()); }
-      if (kind === 'apply') return send(response, 200, views.update.apply(await readJson(request)));
-    }
-    if (url.pathname === '/api/import') {
-      if (!imports) return send(response, 404, { code: 'not_found', message: '本服务没有开启页面导入' });
-      if (request.method === 'GET') return send(response, 200, { result: imports.latest() });
-      if (request.method === 'POST') return send(response, 200, imports.submit(await readJson(request)));
-    }
+    if (isSettingsPath(url.pathname) && await serveSettingsRoute({
+      path: url.pathname, kind, request, response, imports, update: views?.update, privateSocket,
+      token: tokenAnswers.has(response), send, handOff,
+    })) return;
     if (request.method === 'GET' && url.pathname === '/api/observe') {
       const venue = url.searchParams.get('venue') ?? '', symbol = url.searchParams.get('symbol') ?? '';
       if (!(VENUES as readonly string[]).includes(venue)) return send(response, 400, { code: 'venue', message: '交易所无效' });

@@ -9,9 +9,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createControl } from '../src/control/main.ts';
 import { createExecutorServer } from '../src/http.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { readImportResult } from '../src/service/import-handoff.ts';
+import { takeImportRequest, writeImportResult } from '../src/service/import-helper-channel.ts';
 import { legacyUpdateJob } from '../src/service/update-legacy.ts';
 import { takeUpdateRequest } from '../src/service/update-helper.ts';
-import { takeImportRequest } from '../src/service/import-helper-channel.ts';
 import { createHarness } from './harness.ts';
 
 test('在线更新经执行面授权，控制面校验原请求并沿用 root 助手的交接文件', async t => {
@@ -34,8 +37,18 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   const port = (control.server.address() as AddressInfo).port, base = `http://127.0.0.1:${port}`;
   const legacyDir = join(h.dir, 'old-import');
   mkdirSync(legacyDir);
+  const readTokens = createReadTokens({ dir: h.dir });
+  const system = readTokens.generate({ name: '系统只读测试', scopes: ['system'] });
+  const other = readTokens.generate({ name: '范围错误测试', scopes: ['public'] });
+  let submissions = 0;
   const engine = createExecutorServer({ executor: h.ex, browserPort: port, accessToken: 'update-test-login',
-    imports: { submit: () => { throw new Error('unexpected import'); }, latest: () => null, legacyUpdate: () => legacyUpdateJob(legacyDir) } });
+    readTokens,
+    imports: {
+      submit: body => { submissions++; return submitImportRequest(legacyDir, body); },
+      latest: () => readImportResult(legacyDir),
+      legacyUpdate: () => legacyUpdateJob(legacyDir),
+    },
+  });
   engine.listen(socketPath);
   await once(engine, 'listening');
   t.after(async () => {
@@ -70,6 +83,31 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   const file = join(handoff, 'update-request.json');
   const statusJob = async () => (await (await fetch(base + '/api/update', { headers })).json() as { job: typeof oldJob | null }).job;
   assert.deepEqual(await statusJob(), oldJob);
+  const bearer = { authorization: `Bearer ${system.token}` };
+  const updateRead = await fetch(base + '/api/update', { headers: bearer });
+  assert.equal(updateRead.status, 200);
+  const { job: readJob } = await updateRead.json() as { job: Record<string, unknown> };
+  assert.deepEqual(Object.keys(readJob).sort(), ['at', 'from', 'installed', 'phase', 'stale', 'startedAt', 'step', 'version']);
+  assert.deepEqual([readJob.version, readJob.phase], [oldJob.version, oldJob.phase]);
+  assert.equal((await fetch(base + '/api/update', { headers: { authorization: `Bearer ${other.token}` } })).status, 403);
+  assert.equal((await post(apply, bearer, '{"version":"v0.65.0"}')).status, 403);
+  const importPath = '/api/import';
+  assert.equal((await fetch(base + importPath, { headers: bearer })).status, 403);
+  assert.equal((await post(importPath, { cookie }, '{"action":"preview"}')).status, 403);
+  assert.equal((await post(importPath, headers, 'bad')).status, 400);
+  assert.equal((await post(importPath, headers, 'x'.repeat(16 * 1024 + 1))).status, 413);
+  assert.equal(submissions, 0);
+  assert.equal(existsSync(join(legacyDir, 'request.json')), false);
+  const imported = await post(importPath, headers, '{"action":"import","ondo":true}');
+  assert.equal(imported.status, 200);
+  const receipt = await imported.json() as { id: string; at: number };
+  const owner = statSync(legacyDir);
+  assert.deepEqual(takeImportRequest(legacyDir, owner), { ...receipt, action: 'import', ondo: true, pairs: [] });
+  const reply = { ...receipt, action: 'import', phase: 'done', message: '已处理' } as const;
+  writeImportResult(legacyDir, reply, owner);
+  assert.deepEqual(await (await fetch(base + importPath, { headers })).json(), { result: reply });
+  assert.equal(submissions, 1);
+
   assert.equal((await post(apply, headers, '{"version":"v0.65.0"}')).status, 409, '迁移更新仍在进行');
   oldJob.phase = 'done';
   writeFileSync(oldResult, JSON.stringify(oldJob));

@@ -2,8 +2,12 @@
 // and reconciliations run through the production executor and its normal run loop.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { asterLedgerModule } from '../../src/aster/module.ts';
 import { createExecutor } from '../../src/executor.ts';
 import { runExecutor } from '../../src/runtime.ts';
+import { asterPageState } from '../../src/service/aster-page.ts';
+import { asterLedgerExecution } from '../../src/service/executor-capabilities.ts';
+import { assembleExecutorModules } from '../../src/service/executor-modules.ts';
 import { createSimulatedVenues, SIM_BINDINGS, SIM_TRANSFER_PAIR } from '../../src/simulation.ts';
 import { openStore } from '../../src/store.ts';
 
@@ -48,7 +52,10 @@ function exchange() {
 }
 export type ExchangeSnapshot = ReturnType<typeof exchange>;
 
-runExecutor({ executor, store, dir, socketPath, port: Number(port), executionBuild, startedMessage: '模拟执行器', views: { status: () => ({ exchange: exchange() }) } });
+const modules = assembleExecutorModules({ asterLedger: asterLedgerModule(asterLedgerExecution(executor), undefined) });
+runExecutor({ executor, store, dir, socketPath, port: Number(port), executionBuild, startedMessage: '模拟执行器',
+  moduleHttp: modules.http, views: { status: () => ({ exchange: exchange() }), stateFields: asterPageState(executor) },
+});
 process.on('message', message => {
   if (message === 'adl') asterTrading.adl(adlPair.long, 'BTCUSDT', 'LONG', '0.02');
   if (message === 'fill-and-deliver') {

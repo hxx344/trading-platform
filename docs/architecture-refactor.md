@@ -80,25 +80,27 @@ flowchart TB
 | 批次 | 改动范围 | 交付与验收 |
 | --- | --- | --- |
 | A · 依赖与发布基线 | 在测试中区分值导入、类型引用与字面量动态导入。记录 Worker、Python 子脚本、只用于本地预览的读取器、root 助手。既有例外登记具体引用与原因。 | 拦住新增文件级运行时循环和底层对业务实现的反向依赖。沿用 DEX 隔离打包用例，源码指纹与安装激活条件分别列出。仅增加边界测试为 R1，更改打包归属或服务激活另立子批。[打包规则](../deploy/component-digests.mjs) · [安装验证](../deploy/test-install.sh) |
-| B · 公共读取 | **B1 双腿行情读取已接入。** 原油、海力士、金油在执行面各建一个公共读取器，缓存各自的盘口和持仓。`src/dual-leg/` 纳入 A 批依赖守卫。**B2 Var 公共行情解析已接入。** 筛选器、实盘连接器和原生价差详情直接复用公开目录解析，A 批守卫已移除连接器对筛选器的旧依赖例外。 | B1 已覆盖按腿回退 REST、源时间倒退、跨轮应答、连接换代和读超时。四组件中只有执行面的源码指纹变化。B2 用同一批输入核对旧入口、来源与接收时刻、资金费和 OI 单位、缺失值及 Base、1k、100k 分档。公共读取按 R2，影响交易资格的标的映射与仓位调平分别按 R3。[读取器](../src/dual-leg/market-reader.ts) · [读取回归](../test/dual-leg-market-reader.test.ts) · [推送回归](../test/oil-pushed.test.ts) · [Var 解析](../src/vendor/variational-stats.ts) |
-| C · 模块接入样板 | C1 将 Var 标的筛选的视图、目录读取和后台循环装配成一个只读模块。沿用现有设置、启停、HTTP 与权限入口。附带离线回放，比较现有开仓阈值与持续 30 秒触发。下一子批提取原生跨所的生产决策。 | C1 已覆盖重启后继续等待公开 REST 的限流期限、关闭后的迟到应答和检查点损坏。回放覆盖阈值中断、过期、任一腿重连和采样断档。生产策略接入仍须按 R3 验证同库受理中断及两条规则争用持仓。[只读模块](../src/service/var-screener.ts) · [标的筛选](var-screener.md) · [离线回放](../test/native-spread-strategy-replay.test.ts) · [原生跨所](native-spread.md) |
-| D · DEX 内部分工 | D1 已在 DEX 引擎中单独装配逐笔录制，设置、分场所过滤和写入端启停归录制模块。后续再拆策略计算及梳理实盘签名与核单。 | D1 用 v0.158.0 的 Var 轮询与 Binance 参考腿验证连续开关、线程退出、重启续录和断档。只改录制来源应只影响 DEX 的常驻程序。后续策略用固定数据回放，涉及下单、持仓、恢复或密钥按 R3。[录制编排](../src/varlighter/recording.ts) · [录制用例](../test/dex-ticks.test.ts) |
+| B · 公共读取 | B1 为原油、海力士、金油各装配一个公共双腿读取器。B2 让筛选器、实盘连接器和原生价差详情复用 Var 公开目录解析。B3 将 CrossEx 筛选设置格式、默认值和校验提到共用入口，监控仍负责保存与交接。 | B1 已覆盖按腿回退 REST、源时间倒退、跨轮应答、连接换代和读超时。B2 已核对来源与接收时刻、资金费和 OI 单位、缺失值及报价分档。B3 已核对旧设置和 revision、并发与失配保存、导入失败恢复和机会资格复查。[读取器](../src/dual-leg/market-reader.ts) · [Var 解析](../src/vendor/variational-stats.ts) · [B3 审查](reviews/2026-12-03-architecture-b3.md) |
+| C · 模块接入样板 | C1 将 Var 标的筛选的视图、目录读取和后台循环装配成一个只读模块。C2 将原生跨所的即时开仓判断接回生产规则，与 C1 离线回放共用。持续 30 秒触发作为离线样例。 | C1 已覆盖限流期限重启恢复、停用后的迟到应答和检查点损坏。C2 已分别核对两类时戳、连接换代、两条规则争用同一账户合约，以及受理后规则登记失败的同库回滚。[只读模块](../src/service/var-screener.ts) · [策略回放](../test/native-spread-strategy-replay.test.ts) · [C2 审查](reviews/2026-12-03-architecture-c2.md) |
+| D · DEX 内部分工 | D1 单独装配逐笔录制。D2 让定时采样、盘口推送和固定样本回放共用持仓回归平仓门槛。D3 接续整理实盘签名、订单交接和核单恢复。 | D1 已覆盖录制启停、线程退出、重启续录和断档。D2 已对照持仓时间衰减、加权基线、首次触发和拦截原因，沿用实盘执行入口。[录制编排](../src/varlighter/recording.ts) · [D2 审查](reviews/2026-12-03-architecture-d2.md) |
 | E · 原生执行器 | 在 `createExecutor` 既有入口内，依次分出预览与计划、受理事务、订单推进、核对与接管。按业务注入规则判断，写者租约、锁和订单发送各有明确持有者。 | 按 R3 检查第 4 节三种交接，补充失去写权、部分成交对冲、无可靠客户订单号和旧账本接管。HTTP 路由整理独立提交，已有页面与只读客户端沿用原接口。[执行语义](executor.md) · [原油确认恢复](../src/oil/rule-live.ts) |
 | F · 入口与部署助手 | 按实际消费者整理 HTTP、导入、更新入口和必要的兼容路径。`import-channel.ts` 供执行面常驻使用，`service/update.ts` 供控制面使用，分别与真正的一次性助手划定归属。 | 涉及 root 助手、安装与激活按 R3。按第 6 节验证相邻版本组合、安装、独立升级与回退后再删除旧路径。[导入交接](../src/service/import-channel.ts) · [控制面入口](../src/control/main.ts) · [系统更新](update.md) |
 
-A 建立发布影响的基线，B1 和 C 的只读样板是第一轮源码交付。验证一条现有策略和一条额外测试策略后，再把接口推广到其他模块。D 可沿 DEX 的独立边界分批推进。E 从 C 已验收的策略交接处开始。F 随对应的入口迁移收尾。
+A 建立发布影响的基线。C 已用生产策略和额外离线策略验收接入方式，E 从已验收的策略交接处开始。D 沿 DEX 的独立边界分批推进。F 随对应的入口迁移收尾。
 
 ### 现有跨模块引用的处理位置
 
 | 现有引用 | 迁移时的处理 |
 | --- | --- |
 | ASTER 盘口从账户推送模块借用 `SocketLike` | B 批只提取可复用的类型，私有流的 listen key 及续期仍归 ASTER。登录和 MEV 密钥校验各自归鉴权与 MEV 模块。[盘口类型引用](../src/aster/depth-stream.ts) · [私有流](../src/service/stream.ts) |
-| `vendor` 的 CrossEx 服务使用监控配置校验 | B 批提取设置格式、默认值和校验，监控继续负责读写与交接。用旧设置和旧 revision 验证兼容。[设置存储](../src/monitor/perpetual-crossex-store.ts) · [使用方](../src/vendor/perpetual-crossex-service.mjs) |
+| `vendor` 的 CrossEx 服务曾引用监控设置存储 | B3 已将设置格式、默认值和校验移到 [共用配置](../src/vendor/perpetual-crossex-config.ts)，[监控存储](../src/monitor/perpetual-crossex-store.ts) 继续负责文件读写与交接。 |
 | 资产、链上套利复用网络与到账证明，资产同步还反向导入 `currentLedger` | 先提取账本查询。把取得、核验证明作为资产端接口注入链上业务，覆盖账户更换或撤权时的旧证明。同步锁、凭据和快照事务仍由资产端管理。[账本查询](../src/asset/store.ts) · [证明装配](../src/service/chain-arb-ledger.ts) |
 | 期权与行情服务互引，DEX 同时有协议、宿主和引擎 | 保留已有协议，区分期权的类型引用和本地行情回退。D 批先拆录制，第二种独立引擎出现时再抽注册接口。[期权客户端](../src/options/client.ts) · [行情协议](../src/market/protocol.ts) · [DEX 宿主](../src/dex/host.ts) |
 | 网页直接导入精度与 K 线代码，静态资源位置相对 `web-assets.ts` 计算 | 公共文件搬移时同步调整实际使用方，或短期保留兼容入口。用页面构建和包内资源加载验证路径。[前端合约读取](../web/src/native-spread-requests.ts) · [K 线缓存](../web/src/monitor-candle-cache.ts) · [资源路径](../src/web-assets.ts) |
 
 ## 6. 发布、回退与最终验收
+
+B3、C2、D2 随 `v0.160.1` 发布。三批在各自审查记录中以 `v0.159.2` 为开发基线，合集的紧邻回退版本为 `v0.160.0`。发行版按独立提交合入，沿用已保存设置、执行账本和录制数据。
 
 - **按组件说明影响。** 打包时比较四组件的源码指纹，安装时还要核对 Node 运行时、systemd 单元、配置、环境或场所账户文件等实际激活条件。Worker 路径、前端跨目录导入、`localReaders`、`helperOnly` 和 CI 的路径筛选随受影响的入口更新。涉及真实服务激活时复用现有 Linux CI。[安装器](../deploy/install.sh) · [CI 配置](../.github/workflows/ci.yml)
 - **相邻版本可交接。** 涉及 IPC 或持久状态的批次覆盖旧客户端调用新服务、新客户端调用仍被固定在旧版本的服务。验证上一稳定版能读取当前配置、权威账本及未决任务。若旧版无法解释新增状态，先交付兼容读写，或在停止新受理并结清在途任务后执行有条件的回退。已经发生的成交按交易所现场核对，回退程序时保留最新账本。[DEX 迁移与回退用例](../deploy/test-dex-handoff.sh) · [配置兼容实例](module-switch.md)

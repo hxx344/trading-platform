@@ -7,9 +7,10 @@
 import { Bot, CircleAlert, Pencil, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, Zap } from 'lucide-react';
 import { memo, useRef, useState } from 'react';
 import { api, ApiError, writeTradeRequest } from './api.ts';
-import { TradeRequestRejected, tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
+import { TradeRequestRejected, tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { stamp } from './labels.ts';
+import { confirmPendingStop } from './order-confirm.ts';
 import { RULE_BATCH_LIMITS, RULE_MARKET_TEXT, conditionText, directionText, emptyRuleForm, heldText, liveConfirmText, ruleActions, ruleConfigOf, ruleFormOf, sizeText, type OilRule, type OilRulesView, type RuleAction, type RuleDirection, type RuleForm, type RuleMarket, type RuleVenue } from './oil-rules-form.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
@@ -139,7 +140,13 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
       };
       if (tracked) {
         const { id, operation } = tracked;
-        const answer = await tradeRequests.submit({ slot: `oil-rule:${id}:${operation}`, label: '实盘自动规则操作', domain: 'oil-rules', operation }, send, { refused: tradeWriteRefused, allowUnstoredStop: operation === 'disable' });
+        const answer = await tradeRequests.submit({ slot: `oil-rule:${id}:${operation}`, label: '实盘自动规则操作', domain: 'oil-rules', operation }, send, {
+          allowUnstoredStop: operation === 'disable',
+          replacePending: operation === 'disable' ? original => confirmPendingStop(dialog, original, async () => {
+            const current = (await api<OilRulesView>(OIL_RULES_PATH)).rules.find(rule => rule.id === id);
+            return current?.live?.enabled === true && current.revision === body.revision;
+          }) : undefined,
+        });
         if (answer.state === 'recovered') {
           setNotice(tradeAcceptanceText(answer.acceptance));
           void live.refresh();

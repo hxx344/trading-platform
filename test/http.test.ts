@@ -15,6 +15,8 @@ import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../src/trade-request.ts';
 import { bindAccounts, chaseIntent, createHarness, openIntent, settle } from './harness.ts';
+import { writeTradeRequest } from '../web/src/api.ts';
+import { createTradeRequestTracker } from '../web/src/trade-request-client.ts';
 
 const TOKEN = 'http-access-token-0001';
 const SESSION = 'http-session-value-0001';
@@ -668,4 +670,42 @@ test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标�
     const readOnly = await post(base, tradeRequestWritePath(path), { requestId }, { authorization: 'Bearer ' + issued.token, cookie });
     assert.equal(readOnly.status, 403);
   } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('HTTP v1：代理 JSON 409/400 替换已落盘的确认应答时，页面继续按原号查证', async () => {
+  for (const proxyStatus of [409, 400]) await withServer(async (base, cookie, h) => {
+    const preview = await (await post(base, '/api/preview', openIntent(), { cookie })).json() as { id: string };
+    const requestId = randomUUID(), queries: string[] = [];
+    let writes = 0, value: string | null = null;
+    const tracker = createTradeRequestTracker({
+      makeId: () => requestId,
+      storage: () => ({ getItem: () => value, setItem: (_key, next) => { value = next; }, removeItem: () => { value = null; } }),
+    });
+    const direct = globalThis.fetch;
+    globalThis.fetch = async (input, options) => {
+      assert.equal(typeof input, 'string');
+      const url = new URL(String(input), base);
+      const headers = new Headers(options?.headers);
+      headers.set('cookie', cookie);
+      const response = await direct(url, { ...options, headers });
+      if (url.pathname === tradeRequestWritePath('/api/confirm')) {
+        writes++;
+        assert.equal(response.status, 200);
+        await response.arrayBuffer();
+        assert.equal(h.ex.recentJobs(10).length, 1, '执行器在代理替换响应前已经持久受理');
+        return Response.json({ code: 'proxy_conflict', message: '合成代理应答' }, { status: proxyStatus });
+      }
+      if (url.pathname === TRADE_REQUEST_STATUS_PATH) queries.push(url.searchParams.get('requestId')!);
+      return response;
+    };
+    try {
+      const answer = await tracker.submit({ slot: 'proxy-fixture', label: '确认', domain: 'execution', operation: 'confirm' },
+        number => writeTradeRequest('/api/confirm', { requestId: number, previewId: preview.id, confirmLive: true }));
+      assert.equal(answer.state, 'recovered');
+      if (answer.state === 'recovered') assert.equal(answer.acceptance.receipt.reference.id, h.ex.recentJobs(10)[0]!.id);
+      assert.deepEqual(queries, [requestId]);
+      assert.equal(writes, 1);
+      assert.equal(tracker.snapshot(), null);
+    } finally { globalThis.fetch = direct; }
+  });
 });

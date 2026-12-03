@@ -1,6 +1,8 @@
 import { CirclePause, CirclePlay } from 'lucide-react';
 import { useCallback, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { api, writeTradeRequest } from './api.ts';
+import { useDialogGuard } from './AppDialog.tsx';
+import { confirmPendingStop } from './order-confirm.ts';
 import { BalanceChart } from './BalanceChart.tsx';
 import { formatNumber as fmt, formatPercent } from './number-format.ts';
 import { PairAccountPositions, PairTotals, positionsOf } from './PairPositions.tsx';
@@ -8,7 +10,7 @@ import { PairAdlPanel } from './PairAdlPanel.tsx';
 import { PairUnwindPanel } from './PairUnwindPanel.tsx';
 import { AdlHistory, TransferHistory, transferText } from './PairHistory.tsx';
 import { PairSettings } from './PairSettings.tsx';
-import { tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
+import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 import { pairHref } from './route.ts';
 import { StatePanel } from './StateViews.tsx';
 import { ADL_STATUS, BASIS, TRANSFER_STATE, clock, label, seconds } from './labels.ts';
@@ -41,6 +43,7 @@ function PairSide({ side, pair }: { side: Side; pair: PairView }) {
 }
 
 function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => void }) {
+  const dialog = useDialogGuard();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const toggle = async (enable: boolean) => {
@@ -51,7 +54,13 @@ function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => voi
         const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId }, { timeoutMs: 60_000 });
         if (result?.id !== pair.id) throw new Error('应答缺少原配对编号');
         return result;
-      }, { refused: enable ? undefined : tradeWriteRefused, continueTransferCheck: enable, allowUnstoredStop: !enable });
+      }, {
+        continueTransferCheck: enable, allowUnstoredStop: !enable,
+        replacePending: enable ? undefined : original => confirmPendingStop(dialog, original, async () => {
+          const current = (await api<ServiceState>('/api/state?jobs=0')).transfers.pairs.find(item => item.id === pair.id);
+          return current?.enabled === true && current.mainAccountId === pair.mainAccountId && current.long === pair.long && current.short === pair.short;
+        }),
+      });
       if (answer.state === 'recovered') setFailure(tradeAcceptanceText(answer.acceptance));
       onChanged();
     } catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }

@@ -1,7 +1,6 @@
 import { isObject, UUID, type Venue } from '../../src/contracts.ts';
 import { decimal } from '../../src/decimal.ts';
 import { parseNativeTicket, type NativeTicket } from '../../src/native-contracts.ts';
-import { confirmRefused } from './order-confirm.ts';
 import { newRequestId } from './request-ids.ts';
 
 export interface NativeCommand { kind: 'manual' | 'auto'; previewId: string; requestId: string }
@@ -84,10 +83,6 @@ export function nativePreview(raw: unknown): NativePreview {
 export function nativeAcceptedId(command: NativeCommand, id: unknown): string {
   if (!validId(id) || (command.kind === 'auto' && id !== command.previewId)) throw new Error('受理应答缺少匹配的编号。');
   return id;
-}
-/** A refusal of a replay does not settle an earlier copy that could still be in flight. */
-export function nativeWriteRefused(cause: unknown, replay: boolean) {
-  return !replay && isObject(cause) && typeof cause.code === 'string' && !!cause.code && confirmRefused(cause);
 }
 export type NativeResolution = { state: 'accepted'; id: string } | { state: 'available'; preview: NativePreview } | { state: 'expired' | 'unknown' };
 export function nativeResolution(command: NativeCommand, answer: unknown): NativeResolution {

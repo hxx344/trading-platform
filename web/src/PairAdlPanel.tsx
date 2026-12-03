@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Batches, Progress, sideName } from './PairHistory.tsx';
-import { tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
+import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 import { ADL_STATUS, DIRECTION, clock, label, seconds, stamp } from './labels.ts';
 import type { AdlIncident, AdlPairView } from './types.ts';
 
@@ -26,7 +26,7 @@ function Incident({ incident, onChanged }: { incident: AdlIncident; onChanged: (
         const result = await writeTradeRequest<AdlIncident>(`/api/adl/incidents/${encodeURIComponent(incident.id)}/restart`, { requestId });
         if (result?.id !== incident.id) throw new Error('应答缺少原 ADL 事件编号');
         return result;
-      }, { refused: tradeWriteRefused });
+      });
       if (dialog.isAlive()) {
         if (answer.state === 'recovered') void dialog.alert(tradeAcceptanceText(answer.acceptance), { title: '原请求核对' });
         onChanged();

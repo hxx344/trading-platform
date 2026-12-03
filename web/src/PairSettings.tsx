@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { parseAdlConfig, type AdlConfig } from '../../src/adl-contracts.ts';
 import { ApiError, api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
+import { TradeRequestPending, tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
+import { confirmPendingStop } from './order-confirm.ts';
 import { TRANSFER_FIELDS, defaultText, transferBody, transferChanges, transferDraft, type TransferDraft } from './transfer-form.ts';
-import type { AdlPairView, PairView, TransferConfig } from './types.ts';
+import type { AdlPairView, PairView, ServiceState, TransferConfig } from './types.ts';
 
 // One pair's transfer and ADL settings, laid out after the workbench's pair-settings.tsx (modules/aster/dashboard,
 // b2fae14): fieldsets with a legend, two columns of labelled inputs, the actions underneath. The two parts are saved
@@ -67,7 +69,7 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
         const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/config`, { requestId, expected, ...body.config });
         if (result?.id !== pair.id || !result.config) throw new Error('应答缺少原划转设置');
         return result;
-      }, { refused: tradeWriteRefused });
+      });
       if (!dialog.isAlive()) return;
       if (answer.state === 'recovered') {
         setMessage({ tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });
@@ -82,9 +84,10 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
     } catch (error) {
       if (!dialog.isAlive()) return;
       // Changed from another page: the input stays, and the operator chooses to load the latest settings.
-      if (error instanceof ApiError && error.code === 'config_changed') {
+      const cause = error instanceof TradeRequestPending ? error.cause : error;
+      if (cause instanceof ApiError && cause.code === 'config_changed') {
         setConflict(true);
-        setMessage({ tone: 'err', text: `${error.message}（输入已保留；点「载入最新值」会放弃这里的修改）` });
+        setMessage({ tone: 'err', text: `${errorText(error)} 提交响应提示参数有变化，可载入最新设置。` });
         onChanged();
       } else setMessage({ tone: 'err', text: errorText(error) });
     } finally { busyRef.current = false; if (dialog.isAlive()) setBusy(false); }
@@ -109,20 +112,32 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
 }
 
 function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean; onChanged: () => void }) {
+  const dialog = useDialogGuard();
   const [draft, setDraft] = useState<AdlDraft | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<Message>(null);
   const input = draft ?? { autoReduce: pair.config.autoReduce, batchNotional: pair.config.batchNotional };
   const edit = (next: AdlDraft) => { setDraft(next); setMessage(null); };
   const save = async () => {
-    const body = { autoReduce: input.autoReduce, batchNotional: input.batchNotional.trim() };
+    let body: AdlConfig;
+    try { body = parseAdlConfig({ autoReduce: input.autoReduce, batchNotional: input.batchNotional.trim() }); }
+    catch (error) { setMessage({ tone: 'err', text: errorText(error) }); return; }
+    const stopOnly = pair.config.autoReduce && !body.autoReduce && body.batchNotional === pair.config.batchNotional;
     setBusy(true);
     try {
-      const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}`, label: '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
-        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, ...body });
+      const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}${stopOnly ? ':stop' : ''}`, label: stopOnly ? '关闭 ADL 自动减仓' : '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
+        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, ...body, ...(stopOnly ? { stopOnly: true } : {}) });
         if (result?.pairId !== pair.pairId || !result.config) throw new Error('应答缺少原 ADL 设置');
         return result;
-      }, { refused: tradeWriteRefused });
+      }, {
+        allowUnstoredStop: stopOnly,
+        replacePending: stopOnly ? original => confirmPendingStop(dialog, original, async () => {
+          const current = (await api<ServiceState>('/api/state?jobs=0')).adl.pairs.find(item => item.pairId === pair.pairId);
+          return current?.config.autoReduce === true && current.config.batchNotional === body.batchNotional &&
+            current.long === pair.long && current.short === pair.short && current.shared === pair.shared;
+        }) : undefined,
+      });
+      if (!dialog.isAlive()) return;
       if (answer.state === 'recovered') {
         setMessage({ tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });
         onChanged();

@@ -2,14 +2,17 @@ import {
   TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestResolution,
   type TradeRequestDomain, type TradeRequestRejectionCode, type TradeRequestResolution,
 } from '../../src/trade-request.ts';
-import { ApiError, api } from './api.ts';
+import { api } from './api.ts';
 import { newRequestId } from './request-ids.ts';
 
 type StorageAccess = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 type AcceptedRequest = Extract<TradeRequestResolution, { state: 'accepted' }>;
-export interface PendingTradeRequest { slot: string; domain: TradeRequestDomain; operation: string; requestId: string; label: string }
-type RequestScope = Omit<PendingTradeRequest, 'requestId'>;
-type TrackedAnswer<T> = { state: 'submitted'; value: T } | { state: 'recovered'; acceptance: AcceptedRequest };
+export interface PendingTradeRequest {
+  slot: string; domain: TradeRequestDomain; operation: string; requestId: string; label: string;
+  target?: string; retained?: true;
+}
+type RequestScope = Omit<PendingTradeRequest, 'requestId' | 'retained'>;
+type TrackedAnswer<T> = { state: 'submitted'; value: T } | { state: 'recovered'; request: PendingTradeRequest; acceptance: AcceptedRequest };
 
 const STORAGE_KEY = 'trading-platform:trade-requests:v1';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -29,7 +32,8 @@ export function pendingTradeRequests(raw: string | null): PendingTradeRequest[] 
   const records = JSON.parse(raw) as PendingTradeRequest[];
   if (!Array.isArray(records) || records.some(record => !record || typeof record.slot !== 'string' ||
     !TRADE_REQUEST_DOMAINS.includes(record.domain) || typeof record.operation !== 'string' ||
-    typeof record.label !== 'string' || typeof record.requestId !== 'string' || record.requestId.length !== 36 || !UUID.test(record.requestId))) {
+    typeof record.label !== 'string' || typeof record.requestId !== 'string' || record.requestId.length !== 36 || !UUID.test(record.requestId) ||
+    (record.target !== undefined && typeof record.target !== 'string') || (record.retained !== undefined && record.retained !== true))) {
     throw new Error('无法读取本地交易请求，请先核对原操作。');
   }
   return records;
@@ -65,27 +69,28 @@ export class TradeRequestRejected extends Error {
 
 export class TradeRequestPending extends Error {
   readonly requestId: string;
-  constructor(requestId: string, state: 'unknown' | 'unavailable') {
-    super(`${state === 'unknown' ? '当前会话无法确认受理结果' : '交易请求状态暂不可读'}。已保留原请求编号 ${requestId}，请查询核对。`);
+  constructor(requestId: string, state: 'unknown' | 'unavailable', cause?: unknown) {
+    super(`${state === 'unknown' ? '当前会话无法确认受理结果' : '交易请求状态暂不可读'}。已保留原请求编号 ${requestId}，请查询核对。`, { cause });
     this.requestId = requestId;
   }
 }
 
-/** Browser tabs store the alias before POST. A recovered slot is resolved with GET, regardless of a changed form. */
+/** Store the original number before POST and use its authoritative GET to recover an ambiguous reply. */
 export function createTradeRequestTracker({
   storage, read = readTradeRequest, makeId = newRequestId,
 }: { storage: () => StorageAccess; read?: typeof readTradeRequest; makeId?: () => string }) {
   const changes = new EventTarget();
   const unsavedStops = new Map<string, PendingTradeRequest>();
   const stored = () => pendingTradeRequests(storage().getItem(STORAGE_KEY));
-  const records = () => [...unsavedStops.values(), ...stored().filter(item => !unsavedStops.has(item.slot))];
+  const records = () => [...stored().filter(item => !unsavedStops.has(item.requestId)), ...unsavedStops.values()];
+  const active = (list: PendingTradeRequest[], slot: string) => list.find(item => item.slot === slot && !item.retained);
   function save(list: PendingTradeRequest[]) {
     if (list.length === 0) storage().removeItem(STORAGE_KEY);
     else storage().setItem(STORAGE_KEY, JSON.stringify(list));
     changes.dispatchEvent(new Event('change'));
   }
   function forget(record: PendingTradeRequest) {
-    const unsaved = unsavedStops.get(record.slot)?.requestId === record.requestId;
+    const unsaved = unsavedStops.has(record.requestId);
     try {
       const list = stored();
       const remaining = list.filter(item => item.slot !== record.slot || item.requestId !== record.requestId);
@@ -94,74 +99,88 @@ export function createTradeRequestTracker({
       if (!unsaved) throw error;
     }
     if (unsaved) {
-      unsavedStops.delete(record.slot);
+      unsavedStops.delete(record.requestId);
       changes.dispatchEvent(new Event('change'));
     }
   }
-  async function status(record: PendingTradeRequest): Promise<AcceptedRequest> {
+  async function status(record: PendingTradeRequest, writeError?: unknown): Promise<AcceptedRequest> {
     let answer: TradeRequestResolution;
     try { answer = await read(record.domain, record.operation, record.requestId); }
-    catch { throw new TradeRequestPending(record.requestId, 'unavailable'); }
+    catch (error) { throw new TradeRequestPending(record.requestId, 'unavailable', writeError ?? error); }
     if (answer.state === 'rejected') {
       forget(record);
       throw new TradeRequestRejected(answer.code);
     }
-    if (answer.state !== 'accepted') throw new TradeRequestPending(record.requestId, answer.state);
+    if (answer.state !== 'accepted') throw new TradeRequestPending(record.requestId, answer.state, writeError);
     return answer;
   }
   function keepChecking(record: PendingTradeRequest, answer: AcceptedRequest) {
     return record.domain === 'aster' && record.operation === 'transfer-switch' && transferStillChecking(answer);
   }
-  async function recover(record: PendingTradeRequest): Promise<AcceptedRequest> {
-    const answer = await status(record);
+  async function recover(record: PendingTradeRequest, writeError?: unknown): Promise<AcceptedRequest> {
+    const answer = await status(record, writeError);
     if (!keepChecking(record, answer)) forget(record);
     return answer;
   }
-  async function submit<T>(
-    scope: RequestScope, send: (requestId: string) => Promise<T>, opts: {
-      refused?: (error: unknown) => boolean;
-      /** A clicked ASTER enable may continue the same already accepted ownership check, which cannot replay the switch. */
-      continueTransferCheck?: boolean;
-      /** An explicitly authorized stop can still reach its original endpoint when sessionStorage fails. */
-      allowUnstoredStop?: boolean;
-    } = {},
-  ): Promise<TrackedAnswer<T>> {
-    let list = [...unsavedStops.values()];
-    try { list = records(); }
-    catch {
-      if (!opts.allowUnstoredStop) throw new Error('无法读取请求编号，操作尚未发送。');
-    }
-    const prior = list.find(item => item.slot === scope.slot);
-    if (prior) {
-      const acceptance = await recover(prior);
-      if (opts.continueTransferCheck && keepChecking(prior, acceptance)) {
-        const value = await send(prior.requestId);
-        forget(prior);
-        return { state: 'submitted', value };
-      }
-      return { state: 'recovered', acceptance };
-    }
-    const record = { ...scope, requestId: makeId() };
-    try {
-      save([...stored(), record]);
-      if (!stored().some(item => item.slot === record.slot && item.requestId === record.requestId)) throw new Error();
-    } catch {
-      if (!opts.allowUnstoredStop) throw new Error('无法保存请求编号，操作尚未发送。');
-      unsavedStops.set(record.slot, record);
-      changes.dispatchEvent(new Event('change'));
-    }
+  async function dispatch<T>(record: PendingTradeRequest, send: (requestId: string) => Promise<T>): Promise<TrackedAnswer<T>> {
     let value: T;
     try { value = await send(record.requestId); }
-    catch (error) {
-      if (opts.refused?.(error)) { forget(record); throw error; }
-      return { state: 'recovered', acceptance: await recover(record) };
-    }
+    catch (error) { return { state: 'recovered', request: record, acceptance: await recover(record, error) }; }
     forget(record);
     return { state: 'submitted', value };
   }
+  async function submit<T>(
+    scope: RequestScope, send: (requestId: string) => Promise<T>, opts: {
+      /** A user can explicitly authorize a different operation while this original number remains under review. */
+      replacePending?: (original: PendingTradeRequest) => Promise<boolean>;
+      /** A clicked ASTER enable may continue the same already accepted ownership check. */
+      continueTransferCheck?: boolean;
+      allowUnstoredStop?: boolean;
+    } = {},
+  ): Promise<TrackedAnswer<T>> {
+    const readRecords = () => {
+      try { return records(); }
+      catch {
+        if (!opts.allowUnstoredStop) throw new Error('无法读取请求编号，操作尚未发送。');
+        return [...unsavedStops.values()];
+      }
+    };
+    const prior = active(readRecords(), scope.slot);
+    if (prior) {
+      let acceptance;
+      try { acceptance = await recover(prior); }
+      catch (error) {
+        if (!(error instanceof TradeRequestPending) || !opts.replacePending || !await opts.replacePending(prior)) throw error;
+        if (active(readRecords(), scope.slot)?.requestId !== prior.requestId) {
+          throw new Error('原请求状态已变化，请核对当前操作。');
+        }
+      }
+      if (acceptance) {
+        if (opts.continueTransferCheck && keepChecking(prior, acceptance)) return dispatch(prior, send);
+        return { state: 'recovered', request: prior, acceptance };
+      }
+    }
+    const record = { ...scope, requestId: makeId() };
+    const retain = (item: PendingTradeRequest): PendingTradeRequest =>
+      prior?.requestId === item.requestId ? { ...item, retained: true } : item;
+    try {
+      save([...stored().map(retain), record]);
+      if (!stored().some(item => item.requestId === record.requestId)) throw new Error();
+    } catch {
+      if (!opts.allowUnstoredStop) throw new Error('无法保存请求编号，操作尚未发送。');
+      unsavedStops.set(record.requestId, record);
+    }
+    if (prior && (unsavedStops.has(prior.requestId) || unsavedStops.has(record.requestId))) unsavedStops.set(prior.requestId, retain(prior));
+    if (unsavedStops.size) changes.dispatchEvent(new Event('change'));
+    return dispatch(record, send);
+  }
   return {
     submit, recover,
-    has(slot: string) { return records().some(item => item.slot === slot); },
+    has(slot: string) { return !!active(records(), slot); },
+    retain(record: PendingTradeRequest) {
+      const list = stored();
+      if (!list.some(item => item.requestId === record.requestId)) save([...list, { ...record, retained: true }]);
+    },
     snapshot() {
       try { return unsavedStops.size ? JSON.stringify(records()) : storage().getItem(STORAGE_KEY); }
       catch { return unsavedStops.size ? JSON.stringify([...unsavedStops.values()]) : null; }
@@ -173,8 +192,5 @@ export function createTradeRequestTracker({
   };
 }
 
-/** First authenticated business refusal for commands which only record committed effects. */
-export const tradeWriteRefused = (error: unknown) => error instanceof ApiError && !!error.code
-  && [400, 404, 409].includes(error.status) && !['request_reused', 'not_found'].includes(error.code);
 
 export const tradeRequests = createTradeRequestTracker({ storage: () => sessionStorage });

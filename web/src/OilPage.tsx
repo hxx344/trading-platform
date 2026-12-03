@@ -6,8 +6,8 @@ import { clock, label, stamp } from './labels.ts';
 import { ACTIVE_STATUSES, CONFIRM_ACKNOWLEDGE, CONFIRM_NOT_CREATED, CONFIRM_RELEASE, DEFAULT_FORM, LEAD_TYPES, OIL_VENUES, VENUE_LABEL, describeFourLeg, describeIntent, draftFourLegs, fourLegFormToIntent, HEDGE_TYPES, allowedOrderTypes, hedgeVenueFor, leadTypeAllowed, draftLegs, formToIntent, jobActions, type OilForm, type OilFourLegIntent, type OilIntent, type OilLeadType, type OilSymbol, type OilVenue } from './oil-form.ts';
 import { bookTitle, crossPairs, operationStatus, type OilBook, type OilConfirmResult, type OilJob, type OilMarket, type OilPositionAccount, type OilPreview, type OilPreviewLeg, type OilState } from './oil-types.ts';
 import { groupJobs, groupStatus, isFourLegPreview, type FourLegConfirmResult, type FourLegPreview, type GroupState } from './four-leg.ts';
-import { tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
-import { acceptedFourLegText, acceptedJobText, confirmRefused, errorText, executeOrderConfirm, leaveOrderPreview, LEAVE_UNANSWERED_CONFIRM, statusOf } from './order-confirm.ts';
+import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
+import { acceptedFourLegText, acceptedJobText, confirmPendingStop, errorText, executeOrderConfirm, leaveOrderPreview, LEAVE_UNANSWERED_CONFIRM, statusOf } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { OilPnl } from './OilPnl.tsx';
 import { OilRules } from './OilRules.tsx';
@@ -35,7 +35,7 @@ const isRebalance = (job: Pick<OilJob, 'preset'>): boolean => job.preset === 're
 export const ORDER_TYPE: Record<string, string> = { market: '市价', chase: '追价策略', 'local-chase': '本地追价', limit: '限价' };
 export const ACCOUNT_MODE: Record<string, string> = { standard: '普通 U 本位', 'portfolio-margin': '组合保证金', unified: '统一账户', cross: '全仓', isolated: '逐仓' };
 const SYMBOLS: readonly OilSymbol[] = ['BZUSDT', 'CLUSDT'];
-export { statusOf, confirmRefused, errorText };
+export { statusOf, errorText };
 const short = (symbol: string): string => symbol.replace('USDT', '');
 /** Hynix legs are named as the workbench names them: ADR and the ordinary share. */
 const HYNIX_CONTRACT: Record<string, string> = { SKHYUSDT: 'ADR', SKHYNIXUSDT: '正股' };
@@ -363,7 +363,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
   async function runConfirm(current: OilPreview | FourLegPreview<OilFourLegIntent>): Promise<void> {
     if (isFourLegPreview<OilFourLegIntent>(current)) {
       await executeOrderConfirm({
-        previewId: current.id,
+        previewId: current.id, expiresAt: current.expiresAt,
         confirmText: `实盘执行：${describeFourLeg(current.intent)}，每腿 ${current.barrels ?? '?'} 桶，名义金额约 ${current.notional} USDT（四腿合计），${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
         confirmTitle: '确认四腿实盘执行',
         dialog, slot: 'oil-confirm', label: '原油四腿确认', operation: 'confirm-four-leg', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
@@ -375,7 +375,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
       return;
     }
     await executeOrderConfirm({
-      previewId: current.id,
+      previewId: current.id, expiresAt: current.expiresAt,
       confirmText: `实盘执行：${describeIntent(current.intent as OilIntent)}，每腿 ${current.barrels ?? '?'} 桶，名义金额约 ${current.notional} USDT，${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
       confirmTitle: '确认实盘执行',
       dialog, slot: 'oil-confirm', label: '原油双腿确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
@@ -583,6 +583,7 @@ export function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jo
     const latestActions = jobActions(latest);
     if ((kind === 'notcreated' || kind === 'release') && !latestActions.strategy) return;
     if (kind === 'acknowledge' && !latestActions.acknowledge) return;
+    if (kind === 'stop' && !latestActions.stop) return;
     busyRef.current = job.id; setBusy(job.id);
     try {
       const send = (requestId: string) => kind === 'stop' ? writeTradeRequest(`${path}stop`, { requestId })
@@ -595,7 +596,13 @@ export function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jo
         const result = await send(requestId) as { id?: string };
         if (result?.id !== job.id) throw new Error('应答缺少原任务编号');
         return result;
-      }, { refused: tradeWriteRefused, allowUnstoredStop: kind === 'stop' });
+      }, {
+        allowUnstoredStop: kind === 'stop',
+        replacePending: kind === 'stop' ? original => confirmPendingStop(dialog, original, async () => {
+          const current = await api<OilJob>('/api/jobs/' + job.id);
+          return current.id === job.id && jobActions(current).stop;
+        }) : undefined,
+      });
       if (!dialog.isAlive()) return;
       if (answer.state === 'recovered') {
         setMessage({ jobId: job.id, tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });

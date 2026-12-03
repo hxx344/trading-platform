@@ -9,14 +9,15 @@ import { useDialogGuard } from './AppDialog.tsx';
 import { Choice, JobsSection } from './OilPage.tsx';
 import type { OilJob } from './oil-types.ts';
 import { errorText, type OrderConfirmMessage } from './order-confirm.ts';
-import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
+import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, tradeRequests } from './trade-request-client.ts';
+import { confirmPendingStop } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
   balanceCurrencyLabel, formatNativeMoney, formatNativePercent, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
   nativeAssetClassLabel, nativeMarginModeLabel, nativeReadState, prefillNativeClose, VENUE_SETTLE, type NativeForm, type NativeSlotState,
 } from './native-spread-form.ts';
-import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, nativeWriteRefused, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
+import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NATIVE_VAR_SESSION_ENDPOINTS, parseSessionView, SESSION_STATUS_LABELS, type SessionView } from './monitor-variational.ts';
 import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
@@ -603,9 +604,8 @@ function Ticket({
       if (!here(epoch)) return;
       setPlan(null);
       if (cause instanceof ApiError && cause.status === 401) onExpired();
-      if (nativeWriteRefused(cause, false)) {
-        if (clear(command)) setMessage({ tone: 'err', text: errorText(cause) });
-      } else { setMessage({ tone: 'err', text: `提交结果待核对，已保留原请求编号。 ${errorText(cause)}` }); setLookup(command); }
+      setMessage({ tone: 'err', text: `提交结果待核对，已保留原请求编号。 ${errorText(cause)}` });
+      setLookup(command);
     } finally { if (here(epoch)) block(false); }
   }
   function readRecord() {
@@ -615,10 +615,17 @@ function Ticket({
   }
   async function abandon() {
     const expected = pending ?? (record === 'invalid' ? 'invalid' : null);
-    if (!expected || sending.current || lookup || !await dialog.confirm('原请求可能已经受理。请先核对任务、自动规则和两所账户。放弃后再次确认会使用新编号，可能重复开仓或启动规则。',
-      { title: '放弃核对原请求', confirmLabel: '已核对，放弃跟踪', tone: 'danger' })) return;
+    if (!expected || sending.current || lookup || !await dialog.confirm('原请求可能已经受理。请先核对任务、自动规则和两所账户。原编号保留在待核对交易请求。新预览再次确认会使用新编号，可能重复开仓或启动规则。',
+      { title: '保留原号并重新预览', confirmLabel: '已核对，保留原号', tone: 'danger' })) return;
     if (!dialog.isAlive() || sending.current) return;
-    if (clear(expected)) setMessage({ tone: 'muted', text: '已放弃跟踪原请求。' });
+    if (isNativeCommand(expected)) {
+      try {
+        tradeRequests.retain({ slot: 'native-confirm:' + expected.requestId, label: expected.kind === 'auto' ? '启动原生规则' : '原生双腿确认',
+          domain: 'execution', operation: expected.kind === 'auto' ? 'native-start' : 'confirm', requestId: expected.requestId });
+      } catch (cause) { setMessage({ tone: 'err', text: errorText(cause) }); return; }
+    }
+    if (clear(expected)) setMessage({ tone: 'muted', text: isNativeCommand(expected)
+      ? '可重新预览，原请求仍可在待核对交易请求中查询。' : '可重新预览。' });
   }
   function input(key: 'quantity' | 'slippage' | 'open' | 'close' | 'budget' | 'rounds', title: string) {
     return <label className="execution-choice">{title}<input ref={key === 'quantity' ? quantityInputRef : undefined} required inputMode="decimal" value={form[key]} onChange={event => set(key, event.target.value)} /></label>;
@@ -636,7 +643,7 @@ function Ticket({
         <p>{pending ? `请求编号 ${pending.requestId}` : '此标签页的原请求编号无法读取，请先核对现有任务与自动规则。'}</p></div></div>
       <div className="execution-actions">
         {pending && <button className="button secondary" disabled={busy || !!lookup} onClick={readRecord}>{lookup ? '正在查询原请求…' : '核对上次确认'}</button>}
-        <button className="button secondary" disabled={busy || !!lookup} onClick={() => void abandon()}>放弃核对</button>
+        <button className="button secondary" disabled={busy || !!lookup} onClick={() => void abandon()}>保留原号并重新预览</button>
       </div>
     </section>}
     {!pending && record !== 'invalid' && <form className="execution-builder" onSubmit={event => { event.preventDefault(); void preview(); }}>
@@ -837,7 +844,13 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         const result = await writeTradeRequest<{ id: string }>('/api/native-spread/stop', { id: rule.id, requestId });
         if (result?.id !== rule.id) throw new Error('应答缺少原规则编号');
         return result;
-      }, { refused: tradeWriteRefused, allowUnstoredStop: true });
+      }, {
+        allowUnstoredStop: true,
+        replacePending: original => confirmPendingStop(dialog, original, async () => {
+          const current = (await api<Desk>('/api/native-spread/state')).rules.find(item => item.id === rule.id);
+          return !!current && current.phase !== 'ended' && !current.stopping;
+        }),
+      });
       setError(''); void desk.refresh();
     }
     catch (e) { if (dialog.isAlive()) setError(e instanceof Error ? e.message : '停止规则未收到应答'); }

@@ -4,8 +4,7 @@ import { notifyReadSessionExpired } from './read-cache-events.ts';
 import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './read-view-client.ts';
 
 // Requests to this service. Every write carries the x-pa-executor header the server requires, besides the session cookie;
-// errors come back as { code, message }. ApiError carries the HTTP status; a network failure or timeout has none, so
-// callers can tell "the server answered no" from "the answer is unknown".
+// ApiError carries any HTTP status and error body. Numbered writes look up ambiguous results using the original number.
 
 export class ApiError extends Error {
   status: number;

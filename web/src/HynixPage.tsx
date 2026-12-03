@@ -199,7 +199,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
   async function runConfirm(current: HynixPreview | FourLegPreview<HynixFourLegIntent>): Promise<void> {
     if (isFourLegPreview<HynixFourLegIntent>(current)) {
       await executeOrderConfirm({
-        previewId: current.id,
+        previewId: current.id, expiresAt: current.expiresAt,
         confirmText: `实盘执行：${describeHynixFourLeg(current.intent)}，每腿 ${current.intent.legs[0].notional ?? '?'} USDT，名义金额约 ${current.notional} USDT（四腿合计），${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
         confirmTitle: '确认四腿实盘执行',
         dialog, slot: 'hynix-confirm', label: '海力士四腿确认', operation: 'confirm-four-leg', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
@@ -212,7 +212,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
     }
     const sizes = current.legs.map(leg => `${name(leg.symbol)} ${leg.quantity}`).join('、');
     await executeOrderConfirm({
-      previewId: current.id,
+      previewId: current.id, expiresAt: current.expiresAt,
       confirmText: `实盘执行：${describeHynixIntent(current.intent)}，${sizes}，名义金额约 ${current.notional} USDT，${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
       confirmTitle: '确认实盘执行',
       dialog, slot: 'hynix-confirm', label: '海力士双腿确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,

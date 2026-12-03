@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ContractError } from '../src/contracts.ts';
+import type { ModuleRequest } from '../src/module-routes.ts';
+import { TRADE_REQUEST_STATUS_PATH } from '../src/trade-request.ts';
+import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
+
+const requestId = 'E1EA1007-74e4-441f-9515-fe1519485452';
+const query = `domain=execution&operation=confirm&requestId=${requestId}`;
+
+const request = (search: string, sessionId: string | null = 'session-a', signal = new AbortController().signal): ModuleRequest => ({
+  url: new URL(`http://localhost${TRADE_REQUEST_STATUS_PATH}?${search}`),
+  method: 'GET', params: [], signal,
+  ...(sessionId === null ? { access: 'read-token' as const } : { access: 'session' as const, sessionId }),
+  async readJson() { throw new Error('查询不得读取提交意图'); },
+  guardReply() {},
+});
+
+test('v1 查询携带已认证会话和原编号，保留受理与业务结果的独立可读性', async () => {
+  const { handle } = tradeRequestStatusHttp({ execution: {
+    operations: ['confirm'],
+    read(key, { subject }) {
+      assert.deepEqual(key, { domain: 'execution', operation: 'confirm', requestId });
+      if (subject !== 'session-a') return { state: 'unknown' };
+      return { state: 'accepted', receipt: { acceptedAt: 123, reference: { kind: 'job', id: 'original' } }, result: { state: 'unavailable' } };
+    },
+  } }).routes[0]!;
+  const key = { version: 1, domain: 'execution', operation: 'confirm', requestId };
+  assert.deepEqual(await handle(request(query)), { status: 200, body: {
+    ...key, state: 'accepted', receipt: { acceptedAt: 123, reference: { kind: 'job', id: 'original' } },
+    result: { state: 'unavailable' },
+  } });
+  assert.deepEqual(await handle(request(query, 'session-b')), { status: 200, body: { ...key, state: 'unknown' } });
+});
+
+test('v1 查询拒绝重复或额外参数、未知域和操作、余下字符及只读令牌', async () => {
+  let reads = 0;
+  const { handle } = tradeRequestStatusHttp({ execution: { operations: ['confirm'], read: () => {
+    ++reads;
+    return { state: 'unknown' };
+  } } }).routes[0]!;
+  for (const malformed of [
+    query + '&requestId=' + requestId, query + '&sessionId=session-a', query + '%0A',
+    query.replace('execution', 'other'), query.replace('confirm', 'other'), query.replace('confirm', 'confirm%0A'),
+  ]) {
+    await assert.rejects(async () => handle(request(malformed)), error => error instanceof ContractError && error.status === 400);
+  }
+  await assert.rejects(async () => handle(request(query, null)), error => error instanceof ContractError && error.status === 403);
+  assert.equal(reads, 0);
+});
+
+test('v1 查询区分查不到与域不可读，超时不会等待失联的读取', async () => {
+  const unavailable = { status: 503, body: { version: 1, domain: 'execution', operation: 'confirm', requestId, state: 'unavailable' } };
+  const missingReader = tradeRequestStatusHttp({}).routes[0]!.handle;
+  assert.deepEqual(await missingReader(request(query)), unavailable);
+  const failingReader = tradeRequestStatusHttp({ execution: { operations: ['confirm'], read() {
+    throw new Error('private transport details');
+  } } }).routes[0]!.handle;
+  assert.deepEqual(await failingReader(request(query)), unavailable);
+  const stalledReader = tradeRequestStatusHttp({ execution: { operations: ['confirm'], read: () => new Promise(() => {}) } }).routes[0]!.handle;
+  const controller = new AbortController();
+  const answer = stalledReader(request(query, 'session-a', controller.signal));
+  controller.abort();
+  assert.deepEqual(await answer, unavailable);
+});

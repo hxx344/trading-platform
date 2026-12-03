@@ -141,6 +141,12 @@ export function optionsViews(engine: OptionsEngine) {
     perform: (editor?: DomainRequestEditor) => T | Promise<T>, allowWithoutReceipt = false): T | Promise<T> {
     const request = domainRequest(id, subject, OPTIONS_REQUEST_ID);
     if (!request) return perform();
+    if (operation !== 'rfq-cancel') {
+      let nativeCancel = false;
+      try { nativeCancel = engine.hasRfqCancelRequest(request.requestId); }
+      catch (error) { if (!allowWithoutReceipt) throw error; }
+      if (nativeCancel) throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    }
     const state = engine.state();
     const currentRfq = state.rfq?.requestId === request.requestId;
     const task = Object.values(state.tasks).find(task => task.requestId === request.requestId);
@@ -210,7 +216,10 @@ export function optionsViews(engine: OptionsEngine) {
     rfqCancel: async (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['rfqId'], ['requestId']);
       if (typeof value.rfqId !== 'string' || !/^[\w-]{1,80}$/.test(value.rfqId)) reject('invalid_value', 'rfqId 无效');
-      return run('rfq-cancel', value.requestId, subject, [value.rfqId], editor => engine.cancelRfq({ rfqId: value.rfqId as string }, editor), true);
+      const rfqId = value.rfqId as string;
+      const original = domainRequest(value.requestId, subject, OPTIONS_REQUEST_ID);
+      const replay = original && engine.replayRfqCancel(original, rfqId);
+      return replay ?? run('rfq-cancel', value.requestId, subject, [rfqId], editor => engine.cancelRfq({ rfqId }, editor, original), true);
     },
   };
 }

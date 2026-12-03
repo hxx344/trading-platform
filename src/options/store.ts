@@ -15,6 +15,8 @@ export interface OptionsStore {
   save(document: unknown, writeRequest?: () => void): void;
   requests: ReturnType<typeof openDomainRequestJournal>;
   saveRfqEvidence(linkId: string, evidence: unknown): void;
+  insertRfqEvidence(linkId: string, evidence: unknown): void;
+  hasRfqEvidence(linkId: string): boolean;
   readRfqEvidence(linkId: string): unknown | null;
   scheduleStopPending(): boolean;
   markScheduleStopped(): void;
@@ -47,6 +49,7 @@ export function openOptionsStore(file: string): OptionsStore {
   const read = db.prepare('SELECT version, json FROM state WHERE id = 1');
   const write = db.prepare('INSERT INTO state (id, version, json, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, json = excluded.json, updated_at = excluded.updated_at');
   const writeRfq = db.prepare('INSERT INTO rfq_evidence (link_id, json) VALUES (?, ?) ON CONFLICT(link_id) DO UPDATE SET json = excluded.json');
+  const insertRfq = db.prepare('INSERT INTO rfq_evidence (link_id, json) VALUES (?, ?)');
   const readRfq = db.prepare('SELECT json FROM rfq_evidence WHERE link_id = ?');
   const readScheduleStop = db.prepare('SELECT id FROM options_schedule_stop WHERE id = 1');
   const markScheduleStopped = db.prepare('INSERT OR IGNORE INTO options_schedule_stop VALUES (1)');
@@ -69,6 +72,8 @@ export function openOptionsStore(file: string): OptionsStore {
     markScheduleStopped: () => { markScheduleStopped.run(); },
     clearScheduleStop: () => { clearScheduleStop.run(); },
     saveRfqEvidence(linkId, evidence) { writeRfq.run(linkId, JSON.stringify(evidence)); },
+    insertRfqEvidence(linkId, evidence) { insertRfq.run(linkId, JSON.stringify(evidence)); },
+    hasRfqEvidence(linkId) { return readRfq.get(linkId) !== undefined; },
     readRfqEvidence(linkId) {
       const row = readRfq.get(linkId) as { json: string } | undefined;
       return row ? JSON.parse(row.json) as unknown : null;

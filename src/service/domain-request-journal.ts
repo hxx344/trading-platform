@@ -48,6 +48,13 @@ export function preflightRefusal(status: number, code: string, message: string):
 }
 
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const domainRequestOwner = (subject: string): string => digest(subject);
+
+function assertScope(row: Stored, operation: string, owner: string, fingerprint: string): void {
+  if (row.operation !== operation || row.owner !== owner || row.fingerprint !== fingerprint) {
+    throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+  }
+}
 
 /** Numbered legacy operations also accept their original non-UUID IDs. */
 export function domainRequest(requestId: unknown, subject: string | undefined, pattern = UUID): DomainRequest | undefined {
@@ -95,7 +102,7 @@ export function openDomainRequestJournal(db: DatabaseSync) {
   ): Promise<T> {
     if (!request) return perform();
     const { requestId, subject } = request;
-    const owner = digest(subject), fingerprint = digest(intent);
+    const owner = domainRequestOwner(subject), fingerprint = digest(intent);
     let statements: ReturnType<typeof prepareJournal>, previous: Stored | undefined;
     try {
       statements = ledger ??= prepareJournal(db);
@@ -110,9 +117,7 @@ export function openDomainRequestJournal(db: DatabaseSync) {
       return perform();
     }
     if (previous) {
-      if (previous.operation !== operation || previous.owner !== owner || previous.fingerprint !== fingerprint) {
-        throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
-      }
+      assertScope(previous, operation, owner, fingerprint);
       let recorded: Evidence | null;
       try { recorded = decision(previous); }
       catch (cause) {
@@ -156,6 +161,13 @@ export function openDomainRequestJournal(db: DatabaseSync) {
 
   return {
     run,
+    // A native transaction may provide its own binding when this ledger cannot record a reducing action.
+    assertScopeIfKnown(request: DomainRequest, operation: string, intent: unknown): void {
+      let row: Stored | undefined;
+      try { row = ledger?.read(request.requestId); }
+      catch { return; }
+      if (row) assertScope(row, operation, domainRequestOwner(request.subject), digest(intent));
+    },
     // Local reconciliation already has the exact recorded ID. The public reader always uses status and checks its owner.
     acceptedValue(operation: string, id: string): unknown {
       return acceptedRow(operation, id)?.value;
@@ -175,7 +187,7 @@ export function openDomainRequestJournal(db: DatabaseSync) {
     status(operation: string, id: string, subject: string): TradeRequestResolution {
       if (!ledger) return { state: 'unavailable' };
       const row = ledger.read(id);
-      if (!row || row.operation !== operation || row.owner !== digest(subject)) return { state: 'unknown' };
+      if (!row || row.operation !== operation || row.owner !== domainRequestOwner(subject)) return { state: 'unknown' };
       const recorded = decision(row);
       if (!recorded) return { state: 'unknown' };
       if ('rejection' in recorded) return { state: 'rejected', code: recorded.rejection };

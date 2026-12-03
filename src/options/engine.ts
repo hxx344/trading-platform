@@ -15,7 +15,8 @@ import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconci
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
-import type { DomainRequestEditor } from '../service/domain-request-journal.ts';
+import { domainRequestOwner, type DomainRequest, type DomainRequestEditor } from '../service/domain-request-journal.ts';
+import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestResolution } from '../trade-request.ts';
 import { M50_MIN_MS, StrategyError, buildStrategy, legCount, marginBound, maximumLoss, reserveShortMargin, trendSignal, validateStructure, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TrendSignal } from './strategy.ts';
 
 export const PLAN_TTL_MS = 30_000;
@@ -798,17 +799,55 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   type RfqEvidence = ReturnType<typeof rfqResponse> & { quoteId?: string; attemptId?: string };
+  interface RfqCancelLink {
+    operation: 'rfq-cancel';
+    requestId: string;
+    owner: string;
+    accountUid: string;
+    rfqId: string;
+    linkId: string;
+    attemptId: string;
+    acceptedAt: number;
+  }
   let unsavedRfq: { rfq: RfqRecord; evidence: RfqEvidence } | null = null;
   const attemptKey = (linkId: string, attemptId: string) => `${linkId}:${attemptId}`;
+  const cancelRequestKey = (requestId: string) => `request:rfq-cancel:${requestId}`;
 
   function rfqEvidence(rfq: RfqRecord, quoteId = rfq.selectedQuoteId, attemptId = rfq.tradeAttemptId): RfqEvidence {
     return { ...rfqResponse(rfq), ...(quoteId === null ? {} : { quoteId }), ...(attemptId ? { attemptId } : {}) };
   }
 
-  function persistRfq(evidence: RfqEvidence, record?: () => void): void {
+  function readRfqCancelLink(id: string): RfqCancelLink | null {
+    const link = store.readRfqEvidence(cancelRequestKey(id)) as RfqCancelLink | null;
+    if (link !== null && (link.operation !== 'rfq-cancel' || link.requestId !== id || link.accountUid !== uid
+      || typeof link.owner !== 'string' || typeof link.rfqId !== 'string' || typeof link.linkId !== 'string'
+      || typeof link.attemptId !== 'string' || !Number.isFinite(link.acceptedAt))) {
+      throw new Error('原撤单记录无法核对');
+    }
+    return link;
+  }
+
+  function readRfqCancelResult(link: RfqCancelLink) {
+    const evidence = store.readRfqEvidence(attemptKey(link.linkId, link.attemptId)) as RfqEvidence | null;
+    if (!evidence || evidence.linkId !== link.linkId || evidence.rfqId !== link.rfqId || evidence.attemptId !== link.attemptId) return;
+    const { attemptId: _attemptId, ...value } = evidence;
+    return value;
+  }
+
+  function replayRfqCancel(request: DomainRequest, rfqId: string) {
+    const link = readRfqCancelLink(request.requestId);
+    if (!link) return;
+    if (link.rfqId !== rfqId || link.owner !== domainRequestOwner(request.subject)) {
+      conflict(TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    }
+    return readRfqCancelResult(link) ?? conflict('trade_request_pending', '原撤单尚无可用结果，请按原号查询');
+  }
+
+  function persistRfq(evidence: RfqEvidence, record?: () => void, cancelLink?: RfqCancelLink): void {
     save(() => {
       store.saveRfqEvidence(evidence.linkId, evidence);
       if (evidence.attemptId) store.saveRfqEvidence(attemptKey(evidence.linkId, evidence.attemptId), evidence);
+      if (cancelLink) store.insertRfqEvidence(cancelRequestKey(cancelLink.requestId), cancelLink);
       record?.();
     });
   }
@@ -818,13 +857,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     attemptId?: string;
     beforeDispatch?: boolean;
     requireReceipt?: boolean;
+    cancelLink?: RfqCancelLink;
   }
 
   function touchRfq(rfq: RfqRecord, editor?: DomainRequestEditor, options: RfqSave = {}): void {
     rfq.updatedAt = now(); rfqVersion += 1;
     const evidence = rfqEvidence(rfq, options.quoteId, options.attemptId);
-    const record = editor && (() => editor.record({ kind: 'options-rfq', id: rfq.linkId }, evidence, rfq.updatedAt));
-    const persist = (write?: () => void) => persistRfq(evidence, write);
+    const record = editor && (() => editor.record({ kind: 'options-rfq', id: rfq.linkId }, evidence, options.cancelLink?.acceptedAt ?? rfq.updatedAt));
+    const persist = (write?: () => void) => persistRfq(evidence, write, options.cancelLink);
     try {
       if (options.requireReceipt) persist(record);
       else saveNativeState(record, persist);
@@ -983,7 +1023,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }, false);
   }
 
-  async function cancelRfq(request: { rfqId: string }, editor?: DomainRequestEditor) {
+  async function cancelRfq(request: { rfqId: string }, editor?: DomainRequestEditor, original?: DomainRequest) {
     const rfq = state.rfq;
     if (!rfq || rfq.rfqId === null || rfq.rfqId !== request.rfqId) return conflict('rfq_missing', '询价不存在或已被新的询价替换');
     if (rfq.status === 'CancelUnknown' || rfq.status === 'Canceled') {
@@ -993,8 +1033,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return admitted(async () => {
       if (state.rfq !== rfq || rfq.status !== 'Active' || rfq.selectedQuoteId !== null) conflict('rfq_state', '询价已不能取消');
       const priorRfq = { ...rfq }, attemptId = crypto.randomUUID();
+      if (original) store.requests.assertScopeIfKnown(original, 'rfq-cancel', [rfqId]);
+      const cancelLink: RfqCancelLink | undefined = original && {
+        operation: 'rfq-cancel', requestId: original.requestId, owner: domainRequestOwner(original.subject),
+        accountUid: uid, rfqId, linkId: rfq.linkId, attemptId, acceptedAt: now(),
+      };
       Object.assign(rfq, { status: 'CancelUnknown', tradeAttemptId: attemptId, error: null });
-      try { touchRfq(rfq, editor, { beforeDispatch: true }); }
+      try { touchRfq(rfq, editor, { beforeDispatch: true, cancelLink }); }
       catch (error) { state.rfq = priorRfq; throw error; }
       try { await client.cancelRfq(rfqId, AbortSignal.timeout(READ_MS)); }
       catch (error) {
@@ -1992,7 +2037,19 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...performanceCache.result, positionsAt: positions?.at ?? null, error: performanceError };
   }
 
-  function tradeRequestStatus(operation: string, id: string, subject: string) {
+  function tradeRequestStatus(operation: string, id: string, subject: string): TradeRequestResolution {
+    if (operation === 'rfq-cancel') {
+      const link = readRfqCancelLink(id);
+      if (link) {
+        if (link.owner !== domainRequestOwner(subject)) return { state: 'unknown' };
+        const value = readRfqCancelResult(link);
+        return {
+          state: 'accepted',
+          receipt: { reference: { kind: 'options-rfq', id: link.linkId }, acceptedAt: link.acceptedAt },
+          result: value ? { state: 'available', value } : { state: 'unavailable' },
+        };
+      }
+    }
     const accepted = store.requests.status(operation, id, subject);
     if (accepted.state !== 'accepted') return accepted;
     if (accepted.receipt.reference.kind === 'options-rfq' && accepted.result.state === 'available') {
@@ -2018,6 +2075,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...accepted, result: task ? { state: 'available' as const, value: taskResponse(task) } : { state: 'unavailable' as const } };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, stateView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus };
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, stateView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus,
+    replayRfqCancel, hasRfqCancelRequest: (id: string) => store.hasRfqEvidence(cancelRequestKey(id)) };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

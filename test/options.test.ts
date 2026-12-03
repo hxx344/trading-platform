@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
-import { createExecutorServer } from './executor-http-fixture.ts';
+import { createExecutorServer, sessionCookieName } from './executor-http-fixture.ts';
 import { bybitPermissionProblem } from '../src/live/permissions.ts';
 import { createOptionsClient } from '../src/options/client.ts';
 import { createOptionsEngine, isoWeek, MISSING_SETTLE_MAX_AGE_MS, type AutoOpenSettings, type OptionsEngine, type OptionsState, type TaskStatus } from '../src/options/engine.ts';
@@ -18,6 +18,8 @@ import { optionsSummary, parseOptionsConfig } from '../src/service/options-confi
 import { optionsViews, preflightOptions } from '../src/service/options.ts';
 import { optionsTradeRequests } from '../src/options/module-http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
+import { executorSessionId, openSessionStore } from '../src/sessions.ts';
+import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
@@ -1464,6 +1466,79 @@ test('期权统一查询：撤单派发前写入失败恢复 Active，每次实�
     assert.equal(result(sentId).status, 'Canceled');
     assert.equal(s.fake.calls.filter(call => call.path === '/v5/rfq/cancel-rfq').length, 2);
   } finally { db.close(); s.dispose(); }
+});
+
+test('期权统一查询：主回执写入失败时原撤单仍在原库按编号和会话恢复', async t => {
+  for (const write of ['INSERT', 'UPDATE'] as const) {
+    await t.test(write, async () => {
+      const s = setup(), h = createHarness();
+      bindAccounts(h.ex);
+      const file = join(s.dir, 'options.sqlite'), db = new DatabaseSync(file);
+      const cookie = 'option-cancel-owner', another = 'option-cancel-other';
+      const subject = executorSessionId(cookie), requestId = 'rfq-cancel_original_no_journal';
+      let reopened: OptionsStore | undefined, server: ReturnType<typeof createExecutorServer> | undefined;
+      try {
+        const rfqId = await activeRfq(s), writeRequest = { requestId, rfqId };
+        db.exec(`CREATE TRIGGER fail_cancel_receipt BEFORE ${write} ON domain_trade_requests
+          WHEN NEW.operation = 'rfq-cancel' BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END`);
+        s.fake.rfqWrite = 'lost';
+        assert.equal((await optionsViews(s.engine).rfqCancel(writeRequest, subject)).status, 'CancelUnknown');
+        const writes = () => s.fake.calls.filter(call => call.path === '/v5/rfq/cancel-rfq').length;
+        assert.equal(writes(), 1);
+        const row = db.prepare('SELECT accepted FROM domain_trade_requests WHERE id = ?').get(requestId);
+        assert.equal(row?.accepted, write === 'INSERT' ? undefined : null);
+
+        s.store.close();
+        reopened = openOptionsStore(file);
+        const engine = s.make(reopened), options = optionsViews(engine);
+        const moduleHttp = registerModuleHttp([tradeRequestStatusHttp({ options: optionsTradeRequests(options) })]);
+        const sessions = openSessionStore({ seed: [cookie, another] });
+        const running = server = createExecutorServer({ executor: h.ex, accessToken: 'options-test-token', sessions, views: { options }, moduleHttp });
+        await new Promise<void>(resolve => running.listen(0, '127.0.0.1', resolve));
+        const port = (running.address() as AddressInfo).port, base = `http://127.0.0.1:${port}`;
+        const session = (token: string) => `${sessionCookieName(port)}=${token}`;
+        const status = async (token: string, operation = 'rfq-cancel') => {
+          const response = await fetch(`${base}/api/trade-requests/v1/status?domain=options&operation=${operation}&requestId=${requestId}`, {
+            headers: { cookie: session(token) },
+          });
+          assert.equal(response.status, 200);
+          return await response.json() as TradeRequestStatus;
+        };
+        const cancelStatus = (result: TradeRequestStatus) => {
+          assert.ok(result.state === 'accepted' && result.result.state === 'available');
+          assert.equal(result.requestId, requestId);
+          assert.equal(result.receipt.reference.kind, 'options-rfq');
+          assert.equal((result.result.value as { rfqId: string }).rfqId, rfqId);
+          return (result.result.value as { status: string }).status;
+        };
+        const callsBeforeRead = s.fake.calls.length;
+        const pending = await status(cookie);
+        assert.equal(cancelStatus(pending), 'CancelUnknown');
+        assert.equal((await status(another)).state, 'unknown');
+        assert.equal((await status(cookie, 'auto-open')).state, 'unknown');
+        assert.equal(s.fake.calls.length, callsBeforeRead);
+        await assert.rejects(options.rfqCancel(writeRequest, executorSessionId(another)), refused('request_reused'));
+        await assert.rejects(options.rfqCancel({ ...writeRequest, rfqId: 'different_rfq' }, subject), refused('request_reused'));
+        await assert.rejects(async () => options.autoOpen({ requestId, enabled: false }, subject), refused('request_reused'));
+
+        await engine.rfqTick();
+        assert.equal(cancelStatus(await status(cookie)), 'Canceled');
+        const persisted = s.make(reopened).tradeRequestStatus('rfq-cancel', requestId, subject);
+        assert.ok(persisted.state === 'accepted' && persisted.result.state === 'available');
+        assert.equal((persisted.result.value as { status: string }).status, 'Canceled');
+        assert.ok(pending.state === 'accepted');
+        assert.deepEqual(persisted.receipt, pending.receipt);
+        assert.equal((await options.rfqCancel(writeRequest, subject)).status, 'Canceled');
+        assert.equal(writes(), 1);
+      } finally {
+        if (server) await new Promise(resolve => server!.close(resolve));
+        reopened?.close();
+        db.close();
+        h.dispose();
+        s.dispose();
+      }
+    });
+  }
 });
 
 test('询价：校时期间停服保留首次时间戳拒绝，继续运行则按同一报价重发一次', async () => {

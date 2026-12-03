@@ -48,6 +48,8 @@ export interface Redactor {
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
 const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|stack|[a-z]*problem|note|[a-z]*halt|blocker|status)$/i;
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z]*reasons|[a-z]*errors|[a-z]*problems|messages|notes|blockers)$/i;
+// Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
+const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);
 
 /** `seen` receives each alias with its original, for the page's lookup. */
 export function createRedactor(key: Buffer, seen: (alias: string, original: string) => void = () => {}): Redactor {
@@ -63,6 +65,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
   const whole = (value: unknown, name: string): unknown => {
     if (typeof value === 'string') {
       if (value === '') return value;
+      if (fieldKey(name) === 'account' && SCALP_ACCOUNT_ENUMS.has(value)) return value;
       // An address in an identifier field keeps its own kind, so it gets the same alias as the same address elsewhere.
       if (/^0x[0-9a-fA-F]{40,}$/.test(value)) return text(value);
       return alias('acct', value);

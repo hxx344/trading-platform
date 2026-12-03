@@ -10,10 +10,10 @@ export const DEX_KEYS_VERSION = 1;
 /** 一行环境变量的上限：systemd 与本模块都按这个长度拒绝。 */
 const KEYS_TEXT_LIMIT = 8192;
 
-export type KeyVenue = 'lighter' | 'rh' | 'entropy';
-export const KEY_VENUES: readonly KeyVenue[] = ['lighter', 'rh', 'entropy'];
-/** Lighter 主网与 RH 是两套账户，编号互不通用；Entropy 是 Hyperliquid 主账户（或子账户）地址。 */
-export interface DexAccounts { lighter?: { accountIndex: number }; rh?: { accountIndex: number }; entropy?: { address: string } }
+export type KeyVenue = 'lighter' | 'rh' | 'entropy' | 'entropy_scalp';
+export const KEY_VENUES: readonly KeyVenue[] = ['lighter', 'rh', 'entropy', 'entropy_scalp'];
+/** Lighter 主网与 RH 是两套账户，编号互不通用；Entropy 与 Entropy 剥头皮各自对应 Hyperliquid 主账户（或子账户）地址。 */
+export interface DexAccounts { lighter?: { accountIndex: number }; rh?: { accountIndex: number }; entropy?: { address: string }; entropy_scalp?: { address: string } }
 /** 引擎每次要用账户时取一次：`problem` 不为空时不得使用 `accounts`。 */
 export interface DexAccountsState { accounts: DexAccounts; problem: string | null }
 export type DexAccountsSource = () => DexAccountsState;
@@ -33,8 +33,8 @@ export function parseLighterAccount(text: string, name: string): { accountIndex:
   return { accountIndex };
 }
 
-export function parseEntropyAccount(text: string): { address: string } {
-  if (!/^0x[0-9a-fA-F]{40}$/.test(text)) throw new Error('Entropy 账户地址须为 0x 开头的 40 位十六进制');
+export function parseEntropyAccount(text: string, name = 'Entropy'): { address: string } {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(text)) throw new Error(`${name} 账户地址须为 0x 开头的 40 位十六进制`);
   return { address: text.toLowerCase() };
 }
 
@@ -53,11 +53,14 @@ export function parseDexAccounts(value: unknown): DexAccounts {
     if (typeof item.accountIndex !== 'number' || !Number.isSafeInteger(item.accountIndex)) throw new Error(`${name} 账户编号须为非负整数`);
     accounts[venue] = parseLighterAccount(String(item.accountIndex), name);
   }
-  if (value.entropy !== undefined) {
-    if (!isRecord(value.entropy)) throw new Error('Entropy 账户须为对象');
-    onlyKeys(value.entropy, ['address'], 'Entropy 账户');
-    if (typeof value.entropy.address !== 'string') throw new Error('Entropy 账户地址须为字符串');
-    accounts.entropy = parseEntropyAccount(value.entropy.address);
+  for (const venue of ['entropy', 'entropy_scalp'] as const) {
+    const item = value[venue];
+    if (item === undefined) continue;
+    const name = venue === 'entropy_scalp' ? 'Entropy 剥头皮' : 'Entropy';
+    if (!isRecord(item)) throw new Error(`${name} 账户须为对象`);
+    onlyKeys(item, ['address'], `${name} 账户`);
+    if (typeof item.address !== 'string') throw new Error(`${name} 账户地址须为字符串`);
+    accounts[venue] = parseEntropyAccount(item.address, name);
   }
   return accounts;
 }

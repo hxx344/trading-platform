@@ -35,9 +35,11 @@ const cand = (pairKey, conflict = null) => {
   return {
     pairKey,
     symbol: es,
-    lead: { venue: lv, symbol: ls, name: lv === 'rh' ? 'Lighter RH' : 'Lighter' },
+    lead: { venue: lv, symbol: ls, name: lv === 'binance' ? 'Binance 美股永续' : lv === 'rh' ? 'Lighter RH' : 'Lighter' },
     entropy: { venue: 'entropy', symbol: es, name: 'Entropy' },
     entropyCoin: `io:${es}`,
+    quoteAsset: lv === 'binance' ? (ls.endsWith('USDC') ? 'USDC' : 'USDT') : null,
+    priceGapBps: lv === 'binance' ? 1.5 : null,
     eligible: true,
     identity: 'verified',
     growthMode: 'enabled',
@@ -56,13 +58,12 @@ test('前端与后端剥头皮预设、参数范围与推荐映射 1:1 完全一
   assert.deepEqual(SCALP_LIVE_PAIR_RANGES, SERVER_PAIR_RANGES);
 
   for (const key of [
-    'lighter:SNDK|entropy:SNDK',
-    'rh:SNDK|entropy:SNDK',
-    'lighter:NVDA|entropy:NVDA',
-    'rh:NVDA|entropy:NVDA',
-    'xyz:NVDA|entropy:NVDA',
-    'rh:AAPL|entropy:AAPL',
-    'entropy:SNDK|lighter:SNDK',
+    'binance:SNDKUSDT|entropy:SNDK',
+    'binance:SNDKUSDC|entropy:SNDK',
+    'binance:NVDAUSDT|entropy:NVDA',
+    'binance:AAPLUSDT|entropy:AAPL',
+    'binance:TSLAUSDT|entropy:TSLA',
+    'entropy:SNDK|binance:SNDKUSDT',
   ]) {
     assert.equal(recommendedScalpPresetId(key), recommendedScalpPreset(key).id, key);
   }
@@ -70,46 +71,62 @@ test('前端与后端剥头皮预设、参数范围与推荐映射 1:1 完全一
 });
 
 test('分标的预设填入、同合约互斥检查与范围拦截', () => {
-  const candidates = [cand('lighter:SNDK|entropy:SNDK'), cand('rh:SNDK|entropy:SNDK'), cand('rh:NVDA|entropy:NVDA')];
+  const candidates = [cand('binance:SNDKUSDT|entropy:SNDK'), cand('binance:SNDKUSDC|entropy:SNDK'), cand('binance:NVDAUSDT|entropy:NVDA')];
   const form = scalpConfigToForm({ on: true, limits: SERVER_LIMITS, pairs: {} }, candidates);
 
-  // 给 lighter:SNDK 应用 sndk_impulse，给 rh:NVDA 应用 nvda_conservative_rev
-  form.pairs['lighter:SNDK|entropy:SNDK'] = { ...applyPresetToPairForm(form.pairs['lighter:SNDK|entropy:SNDK'], 'sndk_impulse'), enabled: true };
-  form.pairs['rh:NVDA|entropy:NVDA'] = { ...applyPresetToPairForm(form.pairs['rh:NVDA|entropy:NVDA'], 'nvda_conservative_rev'), enabled: true };
+  // 给 binance:SNDKUSDT 应用 sndk_impulse，给 binance:NVDAUSDT 应用 nvda_conservative_rev
+  form.pairs['binance:SNDKUSDT|entropy:SNDK'] = { ...applyPresetToPairForm(form.pairs['binance:SNDKUSDT|entropy:SNDK'], 'sndk_impulse'), enabled: true };
+  form.pairs['binance:NVDAUSDT|entropy:NVDA'] = { ...applyPresetToPairForm(form.pairs['binance:NVDAUSDT|entropy:NVDA'], 'nvda_conservative_rev'), enabled: true };
 
   assert.equal(findDuplicateEntropyContracts(form, candidates).size, 0);
   const okRes = parseScalpConfigForm(form, candidates);
   assert.equal(okRes.ok, true);
   if (okRes.ok) {
-    assert.equal(okRes.value.pairs['lighter:SNDK|entropy:SNDK'].windowMs, 500);
-    assert.equal(okRes.value.pairs['lighter:SNDK|entropy:SNDK'].exit, 'flip');
-    assert.equal(okRes.value.pairs['rh:NVDA|entropy:NVDA'].exit, 'reverse');
-    assert.equal(okRes.value.pairs['rh:NVDA|entropy:NVDA'].notionalUsd, 300);
-    assert.match(scalpEnableConfirmText(okRes.value) ?? '', /lighter:SNDK\|entropy:SNDK.*rh:NVDA\|entropy:NVDA/);
+    assert.equal(okRes.value.pairs['binance:SNDKUSDT|entropy:SNDK'].windowMs, 500);
+    assert.equal(okRes.value.pairs['binance:SNDKUSDT|entropy:SNDK'].exit, 'flip');
+    assert.equal(okRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'].exit, 'reverse');
+    assert.equal(okRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'].notionalUsd, 300);
+    assert.match(scalpEnableConfirmText(okRes.value) ?? '', /binance:SNDKUSDT\|entropy:SNDK.*binance:NVDAUSDT\|entropy:NVDA/);
   }
 
-  // 同时开启同合约 rh:SNDK|entropy:SNDK -> 前端立即阻断并标记两个冲突对
-  form.pairs['rh:SNDK|entropy:SNDK'].enabled = true;
+  // 同时开启同合约 binance:SNDKUSDC|entropy:SNDK -> 前端立即阻断并标记两个冲突对
+  form.pairs['binance:SNDKUSDC|entropy:SNDK'].enabled = true;
   const dups = findDuplicateEntropyContracts(form, candidates);
-  assert.equal(dups.get('lighter:SNDK|entropy:SNDK'), 'rh:SNDK|entropy:SNDK');
-  assert.equal(dups.get('rh:SNDK|entropy:SNDK'), 'lighter:SNDK|entropy:SNDK');
+  assert.equal(dups.get('binance:SNDKUSDT|entropy:SNDK'), 'binance:SNDKUSDC|entropy:SNDK');
+  assert.equal(dups.get('binance:SNDKUSDC|entropy:SNDK'), 'binance:SNDKUSDT|entropy:SNDK');
   const dupRes = parseScalpConfigForm(form, candidates);
   assert.equal(dupRes.ok, false);
 
-  // 关闭重复对，但触发与双腿实盘互斥
-  form.pairs['rh:SNDK|entropy:SNDK'].enabled = false;
-  const withConflict = parseScalpConfigForm(form, [cand('lighter:SNDK|entropy:SNDK', '双腿实盘已启用'), cand('rh:SNDK|entropy:SNDK'), cand('rh:NVDA|entropy:NVDA')]);
+  // 关闭重复对，但触发冲突阻断
+  form.pairs['binance:SNDKUSDC|entropy:SNDK'].enabled = false;
+  const withConflict = parseScalpConfigForm(form, [cand('binance:SNDKUSDT|entropy:SNDK', '账户冲突'), cand('binance:SNDKUSDC|entropy:SNDK'), cand('binance:NVDAUSDT|entropy:NVDA')]);
   assert.equal(withConflict.ok, false);
   if (!withConflict.ok) assert.match(withConflict.error, /冲突/);
 
-  // 范围越界校验
-  form.pairs['rh:NVDA|entropy:NVDA'].triggerBps = '0.1';
+  // 范围越界校验（含全局限额全部 5 个字段上下界/小数/非法字符串与未知预设回退）
+  form.pairs['binance:NVDAUSDT|entropy:NVDA'].triggerBps = '0.1';
   const badRange = parseScalpConfigForm(form, candidates);
   assert.equal(badRange.ok, false);
+
+  const validForm = scalpConfigToForm({ on: true, limits: SERVER_LIMITS, pairs: {} }, candidates);
+  for (const [field, [min, max, integer]] of Object.entries(SCALP_LIVE_LIMIT_RANGES)) {
+    assert.equal(parseScalpConfigForm({ ...validForm, limits: { ...validForm.limits, [field]: String(min) } }, candidates).ok, true, `${field} min`);
+    assert.equal(parseScalpConfigForm({ ...validForm, limits: { ...validForm.limits, [field]: String(max) } }, candidates).ok, true, `${field} max`);
+    assert.equal(parseScalpConfigForm({ ...validForm, limits: { ...validForm.limits, [field]: String(min - 1) } }, candidates).ok, false, `${field} below min`);
+    assert.equal(parseScalpConfigForm({ ...validForm, limits: { ...validForm.limits, [field]: String(max + 1) } }, candidates).ok, false, `${field} above max`);
+    for (const badVal of ['abc', 'NaN', 'Infinity', '']) {
+      assert.equal(parseScalpConfigForm({ ...validForm, limits: { ...validForm.limits, [field]: badVal } }, candidates).ok, false, `${field}=${badVal}`);
+    }
+    if (integer) {
+      assert.equal(parseScalpConfigForm({ ...validForm, limits: { ...validForm.limits, [field]: '1.5' } }, candidates).ok, false, `${field} non-int`);
+    }
+  }
+  const unchangedPair = validForm.pairs['binance:SNDKUSDT|entropy:SNDK'];
+  assert.deepEqual(applyPresetToPairForm(unchangedPair, 'nonexistent'), unchangedPair);
 });
 
 test('脏草稿保留与延时遥测汇总', () => {
-  const candidates = [cand('lighter:SNDK|entropy:SNDK')];
+  const candidates = [cand('binance:SNDKUSDT|entropy:SNDK')];
   const cfg1 = { on: false, limits: SERVER_LIMITS, pairs: {} };
   let draft = mergeServerIntoDraft(null, cfg1, candidates);
   assert.equal(draft.diverged, false);
@@ -130,12 +147,12 @@ test('脏草稿保留与延时遥测汇总', () => {
   // 遥测 P50 / P90 / 平均滑点汇总 + flip 同 clientId 去重合并
   const fakeView = {
     positions: [{
-      pairKey: 'lighter:SNDK|entropy:SNDK',
+      pairKey: 'binance:SNDKUSDT|entropy:SNDK',
       orders: [{ clientId: 2, qty: 2, filledQty: 2, sentAt: 2000, confirmAt: 2800, slippageBps: 2.0, totalMs: 800 }],
     }],
     trades: [{
       id: 't1',
-      pairKey: 'lighter:SNDK|entropy:SNDK',
+      pairKey: 'binance:SNDKUSDT|entropy:SNDK',
       orders: [
         { clientId: 1, sentAt: 1000, confirmAt: 1650, qty: 1, filledQty: 1, slippageBps: 1.0, totalMs: 650 },
         { clientId: 2, sentAt: 2000, confirmAt: 2800, qty: 1, filledQty: 1, slippageBps: 2.0, totalMs: 800 },
@@ -150,29 +167,29 @@ test('脏草稿保留与延时遥测汇总', () => {
   assert.equal(dedupOrder.filledQty, 3);
 
   // 仅目录新增候选、serverCfg 未变时，不误标 diverged 且为新增候选补入默认表单
-  draft = mergeServerIntoDraft(draft, cfg3, [cand('lighter:SNDK|entropy:SNDK'), cand('rh:NVDA|entropy:NVDA')]);
+  draft = mergeServerIntoDraft(draft, cfg3, [cand('binance:SNDKUSDT|entropy:SNDK'), cand('binance:NVDAUSDT|entropy:NVDA')]);
   assert.equal(draft.diverged, true);
-  let cleanDraft = mergeServerIntoDraft(null, cfg3, [cand('lighter:SNDK|entropy:SNDK')]);
+  let cleanDraft = mergeServerIntoDraft(null, cfg3, [cand('binance:SNDKUSDT|entropy:SNDK')]);
   cleanDraft = { ...cleanDraft, form: { ...cleanDraft.form, limits: { ...cleanDraft.form.limits, maxOpen: '4' } } };
-  cleanDraft = mergeServerIntoDraft(cleanDraft, cfg3, [cand('lighter:SNDK|entropy:SNDK'), cand('rh:NVDA|entropy:NVDA')]);
+  cleanDraft = mergeServerIntoDraft(cleanDraft, cfg3, [cand('binance:SNDKUSDT|entropy:SNDK'), cand('binance:NVDAUSDT|entropy:NVDA')]);
   assert.equal(cleanDraft.diverged, false, '目录新增候选但服务端配置未变时，不误报 diverged');
-  assert.ok('rh:NVDA|entropy:NVDA' in cleanDraft.form.pairs);
+  assert.ok('binance:NVDAUSDT|entropy:NVDA' in cleanDraft.form.pairs);
 
   // orphan 配对检测与保存拦截（启用孤儿拦，停用孤儿放行）
   const formWithOrphan = scalpConfigToForm({
     on: false,
     limits: SERVER_LIMITS,
-    pairs: { 'rh:AAPL|entropy:AAPL': { enabled: true, presetId: 'nvda_conservative_rev', ...SERVER_PRESETS[4].params } },
-  }, [cand('lighter:SNDK|entropy:SNDK')]);
-  assert.deepEqual(orphanScalpPairs(formWithOrphan, [cand('lighter:SNDK|entropy:SNDK')]).map(o => o.pairKey), ['rh:AAPL|entropy:AAPL']);
-  assert.equal(parseScalpConfigForm(formWithOrphan, [cand('lighter:SNDK|entropy:SNDK')]).ok, false);
-  formWithOrphan.pairs['rh:AAPL|entropy:AAPL'].enabled = false;
-  assert.equal(parseScalpConfigForm(formWithOrphan, [cand('lighter:SNDK|entropy:SNDK')]).ok, true);
+    pairs: { 'binance:AAPLUSDT|entropy:AAPL': { enabled: true, presetId: 'nvda_conservative_rev', ...SERVER_PRESETS[4].params } },
+  }, [cand('binance:SNDKUSDT|entropy:SNDK')]);
+  assert.deepEqual(orphanScalpPairs(formWithOrphan, [cand('binance:SNDKUSDT|entropy:SNDK')]).map(o => o.pairKey), ['binance:AAPLUSDT|entropy:AAPL']);
+  assert.equal(parseScalpConfigForm(formWithOrphan, [cand('binance:SNDKUSDT|entropy:SNDK')]).ok, false);
+  formWithOrphan.pairs['binance:AAPLUSDT|entropy:AAPL'].enabled = false;
+  assert.equal(parseScalpConfigForm(formWithOrphan, [cand('binance:SNDKUSDT|entropy:SNDK')]).ok, true);
 
-  // on=false 时含「还有持仓」conflict 仍阻断；开关关时确认文案为 null；custom 回落
-  const activeHoldForm = scalpConfigToForm({ on: false, limits: SERVER_LIMITS, pairs: {} }, [cand('lighter:SNDK|entropy:SNDK', '双腿实盘在 Entropy SNDK 还有持仓')]);
-  activeHoldForm.pairs['lighter:SNDK|entropy:SNDK'].enabled = true;
-  assert.equal(parseScalpConfigForm(activeHoldForm, [cand('lighter:SNDK|entropy:SNDK', '双腿实盘在 Entropy SNDK 还有持仓')]).ok, false);
+  // on=false 时含 conflict 仍阻断；开关关时确认文案为 null；custom 回落
+  const activeHoldForm = scalpConfigToForm({ on: false, limits: SERVER_LIMITS, pairs: {} }, [cand('binance:SNDKUSDT|entropy:SNDK', '剥头皮账户在 Entropy SNDK 还有持仓')]);
+  activeHoldForm.pairs['binance:SNDKUSDT|entropy:SNDK'].enabled = true;
+  assert.equal(parseScalpConfigForm(activeHoldForm, [cand('binance:SNDKUSDT|entropy:SNDK', '剥头皮账户在 Entropy SNDK 还有持仓')]).ok, false);
   assert.equal(scalpEnableConfirmText({ on: false, limits: SERVER_LIMITS, pairs: {} }), null);
-  assert.equal(detectMatchingPresetId({ ...activeHoldForm.pairs['lighter:SNDK|entropy:SNDK'], triggerBps: '99' }), 'custom');
+  assert.equal(detectMatchingPresetId({ ...activeHoldForm.pairs['binance:SNDKUSDT|entropy:SNDK'], triggerBps: '99' }), 'custom');
 });

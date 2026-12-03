@@ -1916,3 +1916,29 @@ DEX 引擎将活跃配对、行情流一档、每分钟的 Var 询价结果和�
 
 - **本次不做**：不将 Arcus 接入交易/配对场所（`VenueId`、`COMBOS`、实盘下单）或领先测速（`lead.ts`）；不录制 Arcus 盘口深度与成交明细；不设独立于 20 GiB / 2 GiB 的 Arcus 库容量上限；暂不与 [binance-ticks.ts](../src/varlighter/binance-ticks.ts) 抽离公共状态机骨架以保持原有 Binance 参考腿零改动、避免回归风险（后续修改公共生命周期或接入第 3 个参考源时再统一抽象）。
 - **验证摘要**：通过 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（`executor` 未引入 `src/varlighter/**`）、8 组目标测试集（`test/dex-arcus-ticks.test.ts`、`test/dex-ticks.test.ts`、`test/dex-binance-ticks.test.ts`、`test/varlighter-local.test.ts`、`test/mcp-readonly.test.ts`、`test/architecture.test.ts`、`web/test/varlighter-form.test.mjs`、`test/varlighter.test.ts`，共 194/194 通过）以及 `test/read-token.test.ts` 新增真实 HTTP 只读令牌 `leg=arcus` 定向用例（1/1 通过）；本地预览 `scripts/dev-varlighter.ts`（`127.0.0.1:4748`）经无头浏览器在 `1280×800` 与 `390×844` 验证 7 枚开关、双参考腿状态行、取消/刷新保持/重开与总开关切换（0 Console/Page/CSP 错误，移动端无横向溢出）。两轮独立只读 R3 审查及变基复核均结论 `PASS`，详见审查记录 [2026-12-03-dex-recording-arcus.md](reviews/2026-12-03-dex-recording-arcus.md)；线上真实 Arcus 连通与行情量待实测项记入 [live-results.md](live-results.md)。
+
+## 49. 独立非统一剥头皮账户（entropy_scalp）与 Binance 美股永续领先源（v0.162.0，R3，回滚版本 v0.161.4）
+
+主 Hyperliquid 钱包保持非统一账户（`disabled` / `default`）并继续承接 `io` 与 `xyz`；新增独立非统一 Hyperliquid 主钱包与 API 私钥（`entropy_scalp`）专跑单边剥头皮，同时将单边剥头皮的领先源收紧为仅使用 Binance 美股 USDⓈ-M 永续（`binance:<SYM>|entropy:<IO>`），彻底解耦双腿实盘与下单测速。
+
+### 49.1 改动范围与核心设计
+
+1. **独立凭据槽位与安装接入（[keys.ts](../src/dex/keys.ts) / [keys-setup.ts](../src/dex/keys-setup.ts) / [livekeys.ts](../src/varlighter/livekeys.ts) / [install.sh](../deploy/install.sh)）**：
+   - 凭据与交互录入新增 `entropy_scalp`（主钱包地址 + API 私钥），与主 `entropy`、双腿实盘及 `orderBencher` 彼此独立；`order-bench` 保持只测主 `entropy`/`lighter`/`rh`。
+   - `accounts.ts`、`src/asset/dex-spread.ts` 与 `src/asset/sync.ts` 纳入 `entropy_scalp`（「Entropy 剥头皮」）只读账户快照与资产账本同步；若用户误将 `entropy_scalp` 配成与主 `entropy` 相同主地址，账本自动标记 `sharedMarginWith: 'entropy'` 并去重，不重复计入总权益/保证金。
+2. **独立执行域与 fail-closed 护栏（[scalp-live.ts](../src/varlighter/scalp-live.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+   - `scalpTrader` 使用专属代理校验槽（`scalpSlot`）、独立 nonce 计数器（`hlLastNonce.entropy_scalp`）、独立私有订单 WS 流（`scalpExecStream`）以及独立的 `traderCache`/`accountReads`/`accountHistories`，不再向主 `liveTrader` 注入 `otherExpectedEntropy`/`otherCommittedEntropy` 或共用同一主钱包互斥锁。
+   - 开新仓与反手加仓严格遵循 fail-closed：`entropy_scalp` 已配置、主地址与主 `entropy` 严格不同、`userAbstraction` 明确为非统一标准模式（`ENTROPY_SEPARATE_MODES`）且实盘价差偏移（`priceGapBpsOf` / `priceGapBps`）不超过 `IDENTITY_MAX_GAP_BPS`（500 bps）、实时报价未缺失或超时（`maxQuoteAgeSec`）；**所有降仓平仓（`reduceOnly`、止损、超时、人工平仓/`DISMISS`，含 `halt` 停机状态下既有 `'open'` 持仓）一律不被上述状态故障阻断**。
+3. **Binance 美股永续领先源与逐笔录制/回测（[lead.ts](../src/varlighter/lead.ts) / [binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts) / [binance-ticks.ts](../src/varlighter/binance-ticks.ts) / [recording.ts](../src/varlighter/recording.ts) / [scalp.ts](../src/varlighter/scalp.ts) / [views.ts](../src/varlighter/views.ts)）**：
+   - 经 `parseBinanceExchangeInfo` 与 `isBinanceUsEquityPerp` / `matchBinanceUsEquityCatalog`（含 `isExcludedKind` 与 `EXCLUDED_SUBTYPE_RE` 排除加密/商品/金属/盘前等子类型）仅接受 Binance `fapi/v1/exchangeInfo` 中 `status === 'TRADING'`、`contractType === 'TRADIFI_PERPETUAL'`、`underlyingType === 'EQUITY'`、且 `quoteAsset === marginAsset`（`USDT`/`USDC`，`USDT` 优先）的标的。
+   - `createBinanceScalpFeed` 按候选题按需订阅 `bookTicker` WS（45s 保活、90s 静默重连、30s 目录失败重试），向外提供 `top`/`topAt`（`TimedTopQuote`）及连接状态 `leadFeed`，并联动逐笔录制写入 `binance:<SYM>`；`VarLighterDetail` 经 `scalpBacktestKey` 自动挂载对应 `binance:<SYM>|entropy:<IO>` 单边剥头皮回测。
+   - `parseScalpPairKey` 与 `SCALP_PRESETS`（5 套预设）统一使用 `binance:<SYM>|entropy:<IO>`。
+4. **多账户费用与只读 MCP（[entropy-cost.ts](../src/varlighter/entropy-cost.ts) / [dex/host.ts](../src/dex/host.ts) / [read-token.ts](../src/read-token.ts) / [readonly.ts](../tools/mcp/readonly.ts)）**：
+   - `entropy-cost` 按主钱包哈希分别同步与持久化主 `entropy` 与 `entropy_scalp` 的成交与费率快照（`livePurpose` 含 `flip`）；`GET /api/varlighter/entropy-cost` 与 MCP `varlighter(view="entropy_cost")` 新增 `account=all|entropy|entropy_scalp` 参数与 `accounts`/`byAccount` 分账户汇总；`accounts` 与 `scalp` 输出继续经 `read-redact` 脱敏。
+5. **升级兼容与回滚（`v0.161.4`）**：
+   - 启动加载 `loadScalpLiveConfig()` 自动清理历史 `lighter:*`/`rh:*` 配对配置并在原配置启用时安全置 `on: false`；若有历史非 `binance` 活跃剥头皮持仓，自动标记 `'stuck'` 并触发 `halt` 交由人工 `DISMISS` 结清，避免污染独立剥头皮钱包对账。
+   - 回滚至 `v0.161.4` 前须先关闭剥头皮开关并平清/结清全部活跃剥头皮持仓；未改动 SQLite 表结构，旧版本可安全忽略 `entropy_scalp` 配置段。
+
+### 49.2 验证与审查记录
+
+- 本地与 CI 验证：在 `4d3dda3`（`v0.161.3`）基线上通过 GitHub Actions Ubuntu 完整分支 CI（`47086232726`，含 `install_full` 全套安装校验、8 分片全仓单测、`watch` 与全部 7 组真实 `systemd` 验收）；随后无冲突变基至 `d73b25b`（`v0.161.4`）并重跑 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .` 与架构/资产/账户交集单测，四轮独立只读 R3 审查详见 [2026-12-03-dexspread-binance-scalp-account.md](reviews/2026-12-03-dexspread-binance-scalp-account.md)。

@@ -1,6 +1,6 @@
 // 录入或去掉 DEX 价差实盘的场所账户（docs/dexspread.md 第 12.13 节）。install.sh 以 root 运行它（--set-dex-keys、
 // --unset-dex-keys），随后重启 DEX 价差服务。文件所在目录归 root，服务账户写不了，所以这里可以按路径写（L201）。
-//   --file <路径>   场所账户文件；标准输入给三行：Lighter 主网账户编号、Lighter RH 账户编号、Entropy 账户地址。
+//   --file <路径>   场所账户文件；标准输入给三或四行：Lighter 主网账户编号、Lighter RH 账户编号、Entropy 账户地址、Entropy 剥头皮账户地址（可选）。
 //                   空行沿用已保存的那一项，填 - 表示去掉那个场所。
 //   --off           删除文件
 // 这里打印的内容不带账户编号与地址。
@@ -10,15 +10,15 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { KEY_VENUES, configuredVenues, decodeDexKeysFile, encodeDexKeys, parseEntropyAccount, parseLighterAccount, type DexAccounts, type KeyVenue } from './keys.ts';
 
-const NAMES: Record<KeyVenue, string> = { lighter: 'Lighter', rh: 'Lighter RH', entropy: 'Entropy' };
+const NAMES: Record<KeyVenue, string> = { lighter: 'Lighter', rh: 'Lighter RH', entropy: 'Entropy', entropy_scalp: 'Entropy 剥头皮' };
 const FILE_LIMIT = 16 * 1024;
 
-/** 标准输入的三行；多出的内容视为输入有误，不猜。每项：null 沿用、'none' 去掉、其余为新值。 */
+/** 标准输入的三或四行；多出的内容视为输入有误，不猜。每项：null 沿用、'none' 去掉、其余为新值。 */
 export function parseKeysInput(text: string): Record<KeyVenue, string | null | 'none'> {
   const lines = text.replace(/\r?\n$/, '').split(/\r?\n/).map(line => line.trim());
-  if (lines.length > 3) throw new Error('标准输入须为三行：Lighter 主网账户编号、Lighter RH 账户编号、Entropy 账户地址');
+  if (lines.length > 4) throw new Error('标准输入须为三或四行：Lighter 主网账户编号、Lighter RH 账户编号、Entropy 账户地址、Entropy 剥头皮账户地址（可选）');
   const item = (line = ''): string | null | 'none' => line === '-' ? 'none' : line || null;
-  return { lighter: item(lines[0]), rh: item(lines[1]), entropy: item(lines[2]) };
+  return { lighter: item(lines[0]), rh: item(lines[1]), entropy: item(lines[2]), entropy_scalp: item(lines[3]) };
 }
 
 const shape = (accounts: DexAccounts): string => JSON.stringify(KEY_VENUES.map(venue => accounts[venue] ?? null));
@@ -30,8 +30,11 @@ export function planKeys(existing: DexAccounts, input: Record<KeyVenue, string |
     if (value === 'none') delete accounts[venue];
     else if (value !== null) accounts[venue] = parseLighterAccount(value, NAMES[venue]);
   }
-  if (input.entropy === 'none') delete accounts.entropy;
-  else if (input.entropy !== null) accounts.entropy = parseEntropyAccount(input.entropy);
+  for (const venue of ['entropy', 'entropy_scalp'] as const) {
+    const value = input[venue];
+    if (value === 'none') delete accounts[venue];
+    else if (value !== null) accounts[venue] = parseEntropyAccount(value, NAMES[venue]);
+  }
   const venues = configuredVenues(accounts);
   return {
     accounts, changed: shape(existing) !== shape(accounts),

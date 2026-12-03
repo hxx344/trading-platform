@@ -16,19 +16,21 @@ import type { SocketLike } from '../src/varlighter/feeds.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const ADDRESS = '0x00000000000000000000000000000000000000aB';
+const SCALP_ADDRESS = '0x00000000000000000000000000000000000000cD';
 const ALL: DexAccounts = { lighter: { accountIndex: 12345 }, rh: { accountIndex: 281474976710654 }, entropy: { address: ADDRESS.toLowerCase() } };
 
 test('场所账户：编码往返、严格解析、地址统一成小写', () => {
-  const text = encodeDexKeys({ ...ALL, entropy: { address: ADDRESS } });
+  const text = encodeDexKeys({ ...ALL, entropy: { address: ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } });
   assert.match(text, /^TP_DEX_KEYS=[A-Za-z0-9_-]+\n$/, '一行、不含引号与空白，EnvironmentFile 原样读入');
-  assert.deepEqual(decodeDexKeysFile(text), ALL);
-  assert.deepEqual(decodeDexKeysValue(text.trim().slice(DEX_KEYS_ENV.length + 1)), ALL);
-  assert.deepEqual(configuredVenues({ rh: { accountIndex: 0 } }), ['rh']);
+  assert.deepEqual(decodeDexKeysFile(text), { ...ALL, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } });
+  assert.deepEqual(decodeDexKeysValue(text.trim().slice(DEX_KEYS_ENV.length + 1)), { ...ALL, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } });
+  assert.deepEqual(configuredVenues({ rh: { accountIndex: 0 }, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } }), ['rh', 'entropy_scalp']);
   assert.deepEqual(parseDexAccounts({ version: 1 }), {});
   // 带 privateKey 的被拒是 L211 的闸门：这个文件经环境变量投递，放开未知字段之前必须先换投递方式。
   for (const bad of [null, [], { version: 2 }, { version: 1, extra: 1 }, { version: 1, lighter: { accountIndex: -1 } }, { version: 1, lighter: { accountIndex: 1.5 } },
     { version: 1, lighter: { accountIndex: '7' } }, { version: 1, rh: { accountIndex: 2 ** 48 } }, { version: 1, lighter: { accountIndex: 1, privateKey: 'x' } },
-    { version: 1, entropy: { address: '0x12' } }, { version: 1, entropy: { address: 7 } }, { version: 1, entropy: [] }]) assert.throws(() => parseDexAccounts(bad), `${JSON.stringify(bad)}`);
+    { version: 1, entropy: { address: '0x12' } }, { version: 1, entropy: { address: 7 } }, { version: 1, entropy: [] },
+    { version: 1, entropy_scalp: { address: '0x12' } }, { version: 1, entropy_scalp: { address: 7 } }, { version: 1, entropy_scalp: [] }]) assert.throws(() => parseDexAccounts(bad), `${JSON.stringify(bad)}`);
   for (const bad of ['', 'TP_DEX_KEYS=', 'TP_DEX_KEYS="abc"\n', 'OTHER=abc\n', `${text}${text}`, `TP_DEX_KEYS=${'a'.repeat(9000)}\n`, 'TP_DEX_KEYS=bm90LWpzb24\n']) assert.throws(() => decodeDexKeysFile(bad), `${bad.slice(0, 30)}`);
 });
 
@@ -77,20 +79,23 @@ test('文件被删除或更换后不再使用启动时拿到的账户（L207）'
 });
 
 test('录入助手：空行沿用、- 去掉、格式不对被拒；文件 600，全部去掉时删除文件', t => {
-  assert.deepEqual(parseKeysInput('12\n\n-\n'), { lighter: '12', rh: null, entropy: 'none' });
-  assert.deepEqual(parseKeysInput(''), { lighter: null, rh: null, entropy: null });
-  assert.throws(() => parseKeysInput('1\n2\n3\n4\n'), /须为三行/);
-  const first = planKeys({}, { lighter: '12345', rh: null, entropy: ADDRESS });
+  assert.deepEqual(parseKeysInput('12\n\n-\n'), { lighter: '12', rh: null, entropy: 'none', entropy_scalp: null });
+  assert.deepEqual(parseKeysInput(`12\n\n-\n${SCALP_ADDRESS}\n`), { lighter: '12', rh: null, entropy: 'none', entropy_scalp: SCALP_ADDRESS });
+  assert.deepEqual(parseKeysInput(''), { lighter: null, rh: null, entropy: null, entropy_scalp: null });
+  assert.throws(() => parseKeysInput('1\n2\n3\n4\n5\n'), /须为三或四行/);
+  const first = planKeys({}, { lighter: '12345', rh: null, entropy: ADDRESS, entropy_scalp: null });
   assert.deepEqual([first.accounts, first.changed], [{ lighter: { accountIndex: 12345 }, entropy: { address: ADDRESS.toLowerCase() } }, true]);
   assert.equal(first.summary, 'DEX 价差实盘账户：已配置 Lighter、Entropy');
   assert.ok(!first.summary.includes('12345') && !first.summary.toLowerCase().includes(ADDRESS.toLowerCase()), '打印的内容不带账户编号与地址');
-  assert.equal(planKeys(first.accounts, { lighter: null, rh: null, entropy: null }).changed, false);
-  assert.equal(planKeys(first.accounts, { lighter: '12345', rh: null, entropy: ADDRESS.toUpperCase().replace('0X', '0x') }).changed, false, '同值不算改动');
-  const dropped = planKeys(first.accounts, { lighter: 'none', rh: '9', entropy: null });
-  assert.deepEqual([dropped.accounts, dropped.changed], [{ rh: { accountIndex: 9 }, entropy: { address: ADDRESS.toLowerCase() } }, true]);
-  assert.equal(planKeys(first.accounts, { lighter: 'none', rh: null, entropy: 'none' }).summary, 'DEX 价差实盘账户：没有配置任何场所');
-  for (const bad of ['-1', '1.5', '0x10', '01', '1e3', ' 7', '9999999999999999']) assert.throws(() => planKeys({}, { lighter: bad, rh: null, entropy: null }), /账户编号/, bad);
-  assert.throws(() => planKeys({}, { lighter: null, rh: null, entropy: '0x1234' }), /Entropy 账户地址/);
+  assert.equal(planKeys(first.accounts, { lighter: null, rh: null, entropy: null, entropy_scalp: null }).changed, false);
+  assert.equal(planKeys(first.accounts, { lighter: '12345', rh: null, entropy: ADDRESS.toUpperCase().replace('0X', '0x'), entropy_scalp: null }).changed, false, '同值不算改动');
+  const dropped = planKeys(first.accounts, { lighter: 'none', rh: '9', entropy: null, entropy_scalp: SCALP_ADDRESS });
+  assert.deepEqual([dropped.accounts, dropped.changed], [{ rh: { accountIndex: 9 }, entropy: { address: ADDRESS.toLowerCase() }, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } }, true]);
+  assert.equal(dropped.summary, 'DEX 价差实盘账户：已配置 Lighter RH、Entropy、Entropy 剥头皮');
+  assert.equal(planKeys(first.accounts, { lighter: 'none', rh: null, entropy: 'none', entropy_scalp: null }).summary, 'DEX 价差实盘账户：没有配置任何场所');
+  for (const bad of ['-1', '1.5', '0x10', '01', '1e3', ' 7', '9999999999999999']) assert.throws(() => planKeys({}, { lighter: bad, rh: null, entropy: null, entropy_scalp: null }), /账户编号/, bad);
+  assert.throws(() => planKeys({}, { lighter: null, rh: null, entropy: '0x1234', entropy_scalp: null }), /Entropy 账户地址/);
+  assert.throws(() => planKeys({}, { lighter: null, rh: null, entropy: null, entropy_scalp: '0x1234' }), /Entropy 剥头皮 账户地址/);
 
   const dir = mkdtempSync(path.join(tmpdir(), 'dex-keys-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -121,6 +126,11 @@ test('录入助手的命令行：三行标准输入，输出不带账户；内�
   assert.deepEqual(decodeDexKeysFile(readFileSync(file, 'utf8')), { lighter: { accountIndex: 12345 }, entropy: { address: ADDRESS.toLowerCase() } });
   const same = run(['--file', file], '\n\n\n');
   assert.deepEqual([same.status, same.stdout], [0, 'DEX 价差实盘账户：已配置 Lighter、Entropy；与现有配置相同，未改动\n']);
+  const scalp = run(['--file', file], `\n\n\n${SCALP_ADDRESS}\n`);
+  assert.deepEqual([scalp.status, scalp.stdout], [0, 'DEX 价差实盘账户：已配置 Lighter、Entropy、Entropy 剥头皮\n']);
+  assert.deepEqual(decodeDexKeysFile(readFileSync(file, 'utf8')), { lighter: { accountIndex: 12345 }, entropy: { address: ADDRESS.toLowerCase() }, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } });
+  const dropScalp = run(['--file', file], '\n\n\n-\n');
+  assert.deepEqual([dropScalp.status, dropScalp.stdout], [0, 'DEX 价差实盘账户：已配置 Lighter、Entropy\n']);
   const before = readFileSync(file, 'utf8');
   const bad = run(['--file', file], 'abc\n\n\n');
   assert.deepEqual([bad.status, bad.stdout, readFileSync(file, 'utf8') === before], [1, '', true], '格式不对时不改文件');

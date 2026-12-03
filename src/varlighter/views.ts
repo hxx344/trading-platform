@@ -1,6 +1,6 @@
 // DEX 价差模块（原 Var/Lighter）各接口的应答结构（docs/varlighter.md 第 9 节、docs/dexspread.md 第 6 节）。只有类型，引擎按这些类型返回，
 // 页面按这些类型读取；不引用 node 模块，前端类型检查可以直接导入。
-import type { KeyVenue } from '../dex/keys.ts';
+export type OrderBenchVenue = 'entropy' | 'lighter' | 'rh';
 import type { CurveCoverage, EquityPoint } from './account-curves.ts';
 import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade, AccountVenue } from './accounts.ts';
 import type { AdaptiveSnapshot, ArbConfig, ArbTelemetry } from './arb-adaptive.ts';
@@ -163,6 +163,8 @@ export interface SymbolView {
   /** params 是保存的参数，effective 是生效的（自动配置时入场、出场、止损、最长持有换成推荐值）；统计、走势的入场带与下单预演按 effective。 */
   params: SymbolParams; effective: SymbolParams; auto: AutoView; global: GlobalParams; latest: Sample | null; plans: OrderPlan[];
   /** 两腿手续费（基点）；取不到为 null。 */ fees: { a: number | null; b: number | null };
+  /** 详情页关联的 Binance 美股永续 ↔ Entropy 单边剥头皮回测配对键（有对应 Binance 合约时提供）。 */
+  scalpBacktestKey?: string | null;
   /** 这个配对未结束的实盘持仓，按策略口径（入场为两腿实际成交均价）；mark 只在持有中时估。 */
   position: (Position & { state: LiveState; mark: PositionMark | null }) | null;
   /** 这个时段内这个配对已结束的实盘成交（两腿都开过、都平掉过的），按平仓时刻升序。 */
@@ -337,10 +339,13 @@ export interface AccountsRefreshResult {
   refreshing: boolean;
 }
 
+export type EntropyCostAccountFilter = 'all' | 'entropy' | 'entropy_scalp';
+
 /** Entropy 真实成交对账明细（不含主账户地址明文）。 */
 export interface EntropyFillView {
   tid: number; oid: number; cloid: string | null; time: number; coin: string; side: 'B' | 'A'; dir: string | null; crossed: boolean;
   px: number; sz: number; notionalUsd: number; feeUsd: number; feeToken: string; builderFeeUsd: number; closedPnl: number | null;
+  account?: 'entropy' | 'entropy_scalp';
   livePositionId: string | null; livePurpose: string | null;
   assumedFeeBps: number | null; catalogFeeBps: number | null; deployerFeeScale: number | null; growthMode: string | null;
   hypePriceUsd: number | null;
@@ -358,13 +363,23 @@ export interface EntropyCostSummary {
   assumedFeeUsd: number; rebateGapUsd: number;
   weightedHypePriceUsd: number | null; hypeCoveredNotionalRatio: number | null;
 }
+export interface EntropyCostAccountSummary {
+  configured: boolean;
+  estimatedExchangeFeeBps: number | null;
+  snapshot: EntropyFeeSnapshotView | null;
+  sync: { lastSyncAt: number | null; lastOkAt: number | null; incomplete: boolean; error: string | null };
+  summary: EntropyCostSummary;
+}
 export interface EntropyCostView {
   now: number; configured: boolean; from: number; to: number;
+  account?: EntropyCostAccountFilter;
+  accounts?: { entropy: boolean; entropy_scalp: boolean };
   assumedFeeBps: number | null; assumedRoundTripBps: number | null; catalogFeeBps: number | null; estimatedExchangeFeeBps: number | null;
   snapshot: EntropyFeeSnapshotView | null;
   sync: { lastSyncAt: number | null; lastOkAt: number | null; incomplete: boolean; error: string | null };
   summary: EntropyCostSummary;
   fills: EntropyFillView[];
+  byAccount?: Partial<Record<'entropy' | 'entropy_scalp', EntropyCostAccountSummary>>;
 }
 
 // ---- Binance & 多参考源领先测速（#/varlighter/lead） ----
@@ -397,6 +412,8 @@ export interface LeadRefCatalogEntry {
   baseAsset: string;
   quoteAsset: string;
   contractType?: string;
+  underlyingType?: string;
+  underlyingSubType?: string[];
 }
 
 export interface LeadSourceCatalogStatus {
@@ -672,7 +689,7 @@ export interface OrderBenchSummaryView {
 
 export interface OrderBenchRunView {
   id: string;
-  venue: KeyVenue;
+  venue: OrderBenchVenue;
   venueName: string;
   symbol: string;
   method: 'far_ioc';
@@ -710,7 +727,7 @@ export interface OrderBenchMarketOption {
 }
 
 export interface OrderBenchVenueView {
-  venue: KeyVenue;
+  venue: OrderBenchVenue;
   name: string;
   hasKey: boolean;
   venueProblem: string | null;
@@ -722,7 +739,7 @@ export interface OrderBenchVenueView {
 }
 
 export interface OrderBenchPendingView {
-  clientId: number; venue: KeyVenue; symbol: string; accountHash: string | null;
+  clientId: number; venue: OrderBenchVenue; symbol: string; accountHash: string | null;
   marketId: number | null; coin: string | null; sentAt: number; qty: number; limit: number;
   status: 'pending' | 'unknown' | 'filled'; filledQty: number | null;
 }
@@ -837,16 +854,27 @@ export interface ArbView {
 // ---- 单边剥头皮实盘（docs/dexspread.md 第 45 节） ----
 export type { ScalpLiveOrder, ScalpLivePosition };
 
+export interface ScalpLeadLegRef {
+  venue: 'binance';
+  name: string;
+  symbol: string;
+  code: string;
+  price: number | null;
+  stale: boolean;
+}
+
 export interface ScalpCandidateView {
   pairKey: string;
   symbol: string;
-  lead: LegRef;
+  lead: ScalpLeadLegRef;
   entropy: LegRef;
   entropyCoin: string;
   eligible: boolean;
   identity: Identity;
   growthMode: string | null;
   feeBps: number | null;
+  priceGapBps: number | null;
+  quoteAsset: string | null;
   config: ScalpLivePairParams;
   recommendedPresetId: ScalpPresetId;
   blocker: LiveBlock | null;
@@ -854,6 +882,9 @@ export interface ScalpCandidateView {
 }
 
 export interface ScalpAccountSummaryView {
+  configured: boolean;
+  sameAsMain: boolean;
+  isNonUnified: boolean;
   at: number | null;
   equity: number | null;
   collateral: number;
@@ -885,6 +916,17 @@ export interface ScalpLiveView {
   byPair: ScalpPairSummaryRow[];
   lastSkip: { at: number; pairKey: string; reason: string } | null;
   skipStats: ScalpSkipStats;
+  leadFeed: {
+    catalogAt: number | null;
+    catalogOkAt: number | null;
+    catalogError: string | null;
+    connected: boolean;
+    lastMessageAt: number | null;
+    reconnects: number;
+    lastError: string | null;
+    targetCount: number;
+    subscribedCount: number;
+  };
   entropyExec: EntropyExecStatus | null;
   keys: LiveKeysView;
   keysProblem: string | null;
@@ -892,5 +934,5 @@ export interface ScalpLiveView {
   candidates: ScalpCandidateView[];
   events: ScalpLiveEventView[];
   alerts: LiveAlert[];
-  venueNames: Record<VenueId, string>;
+  venueNames: Record<VenueId | 'binance', string>;
 }

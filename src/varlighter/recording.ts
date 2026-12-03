@@ -12,11 +12,20 @@ import { TICK_MAINTENANCE_MS, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTIO
 import type { TokenQuote } from './varquote.ts';
 import type { RecordingView } from './views.ts';
 
+interface RecordingScalpTarget {
+  pairKey: string;
+  binanceSymbol: string;
+  entropySymbol: string;
+  entropyMark: number | null;
+  marketId?: number;
+}
+
 interface RecordingOptions {
   store: Pick<VarLighterStore, 'state' | 'setState' | 'event' | 'writeLiveTransaction'>;
   sink: TickRecorderOptions['sink'];
   activeKeys(): Iterable<string>;
   pairOf(key: string): PairInfo | undefined;
+  scalpTargets?: () => readonly RecordingScalpTarget[];
   streamOf(venue: LiveVenue): Pick<LiveStream, 'running' | 'topAt'> | null;
   varGapMs: number;
   now(): number;
@@ -33,7 +42,7 @@ interface JudgedSample {
 
 const emptyCounts = (): Record<VenueId, number> => ({ var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 });
 
-export function createDexRecording({ store, sink, activeKeys, pairOf, streamOf, varGapMs, now, log }: RecordingOptions) {
+export function createDexRecording({ store, sink, activeKeys, pairOf, scalpTargets, streamOf, varGapMs, now, log }: RecordingOptions) {
   let settings = normalizeRecordSettings(store.state<unknown>(RECORD_SETTINGS_KEY), log);
   const recorder = createTickRecorder({ sink, enabled: settings.enabled, log });
   let applying: Promise<void> = Promise.resolve();
@@ -70,6 +79,27 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, streamOf, 
             byMarket.set(`${venue}:${id}`, name);
             readers.set(name, () => {
               const stream = streamOf(venue);
+              return stream?.running ? stream.topAt(id, now()) : null;
+            });
+          }
+        }
+      }
+      if (settings.enabled && recorder.enabled() && scalpTargets) {
+        for (const target of scalpTargets()) {
+          if (settings.venues.binance) {
+            refs.push({
+              pair: target.pairKey,
+              binanceSymbol: target.binanceSymbol,
+              bases: [{ symbol: target.entropySymbol, mark: target.entropyMark }],
+            });
+          }
+          if (settings.venues.entropy && target.marketId !== undefined) {
+            const name = `entropy:${target.entropySymbol}`;
+            if (!readers.has(name)) nextCounts.entropy++;
+            const id = target.marketId;
+            byMarket.set(`entropy:${id}`, name);
+            readers.set(name, () => {
+              const stream = streamOf('entropy');
               return stream?.running ? stream.topAt(id, now()) : null;
             });
           }

@@ -194,7 +194,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
               : <TableEmpty>至少需要 2 个盈亏数据点才可绘制曲线</TableEmpty>
           : equitySeries.points.length >= 2
             ? <div className="vl-chart small"><EquityLineChart points={equitySeries.points} label="账户权益走势" valueLabel="账户权益" formatValue={v => formatCurrencyAmount(v, equitySeries.currency)} currency={equitySeries.currency} /></div>
-            : <TableEmpty>{filter === 'all' && data.totals.configured > 1 && !equitySeries.complete ? '需要所有已配置场所至少 2 次同轮快照才绘制合计权益曲线（可点上方单个场所查看）' : selectedVenue?.sharedMarginWith ? 'XYZ 与 Entropy 共用 Hyperliquid 统一账户 USDC 权益池；至少 2 个快照后显示走势曲线（服务每 5 分钟记录一次）' : '至少 2 个账户快照后显示走势曲线（服务每 5 分钟记录一次）'}</TableEmpty>}
+            : <TableEmpty>{filter === 'all' && data.totals.configured > 1 && !equitySeries.complete ? '需要所有已配置场所至少 2 次同轮快照才绘制合计权益曲线（可点上方单个场所查看）' : selectedVenue?.sharedMarginWith ? (selectedVenue.venue === 'entropy_scalp' ? '剥头皮 Entropy 与主 Entropy 配置了相同主钱包地址（已去重）；至少 2 个快照后显示走势曲线（服务每 5 分钟记录一次）' : 'XYZ 与 Entropy 共用 Hyperliquid 统一账户 USDC 权益池；至少 2 个快照后显示走势曲线（服务每 5 分钟记录一次）') : '至少 2 个账户快照后显示走势曲线（服务每 5 分钟记录一次）'}</TableEmpty>}
         {!activeChart && coverage && coverage.from !== null && coverage.to !== null ? <p className="vl-note">
           快照覆盖 {stampText(coverage.from)} 至 {stampText(coverage.to)}（{coverage.samples} 个有效时点）。
           {coverage.lastGap ? `期间有 ${coverage.gaps} 段缺测，最近一段为 ${stampText(coverage.lastGap.from)} 至 ${stampText(coverage.lastGap.to)}。` : ''}
@@ -313,7 +313,8 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
 
 function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
   const health = accountHealthBadge(venue);
-  const entropyMode = venue.venue === 'entropy' || venue.venue === 'xyz' ? entropyAccountModeBadge(venue.accountMode ?? null) : null;
+  const entropyMode = venue.venue === 'entropy' || venue.venue === 'entropy_scalp' || venue.venue === 'xyz' ? entropyAccountModeBadge(venue.accountMode ?? null) : null;
+  const duplicateMainEntropy = venue.venue === 'entropy_scalp' && venue.sharedMarginWith === 'entropy';
   const currency = venue.collateralAsset;
   const errors = [venue.error, venue.authRequired ? null : venue.tradesError, venue.authRequired ? null : venue.fundingError].filter((item, index, list): item is string => Boolean(item) && list.indexOf(item) === index);
   return <section className="panel vl-acc-card" aria-label={`${venue.name} 账户`}>
@@ -322,11 +323,15 @@ function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
       <span>
         {venue.configured ? <Badge tone={venue.hasTradingKey ? 'info' : ''}>{venue.hasTradingKey ? '已录 API 密钥' : '只读账户'}</Badge> : null}
         {entropyMode ? <Badge tone={entropyMode.tone}>{entropyMode.label}</Badge> : null}
-        {venue.sharedMarginWith === 'entropy' ? <Badge tone="info">共享统一保证金</Badge> : null}
+        {duplicateMainEntropy ? <Badge tone="warn">与主 Entropy 地址重复 · 已去重</Badge> : venue.sharedMarginWith === 'entropy' ? <Badge tone="info">共享统一保证金</Badge> : null}
         <Badge tone={health.tone}>{health.label}</Badge>
       </span>
     </div>
-    {venue.sharedMarginWith === 'entropy' ? <p className="vl-note">与 Entropy 共用 Hyperliquid 统一账户 USDC 池；上方账户总权益、保证金与可用余额已自动去重，不重复计入。</p> : null}
+    {duplicateMainEntropy
+      ? <p className="vl-note">剥头皮 Entropy 与主 Entropy 当前使用同一 Hyperliquid 主钱包地址；上方汇总权益、保证金与可用余额已去重，且实盘剥头皮会拒绝启动，请在实盘配置中填写独立主钱包与 API 私钥。</p>
+      : venue.sharedMarginWith === 'entropy'
+        ? <p className="vl-note">与 Entropy 共用 Hyperliquid 统一账户 USDC 池；上方账户总权益、保证金与可用余额已自动去重，不重复计入。</p>
+        : null}
     {!venue.configured
       ? <p className="vl-note">未配置该场所账户。前往 <a href={varLighterHref('ready')}>实盘准备</a> 录入后即可读取资产与持仓。</p>
       : <>

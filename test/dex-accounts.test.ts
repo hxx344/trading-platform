@@ -33,10 +33,11 @@ test('权益采样保留同桶的回撤和峰值，低点数仍保留缺口，�
 });
 import { readTokenAllows, readTokenScope } from '../src/read-token.ts';
 import {
-  ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS, ACCOUNT_SNAPSHOT_GAP_MS, ACCOUNT_STALE_MS, createVarLighterEngine,
+  ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS, ACCOUNT_SNAPSHOT_GAP_MS, ACCOUNT_STALE_MS, SETTINGS_KEY, createVarLighterEngine,
 } from '../src/varlighter/engine.ts';
+import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import {
-  fetchAccountHistory, parseEntropyAccount, parseEntropyFunding, parseEntropyTrades,
+  fetchAccount, fetchAccountHistory, parseEntropyAccount, parseEntropyFunding, parseEntropyTrades,
   parseLighterAccount, parseLighterFunding, parseLighterPnl, parseLighterTrades,
 } from '../src/varlighter/accounts.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -670,4 +671,145 @@ test('账户资产视图：Entropy 统一账户从现货账本汇总权益、可
   assert.equal(view.equityCurve.length, 2);
   assert.deepEqual(view.equityCurve.map(point => point.equity), [1000.1, 1000.1]);
   assert.equal(JSON.stringify(view).toLowerCase().includes(ADDRESS.slice(2).toLowerCase()), false, '账户资产视图不得泄露钱包地址');
+});
+
+test('Entropy 剥头皮专用账户独立拉取 io 余额与历史，仅使用 entropy_scalp 地址', async () => {
+  const scalpAddr = '0x00000000000000000000000000000000000000cd';
+  const bodies: { type: string; user: string; dex?: string }[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { type: string; user: string; dex?: string };
+    bodies.push(body);
+    if (body.type === 'clearinghouseState') {
+      return json({
+        marginSummary: { accountValue: '420.5', totalMarginUsed: '35' },
+        withdrawable: '385.5',
+        assetPositions: [{ type: 'oneWay', position: { coin: 'io:NVDA', szi: '1.2', positionValue: '160', unrealizedPnl: '2.5' } }],
+      });
+    }
+    if (body.type === 'userAbstraction') return json('default');
+    if (body.type === 'userFillsByTime') {
+      return json([
+        { tid: 10, coin: 'io:NVDA', px: '130', sz: '0.5', side: 'B', crossed: true, fee: '0.02', feeToken: 'USDC', closedPnl: '1.5', time: T0 - 5_000 },
+        { tid: 11, coin: 'xyz:NVDA', px: '130', sz: '0.5', side: 'B', crossed: true, fee: '0.02', feeToken: 'USDC', closedPnl: '0', time: T0 - 4_000 },
+      ]);
+    }
+    if (body.type === 'userFunding') {
+      return json([{ time: T0 - 3_000, hash: '0x1', delta: { type: 'funding', coin: 'io:NVDA', usdc: '0.12', szi: '1.2' } }]);
+    }
+    return json({}, 404);
+  }) as unknown as typeof fetch;
+
+  const snap = await fetchAccount(fetchImpl, new AbortController().signal, 'entropy_scalp', {
+    entropy: { address: ADDRESS },
+    entropy_scalp: { address: scalpAddr },
+  });
+  assert.equal(snap.equity, 420.5);
+  assert.equal(snap.available, 385.5);
+  assert.equal(snap.accountMode, 'default');
+  assert.deepEqual(snap.positions.map(p => p.symbol), ['io:NVDA']);
+  assert.ok(bodies.every(b => b.user === scalpAddr), '仅查询 entropy_scalp 地址，不混用主账户地址');
+  assert.equal(bodies.find(b => b.type === 'clearinghouseState')?.dex, 'io');
+
+  const hist = await fetchAccountHistory({
+    fetchImpl,
+    signalFor: () => new AbortController().signal,
+    venue: 'entropy_scalp',
+    accounts: { entropy: { address: ADDRESS }, entropy_scalp: { address: scalpAddr } },
+    now: T0,
+  });
+  assert.equal(hist.trades.length, 1);
+  assert.equal(hist.trades[0]!.venue, 'entropy_scalp');
+  assert.equal(hist.funding.length, 1);
+  assert.equal(hist.funding[0]!.venue, 'entropy_scalp');
+});
+
+test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView 全维度去重；非统一 io + xyz 同地址各自独立汇总', async t => {
+  // 1. entropy_scalp 与主 entropy 同址 -> 权益、保证金、浮盈、持仓、成交、资金费全部只计一次
+  const dir1 = mkdtempSync(path.join(tmpdir(), 'dex-acc-dedup-'));
+  const sameFetch = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { type: string; dex?: string };
+    if (body.type === 'userAbstraction') return json('disabled');
+    if (body.type === 'clearinghouseState') {
+      return json({
+        marginSummary: { accountValue: '512.40', totalMarginUsed: '20' },
+        withdrawable: '492.40',
+        assetPositions: [{ type: 'oneWay', position: { coin: 'io:NVDA', szi: '-0.5', positionValue: '90', unrealizedPnl: '-2' } }],
+      });
+    }
+    if (body.type === 'userFillsByTime') {
+      return json([{ tid: 10, coin: 'io:NVDA', px: '180', sz: '0.5', side: 'B', crossed: true, fee: '0.04', feeToken: 'USDC', closedPnl: '1.5', time: T0 - 5_000 }]);
+    }
+    if (body.type === 'userFunding') {
+      return json([{ time: T0 - 3_000, hash: '0x1', delta: { type: 'funding', coin: 'io:NVDA', usdc: '0.12', szi: '-0.5' } }]);
+    }
+    return json({}, 404);
+  }) as unknown as typeof fetch;
+
+  const store1 = openVarLighterStore(path.join(dir1, 'v.sqlite'));
+  const eng1 = createVarLighterEngine({
+    store: store1, fetchImpl: sameFetch, connect: silent, now: () => T0,
+    accounts: () => ({ accounts: { entropy: { address: ADDRESS }, entropy_scalp: { address: ADDRESS.toUpperCase() } }, problem: null }),
+    signerProblem: () => null,
+  });
+  t.after(() => { eng1.close(); rmSync(dir1, { recursive: true, force: true }); });
+  await eng1.refreshAccounts(() => new AbortController().signal);
+  await eng1.refreshAccountHistory(() => new AbortController().signal);
+  const v1 = eng1.views.accounts();
+  assert.equal(v1.venues.find(v => v.venue === 'entropy_scalp')?.sharedMarginWith, 'entropy');
+  assert.equal(v1.positions.length, 1);
+  assert.equal(v1.trades.length, 1);
+  assert.equal(v1.funding.length, 1);
+  assert.equal(v1.totals.equityUsd, 512.4);
+  assert.equal(v1.totals.marginUsedUsd, 20);
+  assert.equal(v1.totals.unrealizedPnlUsd, -2);
+  assert.equal(v1.totals.positionsCount, 1);
+  assert.equal(v1.totals.positionsNotionalUsd, 90);
+  assert.equal(v1.totals.tradeCount30d, 1);
+  assert.equal(v1.totals.volumeUsd30d, 90);
+  assert.equal(v1.totals.feeUsd30d, 0.04);
+  assert.equal(v1.totals.realizedPnlUsd30d, 1.5);
+  assert.equal(v1.totals.fundingUsd30d, 0.12);
+
+  // 2. 同一非统一主钱包同时启用 io (entropy) 与 xyz -> 各自读写各自净值与持仓，不共享去重，总额为两者之和
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-acc-nonuni-'));
+  const store2 = openVarLighterStore(path.join(dir2, 'v.sqlite'));
+  store2.setState(SETTINGS_KEY, { revision: 1, global: DEFAULT_GLOBAL, symbols: {}, confirmed: [], combos: ['xyz|entropy'], pairs: [] }, T0);
+  const sepFetch = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { type: string; dex?: string };
+    if (body.type === 'userAbstraction') return json('disabled');
+    if (body.type === 'clearinghouseState') {
+      if (body.dex === 'xyz') {
+        return json({
+          marginSummary: { accountValue: '200', totalMarginUsed: '15' },
+          withdrawable: '185',
+          assetPositions: [{ type: 'oneWay', position: { coin: 'xyz:NVDA', szi: '0.5', positionValue: '90', unrealizedPnl: '1' } }],
+        });
+      }
+      return json({
+        marginSummary: { accountValue: '300', totalMarginUsed: '25' },
+        withdrawable: '275',
+        assetPositions: [{ type: 'oneWay', position: { coin: 'io:NVDA', szi: '-0.5', positionValue: '90', unrealizedPnl: '-0.5' } }],
+      });
+    }
+    if (body.type === 'userFillsByTime' || body.type === 'userFunding') return json([]);
+    return json({}, 404);
+  }) as unknown as typeof fetch;
+  const eng2 = createVarLighterEngine({
+    store: store2, fetchImpl: sepFetch, connect: silent, now: () => T0,
+    accounts: () => ({ accounts: { entropy: { address: ADDRESS } }, problem: null }),
+    signerProblem: () => null,
+  });
+  t.after(() => { eng2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  await eng2.refreshAccounts(() => new AbortController().signal);
+  await eng2.refreshAccountHistory(() => new AbortController().signal);
+  const v2 = eng2.views.accounts();
+  const entView = v2.venues.find(v => v.venue === 'entropy')!;
+  const xyzView = v2.venues.find(v => v.venue === 'xyz')!;
+  assert.equal(entView.accountMode, 'disabled');
+  assert.equal(xyzView.accountMode, 'disabled');
+  assert.equal(entView.sharedMarginWith, undefined);
+  assert.equal(xyzView.sharedMarginWith, undefined);
+  assert.equal(v2.totals.equityUsd, 500);
+  assert.equal(v2.totals.marginUsedUsd, 40);
+  assert.equal(v2.totals.positionsCount, 2);
 });

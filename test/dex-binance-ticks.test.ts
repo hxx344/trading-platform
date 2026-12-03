@@ -311,6 +311,7 @@ test('引擎：启用配对对应的 Binance 合约随两腿一起录；只读�
   assert.equal(second.views.ticks(LIVE_BTC, 'binance', String(k(T0 + 1_000, 1)), '1').rows.length, 1);
   assert.equal(second.views.ticks(LIVE_BTC, 'a', null, null).leg, 'rh:BTC', '两腿的读法不变');
   assert.throws(() => second.views.ticks('lighter:NVDA|entropy:NVDA', 'binance', null, null), (error: { status?: number; code?: string }) => error.status === 404 && error.code === 'binance_unmapped');
+  assert.throws(() => second.views.ticks('binance:NVDAUSDT|entropy:NVDA', 'arcus', null, null), (error: { status?: number; code?: string }) => error.status === 404 && error.code === 'arcus_unmapped');
   assert.throws(() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b、binance 或 arcus/);
 });
 
@@ -369,4 +370,47 @@ test('引擎：Var 配对也触发 Binance 参考腿录制；关闭 Binance 分�
   const binView = readerEngine.views.ticks(VAR_BTC, 'binance', null, null);
   assert.equal(binView.leg, 'binance:BTCUSDT');
   assert.deepEqual(binView.rows, [[T0 + 2_000, null, null], [T0 + 2_000, 100.03, 100.04]]);
+});
+
+test('Binance 参考腿：显式 binanceSymbol 直连指定合约且仍受 5% 价差核对保护', async t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const store = openTickStore(file), writer = createTickWriter(store, () => {});
+  closing(() => store.close());
+  const state = { clock: T0, sockets: [] as FakeSocket[] };
+  const feed = hostBinanceFeed({
+    now: () => state.clock, monoNow: () => state.clock, log: () => {},
+    connect: url => { const s = new FakeSocket(url); state.sockets.push(s); return s; },
+    fetchImpl: async () => Response.json({ symbols: [contract('NVDA', 'TRADIFI_PERPETUAL'), contract('NVDA', 'PERPETUAL')] }),
+  }, batch => writer.write(batch), (rows, at) => store.saveRefs(rows, at));
+  closing(() => feed.close());
+  feed.setPairs([{ pair: 'binance:NVDAUSDT|entropy:NVDA', binanceSymbol: 'NVDAUSDT', bases: [{ symbol: 'NVDA', mark: 180 }] }]);
+  await settle();
+  const ws = state.sockets[0]!;
+  ws.open();
+  ws.push(ticker('NVDAUSDT', '180.00', '180.20'));
+  feed.tick();
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  assert.equal(reader.refOf('binance:NVDAUSDT|entropy:NVDA'), 'binance:NVDAUSDT');
+  assert.equal(reader.ticksAfter('binance:NVDAUSDT', 0, 10).length, 2);
+});
+
+test('Binance 参考腿：显式 binanceSymbol 不在当前目录时不回退按代码模糊匹配', async t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const store = openTickStore(file), writer = createTickWriter(store, () => {});
+  closing(() => store.close());
+  const sockets: FakeSocket[] = [];
+  const feed = hostBinanceFeed({
+    now: () => T0, monoNow: () => T0, log: () => {},
+    connect: url => { const s = new FakeSocket(url); sockets.push(s); return s; },
+    fetchImpl: async () => Response.json({ symbols: [contract('NVDA', 'TRADIFI_PERPETUAL')] }),
+  }, batch => writer.write(batch), (rows, at) => store.saveRefs(rows, at));
+  closing(() => feed.close());
+  feed.setPairs([{ pair: 'binance:NVDAUSDC|entropy:NVDA', binanceSymbol: 'NVDAUSDC', bases: [{ symbol: 'NVDA', mark: 180 }] }]);
+  await settle();
+  assert.equal(feed.status().matched, 0);
+  assert.equal(sockets.length, 0);
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  assert.equal(reader.refOf('binance:NVDAUSDC|entropy:NVDA'), null);
 });

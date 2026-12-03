@@ -10,7 +10,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
-import type { KeyVenue } from '../src/dex/keys.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
@@ -30,14 +29,14 @@ import {
 } from '../src/varlighter/order-bench.ts';
 import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
-import type { OrderBenchProbeView, OrderBenchRunView, OrderBenchView } from '../src/varlighter/views.ts';
+import type { OrderBenchProbeView, OrderBenchRunView, OrderBenchVenue, OrderBenchView } from '../src/varlighter/views.ts';
 
 const T0 = Date.parse('2026-11-28T10:00:00Z');
 const ENTROPY_KEY = '0x' + '11'.repeat(32);
 const ADDRESS = '0x00000000000000000000000000000000000000ab';
 const LIGHTER_KEY = 'ab'.repeat(40);
 
-const MARKET_NVDA = (venue: KeyVenue, extra: Partial<MarketSpec> = {}): MarketSpec => ({
+const MARKET_NVDA = (venue: OrderBenchVenue, extra: Partial<MarketSpec> = {}): MarketSpec => ({
   venue,
   symbol: 'NVDA',
   name: 'NVIDIA',
@@ -53,7 +52,7 @@ const MARKET_NVDA = (venue: KeyVenue, extra: Partial<MarketSpec> = {}): MarketSp
   takerFeeBps: 0,
   ...extra,
 });
-const MARKET_BTC = (venue: KeyVenue): MarketSpec => ({
+const MARKET_BTC = (venue: OrderBenchVenue): MarketSpec => ({
   venue,
   symbol: 'BTC',
   name: 'Bitcoin',
@@ -402,8 +401,8 @@ test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 �
     let modeResp = 'unifiedAccount';
     let hasLivePos = false;
     let privateWsUp = true;
-    const syncCalls: (KeyVenue | null)[] = [];
-    const placedOrders: { venue: KeyVenue; order: VenueOrder }[] = [];
+    const syncCalls: (OrderBenchVenue | null)[] = [];
+    const placedOrders: { venue: OrderBenchVenue; order: VenueOrder }[] = [];
     const scripts: (() => Promise<OrderOutcome>)[] = [];
 
     const makeBencher = () => {

@@ -8,8 +8,7 @@ import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
-import type { KeyVenue } from '../../../src/dex/keys.ts';
-import type { OrderBenchPendingView, OrderBenchRunView, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
+import type { OrderBenchPendingView, OrderBenchRunView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { VARLIGHTER_BASE, age, price, usd, varLighterHref } from './varlighter-form.ts';
 import {
@@ -112,7 +111,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     ?? null;
   const busy = write.busy !== null;
 
-  const setVenue = (venue: KeyVenue) => {
+  const setVenue = (venue: OrderBenchVenue) => {
     const view = venues.find(item => item.venue === venue) ?? null;
     setForm(current => ({ ...current, venue, symbol: defaultBenchSymbol(view) }));
   };
@@ -476,7 +475,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   </>;
 }
 
-function VenueReadyCard({ venue, activeVenue }: { venue: OrderBenchVenueView; activeVenue: KeyVenue | null }) {
+function VenueReadyCard({ venue, activeVenue }: { venue: OrderBenchVenueView; activeVenue: OrderBenchVenue | null }) {
   const modeBadge = venue.venue === 'entropy' ? entropyAccountModeBadge(venue.accountMode) : null;
   const freshCount = venue.markets.filter(m => isFreshBenchMarket(m)).length;
   return <section className="panel vl-bench-venue" aria-label={`${venue.name} 测速就绪`}>

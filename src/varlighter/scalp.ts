@@ -1,7 +1,7 @@
 // Entropy 单边剥头皮回测与实盘模型（docs/dexspread.md 第 35、45 节）：领先腿逐笔触发、Entropy 腿吃单，平仓等反向触发或到最长持有。
 // 纯函数：模型、调优预设与严格参数校验；回测读库在 scalp-worker.ts，实盘状态机在 scalp-live.ts。
 import { ParamsError } from './strategy.ts';
-import { isLive, parsePairKey, upgradeKey, type Leg } from './model.ts';
+import { type Leg } from './model.ts';
 
 export type ScalpExit = 'hold' | 'reverse' | 'mirror' | 'flip';
 export const SCALP_EXITS: readonly ScalpExit[] = ['hold', 'reverse', 'mirror', 'flip'];
@@ -78,41 +78,41 @@ export const SCALP_PRESETS: readonly ScalpPreset[] = [
   {
     id: 'sndk_balanced',
     name: '高波稳健反手',
-    tagline: '推荐 lighter:SNDK · 1000ms / 8bp / 反手 / 限价2bp',
-    recommendedFor: ['lighter:SNDK|entropy:SNDK'],
+    tagline: '高波美股 · 1000ms / 8bp / 反手 / 限价2bp',
+    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
     note: '72h 实测 700ms 延迟下 188 笔 +$240.9（均笔 +12.8±3.2 bps，去 Top5 +$161.8），实盘名义 $500 控制穿档。',
     params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
   },
   {
     id: 'sndk_impulse',
     name: '短窗强脉冲',
-    tagline: '高波短窗高均笔 · 500ms / 10bp / 反手 / 限价1.5bp',
-    recommendedFor: ['lighter:SNDK|entropy:SNDK'],
+    tagline: '高波短窗强脉冲 · 500ms / 10bp / 反手 / 限价1.5bp',
+    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
     note: '500ms 短窗过滤慢跟随噪音，700ms 实测均笔 18–23 bps，在 650–800ms 延迟区间均稳健盈利。',
     params: { triggerBps: 10, exitBps: 10, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
   },
   {
     id: 'rh_strict',
     name: '严跟价过滤',
-    tagline: '推荐 rh:SNDK · 1000ms / 8bp / 反手 / 跟价比例0.2',
-    recommendedFor: ['rh:SNDK|entropy:SNDK'],
-    note: '将 followShare 收紧至 0.2 过滤宽点差领先腿假信号，rh:SNDK 均笔由 +4.9 提升至 +14.1 bps。',
+    tagline: '严过滤假信号 · 1000ms / 8bp / 反手 / 跟价比例0.2',
+    recommendedFor: [],
+    note: '将 followShare 收紧至 0.2 过滤领先腿假信号，降低 Entropy 已提前跟随时的追单滑点。',
     params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 1.5, followShare: 0.2, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
   },
   {
     id: 'nvda_short_flip',
     name: '低点差急动',
-    tagline: '推荐 lighter:NVDA · 500ms / 8bp / 反手 / 限价1.5bp',
-    recommendedFor: ['lighter:NVDA|entropy:NVDA'],
-    note: '适配 NVDA 窄点差与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
+    tagline: '低点差急动 · 500ms / 8bp / 反手 / 限价1.5bp',
+    recommendedFor: [],
+    note: '适配低点差龙头美股与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
     params: { triggerBps: 8, exitBps: 8, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
   },
   {
     id: 'nvda_conservative_rev',
     name: '保守反向试跑',
-    tagline: '推荐 rh:NVDA / 新标的小额试跑 · 500ms / 6bp / 只平不反手',
-    recommendedFor: ['rh:NVDA|entropy:NVDA'],
-    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，rh:NVDA 均笔 +9.9 bps（t=3.7，回撤 $5）。',
+    tagline: '推荐 Binance 美股 · 500ms / 6bp / 只平不反手',
+    recommendedFor: ['binance:NVDAUSDT|entropy:NVDA'],
+    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，适合 Binance 美股永续领先新标的小额试跑。',
     params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
   },
 ];
@@ -155,16 +155,20 @@ export const SCALP_LIVE_PAIR_RANGES: Record<ScalpPairNumericKey, [min: number, m
   cooldownSec: [0, 3_600, true, '冷却时长（秒）'],
 };
 
-/** 校验并拆分剥头皮配对键：必须恰好一条腿是 Entropy，另一条腿是实时行情流场所（不能是 Var 或两条都是 Entropy）。 */
-export function parseScalpPairKey(key: string): { key: string; lead: Leg; entropy: Leg; ratio: number } | null {
-  const upgraded = upgradeKey(key);
-  if (!upgraded) return null;
-  const parsed = parsePairKey(upgraded);
-  if (!parsed) return null;
-  const entropy = parsed.a.venue === 'entropy' ? parsed.a : parsed.b.venue === 'entropy' ? parsed.b : null;
-  const lead = entropy === parsed.a ? parsed.b : parsed.a;
-  if (!entropy || lead.venue === 'entropy' || !isLive(lead.venue)) return null;
-  return { key: upgraded, lead, entropy, ratio: parsed.ratio };
+export const SCALP_PAIR_KEY = /^binance:([A-Za-z0-9._-]{1,24})\|entropy:([A-Za-z0-9._-]{1,24})$/;
+export interface ScalpLeadLeg { venue: 'binance'; symbol: string }
+export interface ScalpParsedPair { key: string; lead: ScalpLeadLeg; entropy: Leg; ratio: number }
+
+/** 校验并拆分剥头皮配对键：领先腿必须是 Binance 美股 U 本位永续，交易腿必须是 Entropy（io）。 */
+export function parseScalpPairKey(key: string): ScalpParsedPair | null {
+  const match = SCALP_PAIR_KEY.exec(key);
+  if (!match) return null;
+  return {
+    key,
+    lead: { venue: 'binance', symbol: match[1] },
+    entropy: { venue: 'entropy', symbol: match[2] },
+    ratio: 1,
+  };
 }
 
 export function recommendedScalpPreset(key: string): ScalpPreset {
@@ -172,8 +176,8 @@ export function recommendedScalpPreset(key: string): ScalpPreset {
   if (parsed) {
     const exact = SCALP_PRESETS.find(p => p.recommendedFor.includes(parsed.key));
     if (exact) return exact;
-    if (parsed.entropy.symbol === 'SNDK') return SCALP_PRESET_MAP.get(parsed.lead.venue === 'rh' ? 'rh_strict' : 'sndk_balanced')!;
-    if (parsed.entropy.symbol === 'NVDA') return SCALP_PRESET_MAP.get(parsed.lead.venue === 'lighter' ? 'nvda_short_flip' : 'nvda_conservative_rev')!;
+    if (parsed.entropy.symbol === 'SNDK') return SCALP_PRESET_MAP.get('sndk_balanced')!;
+    if (parsed.entropy.symbol === 'NVDA') return SCALP_PRESET_MAP.get('nvda_conservative_rev')!;
   }
   return SCALP_PRESET_MAP.get('nvda_conservative_rev')!;
 }
@@ -271,7 +275,7 @@ export function parseScalpLiveConfig(body: unknown, current: ScalpLiveConfig = D
     if (pairEntries.length > 100) throw new ParamsError('剥头皮配置配对数不能超过 100 个');
     for (const [rawKey, rawVal] of pairEntries) {
       const parsed = parseScalpPairKey(rawKey);
-      if (!parsed) throw new ParamsError(`配对 ${rawKey} 不支持单边剥头皮（须一条腿是 Entropy、另一条腿是实时行情流）`);
+      if (!parsed) throw new ParamsError(`配对 ${rawKey} 不支持单边剥头皮（仅支持 Binance 美股永续领先 + Entropy 交易，如 binance:NVDAUSDT|entropy:NVDA）`);
       pairs[parsed.key] = parseScalpPairParams(parsed.key, rawVal, current.pairs[parsed.key]);
     }
   } else {
@@ -295,6 +299,58 @@ export function parseScalpLiveConfig(body: unknown, current: ScalpLiveConfig = D
   return { on, limits, pairs };
 }
 
+/** 启动时读取持久化剥头皮配置：剔除升级前的旧领先源（如 lighter/rh）配对，若旧配对曾启用或总开关开着则强制关停并上报。 */
+export function loadScalpLiveConfig(raw: unknown): { config: ScalpLiveConfig; droppedPairs: string[]; forcedOff: boolean } {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { config: { ...DEFAULT_SCALP_LIVE_CONFIG, limits: { ...DEFAULT_SCALP_LIVE_LIMITS }, pairs: {} }, droppedPairs: [], forcedOff: false };
+  }
+  const obj = raw as Record<string, unknown>;
+  let limits: ScalpLiveLimits = { ...DEFAULT_SCALP_LIVE_LIMITS };
+  if ('limits' in obj && obj.limits !== undefined) {
+    try {
+      limits = parseScalpLiveConfig({ on: false, limits: obj.limits, pairs: {} }, DEFAULT_SCALP_LIVE_CONFIG).limits;
+    } catch {
+      limits = { ...DEFAULT_SCALP_LIVE_LIMITS };
+    }
+  }
+  const droppedPairs: string[] = [];
+  let anyDroppedEnabled = false;
+  let dedupDisabled = false;
+  const pairs: Record<string, ScalpLivePairParams> = {};
+  const seenEntropy = new Set<string>();
+  if (obj.pairs !== null && typeof obj.pairs === 'object' && !Array.isArray(obj.pairs)) {
+    for (const [rawKey, rawVal] of Object.entries(obj.pairs as Record<string, unknown>)) {
+      const parsed = parseScalpPairKey(rawKey);
+      const rawEnabled = rawVal !== null && typeof rawVal === 'object' && !Array.isArray(rawVal) && (rawVal as Record<string, unknown>).enabled === true;
+      if (!parsed) {
+        droppedPairs.push(rawKey);
+        if (rawEnabled) anyDroppedEnabled = true;
+        continue;
+      }
+      try {
+        const cfg = parseScalpPairParams(parsed.key, rawVal);
+        const contract = parsed.entropy.symbol.toUpperCase();
+        if (cfg.enabled) {
+          if (seenEntropy.has(contract)) {
+            cfg.enabled = false;
+            dedupDisabled = true;
+          } else {
+            seenEntropy.add(contract);
+          }
+        }
+        pairs[parsed.key] = cfg;
+      } catch {
+        droppedPairs.push(rawKey);
+        if (rawEnabled) anyDroppedEnabled = true;
+      }
+    }
+  }
+  const rawOn = obj.on === true;
+  const forcedOff = (droppedPairs.length > 0 && (rawOn || anyDroppedEnabled)) || (dedupDisabled && rawOn);
+  const on = rawOn && !forcedOff;
+  return { config: { on, limits, pairs }, droppedPairs, forcedOff };
+}
+
 export interface ScalpRequest { symbol: string; hours: number; params: ScalpParams }
 /** 页面请求 { mode: 'scalp', symbol, hours, params? }；params 缺的字段用默认值，feeBps 缺省用 defaultFeeBps（Entropy 腿的吃单费率，未知时必须给）。 */
 export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => number | null): ScalpRequest {
@@ -303,8 +359,9 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
   const raw = body as Record<string, unknown>;
   const unknown = Object.keys(raw).find(key => !['mode', 'symbol', 'hours', 'params'].includes(key));
   if (unknown) fail(`回测请求包含未知字段 ${unknown.slice(0, 40)}`);
-  const symbol = typeof raw.symbol === 'string' ? upgradeKey(raw.symbol) : null;
-  if (!symbol) return fail('配对键无效（应为「场所:代码|场所:代码」，如 lighter:SNDK|entropy:SNDK）');
+  const parsedSymbol = typeof raw.symbol === 'string' ? parseScalpPairKey(raw.symbol) : null;
+  if (!parsedSymbol) return fail('配对键无效（仅支持 Binance 美股永续领先 + Entropy 交易，如 binance:NVDAUSDT|entropy:NVDA）');
+  const symbol = parsedSymbol.key;
   const hours = raw.hours;
   if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > SCALP_HOURS_MAX) fail(`剥头皮回测时长须为 1 到 ${SCALP_HOURS_MAX} 小时的整数`);
   if (raw.params !== undefined && (raw.params === null || typeof raw.params !== 'object' || Array.isArray(raw.params))) fail('回测参数须为对象');

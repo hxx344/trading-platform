@@ -265,16 +265,16 @@ const now = Date.now();
     on: false,
     limits: DEFAULT_SCALP_LIVE_LIMITS,
     pairs: {
-      'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: sndkBalanced.id, ...sndkBalanced.params },
-      'rh:NVDA|entropy:NVDA': { enabled: false, presetId: nvdaRev.id, ...nvdaRev.params },
+      'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: sndkBalanced.id, ...sndkBalanced.params },
+      'binance:NVDAUSDT|entropy:NVDA': { enabled: false, presetId: nvdaRev.id, ...nvdaRev.params },
     },
   }, now);
   const scalpTrades: ScalpClosedTrade[] = [
     {
       id: 'preview-scalp-1',
-      pairKey: 'lighter:SNDK|entropy:SNDK',
+      pairKey: 'binance:SNDKUSDT|entropy:SNDK',
       symbol: 'SNDK',
-      leadVenue: 'lighter',
+      leadVenue: 'binance',
       entropySymbol: 'io:SNDK',
       side: 'buy',
       openedAt: now - 1_800_000,
@@ -296,9 +296,9 @@ const now = Date.now();
     },
     {
       id: 'preview-scalp-2',
-      pairKey: 'lighter:SNDK|entropy:SNDK',
+      pairKey: 'binance:SNDKUSDT|entropy:SNDK',
       symbol: 'SNDK',
-      leadVenue: 'lighter',
+      leadVenue: 'binance',
       entropySymbol: 'io:SNDK',
       side: 'sell',
       openedAt: now - 1_785_000,
@@ -324,18 +324,19 @@ const now = Date.now();
     day: Math.floor(now / 86_400_000) * 86_400_000,
     dayNetUsd: 0.539,
     totals: { trades: 2, wins: 1, netUsd: 0.539 },
-    byPair: { 'lighter:SNDK|entropy:SNDK': { pairKey: 'lighter:SNDK|entropy:SNDK', trades: 2, wins: 1, netUsd: 0.539, grossUsd: 0.579, feesUsd: 0.04 } },
+    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 2, wins: 1, netUsd: 0.539, grossUsd: 0.579, feesUsd: 0.04 } },
   }, now);
-  store.event(now - 1_760_000, 'scalp', 'lighter:SNDK|entropy:SNDK', '（预览）剥头皮配置与 2 笔示例成交已加载');
+  store.event(now - 1_760_000, 'scalp', 'binance:SNDKUSDT|entropy:SNDK', '（预览）剥头皮配置与 2 笔示例成交已加载');
   // 预写入近两天的账户权益快照（按 sha256("场所:标识").slice(0,16) 隔离），让账户资产页的权益走势图立即可见。
   const hashOf = (venue: string, id: string) => createHash('sha256').update(`${venue}:${id}`).digest('hex').slice(0, 16);
-  const previewHashes = { lighter: hashOf('lighter', '1001'), rh: hashOf('rh', '2002'), entropy: hashOf('entropy', '0x' + 'ab'.repeat(20)), xyz: hashOf('xyz', '0x' + 'ab'.repeat(20)) };
+  const previewHashes = { lighter: hashOf('lighter', '1001'), rh: hashOf('rh', '2002'), entropy: hashOf('entropy', '0x' + 'ab'.repeat(20)), entropy_scalp: hashOf('entropy_scalp', '0x' + 'cd'.repeat(20)), xyz: hashOf('xyz', '0x' + 'ab'.repeat(20)) };
   for (let i = 48; i >= 1; i--) {
     const t = now - i * 3_600_000;
     const wave = Math.sin(i / 6) * 2.5;
     store.addAccountSnapshot({ venue: 'lighter', accountHash: previewHashes.lighter, at: t, equity: 302 + (48 - i) * 0.08 + wave, collateral: 300.25, available: 250.5, unrealizedPnl: 1.75 + wave, positions: 1 });
     store.addAccountSnapshot({ venue: 'rh', accountHash: previewHashes.rh, at: t, equity: 60 + wave * 0.2, collateral: 60, available: 60, unrealizedPnl: 0, positions: 0 });
     store.addAccountSnapshot({ venue: 'entropy', accountHash: previewHashes.entropy, at: t, equity: 510 + (48 - i) * 0.05 - wave * 0.6, collateral: 512.4, available: 480.1, unrealizedPnl: 0.3, positions: 1 });
+    store.addAccountSnapshot({ venue: 'entropy_scalp', accountHash: previewHashes.entropy_scalp, at: t, equity: 320.5 + (48 - i) * 0.04 + wave * 0.4, collateral: 320.5, available: 296.1, unrealizedPnl: 0.15, positions: 1 });
     store.addAccountSnapshot({ venue: 'xyz', accountHash: previewHashes.xyz, at: t, equity: 510 + (48 - i) * 0.05 - wave * 0.6, collateral: 512.4, available: 480.1, unrealizedPnl: 0.25, positions: 1 });
   }
   const previewHash = accountHashOf('0x' + 'ab'.repeat(20));
@@ -345,7 +346,20 @@ const now = Date.now();
     { accountHash: previewHash, tid: 90002, oid: 80002, cloid: '0x00000000000000000000000000000002', time: now - 6_300_000, coin: 'io:NVDA', side: 'A', dir: 'Close Long', crossed: true, px: 182.0, sz: 0.5, notionalUsd: 91.0, feeUsd: 0.007862, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: -0.025, livePositionId: 'preview-live-1', livePurpose: 'close', assumedFeeBps: 0.2, catalogFeeBps: 0.9, deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04, hlStakingDiscount: 0, hypePriceUsd: 65.9, recordedAt: now - 6_290_000 },
     { accountHash: previewHash, tid: 90003, oid: 80003, cloid: null, time: now - 1_800_000, coin: 'io:SNDK', side: 'B', dir: 'Open Long', crossed: true, px: 61.0, sz: 2, notionalUsd: 122.0, feeUsd: 0.010541, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: 0, livePositionId: null, livePurpose: null, assumedFeeBps: 0.2, catalogFeeBps: 0.9, deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04, hlStakingDiscount: 0, hypePriceUsd: 66.1, recordedAt: now - 1_790_000 },
   ]);
-  store.setState(ENTROPY_COST_SYNC_KEY, { [previewHash]: { cursorMs: now - 1_800_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null } }, now);
+  const scalpPreviewHash = accountHashOf('0x' + 'cd'.repeat(20));
+  store.addEntropyFeeSnapshot({ accountHash: scalpPreviewHash, at: now - 300_000, userCrossRate: 0.00045, userAddRate: 0.00015, referralDiscount: 0.04, stakingDiscount: 0, hypePriceUsd: 66.12, assumedFeeBps: 0.2 });
+  store.upsertEntropyFills([{
+    accountHash: scalpPreviewHash, tid: 91001, oid: 81001, cloid: '0x00000000000000000000000000000011',
+    time: now - 1_785_000, coin: 'io:SNDK', side: 'A', dir: 'Close Long', crossed: true, px: 61.14, sz: 8.2,
+    notionalUsd: 501.348, feeUsd: 0.02, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: 0.984,
+    livePositionId: 'preview-scalp-1', livePurpose: 'flip', assumedFeeBps: 0.2, catalogFeeBps: 0.2,
+    deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04,
+    hlStakingDiscount: 0, hypePriceUsd: 66.12, recordedAt: now - 1_780_000,
+  }]);
+  store.setState(ENTROPY_COST_SYNC_KEY, {
+    [previewHash]: { cursorMs: now - 1_800_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null },
+    [scalpPreviewHash]: { cursorMs: now - 1_785_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null },
+  }, now);
   // 下单测速历史预览：模拟 Entropy 统一账户（高延时）vs 手动分账（低延时）vs Lighter 主网。
   const buildPreviewBenchRun = (
     id: string,
@@ -521,6 +535,7 @@ const now = Date.now();
   const rows: [string, number, number, number][] = [];
   const quote = (value: number, lagged: number): [number, number] => [Number((value - 0.01).toFixed(3)), Number((lagged + 0.01).toFixed(3))];
   for (const [t, value] of lead) rows.push(['lighter:NVDA', t * TICK_SEQ, ...quote(value, value)]);
+  for (const [t, value] of lead) rows.push(['binance:NVDAUSDT', t * TICK_SEQ, ...quote(value, value)]);
   for (const [t, value] of lead) { const late = value * (1 + (random() - 0.5) * 0.6 / 10_000); rows.push(['entropy:NVDA', (t + 600) * TICK_SEQ, ...quote(late, late)]); }
   ticks.appendTicks(rows);
   ticks.close();
@@ -818,7 +833,12 @@ function l2Book(coin: string) {
 // 替身 Var 公开行情与各场所的目录（盘口走上面的替身行情流）。Var 报价时刻比收到时早 20 秒，与真实接口的缓存相近。
 const venueOfUrl = (url: string): LiveVenue => url.includes('hyperliquid') ? 'entropy' : url.includes('api.rh.lighter.xyz') ? 'rh' : 'lighter';
 // 替身场所账户（docs/dexspread.md 12.13）：主网资金够、RH 不足 100、Entropy 有一笔持仓，准备页的两项各有内容可看。
-const PREVIEW_ACCOUNTS = { lighter: { accountIndex: 1001 }, rh: { accountIndex: 2002 }, entropy: { address: '0x' + 'ab'.repeat(20) } };
+const PREVIEW_ACCOUNTS = {
+  lighter: { accountIndex: 1001 },
+  rh: { accountIndex: 2002 },
+  entropy: { address: '0x' + 'ab'.repeat(20) },
+  entropy_scalp: { address: '0x' + 'cd'.repeat(20) },
+};
 const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
   const url = String(input instanceof Request ? input.url : input);
   const tNow = Date.now();
@@ -843,6 +863,7 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
         quoteAsset: 'USDT',
         marginAsset: 'USDT',
         contractType: crypto(m) ? 'PERPETUAL' : 'TRADIFI_PERPETUAL',
+        underlyingType: crypto(m) ? 'COIN' : 'EQUITY',
         status: 'TRADING',
       })),
     });
@@ -910,7 +931,8 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
     return Response.json({ code: 200, pnl: Array.from({ length: 7 }, (_, i) => ({ timestamp: Math.floor((tNow - (6 - i) * 86_400_000) / 1000), trade_pnl: (i === 0 ? 1.2 : (i - 2) * 0.85).toFixed(2) })) });
   }
   if (url.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
-    const req = JSON.parse(init.body) as { type?: string; dex?: string };
+    const req = JSON.parse(init.body) as { type?: string; dex?: string; user?: string };
+    const isScalpUser = req.user?.toLowerCase() === PREVIEW_ACCOUNTS.entropy_scalp.address.toLowerCase();
     if (req.type === 'metaAndAssetCtxs' && req.dex === 'xyz') {
       const listed = onVenue('xyz');
       return Response.json([
@@ -919,11 +941,21 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
       ]);
     }
     if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
-    if (req.type === 'userAbstraction') return Response.json('unifiedAccount');
+    if (req.type === 'userAbstraction') return Response.json(isScalpUser ? 'disabled' : 'unifiedAccount');
     if (req.type === 'spotClearinghouseState') {
+      if (isScalpUser) return Response.json({ balances: [] });
       return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '512.40', hold: '32.30' }, { coin: 'HYPE', token: 150, total: '0.02', hold: '0' }] });
     }
     if (req.type === 'clearinghouseState') {
+      if (isScalpUser) {
+        if (req.dex === 'xyz') {
+          return Response.json({ marginSummary: { accountValue: '0.0', totalMarginUsed: '0.0' }, withdrawable: '0.0', assetPositions: [] });
+        }
+        return Response.json({
+          marginSummary: { accountValue: '320.50', totalMarginUsed: '24.40' }, withdrawable: '296.10',
+          assetPositions: [{ type: 'oneWay', position: { coin: 'io:SNDK', szi: '2.0', positionValue: '122.00', entryPx: '61.00', unrealizedPnl: '0.15', liquidationPx: '40.00', leverage: { type: 'isolated', value: 5 } } }],
+        });
+      }
       if (req.dex === 'xyz') {
         return Response.json({
           marginSummary: { accountValue: '0.0', totalMarginUsed: '9.10' }, withdrawable: '0.0',
@@ -936,6 +968,12 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
       });
     }
     if (req.type === 'userFillsByTime') {
+      if (isScalpUser) {
+        return Response.json([
+          { tid: 201, oid: 800201, coin: 'io:SNDK', px: '61.02', sz: '8.2', side: 'B', dir: 'Open Long', crossed: true, fee: '0.01', feeToken: 'USDC', builderFee: '0', closedPnl: '0.0', time: tNow - 1_800_000 },
+          { tid: 202, oid: 800202, coin: 'io:SNDK', px: '61.14', sz: '8.2', side: 'A', dir: 'Close Long', crossed: true, fee: '0.01', feeToken: 'USDC', builderFee: '0', closedPnl: '0.984', time: tNow - 1_785_000 },
+        ]);
+      }
       return Response.json([
         { tid: 101, oid: 700101, coin: 'io:NVDA', px: '183.50', sz: '0.2', side: 'A', dir: 'Open Short', crossed: true, fee: '0.016', feeToken: 'USDC', builderFee: '0', closedPnl: '0.0', time: tNow - 7_200_000 },
         { tid: 102, oid: 700102, coin: 'io:AAPL', px: '228.40', sz: '0.5', side: 'B', dir: 'Close Short', crossed: true, fee: '0.05', feeToken: 'USDC', builderFee: '0', closedPnl: '1.45', time: tNow - 14_400_000 },
@@ -944,6 +982,11 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
       ]);
     }
     if (req.type === 'userFunding') {
+      if (isScalpUser) {
+        return Response.json([
+          { time: tNow - 3_600_000, hash: '0x11', delta: { type: 'funding', coin: 'io:SNDK', usdc: '0.005', szi: '2.0', fundingRate: '0.00012' } },
+        ]);
+      }
       return Response.json([
         { time: tNow - 3_600_000, hash: '0x01', delta: { type: 'funding', coin: 'io:NVDA', usdc: '0.012', szi: '-0.2', fundingRate: '0.00015' } },
         { time: tNow - 3_600_000, hash: '0x03', delta: { type: 'funding', coin: 'xyz:NVDA', usdc: '-0.008', szi: '0.2', fundingRate: '0.00018' } },
@@ -998,18 +1041,25 @@ const previewKeysState: LiveKeys = {
   lighter: { accountIndex: PREVIEW_ACCOUNTS.lighter.accountIndex, apiKeyIndex: 4, privateKey: '11'.repeat(40) },
   rh: { accountIndex: PREVIEW_ACCOUNTS.rh.accountIndex, apiKeyIndex: 4, privateKey: '22'.repeat(40) },
   entropy: { address: PREVIEW_ACCOUNTS.entropy.address, privateKey: '0x' + '33'.repeat(32) },
+  entropy_scalp: { address: PREVIEW_ACCOUNTS.entropy_scalp.address, privateKey: '0x' + '44'.repeat(32) },
 };
 const previewLiveKeys: LiveKeysStore = {
   read: () => ({ keys: previewKeysState, problem: null }),
-  view: () => ({ lighter: Boolean(previewKeysState.lighter), rh: Boolean(previewKeysState.rh), entropy: Boolean(previewKeysState.entropy) }),
+  view: () => ({
+    lighter: Boolean(previewKeysState.lighter),
+    rh: Boolean(previewKeysState.rh),
+    entropy: Boolean(previewKeysState.entropy),
+    entropy_scalp: Boolean(previewKeysState.entropy_scalp),
+  }),
   accounts: () => ({
     ...(previewKeysState.lighter ? { lighter: { accountIndex: previewKeysState.lighter.accountIndex } } : {}),
     ...(previewKeysState.rh ? { rh: { accountIndex: previewKeysState.rh.accountIndex } } : {}),
     ...(previewKeysState.entropy ? { entropy: { address: previewKeysState.entropy.address } } : {}),
+    ...(previewKeysState.entropy_scalp ? { entropy_scalp: { address: previewKeysState.entropy_scalp.address } } : {}),
   }),
   set: (venue, value) => {
     if (!value || typeof value !== 'object') throw new LiveKeysError('预览凭据无效');
-    if (venue === 'entropy') previewKeysState.entropy = { ...previewKeysState.entropy! };
+    if (venue === 'entropy' || venue === 'entropy_scalp') previewKeysState[venue] = { ...previewKeysState[venue]! };
     else previewKeysState[venue] = { ...previewKeysState[venue]! };
   },
   remove: venue => { delete previewKeysState[venue]; },

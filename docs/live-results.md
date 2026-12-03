@@ -344,3 +344,9 @@
 - `flip` 模式下 2× IOC 反手单在盘口流动性不足时出现部分成交、未满旧仓平仓与刚平完未建满新仓三种分支的真实成交回报与对账精度。
 - 同一 Entropy 合约在双腿实盘、`orderBencher` 测速与单边剥头皮三者之间动态切换/平仓时的跨模块互斥（`409 pair_busy`）与共享 `expectedEntropy`/`committedEntropy` 对账稳态（含 `unifiedAccount` 与 `halt` 触发门槛）。
 - 日亏上限触发 `halt`、`DISMISS` 人工结清卡住持仓及 `dex-live` 飞书分类告警在真实运行中的推送时机与去重表现。
+
+### v0.162.0 新增待实测（独立剥头皮账户 `entropy_scalp` 与 Binance 美股永续领先源，[dexspread.md](dexspread.md) 第 49 节）
+
+- **主钱包非统一账户切换与 `entropy_scalp` 独立隔离**：将主钱包上的 `io` 与 `xyz` 均切换为非统一账户（`disabled`/`default`），并接入全新独立钱包 `entropy_scalp` 后，在 `#/varlighter/accounts`、资产账本与 `readiness` 上核实三者余额、`marginSummary`、未计重复去重及双腿实盘不受剥头皮占用/互斥影响。
+- **`entropy_scalp` fail-closed 与实盘剥头皮**：在真实账户上验证切换为非统一模式后开新仓/反手解锁、错切回 `unifiedAccount` 或重址时立即阻止开仓/反手且 `reduceOnly` 平仓与 `DISMISS` 不受阻断，以及从旧版切换后的遗留非 Binance 仓位转 `stuck` + `halt` 人工结清流程。
+- **Binance `TRADIFI_PERPETUAL` 美股永续领先源与多账户费用**：在美股盘前/盘中/休市阶段核实 `fapi/v1/exchangeInfo`（`underlyingType: 'EQUITY'`、`USDT` 优先）、`fstream` `@bookTicker` 与 `topAt` 对齐及 500 bps 跨边护栏，并核对 `#/varlighter/ready` 与只读 MCP `varlighter(view="entropy_cost", account="all"|"entropy"|"entropy_scalp")` 的按账户返佣统计精度。

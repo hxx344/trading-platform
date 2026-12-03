@@ -111,7 +111,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'live', trades: 5 }], ['varlighter', { view: 'scalp' }], ['varlighter', { view: 'arb' }], ['varlighter', { view: 'arb', includeCatalog: true }], ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'readiness' }],
       ['varlighter', { view: 'accounts' }], ['varlighter', { view: 'accounts', trades: 10, funding: 5, points: 20, includeLive: true }],
       ['varlighter', { view: 'samples', symbol: 'rh:AAPL' }], ['varlighter', { view: 'samples', symbol: 'lighter:BTC|entropy:BTC', after: 1000, limit: 25 }], ['varlighter', { view: 'samples', symbol: 'xyz:SKHX|entropy:SKHX', after: 0, limit: 10 }],
-      ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'entropy_cost', from: 1000, to: 2000, limit: 10 }],
+      ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'entropy_cost', from: 1000, to: 2000, limit: 10, account: 'entropy_scalp' }],
       ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', hours: 48 }], ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', points: 100 }],
       ['varlighter', { view: 'symbol', symbol: 'lighter:SOL|rh:ETH@0.05' }], ['varlighter', { view: 'symbol', symbol: 'xyz:SKHX|entropy:SKHX' }],
       ['varlighter', { view: 'lead' }], ['varlighter', { view: 'lead', includeCatalog: true }],
@@ -139,8 +139,10 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'ticks', symbol: 'xyz:SKHX|entropy:SKHX', leg: 'b', after: 1795000000000001, limit: 1000 });
     await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA', leg: 'arcus' });
     await call(recGet, 'varlighter', { view: 'signals' });
+    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'binance:NVDAUSDT|entropy:NVDA' });
+    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'xyz:NVDA|entropy:NVDA' });
     await call(recGet, 'varlighter', { view: 'signals', symbol: 'xyz:NVDA|entropy:NVDA', after: 7, limit: 20 });
-    await call(recGet, 'varlighter', { view: 'entropy_cost', from: 10, to: 20, limit: 5 });
+    await call(recGet, 'varlighter', { view: 'entropy_cost', from: 10, to: 20, limit: 5, account: 'entropy_scalp' });
     await call(recGet, 'varlighter', { view: 'lead' });
     await call(recGet, 'varlighter', { view: 'lead', includeCatalog: true });
     await call(recGet, 'varlighter', { view: 'lead_analyze', symbol: 'nvda', leadSource: 'binance_equity', from: 1000, to: 2000, events: 15, series: 10 });
@@ -161,8 +163,10 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/ticks?symbol=xyz%3ASKHX%7Centropy%3ASKHX&leg=b&after=1795000000000001&limit=1000',
       '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=arcus&after=0&limit=500',
       '/api/varlighter/signals?after=0&limit=100',
+      '/api/varlighter/ticks?symbol=binance%3ANVDAUSDT%7Centropy%3ANVDA&leg=a&after=0&limit=500',
+      '/api/varlighter/ticks?symbol=xyz%3ANVDA%7Centropy%3ANVDA&leg=a&after=0&limit=500',
       '/api/varlighter/signals?symbol=xyz%3ANVDA%7Centropy%3ANVDA&after=7&limit=20',
-      '/api/varlighter/entropy-cost?from=10&to=20&limit=5',
+      '/api/varlighter/entropy-cost?from=10&to=20&limit=5&account=entropy_scalp',
       '/api/varlighter/lead?compact=1',
       '/api/varlighter/lead?compact=0',
       '/api/varlighter/lead/analyze?symbol=NVDA&leadSource=binance_equity&from=1000&to=2000&events=15&series=10',
@@ -209,6 +213,13 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'accounts', points: 301 }, /points 须为 0–300/], ['varlighter', { view: 'accounts', trades: 201 }, /trades 须为 0–200/],
       ['varlighter', { view: 'accounts', includeLive: 'yes' }, /includeLive 须为 true 或 false/],
       ['varlighter', { view: 'entropy_cost', from: 200, to: 100 }, /from 不能晚于 to/], ['varlighter', { view: 'entropy_cost', limit: 501 }, /limit 须为 1–500/],
+      ['varlighter', { view: 'entropy_cost', account: 'other' }, /account/], ['varlighter', { view: 'scalp', account: 'entropy_scalp' }, /account 只适用于 view=entropy_cost/],
+      ['varlighter', { view: 'ticks', symbol: 'bad:NVDA|entropy:NVDA' }, /symbol/],
+      ['varlighter', { view: 'symbol', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
+      ['varlighter', { view: 'samples', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
+      ['varlighter', { view: 'signals', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
+      ['varlighter', { view: 'arb', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /view=arb 的 symbol 须为配对键/],
+      ['varlighter', { view: 'arb_history', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /view=arb_history 需要 symbol/],
       ['varlighter', { view: 'lead', includeCatalog: 1 }, /includeCatalog 须为 true 或 false/],
       ['varlighter', { view: 'live', includeCatalog: true }, /只适用于 view=lead 或 view=arb/], ['varlighter', { view: 'state', after: 0 }, /只适用于 view=samples/],
       ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', events: 5 }, /只适用于 view=lead_analyze/],

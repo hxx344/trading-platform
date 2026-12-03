@@ -159,7 +159,7 @@ test('实盘页的汇总：启动时读一次的分组与逐笔累加一致；�
 
   const scans = { totals: t.mock.method(store, 'liveTotals'), rows: t.mock.method(store, 'liveSummaryRows'), closed: t.mock.method(store, 'liveClosed'), traded: t.mock.method(store, 'liveTradedClosed') };
   const live = createLiveTrader({
-    store, now: () => T0, log: () => {}, keys: { read: () => ({ keys: {}, problem: null }), view: () => ({ lighter: false, rh: false, entropy: false }), accounts: () => ({}), set() {}, remove() {} },
+    store, now: () => T0, log: () => {}, keys: { read: () => ({ keys: {}, problem: null }), view: () => ({ lighter: false, rh: false, entropy: false, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: () => { throw new Error('不该下单'); }, venueProblem: () => null, pairOf: () => undefined, quote: () => null, takerFeeBps: () => 0, account: () => null,
     readAccount: async () => { throw new Error('不该读账户'); }, signalFor: () => new AbortController().signal,
   });
@@ -175,7 +175,7 @@ test('实盘页的汇总：启动时读一次的分组与逐笔累加一致；�
   scans.rows.mock.mockImplementation(() => { throw new Error('malformed JSON'); });
   const logs: string[] = [];
   const degraded = createLiveTrader({
-    store, now: () => T0, log: line => { logs.push(line); }, keys: { read: () => ({ keys: {}, problem: null }), view: () => ({ lighter: false, rh: false, entropy: false }), accounts: () => ({}), set() {}, remove() {} },
+    store, now: () => T0, log: line => { logs.push(line); }, keys: { read: () => ({ keys: {}, problem: null }), view: () => ({ lighter: false, rh: false, entropy: false, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: () => { throw new Error('不该下单'); }, venueProblem: () => null, pairOf: () => undefined, quote: () => null, takerFeeBps: () => 0, account: () => null,
     readAccount: async () => { throw new Error('不该读账户'); }, signalFor: () => new AbortController().signal,
   });

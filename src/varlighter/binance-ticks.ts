@@ -16,7 +16,7 @@ const CATALOG_ERROR = '合约目录：', CATALOG_TIMEOUT_MS = 10_000, CATALOG_MA
 const KEEPALIVE_MS = 45_000, SILENCE_MS = 90_000, SUBSCRIBE_CHUNK = 50, LOG_MS = 600_000;
 
 /** 一个在录的配对：两条腿的代码与目录里的标记价。 */
-export interface BinanceRefPair { pair: string; bases: { symbol: string; mark: number | null }[] }
+export interface BinanceRefPair { pair: string; bases: { symbol: string; mark: number | null }[]; binanceSymbol?: string }
 /** 状态视图里的 Binance 参考腿状态（写入端启动以来，只在内存）。 */
 export interface BinanceTickStats {
   /** 在录的配对数、其中已经对上并核过价的配对数、在录的合约数。 */
@@ -157,10 +157,20 @@ export function createBinanceTickFeed({ connect, fetchImpl, now, monoNow, log, r
     syncLegs();
     syncSocket();
   }
-  /** 按当前目录给每个配对找候选合约：先按 A 腿代码，再按 B 腿代码（含别名与 1000 倍写法）。目录还没取到时没有候选。 */
+  /** 按当前目录给每个配对找候选合约：若显式指定 binanceSymbol 则直连；否则先按 A 腿代码，再按 B 腿代码（含别名与 1000 倍写法）。目录还没取到时没有候选。 */
   function resolve(): void {
     const next = new Map<string, Candidate>(), nextSymbolPairs = new Map<string, string[]>();
-    if (index) for (const { pair, bases } of pairs) {
+    if (index) for (const { pair, bases, binanceSymbol } of pairs) {
+      const explicit = binanceSymbol?.trim().toUpperCase();
+      if (explicit) {
+        if (baseOf.has(explicit)) {
+          const marks: number[] = [];
+          for (const item of bases) if (item.mark !== null && Number.isFinite(item.mark) && item.mark > 0) marks.push(item.mark);
+          next.set(pair, { symbol: explicit, marks });
+          nextSymbolPairs.set(explicit, [...nextSymbolPairs.get(explicit) ?? [], pair]);
+        }
+        continue;
+      }
       for (const base of bases) {
         const symbol = lookupWithVariants(base.symbol.toUpperCase(), index);
         if (!symbol) continue;

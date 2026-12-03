@@ -363,7 +363,7 @@ test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称�
     });
     const boot = () => createLiveTrader({
       store, now: () => s.clock, log: () => {},
-      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
       trader: venue => traderFor(venue),
       venueProblem: () => null,
       pairOf: key => key === pair.key ? pair : undefined,
@@ -1100,7 +1100,7 @@ test('P1 回归：createEntropyTrader 在 requireAgent 过期抛错时先于 ord
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, clock);
   const live = createLiveTrader({
     store, now: () => clock, log: () => {},
-    keys: { read: () => ({ keys, problem: null }), view: () => ({ lighter: true, rh: false, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    keys: { read: () => ({ keys, problem: null }), view: () => ({ lighter: true, rh: false, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
     trader: v => (v === 'xyz' ? xyzTrader : lighterTrader),
     venueProblem: () => null,
     pairOf: k => (k === pair.key ? pair : undefined),
@@ -1898,7 +1898,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
 
   const makeLive = () => createLiveTrader({
     store, now: () => clock, log: () => {},
-    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
     trader: venue => ({
       async place(order) {
         order.beforeSend?.();
@@ -2057,7 +2057,7 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
     storeLag.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pairHl.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, lagClock);
     const liveLag = createLiveTrader({
       store: storeLag, now: () => lagClock, log: () => {},
-      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
       trader: () => ({
         async place() { throw new Error('不应走单腿 place'); },
         async placeBatch(orders, _sig, beforeSend) {
@@ -2125,7 +2125,7 @@ test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META �
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [metaPair.key], limits: { perTradeUsd: 1000, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, clock);
   const live = createLiveTrader({
     store, now: () => clock, log: () => {},
-    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
     trader: venue => traderOf(venue),
     venueProblem: () => null,
     pairOf: key => key === metaPair.key ? metaPair : undefined,
@@ -2313,7 +2313,7 @@ test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META �
   storeRatio.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [rPair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 30 } }, rClock);
   const rLive = createLiveTrader({
     store: storeRatio, now: () => rClock, log: () => {},
-    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
     trader: venue => ({
       async place(order) {
         order.beforeSend?.();
@@ -2357,7 +2357,7 @@ test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META �
   });
   const rLiveNoPlan = createLiveTrader({
     store: storeRatio, now: () => rClock, log: () => {},
-    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
     trader: venue => ({
       async place(order) {
         rSent.push(`${venue} ${order.side} ${order.qty}${order.reduceOnly ? ' R' : ''}`);
@@ -2920,7 +2920,7 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
 
   const live = createLiveTrader({
     store, now: () => clock, log: () => {},
-    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
     trader: venue => ({
       async place(order: VenueOrder): Promise<OrderOutcome> {
         order.beforeSend?.();
@@ -2989,7 +2989,7 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
     zeroStore.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [zeroMinPair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 50 } }, clock);
     const zeroLive = createLiveTrader({
       store: zeroStore, now: () => clock, log: () => {},
-      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
       trader: () => ({ async place() { throw new Error('should not place'); }, async resolve() { return { kind: 'absent', reason: '查无' }; } }),
       venueProblem: () => null, pairOf: k => k === zeroMinPair.key ? zeroMinPair : undefined,
       quote: info => { const q = zeroPairQuotes.get(`${info.venue}:${info.symbol}`); return q ? { ...q, at: clock, changedAt: clock - 1_000 } : null; },
@@ -3169,7 +3169,7 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
     cStore.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [coarsePair.key], limits: { perTradeUsd: 500, maxOpen: 5, dailyLossUsd: 50, slippageBps: 50 } }, clock);
     const cLive = createLiveTrader({
       store: cStore, now: () => clock, log: () => {},
-      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
       verifyEntropy: async () => () => {},
       trader: () => ({
         async place(o) { o.beforeSend?.(); cSent.push({ side: o.side, qty: o.qty }); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok', confirmSource: 'sync', confirmAt: clock }; },
@@ -3217,7 +3217,7 @@ test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄
     const paused = new Promise<void>(resolve => { unhold = resolve; });
     const cLive2 = createLiveTrader({
       store: cStore, now: () => clock, log: () => {},
-      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+      keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
       verifyEntropy: async () => { await paused; return () => {}; },
       trader: () => ({
         async place(o) { o.beforeSend?.(); cSent.push({ side: o.side, qty: o.qty }); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok', confirmSource: 'sync', confirmAt: clock }; },

@@ -156,13 +156,18 @@ check '--dex-keys-stdin 须和 --set-dex-keys 一起用' '[[ $status -ne 0 ]] &&
 run --package "$tmp/a" --set-dex-keys --unset-dex-keys </dev/null && status=0 || status=$?
 check '--set-dex-keys 与 --unset-dex-keys 不能同用' '[[ $status -ne 0 ]] && grep -q "只能用一个" "$tmp/out"'
 run --package "$tmp/a" --set-dex-keys </dev/null && status=0 || status=$?
-check '--set-dex-keys 不在终端里又没给 --dex-keys-stdin 时被拒' '[[ $status -ne 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" ]] && grep -q "加 --dex-keys-stdin 从标准输入读三行" "$tmp/out"'
+check '--set-dex-keys 不在终端里又没给 --dex-keys-stdin 时被拒' '[[ $status -ne 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" ]] && grep -q "加 --dex-keys-stdin 从标准输入读三或四行" "$tmp/out"'
 printf 'not-a-number\n\n%s\n' "$dex_address" | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
 check '格式不对的账户编号被拒，不写文件、不回显' '[[ $status -ne 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" ]] && grep -q "Lighter 账户编号须为非负整数" "$tmp/out" && ! grep -Eqi "not-a-number|$dex_address" "$tmp/out"'
 printf '%s\n\n%s\n' "$dex_account" "$dex_address" | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
 check '--set-dex-keys 写入场所账户文件（600），输出不带账户编号与地址' '[[ $status -eq 0 && "$(stat -c %a "$TP_DEX_CONF_DIR/keys.env")" == 600 ]] && grep -q "DEX 价差实盘账户：已配置 Lighter、Entropy" "$tmp/out" && ! grep -Eqi "$dex_account|$dex_address" "$tmp/out" && grep -Eqx "TP_DEX_KEYS=[A-Za-z0-9_-]+" "$TP_DEX_CONF_DIR/keys.env"'
 check '场所账户不进配置与密钥文件' '! grep -Eqi "$dex_account|$dex_address|TP_DEX_KEYS" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"'
 check '场所账户变了只动 DEX 的组件键，执行面的不变' '! cmp -s "$tmp/dex-key.none" "$TP_APP_DIR/.deployment/dex-key" && cmp -s "$tmp/executor-key.none" "$TP_APP_DIR/.deployment/executor-key"'
+scalp_address='0x00000000000000000000000000000000000000cD'
+printf '\n\n\n%s\n' "$scalp_address" | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
+check '第 4 行可独立录入 Entropy 剥头皮账户且不回显地址' '[[ $status -eq 0 ]] && grep -q "DEX 价差实盘账户：已配置 Lighter、Entropy、Entropy 剥头皮" "$tmp/out" && ! grep -Eqi "$scalp_address" "$tmp/out"'
+printf '\n\n\n-\n' | run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
+check '第 4 行填 - 去掉 Entropy 剥头皮账户' '[[ $status -eq 0 ]] && grep -q "DEX 价差实盘账户：已配置 Lighter、Entropy$" "$tmp/out"'
 cp "$TP_APP_DIR/.deployment/dex-key" "$tmp/dex-key.set"; cp "$TP_DEX_CONF_DIR/keys.env" "$tmp/keys.set"; dex_keys_identity=$(stat -c '%i %z' "$TP_DEX_CONF_DIR/keys.env")
 cp -p "$TP_CONF_DIR/config.json" "$tmp/dex-config.valid"
 node -e 'const fs=require("fs"),file=process.argv[1],c=JSON.parse(fs.readFileSync(file)); c.pairs="invalid"; fs.writeFileSync(file,JSON.stringify(c));' "$TP_CONF_DIR/config.json"

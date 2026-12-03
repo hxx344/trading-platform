@@ -42,7 +42,7 @@ export interface VarLighterViews {
   liveClose(body: unknown): unknown;
   liveDismiss(body: unknown): unknown;
   liveResume(): unknown;
-  scalp(): unknown;
+  scalp(options?: { touch?: boolean }): unknown;
   scalpConfig(body: unknown): Promise<unknown> | unknown;
   scalpClose(body: unknown): unknown;
   scalpDismiss(body: unknown): unknown;
@@ -51,7 +51,7 @@ export interface VarLighterViews {
   arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
   arbConfig(body: unknown): Promise<unknown> | unknown;
   arbBacktest(body: unknown): Promise<unknown> | unknown;
-  entropyCost(from: string | null, to: string | null, limit: string | null): unknown;
+  entropyCost(from: string | null, to: string | null, limit: string | null, account?: string | null): unknown;
   entropyCostSync(): unknown;
   lead(options?: { compact?: boolean; fetchCatalog?: boolean }): unknown;
   leadAddWatcher(body: unknown): unknown;
@@ -110,7 +110,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveClose: body => engine().views.liveClose(body),
     liveDismiss: body => engine().views.liveDismiss(body),
     liveResume: () => engine().views.liveResume(),
-    scalp: () => engine().views.scalp(),
+    scalp: options => engine().views.scalp(options),
     scalpConfig: body => engine().views.scalpConfig(body),
     scalpClose: body => engine().views.scalpClose(body),
     scalpDismiss: body => engine().views.scalpDismiss(body),
@@ -119,7 +119,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     arbHistory: (symbol, hours, points) => engine().views.arbHistory(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     arbConfig: body => engine().views.arbConfig(body),
     arbBacktest: body => engine().views.arbBacktest(body),
-    entropyCost: (from, to, limit) => engine().views.entropyCost(from, to, limit),
+    entropyCost: (from, to, limit, account) => engine().views.entropyCost(from, to, limit, account),
     entropyCostSync: () => engine().views.entropyCostSync(),
     lead: options => engine().views.lead(options),
     leadAddWatcher: body => engine().views.leadAddWatcher(body),
@@ -249,7 +249,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/close') return { status: 200, body: views.liveClose(body) };
     if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body) };
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
-    if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp() };
+    if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp({ touch: request.noFetch !== true }) };
     if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body) };
     if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body) };
     if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body) };
@@ -261,7 +261,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     }
     if (method === 'POST' && path === 'arb/config') return { status: 200, body: await views.arbConfig(body) };
     if (method === 'POST' && path === 'arb/backtest') return { status: 200, body: await views.arbBacktest(body) };
-    if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit')) };
+    if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit'), query.get('account')) };
     if (method === 'POST' && path === 'entropy-cost/sync') return { status: 200, body: await views.entropyCostSync() };
     if (method === 'GET' && path === 'lead') return { status: 200, body: await views.lead({ compact: parseLeadCompact(query), fetchCatalog: request.noFetch !== true }) };
     if (method === 'GET' && path === 'lead/analyze') {

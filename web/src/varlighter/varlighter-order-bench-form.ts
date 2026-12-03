@@ -1,18 +1,18 @@
 // DEX 价差「下单测速」页签（#/varlighter/order-bench）不依赖 DOM 的纯函数：
 // 参数校验、单笔远价 IOC 限价与 $30 上限预览、二次确认文案、账户模式与延时统计格式化。
-import type { KeyVenue } from '../../../src/dex/keys.ts';
 import type {
   OrderBenchClassification,
   OrderBenchLatencyStatsView,
   OrderBenchMarketOption,
   OrderBenchRunStatus,
+  OrderBenchVenue,
   OrderBenchVenueView,
   OrderBenchView,
 } from '../../../src/varlighter/views.ts';
 import { price, usd } from './varlighter-form.ts';
 
-export const ORDER_BENCH_VENUES: readonly KeyVenue[] = ['entropy', 'lighter', 'rh'];
-export const ORDER_BENCH_VENUE_LABELS: Record<KeyVenue, string> = {
+export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
+export const ORDER_BENCH_VENUE_LABELS: Record<OrderBenchVenue, string> = {
   entropy: 'Entropy',
   lighter: 'Lighter 主网',
   rh: 'Lighter RH',
@@ -28,7 +28,7 @@ export const ORDER_BENCH_QUOTE_MAX_AGE_MS = 15_000;
 const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
 
 export interface OrderBenchForm {
-  venue: KeyVenue;
+  venue: OrderBenchVenue;
   symbol: string;
   count: string;
   intervalMs: string;
@@ -50,7 +50,7 @@ export type OrderBenchPreview =
   | { ok: false; reason: string };
 
 export interface OrderBenchStartBody {
-  venue: KeyVenue;
+  venue: OrderBenchVenue;
   symbol: string;
   count: number;
   intervalMs: number;
@@ -124,7 +124,7 @@ export function defaultBenchSymbol(venueView: OrderBenchVenueView | null): strin
 
 /** 与服务端 computeProbeOrder 对齐的单笔探针预览计算。 */
 export function previewProbeOrder(
-  venue: KeyVenue,
+  venue: OrderBenchVenue,
   market: OrderBenchMarketOption | null | undefined,
   offsetBpsRaw: string | number,
   extraAgeMs = 0,

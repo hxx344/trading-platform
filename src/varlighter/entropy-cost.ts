@@ -7,7 +7,7 @@ import { ENTROPY_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
 import type { MarketSpec } from './model.ts';
 import type { StoredEntropyFeeSnapshot, StoredEntropyFill, VarLighterStore } from './store.ts';
 import { ParamsError } from './strategy.ts';
-import type { EntropyCostSummary, EntropyCostView, EntropyFillView } from './views.ts';
+import type { EntropyCostAccountFilter, EntropyCostAccountSummary, EntropyCostSummary, EntropyCostView, EntropyFeeSnapshotView, EntropyFillView } from './views.ts';
 
 export const ENTROPY_COST_SYNC_KEY = 'entropy_cost_sync';
 export const ENTROPY_COST_POLL_MS = 5 * 60_000;
@@ -139,7 +139,8 @@ export interface EntropyCostCollectorDeps {
   signalFor: () => AbortSignal;
   stopSignal?: AbortSignal;
   manualWaitMs?: number;
-  entropyAccount: () => string | null;
+  entropyAccount?: () => string | null;
+  entropyAccounts?: () => Partial<Record<'entropy' | 'entropy_scalp', string>>;
   assumedFeeBps: () => number | null;
   markets: () => readonly MarketSpec[];
   log?: (line: string) => void;
@@ -177,9 +178,25 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     store.setState(ENTROPY_COST_SYNC_KEY, all, at);
   };
 
-  const validAddress = (): string | null => {
-    const raw = deps.entropyAccount()?.trim() ?? '';
-    return /^0x[0-9a-fA-F]{40}$/.test(raw) ? raw : null;
+  type CostAccountKey = 'entropy' | 'entropy_scalp';
+  interface ResolvedAccount { key: CostAccountKey; address: string; hash: string }
+  const ACCOUNT_LABELS: Record<CostAccountKey, string> = { entropy: '主交易', entropy_scalp: '剥头皮' };
+  const normalizeAddr = (raw: string | null | undefined): string | null => {
+    const trimmed = raw?.trim() ?? '';
+    return /^0x[0-9a-fA-F]{40}$/.test(trimmed) ? trimmed : null;
+  };
+  const resolvedAccounts = (): ResolvedAccount[] => {
+    const map = deps.entropyAccounts?.();
+    const list: ResolvedAccount[] = [];
+    const ent = normalizeAddr(map ? map.entropy : deps.entropyAccount?.());
+    if (ent) list.push({ key: 'entropy', address: ent, hash: accountHashOf(ent) });
+    const scalp = normalizeAddr(map ? map.entropy_scalp : null);
+    if (scalp) list.push({ key: 'entropy_scalp', address: scalp, hash: accountHashOf(scalp) });
+    return list;
+  };
+  const dedupAccounts = (items: readonly ResolvedAccount[]): ResolvedAccount[] => {
+    const seen = new Set<string>();
+    return items.filter(item => !seen.has(item.hash) && (seen.add(item.hash), true));
   };
   const marketByCoin = (coin: string): MarketSpec | undefined =>
     deps.markets().find(item => (item.coin ?? `io:${item.symbol}`) === coin);
@@ -381,10 +398,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     return { ok, configured: true, added, incomplete, error: errorText };
   }
 
-  async function sync(force = false): Promise<EntropyCostSyncResult> {
-    const address = validAddress();
-    if (!address) return { ok: true, configured: false, added: 0, incomplete: false, error: null };
-    const hash = accountHashOf(address);
+  async function syncOne(address: string, hash: string, force: boolean): Promise<EntropyCostSyncResult> {
     let task = inFlight.get(hash);
     if (deps.stopSignal?.aborted) {
       if (task && force) return { ok: true, configured: true, added: 0, incomplete: true, pending: true, error: null };
@@ -425,6 +439,23 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     }
   }
 
+  async function sync(force = false): Promise<EntropyCostSyncResult> {
+    const targets = dedupAccounts(resolvedAccounts());
+    if (!targets.length) return { ok: true, configured: false, added: 0, incomplete: false, error: null };
+    if (targets.length === 1) return syncOne(targets[0]!.address, targets[0]!.hash, force);
+    const settled = await Promise.all(targets.map(async t => ({ key: t.key, result: await syncOne(t.address, t.hash, force) })));
+    const errors = settled.filter(item => item.result.error).map(item => `${ACCOUNT_LABELS[item.key]}：${item.result.error}`);
+    const pending = settled.some(item => item.result.pending);
+    return {
+      ok: settled.every(item => item.result.ok),
+      configured: true,
+      added: settled.reduce((sum, item) => sum + item.result.added, 0),
+      incomplete: settled.some(item => item.result.incomplete),
+      ...(pending ? { pending: true } : {}),
+      error: errors.length ? errors.join('；') : null,
+    };
+  }
+
   function parseWindow(fromRaw: unknown, toRaw: unknown, limitRaw: unknown, tNow: number): { from: number; to: number; limit: number } {
     const parseIntParam = (raw: unknown, name: string): number | null => {
       if (raw === undefined || raw === null || raw === '') return null;
@@ -442,38 +473,19 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     return { from, to, limit };
   }
 
-  function view(fromRaw?: unknown, toRaw?: unknown, limitRaw?: unknown): EntropyCostView {
-    const tNow = now();
-    const { from, to, limit } = parseWindow(fromRaw, toRaw, limitRaw, tNow);
-    const assumedFeeBps = deps.assumedFeeBps();
-    const catalogFees = deps.markets().map(item => item.takerFeeBps).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-    const catalogFeeBps = medianOf(catalogFees);
-    const address = validAddress();
-    const emptySummary: EntropyCostSummary = {
-      fills: 0, takerFills: 0, makerFills: 0, platformFills: 0, externalFills: 0,
-      notionalUsd: 0, usdcNotionalUsd: 0, usdcFeeUsd: 0, builderFeeUsd: 0, nonUsdcFeeCount: 0,
-      actualFeeBps: null, actualRoundTripBps: null, assumedFeeUsd: 0, rebateGapUsd: 0,
-      weightedHypePriceUsd: null, hypeCoveredNotionalRatio: null,
-    };
-    if (!address) {
-      return {
-        now: tNow, configured: false, from, to, assumedFeeBps,
-        assumedRoundTripBps: assumedFeeBps !== null ? 2 * assumedFeeBps : null,
-        catalogFeeBps, estimatedExchangeFeeBps: null, snapshot: null,
-        sync: { lastSyncAt: null, lastOkAt: null, incomplete: false, error: null },
-        summary: emptySummary, fills: [],
-      };
-    }
-    const hash = accountHashOf(address);
-    const snap = store.latestEntropyFeeSnapshot(hash);
-    const syncState = readSync(hash);
-    const all = store.entropyFillsAll(hash, from, to);
+  function parseAccount(raw: unknown): EntropyCostAccountFilter {
+    if (raw === undefined || raw === null || raw === '') return 'all';
+    if (typeof raw !== 'string') throw new ParamsError('账户筛选须为 all、entropy 或 entropy_scalp');
+    const trimmed = raw.trim();
+    if (trimmed === 'all' || trimmed === 'entropy' || trimmed === 'entropy_scalp') return trimmed;
+    throw new ParamsError('账户筛选须为 all、entropy 或 entropy_scalp');
+  }
 
+  function summarizeFills(rows: readonly StoredEntropyFill[], assumedFeeBps: number | null): EntropyCostSummary {
     let takerFills = 0, makerFills = 0, platformFills = 0, externalFills = 0;
     let notionalUsd = 0, usdcFeeUsd = 0, usdcNotionalUsd = 0, builderFeeUsd = 0, nonUsdcFeeCount = 0;
     let assumedFeeUsd = 0, hypeWeighted = 0, hypeNotional = 0;
-
-    for (const fill of all) {
+    for (const fill of rows) {
       if (fill.crossed) takerFills++; else makerFills++;
       if (fill.livePositionId) platformFills++; else externalFills++;
       notionalUsd += fill.notionalUsd;
@@ -491,10 +503,9 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
         hypeNotional += fill.notionalUsd;
       }
     }
-
     const actualFeeBps = usdcNotionalUsd > 0 ? (usdcFeeUsd / usdcNotionalUsd) * 10_000 : null;
-    const summary: EntropyCostSummary = {
-      fills: all.length, takerFills, makerFills, platformFills, externalFills,
+    return {
+      fills: rows.length, takerFills, makerFills, platformFills, externalFills,
       notionalUsd, usdcNotionalUsd, usdcFeeUsd, builderFeeUsd, nonUsdcFeeCount,
       actualFeeBps,
       actualRoundTripBps: actualFeeBps !== null ? 2 * actualFeeBps : null,
@@ -503,34 +514,108 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       weightedHypePriceUsd: hypeNotional > 0 ? hypeWeighted / hypeNotional : null,
       hypeCoveredNotionalRatio: notionalUsd > 0 ? hypeNotional / notionalUsd : null,
     };
+  }
 
+  const snapshotView = (snap: StoredEntropyFeeSnapshot | null): EntropyFeeSnapshotView | null => snap ? {
+    at: snap.at, userCrossRate: snap.userCrossRate, userAddRate: snap.userAddRate,
+    referralDiscount: snap.referralDiscount, stakingDiscount: snap.stakingDiscount,
+    hypePriceUsd: snap.hypePriceUsd, assumedFeeBps: snap.assumedFeeBps,
+  } : null;
+
+  const estimatedFeeBpsOf = (snap: StoredEntropyFeeSnapshot | null, catalogFeeBps: number | null): number | null => {
     const refMult = catalogFeeBps !== null ? catalogFeeBps / 4.5 : 0.2;
-    const estimatedExchangeFeeBps = snap && snap.userCrossRate !== null
+    return snap && snap.userCrossRate !== null
       ? snap.userCrossRate * 10_000 * refMult * (1 - (snap.referralDiscount ?? 0)) * (1 - (snap.stakingDiscount ?? 0))
       : null;
+  };
 
-    const fills: EntropyFillView[] = all.slice(0, limit).map(fill => ({
+  function view(fromRaw?: unknown, toRaw?: unknown, limitRaw?: unknown, accountRaw?: unknown): EntropyCostView {
+    const tNow = now();
+    const { from, to, limit } = parseWindow(fromRaw, toRaw, limitRaw, tNow);
+    const account = parseAccount(accountRaw);
+    const assumedFeeBps = deps.assumedFeeBps();
+    const catalogFees = deps.markets().map(item => item.takerFeeBps).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const catalogFeeBps = medianOf(catalogFees);
+    const allResolved = resolvedAccounts();
+    const accountsFlag = {
+      entropy: allResolved.some(item => item.key === 'entropy'),
+      entropy_scalp: allResolved.some(item => item.key === 'entropy_scalp'),
+    };
+    const byAccount: Partial<Record<CostAccountKey, EntropyCostAccountSummary>> = {};
+    const fillsByAccount = new Map<CostAccountKey, StoredEntropyFill[]>();
+    const snapByAccount = new Map<CostAccountKey, StoredEntropyFeeSnapshot | null>();
+    const syncByAccount = new Map<CostAccountKey, EntropyCostSyncState>();
+    for (const item of allResolved) {
+      const snap = store.latestEntropyFeeSnapshot(item.hash);
+      const syncState = readSync(item.hash);
+      const rows = store.entropyFillsAll(item.hash, from, to);
+      fillsByAccount.set(item.key, rows);
+      snapByAccount.set(item.key, snap);
+      syncByAccount.set(item.key, syncState);
+      byAccount[item.key] = {
+        configured: true,
+        estimatedExchangeFeeBps: estimatedFeeBpsOf(snap, catalogFeeBps),
+        snapshot: snapshotView(snap),
+        sync: { lastSyncAt: syncState.lastSyncAt, lastOkAt: syncState.lastOkAt, incomplete: syncState.incomplete, error: syncState.error },
+        summary: summarizeFills(rows, assumedFeeBps),
+      };
+    }
+
+    const emptySummary: EntropyCostSummary = {
+      fills: 0, takerFills: 0, makerFills: 0, platformFills: 0, externalFills: 0,
+      notionalUsd: 0, usdcNotionalUsd: 0, usdcFeeUsd: 0, builderFeeUsd: 0, nonUsdcFeeCount: 0,
+      actualFeeBps: null, actualRoundTripBps: null, assumedFeeUsd: 0, rebateGapUsd: 0,
+      weightedHypePriceUsd: null, hypeCoveredNotionalRatio: null,
+    };
+    const selected = account === 'all'
+      ? dedupAccounts(allResolved)
+      : allResolved.filter(item => item.key === account);
+    if (!selected.length) {
+      return {
+        now: tNow, configured: false, from, to, account, accounts: accountsFlag, assumedFeeBps,
+        assumedRoundTripBps: assumedFeeBps !== null ? 2 * assumedFeeBps : null,
+        catalogFeeBps, estimatedExchangeFeeBps: null, snapshot: null,
+        sync: { lastSyncAt: null, lastOkAt: null, incomplete: false, error: null },
+        summary: emptySummary, fills: [], byAccount,
+      };
+    }
+
+    const taggedRows: (StoredEntropyFill & { accountKey: CostAccountKey })[] = [];
+    for (const item of selected) {
+      for (const fill of fillsByAccount.get(item.key) ?? []) taggedRows.push({ ...fill, accountKey: item.key });
+    }
+    if (selected.length > 1) taggedRows.sort((a, b) => b.time - a.time || b.tid - a.tid);
+
+    const summary = summarizeFills(taggedRows, assumedFeeBps);
+    const primarySnap = snapByAccount.get(selected[0]!.key) ?? null;
+    const syncStates = selected.map(item => ({ key: item.key, state: syncByAccount.get(item.key)! }));
+    const lastSyncTimes = syncStates.map(s => s.state.lastSyncAt).filter((v): v is number => v !== null);
+    const lastOkTimes = syncStates.map(s => s.state.lastOkAt).filter((v): v is number => v !== null);
+    const errors = syncStates.length === 1
+      ? (syncStates[0]!.state.error ? [syncStates[0]!.state.error] : [])
+      : syncStates.filter(s => s.state.error).map(s => `${ACCOUNT_LABELS[s.key]}：${s.state.error}`);
+
+    const fills: EntropyFillView[] = taggedRows.slice(0, limit).map(fill => ({
       tid: fill.tid, oid: fill.oid, cloid: fill.cloid, time: fill.time, coin: fill.coin, side: fill.side, dir: fill.dir,
       crossed: fill.crossed, px: fill.px, sz: fill.sz, notionalUsd: fill.notionalUsd, feeUsd: fill.feeUsd, feeToken: fill.feeToken,
-      builderFeeUsd: fill.builderFeeUsd, closedPnl: fill.closedPnl, livePositionId: fill.livePositionId, livePurpose: fill.livePurpose,
+      builderFeeUsd: fill.builderFeeUsd, closedPnl: fill.closedPnl, account: fill.accountKey, livePositionId: fill.livePositionId, livePurpose: fill.livePurpose,
       assumedFeeBps: fill.assumedFeeBps, catalogFeeBps: fill.catalogFeeBps, deployerFeeScale: fill.deployerFeeScale, growthMode: fill.growthMode,
       hypePriceUsd: fill.hypePriceUsd,
     }));
 
     return {
-      now: tNow, configured: true, from, to, assumedFeeBps,
+      now: tNow, configured: true, from, to, account, accounts: accountsFlag, assumedFeeBps,
       assumedRoundTripBps: assumedFeeBps !== null ? 2 * assumedFeeBps : null,
-      catalogFeeBps, estimatedExchangeFeeBps,
-      snapshot: snap ? {
-        at: snap.at, userCrossRate: snap.userCrossRate, userAddRate: snap.userAddRate,
-        referralDiscount: snap.referralDiscount, stakingDiscount: snap.stakingDiscount,
-        hypePriceUsd: snap.hypePriceUsd, assumedFeeBps: snap.assumedFeeBps,
-      } : null,
+      catalogFeeBps,
+      estimatedExchangeFeeBps: estimatedFeeBpsOf(primarySnap, catalogFeeBps),
+      snapshot: snapshotView(primarySnap),
       sync: {
-        lastSyncAt: syncState.lastSyncAt, lastOkAt: syncState.lastOkAt,
-        incomplete: syncState.incomplete, error: syncState.error,
+        lastSyncAt: lastSyncTimes.length ? Math.max(...lastSyncTimes) : null,
+        lastOkAt: lastOkTimes.length === syncStates.length ? Math.min(...lastOkTimes) : lastOkTimes.length ? Math.max(...lastOkTimes) : null,
+        incomplete: syncStates.some(s => s.state.incomplete),
+        error: errors.length ? errors.join('；') : null,
       },
-      summary, fills,
+      summary, fills, byAccount,
     };
   }
 

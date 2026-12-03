@@ -140,7 +140,7 @@ function harness(t: test.TestContext) {
       wake: delayMs => { s.wakes.push(delayMs); },
       recheck: (symbol, delayMs) => { if (s.recheckFails) throw new Error('替身：复判排不上'); s.rechecks.push({ symbol, delayMs }); },
       store, stopped: () => s.stopped, now: () => s.clock, log: line => { s.logs.push(line); },
-      keys: { read: () => ({ keys: s.keysProblem ? {} : s.keys, problem: s.keysProblem }), view: () => ({ lighter: !!s.keys.lighter, rh: !!s.keys.rh, entropy: !!s.keys.entropy }), accounts: () => ({}), set() { assert.fail('状态机不改凭据'); }, remove() { assert.fail('状态机不改凭据'); } },
+      keys: { read: () => ({ keys: s.keysProblem ? {} : s.keys, problem: s.keysProblem }), view: () => ({ lighter: !!s.keys.lighter, rh: !!s.keys.rh, entropy: !!s.keys.entropy, entropy_scalp: !!s.keys.entropy_scalp }), accounts: () => ({}), set() { assert.fail('状态机不改凭据'); }, remove() { assert.fail('状态机不改凭据'); } },
       trader: (venue, keys) => { assert.ok(keys[keyVenueOf(venue)], '没有凭据的场所不该取连接器'); return s.realTrader[venue] ?? traders[venue]; },
       venueProblem: venue => s.venueProblem[venue] ?? null,
       verifyEntropy,
@@ -1758,7 +1758,7 @@ test('Entropy 发单关联与成交钩子：发单前记录 cloid 与假设费�
   let fillHooks = 0;
   const live = createLiveTrader({
     store: h.store, stopped: () => s.stopped, now: () => s.clock, log: line => s.logs.push(line),
-    keys: { read: () => ({ keys: s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    keys: { read: () => ({ keys: s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: (venue) => ({
       async place(order) {
         s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? order.market.coin! : order.market.symbol, side: order.side, qty: order.qty, limit: order.limit, reduceOnly: order.reduceOnly, clientId: order.clientId, at: s.clock });
@@ -2980,7 +2980,7 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   };
   const live1 = createLiveTrader({
     store: h.store, stopped: () => s.stopped, now: () => s.clock, monoNow: () => mono, log: line => s.logs.push(line),
-    keys: { read: () => ({ keys: s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    keys: { read: () => ({ keys: s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: venue => singleTraders[venue as 'lighter' | 'entropy'] ?? s.realTrader[venue]!,
     venueProblem: () => null, pairOf: key => s.pairs.get(key),
     quote: info => { const value = s.quotes.get(bookKey(info.venue, info.symbol)); return value ? { ...value, at: s.clock, changedAt: s.clock - 1_000 } : null; },
@@ -3039,7 +3039,7 @@ test('实盘下单遥测将落盘与前置准备耗时计入 prepMs/totalMs（�
   };
   const live2 = createLiveTrader({
     store: h2.store, stopped: () => s2.stopped, now: () => s2.clock, monoNow: () => mono, log: line => s2.logs.push(line),
-    keys: { read: () => ({ keys: s2.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    keys: { read: () => ({ keys: s2.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: () => batchTrader,
     venueProblem: () => null, pairOf: key => s2.pairs.get(key),
     quote: info => { const value = s2.quotes.get(bookKey(info.venue, info.symbol)); return value ? { ...value, at: s2.clock, changedAt: s2.clock - 1_000 } : null; },
@@ -3118,7 +3118,7 @@ test('v0.156.0 回归：closing(revert) 手动与并发升级不覆写 retryAt�
   const h2 = harness(t);
   const live2 = createLiveTrader({
     store: h2.store, stopped: () => h2.s.stopped, now: () => h2.s.clock, log: line => h2.s.logs.push(line),
-    keys: { read: () => ({ keys: h2.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    keys: { read: () => ({ keys: h2.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: (venue) => ({
       async place(o) {
         h2.s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? o.market.coin! : o.market.symbol, side: o.side, qty: o.qty, limit: o.limit, reduceOnly: o.reduceOnly, clientId: o.clientId, at: h2.s.clock });
@@ -3191,7 +3191,7 @@ test('v0.156.0 回归：closing(revert) 手动与并发升级不覆写 retryAt�
   const reborn = h2.boot();
   const h2Rev = createLiveTrader({
     store: h2.store, stopped: () => h2.s.stopped, now: () => h2.s.clock, log: line => h2.s.logs.push(line),
-    keys: { read: () => ({ keys: h2.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+    keys: { read: () => ({ keys: h2.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
     trader: (venue) => ({
       async place(o) { h2.s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? o.market.coin! : o.market.symbol, side: o.side, qty: o.qty, limit: o.limit, reduceOnly: o.reduceOnly, clientId: o.clientId, at: h2.s.clock }); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
       async resolve() { return absent(); },
@@ -3322,7 +3322,7 @@ test('v0.156.0 回归：closing(revert) 手动与并发升级不覆写 retryAt�
     const revFlight: { release: (() => void) | null } = { release: null };
     const bootCustom = () => createLiveTrader({
       store: h8.store, stopped: () => h8.s.stopped, now: () => h8.s.clock, log: line => h8.s.logs.push(line),
-      keys: { read: () => ({ keys: h8.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set() {}, remove() {} },
+      keys: { read: () => ({ keys: h8.s.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
       trader: (venue) => ({
         async place(o) {
           h8.s.sent.push({ venue, symbol: isHyperliquidVenue(venue) ? o.market.coin! : o.market.symbol, side: o.side, qty: o.qty, limit: o.limit, reduceOnly: o.reduceOnly, clientId: o.clientId, at: h8.s.clock });

@@ -4,7 +4,6 @@
 // - 严格防冲突：共享实盘 VenueTrader 队列、2^46 起独立 clientId 号段、不记入 entropy_cost、禁止同标的活跃持仓并发、$30 硬上限、
 //   意外成交或结果未知立即中止并告警、连续 3 次前置拒绝提前结束且不混入成功分布（L039、L202、L203、L206、L212）。
 import { DatabaseSync } from 'node:sqlite';
-import type { KeyVenue } from '../dex/keys.ts';
 import { anySignal } from '../any-signal.mjs';
 import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
@@ -24,6 +23,7 @@ import type {
   OrderBenchProbeView,
   OrderBenchRunView,
   OrderBenchSummaryView,
+  OrderBenchVenue,
   OrderBenchVenueView,
   OrderBenchView,
 } from './views.ts';
@@ -32,7 +32,7 @@ export const ORDER_BENCH_RUNTIME_KEY = 'orderBenchRuntime';
 export const ORDER_BENCH_HISTORY_KEY = 'orderBenchHistory';
 export const ORDER_BENCH_PENDING_KEY = 'orderBenchPending';
 export const ORDER_BENCH_REVIEWED_KEY = 'orderBenchReviewedThrough';
-export const ORDER_BENCH_VENUES: readonly KeyVenue[] = ['entropy', 'lighter', 'rh'];
+export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
 export const ORDER_BENCH_MAX_COUNT = 10;
 export const ORDER_BENCH_MIN_INTERVAL_MS = 500;
 export const ORDER_BENCH_MAX_INTERVAL_MS = 10_000;
@@ -62,7 +62,7 @@ export class OrderBenchError extends Error {
 }
 
 export interface OrderBenchRequest {
-  venue: KeyVenue;
+  venue: OrderBenchVenue;
   symbol: string;
   count: number;
   intervalMs: number;
@@ -92,12 +92,12 @@ export interface OrderBenchDeps {
   monoNow: () => number;
   log: (line: string) => void;
   fetchImpl: FetchLike;
-  trader: (venue: KeyVenue, keys: LiveKeys) => VenueTrader;
-  venueProblem: (venue: KeyVenue) => string | null;
-  markets: (venue: KeyVenue) => readonly MarketSpec[];
-  market: (venue: KeyVenue, symbol: string) => MarketSpec | undefined;
-  quote: (venue: KeyVenue, symbol: string) => OrderBenchQuote | null;
-  hasActivePosition: (venue: KeyVenue, symbol: string) => boolean;
+  trader: (venue: OrderBenchVenue, keys: LiveKeys) => VenueTrader;
+  venueProblem: (venue: OrderBenchVenue) => string | null;
+  markets: (venue: OrderBenchVenue) => readonly MarketSpec[];
+  market: (venue: OrderBenchVenue, symbol: string) => MarketSpec | undefined;
+  quote: (venue: OrderBenchVenue, symbol: string) => OrderBenchQuote | null;
+  hasActivePosition: (venue: OrderBenchVenue, symbol: string) => boolean;
   privateWsSubscribed: (venue: 'lighter' | 'rh') => boolean;
   entropyWsReady?: () => boolean;
   cachedAccountMode?: () => string | null;
@@ -131,7 +131,7 @@ export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
   if (typeof obj.venue !== 'string' || !(ORDER_BENCH_VENUES as readonly string[]).includes(obj.venue)) {
     fail(400, 'invalid_body', '场所须为 entropy、lighter 或 rh');
   }
-  const venue = obj.venue as KeyVenue;
+  const venue = obj.venue as OrderBenchVenue;
   const symbol = typeof obj.symbol === 'string' ? obj.symbol.trim() : '';
   if (!SYMBOL_RE.test(symbol)) fail(400, 'invalid_body', '标的代码无效');
   const count = readInt(obj.count, '测速次数', 1, ORDER_BENCH_MAX_COUNT, 5);
@@ -149,7 +149,7 @@ export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
 
 /** 计算远价买单 IOC 探针的限价、数量与估算名义额，并在发送前执行 $30 硬上限保护。 */
 export function computeProbeOrder(
-  venue: KeyVenue,
+  venue: OrderBenchVenue,
   market: MarketSpec,
   quote: OrderBenchQuote | null,
   offsetBps: number,
@@ -204,7 +204,7 @@ export function computeProbeOrder(
 }
 
 /** 仅把走完撮合链路且零成交的回执归为正常（ok）；前置拒单（rejected）绝不混入延时分布（L203）。 */
-export function classifyBenchOutcome(venue: KeyVenue, outcome: OrderOutcome): OrderBenchClassification {
+export function classifyBenchOutcome(venue: OrderBenchVenue, outcome: OrderOutcome): OrderBenchClassification {
   if (outcome.kind === 'unknown') return 'unknown';
   if (outcome.filledQty > 0) return 'filled';
   if (venue === 'entropy') {
@@ -304,7 +304,7 @@ function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
   };
 }
 
-const normalizeBenchSymbol = (venue: KeyVenue, symbol: string): string =>
+const normalizeBenchSymbol = (venue: OrderBenchVenue, symbol: string): string =>
   venue === 'entropy' && symbol.startsWith('io:') ? symbol.slice(3).toUpperCase() : symbol.toUpperCase();
 
 function loadHistory(store: OrderBenchStore): OrderBenchRunView[] {
@@ -412,7 +412,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         stored = stored.pending;
       }
       if (!Array.isArray(stored) || !stored.every(p => isRecord(p) && benchId(p.clientId)
-        && ORDER_BENCH_VENUES.includes(p.venue as KeyVenue) && typeof p.symbol === 'string' && SYMBOL_RE.test(p.symbol)
+        && ORDER_BENCH_VENUES.includes(p.venue as OrderBenchVenue) && typeof p.symbol === 'string' && SYMBOL_RE.test(p.symbol)
         && (p.accountHash === null || typeof p.accountHash === 'string' && /^[a-f0-9]{16}$/.test(p.accountHash))
         && (p.marketId === null || Number.isSafeInteger(p.marketId)) && (p.coin === null || typeof p.coin === 'string')
         && typeof p.qty === 'number' && p.qty > 0 && typeof p.limit === 'number' && p.limit > 0 && Number.isFinite(p.sentAt)
@@ -496,14 +496,14 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     }
   }
 
-  function findMarket(venue: KeyVenue, symbol: string): MarketSpec | undefined {
+  function findMarket(venue: OrderBenchVenue, symbol: string): MarketSpec | undefined {
     const direct = deps.market(venue, symbol);
     if (direct) return direct;
     const upper = symbol.toUpperCase();
     return deps.markets(venue).find(m => m.symbol.toUpperCase() === upper);
   }
 
-  async function measureBaseline(venue: KeyVenue, marketId: number, signal: AbortSignal): Promise<{ infoRttMs: number | null; note: string | null }> {
+  async function measureBaseline(venue: OrderBenchVenue, marketId: number, signal: AbortSignal): Promise<{ infoRttMs: number | null; note: string | null }> {
     const t0 = monoNow();
     try {
       if (venue === 'entropy') {
@@ -931,7 +931,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     if (activePromise) await activePromise;
   }
 
-  function liveBlock(venue: KeyVenue, symbol: string): { reason: string; attention: boolean } | null {
+  function liveBlock(venue: OrderBenchVenue, symbol: string): { reason: string; attention: boolean } | null {
     if (ledgerProblem) return { reason: ledgerProblem, attention: true };
     if (legacy) return { reason: '旧版测速缺少逐笔记录，请到下单测速页核对所有原账户并人工结清', attention: true };
     if (activeRun && activeRun.venue === venue) {
@@ -1002,7 +1002,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     reconcile: (raw: unknown) => resolveProbe(raw, false),
     settle: (raw: unknown) => resolveProbe(raw, true),
     idle,
-    activeVenue: (): KeyVenue | null => activeRun?.venue ?? null,
+    activeVenue: (): OrderBenchVenue | null => activeRun?.venue ?? null,
     liveBlock,
     alerts: (): LiveAlert[] => [...benchAlerts],
   };

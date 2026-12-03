@@ -11,7 +11,7 @@ import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, sta
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
-  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm, scalpLegs, type ScalpForm,
+  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm, type ScalpForm,
 } from './varlighter-form.ts';
 import { SCALP_PRESETS, recommendedScalpPresetId } from './varlighter-scalp-form.ts';
 import type { ScalpPreset } from '../../../src/varlighter/scalp.ts';
@@ -71,7 +71,7 @@ function Detail({ data, view, onChanged }: { data: SymbolView; view: StateView; 
       <ParamsPanel data={data} view={view} onChanged={onChanged} />
       <PlanPanel data={data} />
     </div>
-    {scalpLegs(data.a.venue, data.b.venue) ? <ScalpPanel data={data} /> : null}
+    {data.scalpBacktestKey ? <ScalpPanel data={data} /> : null}
     <TradesPanel title={`${data.symbol} · ${pairName} 实盘成交`} trades={data.trades} empty="这个范围内没有两腿都成交并平掉的实盘持仓（没开成、单腿的在实盘准备页）" />
   </>;
 }
@@ -260,18 +260,19 @@ function BacktestResultView({ result }: { result: BacktestView }) {
 }
 
 function ScalpPanel({ data }: { data: SymbolView }) {
-  const legs = scalpLegs(data.a.venue, data.b.venue)!;
-  const fee = legs.entropy === 'a' ? data.fees.a : data.fees.b;
+  const scalpKey = data.scalpBacktestKey!;
+  const fee = data.a.venue === 'entropy' ? data.fees.a : data.b.venue === 'entropy' ? data.fees.b : null;
+  const leadSymbol = scalpKey.split('|')[0]?.replace(/^binance:/, '') || 'Binance';
   const [form, setForm] = useState<ScalpForm>(() => scalpForm(fee));
-  const [loadedFor, setLoadedFor] = useState(data.key);
+  const [loadedFor, setLoadedFor] = useState(scalpKey);
   const [hours, setHours] = useState(24);
   const [result, setResult] = useState<ScalpView | null>(null);
   const write = useWrite(), clearMessage = write.clear;
-  useEffect(() => { if (loadedFor !== data.key) { setForm(scalpForm(fee)); setLoadedFor(data.key); setResult(null); clearMessage(); } }, [data.key, fee, loadedFor, clearMessage]);
+  useEffect(() => { if (loadedFor !== scalpKey) { setForm(scalpForm(fee)); setHours(24); setLoadedFor(scalpKey); setResult(null); clearMessage(); } }, [scalpKey, fee, loadedFor, clearMessage]);
   // 首屏费率还没到、之后才拿到：手续费仍空着就补上，用户已填的不动。
   useEffect(() => { if (fee !== null) setForm(current => current.feeBps === '' ? { ...current, feeBps: String(fee) } : current); }, [fee]);
-  const body = scalpBody(data.key, hours, form);
-  const recommendedId = recommendedScalpPresetId(data.key);
+  const body = scalpBody(scalpKey, hours, form);
+  const recommendedId = recommendedScalpPresetId(scalpKey);
   const applyPreset = (preset: ScalpPreset) => {
     const p = preset.params;
     setForm(current => ({
@@ -293,7 +294,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
       value => { setResult(value); return `回测完成：${value.summary.trades} 笔，净 ${signedUsd(value.summary.netUsd)}`; });
   };
   return <section className="panel" aria-label="单边剥头皮回测">
-    <div className="panel-heading"><h2>单边剥头皮回测（Entropy 腿）</h2><span className="muted">{venueShort(legs.lead)} 逐笔领先触发，只在 Entropy 吃单 · 用实盘逐笔录制，最多 72 小时 · 只回测，不下单</span></div>
+    <div className="panel-heading"><h2>单边剥头皮回测（{scalpKey}）</h2><span className="muted">Binance 美股永续（{leadSymbol}）逐笔领先触发，只在 Entropy（io）吃单 · 用实盘逐笔录制，最多 72 小时 · 只回测，不下单</span></div>
     <div className="vl-scalp-quick-presets" role="group" aria-label="快捷填入调优预设">
       <span className="muted">调优预设一键填入：</span>
       {SCALP_PRESETS.map(preset => (
@@ -322,7 +323,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
       {!body.ok ? <Callout tone="warning" role="status">{body.error}</Callout> : null}
       {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
     </div>
-    {result && result.symbol === data.key ? <ScalpResultView result={result} /> : <p className="vl-note">领先腿在判断窗口内走了开仓阈值、Entropy 还没跟上，就在 Entropy 同方向发 IOC，按下单延迟后的一档判断是否成交；平仓按所选方式。不模拟挂单量、排队与部分成交，结果偏乐观，见 docs/dexspread.md 第 35 节。</p>}
+    {result && result.symbol === scalpKey ? <ScalpResultView result={result} /> : <p className="vl-note">Binance 美股永续领先腿在判断窗口内走了开仓阈值、Entropy 还没跟上，就在 Entropy 同方向发 IOC，按下单延迟后的一档判断是否成交；平仓按所选方式。不模拟挂单量、排队与部分成交，结果偏乐观，见 docs/dexspread.md 第 35、49 节。</p>}
   </section>;
 }
 
@@ -347,7 +348,7 @@ function ScalpResultView({ result }: { result: ScalpView }) {
       {s.unclosed ? '期末持仓找不到可用一档，没有计入。' : ''}{result.truncated ? `成交只列最近 ${result.trades.length} 笔，汇总按全部。` : ''}</p>
     {result.trades.length ? <div className="vl-table"><table>
       <thead><tr><th>平仓时间</th><th>方向</th><th className="num">开仓 / 平仓价</th><th className="num">持有</th><th>方式</th><th className="num">净</th></tr></thead>
-      <tbody>{[...result.trades].reverse().slice(0, 50).map(trade => <tr key={`${trade.openedAt}-${trade.closedAt}-${trade.how}`}>
+      <tbody>{[...result.trades].reverse().slice(0, 50).map((trade, index) => <tr key={`${trade.openedAt}-${trade.closedAt}-${index}`}>
         <td>{stampMsText(trade.closedAt)}<small>开 {stampMsText(trade.openedAt)}</small></td>
         <td>{trade.side === 'long' ? '做多' : '做空'}</td>
         <td className="num">{price(trade.entry)} / {price(trade.exit)}</td>

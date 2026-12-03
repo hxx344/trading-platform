@@ -46,8 +46,8 @@
 #                                             开启后是观察模式，实盘在页面上核对后手动开始；沿用当前已装版本、不联网升级（已装版本不带本模块时先升级到最新版）
 #   sudo bash install.sh --unset-mev          关闭 MEV 套利并去掉节点地址与热钱包私钥（回退到不含该模块的版本前须先执行）；不换版本、不联网
 #   sudo bash install.sh --set-dex-keys       录入或修改 DEX 价差实盘的场所账户（docs/dexspread.md 第 12.13 节）：依次询问 Lighter 主网账户编号、
-#                                             Lighter RH 账户编号、Entropy 账户地址，都不回显、不进命令行；留空沿用已保存的值，填 - 去掉那个场所。
-#                                             脚本化时加 --dex-keys-stdin，从标准输入读这三行。这一版只读账户的保证金与持仓，不下单；
+#                                             Lighter RH 账户编号、Entropy 账户地址、Entropy 剥头皮账户地址（可选），都不回显、不进命令行；留空沿用已保存的值，填 - 去掉那个场所。
+#                                             脚本化时加 --dex-keys-stdin，从标准输入读三或四行。这一版只读账户的保证金与持仓，不下单；
 #                                             沿用当前已装版本、不联网升级（已装版本不带这项时先升级到最新版），随后只重启 DEX 价差服务
 #   sudo bash install.sh --unset-dex-keys     去掉场所账户并重启 DEX 价差服务；不换版本、不联网
 #
@@ -373,16 +373,18 @@ if ((set_dex_keys)); then
     IFS= read -r dex_lighter || true
     IFS= read -r dex_rh || true
     IFS= read -r dex_entropy || true
+    IFS= read -r dex_entropy_scalp || true
   elif [[ -t 0 ]]; then
     IFS= read -rs -p 'Lighter 主网账户编号（不回显；留空沿用已保存的，填 - 去掉）：' dex_lighter; printf '\n' >&2
     IFS= read -rs -p 'Lighter RH 账户编号（不回显；留空沿用已保存的，填 - 去掉）：' dex_rh; printf '\n' >&2
     IFS= read -rs -p 'Entropy（Hyperliquid）账户地址（0x 开头，不回显；留空沿用已保存的，填 - 去掉）：' dex_entropy; printf '\n' >&2
+    IFS= read -rs -p 'Entropy 剥头皮（Hyperliquid）账户地址（0x 开头，不回显；留空沿用已保存的，填 - 去掉）：' dex_entropy_scalp; printf '\n' >&2
   else
     [[ -f "$0" ]] || fail '标准输入不是终端：请先下载 install.sh，再在终端里执行 sudo bash install.sh --set-dex-keys'
-    fail '标准输入不是终端：请在终端里执行，或加 --dex-keys-stdin 从标准输入读三行（Lighter 主网账户编号、Lighter RH 账户编号、Entropy 账户地址）'
+    fail '标准输入不是终端：请在终端里执行，或加 --dex-keys-stdin 从标准输入读三或四行（Lighter 主网账户编号、Lighter RH 账户编号、Entropy 账户地址、Entropy 剥头皮账户地址[可选]）'
   fi
-  dex_keys_input=$(printf '%s\n%s\n%s' "$dex_lighter" "$dex_rh" "$dex_entropy")
-  unset dex_lighter dex_rh dex_entropy
+  dex_keys_input=$(printf '%s\n%s\n%s\n%s' "$dex_lighter" "$dex_rh" "$dex_entropy" "$dex_entropy_scalp")
+  unset dex_lighter dex_rh dex_entropy dex_entropy_scalp
 fi
 
 

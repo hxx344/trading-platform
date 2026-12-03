@@ -22,7 +22,7 @@ import {
   SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, recordingStatus, recordingToggleBody, binanceRecordingConnection,
-  SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm, scalpLegs,
+  SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm,
   baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
@@ -181,7 +181,7 @@ test('settings and backtest bodies carry exactly what the server reads', () => {
 });
 
 test('scalp backtest form: defaults match the server, field ranges agree, only Entropy-vs-stream pairs', () => {
-  const key = 'lighter:SNDK|entropy:SNDK';
+  const key = 'binance:SNDKUSDT|entropy:SNDK';
   const body = scalpBody(key, 24, scalpForm(0.25));
   assert.ok(body.ok);
   const request = scalpRequest(body.value, () => null);
@@ -196,11 +196,8 @@ test('scalp backtest form: defaults match the server, field ranges agree, only E
   assert.equal(scalpBody(key, 168, scalpForm(0)).ok, false);
   assert.equal(scalpBody(key, 24, scalpForm(null)).ok, false, '手续费未知要填');
   assert.equal(scalpBody(key, 24, { ...scalpForm(0), exit: 'mirror' }).value.params.exit, 'mirror');
-  assert.deepEqual(scalpLegs('lighter', 'entropy'), { entropy: 'b', lead: 'lighter' });
-  assert.deepEqual(scalpLegs('entropy', 'rh'), { entropy: 'a', lead: 'rh' });
-  assert.equal(scalpLegs('var', 'entropy'), null);
-  assert.equal(scalpLegs('rh', 'lighter'), null);
-  assert.equal(scalpLegs('entropy', 'entropy'), null);
+  assert.equal(scalpBody('lighter:NVDA|entropy:NVDA', 24, scalpForm(0.25)).ok, false);
+  assert.equal(scalpBody('binance:NVDAUSDT|entropy:NVDA', 24, scalpForm(0.25)).ok, true);
   assert.deepEqual([holdText(700), holdText(12_400), holdText(86_000), holdText(null)], ['0.7 秒', '12 秒', '1 分钟', '—']);
 });
 
@@ -343,7 +340,7 @@ test('overview simple view: entry progress, sell and buy venues, stored mode', (
 
 test('accounts tab helpers: route, filters, series selection and formatting', () => {
   assert.deepEqual(VARLIGHTER_TABS.map(item => item.id), ['overview', 'arb', 'scalp', 'detail', 'accounts', 'ready', 'lead', 'order-bench']);
-  assert.deepEqual(ACCOUNT_VENUE_FILTERS.map(item => item.id), ['all', 'lighter', 'rh', 'entropy', 'xyz']);
+  assert.deepEqual(ACCOUNT_VENUE_FILTERS.map(item => item.id), ['all', 'lighter', 'rh', 'entropy', 'entropy_scalp', 'xyz']);
   assert.equal(varLighterHref('accounts'), '#/varlighter/accounts');
   assert.deepEqual(parseRoute('#/varlighter/accounts'), { page: 'varlighter', tab: 'accounts', symbol: null });
   assert.deepEqual(parseRoute('#/varlighter/arb'), { page: 'varlighter', tab: 'arb', symbol: null });

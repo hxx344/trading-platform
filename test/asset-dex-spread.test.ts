@@ -429,3 +429,39 @@ test('并发保护：DEX 拉取期间连接密文变动时放弃陈旧写入', a
   const storedDex = w.peek(db => db.prepare("SELECT value FROM settings WHERE key = 'dex-spread-accounts'").get<{ value: string }>());
   assert.equal(storedDex, null);
 });
+
+test('Entropy 剥头皮账户接入资产账本：独立汇总、同地址与已连接 HL 钱包双去重，以及连接时原子剔除', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: NOW + 25_200_000 });
+  const w = setup(t);
+  w.control.hlValues.set(ADDR_A, 300);
+  w.control.hlValues.set(ADDR_B, 700);
+  w.control.dexState = { accounts: { entropy: { address: ADDR_A }, entropy_scalp: { address: ADDR_B } }, problem: null };
+
+  let view = await w.store.sync({});
+  let dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 1000);
+  assert.equal(dexRow.status, '只读同步 · 2 个账号');
+
+  // Connect HL wallet to ADDR_B (matches entropy_scalp): atomically strips entropy_scalp while keeping entropy (300).
+  view = await w.store.connect({ exchange: 'hyperliquid', walletAddress: ADDR_B });
+  assert.equal(view.ledger!.assets.find(a => a.mode === 'hyperliquid')?.value, 700);
+  dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 300);
+  assert.match(dexRow.details?.at(-1)?.account ?? '', /Entropy 剥头皮（Hyperliquid）/);
+
+  // Re-sync confirms entropy_scalp stays deduped via HL connection; same address as entropy also dedups against entropy.
+  t.mock.timers.tick(31_000);
+  view = await w.store.sync({});
+  assert.equal(view.ledger!.assets.find(a => a.mode === 'dex-spread')?.value, 300);
+
+  await w.store.disconnect({ exchange: 'hyperliquid' });
+  await w.store.connect({ exchange: 'hyperliquid', walletAddress: L1_X });
+  w.control.hlValues.set(L1_X, 50);
+  w.control.dexState = { accounts: { entropy: { address: ADDR_A }, entropy_scalp: { address: ADDR_A } }, problem: null };
+  w.control.hlCalls.length = 0;
+  t.mock.timers.tick(31_000);
+  view = await w.store.sync({});
+  dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
+  assert.equal(dexRow.value, 300, '同地址重复录入时 entropy_scalp 相对 entropy 去重');
+  assert.equal(w.control.hlCalls.filter(a => a === ADDR_A).length, 1);
+});

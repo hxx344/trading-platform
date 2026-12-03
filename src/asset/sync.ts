@@ -519,23 +519,25 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       }
     };
 
-    const entropyTask = async (): Promise<VenueOutcome> => {
-      const entry = dexState.accounts.entropy;
+    const syncHyperliquidDexVenue = async (venue: 'entropy' | 'entropy_scalp', entry: { address: string } | undefined): Promise<VenueOutcome> => {
       if (!entry) return { kind: 'none' };
       const accountHash = hashAddress(entry.address);
-      const prev = prevState.accounts.find(item => item.venue === 'entropy' && item.accountHash === accountHash);
+      const prev = prevState.accounts.find(item => item.venue === venue && item.accountHash === accountHash);
       if (hlDedup.kind === 'error') {
-        return { kind: 'keep', record: { venue: 'entropy', accountHash, value: null, details: [], updatedAt: '', error: hlDedup.reason } };
+        return { kind: 'keep', record: { venue, accountHash, value: null, details: [], updatedAt: '', error: hlDedup.reason } };
       }
       if ((hlDedup.kind === 'active' || hlDedup.kind === 'retained') && accountHash === hlDedup.walletHash) {
-        return { kind: 'deduped', venue: 'entropy' };
+        return { kind: 'deduped', venue };
+      }
+      if (venue === 'entropy_scalp' && dexState.accounts.entropy && hashAddress(dexState.accounts.entropy.address) === accountHash) {
+        return { kind: 'deduped', venue };
       }
       try {
         const res = await sources.syncHyperliquid({ walletAddress: entry.address }, {});
-        return { kind: 'keep', record: { venue: 'entropy', accountHash, value: res.total, details: res.details, updatedAt: res.updatedAt, error: null } };
+        return { kind: 'keep', record: { venue, accountHash, value: res.total, details: res.details, updatedAt: res.updatedAt, error: null } };
       } catch (error) {
-        const err = safeVenueError('entropy', error);
-        return { kind: 'keep', record: prev ? { ...prev, error: err } : { venue: 'entropy', accountHash, value: null, details: [], updatedAt: '', error: err } };
+        const err = safeVenueError(venue, error);
+        return { kind: 'keep', record: prev ? { ...prev, error: err } : { venue, accountHash, value: null, details: [], updatedAt: '', error: err } };
       }
     };
 
@@ -591,7 +593,12 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       }
     };
 
-    const [lighterOut, rhOut, entropyOut] = await Promise.all([lighterTask(), rhTask(), entropyTask()]);
+    const [lighterOut, rhOut, entropyOut, entropyScalpOut] = await Promise.all([
+      lighterTask(),
+      rhTask(),
+      syncHyperliquidDexVenue('entropy', dexState.accounts.entropy),
+      syncHyperliquidDexVenue('entropy_scalp', dexState.accounts.entropy_scalp),
+    ]);
     const hlEncryptedAtStart = hlConn?.encrypted ?? null;
     const rhEncryptedAtStart = rhConn?.encrypted ?? null;
     lease.write(() => {
@@ -609,7 +616,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       } else if (rhDedupInfo.kind === 'none') {
         updateDedupIdentity(database, 'rh-lighter', undefined);
       }
-      const outcomes = [lighterOut, rhOut, entropyOut];
+      const outcomes = [lighterOut, rhOut, entropyOut, entropyScalpOut];
       const nextState: DexSpreadStoredState = {
         accounts: outcomes.flatMap(item => item.kind === 'keep' ? [item.record] : []),
         deduped: outcomes.flatMap(item => item.kind === 'deduped' ? [item.venue] : []),

@@ -6,8 +6,15 @@ import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, XYZ_ENDPOINTS, readJson, type Fet
 import type { LiveVenue } from './model.ts';
 import { scrub } from './orders.ts';
 
-export type AccountVenue = LiveVenue;
-export const ACCOUNT_VENUES: readonly AccountVenue[] = ['lighter', 'rh', 'entropy', 'xyz'];
+export type AccountVenue = LiveVenue | 'entropy_scalp';
+export const ACCOUNT_VENUES: readonly AccountVenue[] = ['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp'];
+export const ACCOUNT_VENUE_NAMES: Record<AccountVenue, string> = {
+  lighter: 'Lighter',
+  rh: 'Lighter RH',
+  entropy: 'Entropy',
+  xyz: 'XYZ',
+  entropy_scalp: 'Entropy 剥头皮',
+};
 
 export interface AccountAsset { symbol: string; balance: number; locked: number }
 export interface AccountPosition {
@@ -85,7 +92,7 @@ export interface AccountHistorySnapshot {
 }
 
 /** 各场所的保证金币种：Lighter RH 用 USDG，不是 USDC。 */
-export const COLLATERAL_ASSET: Record<AccountVenue, string> = { lighter: 'USDC', rh: 'USDG', entropy: 'USDC', xyz: 'USDC' };
+export const COLLATERAL_ASSET: Record<AccountVenue, string> = { lighter: 'USDC', rh: 'USDG', entropy: 'USDC', xyz: 'USDC', entropy_scalp: 'USDC' };
 export const ACCOUNT_HISTORY_WINDOW_MS = 30 * 86_400_000;
 export const ACCOUNT_HISTORY_LIMIT = 200;
 
@@ -223,6 +230,7 @@ export function parseEntropyAccount(value: unknown): AccountSnapshot {
 }
 
 const ENTROPY_SEPARATE_MODES = new Set(['default', 'disabled']);
+export const isSeparateHlMode = (mode: string | null | undefined): boolean => typeof mode === 'string' && ENTROPY_SEPARATE_MODES.has(mode);
 const ENTROPY_MAX_ASSETS = 200;
 
 export function parseEntropyUnifiedBalance(value: unknown): { collateral: number; available: number; assets: AccountAsset[] } {
@@ -278,16 +286,17 @@ function parseEntropyMode(mode: unknown): 'separate' | 'unified' {
   throw new Error('Entropy 账户模式应答格式无效');
 }
 
-export function parseEntropyTrades(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex, venue: 'entropy' | 'xyz' = 'entropy'): AccountTrade[] {
-  if (!Array.isArray(value)) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 成交应答格式无效`);
+export function parseEntropyTrades(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex, venue: 'entropy' | 'xyz' | 'entropy_scalp' = 'entropy'): AccountTrade[] {
+  const label = venue === 'xyz' ? 'XYZ' : venue === 'entropy_scalp' ? 'Entropy 剥头皮' : 'Entropy';
+  if (!Array.isArray(value)) throw new Error(`${label} 成交应答格式无效`);
   const prefix = `${dex}:`;
   const trades: AccountTrade[] = [];
   for (const item of value) {
-    if (!isRecord(item) || typeof item.coin !== 'string') throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 成交格式无效`);
+    if (!isRecord(item) || typeof item.coin !== 'string') throw new Error(`${label} 成交格式无效`);
     if (!item.coin.startsWith(prefix)) continue;
     const price = positiveOrNull(item.px), qty = positiveOrNull(item.sz), at = normalizeTs(item.time);
     const side = item.side === 'B' ? 'buy' : item.side === 'A' ? 'sell' : null;
-    if (price === null || qty === null || at === null || !side) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 成交格式无效`);
+    if (price === null || qty === null || at === null || !side) throw new Error(`${label} 成交格式无效`);
     const feeToken = item.feeToken;
     const feeUsd = feeToken === undefined || feeToken === 'USDC' ? optionalNumber(item.fee) : null;
     const id = item.tid !== undefined && item.tid !== null
@@ -313,17 +322,18 @@ export function parseEntropyTrades(value: unknown, dex: string = ENTROPY_ENDPOIN
   return trades;
 }
 
-export function parseEntropyFunding(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex, venue: 'entropy' | 'xyz' = 'entropy'): AccountFunding[] {
-  if (!Array.isArray(value)) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费应答格式无效`);
+export function parseEntropyFunding(value: unknown, dex: string = ENTROPY_ENDPOINTS.dex, venue: 'entropy' | 'xyz' | 'entropy_scalp' = 'entropy'): AccountFunding[] {
+  const label = venue === 'xyz' ? 'XYZ' : venue === 'entropy_scalp' ? 'Entropy 剥头皮' : 'Entropy';
+  if (!Array.isArray(value)) throw new Error(`${label} 资金费应答格式无效`);
   const prefix = `${dex}:`;
   const funding: AccountFunding[] = [];
   for (const item of value) {
-    if (!isRecord(item) || !isRecord(item.delta)) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费格式无效`);
+    if (!isRecord(item) || !isRecord(item.delta)) throw new Error(`${label} 资金费格式无效`);
     if (item.delta.type !== 'funding') continue;
-    if (typeof item.delta.coin !== 'string') throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费格式无效`);
+    if (typeof item.delta.coin !== 'string') throw new Error(`${label} 资金费格式无效`);
     if (!item.delta.coin.startsWith(prefix)) continue;
     const at = normalizeTs(item.time), amountUsd = optionalNumber(item.delta.usdc);
-    if (at === null || amountUsd === null) throw new Error(`${venue === 'xyz' ? 'XYZ' : 'Entropy'} 资金费格式无效`);
+    if (at === null || amountUsd === null) throw new Error(`${label} 资金费格式无效`);
     const positionSize = optionalNumber(item.delta.szi);
     const side = positionSize !== null && positionSize !== 0 ? (positionSize > 0 ? 'long' : 'short') : null;
     const id = typeof item.hash === 'string' && item.hash
@@ -443,8 +453,8 @@ export function parseLighterPnl(value: unknown): AccountPnlPoint[] {
 }
 
 export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
-  if (venue === 'entropy' || venue === 'xyz') {
-    const account = accounts.entropy;
+  if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
+    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
     const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     // 账户地址放在请求体里，不进地址栏。
@@ -544,8 +554,8 @@ function maxRawTs(list: readonly unknown[]): number | null {
 
 export async function fetchAccountHistory({ fetchImpl, signalFor, venue, accounts, now, marketNames, authToken }: FetchHistoryOptions): Promise<AccountHistorySnapshot> {
   const cutoff = now - ACCOUNT_HISTORY_WINDOW_MS;
-  if (venue === 'entropy' || venue === 'xyz') {
-    const account = accounts.entropy;
+  if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
+    const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
     const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     const fetchFills = async (): Promise<{ trades: AccountTrade[]; truncated: boolean }> => {

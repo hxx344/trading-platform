@@ -7,7 +7,7 @@ import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/varlighter/live.ts';
-import type { EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
+import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
@@ -15,7 +15,7 @@ import {
 } from './varlighter-form.ts';
 
 const LIVE_PATH = `${VARLIGHTER_BASE}/live`;
-type KeyVenue = 'lighter' | 'rh' | 'entropy';
+type KeyVenue = 'lighter' | 'rh' | 'entropy' | 'entropy_scalp';
 const KEY_FIELDS: Record<KeyVenue, { title: string; hint: string; fields: { key: string; label: string; secret?: boolean; hint?: string }[] }> = {
   lighter: { title: 'Lighter 主网', hint: '在 Lighter 主网的 API 密钥页新建一把 API 密钥，填它的编号与私钥。', fields: [
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
@@ -23,8 +23,10 @@ const KEY_FIELDS: Record<KeyVenue, { title: string; hint: string; fields: { key:
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254，157 保留' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
   entropy: { title: 'Entropy / XYZ（Hyperliquid）', hint: '在 Hyperliquid 的 API 页生成 API 钱包并授权，填主账户地址与 API 钱包的私钥（Entropy 与 XYZ 共用）。', fields: [
     { key: 'address', label: '主账户地址', hint: '0x 开头，40 位十六进制' }, { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥' }] },
+  entropy_scalp: { title: 'Entropy 剥头皮（独立账户）', hint: '单边剥头皮专用的独立非统一 Hyperliquid 主钱包与 API 代理钱包（地址不可与主 Entropy 相同）。', fields: [
+    { key: 'address', label: '剥头皮主账户地址', hint: '0x 开头，40 位十六进制；独立主钱包' }, { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥' }] },
 };
-const KEY_VENUES = ['lighter', 'rh', 'entropy'] as const;
+const KEY_VENUES = ['lighter', 'rh', 'entropy', 'entropy_scalp'] as const;
 const STATE_TEXT: Record<LiveState, string> = { opening: '开仓中', open: '持仓中', closing: '平仓中', stuck: '需要人工处理', closed: '已结束' };
 const STATE_TONE: Record<LiveState, 'ok' | 'warn' | 'bad' | 'info' | ''> = { opening: 'info', open: 'ok', closing: 'info', stuck: 'bad', closed: '' };
 const legQty = (position: LivePosition, leg: 'a' | 'b') => { const item = position[leg]; return Math.max(0, item.qty - item.exitQty); };
@@ -488,16 +490,22 @@ type CostRange = '14d' | '30d' | 'all';
 const COST_RANGES: readonly { id: CostRange; label: string }[] = [
   { id: '14d', label: '14 天' }, { id: '30d', label: '30 天' }, { id: 'all', label: '全部' },
 ];
-const PURPOSE_TEXT: Record<string, string> = { open: '开仓', hedge: '对冲', flatten: '回补', close: '平仓' };
+const COST_ACCOUNTS: readonly { id: EntropyCostAccountFilter; label: string }[] = [
+  { id: 'all', label: '全部账户' },
+  { id: 'entropy', label: 'Entropy 主账户' },
+  { id: 'entropy_scalp', label: 'Entropy 剥头皮' },
+];
+const PURPOSE_TEXT: Record<string, string> = { open: '开仓', hedge: '对冲', flatten: '回补', close: '平仓', flip: '反手' };
 
 function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
   const [range, setRange] = useState<CostRange>('14d');
+  const [account, setAccount] = useState<EntropyCostAccountFilter>('all');
   const [mountNow] = useState(() => Math.floor(Date.now() / 60_000) * 60_000);
   const path = useMemo(() => {
-    if (range === '14d') return `${ENTROPY_COST_PATH}?limit=100`;
-    if (range === '30d') return `${ENTROPY_COST_PATH}?from=${Math.max(0, mountNow - 30 * 86_400_000)}&limit=200`;
-    return `${ENTROPY_COST_PATH}?from=0&limit=500`;
-  }, [range, mountNow]);
+    if (range === '14d') return `${ENTROPY_COST_PATH}?limit=100&account=${account}`;
+    if (range === '30d') return `${ENTROPY_COST_PATH}?from=${Math.max(0, mountNow - 30 * 86_400_000)}&limit=200&account=${account}`;
+    return `${ENTROPY_COST_PATH}?from=0&limit=500&account=${account}`;
+  }, [range, account, mountNow]);
   const resource = useLiveResource<EntropyCostView>(path, { intervalMs: 30_000, timeoutMs: 15_000, onExpired });
   const data = resource.data;
   const write = useWrite();
@@ -525,7 +533,7 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `entropy-cost-${range}-${new Date(data.now).toISOString().slice(0, 10)}.json`;
+    link.download = `entropy-cost-${account}-${range}-${new Date(data.now).toISOString().slice(0, 10)}.json`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -538,6 +546,23 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
     payoutHype: parsedHype !== null && Number.isFinite(parsedHype) ? parsedHype : null,
     payoutHypePrice: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
   }) : null;
+  const hasAnyAccount = Boolean(data?.configured || data?.accounts?.entropy || data?.accounts?.entropy_scalp);
+  const byAccountRows = (['entropy', 'entropy_scalp'] as const).flatMap(accountKey => {
+    const entry = data?.byAccount?.[accountKey];
+    return entry ? [{ accountKey, ...entry }] : [];
+  });
+  const byAccountTable = byAccountRows.length ? <div className="vl-table"><table>
+    <thead><tr><th>Entropy 账户</th><th className="num">成交笔数</th><th className="num">成交额</th><th className="num">交易所实扣</th><th className="num">实扣费率</th><th className="num">待返佣缺口</th><th>加权 HYPE / 同步</th></tr></thead>
+    <tbody>{byAccountRows.map(row => <tr key={row.accountKey}>
+      <td><Badge tone={row.accountKey === 'entropy_scalp' ? 'info' : ''}>{row.accountKey === 'entropy_scalp' ? 'Entropy 剥头皮' : '主 Entropy'}</Badge>{row.configured ? null : <small>未配置</small>}</td>
+      <td className="num">{row.summary.fills} 笔<small>本平台 {row.summary.platformFills} / 外部 {row.summary.externalFills}</small></td>
+      <td className="num">{usd(row.summary.notionalUsd, 2)}</td>
+      <td className="num">{usd(row.summary.usdcFeeUsd, 4)}</td>
+      <td className="num">{row.summary.actualFeeBps === null ? '—' : `${plain(row.summary.actualFeeBps, 3)} bps`}</td>
+      <td className={`num vl-${tone(row.summary.rebateGapUsd) || 'dim'}`}>{signedUsd(row.summary.rebateGapUsd, 4)}</td>
+      <td>{row.summary.weightedHypePriceUsd === null ? '—' : usd(row.summary.weightedHypePriceUsd, 2)}<small>{row.sync.error ? row.sync.error : age(row.sync.lastOkAt ?? row.sync.lastSyncAt, data!.now)}</small></td>
+    </tr>)}</tbody>
+  </table></div> : null;
 
   return <section className="panel" aria-label="Entropy 实际成本与返佣核对">
     <div className="panel-heading">
@@ -548,11 +573,14 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
       <div className="vl-seg" role="group" aria-label="统计区间">
         {COST_RANGES.map(item => <button type="button" key={item.id} aria-pressed={range === item.id} onClick={() => setRange(item.id)}>{item.label}</button>)}
       </div>
+      <div className="vl-seg" role="group" aria-label="筛选账户">
+        {COST_ACCOUNTS.map(item => <button type="button" key={item.id} aria-pressed={account === item.id} onClick={() => setAccount(item.id)}>{item.label}</button>)}
+      </div>
       <span className="grow" />
-      <button type="button" className="button secondary" disabled={!data?.configured || write.busy !== null} onClick={syncNow}>
+      <button type="button" className="button secondary" disabled={!hasAnyAccount || write.busy !== null} onClick={syncNow}>
         {write.busy === 'sync' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}立即同步
       </button>
-      <button type="button" className="button secondary" disabled={!data?.configured} onClick={exportJson}>
+      <button type="button" className="button secondary" disabled={!hasAnyAccount} onClick={exportJson}>
         <Download size={14} aria-hidden="true" />导出 JSON
       </button>
     </div>
@@ -562,7 +590,12 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
     {!data
       ? resource.error ? <StatePanel kind="error" title="读取 Entropy 成本记录失败" detail={resource.error.message} /> : <StatePanel kind="loading" title="加载中…" />
       : !data.configured
-        ? <TableEmpty>尚未配置 Entropy 主账户地址。在上面「下单凭据」录入或用命令行配置只读账户后，自动采集 io 市场实扣手续费与 HYPE 价格。</TableEmpty>
+        ? <>
+          <TableEmpty>{account === 'entropy_scalp'
+            ? '尚未配置 Entropy 剥头皮独立主钱包地址。在上方「下单凭据」录入剥头皮账户后，自动采集 io 市场实扣手续费与返佣。'
+            : '尚未配置 Entropy 主账户地址。在上方「下单凭据」录入或用命令行配置只读账户后，自动采集 io 市场实扣手续费与 HYPE 价格。'}</TableEmpty>
+          {byAccountTable}
+        </>
         : <>
           <section className="vl-metrics inset" aria-label="Entropy 成本汇总">
             <Metric label="策略假设费率（单边 / 往返）"
@@ -596,11 +629,12 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
             </div>
           </div>
           {data.snapshot ? <p className="vl-note">最近账户费率快照（{stampText(data.snapshot.at)}）：Hyperliquid Taker {data.snapshot.userCrossRate === null ? '—' : `${plain(data.snapshot.userCrossRate * 10_000, 2)} bps`} · Maker {data.snapshot.userAddRate === null ? '—' : `${plain(data.snapshot.userAddRate * 10_000, 2)} bps`} · HL 推荐折扣 {data.snapshot.referralDiscount === null ? '—' : percent(data.snapshot.referralDiscount, 1)} · HYPE 质押折扣 {data.snapshot.stakingDiscount === null ? '—' : percent(data.snapshot.stakingDiscount, 1)}</p> : null}
+          {byAccountTable}
           {data.fills.length ? <div className="vl-table"><table>
-            <thead><tr><th>成交时刻</th><th>合约</th><th>方向 · 角色</th><th className="num">成交额</th><th className="num">实扣手续费</th><th className="num">前端费</th><th className="num">当时假设 / 目录</th><th className="num">当时 HYPE</th><th>来源</th></tr></thead>
+            <thead><tr><th>成交时刻</th><th>合约</th><th>方向 · 角色</th><th className="num">成交额</th><th className="num">实扣手续费</th><th className="num">前端费</th><th className="num">当时假设 / 目录</th><th className="num">当时 HYPE</th><th>来源 / 账户</th></tr></thead>
             <tbody>{data.fills.map(fill => {
               const feeBps = fill.notionalUsd > 0 && fill.feeToken === 'USDC' ? (fill.feeUsd / fill.notionalUsd) * 10_000 : null;
-              return <tr key={fill.tid}>
+              return <tr key={`${fill.account ?? 'entropy'}:${fill.tid}`}>
                 <td>{stampText(fill.time)}</td>
                 <td>{fill.coin}<small>{fill.growthMode === 'enabled' ? 'Growth' : fill.growthMode === 'disabled' ? '标准' : '未知'}{fill.deployerFeeScale !== null ? ` ×${fill.deployerFeeScale}` : ''}</small></td>
                 <td>{fill.dir ?? (fill.side === 'B' ? '买' : '卖')}<small>{fill.crossed ? '吃单 Taker' : '挂单 Maker'}</small></td>
@@ -609,7 +643,7 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
                 <td className="num">{usd(fill.builderFeeUsd, 5)}</td>
                 <td className="num">{fill.assumedFeeBps === null ? '—' : `${plain(fill.assumedFeeBps, 2)}`} / {fill.catalogFeeBps === null ? '—' : plain(fill.catalogFeeBps, 2)} bps</td>
                 <td className="num">{fill.hypePriceUsd === null ? '—' : usd(fill.hypePriceUsd, 2)}</td>
-                <td>{fill.livePositionId ? <><Badge tone="info">本平台实盘</Badge><small>{PURPOSE_TEXT[fill.livePurpose ?? ''] ?? fill.livePurpose}</small></> : <span className="vl-dim">外部下单</span>}</td>
+                <td>{fill.livePositionId ? <><Badge tone="info">本平台实盘</Badge><small>{PURPOSE_TEXT[fill.livePurpose ?? ''] ?? fill.livePurpose}</small></> : <span className="vl-dim">外部下单</span>}{fill.account ? <small>{fill.account === 'entropy_scalp' ? '剥头皮账户' : '主账户'}</small> : null}</td>
               </tr>;
             })}</tbody>
           </table></div> : <TableEmpty>这个时间窗里还没有 io 市场的成交记录</TableEmpty>}

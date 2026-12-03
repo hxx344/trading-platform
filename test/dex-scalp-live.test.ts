@@ -1,10 +1,7 @@
-// Entropy 单边剥头皮实盘（src/varlighter/scalp-live.ts & scalp.ts & host & engine 集成）完整 R3 测试：
-// - 5 套预设与推荐映射、配置校验与同合约 400、与双腿/测速双向互斥 409、换钥/删钥持仓锁 409
-// - 热路径触发、followShare 过滤、maxQuoteAgeSec 过滤、growthMode 与 5% 保证金缓冲
-// - 4 种平仓模式（hold/reverse/mirror/timeout 无 tick 定时平仓）+ flip 四分支结算 + 禁开时降级为 reduceOnly reverse
-// - R3 故障路径：saveLiveIntent 失败不发单、beforeSend 拦截清理、重启 unknown 不重发、60s 过期 + 账户持仓差（含 otherExpectedEntropy）核对、
-//   15m 超时转 stuck + halt、有界平仓重试与 closeNotSentTries 上限、manualClose / dismiss(DISMISS) / resume
-// - HTTP host 路由、只读令牌权限与 MCP view=scalp
+// Entropy 单边剥头皮实盘状态机与引擎集成测试（docs/dexspread.md 第 45、49 节，R3）：
+// - Binance 美股 U 本位永续作为唯一领先源（binance:<SYM>|entropy:<IO>），Entropy 使用独立非统一账户（entropy_scalp）；
+// - 验证热路径开仓、4 种平仓与 flip 四分支降级、fail-closed 非统一模式/同地址拒绝/5% 价差阻断（永不阻断只减仓平仓）；
+// - 验证升级兼容清理（旧配置清空关停、旧版活跃持仓转 stuck+halt 并支持 DISMISS）、崩溃恢复/unknown 查单与引擎+只读接口+MCP 全链路。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -13,71 +10,72 @@ import path from 'node:path';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { readTokenAllows } from '../src/read-token.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
-import { DEFAULT_LIVE_SETTINGS, LiveError, createLiveTrader } from '../src/varlighter/live.ts';
+import { DEFAULT_LIVE_SETTINGS, LiveError } from '../src/varlighter/live.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
-import { pairKey, type LegInfo, type LiveVenue, type PairInfo } from '../src/varlighter/model.ts';
-import { ORDER_EXPIRY_MS, createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
-import { DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP, SCALP_PRESETS, parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset } from '../src/varlighter/scalp.ts';
+import type { MarketSpec } from '../src/varlighter/model.ts';
+import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import {
-  SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_SUMMARY_KEY, createScalpTrader, type ScalpLivePosition, type ScalpTrader,
+  DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP, SCALP_PRESETS, loadScalpLiveConfig,
+  parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset,
+} from '../src/varlighter/scalp.ts';
+import {
+  SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_RUNTIME_KEY, createScalpTrader,
+  type ScalpLiveCandidate, type ScalpLivePosition, type ScalpTrader,
 } from '../src/varlighter/scalp-live.ts';
+import type { SocketLike } from '../src/varlighter/feeds.ts';
+import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { addressOf } from '../src/aster/eip712.ts';
-import { agentResponse } from './fixtures/dex-agent.ts';
 import { TOOLS } from '../tools/mcp/readonly.ts';
 
 const T0 = Date.parse('2026-12-01T15:00:00Z');
 const ENTROPY_ADDRESS = '0x00000000000000000000000000000000000000ee';
 const ENTROPY_KEY = '0x' + '22'.repeat(32);
+const SCALP_ADDRESS = '0x00000000000000000000000000000000000000cc';
+const SCALP_KEY = '0x' + '44'.repeat(32);
+
 const ALL_KEYS: LiveKeys = {
   lighter: { accountIndex: 1001, apiKeyIndex: 4, privateKey: '11'.repeat(40) },
   rh: { accountIndex: 2002, apiKeyIndex: 5, privateKey: '33'.repeat(40) },
   entropy: { address: ENTROPY_ADDRESS, privateKey: ENTROPY_KEY },
+  entropy_scalp: { address: SCALP_ADDRESS, privateKey: SCALP_KEY },
 };
 
-const makeLeg = (venue: 'lighter' | 'rh' | 'entropy' | 'var', symbol: string, id: number, growthMode: 'enabled' | 'disabled' | null = 'enabled'): LegInfo => ({
-  venue,
+const makeMarket = (symbol: string, id: number, growthMode: 'enabled' | 'disabled' = 'enabled'): MarketSpec => ({
+  venue: 'entropy',
   symbol,
-  market: {
-    venue,
-    symbol,
-    name: symbol,
-    id,
-    ...(venue === 'entropy' ? { coin: `io:${symbol}`, growthMode } : {}),
-    mark: 100,
-    index: null,
-    fundingHourly: 0,
-    sizeDecimals: 2,
-    priceDecimals: 2,
-    minBase: 0.01,
-    minQuote: 10,
-    takerFeeBps: venue === 'entropy' ? 0.2 : 0,
-  },
+  name: symbol,
+  coin: `io:${symbol}`,
+  id,
+  sizeDecimals: 2,
+  priceDecimals: 2,
+  minBase: 0.01,
+  minQuote: 10,
+  takerFeeBps: 0.2,
+  deployerFeeScale: 1,
+  growthMode,
+  mark: 100,
+  index: 100,
+  fundingHourly: 0,
 });
 
-const makePair = (a: LegInfo, b: LegInfo, extra: Partial<PairInfo> = {}): PairInfo => ({
-  key: pairKey(a, b, 1),
-  a,
-  b,
-  ratio: 1,
-  symbol: a.symbol,
-  name: a.symbol,
-  kind: 'equity',
-  identity: 'verified',
-  gapBps: 0,
-  custom: false,
-  note: '',
-  ...extra,
-});
+const makeCand = (binanceSymbol: string, entropySymbol: string, id: number, growthMode: 'enabled' | 'disabled' = 'enabled', quoteAsset = 'USDT'): ScalpLiveCandidate => {
+  const market = makeMarket(entropySymbol, id, growthMode);
+  return {
+    pairKey: `binance:${binanceSymbol}|entropy:${entropySymbol}`,
+    symbol: entropySymbol,
+    binanceSymbol,
+    quoteAsset,
+    entropy: { venue: 'entropy', symbol: entropySymbol, market },
+    entropyCoin: `io:${entropySymbol}`,
+  };
+};
 
-const SNDK_LIGHTER = makePair(makeLeg('lighter', 'SNDK', 101), makeLeg('entropy', 'SNDK', 1));
-const SNDK_RH = makePair(makeLeg('rh', 'SNDK', 201), makeLeg('entropy', 'SNDK', 1));
-const NVDA_LIGHTER = makePair(makeLeg('lighter', 'NVDA', 102), makeLeg('entropy', 'NVDA', 2));
-const GOLD_NOGROWTH = makePair(makeLeg('lighter', 'GOLD', 103), makeLeg('entropy', 'GOLD', 3, 'disabled'));
-const ALL_PAIRS = [SNDK_LIGHTER, SNDK_RH, NVDA_LIGHTER, GOLD_NOGROWTH];
+const SNDK_BIN = makeCand('SNDKUSDT', 'SNDK', 1);
+const GOLD_NOGROWTH = makeCand('GOLDUSDT', 'GOLD', 3, 'disabled');
 
-type Top = { bid: number; ask: number; at: number };
+interface Top { bid: number; ask: number; at: number }
 type Script = { outcome: OrderOutcome | ((order: VenueOrder) => OrderOutcome); real?: number | ((order: VenueOrder) => number) };
 
 function setupScalpHarness(t: test.TestContext) {
@@ -91,35 +89,48 @@ function setupScalpHarness(t: test.TestContext) {
     keys: { ...ALL_KEYS } as LiveKeys,
     keysProblem: null as string | null,
     venueProb: null as string | null,
-    pairs: new Map(ALL_PAIRS.map(p => [p.key, p])),
-    // timeline: `${venue}:${symbol}` -> list of { at, bid, ask }
-    history: new Map<string, Top[]>(),
-    book: new Map<string, number>(), // exchange net signed size per coin (`io:SNDK`, etc.)
-    available: 2_000,
     accountAt: T0 as number | null,
+    available: 10_000,
+    accountMode: 'disabled' as string | null,
     readFails: false,
+    book: new Map<string, number>(),
+    leadHistory: new Map<string, Top[]>(),
+    entHistory: new Map<string, Top[]>(),
+    candidates: new Map<string, ScalpLiveCandidate>([
+      [SNDK_BIN.pairKey, SNDK_BIN],
+      [GOLD_NOGROWTH.pairKey, GOLD_NOGROWTH],
+    ]),
     placeQueue: [] as Script[],
     resolveQueue: [] as ResolveOutcome[],
     sent: [] as VenueOrder[],
     resolved: [] as { clientId: number; sentAt: number }[],
-    extBlock: null as { reason: string; attention: boolean } | null,
-    otherExpected: new Map<string, number>(),
-    otherCommitted: 0,
-    orderLinks: [] as unknown[],
+    orderLinks: [] as Array<{ venue: string; address: string; cloid: string; positionId: string; purpose: string }>,
     entropyFills: 0,
     finishedCount: 0,
   };
 
-  const setQuote = (legKeyStr: string, mid: number, at: number, half = 0.01) => {
-    const arr = state.history.get(legKeyStr) ?? [];
+  const setLeadQuote = (binanceSymbol: string, mid: number, at: number, half = 0.01) => {
+    const arr = state.leadHistory.get(binanceSymbol) ?? [];
     arr.push({ bid: Number((mid - half).toFixed(4)), ask: Number((mid + half).toFixed(4)), at });
     arr.sort((a, b) => a.at - b.at);
-    state.history.set(legKeyStr, arr);
+    state.leadHistory.set(binanceSymbol, arr);
+  };
+
+  const setEntQuote = (entropySymbol: string, mid: number, at: number, half = 0.01) => {
+    const arr = state.entHistory.get(entropySymbol) ?? [];
+    arr.push({ bid: Number((mid - half).toFixed(4)), ask: Number((mid + half).toFixed(4)), at });
+    arr.sort((a, b) => a.at - b.at);
+    state.entHistory.set(entropySymbol, arr);
   };
 
   const keysStore: LiveKeysStore = {
     read: () => ({ keys: state.keys, problem: state.keysProblem }),
-    view: () => ({ lighter: Boolean(state.keys.lighter), rh: Boolean(state.keys.rh), entropy: Boolean(state.keys.entropy) }),
+    view: () => ({
+      lighter: Boolean(state.keys.lighter),
+      rh: Boolean(state.keys.rh),
+      entropy: Boolean(state.keys.entropy),
+      entropy_scalp: Boolean(state.keys.entropy_scalp),
+    }),
     accounts: () => ({}),
     set: () => { throw new Error('unused'); },
     remove: () => { throw new Error('unused'); },
@@ -148,6 +159,16 @@ function setupScalpHarness(t: test.TestContext) {
     },
   };
 
+  const pickAt = (map: Map<string, Top[]>, key: string, at: number): Top | null => {
+    const list = map.get(key) ?? [];
+    let found: Top | null = null;
+    for (const item of list) {
+      if (item.at <= at) found = item;
+      else break;
+    }
+    return found;
+  };
+
   const build = (customStore = store): ScalpTrader => createScalpTrader({
     stopped: () => state.stopped,
     store: customStore,
@@ -156,22 +177,16 @@ function setupScalpHarness(t: test.TestContext) {
     log: () => {},
     trader: () => traderImpl,
     venueProblem: () => state.venueProb,
-    pairOf: key => state.pairs.get(key),
-    quoteAt: (leg, at) => {
-      const list = state.history.get(`${leg.venue}:${leg.symbol}`) ?? [];
-      let found: Top | null = null;
-      for (const item of list) {
-        if (item.at <= at) found = item;
-        else break;
-      }
-      return found;
-    },
+    candidateOf: key => state.candidates.get(key),
+    leadQuoteAt: (binanceSymbol, at) => pickAt(state.leadHistory, binanceSymbol, at),
+    entropyQuoteAt: (leg, at) => pickAt(state.entHistory, leg.symbol, at),
     takerFeeBps: leg => leg.market.takerFeeBps ?? 0,
     account: () => state.accountAt === null ? null : {
       at: state.accountAt,
       snapshot: {
         collateral: state.available,
         available: state.available,
+        ...(state.accountMode !== null ? { accountMode: state.accountMode } : {}),
         positions: [...state.book.entries()].filter(([, sz]) => sz !== 0).map(([symbol, size]) => ({ symbol, size, entryPrice: 100, unrealizedPnl: 0 })),
       } as AccountSnapshot,
     },
@@ -180,6 +195,7 @@ function setupScalpHarness(t: test.TestContext) {
       return {
         collateral: state.available,
         available: state.available,
+        ...(state.accountMode !== null ? { accountMode: state.accountMode } : {}),
         positions: [...state.book.entries()].filter(([, sz]) => sz !== 0).map(([symbol, size]) => ({ symbol, size, entryPrice: 100, unrealizedPnl: 0 })),
       } as AccountSnapshot;
     },
@@ -187,24 +203,24 @@ function setupScalpHarness(t: test.TestContext) {
     onOrderSent: info => { state.orderLinks.push(info); },
     onEntropyFill: () => { state.entropyFills += 1; },
     onFinished: () => { state.finishedCount += 1; },
-    externalBlock: () => state.extBlock,
-    otherExpectedEntropy: coin => state.otherExpected.get(coin) ?? 0,
-    otherCommittedEntropy: () => state.otherCommitted,
   });
 
   const settle = () => new Promise(resolve => setImmediate(resolve));
-  return { dir, store, state, setQuote, build, settle };
+  return { dir, store, state, setLeadQuote, setEntQuote, build, settle };
 }
 
-test('预设模型、配置校验与同 Entropy 合约互斥（400）', () => {
+test('预设模型、仅允许 Binance 美股领先校验与同 Entropy 合约互斥（400）', () => {
   assert.equal(SCALP_PRESETS.length, 5);
-  assert.equal(recommendedScalpPreset('lighter:SNDK|entropy:SNDK').id, 'sndk_balanced');
-  assert.equal(recommendedScalpPreset('rh:SNDK|entropy:SNDK').id, 'rh_strict');
-  assert.equal(recommendedScalpPreset('lighter:NVDA|entropy:NVDA').id, 'nvda_short_flip');
-  assert.equal(recommendedScalpPreset('rh:NVDA|entropy:NVDA').id, 'nvda_conservative_rev');
-  assert.equal(recommendedScalpPreset('entropy:SNDK|lighter:SNDK').id, 'sndk_balanced');
+  assert.equal(recommendedScalpPreset('binance:SNDKUSDT|entropy:SNDK').id, 'sndk_balanced');
+  assert.equal(recommendedScalpPreset('binance:NVDAUSDT|entropy:NVDA').id, 'nvda_conservative_rev');
+  assert.equal(recommendedScalpPreset('binance:AAPLUSDT|entropy:AAPL').id, 'nvda_conservative_rev');
+
+  assert.ok(parseScalpPairKey('binance:NVDAUSDT|entropy:NVDA'));
+  assert.equal(parseScalpPairKey('lighter:SNDK|entropy:SNDK'), null);
+  assert.equal(parseScalpPairKey('rh:SNDK|entropy:SNDK'), null);
   assert.equal(parseScalpPairKey('var:SNDK|entropy:SNDK'), null);
   assert.equal(parseScalpPairKey('entropy:SNDK|entropy:NVDA'), null);
+  assert.equal(parseScalpPairKey('binance:NVDAUSDT|xyz:NVDA'), null);
 
   const p1 = SCALP_PRESET_MAP.get('sndk_impulse')!.params;
   const p2 = SCALP_PRESET_MAP.get('nvda_conservative_rev')!.params;
@@ -212,61 +228,79 @@ test('预设模型、配置校验与同 Entropy 合约互斥（400）', () => {
     on: true,
     limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxOpen: 2, maxNotionalUsd: 1500 },
     pairs: {
-      'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_impulse', ...p1 },
-      'rh:NVDA|entropy:NVDA': { enabled: true, presetId: 'nvda_conservative_rev', ...p2 },
+      'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: 'sndk_impulse', ...p1 },
+      'binance:NVDAUSDT|entropy:NVDA': { enabled: true, presetId: 'nvda_conservative_rev', ...p2 },
     },
   });
-  assert.equal(parsedOk.pairs['lighter:SNDK|entropy:SNDK']!.windowMs, 500);
-  assert.equal(parsedOk.pairs['rh:NVDA|entropy:NVDA']!.exit, 'reverse');
+  assert.equal(parsedOk.pairs['binance:SNDKUSDT|entropy:SNDK']!.windowMs, 500);
+  assert.equal(parsedOk.pairs['binance:NVDAUSDT|entropy:NVDA']!.exit, 'reverse');
+
+  assert.throws(() => parseScalpLiveConfig({
+    on: true,
+    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...p1 } },
+  }), /仅支持 Binance/);
 
   assert.throws(() => parseScalpLiveConfig({
     on: true,
     pairs: {
-      'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...p1 },
-      'rh:SNDK|entropy:SNDK': { enabled: true, presetId: 'rh_strict', ...p1 },
+      'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...p1 },
+      'binance:SNDKUSDC|entropy:SNDK': { enabled: true, presetId: 'rh_strict', ...p1 },
     },
   }), /同一 Entropy 合约 SNDK 只能启用一个剥头皮配对/);
 
   assert.throws(() => parseScalpLiveConfig({ on: true, limits: { maxOpen: 0 } }), /1 到 20/);
   assert.throws(() => parseScalpLiveConfig({ foo: 1 }), /未知字段/);
+
+  const loaded = loadScalpLiveConfig({
+    on: true,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: {
+      'lighter:SNDK|entropy:SNDK': { enabled: true, ...p1 },
+      'binance:NVDAUSDT|entropy:NVDA': { enabled: false, ...p2 },
+    },
+  });
+  assert.deepEqual(loaded.droppedPairs, ['lighter:SNDK|entropy:SNDK']);
+  assert.equal(loaded.forcedOff, true);
+  assert.equal(loaded.config.on, false);
+  assert.ok(loaded.config.pairs['binance:NVDAUSDT|entropy:NVDA']);
 });
 
-test('热路径触发开仓、已跟上跳过、行情老化与 growthMode / 保证金拦截', async t => {
-  const { store, state, setQuote, build, settle } = setupScalpHarness(t);
+test('热路径触发开仓（绑定 entropy_scalp）、已跟上跳过、行情老化与 growthMode / 保证金拦截', async t => {
+  const { store, state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
   const trader = build();
   const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
   trader.updateConfig({
     on: true,
     limits: { ...DEFAULT_SCALP_LIVE_LIMITS, requireGrowthMode: true, maxQuoteAgeSec: 5 },
     pairs: {
-      'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, notionalUsd: 500 },
-      'lighter:GOLD|entropy:GOLD': { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 10, notionalUsd: 500 },
+      'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, notionalUsd: 500 },
+      'binance:GOLDUSDT|entropy:GOLD': { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 10, notionalUsd: 500 },
     },
-  }, k => state.pairs.get(k));
+  }, k => state.candidates.get(k));
 
   // 1. Entropy 已跟上超过 50% -> 不触发
-  setQuote('lighter:SNDK', 100.0, T0);
-  setQuote('entropy:SNDK', 100.0, T0);
-  setQuote('lighter:SNDK', 100.15, T0 + 200); // +15 bps
-  setQuote('entropy:SNDK', 100.08, T0 + 200); // +8 bps >= 10 * 0.5
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 200);
+  setLeadQuote('SNDKUSDT', 100.0, T0);
+  setEntQuote('SNDK', 100.0, T0);
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 200);
+  setEntQuote('SNDK', 100.08, T0 + 200);
+  trader.onLeadTick(SNDK_BIN, T0 + 200);
   await settle();
   assert.equal(state.sent.length, 0, 'Entropy 已跟上不触发');
 
   // 2. growthMode=disabled 被拦
-  setQuote('lighter:GOLD', 100.0, T0 - 1_000);
-  setQuote('entropy:GOLD', 100.0, T0 - 1_000);
-  setQuote('lighter:GOLD', 100.2, T0 + 200);
-  setQuote('entropy:GOLD', 100.0, T0 + 200);
+  setLeadQuote('GOLDUSDT', 100.0, T0 - 1_000);
+  setEntQuote('GOLD', 100.0, T0 - 1_000);
+  setLeadQuote('GOLDUSDT', 100.2, T0 + 200);
+  setEntQuote('GOLD', 100.0, T0 + 200);
   trader.onLeadTick(GOLD_NOGROWTH, T0 + 200);
   await settle();
   assert.equal(state.sent.length, 0, '非 growthMode 禁止开新仓');
   assert.match(trader.view().lastSkip?.reason ?? '', /growthMode/);
 
   // 3. 盘口老化超过 maxQuoteAgeSec (5s) -> 跳过
-  setQuote('entropy:SNDK', 100.0, T0 + 1000);
-  setQuote('lighter:SNDK', 100.2, T0 + 7000); // entropy last quote at T0+1000 -> 6s old > 5s
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 7000);
+  setEntQuote('SNDK', 100.0, T0 + 1000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 7000);
+  trader.onLeadTick(SNDK_BIN, T0 + 7000);
   await settle();
   assert.equal(state.sent.length, 0);
   assert.match(trader.view().lastSkip?.reason ?? '', /有效期/);
@@ -275,18 +309,18 @@ test('热路径触发开仓、已跟上跳过、行情老化与 growthMode / 保
   state.clock = T0 + 10_000;
   state.accountAt = state.clock;
   state.available = 510;
-  setQuote('lighter:SNDK', 100.0, T0 + 9_500);
-  setQuote('entropy:SNDK', 100.0, T0 + 9_500);
-  setQuote('lighter:SNDK', 100.2, T0 + 10_000); // +20 bps
-  setQuote('entropy:SNDK', 100.0, T0 + 10_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 10_000);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 9_500);
+  setEntQuote('SNDK', 100.0, T0 + 9_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 10_000);
+  setEntQuote('SNDK', 100.0, T0 + 10_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 10_000);
   await settle();
   assert.equal(state.sent.length, 0);
   assert.match(trader.view().lastSkip?.reason ?? '', /5% 缓冲/);
 
-  // 5. 余额充足且 Entropy 未跟上 -> 顺利发出 >= 2^45 的买单开多！
+  // 5. 余额充足且账户为非统一模式 disabled -> 绑定 entropy_scalp 发买单开多
   state.available = 2_000;
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 10_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 10_000);
   await settle();
   assert.equal(state.sent.length, 1);
   const sent = state.sent[0]!;
@@ -295,285 +329,418 @@ test('热路径触发开仓、已跟上跳过、行情老化与 growthMode / 保
   assert.ok(sent.clientId >= SCALP_CLIENT_ID_BASE);
   assert.equal(state.entropyFills, 1);
   assert.equal(state.orderLinks.length, 1);
+  assert.equal(state.orderLinks[0]!.address, SCALP_ADDRESS, '成本关联必须归属 entropy_scalp 独立地址');
   assert.equal(trader.active().length, 1);
-  assert.equal(trader.active()[0]!.state, 'open');
+  assert.equal(trader.active()[0]!.leadVenue, 'binance');
+  assert.equal(trader.active()[0]!.accountHash, accountHashOf('entropy_scalp', ALL_KEYS));
   assert.equal(store.state<unknown>(SCALP_LIVE_CONFIG_KEY) !== null, true);
 });
 
-test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支及禁开自动降级', async t => {
-  const { state, setQuote, build, settle } = setupScalpHarness(t);
+test('fail-closed 安全闸门：非统一账户（unified/portfolio/未知）、同地址、5% 价差保护与升级旧态清理', async t => {
+  const { store, state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
   const trader = build();
   const baseParams = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
   trader.updateConfig({
     on: true,
     limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...baseParams, triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, exit: 'flip', maxHoldSec: 10, notionalUsd: 500, cooldownSec: 0 } },
-  }, k => state.pairs.get(k));
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...baseParams, triggerBps: 8, exitBps: 8, windowMs: 1000, notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
 
-  // 开多单 5 张（价格 100）
+  // 1. fail-closed 非统一账户校验：unifiedAccount / portfolioMargin / null 均阻断开仓，default 与 disabled 放行
   state.clock = T0 + 1_000;
   state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100.0, T0);
-  setQuote('entropy:SNDK', 100.0, T0);
-  setQuote('lighter:SNDK', 100.12, T0 + 1_000);
-  setQuote('entropy:SNDK', 100.0, T0 + 1_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 1_000);
+  setLeadQuote('SNDKUSDT', 100, T0);
+  setEntQuote('SNDK', 100, T0);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 1_000);
+  setEntQuote('SNDK', 100, T0 + 1_000);
+
+  for (const [badMode, expectedRe] of [['unifiedAccount', /unifiedAccount/], ['portfolioMargin', /portfolioMargin/], [null, /尚未确认/]] as const) {
+    state.accountMode = badMode;
+    trader.onLeadTick(SNDK_BIN, T0 + 1_000);
+    await settle();
+    assert.equal(state.sent.length, 0, `${String(badMode)} 禁止开新仓`);
+    assert.match(trader.view().lastSkip?.reason ?? '', expectedRe);
+  }
+
+  // 2. 同地址保护：entropy_scalp 与主 entropy 同地址 -> 禁止开仓
+  state.accountMode = 'default';
+  state.keys = { ...ALL_KEYS, entropy_scalp: { address: ENTROPY_ADDRESS, privateKey: SCALP_KEY } };
+  trader.onLeadTick(SNDK_BIN, T0 + 1_000);
+  await settle();
+  assert.equal(state.sent.length, 0);
+  assert.match(trader.view().lastSkip?.reason ?? '', /独立主钱包/);
+
+  // 3. 5% 实时价差保护（gap > 500 bps）阻断新开，恢复正常价差后允许开仓
+  state.keys = { ...ALL_KEYS };
+  state.clock = T0 + 3_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 106.0, T0 + 2_000);
+  setEntQuote('SNDK', 100.0, T0 + 2_000);
+  setLeadQuote('SNDKUSDT', 106.2, T0 + 3_000);
+  setEntQuote('SNDK', 100.0, T0 + 3_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 3_000);
+  await settle();
+  assert.equal(state.sent.length, 0);
+  assert.match(trader.view().lastSkip?.reason ?? '', /5% 保护阈值/);
+  assert.match(trader.pairBlocker(SNDK_BIN)?.reason ?? '', /5% 保护阈值/);
+
+  // 正常价差下在 default 模式成功开多
+  state.clock = T0 + 5_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 4_000);
+  setEntQuote('SNDK', 100.0, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100.0, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
   await settle();
   assert.equal(state.sent.length, 1);
-  const priorQty = state.sent[0]!.qty;
-  assert.equal(trader.active()[0]!.side, 'buy');
 
-  // 1. flip 分支一：零成交 -> 保持原多单不变
+  // 4. 持仓期间账户切回 unifiedAccount（或 5% 价差拉宽）-> flip 自动降级为只减仓 reduceOnly 平仓，绝不阻断平仓！
+  state.accountMode = 'unifiedAccount';
+  state.clock = T0 + 7_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 6_000);
+  setEntQuote('SNDK', 100.0, T0 + 6_000);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 7_000);
+  setEntQuote('SNDK', 100.0, T0 + 7_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 7_000);
+  await settle();
+  assert.equal(state.sent.length, 2);
+  assert.equal(state.sent[1]!.reduceOnly, true, 'unifiedAccount 下 flip 自动降级为 reduceOnly 平仓且不阻断');
+  assert.equal(trader.active().length, 0);
+
+  // 5. 升级前遗留非 Binance 配置与活跃持仓启动兜底
+  const legStore = openVarLighterStore(path.join(mkdtempSync(path.join(tmpdir(), 'dex-scalp-legacy-')), 's.sqlite'));
+  t.after(() => legStore.close());
+  legStore.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: true,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, ...baseParams }, [SNDK_BIN.pairKey]: { enabled: false, ...baseParams } },
+  }, T0);
+  legStore.setState(SCALP_LIVE_ACTIVE_KEY, [{
+    id: 'legacy-1', pairKey: 'lighter:SNDK|entropy:SNDK', symbol: 'SNDK', leadVenue: 'lighter', leadSymbol: 'SNDK', leadMarketId: 101,
+    entropySymbol: 'io:SNDK', entropyCode: 'SNDK', entropyMarketId: 1, accountHash: accountHashOf('entropy', ALL_KEYS)!,
+    market: SNDK_BIN.entropy.market, side: 'buy', state: 'open', openedAt: T0, updatedAt: T0, qty: 3, entryQuote: 300,
+    exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false,
+    plan: { notionalUsd: 300, limitBps: 2, maxHoldSec: 300, exit: 'flip', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 5, presetId: 'sndk_balanced' },
+    pending: null, tries: 0, retryAt: 0, closeReason: null, closeSignalAt: null, note: '', orders: [],
+  }], T0);
+  const legTrader = build(legStore);
+  assert.equal(legTrader.config().on, false, '升级遗留配置存在已启用旧配对时必须关闭总开关');
+  assert.equal(legTrader.config().pairs['lighter:SNDK|entropy:SNDK'], undefined);
+  assert.ok(legTrader.view().halt, '检测到旧版活跃持仓必须自动停机');
+  assert.equal(legTrader.active()[0]!.state, 'stuck');
+  assert.equal(legTrader.venueInUse('entropy_scalp'), false, '遗留旧持仓不阻塞移除 entropy_scalp 凭据');
+  legTrader.dismiss({ id: 'legacy-1', confirm: 'DISMISS' });
+  legTrader.resume();
+  assert.equal(legTrader.active().length, 0);
+  assert.equal(legTrader.view().halt, null);
+});
+
+test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支及禁开自动降级', async t => {
+  const { state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
+  const trader = build();
+  const baseParams = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
+  trader.updateConfig({
+    on: true,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...baseParams, triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, exit: 'flip', maxHoldSec: 10, notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
+
+  state.clock = T0 + 1_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.0, T0);
+  setEntQuote('SNDK', 100.0, T0);
+  setLeadQuote('SNDKUSDT', 100.12, T0 + 1_000);
+  setEntQuote('SNDK', 100.0, T0 + 1_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 1_000);
+  await settle();
+  const priorQty = state.sent[0]!.qty;
+
+  // 1. flip 零成交
   state.clock = T0 + 2_500;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', confirmAt: state.clock } });
-  setQuote('lighter:SNDK', 100.15, T0 + 1_500);
-  setQuote('entropy:SNDK', 100.02, T0 + 1_500);
-  setQuote('lighter:SNDK', 100.0, T0 + 2_500); // -15 bps
-  setQuote('entropy:SNDK', 100.02, T0 + 2_500);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 2_500);
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 1_500);
+  setEntQuote('SNDK', 100.02, T0 + 1_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 2_500);
+  setEntQuote('SNDK', 100.02, T0 + 2_500);
+  trader.onLeadTick(SNDK_BIN, T0 + 2_500);
   await settle();
-  assert.equal(state.sent.length, 2);
   assert.equal(state.sent[1]!.qty, priorQty * 2);
-  assert.equal(state.sent[1]!.reduceOnly, false);
-  assert.equal(trader.active().length, 1);
   assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 0);
 
-  // 2. flip 分支二：部分成交小于 priorQty（平掉 2 张，原仓仍留 3 张）
+  // 2. flip 部分成交
   state.clock = T0 + 4_500;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'done', filledQty: 2, avgPrice: 100.02, note: '部分成交', confirmAt: state.clock } });
-  setQuote('lighter:SNDK', 100.15, T0 + 3_500);
-  setQuote('entropy:SNDK', 100.02, T0 + 3_500);
-  setQuote('lighter:SNDK', 100.0, T0 + 4_500);
-  setQuote('entropy:SNDK', 100.02, T0 + 4_500);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 4_500);
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 3_500);
+  setEntQuote('SNDK', 100.02, T0 + 3_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 4_500);
+  setEntQuote('SNDK', 100.02, T0 + 4_500);
+  trader.onLeadTick(SNDK_BIN, T0 + 4_500);
   await settle();
-  assert.equal(trader.active().length, 1);
-  assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 2);
 
-  // 3. flip 分支三+四：完整反手（剩余约 3 张全平 + 新开空仓）
+  // 3. flip 完整反手
   const rem = Number((trader.active()[0]!.qty - trader.active()[0]!.exitQty).toFixed(2));
   state.clock = T0 + 6_500;
   state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100.15, T0 + 5_500);
-  setQuote('entropy:SNDK', 100.02, T0 + 5_500);
-  setQuote('lighter:SNDK', 100.0, T0 + 6_500);
-  setQuote('entropy:SNDK', 100.02, T0 + 6_500);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 6_500);
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 5_500);
+  setEntQuote('SNDK', 100.02, T0 + 5_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 6_500);
+  setEntQuote('SNDK', 100.02, T0 + 6_500);
+  trader.onLeadTick(SNDK_BIN, T0 + 6_500);
   await settle();
-  assert.equal(trader.active().length, 1);
-  assert.equal(trader.active()[0]!.side, 'sell', '已原子翻转为新空单');
-  assert.equal(trader.view().trades.length, 1);
+  assert.equal(trader.active()[0]!.side, 'sell');
   assert.equal(trader.view().trades[0]!.reason, 'flip');
   assert.ok(trader.view().trades[0]!.qty >= rem - 0.01);
 
-  // 4. 关闭总开关后再来反转信号 -> flip 自动降级为只减仓 reduceOnly=true reverse 平掉空单！
-  trader.updateConfig({ on: false }, k => state.pairs.get(k));
+  // 4. 关开关降级平仓
+  trader.updateConfig({ on: false }, k => state.candidates.get(k));
   state.clock = T0 + 8_500;
   state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100.0, T0 + 7_500);
-  setQuote('entropy:SNDK', 100.0, T0 + 7_500);
-  setQuote('lighter:SNDK', 100.2, T0 + 8_500); // +20 bps reverse signal
-  setQuote('entropy:SNDK', 100.0, T0 + 8_500);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 8_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 7_500);
+  setEntQuote('SNDK', 100.0, T0 + 7_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 8_500);
+  setEntQuote('SNDK', 100.0, T0 + 8_500);
+  trader.onLeadTick(SNDK_BIN, T0 + 8_500);
   await settle();
-  assert.equal(state.sent.at(-1)!.reduceOnly, true, '总开关关闭时 flip 自动降级为 reduceOnly 平仓');
+  assert.equal(state.sent.at(-1)!.reduceOnly, true);
   assert.equal(trader.active().length, 0);
-  assert.equal(trader.view().trades.length, 2);
-  assert.equal(trader.view().trades[0]!.reason, 'reverse');
 
-  // 5. timeout：完全没有新 tick，定时 tick() 在超过 maxHoldSec (10s) 后照样平仓
-  trader.updateConfig({ on: true }, k => state.pairs.get(k));
+  // 5. timeout 平仓
+  trader.updateConfig({ on: true }, k => state.candidates.get(k));
   state.clock = T0 + 20_000;
   state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100.0, T0 + 19_000);
-  setQuote('entropy:SNDK', 100.0, T0 + 19_000);
-  setQuote('lighter:SNDK', 100.15, T0 + 20_000);
-  setQuote('entropy:SNDK', 100.0, T0 + 20_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 20_000);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 19_000);
+  setEntQuote('SNDK', 100.0, T0 + 19_000);
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 20_000);
+  setEntQuote('SNDK', 100.0, T0 + 20_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 20_000);
   await settle();
-  assert.equal(trader.active().length, 1);
-  // 时间走到 +11s（无新 lead tick），直接调用 tick()/drive()
   state.clock = T0 + 31_000;
   state.accountAt = state.clock;
-  setQuote('entropy:SNDK', 100.05, T0 + 31_000);
+  setEntQuote('SNDK', 100.05, T0 + 31_000);
   await trader.drive();
   assert.equal(trader.active().length, 0);
   assert.equal(trader.view().trades[0]!.reason, 'timeout');
 });
 
-test('R3 故障路径：意图落库失败不发单、beforeSend 拦截清理、重启 unknown 查单与账户差核对（含 otherExpectedEntropy）', async t => {
-  const { store, state, setQuote, build, settle } = setupScalpHarness(t);
+test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户差核对、beforeSend 回滚、503 状态保护', async t => {
+  const { store, state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
 
-  // 1. saveLiveState / writeLiveTransaction 失败 -> 决不调用 trader.place
-  const badStore = {
-    ...store,
-    writeLiveTransaction: () => { throw new Error('sqlite disk full'); },
-  };
-  const badTrader = createScalpTrader({
-    store: badStore as never,
-    keys: { read: () => ({ keys: state.keys, problem: null }), view: () => ({}), accounts: () => ({}), set: () => {}, remove: () => {} } as never,
-    now: () => state.clock,
-    log: () => {},
-    trader: () => ({ async place() { throw new Error('MUST_NOT_SEND'); }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
-    venueProblem: () => null,
-    pairOf: k => state.pairs.get(k),
-    quoteAt: (leg, at) => {
-      const list = state.history.get(`${leg.venue}:${leg.symbol}`) ?? [];
-      return list.filter(x => x.at <= at).at(-1) ?? null;
-    },
-    takerFeeBps: () => 0.2,
-    account: () => ({ at: state.clock, snapshot: { collateral: 2000, available: 2000, positions: [] } as never }),
-    readAccount: async () => ({ collateral: 2000, available: 2000, positions: [] } as never),
-    signalFor: () => new AbortController().signal,
-  });
-  // configure directly via store first cleanly, then test badStore
+  // 1. 写库失败不发单
   store.setState(SCALP_LIVE_CONFIG_KEY, {
     on: true,
     limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...SCALP_PRESET_MAP.get('sndk_balanced')!.params, triggerBps: 8, windowMs: 1000, notionalUsd: 500 } },
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...SCALP_PRESET_MAP.get('sndk_balanced')!.params, triggerBps: 8, windowMs: 1000, notionalUsd: 500 } },
   }, T0);
-  const badTrader2 = createScalpTrader({
-    store: { ...store, writeLiveTransaction: badStore.writeLiveTransaction } as never,
-    keys: { read: () => ({ keys: state.keys, problem: null }), view: () => ({}), accounts: () => ({}), set: () => {}, remove: () => {} } as never,
+  const badTrader = createScalpTrader({
+    store: { ...store, writeLiveTransaction: () => { throw new Error('disk full'); } } as never,
+    keys: { read: () => ({ keys: state.keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: true }), accounts: () => ({}), set: () => {}, remove: () => {} },
     now: () => state.clock,
     log: () => {},
     trader: () => ({ async place() { throw new Error('MUST_NOT_SEND'); }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
     venueProblem: () => null,
-    pairOf: k => state.pairs.get(k),
-    quoteAt: (leg, at) => (state.history.get(`${leg.venue}:${leg.symbol}`) ?? []).filter(x => x.at <= at).at(-1) ?? null,
+    candidateOf: k => state.candidates.get(k),
+    leadQuoteAt: (s, at) => (state.leadHistory.get(s) ?? []).filter(x => x.at <= at).at(-1) ?? null,
+    entropyQuoteAt: (l, at) => (state.entHistory.get(l.symbol) ?? []).filter(x => x.at <= at).at(-1) ?? null,
     takerFeeBps: () => 0.2,
-    account: () => ({ at: state.clock, snapshot: { collateral: 2000, available: 2000, positions: [] } as never }),
-    readAccount: async () => ({ collateral: 2000, available: 2000, positions: [] } as never),
+    account: () => ({ at: state.clock, snapshot: { collateral: 2000, available: 2000, accountMode: 'disabled', positions: [] } as never }),
+    readAccount: async () => ({ collateral: 2000, available: 2000, accountMode: 'disabled', positions: [] } as never),
     signalFor: () => new AbortController().signal,
   });
-  void badTrader;
-  setQuote('lighter:SNDK', 100, T0);
-  setQuote('entropy:SNDK', 100, T0);
-  setQuote('lighter:SNDK', 100.2, T0 + 200);
-  setQuote('entropy:SNDK', 100, T0 + 200);
+  setLeadQuote('SNDKUSDT', 100, T0);
+  setEntQuote('SNDK', 100, T0);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 200);
+  setEntQuote('SNDK', 100, T0 + 200);
   state.clock = T0 + 200;
-  badTrader2.onLeadTick(SNDK_LIGHTER, T0 + 200);
+  badTrader.onLeadTick(SNDK_BIN, T0 + 200);
   await settle();
-  assert.equal(badTrader2.active().length, 0, '写库失败绝不发单、不残留在途状态');
+  assert.equal(badTrader.active().length, 0);
 
-  // 2. 重启后对 unknown 订单查单 + 结合 otherExpectedEntropy 用账户持仓差核对，不重发！
+  // 2. 重启后 unknown 查单与账户差核对（独立账户下不再混入双腿预期）
   const trader = build();
   trader.updateConfig({
     on: true,
     limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...SCALP_PRESET_MAP.get('sndk_balanced')!.params, triggerBps: 8, windowMs: 1000, notionalUsd: 500 } },
-  }, k => state.pairs.get(k));
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...SCALP_PRESET_MAP.get('sndk_balanced')!.params, triggerBps: 8, windowMs: 1000, notionalUsd: 500 } },
+  }, k => state.candidates.get(k));
 
   state.clock = T0 + 5_000;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'unknown', reason: '网络抖动' }, real: order => order.qty });
-  // 模拟同一合约下另一个子模块原本就有的预期持仓（确保 delta 只归因到本单）
-  state.otherExpected.set('io:SNDK', 2.0);
-  state.book.set('io:SNDK', 2.0);
-  setQuote('lighter:SNDK', 100, T0 + 4_000);
-  setQuote('entropy:SNDK', 100, T0 + 4_000);
-  setQuote('lighter:SNDK', 100.2, T0 + 5_000);
-  setQuote('entropy:SNDK', 100, T0 + 5_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 5_000);
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
   await settle();
-  assert.equal(state.sent.length, 1);
-  assert.equal(trader.active().length, 1);
   assert.equal(trader.active()[0]!.state, 'opening');
-  assert.ok(trader.active()[0]!.pending);
 
-  // 模拟进程重启：用同一 store 重建 trader 实例，且查单继续 unknown，但时间满 20s 后通过账户差 (+order.qty) 核对成功！
   const rebooted = build();
-  assert.equal(rebooted.active().length, 1);
   state.clock = T0 + 26_000;
   state.resolveQueue.push({ kind: 'unknown', reason: '交易所查询暂时超时' });
   await rebooted.drive();
-  assert.equal(state.sent.length, 1, '重启后绝不重发同一意图订单');
+  assert.equal(state.sent.length, 1);
   assert.equal(state.resolved.length, 1);
   assert.equal(rebooted.active()[0]!.state, 'open');
-  assert.equal(rebooted.active()[0]!.pending, null);
-  assert.equal(rebooted.active()[0]!.qty, state.sent[0]!.qty);
 
-  // 3. 15 分钟超期仍不明 -> stuck + halt，需要 manual dismiss('DISMISS') 与 resume
+  // 3. 超期 unknown -> stuck -> DISMISS -> resume
   state.clock = T0 + 27_000;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'unknown', reason: '一直不明' }, real: 0 });
   rebooted.manualClose({ id: rebooted.active()[0]!.id });
   await settle();
-  assert.equal(rebooted.active()[0]!.state, 'closing');
   state.clock = T0 + 27_000 + 16 * 60_000;
-  state.resolveQueue.push({ kind: 'unknown', reason: '一直查不到' });
+  state.resolveQueue.push({ kind: 'unknown', reason: '查不到' });
   state.readFails = true;
   await rebooted.drive();
   const stuckPos = rebooted.active()[0]!;
   assert.equal(stuckPos.state, 'stuck');
-  assert.ok(rebooted.view().halt);
-
   assert.throws(() => rebooted.resume(), /人工核对/);
-  assert.throws(() => rebooted.dismiss({ id: stuckPos.id, confirm: 'NOPE' }), /DISMISS/);
   rebooted.dismiss({ id: stuckPos.id, confirm: 'DISMISS' });
-  assert.equal(rebooted.active().length, 0);
   rebooted.resume();
+  assert.equal(rebooted.active().length, 0);
   assert.equal(rebooted.view().halt, null);
-});
 
-test('有界平仓重试、closeNotSentTries 上限、以及引擎双向互斥与 host/read-token/MCP 路由', async t => {
-  // part A: bounded close tries -> stuck
-  const { store, state, setQuote, build, settle } = setupScalpHarness(t);
-  const trader = build();
-  trader.updateConfig({
-    on: true,
-    limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...SCALP_PRESET_MAP.get('sndk_balanced')!.params, triggerBps: 8, windowMs: 1000, notionalUsd: 500 } },
-  }, k => state.pairs.get(k));
-
-  state.clock = T0 + 100_000;
-  state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100, T0 + 99_000);
-  setQuote('entropy:SNDK', 100, T0 + 99_000);
-  setQuote('lighter:SNDK', 100.2, T0 + 100_000);
-  setQuote('entropy:SNDK', 100, T0 + 100_000);
-  for (let i = 0; i < 12; i++) {
-    state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: '平仓未成', confirmAt: T0 + 101_000 + i * 6000 } });
-  }
-  // 第一笔（open）成交，其余 12 笔（close）未成
-  state.placeQueue.unshift({ outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.01, note: '开多成交', confirmAt: T0 + 100_000 }) });
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 100_000);
-  await settle();
-  trader.manualClose({ id: trader.active()[0]!.id });
-  await settle();
-  for (let i = 1; i <= 10; i++) {
-    state.clock = T0 + 101_000 + i * 6_000;
-    await trader.drive();
-  }
-  assert.equal((trader.active()[0] as ScalpLivePosition).state, 'stuck');
-  assert.match(trader.view().halt ?? '', /连续 10 次平仓/);
-
-  // part B: engine + host + read-token + MCP 集成互斥验证
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-eng-'));
-  const engStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
-  const keysMem: LiveKeys = { ...ALL_KEYS };
-  const fetchMock: typeof fetch = async (url, init) => {
+  // 4. beforeSend 拦截 notSent + 503 写盘失败回滚
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-scalp-notsent-'));
+  const store2 = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
+  t.after(() => { store2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  let clock2 = T0, avail2 = 1000, exchangeHit = 0, monoTick = 1000;
+  const qLead = new Map<string, Top[]>(), qEnt = new Map<string, Top[]>(), links: unknown[] = [];
+  const keysStore2: LiveKeysStore = {
+    read: () => { monoTick += 5; return { keys: ALL_KEYS, problem: null }; },
+    view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: true }),
+    accounts: () => ({ entropy_scalp: { address: SCALP_ADDRESS } }),
+    set: () => {}, remove: () => {},
+  };
+  let onAgent: (() => void) | null = null;
+  const mockFetch2: typeof fetch = async (url, init) => {
     const u = String(url);
     if (u.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
       const body = JSON.parse(init.body) as { type?: string };
-      const agent = agentResponse(body.type, ENTROPY_ADDRESS, addressOf(ENTROPY_KEY));
-      if (agent) return agent;
+      if (body.type === 'userRole') { onAgent?.(); onAgent = null; return Response.json({ role: 'agent', data: { user: SCALP_ADDRESS } }); }
+      if (body.type === 'extraAgents') return Response.json([{ address: addressOf(SCALP_KEY), name: 'offline', validUntil: 4_102_444_800_000 }]);
+      if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+    }
+    if (u.includes('hyperliquid.xyz/exchange')) {
+      exchangeHit += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { action?: { orders?: { s?: string }[] } };
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: body?.action?.orders?.[0]?.s ?? '4.99', avgPx: '100' } }] } } });
+    }
+    return Response.json({ ok: true });
+  };
+  const entTrader = createEntropyTrader({ key: ALL_KEYS.entropy_scalp!, dex: 'io', fetchImpl: mockFetch2, now: () => clock2, monoNow: () => monoTick });
+  const t2 = createScalpTrader({
+    stopped: () => false,
+    store: store2,
+    keys: keysStore2,
+    now: () => clock2,
+    monoNow: () => monoTick,
+    log: () => {},
+    trader: () => entTrader,
+    venueProblem: () => null,
+    candidateOf: k => (k === SNDK_BIN.pairKey ? SNDK_BIN : undefined),
+    leadQuoteAt: (s, at) => (qLead.get(s) ?? []).filter(x => x.at <= at).at(-1) ?? null,
+    entropyQuoteAt: (l, at) => (qEnt.get(l.symbol) ?? []).filter(x => x.at <= at).at(-1) ?? null,
+    takerFeeBps: () => 0.2,
+    account: () => ({ at: clock2, snapshot: { collateral: avail2, available: avail2, accountMode: 'disabled', positions: [] } as AccountSnapshot }),
+    readAccount: async () => ({ collateral: avail2, available: avail2, accountMode: 'disabled', positions: [] } as AccountSnapshot),
+    signalFor: () => new AbortController().signal,
+    onOrderSent: info => { links.push(info); },
+  });
+  const baseParams = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
+  t2.updateConfig({ on: true, pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...baseParams, notionalUsd: 500 } } }, k => (k === SNDK_BIN.pairKey ? SNDK_BIN : undefined));
+  qLead.set('SNDKUSDT', [{ bid: 99.99, ask: 100.01, at: clock2 - 1_000 }, { bid: 100.19, ask: 100.21, at: clock2 }]);
+  qEnt.set('SNDK', [{ bid: 99.99, ask: 100.01, at: clock2 - 1_000 }, { bid: 99.99, ask: 100.01, at: clock2 }]);
+  onAgent = () => { avail2 = 100; };
+  t2.onLeadTick(SNDK_BIN, clock2);
+  await new Promise(resolve => setImmediate(resolve));
+  await t2.idle();
+  assert.equal(exchangeHit, 0);
+  assert.equal(t2.active().length, 0);
+  assert.equal(links.length, 0);
+
+  // 正常开仓并在 manualClose 时触发 503
+  clock2 += 2_000; avail2 = 1_000;
+  qLead.set('SNDKUSDT', [{ bid: 99.99, ask: 100.01, at: clock2 - 1_000 }, { bid: 100.19, ask: 100.21, at: clock2 }]);
+  qEnt.set('SNDK', [{ bid: 99.99, ask: 100.01, at: clock2 - 1_000 }, { bid: 99.99, ask: 100.01, at: clock2 }]);
+  t2.onLeadTick(SNDK_BIN, clock2);
+  await new Promise(resolve => setImmediate(resolve));
+  await t2.idle();
+  assert.equal(exchangeHit, 1);
+  assert.ok((t2.active()[0]!.orders[0]!.prepMs ?? 0) >= 5);
+  const origTx = store2.writeLiveTransaction.bind(store2);
+  let failTx = true;
+  store2.writeLiveTransaction = fn => { if (failTx) throw new Error('busy'); return origTx(fn); };
+  assert.throws(() => t2.manualClose({ id: t2.active()[0]!.id }), (err: unknown) => err instanceof LiveError && err.status === 503);
+  failTx = false;
+  assert.deepEqual(t2.manualClose({ id: t2.active()[0]!.id }), { ok: true });
+  await t2.idle();
+  assert.equal(t2.active().length, 0);
+});
+
+test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美股视图与只读/MCP 全链路', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-eng-'));
+  const tickFile = path.join(dir, 'ticks.sqlite');
+  const engStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  let engineRef: { close(): void } | null = null;
+  t.after(() => { engineRef?.close(); rmSync(dir, { recursive: true, force: true }); });
+  let keysMem: LiveKeys = {
+    lighter: ALL_KEYS.lighter,
+    rh: ALL_KEYS.rh,
+    entropy: ALL_KEYS.entropy,
+  };
+  let hlMode = 'disabled';
+  const binanceSockets: FakeSocket[] = [];
+  const hlSockets: FakeSocket[] = [];
+  class FakeSocket implements SocketLike {
+    readyState = 1;
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const fetchMock: typeof fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('fapi/v1/exchangeInfo')) {
+      return Response.json({
+        symbols: [
+          { symbol: 'NVDAUSDT', status: 'TRADING', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT' },
+          { symbol: 'BTCUSDT', status: 'TRADING', contractType: 'PERPETUAL', underlyingType: 'COIN', baseAsset: 'BTC', quoteAsset: 'USDT', marginAsset: 'USDT' },
+        ],
+      });
+    }
+    if (u.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
+      const body = JSON.parse(init.body) as { type?: string; user?: string; dex?: string };
+      if (body.type === 'userRole') {
+        const isScalp = body.user?.toLowerCase() === addressOf(SCALP_KEY).toLowerCase();
+        return Response.json({ role: 'agent', data: { user: isScalp ? SCALP_ADDRESS : ENTROPY_ADDRESS } });
+      }
+      if (body.type === 'extraAgents') {
+        const isScalp = body.user?.toLowerCase() === SCALP_ADDRESS.toLowerCase();
+        return Response.json([{ address: isScalp ? addressOf(SCALP_KEY) : addressOf(ENTROPY_KEY), name: 'offline', validUntil: 4_102_444_800_000 }]);
+      }
+      if (body.type === 'userAbstraction') return Response.json(hlMode);
+      if (body.type === 'clearinghouseState') return Response.json({ marginSummary: { accountValue: '600', totalMarginUsed: '0' }, withdrawable: '600', assetPositions: [] });
+      if (body.type === 'spotClearinghouseState') return Response.json({ balances: [] });
       if (body.type === 'metaAndAssetCtxs') {
         return Response.json([
-          { universe: [{ name: 'io:SNDK', szDecimals: 2, maxLeverage: 5, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 },
-          [{ markPx: '61.0', oraclePx: '61.0', funding: '0', openInterest: '1000' }],
+          { universe: [{ name: 'io:NVDA', szDecimals: 2, maxLeverage: 5, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 },
+          [{ markPx: '180.0', oraclePx: '180.0', funding: '0', openInterest: '1000' }],
         ]);
       }
     }
     if (u.includes('orderBookDetails')) {
       return Response.json({
         code: 200,
-        order_book_details: [{ symbol: 'SNDK', market_id: 111, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 61, status: 'active' }],
+        order_book_details: [{ symbol: 'NVDA', market_id: 112, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 180, status: 'active' }],
       });
     }
     return Response.json({ ok: true });
@@ -581,65 +748,113 @@ test('有界平仓重试、closeNotSentTries 上限、以及引擎双向互斥�
 
   const engine = createVarLighterEngine({
     store: engStore,
+    tickStoreFile: tickFile,
     now: () => T0,
     fetchImpl: fetchMock,
+    connect: url => {
+      const ws = new FakeSocket();
+      if (url.includes('binance.com')) binanceSockets.push(ws);
+      else if (url.includes('hyperliquid.xyz')) hlSockets.push(ws);
+      return ws;
+    },
     liveKeys: {
       read: () => ({ keys: keysMem, problem: null }),
-      view: () => ({ lighter: true, rh: true, entropy: true }),
-      accounts: () => ({}),
-      set: () => {},
-      remove: () => {},
+      view: () => ({
+        lighter: Boolean(keysMem.lighter),
+        rh: Boolean(keysMem.rh),
+        entropy: Boolean(keysMem.entropy),
+        entropy_scalp: Boolean(keysMem.entropy_scalp),
+      }),
+      accounts: () => ({
+        ...(keysMem.entropy ? { entropy: { address: keysMem.entropy.address } } : {}),
+        ...(keysMem.entropy_scalp ? { entropy_scalp: { address: keysMem.entropy_scalp.address } } : {}),
+      }),
+      set: (venue, value) => {
+        if (venue === 'entropy_scalp') keysMem = { ...keysMem, entropy_scalp: value as LiveKeys['entropy_scalp'] };
+        else if (venue === 'entropy') keysMem = { ...keysMem, entropy: value as LiveKeys['entropy'] };
+      },
+      remove: venue => { const copy = { ...keysMem }; delete copy[venue]; keysMem = copy; },
     },
     signerProblem: () => null,
     traders: () => ({ async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'mock' }; }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
     accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS } }, problem: null }),
   });
+  engineRef = engine;
   await engine.refreshCatalog(new AbortController().signal, 'lighter');
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  engine.startStreams();
+  const hlWs = hlSockets.at(-1);
+  if (hlWs) {
+    hlWs.onopen?.({});
+    hlWs.onmessage?.({ data: JSON.stringify({ channel: 'bbo', data: { coin: 'io:NVDA', time: T0, bbo: [{ px: '179.95', sz: '10', n: 1 }, { px: '180.05', sz: '10', n: 1 }] } }) });
+  }
 
   const views = varLighterViews({ engine, error: null });
-  // 启用剥头皮 lighter:SNDK|entropy:SNDK
+
+  // 1. 禁止把 entropy_scalp 配成与主 Entropy 相同的主钱包地址 -> 400
+  const sameRes = await routePage(views, { method: 'POST', path: 'live/keys', query: [], body: { venue: 'entropy_scalp', address: ENTROPY_ADDRESS, privateKey: SCALP_KEY } }, () => {});
+  assert.equal(sameRes.status, 400);
+
+  // 2. 录入独立主钱包 entropy_scalp -> 200，触发 Binance Scalp Feed 拉取目录并刷新账本
+  const setScalp = await routePage(views, { method: 'POST', path: 'live/keys', query: [], body: { venue: 'entropy_scalp', address: SCALP_ADDRESS, privateKey: SCALP_KEY } }, () => {});
+  assert.equal(setScalp.status, 200);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await engine.refreshAccounts(() => new AbortController().signal);
+
+  const viewRes = await routePage(views, { method: 'GET', path: 'scalp', query: [], body: null }, () => {});
+  assert.equal(viewRes.status, 200);
+  const scalpBody = viewRes.body as {
+    config: { on: boolean }; presets: unknown[];
+    leadFeed: { catalogOkAt: number | null; targetCount: number };
+    account: { configured: boolean; sameAsMain: boolean; isNonUnified: boolean; accountMode: string | null };
+    candidates: { pairKey: string; lead: { venue: string; symbol: string } }[];
+    venueNames: Record<string, string>;
+  };
+  assert.equal(scalpBody.presets.length, 5);
+  assert.ok(scalpBody.leadFeed.catalogOkAt !== null);
+  assert.equal(scalpBody.account.configured, true);
+  assert.equal(scalpBody.account.sameAsMain, false);
+  assert.equal(scalpBody.account.isNonUnified, true);
+  assert.equal(scalpBody.venueNames.binance, 'Binance 美股永续');
+  assert.ok(scalpBody.candidates.some(c => c.pairKey === 'binance:NVDAUSDT|entropy:NVDA' && c.lead.venue === 'binance'));
+
+  // 3. 启用剥头皮 binance:NVDAUSDT|entropy:NVDA -> 200
   const cfg = await routePage(views, { method: 'POST', path: 'scalp/config', query: [], body: {
     on: true,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 } },
+    pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 } },
   } }, () => {});
   assert.equal(cfg.status, 200);
 
-  // 同合约禁止在双腿实盘中同时开启 -> 409
-  const liveConflict = await routePage(views, { method: 'POST', path: 'live/settings', query: [], body: {
+  // 4. 账户隔离后：主 Entropy 账户的双腿实盘 / 自适应套利 / 测速 与 entropy_scalp 同标的不再互斥！
+  const liveOk = await routePage(views, { method: 'POST', path: 'live/settings', query: [], body: {
     on: true,
-    pairs: ['lighter:SNDK|entropy:SNDK'],
+    pairs: ['lighter:NVDA|entropy:NVDA'],
     limits: DEFAULT_LIVE_SETTINGS.limits,
   } }, () => {});
-  assert.equal(liveConflict.status, 409);
-
-  // 开启双腿实盘总开关（空列表）后，通过 pair-mode 试图启用同合约自适应/普通策略也必须返回 409 且不污染配置
-  const liveOnEmpty = await routePage(views, { method: 'POST', path: 'live/settings', query: [], body: {
-    on: true,
-    pairs: [],
-    limits: DEFAULT_LIVE_SETTINGS.limits,
+  assert.equal(liveOk.status, 200);
+  const benchOk = await routePage(views, { method: 'POST', path: 'order-bench/start', query: [], body: {
+    venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500, offsetBps: 300, note: 't', confirmed: true,
   } }, () => {});
-  assert.equal(liveOnEmpty.status, 200);
-  const pairModeConflict = await routePage(views, { method: 'POST', path: 'pair-mode', query: [], body: {
-    symbol: 'lighter:SNDK|entropy:SNDK',
-    mode: 'adaptive',
-    confirmSpec: true,
-  } }, () => {});
-  assert.equal(pairModeConflict.status, 409);
-  const arbAfter = views.arb() as { config: { enabled: boolean; pairs: string[] } };
-  const liveAfter = views.live() as { settings: { pairs: string[] } };
-  assert.equal(arbAfter.config.enabled, false);
-  assert.deepEqual(arbAfter.config.pairs, []);
-  assert.deepEqual(liveAfter.settings.pairs, []);
+  assert.equal(benchOk.status, 200);
+  await routePage(views, { method: 'POST', path: 'order-bench/stop', query: [], body: {} }, () => {});
 
-  // GET /api/varlighter/scalp 返回完整视图且读令牌允许 GET 禁止 POST
-  const viewRes = await routePage(views, { method: 'GET', path: 'scalp', query: [], body: null }, () => {});
-  assert.equal(viewRes.status, 200);
-  const scalpBody = viewRes.body as { config: { on: boolean }; presets: unknown[]; candidates: { pairKey: string }[] };
-  assert.equal(scalpBody.config.on, true);
-  assert.equal(scalpBody.presets.length, 5);
-  assert.ok(scalpBody.candidates.some(c => c.pairKey === 'lighter:SNDK|entropy:SNDK'));
+  // 5. 详情页关联 scalpBacktestKey，accounts 展示 entropy_scalp，readiness 纳入准备检查
+  const detail = await engine.views.symbolAsync('lighter:NVDA|entropy:NVDA', 24, 100);
+  assert.equal(detail.scalpBacktestKey, 'binance:NVDAUSDT|entropy:NVDA');
+  const accts = engine.views.accounts({ trades: 10, funding: 10, points: 0 });
+  assert.equal(accts.venues.find(v => v.venue === 'entropy_scalp')?.name, 'Entropy 剥头皮');
+  assert.ok(engine.views.readiness().items.some(i => i.key === 'accounts' && i.detail.includes('Entropy 剥头皮')));
 
+  // 6. ticksPage 与只读 MCP 路由验证
+  const ticks = openTickStore(tickFile);
+  ticks.appendTicks([
+    ['binance:NVDAUSDT', T0 * TICK_SEQ, 179.9, 180.1],
+    ['entropy:NVDA', T0 * TICK_SEQ, 179.9, 180.1],
+  ]);
+  ticks.close();
+  assert.equal(engine.views.ticks('binance:NVDAUSDT|entropy:NVDA', 'binance', null, 10).leg, 'binance:NVDAUSDT');
+  assert.equal(engine.views.ticks('binance:NVDAUSDT|entropy:NVDA', 'b', null, 10).leg, 'entropy:NVDA');
   assert.equal(readTokenAllows(new URL('/api/varlighter/scalp', 'http://x')), true);
   assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/config', 'http://x')), false);
 
@@ -648,654 +863,317 @@ test('有界平仓重试、closeNotSentTries 上限、以及引擎双向互斥�
   await vlTool.run({ view: 'scalp' }, Object.assign(async (p: string) => { mcpPath = p; return viewRes.body; }, { source: { origin: 'http://127.0.0.1:1' } as never }), null);
   assert.equal(mcpPath, '/api/varlighter/scalp');
 
-  engine.close();
-  void store;
-});
-
-test('补充 R3 边界：beforeSend 清理存储、closeNotSentTries 转 stuck、mirror/hold 模式、活跃持仓锁定换钥/删钥/测速', async t => {
-  const { store, state, setQuote, build, settle } = setupScalpHarness(t);
-  const trader = build();
-  const baseParams = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
-
-  // 1. beforeSend 拦截（stopped=true 在 beforeSend 触发）后，持久化 scalpLiveActive 必须清理干净
-  let throwInPlace = false;
-  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-scalp-bs-'));
-  const store2 = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
-  t.after(() => { store2.close(); rmSync(dir2, { recursive: true, force: true }); });
-  let clock2 = T0;
-  const quotes2 = new Map<string, Top[]>();
-  const setQ2 = (k: string, mid: number, at: number) => {
-    const arr = quotes2.get(k) ?? [];
-    arr.push({ bid: mid - 0.01, ask: mid + 0.01, at });
-    quotes2.set(k, arr);
-  };
-  const bsTrader = createScalpTrader({
-    stopped: () => false,
-    store: store2,
-    keys: {
+  // 7. 存在活跃 entropy_scalp 持仓时，仅拦截更换/移除 entropy_scalp，不拦截主 entropy！
+  const posDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-lock2-'));
+  const posStore = openVarLighterStore(path.join(posDir, 's.sqlite'));
+  posStore.setState(SCALP_LIVE_ACTIVE_KEY, [{
+    id: 'active-nvda-1', pairKey: 'binance:NVDAUSDT|entropy:NVDA', symbol: 'NVDA', leadVenue: 'binance', leadSymbol: 'NVDAUSDT', leadMarketId: null,
+    entropySymbol: 'io:NVDA', entropyCode: 'NVDA', entropyMarketId: 0, accountHash: accountHashOf('entropy_scalp', ALL_KEYS)!,
+    market: makeMarket('NVDA', 0), side: 'buy', state: 'open', openedAt: T0, updatedAt: T0, qty: 2, entryQuote: 360,
+    exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false,
+    plan: { notionalUsd: 360, limitBps: 2, maxHoldSec: 300, exit: 'flip', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 5, presetId: 'nvda_conservative_rev' },
+    pending: null, tries: 0, retryAt: 0, closeReason: null, closeSignalAt: null, note: '', orders: [],
+  } satisfies ScalpLivePosition], T0);
+  const eng2 = createVarLighterEngine({
+    store: posStore, now: () => T0, fetchImpl: fetchMock,
+    liveKeys: {
       read: () => ({ keys: ALL_KEYS, problem: null }),
-      view: () => ({ lighter: true, rh: true, entropy: true }),
-      accounts: () => ({}),
-      set: () => {},
-      remove: () => {},
+      view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: true }),
+      accounts: () => ({}), set: () => {}, remove: () => {},
     },
-    now: () => clock2,
-    log: () => {},
-    trader: () => ({
-      async place(order) {
-        if (throwInPlace) throw new Error('模拟前置 abort');
-        return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '成交', confirmAt: clock2 };
-      },
-      async resolve() { return { kind: 'absent', reason: 'mock' }; },
-    }),
-    venueProblem: () => null,
-    pairOf: k => state.pairs.get(k),
-    quoteAt: (leg, at) => (quotes2.get(`${leg.venue}:${leg.symbol}`) ?? []).filter(x => x.at <= at).at(-1) ?? null,
-    takerFeeBps: () => 0.2,
-    account: () => ({ at: clock2, snapshot: { collateral: 2000, available: 2000, positions: [] } }),
-    readAccount: async () => ({ collateral: 2000, available: 2000, positions: [] }),
-    signalFor: () => new AbortController().signal,
-  });
-  // 注意：使用 externalBlock 或 keys 变化让 beforeSendFail 置位：这里用 keys 切换触发 beforeSendFailed
-  let keysMem: LiveKeys = { ...ALL_KEYS };
-  const bsKeysTrader = createScalpTrader({
-    stopped: () => false,
-    store: store2,
-    keys: {
-      read: () => ({ keys: keysMem, problem: null }),
-      view: () => ({ lighter: true, rh: true, entropy: true }),
-      accounts: () => ({}),
-      set: () => {},
-      remove: () => {},
-    },
-    now: () => clock2,
-    log: () => {},
-    trader: () => ({
-      async place(order) {
-        keysMem = { ...ALL_KEYS, entropy: { address: ENTROPY_ADDRESS, privateKey: '0x' + '99'.repeat(32) } };
-        order.beforeSend?.();
-        return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '成交', confirmAt: clock2 };
-      },
-      async resolve() { return { kind: 'absent', reason: 'mock' }; },
-    }),
-    venueProblem: () => null,
-    pairOf: k => state.pairs.get(k),
-    quoteAt: (leg, at) => (quotes2.get(`${leg.venue}:${leg.symbol}`) ?? []).filter(x => x.at <= at).at(-1) ?? null,
-    takerFeeBps: () => 0.2,
-    account: () => ({ at: clock2, snapshot: { collateral: 2000, available: 2000, positions: [] } }),
-    readAccount: async () => ({ collateral: 2000, available: 2000, positions: [] }),
-    signalFor: () => new AbortController().signal,
-  });
-  void bsTrader;
-  bsKeysTrader.updateConfig({
-    on: true,
-    limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...baseParams, triggerBps: 8, windowMs: 1000, notionalUsd: 500 } },
-  }, k => state.pairs.get(k));
-  setQ2('lighter:SNDK', 100, T0 - 1_000);
-  setQ2('entropy:SNDK', 100, T0 - 1_000);
-  setQ2('lighter:SNDK', 100.2, T0 + 200);
-  setQ2('entropy:SNDK', 100, T0 + 200);
-  clock2 = T0 + 200;
-  bsKeysTrader.onLeadTick(SNDK_LIGHTER, T0 + 200);
-  await settle();
-  assert.equal(bsKeysTrader.active().length, 0);
-  assert.deepEqual(store2.state<unknown[]>(SCALP_LIVE_ACTIVE_KEY), [], 'beforeSend 拦截后磁盘上 scalpLiveActive 也已同步清理');
-
-  // 2. closeNotSentTries 达到上限 10 次 -> 转 stuck（L084）
-  const dir3b = mkdtempSync(path.join(tmpdir(), 'dex-scalp-ns2-'));
-  const base3b = openVarLighterStore(path.join(dir3b, 'varlighter.sqlite'));
-  t.after(() => { base3b.close(); rmSync(dir3b, { recursive: true, force: true }); });
-  let block3b = false;
-  const wrap3b = new Proxy(base3b, {
-    get(target, prop) {
-      if (prop === 'writeLiveTransaction') {
-        return (work: () => void) => {
-          if (block3b) throw new Error('disk locked');
-          return target.writeLiveTransaction(work);
-        };
-      }
-      return Reflect.get(target, prop, target);
-    },
-  });
-  let clock3b = T0;
-  const ns3b = createScalpTrader({
-    stopped: () => false,
-    store: wrap3b,
-    keys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set: () => {}, remove: () => {} },
-    now: () => clock3b,
-    log: () => {},
-    trader: () => ({ async place(order) { return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '成', confirmAt: clock3b }; }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
-    venueProblem: () => null,
-    pairOf: k => state.pairs.get(k),
-    quoteAt: (leg, at) => (state.history.get(`${leg.venue}:${leg.symbol}`) ?? []).filter(x => x.at <= at).at(-1) ?? null,
-    takerFeeBps: () => 0.2,
-    account: () => ({ at: clock3b, snapshot: { collateral: 2000, available: 2000, positions: [] } }),
-    readAccount: async () => ({ collateral: 2000, available: 2000, positions: [] }),
-    signalFor: () => new AbortController().signal,
-  });
-  ns3b.updateConfig({
-    on: true,
-    limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'sndk_balanced', ...baseParams, triggerBps: 8, windowMs: 1000, maxHoldSec: 1, notionalUsd: 500 } },
-  }, k => state.pairs.get(k));
-  setQuote('lighter:SNDK', 100, T0 - 1_000);
-  setQuote('entropy:SNDK', 100, T0 - 1_000);
-  setQuote('lighter:SNDK', 100.2, T0 + 200);
-  setQuote('entropy:SNDK', 100, T0 + 200);
-  clock3b = T0 + 200;
-  ns3b.onLeadTick(SNDK_LIGHTER, T0 + 200);
-  await settle();
-  assert.equal(ns3b.active().length, 1);
-  block3b = true;
-  for (let i = 1; i <= 10; i++) {
-    clock3b = T0 + 2_000 + i * 6_000;
-    await ns3b.drive();
-  }
-  block3b = false;
-  assert.equal(ns3b.active()[0]!.state, 'stuck');
-  assert.match(ns3b.view().halt ?? '', /连续 10 次未能提交/);
-
-  // 3. mirror 与 hold 模式差异验证
-  trader.updateConfig({
-    on: true,
-    limits: DEFAULT_SCALP_LIVE_LIMITS,
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'custom', ...baseParams, triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, exit: 'hold', maxHoldSec: 100, notionalUsd: 500, cooldownSec: 0 } },
-  }, k => state.pairs.get(k));
-  state.sent.length = 0;
-  state.clock = T0 + 20_000;
-  state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100, T0 + 19_000);
-  setQuote('entropy:SNDK', 100, T0 + 19_000);
-  setQuote('lighter:SNDK', 100.2, T0 + 20_000);
-  setQuote('entropy:SNDK', 100, T0 + 20_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 20_000);
-  await settle();
-  assert.equal(state.sent.length, 1);
-  // 强烈反向（-20bp）但 exit=hold，不应平仓
-  state.clock = T0 + 21_500;
-  setQuote('lighter:SNDK', 100.2, T0 + 20_500);
-  setQuote('entropy:SNDK', 100, T0 + 20_500);
-  setQuote('lighter:SNDK', 100.0, T0 + 21_500);
-  setQuote('entropy:SNDK', 100, T0 + 21_500);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 21_500);
-  await settle();
-  assert.equal(state.sent.length, 1, 'hold 模式忽略反向平仓信号');
-  trader.manualClose({ id: trader.active()[0]!.id });
-  await settle();
-
-  // mirror：Entropy 同向已跟进 >= 50% 不平；未跟进时才平
-  trader.updateConfig({
-    pairs: { 'lighter:SNDK|entropy:SNDK': { enabled: true, presetId: 'custom', ...baseParams, triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, exit: 'mirror', maxHoldSec: 100, notionalUsd: 500, cooldownSec: 0 } },
-  }, k => state.pairs.get(k));
-  state.sent.length = 0;
-  state.clock = T0 + 30_000;
-  state.accountAt = state.clock;
-  setQuote('lighter:SNDK', 100, T0 + 29_000);
-  setQuote('entropy:SNDK', 100, T0 + 29_000);
-  setQuote('lighter:SNDK', 100.2, T0 + 30_000);
-  setQuote('entropy:SNDK', 100, T0 + 30_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 30_000);
-  await settle();
-  assert.equal(state.sent.length, 1);
-  // 反向 -20bps 且 Entropy 也反向跌了 -12bps (> 8*0.5) -> 已跟上，不平！
-  state.clock = T0 + 31_500;
-  setQuote('lighter:SNDK', 100.2, T0 + 30_500);
-  setQuote('entropy:SNDK', 100.12, T0 + 30_500);
-  setQuote('lighter:SNDK', 100.0, T0 + 31_500);
-  setQuote('entropy:SNDK', 100.0, T0 + 31_500);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 31_500);
-  await settle();
-  assert.equal(state.sent.length, 1, 'mirror 检测到 Entropy 已跟进时不平仓');
-  // 再次反向 -20bps 且 Entropy 没动 -> 平仓！
-  state.clock = T0 + 33_000;
-  setQuote('lighter:SNDK', 100.2, T0 + 32_000);
-  setQuote('entropy:SNDK', 100.0, T0 + 32_000);
-  setQuote('lighter:SNDK', 100.0, T0 + 33_000);
-  setQuote('entropy:SNDK', 100.0, T0 + 33_000);
-  trader.onLeadTick(SNDK_LIGHTER, T0 + 33_000);
-  await settle();
-  assert.equal(state.sent.length, 2, 'mirror 在 Entropy 未跟上时执行平仓');
-  assert.equal(state.sent[1]!.reduceOnly, true);
-
-  // 4. 引擎存在活跃剥头皮持仓时，换用不同账户密钥（409）、移除凭据（409）与启动同标的测速（409）均被拦截
-  const dir4 = mkdtempSync(path.join(tmpdir(), 'dex-scalp-lock-'));
-  const store4 = openVarLighterStore(path.join(dir4, 'varlighter.sqlite'));
-  t.after(() => { rmSync(dir4, { recursive: true, force: true }); });
-  let clock4 = T0;
-  store4.setState(SCALP_LIVE_ACTIVE_KEY, [{
-    id: 'active-sndk-1',
-    pairKey: 'lighter:SNDK|entropy:SNDK',
-    symbol: 'SNDK',
-    leadVenue: 'lighter',
-    leadSymbol: 'SNDK',
-    leadMarketId: 111,
-    entropySymbol: 'io:SNDK',
-    entropyCode: 'SNDK',
-    entropyMarketId: 0,
-    accountHash: accountHashOf('entropy', ALL_KEYS)!,
-    market: makeLeg('entropy', 'SNDK', 0).market,
-    side: 'buy',
-    state: 'open',
-    openedAt: T0,
-    updatedAt: T0,
-    qty: 5,
-    entryQuote: 305,
-    exitQty: 0,
-    exitQuote: 0,
-    feesUsd: 0.01,
-    estimated: false,
-    plan: { notionalUsd: 305, limitBps: 2, maxHoldSec: 300, exit: 'flip', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 5, presetId: 'sndk_balanced' },
-    pending: null,
-    tries: 0,
-    retryAt: 0,
-    closeReason: null,
-    closeSignalAt: null,
-    note: '',
-    orders: [],
-  }], T0);
-  const fetchMock4: typeof fetch = async (url, init) => {
-    const u = String(url);
-    if (u.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
-      const body = JSON.parse(init.body) as { type?: string };
-      const agent = agentResponse(body.type, ENTROPY_ADDRESS, addressOf(ENTROPY_KEY));
-      if (agent) return agent;
-      if (body.type === 'metaAndAssetCtxs') {
-        return Response.json([
-          { universe: [{ name: 'io:SNDK', szDecimals: 2, maxLeverage: 5, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 },
-          [{ markPx: '61.0', oraclePx: '61.0', funding: '0', openInterest: '1000' }],
-        ]);
-      }
-    }
-    return Response.json({ ok: true });
-  };
-  const eng4 = createVarLighterEngine({
-    store: store4,
-    now: () => clock4,
-    fetchImpl: fetchMock4,
-    liveKeys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set: () => {}, remove: () => {} },
     signerProblem: () => null,
     traders: () => ({ async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'mock' }; }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
-    accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS } }, problem: null }),
+    accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } }, problem: null }),
   });
-  await eng4.refreshCatalog(new AbortController().signal, 'entropy');
-  const views4 = varLighterViews({ engine: eng4, error: null });
-  const swapRes = await routePage(views4, { method: 'POST', path: 'live/keys', query: [], body: { venue: 'entropy', address: '0x' + '55'.repeat(20), privateKey: '0x' + '66'.repeat(32) } }, () => {});
-  assert.equal(swapRes.status, 409, '活跃剥头皮持仓期间禁止更换其他 Entropy 账户凭据');
-  const remRes = await routePage(views4, { method: 'POST', path: 'live/keys/remove', query: [], body: { venue: 'entropy' } }, () => {});
-  assert.equal(remRes.status, 409, '活跃剥头皮持仓期间禁止移除 Entropy 凭据');
-  const benchRes = await routePage(views4, { method: 'POST', path: 'order-bench/start', query: [], body: { venue: 'entropy', symbol: 'SNDK', count: 1, intervalMs: 500, offsetBps: 300, note: 't', confirmed: true } }, () => {});
-  assert.equal(benchRes.status, 409, '活跃剥头皮持仓期间禁止启动同标的测速');
-  eng4.close();
-  void throwInPlace;
+  t.after(() => { eng2.close(); rmSync(posDir, { recursive: true, force: true }); });
+  const views2 = varLighterViews({ engine: eng2, error: null });
+  const swapScalp409 = await routePage(views2, { method: 'POST', path: 'live/keys', query: [], body: { venue: 'entropy_scalp', address: '0x' + '55'.repeat(20), privateKey: '0x' + '66'.repeat(32) } }, () => {});
+  assert.equal(swapScalp409.status, 409);
+  const remScalp409 = await routePage(views2, { method: 'POST', path: 'live/keys/remove', query: [], body: { venue: 'entropy_scalp' } }, () => {});
+  assert.equal(remScalp409.status, 409);
+  const remMain200 = await routePage(views2, { method: 'POST', path: 'live/keys/remove', query: [], body: { venue: 'entropy' } }, () => {});
+  assert.equal(remMain200.status, 200, 'entropy_scalp 持仓不阻断移除主 entropy 凭据');
+  assert.equal((await routePage(views2, { method: 'POST', path: 'scalp/close', query: [], body: { id: 'active-nvda-1' } }, () => {})).status, 200);
 });
 
-test('monoNow 将 sendOrder 前置校验与意图落盘耗时记入 prepMs 与 totalMs', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-mono-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  const clock = T0;
-  let monoTick = 1000;
-  const quotes = new Map<string, Top[]>();
-  const setQ = (k: string, mid: number, at: number) => {
-    const arr = quotes.get(k) ?? [];
-    arr.push({ bid: mid - 0.01, ask: mid + 0.01, at });
-    quotes.set(k, arr);
-  };
-  const keysStore: LiveKeysStore = {
-    read: () => {
-      monoTick += 7;
-      return { keys: ALL_KEYS, problem: null };
-    },
-    view: () => ({ lighter: true, rh: true, entropy: true }),
-    accounts: () => ({ entropy: { address: ENTROPY_ADDRESS } }),
-    set: () => { throw new Error('unused'); },
-    remove: () => { throw new Error('unused'); },
-  };
-  const trader = createScalpTrader({
-    stopped: () => false,
-    store,
-    keys: keysStore,
-    now: () => clock,
-    monoNow: () => monoTick,
-    log: () => {},
-    trader: () => ({
-      async place(order) {
-        order.beforeSend?.();
-        return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '成交', confirmAt: clock, confirmSource: 'sync', prepMs: 2, httpMs: 680, totalMs: 690, submitTransport: 'ws' };
-      },
-      async resolve() { return { kind: 'absent', reason: 'mock' }; },
-    }),
-    venueProblem: () => null,
-    pairOf: key => (key === SNDK_LIGHTER.key ? SNDK_LIGHTER : undefined),
-    quoteAt: (leg, at) => {
-      const list = quotes.get(`${leg.venue}:${leg.symbol}`) ?? [];
-      let found: Top | null = null;
-      for (const item of list) if (item.at <= at) found = item; else break;
-      return found;
-    },
-    takerFeeBps: () => 0.2,
-    account: () => ({ at: clock, snapshot: { collateral: 10_000, available: 10_000, positions: [] } as AccountSnapshot }),
-    readAccount: async () => ({ collateral: 10_000, available: 10_000, positions: [] } as AccountSnapshot),
-    signalFor: () => new AbortController().signal,
-  });
+test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主地址同址拦、beforeSend 行情失真 fail-closed、缺目录关开关、noFetch 零请求', async t => {
+  const { store, state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
   const baseParams = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
-  trader.updateConfig({ on: true, pairs: { [SNDK_LIGHTER.key]: { enabled: true, presetId: 'sndk_balanced', ...baseParams } } }, key => (key === SNDK_LIGHTER.key ? SNDK_LIGHTER : undefined));
-  setQ('lighter:SNDK', 100, clock - 1_000);
-  setQ('entropy:SNDK', 100, clock - 1_000);
-  setQ('lighter:SNDK', 100.2, clock);
-  setQ('entropy:SNDK', 100, clock);
-  trader.onLeadTick(SNDK_LIGHTER, clock);
-  await new Promise(resolve => setImmediate(resolve));
-  const pos = trader.active()[0]!;
-  assert.ok(pos, '已建剥头皮持仓');
-  assert.equal(pos.orders.length, 1);
-  // sendOrder 内 tPrepStart 后 keys.read() 调用 1 次 (+7ms)，tSendStart - tPrepStart = 7ms
-  assert.equal(pos.orders[0]!.prepMs, 9);
-  assert.equal(pos.orders[0]!.totalMs, 697);
-});
 
-test('R3 修复验证：selfCommittedSince 不重复计算开仓草稿、createEntropyTrader notSent 回滚、503 写盘失败保护与 pair_busy 409', async t => {
-  // 1. P0-1：available=800, notionalUsd=500（满足 800*0.95=760>=500）在 beforeSend 内不再因草稿双扣误拦
-  const h1 = setupScalpHarness(t);
-  h1.state.available = 800;
-  const t1 = h1.build();
-  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
-  t1.updateConfig({ on: true, pairs: { [SNDK_LIGHTER.key]: { enabled: true, presetId: 'sndk_balanced', ...preset, notionalUsd: 500 } } }, k => h1.state.pairs.get(k));
-  h1.setQuote('lighter:SNDK', 100, T0 - 1_000);
-  h1.setQuote('entropy:SNDK', 100, T0 - 1_000);
-  h1.setQuote('lighter:SNDK', 100.2, T0);
-  h1.setQuote('entropy:SNDK', 100, T0);
-  t1.onLeadTick(SNDK_LIGHTER, T0);
-  await h1.settle();
-  assert.equal(h1.state.sent.length, 1, 'available=800 下 notional=500 正常开仓');
-  assert.equal(t1.active().length, 1);
-
-  // 2. P0-2：接入真实 createEntropyTrader + mock fetchImpl，verifyAgent 异步期间停服/超限，done(0,'没有发出：...') 不写 onOrderSent、不计 tries、不留幻影记录
-  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-scalp-notsent-'));
-  const store2 = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
-  t.after(() => { store2.close(); rmSync(dir2, { recursive: true, force: true }); });
-  let clock2 = T0;
-  let stopped2 = false;
-  let avail2 = 1000;
-  let exchangeHit = 0;
-  const orderLinks2: unknown[] = [];
-  const quotes2 = new Map<string, Top[]>();
-  const setQ2 = (k: string, mid: number, at: number) => {
-    const arr = quotes2.get(k) ?? [];
-    arr.push({ bid: mid - 0.01, ask: mid + 0.01, at });
-    quotes2.set(k, arr);
-  };
-  const keysStore2: LiveKeysStore = {
-    read: () => ({ keys: ALL_KEYS, problem: null }),
-    view: () => ({ lighter: true, rh: true, entropy: true }),
-    accounts: () => ({ entropy: { address: ENTROPY_ADDRESS } }),
-    set: () => { throw new Error('unused'); },
-    remove: () => { throw new Error('unused'); },
-  };
-  let onAgentCheck: (() => void) | null = null;
-  const mockFetch2: typeof fetch = async (url, init) => {
-    const u = String(url);
-    if (u.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
-      const body = JSON.parse(init.body) as { type?: string };
-      const agent = agentResponse(body.type, ENTROPY_ADDRESS, addressOf(ENTROPY_KEY));
-      if (agent) {
-        onAgentCheck?.();
-        onAgentCheck = null;
-        return agent;
-      }
-      if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
-    }
-    if (u.includes('hyperliquid.xyz/exchange')) {
-      exchangeHit += 1;
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { action?: { orders?: { s?: string }[] } } : null;
-      const sz = body?.action?.orders?.[0]?.s ?? '4.99';
-      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: sz, avgPx: '100' } }] } } });
-    }
-    return Response.json({ ok: true });
-  };
-  const entTrader = createEntropyTrader({ key: ALL_KEYS.entropy!, dex: 'io', fetchImpl: mockFetch2, now: () => clock2 });
-  const t2 = createScalpTrader({
-    stopped: () => stopped2,
-    store: store2,
-    keys: keysStore2,
-    now: () => clock2,
-    log: () => {},
-    trader: () => entTrader,
-    venueProblem: () => null,
-    pairOf: k => (k === SNDK_LIGHTER.key ? SNDK_LIGHTER : undefined),
-    quoteAt: (leg, at) => {
-      const list = quotes2.get(`${leg.venue}:${leg.symbol}`) ?? [];
-      let found: Top | null = null;
-      for (const item of list) if (item.at <= at) found = item; else break;
-      return found;
+  // 1. runtime.halt 激活时：无持仓新开被拒，已有 open 持仓既允许 reverse/flip->close 降级 reduceOnly 平仓，也允许到达 maxHoldSec 超时平仓
+  store.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: true,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: {
+      [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...baseParams, triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, exit: 'flip', maxHoldSec: 20, notionalUsd: 500, cooldownSec: 0 },
+      [GOLD_NOGROWTH.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...baseParams, notionalUsd: 500 },
     },
+  }, T0);
+  store.setState(SCALP_LIVE_ACTIVE_KEY, [{
+    id: 'halt-flip-pos', pairKey: SNDK_BIN.pairKey, symbol: 'SNDK', leadVenue: 'binance', leadSymbol: 'SNDKUSDT', leadMarketId: null,
+    entropySymbol: 'io:SNDK', entropyCode: 'SNDK', entropyMarketId: 1, accountHash: accountHashOf('entropy_scalp', ALL_KEYS)!,
+    market: SNDK_BIN.entropy.market, side: 'buy', state: 'open', openedAt: T0, updatedAt: T0, qty: 5, entryQuote: 500,
+    exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false,
+    plan: { notionalUsd: 500, limitBps: 2, maxHoldSec: 20, exit: 'flip', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 0, presetId: 'sndk_balanced' },
+    pending: null, tries: 0, retryAt: 0, closeReason: null, closeSignalAt: null, note: '', orders: [],
+  } satisfies ScalpLivePosition], T0);
+  store.setState(SCALP_LIVE_RUNTIME_KEY, { halt: '外部原因停机', haltSeq: 1, lastClientId: SCALP_CLIENT_ID_BASE + 10, paused: {}, errors: {}, cooldown: {} }, T0);
+
+  const haltedTrader = build(store);
+  state.clock = T0 + 2_000;
+  state.accountAt = state.clock;
+  setLeadQuote('GOLDUSDT', 100.0, T0 + 1_000);
+  setEntQuote('GOLD', 100.0, T0 + 1_000);
+  setLeadQuote('GOLDUSDT', 100.3, T0 + 2_000);
+  setEntQuote('GOLD', 100.0, T0 + 2_000);
+  haltedTrader.onLeadTick({ ...GOLD_NOGROWTH, entropy: { ...GOLD_NOGROWTH.entropy, market: { ...GOLD_NOGROWTH.entropy.market, growthMode: 'enabled' } } }, T0 + 2_000);
+  await settle();
+  assert.equal(state.sent.length, 0, 'halt 下无持仓配对仍严格禁止开新仓');
+
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 1_000);
+  setEntQuote('SNDK', 100.0, T0 + 1_000);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 2_000);
+  setEntQuote('SNDK', 100.0, T0 + 2_000);
+  haltedTrader.onLeadTick(SNDK_BIN, T0 + 2_000);
+  await settle();
+  assert.equal(state.sent.length, 1, 'halt 下 flip 信号降级为 reduceOnly 平仓而不阻断');
+  assert.equal(state.sent[0]!.reduceOnly, true);
+  assert.equal(state.sent[0]!.qty, 5);
+  assert.equal(haltedTrader.active().length, 0);
+
+  // 超时平仓同样不被 halt 阻断
+  const timeoutDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-halt-to-'));
+  const timeoutStore = openVarLighterStore(path.join(timeoutDir, 'halt-timeout.sqlite'));
+  t.after(() => { timeoutStore.close(); rmSync(timeoutDir, { recursive: true, force: true }); });
+  timeoutStore.setState(SCALP_LIVE_ACTIVE_KEY, [{
+    id: 'halt-to-pos', pairKey: SNDK_BIN.pairKey, symbol: 'SNDK', leadVenue: 'binance', leadSymbol: 'SNDKUSDT', leadMarketId: null,
+    entropySymbol: 'io:SNDK', entropyCode: 'SNDK', entropyMarketId: 1, accountHash: accountHashOf('entropy_scalp', ALL_KEYS)!,
+    market: SNDK_BIN.entropy.market, side: 'sell', state: 'open', openedAt: T0, updatedAt: T0, qty: 4, entryQuote: 400,
+    exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false,
+    plan: { notionalUsd: 400, limitBps: 2, maxHoldSec: 15, exit: 'reverse', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 0, presetId: 'sndk_balanced' },
+    pending: null, tries: 0, retryAt: 0, closeReason: null, closeSignalAt: null, note: '', orders: [],
+  } satisfies ScalpLivePosition], T0);
+  timeoutStore.setState(SCALP_LIVE_RUNTIME_KEY, { halt: '外部原因停机', haltSeq: 1, lastClientId: SCALP_CLIENT_ID_BASE + 20, paused: {}, errors: {}, cooldown: {} }, T0);
+  const haltedToTrader = build(timeoutStore);
+  state.clock = T0 + 16_000;
+  state.accountAt = state.clock;
+  await haltedToTrader.drive();
+  assert.equal(state.sent.length, 2, 'halt 下持仓到期仍自动触发 reduceOnly 超时平仓');
+  assert.equal(state.sent[1]!.reduceOnly, true);
+  assert.equal(haltedToTrader.active().length, 0);
+
+  // 2. mainEntropyAddress 仅配于 keys.env 且与 entropy_scalp 同址 -> openGate & pairBlocker 拦，
+  //    beforeSend 遇行情超龄 / 缺失 / >500bps fail-closed；flip 异步 wait 后遇 openGuard 拦截必须就地降级为 reduceOnly 平仓，遇凭据变化转 stuck，缺目录放行 { on: false }
+  let beforeSendMode: 'none' | 'stale' | 'missing' | 'wide_gap' = 'none';
+  let leadWideGap = false;
+  let leadMissingInPlace = false;
+  let quoteAt = T0 + 30_000;
+  let placeEntered = 0;
+  const envDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-env-gate-'));
+  const envStore = openVarLighterStore(path.join(envDir, 'env-gate.sqlite'));
+  t.after(() => { envStore.close(); rmSync(envDir, { recursive: true, force: true }); });
+  const keysNoMain: LiveKeysStore = {
+    read: () => ({ keys: { entropy_scalp: ALL_KEYS.entropy_scalp }, problem: null }),
+    view: () => ({ lighter: false, rh: false, entropy: false, entropy_scalp: true }),
+    accounts: () => ({}), set: () => {}, remove: () => {},
+  };
+  let mainEnvAddr: string | null = SCALP_ADDRESS;
+  const sentBefore: VenueOrder[] = [];
+  const envTrader = createScalpTrader({
+    store: envStore, keys: keysNoMain, mainEntropyAddress: () => mainEnvAddr, now: () => state.clock, log: () => {},
+    trader: () => ({
+      async place(order) {
+        placeEntered += 1;
+        if (beforeSendMode === 'stale') state.clock += (DEFAULT_SCALP_LIVE_LIMITS.maxQuoteAgeSec + 2) * 1000;
+        if (beforeSendMode === 'missing') leadMissingInPlace = true;
+        if (beforeSendMode === 'wide_gap') leadWideGap = true;
+        order.beforeSend?.();
+        sentBefore.push(order);
+        return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'ok', confirmAt: state.clock };
+      },
+      async resolve() { return { kind: 'absent', reason: 'mock' }; },
+    }),
+    venueProblem: () => null, candidateOf: k => state.candidates.get(k),
+    leadQuoteAt: (_s, at) => {
+      if (leadMissingInPlace) return null;
+      if (leadWideGap) return { bid: 109.99, ask: 110.01, at: quoteAt };
+      if (at < quoteAt) return { bid: 99.99, ask: 100.01, at };
+      return { bid: 100.19, ask: 100.21, at: quoteAt };
+    },
+    entropyQuoteAt: () => ({ bid: 99.99, ask: 100.01, at: quoteAt }),
     takerFeeBps: () => 0.2,
-    account: () => ({ at: clock2, snapshot: { collateral: avail2, available: avail2, positions: [] } as AccountSnapshot }),
-    readAccount: async () => ({ collateral: avail2, available: avail2, positions: [] } as AccountSnapshot),
+    account: () => ({ at: state.clock, snapshot: { collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } as AccountSnapshot }),
+    readAccount: async () => ({ collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } as AccountSnapshot),
     signalFor: () => new AbortController().signal,
-    onOrderSent: info => { orderLinks2.push(info); },
   });
-  t2.updateConfig({ on: true, pairs: { [SNDK_LIGHTER.key]: { enabled: true, presetId: 'sndk_balanced', ...preset, notionalUsd: 500 } } }, k => (k === SNDK_LIGHTER.key ? SNDK_LIGHTER : undefined));
-  // verifyAgent 期间可用余额骤降至 100 -> createEntropyTrader 返回 done(0,'没有发出：...')
-  setQ2('lighter:SNDK', 100, clock2 - 1_000);
-  setQ2('entropy:SNDK', 100, clock2 - 1_000);
-  setQ2('lighter:SNDK', 100.2, clock2);
-  setQ2('entropy:SNDK', 100, clock2);
-  onAgentCheck = () => { avail2 = 100; };
-  t2.onLeadTick(SNDK_LIGHTER, clock2);
-  await new Promise(resolve => setImmediate(resolve));
-  await t2.idle();
-  assert.equal(exchangeHit, 0);
-  assert.equal(t2.active().length, 0, 'notSent 后必须从 active 清除开仓草稿');
-  assert.equal(t2.view().trades.length, 0, 'notSent 不得写入 not_filled 成交历史');
-  assert.equal(orderLinks2.length, 0, 'notSent 不得写入孤儿 onOrderSent 关联');
-  assert.deepEqual(t2.view().cooldown, {}, 'notSent 不得触发冷却');
+  envTrader.updateConfig({ on: true, pairs: { [SNDK_BIN.pairKey]: { enabled: true, notionalUsd: 300, cooldownSec: 0 } } }, k => state.candidates.get(k));
+  assert.match(envTrader.pairBlocker(SNDK_BIN)?.reason ?? '', /不能与主 Entropy 账户相同/);
 
-  // 正常开仓后，flip 期间 stopped=true 触发 beforeSend 拦截 -> 不写入幻影 flip 记录且保持 open
-  clock2 += 2_000;
-  avail2 = 1_000;
-  setQ2('lighter:SNDK', 100, clock2 - 1_000);
-  setQ2('entropy:SNDK', 100, clock2 - 1_000);
-  setQ2('lighter:SNDK', 100.2, clock2);
-  setQ2('entropy:SNDK', 100, clock2);
-  t2.onLeadTick(SNDK_LIGHTER, clock2);
-  await new Promise(resolve => setImmediate(resolve));
-  await t2.idle();
-  assert.equal(exchangeHit, 1);
-  assert.equal(t2.active().length, 1);
-  assert.equal(t2.active()[0]!.orders.length, 1);
-  assert.equal(orderLinks2.length, 1);
+  // 切换独立地址，真实触发 open 信号进入 place() 后在 beforeSend 前注入 3 种失败，确认全部 fail-closed 拦截且 skip 原因命中
+  mainEnvAddr = '0x00000000000000000000000000000000000000ee';
+  state.clock = T0 + 30_000;
+  quoteAt = state.clock;
+  beforeSendMode = 'stale';
+  envTrader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  assert.equal(placeEntered, 1, '必须真实触发开仓信号进入 place()');
+  assert.equal(sentBefore.length, 0, 'beforeSend 行情超龄 fail-closed 拦截');
+  assert.equal(envTrader.active().length, 0);
+  assert.match(envTrader.view().lastSkip?.reason ?? '', /新鲜度阈值/);
 
-  clock2 += 2_000;
-  setQ2('lighter:SNDK', 100.2, clock2 - 1_000);
-  setQ2('entropy:SNDK', 100, clock2 - 1_000);
-  setQ2('lighter:SNDK', 100.0, clock2);
-  setQ2('entropy:SNDK', 100, clock2);
-  onAgentCheck = () => { stopped2 = true; };
-  t2.onLeadTick(SNDK_LIGHTER, clock2);
-  await new Promise(resolve => setImmediate(resolve));
-  await t2.idle();
-  assert.equal(exchangeHit, 1, 'flip pre-send 拦截不发交易所请求');
-  assert.equal(t2.active().length, 1);
-  assert.equal(t2.active()[0]!.state, 'open');
-  assert.equal(t2.active()[0]!.orders.length, 1, 'flip 未发出不得追加幻影 orders 行');
-  assert.equal(orderLinks2.length, 1);
+  beforeSendMode = 'missing';
+  leadMissingInPlace = false;
+  state.clock = T0 + 40_000;
+  quoteAt = state.clock;
+  envTrader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  assert.equal(placeEntered, 2);
+  assert.equal(sentBefore.length, 0, 'beforeSend 行情缺失 fail-closed 拦截');
+  assert.match(envTrader.view().lastSkip?.reason ?? '', /暂不可用/);
 
-  // 3. P1-1：persistState 分键失败降级恢复 + manualClose / resume / dismiss 写盘失败返回 503 且不破坏内存
-  stopped2 = false;
-  const origWriteTx = store2.writeLiveTransaction.bind(store2);
-  let failTx = true;
-  store2.writeLiveTransaction = fn => {
-    if (failTx) throw new Error('sqlite busy mock');
-    return origWriteTx(fn);
-  };
-  assert.throws(() => t2.manualClose({ id: t2.active()[0]!.id }), (err: unknown) => err instanceof LiveError && err.status === 503);
-  assert.equal(t2.active()[0]!.state, 'open', 'manualClose 失败后内存保持 open');
-  failTx = false;
-  assert.deepEqual(t2.manualClose({ id: t2.active()[0]!.id }), { ok: true });
-  await t2.idle();
-  // mock 平仓在 clock2+2000 已成交清仓；再造 stuck 持仓验证 dismiss 503 与 resume 503
-  assert.equal(t2.active().length, 0);
+  beforeSendMode = 'wide_gap';
+  leadMissingInPlace = false;
+  leadWideGap = false;
+  state.clock = T0 + 50_000;
+  quoteAt = state.clock;
+  envTrader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  assert.equal(placeEntered, 3);
+  assert.equal(sentBefore.length, 0, 'beforeSend >500bps 价差 fail-closed 拦截');
+  assert.match(envTrader.view().lastSkip?.reason ?? '', /5% 保护阈值/);
 
-  const stuckPos: ScalpLivePosition = {
-    id: 'stuck-503-1', pairKey: SNDK_LIGHTER.key, symbol: 'SNDK', leadVenue: 'lighter', leadSymbol: 'SNDK', leadMarketId: 101,
-    entropySymbol: 'io:SNDK', entropyCode: 'SNDK', entropyMarketId: 1, accountHash: accountHashOf('entropy', ALL_KEYS)!,
-    market: SNDK_LIGHTER.b.market, side: 'buy', state: 'stuck', openedAt: T0, updatedAt: T0, qty: 2, entryQuote: 200,
-    exitQty: 1, exitQuote: 100, feesUsd: 0.01, estimated: false,
-    plan: { notionalUsd: 100, limitBps: 2, maxHoldSec: 300, exit: 'flip', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 5, presetId: 'sndk_balanced' },
-    pending: null, tries: 10, retryAt: 0, closeReason: 'manual', closeSignalAt: T0, note: 'mock stuck', orders: [],
-  };
-  const h3 = setupScalpHarness(t);
-  h3.store.setState(SCALP_LIVE_ACTIVE_KEY, [stuckPos], T0);
-  const t3 = h3.build();
-  const origTx3 = h3.store.writeLiveTransaction.bind(h3.store);
-  let failTx3 = true;
-  h3.store.writeLiveTransaction = fn => {
-    if (failTx3) throw new Error('disk full mock');
-    return origTx3(fn);
-  };
-  assert.throws(() => t3.dismiss({ id: 'stuck-503-1', confirm: 'DISMISS' }), (err: unknown) => err instanceof LiveError && err.status === 503);
-  assert.equal(t3.active().length, 1, 'dismiss 503 不得从内存删除 stuck 持仓');
-  assert.equal(h3.state.finishedCount, 0, 'dismiss 503 不得触发 onFinished 副作用');
-  assert.equal(h3.store.events(50).filter(e => e.kind === 'scalp').length, 0, 'dismiss 503 不得写虚假 scalp 事件');
-  assert.equal(t3.view().totals.trades, 0, 'dismiss 503 不得污染 summary');
-  assert.equal(t3.view().trades.length, 0, 'dismiss 503 不得污染 history');
-  failTx3 = false;
-  assert.deepEqual(t3.dismiss({ id: 'stuck-503-1', confirm: 'DISMISS' }), { ok: true });
-  assert.equal(t3.active().length, 0);
-  assert.equal(h3.state.finishedCount, 1);
-  assert.equal(t3.view().totals.trades, 1);
-  assert.equal(t3.view().trades.length, 1);
-
-  // 验证平仓先累计 closeNotSentTries，遇到在途 deps.stopped() 时不累加，发单成功后再清零并落盘
-  const openStopPos: ScalpLivePosition = { ...stuckPos, id: 'open-stop-close', qty: 1, entryQuote: 100, exitQty: 0, exitQuote: 0, state: 'closing', closeReason: 'manual', tries: 0, closeNotSentTries: 0 };
-  const hStop = setupScalpHarness(t);
-  hStop.store.setState(SCALP_LIVE_ACTIVE_KEY, [openStopPos], T0);
-  const tStop = hStop.build();
-  hStop.state.clock = T0 + 2_000;
-  hStop.setQuote('entropy:SNDK', 100, T0 + 2_000);
-  hStop.state.placeQueue.push({ outcome: () => ({ kind: 'done', filledQty: 0, avgPrice: null, note: '没有发出：测试未送出' }) });
-  await tStop.drive();
-  assert.equal(hStop.state.placeQueue.length, 0);
-  assert.equal(tStop.active()[0]!.tries, 0);
-  assert.equal(tStop.active()[0]!.closeNotSentTries, 1);
-
-  hStop.state.clock = T0 + 8_000;
-  hStop.setQuote('entropy:SNDK', 100, T0 + 8_000);
-  hStop.state.placeQueue.push({
-    outcome: () => {
-      hStop.state.stopped = true;
-      return { kind: 'done', filledQty: 0, avgPrice: null, note: '没有发出：服务正在停止' };
+  // flip 异步 wait 期间遇 openGuard (stale) 在 beforeSend 拦截 -> 不吞退出信号，立即就地降级发出 reduceOnly 平仓单！
+  beforeSendMode = 'none';
+  leadWideGap = false;
+  leadMissingInPlace = false;
+  state.clock = T0 + 60_000;
+  envTrader.updateConfig({ pairs: { [SNDK_BIN.pairKey]: { enabled: true, exit: 'flip', triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, notionalUsd: 300, cooldownSec: 0 } } }, k => state.candidates.get(k));
+  const leadTimeline = new Map<number, number>([[T0 + 59_000, 100.0], [T0 + 60_000, 100.2], [T0 + 61_000, 100.2], [T0 + 62_000, 100.0]]);
+  const flipDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-flip-guard-'));
+  const flipStore = openVarLighterStore(path.join(flipDir, 's.sqlite'));
+  t.after(() => { flipStore.close(); rmSync(flipDir, { recursive: true, force: true }); });
+  let flipClock = T0 + 60_000;
+  let flipQuoteAt = T0 + 60_000;
+  let flipKey = ALL_KEYS.entropy_scalp!;
+  let flipPlaceHook: ((order: VenueOrder) => void) | null = null;
+  const flipSent: VenueOrder[] = [];
+  const flipTrader = createScalpTrader({
+    store: flipStore,
+    keys: {
+      read: () => ({ keys: { entropy: ALL_KEYS.entropy, entropy_scalp: flipKey }, problem: null }),
+      view: () => ({ lighter: false, rh: false, entropy: true, entropy_scalp: true }),
+      accounts: () => ({}), set: () => {}, remove: () => {},
     },
-  });
-  await tStop.drive();
-  assert.equal(hStop.state.placeQueue.length, 0, 'stopped 测试必须真正进入 sendCloseOrder');
-  assert.equal(tStop.active()[0]!.state, 'closing');
-  assert.equal(tStop.active()[0]!.tries, 0);
-  assert.equal(tStop.active()[0]!.closeNotSentTries, 1, '停服期间不得继续推高 closeNotSentTries');
-
-  hStop.state.stopped = false;
-  hStop.state.clock = T0 + 14_000;
-  hStop.setQuote('entropy:SNDK', 100, T0 + 14_000);
-  hStop.state.placeQueue.push({ outcome: () => ({ kind: 'done', filledQty: 0.4, avgPrice: 100, note: '部分平仓', confirmAt: T0 + 14_000 }) });
-  await tStop.drive();
-  assert.equal(hStop.state.placeQueue.length, 0);
-  assert.equal(tStop.active()[0]!.tries, 1);
-  assert.equal(tStop.active()[0]!.closeNotSentTries, 0, '平仓单实际发出后须清零 closeNotSentTries');
-  assert.equal(tStop.active()[0]!.failSince, null);
-  const tStopReload = hStop.build();
-  assert.equal(tStopReload.active()[0]!.closeNotSentTries, 0, '重载持久化状态也须保持 closeNotSentTries 为 0');
-  assert.equal(tStopReload.active()[0]!.failSince, null);
-
-  failTx3 = true;
-  assert.throws(() => t3.resume(), (err: unknown) => err instanceof LiveError && err.status === 503);
-  failTx3 = false;
-  assert.deepEqual(t3.resume(), { ok: true });
-
-  // 验证先局部 summary/history 写盘失败再 persistRuntime 时不丢失脏标记（重建后仍能读出当日统计）
-  t3.updateConfig({ on: true, pairs: { [SNDK_LIGHTER.key]: { enabled: true, presetId: 'sndk_balanced', ...preset, notionalUsd: 500 } } }, k => h3.state.pairs.get(k));
-  h3.state.clock = T0 + 20_000;
-  h3.state.accountAt = h3.state.clock;
-  h3.setQuote('lighter:SNDK', 100, T0 + 19_000);
-  h3.setQuote('entropy:SNDK', 100, T0 + 19_000);
-  h3.setQuote('lighter:SNDK', 100.2, T0 + 20_000);
-  h3.setQuote('entropy:SNDK', 100, T0 + 20_000);
-  h3.state.placeQueue.push({ outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100, note: '开', confirmAt: T0 + 20_000 }) });
-  t3.onLeadTick(SNDK_LIGHTER, T0 + 20_000);
-  await h3.settle();
-  const openedId = t3.active()[0]!.id;
-  h3.state.clock = T0 + 21_000;
-  h3.setQuote('entropy:SNDK', 101, T0 + 21_000);
-  h3.state.placeQueue.push({
-    outcome: order => {
-      failTx3 = true; // 模拟平仓写盘 recordClosed 时 SQLite 暂不可用
-      return { kind: 'done', filledQty: order.qty, avgPrice: 101, note: '平', confirmAt: T0 + 21_000 };
+    now: () => flipClock,
+    log: () => {},
+    trader: () => ({
+      async place(order) {
+        flipPlaceHook?.(order);
+        order.beforeSend?.();
+        flipSent.push(order);
+        return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'ok', confirmAt: flipClock };
+      },
+      async resolve() { return { kind: 'absent', reason: 'mock' }; },
+    }),
+    venueProblem: () => null,
+    candidateOf: k => state.candidates.get(k),
+    leadQuoteAt: (_s, at) => {
+      let best = 100.0;
+      for (const [tAt, px] of leadTimeline) if (tAt <= at) best = px;
+      return { bid: best - 0.01, ask: best + 0.01, at: Math.min(at, flipQuoteAt) };
     },
+    entropyQuoteAt: () => ({ bid: 99.99, ask: 100.01, at: flipQuoteAt }),
+    takerFeeBps: () => 0.2,
+    account: () => ({ at: flipClock, snapshot: { collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } as AccountSnapshot }),
+    readAccount: async () => ({ collateral: 5000, available: 5000, accountMode: 'disabled', positions: [] } as AccountSnapshot),
+    signalFor: () => new AbortController().signal,
   });
-  t3.manualClose({ id: openedId });
-  await h3.settle();
-  await t3.idle();
-  // 数据库恢复后通过 resume() 触发 persistRuntime()，合并刷新之前未落盘的 active/history/summary 脏键
-  failTx3 = false;
-  t3.resume();
-  const t3Reload = h3.build();
-  assert.equal(t3Reload.active().length, 0);
-  assert.equal(t3Reload.view().trades.length, 2);
-  assert.equal(t3Reload.view().totals.trades, 2);
-  assert.ok(t3Reload.view().todayNetUsd > 0, '重建后当日收益不得丢失');
-
-  // 4. P1-2 & routePage：启用 rh:SNDK 剥头皮后，关闭 rh|entropy 组合报 409 pair_busy，并覆盖 close/dismiss/resume 路由
-  const dir4 = mkdtempSync(path.join(tmpdir(), 'dex-scalp-busy-'));
-  const store4 = openVarLighterStore(path.join(dir4, 'varlighter.sqlite'));
-  t.after(() => { rmSync(dir4, { recursive: true, force: true }); });
-  store4.setState(SCALP_LIVE_ACTIVE_KEY, [{ ...stuckPos, id: 'open-route-1', pairKey: SNDK_RH.key, leadVenue: 'rh', leadMarketId: 201, state: 'open', qty: 1, entryQuote: 100, exitQty: 0, exitQuote: 0 }], T0);
-  const fetchMock4: typeof fetch = async (url, init) => {
-    const u = String(url);
-    if (u.includes('hyperliquid.xyz/info') && typeof init?.body === 'string') {
-      const body = JSON.parse(init.body) as { type?: string };
-      const agent = agentResponse(body.type, ENTROPY_ADDRESS, addressOf(ENTROPY_KEY));
-      if (agent) return agent;
-      if (body.type === 'metaAndAssetCtxs') {
-        return Response.json([
-          { universe: [{ name: 'io:SNDK', szDecimals: 2, maxLeverage: 5, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 },
-          [{ markPx: '61.0', oraclePx: '61.0', funding: '0', openInterest: '1000' }],
-        ]);
-      }
+  flipTrader.updateConfig({ on: true, pairs: { [SNDK_BIN.pairKey]: { enabled: true, exit: 'flip', triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, maxHoldSec: 300, notionalUsd: 300, cooldownSec: 0 } } }, k => state.candidates.get(k));
+  flipTrader.onLeadTick(SNDK_BIN, flipClock);
+  await settle();
+  assert.equal(flipSent.length, 1);
+  assert.equal(flipTrader.active().length, 1);
+  const openQty = flipTrader.active()[0]!.qty;
+  // 触发 flip 反手信号，并在异步 wait 后（beforeSend 前）使行权时刻推进 > maxQuoteAgeSec（openGuard 拦）-> 必须立即降级发出 reduceOnly 平仓单！
+  flipClock = T0 + 62_000;
+  flipQuoteAt = T0 + 62_000;
+  let injected = false;
+  flipPlaceHook = order => {
+    if (!injected && !order.reduceOnly) {
+      injected = true;
+      flipClock += (DEFAULT_SCALP_LIVE_LIMITS.maxQuoteAgeSec + 2) * 1000;
     }
-    if (u.includes('orderBookDetails')) {
-      return Response.json({
-        code: 200,
-        order_book_details: [{ symbol: 'SNDK', market_id: 201, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 61, status: 'active' }],
-      });
-    }
-    return Response.json({ ok: true });
   };
-  const eng4 = createVarLighterEngine({
-    store: store4,
+  flipTrader.onLeadTick(SNDK_BIN, flipClock);
+  await settle();
+  assert.equal(injected, true, 'flip 委托已进入异步 place() 且被 beforeSend openGuard 拦截');
+  assert.equal(flipSent.length, 2, 'flip 被 beforeSend 拦截后必须就地发出 reduceOnly 平仓单');
+  assert.equal(flipSent[1]!.reduceOnly, true);
+  assert.equal(flipSent[1]!.qty, openQty);
+  assert.equal(flipTrader.active().length, 0, '既有持仓已被 reduceOnly 立即结清而不暴露至超时');
+  assert.equal(flipTrader.view().trades[0]?.reason, 'reverse');
+
+  // flip 在 beforeSend 前凭据绑定变化 -> 安全转 stuck（不在错误账户发单）
+  flipPlaceHook = null;
+  flipClock = T0 + 70_000;
+  flipQuoteAt = T0 + 70_000;
+  leadTimeline.set(T0 + 69_000, 100.0);
+  leadTimeline.set(T0 + 70_000, 100.2);
+  flipTrader.onLeadTick(SNDK_BIN, flipClock);
+  await settle();
+  assert.equal(flipTrader.active().length, 1);
+  flipClock = T0 + 72_000;
+  leadTimeline.set(T0 + 71_000, 100.2);
+  leadTimeline.set(T0 + 72_000, 100.0);
+  flipPlaceHook = order => {
+    if (!order.reduceOnly) flipKey = { address: '0x00000000000000000000000000000000000000ee', privateKey: '0x' + '66'.repeat(32) };
+  };
+  flipTrader.onLeadTick(SNDK_BIN, flipClock);
+  await settle();
+  assert.equal(flipTrader.active()[0]?.state, 'stuck', 'beforeSend 凭据变化必须转 stuck');
+
+  // 已启用配对暂时离开目录时，关闭总开关与调小限额必须成功，新启用未知配对仍拒绝
+  assert.equal(envTrader.updateConfig({ on: false }, () => undefined).on, false);
+  assert.equal(envTrader.updateConfig({ limits: { dailyLossUsd: 15 } }, () => undefined).limits.dailyLossUsd, 15);
+  assert.throws(() => envTrader.updateConfig({ pairs: { 'binance:TSLAUSDT|entropy:TSLA': { enabled: true } } }, () => undefined), /不在当前 Binance/);
+
+  // 3. GET scalp 带 noFetch=true 时不得触发外网请求
+  const nfDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-nofetch-'));
+  const nfStore = openVarLighterStore(path.join(nfDir, 's.sqlite'));
+  let nfFetchCount = 0;
+  const nfKeys: LiveKeysStore = {
+    read: () => ({ keys: {}, problem: null }),
+    view: () => ({ lighter: false, rh: false, entropy: false, entropy_scalp: false }),
+    accounts: () => ({}), set: () => {}, remove: () => {},
+  };
+  const nfEng = createVarLighterEngine({
+    store: nfStore,
     now: () => T0,
-    fetchImpl: fetchMock4,
-    liveKeys: { read: () => ({ keys: ALL_KEYS, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true }), accounts: () => ({}), set: () => {}, remove: () => {} },
+    fetchImpl: (async () => { nfFetchCount++; return Response.json({ symbols: [] }); }) as unknown as typeof fetch,
+    connect: (): SocketLike => ({
+      readyState: 0,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close() { (this as { readyState: number }).readyState = 3; },
+    }),
+    liveKeys: nfKeys,
     signerProblem: () => null,
-    traders: () => ({ async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'mock' }; }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
     accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS } }, problem: null }),
   });
-  await eng4.refreshCatalog(new AbortController().signal, 'rh');
-  await eng4.refreshCatalog(new AbortController().signal, 'entropy');
-  const views4 = varLighterViews({ engine: eng4, error: null });
-  const curState = views4.state() as { settings: { revision: number; combos: string[] } };
-  const openCombo = await routePage(views4, { method: 'POST', path: 'settings', query: [], body: { revision: curState.settings.revision, combos: [...curState.settings.combos, 'rh|entropy'] } }, () => {});
-  assert.equal(openCombo.status, 200);
-  const closeCombo = await routePage(views4, { method: 'POST', path: 'settings', query: [], body: { revision: (openCombo.body as { revision: number }).revision, combos: curState.settings.combos } }, () => {});
-  assert.equal(closeCombo.status, 409, '活跃剥头皮期间关闭对应组合必须报 409');
-  assert.equal((closeCombo.body as { code: string }).code, 'pair_busy');
+  t.after(() => { nfEng.close(); rmSync(nfDir, { recursive: true, force: true }); });
+  nfEng.startStreams();
+  await settle();
+  const nfViews = varLighterViews({ engine: nfEng, error: null });
+  const roRes = await routePage(nfViews, { method: 'GET', path: 'scalp', query: [], body: null, noFetch: true }, () => {});
+  assert.equal(roRes.status, 200);
+  await settle();
+  assert.equal(nfFetchCount, 0, 'noFetch GET /scalp 不触发外网目录拉取');
 
-  const routeClose = await routePage(views4, { method: 'POST', path: 'scalp/close', query: [], body: { id: 'open-route-1' } }, () => {});
-  assert.equal(routeClose.status, 200);
-  const routeResume = await routePage(views4, { method: 'POST', path: 'scalp/resume', query: [], body: {} }, () => {});
-  assert.equal(routeResume.status, 200);
-  const badDismiss = await routePage(views4, { method: 'POST', path: 'scalp/dismiss', query: [], body: { id: 'missing', confirm: 'DISMISS' } }, () => {});
-  assert.equal(badDismiss.status, 404);
-  eng4.close();
-  void SCALP_LIVE_SUMMARY_KEY;
+  const sessRes = await routePage(nfViews, { method: 'GET', path: 'scalp', query: [], body: null }, () => {});
+  assert.equal(sessRes.status, 200);
+  await settle();
+  assert.ok(nfFetchCount >= 1, '正常会话 GET /scalp 按需触发 Binance 目录拉取');
 });

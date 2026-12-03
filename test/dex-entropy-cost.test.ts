@@ -217,6 +217,8 @@ test('host 路由与参数校验：GET entropy-cost / POST entropy-cost/sync', a
 
     assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['limit', '0']] })).status, 400);
     assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['from', String(T0)], ['to', '10']] })).status, 400);
+    assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['account', 'entropy_scalp']] })).status, 200);
+    assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['account', 'other']] })).status, 400);
   } finally { holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -419,5 +421,58 @@ test('P1/P2 终轮回归：cursorMs > 0 跨重叠窗多轮满页推进，以及�
     const beforeAbort = fetchCalls;
     const afterAbort = await safeCollector.sync(false);
     assert.deepEqual([afterAbort.ok, afterAbort.error, fetchCalls], [false, '服务正在停止', beforeAbort]);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('多账户隔离与汇总：entropy 与 entropy_scalp 各自采集、按账户筛选，误配同地址时汇总不去重不双算', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-multi-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  try {
+    let map: Partial<Record<'entropy' | 'entropy_scalp', string>> = { entropy: ADDR_A, entropy_scalp: ADDR_B };
+    const collector = createEntropyCostCollector({
+      store,
+      fetchImpl: (async (_u: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { type: string; user?: string };
+        if (body.type === 'userFees') {
+          return Response.json({ userCrossRate: body.user === ADDR_B ? '0.00035' : '0.00045', userAddRate: '0.00015', activeReferralDiscount: '0', activeStakingDiscount: { discount: '0' } });
+        }
+        if (body.type === 'allMids') return Response.json({ HYPE: '66.0' });
+        if (body.type === 'userFillsByTime') {
+          return Response.json([body.user === ADDR_B ? fillRow(902, { time: T0 - 5_000, fee: '0.006' }) : fillRow(901, { time: T0 - 10_000, fee: '0.009' })]);
+        }
+        return Response.json({});
+      }) as typeof fetch,
+      now: () => T0,
+      signalFor: () => AbortSignal.timeout(1000),
+      entropyAccounts: () => map,
+      assumedFeeBps: () => 0.2,
+      markets: () => [MARKET_SNDK],
+    });
+    const synced = await collector.sync(true);
+    assert.deepEqual([synced.ok, synced.configured, synced.added], [true, true, 2]);
+
+    const allView = collector.view(0, T0, 50, 'all');
+    assert.deepEqual(allView.accounts, { entropy: true, entropy_scalp: true });
+    assert.equal(allView.summary.fills, 2);
+    assert.equal(allView.fills.map(f => [f.tid, f.account]).join(','), '902,entropy_scalp,901,entropy');
+    assert.equal(allView.byAccount?.entropy?.summary.fills, 1);
+    assert.equal(allView.byAccount?.entropy_scalp?.summary.fills, 1);
+
+    const scalpView = collector.view(0, T0, 50, 'entropy_scalp');
+    assert.equal(scalpView.account, 'entropy_scalp');
+    assert.equal(scalpView.summary.fills, 1);
+    assert.equal(scalpView.fills[0]!.tid, 902);
+    assert.equal(scalpView.fills[0]!.account, 'entropy_scalp');
+
+    const mainView = collector.view(0, T0, 50, 'entropy');
+    assert.equal(mainView.summary.fills, 1);
+    assert.equal(mainView.fills[0]!.tid, 901);
+
+    assert.throws(() => collector.view(0, T0, 50, 'bad'), /账户筛选须为 all、entropy 或 entropy_scalp/);
+
+    // Same address mapped to both keys -> 'all' must dedup by hash (count fills once).
+    map = { entropy: ADDR_A, entropy_scalp: ADDR_A };
+    const dedupView = collector.view(0, T0, 50, 'all');
+    assert.equal(dedupView.summary.fills, 1);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

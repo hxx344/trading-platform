@@ -151,6 +151,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb?foo=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb/history?symbol=xyz:SKHX|entropy:SKHX&hours=24&points=0', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb/config', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/entropy-cost?from=0&limit=10&account=entropy_scalp', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/entropy-cost?from=0&limit=10', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/symbol?symbol=var:AAPL|rh:AAPL&hours=24&points=0', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/lead?compact=1', 'http://x')), true);
@@ -697,7 +698,21 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         page: async req => req.path === 'live'
           ? { status: 200, body: { settings: { on: true }, accountIndex: 123456, wallet: ADDRESS, positions: [{ id: 'l-1', symbol: 'lighter:NVDA|entropy:NVDA', orders: [{ role: 'openA', confirmSource: 'ws' }] }] } }
           : req.path === 'entropy-cost'
-            ? { status: 200, body: { configured: true, accountIndex: 123456, records: [] } }
+            ? {
+                status: 200,
+                body: {
+                  configured: true,
+                  account: 'entropy_scalp',
+                  accounts: { entropy: true, entropy_scalp: true },
+                  wallet: ADDRESS,
+                  accountIndex: 123456,
+                  byAccount: {
+                    entropy: { configured: true, summary: { fills: 1 } },
+                    entropy_scalp: { configured: true, summary: { fills: 2 } },
+                  },
+                  fills: [{ account: 'entropy_scalp', tid: 1, cloid: HASH, coin: 'io:NVDA', note: ADDRESS }],
+                },
+              }
             : req.path === 'accounts'
               ? {
                   status: 200,
@@ -783,6 +798,11 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       assert.doesNotMatch(bodyText, /https?:\/\/|wss?:\/\/|10\.0\.0\.|192\.168\./, `${p} 诊断 URL/IP 已脱敏`);
       if (p.includes('lead?')) assert.equal((JSON.parse(bodyText) as { status: string }).status, 'ok', '正常枚举 status 保留');
       if (p === '/api/varlighter/arb') assert.equal((JSON.parse(bodyText) as { candidates: { closeReason: string }[] }).candidates[0]!.closeReason, 'revert', '正常枚举 closeReason 保留');
+      if (p.includes('entropy-cost')) {
+        const parsedCost = JSON.parse(bodyText) as { account: string; fills: { account: string }[] };
+        assert.equal(parsedCost.account, 'entropy_scalp', '槽位枚举 account 保留原文不被脱敏成 acct-*');
+        assert.equal(parsedCost.fills[0]?.account, 'entropy_scalp', 'fills[].account 保留原文');
+      }
     }
     assert.equal((await vl.read(portToken, '/api/varlighter/accounts/refresh', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
     assert.equal((await vl.read(portToken, '/api/varlighter/order-bench/start', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
@@ -813,6 +833,8 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         '/api/varlighter/lead?compact=1',
         '/api/varlighter/arb',
         '/api/varlighter/live',
+        '/api/varlighter/scalp',
+        '/api/varlighter/entropy-cost?from=0&limit=10',
         '/api/varlighter/accounts?trades=10&funding=10&points=0&live=1',
         '/api/varlighter/samples?symbol=lighter:NVDA|entropy:NVDA&after=0&limit=10',
         '/api/varlighter/ticks?symbol=lighter:NVDA|entropy:NVDA&leg=b&after=0&limit=10',

@@ -12,14 +12,18 @@ import type { LiveVenue } from './model.ts';
 export const LIVE_KEYS_FILE = 'live-keys.json';
 const VERSION = 1;
 
-export const keyVenueOf = (venue: LiveVenue): KeyVenue => venue === 'xyz' ? 'entropy' : venue;
+export const keyVenueOf = (venue: LiveVenue | KeyVenue): KeyVenue => venue === 'xyz' ? 'entropy' : venue;
 
 export interface LighterKey { accountIndex: number; apiKeyIndex: number; /** 40 字节，十六进制，不带 0x。 */ privateKey: string }
 export interface EntropyKey { /** 主账户地址（小写）。 */ address: string; /** API 钱包私钥，0x 加 64 位十六进制。 */ privateKey: string }
-export interface LiveKeys { lighter?: LighterKey; rh?: LighterKey; entropy?: EntropyKey }
-/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。XYZ 复用 Hyperliquid 主账户地址并带独立前缀。 */
-export function accountHashOf(venue: LiveVenue, accounts: DexAccounts): string | null {
-  const raw = venue === 'entropy' || venue === 'xyz' ? accounts.entropy?.address.toLowerCase() : accounts[venue]?.accountIndex;
+export interface LiveKeys { lighter?: LighterKey; rh?: LighterKey; entropy?: EntropyKey; entropy_scalp?: EntropyKey }
+/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。XYZ 复用 Hyperliquid 主账户地址并带独立前缀；剥头皮专用账户独立计算。 */
+export function accountHashOf(venue: LiveVenue | 'entropy_scalp', accounts: DexAccounts): string | null {
+  const raw = venue === 'entropy_scalp'
+    ? accounts.entropy_scalp?.address.toLowerCase()
+    : venue === 'entropy' || venue === 'xyz'
+      ? accounts.entropy?.address.toLowerCase()
+      : accounts[venue]?.accountIndex;
   return raw === undefined ? null : createHash('sha256').update(`${venue}:${raw}`).digest('hex').slice(0, 16);
 }
 /** 页面能看到的：每个场所是否已配置，不带任何标识。 */
@@ -48,16 +52,17 @@ function lighterKey(value: unknown, venue: 'lighter' | 'rh'): LighterKey {
   if (!/^[0-9a-f]{80}$/.test(key)) return fail(`${name} API 私钥须为 80 位十六进制（40 字节）；这是 API 密钥的私钥，不是钱包私钥`);
   return { accountIndex, apiKeyIndex: apiKeyIndex(value.apiKeyIndex, venue), privateKey: key };
 }
-export function entropyKey(value: unknown): EntropyKey {
-  if (!isRecord(value)) return fail('Entropy 凭据格式无效');
-  only(value, ['address', 'privateKey'], 'Entropy 凭据');
+export function entropyKey(value: unknown, venue: 'entropy' | 'entropy_scalp' = 'entropy'): EntropyKey {
+  const name = venue === 'entropy_scalp' ? 'Entropy 剥头皮' : 'Entropy';
+  if (!isRecord(value)) return fail(`${name} 凭据格式无效`);
+  only(value, ['address', 'privateKey'], `${name} 凭据`);
   let address: string;
-  try { address = parseEntropyAccount(String(value.address ?? '').trim()).address; } catch (error) { return fail(error instanceof Error ? error.message : 'Entropy 账户地址无效'); }
+  try { address = parseEntropyAccount(String(value.address ?? '').trim(), name).address; } catch (error) { return fail(error instanceof Error ? error.message : `${name} 账户地址无效`); }
   const raw = typeof value.privateKey === 'string' ? value.privateKey.trim().toLowerCase() : '';
   const key = /^[0-9a-f]{64}$/.test(raw) ? '0x' + raw : raw;
-  if (!/^0x[0-9a-f]{64}$/.test(key)) return fail('Entropy API 钱包私钥须为 64 位十六进制');
+  if (!/^0x[0-9a-f]{64}$/.test(key)) return fail(`${name} API 钱包私钥须为 64 位十六进制`);
   let agent: string;
-  try { agent = addressOf(key); } catch { return fail('Entropy API 钱包私钥无效'); }
+  try { agent = addressOf(key); } catch { return fail(`${name} API 钱包私钥无效`); }
   // 主钱包私钥能提币，不该放在服务器上：填的私钥对应的地址就是主账户地址时拒绝。
   if (agent === address) return fail('这把私钥就是主账户的钱包私钥。请在 Hyperliquid 的 API 页面生成 API 钱包，填 API 钱包的私钥');
   return { address, privateKey: key };
@@ -69,7 +74,8 @@ export function parseLiveKeys(value: unknown): LiveKeys {
   const keys: LiveKeys = {};
   if (value.lighter !== undefined) keys.lighter = lighterKey(value.lighter, 'lighter');
   if (value.rh !== undefined) keys.rh = lighterKey(value.rh, 'rh');
-  if (value.entropy !== undefined) keys.entropy = entropyKey(value.entropy);
+  if (value.entropy !== undefined) keys.entropy = entropyKey(value.entropy, 'entropy');
+  if (value.entropy_scalp !== undefined) keys.entropy_scalp = entropyKey(value.entropy_scalp, 'entropy_scalp');
   return keys;
 }
 
@@ -121,17 +127,19 @@ export function createLiveKeysStore(dir: string): LiveKeysStore {
   const current = (): LiveKeys => { const { keys, problem } = read(); if (problem) fail(`${problem}。请先在服务器上删除 ${LIVE_KEYS_FILE} 再重新录入`); return keys; };
   return {
     read,
-    view: () => { const { keys } = read(); return { lighter: !!keys.lighter, rh: !!keys.rh, entropy: !!keys.entropy }; },
+    view: () => { const { keys } = read(); return { lighter: !!keys.lighter, rh: !!keys.rh, entropy: !!keys.entropy, entropy_scalp: !!keys.entropy_scalp }; },
     accounts: () => {
       const { keys } = read(), accounts: DexAccounts = {};
       if (keys.lighter) accounts.lighter = { accountIndex: keys.lighter.accountIndex };
       if (keys.rh) accounts.rh = { accountIndex: keys.rh.accountIndex };
       if (keys.entropy) accounts.entropy = { address: keys.entropy.address };
+      if (keys.entropy_scalp) accounts.entropy_scalp = { address: keys.entropy_scalp.address };
       return accounts;
     },
     set(venue, value) {
       const keys = { ...current() };
-      if (venue === 'entropy') keys.entropy = entropyKey(value); else keys[venue] = lighterKey(value, venue);
+      if (venue === 'entropy' || venue === 'entropy_scalp') keys[venue] = entropyKey(value, venue);
+      else keys[venue] = lighterKey(value, venue);
       write(keys);
     },
     remove(venue) { const keys = { ...current() }; delete keys[venue]; write(keys); },

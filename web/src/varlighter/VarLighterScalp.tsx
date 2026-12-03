@@ -11,6 +11,7 @@ import { readFailure } from '../live-resource.ts';
 import type { ScalpExit, ScalpLiveConfig, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { ScalpLiveView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
+import { entropyAccountModeBadge } from './varlighter-order-bench-form.ts';
 import {
   IDENTITY_LABELS, SCALP_EXIT_OPTIONS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, bps, holdText, price, signedUsd, tone, usd, varLighterHref, venueShort,
 } from './varlighter-form.ts';
@@ -250,13 +251,25 @@ export function VarLighterScalp({
       </Callout>
     ) : null}
 
-    {data.keysProblem || !data.keys.entropy ? (
+    {data.keysProblem || !data.keys.entropy_scalp ? (
       <Callout tone="warning">
-        Entropy 实盘凭据{data.keysProblem ? `异常：${data.keysProblem}` : '尚未录入'}。可先到 <a href={varLighterHref('ready')}>实盘准备页</a> 配置钱包，再开启剥头皮。
+        Entropy 剥头皮专用（独立非统一）账户凭据{data.keysProblem ? `异常：${data.keysProblem}` : '尚未录入'}。请到 <a href={varLighterHref('ready')}>实盘准备页</a> 配置独立剥头皮钱包后再开启实盘。
       </Callout>
     ) : null}
 
-    {acct?.error ? <Callout tone="warning">Entropy 账户读取失败：{acct.error}</Callout> : null}
+    {acct?.sameAsMain ? (
+      <Callout tone="error">剥头皮专用账户主钱包地址与主 Entropy 账户相同，已阻止新开仓与反手加仓；请在 <a href={varLighterHref('ready')}>实盘准备页</a> 替换为独立主钱包。</Callout>
+    ) : null}
+
+    {acct?.configured && acct.at !== null && !acct.sameAsMain && !acct.isNonUnified ? (
+      <Callout tone="warning">剥头皮专用账户当前处于 {acct.accountMode ?? '未知'} 模式（须切换为非统一账户 disabled / default），开新仓已被阻止；只减仓平仓不受影响。</Callout>
+    ) : null}
+
+    {data.leadFeed.catalogError || data.leadFeed.lastError ? (
+      <Callout tone="warning">Binance 美股永续领先源提示：{[data.leadFeed.catalogError, data.leadFeed.lastError].filter(Boolean).join('；')}</Callout>
+    ) : null}
+
+    {acct?.error ? <Callout tone="warning">Entropy 剥头皮账户读取失败：{acct.error}</Callout> : null}
     {pausedEntries.length > 0 ? (
       <Callout tone="warning">
         已自动暂停配对：{pausedEntries.map(([k, r]) => `${k}（${r}）`).join('；')}
@@ -272,15 +285,15 @@ export function VarLighterScalp({
 
     <section className="vl-metrics" aria-label="剥头皮实盘概览">
       <Metric
-        label="剥头皮开关与可用余额"
+        label="剥头皮开关与专用账户"
         value={data.halt ? '已停止' : data.config.on ? '已开启' : '未开启'}
         tone={data.halt ? 'down' : data.config.on ? 'up' : ''}
-        foot={acct ? `可用 ${usd(acct.available, 2)} · 权益 ${acct.equity === null ? '—' : usd(acct.equity, 2)}${acct.accountMode ? ` · ${acct.accountMode}` : ''}` : '暂无 Entropy 账户读数'}
+        foot={acct?.configured ? `可用 ${usd(acct.available, 2)} · 权益 ${acct.equity === null ? '—' : usd(acct.equity, 2)} · ${entropyAccountModeBadge(acct.accountMode)?.label ?? '模式待读取'}` : '尚未录入剥头皮专用账户'}
       />
       <Metric
-        label="活跃配对与总名义限额"
+        label="Binance 领先流与限额"
         value={`${data.positions.length} / ${data.config.limits.maxOpen} 笔`}
-        foot={`已启用 ${enabledList.length} 对 · 上限 ${usd(data.config.limits.maxNotionalUsd, 0)} · ${wsCooldown ? 'HL WS 冷却退回 REST' : data.entropyExec?.connected ? 'HL WS 就绪' : 'HL REST'}`}
+        foot={`Binance ${data.leadFeed.connected ? 'WS 已连' : 'WS 未连'}（${data.leadFeed.subscribedCount}/${data.leadFeed.targetCount}）· HL ${wsCooldown ? 'WS 冷却 REST' : data.entropyExec?.connected ? 'WS 就绪' : 'REST'} · 上限 ${usd(data.config.limits.maxNotionalUsd, 0)}`}
       />
       <Metric
         label="当日剥头皮净盈亏"
@@ -369,7 +382,7 @@ export function VarLighterScalp({
       <div className="panel-heading">
         <h2>分标的独立参数配置与候选配对</h2>
         <div className="vl-toolbar">
-          <input className="vl-search" placeholder="筛选标的或配对（如 SNDK、NVDA）" value={query} onChange={e => setQuery(e.target.value)} />
+          <input className="vl-search" placeholder="筛选标的或配对（如 NVDA、AAPL）" value={query} onChange={e => setQuery(e.target.value)} />
         </div>
       </div>
 
@@ -433,7 +446,7 @@ export function VarLighterScalp({
                       >
                         <strong>{cand.pairKey}</strong>
                       </button>
-                      <small>{venueShort(cand.lead.venue)} 领先 · 交易 {cand.entropyCoin}</small>
+                      <small>{venueShort(cand.lead.venue)}（{cand.quoteAsset ?? 'USDT'}）{cand.lead.price !== null ? ` $${price(cand.lead.price)}` : ''}{cand.lead.stale ? ' · 行情旧' : ''} → {cand.entropyCoin}</small>
                     </td>
                     <td>
                       {presetObj ? <Badge tone="info">{presetObj.name}</Badge> : <Badge>自定义</Badge>}
@@ -445,13 +458,13 @@ export function VarLighterScalp({
                     </td>
                     <td>
                       <Badge tone={cand.growthMode === 'disabled' ? 'warn' : cand.growthMode === 'enabled' ? 'ok' : ''}>{cand.growthMode === 'enabled' ? 'growthMode' : cand.growthMode === 'disabled' ? '非 growth 10×' : 'growth 未知'}</Badge>
-                      <small>{cand.feeBps === null ? '费率未知' : `单边 ${cand.feeBps} bps`} · {IDENTITY_LABELS[cand.identity]}</small>
+                      <small>{cand.feeBps === null ? '费率未知' : `单边 ${cand.feeBps} bps`} · {IDENTITY_LABELS[cand.identity]}{cand.priceGapBps !== null ? ` · 价差 ${cand.priceGapBps.toFixed(0)}bp` : ''}</small>
                     </td>
                     <td>
                       {dupConflict ? (
                         <Badge tone="bad">{`同合约互斥(${dupConflict})`}</Badge>
-                      ) : cand.conflict ? (
-                        <Badge tone="bad">与双腿实盘互斥</Badge>
+                      ) : cand.priceGapBps !== null && cand.priceGapBps > 500 ? (
+                        <Badge tone="warn">价差超 5% 保护</Badge>
                       ) : data.paused[cand.pairKey] ? (
                         <Badge tone="bad">已暂停</Badge>
                       ) : cand.blocker ? (
@@ -465,7 +478,7 @@ export function VarLighterScalp({
                   </tr>
                 );
               }) : (
-                <tr><td colSpan={6}><TableEmpty>暂无符合条件的领先腿 + Entropy 配对</TableEmpty></td></tr>
+                <tr><td colSpan={6}><TableEmpty>暂无符合条件的 Binance 美股永续 ↔ Entropy 配对</TableEmpty></td></tr>
               )}
             </tbody>
           </table>
@@ -521,7 +534,7 @@ export function VarLighterScalp({
                 <button type="button" className="button primary" disabled={!parsed?.ok || write.busy !== null || !dirty} onClick={handleSave}>
                   {write.busy === 'save' ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : <Save size={13} aria-hidden="true" />} 保存配置生效
                 </button>
-                <a className="button ghost" href={varLighterHref('detail', selectedKey)}>去该标的详情做 72h 回测</a>
+                <a className="button ghost" href={varLighterHref('overview')}>前往价差总览选标的回测</a>
               </div>
               {!parsed?.ok && parsed ? <Callout tone="warning" role="status">{parsed.error}</Callout> : null}
               {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}

@@ -17,6 +17,7 @@ import { openVarLighterStore } from '../src/varlighter/store.ts';
 // 假值：Lighter 的 API 私钥 40 字节，Entropy 的 API 钱包私钥 32 字节。
 const LIGHTER_KEY = 'ab'.repeat(40), RH_KEY = 'cd'.repeat(40), ENTROPY_KEY = '11'.repeat(32);
 const ADDRESS = '0x00000000000000000000000000000000000000aB';
+const SCALP_ADDRESS = '0x00000000000000000000000000000000000000cD';
 const ACCOUNT = 987654, RH_ACCOUNT = 876543;
 const SECRETS = [LIGHTER_KEY, RH_KEY, ENTROPY_KEY];
 const lighter = (extra: Record<string, unknown> = {}) => ({ accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY, ...extra });
@@ -308,7 +309,7 @@ test('实盘凭据：Lighter 字段严格解析，API 密钥编号与账户编�
   // RH 上 157 保留，主网上可以用。
   assert.match(refusal(() => store.set('rh', lighter({ apiKeyIndex: 157 })), 'RH 157'), /Lighter RH 上 157 保留/);
   assert.match(refusal(() => store.set('rh', lighter({ apiKeyIndex: '157' })), 'RH "157"'), /157 保留/);
-  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false }, '被拒的都没有写入');
+  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false, entropy_scalp: false }, '被拒的都没有写入');
   store.set('lighter', lighter({ apiKeyIndex: 157 }));
   assert.equal(store.read().keys.lighter!.apiKeyIndex, 157);
   // 边界值与宽松写法：编号可以是数字文本，私钥可带 0x、大写、首尾空白，存下来统一成小写不带 0x。
@@ -333,7 +334,7 @@ test('实盘凭据：Entropy 字段严格解析，填主钱包私钥时拒绝', 
     ['主钱包私钥（私钥带 0x 大写）', entropy({ address: owner.toLowerCase(), privateKey: '0X' + ENTROPY_KEY.toUpperCase() }), /就是主账户的钱包私钥/],
   ];
   for (const [label, value, pattern] of bad) assert.match(refusal(() => store.set('entropy', value), label), pattern, label);
-  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false });
+  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: false, entropy_scalp: false });
   store.set('entropy', { address: ` ${ADDRESS} `, privateKey: ` ${ENTROPY_KEY.toUpperCase()} ` });
   assert.deepEqual(store.read().keys.entropy, { address: ADDRESS.toLowerCase(), privateKey: '0x' + ENTROPY_KEY }, '地址统一小写，私钥统一成 0x 加小写');
   store.set('entropy', entropy({ privateKey: '0x' + ENTROPY_KEY }));
@@ -351,7 +352,7 @@ test('实盘凭据文件：整体解析拒绝未知版本、未知场所与坏�
 test('实盘凭据：录入与移除往返，文件 600，页面只看到布尔值，账户标识里没有私钥', t => {
   const dir = temp(t, 'dex-livekeys-c-'), file = path.join(dir, LIVE_KEYS_FILE);
   const store = createLiveKeysStore(dir);
-  assert.deepEqual([store.read(), store.view(), store.accounts(), existsSync(file)], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false }, {}, false]);
+  assert.deepEqual([store.read(), store.view(), store.accounts(), existsSync(file)], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false, entropy_scalp: false }, {}, false]);
   store.remove('lighter');
   assert.equal(existsSync(file), false, '本来就没有时移除不建文件');
 
@@ -363,7 +364,7 @@ test('实盘凭据：录入与移除往返，文件 600，页面只看到布尔�
   store.set('rh', lighter({ accountIndex: RH_ACCOUNT, apiKeyIndex: 9, privateKey: RH_KEY }));
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600, '覆盖后仍是 600');
   assert.deepEqual(readdirSync(dir), [LIVE_KEYS_FILE]);
-  assert.deepEqual(store.view(), { lighter: true, rh: true, entropy: true });
+  assert.deepEqual(store.view(), { lighter: true, rh: true, entropy: true, entropy_scalp: false });
   assert.ok(Object.values(store.view()).every(value => typeof value === 'boolean'), '页面只看到布尔值');
   assert.deepEqual(store.accounts(), { lighter: { accountIndex: ACCOUNT }, rh: { accountIndex: RH_ACCOUNT }, entropy: { address: ADDRESS.toLowerCase() } });
   noSecret(JSON.stringify(store.view()), 'view');
@@ -381,13 +382,23 @@ test('实盘凭据：录入与移除往返，文件 600，页面只看到布尔�
   assert.equal(readFileSync(file, 'utf8'), before);
 
   store.remove('rh');
-  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true });
+  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true, entropy_scalp: false });
   assert.ok(!readFileSync(file, 'utf8').includes(RH_KEY), '移除后文件里不再有这把私钥');
   store.remove('rh');
-  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true }, '重复移除无害');
+  assert.deepEqual(store.view(), { lighter: true, rh: false, entropy: true, entropy_scalp: false }, '重复移除无害');
   store.remove('lighter');
   store.remove('entropy');
   assert.deepEqual([existsSync(file), readdirSync(dir), store.read()], [false, [], { keys: {}, problem: null }], '全部移除时删除文件');
+  // 剥头皮专用 Entropy 账户与主交易 Entropy 账户各自独立计算 accountHash，互不影响。
+  store.set('entropy', entropy());
+  store.set('entropy_scalp', { address: SCALP_ADDRESS, privateKey: ENTROPY_KEY });
+  assert.deepEqual(store.view(), { lighter: false, rh: false, entropy: true, entropy_scalp: true });
+  assert.deepEqual(store.accounts(), { entropy: { address: ADDRESS.toLowerCase() }, entropy_scalp: { address: SCALP_ADDRESS.toLowerCase() } });
+  assert.notEqual(accountHashOf('entropy', store.accounts()), accountHashOf('entropy_scalp', store.accounts()));
+  assert.notEqual(accountHashOf('entropy', { entropy: { address: ADDRESS.toLowerCase() } }), accountHashOf('entropy_scalp', { entropy_scalp: { address: ADDRESS.toLowerCase() } }), '同地址不同用途的指纹前缀不同');
+  store.remove('entropy_scalp');
+  store.remove('entropy');
+  assert.equal(existsSync(file), false);
 });
 
 test('实盘凭据：文件被删除或在服务器上被换掉后，下一次取用就按新的现状（L207）', t => {
@@ -397,10 +408,10 @@ test('实盘凭据：文件被删除或在服务器上被换掉后，下一次�
   store.set('entropy', entropy());
   assert.equal(store.read().keys.lighter!.privateKey, LIGHTER_KEY);
   rmSync(file);
-  assert.deepEqual([store.read(), store.view(), store.accounts()], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false }, {}], '删除文件即吊销，不用缓存');
+  assert.deepEqual([store.read(), store.view(), store.accounts()], [{ keys: {}, problem: null }, { lighter: false, rh: false, entropy: false, entropy_scalp: false }, {}], '删除文件即吊销，不用缓存');
   // 换成只有 RH 的文件（内容长度不同）：读到新的，不沿用旧缓存。
   writeFileSync(file, JSON.stringify({ version: 1, rh: lighter({ accountIndex: RH_ACCOUNT, privateKey: RH_KEY }) }) + '\n');
-  assert.deepEqual([store.view(), store.read().keys.rh?.privateKey, store.read().keys.lighter], [{ lighter: false, rh: true, entropy: false }, RH_KEY, undefined]);
+  assert.deepEqual([store.view(), store.read().keys.rh?.privateKey, store.read().keys.lighter], [{ lighter: false, rh: true, entropy: false, entropy_scalp: false }, RH_KEY, undefined]);
 });
 
 test('实盘凭据：文件读不懂时不使用、说明原因，录入与移除都拒绝且不动文件；报错不带私钥', t => {
@@ -425,7 +436,7 @@ test('实盘凭据：文件读不懂时不使用、说明原因，录入与移�
     assert.match(read.problem!, /^实盘凭据文件读不懂，未使用：/, label);
     assert.match(read.problem!, pattern, label);
     noSecret(read.problem!, `${label} 的原因`);
-    assert.deepEqual([store.view(), store.accounts()], [{ lighter: false, rh: false, entropy: false }, {}], label);
+    assert.deepEqual([store.view(), store.accounts()], [{ lighter: false, rh: false, entropy: false, entropy_scalp: false }, {}], label);
     assert.match(refusal(() => store.set('rh', lighter({ privateKey: RH_KEY })), `${label} 时录入`), /请先在服务器上删除 live-keys\.json 再重新录入/);
     assert.match(refusal(() => store.remove('lighter'), `${label} 时移除`), /请先在服务器上删除 live-keys\.json/);
     assert.equal(readFileSync(file, 'utf8'), content, `${label}：被拒的改动不动文件`);
@@ -435,7 +446,7 @@ test('实盘凭据：文件读不懂时不使用、说明原因，录入与移�
   rmSync(file);
   assert.deepEqual(store.read(), { keys: {}, problem: null });
   store.set('rh', lighter({ privateKey: RH_KEY }));
-  assert.deepEqual(store.view(), { lighter: false, rh: true, entropy: false });
+  assert.deepEqual(store.view(), { lighter: false, rh: true, entropy: false, entropy_scalp: false });
   // 路径是目录（不是普通文件）时当作没有。
   rmSync(file);
   const odd = temp(t, 'dex-livekeys-f-');

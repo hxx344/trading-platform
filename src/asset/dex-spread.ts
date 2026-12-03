@@ -15,9 +15,10 @@ export const DEX_SPREAD_VENUE_NAMES: Record<DexVenue, string> = {
   lighter: 'Lighter 主网',
   rh: 'Lighter RH',
   entropy: 'Entropy（Hyperliquid）',
+  entropy_scalp: 'Entropy 剥头皮（Hyperliquid）',
 };
 
-const VALID_VENUES = new Set<string>(['lighter', 'rh', 'entropy']);
+const VALID_VENUES = new Set<string>(['lighter', 'rh', 'entropy', 'entropy_scalp']);
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const digest = (tag: string, text: string): string => createHash('sha256').update(`${tag}:${text}`).digest('hex');
@@ -198,18 +199,19 @@ export function pruneDexSpreadOnConnect(
     updateDedupIdentity(database, exchange, identity);
     const state = readDexSpreadState(readStoredSetting(database, DEX_SPREAD_ACCOUNTS_KEY));
     if (!state.accounts.length) return;
-    const venue: DexVenue = exchange === 'hyperliquid' ? 'entropy' : 'rh';
     const indexSet = identity.indexHashes ? new Set(identity.indexHashes) : null;
     const matches = (item: DexSpreadStoredAccount) => {
-      if (item.venue !== venue) return false;
-      if (venue === 'entropy') return item.accountHash === identity.walletHash;
-      return item.l1Hash === identity.walletHash || (indexSet !== null && indexSet.has(item.accountHash));
+      if (exchange === 'hyperliquid') {
+        return (item.venue === 'entropy' || item.venue === 'entropy_scalp') && item.accountHash === identity.walletHash;
+      }
+      return item.venue === 'rh' && (item.l1Hash === identity.walletHash || (indexSet !== null && indexSet.has(item.accountHash)));
     };
+    const matchedVenues = new Set(state.accounts.filter(matches).map(item => item.venue));
+    if (!matchedVenues.size) return;
     const kept = state.accounts.filter(item => !matches(item));
-    if (kept.length === state.accounts.length) return;
     const nextState: DexSpreadStoredState = {
       accounts: kept,
-      deduped: state.deduped.includes(venue) ? state.deduped : [...state.deduped, venue],
+      deduped: [...new Set([...state.deduped, ...matchedVenues])],
     };
     saveSetting(database, DEX_SPREAD_ACCOUNTS_KEY, nextState);
     const rows = database.prepare('SELECT id, data FROM assets').rows<{ id: string; data: string }>();

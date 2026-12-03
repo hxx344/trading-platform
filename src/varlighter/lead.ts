@@ -308,7 +308,20 @@ export function parseBinanceExchangeInfo(raw: unknown): LeadRefCatalogEntry[] {
     const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
     const baseAsset = typeof item.baseAsset === 'string' ? item.baseAsset.trim().toUpperCase() : '';
     if (!symbol || !baseAsset || !LEAD_REF_SYMBOL_RE.test(symbol) || !WATCHER_SYMBOL_RE.test(baseAsset)) continue;
-    seen.set(symbol, { symbol, baseAsset, quoteAsset, contractType: item.contractType });
+    const underlyingType = typeof item.underlyingType === 'string' && item.underlyingType.trim()
+      ? item.underlyingType.trim().toUpperCase()
+      : undefined;
+    const underlyingSubType = Array.isArray(item.underlyingSubType)
+      ? item.underlyingSubType.filter((sub): sub is string => typeof sub === 'string' && sub.trim().length > 0).map(sub => sub.trim())
+      : undefined;
+    seen.set(symbol, {
+      symbol,
+      baseAsset,
+      quoteAsset,
+      contractType: item.contractType,
+      ...(underlyingType ? { underlyingType } : {}),
+      ...(underlyingSubType && underlyingSubType.length ? { underlyingSubType } : {}),
+    });
   }
   return [...seen.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }

@@ -95,17 +95,20 @@ test('不知道价的时刻不判断，计入 unknown', () => {
 
 test('参数：缺省补默认、平仓阈值随开仓阈值、手续费未知必须给、越界与未知字段被拒', () => {
   const fee = () => 0.25;
-  const request = scalpRequest({ mode: 'scalp', symbol: 'lighter:SNDK|entropy:SNDK', hours: 24, params: { triggerBps: 5 } }, fee);
-  assert.deepEqual(request, { symbol: 'lighter:SNDK|entropy:SNDK', hours: 24, params: { triggerBps: 5, exitBps: 5, windowMs: 1000, latencyMs: 700, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 1000, feeBps: 0.25 } });
+  const request = scalpRequest({ mode: 'scalp', symbol: 'binance:SNDKUSDT|entropy:SNDK', hours: 24, params: { triggerBps: 5 } }, fee);
+  assert.deepEqual(request, { symbol: 'binance:SNDKUSDT|entropy:SNDK', hours: 24, params: { triggerBps: 5, exitBps: 5, windowMs: 1000, latencyMs: 700, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 1000, feeBps: 0.25 } });
   const bad: [unknown, RegExp][] = [
-    [{ mode: 'scalp', symbol: 'x', hours: 1 }, /配对键无效/], [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: SCALP_HOURS_MAX + 1 }, /1 到 72 小时/],
-    [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, extra: 1 }, /未知字段 extra/], [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { foo: 1 } }, /未知字段 foo/],
-    [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { exit: 'x' } }, /平仓方式/], [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { latencyMs: -1 } }, /下单延迟/],
-    [{ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { followShare: 2 } }, /已跟上比例/], [null, /格式无效/],
+    [{ mode: 'scalp', symbol: 'x', hours: 1 }, /配对键无效/], [{ mode: 'scalp', symbol: 'lighter:SNDK|entropy:SNDK', hours: 1 }, /仅支持 Binance/],
+    [{ mode: 'scalp', symbol: 'rh:NVDA|entropy:NVDA', hours: 1 }, /仅支持 Binance/], [{ mode: 'scalp', symbol: 'var:NVDA|entropy:NVDA', hours: 1 }, /仅支持 Binance/],
+    [{ mode: 'scalp', symbol: 'binance:NVDAUSDT|xyz:NVDA', hours: 1 }, /仅支持 Binance/],
+    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: SCALP_HOURS_MAX + 1 }, /1 到 72 小时/],
+    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, extra: 1 }, /未知字段 extra/], [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { foo: 1 } }, /未知字段 foo/],
+    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { exit: 'x' } }, /平仓方式/], [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { latencyMs: -1 } }, /下单延迟/],
+    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { followShare: 2 } }, /已跟上比例/], [null, /格式无效/],
   ];
   for (const [body, message] of bad) assert.throws(() => scalpRequest(body, fee), message);
-  assert.throws(() => scalpRequest({ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1 }, () => null), /每边手续费（基点）未知/);
-  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'lighter:A|entropy:A', hours: 1, params: { feeBps: 0 } }, () => null).params.feeBps, 0);
+  assert.throws(() => scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1 }, () => null), /每边手续费（基点）未知/);
+  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { feeBps: 0 } }, () => null).params.feeBps, 0);
 });
 
 class FakeSocket implements SocketLike {
@@ -124,36 +127,36 @@ test('工作线程读录制库：按腿键与时段读逐笔，经同一个回�
   const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, connect: () => new FakeSocket(), now: () => T0 + 70_000 });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   const views = varLighterViews({ engine, error: null });
-  const body = { mode: 'scalp', symbol: 'lighter:SNDK|entropy:SNDK', hours: 1, params: { feeBps: 0.2, exit: 'reverse' } };
+  const body = { mode: 'scalp', symbol: 'binance:SNDKUSDT|entropy:SNDK', hours: 1, params: { feeBps: 0.2, exit: 'reverse' } };
   const empty = await views.backtest(body) as ScalpView;
   assert.deepEqual([empty.lead.rows, empty.entropy.rows, empty.summary.trades, empty.summary.avgNetBps], [0, 0, 0, null], '还没录到东西：空结果，不报错');
 
   const ticks = openTickStore(tickFile);
   const rowsOf = (key: string, rows: Row[]) => rows.map(([at, mid]) => [key, (T0 + at) * TICK_SEQ, mid === null ? null : fix(mid - 0.01), mid === null ? null : fix(mid + 0.01)] as [string, number, number | null, number | null]);
-  ticks.appendTicks([...rowsOf('lighter:SNDK', LEAD), ...rowsOf('entropy:SNDK', ENT), ...rowsOf('lighter:OTHER', [[10_000, 1]])]);
+  ticks.appendTicks([...rowsOf('binance:SNDKUSDT', LEAD), ...rowsOf('entropy:SNDK', ENT), ...rowsOf('binance:OTHERUSDT', [[10_000, 1]])]);
   ticks.close();
 
   const db = new DatabaseSync(tickFile, { readOnly: true });
   try {
-    const read = readLeg(db, 'lighter:SNDK', T0 + 5_000, T0 + 40_000);
+    const read = readLeg(db, 'binance:SNDKUSDT', T0 + 5_000, T0 + 40_000);
     assert.deepEqual([...read.t], [T0 + 10_000, T0 + 40_000], '只读时段内、这条腿的行');
     assert.equal(readLeg(db, 'rh:SNDK', T0, T0 + 70_000).n, 0, '没录过的腿');
   } finally { db.close(); }
 
   const view = await views.backtest(body) as ScalpView;
   assert.equal(view.mode, 'scalp');
-  assert.deepEqual([view.lead.leg, view.entropy.leg, view.lead.rows, view.entropy.rows], ['lighter:SNDK', 'entropy:SNDK', 4, 4]);
+  assert.deepEqual([view.lead.leg, view.entropy.leg, view.lead.rows, view.entropy.rows], ['binance:SNDKUSDT', 'entropy:SNDK', 4, 4]);
   assert.deepEqual(view.trades.map(trade => [trade.side, trade.how, trade.entry, trade.exit]), [['long', 'reverse', 100.01, 100.09]]);
   assert.equal(view.truncated, false);
-  // A、B 两腿换位也认（Entropy 在 A 腿）。
-  assert.equal(((await views.backtest({ ...body, symbol: 'entropy:SNDK|lighter:SNDK' })) as ScalpView).lead.leg, 'lighter:SNDK');
-  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'lighter:SNDK|rh:SNDK' })), /正好一条腿是 Entropy/);
-  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'var:SNDK|entropy:SNDK' })), /Var 腿仅按分钟轮询录制/);
+  // 严格拒绝非 Binance 领先配对（不再允许 entropy|lighter 或 lighter|rh 或 var|entropy）。
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'entropy:SNDK|lighter:SNDK' })), /仅支持 Binance/);
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'lighter:SNDK|rh:SNDK' })), /仅支持 Binance/);
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ ...body, symbol: 'var:SNDK|entropy:SNDK' })), /仅支持 Binance/);
   // 不带手续费：先报配对不对，而不是「手续费未知」。
-  await assert.rejects(Promise.resolve().then(() => views.backtest({ mode: 'scalp', symbol: 'lighter:SNDK|rh:SNDK', hours: 1 })), /正好一条腿是 Entropy/);
+  await assert.rejects(Promise.resolve().then(() => views.backtest({ mode: 'scalp', symbol: 'lighter:SNDK|rh:SNDK', hours: 1 })), /仅支持 Binance/);
 
   // 两条腿合计行数超过上限：拒绝并提示缩短，不读入内存。
-  const job: ScalpJob = { file: tickFile, symbol: 'lighter:SNDK|entropy:SNDK', leadLeg: 'lighter:SNDK', entropyLeg: 'entropy:SNDK', from: T0, to: T0 + 70_000, params: { ...P } };
+  const job: ScalpJob = { file: tickFile, symbol: 'binance:SNDKUSDT|entropy:SNDK', leadLeg: 'binance:SNDKUSDT', entropyLeg: 'entropy:SNDK', from: T0, to: T0 + 70_000, params: { ...P } };
   assert.deepEqual(scalpJob(job, 7), { rejected: { code: 'range_too_large', message: '所选时段两条腿共 1 万行逐笔，超过 0.0007 万行上限，请缩短小时数', status: 400 } });
   assert.equal((scalpJob(job, 8) as ScalpView).summary.trades, 1);
   // 库文件在、表还没建（录制线程刚建好文件）：按暂时读不了答 503。

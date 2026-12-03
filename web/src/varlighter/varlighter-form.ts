@@ -26,7 +26,12 @@ export const varLighterHref = (tab: VarLighterTab, key?: string | null): string 
 export const VENUE_OPTIONS: readonly { id: VenueId; label: string; short: string }[] = [
   { id: 'var', label: 'Var', short: 'Var' }, { id: 'rh', label: 'Lighter RH', short: 'RH' }, { id: 'lighter', label: 'Lighter', short: '主网' }, { id: 'entropy', label: 'Entropy', short: 'Entropy' }, { id: 'xyz', label: 'XYZ', short: 'XYZ' },
 ];
-export const venueShort = (venue: VenueId): string => VENUE_OPTIONS.find(item => item.id === venue)?.short ?? venue;
+export const venueShort = (venue: VenueId | 'entropy_scalp' | 'binance'): string =>
+  venue === 'entropy_scalp'
+    ? 'Entropy 剥头皮'
+    : venue === 'binance'
+      ? 'Binance 美股永续'
+      : VENUE_OPTIONS.find(item => item.id === venue)?.short ?? venue;
 export const venueLabel = (venue: VenueId): string => VENUE_OPTIONS.find(item => item.id === venue)?.label ?? venue;
 /** 自动配对的场所组合（与 model.ts 的 COMBOS 同序）。 */
 export const COMBO_OPTIONS: readonly Combo[] = ['var|rh', 'var|lighter', 'var|entropy', 'rh|lighter', 'rh|entropy', 'lighter|entropy', 'xyz|entropy', 'lighter|xyz'];
@@ -493,18 +498,14 @@ export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit };
 export function scalpForm(feeBps: number | null): ScalpForm {
   return { triggerBps: '8', exitBps: '8', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: feeBps === null ? '' : String(feeBps), exit: 'flip' };
 }
-/** Entropy 那条腿与领先腿；配对不是「一条 Entropy、另一条行情流场所」时为 null（不显示剥头皮回测）。 */
-export function scalpLegs(a: VenueId, b: VenueId): { entropy: 'a' | 'b'; lead: VenueId } | null {
-  if ((a === 'entropy') === (b === 'entropy')) return null;
-  const lead = a === 'entropy' ? b : a;
-  return lead === 'var' ? null : { entropy: a === 'entropy' ? 'a' : 'b', lead };
-}
 /** 剥头皮的持有时间：一分钟以内按秒（多为几秒），否则同 duration。 */
 export function holdText(ms: number | null | undefined): string {
   if (!finite(ms) || ms < 0) return '—';
   return ms < 60_000 ? `${ms < 10_000 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000)} 秒` : duration(ms);
 }
+const SCALP_BACKTEST_PAIR_RE = /^binance:[A-Za-z0-9._-]{1,24}\|entropy:[A-Za-z0-9._-]{1,24}$/;
 export function scalpBody(symbol: string, hours: number, form: ScalpForm): Parsed<Record<string, unknown>> {
+  if (!SCALP_BACKTEST_PAIR_RE.test(symbol)) return { ok: false, error: '配对键无效（仅支持 Binance 美股永续领先 + Entropy 交易，如 binance:NVDAUSDT|entropy:NVDA）' };
   if (!SCALP_HOURS.includes(hours)) return { ok: false, error: '回测时长须为 6、24、48 或 72 小时' };
   const params: Record<string, unknown> = { exit: form.exit };
   for (const field of SCALP_FIELDS) {
@@ -572,6 +573,7 @@ export const ACCOUNT_VENUE_FILTERS: readonly { id: AccountVenueFilter; label: st
   { id: 'lighter', label: 'Lighter 主网' },
   { id: 'rh', label: 'Lighter RH' },
   { id: 'entropy', label: 'Entropy' },
+  { id: 'entropy_scalp', label: 'Entropy 剥头皮' },
   { id: 'xyz', label: 'XYZ' },
 ];
 
@@ -611,7 +613,7 @@ export function selectedVenuePnlCurve(
   if (!venue) return null;
   return {
     points: venue.pnlCurve.map(item => ({ t: item.at, value: item.pnlUsd })),
-    title: venue.venue === 'entropy' || venue.venue === 'xyz'
+    title: venue.venue === 'entropy' || venue.venue === 'xyz' || venue.venue === 'entropy_scalp'
       ? `${venue.name} 累计交易净盈亏（含资金费与手续费）`
       : `${venue.name} 每日交易盈亏`,
     error: venue.pnlError,

@@ -2,8 +2,10 @@
 export const TRADE_REQUEST_VERSION = 1;
 export const TRADE_REQUEST_STATUS_PATH = '/api/trade-requests/v1/status';
 export const TRADE_REQUEST_CONFLICT_CODE = 'request_reused';
+export const TRADE_REQUEST_REJECTION_CODES = ['invalid_request', 'precondition_failed', 'not_permitted'] as const;
+export type TradeRequestRejectionCode = typeof TRADE_REQUEST_REJECTION_CODES[number];
 
-export const TRADE_REQUEST_DOMAINS = ['execution', 'aster', 'aster-gtx', 'dex', 'options', 'crossex', 'ondo', 'mev'] as const;
+export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'aster', 'aster-gtx', 'dex', 'options', 'crossex', 'ondo', 'mev'] as const;
 export type TradeRequestDomain = typeof TRADE_REQUEST_DOMAINS[number];
 
 export interface TradeRequestKey {
@@ -27,6 +29,7 @@ export interface TradeRequestReceipt {
 
 export type TradeRequestResolution =
   | { state: 'accepted'; receipt: TradeRequestReceipt; result: { state: 'available'; value: unknown } | { state: 'unavailable' } }
+  | { state: 'rejected'; code: TradeRequestRejectionCode }
   | { state: 'unknown' }
   | { state: 'unavailable' };
 
@@ -35,7 +38,10 @@ export type TradeRequestStatus = TradeRequestKey & { version: typeof TRADE_REQUE
 export interface TradeRequestStatusReader {
   /** Exact operation names supported by this authority; format is lower-case kebab case. */
   operations: readonly string[];
-  /** Look up only; must not acquire the writer, dispatch, or return another subject's reference. */
+  /**
+   * Look up only; must not acquire the writer, dispatch, or return another subject's reference.
+   * A rejection requires a durable authority decision made before dispatch for this exact request.
+   */
   read(key: TradeRequestKey, context: TradeRequestReaderContext): TradeRequestResolution | Promise<TradeRequestResolution>;
 }
 
@@ -52,6 +58,10 @@ export function tradeRequestResolution(value: unknown): TradeRequestResolution {
   const resolution = object(value);
   if (resolution?.state === 'unknown') return { state: 'unknown' };
   const unavailable = { state: 'unavailable' } as const;
+  if (resolution?.state === 'rejected') {
+    const code = TRADE_REQUEST_REJECTION_CODES.find(item => item === resolution.code);
+    return code === undefined ? unavailable : { state: 'rejected', code };
+  }
   if (resolution?.state !== 'accepted') return unavailable;
   const receipt = object(resolution.receipt), reference = object(receipt?.reference), result = object(resolution.result);
   if (!referenceText(reference?.kind) || !referenceText(reference?.id)) return unavailable;

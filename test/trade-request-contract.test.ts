@@ -122,3 +122,17 @@ test('v1 保留可信的受理回执，无法序列化的业务投影暂不可�
     } });
   }
 });
+
+test('v1 只公开同一主体的持久拒绝和安全错误码', async () => {
+  let evidence: unknown = { state: 'rejected', code: 'precondition_failed', diagnostic: 'private detail' };
+  const { handle } = tradeRequestStatusHttp({ execution: {
+    operations: ['confirm'],
+    read: (_, { subject }) => subject === 'session-a' ? evidence as TradeRequestResolution : { state: 'unknown' },
+  } }).routes[0]!;
+  const key = { version: 1, domain: 'execution', operation: 'confirm', requestId };
+  assert.deepEqual(await handle(request(query)), { status: 200, body: { ...key, state: 'rejected', code: 'precondition_failed' } });
+  assert.deepEqual(await handle(request(query, 'other-session')), { status: 200, body: { ...key, state: 'unknown' } });
+  for (evidence of [{ state: 'rejected' }, { state: 'rejected', code: 'private-error' }]) {
+    assert.deepEqual(await handle(request(query)), { status: 503, body: { ...key, state: 'unavailable' } });
+  }
+});

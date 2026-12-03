@@ -7,6 +7,7 @@ import { createExecutor } from '../../src/executor.ts';
 import { runExecutor } from '../../src/runtime.ts';
 import { asterPageState } from '../../src/service/aster-page.ts';
 import { asterLedgerExecution } from '../../src/service/executor-capabilities.ts';
+import { declareExecutorModule } from '../../src/executor-module.ts';
 import { assembleExecutorModules } from '../../src/service/executor-modules.ts';
 import { createSimulatedVenues, SIM_BINDINGS, SIM_TRANSFER_PAIR } from '../../src/simulation.ts';
 import { openStore } from '../../src/store.ts';
@@ -52,7 +53,9 @@ function exchange() {
 }
 export type ExchangeSnapshot = ReturnType<typeof exchange>;
 
-const modules = assembleExecutorModules({ asterLedger: asterLedgerModule(asterLedgerExecution(executor), undefined) });
+const modules = assembleExecutorModules({
+  asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(asterLedgerExecution(executor), undefined)),
+});
 runExecutor({ executor, store, dir, socketPath, port: Number(port), executionBuild, startedMessage: '模拟执行器',
   moduleHttp: modules.http, views: { status: () => ({ exchange: exchange() }), stateFields: asterPageState(executor) },
 });

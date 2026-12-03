@@ -1,7 +1,7 @@
-import type { RequestIds } from './request-ids.ts';
+import { TradeRequestRejected, tradeAcceptanceText, tradeRequests, type PendingTradeRequest } from './trade-request-client.ts';
 
 /** 共享实盘下单确认、未知结果离开确认与结果文案工具（由原油/海力士/金油页及海力士调平共用）。 */
-export const LEAVE_UNANSWERED_CONFIRM = '上次确认没有收到应答，可能已经受理并下单。返回修改后会放弃核对，再次预览确认会是新的请求，可能重复下单。确定返回？';
+export const LEAVE_UNANSWERED_CONFIRM = '上次确认可能已经受理。返回后会保留原请求编号，可在待核对交易请求中查询。确定返回？';
 
 export type OrderConfirmMessage = { tone: 'ok' | 'err' | 'muted'; text: string };
 
@@ -15,12 +15,12 @@ export const statusOf = (error: unknown): number | undefined => {
   return typeof status === 'number' ? status : undefined;
 };
 
-// Only the confirm's own refusal (a bad body, an invalid preview, a lock or a cap) proves the request id was never accepted.
-// A refusal given before the executor looks the id up (401, 403, 421, 5xx) or a reused id leaves the first request's result unknown.
-export const confirmRefused = (error: unknown): boolean => {
-  const status = statusOf(error);
-  return (status === 400 || status === 409) && (error as { code?: unknown } | null)?.code !== 'request_reused';
-};
+export async function confirmPendingStop(dialog: DialogConfirmGuard, original: PendingTradeRequest, verify: () => Promise<boolean>) {
+  const message = "原停止请求 " + original.requestId + " 尚未核实。确认后重新核对当前状态，然后发出新的停止请求。原编号会保留供查询。";
+  if (!await dialog.confirm(message, { title: '再次停止', confirmLabel: '核对并停止', tone: 'danger' }) || !dialog.isAlive()) return false;
+  if (!await verify()) throw new Error('当前目标已变化或已停止，请刷新核对。原请求编号仍可查询。');
+  return dialog.isAlive();
+}
 
 export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -38,10 +38,14 @@ export const acceptedFourLegText = (result: { duplicate?: boolean; group: string
 
 export interface OrderConfirmOptions<R> {
   previewId: string;
+  expiresAt: number;
   confirmText: string;
   confirmTitle: string;
   dialog: DialogConfirmGuard;
-  ids: RequestIds;
+  slot: string;
+  label: string;
+  operation: 'confirm' | 'confirm-four-leg';
+  tracker?: Pick<typeof tradeRequests, 'has' | 'submit'>;
   isBusy: () => boolean;
   setBusy: (busy: boolean) => void;
   currentPreviewId: () => string | undefined;
@@ -53,36 +57,66 @@ export interface OrderConfirmOptions<R> {
   setMessage: (message: OrderConfirmMessage | null) => void;
 }
 
+const previewsToRenew = new WeakMap<NonNullable<OrderConfirmOptions<unknown>['tracker']>, Map<string, { requestId: string; previewId: string }>>();
+
 /** 弹窗确认并按 previewId 发送幂等确认请求；未知结果保留 requestId 与 unanswered 状态。 */
 export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): Promise<void> {
   const {
-    previewId, confirmText, confirmTitle, dialog, ids, isBusy, setBusy,
+    previewId, expiresAt, confirmText, confirmTitle, dialog, slot, label, operation, tracker = tradeRequests, isBusy, setBusy,
     currentPreviewId, send, formatAccepted, onAccepted, clearPreview, setUnanswered, setMessage,
   } = options;
   if (isBusy()) return;
-  if (!await dialog.confirm(confirmText, { title: confirmTitle, confirmLabel: '确定发送', tone: 'danger' })) return;
-  if (!dialog.isAlive() || isBusy() || currentPreviewId() !== previewId) return;
-  setBusy(true);
-  setMessage({ tone: 'muted', text: '发送中…' });
+  const scope = { slot, label, domain: 'execution' as const, operation, target: previewId };
+  let ownsBusy = false;
   try {
-    const accepted = await ids.run('confirm', previewId, async requestId => {
+    const recovering = tracker.has(slot, scope);
+    if (!recovering && !await dialog.confirm(confirmText, { title: confirmTitle, confirmLabel: '确定发送', tone: 'danger' })) return;
+    if (!dialog.isAlive() || isBusy() || currentPreviewId() !== previewId) return;
+    if (!recovering && Date.now() >= expiresAt) throw new Error('预览已到期，请重新预览。');
+    ownsBusy = true;
+    setBusy(true);
+    setMessage({ tone: 'muted', text: recovering ? '正在核对原请求…' : '发送中…' });
+    const answer = await tracker.submit(scope, async requestId => {
       const result = await send(requestId);
       return { result, text: formatAccepted(result) };
-    }, confirmRefused);
+    }, {
+      recoverOnly: recovering,
+      async replacePending(original) {
+        if (original.target === previewId || !dialog.isAlive() || currentPreviewId() !== previewId) return false;
+        if (!original.target) {
+          // The first preview seen here is only a baseline for renewal. The original target is unknown.
+          let previews = previewsToRenew.get(tracker);
+          if (!previews) previewsToRenew.set(tracker, previews = new Map());
+          const previous = previews.get(slot);
+          if (previous?.requestId !== original.requestId) previews.set(slot, { requestId: original.requestId, previewId });
+          if (previous?.requestId !== original.requestId || previous.previewId === previewId) {
+            throw new Error('原请求 ' + original.requestId + ' 缺少预览关联，请返回并重新预览。原编号会保留供查询。');
+          }
+        }
+        const text = '原请求 ' + original.requestId + ' 仍待核对。请先查看任务与交易所持仓，确认仍要执行这份新预览。原编号会保留供查询。\n' + confirmText;
+        if (!await dialog.confirm(text, { title: confirmTitle, confirmLabel: '已核对，发送新预览', tone: 'danger' })) return false;
+        if (Date.now() >= expiresAt) throw new Error('新预览已到期，请重新预览。原请求编号仍可查询。');
+        return dialog.isAlive() && currentPreviewId() === previewId;
+      },
+    });
     if (!dialog.isAlive()) return;
-    clearPreview();
+    if (currentPreviewId() === previewId && (answer.state === 'submitted' || !answer.request.target || answer.request.target === previewId)) clearPreview();
     setUnanswered(null);
-    setMessage({ tone: 'ok', text: accepted.text });
-    onAccepted(accepted.result);
+    if (answer.state === 'submitted') {
+      setMessage({ tone: 'ok', text: answer.value.text });
+      onAccepted(answer.value.result);
+    } else {
+      setMessage({ tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });
+    }
   } catch (error) {
     if (!dialog.isAlive()) return;
-    // Without an answer the job may have been accepted: the retry reuses the request id, so it cannot run twice.
-    // Only the confirm's own refusal settles it; anything else (no answer, 401, 5xx, a reused id) keeps the result unknown and the id for the retry.
-    const unknown = !confirmRefused(error);
-    setUnanswered(unknown ? previewId : null);
-    setMessage({ tone: 'err', text: unknown ? `${errorText(error)}（结果未知，可再次点击确认，沿用同一请求编号）` : errorText(error) });
+    if (error instanceof TradeRequestRejected && error.request && !error.request.target && currentPreviewId() === previewId) clearPreview();
+    let unanswered = false;
+    try { unanswered = tracker.has(slot); } catch { /* Keep the original error visible. */ }
+    setUnanswered(unanswered && currentPreviewId() === previewId ? previewId : null);
+    setMessage({ tone: 'err', text: errorText(error) });
   } finally {
-    setBusy(false);
+    if (ownsBusy) setBusy(false);
   }
 }
 

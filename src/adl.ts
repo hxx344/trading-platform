@@ -18,6 +18,7 @@ import {
   type AdlAccountSnapshot, type AdlConfig, type AdlConnector, type AdlEvidenceRow, type AdlOrderReport, type AdlOrderRequest, type AdlPositionSide, type AdlRule, type Direction,
 } from './adl-contracts.ts';
 import type { PairRecord } from './transfer.ts';
+import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
 
 const SIDES = ['long', 'short'] as const;
 const SIDE_NAMES: Record<PairSide, string> = { long: '多侧', short: '空侧' };
@@ -57,7 +58,7 @@ interface Scan {
   nextAt: number;
   note: string | null;
 }
-export interface AdlPairRecord { pairId: string; identity: string; config: AdlConfig; installedAt: number; scans: Record<PairSide, Scan> }
+export interface AdlPairRecord { pairId: string; identity: string; config: AdlConfig; installedAt: number; scans: Record<PairSide, Scan>; configRequestId?: string }
 
 /**
  * When the cumulative fill last grew (L054). `at` is the venue time of the first report that showed the current fill, so a
@@ -965,30 +966,40 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     return null;
   }
 
-  const commandReplayed = (requestId: string, payload: string, session: string): boolean => {
-    const existing = db.prepare('SELECT digest, session FROM commands WHERE request_id = ?').get(requestId) as { digest: string; session: string } | undefined;
-    if (existing && (existing.digest !== payload || existing.session !== session)) reject('request_reused', '请求编号已用于其他内容', 409);
-    return !!existing;
-  };
-  const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-
   /** Durable, idempotent change of a pair's ADL settings; it applies from the next evaluation. */
   function setConfig(input: unknown, session: string) {
-    const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional']);
+    const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional'], ['stopOnly']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseAdlConfig({ autoReduce: raw.autoReduce, batchNotional: raw.batchNotional });
-    const payload = digest({ kind: 'adl-config', pairId, config });
+    const kind = 'adl-config', payload = commandDigest({ kind, pairId, config });
+    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
+    const requirePair = () => configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
+    const saveConfig = (record: AdlPairRecord) => {
+      record.config = config;
+      record.configRequestId = requestId;
+      saveAdlPair(record);
+      const open = openIncident(pairId);
+      if (open && open.status === 'blocked') { open.retryAt = 0; saveIncident(open); }
+      event(null, 'adl-config-changed', { pair: pairId, ...config, requestId });
+    };
+    if (raw.stopOnly !== undefined) {
+      if (raw.stopOnly !== true || config.autoReduce) reject('invalid_value', '应急关闭仅允许关闭自动减仓');
+      return applyStopCommand(db, write, command, () => {
+        const pair = requirePair(), record = readAdlPair(pairId);
+        if (!record || record.identity !== pair.identity || record.config.batchNotional !== config.batchNotional) {
+          return reject('adl_config_changed', 'ADL 配对或批次金额已变化，请刷新后再关闭', 409);
+        }
+        saveConfig(record);
+        return pairView(pair, pairs());
+      }, () => pairView(requirePair(), pairs()));
+    }
     return write(() => {
-      const pair = configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
-      if (!commandReplayed(requestId, payload, session)) {
+      const pair = requirePair();
+      if (!replayedCommand(db, requestId, kind, payload, session)) {
         const record = installPair(pair);
-        db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'adl-config', payload, session, pairId, now());
-        record.config = config;
-        saveAdlPair(record);
-        const open = openIncident(pairId);
-        if (open && open.status === 'blocked') { open.retryAt = 0; saveIncident(open); }
-        event(null, 'adl-config-changed', { pair: pairId, ...config, requestId });
+        recordCommand(db, { ...command, pairIdentity: pair.identity });
+        saveConfig(record);
       }
       return pairView(pair, pairs());
     });
@@ -999,12 +1010,12 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     const raw = exactKeys(input, ['incidentId', 'requestId']);
     const incidentId = text(raw.incidentId, '事件编号', UUID), requestId = raw.requestId;
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
-    const payload = digest({ kind: 'adl-restart', incidentId });
+    const kind = 'adl-restart', payload = commandDigest({ kind, incidentId });
     return write(() => {
-      if (!commandReplayed(requestId, payload, session)) {
+      if (!replayedCommand(db, requestId, kind, payload, session)) {
         const incident = requireIncident(incidentId);
         if (incident.status !== 'halted') reject('adl_not_halted', '只有已停止自动减仓的事件可以重新开始', 409);
-        db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'adl-restart', payload, session, incidentId, now());
+        recordCommand(db, { requestId, kind, digest: payload, session, target: incidentId, acceptedAt: now() });
         transition(incident, 'blocked');
         Object.assign(incident, { activeMs: 0, activeSince: null, restartedAt: now(), restarts: incident.restarts + 1, notSentStreak: 0, haltReason: null, retryAt: 0, reason: '已人工重新开始自动减仓，重新核对现场' });
         saveIncident(incident);
@@ -1054,6 +1065,13 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     sending: (pairId: string): string | null => db.prepare("SELECT 1 FROM adl_batches WHERE pair_id = ? AND settled = 0 AND state IN ('prepared', 'sending', 'open') LIMIT 1").get(pairId) ? 'ADL 减仓单正在发送或挂单' : null,
     pairs: () => { const list = pairs(); return list.map(pair => pairView(pair, list)); },
     incident: (id: string) => incidentView(requireIncident(id)),
+    commandPair(id: string, identity: string | null, requestId: string) {
+      const pair = configurablePairs().find(item => item.id === id);
+      if (!pair) return;
+      if (identity !== null) return pair.identity === identity ? pairView(pair, pairs()) : undefined;
+      const current = readAdlPair(id);
+      if (current?.identity === pair.identity && current.configRequestId === requestId) return pairView(pair, pairs());
+    },
     /** One page of a pair's incidents, newest first; next is where the following page starts, null after the oldest. */
     history(pairId: string, page: { before: PageCursor | null; limit: number }) {
       const rows = (page.before

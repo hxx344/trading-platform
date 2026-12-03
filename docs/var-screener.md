@@ -4,12 +4,12 @@
 
 ## 1 范围与定级
 
-- **风险等级**：R2（新增公开只读外部数据源、内存滚动统计、只读 HTTP 接口与前端页面；不碰下单、划转、凭据、鉴权边界、主库或部署脚本）。
-- **默认开启**：随执行服务默认启用；在 `config.json` 中写 `"varScreener": false` 可关闭（关闭后不建连接、`/api/var-screener*` 返回 `404`、侧栏入口不显示）。
+- 首次接入为 R2。迁移公开采集和原生目录到 market 为 R3，组件回退至 `v0.166.2`。[迁移审查](reviews/2026-12-04-architecture-public-observers.md)
+- 筛选器默认开启。可在设置页的模块开关中停用，或在 `config.json` 写 `"varScreener": false`。停用时结束采集、`/api/var-screener*` 返回 404、侧栏入口隐藏。
 - **不进「从工作台导入」**：本模块仅访问 Variational 及各交易所公开免鉴权行情接口，不依赖工作台数据或任何账户密钥，无需导入向导。
 - **对照页面**：工作台没有同功能页面；按 [frontend.md](frontend.md)《页面开发规则》第 2 条复用本服务 `.aster-module` 面板（`.panel` + `.section-head` + `.connection` + `.table-wrap` + `table.data` + `StateViews.tsx` + `use-live-resource.ts`）。
-- **回滚版本**：`v0.148.0`（`sudo bash install.sh --version v0.148.0`）。本模块无持久化数据库与密钥文件；回退前若 `config.json` 中显式写过 `"varScreener"` 字段，须先删除该键（旧版本 `exactKeys` 不认识该键）。
-- **组件隔离边界**：采集、排序和视图位于 `src/var-screener/` 与 `src/service/var-screener.ts`，公开 REST 元数据解析位于 `src/vendor/variational-stats.ts`。筛选器不导入 `src/varlighter/**`、`perpetual-feed.ts` 或 `perpetual-exchanges.mjs`（满足 `deploy/component-digests.mjs` 对执行面指纹的隔离检查）。
+- 撤销首次接入可回滚至 `v0.148.0`（`sudo bash install.sh --version v0.148.0`）。本模块无持久化数据库与密钥文件；回退前若 `config.json` 中显式写过 `"varScreener"` 字段，须先删除该键（旧版本 `exactKeys` 不认识该键）。
+- market 通过私有 `varScreener` 操作组持有公开采集、期限和筛选视图。执行面保留 HTTP 与同代目录投影，仅在独立运行或旧同行降级时加载本地采集器。公开 REST 元数据继续使用共用解析器。
 
 ## 2 上游接口与数据口径
 
@@ -30,7 +30,7 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 ### 2.2 其他交易所永续资金费率（`src/var-screener/external-funding.ts`）
 
 - **双层数据源优先级**：
-  1. **优先复用行情监控（`source: 'monitor'`）**：若服务配置并正在运行 `monitor.perpetual`（`running() === true`），直接从 `liveQuotes()` 零开销汇总最多 **11 家交易所**（`Binance`、`Bybit`、`OKX`、`Bitget`、`Gate`、`Hyperliquid`、`Lighter`、`Aster`、`Kraken`、`rh-Lighter`、`Entropy`），并自动停止兜底轮询；仅采纳 `comparable !== false`、`delisting !== true` 且 `fundingAt` 在 5 分钟内（且不超前本机 5 秒以上）的报价。
+  1. **优先复用行情监控（`source: 'monitor'`）**：market 在 executor 行情监控订阅有效时复用同一份合约报价，独立运行时从本地监控读取。汇总最多 **11 家交易所**（`Binance`、`Bybit`、`OKX`、`Bitget`、`Gate`、`Hyperliquid`、`Lighter`、`Aster`、`Kraken`、`rh-Lighter`、`Entropy`），并自动停止兜底轮询；仅采纳 `comparable !== false`、`delisting !== true` 且 `fundingAt` 在 5 分钟内（且不超前本机 5 秒以上）的报价。
   2. **按需公开 REST 兜底（`source: 'public_rest'`）**：当 `monitor.perpetual` 未配置或未运行时，在页面活跃查看期间按 60 秒周期并行拉取 **Binance**（`/fapi/v1/premiumIndex` + `/fapi/v1/fundingInfo`）、**Bybit**（`/v5/market/tickers?category=linear`）、**Gate**（`/api/v4/futures/usdt/contracts`）与 **Hyperliquid**（`POST /info` `metaAndAssetCtxs`）；无人查看空闲 120 秒后随 WS `/prices` 一起休眠并中止在途请求。
 - **失败隔离与防猜测规则**：
   - Binance `fundingInfo` 缓存 10 分钟（容忍最旧 1 小时且优先保留已拉到的 `fundingInfo` 即使同轮 `premiumIndex` 失败）；若 `fundingInfo` 不可用且无 1 小时内有效缓存，拒绝猜测默认 8h 周期并对 Binance 本轮报失败。
@@ -48,14 +48,20 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 
 ## 4 服务端与接口
 
-筛选器在 [执行服务模块清单](../src/service/executor-modules.ts) 中声明 HTTP 路由和后台任务，在 [配置清单](../src/service/module-config.ts) 中登记为默认启用。执行服务和本地预览使用同一实例接口。公开数据采集随后台循环启动，退出时关闭连接并释放内存视图。模块可读取监控资金费的运行状态和报价。原生跨所通过 `listingDetail(base)` 读取单个标的，通过 `nativeBases()` 读取目录。首份新统计到达前，原生跨所标的列表返回内置目录，来源记为 `static`。实盘账户、签名器和订单接口由原生执行域持有。
+executor 使用原 [模块清单](../src/service/executor-modules.ts) 挂载 HTTP、功能开关与权限。启用后以私有 IPC 长连接声明采集。market 持有 `varScreener` 操作组，运行公开轮询、开休市与按需实时价、他所费率和筛选视图。监控暂停或未配置时，沿用按需公开 REST，独立排行保活不算监控运行。停用、停服或 IPC 声明断开时清除旧状态并取消采集。market 接收的声明与操作参数是公开读取选项、关注的标的和有界限流期限。[行情操作组](../src/market/observer-data.ts) · [执行面观察装配](../src/service/observer-modules.ts)
 
-执行服务在数据目录的 `var-screener-retry-at` 记录筛选器公开统计轮询最近一次 HTTP 429 的重试截止时间（Unix 毫秒）。收到限流时解析 `Retry-After` 的秒数或 GMT 日期，原子替换文件。重启后仍在有效期内就等待剩余时间，再重新读取公开统计。超过 120 秒上限、过期、缺失或损坏的记录按首次启动处理，存储失败时继续在内存中退避。WS 重新连接，24 小时滚动统计重新积累。原生连接器与价差详情各自管理其直接请求。C1 按 R2 交付，回滚到 `v0.159.1` 时旧程序会忽略该文件。
+原生跨所同步读取执行面投影。market 按统计快照分批发布完整目录，再发布同一快照的状态与实时价更新，保留原 `fetchedAt`、三档报价与已确认的 RWA 类型。首份快照未收齐、连接换代或统计超过 10 分钟时，标的列表使用内置目录并标为 `static`，详情和连接器继续按需直读公开统计。预览和实盘继续独立核验认证盘口与账户。
 
-- **后台采集（`src/var-screener/feed.ts`、`src/service/var-screener.ts`）**：
+market 和 executor 在各自私有状态目录使用同名 `var-screener-retry-at` 文件。接管时 market 取两个目录中有效限流期限的较晚值。确认 HTTP 429 后，market 从 `Retry-After` 的秒数或 GMT 日期算出截止时间，原子写入自身目录，再经 IPC 立即同步到 executor。正常停止 executor 时，释放采集答复回传最终有效截止时间。两端继续接受旧文件格式，忽略过期、损坏或超过当前时间 120 秒的截止。存储失败时，采集进程在内存中等待。WS 与 24 小时统计在切换采集进程后重新积累。
+
+即使 market 已写入截止后被强制终止、来不及发送 IPC，当前安装器也会在旧采集启动前取回该文件中的期限。只回退 market 时，安装器将期限写入执行目录内的 `var-screener-retry-at-handoff`。仍在运行的 executor 开始本地采集或重新向 market 交接时取两份有效期限的较晚值。回退到 `v0.166.2` executor 时，安装器先停止原执行进程。有新版 market 采集来源时，先确认其采集已经结束并取回期限。安装器再合并执行目录的有效期限，写入旧版可读的 `var-screener-retry-at`。此前已单独回退 market 时，仍会合并执行目录内的交接文件。用当前或更新的 `install.sh --version v0.166.2` 回退。`v0.166.2` 自带的安装器只能使用已同步到执行目录的期限。
+
+组件可回退到 `v0.166.2`。旧 executor 启动本地筛选，新 market 等待启用声明。已配置行情套接字的新 executor 只在同代旧同行明确返回未知操作时恢复本地采集，并在切换到新同行前关闭它。断开、超时或协议不兼容时返回 503 并回退原生目录，连接恢复后重新声明。无套接字的独立运行直接使用本地筛选。
+
+- **后台采集（`src/var-screener/feed.ts`）**：
   - REST 每轮完成后等待 30 秒再开始下一轮，单次请求由 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时。遇到 429 时，重试还须等到 `Retry-After` 指定的时刻（5–120 秒，默认 30 秒）。失败时保留本次运行中上次成功的快照与中文原因。
   - 页面读写（`view({ touch: true })` / `setWatch`）触发 `touchViewer()` 唤醒 `/prices` WS 与兜底多所 REST，空闲 120 秒休眠；显式关注列表（最多 20 个标的）2 分钟未续期时回退到按默认双低规则自动挑出的前 20 个开市标的。
-- **HTTP 接口（`src/service/var-screener.ts` 声明路由，`src/http.ts` 校验权限）**：
+- **HTTP 接口（`src/service/observer-http.ts` 声明路由，`src/http.ts` 校验权限）**：
   - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
   - `POST /api/var-screener/watch`：须带会话与 `x-pa-executor: 1`；接收 `{ symbols: string[] }`（最多 20 个 `/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/` 且剥离 `-PERP`/`-SWAP` 后非空，与 `VALID_WATCH_SYMBOL` 一致），同步 `/prices` 实时监控名单并返回 `{ watching, limit }`；前端 `web/src/api.ts` 已将其纳入只读查询类 POST 白名单（不误报写操作状态未知）。
 

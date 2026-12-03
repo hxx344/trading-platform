@@ -592,3 +592,65 @@ test('任务因阈值界限零成交（发送前越过界限、首腿 IOC 在界
   await rules.tick();
   assert.deepEqual([live(rules).failures, live(rules).phase], [1, 'holding']);
 }));
+
+test('原油与海力士规则操作：回执与实盘启停同事务，失败、重启及不同意图同号可核对', async () => withLive(async ({ rules, file, reopen, ex }) => {
+  const subject = 'original-session', signal = new AbortController().signal;
+  for (const config of [oil(), hynix()]) rules.create({ config });
+  const all = (rules.view() as { rules: RuleView[] }).rules;
+  for (const snap of all) {
+    const requestId = randomUUID(), body = { revision: snap.revision, confirmLive: true, requestId };
+    const route = { domain: 'oil-rules' as const, operation: 'live', requestId };
+    const other = new DatabaseSync(file);
+    try {
+      other.exec(`CREATE TRIGGER test_request_refused BEFORE INSERT ON rule_trade_identities
+        WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT,'receipt error'); END`);
+      assert.throws(() => rules.act(snap.id, 'live', body, subject), /receipt error/);
+      assert.deepEqual(await rules.tradeRequests.read(route, { subject, signal }), { state: 'unknown' });
+      assert.equal(other.prepare('SELECT revision FROM rules WHERE id=?').get(snap.id)!.revision, snap.revision);
+      other.exec('DROP TRIGGER test_request_refused');
+    } finally { other.close(); }
+    rules.act(snap.id, 'live', body, subject);
+    rules.act(snap.id, 'live', body, subject);
+    assert.throws(() => rules.act(snap.id, 'live', { ...body, revision: snap.revision + 1 }, subject), code('request_reused'));
+    assert.deepEqual(await rules.tradeRequests.read(route, { subject: 'different-session', signal }), { state: 'unknown' });
+    const known = await rules.tradeRequests.read(route, { subject, signal });
+    assert.equal(known.state, 'accepted');
+    if (known.state === 'accepted') assert.equal(known.receipt.reference.id, snap.id);
+  }
+  assert.equal(ex.confirms.length, 0, '页面提交的规则切换只登记受理，由原轮询下单');
+  const liveRule = first(rules), requestId = randomUUID();
+  rules.act(liveRule.id, 'disable', { revision: liveRule.revision, requestId }, subject);
+  const after = reopen();
+  const result = await after.tradeRequests.read({ domain: 'oil-rules', operation: 'disable', requestId }, { subject, signal });
+  assert.equal(result.state, 'accepted');
+  assert.equal(live(after).enabled, false);
+}));
+
+test('原油和海力士实盘停用独立于可回滚投影，重启后同号不再停止', () => withLive(async ({ rules, file, ex, reopen }) => {
+  for (const config of [oil(), hynix()]) rules.create({ config });
+  const snapshots = (rules.view() as { rules: RuleView[] }).rules;
+  const subject = 'original-session', signal = new AbortController().signal;
+  const other = new DatabaseSync(file);
+  try {
+    other.exec("CREATE TRIGGER test_disable_receipt_error BEFORE INSERT ON rule_trade_requests WHEN NEW.action='disable' BEGIN SELECT RAISE(ROLLBACK,'receipt error'); END");
+    const stopped = [];
+    for (const snapshot of snapshots) {
+      rules.act(snapshot.id, 'live', { revision: snapshot.revision, confirmLive: true }, subject);
+      const requestId = randomUUID(), operation = 'disable';
+      const body = { revision: snapshot.revision + 1, requestId };
+      rules.act(snapshot.id, operation, body, subject);
+      stopped.push({ id: snapshot.id, body });
+      assert.equal((await rules.tradeRequests.read({ domain: 'oil-rules', operation, requestId }, { subject, signal })).state, 'accepted');
+    }
+    assert.ok((rules.view() as { rules: RuleView[] }).rules.every(rule => rule.live?.enabled === false));
+    await rules.tick();
+    assert.equal(ex.confirms.length, 0);
+    const restarted = reopen();
+    for (const { id, body } of stopped) {
+      restarted.act(id, 'enable', { revision: body.revision + 1, confirmLive: true }, subject);
+      assert.throws(() => restarted.act(id, 'disable', body, 'another-login'), code('request_reused'));
+      restarted.act(id, 'disable', body, subject);
+      assert.equal((restarted.view() as { rules: RuleView[] }).rules.find(rule => rule.id === id)!.live!.enabled, true);
+    }
+  } finally { other.close(); }
+}));

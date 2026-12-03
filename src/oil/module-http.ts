@@ -1,3 +1,4 @@
+import { ContractError } from '../contracts.ts';
 import type { ModuleHttp } from '../module-routes.ts';
 
 export interface OilHttpViews {
@@ -7,7 +8,7 @@ export interface OilHttpViews {
     view(): unknown;
     create(body: unknown): unknown;
     update(id: string, body: unknown): unknown;
-    act(id: string, action: string, body: unknown): unknown;
+    act(id: string, action: string, body: unknown, session?: string): unknown;
   };
   pnl?(range: string, page: number): unknown;
 }
@@ -39,7 +40,8 @@ export function oilHttp(oil: OilHttpViews | undefined): ModuleHttp {
         if (!rules) return noOil;
         const [id, action] = request.params;
         const body = await request.readJson();
-        return ok(action === 'update' ? rules.update(id!, body) : rules.act(id!, action!, body));
+        if (request.access !== 'session') throw new ContractError(401, 'session', '需要登录');
+        return ok(action === 'update' ? rules.update(id!, body) : rules.act(id!, action!, body, request.sessionId));
       } },
     ],
     fallbacks: [{ prefix: '/api/oil/', handle: ({ url }) =>

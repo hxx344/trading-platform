@@ -48,6 +48,5 @@ export function createOptionData(): MarketOperations {
       if (kind === 'ticker' && (typeof symbol !== 'string' || !/^BTC-\d{1,2}[A-Z]{3}\d{2}-\d+(?:\.\d+)?-[CP](?:-USDT|-USDC)?$/.test(symbol) || symbol.length > 80)) throw new MarketError('期权合约无效', 400);
       return readOptionData(kind, typeof symbol === 'string' ? symbol : undefined, signal);
     },
-    stream() { throw new MarketError('期权链使用定时快照', 404); },
   };
 }

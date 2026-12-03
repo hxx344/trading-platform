@@ -4,10 +4,14 @@
 // - 验证升级兼容清理（旧配置清空关停、旧版活跃持仓转 stuck+halt 并支持 DISMISS）、崩溃恢复/unknown 查单与引擎+只读接口+MCP 全链路。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createDexCommandStore } from '../src/dex/command-store.ts';
+import { dexCommandKey } from '../src/dex/command-write.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
+import { dexCommandId } from '../src/dex/trade-commands.ts';
 import { readTokenAllows } from '../src/read-token.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import { DEFAULT_LIVE_SETTINGS, LiveError } from '../src/varlighter/live.ts';
@@ -1351,12 +1355,24 @@ test('订单记录：同步回报时补记发单与回报时刻的两腿一档�
   assert.equal(brokenPos.entryQuote > 0, true);
 });
 
-test('零成交开仓单的写盘失败：与其余状态一起留到下一次写盘补写，期间按原有规则不发新单（第 53 节）', async t => {
+for (const recovery of ['tick', 'numbered'] as const) test(`零成交开仓单写盘失败后由${recovery === 'tick' ? '原有调度' : '编号恢复命令'}补写，期间不发新单`, async t => {
   const h = setupScalpHarness(t);
   const { store, state, setLeadQuote, setEntQuote, settle } = h;
   let failTx = false;
+  let rejectReceipt: string | undefined;
   let txCount = 0;
-  const flaky = { ...store, writeLiveTransaction: (work: () => void) => { txCount++; if (failTx) throw new Error('disk full'); store.writeLiveTransaction(work); } } as typeof store;
+  const flaky: typeof store = {
+    ...store,
+    writeLiveTransaction(work) {
+      txCount++;
+      if (failTx) throw new Error('disk full');
+      store.writeLiveTransaction(work);
+    },
+    setState(key, value, at) {
+      if (key === rejectReceipt) throw new Error('回执写入故障替身');
+      store.setState(key, value, at);
+    },
+  };
   const trader = h.build(flaky);
   const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
   trader.updateConfig({
@@ -1399,12 +1415,35 @@ test('零成交开仓单的写盘失败：与其余状态一起留到下一次�
   await trader.idle();
   assert.equal(state.sent.length, 1, '状态没写完时不发新单');
 
-  // 写盘恢复：下一轮调度把积压的状态连同零成交开仓单一起补写。
   failTx = false;
   const before = txCount;
-  trader.tick();
-  await settle();
-  await trader.idle();
+  if (recovery === 'tick') {
+    trader.tick();
+    await settle();
+    await trader.idle();
+  } else {
+    const operation = 'scalp-resume', session = 'scalp-test-session';
+    const commands = createDexCommandStore(flaky, () => state.clock);
+    const project = () => undefined;
+    const submit = (requestId: string, failReceipt = false) => commands.submit(operation, { requestId, input: {} }, session,
+      async (_input, commit) => {
+        if (failReceipt) rejectReceipt = dexCommandKey(requestId);
+        try { return { status: 200, body: trader.resume(commit) }; }
+        finally { rejectReceipt = undefined; }
+      }, project);
+
+    const failedId = dexCommandId(operation, 'write', randomUUID());
+    await assert.rejects(submit(failedId, true), /保存恢复状态失败/);
+    assert.equal(commands.read(operation, failedId, session, project).state, 'unknown');
+    assert.equal(store.state(SCALP_LIVE_OPEN_MISSES_KEY), null, '回执写入失败时回滚零成交记录');
+    assert.equal(store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)?.length, 1, '回执写入失败时也回滚持仓状态');
+
+    const acceptedId = dexCommandId(operation, 'write', randomUUID());
+    assert.equal((await submit(acceptedId)).status, 200);
+    const receipt = commands.read(operation, acceptedId, session, project);
+    assert.ok(receipt.state === 'accepted');
+    assert.deepEqual(receipt.receipt.reference, { kind: 'scalp-runtime', id: 'scalp/runtime' });
+  }
   assert.ok(txCount > before);
   const persisted = store.state<ScalpOpenMiss[]>(SCALP_LIVE_OPEN_MISSES_KEY);
   assert.equal(persisted?.length, 1, '补写后新键落库');

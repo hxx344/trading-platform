@@ -5,6 +5,7 @@ import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, 
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { keccak256 } from '../aster/eip712.ts';
+import { UUID } from '../contracts.ts';
 import { GAS_PRICE_ORACLE } from './chain.ts';
 import { AbiReader, addressOf, bytesOf, callData, concatBytes, hexOf, isAddress, lower, minimalBytes, quantity, rlpEncode, signTransaction, unsignedTransaction, type Eip1559Transaction } from './codec.ts';
 import { deploymentData } from './deploy-data.ts';
@@ -19,7 +20,15 @@ export const DEFAULT_RPC_URL = 'https://mainnet.base.org';
 /** 部署交易发出后多久还没上链，才允许在同一个 nonce 上加价重发。 */
 export const REDEPLOY_AFTER_MS = 5 * 60_000;
 
-export interface PendingDeploy { nonce: number; hash: string; maxFeePerGas: string; maxPriorityFeePerGas: string; at: number }
+interface DeployTransaction { nonce: number; hash: string; maxFeePerGas: string; maxPriorityFeePerGas: string; at: number; requestId?: string }
+export interface PendingDeploy extends DeployTransaction { previous?: DeployTransaction }
+export interface DeploymentSendEvidence { requestId: string; hash: string; sendStatus: 'acknowledged' | 'rejected' }
+export interface DeploymentCheck {
+  nonce: number;
+  owner: string;
+  contractStatus: 'ready' | 'nonce-spent';
+  outcomes: Record<string, 'mined-success' | 'mined-reverted'>;
+}
 export interface MevWallet {
   privateKey: string;
   /** 利润收款地址，也是执行合约的 owner。 */
@@ -29,15 +38,47 @@ export interface MevWallet {
   /** 部署完成并核对过代码后才有。 */
   executor?: string;
   deploy?: PendingDeploy;
+  stagedDeploy?: PendingDeploy;
+  deploymentChecks?: DeploymentCheck[];
+  deploymentSend?: DeploymentSendEvidence;
 }
+
+const validTransaction = (value: unknown): boolean => {
+  if (!value || typeof value !== 'object') return false;
+  const tx = value as Record<string, unknown>;
+  return Number.isSafeInteger(tx.nonce) && typeof tx.hash === 'string'
+    && typeof tx.maxFeePerGas === 'string' && typeof tx.maxPriorityFeePerGas === 'string' && Number.isFinite(tx.at)
+    && (tx.requestId === undefined || typeof tx.requestId === 'string' && UUID.test(tx.requestId));
+};
+const validPending = (value: unknown): boolean => {
+  if (!validTransaction(value)) return false;
+  const { previous, nonce } = value as PendingDeploy;
+  return previous === undefined || validTransaction(previous) && previous.nonce === nonce;
+};
+const validDeploymentSend = (value: unknown): boolean => {
+  if (!value || typeof value !== 'object') return false;
+  const evidence = value as Record<string, unknown>;
+  return typeof evidence.requestId === 'string' && UUID.test(evidence.requestId)
+    && typeof evidence.hash === 'string' && /^0x[0-9a-f]{64}$/i.test(evidence.hash)
+    && (evidence.sendStatus === 'acknowledged' || evidence.sendStatus === 'rejected');
+};
+const validDeploymentCheck = (value: unknown): boolean => {
+  if (!value || typeof value !== 'object') return false;
+  const check = value as Record<string, unknown>;
+  return Number.isSafeInteger(check.nonce) && isAddress(check.owner) && ['ready', 'nonce-spent'].includes(String(check.contractStatus))
+    && !!check.outcomes && typeof check.outcomes === 'object' && !Array.isArray(check.outcomes)
+    && Object.entries(check.outcomes).every(([hash, outcome]) => /^0x[0-9a-f]{64}$/i.test(hash) && (outcome === 'mined-success' || outcome === 'mined-reverted'));
+};
 
 const validWallet = (value: unknown): value is MevWallet => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const raw = value as Record<string, unknown>, deploy = raw.deploy as Record<string, unknown> | undefined;
+  const raw = value as Record<string, unknown>;
   return typeof raw.privateKey === 'string' && /^0x[0-9a-fA-F]{64}$/.test(raw.privateKey) && isAddress(raw.owner)
     && (raw.rpcUrl === undefined || validRpcUrl(raw.rpcUrl)) && (raw.executor === undefined || isAddress(raw.executor))
-    && (deploy === undefined || (!!deploy && typeof deploy === 'object' && Number.isSafeInteger(deploy.nonce) && typeof deploy.hash === 'string'
-      && typeof deploy.maxFeePerGas === 'string' && typeof deploy.maxPriorityFeePerGas === 'string' && Number.isFinite(deploy.at)));
+    && (raw.deploy === undefined || validPending(raw.deploy))
+    && (raw.stagedDeploy === undefined || validPending(raw.stagedDeploy))
+    && (raw.deploymentSend === undefined || validDeploymentSend(raw.deploymentSend))
+    && (raw.deploymentChecks === undefined || (Array.isArray(raw.deploymentChecks) && raw.deploymentChecks.every(validDeploymentCheck)));
 };
 
 /** 没有文件返回 null；读不懂时抛错（不带文件内容）。 */

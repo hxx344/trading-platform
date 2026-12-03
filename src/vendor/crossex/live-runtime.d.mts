@@ -6,15 +6,21 @@ export interface CrossexConnectionView {
   keySuffix: string | null; apiKeySuffix: string | null; version: number; positionMode: string | null;
   permissions: { read: string; trade: string }; lastVerifiedAt: number | null; error: string | null;
 }
+export interface CrossexRequestSession { session: string; bind: boolean; numbered?: true }
+type CrossexRequestKind = 'confirm' | 'cancel';
+export type CrossexCommandEvidence =
+  | { kind: CrossexRequestKind; id: string; acceptedAt: number; status: string }
+  | { kind: CrossexRequestKind; rejection: 'precondition_failed' };
 export interface CrossexLiveRuntime {
   connection(input: { apiKey: string; apiSecret: string; exchangeType?: string }): Promise<unknown>;
   disconnect(): Promise<unknown>;
   refresh(options?: { includeView?: boolean; [key: string]: unknown }): Promise<unknown>;
   preview(input: unknown): Promise<unknown>;
   openCapacity(input: unknown): Promise<unknown>;
-  confirm(input: unknown): Promise<unknown>;
-  cancel(input: unknown): Promise<unknown>;
-  requestStatus(requestId: unknown): Promise<unknown>;
+  confirm(input: unknown, scope?: CrossexRequestSession): Promise<unknown>;
+  cancel(input: unknown, scope?: CrossexRequestSession): Promise<unknown>;
+  requestStatus(requestId: unknown, session?: string): Promise<unknown>;
+  commandEvidence(requestId: string, session: string): CrossexCommandEvidence | null;
   refreshDetails(): Promise<unknown>;
   view(options?: Record<string, unknown>): Record<string, any>;
   connectionView(): CrossexConnectionView;

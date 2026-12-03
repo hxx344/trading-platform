@@ -5,6 +5,7 @@ export type { DexAccountsState } from './keys.ts';
 
 // DEX 价差服务的本机协议（docs/dexspread.md 第 11.2 节）。只有执行服务账户（DEX 通信组）能连这个套接字。
 export const DEX_PATH = '/dex/v1/';
+export const DEX_TRADE_IPC = 'trade-command';
 export const DEX_PROTOCOL = 1;
 export const DEX_INSTANCE_HEADER = 'x-dex-instance';
 /** 转发的请求体上限：参数 64 KB，回测与其余请求按执行面原来的默认上限。 */
@@ -17,7 +18,7 @@ export const DEX_BACKTEST_TIMEOUT_MS = 120_000;
 /** page 里 path 的写法：`/api/varlighter/` 之后的部分。 */
 export const DEX_PAGE_PATH = /^[a-z][a-z0-9/-]{0,63}$/;
 
-export interface DexPageRequest { method: 'GET' | 'POST'; path: string; query: [string, string][]; body?: unknown; /** 只读令牌调用时为 true，禁止 GET 视图触发外网请求。 */ noFetch?: boolean }
+export interface DexPageRequest { method: 'GET' | 'POST'; path: string; query: [string, string][]; body?: unknown; /** 只读令牌调用时为 true，禁止 GET 视图触发外网请求。 */ noFetch?: boolean; /** 只出现在专用交易 IPC 里，由执行面会话提供。 */ tradeSubject?: string }
 export interface DexPageAnswer { status: number; body: unknown }
 /**
  * 执行面推给 DEX 的 Var token 状态；token 为空表示没有可用 token，problem 是给页面的提示。`seq` 单调递增（毫秒时刻起算），

@@ -1,7 +1,7 @@
 // 实盘准备页签：上线前核对清单、全局参数与风控、自动配对的组合开关与手动配对、待确认规格的配对、各场所的采集状态。
 import { useMemo, useRef, useState } from 'react';
 import { CircleAlert, CircleCheck, CircleDashed, LoaderCircle, Plus, Save, Trash2 } from 'lucide-react';
-import { api } from '../api.ts';
+import { dexCommand } from './dex-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -64,7 +64,7 @@ function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
   };
   const submit = (global: typeof current, done: string, saving = false) => {
     void write.run(saving ? 'save' : 'pause', async () => {
-      await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(view.settings, { global }) });
+      await dexCommand('settings', settingsBody(view.settings, { global }));
       await onChanged();
       if (saving) setDraft(previous => previous === draft ? null : previous);
     }, () => done);
@@ -116,7 +116,7 @@ function CombosPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
     if (latestEntry && latestEntry.enabled === on) return;
     const latestEnabled = latestCombos.filter(item => item.enabled).map(item => item.combo);
     const next = on ? [...latestEnabled, combo] : latestEnabled.filter(item => item !== combo);
-    void write.run(`combo:${combo}`, () => api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(settingsRef.current, { combos: next }) }),
+    void write.run(`combo:${combo}`, () => dexCommand('settings', settingsBody(settingsRef.current, { combos: next })),
       () => { void onChanged(); return on ? `已开启 ${comboLabel(combo)}` : `已关闭 ${comboLabel(combo)}`; });
   };
   return <section className="panel" aria-label="自动配对">
@@ -152,7 +152,7 @@ function PairsPanel({ view, markets, onChanged }: { view: StateView; markets: Re
   const ratio = Number(form.ratio);
   const gap = aMark && bMark && Number.isFinite(ratio) && ratio > 0 ? (aMark / (ratio * bMark) - 1) * 10_000 : null;
   const save = (next: CustomPair[], done: string, targetSettings = view.settings) => {
-    void write.run('pairs', () => api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(targetSettings, { pairs: next }) }), () => { void onChanged(); return done; });
+    void write.run('pairs', () => dexCommand('settings', settingsBody(targetSettings, { pairs: next })), () => { void onChanged(); return done; });
   };
   const add = () => { if (parsed.ok) save([...pairs, parsed.value], `已添加 ${customPairKey(parsed.value)}，目录里两条腿都在时开始采集`); };
   const remove = async (pair: CustomPair) => {
@@ -248,7 +248,7 @@ function IdentityPanel({ view, onChanged }: { view: StateView; onChanged: () => 
   const toggle = (row: StateView['rows'][number], on: boolean) => {
     const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
     void write.run(`confirm:${row.key}`, async () => {
-      await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(view.settings, { confirmed: toggleConfirmed(confirmed, row.key, on) }) });
+      await dexCommand('settings', settingsBody(view.settings, { confirmed: toggleConfirmed(confirmed, row.key, on) }));
       await onChanged().catch(() => {});
     }, () => (on ? `${label} 已确认两边规格相同` : `${label} 已撤销确认`));
   };

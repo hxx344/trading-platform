@@ -69,7 +69,8 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
       heartbeat = setInterval(() => write('\n'), HEARTBEAT_MS);
       heartbeat.unref();
       // The owner may subscribe synchronously and register its cleanup on signal, or run an asynchronous feed.
-      if (group) await group.stream(op, input, value => {
+      if (group && !group.stream) throw new MarketError('未知公开行情订阅', 404);
+      if (group?.stream) await group.stream(op, input, value => {
         if (signal.aborted) return;
         try { write(JSON.stringify([++sequence, value]) + '\n'); }
         catch { res.destroy(); finish(); }

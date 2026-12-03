@@ -7,6 +7,7 @@
 // - 所有动作串行：同一时刻只有一笔单在途。
 // - 平不掉、结果一直未知或账户持仓与记录对不上时进入「停止」：不再开新仓，等人处理后在页面上恢复。
 // - 账户应当专用：同一市场上有手动仓位会被当成对不上（L205）。
+import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import type { KeyVenue } from '../dex/keys.ts';
 import type { AccountSnapshot } from './accounts.ts';
 import type { ArbOpenMode } from './arb-adaptive.ts';
@@ -601,12 +602,12 @@ export function createLiveTrader(deps: LiveDeps) {
     const room = (net - (position.strategy?.notionalUsd ?? gross / 2) * execSettings.revertMinNetBps / 10_000) / gross * 1e4;
     return Number.isFinite(room) ? room : -Infinity;
   }
-  function saveCloseTransition(position: LivePosition, mutate: () => void, afterSave?: () => void): void {
+  function saveCloseTransition(position: LivePosition, mutate: () => void, afterSave?: () => void, command?: DexCommandWrite): void {
     const prevState = position.state, prevReason = position.closeReason, prevSignalAt = position.closeSignalAt;
     const prevTries = position.tries, prevRetryAt = position.retryAt, prevWaitSince = position.waitSince, prevUpdatedAt = position.updatedAt;
     mutate();
     try {
-      save(position);
+      writeDexChange(command, position.id, () => save(position));
       afterSave?.();
     } catch (error) {
       position.state = prevState;
@@ -665,8 +666,9 @@ export function createLiveTrader(deps: LiveDeps) {
     for (const leg of [position.a, position.b]) net += (leg.qty > 0 ? (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote - leg.entryQuote * Math.min(1, leg.exitQty / leg.qty)) : 0) - leg.feesUsd;
     return net;
   }
-  function finish(position: LivePosition, reason: string, note: string): boolean {
+  function finish(position: LivePosition, reason: string, note: string, command?: DexCommandWrite): boolean {
     const time = now();
+    const previousNote = position.note, previousUpdatedAt = position.updatedAt;
     if (!position.finishPending) {
       const minCooldown = position.strategy?.arb && reason === 'revert' ? ARB_REVERT_MIN_COOLDOWN_MS : MIN_COOLDOWN_MS;
       const duration = reason === 'not_filled' ? Math.max(5_000, execSettings.notFilledCooldownSec * 1_000)
@@ -694,7 +696,10 @@ export function createLiveTrader(deps: LiveDeps) {
     let cooldown: Record<string, number> = {};
     try {
       // 先单独持久化收尾意图，尤其是人工确认。终态事务中途退出后只重试结算。
-      if (unsavedFinishes.has(position)) { save(position); unsavedFinishes.delete(position); }
+      if (unsavedFinishes.has(position)) {
+        writeDexChange(command, position.id, () => save(position));
+        unsavedFinishes.delete(position);
+      }
       store.writeLiveTransaction(() => {
         store.saveLive(closed);
         if (nextRuntime !== runtime) store.setState(LIVE_RUNTIME_KEY, nextRuntime, time);
@@ -708,6 +713,12 @@ export function createLiveTrader(deps: LiveDeps) {
         if (pause) store.event(finishPending.at, 'live', symbol, '连续两次单腿，已暂停这个配对的实盘');
       });
     } catch (error) {
+      if (command && unsavedFinishes.delete(position)) {
+        delete position.finishPending;
+        position.note = previousNote;
+        position.updatedAt = previousUpdatedAt;
+        return false;
+      }
       position.retryAt = time + RETRY_MS;
       if (!alerts.some(item => item.key === `finish:${position.id}`)) log(`varlighter: 实盘 ${symbol} 等待保存结算：${message(error)}`);
       finishAlert(position);
@@ -1679,7 +1690,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const kick = () => { void drive().catch(error => log(`varlighter: 实盘推进失败：${message(error)}`)); };
 
-  function requestClose(position: LivePosition, reason: string, signalAt = now()): boolean {
+  function requestClose(position: LivePosition, reason: string, signalAt = now(), command?: DexCommandWrite): boolean {
     if (position.state === 'closing' && position.closeReason === 'revert' && reason !== 'revert') {
       saveCloseTransition(position, () => {
         position.closeReason = reason;
@@ -1687,7 +1698,7 @@ export function createLiveTrader(deps: LiveDeps) {
         position.retryAt = 0;
       }, () => {
         revertCooldownUntil.delete(position.id);
-      });
+      }, command);
       return true;
     }
     if (position.state === 'open') {
@@ -1696,7 +1707,7 @@ export function createLiveTrader(deps: LiveDeps) {
         position.state = 'closing'; position.closeReason = reason; position.closeSignalAt = signalAt; position.tries = 0; position.retryAt = 0;
       }, () => {
         revertCooldownUntil.delete(position.id);
-      });
+      }, command);
       return true;
     }
     // 还在开仓的不动：开仓走完变成持有中后，引擎下一次判断会再给出平仓信号。
@@ -1736,7 +1747,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
 
   /** 两阶段更新实盘设置：write() 仅在事务内写库，待外层 COMMIT 成功后再执行 apply() 发布内存状态与事件。 */
-  function prepareUpdate(body: unknown, known: (key: string) => boolean): { write: () => void; apply: () => LiveSettings } {
+  function prepareUpdate(body: unknown, known: (key: string) => boolean): { next: LiveSettings; write: () => void; apply: () => LiveSettings } {
     if (!isObject(body)) throw new LiveError('invalid_params', '实盘设置格式无效');
     const { exec: execRaw, ...rest } = body;
     const hasBase = Object.keys(rest).length > 0, hasExec = 'exec' in body;
@@ -1745,6 +1756,7 @@ export function createLiveTrader(deps: LiveDeps) {
       : settings;
     const nextExec = hasExec ? readLiveExecSettings(execRaw, execSettings) : execSettings;
     return {
+      next,
       write() {
         if (!hasBase && !hasExec) return;
         const save = store.saveLiveState ?? store.setState, time = now();
@@ -1942,34 +1954,37 @@ export function createLiveTrader(deps: LiveDeps) {
       return staged.apply();
     },
     /** 手动平一笔实盘持仓（包含可升级为立即强平的保利回归持仓）。 */
-    close(body: unknown): { ok: true } {
+    close(body: unknown, command?: DexCommandWrite): { ok: true } {
       const position = isObject(body) && typeof body.id === 'string' ? active.get(body.id) : undefined;
       if (!position) throw new LiveError('not_found', '没有这笔实盘持仓', 404);
       if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
       if (position.state !== 'open' && !(position.state === 'closing' && position.closeReason === 'revert')) {
         throw new LiveError('busy', position.state === 'stuck' ? '这笔持仓需要人工处理' : '这笔持仓正在开仓或平仓中', 409);
       }
-      requestClose(position, 'manual', now());
+      requestClose(position, 'manual', now(), command);
       kick();
       return { ok: true };
     },
     /** 人工在交易所处理完一笔卡住的持仓后，把它标记为已结束（不发任何单）。 */
-    dismiss(body: unknown): { ok: true } {
+    dismiss(body: unknown, command?: DexCommandWrite): { ok: true } {
       const position = isObject(body) && typeof body.id === 'string' && body.confirm === 'DISMISS' ? active.get(body.id) : undefined;
       if (!position) throw new LiveError('not_found', '没有这笔实盘持仓（需要确认文字 DISMISS）', 404);
       if (position.finishPending) throw new LiveError('busy', FINISH_WAIT_NOTE, 409);
       if (position.state !== 'stuck') throw new LiveError('busy', '只有需要人工处理的持仓才能这样结束', 409);
-      if (!finish(position, 'dismissed', '已人工处理，按记录到的成交结算')) throw new LiveError('storage_unavailable', FINISH_WAIT_NOTE, 503);
+      if (!finish(position, 'dismissed', '已人工处理，按记录到的成交结算', command)) throw new LiveError('storage_unavailable', FINISH_WAIT_NOTE, 503);
       return { ok: true };
     },
     /** 清除停止与配对暂停。有卡住的持仓时不能恢复。 */
-    resume(): { ok: true } {
+    resume(command?: DexCommandWrite): { ok: true } {
       if ([...active.values()].some(position => position.state === 'stuck')) throw new LiveError('busy', '还有需要人工处理的实盘持仓，先处理并结束它', 409);
       if (runtime.halt && [...active.values()].some(position => [position.pending, position.pendingB].some(order => order && now() - order.sentAt >= UNKNOWN_STUCK_MS))) {
         throw new LiveError('busy', '还有超时订单正在核对，请稍后再恢复', 409);
       }
-      runtime.halt = null; runtime.paused = {}; runtime.singles = {}; autoBrakes.clear(); missHistory.clear(); mismatchStreak = 0; nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
-      saveRuntime();
+      const next = { ...runtime, halt: null, paused: {}, singles: {} };
+      command?.(() => (store.saveLiveState ?? store.setState)(LIVE_RUNTIME_KEY, next, now()), 'live/runtime');
+      runtime = next;
+      autoBrakes.clear(); missHistory.clear(); mismatchStreak = 0; nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
+      if (!command) saveRuntime();
       event(null, '实盘已恢复');
       return { ok: true };
     },

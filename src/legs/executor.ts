@@ -16,7 +16,9 @@ import type { RebalanceMethod } from './pair-balance.ts';
 import { createJobHistory, type PairJobRecords } from './job-history.ts';
 import type { LegRuleReads, PairExecutionPolicies } from './pair-policy.ts';
 import type { RebalanceLegRead, RebalancePolicy } from './rebalance-policy.ts';
-import { commandDigest as digest, createAcceptance, REBALANCE_ACTION } from './acceptance.ts';
+import { createAcceptance, REBALANCE_ACTION } from './acceptance.ts';
+import { applyStopCommand, commandResolution, commandDigest as digest, decidePreviewCommand, installCommandReceipts, readCommandReceipt, recordCommand, replayedCommand } from './command-receipts.ts';
+import type { TradeRequestResolution } from '../trade-request.ts';
 import { commitPlacement, placePrepared, preparePlacement } from './order-placement.ts';
 import { ackHint, createOrderEvidenceReader, interruptedPlacement, isStrategy, strategyIdentity } from './order-reconciliation.ts';
 import { fitBatches } from './preview-batches.ts';
@@ -466,6 +468,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         db.prepare('UPDATE writer SET expires_at = ? WHERE id = 1').run(expiresAt);
       } else {
         if (row && row.expires_at > at) return null;
+        installCommandReceipts(db);
         generation = (row?.generation ?? 0) + 1;
         db.prepare('INSERT INTO writer(id, owner, generation, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, generation = excluded.generation, expires_at = excluded.expires_at')
           .run(owner, generation, expiresAt);
@@ -1100,7 +1103,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   });
   function confirm(input: unknown, session: string): { accepted: true; duplicate: boolean; job: ReturnType<typeof jobView> } {
     const body = parseConfirm(input);
-    return write(() => confirmInTransaction(body, session));
+    const kind = 'confirm', payload = digest({ kind, previewId: body.previewId, confirmLive: body.confirmLive });
+    return decidePreviewCommand(db, write, { requestId: body.requestId, kind, digest: payload, session, target: body.previewId, acceptedAt: now() },
+      () => confirmInTransaction(body, session));
   }
 
   /**
@@ -1139,45 +1144,39 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   function confirmFourLeg(input: unknown, session: string): { accepted: true; duplicate: boolean; group: string; jobs: ReturnType<typeof jobView>[] } {
     const body = parseConfirm(input);
     const payload = digest({ kind: 'confirm-four-leg', previewId: body.previewId, confirmLive: body.confirmLive });
-    return write(() => confirmFourInTransaction(body, session, payload));
+    return decidePreviewCommand(db, write, { requestId: body.requestId, kind: 'confirm-four-leg', digest: payload, session, target: body.previewId, acceptedAt: now() },
+      () => confirmFourInTransaction(body, session, payload));
   }
   /** Page and API view of a four-leg preview: each plan as publicPreview shows it. */
   const publicFourLegPreview = (value: FourLegPreview) => ({ ...value, parts: value.parts.map(publicPreview) });
 
   function requestStop(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
     if (!UUID.test(requestId)) reject('request_id', '请求编号无效');
-    const payload = digest({ kind: 'stop', jobId });
-    return write(() => {
-      const existing = db.prepare('SELECT * FROM commands WHERE request_id = ?').get(requestId) as { digest: string; session: string } | undefined;
-      if (existing && (existing.digest !== payload || existing.session !== session)) reject('request_reused', '请求编号已用于其他内容', 409);
+    const kind = 'stop', payload = digest({ kind, jobId });
+    const command = { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() };
+    return applyStopCommand(db, write, command, () => {
       const job = readJob(jobId);
-      if (!existing) {
-        db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'stop', payload, session, jobId, now());
-        if (!FINAL_JOB.has(job.status)) { db.prepare('INSERT OR IGNORE INTO stop_requests(job_id, request_id, requested_at) VALUES (?, ?, ?)').run(jobId, requestId, now()); event(jobId, 'stop-requested', { requestId }); }
-        // A four-leg stop stops both venues' jobs (docs/oil.md 11.3).
-        // The other venue gets the linked halt, not a stop: its lead stops and is withdrawn, its fills are still hedged, so
-        // no exposure is left on the venue the user did not stop.
-        if (job.group && !FINAL_JOB.has(job.status)) haltPeer(job, `${VENUE_NAMES[job.legs[0].venue]} 任务已请求停止`, { requestId });
+      if (!FINAL_JOB.has(job.status)) {
+        db.prepare('INSERT OR IGNORE INTO stop_requests(job_id, request_id, requested_at) VALUES (?, ?, ?)').run(jobId, requestId, now());
+        event(jobId, 'stop-requested', { requestId });
+        // Halt the peer lead while its already filled exposure continues to be hedged.
+        if (job.group) haltPeer(job, `${VENUE_NAMES[job.legs[0].venue]} 任务已请求停止`, { requestId });
       }
       return jobView(jobId);
-    });
+    }, () => jobView(jobId));
   }
 
   /** A person has handled an attention job's exposure outside the executor; only then are its symbols free again. */
   function acknowledge(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
     if (!UUID.test(requestId)) reject('request_id', '请求编号无效');
-    const payload = digest({ kind: 'acknowledge', jobId });
+    const kind = 'acknowledge', payload = digest({ kind, jobId });
     return write(() => {
-      const existing = db.prepare('SELECT * FROM commands WHERE request_id = ?').get(requestId) as { digest: string; session: string } | undefined;
-      if (existing) {
-        if (existing.digest !== payload || existing.session !== session) reject('request_reused', '请求编号已用于其他内容', 409);
-        return jobView(jobId);
-      }
+      if (replayedCommand(db, requestId, kind, payload, session)) return jobView(jobId);
       const job = readJob(jobId);
       if (job.status !== 'attention') reject('not_attention', '只有待人工处理的任务需要确认', 409);
       // Releasing the account while a strategy nobody tracks may be running would let it trade unseen.
       if (opsOf(jobId).some(isOrphanStrategy)) reject('strategy_unresolved', '追价策略创建结果未知：须先填写策略编号认领、在观察窗后确认未创建或强制释放，才能确认人工处理', 409);
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'acknowledge', payload, session, jobId, now());
+      recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       job.acknowledgedAt = now(); saveJob(job);
       db.prepare('DELETE FROM locks WHERE job_id = ?').run(jobId);
       event(jobId, 'attention-acknowledged', { requestId });
@@ -1186,11 +1185,6 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // ---- strategies without an answer --------------------------------------------
-  function priorCommand(requestId: string, payload: string, session: string): boolean {
-    const existing = db.prepare('SELECT digest, session FROM commands WHERE request_id = ?').get(requestId) as { digest: string; session: string } | undefined;
-    if (existing && (existing.digest !== payload || existing.session !== session)) reject('request_reused', '请求编号已用于其他内容', 409);
-    return !!existing;
-  }
   /** Strategy ids already attached to an operation of any job; such a strategy is accounted for there. */
   const claimedStrategies = (): Set<string> => new Set((db.prepare("SELECT json_extract(json, '$.remoteId') AS id FROM operations WHERE json_extract(json, '$.kind') = 'strategy' AND json_extract(json, '$.remoteId') IS NOT NULL").all() as { id: string }[]).map(row => row.id));
   function orphanOf(job: Job): Operation {
@@ -1217,9 +1211,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   async function adoptStrategy(input: unknown, session: string): Promise<ReturnType<typeof jobView>> {
     const raw = exactKeys(input, ['jobId', 'requestId', 'strategyId']);
     const { jobId, requestId } = manualId(raw), strategyId = text(raw.strategyId, '策略编号', STRATEGY_ID);
-    const payload = digest({ kind: 'adopt-strategy', jobId, strategyId });
+    const kind = 'adopt-strategy', payload = digest({ kind, jobId, strategyId });
     assertWriter();
-    if (priorCommand(requestId, payload, session)) return jobView(jobId);
+    if (replayedCommand(db, requestId, kind, payload, session)) return jobView(jobId);
     const { op, binding } = manualTarget(readJob(jobId)), name = `${VENUE_NAMES[op.venue]} ${op.request.symbol}`;
     if (claimedStrategies().has(strategyId)) reject('strategy_claimed', '该策略编号已被其他委托认领', 409);
     let report: StrategyReport;
@@ -1230,12 +1224,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // createdAt is the venue's clock; the window is the local prepare-to-send span widened by the skew.
     const from = op.preparedAt - budgets.adoptSkewMs, to = (op.sentAt ?? op.preparedAt) + budgets.callTimeoutMs + budgets.adoptSkewMs;
     if (report.createdAt < from || report.createdAt > to) reject('strategy_window', `${name} 该策略的创建时间不在本委托发送时段内，不能认领`, 409);
-    write(() => {
-      if (priorCommand(requestId, payload, session)) return false;
+    const accepted = write(() => {
+      if (replayedCommand(db, requestId, kind, payload, session)) return false;
       const current = readOp(op.id);
       if (readJob(jobId).status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
       if (claimedStrategies().has(strategyId)) reject('strategy_claimed', '该策略编号已被其他委托认领', 409);
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'adopt-strategy', payload, session, jobId, now());
+      recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       applyStrategy(current, report);
       current.adoptedAt = now(); current.note = '人工认领的追价策略';
       saveOp(current);
@@ -1244,9 +1238,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       event(jobId, 'strategy-adopted', { op: op.id, requestId, strategyId, state: current.state, strategyStatus: report.status, filled: report.filledQuantity });
       return true;
     });
-    const latest = readOp(op.id);
-    if (latest.state === 'open' && latest.strategyStatus !== 'terminal') {
-      try { await cancel(readJob(jobId), latest); } catch (error) { if (error instanceof WriterLostError) throw error; }
+    if (accepted) {
+      const latest = readOp(op.id);
+      if (latest.state === 'open' && latest.strategyStatus !== 'terminal') {
+        try { await cancel(readJob(jobId), latest); } catch (error) { if (error instanceof WriterLostError) throw error; }
+      }
     }
     return jobView(jobId);
   }
@@ -1259,9 +1255,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   async function confirmNotCreated(input: unknown, session: string): Promise<ReturnType<typeof jobView>> {
     const raw = exactKeys(input, ['jobId', 'requestId']);
     const { jobId, requestId } = manualId(raw);
-    const payload = digest({ kind: 'confirm-not-created', jobId });
+    const kind = 'confirm-not-created', payload = digest({ kind, jobId });
     assertWriter();
-    if (priorCommand(requestId, payload, session)) return jobView(jobId);
+    if (replayedCommand(db, requestId, kind, payload, session)) return jobView(jobId);
     const job = readJob(jobId), { op, binding } = manualTarget(job), leg = legAt(job, op.leg), name = `${VENUE_NAMES[leg.venue]} ${leg.symbol}`;
     const settledAt = createSettledAt(op);
     if (now() < settledAt) reject('create_window', `${name} 追价策略创建请求仍可能送达交易所，请约 ${Math.ceil((settledAt - now()) / 1000)} 秒后再确认`, 409);
@@ -1284,10 +1280,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
     }
     write(() => {
-      if (priorCommand(requestId, payload, session)) return false;
+      if (replayedCommand(db, requestId, kind, payload, session)) return false;
       const current = readOp(op.id);
       if (readJob(jobId).status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'confirm-not-created', payload, session, jobId, now());
+      recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       Object.assign(current, { state: 'not-created', note: '人工确认：观察窗后交易所无对应追价策略，持仓与挂单无痕迹，判定未创建', lastCheckedAt: now() });
       saveOp(current);
       resolvedBy(jobId, `已人工确认 ${name} 追价策略未创建；任务不再发送，确认处理后释放合约`);
@@ -1306,11 +1302,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const raw = exactKeys(input, ['jobId', 'requestId'], ['acknowledgeRisk']);
     const { jobId, requestId } = manualId(raw);
     if (raw.acknowledgeRisk !== true) reject('acknowledge_risk', '强制释放须明确确认风险：策略可能已成交，由人工在交易所处理');
-    const payload = digest({ kind: 'release-strategy', jobId });
+    const kind = 'release-strategy', payload = digest({ kind, jobId });
     write(() => {
-      if (priorCommand(requestId, payload, session)) return false;
+      if (replayedCommand(db, requestId, kind, payload, session)) return false;
       const op = orphanOf(readJob(jobId));
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'release-strategy', payload, session, jobId, now());
+      recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       Object.assign(op, { releasedAt: now(), note: '人工强制释放：策略可能已成交，由人工在交易所处理' });
       saveOp(op);
       resolvedBy(jobId, '已人工强制释放追价策略：策略可能已成交，敞口与策略须由人工在交易所处理，之后确认处理以释放合约');
@@ -1318,6 +1314,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return true;
     });
     return jobView(jobId);
+  }
+
+  function jobRequestStatus(operation: string, requestId: string, session: string): TradeRequestResolution {
+    const prior = readCommandReceipt(db, requestId, { kind: operation, session });
+    if (!prior) return { state: 'unknown' };
+    return commandResolution(prior, 'job', () => {
+      if (operation !== 'confirm-four-leg') return jobView(prior.job_id);
+      const group = readJob(prior.job_id).group;
+      if (!group) return;
+      return { group: group.id, jobs: [jobView(prior.job_id), jobView(group.peer)] };
+    });
   }
 
   /** Read-only market and position view. ANT is observable on Binance only and never executable here. */
@@ -2408,6 +2415,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     confirmFourLeg,
     confirmedJob,
     requestStop,
+    jobRequestStatus,
     acknowledge,
     adoptStrategy,
     confirmNotCreated,

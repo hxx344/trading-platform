@@ -26,10 +26,11 @@ import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { moduleStates, SWITCH_LABELS, type Json, type ModuleState } from './module-switch.ts';
 import { guardModuleSwitch } from './module-guard.ts';
-import { assembleExecutorModules } from './executor-modules.ts';
+import { declareExecutorModule } from '../executor-module.ts';
+import { assembleExecutorModules, SERVICE_MODULE_KEYS, type ServiceModuleManifest } from './executor-modules.ts';
 import { prepareObserverModules } from './observer-modules.ts';
 import { asterPageState } from './aster-page.ts';
-import { asterLedgerExecution, nativeSpreadExecution } from './executor-capabilities.ts';
+import { asterLedgerExecution, nativeSpreadExecution, verifyAsterLedgerExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
 import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
@@ -64,11 +65,14 @@ import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
 import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
+import { dexTradeRequestReader } from '../dex/http.ts';
+import { independentTradeRequestReaders } from './independent-trade-requests.ts';
 import { asterLedgerModule, asterUnwindModule } from '../aster/module.ts';
 import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
 import { goldoilModule } from '../goldoil/module.ts';
 import { nativeSpreadModule, variationalSessionModule } from '../native-spread/module.ts';
+import { OPTIONS_HTTP_CONTRACT } from '../options/module-http.ts';
 import { optionsModule } from '../options/module.ts';
 import { crossexModule } from '../crossex/module.ts';
 import { ondoModule } from '../ondo/module.ts';
@@ -365,9 +369,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let ondo: OndoModule | undefined;
   const releaseOil = () => {
     oil?.locks.release();
-    void stopOptions();
-    void stopCrossex();
-    void ondo?.close();
+    return Promise.allSettled([stopOptions(), stopCrossex(), ondo?.close()]);
   };
   try {
     crossex = config.crossex ? createCrossexSupervisor(config.crossex, secrets.gate, dir, {
@@ -379,13 +381,20 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let store: ReturnType<typeof openStore>;
   try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
-  const { modules: observers, varDirectory } = prepareObserverModules({
-    config, dir, news: newsOptions, varScreener: varScreenerOptions,
-    externalFunding: () => {
-      const source = monitor?.perpetual;
-      return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
-    },
-  });
+  let observation: ReturnType<typeof prepareObserverModules>;
+  try {
+    observation = prepareObserverModules({
+      config, dir, marketClient, news: newsOptions, varScreener: varScreenerOptions,
+      externalFunding: () => {
+        const source = monitor?.perpetual;
+        return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
+      },
+    });
+  } catch (error) {
+    try { store.close(); } finally { await releaseOil(); }
+    throw error;
+  }
+  const { modules: observers, varDirectory } = observation;
   let executorRef: Executor | null = null;
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();
@@ -558,22 +567,28 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
   const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
   const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}${crossex ? `；CrossEx 账户 1 个${crossex.runtime() ? '' : '（未启动，后台重试）'}` : ''}`;
-  const closeBeforeRuntime = () => {
-    dex?.close();
-    hynixBalance?.close();
-    oilPnl?.close();
-    oilRules?.close();
-    closeMonitorStore();
-    monitorOutbox?.close();
-    asset?.close();
-    samples?.close();
-    summary.close();
-    notifier.close();
-    alertSettings.close();
-    executor.close();
-    store.close();
-    locks.release();
-    releaseOil();
+  const closeBeforeRuntime = async () => {
+    const failures: unknown[] = [];
+    for (const close of [
+      () => dex?.close(),
+      () => hynixBalance?.close(),
+      () => oilPnl?.close(),
+      () => oilRules?.close(),
+      closeMonitorStore,
+      () => monitorOutbox?.close(),
+      () => asset?.close(),
+      () => samples?.close(),
+      () => summary.close(),
+      () => notifier.close(),
+      () => alertSettings.close(),
+      () => executor.close(),
+      () => store.close(),
+      () => locks.release(),
+    ]) {
+      try { close(); } catch (error) { failures.push(error); }
+    }
+    try { await releaseOil(); } catch (error) { failures.push(error); }
+    if (failures.length > 0) throw failures[0];
   };
   try {
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only
@@ -583,7 +598,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     if (crash) clearCrashRecord(dir);
     notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`, 'service-lifecycle');
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
-  } catch (error) { closeBeforeRuntime(); throw error; }
+  } catch (error) { await closeBeforeRuntime(); throw error; }
   notifierRef = notifier;
   // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
@@ -643,62 +658,111 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const moduleLog = (line: string) => { process.stderr.write(`${line}\n`); };
   const moduleNotifier = { notify: notifier.notify, notifyOnce: notifier.notifyOnce };
   const assetSession = asset?.variationalSession;
-  const moduleManifest = {
-    oil: oilModule(oil && {
-      markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
-      views: oilViews(oil, executor, oilRules, oilPnl),
-      busy: () => oilSwitchBlockers(executor, store.db, oilRules),
-      rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
-      pnl: oilPnl && { sample: oilPnl.sample, syncLedgers: oilPnl.syncLedgers },
-      hynixCheck, log: moduleLog,
-      notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
-    }),
-    hynix: hynixModule(oil && hynixViews(oil, executor, hynixBalance!)),
-    goldoil: goldoilModule(oil && goldoilViews(oil, executor)),
-    native: nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: {
-        tradingView: variationalSession.tradingView, update: variationalSession.update,
-        refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
-      },
-      nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
-      markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
-    }),
-    variationalSession: variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog),
-    ...monitorModules(monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined),
-    asset: assetModule(asset && {
-      state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
-      withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
-      editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
-      saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
-      disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,
-      variationalSession: assetSession && {
-        view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
-      },
-    }),
-    options: optionsModule(options && {
-      views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
-    }, moduleNotifier),
-    crossex: crossexModule(crossex && {
-      views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
-    }, moduleNotifier, moduleLog),
-    ondo: ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers }),
-    ...observers,
-    dex: dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close }),
-    mev: mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown }),
-    fundingbook: fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown }),
-    asterLedger: asterLedgerModule(asterLedgerExecution(executor), balanceHistory),
-    asterUnwind: asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop }),
-  } satisfies Parameters<typeof assembleExecutorModules>[0];
   let boundModules: ReturnType<typeof assembleExecutorModules>;
-  try { boundModules = assembleExecutorModules(moduleManifest); }
+  try {
+    const { monitor: monitorModule, fundingRanking } = monitorModules(
+      monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
+    );
+    const when = (active: unknown) => active ? 'required' : 'absent';
+    const newsLifecycle = when(config.news !== false && newsOptions);
+    const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
+    const moduleManifest = {
+      oil: declareExecutorModule('executor',
+        { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
+        oilModule(oil && {
+          markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
+          views: oilViews(oil, executor, oilRules, oilPnl),
+          busy: () => oilSwitchBlockers(executor, store.db, oilRules),
+          rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
+          pnl: oilPnl && { sample: oilPnl.sample, syncLedgers: oilPnl.syncLedgers },
+          hynixCheck, log: moduleLog,
+          notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
+        }),
+      ),
+      hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule(oil && hynixViews(oil, executor, hynixBalance!))),
+      goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(oil && goldoilViews(oil, executor))),
+      native: declareExecutorModule('executor',
+        { http: 'nativeSpread', shell: 'nativeSpread', run: 'required' },
+        nativeSpreadModule(verifyNativeSpreadExecution(nativeSpreadExecution(executor)), {
+          variational: {
+            tradingView: variationalSession.tradingView, update: variationalSession.update,
+            refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
+          },
+          nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
+          markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
+        }),
+      ),
+      variationalSession: declareExecutorModule('executor', { run: 'required', beginStop: 'required' },
+        variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog)),
+      monitor: declareExecutorModule('executor', {
+        http: { key: 'monitor', fallbackOnly: true }, configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
+        run: when(monitor), beginStop: when(monitor),
+      }, monitorModule),
+      fundingRanking: declareExecutorModule('executor', monitor?.perpetual ? { http: 'fundingRanking' } : {}, fundingRanking),
+      asset: declareExecutorModule('executor',
+        { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset' },
+        assetModule(asset && {
+          state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
+          withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
+          editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
+          saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
+          disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,
+          variationalSession: assetSession && {
+            view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
+          },
+        }),
+      ),
+      options: declareExecutorModule('executor', {
+        http: OPTIONS_HTTP_CONTRACT, configKey: 'options', switchKey: 'options', shell: 'options',
+        run: when(config.options), beginStop: when(config.options), busy: when(config.options),
+      }, optionsModule(options && {
+        views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
+      }, moduleNotifier)),
+      crossex: declareExecutorModule('executor', {
+        http: 'crossex', configKey: 'crossex', switchKey: 'crossex', shell: 'crossex',
+        run: when(config.crossex), beginStop: when(config.crossex), busy: when(config.crossex),
+      }, crossexModule(crossex && {
+        views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
+      }, moduleNotifier, moduleLog)),
+      ondo: declareExecutorModule('executor', {
+        http: 'ondo', configKey: 'ondo', switchKey: 'ondo', shell: 'ondo', run: when(config.ondo), busy: when(config.ondo),
+      }, ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers })),
+      news: declareExecutorModule('executor', {
+        http: 'news', configKey: 'news', switchKey: 'news', shell: 'news',
+        run: newsLifecycle, beginStop: newsLifecycle,
+      }, observers.news),
+      varScreener: declareExecutorModule('executor', {
+        http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener',
+        run: varScreenerLifecycle, beginStop: varScreenerLifecycle,
+      }, observers.varScreener),
+      dex: declareExecutorModule('executor', { http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(dexSocketPath) },
+        dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close })),
+      mev: declareExecutorModule('executor', { http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' },
+        mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown })),
+      fundingbook: declareExecutorModule('executor', { http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' },
+        fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown })),
+      asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(verifyAsterLedgerExecution(asterLedgerExecution(executor)), balanceHistory)),
+      asterUnwind: declareExecutorModule('executor', { http: 'asterUnwind', run: 'required', beginStop: 'required' },
+        asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop })),
+    } satisfies ServiceModuleManifest;
+    boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
+  }
   catch (error) {
-    fundingbook.close();
-    try { asterUnwind.close(); } finally { closeBeforeRuntime(); }
+    for (const close of [() => mev.shutdown(), () => fundingbook.close(), () => asterUnwind.close(), closeBeforeRuntime]) {
+      try { await close(); }
+      catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
+    }
     throw error;
   }
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
+    tradeRequests: {
+      ...independentTradeRequestReaders({ unwind: asterUnwind.views, options: options?.views, crossex: crossex?.views,
+        ondo: ondo?.views, mev: mev.views }),
+      dex: dexTradeRequestReader(dex?.forward),
+      'oil-rules': oilRules?.tradeRequests,
+    },
     shell: boundModules.shell,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
     views: {

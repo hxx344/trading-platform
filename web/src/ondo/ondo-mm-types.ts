@@ -34,6 +34,6 @@ export type OndoMmSnapshot = {
   incident: { at: number; market: string; reason: string } | null;
   observation: OndoObservation | null;
   latency?: OndoLatencySnapshot | null;
-  recovery: { startedAt: string | null; error: string | null; cleaning: boolean } | null;
+  recovery: { id?: string; startedAt: string | null; error: string | null; cleaning: boolean } | null;
   events: OndoMmEvent[]; loadError: string | null; serverNow: number;
 };

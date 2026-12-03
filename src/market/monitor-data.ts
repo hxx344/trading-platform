@@ -1,5 +1,5 @@
 // Public Monitor operations. This process owns the venue sockets, abortable network reads, catalogs, rate limits and pagination.
-import type { MarketOperations } from './ipc.ts';
+import type { MarketOperations } from './protocol.ts';
 import { createChainArbMarket } from '../chain-arb/read.ts';
 import { isDepositVenue } from '../chain-arb/model.ts';
 import { assertOkxDirectory } from '../chain-arb/okx-network.ts';
@@ -27,6 +27,7 @@ import { fetchPositioning } from '../vendor/perpetual-positioning.mjs';
 import { readVariationalPublicFunding, type VariationalFetcher } from '../vendor/variational-market.mjs';
 import { anySignal } from '../any-signal.mjs';
 import type { FundingRankingFeed } from '../funding-ranking/rank.ts';
+import type { ExternalFundingSource } from '../var-screener/external-funding.ts';
 
 const DAY = 86_400_000;
 const LEGACY_ANT_BINANCE_ERROR = 'Binance 腿暂停，采集端须更新以读取 ANTUSDT 每股报价';
@@ -44,7 +45,7 @@ function none(value: unknown): void { if (value !== null) throw new Error('公�
 export function createMonitorData({ fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), WebSocketImpl,
   perpetual: options = {}, variationalFetch = createVariationalFetch(), env = process.env,
 }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket;
-  perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): MarketOperations & { fundingFeed: FundingRankingFeed } {
+  perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): Required<MarketOperations> & { fundingFeed: FundingRankingFeed; screenerFunding: ExternalFundingSource } {
   const gate = createBinanceGate(), common = { now, ...(fetchImpl ? { fetchImpl } : {}) };
   const chain = createChainArbMarket({ now, fetchImpl, WebSocketImpl });
   const feed = createPerpetualFeed({ ...common, log, ...options });
@@ -206,8 +207,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       default: throw new Error('未知公开行情操作');
     }
   }
-  return {
-    fundingFeed: { read: feed.fundingView, retain: () => feed.subscribe(() => {}) },
+  const operations: Required<MarketOperations> = {
     async call(op, input, signal) {
       const life = anySignal([signal, stopped.signal]); life.throwIfAborted();
       const result = await marketRead(() => read(op, input, life));
@@ -233,5 +233,11 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       for (const end of subscriptions) end();
       exchanges.stop(); feed.close();
     },
+  };
+  return {
+    ...operations,
+    fundingFeed: { read: feed.fundingView, retain: () => feed.subscribe(() => {}) },
+    // Ranking's retain() alone does not represent a running executor monitor.
+    screenerFunding: { running: () => subscriptions.size > 0, quotes: feed.liveFundingQuotes },
   };
 }

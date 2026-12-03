@@ -21,7 +21,7 @@ export interface NativeSpreadHttpExecution {
   refreshNativePortfolio(options: { minIntervalMs: number }): Promise<unknown>;
   nativePreview(input: unknown, session: string): Promise<unknown>;
   startNative(input: unknown, session: string): unknown;
-  stopNative(id: string): unknown;
+  stopNative(id: string, request?: { requestId: string; session: string }): unknown;
 }
 
 const noSession = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' } };
@@ -73,7 +73,7 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         if (typeof body.id !== 'string' || !UUID.test(body.id) || typeof body.requestId !== 'string' || !UUID.test(body.requestId)) {
           throw new ContractError(400, 'native_rule', '规则或请求编号无效');
         }
-        return ok(execution.stopNative(body.id));
+        return ok(execution.stopNative(body.id, { requestId: body.requestId, session: session(request) }));
       } },
     ],
   };

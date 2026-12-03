@@ -3,7 +3,9 @@ import type { AdlConnector } from '../adl-contracts.ts';
 import type { TransferConnector } from '../connector.ts';
 import { ContractError, type Environment, type TransferConfig } from '../contracts.ts';
 import type { ExecutionAuthority } from '../legs/executor.ts';
+import { commandResolution, readCommandReceipt } from '../legs/command-receipts.ts';
 import { singleFlight } from '../legs/single-flight.ts';
+import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { createPositions, DEFAULT_POSITIONS_BUDGETS, type AsterPositionsConnector, type PositionsBudgets } from '../positions.ts';
 import { createTransfers, type PairRecord, type TransferDeps } from '../transfer.ts';
 
@@ -96,7 +98,28 @@ export function createAsterExecution({ db, now, acquire, write, assertSendable, 
     });
   }
 
+  const asterTradeRequests: TradeRequestStatusReader = {
+    writePaths: [
+      /^\/api\/transfer-pairs\/[0-9A-Za-z_-]{1,64}\/(enable|disable|config)$/,
+      /^\/api\/adl\/pairs\/[0-9A-Za-z_-]{1,64}\/config$/,
+      /^\/api\/adl\/incidents\/[0-9a-f-]{36}\/restart$/,
+    ],
+    operations: ['transfer-switch', 'transfer-config', 'adl-config', 'adl-restart'],
+    read({ operation, requestId }, { subject }) {
+      const kind = operation === 'transfer-switch' ? 'transfer-enable' : operation;
+      const prior = readCommandReceipt(db, requestId, { kind, session: subject });
+      if (!prior) return { state: 'unknown' };
+      switch (operation) {
+        case 'transfer-switch': return commandResolution(prior, 'transfer-pair', () => transfers.commandPair(prior.job_id, { identity: prior.pair_identity, switchRequestId: requestId }));
+        case 'transfer-config': return commandResolution(prior, 'transfer-pair', () => transfers.commandPair(prior.job_id, { identity: prior.pair_identity }));
+        case 'adl-config': return commandResolution(prior, 'adl-pair', () => adl.commandPair(prior.job_id, prior.pair_identity, requestId));
+        case 'adl-restart': return commandResolution(prior, 'adl-incident', () => adl.incident(prior.job_id));
+        default: return { state: 'unknown' };
+      }
+    },
+  };
   const api = {
+    asterTradeRequests,
     tickTransfers: pass(transfers.tick, 'transfer-tick-failed'),
     tickAdl: pass(adl.tick, 'adl-tick-failed'),
     registerTransferPair: transfers.registerPair,
@@ -130,7 +153,7 @@ export function createAsterExecution({ db, now, acquire, write, assertSendable, 
       transfers.recover();
       adl.recover();
     },
-    /** Pair commands name a pair, so their replay protection expires without a job. */
+    /** Pair commands move out of the active commands table without a job. Their receipt is archived. */
     retainedCommandKinds: ['transfer-enable', 'transfer-config', 'adl-config', 'adl-restart'],
     prune(cutoff: number, limit: number) {
       // A settled transfer is only history: used receipts, cooldown and pacing live on the pair, which is kept.

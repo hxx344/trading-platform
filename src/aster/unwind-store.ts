@@ -96,6 +96,7 @@ export interface UnwindCommandRow {
   taskId: string;
   acceptedAt: number;
   responseJson: string;
+  sessionDigest: string | null;
 }
 
 export const commandDigest = (payload: unknown): string => createHash('sha256').update(JSON.stringify(payload)).digest('hex');
@@ -116,6 +117,7 @@ export interface UnwindStore {
   updateOrder(order: UnwindOrderRecord): void;
   getCommand(requestId: string): UnwindCommandRow | null;
   saveCommand(row: UnwindCommandRow): void;
+  bindCommandSession(requestId: string, sessionDigest: string): void;
   prune(cutoff?: number): void;
   close(): void;
 }
@@ -167,6 +169,11 @@ export function openUnwindStore(dir: string): UnwindStore {
         PRAGMA user_version = ${UNWIND_SCHEMA_VERSION};
       `);
     }
+    // The old v1 binary keeps using its original command columns.
+    db.exec(`CREATE TABLE IF NOT EXISTS unwind_command_sessions (
+      request_id TEXT PRIMARY KEY REFERENCES unwind_commands(request_id) ON DELETE CASCADE,
+      session_digest TEXT NOT NULL
+    )`);
   } catch (error) {
     db.close();
     throw error;
@@ -216,18 +223,26 @@ export function openUnwindStore(dir: string): UnwindStore {
         .run(order.state, order.settled ? 1 : 0, order.updatedAt, JSON.stringify(order), order.clientOrderId);
     },
     getCommand(requestId) {
-      const row = db.prepare('SELECT request_id AS requestId, kind, digest, task_id AS taskId, accepted_at AS acceptedAt, response_json AS responseJson FROM unwind_commands WHERE request_id = ?').get(requestId) as UnwindCommandRow | undefined;
+      const row = db.prepare(`SELECT c.request_id AS requestId, c.kind, c.digest, c.task_id AS taskId, c.accepted_at AS acceptedAt,
+        c.response_json AS responseJson, s.session_digest AS sessionDigest
+        FROM unwind_commands c LEFT JOIN unwind_command_sessions s ON s.request_id = c.request_id
+        WHERE c.request_id = ?`).get(requestId) as UnwindCommandRow | undefined;
       return row ?? null;
     },
     saveCommand(row) {
       db.prepare('INSERT INTO unwind_commands (request_id, kind, digest, task_id, accepted_at, response_json) VALUES (?, ?, ?, ?, ?, ?)')
         .run(row.requestId, row.kind, row.digest, row.taskId, row.acceptedAt, row.responseJson);
+      if (row.sessionDigest !== null) this.bindCommandSession(row.requestId, row.sessionDigest);
+    },
+    bindCommandSession(requestId, sessionDigest) {
+      db.prepare('INSERT INTO unwind_command_sessions (request_id, session_digest) VALUES (?, ?)').run(requestId, sessionDigest);
     },
     prune(cutoff = Date.now() - RETENTION_MS) {
       tx(() => {
         db.prepare('DELETE FROM unwind_orders WHERE task_id IN (SELECT id FROM unwind_tasks WHERE final = 1 AND updated_at < ?)').run(cutoff);
         db.prepare('DELETE FROM unwind_tasks WHERE final = 1 AND updated_at < ?').run(cutoff);
-        db.prepare('DELETE FROM unwind_commands WHERE accepted_at < ?').run(cutoff);
+        db.prepare(`DELETE FROM unwind_commands WHERE accepted_at < ?
+        AND NOT EXISTS (SELECT 1 FROM unwind_command_sessions s WHERE s.request_id = unwind_commands.request_id)`).run(cutoff);
       });
     },
     close() {

@@ -1,12 +1,23 @@
 // 复制自 project-aggregation 工作台 modules/crossex/tests/live-runtime.test.mjs（提交 7745181），改动：import 路径；账户写者（account-writer）用例跳过；文件末尾另加本仓库的排队上限、ownsLock 与成交索引用例。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createStore } from './workbench-store.mjs';
 import { createLiveRuntime } from '../../src/vendor/crossex/live-runtime.mjs';
-import { createLockWatch } from '../../src/service/crossex.ts';
+import { createCrossexSupervisor, createLockWatch, crossexViews } from '../../src/service/crossex.ts';
+import { crossexHttp, crossexTradeRequests } from '../../src/crossex/module-http.ts';
+import { openCrossexStore } from '../../src/crossex/store.ts';
+import { createExecutorServer } from '../../src/http.ts';
+import { CLIENT_ADDRESS_HEADER, EXECUTION_HEADER } from '../../src/http-public.ts';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { openSessionStore } from '../../src/sessions.ts';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../../src/trade-request.ts';
 // The workbench account writer is not part of this repository (docs/crossex.md §2.3): tests that need it are skipped.
 const createAccountWriter = () => { throw new Error('account-writer is not part of this repository'); };
 const accountKey = () => '';
@@ -17,7 +28,9 @@ const symbols = ['BINANCE_FUTURE_BTC_USDT', 'BYBIT_FUTURE_BTC_USDT'];
 const clone = value => JSON.parse(JSON.stringify(value));
 function fixture(t, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'crossex-live-'));
-  const store = createStore(directory), calls = { create: [], cancel: [], reads: 0, history: [] }, remote = new Map();
+  const { managed = false, storeFactory = createStore, liveFactory = createLiveRuntime, ...runtimeOverrides } = options;
+  let store = storeFactory(directory);
+  const calls = { create: [], cancel: [], reads: 0, history: [] }, remote = new Map();
   let now = epoch, revision = 'original', rejectCredentials = false, responseMode = 'FILLED', mutate = null, readHook = null, accountHook = null, held = [], open = [];
   let account = { user_id: '123', position_mode: 'DUAL', account_mode: 'CROSS_EXCHANGE', exchange_type: 'CROSSEX', available_margin: '10000', assets: [{ coin: 'USDT', balance: '1000' }] };
   const client = {
@@ -54,12 +67,12 @@ function fixture(t, options = {}) {
     const writer = createAccountWriter({ databasePath: join(directory, 'account-writer.sqlite'), moduleId: 'crossex', runtimeId: `fixture-${writers.length}`, now: () => now });
     writers.push(writer); return writer;
   };
-  const { managed = false, ...runtimeOverrides } = options;
   const runtimeOptions = { market, clientFactory: () => client, clock: () => now, requestTimeoutMs: 20, confirmationPollMs: 0,
     ...(managed ? { accountWriter: makeWriter() } : {}), ...runtimeOverrides };
-  let runtime = createLiveRuntime(store, runtimeOptions);
+  let runtime = liveFactory(store, runtimeOptions);
   t.after(async () => { await runtime.stop(); for (const writer of writers) writer.close(); store.close(); const target = resolve(directory), child = relative(resolve(tmpdir()), target); assert.ok(child && !child.startsWith('..') && !isAbsolute(child) && child.startsWith('crossex-live-')); rmSync(target, { recursive: true, force: true }); });
-  return { store, calls, remote, directory, market, client, runtimeOptions,
+  return { calls, remote, directory, market, client, runtimeOptions,
+    get store() { return store; },
     get writer() { return runtimeOptions.accountWriter; },
     get runtime() { return runtime; }, get now() { return now; },
     account(value) { account = { ...account, ...value }; }, positions(value) { held = value; }, orders(value) { open = value; },
@@ -69,7 +82,12 @@ function fixture(t, options = {}) {
     async preview() { return runtime.preview({ kind: 'open', signalId: 'signal-1' }); },
     async confirm(preview, requestId = 'request-test-001') { return runtime.confirm({ previewId: preview.id, requestId }); },
     async enableManagement() { await runtime.stop(); runtimeOptions.accountWriter = makeWriter(); runtime = createLiveRuntime(store, runtimeOptions); },
-    async reopen() { await runtime.stop(); if (writers.includes(runtimeOptions.accountWriter)) { runtimeOptions.accountWriter.close(); runtimeOptions.accountWriter = makeWriter(); } runtime = createLiveRuntime(store, runtimeOptions); },
+    async reopen({ openStore, createRuntime = createLiveRuntime } = {}) {
+      await runtime.stop();
+      if (openStore) { const previous = store; store = openStore(directory); previous.close(); }
+      if (writers.includes(runtimeOptions.accountWriter)) { runtimeOptions.accountWriter.close(); runtimeOptions.accountWriter = makeWriter(); }
+      runtime = createRuntime(store, runtimeOptions);
+    },
   };
 }
 
@@ -503,9 +521,344 @@ test('request status recovers persisted confirmation and cancel results without 
   assert.equal(f.calls.create.length, 1); assert.equal(f.calls.cancel.length, 1);
 });
 
+test('v1 request lookup bypasses the writer queue and uses the persisted original session', async t => {
+  const f = fixture(t, { requestTimeoutMs: 1000 });
+  f.mode('OPEN');
+  await f.connect();
+  const preview = await f.preview();
+  const scope = { session: 'original-session', bind: true, numbered: true };
+  const command = { previewId: preview.id, requestId: 'request:legacy.0001' };
+  const execution = await f.runtime.confirm(command, scope);
+  const cancel = { orderId: execution.legs[0].id, requestId: 'request-cancel-original' };
+  await f.runtime.cancel(cancel, scope);
+
+  const reader = crossexTradeRequests({ commandEvidence: (id, subject) => f.runtime.commandEvidence(id, subject) });
+  const read = (operation, requestId, subject = scope.session) => reader.read(
+    { domain: 'crossex', operation, requestId }, { subject, signal: new AbortController().signal },
+  );
+  let entered, unblock;
+  const reading = new Promise(resolve => { entered = resolve; });
+  const release = new Promise(resolve => { unblock = resolve; });
+  f.onAccountRead(async () => { entered(); await release; });
+  const writer = f.runtime.refresh();
+  try {
+    await reading;
+    const calls = clone(f.calls);
+    const confirmation = read('confirm', command.requestId);
+    const cancellation = read('cancel', cancel.requestId);
+    assert.equal(confirmation.receipt.reference.id, execution.id);
+    assert.equal(cancellation.receipt.reference.id, cancel.orderId);
+    assert.equal(cancellation.result.value.status, 'CANCEL_PENDING');
+    assert.deepEqual(read('confirm', command.requestId, 'other-session'), { state: 'unknown' });
+    assert.deepEqual(read('cancel', command.requestId), { state: 'unknown' });
+    assert.deepEqual(read('confirm', 'missing-request-1'), { state: 'unknown' });
+    assert.deepEqual(f.calls, calls, 'v1 reads must never enter the queue or the venue client');
+  } finally { unblock(); await writer; }
+  f.onAccountRead(null);
+
+  await f.reopen();
+  assert.equal(read('confirm', command.requestId).receipt.reference.id, execution.id);
+  await assert.rejects(f.runtime.requestStatus(command.requestId, 'other-session'));
+  await assert.rejects(f.runtime.confirm(command, { ...scope, session: 'other-session' }));
+  await f.runtime.confirm(command, scope);
+  await f.runtime.cancel(cancel, scope);
+  assert.equal(f.calls.create.length, 1);
+  assert.equal(f.calls.cancel.length, 1);
+});
+
+test('a failed v1 session write rolls back both the confirm intent and number reservation', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const preview = await f.preview();
+  const command = { previewId: preview.id, requestId: 'private-disk-failure' };
+  const scope = { session: 'original-session', bind: true, numbered: true };
+  f.store.db.exec("CREATE TRIGGER fail_session_write BEFORE INSERT ON live_request_sessions BEGIN SELECT RAISE(ABORT,'fixture write failure'); END");
+  await assert.rejects(f.runtime.confirm(command, scope), { requestStatus: 'not_submitted' });
+  assert.equal(f.runtime.commandEvidence(command.requestId, scope.session), null);
+  assert.equal(f.store.prepare('SELECT COUNT(*) AS n FROM live_numbered_requests').get().n, 0);
+  assert.equal(f.store.prepare('SELECT COUNT(*) AS n FROM live_requests').get().n, 0);
+  assert.equal(f.store.prepare('SELECT COUNT(*) AS n FROM live_executions').get().n, 0);
+  assert.equal(f.store.prepare('SELECT consumed FROM live_previews WHERE id=?').get(preview.id).consumed, 0);
+  assert.equal(f.calls.create.length, 0);
+
+  f.store.db.exec('DROP TRIGGER fail_session_write');
+  const execution = await f.runtime.confirm(command, scope);
+  assert.equal(f.runtime.commandEvidence(command.requestId, scope.session).id, execution.id);
+  assert.equal(f.calls.create.length, 2);
+});
+
+test('a failed v1 cancel receipt restores the active order and never sends DELETE', async t => {
+  const f = fixture(t);
+  f.mode('OPEN');
+  await f.connect();
+  const execution = await f.confirm(await f.preview());
+  const command = { orderId: execution.legs[0].id, requestId: 'private-cancel-disk-failure' };
+  const external = { ...f.remote.get(execution.legs[0].orderId), order_id: 'external-order', text: 'external-order-text' };
+  f.remote.set(external.order_id, external);
+  const cancelExternal = { orderId: external.order_id, requestId: 'private-external-disk-failure' };
+  const scope = { session: 'original-session', bind: true, numbered: true };
+  f.store.db.exec("CREATE TRIGGER fail_session_write BEFORE INSERT ON live_request_sessions BEGIN SELECT RAISE(ABORT,'fixture write failure'); END");
+  await assert.rejects(f.runtime.cancel(command, scope), { requestStatus: 'not_submitted' });
+  await assert.rejects(f.runtime.cancel(cancelExternal, scope), { requestStatus: 'not_submitted' });
+  assert.equal(f.runtime.commandEvidence(command.requestId, scope.session), null);
+  assert.equal(f.runtime.commandEvidence(cancelExternal.requestId, scope.session), null);
+  assert.equal(f.store.prepare('SELECT COUNT(*) AS n FROM live_numbered_requests').get().n, 0);
+  assert.equal(f.store.prepare('SELECT id FROM live_requests WHERE id=?').get(command.requestId), undefined);
+  const order = JSON.parse(f.store.prepare('SELECT json FROM live_orders WHERE id=?').get(command.orderId).json);
+  assert.equal(order.status, 'OPEN');
+  assert.equal(order.writerCancelPrepared, undefined);
+  assert.equal(f.store.prepare("SELECT id FROM live_orders WHERE json_extract(json,'$.orderId')=?").get(external.order_id), undefined);
+  assert.deepEqual(f.calls.cancel, []);
+
+  f.store.db.exec('DROP TRIGGER fail_session_write');
+  await f.runtime.cancel(command, scope);
+  await f.runtime.cancel(command, scope);
+  await f.runtime.cancel(cancelExternal, scope);
+  await f.runtime.cancel(cancelExternal, scope);
+  assert.equal(f.runtime.commandEvidence(command.requestId, scope.session).id, order.id);
+  assert.deepEqual(f.calls.cancel, [order.orderId, external.order_id]);
+});
+
+const productionHost = { createExecutorServer, registerModuleHttp, crossexHttp, crossexViews, openSessionStore };
+const openPlatformStore = (directory, store = openCrossexStore) => store(directory, {
+  secret: { apiKey: 'test-api-key-1234', apiSecret: 'test-secret-5678' },
+  limits: { notionalPerLeg: 1000, maxOpen: 10, maxTotalNotional: 20000 },
+});
+const crossexPath = path => `/api/crossex/${path}`;
+const writePath = operation => tradeRequestWritePath(crossexPath(operation));
+const legacyReadPath = requestId => crossexPath(`requests/${encodeURIComponent(requestId)}`);
+const receiptPath = (operation, requestId) => `${TRADE_REQUEST_STATUS_PATH}?${new URLSearchParams({ domain: 'crossex', operation, requestId })}`;
+
+async function startReceiptHost(f, source = productionHost, overrideViews) {
+  const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\crossex-' + randomUUID() : join(f.directory, 'executor.sock');
+  const sessions = source.openSessionStore({ file: join(f.directory, 'http-session'), epoch: 'receipt-test', log() {} });
+  const views = overrideViews ?? source.crossexViews({ market: f.market, config: { limits: {} }, get live() { return f.runtime; } });
+  const accessToken = 'local-receipt-fixture-token';
+  const executionBuild = 'receipt-fixture';
+  const server = source.createExecutorServer({ executor: {}, accessToken, sessions, executionBuild, browserPort: 8888, log() {},
+    moduleHttp: source.registerModuleHttp([source.crossexHttp(views)]),
+    ...(source === productionHost ? { tradeRequests: { crossex: crossexTradeRequests(views) } } : {}),
+  });
+  server.listen(socketPath);
+  await once(server, 'listening');
+  function send(method, path, { cookie, body, headers = {} } = {}) {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    return new Promise((resolve, reject) => {
+      const request = httpRequest({ socketPath, path, method, agent: false, signal: AbortSignal.timeout(5000), headers: {
+        host: 'localhost', [CLIENT_ADDRESS_HEADER]: '127.0.0.1', [EXECUTION_HEADER]: executionBuild,
+        ...(cookie ? { cookie } : {}), ...(payload === undefined ? {} : {
+          'x-pa-executor': '1', 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+        }), ...headers,
+      } }, response => {
+        let text = '';
+        response.setEncoding('utf8').on('data', chunk => { text += chunk; });
+        response.on('error', reject);
+        response.on('end', () => {
+          try { resolve({ status: response.statusCode, cookie: response.headers['set-cookie']?.[0]?.split(';')[0], body: text ? JSON.parse(text) : undefined }); }
+          catch (error) { reject(error); }
+        });
+      });
+      request.on('error', reject);
+      request.end(payload);
+    });
+  }
+  return {
+    async login() {
+      const answer = await send('GET', `/login?token=${accessToken}`);
+      assert.equal(answer.status, 303);
+      assert.ok(answer.cookie);
+      return answer.cookie;
+    },
+    get: (path, cookie) => send('GET', path, { cookie }),
+    post: (path, cookie, body, headers) => send('POST', path, { cookie, body, headers }),
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
+
+test('v1 HTTP only reserves private numbers on the trusted alias and keeps explicit preflight refusals', async t => {
+  const f = fixture(t, { storeFactory: openPlatformStore });
+  await f.connect();
+  const host = await startReceiptHost(f);
+  try {
+    const cookie = await host.login(), other = await host.login();
+    const preview = await f.preview(), legacyId = 'legacy-http-confirm', legacyBody = { previewId: preview.id, requestId: legacyId };
+    const legacy = await host.post(crossexPath('confirm'), cookie, { ...legacyBody, numberedTradeWrite: true }, { 'x-numbered-trade-write': 'true' });
+    assert.equal(legacy.status, 200);
+    assert.equal((await host.get(legacyReadPath(legacyId), cookie)).body.result.id, legacy.body.id);
+    assert.equal((await host.get(legacyReadPath(legacyId), other)).status, 404);
+    const occupied = await host.post(writePath('confirm'), cookie, legacyBody);
+    assert.equal(occupied.status, 409);
+    assert.equal(occupied.body.code, 'request_reused');
+    assert.equal((await host.get(receiptPath('confirm', legacyId), cookie)).body.state, 'unknown');
+
+    for (const [operation, body] of [
+      ['confirm', { previewId: preview.id, requestId: 'private-refused-confirm' }],
+      ['cancel', { orderId: 'no-venue-order', requestId: 'private-refused-cancel' }],
+    ]) {
+      const denied = await host.post(writePath(operation), cookie, body);
+      assert.equal(denied.status, 409);
+      assert.equal(denied.body.requestStatus, 'not_submitted');
+      const status = await host.get(receiptPath(operation, body.requestId), cookie);
+      assert.equal(status.body.state, 'rejected');
+      assert.equal(status.body.code, 'precondition_failed');
+      assert.equal((await host.get(receiptPath(operation, body.requestId), other)).body.state, 'unknown');
+      const legacyRetry = await host.post(crossexPath(operation), cookie, body);
+      assert.equal(legacyRetry.body.code, 'request_reused');
+      assert.equal(legacyRetry.body.requestStatus, undefined);
+      assert.deepEqual((await host.post(writePath(operation), cookie, body)).body, denied.body);
+    }
+    assert.equal(f.calls.create.length, 2);
+    assert.equal(f.calls.cancel.length, 0);
+  } finally { await host.close(); }
+});
+
+test('v0.166.2 and v1 on the same CrossEx database preserve private receipts and pending order recovery', async t => {
+  const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
+  if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }
+  assert.equal(JSON.parse(readFileSync(join(oldSource, 'package.json'), 'utf8')).version, '0.166.2');
+  const modules = await Promise.all([
+    'vendor/crossex/live-runtime.mjs', 'crossex/store.ts', 'http.ts', 'module-routes.ts', 'crossex/module-http.ts', 'service/crossex.ts', 'sessions.ts',
+  ].map(file => import(pathToFileURL(join(oldSource, 'src', file)).href)));
+  const { resolveRequestStatus } = await import(pathToFileURL(join(oldSource, 'web/src/crossex/live-requests.ts')).href);
+  const old = Object.assign({}, ...modules);
+  const openOldStore = directory => openPlatformStore(directory, old.openCrossexStore);
+  const f = fixture(t, { storeFactory: openOldStore, liveFactory: old.createLiveRuntime });
+  f.mode('OPEN');
+  await f.connect();
+  const oldPreview = await f.preview();
+  const legacyId = 'legacy-pending-confirm';
+  const oldHost = await startReceiptHost(f, old);
+  let owner, other, legacy;
+  try {
+    owner = await oldHost.login();
+    other = await oldHost.login();
+    const response = await oldHost.post(crossexPath('confirm'), owner, { previewId: oldPreview.id, requestId: legacyId });
+    assert.equal(response.status, 200);
+    legacy = response.body;
+    assert.equal(legacy.legs[0].status, 'OPEN');
+  } finally { await oldHost.close(); }
+
+  await f.reopen({ openStore: openPlatformStore });
+  f.positions([{ user_id: '123', symbol: 'BINANCE_FUTURE_ETH_USDT', position_side: 'LONG', position_qty: '1', mark_price: '100' }]);
+  const close = await f.runtime.preview({ kind: 'close', positionId: 'BINANCE_FUTURE_ETH_USDT:LONG', quantity: '1' });
+  const confirm = { previewId: close.id, requestId: 'normal-crossex-confirm' };
+  const current = await startReceiptHost(f);
+  let execution, cancel;
+  try {
+    const accepted = await current.post(writePath('confirm'), owner, confirm);
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    execution = accepted.body;
+    assert.equal(execution.requestId, confirm.requestId);
+    cancel = { orderId: execution.legs[0].id, requestId: 'normal-crossex-cancel' };
+    const cancelled = await current.post(writePath('cancel'), owner, cancel);
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    assert.equal(cancelled.body.requestId, cancel.requestId);
+    assert.equal(cancelled.body.order.status, 'CANCEL_PENDING');
+    assert.equal((await current.get(receiptPath('confirm', confirm.requestId), owner)).body.receipt.reference.id, execution.id);
+    assert.equal((await current.get(receiptPath('cancel', cancel.requestId), owner)).body.receipt.reference.id, cancel.orderId);
+    assert.equal((await current.get(receiptPath('confirm', confirm.requestId), other)).body.state, 'unknown');
+    assert.equal((await current.get(receiptPath('cancel', cancel.requestId), other)).body.state, 'unknown');
+    assert.equal((await current.post(writePath('confirm'), other, confirm)).body.code, 'request_reused');
+    assert.equal((await current.post(writePath('cancel'), owner, { ...cancel, requestId: confirm.requestId })).body.code, 'request_reused');
+    assert.equal((await current.post(crossexPath('cancel'), owner, cancel)).body.code, 'request_reused');
+    assert.equal((await current.get(legacyReadPath(confirm.requestId), owner)).status, 404);
+    const accountHistory = await current.get(crossexPath('state?opportunities=0'), other);
+    assert.equal(accountHistory.body.live.executions.find(item => item.id === execution.id).requestId, undefined);
+    assert.ok(!JSON.stringify(accountHistory.body).includes(cancel.requestId));
+    assert.deepEqual(f.calls.create.map(call => call.text), [legacy.legs[0].text, execution.legs[0].text]);
+    assert.deepEqual(f.calls.cancel, [execution.legs[0].orderId]);
+  } finally { await current.close(); }
+
+  const ids = f.store.prepare('SELECT request_id, receipt_id FROM live_numbered_requests').all();
+  assert.deepEqual(new Set(ids.map(row => row.request_id)), new Set([confirm.requestId, cancel.requestId]));
+  assert.ok(ids.every(row => !row.receipt_id.includes(row.request_id)));
+  await f.runtime.stop();
+  const starting = createCrossexSupervisor({ accountUid: '123' }, { apiKey: 'test-api-key-1234', apiSecret: 'test-secret-5678' }, f.directory);
+  const unavailable = await startReceiptHost(f, productionHost, starting.views);
+  try {
+    for (const [operation, body] of [['confirm', confirm], ['cancel', cancel]]) {
+      const retry = await unavailable.post(writePath(operation), owner, body);
+      assert.equal(retry.status, 503);
+      assert.equal(retry.body.requestStatus, undefined);
+      assert.equal((await unavailable.get(receiptPath(operation, body.requestId), owner)).body.state, 'unavailable');
+    }
+    assert.equal((await unavailable.post(crossexPath('confirm'), owner, { ...confirm, requestId: 'legacy-startup-unavailable' })).body.requestStatus, 'not_submitted');
+  } finally { await unavailable.close(); }
+
+  await f.reopen({ createRuntime: old.createLiveRuntime, openStore: openOldStore });
+  const rollback = await startReceiptHost(f, old);
+  try {
+    assert.equal((await rollback.post(writePath('confirm'), owner, confirm)).status, 404);
+    assert.equal((await rollback.post(writePath('cancel'), owner, cancel)).status, 404);
+    for (const session of [owner, other]) {
+      const oldReceipt = await rollback.get(legacyReadPath(legacyId), session);
+      assert.equal(oldReceipt.body.result.id, legacy.id);
+      for (const { request_id, receipt_id } of ids) {
+        const publicLookup = await rollback.get(legacyReadPath(request_id), session);
+        assert.deepEqual(publicLookup.body, { requestId: request_id, requestStatus: 'submitted', kind: 'reserved', result: { orderId: null } });
+        const kind = request_id === confirm.requestId ? 'confirm' : 'cancel';
+        assert.deepEqual(resolveRequestStatus({ version: 1, kind, id: request_id }, publicLookup.body), { resolved: false, notSubmitted: false });
+        assert.equal((await rollback.get(legacyReadPath(receipt_id), session)).status, 400);
+        assert.equal((await rollback.get(crossexPath(`requests/%21${receipt_id.slice(1)}`), session)).status, 400);
+      }
+    }
+
+    const legacyOrder = f.remote.get(legacy.legs[0].orderId), privateOrder = f.remote.get(execution.legs[0].orderId);
+    legacyOrder.state = 'CANCELLED'; privateOrder.state = 'CANCELLED';
+    await f.runtime.refresh();
+    const continued = await rollback.get(legacyReadPath(legacyId), owner);
+    assert.equal(continued.body.result.legs[0].status, 'CANCELLED');
+    assert.equal(f.calls.create.length, 2);
+    assert.equal(f.calls.cancel.length, 1);
+
+    const retryPreview = await f.runtime.preview({ kind: 'close', positionId: 'BINANCE_FUTURE_ETH_USDT:LONG', quantity: '1' });
+    for (const { request_id: requestId } of ids) {
+      const wrongConfirm = await rollback.post(crossexPath('confirm'), owner, { requestId, previewId: retryPreview.id });
+      assert.equal(wrongConfirm.status, 409);
+      assert.equal(wrongConfirm.body.requestStatus, undefined);
+    }
+    assert.equal(f.store.prepare('SELECT consumed FROM live_previews WHERE id=?').get(retryPreview.id).consumed, 0);
+    const external = { ...privateOrder, order_id: 'legacy-external-order', text: 'legacy-external-text', state: 'OPEN' };
+    f.remote.set(external.order_id, external);
+    for (const { request_id: requestId } of ids) {
+      const wrongCancel = await rollback.post(crossexPath('cancel'), owner, { requestId, orderId: external.order_id });
+      assert.equal(wrongCancel.status, 409);
+      assert.equal(wrongCancel.body.requestStatus, undefined);
+    }
+    assert.equal(f.store.prepare("SELECT COUNT(*) AS n FROM live_orders WHERE json_extract(json,'$.writerCancelPrepared')=1").get().n, 0);
+    assert.equal(f.calls.create.length, 2);
+    assert.equal(f.calls.cancel.length, 1);
+    const oldCancel = await rollback.post(crossexPath('cancel'), owner, { orderId: external.order_id, requestId: 'legacy-pending-cancel' });
+    assert.equal(oldCancel.status, 200);
+    assert.equal(oldCancel.body.order.status, 'CANCEL_PENDING');
+  } finally { await rollback.close(); }
+
+  await f.reopen({ openStore: openPlatformStore });
+  const upgraded = await startReceiptHost(f);
+  try {
+    const first = (await upgraded.get(receiptPath('confirm', confirm.requestId), owner)).body;
+    const second = (await upgraded.get(receiptPath('cancel', cancel.requestId), owner)).body;
+    assert.equal(first.receipt.reference.id, execution.id);
+    assert.equal(second.receipt.reference.id, cancel.orderId);
+    assert.equal(second.result.value.status, 'CANCELLED');
+    assert.equal((await upgraded.get(receiptPath('cancel', cancel.requestId), other)).body.state, 'unknown');
+    assert.equal((await upgraded.post(writePath('confirm'), owner, confirm)).body.id, execution.id);
+    assert.equal((await upgraded.post(writePath('cancel'), owner, cancel)).body.order.id, cancel.orderId);
+    f.remote.get('legacy-external-order').state = 'CANCELLED';
+    await f.runtime.refresh();
+    assert.equal((await upgraded.get(legacyReadPath('legacy-pending-cancel'), other)).body.result.order.status, 'CANCELLED');
+    assert.deepEqual(f.calls.create.map(call => call.text), [legacy.legs[0].text, execution.legs[0].text]);
+    assert.deepEqual(f.calls.cancel, [execution.legs[0].orderId, 'legacy-external-order']);
+  } finally { await upgraded.close(); }
+});
+
 test('a follower cannot claim that another process has not submitted a request', async t => {
   const f = fixture(t); await f.connect(); const follower = createLiveRuntime(f.store, f.runtimeOptions);
-  try { await assert.rejects(follower.requestStatus('missing-request-1'), /执行锁已失效/); }
+  try {
+    await assert.rejects(follower.requestStatus('missing-request-1'), /执行锁已失效/);
+    await assert.rejects(follower.confirm({ requestId: 'in-flight-request-1' }, { session: 'original-session', bind: true, numbered: true }),
+      error => error.status === 503 && error.requestStatus === undefined);
+  }
   finally { await follower.stop(); }
 });
 

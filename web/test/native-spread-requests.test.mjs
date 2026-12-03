@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { nativeCommandStore, nativeResolution, nativeWriteRefused } from '../src/native-spread-requests.ts';
+import { nativeCommandStore, nativeResolution } from '../src/native-spread-requests.ts';
 
 function tab() {
   const data = new Map();
@@ -74,13 +74,4 @@ test('同会话的预览须匹配原编号、操作类型和两腿交易所，�
   assert.throws(() => nativeResolution(command, { state: 'accepted' }));
   assert.deepEqual(nativeResolution(command, { state: 'unknown', preview }), { state: 'unknown' });
   assert.deepEqual(nativeResolution(command, { state: 'expired' }), { state: 'expired' });
-});
-
-test('明确拒绝结束首次请求，重试的拒绝、登录中断和无效应答继续核查', () => {
-  const refusal = { status: 409, code: 'symbol_locked' };
-  assert.equal(nativeWriteRefused(refusal, false), true);
-  assert.equal(nativeWriteRefused(refusal, true), false);
-  for (const cause of [Error('网络中断'), { status: 400 }, { status: 409, code: 'request_reused' }, { status: 401, code: 'session' }, { status: 503, code: 'control_unavailable' }]) {
-    assert.equal(nativeWriteRefused(cause, false), false);
-  }
 });

@@ -1,5 +1,6 @@
 import { ContractError, TRANSFER_CONFIG_KEYS, exactKeys, parsePage } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import type { TradeRequestStatusReader } from '../trade-request.ts';
 import type { UnwindViews } from './unwind.ts';
 
 type Page = ReturnType<typeof parsePage>;
@@ -16,6 +17,8 @@ export interface AsterLedgerHttpExecution {
 
 const TRANSFER_PAGE_MAX = 50, ADL_PAGE_MAX = 20;
 const unwindPath = '/api/aster/unwind';
+// The legacy path prefix is case-sensitive. Task IDs and action names may be uppercase.
+const actionPath = /^\/api\/aster\/unwind\/([0-9A-Fa-f-]{36})\/([pP][aA][uU][sS][eE]|[rR][eE][sS][uU][mM][eE]|[cC][aA][nN][cC][eE][lL])$/;
 const noUnwind = { status: 404, body: { code: 'not_found', message: '本服务未启用双边拆单平仓' } };
 const ok = (body: unknown) => ({ status: 200, body });
 const notFound = { status: 404, body: { code: 'not_found', message: '不存在' } };
@@ -50,7 +53,7 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
       { method: 'GET', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/incidents$/, handle: ({ params, url: { searchParams } }) =>
         ok(execution.adlHistory(params[0]!, parsePage(searchParams.get('before'), searchParams.get('limit'), ADL_PAGE_MAX, 10))) },
       { method: 'POST', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/config$/, handle: async request => {
-        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional']);
+        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional'], request.numberedTradeWrite ? ['stopOnly'] : []);
         return ok(execution.setAdlConfig({ pairId: request.params[0], ...body }, session(request)));
       } },
       { method: 'POST', path: /^\/api\/adl\/incidents\/([0-9a-f-]{36})\/restart$/, handle: async request => {
@@ -61,8 +64,25 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
   };
 }
 
-export function asterUnwindHttp(unwind: UnwindViews | undefined): ModuleHttp {
-  const route = (method: ModuleRoute['method'], path: ModuleRoute['path'], handle: (view: UnwindViews, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>): ModuleRoute => ({
+export function asterUnwindTradeRequests(view: UnwindViews | undefined): TradeRequestStatusReader {
+  return {
+    operations: ['start', 'pause', 'resume', 'cancel'],
+    writePaths: [`${unwindPath}/start`, actionPath],
+    read({ operation, requestId }, { subject }) {
+      if (!view) return { state: 'unavailable' };
+      const command = view.command(requestId, subject);
+      if (!command || command.kind !== operation) return { state: 'unknown' };
+      return {
+        state: 'accepted',
+        receipt: { acceptedAt: command.acceptedAt, reference: { kind: 'aster-unwind-task', id: command.taskId } },
+        result: command.task ? { state: 'available', value: command.task } : { state: 'unavailable' },
+      };
+    },
+  };
+}
+
+export function asterUnwindHttp(unwind: Omit<UnwindViews, 'command'> | undefined): ModuleHttp {
+  const route = (method: ModuleRoute['method'], path: ModuleRoute['path'], handle: (view: Omit<UnwindViews, 'command'>, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>): ModuleRoute => ({
     method, path,
     async handle(request) {
       if (!unwind) return noUnwind;
@@ -75,8 +95,6 @@ export function asterUnwindHttp(unwind: UnwindViews | undefined): ModuleHttp {
       }
     },
   });
-  // The legacy path prefix is case-sensitive. Task IDs and action names may be uppercase.
-  const actionPath = /^\/api\/aster\/unwind\/([0-9A-Fa-f-]{36})\/([pP][aA][uU][sS][eE]|[rR][eE][sS][uU][mM][eE]|[cC][aA][nN][cC][eE][lL])$/;
   return {
     key: 'asterUnwind',
     enabled: () => unwind !== undefined,

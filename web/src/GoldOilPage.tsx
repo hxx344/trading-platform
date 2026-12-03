@@ -1,13 +1,12 @@
 import { ArrowRightLeft, ChevronDown, LoaderCircle, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api } from './api.ts';
+import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
 import { ACTIVE_STATUSES, type OilSymbol, type OilVenue } from './oil-form.ts';
 import { DEFAULT_GOLDOIL_FORM, GOLDOIL_LABEL, GOLDOIL_SYMBOLS, LEG_FIELDS, LEAD_TYPES, OIL_VENUES, VENUE_LABEL, HEDGE_TYPES, allowedOrderTypes, hedgeVenueFor, closeQuantities, describeGoldOilIntent, draftGoldOilLegs, goldOilFormToIntent, type GoldOilForm, type GoldOilHeld, type GoldOilIntent, type GoldOilSymbol } from './goldoil-form.ts';
 import { bookTitle, crossPairs, type CrossRow, type OilBook, type OilConfirmResult, type OilJob, type OilPreview, type OilState } from './oil-types.ts';
 import { ACCOUNT_MODE, ACTIVE_MS, Choice, IDLE_MS, JOB_STATUS, JobsSection, MARKET_MS, OIL_READ_TIMEOUT_MS, ORDER_TYPE, PositionsPanel, SyncLine, buys, errorText, hedgeNote, operation, staleness, statusOf, venueName, chased, type PositionsKind } from './OilPage.tsx';
-import { RequestIds } from './request-ids.ts';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource, type LiveResource } from './use-live-resource.ts';
@@ -126,7 +125,6 @@ function OrderForm({ state, onAccepted }: { state: GoldOilState; onAccepted: (jo
   const [advanced, setAdvanced] = useState(false);
   // Set when picking the hedge venue as the lead swapped the two: with two venues the hedge choice is not shown, so say it.
   const [swapNote, setSwapNote] = useState<string | null>(null);
-  const ids = useRef(new RequestIds());
   const dialog = useDialogGuard();
   const busyRef = useRef(false);
   busyRef.current = busy;
@@ -194,11 +192,11 @@ function OrderForm({ state, onAccepted }: { state: GoldOilState; onAccepted: (jo
   async function runConfirm(current: GoldOilPreview): Promise<void> {
     const sizes = current.legs.map(leg => `${name(leg.symbol)} ${leg.quantity}`).join('、');
     await executeOrderConfirm({
-      previewId: current.id,
+      previewId: current.id, expiresAt: current.expiresAt,
       confirmText: `实盘执行：${describeGoldOilIntent(current.intent)}，${sizes}，名义金额约 ${current.notional} USDT，${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
       confirmTitle: '确认实盘执行',
-      dialog, ids: ids.current, isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
-      send: requestId => api<OilConfirmResult>('/api/confirm', { body: { previewId: current.id, requestId, confirmLive: true } }),
+      dialog, slot: 'goldoil-confirm', label: '金油双腿确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true }),
       formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? '')),
       onAccepted: result => onAccepted(result.job),
       clearPreview: () => setPreview(null), setUnanswered, setMessage,

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { exact, formatDecimal, formatSigned, signedAmount, netBaseQuantity, positiveQuantity, stateIsUncertain, sideLabel, liquidationPrice, visibleOrders, CLOSED_ORDER_DISPLAY_LIMIT, statusTone, filledPercent, positionMarks } from '../../src/crossex/live-display.ts';
 const { fractionQuantity, groupPositions, instrumentFees, sumNative, weightedPrice, percentage } = await import('../../src/crossex/position-view.ts');
-const { readPendingRequest, writePendingRequest, requestStorageKey, readRequestStatus, resolveRequestStatus } = await import('../../src/crossex/live-requests.ts');
+const { readPendingRequest, writePendingRequest, requestStorageKey, readRequestStatus, readScopedRequestStatus, resolveRequestStatus } = await import('../../src/crossex/live-requests.ts');
 
 test('exchange decimal amounts retain digits beyond JavaScript numeric precision', () => {
   assert.equal(exact('9007199254740993.1234567890123456789'), '9007199254740993.1234567890123456789');
@@ -113,6 +113,25 @@ test('lost confirmation can recover through a read-only not-submitted status wit
   assert.equal(calls[0].init.body, undefined);
   assert.deepEqual(resolveRequestStatus(restored, status), { resolved: true, notSubmitted: true });
   assert.deepEqual(readPendingRequest(storage, key), pending, 'query never clears the marker without the caller accepting a verified outcome');
+});
+
+test('versioned pending confirmation restores and only trusts an authoritative rejection for the same request', async t => {
+  const storage = memoryStorage(), key = requestStorageKey('/'), current = { ...pending, contract: 1 };
+  writePendingRequest(storage, key, current);
+  const restored = readPendingRequest(storage, key);
+  assert.deepEqual(restored, current);
+  let payload = { version: 1, domain: 'crossex', operation: 'cancel', requestId: pending.id, state: 'rejected', code: 'precondition_failed' };
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, init });
+    return Response.json(payload);
+  });
+  assert.deepEqual(await readScopedRequestStatus(restored), { resolved: false, notSubmitted: false });
+  payload = { ...payload, operation: 'confirm' };
+  assert.deepEqual(await readScopedRequestStatus(restored), { resolved: true, notSubmitted: true });
+  assert.ok(calls.every(({ url, init }) => url === '/api/trade-requests/v1/status?domain=crossex&operation=confirm&requestId=' + pending.id
+    && (init.method ?? 'GET') === 'GET' && init.body === undefined));
+  assert.deepEqual(readPendingRequest(storage, key), current);
 });
 
 test('submitted results unlock only the matching request with known order states', () => {

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { ApiError, api } from '../api.ts';
+import { dexCommand } from './dex-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -66,7 +67,7 @@ function ResumeBar({ view, onChanged }: { view: LiveView; onChanged: () => Promi
     if (writeBusyRef.current !== null || !haltRef.current) return;
     if (!await dialog.confirm('确认已在交易所核对过账户持仓，恢复实盘开仓？', { title: '恢复实盘开仓', confirmLabel: '确认恢复', tone: 'danger' })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null || !haltRef.current) return;
-    void write.run('resume', () => api(`${LIVE_PATH}/resume`, { body: {} }), () => { void onChanged(); return '实盘已恢复'; });
+    void write.run('resume', () => dexCommand('live-resume', {}), () => { void onChanged(); return '实盘已恢复'; });
   };
   return <Callout tone="error">实盘已停止，不再开新仓：{view.halt}
     <div className="vl-live-inline"><button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void resume()}>{write.busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}核对后恢复</button>
@@ -132,7 +133,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   // 总开关只在点「打开实盘」「关闭实盘」时才提交；保存限额与执行参数不带它，也不改动已同步的配对列表。
   const send = (body: Record<string, unknown>, done: string) => {
     void write.run('settings', async () => {
-      await api(`${LIVE_PATH}/settings`, { body, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
+      await dexCommand('live-settings', body, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
       await onChanged().catch(() => {});
     }, () => done);
   };
@@ -169,13 +170,10 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
       }
     }
     void write.run(`mode:${key}`, async () => {
-      await api(`${VARLIGHTER_BASE}/pair-mode`, {
-        body: pairModeBody(key, mode, {
-          ...(confirmSpec ? { confirmSpec: true } : {}),
-          ...(baseRevision !== undefined ? { revision: baseRevision } : {}),
-        }),
-        timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
-      });
+      await dexCommand('pair-mode', pairModeBody(key, mode, {
+        ...(confirmSpec ? { confirmSpec: true } : {}),
+        ...(baseRevision !== undefined ? { revision: baseRevision } : {}),
+      }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
       await onChanged().catch(() => {});
     }, () => done);
   };
@@ -367,13 +365,13 @@ function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => 
     if (writeBusyRef.current !== null || !canManualClosePosition(position)) return;
     if (!await dialog.confirm(`在两个交易所平掉 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）的实盘持仓？`, { title: '平掉实盘持仓', confirmLabel: '确认平仓', tone: 'danger' })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null || !positionsRef.current.some(item => item.id === position.id && canManualClosePosition(item))) return;
-    void write.run(`close:${position.id}`, () => api(`${LIVE_PATH}/close`, { body: { id: position.id } }), () => { void onChanged(); return '已开始平仓，结果见下方'; });
+    void write.run(`close:${position.id}`, () => dexCommand('live-close', { id: position.id }), () => { void onChanged(); return '已开始平仓，结果见下方'; });
   };
   const dismiss = async (position: LivePosition) => {
     if (writeBusyRef.current !== null || position.state !== 'stuck') return;
     if (!await dialog.confirm(`把 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）这笔实盘持仓标记为已结束？这一步不发任何订单，只改记录；请先在两个交易所把剩余持仓手动处理干净。`, { title: '标记为已人工处理', confirmLabel: '已处理干净，标记结束', tone: 'danger' })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null || !positionsRef.current.some(item => item.id === position.id && item.state === 'stuck')) return;
-    void write.run(`dismiss:${position.id}`, () => api(`${LIVE_PATH}/dismiss`, { body: { id: position.id, confirm: 'DISMISS' } }), () => { void onChanged(); return '已标记为结束'; });
+    void write.run(`dismiss:${position.id}`, () => dexCommand('live-dismiss', { id: position.id, confirm: 'DISMISS' }), () => { void onChanged(); return '已标记为结束'; });
   };
   return <section className="panel" aria-label="实盘持仓">
     <div className="panel-heading"><h2>实盘持仓</h2><span className="muted">数量与均价来自交易所的成交回报；浮盈、价差与平仓线单位为基点，按最新样本估算</span></div>

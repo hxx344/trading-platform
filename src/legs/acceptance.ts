@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { commandDigest, recordCommand, replayedCommand } from './command-receipts.ts';
 import { reject, VENUE_NAMES, type Action, type Confirm, type Venue } from '../contracts.ts';
 import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from './executor.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
@@ -6,10 +7,8 @@ import type { PairJobRecords } from './job-history.ts';
 import type { Store } from '../store.ts';
 
 export const REBALANCE_ACTION: Record<RebalanceMethod, Action> = { reduce: 'close', add: 'open' };
-export const commandDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 type ConfirmKind = 'confirm' | 'confirm-four-leg';
-interface ConfirmReceipt { kind: string; digest: string; session: string; job_id: string }
 interface PreviewRow { session: string; expires_at: number; consumed_job: string | null; json: string }
 
 /** Every symbol a job or preview holds on its account: its legs, and a rebalance's other leg too. */
@@ -48,21 +47,21 @@ export function createAcceptance<View>({
   }
 
   function previousConfirm(requestId: string, kind: ConfirmKind, digest: string, session: string): string | null {
-    const row = db.prepare('SELECT kind, digest, session, job_id FROM commands WHERE request_id = ?').get(requestId) as ConfirmReceipt | undefined;
-    if (!row) return null;
-    if (row.kind !== kind || row.digest !== digest || row.session !== session) reject('request_reused', '请求编号已用于其他内容', 409);
-    return row.job_id;
+    return replayedCommand(db, requestId, kind, digest, session)?.job_id ?? null;
   }
 
   function consumePreview(previewId: string, jobId: string, requestId: string, kind: ConfirmKind, digest: string, session: string, acceptedAt?: number): void {
     db.prepare('UPDATE previews SET consumed_job = ? WHERE id = ?').run(jobId, previewId);
-    db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, kind, digest, session, jobId, acceptedAt ?? now());
+    recordCommand(db, { requestId, kind, digest, session, target: jobId, acceptedAt: acceptedAt ?? now() });
   }
 
   function confirmInTransaction(body: Confirm, session: string, sampleAcceptanceTime?: () => number) {
     const kind = 'confirm', payload = commandDigest({ kind, previewId: body.previewId, confirmLive: body.confirmLive });
     const existing = previousConfirm(body.requestId, kind, payload, session);
-    if (existing !== null) return { accepted: true as const, duplicate: true, job: jobView(existing) };
+    if (existing !== null) {
+      try { return { accepted: true as const, duplicate: true, job: jobView(existing) }; }
+      catch { return reject('trade_request_result_unavailable', '原请求已受理，任务详情暂不可读', 503); }
+    }
     const plan = currentPreview(body.previewId, session);
     checkPairOwnership(plan, session);
     const job = insertJob(plan, plan.id, body.requestId, { sampleAcceptanceTime });
@@ -107,8 +106,10 @@ export function createAcceptance<View>({
     const kind = 'confirm-four-leg';
     const existing = previousConfirm(body.requestId, kind, payload, session);
     if (existing !== null) {
-      const first = readJob(existing), group = first.group ?? reject('group_missing', '四腿任务缺少分组', 500);
-      return { accepted: true as const, duplicate: true, group: group.id, jobs: [jobView(first.id), jobView(group.peer)] };
+      try {
+        const first = readJob(existing), group = first.group ?? reject('group_missing', '四腿任务缺少分组', 500);
+        return { accepted: true as const, duplicate: true, group: group.id, jobs: [jobView(first.id), jobView(group.peer)] };
+      } catch { return reject('trade_request_result_unavailable', '原请求已受理，四腿任务详情暂不可读', 503); }
     }
     const plan = pendingPreview(body.previewId, session) as FourLegPreview;
     if (plan.fourLeg !== true) reject('preview_invalid', '这不是四腿预览，请用普通确认', 409);
@@ -122,7 +123,7 @@ export function createAcceptance<View>({
   /** Receipt lookup for callers recovering the result of an earlier confirm. */
   function confirmedJob(requestId: string, previewId: string, session: string): string | null {
     const kind = 'confirm';
-    return previousConfirm(requestId, kind, commandDigest({ kind, previewId, confirmLive: true }), session);
+    return replayedCommand(db, requestId, kind, commandDigest({ kind, previewId, confirmLive: true }), session, { acceptedOnly: true })?.job_id ?? null;
   }
 
   return { currentPreview, confirmInTransaction, confirmFourInTransaction, confirmedJob };

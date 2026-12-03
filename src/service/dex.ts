@@ -8,7 +8,7 @@ import { VARIATIONAL_SESSION_FILE, readVariationalSessionFile } from '../monitor
 export const DEX_TOKEN_TICK_MS = 15_000;
 
 /** http.ts 用的转发：确定没发出返回 503；POST 发出后结果未知时抛 DexOutcomeUnknown。 */
-export interface DexForward { page(request: DexPageRequest): Promise<DexPageAnswer> }
+export interface DexForward { page(request: DexPageRequest, signal?: AbortSignal): Promise<DexPageAnswer> }
 
 /** 读执行面数据目录里的 Var token 文件（行情监控保存的那一份），规则与原来 DEX 引擎读文件时一致。 */
 export function readTokenPush(dir: string, seq: number): DexTokenPush {
@@ -29,7 +29,7 @@ export function createDexLink({ socketPath, dir, notifyOnce, log, client = creat
   const nextSeq = () => { seq = Math.max(seq + 1, Date.now()); return seq; };
   return {
     client,
-    forward: { page: request => client.page(request) },
+    forward: { page: (request, signal) => client.page(request, signal) },
     async tick() {
       let status = null;
       try { status = await client.status(); } catch { /* 沿用上一次的判断 */ }

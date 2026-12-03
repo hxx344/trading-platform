@@ -21,7 +21,7 @@ export interface FakePool {
   depth: number;
 }
 export interface FakeExecute { /** 第一跳的输入代币，即环路的起始代币。 */ start: string; pools: string[]; amountIn: bigint; minProfit: bigint; deadlineBlock: bigint }
-export interface FakeReceipt { status: 'success' | 'reverted'; block: number; blockHash: string; gasUsed: bigint; gasPrice: bigint; l1Fee?: bigint | null; profit: bigint }
+export interface FakeReceipt { status: 'success' | 'reverted'; block: number; blockHash: string; gasUsed: bigint; gasPrice: bigint; l1Fee?: bigint | null; profit: bigint; contractAddress?: string | null }
 
 export interface FakeChainOptions {
   executor: string; owner: string; operator: string;
@@ -71,8 +71,8 @@ export function createFakeChain(options: FakeChainOptions) {
     hook: null as ((method: string) => void) | null,
     /** 置为文本时所有请求以 HTTP 503 失败。 */
     down: false,
-    /** 发送的处理方式：accept 收下；reject 由节点拒绝；drop 传输失败（结果不明）。 */
-    send: 'accept' as 'accept' | 'reject' | 'drop',
+    /** 发送的处理方式：accept 收下；reject 报 nonce 错误；reject-definite 明确拒收；drop 传输失败。 */
+    send: 'accept' as 'accept' | 'reject' | 'reject-definite' | 'drop',
     sent: [] as { raw: string; hash: string }[],
     receipts: new Map<string, FakeReceipt>(),
     calls: [] as string[],
@@ -157,7 +157,8 @@ export function createFakeChain(options: FakeChainOptions) {
     const entry = state.receipts.get(hash);
     if (!entry) return null;
     return {
-      transactionHash: hash, from: operator, to: executor, status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), blockHash: entry.blockHash, gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
+      transactionHash: hash, from: operator, to: entry.contractAddress === undefined ? executor : null,
+      ...(entry.contractAddress === undefined ? {} : { contractAddress: entry.contractAddress }), status: entry.status === 'success' ? '0x1' : '0x0', blockNumber: toQuantity(entry.block), blockHash: entry.blockHash, gasUsed: toQuantity(entry.gasUsed), effectiveGasPrice: toQuantity(entry.gasPrice),
       ...(entry.l1Fee === undefined ? {} : { l1Fee: entry.l1Fee === null ? null : toQuantity(entry.l1Fee) }),
       logs: entry.status === 'success' ? [{ address: executor, topics: [EXECUTED_TOPIC, word(0n)], data: abiEncode(['uint', 'uint'], [0n, entry.profit]) }] : [],
     };
@@ -183,6 +184,7 @@ export function createFakeChain(options: FakeChainOptions) {
       case 'eth_sendRawTransaction': {
         const raw = String(params[0]), hash = hashOf(raw);
         if (state.send === 'reject') return { error: { code: -32000, message: 'nonce too low' } };
+        if (state.send === 'reject-definite') return { error: { code: -32602, message: 'mock definite refusal' } };
         state.sent.push({ raw, hash });
         return { result: hash };
       }

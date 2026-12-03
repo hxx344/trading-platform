@@ -1,6 +1,6 @@
 import { ArrowRightLeft, ChevronDown, LoaderCircle, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api } from './api.ts';
+import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
 import { ACTIVE_STATUSES, type OilVenue } from './oil-form.ts';
@@ -11,7 +11,6 @@ import { BalancePanel } from './HynixBalance.tsx';
 import { readBalance } from './hynix-balance.ts';
 import { ACCOUNT_MODE, ACTIVE_MS, Choice, IDLE_MS, JOB_STATUS, JobsSection, MARKET_MS, OIL_READ_TIMEOUT_MS, ORDER_TYPE, PositionsPanel, SyncLine, buys, errorText, hedgeNote, operation, staleness, statusOf, venueName, FourLegInputs, FourLegPreviewCard, chased, venuePairs, type PositionsKind } from './OilPage.tsx';
 import { OilRules } from './OilRules.tsx';
-import { RequestIds } from './request-ids.ts';
 import { acceptedFourLegText, acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource, type LiveResource } from './use-live-resource.ts';
@@ -128,7 +127,6 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
   const [advanced, setAdvanced] = useState(false);
   // Set when picking the hedge venue as the lead swapped the two: with two venues the hedge choice is not shown, so say it.
   const [swapNote, setSwapNote] = useState<string | null>(null);
-  const ids = useRef(new RequestIds());
   const dialog = useDialogGuard();
   const busyRef = useRef(false);
   busyRef.current = busy;
@@ -201,11 +199,11 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
   async function runConfirm(current: HynixPreview | FourLegPreview<HynixFourLegIntent>): Promise<void> {
     if (isFourLegPreview<HynixFourLegIntent>(current)) {
       await executeOrderConfirm({
-        previewId: current.id,
+        previewId: current.id, expiresAt: current.expiresAt,
         confirmText: `实盘执行：${describeHynixFourLeg(current.intent)}，每腿 ${current.intent.legs[0].notional ?? '?'} USDT，名义金额约 ${current.notional} USDT（四腿合计），${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
         confirmTitle: '确认四腿实盘执行',
-        dialog, ids: ids.current, isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
-        send: requestId => api<FourLegConfirmResult>('/api/four-leg/confirm', { body: { previewId: current.id, requestId, confirmLive: true } }),
+        dialog, slot: 'hynix-confirm', label: '海力士四腿确认', operation: 'confirm-four-leg', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+        send: requestId => writeTradeRequest<FourLegConfirmResult>('/api/four-leg/confirm', { previewId: current.id, requestId, confirmLive: true }),
         formatAccepted: acceptedFourLegText,
         onAccepted: result => onAccepted(result.jobs[0]!),
         clearPreview: () => setPreview(null), setUnanswered, setMessage,
@@ -214,11 +212,11 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
     }
     const sizes = current.legs.map(leg => `${name(leg.symbol)} ${leg.quantity}`).join('、');
     await executeOrderConfirm({
-      previewId: current.id,
+      previewId: current.id, expiresAt: current.expiresAt,
       confirmText: `实盘执行：${describeHynixIntent(current.intent)}，${sizes}，名义金额约 ${current.notional} USDT，${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
       confirmTitle: '确认实盘执行',
-      dialog, ids: ids.current, isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
-      send: requestId => api<OilConfirmResult>('/api/confirm', { body: { previewId: current.id, requestId, confirmLive: true } }),
+      dialog, slot: 'hynix-confirm', label: '海力士双腿确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true }),
       formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? '')),
       onAccepted: result => onAccepted(result.job),
       clearPreview: () => setPreview(null), setUnanswered, setMessage,

@@ -5,13 +5,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { readOrderBenchReceipt } from '../../../src/dex/order-bench-receipt.ts';
-import { api, ApiError } from '../api.ts';
+import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
-import { confirmRefused } from '../order-confirm.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
-import type { OrderBenchPendingView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchStartView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
+import type { OrderBenchPendingView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
+import { dexCommand, submitDexCommand } from './dex-trade-requests.ts';
 import { VARLIGHTER_BASE, age, price, usd, varLighterHref } from './varlighter-form.ts';
 import {
   DEFAULT_ORDER_BENCH_FORM,
@@ -207,42 +207,16 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
       return;
     }
 
-    const pending = requests.begin();
-    setSavedRequest(requests.read());
-    if (!pending) {
-      void dialog.alert('未能保存本次请求编号，请检查会话存储和上次请求。', { title: '测速尚未发送', tone: 'warning' });
-      return;
-    }
     setRecoveredRunId(null);
     void write.run(
       'start',
-      async () => {
-        try {
-          const res = await api<OrderBenchStartView>(`${ORDER_BENCH_PATH}/start`, { body: { ...recheck.body, requestId: pending.id } });
-          const ack = requireReceipt(res.receipt, pending.id);
-          const view = parseOrderBenchView(res);
-          if (!orderBenchRunConfirmed(view, ack)) throw new Error('尚未从状态视图确认原测速运行');
-          return { view, ack };
-        } catch (error) {
-          if (error instanceof ApiError) {
-            const notSent = error.status === 503 && error.code === 'dex_unavailable'
-              && (error.body as { notSentRequestId?: unknown } | null)?.notSentRequestId === pending.id;
-            if (notSent || (error.code && error.code !== 'request_conflict' && confirmRefused(error))) {
-              clearRequest(pending.id);
-              if (error.status === 400 && error.code === 'invalid_body' && error.message.includes('requestId')) {
-                throw new ApiError('当前 DEX 服务版本不支持带请求编号的测速启动。', error.status, error.code);
-              }
-              throw error;
-            }
-          }
-          throw new Error('尚未确认原请求的测速运行，请按原编号查询');
-        }
-      },
-      ({ view, ack }) => {
-        live.commit(view);
-        setSelectedRunId(ack.runId);
-        clearRequest(pending.id);
-        return `已启动 ${recheck.venueView.name} ${recheck.market.symbol} 下单测速（${recheck.body.count} 笔）`;
+      () => submitDexCommand('order-bench-start', { ...recheck.body }),
+      ({ receipt: ack, result }) => {
+        const view = result.state === 'available' ? parseOrderBenchView(result.value) : null;
+        if (view) live.commit(view);
+        else void live.refresh();
+        setSelectedRunId(ack.reference.id);
+        return `已受理 ${recheck.venueView.name} ${recheck.market.symbol} 下单测速（${recheck.body.count} 笔）`;
       },
     );
   };
@@ -252,7 +226,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     const runId = activeRun.id;
     void write.run(
       'stop',
-      () => api<OrderBenchView>(`${ORDER_BENCH_PATH}/stop`, { body: { runId } }),
+      () => dexCommand<OrderBenchView>('order-bench-stop', { runId }),
       res => {
         live.commit(res);
         return '已发送停止下单测速指令，将在当前在途探针结束后收尾';
@@ -287,7 +261,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null) return;
     const body = { venue: item.venue, symbol: item.symbol, clientId: item.clientId, ...(manual && { confirm: String(item.clientId) }) };
-    void write.run(`pending-${item.clientId}`, () => api<OrderBenchView>(`${ORDER_BENCH_PATH}/${manual ? 'settle' : 'reconcile'}`, { body }), res => {
+    void write.run(`pending-${item.clientId}`, () => dexCommand<OrderBenchView>(manual ? 'order-bench-settle' : 'order-bench-reconcile', body), res => {
       live.commit(res);
       return res.pending.some(p => p.clientId === item.clientId) ? '已核实成交，请在原账户处理敞口后人工结清' : '该测速单已结清';
     });
@@ -303,7 +277,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null) return;
     const body = { legacy: true, ...gap, highWater: verified, confirm: String(verified) };
-    void write.run('legacy', () => api<OrderBenchView>(`${ORDER_BENCH_PATH}/settle`, { body }), res => {
+    void write.run('legacy', () => dexCommand<OrderBenchView>('order-bench-settle', body), res => {
       live.commit(res); setVerifiedHigh(''); return '旧版测速记录已人工结清';
     });
   };

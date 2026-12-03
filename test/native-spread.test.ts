@@ -2238,3 +2238,45 @@ test('OKX 股票永续 (ctVal=0.1) 与 Binance 跨所执行器手动开平及自
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('原生规则按原会话查询启停回执，接管后不重新启停', () => fixture(async h => {
+  const { id } = await h.ex.nativePreview(auto, SESSION);
+  const start = confirm(id), stopId = randomUUID();
+  h.ex.startNative(start, SESSION);
+  const get = (operation: string, requestId: string, subject = SESSION) =>
+    h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation, requestId }, { subject, signal: new AbortController().signal });
+  assert.equal((await get('native-start', start.requestId)).state, 'accepted');
+  assert.equal(h.ex.stopNative(id, { requestId: stopId, session: SESSION }).phase, 'ended');
+
+  h.ex.close();
+  assert.equal(h.restart().acquire(), true);
+  const status = await get('native-stop', stopId);
+  assert.equal(status.state, 'accepted');
+  if (status.state === 'accepted') assert.deepEqual(status.receipt.reference, { kind: 'native-rule', id });
+  assert.equal(h.ex.stopNative(id, { requestId: stopId, session: SESSION }).phase, 'ended');
+  assert.throws(() => h.ex.stopNative(id, { requestId: start.requestId, session: SESSION }), { code: 'request_reused' });
+  assert.deepEqual(await get('native-stop', start.requestId), { state: 'unknown' });
+  assert.deepEqual(await get('native-stop', stopId, 'other-session'), { state: 'unknown' });
+}));
+
+test('原生规则的可选回执投影会回滚时，已获准的规则依然停止', () => fixture(async h => {
+  const { id } = await h.ex.nativePreview(auto, SESSION), stopId = randomUUID();
+  h.ex.startNative(confirm(id), SESSION);
+  h.store.db.exec("CREATE TRIGGER test_native_stop_receipt_error BEFORE INSERT ON trade_request_receipts BEGIN SELECT RAISE(ROLLBACK,'receipt error'); END");
+  assert.equal(h.ex.stopNative(id, { requestId: stopId, session: SESSION }).phase, 'ended');
+  assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'ended');
+  const status = await h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation: 'native-stop', requestId: stopId },
+    { subject: SESSION, signal: new AbortController().signal });
+  assert.equal(status.state, 'accepted');
+}));
+
+test('原生规则的回执投影列不可读时仍停止原规则并拒绝已知冲突', () => fixture(async h => {
+  const { id } = await h.ex.nativePreview(auto, SESSION), start = confirm(id);
+  h.ex.startNative(start, SESSION);
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN pair_identity TO missing_projection');
+  assert.throws(() => h.ex.stopNative(id, { requestId: start.requestId, session: SESSION }), { code: 'request_reused' });
+  assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'waiting');
+  const stop = { requestId: randomUUID(), session: SESSION };
+  assert.equal(h.ex.stopNative(id, stop).phase, 'ended');
+  assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'ended');
+}));

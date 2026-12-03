@@ -4,6 +4,8 @@ import { useRef, useState } from 'react';
 import type React from 'react';
 import { KeyRound, LoaderCircle, Rocket, Save, Trash2 } from 'lucide-react';
 import { api } from '../api.ts';
+import { tradeRequestWritePath } from '../../../src/trade-request.ts';
+import { submitDomainTrade } from '../domain-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout } from '../StateViews.tsx';
 import type { useWrite } from '../varlighter/parts.tsx';
@@ -53,7 +55,7 @@ export function SetupPanel({ setup, write, onChanged }: { setup: MevSetupView; w
     if (!await dialog.confirm(deployConfirmText(setup), { title: '部署执行合约', confirmLabel: '确认部署', tone: 'danger' })) return;
     const latest = setupRef.current;
     if (!dialog.isAlive() || writeBusyRef.current !== null || !latest.operator || latest.operator !== setup.operator || latest.owner !== setup.owner || (latest.deploy?.hash ?? null) !== (setup.deploy?.hash ?? null) || latest.stage === 'none' || latest.stage === 'ready' || deployBlocker(latest) !== null) return;
-    void write.run('deploy', () => api(`${MEV_BASE}/setup/deploy`, { body: { confirm: latest.operator }, timeoutMs: 45_000 }), () => { void onChanged(); return '部署请求已提交，上链并核对后自动进入观察模式；发送结果不明时本页会写明'; });
+    void write.run('deploy', () => submitDomainTrade('mev', 'deploy', requestId => api(tradeRequestWritePath(`${MEV_BASE}/setup/deploy`), { body: { confirm: latest.operator, requestId }, timeoutMs: 45_000 })), () => { void onChanged(); return '部署请求已提交，上链并核对后自动进入观察模式；发送结果不明时本页会写明'; });
   };
   return <>
     {setup.error ? <Callout tone="warning">{setup.error}</Callout> : null}

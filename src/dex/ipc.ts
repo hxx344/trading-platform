@@ -1,10 +1,11 @@
 // 执行服务连 DEX 价差服务的客户端（docs/dexspread.md 第 11.2 节）。只导入协议，不导入 src/varlighter/**（11.3 的打包断言）。
 import { request, type IncomingMessage } from 'node:http';
 import { anySignal } from '../any-signal.mjs';
-import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DexError,
+import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TRADE_IPC, DexError,
   type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
 import { isOrderBenchRequestId, orderBenchStartRequestId, orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
+import { DEX_COMMANDS, dexCommandOperation, isDexCommandId, isDexTradeStatus } from './trade-commands.ts';
 
 export { DEX_PROTOCOL } from './protocol.ts';
 export type { DexAccountsState, DexPageAnswer, DexPageRequest, DexStatus, DexTokenPush } from './protocol.ts';
@@ -13,13 +14,23 @@ const DEX_AGENT_CHECK_PATHS = new Set(['scalp/config', 'live/settings', 'live/ke
 export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): number {
   if (input.method !== 'POST') return DEX_READ_TIMEOUT_MS;
   if (input.path === 'backtest' || input.path === 'arb/backtest') return DEX_BACKTEST_TIMEOUT_MS;
-  return DEX_AGENT_CHECK_PATHS.has(input.path) ? DEX_AGENT_CHECK_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
+  const operation = dexCommandOperation(input.path);
+  return DEX_AGENT_CHECK_PATHS.has(operation ? DEX_COMMANDS[operation].path : input.path) ? DEX_AGENT_CHECK_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
 }
 
 /** POST 已经发到 DEX、应答丢了或超时：结果未知，调用方断开浏览器连接，不重试（L204）。 */
 export class DexOutcomeUnknown extends Error {}
 
+function numberedCommandId(input: DexPageRequest): string | undefined {
+  if (!input.tradeSubject || input.method !== 'POST') return undefined;
+  const operation = dexCommandOperation(input.path);
+  const requestId = (input.body as { requestId?: unknown } | null)?.requestId;
+  return operation && isDexCommandId(requestId, operation) ? requestId : undefined;
+}
+
 function unavailableBeforeSending(input: DexPageRequest, message = 'DEX 价差服务未就绪'): DexPageAnswer {
+  const commandId = numberedCommandId(input);
+  if (commandId) return { status: 503, body: { code: 'dex_unavailable', message, notSentRequestId: commandId } };
   const requestId = orderBenchStartRequestId(input);
   const body = isOrderBenchRequestId(requestId)
     ? { code: 'dex_unavailable', message: `${message}，本次下单测速未发送`, notSentRequestId: requestId.toLowerCase() }
@@ -106,12 +117,17 @@ export function createDexClient(socketPath: string): DexClient {
       const timeout = pageTimeoutMs(input);
       const state = { sent: false };
       try {
-        const { res, body: answer } = await exchange(socketPath, DEX_PATH + 'page', body, anySignal([stopped.signal, signal], timeout), state);
+        const { res, body: answer } = await exchange(socketPath, DEX_PATH + (input.tradeSubject ? DEX_TRADE_IPC : 'page'), body, anySignal([stopped.signal, signal], timeout), state);
         const value = parse(answer) as Partial<DexPageAnswer> & { message?: unknown };
         if (res.statusCode === 200 && Number.isInteger(value?.status) && value.status! >= 200 && value.status! <= 599 && Object.hasOwn(value, 'body')) {
           const reply = { status: value.status!, body: value.body ?? null };
           if ((input.method === 'POST' && reply.status === 500) || orderBenchStartUnconfirmed(input, reply)) {
             throw new DexError('DEX 价差服务未确认写入结果');
+          }
+          const operation = input.tradeSubject && input.method === 'POST' ? dexCommandOperation(input.path) : undefined;
+          if (operation && reply.status >= 200 && reply.status < 300) {
+            const requestId = (input.body as { requestId?: unknown } | null)?.requestId;
+            if (!isDexTradeStatus(reply.body, operation, requestId)) throw new DexError('DEX 未返回相符的交易请求状态');
           }
           return reply;
         }
@@ -119,6 +135,12 @@ export function createDexClient(socketPath: string): DexClient {
         const beforeDispatch = res.statusCode === 400 || res.statusCode === 404 || res.statusCode === 413 || res.statusCode === 415;
         if (input.method === 'POST' && (!beforeDispatch || typeof value?.message !== 'string')) throw new DexError('DEX 价差服务未确认写入结果');
         const message = typeof value?.message === 'string' ? value.message.slice(0, 240) : 'DEX 价差服务未能处理请求';
+        const unhandled = beforeDispatch ? numberedCommandId(input) : undefined;
+        if (unhandled) {
+          const status = res.statusCode === 404 ? 404 : res.statusCode === 413 ? 413 : 503;
+          const code = status === 404 ? 'dex_command_unsupported' : status === 413 ? 'body_too_large' : 'dex_unavailable';
+          return { status, body: { code, message, notSentRequestId: unhandled } };
+        }
         if (res.statusCode === 400 || res.statusCode === 404) return { status: 404, body: { code: 'not_found', message: '不存在' } };
         return { status: res.statusCode === 413 ? 413 : 503, body: { code: res.statusCode === 413 ? 'body_too_large' : 'dex_unavailable', message } };
       } catch (error) {

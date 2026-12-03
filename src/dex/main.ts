@@ -20,7 +20,7 @@ export const DEX_CRASH_REPORT_MS = 24 * 3600_000;
 /** 起 DEX 服务：打开库、监听套接字、跑采集循环；返回停止函数（等循环关库后才结束）。测试与本地预览在同一进程里调用。 */
 export function startDex({ socket, stateDir, build, options = {}, log = line => process.stderr.write(`${line}\n`), now = Date.now }:
   { socket: string; stateDir: string; build: string; options?: VarLighterOptions; log?: (line: string) => void; now?: () => number }) {
-  const varlighter = createVarLighterModule(stateDir, options, log, now);
+  const varlighter = createVarLighterModule('dex', stateDir, options, log, now);
   const last = readCrashRecord(stateDir);
   const crash: DexCrashView | null = last && now() - last.at <= DEX_CRASH_REPORT_MS ? { at: last.at, key: crashReportKey(last), text: `${last.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${last.message}` } : null;
   const service = createDexServer({ ...varlighter.handlers, crash: () => crash }, build);

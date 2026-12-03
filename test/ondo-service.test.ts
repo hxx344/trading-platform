@@ -2,8 +2,10 @@
 // the /api/ondo routes and the module's stop. Ondo is a fake client here and the workbench a temp directory.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCipheriv, randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import fs, { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -260,6 +262,159 @@ test('模块：完整的公开样本与连续有效报价产出三档净收益�
     for (const wake of pending.keys()) wake();
     await loop;
   }
+});
+
+test('统一查询和同号重放只核对原 Ondo 遗留会话', async t => {
+  const h = createHarness();
+  const dir = join(h.dir, 'ondo-mm'), session = join(dir, 'session.json');
+  mkdirSync(dir);
+  const config = parseOndoConfig({});
+  const make = () => createOndoModule(config, undefined, h.dir, { mmIntervalMs: 0, log: () => {} });
+  const subject = 'owner-session', requestId = randomUUID();
+  const setRecovery = (prefix: string) => writeFileSync(session, JSON.stringify({ prefix, interrupted: true }));
+  let module: Awaited<ReturnType<typeof make>> | undefined;
+  t.after(async () => { await module?.close(); h.dispose(); });
+
+  const first = { requestId, recoveryId: 'tpo-first-session' };
+  setRecovery(first.recoveryId);
+  module = await make();
+  const ledger = new DatabaseSync(join(dir, 'commands.sqlite'));
+  try {
+    ledger.exec("CREATE TRIGGER fail_final_receipt BEFORE UPDATE ON domain_trade_requests WHEN json_extract(NEW.accepted, '$.value.phase')='discarded' BEGIN SELECT RAISE(ABORT, 'final receipt write failed'); END");
+    await module.views.discardRecovery(first, subject);
+    assert.equal(existsSync(session), false);
+  } finally { ledger.close(); }
+  const accepted = module.views.tradeRequestStatus('recovery-discard', requestId, subject);
+  assert.equal(accepted.state, 'accepted');
+  assert.equal(accepted.state === 'accepted' && accepted.receipt.reference.id, first.recoveryId);
+  assert.deepEqual(accepted.state === 'accepted' && accepted.result, { state: 'available', value: { phase: 'discarded', recovery: null } });
+  await module.close();
+
+  const second = 'tpo-second-session';
+  setRecovery(second);
+  module = await make();
+  assert.deepEqual(module.views.tradeRequestStatus('recovery-discard', requestId, subject), accepted);
+  assert.deepEqual(module.views.tradeRequestStatus('recovery-discard', requestId, 'other-session'), { state: 'unknown' });
+  await module.views.discardRecovery(first, subject);
+  await assert.rejects(Promise.resolve(module.views.discardRecovery({ ...first, recoveryId: second }, subject)), { code: 'request_reused' });
+  assert.equal(existsSync(session), true);
+  module.views.discardRecovery({});
+  assert.equal(existsSync(session), false);
+});
+
+test('Ondo 回执写入失败时未启动不会留遗留会话，已授权停止仍生效', async t => {
+  const h = createHarness();
+  const writes: string[] = [];
+  class OfflineSocket extends EventTarget { readyState = 0; close() {} }
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (init?.method !== 'GET') writes.push(path);
+    if (path === '/v1/markets') return Response.json({ success: true, result: { perps: { tradingPairs: [
+      { market: 'NVDA-USD.P', quoteIncrement: '0.01', baseIncrement: '0.01', tradingState: 'TRADING' },
+    ] } } });
+    if (path === '/v1/perps/orders' || path === '/v1/perps/positions') return Response.json({ success: true, result: [] });
+    return Response.json({ success: true, result: [] });
+  };
+  const make = () => createOndoModule(parseOndoConfig({ initial: { ...LIVE, markets: ['NVDA-USD.P'] } }), KEY, h.dir, {
+    fetchImpl, WebSocketImpl: OfflineSocket, mmIntervalMs: 0, log: () => {}, locks: async () => ({ release() {} }),
+  });
+  let module = await make();
+  const db = new DatabaseSync(join(h.dir, 'ondo-mm', 'commands.sqlite'));
+  t.after(async () => { db.close(); await module.close(); h.dispose(); });
+  const subject = 'ondo-owner';
+  const config = module.views.save({ config: { ...LIVE, markets: ['NVDA-USD.P'] } }) as { revision: number };
+  const start = { revision: config.revision, confirmLive: true, confirmAccountWide: true };
+  db.exec("CREATE TRIGGER fail_start_receipt BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='start' BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END");
+  const failedId = randomUUID();
+  await assert.rejects(module.views.start({ ...start, requestId: failedId }, subject), /会话记录无法保存/);
+  assert.equal(existsSync(join(h.dir, 'ondo-mm', 'session.json')), false);
+  await module.close();
+  module = await make();
+  assert.equal((module.views.state() as { recovery: unknown }).recovery, null);
+  assert.deepEqual(module.views.tradeRequestStatus('start', failedId, subject), { state: 'unknown' });
+
+  db.exec('DROP TRIGGER fail_start_receipt');
+  const marker = join(h.dir, 'ondo-mm', 'session.json'), unsentId = randomUUID();
+  const replace = fs.renameSync, remove = fs.rmSync;
+  const failActiveMarker = (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === marker && !JSON.parse(fs.readFileSync(from, 'utf8')).beforeDispatch) throw Object.assign(new Error('session rename failure'), { code: 'EIO' });
+    return replace(from, to);
+  };
+  const renameMock = t.mock.method(fs, 'renameSync', failActiveMarker);
+  const removeMock = t.mock.method(fs, 'rmSync', (file: fs.PathLike, options?: fs.RmOptions) => {
+    if (file === marker) throw Object.assign(new Error('session remove failure'), { code: 'EIO' });
+    return remove(file, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(module.views.start({ ...start, requestId: unsentId }, subject), /会话记录无法保存/);
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).beforeDispatch, true);
+    await module.close();
+    module = await make();
+    const stopped = module.views.state() as { recovery: unknown; lastError: string };
+    assert.equal(stopped.recovery, null);
+    assert.match(stopped.lastError, /挂单未启动.*本地会话标记/);
+    const accepted = module.views.tradeRequestStatus('start', unsentId, subject);
+    assert.ok(accepted.state === 'accepted' && accepted.result.state === 'available');
+    assert.equal((accepted.result.value as { phase: string }).phase, 'not-started');
+    assert.deepEqual(writes, []);
+  } finally { renameMock.mock.restore(); removeMock.mock.restore(); syncBuiltinESMExports(); }
+  await module.close();
+  module = await make();
+  assert.equal(existsSync(marker), false);
+
+  const blockedId = randomUUID();
+  db.exec("CREATE TRIGGER fail_not_started BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='start' AND json_extract(NEW.accepted, '$.value.phase')='not-started' BEGIN SELECT RAISE(ABORT, 'not-started receipt write failed'); END");
+  const activeMarkerMock = t.mock.method(fs, 'renameSync', failActiveMarker);
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(module.views.start({ ...start, requestId: blockedId }, subject), /会话记录无法保存/);
+  } finally { activeMarkerMock.mock.restore(); syncBuiltinESMExports(); }
+  const pendingMarker = fs.readFileSync(marker, 'utf8');
+  const { prefix } = JSON.parse(pendingMarker) as { prefix: string };
+  const storedPhase = () => db.prepare("SELECT json_extract(accepted, '$.value.phase') AS phase FROM domain_trade_requests WHERE id = ?").get(blockedId)?.phase;
+  const expectedNotStarted = { state: 'available', value: { phase: 'not-started', sessionId: prefix, live: false } };
+  assert.equal(storedPhase(), 'starting');
+  await module.close();
+  module = await make();
+  assert.deepEqual(writes, []);
+  assert.equal(fs.readFileSync(marker, 'utf8'), pendingMarker);
+  assert.equal((module.views.state() as { recovery: unknown }).recovery, null);
+  const notStarted = module.views.tradeRequestStatus('start', blockedId, subject);
+  assert.ok(notStarted.state === 'accepted');
+  assert.deepEqual(notStarted.result, expectedNotStarted);
+  assert.deepEqual(module.views.tradeRequestStatus('start', blockedId, 'ondo-other'), { state: 'unknown' });
+  const anotherStart = randomUUID();
+  await assert.rejects(module.views.start({ ...start, requestId: anotherStart }, subject), /挂单未启动.*本地会话标记/);
+  assert.deepEqual(module.views.tradeRequestStatus('start', anotherStart, subject), { state: 'rejected', code: 'precondition_failed' });
+  assert.equal(fs.readFileSync(marker, 'utf8'), pendingMarker);
+  assert.deepEqual(writes, []);
+
+  db.exec('DROP TRIGGER fail_not_started');
+  await module.close();
+  module = await make();
+  assert.equal(storedPhase(), 'not-started');
+  assert.equal(existsSync(marker), false);
+  await module.close();
+  module = await make();
+  assert.deepEqual(module.views.tradeRequestStatus('start', blockedId, subject), notStarted);
+  assert.deepEqual(writes, []);
+
+  const startId = randomUUID();
+  const opened = await module.views.start({ ...start, requestId: startId }, subject) as { sessionId: string; phase: string };
+  assert.equal(opened.phase, 'running');
+  db.exec("CREATE TRIGGER fail_stop_reserve BEFORE INSERT ON domain_trade_requests WHEN NEW.operation='stop' BEGIN SELECT RAISE(ABORT, 'receipt store full'); END");
+  await assert.rejects(module.views.stop({ sessionId: opened.sessionId, live: true, requestId: startId }, subject), { code: 'request_reused' });
+  await assert.rejects(module.views.stop({ sessionId: 'tpo-stale', live: true, requestId: randomUUID() }, subject), /会话已变化/);
+  assert.equal((module.views.state() as { phase: string }).phase, 'running');
+  const stopId = randomUUID();
+  const stopped = await module.views.stop({ sessionId: opened.sessionId, live: true, requestId: stopId }, subject) as { phase: string };
+  assert.equal(stopped.phase, 'stopped');
+  assert.deepEqual(module.views.tradeRequestStatus('stop', stopId, subject), { state: 'unknown' });
+  await module.close();
+  module = await make();
+  assert.equal((module.views.state() as { recovery: unknown }).recovery, null);
+  assert.deepEqual(writes, []);
 });
 
 test('专用账户的本机进程锁防止重复启动，状态和错误不返回密钥', async () => {

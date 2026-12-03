@@ -149,7 +149,7 @@ build() {
   bash "$source/deploy/package.sh" "$fixture/release-$1" >/dev/null
 }
 install_release() { bash "$root/deploy/install.sh" --package "$fixture/release-$1" >"$fixture/out" 2>&1; }
-# Only the five intentionally crashing candidates get a short negative probe. The real services, probe bodies,
+# Only intentionally crashing candidates get a short negative probe. The real services, probe bodies,
 # stable-PID checks and rollback all run unchanged. Match the package actually passed to the selected probe.
 expect_unhealthy_release() {
   local version=$1 component=$2 exception=$3 unit good_sha bad_sha since began=$SECONDS
@@ -925,6 +925,63 @@ fi
 if runs downgrade; then
   # shellcheck source=deploy/test-dex-handoff.sh
   (source "$root/deploy/test-dex-handoff.sh")
+
+  echo 'The installer carries Var Retry-After from a dead market into v0.166.2 before its executor starts'
+  legacy_var="$fixture/v0.166.2"
+  download_release "$legacy_var"
+  install_release 8
+  cooldown=var-screener-retry-at
+  expected_var="$app/.ci-var-retry-at"
+  cat >"$app/ci-var-before-start.mjs" <<'JS'
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+if (readFileSync('VERSION', 'utf8').startsWith('v0.166.2 ')) {
+  const [expected, state] = process.argv.slice(2);
+  const saved = readFileSync(join(state, 'var-screener-retry-at'), 'utf8');
+  assert.equal(saved, readFileSync(expected, 'utf8'));
+  assert.ok(Number(saved) > Date.now(), 'the executor must start before the deadline');
+}
+JS
+  printf '[Service]\nExecStartPre=%s %s %s %s\n' "$(command -v node)" "$app/ci-var-before-start.mjs" "$expected_var" "$data" \
+    >"$unitdir/$service.service.d/ci-var-retry.conf"
+  systemctl daemon-reload
+  runuser -u "$service" -- rm -f -- "$data/$cooldown" "$data/$cooldown-handoff"
+  node -p 'Date.now() + 115_000' >"$expected_var"
+  runuser -u "$market" -- node --input-type=module - "$app/market/src/var-screener/cooldown.ts" "$market_state" "$expected_var" <<'JS'
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [path, directory, expected] = process.argv.slice(2);
+const { openStatsCooldown } = await import(pathToFileURL(path).href);
+openStatsCooldown(directory, Date.now).save(Number(readFileSync(expected, 'utf8')));
+JS
+  [[ ! -e "$data/$cooldown" ]] && cmp -s "$expected_var" "$market_state/$cooldown"
+  systemctl kill --signal=SIGKILL "$market"
+  systemctl stop "$market"
+  bash "$root/deploy/install.sh" --package "$legacy_var" >"$fixture/out" 2>&1
+  cmp -s "$expected_var" "$data/$cooldown"
+  [[ $(stat -c '%U:%a' "$data/$cooldown") == "$service:600" ]]
+
+  echo 'An unhealthy market candidate also delivers its unsent deadline during automatic rollback'
+  cp -- "$source/src/market/main.ts" "$fixture/before-var-fault"
+  cat >"$source/src/market/main.ts" <<'JS'
+import { readFileSync, writeSync } from 'node:fs';
+import { openStatsCooldown } from '../var-screener/cooldown.ts';
+if (import.meta.main) {
+  const deadline = Number(readFileSync('/opt/trading-platform/.ci-var-retry-at', 'utf8'));
+  openStatsCooldown(process.env.STATE_DIRECTORY, Date.now).save(deadline);
+  writeSync(2, 'Error: Var 限流期限保存后被中止\n');
+  process.kill(process.pid, 'SIGKILL');
+}
+JS
+  build 94
+  cp -- "$fixture/before-var-fault" "$source/src/market/main.ts"
+  runuser -u "$service" -- rm -f -- "$data/$cooldown"
+  node -p 'Date.now() + 118_000' >"$expected_var"
+  expect_unhealthy_release 94 market 'Var 限流期限保存后被中止'
+  grep -Fq '已回退到 v0.166.2 并确认运行正常' "$fixture/out"
+  cmp -s "$expected_var" "$data/$cooldown"
+  cmp -s "$expected_var" "$market_state/$cooldown"
 fi
 
 printf 'Real systemd acceptance passed (%s).\n' "$scenario"

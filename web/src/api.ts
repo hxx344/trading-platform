@@ -1,10 +1,10 @@
+import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
 import { notifyReadSessionExpired } from './read-cache-events.ts';
 import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './read-view-client.ts';
 
 // Requests to this service. Every write carries the x-pa-executor header the server requires, besides the session cookie;
-// errors come back as { code, message }. ApiError carries the HTTP status; a network failure or timeout has none, so
-// callers can tell "the server answered no" from "the answer is unknown".
+// ApiError carries any HTTP status and error body. Numbered writes look up ambiguous results using the original number.
 
 export class ApiError extends Error {
   status: number;
@@ -18,7 +18,8 @@ export class ApiError extends Error {
 export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST' }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT' } = {}): Promise<T> {
   const controller = new AbortController();
   const verb = body === undefined ? 'GET' : method;
-  const pathname = path.split('?', 1)[0];
+  const requestPathname = path.split('?', 1)[0];
+  const pathname = tradeRequestOriginalWritePath(requestPathname) ?? requestPathname;
   const display = isDisplayRead(verb, pathname);
   const payload = body === undefined ? undefined : JSON.stringify(body);
   // Preview and apply share the same route. Only an explicit preview in the submitted JSON is read-only.
@@ -68,4 +69,9 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
   }
+}
+
+/** Submits the numbered request through the v1 route and keeps the original endpoint's response. */
+export function writeTradeRequest<T>(path: `/api/${string}`, body: Record<string, unknown> & { requestId: string }, options: { timeoutMs?: number; signal?: AbortSignal } = {}) {
+  return api<T>(tradeRequestWritePath(path), { ...options, body });
 }

@@ -1343,6 +1343,125 @@ copy_dex_db() { # tool release, from user, from dir, to user, to dir
   log "复制 DEX 价差库失败：$(tail -c 400 "$work_dir/move-db-export.log" 2>/dev/null) $(tail -c 400 "$work_dir/move-db.log" 2>/dev/null)"
   return 1
 }
+# Run the same bounded format on both sides under separate service identities (LESSONS L201).
+# The installer stays self-contained even when rolling back to a package without the handoff.
+var_cooldown_io() { # user, export|legacy|bridge, state directory, deadline for an import
+  local user=$1 program uid
+  shift
+  uid=$(id -u "$user") && [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  read -r -d '' program <<'VAR_COOLDOWN_JS' || true
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const [mode, directory, input] = process.argv.slice(1);
+const uid = process.getuid?.();
+const primary = 'var-screener-retry-at';
+const handoff = primary + '-handoff';
+const limit = 32;
+function owned(stat) {
+  return uid === undefined || stat.uid === uid;
+}
+function deadline(value) {
+  const text = value.trim(), now = Date.now(), time = Number(text);
+  return /^\d+$/.test(text) && Number.isSafeInteger(time) && now < time && time <= now + 120_000 ? time : 0;
+}
+function read(name) {
+  const path = join(directory, name);
+  let fd;
+  try {
+    const before = lstatSync(path);
+    if (!before.isFile() || !owned(before) || before.nlink !== 1) throw new Error('文件须是服务账户所有的单链接普通文件');
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const after = fstatSync(fd);
+    if (!after.isFile() || !owned(after) || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+      throw new Error('读取时检查点已更换');
+    }
+    if (after.size > limit) return 0;
+    const buffer = Buffer.alloc(limit + 1);
+    let length = 0;
+    for (let bytes; length < buffer.length && (bytes = readSync(fd, buffer, length, buffer.length - length, null)) > 0;) length += bytes;
+    return length <= limit ? deadline(buffer.toString('utf8', 0, length)) : 0;
+  } catch (error) {
+    if (error.code === 'ENOENT') return 0;
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+function write(name, time) {
+  const path = join(directory, name);
+  const temp = path + '.' + randomUUID() + '.tmp';
+  const fd = openSync(temp, 'wx', 0o600);
+  try {
+    try { writeFileSync(fd, String(time) + '\n'); } finally { closeSync(fd); }
+    renameSync(temp, path);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+try {
+  const dir = lstatSync(directory);
+  if (!dir.isDirectory() || !owned(dir)) throw new Error('状态目录须由相应的服务账户持有');
+  if (mode === 'export') {
+    process.stdout.write(String(read(primary)));
+  } else {
+    const forwarded = deadline(input);
+    if (mode === 'bridge') {
+      if (forwarded > read(handoff)) write(handoff, forwarded);
+    } else if (mode === 'legacy') {
+      const current = read(primary), next = Math.max(current, read(handoff), forwarded);
+      if (next > current) write(primary, next);
+    } else {
+      throw new Error('未知交接方向');
+    }
+  }
+} catch (error) {
+  process.stderr.write('Var 限流期限交接失败：' + error.message + '\n');
+  process.exitCode = 1;
+}
+VAR_COOLDOWN_JS
+  as_user "$user" timeout --kill-after=1 5 "$NODE_BIN" --input-type=module -e "$program" "$@"
+}
+handoff_var_cooldown() { # target executor, target market, previous market, whether executor must change
+  local exe=$1 market=$2 previous_market=$3 change_ex=$4 mode=legacy market_source=0 retry_at=0
+  if [[ -n "$exe" && -f "$exe/src/service/observer-bridge.ts" ]]; then
+    if [[ -n "$market" && -f "$market/src/market/observer-protocol.ts" ]]; then return 0; fi
+    mode=bridge
+  fi
+  if [[ -d "$MARKET_STATE" && ( -f "$APP_DIR/market/src/market/observer-protocol.ts" ||
+       ( -n "$previous_market" && -f "$previous_market/src/market/observer-protocol.ts" ) ) ]]; then
+    market_source=1
+  fi
+  if [[ "$mode" == bridge ]] && ((!market_source)); then return 0; fi
+  if [[ "$mode" == legacy ]]; then
+    # An unchanged running old executor already owns the collector.
+    if ((!change_ex)) && systemctl is-active --quiet "$SERVICE" &&
+       { [[ -z "$exe" ]] || running_from "$SERVICE" "$exe"; }; then return 0; fi
+    if [[ -e "$UNIT_FILE" ]] || [[ $(systemctl show --value -p LoadState "$SERVICE" 2>/dev/null) == loaded ]]; then
+      : >"$APP_DIR/.restarting-executor" && steady systemctl stop "$SERVICE" || return 1
+    fi
+  fi
+  if ((!market_source)); then
+    # A previous market-only rollback may have left the latest deadline in the executor's handoff file.
+    var_cooldown_io "$SERVICE_USER" legacy "$DATA_DIR" 0
+    return $?
+  fi
+  if [[ -f "$UNIT_DIR/$MARKET.service" ]]; then
+    if [[ -n "$market" && -f "$market/src/market/observer-protocol.ts" ]] &&
+       { [[ $(systemctl show --value -p ActiveState "$MARKET") =~ ^(inactive|failed)$ ]] ||
+         as_user "$MARKET_USER" timeout --kill-after=1 5 "$NODE_BIN" "$APP_DIR/market/src/market/probe.ts" \
+           --socket /run/trading-platform-market/market.sock --var-idle; }; then
+      : # The old executor cannot acquire a lease. Keep this market process running.
+    else
+      : >"$APP_DIR/.restarting-market" && steady systemctl stop "$MARKET" || return 1
+    fi
+  fi
+  retry_at=$(var_cooldown_io "$MARKET_USER" export "$MARKET_STATE") || return 1
+  [[ "$retry_at" =~ ^[0-9]{1,16}$ ]] || return 1
+  var_cooldown_io "$SERVICE_USER" "$mode" "$DATA_DIR" "$retry_at"
+}
 enable_service() {
   systemctl is-enabled --quiet "$1" || { steady systemctl enable --quiet "$1" && changes+=("$1 开机自启"); }
 }
@@ -1362,6 +1481,11 @@ activate() {
   cmp -s "$to/executor-key" "$from/executor-key" || change_ex=1
   [[ ! -e "$APP_DIR/.restarting-executor" ]] || change_ex=1
   if ! cmp -s "$to/executor.service" "$UNIT_FILE"; then changes_unit=1; change_ex=1; fi
+  # Transfer before replacing links or units. An old market can immediately wake the still-running executor's fallback.
+  if [[ "$TEST_MODE" != 1 ]] && ((configured)); then
+    handoff_var_cooldown "$exe" "$market" "$(read_value "$from/market")" "$change_ex" ||
+      { log '未能交接 Var 限流期限，未启动旧采集。'; return 1; }
+  fi
   if [[ -n "$ctl" ]]; then
     cmp -s "$to/control-key" "$from/control-key" || change_ctl=1
     [[ ! -e "$APP_DIR/.restarting-control" ]] || change_ctl=1

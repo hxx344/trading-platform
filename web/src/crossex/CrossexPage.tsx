@@ -2,14 +2,14 @@
 // 读取只在页面可见且在线时进行；接收行情监控带入的精确合约；接口改为
 // /api/crossex/*，经 api.ts 发出（x-pa-executor 头，没有 CSRF 令牌），请求编号用 request-ids.ts；
 // 设置页不填写或移除 API 密钥，未连接账户时顶部按钮是「账户设置」；内容区是 div.crossex-main（外壳已有 <main>）；页脚「源代码」
-// 指向本仓库（运行版本的源代码）；写入只在服务明确拒绝时换请求编号（write-outcome.ts），401 立即提示重新登录。
+// 指向本仓库（运行版本的源代码）；交易写入异常后按原编号查权威回执，401 立即提示重新登录。
 // 子页面地址为 #/crossex[/trade|/hedge|/orders|/settings]。
 import './crossex.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, ArrowLeftRight, RefreshCw, LayoutDashboard, CandlestickChart, ListOrdered, Settings2 } from 'lucide-react';
 import { api } from '../api.ts';
 import { cleanHubQuery } from '../../../src/vendor/hub-navigation.mjs';
-import { newRequestId, RequestIds } from '../request-ids.ts';
+import { newRequestId } from '../request-ids.ts';
 import { createLatestRead } from './latest-read.ts';
 import { createServerClock, sourceIsStale, STATE_POLL_MS } from './freshness.ts';
 import { readPollDelay, observeReadWake, usePageActivity } from './page-activity.ts';
@@ -18,7 +18,8 @@ import { positionPreviewChanged } from './position-actions.ts';
 import { BOOTSTRAP_REFRESH_MS, latestBootstrap, needsCatalog, parseBootstrap, readRetryDelay, stateReadPath } from './live-loading.ts';
 import { time } from './display.ts';
 import { executionStatus, liveStatus, orderIsTerminal, stateIsUncertain } from './live-display.ts';
-import { readPendingRequest, readRequestStatus, requestStorageKey, resolveRequestStatus, writePendingRequest } from './live-requests.ts';
+import { tradeRequestWritePath } from '../../../src/trade-request.ts';
+import { readPendingRequest, readRequestStatus, readScopedRequestStatus, requestStorageKey, resolveRequestStatus, writePendingRequest } from './live-requests.ts';
 import type { PendingRequest } from './live-requests.ts';
 import { CROSSEX_API, CROSSEX_BOOTSTRAP_PATH, CROSSEX_SETTINGS_PATH, sessionExpired } from './crossex-api.ts';
 import { writeOutcome, writeResultState } from './write-outcome.ts';
@@ -51,7 +52,6 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(() => readPendingRequest(requestStore.storage, requestStore.key)), [now, setNow] = useState(0);
   const pendingRef = useRef(pendingRequest);
   const operationPending = useRef(false);
-  const requests = useRef(new RequestIds(newRequestId));
   const rememberPending = useCallback((next: PendingRequest | null) => {
     const saved = writePendingRequest(requestStore.storage, requestStore.key, next);
     if (!saved && next) return false;
@@ -123,16 +123,27 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     return () => { stopped = true; epoch++; clearTimeout(timer); clearInterval(ageTimer); cancelRead(); stopWake(); };
   }, [hub.readActive, hub.background, tab, refresh, cancelRead]);
   useEffect(() => {
-    if (!pendingRequest || !state || busy) return;
+    if (!pendingRequest || pendingRequest.contract || !state || busy) return;
     const execution = pendingRequest.kind === 'confirm' ? state.live.executions.find(item => item.requestId === pendingRequest.id || item.id === pendingRequest.id) : null;
     const order = pendingRequest.kind === 'cancel' && pendingRequest.orderId ? state.live.orders.find(item => item.id === pendingRequest.orderId || item.orderId === pendingRequest.orderId) : null;
     if (execution && !stateIsUncertain(execution.state) || order && orderIsTerminal(order.status)) {
       rememberPending(null); setError(''); setNotice('已查询到先前操作的结果，请核对订单与逐腿持仓。');
     }
   }, [pendingRequest, state, busy, rememberPending]);
+  useEffect(() => {
+    if (!pendingRequest?.contract || busy) return;
+    const controller = new AbortController();
+    void readScopedRequestStatus(pendingRequest, controller.signal).then(result => {
+      if (!controller.signal.aborted && pendingRef.current?.id === pendingRequest.id && result.resolved) {
+        rememberPending(null); setError('');
+        setNotice(result.notSubmitted ? '原请求已拒绝。请重新预览并核对后下单。' : '已查询到先前操作的结果，请核对订单与逐腿持仓。');
+      }
+    }).catch(() => { /* Keep the original number for the operator's next lookup. */ });
+    return () => controller.abort();
+  }, [pendingRequest, busy, rememberPending]);
   const connectionInfo = latestBootstrap(bootstrap, state);
 
-  async function mutate<T>(route: string, input: object, actionKey?: string): Promise<T | null> {
+  async function mutate<T>(route: `/api/${string}`, input: object, actionKey?: string): Promise<T | null> {
     const administrative = route === CROSSEX_SETTINGS_PATH;
     writeNotSent.current = true;
     if (operationPending.current || !administrative && (!state || tradingDisabled) || administrative && !connectionInfo || actionKey && pendingRef.current) return null;
@@ -140,23 +151,15 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     let id: string | undefined;
     try {
       if (actionKey) {
-        id = requests.current.idFor(actionKey);
-        const pending: PendingRequest = { version: 1, id, kind: actionKey.startsWith('cancel:') ? 'cancel' : 'confirm', ...(actionKey.startsWith('cancel:') ? { orderId: actionKey.slice(7) } : {}) };
+        id = newRequestId();
+        const pending: PendingRequest = { version: 1, contract: 1, id, kind: actionKey.startsWith('cancel:') ? 'cancel' : 'confirm', ...(actionKey.startsWith('cancel:') ? { orderId: actionKey.slice(7) } : {}) };
         if (!rememberPending(pending)) { setError('此浏览器无法保存待确认请求，委托尚未发送。请允许会话存储后重试。'); return null; }
       }
       writeNotSent.current = false;
       type Answer = T & { execution?: { state?: string; status?: string }; order?: { id?: string; status?: string }; state?: string; status?: string };
-      const send = (requestId?: string) => api<Answer>(route, { body: { ...input, ...(requestId ? { requestId } : {}) }, timeoutMs: 30_000, ...(administrative ? { method: 'PUT' as const } : {}) });
-      let data: Answer;
-      try {
-        // Only an explicit refusal ends the request id; an unknown result (5xx, 401, timeout, lost answer) keeps it for the retry.
-        data = actionKey ? await requests.current.run(actionKey, '', send, cause => writeOutcome({ ok: false, error: cause }).retireRequestId) : await send();
-      } catch (cause) {
-        const outcome = writeOutcome({ ok: false, error: cause });
-        if (outcome.expired) expired.current();
-        if (actionKey && outcome.keepReview) { writeNotSent.current = true; rememberPending(null); setError(cause instanceof Error && cause.message ? cause.message : '委托未提交，请重新预览。'); return null; }
-        throw cause;
-      }
+      const data = await api<Answer>(id ? tradeRequestWritePath(route) : route, {
+        body: { ...input, ...(id ? { requestId: id } : {}) }, timeoutMs: 30_000, ...(administrative ? { method: 'PUT' as const } : {}),
+      });
       if (id) {
         if (data.order?.id && pendingRef.current) rememberPending({ ...pendingRef.current, orderId: data.order.id });
         if (writeOutcome({ ok: true, state: writeResultState(data) }).clearPending) rememberPending(null);
@@ -164,6 +167,7 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
       if (administrative) setOnline(false);
       return data as T;
     } catch (cause) {
+      if (sessionExpired(cause)) expired.current();
       setError(actionKey ? '提交结果尚未确认。请查询最新状态，确认前不要再次提交。请求编号：' + id : cause instanceof Error ? cause.message : '请求未完成，请稍后重试');
       return null;
     } finally {
@@ -182,14 +186,16 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     try {
       const pending = pendingRef.current;
       if (pending) {
-        const resolution = resolveRequestStatus(pending, await readRequestStatus(pending));
+        const resolution = pending.contract ? await readScopedRequestStatus(pending)
+          : resolveRequestStatus(pending, await readRequestStatus(pending));
         if (resolution.resolved) {
           rememberPending(null);
           message = resolution.notSubmitted ? '服务已确认原请求未提交。可重新预览并核对后下单。' : '已查到原请求的真实结果，请核对订单与逐腿持仓。';
         } else {
           if (resolution.orderId) rememberPending({ ...pending, orderId: resolution.orderId });
-          message = '原请求仍待确认，继续保留交易限制；本次仅查询账户与订单。';
+          message = '原请求仍待确认，已保留原编号。';
         }
+        if (pending.contract) { setNotice(message); return; }
       }
       if (!connectionInfo) { setNotice(message); throw new Error('连接信息尚未读取；未发送账户刷新请求，请重试读取连接信息。'); }
       try { await api(`${CROSSEX_API}/refresh`, { body: {}, timeoutMs: 30_000 }); }
@@ -223,7 +229,7 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     if (!preview || positionPreviewInvalid || tradingDisabled || preview.legs.some(leg => !leg.reduceOnly) && openingDisabled) return;
     const current = preview;
     const data = await mutate<LiveExecution | { execution: LiveExecution }>(`${CROSSEX_API}/confirm`, { previewId: current.id }, 'confirm:' + current.id);
-    // Only a write that never left the browser or that the server proved unsent keeps the review open for an immediate re-preview.
+    // Keep the preview open only when the browser could not start the write.
     if (!data && writeNotSent.current) { setError(message => message || '委托未发送，请重新预览。'); setConfirmRejected(true); return; }
     closePreview(); go('orders');
     if (data) { const result = 'execution' in data ? data.execution : data; setNotice('真实委托处理状态：' + executionStatus(result.state) + '。请核对逐腿成交结果。'); }

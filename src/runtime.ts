@@ -6,7 +6,7 @@ import { isAbsolute } from 'node:path';
 import { WAIT_BUCKETS_MS, WAL_SIZE_LIMIT_BYTES, type Store } from './store.ts';
 import type { Executor } from './executor.ts';
 import type { RunContext } from './executor-module.ts';
-import { createExecutorServer, type ExecutorShell, type ImportChannel, type ExecutorViews } from './http.ts';
+import { createExecutorServer, type ExecutorShell, type HttpOptions, type ImportChannel, type ExecutorViews } from './http.ts';
 import type { RegisteredModuleHttp } from './module-routes.ts';
 import { listenPublic, type PublicListenOptions } from './http-public.ts';
 import { writeAccessUrl } from './data-dir.ts';
@@ -64,6 +64,7 @@ export interface RunOptions {
   /** The service's own read-only views; the status one is shown under the run's health (start, database, loops). */
   views?: ExecutorViews;
   moduleHttp?: RegisteredModuleHttp;
+  tradeRequests?: HttpOptions['tradeRequests'];
   shell?: ExecutorShell;
   /** Which passes run; the service has no two-leg jobs. */
   passes?: readonly ('jobs' | 'transfers' | 'adl')[];
@@ -89,7 +90,7 @@ export function checkSocketOptions(socketPath: string, port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('使用 --socket 时需要有效的页面端口');
 }
 
-export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, shell, passes = ['jobs', 'transfers', 'adl'], startedMessage, background, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
+export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, tradeRequests, shell, passes = ['jobs', 'transfers', 'adl'], startedMessage, background, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
   if (socketPath !== undefined) checkSocketOptions(socketPath, port);
   let stopping = false;
   let finished!: () => void;
@@ -166,7 +167,7 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
     };
   };
   const ready = (): boolean => notReady() === null;
-  const server = createExecutorServer({ executor, accessToken, log, ready, moduleHttp, shell, ...(listen ? { host: listen.urlHost } : {}), ...(password ? { password } : {}),
+  const server = createExecutorServer({ executor, accessToken, log, ready, moduleHttp, tradeRequests, shell, ...(listen ? { host: listen.urlHost } : {}), ...(password ? { password } : {}),
     ...(socketPath !== undefined ? { browserPort: port, executionBuild, configBuild } : { page: page || undefined, app }), ...(sessions ? { sessions } : {}), ...(imports ? { imports } : {}), ...(readTokens ? { readTokens } : {}), views: { ...views, status } });
   const publishAccess = (bound: number) => {
     try { process.stdout.write(`${startedMessage}，登录链接已写入 ${writeAccessUrl(dir, bound, accessToken, listen?.urlHost)}\n`); }

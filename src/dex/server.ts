@@ -4,11 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
-import { DEX_INPUT_LIMIT, DEX_INSTANCE_HEADER, DEX_OUTPUT_LIMIT, DEX_PAGE_PATH, DEX_PATH, DEX_PROTOCOL, DexError,
+import { DEX_INPUT_LIMIT, DEX_INSTANCE_HEADER, DEX_OUTPUT_LIMIT, DEX_PAGE_PATH, DEX_PATH, DEX_PROTOCOL, DEX_TRADE_IPC, DexError,
   type DexAccountsState, type DexCrashView, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
+import { isTradeSubject } from './trade-commands.ts';
 
 export interface DexHandlers {
   page(request: DexPageRequest): Promise<DexPageAnswer>;
+  trade?(request: DexPageRequest): Promise<DexPageAnswer>;
   /** 收下推送；比已收到的旧时返回假（不生效）。 */
   token(push: DexTokenPush): boolean;
   /** 当前生效的 token 的摘要（租约过期或没收到时为 null）。 */
@@ -76,7 +78,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
       return json(res, 200, handlers.accounts?.() ?? { accounts: {}, problem: null });
     }
     const op = req.method === 'POST' && req.url?.startsWith(DEX_PATH) ? req.url.slice(DEX_PATH.length) : '';
-    if (op !== 'page' && op !== 'var-token') return json(res, 404, { message: '未知 DEX 操作' });
+    if (op !== 'page' && op !== 'var-token' && (op !== DEX_TRADE_IPC || !handlers.trade)) return json(res, 404, { message: '未知 DEX 操作' });
     if (req.headers['content-type'] !== 'application/json') return json(res, 415, { message: 'DEX 请求需要 JSON' });
     if (Number(req.headers['content-length']) > DEX_INPUT_LIMIT) return json(res, 413, { message: 'DEX 请求过大' });
     const input = await readInput(req);
@@ -86,6 +88,12 @@ export function createDexServer(handlers: DexHandlers, build: string) {
       return json(res, 200, { accepted, token: handlers.tokenDigest() });
     }
     const page = parsePageRequest(input);
+    if (op === DEX_TRADE_IPC && handlers.trade) {
+      const { tradeSubject } = record(input);
+      if (!isTradeSubject(tradeSubject) || page.noFetch) return json(res, 400, { message: 'DEX 交易请求缺少可信会话' });
+      try { return json(res, 200, await handlers.trade({ ...page, tradeSubject })); }
+      catch { res.destroy(); return; }
+    }
     if (page.method === 'GET') return json(res, 200, await handlers.page(page));
     try {
       const answer = await handlers.page(page);

@@ -4,6 +4,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, LoaderCircle, Play, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api.ts';
+import { dexCommand } from './dex-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -164,7 +165,7 @@ export function VarLighterArb({
     void write.run(
       'save',
       async () => {
-        const savedCfg = await api<ArbConfig>(`${ARB_PATH}/config`, { body: parsed.value, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
+        const savedCfg = await dexCommand<ArbConfig>('arb-config', parsed.value, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
         return savedCfg;
       },
@@ -217,7 +218,7 @@ export function VarLighterArb({
     void modeWrite.run(
       `mode:${row.key}`,
       async () => {
-        await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
+        await dexCommand('pair-mode', pairModeBody(row.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => targetMode === 'adaptive' ? `${label} 已启用自适应套利并同步实盘白名单` : `${label} 已停用并移出实盘白名单`,
@@ -229,7 +230,7 @@ export function VarLighterArb({
     void modeWrite.run(
       'clear-dormant',
       async () => {
-        await api(`${ARB_PATH}/config`, { body: { enabled: false, pairs: [] }, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
+        await dexCommand('arb-config', { enabled: false, pairs: [] }, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => '已清理旧版未启用的自适应配对列表',
@@ -241,7 +242,7 @@ export function VarLighterArb({
     void comboWrite.run(
       'combo',
       async () => {
-        await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(stateViewRef.current.settings, { combos: nextCombos }) });
+        await dexCommand('settings', settingsBody(stateViewRef.current.settings, { combos: nextCombos }));
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => '已开启 XYZ ↔ Entropy 自动配对组合',

@@ -15,6 +15,8 @@ import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconci
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
+import { domainRequestOwner, type DomainRequest, type DomainRequestEditor } from '../service/domain-request-journal.ts';
+import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestResolution } from '../trade-request.ts';
 import { M50_MIN_MS, StrategyError, buildStrategy, legCount, marginBound, maximumLoss, reserveShortMargin, trendSignal, validateStructure, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TrendSignal } from './strategy.ts';
 
 export const PLAN_TTL_MS = 30_000;
@@ -215,7 +217,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   let tail: Promise<void> = Promise.resolve();
 
   let performanceRevision = 0;
-  const save = () => { performanceRevision++; store.save(state); };
+  const save = (writeRequest?: () => void) => { performanceRevision++; store.save(state, writeRequest); };
   // The fills ledger and the samples (G2b) live in their own tables; v0.14's first start copies in the recent fills.
   const ledger = new Map(store.executions().map(record => [record.execId, record]));
   const unarchived = state.executions.filter(record => !ledger.has(record.execId));
@@ -232,7 +234,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   let performanceError: string | null = null;
   const autoOpen = settings.autoOpen ?? DEFAULT_AUTO_OPEN;
   const autoOpenEnabled = (): boolean => state.schedule.enabled ?? autoOpen.enabled;
-  let scheduleRevision = 0;
+  let scheduleRevision = 0, pendingScheduleStop = store.scheduleStopPending();
+  if (pendingScheduleStop) Object.assign(state.schedule, { enabled: false, enabledAt: null });
   /** This day's opening time; the window is [start, start + windowSeconds) on a Friday (UTC) and never runs past midnight. */
   const windowStart = (at: number): number => { const day = new Date(at); return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), autoOpen.hourUtc, autoOpen.minuteUtc); };
   const inOpenWindow = (at = now()): boolean => new Date(at).getUTCDay() === 5 && at - windowStart(at) >= 0 && at - windowStart(at) < autoOpen.windowSeconds * 1000;
@@ -292,6 +295,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (shutdown) conflict('shutting_down', '服务正在停止');
     if (Object.values(state.journal).some(entry => !entry.terminal)) conflict('orders_unresolved', '仍有未确认的期权订单，等对账核对后再交易');
     if (admitting || held || Object.values(state.tasks).some(task => isActive(task.status))) conflict('operation_active', '另一个期权交易操作正在进行或等待核对');
+    if (unsavedRfq) conflict('trade_request_pending', '有询价记录尚未持久化，暂不能提交新操作');
     if (rfq && !rfqFinished(state.rfq)) conflict('rfq_active', '还有未结束的组合询价（等待报价、执行或核对中），等它成交、取消或过期后再交易');
   }
   async function admitted<T>(work: () => Promise<T>, rfq = true): Promise<T> {
@@ -688,7 +692,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   const taskResponse = (task: Task) => ({ taskId: task.id, status: task.status, operation: task.type, planId: task.planId });
 
-  async function startTask(request: TaskRequest, { scheduled = false, revision = scheduleRevision }: { scheduled?: boolean; revision?: number } = {}) {
+  async function startTask(request: TaskRequest, { scheduled = false, revision = scheduleRevision, editor }: { scheduled?: boolean; revision?: number; editor?: DomainRequestEditor } = {}) {
     const fingerprint = sortedJson([request.planId, request.requestId, request.confirmLive, request.minNetIncomeUsd ?? null, request.maxNetCostUsd ?? null]);
     for (const task of Object.values(state.tasks)) {
       if (task.requestId !== request.requestId) continue;
@@ -764,7 +768,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (plan.operation === 'open') state.pmBaseline = openingBaseline;
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
       if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
-      save(); // Durable admission precedes dispatch.
+      save(editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), accepted)));
       announce(task);
       const worker = locked(() => runTask(id)).finally(() => workers.delete(id));
       workers.set(id, worker);
@@ -785,11 +789,104 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   /** The venue answered and the write did not happen (as orders.ts reads a refusal). */
   const definite = (error: unknown): boolean => error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent');
   const rfqResponse = (rfq: RfqRecord) => ({ rfqId: rfq.rfqId, linkId: rfq.linkId, status: rfq.status, taskId: rfq.taskId, error: rfq.error });
-  function touchRfq(rfq: RfqRecord): void { rfq.updatedAt = now(); rfqVersion += 1; save(); }
+  function saveNativeState(writeRequest?: () => void, persist = save): void {
+    if (!writeRequest) { persist(); return; }
+    try { persist(writeRequest); }
+    catch (error) {
+      log(`回执无法保存，继续保存原业务状态：${describe(error)}`);
+      persist();
+    }
+  }
+
+  type RfqEvidence = ReturnType<typeof rfqResponse> & { quoteId?: string; attemptId?: string };
+  interface RfqCancelLink {
+    operation: 'rfq-cancel';
+    requestId: string;
+    owner: string;
+    accountUid: string;
+    rfqId: string;
+    linkId: string;
+    attemptId: string;
+    acceptedAt: number;
+  }
+  let unsavedRfq: { rfq: RfqRecord; evidence: RfqEvidence } | null = null;
+  const attemptKey = (linkId: string, attemptId: string) => `${linkId}:${attemptId}`;
+  const cancelRequestKey = (requestId: string) => `request:rfq-cancel:${requestId}`;
+
+  function rfqEvidence(rfq: RfqRecord, quoteId = rfq.selectedQuoteId, attemptId = rfq.tradeAttemptId): RfqEvidence {
+    return { ...rfqResponse(rfq), ...(quoteId === null ? {} : { quoteId }), ...(attemptId ? { attemptId } : {}) };
+  }
+
+  function readRfqCancelLink(id: string): RfqCancelLink | null {
+    const link = store.readRfqEvidence(cancelRequestKey(id)) as RfqCancelLink | null;
+    if (link !== null && (link.operation !== 'rfq-cancel' || link.requestId !== id || link.accountUid !== uid
+      || typeof link.owner !== 'string' || typeof link.rfqId !== 'string' || typeof link.linkId !== 'string'
+      || typeof link.attemptId !== 'string' || !Number.isFinite(link.acceptedAt))) {
+      throw new Error('原撤单记录无法核对');
+    }
+    return link;
+  }
+
+  function readRfqCancelResult(link: RfqCancelLink) {
+    const evidence = store.readRfqEvidence(attemptKey(link.linkId, link.attemptId)) as RfqEvidence | null;
+    if (!evidence || evidence.linkId !== link.linkId || evidence.rfqId !== link.rfqId || evidence.attemptId !== link.attemptId) return;
+    const { attemptId: _attemptId, ...value } = evidence;
+    return value;
+  }
+
+  function replayRfqCancel(request: DomainRequest, rfqId: string) {
+    const link = readRfqCancelLink(request.requestId);
+    if (!link) return;
+    if (link.rfqId !== rfqId || link.owner !== domainRequestOwner(request.subject)) {
+      conflict(TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    }
+    return readRfqCancelResult(link) ?? conflict('trade_request_pending', '原撤单尚无可用结果，请按原号查询');
+  }
+
+  function persistRfq(evidence: RfqEvidence, record?: () => void, cancelLink?: RfqCancelLink): void {
+    save(() => {
+      store.saveRfqEvidence(evidence.linkId, evidence);
+      if (evidence.attemptId) store.saveRfqEvidence(attemptKey(evidence.linkId, evidence.attemptId), evidence);
+      if (cancelLink) store.insertRfqEvidence(cancelRequestKey(cancelLink.requestId), cancelLink);
+      record?.();
+    });
+  }
+
+  interface RfqSave {
+    quoteId?: string | null;
+    attemptId?: string;
+    beforeDispatch?: boolean;
+    requireReceipt?: boolean;
+    cancelLink?: RfqCancelLink;
+  }
+
+  function touchRfq(rfq: RfqRecord, editor?: DomainRequestEditor, options: RfqSave = {}): void {
+    rfq.updatedAt = now(); rfqVersion += 1;
+    const evidence = rfqEvidence(rfq, options.quoteId, options.attemptId);
+    const record = editor && (() => editor.record({ kind: 'options-rfq', id: rfq.linkId }, evidence, options.cancelLink?.acceptedAt ?? rfq.updatedAt));
+    const persist = (write?: () => void) => persistRfq(evidence, write, options.cancelLink);
+    try {
+      if (options.requireReceipt) persist(record);
+      else saveNativeState(record, persist);
+      unsavedRfq = null;
+    } catch (error) {
+      // Pre-dispatch failures are rolled back by the caller and must never be retried as an actual send.
+      if (!options.beforeDispatch) unsavedRfq = { rfq, evidence };
+      throw error;
+    }
+  }
+
+  function linkExistingRfq(rfq: RfqRecord, editor: DomainRequestEditor | undefined, matches: (saved: RfqRecord) => boolean) {
+    if (!editor) return rfqResponse(rfq);
+    const saved = (store.load() as OptionsState | null)?.rfq;
+    if (!saved || saved.linkId !== rfq.linkId || !matches(saved)) conflict('trade_request_pending', '询价原状态尚未持久化，请按原号核对');
+    editor.record({ kind: 'options-rfq', id: rfq.linkId }, rfqEvidence(saved!), saved!.updatedAt);
+    return rfqResponse(saved!);
+  }
 
   interface RfqRequest { requestId: string; confirmLive: boolean; quantity?: string; mode?: StrategyMode }
   /** Sends this week's structure (quantity and mode as the desk's preview) to every listed market maker. */
-  async function createRfq(request: RfqRequest) {
+  async function createRfq(request: RfqRequest, editor?: DomainRequestEditor) {
     const fingerprint = sortedJson([request.requestId, request.confirmLive, request.quantity ?? null, request.mode ?? null]);
     if (state.rfq?.requestId === request.requestId) {
       if (state.rfq.fingerprint !== fingerprint) conflict('request_reused', '这个请求编号已用于不同的参数');
@@ -821,9 +918,15 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         createdAt: created, updatedAt: created, expiresAt: null, selectedQuoteId: null, selectedDesk: null, selectedPrices: null, executionChain: null,
         executionStartedAt: null, executionResolved: false, trackingApplied: false, error: null,
       };
+      const previousRfq = state.rfq, previousQuotes = rfqQuotes;
       state.rfq = rfq;
       rfqQuotes = null;
-      touchRfq(rfq); // Durable before it is sent.
+      try { touchRfq(rfq, editor, { beforeDispatch: true, requireReceipt: true }); }
+      catch (error) {
+        state.rfq = previousRfq;
+        rfqQuotes = previousQuotes;
+        throw error;
+      }
       log(`期权询价 ${rfq.linkId} 发送中：${legs.map(leg => `${leg.side} ${leg.qty} ${leg.symbol}`).join('、')}`);
       try {
         const reply = await client.createRfq({ rfqLinkId: rfq.linkId, strategyType: rfq.strategyType, counterparties, legs }, AbortSignal.timeout(READ_MS));
@@ -832,17 +935,20 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (definite(error) && rfq.status === 'CreationUnknown') Object.assign(rfq, { status: 'Failed', error: `询价未创建：${describe(error)}` });
         else if (rfq.status === 'CreationUnknown') rfq.error = `询价创建结果未知，正在向交易所核对：${describe(error)}`;
       }
-      touchRfq(rfq);
+      touchRfq(rfq, editor);
       return rfqResponse(rfq);
     });
   }
 
   interface ExecuteRequest { rfqId: string; quoteId: string; confirmLive: boolean }
   /** Executes one market maker's quote after checking it again against the RFQ, the chain, the calendar and the risk limits. */
-  async function executeQuote(request: ExecuteRequest) {
+  async function executeQuote(request: ExecuteRequest, editor?: DomainRequestEditor) {
     const rfq = state.rfq;
     if (!rfq || rfq.rfqId === null || rfq.rfqId !== request.rfqId) return conflict('rfq_missing', '询价不存在或已被新的询价替换');
-    if (rfq.selectedQuoteId !== null && rfq.selectedQuoteId === request.quoteId) return rfqResponse(rfq);
+    if (rfq.selectedQuoteId !== null && rfq.selectedQuoteId === request.quoteId) {
+      if (editor && request.confirmLive !== true) invalid('confirm_required', '执行报价会实盘成交，需要明确确认');
+      return linkExistingRfq(rfq, editor, saved => saved.selectedQuoteId === request.quoteId);
+    }
     if (request.confirmLive !== true) invalid('confirm_required', '执行报价会实盘成交，需要明确确认');
     const rfqId = rfq.rfqId;
     return admitted(async () => {
@@ -870,22 +976,29 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         catch (error) { return conflict('risk_limit', `按报价价格：${describe(error)}`); }
       };
       check();
-      const priorRisk = rfq.risk, priorBaseline = state.pmBaseline;
+      const priorBaseline = state.pmBaseline;
       const openingBaseline = await readPmBaseline('rfq_open');
       const risk = check(); // The baseline read awaited: the quote, the RFQ and the chain are checked again.
       if (shutdown) conflict('shutting_down', '服务正在停止');
       const approvedSnapshot = freshSnapshot(), approvedEpoch = client.marketEpoch?.();
       const executionChain = Object.fromEntries(rfq.legs.map(leg => [leg.symbol, chainFor(leg.side, rowOf(leg.symbol)) ?? leg.referencePrice]));
+      const priorRfq = { ...rfq }, attemptId = crypto.randomUUID();
       Object.assign(rfq, {
-        status: 'ExecutionUnknown', selectedQuoteId: chosen.quoteId, selectedDesk: chosen.deskCode, selectedPrices: prices, executionChain,
-        executionStartedAt: now(), executionResolved: false, error: null, risk: { ...rfq.risk, ...risk },
+        status: 'ExecutionUnknown', tradeAttemptId: attemptId, selectedQuoteId: chosen.quoteId, selectedDesk: chosen.deskCode,
+        selectedPrices: prices, executionChain, executionStartedAt: now(), executionResolved: false, error: null, risk: { ...rfq.risk, ...risk },
       });
       state.pmBaseline = openingBaseline;
-      touchRfq(rfq); // Durable before it is sent.
+      try { touchRfq(rfq, editor, { beforeDispatch: true, requireReceipt: true }); }
+      catch (error) {
+        state.rfq = priorRfq;
+        state.pmBaseline = priorBaseline;
+        throw error;
+      }
       log(`期权询价 ${rfqId} 执行报价 ${chosen.quoteId}（${chosen.deskCode || '做市商'}）`);
       // Nothing executed: the RFQ waits for another quote, with the risk and the margin baseline it had before this one.
       const revert = (message: string) => {
-        Object.assign(rfq, { status: 'Active', selectedQuoteId: null, selectedDesk: null, selectedPrices: null, executionChain: null, executionStartedAt: null, error: message, risk: priorRisk });
+        Object.assign(rfq, { status: 'Active', tradeAttemptId: undefined, selectedQuoteId: null, selectedDesk: null, selectedPrices: null,
+          executionChain: null, executionStartedAt: null, error: message, risk: priorRfq.risk });
         state.pmBaseline = priorBaseline;
       };
       try {
@@ -905,26 +1018,36 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (definite(error) && rfq.status === 'ExecutionUnknown') revert(`报价执行被拒绝：${describe(error)}`);
         else if (rfq.status === 'ExecutionUnknown') rfq.error = `报价执行结果未知，正在向交易所核对：${describe(error)}`;
       }
-      touchRfq(rfq);
+      touchRfq(rfq, editor, { quoteId: chosen.quoteId, attemptId });
       return rfqResponse(rfq);
     }, false);
   }
 
-  async function cancelRfq(request: { rfqId: string }) {
+  async function cancelRfq(request: { rfqId: string }, editor?: DomainRequestEditor, original?: DomainRequest) {
     const rfq = state.rfq;
     if (!rfq || rfq.rfqId === null || rfq.rfqId !== request.rfqId) return conflict('rfq_missing', '询价不存在或已被新的询价替换');
-    if (rfq.status === 'CancelUnknown' || rfq.status === 'Canceled') return rfqResponse(rfq);
+    if (rfq.status === 'CancelUnknown' || rfq.status === 'Canceled') {
+      return linkExistingRfq(rfq, editor, saved => saved.status === 'CancelUnknown' || saved.status === 'Canceled');
+    }
     const rfqId = rfq.rfqId;
     return admitted(async () => {
       if (state.rfq !== rfq || rfq.status !== 'Active' || rfq.selectedQuoteId !== null) conflict('rfq_state', '询价已不能取消');
-      Object.assign(rfq, { status: 'CancelUnknown', error: null });
-      touchRfq(rfq);
+      const priorRfq = { ...rfq }, attemptId = crypto.randomUUID();
+      if (original) store.requests.assertScopeIfKnown(original, 'rfq-cancel', [rfqId]);
+      const cancelLink: RfqCancelLink | undefined = original && {
+        operation: 'rfq-cancel', requestId: original.requestId, owner: domainRequestOwner(original.subject),
+        accountUid: uid, rfqId, linkId: rfq.linkId, attemptId, acceptedAt: now(),
+      };
+      Object.assign(rfq, { status: 'CancelUnknown', tradeAttemptId: attemptId, error: null });
+      try { touchRfq(rfq, editor, { beforeDispatch: true, cancelLink }); }
+      catch (error) { state.rfq = priorRfq; throw error; }
       try { await client.cancelRfq(rfqId, AbortSignal.timeout(READ_MS)); }
       catch (error) {
-        if (definite(error) && rfq.status === 'CancelUnknown') Object.assign(rfq, { status: 'Active', error: `取消被拒绝：${describe(error)}` });
-        else if (rfq.status === 'CancelUnknown') rfq.error = `取消结果未知，正在向交易所核对：${describe(error)}`;
+        if (definite(error) && rfq.status === 'CancelUnknown') {
+          Object.assign(rfq, { status: 'Active', tradeAttemptId: undefined, error: `取消被拒绝：${describe(error)}` });
+        } else if (rfq.status === 'CancelUnknown') rfq.error = `取消结果未知，正在向交易所核对：${describe(error)}`;
       }
-      touchRfq(rfq);
+      touchRfq(rfq, editor, { attemptId });
       return rfqResponse(rfq);
     }, false);
   }
@@ -971,7 +1094,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
    */
   async function rfqTick(): Promise<void> {
     const rfq = state.rfq;
-    if (shutdown || rfqTicking || !rfq || rfqFinished(rfq)) return;
+    if (shutdown || rfqTicking || !rfq) return;
+    if (unsavedRfq?.rfq === rfq) {
+      try { persistRfq(unsavedRfq.evidence); unsavedRfq = null; }
+      catch (error) { rfqReadError = `询价状态保存失败，稍后重试：${describe(error)}`; return; }
+    }
+    if (rfqFinished(rfq)) return;
     rfqTicking = true;
     const version = rfqVersion;
     try {
@@ -1070,17 +1198,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     };
   }
 
-  function stopTask(id: string) {
+  function stopTask(id: string, editor?: DomainRequestEditor) {
     const task = state.tasks[id];
     if (!task) return conflict('task_missing', '期权任务不存在');
+    const record = editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), now()));
     if (isActive(task.status)) {
       task.stopRequested = true;
       task.stopRequestedAt ??= now();
       if (task.status !== 'recovering' && task.status !== 'recovery_needed') task.status = 'stopping';
       for (const wake of wakers.get(id) ?? []) wake();
       // A storage failure must never undo the stop in memory.
-      try { save(); } catch (error) { task.error = `停止已在内存生效，保存失败：${describe(error)}`; log(task.error); }
-    }
+      try { saveNativeState(record); } catch (error) { task.error = `停止已在内存生效，保存失败：${describe(error)}`; log(task.error); }
+    } else if (record) saveNativeState(record);
     return taskResponse(task);
   }
 
@@ -1750,6 +1879,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
    * whose window passed without an admitted opening sends one Feishu message.
    */
   async function autoOpenTick(): Promise<void> {
+    if (pendingScheduleStop) {
+      try { persistScheduleStop(); }
+      catch (error) { log(`期权定时开仓关闭状态待保存：${describe(error)}`); }
+    }
     // M50 is opened by hand on its daily signal: the Friday scheduler neither opens nor reminds.
     if (settings.strategyMode === 'trend_m50') return;
     const at = now(), week = isoWeek(at), schedule = state.schedule;
@@ -1781,12 +1914,45 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
   }
 
+  function persistScheduleStop(record?: () => void): void {
+    // Persist the stop separately before updating the main document. On restart this wins over its old enabled value.
+    let protectedStop = false;
+    try { store.markScheduleStopped(); protectedStop = true; }
+    catch (error) { log(`期权定时开仓停发标记无法保存：${describe(error)}`); }
+    try {
+      saveNativeState(record, write => {
+        if (protectedStop) save(() => { store.clearScheduleStop(); write?.(); });
+        else save(write);
+      });
+      pendingScheduleStop = false;
+    } catch (error) {
+      if (protectedStop) {
+        try { record?.(); }
+        catch (cause) { log(`期权定时开仓停发回执无法保存：${describe(cause)}`); }
+      }
+      throw error;
+    }
+  }
+
   /** The page's switch; it outlives restarts and overrides config.json until changed again. */
-  function setAutoOpen(enabled: boolean) {
+  function setAutoOpen(enabled: boolean, editor?: DomainRequestEditor) {
     if (autoOpenEnabled() !== enabled) scheduleRevision++;
+    const previous = { enabled: state.schedule.enabled, enabledAt: state.schedule.enabledAt };
     state.schedule.enabled = enabled;
     state.schedule.enabledAt = enabled ? now() : null;
-    save();
+    const record = editor && (() => editor.record({ kind: 'options-schedule', id: 'auto-open' }, scheduleView(), now()));
+    if (enabled) {
+      try {
+        save(() => { store.clearScheduleStop(); record?.(); });
+        pendingScheduleStop = false;
+      } catch (error) {
+        if (editor || pendingScheduleStop) Object.assign(state.schedule, previous);
+        throw error;
+      }
+    } else {
+      pendingScheduleStop = true;
+      persistScheduleStop(record);
+    }
     log(`期权定时开仓已在页面${enabled ? '开启' : '关闭'}`);
     return scheduleView();
   }
@@ -1871,6 +2037,45 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...performanceCache.result, positionsAt: positions?.at ?? null, error: performanceError };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, stateView, performanceView, rfqView, state: () => state };
+  function tradeRequestStatus(operation: string, id: string, subject: string): TradeRequestResolution {
+    if (operation === 'rfq-cancel') {
+      const link = readRfqCancelLink(id);
+      if (link) {
+        if (link.owner !== domainRequestOwner(subject)) return { state: 'unknown' };
+        const value = readRfqCancelResult(link);
+        return {
+          state: 'accepted',
+          receipt: { reference: { kind: 'options-rfq', id: link.linkId }, acceptedAt: link.acceptedAt },
+          result: value ? { state: 'available', value } : { state: 'unavailable' },
+        };
+      }
+    }
+    const accepted = store.requests.status(operation, id, subject);
+    if (accepted.state !== 'accepted') return accepted;
+    if (accepted.receipt.reference.kind === 'options-rfq' && accepted.result.state === 'available') {
+      const linkId = accepted.receipt.reference.id;
+      const original = accepted.result.value as RfqEvidence;
+      let evidence = original;
+      if (original.attemptId) {
+        evidence = (store.readRfqEvidence(attemptKey(linkId, original.attemptId)) as RfqEvidence | null) ?? original;
+      } else {
+        const current = store.readRfqEvidence(linkId) as RfqEvidence | null;
+        if (current && (operation === 'rfq-create' || !current.attemptId && (
+          operation === 'rfq-execute' && original.quoteId === current.quoteId && ['ExecutionUnknown', 'PendingFill'].includes(original.status)
+          || operation === 'rfq-cancel' && original.status === 'CancelUnknown' && ['Canceled', 'Expired'].includes(current.status)))) {
+          evidence = current;
+        }
+      }
+      const { attemptId: _attemptId, ...value } = evidence;
+      return { ...accepted, result: { state: 'available' as const, value } };
+    }
+    if (accepted.receipt.reference.kind !== 'options-task') return accepted;
+    const persisted = store.load() as OptionsState | null;
+    const task = persisted?.tasks[accepted.receipt.reference.id];
+    return { ...accepted, result: task ? { state: 'available' as const, value: taskResponse(task) } : { state: 'unavailable' as const } };
+  }
+
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, stateView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus,
+    replayRfqCancel, hasRfqCancelRequest: (id: string) => store.hasRfqEvidence(cancelRequestKey(id)) };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

@@ -251,7 +251,7 @@ DEX 逐笔录制线程每分钟检查磁盘，即使没有新行情也会停写�
 
 **如何验证：** `deploy/test-install.sh` 第 1 部分检查就绪标记写在程序目录、权限 644、交接目录里没有；`test/update.test.ts` 检查取请求时符号链接、硬链接、过大的文件不读并删除。证据：[docs/reviews/2026-11-16-online-update.md](docs/reviews/2026-11-16-online-update.md)。未在真实服务器上验证。
 
-**本仓库的应用：** `deploy/install.sh` 的 `UPDATE_READY`、`src/service/update.ts` 的 `updateReadyFile()`。
+**本仓库的应用：** `deploy/install.sh` 的 `UPDATE_READY`、`src/service/update.ts` 的 `updateReadyFile()`。安装回退交接 Var 限流期限时，各自以服务身份读写其私有目录。先停止采集或确认旧租约退出，再传有界的截止数字。接收端按普通文件、属主和单链接检查，用 0600 临时文件替换。调度者用独立文件接收交接，避免还在运行的镜像进程用迟到数据覆盖它。`test/var-cooldown-handoff.test.ts` 覆盖写入后立即强制终止、目录和文件链接及期限边界。
 
 <a id="l202"></a>
 
@@ -274,6 +274,8 @@ MEV 的开始操作会等待节点核对。另一个会话在此期间停止时�
 ### L204：交易代理断线时须保留原请求编号
 
 控制面把请求交给执行器后，执行器可能已落盘，回包却在响应头送达前丢失。候选 `ab2c645` 的代理把这种断线转换成 HTTP 503，部分既有页面会把有状态码的应答视为拒绝，随后重试会换请求号。转发交易写入时沿用浏览器已有的“结果未知”处理，并保留执行器明确返回的业务状态。用真实 HTTP、页面请求库及写入落盘的替身覆盖 POST、PUT、应答丢失、版本切换和确定拒绝，核对原编号只产生一份业务结果。见 `test/control-transport.test.ts`，使用本机替身。
+
+2026-12-04 独立审查复现代理给已落盘的提交替换普通 JSON 409。页面用原编号读取权威回执才结束核对，HTTP 错误码和错误正文只用于显示应答线索。减险停止的新增回执故障须单独注入读取和写入，核实原业务停发状态和原写者约束。原号未知且用户明确再次停止时，重新核对当前对象或修订，保留原编号。见 `test/http.test.ts`、`test/trade-request-main.test.ts` 和 `web/test/order-confirm.test.mjs`，使用 Windows 本机替身与临时库。
 
 Ubuntu 上还遇到过执行器按 `Content-Length` 收齐请求、返回 200 并关闭 Unix 套接字，控制面随后结束写入时收到 `EPIPE`，最终丢失整个应答。私有连接采用独立的分块编码，让接收方读到结束块才处理完整 JSON。回归固定“正文先到、写入稍后结束”的顺序，核对单次受理和完整应答。
 

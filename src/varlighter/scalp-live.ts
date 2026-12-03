@@ -2,6 +2,7 @@
 // - 使用独立的非统一 Entropy 剥头皮账户（entropy_scalp），与双腿实盘 / 下单测速完全隔离，使用 2^45..2^46-1 独立 clientId 号段；
 // - 领先腿严格限定为 Binance 美股 U 本位永续，fail-closed 校验独立主钱包或子账户（地址不同于主 Entropy）、非统一账户模式（disabled/default）与 5% 实时价差保护；
 // - 全部状态持久化在 store 的 state 键值中，零 SQLite 表结构变更，发单前原子落 pending 意图（L039、L084、L091、L093、L212）。
+import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import type { KeyVenue } from '../dex/keys.ts';
 import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
@@ -446,7 +447,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const today = dayStart(time);
     if (summary.day !== today) summary = { ...summary, day: today, dayNetUsd: 0 };
   };
-  const persistState = (keys: { runtime?: boolean; active?: boolean; history?: boolean; summary?: boolean }, at = now()): boolean => {
+  const persistState = (keys: { runtime?: boolean; active?: boolean; history?: boolean; summary?: boolean }, at = now(), command?: DexCommandWrite, reference = 'scalp/runtime'): boolean => {
     const req = {
       runtime: Boolean(keys.runtime || dirtyKeys.runtime),
       active: Boolean(keys.active || dirtyKeys.active),
@@ -456,13 +457,14 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (!req.runtime && !req.active && !req.history && !req.summary) return true;
     const withOpenMisses = dirtyKeys.openMisses;
     try {
-      store.writeLiveTransaction(() => {
+      const write = () => {
         if (withOpenMisses) saveStateDirect(SCALP_LIVE_OPEN_MISSES_KEY, openMisses, at);
         if (req.runtime) saveStateDirect(SCALP_LIVE_RUNTIME_KEY, runtime, at);
         if (req.active) saveStateDirect(SCALP_LIVE_ACTIVE_KEY, activeList(), at);
         if (req.history) saveStateDirect(SCALP_LIVE_HISTORY_KEY, history, at);
         if (req.summary) saveStateDirect(SCALP_LIVE_SUMMARY_KEY, summary, at);
-      });
+      };
+      writeDexChange(command, reference, () => store.writeLiveTransaction(write));
       if (req.runtime) dirtyKeys.runtime = false;
       if (req.active) dirtyKeys.active = false;
       if (req.history) dirtyKeys.history = false;
@@ -696,7 +698,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     reason: string,
     confirmAt: number,
     nextOpen?: ScalpLivePosition,
-    opts?: { abortOnSaveFail?: boolean },
+    opts?: { abortOnSaveFail?: boolean; command?: DexCommandWrite },
   ): boolean {
     const trade = closedTradeOf(position, confirmAt, reason);
     const pairCfg = config.pairs[position.pairKey];
@@ -734,7 +736,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       history = [trade, ...history].slice(0, SCALP_HISTORY_LIMIT);
     }
     runtime = nextRuntime;
-    const persisted = persistState({ runtime: true, active: true, history: Boolean(trade), summary: Boolean(trade) }, confirmAt);
+    const persisted = persistState({ runtime: true, active: true, history: Boolean(trade), summary: Boolean(trade) }, confirmAt, opts?.command, position.id);
     if (!persisted && opts?.abortOnSaveFail) return false;
     lastOperationAt = confirmAt;
     if (trade) {
@@ -1711,6 +1713,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   function updateConfig(
     body: unknown,
     knownCandidate: (key: string) => ScalpLiveCandidate | undefined,
+    command?: DexCommandWrite,
   ): ScalpLiveConfig {
     let next: ScalpLiveConfig;
     try {
@@ -1726,7 +1729,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const time = now();
     const save = () => saveStateDirect(SCALP_LIVE_CONFIG_KEY, next, time);
     try {
-      store.writeLiveTransaction(save);
+      writeDexChange(command, command?.requestId ?? 'scalp/config', () => store.writeLiveTransaction(save), next);
     } catch (error) {
       throw new LiveError('storage_unavailable', `保存剥头皮配置失败：${message(error)}`, 503);
     }
@@ -1737,9 +1740,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return next;
   }
 
-  function manualClose(body: unknown): { ok: true } {
+  function manualClose(body: unknown, command?: DexCommandWrite): { ok: true } {
     const id = isObject(body) && typeof body.id === 'string' ? body.id : null;
-    const position = id ? (active.get(id) ?? [...active.values()].find(item => item.pairKey === id)) : undefined;
+    const position = id ? (active.get(id) ?? (command ? undefined : [...active.values()].find(item => item.pairKey === id))) : undefined;
     if (!position) throw new LiveError('not_found', '没有这笔剥头皮持仓', 404);
     if (busy || position.state !== 'open' || position.pending) {
       throw new LiveError('busy', position.state === 'stuck' ? '该持仓已卡住，请人工结清' : '该持仓正在开仓或平仓中', 409);
@@ -1751,7 +1754,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     position.closeReason = 'manual';
     position.closeSignalAt = time;
     position.retryAt = 0;
-    if (!persistActive()) {
+    if (!persistState({ active: true }, time, command, position.id)) {
       position.state = prevState;
       position.closeReason = prevReason;
       position.closeSignalAt = prevSignal;
@@ -1763,7 +1766,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return { ok: true };
   }
 
-  function dismiss(body: unknown): { ok: true } {
+  function dismiss(body: unknown, command?: DexCommandWrite): { ok: true } {
     const id = isObject(body) && typeof body.id === 'string' ? body.id : null;
     const confirm = isObject(body) && body.confirm === 'DISMISS';
     const position = id && confirm ? active.get(id) : undefined;
@@ -1776,7 +1779,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const prevHistory = history;
     const prevLastOp = lastOperationAt;
     const prevDirty = { ...dirtyKeys };
-    const committed = recordClosed(position, 'dismissed', time, undefined, { abortOnSaveFail: true });
+    const committed = recordClosed(position, 'dismissed', time, undefined, { abortOnSaveFail: true, command });
     if (!committed) {
       active.set(position.id, position);
       runtime = prevRuntime;
@@ -1792,7 +1795,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return { ok: true };
   }
 
-  function resume(): { ok: true } {
+  function resume(command?: DexCommandWrite): { ok: true } {
     const positions = [...active.values()];
     if (positions.some(pos => pos.state === 'stuck')) {
       throw new LiveError('busy', '还有需要人工处理的剥头皮持仓，请先人工核对并结清', 409);
@@ -1804,7 +1807,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const prevRuntime = runtime;
     const prevDirtyRuntime = dirtyKeys.runtime;
     runtime = { ...runtime, halt: null, paused: {}, errors: {} };
-    if (!persistRuntime()) {
+    if (!persistState({ runtime: true }, time, command)) {
       runtime = prevRuntime;
       dirtyKeys.runtime = prevDirtyRuntime;
       throw new LiveError('storage_unavailable', '保存恢复状态失败', 503);
@@ -1866,6 +1869,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     onLeadTick,
     config: () => config,
     active: activeList,
+    positionStatus: (id: string) => active.get(id)?.state ?? (history.some(trade => trade.id === id) ? 'closed' : undefined),
     updateConfig,
     manualClose,
     dismiss,

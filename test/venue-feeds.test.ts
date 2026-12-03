@@ -23,7 +23,7 @@ function deferred<T>() { let resolve!: (value: T) => void; const promise = new P
 const identity = { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', rawBase: 'BTC', quoteCurrency: 'USDT', counterCurrency: 'USDT',
   settlementCurrency: 'USDT', collateralCurrency: 'USDT', crossexSymbol: 'BINANCE_FUTURE_BTC_USDT', contractKind: 'linear', multiplier: 1,
   identityVerified: true, identitySource: 'exchange-instrument-metadata', assetClass: 'crypto', identityScope: 'manual', nativeUnit: '1', comparable: true };
-function connection(service: MarketOperations, observe?: (op: string, frame: Record<string, unknown>) => void) {
+function connection(service: Pick<Required<MarketOperations>, 'call' | 'stream'>, observe?: (op: string, frame: Record<string, unknown>) => void) {
   let generation: string | null = 'one';
   const sent: { op: string; input: unknown }[] = [];
   const peer: MarketClient = {

@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  money, quantityText, quoteFingerprint, quoteSecondsLeft, RFQ_PATH, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, rfqStrategyLabel, signedMoney, startRefused, utcTime,
+  money, quantityText, quoteFingerprint, quoteSecondsLeft, RFQ_PATH, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, rfqStrategyLabel, signedMoney, utcTime,
 } from './options-form.ts';
 import type { RfqAccepted, RfqQuote, RfqStatus, RfqView, StrategyMode } from './options-types.ts';
-import { RequestIds } from './request-ids.ts';
+import { tradeRequestWritePath } from '../../src/trade-request.ts';
+import { hasPendingDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
 // 组合询价 (G2c) follows the workbench Greeks page's RFQ tab (modules/greeks/app/static/index.html and app.js renderRfq,
@@ -22,7 +23,7 @@ const WRITE_TIMEOUT_MS = 90_000;
 const CREATE_CONFIRM = (label: string, quantity: string) => `向 Bybit 做市商发起主网询价：${label} · 每腿 ${quantity} BTC。\n询价本身不成交，执行某个报价才会整组成交。确认发起？`;
 const CANCEL_CONFIRM = '取消询价后所有报价失效；已提交执行的报价不能撤回。确认取消？';
 const UNKNOWN_CREATE = '询价创建结果未知：服务可能已经记下这笔询价并会向交易所核对，状态以本页为准；不要换参数重发。';
-const UNKNOWN_EXECUTE = '执行结果未知：报价可能已提交。不要换报价重试；再点确认会向服务核对同一报价。';
+const UNKNOWN_EXECUTE = '执行结果未知：报价可能已提交。可关闭对话框，在交易回执中按原编号查询。';
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const signed = (value: number | null, digits = 4): string => value === null ? '--' : `${value >= 0 ? '+' : ''}${value.toFixed(digits)}`;
 const diffClass = (value: number | null): string => value === null ? '' : value >= 0 ? 'rfq-diff-positive' : 'rfq-diff-negative';
@@ -93,7 +94,6 @@ function ExecuteDialog({ selected, view, offset, changed, blocked, error, sendin
 }
 
 export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy: StrategyMode; quantity: string | null; onExpired: () => void; onChanged: () => void }) {
-  const ids = useRef(new RequestIds());
   const openRef = useRef(false);
   const read = useLiveResource<RfqView>(RFQ_PATH, { intervalMs: openRef.current ? OPEN_MS : IDLE_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const view = read.data;
@@ -152,14 +152,13 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
     if (!dialog.isAlive() || creatingRef.current || createProblemRef.current !== null) return;
     setCreating(true); setNotice(null);
     try {
-      // The RFQ shown now is part of the input: after it is gone, the same choice is a new request, not a replay of the old one.
-      const accepted = await ids.current.run('rfq-create', `${quantity}|${strategy}|${rfq?.linkId ?? ''}`, requestId => api<RfqAccepted>(RFQ_PATH, { body: { ...rfqCreateBody(quantity, strategy), requestId }, timeoutMs: WRITE_TIMEOUT_MS }), startRefused);
+      const accepted = await submitDomainTrade('options', 'rfq-create', requestId => api<RfqAccepted>(tradeRequestWritePath(RFQ_PATH), { body: { ...rfqCreateBody(quantity, strategy), requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
       const key = rfqKey(accepted);
       setNotice(accepted.status === 'Active' ? { tone: 'info', text: '询价已发出，等待做市商报价。', key }
         : accepted.status === 'CreationUnknown' ? { tone: 'error', text: accepted.error ?? '询价创建结果待核对，状态以本页为准。', key }
         : { tone: 'error', text: `询价未生效（${accepted.status}）${accepted.error ? `：${accepted.error}` : ''}`, key });
     } catch (error) {
-      setNotice({ tone: 'error', text: startRefused(error) ? `服务拒绝：${errorText(error)}` : `${UNKNOWN_CREATE}（${errorText(error)}）` });
+      setNotice({ tone: 'error', text: hasPendingDomainTrade('options', 'rfq-create') ? `${UNKNOWN_CREATE}（${errorText(error)}）` : errorText(error) });
       if (error instanceof ApiError && error.status === 401) onExpired();
     } finally { setCreating(false); void read.refresh(); onChanged(); }
   }
@@ -170,7 +169,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
     if (!dialog.isAlive() || cancelingRef.current || !rfqStateRef.current.open || rfqStateRef.current.rfqId !== rfqId) return;
     setCanceling(true); setNotice(null);
     try {
-      const answer = await api<RfqAccepted>(`${RFQ_PATH}/cancel`, { body: { rfqId }, timeoutMs: WRITE_TIMEOUT_MS });
+      const answer = await submitDomainTrade('options', 'rfq-cancel', requestId => api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/cancel`), { body: { rfqId, requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
       setNotice(answer.status === 'Active' ? { tone: 'error', text: answer.error ?? '取消未生效', key: rfqKey(answer) } : { tone: 'info', text: '取消已提交，等待交易所确认。', key: rfqKey(answer) });
     } catch (error) {
       setNotice({ tone: 'error', text: `取消请求未确认：${errorText(error)}；页面会继续核对状态` });
@@ -180,12 +179,12 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
   async function execute(choice: Selected) {
     setSending(true); setDialogError(null);
     try {
-      const answer = await api<RfqAccepted>(`${RFQ_PATH}/execute`, { body: rfqExecuteBody(choice.rfqId, choice.quote.quoteId), timeoutMs: WRITE_TIMEOUT_MS });
+      const answer = await submitDomainTrade('options', 'rfq-execute', requestId => api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/execute`), { body: { ...rfqExecuteBody(choice.rfqId, choice.quote.quoteId), requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
       setSelected(null);
       if (answer.status === 'Active') setNotice({ tone: 'error', text: `报价未成交：${answer.error ?? '交易所未接受'}；可以选择其它报价。`, key: rfqKey(answer) });
       else setNotice({ tone: answer.status === 'ExecutionUnknown' ? 'error' : 'info', text: `报价已提交（${SENT_TEXT[answer.status] ?? answer.status}），成交后按开仓组合跟踪。`, key: rfqKey(answer) });
     } catch (error) {
-      setDialogError(startRefused(error) ? `服务拒绝：${errorText(error)}` : `${UNKNOWN_EXECUTE}（${errorText(error)}）`);
+      setDialogError(hasPendingDomainTrade('options', 'rfq-execute') ? `${UNKNOWN_EXECUTE}（${errorText(error)}）` : errorText(error));
       if (error instanceof ApiError && error.status === 401) onExpired();
     } finally { setSending(false); void read.refresh(); onChanged(); }
   }

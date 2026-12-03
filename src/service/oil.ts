@@ -14,7 +14,8 @@ import { createGoldOilMarket, type GoldOilMarket } from '../goldoil/market.ts';
 import { DEFAULT_BALANCE_SETTINGS, type BalanceSettings } from '../hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../hynix/balance-store.ts';
 import { createBalanceAlerts } from '../hynix/balance-alert.ts';
-import { createOilRules, OIL_RULES_DATABASE } from '../oil/rules.ts';
+import { createOilRules, OIL_RULES_DATABASE, OIL_RULE_TRADE_OPERATIONS } from '../oil/rules.ts';
+import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { createOilPnl, LEDGER_SYNC_MS, OIL_PNL_DATABASE, PNL_RANGES, PNL_SAMPLE_MS, type PnlRange } from '../oil/pnl.ts';
 import type { RuleExecutor } from '../oil/rule-live.ts';
 import type { PushedBooks } from '../dual-leg/pushed-books.ts';
@@ -114,7 +115,8 @@ export interface OilRulesRuntime {
   view(): unknown;
   create(body: unknown): unknown;
   update(id: string, body: unknown): unknown;
-  act(id: string, action: string, body: unknown): unknown;
+  act(id: string, action: string, body: unknown, session?: string): unknown;
+  tradeRequests: TradeRequestStatusReader;
   tick(stopped?: () => boolean): Promise<void>;
   /** Blocked-rule notices waiting for the notifier, and the hand-over of one (src/oil/rules.ts). */
   notices(): { key: string; text: string }[];
@@ -126,14 +128,14 @@ export interface OilRulesRuntime {
  * Opens oil-rules.sqlite in the data directory. A failure disables rules and manual hynix rebalancing. With
  * the executor, live rules order through its preview and confirm (docs/oil.md 7.3); without it they can only observe.
  */
-export function openOilRules(oil: OilRuntime, dir: string, { now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), executor }: { now?: () => number; log?: (line: string) => void; executor?: RuleExecutor } = {}): OilRulesRuntime {
+export function openOilRules(oil: OilRuntime, dir: string, { now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), executor }: { now?: () => number; log?: (line: string) => void; executor?: RuleExecutor & { assertWriter?(): void } } = {}): OilRulesRuntime {
   try {
-    return createOilRules({ file: join(dir, OIL_RULES_DATABASE), venues: oil.config.accounts.map(account => account.venue), books: () => [...oil.market.view().books, ...oil.hynix.view().books], now, ...(executor ? { executor } : {}) });
+    return createOilRules({ file: join(dir, OIL_RULES_DATABASE), venues: oil.config.accounts.map(account => account.venue), books: () => [...oil.market.view().books, ...oil.hynix.view().books], now, executor, assertWriter: executor?.assertWriter });
   } catch (error) {
     const reason = `原油自动规则库无法打开，自动规则和海力士手动调平暂不可用：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`;
     log(reason);
     const refuse = () => { throw new ContractError(503, 'rules_unavailable', reason); };
-    return { view: () => ({ available: false, error: reason, rules: [] }), create: refuse, update: refuse, act: refuse, checkHynixRebalance: refuse, tick: async () => {}, notices: () => [], noticeSent: () => {}, close: () => {} };
+    return { view: () => ({ available: false, error: reason, rules: [] }), create: refuse, update: refuse, act: refuse, tradeRequests: { operations: OIL_RULE_TRADE_OPERATIONS, read: () => ({ state: 'unavailable' }) }, checkHynixRebalance: refuse, tick: async () => {}, notices: () => [], noticeSent: () => {}, close: () => {} };
   }
 }
 

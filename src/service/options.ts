@@ -7,6 +7,8 @@ import type { MarketClient } from '../market/ipc.ts';
 // is retried every 60 s (createOptionsSupervisor). Only config.json / secrets.json that do not parse refuse start.
 import { join } from 'node:path';
 import { ContractError, exactKeys, reject } from '../contracts.ts';
+import { domainRequest, preflightRefusal, type DomainRequestEditor } from './domain-request-journal.ts';
+import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import type { FetchLike } from '../live/http.ts';
 import { bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from '../live/permissions.ts';
@@ -116,6 +118,7 @@ export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Da
 }
 
 const QUANTITY = /^\d{1,4}(\.\d{1,8})?$/;
+const OPTIONS_REQUEST_ID = /^[\w-]{8,80}$/;
 const mode = (value: unknown, name = 'mode'): StrategyMode | undefined => {
   if (value === undefined || value === null) return undefined;
   if (!STRATEGY_MODES.includes(value as StrategyMode)) reject('invalid_value', `${name}须为 iron_condor、short_strangle 或 trend_m50`);
@@ -134,7 +137,33 @@ const usd = (value: unknown, name: string): number | undefined => {
 
 /** The page's reads and writes; request bodies are checked here, the engine answers ContractError on a refusal. */
 export function optionsViews(engine: OptionsEngine) {
+  function run<T>(operation: string, id: unknown, subject: string | undefined, intent: unknown,
+    perform: (editor?: DomainRequestEditor) => T | Promise<T>, allowWithoutReceipt = false): T | Promise<T> {
+    const request = domainRequest(id, subject, OPTIONS_REQUEST_ID);
+    if (!request) return perform();
+    if (operation !== 'rfq-cancel') {
+      let nativeCancel = false;
+      try { nativeCancel = engine.hasRfqCancelRequest(request.requestId); }
+      catch (error) { if (!allowWithoutReceipt) throw error; }
+      if (nativeCancel) throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    }
+    const state = engine.state();
+    const currentRfq = state.rfq?.requestId === request.requestId;
+    const task = Object.values(state.tasks).find(task => task.requestId === request.requestId);
+    const nativeOperation = currentRfq || task?.rfq ? 'rfq-create' : task ? 'task-start' : undefined;
+    if (nativeOperation && nativeOperation !== operation) throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    if (nativeOperation && !engine.requests.has(request.requestId)) {
+      // Legacy data has no authenticated owner. Let the current native object check the payload.
+      if (currentRfq || !task?.rfq) return perform();
+      throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    }
+    return engine.requests.run(request, operation, intent, perform, {
+      allowWithoutReceipt,
+      refusal: error => error instanceof ContractError ? preflightRefusal(error.status, error.code, error.message) : undefined,
+    });
+  }
   return {
+    tradeRequestStatus: (operation: string, requestId: string, subject: string) => engine.tradeRequestStatus(operation, requestId, subject),
     market: (expiry: string | null) => engine.marketView(expiry !== null && /^\d{13}$/.test(expiry) ? Number(expiry) : null),
     preview: (qty: string | null, strategy: string | null) => engine.previewView(quantity(qty ?? undefined) ?? null, mode(strategy ?? undefined) ?? null),
     state: () => engine.stateView(),
@@ -147,39 +176,50 @@ export function optionsViews(engine: OptionsEngine) {
       const qty = quantity(value.quantity), strategy = mode(value.mode);
       return engine.createPlan({ operation: value.operation as 'open' | 'close', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}), ...(value.hedgeRatioPct === undefined ? {} : { hedgeRatioPct: value.hedgeRatioPct as number }) });
     },
-    start: async (body: unknown) => {
+    start: async (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['planId', 'requestId', 'confirmLive'], ['minNetIncomeUsd', 'maxNetCostUsd']);
       if (typeof value.planId !== 'string' || !/^[0-9a-f]{32}$/.test(value.planId)) reject('invalid_value', 'planId 无效');
       if (typeof value.requestId !== 'string' || !/^[\w-]{8,80}$/.test(value.requestId)) reject('invalid_value', 'requestId 无效');
       if (typeof value.confirmLive !== 'boolean') reject('invalid_value', 'confirmLive 须为 true / false');
       const min = usd(value.minNetIncomeUsd, '最低净收入'), max = usd(value.maxNetCostUsd, '最高净支出');
-      return engine.startTask({ planId: value.planId as string, requestId: value.requestId as string, confirmLive: value.confirmLive as boolean, ...(min === undefined ? {} : { minNetIncomeUsd: min }), ...(max === undefined ? {} : { maxNetCostUsd: max }) });
+      const input = { planId: value.planId as string, requestId: value.requestId as string, confirmLive: value.confirmLive as boolean, ...(min === undefined ? {} : { minNetIncomeUsd: min }), ...(max === undefined ? {} : { maxNetCostUsd: max }) };
+      return run('task-start', input.requestId, subject, [input.planId, input.confirmLive, min, max],
+        editor => editor ? engine.startTask(input, { editor }) : engine.startTask(input));
     },
-    stop: (taskId: string, body: unknown) => { exactKeys(body ?? {}, []); return engine.stopTask(taskId); },
-    autoOpen: (body: unknown) => {
-      const value = exactKeys(body, ['enabled']);
+    stop: (taskId: string, body: unknown, subject?: string) => {
+      const { requestId } = exactKeys(body ?? {}, [], ['requestId']);
+      return run('task-stop', requestId, subject, [taskId], editor => engine.stopTask(taskId, editor), true);
+    },
+    autoOpen: (body: unknown, subject?: string) => {
+      const value = exactKeys(body, ['enabled'], ['requestId']);
       if (typeof value.enabled !== 'boolean') reject('invalid_value', 'enabled 须为 true / false');
-      return engine.setAutoOpen(value.enabled as boolean);
+      return run('auto-open', value.requestId, subject, [value.enabled], editor => engine.setAutoOpen(value.enabled as boolean, editor), !value.enabled);
     },
     // 组合询价 (G2c)
     rfq: () => engine.rfqView(),
-    rfqCreate: async (body: unknown) => {
+    rfqCreate: async (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['requestId', 'confirmLive'], ['quantity', 'mode']);
       if (typeof value.requestId !== 'string' || !/^[\w-]{8,80}$/.test(value.requestId)) reject('invalid_value', 'requestId 无效');
       if (typeof value.confirmLive !== 'boolean') reject('invalid_value', 'confirmLive 须为 true / false');
       const qty = quantity(value.quantity), strategy = mode(value.mode);
-      return engine.createRfq({ requestId: value.requestId as string, confirmLive: value.confirmLive as boolean, ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}) });
+      const input = { requestId: value.requestId as string, confirmLive: value.confirmLive as boolean, ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}) };
+      return run('rfq-create', input.requestId, subject, [input.confirmLive, qty === undefined ? null : Number(qty), strategy],
+        editor => engine.createRfq(input, editor));
     },
-    rfqExecute: async (body: unknown) => {
-      const value = exactKeys(body, ['rfqId', 'quoteId', 'confirmLive']);
+    rfqExecute: async (body: unknown, subject?: string) => {
+      const value = exactKeys(body, ['rfqId', 'quoteId', 'confirmLive'], ['requestId']);
       for (const key of ['rfqId', 'quoteId'] as const) if (typeof value[key] !== 'string' || !/^[\w-]{1,80}$/.test(value[key] as string)) reject('invalid_value', `${key} 无效`);
       if (typeof value.confirmLive !== 'boolean') reject('invalid_value', 'confirmLive 须为 true / false');
-      return engine.executeQuote({ rfqId: value.rfqId as string, quoteId: value.quoteId as string, confirmLive: value.confirmLive as boolean });
+      const input = { rfqId: value.rfqId as string, quoteId: value.quoteId as string, confirmLive: value.confirmLive as boolean };
+      return run('rfq-execute', value.requestId, subject, [input.rfqId, input.quoteId, input.confirmLive], editor => engine.executeQuote(input, editor));
     },
-    rfqCancel: async (body: unknown) => {
-      const value = exactKeys(body, ['rfqId']);
+    rfqCancel: async (body: unknown, subject?: string) => {
+      const value = exactKeys(body, ['rfqId'], ['requestId']);
       if (typeof value.rfqId !== 'string' || !/^[\w-]{1,80}$/.test(value.rfqId)) reject('invalid_value', 'rfqId 无效');
-      return engine.cancelRfq({ rfqId: value.rfqId as string });
+      const rfqId = value.rfqId as string;
+      const original = domainRequest(value.requestId, subject, OPTIONS_REQUEST_ID);
+      const replay = original && engine.replayRfqCancel(original, rfqId);
+      return replay ?? run('rfq-cancel', value.requestId, subject, [rfqId], editor => engine.cancelRfq({ rfqId }, editor, original), true);
     },
   };
 }
@@ -289,13 +329,14 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       state: () => current().state(),
       performance: () => current().performance(),
       plan: async body => current().plan(body),
-      start: async body => current().start(body),
-      stop: (taskId, body) => current().stop(taskId, body),
-      autoOpen: body => current().autoOpen(body),
+      start: async (body, subject) => current().start(body, subject),
+      stop: (taskId, body, subject) => current().stop(taskId, body, subject),
+      autoOpen: (body, subject) => current().autoOpen(body, subject),
       rfq: () => current().rfq(),
-      rfqCreate: async body => current().rfqCreate(body),
-      rfqExecute: async body => current().rfqExecute(body),
-      rfqCancel: async body => current().rfqCancel(body),
+      rfqCreate: async (body, subject) => current().rfqCreate(body, subject),
+      rfqExecute: async (body, subject) => current().rfqExecute(body, subject),
+      rfqCancel: async (body, subject) => current().rfqCancel(body, subject),
+      tradeRequestStatus: (operation, id, subject) => current().tradeRequestStatus(operation, id, subject),
     },
     async loop(context, { notifyOnce, notify: post }) {
       // A message that cannot be queued (notify.sqlite full or busy) must not end the retries or keep the loops (and the

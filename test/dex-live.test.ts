@@ -4,11 +4,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
+import { createDexCommandStore } from '../src/dex/command-store.ts';
+import { dexCommandId } from '../src/dex/trade-commands.ts';
+import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
+import type { TradeRequestStatus } from '../src/trade-request.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, REVERT_ABORT_COOLDOWN_MS, REVERT_ROOM_ABORT_COOLDOWN_MS, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import { accountHashOf, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
@@ -1088,6 +1093,47 @@ test('手动平仓、只按策略信号平仓、开仓途中收到平仓信号',
   await h.closeSignal(live, NVDA, 'stop');
   assert.deepEqual(h.orders(8), ['lighter sell 1', 'entropy buy 1', 'lighter buy 1 R', 'entropy sell 1 R']);
   assert.deepEqual([live.view().positions.length, s.book.get('lighter:NVDA'), s.book.get('entropy:io:NVDA')], [0, 0, 0]);
+  h.check();
+});
+
+test('带号手动平仓先保存平仓意图和回执，写入失败不发单，重开库后同号不重做', async t => {
+  const h = harness(t), s = h.s;
+  let live = h.boot();
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  const { id } = h.position(live);
+  const session = 's'.repeat(43);
+  const failedId = dexCommandId('live-close', 'write', randomUUID()), acceptedId = dexCommandId('live-close', 'write', randomUUID());
+  const store = h.store;
+  const denied = createDexCommandStore({ ...store, setState(key, value, at) {
+    store.setState(key, value, at);
+    if (key === dexCommandKey(failedId) && (value as { receipt?: unknown })?.receipt) throw new Error('模拟回执写失败');
+  } }, () => s.clock);
+  const project = (_: unknown, positionId: string) => h.store.liveStatus(positionId);
+  const close = async (input: unknown, commit?: DexCommandWrite) => {
+    assert.ok(commit);
+    return { status: 200, body: live.close(input, commit) };
+  };
+  const body = (requestId: string) => ({ requestId, input: { id } });
+  await assert.rejects(denied.submit('live-close', body(failedId), session, close, project));
+  assert.equal(h.position(live).state, 'open');
+  assert.equal(h.store.liveStatus(id), 'open');
+  assert.deepEqual(h.orders(2), []);
+  assert.equal(denied.read('live-close', failedId, session, project).state, 'unknown');
+
+  const writer = createDexCommandStore(h.store, () => s.clock);
+  const first = (await writer.submit('live-close', body(acceptedId), session, close, project)).body as TradeRequestStatus;
+  assert.ok(first.state === 'accepted');
+  assert.deepEqual(first.receipt.reference, { kind: 'live-position', id });
+  await live.idle();
+  assert.deepEqual(h.orders(2), ['lighter buy 1 R', 'entropy sell 1 R']);
+  live = h.reopen();
+  const recovered = createDexCommandStore(h.store, () => s.clock);
+  const replay = (await recovered.submit('live-close', body(acceptedId), session, close, project)).body as TradeRequestStatus;
+  assert.ok(replay.state === 'accepted');
+  assert.deepEqual(replay.receipt, first.receipt);
+  assert.deepEqual(replay.result, { state: 'available', value: 'closed' });
+  assert.equal(s.sent.length, 4);
   h.check();
 });
 

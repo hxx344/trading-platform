@@ -4,6 +4,7 @@
 // 不再写也不改：旧样本按配对键映射后与新表合并读出，旧持仓与成交在首次启动时一次性复制到新表（同一事务，带完成标记）。
 // 回退到 v0.87.0 时旧版本照常读写旧表，升级后新开的模拟盘记录在回退版本里看不到（docs/dexspread.md 第 9 节）。
 import { DatabaseSync } from 'node:sqlite';
+import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { SAMPLE_FIELDS, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type Regime, type Sample } from './model.ts';
 import { upgradePosition, type ClosedTrade, type LegFees, type Position } from './strategy.ts';
 import type { Settings } from './views.ts';
@@ -247,6 +248,7 @@ export function openVarLighterStore(file: string) {
   // 实盘（docs/dexspread.md 第 13 节）：新表，旧版本不读不写。未结束与已结束的实盘持仓都在这张表里，清空模拟盘不动它。
   const upsertLive = db.prepare('INSERT INTO live_positions(id, symbol, state, opened_at, closed_at, net_usd, json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, closed_at = excluded.closed_at, net_usd = excluded.net_usd, json = excluded.json');
   const liveActive = db.prepare("SELECT json FROM live_positions WHERE state <> 'closed' ORDER BY opened_at");
+  const liveStatus = db.prepare('SELECT state FROM live_positions WHERE id = ?');
   const liveClosed = db.prepare("SELECT json FROM live_positions WHERE state = 'closed' ORDER BY closed_at DESC LIMIT ?");
   const liveNetSince = db.prepare("SELECT COALESCE(SUM(net_usd), 0) AS net FROM live_positions WHERE state = 'closed' AND closed_at >= ?");
   const liveTotals = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(net_usd), 0) AS net, SUM(CASE WHEN net_usd > 0 THEN 1 ELSE 0 END) AS wins FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)");
@@ -291,6 +293,15 @@ export function openVarLighterStore(file: string) {
   let pruneRevision = 0;
   const pruneSnapshots = db.prepare('DELETE FROM account_snapshots WHERE at < ?');
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
+  const readCommandIdentity = db.prepare(`
+    SELECT key, json_extract(valid_json, '$.subject') AS subject,
+      json_extract(valid_json, '$.operation') AS operation,
+      json_extract(valid_json, '$.fingerprint') AS fingerprint
+    FROM (
+      SELECT key, CASE WHEN json_valid(json) THEN json END AS valid_json
+      FROM state WHERE key IN (?, ?) ORDER BY key = ? DESC LIMIT 1
+    )
+  `);
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
   const upsertEntropyLink = db.prepare('INSERT INTO entropy_order_links(cloid, account_hash, position_id, purpose, coin, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cloid) DO UPDATE SET account_hash = excluded.account_hash, position_id = excluded.position_id, purpose = excluded.purpose, coin = excluded.coin, assumed_fee_bps = excluded.assumed_fee_bps, catalog_fee_bps = excluded.catalog_fee_bps, deployer_fee_scale = excluded.deployer_fee_scale, growth_mode = excluded.growth_mode, at = excluded.at');
   const selectEntropyLink = db.prepare('SELECT cloid, account_hash, position_id, purpose, coin, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode, at FROM entropy_order_links WHERE cloid = ?');
@@ -494,6 +505,7 @@ export function openVarLighterStore(file: string) {
       durableTransaction(() => { writeState.run(runtimeKey, JSON.stringify(runtimeValue), at); store.saveLive(position); });
     },
     liveActive(): LivePosition[] { return parse<LivePosition>(liveActive.all()); },
+    liveStatus(id: string): string | undefined { return liveStatus.get(id)?.state as string | undefined; },
     liveClosed(limit: number): LivePosition[] { return parse<LivePosition>(liveClosed.all(limit)); },
     liveNetSince(since: number): number { return (liveNetSince.get(since) as { net: number }).net; },
     /** 实盘成交过的笔数（第一腿没成交、什么都没发生的不算）与净盈亏。 */
@@ -518,13 +530,18 @@ export function openVarLighterStore(file: string) {
         insertEvent.run(at, 'reset', null, '模拟盘已清空');
       });
     },
-    saveSettings(settings: Settings, at: number, message: string): void {
-      transaction(() => {
+    saveSettings(settings: Settings, at: number, message: string, command?: DexCommandWrite): void {
+      const write = () => {
         writeState.run(SETTINGS_KEY, JSON.stringify(settings), at);
         insertEvent.run(at, 'settings', null, message.slice(0, 500));
-      });
+      };
+      if (command) writeDexChange(command, String(settings.revision), write, { revision: settings.revision });
+      else transaction(write);
     },
     state<T>(key: string): T | null { const row = readState.get(key) as { json: string } | undefined; return row ? JSON.parse(row.json) as T : null; },
+    commandIdentity(primary: string, fallback: string) {
+      return readCommandIdentity.get(primary, fallback, primary) ?? null;
+    },
     setState(key: string, value: unknown, at: number): void { writeState.run(key, JSON.stringify(value), at); },
     saveEntropyOrderLink(link: StoredEntropyOrderLink): void {
       const cloid = link.cloid.startsWith('0x') || link.cloid.startsWith('0X') ? link.cloid.toLowerCase() : link.cloid;

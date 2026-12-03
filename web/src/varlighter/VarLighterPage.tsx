@@ -4,13 +4,14 @@
 // 开着的组合自动把同代码的市场配对，另有手动配对；同一代码在几个组合里是几行。
 import './varlighter.css';
 import { useDeferredValue, useRef, useState } from 'react';
-import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { readFailure } from '../live-resource.ts';
 import type { OrphanRow, PositionSummary, StateRow, StateView, VenueStatus } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, useWrite } from './parts.tsx';
+import { DexCommandRecovery } from './DexCommandRecovery.tsx';
+import { dexCommand } from './dex-trade-requests.ts';
 import { RecordingPanel } from './RecordingPanel.tsx';
 import { VarLighterAccounts } from './VarLighterAccounts.tsx';
 import { VarLighterArb } from './VarLighterArb.tsx';
@@ -45,6 +46,7 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
     <nav className="vl-tabs" aria-label="DEX 价差页签">
       {VARLIGHTER_TABS.map(item => <a key={item.id} href={varLighterHref(item.id, item.id === 'detail' ? symbol : null)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
     </nav>
+    <DexCommandRecovery onChanged={live.refresh} onExpired={onExpired} />
     {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
     {!data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
@@ -149,13 +151,10 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
     void enableWrite.run(
       `mode:${row.key}`,
       async () => {
-        await api(`${VARLIGHTER_BASE}/pair-mode`, {
-          body: pairModeBody(row.key, targetMode, {
-            confirmSpec: confirmOpts?.confirmSpec,
-            revision: baseRevision,
-          }),
-          timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
-        });
+        await dexCommand('pair-mode', pairModeBody(row.key, targetMode, {
+          confirmSpec: confirmOpts?.confirmSpec,
+          revision: baseRevision,
+        }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await onChanged().catch(() => {});
       },
       () => {
@@ -229,7 +228,7 @@ function Orphans({ view, rows, write, onChanged }: { view: StateView; rows: Orph
   const label = (row: OrphanRow) => `${row.symbol}（${row.a && row.b ? `${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}` : row.key}）`;
   const disable = (row: OrphanRow) => {
     void write.run(`disable:${row.key}`, async () => {
-      await api(`${VARLIGHTER_BASE}/pair-mode`, { body: pairModeBody(row.key, 'off', { revision: view.settings.revision }), timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
+      await dexCommand('pair-mode', pairModeBody(row.key, 'off', { revision: view.settings.revision }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
       await onChanged().catch(() => {});
     }, () => `${label(row)} 已停用`);
   };
@@ -239,7 +238,7 @@ function Orphans({ view, rows, write, onChanged }: { view: StateView; rows: Orph
     if (!id) return;
     if (!await dialog.confirm(`${label(row)}：${row.reason}。按两腿此刻的一档只减仓平掉这笔实盘持仓？没有报价时会等待、告警，最后转人工处理。`, { title: '平掉实盘持仓', confirmLabel: '确认平仓', tone: 'danger' })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null || !rowsRef.current.some(item => item.key === row.key && item.position?.id === id && item.position.state === 'open')) return;
-    void write.run(`close:${row.key}`, () => api(`${VARLIGHTER_BASE}/live/close`, { body: { id } }),
+    void write.run(`close:${row.key}`, () => dexCommand('live-close', { id }),
       () => { void onChanged(); return `${label(row)} 已发出平仓，还没有平掉；进展在实盘准备页`; });
   };
   return <section className="panel" aria-label="失联的标的">

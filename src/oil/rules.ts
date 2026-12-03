@@ -8,8 +8,10 @@
 // live in oil-rules.sqlite beside the main database, which an older version never opens.
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
+import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, UUID, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
 import { cmp, decimal, sub } from '../decimal.ts';
+import { commandDigest, earlierTradeRequest, rethrowCommandWrite } from '../legs/command-receipts.ts';
+import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestStatusReader } from '../trade-request.ts';
 import { QUOTE_FUTURE_MS, QUOTE_MAX_AGE_MS } from '../dual-leg/read-timing.ts';
 import { comparePremium, premiumPercent } from '../hynix/sizing.ts';
 import {
@@ -18,6 +20,7 @@ import {
 } from './rule-live.ts';
 
 export const OIL_RULES_DATABASE = 'oil-rules.sqlite';
+export const OIL_RULE_TRADE_OPERATIONS = ['live', 'enable', 'disable', 'reset', 'delete'] as const;
 /** 2: live mode (state JSON gains `live`); v0.18.0–v0.20.0 refuse a version-2 store rather than read live rules as observe ones. */
 export const RULES_SCHEMA_VERSION = 2;
 export const MAX_RULES = 12;
@@ -258,7 +261,19 @@ function openDatabase(file: string): DatabaseSync {
     // A table left by something else is refused before the version is stamped on it.
     const columns = (db.prepare('PRAGMA table_info(rules)').all() as { name: string }[]).map(column => column.name).join(',');
     if (columns !== 'id,revision,created_at,config,state') throw new Error(`rules 表结构不符：${columns}`);
-    db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION}`);
+    const backfill = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rule_trade_identities'").get();
+    db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION}; BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS rule_trade_identities (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
+        digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS rule_trade_requests (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
+        digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL)`);
+    if (backfill) {
+      try {
+        db.exec(`INSERT OR IGNORE INTO rule_trade_identities (request_id, action, digest, session, rule_id, accepted_at)
+          SELECT request_id, action, digest, session, rule_id, accepted_at FROM rule_trade_requests`);
+      } catch (error) { if (!db.isTransaction) throw error; }
+    }
+    db.exec('COMMIT');
   } catch (error) { db.close(); throw error; }
   return db;
 }
@@ -272,6 +287,7 @@ export interface OilRulesOptions {
   now?: () => number;
   /** The executor live rules order through; without it rules can only observe. */
   executor?: RuleExecutor;
+  assertWriter?: () => void;
 }
 
 /**
@@ -279,16 +295,16 @@ export interface OilRulesOptions {
  * carried over a restart. A live rule's pending confirm or running job is followed on from the next round. A rule whose
  * stored settings no longer parse is kept and shown, but not judged, until it is edited or deleted.
  */
-export function createOilRules({ file, venues, books, now = Date.now, executor }: OilRulesOptions) {
+export function createOilRules({ file, venues, books, now = Date.now, executor, assertWriter }: OilRulesOptions) {
   const db = openDatabase(file);
-  try { return rulesOn(db, venues, books, now, executor); } catch (error) { db.close(); throw error; }
+  try { return rulesOn(db, venues, books, now, executor, assertWriter); } catch (error) { db.close(); throw error; }
 }
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 /** Codes a preview or confirm answers that mean the books moved or the plan aged: count again, no failure. */
 const RECOUNT = new Set(['quote_stale', 'quote_incomplete', 'quote_future', 'quote_window', 'preview_invalid', 'preview_generation', 'price_moved']);
 
-function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readonly BookRow[], now: () => number, executor: RuleExecutor | undefined) {
+function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readonly BookRow[], now: () => number, executor: RuleExecutor | undefined, assertWriter?: () => void) {
   const selectAll = db.prepare('SELECT id, revision, created_at AS createdAt, config, state FROM rules ORDER BY created_at, rowid');
   const selectOne = db.prepare('SELECT id, revision, created_at AS createdAt, config, state FROM rules WHERE id = ?');
   const insert = db.prepare('INSERT INTO rules (id, revision, created_at, config, state) VALUES (?, ?, ?, ?, ?)');
@@ -299,6 +315,23 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const writeRevision = db.prepare('UPDATE rules SET revision = ?, state = ? WHERE id = ?');
   const remove = db.prepare('DELETE FROM rules WHERE id = ?');
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
+  function selectReceipt(requestId: string, scope: { action: string; session: string }, expected?: { digest: string; rule_id: string }) {
+    const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId)
+      ?? earlierTradeRequest(db, 'rule_trade_requests', requestId, ['action', 'session', 'rule_id', 'digest', 'accepted_at']);
+    if (!prior) return;
+    const differentScope = (prior.session !== undefined && prior.session !== scope.session) ||
+      (prior.action !== undefined && prior.action !== scope.action);
+    if (differentScope && !expected) return;
+    if (expected && (differentScope || (prior.rule_id !== undefined && prior.rule_id !== expected.rule_id) ||
+      (prior.digest !== undefined && prior.digest !== expected.digest))) {
+      reject(TRADE_REQUEST_CONFLICT_CODE, '请求编号已用于其他内容', 409);
+    }
+    if (typeof prior.session !== 'string' || typeof prior.action !== 'string' || typeof prior.rule_id !== 'string' ||
+      typeof prior.digest !== 'string' || typeof prior.accepted_at !== 'number') {
+      return reject('trade_request_unavailable', '原请求编号的归属暂不可核对', 503);
+    }
+    return prior;
+  }
   const observed = new Map<string, Observed>();
   /** Books read at or before this time do not count for the rule (set at start, edit, reset, restart and after each try). */
   const freshAfter = new Map<string, number>();
@@ -712,9 +745,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     restart(id);
     return view();
   }
-  function act(id: string, action: string, body: unknown) {
-    const confirming = action === 'live' || action === 'enable';
-    const raw = exactKeys(body, ['revision'], confirming ? ['confirmLive'] : []);
+  function applyAction(id: string, action: string, raw: Record<string, unknown>, confirming: boolean) {
     const rule = ruleFor(id);
     checkRevision(rule, raw.revision);
     const state = rule.state, live = state.live, isLive = state.mode === 'live';
@@ -730,8 +761,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       // Unsent blocked notices go with the rule: deleting it is a person acting on that very rule (only an idle one without a
       // position can be deleted), and a notice asking to check a rule that no longer exists has nothing left to act on.
       remove.run(id);
-      observed.delete(id); freshAfter.delete(id); invalid.delete(id);
-      return view();
+      return () => { observed.delete(id); freshAfter.delete(id); invalid.delete(id); };
     }
     if (action === 'start' || action === 'stop') {
       if (isLive) refuse('live_rule', '实盘规则请用启用或停用');
@@ -778,9 +808,58 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       event(state, `已从${was}重置为等待开仓（未启用）：规则不再记录之前的持仓，交易所上的仓位须已人工处理`);
     } else throw new ContractError(404, 'not_found', '自动规则操作不存在');
     writeRevision.run(rule.revision + 1, JSON.stringify(state), id);
-    restart(id);
+    return () => restart(id);
+  }
+
+  function act(id: string, action: string, body: unknown, session?: string) {
+    const confirming = action === 'live' || action === 'enable';
+    const numbered = OIL_RULE_TRADE_OPERATIONS.some(operation => operation === action);
+    const raw = exactKeys(body, ['revision'], [...(confirming ? ['confirmLive'] : []), ...(numbered ? ['requestId'] : [])]);
+    if (raw.requestId === undefined) {
+      applyAction(id, action, raw, confirming)();
+      return view();
+    }
+    const requestId = raw.requestId;
+    if (typeof requestId !== 'string' || requestId.length !== 36 || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
+    if (!session) return reject('session', '需要登录', 401);
+    if (confirming && raw.confirmLive !== true) reject('confirm_required', '实盘规则须明确确认（confirmLive: true）');
+    if (!Number.isSafeInteger(raw.revision)) return reject('stale_revision', '规则版本无效，请刷新后重试', 409);
+    const digest = commandDigest({ action, id, revision: raw.revision });
+    let applied: (() => void) | undefined;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!selectReceipt(requestId, { action, session }, { digest, rule_id: id })) {
+        if (confirming) assertWriter?.();
+        db.prepare('INSERT INTO rule_trade_identities(request_id,action,digest,session,rule_id,accepted_at) VALUES (?,?,?,?,?,?)')
+          .run(requestId, action, digest, session, id, now());
+        applied = applyAction(id, action, raw, confirming);
+        if (confirming) assertWriter?.();
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      rethrowCommandWrite(error);
+    }
+    applied?.();
     return view();
   }
+
+  const tradeRequests: TradeRequestStatusReader = {
+    writePaths: [/^\/api\/oil\/rules\/[0-9a-f-]{36}\/(live|enable|disable|reset|delete)$/],
+    operations: OIL_RULE_TRADE_OPERATIONS,
+    read({ operation, requestId }, { subject }) {
+      const prior = selectReceipt(requestId, { action: operation, session: subject });
+      if (!prior) return { state: 'unknown' };
+      const id = String(prior.rule_id), receipt = { acceptedAt: Number(prior.accepted_at), reference: { kind: 'spread-rule', id } };
+      try {
+        const current = find(id);
+        const value = current ? ruleView(current, now()) : operation === 'delete' ? { id, deleted: true } : null;
+        if (value) return { state: 'accepted', receipt, result: { state: 'available', value } };
+      } catch { /* Keep the receipt when settings or business state have become unreadable. */ }
+      return { state: 'accepted', receipt, result: { state: 'unavailable' } };
+    },
+  };
+
   /**
    * Blocked-rule notices not yet handed to the notifier, each keyed once per wait (the notifier sends a key once). Read from
    * each rule's unsent list, not its current wait, so a notice generated before the wait ended is still offered.
@@ -803,6 +882,6 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       writeState.run(JSON.stringify(rule.state), rule.id, rule.revision);
     }
   }
-  return { view, tick, create, update, act, notices, noticeSent, checkHynixRebalance: (venue: Venue, key: string) => checkHynixRebalance(db, venue, key), close: () => db.close() };
+  return { view, tick, create, update, act, tradeRequests, notices, noticeSent, checkHynixRebalance: (venue: Venue, key: string) => checkHynixRebalance(db, venue, key), close: () => db.close() };
 }
 export type OilRules = ReturnType<typeof createOilRules>;

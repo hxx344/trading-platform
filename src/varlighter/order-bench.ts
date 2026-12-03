@@ -3,9 +3,10 @@
 // - 测速前自动记录公共 REST 基线延时与 Entropy 的 userAbstraction 账户模式（统一账户 unifiedAccount vs 标准分账 default/disabled）；
 // - 严格防冲突：共享实盘 VenueTrader 队列、2^46 起独立 clientId 号段、不记入 entropy_cost、禁止同标的活跃持仓并发、$30 硬上限、
 //   意外成交或结果未知立即中止并告警、连续 3 次前置拒绝提前结束且不混入成功分布（L039、L202、L203、L206、L212）。
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { anySignal } from '../any-signal.mjs';
+import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { isOrderBenchRequestId } from '../dex/order-bench-receipt.ts';
 import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
@@ -34,6 +35,7 @@ import type {
 
 export const ORDER_BENCH_RUNTIME_KEY = 'orderBenchRuntime';
 export const ORDER_BENCH_HISTORY_KEY = 'orderBenchHistory';
+const ORDER_BENCH_ACTIVE_KEY = 'orderBenchActive';
 export const ORDER_BENCH_PENDING_KEY = 'orderBenchPending';
 export const ORDER_BENCH_REVIEWED_KEY = 'orderBenchReviewedThrough';
 export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
@@ -325,35 +327,38 @@ function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
 const normalizeBenchSymbol = (venue: OrderBenchVenue, symbol: string): string =>
   venue === 'entropy' && symbol.startsWith('io:') ? symbol.slice(3).toUpperCase() : symbol.toUpperCase();
 
+function readBenchRuns(raw: unknown): OrderBenchRunView[] {
+  if (!Array.isArray(raw)) return [];
+  const list: OrderBenchRunView[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.venue !== 'string' || typeof item.symbol !== 'string') continue;
+    if (!Array.isArray(item.probes) || !isRecord(item.summary)) continue;
+    const probes = item.probes.filter((p): p is OrderBenchProbeView =>
+      isRecord(p) && typeof p.seq === 'number' && typeof p.clientId === 'number' && Number.isFinite(p.totalMs),
+    );
+    const rawCs = isRecord(item.summary.confirmSources) ? item.summary.confirmSources : {};
+    const rawSt = isRecord(item.summary.submitTransports) ? item.summary.submitTransports : {};
+    const summary: OrderBenchSummaryView = {
+      ...(item.summary as unknown as OrderBenchSummaryView),
+      confirmSources: {
+        sync: typeof rawCs.sync === 'number' && Number.isFinite(rawCs.sync) ? rawCs.sync : 0,
+        ws: typeof rawCs.ws === 'number' && Number.isFinite(rawCs.ws) ? rawCs.ws : 0,
+        rest: typeof rawCs.rest === 'number' && Number.isFinite(rawCs.rest) ? rawCs.rest : 0,
+      },
+      submitTransports: {
+        ws: typeof rawSt.ws === 'number' && Number.isFinite(rawSt.ws) ? rawSt.ws : 0,
+        http: typeof rawSt.http === 'number' && Number.isFinite(rawSt.http) ? rawSt.http : 0,
+      },
+    };
+    list.push({ ...(item as unknown as OrderBenchRunView), summary, probes });
+    if (list.length >= ORDER_BENCH_HISTORY_LIMIT) break;
+  }
+  return list;
+}
+
 function loadHistory(store: OrderBenchStore): OrderBenchRunView[] {
   try {
-    const raw = store.state<unknown>(ORDER_BENCH_HISTORY_KEY);
-    if (!Array.isArray(raw)) return [];
-    const list: OrderBenchRunView[] = [];
-    for (const item of raw) {
-      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.venue !== 'string' || typeof item.symbol !== 'string') continue;
-      if (!Array.isArray(item.probes) || !isRecord(item.summary)) continue;
-      const probes = item.probes.filter((p): p is OrderBenchProbeView =>
-        isRecord(p) && typeof p.seq === 'number' && typeof p.clientId === 'number' && Number.isFinite(p.totalMs),
-      );
-      const rawCs = isRecord(item.summary.confirmSources) ? item.summary.confirmSources : {};
-      const rawSt = isRecord(item.summary.submitTransports) ? item.summary.submitTransports : {};
-      const summary: OrderBenchSummaryView = {
-        ...(item.summary as unknown as OrderBenchSummaryView),
-        confirmSources: {
-          sync: typeof rawCs.sync === 'number' && Number.isFinite(rawCs.sync) ? rawCs.sync : 0,
-          ws: typeof rawCs.ws === 'number' && Number.isFinite(rawCs.ws) ? rawCs.ws : 0,
-          rest: typeof rawCs.rest === 'number' && Number.isFinite(rawCs.rest) ? rawCs.rest : 0,
-        },
-        submitTransports: {
-          ws: typeof rawSt.ws === 'number' && Number.isFinite(rawSt.ws) ? rawSt.ws : 0,
-          http: typeof rawSt.http === 'number' && Number.isFinite(rawSt.http) ? rawSt.http : 0,
-        },
-      };
-      list.push({ ...(item as unknown as OrderBenchRunView), summary, probes });
-      if (list.length >= ORDER_BENCH_HISTORY_LIMIT) break;
-    }
-    return list;
+    return readBenchRuns(store.state<unknown>(ORDER_BENCH_HISTORY_KEY));
   } catch {
     return [];
   }
@@ -404,17 +409,17 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     if (store.writeLiveTransaction) store.writeLiveTransaction(commit);
     else commit();
   }
-  function savePending(next: OrderBenchPendingView[]) {
-    durable(ORDER_BENCH_PENDING_KEY, ledger(next), now());
+  function savePending(next: OrderBenchPendingView[], command?: DexCommandWrite, reference = '') {
+    writeDexChange(command, reference, () => durable(ORDER_BENCH_PENDING_KEY, ledger(next), now()));
     pending = next;
   }
-  function settlePending(item: OrderBenchPendingView, detail: string) {
+  function settlePending(item: OrderBenchPendingView, detail: string, command?: DexCommandWrite) {
     const next = pending.filter(p => p.clientId !== item.clientId), at = now();
     const commit = () => {
       durable(ORDER_BENCH_PENDING_KEY, ledger(next), at);
       store.event?.(at, 'order-bench', item.symbol, `${detail}，${VENUE_NAMES[item.venue]} ${item.symbol} 订单 ${item.clientId}，原账户指纹 ${item.accountHash ?? '未保存'}`);
     };
-    together(commit);
+    writeDexChange(command, String(item.clientId), () => together(commit));
     pending = next;
   }
   try {
@@ -490,6 +495,26 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     ledgerProblem = '测速未决记录读取失败，已停止新开仓和测速。请从备份核对并修复记录';
     log(`varlighter: ${ledgerProblem}`);
   }
+  let savedRunProblem: string | null = null;
+  // A started run is never resumed after restart. Its separately journaled probes still require their original checks.
+  try {
+    const saved = store.state<unknown>(ORDER_BENCH_ACTIVE_KEY);
+    if (saved !== null) {
+      const [run] = readBenchRuns(saved);
+      if (!run || run.status !== 'running') throw new Error('测速启动记录无效');
+      const at = now();
+      const aborted: OrderBenchRunView = { ...run, status: 'aborted', finishedAt: at, error: 'DEX 服务重启，测速已中止。请按原单核对待核对测速记录' };
+      const restored = [aborted, ...history.filter(item => item.id !== run.id)].slice(0, ORDER_BENCH_HISTORY_LIMIT);
+      together(() => {
+        durable(ORDER_BENCH_HISTORY_KEY, restored, at);
+        durable(ORDER_BENCH_ACTIVE_KEY, null, at);
+      });
+      history = restored;
+    }
+  } catch {
+    savedRunProblem = '测速历史恢复失败，新测速已暂停。原测速订单仍可逐笔核对';
+    log(`varlighter: ${savedRunProblem}`);
+  }
   let runSeq = 0;
   let activeRun: OrderBenchRunView | null = null;
   let activeStop: AbortController | null = null;
@@ -506,10 +531,18 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     if (benchAlerts.length > MAX_ALERTS) benchAlerts.shift();
   }
 
-  function saveHistory(at: number): void {
+  function saveHistory(at: number, tracked = false): void {
     try {
-      store.setState(ORDER_BENCH_HISTORY_KEY, history, at);
+      if (tracked) {
+        together(() => {
+          durable(ORDER_BENCH_HISTORY_KEY, history, at);
+          durable(ORDER_BENCH_ACTIVE_KEY, null, at);
+        });
+      } else {
+        store.setState(ORDER_BENCH_HISTORY_KEY, history, at);
+      }
     } catch (error) {
+      if (tracked) savedRunProblem = '测速收尾状态未保存，请重启 DEX 后核对原任务';
       log(`varlighter: 下单测速历史保存失败：${scrub(error instanceof Error ? error.message : String(error))}`);
     }
   }
@@ -553,6 +586,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     runStop: AbortController,
     shutdownStop: AbortController,
     accountHash: string,
+    tracked: boolean,
   ): Promise<void> {
     let consecRejected = 0;
     try {
@@ -763,7 +797,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       }
       const saved = cloneRun(run);
       history = [saved, ...history].slice(0, ORDER_BENCH_HISTORY_LIMIT);
-      saveHistory(run.finishedAt);
+      saveHistory(run.finishedAt, tracked);
       try {
         store.event?.(run.finishedAt, 'order-bench', curLabel(run), `下单测速${run.status === 'completed' ? '完成' : run.status === 'stopped' ? '已停止' : '中止'}：成功 ${run.summary.okCount}/${run.probes.length}${run.summary.totalMs ? `，确认 P50 ${run.summary.totalMs.p50} ms` : ''}`);
       } catch { /* 关闭过程中忽略 */ }
@@ -838,7 +872,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       maxCount: ORDER_BENCH_MAX_COUNT,
       maxNotionalUsd: ORDER_BENCH_MAX_NOTIONAL_USD,
       historyLimit: ORDER_BENCH_HISTORY_LIMIT,
-      keysProblem: ledgerProblem ?? (deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据'),
+      keysProblem: ledgerProblem ?? savedRunProblem ?? (deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据'),
       venues,
       active: activeRun ? cloneRun(activeRun) : null,
       history: history.map(cloneRun),
@@ -870,12 +904,13 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     return receipt(requestId, acceptance);
   }
 
-  function start(raw: unknown): OrderBenchStartView {
+  function start(raw: unknown, command?: DexCommandWrite): OrderBenchStartView {
     if (deps.stopped() || stopSignal.aborted) fail(503, 'unavailable', '服务正在停止，不能启动下单测速');
     const keysStore = deps.keys;
     if (!keysStore) fail(503, 'unavailable', '这个服务没有开启实盘下单');
     const req = readOrderBenchRequest(raw);
     const { requestId } = req;
+    if (command && requestId) fail(400, 'invalid_body', '下单测速参数不能再包含一个请求编号');
     const fingerprint = requestId ? createHash('sha256').update(JSON.stringify([req.venue, req.symbol, req.count, req.intervalMs, req.offsetBps, req.note])).digest('hex') : null;
     if (requestId) {
       const prior = readAcceptance(requestId);
@@ -884,6 +919,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         return { ...view(), receipt: receipt(requestId, prior) };
       }
     }
+    if (savedRunProblem) fail(503, 'storage_unavailable', savedRunProblem);
     if (activeRun) fail(409, 'bench_running', '已有下单测速任务正在运行，请等待完成或先停止');
 
     const keysRead = keysStore.read();
@@ -903,7 +939,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     // 启动前先用当前盘口核验一次限价、数量与 $30 硬上限，不合格直接同步拒绝。
     computeProbeOrder(req.venue, market, deps.quote(req.venue, market.symbol), req.offsetBps, t);
 
-    const runId = requestId ? `ob-${requestId}` : `ob-${t.toString(36)}-${++runSeq}`;
+    const runId = requestId ? `ob-${requestId}` : command ? `ob-cmd-${randomUUID()}` : `ob-${t.toString(36)}-${++runSeq}`;
     const cachedMode = req.venue === 'entropy' ? (deps.cachedAccountMode?.() ?? null) : null;
     const run: OrderBenchRunView = {
       id: runId,
@@ -931,7 +967,14 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       probes: [],
     };
     const acceptance = requestId && fingerprint ? { runId, acceptedAt: t, fingerprint } : null;
-    if (requestId && acceptance) durable(receiptKey(requestId), acceptance, t);
+    const tracked = Boolean(command || acceptance);
+    if (tracked) {
+      writeDexChange(command, runId, () => together(() => {
+        durable(ORDER_BENCH_RUNTIME_KEY, { lastClientId }, t);
+        durable(ORDER_BENCH_ACTIVE_KEY, [run], t);
+        if (requestId && acceptance) durable(receiptKey(requestId), acceptance, t);
+      }));
+    }
     const runStop = new AbortController();
     const shutdownStop = new AbortController();
     const onParentAbort = () => {
@@ -947,7 +990,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     activeStopRequested = false;
     try { deps.syncPrivateStreams?.(); } catch { /* 忽略 */ }
 
-    activePromise = executeRun(run, req, market, runStop, shutdownStop, accountHashOf(req.venue, keysRead.keys)!)
+    activePromise = executeRun(run, req, market, runStop, shutdownStop, accountHashOf(req.venue, keysRead.keys)!, tracked)
       .catch(error => {
         log(`varlighter: 下单测速异常退出：${scrub(error instanceof Error ? error.message : String(error))}`);
       })
@@ -960,12 +1003,14 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   }
 
   /** 绑定运行标识停止当前测速（L202），不匹配返回 409。 */
-  function stop(raw: unknown): OrderBenchView {
+  function stop(raw: unknown, command?: DexCommandWrite): OrderBenchView {
     const runId = isRecord(raw) && typeof raw.runId === 'string' ? raw.runId.trim() : '';
     if (!runId) fail(400, 'invalid_body', '停止测速缺少 runId');
     const active = activeRun, stopCtrl = activeStop;
     if (!active || !stopCtrl) fail(409, 'run_mismatch', '当前没有运行中的下单测速任务，请刷新核对');
     if (active.id !== runId) fail(409, 'run_mismatch', '测速任务已切换或已结束，请刷新后再试');
+    // The stop is bound to this run; a restarted DEX already stops it and never schedules another probe.
+    command?.(() => {}, runId);
     activeStopRequested = true;
     stopCtrl.abort();
     return view();
@@ -1002,7 +1047,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   }
 
   const checking = new Set<number>();
-  async function resolveProbe(raw: unknown, manual: boolean): Promise<OrderBenchView> {
+  async function resolveProbe(raw: unknown, manual: boolean, command?: DexCommandWrite): Promise<OrderBenchView> {
     if (ledgerProblem) fail(503, 'storage_unavailable', ledgerProblem);
     if (manual && isRecord(raw) && raw.legacy === true) {
       if (!legacy || raw.firstClientId !== legacy.firstClientId || raw.lastClientId !== legacy.lastClientId || raw.knownHighWater !== legacy.knownHighWater) fail(409, 'order_changed', '旧版测速待核对区间已变化，请刷新');
@@ -1015,7 +1060,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         durable(ORDER_BENCH_PENDING_KEY, pending, at);
         durable(ORDER_BENCH_REVIEWED_KEY, verified, at);
       };
-      together(commit);
+      writeDexChange(command, String(verified), () => together(commit));
       lastClientId = verified; legacy = null;
       const alert = benchAlerts.findIndex(item => item.key === 'orderbench:legacy');
       if (alert !== -1) benchAlerts.splice(alert, 1);
@@ -1028,7 +1073,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     if (manual && raw.confirm !== String(item.clientId)) fail(400, 'confirmation_required', '人工结清需要确认该订单的完整自编号');
     const without = () => pending.filter(p => p.clientId !== item.clientId);
     if (manual) {
-      settlePending(item, '已人工核对并结清');
+      settlePending(item, '已人工核对并结清', command);
       return view();
     }
     const keys = deps.keys?.read().keys;
@@ -1040,9 +1085,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       const result = await deps.trader(item.venue, keys).resolve({ market, side: 'buy', qty: item.qty, limit: item.limit, reduceOnly: false, clientId: item.clientId, verifyIdentity: true }, item.sentAt, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
       if (accountHashOf(item.venue, deps.keys?.read().keys ?? {}) !== item.accountHash) fail(409, 'account_mismatch', '核对期间账户已变化，请重新配置原账户');
       if (result.kind !== 'done' || !(result.filledQty >= 0 && result.filledQty <= item.qty)) fail(409, 'order_unconfirmed', '未取得原订单的明确终态，请继续核对原账户');
-      if (result.filledQty > 0) savePending([...without(), { ...item, status: 'filled', filledQty: Math.max(item.filledQty ?? 0, result.filledQty) }]);
+      if (result.filledQty > 0) savePending([...without(), { ...item, status: 'filled', filledQty: Math.max(item.filledQty ?? 0, result.filledQty) }], command, String(item.clientId));
       else if (item.status === 'filled') fail(409, 'fill_recorded', '已有成交记录，请在交易所处理敞口后人工结清');
-      else settlePending(item, '原订单终态确认零成交');
+      else settlePending(item, '原订单终态确认零成交', command);
       return view();
     } finally { checking.delete(item.clientId); }
   }
@@ -1051,10 +1096,18 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     view,
     start,
     requestStatus,
+    runStatus(id: string) {
+      const run = activeRun?.id === id ? activeRun : history.find(item => item.id === id);
+      return run ? { runId: id, status: run.status } : undefined;
+    },
+    probeStatus(id: string) {
+      const item = pending.find(probe => String(probe.clientId) === id);
+      return item ? { clientId: item.clientId, status: item.status } : undefined;
+    },
     stop,
     clear,
-    reconcile: (raw: unknown) => resolveProbe(raw, false),
-    settle: (raw: unknown) => resolveProbe(raw, true),
+    reconcile: (raw: unknown, command?: DexCommandWrite) => resolveProbe(raw, false, command),
+    settle: (raw: unknown, command?: DexCommandWrite) => resolveProbe(raw, true, command),
     idle,
     activeVenue: (): OrderBenchVenue | null => activeRun?.venue ?? null,
     liveBlock,

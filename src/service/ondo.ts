@@ -3,6 +3,10 @@
 // withdraws a live session's quotes inside the shutdown's drain. With a key it holds the host lock for that key first,
 // so a second process here can neither quote on it nor withdraw this one's quotes as "left over" (docs/ondo.md §3).
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { domainRequest, openDomainRequestJournal, preflightRefusal } from './domain-request-journal.ts';
+import type { TradeRequestResolution } from '../trade-request.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { createOndoMarketMaker, HttpError, type OndoMarketMaker } from '../vendor/ondo/mm.mjs';
 import { ONDO_MARKET, type OndoClient } from '../vendor/ondo/client.mjs';
@@ -19,10 +23,11 @@ export const ONDO_CLOSE_WAIT_MS = 15_000;
 export interface OndoViews {
   state(): unknown;
   save(body: unknown): unknown;
-  start(body: unknown): Promise<unknown>;
-  stop(body: unknown): Promise<unknown>;
-  cleanup(body: unknown): Promise<unknown>;
-  discardRecovery(body: unknown): unknown;
+  start(body: unknown, subject?: string): Promise<unknown>;
+  stop(body: unknown, subject?: string): Promise<unknown>;
+  cleanup(body: unknown, subject?: string): Promise<unknown>;
+  discardRecovery(body: unknown, subject?: string): unknown;
+  tradeRequestStatus(operation: string, requestId: string, subject: string): TradeRequestResolution;
   rewards(windowMin: number | undefined): unknown;
   saveRewards(body: unknown): unknown;
   book(market: string): Promise<unknown>;
@@ -75,11 +80,31 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
   };
   let made: OndoMarketMaker | null = null;
   let mm: OndoMarketMaker, rewards: OndoRewards;
+  let requestDb: DatabaseSync | undefined;
+  let requests: ReturnType<typeof journal> | undefined;
+  function journal() {
+    const db = new DatabaseSync(join(dataDir, 'ondo-mm', 'commands.sqlite'));
+    try {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
+      const authority = openDomainRequestJournal(db);
+      requestDb = db;
+      return authority;
+    } catch (error) { db.close(); throw error; }
+  }
+  const commands = () => requests ??= journal();
+  const notStarted = (id: string) => ({ phase: 'not-started', sessionId: id, live: false });
+  const isStarting = (value: unknown, id: string): boolean => {
+    const result = value as { phase?: unknown; sessionId?: unknown } | null;
+    return result?.phase === 'starting' && result.sessionId === id;
+  };
   try {
     const market = options.marketClient;
     const publicStream: OndoStreamFactory | undefined = market ? feed => remoteOndoStream(market, feed) : undefined;
     mm = made = createOndoMarketMaker({
       dataDir, readCredentials: () => key ?? null, ...(config.initial ? { initialConfig: config.initial } : {}), closeWaitMs: ONDO_CLOSE_WAIT_MS,
+      confirmBeforeDispatch: id => {
+        commands().revise(id, (operation, value) => operation === 'start' && isStarting(value, id) ? notStarted(id) : undefined);
+      },
       createObservationEstimator: quote => {
         const pool = rewards.config();
         return (observation, status, at) => observationEarnings(quote, pool, observation, status, rewards.state(OBSERVATION_WINDOW_MIN).markets, at);
@@ -100,18 +125,116 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
   } catch (error) {
     // Nothing is left behind for a later start in this process: the quoting timer stops and the lock goes.
     void made?.close(0).catch(() => {});
+    requestDb?.close();
     lock?.release();
     throw error;
   }
+
+  try { commands(); }
+  catch (error) { say('warn')({ err: error }, '交易回执库不可用'); }
+  const receiptFailure = (error: unknown) => say('warn')({ err: error }, '无法保存减险操作回执，继续原操作');
+  const refusal = (error: unknown) => error instanceof HttpError ? preflightRefusal(error.status, 'ondo', error.message) : undefined;
+  const reduce = { replay: mm.state, allowWithoutReceipt: true, onStorageError: receiptFailure, refusal };
+  const reductionJournal = () => {
+    try { return commands(); }
+    catch (error) { receiptFailure(error); return undefined; }
+  };
+  const snapshot = (state: ReturnType<typeof mm.state>, id: string) => ({
+    phase: state.sessionId === id ? state.phase : 'stopped', sessionId: id,
+    live: state.sessionId === id && state.live, recovery: state.recovery?.id === id ? state.recovery : null,
+  });
+  const recoveryTarget = (value: unknown): string => {
+    if (typeof value !== 'string' || !/^[\w-]{8,80}$/.test(value)) throw new HttpError(400, '须提供页面所见的遗留会话编号');
+    return value;
+  };
 
   const views: OndoViews = {
     state: () => mm.state(),
     // A live start additionally requires acknowledgement of the venue's account-wide cancellation scope.
     save: body => mm.save(only(body, 'config').config),
-    start: body => mm.start(only(body, 'revision', 'confirmLive', 'confirmAccountWide', 'adoptPositions', 'observeMarkets')),
-    stop: body => mm.stop(only(body ?? {}, 'sessionId', 'live')),
-    cleanup: body => { only(body); return mm.cleanup(); },
-    discardRecovery: body => { only(body); return mm.discardRecovery(); },
+    start(body, subject) {
+      const { requestId, ...input } = only(body, 'revision', 'confirmLive', 'confirmAccountWide', 'adoptPositions', 'observeMarkets', 'requestId');
+      const request = domainRequest(requestId, subject);
+      if (!request) return mm.start(input);
+      return commands().run(request, 'start', [input.revision, input.confirmLive, input.confirmAccountWide, input.adoptPositions ?? false, input.observeMarkets], async editor => {
+        if (mm.state().config.mode !== 'live') throw new HttpError(409, '挂单模式已变化，请刷新后重新确认');
+        let startedId: string | undefined;
+        const result = await mm.start(input, {
+          recordLive(id: string, at: number) {
+            editor!.record({ kind: 'ondo-session', id }, { phase: 'starting', sessionId: id, live: true }, at);
+            startedId = id;
+          },
+        });
+        if (startedId) editor!.record({ kind: 'ondo-session', id: startedId }, snapshot(result, startedId));
+        return result;
+      }, { replay: mm.state, refusal });
+    },
+    stop(body, subject) {
+      const { requestId, ...input } = only(body ?? {}, 'sessionId', 'live', 'requestId');
+      const request = domainRequest(requestId, subject);
+      if (!request) return mm.stop(input);
+      if (input.live !== true || typeof input.sessionId !== 'string') throw new HttpError(400, '须提供页面所见的实盘会话');
+      const id = input.sessionId;
+      const authority = reductionJournal();
+      if (!authority) return mm.stop(input);
+      return authority.run(request, 'stop', [id, true], async editor => {
+        const reference = { kind: 'ondo-session', id };
+        const result = await mm.stop(input, editor && (() => {
+          try { editor.record(reference, { phase: 'stopping', sessionId: id, live: true }); }
+          catch (error) { receiptFailure(error); }
+        }));
+        try { editor?.record(reference, snapshot(result, id)); }
+        catch (error) { receiptFailure(error); }
+        return result;
+      }, reduce);
+    },
+    cleanup(body, subject) {
+      const { requestId, recoveryId } = only(body ?? {}, 'requestId', 'recoveryId');
+      const request = domainRequest(requestId, subject);
+      if (!request) return mm.cleanup();
+      const id = recoveryTarget(recoveryId), reference = { kind: 'ondo-recovery', id };
+      const authority = reductionJournal();
+      if (!authority) return mm.cleanup(id);
+      return authority.run(request, 'cleanup', [id], async editor => {
+        const result = await mm.cleanup(id, editor && (() => {
+          try { editor.record(reference, { phase: 'cleaning', recoveryId: id }); }
+          catch (error) { receiptFailure(error); }
+        }));
+        try { editor?.record(reference, { phase: 'checked', recovery: result.recovery?.id === id ? result.recovery : null }); }
+        catch (error) { receiptFailure(error); }
+        return result;
+      }, reduce);
+    },
+    discardRecovery(body, subject) {
+      const { requestId, recoveryId } = only(body ?? {}, 'requestId', 'recoveryId');
+      const request = domainRequest(requestId, subject);
+      if (!request) return mm.discardRecovery();
+      const id = recoveryTarget(recoveryId), reference = { kind: 'ondo-recovery', id };
+      return commands().run(request, 'recovery-discard', [id], editor => {
+        const result = mm.discardRecovery(id, () => editor!.record(reference, { phase: 'pending', recoveryId: id }));
+        try { editor!.record(reference, { phase: 'discarded', recovery: null }); }
+        catch (error) { say('warn')({ err: error }, '丢弃回执待核对原会话标记'); }
+        return result;
+      }, { replay: mm.state, refusal });
+    },
+    tradeRequestStatus(operation, requestId, subject) {
+      const result = requests?.status(operation, requestId, subject) ?? { state: 'unavailable' as const };
+      if (result.state !== 'accepted') return result;
+      const { id, kind } = result.receipt.reference;
+      if (kind === 'ondo-recovery') {
+        const phase = mm.recoveryOutcome(id);
+        if (phase) return { ...result, result: { state: 'available', value: { phase, recovery: null } } };
+        return result;
+      }
+      const current = mm.state();
+      if (current.recovery?.id === id) return { ...result, result: { state: 'available', value: { phase: 'recovery', sessionId: id, recovery: current.recovery } } };
+      if (current.sessionId === id) return { ...result, result: { state: 'available', value: snapshot(current, id) } };
+      if (operation === 'start' && result.result.state === 'available' && isStarting(result.result.value, id) && mm.beforeDispatchPending(id)) {
+        return { ...result, result: { state: 'available', value: notStarted(id) } };
+      }
+      if (result.result.state === 'available' && ['stopped', 'not-started'].includes((result.result.value as { phase: string }).phase)) return result;
+      return { ...result, result: { state: 'unavailable' } };
+    },
     rewards: windowMin => rewards.state(windowMin),
     saveRewards: body => rewards.save(body),
     book: market => {
@@ -130,7 +253,7 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
   const close = (waitMs?: number) => closing ??= (async () => {
     rewards.close();
     try { await mm.close(waitMs); } catch (error) { log(`Ondo 挂单关闭出错：${error instanceof Error ? error.message : String(error)}`); }
-    finally { lock?.release(); lock = null; }
+    finally { requestDb?.close(); requestDb = undefined; requests = undefined; lock?.release(); lock = null; }
   })();
 
   return {

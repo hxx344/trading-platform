@@ -1,16 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
-import { api } from './api.ts';
+import { useRef, useState } from 'react';
+import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Batches, Progress, sideName } from './PairHistory.tsx';
-import { RequestIds } from './request-ids.ts';
+import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 import { ADL_STATUS, DIRECTION, clock, label, seconds, stamp } from './labels.ts';
 import type { AdlIncident, AdlPairView } from './types.ts';
 
 // The pair's ADL emergency handling, laid out after the workbench's pair-adl-panel.tsx (modules/aster/dashboard,
 // b2fae14): a heading with the settings button, three summary cells, the explanation, then the current incident.
-
-// A restart keeps its request id until an answer arrives.
-const requests = new RequestIds();
 
 function Incident({ incident, onChanged }: { incident: AdlIncident; onChanged: () => void }) {
   const dialog = useDialogGuard();
@@ -19,17 +16,21 @@ function Incident({ incident, onChanged }: { incident: AdlIncident; onChanged: (
   busyRef.current = busy;
   const incidentRef = useRef(incident);
   incidentRef.current = incident;
-  // A restart that took effect (the incident left halted, or its restart count moved) ends the pending request: halting
-  // again later needs a new request, not a replay of the first one.
-  useEffect(() => { if (incident.status !== 'halted') requests.answered(`restart:${incident.id}`); }, [incident.id, incident.status]);
   const restart = async () => {
     if (busyRef.current) return;
     if (!await dialog.confirm('重新开始自动减仓：重置处理时限与批次计数，重新核对现场后继续分批市价减仓。确定？', { title: '重新开始自动减仓', confirmLabel: '确认继续', tone: 'danger' })) return;
     if (!dialog.isAlive() || busyRef.current || incidentRef.current.status !== 'halted') return;
     busyRef.current = true; setBusy(true);
     try {
-      await requests.run(`restart:${incident.id}`, String(incidentRef.current.restarts), requestId => api(`/api/adl/incidents/${encodeURIComponent(incident.id)}/restart`, { body: { requestId } }));
-      if (dialog.isAlive()) onChanged();
+      const answer = await tradeRequests.submit({ slot: `adl-restart:${incident.id}`, label: '重新开始 ADL 减仓', domain: 'aster', operation: 'adl-restart' }, async requestId => {
+        const result = await writeTradeRequest<AdlIncident>(`/api/adl/incidents/${encodeURIComponent(incident.id)}/restart`, { requestId });
+        if (result?.id !== incident.id) throw new Error('应答缺少原 ADL 事件编号');
+        return result;
+      });
+      if (dialog.isAlive()) {
+        if (answer.state === 'recovered') void dialog.alert(tradeAcceptanceText(answer.acceptance), { title: '原请求核对' });
+        onChanged();
+      }
     } catch (error) { if (dialog.isAlive()) void dialog.alert(error instanceof Error ? error.message : String(error), { title: '操作失败', tone: 'error' }); }
     finally { busyRef.current = false; if (dialog.isAlive()) setBusy(false); }
   };

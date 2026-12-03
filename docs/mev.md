@@ -244,6 +244,8 @@
 
 引擎没在运行时，引擎的接口（settings、live、tokens）返回 503 `unavailable`；由配置文件管理时四个启用接口返回 409 `managed`。写接口沿用全站的登录与 `x-pa-executor` 检查。只读 MCP 未接入本模块。
 
+[统一回执查询](trade-requests.md) 使用 `mev` 域和 `live-start`、`live-stop`、`deploy` 操作名。开始、停止实盘和部署接收原 `requestId`，带编号停止同时提交页面所见的 `liveSession`。回执归 executor 的 `mev.sqlite`，新版页面使用 v1 写别名，旧客户端照常提交无编号操作。带原号部署先在 `mev-wallet.json` 保存待派发的原 nonce 和签名哈希，记录受理并保存活动部署后再发给节点。节点收下或明确拒收的答复按原编号各自保存，SQLite 或钱包恢复写入失败时从已落盘的一侧补齐。掉答继续按原哈希核对，每笔规范链回执只证明对应哈希，同一 CREATE 地址的代码用于核验合约。钱包、RPC、风控以及代币继续用原管理路径。
+
 本地预览：`pnpm build:web` 后 `node scripts/dev-mev.ts`（替身节点，不联网，热钱包私钥启动时随机生成）；加 `--setup` 从还没启用开始看启用向导，用脚本打印的公开测试私钥。
 
 ## 6 启用（账户持有人本人做）

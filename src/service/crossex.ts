@@ -11,13 +11,14 @@ import { holdAccountLocks } from '../live/setup.ts';
 import type { FetchLike } from '../live/http.ts';
 import { describe, type LiveCredentials } from '../live/values.ts';
 import { openCrossexStore, type CrossexStore } from '../crossex/store.ts';
+import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import type { CrossExFilter } from '../vendor/perpetual-crossex-service.mjs';
 import { createDisplayDepth, type DepthReader } from '../vendor/crossex/display-depth.ts';
 import { loadDepth, loadManualDepth } from '../vendor/crossex/clients.mjs';
 import { AppError } from '../vendor/crossex/model.mjs';
 import { createGateClient, type GateClientOptions } from '../vendor/crossex/live-client.mjs';
 import { createMarket, type CrossexMarket } from '../vendor/crossex/market.mjs';
-import { createLiveRuntime, type CrossexLiveRuntime } from '../vendor/crossex/live-runtime.mjs';
+import { createLiveRuntime, type CrossexCommandEvidence, type CrossexLiveRuntime, type CrossexRequestSession } from '../vendor/crossex/live-runtime.mjs';
 import { createTerminalMarket, type CrossexTerminalMarket, type TerminalCandleRequest } from '../vendor/crossex/terminal-market.mjs';
 import { limitProblem, type CrossexServiceConfig } from './crossex-config.ts';
 import type { MarketClient } from '../market/ipc.ts';
@@ -430,7 +431,9 @@ export interface CrossexFailure { status: number; body: { code: string; message:
  */
 export function crossexFailure(error: unknown): CrossexFailure {
   const notSubmitted = error !== null && typeof error === 'object' && (error as { requestStatus?: unknown }).requestStatus === 'not_submitted';
-  const code = notSubmitted ? 'not_submitted' : 'crossex', extra = notSubmitted ? { requestStatus: 'not_submitted' } : {};
+  const conflict = error instanceof AppError && (error as { code?: string }).code === TRADE_REQUEST_CONFLICT_CODE;
+  const code = notSubmitted ? 'not_submitted' : conflict ? TRADE_REQUEST_CONFLICT_CODE : 'crossex';
+  const extra = notSubmitted ? { requestStatus: 'not_submitted' } : {};
   if (error instanceof AppError) {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 400;
     return { status, body: { code, message: error.message, ...extra }, internal: false };
@@ -448,9 +451,10 @@ export interface CrossexViews {
   market(symbol: string | null, interval: string, options?: TerminalCandleRequest): Promise<unknown>;
   preview(body: unknown): Promise<unknown>;
   openCapacity(body: unknown): Promise<unknown>;
-  confirm(body: unknown): Promise<unknown>;
-  cancel(body: unknown): Promise<unknown>;
-  request(id: string): Promise<unknown>;
+  confirm(body: unknown, scope?: CrossexRequestSession): Promise<unknown>;
+  cancel(body: unknown, scope?: CrossexRequestSession): Promise<unknown>;
+  request(id: string, session?: string): Promise<unknown>;
+  commandEvidence?(id: string, session: string): CrossexCommandEvidence | null;
   failure(error: unknown): CrossexFailure;
 }
 
@@ -459,8 +463,11 @@ export function crossexViews(runtime: CrossexRuntime): CrossexViews {
   const limits = () => ({ ...config.limits });
   // The lock watch may replace runtime.live: every call reads the current one.
   const live = { view: (options?: Record<string, unknown>) => runtime.live.view(options), connectionView: () => runtime.live.connectionView(), refresh: (options?: { includeView?: boolean }) => runtime.live.refresh(options),
-    preview: (body: unknown) => runtime.live.preview(body), openCapacity: (body: unknown) => runtime.live.openCapacity(body), confirm: (body: unknown) => runtime.live.confirm(body),
-    cancel: (body: unknown) => runtime.live.cancel(body), requestStatus: (id: unknown) => runtime.live.requestStatus(id) };
+    preview: (body: unknown) => runtime.live.preview(body), openCapacity: (body: unknown) => runtime.live.openCapacity(body),
+    confirm: (body: unknown, scope?: CrossexRequestSession) => runtime.live.confirm(body, scope),
+    cancel: (body: unknown, scope?: CrossexRequestSession) => runtime.live.cancel(body, scope),
+    requestStatus: (id: unknown, session?: string) => runtime.live.requestStatus(id, session),
+    commandEvidence: (id: string, session: string) => runtime.live.commandEvidence(id, session) };
   return {
     state: (opportunities, funding, history = true) => ({ ...live.view({ includeOpportunities: opportunities, ...(funding ? { includeFundingOpportunities: true } : {}), ...(history ? {} : { includeHistory: false }) }), limits: limits() }),
     bootstrap: () => ({ now: Date.now(), config: market.config(), connection: live.connectionView(), limits: limits() }),
@@ -476,9 +483,10 @@ export function crossexViews(runtime: CrossexRuntime): CrossexViews {
     market: (symbol, interval, options) => terminal.read(symbol, interval, options),
     preview: body => live.preview(body),
     openCapacity: body => live.openCapacity(body),
-    confirm: body => live.confirm(body),
-    cancel: body => live.cancel(body),
-    request: id => live.requestStatus(id),
+    confirm: (body, scope) => live.confirm(body, scope),
+    cancel: (body, scope) => live.cancel(body, scope),
+    request: (id, session) => live.requestStatus(id, session),
+    commandEvidence: (id, session) => live.commandEvidence(id, session),
     failure: crossexFailure,
   };
 }
@@ -534,13 +542,13 @@ export function createCrossexSupervisor(config: CrossexServiceConfig, credential
       } finally { attempt = null; }
     })();
   };
-  const unavailable = (write: boolean): AppError => {
+  const unavailable = (legacyWrite: boolean): AppError => {
     const error = new AppError(`CrossEx 未启动：${problem ? START_REASONS[problem.reason] : '正在启动'}（${every}）`, 503);
-    // Nothing was sent: the page may treat a confirm or cancel as not submitted.
-    if (write) error.requestStatus = 'not_submitted';
+    // Keep the old write response. A previous v1 attempt may have a receipt we cannot read yet.
+    if (legacyWrite) error.requestStatus = 'not_submitted';
     return error;
   };
-  const current = (write = false): CrossexViews => { if (!views) throw unavailable(write); return views; };
+  const current = (legacyWrite = false): CrossexViews => { if (!views) throw unavailable(legacyWrite); return views; };
   return {
     start,
     runtime: () => runtime,
@@ -554,9 +562,10 @@ export function createCrossexSupervisor(config: CrossexServiceConfig, credential
       market: async (symbol, interval, options) => current().market(symbol, interval, options),
       preview: async body => current().preview(body),
       openCapacity: async body => current().openCapacity(body),
-      confirm: async body => current(true).confirm(body),
-      cancel: async body => current(true).cancel(body),
-      request: async id => current().request(id),
+      confirm: async (body, scope) => current(!scope?.numbered).confirm(body, scope),
+      cancel: async (body, scope) => current(!scope?.numbered).cancel(body, scope),
+      request: async (id, session) => current().request(id, session),
+      commandEvidence: (id, session) => current().commandEvidence?.(id, session) ?? null,
       failure: crossexFailure,
     },
     summaryLine: () => runtime ? crossexSummaryLine(runtime) : `CrossEx：未启动（${problem ? START_REASONS[problem.reason] : '正在启动'}，${every}）`,

@@ -53,7 +53,6 @@ export function createFundingRankingData({ feed, directory, now = Date.now, log 
       if (last && at >= last.generatedAt && at - last.generatedAt <= CHECKPOINT_MAX_AGE_MS) return { ...last, status: 'snapshot' };
       return current;
     },
-    stream() { throw new MarketError('未知公开行情订阅', 404); },
     close() { closed = true; release(); },
   };
 }

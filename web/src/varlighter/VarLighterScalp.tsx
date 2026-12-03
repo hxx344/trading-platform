@@ -3,7 +3,7 @@
 // - 实时展示 Entropy 账户余额、在途/卡住持仓（平仓 / DISMISS 人工结清）、分标的盈亏汇总、成交历史与全链路下单延时/滑点遥测。
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, LoaderCircle, RotateCcw, Save, SlidersHorizontal, Zap } from 'lucide-react';
-import { api } from '../api.ts';
+import { dexCommand } from './dex-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -152,7 +152,7 @@ export function VarLighterScalp({
     void write.run(
       'save',
       async () => {
-        const saved = await api<ScalpLiveConfig>(`${SCALP_PATH}/config`, { body: confirmedConfig, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS });
+        const saved = await dexCommand<ScalpLiveConfig>('scalp-config', confirmedConfig, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await Promise.all([live.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
         return saved;
       },
@@ -178,7 +178,7 @@ export function VarLighterScalp({
     void opWrite.run(
       `close:${posId}`,
       async () => {
-        const res = await api(`${SCALP_PATH}/close`, { body: { id: posId } });
+        const res = await dexCommand('scalp-close', { id: posId });
         await live.refresh().catch(() => {});
         return res;
       },
@@ -194,7 +194,7 @@ export function VarLighterScalp({
     void opWrite.run(
       `dismiss:${posId}`,
       async () => {
-        const res = await api(`${SCALP_PATH}/dismiss`, { body: { id: posId, confirm: 'DISMISS' } });
+        const res = await dexCommand('scalp-dismiss', { id: posId, confirm: 'DISMISS' });
         await live.refresh().catch(() => {});
         return res;
       },
@@ -212,7 +212,7 @@ export function VarLighterScalp({
     void opWrite.run(
       'resume',
       async () => {
-        const res = await api(`${SCALP_PATH}/resume`, { body: {} });
+        const res = await dexCommand('scalp-resume', {});
         await live.refresh().catch(() => {});
         return res;
       },

@@ -1,11 +1,12 @@
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
-import { createExecutorServer } from './executor-http-fixture.ts';
+import { createExecutorServer, sessionCookieName } from './executor-http-fixture.ts';
 import { bybitPermissionProblem } from '../src/live/permissions.ts';
 import { createOptionsClient } from '../src/options/client.ts';
 import { createOptionsEngine, isoWeek, MISSING_SETTLE_MAX_AGE_MS, type AutoOpenSettings, type OptionsEngine, type OptionsState, type TaskStatus } from '../src/options/engine.ts';
@@ -15,6 +16,11 @@ import { DEFAULT_ESTIMATES, type StrategyMode } from '../src/options/strategy.ts
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 import { optionsSummary, parseOptionsConfig } from '../src/service/options-config.ts';
 import { optionsViews, preflightOptions } from '../src/service/options.ts';
+import { optionsTradeRequests } from '../src/options/module-http.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { executorSessionId, openSessionStore } from '../src/sessions.ts';
+import type { TradeRequestStatus } from '../src/trade-request.ts';
+import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
 
@@ -60,6 +66,12 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
   return { plan, started };
 }
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
+
+function optionReceiptRoutes(options: ReturnType<typeof optionsViews>) {
+  const tradeRequests = { options: optionsTradeRequests(options) };
+  // The domain worktree mounts the reader directly; the combined executor takes it through its common routes.
+  return { tradeRequests, moduleHttp: registerModuleHttp([tradeRequestStatusHttp(tradeRequests)]) };
+}
 
 test('期权：铁鹰开仓四腿全部成交，跟踪数量、成交明细与飞书消息齐全，同一请求编号幂等', async () => {
   const s = setup();
@@ -557,6 +569,44 @@ test('期权定时开仓：页面开关覆盖配置并在重启后保留；关�
   } finally { s.dispose(); }
 });
 
+test('期权定时开仓：主状态写入失败时原号确认停发，当前窗口跨重启也无场所委托', async () => {
+  const s = setup({ base: OPENING(5_000), autoOpen: AUTO(false) });
+  const subject = 'schedule-owner', request = { requestId: 'scheduled-stop_001', enabled: false };
+  const db = new DatabaseSync(join(s.dir, 'options.sqlite'));
+  try {
+    const views = optionsViews(s.engine);
+    await views.autoOpen({ requestId: 'scheduled-start_001', enabled: true }, subject);
+    db.exec("CREATE TRIGGER fail_schedule_native BEFORE UPDATE ON state WHEN json_extract(NEW.json, '$.schedule.enabled')=0 BEGIN SELECT RAISE(ABORT, 'schedule state unavailable'); END");
+    await assert.rejects(Promise.resolve(views.autoOpen(request, subject)), /schedule state unavailable/);
+    assert.equal(s.engine.stateView().schedule.enabled, false);
+    assert.equal((s.store.load() as OptionsState).schedule.enabled, true);
+    const receipt = views.tradeRequestStatus('auto-open', request.requestId, subject);
+    assert.ok(receipt.state === 'accepted' && receipt.result.state === 'available');
+    assert.equal((receipt.result.value as { enabled: boolean }).enabled, false);
+    assert.deepEqual(views.tradeRequestStatus('auto-open', request.requestId, 'other-session'), { state: 'unknown' });
+
+    const reopenedStore = openOptionsStore(join(s.dir, 'options.sqlite'));
+    try {
+      const restarted = s.make(reopenedStore), restartedViews = optionsViews(restarted);
+      assert.equal(restarted.stateView().schedule.inWindow, true);
+      assert.equal(restarted.stateView().schedule.enabled, false);
+      await restarted.autoOpenTick();
+      assert.equal(s.fake.creates, 0);
+      db.exec('DROP TRIGGER fail_schedule_native');
+      await restarted.autoOpenTick();
+      assert.equal((reopenedStore.load() as OptionsState).schedule.enabled, false);
+      const reloaded = s.make(reopenedStore), reloadedViews = optionsViews(reloaded);
+      await reloaded.autoOpenTick();
+      assert.deepEqual(reloaded.state().tasks, {});
+      assert.equal(s.fake.creates, 0);
+      await reloadedViews.autoOpen({ requestId: 'scheduled-enable_002', enabled: true }, subject);
+      await restartedViews.autoOpen(request, subject);
+      await reloadedViews.autoOpen(request, subject);
+      assert.equal(reloaded.stateView().schedule.enabled, true, '原停发号不能覆盖新的明确开启');
+    } finally { reopenedStore.close(); }
+  } finally { db.close(); s.dispose(); }
+});
+
 test('期权定时开仓：准备计划或受理前关掉开关，迟到的读取不会占用本周名额', async () => {
   for (const [path, reopen] of [['/v5/market/tickers', false], ['/v5/asset/portfolio-margin', true]] as const) {
     const s = setup({ base: OPENING(1_000), autoOpen: AUTO(true) });
@@ -651,6 +701,49 @@ test('期权：执行中停止，挂单全部撤销，任务为已停止', async
     assert.ok([...s.fake.orders.values()].every(order => order.status === 'Cancelled' && order.side === 'Buy'));
     assert.deepEqual(s.engine.state().tracked.sizes, {});
   } finally { s.dispose(); }
+});
+
+test('期权回执库损坏或拒绝写入时仍能停任务和关定时开仓，已知同号冲突仍拒绝', async () => {
+  const s = setup({ fill: 'rest', orderTimeoutMs: 30_000 });
+  const journal = new DatabaseSync(join(s.dir, 'options.sqlite'));
+  const owner = 'options-session', on = { requestId: 'schedule_original', enabled: true };
+  const off = { requestId: 'schedule_stop_001', enabled: false }, stopId = 'task_stop_fallback';
+  try {
+    const views = optionsViews(s.engine);
+    await views.autoOpen(on, owner);
+    const corrupted = { requestId: 'schedule_corrupted', enabled: false };
+    await views.autoOpen(corrupted, owner);
+    await views.autoOpen({ ...on, requestId: 'schedule_enable_002' }, owner);
+    journal.prepare('UPDATE domain_trade_requests SET accepted = ? WHERE id = ?').run('{', corrupted.requestId);
+    await assert.rejects(Promise.resolve(views.autoOpen(corrupted, 'another-session')), refused('request_reused'));
+    assert.equal(s.engine.stateView().schedule.enabled, true);
+    await views.autoOpen(corrupted, owner);
+    assert.equal(s.engine.stateView().schedule.enabled, false);
+    await views.autoOpen({ ...on, requestId: 'schedule_enable_003' }, owner);
+
+    const { started } = await open(s);
+    await until(() => s.fake.orders.size === 2);
+    journal.exec("CREATE TRIGGER fail_receipt_insert BEFORE INSERT ON domain_trade_requests BEGIN SELECT RAISE(ABORT, 'receipt store full'); END");
+    await assert.rejects(Promise.resolve(views.autoOpen({ ...on, enabled: false }, owner)), refused('request_reused'));
+    assert.equal(s.engine.stateView().schedule.enabled, true);
+    await assert.rejects(Promise.resolve(views.autoOpen({ ...on, requestId: 'schedule_blocked_001' }, owner)), /receipt store full/);
+    const stopped = await views.stop(started.taskId, { requestId: stopId }, owner);
+    assert.equal(stopped.status, 'stopping');
+    await views.autoOpen(off, owner);
+    await finished(s, started.taskId);
+    assert.ok([...s.fake.orders.values()].every(order => order.status === 'Cancelled'));
+    assert.deepEqual(views.tradeRequestStatus('task-stop', stopId, owner), { state: 'unknown' });
+
+    journal.exec('DROP TRIGGER fail_receipt_insert');
+    s.store.close();
+    const persisted = openOptionsStore(join(s.dir, 'options.sqlite'));
+    try {
+      const reopened = s.make(persisted);
+      assert.equal(reopened.stateView().schedule.enabled, false);
+      assert.deepEqual(reopened.tradeRequestStatus('auto-open', off.requestId, owner), { state: 'unknown' });
+      assert.equal(reopened.state().tasks[started.taskId]!.status, 'stopped');
+    } finally { persisted.close(); }
+  } finally { journal.close(); s.dispose(); }
 });
 
 test('期权：净价限制突破后不再下单、已挂单撤销，任务失败并标记净价超限', async () => {
@@ -1145,7 +1238,11 @@ test('期权：接口未配置时 404；配置后可读状态、校验请求体�
   const s = setup();
   const h = createHarness();
   bindAccounts(h.ex);
-  const servers = [createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001' }), createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001', views: { options: optionsViews(s.engine) } })];
+  const options = optionsViews(s.engine);
+  const servers = [
+    createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001' }),
+    createExecutorServer({ executor: h.ex, accessToken: 'options-token-0001', session: 'options-session-0001', views: { options }, ...optionReceiptRoutes(options) }),
+  ];
   try {
     const [plain, wired] = await Promise.all(servers.map(async server => {
       await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1166,9 +1263,23 @@ test('期权：接口未配置时 404；配置后可读状态、校验请求体�
     assert.equal((await get(wired!, '/api/options/unknown')).status, 404);
     assert.equal((await post(wired!, '/api/options/auto-open', { enabled: 'yes' })).status, 400);
     assert.equal((await post(wired!, '/api/options/auto-open', { enabled: true, extra: 1 })).status, 400);
-    const switched = await post(wired!, '/api/options/auto-open', { enabled: true });
+    const requestId = 'old_http_toggle';
+    const switched = await post(wired!, '/api/options/auto-open', { enabled: true, requestId });
     assert.equal(switched.status, 200);
     assert.deepEqual(((await switched.json()) as { enabled: boolean; source: string }), { ...(s.engine.stateView().schedule), enabled: true, source: 'page' });
+    const reused = await post(wired!, '/api/options/auto-open', { enabled: false, requestId });
+    assert.equal(reused.status, 409);
+    assert.equal((await reused.json() as { code: string }).code, 'request_reused');
+    const refusal = { requestId: 'old_http_refusal', planId: '0'.repeat(32), confirmLive: true };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const refusedWrite = await post(wired!, '/api/options/tasks', refusal);
+      assert.equal(refusedWrite.status, 409);
+      assert.equal((await refusedWrite.json() as { code: string }).code, 'plan_missing');
+    }
+    const lookup = (operation: string, id: string) => get(wired!, `/api/trade-requests/v1/status?domain=options&operation=${operation}&requestId=${id}`);
+    assert.equal((await (await lookup('auto-open', requestId)).json() as { state: string }).state, 'accepted');
+    const rejected = await (await lookup('task-start', refusal.requestId)).json() as { state: string; code: string };
+    assert.deepEqual([rejected.state, rejected.code], ['rejected', 'precondition_failed']);
     // 组合询价 (G2c): bodies are checked before the engine; the read answers without an RFQ.
     assert.equal((await post(wired!, '/api/options/rfq', { requestId: 'req-rfq-0001', confirmLive: true, extra: 1 })).status, 400);
     assert.equal((await post(wired!, '/api/options/rfq', { requestId: 'x', confirmLive: true })).status, 400);
@@ -1199,6 +1310,243 @@ async function activeRfq(s: Setup) {
   assert.equal(created.status, 'Active');
   return created.rfqId!;
 }
+
+test('统一查询保留期权非 UUID 原号，并在询价换代和重启后保留原撤单证据', async () => {
+  const s = setup();
+  const original = 'options_owner', another = 'another_session';
+  const create = { requestId: 'rfq-legacy_001', confirmLive: true };
+  let store: OptionsStore | undefined;
+  let views = optionsViews(s.engine);
+  const status = (operation: string, requestId: string, subject = original) => optionsTradeRequests(views).read(
+    { domain: 'options', operation, requestId }, { subject, signal: new AbortController().signal },
+  );
+  let creates = 0, cancels = 0;
+  s.hooks.reply = (url) => {
+    if (url.pathname === '/v5/rfq/create-rfq') creates++;
+    if (url.pathname === '/v5/rfq/cancel-rfq') cancels++;
+    return undefined;
+  };
+  try {
+    const opened = await views.rfqCreate(create, original);
+    assert.equal(opened.status, 'Active');
+    assert.equal((await status('rfq-create', create.requestId)).state, 'accepted');
+    assert.deepEqual(await status('rfq-create', create.requestId, another), { state: 'unknown' });
+    await assert.rejects(views.rfqCreate(create, another), refused('request_reused'));
+    await views.rfqCreate(create, original);
+    assert.equal(creates, 1);
+
+    s.fake.rfqWrite = 'lost';
+    const cancel = { requestId: 'rfq-cancel_001', rfqId: opened.rfqId };
+    await views.rfqCancel(cancel, original);
+    await views.rfqCancel(cancel, original);
+    const sameRfq = { ...cancel, requestId: 'rfq-alias_001' };
+    await views.rfqCancel(sameRfq, original);
+    assert.equal((await status('rfq-cancel', sameRfq.requestId)).state, 'accepted');
+    assert.equal(cancels, 1);
+    const journal = new DatabaseSync(join(s.dir, 'options.sqlite'));
+    try {
+      journal.exec("CREATE TRIGGER fail_rfq_evidence BEFORE UPDATE ON rfq_evidence WHEN json_extract(NEW.json, '$.status')='Canceled' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); END");
+      await s.engine.rfqTick();
+      const pending = await status('rfq-cancel', cancel.requestId);
+      assert.equal(pending.state === 'accepted' && pending.result.state === 'available' && (pending.result.value as { status: string }).status, 'CancelUnknown');
+      journal.exec('DROP TRIGGER fail_rfq_evidence');
+      await s.engine.rfqTick();
+    } finally { journal.close(); }
+    s.fake.rfqWrite = 'ok';
+    const replaced = await views.rfqCreate({ ...create, requestId: 'rfq-replace_001' }, original);
+    assert.notEqual(replaced.rfqId, opened.rfqId);
+    s.fake.rfqWrite = 'dropped';
+    const expired = { ...cancel, requestId: 'rfq-expire_cancel1', rfqId: replaced.rfqId };
+    await views.rfqCancel(expired, original);
+    s.fake.rfq!.status = 'Expired';
+    await s.engine.rfqTick();
+    s.fake.rfqWrite = 'ok';
+    await views.rfqCreate({ ...create, requestId: 'rfq-replace_002' }, original);
+
+    s.store.close();
+    store = openOptionsStore(join(s.dir, 'options.sqlite'));
+    views = optionsViews(s.make(store));
+    const resolved = await status('rfq-cancel', cancel.requestId);
+    assert.equal(resolved.state, 'accepted');
+    assert.deepEqual(resolved.state === 'accepted' && resolved.result.state === 'available'
+      ? (resolved.result.value as { status: string }).status : undefined, 'Canceled');
+    assert.deepEqual(await status('rfq-cancel', cancel.requestId, another), { state: 'unknown' });
+    const expiredResult = await status('rfq-cancel', expired.requestId);
+    assert.equal(expiredResult.state === 'accepted' && expiredResult.result.state === 'available'
+      ? (expiredResult.result.value as { status: string }).status : undefined, 'Expired');
+    await views.rfqCancel(cancel, original);
+    await views.rfqCancel(expired, original);
+    assert.equal(cancels, 2);
+  } finally { store?.close(); s.dispose(); }
+});
+
+test('期权统一查询：报价派发前的回执写入失败不会留下虚假执行或基线', async () => {
+  const s = setup();
+  const subject = 'options_owner', requestId = 'rfq-preflight_execute_001';
+  const journal = new DatabaseSync(join(s.dir, 'options.sqlite'));
+  try {
+    const rfqId = await activeRfq(s), quoteId = s.fake.addQuote();
+    const prior = structuredClone(s.engine.state().rfq);
+    const baseline = s.engine.state().pmBaseline;
+    let attempts = 0;
+    s.hooks.reply = url => {
+      if (url.pathname === '/v5/rfq/execute-quote') attempts++;
+      return undefined;
+    };
+    journal.exec("CREATE TRIGGER fail_first_quote_receipt BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='rfq-execute' BEGIN SELECT RAISE(ABORT, 'initial quote receipt failed'); END");
+    await assert.rejects(optionsViews(s.engine).rfqExecute({ rfqId, quoteId, requestId, confirmLive: true }, subject), /initial quote receipt failed/);
+    assert.equal(attempts, 0);
+    assert.deepEqual(s.engine.state().rfq, prior);
+    assert.deepEqual(s.engine.state().pmBaseline, baseline);
+    journal.exec('DROP TRIGGER fail_first_quote_receipt');
+    await s.engine.rfqTick();
+    const reopened = s.make(s.store);
+    assert.equal(reopened.state().rfq?.status, 'Active');
+    assert.equal(reopened.state().rfq?.selectedQuoteId, null);
+    assert.deepEqual(reopened.tradeRequestStatus('rfq-execute', requestId, subject), { state: 'unknown' });
+  } finally { journal.close(); s.dispose(); }
+});
+
+test('期权统一查询：末回执写入失败后，后续报价不会覆盖原选中报价的明确拒绝', async () => {
+  const s = setup();
+  const subject = 'options_owner', requestId = 'rfq-original_execute_001', nextId = 'rfq-original_execute_002';
+  const journal = new DatabaseSync(join(s.dir, 'options.sqlite'));
+  try {
+    const rfqId = await activeRfq(s);
+    const quoteId = s.fake.addQuote({ quoteId: 'first' }), nextQuote = s.fake.addQuote({ quoteId: 'second' });
+    const request = { rfqId, quoteId, requestId, confirmLive: true };
+    const views = optionsViews(s.engine);
+    let attempts = 0;
+    s.hooks.reply = url => {
+      if (url.pathname === '/v5/rfq/execute-quote') attempts++;
+      return undefined;
+    };
+    journal.exec("CREATE TRIGGER fail_last_quote_receipt BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='rfq-execute' AND json_extract(NEW.accepted, '$.value.status')='Active' BEGIN SELECT RAISE(ABORT, 'final quote receipt failed'); END");
+    s.fake.rfqWrite = 'refused';
+    const answer = await views.rfqExecute(request, subject);
+    assert.equal(answer.status, 'Active');
+    assert.match(answer.error!, /执行被拒绝/);
+    s.fake.rfqWrite = 'ok'; s.fake.executeOutcome = 'pending';
+    await views.rfqExecute({ ...request, quoteId: nextQuote, requestId: nextId }, subject);
+    assert.equal(attempts, 2);
+    const reopened = s.make(s.store);
+    const result = reopened.tradeRequestStatus('rfq-execute', requestId, subject);
+    assert.ok(result.state === 'accepted' && result.result.state === 'available');
+    assert.equal((result.result.value as { quoteId: string }).quoteId, quoteId);
+    assert.equal((result.result.value as { status: string }).status, 'Active');
+    assert.match((result.result.value as { error: string }).error, /执行被拒绝/);
+    assert.deepEqual(reopened.tradeRequestStatus('rfq-execute', requestId, 'another_session'), { state: 'unknown' });
+    const next = reopened.tradeRequestStatus('rfq-execute', nextId, subject);
+    assert.ok(next.state === 'accepted' && next.result.state === 'available');
+    assert.equal((next.result.value as { quoteId: string }).quoteId, nextQuote);
+  } finally { journal.close(); s.dispose(); }
+});
+
+test('期权统一查询：撤单派发前写入失败恢复 Active，每次实际撤单保留各自的历史结果', async () => {
+  const s = setup();
+  const subject = 'options_owner', initialId = 'rfq-cancel_prefailure', rejectedId = 'rfq-cancel_rejected', sentId = 'rfq-cancel_dispatched';
+  const db = new DatabaseSync(join(s.dir, 'options.sqlite'));
+  try {
+    const rfqId = await activeRfq(s), views = optionsViews(s.engine);
+    db.exec("CREATE TRIGGER fail_cancel_prepare BEFORE UPDATE ON rfq_evidence WHEN json_extract(NEW.json, '$.status')='CancelUnknown' BEGIN SELECT RAISE(ABORT, 'cancel prepare failed'); END");
+    await assert.rejects(views.rfqCancel({ rfqId, requestId: initialId }, subject), /cancel prepare failed/);
+    db.exec('DROP TRIGGER fail_cancel_prepare');
+    await s.engine.rfqTick();
+    assert.equal(s.engine.state().rfq?.status, 'Active');
+    assert.equal(s.make(s.store).state().rfq?.status, 'Active');
+    assert.equal(s.fake.calls.filter(call => call.path === '/v5/rfq/cancel-rfq').length, 0);
+    assert.deepEqual(views.tradeRequestStatus('rfq-cancel', initialId, subject), { state: 'unknown' });
+
+    db.exec("CREATE TRIGGER fail_cancel_finish BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='rfq-cancel' AND json_extract(NEW.accepted, '$.value.status')='Active' BEGIN SELECT RAISE(ABORT, 'cancel final receipt failed'); END");
+    s.fake.rfqWrite = 'refused';
+    assert.match((await views.rfqCancel({ rfqId, requestId: rejectedId }, subject)).error!, /取消被拒绝/);
+    s.fake.rfqWrite = 'ok';
+    await views.rfqCancel({ rfqId, requestId: sentId }, subject);
+    await s.engine.rfqTick();
+    const reopened = s.make(s.store);
+    const result = (requestId: string) => {
+      const value = reopened.tradeRequestStatus('rfq-cancel', requestId, subject);
+      assert.ok(value.state === 'accepted' && value.result.state === 'available');
+      return value.result.value as { status: string; error: string };
+    };
+    assert.equal(result(rejectedId).status, 'Active');
+    assert.match(result(rejectedId).error, /取消被拒绝/);
+    assert.equal(result(sentId).status, 'Canceled');
+    assert.equal(s.fake.calls.filter(call => call.path === '/v5/rfq/cancel-rfq').length, 2);
+  } finally { db.close(); s.dispose(); }
+});
+
+test('期权统一查询：主回执写入失败时原撤单仍在原库按编号和会话恢复', async t => {
+  for (const write of ['INSERT', 'UPDATE'] as const) {
+    await t.test(write, async () => {
+      const s = setup(), h = createHarness();
+      bindAccounts(h.ex);
+      const file = join(s.dir, 'options.sqlite'), db = new DatabaseSync(file);
+      const cookie = 'option-cancel-owner', another = 'option-cancel-other';
+      const subject = executorSessionId(cookie), requestId = 'rfq-cancel_original_no_journal';
+      let reopened: OptionsStore | undefined, server: ReturnType<typeof createExecutorServer> | undefined;
+      try {
+        const rfqId = await activeRfq(s), writeRequest = { requestId, rfqId };
+        db.exec(`CREATE TRIGGER fail_cancel_receipt BEFORE ${write} ON domain_trade_requests
+          WHEN NEW.operation = 'rfq-cancel' BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END`);
+        s.fake.rfqWrite = 'lost';
+        assert.equal((await optionsViews(s.engine).rfqCancel(writeRequest, subject)).status, 'CancelUnknown');
+        const writes = () => s.fake.calls.filter(call => call.path === '/v5/rfq/cancel-rfq').length;
+        assert.equal(writes(), 1);
+        const row = db.prepare('SELECT accepted FROM domain_trade_requests WHERE id = ?').get(requestId);
+        assert.equal(row?.accepted, write === 'INSERT' ? undefined : null);
+
+        s.store.close();
+        reopened = openOptionsStore(file);
+        const engine = s.make(reopened), options = optionsViews(engine);
+        const sessions = openSessionStore({ seed: [cookie, another] });
+        const running = server = createExecutorServer({ executor: h.ex, accessToken: 'options-test-token', sessions, views: { options }, ...optionReceiptRoutes(options) });
+        await new Promise<void>(resolve => running.listen(0, '127.0.0.1', resolve));
+        const port = (running.address() as AddressInfo).port, base = `http://127.0.0.1:${port}`;
+        const session = (token: string) => `${sessionCookieName(port)}=${token}`;
+        const status = async (token: string, operation = 'rfq-cancel') => {
+          const response = await fetch(`${base}/api/trade-requests/v1/status?domain=options&operation=${operation}&requestId=${requestId}`, {
+            headers: { cookie: session(token) },
+          });
+          assert.equal(response.status, 200);
+          return await response.json() as TradeRequestStatus;
+        };
+        const cancelStatus = (result: TradeRequestStatus) => {
+          assert.ok(result.state === 'accepted' && result.result.state === 'available');
+          assert.equal(result.requestId, requestId);
+          assert.equal(result.receipt.reference.kind, 'options-rfq');
+          assert.equal((result.result.value as { rfqId: string }).rfqId, rfqId);
+          return (result.result.value as { status: string }).status;
+        };
+        const callsBeforeRead = s.fake.calls.length;
+        const pending = await status(cookie);
+        assert.equal(cancelStatus(pending), 'CancelUnknown');
+        assert.equal((await status(another)).state, 'unknown');
+        assert.equal((await status(cookie, 'auto-open')).state, 'unknown');
+        assert.equal(s.fake.calls.length, callsBeforeRead);
+        await assert.rejects(options.rfqCancel(writeRequest, executorSessionId(another)), refused('request_reused'));
+        await assert.rejects(options.rfqCancel({ ...writeRequest, rfqId: 'different_rfq' }, subject), refused('request_reused'));
+        await assert.rejects(async () => options.autoOpen({ requestId, enabled: false }, subject), refused('request_reused'));
+
+        await engine.rfqTick();
+        assert.equal(cancelStatus(await status(cookie)), 'Canceled');
+        const persisted = s.make(reopened).tradeRequestStatus('rfq-cancel', requestId, subject);
+        assert.ok(persisted.state === 'accepted' && persisted.result.state === 'available');
+        assert.equal((persisted.result.value as { status: string }).status, 'Canceled');
+        assert.ok(pending.state === 'accepted');
+        assert.deepEqual(persisted.receipt, pending.receipt);
+        assert.equal((await options.rfqCancel(writeRequest, subject)).status, 'Canceled');
+        assert.equal(writes(), 1);
+      } finally {
+        if (server) await new Promise(resolve => server!.close(resolve));
+        reopened?.close();
+        db.close();
+        h.dispose();
+        s.dispose();
+      }
+    });
+  }
+});
 
 test('询价：校时期间停服保留首次时间戳拒绝，继续运行则按同一报价重发一次', async () => {
   for (const stop of [true, false]) {

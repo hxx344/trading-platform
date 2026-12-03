@@ -23,7 +23,7 @@ interface VenueReaders {
 }
 
 /** Public collection only. No account files, API credentials, URL input or trading transports are accepted. */
-export function createVenueFeeds(readers: VenueReaders = {}): MarketOperations {
+export function createVenueFeeds(readers: VenueReaders = {}): Required<MarketOperations> {
   const stopped = new AbortController();
   const fetcher: typeof fetch = (url, init) => fetch(url, { ...init, signal: init?.signal ? anySignal([stopped.signal, init.signal]) : stopped.signal });
   const ondo = readers.ondo ?? createOndoClient({ fetchImpl: fetcher, rps: 2, timeoutMs: 5000 });

@@ -1,44 +1,82 @@
-import type { ExecutorModule, RunContext } from '../executor-module.ts';
-import type { NewsOptions } from '../news/feed.ts';
-import type { VarScreenerOptions } from '../var-screener/feed.ts';
+import type { ExecutorModule } from '../executor-module.ts';
+import type { MarketClient } from '../market/ipc.ts';
+import { bindObserverCapabilities, observerDescriptors } from '../market/observer-capabilities.ts';
+import type { VarViewQuery } from '../market/observer-protocol.ts';
+import type { FlashView, MovesView, NewsFeed, NewsOptions } from '../news/feed.ts';
+import { openStatsCooldown } from '../var-screener/cooldown.ts';
+import type { VarScreenerFeed, VarScreenerOptions } from '../var-screener/feed.ts';
+import type { VarScreenerView } from '../var-screener/model.ts';
+import { filterVarScreenerView } from '../var-screener/view.ts';
 import type { ServiceConfig } from './config.ts';
-import { newsHttp, newsLoop, newsViews, type NewsHolder } from './news.ts';
-import { createVarScreenerModule, varScreenerHttp } from './var-screener.ts';
+import { createObserverBridge } from './observer-bridge.ts';
+import { newsHttp, varScreenerHttp, type ObserverRequest, type VarWatchView } from './observer-http.ts';
+import { createVarScreenerDirectory } from './var-screener-directory.ts';
 
 interface ObserverOptions {
   config: Pick<ServiceConfig, 'news' | 'varScreener'>;
   dir: string;
   news?: NewsOptions;
   varScreener?: VarScreenerOptions;
+  marketClient?: MarketClient;
   externalFunding: NonNullable<VarScreenerOptions['externalFunding']>;
 }
 
-/** The observers are constructed before trading wiring. They do not receive an executor, credentials or a store. */
-export function prepareObserverModules({ config, dir, news, varScreener, externalFunding }: ObserverOptions) {
-  const newsOptions = config.news === false ? undefined : news;
-  const holder: NewsHolder = { feed: null };
-  const newsView = newsOptions ? newsViews(holder) : undefined;
-  const screener = config.varScreener !== false && varScreener
-    ? createVarScreenerModule({ externalFunding, ...varScreener }, dir)
-    : undefined;
-  const newsRoutes = newsHttp(() => newsView);
-  const screenerRoutes = varScreenerHttp(() => screener?.views);
+/** The bridges receive module switches and public data only. The executor still mounts the HTTP routes. */
+export function prepareObserverModules({ config, dir, news, varScreener, marketClient, externalFunding }: ObserverOptions) {
+  const newsBridge = config.news !== false && news ? createObserverBridge<NewsFeed>('news', async () => {
+    const { createNewsFeed } = await import('../news/feed.ts');
+    return () => createNewsFeed(news);
+  }, marketClient) : undefined;
+  const newsUnit = newsBridge && bindObserverCapabilities('executor', observerDescriptors.newsExecutor, {
+    flash: (request?: ObserverRequest) => newsBridge.local(request)?.flash() ?? newsBridge.read<FlashView>('flash', {}, request),
+    moves: (request?: ObserverRequest) => newsBridge.local(request)?.moves() ?? newsBridge.read<MovesView>('moves', {}, request),
+    run: newsBridge.run, beginStop: newsBridge.beginStop,
+  });
+
+  const now = varScreener?.now ?? Date.now;
+  const directory = createVarScreenerDirectory(now);
+  let cooldown: ReturnType<typeof openStatsCooldown> | undefined;
+  const varBridge = config.varScreener !== false && varScreener ? createObserverBridge<VarScreenerFeed>('varScreener', async () => {
+    const { createVarScreenerFeed } = await import('../var-screener/feed.ts');
+    return () => createVarScreenerFeed({ externalFunding, ...varScreener }, openStatsCooldown(dir, now, varScreener.log));
+  }, marketClient, {
+    claim() {
+      cooldown = openStatsCooldown(dir, now, varScreener.log);
+      return { retryAt: cooldown.until };
+    },
+    retryAt(value) { if (typeof value === 'number') cooldown?.save(value); },
+    frame: directory.apply,
+    clear: directory.clear,
+  }) : undefined;
+  const varUnit = varBridge && bindObserverCapabilities('executor', observerDescriptors.varExecutor, {
+    view(query?: Partial<VarViewQuery>, request?: ObserverRequest) {
+      const local = varBridge.local(request);
+      if (local) return filterVarScreenerView(local.view(query), query);
+      const { touch = true, compact = false, onlyOpen = false } = query ?? {};
+      return varBridge.read<VarScreenerView>('view', { touch, compact, onlyOpen }, request);
+    },
+    watch: (symbols: readonly string[], request?: ObserverRequest) => varBridge.local(request)?.setWatch(symbols)
+      ?? varBridge.read<VarWatchView>('watch', { symbols }, request),
+    listingDetail: (base: string) => varBridge.ready() ? directory.listingDetail(base) : varBridge.local()?.listingDetail(base) ?? null,
+    nativeBases: () => varBridge.ready() ? directory.nativeBases() : varBridge.local()?.nativeBases() ?? null,
+    run: varBridge.run, beginStop: varBridge.beginStop,
+  });
+  const newsRoutes = newsHttp(() => newsUnit);
+  const screenerRoutes = varScreenerHttp(() => varUnit && { view: varUnit.view, setWatch: varUnit.watch });
   const modules = {
     news: {
       configKey: 'news', switchKey: 'news',
       http: newsRoutes,
       shell: { key: 'news', enabled: () => newsRoutes.enabled() },
-      run: newsOptions ? (context: RunContext) => newsLoop(holder, newsOptions, context) : undefined,
+      run: newsUnit?.run, beginStop: newsUnit?.beginStop,
     },
     varScreener: {
       configKey: 'varScreener', switchKey: 'varScreener',
       http: screenerRoutes,
       shell: { key: 'varScreener', enabled: () => screenerRoutes.enabled() || undefined },
-      run: screener?.run,
+      run: varUnit?.run, beginStop: varUnit?.beginStop,
     },
   } satisfies Record<string, ExecutorModule>;
-  return {
-    modules,
-    varDirectory: screener && { listingDetail: screener.listingDetail, nativeBases: screener.nativeBases },
-  };
+  const varDirectory = varUnit && { listingDetail: varUnit.listingDetail, nativeBases: varUnit.nativeBases };
+  return { modules, varDirectory };
 }

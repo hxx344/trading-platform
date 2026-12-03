@@ -30,6 +30,8 @@ export interface RfqRecord {
   /** The quote sent for execution, its prices, and the chain price of each leg at that moment (for 价差 in the ledger). */
   selectedQuoteId: string | null; selectedDesk: string | null; selectedPrices: Record<string, number> | null; executionChain: Record<string, number> | null;
   executionStartedAt: number | null; executionResolved: boolean;
+  /** Local identity of the current execution or cancellation, independent of the venue's RFQ and quote IDs. */
+  tradeAttemptId?: string;
   /** Filled and turned into the tracked strategy (an RFQ opening task with its journal entries). */
   trackingApplied: boolean; error: string | null;
 }

@@ -24,3 +24,19 @@
 - Ubuntu CI 里的实际安装与 systemd 场景。Windows 使用本机工具与替身，真实交易账户和服务器未参与验收。
 
 `test/market-funding-ranking.test.ts` 由 `scripts/test.ts` 当前的 `test/*.test.ts` 自动收录。
+
+## 独立审查后的修复
+
+增量从固定提交 `7c42be8` 开始。**R2，待独立复核。** 范围是公开资金费合并、排行显示和 systemd 验收的路径筛选。现有行情订阅与排行共用本轮修复的采集逻辑。模块回退版本为 `v0.164.0`，按 [排行模块回退流程](../funding-ranking.md) 执行。
+
+| 级别与位置 | 复现与处理 |
+| --- | --- |
+| P1 · `src/vendor/perpetual-exchanges.mjs` 的 Bybit ticker | 目录周期为 8 小时，WS 快照给出 1 小时后，缺周期的增量曾把 1 小时改回 8 小时。WS 与 REST 共用目录回填规则，已确认周期仅由明确的周期字段更新。替身验证费率 0.0002 折为 8 小时 0.0016，并覆盖显式变更与初次缺周期。 [Bybit ticker 文档](https://bybit-exchange.github.io/docs/v5/websocket/public/ticker) |
+| P1 · `src/vendor/perpetual-exchanges.mjs` 的 Gate ticker | 旧 ticker 行搭配新封包时曾参与实时排名。优先使用行时间 `t` 或同一时刻的微秒字段 `t_us`。旧消息无有效行时间时使用封包时刻，两者均缺才使用接收时间并标记来源未提供。 [Gate ticker 文档](https://www.gate.com/docs/developers/futures/ws/en/#tickers-notification) |
+| P1 · `src/vendor/perpetual-stream.mjs` 的稀疏合并 | 源时领先 3000 毫秒后收到只领先 2000 毫秒的帧，旧帧曾替换资金费及其来源。以原始源时比较费率、周期和下次结算字段。沿用 5 秒容差和按接收时刻夹取的时效口径。同一收包毫秒内的新源时可更新资金费证据，同源同值重放保留原采集时间。 |
+| P1 · `web/src/FundingRanking.tsx` | 断网恢复或切回前台时，待刷新中的旧表曾恢复「实时」标记。离线保留旧表并标陈旧，暂停和等候更新均标为快照时的数据。当前应答就绪且快照实时才亮绿。 |
+| P2 · `.github/workflows/ci.yml` | 将 `src/funding-ranking` 加入 `platform-systemd` 路径筛选，独立修改排行检查点的分支也执行 Ubuntu 服务验收。 |
+
+排行给共享归一化函数传入完整采集报价。`src/vendor/perpetual-spreads.ts` 的签名与 `v0.164.0` 一致，移除了原改动中仅由该签名造成的 executor 指纹差异。
+
+本轮在 Windows 上通过 `pnpm check`、`pnpm build:web`、行情与旧 IPC 的 40 项相关检查，以及 CI 复用逻辑和页面读资源的 12 项检查。三条采集回归在修复前均失败。Edge 以延迟应答分别复验网络恢复和切回前台，确认旧行保持快照标记，新应答到达后显示新行并恢复实时，未见 CSP 或页面脚本错误。Ubuntu 实际 systemd 验收留给中央集成 CI。

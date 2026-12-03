@@ -1,11 +1,13 @@
 import { normalizedFunding8h } from '../vendor/perpetual-spreads.ts';
-import { MAX_FUTURE_MS } from '../vendor/perpetual-stream.mjs';
-import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
+import { MAX_FUTURE_MS, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { FUNDING_RANK_LIMIT, type FundingRankingCoverage, type FundingRankingRow, type FundingRankingSnapshot } from './snapshot.ts';
+
+// The collector carries nullable metadata for clearing old directory fields.
+type FundingQuote = Omit<PerpetualQuote, 'assetClass' | 'identitySource' | 'identityVerified' | 'takerFeeRate' | 'takerFeeAt' | 'takerFeeSource'>;
 
 interface FundingContract {
   market: { symbol: string; quoteCurrency: string; delisting?: boolean; delistingAt?: number | null };
-  quote?: Pick<PerpetualQuote, 'fundingAt' | 'fundingRate' | 'fundingIntervalHours'>;
+  quote?: FundingQuote;
   observation: { sourceAt: number | null; receivedAt: number; transport: 'ws' | 'rest'; connected: boolean } | null;
 }
 

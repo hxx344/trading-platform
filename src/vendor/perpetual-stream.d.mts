@@ -33,7 +33,12 @@ export interface PerpetualPatch extends Omit<PerpetualSnapshot, 'quotes'> {
 export interface PerpetualDelta extends Omit<PerpetualSnapshot, 'quotes'> { type: 'delta'; updates: PerpetualQuote[]; removed: string[] }
 
 /** A parser's partial update: the fields it carries replace older ones (by their own times). */
-export type PerpetualUpdate = Partial<PerpetualQuote> & { exchange: string; symbol: string; base: string; quoteCurrency: string; equitySourceUs?: [number, number] | null };
+export type PerpetualUpdate = Partial<PerpetualQuote> & {
+  exchange: string; symbol: string; base: string; quoteCurrency: string;
+  equitySourceUs?: [number, number] | null;
+  /** Directory evidence may initialize a missing interval when the rate is accepted. */
+  fundingIntervalFromCatalog?: true;
+};
 /** A contract from a venue's directory (discoverMarkets). */
 export interface PerpetualMarket {
   id: string; exchange: string; symbol: string; base: string; quoteCurrency: string; multiplier?: number; contractUnit?: string;
@@ -48,4 +53,5 @@ export function createPerpetualPatch(snapshot: PerpetualSnapshot, previous: Map<
 export function createPerpetualChangedPatch(metadata: Omit<PerpetualSnapshot, 'quotes'> | PerpetualSnapshot, quotes: Map<string, PerpetualQuote>, previous: Map<string, PerpetualQuote>, keys: Iterable<string>, freshnessMs?: number): PerpetualPatch;
 export function createPerpetualDelta(snapshot: PerpetualSnapshot, previous: Map<string, PerpetualQuote>, freshnessMs?: number): PerpetualDelta;
 export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number): PerpetualQuote | undefined;
+export function fundingRateSourceAt(quote: PerpetualQuote | undefined): number | null;
 export function withMarketMetadata(quote: PerpetualQuote, market: PerpetualMarket | undefined): PerpetualQuote;

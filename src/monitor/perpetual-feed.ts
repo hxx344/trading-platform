@@ -1,7 +1,7 @@
 // Shared venue collector. One owner runs the catalog, WS generations, REST supplements and source-time merge.
 // Subscribers receive a baseline and bounded incremental batches. Receipt in another process never timestamps a book.
 import { EXCHANGES, createSubscriptions, discoverMarkets, getControlResponse, parseMessage, type PerpetualRequestOptions, type PerpetualSpec, type PerpetualVenue } from '../vendor/perpetual-exchanges.mjs';
-import { MAX_FUTURE_MS, mergePerpetualQuote, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
+import { fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
 
@@ -176,9 +176,11 @@ export function createPerpetualFeed({
         if (next && next !== previous) {
           const source = Number.isSafeInteger(update.sourceTime) && update.sourceTime! > 0 ? update.sourceTime! : null;
           const stamped = source === null ? now : Math.min(now, source);
-          // Evidence belongs to the accepted funding field. A book update or replay at the same source time cannot advance it.
-          if (next.fundingRate !== null && (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate)) {
-            state.funding.set(update.symbol, { connectionId: connection.id, sourceAt: source, receivedAt: now, transport });
+          const fundingSource = fundingRateSourceAt(next);
+          // Two accepted venue times may share one clamped freshness stamp.
+          if (next.fundingRate === null) state.funding.delete(update.symbol);
+          else if (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate || fundingSource !== fundingRateSourceAt(previous)) {
+            state.funding.set(update.symbol, { connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
           }
           const owner = sides.get(key) ?? {};
           if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) owner.bid = { connection, at: stamped, source };

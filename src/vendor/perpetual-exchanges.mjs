@@ -436,6 +436,28 @@ function quote(row, receivedAt, sourceTime, fields, venueTime = sourceTime, unit
   return result;
 }
 
+function bybitTickerQuote(market, receivedAt, sourceTime, row, fields) {
+  const interval = number(row.fundingIntervalHour, true);
+  const fallback = interval === null && number(row.fundingRate) !== null ? number(market?.fundingIntervalHours, true) : null;
+  const update = quote(market, receivedAt, sourceTime, {
+    ...fields, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
+    fundingIntervalHours: interval ?? fallback ?? undefined,
+  });
+  if (update && fallback !== null) update.fundingIntervalFromCatalog = true;
+  return update;
+}
+
+function gateTickerTime(row, envelope) {
+  const rowMs = timestamp(row.t), preciseRowMs = timestamp(row.t_us, 'us');
+  if (preciseRowMs !== null && (rowMs === null || preciseRowMs === rowMs)) return [preciseRowMs, row.t_us, 'us'];
+  if (rowMs !== null) return [rowMs, row.t, 'ms'];
+  const envelopeMs = timestamp(envelope.time_ms);
+  if (envelopeMs !== null) return [envelopeMs, envelope.time_ms, 'ms'];
+  const preciseEnvelopeMs = timestamp(envelope.time_us, 'us');
+  if (preciseEnvelopeMs !== null) return [preciseEnvelopeMs, envelope.time_us, 'us'];
+  return [timestamp(envelope.time, 's'), envelope.time, 's'];
+}
+
 /** Bulk confirmation of actual best bid/ask; never substitute mark or last.
  * Bybit also confirms funding from the same response: WS deltas omit unchanged
  * rates. Use response-generation time without adding another request.
@@ -486,16 +508,11 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
   for (const row of rows) {
     const market = bySymbol.get(row.symbol);
     if (!market) continue;
-    const fields = exchangeId === 'bybit'
-      ? {
+    const update = exchangeId === 'bybit'
+      ? bybitTickerQuote(market, now, responseTime, row, {
         bid: bestPrice(row.bid1Price, row.bid1Size), ask: bestPrice(row.ask1Price, row.ask1Size), equityIndex: row.indexPrice,
-        fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
-        fundingIntervalHours: row.fundingIntervalHour === undefined
-          ? (row.fundingRate === undefined ? undefined : market.fundingIntervalHours)
-          : row.fundingIntervalHour,
-      }
-      : { bid: bestPrice(row.bidPrice, row.bidQty), ask: bestPrice(row.askPrice, row.askQty) };
-    const update = quote(market, now, exchangeId === 'bybit' ? responseTime : row.time, fields);
+      })
+      : quote(market, now, row.time, { bid: bestPrice(row.bidPrice, row.bidQty), ask: bestPrice(row.askPrice, row.askQty) });
     if (update) { update.transport = 'rest'; updates.push(update); }
   }
   return updates;
@@ -537,8 +554,12 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     const row = decoded.data;
     if (row && !Array.isArray(row)) {
       const symbol = row.symbol || decoded.topic.slice(8);
-      add(symbol, decoded.ts, { bid: row.bid1Price === undefined ? undefined : bestPrice(row.bid1Price, row.bid1Size), ask: row.ask1Price === undefined ? undefined : bestPrice(row.ask1Price, row.ask1Size), mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPrice, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
-        fundingIntervalHours: row.fundingIntervalHour ?? (row.fundingRate !== undefined ? bySymbol.get(symbol)?.fundingIntervalHours : undefined) });
+      const update = bybitTickerQuote(bySymbol.get(symbol), receivedAt, decoded.ts, row, {
+        bid: row.bid1Price === undefined ? undefined : bestPrice(row.bid1Price, row.bid1Size),
+        ask: row.ask1Price === undefined ? undefined : bestPrice(row.ask1Price, row.ask1Size),
+        mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPrice,
+      });
+      if (update) out.push(update);
     }
   } else if (exchangeId === 'okx' && Array.isArray(decoded.data)) {
     for (const row of decoded.data) {
@@ -563,9 +584,11 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
       if (decoded.channel === 'futures.book_ticker') {
         const ms = row.t ?? decoded.time_ms;
         add(row.s, ms, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) }, ms ?? decoded.time, ms == null ? 's' : 'ms');
+      } else if (decoded.channel === 'futures.tickers') {
+        const [time, venueTime, unit] = gateTickerTime(row, decoded);
+        add(row.contract, time, { mark: row.mark_price, equityIndex: row.index_price, last: row.last, fundingRate: row.funding_rate, fundingIntervalHours: bySymbol.get(row.contract)?.fundingIntervalHours,
+          nextFundingAt: row.funding_next_apply === undefined ? undefined : timestamp(row.funding_next_apply, 's') }, venueTime, unit);
       }
-      else if (decoded.channel === 'futures.tickers') add(row.contract, decoded.time_ms ?? timestamp(decoded.time, 's'), { mark: row.mark_price, equityIndex: row.index_price, last: row.last, fundingRate: row.funding_rate, fundingIntervalHours: bySymbol.get(row.contract)?.fundingIntervalHours,
-        nextFundingAt: row.funding_next_apply === undefined ? undefined : timestamp(row.funding_next_apply, 's') }, decoded.time_ms ?? decoded.time, decoded.time_ms == null ? 's' : 'ms');
     }
   } else if (exchangeId === 'hyperliquid') {
     const row = decoded.data;

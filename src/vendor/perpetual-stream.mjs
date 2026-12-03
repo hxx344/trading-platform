@@ -19,6 +19,9 @@ const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
 const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
 const historyIdentities = new WeakMap();
+// Raw per-field clocks survive local quote copies and stay out of serialized frames.
+const fundingSources = Symbol('fundingSources');
+export const fundingRateSourceAt = quote => quote?.[fundingSources]?.fundingRate ?? null;
 
 /** Inclusive venue-clock interval in integer microseconds, at the precision actually supplied by the channel. */
 export function equitySourceWindow(value, unit = 'ms') {
@@ -108,6 +111,9 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
   const sourceTime = Number.isFinite(update.sourceTime) ? update.sourceTime : null;
   if (sourceTime !== null && sourceTime > now + MAX_FUTURE_MS) return previous;
   const time = sourceTime === null ? now : Math.min(now, sourceTime);
+  const fundingSource = Number.isSafeInteger(sourceTime) && sourceTime > 0 ? sourceTime : null;
+  const fundingTime = fundingSource ?? now;
+  const fundingStamp = Math.min(now, fundingTime);
   const multiplier = Number.isFinite(update.multiplier) && update.multiplier > 0 ? update.multiplier : 1;
   const identityChanged = previous && (previous.base !== update.base || previous.quoteCurrency !== update.quoteCurrency || (previous.multiplier ?? 1) !== multiplier || (typeof update.contractUnit === 'string' && previous.contractUnit !== update.contractUnit));
   const next = previous && !identityChanged ? { ...previous } : {
@@ -122,6 +128,7 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
   const range = equity && Array.isArray(raw) && raw.length === 2 && raw[0] > 0 && raw[1] >= raw[0] && raw.every(Number.isSafeInteger)
     && Math.floor(raw[0] / 1_000) === sourceTime ? raw : null;
   const previousEvidence = next.equityEvidence, row = (previousEvidence?.sequence ?? 0) + 1;
+  const previousFunding = next[fundingSources];
   function record(field, evidence) {
     if (next.equityEvidence === previousEvidence) next.equityEvidence = { ...previousEvidence, sequence: row };
     next.equityEvidence[field] = evidence;
@@ -129,10 +136,23 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
   }
   for (const field of fields) {
     if (!Object.hasOwn(update, field)) continue;
-    const value = update[field];
-    if (value !== null && (!Number.isFinite(value) || (priceFields.has(field) && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
-    const stamp = priceFields.has(field) ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
-    if (equity && equityFields.has(field)) {
+    const value = update[field], price = priceFields.has(field);
+    if (value !== null && (!Number.isFinite(value) || (price && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
+    const stamp = price ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
+    if (!price) {
+      if (field === 'fundingIntervalHours' && update.fundingIntervalFromCatalog && (!rateUpdated || next.fundingIntervalHours != null)) continue;
+      if (fundingTime < (previousFunding?.[field] ?? next[stamp] ?? -Infinity)) continue;
+      if (field === 'fundingRate') {
+        // A delayed rate cannot revive a value from before the current interval.
+        if (fundingTime < (previousFunding?.fundingIntervalHours ?? next.fundingIntervalHoursUpdatedAt ?? -Infinity)) continue;
+        if (fundingSource !== null && fundingSource === previousFunding?.fundingRate && value === next.fundingRate) {
+          rateUpdated = true;
+          continue;
+        }
+      }
+      if (next[fundingSources] === previousFunding) next[fundingSources] = { ...previousFunding };
+      next[fundingSources][field] = fundingSource;
+    } else if (equity && equityFields.has(field)) {
       const old = previousEvidence?.[field];
       if (range && old && range[1] < old.fromUs) continue;
       if (range && old && range[0] <= old.throughUs) {
@@ -150,10 +170,8 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
       record(field, { fromUs: range?.[0] ?? old?.fromUs ?? 0, throughUs: range?.[1] ?? old?.throughUs ?? 0, confirmedFromUs: range?.[0] ?? 0,
         row: range ? row : 0, ambiguous: !range && (old?.ambiguous ?? false) });
     } else if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
-    // A delayed rate must not revive a value from before the current interval.
-    if (field === 'fundingRate' && Number.isFinite(next.fundingIntervalHoursUpdatedAt) && time < next.fundingIntervalHoursUpdatedAt) continue;
     if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateUpdated) next.fundingRate = null;
-    next[field] = value; next[stamp] = time; changed = true;
+    next[field] = value; next[stamp] = price ? time : fundingStamp; changed = true;
     if (field === 'fundingRate') rateUpdated = true;
   }
   if (!changed) return previous;

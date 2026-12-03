@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { rankFunding } from '../src/funding-ranking/rank.ts';
 import { FUNDING_RANKING_OPERATION } from '../src/funding-ranking/snapshot.ts';
@@ -13,7 +13,9 @@ import { createFundingRankingData } from '../src/market/funding-ranking-data.ts'
 import { createMarketClient, MarketError } from '../src/market/ipc.ts';
 import { createMonitorData } from '../src/market/monitor-data.ts';
 import { createMarketServer } from '../src/market/server.ts';
-import type { PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
+import type { FeedEvent } from '../src/monitor/perpetual-feed.ts';
+import { fetchBookSnapshots } from '../src/vendor/perpetual-exchanges.mjs';
+import type { PerpetualQuote, PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 
 const NOW = Date.UTC(2026, 11, 3);
 const books = ['AUSDT', 'BUSDT', 'CUSDT', 'DUSDT'];
@@ -24,6 +26,13 @@ function quote(symbol: string, fields: Partial<PerpetualUpdate> = {}): Perpetual
   return { exchange: 'binance', symbol, base: symbol.slice(0, -4), quoteCurrency: 'USDT', ...fields };
 }
 
+function rankingQuote(symbol: string, fundingRate: number | null, fundingIntervalHours: number | null, fundingAt: number): PerpetualQuote {
+  return {
+    ...quote(symbol), bid: null, ask: null, mark: null, last: null, nextFundingAt: null,
+    fundingRate, fundingIntervalHours, fundingAt, sourceTime: fundingAt, receivedAt: fundingAt, transport: 'ws',
+  };
+}
+
 async function waitFor(condition: () => boolean | Promise<boolean>): Promise<void> {
   const deadline = performance.now() + 5_000;
   while (!await condition()) {
@@ -32,10 +41,27 @@ async function waitFor(condition: () => boolean | Promise<boolean>): Promise<voi
   }
 }
 
+function venueSockets() {
+  const sockets: VenueSocket[] = [];
+  class VenueSocket {
+    readyState = 0;
+    listeners = new Map<string, (event: { data: unknown }) => void>();
+    constructor() {
+      sockets.push(this);
+      queueMicrotask(() => { if (!this.readyState) { this.readyState = 1; this.emit('open'); } });
+    }
+    addEventListener(type: string, callback: (event: { data: unknown }) => void) { this.listeners.set(type, callback); }
+    send() {}
+    close() { this.readyState = 3; }
+    emit(type: string, data?: unknown) { this.listeners.get(type)?.({ data: JSON.stringify(data) }); }
+  }
+  return { sockets, VenueSocket };
+}
+
 test('按统一周期排名保留零与负费率，排除缺失、过期和下架，用固定顺序截取前 30 条', () => {
   function contract(symbol: string, rate: number | null, hours: number | null, at = NOW) {
     return { market: { symbol, quoteCurrency: 'USDT' },
-      quote: { fundingAt: at, fundingRate: rate, fundingIntervalHours: hours },
+      quote: rankingQuote(symbol, rate, hours, at),
       observation: { sourceAt: at, receivedAt: at, transport: 'ws' as const, connected: true } };
   }
   const retired = { ...contract('retired', 1, 8), market: { symbol: 'retired', quoteCurrency: 'USDT', delisting: true, delistingAt: NOW } };
@@ -59,19 +85,7 @@ test('同一 market socket 支持旧操作、独立排行和代次恢复，资�
   const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\tp-funding-' + randomUUID() : join(directory, 'market.sock');
   let now = NOW;
   let discoveries = 0;
-  const sockets: VenueSocket[] = [];
-  class VenueSocket {
-    readyState = 0;
-    listeners = new Map<string, (event: { data: unknown }) => void>();
-    constructor() {
-      sockets.push(this);
-      queueMicrotask(() => { if (!this.readyState) { this.readyState = 1; this.emit('open'); } });
-    }
-    addEventListener(type: string, callback: (event: { data: unknown }) => void) { this.listeners.set(type, callback); }
-    send() {}
-    close() { this.readyState = 3; }
-    emit(type: string, ...updates: PerpetualUpdate[]) { this.listeners.get(type)?.({ data: JSON.stringify(updates) }); }
-  }
+  const { sockets, VenueSocket } = venueSockets();
   const monitorData = () => createMonitorData({ now: () => now, log: quiet, perpetual: {
     exchanges: [{ id: 'binance', name: 'Binance', kind: 'cex' }], observationIntervalMs: 0,
     discover: async () => { discoveries++; return books.map(symbol => ({ ...quote(symbol), id: 'binance:' + symbol })); },
@@ -116,11 +130,11 @@ test('同一 market socket 支持旧操作、独立排行和代次恢复，资�
       down() {},
     });
     const venue = sockets.at(-1)!;
-    venue.emit('message',
+    venue.emit('message', [
       quote('AUSDT', { fundingRate: 0.0002, fundingIntervalHours: 8, sourceTime: NOW - 750 }),
       quote('BUSDT', { fundingRate: 0.0001, fundingIntervalHours: 1, sourceTime: null }),
       quote('CUSDT', { fundingRate: 0, fundingIntervalHours: 8, sourceTime: NOW }),
-      quote('DUSDT', { fundingRate: 0.1, sourceTime: NOW }));
+      quote('DUSDT', { fundingRate: 0.1, sourceTime: NOW })]);
     await waitFor(() => legacyQuotes > 0);
     const live = await readFundingRankingSnapshot(client);
     assert.equal(live.status, 'partial');
@@ -129,7 +143,7 @@ test('同一 market socket 支持旧操作、独立排行和代次恢复，资�
     assert.equal(sockets.length, 1);
     assert.deepEqual(live.rows.map(row => [row.symbol, row.sourceAt, row.receivedAt]), [['BUSDT', null, NOW], ['AUSDT', NOW - 750, NOW], ['CUSDT', NOW, NOW]]);
     now += 1_000;
-    venue.emit('message', quote('AUSDT', { mark: 100, sourceTime: now }), quote('AUSDT', { fundingRate: 1, sourceTime: NOW - 1_000 }));
+    venue.emit('message', [quote('AUSDT', { mark: 100, sourceTime: now }), quote('AUSDT', { fundingRate: 1, sourceTime: NOW - 1_000 })]);
     assert.deepEqual((await readFundingRankingSnapshot(client)).rows, live.rows);
 
     now += 300_000;
@@ -149,12 +163,110 @@ test('同一 market socket 支持旧操作、独立排行和代次恢复，资�
     assert.equal(restored.generatedAt, NOW);
     assert.deepEqual(restored.rows, live.rows);
     await waitFor(() => sockets.at(-1)?.readyState === 1);
-    sockets.at(-1)!.emit('message', quote('AUSDT', { fundingRate: -0.001, fundingIntervalHours: 8, sourceTime: now }));
+    sockets.at(-1)!.emit('message', [quote('AUSDT', { fundingRate: -0.001, fundingIntervalHours: 8, sourceTime: now })]);
     const fresh = await readFundingRankingSnapshot(client);
     assert.equal(fresh.status, 'partial');
     assert.deepEqual(fresh.rows.map(row => row.fundingRate), [-0.001]);
     await waitFor(async () => JSON.parse(await readFile(join(directory, checkpointName), 'utf8')).generatedAt === now);
   } finally { unsubscribe?.(); client.close(); service.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+async function replayVenue(t: TestContext, exchange: 'bybit' | 'gate', symbols: string[], rest?: () => unknown) {
+  let now = NOW;
+  const { sockets, VenueSocket } = venueSockets();
+  const fetchImpl = async (url: string) => {
+    assert.ok(rest && url.startsWith('https://api.bybit.com/v5/market/tickers?'));
+    return Response.json(rest());
+  };
+  const monitor = createMonitorData({ now: () => now, log: quiet, perpetual: {
+    exchanges: [{ id: exchange, name: exchange, kind: 'cex' }], observationIntervalMs: 0,
+    discover: async () => symbols.map(symbol => ({ ...quote(symbol, { exchange }), id: `${exchange}:${symbol}`, fundingIntervalHours: 8 })),
+    subscriptions: (_exchange, markets) => [{
+      url: 'wss://venue.invalid/', markets,
+      ...(rest ? { snapshot: options => fetchBookSnapshots(exchange, markets, options) } : {}),
+    }],
+    WebSocketImpl: VenueSocket, fetchImpl,
+  } });
+  t.after(() => monitor.close?.());
+  const legacy = new Map<string, PerpetualQuote>();
+  monitor.stream('monitor.perpetual.quotes', null, event => {
+    const frame = event as FeedEvent;
+    if (frame.type === 'quotes') for (const row of frame.quotes) legacy.set(row.symbol, row);
+  }, new AbortController().signal);
+  await waitFor(() => sockets.at(-1)?.readyState === 1);
+  return {
+    legacy, rank: () => rankFunding(monitor.fundingFeed.read(), now),
+    advance: (at: number) => { now = at; },
+    receive: (data: unknown, at = now) => { now = at; sockets.at(-1)!.emit('message', data); },
+  };
+}
+
+function bybitPacket(type: 'snapshot' | 'delta', ts: number, fields: Record<string, unknown>) {
+  return { topic: 'tickers.AUSDT', type, ts, data: { symbol: 'AUSDT', ...fields } };
+}
+
+test('Bybit 首次缺周期走目录，WS 增量及 REST 缺字段均保留已确认的结算周期', async t => {
+  const replay = await replayVenue(t, 'bybit', ['AUSDT'], () => ({
+    time: NOW + 3_000, result: { list: [{ symbol: 'AUSDT', fundingRate: '0.0003' }] },
+  }));
+  replay.receive(bybitPacket('snapshot', NOW, { fundingRate: '0.0001' }));
+  assert.equal(replay.rank().rows[0]?.intervalHours, 8);
+  replay.receive(bybitPacket('snapshot', NOW + 1_000, { fundingIntervalHour: '1', fundingRate: '0.0001' }), NOW + 1_000);
+  replay.receive(bybitPacket('delta', NOW + 2_000, { fundingRate: '0.0002' }), NOW + 2_000);
+  assert.deepEqual(replay.rank().rows.map(row => [row.intervalHours, row.rate8h]), [[1, 0.0016]]);
+  assert.equal(replay.legacy.get('AUSDT')?.fundingIntervalHoursUpdatedAt, NOW + 1_000);
+  replay.advance(NOW + 3_000);
+  await waitFor(() => replay.rank().rows[0]?.transport === 'rest');
+  assert.equal(replay.rank().rows[0]?.intervalHours, 1);
+  assert.equal(replay.legacy.get('AUSDT')?.fundingRate, 0.0003);
+  replay.receive(bybitPacket('delta', NOW + 4_000, { fundingIntervalHour: '4' }), NOW + 4_000);
+  assert.equal(replay.legacy.get('AUSDT')?.fundingRate, null);
+  assert.deepEqual(replay.rank().rows, []);
+  replay.receive(bybitPacket('delta', NOW + 5_000, { fundingRate: '0.0004' }), NOW + 5_000);
+  assert.deepEqual(replay.rank().rows.map(row => [row.intervalHours, row.rate8h]), [[4, 0.0008]]);
+});
+
+test('Gate 资金费采用每条 ticker 的毫秒或微秒时刻，过期行不会被新封包续期', async t => {
+  const replay = await replayVenue(t, 'gate', ['A_USDT', 'B_USDT', 'C_USDT', 'D_USDT', 'E_USDT']);
+  const message = (result: Record<string, unknown>[], times: Record<string, unknown> = {}) => ({
+    channel: 'futures.tickers', event: 'update', ...times, result,
+  });
+  replay.receive(message([
+    { contract: 'A_USDT', t: NOW - 300_001, funding_rate: '0.005' },
+    { contract: 'B_USDT', t_us: String((NOW - 200) * 1_000 + 700), funding_rate: '0.0004' },
+    { contract: 'C_USDT', t: 0, funding_rate: '0.0003' },
+  ], { time_ms: NOW }));
+  replay.receive(message([{ contract: 'D_USDT', funding_rate: '0.0002' }], { time: (NOW - 1_000) / 1_000 }));
+  replay.receive(message([{ contract: 'E_USDT', funding_rate: '0.0001' }]));
+  const snapshot = replay.rank();
+  assert.deepEqual(snapshot.rows.map(row => [row.symbol, row.sourceAt, row.receivedAt]),
+    [['B_USDT', NOW - 200, NOW], ['C_USDT', NOW, NOW], ['D_USDT', NOW - 1_000, NOW], ['E_USDT', null, NOW]]);
+  assert.equal(snapshot.coverage.stale, 1);
+  assert.equal(replay.legacy.get('A_USDT')?.fundingAt, NOW - 300_001);
+});
+
+test('容差内领先的资金费按交易所源时保序，费率和来源证据一起更新', async t => {
+  const replay = await replayVenue(t, 'bybit', ['AUSDT']);
+  const firstFunding = NOW + 3_600_000;
+  replay.receive(bybitPacket('snapshot', NOW + 3_000,
+    { fundingRate: '0.0003', fundingIntervalHour: '1', nextFundingTime: firstFunding }));
+  const current = replay.rank().rows;
+  assert.deepEqual(current.map(row => [row.fundingRate, row.sourceAt, row.receivedAt]), [[0.0003, NOW + 3_000, NOW]]);
+  replay.receive(bybitPacket('delta', NOW + 2_000,
+    { fundingRate: '0.006', fundingIntervalHour: '4', nextFundingTime: firstFunding + 1_000 }), NOW + 1);
+  assert.deepEqual(replay.rank().rows, current);
+  assert.equal(replay.legacy.get('AUSDT')?.nextFundingAt, firstFunding);
+  replay.receive(bybitPacket('delta', NOW + 4_000, { fundingRate: '0.0003' }));
+  replay.receive(bybitPacket('delta', NOW + 4_500, { fundingRate: '0.0003' }));
+  const confirmed = replay.rank().rows;
+  assert.deepEqual(confirmed.map(row => [row.fundingRate, row.sourceAt, row.receivedAt]), [[0.0003, NOW + 4_500, NOW + 1]]);
+  replay.receive(bybitPacket('delta', NOW + 4_500, { fundingRate: '0.0003', markPrice: '100' }), NOW + 2);
+  replay.receive(bybitPacket('delta', NOW + 5_003, { fundingRate: '0.007' }));
+  assert.deepEqual(replay.rank().rows, confirmed);
+  replay.advance(NOW + 300_001);
+  assert.equal(replay.rank().coverage.eligible, 1);
+  replay.advance(NOW + 300_002);
+  assert.equal(replay.rank().coverage.stale, 1);
 });
 
 test('损坏或过期的私有检查点冷启动后重新采集', async () => {
@@ -172,7 +284,7 @@ test('损坏或过期的私有检查点冷启动后重新采集', async () => {
   }
   try {
     const expired = rankFunding([{ id: 'binance', name: 'Binance', online: true, failed: false, contracts: [{
-      market: { symbol: 'AUSDT', quoteCurrency: 'USDT' }, quote: { fundingRate: 0, fundingIntervalHours: 8, fundingAt: NOW },
+      market: { symbol: 'AUSDT', quoteCurrency: 'USDT' }, quote: rankingQuote('AUSDT', 0, 8, NOW),
       observation: { sourceAt: NOW, receivedAt: NOW, transport: 'ws', connected: true },
     }] }], NOW);
     assert.deepEqual(await read(JSON.stringify(expired)), rankFunding([], now()));

@@ -20,15 +20,20 @@ export default function FundingRanking({ onExpired }: { onExpired: () => void })
     intervalMs: 10_000, timeoutMs: 5_000, parse: parseFundingRankingSnapshot, onExpired,
   });
   const offline = status === 'offline';
-  const failed = offline || Boolean(error);
+  const failed = offline || status === 'error';
+  const live = status === 'ready' && data?.status === 'live';
+  const waiting = status === 'loading' || status === 'paused';
   const stale = Boolean(data?.rows.length && failed);
-  const historical = stale || data?.status === 'snapshot';
+  const historical = stale || waiting || data?.status === 'snapshot';
+  const label = stale ? '已陈旧' : offline ? '网络离线' : failed ? '读取失败'
+    : status === 'paused' ? '已暂停更新' : waiting ? (data ? '等待更新' : '读取中')
+      : data ? statusLabels[data.status] : '读取中';
   const coverage = data?.coverage;
 
   return <section aria-label="公开资金费率排行">
     <div className="scanner-status">
-      <div className={`perp-connection${data?.status === 'live' && !failed ? '' : ' is-warning'}`} role="status"><i aria-hidden="true"/>
-        {stale ? '已陈旧' : offline ? '网络离线' : error ? '读取失败' : data ? statusLabels[data.status] : '读取中'}
+      <div className={`perp-connection${live ? '' : ' is-warning'}`} role="status"><i aria-hidden="true"/>
+        {label}
       </div>
       {coverage && data ? <span>{historical ? '快照时 · ' : ''}{coverage.onlineVenues} / {coverage.venues} 场所在线 · {coverage.eligible} / {coverage.contracts} 合约有效 · 缺失 {coverage.missing} · 过期或断线 {coverage.stale} · 更新 <Time at={data.generatedAt}/> 北京时间</span> : null}
       <button type="button" className="perp-refresh" onClick={() => void refresh()} disabled={status === 'loading' || offline}><RefreshCw size={15} aria-hidden="true"/>刷新</button>

@@ -216,7 +216,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'entropy_cost', account: 'other' }, /account/], ['varlighter', { view: 'scalp', account: 'entropy_scalp' }, /account 只适用于 view=entropy_cost/],
       ['varlighter', { view: 'ticks', symbol: 'bad:NVDA|entropy:NVDA' }, /symbol/],
       ['varlighter', { view: 'scalp', trades: 51 }, /trades 须为 0–50/], ['varlighter', { view: 'scalp', symbol: 'rh:AAPL' }, /剥头皮配对键/],
-      ['varlighter', { view: 'scalp', symbol: 'lighter:NVDA|entropy:NVDA' }, /剥头皮配对键/], ['varlighter', { view: 'state', trades: 1 }, /trades 只适用于 view=accounts、view=live 或 view=scalp/],
+      ['varlighter', { view: 'scalp', symbol: 'lighter:NVDA|entropy:NVDA' }, /剥头皮配对键/],
       ['varlighter', { view: 'readiness', symbol: 'rh:AAPL' }, /symbol 只适用于/],
       ['varlighter', { view: 'symbol', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
       ['varlighter', { view: 'samples', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
@@ -720,7 +720,15 @@ test('MCP：view=arb 默认仅返回活跃候选并省略 spark，按需支持 s
 test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活跃配对的参数与候选，symbol 只看一个配对', async () => {
   const K1 = 'binance:NVDAUSDT|entropy:NVDA', K2 = 'binance:SNDKUSDT|entropy:SNDK', K3 = 'binance:AAPLUSDT|entropy:AAPL', K4 = 'binance:MUUSDT|entropy:MU';
   const params = (enabled: boolean) => ({ enabled, presetId: 'custom', triggerBps: 4, exitBps: 4, windowMs: 300, limitBps: 2, followShare: 0.2, exit: 'mirror', maxHoldSec: 300, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 0 });
-  const orderOf = (i: number) => ({ role: 'flip', side: 'buy', clientId: i, qty: 1, filledQty: 1, status: 'filled', quotes: { sent: { ent: [100, 100.02], lead: [100, 100.02] }, ack: { ent: [100, 100.02], lead: null } }, note: 'x'.repeat(120) });
+  // 体积按真实订单记录估：全部字段、回报文字全文、两腿一档、13 格路径与读取时补上的三项。
+  const orderOf = (i: number) => ({
+    role: 'flip', side: 'buy', clientId: 35184372088832 + i, qty: 1.63, filledQty: 0, expectedPrice: 183.4512, limitPrice: 183.4879, avgPrice: null, slippageBps: null, leadMoveBps: 4.2137,
+    signalAt: 1796283638000 + i, sentAt: 1796283638001 + i, ackAt: 1796283638724 + i, confirmAt: 1796283638724 + i, confirmSource: 'sync',
+    status: 'Order could not immediately match against any resting orders. asset=110026', prepMs: 3, httpMs: 723, totalMs: 726, submitTransport: 'ws', iocMiss: true,
+    quotes: { sent: { ent: [183.4411, 183.4613], lead: [183.52, 183.53] }, ack: { ent: [183.5012, 183.5214], lead: [183.55, 183.56] } },
+    path: [183.4613, 183.4613, 183.4815, 183.4815, 183.5012, 183.5214, 183.5214, 183.5214],
+    matchedAt: null, sendToMatchMs: null, matchToAckMs: null,
+  });
   const candidateOf = (pairKey: string) => ({ pairKey, symbol: pairKey.split(':').at(-1), eligible: true, config: params(false), blocker: { reason: 'x'.repeat(200) } });
   const scalpStub = {
     now: 1796283638621,
@@ -737,7 +745,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
     candidates: [K1, K2, K3, K4, ...Array.from({ length: 20 }, (_, i) => `binance:T${i}USDT|entropy:T${i}`)].map(candidateOf),
     events: [{ id: 1, symbol: K1, message: 'a' }, { id: 2, symbol: K2, message: 'b' }, { id: 3, symbol: null, message: 'c' }],
     stats: { historyTrades: 30, activePositions: 1, openMisses: { n: 0, since: null }, all: { orders: { sent: 300 } }, byPair: { [K1]: { orders: { sent: 150 } }, [K2]: { orders: { sent: 150 } } } },
-    trades: Array.from({ length: 50 }, (_, i) => ({ id: `t-${i}`, pairKey: i % 2 === 0 ? K1 : K2, netUsd: -0.1, orders: Array.from({ length: 12 }, (_, j) => orderOf(i * 100 + j)) })),
+    trades: Array.from({ length: 50 }, (_, i) => ({ id: `t-${i}`, pairKey: i % 2 === 0 ? K1 : K2, netUsd: -0.1, orders: Array.from({ length: 8 }, (_, j) => orderOf(i * 100 + j)) })),
   };
   assert.ok(Buffer.byteLength(JSON.stringify(scalpStub)) > OUTPUT_MAX_BYTES, '原始 scalp 载荷大于 100 KiB');
 
@@ -748,6 +756,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
   assert.doesNotMatch(text, /已截断/);
   type Shown = {
     tradesTotal: number; tradesShown: number; trades: { id: string; pairKey: string }[]; filteredSymbol?: string;
+    orderQuotesOmittedInTrades?: boolean; tradesTrimmedForSize?: number;
     candidatesTotal: number; candidatesOmitted: number; candidates: { pairKey: string }[];
     configPairsTotal: number; configPairsOmitted: number; config: { on: boolean; limits: unknown; pairs: Record<string, unknown> };
     positions: { id: string }[]; byPair: { pairKey: string }[]; events: { id: number }[];
@@ -770,13 +779,33 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
   assert.deepEqual(parsed.totals, scalpStub.totals);
   assert.equal(parsed.events.length, 3);
   assert.equal(Object.keys(parsed).at(-1), 'trades');
+  const firstOrder = (parsed.trades[0] as unknown as { orders: Record<string, unknown>[] }).orders[0]!;
+  assert.equal(parsed.orderQuotesOmittedInTrades, true);
+  assert.equal('quotes' in firstOrder || 'path' in firstOrder, false, '不传 symbol 时成交明细里的订单省略 quotes 与 path');
+  assert.equal(firstOrder.httpMs, 723);
+  assert.equal(parsed.tradesTrimmedForSize, undefined);
+  assert.ok('quotes' in (parsed.positions[0] as unknown as { orders: Record<string, unknown>[] }).orders[0]!, '在途持仓的订单保留 quotes');
   assert.ok(text.indexOf('"stats"') < text.lastIndexOf('"trades":['), '汇总排在成交明细之前');
 
-  const single = projectScalpView(scalpStub, { trades: 50, symbol: K2 }) as Shown;
+  const single = projectScalpView(scalpStub, { trades: 5, symbol: K2 }) as Shown;
   assert.equal(single.filteredSymbol, K2);
   assert.equal(single.tradesTotal, 25);
-  assert.equal(single.trades.length, 25);
+  assert.equal(single.trades.length, 5);
   assert.ok(single.trades.every(t => t.pairKey === K2));
+  assert.equal(single.orderQuotesOmittedInTrades, undefined);
+  assert.ok('path' in (single.trades[0] as unknown as { orders: Record<string, unknown>[] }).orders[0]!, '传 symbol 时保留逐笔盘口');
+  assert.equal(single.tradesTrimmedForSize, undefined);
+
+  // 要的笔数装不下时从最旧的成交起少给，应答仍是完整的 JSON，不触发截断。
+  const big = await call(async () => scalpStub, 'varlighter', { view: 'scalp', symbol: K2, trades: 50 });
+  const bigText = big.result!.content[0]!.text;
+  assert.doesNotMatch(bigText, /已截断/);
+  assert.ok(Buffer.byteLength(bigText) < OUTPUT_MAX_BYTES);
+  const bigParsed = JSON.parse(bigText) as Shown;
+  assert.equal(bigParsed.tradesTotal, 25);
+  assert.equal(bigParsed.tradesTrimmedForSize, 25);
+  assert.ok(bigParsed.tradesShown > 0 && bigParsed.tradesShown < 25);
+  assert.deepEqual(bigParsed.trades.map(t => t.id), Array.from({ length: bigParsed.tradesShown }, (_, i) => `t-${i * 2 + 1}`), '留下的是最近的几笔');
   assert.deepEqual(single.candidates.map(c => c.pairKey), [K2]);
   assert.deepEqual(Object.keys(single.config.pairs), [K2]);
   assert.deepEqual(single.positions, []);

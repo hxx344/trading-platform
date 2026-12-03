@@ -309,6 +309,8 @@ export function openVarLighterStore(file: string) {
     live_position_id, live_purpose, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode,
     hl_cross_rate, hl_referral_discount, hl_staking_discount, hype_price_usd, recorded_at
     FROM entropy_fills WHERE account_hash = ? AND time >= ? AND time <= ? ORDER BY time DESC, tid DESC`);
+  const selectEntropyFirstFillTimes = db.prepare(`SELECT cloid, MIN(time) AS time FROM entropy_fills
+    WHERE account_hash = ? AND time >= ? AND cloid IS NOT NULL GROUP BY cloid ORDER BY time DESC LIMIT ?`);
   const insertEntropySnapshot = db.prepare('INSERT INTO entropy_fee_snapshots(account_hash, at, user_cross_rate, user_add_rate, referral_discount, staking_discount, hype_price_usd, assumed_fee_bps) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const selectLatestEntropySnapshot = db.prepare('SELECT id, account_hash, at, user_cross_rate, user_add_rate, referral_discount, staking_discount, hype_price_usd, assumed_fee_bps FROM entropy_fee_snapshots WHERE account_hash = ? ORDER BY id DESC LIMIT 1');
   const mapEntropyFill = (row: Record<string, unknown>): StoredEntropyFill => ({
@@ -560,6 +562,10 @@ export function openVarLighterStore(file: string) {
     },
     entropyFillsAll(accountHash: string, from: number, to: number): StoredEntropyFill[] {
       return (selectEntropyFillsAll.all(accountHash, from, to) as Record<string, unknown>[]).map(mapEntropyFill);
+    },
+    /** 每个自编号最早一条成交的交易所时间（from 起，新的在前，最多 limit 个自编号）；只读，供订单延时拆分。 */
+    entropyFirstFillTimes(accountHash: string, from: number, limit: number): { cloid: string; time: number }[] {
+      return selectEntropyFirstFillTimes.all(accountHash, from, limit) as { cloid: string; time: number }[];
     },
     addEntropyFeeSnapshot(snapshot: Omit<StoredEntropyFeeSnapshot, 'id'>): void {
       insertEntropySnapshot.run(snapshot.accountHash, snapshot.at, snapshot.userCrossRate, snapshot.userAddRate, snapshot.referralDiscount, snapshot.stakingDiscount, snapshot.hypePriceUsd, snapshot.assumedFeeBps);

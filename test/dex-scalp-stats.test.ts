@@ -107,3 +107,15 @@ test('剥头皮订单延时拆分：没成交或没有成交时刻时三项都�
   assert.deepEqual(scalpOrderTiming(order(2, { filledQty: 0, sentAt: 1000, ackAt: 1700 }), 1450), { matchedAt: null, sendToMatchMs: null, matchToAckMs: null });
   assert.deepEqual(scalpOrderTiming(order(3, { sentAt: 1000, ackAt: null }), 1450), { matchedAt: 1450, sendToMatchMs: 450, matchToAckMs: null });
 });
+
+test('剥头皮统计：订单带 iocMiss 标记时不看回报文字；认不出用途的订单只进合计', () => {
+  const flagged = order(1, { role: 'flip', side: 'sell', filledQty: 0, avgPrice: null, status: '交易所换了说法', iocMiss: true, sentAt: 10 });
+  const rejected = order(2, { role: 'flip', side: 'sell', filledQty: 0, avgPrice: null, status: '交易所换了说法', sentAt: 20 });
+  const odd = order(3, { role: 'hedge' as never, sentAt: 30 });
+  const stats = scalpStats([trade('a', K1, 0, [flagged, rejected, odd])], [], () => null);
+  assert.equal(stats.all.orders.iocMiss, 1);
+  assert.equal(stats.all.orders.otherZero, 1);
+  assert.equal(stats.all.orders.sent, 3);
+  assert.equal(stats.all.orders.filled, 1);
+  assert.deepEqual(stats.all.orders.byRole, { open: { sent: 0, filled: 0 }, flip: { sent: 2, filled: 0 }, close: { sent: 0, filled: 0 } });
+});

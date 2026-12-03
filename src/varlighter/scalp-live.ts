@@ -94,6 +94,8 @@ export interface ScalpLiveOrder {
   httpMs?: number;
   totalMs?: number;
   submitTransport?: OrderSubmitTransport;
+  /** 交易所同步应答明确说 IOC 到达时没有可成交的对手价（orders.ts 的 iocMiss）；v0.167.0 之前的记录没有这一项。 */
+  iocMiss?: true;
   /** 发单时刻与回报时刻两腿的一档 [买一, 卖一]；取不到为 null。只在同步回报时记录（docs/dexspread.md 第 53 节）。 */
   quotes?: { sent: ScalpOrderQuotes; ack: ScalpOrderQuotes };
   /** 零成交订单从发单到回报每 100 毫秒 Entropy 的对手价（买单看卖一、卖单看买一），最多 13 格。 */
@@ -812,6 +814,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       ...(outcome.httpMs !== undefined && { httpMs: outcome.httpMs }),
       ...(outcome.totalMs !== undefined && { totalMs: outcome.totalMs + prePlaceMs }),
       ...(outcome.submitTransport !== undefined && { submitTransport: outcome.submitTransport }),
+      ...(outcome.iocMiss === true && filledQty <= tol && { iocMiss: true as const }),
       ...telemetry,
     });
 

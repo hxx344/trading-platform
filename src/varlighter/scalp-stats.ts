@@ -39,7 +39,9 @@ export interface ScalpStatsView {
   byPair: Record<string, ScalpStatsGroup>;
 }
 
-const IOC_MISS = /could not immediately match/i;
+// 订单记录带结构化的 iocMiss 时以它为准；v0.167.0 之前的记录没有这一项，退回按回报文字判断。
+const IOC_MISS_TEXT = /could not immediately match/i;
+const isIocMiss = (order: ScalpLiveOrder): boolean => order.iocMiss === true || IOC_MISS_TEXT.test(typeof order.status === 'string' ? order.status : '');
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
 function dist(values: number[]): ScalpDist {
@@ -65,9 +67,10 @@ function group(orders: Merged[], trades: ScalpClosedTrade[]): ScalpStatsGroup {
   const byRole: ScalpStatsGroup['orders']['byRole'] = { open: { sent: 0, filled: 0 }, flip: { sent: 0, filled: 0 }, close: { sent: 0, filled: 0 } };
   const prep: number[] = [], http: number[] = [], toMatch: number[] = [], toAck: number[] = [], slip: number[] = [], gap: number[] = [];
   const fillable = Array.from({ length: SCALP_PATH_MAX }, (_, i) => ({ ms: i * SCALP_PATH_STEP_MS, n: 0, of: 0 }));
+  const unknownRole = { sent: 0, filled: 0 }; // 认不出用途的订单只进合计，不混进任何一类
   let filled = 0, iocMiss = 0, otherZero = 0, from: number | null = null, to: number | null = null;
   for (const { order, filled: isFilled, matchedAt } of orders) {
-    const role = byRole[order.role] ?? byRole.flip;
+    const role = byRole[order.role] ?? unknownRole;
     role.sent++;
     if (finite(order.sentAt)) {
       from = from === null ? order.sentAt : Math.min(from, order.sentAt);
@@ -84,7 +87,7 @@ function group(orders: Merged[], trades: ScalpClosedTrade[]): ScalpStatsGroup {
       if (timing.matchToAckMs !== null) toAck.push(timing.matchToAckMs);
       continue;
     }
-    if (!IOC_MISS.test(order.status ?? '')) { otherZero++; continue; }
+    if (!isIocMiss(order)) { otherZero++; continue; }
     iocMiss++;
     if (!(order.limitPrice > 0)) continue;
     const buy = order.side === 'buy';

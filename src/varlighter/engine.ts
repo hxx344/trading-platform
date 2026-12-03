@@ -40,7 +40,7 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
 import { createScalpTrader, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
-import { scalpOrderTiming, scalpStats, type ScalpTimedOrder } from './scalp-stats.ts';
+import { scalpOrderTiming, scalpStats, type ScalpStatsView, type ScalpTimedOrder } from './scalp-stats.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
@@ -1193,30 +1193,30 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const liveResume = () => liveCall(trader => trader.resume());
 
   // 剥头皮订单的撮合时刻：按自编号对交易所成交明细取最早一笔，只读本地库，10 秒内复用（docs/dexspread.md 第 53 节）。
+  // 查询与汇总都在交易所在的线程上同步执行，所以：查询只取两列并限行数，失败也按空结果缓存一个周期，汇总同样 10 秒内复用。
   const SCALP_MATCH_CACHE_MS = 10_000;
+  const SCALP_MATCH_MAX_ORDERS = 10_000; // 成交历史 200 笔 × 每笔最多 40 条订单，再加在途持仓的余量
   let scalpMatchCache: { at: number; hash: string; from: number; byCloid: Map<string, number> } | null = null;
-  function scalpMatchedAt(address: string | null, from: number | null): (clientId: number) => number | null {
-    if (!address || from === null) return () => null;
-    try {
-      const hash = entropyAccountHashOf(address);
-      const time = now();
-      let cache = scalpMatchCache;
-      if (!cache || cache.hash !== hash || cache.from > from || time < cache.at || time - cache.at > SCALP_MATCH_CACHE_MS) {
-        const byCloid = new Map<string, number>();
-        for (const fill of store.entropyFillsAll(hash, from, Number.MAX_SAFE_INTEGER)) {
-          if (!fill.cloid) continue;
-          const cloid = fill.cloid.toLowerCase();
-          const prev = byCloid.get(cloid);
-          if (prev === undefined || fill.time < prev) byCloid.set(cloid, fill.time);
+  let scalpStatsCache: { at: number; hash: string | null; value: ScalpStatsView } | null = null;
+  const scalpCacheFresh = (at: number, time: number) => time >= at && time - at <= SCALP_MATCH_CACHE_MS;
+  function scalpMatchedAt(hash: string | null, from: number | null): (clientId: number) => number | null {
+    if (!hash || from === null) return () => null;
+    const time = now();
+    let cache = scalpMatchCache;
+    if (!cache || cache.hash !== hash || cache.from > from || !scalpCacheFresh(cache.at, time)) {
+      const byCloid = new Map<string, number>();
+      try {
+        for (const row of store.entropyFirstFillTimes(hash, from, SCALP_MATCH_MAX_ORDERS)) {
+          if (typeof row.cloid === 'string' && Number.isFinite(row.time)) byCloid.set(row.cloid.toLowerCase(), row.time);
         }
-        cache = scalpMatchCache = { at: time, hash, from, byCloid };
+      } catch (error) {
+        byCloid.clear();
+        log(`varlighter: 读取剥头皮成交时刻失败：${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`);
       }
-      const byCloid = cache.byCloid;
-      return clientId => byCloid.get(cloidOf(clientId)) ?? null;
-    } catch (error) {
-      log(`varlighter: 读取剥头皮成交时刻失败：${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`);
-      return () => null;
+      cache = scalpMatchCache = { at: time, hash, from, byCloid };
     }
+    const byCloid = cache.byCloid;
+    return clientId => byCloid.get(cloidOf(clientId)) ?? null;
   }
 
   let scalpConfigSaveSeq = 0;
@@ -1310,7 +1310,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (!Array.isArray(item.orders)) continue;
       for (const order of item.orders) if (order && Number.isFinite(order.sentAt) && (earliest === null || order.sentAt < earliest)) earliest = order.sentAt;
     }
-    const matchedAtOf = scalpMatchedAt(scalpAddress, earliest);
+    let scalpFillHash: string | null = null;
+    try { scalpFillHash = scalpAddress ? entropyAccountHashOf(scalpAddress) : null; } catch { scalpFillHash = null; }
+    const matchedAtOf = scalpMatchedAt(scalpFillHash, earliest);
+    const statsAt = now();
+    if (!scalpStatsCache || scalpStatsCache.hash !== scalpFillHash || !scalpCacheFresh(scalpStatsCache.at, statsAt)) {
+      scalpStatsCache = { at: statsAt, hash: scalpFillHash, value: scalpStats(fullHistory, livePositions, matchedAtOf, trader.openMisses()) };
+    }
     const timed = (orders: ScalpLiveOrder[]): ScalpTimedOrder[] =>
       (Array.isArray(orders) ? orders : []).filter(order => order !== null && typeof order === 'object')
         .map(order => ({ ...order, ...scalpOrderTiming(order, Number.isFinite(order.clientId) ? matchedAtOf(order.clientId) : null) }));
@@ -1326,7 +1332,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       events: store.events(500).filter(item => item.kind === 'scalp').slice(0, 40),
       alerts: trader.alerts(),
       venueNames: { ...VENUE_NAMES, binance: 'Binance 美股永续' },
-      stats: scalpStats(fullHistory, livePositions, matchedAtOf, trader.openMisses()),
+      stats: { ...scalpStatsCache.value, at: scalpStatsCache.at },
       // 成交明细体积最大，放在最后：只读工具按字节截断时先丢的是它。
       trades: shownTrades.map(trade => ({ ...trade, orders: timed(trade.orders) })),
     };

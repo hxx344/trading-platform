@@ -376,5 +376,7 @@
 
 - **新字段取值**：真实订单的 `quotes`（发单与回报时刻 Entropy、Binance 一档）是否都取得到，零成交订单的 `path` 是否有 7 格左右（回报约 0.7 秒）；行情流的内存历史在回报时刻是否仍覆盖发单时刻。
 - **撮合时刻与时钟偏差**：`sendToMatchMs`、`matchToAckMs` 的分布是否与 2026-12-04 手工对出的约 450–550 毫秒、约 210 毫秒一致；本机时钟与 Hyperliquid 区块时间的偏差未校正，出现负值或与 `httpMs` 对不上时先查服务器对时。
+- **读取耗时**：页面停在剥头皮页签轮询或只读 MCP 读 `view=scalp` 时，`scalpView` 每 10 秒做一次成交时刻查询与一次汇总，和发单在同一线程；在成交历史攒满 200 笔后量一次 `GET /api/varlighter/scalp` 的耗时，并对比页面开着与关着时 `prepMs` 的 P90。
+- **只读应答体积**：真实订单记录的单条字节数，默认 `view=scalp`（15 笔、省略逐笔盘口）与带 `symbol` 时各自实际给出的笔数（`tradesTrimmedForSize` 有没有出现）。
 - **写入量**：`scalpLiveHistory` 每次平仓整份重写、`scalpLiveOpenMisses` 每次开仓零成交整份重写，订单记录变大后单次写盘耗时有没有拖慢下一次发单（看 `prepMs` 的 P90 有没有上升）。
 - **`stats` 口径**：`miss.fillableAtMs` 只按一档价格估计、不看挂单量，用它估「早到 N 毫秒能多成交多少」之前，先和真实成交率对一遍；回测默认下单延迟（700 毫秒）等 `sendToMatchMs` 攒出分布后再校准。

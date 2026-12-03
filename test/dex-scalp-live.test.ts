@@ -1302,6 +1302,7 @@ test('订单记录：同步回报时补记发单与回报时刻的两腿一档�
   assert.equal(missed[0]!.pairKey, 'binance:SNDKUSDT|entropy:SNDK');
   assert.equal(missed[0]!.order.role, 'open');
   assert.equal(missed[0]!.order.filledQty, 0);
+  assert.equal(missed[0]!.order.iocMiss, true, '交易所明确说没对上时落结构化标记');
   assert.deepEqual(missed[0]!.order.quotes, {
     sent: { ent: [99.99, 100.01], lead: [100.19, 100.21] },
     ack: { ent: [100.39, 100.41], lead: [100.19, 100.21] },
@@ -1323,6 +1324,7 @@ test('订单记录：同步回报时补记发单与回报时刻的两腿一档�
   assert.deepEqual(filledOrder.quotes?.sent.ent, [99.99, 100.01]);
   assert.deepEqual(filledOrder.quotes?.ack.ent, [100.39, 100.41]);
   assert.equal(filledOrder.path, undefined);
+  assert.equal(filledOrder.iocMiss, undefined);
   assert.equal(fill.trader.openMisses().length, 0);
   assert.equal(fill.store.state<unknown>(SCALP_LIVE_OPEN_MISSES_KEY) ?? null, null);
 
@@ -1346,4 +1348,65 @@ test('订单记录：同步回报时补记发单与回报时刻的两腿一档�
   assert.ok(brokenPos.orders[0]!.filledQty > 0);
   assert.equal(brokenPos.orders[0]!.quotes, undefined);
   assert.equal(brokenPos.entryQuote > 0, true);
+});
+
+test('零成交开仓单的写盘失败：与其余状态一起留到下一次写盘补写，期间按原有规则不发新单（第 53 节）', async t => {
+  const h = setupScalpHarness(t);
+  const { store, state, setLeadQuote, setEntQuote, settle } = h;
+  let failTx = false;
+  let txCount = 0;
+  const flaky = { ...store, writeLiveTransaction: (work: () => void) => { txCount++; if (failTx) throw new Error('disk full'); store.writeLiveTransaction(work); } } as typeof store;
+  const trader = h.build(flaky);
+  const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, requireGrowthMode: true, maxQuoteAgeSec: 5 },
+    pairs: { 'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
+  state.clock = T0 + 10_000;
+  state.accountAt = state.clock;
+  state.available = 2_000;
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 9_500);
+  setEntQuote('SNDK', 100.0, T0 + 9_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 10_000);
+  setEntQuote('SNDK', 100.0, T0 + 10_000);
+  // 发单前的意图照常落库；交易所回报之后的那次写盘开始失败。
+  state.placeQueue.push({
+    outcome: () => {
+      failTx = true;
+      return { kind: 'done', filledQty: 0, avgPrice: null, note: 'Order could not immediately match against any resting orders.', iocMiss: true, ackAt: T0 + 10_250, confirmAt: T0 + 10_250, confirmSource: 'sync', prepMs: 2, httpMs: 250, totalMs: 252, submitTransport: 'ws' };
+    },
+    real: 0,
+  });
+  trader.onLeadTick(SNDK_BIN, T0 + 10_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 1);
+  assert.equal(trader.openMisses().length, 1, '内存里已有这笔零成交开仓单');
+  assert.equal(store.state<unknown>(SCALP_LIVE_OPEN_MISSES_KEY) ?? null, null, '事务失败时新键没有落库');
+  assert.equal((store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY) ?? []).length, 1, '同一事务里的在途状态也没有更新，库里还是发单前的意图');
+
+  // 写盘仍然失败时再来信号：其余状态没写完，按原有的 fail-closed 规则不发新单。
+  state.clock = T0 + 20_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 19_500);
+  setEntQuote('SNDK', 100.2, T0 + 19_500);
+  setLeadQuote('SNDKUSDT', 100.4, T0 + 20_000);
+  setEntQuote('SNDK', 100.2, T0 + 20_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 20_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 1, '状态没写完时不发新单');
+
+  // 写盘恢复：下一轮调度把积压的状态连同零成交开仓单一起补写。
+  failTx = false;
+  const before = txCount;
+  trader.tick();
+  await settle();
+  await trader.idle();
+  assert.ok(txCount > before);
+  const persisted = store.state<ScalpOpenMiss[]>(SCALP_LIVE_OPEN_MISSES_KEY);
+  assert.equal(persisted?.length, 1, '补写后新键落库');
+  assert.equal(persisted![0]!.order.clientId, trader.openMisses()[0]!.order.clientId);
+  assert.equal((store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY) ?? []).length, 0);
 });

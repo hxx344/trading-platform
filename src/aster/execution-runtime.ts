@@ -107,12 +107,12 @@ export function createAsterExecution({ db, now, acquire, write, assertSendable, 
     operations: ['transfer-switch', 'transfer-config', 'adl-config', 'adl-restart'],
     read({ operation, requestId }, { subject }) {
       const kind = operation === 'transfer-switch' ? 'transfer-enable' : operation;
-      const prior = readCommandReceipt(db, requestId);
-      if (!prior || prior.kind !== kind || prior.session !== subject) return { state: 'unknown' };
+      const prior = readCommandReceipt(db, requestId, { kind, session: subject });
+      if (!prior) return { state: 'unknown' };
       switch (operation) {
         case 'transfer-switch': return commandResolution(prior, 'transfer-pair', () => transfers.commandPair(prior.job_id, { identity: prior.pair_identity, switchRequestId: requestId }));
         case 'transfer-config': return commandResolution(prior, 'transfer-pair', () => transfers.commandPair(prior.job_id, { identity: prior.pair_identity }));
-        case 'adl-config': return commandResolution(prior, 'adl-pair', () => adl.commandPair(prior.job_id, prior.pair_identity));
+        case 'adl-config': return commandResolution(prior, 'adl-pair', () => adl.commandPair(prior.job_id, prior.pair_identity, requestId));
         case 'adl-restart': return commandResolution(prior, 'adl-incident', () => adl.incident(prior.job_id));
         default: return { state: 'unknown' };
       }

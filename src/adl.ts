@@ -58,7 +58,7 @@ interface Scan {
   nextAt: number;
   note: string | null;
 }
-export interface AdlPairRecord { pairId: string; identity: string; config: AdlConfig; installedAt: number; scans: Record<PairSide, Scan> }
+export interface AdlPairRecord { pairId: string; identity: string; config: AdlConfig; installedAt: number; scans: Record<PairSide, Scan>; configRequestId?: string }
 
 /**
  * When the cumulative fill last grew (L054). `at` is the venue time of the first report that showed the current fill, so a
@@ -973,10 +973,11 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseAdlConfig({ autoReduce: raw.autoReduce, batchNotional: raw.batchNotional });
     const kind = 'adl-config', payload = commandDigest({ kind, pairId, config });
-    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: undefined as string | undefined };
+    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
     const requirePair = () => configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
     const saveConfig = (record: AdlPairRecord) => {
       record.config = config;
+      record.configRequestId = requestId;
       saveAdlPair(record);
       const open = openIncident(pairId);
       if (open && open.status === 'blocked') { open.retryAt = 0; saveIncident(open); }
@@ -989,7 +990,6 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
         if (!record || record.identity !== pair.identity || record.config.batchNotional !== config.batchNotional) {
           return reject('adl_config_changed', 'ADL 配对或批次金额已变化，请刷新后再关闭', 409);
         }
-        command.pairIdentity = pair.identity;
         saveConfig(record);
         return pairView(pair, pairs());
       }, () => pairView(requirePair(), pairs()));
@@ -1065,9 +1065,12 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     sending: (pairId: string): string | null => db.prepare("SELECT 1 FROM adl_batches WHERE pair_id = ? AND settled = 0 AND state IN ('prepared', 'sending', 'open') LIMIT 1").get(pairId) ? 'ADL 减仓单正在发送或挂单' : null,
     pairs: () => { const list = pairs(); return list.map(pair => pairView(pair, list)); },
     incident: (id: string) => incidentView(requireIncident(id)),
-    commandPair(id: string, identity: string | null) {
-      const pair = identity ? configurablePairs().find(item => item.id === id && item.identity === identity) : undefined;
-      return pair && pairView(pair, pairs());
+    commandPair(id: string, identity: string | null, requestId: string) {
+      const pair = configurablePairs().find(item => item.id === id);
+      if (!pair) return;
+      if (identity !== null) return pair.identity === identity ? pairView(pair, pairs()) : undefined;
+      const current = readAdlPair(id);
+      if (current?.identity === pair.identity && current.configRequestId === requestId) return pairView(pair, pairs());
     },
     /** One page of a pair's incidents, newest first; next is where the following page starts, null after the oldest. */
     history(pairId: string, page: { before: PageCursor | null; limit: number }) {

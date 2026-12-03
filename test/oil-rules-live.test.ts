@@ -929,7 +929,11 @@ test('原油和海力士停用不依赖回执读取，保留规则修订和已�
   rows(firstRun).forEach((rule, index) => firstRun.act(rule.id, 'live',
     { revision: rule.revision, confirmLive: true, requestId: index === 0 ? known : randomUUID() }, session));
   const db = new DatabaseSync(file);
-  try { db.exec('ALTER TABLE rule_trade_requests RENAME COLUMN digest TO missing_digest'); }
+  try {
+    db.prepare('INSERT INTO rule_trade_requests SELECT * FROM rule_trade_identities WHERE request_id=?').run(known);
+    db.prepare('DELETE FROM rule_trade_identities WHERE request_id=?').run(known);
+    db.exec('ALTER TABLE rule_trade_requests RENAME COLUMN digest TO missing_digest');
+  }
   finally { db.close(); }
   const rules = reopen();
   for (const rule of rows(rules)) {
@@ -937,9 +941,10 @@ test('原油和海力士停用不依赖回执读取，保留规则修订和已�
     assert.throws(() => rules.act(rule.id, 'disable', { ...body, requestId: known }, session), code('request_reused'));
     assert.throws(() => rules.act(rule.id, 'disable', { ...body, revision: body.revision - 1 }, session), code('stale_revision'));
     assert.equal(rows(rules).find(row => row.id === rule.id)!.live!.enabled, true);
-    assert.throws(() => rules.act(rule.id, 'disable', body, session), code('trade_request_unavailable'));
-    assert.throws(() => rules.tradeRequests.read({ domain: 'oil-rules', operation: 'disable', requestId: body.requestId },
-      { subject: session, signal: new AbortController().signal }), /digest/);
+    rules.act(rule.id, 'disable', body, session);
+    const resolution = await rules.tradeRequests.read({ domain: 'oil-rules', operation: 'disable', requestId: body.requestId },
+      { subject: session, signal: new AbortController().signal });
+    assert.equal(resolution.state, 'accepted');
   }
   assert.deepEqual(rows(rules).map(rule => rule.live!.enabled), [false, false]);
 }));

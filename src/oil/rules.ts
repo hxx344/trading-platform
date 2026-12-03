@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, UUID, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
 import { cmp, decimal, sub } from '../decimal.ts';
-import { commandDigest } from '../legs/command-receipts.ts';
+import { commandDigest, earlierTradeRequest, rethrowCommandWrite } from '../legs/command-receipts.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestStatusReader } from '../trade-request.ts';
 import { QUOTE_FUTURE_MS, QUOTE_MAX_AGE_MS } from '../dual-leg/read-timing.ts';
 import { comparePremium, premiumPercent } from '../hynix/sizing.ts';
@@ -261,9 +261,19 @@ function openDatabase(file: string): DatabaseSync {
     // A table left by something else is refused before the version is stamped on it.
     const columns = (db.prepare('PRAGMA table_info(rules)').all() as { name: string }[]).map(column => column.name).join(',');
     if (columns !== 'id,revision,created_at,config,state') throw new Error(`rules 表结构不符：${columns}`);
-    db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION};
+    const backfill = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rule_trade_identities'").get();
+    db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION}; BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS rule_trade_identities (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
+        digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS rule_trade_requests (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
         digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL)`);
+    if (backfill) {
+      try {
+        db.exec(`INSERT OR IGNORE INTO rule_trade_identities (request_id, action, digest, session, rule_id, accepted_at)
+          SELECT request_id, action, digest, session, rule_id, accepted_at FROM rule_trade_requests`);
+      } catch (error) { if (!db.isTransaction) throw error; }
+    }
+    db.exec('COMMIT');
   } catch (error) { db.close(); throw error; }
   return db;
 }
@@ -305,7 +315,23 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const writeRevision = db.prepare('UPDATE rules SET revision = ?, state = ? WHERE id = ?');
   const remove = db.prepare('DELETE FROM rules WHERE id = ?');
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
-  const selectReceipt = (requestId: string) => db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_requests WHERE request_id=?').get(requestId);
+  function selectReceipt(requestId: string, scope: { action: string; session: string }, expected?: { digest: string; rule_id: string }) {
+    const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId)
+      ?? earlierTradeRequest(db, 'rule_trade_requests', requestId, ['action', 'session', 'rule_id', 'digest', 'accepted_at']);
+    if (!prior) return;
+    const differentScope = (prior.session !== undefined && prior.session !== scope.session) ||
+      (prior.action !== undefined && prior.action !== scope.action);
+    if (differentScope && !expected) return;
+    if (expected && (differentScope || (prior.rule_id !== undefined && prior.rule_id !== expected.rule_id) ||
+      (prior.digest !== undefined && prior.digest !== expected.digest))) {
+      reject(TRADE_REQUEST_CONFLICT_CODE, '请求编号已用于其他内容', 409);
+    }
+    if (typeof prior.session !== 'string' || typeof prior.action !== 'string' || typeof prior.rule_id !== 'string' ||
+      typeof prior.digest !== 'string' || typeof prior.accepted_at !== 'number') {
+      return reject('trade_request_unavailable', '原请求编号的归属暂不可核对', 503);
+    }
+    return prior;
+  }
   const observed = new Map<string, Observed>();
   /** Books read at or before this time do not count for the rule (set at start, edit, reset, restart and after each try). */
   const freshAfter = new Map<string, number>();
@@ -800,40 +826,21 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     if (!Number.isSafeInteger(raw.revision)) return reject('stale_revision', '规则版本无效，请刷新后重试', 409);
     const digest = commandDigest({ action, id, revision: raw.revision });
     let applied: (() => void) | undefined;
-    let receiptUnavailable = false;
     db.exec('BEGIN IMMEDIATE');
     try {
-      let prior;
-      try { prior = selectReceipt(requestId); }
-      catch (error) {
-        if (action !== 'disable') throw error;
-        receiptUnavailable = true;
-        // A partial archive row can still identify a known conflict or an already used number.
-        try { prior = db.prepare('SELECT * FROM rule_trade_requests WHERE request_id=?').get(requestId); }
-        catch { /* The existing rule and its revision remain authoritative for disable. */ }
-      }
-      if (prior) {
-        if ((prior.session !== undefined && prior.session !== session) || (prior.action !== undefined && prior.action !== action) ||
-          (prior.digest !== undefined && prior.digest !== digest) || (prior.rule_id !== undefined && prior.rule_id !== id)) {
-          reject(TRADE_REQUEST_CONFLICT_CODE, '请求编号已用于其他内容', 409);
-        }
-      } else {
+      if (!selectReceipt(requestId, { action, session }, { digest, rule_id: id })) {
         if (confirming) assertWriter?.();
+        db.prepare('INSERT INTO rule_trade_identities(request_id,action,digest,session,rule_id,accepted_at) VALUES (?,?,?,?,?,?)')
+          .run(requestId, action, digest, session, id, now());
         applied = applyAction(id, action, raw, confirming);
-        try {
-          db.prepare('INSERT INTO rule_trade_requests(request_id,action,digest,session,rule_id,accepted_at) VALUES (?,?,?,?,?,?)')
-            .run(requestId, action, digest, session, id, now());
-        } catch (error) {
-          // Stop and clearing actions retain their normal revision and business checks.
-          if (confirming || !db.isTransaction) throw error;
-          receiptUnavailable = true;
-        }
         if (confirming) assertWriter?.();
       }
       db.exec('COMMIT');
-    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      rethrowCommandWrite(error);
+    }
     applied?.();
-    if (receiptUnavailable) reject('trade_request_unavailable', '规则操作已记录，请求回执暂不可用', 503);
     return view();
   }
 
@@ -841,8 +848,8 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     writePaths: [/^\/api\/oil\/rules\/[0-9a-f-]{36}\/(live|enable|disable|reset|delete)$/],
     operations: OIL_RULE_TRADE_OPERATIONS,
     read({ operation, requestId }, { subject }) {
-      const prior = selectReceipt(requestId);
-      if (!prior || prior.session !== subject || prior.action !== operation) return { state: 'unknown' };
+      const prior = selectReceipt(requestId, { action: operation, session: subject });
+      if (!prior) return { state: 'unknown' };
       const id = String(prior.rule_id), receipt = { acceptedAt: Number(prior.accepted_at), reference: { kind: 'spread-rule', id } };
       try {
         const current = find(id);

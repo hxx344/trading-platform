@@ -1317,8 +1317,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   function jobRequestStatus(operation: string, requestId: string, session: string): TradeRequestResolution {
-    const prior = readCommandReceipt(db, requestId);
-    if (!prior || prior.session !== session || prior.kind !== operation) return { state: 'unknown' };
+    const prior = readCommandReceipt(db, requestId, { kind: operation, session });
+    if (!prior) return { state: 'unknown' };
     return commandResolution(prior, 'job', () => {
       if (operation !== 'confirm-four-leg') return jobView(prior.job_id);
       const group = readJob(prior.job_id).group;

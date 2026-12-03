@@ -705,12 +705,11 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     if (typeof enabled !== 'boolean') return reject('invalid_value', '启用标记无效');
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled });
-    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: undefined as string | undefined };
+    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
     if (!enabled) {
-      // Projecting a replacement pair requires the identity captured by the stop transaction.
+      // The original switchRequest binds status to this pair until the switch changes.
       return applyStopCommand(db, write, command, () => {
         const current = requirePair(pairId);
-        command.pairIdentity = current.identity;
         current.switchRequest = { id: requestId, checking: false };
         current.enabled = false;
         event(null, 'transfer-pair-switched', { pair: pairId, enabled, requestId });

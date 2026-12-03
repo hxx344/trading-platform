@@ -117,9 +117,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     return { state: 'available', preview: publicPreview(plan) };
   }
   function nativeTradeRequestStatus(operation: string, requestId: string, session: string): TradeRequestResolution {
-    const prior = readCommandReceipt(db, requestId);
+    const prior = readCommandReceipt(db, requestId, { kind: operation, session });
     if (!prior && nativeError) return { state: 'unavailable' };
-    if (!prior || prior.kind !== operation || prior.session !== session) return { state: 'unknown' };
+    if (!prior) return { state: 'unknown' };
     return commandResolution(prior, 'native-rule', () => nativeRules?.readPublic(prior.job_id));
   }
   const api = {

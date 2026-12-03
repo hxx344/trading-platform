@@ -2259,14 +2259,15 @@ test('原生规则按原会话查询启停回执，接管后不重新启停', ()
   assert.deepEqual(await get('native-stop', stopId, 'other-session'), { state: 'unknown' });
 }));
 
-test('原生规则的新增停止回执写入失败时，已获准的规则依然停止', () => fixture(async h => {
+test('原生规则的可选回执投影会回滚时，已获准的规则依然停止', () => fixture(async h => {
   const { id } = await h.ex.nativePreview(auto, SESSION), stopId = randomUUID();
   h.ex.startNative(confirm(id), SESSION);
-  h.store.db.exec("CREATE TRIGGER test_native_stop_receipt_error BEFORE INSERT ON commands WHEN NEW.kind='native-stop' BEGIN SELECT RAISE(ABORT,'receipt error'); END");
-  assert.throws(() => h.ex.stopNative(id, { requestId: stopId, session: SESSION }), { status: 503, code: 'trade_request_unavailable' });
+  h.store.db.exec("CREATE TRIGGER test_native_stop_receipt_error BEFORE INSERT ON trade_request_receipts BEGIN SELECT RAISE(ROLLBACK,'receipt error'); END");
+  assert.equal(h.ex.stopNative(id, { requestId: stopId, session: SESSION }).phase, 'ended');
   assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'ended');
-  assert.deepEqual(await h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation: 'native-stop', requestId: stopId },
-    { subject: SESSION, signal: new AbortController().signal }), { state: 'unknown' });
+  const status = await h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation: 'native-stop', requestId: stopId },
+    { subject: SESSION, signal: new AbortController().signal });
+  assert.equal(status.state, 'accepted');
 }));
 
 test('原生规则的回执投影列不可读时仍停止原规则并拒绝已知冲突', () => fixture(async h => {
@@ -2276,6 +2277,6 @@ test('原生规则的回执投影列不可读时仍停止原规则并拒绝已�
   assert.throws(() => h.ex.stopNative(id, { requestId: start.requestId, session: SESSION }), { code: 'request_reused' });
   assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'waiting');
   const stop = { requestId: randomUUID(), session: SESSION };
-  assert.throws(() => h.ex.stopNative(id, stop), { code: 'trade_request_unavailable' });
+  assert.equal(h.ex.stopNative(id, stop).phase, 'ended');
   assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'ended');
 }));

@@ -259,7 +259,7 @@
 - 开启「仅采集」且规格一致的含 Var 配对后，实际登录态 `TokenQuote`（同代码取最小 `qty`）与公开 `metadata/stats` 回退在 `view=ticks`（`leg=a` 或逆序对 `leg=b`）写下的时间戳是否严格按 60 秒轮询源时刻递增、`60s flush` 未多出假关键帧且 `dropped` 保持为 0。
 - `Binance 参考腿` 在关闭分场所开关时是否立即断连，且仅含 Var 的配对是否正常驱动 Binance 参考腿核价与入库。
 
-## 待实测：逐笔录制按币种名单（[dexspread.md](dexspread.md) 第 50 节，v0.163.0）
+## 待实测：逐笔录制按币种名单（[dexspread.md](dexspread.md) 第 50 节，v0.164.0）
 
 只在单元测试、替身预览端（`dev-varlighter.ts`）与浏览器交互上验证过，尚未在真实服务器上跑过。上线后核对：
 

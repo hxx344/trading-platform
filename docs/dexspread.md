@@ -1315,7 +1315,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ### 30.5 只读接口
 
-- `GET /api/varlighter/ticks?symbol=<配对键>&leg=<a|b>&after=<游标>&limit=<1–20000>`：这条腿 `after` 之后的行，按 `k` 升序。应答 `{ leg, columns: ['t','bid','ask'], rows, next, firstAt, lastAt, retentionDays }`；`next` 是下一页的 `after`，读完为 `null`。从某个时刻读起时 `after = 毫秒 × 1000 - 1`。每页行数据不超过 480 KiB。只按腿键读库，不看配对是否仍在采集。
+- `GET /api/varlighter/ticks?symbol=<配对键>&leg=<a|b|binance|arcus>&after=<游标>&limit=<1–20000>`：这条腿 `after` 之后的行，按 `k` 升序。应答 `{ leg, columns: ['t','bid','ask'], rows, next, firstAt, lastAt, retentionDays }`；`next` 是下一页的 `after`，读完为 `null`。从某个时刻读起时 `after = 毫秒 × 1000 - 1`。每页行数据不超过 480 KiB。只按腿键读库，不看配对是否仍在采集。v0.161.0 起新增 `leg=arcus`（第 48 节）。
 - `GET /api/varlighter/signals?symbol=<配对键，可省>&after=<id>&limit=<1–1000>`：到线信号，按 `id` 升序，`next` 同上；每页行数据同样不超过 480 KiB。`reason` 是实盘检查给出的原文，可能带可用余额这类数字（与 `state`、`live` 视图里已开放的内容相同）。
 - 两个接口都读本地库（主线程的只读连接），加入只读令牌白名单（范围 `portfolio`）；只读 MCP 的 `varlighter` 工具新增 `view=ticks`（参数 `symbol`、`leg`、`after`、`limit` 最多 1000、默认 500）与 `view=signals`（`symbol` 可省）。
 - `/api/varlighter/state` 的 `sources.record` 给出录制是否启用（`on`）、跟踪的腿数（`legs`）、已确认逐笔和信号数（`written`、`signals`）、丢弃（`dropped`）、积压（`pending`，含缓冲和已交出未确认的逐笔与信号）、最近成功写入时刻（`lastWriteAt`）和错误（`error`）。这些计数属于 DEX 服务本次启动后的配对双腿与信号。共享录制库的 `bytes` 是最近一次维护时的在用页字节数，和停写标志 `full` 一起随双腿批次应答带回。未收到容量读数时为 `null`。
@@ -1825,7 +1825,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ### 46.1 开关模型、持久化与写入端启停（[录制编排](../src/varlighter/recording.ts) / [写入端](../src/varlighter/recorder.ts)）
 
-- **配置结构与默认值**：`RECORD_SETTINGS_KEY = 'tickRecording'`，保存 `{ enabled, venues }`，其中 `venues` 覆盖 `RECORD_VENUES = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance']`。所有开关默认全部为 `true`，确保老版本升级上来不中断已在录的样本流与参考腿。
+- **配置结构与默认值**：`RECORD_SETTINGS_KEY = 'tickRecording'`，保存 `{ enabled, venues }`，其中 `venues` 覆盖 `RECORD_VENUES = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance', 'arcus']`（v0.161.0 新增 `arcus`，见第 48 节）。所有开关默认全部为 `true`，确保老版本升级上来不中断已在录的样本流与参考腿。
 - **升级兼容性与严格校验**：启动加载走 `normalizeRecordSettings`（缺失/布尔外异常值回退默认并告警，忽略未来版本可能残留的未知场所键）；控制写入口 `readRecordSettings` 严格校验对象类型、布尔类型与未知字段（支持局部 `{ enabled }` 或 `{ venues: { var: false } }` patch），失败抛出 `ParamsError` 并映射 HTTP `400 invalid_params`。
 - **事务化落盘与串行启停**：配置保存在 `varlighter.sqlite` 既有 `state` 表，经 `store.writeLiveTransaction` 原子写入 `tickRecording` 与 `settings` 事件（零 SQLite 表结构迁移）。录制模块按最新已保存的设置串行启停写入端；`recorder.setEnabled(next, t)` 使用单调 `sinkGen`、`stopping` 标记与 `teardownSink` 保证旧 `workerTickSink` 完成前批排空与句柄释放后才拉起新工作线程（若快速背靠背执行 `OFF → ON` 时旧关闭流程尚未释放，新状态就地恢复 `enabled = true`）。若首次启用写库失败，`enabled` 仍未实际运行（`recorder.enabled() === false`），再次提交 `{ enabled: true }` 允许跳过写库变更检查并重试拉起工作线程。无 `tickStoreFile` 的测试引擎 `available === false`，提交切换返回 `409 recording_unavailable`。
 - **HTTP 与 MCP**：[host.ts](../src/dex/host.ts) 新增会话接口 `POST /api/varlighter/recording`（不进 `read-token.ts` 只读白名单，受原有会话鉴权与 `x-pa-executor: 1` 保护）；[views.ts](../src/varlighter/views.ts) 为 `RecordingView` 新增可选 `available`、`settings` 与 `venueLegs`（保持老视图兼容）；只读 MCP `varlighter` 工具同步补充字段与 `var:` 轮询录制说明。
@@ -1887,3 +1887,26 @@ DEX 引擎将活跃配对、行情流一档、每分钟的 Var 询价结果和�
 - `decide` 仍以样本时刻计算持有衰减，向 `evaluateRevertExit` 传入偏离、有效出场线、可成交浮盈和原有保利参数。固定样本可分辨出场线未达、净利不足及宽点差浮亏三种门槛，生产继续把三者都记为持有。回放比较两种方向的逐帧结果和首次达到门槛的样本时刻。[生产策略](../src/varlighter/strategy.ts) · [固定样本回放](../test/varlighter.test.ts)
 - **失败与回退**。缺可成交价时等待；有报价时先判止损和超时，缺基线时继续持有。回归门槛出现偏差会提前平仓或错过平仓窗口。回滚基线为 `v0.159.2`（`2b22c14`），可沿用配置、最新账本和录制数据。
 - **后续范围**。D3 处理签名、订单交接与恢复。本批的回放截止于策略候选，实盘引擎负责样本落库和信号交接，执行器继续复核可成交报价、推进委托和核对结果。
+
+## 48. 实盘逐笔录制接入 Arcus 参考源（v0.161.0，R3，回滚版本 v0.160.2）
+
+在第 36 节 Binance 参考腿与第 46 节录制开关基础上，为实盘逐笔一档录制新增 **Arcus**（`arcus.xyz`）公开永续合约参考源，与 Binance 平行独立运行、独立开关、独立状态上报及独立只读导出。定为 R3 的原因：`ticks.sqlite` 新增映射表 `pair_ref_sources`、工作线程新增只读外网来源 `api.arcus.xyz` / `wss://api.arcus.xyz/v1/ws`、持久化开关 `tickRecording` 新增场所键 `arcus`，且 `/api/varlighter/ticks` 与只读 MCP 放行 `leg=arcus`。
+
+### 48.1 Arcus 协议接入与匹配核价（[arcus-ticks.ts](../src/varlighter/arcus-ticks.ts)）
+
+- **市场目录与匹配**：在录制工作线程（`tick-worker.ts`）中以 10 分钟间隔（失败 60 秒重试）请求公开接口 `GET https://api.arcus.xyz/v1/markets`（10 秒超时、8 MiB 限长），`parseArcusMarkets` 仅收录 `status === 'ONLINE'`、`type === 'PERPETUAL'`、`quoteAsset` 为 `USD`/`USDT`/`USDC` 且代码格式合法的市场；`indexRefCatalog` 优先保留 `USD`/`USDT` 计价。`lookupArcusMarket` 依次按精确匹配、别名组、`1000X`↔`X` 及 Arcus 特有的 `K` 千倍前缀（如 `KPEPE-USD`、`KBONK-USD`）匹配配对标的；`scaledMarks` 仅当另一侧存在对应无前缀/`1000` 前缀标的时按 1000 倍折算，避免把普通 `K` 开头代码（如 `KO`）误缩放。
+- **WebSocket 行情流与空侧断点**：连入 `wss://api.arcus.xyz/v1/ws`（与工作线程共用 `proxyEnvOnly()` 代理环境变量），逐合约发送 `{"type":"subscribe","channel":"bbo","id":"<合约代码>"}` 与退订 `unsubscribe`，每 45 秒发 `{"type":"ping"}` 保活，90 秒无消息或 20 秒建连超时按 1–30 秒退避重连，收到 `error` 帧限频记状态而不崩线程。`subscribed` 初始快照与 `channel_data` 均读取 `contents.bestBid.price` / `bestAsk.price`，仅在 `(bid, ask)` 价格变化时写入 `arcus:<合约代码>`（过滤纯挂单数量变化）。任一侧 `bestBid`/`bestAsk` 为 `null`、缺失或倒挂（`ask < bid`）时，若该合约当前已有在录有效价，则立即清除缓存并写 `(null, null)` 断点，恢复有效价后再续记。
+- **独立核价**：与第 36.2 节相同，按配对各自用两条腿的目录标记价做 ±5%（`ARCUS_REF_MAX_GAP = 0.05`）核对，不跨配对借用结论；仅当对应全部配对均判不符时退订，仍有待核配对（标记价未到）保持订阅；新配对加入已在录合约时立即单独核价，每小时刷新一次 `at` 防止过保留期。
+
+### 48.2 多参考源映射表、写入端、接口与页面
+
+- **向后兼容存储与回滚（[tick-store.ts](../src/varlighter/tick-store.ts)）**：为保证直接回滚至 `v0.160.2` 时旧版 `leg=binance` 不会误读到 `arcus:*` 腿键，**保留 `pair_refs` 仅存 Binance**，`ticks.sqlite` 新增 `pair_ref_sources(pair, source, leg, at)`（`PRIMARY KEY (pair, source) WITHOUT ROWID`）保存 Arcus 映射（`saveSourceRefs` 与 `prune` 同步维护；只读端 `refOf(pair, 'arcus')` 在无此表的旧库上返回 `null`）。回滚到 `v0.160.2` 后，旧版忽略 `pair_ref_sources` 并静默忽略 `tickRecording.venues.arcus`，`ticks` 表里的 `arcus:` 行随 `legs` 7 天保留期自动清理。
+- **录制开关、工作线程与只读导出（[recorder.ts](../src/varlighter/recorder.ts) / [recording.ts](../src/varlighter/recording.ts) / [tick-worker.ts](../src/varlighter/tick-worker.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+  - `RECORD_VENUES` 新增 `'arcus'`（升级默认 `true`）；`workerTickSink` 与 `directTickSink`（支持 `tickArcus` 开关与 `retryRefs()` 推进）分别维护 `binance` 与 `arcus` 两条独立通道，`retryRefs()` 在线程退出且仅开启任意一条参考腿时满 30 秒退避自动重拉起恢复订阅。
+  - `GET /api/varlighter/ticks`、`tools/mcp/readonly.ts` 的 `varlighter` 工具和 `tools/varlighter/pull.ts --ticks` 新增 `leg=arcus`；未映射或已过期时返回 `404 arcus_unmapped`；`pull.ts` 对同一参考腿仅拉取一次并校验 `^arcus:[A-Z0-9._-]{1,36}$`。
+- **前端面板与本地预览（[RecordingPanel.tsx](../web/src/varlighter/RecordingPanel.tsx) / [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts) / [VarLighterPage.tsx](../web/src/varlighter/VarLighterPage.tsx) / [dev-varlighter.ts](../scripts/dev-varlighter.ts)）**：分场所开关扩至 7 项（新增 `Arcus 参考腿`），5 个 DEX 场所全关时只要开启 `binance` 或 `arcus` 即显示 `已启用 · 仅录参考腿`；在 `Binance 参考腿` 下方以相同组件结构展示 `Arcus 参考腿` 实时状态与独立错误提示。
+
+### 48.3 本次不做与验证摘要
+
+- **本次不做**：不将 Arcus 接入交易/配对场所（`VenueId`、`COMBOS`、实盘下单）或领先测速（`lead.ts`）；不录制 Arcus 盘口深度与成交明细；不设独立于 20 GiB / 2 GiB 的 Arcus 库容量上限；暂不与 [binance-ticks.ts](../src/varlighter/binance-ticks.ts) 抽离公共状态机骨架以保持原有 Binance 参考腿零改动、避免回归风险（后续修改公共生命周期或接入第 3 个参考源时再统一抽象）。
+- **验证摘要**：通过 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（`executor` 未引入 `src/varlighter/**`）、8 组目标测试集（`test/dex-arcus-ticks.test.ts`、`test/dex-ticks.test.ts`、`test/dex-binance-ticks.test.ts`、`test/varlighter-local.test.ts`、`test/mcp-readonly.test.ts`、`test/architecture.test.ts`、`web/test/varlighter-form.test.mjs`、`test/varlighter.test.ts`，共 194/194 通过）以及 `test/read-token.test.ts` 新增真实 HTTP 只读令牌 `leg=arcus` 定向用例（1/1 通过）；本地预览 `scripts/dev-varlighter.ts`（`127.0.0.1:4748`）经无头浏览器在 `1280×800` 与 `390×844` 验证 7 枚开关、双参考腿状态行、取消/刷新保持/重开与总开关切换（0 Console/Page/CSP 错误，移动端无横向溢出）。两轮独立只读 R3 审查及变基复核均结论 `PASS`，详见审查记录 [2026-12-03-dex-recording-arcus.md](reviews/2026-12-03-dex-recording-arcus.md)；线上真实 Arcus 连通与行情量待实测项记入 [live-results.md](live-results.md)。

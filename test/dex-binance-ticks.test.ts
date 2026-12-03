@@ -311,7 +311,7 @@ test('引擎：启用配对对应的 Binance 合约随两腿一起录；只读�
   assert.equal(second.views.ticks(LIVE_BTC, 'binance', String(k(T0 + 1_000, 1)), '1').rows.length, 1);
   assert.equal(second.views.ticks(LIVE_BTC, 'a', null, null).leg, 'rh:BTC', '两腿的读法不变');
   assert.throws(() => second.views.ticks('lighter:NVDA|entropy:NVDA', 'binance', null, null), (error: { status?: number; code?: string }) => error.status === 404 && error.code === 'binance_unmapped');
-  assert.throws(() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b 或 binance/);
+  assert.throws(() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b、binance 或 arcus/);
 });
 
 test('引擎：Var 配对也触发 Binance 参考腿录制；关闭 Binance 分场所开关后断开连接，恢复开启重连', async t => {

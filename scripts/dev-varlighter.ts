@@ -584,6 +584,54 @@ class FakeBinance extends FakeSocket {
     }
   }
 }
+// 替身 Arcus 永续参考腿（bbo 频道）。
+class FakeArcus extends FakeSocket {
+  private readonly subs = new Set<string>();
+  private readonly lastBid = new Map<string, string>();
+  constructor() { super(80); }
+  private topFor(marketId: string) {
+    const base = marketId.replace(/-USD$/i, '').toUpperCase();
+    const market = bySymbol.get(base);
+    return market ? leadTopOf(market, -5) : null;
+  }
+  protected tick() {
+    for (const marketId of this.subs) {
+      const top = this.topFor(marketId);
+      if (!top) continue;
+      const b = top.bid.toFixed(4), a = top.ask.toFixed(4);
+      if (this.lastBid.get(marketId) === b) continue;
+      this.lastBid.set(marketId, b);
+      this.push({
+        type: 'channel_data', channel: 'bbo', id: marketId,
+        contents: { bestBid: { price: b, size: '5.0' }, bestAsk: { price: a, size: '5.0' }, timestamp: Date.now() * 1000 },
+      });
+    }
+  }
+  send(data: string) {
+    const msg = JSON.parse(data) as { type?: string; channel?: string; id?: string };
+    if (msg.type === 'ping') { this.push({ type: 'pong' }); return; }
+    if (msg.type === 'subscribe' && msg.channel === 'bbo' && typeof msg.id === 'string') {
+      const id = msg.id.toUpperCase();
+      this.subs.add(id);
+      const top = this.topFor(id);
+      if (top) {
+        const b = top.bid.toFixed(4), a = top.ask.toFixed(4);
+        this.lastBid.set(id, b);
+        this.push({
+          type: 'subscribed', channel: 'bbo', id,
+          contents: { bestBid: { price: b, size: '5.0' }, bestAsk: { price: a, size: '5.0' }, timestamp: Date.now() * 1000 },
+        });
+      }
+      return;
+    }
+    if (msg.type === 'unsubscribe' && msg.channel === 'bbo' && typeof msg.id === 'string') {
+      const id = msg.id.toUpperCase();
+      this.subs.delete(id);
+      this.lastBid.delete(id);
+      this.push({ type: 'unsubscribed', channel: 'bbo', id });
+    }
+  }
+}
 class FakeCoinbase extends FakeSocket {
   private readonly subs = new Set<string>();
   private readonly lastBid = new Map<string, string>();
@@ -774,6 +822,19 @@ const PREVIEW_ACCOUNTS = { lighter: { accountIndex: 1001 }, rh: { accountIndex: 
 const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
   const url = String(input instanceof Request ? input.url : input);
   const tNow = Date.now();
+  if (url.includes('api.arcus.xyz/v1/markets')) {
+    return Response.json({
+      markets: MARKETS.filter(m => m.symbol !== 'SPCX' && m.symbol !== 'OPENAI').map((m, idx) => ({
+        marketId: idx + 1,
+        marketDisplayName: `${m.symbol}-USD`,
+        baseAsset: m.symbol,
+        quoteAsset: 'USD',
+        type: 'PERPETUAL',
+        status: 'ONLINE',
+        markPrice: String(leadTopOf(m, -5).mid),
+      })),
+    });
+  }
   if (url.includes('fapi.binance.com/fapi/v1/exchangeInfo')) {
     return Response.json({
       symbols: MARKETS.filter(m => m.symbol !== 'SPCX' && m.symbol !== 'OPENAI').map(m => ({
@@ -923,6 +984,7 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
 // 与安装后的拓扑一样：DEX 价差服务在本机套接字上（Windows 用命名管道），执行服务只转发（docs/dexspread.md 11.10）。
 const socket = process.platform === 'win32' ? `\\\\.\\pipe\\tp-dex-preview-${process.pid}` : join(dir, 'dex.sock');
 const connectMockSocket = (url: string): SocketLike => {
+  if (url.includes('arcus.xyz')) return new FakeArcus();
   if (url.includes('nbstream.binance.com')) return new FakeBinance('equity');
   if (url.includes('stream.binance.com')) return new FakeBinance('spot');
   if (url.includes('binance.com')) return new FakeBinance('perp');
@@ -1000,6 +1062,8 @@ const dex = startDex({
     lighterAuth: async venue => venue === 'lighter' ? 'preview-lighter-token' : null,
     connect: connectMockSocket,
     tickStoreFile: join(dir, TICK_DB_FILE),
+    tickBinance: true,
+    tickArcus: true,
   },
 });
 await dex.ready;

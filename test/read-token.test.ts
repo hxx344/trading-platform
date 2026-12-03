@@ -15,6 +15,7 @@ import type { UpdateView } from '../src/service/update-types.ts';
 import { ONDO_MM_DEFAULTS } from '../src/vendor/ondo/mm.mjs';
 import type { OndoClient } from '../src/vendor/ondo/client.mjs';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
+import { openTickStore, TICK_SEQ } from '../src/varlighter/tick-store.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const TOKEN = 'read-token-access-0001';
@@ -843,6 +844,38 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
   } finally {
     try { holder?.engine?.close(); } catch { /* ignore */ }
     rmSync(leadDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+
+  // 真实 HTTP + 只读令牌对 GET /api/varlighter/ticks?leg=arcus 的鉴权、200 读出与 404 arcus_unmapped。
+  const arcusDir = mkdtempSync(join(tmpdir(), 'tp-read-token-arcus-'));
+  const arcusTickFile = join(arcusDir, 'ticks.sqlite');
+  let arcusHolder: ReturnType<typeof openVarLighter> | undefined;
+  try {
+    const tickDb = openTickStore(arcusTickFile);
+    try {
+      tickDb.saveSourceRefs('arcus', [{ pair: 'lighter:NVDA|entropy:NVDA', leg: 'arcus:NVDA-USD' }], 1_000);
+      tickDb.appendTicks([['arcus:NVDA-USD', 1_000 * TICK_SEQ, 150.1, 150.2]]);
+    } finally { tickDb.close(); }
+    arcusHolder = openVarLighter(arcusDir, { now: () => 50_000, tickStoreFile: arcusTickFile }, () => {});
+    const arcusForward = localDexForward(varLighterViews(arcusHolder), () => {});
+    const arcusSrv = await start({ extra: { varlighter: arcusForward } });
+    try {
+      const sysToken = await arcusSrv.generate(['system'], '系统');
+      const portToken = await arcusSrv.generate(['portfolio'], '组合');
+      const mappedPath = '/api/varlighter/ticks?symbol=lighter:NVDA|entropy:NVDA&leg=arcus&after=0&limit=10';
+      assert.equal((await arcusSrv.read(sysToken, mappedPath)).status, 403);
+      const okRes = await arcusSrv.read(portToken, mappedPath);
+      assert.equal(okRes.status, 200);
+      const body = await okRes.json() as { leg: string; rows: unknown[] };
+      assert.equal(body.leg, 'arcus:NVDA-USD');
+      assert.deepEqual(body.rows, [[1_000, 150.1, 150.2]]);
+      const unmappedRes = await arcusSrv.read(portToken, '/api/varlighter/ticks?symbol=lighter:SOL|entropy:SOL&leg=arcus&after=0&limit=10');
+      assert.equal(unmappedRes.status, 404);
+      assert.equal((await unmappedRes.json() as { code: string }).code, 'arcus_unmapped');
+    } finally { await arcusSrv.close(); }
+  } finally {
+    try { arcusHolder?.engine?.close(); } catch { /* ignore */ }
+    rmSync(arcusDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

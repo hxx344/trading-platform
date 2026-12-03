@@ -1,6 +1,7 @@
 // 实盘逐笔一档录制的主线程一侧（docs/dexspread.md 第 30 节）：把行攒进内存缓冲，由主循环每秒交给写入端。
 // 这里的每个入口都不抛错、不做磁盘写：录制出任何问题只计数与限频记日志，不影响推送判断与下单。
 import { Worker } from 'node:worker_threads';
+import { createArcusTickFeed, type ArcusTickFeed, type ArcusTickStats } from './arcus-ticks.ts';
 import { createBinanceTickFeed, type BinanceRefPair, type BinanceTickFeed, type BinanceTickStats } from './binance-ticks.ts';
 import type { Connect, FetchLike } from './feeds.ts';
 import { proxyEnvOnly } from './proxy-env.ts';
@@ -9,13 +10,13 @@ import { ParamsError } from './strategy.ts';
 import { TICK_MAINTENANCE_MS, TICK_SEQ, createTickWriter, freeBytesOf, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow, type TickStorageStatus } from './tick-store.ts';
 import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-worker.ts';
 
-export type RecordVenue = VenueId | 'binance';
-export const RECORD_VENUES: readonly RecordVenue[] = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance'];
+export type RecordVenue = VenueId | 'binance' | 'arcus';
+export const RECORD_VENUES: readonly RecordVenue[] = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance', 'arcus'];
 export const RECORD_SETTINGS_KEY = 'tickRecording';
 export interface RecordSettings { enabled: boolean; venues: Record<RecordVenue, boolean> }
 export const DEFAULT_RECORD_SETTINGS: RecordSettings = {
   enabled: true,
-  venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true },
+  venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true, arcus: true },
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -84,12 +85,15 @@ export interface RecordStats {
   bytes: number | null; full: boolean; error: string | null;
   /** 工作线程独立回报的维护状态。null 表示本线程尚无报告，旧服务没有此项。 */ storage?: TickStorageStatus | null;
   /** Binance 合约参考腿（第 36 节）：写入端还没起这条腿、或写入端不带它时没有这一项。 */ binance?: BinanceTickStats;
+  /** Arcus 合约参考腿（第 48 节）：写入端还没起这条腿、或写入端不带它时没有这一项。 */ arcus?: ArcusTickStats;
 }
 /** 写入端：post 返回 false 表示这一批没有交出去（由调用方计入丢弃）。 */
 export interface TickSink {
   post(batch: TickBatch): boolean;
   /** 在录的配对（第 36 节），供写入端录 Binance 合约参考腿。 */
   refs?(pairs: readonly BinanceRefPair[]): void;
+  /** 在录的配对（第 48 节），供写入端录 Arcus 合约参考腿。 */
+  arcusRefs?(pairs: readonly BinanceRefPair[]): void;
   /** 主循环每秒给退出的参考腿线程一次恢复机会，即使两条 DEX 腿都没有待写行。 */
   retryRefs?(): void;
   /** 恢复 Var 源时间；正式服务由持有录制库的线程读取。 */
@@ -99,9 +103,10 @@ export interface TickSink {
 export interface TickSinkHandlers {
   ack(ack: TickAck): void;
   /** 写入端不可用。已在途且不会收到应答的批次只结算一次。 */ lost(reason?: string): void;
-  log(line: string): void; binance?(stats: BinanceTickStats | null): void; storage?(stats: TickStorageStatus | null): void;
+  log(line: string): void; binance?(stats: BinanceTickStats | null): void; arcus?(stats: ArcusTickStats | null): void; storage?(stats: TickStorageStatus | null): void;
 }
 export interface BinanceFeedDeps { connect: Connect; fetchImpl: FetchLike; now: () => number; monoNow: () => number; log: (line: string) => void }
+export interface DirectTickRefs extends Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'> { binance?: boolean; arcus?: boolean }
 
 /** 在写入端里起 Binance 参考腿（第 36 节）：它自己的录制缓冲每秒直接写同一个库，断点、关键帧与游标的规则和两腿相同。 */
 export function hostBinanceFeed(deps: BinanceFeedDeps, write: (batch: TickBatch) => TickAck, saveRefs: (rows: readonly { pair: string; leg: string }[], t: number) => void): BinanceTickFeed {
@@ -109,40 +114,68 @@ export function hostBinanceFeed(deps: BinanceFeedDeps, write: (batch: TickBatch)
   return createBinanceTickFeed({ ...deps, recorder, saveRefs });
 }
 
+/** 在写入端里起 Arcus 参考腿（第 48 节）：它自己的录制缓冲每秒直接写同一个库，断点、关键帧与游标的规则和两腿相同。 */
+export function hostArcusFeed(deps: BinanceFeedDeps, write: (batch: TickBatch) => TickAck, saveRefs: (rows: readonly { pair: string; leg: string }[], t: number) => void): ArcusTickFeed {
+  const recorder = createTickRecorder({ sink: handlers => ({ post(batch) { handlers.ack(write(batch)); return true; }, async close() {} }), log: deps.log });
+  return createArcusTickFeed({ ...deps, recorder, saveRefs });
+}
+
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
-/** 进程内写入（测试用）：同步写、同步应答。给了 binance 才带 Binance 参考腿，每次交批时推进它一次。 */
-export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number, binance?: Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'>): TickSink {
+/** 进程内写入（测试/本地预览用）：同步写、同步应答。给了连接与请求依赖时按配置起 Binance / Arcus 参考腿，每次交批或 flush 时推进。 */
+export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number, refs?: DirectTickRefs): TickSink {
   const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
-  let closed = false, maintainedAt = -Infinity, feed: BinanceTickFeed | null = null;
+  const enableBinance = refs !== undefined && refs.binance !== false;
+  const enableArcus = refs?.arcus === true;
+  let closed = false, maintainedAt = -Infinity, feed: BinanceTickFeed | null = null, arcusFeed: ArcusTickFeed | null = null;
+  const tickFeeds = (t: number) => {
+    if (feed) { feed.tick(); handlers.binance?.({ ...feed.status(), reportedAt: t }); }
+    if (arcusFeed) { arcusFeed.tick(); handlers.arcus?.({ ...arcusFeed.status(), reportedAt: t }); }
+  };
   return {
     async varCursors() { return store.varCursors(); },
     post(batch) {
       if (closed) return false;
       const t = now();
       if (t - maintainedAt >= TICK_MAINTENANCE_MS) { maintainedAt = t; const report = writer.maintain(t); handlers.storage?.(report); }
-      if (feed) { feed.tick(); handlers.binance?.({ ...feed.status(), reportedAt: t }); }
+      tickFeeds(t);
       handlers.ack(writer.write(batch));
       return true;
     },
     refs(pairs) {
-      if (closed || !binance) return;
-      if (!feed && pairs.length) feed = hostBinanceFeed({ ...binance, now, monoNow: now, log: handlers.log }, batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
+      if (closed || !enableBinance || !refs) return;
+      if (!feed && pairs.length) feed = hostBinanceFeed({ connect: refs.connect, fetchImpl: refs.fetchImpl, now, monoNow: now, log: handlers.log }, batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
       feed?.setPairs(pairs);
     },
-    async close() { if (!closed) { closed = true; try { feed?.close(); } finally { store.close(); } } },
+    arcusRefs(pairs) {
+      if (closed || !enableArcus || !refs) return;
+      if (!arcusFeed && pairs.length) arcusFeed = hostArcusFeed({ connect: refs.connect, fetchImpl: refs.fetchImpl, now, monoNow: now, log: handlers.log }, batch => writer.write(batch), (rows, t) => store.saveSourceRefs('arcus', rows, t));
+      arcusFeed?.setPairs(pairs);
+    },
+    retryRefs() {
+      if (!closed && (feed || arcusFeed)) tickFeeds(now());
+    },
+    async close() {
+      if (!closed) {
+        closed = true;
+        try { feed?.close(); } finally {
+          try { arcusFeed?.close(); } finally { store.close(); }
+        }
+      }
+    },
   };
 }
 
 /** 工作线程写入：第一批（或第一份在录的配对）到来时才启动线程；线程退出后 TICK_RESPAWN_MS 内的批次不交出。 */
 export function workerTickSink(file: string, handlers: TickSinkHandlers, now: () => number = Date.now,
   // 引擎向写入端传递的第四参供进程内参考腿使用。工作线程自行创建行情连接。
-  _binance?: Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'>,
+  _refs?: DirectTickRefs,
   startWorker = (tickFile: string) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] })): TickSink {
   let worker: Worker | null = null, closed = false, retryAt = -Infinity, closing: Promise<void> | null = null;
   let cursorRequestId = 0;
   /** 最近一份在录的配对：线程每次启动后先交给它。 */
   let refPairs: readonly BinanceRefPair[] = [];
+  let arcusRefPairs: readonly BinanceRefPair[] = [];
   const spawn = (): Worker | null => {
     if (worker) return worker;
     if (now() < retryAt) return null;
@@ -159,6 +192,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       try {
         if (message.type === 'ack') handlers.ack(message.ack); else if (message.type === 'log') handlers.log(message.line);
         else if (message.type === 'binance') handlers.binance?.(message.stats);
+        else if (message.type === 'arcus') handlers.arcus?.(message.stats);
         else if (message.type === 'storage') handlers.storage?.(message.status);
       }
       catch { /* 应答处理出错不影响后续批次 */ }
@@ -168,6 +202,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       if (worker !== started) return;
       worker = null;
       try { handlers.binance?.(null); } catch { /* 只是状态 */ }
+      try { handlers.arcus?.(null); } catch { /* 只是状态 */ }
       try { handlers.storage?.(null); } catch { /* 只是状态 */ }
       if (closed) return;
       retryAt = now() + TICK_RESPAWN_MS;
@@ -175,6 +210,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       try { handlers.lost(); } catch { /* 只是计数 */ }
     });
     if (refPairs.length) { try { started.postMessage({ type: 'refs', pairs: [...refPairs] } satisfies TickWorkerRequest); } catch { /* 下一次配对变化时再交 */ } }
+    if (arcusRefPairs.length) { try { started.postMessage({ type: 'arcusRefs', pairs: [...arcusRefPairs] } satisfies TickWorkerRequest); } catch { /* 下一次配对变化时再交 */ } }
     return started;
   };
   return {
@@ -193,8 +229,15 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
       if (running) { try { running.postMessage({ type: 'refs', pairs: [...pairs] } satisfies TickWorkerRequest); } catch (error) { handlers.log(`varlighter: 逐笔录制的配对没有交给线程：${text(error)}`); } }
       else if (pairs.length) spawn();
     },
+    arcusRefs(pairs) {
+      if (closed) return;
+      arcusRefPairs = pairs;
+      const running = worker;
+      if (running) { try { running.postMessage({ type: 'arcusRefs', pairs: [...pairs] } satisfies TickWorkerRequest); } catch (error) { handlers.log(`varlighter: Arcus 逐笔录制的配对没有交给线程：${text(error)}`); } }
+      else if (pairs.length) spawn();
+    },
     retryRefs() {
-      if (!closed && !worker && refPairs.length) spawn();
+      if (!closed && !worker && (refPairs.length || arcusRefPairs.length)) spawn();
     },
     async varCursors() {
       const target = !closed && spawn();
@@ -278,7 +321,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
       else if (count === 1) { state.bid = null; state.ask = null; state.gap = false; }
     }
   };
-  let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '';
+  let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '', arcusRefsSent = '';
   let workerError: string | null = null;
   let desiredEnabled = makeSink !== null && initialEnabled;
   let enabled = desiredEnabled;
@@ -315,11 +358,12 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
           stats.dropped += inFlight.ticks.length + inFlight.signals.length;
           markGaps(inFlight.ticks); inFlight = null;
         }
-        stats.storage = null; delete stats.binance;
+        stats.storage = null; delete stats.binance; delete stats.arcus;
         if (!stopping) workerError = reason;
         onSettled?.();
       },
       binance(next) { if (gen !== sinkGen || stopping) return; if (next) stats.binance = next; else delete stats.binance; },
+      arcus(next) { if (gen !== sinkGen || stopping) return; if (next) stats.arcus = next; else delete stats.arcus; },
       storage(next) { if (gen !== sinkGen || stopping) return; stats.storage = next; if (next) workerError = null; },
       log,
     };
@@ -398,6 +442,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
     if (inFlight) { stats.dropped += inFlight.ticks.length + inFlight.signals.length; markGaps(inFlight.ticks); inFlight = null; }
     stats.storage = null;
     delete stats.binance;
+    delete stats.arcus;
   }
 
   return {
@@ -423,11 +468,13 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
           legs.clear();
           stats.legs = 0;
           refsSent = '';
+          arcusRefsSent = '';
           lastBlocked.clear();
           workerError = null;
           stats.error = null;
           stats.storage = null;
           delete stats.binance;
+          delete stats.arcus;
           if (sink) await teardownSink(t, performance.now() + CLOSE_MS);
           if (!desiredEnabled) { workerError = null; stats.error = null; }
           return;
@@ -458,6 +505,16 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
         if (encoded === refsSent) return;
         refsSent = encoded;
         sink.refs?.(pairs);
+      } catch { /* 录制不影响调用方 */ }
+    },
+    /** 在录的配对（第 48 节）：有变化才交给写入端录 Arcus 参考腿。 */
+    setArcusRefPairs(pairs: readonly BinanceRefPair[]): void {
+      if (!sink || closed || !enabled) return;
+      try {
+        const encoded = JSON.stringify(pairs);
+        if (encoded === arcusRefsSent) return;
+        arcusRefsSent = encoded;
+        sink.arcusRefs?.(pairs);
       } catch { /* 录制不影响调用方 */ }
     },
     /** 行情流通知一档变化或轮询腿收到报价时调用；返回是否写入内存缓冲。 */

@@ -97,8 +97,11 @@ export interface TickPullResult { leg: string; added: number; last: number | nul
  * so a line is never written twice. A data file without its cursor is refused rather than started over, so local history
  * older than the server's retention is never cut away.
  */
-type TickSide = 'a' | 'b' | 'binance';
-const BINANCE_LEG = /^binance:[A-Z0-9._-]{1,36}$/;
+type TickSide = 'a' | 'b' | 'binance' | 'arcus';
+const REF_SOURCES: readonly { side: 'binance' | 'arcus'; label: string; pattern: RegExp }[] = [
+  { side: 'binance', label: 'Binance', pattern: /^binance:[A-Z0-9._-]{1,36}$/ },
+  { side: 'arcus', label: 'Arcus', pattern: /^arcus:[A-Z0-9._-]{1,36}$/ },
+];
 interface Tail { after: number; size: number }
 const cursorFile = (file: string): string => `${file}.cursor.json`;
 
@@ -326,15 +329,17 @@ export async function pull({ get, dir: root, symbols = [], enabled = false, tick
         if (!legs.has(leg)) legs.set(leg, [symbol, side]);
       }
     }
-    // Each pair's Binance futures reference leg (docs/dexspread.md 36): the leg key is the one the platform recorded.
-    // A pair without one answers 404; a platform older than v0.139.0 refuses the leg with 400.
-    for (const symbol of wanted) {
-      if (!parsePairKey(symbol)) continue;
-      let leg: string;
-      try { leg = String((await patient(get, `/api/varlighter/ticks?symbol=${encodeURIComponent(symbol)}&leg=binance&after=0&limit=1`, sleep) as TicksView).leg); }
-      catch (error) { if (error instanceof PlatformError && (error.status === 404 || error.status === 400)) continue; throw error; }
-      if (!BINANCE_LEG.test(leg)) throw new Error(`逐笔应答的 Binance 腿键无效：${leg.slice(0, 60)}`);
-      if (!legs.has(leg)) legs.set(leg, [symbol, 'binance']);
+    // Each pair's reference legs (docs/dexspread.md 36, 48): the leg key is the one the platform recorded.
+    // A pair without one answers 404; an older platform refuses the leg with 400.
+    for (const ref of REF_SOURCES) {
+      for (const symbol of wanted) {
+        if (!parsePairKey(symbol)) continue;
+        let leg: string;
+        try { leg = String((await patient(get, `/api/varlighter/ticks?symbol=${encodeURIComponent(symbol)}&leg=${ref.side}&after=0&limit=1`, sleep) as TicksView).leg); }
+        catch (error) { if (error instanceof PlatformError && (error.status === 404 || error.status === 400)) continue; throw error; }
+        if (!ref.pattern.test(leg)) throw new Error(`逐笔应答的 ${ref.label} 腿键无效：${leg.slice(0, 60)}`);
+        if (!legs.has(leg)) legs.set(leg, [symbol, ref.side]);
+      }
     }
     for (const [leg, [symbol, side]] of legs) {
       const result = await pullTicks(get, dir, symbol, side, leg, sleep);

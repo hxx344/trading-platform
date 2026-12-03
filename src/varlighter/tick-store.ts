@@ -56,6 +56,13 @@ export function openTickStore(file: string) {
       );
       CREATE INDEX IF NOT EXISTS signals_t ON signals (t);
       CREATE TABLE IF NOT EXISTS pair_refs (pair TEXT PRIMARY KEY, leg TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS pair_ref_sources (
+        pair TEXT NOT NULL,
+        source TEXT NOT NULL,
+        leg TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (pair, source)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS signal_cursor (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), floor INTEGER NOT NULL);
     `);
     db.prepare('INSERT OR IGNORE INTO signal_cursor (singleton, floor) VALUES (1, ?)').run(hadSignals ? LEGACY_SIGNAL_CURSOR_FLOOR : 0);
@@ -80,6 +87,8 @@ export function openTickStore(file: string) {
   const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
   const addRef = db.prepare('INSERT INTO pair_refs (pair, leg, at) VALUES (?, ?, ?) ON CONFLICT(pair) DO UPDATE SET leg = excluded.leg, at = excluded.at');
   const pruneRefs = db.prepare('DELETE FROM pair_refs WHERE at < ?');
+  const addSourceRef = db.prepare('INSERT INTO pair_ref_sources (pair, source, leg, at) VALUES (?, ?, ?, ?) ON CONFLICT(pair, source) DO UPDATE SET leg = excluded.leg, at = excluded.at');
+  const pruneSourceRefs = db.prepare('DELETE FROM pair_ref_sources WHERE at < ?');
   const pages = db.prepare('PRAGMA page_count'), freePages = db.prepare('PRAGMA freelist_count'), pageSize = db.prepare('PRAGMA page_size');
   const idOf = (key: string): number => {
     const known = legIds.get(key);
@@ -128,9 +137,20 @@ export function openTickStore(file: string) {
       if (!rows.length) return;
       transaction(() => { for (const row of rows) addRef.run(String(row.pair), String(row.leg), Math.trunc(t)); });
     },
+    /** 按参考源分别保存配对到参考腿的映射（第 48 节）：Binance 仍写原 pair_refs 保持兼容与可回滚。 */
+    saveSourceRefs(source: string, rows: readonly { pair: string; leg: string }[], t: number): void {
+      if (!rows.length) return;
+      if (source === 'binance') {
+        transaction(() => { for (const row of rows) addRef.run(String(row.pair), String(row.leg), Math.trunc(t)); });
+        return;
+      }
+      const refSource = String(source);
+      transaction(() => { for (const row of rows) addSourceRef.run(String(row.pair), refSource, String(row.leg), Math.trunc(t)); });
+    },
     /** 删掉 cutoff（毫秒）之前的行；返回删除的逐笔与信号行数。 */
     prune(cutoff: number): number {
       pruneRefs.run(cutoff);
+      pruneSourceRefs.run(cutoff);
       let deleted = Number(pruneSignals.run(cutoff).changes);
       for (const row of allLegs.all() as { id: number }[]) deleted += Number(pruneTicks.run(row.id, cutoff * TICK_SEQ).changes);
       return deleted;
@@ -162,6 +182,7 @@ export function openTickReader(file: string) {
   const { legId, page, first, last, signalsAll, signalsPair } = prepared;
   const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
   let refStatement: typeof first | null = null;
+  let sourceRefStatement: typeof first | null = null;
   const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
   return {
     ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null }[] {
@@ -175,11 +196,16 @@ export function openTickReader(file: string) {
       const a = kOf(first, id), b = kOf(last, id);
       return { firstAt: a === null ? null : Math.floor(a / TICK_SEQ), lastAt: b === null ? null : Math.floor(b / TICK_SEQ) };
     },
-    /** 配对对应的参考腿腿键（第 36 节）；没有对应、或库是还没有这张表的旧版本建的，为 null。 */
-    refOf(pair: string): string | null {
+    /** 配对对应的参考腿腿键（第 36 / 48 节）；没有对应、或库是还没有这张表的旧版本建的，为 null。 */
+    refOf(pair: string, source: 'binance' | 'arcus' = 'binance'): string | null {
       try {
-        refStatement ??= db.prepare('SELECT leg FROM pair_refs WHERE pair = ?');
-        const row = refStatement.get(pair) as { leg: unknown } | undefined;
+        if (source === 'binance') {
+          refStatement ??= db.prepare('SELECT leg FROM pair_refs WHERE pair = ?');
+          const row = refStatement.get(pair) as { leg: unknown } | undefined;
+          return row && typeof row.leg === 'string' ? row.leg : null;
+        }
+        sourceRefStatement ??= db.prepare('SELECT leg FROM pair_ref_sources WHERE pair = ? AND source = ?');
+        const row = sourceRefStatement.get(pair, source) as { leg: unknown } | undefined;
         return row && typeof row.leg === 'string' ? row.leg : null;
       } catch (error) {
         if (error instanceof Error && /no such table/i.test(error.message)) return null;

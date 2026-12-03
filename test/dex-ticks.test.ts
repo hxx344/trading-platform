@@ -688,7 +688,7 @@ test('引擎：启用配对的每条腿在一档推送时录下，到线被挡�
   assert.deepEqual(second.views.signals('lighter:NVDA|entropy:NVDA', null, null).rows, []);
   for (const [call, pattern] of [
     [() => second.views.ticks('BTC|', 'a', null, null), /配对键无效/], [() => second.views.ticks(null, 'a', null, null), /配对键无效/],
-    [() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b 或 binance/], [() => second.views.ticks(LIVE_BTC, 'a', '-1', null), /after 须为非负整数/],
+    [() => second.views.ticks(LIVE_BTC, 'c', null, null), /leg 须为 a、b、binance 或 arcus/], [() => second.views.ticks(LIVE_BTC, 'a', '-1', null), /after 须为非负整数/],
     [() => second.views.ticks(LIVE_BTC, 'a', '1e3', null), /after 须为非负整数/], [() => second.views.ticks(LIVE_BTC, 'a', null, '0'), /limit 须为/],
     [() => second.views.ticks(LIVE_BTC, 'a', null, String(TICKS_PAGE_MAX + 1)), /limit 须为/], [() => second.views.signals('x', null, null), /配对键无效/],
     [() => second.views.signals(null, null, '1001'), /limit 须为/], [() => second.views.signals(null, 'abc', null), /after 须为非负整数/],
@@ -801,9 +801,9 @@ test('引擎：没有给录制库路径的测试引擎不录，状态如实显�
 });
 
 test('开关校验与兼容：readRecordSettings 局部更新与严格报错，normalizeRecordSettings 兼容回退', () => {
-  assert.deepEqual(RECORD_VENUES, ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance']);
-  const partial = readRecordSettings({ venues: { var: false, binance: false } }, DEFAULT_RECORD_SETTINGS);
-  assert.deepEqual(partial, { enabled: true, venues: { var: false, lighter: true, rh: true, entropy: true, xyz: true, binance: false } });
+  assert.deepEqual(RECORD_VENUES, ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance', 'arcus']);
+  const partial = readRecordSettings({ venues: { var: false, binance: false, arcus: false } }, DEFAULT_RECORD_SETTINGS);
+  assert.deepEqual(partial, { enabled: true, venues: { var: false, lighter: true, rh: true, entropy: true, xyz: true, binance: false, arcus: false } });
   assert.deepEqual(readRecordSettings({ enabled: false }, partial), { ...partial, enabled: false });
   for (const bad of [null, [], 'x', { extra: true }, { enabled: 'yes' }, { venues: 'all' }, { venues: { okx: false } }, { venues: { var: 1 } }]) {
     assert.throws(() => readRecordSettings(bad), ParamsError);
@@ -812,7 +812,7 @@ test('开关校验与兼容：readRecordSettings 局部更新与严格报错，n
   assert.deepEqual(normalizeRecordSettings(null, line => warns.push(line)), DEFAULT_RECORD_SETTINGS);
   assert.equal(warns.length, 0);
   const compat = normalizeRecordSettings({ enabled: false, venues: { var: false, future_dex: true } }, line => warns.push(line));
-  assert.deepEqual(compat, { enabled: false, venues: { var: false, lighter: true, rh: true, entropy: true, xyz: true, binance: true } });
+  assert.deepEqual(compat, { enabled: false, venues: { var: false, lighter: true, rh: true, entropy: true, xyz: true, binance: true, arcus: true } });
   assert.equal(warns.length, 0, '未来版本新增的场所键静默忽略');
   const broken = normalizeRecordSettings({ enabled: 'bad', venues: 'bad' }, line => warns.push(line));
   assert.deepEqual(broken, DEFAULT_RECORD_SETTINGS);

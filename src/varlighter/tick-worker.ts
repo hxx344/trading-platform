@@ -2,14 +2,15 @@
 // 有在录的配对时另连 Binance 合约的公开行情，把参考腿的一档直接写进同一个库（第 36 节）。
 // 环境变量只有代理项（主线程以 proxyEnvOnly() 启动，L211），不带任何凭据。
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import type { ArcusTickFeed, ArcusTickStats } from './arcus-ticks.ts';
 import type { BinanceRefPair, BinanceTickFeed, BinanceTickStats } from './binance-ticks.ts';
 import type { Connect } from './feeds.ts';
-import { hostBinanceFeed } from './recorder.ts';
+import { hostArcusFeed, hostBinanceFeed } from './recorder.ts';
 import { TICK_MAINTENANCE_MS, createTickWriter, freeBytesOf, openTickStore, type TickAck, type TickBatch, type TickStorageStatus } from './tick-store.ts';
 
 export interface TickWorkerData { tickFile: string }
-export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'refs'; pairs: BinanceRefPair[] } | { type: 'varCursors'; id: number } | { type: 'close' };
-export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats } | { type: 'storage'; status: TickStorageStatus }
+export type TickWorkerRequest = { type: 'batch'; batch: TickBatch } | { type: 'refs'; pairs: BinanceRefPair[] } | { type: 'arcusRefs'; pairs: BinanceRefPair[] } | { type: 'varCursors'; id: number } | { type: 'close' };
+export type TickWorkerReply = { type: 'ack'; ack: TickAck } | { type: 'log'; line: string } | { type: 'binance'; stats: BinanceTickStats } | { type: 'arcus'; stats: ArcusTickStats } | { type: 'storage'; status: TickStorageStatus }
   | { type: 'varCursors'; id: number; cursors: Map<string, number> } | { type: 'varCursors'; id: number; error: string };
 
 const FEED_MS = 1_000;
@@ -30,12 +31,23 @@ if (!isMainThread && parentPort && isJob(workerData)) {
   const writer = createTickWriter(store, log, undefined, undefined, () => freeBytesOf(tickFile));
   const timer = startTickMaintenance(writer.maintain, status => reply({ type: 'storage', status }));
   let feed: BinanceTickFeed | null = null, sentStats = '', reportedAt = -Infinity;
+  let arcusFeed: ArcusTickFeed | null = null, sentArcusStats = '', arcusReportedAt = -Infinity;
+  const refDeps = () => ({ connect: (url: string) => new WebSocket(url) as unknown as ReturnType<Connect>, fetchImpl: fetch, now: Date.now, monoNow: () => performance.now(), log });
   const feedTimer = setInterval(() => {
-    if (!feed) return;
-    feed.tick();
-    const stats = feed.status(), encoded = JSON.stringify(stats), now = Date.now();
-    if (encoded !== sentStats || now < reportedAt || now - reportedAt >= TICK_MAINTENANCE_MS) {
-      sentStats = encoded; reportedAt = now; reply({ type: 'binance', stats: { ...stats, reportedAt } });
+    const now = Date.now();
+    if (feed) {
+      feed.tick();
+      const stats = feed.status(), encoded = JSON.stringify(stats);
+      if (encoded !== sentStats || now < reportedAt || now - reportedAt >= TICK_MAINTENANCE_MS) {
+        sentStats = encoded; reportedAt = now; reply({ type: 'binance', stats: { ...stats, reportedAt } });
+      }
+    }
+    if (arcusFeed) {
+      arcusFeed.tick();
+      const stats = arcusFeed.status(), encoded = JSON.stringify(stats);
+      if (encoded !== sentArcusStats || now < arcusReportedAt || now - arcusReportedAt >= TICK_MAINTENANCE_MS) {
+        sentArcusStats = encoded; arcusReportedAt = now; reply({ type: 'arcus', stats: { ...stats, reportedAt: now } });
+      }
     }
   }, FEED_MS);
   port.on('message', (message: TickWorkerRequest) => {
@@ -47,16 +59,22 @@ if (!isMainThread && parentPort && isJob(workerData)) {
     if (message.type === 'batch') { reply({ type: 'ack', ack: writer.write(message.batch) }); return; }
     if (message.type === 'refs') {
       if (!feed && message.pairs.length) {
-        feed = hostBinanceFeed({
-          connect: url => new WebSocket(url) as unknown as ReturnType<Connect>, fetchImpl: fetch, now: Date.now, monoNow: () => performance.now(), log,
-        }, batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
+        feed = hostBinanceFeed(refDeps(), batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
       }
       feed?.setPairs(message.pairs);
+      return;
+    }
+    if (message.type === 'arcusRefs') {
+      if (!arcusFeed && message.pairs.length) {
+        arcusFeed = hostArcusFeed(refDeps(), batch => writer.write(batch), (rows, t) => store.saveSourceRefs('arcus', rows, t));
+      }
+      arcusFeed?.setPairs(message.pairs);
       return;
     }
     if (message.type === 'close') {
       clearInterval(timer); clearInterval(feedTimer);
       try { feed?.close(); } catch { /* 正在退出 */ }
+      try { arcusFeed?.close(); } catch { /* 正在退出 */ }
       try { store.close(); } catch { /* 正在退出 */ }
       port.close();
       process.exit(0);

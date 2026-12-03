@@ -3,7 +3,7 @@ import type { RecordingView } from '../../../src/varlighter/views.ts';
 import { api } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import { Badge, useWrite } from './parts.tsx';
-import { binanceRecordingConnection, RECORD_VENUE_OPTIONS, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
+import { RECORD_VENUE_OPTIONS, refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
 import { formatDbBytes } from './varlighter-lead-form.ts';
 
 const counts = new Intl.NumberFormat('zh-CN');
@@ -17,14 +17,17 @@ const time = (value: number | null | undefined) => typeof value === 'number' && 
 export function RecordingPanel({ record, now, fresh, onChanged }: { record?: RecordingView; now: number; fresh: boolean; onChanged?: () => Promise<void> }) {
   const write = useWrite();
   const status = record && recordingStatus(record, fresh, now);
-  const policy = record?.policy, storage = record?.storage, ref = record?.binance;
+  const policy = record?.policy, storage = record?.storage;
   const settings = record?.settings;
   const unavailable = record?.available === false;
   const canToggle = Boolean(settings) && !unavailable && fresh && write.busy === null;
   const binanceEnabled = settings ? settings.enabled && settings.venues.binance : true;
-  const connection = binanceRecordingConnection(ref, fresh, now, policy?.maintenanceMs, binanceEnabled);
+  const arcusEnabled = settings ? settings.enabled && Boolean(settings.venues.arcus) : true;
   const currentStorage = fresh && storage && !storage.error && recordingReportFresh(storage.checkedAt, now, policy?.maintenanceMs);
-  const currentRef = fresh && recordingReportFresh(ref?.reportedAt, now, policy?.maintenanceMs);
+  const refs = [
+    { key: 'binance', label: 'Binance 参考腿', ref: record?.binance, enabled: binanceEnabled },
+    { key: 'arcus', label: 'Arcus 参考腿', ref: record?.arcus, enabled: arcusEnabled },
+  ] as const;
 
   const toggleMaster = (next: boolean) => {
     if (!canToggle) return;
@@ -39,7 +42,7 @@ export function RecordingPanel({ record, now, fresh, onChanged }: { record?: Rec
         if (next && (updated.error || updated.on === false)) {
           return { tone: 'error', text: `逐笔录制总开关已保存，但写入端未能启动${updated.error ? `：${updated.error}` : ''}` };
         }
-        return next ? '逐笔录制总开关已打开，按已选场所恢复写入' : '逐笔录制总开关已关闭，已停写所有逐笔、信号与 Binance 参考腿';
+        return next ? '逐笔录制总开关已打开，按已选场所恢复写入' : '逐笔录制总开关已关闭，已停写所有逐笔、信号与参考腿';
       },
     );
   };
@@ -78,8 +81,8 @@ export function RecordingPanel({ record, now, fresh, onChanged }: { record?: Rec
         </div>
         <div className={settings.enabled ? 'vl-record-venues' : 'vl-record-venues off'} role="group" aria-label="分场所录制开关">
           {RECORD_VENUE_OPTIONS.map(item => {
-            const on = settings.venues[item.id];
-            const legs = item.id === 'binance' ? undefined : record.venueLegs?.[item.id];
+            const on = Boolean(settings.venues[item.id]);
+            const legs = item.id === 'binance' || item.id === 'arcus' ? undefined : record.venueLegs?.[item.id];
             const showLegs = legs !== undefined && (legs > 0 || (settings.enabled && on));
             return <label key={item.id} className={on ? 'vl-check on' : 'vl-check'}>
               <input type="checkbox" checked={on} disabled={!canToggle} onChange={event => toggleVenue(item.id, item.label, event.target.checked)} />
@@ -109,13 +112,19 @@ export function RecordingPanel({ record, now, fresh, onChanged }: { record?: Rec
         {policy ? <span>保留 {count(policy.retentionDays)} 天。库在用超过 {formatDbBytes(policy.maxBytes, 'iec')} 或磁盘可用低于 {formatDbBytes(policy.minFreeBytes, 'iec')} 时停写。</span> : <span>服务未提供保留期与保护阈值。</span>}
       </div>
       {storage?.error ? <p className="vl-note err" role="status">上次存储维护错误：{storage.error}</p> : null}
-      <div className="vl-record-line">
-        <strong>Binance 参考腿</strong><Badge tone={connection.tone}>{connection.text}</Badge>
-        {ref ? <><span>本次工作线程启动以来 · 已确认逐笔 {count(ref.written)} 行 · 丢弃 {count(ref.dropped)} 行</span>
-          <span>已核价 {count(ref.matched)} / {count(ref.pairs)} 对 · {count(ref.symbols)} 个合约</span>
-          <span>参考腿报告 {time(ref.reportedAt)} · 最近一档 {ref.lastTickAt === null ? '尚无' : time(ref.lastTickAt)}</span></> : null}
-      </div>
-      {binanceEnabled && ref?.error ? <p className="vl-note err" role="status">{currentRef ? 'Binance 参考腿错误' : '上次 Binance 参考腿错误'}：{ref.error}</p> : null}
+      {refs.map(item => {
+        const conn = refRecordingConnection(item.ref, fresh, now, policy?.maintenanceMs, item.enabled);
+        const currentRef = fresh && recordingReportFresh(item.ref?.reportedAt, now, policy?.maintenanceMs);
+        return <div key={item.key}>
+          <div className="vl-record-line">
+            <strong>{item.label}</strong><Badge tone={conn.tone}>{conn.text}</Badge>
+            {item.ref ? <><span>本次工作线程启动以来 · 已确认逐笔 {count(item.ref.written)} 行 · 丢弃 {count(item.ref.dropped)} 行</span>
+              <span>已核价 {count(item.ref.matched)} / {count(item.ref.pairs)} 对 · {count(item.ref.symbols)} 个合约</span>
+              <span>参考腿报告 {time(item.ref.reportedAt)} · 最近一档 {item.ref.lastTickAt === null ? '尚无' : time(item.ref.lastTickAt)}</span></> : null}
+          </div>
+          {item.enabled && item.ref?.error ? <p className="vl-note err" role="status">{currentRef ? `${item.label}错误` : `上次${item.label}错误`}：{item.ref.error}</p> : null}
+        </div>;
+      })}
     </>}
   </section>;
 }

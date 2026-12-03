@@ -127,7 +127,7 @@ export { COOLDOWN_KEY, SETTINGS_KEY };
 /** v0.107.0 把保存为 null 的默认 Entropy 手续费一次性升级为 0.2 基点（不覆盖已有自定义值或用户之后主动清空的选择）。 */
 export const ENTROPY_FEE_DEFAULT_MIGRATED_KEY = 'entropy_fee_default_02';
 
-export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; /** 逐笔一档录制库路径（docs/dexspread.md 第 30 节）：不给时正式运行写在 store 同目录的 ticks.sqlite，测试（注入了连接、时钟或内存库）不录；给了路径而不满足正式运行条件时在进程内同步写。 */ tickStoreFile?: string; /** 进程内同步写时也录 Binance 合约参考腿（第 36 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickBinance?: boolean; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
+export interface EngineOptions { store: VarLighterStore; /** 领先测速独立数据库路径（默认与 store 同目录 lead.sqlite）。 */ leadStoreFile?: string; /** 逐笔一档录制库路径（docs/dexspread.md 第 30 节）：不给时正式运行写在 store 同目录的 ticks.sqlite，测试（注入了连接、时钟或内存库）不录；给了路径而不满足正式运行条件时在进程内同步写。 */ tickStoreFile?: string; /** 进程内同步写时也录 Binance 合约参考腿（第 36 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickBinance?: boolean; /** 进程内同步写时也录 Arcus 合约参考腿（第 48 节，用注入的连接与请求；正式运行由工作线程录，不看这一项）。 */ tickArcus?: boolean; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; /** 单调时钟（领先测速用；默认随 custom now 或 performance.now()）。 */ monoNow?: () => number; log?: (line: string) => void; /** Var token 询价；不给就只用公开报价。 */ quoter?: VarQuoter; /** 实盘场所账户（docs/dexspread.md 第 12 节）；不给就是没有配置。 */ accounts?: DexAccountsSource;
   /** 指定录制写入端以便在替身行情下验证工作线程的真实交付与关闭。 */ tickSink?: typeof directTickSink;
   /** 页面录入的实盘凭据（第 13 节）；不给就没有实盘。 */ liveKeys?: LiveKeysStore;
   /** 下单连接器（测试里换成替身）。 */ traders?: (venue: LiveVenue, keys: LiveKeys) => VenueTrader;
@@ -212,7 +212,7 @@ interface VenueRuntime {
 }
 interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
-export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, tickSink, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
+export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, tickArcus = false, tickSink, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
   const now = customNow ?? Date.now;
   const monoNow = customMonoNow ?? (customNow ?? (() => performance.now()));
   const useWsSendTx = wsSendTx ?? (!connect && fetchImpl === fetch);
@@ -457,7 +457,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const makeTickSink = tickSink ?? (useLeadWorker ? workerTickSink : directTickSink);
   const recording = createDexRecording({
     store, now, log, varGapMs: 3 * VAR_POLL_MS,
-    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, tickBinance ? { connect: open, fetchImpl } : undefined),
+    sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, (tickBinance || tickArcus) ? { connect: open, fetchImpl, binance: tickBinance, arcus: tickArcus } : undefined),
     activeKeys: () => activeKeys(), pairOf: key => pairsByKey.get(key), streamOf: venue => live.get(venue)!.stream,
   });
   let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity;
@@ -2974,10 +2974,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const key = upgradeKey(String(symbolRaw ?? '')) ?? reject('invalid_symbol', KEY_HINT), parsed = parsePairKey(key);
     if (!parsed) return reject('invalid_symbol', KEY_HINT);
     const side = legRaw === null || legRaw === undefined ? 'a' : String(legRaw);
-    if (side !== 'a' && side !== 'b' && side !== 'binance') reject('invalid_leg', 'leg 须为 a、b 或 binance');
+    if (side !== 'a' && side !== 'b' && side !== 'binance' && side !== 'arcus') reject('invalid_leg', 'leg 须为 a、b、binance 或 arcus');
     const after = cursorOf(afterRaw, 'after'), limit = limitOf(limitRaw, TICKS_PAGE_MAX), db = ticksDb();
-    // Binance 参考腿（第 36 节）的腿键来自录制库里记下的对应关系，不按代码猜。
-    const leg = side === 'binance' ? db?.refOf(key) ?? reject('binance_unmapped', '这个配对没有录到对应的 Binance 合约', 404) : legKey(side === 'a' ? parsed.a : parsed.b);
+    // 参考腿（第 36 / 48 节）的腿键来自录制库里记下的对应关系，不按代码猜。
+    const leg = side === 'binance'
+      ? db?.refOf(key, 'binance') ?? reject('binance_unmapped', '这个配对没有录到对应的 Binance 合约', 404)
+      : side === 'arcus'
+        ? db?.refOf(key, 'arcus') ?? reject('arcus_unmapped', '这个配对没有录到对应的 Arcus 合约', 404)
+        : legKey(side === 'a' ? parsed.a : parsed.b);
     const found = db ? db.ticksAfter(leg, after, limit) : [];
     const rows: TicksView['rows'] = [];
     let bytes = 0;

@@ -123,6 +123,7 @@ export const RECORD_VENUE_OPTIONS: readonly { id: RecordVenue; label: string }[]
   { id: 'entropy', label: 'Entropy' },
   { id: 'xyz', label: 'XYZ' },
   { id: 'binance', label: 'Binance 参考腿' },
+  { id: 'arcus', label: 'Arcus 参考腿' },
 ];
 export function recordingToggleBody(change: { enabled?: boolean; venue?: { id: RecordVenue; on: boolean } }): { enabled?: boolean; venues?: Partial<Record<RecordVenue, boolean>> } {
   return {
@@ -151,7 +152,7 @@ export function recordingStatus(record: RecordingView, fresh: boolean, now: numb
   if (record.legs === 0) {
     const venues = record.settings?.venues;
     if (venues && !venues.var && !venues.lighter && !venues.rh && !venues.entropy && !venues.xyz) {
-      return venues.binance ? { text: '已启用 · 仅录参考腿', tone: 'info' } : { text: '已启用 · 全部场所已关', tone: 'warn' };
+      return venues.binance || venues.arcus ? { text: '已启用 · 仅录参考腿', tone: 'info' } : { text: '已启用 · 全部场所已关', tone: 'warn' };
     }
     return { text: '已启用 · 等待配对', tone: '' };
   }
@@ -159,7 +160,7 @@ export function recordingStatus(record: RecordingView, fresh: boolean, now: numb
   return { text: '已启用', tone: 'info' };
 }
 
-export function binanceRecordingConnection(ref: RecordingView['binance'], fresh: boolean, now: number, interval: number | undefined, enabled = true): RecordingBadge {
+export function refRecordingConnection(ref: RecordingView['binance'], fresh: boolean, now: number, interval: number | undefined, enabled = true): RecordingBadge {
   if (!enabled) return { text: '已关闭', tone: '' };
   if (!ref) return { text: '未收到工作线程报告', tone: '' };
   if (!fresh) return { text: '连接待更新', tone: 'warn' };
@@ -169,6 +170,7 @@ export function binanceRecordingConnection(ref: RecordingView['binance'], fresh:
   if (ref.reportedAt === undefined) return { text: '上次报告未连接', tone: '' };
   return ref.pairs === 0 && !ref.error ? { text: '等待配对', tone: '' } : { text: '行情未连接', tone: 'warn' };
 }
+export const binanceRecordingConnection = refRecordingConnection;
 
 type SignalRow = Pick<StateRow, 'rich' | 'cheap' | 'entryBps' | 'entryBpsRich' | 'entryBpsCheap' | 'arb' | 'arbReady' | 'directions'>;
 /** 只比较允许开仓的方向。若两侧同时过线，与策略 decide 一样优先卖 A；自适应套利未就绪时不计入机会。 */

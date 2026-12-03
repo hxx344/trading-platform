@@ -50,14 +50,15 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   assert.equal(recordingStatus(failed, true, now + 86_400_000).text, '上次存储维护失败');
   assert.equal(recordingStatus(record, false, now).text, '状态待更新');
   assert.equal(recordingStatus({ on: true }, true, now).text, '状态未上报');
-  const allOn = { enabled: true, venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true } };
+  const allOn = { enabled: true, venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true, arcus: true } };
   assert.equal(recordingStatus({ ...record, on: false, settings: { ...allOn, enabled: false } }, true, now).text, '已关闭');
   assert.deepEqual(recordingStatus({ ...record, on: true, settings: { ...allOn, enabled: false } }, true, now), { text: '正在停写', tone: 'warn' });
-  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: true } } }, true, now), { text: '已启用 · 仅录参考腿', tone: 'info' });
-  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: false } } }, true, now), { text: '已启用 · 全部场所已关', tone: 'warn' });
-  assert.equal(RECORD_VENUE_OPTIONS.length, 6);
+  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: true, arcus: false } } }, true, now), { text: '已启用 · 仅录参考腿', tone: 'info' });
+  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: false, arcus: true } } }, true, now), { text: '已启用 · 仅录参考腿', tone: 'info' });
+  assert.deepEqual(recordingStatus({ ...record, legs: 0, lastWriteAt: null, settings: { enabled: true, venues: { var: false, lighter: false, rh: false, entropy: false, xyz: false, binance: false, arcus: false } } }, true, now), { text: '已启用 · 全部场所已关', tone: 'warn' });
+  assert.equal(RECORD_VENUE_OPTIONS.length, 7);
   assert.deepEqual(recordingToggleBody({ enabled: false }), { enabled: false });
-  assert.deepEqual(recordingToggleBody({ venue: { id: 'var', on: false } }), { venues: { var: false } });
+  assert.deepEqual(recordingToggleBody({ venue: { id: 'arcus', on: false } }), { venues: { arcus: false } });
 });
 
 test('Binance 的连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分', () => {

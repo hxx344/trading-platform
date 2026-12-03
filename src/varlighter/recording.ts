@@ -48,12 +48,14 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, streamOf, 
     try {
       const byMarket = new Map<string, string>(), polled = new Map<string, number>();
       const readers = new Map<string, (() => TopQuote | null) | null>();
-      const refs: BinanceRefPair[] = [], nextCounts = emptyCounts();
+      const refs: BinanceRefPair[] = [], arcusRefs: BinanceRefPair[] = [], nextCounts = emptyCounts();
       for (const key of settings.enabled && recorder.enabled() ? activeKeys() : []) {
         const pair = pairOf(key);
         if (!pair || pair.identity === 'mismatch') continue;
-        if (settings.venues.binance) {
-          refs.push({ pair: pair.key, bases: [pair.a, pair.b].map(leg => ({ symbol: leg.symbol, mark: leg.market.mark })) });
+        if (settings.venues.binance || settings.venues.arcus) {
+          const refPair: BinanceRefPair = { pair: pair.key, bases: [pair.a, pair.b].map(leg => ({ symbol: leg.symbol, mark: leg.market.mark })) };
+          if (settings.venues.binance) refs.push(refPair);
+          if (settings.venues.arcus) arcusRefs.push(refPair);
         }
         for (const leg of [pair.a, pair.b]) {
           const venue = leg.venue;
@@ -78,6 +80,7 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, streamOf, 
       counts = nextCounts;
       recorder.setLegs(readers);
       recorder.setRefPairs(refs);
+      recorder.setArcusRefPairs(arcusRefs);
     } catch (error) {
       log(`varlighter: 逐笔录制的腿没有更新：${String(error instanceof Error ? error.message : error).slice(0, 200)}`);
     }

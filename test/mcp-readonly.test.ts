@@ -137,6 +137,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL', after: 555, limit: 200 });
     await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA' });
     await call(recGet, 'varlighter', { view: 'ticks', symbol: 'xyz:SKHX|entropy:SKHX', leg: 'b', after: 1795000000000001, limit: 1000 });
+    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA', leg: 'arcus' });
     await call(recGet, 'varlighter', { view: 'signals' });
     await call(recGet, 'varlighter', { view: 'signals', symbol: 'xyz:NVDA|entropy:NVDA', after: 7, limit: 20 });
     await call(recGet, 'varlighter', { view: 'entropy_cost', from: 10, to: 20, limit: 5 });
@@ -158,6 +159,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=555&limit=200',
       '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=a&after=0&limit=500',
       '/api/varlighter/ticks?symbol=xyz%3ASKHX%7Centropy%3ASKHX&leg=b&after=1795000000000001&limit=1000',
+      '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=arcus&after=0&limit=500',
       '/api/varlighter/signals?after=0&limit=100',
       '/api/varlighter/signals?symbol=xyz%3ANVDA%7Centropy%3ANVDA&after=7&limit=20',
       '/api/varlighter/entropy-cost?from=10&to=20&limit=5',

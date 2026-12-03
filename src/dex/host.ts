@@ -19,7 +19,7 @@ import type { VariationalFetcher } from '../vendor/variational-market.mjs';
  * `variationalFetch`：Var token 询价的传输（默认经 python3 传输脚本），测试里换成替身。`tokenSource`：Var token 的来源；
  * DEX 服务里是执行面推来的内存值，不给就读 `dir` 里的 token 文件（本机测试）。
  */
-export interface VarLighterOptions { liveKeys?: import('../varlighter/livekeys.ts').LiveKeysStore; traders?: import('../varlighter/engine.ts').EngineOptions['traders']; signerProblem?: () => string | null; lighterAuth?: import('../varlighter/engine.ts').EngineOptions['lighterAuth']; leadStoreFile?: string; /** 逐笔录制库路径；正式运行不给（同目录 ticks.sqlite），本地预览给。 */ tickStoreFile?: string; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; monoNow?: () => number; variationalFetch?: VariationalFetcher; tokenSource?: () => TokenSource; /** 实盘场所账户；不给就是没有配置。 */ accounts?: DexAccountsSource }
+export interface VarLighterOptions { liveKeys?: import('../varlighter/livekeys.ts').LiveKeysStore; traders?: import('../varlighter/engine.ts').EngineOptions['traders']; signerProblem?: () => string | null; lighterAuth?: import('../varlighter/engine.ts').EngineOptions['lighterAuth']; leadStoreFile?: string; /** 逐笔录制库路径；正式运行不给（同目录 ticks.sqlite），本地预览给。 */ tickStoreFile?: string; /** 进程内同步写时启用的参考腿（预览与测试用）。 */ tickBinance?: boolean; tickArcus?: boolean; fetchImpl?: FetchLike; connect?: Connect; now?: () => number; monoNow?: () => number; variationalFetch?: VariationalFetcher; tokenSource?: () => TokenSource; /** 实盘场所账户；不给就是没有配置。 */ accounts?: DexAccountsSource }
 export interface VarLighterHolder { engine: VarLighterEngine | null; error: string | null }
 
 export interface VarLighterViews {

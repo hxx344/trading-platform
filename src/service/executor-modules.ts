@@ -6,7 +6,6 @@ import type { ServiceConfig } from './config.ts';
 import type { ModuleProbes } from './module-guard.ts';
 import { registerModuleHttp, type ModuleHttp } from './module-routes.ts';
 import { SWITCH_KEYS } from './module-switch.ts';
-import { fundingRankingHttp, type FundingRankingReader } from './funding-ranking.ts';
 import { newsHttp, newsLoop, newsViews, type NewsHolder } from './news.ts';
 import { createVarScreenerModule, varScreenerHttp } from './var-screener.ts';
 
@@ -61,11 +60,10 @@ interface ObserverOptions {
   news?: NewsOptions;
   varScreener?: VarScreenerOptions;
   externalFunding: NonNullable<VarScreenerOptions['externalFunding']>;
-  readFundingRanking?: FundingRankingReader;
 }
 
 /** The observers are constructed before trading wiring. They do not receive an executor, credentials or a store. */
-export function prepareObserverModules({ config, dir, news, varScreener, externalFunding, readFundingRanking }: ObserverOptions) {
+export function prepareObserverModules({ config, dir, news, varScreener, externalFunding }: ObserverOptions) {
   const newsOptions = config.news === false ? undefined : news;
   const holder: NewsHolder = { feed: null };
   const newsView = newsOptions ? newsViews(holder) : undefined;
@@ -81,7 +79,6 @@ export function prepareObserverModules({ config, dir, news, varScreener, externa
       http: varScreenerHttp(() => screener?.views),
       run: screener?.run,
     },
-    fundingRanking: { http: fundingRankingHttp(readFundingRanking) },
   } satisfies Record<string, ExecutorModule>;
   return {
     modules,

@@ -73,6 +73,7 @@ import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
+import { fundingRankingHttp } from './funding-ranking.ts';
 import { mevSummary } from './mev-config.ts';
 import { DEX_TOKEN_TICK_MS, createDexLink } from './dex.ts';
 import type { NewsOptions } from '../news/feed.ts';
@@ -366,7 +367,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
   const { modules: observers, varDirectory } = prepareObserverModules({
     config, dir, news: newsOptions, varScreener: varScreenerOptions,
-    readFundingRanking: marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
     externalFunding: () => {
       const source = monitor?.perpetual;
       return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
@@ -661,6 +661,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     },
     monitor: monitor ? {
       views: { monitor: monitorViews(monitor) },
+      http: monitor.perpetual ? fundingRankingHttp(marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined) : undefined,
       run: context => monitorLoops(monitor, context),
       beginStop: () => stopMonitor(monitor),
     } : undefined,
@@ -703,6 +704,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let boundModules: ReturnType<typeof assembleExecutorModules>;
   try { boundModules = assembleExecutorModules(moduleManifest); }
   catch (error) {
+    fundingbook.close();
     try { asterUnwind.close(); } finally { closeBeforeRuntime(); }
     throw error;
   }

@@ -18,7 +18,7 @@ export interface FundingBookViews {
   round(id: number): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
 }
-export interface FundingBookManager { views: FundingBookViews; loop(context: LoopContext): Promise<void>; shutdown(): void }
+export interface FundingBookManager { views: FundingBookViews; loop(context: LoopContext): Promise<void>; shutdown(): void; close(): void }
 
 /** 合约价差监控给本模块的只读入口；没有配置监控时为 null。 */
 export function perpetualSource(monitor: () => PerpetualMonitor | null | undefined): () => MarketSource | null {
@@ -46,6 +46,13 @@ export function openFundingBook(dir: string, source: () => MarketSource | null, 
     store = null;
   }
   const current = (): FundingBookEngine['views'] => engine?.views ?? (() => { throw new FundingBookError(503, 'unavailable', `资金费组合模块不可用：${error ?? '未知原因'}`); })();
+  const close = (): void => {
+    engine?.quiesce();
+    try { store?.close(); } catch { /* 关库失败不影响停服 */ }
+    store = null;
+    engine = null;
+    error ??= '服务正在停止';
+  };
   return {
     views: {
       state: () => current().state(),
@@ -62,7 +69,8 @@ export function openFundingBook(dir: string, source: () => MarketSource | null, 
     shutdown(): void { engine?.quiesce(); },
     async loop(context: LoopContext): Promise<void> {
       try { await engine?.loop(context); }
-      finally { engine?.quiesce(); try { store?.close(); } catch { /* 关库失败不影响停服 */ } store = null; engine = null; error ??= '服务正在停止'; }
+      finally { close(); }
     },
+    close,
   };
 }

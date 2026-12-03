@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
+import { FUNDINGBOOK_FILE } from '../src/fundingbook/store.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { createMarketClient } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
 import { readFundingRankingSnapshot } from '../src/market/funding-ranking-client.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { activeConfig, parseServiceConfig } from '../src/service/config.ts';
 import { assembleExecutorModules, prepareObserverModules } from '../src/service/executor-modules.ts';
+import { fundingRankingHttp } from '../src/service/funding-ranking.ts';
 import { crossexSwitchBlockers } from '../src/service/crossex.ts';
 import { guardModuleSwitch } from '../src/service/module-guard.ts';
 import { moduleStates } from '../src/service/module-switch.ts';
@@ -66,14 +72,9 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
   const calls: { operation: string; input: unknown }[] = [];
   let malformed = false;
   let holdSnapshot: (() => Promise<void>) | undefined;
-  const observers = prepareObserverModules({
-    config: {}, dir: harness.dir, externalFunding: () => null,
-    readFundingRanking: signal => readFundingRankingSnapshot(market, signal),
-  });
   let enabled = true;
   let legacyRouteCalls = 0;
   const modules = assembleExecutorModules({
-    ...observers.modules,
     competingRoute: { http: {
       key: 'competingRoute',
       enabled: () => true,
@@ -84,6 +85,7 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
       }],
     } },
     monitor: {
+      http: fundingRankingHttp(signal => readFundingRankingSnapshot(market, signal)),
       views: { monitor: {
         state: () => ({ markets: ['perpetual'] }),
         enabled: () => enabled,
@@ -165,6 +167,143 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
   }
 });
 
+test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-ranking-registration-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const socket = process.platform === 'win32' ? `\\\\.\\pipe\\ranking-registration-${randomUUID()}` : join(root, 'market.sock');
+  const ranking = '/api/monitor/perpetual/funding-ranking';
+  const snapshot = {
+    schemaVersion: 1, status: 'connecting', generatedAt: Date.now(),
+    coverage: { venues: 0, onlineVenues: 0, contracts: 0, eligible: 0, missing: 0, stale: 0 },
+    rows: [],
+  };
+  const calls: { operation: string; input: unknown }[] = [];
+  const market = createMarketServer({ fundingRanking: {
+    call(operation, input) { calls.push({ operation, input }); return Promise.resolve(snapshot); },
+    stream() {},
+  } }, 'market-ranking');
+  t.after(() => market.close());
+  market.server.listen(socket);
+  await once(market.server, 'listening');
+  const startService = await loadService();
+  const scenarios = [
+    { name: '没有监控配置', config: {}, ipc: socket, status: 404 },
+    { name: '监控模块已关闭', config: { monitor: { perpetual: {} }, disabledModules: ['monitor'] }, ipc: socket, status: 404 },
+    { name: '没有选择合约价差', config: { monitor: { anthropic: {} } }, ipc: socket, status: 404 },
+    { name: '已配置合约价差但没有行情套接字', config: { monitor: { perpetual: {} } }, ipc: undefined, status: 503 },
+    { name: '已配置合约价差且有行情套接字', config: { monitor: { perpetual: {} } }, ipc: socket, status: 200 },
+  ];
+  for (const [index, scenario] of scenarios.entries()) {
+    await t.test(scenario.name, async () => {
+      const dir = join(root, 'executor-' + index);
+      const run = await startService(serviceOptions(dir, scenario.config, scenario.ipc));
+      try {
+        const { link, cookie } = await serviceLogin(dir);
+        const get = () => fetch(new URL(ranking, link), { headers: { cookie } });
+        const before = calls.length;
+        const reply = await get();
+        assert.equal(reply.status, scenario.status);
+        if (scenario.status !== 200) {
+          const expected = scenario.status === 404 ? 'not_found' : 'market_unavailable';
+          assert.equal((await reply.json() as { code: string }).code, expected);
+          assert.equal(calls.length, before, '该场景不向 market 请求排行');
+          return;
+        }
+        assert.deepEqual(await reply.json(), snapshot);
+        assert.deepEqual(calls.slice(before), [{ operation: 'fundingRanking.snapshot', input: null }]);
+        const paused = await fetch(new URL('/api/monitor/perpetual/control', link), {
+          method: 'POST', headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: false, revision: 0 }),
+        });
+        assert.equal(paused.status, 200);
+        assert.equal((await paused.json() as { enabled: boolean }).enabled, false);
+        const disabled = await get();
+        assert.equal(disabled.status, 423);
+        assert.equal((await disabled.json() as { code: string }).code, 'monitor_disabled');
+        assert.equal(calls.length, before + 1, '监控暂停后不再向 market 请求排行');
+      } finally { await run.shutdown(); await run.done; }
+    });
+  }
+});
+
+test('模块装配失败会关闭资金费组合库，同目录可以重试并正常停服', { timeout: 15_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-assembly-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const startService = await loadService(true);
+  const options = serviceOptions(dir);
+  const close = DatabaseSync.prototype.close;
+  let closed = 0;
+  t.mock.method(DatabaseSync.prototype, 'close', function (this: DatabaseSync): void {
+    const location = this.location();
+    close.call(this);
+    if (location && basename(location) === FUNDINGBOOK_FILE) closed++;
+  });
+
+  await assert.rejects(startService(options), /重复的 HTTP 模块：news/);
+  assert.equal(closed, 1, '后台循环尚未启动，装配失败已释放数据库');
+  const run = await startService(options);
+  try {
+    const { link, cookie } = await serviceLogin(dir);
+    const reply = await fetch(new URL('/api/fundingbook/state', link), { headers: { cookie } });
+    assert.equal(reply.status, 200);
+    assert.equal((await reply.json() as { settings: { enabled: boolean } }).settings.enabled, false);
+  } finally { await run.shutdown(); await run.done; }
+  assert.equal(closed, 2, '成功重启后的正常停服只关闭一次');
+});
+
+function serviceOptions(dir: string, raw: Record<string, unknown> = {}, marketSocketPath?: string) {
+  // Start with an initialized directory. Fresh directory fsync and account locks are Linux-only.
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'environment'), 'mainnet\n');
+  const config = activeConfig(parseServiceConfig({ secretsFile: join(dir, 'secrets.json'), pairs: [], ...raw }));
+  const offline = async () => { throw new Error('测试仅使用本机行情替身'); };
+  return {
+    config, secrets: { accounts: new Map(), feishu: null }, dir, port: 0, marketSocketPath,
+    fetchImpl: offline, monitorFetch: offline, variationalFetch: offline, updateFetch: offline, mevOptions: { fetchImpl: offline },
+  };
+}
+
+async function serviceLogin(dir: string) {
+  const link = await waitFor(() => {
+    try { return readFileSync(join(dir, 'access-url'), 'utf8').trim().split('\n').at(-1); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  });
+  const login = await fetch(link, { redirect: 'manual' });
+  return { link, cookie: login.headers.getSetCookie()[0]!.split(';', 1)[0]! };
+}
+
+/** Run the actual service entry with test-only substitutes for its direct dependencies. */
+async function loadService(rejectFirstAssembly = false): Promise<typeof import('../src/service/main.ts')['startService']> {
+  const entry = new URL('../src/service/main.ts', import.meta.url);
+  const substitutes = new Map<string, string>();
+  if (process.platform !== 'linux') {
+    const locks = new URL('../src/live/setup.ts', import.meta.url).href;
+    substitutes.set('../live/setup.ts', `export * from ${JSON.stringify(locks)};
+      export async function holdAccountLocks(accounts) {
+        if (accounts.length !== 0) throw new Error('测试不得装配交易账户');
+        return { release() {} };
+      }`);
+  }
+  if (rejectFirstAssembly) {
+    entry.search = '?test=registration-failure';
+    const assembly = new URL('../src/service/executor-modules.ts', import.meta.url).href;
+    substitutes.set('./executor-modules.ts', `import { assembleExecutorModules as assemble } from ${JSON.stringify(assembly)};
+      export * from ${JSON.stringify(assembly)};
+      let reject = true;
+      export function assembleExecutorModules(manifest) {
+        if (!reject) return assemble(manifest);
+        reject = false;
+        return assemble({ ...manifest, duplicate: manifest.news });
+      }`);
+  }
+  const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+    const substitute = context.parentURL === entry.href ? substitutes.get(specifier) : undefined;
+    return substitute ? { url: 'data:text/javascript,' + encodeURIComponent(substitute), shortCircuit: true } : nextResolve(specifier, context);
+  } });
+  try { return (await import(entry.href) as typeof import('../src/service/main.ts')).startService; }
+  finally { hooks.deregister(); }
+}
+
 async function waitFor<T>(read: () => T | undefined): Promise<T> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
@@ -222,7 +361,7 @@ for (const enabled of [true, false]) {
         assert.equal((await get(path)).status, enabled ? 200 : 404);
       }
       assert.equal((await get('/api/var-screener/watch')).status, 404);
-      assert.equal((await get('/api/monitor/perpetual/funding-ranking')).status, 503, '未配置行情 IPC 时排行单独不可用');
+      assert.equal((await get('/api/monitor/perpetual/funding-ranking')).status, 404, '筛选和快讯的装配不会挂载排行');
       assert.equal((await get('/api/state')).status, 200);
       if (enabled) {
         const directory = observers.varDirectory!;

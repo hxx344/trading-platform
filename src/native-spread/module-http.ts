@@ -1,0 +1,80 @@
+import { ContractError, UUID, exactKeys } from '../contracts.ts';
+import { NATIVE_MANUAL_REFRESH_MIN_MS } from '../dual-leg/native-portfolio.ts';
+import { NATIVE_SYMBOLS } from '../live/native-symbols.ts';
+import type { ModuleHttp, ModuleRequest } from '../module-routes.ts';
+
+export interface NativeSpreadHttpViews {
+  varSession?: {
+    view(): unknown;
+    update(body: unknown): Promise<unknown>;
+    refreshNow?(body: unknown): Promise<unknown>;
+    remove?(body: unknown): Promise<unknown>;
+  };
+  symbols?(): unknown;
+  details?(input: unknown, signal: AbortSignal): Promise<unknown>;
+}
+
+export interface NativeSpreadHttpExecution {
+  nativeConfigured(): boolean;
+  nativeRequestStatus(input: unknown, session: string): unknown;
+  nativeState(): unknown;
+  refreshNativePortfolio(options: { minIntervalMs: number }): Promise<unknown>;
+  nativePreview(input: unknown, session: string): Promise<unknown>;
+  startNative(input: unknown, session: string): unknown;
+  stopNative(id: string): unknown;
+}
+
+const noSession = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' } };
+const noNative = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所交易' } };
+const ok = (body: unknown) => ({ status: 200, body });
+
+function session(request: ModuleRequest): string {
+  if (request.access !== 'session') throw new ContractError(401, 'session', '需要登录');
+  return request.sessionId;
+}
+
+export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: NativeSpreadHttpViews | undefined): ModuleHttp {
+  const variational = views?.varSession;
+  return {
+    key: 'nativeSpread',
+    enabled: () => execution.nativeConfigured(),
+    routes: [
+      { method: 'GET', path: '/api/native-spread/var-session', handle: () => variational ? ok(variational.view()) : noSession },
+      { method: 'POST', path: '/api/native-spread/var-session', handle: async request => variational
+        ? ok(await variational.update(await request.readJson())) : noSession },
+      { method: 'POST', path: '/api/native-spread/var-session/refresh', handle: async request => variational?.refreshNow
+        ? ok(await variational.refreshNow(await request.readJson())) : noSession },
+      { method: 'POST', path: '/api/native-spread/var-session/remove', handle: async request => variational?.remove
+        ? ok(await variational.remove(await request.readJson())) : noSession },
+      { method: 'GET', path: '/api/native-spread/symbols', handle: () => {
+        if (!execution.nativeConfigured()) return noNative;
+        return ok(views?.symbols ? views.symbols() : { symbols: [...NATIVE_SYMBOLS], core: [...NATIVE_SYMBOLS], source: 'static' });
+      } },
+      { method: 'GET', path: '/api/native-spread/details', timeoutMs: 20_000, handle: async ({ url, signal }) => {
+        if (!execution.nativeConfigured()) return noNative;
+        if (!views?.details) return { status: 503, body: { code: 'not_ready', message: '原生跨所详情尚未初始化' } };
+        const query = Object.fromEntries(url.searchParams);
+        if (Object.keys(query).length !== url.searchParams.size) return { status: 400, body: { code: 'invalid_query', message: '查询参数重复' } };
+        return ok(await views.details(query, signal));
+      } },
+      { method: 'POST', path: '/api/native-spread/request-status', handle: async request =>
+        ok(execution.nativeRequestStatus(await request.readJson(), session(request))) },
+      { method: 'GET', path: '/api/native-spread/state', handle: () => ok(execution.nativeState()) },
+      { method: 'POST', path: '/api/native-spread/refresh', handle: async request => {
+        exactKeys(await request.readJson(), []);
+        return ok(await execution.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS }));
+      } },
+      { method: 'POST', path: '/api/native-spread/preview', handle: async request =>
+        ok(await execution.nativePreview(await request.readJson(), session(request))) },
+      { method: 'POST', path: '/api/native-spread/start', handle: async request =>
+        ok(execution.startNative(await request.readJson(), session(request))) },
+      { method: 'POST', path: '/api/native-spread/stop', handle: async request => {
+        const body = exactKeys(await request.readJson(), ['id', 'requestId']);
+        if (typeof body.id !== 'string' || !UUID.test(body.id) || typeof body.requestId !== 'string' || !UUID.test(body.requestId)) {
+          throw new ContractError(400, 'native_rule', '规则或请求编号无效');
+        }
+        return ok(execution.stopNative(body.id));
+      } },
+    ],
+  };
+}

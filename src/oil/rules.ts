@@ -261,18 +261,16 @@ function openDatabase(file: string): DatabaseSync {
     // A table left by something else is refused before the version is stamped on it.
     const columns = (db.prepare('PRAGMA table_info(rules)').all() as { name: string }[]).map(column => column.name).join(',');
     if (columns !== 'id,revision,created_at,config,state') throw new Error(`rules 表结构不符：${columns}`);
-    const backfill = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rule_trade_identities'").get();
     db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION}; BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS rule_trade_identities (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
         digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS rule_trade_requests (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
         digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL)`);
-    if (backfill) {
-      try {
-        db.exec(`INSERT OR IGNORE INTO rule_trade_identities (request_id, action, digest, session, rule_id, accepted_at)
-          SELECT request_id, action, digest, session, rule_id, accepted_at FROM rule_trade_requests`);
-      } catch (error) { if (!db.isTransaction) throw error; }
-    }
+    try {
+      db.exec(`INSERT OR IGNORE INTO rule_trade_identities (request_id, action, digest, session, rule_id, accepted_at)
+        SELECT request_id, action, digest, session, rule_id, accepted_at FROM rule_trade_requests AS candidate
+        WHERE NOT EXISTS (SELECT 1 FROM rule_trade_identities WHERE request_id=candidate.request_id)`);
+    } catch (error) { if (!db.isTransaction) throw error; }
     db.exec('COMMIT');
   } catch (error) { db.close(); throw error; }
   return db;
@@ -317,7 +315,8 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
   function selectReceipt(requestId: string, scope: { action: string; session: string }, expected?: { digest: string; rule_id: string }) {
     const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId)
-      ?? earlierTradeRequest(db, 'rule_trade_requests', requestId, ['action', 'session', 'rule_id', 'digest', 'accepted_at']);
+      ?? earlierTradeRequest(db, 'rule_trade_requests', requestId,
+        ['action', 'session', 'rule_id', 'digest', 'accepted_at'], { allowUnindexed: !!expected && scope.action === 'disable' });
     if (!prior) return;
     const differentScope = (prior.session !== undefined && prior.session !== scope.session) ||
       (prior.action !== undefined && prior.action !== scope.action);

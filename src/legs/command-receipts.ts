@@ -35,9 +35,15 @@ export function rethrowCommandWrite(error: unknown): never {
 
 /** Older candidate rows can still prove a conflict if a different column is unreadable. */
 export function earlierTradeRequest(db: DatabaseSync, table: 'trade_request_receipts' | 'rule_trade_requests', requestId: string,
-    fields: readonly string[]): Record<string, SQLOutputValue> | undefined {
+    fields: readonly string[], { allowUnindexed = false } = {}): Record<string, SQLOutputValue> | undefined {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type IN ('table','view')").get(table)) return;
-  if (!db.prepare(`SELECT 1 FROM ${table} WHERE request_id=?`).get(requestId)) return;
+  try {
+    if (!db.prepare(`SELECT 1 FROM ${table} WHERE request_id=?`).get(requestId)) return;
+  } catch (error) {
+    // The unpublished transition table is optional for a stop backed by the original ledger.
+    if (!allowUnindexed) throw error;
+    return;
+  }
   const row: Record<string, SQLOutputValue> = {};
   for (const field of fields) {
     try {
@@ -56,7 +62,6 @@ function assertIdentity(row: Partial<CommandIdentity>, expected: ExpectedIdentit
 
 /** The original writer/pruner keeps its published schema version and only depends on the durable identity archive. */
 export function installCommandReceipts(db: DatabaseSync): void {
-  const backfill = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='trade_request_identities'").get();
   db.exec(`
     CREATE TABLE IF NOT EXISTS trade_request_identities (
       request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL, session TEXT NOT NULL,
@@ -77,20 +82,39 @@ export function installCommandReceipts(db: DatabaseSync): void {
       SELECT RAISE(ABORT, 'request_reused');
     END;
   `);
-  if (backfill) {
-    try {
-      db.exec(`INSERT OR IGNORE INTO trade_request_identities
-        (request_id, kind, digest, session, job_id, accepted_at, refusal_code, refusal_message)
-        SELECT request_id, kind, digest, session, job_id, accepted_at, refusal_code, refusal_message
-        FROM trade_request_receipts`);
-    } catch (error) {
-      // Keep candidate rows available to the narrow compatibility read if their table is partly damaged.
-      if (!db.isTransaction) throw error;
-    }
+  db.exec('DROP TRIGGER IF EXISTS trade_request_command_native_no_reuse; DROP TRIGGER IF EXISTS trade_request_native_no_reuse');
+  if (hasNativeStarts(db)) {
+    // Both writers from v0.166.2 still use these original tables after a rollback.
+    db.exec(`
+      CREATE TRIGGER trade_request_command_native_no_reuse BEFORE INSERT ON commands
+        WHEN EXISTS (SELECT 1 FROM native_spread_rules WHERE request=NEW.request_id)
+      BEGIN
+        SELECT RAISE(ABORT, 'request_reused');
+      END;
+      CREATE TRIGGER trade_request_native_no_reuse BEFORE INSERT ON native_spread_rules
+        WHEN EXISTS (SELECT 1 FROM commands WHERE request_id=NEW.request)
+          OR EXISTS (SELECT 1 FROM trade_request_identities WHERE request_id=NEW.request)
+      BEGIN
+        SELECT RAISE(ABORT, 'request_reused');
+      END;
+    `);
+  }
+  try {
+    // On every takeover retry missing evidence from an unpublished transition, even if its first read failed.
+    db.exec(`INSERT OR IGNORE INTO trade_request_identities
+      (request_id, kind, digest, session, job_id, accepted_at, refusal_code, refusal_message)
+      SELECT request_id, kind, digest, session, job_id, accepted_at, refusal_code, refusal_message
+      FROM trade_request_receipts AS candidate
+      WHERE NOT EXISTS (SELECT 1 FROM commands WHERE request_id=candidate.request_id)
+        AND NOT EXISTS (SELECT 1 FROM trade_request_identities WHERE request_id=candidate.request_id)`);
+  } catch (error) {
+    if (!db.isTransaction) throw error;
   }
 }
 
-function readIdentity(db: DatabaseSync, requestId: string, expected?: ExpectedIdentity, visibility?: CommandScope): CommandIdentity | undefined {
+function readIdentity(db: DatabaseSync, requestId: string, {
+  expected, visibility, allowUnindexed = false,
+}: { expected?: ExpectedIdentity; visibility?: CommandScope; allowUnindexed?: boolean } = {}): CommandIdentity | undefined {
   const hidden = (row: Partial<CommandIdentity>) => visibility && ((row.session !== undefined && row.session !== visibility.session) ||
     (row.kind !== undefined && row.kind !== visibility.kind));
   const stored = db.prepare(`
@@ -105,7 +129,7 @@ function readIdentity(db: DatabaseSync, requestId: string, expected?: ExpectedId
     return stored;
   }
   const earlier = earlierTradeRequest(db, 'trade_request_receipts', requestId,
-    ['kind', 'session', 'job_id', 'digest', 'accepted_at', 'refusal_code', 'refusal_message']) as Partial<CommandIdentity> | undefined;
+    ['kind', 'session', 'job_id', 'digest', 'accepted_at', 'refusal_code', 'refusal_message'], { allowUnindexed }) as Partial<CommandIdentity> | undefined;
   if (!earlier || hidden(earlier)) return;
   if (expected) assertIdentity(earlier, expected);
   if (typeof earlier.kind !== 'string' || typeof earlier.digest !== 'string' || typeof earlier.session !== 'string' ||
@@ -136,7 +160,7 @@ function verifyNativeNumber(db: DatabaseSync, requestId: string): void {
 }
 
 export function readCommandReceipt(db: DatabaseSync, requestId: string, scope?: CommandScope): CommandReceipt | undefined {
-  const identity = readIdentity(db, requestId, undefined, scope)
+  const identity = readIdentity(db, requestId, { visibility: scope })
     ?? (!scope || scope.kind === 'native-start' ? readNativeStart(db, requestId) : undefined);
   if (!identity || (scope && (scope.kind !== identity.kind || scope.session !== identity.session))) return;
   let pairIdentity: string | null = null;
@@ -152,7 +176,7 @@ export function readCommandReceipt(db: DatabaseSync, requestId: string, scope?: 
 
 export function replayedCommand(db: DatabaseSync, requestId: string, kind: string, digest: string, session: string, { acceptedOnly = false } = {}): CommandIdentity | undefined {
   const expected = { kind, digest, session };
-  let row = readIdentity(db, requestId, expected);
+  let row = readIdentity(db, requestId, { expected });
   if (!row && kind === 'native-start') {
     row = readNativeStart(db, requestId);
     if (row) assertIdentity(row, expected);
@@ -169,7 +193,7 @@ export function replayedCommand(db: DatabaseSync, requestId: string, kind: strin
 /** Stop commits its established business state and its original command together. */
 export function applyStopCommand<T>(db: DatabaseSync, write: <R>(operation: () => R) => R, command: CommandInput, apply: () => T, replay: () => T): T {
   return write(() => {
-    const prior = readIdentity(db, command.requestId, command);
+    const prior = readIdentity(db, command.requestId, { expected: command, allowUnindexed: true });
     if (prior) {
       if (prior.refusal_code) reject(prior.refusal_code, prior.refusal_message ?? '原请求已拒绝', 409);
       return replay();

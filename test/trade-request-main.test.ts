@@ -8,6 +8,11 @@ import { ContractError } from '../src/contracts.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import { bindAccounts, createHarness, openIntent, SESSION, settle, type Harness } from './harness.ts';
 
+const nativeTicket = {
+  symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10,
+  automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' },
+} as const;
+
 async function status(h: Harness, domain: 'aster' | 'execution', operation: string, requestId: string, subject = SESSION) {
   return h.ex.tradeRequestReaders[domain].read({ domain, operation, requestId }, { subject, signal: new AbortController().signal });
 }
@@ -98,6 +103,7 @@ test('v0.166.2 与 v1：旧写者清理原命令后仍可查证且不能以旧�
   try {
     const old = legacy.createExecutor({ store, connectors: [h.binance, h.bybit], transfers: h.aster, now: () => h.clock.now, budgets: { historyRetentionMs: 60_000 } });
     assert.equal(old.acquire(), true);
+    assert.equal(store.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='native_spread_rules'").get(), undefined);
     await old.setTransferEnabled({ ...body, requestId: randomUUID(), enabled: false }, SESSION);
     for (let elapsed = 0; elapsed < 100_000; elapsed += 10_000) {
       h.clock.now += 10_000;
@@ -115,6 +121,115 @@ test('v0.166.2 与 v1：旧写者清理原命令后仍可查证且不能以旧�
   try {
     assert.equal(raw.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()!.n, h.store.schemaVersion());
   } finally { raw.close(); }
+});
+
+test('正式 v0.166.2 接管：原生启动号与未清理、已归档的主命令双向隔离', async t => {
+  const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
+  if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }
+  const legacy = await import(pathToFileURL(join(oldSource, 'src/executor.ts')).href) as typeof import('../src/executor.ts');
+  const legacyStore = await import(pathToFileURL(join(oldSource, 'src/store.ts')).href) as typeof import('../src/store.ts');
+  const legacyNative = await import(pathToFileURL(join(oldSource, 'src/native-spread/rules.ts')).href) as typeof import('../src/native-spread/rules.ts');
+  const h = createHarness({ nativeSpread: true, budgets: { historyRetentionMs: 60_000 } });
+  t.after(() => h.dispose());
+  bindAccounts(h.ex);
+  const { id: pairId } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const plan = await h.ex.preview(openIntent(), SESSION);
+  const { job } = h.ex.confirm({ previewId: plan.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+  const archivedStop = randomUUID();
+  h.ex.requestStop(job.id, archivedStop, SESSION);
+  assert.equal((await settle(h, job.id)).status, 'stopped');
+  h.advance(91_000);
+  h.ex.prune();
+  assert.equal(h.store.db.prepare('SELECT 1 FROM commands WHERE request_id=?').get(archivedStop), undefined);
+  assert.equal(h.store.db.prepare('SELECT kind FROM trade_request_identities WHERE request_id=?').get(archivedStop)!.kind, 'stop');
+
+  const preview = await h.ex.nativePreview(nativeTicket, SESSION);
+  const started = { previewId: preview.id, requestId: randomUUID(), confirmLive: true };
+  assert.equal(h.ex.startNative(started, SESSION).duplicate, false);
+  h.ex.close();
+  const store = legacyStore.openStore(h.file);
+  const enabled = { pairId, requestId: randomUUID(), enabled: true };
+  const oldStart = { requestId: randomUUID(), previewId: '', confirmLive: true };
+  const conflict = { code: 'ERR_SQLITE_ERROR', message: 'request_reused' };
+  try {
+    const old = legacy.createExecutor({ nativeRules: legacyNative.createNativeRules, store,
+      connectors: [h.binance, h.bybit], transfers: h.aster, now: () => h.clock.now });
+    assert.equal(old.acquire(), true);
+    assert.equal(old.startNative(started, SESSION).duplicate, true);
+    await assert.rejects(old.setTransferEnabled({ ...enabled, requestId: started.requestId }, SESSION), conflict);
+    assert.equal(old.transferPairs()[0]!.enabled, false);
+    assert.equal((await old.setTransferEnabled(enabled, SESSION)).enabled, true);
+    assert.equal((await old.setTransferEnabled(enabled, SESSION)).enabled, true);
+
+    old.stopNative(started.previewId);
+    oldStart.previewId = (await old.nativePreview(nativeTicket, SESSION)).id;
+    assert.throws(() => old.startNative({ ...oldStart, requestId: archivedStop }, SESSION), conflict);
+    assert.throws(() => old.startNative({ ...oldStart, requestId: enabled.requestId }, SESSION), conflict);
+    assert.equal(old.startNative(oldStart, SESSION).duplicate, false);
+    assert.equal(old.startNative(oldStart, SESSION).duplicate, true);
+    await assert.rejects(old.setTransferEnabled({ ...enabled, requestId: oldStart.requestId, enabled: false }, SESSION), conflict);
+    assert.equal(old.transferPairs()[0]!.enabled, true);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM native_spread_rules').get()!.n, 2);
+    old.close();
+  } finally { store.close(); }
+
+  assert.equal(h.restart().acquire(), true);
+  for (const start of [started, oldStart]) {
+    const known = await status(h, 'execution', 'native-start', start.requestId);
+    assert.equal(known.state, 'accepted');
+    if (known.state === 'accepted') assert.deepEqual(known.receipt.reference, { kind: 'native-rule', id: start.previewId });
+    assert.deepEqual(await status(h, 'aster', 'transfer-switch', start.requestId), { state: 'unknown' });
+    assert.deepEqual(await status(h, 'execution', 'native-start', start.requestId, 'another-login'), { state: 'unknown' });
+  }
+  assert.equal((await status(h, 'execution', 'stop', archivedStop)).state, 'accepted');
+  assert.deepEqual(await status(h, 'execution', 'native-start', archivedStop), { state: 'unknown' });
+  assert.deepEqual(await status(h, 'execution', 'native-start', enabled.requestId), { state: 'unknown' });
+  assert.equal((await status(h, 'aster', 'transfer-switch', enabled.requestId)).state, 'accepted');
+  assert.equal(h.ex.startNative(oldStart, SESSION).duplicate, true);
+});
+
+test('过渡表编号列不可读时，原任务、原生、ASTER 划转和 ADL 仍可按原号停发', async t => {
+  const h = createHarness({ nativeSpread: true });
+  t.after(() => h.dispose());
+  bindAccounts(h.ex);
+  const { id: pairId, pairVersion: expectedPair } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const enable = { pairId, requestId: randomUUID(), enabled: true };
+  await h.ex.setTransferEnabled(enable, SESSION);
+  const adl = { pairId, autoReduce: true, batchNotional: '500' };
+  h.ex.setAdlConfig({ ...adl, requestId: randomUUID() }, SESSION);
+  const { id: ruleId } = await h.ex.nativePreview(nativeTicket, SESSION);
+  const start = { previewId: ruleId, requestId: randomUUID(), confirmLive: true };
+  const refused = randomUUID();
+  h.store.db.exec(`CREATE TRIGGER test_native_start_conflict BEFORE INSERT ON native_spread_rules
+    WHEN NEW.request='${refused}' BEGIN SELECT RAISE(ROLLBACK, 'request_reused'); END`);
+  assert.throws(() => h.ex.startNative({ ...start, requestId: refused }, SESSION), { code: 'request_reused', status: 409 });
+  assert.deepEqual(await status(h, 'execution', 'native-start', refused), { state: 'unknown' });
+  h.store.db.exec('DROP TRIGGER test_native_start_conflict');
+  h.ex.startNative(start, SESSION);
+  const preview = await h.ex.preview(openIntent(), SESSION);
+  const { job } = h.ex.confirm({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN request_id TO unreadable_number');
+  const stop = randomUUID(), native = randomUUID(), disable = randomUUID(), closeAdl = randomUUID();
+  assert.throws(() => h.ex.requestStop(job.id, start.requestId, SESSION), { code: 'request_reused' });
+  await assert.rejects(h.ex.setTransferEnabled({ ...enable, enabled: false, expectedPair }, 'another-login'), { code: 'request_reused' });
+  assert.equal(h.ex.requestStop(job.id, stop, SESSION).stopRequested, true);
+  assert.equal(h.ex.stopNative(ruleId, { requestId: native, session: SESSION }).phase, 'ended');
+  const disabling = { ...enable, requestId: disable, enabled: false, expectedPair };
+  assert.equal((await h.ex.setTransferEnabled(disabling, SESSION)).enabled, false);
+  const adlStop = { ...adl, requestId: closeAdl, autoReduce: false, stopOnly: true, expectedPair };
+  assert.equal(h.ex.setAdlConfig(adlStop, SESSION).config.autoReduce, false);
+
+  h.ex.close();
+  assert.equal(h.restart().acquire(), true);
+  for (const [domain, operation, id] of [
+    ['execution', 'stop', stop], ['execution', 'native-stop', native], ['aster', 'transfer-switch', disable], ['aster', 'adl-config', closeAdl],
+  ] as const) assert.equal((await status(h, domain, operation, id)).state, 'accepted');
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN unreadable_number TO request_id');
+  assert.equal((await h.ex.setTransferEnabled({ ...enable, requestId: randomUUID() }, SESSION)).enabled, true);
+  h.ex.setAdlConfig({ ...adl, requestId: randomUUID() }, SESSION);
+  assert.equal((await h.ex.setTransferEnabled(disabling, SESSION)).enabled, true);
+  assert.equal(h.ex.setAdlConfig(adlStop, SESSION).config.autoReduce, true);
 });
 
 test('归档投影无法写入时，原合约任务停止与 ASTER 禁用仍落盘', async t => {
@@ -292,18 +407,32 @@ test('原生旧启动编号只须查占用，原生会话列失效不阻断其�
   assert.equal((await h.ex.setTransferEnabled({ pairId, requestId: randomUUID(), enabled: false }, SESSION)).enabled, false);
 });
 
-test('接管把旧候选回执的编号归属迁到独立归档，保留已拒绝与有效受理', async t => {
+test('旧候选补迁失败，修复后接管重试并保留现有权威归属与旧拒绝', async t => {
   const h = createHarness();
   t.after(() => h.dispose());
-  const requestId = randomUUID(), refusalId = randomUUID(), target = randomUUID();
+  const requestId = randomUUID(), refusalId = randomUUID(), currentId = randomUUID(), target = randomUUID();
+  const currentTarget = randomUUID();
   h.ex.close();
   const db = h.store.db;
   db.exec('DROP TRIGGER trade_request_archive; DROP TRIGGER trade_request_no_reuse; DROP TABLE trade_request_identities');
   const old = db.prepare('INSERT INTO trade_request_receipts(request_id,kind,digest,session,job_id,accepted_at,refusal_code) VALUES (?,?,?,?,?,?,?)');
   old.run(requestId, 'stop', 'candidate', SESSION, target, h.clock.now, null);
   old.run(refusalId, 'confirm', 'candidate', SESSION, target, h.clock.now, 'preview_invalid');
+  old.run(currentId, 'stop', 'candidate', 'old-login', target, h.clock.now, null);
+  db.prepare('INSERT INTO commands(request_id,kind,digest,session,job_id,accepted_at) VALUES (?,?,?,?,?,?)')
+    .run(currentId, 'stop', 'current', SESSION, currentTarget, h.clock.now);
+  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN digest TO unreadable_digest');
+  assert.equal(h.restart().acquire(), true);
+  assert.equal(db.prepare('SELECT 1 FROM trade_request_identities WHERE request_id=?').get(requestId), undefined);
+  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN unreadable_digest TO digest');
+  h.ex.close();
   assert.equal(h.restart().acquire(), true);
   db.exec('DROP TABLE trade_request_receipts');
+  assert.equal(db.prepare('SELECT 1 FROM trade_request_identities WHERE request_id=?').get(currentId), undefined);
+  const current = await status(h, 'execution', 'stop', currentId);
+  assert.equal(current.state, 'accepted');
+  if (current.state === 'accepted') assert.equal(current.receipt.reference.id, currentTarget);
+  assert.deepEqual(await status(h, 'execution', 'stop', currentId, 'old-login'), { state: 'unknown' });
   const migrated = await status(h, 'execution', 'stop', requestId);
   assert.equal(migrated.state, 'accepted');
   if (migrated.state === 'accepted') assert.equal(migrated.receipt.reference.id, target);

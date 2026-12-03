@@ -654,3 +654,44 @@ test('原油和海力士实盘停用独立于可回滚投影，重启后同号�
     }
   } finally { other.close(); }
 }));
+
+test('原油和海力士过渡表不可索引仍按原账本停用，修复后补迁可再次运行', () => withLive(async ({ rules, file, reopen }) => {
+  const subject = 'original-session', signal = new AbortController().signal;
+  for (const config of [oil(), hynix()]) rules.create({ config });
+  const snapshots = (rules.view() as { rules: RuleView[] }).rules;
+  const other = new DatabaseSync(file);
+  try {
+    for (const snapshot of snapshots) rules.act(snapshot.id, 'live', { revision: snapshot.revision, confirmLive: true });
+    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN request_id TO unreadable_number');
+    const stopped = snapshots.map(({ id, revision }) => {
+      const body = { revision: revision + 1, requestId: randomUUID() };
+      rules.act(id, 'disable', body, subject);
+      return { id, body };
+    });
+    const status = (active: Rules, requestId: string, session = subject) =>
+      active.tradeRequests.read({ domain: 'oil-rules', operation: 'disable', requestId }, { subject: session, signal });
+    assert.ok((rules.view() as { rules: RuleView[] }).rules.every(rule => rule.live?.enabled === false));
+    for (const { body } of stopped) assert.equal((await status(rules, body.requestId)).state, 'accepted');
+
+    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN unreadable_number TO request_id');
+    const prior = stopped[0]!.body.requestId, authoritative = stopped[1]!.body.requestId;
+    other.prepare('INSERT INTO rule_trade_requests SELECT * FROM rule_trade_identities WHERE request_id=? OR request_id=?').run(prior, authoritative);
+    other.prepare("UPDATE rule_trade_requests SET session='other-session' WHERE request_id=?").run(authoritative);
+    other.prepare('DELETE FROM rule_trade_identities WHERE request_id=?').run(prior);
+    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN digest TO unreadable_digest');
+    reopen();
+    assert.equal(other.prepare('SELECT 1 FROM rule_trade_identities WHERE request_id=?').get(prior), undefined);
+    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN unreadable_digest TO digest');
+    const recovered = reopen();
+    other.exec('DROP TABLE rule_trade_requests');
+
+    assert.equal((await status(recovered, prior)).state, 'accepted');
+    assert.equal((await status(recovered, authoritative)).state, 'accepted');
+    assert.deepEqual(await status(recovered, authoritative, 'other-session'), { state: 'unknown' });
+    for (const { id, body } of stopped) {
+      recovered.act(id, 'enable', { revision: body.revision + 1, confirmLive: true, requestId: randomUUID() }, subject);
+      recovered.act(id, 'disable', body, subject);
+      assert.equal((recovered.view() as { rules: RuleView[] }).rules.find(rule => rule.id === id)!.live!.enabled, true);
+    }
+  } finally { other.close(); }
+}));

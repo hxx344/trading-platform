@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
-import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand } from '../legs/command-receipts.ts';
+import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand, rethrowCommandWrite } from '../legs/command-receipts.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
@@ -99,7 +99,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const rule: Rule = { id: plan.id, ticket, principals: plan.legs.map(principal), positionVerified: true, held: '0', completed: 0, phase: 'waiting',
         stopping: false, pending: null, lastJob: null, note: '等待开仓阈值', createdAt: hooks.now() };
       validatePlan(rule, plan, 'open');
-      db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule));
+      try {
+        db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule));
+      } catch (error) { rethrowCommandWrite(error); }
       return { rule: view(rule), duplicate: false };
     });
   }

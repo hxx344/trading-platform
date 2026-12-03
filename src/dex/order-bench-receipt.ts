@@ -17,10 +17,16 @@ export function readOrderBenchReceipt(raw: unknown, requestId: string): OrderBen
   return { requestId: id, runId: value.runId, acceptedAt, status };
 }
 
-/** An acceptance for an identified start must prove which command landed. */
-export function missingOrderBenchStartReceipt(request: DexPageRequest, answer: DexPageAnswer): boolean {
-  if (request.method !== 'POST' || request.path !== 'order-bench/start' || answer.status < 200 || answer.status >= 300) return false;
-  const requestId = (request.body as { requestId?: unknown } | null)?.requestId;
+export function orderBenchStartRequestId(request: DexPageRequest): unknown {
+  if (request.method !== 'POST' || request.path !== 'order-bench/start') return undefined;
+  return (request.body as { requestId?: unknown } | null)?.requestId;
+}
+
+/** Once dispatched, a numbered start needs a matching acceptance or a definite refusal. */
+export function orderBenchStartUnconfirmed(request: DexPageRequest, answer: DexPageAnswer): boolean {
+  const requestId = orderBenchStartRequestId(request);
   if (requestId === undefined) return false;
+  if (answer.status >= 500) return true;
+  if (answer.status < 200 || answer.status >= 300) return false;
   return typeof requestId !== 'string' || !readOrderBenchReceipt((answer.body as { receipt?: unknown } | null)?.receipt, requestId);
 }

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { closeSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, request as requestHttp } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { CRASH_FILE } from '../src/crash-guard.ts';
 import { createDexLink } from '../src/service/dex.ts';
 import { DB_FILE, KEEP_BACKUPS, exportDb, importDb, tableCounts } from '../src/dex/move-db.ts';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
+import { createDexServer } from '../src/dex/server.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { createHarness } from './harness.ts';
@@ -163,6 +164,10 @@ test('旧 DEX 的裸异常和不完整应答不能代替写入结果，确认的
     answer = { status: 200, body };
     await assert.rejects(start(), DexOutcomeUnknown);
   }
+  answer = { status: 503, body: { code: 'dex_unavailable', message: '同行返回 503', notSentRequestId: requestId } };
+  await assert.rejects(start(), DexOutcomeUnknown, '已派发的结构化 503 无权证明未派发');
+  answer = { status: 504, body: { code: 'timeout' } };
+  await assert.rejects(start(), DexOutcomeUnknown);
   answer = { status: 200, body: { receipt: { requestId, runId: `ob-${requestId}`, acceptedAt: 1, status: 'running' } } };
   assert.deepEqual(await start(), answer);
   answer = { status: 400, body: { code: 'invalid_body', message: '包含未知参数 requestId' } };
@@ -288,6 +293,60 @@ test('执行面 http：写请求发到 DEX 后应答丢失时断开页面连接�
   const read = await fetch(`${base}/api/varlighter/state`, { headers });
   assert.equal(read.status, 503);
   assert.equal(((await read.json()) as { code: string }).code, 'dex_unavailable');
+});
+
+test('执行面 HTTP 测速启动只在未派发时证明原号可释放', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-http-bench-'));
+  const socket = socketIn(dir, 'bench');
+  const client = createDexClient(socket);
+  const h = createHarness();
+  const attempted: unknown[] = [];
+  const notSentId = '5edb7324-395c-4d95-a87b-2d71b9b88714';
+  const sentId = '3dc77976-f92b-4b6f-ab85-9f7ab9ff4975';
+  const dex = createDexServer({
+    async page(request) {
+      attempted.push(request.body);
+      return { status: 503, body: { code: 'dex_unavailable', message: '派发后故障', notSentRequestId: sentId } };
+    },
+    token: () => false, tokenDigest: () => null, crash: () => null,
+  }, 'fixture');
+  const server = createExecutorServer({
+    executor: h.ex, accessToken: 'dex-bench-http-access', session: 'dex-bench-http-session', log() {},
+    views: { varlighter: { page: request => client.page(request) } },
+  });
+  t.after(async () => {
+    client.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (dex.server.listening) await new Promise<void>(resolve => { dex.server.once('close', resolve); dex.close(); });
+    else dex.close();
+    h.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const cookie = ((await fetch(`${base}/login?token=dex-bench-http-access`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+  const headers = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
+  const post = (requestId: string) => fetch(`${base}/api/varlighter/order-bench/start`, { method: 'POST', headers, body: JSON.stringify({ requestId }) });
+  const beforeDispatch = await post(notSentId);
+  assert.equal(beforeDispatch.status, 503);
+  assert.deepEqual(await beforeDispatch.json(), {
+    code: 'dex_unavailable', message: 'DEX 价差服务未就绪，本次下单测速未发送', notSentRequestId: notSentId,
+  });
+  assert.deepEqual(attempted, []);
+  await new Promise<void>(resolve => dex.server.listen(socket, resolve));
+  await assert.rejects(post(sentId), '已到达 DEX 的结构化 503 仍断开浏览器连接');
+  assert.deepEqual(attempted, [{ requestId: sentId }]);
+
+  const oldExecutorId = '2ba6ea1e-9b31-4757-b35f-05936f128966';
+  const body = Buffer.from(JSON.stringify({ method: 'POST', path: 'order-bench/start', query: [], body: { requestId: oldExecutorId } }));
+  await assert.rejects(new Promise<void>((resolve, reject) => {
+    const request = requestHttp({ socketPath: socket, path: DEX_PATH + 'page', method: 'POST', headers: {
+      'content-type': 'application/json', 'content-length': body.length,
+    } }, response => { response.resume(); resolve(); });
+    request.once('error', reject);
+    request.end(body);
+  }), '旧执行面也只看到套接字断开');
+  assert.deepEqual(attempted, [{ requestId: sentId }, { requestId: oldExecutorId }]);
 });
 
 test('DEX 只读场所账户接口：页面凭据优先于 keys.env，不含私钥，拒绝未知字段与旧版 404', async t => {

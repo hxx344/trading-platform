@@ -12,7 +12,7 @@ import { readLeadWatcherConfig } from '../../src/varlighter/lead.ts';
 import { computeProbeOrder, readOrderBenchRequest } from '../../src/varlighter/order-bench.ts';
 import {
   DEFAULT_ORDER_BENCH_FORM, benchClassificationBadge, benchStatusBadge, defaultBenchSymbol, entropyAccountModeBadge, entropyAccountModeShort,
-  formatBenchMs, formatBenchStats, orderBenchConfirmText, parseOrderBenchView, previewProbeOrder, validateOrderBenchForm,
+  formatBenchMs, formatBenchStats, orderBenchConfirmText, orderBenchRunConfirmed, parseOrderBenchView, previewProbeOrder, validateOrderBenchForm,
 } from '../src/varlighter/varlighter-order-bench-form.ts';
 import {
   DEFAULT_LEAD_FORM, applyCandidate, buildAnalyzeSeriesRows, buildAnalyzeXcorrRows, buildBucketRows, catalogSummaryText,
@@ -28,6 +28,16 @@ import {
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
+
+test('下单测速只有同号回执和状态视图中的同号运行才能一起确认', () => {
+  const receipt = { runId: 'ob-original', status: 'running' };
+  const other = { id: 'ob-other' }, original = { id: receipt.runId };
+  assert.equal(orderBenchRunConfirmed({ active: null, history: [] }, receipt), false);
+  assert.equal(orderBenchRunConfirmed({ active: other, history: [other] }, receipt), false);
+  assert.equal(orderBenchRunConfirmed({ active: original, history: [] }, { ...receipt, status: null }), false);
+  assert.equal(orderBenchRunConfirmed({ active: original, history: [] }, receipt), true);
+  assert.equal(orderBenchRunConfirmed({ active: other, history: [original] }, receipt), true);
+});
 
 test('录制启用、等待首批、丢弃后的恢复、存储保护与上次快照分别显示', () => {
   const now = 130_000, storage = { checkedAt: now, full: false, error: null };

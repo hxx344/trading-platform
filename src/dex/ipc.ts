@@ -4,7 +4,7 @@ import { anySignal } from '../any-signal.mjs';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DexError,
   type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
-import { missingOrderBenchStartReceipt } from './order-bench-receipt.ts';
+import { isOrderBenchRequestId, orderBenchStartRequestId, orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
 
 export { DEX_PROTOCOL } from './protocol.ts';
 export type { DexAccountsState, DexPageAnswer, DexPageRequest, DexStatus, DexTokenPush } from './protocol.ts';
@@ -19,7 +19,13 @@ export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): n
 /** POST 已经发到 DEX、应答丢了或超时：结果未知，调用方断开浏览器连接，不重试（L204）。 */
 export class DexOutcomeUnknown extends Error {}
 
-export const DEX_UNAVAILABLE: DexPageAnswer = { status: 503, body: { code: 'dex_unavailable', message: 'DEX 价差服务未就绪' } };
+function unavailableBeforeSending(input: DexPageRequest, message = 'DEX 价差服务未就绪'): DexPageAnswer {
+  const requestId = orderBenchStartRequestId(input);
+  const body = isOrderBenchRequestId(requestId)
+    ? { code: 'dex_unavailable', message: `${message}，本次下单测速未发送`, notSentRequestId: requestId.toLowerCase() }
+    : { code: 'dex_unavailable', message };
+  return { status: 503, body };
+}
 
 interface Exchange { res: IncomingMessage; body: Buffer }
 
@@ -94,7 +100,7 @@ export function createDexClient(socketPath: string): DexClient {
   let compatible = true;
   return {
     async page(input, signal) {
-      if (!compatible) return { status: 503, body: { code: 'dex_unavailable', message: 'DEX 价差服务版本与执行服务不匹配' } };
+      if (!compatible) return unavailableBeforeSending(input, 'DEX 价差服务版本与执行服务不匹配');
       const body = Buffer.from(JSON.stringify(input));
       if (body.length > DEX_INPUT_LIMIT) return { status: 413, body: { code: 'body_too_large', message: '请求体过大' } };
       const timeout = pageTimeoutMs(input);
@@ -103,9 +109,10 @@ export function createDexClient(socketPath: string): DexClient {
         const { res, body: answer } = await exchange(socketPath, DEX_PATH + 'page', body, anySignal([stopped.signal, signal], timeout), state);
         const value = parse(answer) as Partial<DexPageAnswer> & { message?: unknown };
         if (res.statusCode === 200 && Number.isInteger(value?.status) && value.status! >= 200 && value.status! <= 599 && Object.hasOwn(value, 'body')) {
-          if (input.method === 'POST' && value.status === 500) throw new DexError('DEX 价差服务未确认写入结果');
           const reply = { status: value.status!, body: value.body ?? null };
-          if (missingOrderBenchStartReceipt(input, reply)) throw new DexError('下单测速应答缺少匹配的受理编号');
+          if ((input.method === 'POST' && reply.status === 500) || orderBenchStartUnconfirmed(input, reply)) {
+            throw new DexError('DEX 价差服务未确认写入结果');
+          }
           return reply;
         }
         // These bare replies carry format or routing errors from before the page handler ran.
@@ -115,7 +122,7 @@ export function createDexClient(socketPath: string): DexClient {
         if (res.statusCode === 400 || res.statusCode === 404) return { status: 404, body: { code: 'not_found', message: '不存在' } };
         return { status: res.statusCode === 413 ? 413 : 503, body: { code: res.statusCode === 413 ? 'body_too_large' : 'dex_unavailable', message } };
       } catch (error) {
-        if (input.method !== 'POST' || !state.sent) return DEX_UNAVAILABLE;
+        if (input.method !== 'POST' || !state.sent) return unavailableBeforeSending(input);
         // 回测不改数据：发出后超时或应答丢失直接告诉页面，不必按结果未知处理。
         if (input.path === 'backtest' || input.path === 'arb/backtest') return { status: 504, body: { code: 'dex_timeout', message: '回测没有在限时内完成，请缩短区间后重试' } };
         throw new DexOutcomeUnknown(error instanceof Error ? error.message.slice(0, 200) : 'DEX 价差服务应答丢失');

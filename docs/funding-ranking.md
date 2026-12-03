@@ -12,8 +12,8 @@
 
 Bybit 的 ticker 周期沿用上次明确值。当前完整目录可以为新费率提供兜底，目录清空或更换兜底周期时撤回旧估算，等待更晚的费率。ticker 周期与费率分别按各自来源时间保序。明确周期变化后，需要同包确认的费率或之后收到的新费率才能入榜。
 
-新增 `fundingRanking.snapshot` 本机调用（请求 `null`），经现有登录检查后的 `GET /api/monitor/perpetual/funding-ranking` 返回 `FundingRankingSnapshot`。旧 market 返回 IPC 404，断开或旧实例应答走现有的代次失效。浏览器入口统一给出 503，页面把已收到的结果标为陈旧，恢复后自动读取。旧的行情操作沿用原协议和应答。
+`GET /api/monitor/perpetual/funding-ranking` 通过会话鉴权后，调用本机 `fundingRanking.snapshot`（请求 `null`）返回 `FundingRankingSnapshot`。监控模块关闭或未配置合约价差时返回 404，不调用本机接口。运行中暂停时返回 423，并作废在途应答。已配置但 market 断开或仍是旧协议时，排行入口返回 503。页面把已有结果标为陈旧，恢复后自动读取。已有行情操作沿用原协议和应答。
 
 为重启后展示上次结果，`market` 用自身 0700 的 systemd `StateDirectory` 保存一份 0600 的排行检查点，沿用市场组件激活和安装回退。首次取得有效结果即保存，后续原子替换的间隔至少 30 秒。检查点仅含公开快照字段，当尚无实时排行时可展示，超过 24 小时后丢弃。读取或写入失败继续读取公开行情。浏览器将检查点显示为「上次快照」，保留实际排行生成时间。安装器预留 `/var/lib/trading-platform-market`，防止组件目录、配置或 root 交接目录与其重合。
 
-回退到 `v0.164.0` 时直接使用该版本的安装包。旧 market 会忽略遗留的私有目录和文件，配置和数据库无需迁移。新装、重复安装、market 重启和候选包失败回退的权限及状态验收复用现有独立 Ubuntu systemd CI。[审查与验证记录](reviews/2026-12-03-architecture-market-ranking.md)
+正式回退目标为 `v0.165.0`，使用该版本的安装包。旧 market 会忽略遗留的私有目录和文件，配置和数据库无需迁移。新装、重复安装、market 重启和候选包失败回退的权限及状态验收复用现有独立 Ubuntu systemd CI。[审查与验证记录](reviews/2026-12-03-architecture-market-ranking.md)

@@ -1,6 +1,6 @@
 # 原生价差策略注册与执行受理审查
 
-日期为 2026-12-03。开发基线和回滚版本为 `v0.164.0`（`5fbd19b`）。策略信号能够触发实盘开仓，按 R3 审查。
+日期为 2026-12-03。开发基线为 `v0.164.0`（`5fbd19b`）。中央正式回退目标为 `v0.165.0`（`9b61871`）。策略信号能够触发实盘开仓，按 R3 审查。
 
 ## 开发前范围与回滚
 
@@ -24,7 +24,9 @@
 
 ## 独立审查
 
-待独立审查，由主聊天核查相对 `5fbd19b` 的策略工作包及两个修复差异。复核重点包括真实计时、来源水位、二次预览、旧版同库接管和已停止规则再次升级。原范围涵盖原生策略注册、规则编排与受理契约、原生票据校验及确认页面。[规则](../../src/native-spread/rules.ts) · [策略](../../src/native-spread/strategy.ts) · [受理契约](../../src/native-spread/execution.ts) · [票据](../../src/native-contracts.ts) · [页面](../../web/src/NativeSpreadPage.tsx)
+相对 `5fbd19b` 的原审查范围包括原生策略注册、规则编排与受理契约、原生票据校验及确认页面。回退修复的独立复核通过 72 项仓库测试和 4 个隔离用例。仓库测试实际加载 `v0.165.0` 源码并跑完六个旧版同库用例，核对接管和已停止规则再次升级。[规则](../../src/native-spread/rules.ts) · [策略](../../src/native-spread/strategy.ts) · [受理契约](../../src/native-spread/execution.ts) · [票据](../../src/native-contracts.ts) · [页面](../../web/src/NativeSpreadPage.tsx)
+
+回退复核记录两项 P2。未发布快照 `5aecf8a` 的遗留持久化格式不支持旧版接管。常规 CI 未设置 `TP_NATIVE_ROLLBACK_SOURCE`，默认跳过依赖正式旧版源码的测试。独立复核和中央 Windows 定向复测均已设置该变量并实跑。
 
 ## 本地自审
 
@@ -32,7 +34,7 @@
 
 执行端口描述预览意图、事务内提交、以原预览和请求编号及会话读取受理回执、按任务编号查询结果。原生执行器写入锁、任务、回执和规则在途记录的 SQLite 事务共同提交。回执缺失、读取失败或规则登记写入失败时回滚并进入人工核对。原油跨库规则在确认前落盘原编号和账户绑定，DEX IPC 在写请求已发出且应答丢失时保留结果未知。原油与 DEX 各沿已有账本和状态机恢复。[原油规则](../../src/oil/rules.ts) · [DEX IPC](../../src/dex/ipc.ts)
 
-初版的独立审查复现了上述 P0，计时修复和回退兼容待主聊天复审。Codex Security `security-diff-scan` 的启动入口未识别此 Windows 链接工作树的 Git HEAD，未生成插件扫描报告。
+计时修复的独立复核见中央联合复测。Codex Security `security-diff-scan` 的启动入口未识别此 Windows 链接工作树的 Git HEAD，未生成插件扫描报告。
 
 执行包注入 `confirmedJob(requestId, previewId, session)` 和 `checkBooks(books)`。`books` 是双腿 `Quote` 元组，`checkBooks` 复用原始行情、同窗和当前连接校验，返回 `{ at, validUntil }`。`validUntil` 等于两腿来源和接收时刻的最小值加报价时效上限再加 1 毫秒。Binance、Bybit、OKX 的原生盘口提供交易所时间，Variational 的认证询价提供 RFQ 时间。持续策略缺少任一腿可信来源时保持等待并写入原因。二次预览的内部结果通过 `quoteEvidence` 返回实际计算时用到的两腿原始报价。规则在同库受理前复核其时效、连接代次和来源水位。
 
@@ -61,7 +63,15 @@
 
 联合复测同时覆盖已有的真实经过时间、重复盘口、来源与连接代次、二次预览实际报价及受理事务。正式回退目标为 `v0.165.0`。
 
-独立测试使用生产接线，复现了隐性时钟回拨后重放一腿，以及二次预览接收时刻回退时的错误受理。两条路径按 P0 阻断。策略固定修复、对应失败用例和独立复核结果待登记。
+独立生产测试曾在隐性时钟回拨后重放一腿、二次预览接收时刻倒退时分别复现错误受理。这两项 P0 的修复由 `28dabb5` 摘入为 `57f3a35`，对每腿保留首次观察时计算的单调时钟期限，拒绝同一连接代次内收包时刻倒退的报价。报价重传沿用原期限，受理事务在最后一次检查后再次读单调时钟。
+
+中央在 `57f3a35` 通过 Windows `pnpm check` 和下列 79 项测试，零失败、零跳过。两个复现用例均写入 0 个任务、0 条受理回执、0 把合约锁。受理在报价最后一个有效毫秒通过，晚 1 毫秒拒绝。换连接代次后重新观察满 30 秒才开仓。以 `TP_NATIVE_ROLLBACK_SOURCE` 指向正式标签归档，复跑六个旧版同库用例并核对旧执行器、规则、存储与 `package.json` 的 Git 对象。[生产规则回归](../../test/native-spread-clock.test.ts)
+
+```powershell
+node --test test/native-spread-clock.test.ts test/native-spread-strategy.test.ts test/native-spread-strategy-replay.test.ts test/native-spread.test.ts
+```
+
+独立复核在 `28dabb5` 关闭了两条 P0。两种复现路径均无任务、回执或锁，最后有效毫秒的边界和新增用例分片通过。复核另发现一项 P1，墙钟校准 4.5 秒后，固定的初始时钟偏移使持续规则无法重新累计。行情换代无法恢复，重启执行服务后恢复。修复待验证。
 
 ## 未运行
 

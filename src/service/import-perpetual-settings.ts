@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { linkSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { sourceBytes, sourceEntry, workbenchIdentity } from './workbench-source.ts';
-import { validateCrossExState, PERPETUAL_CROSSEX_FILE, PERPETUAL_CROSSEX_IMPORT_FILE } from '../monitor/perpetual-crossex-store.ts';
+import { PERPETUAL_CROSSEX_FILE, PERPETUAL_CROSSEX_IMPORT_FILE } from '../monitor/perpetual-crossex-store.ts';
+import { validateCrossExState } from '../vendor/perpetual-crossex-config.ts';
 import { parsePerpetualAlertState, PERPETUAL_ALERT_FILE, PERPETUAL_ALERT_IMPORT } from '../vendor/perpetual-alert-store.mjs';
 
 const files = {

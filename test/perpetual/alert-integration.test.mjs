@@ -15,7 +15,8 @@ import { openPerpetualAlertStore, parsePerpetualAlertState, PERPETUAL_ALERT_FILE
 import { initialPerpetualAlertState } from '../../src/vendor/perpetual-alert-engine.mjs';
 import { createPerpetualAlertService } from '../../src/vendor/perpetual-alert-service.mjs';
 import { createCrossExFilterService } from '../../src/vendor/perpetual-crossex-service.mjs';
-import { initialCrossExSettings, openCrossExSettingsStore, validateCrossExState, PERPETUAL_CROSSEX_FILE, PERPETUAL_CROSSEX_IMPORT_FILE } from '../../src/monitor/perpetual-crossex-store.ts';
+import { openCrossExSettingsStore, PERPETUAL_CROSSEX_FILE, PERPETUAL_CROSSEX_IMPORT_FILE } from '../../src/monitor/perpetual-crossex-store.ts';
+import { initialCrossExSettings, validateCrossExState } from '../../src/vendor/perpetual-crossex-config.ts';
 import { fakePerpetualVenues } from '../perpetual-fake.ts';
 
 const rule = { id: 'btc', name: 'ETH 报价', base: 'ETH', enabled: true, longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT',

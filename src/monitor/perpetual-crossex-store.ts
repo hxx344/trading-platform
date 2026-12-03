@@ -2,23 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readBounded } from '../service/handoff-file.ts';
-import { normalizeCrossExBlockedBases, type CrossExFilterConfig } from '../vendor/perpetual-crossex-config.ts';
-import { isObject } from '../contracts.ts';
+import { initialCrossExSettings, validateCrossExState, type SavedCrossExSettings } from '../vendor/perpetual-crossex-config.ts';
 
 export const PERPETUAL_CROSSEX_FILE = 'perpetual-crossex-settings.json';
 export const PERPETUAL_CROSSEX_IMPORT_FILE = 'perpetual-crossex-settings.import.json';
-export interface SavedCrossExSettings { version: 1; revision: number; config: CrossExFilterConfig }
-export const initialCrossExSettings = (): SavedCrossExSettings => ({ version: 1, revision: 0, config: { requireSpotTransfer: false, blockedBases: [] } });
-
-export function validateCrossExConfig(value: unknown, previous = initialCrossExSettings().config): CrossExFilterConfig {
-  if (!isObject(value) || Object.keys(value).some(key => key !== 'requireSpotTransfer' && key !== 'blockedBases') || typeof value.requireSpotTransfer !== 'boolean') throw new Error('CrossEx 筛选配置无效');
-  return { requireSpotTransfer: value.requireSpotTransfer, blockedBases: normalizeCrossExBlockedBases(Object.hasOwn(value, 'blockedBases') ? value.blockedBases : previous.blockedBases) };
-}
-
-export function validateCrossExState(value: unknown): SavedCrossExSettings {
-  if (!isObject(value) || Object.keys(value).some(key => !['version', 'config', 'revision'].includes(key)) || value.version !== 1 || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 0) throw new Error('CrossEx 筛选设置版本无效');
-  return { version: 1, revision: value.revision, config: validateCrossExConfig(value.config) };
-}
 
 const exists = (file: string) => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 export function openCrossExSettingsStore(dir: string, log: (line: string) => void) {

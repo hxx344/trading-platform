@@ -1,5 +1,5 @@
 // 移植自工作台 7745181 的 modules/monitor/server/perpetual-crossex-service.mjs。
-import { initialCrossExSettings, validateCrossExConfig } from '../monitor/perpetual-crossex-store.ts';
+import { initialCrossExSettings, validateCrossExConfig } from './perpetual-crossex-config.ts';
 import { canonicalBase, isBaseBlocked } from './asset-identity.mjs';
 import { createSpotTransferReader, SPOT_TRANSFER_SOURCES, SPOT_TRANSFER_TTL_MS, TRANSFER_UNAVAILABLE, spotTransferEvidence } from './perpetual-spot-transfer.mjs';
 

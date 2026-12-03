@@ -1,5 +1,5 @@
 import type { CrossExSettings } from './perpetual-crossex-eligibility.ts';
-import type { SavedCrossExSettings } from '../monitor/perpetual-crossex-store.ts';
+import type { SavedCrossExSettings } from './perpetual-crossex-config.ts';
 import type { SpotTransferReader } from './perpetual-spot-transfer.mjs';
 import type { PerpetualQuote } from './perpetual-stream.mjs';
 export interface CrossExFilterOptions {

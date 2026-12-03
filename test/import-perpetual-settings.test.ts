@@ -14,7 +14,9 @@ function fixture(t: { after(callback: () => void): void }) {
   const alerts = { version: 1, revision: 3, config: { enabled: false, rules: [] }, ruleStates: {}, history: [] };
   const filter = { version: 1, revision: 4, config: { requireSpotTransfer: true, blockedBases: ['ETH'] } };
   writeFileSync(join(source, 'opportunity-alerts.json'), JSON.stringify(alerts));
-  writeFileSync(join(source, 'crossex-settings.json'), JSON.stringify(filter));
+  writeFileSync(join(source, 'crossex-settings.json'), JSON.stringify({
+    ...filter, config: { ...filter.config, blockedBases: [' eth ', 'ETH'] },
+  }));
   return { root, data, source, alerts, filter };
 }
 
@@ -23,6 +25,7 @@ test('合约价差导入预览只读，两类设置均可交接；载入中和�
   const pending = join(data, 'perpetual-alerts.import.json'), filterPending = join(data, 'perpetual-crossex-settings.import.json');
   const { preview, states } = inspectPerpetualImport(root, data);
   assert.equal(preview.available, true);
+  assert.deepEqual(states.filter, filter);
   assert.equal(existsSync(pending) || existsSync(filterPending), false);
   assert.equal(stagePerpetualImport(data, states).length, 2);
   assert.deepEqual(JSON.parse(readFileSync(pending, 'utf8')), alerts);
@@ -33,6 +36,17 @@ test('合约价差导入预览只读，两类设置均可交接；载入中和�
   assert.equal(inspectPerpetualImport(root, data).preview.available, false);
   assert.ok(stagePerpetualImport(data, states).every(line => line.includes('保留现有设置')));
   assert.equal(existsSync(pending) || existsSync(filterPending), false);
+});
+
+test('合约价差导入兼容工作台未保存屏蔽名单的 v1 设置', t => {
+  const { root, data, source } = fixture(t);
+  const legacy = { version: 1, revision: 4, config: { requireSpotTransfer: true } };
+  writeFileSync(join(source, 'crossex-settings.json'), JSON.stringify(legacy));
+  const { states } = inspectPerpetualImport(root, data);
+  const expected = { ...legacy, config: { ...legacy.config, blockedBases: [] } };
+  assert.deepEqual(states.filter, expected);
+  stagePerpetualImport(data, { filter: states.filter });
+  assert.deepEqual(JSON.parse(readFileSync(join(data, 'perpetual-crossex-settings.import.json'), 'utf8')), expected);
 });
 
 test('无效或过大的来源只跳过相应设置，导入必须明确选择行情监控', t => {

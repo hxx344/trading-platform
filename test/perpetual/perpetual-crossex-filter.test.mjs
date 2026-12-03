@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { initialCrossExSettings, openCrossExSettingsStore } from '../../src/monitor/perpetual-crossex-store.ts';
+import { openCrossExSettingsStore } from '../../src/monitor/perpetual-crossex-store.ts';
 import { createCrossExFilterService } from '../../src/vendor/perpetual-crossex-service.mjs';
 import { parseSpotTransfer, createSpotTransferReader, spotTransferEvidence, SPOT_TRANSFER_TTL_MS } from '../../src/vendor/perpetual-spot-transfer.mjs';
 import { createOpportunitiesV2Reader, createPerpetualOpportunitiesV2 } from '../../src/vendor/perpetual-opportunities-v2.mjs';
 import { createPerpetualOpportunities } from '../../src/vendor/perpetual-opportunities.mjs';
-import { MAX_CROSSEX_BLOCKED_BASES, normalizeCrossExBlockedBases } from '../../src/vendor/perpetual-crossex-config.ts';
+import { initialCrossExSettings, MAX_CROSSEX_BLOCKED_BASES, normalizeCrossExBlockedBases } from '../../src/vendor/perpetual-crossex-config.ts';
 
 const NOW = 1790000000000, ADDRESS = '0x1234567890123456789012345678901234567890';
 const bMarket = (base = 'BTC') => ({ symbol: `${base}USDT`, baseAsset: base, status: 'TRADING', isSpotTradingAllowed: true });
@@ -157,17 +157,34 @@ test('old files migrate; maximum lists survive restart and legacy PUT never eras
 });
 
 test('block-list validation and disk failure preserve the confirmed list; response arrays cannot mutate it', async () => {
-  const store = memoryStore(), service = createCrossExFilterService({ store, clock: () => NOW });
+  let failSave = false;
+  const store = memoryStore();
+  const service = createCrossExFilterService({
+    store: { ...store, save: next => {
+      if (failSave) throw new Error('disk full');
+      return store.save(next);
+    } },
+    clock: () => NOW,
+  });
   await service.update({ revision: 0, config: { requireSpotTransfer: false, blockedBases: [' btc ', 'BTC'] } });
   const first = service.filter(); service.view().config.blockedBases.push('ETH'); first.blockedBases.length = 0;
   assert.equal(service.filter().evaluate(leg('binance'), leg('gate'), NOW), null);
   assert.deepEqual(service.view().config.blockedBases, ['BTC']);
   for (const blockedBases of [null, 'ETH', ['BTC/USDT']]) await assert.rejects(service.update({ revision: 1, config: { requireSpotTransfer: false, blockedBases } }));
-  const broken = createCrossExFilterService({ store: { get: store.get, save: async () => { throw new Error('disk full'); } }, clock: () => NOW });
-  await assert.rejects(broken.update({ revision: 1, config: { requireSpotTransfer: false, blockedBases: [] } }), /保存失败/);
-  assert.equal(broken.filter().evaluate(leg('binance'), leg('gate'), NOW), null);
-  assert.deepEqual(broken.view().config.blockedBases, ['BTC']);
-  await service.update({ revision: 1, config: { requireSpotTransfer: false, blockedBases: [] } });
+  failSave = true;
+  const clearList = { revision: 1, config: { requireSpotTransfer: false, blockedBases: [] } };
+  await assert.rejects(service.update(clearList), { status: 503, message: /保存失败/ });
+  assert.equal(service.filter().evaluate(leg('binance'), leg('gate'), NOW), null);
+  assert.deepEqual(service.view().config.blockedBases, ['BTC']);
+  assert.equal(service.view().revision, 1);
+  assert.match(service.storageError(), /保存失败/);
+  assert.equal(store.get().revision, 1);
+
+  failSave = false;
+  const saved = await service.update(clearList);
+  assert.equal(saved.revision, 2);
+  assert.deepEqual(store.get().config.blockedBases, []);
+  assert.equal(service.storageError(), '');
   assert.equal(first.evaluate(leg('binance'), leg('gate'), NOW), null, 'previous filter retains its own snapshot');
 });
 

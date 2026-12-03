@@ -67,7 +67,6 @@ test('架构基线：基础设施、交易所接入和通用执行代码的运�
     'src/executor.ts -> src/native-spread/rules.ts', // Rule and accepted task share a transaction.
     'src/vendor/crossex/market.mjs -> src/crossex/display-depth.ts', // Shared display depth.
     'src/vendor/crossex/terminal-market.mjs -> src/crossex/display-depth.ts',
-    'src/vendor/perpetual-crossex-service.mjs -> src/monitor/perpetual-crossex-store.ts', // CrossEx settings validation.
   ]);
 });
 

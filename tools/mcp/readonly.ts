@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
+import { VENUE_IDS, upgradeKey } from '../../src/varlighter/model.ts';
 import { QUOTE_MARKETS, SNAPSHOT_GROUPS, SNAPSHOT_GROUP_IDS, createSnapshot, type SnapshotGroupId } from './snapshot.ts';
 
 export const OUTPUT_MAX_BYTES = 100 * 1024;
@@ -19,7 +20,16 @@ const TOKEN = /^tpr_[A-Za-z0-9_-]{43}$/;
 const PAIR_ID = /^[0-9A-Za-z_-]{1,64}$/;
 const CURSOR = /^[1-9]\d{0,14}$/;
 /** DEX 价差的配对键「场所:代码|场所:代码」（乘数不是 1 时带 @乘数）；v0.88.0 以前的「rh:AAPL」也认，平台按 Var 对该场所读。 */
-const PAIR_KEY = /^(?:(?:var|rh|lighter|entropy):[A-Za-z0-9._-]{1,24}\|(?:var|rh|lighter|entropy):[A-Za-z0-9._-]{1,24}(?:@\d{1,7}(?:\.\d{1,10})?)?|(?:rh|lighter):[A-Z0-9]{1,20})$/;
+const VENUE_PATTERN = VENUE_IDS.join('|');
+const PAIR_KEY_BODY = `(?:(?:${VENUE_PATTERN}):[A-Za-z0-9._-]{1,24}\\|(?:${VENUE_PATTERN}):[A-Za-z0-9._-]{1,24}(?:@\\d{1,7}(?:\\.\\d{1,10})?)?|(?:rh|lighter):[A-Z0-9]{1,20})`;
+const PAIR_KEY = new RegExp(`^${PAIR_KEY_BODY}$`);
+const VARLIGHTER_SYMBOL_PATTERN = `^(?:${PAIR_KEY_BODY}|[A-Za-z0-9._-]{1,24})$`;
+const isValidPairKey = (value: unknown): value is string => typeof value === 'string' && PAIR_KEY.test(value) && upgradeKey(value) !== null;
+const VARLIGHTER_VIEWS = ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'arb', 'arb_history', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] as const;
+const LIVE_TRADES_DEFAULT = 15;
+const LIVE_TRADES_MAX = 100;
+const ARB_HISTORY_HOURS_MAX = 168;
+const ARB_HISTORY_POINTS_MAX = 360;
 const LEAD_SYMBOL = /^[A-Za-z0-9._-]{1,24}$/;
 const LEAD_REF_SOURCES = ['binance_perp', 'binance_spot', 'binance_equity', 'hl_xyz', 'coinbase_spot', 'okx_perp', 'bybit_perp'] as const;
 const MAX_GRID = 200;
@@ -179,6 +189,84 @@ const snapshotGroups = (args: Args, scopes: readonly Scope[] | null): SnapshotGr
   return SNAPSHOT_GROUP_IDS.filter(id => asked.includes(id));
 };
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const compactLiveLeg = (leg: unknown): unknown => {
+  if (!isPlainObject(leg)) return leg;
+  const { market: _market, ...rest } = leg;
+  return rest;
+};
+const compactLiveTrade = (trade: unknown): unknown => {
+  if (!isPlainObject(trade)) return trade;
+  const next: Record<string, unknown> = { ...trade };
+  if ('a' in next) next.a = compactLiveLeg(next.a);
+  if ('b' in next) next.b = compactLiveLeg(next.b);
+  return next;
+};
+const isFilledLiveTrade = (trade: unknown): boolean => isPlainObject(trade)
+  && ((isPlainObject(trade.a) && typeof trade.a.qty === 'number' && trade.a.qty > 0)
+    || (isPlainObject(trade.b) && typeof trade.b.qty === 'number' && trade.b.qty > 0));
+
+/** 裁剪 view=live 的已平仓明细（保留在途持仓、marks、totals、outcomes、breakdown 并置于前面），避免超过 100 KiB 截断。 */
+export function projectLiveView(raw: unknown, tradesLimit: number): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.trades)) return raw;
+  const { trades: rawTrades, tradedMore: rawMore, ...rest } = raw;
+  const slice = rawTrades.slice(0, tradesLimit);
+  const shownTrades = slice.map(compactLiveTrade);
+  const filledShown = slice.filter(isFilledLiveTrade).length;
+  const overflowFilled = tradesLimit === 0 ? [] : rawTrades.slice(tradesLimit).filter(isFilledLiveTrade);
+  const hasMore = Array.isArray(rawMore);
+  const combinedMore = [...overflowFilled, ...(hasMore ? rawMore : [])];
+  const includeMore = hasMore || overflowFilled.length > 0;
+  const moreBudget = tradesLimit === 0 ? 0 : Math.max(0, tradesLimit - filledShown);
+  const shownMore = includeMore ? combinedMore.slice(0, moreBudget).map(compactLiveTrade) : undefined;
+  return {
+    ...rest,
+    tradesTotal: rawTrades.length,
+    tradesShown: shownTrades.length,
+    ...(includeMore && { tradedMoreTotal: combinedMore.length, tradedMoreShown: shownMore!.length }),
+    marketOmittedInClosedTrades: true,
+    trades: shownTrades,
+    ...(shownMore !== undefined && { tradedMore: shownMore }),
+  };
+}
+
+const stripArbSpark = (candidate: unknown): unknown => {
+  if (!isPlainObject(candidate)) return candidate;
+  const { spark: _spark, ...rest } = candidate;
+  return rest;
+};
+const isActiveArbCandidate = (candidate: unknown): boolean => isPlainObject(candidate) && (
+  candidate.arbSelected === true
+  || (typeof candidate.openClips === 'number' && candidate.openClips > 0)
+  || (isPlainObject(candidate.telemetry) && (
+    (typeof candidate.telemetry.sentCount === 'number' && candidate.telemetry.sentCount > 0)
+    || (typeof candidate.telemetry.filledCount === 'number' && candidate.telemetry.filledCount > 0)
+    || (typeof candidate.telemetry.trades === 'number' && candidate.telemetry.trades > 0)
+  ))
+);
+
+/** 默认只返回自适应套利已选/有持仓/有发单的候选并省略 spark，按需可用 symbol 看单配对或 includeCatalog 展开全部目录。 */
+export function projectArbView(raw: unknown, opts: { symbol?: string; includeCatalog: boolean }): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.candidates)) return raw;
+  const { candidates: all, ...rest } = raw;
+  if (opts.symbol !== undefined) {
+    const target = upgradeKey(opts.symbol) ?? opts.symbol;
+    const matched = all.filter(candidate => isPlainObject(candidate) && candidate.key === target);
+    return { ...rest, candidatesTotal: all.length, filteredSymbol: target, candidates: matched };
+  }
+  if (opts.includeCatalog) {
+    return { ...rest, candidatesTotal: all.length, sparkOmitted: true, candidates: all.map(stripArbSpark) };
+  }
+  const selected = all.filter(isActiveArbCandidate).map(stripArbSpark);
+  return {
+    ...rest,
+    candidatesTotal: all.length,
+    candidatesOmitted: all.length - selected.length,
+    sparkOmitted: true,
+    candidates: selected,
+  };
+}
+
 const schema = (properties: Record<string, unknown> = {}, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const TOOLS: readonly Tool[] = [
@@ -254,11 +342,11 @@ export const TOOLS: readonly Tool[] = [
   {
     name: 'varlighter', scope: 'portfolio',
     outputHint: '请缩小 points、limit、trades、funding、events、series，或关闭 includeCatalog / includeLive',
-    description: `DEX 价差模块（原 Var/Lighter 价差回归；场所 var、rh（Lighter RH）、lighter（Lighter 主网）、entropy，两腿 A/B；v0.112.0 起没有模拟盘，策略信号直接驱动实盘）：view=state 为各配对的价差、基线、参数、来源状态与实盘持仓摘要（已启用且没有持仓的配对带 gate；sources.record 另含录制总开关/分场所开关 settings 与分场所跟踪腿数 venueLegs）；symbol 为单个配对（symbol 为配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC，hours 1–336 默认 24，points 0–1500 默认 0）的走势、分时段统计与实盘成交；samples 为单个配对的原始采样分页（必传 symbol，after 毫秒游标默认 0，limit 1–1000 默认 100；按返回的 next 续读，直到 next 为 null）；ticks 为实盘逐笔一档录制里一条腿的分页（v0.127.0 起；必传配对键 symbol，leg 取 a 或 b 默认 a；v0.139.0 起 leg=binance 为这个配对对应的 Binance U 本位永续的一档，应答的 leg 是 binance:<合约代码>，没有对应合约或价格核对不上的配对答 404；已启用 Var 配对的 var: 腿按每 60 秒轮询录制，有可用 Var token 时优先录实时询价，否则录公开报价自带时刻；after 为上一页返回的 next 默认 0，limit 1–1000 默认 500；每行 [本机接收毫秒, 买一, 卖一]，买卖价为 null 是断点：一档不可用，或录制在它之前有缺口（重启、丢行、开关关闭），断点的前一行到断点后第一条有价的行之间价格都按不知道；保留 7 天）；signals 为到线信号的判断结果分页（symbol 可省，after 为上一页的 next，limit 1–1000 默认 100；outcome 为 opened 已发单、blocked 被挡（reason 是原因）、unsent 提交前复核没过）；live 为实盘开关、执行优化设置、私有流状态、日级跳过统计、在途持仓与成交订单全链路遥测、结果计数与盈亏分组；scalp 为 Entropy 单边剥头皮实盘状态（总开关与风控限额、5 套调优预设、各配对独立参数、在途/卡住持仓、近期成交、延时/滑点遥测与跳过统计）；accounts 为场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（默认 trades=50、funding=50、points=0、includeLive=false；曲线与实盘历史可按需展开）；entropy_cost 为 Entropy 主网实际扣费与返佣明细（可选 from/to 毫秒时刻与 limit 1–500 默认 50）；readiness 为实盘前核对清单；lead 为多参考源领先测速常驻流与近 30 分钟摘要（不触发外网目录拉取；默认 includeCatalog=false 略去全量合约目录，设 true 可展开）；lead_analyze 为单个基础标的（symbol 如 NVDA、BTC）的离线领先测速分析（排行榜、三场所分位延迟、互相关峰值、分时段趋势，hours 1–168 默认 6 或成对 from/to，可选 leadSource、events 0–200 默认 30、series 0–500 默认 0）；order_bench 为 DEX 三场所远价买单 IOC 下单测速当前状态与历史记录（含 REST 基线与 Entropy 账户模式）。要回测或扫参数用 varlighter_backtest。${DATA_NOTE}`,
+    description: `DEX 价差模块（原 Var/Lighter 价差回归；场所 var、rh（Lighter RH）、lighter（Lighter 主网）、entropy、xyz（Hyperliquid XYZ），两腿 A/B；v0.112.0 起没有模拟盘，策略信号直接驱动实盘）：view=state 为各配对的价差、基线、参数、来源状态与实盘持仓摘要（已启用且没有持仓的配对带 gate；sources.record 另含录制总开关/分场所开关 settings 与分场所跟踪腿数 venueLegs）；symbol 为单个配对（symbol 为配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC、xyz:SKHX|entropy:SKHX，hours 1–336 默认 24，points 0–1500 默认 0）的走势、分时段统计与实盘成交；samples 为单个配对的原始采样分页（必传 symbol，after 毫秒游标默认 0，limit 1–1000 默认 100；按返回的 next 续读，直到 next 为 null）；ticks 为实盘逐笔一档录制里一条腿的分页（v0.127.0 起；必传配对键 symbol，leg 取 a 或 b 默认 a；v0.139.0 起 leg=binance 为这个配对对应的 Binance U 本位永续的一档，应答的 leg 是 binance:<合约代码>，没有对应合约或价格核对不上的配对答 404；已启用 Var 配对的 var: 腿按每 60 秒轮询录制，有可用 Var token 时优先录实时询价，否则录公开报价自带时刻；after 为上一页返回的 next 默认 0，limit 1–1000 默认 500；每行 [本机接收毫秒, 买一, 卖一]，买卖价为 null 是断点：一档不可用，或录制在它之前有缺口（重启、丢行、开关关闭），断点的前一行到断点后第一条有价的行之间价格都按不知道；保留 7 天）；signals 为到线信号的判断结果分页（symbol 可省，after 为上一页的 next，limit 1–1000 默认 100；outcome 为 opened 已发单、blocked 被挡（reason 是原因）、unsent 提交前复核没过）；live 为实盘开关、执行优化设置、私有流状态、日级跳过统计、在途持仓（含完整 market）与 marks、结果计数 outcomes、盈亏分组 breakdown 及裁剪后的近期成交（可选 trades 0–${LIVE_TRADES_MAX} 默认 ${LIVE_TRADES_DEFAULT}，0 只看汇总；已平仓成交省略重复的 a/b.market 快照）；scalp 为 Entropy 单边剥头皮实盘状态（总开关与风控限额、5 套调优预设、各配对独立参数、在途/卡住持仓、近期成交、延时/滑点遥测与跳过统计）；arb 为自适应套利总览、全局配置、汇总、候选配对自适应参数快照（半衰期、动态置信度、盘口冲击估算、入/出场线等）与 24h 遥测（默认仅返回已勾选/有持仓/有发单的候选并省略 spark；传 symbol 可单看一个配对含 spark，或 includeCatalog=true 展开全部候选不含 spark）；arb_history 为单个实时配对的自适应参数因果演化历史与构成拆解（必传 symbol，hours 1–${ARB_HISTORY_HOURS_MAX} 默认 24，points 0–${ARB_HISTORY_POINTS_MAX} 默认 0 只看摘要与当前快照）；accounts 为场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（默认 trades=50、funding=50、points=0、includeLive=false；曲线与实盘历史可按需展开）；entropy_cost 为 Entropy 主网实际扣费与返佣明细（可选 from/to 毫秒时刻与 limit 1–500 默认 50）；readiness 为实盘前核对清单；lead 为多参考源领先测速常驻流与近 30 分钟摘要（不触发外网目录拉取；默认 includeCatalog=false 略去全量合约目录，设 true 可展开）；lead_analyze 为单个基础标的（symbol 如 NVDA、BTC）的离线领先测速分析（排行榜、三场所分位延迟、互相关峰值、分时段趋势，hours 1–168 默认 6 或成对 from/to，可选 leadSource、events 0–200 默认 30、series 0–500 默认 0）；order_bench 为 DEX 三场所（Lighter、Lighter RH、Entropy）远价买单 IOC 下单测速当前状态与历史记录（含 REST 基线与 Entropy 账户模式）。要回测或扫参数用 varlighter_backtest。${DATA_NOTE}`,
     inputSchema: schema({
-      view: { type: 'string', enum: ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] },
+      view: { type: 'string', enum: [...VARLIGHTER_VIEWS] },
       leg: { type: 'string', enum: ['a', 'b', 'binance'] },
-      symbol: { type: 'string', pattern: '^(?:(?:var|rh|lighter|entropy):[A-Za-z0-9._-]{1,24}\\|(?:var|rh|lighter|entropy):[A-Za-z0-9._-]{1,24}(?:@\\d{1,7}(?:\\.\\d{1,10})?)?|(?:rh|lighter):[A-Z0-9]{1,20}|[A-Za-z0-9._-]{1,24})$' },
+      symbol: { type: 'string', pattern: VARLIGHTER_SYMBOL_PATTERN },
       hours: { type: 'integer', minimum: 1, maximum: 336 },
       points: { type: 'integer', minimum: 0, maximum: 1500 },
       after: { type: 'integer', minimum: 0 },
@@ -274,18 +362,18 @@ export const TOOLS: readonly Tool[] = [
       series: { type: 'integer', minimum: 0, maximum: 500 },
     }),
     run: async (args, get) => {
-      const view = pick(args, 'view', ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'], 'state');
-      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples' && view !== 'ticks' && view !== 'signals') {
-        throw new ToolInputError('symbol 只适用于 view=symbol 或 view=lead_analyze 或 view=samples、ticks、signals');
+      const view = pick(args, 'view', VARLIGHTER_VIEWS, 'state');
+      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'arb' && view !== 'arb_history') {
+        throw new ToolInputError('symbol 只适用于 view=symbol、lead_analyze、samples、ticks、signals、arb 或 arb_history');
       }
       if (args.leg !== undefined && view !== 'ticks') {
         throw new ToolInputError('leg 只适用于 view=ticks');
       }
-      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze') {
-        throw new ToolInputError('hours 只适用于 view=symbol 或 view=lead_analyze');
+      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'arb_history') {
+        throw new ToolInputError('hours 只适用于 view=symbol、lead_analyze 或 arb_history');
       }
-      if (args.points !== undefined && view !== 'symbol' && view !== 'accounts') {
-        throw new ToolInputError('points 只适用于 view=symbol 或 view=accounts');
+      if (args.points !== undefined && view !== 'symbol' && view !== 'accounts' && view !== 'arb_history') {
+        throw new ToolInputError('points 只适用于 view=symbol、accounts 或 arb_history');
       }
       if (args.after !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals') {
         throw new ToolInputError('after 只适用于 view=samples、ticks 或 signals');
@@ -293,11 +381,14 @@ export const TOOLS: readonly Tool[] = [
       if (args.limit !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'entropy_cost') {
         throw new ToolInputError('limit 只适用于 view=samples、ticks、signals 或 entropy_cost');
       }
-      if ((args.trades !== undefined || args.funding !== undefined || args.includeLive !== undefined) && view !== 'accounts') {
-        throw new ToolInputError('trades、funding 与 includeLive 只适用于 view=accounts');
+      if (args.trades !== undefined && view !== 'accounts' && view !== 'live') {
+        throw new ToolInputError('trades 只适用于 view=accounts 或 view=live');
       }
-      if (args.includeCatalog !== undefined && view !== 'lead') {
-        throw new ToolInputError('includeCatalog 只适用于 view=lead');
+      if ((args.funding !== undefined || args.includeLive !== undefined) && view !== 'accounts') {
+        throw new ToolInputError('funding 与 includeLive 只适用于 view=accounts');
+      }
+      if (args.includeCatalog !== undefined && view !== 'lead' && view !== 'arb') {
+        throw new ToolInputError('includeCatalog 只适用于 view=lead 或 view=arb');
       }
       if ((args.leadSource !== undefined || args.events !== undefined || args.series !== undefined) && view !== 'lead_analyze') {
         throw new ToolInputError('leadSource、events 与 series 只适用于 view=lead_analyze');
@@ -308,7 +399,7 @@ export const TOOLS: readonly Tool[] = [
 
       if (view === 'ticks' || view === 'signals') {
         const hasSymbol = args.symbol !== undefined;
-        if (hasSymbol ? typeof args.symbol !== 'string' || !PAIR_KEY.test(args.symbol) : view === 'ticks') {
+        if (hasSymbol ? !isValidPairKey(args.symbol) : view === 'ticks') {
           throw new ToolInputError(`view=${view} 需要 symbol（配对键，如 lighter:NVDA|entropy:NVDA）`);
         }
         const after = pageCursor(args, 'after');
@@ -319,18 +410,44 @@ export const TOOLS: readonly Tool[] = [
         const limit = int(args, 'limit', 1, 1000, 100);
         return optional(get, `/api/varlighter/signals?${hasSymbol ? `symbol=${encodeURIComponent(args.symbol as string)}&` : ''}after=${after}&limit=${limit}`);
       }
-      if (view === 'symbol' || view === 'samples') {
-        if (typeof args.symbol !== 'string' || !PAIR_KEY.test(args.symbol)) {
-          throw new ToolInputError(`view=${view} 需要 symbol（配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC）`);
+      if (view === 'symbol' || view === 'samples' || view === 'arb_history') {
+        if (!isValidPairKey(args.symbol)) {
+          throw new ToolInputError(
+            view === 'arb_history'
+              ? 'view=arb_history 需要 symbol（双实时流配对键，如 lighter:BTC|entropy:BTC、xyz:SKHX|entropy:SKHX）'
+              : `view=${view} 需要 symbol（配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC、xyz:SKHX|entropy:SKHX）`,
+          );
         }
         if (view === 'symbol') {
           const hours = int(args, 'hours', 1, 336, 24);
           const points = int(args, 'points', 0, 1500, 0);
           return optional(get, `/api/varlighter/symbol?symbol=${encodeURIComponent(args.symbol)}&hours=${hours}&points=${points}`);
         }
+        if (view === 'arb_history') {
+          const hours = int(args, 'hours', 1, ARB_HISTORY_HOURS_MAX, 24);
+          const points = int(args, 'points', 0, ARB_HISTORY_POINTS_MAX, 0);
+          return optional(get, `/api/varlighter/arb/history?symbol=${encodeURIComponent(args.symbol)}&hours=${hours}&points=${points}`);
+        }
         const after = nonNegInt(args, 'after') ?? 0;
         const limit = int(args, 'limit', 1, 1000, 100);
         return optional(get, `/api/varlighter/samples?symbol=${encodeURIComponent(args.symbol)}&after=${after}&limit=${limit}`);
+      }
+      if (view === 'live') {
+        const trades = int(args, 'trades', 0, LIVE_TRADES_MAX, LIVE_TRADES_DEFAULT);
+        return projectLiveView(await optional(get, '/api/varlighter/live'), trades);
+      }
+      if (view === 'arb') {
+        if (args.symbol !== undefined && args.includeCatalog !== undefined) {
+          throw new ToolInputError('symbol 不能与 includeCatalog 同时使用');
+        }
+        if (args.symbol !== undefined && !isValidPairKey(args.symbol)) {
+          throw new ToolInputError('view=arb 的 symbol 须为配对键（如 xyz:SKHX|entropy:SKHX）');
+        }
+        const includeCatalog = bool(args, 'includeCatalog', false);
+        return projectArbView(await optional(get, '/api/varlighter/arb'), {
+          symbol: args.symbol as string | undefined,
+          includeCatalog,
+        });
       }
       if (view === 'accounts') {
         const trades = int(args, 'trades', 0, 200, 50);

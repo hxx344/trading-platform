@@ -146,6 +146,10 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/config', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/arb', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/arb?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/arb/history?symbol=xyz:SKHX|entropy:SKHX&hours=24&points=0', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/arb/config', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/entropy-cost?from=0&limit=10', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/symbol?symbol=var:AAPL|rh:AAPL&hours=24&points=0', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/lead?compact=1', 'http://x')), true);
@@ -632,10 +636,18 @@ test('只读令牌：system 状态投影对各种 health 形状都不带出循�
 
 test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/status 与 /api/host 剥离账户行情流', async () => {
   const redact = createRedactor(Buffer.alloc(32, 9));
-  const masked = redact({ text: `主路径 ${ADDRESS}`, problem: `异常 ${ADDRESS}`, note: `备注 ${ADDRESS_UPPER}` }) as Record<string, string>;
-  assert.match(masked.problem!, /addr-/);
-  assert.equal(masked.problem!.replace('异常 ', ''), masked.text!.replace('主路径 ', ''));
-  assert.equal(masked.note!.replace('备注 ', ''), masked.text!.replace('主路径 ', ''));
+  const masked = redact({
+    text: `主路径 ${ADDRESS}`,
+    problem: `异常 ${ADDRESS}`,
+    note: `备注 ${ADDRESS_UPPER}`,
+    reasons: [`阻断 https://e.local/r 10.0.0.6 ${ADDRESS}`, '正常统计'],
+  }) as { text: string; problem: string; note: string; reasons: string[] };
+  assert.match(masked.problem, /addr-/);
+  assert.equal(masked.problem.replace('异常 ', ''), masked.text.replace('主路径 ', ''));
+  assert.equal(masked.note.replace('备注 ', ''), masked.text.replace('主路径 ', ''));
+  assert.doesNotMatch(masked.reasons[0]!, /https?:\/\/|10\.0\.0\.6/);
+  assert.match(masked.reasons[0]!, /addr-/);
+  assert.equal(masked.reasons[1], '正常统计');
 
   const filteredStatus = readTokenSystemStatus({
     dependencies: {
@@ -721,7 +733,28 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
                           candidates: [],
                         },
                       }
-                      : { status: 404, body: { code: 'not_found' } },
+                      : req.path === 'arb'
+                        ? {
+                          status: 200,
+                          body: {
+                            config: { enabled: true, pairs: ['xyz:SKHX|entropy:SKHX'] },
+                            liveHalt: `停机 https://e.local/halt 10.0.0.5 ${ADDRESS}`,
+                            wallet: ADDRESS,
+                            accountIndex: 123456,
+                            candidates: [{ key: 'xyz:SKHX|entropy:SKHX', closeReason: 'revert', adaptive: { blockedReason: '阻断 https://e.local/r 10.0.0.6', reasons: ['阻断 https://e.local/r 10.0.0.6', '正常统计'] }, gate: { blocker: `账号 ${HASH}` } }],
+                          },
+                        }
+                        : req.path === 'arb/history'
+                          ? {
+                            status: 200,
+                            body: {
+                              symbol: 'xyz:SKHX|entropy:SKHX',
+                              note: `因果回放 https://e.local/h 10.0.0.5 ${ADDRESS}`,
+                              wallet: ADDRESS,
+                              points: [],
+                            },
+                          }
+                          : { status: 404, body: { code: 'not_found' } },
       },
     },
   });
@@ -731,6 +764,8 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     for (const p of [
       '/api/varlighter/live',
       '/api/varlighter/scalp',
+      '/api/varlighter/arb',
+      '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
       '/api/varlighter/accounts?trades=5&points=0&live=1',
       '/api/varlighter/entropy-cost?from=0&limit=10',
       '/api/varlighter/lead?compact=1',
@@ -746,10 +781,11 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       assert.ok(!bodyText.includes('123456') && !bodyText.includes(ADDRESS) && !bodyText.includes(HASH), `${p} 应答已脱敏`);
       assert.doesNotMatch(bodyText, /https?:\/\/|wss?:\/\/|10\.0\.0\.|192\.168\./, `${p} 诊断 URL/IP 已脱敏`);
       if (p.includes('lead?')) assert.equal((JSON.parse(bodyText) as { status: string }).status, 'ok', '正常枚举 status 保留');
+      if (p === '/api/varlighter/arb') assert.equal((JSON.parse(bodyText) as { candidates: { closeReason: string }[] }).candidates[0]!.closeReason, 'revert', '正常枚举 closeReason 保留');
     }
     assert.equal((await vl.read(portToken, '/api/varlighter/accounts/refresh', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
     assert.equal((await vl.read(portToken, '/api/varlighter/order-bench/start', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
-    for (const p of ['/api/varlighter/scalp/config', '/api/varlighter/scalp/close', '/api/varlighter/scalp/dismiss', '/api/varlighter/scalp/resume', '/api/varlighter/recording']) {
+    for (const p of ['/api/varlighter/scalp/config', '/api/varlighter/scalp/close', '/api/varlighter/scalp/dismiss', '/api/varlighter/scalp/resume', '/api/varlighter/arb/config', '/api/varlighter/arb/backtest', '/api/varlighter/recording']) {
       assert.equal((await vl.read(portToken, p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403, p);
     }
   } finally { await vl.close(); }
@@ -774,6 +810,8 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         '/api/varlighter/lead',
         '/api/varlighter/lead?compact=0',
         '/api/varlighter/lead?compact=1',
+        '/api/varlighter/arb',
+        '/api/varlighter/live',
         '/api/varlighter/accounts?trades=10&funding=10&points=0&live=1',
         '/api/varlighter/samples?symbol=lighter:NVDA|entropy:NVDA&after=0&limit=10',
         '/api/varlighter/ticks?symbol=lighter:NVDA|entropy:NVDA&leg=b&after=0&limit=10',
@@ -782,6 +820,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         const tokenRes = await leadSrv.read(portToken, path);
         assert.equal(tokenRes.status, 200, path);
       }
+      assert.equal((await leadSrv.read(portToken, '/api/varlighter/arb/history?symbol=xyz:NVDA|entropy:NVDA&hours=24&points=0')).status, 400, '未配置目录时 arb/history 返回 400 且不触发外网请求');
       await new Promise(resolve => setTimeout(resolve, 25));
       assert.equal(fetchCalls, 0, '只读令牌读 lead / accounts / samples 均不得触发外部目录或交易所请求');
 

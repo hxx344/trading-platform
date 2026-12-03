@@ -9,10 +9,13 @@ import { PassThrough } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer, type ServiceViews } from '../src/http.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
+import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
+import { openVarLighterStore, SETTINGS_KEY, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
+import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
-import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
+import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -105,12 +108,12 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args] of [
-      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'scalp' }], ['varlighter', { view: 'readiness' }],
+      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'live', trades: 5 }], ['varlighter', { view: 'scalp' }], ['varlighter', { view: 'arb' }], ['varlighter', { view: 'arb', includeCatalog: true }], ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'readiness' }],
       ['varlighter', { view: 'accounts' }], ['varlighter', { view: 'accounts', trades: 10, funding: 5, points: 20, includeLive: true }],
-      ['varlighter', { view: 'samples', symbol: 'rh:AAPL' }], ['varlighter', { view: 'samples', symbol: 'lighter:BTC|entropy:BTC', after: 1000, limit: 25 }],
+      ['varlighter', { view: 'samples', symbol: 'rh:AAPL' }], ['varlighter', { view: 'samples', symbol: 'lighter:BTC|entropy:BTC', after: 1000, limit: 25 }], ['varlighter', { view: 'samples', symbol: 'xyz:SKHX|entropy:SKHX', after: 0, limit: 10 }],
       ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'entropy_cost', from: 1000, to: 2000, limit: 10 }],
       ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', hours: 48 }], ['varlighter', { view: 'symbol', symbol: 'rh:AAPL', points: 100 }],
-      ['varlighter', { view: 'symbol', symbol: 'lighter:SOL|rh:ETH@0.05' }],
+      ['varlighter', { view: 'symbol', symbol: 'lighter:SOL|rh:ETH@0.05' }], ['varlighter', { view: 'symbol', symbol: 'xyz:SKHX|entropy:SKHX' }],
       ['varlighter', { view: 'lead' }], ['varlighter', { view: 'lead', includeCatalog: true }],
       ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 6, events: 20, series: 0 }], ['varlighter', { view: 'order_bench' }],
       ['host_status', {}], ['market_quotes', {}], ['market_quotes', { market: 'goldoil' }], ['news', { view: 'moves' }],
@@ -119,6 +122,12 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       assert.equal(answer.result?.isError, undefined, `${name}：${answer.result?.content[0]?.text}`);
       assert.doesNotMatch(answer.result!.content[0]!.text, /0x[0-9a-fA-F]{40}|\*\*\*1234/, name);
     }
+    const backtestTool = TOOLS.find(tool => tool.name === 'varlighter_backtest')!;
+    const backtestPattern = new RegExp((backtestTool.inputSchema.properties as { symbol: { pattern: string } }).symbol.pattern);
+    assert.equal(backtestPattern.test('xyz:SKHX|entropy:SKHX'), true, 'varlighter_backtest 应放行 xyz 场所');
+    const varlighterTool = TOOLS.find(tool => tool.name === 'varlighter')!;
+    const varlighterSymbolPattern = new RegExp((varlighterTool.inputSchema.properties as { symbol: { pattern: string } }).symbol.pattern);
+    assert.equal(varlighterSymbolPattern.test('xyz:SKHX|entropy:SKHX'), true, 'varlighter symbol schema 应放行 xyz 场所');
     // 校验新视图精确请求的查询路径
     const paths: string[] = [];
     const recGet: Get = async path => { paths.push(path); return { ok: true }; };
@@ -127,30 +136,42 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL' });
     await call(recGet, 'varlighter', { view: 'samples', symbol: 'var:AAPL|rh:AAPL', after: 555, limit: 200 });
     await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA' });
-    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA', leg: 'b', after: 1795000000000001, limit: 1000 });
+    await call(recGet, 'varlighter', { view: 'ticks', symbol: 'xyz:SKHX|entropy:SKHX', leg: 'b', after: 1795000000000001, limit: 1000 });
     await call(recGet, 'varlighter', { view: 'signals' });
-    await call(recGet, 'varlighter', { view: 'signals', symbol: 'lighter:NVDA|entropy:NVDA', after: 7, limit: 20 });
+    await call(recGet, 'varlighter', { view: 'signals', symbol: 'xyz:NVDA|entropy:NVDA', after: 7, limit: 20 });
     await call(recGet, 'varlighter', { view: 'entropy_cost', from: 10, to: 20, limit: 5 });
     await call(recGet, 'varlighter', { view: 'lead' });
     await call(recGet, 'varlighter', { view: 'lead', includeCatalog: true });
     await call(recGet, 'varlighter', { view: 'lead_analyze', symbol: 'nvda', leadSource: 'binance_equity', from: 1000, to: 2000, events: 15, series: 10 });
     await call(recGet, 'varlighter', { view: 'order_bench' });
     await call(recGet, 'varlighter', { view: 'scalp' });
+    await call(recGet, 'varlighter', { view: 'live', trades: 10 });
+    await call(recGet, 'varlighter', { view: 'arb' });
+    await call(recGet, 'varlighter', { view: 'arb', includeCatalog: true });
+    await call(recGet, 'varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX' });
+    await call(recGet, 'varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX' });
+    await call(recGet, 'varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX', hours: 72, points: 120 });
     assert.deepEqual(paths, [
       '/api/varlighter/accounts?trades=50&funding=50&points=0&live=0',
       '/api/varlighter/accounts?trades=12&funding=0&points=30&live=1',
       '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=0&limit=100',
       '/api/varlighter/samples?symbol=var%3AAAPL%7Crh%3AAAPL&after=555&limit=200',
       '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=a&after=0&limit=500',
-      '/api/varlighter/ticks?symbol=lighter%3ANVDA%7Centropy%3ANVDA&leg=b&after=1795000000000001&limit=1000',
+      '/api/varlighter/ticks?symbol=xyz%3ASKHX%7Centropy%3ASKHX&leg=b&after=1795000000000001&limit=1000',
       '/api/varlighter/signals?after=0&limit=100',
-      '/api/varlighter/signals?symbol=lighter%3ANVDA%7Centropy%3ANVDA&after=7&limit=20',
+      '/api/varlighter/signals?symbol=xyz%3ANVDA%7Centropy%3ANVDA&after=7&limit=20',
       '/api/varlighter/entropy-cost?from=10&to=20&limit=5',
       '/api/varlighter/lead?compact=1',
       '/api/varlighter/lead?compact=0',
       '/api/varlighter/lead/analyze?symbol=NVDA&leadSource=binance_equity&from=1000&to=2000&events=15&series=10',
       '/api/varlighter/order-bench',
       '/api/varlighter/scalp',
+      '/api/varlighter/live',
+      '/api/varlighter/arb',
+      '/api/varlighter/arb',
+      '/api/varlighter/arb',
+      '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
+      '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=72&points=120',
     ]);
   } finally { await p.close(); }
 });
@@ -165,6 +186,18 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['platform_status', { path: '/api/asset/state' }, /不支持的参数：path/],
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
       ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
+      ['varlighter', { view: 'live', trades: 101 }, /trades 须为 0–100/], ['varlighter', { view: 'live', trades: -1 }, /trades 须为 0–100/],
+      ['varlighter', { view: 'live', funding: 1 }, /只适用于 view=accounts/], ['varlighter', { view: 'state', trades: 1 }, /只适用于 view=accounts 或 view=live/],
+      ['varlighter', { view: 'arb', symbol: 'NVDA' }, /view=arb 的 symbol 须为配对键/],
+      ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|xyz:SKHX' }, /view=arb 的 symbol 须为配对键/],
+      ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX@1' }, /view=arb 的 symbol 须为配对键/],
+      ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX', includeCatalog: true }, /不能与 includeCatalog 同时使用/],
+      ['varlighter', { view: 'arb', includeCatalog: 'yes' }, /includeCatalog 须为 true 或 false/],
+      ['varlighter', { view: 'arb_history' }, /view=arb_history 需要 symbol/],
+      ['varlighter', { view: 'arb_history', symbol: 'NVDA' }, /view=arb_history 需要 symbol/],
+      ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|xyz:SKHX' }, /view=arb_history 需要 symbol/],
+      ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX', hours: 169 }, /hours 须为 1–168/],
+      ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX', points: 361 }, /points 须为 0–360/],
       ['varlighter', { view: 'samples', symbol: 'rh:AAPL', after: -1 }, /after 须为非负整数/],
       ['varlighter', { view: 'ticks' }, /view=ticks 需要 symbol/], ['varlighter', { view: 'ticks', symbol: 'NVDA' }, /view=ticks 需要 symbol/],
       ['varlighter', { view: 'ticks', symbol: 'rh:BTC|lighter:BTC', leg: 'c' }, /leg/], ['varlighter', { view: 'ticks', symbol: 'rh:BTC|lighter:BTC', limit: 1001 }, /limit 须为 1–1000/],
@@ -174,10 +207,10 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'accounts', points: 301 }, /points 须为 0–300/], ['varlighter', { view: 'accounts', trades: 201 }, /trades 须为 0–200/],
       ['varlighter', { view: 'accounts', includeLive: 'yes' }, /includeLive 须为 true 或 false/],
       ['varlighter', { view: 'entropy_cost', from: 200, to: 100 }, /from 不能晚于 to/], ['varlighter', { view: 'entropy_cost', limit: 501 }, /limit 须为 1–500/],
-      ['varlighter', { view: 'lead', includeCatalog: 1 }, /includeCatalog 须为 true 或 false/], ['varlighter', { view: 'live', trades: 1 }, /只适用于 view=accounts/],
-      ['varlighter', { view: 'live', includeCatalog: true }, /只适用于 view=lead/], ['varlighter', { view: 'state', after: 0 }, /只适用于 view=samples/],
+      ['varlighter', { view: 'lead', includeCatalog: 1 }, /includeCatalog 须为 true 或 false/],
+      ['varlighter', { view: 'live', includeCatalog: true }, /只适用于 view=lead 或 view=arb/], ['varlighter', { view: 'state', after: 0 }, /只适用于 view=samples/],
       ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', events: 5 }, /只适用于 view=lead_analyze/],
-      ['varlighter', { view: 'lead', symbol: 'NVDA' }, /只适用于 view=symbol 或 view=lead_analyze/],
+      ['varlighter', { view: 'lead', symbol: 'NVDA' }, /只适用于 view=symbol、lead_analyze/],
       ['varlighter', { view: 'lead_analyze' }, /需要基础标的代码/],
       ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', points: 10 }, /只适用于 view=symbol/],
       ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 6, from: 100, to: 200 }, /hours 不能与 from\/to/],
@@ -532,4 +565,237 @@ test('MCP snapshot：按令牌范围筛选分组；groups 校验；旧版平台�
   const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, p.get, async () => ['portfolio']) as { result: { tools: { name: string }[] } };
   assert.ok(!listed.result.tools.some(tool => tool.name === 'snapshot'), 'portfolio 令牌不列 snapshot');
   assert.equal(snapshotFor(p.get), snapshotFor(p.get), '同一连接共用一份缓存');
+});
+
+test('MCP：view=live 按 trades 裁剪已平仓成交并省略重复 market，保留在途持仓与末尾汇总在前', async () => {
+  const bigMarket = (venue: string) => ({ venue, symbol: 'SKHX', id: 22, coin: `${venue}:SKHX`, mark: 1000, index: 1000, fundingHourly: 0.00001, sizeDecimals: 3, priceDecimals: 3, minBase: 0, minQuote: 10, takerFeeBps: 0.9, extraPad: 'p'.repeat(400) });
+  const makeTrade = (id: string, filled: boolean) => ({
+    id,
+    symbol: 'xyz:SKHX|entropy:SKHX',
+    a: { venue: 'xyz', qty: filled ? 0.5 : 0, market: bigMarket('xyz') },
+    b: { venue: 'entropy', qty: filled ? 0.5 : 0, market: bigMarket('entropy') },
+    orders: Array.from({ length: 4 }, (_, i) => ({ role: `r${i}`, avgPrice: 1000 + i, totalMs: 700 })),
+    netUsd: filled ? 0.25 : 0,
+  });
+  const liveStub = {
+    now: 1796283638621,
+    settings: { on: true, pairs: ['xyz:SKHX|entropy:SKHX'] },
+    positions: [makeTrade('open-1', true)],
+    trades: Array.from({ length: 50 }, (_, i) => makeTrade(`t-${i}`, i >= 20)),
+    tradedMore: Array.from({ length: 20 }, (_, i) => makeTrade(`more-${i}`, true)),
+    marks: { 'open-1': { netUsd: 0.12 } },
+    totals: { trades: 40, netUsd: 1.5, wins: 25 },
+    outcomes: { today: { traded: 10, notFilled: 2, other: 0, singleLeg: 0 }, total: { traded: 40, notFilled: 20, other: 0, singleLeg: 0 } },
+    breakdown: { byPair: [{ key: 'xyz:SKHX|entropy:SKHX', trades: 40, wins: 25, netUsd: 1.5 }], byDay: [], byReason: [] },
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(liveStub)) > OUTPUT_MAX_BYTES, '原始 live 载荷大于 100 KiB');
+
+  const answer = await call(async () => liveStub, 'varlighter', { view: 'live' });
+  assert.equal(answer.result?.isError, undefined);
+  const text = answer.result!.content[0]!.text;
+  assert.ok(Buffer.byteLength(text) < OUTPUT_MAX_BYTES, '裁剪后的默认 view=live 不触发 100 KiB 截断');
+  assert.doesNotMatch(text, /已截断/);
+  const parsed = JSON.parse(text) as typeof liveStub & {
+    tradesTotal: number; tradesShown: number; tradedMoreTotal: number; tradedMoreShown: number; marketOmittedInClosedTrades: boolean;
+  };
+  assert.equal(parsed.tradesTotal, 50);
+  assert.equal(parsed.tradesShown, 15);
+  assert.equal(parsed.trades.length, 15);
+  assert.deepEqual(parsed.trades.map(t => t.id), Array.from({ length: 15 }, (_, i) => `t-${i}`));
+  assert.equal(parsed.tradedMoreTotal, 50, '被裁出的 30 条已成交与 rawMore 20 条合并');
+  assert.equal(parsed.tradedMoreShown, 15, '前 15 条均未成交时，tradedMore 优先补足被裁出的最近 15 条已成交历史');
+  assert.deepEqual(parsed.tradedMore.map(t => t.id), Array.from({ length: 15 }, (_, i) => `t-${20 + i}`));
+  assert.equal(parsed.marketOmittedInClosedTrades, true);
+  assert.equal('market' in parsed.trades[0]!.a, false, '已平仓成交省略 a.market');
+  assert.equal('market' in parsed.trades[0]!.b, false, '已平仓成交省略 b.market');
+  assert.equal(parsed.positions[0]!.a.market.venue, 'xyz', '在途持仓保留完整 market');
+  assert.deepEqual(parsed.outcomes, liveStub.outcomes);
+  assert.deepEqual(parsed.breakdown, liveStub.breakdown);
+  assert.ok(text.indexOf('"breakdown"') < text.lastIndexOf('"trades":['), '汇总字段排在 trades 数组之前');
+
+  // 总成交 <= 50 且服务端未返回 tradedMore（或为空数组）时，仍须从被裁掉的 rawTrades 中补出已成交历史。
+  const noMoreStub = { ...liveStub, tradedMore: undefined };
+  const fromOverflow = projectLiveView(noMoreStub, 15) as typeof parsed;
+  assert.equal(fromOverflow.tradedMoreTotal, 30);
+  assert.equal(fromOverflow.tradedMoreShown, 15);
+  assert.deepEqual(fromOverflow.tradedMore.map(t => t.id), Array.from({ length: 15 }, (_, i) => `t-${20 + i}`));
+
+  const emptyMoreStub = { ...liveStub, tradedMore: [] as typeof liveStub.tradedMore };
+  const fromEmptyMore = projectLiveView(emptyMoreStub, 15) as typeof parsed;
+  assert.equal(fromEmptyMore.tradedMoreTotal, 30);
+  assert.deepEqual(fromEmptyMore.tradedMore.map(t => t.id), Array.from({ length: 15 }, (_, i) => `t-${20 + i}`));
+
+  const zeroOnly = projectLiveView(liveStub, 0) as typeof parsed;
+  assert.deepEqual(zeroOnly.trades, []);
+  assert.deepEqual(zeroOnly.tradedMore, []);
+  assert.equal(zeroOnly.tradesShown, 0);
+  assert.equal(zeroOnly.tradedMoreShown, 0);
+  assert.deepEqual(zeroOnly.outcomes, liveStub.outcomes);
+  assert.deepEqual(projectLiveView({ unavailable: '404' }, 15), { unavailable: '404' });
+});
+
+test('MCP：view=arb 默认仅返回活跃候选并省略 spark，按需支持 symbol 与 includeCatalog', () => {
+  const spark = Array.from({ length: 24 }, (_, i) => ({ t: 1000 + i, ready: true, entryBpsRich: 12 }));
+  const makeCandidate = (key: string, arbSelected: boolean, { sentCount = 0, filledCount = 0, trades = 0, openClips = 0 } = {}) => ({
+    key,
+    arbSelected,
+    openClips,
+    spark,
+    adaptive: { ready: true, entryBpsRich: 12, halfLifeMin: 5.5 },
+    telemetry: { sentCount, filledCount, trades, totalNetUsd: 0 },
+  });
+  const candidates = [
+    makeCandidate('xyz:SKHX|entropy:SKHX', true, { sentCount: 12, filledCount: 12, trades: 12 }),
+    makeCandidate('xyz:NVDA|entropy:NVDA', true),
+    makeCandidate('xyz:META|entropy:META', false, { sentCount: 1 }),
+    makeCandidate('xyz:MU|entropy:MU', false, { openClips: 1 }),
+    makeCandidate('var:AAPL|rh:AAPL', false, { filledCount: 1 }),
+    ...Array.from({ length: 31 }, (_, i) => makeCandidate(`lighter:T${i}|entropy:T${i}`, false)),
+  ];
+  const arbStub = {
+    now: 1796283638621,
+    config: { enabled: true, pairs: ['xyz:SKHX|entropy:SKHX', 'xyz:NVDA|entropy:NVDA'] },
+    summary: { selectedPairs: 2, readyPairs: 36, openPositions: 1 },
+    candidates,
+  };
+
+  const def = projectArbView(arbStub, { includeCatalog: false }) as {
+    candidatesTotal: number; candidatesOmitted: number; sparkOmitted: boolean; candidates: { key: string; spark?: unknown }[];
+  };
+  assert.equal(def.candidatesTotal, 36);
+  assert.equal(def.candidatesOmitted, 31);
+  assert.equal(def.sparkOmitted, true);
+  assert.deepEqual(def.candidates.map(c => c.key), [
+    'xyz:SKHX|entropy:SKHX', 'xyz:NVDA|entropy:NVDA', 'xyz:META|entropy:META', 'xyz:MU|entropy:MU', 'var:AAPL|rh:AAPL',
+  ]);
+  assert.ok(def.candidates.every(c => !('spark' in c)), '默认视图省略 spark');
+
+  const catalog = projectArbView(arbStub, { includeCatalog: true }) as typeof def;
+  assert.equal(catalog.candidatesTotal, 36);
+  assert.equal(catalog.sparkOmitted, true);
+  assert.equal(catalog.candidates.length, 36);
+  assert.ok(catalog.candidates.every(c => !('spark' in c)), '目录视图省略 spark');
+  assert.ok(Buffer.byteLength(JSON.stringify(catalog)) < OUTPUT_MAX_BYTES);
+
+  const single = projectArbView(arbStub, { symbol: 'xyz:SKHX|entropy:SKHX', includeCatalog: false }) as {
+    candidatesTotal: number; filteredSymbol: string; candidates: { key: string; spark?: unknown[] }[];
+  };
+  assert.equal(single.candidatesTotal, 36);
+  assert.equal(single.filteredSymbol, 'xyz:SKHX|entropy:SKHX');
+  assert.equal(single.candidates.length, 1);
+  assert.equal(single.candidates[0]!.spark?.length, 24, '指定 symbol 保留 spark');
+
+  const legacySingle = projectArbView(arbStub, { symbol: 'rh:AAPL', includeCatalog: false }) as typeof single;
+  assert.equal(legacySingle.filteredSymbol, 'var:AAPL|rh:AAPL', '旧写法 symbol 按 upgradeKey 规范化过滤');
+  assert.equal(legacySingle.candidates.length, 1);
+  assert.equal(legacySingle.candidates[0]!.spark?.length, 24);
+
+  const emptyCatalog = projectArbView({ ...arbStub, candidates: [] }, { includeCatalog: false }) as typeof def;
+  assert.deepEqual(emptyCatalog.candidates, []);
+  assert.equal(emptyCatalog.candidatesTotal, 0);
+  assert.equal(emptyCatalog.candidatesOmitted, 0);
+
+  const miss = projectArbView(arbStub, { symbol: 'xyz:AAPL|entropy:AAPL', includeCatalog: false }) as typeof single;
+  assert.deepEqual(miss.candidates, []);
+  assert.equal(miss.filteredSymbol, 'xyz:AAPL|entropy:AAPL');
+  assert.deepEqual(projectArbView({ unavailable: '404' }, { includeCatalog: false }), { unavailable: '404' });
+});
+
+test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 与 xyz 配对，非双实时流 arb_history 报错', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-engine-'));
+  const clock = Date.UTC(2026, 11, 1, 16, 0);
+  const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+  store.setState(SETTINGS_KEY, {
+    revision: 1,
+    global: { ...DEFAULT_GLOBAL, minSamples: 15 },
+    symbols: {},
+    confirmed: ['xyz:NVDA|entropy:NVDA'],
+    combos: ['xyz|entropy', 'var|rh'],
+    pairs: [],
+    auto: [],
+  }, clock);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] }, clock);
+  store.addSamples(Array.from({ length: 16 }, (_, i) => {
+    const t = clock - (16 - i) * 60_000;
+    return {
+      symbol: 'xyz:NVDA|entropy:NVDA',
+      t,
+      receivedAt: t,
+      decisionAt: t,
+      captureKind: 'decision' as const,
+      regime: 'rth' as const,
+      ratio: 1,
+      aAt: t, aMark: 150.15, aIndex: 150.15, aFunding: 0.00001,
+      aBid0: 150.1, aAsk0: 150.2, aBid1k: 150.0, aAsk1k: 150.3, aBid100k: 149.8, aAsk100k: 150.5,
+      aBidRx: 150.1, aAskRx: 150.2, aRxAt: t, aBidTk: null, aAskTk: null, aTkAt: null, aTkQty: null, aTkReceivedAt: null,
+      bAt: t, bMark: 150.05, bIndex: 150.05, bFunding: 0.00001,
+      bBid0: 150.0, bAsk0: 150.1, bBid1k: 149.9, bAsk1k: 150.2, bBid100k: 149.7, bAsk100k: 150.4,
+      bBidRx: 150.0, bAskRx: 150.1, bRxAt: t, bBidTk: null, bAskTk: null, bTkAt: null, bTkQty: null, bTkReceivedAt: null,
+      varSource: null,
+      varLagMs: null,
+    };
+  }));
+  store.close();
+
+  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input instanceof Request ? input.url : input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (url.includes('variational.io')) {
+      return Response.json({ listings: [{ ticker: 'NVDA', name: 'NVIDIA', mark_price: '150' }] });
+    }
+    if (url.includes('/orderBookDetails')) {
+      return Response.json({
+        code: 200,
+        order_book_details: [{ symbol: 'NVDA', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', taker_fee: '0', mark_price: '150' }],
+      });
+    }
+    if (body.type === 'metaAndAssetCtxs') {
+      const dex = body.dex === 'xyz' ? 'xyz' : 'io';
+      return Response.json([
+        { universe: [{ name: `${dex}:NVDA`, szDecimals: 2, maxLeverage: 10, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 },
+        [{ markPx: '150.0', oraclePx: '150.0', funding: '0.00001' }],
+      ]);
+    }
+    return Response.json({});
+  };
+  const fakeSock = () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} });
+  const holder = openVarLighter(dir, { now: () => clock, fetchImpl: fetchImpl as typeof fetch, connect: fakeSock as never }, () => {});
+  let p: Awaited<ReturnType<typeof platform>> | undefined;
+  try {
+    assert.ok(holder.engine, holder.error ?? 'DEX 引擎启动失败');
+    const ac = new AbortController();
+    await holder.engine.pollVar(ac.signal);
+    await holder.engine.refreshCatalog(ac.signal, 'rh');
+    await holder.engine.refreshCatalog(ac.signal, 'entropy');
+    await holder.engine.refreshCatalog(ac.signal, 'xyz');
+    p = await platform(['portfolio'], localDexForward(varLighterViews(holder), () => {}));
+    const get = platformGet({ base: new URL(p.base), token: p.token });
+
+    const arbRes = await call(get, 'varlighter', { view: 'arb' });
+    assert.equal(arbRes.result?.isError, undefined, arbRes.result?.content[0]?.text);
+    const arb = JSON.parse(arbRes.result!.content[0]!.text) as { candidatesTotal: number; candidates: { key: string }[] };
+    assert.equal(arb.candidatesTotal, 1);
+    assert.deepEqual(arb.candidates.map(c => c.key), ['xyz:NVDA|entropy:NVDA']);
+
+    const histRes = await call(get, 'varlighter', { view: 'arb_history', symbol: 'xyz:NVDA|entropy:NVDA', hours: 4, points: 10 });
+    assert.equal(histRes.result?.isError, undefined, histRes.result?.content[0]?.text);
+    const hist = JSON.parse(histRes.result!.content[0]!.text) as { symbol: string; hours: number; points: unknown[] };
+    assert.equal(hist.symbol, 'xyz:NVDA|entropy:NVDA');
+    assert.equal(hist.hours, 4);
+    assert.ok(Array.isArray(hist.points));
+
+    const liveRes = await call(get, 'varlighter', { view: 'live', trades: 10 });
+    assert.equal(liveRes.result?.isError, undefined, liveRes.result?.content[0]?.text);
+    const live = JSON.parse(liveRes.result!.content[0]!.text) as { tradesTotal: number; marketOmittedInClosedTrades: boolean };
+    assert.equal(live.tradesTotal, 0);
+    assert.equal(live.marketOmittedInClosedTrades, true);
+
+    const varRejected = await call(get, 'varlighter', { view: 'arb_history', symbol: 'var:NVDA|rh:NVDA' });
+    assert.equal(varRejected.result?.isError, true);
+    assert.match(varRejected.result!.content[0]!.text, /400.*双实时行情流/);
+  } finally {
+    await p?.close();
+    holder.engine?.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });

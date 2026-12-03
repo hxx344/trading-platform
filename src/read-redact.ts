@@ -45,6 +45,10 @@ export interface Redactor {
   (value: unknown): unknown;
 }
 
+const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
+const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|stack|[a-z]*problem|note|[a-z]*halt|blocker|status)$/i;
+const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z]*reasons|[a-z]*errors|[a-z]*problems|messages|notes|blockers)$/i;
+
 /** `seen` receives each alias with its original, for the page's lookup. */
 export function createRedactor(key: Buffer, seen: (alias: string, original: string) => void = () => {}): Redactor {
   const alias = (kind: AliasKind, original: string): string => {
@@ -78,8 +82,13 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     const out: Record<string, unknown> = {};
     for (const [name, field] of Object.entries(value)) {
       // Only diagnostics contain transport details. Structured data such as a news link retains its API contract.
-      const diagnostic = typeof field === 'string' && /^(?:text|line|message|[a-z]*error|reason|detail|stack|[a-z]*problem|note|halt|blocker|status)$/i.test(name);
-      const cleaned = diagnostic ? redactClientAddresses(redactDiagnostic(field)) : field;
+      const isDiag = typeof field === 'string' && DIAGNOSTIC_FIELD.test(name);
+      const isDiagList = Array.isArray(field) && DIAGNOSTIC_LIST_FIELD.test(name);
+      const cleaned = isDiag
+        ? cleanDiagnostic(field)
+        : isDiagList
+          ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
+          : field;
       out[text(name)] = identifierField(name) ? whole(cleaned, name) : walk(cleaned);
     }
     return out;

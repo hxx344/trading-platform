@@ -527,8 +527,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const privateStreams = new Map<'lighter' | 'rh', { id: string; stream: LighterPrivateStream }>();
   let entropyExecStream: EntropyExecStream | null = null;
   let scalpExecStream: EntropyExecStream | null = null;
-  const hlLastNonce: Record<'entropy' | 'entropy_scalp', number> = { entropy: 0, entropy_scalp: 0 };
-  const nextHlNonce = (slot: 'entropy' | 'entropy_scalp' = 'entropy') => (hlLastNonce[slot] = Math.max(hlLastNonce[slot] + 1, now()));
+  // Hyperliquid 的 nonce 按签名者计：计数器按 API 钱包私钥建（已规范成 0x 加小写），主 Entropy 与剥头皮子账户共用同一把 API 钱包时自然共用一个，换凭据也不会在两个计数器之间来回切。
+  const hlLastNonce = new Map<string, number>();
+  const nextHlNonce = (signerKey: string) => {
+    const next = Math.max((hlLastNonce.get(signerKey) ?? 0) + 1, now());
+    hlLastNonce.set(signerKey, next);
+    return next;
+  };
   const warmedTraderId = new Map<AccountVenue, string>();
   function signerFor(venue: 'lighter' | 'rh', key: LighterKey): () => Promise<LighterSigner> {
     const id = JSON.stringify(key);
@@ -711,7 +716,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
   }
   const keyRevision = new Map<KeyVenue, number>();
-  const sameAgent = (left: EntropyKey | undefined, right: EntropyKey) => left?.address === right.address && left.privateKey === right.privateKey;
+  const sameAgent = (left: EntropyKey | undefined, right: EntropyKey) => left?.address === right.address && left.privateKey === right.privateKey && left.master === right.master;
   function createHlAgentSlot(slot: 'entropy' | 'entropy_scalp') {
     const slotLabel = ACCOUNT_VENUE_NAMES[slot];
     let agentAttempt = 0, retryingAgent = false;
@@ -826,7 +831,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const id = JSON.stringify(keys[credVenue]), hit = traderCache.get(venue);
     if (hit && hit.id === id) return hit.trader;
     let trader: VenueTrader;
-    if (isHyperliquidVenue(venue)) trader = createEntropyTrader({ key: keys.entropy!, dex: hyperliquidDexOf(venue), nextNonce: () => nextHlNonce('entropy'), fetchImpl, now, monoNow, execStream: entropyExecFor(), verifyAgent: checkEntropy });
+    if (isHyperliquidVenue(venue)) trader = createEntropyTrader({ key: keys.entropy!, dex: hyperliquidDexOf(venue), nextNonce: () => nextHlNonce(keys.entropy!.privateKey), fetchImpl, now, monoNow, execStream: entropyExecFor(), verifyAgent: checkEntropy });
     else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!), wsSendTx: useWsSendTx });
     traderCache.set(venue, { id, trader });
     return trader;
@@ -838,7 +843,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const trader = createEntropyTrader({
       key: keys.entropy_scalp!,
       dex: 'io',
-      nextNonce: () => nextHlNonce('entropy_scalp'),
+      nextNonce: () => nextHlNonce(keys.entropy_scalp!.privateKey),
       fetchImpl,
       now,
       monoNow,
@@ -1073,7 +1078,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const mainEntAddr = currentKeys.entropy?.address ?? existingAccounts.entropy?.address;
       const scalpAddr = currentKeys.entropy_scalp?.address ?? existingAccounts.entropy_scalp?.address;
       if (venue === 'entropy_scalp' && candidate.entropy_scalp && mainEntAddr && candidate.entropy_scalp.address.toLowerCase() === mainEntAddr.toLowerCase()) {
-        return reject('invalid_keys', '剥头皮专用账户地址不能与主 Entropy 账户相同，请使用独立主钱包', 400);
+        return reject('invalid_keys', '剥头皮专用账户地址不能与主 Entropy 账户相同，请使用独立主钱包或子账户', 400);
       }
       if (venue === 'entropy' && candidate.entropy && scalpAddr && candidate.entropy.address.toLowerCase() === scalpAddr.toLowerCase()) {
         return reject('invalid_keys', '主 Entropy 账户地址不能与剥头皮专用账户相同', 400);
@@ -1309,7 +1314,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!key) return reject('invalid_keys', '开启单边剥头皮实盘前请先录入 Entropy 剥头皮专用账户凭据');
     const mainAddr = read?.keys.entropy?.address ?? accountSource().accounts.entropy?.address;
     if (mainAddr && mainAddr.toLowerCase() === key.address.toLowerCase()) {
-      return reject('invalid_keys', '剥头皮账户地址不能与主 Entropy 账户相同，请先改用独立主钱包');
+      return reject('invalid_keys', '剥头皮账户地址不能与主 Entropy 账户相同，请先改用独立主钱包或子账户');
     }
     const check = scalpSlot.startCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS));
     return check.verified.then(() => check.current() ? commit() : check.superseded(), error => {

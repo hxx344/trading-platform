@@ -1990,3 +1990,35 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 - `pnpm check`、`pnpm build:web`；分支 CI 全套；`test/dex-ticks.test.ts` 新增「按币种名单录制：名单已保存后不再跟随启用配对…」「按币种名单录制：迁移写库失败时退避重试且不接受名单改动…」与「引擎：按币种名单录制与配对启用无关，名单从启用配对迁移一次，Lighter 盘口名额实盘优先」，`web/test/varlighter-form.test.mjs` 覆盖请求体、校验、候选与徽章文案。
 - 浏览器在 `scripts/dev-varlighter.ts` 替身上按 1280 与 390 宽度验证，见 [frontend.md](frontend.md)《DEX 价差页》。
 - 真实服务器上的迁移结果与写入量待实测，登记在 [live-results.md](live-results.md)。
+
+## 51. 剥头皮账户支持 Hyperliquid 子账户（v0.165.0，R3，回滚版本 v0.164.0）
+
+第 49 节的 `entropy_scalp` 只能是独立主钱包。本节让它也可以是某个主账户名下的子账户：保证金仍与主 Entropy 隔离，但不必另备一个钱包。Hyperliquid 要求主账户累计成交额达到 10 万美元才能创建子账户。
+
+### 51.1 用户可见行为
+
+- 实盘准备页「Entropy 剥头皮」凭据多一个可选项「所属主账户地址（仅子账户）」。留空时与第 49 节完全一样（独立主钱包）；填了时「剥头皮账户地址」填子账户地址，API 钱包私钥填所属主账户授权的 API 钱包。
+- 所属主账户可以就是主 Entropy 的主账户，也可以共用主 Entropy 的那把 API 钱包；子账户地址仍不得与主 Entropy 账户地址相同（原有 fail-closed 护栏不变）。
+- 主 Entropy（`entropy`）凭据不接受这个字段。命令行 `--set-dex-keys` 的只读账户一直只收地址，子账户地址照填，不需要所属主账户。
+
+### 51.2 做法（[livekeys.ts](../src/varlighter/livekeys.ts) / [orders.ts](../src/varlighter/orders.ts) / [hyperliquid.ts](../src/varlighter/hyperliquid.ts) / [engine.ts](../src/varlighter/engine.ts)）
+
+- `EntropyKey` 加可选 `master`（小写主账户地址），`address` 始终是交易账户。余额、持仓、账户模式、成交与手续费、订单查询、账户指纹（`accountHashOf`）都继续按 `address` 读，所以账户页、资产账本、成本面板与持仓归属不用改。
+- 子账户没有自己的私钥和 API 钱包。下单时请求体 `vaultAddress` 填子账户地址，动作哈希的金库标记由 `0x00` 换成 `0x01` 加 20 字节地址（`actionHash` / `signL1Action` 的 `vault` 参数），签名者仍是主账户授权的 API 钱包；与官方 Python SDK `test_l1_action_signing_matches_with_vault` 的向量对拍。HTTP 与 WS 下单共用同一份请求体。
+- 授权核对（`verifyEntropyAgent`）在有 `master` 时：API 钱包的归属（`userRole`）与有效期（`extraAgents` / `webData2`）按所属主账户查，另查子账户地址的 `userRole` 必须是 `subAccount` 且 `data.master` 等于所填主账户。明确不符按拒绝处理（`EntropyAgentDenied`），应答读不懂按暂时无法核实处理，两种情况都不发单。
+- nonce 按签名者计。引擎的 nonce 计数器由原来的「主 Entropy、剥头皮各一个」改为按 API 钱包私钥各建一个：剥头皮子账户与主 Entropy 共用同一把 API 钱包时自然共用计数器，不会在同一毫秒给出相同的 nonce；不同时仍各用各的。主 Entropy 的取号规则（上一个加一与当前毫秒取大）不变。
+- 凭据比较（`sameAgent`、发送前的凭据变化检查）把 `master` 计入，改了所属主账户会作废已记住的授权核对结果。
+
+### 51.3 影响面、失败时的表现与回滚
+
+- **影响面**：只有填了所属主账户的剥头皮凭据走新路径。主 Entropy / XYZ 双腿实盘、下单测速与未填该字段的剥头皮，请求体仍是 `vaultAddress: null`，签名不变（原有签名向量与下单测试不动）。不改库结构、`config.json` 与只读账户文件格式；`live-keys.json` 的 `entropy_scalp` 多一个可选字段。
+- **失败时**：子账户归属或 API 钱包授权不符时，录入凭据与开启剥头皮返回 400 并给出原因，已开启的在下单前被拦下；交易所不接受子账户签名时订单按「交易所拒绝」处理，不产生持仓，连续失败按原有 `maxConsecutiveErrors` 停机。账户模式、同址、报价新鲜度等原有开仓护栏照旧按子账户地址判断；只减仓平仓不受这些护栏阻断，但同样要过授权核对（与独立钱包一致）。
+- **回滚**：`sudo bash install.sh --version v0.164.0`。**回滚前先关闭剥头皮并平掉或结清全部剥头皮持仓，然后在实盘准备页移除带所属主账户的剥头皮凭据**：旧版解析 `live-keys.json` 时遇到不认识的 `master` 字段会判整份文件无效，所有场所的下单凭据都不可用，直到在服务器上删除该文件重新录入。
+- **不做**：主 Entropy / XYZ 不支持子账户；不在平台里创建子账户或在主账户与子账户之间划转（在 Hyperliquid 页面上操作）；页面不显示已保存的所属主账户（凭据页面历来不回显标识），替换凭据时须重新填写。
+
+### 51.4 验证
+
+- `pnpm check`、`pnpm build:web`；`test/dex-hyperliquid.test.ts`（金库签名向量）、`test/dex-orders.test.ts`（子账户经 HTTP 与 WS 下单的请求体与签名、归属不符或查询失败时不发单）、`test/dex-livekeys.test.ts`（`master` 解析与拒绝；经正式录入入口核对子账户归属，只改所属主账户也重新核对）。
+- 浏览器在 `scripts/dev-varlighter.ts` 替身上按 1280 与 390 宽度查看实盘准备页的凭据表单。
+- 一轮独立只读 R3 审查，记录见 [2026-12-03-dexspread-scalp-subaccount.md](reviews/2026-12-03-dexspread-scalp-subaccount.md)。
+- 真实子账户上的下单、账户模式读取与订单流待实测，登记在 [live-results.md](live-results.md)。

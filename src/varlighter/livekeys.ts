@@ -15,7 +15,11 @@ const VERSION = 1;
 export const keyVenueOf = (venue: LiveVenue | KeyVenue): KeyVenue => venue === 'xyz' ? 'entropy' : venue;
 
 export interface LighterKey { accountIndex: number; apiKeyIndex: number; /** 40 字节，十六进制，不带 0x。 */ privateKey: string }
-export interface EntropyKey { /** 主账户地址（小写）。 */ address: string; /** API 钱包私钥，0x 加 64 位十六进制。 */ privateKey: string }
+export interface EntropyKey {
+  /** 交易账户地址（小写）：通常是主账户；填了 master 时是它名下的子账户。 */ address: string;
+  /** API 钱包私钥，0x 加 64 位十六进制。 */ privateKey: string;
+  /** 只用于剥头皮：子账户所属的主账户地址（小写）。API 钱包由这个主账户授权，下单时以 address 作 vaultAddress。 */ master?: string;
+}
 export interface LiveKeys { lighter?: LighterKey; rh?: LighterKey; entropy?: EntropyKey; entropy_scalp?: EntropyKey }
 /** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。XYZ 复用 Hyperliquid 主账户地址并带独立前缀；剥头皮专用账户独立计算。 */
 export function accountHashOf(venue: LiveVenue | 'entropy_scalp', accounts: DexAccounts): string | null {
@@ -55,17 +59,24 @@ function lighterKey(value: unknown, venue: 'lighter' | 'rh'): LighterKey {
 export function entropyKey(value: unknown, venue: 'entropy' | 'entropy_scalp' = 'entropy'): EntropyKey {
   const name = venue === 'entropy_scalp' ? 'Entropy 剥头皮' : 'Entropy';
   if (!isRecord(value)) return fail(`${name} 凭据格式无效`);
-  only(value, ['address', 'privateKey'], `${name} 凭据`);
+  only(value, venue === 'entropy_scalp' ? ['address', 'privateKey', 'master'] : ['address', 'privateKey'], `${name} 凭据`);
   let address: string;
   try { address = parseEntropyAccount(String(value.address ?? '').trim(), name).address; } catch (error) { return fail(error instanceof Error ? error.message : `${name} 账户地址无效`); }
+  // 所属主账户留空表示 address 本身就是主账户（独立钱包）。
+  const masterText = value.master === undefined || value.master === null ? '' : String(value.master).trim();
+  let master: string | undefined;
+  if (masterText) {
+    try { master = parseEntropyAccount(masterText, `${name} 所属主账户`).address; } catch (error) { return fail(error instanceof Error ? error.message : `${name} 所属主账户地址无效`); }
+    if (master === address) return fail(`${name} 的子账户地址不能与所属主账户相同；不用子账户时请把所属主账户留空`);
+  }
   const raw = typeof value.privateKey === 'string' ? value.privateKey.trim().toLowerCase() : '';
   const key = /^[0-9a-f]{64}$/.test(raw) ? '0x' + raw : raw;
   if (!/^0x[0-9a-f]{64}$/.test(key)) return fail(`${name} API 钱包私钥须为 64 位十六进制`);
   let agent: string;
   try { agent = addressOf(key); } catch { return fail(`${name} API 钱包私钥无效`); }
   // 主钱包私钥能提币，不该放在服务器上：填的私钥对应的地址就是主账户地址时拒绝。
-  if (agent === address) return fail('这把私钥就是主账户的钱包私钥。请在 Hyperliquid 的 API 页面生成 API 钱包，填 API 钱包的私钥');
-  return { address, privateKey: key };
+  if (agent === address || agent === master) return fail('这把私钥就是主账户的钱包私钥。请在 Hyperliquid 的 API 页面生成 API 钱包，填 API 钱包的私钥');
+  return master ? { address, privateKey: key, master } : { address, privateKey: key };
 }
 
 export function parseLiveKeys(value: unknown): LiveKeys {

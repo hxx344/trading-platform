@@ -102,24 +102,36 @@ export class EntropyAgentDenied extends Error {}
 /** 返回与这次授权绑定的同步检查，签名排队或传输回退后仍须通过。 */
 export async function verifyEntropyAgent(key: EntropyKey, fetchImpl: FetchLike, signal: AbortSignal, now: () => number = Date.now): Promise<() => void> {
   const agent = addressOf(key.privateKey).toLowerCase();
-  if (agent === key.address.toLowerCase()) throw new EntropyAgentDenied('Entropy 要求使用主账户授权的 API 钱包');
+  // 子账户没有自己的 API 钱包：授权归属与有效期都按所属主账户核对，另外确认子账户确实挂在这个主账户名下。
+  const owner = (key.master ?? key.address).toLowerCase();
+  if (agent === key.address.toLowerCase() || agent === owner) throw new EntropyAgentDenied('Entropy 要求使用主账户授权的 API 钱包');
   let role: unknown;
   try { role = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'userRole', user: agent }); }
   catch { throw new Error('暂时无法向 Entropy 核实 API 钱包授权'); }
   if (!isRecord(role) || typeof role.role !== 'string' || !['agent', 'user', 'vault', 'subAccount', 'missing'].includes(role.role)) throw new Error('暂时无法向 Entropy 核实 API 钱包归属');
   if (role.role !== 'agent') throw new EntropyAgentDenied('Entropy 未确认该 API 钱包属于所填主账户');
   if (!isRecord(role.data) || typeof role.data.user !== 'string') throw new Error('暂时无法向 Entropy 核实 API 钱包归属');
-  if (role.data.user.toLowerCase() !== key.address.toLowerCase()) throw new EntropyAgentDenied('Entropy 未确认该 API 钱包属于所填主账户');
+  if (role.data.user.toLowerCase() !== owner) throw new EntropyAgentDenied('Entropy 未确认该 API 钱包属于所填主账户');
+  if (key.master !== undefined) {
+    if (key.address.toLowerCase() === owner) throw new EntropyAgentDenied('Entropy 子账户地址不能与所属主账户相同');
+    let sub: unknown;
+    try { sub = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'userRole', user: key.address }); }
+    catch { throw new Error('暂时无法向 Entropy 核实子账户归属'); }
+    if (!isRecord(sub) || typeof sub.role !== 'string' || !['agent', 'user', 'vault', 'subAccount', 'missing'].includes(sub.role)) throw new Error('暂时无法向 Entropy 核实子账户归属');
+    if (sub.role !== 'subAccount') throw new EntropyAgentDenied('Entropy 未确认所填地址是子账户');
+    if (!isRecord(sub.data) || typeof sub.data.master !== 'string') throw new Error('暂时无法向 Entropy 核实子账户归属');
+    if (sub.data.master.toLowerCase() !== owner) throw new EntropyAgentDenied('Entropy 未确认该子账户属于所填主账户');
+  }
   // userRole 只有归属。具名 agent 的有效期在 extraAgents，默认 agent 在原主账户 webData2 中。
   let expires: unknown;
   try {
-    const agents = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'extraAgents', user: key.address });
+    const agents = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 64 * 1024, {}, { type: 'extraAgents', user: owner });
     if (!Array.isArray(agents)) throw new Error();
     const named = agents.find(a => isRecord(a) && typeof a.address === 'string' && a.address.toLowerCase() === agent);
     if (named) expires = named.validUntil;
     else {
-      const main = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 6 * 1024 * 1024, {}, { type: 'webData2', user: key.address });
-      if (!isRecord(main) || typeof main.user !== 'string' || main.user.toLowerCase() !== key.address.toLowerCase()) throw new Error();
+      const main = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, 6 * 1024 * 1024, {}, { type: 'webData2', user: owner });
+      if (!isRecord(main) || typeof main.user !== 'string' || main.user.toLowerCase() !== owner) throw new Error();
       if (typeof main.agentAddress !== 'string' || main.agentAddress.toLowerCase() !== agent) throw new EntropyAgentDenied('Entropy API 钱包授权缺失或已过期');
       expires = main.agentValidUntil;
     }
@@ -205,7 +217,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     if (orders.length === 0) return [];
     const t0 = monoNow ? monoNow() : 0;
     const includeTransport = Boolean(monoNow || execStream);
-    let payload: { action: unknown; nonce: number; signature: unknown; vaultAddress: null };
+    let payload: { action: unknown; nonce: number; signature: unknown; vaultAddress: string | null };
     let sendSignal: AbortSignal;
     let requireAgent: () => void;
     try {
@@ -225,7 +237,9 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
         cloid: cloidOf(order.clientId),
       })));
       const nonce = nextNonce ? nextNonce() : (lastNonce = Math.max(lastNonce + 1, now()));
-      payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey), vaultAddress: null };
+      // 子账户：签名里的金库标记与请求体的 vaultAddress 都是子账户地址，签名者仍是主账户授权的 API 钱包。
+      const vault = key.master !== undefined ? key.address : undefined;
+      payload = { action, nonce, signature: signL1Action(action, nonce, key.privateKey, true, vault), vaultAddress: vault ?? null };
       sendSignal = signalFor();
     } catch (error) {
       return orders.map(() => notSent(error, t0, monoNow));

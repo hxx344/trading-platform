@@ -328,7 +328,7 @@ function VenueCard({ venue, now }: { venue: VenueAccountView; now: number }) {
       </span>
     </div>
     {duplicateMainEntropy
-      ? <p className="vl-note">剥头皮 Entropy 与主 Entropy 当前使用同一 Hyperliquid 主钱包地址；上方汇总权益、保证金与可用余额已去重，且实盘剥头皮会拒绝启动，请在实盘配置中填写独立主钱包与 API 私钥。</p>
+      ? <p className="vl-note">剥头皮 Entropy 与主 Entropy 当前使用同一 Hyperliquid 主钱包地址；上方汇总权益、保证金与可用余额已去重，且实盘剥头皮会拒绝启动，请在实盘配置中改填独立主钱包或子账户。</p>
       : venue.sharedMarginWith === 'entropy'
         ? <p className="vl-note">与 Entropy 共用 Hyperliquid 统一账户 USDC 池；上方账户总权益、保证金与可用余额已自动去重，不重复计入。</p>
         : null}

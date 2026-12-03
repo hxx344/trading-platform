@@ -1853,3 +1853,79 @@ test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter �
   assert.equal(sendTxHttpCalls2, 0);
   assert.deepEqual([rQ3.prepMs, rQ3.httpMs, rQ3.totalMs], [14, 15, 39]);
 });
+
+// ---- Entropy 子账户（docs/dexspread.md 第 51 节） ----
+const SUB = '0x00000000000000000000000000000000000000cd';
+function subHarness(roles: { agentOwner?: string; sub?: unknown; subThrows?: boolean; execStream?: EntropyExecStream } = {}) {
+  const sent: { nonce: number; vaultAddress: unknown; action: PackValue; signature: unknown }[] = [], asked: { type: string; user?: string }[] = [];
+  const fetchImpl = async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body ?? '{}'));
+    if (url === EXCHANGE) { sent.push(body); return filled('0.5', '100.2'); }
+    asked.push({ type: body.type, user: body.user });
+    if (body.type === 'perpDexs') return json([null, { name: 'xyz' }, { name: ENTROPY_ENDPOINTS.dex }]);
+    if (body.type === 'userRole' && body.user === SUB && roles.subThrows) throw new Error('offline');
+    if (body.type === 'userRole') return body.user === SUB
+      ? json(roles.sub ?? { role: 'subAccount', data: { master: ADDRESS.toUpperCase().replace('0X', '0x') } })
+      : json({ role: 'agent', data: { user: roles.agentOwner ?? ADDRESS } });
+    if (body.type === 'extraAgents') return json([{ address: addressOf(ENTROPY_KEY), name: 'offline', validUntil: 4_102_444_800_000 }]);
+    throw new Error(`未预期的请求 ${body.type}`);
+  };
+  const trader = createEntropyTrader({ key: { address: SUB, privateKey: ENTROPY_KEY, master: ADDRESS }, fetchImpl, now: () => T0, ...(roles.execStream ? { execStream: roles.execStream } : {}) });
+  return { trader, sent, asked };
+}
+
+test('Entropy 子账户下单：vaultAddress 与签名里的金库标记都是子账户，授权按所属主账户核对', async () => {
+  const h = subHarness();
+  const outcome = await h.trader.place(order(IO, 1_800_000_000_101), signalFor);
+  assert.equal(outcome.kind, 'done');
+  assert.equal(h.sent.length, 1);
+  const body = h.sent[0]!;
+  assert.equal(body.vaultAddress, SUB);
+  assert.deepEqual(body.signature, signL1Action(body.action, body.nonce, ENTROPY_KEY, true, SUB), '签名带子账户标记');
+  assert.notDeepEqual(body.signature, signL1Action(body.action, body.nonce, ENTROPY_KEY), '与不带子账户的签名不同');
+  const agent = addressOf(ENTROPY_KEY).toLowerCase();
+  assert.deepEqual(h.asked.filter(item => item.type !== 'perpDexs'), [
+    { type: 'userRole', user: agent }, { type: 'userRole', user: SUB }, { type: 'extraAgents', user: ADDRESS },
+  ], 'API 钱包归属与有效期查所属主账户，另查子账户归属');
+});
+
+test('Entropy 子账户归属不符、不是子账户或读不懂时不发单', async () => {
+  const cases: [string, Parameters<typeof subHarness>[0] & {}, RegExp][] = [
+    ['子账户挂在别的主账户下', { sub: { role: 'subAccount', data: { master: '0x' + 'ee'.repeat(20) } } }, /未确认该子账户属于所填主账户/],
+    ['所填地址是普通账户', { sub: { role: 'user' } }, /未确认所填地址是子账户/],
+    ['所填地址不存在', { sub: { role: 'missing' } }, /未确认所填地址是子账户/],
+    ['子账户应答缺主账户', { sub: { role: 'subAccount' } }, /暂时无法向 Entropy 核实子账户归属/],
+    ['子账户应答读不懂', { sub: { role: 'other' } }, /暂时无法向 Entropy 核实子账户归属/],
+    ['API 钱包属于子账户地址而不是主账户', { agentOwner: SUB }, /未确认该 API 钱包属于所填主账户/],
+    ['子账户归属查询失败', { subThrows: true }, /暂时无法向 Entropy 核实子账户归属/],
+  ];
+  for (const [label, roles, pattern] of cases) {
+    const h = subHarness(roles);
+    const outcome = await h.trader.place(order(IO, 1_800_000_000_102), signalFor);
+    assert.equal(outcome.kind, 'done', label);
+    assert.equal(outcome.kind === 'done' ? outcome.filledQty : -1, 0, label);
+    assert.match(outcome.note ?? '', pattern, label);
+    assert.equal(h.sent.length, 0, `${label}：不得发单`);
+  }
+});
+
+test('Entropy 子账户经 WS 下单：帧里的 vaultAddress 与签名同样带子账户', async () => {
+  const socket = makeMockSocket(), stream = new EntropyExecStream({ connect: () => socket, now: () => T0 });
+  const h = subHarness({ execStream: stream });
+  try {
+    stream.start();
+    socket.triggerOpen();
+    assert.equal(stream.isReady(), true);
+    const pending = h.trader.place(order(IO, 1_800_000_000_103), signalFor);
+    for (let i = 0; i < 20 && socket.sent.length === 0; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(socket.sent.length, 1);
+    const frame = JSON.parse(socket.sent[0]!) as { id: number; request: { type: string; payload: { action: PackValue; nonce: number; signature: unknown; vaultAddress: unknown } } };
+    assert.equal(frame.request.type, 'action');
+    assert.equal(frame.request.payload.vaultAddress, SUB);
+    assert.deepEqual(frame.request.payload.signature, signL1Action(frame.request.payload.action, frame.request.payload.nonce, ENTROPY_KEY, true, SUB));
+    socket.push({ channel: 'post', data: { id: frame.id, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100.2' } }] } } } } } });
+    const outcome = await pending;
+    assert.equal(outcome.kind, 'done');
+    assert.equal(h.sent.length, 0, '没有再走 HTTP');
+  } finally { stream.close(); }
+});

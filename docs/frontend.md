@@ -1045,6 +1045,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `VarLighterDetail.tsx`（`#/varlighter/detail/<配对>`）：当存在对应 Binance 美股永续与 Entropy IO 配对时，经 `data.scalpBacktestKey` 直接挂载并提交 `binance:<SYM>|entropy:<IO>` 单边剥头皮回测。
 - **浏览器验收**：在本地替身服务 `node scripts/dev-varlighter.ts --port 4733` 于 `1280×900` 与 `390×844` 双视口实测 `#/varlighter/ready`、`#/varlighter/scalp`、`#/varlighter/accounts`、`#/varlighter/detail/lighter:NVDA|entropy:NVDA` 与 `#/varlighter/order-bench`：4 张凭据卡片 2×2 排布正常、`entropy-cost` 账户筛选（8→5→3→8 行）及 `byAccount` 汇总无误、`#/varlighter/scalp` 展示 `手动分账（disabled）` 与 `Binance WS 已连（5/5）`、候选仅含 5 个 Binance 美股永续配对（含预览用 `GOLD` 演示非 growth 10× 费率）且预设联动正常、`#/varlighter/accounts` `Entropy 剥头皮` 筛选曲线与卡片正常、`#/varlighter/detail` 触发 `binance:NVDAUSDT|entropy:NVDA` 回测正常返回；全程 `0` 控制台/页面报错、`0` 业务接口报错（仅 dev 未挂载 `/api/host` `/api/read-token` `/api/update` 预期 404）、`0` 页面横向溢出。详情与审查记录见 [dexspread.md](dexspread.md) 第 49 节与 [2026-12-03-dexspread-binance-scalp-account.md](reviews/2026-12-03-dexspread-binance-scalp-account.md)。
 
+## DEX 价差：剥头皮凭据支持子账户（v0.165.0，R3，回滚版本 v0.164.0）
+
+- 实盘准备页「下单凭据」的「Entropy 剥头皮」表单（`VarLighterLive.tsx` 的 `KEY_FIELDS`）新增可选输入「所属主账户地址（仅子账户）」：字段带 `optional` 标记，不参与「必填项填完才能保存」的判断，留空时请求体里是空串，后端当作没填。沿用 `vl-field` 样式，不加新样式。内容见 [dexspread.md](dexspread.md) 第 51 节。
+
 ## 资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）
 
 - **连接页集成（`AssetConnections.tsx` / `AssetPage.tsx` / `monitor-variational.ts` / `MonitorVariationalSession.tsx` / `read-view-client.ts` / `styles.css`）**：

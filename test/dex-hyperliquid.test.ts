@@ -49,3 +49,23 @@ test('msgpack：各长度段的编码', () => {
   assert.throws(() => pack(-1));
   assert.throws(() => pack(1.5));
 });
+
+test('代子账户下单的签名与官方 SDK 的金库向量一致，不带子账户时不变', () => {
+  // tests/signing_test.py 的 test_l1_action_signing_matches_with_vault：{"type":"dummy","num":float_to_int_for_hashing(1000)}。
+  const action = { type: 'dummy', num: 100_000_000_000 };
+  const VAULT = '0x1719884eb866cb12b2287399b15f7db5e7d775ea';
+  const main = signL1Action(action, 0, KEY, true, VAULT);
+  same(main.r, '0x3c548db75e479f8012acf3000ca3a6b05606bc2ec0c29c50c515066a326239');
+  same(main.s, '0x4d402be7396ce74fbba3795769cda45aec00dc3125a984f2a9f23177b190da2c');
+  assert.equal(main.v, 28);
+  const testnet = signL1Action(action, 0, KEY, false, VAULT);
+  same(testnet.r, '0xe281d2fb5c6e25ca01601f878e4d69c965bb598b88fac58e475dd1f5e56c362b');
+  same(testnet.s, '0x7ddad27e9a238d045c035bc606349d075d5c5cd00a6cd1da23ab5c39d4ef0f60');
+  assert.equal(testnet.v, 27);
+  const plain = signL1Action(action, 0, KEY, true);
+  same(plain.r, '0x53749d5b30552aeb2fca34b530185976545bb22d0b3ce6f62e31be961a59298');
+  same(plain.s, '0x755c40ba9bf05223521753995abb2f73ab3229be8ec921f350cb447e384d8ed8');
+  assert.equal(plain.v, 27);
+  assert.deepEqual(signL1Action(action, 0, KEY, true, VAULT.toUpperCase().replace('0X', '0x')), main, '地址大小写不影响签名');
+  assert.throws(() => signL1Action(action, 0, KEY, true, '0x1234'), /子账户地址无效/);
+});

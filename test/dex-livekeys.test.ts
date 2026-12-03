@@ -341,6 +341,72 @@ test('实盘凭据：Entropy 字段严格解析，填主钱包私钥时拒绝', 
   assert.equal(store.read().keys.entropy!.privateKey, '0x' + ENTROPY_KEY);
 });
 
+test('实盘凭据：剥头皮可填子账户所属主账户，主 Entropy 不接受', t => {
+  const store = createLiveKeysStore(temp(t, 'dex-livekeys-sub-'));
+  const MASTER = '0x' + 'Cd'.repeat(20), agent = addressOf('0x' + ENTROPY_KEY);
+  assert.match(refusal(() => store.set('entropy', entropy({ master: MASTER })), '主 Entropy 带 master'), /不认识的字段/);
+  const bad: [string, unknown, RegExp][] = [
+    ['主账户地址太短', entropy({ master: '0x1234' }), /所属主账户/],
+    ['主账户与子账户相同', entropy({ master: ADDRESS.toUpperCase().replace('0X', '0x') }), /不能与所属主账户相同/],
+    ['私钥就是所属主账户的钱包私钥', entropy({ master: agent }), /就是主账户的钱包私钥/],
+  ];
+  for (const [label, value, pattern] of bad) assert.match(refusal(() => store.set('entropy_scalp', value), label), pattern, label);
+  assert.equal(store.view().entropy_scalp, false);
+  store.set('entropy_scalp', entropy({ master: ` ${MASTER} ` }));
+  assert.deepEqual(store.read().keys.entropy_scalp, { address: ADDRESS.toLowerCase(), privateKey: '0x' + ENTROPY_KEY, master: MASTER.toLowerCase() });
+  assert.deepEqual(store.accounts().entropy_scalp, { address: ADDRESS.toLowerCase() }, '只读账户仍是交易账户（子账户）地址');
+  for (const empty of ['', '  ', null, undefined]) {
+    store.set('entropy_scalp', entropy({ master: empty }));
+    assert.deepEqual(store.read().keys.entropy_scalp, { address: ADDRESS.toLowerCase(), privateKey: '0x' + ENTROPY_KEY }, '留空即独立主钱包');
+  }
+});
+
+test('剥头皮子账户凭据经正式录入入口核对归属；只改所属主账户也要重新核对，不沿用已通过的结果', async t => {
+  const dir = temp(t, 'dex-sub-agent-'), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
+  const agent = addressOf('0x' + ENTROPY_KEY), sub = SCALP_ADDRESS.toLowerCase(), master = ADDRESS.toLowerCase(), other = '0x' + 'ee'.repeat(20);
+  let subMaster: string | null = master, subFails = false;
+  const roleAsked: string[] = [];
+  const engine = createVarLighterEngine({ store, liveKeys: keys, now: () => 1000, signerProblem: () => null,
+    fetchImpl: async (_url, init) => {
+      const req = JSON.parse(String(init.body ?? '{}'));
+      if (req.type === 'userRole') {
+        roleAsked.push(req.user);
+        if (req.user === agent) return Response.json({ role: 'agent', data: { user: master } });
+        if (req.user === sub) { if (subFails) throw new Error('offline'); return Response.json(subMaster ? { role: 'subAccount', data: { master: subMaster } } : { role: 'user' }); }
+        return Response.json({ role: 'missing' });
+      }
+      if (req.type === 'extraAgents') return Response.json(req.user === master ? [{ address: agent, name: 'test', validUntil: 20_000 }] : []);
+      return new Response('{}', { status: 500 });
+    }, connect: () => ({ readyState: 3, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  const host = localDexForward(varLighterViews({engine, error: null}), () => {});
+  const post = (path: string, body: unknown) => host.page({ method: 'POST', path, body, query: [] });
+  const scalp = (extra: Record<string, unknown> = {}) => ({ venue: 'entropy_scalp', address: SCALP_ADDRESS, privateKey: ENTROPY_KEY, master: ADDRESS, ...extra });
+  try {
+    subMaster = other;
+    assert.equal((await post('live/keys', scalp())).status, 400, '子账户挂在别的主账户下');
+    subMaster = null;
+    assert.equal((await post('live/keys', scalp())).status, 400, '所填地址不是子账户');
+    subMaster = master; subFails = true;
+    assert.equal((await post('live/keys', scalp())).status, 400, '子账户归属查不到时不录入');
+    assert.equal(keys.view().entropy_scalp, false);
+    subFails = false;
+    assert.equal((await post('live/keys', scalp())).status, 200);
+    assert.deepEqual(keys.read().keys.entropy_scalp, { address: sub, privateKey: '0x' + ENTROPY_KEY, master });
+    // 只改所属主账户：API 钱包不属于新填的主账户，必须重新核对并被拒，原凭据保留。
+    const before = roleAsked.length;
+    assert.equal((await post('live/keys', scalp({ master: other }))).status, 400);
+    assert.ok(roleAsked.length > before, '重新向交易所核对，不沿用同地址同私钥已通过的结果');
+    assert.equal(keys.read().keys.entropy_scalp!.master, master);
+    // 漏填所属主账户：子账户地址被当成主账户，API 钱包归属对不上。
+    assert.equal((await post('live/keys', scalp({ master: '' }))).status, 400);
+    assert.equal(keys.read().keys.entropy_scalp!.master, master);
+    // 主 Entropy 可以就是所属主账户，并共用同一把 API 钱包；子账户地址仍不能与主 Entropy 相同。
+    assert.equal((await post('live/keys', { venue: 'entropy', address: ADDRESS, privateKey: ENTROPY_KEY })).status, 200);
+    assert.equal((await post('live/keys', { venue: 'entropy', address: ADDRESS, privateKey: ENTROPY_KEY, master: other })).status, 400, '主 Entropy 不接受所属主账户');
+  } finally { engine.close(); }
+});
+
 test('实盘凭据文件：整体解析拒绝未知版本、未知场所与坏掉的场所', () => {
   assert.deepEqual(parseLiveKeys({ version: 1 }), {});
   assert.deepEqual(parseLiveKeys({ version: 1, lighter: lighter(), rh: lighter({ accountIndex: RH_ACCOUNT, privateKey: RH_KEY }), entropy: entropy() }),

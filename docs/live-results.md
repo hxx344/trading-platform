@@ -360,3 +360,9 @@
 - **主钱包非统一账户切换与 `entropy_scalp` 独立隔离**：将主钱包上的 `io` 与 `xyz` 均切换为非统一账户（`disabled`/`default`），并接入全新独立钱包 `entropy_scalp` 后，在 `#/varlighter/accounts`、资产账本与 `readiness` 上核实三者余额、`marginSummary`、未计重复去重及双腿实盘不受剥头皮占用/互斥影响。
 - **`entropy_scalp` fail-closed 与实盘剥头皮**：在真实账户上验证切换为非统一模式后开新仓/反手解锁、错切回 `unifiedAccount` 或重址时立即阻止开仓/反手且 `reduceOnly` 平仓与 `DISMISS` 不受阻断，以及从旧版切换后的遗留非 Binance 仓位转 `stuck` + `halt` 人工结清流程。
 - **Binance `TRADIFI_PERPETUAL` 美股永续领先源与多账户费用**：在美股盘前/盘中/休市阶段核实 `fapi/v1/exchangeInfo`（`underlyingType: 'EQUITY'`、`USDT` 优先）、`fstream` `@bookTicker` 与 `topAt` 对齐及 500 bps 跨边护栏，并核对 `#/varlighter/ready` 与只读 MCP `varlighter(view="entropy_cost", account="all"|"entropy"|"entropy_scalp")` 的按账户返佣统计精度。
+
+### v0.165.0 新增待实测（剥头皮账户使用 Hyperliquid 子账户，[dexspread.md](dexspread.md) 第 51 节）
+
+- **子账户下单**：主账户累计成交额满 10 万美元并创建子账户后，录入子账户地址、所属主账户与主账户授权的 API 钱包，核实 `userRole` 对子账户返回 `subAccount` 与 `data.master`、带 `vaultAddress` 的 IOC 单在 `io` 盘被受理并成交（HTTP 与 WS 两条下单通道）、`orderStatus` 按子账户地址能查到。
+- **子账户的账户模式与读数**：`userAbstraction`、`clearinghouseState`（`dex: io`）、`userFees` 与 `userFillsByTime` 按子账户地址的返回是否与独立钱包同构；子账户是否能独立保持非统一模式（`disabled` / `default`），与主账户模式是否互相影响。
+- **与主 Entropy 共用 API 钱包**：双腿实盘与剥头皮同时下单时共用 nonce 计数器，核实没有 nonce 冲突导致的拒单。

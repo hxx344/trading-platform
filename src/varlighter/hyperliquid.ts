@@ -85,16 +85,21 @@ const DOMAIN_TYPE = keccak256(utf8('EIP712Domain(string name,string version,uint
 const AGENT_TYPE = keccak256(utf8('Agent(string source,bytes32 connectionId)'));
 const DOMAIN = keccak256(concat([DOMAIN_TYPE, keccak256(utf8('Exchange')), keccak256(utf8('1')), be(1337n, 32), new Uint8Array(32)]));
 
-/** 动作哈希：msgpack(动作) ‖ nonce（8 字节大端）‖ 金库标记。本模块不用金库与 expiresAfter。 */
-export function actionHash(action: PackValue, nonce: number): Uint8Array {
+/**
+ * 动作哈希：msgpack(动作) ‖ nonce（8 字节大端）‖ 金库标记。本模块不用 expiresAfter。
+ * `vault` 是代为下单的子账户（或金库）地址：不给时标记为 0x00，给了是 0x01 后接 20 字节地址，须与请求体的 vaultAddress 一致。
+ */
+export function actionHash(action: PackValue, nonce: number, vault?: string): Uint8Array {
   if (!Number.isSafeInteger(nonce) || nonce < 0) throw new RangeError('nonce 无效');
-  return keccak256(concat([pack(action), be(BigInt(nonce), 8), Uint8Array.of(0)]));
+  if (vault !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(vault)) throw new RangeError('子账户地址无效');
+  const mark = vault === undefined ? Uint8Array.of(0) : concat([Uint8Array.of(1), Uint8Array.from(Buffer.from(vault.slice(2), 'hex'))]);
+  return keccak256(concat([pack(action), be(BigInt(nonce), 8), mark]));
 }
 
 export interface Signature { r: string; s: string; v: number }
-/** 用 API 钱包私钥给动作签名。`mainnet` 为假时是测试网（只在对拍测试里用）。 */
-export function signL1Action(action: PackValue, nonce: number, privateKey: string, mainnet = true): Signature {
-  const struct = keccak256(concat([AGENT_TYPE, keccak256(utf8(mainnet ? 'a' : 'b')), actionHash(action, nonce)]));
+/** 用 API 钱包私钥给动作签名。`mainnet` 为假时是测试网（只在对拍测试里用）；`vault` 见 actionHash。 */
+export function signL1Action(action: PackValue, nonce: number, privateKey: string, mainnet = true, vault?: string): Signature {
+  const struct = keccak256(concat([AGENT_TYPE, keccak256(utf8(mainnet ? 'a' : 'b')), actionHash(action, nonce, vault)]));
   const digest = keccak256(concat([Uint8Array.of(0x19, 0x01), DOMAIN, struct]));
   const signature = signDigest(digest, privateKey).replace(/^0x/, '');
   return { r: '0x' + signature.slice(0, 64), s: '0x' + signature.slice(64, 128), v: parseInt(signature.slice(128, 130), 16) };

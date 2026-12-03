@@ -4072,6 +4072,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       leadRefreshCatalog: () => leadTester.refreshCatalog(),
       orderBench: () => orderBencher.view(),
       orderBenchStart: (body: unknown) => orderBencher.start(body),
+      orderBenchRequestStatus: (requestId: string | null) => orderBencher.requestStatus(requestId),
       orderBenchStop: (body: unknown) => orderBencher.stop(body),
       orderBenchReconcile: (body: unknown) => orderBencher.reconcile(body),
       orderBenchSettle: (body: unknown) => orderBencher.settle(body),

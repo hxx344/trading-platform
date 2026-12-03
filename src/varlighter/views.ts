@@ -722,6 +722,18 @@ export interface OrderBenchRunView {
   probes: OrderBenchProbeView[];
 }
 
+export interface OrderBenchReceiptView {
+  requestId: string;
+  runId: string;
+  acceptedAt: number;
+  /** Null when the acceptance is known but the run result is unavailable. */
+  status: OrderBenchRunStatus | null;
+}
+
+export interface OrderBenchStartView extends OrderBenchView {
+  receipt?: OrderBenchReceiptView;
+}
+
 export interface OrderBenchMarketOption {
   symbol: string;
   id: number;

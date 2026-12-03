@@ -6,10 +6,14 @@ import test, { type TestContext } from 'node:test';
 import { agentResponse } from './fixtures/dex-agent.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
+import { createDexClient } from '../src/dex/ipc.ts';
+import { createDexServer } from '../src/dex/server.ts';
+import { createExecutorServer } from '../src/http.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_SETTINGS_KEY, type LivePosition } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
@@ -29,7 +33,8 @@ import {
 } from '../src/varlighter/order-bench.ts';
 import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
-import type { OrderBenchProbeView, OrderBenchRunView, OrderBenchVenue, OrderBenchView } from '../src/varlighter/views.ts';
+import type { OrderBenchProbeView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchVenue, OrderBenchView } from '../src/varlighter/views.ts';
+import { createHarness } from './harness.ts';
 
 const T0 = Date.parse('2026-11-28T10:00:00Z');
 const ENTROPY_KEY = '0x' + '11'.repeat(32);
@@ -590,13 +595,14 @@ test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 �
   }
 });
 
-test('DEX 宿主路由器与引擎集成：order-bench GET/POST 接口、私钥不外泄、不写入 entropy_cost', async () => {
+test('DEX 测速真实 HTTP 和 IPC：保留旧接口，掉答后按原号恢复且同号不再发单', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-host-'));
   let holder: ReturnType<typeof openVarLighter> | undefined;
   try {
     setupKeys(dir);
     let wall = T0;
     let mono = 100;
+    let placed = 0;
     const sockets: MockSocket[] = [];
     const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = String(input instanceof Request ? input.url : input);
@@ -631,6 +637,7 @@ test('DEX 宿主路由器与引擎集成：order-bench GET/POST 接口、私钥�
       signerProblem: () => null,
       traders: venue => ({
         async place() {
+          placed++;
           mono += 220;
           return {
             kind: 'done',
@@ -677,6 +684,7 @@ test('DEX 宿主路由器与引擎集成：order-bench GET/POST 接口、私钥�
       body: { confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500, offsetBps: 300, note: '宿主测试' },
     });
     assert.equal(startRes.status, 200, JSON.stringify(startRes.body));
+    assert.equal(Object.hasOwn(startRes.body as OrderBenchView, 'receipt'), false);
 
     const doneView = await waitDone(() => views.orderBench() as OrderBenchView);
     assert.equal(doneView.history[0]!.status, 'completed');
@@ -695,6 +703,70 @@ test('DEX 宿主路由器与引擎集成：order-bench GET/POST 接口、私钥�
     const clearRes = await forward.page({ method: 'POST', path: 'order-bench/clear', query: [] });
     assert.equal(clearRes.status, 200);
     assert.equal((clearRes.body as OrderBenchView).history.length, 0);
+
+    const socket = process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}` : path.join(dir, 'dex.sock');
+    let route = forward;
+    let drop = true;
+    const dex = createDexServer({
+      async page(request) {
+        const answer = await route.page(request);
+        if (request.path === 'order-bench/start' && answer.status === 200 && drop) {
+          drop = false;
+          throw new Error('受理后应答写入失败');
+        }
+        return answer;
+      },
+      token: () => false, tokenDigest: () => null, crash: () => null,
+    }, 'fixture');
+    const client = createDexClient(socket), h = createHarness();
+    const http = createExecutorServer({ executor: h.ex, accessToken: 'bench-access-001', session: 'bench-session-001', log() {}, views: { varlighter: client } });
+    try {
+      await new Promise<void>(resolve => dex.server.listen(socket, resolve));
+      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+      const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+      const login = await fetch(base + '/login?token=bench-access-001', { redirect: 'manual' });
+      const cookie = (login.headers.get('set-cookie') ?? '').split(';', 1)[0];
+      const requestId = '21d78d70-9662-4c25-8b64-bb75d7c10a78', runId = `ob-${requestId}`;
+      const receiptPath = `/api/varlighter/order-bench/request-status?requestId=${requestId}`;
+      const readReceipt = () => fetch(base + receiptPath, { headers: { cookie } });
+      const body = { confirmed: true, requestId, venue: 'entropy', symbol: 'NVDA', count: 1, note: '只存摘要' };
+      const post = (payload: unknown) => fetch(base + '/api/varlighter/order-bench/start', {
+        method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify(payload),
+      });
+
+      assert.equal((await fetch(base + receiptPath, { redirect: 'manual' })).status, 401);
+      assert.equal((await readReceipt()).status, 404, '暂未取得受理证据');
+      await assert.rejects(post(body), '已受理的请求没有可读的应答');
+      const recovered = await readReceipt();
+      assert.equal(recovered.status, 200);
+      assert.equal(((await recovered.json()) as OrderBenchReceiptView).runId, runId);
+      assert.equal((await waitDone(() => views.orderBench() as OrderBenchView)).history[0]!.id, runId);
+      assert.deepEqual(await (await readReceipt()).json(), { requestId, runId, acceptedAt: wall, status: 'completed' });
+      assert.equal(placed, 3, '原调用两笔，带编号的调用只有一笔');
+      assert.equal((await post({ ...body, count: 2 })).status, 409, '同号不接受另一份参数');
+
+      engine.close();
+      const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+      const saved = store.state<Record<string, unknown>>(`orderBenchReceipt:${requestId}`);
+      store.close();
+      assert.deepEqual(Object.keys(saved ?? {}).sort(), ['acceptedAt', 'fingerprint', 'runId']);
+      holder = openVarLighter(dir, { now: () => wall, fetchImpl: async () => assert.fail('回执查询和重放不需要行情') }, () => {});
+      route = localDexForward(varLighterViews(holder), () => {});
+      assert.deepEqual(await (await readReceipt()).json(), { requestId, runId, acceptedAt: wall, status: 'completed' });
+      assert.equal((await post(body)).status, 200, '重启后仍可用原号取得同一回执');
+      await route.page({ method: 'POST', path: 'order-bench/clear', query: [], body: {} });
+      assert.deepEqual(await (await readReceipt()).json(), { requestId, runId, acceptedAt: wall, status: null }, '清空测速历史不删除受理证据');
+      assert.equal((await post(body)).status, 200);
+      assert.equal(placed, 3);
+      const tokenReply = await client.page({ method: 'GET', path: 'order-bench/request-status', query: [['requestId', requestId]], noFetch: true });
+      assert.equal(tokenReply.status, 403);
+    } finally {
+      client.close();
+      http.closeAllConnections();
+      await new Promise(resolve => http.close(resolve));
+      dex.close();
+      h.dispose();
+    }
   } finally {
     holder?.engine?.close();
     rmSync(dir, { recursive: true, force: true });

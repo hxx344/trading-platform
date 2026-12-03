@@ -101,8 +101,13 @@ export function createDexClient(socketPath: string): DexClient {
       try {
         const { res, body: answer } = await exchange(socketPath, DEX_PATH + 'page', body, anySignal([stopped.signal, signal], timeout), state);
         const value = parse(answer) as Partial<DexPageAnswer> & { message?: unknown };
-        if (res.statusCode === 200 && Number.isInteger(value?.status) && value.status! >= 200 && value.status! <= 599) return { status: value.status!, body: value.body ?? null };
-        // DEX 在处理之前就拒绝了（格式、大小）或自己出错：页面按确定失败显示。
+        if (res.statusCode === 200 && Number.isInteger(value?.status) && value.status! >= 200 && value.status! <= 599 && Object.hasOwn(value, 'body')) {
+          if (input.method === 'POST' && value.status === 500) throw new DexError('DEX 价差服务未确认写入结果');
+          return { status: value.status!, body: value.body ?? null };
+        }
+        // These bare replies carry format or routing errors from before the page handler ran.
+        const beforeDispatch = res.statusCode === 400 || res.statusCode === 404 || res.statusCode === 413 || res.statusCode === 415;
+        if (input.method === 'POST' && (!beforeDispatch || typeof value?.message !== 'string')) throw new DexError('DEX 价差服务未确认写入结果');
         const message = typeof value?.message === 'string' ? value.message.slice(0, 240) : 'DEX 价差服务未能处理请求';
         if (res.statusCode === 400 || res.statusCode === 404) return { status: 404, body: { code: 'not_found', message: '不存在' } };
         return { status: res.statusCode === 413 ? 413 : 503, body: { code: res.statusCode === 413 ? 'body_too_large' : 'dex_unavailable', message } };

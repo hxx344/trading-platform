@@ -62,6 +62,7 @@ export interface VarLighterViews {
   leadRefreshCatalog(): unknown;
   orderBench(): unknown;
   orderBenchStart(body: unknown): unknown;
+  orderBenchRequestStatus(requestId: string | null): unknown;
   orderBenchStop(body: unknown): unknown;
   orderBenchReconcile(body: unknown): unknown;
   orderBenchSettle(body: unknown): unknown;
@@ -130,6 +131,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     leadRefreshCatalog: () => engine().views.leadRefreshCatalog(),
     orderBench: () => engine().views.orderBench(),
     orderBenchStart: body => engine().views.orderBenchStart(body),
+    orderBenchRequestStatus: requestId => engine().views.orderBenchRequestStatus(requestId),
     orderBenchStop: body => engine().views.orderBenchStop(body),
     orderBenchReconcile: body => engine().views.orderBenchReconcile(body),
     orderBenchSettle: body => engine().views.orderBenchSettle(body),
@@ -283,6 +285,11 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'lead/clear') return { status: 200, body: await views.leadClear(body) };
     if (method === 'POST' && path === 'lead/catalog') return { status: 200, body: await views.leadRefreshCatalog() };
     if (method === 'GET' && path === 'order-bench') return { status: 200, body: views.orderBench() };
+    if (method === 'GET' && path === 'order-bench/request-status') {
+      if (request.noFetch) return { status: 403, body: { code: 'forbidden', message: '需要网页会话' } };
+      if (query.size !== 1 || !query.has('requestId')) throw new OrderBenchError(400, 'invalid_query', '只接受一个下单测速请求编号');
+      return { status: 200, body: views.orderBenchRequestStatus(query.get('requestId')) };
+    }
     if (method === 'POST' && path === 'order-bench/start') return { status: 200, body: views.orderBenchStart(body) };
     if (method === 'POST' && path === 'order-bench/stop') return { status: 200, body: views.orderBenchStop(body) };
     if (method === 'POST' && path === 'order-bench/reconcile') return { status: 200, body: await views.orderBenchReconcile(body) };

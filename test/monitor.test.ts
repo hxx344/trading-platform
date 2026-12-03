@@ -15,7 +15,7 @@ import { createMarketReaders } from '../src/monitor/market-readers.ts';
 import { fakeAnthropicPrice, fakeAnthropicVenues } from './monitor-fake.ts';
 import { FakeAster } from './aster-fake.ts';
 import { createHarness } from './harness.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { monitorViews, openMonitor } from '../src/service/monitor.ts';
 import type { AddressInfo } from 'node:net';
 

@@ -15,7 +15,7 @@ import { DEFAULT_BALANCE_SETTINGS } from '../src/hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../src/hynix/balance-store.ts';
 import { BALANCE_ALERT_DELAY_MS, BALANCE_ALERT_REPEAT_MS, BALANCE_FAILURE_LOG_MS, createBalanceAlerts, fixed2 } from '../src/hynix/balance-alert.ts';
 import { hynixBusy, hynixViews, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
 const code = (expected: string, status?: number) => (error: unknown) => error instanceof ContractError && error.code === expected && (status === undefined || error.status === status);

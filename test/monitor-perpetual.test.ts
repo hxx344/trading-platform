@@ -16,7 +16,7 @@ import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorSummary, parseMonitorConfig } from '../src/service/monitor-config.ts';
 import { planMonitor } from '../src/service/import-modules.ts';
 import { closeMonitor, settleMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { EXCHANGES, createSubscriptions } from '../src/vendor/perpetual-exchanges.mjs';
 import type { PerpetualMarket, PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { disabledNotice } from '../web/src/monitor-control.ts';

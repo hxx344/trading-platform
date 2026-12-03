@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { DexOutcomeUnknown, createDexClient, pageTimeoutMs, type DexClient, type DexPageRequest } from '../src/dex/ipc.ts';
 import { DEX_CRASH_REPORT_MS, startDex } from '../src/dex/main.ts';
 import { CRASH_FILE } from '../src/crash-guard.ts';

@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
 import { createExecutor, type Budgets } from '../src/executor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { MIGRATIONS, openStore, sqlHash } from '../src/store.ts';
 import { planReductions } from '../src/adl.ts';
 import { SimulatedAsterTrading } from '../src/sim-aster-trading.ts';

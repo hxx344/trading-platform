@@ -12,6 +12,8 @@ import { parseArgs } from 'node:util';
 import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { ondoHttp } from '../src/ondo/module-http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { createOndoModule } from '../src/service/ondo.ts';
 import { REWARD_MARKETS } from '../src/ondo/rewards.ts';
@@ -82,7 +84,7 @@ const log = (line: string) => process.stderr.write(`${line}\n`);
 const ondo = await createOndoModule({}, undefined, dir, { log, rewardsClient: () => client, rewardsStream: feed, observeFeed: { client: () => client, stream: feed } });
 const run = runExecutor({
   executor, store, dir, port, app, passes: [],
-  views: { ondo: ondo.views },
+  ...demoHttp(executor, { modules: [ondoHttp(ondo.views)], flags: { ondo: true } }),
   startedMessage: `Ondo 预览（模拟盘口）已启动，数据目录 ${dir}`,
   background: context => [ondo.loop(context)],
   onStopped: async () => { await ondo.close(); },

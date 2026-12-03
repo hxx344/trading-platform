@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import type { MonitorCandleUpdate } from '../src/monitor/candle-window.ts';
 import { anthropicCandleWindow, createAnthropicCandles } from '../src/vendor/anthropic-market.mjs';
 import { createIntradaySnapshot, intradayWindow } from '../src/vendor/oil-market.mjs';

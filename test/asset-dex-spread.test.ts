@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { ASSET_DB_FILE, openAssetDb, type AssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { importLedger } from '../src/asset/import.ts';

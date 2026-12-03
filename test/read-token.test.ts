@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer, type ServiceViews } from '../src/http.ts';
+import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
 import { LoginThrottle } from '../src/login-password.ts';
 import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_ROUTES, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
 import { createRedactor, identifierField } from '../src/read-redact.ts';
@@ -105,7 +105,12 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
   try {
     const token = await s.generate();
     // Every /api path literal the routes know, and the dynamic ones by example: each is either on the list or refused.
-    const sources = ['../src/http.ts', '../src/http-execution.ts'];
+    const sources = [
+      '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
+      ...['aster', 'crossex', 'goldoil', 'hynix', 'native-spread', 'oil', 'ondo', 'options'].map(module => `../src/${module}/module-http.ts`),
+      ...['asset', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
+      '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts',
+    ];
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];
     const dynamic = ['/api/transfer-pairs/xau/balances', '/api/jobs/00000000-0000-4000-8000-000000000000', '/api/monitor/oil/exchanges/gate', '/api/monitor/oil/exchanges/gate/funding-history',

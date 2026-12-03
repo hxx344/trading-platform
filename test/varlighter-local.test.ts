@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import { runBacktest, type BacktestResult } from '../src/varlighter/backtest.ts';

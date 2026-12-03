@@ -18,7 +18,7 @@ import { HYNIX_CANDLE_KEY, HYNIX_GAP_RETRY_MS, HYNIX_LEGACY_CANDLE_KEY, HYNIX_QU
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorSummary } from '../src/service/monitor-config.ts';
 import { monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { HYNIX_SPREAD_CHART, coversHynixRange, hynixHistory, hynixQuote, hynixWarnings } from '../web/src/monitor-hynix.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues, fakeHynixPrice, venuePrice } from './monitor-fake.ts';

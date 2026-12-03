@@ -6,7 +6,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync }
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer, sessionCookieName } from '../src/http.ts';
+import { createExecutorServer, sessionCookieName } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { openSessionStore } from '../src/sessions.ts';
 import { assertDedicatedDataDir, writeAccessUrl } from '../src/main.ts';

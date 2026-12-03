@@ -12,6 +12,10 @@ import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { goldoilHttp } from '../src/goldoil/module-http.ts';
+import { hynixHttp } from '../src/hynix/module-http.ts';
+import { oilHttp } from '../src/oil/module-http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { createOilMarket } from '../src/oil/market.ts';
 import { createHynixMarket } from '../src/hynix/market.ts';
@@ -47,7 +51,10 @@ const log = (line: string) => process.stderr.write(`${line}\n`);
 
 const run = runExecutor({
   executor, store, dir, port, app, passes: ['jobs'],
-  views: { oil: oilViews(oil, executor), hynix: hynixViews(oil, executor, balance), goldoil: goldoilViews(oil, executor) },
+  ...demoHttp(executor, {
+    modules: [oilHttp(oilViews(oil, executor)), hynixHttp(hynixViews(oil, executor, balance)), goldoilHttp(goldoilViews(oil, executor))],
+    flags: { oil: true },
+  }),
   startedMessage: `原油、海力士与金油预览（模拟交易所）已启动，数据目录 ${dir}`,
   background: context => oilLoops(oil, context, log),
   onStopped: async () => { balance.close(); },

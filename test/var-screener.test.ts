@@ -676,7 +676,7 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
   assert.ok(closedSockets.every(s => s.closed));
 
   // HTTP 集成。
-  const { createExecutorServer } = await import('../src/http.ts');
+  const { createExecutorServer } = await import('./executor-http-fixture.ts');
   const { createHarness: createExecHarness } = await import('./harness.ts');
   const { createReadTokens } = await import('../src/read-token.ts');
   const eh = createExecHarness();

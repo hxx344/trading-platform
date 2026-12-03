@@ -27,7 +27,7 @@ import { VARIATIONAL_HELPER, createVariationalFetch, type SpawnImpl } from '../s
 import { readTokenPush } from '../src/service/dex.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorViews, openMonitor, stopMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 import { VARIATIONAL_AUTH_SHIFT, fakeAnthropicVenues, fakeVariationalToken, venuePrice } from './monitor-fake.ts';
 

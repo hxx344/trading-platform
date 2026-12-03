@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer, type ServiceViews } from '../src/http.ts';
+import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
 import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore } from '../src/asset/store.ts';

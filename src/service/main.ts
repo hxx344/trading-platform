@@ -22,12 +22,14 @@ import { AsterTradingConnector } from '../aster/trading.ts';
 import { createAsterDepthStream } from '../aster/depth-stream.ts';
 import { createAsterUnwind } from '../aster/unwind.ts';
 import type { WebApp } from '../web-assets.ts';
-import { monitorScopes } from '../shell-view.ts';
 import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { moduleStates, SWITCH_LABELS, type Json, type ModuleState } from './module-switch.ts';
 import { guardModuleSwitch } from './module-guard.ts';
-import { assembleExecutorModules, prepareObserverModules } from './executor-modules.ts';
+import { assembleExecutorModules } from './executor-modules.ts';
+import { prepareObserverModules } from './observer-modules.ts';
+import { asterPageState } from './aster-page.ts';
+import { asterLedgerExecution, nativeSpreadExecution } from './executor-capabilities.ts';
 import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
@@ -36,13 +38,12 @@ import { createVariationalConnector } from '../live/variational.ts';
 import { createVariationalSession } from '../monitor/variational-session.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
-import { NATIVE_BASES, NATIVE_SYMBOLS } from '../live/native-symbols.ts';
 import { createNativeSpreadDetails } from '../native-spread/details.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { createTakeoverGuard } from './takeover.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
-import { crossexCategory, healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertGroup } from './feishu-alerts.ts';
+import { healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertGroup } from './feishu-alerts.ts';
 import type { AlertHooks, AlertRobot } from '../monitor/alerts.ts';
 import { createStreamStatus, runUserStream, type SocketLike } from './stream.ts';
 import { balanceWindow, createBalanceSamples, type BalanceSamples } from './balance-samples.ts';
@@ -50,27 +51,27 @@ import { submitImportRequest } from './import-channel.ts';
 import { readImportResult } from './import-handoff.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import type { UpdateFetch } from './update.ts';
-import { goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, oilSwitchBlockers, oilViews, openHynixBalance, openOilPnl, openOilRules, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
+import { goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
-import { closeMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor, settleMonitor, stopMonitor, type MonitorRuntime } from './monitor.ts';
+import { closeMonitor, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
 import { pushedBooks } from '../dual-leg/pushed-books.ts';
 import { monitorSummary } from './monitor-config.ts';
 import { assetSummary } from './asset-config.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
-import { assetHttp } from '../asset/http.ts';
-import { monitorHttp } from '../monitor/http.ts';
-import { fundingBookHttp } from '../fundingbook/http.ts';
-import { mevHttp } from '../mev/http.ts';
-import { dexHttp } from '../dex/http.ts';
-import { asterLedgerHttp, asterUnwindHttp } from '../aster/module-http.ts';
-import { oilHttp } from '../oil/module-http.ts';
-import { hynixHttp } from '../hynix/module-http.ts';
-import { goldoilHttp } from '../goldoil/module-http.ts';
-import { nativeSpreadHttp } from '../native-spread/module-http.ts';
-import { optionsHttp } from '../options/module-http.ts';
-import { crossexHttp } from '../crossex/module-http.ts';
-import { ondoHttp } from '../ondo/module-http.ts';
+import { assetModule } from '../asset/module.ts';
+import { monitorModules } from '../monitor/module.ts';
+import { fundingBookModule } from '../fundingbook/module.ts';
+import { mevModule } from '../mev/module.ts';
+import { dexModule } from '../dex/executor-module.ts';
+import { asterLedgerModule, asterUnwindModule } from '../aster/module.ts';
+import { oilModule } from '../oil/module.ts';
+import { hynixModule } from '../hynix/module.ts';
+import { goldoilModule } from '../goldoil/module.ts';
+import { nativeSpreadModule, variationalSessionModule } from '../native-spread/module.ts';
+import { optionsModule } from '../options/module.ts';
+import { crossexModule } from '../crossex/module.ts';
+import { ondoModule } from '../ondo/module.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
 import { createOptionsSupervisor, optionsSwitchBlockers, type OptionsSupervisor } from './options.ts';
 import { optionsSummary } from './options-config.ts';
@@ -87,9 +88,8 @@ import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
-import { fundingRankingHttp } from './funding-ranking.ts';
 import { mevSummary } from './mev-config.ts';
-import { DEX_TOKEN_TICK_MS, createDexLink } from './dex.ts';
+import { createDexLink } from './dex.ts';
 import type { NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
@@ -635,103 +635,45 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
-  const monitorPage = monitor ? monitorViews(monitor) : undefined;
-  const monitorRoutes = monitorHttp(monitorPage);
-  const rankingRoutes = monitor?.perpetual && monitorPage
-    ? fundingRankingHttp(marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined, monitorPage)
-    : undefined;
   const balanceHistory = (pairId: string, range: string) => {
     if (samples) return samples.history(pairId, range);
     const window = balanceWindow(range, Date.now());
     return window && { pairId, range, ...window, points: [], unavailable: `余额采样库无法打开，走势图不可用：${samplesError ?? '未知原因'}（不影响划转与 ADL）` };
   };
+  const moduleLog = (line: string) => { process.stderr.write(`${line}\n`); };
+  const moduleNotifier = { notify: notifier.notify, notifyOnce: notifier.notifyOnce };
   const moduleManifest = {
-    oil: {
-      configKey: 'oil', switchKey: 'oil', shell: { key: 'oil', enabled: () => oil !== undefined },
-      http: oilHttp(oil && oilViews(oil, executor, oilRules, oilPnl)),
-      run: oil ? context => oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')) : undefined,
-      busy: oil ? () => oilSwitchBlockers(executor, store.db, oilRules) : undefined,
-    },
-    hynix: { configKey: 'oil', http: hynixHttp(oil && hynixViews(oil, executor, hynixBalance!)) },
-    goldoil: { configKey: 'oil', http: goldoilHttp(oil && goldoilViews(oil, executor)) },
-    native: {
-      shell: { key: 'nativeSpread', enabled: () => executor.nativeConfigured() || undefined },
-      http: nativeSpreadHttp(executor, {
-        varSession: {
-          view: () => variationalSession.tradingView(),
-          update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
-          refreshNow: async body => {
-            const reply = await variationalSession.refreshNow(body);
-            return { ...variationalSession.tradingView(), rotated: reply.rotated };
-          },
-          remove: async body => {
-            const reply = await variationalSession.remove(body);
-            await asset?.markSharedVariationalDisconnected?.().catch(() => undefined);
-            return reply;
-          },
-        },
-        symbols: () => {
-          const live = varDirectory?.nativeBases();
-          const bases = live ?? [...NATIVE_BASES];
-          return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
-        },
-        details: (input, signal) => nativeDetails(input, signal),
-      }),
-      run: context => executor.nativeConfigured() ? executor.nativeLoop(context) : [],
-    },
-    variationalSession: {
-      run: context => variationalSession.loop(context).catch(error => {
-        process.stderr.write(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}\n`);
-      }),
-      beginStop: () => variationalSession.stop(),
-    },
-    monitor: {
-      configKey: 'monitor', switchKey: 'monitor',
-      shell: { monitor: () => monitorScopes(monitorPage?.state()) },
-      http: rankingRoutes ? { ...monitorRoutes, routes: [...monitorRoutes.routes, ...rankingRoutes.routes] } : monitorRoutes,
-      run: monitor ? context => monitorLoops(monitor, context) : undefined,
-      beginStop: monitor ? () => stopMonitor(monitor) : undefined,
-    },
-    asset: { configKey: 'asset', switchKey: 'asset', shell: { key: 'asset', enabled: () => asset !== null }, http: assetHttp(asset ?? undefined) },
-    options: {
-      configKey: 'options', switchKey: 'options', shell: { key: 'options', enabled: () => options !== undefined },
-      http: optionsHttp(options?.views),
-      run: options ? context => options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) }) : undefined,
-      busy: options ? () => optionsSwitchBlockers(options) : undefined,
-      beginStop: options ? () => options.abort() : undefined,
-    },
-    crossex: {
-      configKey: 'crossex', switchKey: 'crossex', shell: { key: 'crossex', enabled: () => crossex !== undefined },
-      http: crossexHttp(crossex?.views),
-      run: crossex ? context => crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) }) : undefined,
-      busy: crossex ? () => crossexSwitchBlockers(crossex) : undefined,
-      beginStop: crossex ? () => crossex.abort() : undefined,
-    },
-    ondo: {
-      configKey: 'ondo', switchKey: 'ondo', shell: { key: 'ondo', enabled: () => ondo !== undefined },
-      http: ondoHttp(ondo?.views),
-      // Samples reward markets and withdraws live quotes inside the drain.
-      run: ondo ? context => ondo.loop(context) : undefined,
-      busy: ondo ? () => ondo.switchBlockers() : undefined,
-    },
+    oil: oilModule(oil && {
+      markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
+      views: oilViews(oil, executor, oilRules, oilPnl),
+      busy: () => oilSwitchBlockers(executor, store.db, oilRules),
+      rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
+      pnl: oilPnl && { sample: oilPnl.sample, syncLedgers: oilPnl.syncLedgers },
+      hynixCheck, log: moduleLog,
+      notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
+    }),
+    hynix: hynixModule(oil && hynixViews(oil, executor, hynixBalance!)),
+    goldoil: goldoilModule(oil && goldoilViews(oil, executor)),
+    native: nativeSpreadModule(nativeSpreadExecution(executor), {
+      variational: variationalSession, nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
+      markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
+    }),
+    variationalSession: variationalSessionModule(variationalSession, moduleLog),
+    ...monitorModules(monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined),
+    asset: assetModule(asset),
+    options: optionsModule(options && {
+      views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
+    }, moduleNotifier),
+    crossex: crossexModule(crossex && {
+      views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
+    }, moduleNotifier, moduleLog),
+    ondo: ondoModule(ondo),
     ...observers,
-    dex: {
-      configKey: 'varLighter', shell: { key: 'varlighter', enabled: () => dex !== null },
-      http: dexHttp(dex?.forward),
-      run: dex ? async context => {
-        try {
-          while (!context.stopped()) {
-            try { await dex.tick(); }
-            catch (error) { process.stderr.write(`DEX 价差服务巡检出错：${error instanceof Error ? error.message : String(error)}\n`); }
-            await context.pause(DEX_TOKEN_TICK_MS);
-          }
-        } finally { dex.close(); }
-      } : undefined,
-    },
-    mev: { configKey: 'mev', shell: { key: 'mev' }, http: mevHttp(mev.views), run: context => mev.loop(context), beginStop: () => mev.shutdown() },
-    fundingbook: { shell: { key: 'fundingbook' }, http: fundingBookHttp(fundingbook.views), run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
-    asterLedger: { http: asterLedgerHttp(executor, balanceHistory) },
-    asterUnwind: { http: asterUnwindHttp(asterUnwind.views), run: context => asterUnwind.loop(context), beginStop: () => asterUnwind.beginStop() },
+    dex: dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close }),
+    mev: mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown }),
+    fundingbook: fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown }),
+    asterLedger: asterLedgerModule(asterLedgerExecution(executor), balanceHistory),
+    asterUnwind: asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop }),
   } satisfies Parameters<typeof assembleExecutorModules>[0];
   let boundModules: ReturnType<typeof assembleExecutorModules>;
   try { boundModules = assembleExecutorModules(moduleManifest); }
@@ -750,7 +692,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       status: () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
         ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
         ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) }),
-      ...boundModules.views,
+      stateFields: asterPageState(executor),
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),

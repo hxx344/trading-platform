@@ -16,7 +16,7 @@ import type { PerpetualPaperStore } from '../src/vendor/perpetual-paper-service.
 import type { PerpetualQuote, PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { closeMonitor, monitorViews, openMonitor, settleMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 import { paperPosition, paperState } from './monitor-paper-fixture.ts';
 

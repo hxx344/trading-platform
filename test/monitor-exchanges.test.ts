@@ -18,7 +18,7 @@ import type { VariationalSession } from '../src/monitor/variational-session.ts';
 import type { RemoteComparison } from '../src/service/remote-monitor.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { closeMonitor, monitorViews, openMonitor, stopMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues, fakeVariationalToken, venuePrice } from './monitor-fake.ts';
 

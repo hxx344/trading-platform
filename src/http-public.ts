@@ -85,7 +85,13 @@ export function sendJsonText(response: ServerResponse, status: number, payload: 
 
 /** Open an authenticated module event stream with the same transport as the perpetual table. */
 export function openModuleSse(request: IncomingMessage, response: ServerResponse, signal: AbortSignal): ModuleSse {
-  const compressed = acceptsGzip(request.headers['accept-encoding']);
+  // The monitor stream only uses gzip when the client explicitly accepts it.
+  const compressed = String(request.headers['accept-encoding'] ?? '').split(',').some(part => {
+    const [name, ...params] = part.split(';').map(item => item.trim().toLowerCase());
+    if (name !== 'gzip') return false;
+    const quality = params.map(param => param.replace(/\s+/g, '')).find(param => param.startsWith('q='));
+    return quality === undefined || Number(quality.slice(2)) > 0;
+  });
   response.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store, no-transform', connection: 'keep-alive',
     'x-accel-buffering': 'no', 'x-content-type-options': 'nosniff', vary: 'Accept-Encoding',

@@ -9,6 +9,8 @@ import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { fundingBookHttp } from '../src/fundingbook/http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import type { MarketSource, SourceQuote } from '../src/fundingbook/engine.ts';
 import { DEFAULT_SETTINGS } from '../src/fundingbook/model.ts';
@@ -70,7 +72,7 @@ const service = createExecutor({ store, connectors: [binance, bybit], transfers:
 if (!service.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor: service, store, dir, port, app, passes: [],
-  views: { fundingbook: fundingbook.views },
+  ...demoHttp(service, { modules: [fundingBookHttp(fundingbook.views)], flags: { fundingbook: true } }),
   startedMessage: `资金费组合预览（替身行情）已启动，数据目录 ${dir}`,
   background: context => [fundingbook.loop(context)],
 });

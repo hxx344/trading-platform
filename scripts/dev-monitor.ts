@@ -19,7 +19,9 @@ import { fakePerpetualVenues } from '../test/perpetual-fake.ts';
 import { chainArbFixture, testGateLedger } from '../test/chain-arb-fake.ts';
 import { fakeNews } from '../test/news-fake.ts';
 import { newsHttp, newsLoop, newsViews } from '../src/service/news.ts';
-import { registerModuleHttp } from '../src/service/module-routes.ts';
+import { monitorHttp } from '../src/monitor/http.ts';
+import { monitorScopes } from '../src/shell-view.ts';
+import { demoHttp } from './demo-http.ts';
 import { ALERT_GROUPS, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 
@@ -90,9 +92,17 @@ const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), {
   robot: true, groups: () => new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]),
   onChange: text => { process.stdout.write(`[替身飞书·入队] ${text}\n`); },
 });
+const monitorPage = monitorViews(monitor);
 const run = runExecutor({
   executor, store, dir, port, app, passes: ['jobs'],
-  views: { monitor: monitorViews(monitor), moduleHttp: registerModuleHttp([newsHttp(() => newsViews(news))]), feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) }, status: () => ({ monitor: { available: true, error: null, ...monitorStatus(monitor) } }) },
+  ...demoHttp(executor, {
+    modules: [monitorHttp(monitorPage), newsHttp(() => newsViews(news))], flags: { news: true },
+    monitor: () => monitorScopes(monitorPage.state()),
+    views: {
+      feishuAlerts: { view: () => alertSettings.view(), save: body => alertSettings.save(body) },
+      status: () => ({ monitor: { available: true, error: null, ...monitorStatus(monitor) } }),
+    },
+  }),
   startedMessage: `行情监控预览（替身行情）已启动，数据目录 ${dir}`,
   background: context => [executor.nativeLoop(context), ...monitorLoops(monitor, context), newsLoop(news, fakeNews(), context)],
   onStopping: () => stopMonitor(monitor),

@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
+import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
 import { decodeRule, encodeRule, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
@@ -10,6 +11,7 @@ import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type Native
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
 interface Source {
   book: NonNullable<ReturnType<typeof checkOpenSource>>['book'];
+  clockEpoch: number;
   latestReceivedAt: number;
   monotonicValidUntil: number;
 }
@@ -19,7 +21,7 @@ const ruleSession = (id: string) => 'native-rule:' + id;
 const inFlight = (phase: Phase) => phase === 'working';
 const RULE_POLL_INTERVAL_MS = 5_000;
 const oldestQuoteTime = (book: Quote) => Math.min(book.sourceTime ?? book.receivedAt, book.receivedAt);
-const receivedOutOfOrder = (book: Quote, previous?: Source) => previous !== undefined &&
+const receivedOutOfOrder = (book: Quote, epoch: number, previous?: Source) => previous?.clockEpoch === epoch &&
   book.connectionGeneration === previous.book.connectionGeneration && book.receivedAt < previous.latestReceivedAt;
 const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
   accountKey: leg.accountKey, credentialVersion: leg.credentialVersion, accountMode: leg.accountMode, contractSize: leg.instrument.contractSize,
@@ -57,7 +59,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   const observations = new Map<string, { percent: string; at: number; action: Action }>();
   const openChecks = new Map<string, ReturnType<Strategy['create']>>();
   const sources = new Map<string, [Source | undefined, Source | undefined]>();
-  let clockOrigin: Pick<WallCheck, 'wallAt' | 'monotonicBeforeCheck'> | undefined;
+  const quoteClock = createQuoteClock(() => openChecks.clear());
+  const sampleClock = () => {
+    const monotonicAt = monotonicNow();
+    return { wallAt: hooks.now(), monotonicAt };
+  };
   const view = ({ principals: _principals, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
     ...rule, positionVerified: rule.positionVerified && !inFlight(rule.phase), jobId: pending?.jobId ?? rule.lastJob, observation: observations.get(rule.id) ?? null,
   });
@@ -151,30 +157,35 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (at >= validUntil) reject('quote_stale', '用于持续开仓的两腿盘口已过期', 409);
     return { wallAt: at, wallValidUntil: validUntil, monotonicAt: monotonicNow(), monotonicBeforeCheck };
   }
-  function checkSource(book: Quote, previous: Source | undefined, at: WallCheck, lifetimeMs: number) {
-    if (receivedOutOfOrder(book, previous)) return null;
+  function checkSource(book: Quote, previous: Source | undefined, at: WallCheck, lifetimeMs: number, basis: QuoteClockBasis) {
+    if (receivedOutOfOrder(book, basis.epoch, previous) || (previous && previous.clockEpoch !== basis.epoch &&
+      (book.sourceTime === null || book.sourceTime <= previous.book.sourceTime))) return null;
     const next = checkOpenSource(book, previous?.book);
     if (!next) return null;
-    // Keep the original projection after wall steps. The current wall check and the first
-    // observation can shorten the deadline, and a later duplicate always inherits it.
-    const origin = clockOrigin ??= at;
+    // Only a new source can use a new clock basis. A repeated book inherits its original deadline.
+    const origin = basis.origin;
     const wallExpiry = oldestQuoteTime(book) + lifetimeMs;
     const monotonicValidUntil = !next.advanced && previous ? previous.monotonicValidUntil : Math.min(
-      origin.monotonicBeforeCheck + (wallExpiry - origin.wallAt),
+      origin.monotonicAt + (wallExpiry - origin.wallAt),
       at.monotonicBeforeCheck + Math.min(lifetimeMs, wallExpiry - at.wallAt),
     );
-    return { ...next, latestReceivedAt: book.receivedAt, monotonicValidUntil };
+    return { ...next, clockEpoch: basis.epoch, latestReceivedAt: book.receivedAt, monotonicValidUntil };
   }
   function checkSources(id: string, incoming: NativeRuleBooks) {
+    quoteClock.observe(sampleClock());
     const timing = checkWall(incoming);
+    const basis = quoteClock.observe({ wallAt: timing.wallAt, monotonicAt: timing.monotonicBeforeCheck }, true);
+    if (timing.monotonicAt < basis.stableAfter || incoming.some(book => oldestQuoteTime(book) <= basis.quotesAfter)) {
+      return reject('quote_incomplete', '持续开仓等待时钟稳定及校准后的两腿新盘口', 409);
+    }
     // The execution hook returns the earliest wall deadline of the pair under its configured age limit.
     const lifetimeMs = timing.wallValidUntil - Math.min(oldestQuoteTime(incoming[0]), oldestQuoteTime(incoming[1]));
     const [lastLong, lastShort] = sources.get(id) ?? [];
-    const long = checkSource(incoming[0], lastLong, timing, lifetimeMs);
-    const short = checkSource(incoming[1], lastShort, timing, lifetimeMs);
+    const long = checkSource(incoming[0], lastLong, timing, lifetimeMs, basis);
+    const short = checkSource(incoming[1], lastShort, timing, lifetimeMs, basis);
     sources.set(id, [long ?? lastLong, short ?? lastShort]);
     if (!long || !short) {
-      if (receivedOutOfOrder(incoming[0], lastLong) || receivedOutOfOrder(incoming[1], lastShort)) {
+      if (receivedOutOfOrder(incoming[0], basis.epoch, lastLong) || receivedOutOfOrder(incoming[1], basis.epoch, lastShort)) {
         return reject('quote_incomplete', '持续开仓盘口收包时间倒退，请等待新盘口', 409);
       }
       const note = incoming.some(book => book.sourceTime === null) ? '持续开仓等待两腿可信的交易所来源时间' : '持续开仓盘口来源倒序或与已观察行情冲突';
@@ -185,7 +196,20 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const { wallAt, wallValidUntil, monotonicAt } = receiveChanged ? checkWall(books) : timing;
     const monotonicValidUntil = Math.min(long.monotonicValidUntil, short.monotonicValidUntil);
     if (monotonicAt >= monotonicValidUntil) return reject('quote_stale', '用于持续开仓的两腿盘口已过期', 409);
+    quoteClock.confirm(basis, { wallAt, monotonicAt });
     return { books, advanced: long.advanced || short.advanced, timing: { wallAt, wallValidUntil, monotonicAt, monotonicValidUntil } };
+  }
+  function watchPreviewClock(timing: NativeOpenTime) {
+    const epoch = quoteClock.observe(sampleClock())?.epoch;
+    let valid = true;
+    const observe = () => {
+      const now = sampleClock();
+      const basis = quoteClock.observe(now);
+      valid &&= basis?.epoch === epoch && !crossedClockStep(timing, now);
+      return valid;
+    };
+    observe();
+    return observe;
   }
   function continuousPreviewValid(id: string, books: NativeRuleBooks, timing: NativeOpenTime, evidence?: NativeRuleBooks) {
     if (!evidence || !coversNextObservation(timing, checkWall(books)) || evidence.some((quote, i) =>
@@ -213,6 +237,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return !latest.stopping && latest.phase === rule.phase;
     };
     const obsQuantity = action === 'open' ? rule.ticket.quantity : rule.held;
+    if (continuous) quoteClock.observe(sampleClock());
     const incoming = await hooks.books(rule.ticket, obsQuantity);
     if (!current()) return;
     const { books, advanced, timing } = continuous ? checkSources(rule.id, incoming)
@@ -233,12 +258,13 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const { automation: _spec, ...fixed } = rule.ticket;
     const ticket = { ...fixed, action, quantity: action === 'open' ? fixed.quantity : rule.held };
     const session = ruleSession(rule.id);
-    const plan = await hooks.preview(ticket, session, bounds, action === 'open' ? spec.maxLegUsdt : undefined);
+    const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
+    const plan = await hooks.preview(ticket, session, bounds, action === 'open' ? spec.maxLegUsdt : undefined, observePreviewClock);
     if (!current()) return;
     validatePlan(rule, plan, action);
     hooks.fence(() => {
       if (!current()) return;
-      if (continuous && !continuousPreviewValid(rule.id, books, timing, plan.quoteEvidence)) {
+      if (observePreviewClock && (!observePreviewClock() || !continuousPreviewValid(rule.id, books, timing, plan.quoteEvidence) || !observePreviewClock())) {
         return reject('quote_incomplete', '持续开仓观察在预览期间已失效，请等待新盘口', 409);
       }
       const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session);

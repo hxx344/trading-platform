@@ -235,8 +235,11 @@ for (const failure of ['连接换代', '报价过期', '墙钟未见的真实断
     assert.deepEqual(h.ex.nativeState().jobs, []);
     assert.equal(h.ex.nativeState().rules[0]!.phase, 'waiting');
     controls.rewriteQuote = undefined;
-    if (failure === '墙钟未见的真实断档') h.clock.now += DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1;
-    await sample(h, 1);
+    if (failure === '墙钟未见的真实断档') {
+      h.clock.now += DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1;
+      await sample(h);
+    }
+    await sample(h, failure === '墙钟未见的真实断档' ? 1_001 : 1);
     await hold(h);
     assert.equal(controls.submitted.length, 1);
   }));

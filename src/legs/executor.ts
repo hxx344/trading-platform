@@ -925,7 +925,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     return storePreview(plan, session);
   }
   /** A same-exchange or cross-exchange plan from the books, rules and accounts just read; stored by the caller. */
-  async function planPair(intent: PairIntent): Promise<PairPlan> {
+  async function planPair(intent: PairIntent, onQuoteRead?: () => void): Promise<PairPlan> {
     const accounts = intent.legs.map(leg => accountFor(leg.venue) ?? reject('account_missing', `${VENUE_NAMES[leg.venue]} 尚未绑定已核验的账户`, 409));
     for (const leg of intent.legs) {
       const cap = connectorFor(leg.venue).capabilities;
@@ -935,11 +935,15 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     for (const leg of intent.legs) if (leg.orderType === 'local-chase' && connectorFor(leg.venue).capabilities.postOnly !== true) reject('chase_unsupported', `${VENUE_NAMES[leg.venue]} 连接器不支持只挂单，不能本地追价`, 409);
     intent.legs.forEach((leg, index) => { if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${accounts[index].account_key}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409); });
     const native = intent.native;
+    const readPlanQuote = (leg: PairIntent['legs'][number]) => {
+      const quote = readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity);
+      return onQuoteRead ? quote.then(book => { onQuoteRead(); return book; }) : quote;
+    };
     const reads = await (async () => {
       if (!intent.legs.some(leg => leg.venue === 'variational')) {
         return Promise.all(intent.legs.map(async (leg, index) => {
           const binding = bindingOf(accounts[index]!);
-          const [instrument, quote, snapshot] = await Promise.all([readInstrument(leg.venue, leg.symbol), readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity), readAccount(binding, leg.symbol)]);
+          const [instrument, quote, snapshot] = await Promise.all([readInstrument(leg.venue, leg.symbol), readPlanQuote(leg), readAccount(binding, leg.symbol)]);
           return { binding, instrument, quote, snapshot };
         }));
       }
@@ -949,13 +953,13 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
         const [instrument, snapshot, quote] = await Promise.all([
           readInstrument(leg.venue, leg.symbol),
           readAccount(binding, leg.symbol),
-          leg.venue === 'variational' ? readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity) : Promise.resolve(null),
+          leg.venue === 'variational' ? readPlanQuote(leg) : Promise.resolve(null),
         ]);
         return { binding, instrument, snapshot, quote };
       }));
       return Promise.all(intent.legs.map(async (leg, index) => {
         const base = baseReads[index]!;
-        const quote = base.quote ?? await readQuote(leg.venue, leg.symbol, leg.quantity ?? native?.quantity);
+        const quote = base.quote ?? await readPlanQuote(leg);
         return { binding: base.binding, instrument: base.instrument, quote, snapshot: base.snapshot };
       }));
     })();
@@ -1147,7 +1151,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     if (typeof session !== 'string' || !/^[\x21-\x7e]{8,128}$/.test(session)) reject('session', '会话无效', 401);
     const { parts: intents, ...intent } = parseFourLegIntent(input);
     assertWriter();
-    const settled = await Promise.allSettled(intents.map(planPair));
+    const settled = await Promise.allSettled(intents.map(part => planPair(part)));
     const failed = settled.find(item => item.status === 'rejected');
     if (failed) {
       const index = settled.indexOf(failed), error = failed.reason;
@@ -1381,14 +1385,14 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     .filter((row): row is AccountRow => !!row && venues.get(row.venue)?.available?.() !== false)
     .map(bindingOf);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string): Promise<PairPlan> {
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void): Promise<PairPlan> {
     assertWriter();
     if (draining) reject('shutting_down', '服务正在停止', 503);
     requireNative().guard(ticket, session);
     if (!venues.has(ticket.longVenue) || !venues.has(ticket.shortVenue) || connectorFor(ticket.longVenue).available?.() === false || connectorFor(ticket.shortVenue).available?.() === false) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
-    const pair = await planPair(nativeIntent(ticket, bounds));
+    const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead);
     if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
     requireNative().guard(ticket, session);
     storePreview(pair.plan, session);

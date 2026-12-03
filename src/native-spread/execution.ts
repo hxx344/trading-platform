@@ -31,7 +31,8 @@ interface NativeRuleResult {
 type NativeRuleAcceptance = { accepted: true; job: { id: string } } | { accepted: 'unknown' };
 
 export interface NativeRuleExecution {
-  preview(ticket: NativeTicket, session: string, bounds: [string, string], openCap?: string): Promise<NativeRulePreview>;
+  /** onQuoteRead observes each internal leg read before the preview result is delivered. */
+  preview(ticket: NativeTicket, session: string, bounds: [string, string], openCap?: string, onQuoteRead?: () => void): Promise<NativeRulePreview>;
   confirmInTransaction(body: Confirm, session: string): NativeRuleAcceptance;
   confirmedJob?(requestId: string, previewId: string, session: string): string | null;
   job(id: string): NativeRuleResult;

@@ -117,7 +117,28 @@ test('二次预览的来源推进而收包倒退时，不登记任务、受理�
   assert.deepEqual(observed, [[30_000, 30_000], [30_000, 30_000], [30_100, 29_600], [30_100, 29_600]]);
   assert.equal(f.h.clock.now - f.wallOrigin, 30_001);
   assert.deepEqual(f.writes(), [0, 0, 0]);
-  assert.match(f.h.ex.nativeState().rules[0]!.note, /收包时间倒退/);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /预览期间已失效/);
+});
+
+test('二次预览读腿时发生后拨，即使确认前复原且收包未倒序也拒绝受理', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(25_000);
+  const received: number[] = [];
+  f.controls.quote = book => {
+    if (received.length === 2) { f.advance(5_000); f.h.clock.now -= 4_500; }
+    const receivedAt = f.h.clock.now;
+    received.push(receivedAt - f.wallOrigin);
+    return { ...book, sourceTime: receivedAt, receivedAt };
+  };
+  f.controls.afterPreview = () => { f.h.clock.now += 4_500; };
+  await f.sample(5_000);
+  assert.deepEqual(received, [30_000, 30_000, 30_500, 30_500]);
+  assert.equal(f.h.clock.now - f.wallOrigin, f.elapsed);
+  assert.equal(f.elapsed, 35_000);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /预览期间已失效/);
 });
 
 test('重复不刷新有效期，其较新的收包时刻仍用于拒绝下一条倒退收包', async t => {
@@ -168,6 +189,67 @@ test('正常连接换代沿用原入口，从新代次观察满 30 秒才受理'
   f.h.binance.connectionGeneration++;
   await f.sample(5_000);
   await f.sampleThrough(59_999);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  await f.sample(1);
+  assert.deepEqual(f.writes(), [1, 1, 2]);
+});
+
+for (const reconnect of [false, true]) {
+  test(`墙钟回校准后${reconnect ? '行情换代' : '保持同代'}，6 秒采样可重新累计`, async t => {
+    const f = fixture();
+    t.after(f.close);
+    f.h.clock.now += 4_500;
+    f.controls.quote = book => ({ ...book, sourceTime: f.wallOrigin + f.elapsed });
+    await f.start();
+    await f.sample(6_000);
+    await f.sample(6_000);
+    f.h.clock.now -= 4_500;
+    if (reconnect) f.h.binance.connectionGeneration++;
+    await f.sample(0);
+    for (let frame = 0; frame < 5; frame++) {
+      await f.sample(6_000);
+      assert.deepEqual(f.writes(), [0, 0, 0]);
+    }
+    await f.sample(5_999);
+    assert.deepEqual(f.writes(), [0, 0, 0]);
+    await f.sample(1);
+    assert.deepEqual(f.writes(), [1, 1, 2]);
+  });
+}
+
+test('校准后换代也不会把断点前未见过的报价作为新窗口起点', async t => {
+  const f = fixture();
+  t.after(f.close);
+  const quote = (book: Quote) => ({ ...book, sourceTime: f.wallOrigin + f.elapsed });
+  f.controls.quote = quote;
+  f.h.clock.now += 4_500;
+  await f.start();
+  await f.sample(6_000);
+  f.advance(6_000);
+  f.h.clock.now -= 4_500;
+  await f.sample(0);
+  f.h.binance.connectionGeneration++;
+  f.h.bybit.connectionGeneration++;
+  f.controls.quote = book => ({ ...book, sourceTime: f.wallOrigin + 11_000, receivedAt: f.wallOrigin + 15_500 });
+  await f.sample(6_000);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /校准后的两腿新盘口/);
+  f.controls.quote = quote;
+  for (let frame = 0; frame < 5; frame++) await f.sample(6_000);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  await f.sample(6_000);
+  assert.deepEqual(f.writes(), [1, 1, 2]);
+});
+
+test('连续采样含小幅双钟误差，30 秒门槛沿用实际经过时间', async t => {
+  const f = fixture();
+  t.after(f.close);
+  f.controls.quote = book => ({ ...book, sourceTime: f.wallOrigin + f.elapsed });
+  await f.start();
+  for (const adjustment of [-5, 3, -7, -3]) {
+    f.h.clock.now += adjustment;
+    await f.sample(6_000);
+  }
+  await f.sample(5_999);
   assert.deepEqual(f.writes(), [0, 0, 0]);
   await f.sample(1);
   assert.deepEqual(f.writes(), [1, 1, 2]);

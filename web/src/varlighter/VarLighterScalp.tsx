@@ -258,7 +258,7 @@ export function VarLighterScalp({
     ) : null}
 
     {acct?.sameAsMain ? (
-      <Callout tone="error">剥头皮专用账户主钱包地址与主 Entropy 账户相同，已阻止新开仓与反手加仓；请在 <a href={varLighterHref('ready')}>实盘准备页</a> 替换为独立主钱包。</Callout>
+      <Callout tone="error">剥头皮专用账户主钱包地址与主 Entropy 账户相同，已阻止新开仓与反手加仓；请在 <a href={varLighterHref('ready')}>实盘准备页</a> 替换为独立主钱包或子账户。</Callout>
     ) : null}
 
     {acct?.configured && acct.at !== null && !acct.sameAsMain && !acct.isNonUnified ? (

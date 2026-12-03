@@ -341,6 +341,26 @@ test('实盘凭据：Entropy 字段严格解析，填主钱包私钥时拒绝', 
   assert.equal(store.read().keys.entropy!.privateKey, '0x' + ENTROPY_KEY);
 });
 
+test('实盘凭据：剥头皮可填子账户所属主账户，主 Entropy 不接受', t => {
+  const store = createLiveKeysStore(temp(t, 'dex-livekeys-sub-'));
+  const MASTER = '0x' + 'Cd'.repeat(20), agent = addressOf('0x' + ENTROPY_KEY);
+  assert.match(refusal(() => store.set('entropy', entropy({ master: MASTER })), '主 Entropy 带 master'), /不认识的字段/);
+  const bad: [string, unknown, RegExp][] = [
+    ['主账户地址太短', entropy({ master: '0x1234' }), /所属主账户/],
+    ['主账户与子账户相同', entropy({ master: ADDRESS.toUpperCase().replace('0X', '0x') }), /不能与所属主账户相同/],
+    ['私钥就是所属主账户的钱包私钥', entropy({ master: agent }), /就是主账户的钱包私钥/],
+  ];
+  for (const [label, value, pattern] of bad) assert.match(refusal(() => store.set('entropy_scalp', value), label), pattern, label);
+  assert.equal(store.view().entropy_scalp, false);
+  store.set('entropy_scalp', entropy({ master: ` ${MASTER} ` }));
+  assert.deepEqual(store.read().keys.entropy_scalp, { address: ADDRESS.toLowerCase(), privateKey: '0x' + ENTROPY_KEY, master: MASTER.toLowerCase() });
+  assert.deepEqual(store.accounts().entropy_scalp, { address: ADDRESS.toLowerCase() }, '只读账户仍是交易账户（子账户）地址');
+  for (const empty of ['', '  ', null, undefined]) {
+    store.set('entropy_scalp', entropy({ master: empty }));
+    assert.deepEqual(store.read().keys.entropy_scalp, { address: ADDRESS.toLowerCase(), privateKey: '0x' + ENTROPY_KEY }, '留空即独立主钱包');
+  }
+});
+
 test('实盘凭据文件：整体解析拒绝未知版本、未知场所与坏掉的场所', () => {
   assert.deepEqual(parseLiveKeys({ version: 1 }), {});
   assert.deepEqual(parseLiveKeys({ version: 1, lighter: lighter(), rh: lighter({ accountIndex: RH_ACCOUNT, privateKey: RH_KEY }), entropy: entropy() }),

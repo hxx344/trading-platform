@@ -617,7 +617,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       sameHlAddress(keys.entropy?.address, keys.entropy_scalp.address)
       || sameHlAddress(deps.mainEntropyAddress?.() ?? undefined, keys.entropy_scalp.address)
     ) {
-      return act('剥头皮账户地址不能与主 Entropy 账户相同，请改用独立主钱包');
+      return act('剥头皮账户地址不能与主 Entropy 账户相同，请改用独立主钱包或子账户');
     }
     const venueProb = deps.venueProblem();
     if (venueProb) return act(venueProb);
@@ -965,7 +965,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       verifyIdentity: true,
       beforeSend() {
         const currentKeys = deps.keys.read().keys;
-        if (bindingProblem(position, currentKeys) || currentKeys.entropy_scalp?.privateKey !== keys.entropy_scalp?.privateKey) {
+        if (bindingProblem(position, currentKeys) || currentKeys.entropy_scalp?.privateKey !== keys.entropy_scalp?.privateKey || currentKeys.entropy_scalp?.master !== keys.entropy_scalp?.master) {
           beforeSendFailed = true;
           beforeSendKind = 'binding';
           throw new Error('发送前 Entropy 剥头皮凭据已变化');

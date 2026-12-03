@@ -16,15 +16,17 @@ import {
 
 const LIVE_PATH = `${VARLIGHTER_BASE}/live`;
 type KeyVenue = 'lighter' | 'rh' | 'entropy' | 'entropy_scalp';
-const KEY_FIELDS: Record<KeyVenue, { title: string; hint: string; fields: { key: string; label: string; secret?: boolean; hint?: string }[] }> = {
+const KEY_FIELDS: Record<KeyVenue, { title: string; hint: string; fields: { key: string; label: string; secret?: boolean; optional?: boolean; hint?: string }[] }> = {
   lighter: { title: 'Lighter 主网', hint: '在 Lighter 主网的 API 密钥页新建一把 API 密钥，填它的编号与私钥。', fields: [
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
   rh: { title: 'Lighter RH', hint: 'RH 链是另一套账户与密钥，要在 RH 上单独新建。', fields: [
     { key: 'accountIndex', label: '账户编号' }, { key: 'apiKeyIndex', label: 'API 密钥编号', hint: '4 到 254，157 保留' }, { key: 'privateKey', label: 'API 私钥', secret: true, hint: '80 位十六进制' }] },
   entropy: { title: 'Entropy / XYZ（Hyperliquid）', hint: '在 Hyperliquid 的 API 页生成 API 钱包并授权，填主账户地址与 API 钱包的私钥（Entropy 与 XYZ 共用）。', fields: [
     { key: 'address', label: '主账户地址', hint: '0x 开头，40 位十六进制' }, { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥' }] },
-  entropy_scalp: { title: 'Entropy 剥头皮（独立账户）', hint: '单边剥头皮专用的独立非统一 Hyperliquid 主钱包与 API 代理钱包（地址不可与主 Entropy 相同）。', fields: [
-    { key: 'address', label: '剥头皮主账户地址', hint: '0x 开头，40 位十六进制；独立主钱包' }, { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥' }] },
+  entropy_scalp: { title: 'Entropy 剥头皮（独立账户）', hint: '单边剥头皮专用的非统一 Hyperliquid 账户：可以是独立主钱包，也可以是某个主账户名下的子账户（地址不可与主 Entropy 相同）。用子账户时 API 钱包由所属主账户授权。', fields: [
+    { key: 'address', label: '剥头皮账户地址', hint: '0x 开头，40 位十六进制；独立主钱包地址，或子账户地址' },
+    { key: 'master', label: '所属主账户地址（仅子账户）', optional: true, hint: '用子账户时填它所属的主账户地址，可以就是主 Entropy 的主账户；用独立主钱包时留空。替换凭据时须重新填写' },
+    { key: 'privateKey', label: 'API 钱包私钥', secret: true, hint: '64 位十六进制；不是主钱包私钥。子账户用所属主账户授权的 API 钱包' }] },
 };
 const KEY_VENUES = ['lighter', 'rh', 'entropy', 'entropy_scalp'] as const;
 const STATE_TEXT: Record<LiveState, string> = { opening: '开仓中', open: '持仓中', closing: '平仓中', stuck: '需要人工处理', closed: '已结束' };
@@ -327,7 +329,7 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
   const write = useWrite();
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
-  const filled = spec.fields.every(field => form[field.key]!.trim());
+  const filled = spec.fields.every(field => field.optional || form[field.key]!.trim());
   const submit = () => {
     const body = { venue, ...Object.fromEntries(spec.fields.map(field => [field.key, form[field.key]!.trim()])) };
     // 无论成败都清掉私钥输入框。
@@ -344,7 +346,7 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
     <div className="vl-live-keyhead"><strong>{spec.title}</strong>{configured ? <Badge tone="ok">已录入</Badge> : <Badge>未录入</Badge>}</div>
     <small>{spec.hint}</small>
     {spec.fields.map(field => <label className="vl-field" key={field.key}>{field.label}
-      <input type={field.secret ? 'password' : 'text'} autoComplete={field.secret ? 'new-password' : 'off'} spellCheck={false} value={form[field.key]} placeholder={configured ? '已录入，重新填写即替换' : ''}
+      <input type={field.secret ? 'password' : 'text'} autoComplete={field.secret ? 'new-password' : 'off'} spellCheck={false} value={form[field.key]} placeholder={field.optional ? '不用子账户时留空' : configured ? '已录入，重新填写即替换' : ''}
         onChange={event => setForm(value => ({ ...value, [field.key]: event.target.value }))} />{field.hint ? <small>{field.hint}</small> : null}</label>)}
     <div className="vl-live-inline">
       <button type="submit" className="button primary" disabled={!filled || write.busy !== null}>{write.busy === 'set' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <KeyRound size={14} aria-hidden="true" />}{configured ? '替换' : '保存'}</button>

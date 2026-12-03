@@ -49,7 +49,7 @@ function observerOperations<Feed>(
       signal.throwIfAborted();
       if (op === group + '.capability') {
         if (input !== null) badInput();
-        return { protocol: OBSERVER_PROTOCOL };
+        return { protocol: OBSERVER_PROTOCOL, ...(group === 'varScreener' ? { active: !!active } : {}) };
       }
       const suffix = op.slice(group.length + 1);
       const releasing = suffix === 'release';

@@ -10,20 +10,23 @@ export const statsRetryAt = (value: unknown, now: number): number =>
 /** Both component versions use the same read format, in their respective private state directories. */
 export function openStatsCooldown(dir: string | undefined, now: () => number, log: (line: string) => void = line => process.stderr.write(line + '\n')) {
   const path = dir && join(dir, 'var-screener-retry-at');
-  let until = 0;
-  if (path) {
+  function load(file: string | undefined): number {
+    if (!file) return 0;
     try {
-      const value = readBounded(path, 32)?.trim();
+      const value = readBounded(file, 32)?.trim();
       if (value !== undefined) {
         const deadline = Number(value), time = now();
         if (!/^\d+$/.test(value) || !Number.isSafeInteger(deadline) || deadline > time + MAX_STATS_RETRY_MS) {
           throw new Error('截止时间无效');
         }
-        until = statsRetryAt(deadline, time);
+        return statsRetryAt(deadline, time);
       }
     } catch (error) { log('Var 统计限流检查点读取失败：' + (error instanceof Error ? error.message : String(error))); }
+    return 0;
   }
-  let persisted = until;
+  let persisted = load(path);
+  // A market-only rollback can publish the checkpoint while this executor is still mirroring IPC.
+  let until = Math.max(persisted, load(path && path + '-handoff'));
   return {
     get until() { return statsRetryAt(until, now()); },
     save(deadline: number) {

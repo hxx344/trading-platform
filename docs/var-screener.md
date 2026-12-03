@@ -54,6 +54,8 @@ executor 使用原 [模块清单](../src/service/executor-modules.ts) 挂载 HTT
 
 market 和 executor 在各自私有状态目录使用同名 `var-screener-retry-at` 文件。接管时 market 取两个目录中有效限流期限的较晚值。确认 HTTP 429 后，market 从 `Retry-After` 的秒数或 GMT 日期算出截止时间，原子写入自身目录，再经 IPC 立即同步到 executor。正常停止 executor 时，释放采集答复回传最终有效截止时间。两端继续接受旧文件格式，忽略过期、损坏或超过当前时间 120 秒的截止。存储失败时，采集进程在内存中等待。WS 与 24 小时统计在切换采集进程后重新积累。
 
+即使 market 已写入截止后被强制终止、来不及发送 IPC，当前安装器也会在旧采集启动前取回该文件中的期限。只回退 market 时，安装器将期限写入执行目录内的 `var-screener-retry-at-handoff`。仍在运行的 executor 开始本地采集或重新向 market 交接时取两份有效期限的较晚值。回退到 `v0.166.2` executor 时，安装器先停止原执行进程并确认 market 的旧采集已经结束，再将较晚的有效时刻写入旧版可读的 `var-screener-retry-at`。用当前或更新的 `install.sh --version v0.166.2` 回退。`v0.166.2` 自带的安装器只能使用已同步到执行目录的期限。
+
 组件可回退到 `v0.166.2`。旧 executor 启动本地筛选，新 market 等待启用声明。已配置行情套接字的新 executor 只在同代旧同行明确返回未知操作时恢复本地采集，并在切换到新同行前关闭它。断开、超时或协议不兼容时返回 503 并回退原生目录，连接恢复后重新声明。无套接字的独立运行直接使用本地筛选。
 
 - **后台采集（`src/var-screener/feed.ts`）**：

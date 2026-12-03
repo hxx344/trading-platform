@@ -251,7 +251,7 @@ DEX 逐笔录制线程每分钟检查磁盘，即使没有新行情也会停写�
 
 **如何验证：** `deploy/test-install.sh` 第 1 部分检查就绪标记写在程序目录、权限 644、交接目录里没有；`test/update.test.ts` 检查取请求时符号链接、硬链接、过大的文件不读并删除。证据：[docs/reviews/2026-11-16-online-update.md](docs/reviews/2026-11-16-online-update.md)。未在真实服务器上验证。
 
-**本仓库的应用：** `deploy/install.sh` 的 `UPDATE_READY`、`src/service/update.ts` 的 `updateReadyFile()`。
+**本仓库的应用：** `deploy/install.sh` 的 `UPDATE_READY`、`src/service/update.ts` 的 `updateReadyFile()`。安装回退交接 Var 限流期限时，各自以服务身份读写其私有目录。先停止采集或确认旧租约退出，再传有界的截止数字。接收端按普通文件、属主和单链接检查，用 0600 临时文件替换。调度者用独立文件接收交接，避免还在运行的镜像进程用迟到数据覆盖它。`test/var-cooldown-handoff.test.ts` 覆盖写入后立即强制终止、目录和文件链接及期限边界。
 
 <a id="l202"></a>
 

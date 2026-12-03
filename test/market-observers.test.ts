@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,6 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { createMarketClient, MarketError } from '../src/market/ipc.ts';
 import { createMarketModules } from '../src/market/modules.ts';
 import { bindObserverCapabilities, observerDescriptors } from '../src/market/observer-capabilities.ts';
@@ -186,7 +189,7 @@ test('新 market 启用声明、私有 IPC 与执行面 HTTP 保留 Var/EQN 行�
   const probe = createMarketClient(socket);
   try {
     assert.deepEqual(await probe.call('news.capability', null), { protocol: 1 });
-    assert.deepEqual(await probe.call('varScreener.capability', null), { protocol: 1 });
+    assert.deepEqual(await probe.call('varScreener.capability', null), { protocol: 1, active: false });
     await assert.rejects(probe.call('news.flash', { owner: randomUUID() }), error => error instanceof MarketError && error.status === 503);
     await assert.rejects(probe.call('varScreener.view', { owner: randomUUID(), authorization: 'test' }), error => error instanceof MarketError && error.status === 400);
     assert.deepEqual([...activeMarketSockets], [], '新 market 在旧 executor 仍可运行时只响应探测');
@@ -224,6 +227,7 @@ test('新 market 启用声明、私有 IPC 与执行面 HTTP 保留 Var/EQN 行�
       return installed.source === 'var-screener' ? installed : undefined;
     }, 'Var 未在无页面读取时投影动态目录');
     assert.ok(projected.bases.includes('MCD'));
+    assert.deepEqual(await probe.call('varScreener.capability', null), { protocol: 1, active: true });
     const compact = await (await tokenGet('/api/var-screener?compact=1&onlyOpen=1')).json() as VarScreenerView;
     assert.ok(compact.items.some(item => item.symbol === 'MCD' && item.name === ''));
     assert.ok(compact.items.every(item => item.marketStatus !== 'closed'));
@@ -271,6 +275,9 @@ test('新 market 启用声明、私有 IPC 与执行面 HTTP 保留 Var/EQN 行�
     await running.stop();
     running = undefined;
     assert.equal(activeMarketSockets.size, 0, '停止 executor 即撤销 market 的全部采集声明');
+    assert.deepEqual(await probe.call('varScreener.capability', null), { protocol: 1, active: false });
+    const probePath = fileURLToPath(new URL('../src/market/probe.ts', import.meta.url));
+    await promisify(execFile)(process.execPath, [probePath, '--socket', socket, '--var-idle']);
     running = await executor(executorDir, socket, { news: {}, varScreener: {} }, true);
     assert.equal((await running.page('/api/news')).status, 404);
     assert.equal((await running.page('/api/var-screener')).status, 404);

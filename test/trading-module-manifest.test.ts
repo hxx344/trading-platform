@@ -12,8 +12,10 @@ import { createOilMarket } from '../src/oil/market.ts';
 import { oilModule } from '../src/oil/module.ts';
 import { ondoModule } from '../src/ondo/module.ts';
 import { optionsModule } from '../src/options/module.ts';
+import { crossexSwitchBlockers } from '../src/service/crossex.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
 import { oilSwitchBlockers, oilViews, openOilRules } from '../src/service/oil.ts';
+import { optionsSwitchBlockers } from '../src/service/options.ts';
 import { SIM_BINDINGS } from '../src/simulation.ts';
 import { createHarness } from './harness.ts';
 
@@ -122,6 +124,9 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
   t.after(() => h.dispose());
   const { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl } = h.ex;
   const events: string[] = [];
+  let optionsInspections = 0, crossexInspections = 0;
+  const optionsStatus = { running() { optionsInspections++; return undefined; } };
+  const crossexStatus = { runtime() { crossexInspections++; return undefined; } };
   const notifier = {
     notify(_text: string, category?: string) { events.push(category!); return null; },
     notifyOnce(_key: string, _text: string, category?: string) { events.push(category!); return true; },
@@ -132,7 +137,7 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
         market: empty, preview: empty, state: empty, performance: empty, plan: emptyAsync, start: emptyAsync,
         stop: empty, autoOpen: empty, rfq: empty, rfqCreate: emptyAsync, rfqExecute: emptyAsync, rfqCancel: emptyAsync,
       },
-      running: () => undefined,
+      busy: () => optionsSwitchBlockers(optionsStatus),
       async loop(_context, { notify }) { notify('【期权已启动】'); },
       abort() { events.push('options-abort'); },
     }, notifier),
@@ -141,7 +146,7 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
         state: empty, bootstrap: empty, settings: empty, refresh: emptyAsync, instruments: emptyAsync, market: emptyAsync,
         preview: emptyAsync, openCapacity: emptyAsync, confirm: emptyAsync, cancel: emptyAsync, request: emptyAsync, failure: unexpected,
       },
-      runtime: () => undefined,
+      busy: () => crossexSwitchBlockers(crossexStatus),
       async loop(_context, { notifyOnce }) { notifyOnce('previous-request', '【CrossEx 已启动】'); },
       abort() { events.push('crossex-abort'); },
     }, notifier, unexpected),
@@ -159,8 +164,12 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
     }),
   });
   assert.deepEqual(modules.shell().modules, { options: true, crossex: true, ondo: true });
-  assert.match(modules.probes.options?.().join(' ') ?? '', /期权还没有启动成功/);
-  assert.match(modules.probes.crossex?.().join(' ') ?? '', /CrossEx 还没有启动成功/);
+  for (let check = 1; check <= 2; check++) {
+    assert.match(modules.probes.options?.().join(' ') ?? '', /期权还没有启动成功/);
+    assert.match(modules.probes.crossex?.().join(' ') ?? '', /CrossEx 还没有启动成功/);
+    assert.equal(optionsInspections, check);
+    assert.equal(crossexInspections, check);
+  }
   assert.deepEqual(modules.probes.ondo?.(), ['有活动挂单']);
   let endDrain!: () => void;
   const drain = new Promise<void>(resolve => { endDrain = resolve; });

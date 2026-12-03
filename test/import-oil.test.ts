@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decryptCredential, fileText, planImport, readWorkbench, readWorkbenchOil } from '../src/service/import-workbench.ts';
-import { parseImportBody, parseImportRequest, readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { parseImportBody, parseImportRequest, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 

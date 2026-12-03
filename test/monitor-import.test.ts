@@ -13,7 +13,8 @@ import { PENDING_IMPORT_MAX_AGE_MS, createAlertService, createTestGate, pendingI
 import { createMonitorStore, type MonitorStore } from '../src/monitor/store.ts';
 import { planMonitorAlerts, readWorkbenchAlerts, writeMonitorAlertsAsService, type MonitorAlertsSource } from '../src/service/import-monitor-alerts.ts';
 import { fileText, filesUnchanged, planImport } from '../src/service/import-workbench.ts';
-import { readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { marketAlertHooks } from '../src/service/main.ts';
 

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspectPerpetualImport, stagePerpetualImport } from '../src/service/import-perpetual-settings.ts';
-import { parseImportBody } from '../src/service/import-channel.ts';
+import { parseImportBody } from '../src/service/import-handoff.ts';
 
 function fixture(t: { after(callback: () => void): void }) {
   const root = mkdtempSync(join(tmpdir(), 'tp-perpetual-import-'));

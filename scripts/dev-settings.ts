@@ -13,7 +13,7 @@ import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { loadWebApp } from '../src/web-assets.ts';
-import { parseImportBody, type ImportResult } from '../src/service/import-channel.ts';
+import { parseImportBody, type ImportResult } from '../src/service/import-handoff.ts';
 import { guardModuleSwitch } from '../src/service/module-guard.ts';
 import { changesText, moduleStates, planModuleSwitch, type Json } from '../src/service/module-switch.ts';
 

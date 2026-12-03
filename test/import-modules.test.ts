@@ -13,7 +13,8 @@ import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE, credentialKey, unseal } from '../src/asset/credentials.ts';
 import { ledgerOwner, planAsset, planMonitor, readLastImport, readWorkbenchAsset, readWorkbenchLedger, writeLedgerAsService, type AssetSource } from '../src/service/import-modules.ts';
 import { fileText, filesUnchanged, planImport, previewImport } from '../src/service/import-workbench.ts';
-import { parseImportBody, parseImportRequest, readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { parseImportBody, parseImportRequest, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { CIPHERTEXT, KEY_TAIL, OTHER_OWNER, OWNER, WALLET, writeWorkbenchLedger } from './asset-fixture.ts';
 

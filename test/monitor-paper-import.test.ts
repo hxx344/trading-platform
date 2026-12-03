@@ -11,7 +11,8 @@ import { PERPETUAL_PAPER_FILE, PERPETUAL_PAPER_IMPORT_FILE, PERPETUAL_PAPER_LOAD
 import { inspectServicePaper, writeImportedPaper } from '../src/monitor/perpetual-paper-import-writer.ts';
 import { inspectPaperAsService, paperInput, planMonitorPaper, readWorkbenchPaper, writePaperAsService } from '../src/service/import-monitor-paper.ts';
 import { fileText } from '../src/service/import-workbench.ts';
-import { parseImportBody, readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { parseImportBody, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { paperPosition, paperState } from './monitor-paper-fixture.ts';
 

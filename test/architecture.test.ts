@@ -101,6 +101,23 @@ test('更新助手和安装探针可独立加载交接代码', () => {
   }
 });
 
+test('工作台导入的提交、只读校验与 root 认领各有独立运行入口', () => {
+  const protocol = 'src/service/import-handoff.ts', submit = 'src/service/import-channel.ts';
+  const claim = 'src/service/import-helper-channel.ts', take = 'src/service/take-handoff.ts';
+  const entries = [
+    ['src/service/main.ts', [submit], [claim, take]],
+    ['src/service/module-guard.ts', [], [submit, claim, take]],
+    ['src/service/import-workbench.ts', [], [submit, claim, take]],
+    ['src/service/import-helper.ts', [claim, take], [submit]],
+  ] as const;
+  for (const [entry, present, absent] of entries) {
+    const reachable = new Set<string>([entry]);
+    for (const file of reachable) for (const dependency of runtime.get(file) ?? []) reachable.add(dependency);
+    for (const file of [protocol, ...present]) assert.ok(reachable.has(file), entry + ' -> ' + file);
+    for (const file of absent) assert.ok(!reachable.has(file), entry + ' -> ' + file);
+  }
+});
+
 test('扫描语义：声明级类型、内联类型、重导出、动态导入与跨线程入口', () => {
   const deps = readDependencies('src/core/a.ts', [
     "import type { A } from './decl.ts'; export type { A } from './decl.ts';",

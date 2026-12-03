@@ -13,7 +13,7 @@ import { ondoSummary, parseOndoConfig, parseOndoSecrets } from '../src/service/o
 import { createOndoModule } from '../src/service/ondo.ts';
 import { LIVE_WARNING, SESSION_PROBLEM, ondoCandidate, planOndo, readWorkbenchOndo, type OndoSource } from '../src/service/import-ondo.ts';
 import { planImport } from '../src/service/import-workbench.ts';
-import { parseImportBody } from '../src/service/import-channel.ts';
+import { parseImportBody } from '../src/service/import-handoff.ts';
 import { ONDO_MM_DEFAULTS } from '../src/vendor/ondo/mm.mjs';
 import type { OndoObservationEarnings } from '../src/ondo/reward-types.ts';
 import type { OndoClient } from '../src/vendor/ondo/client.mjs';

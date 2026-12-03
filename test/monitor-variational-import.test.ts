@@ -12,7 +12,8 @@ import { VARIATIONAL_SESSION_FILE, createVariationalSession, variationalFileIden
 import { decideVariationalImport } from '../src/monitor/variational-import-writer.ts';
 import { inspectVariationalAsService, planMonitorVariational, readWorkbenchVariational, writeVariationalAsService } from '../src/service/import-monitor-variational.ts';
 import { fileText, filesUnchanged, planImport, variationalInput } from '../src/service/import-workbench.ts';
-import { readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { fakeAnthropicVenues, fakeVariationalToken } from './monitor-fake.ts';
 

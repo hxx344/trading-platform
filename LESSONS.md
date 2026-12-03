@@ -245,7 +245,7 @@ DEX 逐笔录制线程每分钟检查磁盘，即使没有新行情也会停写�
 
 **根因：** 页面在线更新的第一版由 `install.sh` 以 root 在交接目录写就绪标记 `.update-helper` 再 `chmod 644`。该目录服务账户可写、没有粘滞位，服务（或拿到服务账户的人）可以先放一个同名符号链接：`printf >` 会让 root 在链接指向处建文件，`chmod` 跟随链接把任意文件（如 `/etc/trading-platform/environment` 里的凭据）改成全员可读。独立审查发现（P0），未上线。
 
-**以后做法：** root 自己产生的状态（标记、锁、配置）放 root 所有的目录（程序目录 `/opt/trading-platform`），服务只读。必须在交接目录读写时照 `src/service/update-helper.ts` 与 `import-channel.ts`：读用 `O_NOFOLLOW` 打开后按文件描述符查属主、单链接与大小，删除前核对 inode；写用随机临时名 `O_EXCL` 创建、`fchown` 后改名，不对已有路径 `chmod`/`chown`。
+**以后做法：** root 自己产生的状态（标记、锁、配置）放 root 所有的目录（程序目录 `/opt/trading-platform`），服务只读。交接时先把请求认领到新路径，再用 `O_NOFOLLOW` 打开，从文件描述符核对属主、单链接和大小。写回使用随机临时名，按 `O_EXCL` 创建、`fchown` 后改名。[更新助手](src/service/update-helper.ts) · [导入助手读写](src/service/import-helper-channel.ts) · [请求认领](src/service/take-handoff.ts)
 
 **如何验证：** `deploy/test-install.sh` 第 1 部分检查就绪标记写在程序目录、权限 644、交接目录里没有；`test/update.test.ts` 检查取请求时符号链接、硬链接、过大的文件不读并删除。证据：[docs/reviews/2026-11-16-online-update.md](docs/reviews/2026-11-16-online-update.md)。未在真实服务器上验证。
 

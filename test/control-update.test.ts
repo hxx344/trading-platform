@@ -11,7 +11,7 @@ import { createControl } from '../src/control/main.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { legacyUpdateJob } from '../src/service/update-legacy.ts';
 import { takeUpdateRequest } from '../src/service/update-helper.ts';
-import { takeImportRequest } from '../src/service/import-channel.ts';
+import { takeImportRequest } from '../src/service/import-helper-channel.ts';
 import { createHarness } from './harness.ts';
 
 test('在线更新经执行面授权，控制面校验原请求并沿用 root 助手的交接文件', async t => {

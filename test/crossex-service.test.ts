@@ -17,7 +17,8 @@ import { LOCK_REBUILD_SPACING_MS, START_REASONS, closeCrossex, createCrossexSupe
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 import { LEASE_WARNING, planCrossex, readWorkbenchCrossex, writeCrossexSettingsAsService } from '../src/service/import-crossex.ts';
 import { fileText, planImport } from '../src/service/import-workbench.ts';
-import { parseImportBody, readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { parseImportBody, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 

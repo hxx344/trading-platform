@@ -18,7 +18,8 @@ import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { REQUEST_STALE_MS, readImportResult, takeImportRequest, writeImportResult, type ImportRequest, type ImportResult } from './import-channel.ts';
+import { REQUEST_STALE_MS, readImportResult, type ImportRequest, type ImportResult } from './import-handoff.ts';
+import { takeImportRequest, writeImportResult } from './import-helper-channel.ts';
 import { assertNonRootOwner } from './take-handoff.ts';
 export { assertNonRootOwner };
 import { checkSecretsTarget, fileText, filesUnchanged, planImport, previewImport, readExisting, readWorkbench, readWorkbenchOil, readerIdentity, replaceOne, restoreFiles, variationalInput, writeBoth, WORKBENCH_ENV, type FileOwner, type OilSource, type VariationalInput } from './import-workbench.ts';

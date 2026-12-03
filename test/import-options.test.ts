@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { optionsCandidate, planOptions, readWorkbenchOptions, resolveOptionsAccount, runningGreeksProblem, workbenchStateProblem, type OptionsSource } from '../src/service/import-options.ts';
 import { fileText, planImport } from '../src/service/import-workbench.ts';
-import { parseImportBody, parseImportRequest, readImportResult, submitImportRequest } from '../src/service/import-channel.ts';
+import { submitImportRequest } from '../src/service/import-channel.ts';
+import { parseImportBody, parseImportRequest, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { FakeOptions, UID } from './options-fake.ts';
 

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { alertsAvailable, assetAvailable, confirmText, defaultAssetOwner, importBody, monitorAvailable, restarts, variationalAvailable, type AssetItem, type ImportChoices, type MonitorAlertsItem, type MonitorItem } from '../web/src/import-form.ts';
-import { parseImportBody } from '../src/service/import-channel.ts';
+import { parseImportBody } from '../src/service/import-handoff.ts';
 
 const NONE: ImportChoices = { pairs: [], oil: [], options: null, monitor: false, monitorAlerts: null, monitorVariational: null, assetOwner: null };
 const owner = (name: string, importable = true) => ({ owner: name, assets: 1, snapshots: 1, lastDaily: null, importable, detail: '' });

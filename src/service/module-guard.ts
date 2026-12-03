@@ -2,7 +2,7 @@
 // that is switched off stops at the restart with whatever it has open, so one with orders, rules or a live session in
 // flight is refused here, with the reason, rather than left without anyone watching it.
 import { ContractError } from '../contracts.ts';
-import { parseImportBody } from './import-channel.ts';
+import { parseImportBody } from './import-handoff.ts';
 import { SWITCH_KEYS, type ModuleState, type SwitchKey } from './module-switch.ts';
 
 /** Per module: why it cannot be switched off right now (empty: nothing in flight). Only modules that can be busy have one. */

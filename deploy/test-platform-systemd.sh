@@ -447,29 +447,61 @@ const { optionalSourceText } = await import(module);
 assert.equal(optionalSourceText(root, join(root, 'owned.txt'), 16), 'sample');
 assert.throws(() => optionalSourceText(root, join(root, 'other-owner.txt'), 16), /所有者/);
 JS
-curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" -H 'x-pa-executor: 1' -H 'Content-Type: application/json' \
-  --data '{"action":"import","ondo":true}' "$(url /api/import)" >"$fixture/import-request"
-for _ in {1..120}; do
-  if [[ -f "$handoff/result.json" ]] && node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1])); process.exit(r.phase === "done" ? 0 : 1)' "$handoff/result.json"; then break; fi
-  sleep 0.5
-done
-node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1])); if (r.phase !== "done") throw new Error(r.message)' "$handoff/result.json"
+[[ $(stat -c '%U:%G %a' "$handoff") == "root:$service 770" ]]
+page_import() {
+  local body=$1 action=$2
+  curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" -H 'x-pa-executor: 1' -H 'Content-Type: application/json' \
+    --data "$body" "$(url /api/import)" >"$fixture/import-request"
+  for _ in {1..120}; do
+    if [[ -f "$handoff/result.json" ]] && node -e '
+      const read = file => JSON.parse(require("fs").readFileSync(file, "utf8"));
+      const request = read(process.argv[1]), reply = read(process.argv[2]);
+      process.exit(reply.id === request.id && reply.action === process.argv[3] && reply.phase === "done" ? 0 : 1);
+    ' "$fixture/import-request" "$handoff/result.json" "$action"; then
+      [[ $(stat -c '%U:%G %a' "$handoff/result.json") == "$service:$service 600" ]]
+      # Wait for the oneshot to finish its current request and release the installer/import lock.
+      flock -w 90 "$app/.install.lock" true
+      curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" -H 'x-pa-executor: 1' "$(url /api/import)" |
+        node -e '
+          const read = file => JSON.parse(require("fs").readFileSync(file, "utf8"));
+          require("node:assert/strict").deepEqual(read(0).result, read(process.argv[1]));
+        ' "$handoff/result.json"
+      return
+    fi
+    sleep 0.5
+  done
+  echo "Timed out waiting for the $action reply" >&2
+  return 1
+}
+page_import '{"action":"import","ondo":true}' import
 [[ $(pid "$service") != "$executor_pid" && $(pid "$control") == "$control_pid" ]]
 executor_pid=$(pid "$service")
-# Let the oneshot finish its current request and release the installer/import lock.
-flock -w 90 "$app/.install.lock" true
 
 echo 'Page and version changes preserve both real processes, cookies and their pinned packages across cleanup'
 first_executor=$(readlink "$app/executor")
 first_control=$(readlink "$app/control")
 first_market=$(readlink "$app/market")
+first_dex=$(readlink "$app/dex")
+printf '%s\n' '' 'if (!process.argv.includes("--recover")) process.stderr.write("CI helper-only revision activated\n");' \
+  >>"$source/src/service/import-helper-channel.ts"
 for version in 2 3 4 5; do
   printf '\n<!-- simulated page release %s -->\n' "$version" >>"$source/web/dist/index.html"
   build "$version"
   install_release "$version"
   [[ $(pid "$service") == "$executor_pid" && $(pid "$control") == "$control_pid" && -f "$first_executor/src/service/main.ts" && -f "$first_control/src/control/main.ts" ]]
-  [[ $(pid "$market") == "$market_pid" && -f "$first_market/src/market/main.ts" ]]
+  [[ $(pid "$market") == "$market_pid" && $(pid "$dex") == "$dex_pid" && -f "$first_market/src/market/main.ts" && -f "$first_dex/src/dex/main.ts" ]]
   assert_page "v99.1.$version"
+  if [[ $version == 2 ]]; then
+    # current contains the new helper while the pinned executor still submits and reads the same files.
+    grep -Fq 'CI helper-only revision' "$app/current/src/service/import-helper-channel.ts"
+    if grep -Fq 'CI helper-only revision' "$first_executor/src/service/import-helper-channel.ts"; then
+      echo 'The executor unexpectedly picked up the helper-only revision' >&2; exit 1
+    fi
+    page_import '{"action":"preview"}' preview
+    journalctl --sync
+    journalctl -q -u "$service-import.service" --no-pager -o cat | grep -Fxq 'CI helper-only revision activated'
+    [[ $(pid "$service") == "$executor_pid" && $(pid "$control") == "$control_pid" && $(pid "$market") == "$market_pid" && $(pid "$dex") == "$dex_pid" ]]
+  fi
 done
 fi
 

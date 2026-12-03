@@ -117,23 +117,23 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
 
 function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean; onChanged: () => void }) {
   const dialog = useDialogGuard();
-  const [draft, setDraft] = useState<AdlDraft | null>(null);
+  const [draft, setDraft] = useState<{ values: AdlDraft; pairVersion: AdlPairView['pairVersion'] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<Message>(null);
-  const input = draft ?? { autoReduce: pair.config.autoReduce, batchNotional: pair.config.batchNotional };
-  const edit = (next: AdlDraft) => { setDraft(next); setMessage(null); };
+  const input = draft?.values ?? { autoReduce: pair.config.autoReduce, batchNotional: pair.config.batchNotional };
+  const expectedPair = draft ? draft.pairVersion : pair.pairVersion;
+  const edit = (values: AdlDraft) => { setDraft({ values, pairVersion: expectedPair }); setMessage(null); };
   const save = async () => {
     let body: AdlConfig;
     try { body = parseAdlConfig({ autoReduce: input.autoReduce, batchNotional: input.batchNotional.trim() }); }
     catch (error) { setMessage({ tone: 'err', text: errorText(error) }); return; }
     const stopOnly = pair.config.autoReduce && !body.autoReduce && body.batchNotional === pair.config.batchNotional;
-    const expectedPair = pair.pairVersion;
-    if (stopOnly && !expectedPair) { setMessage({ tone: 'err', text: PAIR_VERSION_MISSING }); return; }
+    if (!expectedPair) { setMessage({ tone: 'err', text: PAIR_VERSION_MISSING }); return; }
     setBusy(true);
     try {
       const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}${stopOnly ? ':stop' : ''}`, label: stopOnly ? '关闭 ADL 自动减仓' : '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
-        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, ...body, ...(stopOnly ? { stopOnly: true, expectedPair } : {}) });
-        if (result?.pairId !== pair.pairId || (stopOnly && result.pairVersion !== expectedPair) || !result.config) throw new Error('应答缺少原 ADL 设置');
+        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, expectedPair, ...body, ...(stopOnly ? { stopOnly: true } : {}) });
+        if (result?.pairId !== pair.pairId || result.pairVersion !== expectedPair || !result.config) throw new Error('应答缺少原 ADL 设置');
         return result;
       }, {
         allowUnstoredStop: stopOnly,

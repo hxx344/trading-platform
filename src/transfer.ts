@@ -171,6 +171,15 @@ export function asterPairVersion(pair: PairRecord): string | null {
 export function expectedAsterPair(value: unknown): string | undefined {
   return value === undefined ? undefined : text(value, '配对版本', PAIR_VERSION);
 }
+export function assertAsterPairVersion(pair: PairRecord, expected: string | undefined, replaying = false): void {
+  if (expected === undefined || asterPairVersion(pair) === expected) return;
+  if (replaying) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
+  reject('pair_changed', '配对账户已变化，请刷新后再操作', 409);
+}
+export function asterPairCommandIdentity(pair: PairRecord): string | undefined {
+  const version = asterPairVersion(pair);
+  return version ? 'v1:' + version : undefined;
+}
 
 const isCandidate = (row: TransferReceipt, role: Role, amount: string): boolean =>
   row.asset === TRANSFER_ASSET && row.type === 'transfer' && row.direction === (role === 'source' ? 'out' : 'in') && cmp(row.amount, amount) === 0;
@@ -311,6 +320,18 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
   }
   /** Runs inside the lease transaction of a takeover. */
   function recover(): void {
+    // v0.166.2 keeps unknown JSON fields when it registers a different pair. Invalidate the previous nonce there as well.
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS transfer_pair_invalidate_version AFTER UPDATE OF json ON transfer_pairs
+        WHEN CASE WHEN json_valid(OLD.json) AND json_valid(NEW.json) THEN
+          json_extract(OLD.json, '$.identity') IS NOT json_extract(NEW.json, '$.identity')
+          AND json_type(NEW.json, '$.versionNonce')='text'
+          AND json_extract(OLD.json, '$.versionNonce') IS json_extract(NEW.json, '$.versionNonce')
+        ELSE 0 END
+      BEGIN
+        UPDATE transfer_pairs SET json=json_remove(NEW.json, '$.versionNonce') WHERE id=NEW.id;
+      END;
+    `);
     for (const pair of listPairs().pairs) {
       if (typeof pair.identity !== 'string' || asterPairVersion(pair)) continue;
       pair.versionNonce = randomUUID();
@@ -727,15 +748,12 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     const expectedPair = expectedAsterPair(raw.expectedPair);
     const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled, expectedPair });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
+    const requireTarget = (replaying: boolean) => {
+      const current = requirePair(pairId);
+      assertAsterPairVersion(current, expectedPair, replaying);
+      return current;
+    };
     if (!enabled) {
-      const requireTarget = (replaying: boolean) => {
-        const current = requirePair(pairId);
-        if (expectedPair !== undefined && asterPairVersion(current) !== expectedPair) {
-          if (replaying) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
-          reject('pair_changed', '配对账户已变化，请刷新后再停用', 409);
-        }
-        return current;
-      };
       // The original switchRequest binds status to this pair until the switch changes.
       return applyStopCommand(db, write, command, () => {
         const current = requireTarget(false);
@@ -749,9 +767,10 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     // Reserve the request before awaiting the venue. A retry of a superseded enable must not start a new enable,
     // including after a restart. The current pending request may retry its checks if the first read failed.
     const pair = write(() => {
-      const existing = replayedCommand(db, requestId, kind, payload, session), current = requirePair(pairId);
+      const existing = replayedCommand(db, requestId, kind, payload, session);
+      const current = requireTarget(!!existing);
       if (existing) return current;
-      recordCommand(db, { ...command, pairIdentity: current.identity });
+      recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(current) });
       current.switchRequest = { id: requestId, checking: true };
       savePair(current);
       return current;
@@ -762,7 +781,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     await verifyOwnership(pair);
     await enableGuard?.(pair);
     return write(() => {
-      const current = requirePair(pairId);
+      const current = requireTarget(false);
       if (current.identity !== pair.identity) reject('pair_changed', '配对账户已变化，请重新启用', 409);
       if (current.switchRequest?.id !== requestId) return reject('pair_switch_changed', '配对开关已有更新的操作，本次启用已取消', 409);
       if (!current.switchRequest.checking) return pairView(current);
@@ -808,7 +827,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
         return { refusal };
       }
       configGuard?.(pairId, config, listPairs().pairs);
-      recordCommand(db, { ...command, pairIdentity: expectedPair === undefined ? current.identity : 'v1:' + expectedPair });
+      recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(current) });
       const before = current.config;
       if (JSON.stringify(before) !== JSON.stringify(config)) {
         current.config = config;
@@ -846,8 +865,8 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
       const pair = readPair(id);
       if (!pair) return;
       if (identity?.startsWith('v1:')) {
-        if (asterPairVersion(pair) !== identity.slice(3)) return;
-      } else if (identity !== null ? pair.identity !== identity : !switchRequestId || pair.switchRequest?.id !== switchRequestId) return;
+        if (asterPairCommandIdentity(pair) !== identity) return;
+      } else if ((identity !== null && pair.identity !== identity) || !switchRequestId || pair.switchRequest?.id !== switchRequestId) return;
       const currentSwitch = pair.switchRequest;
       const phase = !switchRequestId ? undefined : currentSwitch?.id !== switchRequestId ? 'superseded'
         : currentSwitch.checking ? 'checking' : 'applied';

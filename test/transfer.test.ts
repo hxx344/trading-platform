@@ -582,6 +582,26 @@ test('开关：停用后不新发，未结清的划转照常结算；重放旧�
   assert.deepEqual([last(h).state, last(h).amount], ['confirmed', '50']);
 }));
 
+test('v1 启用：归属查询期间配对换走再换回，旧启用不能落到新代次', () => withHarness(async h => {
+  const { pairVersion: expectedPair } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const body = { pairId: PAIR, enabled: true, requestId: randomUUID(), expectedPair };
+  const reads = h.aster.calls['sub-accounts'];
+  h.aster.inject({ operation: 'sub-accounts', mode: 'hang' });
+  const enabling = h.ex.setTransferEnabled(body, SESSION);
+  await waitFor(() => h.aster.calls['sub-accounts'] > reads, '启用正在核对归属');
+  h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: THIRD });
+  const current = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  assert.notEqual(current.pairVersion, expectedPair);
+  h.aster.releaseHung();
+  await assert.rejects(enabling, code('pair_changed'));
+  assert.equal(pairOf(h).enabled, false);
+  await assert.rejects(h.ex.setTransferEnabled(body, SESSION), code('trade_request_result_unavailable'));
+  const accepted = await h.ex.tradeRequestReaders.aster.read({ domain: 'aster', operation: 'transfer-switch', requestId: body.requestId },
+    { subject: SESSION, signal: new AbortController().signal });
+  assert.equal(accepted.state, 'accepted');
+  if (accepted.state === 'accepted') assert.deepEqual(accepted.result, { state: 'unavailable' });
+}));
+
 test('开关：评估等待归属核查时停用再启用，旧计划不落盘，也不推迟新一轮', () => withHarness(async h => {
   await start(h);
   const reads = h.aster.calls['sub-accounts'];

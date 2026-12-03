@@ -123,6 +123,70 @@ test('v0.166.2 与 v1：旧写者清理原命令后仍可查证且不能以旧�
   } finally { raw.close(); }
 });
 
+test('正式 v0.166.2 把配对从 A 换到同尾号 B 再换回 A，回升不复用旧代次', async t => {
+  const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
+  if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }
+  const legacy = await import(pathToFileURL(join(oldSource, 'src/executor.ts')).href) as typeof import('../src/executor.ts');
+  const legacyStore = await import(pathToFileURL(join(oldSource, 'src/store.ts')).href) as typeof import('../src/store.ts');
+  const h = createHarness();
+  t.after(() => h.dispose());
+  const { id: pairId, pairVersion: expectedPair, config, long } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const next = { ...config, threshold: '20' };
+  const enable = { pairId, requestId: randomUUID(), enabled: true, expectedPair };
+  const configure = { pairId, requestId: randomUUID(), expectedPair, expected: config, config: next };
+  const adl = { pairId, requestId: randomUUID(), expectedPair, autoReduce: true, batchNotional: '500' };
+  const stopAdl = { ...adl, requestId: randomUUID(), autoReduce: false, stopOnly: true };
+  await h.ex.setTransferEnabled(enable, SESSION);
+  h.ex.setTransferConfig(configure, SESSION);
+  h.ex.setAdlConfig(adl, SESSION);
+  h.ex.setAdlConfig(stopAdl, SESSION);
+  h.ex.close();
+
+  const store = legacyStore.openStore(h.file);
+  try {
+    store.db.exec('PRAGMA recursive_triggers=ON');
+    const old = legacy.createExecutor({ store, connectors: [h.binance, h.bybit], transfers: h.aster, adl: h.asterTrading, now: () => h.clock.now });
+    assert.equal(old.acquire(), true);
+    const pairRow = () => ({ ...store.db.prepare("SELECT version, json_extract(json, '$.versionNonce') AS nonce FROM transfer_pairs WHERE id=?").get(pairId)! });
+    const before = pairRow();
+    assert.equal(typeof before.nonce, 'string');
+    const adjusted = { ...next, threshold: '25' };
+    assert.deepEqual(old.setTransferConfig({ pairId, requestId: randomUUID(), expected: next, config: adjusted }, SESSION).config, adjusted);
+    assert.deepEqual(pairRow(), { version: Number(before.version) + 1, nonce: before.nonce });
+    assert.equal(old.setAdlConfig({ pairId, requestId: randomUUID(), autoReduce: true, batchNotional: '500' }, SESSION).config.autoReduce, true);
+
+    const replacement = `0x${'d'.repeat(36)}${SIM_TRANSFER_PAIR.long.slice(-4)}`;
+    assert.equal(old.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: replacement }).long, long);
+    assert.deepEqual(pairRow(), { version: Number(before.version) + 2, nonce: null });
+    assert.equal(old.registerTransferPair(SIM_TRANSFER_PAIR).long, long);
+    assert.deepEqual(pairRow(), { version: Number(before.version) + 3, nonce: null });
+    const oldEnable = { pairId, requestId: randomUUID(), enabled: true };
+    assert.equal((await old.setTransferEnabled(oldEnable, SESSION)).enabled, true);
+    assert.equal((await old.setTransferEnabled(oldEnable, SESSION)).enabled, true);
+    old.close();
+  } finally { store.close(); }
+
+  assert.equal(h.restart().acquire(), true);
+  const current = h.ex.transferPairs()[0]!;
+  assert.notEqual(current.pairVersion, expectedPair);
+  assert.equal(h.ex.adlPairs()[0]!.config.autoReduce, true);
+  for (const [operation, requestId] of [
+    ['transfer-switch', enable.requestId], ['transfer-config', configure.requestId],
+    ['adl-config', adl.requestId], ['adl-config', stopAdl.requestId],
+  ] as const) {
+    const result = await status(h, 'aster', operation, requestId);
+    assert.equal(result.state, 'accepted');
+    if (result.state === 'accepted') assert.deepEqual(result.result, { state: 'unavailable' });
+  }
+  await assert.rejects(h.ex.setTransferEnabled(enable, SESSION), { code: 'trade_request_result_unavailable' });
+  await assert.rejects(h.ex.setTransferEnabled({ ...enable, enabled: false, requestId: randomUUID() }, SESSION), { code: 'pair_changed' });
+  assert.throws(() => h.ex.setAdlConfig({ ...stopAdl, requestId: randomUUID() }, SESSION), { code: 'pair_changed' });
+  assert.throws(() => h.ex.setAdlConfig({ ...adl, requestId: randomUUID(), batchNotional: '750' }, SESSION), { code: 'pair_changed' });
+  assert.equal(h.ex.transferPairs()[0]!.enabled, true);
+  assert.deepEqual(h.ex.adlPairs()[0]!.config, { autoReduce: true, batchNotional: '500' });
+  assert.equal(h.ex.setAdlConfig({ ...adl, requestId: randomUUID(), expectedPair: current.pairVersion, batchNotional: '750' }, SESSION).config.batchNotional, '750');
+});
+
 test('正式 v0.166.2 接管：原生启动号与未清理、已归档的主命令双向隔离', async t => {
   const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
   if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }

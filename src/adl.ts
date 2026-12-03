@@ -17,7 +17,7 @@ import {
   DEFAULT_ADL_CONFIG, DIRECTION_NAMES, HEDGE_TOLERANCE_BPS, TERMINAL_ADL_ORDER, evidenceDirection, hedgeGap, parseAdlAccount, parseAdlConfig, parseAdlEvidence, parseAdlOrderReport, parseAdlRule,
   type AdlAccountSnapshot, type AdlConfig, type AdlConnector, type AdlEvidenceRow, type AdlOrderReport, type AdlOrderRequest, type AdlPositionSide, type AdlRule, type Direction,
 } from './adl-contracts.ts';
-import { asterPairVersion, expectedAsterPair, type PairRecord } from './transfer.ts';
+import { assertAsterPairVersion, asterPairCommandIdentity, asterPairVersion, expectedAsterPair, type PairRecord } from './transfer.ts';
 import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
 
 const SIDES = ['long', 'short'] as const;
@@ -58,7 +58,10 @@ interface Scan {
   nextAt: number;
   note: string | null;
 }
-export interface AdlPairRecord { pairId: string; identity: string; config: AdlConfig; installedAt: number; scans: Record<PairSide, Scan>; configRequestId?: string }
+export interface AdlPairRecord {
+  pairId: string; identity: string; config: AdlConfig; installedAt: number; scans: Record<PairSide, Scan>;
+  configRequestId?: string; configRequestPairVersion?: string;
+}
 
 /**
  * When the cumulative fill last grew (L054). `at` is the venue time of the first report that showed the current fill, so a
@@ -972,43 +975,44 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseAdlConfig({ autoReduce: raw.autoReduce, batchNotional: raw.batchNotional });
+    if (raw.stopOnly !== undefined && typeof raw.stopOnly !== 'boolean') reject('invalid_value', '应急关闭标记无效');
+    const stopOnly = raw.stopOnly === true;
+    if (stopOnly && config.autoReduce) reject('invalid_value', '应急关闭仅允许关闭自动减仓');
     const expectedPair = expectedAsterPair(raw.expectedPair);
-    const kind = 'adl-config', payload = commandDigest({ kind, pairId, config, expectedPair });
+    const kind = 'adl-config';
+    const payload = commandDigest({ kind, pairId, config, expectedPair, stopOnly: expectedPair !== undefined || stopOnly ? stopOnly : undefined });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
-    const requirePair = () => configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
-    const saveConfig = (record: AdlPairRecord) => {
+    const requireTarget = (replaying: boolean) => {
+      const pair = configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
+      assertAsterPairVersion(pair, expectedPair, replaying);
+      return pair;
+    };
+    const saveConfig = (record: AdlPairRecord, pair: PairRecord) => {
       record.config = config;
       record.configRequestId = requestId;
+      record.configRequestPairVersion = asterPairVersion(pair) ?? undefined;
       saveAdlPair(record);
       const open = openIncident(pairId);
       if (open && open.status === 'blocked') { open.retryAt = 0; saveIncident(open); }
       event(null, 'adl-config-changed', { pair: pairId, ...config, requestId });
     };
-    if (raw.stopOnly !== undefined) {
-      if (raw.stopOnly !== true || config.autoReduce) reject('invalid_value', '应急关闭仅允许关闭自动减仓');
-      const requireTarget = (replaying: boolean) => {
-        const pair = requirePair();
-        if (expectedPair !== undefined && asterPairVersion(pair) !== expectedPair) {
-          if (replaying) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
-          reject('pair_changed', '配对账户已变化，请刷新后再关闭', 409);
-        }
-        return pair;
-      };
+    if (stopOnly) {
       return applyStopCommand(db, write, command, () => {
         const pair = requireTarget(false), record = readAdlPair(pairId);
         if (!record || record.identity !== pair.identity || record.config.batchNotional !== config.batchNotional) {
           return reject('adl_config_changed', 'ADL 配对或批次金额已变化，请刷新后再关闭', 409);
         }
-        saveConfig(record);
+        saveConfig(record, pair);
         return pairView(pair, pairs());
       }, () => pairView(requireTarget(true), pairs()));
     }
     return write(() => {
-      const pair = requirePair();
-      if (!replayedCommand(db, requestId, kind, payload, session)) {
+      const prior = replayedCommand(db, requestId, kind, payload, session);
+      const pair = requireTarget(!!prior);
+      if (!prior) {
         const record = installPair(pair);
-        recordCommand(db, { ...command, pairIdentity: pair.identity });
-        saveConfig(record);
+        recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(pair) });
+        saveConfig(record, pair);
       }
       return pairView(pair, pairs());
     });
@@ -1078,9 +1082,11 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     commandPair(id: string, identity: string | null, requestId: string) {
       const pair = configurablePairs().find(item => item.id === id);
       if (!pair) return;
-      if (identity !== null) return pair.identity === identity ? pairView(pair, pairs()) : undefined;
-      const current = readAdlPair(id);
-      if (current?.identity === pair.identity && current.configRequestId === requestId) return pairView(pair, pairs());
+      if (identity?.startsWith('v1:')) return asterPairCommandIdentity(pair) === identity ? pairView(pair, pairs()) : undefined;
+      if (identity !== null && pair.identity !== identity) return;
+      const version = asterPairVersion(pair), current = readAdlPair(id);
+      if (version && current?.identity === pair.identity && current.configRequestId === requestId &&
+          current.configRequestPairVersion === version) return pairView(pair, pairs());
     },
     /** One page of a pair's incidents, newest first; next is where the following page starts, null after the oldest. */
     history(pairId: string, page: { before: PageCursor | null; limit: number }) {

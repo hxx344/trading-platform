@@ -558,10 +558,11 @@ test('HTTP v1：受理事务回滚时没有回执、任务或锁', () => withSer
 }));
 
 test('HTTP v1：ASTER 回执只认原会话、动作与配对，旧开关重放不会重新打开', () => withServer(async (base, cookie, h) => {
-  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
-  const pairId = SIM_TRANSFER_PAIR.id, requestId = randomUUID();
-  const prefix = '/api/transfer-pairs/' + pairId;
-  const enabled = await post(base, tradeRequestWritePath(`/api/transfer-pairs/${pairId}/enable`), { requestId }, { cookie });
+  const { id: pairId, pairVersion: expectedPair } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const requestId = randomUUID(), prefix = '/api/transfer-pairs/' + pairId;
+  const enable = tradeRequestWritePath(`/api/transfer-pairs/${pairId}/enable`);
+  assert.equal((await post(base, enable, { requestId }, { cookie })).status, 400);
+  const enabled = await post(base, enable, { requestId, expectedPair }, { cookie });
   assert.equal(enabled.status, 200);
   assert.equal((await jsonAs<{ enabled: boolean }>(enabled)).enabled, true);
   const disabled = await post(base, prefix + '/disable', { requestId: randomUUID() }, { cookie });
@@ -575,7 +576,7 @@ test('HTTP v1：ASTER 回执只认原会话、动作与配对，旧开关重放�
   const conflict = await post(base, prefix + '/disable', { requestId }, { cookie });
   assert.equal(conflict.status, 409);
   assert.equal((await jsonAs<{ code: string }>(conflict)).code, 'request_reused');
-  assert.equal((await jsonAs<{ enabled: boolean }>(await post(base, prefix + '/enable', { requestId }, { cookie }))).enabled, false);
+  assert.equal((await jsonAs<{ enabled: boolean }>(await post(base, enable, { requestId, expectedPair }, { cookie }))).enabled, false);
   h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: `0x${'d'.repeat(40)}` });
   const afterChange = await jsonAs<{ state: string; result: unknown }>(await requestStatus(base, 'aster', 'transfer-switch', requestId, cookie));
   assert.equal(afterChange.state, 'accepted');
@@ -586,19 +587,28 @@ test('HTTP v1：划转和 ADL 停发核对原配对版本，同编号同尾号�
   const { id: pairId, mainAccountId, long } = SIM_TRANSFER_PAIR;
   const old = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
   assert.match(old.pairVersion ?? '', /^[0-9a-f]{64}$/);
-  const transfer = `/api/transfer-pairs/${pairId}`;
   const adl = `/api/adl/pairs/${pairId}/config` as const;
+  const enable = tradeRequestWritePath(`/api/transfer-pairs/${pairId}/enable`);
   const disable = tradeRequestWritePath(`/api/transfer-pairs/${pairId}/disable`);
-  const stopAdl = tradeRequestWritePath(adl);
+  const configureAdl = tradeRequestWritePath(adl);
   const batchNotional = '500';
-  const switchOn = () => post(base, transfer + '/enable', { requestId: randomUUID() }, { cookie });
-  const adlOn = () => post(base, adl, { requestId: randomUUID(), autoReduce: true, batchNotional }, { cookie });
+  const switchOn = (expectedPair: typeof old.pairVersion) => post(base, enable, { requestId: randomUUID(), expectedPair }, { cookie });
+  const adlOn = (expectedPair?: typeof old.pairVersion) =>
+    post(base, configureAdl, { requestId: randomUUID(), expectedPair, autoReduce: true, batchNotional }, { cookie });
   const errorCode = async (answer: Response) => [answer.status, (await jsonAs<{ code: string }>(answer)).code];
-  assert.equal((await switchOn()).status, 200);
-  assert.equal((await adlOn()).status, 200);
+  assert.equal((await adlOn()).status, 400);
+  assert.equal((await post(base, adl, { requestId: randomUUID(), autoReduce: false, batchNotional }, { cookie })).status, 200);
+  assert.equal((await switchOn(old.pairVersion)).status, 200);
+  assert.equal((await adlOn(old.pairVersion)).status, 200);
   const firstSwitch = { requestId: randomUUID(), expectedPair: old.pairVersion };
   const firstAdl = { requestId: randomUUID(), expectedPair: old.pairVersion, stopOnly: true, autoReduce: false, batchNotional };
-  assert.equal((await post(base, stopAdl, firstAdl, { cookie })).status, 200);
+  assert.equal((await post(base, configureAdl, firstAdl, { cookie })).status, 200);
+  for (const stopOnly of [false, undefined]) {
+    assert.deepEqual(await errorCode(await post(base, configureAdl, { ...firstAdl, stopOnly }, { cookie })), [409, 'request_reused']);
+  }
+  const ordinary = { ...firstAdl, requestId: randomUUID(), stopOnly: false };
+  assert.equal((await post(base, configureAdl, ordinary, { cookie })).status, 200);
+  assert.deepEqual(await errorCode(await post(base, configureAdl, { ...ordinary, stopOnly: true }, { cookie })), [409, 'request_reused']);
   assert.equal((await post(base, disable, firstSwitch, { cookie })).status, 200);
 
   const replacement = `0x${'d'.repeat(36)}${long.slice(-4)}`;
@@ -608,10 +618,15 @@ test('HTTP v1：划转和 ADL 停发核对原配对版本，同编号同尾号�
   assert.deepEqual([current.mainAccountId, current.long, current.short], [old.mainAccountId, old.long, old.short]);
   assert.notEqual(current.pairVersion, old.pairVersion);
   assert.doesNotMatch(JSON.stringify(current), new RegExp(replacement));
-  assert.equal((await switchOn()).status, 200);
-  assert.equal((await adlOn()).status, 200);
+  assert.deepEqual(await errorCode(await switchOn(old.pairVersion)), [409, 'pair_changed']);
+  assert.deepEqual(await errorCode(await adlOn(old.pairVersion)), [409, 'pair_changed']);
+  assert.equal(h.ex.transferPairs()[0]!.enabled, false);
+  assert.equal((await switchOn(current.pairVersion)).status, 200);
+  assert.equal((await adlOn(current.pairVersion)).status, 200);
 
-  for (const [operation, path, body] of [['transfer-switch', disable, firstSwitch], ['adl-config', stopAdl, firstAdl]] as const) {
+  for (const [operation, path, body] of [
+    ['transfer-switch', disable, firstSwitch], ['adl-config', configureAdl, firstAdl], ['adl-config', configureAdl, ordinary],
+  ] as const) {
     assert.deepEqual(await errorCode(await post(base, path, body, { cookie })), [503, 'trade_request_result_unavailable']);
     const original = await jsonAs<{ state: string; result: unknown }>(await requestStatus(base, 'aster', operation, body.requestId, cookie));
     assert.deepEqual([original.state, original.result], ['accepted', { state: 'unavailable' }]);
@@ -623,7 +638,7 @@ test('HTTP v1：划转和 ADL 停发核对原配对版本，同编号同尾号�
   assert.equal(h.ex.transferPairs()[0]!.enabled, true);
   assert.deepEqual(h.ex.adlPairs()[0]!.config, { autoReduce: true, batchNotional });
   assert.equal(h.ex.adlPairs()[0]!.pairVersion, current.pairVersion);
-  assert.equal((await post(base, stopAdl, { ...firstAdl, requestId: randomUUID(), expectedPair: current.pairVersion }, { cookie })).status, 200);
+  assert.equal((await post(base, configureAdl, { ...firstAdl, requestId: randomUUID(), expectedPair: current.pairVersion }, { cookie })).status, 200);
   assert.deepEqual(h.ex.adlPairs()[0]!.config, { autoReduce: false, batchNotional });
   assert.equal((await post(base, disable, { ...firstSwitch, requestId: randomUUID(), expectedPair: current.pairVersion }, { cookie })).status, 200);
   assert.equal(h.ex.transferPairs()[0]!.enabled, false);

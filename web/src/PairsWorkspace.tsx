@@ -48,13 +48,13 @@ function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => voi
   const [failure, setFailure] = useState<string | null>(null);
   const toggle = async (enable: boolean) => {
     const expectedPair = pair.pairVersion;
-    if (!enable && !expectedPair) { setFailure('当前配对版本缺失，请刷新后再停用。'); return; }
+    if (!expectedPair) { setFailure('当前配对版本缺失，请刷新后再操作。'); return; }
     setBusy(true); setFailure(null);
     try {
       const action = enable ? 'enable' : 'disable';
       const answer = await tradeRequests.submit({ slot: `transfer-switch:${pair.id}:${action}`, label: enable ? '启用 ASTER 配对' : '停用 ASTER 配对', domain: 'aster', operation: 'transfer-switch' }, async requestId => {
-        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId, ...(!enable ? { expectedPair } : {}) }, { timeoutMs: 60_000 });
-        if (result?.id !== pair.id || (!enable && result.pairVersion !== expectedPair)) throw new Error('应答无法确认原配对');
+        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId, expectedPair }, { timeoutMs: 60_000 });
+        if (result?.id !== pair.id || result.pairVersion !== expectedPair) throw new Error('应答无法确认原配对');
         return result;
       }, {
         continueTransferCheck: enable, allowUnstoredStop: !enable,

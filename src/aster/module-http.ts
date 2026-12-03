@@ -42,7 +42,7 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
       } },
       { method: 'POST', path: /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/(enable|disable)$/, handle: async request => {
         const [pairId, action] = request.params;
-        const expected = request.numberedTradeWrite && action === 'disable' ? ['expectedPair'] : [];
+        const expected = request.numberedTradeWrite ? ['expectedPair'] : [];
         const body = exactKeys(await request.readJson(), ['requestId', ...expected]);
         return ok(await execution.setTransferEnabled({ pairId, enabled: action === 'enable', ...body }, session(request)));
       } },
@@ -55,9 +55,9 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
       { method: 'GET', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/incidents$/, handle: ({ params, url: { searchParams } }) =>
         ok(execution.adlHistory(params[0]!, parsePage(searchParams.get('before'), searchParams.get('limit'), ADL_PAGE_MAX, 10))) },
       { method: 'POST', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/config$/, handle: async request => {
-        const numberedOptions = request.numberedTradeWrite ? ['stopOnly', 'expectedPair'] : [];
-        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional'], numberedOptions);
-        if (body.stopOnly === true && body.expectedPair === undefined) throw new ContractError(400, 'expected_pair', '关闭自动减仓需要当前配对版本');
+        const target = request.numberedTradeWrite ? ['expectedPair'] : [];
+        const numberedOptions = request.numberedTradeWrite ? ['stopOnly'] : [];
+        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional', ...target], numberedOptions);
         return ok(execution.setAdlConfig({ pairId: request.params[0], ...body }, session(request)));
       } },
       { method: 'POST', path: /^\/api\/adl\/incidents\/([0-9a-f-]{36})\/restart$/, handle: async request => {

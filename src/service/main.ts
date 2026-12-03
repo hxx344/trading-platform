@@ -655,10 +655,14 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     hynix: hynixModule(oil && hynixViews(oil, executor, hynixBalance!)),
     goldoil: goldoilModule(oil && goldoilViews(oil, executor)),
     native: nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: variationalSession, nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
+      variational: {
+        tradingView: variationalSession.tradingView, update: variationalSession.update,
+        refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
+      },
+      nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
       markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
     }),
-    variationalSession: variationalSessionModule(variationalSession, moduleLog),
+    variationalSession: variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog),
     ...monitorModules(monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined),
     asset: assetModule(asset),
     options: optionsModule(options && {

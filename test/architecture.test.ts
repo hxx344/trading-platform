@@ -91,6 +91,16 @@ test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {
   checkBaseline(indirect, ['src/varlighter/engine.ts -> new Worker(file)']);
 });
 
+test('更新助手和安装探针可独立加载交接代码', () => {
+  for (const entry of ['src/service/update-helper.ts', 'src/control/probe.ts']) {
+    const reachable = new Set([entry]);
+    for (const file of reachable) for (const dependency of runtime.get(file) ?? []) reachable.add(dependency);
+    assert.ok(reachable.has('src/service/update-handoff.ts'), entry);
+    assert.ok(!reachable.has('src/service/update.ts'), entry);
+    if (entry === 'src/service/update-helper.ts') assert.ok(!reachable.has('src/contracts.ts'), entry);
+  }
+});
+
 test('扫描语义：声明级类型、内联类型、重导出、动态导入与跨线程入口', () => {
   const deps = readDependencies('src/core/a.ts', [
     "import type { A } from './decl.ts'; export type { A } from './decl.ts';",

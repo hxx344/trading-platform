@@ -65,7 +65,9 @@ helperOnly.add('src/dex/keys-setup.ts');
 for (const entry of readdirSync(join(root, 'src'), { recursive: true, withFileTypes: true })) {
   if (!entry.isFile() || /\.d\.(?:ts|mts|cts)$/.test(entry.name)) continue;
   const path = packagePath(join(entry.parentPath, entry.name));
-  if (path.startsWith('src/control/') || ['src/web-assets.ts', 'src/service/update.ts', 'src/service/update-types.ts'].includes(path)) control.add(path);
+  if (path.startsWith('src/control/') || [
+    'src/web-assets.ts', 'src/service/update.ts', 'src/service/update-handoff.ts', 'src/service/update-types.ts',
+  ].includes(path)) control.add(path);
   // Preserve the conservative executor default for sources whose runtime owner is unknown.
   // Engine sources nobody imports at the moment still belong to the DEX service, never to the executor.
   else if ((path.startsWith('src/varlighter/') || path.startsWith('src/dex/')) && !executor.has(path)) { if (!helperOnly.has(path)) dex.add(path); }

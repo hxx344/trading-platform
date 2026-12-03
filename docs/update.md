@@ -68,6 +68,12 @@ v0.90.0 起 DEX 价差（`varLighter`）也是独立组件：`trading-platform-d
 
 权限、迁移和交易连续性的验收记录见 [控制面与交易执行面独立更新](reviews/2026-11-18-control-execution.md)。
 
+### 在线更新交接代码（F1）
+
+控制面负责查询正式版、受理页面确认和展示进度。控制面、安装探针和 root 更新助手复用 [版本与交接代码](../src/service/update-handoff.ts)。root 助手按原系统单元入口运行，从单链接、属于控制账户的文件读取请求，校验时限、目标版本及安装脚本摘要，再按原路径写入回执。合并 TCP 模式沿用原更新入口，私有执行面通过 [回执读取器](../src/service/update-legacy.ts) 提供旧单进程升级的进度。
+
+请求文件仍为不超过 1 KiB 的 `update-request.json`，字段为 `id`、`version`、`at`，有效期为 120 秒。回执继续使用 `update-result.json`。旧版控制面和新版助手可以相互交接，回退沿用现有配置、数据和未决回执。组件归属、双向交接和回退基线见 [F1 审查记录](reviews/2026-12-03-architecture-f1.md)。
+
 ## 1. v0.51.0 单进程版本的原始方案（R3）
 
 **用户可见行为**

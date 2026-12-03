@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 import { readComponentBuild } from '../component-build.ts';
 import { CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, EXECUTION_HEADER } from '../http-public.ts';
 import { parseListenConfig } from '../service/listen-config.ts';
-import { readInstalledVersion, type InstalledVersion } from '../service/update.ts';
+import { readInstalledVersion } from '../service/update-handoff.ts';
+import type { InstalledVersion } from '../service/update-types.ts';
 
 export const PROBE_HEADER = 'x-trading-platform-probe';
 

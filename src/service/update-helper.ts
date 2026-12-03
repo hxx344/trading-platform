@@ -16,13 +16,14 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { assertNonRootOwner, takeHandoff } from './take-handoff.ts';
-export { assertNonRootOwner };
 import {
-  RELEASE_REPO, UPDATE_REQUEST_FILE, UPDATE_REQUEST_STALE_MS, UPDATE_RESULT_FILE, compareVersions, parseUpdateRequest, readInstalledVersion,
-  readUpdateResult, writeHandoff, type UpdateRequest, type UpdateResult,
-} from './update.ts';
+  RELEASE_REPO, UPDATE_REQUEST_FILE, UPDATE_REQUEST_MAX_BYTES, UPDATE_REQUEST_STALE_MS,
+  compareVersions, parseUpdateRequest, readInstalledVersion, writeHandoff,
+} from './update-handoff.ts';
+import { UPDATE_RESULT_FILE, readUpdateResult } from './update-legacy.ts';
+import type { UpdateRequest, UpdateResult } from './update-types.ts';
+export { assertNonRootOwner };
 
-const MAX_REQUEST_BYTES = 1024;
 const OUTPUT_LINES = 40;
 const LINE_CHARS = 300;
 const WRITE_EVERY_MS = 2_000;
@@ -76,7 +77,7 @@ function writeResult(dir: string, result: UpdateResult, owner: Owner): void {
 export function takeUpdateRequest(dir: string, owner: { uid: number }): UpdateRequest | { invalid: string } | null {
   const path = join(dir, UPDATE_REQUEST_FILE);
   let text: string | null;
-  try { text = takeHandoff(path, MAX_REQUEST_BYTES, owner.uid); }
+  try { text = takeHandoff(path, UPDATE_REQUEST_MAX_BYTES, owner.uid); }
   catch (error) { return { invalid: message(error) }; }
   if (text === null) return null;
   try { return parseUpdateRequest(JSON.parse(text)); }

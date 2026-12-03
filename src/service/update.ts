@@ -2,24 +2,28 @@
 // the page confirms an update it leaves one request in the update hand-off directory for the root update helper
 // (update-helper.ts, started by trading-platform-update.path), whose answer it reads back for the page. The request
 // carries a version only; the helper checks it again and runs that release's install.sh.
-import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ContractError, exactKeys } from '../contracts.ts';
 import { readBounded } from './handoff-file.ts';
-import { UUID, VERSION, isVersion, readUpdateResult, updateJob } from './update-legacy.ts';
+import { isVersion, readUpdateResult, updateJob } from './update-legacy.ts';
+import {
+  RELEASE_REPO, UPDATE_REQUEST_FIELDS, UPDATE_REQUEST_FILE, UPDATE_REQUEST_MAX_BYTES, UPDATE_REQUEST_STALE_MS,
+  compareVersions, parseUpdateRequest as parseHandoffRequest, readInstalledVersion, writeHandoff,
+} from './update-handoff.ts';
 import { anySignal } from '../any-signal.mjs';
+export {
+  RELEASE_REPO, UPDATE_REQUEST_FILE, UPDATE_REQUEST_STALE_MS,
+  compareVersions, readInstalledVersion, writeHandoff,
+} from './update-handoff.ts';
 export { UPDATE_RESULT_FILE, UPDATE_RUNNING_STALE_MS, isVersion, readUpdateResult } from './update-legacy.ts';
 import type { InstalledVersion, ReleaseInfo, UpdateRequest, UpdateView } from './update-types.ts';
 export type { InstalledVersion, ReleaseInfo, UpdatePhase, UpdateRequest, UpdateResult, UpdateView } from './update-types.ts';
 
-export const UPDATE_REQUEST_FILE = 'update-request.json';
 /** Written by install.sh once trading-platform-update.path is enabled and running; without it the page offers no update. */
 export const UPDATE_READY_FILE = '.update-helper';
-export const RELEASE_REPO = 'hxx344/trading-platform';
-/** A request nobody took within this long (helper not armed, or it failed to start) no longer blocks a new one. */
-export const UPDATE_REQUEST_STALE_MS = 120_000;
 /** The longest a rate limit stops the checks. */
 export const UPDATE_MAX_WAIT_MS = 3_600_000;
 export const UPDATE_CHECK_INTERVAL_MS = 30 * 60_000;
@@ -32,31 +36,12 @@ export const UPDATE_MANUAL_GAP_MS = 60_000;
 const UPDATE_CHECK_TIMEOUT_MS = 20_000;
 /** Backoff after failed automatic checks (not rate limits, which wait for GitHub's own reset time). */
 const BACKOFF_MS = [1, 2, 4, 8, 15].map(minutes => minutes * 60_000);
-const MAX_REQUEST_BYTES = 1024;
 const MAX_RELEASE_BYTES = 1024 * 1024;
 const MAX_NOTES = 4000;
 
-/** Orders two vX.Y.Z versions; neither may be anything else. */
-export function compareVersions(a: string, b: string): number {
-  const x = VERSION.exec(a), y = VERSION.exec(b);
-  if (!x || !y) throw new Error(`版本号无效：${!x ? a : b}`);
-  for (let i = 1; i <= 3; i++) { const d = Number(x[i]) - Number(y[i]); if (d !== 0) return Math.sign(d); }
-  return 0;
-}
-
-/** The release this process runs from: its VERSION file ("v0.49.1 <commit>"), written by deploy/package.sh. */
-export function readInstalledVersion(root = fileURLToPath(new URL('../..', import.meta.url))): InstalledVersion {
-  let text: string | null = null;
-  try { text = readFileSync(join(root, 'VERSION'), 'utf8'); } catch { /* a development checkout */ }
-  if (text !== null) {
-    const [version = '', commit] = text.split('\n')[0]!.trim().split(/\s+/);
-    if (!isVersion(version)) throw new Error(`${join(root, 'VERSION')} 里的版本号无效`);
-    return { version, commit: commit && /^[0-9a-f]{7,40}$/.test(commit) ? commit : null, packaged: true };
-  }
-  const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version?: unknown };
-  const tagged = `v${String(version)}`;
-  if (!isVersion(tagged)) throw new Error('package.json 里的版本号无效');
-  return { version: tagged, commit: null, packaged: false };
+/** Preserves ContractError for callers of the original update entry. */
+export function parseUpdateRequest(raw: unknown): UpdateRequest {
+  return parseHandoffRequest(exactKeys(raw, UPDATE_REQUEST_FIELDS));
 }
 
 /**
@@ -114,24 +99,6 @@ export function parseRelease(raw: unknown, repo = RELEASE_REPO): ReleaseInfo {
     publishedAt: published,
     url,
   };
-}
-
-export function parseUpdateRequest(raw: unknown): UpdateRequest {
-  const value = exactKeys(raw, ['id', 'version', 'at']);
-  if (typeof value.id !== 'string' || !UUID.test(value.id)) throw new Error('请求编号无效');
-  if (!isVersion(value.version)) throw new Error('目标版本无效');
-  if (typeof value.at !== 'number' || !Number.isSafeInteger(value.at)) throw new Error('请求时间无效');
-  return { id: value.id, version: value.version, at: value.at };
-}
-
-/** Writes a small file under `dir` by a private temporary name and a rename, so a reader never sees half of it. */
-export function writeHandoff(dir: string, name: string, text: string, chown?: (fd: number) => void): void {
-  const temporary = join(dir, `.${name}.${randomBytes(6).toString('hex')}.tmp`);
-  try {
-    const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try { chown?.(fd); writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-    renameSync(temporary, join(dir, name));
-  } catch (error) { rmSync(temporary, { force: true }); throw error; }
 }
 
 export type UpdateFetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -251,9 +218,9 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
       const raw = readUpdateResult(dir);
       const job = updateJob(raw, at);
       let pending: UpdateView['pending'] = null;
-      const text = readBounded(join(dir, UPDATE_REQUEST_FILE), MAX_REQUEST_BYTES);
+      const text = readBounded(join(dir, UPDATE_REQUEST_FILE), UPDATE_REQUEST_MAX_BYTES);
       if (text !== null) {
-        try { const request = parseUpdateRequest(JSON.parse(text)); pending = { ...request, stale: at - request.at > UPDATE_REQUEST_STALE_MS }; }
+        try { const request = parseHandoffRequest(JSON.parse(text)); pending = { ...request, stale: at - request.at > UPDATE_REQUEST_STALE_MS }; }
         catch { /* the helper answers a bad request itself */ }
       }
       // The helper removes the request file before its first result: this service's last request still waits until a

@@ -6,8 +6,9 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { ContractError } from '../src/contracts.ts';
 import {
-  UPDATE_READY_FILE, UPDATE_REQUEST_FILE, UPDATE_RESULT_FILE, compareVersions, createUpdates, parseRelease, readInstalledVersion, readUpdateResult,
+  UPDATE_READY_FILE, UPDATE_REQUEST_FILE, UPDATE_RESULT_FILE, compareVersions, createUpdates, parseRelease, parseUpdateRequest, readInstalledVersion, readUpdateResult,
   releaseNotes, updateReadyFile, type InstalledVersion, type UpdateFetch, type UpdateResult,
 } from '../src/service/update.ts';
 import { assertNonRootOwner, checksumOf, recoverUpdate, runUpdateHelper, takeUpdateRequest } from '../src/service/update-helper.ts';
@@ -59,6 +60,25 @@ test('在线更新：读已装版本取 VERSION 文件，没有时取 package.js
     writeFileSync(join(dir, 'VERSION'), 'garbage\n');
     assert.throws(() => readInstalledVersion(dir), /版本号无效/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('更新交接沿用旧入口的结构错误和 root 助手的回执消息', t => {
+  const dir = tempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = { uid: statSync(dir).uid };
+  const valid = { id: randomUUID(), version: 'v0.50.0', at: Date.now() };
+  const cases = [
+    [[], 'invalid_shape', '参数必须是对象'],
+    [{ ...valid, extra: true }, 'unknown_field', '不支持的字段：extra'],
+    [{ id: valid.id, at: valid.at }, 'missing_field', '缺少字段：version'],
+  ] as const;
+  for (const [request, code, message] of cases) {
+    assert.throws(() => parseUpdateRequest(request), error =>
+      error instanceof ContractError && error.status === 400 && error.code === code && error.message === message);
+    writeFileSync(join(dir, UPDATE_REQUEST_FILE), JSON.stringify(request));
+    assert.deepEqual(takeUpdateRequest(dir, owner), { invalid: message });
+  }
+  assert.deepEqual(parseUpdateRequest(valid), valid);
 });
 
 test('在线更新：检查成功后显示可更新；手动检查 60 秒内只一次；失败后退避', async () => {

@@ -23,3 +23,11 @@ Windows 原生用本机 HTTP 和本机 IPC 替身核对路由、只读权限、�
 `pnpm check` 通过。`module-routes`、`executor-modules`、`http`、`read-token`、`read-view`、`architecture` 共运行 95 项，94 项通过。唯一失败是基线已有的 POSIX `0600` 文件模式断言。已在同一 Windows Node 上用 `writeFileSync({ mode: 0o600 })` 单独复现 `stat` 返回 `0666`。待联合 Ubuntu 验证该断言及真实 systemd。
 
 新测试经本机 HTTP 确认 `PUT`、参数中的原始百分号编码、超限错误与关闭连接、会话摘要、令牌白名单和脱敏、展示读缓存、监控旧应答丢弃、SSE gzip 与断开回收，以及写入结果未知时断连。既有显式路由仍优先，新清单已经用于 Var、快讯、资金费率排行。展示型监控 POST 和监控实际 SSE 要在业务迁移后复用原回归重新验收。
+
+## 公共执行路由与装配验证
+
+- 公共执行路由拆到 `src/http-execution.ts`，固定保留 `/api/observe`、`/api/preview`、`/api/confirm`、`/api/four-leg/*` 与 `/api/jobs/*` 的宿主归属。HTTP 实测既有的会话与请求标记、大写停止和确认动作、原号重放、明确拒绝，以及业务模块同名时的宿主优先级。生产配置键、开关归属、标志与监控 scopes 由静态清单提供，过渡期间保留未迁移业务的显式分派。
+- 独审提出的四个 P2 已改并补回归。正则要求完整路径，短备选分支可以继续回溯到长分支。按清单项名推断开关时也核对配置键。SSE handler 超时后返回流描述时回复 504，订阅回调未执行。异步启动失败时实际关闭已发头的连接并发出中止信号，普通 gzip 流仍能收到首帧并在断连时清理。修后独立复核待登记。
+- Windows `pnpm check` 通过。公共 HTTP 和新模块共 21 项通过，模块装配、架构与缓存检查共 55 项通过，两组含同一组 3 项新合同测试。只读白名单和页面导航的独立定向检查共 2 项通过。四腿、控制面转发、执行套接字和运行收尾共 90 项通过，1 项 Linux 属主与权限用例按系统条件跳过。
+- 全量页面文件分组中的旧 symlink 检查在此 Windows 环境返回 EPERM，先前 POSIX `0600` 断言也留待 Ubuntu。使用本机 `globSync` 和 `shardFiles` 核实 `test/module-routes.test.ts` 被 `scripts/test.ts` 的 `test/*.test.ts` 有序清单收录，并仅进入一个八分片；无需改分片脚本。
+- 固定差异的 Codex Security 工具未能解析 Windows 链接工作树的 HEAD。项目审查以固定 Git 差异、本机验收和单独的独立审查记录为据。

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
-import { createExecutorServer, sessionCookieName } from '../src/http.ts';
+import { createExecutorServer, sessionCookieName, type ExecutorShell } from '../src/http.ts';
 import type { ModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
@@ -16,12 +16,12 @@ async function withModule(routes: Omit<ModuleHttp, 'key' | 'enabled'>, exercise:
   base: string;
   cookie: string;
   token: string;
-}) => Promise<void>): Promise<void> {
+}) => Promise<void>, shell?: ExecutorShell): Promise<void> {
   const harness = createHarness();
   const tokens = createReadTokens({ dir: harness.dir, log: () => {} });
   const server = createExecutorServer({
     executor: harness.ex, accessToken: 'module-http-login', session: SESSION, readTokens: tokens, log: () => {},
-    views: { moduleHttp: registerModuleHttp([{ key: 'fixture', enabled: () => true, ...routes }]) },
+    moduleHttp: registerModuleHttp([{ key: 'fixture', enabled: () => true, ...routes }]), shell,
   });
   try {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -45,12 +45,14 @@ test('模块路由：精确入口、原始参数、最长前缀和注册冲突',
     routes: [
       { method: 'PUT', path: '/api/example/fixed', handle: exact },
       { method: 'PUT', path: /\/api\/example\/([^/]+)/, handle: pattern },
+      { method: 'PUT', path: /\/api\/example\/command\/(set|settings)/i, handle: pattern },
     ],
     fallbacks: [{ prefix: '/api/example/', handle: fallback }, { prefix: '/api/example/nested/', handle: specific }],
   };
   const registered = registerModuleHttp([module]);
   assert.equal(registered.match('PUT', '/api/example/fixed')?.handle, exact);
   assert.deepEqual(registered.match('PUT', '/api/example/encoded%2Fpart')?.params, ['encoded%2Fpart']);
+  assert.deepEqual(registered.match('PUT', '/api/example/command/SETTINGS')?.params, ['SETTINGS']);
   assert.equal(registered.match('PUT', '/api/example/fixed/extra')?.handle, fallback);
   assert.equal(registered.match('HEAD', '/api/example/nested/fixed')?.handle, specific);
   assert.equal(registered.match('GET', '/api/examples/fixed'), undefined);
@@ -58,10 +60,14 @@ test('模块路由：精确入口、原始参数、最长前缀和注册冲突',
   assert.throws(() => registerModuleHttp([{ ...module, routes: [{ method: 'GET', path: /\/api\/example\/fixed/y, handle: exact }] }]), /不能使用 g 或 y/);
   assert.throws(() => registerModuleHttp([{ ...module, fallbacks: [...module.fallbacks!, module.fallbacks![0]!] }]), /重复的模块路由前缀/);
 
-  const descriptor = { configKey: 'options', switchKey: 'options', busy: () => ['仍有委托'] } as const;
-  assert.deepEqual(assembleExecutorModules({ optionsApi: descriptor }).probes.options?.(), ['仍有委托']);
-  assert.throws(() => assembleExecutorModules({ first: descriptor, second: descriptor }), /重复的模块开关/);
+  const descriptor = { configKey: 'options', switchKey: 'options', shell: { key: 'options' }, busy: () => ['仍有委托'] } as const;
+  const modules = assembleExecutorModules({ optionsApi: descriptor, observer: { shell: { key: 'varScreener', enabled: () => undefined } } });
+  assert.deepEqual(modules.probes.options?.(), ['仍有委托']);
+  assert.deepEqual(modules.shell(), { modules: { options: true }, monitor: null });
+  assert.throws(() => assembleExecutorModules({ first: descriptor, second: { shell: descriptor.shell } }), /重复的模块页面标志/);
+  assert.throws(() => assembleExecutorModules({ first: descriptor, second: { ...descriptor, shell: undefined } }), /重复的模块开关/);
   assert.throws(() => assembleExecutorModules({ first: { ...descriptor, configKey: 'oil' } }), /模块配置和开关键不一致/);
+  assert.throws(() => assembleExecutorModules({ options: { configKey: 'ondo', busy: () => [] } }), /模块配置和开关键不一致：options/);
 });
 
 test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名单且应答脱敏', { timeout: 15_000 }, async () => {
@@ -76,6 +82,7 @@ test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名�
         writes++;
         return { status: 200, body: { param: request.params[0], value } };
       } },
+      { method: 'GET', path: '/api/observe', handle: () => ({ status: 200, body: 'must not shadow shared execution' }) },
       { method: 'GET', path: '/api/var-screener', handle(request) {
         reads++;
         return { status: 200, body: { access: request.access, hasSession: 'sessionId' in request, accountId: ACCOUNT } };
@@ -102,6 +109,13 @@ test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名�
     assert.equal(unmatched.status, 405);
     assert.deepEqual(await unmatched.json(), { method: 'GET' });
     assert.equal((await fetch(base + '/api/other', { headers: { cookie } })).status, 404);
+    const shared = await fetch(base + '/api/observe?venue=unknown', { headers: { cookie } });
+    assert.equal(shared.status, 400);
+    assert.deepEqual(await shared.json(), { code: 'venue', message: '交易所无效' });
+
+    const shell = await (await fetch(base + '/api/shell', { headers: { cookie } })).json() as { modules: unknown; monitor: unknown };
+    assert.deepEqual(shell.modules, { oil: false, options: false, asset: false, crossex: false, ondo: false, news: true, varlighter: false, mev: false, fundingbook: false });
+    assert.deepEqual(shell.monitor, { perpetual: { enabled: false, revision: 4 } });
 
     const first = await fetch(base + '/api/var-screener', { headers: { cookie, 'x-pa-read-cache': '1' } });
     assert.deepEqual(await first.json(), { access: 'session', hasSession: true, accountId: ACCOUNT });
@@ -119,7 +133,7 @@ test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名�
     assert.equal(body.hasSession, false);
     assert.match(body.accountId, /^acct-[a-f0-9]{8}$/);
     assert.equal(reads, 3);
-  });
+  }, () => ({ modules: { news: true }, monitor: { perpetual: { enabled: false, revision: 4 } } }));
 });
 
 test('模块 HTTP：仅在应答前复核有效性，保留 SSE gzip、关闭通知和结果未知断连', { timeout: 15_000 }, async () => {
@@ -127,6 +141,10 @@ test('模块 HTTP：仅在应答前复核有效性，保留 SSE gzip、关闭通
   let wake!: () => void;
   let release!: () => void;
   let onClose!: () => void;
+  let failStart!: () => void;
+  let onFailedClose!: () => void;
+  const failedStart = new Promise<void>(resolve => { failStart = resolve; });
+  const failedClosed = new Promise<void>(resolve => { onFailedClose = resolve; });
   const entered = new Promise<void>(resolve => { wake = resolve; });
   const pending = new Promise<void>(resolve => { release = resolve; });
   const closed = new Promise<void>(resolve => { onClose = resolve; });
@@ -149,6 +167,18 @@ test('模块 HTTP：仅在应答前复核有效性，保留 SSE gzip、关闭通
           stream.write('data: {"ready":true}\n\n');
         } };
       } },
+      { method: 'GET', path: '/api/example/failing-stream', handle() {
+        return { kind: 'sse', async start(stream) {
+          stream.signal.addEventListener('abort', onFailedClose, { once: true });
+          stream.write('data: ready\n\n');
+          await failedStart;
+          throw new Error('fixture start failed');
+        } };
+      } },
+      { method: 'GET', path: '/api/example/late-stream', timeoutMs: 10, async handle({ signal }) {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { kind: 'sse', start() { opened++; } };
+      } },
       { method: 'POST', path: '/api/example/unknown', async handle(request) {
         await request.readJson();
         sent++;
@@ -165,6 +195,9 @@ test('模块 HTTP：仅在应答前复核有效性，保留 SSE gzip、关闭通
     assert.deepEqual(await stale.json(), { code: 'monitor_changed' });
     assert.equal((await fetch(base + '/api/example/stream', { headers: { authorization: 'Bearer ' + token } })).status, 403);
     assert.equal((await fetch(base + '/api/example/stream?paused', { headers: { cookie } })).status, 423);
+    const timedOut = await fetch(base + '/api/example/late-stream', { headers: { cookie } });
+    assert.equal(timedOut.status, 504);
+    assert.deepEqual(await timedOut.json(), { code: 'timeout', message: '事件流启动超时' });
     assert.equal(opened, 0);
     const stream = await fetch(base + '/api/example/stream', { headers: { cookie, 'accept-encoding': 'gzip' } });
     assert.equal(stream.headers.get('content-type'), 'text/event-stream; charset=utf-8');
@@ -182,6 +215,11 @@ test('模块 HTTP：仅在应答前复核有效性，保留 SSE gzip、关闭通
     await reader.cancel();
     await closed;
     assert.equal(opened, 1);
+    const failing = await fetch(base + '/api/example/failing-stream', { headers: { cookie, 'accept-encoding': 'identity' } });
+    assert.equal(failing.status, 200);
+    failStart();
+    await assert.rejects(failing.text(), TypeError);
+    await failedClosed;
     await assert.rejects(fetch(base + '/api/example/unknown', {
       method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}',
     }), TypeError);

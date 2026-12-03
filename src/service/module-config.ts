@@ -12,6 +12,7 @@ export const MODULE_CONFIG = [
   { key: 'varLighter', kind: 'flag', description: 'Var/Lighter 价差' },
 ] as const;
 
+export type ModuleConfigKey = (typeof MODULE_CONFIG)[number]['key'];
 export const MODULE_KEYS = MODULE_CONFIG.filter(module => module.kind !== 'flag').map(module => module.key);
 export const MODULE_FLAGS = MODULE_CONFIG.filter(module => module.kind === 'flag');
 export const PARKABLE_MODULES = MODULE_CONFIG.filter(module => module.kind === 'parkable').map(module => module.key);

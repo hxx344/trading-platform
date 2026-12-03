@@ -22,6 +22,7 @@ import { AsterTradingConnector } from '../aster/trading.ts';
 import { createAsterDepthStream } from '../aster/depth-stream.ts';
 import { createAsterUnwind } from '../aster/unwind.ts';
 import type { WebApp } from '../web-assets.ts';
+import { monitorScopes } from '../shell-view.ts';
 import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { moduleStates, SWITCH_LABELS, type Json, type ModuleState } from './module-switch.ts';
@@ -621,13 +622,16 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
+  const monitorPage = monitor ? monitorViews(monitor) : undefined;
   const moduleManifest = {
     oil: oil ? {
+      configKey: 'oil', switchKey: 'oil', shell: { key: 'oil' },
       views: { oil: oilViews(oil, executor, oilRules, oilPnl), hynix: hynixViews(oil, executor, hynixBalance!), goldoil: goldoilViews(oil, executor) },
       run: context => oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')),
       busy: () => oilSwitchBlockers(executor, store.db, oilRules),
     } : undefined,
     native: {
+      shell: { key: 'nativeSpread', enabled: () => executor.nativeConfigured() || undefined },
       views: {
         nativeSpread: {
           varSession: {
@@ -659,26 +663,31 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       }),
       beginStop: () => variationalSession.stop(),
     },
-    monitor: monitor ? {
-      views: { monitor: monitorViews(monitor) },
+    monitor: monitor && monitorPage ? {
+      configKey: 'monitor', switchKey: 'monitor',
+      shell: { monitor: () => monitorScopes(monitorPage.state()) },
+      views: { monitor: monitorPage },
       http: monitor.perpetual ? fundingRankingHttp(marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined) : undefined,
       run: context => monitorLoops(monitor, context),
       beginStop: () => stopMonitor(monitor),
     } : undefined,
-    asset: asset ? { views: { asset } } : undefined,
+    asset: asset ? { configKey: 'asset', switchKey: 'asset', shell: { key: 'asset' }, views: { asset } } : undefined,
     options: options ? {
+      configKey: 'options', switchKey: 'options', shell: { key: 'options' },
       views: { options: options.views },
       run: context => options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) }),
       busy: () => optionsSwitchBlockers(options),
       beginStop: () => options.abort(),
     } : undefined,
     crossex: crossex ? {
+      configKey: 'crossex', switchKey: 'crossex', shell: { key: 'crossex' },
       views: { crossex: crossex.views },
       run: context => crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) }),
       busy: () => crossexSwitchBlockers(crossex),
       beginStop: () => crossex.abort(),
     } : undefined,
     ondo: ondo ? {
+      configKey: 'ondo', switchKey: 'ondo', shell: { key: 'ondo' },
       views: { ondo: ondo.views },
       // Samples reward markets and withdraws live quotes inside the drain.
       run: context => ondo.loop(context),
@@ -686,6 +695,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     } : undefined,
     ...observers,
     dex: dex ? {
+      configKey: 'varLighter', shell: { key: 'varlighter' },
       views: { varlighter: dex.forward },
       async run(context) {
         try {
@@ -697,8 +707,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         } finally { dex.close(); }
       },
     } : undefined,
-    mev: { views: { mev: mev.views }, run: context => mev.loop(context), beginStop: () => mev.shutdown() },
-    fundingbook: { views: { fundingbook: fundingbook.views }, run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
+    mev: { configKey: 'mev', shell: { key: 'mev' }, views: { mev: mev.views }, run: context => mev.loop(context), beginStop: () => mev.shutdown() },
+    fundingbook: { shell: { key: 'fundingbook' }, views: { fundingbook: fundingbook.views }, run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
     asterUnwind: { views: { asterUnwind: asterUnwind.views }, run: context => asterUnwind.loop(context), beginStop: () => asterUnwind.beginStop() },
   } satisfies Parameters<typeof assembleExecutorModules>[0];
   let boundModules: ReturnType<typeof assembleExecutorModules>;
@@ -710,6 +720,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   }
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
+    moduleHttp: boundModules.http,
+    shell: boundModules.shell,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
     views: {
       host: async () => ({ ...await host.read(), connections: health.connections(watch?.status() ?? null) }),

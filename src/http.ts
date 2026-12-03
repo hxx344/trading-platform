@@ -7,7 +7,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ContractError, TRANSFER_CONFIG_KEYS, UUID, VENUES, exactKeys, parsePage, type Venue } from './contracts.ts';
+import { ContractError, TRANSFER_CONFIG_KEYS, UUID, exactKeys, parsePage } from './contracts.ts';
 import { NATIVE_SYMBOLS } from './live/native-symbols.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS } from './dual-leg/native-portfolio.ts';
 import type { Executor } from './executor.ts';
@@ -33,8 +33,8 @@ import type { OndoViews } from './service/ondo.ts';
 import { DexOutcomeUnknown } from './dex/ipc.ts';
 import type { DexForward } from './service/dex.ts';
 import type { MevViews } from './service/mev.ts';
-import type { ModuleJsonReply, ModuleRequest } from './module-routes.ts';
-import type { RegisteredModuleHttp } from './service/module-routes.ts';
+import { registerModuleHttp, type ModuleJsonReply, type ModuleRequest, type RegisteredModuleHttp, type RegisteredModuleRoute } from './module-routes.ts';
+import { executionHttp } from './http-execution.ts';
 import type { FundingBookViews } from './service/fundingbook.ts';
 import type { UnwindViews } from './aster/unwind.ts';
 import { AssetConflict } from './asset/sync-lock.ts';
@@ -45,8 +45,9 @@ import { fillsQueryMarket } from './asset/fills-service.ts';
 
 export { sessionCookieName } from './http-public.ts';
 
+export type ExecutorShell = () => { modules: Partial<ShellView['modules']>; monitor: ShellView['monitor'] };
+
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
-const UUID_PATH = /^\/api\/jobs\/([0-9a-f-]{36})(?:\/(stop|acknowledge|adopt-strategy|confirm-not-created|release-strategy))?$/i;
 
 const PAIR_PATH = /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/(enable|disable)$/;
 const PAIR_CONFIG_PATH = /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/config$/;
@@ -243,6 +244,8 @@ export interface HttpOptions {
   app?: WebApp;
   imports?: ImportChannel;
   views?: ServiceViews;
+  moduleHttp?: RegisteredModuleHttp;
+  shell?: ExecutorShell;
   /** The login password's digest; without one only the access token logs in. */
   password?: PasswordHash;
   /** The address listened on besides loopback, as written in a URL (an IPv6 one in brackets); accepted in Host. */
@@ -304,10 +307,11 @@ function addressFailures(make: () => LoginThrottle) {
 const sameSecret = (given: string, expected: string): boolean =>
   timingSafeEqual(createHash('sha256').update(given).digest(), createHash('sha256').update(expected).digest());
 
-export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
+export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp = views?.moduleHttp, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
   if (!accessToken) throw new Error('需要访问令牌');
   if (session !== undefined && sameSecret(session, accessToken)) throw new Error('会话值不能与访问令牌相同');
   const sessions = given ?? openSessionStore({ seed: session === undefined ? [] : [session] });
+  const commonExecution = registerModuleHttp([executionHttp(executor)]);
   // The executor records which session asked for each command; it gets a digest, so the stored rows never hold the cookie.
   const requestSessions = new WeakMap<IncomingMessage, { value: string; session: SessionInfo }>();
   const sessionId = (request: IncomingMessage): string => {
@@ -633,14 +637,60 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     return serve(request, response, url, kind);
   }
 
+  async function serveModule(request: IncomingMessage, response: ServerResponse, url: URL, method: string, moduleRoute: RegisteredModuleRoute): Promise<void> {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    response.once('close', cancel);
+    let streaming = false;
+    const timer = moduleRoute.timeoutMs === undefined ? undefined : setTimeout(() => {
+      cancel();
+      if (streaming) response.destroy();
+    }, moduleRoute.timeoutMs).unref();
+    const token = tokenAnswers.has(response);
+    let parsed: Promise<unknown> | undefined;
+    try {
+      const context: ModuleRequest = {
+        url, method, params: moduleRoute.params, signal: controller.signal,
+        ...(token ? { access: 'read-token' } : { access: 'session', sessionId: sessionId(request) }),
+        readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
+          if (!token && method === 'POST') negotiate(request, response, url, body);
+          return body;
+        }),
+        guardReply: check => { moduleReplyGuards.set(response, check); },
+      };
+      const reply = await moduleRoute.handle(context);
+      if (response.destroyed) return;
+      if (reply.kind === 'disconnect') { response.destroy(); return; }
+      if (reply.kind === 'sse') {
+        if (token || method !== 'GET') return send(response, 403, { code: 'read_only', message: '事件流须通过页面会话读取' });
+        if (controller.signal.aborted) return send(response, 504, { code: 'timeout', message: '事件流启动超时' });
+        const refusal = checkReply(response, 200);
+        if (refusal) return send(response, refusal.status, refusal.body, {}, false);
+        streaming = true;
+        await reply.start(openModuleSse(request, response, controller.signal));
+        return;
+      }
+      send(response, reply.status, reply.body);
+    } finally {
+      clearTimeout(timer);
+      if (!streaming) response.off('close', cancel);
+    }
+  }
+
   /** The routes behind the session (or the read-only token's whitelist), once the caller is let in. */
   async function serve(request: IncomingMessage, response: ServerResponse, url: URL, kind: ReturnType<typeof controlRoute>): Promise<void> {
+    const method = request.method ?? '';
+    const commonRoute = commonExecution.match(method, url.pathname);
+    if (commonRoute) return serveModule(request, response, url, method, commonRoute);
     if (request.method === 'GET' && url.pathname === '/api/shell') {
+      const mounted = shell?.();
+      const defaults = { oil: false, options: false, asset: false, crossex: false, ondo: false, news: false, varlighter: false, mev: false, fundingbook: false };
       return send(response, 200, {
         generation: executor.generation, retired: executor.retired, transport: executor.environment === 'mainnet' ? 'live' : 'simulated',
-        modules: { ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), ...(views?.moduleHttp?.enabled('varScreener') ? { varScreener: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
-          crossex: !!views?.crossex, ondo: !!views?.ondo, news: views?.moduleHttp?.enabled('news') ?? false, varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook },
-        monitor: monitorScopes(views?.monitor?.state()),
+        modules: mounted ? { ...defaults, ...mounted.modules } : {
+          ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), ...(moduleHttp?.enabled('varScreener') ? { varScreener: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
+          crossex: !!views?.crossex, ondo: !!views?.ondo, news: moduleHttp?.enabled('news') ?? false, varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook },
+        monitor: mounted ? mounted.monitor : monitorScopes(views?.monitor?.state()),
       } satisfies ShellView);
     }
     if (request.method === 'GET' && url.pathname === '/api/state') {
@@ -1186,11 +1236,6 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       path: url.pathname, kind, request, response, imports, update: views?.update, privateSocket,
       token: tokenAnswers.has(response), send, handOff,
     })) return;
-    if (request.method === 'GET' && url.pathname === '/api/observe') {
-      const venue = url.searchParams.get('venue') ?? '', symbol = url.searchParams.get('symbol') ?? '';
-      if (!(VENUES as readonly string[]).includes(venue)) return send(response, 400, { code: 'venue', message: '交易所无效' });
-      return send(response, 200, await executor.observe(venue as Venue, symbol));
-    }
     if (request.method === 'GET' && url.pathname === '/api/native-spread/var-session') {
       if (!views?.nativeSpread?.varSession) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' });
       return send(response, 200, views.nativeSpread.varSession.view());
@@ -1243,11 +1288,6 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (typeof body.id !== 'string' || !UUID.test(body.id) || typeof body.requestId !== 'string' || !UUID.test(body.requestId)) throw new ContractError(400, 'native_rule', '规则或请求编号无效');
       return send(response, 200, executor.stopNative(body.id));
     }
-    if (request.method === 'POST' && url.pathname === '/api/preview') return send(response, 200, executor.publicPreview(await executor.preview(await readJson(request), sessionId(request))));
-    if (request.method === 'POST' && url.pathname === '/api/confirm') return send(response, 200, executor.confirm(await readJson(request), sessionId(request)));
-    // Four legs (docs/oil.md 11.3): one preview of both venues' plans, one confirm that creates both jobs or neither.
-    if (request.method === 'POST' && url.pathname === '/api/four-leg/preview') return send(response, 200, executor.publicFourLegPreview(await executor.previewFourLeg(await readJson(request), sessionId(request))));
-    if (request.method === 'POST' && url.pathname === '/api/four-leg/confirm') return send(response, 200, executor.confirmFourLeg(await readJson(request), sessionId(request)));
     const pair = request.method === 'POST' ? PAIR_PATH.exec(url.pathname) : null;
     if (pair) {
       const body = exactKeys(await readJson(request), ['requestId']);
@@ -1269,66 +1309,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const body = exactKeys(await readJson(request), ['requestId']);
       return send(response, 200, executor.restartAdl({ incidentId: adlRestart[1], requestId: body.requestId }, sessionId(request)));
     }
-    const match = UUID_PATH.exec(url.pathname);
-    // The path match is case-insensitive, so the action is compared lowercased; otherwise /STOP would fall through to acknowledge.
-    const action = match?.[2]?.toLowerCase();
-    if (match && request.method === 'GET' && !action) return send(response, 200, executor.jobView(match[1]));
-    if (match && request.method === 'POST' && action === 'adopt-strategy') {
-      const body = exactKeys(await readJson(request), ['requestId', 'strategyId']);
-      return send(response, 200, await executor.adoptStrategy({ jobId: match[1], requestId: body.requestId, strategyId: body.strategyId }, sessionId(request)));
-    }
-    if (match && request.method === 'POST' && action === 'confirm-not-created') {
-      const body = exactKeys(await readJson(request), ['requestId']);
-      return send(response, 200, await executor.confirmNotCreated({ jobId: match[1], requestId: body.requestId }, sessionId(request)));
-    }
-    if (match && request.method === 'POST' && action === 'release-strategy') {
-      const body = exactKeys(await readJson(request), ['requestId'], ['acknowledgeRisk']);
-      return send(response, 200, executor.releaseStrategy({ jobId: match[1], requestId: body.requestId, acknowledgeRisk: body.acknowledgeRisk }, sessionId(request)));
-    }
-    if (match && request.method === 'POST' && (action === 'stop' || action === 'acknowledge')) {
-      const body = await readJson(request) as { requestId?: unknown } | null;
-      const requestId = typeof body?.requestId === 'string' ? body.requestId : '';
-      return send(response, 200, action === 'stop' ? executor.requestStop(match[1], requestId, sessionId(request)) : executor.acknowledge(match[1], requestId, sessionId(request)));
-    }
     // Existing explicit API branches keep their precedence during the migration.
-    const method = request.method ?? '';
-    const moduleRoute = views?.moduleHttp?.match(method, url.pathname);
+    const moduleRoute = moduleHttp?.match(method, url.pathname);
     if (moduleRoute) {
       if (configuredMarket && method === 'GET') monitorReads.set(response, configuredMarket);
-      const controller = new AbortController();
-      const cancel = () => controller.abort();
-      response.once('close', cancel);
-      const timer = moduleRoute.timeoutMs === undefined ? undefined : setTimeout(cancel, moduleRoute.timeoutMs).unref();
-      const token = tokenAnswers.has(response);
-      let parsed: Promise<unknown> | undefined;
-      let streaming = false;
-      try {
-        const context: ModuleRequest = {
-          url, method, params: moduleRoute.params, signal: controller.signal,
-          ...(token ? { access: 'read-token' } : { access: 'session', sessionId: sessionId(request) }),
-          readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
-            if (!token && method === 'POST') negotiate(request, response, url, body);
-            return body;
-          }),
-          guardReply: check => { moduleReplyGuards.set(response, check); },
-        };
-        const reply = await moduleRoute.handle(context);
-        if (response.destroyed) return;
-        if (reply.kind === 'disconnect') { response.destroy(); return; }
-        if (reply.kind === 'sse') {
-          if (token || method !== 'GET') return send(response, 403, { code: 'read_only', message: '事件流须通过页面会话读取' });
-          const refusal = checkReply(response, 200);
-          if (refusal) return send(response, refusal.status, refusal.body, {}, false);
-          streaming = true;
-          reply.start(openModuleSse(request, response, controller.signal));
-          return;
-        }
-        send(response, reply.status, reply.body);
-      } finally {
-        clearTimeout(timer);
-        if (!streaming) response.off('close', cancel);
-      }
-      return;
+      return serveModule(request, response, url, method, moduleRoute);
     }
     return send(response, 404, { code: 'not_found', message: '不存在' });
   }

@@ -105,7 +105,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
   try {
     const token = await s.generate();
     // Every /api path literal the routes know, and the dynamic ones by example: each is either on the list or refused.
-    const source = readFileSync(new URL('../src/http.ts', import.meta.url), 'utf8');
+    const sources = ['../src/http.ts', '../src/http-execution.ts'];
+    const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];
     const dynamic = ['/api/transfer-pairs/xau/balances', '/api/jobs/00000000-0000-4000-8000-000000000000', '/api/monitor/oil/exchanges/gate', '/api/monitor/oil/exchanges/gate/funding-history',
       '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/depth', '/api/crossex/instruments', '/api/crossex/market',

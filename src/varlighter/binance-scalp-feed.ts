@@ -5,6 +5,7 @@
 // - 维护有界 120s 历史与断档区间分段，供剥头皮实时评估、候选视图及逐笔录制共享；始终使用 anySignal（L206）。
 import { anySignal } from '../any-signal.mjs';
 import { CONNECT_TIMEOUT_MS, TOP_MAX_AGE_MS, readJson, type Connect, type FetchLike, type SocketLike } from './feeds.ts';
+import { createLatencyWindow, type LatencyDist } from './latency-window.ts';
 import { BINANCE_FAPI_EXCHANGE_INFO, BINANCE_FSTREAM_WS, parseBinanceExchangeInfo } from './lead.ts';
 import { KNOWN_KINDS, type MarketSpec } from './model.ts';
 import type { TopQuote } from './recorder.ts';
@@ -23,6 +24,14 @@ const STREAM_GAP_MS = 5_000;
 const LIVE_SLACK_MS = 1_000;
 const BASE_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
+export const BINANCE_FAPI_TIME = 'https://fapi.binance.com/fapi/v1/time';
+export const SCALP_LEAD_LAG_WINDOW_MS = 5 * 60_000;
+const LAG_SAMPLES = 4096;
+/** 交易所时刻与本机相差超过这么多按脏数据丢弃，不进统计。 */
+const LAG_MAX_ABS_MS = 10 * 60_000;
+export const SCALP_LEAD_CLOCK_PROBE_MS = 60_000;
+const CLOCK_TIMEOUT_MS = 5_000;
+const CLOCK_KEEP = 10;
 const EXCLUDED_SUBTYPE_RE = /pre.?launch|pre.?market|pre.?ipo|commodit|forex|index|indices/i;
 const QUOTE_PRIORITY = (quote: string) => quote === 'USDT' ? 0 : quote === 'USDC' ? 1 : 9;
 
@@ -39,6 +48,19 @@ export interface TimedTopQuote extends TopQuote {
   at: number;
 }
 
+/**
+ * Binance 行情到达延迟（docs/dexspread.md 第 55 节）：rawMs 是本机接收时刻减消息里的交易所时刻（撮合时刻 T，没有就用事件时刻 E），
+ * 含两边时钟的偏差；clock.offsetMs 是 Binance 时钟减本机时钟（取最近几次探测里往返最短的一次，误差不超过 rttMs 的一半），
+ * adjustedMs = rawMs + offsetMs 是扣掉时钟偏差后的到达延迟。探测不到时钟时 clock、adjustedMs 为 null。
+ */
+export interface BinanceScalpFeedLag {
+  windowMs: number;
+  rawMs: LatencyDist;
+  clock: { offsetMs: number; rttMs: number; at: number } | null;
+  clockError: string | null;
+  adjustedMs: { p50: number; p90: number } | null;
+}
+
 export interface BinanceScalpFeedStatus {
   catalogAt: number | null;
   catalogOkAt: number | null;
@@ -49,6 +71,7 @@ export interface BinanceScalpFeedStatus {
   lastError: string | null;
   targetCount: number;
   subscribedCount: number;
+  lag: BinanceScalpFeedLag;
 }
 
 export interface BinanceScalpFeedOptions {
@@ -62,6 +85,7 @@ export interface BinanceScalpFeedOptions {
   log?: (line: string) => void;
   exchangeInfoUrl?: string;
   wsUrl?: string;
+  timeUrl?: string;
 }
 
 interface StreamSegment {
@@ -157,6 +181,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   const monoNow = options.monoNow ?? now;
   const exchangeInfoUrl = options.exchangeInfoUrl ?? BINANCE_FAPI_EXCHANGE_INFO;
   const wsUrl = options.wsUrl ?? BINANCE_FSTREAM_WS;
+  const timeUrl = options.timeUrl ?? BINANCE_FAPI_TIME;
 
   let started = false;
   let closed = false;
@@ -189,6 +214,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   const latestTops = new Map<string, TimedTopQuote>();
   const history = new Map<string, TimedTopQuote[]>();
   const symbolSegments = new Map<string, StreamSegment[]>();
+
+  const lagWindow = createLatencyWindow(SCALP_LEAD_LAG_WINDOW_MS, LAG_SAMPLES);
+  const clockProbes: { offsetMs: number; rttMs: number; at: number }[] = [];
+  let clockError: string | null = null;
+  let clockInFlight = false;
+  let lastClockProbeMono = -Infinity;
 
   const streamParam = (symbol: string) => `${symbol.toLowerCase()}@bookTicker`;
   const wantedSymbols = (): string[] => [...new Set(currentTargets.map(t => t.binanceSymbol))].sort();
@@ -338,6 +369,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const bid = positive(data.b), ask = positive(data.a);
       if (bid === null || ask === null || ask < bid) return;
       const top: TimedTopQuote = { bid, ask, at };
+      const exchangeAt = positive(data.T) ?? positive(data.E);
+      if (exchangeAt !== null && Math.abs(at - exchangeAt) <= LAG_MAX_ABS_MS) lagWindow.add(mono, at - exchangeAt);
       ensureSegmentOpen(sym, at);
       latestTops.set(sym, top);
       let points = history.get(sym);
@@ -422,6 +455,45 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     return inFlightCatalog;
   }
 
+  /** 读一次 Binance 服务器时间，估计两边时钟的偏差；只用于观测，失败不影响行情与发单。 */
+  async function probeClock(): Promise<void> {
+    if (clockInFlight || closed || stopSignal.aborted) return;
+    clockInFlight = true;
+    lastClockProbeMono = monoNow();
+    try {
+      const signal = anySignal([stopSignal], CLOCK_TIMEOUT_MS);
+      // 两次探测相隔一分钟，连接早已被回收；先读一次把连接建好，只给第二次计时，否则建连时间会让偏差单向偏大。
+      await readJson(fetchImpl, timeUrl, signal, 4096, {});
+      if (closed || stopSignal.aborted) return;
+      const sentMono = monoNow(), sentAt = now();
+      const raw = await readJson(fetchImpl, timeUrl, signal, 4096, {});
+      const rttMs = monoNow() - sentMono;
+      if (closed || stopSignal.aborted) return;
+      const serverTime = isRecord(raw) ? positive(raw.serverTime) : null;
+      if (serverTime === null || !(rttMs >= 0)) throw new Error('应答没有 serverTime');
+      clockProbes.push({ offsetMs: serverTime - (sentAt + rttMs / 2), rttMs, at: now() });
+      while (clockProbes.length > CLOCK_KEEP) clockProbes.shift();
+      clockError = null;
+    } catch (error) {
+      if (!closed && !stopSignal.aborted) clockError = `Binance 时间探测失败：${cleanText(error)}`;
+    } finally {
+      clockInFlight = false;
+    }
+  }
+
+  function lagStatus(): BinanceScalpFeedLag {
+    const rawMs = lagWindow.view(monoNow());
+    const best = clockProbes.reduce<{ offsetMs: number; rttMs: number; at: number } | null>((min, probe) => min === null || probe.rttMs < min.rttMs ? probe : min, null);
+    const round1 = (value: number) => Math.round(value * 10) / 10;
+    return {
+      windowMs: SCALP_LEAD_LAG_WINDOW_MS,
+      rawMs,
+      clock: best ? { offsetMs: round1(best.offsetMs), rttMs: round1(best.rttMs), at: best.at } : null,
+      clockError,
+      adjustedMs: best && rawMs.p50 !== null && rawMs.p90 !== null ? { p50: round1(rawMs.p50 + best.offsetMs), p90: round1(rawMs.p90 + best.offsetMs) } : null,
+    };
+  }
+
   function pruneHistory(at: number): void {
     const cutoff = at - HISTORY_MS;
     for (const [sym, points] of history) {
@@ -455,6 +527,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         lastKeepaliveMono = mono;
         safeSend({ method: 'LIST_SUBSCRIPTIONS', id: ++reqId });
       }
+      if (socket && connected && mono - lastClockProbeMono >= SCALP_LEAD_CLOCK_PROBE_MS) void probeClock();
     }
     syncSocket();
   }
@@ -532,6 +605,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       lastError,
       targetCount: currentTargets.length,
       subscribedCount: subscribed.size,
+      lag: lagStatus(),
     }),
   };
 }

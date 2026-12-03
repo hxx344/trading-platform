@@ -565,7 +565,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function entropyExecFor(): EntropyExecStream | null {
     if (!useEntropyExecWs) return null;
     if (!entropyExecStream) {
-      entropyExecStream = new EntropyExecStream({ connect: open, now, log });
+      entropyExecStream = new EntropyExecStream({ connect: open, now, monoNow, log });
       traderCache.delete('entropy');
       traderCache.delete('xyz');
     }
@@ -574,7 +574,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function scalpExecFor(): EntropyExecStream | null {
     if (!useEntropyExecWs) return null;
     if (!scalpExecStream) {
-      scalpExecStream = new EntropyExecStream({ connect: open, now, log });
+      scalpExecStream = new EntropyExecStream({ connect: open, now, monoNow, log });
       traderCache.delete('entropy_scalp');
     }
     return scalpExecStream;

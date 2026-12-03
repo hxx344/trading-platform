@@ -380,3 +380,9 @@
 - **只读应答体积**：真实订单记录的单条字节数，默认 `view=scalp`（15 笔、省略逐笔盘口）与带 `symbol` 时各自实际给出的笔数（`tradesTrimmedForSize` 有没有出现）。
 - **写入量**：`scalpLiveHistory` 每次平仓整份重写、`scalpLiveOpenMisses` 每次开仓零成交整份重写，订单记录变大后单次写盘耗时有没有拖慢下一次发单（看 `prepMs` 的 P90 有没有上升）。
 - **`stats` 口径**：`miss.fillableAtMs` 只按一档价格估计、不看挂单量，用它估「早到 N 毫秒能多成交多少」之前，先和真实成交率对一遍；回测默认下单延迟（700 毫秒）等 `sendToMatchMs` 攒出分布后再校准。
+
+### v0.169.0 新增待实测（剥头皮延时观测，[dexspread.md](dexspread.md) 第 55 节）
+
+- **Binance 行情到达延迟**：`leadFeed.lag` 的 `rawMs`、`clock.offsetMs` 与 `adjustedMs` 在美股盘中与休市时段各读一次；真实 `bookTicker` 是否都带 `T`（`rawMs.n` 是否接近行情条数），`fapi/v1/time` 在服务器上是否读得到（`clockError`），`clock.rttMs` 多大（它的一半是时钟差的误差上限；每次探测先读一遍建连、只给第二遍计时，量级应与 `pingRttMs` 相近，明显偏大说明连接没有被复用）。
+- **下单连接往返**：`entropyExec.pingRttMs` 的中位与 P90，和下单测速的 `infoRttMs`（2026-11-30 至 12-03 四次为 23、39、43、123 毫秒）对比；P90 明显高于中位时再查线路与服务器位置。
+- **对发单的影响**：行情回调多了一次样本写入，升级前后对比 `prepMs` 的 P90。

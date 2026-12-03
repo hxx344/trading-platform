@@ -14,6 +14,7 @@ import type { OrderPlan } from './plan.ts';
 import type { RecordSettings, RecordStats, RecordVenue } from './recorder.ts';
 export type { RecordSettings, RecordVenue };
 import type { SignalRecord } from './tick-store.ts';
+import type { BinanceScalpFeedLag } from './binance-scalp-feed.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import type { LiveAlert, LiveBlock, LiveExecSettings, LivePosition, LiveSettings, LiveSkipStats, LiveState } from './live.ts';
@@ -953,6 +954,8 @@ export interface ScalpLiveView {
     lastError: string | null;
     targetCount: number;
     subscribedCount: number;
+    /** Binance 行情到达延迟与时钟差（第 55 节）；旧服务没有。 */
+    lag?: BinanceScalpFeedLag;
   };
   entropyExec: EntropyExecStatus | null;
   keys: LiveKeysView;

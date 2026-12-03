@@ -5,6 +5,7 @@
 // - 不使用 AbortSignal.any，每次等待显式挂/摘监听器；错误与状态全文脱敏。
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import { ENTROPY_ENDPOINTS, type Connect, type SocketLike } from './feeds.ts';
+import { createLatencyWindow, type LatencyDist } from './latency-window.ts';
 
 export interface EntropyExecStatus {
   connected: boolean;
@@ -15,6 +16,9 @@ export interface EntropyExecStatus {
   wsSendFallbacks: number;
   wsSendDisabledUntil: number | null;
   lastError: string | null;
+  /** 下单连接上 ping 到 pong 的往返毫秒（最近一小时，每 15 秒一个样本，docs/dexspread.md 第 55 节）；旧服务没有。 */
+  pingRttMs?: LatencyDist;
+  lastPingRttMs?: number | null;
 }
 
 export type EntropyWsPostResult =
@@ -27,6 +31,8 @@ export type EntropyWsPostResult =
 export interface EntropyExecOptions {
   connect: Connect;
   now?: () => number;
+  /** 量 ping 往返用的单调时钟；不给时用 now，再不给用 performance.now。 */
+  monoNow?: () => number;
   url?: string;
   log?: (line: string) => void;
 }
@@ -37,6 +43,8 @@ const CONNECT_TIMEOUT_MS = 15_000;
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
 const DEFAULT_BREAKER_MS = 5 * 60_000;
+const PING_RTT_WINDOW_MS = 60 * 60_000;
+const PING_RTT_SAMPLES = 512;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const cleanText = (text: string): string =>
@@ -54,6 +62,9 @@ export class EntropyExecStream {
   private attempt = 0;
   private connectingAt: number | null = null;
   private lastPingAt: number | null = null;
+  private pingSentMono: number | null = null;
+  private lastPingRttMs: number | null = null;
+  private readonly pingRtt = createLatencyWindow(PING_RTT_WINDOW_MS, PING_RTT_SAMPLES);
   private postId = 0;
   private readonly pending = new Map<number, PendingPost>();
   private state: EntropyExecStatus = {
@@ -76,8 +87,12 @@ export class EntropyExecStream {
     return (this.options.now ?? Date.now)();
   }
 
+  private mono(): number {
+    return (this.options.monoNow ?? this.options.now ?? (() => performance.now()))();
+  }
+
   status(): EntropyExecStatus {
-    return { ...this.state };
+    return { ...this.state, pingRttMs: this.pingRtt.view(this.mono()), lastPingRttMs: this.lastPingRttMs };
   }
 
   isReady(): boolean {
@@ -210,6 +225,7 @@ export class EntropyExecStream {
     }
     if (this.state.connected && time - (this.lastPingAt ?? 0) >= PING_MS) {
       this.lastPingAt = time;
+      this.pingSentMono = this.mono();
       this.send({ method: 'ping' });
     }
   }
@@ -221,7 +237,17 @@ export class EntropyExecStream {
     const parsed = JSON.parse(data) as unknown;
     if (!isRecord(parsed)) return;
     const channel = parsed.channel;
-    if (channel === 'pong') return;
+    if (channel === 'pong') {
+      if (this.pingSentMono !== null) {
+        const mono = this.mono(), rtt = mono - this.pingSentMono;
+        this.pingSentMono = null;
+        if (rtt >= 0) {
+          this.lastPingRttMs = Math.round(rtt * 10) / 10;
+          this.pingRtt.add(mono, rtt);
+        }
+      }
+      return;
+    }
     if (channel === 'error') {
       const msg = typeof parsed.data === 'string' ? parsed.data : JSON.stringify(parsed.data ?? '');
       this.state.lastError = cleanText(msg);
@@ -267,6 +293,7 @@ export class EntropyExecStream {
     this.state.connected = false;
     this.connectingAt = null;
     this.lastPingAt = null;
+    this.pingSentMono = null;
     if (reason) {
       this.state.lastError = cleanText(reason);
       this.state.reconnects++;

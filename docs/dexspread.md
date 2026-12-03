@@ -2112,3 +2112,42 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 新测速启动在首笔探针发出前持久化运行编号。DEX 重启会把未完成的测速记录为中止，已发探针继续按原自编号核对。测速历史恢复失败时暂停新测速，已发探针仍可从独立账本查原单或人工结清。旧版本遗留的测速回执如果缺少运行状态，只能确认原受理。回滚前按原编号、订单和持仓核对未决请求，回滚至 `v0.167.1` 时使用对应版本的页面并保留 DEX SQLite。编号功能的影响和验证见[命令审查记录](reviews/2026-12-04-arch-gaps-dex-commands.md)。
 
 剥头皮仍按第 53 节记录盘口、时延和零成交开仓单。带编号的恢复等操作若遇到待补写的零成交记录，原业务状态、待补写记录和命令受理回执随同一次 SQLite 事务提交。合流验证见[双父审查记录](reviews/2026-12-04-arch-gaps-upstream-sync.md)。
+
+## 55. 剥头皮延时观测：Binance 行情到达延迟与下单连接往返（v0.169.0，R2，回滚版本 v0.168.0）
+
+起因：2026-12-04 对照实盘与回测，剥头皮的成交率对延迟很敏感（同一批逐笔，回测下单延迟 700 → 500 毫秒时开仓成交率约 30% → 60%），而「Binance 变动 → 本机收到 → 发单 → Hyperliquid 撮合」这条链上有两段没有数据：Binance 行情到本机要多久（录制只存本机接收时刻），以及本机到 Hyperliquid 的网络往返是否稳定（只有下单测速时各量一次的 `infoRttMs`，2026-11-30 至 12-03 四次为 23、39、43、123 毫秒，样本太少且含建连）。本节只加观测，不改发单、判断与录制。定为 R2：只读采集与状态展示，多一个对 Binance 公开接口的定时请求。
+
+### 55.1 用户可见行为
+
+- `GET /api/varlighter/scalp` 的 `leadFeed` 多一项 `lag`，`entropyExec` 多两项 `pingRttMs`、`lastPingRttMs`（双腿实盘 `GET /api/varlighter/live` 的 `entropyExec` 同样多这两项）。只读 MCP 的 `varlighter(view="scalp")` 原样带出。页面本版不改。
+- 旧版服务没有这些字段，类型上都是可选。
+
+### 55.2 Binance 行情到达延迟（[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)）
+
+- 每条通过校验的 `bookTicker`（已订阅的合约、买卖价有效且不倒挂）取消息里的交易所时刻：撮合时刻 `T`，没有就用事件时刻 `E`。`本机接收时刻 − 交易所时刻` 记进一个滚动样本窗（最近 5 分钟、最多 4096 条，[latency-window.ts](../src/varlighter/latency-window.ts)）。消息没有时刻，或与本机相差超过 10 分钟的，不计，行情照常使用。
+- 这个差值含两边时钟的偏差，所以另外估时钟差：行情连接在线时每 60 秒读一次 `GET https://fapi.binance.com/fapi/v1/time`（权重 1，5 秒超时，经 `anySignal`，L206），`偏差 = serverTime −（发出时刻 + 往返 ÷ 2）`，保留最近 10 次，取往返最短的一次，误差不超过那次往返的一半。两次探测相隔一分钟，连接早已被回收，所以每次先读一遍把连接建好、只给紧接着的第二遍计时；不这样做，建连时间全落在请求发出之前，偏差会单向偏大。探测失败只记 `clockError`，保留已有估计，不写日志、不影响行情。
+- `lag`：`windowMs`；`rawMs`（样本数、最小、中位、P90、最大，含时钟差）；`clock`（`offsetMs` 为 Binance 时钟减本机时钟、`rttMs`、`at`），没探测到为 `null`；`clockError`；`adjustedMs`（`rawMs` 的中位与 P90 加上 `offsetMs`，即扣掉时钟差后的到达延迟），没有时钟估计或没有样本时为 `null`。
+- 读法：`adjustedMs.p50` 是「Binance 撮合 → 本机收到」的典型耗时，含 Binance 内部从撮合到推送的时间与网络单程。全部已订阅合约合在一起统计，行情密的时段样本多；一旦 5 分钟内超过 4096 条，统计的就只是最近 4096 条（`rawMs.n` 等于 4096 时按此理解），`windowMs` 仍报 5 分钟。时钟差最长沿用 10 分钟前的一次探测，本机时钟被校时跳变后的几分钟内 `adjustedMs` 不准。
+
+### 55.3 下单连接往返（[entropy-exec.ts](../src/varlighter/entropy-exec.ts)）
+
+- Entropy 下单用的常驻 WebSocket 原本就每 15 秒发一次 `ping`。现在记下发出时刻（单调时钟），收到 `pong` 时把往返毫秒记进滚动样本窗（最近 1 小时、最多 512 条）。没有在途 `ping` 的 `pong` 不计；断线时在途的那次作废。`ping` 与 `pong` 不带编号，只按「最近一次在途」配对：某次 `pong` 迟到超过 15 秒时会被算到下一次 `ping` 上（偏小），这种连接本身已接近 45 秒静默断线。
+- `pingRttMs`（样本数、最小、中位、P90、最大）与 `lastPingRttMs`。它量的是本机到 Hyperliquid 接口服务器的往返，和订单走同一条连接，不含链上撮合；`pong` 在主线程上处理，主线程忙时会偏大。
+- 只在 `tick` 发 `ping` 与 `receive` 收 `pong` 两处各加几行，`postAction`、断线后的结果判定（L039、L212）不动。
+
+### 55.4 第 3 项「稳定到 Hyperliquid 的网络」本版做到哪
+
+本版只把这段往返变成连续可读的数据。链路是否真的不稳定、要不要换线路或服务器位置，等服务器升级后看 `pingRttMs` 的中位与 P90 再定；这类调整在服务器与网络上做，不在代码里。订单已经走常驻 WebSocket（`submitTransport: ws`），代码侧没有发现可以直接缩短往返的地方。
+
+### 55.5 影响面、失败时的表现与回滚
+
+- **影响面**：行情回调里多一次数值解析与两次数组赋值；读状态时对最多 4096 个数排序一次（`scalpView` 的调用频率）。DEX 进程每分钟多一个对 Binance 的公开请求。不改库结构、配置、接口路径、只读白名单与页面。
+- **失败时**：时间接口读不到（地区限制、限流）时 `clock` 为 `null` 或停在旧值，`rawMs` 照常；`pong` 不来时没有新样本。两处都不抛进行情回调或下单路径。
+- **回滚**：`sudo bash install.sh --version v0.168.0`，没有数据迁移。
+- **不做**：页面显示；Hyperliquid 区块时间与本机的时钟差校正（`sendToMatchMs` 仍含时钟差，第 53 节）；Entropy 行情的到达延迟；按合约分开统计；把这些数接进回测的下单延迟。
+
+### 55.6 验证
+
+- `pnpm check`；`test/dex-feed-latency.test.ts`（样本窗的分位数、过期与覆盖；`T` 优先于 `E`、无时刻与离谱时刻不计、行情照常；连上之前不探测、一分钟内不重复、每次探测只按第二遍计时、往返更长的探测不顶替、探测失败保留旧估计、探测在途时不并发、行情断线后不探测；`ping` 往返、无在途 `ping` 的 `pong` 不计、断线前发出的 `ping` 不与重连后的 `pong` 配对）；`test/dex-binance-scalp-feed.test.ts`、`test/dex-orders.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp-stats.test.ts`、`test/mcp-readonly.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-live.test.ts` 在 Windows 本机通过。
+- 审查记录见 [reviews/2026-12-04-dexspread-feed-latency.md](reviews/2026-12-04-dexspread-feed-latency.md)。
+- 真实服务器上的取值待实测，登记在 [live-results.md](live-results.md)。

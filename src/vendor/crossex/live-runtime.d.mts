@@ -6,8 +6,11 @@ export interface CrossexConnectionView {
   keySuffix: string | null; apiKeySuffix: string | null; version: number; positionMode: string | null;
   permissions: { read: string; trade: string }; lastVerifiedAt: number | null; error: string | null;
 }
-export interface CrossexRequestSession { session: string; bind: boolean }
-export interface CrossexCommandEvidence { kind: 'confirm' | 'cancel'; id: string; acceptedAt: number; status: string }
+export interface CrossexRequestSession { session: string; bind: boolean; numbered?: true }
+type CrossexRequestKind = 'confirm' | 'cancel';
+export type CrossexCommandEvidence =
+  | { kind: CrossexRequestKind; id: string; acceptedAt: number; status: string }
+  | { kind: CrossexRequestKind; rejection: 'precondition_failed' };
 export interface CrossexLiveRuntime {
   connection(input: { apiKey: string; apiSecret: string; exchangeType?: string }): Promise<unknown>;
   disconnect(): Promise<unknown>;

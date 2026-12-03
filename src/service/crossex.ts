@@ -542,13 +542,13 @@ export function createCrossexSupervisor(config: CrossexServiceConfig, credential
       } finally { attempt = null; }
     })();
   };
-  const unavailable = (write: boolean): AppError => {
+  const unavailable = (legacyWrite: boolean): AppError => {
     const error = new AppError(`CrossEx 未启动：${problem ? START_REASONS[problem.reason] : '正在启动'}（${every}）`, 503);
-    // Nothing was sent: the page may treat a confirm or cancel as not submitted.
-    if (write) error.requestStatus = 'not_submitted';
+    // Keep the old write response. A previous v1 attempt may have a receipt we cannot read yet.
+    if (legacyWrite) error.requestStatus = 'not_submitted';
     return error;
   };
-  const current = (write = false): CrossexViews => { if (!views) throw unavailable(write); return views; };
+  const current = (legacyWrite = false): CrossexViews => { if (!views) throw unavailable(legacyWrite); return views; };
   return {
     start,
     runtime: () => runtime,
@@ -562,8 +562,8 @@ export function createCrossexSupervisor(config: CrossexServiceConfig, credential
       market: async (symbol, interval, options) => current().market(symbol, interval, options),
       preview: async body => current().preview(body),
       openCapacity: async body => current().openCapacity(body),
-      confirm: async (body, scope) => current(true).confirm(body, scope),
-      cancel: async (body, scope) => current(true).cancel(body, scope),
+      confirm: async (body, scope) => current(!scope?.numbered).confirm(body, scope),
+      cancel: async (body, scope) => current(!scope?.numbered).cancel(body, scope),
       request: async (id, session) => current().request(id, session),
       commandEvidence: (id, session) => current().commandEvidence?.(id, session) ?? null,
       failure: crossexFailure,

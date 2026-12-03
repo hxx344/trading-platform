@@ -20,6 +20,8 @@ export interface CrossexHttpViews {
 }
 
 const prefix = '/api/crossex/';
+const confirmPath = `${prefix}confirm`;
+const cancelPath = `${prefix}cancel`;
 const requestPath = /^\/api\/crossex\/requests\/(.*)$/;
 const unavailable = { status: 404, body: { code: 'not_found', message: '本服务没有配置 CrossEx 模块' } };
 const ok = (body: unknown) => ({ status: 200, body });
@@ -27,10 +29,12 @@ const ok = (body: unknown) => ({ status: 200, body });
 export function crossexTradeRequests(view: CrossexHttpViews | undefined): TradeRequestStatusReader {
   return {
     operations: ['confirm', 'cancel'],
+    writePaths: [confirmPath, cancelPath],
     read({ operation, requestId }, { subject }) {
       if (!view?.commandEvidence) return { state: 'unavailable' };
       const row = view.commandEvidence(requestId, subject);
       if (!row || row.kind !== operation) return { state: 'unknown' };
+      if ('rejection' in row) return { state: 'rejected', code: row.rejection };
       return {
         state: 'accepted',
         receipt: { acceptedAt: row.acceptedAt, reference: { kind: row.kind === 'confirm' ? 'crossex-execution' : 'crossex-order', id: row.id } },
@@ -41,7 +45,8 @@ export function crossexTradeRequests(view: CrossexHttpViews | undefined): TradeR
 }
 
 function scope(request: ModuleRequest): CrossexRequestSession | undefined {
-  return request.access === 'session' ? { session: request.sessionId, bind: true } : undefined;
+  if (request.access !== 'session') return undefined;
+  return { session: request.sessionId, bind: true, numbered: request.numberedTradeWrite };
 }
 
 export function crossexHttp(crossex: CrossexHttpViews | undefined): ModuleHttp {
@@ -74,11 +79,11 @@ export function crossexHttp(crossex: CrossexHttpViews | undefined): ModuleHttp {
       }))),
       route('POST', `${prefix}preview`, async (view, request) => ok(await view.preview(await request.readJson()))),
       route('POST', `${prefix}open-capacity`, async (view, request) => ok(await view.openCapacity(await request.readJson()))),
-      route('POST', `${prefix}confirm`, async (view, request) => {
+      route('POST', confirmPath, async (view, request) => {
         const body = await request.readJson();
         return ok(await view.confirm(body, scope(request)));
       }),
-      route('POST', `${prefix}cancel`, async (view, request) => {
+      route('POST', cancelPath, async (view, request) => {
         const body = await request.readJson();
         return ok(await view.cancel(body, scope(request)));
       }),

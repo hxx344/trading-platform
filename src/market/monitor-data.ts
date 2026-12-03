@@ -26,6 +26,7 @@ import { createFundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
 import { fetchPositioning } from '../vendor/perpetual-positioning.mjs';
 import { readVariationalPublicFunding, type VariationalFetcher } from '../vendor/variational-market.mjs';
 import { anySignal } from '../any-signal.mjs';
+import type { FundingRankingFeed } from '../funding-ranking/rank.ts';
 
 const DAY = 86_400_000;
 const LEGACY_ANT_BINANCE_ERROR = 'Binance 腿暂停，采集端须更新以读取 ANTUSDT 每股报价';
@@ -43,7 +44,7 @@ function none(value: unknown): void { if (value !== null) throw new Error('公�
 export function createMonitorData({ fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), WebSocketImpl,
   perpetual: options = {}, variationalFetch = createVariationalFetch(), env = process.env,
 }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket;
-  perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): MarketOperations {
+  perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): MarketOperations & { fundingFeed: FundingRankingFeed } {
   const gate = createBinanceGate(), common = { now, ...(fetchImpl ? { fetchImpl } : {}) };
   const chain = createChainArbMarket({ now, fetchImpl, WebSocketImpl });
   const feed = createPerpetualFeed({ ...common, log, ...options });
@@ -206,6 +207,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
     }
   }
   return {
+    fundingFeed: { read: feed.fundingView, retain: () => feed.subscribe(() => {}) },
     async call(op, input, signal) {
       const life = anySignal([signal, stopped.signal]); life.throwIfAborted();
       const result = await marketRead(() => read(op, input, life));

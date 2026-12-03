@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readComponentBuild } from '../component-build.ts';
 import { createBookOperations } from './books.ts';
+import { createFundingRankingData } from './funding-ranking-data.ts';
 import { createMonitorData } from './monitor-data.ts';
 import { createOptionData } from './options-data.ts';
 import { createVenueFeeds } from './venue-feeds.ts';
@@ -16,7 +17,10 @@ function main(): void {
   const socket = values.socket;
   const build = readComponentBuild(fileURLToPath(new URL('../..', import.meta.url)), 'market');
   const venues = createVenueFeeds();
-  const service = createMarketServer({ books: createBookOperations(), options: createOptionData(), monitor: createMonitorData(), ondo: venues, crossex: venues }, build);
+  const monitor = createMonitorData();
+  const state = process.env.STATE_DIRECTORY;
+  const fundingRanking = createFundingRankingData({ feed: monitor.fundingFeed, directory: state && isAbsolute(state) ? state : undefined });
+  const service = createMarketServer({ books: createBookOperations(), options: createOptionData(), fundingRanking, monitor, ondo: venues, crossex: venues }, build);
   const fail = (error: Error) => { process.stderr.write(`行情服务监听失败：${error.message}\n`); process.exitCode = 1; service.close(); };
   service.server.on('error', fail);
   service.server.listen({ path: socket }, () => {

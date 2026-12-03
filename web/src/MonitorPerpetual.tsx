@@ -25,7 +25,7 @@ import { PerpetualExecution } from './PerpetualExecution.tsx';
 import PerpetualExit from './PerpetualExit.tsx';
 import PerpetualManualPairs from './PerpetualManualPairs.tsx';
 import { perpetualChartUrl, readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
-import { perpetualWorkspaceLink, withoutMonitorLink } from './monitor-link.ts';
+import { perpetualWorkspaceLink, withoutMonitorLink, type PerpetualWorkspace } from './monitor-link.ts';
 import { visiblePerpetualSnapshot, classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRankingSelector, defaultPerpetualFilters, normalizedFunding8h, parsePerpetualPreferences, perpetualSpreadKey, quotePriceTime, type PerpetualFilters, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange, PerpetualPairMode, PerpetualPriceMode, PerpetualQuote, PerpetualSnapshot } from '../../src/vendor/perpetual-types.ts';
 import { SCANNER_CATEGORIES, SCANNER_COLUMNS, annualizedFundingPercent, defaultScannerPreferences, parseScannerPreferences, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences } from './perpetual-scanner.ts';
@@ -152,13 +152,14 @@ const PerpetualChart = lazy(() => import('./PerpetualChart.tsx'));
 const PerpetualHolding = lazy(() => import('./PerpetualHolding.tsx'));
 const PerpetualTrend = lazy(() => import('./PerpetualTrend.tsx'));
 const PerpetualPaper = lazy(() => import('./PerpetualPaper.tsx'));
+const FundingRanking = lazy(() => import('./FundingRanking.tsx'));
 
 export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvailable = false }: { onExpired: () => void; crossExAvailable: boolean; nativeSpreadAvailable?: boolean }) {
-  const [workspace, setWorkspace] = useState<"opportunities" | "positions" | "chart">("opportunities");
+  const [workspace, setWorkspace] = useState<PerpetualWorkspace | "chart">("opportunities");
   const [chartSelection, setChartSelection] = useState<PerpetualChartSelection | null>(null);
   const [chartLinkError, setChartLinkError] = useState("");
   const opportunitiesActive = workspace === "opportunities";
-  const marketActive = workspace !== "positions";
+  const marketActive = opportunitiesActive || workspace === "chart";
   const crossex = usePerpetualCrossExSettings(marketActive, onExpired);
   const blockedKey = crossex.data ? JSON.stringify([crossex.data.revision, crossex.data.config]) : "";
   const [inspection, setInspection] = useState<{ key: string; base: string; snapshot: PerpetualSnapshot; ranking: PerpetualSpread[]; equityReviews: string[]; page: number; blockedKey: string } | null>(null);
@@ -212,9 +213,10 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
         setInspection(null); setWorkspace('chart');
         return;
       }
-      setWorkspace(params.get('perpView') === 'positions' ? 'positions' : 'opportunities');
+      const view = params.get('perpView');
+      setWorkspace(view === 'positions' || view === 'funding-ranking' ? view : 'opportunities');
       setChartLinkError('');
-      if (params.get('perpView') === 'positions') return;
+      if (view === 'positions' || view === 'funding-ranking') { setInspection(null); return; }
       const input = Object.fromEntries(['symbol', 'longExchange', 'shortExchange'].flatMap(key => params.has(key) ? [[key, params.get(key)!]] : []));
       const query = input;
       if (Object.values(query).some(value => !/^[A-Za-z0-9._-]{1,48}$/.test(value))) return;
@@ -457,7 +459,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
   function openChart(row: PerpetualSpread) {
     selectChart({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, days: chartSelection?.days ?? 7 });
   }
-  function leaveChart(next: "opportunities" | "positions" = "opportunities") {
+  function leaveChart(next: PerpetualWorkspace = "opportunities") {
     setInspection(null); setWorkspace(next);
     const url = perpetualWorkspaceLink(window.location.href, next);
     if (url !== window.location.href) window.history.pushState(window.history.state, "", url);
@@ -538,7 +540,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
 
   return <section className={`perpetual-panel${workspace !== "positions" ? " perp-scanner" : ""}${fundingSort && view === "rank" ? " is-funding-mode" : ""}`} aria-label="CEX 与 DEX 合约价差监控">
     <header className="perp-heading"><div><h1>合约价差套利</h1></div><div className="perp-heading-actions" hidden={workspace !== "opportunities"}><button className="perp-refresh" type="button" aria-expanded={toolsOpen && healthOpen} aria-controls="perpetual-health-region" onClick={() => openTool("health")}><Activity size={15}/>报价健康</button><button className="perp-refresh" type="button" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={() => openTool("alerts")}><Bell size={15}/>机会提醒</button><button className="perp-refresh" type="button" onClick={() => paused ? setInspection(null) : refresh()} disabled={!paused && connection === "paused"}><RefreshCw size={15}/>{paused ? "收起并恢复" : "刷新"}</button></div></header>
-    <nav className="perp-workspace-nav" aria-label="合约价差工作区"><button type="button" aria-current={workspace === "opportunities" ? "page" : undefined} onClick={() => leaveChart()}>发现机会</button><a className="perp-workspace-link" href="#/native-spread" onClick={event => {
+    <nav className="perp-workspace-nav" aria-label="合约价差工作区"><button type="button" aria-current={workspace === "opportunities" ? "page" : undefined} onClick={() => leaveChart()}>发现机会</button><button type="button" aria-current={workspace === "funding-ranking" ? "page" : undefined} onClick={() => leaveChart("funding-ranking")}>资金费率排行</button><a className="perp-workspace-link" href="#/native-spread" onClick={event => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       const url = new URL(withoutMonitorLink(location.href));
@@ -546,7 +548,8 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
       history.pushState(null, '', url);
       window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     }}>原生跨所套利</a><button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={() => { if (chartSelection) selectChart(chartSelection); else { setInspection(null); setWorkspace("chart"); } }}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
-    {workspace === "positions" ? <Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense> : workspace === "chart" ? chartSelection ? <Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={visibleData} active={marketActive && Boolean(crossex.data) && !crossex.error} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={crossex.error || problem}/></Suspense> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
+    {workspace === "funding-ranking" ? <Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense>
+      : workspace === "positions" ? <Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense> : workspace === "chart" ? chartSelection ? <Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={visibleData} active={marketActive && Boolean(crossex.data) && !crossex.error} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={crossex.error || problem}/></Suspense> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
     <div className="scanner-toolbar">
       <div className="perp-view-tabs" role="group" aria-label="行情视图">
         <button type="button" aria-pressed={view === "rank" && !fundingSort} onClick={() => changeOpportunityMode(false)}>价格套利</button>

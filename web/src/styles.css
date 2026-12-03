@@ -645,3 +645,13 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .asset-desk .variational-session-actions .variational-session-remove{border:1px solid var(--destructive);background:transparent;color:var(--destructive)}
 .asset-desk .variational-session-actions button:disabled{opacity:.55;cursor:default}
 @media(max-width:600px){.asset-desk .variational-session-field input{font-size:16px}.asset-desk .variational-session-actions button{flex:1 1 auto}}
+
+/* 本服务：合约价差工作区的窄屏导航。 */
+@media (max-width:700px) {
+  .perpetual-panel > .perp-workspace-nav {
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+    row-gap: 0;
+  }
+}

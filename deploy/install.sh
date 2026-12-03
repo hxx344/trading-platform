@@ -71,6 +71,7 @@ MARKET_USER=trading-platform-market
 IPC_GROUP=trading-platform-ipc
 MARKET_IPC_GROUP=trading-platform-market-ipc
 MARKET_SOCKET=/run/trading-platform-market/market.sock
+MARKET_STATE=/var/lib/trading-platform-market
 DEX=$SERVICE-dex
 DEX_USER=trading-platform-dex
 DEX_IPC_GROUP=trading-platform-dex-ipc
@@ -406,6 +407,18 @@ fetch() { # url target
 
 changes=()
 skipped=()
+
+# systemd may adjust the state directory's ownership at startup. Reserve its path
+# before provisioning another component's directory or a root helper handoff.
+[[ ! -L "$MARKET_STATE" ]] || fail '行情状态目录不能是符号链接。'
+[[ ! -e "$MARKET_STATE" || ( -d "$MARKET_STATE" &&
+  $(stat -c '%U:%G' -- "$MARKET_STATE") == "$MARKET_USER:$MARKET_IPC_GROUP" ) ]] || fail '已有行情状态目录归属不符，已保留原目录。'
+market_state_path=$(realpath -m -- "$MARKET_STATE") || fail '无法核对行情状态目录。'
+for component_dir in "$APP_DIR" "$CONF_DIR" "$DATA_DIR" "$IMPORT_DIR" "$UPDATE_DIR" "$DEX_STATE" "$DEX_CONF_DIR" "$UNIT_DIR"; do
+  component_path=$(realpath -m -- "$component_dir") || fail '无法核对服务目录。'
+  if [[ "$component_path" == "$market_state_path" || "$component_path" == "$market_state_path/"* ||
+        "$market_state_path" == "${component_path%/}/"* ]]; then fail '行情状态目录须与其他服务目录隔离。'; fi
+done
 
 as_root_dir "$APP_DIR" 755
 exec 9>"$APP_DIR/.install.lock"

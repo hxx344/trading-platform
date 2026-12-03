@@ -1056,3 +1056,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `read-view-client.ts` 的 `invalidateMutationReads` 监听监控、原生跨所与资产页三组共享 Var 会话写入路径，任一处更新或移除时同步失效 `/api/asset/`、`/api/monitor/oil/` 与 `/api/native-spread/` 缓存与在途读取。
   - `styles.css` 末尾新增 `.asset-desk .variational-session*` 规则，全部使用 `asset.css` 令牌且零内联样式，`<=600px` 自适应堆叠无横向溢出。
 - **浏览器验收**：在本地替身服务（`node scripts/asset-demo.ts --data-dir <独立空目录> --port 4738`）走完「配置共享会话 → 填入 `vr-token` 与 `vr-ll-token` 保存（HTTP 200）→ 立即续期（HTTP 200）→ 资产总览 `var` 行更新至 `$ 640.00` → 移除 token（HTTP 200）→ 资产总览保留 `$ 640.00` 并显示已断开」；`1280×800` 下全页无横向溢出（`1269.6px`），`390×844` 下「交易所连接」与展开表单无整页横向溢出（`380px`，最右子元素 `368px <= 390px`），按钮与输入框无重叠截断（注：既有「资产总览」明细表宽 `678.1px` 在 `390px` 存在既有的整页横向滚动，本次未修改既有总览样式），全程 0 console error / pageerror / CSP 报错，`.asset-desk [style]` 为 `0`。另外，资产页复用 `VariationalSessionForm` 时通过新增的 `writeTimeoutMs={80_000}` 将写超时对齐至资产页同步上限，避免保存并联动拉取余额/汇率耗时超过默认 `20_000` 毫秒时前端误报未确认并滞留输入。
+
+## 行情监控页 · 公开资金费率排行
+
+「行情监控 → 合约价差 → 资金费率排行」沿用工作台 `7745181` 的 `modules/monitor/app/perpetual-panel.tsx` 工作区和本页资金费表格、配色及刷新组件。窄屏导航在 `styles.css` 换行，排名表框可横向滚动。回退版本为 `v0.164.0`。[排行口径与行为](funding-ranking.md)

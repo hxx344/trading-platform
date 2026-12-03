@@ -24,9 +24,11 @@ interface VenueState {
   id: string; name: string; kind: PerpetualExchange['kind']; marketCount: number; lastMessageAt: number | null; error: string | null; snapshotError: string | null;
   sourceLagMs: number | null; sourceLagObservedAt: number | null; rejectedFuture: number;
   discovering: boolean; retryPending: boolean; discoveryFailing: boolean; markets?: Map<string, PerpetualMarket>; signature?: string; generation: number; reconnects: number; lastProtocolError: string | null;
+  funding: Map<string, FundingObservation>;
 }
 interface BookSide { connection: Connection; at: number; source: number | null }
-interface Connection { exchange: string; socket: SocketLike | null; timers: Set<ReturnType<typeof setTimeout>>; closed: boolean; lastMessageAt: number; lastQuoteAt: number; snapshotController?: AbortController; dispose(): void }
+interface FundingObservation { connectionId: number; sourceAt: number | null; receivedAt: number; transport: 'ws' | 'rest' }
+interface Connection { id: number; exchange: string; socket: SocketLike | null; timers: Set<ReturnType<typeof setTimeout>>; closed: boolean; lastMessageAt: number; lastQuoteAt: number; snapshotController?: AbortController; dispose(): void }
 interface PollBudget { startedAt: number; sent: number; nextAt: number; blockedUntil: number; failures: number }
 type GenerationSpec = PerpetualSpec & { generation: number };
 
@@ -70,9 +72,10 @@ export function createPerpetualFeed({
   const sides = new Map<string, { bid?: BookSide; ask?: BookSide }>();
   const connections = new Set<Connection>(), timers = new Set<ReturnType<typeof setTimeout>>(), pollBudgets = new Map<string, PollBudget>();
   const discoveries = new Map<string, { controller: AbortController; promise: Promise<void> }>();
-  const fresh = (): Map<string, VenueState> => new Map(exchanges.map(exchange => [exchange.id, { id: exchange.id, name: exchange.name, kind: exchange.kind, marketCount: 0, lastMessageAt: null, error: null, snapshotError: null, sourceLagMs: null, sourceLagObservedAt: null, rejectedFuture: 0, discovering: false, retryPending: false, discoveryFailing: false, generation: 0, reconnects: 0, lastProtocolError: null }]));
+  const fresh = (): Map<string, VenueState> => new Map(exchanges.map(exchange => [exchange.id, { id: exchange.id, name: exchange.name, kind: exchange.kind, marketCount: 0, lastMessageAt: null, error: null, snapshotError: null, sourceLagMs: null, sourceLagObservedAt: null, rejectedFuture: 0, discovering: false, retryPending: false, discoveryFailing: false, generation: 0, reconnects: 0, lastProtocolError: null, funding: new Map() }]));
   let states = fresh();
   let running = false;
+  let connectionId = 0;
   let observationTimer: ReturnType<typeof setInterval> | undefined, refreshTimer: ReturnType<typeof setInterval> | undefined;
 
   const delay = monitorEventLoopDelay({ resolution: 20 });
@@ -135,7 +138,7 @@ export function createPerpetualFeed({
   function connect(exchange: string, spec: GenerationSpec, attempt = 0): void {
     const state = states.get(exchange);
     if (!running || !state || spec.generation !== state.generation) return;
-    const connection: Connection = { exchange, socket: null, timers: new Set(), closed: false, lastMessageAt: clock(), lastQuoteAt: clock(), dispose: () => undefined };
+    const connection: Connection = { id: ++connectionId, exchange, socket: null, timers: new Set(), closed: false, lastMessageAt: clock(), lastQuoteAt: clock(), dispose: () => undefined };
     const context = structuredClone(spec.context ?? {});
     const pollHost = new URL(spec.url).host;
     let pollCursor = 0;
@@ -173,6 +176,10 @@ export function createPerpetualFeed({
         if (next && next !== previous) {
           const source = Number.isSafeInteger(update.sourceTime) && update.sourceTime! > 0 ? update.sourceTime! : null;
           const stamped = source === null ? now : Math.min(now, source);
+          // Evidence belongs to the accepted funding field. A book update or replay at the same source time cannot advance it.
+          if (next.fundingRate !== null && (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate)) {
+            state.funding.set(update.symbol, { connectionId: connection.id, sourceAt: source, receivedAt: now, transport });
+          }
           const owner = sides.get(key) ?? {};
           if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) owner.bid = { connection, at: stamped, source };
           if (update.ask != null && update.ask === next.ask && next.askAt === stamped) owner.ask = { connection, at: stamped, source };
@@ -309,6 +316,7 @@ export function createPerpetualFeed({
         }
         // Retire the previous generation's reconnect timers as well as its live connections.
         state.generation++;
+        state.funding.clear();
         for (const connection of [...connections]) if (connection.exchange === exchange) connection.dispose();
         state.signature = signature;
         for (const spec of specs) {
@@ -345,6 +353,21 @@ export function createPerpetualFeed({
     online: (exchange: string) => [...connections].some(item => item.exchange === exchange && item.socket?.readyState === 1),
     quote: (exchange: string, symbol: string) => quotes.get(`${exchange}:${symbol}`),
     market: (exchange: string, symbol: string) => states.get(exchange)?.markets?.get(symbol),
+    fundingView() {
+      const open = [...connections].filter(item => item.socket?.readyState === 1);
+      const online = new Set(open.map(item => item.exchange));
+      const active = new Set(open.map(item => item.id));
+      return Array.from(states.values(), state => ({
+        id: state.id, name: state.name, online: online.has(state.id), failed: state.error !== null,
+        contracts: Array.from(state.markets?.values() ?? [], market => {
+          const key = `${state.id}:${market.symbol}`;
+          const saved = state.funding.get(market.symbol);
+          const observation = saved && { sourceAt: saved.sourceAt, receivedAt: saved.receivedAt, transport: saved.transport,
+            connected: active.has(saved.connectionId) };
+          return { market, quote: pendingQuotes.get(key) ?? quotes.get(key), observation: observation ?? null };
+        }),
+      }));
+    },
     /** The last subscription leaving stops the venue sockets. A replacement service can reconnect to the same owner. */
     subscribe(emit: (event: FeedEvent) => void): () => void {
       listeners.add(emit);

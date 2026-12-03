@@ -18,9 +18,13 @@ export function withoutMonitorLink(href: string): string {
   return url.href;
 }
 
-/** M-5e1: the workbench's perpetualWorkspaceUrl on this page's rule: positions carry ?monitor=perpetual, opportunities drop it. */
-export function perpetualWorkspaceLink(href: string, workspace: 'opportunities' | 'positions'): string {
-  const url = new URL(perpetualWorkspaceUrl(href, workspace));
-  if (workspace === 'positions') url.searchParams.set('monitor', 'perpetual'); else url.searchParams.delete('monitor');
+export type PerpetualWorkspace = 'opportunities' | 'positions' | 'funding-ranking';
+
+/** Explicit workspaces carry ?monitor=perpetual so bookmarked links open the right market. */
+export function perpetualWorkspaceLink(href: string, workspace: PerpetualWorkspace): string {
+  const url = new URL(perpetualWorkspaceUrl(href, workspace === 'positions' ? 'positions' : 'opportunities'));
+  if (workspace === 'opportunities') url.searchParams.delete('monitor');
+  else url.searchParams.set('monitor', 'perpetual');
+  if (workspace === 'funding-ranking') url.searchParams.set('perpView', workspace);
   return url.href;
 }

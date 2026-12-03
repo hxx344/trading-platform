@@ -71,7 +71,7 @@ export function quoteIsFresh(quote: PerpetualQuote, mode: PerpetualPriceMode, no
   return Number.isFinite(timestamp) && Number.isFinite(now) && staleAfterMs > 0 && timestamp > 0 && timestamp <= now + 5_000 && now - timestamp <= staleAfterMs;
 }
 
-export function normalizedFunding8h(quote: PerpetualQuote, now?: number): number | null {
+export function normalizedFunding8h(quote: Pick<PerpetualQuote, "fundingRate" | "fundingIntervalHours" | "fundingAt">, now?: number): number | null {
   if (quote.fundingRate === null || !Number.isFinite(quote.fundingRate) || !positive(quote.fundingIntervalHours) || quote.fundingIntervalHours > 168) return null;
   if (now !== undefined && (!Number.isFinite(now) || typeof quote.fundingAt !== "number" || !Number.isFinite(quote.fundingAt) || quote.fundingAt <= 0 || now - quote.fundingAt > 300_000 || quote.fundingAt > now + 5_000)) return null;
   const normalized = quote.fundingRate * 8 / quote.fundingIntervalHours;

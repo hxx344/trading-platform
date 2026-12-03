@@ -25,12 +25,13 @@ control=trading-platform-control
 market=trading-platform-market
 extra_user=tp-market-ci-extra
 market_socket=/run/trading-platform-market/market.sock
+market_state=/var/lib/trading-platform-market
 dex=trading-platform-dex
 dex_socket=/run/trading-platform-dex/dex.sock
 dex_state=/var/lib/trading-platform-dex
 dex_conf=/etc/trading-platform-dex
 units=("$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service")
-for path in "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
+for path in "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$market_state" "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "Fixture target already exists: $path" >&2; exit 1; }
 done
 for account in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$dex" "$dex-ipc" "$extra_user"; do
@@ -81,7 +82,7 @@ JS
   systemctl daemon-reload || true
   for account in "$extra_user" "$dex" "$market" "$control" "$service"; do userdel "$account" >/dev/null 2>&1 || true; done
   for group in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$dex" "$dex-ipc"; do groupdel "$group" >/dev/null 2>&1 || true; done
-  rm -rf "$app" "$conf" "$data" "$handoff" "$updates" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "$dex_state" "$dex_conf" "$fixture"
+  rm -rf "$app" "$conf" "$data" "$handoff" "$updates" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "$market_state" "$dex_state" "$dex_conf" "$fixture"
   exit "$result"
 }
 trap cleanup EXIT
@@ -206,6 +207,33 @@ assert_page() {
 market_probe() {
   runuser -u "$service" -g "$market-ipc" -- timeout 4 node "$1/src/market/probe.ts" --socket "$market_socket" --root "$1"
 }
+seed_market_funding() {
+  [[ $(stat -c '%U:%G %a' "$market_state") == "$market:$market-ipc 700" ]]
+  for account in "$service" "$control" "$dex"; do
+    if runuser -u "$account" -- test -x "$market_state"; then echo 'Another service can enter the market state directory' >&2; return 1; fi
+  done
+  # Use the market UID and its production writer to seed evidence without connecting to external venues.
+  runuser -u "$market" -g "$market-ipc" -- node --input-type=module - "$app/market/src/funding-ranking/checkpoint.ts" "$market_state" <<'JS'
+import { pathToFileURL } from 'node:url';
+const { fundingRankingCheckpoint } = await import(pathToFileURL(process.argv[2]));
+const now = Date.now();
+await fundingRankingCheckpoint(process.argv[3], () => { process.exitCode = 1; }).save({
+  schemaVersion: 1, status: 'live', generatedAt: now,
+  coverage: { venues: 1, onlineVenues: 1, contracts: 1, eligible: 1, missing: 0, stale: 0 },
+  rows: [{ exchange: 'ci', exchangeName: 'CI', symbol: 'FIXTURE', quoteCurrency: 'USDT', fundingRate: 0, intervalHours: 8,
+    rate8h: 0, annualizedRate: 0, sourceAt: null, receivedAt: now, transport: 'ws' }],
+});
+JS
+  [[ $(stat -c '%U %a' "$market_state/funding-ranking.json") == "$market 600" ]]
+}
+market_funding_probe() {
+  runuser -u "$service" -g "$market-ipc" -- curl --fail --silent --show-error --max-time 4 --unix-socket "$market_socket" \
+    -H 'Content-Type: application/json' --data 'null' 'http://localhost/market/v1/call/fundingRanking.snapshot' |
+    node --input-type=module -e '
+      import { readFileSync } from "node:fs";
+      const data = JSON.parse(readFileSync(0, "utf8"));
+      if (data.status !== "snapshot" || data.rows?.[0]?.symbol !== "FIXTURE" || data.rows[0].receivedAt !== data.generatedAt) process.exitCode = 1;'
+}
 dex_probe() {
   runuser -u "$service" -g "$dex-ipc" -- timeout 4 node "$1/src/dex/probe.ts" --socket "$dex_socket" --root "$1"
 }
@@ -256,6 +284,16 @@ case $scenario in
     market_pid=$(pid "$market")
     first_market=$(readlink "$app/market")
     market_probe "$first_market"
+    if [[ $scenario == components ]]; then
+      seed_market_funding
+      market_funding_probe
+      install_release 1
+      [[ $(pid "$market") == "$market_pid" ]]
+      market_funding_probe
+      if TP_UPDATE_DIR="$market_state" install_release 1; then echo 'Accepted market state as the root update handoff' >&2; exit 1; fi
+      grep -q '行情状态目录须与其他服务目录隔离' "$fixture/out"
+      [[ $(pid "$market") == "$market_pid" ]]
+    fi
     login
     assert_page v99.1.1
     ;;
@@ -379,6 +417,8 @@ login
 assert_page v99.1.1
 
 echo 'A killed market process restarts on its own; the logged-in page and the original execution generation continue'
+seed_market_funding
+market_funding_probe
 kill -KILL "$market_pid"
 assert_page v99.1.1
 for _ in {1..50}; do
@@ -386,6 +426,7 @@ for _ in {1..50}; do
   sleep 0.5
 done
 market_probe "$app/market"
+market_funding_probe
 [[ $(pid "$market") != "$market_pid" && $(pid "$control") == "$control_pid" && $(pid "$service") == "$executor_pid" ]]
 market_pid=$(pid "$market")
 
@@ -552,6 +593,7 @@ build 13
 install_release 13
 [[ $(pid "$service") == "$executor_pid" && $(pid "$control") == "$control_pid" && $(pid "$market") != "$market_pid" ]]
 market_probe "$app/market"
+market_funding_probe
 [[ -f "$first_market/src/market/probe.ts" ]]
 if market_probe "$first_market" 2>/dev/null; then echo 'A market probe accepted a different running build' >&2; exit 1; fi
 assert_page v99.1.13
@@ -568,6 +610,7 @@ grep -q '已回退到 v99.1.13 并确认运行正常' "$fixture/out"
 [[ ! -e "$dex_conf/keys.env" && $(pid "$dex") != "$dex_before" ]]
 if tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep -q '^TP_DEX_KEYS='; then echo 'Rollback retained the candidate accounts' >&2; exit 1; fi
 market_probe "$app/market"
+market_funding_probe
 assert_page v99.1.13
 cp "$fixture/good-market" "$source/src/market/main.ts"
 market_pid=$(pid "$market")

@@ -1,6 +1,6 @@
 import type { ModuleHttp, ModuleRequest, ModuleReply } from '../module-routes.ts';
 import type { DexForward } from '../service/dex.ts';
-import { tradeRequestResolution, type TradeRequestStatusReader } from '../trade-request.ts';
+import { TRADE_REQUEST_VERSION, tradeRequestResolution, type TradeRequestStatus, type TradeRequestStatusReader } from '../trade-request.ts';
 import { DexOutcomeUnknown } from './ipc.ts';
 import { DEX_COMMAND_PATH, DEX_COMMANDS, DEX_COMMAND_STATUS, DEX_OPERATIONS, dexCommandOperation, isDexCommandId, isDexOperation, isDexTradeStatus } from './trade-commands.ts';
 
@@ -22,7 +22,13 @@ export function dexHttp(forward: DexForward | undefined): ModuleHttp {
         ...(operation && request.access === 'session' ? { tradeSubject: request.sessionId } : {}) });
     } catch (error) {
       if (!(error instanceof DexOutcomeUnknown)) throw error;
-      process.stderr.write(`DEX 价差接口 ${path} 的应答丢失，已断开页面连接：${error.message}\n`);
+      process.stderr.write(`DEX 价差接口 ${path} 的应答丢失：${error.message}\n`);
+      const requestId = (body as { requestId?: unknown } | null | undefined)?.requestId;
+      if (operation && isDexCommandId(requestId, operation)) {
+        // A bare disconnect can make the browser's HTTP stack repeat the POST.
+        const outcome: TradeRequestStatus = { version: TRADE_REQUEST_VERSION, domain: 'dex', operation, requestId, state: 'unknown' };
+        return { status: 502, body: outcome };
+      }
       return { kind: 'disconnect' };
     }
   }

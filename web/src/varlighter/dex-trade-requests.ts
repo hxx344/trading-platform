@@ -53,23 +53,26 @@ export function createPendingDexCommands(getStorage: () => Storage, makeNonce = 
   return {
     getSnapshot,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    begin(operation: DexOperation, body: object): PendingDexCommand {
+    begin(operation: DexOperation, body: object): PendingDexCommand & { input: Input } {
+      // Take one JSON snapshot for both the fingerprint and the request sent by api().
+      const input = JSON.parse(JSON.stringify(body)) as Input | null;
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ApiError('交易参数须为对象。指令尚未发送', 400);
       const current = getSnapshot();
-      const input = body as Input;
       const canStop = isPureDexReduction(operation, input);
       if (current.storage !== 'ready' && !canStop) throw new ApiError('会话存储暂不可用，请先核对待查请求。指令尚未发送', 409);
       const target = targetOf(operation, input).slice(0, 300);
       const existing = current.items.find(item => item.operation === operation && item.target === target);
       if (existing) throw new ApiError(`已有待核对请求 ${existing.requestId}，请先查询原编号`, 409);
-      const pending = { operation, target, requestId: dexCommandId(operation, canStop ? 'stop' : 'write', makeNonce()) };
+      const pending = { operation, target, requestId: dexCommandId(operation, canStop ? 'stop' : 'write', makeNonce(), input) };
+      const submission = { ...pending, input };
       const sending = { ...pending, sending: true };
       if (current.storage === 'ready') {
-        try { save([...current.items, sending]); return pending; }
+        try { save([...current.items, sending]); return submission; }
         catch { if (!canStop) throw new ApiError('无法保存交易请求编号。指令尚未发送', 409); }
       }
       // A pure stop can still use the authenticated numbered path. Keep its id until this page closes.
       publish({ storage: current.storage === 'invalid' ? 'invalid' : 'unavailable', items: [...current.items, { ...sending, transient: true }] });
-      return pending;
+      return submission;
     },
     sent(requestId: string) {
       const current = getSnapshot();
@@ -101,8 +104,8 @@ export function dexCommandStatusUrl({ operation, requestId }: PendingDexCommand)
   return `${TRADE_REQUEST_STATUS_PATH}?${new URLSearchParams({ domain: 'dex', operation, requestId })}`;
 }
 
-export async function submitDexCommand(operation: DexOperation, input: object, timeoutMs?: number): Promise<Accepted> {
-  const { requestId } = dexPendingCommands.begin(operation, input);
+export async function submitDexCommand(operation: DexOperation, body: object, timeoutMs?: number): Promise<Accepted> {
+  const { requestId, input } = dexPendingCommands.begin(operation, body);
   try {
     const result = await api<unknown>(`${VARLIGHTER_BASE}/${DEX_COMMAND_PATH}${operation}`, { body: { requestId, input }, timeoutMs });
     if (!isDexTradeStatus(result, operation, requestId) || result.state !== 'accepted') throw new Error('待核对 DEX 原请求');

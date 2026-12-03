@@ -904,10 +904,13 @@ test('生产回执：control 经执行器到 DEX，独立域按原登录会话�
   const statusPath = (domain: string, operation: string, requestId: string) =>
     TRADE_REQUEST_STATUS_PATH + '?' + new URLSearchParams({ domain, operation, requestId });
 
-  const dexId = dexCommandId('settings', 'stop', randomUUID());
-  const command = { requestId: dexId, input: { revision: 0, global: { paused: true } } };
+  const input = { revision: 0, global: { paused: true } };
+  const dexId = dexCommandId('settings', 'stop', randomUUID(), input);
+  const command = { requestId: dexId, input };
   const dexStatus = statusPath('dex', 'settings', dexId);
-  await assert.rejects(post('/api/varlighter/' + DEX_COMMAND_PATH + 'settings', command));
+  const uncertain = await post('/api/varlighter/' + DEX_COMMAND_PATH + 'settings', command);
+  assert.equal(uncertain.status, 502);
+  assert.deepEqual(await uncertain.json(), { version: 1, domain: 'dex', operation: 'settings', requestId: dexId, state: 'unknown' });
   assert.equal(submitted, 1);
   const found = await get(dexStatus);
   assert.equal(found.status, 200);

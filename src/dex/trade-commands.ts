@@ -1,3 +1,5 @@
+import { sha256 } from 'ethers/crypto';
+import { encodeBase64 } from 'ethers/utils';
 import { UUID } from '../contracts.ts';
 import { TRADE_REQUEST_VERSION, tradeRequestResolution, type TradeRequestStatus } from '../trade-request.ts';
 
@@ -27,15 +29,41 @@ export const DEX_OPERATIONS = Object.keys(DEX_COMMANDS) as DexOperation[];
 export const isDexOperation = (value: unknown): value is DexOperation => typeof value === 'string' && Object.hasOwn(DEX_COMMANDS, value);
 type DexCommandIntent = 'stop' | 'write';
 const commandIdPrefix = (operation: DexOperation, intent: DexCommandIntent) => `dex-v1-${operation}-${intent}-`;
+const UUID_LENGTH = 36;
+const FINGERPRINT_LENGTH = 43;
+// The last base64url character has two zero padding bits for a 32-byte digest.
+const FINGERPRINT = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 
-export function dexCommandId(operation: DexOperation, intent: DexCommandIntent, nonce: string): string {
-  if (nonce.length !== 36 || !UUID.test(nonce)) throw new Error('DEX 交易请求随机编号无效');
-  return commandIdPrefix(operation, intent) + nonce.toLowerCase();
+/** Canonical form of a transmitted JSON request, with object keys sorted recursively. */
+export function canonicalJson(value: unknown, depth = 0): string {
+  if (depth > 64) throw new Error('交易参数嵌套过深');
+  if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item, depth + 1)).join(',')}]`;
+  if (value === null || typeof value !== 'object') {
+    const json = JSON.stringify(value);
+    if (json === undefined) throw new Error('交易参数必须是 JSON 值');
+    return json;
+  }
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key], depth + 1)}`).join(',')}}`;
+}
+
+export function dexCommandFingerprintSuffix(hex: string): string {
+  return '.' + encodeBase64(`0x${hex}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function dexCommandId(operation: DexOperation, intent: DexCommandIntent, nonce: string, input: Record<string, unknown>): string {
+  if (nonce.length !== UUID_LENGTH || !UUID.test(nonce)) throw new Error('DEX 交易请求随机编号无效');
+  // The same SHA-256 implementation also works on plain HTTP without SubtleCrypto.
+  const hex = sha256(new TextEncoder().encode(canonicalJson(input))).slice(2);
+  return commandIdPrefix(operation, intent) + nonce.toLowerCase() + dexCommandFingerprintSuffix(hex);
 }
 
 export function isDexCommandId(value: unknown, operation: DexOperation, intent?: DexCommandIntent): value is string {
-  if (typeof value !== 'string' || !UUID.test(value.slice(-36))) return false;
-  const prefix = value.slice(0, -36);
+  const separator = -FINGERPRINT_LENGTH - 1;
+  if (typeof value !== 'string' || value.at(separator) !== '.' || !FINGERPRINT.test(value.slice(-FINGERPRINT_LENGTH))) return false;
+  const header = value.slice(0, separator), nonce = header.slice(-UUID_LENGTH);
+  if (nonce !== nonce.toLowerCase() || !UUID.test(nonce)) return false;
+  const prefix = header.slice(0, -UUID_LENGTH);
   return intent ? prefix === commandIdPrefix(operation, intent)
     : prefix === commandIdPrefix(operation, 'stop') || prefix === commandIdPrefix(operation, 'write');
 }

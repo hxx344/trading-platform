@@ -4,7 +4,7 @@ import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION, tradeRequestResolut
 } from '../trade-request.ts';
 import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
-import { DEX_COMMANDS, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
+import { DEX_COMMANDS, canonicalJson, dexCommandFingerprintSuffix, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
 
 interface CommandIdentity {
   subject: string;
@@ -38,13 +38,6 @@ function isIdentity(value: unknown): value is CommandIdentity {
 
 function sameIdentity(a: CommandIdentity, b: CommandIdentity): boolean {
   return a.subject === b.subject && a.operation === b.operation && a.fingerprint === b.fingerprint;
-}
-
-function canonicalJson(value: unknown, depth = 0): string {
-  if (depth > 64) throw new Error('交易参数嵌套过深');
-  if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item, depth + 1)).join(',')}]`;
-  if (!record(value)) return JSON.stringify(value);
-  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key], depth + 1)}`).join(',')}}`;
 }
 
 export function dexTradeStatus(operation: DexOperation, requestId: string, resolution: TradeRequestResolution): TradeRequestStatus {
@@ -124,7 +117,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
   return {
     read(operation: DexOperation, requestId: string, subject: string, project: Project): TradeRequestResolution {
       if (!isDexCommandId(requestId, operation)) return unknownRequest;
-      const claim = find(requestId.toLowerCase());
+      const claim = find(requestId);
       if (claim === 'unavailable') return unavailableRequest;
       return claim?.subject === digest(subject) && claim.operation === operation ? resolve(readRow(claim), project) : unknownRequest;
     },
@@ -144,8 +137,11 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       try { fingerprint = digest(canonicalJson(input)); }
       catch { return refused(400, 'invalid_body', '交易参数格式无效'); }
 
-      const id = requestId.toLowerCase();
-      const primary = dexCommandKey(id);
+      if (!requestId.endsWith(dexCommandFingerprintSuffix(fingerprint))) {
+        return refused(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号的参数指纹与提交内容不符，请核对原操作');
+      }
+
+      const primary = dexCommandKey(requestId);
       const row: CommandRow = { subject: digest(session), operation, fingerprint };
       const save = () => store.setState(primary, row, now());
       const reply = (resolution: TradeRequestResolution): DexPageAnswer => ({ status: 200, body: dexTradeStatus(operation, requestId, resolution) });
@@ -161,25 +157,25 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
         await run(body);
         return reply(unknownRequest);
       };
-      const prior = find(id);
+      const prior = find(requestId);
       if (prior !== null) return existingReply(prior);
       try {
-        const concurrent = reserve(id, row, primary);
+        const concurrent = reserve(requestId, row, primary);
         if (concurrent !== null) return existingReply(concurrent);
       } catch (error) {
         if (!reduction) throw error;
         // Fall back to a stop only while a trustworthy lookup still finds the number unused.
-        const afterFailure = find(id);
+        const afterFailure = find(requestId);
         if (afterFailure !== null) return existingReply(afterFailure);
         try {
-          const concurrent = reserve(id, row, reductionKey(id));
+          const concurrent = reserve(requestId, row, reductionKey(requestId));
           if (concurrent !== null) return existingReply(concurrent);
         } catch {
-          const uncertain = find(id);
+          const uncertain = find(requestId);
           if (uncertain !== null) return existingReply(uncertain);
-          // After restart, only a stop id still proves that the command cannot enable trading.
+          // With no durable claim, only a validated pure-stop id can prove its intent after restart.
           if (!pureStop) throw error;
-          retainedClaims.set(id, { ...row, rowKey: null });
+          retainedClaims.set(requestId, { ...row, rowKey: null });
         }
         return reduce(reduction);
       }

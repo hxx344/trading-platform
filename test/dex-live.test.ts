@@ -1102,8 +1102,9 @@ test('带号手动平仓先保存平仓意图和回执，写入失败不发单�
   h.enable(live, [NVDA]);
   await h.open(live, NVDA);
   const { id } = h.position(live);
-  const session = 's'.repeat(43);
-  const failedId = dexCommandId('live-close', 'write', randomUUID()), acceptedId = dexCommandId('live-close', 'write', randomUUID());
+  const session = 's'.repeat(43), input = { id };
+  const failedId = dexCommandId('live-close', 'write', randomUUID(), input);
+  const acceptedId = dexCommandId('live-close', 'write', randomUUID(), input);
   const store = h.store;
   const denied = createDexCommandStore({ ...store, setState(key, value, at) {
     store.setState(key, value, at);
@@ -1114,7 +1115,7 @@ test('带号手动平仓先保存平仓意图和回执，写入失败不发单�
     assert.ok(commit);
     return { status: 200, body: live.close(input, commit) };
   };
-  const body = (requestId: string) => ({ requestId, input: { id } });
+  const body = (requestId: string) => ({ requestId, input });
   await assert.rejects(denied.submit('live-close', body(failedId), session, close, project));
   assert.equal(h.position(live).state, 'open');
   assert.equal(h.store.liveStatus(id), 'open');

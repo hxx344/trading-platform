@@ -143,8 +143,8 @@ test('测速受理和运行起点一起持久化，发送前崩溃也能查到�
     const idle = bencher.idle(); releaseBaseline(new Response('{}'));
     await idle; db.close(); store.close(); rmSync(dir, { recursive: true, force: true });
   });
-  const subject = 's'.repeat(43), requestId = dexCommandId('order-bench-start', 'write', '33111111-eeee-4333-9444-555555555555');
   const input = { venue: 'lighter', symbol: 'NVDA', confirmed: true, count: 1 };
+  const subject = 's'.repeat(43), requestId = dexCommandId('order-bench-start', 'write', '33111111-eeee-4333-9444-555555555555', input);
   const first = await createDexCommandStore(store, () => T0).submit('order-bench-start', { requestId, input }, subject, async (body, commit) => ({
     status: 200, body: bencher.start(body, commit),
   }), () => undefined);
@@ -1166,22 +1166,6 @@ for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`
     let signalAtRelease1: boolean | null = null;
     let shutdownSignalAborted = false;
 
-    const stopId = dexCommandId('order-bench-stop', 'stop', randomUUID()), stopKey = dexCommandKey(stopId);
-    let failing = true;
-    const commands = createDexCommandStore({ ...store,
-      state(key) {
-        if (failing && fault === 'read' && key === stopKey) throw new Error('模拟测速命令查询失败');
-        return store.state(key);
-      },
-      setState(key, value, at) {
-        store.setState(key, value, at);
-        if (!failing) return;
-        if (fault === 'both-writes' && key.endsWith(stopId)) throw new Error('模拟两处测速编号写入失败');
-        if (key === stopKey && (fault === 'claim' || fault === 'receipt' && (value as { receipt?: unknown })?.receipt)) {
-          throw new Error('模拟测速命令写入失败');
-        }
-      },
-    }, () => wall);
     const bencher = createOrderBencher({
       store,
       keys,
@@ -1235,6 +1219,22 @@ for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`
     await probe1Entered;
 
     const subject = 's'.repeat(43), stopInput = { runId: started.active!.id };
+    const stopId = dexCommandId('order-bench-stop', 'stop', randomUUID(), stopInput), stopKey = dexCommandKey(stopId);
+    let failing = true;
+    const commands = createDexCommandStore({ ...store,
+      state(key) {
+        if (failing && fault === 'read' && key === stopKey) throw new Error('模拟测速命令查询失败');
+        return store.state(key);
+      },
+      setState(key, value, at) {
+        store.setState(key, value, at);
+        if (!failing) return;
+        if (fault === 'both-writes' && key.endsWith(stopId)) throw new Error('模拟两处测速编号写入失败');
+        if (key === stopKey && (fault === 'claim' || fault === 'receipt' && (value as { receipt?: unknown })?.receipt)) {
+          throw new Error('模拟测速命令写入失败');
+        }
+      },
+    }, () => wall);
     let calls = 0;
     const stop = async (body: unknown, commit?: DexCommandWrite) => {
       calls++;
@@ -1266,6 +1266,9 @@ for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`
     const restartedCommands = createDexCommandStore(store, () => wall);
     if (fault === 'both-writes') {
       assert.equal(restartedCommands.read('order-bench-stop', stopId, subject, () => undefined).state, 'unknown');
+      const changedRun = await restartedCommands.submit('order-bench-stop', { requestId: stopId, input: { runId: 'ob-next' } },
+        subject, async () => assert.fail('停止编号不能改为其他测速任务'), () => undefined);
+      assert.equal(changedRun.status, 409);
     }
     const reuse = await restartedCommands.submit('order-bench-start', { requestId: stopId, input: legacyStart }, subject,
       async () => assert.fail('停止编号不能启动测速'), () => undefined);

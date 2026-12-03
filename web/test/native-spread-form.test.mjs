@@ -206,6 +206,10 @@ test('手动平仓与自动开平仓请求各自校验适用的参数', () => {
   const form = { symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', quantity: '0.0250', mode: 'close', slippage: '10', open: '0.7', close: '-0.05', budget: '200', rounds: '2' };
   assert.equal(makeNativeTicket(form).quantity, '0.025'); assert.equal(makeNativeTicket(form).automation, undefined);
   assert.deepEqual(makeNativeTicket({ ...form, mode: 'auto' }).automation, { openPercent: '0.7', closePercent: '-0.05', maxLegUsdt: '200', rounds: 2 });
+  assert.deepEqual(makeNativeTicket({ ...form, mode: 'auto', openStrategy: 'immediate' }), makeNativeTicket({ ...form, mode: 'auto' }));
+  assert.equal(makeNativeTicket({ ...form, mode: 'auto', openStrategy: 'sustained-30s' }).automation.openStrategy, 'sustained-30s');
+  assert.equal(makeNativeTicket({ ...form, openStrategy: 'sustained-30s' }).automation, undefined);
+  assert.throws(() => makeNativeTicket({ ...form, mode: 'auto', openStrategy: ['sustained-30s'] }), /开仓触发方式/);
   assert.throws(() => makeNativeTicket({ ...form, mode: 'auto', close: '0.7' }));
   for (const badSymbol of ['CLUSDT', 'BZUSDT', 'SKHYUSDT', 'SKHYNIXUSDT', 'XAUUSDT', 'ANTUSDT', 'BTCUSDC', 'USDT', 'ARB-USDT-SWAP', 'LUNAUSDT', '1000PEPEUSDT', '1000000MOGUSDT', '1MBABYDOGEUSDT']) {
     assert.throws(() => makeNativeTicket({ ...form, symbol: badSymbol }), badSymbol);

@@ -23,6 +23,7 @@ import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 
 const phases = { waiting: '等待开仓', holding: '等待平仓', working: '委托执行中', review: '需人工核对', ended: '已结束' };
 const modes = { open: '手动开仓', close: '手动平仓', auto: '自动开平仓' };
+const openStrategies = [['immediate', '即时'], ['sustained-30s', '持续 30 秒']] as const;
 const READ_STATUS_TEXT: Record<NativeSlotState, string> = { live: '实时', stale: '已过期', loading: '读取中', error: '读取失败' };
 const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 const pct = (value: string) => Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 6 }) + '%';
@@ -58,9 +59,10 @@ function orderText(ticket: NativeTicket) {
   const rule = ticket.automation;
   const base = baseOfSymbol(ticket.symbol);
   const cross = VENUE_SETTLE[ticket.longVenue] !== VENUE_SETTLE[ticket.shortVenue];
+  const hold = rule?.openStrategy === 'sustained-30s' ? ' 且持续 30 秒' : '';
   return `${VENUE_NAMES[ticket.longVenue]}（${VENUE_SETTLE[ticket.longVenue]}）多 / ${VENUE_NAMES[ticket.shortVenue]}（${VENUE_SETTLE[ticket.shortVenue]}）空，每腿 ${ticket.quantity} ${base}。\n`
     + (cross ? '提示：两腿分别为 USDC 与 USDT 结算。\n' : '')
-    + (rule ? `价差 ≥ ${rule.openPercent}% 开仓，≤ ${rule.closePercent}% 平仓，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
+    + (rule ? `价差 ≥ ${rule.openPercent}%${hold}时开仓，≤ ${rule.closePercent}% 时平仓，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
 }
 
 function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView; stale: boolean; now: number }) {
@@ -556,7 +558,9 @@ function Ticket({
     if (normalizedSymbol !== form.symbol) set('symbol', normalizedSymbol);
     block(true); setMessage(null);
     try {
-      const result = nativePreview(await api('/api/native-spread/preview', { body: makeNativeTicket({ ...form, symbol: normalizedSymbol }), timeoutMs: 30_000 }));
+      const ticket = makeNativeTicket({ ...form, symbol: normalizedSymbol });
+      const result = nativePreview(await api('/api/native-spread/preview', { body: ticket, timeoutMs: 30_000 }));
+      if (result.intent.native.automation?.openStrategy !== ticket.automation?.openStrategy) throw new Error('服务返回的开仓触发方式与所选方式不一致，请重新预览。');
       if (here(epoch)) setPlan(result);
     } catch (error) {
       if (!here(epoch)) return;
@@ -679,6 +683,7 @@ function Ticket({
         </div>
         <div className="execution-row">{input('quantity', validSymbol ? `每腿数量（${base}）` : '每腿基础币数量')}{input('slippage', '价格保护（bp）')}</div>
         {form.mode === 'auto' && <div className="execution-row">{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（U）')}{input('rounds', '完整开平轮数')}</div>}
+        {form.mode === 'auto' && <div className="execution-row"><Choice label="开仓触发" value={form.openStrategy ?? 'immediate'} options={openStrategies} onChange={value => set('openStrategy', value)} /></div>}
         {form.mode === 'auto' && <p className="muted">开仓比较空腿买一与多腿卖一，平仓比较空腿卖一与多腿买一。两项毛价差均以多腿价格为分母，未扣手续费和资金费。规则在服务端运行。</p>}
         {crossSettle && <p className="ns-settlement-note" role="status">跨币结算提醒：{VENUE_NAMES[form.longVenue]} 结算币种为 {VENUE_SETTLE[form.longVenue]}，{VENUE_NAMES[form.shortVenue]} 为 {VENUE_SETTLE[form.shortVenue]}，请注意 USDC/USDT 汇率基差及双边保证金独立管理。</p>}
         {includesVar && <p className="muted">Variational 腿采用 OLP 询价成交（无 clientOrderId）：首腿支持保护价 IOC，对冲腿按市价成交。</p>}
@@ -780,7 +785,11 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const dialog = useDialogGuard(), ids = useRef(new RequestIds());
   const refresh = desk.refresh;
   const refreshVarSession = varSessionRes.refresh;
-  const accepted = useCallback((id: string | null) => { track(id); void refresh(); }, [refresh]);
+  const accepted = useCallback((id: string | null) => {
+    if (id === null) setForm(prev => prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev);
+    track(id);
+    void refresh();
+  }, [refresh]);
   const onVarSessionChanged = useCallback(() => {
     void refresh();
     void refreshVarSession();
@@ -898,7 +907,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         const rSettle = VENUE_SETTLE[rule.ticket.longVenue] === VENUE_SETTLE[rule.ticket.shortVenue] ? VENUE_SETTLE[rule.ticket.longVenue] : `${VENUE_SETTLE[rule.ticket.longVenue]}/${VENUE_SETTLE[rule.ticket.shortVenue]}`;
         return <article key={rule.id} className="execution-job"><header><div><h3>{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
           <p>{phases[rule.phase]} · {rule.note}</p></div>{rule.phase !== 'ended' && <button className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>停止规则</button>}</header>
-          <p>开仓 ≥ {rule.ticket.automation?.openPercent}% · 平仓 ≤ {rule.ticket.automation?.closePercent}% · 已完成 {rule.completed} / {rule.ticket.automation?.rounds} 轮</p>
+          <p>开仓 ≥ {rule.ticket.automation?.openPercent}%{rule.ticket.automation?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ {rule.ticket.automation?.closePercent}% · 已完成 {rule.completed} / {rule.ticket.automation?.rounds} 轮</p>
           <p>每腿目标 {rule.ticket.quantity} {rBase} · {rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {rule.ticket.automation?.maxLegUsdt} U（{rSettle}）</p>
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
           {rule.jobId && <button className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}

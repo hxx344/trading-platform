@@ -1,0 +1,57 @@
+import { reject, type Confirm, type Quote, type Venue } from '../contracts.ts';
+import type { NativePair, NativeTicket } from '../native-contracts.ts';
+
+interface NativeRulePlanLeg {
+  venue: Venue;
+  symbol: string;
+  baseline: string;
+  accountKey: string;
+  credentialVersion: number;
+  accountMode: string;
+  instrument: { contractSize: string };
+  quote: Pick<Quote, 'connectionGeneration'>;
+}
+
+export interface NativeRulePreview {
+  id: string;
+  intent: { native?: NativeTicket };
+  legs: readonly [NativeRulePlanLeg, NativeRulePlanLeg];
+  notional: string;
+}
+
+interface NativeRuleResult {
+  status: string;
+  reason: string | null;
+  endCode?: string | null;
+  legs: readonly { venue: string; symbol: string; side: string; filledBarrels: string }[];
+}
+
+/** A refusal throws. An unknown reply still requires a positive receipt for the original command. */
+type NativeRuleAcceptance = { accepted: true; job: { id: string } } | { accepted: 'unknown' };
+
+export interface NativeRuleExecution {
+  preview(ticket: NativeTicket, session: string, bounds: [string, string], openCap?: string): Promise<NativeRulePreview>;
+  confirmInTransaction(body: Confirm, session: string): NativeRuleAcceptance;
+  confirmedJob?(requestId: string, previewId: string, session: string): string | null;
+  job(id: string): NativeRuleResult;
+}
+
+export type NativeRuleBooks = readonly [Quote, Quote];
+
+export interface NativeRuleHooks extends NativeRuleExecution {
+  now(): number;
+  fence<T>(work: () => T): T;
+  books(pair: NativePair, quantity: string): Promise<NativeRuleBooks>;
+  /** Same whole-pair and connection checks used by books. Required to enable continuous opening. */
+  checkBooks?(books: NativeRuleBooks): { at: number; validUntil: number };
+}
+
+/** Must run in the same fenced SQLite transaction as the owning rule's progress update. */
+export function acceptNativeIntent(execution: NativeRuleExecution, command: Confirm, session: string): string {
+  const answer = execution.confirmInTransaction(command, session);
+  if (answer.accepted === true) return answer.job.id;
+  let id: string | null | undefined;
+  try { id = execution.confirmedJob?.(command.requestId, command.previewId, session); }
+  catch { /* A receipt we cannot verify also leaves the acceptance unknown. */ }
+  return id ?? reject('native_acceptance_unknown', `请求 ${command.requestId} 的受理结果未核实，请核对执行账本`, 409);
+}

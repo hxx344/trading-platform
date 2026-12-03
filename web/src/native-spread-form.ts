@@ -1,5 +1,5 @@
 import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
-import { parseNativeTicket, type NativePair } from '../../src/native-contracts.ts';
+import { parseNativeTicket, type NativeOpenStrategyId, type NativePair } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
 import { isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../../src/live/native-symbols.ts';
@@ -139,11 +139,14 @@ export function varScreenerNativeHref(
   return `#/native-spread/${symbol}/${longVenue}/${shortVenue}`;
 }
 
-export interface NativeForm extends NativePair { mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string }
+export interface NativeForm extends NativePair {
+  mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
+  openStrategy?: NativeOpenStrategyId;
+}
 export function makeNativeTicket(form: NativeForm) {
   return parseNativeTicket({ symbol: form.symbol.trim().toUpperCase(), longVenue: form.longVenue, shortVenue: form.shortVenue, action: form.mode === 'close' ? 'close' : 'open',
     quantity: form.quantity.trim(), slippageBps: Number(form.slippage), ...(form.mode === 'auto' ? { automation: {
-      openPercent: form.open.trim(), closePercent: form.close.trim(), maxLegUsdt: form.budget.trim(), rounds: Number(form.rounds),
+      openPercent: form.open.trim(), closePercent: form.close.trim(), maxLegUsdt: form.budget.trim(), rounds: Number(form.rounds), openStrategy: form.openStrategy,
     } } : {}) });
 }
 

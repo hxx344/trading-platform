@@ -3,7 +3,9 @@ import { cmp, fromUnits, units } from './decimal.ts';
 import { isNativeSymbol } from './live/native-symbols.ts';
 
 export interface NativePair { symbol: string; longVenue: Venue; shortVenue: Venue }
-export interface NativeAutomation { openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number }
+const NATIVE_OPEN_STRATEGIES = ['immediate', 'sustained-30s'] as const;
+export type NativeOpenStrategyId = typeof NATIVE_OPEN_STRATEGIES[number];
+export interface NativeAutomation { openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number; openStrategy?: NativeOpenStrategyId }
 export interface NativeTicket extends NativePair { action: Action; quantity: string; slippageBps: number; automation?: NativeAutomation }
 export function parseNativeTicket(input: unknown): NativeTicket {
   const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation']);
@@ -14,10 +16,12 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   const action = oneOf(row.action, ['open', 'close'] as const, '开平仓');
   const ticket: NativeTicket = { symbol, longVenue, shortVenue, action, quantity: decimalField(row.quantity, '每腿基础币数量'), slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点') };
   if (row.automation === undefined) return ticket;
-  const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds']);
+  const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds'], ['openStrategy']);
+  const openStrategy = rule.openStrategy === undefined ? 'immediate' : oneOf(rule.openStrategy, NATIVE_OPEN_STRATEGIES, '开仓触发方式');
   const openPercent = decimalField(rule.openPercent, '开仓价差', 'any'), closePercent = decimalField(rule.closePercent, '平仓价差', 'any');
   if (action !== 'open' || cmp(openPercent, closePercent) <= 0 || cmp(closePercent, '-100') <= 0) reject('native_threshold', '自动规则须从开仓开始，开仓阈值须高于平仓阈值，平仓阈值须大于 -100%');
-  return { ...ticket, automation: { openPercent, closePercent, maxLegUsdt: decimalField(rule.maxLegUsdt, '每腿开仓名义额上限'), rounds: integer(rule.rounds, 1, 100, '完整开平轮数') } };
+  return { ...ticket, automation: { openPercent, closePercent, maxLegUsdt: decimalField(rule.maxLegUsdt, '每腿开仓名义额上限'),
+    rounds: integer(rule.rounds, 1, 100, '完整开平轮数'), ...(openStrategy === 'immediate' ? {} : { openStrategy }) } };
 }
 
 export type NativeBooks = readonly [{ bid: string; ask: string }, { bid: string; ask: string }];

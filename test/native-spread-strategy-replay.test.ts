@@ -1,37 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spreadPercent, type NativeBooks } from '../src/native-contracts.ts';
-import { decideNativeOpen } from '../src/native-spread/strategy.ts';
+import { decideNativeOpen, nativeOpenStrategy, type NativeOpenObservation } from '../src/native-spread/strategy.ts';
 
-/** The replay clock and the two book subscriptions provide the metadata around a native price decision. */
-interface Observation {
-  at: number;
-  validUntil: number;
-  longGeneration: number;
-  shortGeneration: number;
-  books: NativeBooks;
-}
-
-type Decision = (frame: Observation) => ReturnType<typeof decideNativeOpen>;
-
-function sustained(decide: Decision, holdMs: number): Decision {
-  let previous: Observation | undefined;
-  let since: number | null = null;
-  return frame => {
-    if (previous && (frame.at < previous.at || frame.at >= previous.validUntil ||
-      frame.longGeneration !== previous.longGeneration || frame.shortGeneration !== previous.shortGeneration)) since = null;
-    previous = frame;
-    const intent = decide(frame);
-    if (!intent) {
-      since = null;
-      return null;
-    }
-    since ??= frame.at;
-    return frame.at - since >= holdMs ? intent : null;
-  };
-}
-
-function firstTrigger(frames: readonly Observation[], decide: Decision) {
+function firstTrigger(frames: readonly NativeOpenObservation[], decide: (frame: NativeOpenObservation) => ReturnType<typeof decideNativeOpen>) {
   for (const frame of frames) {
     const intent = decide(frame);
     if (intent) return { at: frame.at, intent };
@@ -41,7 +13,6 @@ function firstTrigger(frames: readonly Observation[], decide: Decision) {
 
 const qualifying: NativeBooks = [{ bid: '99.9', ask: '100' }, { bid: '101', ask: '101.1' }];
 const below: NativeBooks = [qualifying[0], { bid: '100.999999', ask: '101.1' }];
-const open: Decision = frame => frame.at < frame.validUntil ? decideNativeOpen(frame.books, '1') : null;
 
 test('原生价差离线回放：即时与持续 30 秒两个策略共享同一段双腿行情', () => {
   const intent = { action: 'open', reason: 'open_threshold', bounds: ['100', '101'] };
@@ -50,21 +21,26 @@ test('原生价差离线回放：即时与持续 30 秒两个策略共享同一�
     ['long reconnect', 55], ['short reconnect', 55], ['missing frames', 58],
   ] as const;
   for (const [scenario, expected] of cases) {
-    const frames: Observation[] = [];
+    const frames: NativeOpenObservation[] = [];
     for (let second = 0; second <= 60; second++) {
       if (scenario === 'missing frames' && second >= 25 && second < 28) continue;
       const at = second * 1_000;
       frames.push({
         at,
         validUntil: scenario === 'stale' && second === 25 ? at : at + 1_500,
-        longGeneration: scenario === 'long reconnect' && second >= 25 ? 2 : 1,
-        shortGeneration: scenario === 'short reconnect' && second >= 25 ? 2 : 1,
+        generations: [scenario === 'long reconnect' && second >= 25 ? 2 : 1, scenario === 'short reconnect' && second >= 25 ? 2 : 1],
         books: scenario === 'below' && second === 25 ? below : qualifying,
       });
     }
-    assert.deepEqual(firstTrigger(frames, open), { at: 0, intent }, scenario);
-    assert.deepEqual(firstTrigger(frames, sustained(open, 30_000)), { at: expected * 1_000, intent }, scenario);
+    assert.deepEqual(firstTrigger(frames, nativeOpenStrategy().create('1')), { at: 0, intent }, scenario);
+    assert.deepEqual(firstTrigger(frames, nativeOpenStrategy('sustained-30s').create('1')), { at: expected * 1_000, intent }, scenario);
   }
+});
+
+test('持续策略在时钟回拨后重新开始计算 30 秒', () => {
+  const frame = (at: number): NativeOpenObservation => ({ at, books: qualifying, validUntil: at + 10_001, generations: [1, 2] });
+  const frames = [0, 10_000, 20_000, 15_000, 25_000, 35_000, 44_999, 45_000].map(frame);
+  assert.equal(firstTrigger(frames, nativeOpenStrategy('sustained-30s').create('1'))?.at, 45_000);
 });
 
 test('即时开仓用原始盘口精度比较负阈值，恰好达到时触发', () => {

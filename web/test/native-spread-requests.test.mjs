@@ -30,6 +30,10 @@ for (const kind of ['manual', 'auto']) test(`${kind} 发送前保存身份，刷
   assert.throws(() => reopened.begin(kind, previewId, null));
   const preview = openPreview(previewId, kind === 'auto');
   assert.deepEqual(nativeResolution(pending, { state: 'available', preview }).preview.intent.native, preview.intent.native);
+  if (kind === 'auto') {
+    preview.intent.native.automation.openStrategy = 'sustained-30s';
+    assert.equal(nativeResolution(pending, { state: 'available', preview }).preview.intent.native.automation.openStrategy, 'sustained-30s');
+  }
   assert.deepEqual(reopened.begin(kind, previewId, pending), sent);
   assert.deepEqual(nativeResolution(pending, { state: 'unknown', preview }), { state: 'unknown' });
   const id = kind === 'auto' ? previewId : randomUUID();

@@ -496,12 +496,13 @@ test('entropyFirstFillTimes：同一自编号取最早一条成交，限行数�
       row(hashA, 7, null, T0 - 200),
       row(hashB, 8, '0xee', T0 - 250),
     ] as Parameters<typeof store.upsertEntropyFills>[0]);
-    assert.deepEqual(store.entropyFirstFillTimes(hashA, 0, 100), [
+    const rows = (accountHash: string, from: number, limit: number) => store.entropyFirstFillTimes(accountHash, from, limit).map(item => ({ ...item }));
+    assert.deepEqual(rows(hashA, 0, 100), [
       { cloid: '0xcc', time: T0 - 300 }, { cloid: '0xbb', time: T0 - 500 }, { cloid: '0xaa', time: T0 - 950 }, { cloid: '0xdd', time: T0 - 5_000 },
     ], '按每个自编号最早的成交时刻倒序，不是按最新一条');
     assert.deepEqual(store.entropyFirstFillTimes(hashA, 0, 2).map(item => item.cloid), ['0xcc', '0xbb'], '限行数时丢的是最旧的自编号');
     assert.deepEqual(store.entropyFirstFillTimes(hashA, T0 - 1_000, 100).map(item => item.cloid), ['0xcc', '0xbb', '0xaa'], '起点之前的成交不取');
-    assert.deepEqual(store.entropyFirstFillTimes(hashB, 0, 100), [{ cloid: '0xee', time: T0 - 250 }]);
+    assert.deepEqual(rows(hashB, 0, 100), [{ cloid: '0xee', time: T0 - 250 }]);
     assert.deepEqual(store.entropyFirstFillTimes(accountHashOf(`0x${'9'.repeat(40)}`), 0, 100), []);
   } finally {
     store.close();

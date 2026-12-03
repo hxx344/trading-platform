@@ -1,0 +1,50 @@
+import { nearestBarrels, quantityForBarrels } from '../barrels.ts';
+import { reject, VENUE_NAMES } from '../contracts.ts';
+import { cmp, isZero } from '../decimal.ts';
+import { splitExposureBatches, type PairExecutionPolicy } from '../legs/pair-policy.ts';
+
+export const nativePairPolicy: PairExecutionPolicy = {
+  // Both legs use the same physical grid in the contract's base asset.
+  exposure: { unit: symbol => symbol.slice(0, -4) },
+  quoteQuantity: intent => intent.native?.quantity,
+  size(intent, [lead, hedge]) {
+    const ticket = intent.native ?? reject('native_ticket', '原生跨所需要有效的交易意图', 500);
+    if ((lead.instrument.assetClass ?? 'crypto') !== (hedge.instrument.assetClass ?? 'crypto')) {
+      reject('asset_class_mismatch', '两腿合约资产类别不一致（加密与股票/ETF 不可跨类配对），禁止下单', 409);
+    }
+    const leadQuantity = quantityForBarrels(ticket.quantity, lead.instrument);
+    const hedgeQuantity = quantityForBarrels(ticket.quantity, hedge.instrument);
+    if (leadQuantity !== null && hedgeQuantity !== null) return [leadQuantity, hedgeQuantity];
+    const [low, high] = nearestBarrels(ticket.quantity, [lead.instrument, hedge.instrument]);
+    return reject('native_step', `每腿 ${ticket.quantity} ${ticket.symbol.slice(0, -4)} 无法同时满足两所数量步长，可用相邻数量 ${low} 或 ${high}`);
+  },
+  checkPreview(intent, { legs, notional }) {
+    const automation = intent.native?.automation;
+    if (!automation) return;
+    if (legs.some(leg => !isZero(leg.baseline))) reject('native_position', '启动自动规则需要两腿的同方向持仓均为零', 409);
+    if (cmp(notional, automation.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
+  },
+  split: (legs, count) => splitExposureBatches(legs, count, legs[0].symbol.slice(0, -4), '基础币'),
+  orders: {
+    async checkInstrument(job, leg, reads, hedgeQuantity) {
+      const current = await reads.instrument(leg.venue, leg.symbol);
+      const sameCatalog = current.catalogVersion === leg.instrument.catalogVersion;
+      if (cmp(current.contractSize, leg.instrument.contractSize) !== 0 || (!hedgeQuantity && !sameCatalog)) {
+        reject('native_instrument', '原生合约目录规则已变化，请重新核对', 409);
+      }
+      // After a lead fill, a harmless catalog revision still allows a market hedge.
+      if (hedgeQuantity && !sameCatalog) {
+        const quote = job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0
+          ? await reads.freshBook(leg.venue, leg.symbol) : leg.quote;
+        reads.checkQuantity({ ...leg, quantity: hedgeQuantity }, current, quote, job.action);
+      }
+    },
+    checkLeadBudget(job, leg, notional) {
+      if (job.nativeOpenCap && cmp(notional(), job.nativeOpenCap) > 0) {
+        reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
+      }
+    },
+    leadEndCode: code => code === 'native_budget' ? code : undefined,
+    hedgeWaitReason: code => ['quote_stale', 'quote_incomplete', 'quote_future'].includes(code) ? '合约最小名义额的新盘口' : undefined,
+  },
+};

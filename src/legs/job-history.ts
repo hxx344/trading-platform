@@ -1,21 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { GOLD_SYMBOL, MARKET_SYMBOLS, OIL_SYMBOLS, marketOfSymbols, reject, type Action, type Market, type PositionSide } from '../contracts.ts';
+import type { Action, Market, PositionSide } from '../contracts.ts';
+import type { Job, Preview } from './executor.ts';
 
-export function marketOfJob(job: { market?: 'native'; legs: readonly { symbol: string }[] }): Market {
-  return job.market === 'native' ? 'native' : marketOfSymbols(job.legs.map(leg => leg.symbol));
-}
-
-// Historical rows have no market field except native. In particular an oil lead may belong to a gold-oil job.
-const goldLeg = "EXISTS (SELECT 1 FROM json_each(jobs.json, '$.legs') WHERE json_extract(value, '$.symbol') = ?)";
-const firstIn = (symbols: readonly string[]) => `json_extract(json, '$.legs[0].symbol') IN (${symbols.map(() => '?').join(', ')})`;
-function marketCondition(market: Market): { where: string; params: readonly string[] } {
-  switch (market) {
-    case 'native': return { where: "json_extract(json, '$.market') = 'native'", params: [] };
-    case 'goldoil': return { where: goldLeg, params: [GOLD_SYMBOL] };
-    case 'oil': return { where: `${firstIn(OIL_SYMBOLS)} AND NOT ${goldLeg}`, params: [...OIL_SYMBOLS, GOLD_SYMBOL] };
-    case 'hynix': return { where: firstIn(MARKET_SYMBOLS.hynix), params: MARKET_SYMBOLS.hynix };
-    default: return reject('invalid_value', '交易品种无效');
-  }
+export interface JobMarketFilter { where: string; params: readonly string[] }
+export interface PairJobRecords {
+  marketOfJob(job: Pick<Job, 'market' | 'legs'>): Market;
+  marketCondition(market: Market): JobMarketFilter;
+  jobFields(plan: Preview): Pick<Job, 'market' | 'nativeOpenCap'>;
 }
 
 export interface JobFillLeg { accountKey: string; side: PositionSide; symbol: string; filled: string; uncertain: boolean }
@@ -29,7 +20,7 @@ export interface JobFillHistory {
   fills(id: string): JobFills;
 }
 
-export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills']): JobFillHistory & {
+export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'], marketCondition: PairJobRecords['marketCondition']): JobFillHistory & {
   recent(count: number, market?: Market): { id: string }[];
 } {
   return {

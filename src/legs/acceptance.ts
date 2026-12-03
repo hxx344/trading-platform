@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { reject, VENUE_NAMES, type Action, type Confirm, type Venue } from '../contracts.ts';
 import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from './executor.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
+import type { PairJobRecords } from './job-history.ts';
 import type { Store } from '../store.ts';
 
 export const REBALANCE_ACTION: Record<RebalanceMethod, Action> = { reduce: 'close', add: 'open' };
@@ -17,7 +18,7 @@ const lockResources = (value: { legs: readonly PlannedLeg[]; rebalance?: { count
 
 /** Confirmation methods run inside the caller's fenced write on this SQLite connection. */
 export function createAcceptance<View>({
-  db, now, generation, draining, accountMatches, requireRebalanceAuthority, checkPlanNotional, checkPairOwnership, readJob, jobView, acceptedEvent,
+  db, now, generation, draining, accountMatches, requireRebalanceAuthority, checkPlanNotional, checkPairOwnership, jobFields, readJob, jobView, acceptedEvent,
 }: {
   db: Store['db'];
   now: () => number;
@@ -27,6 +28,7 @@ export function createAcceptance<View>({
   requireRebalanceAuthority: (venue: Venue, accountKey: string) => void;
   checkPlanNotional: (plan: Preview, action: Action) => void;
   checkPairOwnership: (plan: Preview, session: string) => void;
+  jobFields: PairJobRecords['jobFields'];
   readJob: (id: string) => Job;
   jobView: (id: string) => View;
   acceptedEvent: (jobId: string, detail: Record<string, unknown>) => void;
@@ -86,10 +88,11 @@ export function createAcceptance<View>({
     // Inside the write transaction, so two confirms cannot both fit under the running total.
     checkPlanNotional(plan, action);
     const id = group?.jobId ?? randomUUID();
+    const fields = jobFields(plan);
     const insert = db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)');
     // Validate any caller-provided acceptance time after the reads, just before writing the job.
     const acceptedAt = sampleAcceptanceTime?.();
-    const base = { id, ...(plan.intent.market === 'native' ? { market: 'native' as const } : {}), ...(!plan.rebalance && plan.nativeOpenCap ? { nativeOpenCap: plan.nativeOpenCap } : {}), status: 'accepted' as const, reason: null, createdAt: acceptedAt ?? now(), deadlineAt: (acceptedAt ?? now()) + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
+    const base = { id, ...fields, status: 'accepted' as const, reason: null, createdAt: acceptedAt ?? now(), deadlineAt: (acceptedAt ?? now()) + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
     const job: Job = plan.rebalance
       ? { ...base, legs: plan.legs, rebalance: { method: plan.rebalance.method, counter: plan.rebalance.counter } }
       : { ...base, legs: plan.legs, ...(plan.batches && plan.intent.batches ? { batches: plan.batches, batchIntervalMs: plan.intent.batches.intervalMs, batchDoneAt: null } : {}), ...(group ? { group: { id: group.id, index: group.index, peer: group.peer }, peerHalt: null } : {}) };

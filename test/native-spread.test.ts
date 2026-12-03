@@ -49,6 +49,31 @@ async function executionFixture(run: (h: Harness, hooks: NativeRuleHooks) => Pro
   });
 }
 
+test('原生仓位保留缺失连接器的旧账户并报告读失败，明确下线的连接器除外', () => fixture(async h => {
+  const restart = (connectors: VenueConnector[]) => {
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, connectors, now: () => h.clock.now, nativeRules: createNativeRules });
+    assert.equal(h.ex.acquire(), true);
+  };
+
+  restart([h.binance]);
+  const missing = await h.ex.refreshNativePortfolio();
+  assert.deepEqual(missing.venues, ['binance']);
+  assert.deepEqual(missing.portfolio.accounts.map(account => account.venue), ['binance', 'bybit']);
+  assert.match(missing.portfolio.accounts[1]!.positions.error ?? '', /Bybit.*持仓/);
+  assert.match(missing.portfolio.accounts[1]!.balance.error ?? '', /Bybit.*余额/);
+  assert.deepEqual([missing.portfolio.summary.complete, missing.portfolio.summary.balanceComplete], [false, false]);
+  await assert.rejects(h.ex.nativePreview(manual, SESSION), { code: 'account_missing' });
+
+  (h.bybit as VenueConnector).available = () => false;
+  restart([h.binance, h.bybit]);
+  const unavailable = await h.ex.refreshNativePortfolio();
+  assert.deepEqual(unavailable.venues, ['binance']);
+  assert.deepEqual(unavailable.portfolio.accounts.map(account => account.venue), ['binance']);
+  assert.deepEqual([unavailable.portfolio.summary.complete, unavailable.portfolio.summary.balanceComplete], [true, true]);
+  await assert.rejects(h.ex.nativePreview(manual, SESSION), { code: 'account_missing' });
+}));
+
 test('原生规则二次预览传递实际用到的两腿报价，落盘与公开回查使用原预览字段', t => executionFixture(async (h, hooks) => {
   h.binance.setBook(manual.symbol, { bid: '98999', ask: '99000' });
   h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' });
@@ -462,6 +487,25 @@ test('首腿成交后的对冲允许兼容目录更新，合约面值变化则�
     assert.equal(h.bybit.arrived.place, sizeChanged ? 0 : 1);
   });
 });
+
+test('未启用原生新任务的执行器接管旧任务时仍验证合约面值并保锁', () => fixture(async h => {
+  const command = confirm((await h.ex.nativePreview(manual, SESSION)).id);
+  const id = h.ex.confirm(command, SESSION).job.id;
+  await h.ex.tickJobs();
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+  h.ex.close();
+  h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit], now: () => h.clock.now });
+  assert.equal(h.ex.acquire(), true);
+  assert.equal(h.ex.nativeConfigured(), false);
+  assert.equal(h.ex.confirmedJob(command.requestId, command.previewId, SESSION), id);
+  await assert.rejects(h.ex.nativePreview(manual, SESSION), { code: 'native_unavailable' });
+
+  h.bybit.instruments.get(manual.symbol)!.contractSize = '10';
+  const job = await settle(h, id);
+  assert.deepEqual([job.status, job.locked, job.market], ['attention', true, 'native']);
+  assert.match(job.reason ?? '', /原生合约目录规则已变化/);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+}));
 
 test('规则达到指定轮数即结束，停止与规则二次预览交错时不接受新任务', () => fixture(async h => {
   const spec = { ...auto, automation: { ...auto.automation, rounds: 2 } };

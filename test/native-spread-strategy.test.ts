@@ -611,3 +611,104 @@ test('从 v0.165.0 归档加载原规则和执行器，接管同一 SQLite 后�
     await checkEnded(h, controls, command, 2);
   }));
 });
+
+const rollback166Source = process.env.TP_NATIVE_ROLLBACK_166_SOURCE;
+test('v0.166.0 与当前执行器双向接管同一 SQLite 的持续规则与已发送任务', { skip: !rollback166Source }, async t => {
+  assert.ok(rollback166Source);
+  assert.equal(JSON.parse(readFileSync(resolve(rollback166Source, 'package.json'), 'utf8')).version, '0.166.0');
+  const [executor, rules, store] = await Promise.all(['executor.ts', 'native-spread/rules.ts', 'store.ts']
+    .map(file => import(pathToFileURL(resolve(rollback166Source, 'src', file)).href)));
+  const previous: LegacyNative = { createExecutor: executor!.createExecutor, createNativeRules: rules!.createNativeRules, openStore: store!.openStore };
+
+  async function withVersions(run: (h: Harness, takeOver: (usePrevious: boolean) => void) => Promise<void>) {
+    const h = createHarness();
+    const previousStore = previous.openStore(h.file);
+    let monotonic = 0;
+    const advance = h.advance;
+    h.advance = ms => { monotonic += ms; advance(ms); };
+    function takeOver(usePrevious: boolean) {
+      const generation = h.ex.generation;
+      h.ex.close();
+      const makeExecutor = usePrevious ? previous.createExecutor : createExecutor;
+      const makeRules = usePrevious ? previous.createNativeRules : createNativeRules;
+      h.ex = makeExecutor({ store: usePrevious ? previousStore : h.store, connectors: [h.binance, h.bybit],
+        now: () => h.clock.now,
+        nativeRules: (db, hooks) => makeRules(db, { ...hooks, monotonicNow: () => monotonic }),
+      });
+      assert.equal(h.ex.acquire(), true);
+      assert.equal(h.ex.generation, generation + 1);
+    }
+    try {
+      h.binance.setBook(manual.symbol, { bid: '98999', ask: '99000' });
+      h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' });
+      await run(h, takeOver);
+    } finally { h.ex.close(); previousStore.close(); h.dispose(); }
+  }
+
+  async function start(h: Harness) {
+    bindAccounts(h.ex);
+    const command = confirm((await autoPreview(h, 'sustained-30s')).id);
+    assert.equal(h.ex.startNative(command, SESSION).duplicate, false);
+    return command;
+  }
+
+  for (const sendOnPrevious of [true, false]) {
+    await t.test(sendOnPrevious ? '正式版执行首腿，候选使用原回执接管部分成交' : '候选执行首腿，正式版使用原回执接管部分成交', () => withVersions(async (h, takeOver) => {
+      takeOver(!sendOnPrevious);
+      const command = await start(h);
+      await sample(h);
+      await sample(h, 5_000);
+      takeOver(sendOnPrevious);
+      assert.equal(h.ex.startNative(command, SESSION).duplicate, true);
+      assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.phase, rule.ticket.automation?.openStrategy]), [['waiting', 'sustained-30s']]);
+      await sample(h);
+      await hold(h);
+      const id = h.ex.nativeState().jobs[0]!.id;
+      const receipt = h.store.db.prepare("SELECT json_extract(json, '$.requestId') AS requestId, json_extract(json, '$.previewId') AS previewId FROM jobs WHERE id=?").get(id)!;
+      h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.006' });
+      await h.ex.tickJobs();
+      assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+      assert.deepEqual([h.ex.jobView(id).status, h.ex.jobView(id).locked, h.ex.jobView(id).legs[0]!.filledQuantity], ['running', true, '0.006']);
+
+      takeOver(!sendOnPrevious);
+      assert.equal(h.ex.confirmedJob(String(receipt.requestId), String(receipt.previewId), `native-rule:${command.previewId}`), id);
+      assert.equal(h.ex.nativeState().rules[0]!.jobId, id);
+      const hedged = await settle(h, id);
+      assert.deepEqual([hedged.status, hedged.locked, hedged.legs[1]!.filledQuantity], ['completed', false, '0.006']);
+      assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 1]);
+      await sample(h);
+      assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.phase, rule.held]), [['holding', '0.006']]);
+
+      takeOver(sendOnPrevious);
+      h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99012' });
+      await sample(h);
+      const closing = h.ex.nativeState().jobs.find(job => job.action === 'close')!;
+      assert.deepEqual(closing.legs.map(leg => leg.plannedQuantity), ['0.006', '0.006']);
+      assert.equal((await settle(h, closing.id)).status, 'completed');
+      await sample(h);
+      assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.phase, rule.held]), [['ended', '0']]);
+      assert.deepEqual([h.binance.position(SIM_ACCOUNTS.binance, manual.symbol, 'long'), h.bybit.position(SIM_ACCOUNTS.bybit, manual.symbol, 'short')], ['0', '0']);
+    }));
+  }
+
+  await t.test('未达对冲步长的敞口往返保留原任务和两把合约锁', () => withVersions(async (h, takeOver) => {
+    takeOver(true);
+    h.bybit.instruments.get(manual.symbol)!.quantityStep = '0.01';
+    const command = await start(h);
+    await sample(h);
+    await hold(h);
+    const id = h.ex.nativeState().jobs[0]!.id;
+    h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.001' });
+    await h.ex.tickJobs();
+    takeOver(false);
+    assert.equal((await settle(h, id)).status, 'attention');
+    await sample(h);
+    assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.phase, rule.jobId]), [['review', id]]);
+    takeOver(true);
+    assert.equal(h.ex.jobView(id).locked, true);
+    assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM locks WHERE job_id=?').get(id)!.n, 2);
+    assert.equal(h.ex.stopNative(command.previewId).phase, 'ended');
+    await assert.rejects(h.ex.nativePreview({ ...manual, action: 'close', quantity: '0.001' }, SESSION), { code: 'symbol_locked' });
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+  }));
+});

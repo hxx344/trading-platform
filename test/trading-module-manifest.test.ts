@@ -13,7 +13,7 @@ import { oilModule } from '../src/oil/module.ts';
 import { ondoModule } from '../src/ondo/module.ts';
 import { optionsModule } from '../src/options/module.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
-import { oilViews, openOilRules } from '../src/service/oil.ts';
+import { oilSwitchBlockers, oilViews, openOilRules } from '../src/service/oil.ts';
 import { SIM_BINDINGS } from '../src/simulation.ts';
 import { createHarness } from './harness.ts';
 
@@ -27,14 +27,18 @@ test('原油组只登记一个停用开关，探测器读同一执行账本的�
   const h = createHarness();
   t.after(() => h.dispose());
   const market = { connectors: [h.binance, h.bybit], accounts: SIM_BINDINGS, now: () => h.clock.now };
+  const markets = { market: createOilMarket(market), hynix: createHynixMarket(market), goldoil: createGoldOilMarket(market) };
   const oil = {
     config: { accounts: [...SIM_BINDINGS] }, connectors: market.connectors, locks: { release: unexpected },
-    market: createOilMarket(market), hynix: createHynixMarket(market), goldoil: createGoldOilMarket(market),
+    ...markets,
   };
   const rules = openOilRules(oil, h.dir, { log: unexpected });
   try {
     const modules = assembleExecutorModules({
-      oil: oilModule({ oil, views: oilViews(oil, h.ex, rules), execution: h.ex, ledger: h.store.db, rules, notifyRuleBlocked: unexpected, log: unexpected }),
+      oil: oilModule({
+        markets, views: oilViews(oil, h.ex, rules), rules: { tick: rules.tick, notices: rules.notices, noticeSent: rules.noticeSent },
+        busy: () => oilSwitchBlockers(h.ex, h.store.db, rules), notifyRuleBlocked: unexpected, log: unexpected,
+      }),
       hynix: hynixModule({ market: empty, state: empty }),
       goldoil: goldoilModule({ market: empty, state: empty }),
     });
@@ -72,7 +76,11 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
   t.after(() => h.dispose());
   const events: string[] = [];
   let configured = false;
-  const execution = { ...h.ex, nativeConfigured: () => configured, async nativeLoop() { events.push('native'); } };
+  const { nativeRequestStatus, nativeState, refreshNativePortfolio, nativePreview, startNative, stopNative } = h.ex;
+  const execution = {
+    nativeRequestStatus, nativeState, refreshNativePortfolio, nativePreview, startNative, stopNative,
+    nativeConfigured: () => configured, async nativeLoop() { events.push('native'); },
+  };
   const body = { version: 1 };
   const modules = assembleExecutorModules({
     native: nativeSpreadModule(execution, {
@@ -112,6 +120,7 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
 test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完成撤单', async t => {
   const h = createHarness();
   t.after(() => h.dispose());
+  const { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl } = h.ex;
   const events: string[] = [];
   const notifier = {
     notify(_text: string, category?: string) { events.push(category!); return null; },
@@ -142,7 +151,7 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
       async loop(ctx) { await ctx.pause(10); events.push('ondo-drain'); },
       switchBlockers: () => ['有活动挂单'],
     }),
-    ledger: asterLedgerModule(h.ex, undefined),
+    ledger: asterLedgerModule({ transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl }, undefined),
     unwind: asterUnwindModule({
       views: { state: unexpected, preview: unexpected, start: unexpected, pause: unexpected, resume: unexpected, cancel: unexpected, failure: unexpected },
       async loop() { events.push('unwind-run'); },

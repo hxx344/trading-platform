@@ -280,7 +280,15 @@ export function goldoilViews(oil: OilRuntime, executor: Executor) {
  * The market loops: oil and hynix books every 3 s (each round then the spread rules), positions every 15 s; with PnL, its positions every minute
  * and its ledgers every five minutes. Each round's reads carry their own timeout; a failure only marks the view.
  */
-export function oilLoops(oil: OilRuntime, context: { stopped(): boolean; pause(ms: number): Promise<void> }, log: (line: string) => void, rules?: OilRulesRuntime, pnl?: OilPnlRuntime, hynixCheck?: () => void, notifyOnce?: (key: string, text: string) => unknown): Promise<void>[] {
+export function oilLoops(
+  oil: Pick<OilRuntime, 'market' | 'hynix' | 'goldoil'>,
+  context: { stopped(): boolean; pause(ms: number): Promise<void> },
+  log: (line: string) => void,
+  rules?: Pick<OilRulesRuntime, 'tick' | 'notices' | 'noticeSent'>,
+  pnl?: Pick<OilPnlRuntime, 'sample' | 'syncLedgers'>,
+  hynixCheck?: () => void,
+  notifyOnce?: (key: string, text: string) => unknown,
+): Promise<void>[] {
   const every = (spacingMs: number, name: string, round: () => Promise<void>) => (async () => {
     while (!context.stopped()) {
       const started = Date.now();

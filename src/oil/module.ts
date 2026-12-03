@@ -1,15 +1,14 @@
 import type { ExecutorModule } from '../executor-module.ts';
-import { oilLoops, oilSwitchBlockers, type OilPnlRuntime, type OilRulesRuntime, type OilRuntime } from '../service/oil.ts';
+import { oilLoops, type OilPnlRuntime, type OilRulesRuntime } from '../service/oil.ts';
 import { oilHttp, type OilHttpViews } from './module-http.ts';
 
 export interface OilModuleRuntime {
-  oil: OilRuntime;
+  markets: Parameters<typeof oilLoops>[0];
   views: OilHttpViews;
-  execution: Parameters<typeof oilSwitchBlockers>[0];
-  ledger: Parameters<typeof oilSwitchBlockers>[1];
-  rules?: OilRulesRuntime;
-  pnl?: OilPnlRuntime;
+  rules?: Pick<OilRulesRuntime, 'tick' | 'notices' | 'noticeSent'>;
+  pnl?: Pick<OilPnlRuntime, 'sample' | 'syncLedgers'>;
   hynixCheck?: () => void;
+  busy(): string[];
   notifyRuleBlocked(key: string, text: string): unknown;
   log(line: string): void;
 }
@@ -19,8 +18,8 @@ export function oilModule(runtime: OilModuleRuntime | undefined): ExecutorModule
   return {
     http, configKey: 'oil', switchKey: 'oil',
     shell: { key: 'oil', enabled: http.enabled },
-    run: runtime && (context => oilLoops(runtime.oil, context, line => runtime.log(line), runtime.rules, runtime.pnl,
+    run: runtime && (context => oilLoops(runtime.markets, context, line => runtime.log(line), runtime.rules, runtime.pnl,
       runtime.hynixCheck, (key, text) => runtime.notifyRuleBlocked(key, text))),
-    busy: runtime && (() => oilSwitchBlockers(runtime.execution, runtime.ledger, runtime.rules)),
+    busy: runtime && (() => runtime.busy()),
   };
 }

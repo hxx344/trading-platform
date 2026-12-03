@@ -2,20 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, parseConfirm, reject, type Action } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
-import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeAutomation, type NativePair, type NativeTicket } from '../native-contracts.ts';
+import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
+import { decodeRule, encodeRule, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy } from './strategy.ts';
 
-type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
-interface Pending { action: Action; jobId: string }
-interface Principal { accountKey: string; credentialVersion: number; accountMode: string; contractSize: string }
-type RuleTicket = NativeTicket & { automation: NativeAutomation };
-interface Rule {
-  id: string; ticket: RuleTicket; principals: Principal[]; phase: Phase; held: string; positionVerified: boolean; completed: number;
-  stopping: boolean; pending: Pending | null; lastJob: string | null; note: string; createdAt: number;
-}
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
 type Source = NonNullable<ReturnType<typeof checkOpenSource>>['book'];
+type StoredRow = { ended: number; json: string; generation: number | null };
 const ruleSession = (id: string) => 'native-rule:' + id;
 const inFlight = (phase: Phase) => phase === 'working';
 const RULE_POLL_INTERVAL_MS = 5_000;
@@ -34,23 +28,28 @@ function validatePlan(rule: Pick<Rule, 'principals' | 'held' | 'ticket'>, plan: 
   if (action === 'open' && cmp(plan.notional, rule.ticket.automation.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
 }
 export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
-  // A feature-local additive schema. Earlier releases ignore it and keep opening the same executor database.
   db.exec(`CREATE TABLE IF NOT EXISTS native_spread_rules (
       id TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE, session TEXT NOT NULL,
       ended INTEGER NOT NULL CHECK (ended IN (0,1)), json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS native_spread_rules_ended ON native_spread_rules(ended);`);
-  const active = () => (db.prepare('SELECT json FROM native_spread_rules WHERE ended=0 ORDER BY rowid').all() as { json: string }[]).map(row => JSON.parse(row.json) as Rule);
+  const ruleColumns = 'ended,json,(SELECT generation FROM writer WHERE id=1) AS generation';
+  const decode = (row: StoredRow) => decodeRule(row.json, row.ended, row.generation);
+  const active = () => (db.prepare(`SELECT ${ruleColumns} FROM native_spread_rules WHERE ended=0 ORDER BY rowid`).all() as StoredRow[]).map(decode);
   const read = (id: string): Rule => {
-    const row = db.prepare('SELECT json FROM native_spread_rules WHERE id=?').get(id) as { json: string } | undefined;
-    return row ? JSON.parse(row.json) as Rule : reject('native_rule', '找不到这条原生规则', 404);
+    const row = db.prepare(`SELECT ${ruleColumns} FROM native_spread_rules WHERE id=?`).get(id) as StoredRow | undefined;
+    return row ? decode(row) : reject('native_rule', '找不到这条原生规则', 404);
   };
-  const update = (rule: Rule) => db.prepare('UPDATE native_spread_rules SET ended=?,json=? WHERE id=?').run(rule.phase === 'ended' ? 1 : 0, JSON.stringify(rule), rule.id);
+  const update = (rule: Rule) => {
+    const generation = inFlight(rule.phase) && !rule.stopping && rule.ticket.automation.openStrategy === 'sustained-30s'
+      ? (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number } | undefined)?.generation : undefined;
+    db.prepare('UPDATE native_spread_rules SET ended=?,json=? WHERE id=?').run(rule.phase === 'ended' ? 1 : 0, encodeRule(rule, generation), rule.id);
+  };
   const save = (rule: Rule) => hooks.fence(() => update(rule));
   const monotonicNow = hooks.monotonicNow ?? (() => performance.now());
   const observations = new Map<string, { percent: string; at: number; action: Action }>();
   const openChecks = new Map<string, ReturnType<Strategy['create']>>();
   const sources = new Map<string, [Source | undefined, Source | undefined]>();
-  const view = ({ principals: _principals, pending, ...rule }: Rule) => ({
+  const view = ({ principals: _principals, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
     ...rule, positionVerified: rule.positionVerified && !inFlight(rule.phase), jobId: pending?.jobId ?? rule.lastJob, observation: observations.get(rule.id) ?? null,
   });
   /** Called again inside the executor's confirm transaction, including for manual previews issued before the rule started. */
@@ -68,14 +67,13 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const plan = takePlan(body.previewId), native = plan.intent.native;
       if (!native?.automation) return reject('native_preview', '需要自动规则预览', 409);
       if (nativeOpenStrategy(native.automation.openStrategy).needsContinuity && !hooks.checkBooks) reject('native_strategy_unavailable', '执行器未启用持续开仓策略', 503);
-      // Older readers strictly parse automation and will refuse to run an opted-in rule after a rollback.
       const ticket: RuleTicket = { ...native, automation: native.automation };
       guard(ticket, session);
       if (active().length >= 12) reject('native_limit', '最多同时管理 12 条原生规则', 409);
       const rule: Rule = { id: plan.id, ticket, principals: plan.legs.map(principal), positionVerified: true, held: '0', completed: 0, phase: 'waiting',
         stopping: false, pending: null, lastJob: null, note: '等待开仓阈值', createdAt: hooks.now() };
       validatePlan(rule, plan, 'open');
-      db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, JSON.stringify(rule));
+      db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule));
       return { rule: view(rule), duplicate: false };
     });
   }
@@ -103,7 +101,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   function reconcile(rule: Rule) {
     const pending = rule.pending!;
     const jobId = pending.jobId, job = hooks.job(jobId);
-    if (job.status === 'accepted' || job.status === 'running') return;
+    if (job.status === 'accepted' || job.status === 'running') {
+      if (rule.renewContinuation) save(rule);
+      return;
+    }
     const [long, short] = job.legs;
     rule.lastJob = jobId; rule.pending = null;
     if (!long || !short || long.venue !== rule.ticket.longVenue || short.venue !== rule.ticket.shortVenue || long.side !== 'long' || short.side !== 'short'
@@ -253,7 +254,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return rows.length === 1 && rows[0]!.id === previewId && rows[0]!.request === requestId && rows[0]!.session === session
         ? { state: 'accepted', id: previewId } : { state: 'unknown' };
     },
-    view: () => [...active(), ...(db.prepare('SELECT json FROM native_spread_rules WHERE ended=1 ORDER BY rowid DESC LIMIT 20').all() as { json: string }[]).map(row => JSON.parse(row.json) as Rule)].map(view),
+    view: () => [...active(), ...(db.prepare(`SELECT ${ruleColumns} FROM native_spread_rules WHERE ended=1 ORDER BY rowid DESC LIMIT 20`).all() as StoredRow[]).map(decode)].map(view),
     tick: () => flight ??= pass().finally(() => { flight = null; }),
     nextPollDelayMs(elapsedMs: number) {
       const waiting = active().some(rule => rule.phase === 'waiting' && rule.ticket.automation?.openStrategy === 'sustained-30s');

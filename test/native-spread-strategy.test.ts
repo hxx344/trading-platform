@@ -1,19 +1,26 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import type { VenueConnector } from '../src/connector.ts';
 import { checkQuoteFresh, reject, type Confirm, type Quote } from '../src/contracts.ts';
 import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
 import type { NativeOpenStrategyId, NativeTicket } from '../src/native-contracts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { SIM_ACCOUNTS } from '../src/simulation.ts';
+import type { openStore, Store } from '../src/store.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 
 const manual = { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 } as const;
 const oldAutomation = { openPercent: '1', closePercent: '0.2', maxLegUsdt: '1100', rounds: 1 };
 const confirm = (previewId: string): Confirm => ({ previewId, requestId: randomUUID(), confirmLive: true });
 
+interface LegacyNative { createExecutor: typeof createExecutor; createNativeRules: typeof createNativeRules; openStore: typeof openStore }
 interface Controls {
   restart(): void;
+  rollback(legacy: LegacyNative): void;
   pause(): void;
   nextPollDelayMs(elapsedMs: number): number;
   monotonicAt: number;
@@ -30,12 +37,19 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
   const venues = [h.binance, h.bybit];
   const quoteReads = new Map<string, Quote>();
   let readingPreview = false;
+  let legacyStore: Store | undefined;
   let rules: ReturnType<typeof createNativeRules>;
   const controls: Controls = {
     pause() { rules.resetOpenObservations(); },
     nextPollDelayMs: elapsedMs => rules.nextPollDelayMs(elapsedMs),
     monotonicAt: 0,
     receipt: 'known', submitted: [], lookedUp: [],
+    rollback(legacy) {
+      h.ex.close();
+      legacyStore ??= legacy.openStore(h.file);
+      h.ex = legacy.createExecutor({ store: legacyStore, connectors: venues, now: () => h.clock.now, nativeRules: legacy.createNativeRules });
+      assert.equal(h.ex.acquire(), true);
+    },
     restart() {
       h.ex.close();
       h.ex = createExecutor({ store: h.store, connectors: venues, now: () => h.clock.now, nativeRules(db, hooks) {
@@ -102,7 +116,7 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
     h.binance.setBook(manual.symbol, { bid: '98999', ask: '99000' });
     h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' });
     await run(h, controls);
-  } finally { h.ex.close(); h.dispose(); }
+  } finally { h.ex.close(); legacyStore?.close(); h.dispose(); }
 }
 
 async function autoPreview(h: Harness, openStrategy?: NativeOpenStrategyId) {
@@ -146,7 +160,10 @@ for (const strategy of [undefined, 'sustained-30s'] as const) {
     assert.deepEqual(h.ex.nativeRequestStatus(query, 'other-session'), { state: 'unknown' });
 
     const ruleRow = h.store.db.prepare('SELECT json FROM native_spread_rules WHERE id=?').get(plan.id)!;
-    assert.deepEqual(JSON.parse(String(ruleRow.json)).ticket.automation, strategy ? { ...oldAutomation, openStrategy: strategy } : oldAutomation);
+    const stored = JSON.parse(String(ruleRow.json));
+    assert.deepEqual(stored.ticket.automation, oldAutomation);
+    assert.equal(stored.phase, strategy ? 'review' : 'waiting');
+    assert.equal(stored.sustainedOpen?.resume.phase, strategy ? 'waiting' : undefined);
     await sample(h);
     if (strategy) await hold(h);
     const jobs = h.ex.nativeState().jobs;
@@ -157,6 +174,11 @@ for (const strategy of [undefined, 'sustained-30s'] as const) {
     const [{ command: submitted, session }] = controls.submitted;
     assert.equal(h.ex.confirmedJob(submitted.requestId, submitted.previewId, session), opening.id);
     assert.equal(h.ex.nativeState().rules[0]!.jobId, opening.id);
+    if (strategy) {
+      const storedWorking = JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules WHERE id=?').get(plan.id)!.json));
+      assert.deepEqual([storedWorking.phase, storedWorking.stopping, storedWorking.sustainedOpen.continuing.jobId], ['working', true, opening.id]);
+      assert.equal(h.ex.nativeState().rules[0]!.stopping, false);
+    }
     h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.006' });
     assert.equal((await settle(h, opening.id)).status, 'completed');
     controls.restart();
@@ -430,3 +452,158 @@ test('持续策略登记失败时连同任务与执行回执回滚', () => fixtu
   assert.equal(h.store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='job-accepted'").get()!.n, 0);
   assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM previews WHERE consumed_job IS NOT NULL').get()!.n, 0);
 }));
+
+test('两次同版接管都核对了同一在途任务时可继续管理该规则', () => fixture(async (h, controls) => {
+  h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+  await sample(h);
+  await hold(h);
+  const id = h.ex.nativeState().rules[0]!.jobId!;
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(id).status, 'running');
+  for (let handoff = 0; handoff < 2; handoff++) {
+    controls.restart();
+    await sample(h);
+    const [rule] = h.ex.nativeState().rules;
+    assert.deepEqual([rule!.phase, rule!.stopping, rule!.jobId], ['working', false, id]);
+  }
+  assert.equal((await settle(h, id)).status, 'completed');
+  await sample(h);
+  assert.deepEqual([h.ex.nativeState().rules[0]!.phase, h.ex.nativeState().rules[0]!.held], ['holding', '0.01']);
+}));
+
+const rollbackSource = process.env.TP_NATIVE_ROLLBACK_SOURCE;
+test('从 v0.165.0 归档加载原规则和执行器，接管同一 SQLite 后再次升级', { skip: !rollbackSource }, async t => {
+  assert.ok(rollbackSource);
+  assert.equal(JSON.parse(readFileSync(resolve(rollbackSource, 'package.json'), 'utf8')).version, '0.165.0');
+  const [executor, rules, store] = await Promise.all(['executor.ts', 'native-spread/rules.ts', 'store.ts']
+    .map(file => import(pathToFileURL(resolve(rollbackSource, 'src', file)).href)));
+  const legacy: LegacyNative = { createExecutor: executor!.createExecutor, createNativeRules: rules!.createNativeRules, openStore: store!.openStore };
+  const closeTicket = { ...manual, action: 'close' } as const;
+  const start = async (h: Harness, openStrategy?: NativeOpenStrategyId) => {
+    const command = confirm((await autoPreview(h, openStrategy)).id);
+    assert.equal(h.ex.startNative(command, SESSION).duplicate, false);
+    return command;
+  };
+  const positions = (h: Harness) => [h.binance.position(SIM_ACCOUNTS.binance, manual.symbol, 'long'), h.bybit.position(SIM_ACCOUNTS.bybit, manual.symbol, 'short')];
+  const reduce = async (h: Harness) => {
+    assert.deepEqual(positions(h), ['0.01', '0.01']);
+    const sent: boolean[] = [];
+    for (const venue of [h.binance, h.bybit]) {
+      const place = venue.place.bind(venue);
+      venue.place = (...args) => { sent.push(args[1].reduceOnly); return place(...args); };
+    }
+    const plan = await h.ex.nativePreview(closeTicket, SESSION);
+    const reply = h.ex.confirm(confirm(plan.id), SESSION);
+    const result = await settle(h, reply.job.id);
+    assert.equal(result.status, 'completed');
+    assert.deepEqual(sent, [true, true]);
+    assert.deepEqual(positions(h), ['0', '0']);
+  };
+  const checkEnded = async (h: Harness, controls: Controls, command: Confirm, jobCount: number) => {
+    controls.restart();
+    const repeat = h.ex.startNative(command, SESSION);
+    assert.equal(repeat.duplicate, true);
+    assert.equal(repeat.rule.phase, 'ended');
+    assert.deepEqual(h.ex.nativeRequestStatus({ kind: 'auto', previewId: command.previewId, requestId: command.requestId }, SESSION), { state: 'accepted', id: command.previewId });
+    await sample(h);
+    for (let step = 0; step < 7; step++) await sample(h, 5_000);
+    assert.equal(h.ex.nativeState().jobs.length, jobCount);
+  };
+
+  await t.test('旧即时规则保留原编号、旧票据及自动执行能力', () => fixture(async (h, controls) => {
+    const command = await start(h);
+    controls.rollback(legacy);
+    assert.equal(h.ex.startNative(command, SESSION).duplicate, true);
+    await sample(h);
+    const [job] = h.ex.nativeState().jobs;
+    assert.equal((await settle(h, job!.id)).status, 'completed');
+    await sample(h);
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'holding');
+    assert.equal(h.ex.stopNative(command.previewId).phase, 'ended');
+    await reduce(h);
+    await checkEnded(h, controls, command, 2);
+  }));
+
+  for (const phase of ['waiting', 'holding'] as const) {
+    await t.test(`${phase} 持续规则在旧版进入人工核对，可停止并接管`, () => fixture(async (h, controls) => {
+      const command = await start(h, 'sustained-30s');
+      if (phase === 'holding') {
+        await sample(h);
+        await hold(h);
+        assert.equal((await settle(h, h.ex.nativeState().jobs[0]!.id)).status, 'completed');
+        await sample(h);
+      }
+      assert.equal(h.ex.nativeState().rules[0]!.phase, phase);
+      controls.rollback(legacy);
+      const quoteCalls = h.binance.calls.quote;
+      await sample(h);
+      for (let step = 0; step < 7; step++) await sample(h, 5_000);
+      assert.equal(h.binance.calls.quote, quoteCalls);
+      const [review] = h.ex.nativeState().rules;
+      assert.deepEqual([review!.phase, review!.held], ['review', phase === 'holding' ? '0.01' : '0']);
+      assert.deepEqual(review!.ticket.automation, oldAutomation);
+      await assert.rejects(h.ex.nativePreview(closeTicket, SESSION), { code: 'native_owned' });
+      assert.equal(h.ex.stopNative(command.previewId).phase, 'ended');
+      if (phase === 'holding') await reduce(h);
+      await checkEnded(h, controls, command, phase === 'holding' ? 2 : 0);
+    }));
+  }
+
+  await t.test('旧版核对已发送的开仓工作，结清后按原守卫只减仓', () => fixture(async (h, controls) => {
+    const command = await start(h, 'sustained-30s');
+    await sample(h);
+    await hold(h);
+    const id = h.ex.nativeState().jobs[0]!.id;
+    await h.ex.tickJobs();
+    assert.equal(h.binance.arrived.place, 1);
+    assert.equal(h.bybit.arrived.place, 0);
+    assert.equal(h.ex.jobView(id).status, 'running');
+    controls.rollback(legacy);
+    await sample(h);
+    const [working] = h.ex.nativeState().rules;
+    assert.deepEqual([working!.phase, working!.stopping, working!.jobId], ['working', true, id]);
+    await assert.rejects(h.ex.nativePreview(closeTicket, SESSION), { code: 'native_owned' });
+    assert.equal((await settle(h, id)).status, 'completed');
+    assert.equal(h.binance.arrived.place, 1);
+    await sample(h);
+    const [ended] = h.ex.nativeState().rules;
+    assert.deepEqual([ended!.phase, ended!.held, ended!.jobId], ['ended', '0.01', id]);
+    await reduce(h);
+    await checkEnded(h, controls, command, 2);
+  }));
+
+  await t.test('旧版接管对冲异常，真实人工核对和任务锁跨再次升级保留', () => fixture(async (h, controls) => {
+    const command = await start(h, 'sustained-30s');
+    await sample(h);
+    await hold(h);
+    const id = h.ex.nativeState().jobs[0]!.id;
+    h.bybit.inject({ operation: 'place', mode: 'reject', times: 10 });
+    assert.equal((await settle(h, id)).status, 'attention');
+    controls.rollback(legacy);
+    await sample(h);
+    const [review] = h.ex.nativeState().rules;
+    assert.deepEqual([review!.phase, review!.jobId], ['review', id]);
+    assert.deepEqual(positions(h), ['0.01', '0']);
+    controls.restart();
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'review');
+    controls.rollback(legacy);
+    assert.equal(h.ex.stopNative(command.previewId).phase, 'ended');
+    await assert.rejects(h.ex.nativePreview(closeTicket, SESSION), { code: 'symbol_locked' });
+    await checkEnded(h, controls, command, 1);
+  }));
+
+  await t.test('旧版对 working 请求停止后立即复升也只结清原任务', () => fixture(async (h, controls) => {
+    const command = await start(h, 'sustained-30s');
+    await sample(h);
+    await hold(h);
+    assert.equal((await settle(h, h.ex.nativeState().jobs[0]!.id)).status, 'completed');
+    controls.rollback(legacy);
+    assert.equal(h.ex.stopNative(command.previewId).stopping, true);
+    controls.restart();
+    assert.equal(h.ex.nativeState().rules[0]!.stopping, true);
+    await sample(h);
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
+    await reduce(h);
+    await checkEnded(h, controls, command, 2);
+  }));
+});

@@ -4,14 +4,12 @@
 // - 验证升级兼容清理（旧配置清空关停、旧版活跃持仓转 stuck+halt 并支持 DISMISS）、崩溃恢复/unknown 查单与引擎+只读接口+MCP 全链路。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandKey } from '../src/dex/command-write.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
-import { dexCommandId } from '../src/dex/trade-commands.ts';
 import { readTokenAllows } from '../src/read-token.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import { DEFAULT_LIVE_SETTINGS, LiveError } from '../src/varlighter/live.ts';
@@ -33,6 +31,7 @@ import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { addressOf } from '../src/aster/eip712.ts';
 import { TOOLS } from '../tools/mcp/readonly.ts';
+import { dexCommandFixtureId } from './dex-command-fixture.ts';
 
 const T0 = Date.parse('2026-12-01T15:00:00Z');
 const ENTROPY_ADDRESS = '0x00000000000000000000000000000000000000ee';
@@ -1423,22 +1422,23 @@ for (const recovery of ['tick', 'numbered'] as const) test(`零成交开仓单�
     await trader.idle();
   } else {
     const operation = 'scalp-resume', session = 'scalp-test-session';
+    const input = {};
     const commands = createDexCommandStore(flaky, () => state.clock);
     const project = () => undefined;
-    const submit = (requestId: string, failReceipt = false) => commands.submit(operation, { requestId, input: {} }, session,
+    const submit = (requestId: string, failReceipt = false) => commands.submit(operation, { requestId, input }, session,
       async (_input, commit) => {
         if (failReceipt) rejectReceipt = dexCommandKey(requestId);
         try { return { status: 200, body: trader.resume(commit) }; }
         finally { rejectReceipt = undefined; }
       }, project);
 
-    const failedId = dexCommandId(operation, 'write', randomUUID());
+    const failedId = dexCommandFixtureId(operation, input);
     await assert.rejects(submit(failedId, true), /保存恢复状态失败/);
     assert.equal(commands.read(operation, failedId, session, project).state, 'unknown');
     assert.equal(store.state(SCALP_LIVE_OPEN_MISSES_KEY), null, '回执写入失败时回滚零成交记录');
     assert.equal(store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)?.length, 1, '回执写入失败时也回滚持仓状态');
 
-    const acceptedId = dexCommandId(operation, 'write', randomUUID());
+    const acceptedId = dexCommandFixtureId(operation, input);
     assert.equal((await submit(acceptedId)).status, 200);
     const receipt = commands.read(operation, acceptedId, session, project);
     assert.ok(receipt.state === 'accepted');

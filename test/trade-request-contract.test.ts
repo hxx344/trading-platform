@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
-import { TRADE_REQUEST_STATUS_PATH } from '../src/trade-request.ts';
+import { TRADE_REQUEST_STATUS_PATH, type TradeRequestResolution } from '../src/trade-request.ts';
 import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 
 const requestId = 'E1EA1007-74e4-441f-9515-fe1519485452';
@@ -42,6 +42,7 @@ test('v1 查询拒绝重复或额外参数、未知域和操作、余下字符�
   for (const malformed of [
     query + '&requestId=' + requestId, query + '&sessionId=session-a', query + '%0A',
     query.replace('execution', 'other'), query.replace('confirm', 'other'), query.replace('confirm', 'confirm%0A'),
+    ...['', '%20' + requestId, requestId + '%09', requestId + '%00', 'a'.repeat(129)].map(id => query.replace(requestId, id)),
   ]) {
     await assert.rejects(async () => handle(request(malformed)), error => error instanceof ContractError && error.status === 400);
   }
@@ -62,4 +63,47 @@ test('v1 查询区分查不到与域不可读，超时不会等待失联的读�
   const answer = stalledReader(request(query, 'session-a', controller.signal));
   controller.abort();
   assert.deepEqual(await answer, unavailable);
+});
+
+test('v1 查询沿用期权和 CrossEx 原编号，同号跨域交由各自权威核对', async () => {
+  const legacy = 'external-cancel-001';
+  const { handle } = tradeRequestStatusHttp({
+    options: { operations: ['cancel'], read: () => ({ state: 'unknown' }) },
+    crossex: { operations: ['cancel'], read: ({ requestId: id }, { subject }) => {
+      assert.equal(id, legacy);
+      if (subject !== 'session-a') return { state: 'unknown' };
+      return { state: 'accepted', receipt: { acceptedAt: null, reference: { kind: 'order', id: 'order-1' } },
+        result: { state: 'available', value: { state: 'pending' } } };
+    } },
+  }).routes[0]!;
+  const lookup = (domain: string) => 'domain=' + domain + '&operation=cancel&requestId=' + legacy;
+  assert.deepEqual(await handle(request(lookup('options'))), { status: 200, body: {
+    version: 1, domain: 'options', operation: 'cancel', requestId: legacy, state: 'unknown',
+  } });
+  assert.deepEqual(await handle(request(lookup('crossex'), 'session-b')), { status: 200, body: {
+    version: 1, domain: 'crossex', operation: 'cancel', requestId: legacy, state: 'unknown',
+  } });
+  assert.deepEqual(await handle(request(lookup('crossex'))), { status: 200, body: {
+    version: 1, domain: 'crossex', operation: 'cancel', requestId: legacy, state: 'accepted',
+    receipt: { acceptedAt: null, reference: { kind: 'order', id: 'order-1' } }, result: { state: 'available', value: { state: 'pending' } },
+  } });
+});
+
+test('v1 查询过滤响应内部字段，缺少可信回执的响应一律暂不可读', async () => {
+  let resolution: unknown = { state: 'accepted' };
+  const { handle } = tradeRequestStatusHttp({ execution: {
+    operations: ['confirm'], read: () => resolution as TradeRequestResolution,
+  } }).routes[0]!;
+  const key = { version: 1, domain: 'execution', operation: 'confirm', requestId };
+  const receipt = { acceptedAt: 1, reference: { kind: 'job', id: 'job-1', private: 'secret' }, session: 'internal' };
+  for (resolution of [null, { state: 'accepted' }, { state: 'accepted', receipt, result: { state: 'available' } }, {
+    state: 'accepted', receipt: { ...receipt, acceptedAt: -1 }, result: { state: 'unavailable' },
+  }]) {
+    assert.deepEqual(await handle(request(query)), { status: 503, body: { ...key, state: 'unavailable' } });
+  }
+  resolution = { state: 'accepted', receipt, result: { state: 'available', value: { status: 'running' }, detail: 'secret' }, extra: 'secret' };
+  assert.deepEqual(await handle(request(query)), { status: 200, body: {
+    ...key, state: 'accepted', receipt: { acceptedAt: 1, reference: { kind: 'job', id: 'job-1' } },
+    result: { state: 'available', value: { status: 'running' } },
+  } });
 });

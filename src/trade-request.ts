@@ -1,4 +1,4 @@
-/** Authority-facing contract. A request ID is opaque and is kept verbatim for legacy clients. */
+/** Authority-facing contract. New clients use UUIDs; existing permitted identifiers are kept verbatim. */
 export const TRADE_REQUEST_VERSION = 1;
 export const TRADE_REQUEST_STATUS_PATH = '/api/trade-requests/v1/status';
 export const TRADE_REQUEST_CONFLICT_CODE = 'request_reused';
@@ -40,3 +40,25 @@ export interface TradeRequestStatusReader {
 }
 
 export type TradeRequestStatusReaders = Readonly<Partial<Record<TradeRequestDomain, TradeRequestStatusReader>>>;
+
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+const referenceText = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[^\x21-\x7e]/.test(value);
+
+/** Project a domain or IPC response onto the public envelope. Unverifiable evidence stays unavailable. */
+export function tradeRequestResolution(value: unknown): TradeRequestResolution {
+  const resolution = object(value);
+  if (resolution?.state === 'unknown') return { state: 'unknown' };
+  const unavailable = { state: 'unavailable' } as const;
+  if (resolution?.state !== 'accepted') return unavailable;
+  const receipt = object(resolution.receipt), reference = object(receipt?.reference), result = object(resolution.result);
+  if (!referenceText(reference?.kind) || !referenceText(reference?.id)) return unavailable;
+  const acceptedAt = receipt?.acceptedAt;
+  if (acceptedAt !== null && (typeof acceptedAt !== 'number' || !Number.isSafeInteger(acceptedAt) || acceptedAt < 0)) return unavailable;
+  const publicReceipt = { acceptedAt, reference: { kind: reference.kind, id: reference.id } };
+  if (result?.state === 'unavailable') return { state: 'accepted', receipt: publicReceipt, result: unavailable };
+  if (result?.state !== 'available' || !Object.hasOwn(result, 'value') || result.value === undefined) return unavailable;
+  return { state: 'accepted', receipt: publicReceipt, result: { state: 'available', value: result.value } };
+}

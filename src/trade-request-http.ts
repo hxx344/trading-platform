@@ -1,7 +1,7 @@
-import { ContractError, UUID } from './contracts.ts';
+import { ContractError } from './contracts.ts';
 import type { ModuleHttp } from './module-routes.ts';
 import {
-  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION,
+  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestResolution,
   type TradeRequestKey, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestStatusReaders,
 } from './trade-request.ts';
 import { untilAborted } from './until-aborted.ts';
@@ -19,7 +19,7 @@ function parseKey(query: URLSearchParams): TradeRequestKey {
     throw new ContractError(400, 'trade_request_operation', '交易请求操作无效');
   }
   const requestId = query.get('requestId')!;
-  if (requestId.length !== 36 || !UUID.test(requestId)) {
+  if (!requestId || requestId.length > 128 || /[^\x21-\x7e]/.test(requestId)) {
     throw new ContractError(400, 'request_id', '请求编号无效');
   }
   return { domain, operation, requestId };
@@ -42,7 +42,8 @@ export function tradeRequestStatusHttp(readers: TradeRequestStatusReaders): Modu
         let result: TradeRequestResolution = { state: 'unavailable' };
         if (reader && !request.signal.aborted) {
           try {
-            result = await untilAborted(Promise.resolve(reader.read(key, { subject: request.sessionId, signal: request.signal })), request.signal);
+            const resolution = await untilAborted(Promise.resolve(reader.read(key, { subject: request.sessionId, signal: request.signal })), request.signal);
+            result = tradeRequestResolution(resolution);
           } catch {
             // A failing authority must never look like a proven absence of acceptance.
           }

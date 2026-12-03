@@ -67,3 +67,5 @@ Windows 原生 `pnpm check` 通过。72 项原生价差、策略与回放及架�
 ## 中央联合复测
 
 中央在 `1f7a441` 用 Windows Node 24.22.1 运行 `test/executor.test.ts` 与 `test/goldoil.test.ts`，56 项通过，零失败、零跳过。执行器停发、失租、原委托核对、接管和金油持仓计算纳入同一候选验证。原生规则联合复测同时核对了二次预览、受理与停发，加上正式 `v0.165.0` 的六个同库回退场景。原油、金油与 `v0.164.0` 的双向接管仍按原工作包范围记载。独立复核与 Ubuntu 服务验收待登记。[执行器用例](../../test/executor.test.ts) · [金油用例](../../test/goldoil.test.ts) · [原生回退记录](2026-12-03-architecture-strategy.md)
+
+最终联合代码 `8fb4457` 在共享预览入口接入持续开仓的逐腿时钟观察。中央 Windows `pnpm check` 通过，执行器与四腿 115 项通过，零失败、零跳过，涵盖普通预览、四腿预览、失租和已有任务恢复。此前的金油业务测试仍对应 `1f7a441`。[执行器用例](../../test/executor.test.ts) · [四腿用例](../../test/four-leg.test.ts)

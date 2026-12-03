@@ -71,7 +71,25 @@
 node --test test/native-spread-clock.test.ts test/native-spread-strategy.test.ts test/native-spread-strategy-replay.test.ts test/native-spread.test.ts
 ```
 
-独立复核在 `28dabb5` 关闭了两条 P0。两种复现路径均无任务、回执或锁，最后有效毫秒的边界和新增用例分片通过。复核另发现一项 P1，墙钟校准 4.5 秒后，固定的初始时钟偏移使持续规则无法重新累计。行情换代无法恢复，重启执行服务后恢复。修复待验证。
+独立复核在 `28dabb5` 关闭了两条 P0。两种复现路径均无任务、回执或锁，最后有效毫秒的边界和新增用例分片通过。复核另发现一项 P1，墙钟校准 4.5 秒后，固定的初始时钟偏移使持续规则无法重新累计。行情换代无法恢复，重启执行服务后恢复。
+
+## 校时恢复定向验收
+
+校时恢复修复 `46645a1` 摘入后以 `8fb4457` 固定。识别到墙钟回校准时作废持续窗口，等两腿新盘口的来源及收包时间通过校准检查后，重新开始计时。此前已观察报价的单调时钟期限和两腿原始来源水位仍参与校验。原生规则的二次预览逐腿读取时观察时钟，即使预览返回前墙钟已经恢复，观察到时钟断点的本次开仓仍作废。[时钟处理](../../src/native-spread/clock.ts) · [生产规则](../../src/native-spread/rules.ts)
+
+作者在 Windows 上通过 `pnpm check`、103 项策略回归和 124 项执行器回归，其中六个回退用例实际读取了 `v0.165.0` 标签源码。作者在替身中核对 12 条规则一次回校准后约 40.5 秒在原连接代次全部恢复，无需重启。原两项 P0 路径、二次预览中先回拨后恢复均为零任务、回执和锁，最后有效毫秒与持续小幅时钟偏差用例通过。
+
+中央在 `8fb4457` 通过 Windows `pnpm check`，原生策略、回放、正常入口与架构守卫 93 项通过，另有执行器与四腿 115 项通过，两组均零失败、零跳过。实测同一连接与连接换代后的恢复、校准后拒绝把断点前的报价纳入新窗口、6 秒采样恢复、最后有效毫秒和二次预览收包回退。六个同库用例均通过 `TP_NATIVE_ROLLBACK_SOURCE` 实际加载正式旧版源码。工作包测试路径已由现有 glob 收录。[生产规则回归](../../test/native-spread-clock.test.ts)
+
+```powershell
+node --test test/native-spread-clock.test.ts test/native-spread-strategy.test.ts test/native-spread-strategy-replay.test.ts test/native-spread.test.ts test/architecture.test.ts
+node --test test/executor.test.ts test/four-leg.test.ts
+```
+
+独立复核在 `46645a1`（与 `8fb4457` 的策略源码一致）关闭了 4.5 秒校准后无法恢复的 P1 和之前两条 P0。使用生产接线又复现了下列问题，当前候选按此阻断发布。
+
+- P0。最后一次时钟观察晚于前一次有效期校验时，报价已到期仍可能写入任务、受理回执和合约锁。受理事务需要以最终观察到的时刻再次判定有效期。
+- P1。系统时钟向后校准 200 毫秒后，9.841 秒的采样间隔使持续窗口一直无法接续。需核对新报价采用的时钟基准以及校准后的恢复路径。
 
 ## 未运行
 
@@ -82,10 +100,10 @@ node --test test/native-spread-clock.test.ts test/native-spread-strategy.test.ts
 从 `v0.165.0` 标签产生归档并解压，用 `TP_NATIVE_ROLLBACK_SOURCE` 指定解压后包含 `src` 和 `package.json` 的绝对路径。测试使两个版本依次取得同一临时数据库的写者租约，并使用同一对模拟交易所。
 
 ```powershell
-$rollbackSource = Join-Path (Get-Location) '.data/legacy-native-v0.165.0'
-New-Item -ItemType Directory -Path (Split-Path -Parent $rollbackSource) -Force | Out-Null
-git archive --format=zip --output="$rollbackSource.zip" v0.165.0 src package.json
-Expand-Archive -LiteralPath "$rollbackSource.zip" -DestinationPath $rollbackSource
+$rollbackSource = Join-Path (Get-Location) ('.data/legacy-native-v0.165.0-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $rollbackSource | Out-Null
+git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$rollbackSource.tar" v0.165.0 src package.json
+tar.exe -xf "$rollbackSource.tar" -C $rollbackSource
 $env:TP_NATIVE_ROLLBACK_SOURCE = $rollbackSource
 node --test test/native-spread-strategy.test.ts
 ```

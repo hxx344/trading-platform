@@ -13,15 +13,16 @@ import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import { DEFAULT_LIVE_SETTINGS, LiveError } from '../src/varlighter/live.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
-import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
+import { cloidOf, createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import {
   DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP, SCALP_PRESETS, loadScalpLiveConfig,
   parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset,
 } from '../src/varlighter/scalp.ts';
 import {
-  SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_RUNTIME_KEY, createScalpTrader,
-  type ScalpLiveCandidate, type ScalpLivePosition, type ScalpTrader,
+  SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_OPEN_MISSES_KEY, SCALP_LIVE_RUNTIME_KEY, createScalpTrader,
+  type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpTrader,
 } from '../src/varlighter/scalp-live.ts';
+import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
@@ -739,6 +740,23 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   const dir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-eng-'));
   const tickFile = path.join(dir, 'ticks.sqlite');
   const engStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  // 一笔带成交明细的历史成交：视图按自编号补出撮合时刻与延时拆分（第 53 节）。
+  const seedClientId = SCALP_CLIENT_ID_BASE + 7;
+  engStore.setState(SCALP_LIVE_HISTORY_KEY, [{
+    id: 'seed-1', pairKey: 'binance:NVDAUSDT|entropy:NVDA', symbol: 'NVDA', leadVenue: 'binance', entropySymbol: 'io:NVDA', side: 'buy',
+    openedAt: T0 - 60_000, closedAt: T0 - 50_000, qty: 1, entryPrice: 180, exitPrice: 180.1, notionalUsd: 180, grossUsd: 0.1, feesUsd: 0.03, netUsd: 0.07, netBps: 3.9,
+    reason: 'close', estimated: false,
+    orders: [{
+      role: 'open', side: 'buy', clientId: seedClientId, qty: 1, filledQty: 1, expectedPrice: 180, limitPrice: 180.04, avgPrice: 180, slippageBps: 0,
+      leadMoveBps: 6, signalAt: T0 - 60_701, sentAt: T0 - 60_700, ackAt: T0 - 60_000, confirmAt: T0 - 60_000, confirmSource: 'sync', status: 'filled', prepMs: 3, httpMs: 700,
+    }],
+  }], T0);
+  engStore.upsertEntropyFills([{
+    accountHash: entropyAccountHashOf(SCALP_ADDRESS), tid: 1, oid: 1, cloid: cloidOf(seedClientId), time: T0 - 60_250, coin: 'io:NVDA', side: 'B', dir: 'Open Long',
+    crossed: true, px: 180, sz: 1, notionalUsd: 180, feeUsd: 0.015, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: null, livePositionId: null, livePurpose: null,
+    assumedFeeBps: null, catalogFeeBps: null, deployerFeeScale: null, growthMode: null, hlCrossRate: null, hlReferralDiscount: null, hlStakingDiscount: null, hypePriceUsd: null,
+    recordedAt: T0,
+  }]);
   let engineRef: { close(): void } | null = null;
   t.after(() => { engineRef?.close(); rmSync(dir, { recursive: true, force: true }); });
   let keysMem: LiveKeys = {
@@ -863,6 +881,19 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     venueNames: Record<string, string>;
   };
   assert.equal(scalpBody.presets.length, 5);
+  const statBody = viewRes.body as unknown as {
+    stats: { historyTrades: number; all: { orders: { sent: number; filled: number }; latency: { httpMs: { p50: number | null }; sendToMatchMs: unknown; matchToAckMs: { p50: number | null } } }; byPair: Record<string, unknown> };
+    trades: { id: string; orders: { matchedAt: number | null; sendToMatchMs: number | null; matchToAckMs: number | null }[] }[];
+  };
+  assert.equal(statBody.stats.historyTrades, 1);
+  assert.equal(statBody.stats.all.orders.sent, 1);
+  assert.equal(statBody.stats.all.latency.httpMs.p50, 700);
+  assert.deepEqual(statBody.stats.all.latency.sendToMatchMs, { n: 1, p50: 450, p90: 450, max: 450 });
+  assert.equal(statBody.stats.all.latency.matchToAckMs.p50, 250);
+  assert.deepEqual(Object.keys(statBody.stats.byPair), ['binance:NVDAUSDT|entropy:NVDA']);
+  assert.equal(statBody.trades[0]!.orders[0]!.matchedAt, T0 - 60_250);
+  assert.equal(statBody.trades[0]!.orders[0]!.sendToMatchMs, 450);
+  assert.equal(Object.keys(viewRes.body as object).at(-1), 'trades', '成交明细排在应答最后');
   assert.ok(scalpBody.leadFeed.catalogOkAt !== null);
   assert.equal(scalpBody.account.configured, true);
   assert.equal(scalpBody.account.sameAsMain, false);
@@ -1227,4 +1258,92 @@ test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主
   assert.equal(sessRes.status, 200);
   await settle();
   assert.ok(nfFetchCount >= 1, '正常会话 GET /scalp 按需触发 Binance 目录拉取');
+});
+
+test('订单记录：同步回报时补记发单与回报时刻的两腿一档，零成交另记对手价路径；零成交开仓单另存并随重启恢复（第 53 节）', async t => {
+  const MISS_NOTE = 'Order could not immediately match against any resting orders.';
+  const openOnce = async (script: (h: ReturnType<typeof setupScalpHarness>) => Script | null) => {
+    const h = setupScalpHarness(t);
+    const { state, setLeadQuote, setEntQuote, settle } = h;
+    const trader = h.build();
+    const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
+    trader.updateConfig({
+      on: true,
+      limits: { ...DEFAULT_SCALP_LIVE_LIMITS, requireGrowthMode: true, maxQuoteAgeSec: 5 },
+      pairs: { 'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, notionalUsd: 500 } },
+    }, k => state.candidates.get(k));
+    state.clock = T0 + 10_000;
+    state.accountAt = state.clock;
+    state.available = 2_000;
+    setLeadQuote('SNDKUSDT', 100.0, T0 + 9_500);
+    setEntQuote('SNDK', 100.0, T0 + 9_500);
+    setLeadQuote('SNDKUSDT', 100.2, T0 + 10_000);
+    setEntQuote('SNDK', 100.0, T0 + 10_000);
+    // 发单之后的 Entropy 盘口：只影响订单记录，不影响这次判断（判断只看 T0+10000 及以前）。
+    setEntQuote('SNDK', 100.3, T0 + 10_100);
+    setEntQuote('SNDK', 100.4, T0 + 10_200);
+    const next = script(h);
+    if (next) state.placeQueue.push(next);
+    trader.onLeadTick(SNDK_BIN, T0 + 10_000);
+    await settle();
+    assert.equal(state.sent.length, 1);
+    return { ...h, trader };
+  };
+
+  // 1. 同步回报零成交：两腿一档、对手价路径（买单看卖一，到回报时刻为止）与另存的零成交开仓单。
+  const miss = await openOnce(() => ({
+    outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: MISS_NOTE, iocMiss: true, ackAt: T0 + 10_250, confirmAt: T0 + 10_250, confirmSource: 'sync', prepMs: 2, httpMs: 250, totalMs: 252, submitTransport: 'ws' },
+    real: 0,
+  }));
+  assert.equal(miss.trader.active().length, 0);
+  assert.equal(miss.trader.history().length, 0, '零成交的开仓不形成成交记录');
+  const missed = miss.trader.openMisses();
+  assert.equal(missed.length, 1);
+  assert.equal(missed[0]!.pairKey, 'binance:SNDKUSDT|entropy:SNDK');
+  assert.equal(missed[0]!.order.role, 'open');
+  assert.equal(missed[0]!.order.filledQty, 0);
+  assert.deepEqual(missed[0]!.order.quotes, {
+    sent: { ent: [99.99, 100.01], lead: [100.19, 100.21] },
+    ack: { ent: [100.39, 100.41], lead: [100.19, 100.21] },
+  });
+  assert.deepEqual(missed[0]!.order.path, [100.01, 100.31, 100.41]);
+  const persisted = miss.store.state<ScalpOpenMiss[]>(SCALP_LIVE_OPEN_MISSES_KEY);
+  assert.equal(persisted?.length, 1, '随同一次状态写盘落库');
+  assert.equal(persisted![0]!.order.clientId, missed[0]!.order.clientId);
+  assert.equal(miss.build().openMisses().length, 1, '重启后恢复');
+  miss.store.setState(SCALP_LIVE_OPEN_MISSES_KEY, [null, { pairKey: 1 }, { pairKey: 'x', order: {} }, persisted![0]], T0);
+  assert.equal(miss.build().openMisses().length, 1, '读到脏数据只留完整的记录');
+
+  // 2. 同步回报成交：只记两腿一档，不记路径；不进零成交开仓单。
+  const fill = await openOnce(() => ({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'filled', ackAt: T0 + 10_250, confirmAt: T0 + 10_250, confirmSource: 'sync', prepMs: 2, httpMs: 250, totalMs: 252, submitTransport: 'ws' }),
+  }));
+  const filledOrder = fill.trader.active()[0]!.orders[0]!;
+  assert.ok(filledOrder.filledQty > 0);
+  assert.deepEqual(filledOrder.quotes?.sent.ent, [99.99, 100.01]);
+  assert.deepEqual(filledOrder.quotes?.ack.ent, [100.39, 100.41]);
+  assert.equal(filledOrder.path, undefined);
+  assert.equal(fill.trader.openMisses().length, 0);
+  assert.equal(fill.store.state<unknown>(SCALP_LIVE_OPEN_MISSES_KEY) ?? null, null);
+
+  // 3. 回报不带时刻（默认夹具）：不补记。
+  const plain = await openOnce(() => null);
+  assert.equal(plain.trader.active()[0]!.orders[0]!.quotes, undefined);
+  assert.equal(plain.trader.active()[0]!.orders[0]!.path, undefined);
+
+  // 4. 取行情历史抛错：订单照常入账，只是没有补记。
+  const broken = await openOnce(h => ({
+    outcome: order => {
+      // 只让紧接着的第一次读取（补记发单时刻一档）抛错，之后恢复，不影响后续调度。
+      const real = h.state.entHistory;
+      let thrown = false;
+      h.state.entHistory = { get(key: string) { if (!thrown) { thrown = true; throw new Error('boom'); } return real.get(key); } } as never;
+      return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'filled', ackAt: T0 + 10_250, confirmAt: T0 + 10_250, confirmSource: 'sync', prepMs: 2, httpMs: 250, totalMs: 252, submitTransport: 'ws' };
+    },
+  }));
+  const brokenPos = broken.trader.active()[0]!;
+  assert.equal(brokenPos.state, 'open');
+  assert.ok(brokenPos.orders[0]!.filledQty > 0);
+  assert.equal(brokenPos.orders[0]!.quotes, undefined);
+  assert.equal(brokenPos.entryQuote > 0, true);
 });

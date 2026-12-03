@@ -39,11 +39,12 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
-import { createScalpTrader, type ScalpLiveCandidate, type ScalpTrader } from './scalp-live.ts';
+import { createScalpTrader, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
+import { scalpOrderTiming, scalpStats, type ScalpTimedOrder } from './scalp-stats.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
-import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
+import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
@@ -1191,6 +1192,33 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const liveDismiss = (body: unknown) => liveCall(trader => trader.dismiss(body));
   const liveResume = () => liveCall(trader => trader.resume());
 
+  // 剥头皮订单的撮合时刻：按自编号对交易所成交明细取最早一笔，只读本地库，10 秒内复用（docs/dexspread.md 第 53 节）。
+  const SCALP_MATCH_CACHE_MS = 10_000;
+  let scalpMatchCache: { at: number; hash: string; from: number; byCloid: Map<string, number> } | null = null;
+  function scalpMatchedAt(address: string | null, from: number | null): (clientId: number) => number | null {
+    if (!address || from === null) return () => null;
+    try {
+      const hash = entropyAccountHashOf(address);
+      const time = now();
+      let cache = scalpMatchCache;
+      if (!cache || cache.hash !== hash || cache.from > from || time < cache.at || time - cache.at > SCALP_MATCH_CACHE_MS) {
+        const byCloid = new Map<string, number>();
+        for (const fill of store.entropyFillsAll(hash, from, Number.MAX_SAFE_INTEGER)) {
+          if (!fill.cloid) continue;
+          const cloid = fill.cloid.toLowerCase();
+          const prev = byCloid.get(cloid);
+          if (prev === undefined || fill.time < prev) byCloid.set(cloid, fill.time);
+        }
+        cache = scalpMatchCache = { at: time, hash, from, byCloid };
+      }
+      const byCloid = cache.byCloid;
+      return clientId => byCloid.get(cloidOf(clientId)) ?? null;
+    } catch (error) {
+      log(`varlighter: 读取剥头皮成交时刻失败：${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`);
+      return () => null;
+    }
+  }
+
   let scalpConfigSaveSeq = 0;
   function scalpView(options?: { touch?: boolean }): ScalpLiveView {
     const trader = scalpOf();
@@ -1275,8 +1303,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         conflict: null,
       });
     }
+    const { trades: shownTrades, positions: livePositions, ...baseRest } = base;
+    const fullHistory = trader.history();
+    let earliest: number | null = null;
+    for (const item of [...fullHistory, ...livePositions]) {
+      if (!Array.isArray(item.orders)) continue;
+      for (const order of item.orders) if (order && Number.isFinite(order.sentAt) && (earliest === null || order.sentAt < earliest)) earliest = order.sentAt;
+    }
+    const matchedAtOf = scalpMatchedAt(scalpAddress, earliest);
+    const timed = (orders: ScalpLiveOrder[]): ScalpTimedOrder[] =>
+      (Array.isArray(orders) ? orders : []).filter(order => order !== null && typeof order === 'object')
+        .map(order => ({ ...order, ...scalpOrderTiming(order, Number.isFinite(order.clientId) ? matchedAtOf(order.clientId) : null) }));
     return {
-      ...base,
+      ...baseRest,
+      positions: livePositions.map(position => ({ ...position, orders: timed(position.orders) })),
       presets: SCALP_PRESETS,
       leadFeed: binanceScalpFeed.status(),
       keys: liveKeys!.view(),
@@ -1286,6 +1326,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       events: store.events(500).filter(item => item.kind === 'scalp').slice(0, 40),
       alerts: trader.alerts(),
       venueNames: { ...VENUE_NAMES, binance: 'Binance 美股永续' },
+      stats: scalpStats(fullHistory, livePositions, matchedAtOf, trader.openMisses()),
+      // 成交明细体积最大，放在最后：只读工具按字节截断时先丢的是它。
+      trades: shownTrades.map(trade => ({ ...trade, orders: timed(trade.orders) })),
     };
   }
   function scalpConfig(body: unknown): ScalpLiveConfig | Promise<ScalpLiveConfig> {

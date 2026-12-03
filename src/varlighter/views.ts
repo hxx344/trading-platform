@@ -8,6 +8,7 @@ import type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint
 import type { BacktestResult } from './backtest.ts';
 import type { ScalpLiveConfig, ScalpLivePairParams, ScalpPreset, ScalpPresetId, ScalpResult } from './scalp.ts';
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSummaryRow, ScalpSkipStats } from './scalp-live.ts';
+import type { ScalpStatsView, ScalpTimedOrder } from './scalp-stats.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
 import type { RecordSettings, RecordStats, RecordVenue } from './recorder.ts';
@@ -929,8 +930,11 @@ export interface ScalpLiveView {
   paused: Record<string, string>;
   cooldown: Record<string, number>;
   errors: Record<string, number>;
-  positions: ScalpLivePosition[];
-  trades: ScalpClosedTrade[];
+  /** 订单带读取时补上的撮合时刻与延时拆分（matchedAt、sendToMatchMs、matchToAckMs），不落库。 */
+  positions: (Omit<ScalpLivePosition, 'orders'> & { orders: ScalpTimedOrder[] })[];
+  trades: (Omit<ScalpClosedTrade, 'orders'> & { orders: ScalpTimedOrder[] })[];
+  /** 成交历史（最多 200 笔）与在途持仓的订单延时、成交率与没对上原因汇总。 */
+  stats: ScalpStatsView;
   todayNetUsd: number;
   totals: { trades: number; wins: number; netUsd: number };
   byPair: ScalpPairSummaryRow[];

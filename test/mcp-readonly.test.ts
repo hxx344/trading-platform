@@ -15,7 +15,7 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
-import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
+import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -193,7 +193,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
       ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
       ['varlighter', { view: 'live', trades: 101 }, /trades 须为 0–100/], ['varlighter', { view: 'live', trades: -1 }, /trades 须为 0–100/],
-      ['varlighter', { view: 'live', funding: 1 }, /只适用于 view=accounts/], ['varlighter', { view: 'state', trades: 1 }, /只适用于 view=accounts 或 view=live/],
+      ['varlighter', { view: 'live', funding: 1 }, /只适用于 view=accounts/], ['varlighter', { view: 'state', trades: 1 }, /只适用于 view=accounts、view=live 或 view=scalp/],
       ['varlighter', { view: 'arb', symbol: 'NVDA' }, /view=arb 的 symbol 须为配对键/],
       ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|xyz:SKHX' }, /view=arb 的 symbol 须为配对键/],
       ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX@1' }, /view=arb 的 symbol 须为配对键/],
@@ -215,6 +215,9 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'entropy_cost', from: 200, to: 100 }, /from 不能晚于 to/], ['varlighter', { view: 'entropy_cost', limit: 501 }, /limit 须为 1–500/],
       ['varlighter', { view: 'entropy_cost', account: 'other' }, /account/], ['varlighter', { view: 'scalp', account: 'entropy_scalp' }, /account 只适用于 view=entropy_cost/],
       ['varlighter', { view: 'ticks', symbol: 'bad:NVDA|entropy:NVDA' }, /symbol/],
+      ['varlighter', { view: 'scalp', trades: 51 }, /trades 须为 0–50/], ['varlighter', { view: 'scalp', symbol: 'rh:AAPL' }, /剥头皮配对键/],
+      ['varlighter', { view: 'scalp', symbol: 'lighter:NVDA|entropy:NVDA' }, /剥头皮配对键/], ['varlighter', { view: 'state', trades: 1 }, /trades 只适用于 view=accounts、view=live 或 view=scalp/],
+      ['varlighter', { view: 'readiness', symbol: 'rh:AAPL' }, /symbol 只适用于/],
       ['varlighter', { view: 'symbol', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
       ['varlighter', { view: 'samples', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
       ['varlighter', { view: 'signals', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
@@ -712,6 +715,91 @@ test('MCP：view=arb 默认仅返回活跃候选并省略 spark，按需支持 s
   assert.deepEqual(miss.candidates, []);
   assert.equal(miss.filteredSymbol, 'xyz:AAPL|entropy:AAPL');
   assert.deepEqual(projectArbView({ unavailable: '404' }, { includeCatalog: false }), { unavailable: '404' });
+});
+
+test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活跃配对的参数与候选，symbol 只看一个配对', async () => {
+  const K1 = 'binance:NVDAUSDT|entropy:NVDA', K2 = 'binance:SNDKUSDT|entropy:SNDK', K3 = 'binance:AAPLUSDT|entropy:AAPL', K4 = 'binance:MUUSDT|entropy:MU';
+  const params = (enabled: boolean) => ({ enabled, presetId: 'custom', triggerBps: 4, exitBps: 4, windowMs: 300, limitBps: 2, followShare: 0.2, exit: 'mirror', maxHoldSec: 300, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 0 });
+  const orderOf = (i: number) => ({ role: 'flip', side: 'buy', clientId: i, qty: 1, filledQty: 1, status: 'filled', quotes: { sent: { ent: [100, 100.02], lead: [100, 100.02] }, ack: { ent: [100, 100.02], lead: null } }, note: 'x'.repeat(120) });
+  const candidateOf = (pairKey: string) => ({ pairKey, symbol: pairKey.split(':').at(-1), eligible: true, config: params(false), blocker: { reason: 'x'.repeat(200) } });
+  const scalpStub = {
+    now: 1796283638621,
+    config: { on: true, limits: { maxOpen: 2 }, pairs: { [K1]: params(true), [K2]: params(false), [K3]: params(false), [K4]: params(false) } },
+    halt: null,
+    paused: { [K4]: '连续 3 次下单异常' },
+    cooldown: { [K2]: 1796283639000 },
+    errors: {},
+    positions: [{ id: 'p1', pairKey: K1, orders: [orderOf(1000)] }],
+    todayNetUsd: -3.85,
+    totals: { trades: 30, wins: 10, netUsd: -3.85 },
+    byPair: [{ pairKey: K1, trades: 15, netUsd: -2 }, { pairKey: K2, trades: 15, netUsd: -1.85 }],
+    presets: [{ id: 'sndk_impulse' }],
+    candidates: [K1, K2, K3, K4, ...Array.from({ length: 20 }, (_, i) => `binance:T${i}USDT|entropy:T${i}`)].map(candidateOf),
+    events: [{ id: 1, symbol: K1, message: 'a' }, { id: 2, symbol: K2, message: 'b' }, { id: 3, symbol: null, message: 'c' }],
+    stats: { historyTrades: 30, activePositions: 1, openMisses: { n: 0, since: null }, all: { orders: { sent: 300 } }, byPair: { [K1]: { orders: { sent: 150 } }, [K2]: { orders: { sent: 150 } } } },
+    trades: Array.from({ length: 50 }, (_, i) => ({ id: `t-${i}`, pairKey: i % 2 === 0 ? K1 : K2, netUsd: -0.1, orders: Array.from({ length: 12 }, (_, j) => orderOf(i * 100 + j)) })),
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(scalpStub)) > OUTPUT_MAX_BYTES, '原始 scalp 载荷大于 100 KiB');
+
+  const answer = await call(async () => scalpStub, 'varlighter', { view: 'scalp' });
+  assert.equal(answer.result?.isError, undefined);
+  const text = answer.result!.content[0]!.text;
+  assert.ok(Buffer.byteLength(text) < OUTPUT_MAX_BYTES, '默认 view=scalp 不触发 100 KiB 截断');
+  assert.doesNotMatch(text, /已截断/);
+  type Shown = {
+    tradesTotal: number; tradesShown: number; trades: { id: string; pairKey: string }[]; filteredSymbol?: string;
+    candidatesTotal: number; candidatesOmitted: number; candidates: { pairKey: string }[];
+    configPairsTotal: number; configPairsOmitted: number; config: { on: boolean; limits: unknown; pairs: Record<string, unknown> };
+    positions: { id: string }[]; byPair: { pairKey: string }[]; events: { id: number }[];
+    stats: { all: unknown; byPair: Record<string, unknown> }; paused: Record<string, string>; cooldown: Record<string, number>; totals: unknown;
+  };
+  const parsed = JSON.parse(text) as Shown;
+  assert.equal(parsed.tradesTotal, 50);
+  assert.equal(parsed.tradesShown, 15);
+  assert.deepEqual(parsed.trades.map(t => t.id), Array.from({ length: 15 }, (_, i) => `t-${i}`));
+  assert.equal(parsed.candidatesTotal, 24);
+  assert.equal(parsed.candidatesOmitted, 21);
+  assert.deepEqual(parsed.candidates.map(c => c.pairKey), [K1, K2, K4], '已启用、有成交统计、被暂停的配对留下');
+  assert.equal(parsed.configPairsTotal, 4);
+  assert.equal(parsed.configPairsOmitted, 1);
+  assert.deepEqual(Object.keys(parsed.config.pairs), [K1, K2, K4]);
+  assert.equal(parsed.config.on, true);
+  assert.deepEqual(parsed.config.limits, { maxOpen: 2 });
+  assert.equal(parsed.filteredSymbol, undefined);
+  assert.deepEqual(parsed.stats, scalpStub.stats);
+  assert.deepEqual(parsed.totals, scalpStub.totals);
+  assert.equal(parsed.events.length, 3);
+  assert.equal(Object.keys(parsed).at(-1), 'trades');
+  assert.ok(text.indexOf('"stats"') < text.lastIndexOf('"trades":['), '汇总排在成交明细之前');
+
+  const single = projectScalpView(scalpStub, { trades: 50, symbol: K2 }) as Shown;
+  assert.equal(single.filteredSymbol, K2);
+  assert.equal(single.tradesTotal, 25);
+  assert.equal(single.trades.length, 25);
+  assert.ok(single.trades.every(t => t.pairKey === K2));
+  assert.deepEqual(single.candidates.map(c => c.pairKey), [K2]);
+  assert.deepEqual(Object.keys(single.config.pairs), [K2]);
+  assert.deepEqual(single.positions, []);
+  assert.deepEqual(single.byPair.map(row => row.pairKey), [K2]);
+  assert.deepEqual(single.events.map(item => item.id), [2, 3]);
+  assert.deepEqual(Object.keys(single.stats.byPair), [K2]);
+  assert.deepEqual(single.stats.all, scalpStub.stats.all);
+  assert.deepEqual(single.paused, {});
+  assert.deepEqual(single.cooldown, { [K2]: 1796283639000 });
+
+  const none = projectScalpView(scalpStub, { trades: 0 }) as Shown;
+  assert.deepEqual(none.trades, []);
+  assert.equal(none.tradesTotal, 50);
+  assert.equal(none.tradesShown, 0);
+  assert.equal(none.positions.length, 1);
+
+  // 旧版平台（没有 stats）照样裁剪；读不到时原样返回。
+  const { stats: _stats, ...legacy } = scalpStub;
+  const old = projectScalpView(legacy, { trades: 15 }) as Shown;
+  assert.equal(old.tradesShown, 15);
+  assert.equal('stats' in old, false);
+  assert.deepEqual(old.candidates.map(c => c.pairKey), [K1, K2, K4]);
+  assert.deepEqual(projectScalpView({ unavailable: '404' }, { trades: 15 }), { unavailable: '404' });
 });
 
 test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 与 xyz 配对，非双实时流 arb_history 报错', async () => {

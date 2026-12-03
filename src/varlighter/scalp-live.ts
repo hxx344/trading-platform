@@ -10,6 +10,7 @@ import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts'
 import { IDENTITY_MAX_GAP_BPS, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
 import { floorTo, limitPrice } from './plan.ts';
+import { SCALP_PATH_MAX, SCALP_PATH_STEP_MS } from './scalp-stats.ts';
 import {
   DEFAULT_SCALP_LIVE_CONFIG,
   defaultScalpPairParams,
@@ -27,6 +28,9 @@ export const SCALP_LIVE_RUNTIME_KEY = 'scalpLiveRuntime';
 export const SCALP_LIVE_ACTIVE_KEY = 'scalpLiveActive';
 export const SCALP_LIVE_HISTORY_KEY = 'scalpLiveHistory';
 export const SCALP_LIVE_SUMMARY_KEY = 'scalpLiveSummary';
+/** 零成交的开仓单不形成成交记录，另存最近若干笔供汇总统计（docs/dexspread.md 第 53 节）；旧版本不读这个键。 */
+export const SCALP_LIVE_OPEN_MISSES_KEY = 'scalpLiveOpenMisses';
+export const SCALP_OPEN_MISS_LIMIT = 100;
 export const SCALP_CLIENT_ID_BASE = 2 ** 45;
 export const SCALP_CLIENT_ID_MAX = 2 ** 46 - 1;
 export const SCALP_TRADES_SHOWN = 50;
@@ -90,7 +94,15 @@ export interface ScalpLiveOrder {
   httpMs?: number;
   totalMs?: number;
   submitTransport?: OrderSubmitTransport;
+  /** 发单时刻与回报时刻两腿的一档 [买一, 卖一]；取不到为 null。只在同步回报时记录（docs/dexspread.md 第 53 节）。 */
+  quotes?: { sent: ScalpOrderQuotes; ack: ScalpOrderQuotes };
+  /** 零成交订单从发单到回报每 100 毫秒 Entropy 的对手价（买单看卖一、卖单看买一），最多 13 格。 */
+  path?: (number | null)[];
 }
+
+export interface ScalpOrderQuotes { ent: [number, number] | null; lead: [number, number] | null }
+
+export interface ScalpOpenMiss { pairKey: string; order: ScalpLiveOrder }
 
 export interface ScalpLivePosition {
   id: string;
@@ -382,6 +394,11 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return raw.filter((item): item is ScalpClosedTrade => isObject(item) && typeof item.id === 'string' && typeof item.netUsd === 'number').slice(0, SCALP_HISTORY_LIMIT);
   })();
   let summary: ScalpSummaryStorage = normalizeSummary(store.state<unknown>(SCALP_LIVE_SUMMARY_KEY), dayStart(now()));
+  let openMisses: ScalpOpenMiss[] = (() => {
+    const raw = store.state<unknown>(SCALP_LIVE_OPEN_MISSES_KEY);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((item): item is ScalpOpenMiss => isObject(item) && typeof item.pairKey === 'string' && isObject(item.order) && typeof item.order.clientId === 'number').slice(0, SCALP_OPEN_MISS_LIMIT);
+  })();
 
   for (const position of active.values()) {
     if (position.pending && position.pending.clientId > runtime.lastClientId && position.pending.clientId <= SCALP_CLIENT_ID_MAX) {
@@ -398,7 +415,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
   };
   let posSeq = 0;
-  const dirtyKeys = { runtime: false, active: false, history: false, summary: false };
+  // openMisses 只是统计用的旁路记录：随下一次状态写盘一起落库，不计入 hasDirty，写不进去不挡发单。
+  const dirtyKeys = { runtime: false, active: false, history: false, summary: false, openMisses: false };
   const hasDirty = () => dirtyKeys.runtime || dirtyKeys.active || dirtyKeys.history || dirtyKeys.summary;
   let nextReconcileAt = now() + SCALP_RECONCILE_MS;
   let lastOperationAt = now();
@@ -434,8 +452,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       summary: Boolean(keys.summary || dirtyKeys.summary),
     };
     if (!req.runtime && !req.active && !req.history && !req.summary) return true;
+    const withOpenMisses = dirtyKeys.openMisses;
     try {
       store.writeLiveTransaction(() => {
+        if (withOpenMisses) saveStateDirect(SCALP_LIVE_OPEN_MISSES_KEY, openMisses, at);
         if (req.runtime) saveStateDirect(SCALP_LIVE_RUNTIME_KEY, runtime, at);
         if (req.active) saveStateDirect(SCALP_LIVE_ACTIVE_KEY, activeList(), at);
         if (req.history) saveStateDirect(SCALP_LIVE_HISTORY_KEY, history, at);
@@ -445,6 +465,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       if (req.active) dirtyKeys.active = false;
       if (req.history) dirtyKeys.history = false;
       if (req.summary) dirtyKeys.summary = false;
+      if (withOpenMisses) dirtyKeys.openMisses = false;
       return true;
     } catch (error) {
       if (req.runtime) dirtyKeys.runtime = true;
@@ -728,6 +749,25 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return persisted;
   }
 
+  function orderTelemetry(position: ScalpLivePosition, pending: ScalpPendingOrder, leg: LegInfo, ackAt: number, zeroFill: boolean): Pick<ScalpLiveOrder, 'quotes' | 'path'> {
+    const pair = (top: { bid: number; ask: number } | null): [number, number] | null =>
+      top && Number.isFinite(top.bid) && Number.isFinite(top.ask) ? [top.bid, top.ask] : null;
+    const at = (time: number): ScalpOrderQuotes => ({
+      ent: pair(deps.entropyQuoteAt(leg, time)),
+      lead: position.leadVenue === 'binance' ? pair(deps.leadQuoteAt(position.leadSymbol, time)) : null,
+    });
+    const quotes = { sent: at(pending.sentAt), ack: at(ackAt) };
+    if (!zeroFill) return { quotes };
+    const path: (number | null)[] = [];
+    for (let i = 0; i < SCALP_PATH_MAX; i++) {
+      const time = pending.sentAt + i * SCALP_PATH_STEP_MS;
+      if (time > ackAt) break;
+      const top = pair(deps.entropyQuoteAt(leg, time));
+      path.push(top ? (pending.side === 'buy' ? top[1] : top[0]) : null);
+    }
+    return { quotes, path };
+  }
+
   function applyOutcome(
     position: ScalpLivePosition,
     pending: ScalpPendingOrder,
@@ -746,6 +786,11 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const slippageBps = filled > 0 && pending.expectedPrice > 0
       ? ((pending.side === 'buy' ? price - pending.expectedPrice : pending.expectedPrice - price) / pending.expectedPrice) * 10_000
       : null;
+    // 只读行情历史的旁路记录：在成交量与价格都已确定之后取，任何异常都不影响入账。
+    let telemetry: Pick<ScalpLiveOrder, 'quotes' | 'path'> = {};
+    if (fallbackSource === 'sync' && typeof outcome.ackAt === 'number' && Number.isFinite(outcome.ackAt)) {
+      try { telemetry = orderTelemetry(position, pending, leg, outcome.ackAt, filled <= tol); } catch { telemetry = {}; }
+    }
     const makeOrderRecord = (role: ScalpOrderRole, qty: number, filledQty: number): ScalpLiveOrder => ({
       role,
       side: pending.side,
@@ -767,6 +812,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       ...(outcome.httpMs !== undefined && { httpMs: outcome.httpMs }),
       ...(outcome.totalMs !== undefined && { totalMs: outcome.totalMs + prePlaceMs }),
       ...(outcome.submitTransport !== undefined && { submitTransport: outcome.submitTransport }),
+      ...telemetry,
     });
 
     const pushOrder = (orders: ScalpLiveOrder[], item: ScalpLiveOrder) => {
@@ -783,8 +829,11 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     lastOperationAt = confirmAt;
 
     if (pending.purpose === 'open') {
-      pushOrder(position.orders, makeOrderRecord('open', pending.qty, filled));
+      const openRecord = makeOrderRecord('open', pending.qty, filled);
+      pushOrder(position.orders, openRecord);
       if (filled <= tol) {
+        openMisses = [{ pairKey: position.pairKey, order: openRecord }, ...openMisses].slice(0, SCALP_OPEN_MISS_LIMIT);
+        dirtyKeys.openMisses = true;
         recordClosed(position, 'not_filled', confirmAt);
         return;
       }
@@ -1825,6 +1874,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     isBusy: () => busy || reschedule,
     idle: (): Promise<void> => (!busy && !reschedule ? Promise.resolve() : new Promise(resolve => idleWaiters.push(resolve))),
     view: stateView,
+    /** 全部成交历史（最多 SCALP_HISTORY_LIMIT 笔），只读，供汇总统计。 */
+    history: (): readonly ScalpClosedTrade[] => history,
+    /** 最近零成交的开仓单（最多 SCALP_OPEN_MISS_LIMIT 笔，新的在前）。 */
+    openMisses: (): readonly ScalpOpenMiss[] => openMisses,
   };
 }
 

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
-import { TRADE_REQUEST_STATUS_PATH, type TradeRequestResolution } from '../src/trade-request.ts';
-import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath, type TradeRequestResolution } from '../src/trade-request.ts';
+import { tradeRequestStatusHttp, tradeRequestWriteTarget } from '../src/trade-request-http.ts';
 
 const requestId = 'E1EA1007-74e4-441f-9515-fe1519485452';
 const query = `domain=execution&operation=confirm&requestId=${requestId}`;
@@ -134,5 +134,19 @@ test('v1 只公开同一主体的持久拒绝和安全错误码', async () => {
   assert.deepEqual(await handle(request(query, 'other-session')), { status: 200, body: { ...key, state: 'unknown' } });
   for (evidence of [{ state: 'rejected' }, { state: 'rejected', code: 'private-error' }]) {
     assert.deepEqual(await handle(request(query)), { status: 503, body: { ...key, state: 'unavailable' } });
+  }
+});
+
+test('v1 写入只解析已登记原路径，动态匹配要求整个路径', () => {
+  const readers = { execution: {
+    operations: ['confirm', 'stop'], read: () => ({ state: 'unknown' as const }),
+    writePaths: ['/api/confirm', /\/api\/jobs\/[a-f0-9]+\/stop/] as const,
+  } };
+  for (const path of ['/api/confirm', '/api/jobs/aaa/stop'] as const) {
+    assert.equal(tradeRequestWriteTarget(tradeRequestWritePath(path), readers), path);
+    assert.equal(tradeRequestWriteTarget(path, readers), undefined);
+  }
+  for (const path of ['/api/session/logout', '/api/jobs/aaa/stop/extra', '/api/proxy/api/jobs/aaa/stop'] as const) {
+    assert.equal(tradeRequestWriteTarget(tradeRequestWritePath(path), readers), undefined);
   }
 });

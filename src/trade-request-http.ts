@@ -1,7 +1,7 @@
 import { ContractError } from './contracts.ts';
 import type { ModuleHttp } from './module-routes.ts';
 import {
-  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestResolution,
+  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestOriginalWritePath, tradeRequestResolution, validTradeRequestId,
   type TradeRequestKey, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestStatusReaders,
 } from './trade-request.ts';
 import { untilAborted } from './until-aborted.ts';
@@ -19,10 +19,19 @@ function parseKey(query: URLSearchParams): TradeRequestKey {
     throw new ContractError(400, 'trade_request_operation', '交易请求操作无效');
   }
   const requestId = query.get('requestId')!;
-  if (!requestId || requestId.length > 128 || /[^\x21-\x7e]/.test(requestId)) {
+  if (!validTradeRequestId(requestId)) {
     throw new ContractError(400, 'request_id', '请求编号无效');
   }
   return { domain, operation, requestId };
+}
+
+/** Only authority-registered POST routes can be reached through the versioned prefix. */
+export function tradeRequestWriteTarget(pathname: string, readers: TradeRequestStatusReaders): string | undefined {
+  const original = tradeRequestOriginalWritePath(pathname);
+  if (original === undefined) return;
+  for (const reader of Object.values(readers)) {
+    if (reader?.writePaths?.some(path => typeof path === 'string' ? path === original : original.match(path)?.[0] === original)) return original;
+  }
 }
 
 /** A single read-only mount. Each authority still owns its receipt and rules for reading the result. */

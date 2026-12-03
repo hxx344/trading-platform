@@ -1,6 +1,21 @@
 /** Authority-facing contract. New clients use UUIDs; existing permitted identifiers are kept verbatim. */
 export const TRADE_REQUEST_VERSION = 1;
 export const TRADE_REQUEST_STATUS_PATH = '/api/trade-requests/v1/status';
+export const TRADE_REQUEST_WRITE_PREFIX = '/api/trade-requests/v1/write';
+
+/** Numbered writes go only to a versioned route which older servers cannot match. */
+export function tradeRequestWritePath(path: `/api/${string}`): string {
+  return TRADE_REQUEST_WRITE_PREFIX + path.slice('/api'.length);
+}
+
+export function tradeRequestOriginalWritePath(path: string): string | undefined {
+  if (!path.startsWith(TRADE_REQUEST_WRITE_PREFIX + '/')) return;
+  return '/api' + path.slice(TRADE_REQUEST_WRITE_PREFIX.length);
+}
+
+export function validTradeRequestId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[^\x21-\x7e]/.test(value);
+}
 export const TRADE_REQUEST_CONFLICT_CODE = 'request_reused';
 export const TRADE_REQUEST_REJECTION_CODES = ['invalid_request', 'precondition_failed', 'not_permitted'] as const;
 export type TradeRequestRejectionCode = typeof TRADE_REQUEST_REJECTION_CODES[number];
@@ -38,6 +53,8 @@ export type TradeRequestStatus = TradeRequestKey & { version: typeof TRADE_REQUE
 export interface TradeRequestStatusReader {
   /** Exact operation names supported by this authority; format is lower-case kebab case. */
   operations: readonly string[];
+  /** Exact original POST paths (or full-path patterns) supporting durable numbered writes. */
+  writePaths?: readonly (`/api/${string}` | RegExp)[];
   /**
    * Look up only; must not acquire the writer, dispatch, or return another subject's reference.
    * A rejection requires a durable authority decision made before dispatch for this exact request.

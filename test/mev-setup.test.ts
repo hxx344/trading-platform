@@ -2,6 +2,7 @@
 // 部署结果的核对、更换节点与移除；私钥与节点地址原文不出现在状态、日志、通知与报错里。节点是替身，不联网。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -314,6 +315,31 @@ test('部署：余额不足不发；节点拒收撤掉记录可重试；结果�
   start();
   const ready = await until(view => view.mode === 'observe', '重启后核对到部署');
   assert.equal(ready.executor, contractAddress(OPERATOR, 0));
+});
+
+test('统一查询用部署原号恢复丢失的节点答复，重放与换会话均不签发第二笔', async t => {
+  const f = setup(t);
+  const subject = 'original-session', another = 'another-session';
+  const request = { requestId: randomUUID(), confirm: OPERATOR };
+  f.start();
+  await f.views().setup({ privateKey: KEY, owner: OWNER });
+  f.chain.state.send = 'drop';
+  await f.views().deploy(request, subject);
+  const hash = readWallet(f.dir)?.deploy?.hash;
+  assert.ok(hash);
+  const original = f.views().tradeRequestStatus!('deploy', request.requestId, subject);
+  assert.equal(original.state, 'accepted');
+  assert.equal(original.state === 'accepted' && original.receipt.reference.id, hash);
+  assert.ok(!LEAK.test(JSON.stringify(original)));
+
+  await f.stop();
+  f.reopen();
+  assert.deepEqual(f.views().tradeRequestStatus!('deploy', request.requestId, subject), original);
+  assert.deepEqual(f.views().tradeRequestStatus!('deploy', request.requestId, another), { state: 'unknown' });
+  f.tick(REDEPLOY_AFTER_MS);
+  await f.views().deploy(request, subject);
+  await assert.rejects(f.views().deploy(request, another), { code: 'request_reused' });
+  assert.equal(f.chain.state.sent.length, 1);
 });
 
 test('部署没成：nonce 被用掉而地址上没有预期代码，连续几轮后清掉记录并说明，可以重新部署', async t => {

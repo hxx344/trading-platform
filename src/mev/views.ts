@@ -27,7 +27,7 @@ export interface MevSetupView {
 }
 export interface MevStateView {
   checkedAt: number; chainId: number; executor: string; owner: string; operator: string;
-  mode: 'live' | 'observe'; liveSince: number | null; haltReason: string | null; fault: string | null;
+  mode: 'live' | 'observe'; liveSession: string | null; liveSince: number | null; haltReason: string | null; fault: string | null;
   verification: { ok: boolean; reason: string | null; checkedAt: number };
   head: { number: number; ageSec: number; baseFeeGwei: number } | null;
   lagging: boolean; rpcError: string | null; lastOkAt: number | null;

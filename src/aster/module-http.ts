@@ -1,5 +1,6 @@
 import { ContractError, TRANSFER_CONFIG_KEYS, exactKeys, parsePage } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import type { TradeRequestStatusReader } from '../trade-request.ts';
 import type { UnwindViews } from './unwind.ts';
 
 type Page = ReturnType<typeof parsePage>;
@@ -61,8 +62,24 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
   };
 }
 
-export function asterUnwindHttp(unwind: UnwindViews | undefined): ModuleHttp {
-  const route = (method: ModuleRoute['method'], path: ModuleRoute['path'], handle: (view: UnwindViews, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>): ModuleRoute => ({
+export function asterUnwindTradeRequests(view: UnwindViews | undefined): TradeRequestStatusReader {
+  return {
+    operations: ['start', 'pause', 'resume', 'cancel'],
+    read({ operation, requestId }, { subject }) {
+      if (!view) return { state: 'unavailable' };
+      const command = view.command(requestId, subject);
+      if (!command || command.kind !== operation) return { state: 'unknown' };
+      return {
+        state: 'accepted',
+        receipt: { acceptedAt: command.acceptedAt, reference: { kind: 'aster-unwind-task', id: command.taskId } },
+        result: command.task ? { state: 'available', value: command.task } : { state: 'unavailable' },
+      };
+    },
+  };
+}
+
+export function asterUnwindHttp(unwind: Omit<UnwindViews, 'command'> | undefined): ModuleHttp {
+  const route = (method: ModuleRoute['method'], path: ModuleRoute['path'], handle: (view: Omit<UnwindViews, 'command'>, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>): ModuleRoute => ({
     method, path,
     async handle(request) {
       if (!unwind) return noUnwind;

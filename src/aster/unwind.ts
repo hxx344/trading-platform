@@ -195,6 +195,7 @@ export interface UnwindPreviewView {
 }
 
 export interface UnwindViews {
+  command(requestId: string, session: string): { kind: string; taskId: string; acceptedAt: number; task: UnwindTaskView | null } | null;
   state(pairId: string): UnwindStateView;
   preview(body: unknown, session: string): Promise<UnwindPreviewView>;
   start(body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
@@ -1893,23 +1894,34 @@ export function createAsterUnwind({
     return Number.isFinite(minWait) ? minWait : 5_000;
   }
 
-  function withCommand<T>(s: UnwindStore, kind: string, requestId: string, payload: unknown, work: () => { taskId: string; response: T }): T & { duplicate: boolean } {
-    const digest = commandDigest({ kind, ...((payload && typeof payload === 'object') ? payload as Record<string, unknown> : { value: payload }) });
+  function withCommand<T>(s: UnwindStore, kind: string, requestId: string, payload: { session: string } & Record<string, string>, work: () => { taskId: string; response: T }): T & { duplicate: boolean } {
+    const digest = commandDigest({ kind, ...payload });
+    const sessionDigest = commandDigest(payload.session);
     return s.tx(() => {
       const existing = s.getCommand(requestId);
       if (existing) {
         if (existing.kind !== kind || existing.digest !== digest) {
           throw new ContractError(409, 'request_reused', '请求编号已被用于其他操作');
         }
+        // Only an authenticated exact replay can bind a receipt written by the old binary.
+        if (existing.sessionDigest === null) s.bindCommandSession(requestId, sessionDigest);
         return { ...(JSON.parse(existing.responseJson) as T), duplicate: true };
       }
       const { taskId, response } = work();
-      s.saveCommand({ requestId, kind, digest, taskId, acceptedAt: now(), responseJson: JSON.stringify(response) });
+      s.saveCommand({ requestId, kind, digest, taskId, acceptedAt: now(), responseJson: JSON.stringify(response), sessionDigest });
       return { ...response, duplicate: false };
     });
   }
 
   const views: UnwindViews = {
+    command(requestId, session) {
+      checkSession(session);
+      const id = text(requestId, '请求编号', UUID);
+      const s = requireStore(), row = s.getCommand(id);
+      if (!row || row.sessionDigest !== commandDigest(session)) return null;
+      const task = s.getTask(row.taskId);
+      return { kind: row.kind, taskId: row.taskId, acceptedAt: row.acceptedAt, task: task && projectTask(task) };
+    },
     state(pairId: string): UnwindStateView {
       const validPair = text(pairId, '配对编号', PAIR_ID);
       const pair = pairs().find(item => item.id === validPair) ?? null;

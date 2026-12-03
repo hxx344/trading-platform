@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { Pool } from './pools.ts';
 import type { TokenInfo } from './chain.ts';
 import { utcDayStart } from './risk.ts';
+import { openDomainRequestJournal } from '../service/domain-request-journal.ts';
 
 export const MEV_FILE = 'mev.sqlite';
 export const OPPORTUNITY_RETENTION_DAYS = 14;
@@ -83,6 +84,7 @@ export type MevStore = ReturnType<typeof openMevStore>;
 
 export function openMevStore(file: string) {
   const db = new DatabaseSync(file);
+  let requests: ReturnType<typeof openDomainRequestJournal>;
   const pruneUnlistedPools = (): void => db.exec(`DELETE FROM pools WHERE json_extract(json, '$.token0') NOT IN (SELECT address FROM tokens)
     OR json_extract(json, '$.token1') NOT IN (SELECT address FROM tokens)`);
   try {
@@ -172,6 +174,7 @@ export function openMevStore(file: string) {
     }
     // 旧版本可能在用户移出代币后把在途目录写回，启动时清掉其中失效的池子。
     pruneUnlistedPools();
+    requests = openDomainRequestJournal(db);
   } catch (error) { db.close(); throw error; }
 
   const transaction = <T>(work: () => T): T => {
@@ -252,6 +255,7 @@ export function openMevStore(file: string) {
   }
 
   return {
+    requests,
     tokens: (): TokenInfo[] => (allTokens.all() as unknown as TokenInfo[]).map(row => ({ address: row.address, symbol: row.symbol, decimals: row.decimals })),
     putToken(token: TokenInfo, at: number): void { upsertToken.run(token.address, token.symbol, token.decimals, at); },
     removeToken(address: string): boolean {

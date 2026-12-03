@@ -1,3 +1,4 @@
+import type { TradeRequestResolution, TradeRequestStatusReader } from '../trade-request.ts';
 import type { ModuleHandler, ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 
 export interface OptionsHttpViews {
@@ -6,19 +7,31 @@ export interface OptionsHttpViews {
   state(): unknown;
   performance(): unknown;
   plan(body: unknown): Promise<unknown>;
-  start(body: unknown): Promise<unknown>;
-  stop(taskId: string, body: unknown): unknown;
-  autoOpen(body: unknown): unknown;
+  start(body: unknown, subject?: string): Promise<unknown>;
+  stop(taskId: string, body: unknown, subject?: string): unknown;
+  autoOpen(body: unknown, subject?: string): unknown;
   rfq(): unknown;
-  rfqCreate(body: unknown): Promise<unknown>;
-  rfqExecute(body: unknown): Promise<unknown>;
-  rfqCancel(body: unknown): Promise<unknown>;
+  rfqCreate(body: unknown, subject?: string): Promise<unknown>;
+  rfqExecute(body: unknown, subject?: string): Promise<unknown>;
+  rfqCancel(body: unknown, subject?: string): Promise<unknown>;
+  tradeRequestStatus?(operation: string, requestId: string, subject: string): TradeRequestResolution;
 }
 
 const prefix = '/api/options/';
 const stopTask = /^\/api\/options\/tasks\/([0-9a-f]{16})\/stop$/;
 const unavailable = { status: 404, body: { code: 'not_found', message: '本服务没有配置期权模块' } };
 const ok = (body: unknown) => ({ status: 200, body });
+
+const subject = (request: ModuleRequest): string | undefined => request.access === 'session' ? request.sessionId : undefined;
+
+export function optionsTradeRequests(view: OptionsHttpViews | undefined): TradeRequestStatusReader {
+  return {
+    operations: ['task-start', 'task-stop', 'auto-open', 'rfq-create', 'rfq-execute', 'rfq-cancel'],
+    read({ operation, requestId }, context) {
+      return view?.tradeRequestStatus?.(operation, requestId, context.subject) ?? { state: 'unavailable' };
+    },
+  };
+}
 
 export function optionsHttp(options: OptionsHttpViews | undefined): ModuleHttp {
   const route = (method: ModuleRoute['method'], path: ModuleRoute['path'], handle: (view: OptionsHttpViews, request: ModuleRequest) => ReturnType<ModuleHandler>): ModuleRoute => ({
@@ -33,13 +46,13 @@ export function optionsHttp(options: OptionsHttpViews | undefined): ModuleHttp {
       route('GET', `${prefix}state`, view => ok(view.state())),
       route('GET', `${prefix}performance`, view => ok(view.performance())),
       route('POST', `${prefix}plans`, async (view, request) => ok(await view.plan(await request.readJson()))),
-      route('POST', `${prefix}tasks`, async (view, request) => ok(await view.start(await request.readJson()))),
-      route('POST', stopTask, async (view, request) => ok(view.stop(request.params[0]!, await request.readJson()))),
-      route('POST', `${prefix}auto-open`, async (view, request) => ok(view.autoOpen(await request.readJson()))),
+      route('POST', `${prefix}tasks`, async (view, request) => ok(await view.start(await request.readJson(), subject(request)))),
+      route('POST', stopTask, async (view, request) => ok(await view.stop(request.params[0]!, await request.readJson(), subject(request)))),
+      route('POST', `${prefix}auto-open`, async (view, request) => ok(await view.autoOpen(await request.readJson(), subject(request)))),
       route('GET', `${prefix}rfq`, view => ok(view.rfq())),
-      route('POST', `${prefix}rfq`, async (view, request) => ok(await view.rfqCreate(await request.readJson()))),
-      route('POST', `${prefix}rfq/execute`, async (view, request) => ok(await view.rfqExecute(await request.readJson()))),
-      route('POST', `${prefix}rfq/cancel`, async (view, request) => ok(await view.rfqCancel(await request.readJson()))),
+      route('POST', `${prefix}rfq`, async (view, request) => ok(await view.rfqCreate(await request.readJson(), subject(request)))),
+      route('POST', `${prefix}rfq/execute`, async (view, request) => ok(await view.rfqExecute(await request.readJson(), subject(request)))),
+      route('POST', `${prefix}rfq/cancel`, async (view, request) => ok(await view.rfqCancel(await request.readJson(), subject(request)))),
     ],
     fallbacks: [{ prefix, handle: () => options ? { status: 404, body: { code: 'not_found', message: '不存在' } } : unavailable }],
   };

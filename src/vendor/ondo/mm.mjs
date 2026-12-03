@@ -146,6 +146,14 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
   let keyHint = null, keyError = null;
   let lastObservation = null, lastLatency = null;
   let session = null, recovery = null, cleaning = null, timer = null, closed = false, cooldownUntil = 0, events = [], lastError = null, leftPositions = [], starting = null;
+  const orphanRecoveryId = `orphan-${randomBytes(12).toString('hex')}`;
+  const recoveryId = () => {
+    if (!recovery) return null;
+    return typeof recovery.prefix === 'string' && /^tpo-[\w-]{4,76}$/.test(recovery.prefix) ? recovery.prefix : orphanRecoveryId;
+  };
+  function requireRecovery(expected) {
+    if (expected !== undefined && expected !== recoveryId()) throw new HttpError(409, '遗留会话已变化，请刷新后核对');
+  }
 
   function event(market, kind, text) {
     events.unshift({ at: new Date(now()).toISOString(), market, kind, text });
@@ -1140,7 +1148,7 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
           position: market.positionKnown ? fmt(market.position) : null, exitStatus: exitStatus(market), synced: !market.dirty, buy: market.view.buy, sell: market.view.sell, lastCancel: market.lastCancel, error: market.error };
       }) : [],
       leftPositions: current?.live ? [] : leftPositions.map(item => ({ ...item })),
-      recovery: recovery ? { startedAt: recovery.startedAt ?? null, error: recovery.error ?? null, cleaning: !!cleaning } : null,
+      recovery: recovery ? { id: recoveryId(), startedAt: recovery.startedAt ?? null, error: recovery.error ?? null, cleaning: !!cleaning } : null,
       events: events.slice(0, EVENT_VIEW), loadError, serverNow: now() };
   }
   const checked = (validate, value) => { try { return validate(value); } catch (error) { throw new HttpError(400, error.message); } };
@@ -1194,7 +1202,7 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
       config = next; revision += 1; loadError = null;
       return state();
     },
-    async start(input = {}, { signal } = {}) {
+    async start(input = {}, { signal, recordLive } = {}) {
       if (closed) throw new HttpError(503, '服务正在关闭');
       if (starting) throw new HttpError(409, '正在启动实盘挂单，请稍后再试');
       if (session) throw new HttpError(409, '挂单已在运行');
@@ -1248,7 +1256,7 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
         if (signal?.aborted) refuse(503, '请求已取消，未开始挂单');
         if (session || recovery || cleaning || closed) refuse(409, '挂单状态已变化，请刷新后重试');
         // The record is on disk before the first order, so a crash cannot leave unknown orders behind.
-        try { atomicJson(sessionPath, liveRecord(current)); }
+        try { atomicJson(sessionPath, liveRecord(current)); recordLive?.(current.prefix, current.startedAt); }
         catch (error) { current.stream.close(); current.client.close(); log.warn({ err: error, type: 'ondo-mm' }, 'Ondo 会话记录写入失败'); throw new HttpError(503, '会话记录无法保存，未开始挂单'); }
         session = current; lastError = null; leftPositions = [];
         event(null, 'session', `开始实盘挂单：${current.config.markets.join('、')}`);
@@ -1258,27 +1266,32 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
         return state();
       })).finally(() => { if (starting === attempt) starting = null; });
     },
-    async stop(expected) {
+    async stop(expected, recordStop) {
       if (expected && (starting || (session && (expected.sessionId !== session.prefix || expected.live !== session.live)))) {
         throw new HttpError(409, '会话已变化，请刷新后核对当前会话再停止');
       }
+      recordStop?.();
       if (starting) starting.cancelled = true;
       await halt(STOP_WAIT_MS);
       return state();
     },
-    async cleanup() {
+    async cleanup(expectedRecovery, recordCleanup) {
+      requireRecovery(expectedRecovery);
       if (starting) throw new HttpError(409, '正在启动实盘挂单，请稍后再试');
       if (session) throw new HttpError(409, '挂单运行中，无需清理');
       if (!recovery) return state();
+      recordCleanup?.();
       await cleanup(1);
       return state();
     },
     // The user has checked the venue by hand (the saved key may no longer work): forget the old session.
-    discardRecovery() {
+    discardRecovery(expectedRecovery, recordDiscard) {
+      requireRecovery(expectedRecovery);
       if (starting) throw new HttpError(409, '正在启动实盘挂单，请稍后再试');
       if (session) throw new HttpError(409, '挂单运行中，无需处理');
       if (cleaning) throw new HttpError(409, '正在清理上次实盘的遗留挂单，请稍后再试');
       if (recovery) {
+        recordDiscard?.();
         rmSync(sessionPath, { force: true }); recovery = null; leftPositions = [];
         event(null, 'session', '已按人工核对结果忽略上次实盘的遗留记录');
       }

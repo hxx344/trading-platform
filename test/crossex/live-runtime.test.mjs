@@ -7,6 +7,7 @@ import { join, resolve, relative, isAbsolute } from 'node:path';
 import { createStore } from './workbench-store.mjs';
 import { createLiveRuntime } from '../../src/vendor/crossex/live-runtime.mjs';
 import { createLockWatch } from '../../src/service/crossex.ts';
+import { crossexTradeRequests } from '../../src/crossex/module-http.ts';
 // The workbench account writer is not part of this repository (docs/crossex.md §2.3): tests that need it are skipped.
 const createAccountWriter = () => { throw new Error('account-writer is not part of this repository'); };
 const accountKey = () => '';
@@ -501,6 +502,51 @@ test('request status recovers persisted confirmation and cancel results without 
   const cancellation = await f.runtime.requestStatus('request-cancel-001');
   assert.equal(cancellation.requestStatus, 'submitted'); assert.equal(cancellation.kind, 'cancel'); assert.equal(cancellation.result.order.status, 'CANCEL_PENDING');
   assert.equal(f.calls.create.length, 1); assert.equal(f.calls.cancel.length, 1);
+});
+
+test('v1 request lookup bypasses the writer queue and uses the persisted original session', async t => {
+  const f = fixture(t, { requestTimeoutMs: 1000 });
+  f.mode('OPEN');
+  await f.connect();
+  const preview = await f.preview();
+  const scope = { session: 'original-session', bind: true };
+  const command = { previewId: preview.id, requestId: 'request:legacy.0001' };
+  const execution = await f.runtime.confirm(command, scope);
+  const cancel = { orderId: execution.legs[0].id, requestId: 'request-cancel-original' };
+  await f.runtime.cancel(cancel, scope);
+
+  const reader = crossexTradeRequests({ commandEvidence: (id, subject) => f.runtime.commandEvidence(id, subject) });
+  const read = (operation, requestId, subject = scope.session) => reader.read(
+    { domain: 'crossex', operation, requestId }, { subject, signal: new AbortController().signal },
+  );
+  let entered, unblock;
+  const reading = new Promise(resolve => { entered = resolve; });
+  const release = new Promise(resolve => { unblock = resolve; });
+  f.onAccountRead(async () => { entered(); await release; });
+  const writer = f.runtime.refresh();
+  try {
+    await reading;
+    const calls = clone(f.calls);
+    const confirmation = read('confirm', command.requestId);
+    const cancellation = read('cancel', cancel.requestId);
+    assert.equal(confirmation.receipt.reference.id, execution.id);
+    assert.equal(cancellation.receipt.reference.id, cancel.orderId);
+    assert.equal(cancellation.result.value.status, 'CANCEL_PENDING');
+    assert.deepEqual(read('confirm', command.requestId, 'other-session'), { state: 'unknown' });
+    assert.deepEqual(read('cancel', command.requestId), { state: 'unknown' });
+    assert.deepEqual(read('confirm', 'missing-request-1'), { state: 'unknown' });
+    assert.deepEqual(f.calls, calls, 'v1 reads must never enter the queue or the venue client');
+  } finally { unblock(); await writer; }
+  f.onAccountRead(null);
+
+  await f.reopen();
+  assert.equal(read('confirm', command.requestId).receipt.reference.id, execution.id);
+  await assert.rejects(f.runtime.requestStatus(command.requestId, 'other-session'));
+  await assert.rejects(f.runtime.confirm(command, { ...scope, session: 'other-session' }));
+  await f.runtime.confirm(command, scope);
+  await f.runtime.cancel(cancel, scope);
+  assert.equal(f.calls.create.length, 1);
+  assert.equal(f.calls.cancel.length, 1);
 });
 
 test('a follower cannot claim that another process has not submitted a request', async t => {

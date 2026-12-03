@@ -27,7 +27,8 @@ const fail = (message, status = 409) => { throw new AppError(message, status); }
 const numeric = value => { try { return D(value); } catch { return null; } };
 const positive = value => numeric(value)?.gt(0) === true;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
-const requestKey = value => { if (typeof value !== 'string' || !/^[A-Za-z0-9_.:-]{8,128}$/.test(value)) fail('请求标识无效，请刷新页面重试', 400); return value; };
+const REQUEST_KEY = /^[A-Za-z0-9_.:-]{8,128}$/;
+const requestKey = value => { if (typeof value !== 'string' || !REQUEST_KEY.test(value)) fail('请求标识无效，请刷新页面重试', 400); return value; };
 const exchangeOf = symbol => String(symbol || '').split('_')[0].toLowerCase();
 const increasingLegs = plan => plan.kind === 'open' ? plan.legs : plan.kind === 'position' ? plan.legs.filter(leg => !leg.reduceOnly) : [];
 const credentialError = () => new AppError('账户验证未完成，请核对 API 凭据和 CrossEx 读取权限', 400);
@@ -51,6 +52,7 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     CREATE INDEX IF NOT EXISTS live_orders_exchange_id ON live_orders(json_extract(json,'$.orderId'));
     CREATE INDEX IF NOT EXISTS live_executions_updated ON live_executions(updated_at);
     CREATE TABLE IF NOT EXISTS live_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, kind TEXT NOT NULL, result TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS live_request_sessions (id TEXT PRIMARY KEY, session_digest TEXT NOT NULL, accepted_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS live_supplemental (version INTEGER PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS live_trades (version INTEGER NOT NULL, transaction_id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY(version,transaction_id));
     CREATE TABLE IF NOT EXISTS live_account_book (version INTEGER NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY(version,id));
@@ -837,16 +839,44 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     store.prepare('INSERT INTO live_previews(id,expires_at,json) VALUES (?,?,?)').run(preview.id, preview.expiresAt, JSON.stringify(preview));
     return copy(preview);
   }
-  function savedRequest(requestId, fingerprint) {
-    const row = store.prepare('SELECT * FROM live_requests WHERE id=?').get(requestId);
-    if (!row) return null;
-    if (row.fingerprint !== fingerprint) fail('同一请求标识不能用于不同操作');
-    const result = JSON.parse(row.result); return row.kind === 'confirm' ? getExecution(result.executionId) : { ...result, order: findOrder(result.orderId) };
+  const requestRow = requestId => store.prepare(`SELECT r.*, s.session_digest, s.accepted_at FROM live_requests r
+    LEFT JOIN live_request_sessions s ON s.id=r.id WHERE r.id=?`).get(requestId);
+  const requestResult = row => {
+    const result = JSON.parse(row.result);
+    return row.kind === 'confirm' ? getExecution(result.executionId) : { ...result, order: findOrder(result.orderId) };
+  };
+  function saveRequestSession(requestId, scope, acceptedAt) {
+    if (scope?.bind) store.prepare('INSERT INTO live_request_sessions VALUES (?,?,?)').run(requestId, hash(scope.session), acceptedAt);
   }
-  async function confirmInternal(input) {
+  function savedRequest(requestId, fingerprint, scope) {
+    const row = requestRow(requestId);
+    if (!row) return null;
+    if (row.fingerprint !== fingerprint || (row.session_digest && row.session_digest !== hash(scope?.session ?? ''))) {
+      const error = new AppError('同一请求标识不能用于不同操作', 409);
+      if (scope?.bind || row.session_digest) error.code = 'request_reused';
+      throw error;
+    }
+    const result = requestResult(row);
+    if (!result) fail('原请求已受理，执行记录暂不可读');
+    return result;
+  }
+  function commandEvidence(input, session) {
+    if (!REQUEST_KEY.test(input)) return null;
+    const id = input, row = requestRow(id);
+    if (!row?.session_digest || row.session_digest !== hash(session)) return null;
+    const proof = JSON.parse(row.result);
+    if (row.kind === 'confirm') {
+      const execution = getExecution(proof.executionId);
+      return { kind: 'confirm', id: proof.executionId, acceptedAt: row.accepted_at, status: execution?.state ?? 'unknown' };
+    }
+    const order = findOrder(proof.orderId);
+    const status = proof.status === 'UNSENT' ? proof.status : order?.writerCancelId === `crossex:cancel:${id}` ? order.status : 'unknown';
+    return { kind: 'cancel', id: proof.orderId, acceptedAt: row.accepted_at, status };
+  }
+  async function confirmInternal(input, scope) {
     assertOwner();
     const requestId = requestKey(input?.requestId), fingerprint = hash(['confirm', input?.previewId]);
-    const previous = savedRequest(requestId, fingerprint); if (previous) return previous;
+    const previous = savedRequest(requestId, fingerprint, scope); if (previous) return previous;
     const deadline = performance.now() + confirmationWaitMs;
     const row = store.prepare('SELECT * FROM live_previews WHERE id=?').get(String(input?.previewId || ''));
     if (!row || row.consumed) fail('预览不存在或已确认，请重新预览');
@@ -879,6 +909,7 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
       store.prepare('INSERT INTO live_executions VALUES (?,?,?,?)').run(execution.id, plan.id, clock(), JSON.stringify(execution));
       for (const leg of legs) writeOrder(leg);
       store.prepare('INSERT INTO live_requests VALUES (?,?,?,?)').run(requestId, fingerprint, 'confirm', JSON.stringify({ executionId: execution.id }));
+      saveRequestSession(requestId, scope, execution.createdAt);
     });
     const client = getClient(record);
     const confirmationStarted = performance.now();
@@ -939,10 +970,10 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     }
     return getExecution(execution.id);
   }
-  async function cancelInternal(input) {
+  async function cancelInternal(input, scope) {
     assertOwner();
     const requestId = requestKey(input?.requestId), orderId = String(input?.orderId || ''), fingerprint = hash(['cancel', orderId]);
-    const previous = savedRequest(requestId, fingerprint); if (previous) return previous;
+    const previous = savedRequest(requestId, fingerprint, scope); if (previous) return previous;
     await refreshInternal({ includeView: false });
     const { record, cache } = freshCache();
     let order = findOrder(orderId);
@@ -966,7 +997,12 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     order.writerCancelPrepared = false;
     order.status = 'CANCEL_PENDING'; order.error = '撤单请求待交易所确认';
     const result = { requestId, orderId: order.id, status: 'CANCEL_PENDING' };
-    store.transaction(() => { assertWriter(ticket, 0); writeOrder(order); store.prepare('INSERT INTO live_requests VALUES (?,?,?,?)').run(requestId, fingerprint, 'cancel', JSON.stringify(result)); });
+    store.transaction(() => {
+      assertWriter(ticket, 0);
+      writeOrder(order);
+      store.prepare('INSERT INTO live_requests VALUES (?,?,?,?)').run(requestId, fingerprint, 'cancel', JSON.stringify(result));
+      saveRequestSession(requestId, scope, clock());
+    });
     let invoked = false;
     try {
       const submissionTicket = operation ?? ticket;
@@ -1075,9 +1111,9 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
         { key: 'unconfirmedOrders', label: '待确认订单', value: unknown.length, unit: '笔' },
       ] };
   }
-  function manualAction(input, action) {
+  function manualAction(input, scope, action) {
     return exclusive(async () => {
-      try { return await action(input); }
+      try { return await action(input, scope); }
       catch (error) {
         const saved = typeof input?.requestId === 'string' && store.prepare('SELECT id FROM live_requests WHERE id=?').get(input.requestId);
         if (!saved && error && typeof error === 'object') error.requestStatus = 'not_submitted';
@@ -1085,9 +1121,10 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
       }
     });
   }
-  function requestStatusInternal(input) {
-    const requestId = requestKey(input), row = store.prepare('SELECT kind,fingerprint FROM live_requests WHERE id=?').get(requestId);
-    if (row) return { requestId, requestStatus: 'submitted', kind: row.kind, result: savedRequest(requestId, row.fingerprint) };
+  function requestStatusInternal(input, session) {
+    const requestId = requestKey(input), row = requestRow(requestId);
+    if (row?.session_digest && row.session_digest !== hash(session ?? '')) fail('请求不存在', 404);
+    if (row) return { requestId, requestStatus: 'submitted', kind: row.kind, result: requestResult(row) };
     // Only the sole executing process can prove its preceding queue contains no
     // preflight request which has not reached the durable intent transaction.
     assertOwner();
@@ -1104,7 +1141,9 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     return { busy: false };
   }
   return { connection: input => exclusive(() => connectInternal(input)), disconnect: () => exclusive(disconnectInternal),
-    refresh: options => exclusive(() => refreshInternal(options), 'refresh'), preview: input => exclusive(() => previewInternal(input), 'preview'), openCapacity, confirm: input => manualAction(input, confirmInternal),
-    cancel: input => manualAction(input, cancelInternal), requestStatus: requestId => exclusive(() => requestStatusInternal(requestId)), refreshDetails: () => refreshSupplemental(true), view, connectionView, summary, updateStatus, ownsLock: () => owns(),
+    refresh: options => exclusive(() => refreshInternal(options), 'refresh'), preview: input => exclusive(() => previewInternal(input), 'preview'), openCapacity,
+    confirm: (input, scope) => manualAction(input, scope, confirmInternal), cancel: (input, scope) => manualAction(input, scope, cancelInternal),
+    requestStatus: (requestId, session) => exclusive(() => requestStatusInternal(requestId, session)), commandEvidence,
+    refreshDetails: () => refreshSupplemental(true), view, connectionView, summary, updateStatus, ownsLock: () => owns(),
     async stop() { stopping = true; clearInterval(heartbeat); await queue; stopped = true; await supplementalFlight; await Promise.allSettled([...capacityFlights]); store.prepare('DELETE FROM live_owner WHERE singleton=1 AND owner=?').run(owner); } };
 }

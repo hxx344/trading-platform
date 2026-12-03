@@ -15,6 +15,7 @@ import { DEFAULT_ESTIMATES, type StrategyMode } from '../src/options/strategy.ts
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 import { optionsSummary, parseOptionsConfig } from '../src/service/options-config.ts';
 import { optionsViews, preflightOptions } from '../src/service/options.ts';
+import { optionsTradeRequests } from '../src/options/module-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
 
@@ -1199,6 +1200,53 @@ async function activeRfq(s: Setup) {
   assert.equal(created.status, 'Active');
   return created.rfqId!;
 }
+
+test('统一查询保留期权非 UUID 原号，并在询价换代和重启后保留原撤单证据', async () => {
+  const s = setup();
+  const original = 'options_owner', another = 'another_session';
+  const create = { requestId: 'rfq-legacy_001', confirmLive: true };
+  let store: OptionsStore | undefined;
+  let views = optionsViews(s.engine);
+  const status = (operation: string, requestId: string, subject = original) => optionsTradeRequests(views).read(
+    { domain: 'options', operation, requestId }, { subject, signal: new AbortController().signal },
+  );
+  let creates = 0, cancels = 0;
+  s.hooks.reply = (url) => {
+    if (url.pathname === '/v5/rfq/create-rfq') creates++;
+    if (url.pathname === '/v5/rfq/cancel-rfq') cancels++;
+    return undefined;
+  };
+  try {
+    const opened = await views.rfqCreate(create, original);
+    assert.equal(opened.status, 'Active');
+    assert.equal((await status('rfq-create', create.requestId)).state, 'accepted');
+    assert.deepEqual(await status('rfq-create', create.requestId, another), { state: 'unknown' });
+    await assert.rejects(views.rfqCreate(create, another), refused('request_reused'));
+    await views.rfqCreate(create, original);
+    assert.equal(creates, 1);
+
+    s.fake.rfqWrite = 'lost';
+    const cancel = { requestId: 'rfq-cancel_001', rfqId: opened.rfqId };
+    await views.rfqCancel(cancel, original);
+    await views.rfqCancel(cancel, original);
+    assert.equal(cancels, 1);
+    await s.engine.rfqTick();
+    s.fake.rfqWrite = 'ok';
+    const replaced = await views.rfqCreate({ ...create, requestId: 'rfq-replace_001' }, original);
+    assert.notEqual(replaced.rfqId, opened.rfqId);
+
+    s.store.close();
+    store = openOptionsStore(join(s.dir, 'options.sqlite'));
+    views = optionsViews(s.make(store));
+    const resolved = await status('rfq-cancel', cancel.requestId);
+    assert.equal(resolved.state, 'accepted');
+    assert.deepEqual(resolved.state === 'accepted' && resolved.result.state === 'available'
+      ? (resolved.result.value as { status: string }).status : undefined, 'Canceled');
+    assert.deepEqual(await status('rfq-cancel', cancel.requestId, another), { state: 'unknown' });
+    await views.rfqCancel(cancel, original);
+    assert.equal(cancels, 1);
+  } finally { store?.close(); s.dispose(); }
+});
 
 test('询价：校时期间停服保留首次时间戳拒绝，继续运行则按同一报价重发一次', async () => {
   for (const stop of [true, false]) {

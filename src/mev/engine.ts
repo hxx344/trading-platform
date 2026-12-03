@@ -1,6 +1,7 @@
 // MEV 套利引擎（docs/mev.md）：按区块读池子状态、粗筛环路、用执行合约模拟定量，观察模式只记录，
 // 实盘模式过风控后签名发送。实盘只存在内存里：服务重启后回到观察，须在页面重新开始。
 // 热钱包私钥用于交易签名及旧台账的账户归属核对，不进日志、视图与错误文本。
+import { randomUUID } from 'node:crypto';
 import { AbiReader, addressOf, callData, isAddress, lower, quantity, selector, signedByWallet, signTransaction, toQuantity } from './codec.ts';
 import { DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_V2, START_TOKENS, USDC, WETH, factoryLabel, type TokenInfo } from './chain.ts';
 import { enumerateCycles, poolDepthUsd, rankCandidates, tokenPricesUsd, type Candidate, type Cycle } from './cycles.ts';
@@ -91,6 +92,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   let settings: Settings = storedSettings(store.readState('settings'));
   let fault = store.readState<string | null>('fault') ?? null;
   let verification: { ok: boolean; reason: string | null; checkedAt: number } = { ok: false, reason: '尚未核对合约', checkedAt: 0 };
+  let liveSession: string | null = null;
   let live = false, liveSince: number | null = null, haltReason = store.readState<string>('revertHalt'), sendRejects = 0;
   let liveCommand = 0;
   /** 白名单每改一次加一：在途的目录刷新据此知道自己读的名单已经过时。 */
@@ -458,7 +460,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       const usd = (value: bigint | null, address: string): number | null => { const token = tokens.get(address), unit = prices.get(address); return value === null || !token || unit === undefined ? null : Number(value) * unit; };
       return {
         checkedAt: at, chainId: Number(chainId), executor, owner, operator,
-        mode: live ? 'live' : 'observe', liveSince, haltReason, fault, verification,
+        mode: live ? 'live' : 'observe', liveSession: live ? liveSession : null, liveSince, haltReason, fault, verification,
         head: head ? { number: head.number, ageSec: Math.max(0, Math.round(at / 1000 - head.timestamp)), baseFeeGwei: Number(head.baseFee) / 1e9 } : null,
         lagging, rpcError: lastError, lastOkAt: lastOkAt || null,
         wallet: account ? { eth: weiToEth(account.balance), nonce: account.nonce } : null,
@@ -493,11 +495,11 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       return { settings };
     },
     /** 开始实盘：重新核对合约，清掉上次的熔断原因与故障记录（页面的确认提示里已把它们给用户看过）。 */
-    async start(body: unknown): Promise<unknown> {
+    async start(body: unknown, recordStart?: (session: string, at: number) => void): Promise<unknown> {
       const seen = requireBody(body);
       if (seen.confirm !== operator) throw new MevError(400, 'confirm_required', '须带上热钱包地址确认');
       if (stopping) throw new MevError(503, 'stopping', '服务正在停止');
-      if (live) return { mode: 'live' };
+      if (live) { recordStart?.(liveSession!, liveSince!); return { mode: 'live' }; }
       const command = ++liveCommand;
       const verified = await verify();
       if (stopping) throw new MevError(503, 'stopping', '服务正在停止');
@@ -510,17 +512,20 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       // 确认要绑定操作者看到的状态：页面数据可能是几秒前的，另一个标签页可能停在故障发生之前。
       // 请求带上页面所见的故障记录与停止原因，和现在的不一样就不清除、不开始，让页面刷新后重新确认。
       if ((seen.fault ?? null) !== fault || (seen.haltReason ?? null) !== haltReason) throw new MevError(409, 'stale', '页面上的故障记录或停止原因已不是最新的，请刷新后重新确认');
+      const session = randomUUID(), at = now();
       store.transaction(() => {
         persist('revertResetNonce', store.maxMinedNonce() ?? -1); persist('consecutiveReverts', 0);
         persist('fault', null); persist('revertHalt', null);
+        recordStart?.(session, at);
       });
       consecutiveReverts = 0; longestReverts = 0; sendRejects = 0; fault = null; haltReason = null;
-      live = true; liveSince = now();
+      liveSession = session; live = true; liveSince = at;
       log('mev: 实盘开始');
       say(`mev:start:${liveSince}`, `【MEV 套利开始实盘】热钱包 ${operator}，余额 ${weiToEth(account.balance).toFixed(6)} ETH，每日 gas 预算 ${settings.dailyGasBudgetEth} ETH`);
       return { mode: 'live' };
     },
-    stop(): unknown {
+    stop(expected?: string): unknown {
+      if (expected !== undefined && (!live || liveSession !== expected)) throw new MevError(409, 'stale', '实盘会话已经变化，请刷新后重新确认');
       // 观察模式也可能有等待节点核对的开始请求。
       liveCommand++;
       if (live) { live = false; liveSince = null; haltReason = '用户停止'; log('mev: 用户停止实盘'); say(`mev:stop:${now()}`, '【MEV 套利已停止实盘】用户在页面停止；未结清的交易继续核对'); }
@@ -554,10 +559,11 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   };
 
   return {
-    views, tick, verify, operator,
+    views, tick, verify, operator, requests: store.requests,
     /** 停服：不再发新交易，不发通知。之后在途的节点请求由调用方中止。 */
     quiesce(): void { stopping = true; live = false; liveSince = null; },
     isLive: (): boolean => live,
+    currentLiveSession: (): string | null => live ? liveSession : null,
     async loop(context: { stopped(): boolean; pause(ms: number): Promise<void> }): Promise<void> {
       await verify();
       let failures = 0;

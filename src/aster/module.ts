@@ -6,7 +6,7 @@ export function asterLedgerModule(execution: AsterLedgerHttpExecution, balanceHi
   return { http: asterLedgerHttp(execution, balanceHistory) };
 }
 
-export function asterUnwindModule(unwind: { views: UnwindViews; loop(context: RunContext): Promise<void>; beginStop(): void }): ExecutorModule {
+export function asterUnwindModule(unwind: { views: Omit<UnwindViews, 'command'>; loop(context: RunContext): Promise<void>; beginStop(): void }): ExecutorModule {
   return {
     http: asterUnwindHttp(unwind.views),
     run: context => unwind.loop(context),

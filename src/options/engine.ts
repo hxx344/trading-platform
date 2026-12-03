@@ -15,6 +15,7 @@ import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconci
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
+import type { DomainRequestEditor } from '../service/domain-request-journal.ts';
 import { M50_MIN_MS, StrategyError, buildStrategy, legCount, marginBound, maximumLoss, reserveShortMargin, trendSignal, validateStructure, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TrendSignal } from './strategy.ts';
 
 export const PLAN_TTL_MS = 30_000;
@@ -215,7 +216,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   let tail: Promise<void> = Promise.resolve();
 
   let performanceRevision = 0;
-  const save = () => { performanceRevision++; store.save(state); };
+  const save = (writeRequest?: () => void) => { performanceRevision++; store.save(state, writeRequest); };
   // The fills ledger and the samples (G2b) live in their own tables; v0.14's first start copies in the recent fills.
   const ledger = new Map(store.executions().map(record => [record.execId, record]));
   const unarchived = state.executions.filter(record => !ledger.has(record.execId));
@@ -688,7 +689,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   const taskResponse = (task: Task) => ({ taskId: task.id, status: task.status, operation: task.type, planId: task.planId });
 
-  async function startTask(request: TaskRequest, { scheduled = false, revision = scheduleRevision }: { scheduled?: boolean; revision?: number } = {}) {
+  async function startTask(request: TaskRequest, { scheduled = false, revision = scheduleRevision, editor }: { scheduled?: boolean; revision?: number; editor?: DomainRequestEditor } = {}) {
     const fingerprint = sortedJson([request.planId, request.requestId, request.confirmLive, request.minNetIncomeUsd ?? null, request.maxNetCostUsd ?? null]);
     for (const task of Object.values(state.tasks)) {
       if (task.requestId !== request.requestId) continue;
@@ -764,7 +765,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (plan.operation === 'open') state.pmBaseline = openingBaseline;
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
       if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
-      save(); // Durable admission precedes dispatch.
+      save(editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), accepted)));
       announce(task);
       const worker = locked(() => runTask(id)).finally(() => workers.delete(id));
       workers.set(id, worker);
@@ -785,11 +786,24 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   /** The venue answered and the write did not happen (as orders.ts reads a refusal). */
   const definite = (error: unknown): boolean => error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent');
   const rfqResponse = (rfq: RfqRecord) => ({ rfqId: rfq.rfqId, linkId: rfq.linkId, status: rfq.status, taskId: rfq.taskId, error: rfq.error });
-  function touchRfq(rfq: RfqRecord): void { rfq.updatedAt = now(); rfqVersion += 1; save(); }
+  function touchRfq(rfq: RfqRecord, editor?: DomainRequestEditor, quoteId?: string): void {
+    rfq.updatedAt = now(); rfqVersion += 1;
+    const result = rfqResponse(rfq);
+    save(() => {
+      editor?.record({ kind: 'options-rfq', id: rfq.linkId }, quoteId ? { ...result, quoteId } : result, rfq.updatedAt);
+      store.requests.revise(rfq.linkId, (operation, saved) => {
+        const proof = saved as ReturnType<typeof rfqResponse> & { quoteId?: string };
+        if (operation === 'rfq-create') return result;
+        if (operation === 'rfq-execute' && proof.quoteId === rfq.selectedQuoteId && ['ExecutionUnknown', 'PendingFill'].includes(proof.status)) return { ...result, quoteId: proof.quoteId };
+        if (operation === 'rfq-cancel' && proof.status === 'CancelUnknown' && rfq.status === 'Canceled') return result;
+        return undefined;
+      });
+    });
+  }
 
   interface RfqRequest { requestId: string; confirmLive: boolean; quantity?: string; mode?: StrategyMode }
   /** Sends this week's structure (quantity and mode as the desk's preview) to every listed market maker. */
-  async function createRfq(request: RfqRequest) {
+  async function createRfq(request: RfqRequest, editor?: DomainRequestEditor) {
     const fingerprint = sortedJson([request.requestId, request.confirmLive, request.quantity ?? null, request.mode ?? null]);
     if (state.rfq?.requestId === request.requestId) {
       if (state.rfq.fingerprint !== fingerprint) conflict('request_reused', '这个请求编号已用于不同的参数');
@@ -823,7 +837,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       };
       state.rfq = rfq;
       rfqQuotes = null;
-      touchRfq(rfq); // Durable before it is sent.
+      touchRfq(rfq, editor); // The original number and RFQ link are durable before sending.
       log(`期权询价 ${rfq.linkId} 发送中：${legs.map(leg => `${leg.side} ${leg.qty} ${leg.symbol}`).join('、')}`);
       try {
         const reply = await client.createRfq({ rfqLinkId: rfq.linkId, strategyType: rfq.strategyType, counterparties, legs }, AbortSignal.timeout(READ_MS));
@@ -832,14 +846,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (definite(error) && rfq.status === 'CreationUnknown') Object.assign(rfq, { status: 'Failed', error: `询价未创建：${describe(error)}` });
         else if (rfq.status === 'CreationUnknown') rfq.error = `询价创建结果未知，正在向交易所核对：${describe(error)}`;
       }
-      touchRfq(rfq);
+      touchRfq(rfq, editor);
       return rfqResponse(rfq);
     });
   }
 
   interface ExecuteRequest { rfqId: string; quoteId: string; confirmLive: boolean }
   /** Executes one market maker's quote after checking it again against the RFQ, the chain, the calendar and the risk limits. */
-  async function executeQuote(request: ExecuteRequest) {
+  async function executeQuote(request: ExecuteRequest, editor?: DomainRequestEditor) {
     const rfq = state.rfq;
     if (!rfq || rfq.rfqId === null || rfq.rfqId !== request.rfqId) return conflict('rfq_missing', '询价不存在或已被新的询价替换');
     if (rfq.selectedQuoteId !== null && rfq.selectedQuoteId === request.quoteId) return rfqResponse(rfq);
@@ -881,7 +895,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         executionStartedAt: now(), executionResolved: false, error: null, risk: { ...rfq.risk, ...risk },
       });
       state.pmBaseline = openingBaseline;
-      touchRfq(rfq); // Durable before it is sent.
+      touchRfq(rfq, editor, chosen.quoteId); // The quote selection is durable before executing it.
       log(`期权询价 ${rfqId} 执行报价 ${chosen.quoteId}（${chosen.deskCode || '做市商'}）`);
       // Nothing executed: the RFQ waits for another quote, with the risk and the margin baseline it had before this one.
       const revert = (message: string) => {
@@ -905,12 +919,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (definite(error) && rfq.status === 'ExecutionUnknown') revert(`报价执行被拒绝：${describe(error)}`);
         else if (rfq.status === 'ExecutionUnknown') rfq.error = `报价执行结果未知，正在向交易所核对：${describe(error)}`;
       }
-      touchRfq(rfq);
+      touchRfq(rfq, editor, chosen.quoteId);
       return rfqResponse(rfq);
     }, false);
   }
 
-  async function cancelRfq(request: { rfqId: string }) {
+  async function cancelRfq(request: { rfqId: string }, editor?: DomainRequestEditor) {
     const rfq = state.rfq;
     if (!rfq || rfq.rfqId === null || rfq.rfqId !== request.rfqId) return conflict('rfq_missing', '询价不存在或已被新的询价替换');
     if (rfq.status === 'CancelUnknown' || rfq.status === 'Canceled') return rfqResponse(rfq);
@@ -918,13 +932,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return admitted(async () => {
       if (state.rfq !== rfq || rfq.status !== 'Active' || rfq.selectedQuoteId !== null) conflict('rfq_state', '询价已不能取消');
       Object.assign(rfq, { status: 'CancelUnknown', error: null });
-      touchRfq(rfq);
+      touchRfq(rfq, editor);
       try { await client.cancelRfq(rfqId, AbortSignal.timeout(READ_MS)); }
       catch (error) {
         if (definite(error) && rfq.status === 'CancelUnknown') Object.assign(rfq, { status: 'Active', error: `取消被拒绝：${describe(error)}` });
         else if (rfq.status === 'CancelUnknown') rfq.error = `取消结果未知，正在向交易所核对：${describe(error)}`;
       }
-      touchRfq(rfq);
+      touchRfq(rfq, editor);
       return rfqResponse(rfq);
     }, false);
   }
@@ -1070,17 +1084,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     };
   }
 
-  function stopTask(id: string) {
+  function stopTask(id: string, editor?: DomainRequestEditor) {
     const task = state.tasks[id];
     if (!task) return conflict('task_missing', '期权任务不存在');
+    const record = editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), now()));
     if (isActive(task.status)) {
       task.stopRequested = true;
       task.stopRequestedAt ??= now();
       if (task.status !== 'recovering' && task.status !== 'recovery_needed') task.status = 'stopping';
       for (const wake of wakers.get(id) ?? []) wake();
       // A storage failure must never undo the stop in memory.
-      try { save(); } catch (error) { task.error = `停止已在内存生效，保存失败：${describe(error)}`; log(task.error); }
-    }
+      try { save(record); } catch (error) { task.error = `停止已在内存生效，保存失败：${describe(error)}`; log(task.error); }
+    } else if (record) save(record);
     return taskResponse(task);
   }
 
@@ -1782,11 +1797,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   /** The page's switch; it outlives restarts and overrides config.json until changed again. */
-  function setAutoOpen(enabled: boolean) {
+  function setAutoOpen(enabled: boolean, editor?: DomainRequestEditor) {
     if (autoOpenEnabled() !== enabled) scheduleRevision++;
+    const previous = { enabled: state.schedule.enabled, enabledAt: state.schedule.enabledAt };
     state.schedule.enabled = enabled;
     state.schedule.enabledAt = enabled ? now() : null;
-    save();
+    try { save(editor && (() => editor.record({ kind: 'options-schedule', id: 'auto-open' }, scheduleView(), now()))); }
+    catch (error) {
+      if (editor && enabled) Object.assign(state.schedule, previous);
+      throw error;
+    }
     log(`期权定时开仓已在页面${enabled ? '开启' : '关闭'}`);
     return scheduleView();
   }
@@ -1871,6 +1891,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...performanceCache.result, positionsAt: positions?.at ?? null, error: performanceError };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, stateView, performanceView, rfqView, state: () => state };
+  function tradeRequestStatus(operation: string, id: string, subject: string) {
+    const accepted = store.requests.status(operation, id, subject);
+    if (accepted.state !== 'accepted' || accepted.receipt.reference.kind !== 'options-task') return accepted;
+    const persisted = store.load() as OptionsState | null;
+    const task = persisted?.tasks[accepted.receipt.reference.id];
+    return { ...accepted, result: task ? { state: 'available' as const, value: taskResponse(task) } : { state: 'unavailable' as const } };
+  }
+
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, stateView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

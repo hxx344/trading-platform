@@ -12,15 +12,20 @@ type ExitKey = 'maxHoldSec' | 'maxLossBps' | 'exitSlippageBps' | 'exitMode';
 export function splitOndoMmConfig(config: OndoMmConfig): { config: Omit<OndoMmConfig, ExitKey>; exit: Pick<OndoMmConfig, ExitKey> };
 export function validateCredentials(value: unknown): { keyId: string; secret: string };
 export interface OndoRestingOrder { market: string; side: 'buy' | 'sell'; price: string; size: string }
+export type OndoMarketMakerState = Record<string, unknown> & {
+  config: OndoMmConfig; phase: 'stopped' | 'stopping' | 'running'; live: boolean; sessionId: string | null;
+  recovery: { id: string; startedAt: string | null; error: string | null; cleaning: boolean } | null;
+  latency: import('./latency.mjs').OndoLatencySnapshot | null;
+};
 export interface OndoMarketMaker {
-  state(): Record<string, unknown> & { config: OndoMmConfig; phase: 'stopped' | 'stopping' | 'running'; live: boolean; latency: import('./latency.mjs').OndoLatencySnapshot | null };
+  state(): OndoMarketMakerState;
   tick(): Promise<void>;
   initialize(): void;
   save(value: unknown): Record<string, unknown>;
-  start(input?: unknown, options?: { signal?: AbortSignal }): Promise<Record<string, unknown>>;
-  stop(expected?: { sessionId?: unknown; live?: unknown }): Promise<Record<string, unknown>>;
-  cleanup(): Promise<Record<string, unknown>>;
-  discardRecovery(): Record<string, unknown>;
+  start(input?: unknown, options?: { signal?: AbortSignal; recordLive?: (id: string, startedAt: number) => void }): Promise<OndoMarketMakerState>;
+  stop(expected?: { sessionId?: unknown; live?: unknown }, recordStop?: () => void): Promise<OndoMarketMakerState>;
+  cleanup(expectedRecovery?: string, recordCleanup?: () => void): Promise<OndoMarketMakerState>;
+  discardRecovery(expectedRecovery?: string, recordDiscard?: () => void): OndoMarketMakerState;
   prepareStop(): Promise<void>;
   restingOrders(): OndoRestingOrder[];
   close(waitMs?: number): Promise<void>;

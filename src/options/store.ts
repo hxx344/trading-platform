@@ -6,12 +6,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { ExecutionRecord } from './account.ts';
 import type { Sample } from './performance.ts';
+import { openDomainRequestJournal } from '../service/domain-request-journal.ts';
 
 export const OPTIONS_STATE_VERSION = 1;
 
 export interface OptionsStore {
   load(): unknown | null;
-  save(document: unknown): void;
+  save(document: unknown, writeRequest?: () => void): void;
+  requests: ReturnType<typeof openDomainRequestJournal>;
   /** Inserts or replaces ledger rows by execution id, all in one transaction. */
   saveExecutions(records: readonly ExecutionRecord[]): void;
   executions(): ExecutionRecord[];
@@ -23,6 +25,7 @@ export interface OptionsStore {
 
 export function openOptionsStore(file: string): OptionsStore {
   const db = new DatabaseSync(file);
+  let requests: OptionsStore['requests'];
   try {
     const mode = (db.prepare('PRAGMA journal_mode=WAL').get() as { journal_mode: string }).journal_mode;
     if (mode !== 'wal') throw new Error(`期权状态库未能进入 WAL 模式：${mode}`);
@@ -32,6 +35,7 @@ export function openOptionsStore(file: string): OptionsStore {
       + 'CREATE TABLE IF NOT EXISTS samples (group_id TEXT NOT NULL, time INTEGER NOT NULL, pnl TEXT NOT NULL, PRIMARY KEY (group_id, time))');
     const columns = db.prepare('PRAGMA table_info(samples)').all();
     if (!columns.some(row => row.name === 'archived_gap')) db.exec('ALTER TABLE samples ADD COLUMN archived_gap INTEGER');
+    requests = openDomainRequestJournal(db);
   } catch (error) { db.close(); throw error; }
   const read = db.prepare('SELECT version, json FROM state WHERE id = 1');
   const write = db.prepare('INSERT INTO state (id, version, json, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, json = excluded.json, updated_at = excluded.updated_at');
@@ -48,7 +52,14 @@ export function openOptionsStore(file: string): OptionsStore {
       if (row.version !== OPTIONS_STATE_VERSION) throw new Error(`期权状态库版本 ${row.version} 不是本版本能读的 ${OPTIONS_STATE_VERSION}`);
       try { return JSON.parse(row.json); } catch { throw new Error('期权状态库内容无法解析'); }
     },
-    save(document) { write.run(OPTIONS_STATE_VERSION, JSON.stringify(document), Date.now()); },
+    requests,
+    save(document, writeRequest) {
+      const save = () => write.run(OPTIONS_STATE_VERSION, JSON.stringify(document), Date.now());
+      if (!writeRequest) { save(); return; }
+      db.exec('BEGIN IMMEDIATE');
+      try { save(); writeRequest(); db.exec('COMMIT'); }
+      catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    },
     saveExecutions(records) {
       db.exec('BEGIN IMMEDIATE');
       try {

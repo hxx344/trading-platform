@@ -2,8 +2,8 @@
 // the /api/ondo routes and the module's stop. Ondo is a fake client here and the workbench a temp directory.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCipheriv, randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -260,6 +260,39 @@ test('模块：完整的公开样本与连续有效报价产出三档净收益�
     for (const wake of pending.keys()) wake();
     await loop;
   }
+});
+
+test('统一查询和同号重放只核对原 Ondo 遗留会话', async t => {
+  const h = createHarness();
+  const dir = join(h.dir, 'ondo-mm'), session = join(dir, 'session.json');
+  mkdirSync(dir);
+  const config = parseOndoConfig({});
+  const make = () => createOndoModule(config, undefined, h.dir, { mmIntervalMs: 0, log: () => {} });
+  const subject = 'owner-session', requestId = randomUUID();
+  const setRecovery = (prefix: string) => writeFileSync(session, JSON.stringify({ prefix, interrupted: true }));
+  let module: Awaited<ReturnType<typeof make>> | undefined;
+  t.after(async () => { await module?.close(); h.dispose(); });
+
+  const first = { requestId, recoveryId: 'tpo-first-session' };
+  setRecovery(first.recoveryId);
+  module = await make();
+  await module.views.discardRecovery(first, subject);
+  assert.equal(existsSync(session), false);
+  const accepted = module.views.tradeRequestStatus('recovery-discard', requestId, subject);
+  assert.equal(accepted.state, 'accepted');
+  assert.equal(accepted.state === 'accepted' && accepted.receipt.reference.id, first.recoveryId);
+  await module.close();
+
+  const second = 'tpo-second-session';
+  setRecovery(second);
+  module = await make();
+  assert.deepEqual(module.views.tradeRequestStatus('recovery-discard', requestId, subject), accepted);
+  assert.deepEqual(module.views.tradeRequestStatus('recovery-discard', requestId, 'other-session'), { state: 'unknown' });
+  await module.views.discardRecovery(first, subject);
+  await assert.rejects(Promise.resolve(module.views.discardRecovery({ ...first, recoveryId: second }, subject)), { code: 'request_reused' });
+  assert.equal(existsSync(session), true);
+  module.views.discardRecovery({});
+  assert.equal(existsSync(session), false);
 });
 
 test('专用账户的本机进程锁防止重复启动，状态和错误不返回密钥', async () => {

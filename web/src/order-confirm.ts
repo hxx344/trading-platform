@@ -1,4 +1,5 @@
-import { TradeRequestRejected, tradeAcceptanceText, tradeRequests, type PendingTradeRequest } from './trade-request-client.ts';
+import { isFourLegConfirmation, isJobConfirmation } from './api.ts';
+import { TradeRequestRejected, tradeAcceptanceText, tradeRequests, type TradeRequestForReplacement } from './trade-request-client.ts';
 
 /** 共享实盘下单确认、未知结果离开确认与结果文案工具（由原油/海力士/金油页及海力士调平共用）。 */
 export const LEAVE_UNANSWERED_CONFIRM = '上次确认可能已经受理。返回后会保留原请求编号，可在待核对交易请求中查询。确定返回？';
@@ -15,8 +16,9 @@ export const statusOf = (error: unknown): number | undefined => {
   return typeof status === 'number' ? status : undefined;
 };
 
-export async function confirmPendingStop(dialog: DialogConfirmGuard, original: PendingTradeRequest, verify: () => Promise<boolean>) {
-  const message = "原停止请求 " + original.requestId + " 尚未核实。确认后重新核对当前状态，然后发出新的停止请求。原编号会保留供查询。";
+export async function confirmPendingStop(dialog: DialogConfirmGuard, original: TradeRequestForReplacement, verify: () => Promise<boolean>) {
+  const result = original.settled === 'accepted' ? '已受理' : original.settled === 'rejected' ? '已被拒绝' : '尚未核实';
+  const message = '原停止请求 ' + original.requestId + ' ' + result + '。确认后重新核对当前目标，仍可停止时发出新请求。原编号可查询。';
   if (!await dialog.confirm(message, { title: '再次停止', confirmLabel: '核对并停止', tone: 'danger' }) || !dialog.isAlive()) return false;
   if (!await verify()) throw new Error('当前目标已变化或已停止，请刷新核对。原请求编号仍可查询。');
   return dialog.isAlive();
@@ -24,15 +26,13 @@ export async function confirmPendingStop(dialog: DialogConfirmGuard, original: P
 
 export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-export const acceptedJobText = (result: { duplicate?: boolean; job: { id: string } }, statusLabel: string, placement: '上方' | '下方' = '上方'): string => {
-  if (!result?.job || typeof result.job.id !== 'string') throw new Error('确认响应缺少任务编号');
+export const acceptedJobText = (result: { accepted: boolean; duplicate?: boolean; job: { id: string } }, statusLabel: string, placement: '上方' | '下方' = '上方'): string => {
+  if (!isJobConfirmation(result)) throw new Error('确认响应缺少任务编号或有效受理标记');
   return `${result.duplicate ? '该请求已受理过' : '已受理'}：任务 ${result.job.id.slice(0, 8)}（${statusLabel}），进度见${placement}「成交进度与结果」`;
 };
 
-export const acceptedFourLegText = (result: { duplicate?: boolean; group: string; jobs: readonly { id: string }[] }): string => {
-  if (!result || typeof result.group !== 'string' || !Array.isArray(result.jobs) || result.jobs.length === 0 || !result.jobs.every(job => typeof job?.id === 'string')) {
-    throw new Error('确认响应缺少四腿任务编号');
-  }
+export const acceptedFourLegText = (result: { accepted: boolean; duplicate?: boolean; group: string; jobs: readonly { id: string }[] }): string => {
+  if (!isFourLegConfirmation(result)) throw new Error('确认响应缺少四腿任务编号、有效组编号或受理标记');
   return `${result.duplicate ? '该请求已受理过' : '已受理'}：四腿组 ${result.group.slice(0, 8)}，任务 ${result.jobs.map(job => job.id.slice(0, 8)).join('、')}，进度见上方「成交进度与结果」`;
 };
 
@@ -110,7 +110,8 @@ export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): P
     }
   } catch (error) {
     if (!dialog.isAlive()) return;
-    if (error instanceof TradeRequestRejected && error.request && !error.request.target && currentPreviewId() === previewId) clearPreview();
+    if (error instanceof TradeRequestRejected && error.request && currentPreviewId() === previewId &&
+        (!error.request.target || error.request.target === previewId)) clearPreview();
     let unanswered = false;
     try { unanswered = tracker.has(slot); } catch { /* Keep the original error visible. */ }
     setUnanswered(unanswered && currentPreviewId() === previewId ? previewId : null);

@@ -13,6 +13,7 @@ export interface PendingTradeRequest {
   slot: string; domain: TradeRequestDomain; operation: string; requestId: string; label: string;
   target?: string; retained?: true;
 }
+export type TradeRequestForReplacement = PendingTradeRequest & { settled?: 'accepted' | 'rejected' };
 type RequestScope = Omit<PendingTradeRequest, 'requestId' | 'retained'>;
 type TrackedAnswer<T> = { state: 'submitted'; value: T } | { state: 'recovered'; request: PendingTradeRequest; acceptance: KnownAcceptance };
 
@@ -87,26 +88,28 @@ export function createTradeRequestTracker({
   storage, read = readTradeRequest, makeId = newRequestId,
 }: { storage: () => StorageAccess; read?: typeof readTradeRequest; makeId?: () => string }) {
   const changes = new EventTarget();
-  const unsavedStops = new Map<string, PendingTradeRequest>();
+  const pending = new Map<string, PendingTradeRequest>();
+  const settledIds = new Set<string>();
   type FinishedRequest = { record: PendingTradeRequest; outcome: FinalOutcome; cleanupPending: boolean };
   const finished = new Map<string, FinishedRequest>();
-  let lastStored: PendingTradeRequest[] = [];
 
   const active = (list: PendingTradeRequest[], slot: string) => list.find(item => item.slot === slot && !item.retained);
-  const previousResult = (scope: RequestScope) => [...finished.values()].find(({ record }) =>
-    !record.retained && record.slot === scope.slot && record.domain === scope.domain && record.operation === scope.operation &&
-    (!record.target || record.target === scope.target));
+  const isOrderPreview = (record: PendingTradeRequest) => !!record.target && record.domain === 'execution' &&
+    (record.operation === 'confirm' || record.operation === 'confirm-four-leg');
+  function previousResult(scope: RequestScope, includeOther = true, verifyCurrentStop = false) {
+    const matching = [...finished.values()].filter(({ record }) =>
+      record.slot === scope.slot && record.domain === scope.domain && record.operation === scope.operation);
+    const preview = matching.findLast(({ record }) => isOrderPreview(record) && record.target === scope.target);
+    if (preview || !includeOther) return preview;
+    return matching.findLast(({ record }) => !isOrderPreview(record) && !record.retained &&
+      (verifyCurrentStop || !record.target || record.target === scope.target));
+  }
   const unreadable = () => new Error('无法读取请求编号，操作尚未发送。');
   const notify = () => changes.dispatchEvent(new Event('change'));
 
   function save(list: PendingTradeRequest[]) {
     if (list.length === 0) storage().removeItem(STORAGE_KEY);
     else storage().setItem(STORAGE_KEY, JSON.stringify(list));
-  }
-
-  function pendingRecords() {
-    const list = [...lastStored.filter(item => !unsavedStops.has(item.requestId)), ...unsavedStops.values()];
-    return list.filter(item => !finished.has(item.requestId));
   }
 
   function records() {
@@ -116,30 +119,37 @@ export function createTradeRequestTracker({
       raw = storage().getItem(STORAGE_KEY);
       durable = pendingTradeRequests(raw);
     } catch {
-      return { list: pendingRecords(), readable: false, invalidRaw: raw };
+      return { list: [...pending.values()], readable: false, invalidRaw: raw, stored: [] };
     }
 
-    lastStored = durable.filter(item => !finished.has(item.requestId));
+    // A missing durable entry can be a browser clear. Keep every observed original until it settles.
+    const stored = durable.filter(item => !settledIds.has(item.requestId));
+    for (const item of stored) {
+      const known = pending.get(item.requestId);
+      if (!known) pending.set(item.requestId, item);
+      else if (item.retained && !known.retained) pending.set(item.requestId, { ...known, retained: true });
+    }
     let cleaned = true;
-    if (lastStored.length !== durable.length) {
-      try { save(lastStored); }
+    if (stored.length !== durable.length) {
+      try { save(stored); }
       catch { cleaned = false; }
     }
     for (const [id, state] of finished) {
       state.cleanupPending = !cleaned && durable.some(item => item.requestId === id);
     }
-    return { list: pendingRecords(), readable: true, invalidRaw: null };
+    return { list: [...pending.values()], readable: true, invalidRaw: null, stored };
   }
 
   function finish(request: PendingTradeRequest, outcome: FinalOutcome) {
-    const record = pendingRecords().find(item => item.requestId === request.requestId) ?? request;
+    if (settledIds.has(request.requestId)) return;
+    const record = pending.get(request.requestId) ?? request;
     const state = { record, outcome, cleanupPending: true };
+    settledIds.add(record.requestId);
+    pending.delete(record.requestId);
     finished.set(record.requestId, state);
-    unsavedStops.delete(record.requestId);
     records();
-    // Keep a page-local guard when cleanup failed, even if a later read removes the durable entry.
-    if (!state.cleanupPending) finished.delete(record.requestId);
-    lastStored = lastStored.filter(item => item.requestId !== record.requestId);
+    // Exact previews keep their outcome for the page, including when the panel settled them first.
+    if (!state.cleanupPending && !isOrderPreview(record)) finished.delete(record.requestId);
     notify();
   }
 
@@ -183,7 +193,7 @@ export function createTradeRequestTracker({
   async function submit<T>(
     scope: RequestScope, send: (requestId: string) => Promise<T>, opts: {
       /** A user can explicitly authorize a different operation while this original number remains under review. */
-      replacePending?: (original: PendingTradeRequest) => Promise<boolean>;
+      replacePending?: (original: TradeRequestForReplacement) => Promise<boolean>;
       /** A clicked ASTER enable may continue the same already accepted ownership check. */
       continueTransferCheck?: boolean;
       allowUnstoredStop?: boolean;
@@ -193,17 +203,20 @@ export function createTradeRequestTracker({
   ): Promise<TrackedAnswer<T>> {
     let current = records();
     const prior = active(current.list, scope.slot);
-    if (!prior) {
-      const settled = previousResult(scope);
-      if (settled) {
-        // A different preview has its own confirmation. Without a target, let the next
-        // explicit click see the terminal result before accepting another action in this slot.
-        if (!settled.record.target && current.readable && !settled.cleanupPending) finished.delete(settled.record.requestId);
-        return { state: 'recovered', request: settled.record, acceptance: finalAcceptance(settled) };
+    const verifyCurrentStop = opts.allowUnstoredStop ? opts.replacePending : undefined;
+    const settled = previousResult(scope, !prior, !!verifyCurrentStop);
+    if (settled) {
+      const { record, outcome } = settled;
+      const verifyStop = !isOrderPreview(record) && verifyCurrentStop;
+      if (!verifyStop || !await verifyStop({ ...record, settled: outcome.state === 'rejected' ? 'rejected' : 'accepted' })) {
+        if (!verifyStop && !record.target && current.readable && !settled.cleanupPending) finished.delete(record.requestId);
+        return { state: 'recovered', request: record, acceptance: finalAcceptance(settled) };
       }
-      if (opts.recoverOnly) throw new Error('原请求状态已变化，请核对当前操作。');
-      if (!current.readable && !opts.allowUnstoredStop) throw unreadable();
-    } else {
+      current = records();
+      if (active(current.list, scope.slot) || previousResult(scope, true, true) !== settled) {
+        throw new Error('原请求状态已变化，请核对当前操作。');
+      }
+    } else if (prior) {
       let acceptance: KnownAcceptance | undefined;
       try { acceptance = await recover(prior); }
       catch (error) {
@@ -217,20 +230,24 @@ export function createTradeRequestTracker({
         if (opts.continueTransferCheck && keepChecking(prior, acceptance)) return dispatch(prior, send);
         return { state: 'recovered', request: prior, acceptance };
       }
+    } else {
+      if (opts.recoverOnly) throw new Error('原请求状态已变化，请核对当前操作。');
+      if (!current.readable && !opts.allowUnstoredStop) throw unreadable();
     }
+
     const record = { ...scope, requestId: makeId() };
     const retain = (item: PendingTradeRequest): PendingTradeRequest =>
       prior?.requestId === item.requestId ? { ...item, retained: true } : item;
     try {
       if (!current.readable) throw unreadable();
       save([...current.list.map(retain), record]);
-      if (!records().readable || !lastStored.some(item => item.requestId === record.requestId)) throw new Error();
-      unsavedStops.clear();
+      if (!pendingTradeRequests(storage().getItem(STORAGE_KEY)).some(item => item.requestId === record.requestId)) throw new Error();
     } catch {
       if (!opts.allowUnstoredStop) throw new Error('无法保存请求编号，操作尚未发送。');
-      if (prior) unsavedStops.set(prior.requestId, retain(prior));
-      unsavedStops.set(record.requestId, record);
     }
+    if (prior) pending.set(prior.requestId, retain(prior));
+    if (settled) finished.delete(settled.record.requestId);
+    pending.set(record.requestId, record);
     notify();
     return dispatch(record, send);
   }
@@ -243,13 +260,12 @@ export function createTradeRequestTracker({
       return false;
     },
     retain(record: PendingTradeRequest) {
-      const { list, readable } = records();
+      const { list, readable, stored } = records();
       if (!readable) throw unreadable();
-      if (lastStored.some(item => item.requestId === record.requestId) || finished.has(record.requestId)) return;
-      const next: PendingTradeRequest[] = [...list.filter(item => item.requestId !== record.requestId), { ...record, retained: true }];
-      save(next);
-      lastStored = next;
-      unsavedStops.clear();
+      if (stored.some(item => item.requestId === record.requestId) || settledIds.has(record.requestId)) return;
+      const retained = { ...record, retained: true as const };
+      save([...list.filter(item => item.requestId !== record.requestId), retained]);
+      pending.set(record.requestId, retained);
       notify();
     },
     snapshot() {

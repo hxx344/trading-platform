@@ -134,10 +134,13 @@ test('HTTP：预览、确认、重复确认返回原任务；状态页只显示�
   assert.equal(((await stale.json()) as { code: string }).code, 'preview_invalid');
 }));
 
-test('HTTP：四腿预览只显示脱敏账户；四腿确认建两个任务，重复确认返回同一组，普通确认拒绝四腿预览', () => withServer(async (base, cookie, h) => {
+function fourLegOpenIntent() {
   const leg = (venue: string, symbol: string, side: string) => ({ venue, symbol, side, orderType: 'market', barrels: '1' });
-  const intent = { market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000, legs: [leg('binance', 'BZUSDT', 'short'), leg('binance', 'CLUSDT', 'long'), leg('bybit', 'BZUSDT', 'long'), leg('bybit', 'CLUSDT', 'short')] };
-  const previewText = await (await post(base, '/api/four-leg/preview', intent, { cookie })).text();
+  return { market: 'oil', preset: 'four-leg', action: 'open', timeoutMs: 60_000, legs: [leg('binance', 'BZUSDT', 'short'), leg('binance', 'CLUSDT', 'long'), leg('bybit', 'BZUSDT', 'long'), leg('bybit', 'CLUSDT', 'short')] };
+}
+
+test('HTTP：四腿预览只显示脱敏账户；四腿确认建两个任务，重复确认返回同一组，普通确认拒绝四腿预览', () => withServer(async (base, cookie, h) => {
+  const previewText = await (await post(base, '/api/four-leg/preview', fourLegOpenIntent(), { cookie })).text();
   assert.doesNotMatch(previewText, /BN1001|BY2002|accountKey/);
   const preview = JSON.parse(previewText) as { id: string; parts: { legs: { accountId: string }[] }[] };
   assert.ok(preview.parts.every(part => part.legs.every(item => item.accountId.startsWith('***'))));
@@ -753,16 +756,29 @@ test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标�
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('HTTP v1：代理错误或空应答替换已落盘的确认应答时，页面继续按原号查证', async () => {
-  const replies = [
-    ...[409, 400].map(status => () => Response.json({ code: 'proxy_conflict', message: '合成代理应答' }, { status })),
-    () => new Response(null, { status: 204 }),
-    () => new Response('', { headers: { 'content-length': '0' } }),
-    () => Response.json({}),
-  ];
-  for (const reply of replies) await withServer(async (base, cookie, h) => {
-    const preview = await (await post(base, '/api/preview', openIntent(), { cookie })).json() as { id: string };
-    const requestId = randomUUID(), queries: string[] = [];
+test('HTTP v1：代理错误、空应答或无效成功正文替换已落盘的确认应答时，页面继续按原号查证', async () => {
+  const cases = [
+    {
+      confirmPath: '/api/confirm', previewPath: '/api/preview', intent: openIntent(), operation: 'confirm', jobs: 1,
+      replies: [
+        ...[409, 400].map(status => () => Response.json({ code: 'proxy_conflict', message: '合成代理应答' }, { status })),
+        () => new Response(null, { status: 204 }),
+        () => new Response('', { headers: { 'content-length': '0' } }),
+        () => Response.json({}),
+        () => Response.json({ accepted: false, job: { id: 'proxy-job' } }),
+      ],
+    },
+    {
+      confirmPath: '/api/four-leg/confirm', previewPath: '/api/four-leg/preview', intent: fourLegOpenIntent(), operation: 'confirm-four-leg', jobs: 2,
+      replies: [
+        () => Response.json({ accepted: true, group: 'proxy-group', jobs: [{ id: 'proxy-job' }] }),
+        () => Response.json({ accepted: true, group: 'proxy-group', jobs: [{ id: 'proxy-job' }, { id: 'proxy-job' }] }),
+      ],
+    },
+  ] as const;
+  for (const item of cases) for (const reply of item.replies) await withServer(async (base, cookie, h) => {
+    const preview = await (await post(base, item.previewPath, item.intent, { cookie })).json() as { id: string };
+    const requestId = randomUUID(), queries: string[] = [], realJobs: string[] = [];
     let writes = 0, value: string | null = null;
     const tracker = createTradeRequestTracker({
       makeId: () => requestId,
@@ -775,22 +791,23 @@ test('HTTP v1：代理错误或空应答替换已落盘的确认应答时，页�
       const headers = new Headers(options?.headers);
       headers.set('cookie', cookie);
       const response = await direct(url, { ...options, headers });
-      if (url.pathname === tradeRequestWritePath('/api/confirm')) {
+      if (url.pathname === tradeRequestWritePath(item.confirmPath)) {
         writes++;
         assert.equal(response.status, 200);
         await response.arrayBuffer();
-        assert.equal(h.ex.recentJobs(10).length, 1, '执行器在代理替换响应前已经持久受理');
+        realJobs.push(...h.ex.recentJobs(10).map(job => job.id));
+        assert.equal(realJobs.length, item.jobs, '执行器在代理替换响应前已经持久受理');
         return reply();
       }
       if (url.pathname === TRADE_REQUEST_STATUS_PATH) queries.push(url.searchParams.get('requestId')!);
       return response;
     };
     try {
-      const answer = await tracker.submit({ slot: 'proxy-fixture', label: '确认', domain: 'execution', operation: 'confirm' },
-        number => writeTradeRequest('/api/confirm', { requestId: number, previewId: preview.id, confirmLive: true }));
+      const answer = await tracker.submit({ slot: 'proxy-fixture', label: '确认', domain: 'execution', operation: item.operation, target: preview.id },
+        number => writeTradeRequest(item.confirmPath, { requestId: number, previewId: preview.id, confirmLive: true }));
       assert.equal(answer.state, 'recovered');
       assert.equal(answer.acceptance.state, 'accepted');
-      assert.equal(answer.acceptance.receipt.reference.id, h.ex.recentJobs(10)[0]!.id);
+      assert.ok(realJobs.includes(answer.acceptance.receipt.reference.id));
       assert.deepEqual(queries, [requestId]);
       assert.equal(writes, 1);
       assert.equal(tracker.snapshot(), null);

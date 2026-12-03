@@ -139,11 +139,25 @@ test('api：版本化写入要求 200 和非空业务对象，其他成功状态
     });
   }
 
-  const accepted = { job: { id: 'job' } };
+  const accepted = { accepted: true, job: { id: 'job' } };
   await withFetch(async (path, init) => {
     assert.equal(path, '/api/trade-requests/v1/write/confirm');
     assert.equal(init.method, 'POST');
     assert.equal(init.headers['x-pa-executor'], '1');
     return Response.json(accepted);
   }, async () => assert.deepEqual(await request(), accepted));
+});
+
+test('api：版本化四腿确认须有组和两笔不同的任务，旧确认保留原响应', async () => {
+  const path = '/api/four-leg/confirm';
+  const body = { previewId: 'p1', requestId: '12345678-0000-0000-0000-123456789abc' };
+  const valid = { accepted: true, group: 'group', jobs: [{ id: 'first' }, { id: 'second' }] };
+  for (const response of [{ ...valid, accepted: false }, { ...valid, group: '' }, { ...valid, jobs: [valid.jobs[0]] },
+    { ...valid, jobs: [valid.jobs[0], valid.jobs[0]] }]) {
+    await withFetch(async () => Response.json(response), async () => {
+      await assert.rejects(writeTradeRequest(path, body), /结果未知/);
+      assert.deepEqual(await api(path, { body }), response);
+    });
+  }
+  await withFetch(async () => Response.json(valid), async () => assert.deepEqual(await writeTradeRequest(path, body), valid));
 });

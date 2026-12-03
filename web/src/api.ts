@@ -14,6 +14,20 @@ export class ApiError extends Error {
   constructor(message: string, status: number, code?: string, body?: unknown) { super(message); this.status = status; this.code = code; this.body = body; }
 }
 
+const hasId = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+
+export function isJobConfirmation(value: unknown): boolean {
+  const reply = value as { accepted?: unknown; job?: { id?: unknown } } | null;
+  return reply?.accepted === true && hasId(reply.job?.id);
+}
+
+export function isFourLegConfirmation(value: unknown): boolean {
+  const reply = value as { accepted?: unknown; group?: unknown; jobs?: { id?: unknown }[] } | null;
+  if (reply?.accepted !== true || !hasId(reply.group) || !Array.isArray(reply.jobs) || reply.jobs.length !== 2) return false;
+  const [first, second] = reply.jobs;
+  return hasId(first?.id) && hasId(second?.id) && first.id !== second.id;
+}
+
 // A write is a POST unless the route takes another method (CrossEx settings: PUT); either way it carries x-pa-executor.
 export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST' }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT' } = {}): Promise<T> {
   const controller = new AbortController();
@@ -57,7 +71,9 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     controller.signal.throwIfAborted();
     // A numbered write needs a readable business reply. An ambiguous response is checked by the caller using the original ID.
     if (numberedWrite && (response.status !== 200 || data === null || typeof data !== 'object' ||
-        Array.isArray(data) || Object.keys(data).length === 0)) {
+        Array.isArray(data) || Object.keys(data).length === 0 ||
+        (pathname === '/api/confirm' && !isJobConfirmation(data)) ||
+        (pathname === '/api/four-leg/confirm' && !isFourLegConfirmation(data)))) {
       throw new Error('响应无法解析，结果未知；请刷新核对后再操作');
     }
     // Legacy writes also allow explicit empty answers (204 or content-length: 0).

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { EQN_REST, EQN_WS, numberFromUrl, parsePushFrame, parseRestItem, parseRestPage } from '../src/news/eqn.ts';
 import { createNewsFeed, MOVES_INTEREST_MS, MOVES_POLL_MS, PING_MS, SILENT_MS, type NewsSocket } from '../src/news/feed.ts';
 import { newsHttp, newsLoop, newsViews } from '../src/service/news.ts';
+import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 
 const T0 = Date.parse('2026-11-19T12:00:00Z');
@@ -273,7 +274,7 @@ test('接口：没开快讯 404，循环开始前 503，之后返回快讯与异
   const h = createHarness();
   const holder: { feed: ReturnType<typeof createNewsFeed> | null } = { feed: null };
   let mountedViews: ReturnType<typeof newsViews> | undefined;
-  const views = { moduleHttp: [newsHttp(() => mountedViews)] };
+  const views = { moduleHttp: registerModuleHttp([newsHttp(() => mountedViews)]) };
   const { createReadTokens } = await import('../src/read-token.ts');
   const tokenDir = mkdtempSync(join(tmpdir(), 'tp-news-token-'));
   const server = createExecutorServer({ executor: h.ex, accessToken: 'news-token-0001', views, readTokens: createReadTokens({ dir: tokenDir, log: () => {} }) });

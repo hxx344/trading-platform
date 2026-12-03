@@ -1,4 +1,5 @@
 import { createMarketClient, type MarketClient } from '../market/ipc.ts';
+import { readFundingRankingSnapshot } from '../market/funding-ranking-client.ts';
 // The ASTER service entry: margin-balance transfers and ADL emergency handling of the configured pairs on mainnet.
 // It owns a dedicated data directory, listens on loopback (and on the one address config.host names) and takes no pair over by itself: a configured pair is
 // registered switched off, and only switching it on in the page (after the takeover checks) hands its accounts to this
@@ -365,6 +366,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
   const { modules: observers, varDirectory } = prepareObserverModules({
     config, dir, news: newsOptions, varScreener: varScreenerOptions,
+    readFundingRanking: marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
     externalFunding: () => {
       const source = monitor?.perpetual;
       return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
@@ -542,6 +544,23 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const hynixBalance = oil ? openHynixBalance(dir) : undefined;
   const hynixCheck = oil && hynixBalance ? hynixBalanceCheck(oil, hynixBalance, { notify: text => notifier.notify(text, 'hynix-balance'), busy: hynixBusy(executor), log: line => process.stderr.write(`${line}\n`) }) : undefined;
   const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${options ? `；期权账户 1 个${options.running() ? '' : '（未启动，后台重试）'}` : ''}${crossex ? `；CrossEx 账户 1 个${crossex.runtime() ? '' : '（未启动，后台重试）'}` : ''}`;
+  const closeBeforeRuntime = () => {
+    dex?.close();
+    hynixBalance?.close();
+    oilPnl?.close();
+    oilRules?.close();
+    closeMonitorStore();
+    monitorOutbox?.close();
+    asset?.close();
+    samples?.close();
+    summary.close();
+    notifier.close();
+    alertSettings.close();
+    executor.close();
+    store.close();
+    locks.release();
+    releaseOil();
+  };
   try {
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only
     // once the report is queued. Keyed, so a marker that could not be removed is not reported again next start.
@@ -550,7 +569,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     if (crash) clearCrashRecord(dir);
     notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`, 'service-lifecycle');
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
-  } catch (error) { dex?.close(); hynixBalance?.close(); oilPnl?.close(); oilRules?.close(); closeMonitorStore(); monitorOutbox?.close(); asset?.close(); samples?.close(); summary.close(); notifier.close(); alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
+  } catch (error) { closeBeforeRuntime(); throw error; }
   notifierRef = notifier;
   // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
@@ -602,7 +621,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
-  const boundModules = assembleExecutorModules({
+  const moduleManifest = {
     oil: oil ? {
       views: { oil: oilViews(oil, executor, oilRules, oilPnl), hynix: hynixViews(oil, executor, hynixBalance!), goldoil: goldoilViews(oil, executor) },
       run: context => oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')),
@@ -680,7 +699,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     mev: { views: { mev: mev.views }, run: context => mev.loop(context), beginStop: () => mev.shutdown() },
     fundingbook: { views: { fundingbook: fundingbook.views }, run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
     asterUnwind: { views: { asterUnwind: asterUnwind.views }, run: context => asterUnwind.loop(context), beginStop: () => asterUnwind.beginStop() },
-  });
+  } satisfies Parameters<typeof assembleExecutorModules>[0];
+  let boundModules: ReturnType<typeof assembleExecutorModules>;
+  try { boundModules = assembleExecutorModules(moduleManifest); }
+  catch (error) {
+    try { asterUnwind.close(); } finally { closeBeforeRuntime(); }
+    throw error;
+  }
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,

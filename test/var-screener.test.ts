@@ -51,6 +51,7 @@ import {
 } from '../src/var-screener/external-funding.ts';
 import { fakeExternalRestFetch, fakeVarScreener } from './var-screener-fake.ts';
 import { createVarScreenerModule, varScreenerHttp, type VarScreenerViews } from '../src/service/var-screener.ts';
+import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 
 const T0 = Date.parse('2026-12-02T07:00:00Z');
@@ -692,7 +693,7 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
   const server = createExecutorServer({
     executor: eh.ex,
     accessToken: 'vs-token-0001',
-    views: { moduleHttp: [varScreenerHttp(() => screenerViews)] },
+    views: { moduleHttp: registerModuleHttp([varScreenerHttp(() => screenerViews)]) },
     readTokens: createReadTokens({ dir: tokenDir, log: () => {} }),
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

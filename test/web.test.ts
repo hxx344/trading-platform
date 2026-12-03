@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer } from '../src/http.ts';
 import { newsHttp } from '../src/service/news.ts';
+import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { UUID } from '../src/contracts.ts';
 import { WEB_DIST, checkIndexHtml, loadWebApp } from '../src/web-assets.ts';
 import { RequestIds, newRequestId } from '../web/src/request-ids.ts';
@@ -119,7 +120,7 @@ test('页面导航只在会话内显示已接入模块和采集代次，免读�
   t.after(() => h.dispose());
   const unread = () => assert.fail('导航不应读取业务视图');
   const server = createExecutorServer({ executor: h.ex, accessToken: 'shell-login', views: {
-    moduleHttp: [newsHttp(() => ({ flash: unread, moves: unread }))], oil: { market: unread, state: unread },
+    moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: unread, moves: unread }))]), oil: { market: unread, state: unread },
     monitor: { state: () => ({ markets: ['oil'], controls: { oil: { enabled: false, revision: 7, error: '仅监控页显示' } } }), quote: unread, candles: unread },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

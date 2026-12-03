@@ -33,7 +33,7 @@ import type { OndoViews } from './service/ondo.ts';
 import { DexOutcomeUnknown } from './dex/ipc.ts';
 import type { DexForward } from './service/dex.ts';
 import type { MevViews } from './service/mev.ts';
-import type { ModuleHttp } from './service/module-routes.ts';
+import type { RegisteredModuleHttp } from './service/module-routes.ts';
 import type { FundingBookViews } from './service/fundingbook.ts';
 import type { UnwindViews } from './aster/unwind.ts';
 import { AssetConflict } from './asset/sync-lock.ts';
@@ -206,7 +206,7 @@ export interface ServiceViews {
   /** The online update (service/update.ts): versions, a manual check, and the request to the root update helper. */
   update?: { status(): unknown; check(): Promise<unknown>; apply(body: unknown): unknown };
   /** Exact module routes, installed by the executor's static assembly. */
-  moduleHttp?: readonly ModuleHttp[];
+  moduleHttp?: RegisteredModuleHttp;
   /** DEX 价差（docs/dexspread.md 第 11 节）：转发给 DEX 价差服务；config.json 写了 `"varLighter": false` 或没有 DEX 套接字时没有。 */
   varlighter?: DexForward;
   /** MEV 套利（service/mev.ts，docs/mev.md）；执行服务总是提供，还没启用时只有启用向导的状态。 */
@@ -315,8 +315,6 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     return found.session.id;
   };
   const privateSocket = browserPort !== undefined;
-  const moduleRoutes = views?.moduleHttp?.flatMap(module => module.routes) ?? [];
-  const moduleEnabled = (key: string): boolean => views?.moduleHttp?.find(module => module.key === key)?.enabled() ?? false;
   const cookieName = (request: IncomingMessage) => sessionCookieName(browserPort ?? request.socket.localPort ?? 0);
   const clientAddress = (request: IncomingMessage): string => {
     const address = privateSocket ? request.headers[CLIENT_ADDRESS_HEADER] : request.socket.remoteAddress;
@@ -408,7 +406,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; zipped?: number }>();
   const readViews = new ReadViewCache();
   const negotiated = new WeakMap<ServerResponse, { key: string; known: string }>();
-  const monitorReads = new WeakMap<ServerResponse, { market: keyof typeof MONITOR_NAMES; revision?: number }>();
+  type MonitorRead = { market: keyof typeof MONITOR_NAMES; revision?: number };
+  const monitorReads = new WeakMap<ServerResponse, MonitorRead>();
   const scanInstance = randomBytes(12).toString('hex');
   function negotiate(request: IncomingMessage, response: ServerResponse, url: URL, body?: unknown): void {
     const known = request.headers[READ_CACHE];
@@ -625,22 +624,10 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (request.method === 'GET' && url.pathname === '/api/shell') {
       return send(response, 200, {
         generation: executor.generation, retired: executor.retired, transport: executor.environment === 'mainnet' ? 'live' : 'simulated',
-        modules: { ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), ...(moduleEnabled('varScreener') ? { varScreener: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
-          crossex: !!views?.crossex, ondo: !!views?.ondo, news: moduleEnabled('news'), varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook },
+        modules: { ...(executor.nativeConfigured() ? { nativeSpread: true } : {}), ...(views?.moduleHttp?.enabled('varScreener') ? { varScreener: true } : {}), oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
+          crossex: !!views?.crossex, ondo: !!views?.ondo, news: views?.moduleHttp?.enabled('news') ?? false, varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook },
         monitor: monitorScopes(views?.monitor?.state()),
       } satisfies ShellView);
-    }
-    // Explicit module routes use the same authorization, read-cache and response masking as the built-in API.
-    const moduleRoute = moduleRoutes.find(route => route.method === request.method && route.path === url.pathname);
-    if (moduleRoute) {
-      const controller = new AbortController();
-      const cancel = () => controller.abort();
-      response.once('close', cancel);
-      try {
-        const reply = await moduleRoute.handle({ url, access: tokenAnswers.has(response) ? 'read-token' : 'session', readJson: () => readJson(request), signal: controller.signal });
-        if (!response.destroyed) send(response, reply.status, reply.body);
-      } finally { response.off('close', cancel); }
-      return;
     }
     if (request.method === 'GET' && url.pathname === '/api/state') {
       // The built page shows neither the jobs nor the notional limits of this view and reads it every two seconds, so it
@@ -707,11 +694,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       return send(response, 200, views.monitor.setControl(market, await readJson(request)));
     }
     const marketRead = /^\/api\/monitor\/(anthropic|oil|goldoil|hynix|perpetual)\//.exec(url.pathname)?.[1] as keyof typeof MONITOR_NAMES | undefined;
+    let configuredMarket: MonitorRead | undefined;
     if (marketRead && views?.monitor) {
       const state = views.monitor.state();
       if (state.markets.includes(marketRead)) {
         if (views.monitor.enabled?.(marketRead) === false) return send(response, 423, { code: 'monitor_disabled', message: marketRead === 'perpetual' ? '合约价差监控已关闭，行情采集已暂停；开启后重新采集' : `${MONITOR_NAMES[marketRead]}监控已关闭，行情采集与自动告警已暂停；开启后恢复` });
-        if (isDisplayRead(request.method!, url.pathname)) monitorReads.set(response, { market: marketRead, revision: state.controls?.[marketRead]?.revision });
+        configuredMarket = { market: marketRead, revision: state.controls?.[marketRead]?.revision };
+        if (isDisplayRead(request.method!, url.pathname)) monitorReads.set(response, configuredMarket);
       }
     }
     const scanChainArb = url.pathname === '/api/monitor/perpetual/chain-arb-scan';
@@ -1286,6 +1275,19 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const body = await readJson(request) as { requestId?: unknown } | null;
       const requestId = typeof body?.requestId === 'string' ? body.requestId : '';
       return send(response, 200, action === 'stop' ? executor.requestStop(match[1], requestId, sessionId(request)) : executor.acknowledge(match[1], requestId, sessionId(request)));
+    }
+    // The existing API keeps its paths. Modules share the checks and response sender above.
+    const moduleRoute = views?.moduleHttp?.match(request.method, url.pathname);
+    if (moduleRoute) {
+      if (configuredMarket && moduleRoute.method === 'GET') monitorReads.set(response, configuredMarket);
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      response.once('close', cancel);
+      try {
+        const reply = await moduleRoute.handle({ url, access: tokenAnswers.has(response) ? 'read-token' : 'session', readJson: () => readJson(request), signal: controller.signal });
+        if (!response.destroyed) send(response, reply.status, reply.body);
+      } finally { response.off('close', cancel); }
+      return;
     }
     return send(response, 404, { code: 'not_found', message: '不存在' });
   }

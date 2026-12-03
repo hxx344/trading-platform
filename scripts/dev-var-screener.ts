@@ -14,6 +14,7 @@ import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { createVarScreenerModule, varScreenerHttp } from '../src/service/var-screener.ts';
+import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { fakeVarScreener } from '../test/var-screener-fake.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 
@@ -160,7 +161,7 @@ const run = runExecutor({
   app,
   passes: ['jobs', 'transfers'],
   views: {
-    moduleHttp: [varScreenerHttp(() => screener.views)],
+    moduleHttp: registerModuleHttp([varScreenerHttp(() => screener.views)]),
     nativeSpread: {
       varSession: {
         view: () => varSession.tradingView(),

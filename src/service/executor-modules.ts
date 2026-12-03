@@ -4,15 +4,17 @@ import type { NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 import type { ServiceConfig } from './config.ts';
 import type { ModuleProbes } from './module-guard.ts';
-import type { ModuleHttp } from './module-routes.ts';
+import { registerModuleHttp, type ModuleHttp } from './module-routes.ts';
 import { SWITCH_KEYS } from './module-switch.ts';
+import { fundingRankingHttp, type FundingRankingReader } from './funding-ranking.ts';
 import { newsHttp, newsLoop, newsViews, type NewsHolder } from './news.ts';
 import { createVarScreenerModule, varScreenerHttp } from './var-screener.ts';
 
 interface ExecutorModule {
   http?: ModuleHttp;
   /** Existing API families keep their typed views and handlers. */
-  views?: ServiceViews;
+  views?: Pick<ServiceViews, 'oil' | 'hynix' | 'goldoil' | 'nativeSpread' | 'monitor' | 'asset' |
+    'options' | 'crossex' | 'ondo' | 'varlighter' | 'mev' | 'fundingbook' | 'asterUnwind'>;
   run?(context: RunContext): Promise<void> | readonly Promise<void>[];
   beginStop?(): void;
   busy?(): string[];
@@ -20,19 +22,27 @@ interface ExecutorModule {
 
 /** Statically wired modules follow the executor's request and shutdown boundaries. */
 export function assembleExecutorModules(manifest: Record<string, ExecutorModule | undefined>) {
-  const mounted = Object.values(manifest).filter(module => module !== undefined);
+  const mounted: ExecutorModule[] = [];
   const views: ServiceViews = {};
   const moduleHttp: ModuleHttp[] = [];
-  for (const module of mounted) {
-    Object.assign(views, module.views);
-    if (module.http) moduleHttp.push(module.http);
-  }
-  views.moduleHttp = moduleHttp;
   const probes: ModuleProbes = {};
-  for (const key of SWITCH_KEYS) {
-    const module = manifest[key];
-    if (module?.busy) probes[key] = module.busy.bind(module);
+  for (const [key, module] of Object.entries(manifest)) {
+    if (!module) continue;
+    mounted.push(module);
+    if (module.views) {
+      for (const view of Object.keys(module.views)) {
+        if (Object.hasOwn(views, view)) throw new Error(`重复的模块视图：${view}`);
+      }
+      Object.assign(views, module.views);
+    }
+    if (module.http) moduleHttp.push(module.http);
+    if (module.busy) {
+      const switchKey = SWITCH_KEYS.find(valid => valid === key);
+      if (switchKey === undefined) throw new Error(`停用检查对应未知模块：${key}`);
+      probes[switchKey] = module.busy.bind(module);
+    }
   }
+  views.moduleHttp = registerModuleHttp(moduleHttp);
   return {
     views,
     probes,
@@ -51,10 +61,11 @@ interface ObserverOptions {
   news?: NewsOptions;
   varScreener?: VarScreenerOptions;
   externalFunding: NonNullable<VarScreenerOptions['externalFunding']>;
+  readFundingRanking?: FundingRankingReader;
 }
 
 /** The observers are constructed before trading wiring. They do not receive an executor, credentials or a store. */
-export function prepareObserverModules({ config, dir, news, varScreener, externalFunding }: ObserverOptions) {
+export function prepareObserverModules({ config, dir, news, varScreener, externalFunding, readFundingRanking }: ObserverOptions) {
   const newsOptions = config.news === false ? undefined : news;
   const holder: NewsHolder = { feed: null };
   const newsView = newsOptions ? newsViews(holder) : undefined;
@@ -70,6 +81,7 @@ export function prepareObserverModules({ config, dir, news, varScreener, externa
       http: varScreenerHttp(() => screener?.views),
       run: screener?.run,
     },
+    fundingRanking: { http: fundingRankingHttp(readFundingRanking) },
   } satisfies Record<string, ExecutorModule>;
   return {
     modules,

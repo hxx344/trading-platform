@@ -2,8 +2,8 @@
 // process, venue or storage boundary goes through one of these checks; the
 // TypeScript types alone are not trusted (plan 5.2).
 import { decimal, cmp } from './decimal.ts';
-import { isNativeSymbol, NATIVE_SYMBOLS } from './native-spread/symbols.ts';
-import type { NativeTicket } from './native-spread/model.ts';
+import { isNativeSymbol, NATIVE_SYMBOLS } from './live/native-symbols.ts';
+import type { NativeTicket } from './native-contracts.ts';
 
 export class ContractError extends Error {
   readonly status: number;

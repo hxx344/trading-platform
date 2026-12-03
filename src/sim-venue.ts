@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
 import { isBookSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
-import { isNativeSymbol, nativeBaseOf } from './native-spread/symbols.ts';
+import { isNativeSymbol, nativeBaseOf } from './live/native-symbols.ts';
 import {
   VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
 } from './connector.ts';

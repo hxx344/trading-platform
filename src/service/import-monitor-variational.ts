@@ -11,7 +11,7 @@ import { VARIATIONAL_EXPIRY_MARGIN_MS, variationalTokenExpiry } from '../vendor/
 import { VARIATIONAL_SESSION_MAX_BYTES } from '../monitor/variational-session.ts';
 import { decideVariationalImport, type ServiceVariational } from '../monitor/variational-import-writer.ts';
 import { sourceEntry, sourceText, workbenchIdentity } from './workbench-source.ts';
-import { readerIdentity } from './import-workbench.ts';
+import { readerIdentity } from './import-shared.ts';
 
 type Json = Record<string, unknown>;
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error);

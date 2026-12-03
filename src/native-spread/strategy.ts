@@ -1,4 +1,4 @@
-import { meetsThreshold, spreadPrices, type NativeBooks } from './model.ts';
+import { meetsThreshold, spreadPrices, type NativeBooks } from '../native-contracts.ts';
 
 /** Decides whether an already validated pair of books meets the immediate opening threshold. */
 export function decideNativeOpen(books: NativeBooks, openPercent: string) {

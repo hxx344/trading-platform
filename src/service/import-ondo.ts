@@ -9,7 +9,7 @@
 import { isAbsolute, join } from 'node:path';
 import { validateCredentials, readOndoMmConfig, splitOndoMmConfig, type OndoMmConfig } from '../vendor/ondo/mm.mjs';
 import { optionalSourceBytes, optionalSourceText, sourceEntry, workbenchIdentity } from './workbench-source.ts';
-import { decryptCredential } from './import-workbench.ts';
+import { decryptCredential } from './import-shared.ts';
 import { parseOndoConfig, parseOndoSecrets, type OndoCredentials } from './ondo-config.ts';
 
 type Json = Record<string, unknown>;

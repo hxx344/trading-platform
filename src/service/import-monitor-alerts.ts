@@ -11,7 +11,7 @@ import { convertHynixAlerts, convertOilAlerts, convertRobot, type AlertImport, t
 import { ALERT_SPECS, type AlertMarket } from '../monitor/alerts.ts';
 import { parseServiceSecrets } from './config.ts';
 import { sourceEntry, sourceText, workbenchIdentity } from './workbench-source.ts';
-import { readerIdentity } from './import-workbench.ts';
+import { readerIdentity } from './import-shared.ts';
 
 type Json = Record<string, unknown>;
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error);

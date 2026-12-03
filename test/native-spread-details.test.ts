@@ -19,6 +19,7 @@ import * as bn from './live-fake-binance.ts';
 import * as ok from './live-fake-okx.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
 import { varStatsFixture, varStatsReceivedAt } from './fixtures/variational-stats.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -294,7 +295,7 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
   const fakeBn = new bn.FakeBinance();
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch: publicFetch as never, now: () => now });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now });
   exRef = ex;
   ex.acquire();
   ex.registerAccount(bn.binding());
@@ -408,7 +409,7 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
 test('HTTP 原生跨所未启用时 /api/native-spread/details 与 /symbols 返回 404', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-off-'));
   const store = openStore(join(dir, 'executor.sqlite'));
-  const ex = createExecutor({ store, environment: 'simulated', nativeSpreads: false, connectors: [] });
+  const ex = createExecutor({ store, environment: 'simulated', connectors: [] });
   const server = createExecutorServer({ executor: ex, accessToken: 'ns-off-token-1' });
   try {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

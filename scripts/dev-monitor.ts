@@ -20,6 +20,7 @@ import { chainArbFixture, testGateLedger } from '../test/chain-arb-fake.ts';
 import { fakeNews } from '../test/news-fake.ts';
 import { newsLoop, newsViews } from '../src/service/news.ts';
 import { ALERT_GROUPS, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' }, 'seed-native': { type: 'boolean', default: false } } });
 const port = Number(values.port);
@@ -57,7 +58,7 @@ binance.setPositionMode(SIM_ACCOUNTS.binance, 'ARBUSDT', 'one-way');
 bybit.setPositionMode(SIM_ACCOUNTS.bybit, 'ARBUSDT', 'one-way');
 const variational = new SimulatedVenue('variational', Date.now);
 const connectors = values['seed-native'] ? [binance, bybit, variational] : [binance, bybit];
-const executor = createExecutor({ store, nativeSpreads: true, connectors, transfers: aster, adl: asterTrading, positions: asterTrading });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors, transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);

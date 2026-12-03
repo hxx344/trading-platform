@@ -11,20 +11,21 @@ import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
-import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-spread/model.ts';
-import { NATIVE_MANUAL_REFRESH_MIN_MS, createNativePortfolio, summarizeNativePortfolio, type NativeAccountPortfolioView } from '../src/native-spread/portfolio.ts';
-import { isDedicatedCommodityBase, isDynamicNativeSymbol, isKnownEquityTicker, knownEquityTickerOf, normalizeNativeSymbol, verifiedEquityBase } from '../src/native-spread/symbols.ts';
+import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-contracts.ts';
+import { NATIVE_MANUAL_REFRESH_MIN_MS, createNativePortfolio, summarizeNativePortfolio, type NativeAccountPortfolioView } from '../src/dual-leg/native-portfolio.ts';
+import { isDedicatedCommodityBase, isDynamicNativeSymbol, isKnownEquityTicker, knownEquityTickerOf, normalizeNativeSymbol, verifiedEquityBase } from '../src/live/native-symbols.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
 import { createOkxConnector } from '../src/live/okx.ts';
 import { ShapeError, cacheBounded, optionalCash, optionalMillis, optionalPositiveCash } from '../src/live/values.ts';
 import { createBookOperations, readPublicBook } from '../src/market/books.ts';
-import { isNativeSymbol } from '../src/native-spread/symbols.ts';
+import { isNativeSymbol } from '../src/live/native-symbols.ts';
 import * as bn from './live-fake-binance.ts';
 import * as by from './live-fake-bybit.ts';
 import * as ok from './live-fake-okx.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
 
 const manual: NativeTicket = { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 };
 const auto = { ...manual, automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' } };
@@ -724,7 +725,7 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
   const asterLive = liveAster(aster), asterTradingLive = liveAster(asterTrading);
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now, budgets: { callTimeoutMs: 500 } });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: asterLive, adl: asterTradingLive, positions: asterTradingLive, now: () => now, budgets: { callTimeoutMs: 500 } });
 
   try {
     ex.acquire();
@@ -839,7 +840,7 @@ test('Variational 保护价下截断不越界，余量不足拒发置 price_move
   const { aster, asterTrading } = createSimulatedVenues(() => now);
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now, budgets: { callTimeoutMs: 500, unresolvedGraceMs: 200 } });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now, budgets: { callTimeoutMs: 500, unresolvedGraceMs: 200 } });
 
   try {
     ex.acquire();
@@ -1072,7 +1073,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
   const { aster, asterTrading } = createSimulatedVenues(() => now);
   const liveAster = <T extends { capabilities: { transport: string } }>(c: T): T => Object.assign(Object.create(Object.getPrototypeOf(c)), c, { capabilities: { ...c.capabilities, transport: 'live' as const } });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
 
   try {
     ex.acquire();
@@ -2034,7 +2035,7 @@ test('OKX 股票永续 (ctVal=0.1) 与 Binance 跨所执行器手动开平及自
   const okxConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => now, billSpacingMs: 0 });
   const { aster, asterTrading } = createSimulatedVenues(() => now);
   const liveAster = <T extends { capabilities: { transport: string } }>(x: T): T => Object.assign(Object.create(Object.getPrototypeOf(x)), x, { capabilities: { ...x.capabilities, transport: 'live' as const } });
-  const ex = createExecutor({ store, environment: 'mainnet', nativeSpreads: true, connectors: [bnConn, okxConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, okxConn], transfers: liveAster(aster), adl: liveAster(asterTrading), positions: liveAster(asterTrading), now: () => now });
   const advance = (ms: number) => { now += ms; a.clock = c.clock = now; ex.acquire(); };
   try {
     ex.acquire();

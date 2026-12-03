@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spreadPercent, type NativeBooks } from '../src/native-spread/model.ts';
+import { spreadPercent, type NativeBooks } from '../src/native-contracts.ts';
 import { decideNativeOpen } from '../src/native-spread/strategy.ts';
 
 /** The replay clock and the two book subscriptions provide the metadata around a native price decision. */

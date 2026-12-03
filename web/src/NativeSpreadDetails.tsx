@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Venue } from '../../src/contracts.ts';
 import type { DepthLevel, NativeLegDetail, NativeSpreadDetails } from '../../src/native-spread/details.ts';
-import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../src/native-spread/symbols.ts';
+import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../src/live/native-symbols.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
 function timeLabel(at: number | null): string {

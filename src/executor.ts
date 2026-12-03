@@ -13,12 +13,12 @@ import {
 } from './connector.ts';
 import type { Store } from './store.ts';
 import { nearestBarrels, quantityForBarrels } from './barrels.ts';
-import { createNativeRules } from './native-spread/rules.ts';
-import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativeTicket } from './native-spread/model.ts';
-import { createNativePortfolio, emptyNativePortfolioView } from './native-spread/portfolio.ts';
+import type { createNativeRules as CreateNativeRules } from './native-spread/rules.ts';
+import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativeTicket } from './native-contracts.ts';
+import { createNativePortfolio, emptyNativePortfolioView } from './dual-leg/native-portfolio.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from './four-leg-fill.ts';
-import { midOf, quantityForNotional } from './hynix/sizing.ts';
-import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './hynix/balance.ts';
+import { midOf, quantityForNotional } from './legs/sizing.ts';
+import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './legs/pair-balance.ts';
 import { commandDigest as digest, createAcceptance, REBALANCE_ACTION } from './legs/acceptance.ts';
 import { commitPlacement, placePrepared, preparePlacement } from './legs/order-placement.ts';
 import { ackHint, createOrderEvidenceReader, interruptedPlacement, isStrategy, strategyIdentity } from './legs/order-reconciliation.ts';
@@ -314,8 +314,11 @@ function sameQuoteWindow(books: readonly Quote[], window: number): boolean {
 }
 
 export interface ExecutorOptions {
-  /** Only the service that owns these accounts and its rule journal can accept native spread orders. */
-  nativeSpreads?: boolean;
+  /**
+   * The native spread rule journal (native-spread/rules.ts), wired in by the process that owns these accounts. Only an
+   * executor given it can accept native spread orders.
+   */
+  nativeRules?: typeof CreateNativeRules;
   store: Store;
   connectors: readonly VenueConnector[];
   environment?: Environment;
@@ -397,7 +400,8 @@ const averageOf = (ops: readonly Pick<Operation, 'filledQuantity' | 'averagePric
 /** `pa1-` + 24 hex + `-` + leg index, plus `r` + attempt for a later order of the leg (at most three digits: both legs stop at chaseOrderLimit ≤ 999). */
 const CLIENT_ORDER_ID_LENGTH = 34;
 
-export function createExecutor({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, nativeSpreads = false, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: ExecutorOptions) {
+export function createExecutor({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, nativeRules: createNativeRules, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: ExecutorOptions) {
+  const nativeSpreads = !!createNativeRules;
   // Caps are optional; a malformed cap stops the start instead of being ignored.
   const limits = notionalLimits ? parseNotionalLimits(notionalLimits) : null;
   // A standalone live executor can share the account while using a different data directory from the rule owner.
@@ -1397,7 +1401,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     legs: value.legs.map(({ accountKey: _key, accountId, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
   });
 
-  let nativeRules: ReturnType<typeof createNativeRules> | undefined, nativeError: string | null = null;
+  let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
   let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
   const activeNativeBindings = (): AccountBinding[] => VENUES
     .map(venue => accountFor(venue))
@@ -1416,7 +1420,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     requireNative().guard(ticket, session);
     return storePreview(plan, session);
   }
-  if (nativeSpreads) {
+  if (createNativeRules) {
     nativePortfolio = createNativePortfolio({
       connectors: [...venues.values()],
       accounts: activeNativeBindings,

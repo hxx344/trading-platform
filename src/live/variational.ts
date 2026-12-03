@@ -10,7 +10,7 @@ import {
 import type { AccountBinding, AccountSnapshot, Instrument, OpenOrder, Position, Quote } from '../contracts.ts';
 import { cmp, decimal, isMultiple, isZero, mul, sub, units } from '../decimal.ts';
 import type { VariationalSession, VariationalTradingCredentials } from '../monitor/variational-session.ts';
-import { isDedicatedCommodityBase, isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf } from './native-symbols.ts';
 import {
   VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';

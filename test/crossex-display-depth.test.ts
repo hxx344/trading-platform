@@ -1,7 +1,7 @@
-// Display-only depth sharing between the CrossEx open-capacity estimate and the terminal (src/crossex/display-depth.ts).
+// Display-only depth sharing between the CrossEx open-capacity estimate and the terminal (src/vendor/crossex/display-depth.ts).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DISPLAY_DEPTH_TTL_MS, createDisplayDepth, type DepthReader } from '../src/crossex/display-depth.ts';
+import { DISPLAY_DEPTH_TTL_MS, createDisplayDepth, type DepthReader } from '../src/vendor/crossex/display-depth.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

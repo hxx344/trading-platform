@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createStore } from './fixtures.mjs';
 import { createMarket } from '../../src/vendor/crossex/market.mjs';
 import { createTerminalMarket } from '../../src/vendor/crossex/terminal-market.mjs';
-import { createDisplayDepth } from '../../src/crossex/display-depth.ts';
+import { createDisplayDepth } from '../../src/vendor/crossex/display-depth.ts';
 import { feed, quote, book, catalog, epoch } from './fixtures.mjs';
 import { largeMarketData, memoryMarketStore } from './live-market-performance-fixture.mjs';
 

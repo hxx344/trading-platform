@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, parseConfirm, reject, type Action, type Confirm } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
 import type { PairPreview } from '../executor.ts';
-import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTicket } from './model.ts';
+import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTicket } from '../native-contracts.ts';
 import { decideNativeOpen } from './strategy.ts';
 
 type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';

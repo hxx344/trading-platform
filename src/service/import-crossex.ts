@@ -19,7 +19,7 @@ import { PAGE_SETTING_KEYS, type CrossexLimits } from '../crossex/store.ts';
 import { configuration, defaults } from '../vendor/crossex/model.mjs';
 import { parseCrossexConfig, parseCrossexLimits, parseCrossexSecrets } from './crossex-config.ts';
 import { sourceEntry, sourceWorkerImport, workbenchIdentity } from './workbench-source.ts';
-import { readerIdentity } from './import-workbench.ts';
+import { readerIdentity } from './import-shared.ts';
 
 type Json = Record<string, unknown>;
 const isRecord = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value);

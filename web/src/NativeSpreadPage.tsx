@@ -1,9 +1,9 @@
 import { ChevronDown, CircleAlert, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
-import { NATIVE_PORTFOLIO_READ_MS, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-spread/model.ts';
-import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../src/native-spread/portfolio.ts';
-import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../src/native-spread/symbols.ts';
+import { NATIVE_PORTFOLIO_READ_MS, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
+import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
+import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../src/live/native-symbols.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Choice, JobsSection } from './OilPage.tsx';

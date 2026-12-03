@@ -10,6 +10,7 @@ import type { SimulatedVenue } from '../src/sim-venue.ts';
 import type { SimulatedAster } from '../src/sim-aster.ts';
 import type { SimulatedAsterTrading } from '../src/sim-aster-trading.ts';
 import { SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
 
 export const SESSION = 'test-session-0001';
 export const START = Date.UTC(2026, 10, 12, 1, 0, 0);
@@ -52,7 +53,7 @@ export function createHarness({ nativeSpread = false, budgets = {}, notionalLimi
   const make = (extra: Partial<Budgets> = {}) => {
     const store = openStore(file);
     stores.push(store);
-    return { store, ex: createExecutor({ store, nativeSpreads: nativeSpread, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading, now, budgets: { ...FAST, ...budgets, ...extra }, notionalLimits, transferConfigGuard, checkHynixRebalance }) };
+    return { store, ex: createExecutor({ store, ...(nativeSpread ? { nativeRules: createNativeRules } : {}), connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading, now, budgets: { ...FAST, ...budgets, ...extra }, notionalLimits, transferConfigGuard, checkHynixRebalance }) };
   };
   const first = make();
   first.ex.acquire();

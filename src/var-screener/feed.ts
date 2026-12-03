@@ -34,7 +34,7 @@ import {
   type VarScreenerItem,
   type VarScreenerView,
 } from './model.ts';
-import { NATIVE_BASES, isDynamicNativeSymbol, knownEquityTickerOf } from '../native-spread/symbols.ts';
+import { NATIVE_BASES, isDynamicNativeSymbol, knownEquityTickerOf } from '../live/native-symbols.ts';
 
 export interface VarScreenerSocket {
   addEventListener(type: 'open', listener: () => void): void;

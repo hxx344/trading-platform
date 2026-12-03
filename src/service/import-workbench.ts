@@ -34,7 +34,6 @@
 import { operatorEnv, optionalSourceText, sourceEntry, sourceWorkerImport, workbenchIdentity } from './workbench-source.ts';
 import { inspectPerpetualImport, stagePerpetualImport } from './import-perpetual-settings.ts';
 import { spawnSync } from 'node:child_process';
-import { createDecipheriv } from 'node:crypto';
 import { closeSync, fchownSync, fsyncSync, linkSync, lstatSync, openSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -44,6 +43,8 @@ import { ACCOUNT_MODES, CEX_VENUES, VENUE_NAMES, parseTransferConfig, type CexVe
 import { parseAdlConfig } from '../adl-contracts.ts';
 import { parsePrivateJson } from '../live/setup.ts';
 import { readBounded } from './handoff-file.ts';
+import { decryptCredential, readerIdentity } from './import-shared.ts';
+export { decryptCredential, readerIdentity };
 import { validCredentials, validPassphrase, type LiveCredentials } from '../live/values.ts';
 import { MODULE_KEYS, assertDistinctSigners, parseServiceConfig, parseServiceSecrets } from './config.ts';
 import { parseOilSecrets } from './oil-config.ts';
@@ -410,11 +411,6 @@ try {
   });
 } catch (error) { process.stderr.write(String(error && error.message || error).split('\\n')[0]); process.exitCode = 1; }`;
 
-/** Run service-side operations as the selected service account when invoked by root. */
-export function readerIdentity(owner: { uid: number; gid: number }, uid: number | undefined): { uid: number; gid: number } | Record<string, never> {
-  return uid === 0 && owner.uid !== 0 ? { uid: owner.uid, gid: owner.gid } : {};
-}
-
 /** Reads the workbench's ASTER pairs and accounts without writing to its database. */
 export function readWorkbench(envFile: string, dataDir: string | undefined, options: { asterOptional?: boolean } = {}): WorkbenchSource & { database: string; data: string } {
   const shared = operatorEnv(envFile);
@@ -486,21 +482,6 @@ try {
     }
   });
 } catch (error) { process.stderr.write(String(error && error.message || error).split('\\n')[0]); process.exitCode = 1; }`;
-
-const DECRYPT_FAILED = 'decrypt_failed';
-/**
- * The workbench's credential cipher (server/runtime/credentials.mjs): base64 of iv(12) + tag(16) + AES-256-GCM ciphertext
- * of a JSON value. Any failure is one fixed error, so nothing of the ciphertext or the plaintext reaches a message.
- */
-export function decryptCredential(key: Buffer, blob: string): unknown {
-  try {
-    const buffer = Buffer.from(blob, 'base64');
-    if (key.length !== 32 || buffer.length < 29) throw new Error(DECRYPT_FAILED);
-    const decipher = createDecipheriv('aes-256-gcm', key, buffer.subarray(0, 12), { authTagLength: 16 });
-    decipher.setAuthTag(buffer.subarray(12, 28));
-    return JSON.parse(Buffer.concat([decipher.update(buffer.subarray(28)), decipher.final()]).toString('utf8')) as unknown;
-  } catch { throw new Error(DECRYPT_FAILED); }
-}
 
 const ACCOUNT_ID = /^[0-9A-Za-z_-]{1,64}$/;
 const MODE_TEXT = /^[a-z][a-z0-9-]{0,31}$/;

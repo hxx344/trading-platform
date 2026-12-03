@@ -18,7 +18,7 @@ import type { ImportInfo } from '../asset/views.ts';
 import { ANTHROPIC_SHARES } from '../vendor/anthropic-market.mjs';
 import { MONITOR_LABELS, MONITOR_MARKETS, monitorMarkets, parseMonitorConfig, type MonitorConfig } from './monitor-config.ts';
 import { sourceEntry, sourceWorkerImport, workbenchIdentity } from './workbench-source.ts';
-import { readerIdentity } from './import-workbench.ts';
+import { readerIdentity } from './import-shared.ts';
 import { ASSET_OWNER } from './import-handoff.ts';
 
 type Json = Record<string, unknown>;

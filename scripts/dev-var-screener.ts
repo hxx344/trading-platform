@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
-import { NATIVE_BASES, NATIVE_SYMBOLS } from '../src/native-spread/symbols.ts';
+import { NATIVE_BASES, NATIVE_SYMBOLS } from '../src/live/native-symbols.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
@@ -15,6 +15,7 @@ import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { createVarScreenerModule } from '../src/service/var-screener.ts';
 import { fakeVarScreener } from '../test/var-screener-fake.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4735' } } });
 const port = Number(values.port);
@@ -123,7 +124,7 @@ const fakePublicFetch = async (url: string) => {
   return fakeJson({}, 404);
 };
 
-const executor = createExecutor({ store, nativeSpreads: true, connectors: [binance, bybit, variational], transfers: aster, adl: asterTrading, positions: asterTrading });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 

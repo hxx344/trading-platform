@@ -12,7 +12,7 @@ import type { FetchLike } from '../live/http.ts';
 import { describe, type LiveCredentials } from '../live/values.ts';
 import { openCrossexStore, type CrossexStore } from '../crossex/store.ts';
 import type { CrossExFilter } from '../vendor/perpetual-crossex-service.mjs';
-import { createDisplayDepth, type DepthReader } from '../crossex/display-depth.ts';
+import { createDisplayDepth, type DepthReader } from '../vendor/crossex/display-depth.ts';
 import { loadDepth, loadManualDepth } from '../vendor/crossex/clients.mjs';
 import { AppError } from '../vendor/crossex/model.mjs';
 import { createGateClient, type GateClientOptions } from '../vendor/crossex/live-client.mjs';
@@ -180,7 +180,7 @@ export async function prepareCrossex(config: CrossexServiceConfig, credentials: 
       // host would not be seen by the lock, and its lease would be deleted here.
       if (store.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_owner'").get()) store.prepare('DELETE FROM live_owner').run();
       const remote = marketClient ? remoteCrossexReaders(marketClient) : undefined;
-      // The capacity estimate and the terminal's book are display reads of the same depth and share it (crossex/display-depth.ts);
+      // The capacity estimate and the terminal's book are display reads of the same depth and share it (vendor/crossex/display-depth.ts);
       // previews and the checks before sending keep the market's own readers.
       const marketReaders: Record<string, unknown> = { ...marketOptions, ...remote?.marketOptions }, terminalReaders: Record<string, unknown> = { ...terminalOptions, ...remote?.terminalOptions };
       const display = createDisplayDepth(typeof marketReaders.clock === 'function' ? { now: marketReaders.clock as () => number } : {});

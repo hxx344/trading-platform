@@ -11,7 +11,7 @@ import { loadCurrentFunding } from './funding-client.mjs';
 import { createPositionFunding } from './position-funding.mjs';
 import { canonicalBase, crossexBase } from '../asset-identity.mjs';
 import { terminalIdentity } from './terminal-identity.mjs';
-import { readDisplayDepth } from '../../crossex/display-depth.ts';
+import { readDisplayDepth } from './display-depth.ts';
 
 const CONFIG_KEYS = ['entryPaused', 'monitorUrl', 'monitorUsername', 'notionalPerLeg', 'maxOpen', 'maxTotalNotional', 'feeBps', 'feeSchedule', 'slippageBps', 'minNetBps', 'cooldownSeconds'];
 const safeMessage = error => error instanceof AppError ? error.message : '行情读取失败，请检查来源连接';

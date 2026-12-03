@@ -14,7 +14,7 @@ const foundation = new Set([
   'src/decimal.ts', 'src/any-signal.mjs', 'src/data-dir.ts', 'src/crash-guard.ts', 'src/redact-diagnostic.ts',
   'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts', 'src/until-aborted.ts',
 ]);
-const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts']);
+const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts', 'src/native-contracts.ts']);
 const execution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
 
 function layer(file: string): number {
@@ -40,32 +40,12 @@ function checkBaseline(actual: Iterable<string>, existing: readonly string[]) {
 }
 
 test('架构基线：既有循环的具体文件边，含旧循环内的新增引用', () => {
-  // The workbench importer calls each module. Five import its readerIdentity, and Ondo imports decryptCredential.
-  const importModules = ['crossex', 'modules', 'monitor-alerts', 'monitor-paper', 'monitor-variational', 'ondo'];
-  checkBaseline(cycleEdges(runtime), [
-    ...importModules.flatMap(name => [
-      'src/service/import-workbench.ts -> src/service/import-' + name + '.ts',
-      'src/service/import-' + name + '.ts -> src/service/import-workbench.ts',
-    ]),
-  ]);
+  checkBaseline(cycleEdges(runtime), []);
 });
 
 test('架构基线：基础设施、交易所接入和通用执行代码的运行时依赖方向', () => {
   for (const file of [...foundation, ...contracts, ...execution]) assert.ok(source.has(file), '更新已迁移文件的层级：' + file);
-  checkBaseline(upwardEdges(runtime), [
-    // The contract and native venue adapters share symbol identification/mapping with native-spread.
-    ...['contracts', 'live/binance', 'live/bybit', 'live/okx', 'live/instrument-ids', 'live/variational']
-      .map(name => 'src/' + name + '.ts -> src/native-spread/symbols.ts'),
-    // The three native connectors use the public REST book reader as a fallback (dynamic imports).
-    ...['binance', 'bybit', 'okx'].map(venue => 'src/live/' + venue + '.ts -> src/market/books.ts'),
-    'src/executor.ts -> src/hynix/sizing.ts', // Leg sizing/hedge ratios.
-    'src/executor.ts -> src/hynix/balance.ts', // Rebalance plan and last check.
-    'src/executor.ts -> src/native-spread/model.ts', // Parse tickets and build the native intent.
-    'src/executor.ts -> src/native-spread/portfolio.ts', // Account/position read view.
-    'src/executor.ts -> src/native-spread/rules.ts', // Rule and accepted task share a transaction.
-    'src/vendor/crossex/market.mjs -> src/crossex/display-depth.ts', // Shared display depth.
-    'src/vendor/crossex/terminal-market.mjs -> src/crossex/display-depth.ts',
-  ]);
+  checkBaseline(upwardEdges(runtime), []);
 });
 
 test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {

@@ -1,6 +1,6 @@
 import { isObject, UUID, type Venue } from '../../src/contracts.ts';
 import { decimal } from '../../src/decimal.ts';
-import { parseNativeTicket, type NativeTicket } from '../../src/native-spread/model.ts';
+import { parseNativeTicket, type NativeTicket } from '../../src/native-contracts.ts';
 import { confirmRefused } from './order-confirm.ts';
 import { newRequestId } from './request-ids.ts';
 

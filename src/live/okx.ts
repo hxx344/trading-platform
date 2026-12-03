@@ -49,7 +49,7 @@ const MAX_ORDER_PAGES = 20;
 /** 60 pages at the 420 ms spacing (about 25 s) fit inside the PnL ledger timeout (LEDGER_TIMEOUT_MS, 30 s); more fails the window by name. */
 const BILL_MAX_PAGES = 60;
 import { okxInstrumentId } from './instrument-ids.ts';
-import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 export { INSTRUMENT_IDS } from './instrument-ids.ts';
 /** Strategy orders of any of these kinds can trade on the account at any time; each one counts as foreign activity. */
 const ALGO_TYPES = ['conditional,oco', 'trigger', 'move_order_stop', 'iceberg', 'twap', 'chase'];
@@ -402,7 +402,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     }),
 
     quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
-      (await import('../market/books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
+      (await import('./public-books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');

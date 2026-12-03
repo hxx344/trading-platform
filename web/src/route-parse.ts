@@ -1,6 +1,6 @@
 // The page's views live in the address hash (#/pair/<pair>, #/status, #/logs, #/feishu-alerts, #/settings, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq], #/monitor, #/asset, #/positions, #/crossex[/trade|/hedge|/orders|/settings], #/ondo, #/news, #/varlighter[/arb|/detail[/<场所:代码|场所:代码[@乘数]>]|/accounts|/ready|/lead|/order-bench], #/mev[/opportunities|/transactions|/pools|/settings], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. Kept free of the DOM so the server-side tests can import it.
-import type { NativePair } from '../../src/native-spread/model.ts';
+import type { NativePair } from '../../src/native-contracts.ts';
 import { nativePair } from './native-spread-form.ts';
 export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'crossex'; tab: CrossexTab } | { page: 'ondo' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab; symbol: string | null } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'fundingbook'; tab: FundingBookTab };
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';

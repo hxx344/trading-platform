@@ -33,8 +33,9 @@ import { createVariationalConnector } from '../live/variational.ts';
 import { createVariationalSession } from '../monitor/variational-session.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
-import { NATIVE_BASES, NATIVE_SYMBOLS } from '../native-spread/symbols.ts';
+import { NATIVE_BASES, NATIVE_SYMBOLS } from '../live/native-symbols.ts';
 import { createNativeSpreadDetails } from '../native-spread/details.ts';
+import { createNativeRules } from '../native-spread/rules.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { createTakeoverGuard } from './takeover.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
@@ -133,7 +134,7 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
   const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : [])];
   const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
-    nativeSpreads,
+    ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
     checkHynixRebalance(venue, key) {
       const rules = getOilRules?.();
       if (!rules) throw new ContractError(503, 'rules_unavailable', '无法核对海力士规则持仓，暂不能手动调平');

@@ -1,4 +1,4 @@
-import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
 // Real Bybit V5 connector (3.0b): linear orders by orderLinkId and the native chase strategy (/v5/strategy/*). Endpoints
 // and the codes that prove a refusal mirror the production client server/trading-execution-exchanges.mjs; the chase shapes
 // follow the real-account report in docs/unified-platform-phase0-inventory.md item 47.
@@ -650,7 +650,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
     }),
 
     quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
-      (await import('../market/books.ts')).readPublicBook('bybit', symbol, signal, fetchImpl, now, timeoutMs)),
+      (await import('./public-books.ts')).readPublicBook('bybit', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');

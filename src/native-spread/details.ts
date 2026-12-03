@@ -18,7 +18,7 @@ import {
 import {
   VARIATIONAL_USER_AGENT, requestVariational, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
-import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from './symbols.ts';
+import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../live/native-symbols.ts';
 
 export interface DepthLevel {
   price: string;

@@ -1,6 +1,6 @@
-import { VENUES, decimalField, exactKeys, integer, oneOf, reject, type Action, type PairIntent, type Venue } from '../contracts.ts';
-import { cmp, fromUnits, units } from '../decimal.ts';
-import { isNativeSymbol } from './symbols.ts';
+import { VENUES, decimalField, exactKeys, integer, oneOf, reject, type Action, type PairIntent, type Venue } from './contracts.ts';
+import { cmp, fromUnits, units } from './decimal.ts';
+import { isNativeSymbol } from './live/native-symbols.ts';
 
 export interface NativePair { symbol: string; longVenue: Venue; shortVenue: Venue }
 export interface NativeAutomation { openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number }

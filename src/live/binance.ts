@@ -1,7 +1,7 @@
 // Real Binance USDT-M connector (3.0b). Endpoints, the recvWindow and the list of codes that prove a refusal mirror the
 // production client server/trading-execution-exchanges.mjs, which stays unchanged; only orders by client id are used here.
 import { createHash } from 'node:crypto';
-import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from '../native-spread/symbols.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
 import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
@@ -691,7 +691,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     }),
 
     quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
-      (await import('../market/books.ts')).readPublicBook('binance', symbol, signal, fetchImpl, now, timeoutMs)),
+      (await import('./public-books.ts')).readPublicBook('binance', symbol, signal, fetchImpl, now, timeoutMs)),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canRead(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');

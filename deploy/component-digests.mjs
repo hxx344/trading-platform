@@ -54,7 +54,7 @@ const executor = reachable(entries.executor, true), control = reachable(entries.
 const leaked = [...executor].filter(path => path.startsWith('src/varlighter/'));
 if (leaked.length) throw new Error('执行面不得导入 DEX 价差引擎：' + leaked.join(', '));
 // Helpers run at import/installation time. The import handoff and service submitter are runtime dependencies.
-const helperOnly = new Set(['update-helper', 'take-handoff', 'watch-config', 'mev-setup', 'import-helper', 'import-helper-channel', 'import-workbench',
+const helperOnly = new Set(['update-helper', 'take-handoff', 'watch-config', 'mev-setup', 'import-helper', 'import-helper-channel', 'import-workbench', 'import-shared',
   'import-modules', 'import-options', 'import-crossex', 'import-ondo', 'import-monitor-alerts',
   'import-monitor-variational', 'import-monitor-paper', 'import-perpetual-settings', 'workbench-source'].map(name => 'src/service/' + name + '.ts'));
 helperOnly.add('src/market/probe.ts');

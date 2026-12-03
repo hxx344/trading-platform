@@ -2,8 +2,8 @@ import { accountKey, VENUES, VENUE_NAMES, type AccountBinding, type Venue } from
 import type { AccountBalanceSnapshot, NativePositionAssetClass, NativePositionRow, VenueConnector } from '../connector.ts';
 import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
 import { anySignal } from '../any-signal.mjs';
-import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from './model.ts';
-import { isNativeSymbol, nativeBaseOf } from './symbols.ts';
+import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from '../native-contracts.ts';
+import { isNativeSymbol, nativeBaseOf } from '../live/native-symbols.ts';
 
 export { NATIVE_PORTFOLIO_READ_MS };
 export const NATIVE_PORTFOLIO_TIMEOUT_MS = 10_000;

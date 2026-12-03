@@ -1,7 +1,7 @@
 // Public terminal feeds adapted from your-quantguy/gate-crossex at 423356d.
 // Copyright (c) the original contributors. AGPL-3.0-only; see THIRD_PARTY_NOTICES.md.
 import { terminalIdentity } from './terminal-identity.mjs';
-import { readDisplayDepth } from '../../crossex/display-depth.ts';
+import { readDisplayDepth } from './display-depth.ts';
 import { encodeCandleBlocks } from '../../candle-blocks-server.ts';
 import { createTerminalFeed } from './terminal-feed.mjs';
 import { createCandleReader } from './candle-reader.mjs';

@@ -3,7 +3,7 @@
 // contract here: callers arriving while it is in flight wait for it, and its book serves others for at most one second, with
 // the venue's own source time left on it, so every freshness check downstream still sees the true age. Previews and the
 // checks before an order is sent do not come through here: they read their own depth (LESSONS L100).
-import { contractIdentity } from '../vendor/crossex/model.mjs';
+import { contractIdentity } from './model.mjs';
 
 type Quote = Record<string, unknown>;
 type Book = Record<string, unknown> & { isCurrent?: () => boolean };

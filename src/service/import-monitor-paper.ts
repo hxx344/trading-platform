@@ -12,7 +12,7 @@ import { validatePerpetualPaperState } from '../vendor/perpetual-paper-store.mjs
 import { planPerpetualPaperImport } from '../monitor/perpetual-paper-store.ts';
 import type { PaperWriteResult, ServicePaper } from '../monitor/perpetual-paper-import-writer.ts';
 import { sourceEntry, sourceText, workbenchIdentity } from './workbench-source.ts';
-import { readerIdentity } from './import-workbench.ts';
+import { readerIdentity } from './import-shared.ts';
 
 type Json = Record<string, unknown>;
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error);

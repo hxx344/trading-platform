@@ -1,8 +1,8 @@
 import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
-import { parseNativeTicket, type NativePair } from '../../src/native-spread/model.ts';
+import { parseNativeTicket, type NativePair } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
-import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/native-spread/portfolio.ts';
-import { isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../../src/native-spread/symbols.ts';
+import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
+import { isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../../src/live/native-symbols.ts';
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';

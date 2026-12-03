@@ -1,4 +1,3 @@
-import { bindMarketOperations } from './module-capabilities.ts';
 import { fundingRankingCheckpoint } from '../funding-ranking/checkpoint.ts';
 import { rankFunding, type FundingRankingFeed } from '../funding-ranking/rank.ts';
 import { FUNDING_RANKING_OPERATION, type FundingRankingSnapshot } from '../funding-ranking/snapshot.ts';
@@ -25,7 +24,7 @@ export function createFundingRankingData({ feed, directory, now = Date.now, log 
     retained = null;
   }
 
-  return bindMarketOperations('fundingRanking', { call: 'required', close: 'required' }, {
+  return {
     async call(op, input, signal) {
       if (op !== FUNDING_RANKING_OPERATION) throw new MarketError('未知公开行情操作', 404);
       if (input !== null) throw new MarketError('资金费率排行请求字段无效', 400);
@@ -55,5 +54,5 @@ export function createFundingRankingData({ feed, directory, now = Date.now, log 
       return current;
     },
     close() { closed = true; release(); },
-  });
+  };
 }

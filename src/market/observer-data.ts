@@ -2,7 +2,6 @@ import { createNewsFeed, type NewsFeed, type NewsOptions } from '../news/feed.ts
 import { openStatsCooldown } from '../var-screener/cooldown.ts';
 import { createVarScreenerFeed, type VarListingDetail, type VarScreenerFeed, type VarScreenerOptions } from '../var-screener/feed.ts';
 import { filterVarScreenerView } from '../var-screener/view.ts';
-import { bindMarketOperations } from './module-capabilities.ts';
 import { bindObserverCapabilities, observerDescriptors } from './observer-capabilities.ts';
 import { OBSERVER_PROTOCOL, VAR_DIRECTORY_BATCH, validWatchSymbols, type ObserverGroup, type VarDirectoryBatch } from './observer-protocol.ts';
 import { MarketError, type MarketOperations } from './protocol.ts';
@@ -45,7 +44,7 @@ function observerOperations<Feed>(
   let active: { owner: string; collector: Collector<Feed>; end(): void } | undefined;
   let closed = false;
 
-  return bindMarketOperations(group, { call: 'required', stream: 'required', close: 'required' }, {
+  return {
     async call(op, input, signal) {
       signal.throwIfAborted();
       if (op === group + '.capability') {
@@ -90,7 +89,7 @@ function observerOperations<Feed>(
       closed = true;
       active?.end();
     },
-  });
+  };
 }
 
 export function createNewsOperations(options?: NewsOptions): MarketOperations {

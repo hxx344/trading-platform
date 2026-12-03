@@ -24,6 +24,9 @@ test('正常行情装配为各组登记真实读能力及共享的关停能力',
     assert.equal(typeof modules.fundingRanking!.close, 'function');
     assert.equal(typeof modules.monitor!.stream, 'function');
     assert.equal(typeof modules.monitor!.close, 'function');
+    for (const name of ['monitor', 'news', 'varScreener']) {
+      assert.deepEqual(Object.keys(modules[name]!).sort(), ['call', 'close', 'stream']);
+    }
     assert.equal(modules.ondo, modules.crossex);
     assert.equal(typeof modules.crossex!.stream, 'function');
     assert.equal(typeof modules.ondo!.close, 'function');
@@ -49,14 +52,32 @@ test('正常行情装配为各组登记真实读能力及共享的关停能力',
   }
 });
 
-test('行情启动装配拒绝为盘口增加未声明的订阅能力', async () => {
+test('行情宿主拒绝盘口工厂返回的错型回调或多余能力', async t => {
+  const cases = [
+    { field: "call: 'invalid'", error: /market.books 能力绑定无效：call/ },
+    { field: 'stream() {}', error: /market.books 绑定了未声明的能力：stream/ },
+    { field: 'credentials() {}', error: /market.books 绑定了未知能力：credentials/ },
+  ];
+  for (const { field, error } of cases) {
+    await t.test(field, async () => {
+      const { createMarketModules: assemble } = await withBindingOverride<typeof import('../src/market/modules.ts')>(
+        '../src/market/modules.ts', './books.ts', undefined,
+        `export function createBookOperations() { return { ...actual.createBookOperations(), ${field} }; }`,
+      );
+      assert.throws(() => assemble(undefined), error);
+    });
+  }
+});
+
+test('行情宿主拒绝归属 executor 的观察操作组', async () => {
   const { createMarketModules: assemble } = await withBindingOverride<typeof import('../src/market/modules.ts')>(
-    '../src/market/modules.ts', './books.ts', './module-capabilities.ts',
+    '../src/market/modules.ts', './module-capabilities.ts', undefined,
     `export function bindMarketOperations(name, declaration, operations) {
-      return actual.bindMarketOperations(name, declaration, { ...operations, stream() {} });
+      const owner = name === 'news' ? 'executor' : declaration.owner;
+      return actual.bindMarketOperations(name, { ...declaration, owner }, operations);
     }`,
   );
-  assert.throws(() => assemble(undefined), /market.books 绑定了未声明的能力：stream/);
+  assert.throws(() => assemble(undefined), /market.news 归属 executor，不能装配到 market/);
 });
 
 test('DEX 启动在打开数据库前拒绝缺失的令牌摘要能力', async t => {
@@ -84,16 +105,18 @@ test('DEX 启动在打开数据库前拒绝缺失的令牌摘要能力', async t
 });
 
 /** Run the normal entry and domain factory while supplying one invalid binding to the real validator. */
-async function withBindingOverride<Entry>(entryPath: string, factorySpecifier: string, contractSpecifier: string, replacement: string): Promise<Entry> {
+async function withBindingOverride<Entry>(entryPath: string, factorySpecifier: string, contractSpecifier: string | undefined, replacement: string): Promise<Entry> {
   const entry = new URL(entryPath, import.meta.url);
-  const factory = new URL(factorySpecifier, entry);
-  const contract = new URL(contractSpecifier, factory);
-  entry.searchParams.set('binding-test', '1');
-  factory.searchParams.set('binding-test', '1');
+  const parent = contractSpecifier ? new URL(factorySpecifier, entry) : entry;
+  const targetSpecifier = contractSpecifier ?? factorySpecifier;
+  const contract = new URL(targetSpecifier, parent);
+  const nonce = randomUUID();
+  entry.searchParams.set('binding-test', nonce);
+  parent.searchParams.set('binding-test', nonce);
   const source = `export * from ${JSON.stringify(contract.href)};\nimport * as actual from ${JSON.stringify(contract.href)};\n${replacement}`;
   const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
-    if (context.parentURL === entry.href && specifier === factorySpecifier) return { url: factory.href, shortCircuit: true };
-    if (context.parentURL === factory.href && specifier === contractSpecifier) {
+    if (contractSpecifier && context.parentURL === entry.href && specifier === factorySpecifier) return { url: parent.href, shortCircuit: true };
+    if (context.parentURL === parent.href && specifier === targetSpecifier) {
       return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
     }
     return nextResolve(specifier, context);

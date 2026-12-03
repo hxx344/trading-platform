@@ -1,4 +1,4 @@
-import { bindModuleCapabilities, isModuleCallback, type CapabilityDeclaration } from '../module-capabilities.ts';
+import { bindOwnedModuleCapabilities, isModuleCallback, type ModuleHost, type OwnedCapabilityDeclaration } from '../module-capabilities.ts';
 
 const checks = {
   open: isModuleCallback,
@@ -13,23 +13,18 @@ const checks = {
   nativeBases: isModuleCallback,
 };
 
-interface ObserverDescriptor {
-  name: 'news' | 'varScreener';
-  host: 'executor' | 'market';
-  capabilities: CapabilityDeclaration<keyof typeof checks>;
-}
+type ObserverDescriptor = OwnedCapabilityDeclaration<keyof typeof checks> & { name: 'news' | 'varScreener' };
 
 export const observerDescriptors = {
-  newsMarket: { name: 'news', host: 'market', capabilities: { open: 'required', flash: 'required', moves: 'required' } },
-  varMarket: { name: 'varScreener', host: 'market', capabilities: { open: 'required', view: 'required', watch: 'required', directory: 'required' } },
-  newsExecutor: { name: 'news', host: 'executor', capabilities: { flash: 'required', moves: 'required', run: 'required', beginStop: 'required' } },
+  newsMarket: { name: 'news', owner: 'market', capabilities: { open: 'required', flash: 'required', moves: 'required' } },
+  varMarket: { name: 'varScreener', owner: 'market', capabilities: { open: 'required', view: 'required', watch: 'required', directory: 'required' } },
+  newsExecutor: { name: 'news', owner: 'executor', capabilities: { flash: 'required', moves: 'required', run: 'required', beginStop: 'required' } },
   varExecutor: {
-    name: 'varScreener', host: 'executor',
+    name: 'varScreener', owner: 'executor',
     capabilities: { view: 'required', watch: 'required', listingDetail: 'required', nativeBases: 'required', run: 'required', beginStop: 'required' },
   },
 } as const satisfies Record<string, ObserverDescriptor>;
 
-export function bindObserverCapabilities<T extends object>(host: string, descriptor: ObserverDescriptor, bindings: T): T {
-  if (host !== descriptor.host) throw new Error(descriptor.name + ' 不能装配到 ' + host);
-  return bindModuleCapabilities(host + '/' + descriptor.name, checks, descriptor.capabilities, bindings);
+export function bindObserverCapabilities<T extends object>(host: ModuleHost, descriptor: ObserverDescriptor, bindings: T): T {
+  return bindOwnedModuleCapabilities(host, host + '/' + descriptor.name, checks, descriptor, bindings);
 }

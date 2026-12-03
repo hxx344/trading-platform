@@ -1,4 +1,3 @@
-import { bindMarketOperations } from './module-capabilities.ts';
 import { randomUUID } from 'node:crypto';
 import type { MarketOperations } from './protocol.ts';
 import { checkIdentity, depthLimit, fields, ondoName, packBook, timestamp } from './venue-protocol.ts';
@@ -93,7 +92,7 @@ export function createVenueFeeds(readers: VenueReaders = {}): Required<MarketOpe
     }
     throw new Error('未知公开行情操作');
   }
-  return bindMarketOperations('venues', { call: 'required', stream: 'required', close: 'required' }, {
+  return {
     async call(op, input, signal) {
       const active = anySignal([signal, stopped.signal]);
       active.throwIfAborted();
@@ -153,5 +152,5 @@ export function createVenueFeeds(readers: VenueReaders = {}): Required<MarketOpe
       for (const stop of subscriptions) stop();
       terminal.close(); ondo.close();
     },
-  });
+  };
 }

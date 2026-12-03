@@ -1,6 +1,5 @@
-import { bindMarketOperations } from './module-capabilities.ts';
 // Public Monitor operations. This process owns the venue sockets, abortable network reads, catalogs, rate limits and pagination.
-import type { MarketOperations } from './ipc.ts';
+import type { MarketOperations } from './protocol.ts';
 import { createChainArbMarket } from '../chain-arb/read.ts';
 import { isDepositVenue } from '../chain-arb/model.ts';
 import { assertOkxDirectory } from '../chain-arb/okx-network.ts';
@@ -208,7 +207,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       default: throw new Error('未知公开行情操作');
     }
   }
-  const operations = bindMarketOperations('monitor', { call: 'required', stream: 'required', close: 'required' }, {
+  const operations: Required<MarketOperations> = {
     async call(op, input, signal) {
       const life = anySignal([signal, stopped.signal]); life.throwIfAborted();
       const result = await marketRead(() => read(op, input, life));
@@ -234,7 +233,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       for (const end of subscriptions) end();
       exchanges.stop(); feed.close();
     },
-  });
+  };
   return {
     ...operations,
     fundingFeed: { read: feed.fundingView, retain: () => feed.subscribe(() => {}) },

@@ -33,6 +33,17 @@ function readPending(domain: Domain, allowMemory: boolean): string {
   try {
     const stored = sessionStorage.getItem(address) ?? '[]';
     if (volatileScopes.has(address) && remembered !== undefined) return remembered;
+    if (remembered !== undefined && remembered !== stored) {
+      const entries = parsePendingTradeRequests(stored);
+      const storedIds = new Set(entries.map(entry => entry.requestId));
+      const missing = parsePendingTradeRequests(remembered).filter(item => !storedIds.has(item.requestId));
+      if (missing.length) {
+        const combined = JSON.stringify([...entries, ...missing.map(item => ({ ...item, volatile: true }))]);
+        pendingInPage.set(address, combined);
+        volatileScopes.add(address);
+        return combined;
+      }
+    }
     pendingInPage.set(address, stored);
     return stored;
   } catch (error) {
@@ -132,7 +143,9 @@ export async function submitDomainTrade<T>(
   };
   const outstanding = (records: PendingDomainRequest[]) => records.find(item => item.operation === operation
     && (!item.retained || (!stop && !preview)) && (!stop || item.stopTarget === stop.target));
-  const original = outstanding(read());
+  const records = read();
+  const samePreview = preview ? records.find(item => item.operation === operation && item.previewId === preview.id) : undefined;
+  const original = samePreview ?? outstanding(records);
   if (original) {
     const state = await resolveOriginal(domain, original);
     if (state === 'accepted') return { state: 'recovered', requestId: original.requestId };

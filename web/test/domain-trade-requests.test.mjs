@@ -38,6 +38,7 @@ function fixture(t) {
     setReply: fn => { reply = fn; },
     setResolution: fn => { resolution = fn; },
     blockStorage: () => { blocked = true; },
+    clearStorage: () => values.clear(),
     pending: domain => parsePendingTradeRequests(pendingTradeRequests(domain)),
   };
 }
@@ -50,7 +51,7 @@ test('有范围的停发收到空应答后保留原号，再次停发需读同�
       current: async () => { steps.push('read same target'); return true; },
       confirm: async id => { steps.push(id); return true; } },
   });
-  await assert.rejects(request(), /应答缺少可核对的操作结果/);
+  await assert.rejects(request(), /仍在核对原请求/);
   const old = f.posts[0].requestId;
   assert.deepEqual(steps, []);
   assert.deepEqual(f.pending('mev').map(item => item.requestId), [old]);
@@ -77,6 +78,18 @@ test('残缺 JSON 只凭匹配域、操作和原号的权威答复确认受理',
   assert.deepEqual(await start(), { state: 'recovered', requestId: old });
   assert.equal(f.posts.length, 1);
   assert.deepEqual(f.pending('options'), []);
+});
+
+test('当前页的会话存储被清空后仍核对已知原号，未知增险请求不重发', async t => {
+  const f = fixture(t);
+  const start = () => submitDomainTrade('options', 'task-start', f.send, { accepts: () => false });
+  await assert.rejects(start(), /仍在核对原请求/);
+  const old = f.posts[0].requestId;
+  f.clearStorage();
+  await assert.rejects(start(), new RegExp(old));
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.reads.at(-1).requestId, old);
+  assert.deepEqual(f.pending('options'), [{ operation: 'task-start', requestId: old, volatile: true }]);
 });
 
 test('存储封锁时只允许有范围的减险操作，确认期间目标变化时不再发送', async t => {
@@ -117,4 +130,6 @@ test('GTX 未决编号保留，新预览必须不同、当前目标经重新核�
   assert.equal(f.posts.length, 2);
   assert.notEqual(f.posts[1].requestId, old);
   assert.equal(f.pending('aster-gtx')[0].requestId, old);
+  await assert.rejects(open('expired'), new RegExp(old));
+  assert.equal(f.posts.length, 2);
 });

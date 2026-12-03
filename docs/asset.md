@@ -387,7 +387,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - **实现**：境界表与计算在不依赖 DOM 的 `web/src/asset-cultivation.ts`，测试 `test/asset-cultivation.test.ts`；页面在 `AssetPage.tsx` 的 `Overview` 汇总格之后渲染，进度条用原生 `<progress>`（CSP 不允许 `style=`），样式写在 `asset.css` 末尾《修为境界》。工作台没有对应页面。
 - **回滚**：回到 v0.119.0，无需迁移。
 
-## Variational 复用共享会话（v0.163.0，R3，回滚版本 v0.162.1）
+## Variational 复用共享会话（v0.163.1，R3，回滚版本 v0.162.1）
 
 2026-12-03 用户决定：资产账本中的 Variational（Var）直接复用全局共享的 `variationalSession`（`monitor-variational-session.json`，与原油行情监控、DEX 价差及原生跨所共用同一份本机 0600 会话，支持 `vr-ll-token` 自动续期），统一在一处填写与续期。
 

@@ -4,7 +4,7 @@
 // left alone, logged, and shown on the form until the page saves a new token over it. Errors are ContractErrors for the
 // HTTP layer; a save is logged with its revision and declared expiry, never the token.
 // M-3d-2: the file may also be replaced by the workbench import (src/monitor/variational-import-writer.ts); each use of the
-// token and each status read compares the file's identity (device, inode, mtime, size) and re-reads it once it changed; a
+// token and each status read compares the file's identity (device, inode, mode, mtime, size) and re-reads it once it changed; a
 // token taken on this way gets a revision above any this process used.
 import { readFileSync, statSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
@@ -103,8 +103,8 @@ export function readVariationalSessionFile(file: string): { state: Saved; proble
   }
 }
 
-type BigStat = { dev: bigint; ino: bigint; mtimeNs: bigint; size: bigint };
-const stamp = (stat: BigStat): string => `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.size}`;
+type BigStat = { dev: bigint; ino: bigint; mode: bigint; mtimeNs: bigint; size: bigint };
+const stamp = (stat: BigStat): string => `${stat.dev}:${stat.ino}:${stat.mode}:${stat.mtimeNs}:${stat.size}`;
 /** The file's identity: a rename over it (the import, a save) changes the inode; '' when it cannot be looked at. */
 export function variationalFileIdentity(file: string): string {
   try { return stamp(statSync(file, { bigint: true })); } catch { return ''; }

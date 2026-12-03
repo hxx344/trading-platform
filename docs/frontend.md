@@ -35,7 +35,7 @@
 
 | 工作区 | 页面 | 地址 | 何时显示 | 本文小节 |
 | --- | --- | --- | --- | --- |
-| 总览与资产 | 资产 | `#/asset` | 已配置资产账本，账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.0，R3，回滚版本 v0.162.1）》 |
+| 总览与资产 | 资产 | `#/asset` | 已配置资产账本，账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）》 |
 | 总览与资产 | 持仓 | `#/positions` | 同资产 | 《持仓页与成交标记（Asset A-5）》 |
 | 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控 | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
 | 市场与机会 | 快讯 | `#/news` | 已启用快讯，后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
@@ -1043,7 +1043,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `VarLighterDetail.tsx`（`#/varlighter/detail/<配对>`）：当存在对应 Binance 美股永续与 Entropy IO 配对时，经 `data.scalpBacktestKey` 直接挂载并提交 `binance:<SYM>|entropy:<IO>` 单边剥头皮回测。
 - **浏览器验收**：在本地替身服务 `node scripts/dev-varlighter.ts --port 4733` 于 `1280×900` 与 `390×844` 双视口实测 `#/varlighter/ready`、`#/varlighter/scalp`、`#/varlighter/accounts`、`#/varlighter/detail/lighter:NVDA|entropy:NVDA` 与 `#/varlighter/order-bench`：4 张凭据卡片 2×2 排布正常、`entropy-cost` 账户筛选（8→5→3→8 行）及 `byAccount` 汇总无误、`#/varlighter/scalp` 展示 `手动分账（disabled）` 与 `Binance WS 已连（5/5）`、候选仅含 5 个 Binance 美股永续配对（含预览用 `GOLD` 演示非 growth 10× 费率）且预设联动正常、`#/varlighter/accounts` `Entropy 剥头皮` 筛选曲线与卡片正常、`#/varlighter/detail` 触发 `binance:NVDAUSDT|entropy:NVDA` 回测正常返回；全程 `0` 控制台/页面报错、`0` 业务接口报错（仅 dev 未挂载 `/api/host` `/api/read-token` `/api/update` 预期 404）、`0` 页面横向溢出。详情与审查记录见 [dexspread.md](dexspread.md) 第 49 节与 [2026-12-03-dexspread-binance-scalp-account.md](reviews/2026-12-03-dexspread-binance-scalp-account.md)。
 
-## 资产页：Variational 复用共享会话表单（v0.163.0，R3，回滚版本 v0.162.1）
+## 资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）
 
 - **连接页集成（`AssetConnections.tsx` / `AssetPage.tsx` / `monitor-variational.ts` / `MonitorVariationalSession.tsx` / `read-view-client.ts` / `styles.css`）**：
   - 资产页「交易所连接」中的 Variational 卡片改为展示与原油监控、DEX 价差及原生跨所共用的共享会话状态，点击「配置共享会话 / 管理共享会话」后在顶部面板原位展开复用的 `VariationalSessionForm`（`endpoints={ASSET_VAR_SESSION_ENDPOINTS}`、`allowRemove={true}`），支持粘贴 `vr-token` 与可选 `vr-ll-token`、立即续期与移除。

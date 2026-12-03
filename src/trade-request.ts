@@ -60,5 +60,9 @@ export function tradeRequestResolution(value: unknown): TradeRequestResolution {
   const publicReceipt = { acceptedAt, reference: { kind: reference.kind, id: reference.id } };
   if (result?.state === 'unavailable') return { state: 'accepted', receipt: publicReceipt, result: unavailable };
   if (result?.state !== 'available' || !Object.hasOwn(result, 'value') || result.value === undefined) return unavailable;
-  return { state: 'accepted', receipt: publicReceipt, result: { state: 'available', value: result.value } };
+  try {
+    const json = JSON.stringify(result.value);
+    if (json !== undefined) return { state: 'accepted', receipt: publicReceipt, result: { state: 'available', value: JSON.parse(json) } };
+  } catch { /* The receipt remains valid even when its business projection cannot be serialized. */ }
+  return { state: 'accepted', receipt: publicReceipt, result: unavailable };
 }

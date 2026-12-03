@@ -107,3 +107,18 @@ test('v1 查询过滤响应内部字段，缺少可信回执的响应一律暂�
     result: { state: 'available', value: { status: 'running' } },
   } });
 });
+
+test('v1 保留可信的受理回执，无法序列化的业务投影暂不可读', async () => {
+  const receipt = { acceptedAt: 42, reference: { kind: 'job', id: 'job-1' } };
+  const loop: { self?: unknown } = {};
+  loop.self = loop;
+  for (const value of [Symbol('value'), () => true, 1n, loop]) {
+    const { handle } = tradeRequestStatusHttp({ execution: { operations: ['confirm'], read: () => ({
+      state: 'accepted', receipt, result: { state: 'available', value },
+    }) } }).routes[0]!;
+    assert.deepEqual(await handle(request(query)), { status: 200, body: {
+      version: 1, domain: 'execution', operation: 'confirm', requestId,
+      state: 'accepted', receipt, result: { state: 'unavailable' },
+    } });
+  }
+});

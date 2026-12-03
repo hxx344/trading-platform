@@ -45,7 +45,7 @@ function setup({ previewId = 'prev-1', confirmAnswer = true } = {}) {
     setAlive: value => { alive = value; },
     state: () => ({ busy, currentId, unanswered, message }),
     options: (overrides = {}) => ({
-      previewId, expiresAt: Date.now() + 60_000,
+      previewId,
       confirmText: '确认发送测试单', confirmTitle: '确认实盘执行',
       dialog, slot: 'oil-confirm', label: '原油确认', operation: 'confirm', tracker: first,
       isBusy: () => busy, setBusy: next => { busy = next; }, currentPreviewId: () => currentId,
@@ -236,9 +236,6 @@ test('同一预览的未知结果只查原号，明确核对后可发送新的�
     previewId: 'prev-2', operation: 'confirm-four-leg', tracker: s.tracker(),
     formatAccepted: acceptedFourLegText, onAccepted: result => s.jobs.push(...result.jobs),
   };
-  await executeOrderConfirm(s.options({ ...four, expiresAt: Date.now() - 1, send: lost }));
-  assert.deepEqual(sends, [id(1)]);
-  assert.match(s.state().message.text, /新预览已到期/);
   await executeOrderConfirm(s.options({ ...four, send: async number => {
     sends.push(number);
     return { accepted: true, group: 'group-new', jobs: [{ id: 'job-one' }, { id: 'job-two' }] };
@@ -403,8 +400,6 @@ test('无目标过渡记录须返回取得另一份预览并明确复核，原�
   s.setPreview('prev-2');
   const confirmNew = { ...s.dialog, confirm: async () => false };
   await executeOrderConfirm(s.options({ previewId: 'prev-2', dialog: confirmNew, send }));
-  await executeOrderConfirm(s.options({ previewId: 'prev-2', expiresAt: Date.now() - 1, send }));
-  assert.match(s.state().message.text, /新预览已到期/);
   await executeOrderConfirm(s.options({
     previewId: 'prev-2', send,
     dialog: { ...s.dialog, async confirm() { s.setPreview('prev-3'); return true; } },
@@ -636,4 +631,60 @@ test('语义不可能的确认成功正文由页面按原号核对', async () =>
     assert.deepEqual(s.jobs, []);
     assert.equal(s.first.snapshot(), null);
   }
+});
+
+test('浏览器时钟快 30 秒时，执行器仍有效的预览可以正常确认及二次授权', async t => {
+  const executorNow = Date.UTC(2026, 11, 4);
+  const serverPreview = { expiresAt: executorNow + 10_000 };
+  t.mock.method(Date, 'now', () => executorNow + 30_000);
+  assert.ok(Date.now() > serverPreview.expiresAt);
+
+  const initial = setup();
+  await executeOrderConfirm(initial.options(serverPreview));
+  assert.equal(initial.confirms[0].opts.confirmLabel, '确定发送');
+  assert.equal(initial.jobs.length, 1);
+  assert.equal(initial.state().message.tone, 'ok');
+
+  const replacement = setup(), sends = [];
+  const original = { ...transition, target: 'prev-old' };
+  replacement.seed(original);
+  await executeOrderConfirm(replacement.options({
+    ...serverPreview,
+    operation: 'confirm-four-leg',
+    formatAccepted: acceptedFourLegText,
+    onAccepted: result => replacement.jobs.push(...result.jobs),
+    send: async requestId => {
+      sends.push(requestId);
+      return { accepted: true, group: 'group', jobs: [{ id: 'first' }, { id: 'second' }] };
+    },
+  }));
+  assert.equal(replacement.confirms[0].opts.confirmLabel, '已核对，发送新预览');
+  assert.deepEqual(sends, [id(1)]);
+  assert.deepEqual(replacement.reads.map(read => read.requestId), [original.requestId]);
+  assert.deepEqual(replacement.persisted(), [{ ...original, retained: true }]);
+  assert.equal(replacement.jobs.length, 2);
+});
+
+test('执行器拒绝已过期的新预览，原号核对暂不可读时保留两笔编号', async () => {
+  const s = setup(), sends = [];
+  const original = { ...transition, target: 'prev-old' };
+  s.seed(original);
+  const send = async requestId => {
+    sends.push(requestId);
+    s.resolve({ state: 'unavailable' });
+    throw new ApiError('预览已过期', 409, 'preview_invalid');
+  };
+  await executeOrderConfirm(s.options({ send }));
+  assert.equal(s.state().unanswered, 'prev-1');
+  assert.match(s.state().message.text, new RegExp(id(1)));
+  assert.deepEqual(s.persisted().map(record => [record.requestId, !!record.retained]), [[id(90), true], [id(1), false]]);
+
+  s.resolve({ state: 'rejected', code: 'precondition_failed' });
+  await executeOrderConfirm(s.options({ send }));
+  assert.deepEqual(sends, [id(1)]);
+  assert.deepEqual(s.reads.map(read => read.requestId), [id(90), id(1), id(1)]);
+  assert.equal(s.confirms.length, 1);
+  assert.equal(s.state().currentId, undefined);
+  assert.match(s.state().message.text, /已核实原请求被拒绝/);
+  assert.deepEqual(s.persisted(), [{ ...original, retained: true }]);
 });

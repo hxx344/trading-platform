@@ -363,7 +363,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
   async function runConfirm(current: OilPreview | FourLegPreview<OilFourLegIntent>): Promise<void> {
     if (isFourLegPreview<OilFourLegIntent>(current)) {
       await executeOrderConfirm({
-        previewId: current.id, expiresAt: current.expiresAt,
+        previewId: current.id,
         confirmText: `实盘执行：${describeFourLeg(current.intent)}，每腿 ${current.barrels ?? '?'} 桶，名义金额约 ${current.notional} USDT（四腿合计），${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
         confirmTitle: '确认四腿实盘执行',
         dialog, slot: 'oil-confirm', label: '原油四腿确认', operation: 'confirm-four-leg', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
@@ -375,7 +375,7 @@ function OrderForm({ state, onAccepted }: { state: OilState; onAccepted: (job: O
       return;
     }
     await executeOrderConfirm({
-      previewId: current.id, expiresAt: current.expiresAt,
+      previewId: current.id,
       confirmText: `实盘执行：${describeIntent(current.intent as OilIntent)}，每腿 ${current.barrels ?? '?'} 桶，名义金额约 ${current.notional} USDT，${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
       confirmTitle: '确认实盘执行',
       dialog, slot: 'oil-confirm', label: '原油双腿确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,

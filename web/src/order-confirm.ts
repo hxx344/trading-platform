@@ -38,7 +38,6 @@ export const acceptedFourLegText = (result: { accepted: boolean; duplicate?: boo
 
 export interface OrderConfirmOptions<R> {
   previewId: string;
-  expiresAt: number;
   confirmText: string;
   confirmTitle: string;
   dialog: DialogConfirmGuard;
@@ -59,10 +58,10 @@ export interface OrderConfirmOptions<R> {
 
 const previewsToRenew = new WeakMap<NonNullable<OrderConfirmOptions<unknown>['tracker']>, Map<string, { requestId: string; previewId: string }>>();
 
-/** 弹窗确认并按 previewId 发送幂等确认请求；未知结果保留 requestId 与 unanswered 状态。 */
+/** 按 previewId 确认并保留未核实的原请求。预览时限由执行器在确认事务内判定。 */
 export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): Promise<void> {
   const {
-    previewId, expiresAt, confirmText, confirmTitle, dialog, slot, label, operation, tracker = tradeRequests, isBusy, setBusy,
+    previewId, confirmText, confirmTitle, dialog, slot, label, operation, tracker = tradeRequests, isBusy, setBusy,
     currentPreviewId, send, formatAccepted, onAccepted, clearPreview, setUnanswered, setMessage,
   } = options;
   if (isBusy()) return;
@@ -72,7 +71,6 @@ export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): P
     const recovering = tracker.has(slot, scope);
     if (!recovering && !await dialog.confirm(confirmText, { title: confirmTitle, confirmLabel: '确定发送', tone: 'danger' })) return;
     if (!dialog.isAlive() || isBusy() || currentPreviewId() !== previewId) return;
-    if (!recovering && Date.now() >= expiresAt) throw new Error('预览已到期，请重新预览。');
     ownsBusy = true;
     setBusy(true);
     setMessage({ tone: 'muted', text: recovering ? '正在核对原请求…' : '发送中…' });
@@ -95,7 +93,6 @@ export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): P
         }
         const text = '原请求 ' + original.requestId + ' 仍待核对。请先查看任务与交易所持仓，确认仍要执行这份新预览。原编号会保留供查询。\n' + confirmText;
         if (!await dialog.confirm(text, { title: confirmTitle, confirmLabel: '已核对，发送新预览', tone: 'danger' })) return false;
-        if (Date.now() >= expiresAt) throw new Error('新预览已到期，请重新预览。原请求编号仍可查询。');
         return dialog.isAlive() && currentPreviewId() === previewId;
       },
     });

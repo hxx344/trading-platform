@@ -192,7 +192,7 @@ function OrderForm({ state, onAccepted }: { state: GoldOilState; onAccepted: (jo
   async function runConfirm(current: GoldOilPreview): Promise<void> {
     const sizes = current.legs.map(leg => `${name(leg.symbol)} ${leg.quantity}`).join('、');
     await executeOrderConfirm({
-      previewId: current.id, expiresAt: current.expiresAt,
+      previewId: current.id,
       confirmText: `实盘执行：${describeGoldOilIntent(current.intent)}，${sizes}，名义金额约 ${current.notional} USDT，${Math.round(current.intent.timeoutMs / 1000)} 秒内完成。确定发送到交易所？`,
       confirmTitle: '确认实盘执行',
       dialog, slot: 'goldoil-confirm', label: '金油双腿确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,

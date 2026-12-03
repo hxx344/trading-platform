@@ -678,9 +678,18 @@ test('HTTP v1：ASTER 过期划转参数持久拒绝原号，载入新值后可�
   assert.deepEqual(await (await status(body.requestId)).json(), verdict);
 }));
 
-test('HTTP v1：两腿及四腿确认的明确预览拒绝可按原号核对，跨会话和错误操作不可见', () => withServer(async (base, cookie, h) => {
-  for (const [operation, path] of [['confirm', '/api/confirm'], ['confirm-four-leg', '/api/four-leg/confirm']] as const) {
-    const body = { previewId: randomUUID(), requestId: randomUUID(), confirmLive: true };
+test('HTTP v1：两腿及四腿预览过期的明确拒绝可按原号核对，跨会话和错误操作不可见', () => withServer(async (base, cookie, h) => {
+  const cases = [
+    { operation: 'confirm', path: '/api/confirm', preview: '/api/preview', intent: openIntent() },
+    { operation: 'confirm-four-leg', path: '/api/four-leg/confirm', preview: '/api/four-leg/preview', intent: fourLegOpenIntent() },
+  ] as const;
+  for (const { operation, path, preview, intent } of cases) {
+    const reply = await post(base, preview, intent, { cookie });
+    assert.equal(reply.status, 200);
+    const plan = await jsonAs<{ id: string; expiresAt: number }>(reply);
+    assert.ok(plan.expiresAt > h.clock.now);
+    h.advance(plan.expiresAt - h.clock.now);
+    const body = { previewId: plan.id, requestId: randomUUID(), confirmLive: true };
     const refused = await post(base, path, body, { cookie });
     assert.equal(refused.status, 409);
     assert.equal((await jsonAs<{ code: string }>(refused)).code, 'preview_invalid');

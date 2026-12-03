@@ -184,7 +184,7 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
 
   async function runConfirm(current: HynixRebalancePreview): Promise<void> {
     await executeOrderConfirm({
-      previewId: current.id, expiresAt: current.expiresAt,
+      previewId: current.id,
       confirmText: rebalanceConfirmText(current),
       confirmTitle: '确认名义平衡下单',
       dialog, slot: 'hynix-balance-confirm', label: '海力士名义平衡确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,

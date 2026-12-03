@@ -1,5 +1,6 @@
+import { UUID, isVersionedExecutionRequestId } from '../../src/contracts.ts';
 import {
-  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestResolution,
+  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestIdForDomain, tradeRequestResolution, usesExecutionRequestIds,
   type TradeRequestDomain, type TradeRequestRejectionCode, type TradeRequestResolution,
 } from '../../src/trade-request.ts';
 import { api } from './api.ts';
@@ -18,7 +19,6 @@ type RequestScope = Omit<PendingTradeRequest, 'requestId' | 'retained'>;
 type TrackedAnswer<T> = { state: 'submitted'; value: T } | { state: 'recovered'; request: PendingTradeRequest; acceptance: KnownAcceptance };
 
 const STORAGE_KEY = 'trading-platform:trade-requests:v1';
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Read only, including during recovery. A bad reply or a different version leaves the request unresolved. */
 export async function readTradeRequest(domain: TradeRequestDomain, operation: string, requestId: string, signal?: AbortSignal): Promise<TradeRequestResolution> {
@@ -35,7 +35,8 @@ export function pendingTradeRequests(raw: string | null): PendingTradeRequest[] 
   const records = JSON.parse(raw) as PendingTradeRequest[];
   if (!Array.isArray(records) || records.some(record => !record || typeof record.slot !== 'string' ||
     !TRADE_REQUEST_DOMAINS.includes(record.domain) || typeof record.operation !== 'string' ||
-    typeof record.label !== 'string' || typeof record.requestId !== 'string' || record.requestId.length !== 36 || !UUID.test(record.requestId) ||
+    typeof record.label !== 'string' || typeof record.requestId !== 'string' ||
+    (!UUID.test(record.requestId) && !(usesExecutionRequestIds(record.domain) && isVersionedExecutionRequestId(record.requestId))) ||
     (record.target !== undefined && typeof record.target !== 'string') || (record.retained !== undefined && record.retained !== true))) {
     throw new Error('无法读取本地交易请求，请先核对原操作。');
   }
@@ -227,7 +228,7 @@ export function createTradeRequestTracker({
         }
       }
       if (acceptance) {
-        if (opts.continueTransferCheck && keepChecking(prior, acceptance)) return dispatch(prior, send);
+        if (opts.continueTransferCheck && keepChecking(prior, acceptance) && isVersionedExecutionRequestId(prior.requestId)) return dispatch(prior, send);
         return { state: 'recovered', request: prior, acceptance };
       }
     } else {
@@ -235,7 +236,7 @@ export function createTradeRequestTracker({
       if (!current.readable && !opts.allowUnstoredStop) throw unreadable();
     }
 
-    const record = { ...scope, requestId: makeId() };
+    const record = { ...scope, requestId: tradeRequestIdForDomain(scope.domain, makeId()) };
     const retain = (item: PendingTradeRequest): PendingTradeRequest =>
       prior?.requestId === item.requestId ? { ...item, retained: true } : item;
     try {

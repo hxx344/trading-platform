@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
 import {
-  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
+  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, isExecutionRequestId, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
 } from '../contracts.ts';
 import {
@@ -1151,7 +1151,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const publicFourLegPreview = (value: FourLegPreview) => ({ ...value, parts: value.parts.map(publicPreview) });
 
   function requestStop(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
-    if (!UUID.test(requestId)) reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) reject('request_id', '请求编号无效');
     const kind = 'stop', payload = digest({ kind, jobId });
     const command = { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() };
     return applyStopCommand(db, write, command, () => {
@@ -1168,7 +1168,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   /** A person has handled an attention job's exposure outside the executor; only then are its symbols free again. */
   function acknowledge(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
-    if (!UUID.test(requestId)) reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) reject('request_id', '请求编号无效');
     const kind = 'acknowledge', payload = digest({ kind, jobId });
     return write(() => {
       if (replayedCommand(db, requestId, kind, payload, session)) return jobView(jobId);
@@ -1200,7 +1200,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   function resolvedBy(jobId: string, reason: string): void { const job = readJob(jobId); job.reason = reason; saveJob(job); }
   const manualId = (input: Record<string, unknown>) => {
     const jobId = text(input.jobId, '任务编号', UUID);
-    if (typeof input.requestId !== 'string' || !UUID.test(input.requestId)) reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(input.requestId)) reject('request_id', '请求编号无效');
     return { jobId, requestId: input.requestId as string };
   };
 

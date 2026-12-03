@@ -4,6 +4,7 @@
 import { decimal, cmp } from './decimal.ts';
 import { isNativeSymbol, NATIVE_SYMBOLS } from './live/native-symbols.ts';
 import type { NativeTicket } from './native-contracts.ts';
+import { EXECUTION_REQUEST_ID_PREFIX } from './trade-request.ts';
 
 export class ContractError extends Error {
   readonly status: number;
@@ -85,6 +86,10 @@ export function decimalField(value: unknown, name: string, sign: 'positive' | 'n
   try { return decimal(value, sign); } catch { return reject('invalid_decimal', `${name}必须是${sign === 'positive' ? '正的' : sign === 'nonnegative' ? '非负的' : ''}十进制字符串`); }
 }
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isVersionedExecutionRequestId = (value: unknown): value is string =>
+  typeof value === 'string' && value.startsWith(EXECUTION_REQUEST_ID_PREFIX) && UUID.test(value.slice(EXECUTION_REQUEST_ID_PREFIX.length));
+export const isExecutionRequestId = (value: unknown): value is string =>
+  (typeof value === 'string' && UUID.test(value)) || isVersionedExecutionRequestId(value);
 
 /**
  * An account is the venue's real principal; a credential version is only a
@@ -405,7 +410,9 @@ export interface Confirm { previewId: string; requestId: string; confirmLive: tr
 export function parseConfirm(value: unknown): Confirm {
   const raw = exactKeys(value, ['previewId', 'requestId', 'confirmLive']);
   if (raw.confirmLive !== true) reject('confirm_required', '请从有效预览明确确认执行');
-  return { previewId: text(raw.previewId, '预览编号', UUID), requestId: text(raw.requestId, '请求编号', UUID), confirmLive: true };
+  const previewId = text(raw.previewId, '预览编号', UUID);
+  if (!isExecutionRequestId(raw.requestId)) return reject('invalid_value', '请求编号无效');
+  return { previewId, requestId: raw.requestId, confirmLive: true };
 }
 
 /**

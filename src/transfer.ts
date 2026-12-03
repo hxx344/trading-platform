@@ -8,11 +8,11 @@ import { performance } from 'node:perf_hooks';
 import type { DatabaseSync } from 'node:sqlite';
 import { cmp, floorToStep, fromUnits, min, sub, units } from './decimal.ts';
 import {
-  ContractError, PAIR_ID, TRANSFER_ASSET, TRANSFER_CONFIG_KEYS, TRANSFER_UNIT, UUID, exactKeys, parseSubAccountList, parseTransferBalance, parseTransferConfig, parseTransferHistory, parseTransferPair, pageCursor, reject, text,
+  ContractError, PAIR_ID, TRANSFER_ASSET, TRANSFER_CONFIG_KEYS, TRANSFER_UNIT, UUID, exactKeys, isExecutionRequestId, parseSubAccountList, parseTransferBalance, parseTransferConfig, parseTransferHistory, parseTransferPair, pageCursor, reject, text,
   type PageCursor, type PairSide, type TransferBalance, type TransferConfig, type TransferPairInput, type TransferReceipt,
 } from './contracts.ts';
 import { VenueError, parseTransferAck, type TransferAck, type TransferConnector } from './connector.ts';
-import { applyStopCommand, commandDigest, recordCommand, recordCommandRefusal, replayedCommand } from './legs/command-receipts.ts';
+import { applyStopCommand, commandDigest, recordCommand, recordCommandRefusal, replayedCommand, verifyNativeNumber } from './legs/command-receipts.ts';
 
 /**
  * prepared: persisted, transport not called. sending: transport may have been called.
@@ -744,7 +744,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     const raw = exactKeys(input, ['pairId', 'enabled', 'requestId'], ['expectedPair']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId, enabled = raw.enabled;
     if (typeof enabled !== 'boolean') return reject('invalid_value', '启用标记无效');
-    if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) return reject('request_id', '请求编号无效');
     const expectedPair = expectedAsterPair(raw.expectedPair);
     const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled, expectedPair });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
@@ -769,7 +769,10 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     const pair = write(() => {
       const existing = replayedCommand(db, requestId, kind, payload, session);
       const current = requireTarget(!!existing);
-      if (existing) return current;
+      if (existing) {
+        if (current.switchRequest?.id === requestId && current.switchRequest.checking) verifyNativeNumber(db, requestId);
+        return current;
+      }
       recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(current) });
       current.switchRequest = { id: requestId, checking: true };
       savePair(current);
@@ -785,6 +788,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
       if (current.identity !== pair.identity) reject('pair_changed', '配对账户已变化，请重新启用', 409);
       if (current.switchRequest?.id !== requestId) return reject('pair_switch_changed', '配对开关已有更新的操作，本次启用已取消', 409);
       if (!current.switchRequest.checking) return pairView(current);
+      verifyNativeNumber(db, requestId);
       current.switchRequest.checking = false;
       const switchedOn = !current.enabled;
       current.enabled = true;
@@ -806,7 +810,7 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
   function setConfig(input: unknown, session: string): ReturnType<typeof pairView> {
     const raw = exactKeys(input, ['pairId', 'requestId', 'expected', 'config'], ['expectedPair']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
-    if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) return reject('request_id', '请求编号无效');
     const config = parseTransferConfig(raw.config, { strict: true });
     const expected = canonicalConfig(exactKeys(raw.expected, TRANSFER_CONFIG_KEYS));
     const expectedPair = expectedAsterPair(raw.expectedPair);

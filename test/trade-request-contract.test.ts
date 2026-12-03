@@ -143,7 +143,7 @@ test('v1 写入只解析已登记原路径，动态匹配要求整个路径', ()
     writePaths: ['/api/confirm', /\/api\/jobs\/[a-f0-9]+\/stop/] as const,
   } };
   for (const path of ['/api/confirm', '/api/jobs/aaa/stop'] as const) {
-    assert.equal(tradeRequestWriteTarget(tradeRequestWritePath(path), readers), path);
+    assert.deepEqual(tradeRequestWriteTarget(tradeRequestWritePath(path), readers), { original: path, domain: 'execution' });
     assert.equal(tradeRequestWriteTarget(path, readers), undefined);
   }
   for (const path of ['/api/session/logout', '/api/jobs/aaa/stop/extra', '/api/proxy/api/jobs/aaa/stop'] as const) {

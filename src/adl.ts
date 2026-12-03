@@ -11,7 +11,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { DatabaseSync } from 'node:sqlite';
 import { cmp, floorToStep, fromUnits, isZero, min, sub, add, units } from './decimal.ts';
-import { ContractError, PAIR_ID, UUID, exactKeys, pageCursor, reject, text, type PageCursor, type PairSide } from './contracts.ts';
+import { ContractError, PAIR_ID, UUID, exactKeys, isExecutionRequestId, pageCursor, reject, text, type PageCursor, type PairSide } from './contracts.ts';
 import { VenueError } from './connector.ts';
 import {
   DEFAULT_ADL_CONFIG, DIRECTION_NAMES, HEDGE_TOLERANCE_BPS, TERMINAL_ADL_ORDER, evidenceDirection, hedgeGap, parseAdlAccount, parseAdlConfig, parseAdlEvidence, parseAdlOrderReport, parseAdlRule,
@@ -973,7 +973,7 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
   function setConfig(input: unknown, session: string) {
     const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional'], ['stopOnly', 'expectedPair']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
-    if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) return reject('request_id', '请求编号无效');
     const config = parseAdlConfig({ autoReduce: raw.autoReduce, batchNotional: raw.batchNotional });
     if (raw.stopOnly !== undefined && typeof raw.stopOnly !== 'boolean') reject('invalid_value', '应急关闭标记无效');
     const stopOnly = raw.stopOnly === true;
@@ -1022,7 +1022,7 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
   function restart(input: unknown, session: string) {
     const raw = exactKeys(input, ['incidentId', 'requestId']);
     const incidentId = text(raw.incidentId, '事件编号', UUID), requestId = raw.requestId;
-    if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) return reject('request_id', '请求编号无效');
     const kind = 'adl-restart', payload = commandDigest({ kind, incidentId });
     return write(() => {
       if (!replayedCommand(db, requestId, kind, payload, session)) {

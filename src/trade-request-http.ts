@@ -2,7 +2,7 @@ import { ContractError } from './contracts.ts';
 import type { ModuleHttp } from './module-routes.ts';
 import {
   TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestOriginalWritePath, tradeRequestResolution, validTradeRequestId,
-  type TradeRequestKey, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestStatusReaders,
+  type TradeRequestDomain, type TradeRequestKey, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestStatusReaders,
 } from './trade-request.ts';
 import { untilAborted } from './until-aborted.ts';
 
@@ -25,13 +25,17 @@ function parseKey(query: URLSearchParams): TradeRequestKey {
   return { domain, operation, requestId };
 }
 
+export function tradeRequestWriteDomain(pathname: string, readers: TradeRequestStatusReaders): TradeRequestDomain | undefined {
+  return TRADE_REQUEST_DOMAINS.find(domain => readers[domain]?.writePaths?.some(path =>
+    typeof path === 'string' ? path === pathname : pathname.match(path)?.[0] === pathname));
+}
+
 /** Only authority-registered POST routes can be reached through the versioned prefix. */
-export function tradeRequestWriteTarget(pathname: string, readers: TradeRequestStatusReaders): string | undefined {
+export function tradeRequestWriteTarget(pathname: string, readers: TradeRequestStatusReaders): { original: string; domain: TradeRequestDomain } | undefined {
   const original = tradeRequestOriginalWritePath(pathname);
   if (original === undefined) return;
-  for (const reader of Object.values(readers)) {
-    if (reader?.writePaths?.some(path => typeof path === 'string' ? path === original : original.match(path)?.[0] === original)) return original;
-  }
+  const domain = tradeRequestWriteDomain(original, readers);
+  if (domain) return { original, domain };
 }
 
 /** A single read-only mount. Each authority still owns its receipt and rules for reading the result. */

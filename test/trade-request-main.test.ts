@@ -5,6 +5,9 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { ContractError } from '../src/contracts.ts';
+import { createExecutor } from '../src/executor.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { openStore } from '../src/store.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import { bindAccounts, createHarness, openIntent, SESSION, settle, type Harness } from './harness.ts';
 
@@ -250,6 +253,61 @@ test('正式 v0.166.2 接管：原生启动号与未清理、已归档的主命�
   assert.deepEqual(await status(h, 'execution', 'native-start', enabled.requestId), { state: 'unknown' });
   assert.equal((await status(h, 'aster', 'transfer-switch', enabled.requestId)).state, 'accepted');
   assert.equal(h.ex.startNative(oldStart, SESSION).duplicate, true);
+});
+
+test('正式旧库的划转与原生恰有同一 UUID 时分开查询，复升不会继续旧开关', async t => {
+  const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
+  if (!oldSource) { t.skip('没有提供正式旧版源码'); return; }
+  const oldExecutor = await import(pathToFileURL(join(oldSource, 'src/executor.ts')).href) as typeof import('../src/executor.ts');
+  const oldStore = await import(pathToFileURL(join(oldSource, 'src/store.ts')).href) as typeof import('../src/store.ts');
+  const oldNative = await import(pathToFileURL(join(oldSource, 'src/native-spread/rules.ts')).href) as typeof import('../src/native-spread/rules.ts');
+  const h = createHarness({ nativeSpread: true });
+  t.after(() => h.dispose());
+  // Let the formal old writer create the historical records in a separate, fresh main database.
+  const previousFile = join(h.dir, 'formal.sqlite');
+  const oldDb = oldStore.openStore(previousFile);
+  const requestId = randomUUID(), nativeSubject = 'legacy-native-session';
+  const switchBody = { pairId: SIM_TRANSFER_PAIR.id, requestId, enabled: true };
+  const lookupAccounts = h.aster.subAccounts;
+  let ruleId: string;
+  try {
+    const old = oldExecutor.createExecutor({ store: oldDb, nativeRules: oldNative.createNativeRules,
+      connectors: [h.binance, h.bybit], transfers: h.aster, now: () => h.clock.now });
+    assert.equal(old.acquire(), true);
+    bindAccounts(old);
+    old.registerTransferPair(SIM_TRANSFER_PAIR);
+    h.aster.subAccounts = async () => { throw new Error('模拟归属查询暂不可用'); };
+    await assert.rejects(old.setTransferEnabled(switchBody, SESSION));
+    h.aster.subAccounts = lookupAccounts;
+    const { id } = await old.nativePreview(nativeTicket, nativeSubject);
+    ruleId = id;
+    assert.equal(old.startNative({ previewId: ruleId, requestId, confirmLive: true }, nativeSubject).duplicate, false);
+    old.close();
+  } finally {
+    h.aster.subAccounts = lookupAccounts;
+    oldDb.close();
+  }
+
+  const store = openStore(previousFile);
+  try {
+    const current = createExecutor({ store, nativeRules: createNativeRules, connectors: [h.binance, h.bybit],
+      transfers: h.aster, now: () => h.clock.now });
+    assert.equal(current.acquire(), true);
+    const query = (domain: 'aster' | 'execution', operation: string, subject: string) => current.tradeRequestReaders[domain].read(
+      { domain, operation, requestId }, { subject, signal: new AbortController().signal });
+    const pair = await query('aster', 'transfer-switch', SESSION);
+    const rule = await query('execution', 'native-start', nativeSubject);
+    assert.equal(pair.state, 'accepted');
+    assert.equal(rule.state, 'accepted');
+    if (pair.state === 'accepted') assert.deepEqual(pair.receipt.reference, { kind: 'transfer-pair', id: switchBody.pairId });
+    if (rule.state === 'accepted') assert.deepEqual(rule.receipt.reference, { kind: 'native-rule', id: ruleId });
+    assert.deepEqual(await query('aster', 'transfer-switch', nativeSubject), { state: 'unknown' });
+    assert.deepEqual(await query('execution', 'native-start', SESSION), { state: 'unknown' });
+    await assert.rejects(current.setTransferEnabled(switchBody, SESSION), { status: 409, code: 'request_reused' });
+    assert.equal(current.transferPairs()[0]!.enabled, false);
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM native_spread_rules').get()!.n, 1);
+    current.close();
+  } finally { store.close(); }
 });
 
 test('ASTER 可选投影编号列不可读时，原任务、原生、划转和 ADL 仍可按原号停发', async t => {

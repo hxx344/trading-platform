@@ -1,4 +1,4 @@
-import { ContractError, UUID, exactKeys } from '../contracts.ts';
+import { ContractError, UUID, exactKeys, isExecutionRequestId } from '../contracts.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS } from '../dual-leg/native-portfolio.ts';
 import { NATIVE_SYMBOLS } from '../live/native-symbols.ts';
 import type { ModuleHttp, ModuleRequest } from '../module-routes.ts';
@@ -70,7 +70,7 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         ok(execution.startNative(await request.readJson(), session(request))) },
       { method: 'POST', path: '/api/native-spread/stop', handle: async request => {
         const body = exactKeys(await request.readJson(), ['id', 'requestId']);
-        if (typeof body.id !== 'string' || !UUID.test(body.id) || typeof body.requestId !== 'string' || !UUID.test(body.requestId)) {
+        if (typeof body.id !== 'string' || !UUID.test(body.id) || !isExecutionRequestId(body.requestId)) {
           throw new ContractError(400, 'native_rule', '规则或请求编号无效');
         }
         return ok(execution.stopNative(body.id, { requestId: body.requestId, session: session(request) }));

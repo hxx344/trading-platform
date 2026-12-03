@@ -1,4 +1,5 @@
-import { isObject, UUID, type Venue } from '../../src/contracts.ts';
+import { isExecutionRequestId, isObject, UUID, type Venue } from '../../src/contracts.ts';
+import { tradeRequestIdForDomain } from '../../src/trade-request.ts';
 import { decimal } from '../../src/decimal.ts';
 import { parseNativeTicket, type NativeTicket } from '../../src/native-contracts.ts';
 import { newRequestId } from './request-ids.ts';
@@ -20,7 +21,7 @@ export function nativeCommandStore(pathname: string, storage: () => StorageAcces
     if (raw === null) return null;
     try {
       const value: unknown = JSON.parse(raw);
-      if (isObject(value) && (value.kind === 'manual' || value.kind === 'auto') && validId(value.previewId) && validId(value.requestId)) {
+      if (isObject(value) && (value.kind === 'manual' || value.kind === 'auto') && validId(value.previewId) && isExecutionRequestId(value.requestId)) {
         return { kind: value.kind, previewId: value.previewId, requestId: value.requestId };
       }
     } catch { /* Keep a damaged record until the user checks the trading accounts. */ }
@@ -35,7 +36,7 @@ export function nativeCommandStore(pathname: string, storage: () => StorageAcces
       if (retry && (retry.kind !== kind || retry.previewId !== previewId)) throw new Error('原请求与当前预览不匹配，请先核对。');
       if (retry && isNativeCommand(current) && sameCommand(current, retry)) return current;
       if (current !== null) throw new Error('上次确认记录已变化，请先核对原请求。');
-      const command = { kind, previewId, requestId: retry?.requestId ?? makeId() };
+      const command = { kind, previewId, requestId: retry?.requestId ?? tradeRequestIdForDomain('execution', makeId()) };
       try {
         storage().setItem(key, JSON.stringify(command));
         const saved = read();

@@ -8,7 +8,7 @@
 // live in oil-rules.sqlite beside the main database, which an older version never opens.
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, UUID, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
+import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, VENUE_NAMES, exactKeys, integer, isExecutionRequestId, oneOf, reject, type Venue } from '../contracts.ts';
 import { cmp, decimal, sub } from '../decimal.ts';
 import { commandDigest, rethrowCommandWrite } from '../legs/command-receipts.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestStatusReader } from '../trade-request.ts';
@@ -807,7 +807,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       return view();
     }
     const requestId = raw.requestId;
-    if (typeof requestId !== 'string' || requestId.length !== 36 || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
+    if (!isExecutionRequestId(requestId)) return reject('request_id', '请求编号无效');
     if (!session) return reject('session', '需要登录', 401);
     if (confirming && raw.confirmLive !== true) reject('confirm_required', '实盘规则须明确确认（confirmLive: true）');
     if (!Number.isSafeInteger(raw.revision)) return reject('stale_revision', '规则版本无效，请刷新后重试', 409);

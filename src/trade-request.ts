@@ -1,4 +1,4 @@
-/** Authority-facing contract. New clients use UUIDs; existing permitted identifiers are kept verbatim. */
+/** Authority-facing contract. Request identifiers are kept verbatim. */
 export const TRADE_REQUEST_VERSION = 1;
 export const TRADE_REQUEST_STATUS_PATH = '/api/trade-requests/v1/status';
 export const TRADE_REQUEST_WRITE_PREFIX = '/api/trade-requests/v1/write';
@@ -22,6 +22,14 @@ export type TradeRequestRejectionCode = typeof TRADE_REQUEST_REJECTION_CODES[num
 
 export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'aster', 'aster-gtx', 'dex', 'options', 'crossex', 'ondo', 'mev'] as const;
 export type TradeRequestDomain = typeof TRADE_REQUEST_DOMAINS[number];
+
+export const EXECUTION_REQUEST_ID_PREFIX = 'exec-v1-';
+export const usesExecutionRequestIds = (domain: TradeRequestDomain | undefined): boolean =>
+  domain === 'execution' || domain === 'aster' || domain === 'oil-rules';
+
+export function tradeRequestIdForDomain(domain: TradeRequestDomain, uuid: string): string {
+  return usesExecutionRequestIds(domain) ? EXECUTION_REQUEST_ID_PREFIX + uuid : uuid;
+}
 
 export interface TradeRequestKey {
   domain: TradeRequestDomain;

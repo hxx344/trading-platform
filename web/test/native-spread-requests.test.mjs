@@ -23,6 +23,7 @@ function openPreview(id, auto) {
 for (const kind of ['manual', 'auto']) test(`${kind} 发送前保存身份，刷新或切换组合后先查原编号`, () => {
   const page = tab(), first = page.mount(), previewId = randomUUID();
   const sent = first.begin(kind, previewId, null);
+  assert.match(sent.requestId, /^exec-v1-[0-9a-f-]{36}$/);
   assert.deepEqual(JSON.parse([...page.data.values()][0]), { kind, previewId, requestId: sent.requestId });
   const reopened = page.mount(), pending = reopened.read();
   assert.deepEqual(pending, sent);
@@ -62,6 +63,17 @@ test('损坏记录须主动放弃，存储不可读或写入失败时阻止发�
   const unavailable = nativeCommandStore('/', () => { throw Error('denied'); });
   assert.equal(unavailable.read(), 'unavailable');
   assert.throws(() => unavailable.begin('manual', randomUUID(), null), /尚未发送/);
+});
+
+test('恢复原生历史预览时保留原版 UUID，预览编号仍须为 UUID', () => {
+  const page = tab(), store = page.mount();
+  const created = store.begin('manual', randomUUID(), null);
+  const [key] = page.data.keys();
+  const historical = { ...created, requestId: randomUUID() };
+  page.data.set(key, JSON.stringify(historical));
+  assert.deepEqual(page.mount().read(), historical);
+  page.data.set(key, JSON.stringify({ ...historical, previewId: created.requestId }));
+  assert.equal(page.mount().read(), 'invalid');
 });
 
 test('同会话的预览须匹配原编号、操作类型和两腿交易所，跨会话没有预览可恢复', () => {

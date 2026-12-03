@@ -7,7 +7,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ContractError, exactKeys } from './contracts.ts';
+import { ContractError, exactKeys, isVersionedExecutionRequestId } from './contracts.ts';
 import type { Executor } from './executor.ts';
 import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, openModuleSse, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { isSettingsPath, serveSettingsRoute } from './http-settings.ts';
@@ -22,8 +22,8 @@ import { readViewReply } from './read-view-server.ts';
 import type { ShellView } from './shell-view.ts';
 import { registerModuleHttp, type ModuleJsonReply, type ModuleRequest, type RegisteredModuleHttp, type RegisteredModuleRoute } from './module-routes.ts';
 import { executionHttp } from './http-execution.ts';
-import { tradeRequestStatusHttp, tradeRequestWriteTarget } from './trade-request-http.ts';
-import { TRADE_REQUEST_WRITE_PREFIX, validTradeRequestId, type TradeRequestStatusReaders } from './trade-request.ts';
+import { tradeRequestStatusHttp, tradeRequestWriteDomain, tradeRequestWriteTarget } from './trade-request-http.ts';
+import { TRADE_REQUEST_WRITE_PREFIX, usesExecutionRequestIds, validTradeRequestId, type TradeRequestDomain, type TradeRequestStatusReaders } from './trade-request.ts';
 import { operationsHttp, type OperationsViews } from './http-operations.ts';
 
 export { sessionCookieName } from './http-public.ts';
@@ -473,7 +473,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     return serve(request, response, url, kind);
   }
 
-  async function serveModule(request: IncomingMessage, response: ServerResponse, url: URL, method: string, moduleRoute: RegisteredModuleRoute, numberedWrite = false): Promise<void> {
+  async function serveModule(request: IncomingMessage, response: ServerResponse, url: URL, method: string, moduleRoute: RegisteredModuleRoute, numberedDomain?: TradeRequestDomain): Promise<void> {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     response.once('close', cancel);
@@ -487,11 +487,16 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     try {
       const context: ModuleRequest = {
         url, method, params: moduleRoute.params, signal: controller.signal,
-        ...(numberedWrite ? { numberedTradeWrite: true as const } : {}),
+        ...(numberedDomain ? { numberedTradeWrite: true as const } : {}),
         ...(token ? { access: 'read-token' } : { access: 'session', sessionId: sessionId(request) }),
         readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
-          if (numberedWrite && (Array.isArray(body) || !validTradeRequestId((body as { requestId?: unknown } | null)?.requestId))) {
-            throw new ContractError(400, 'request_id', '交易请求须携带原编号');
+          const requestId = (body as { requestId?: unknown } | null)?.requestId;
+          if (numberedDomain) {
+            const validId = usesExecutionRequestIds(numberedDomain) ? isVersionedExecutionRequestId : validTradeRequestId;
+            if (!validId(requestId)) throw new ContractError(400, 'request_id', '交易请求须携带本版本的原编号');
+          } else if (method === 'POST' && isVersionedExecutionRequestId(requestId) &&
+              usesExecutionRequestIds(tradeRequestWriteDomain(url.pathname, tradeReaders))) {
+            throw new ContractError(400, 'request_id', '新版交易编号须使用版本化入口');
           }
           if (!token && method === 'POST') negotiate(request, response, url, body);
           return body;
@@ -521,13 +526,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   async function serve(request: IncomingMessage, response: ServerResponse, url: URL, kind: ReturnType<typeof controlRoute>): Promise<void> {
     const method = request.method ?? '';
     if (url.pathname.startsWith(tradeWritePrefix)) {
-      const original = method === 'POST' && !tokenAnswers.has(response) ? tradeRequestWriteTarget(url.pathname, tradeReaders) : undefined;
-      if (original !== undefined) {
-        const target = commonRoutes.match(method, original) ?? moduleHttp?.match(method, original);
+      const write = method === 'POST' && !tokenAnswers.has(response) ? tradeRequestWriteTarget(url.pathname, tradeReaders) : undefined;
+      if (write) {
+        const target = commonRoutes.match(method, write.original) ?? moduleHttp?.match(method, write.original);
         if (target) {
           const originalUrl = new URL(url);
-          originalUrl.pathname = original;
-          return serveModule(request, response, originalUrl, method, target, true);
+          originalUrl.pathname = write.original;
+          return serveModule(request, response, originalUrl, method, target, write.domain);
         }
       }
       return send(response, 404, { code: 'not_found', message: '不存在' });

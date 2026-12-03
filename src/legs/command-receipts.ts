@@ -108,7 +108,7 @@ function readNativeStart(db: DatabaseSync, requestId: string): CommandIdentity |
     session: rule.session, job_id: rule.id, accepted_at: rule.accepted_at, refusal_code: null, refusal_message: null };
 }
 
-function verifyNativeNumber(db: DatabaseSync, requestId: string): void {
+export function verifyNativeNumber(db: DatabaseSync, requestId: string): void {
   if (hasNativeStarts(db) && db.prepare('SELECT 1 FROM native_spread_rules WHERE request=?').get(requestId)) conflict();
 }
 

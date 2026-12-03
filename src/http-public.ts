@@ -1,5 +1,7 @@
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
+import { constants as zlibConstants, createGzip } from 'node:zlib';
+import type { ModuleSse } from './module-routes.ts';
 import { ContractError } from './contracts.ts';
 import type { WebAsset } from './web-assets.ts';
 
@@ -79,6 +81,31 @@ export function sendJson(response: ServerResponse, status: number, body: unknown
 export function sendJsonText(response: ServerResponse, status: number, payload: string | Buffer, headers: Record<string, string> = {}): void {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers });
   response.end(payload);
+}
+
+/** Open an authenticated module event stream with the same transport as the perpetual table. */
+export function openModuleSse(request: IncomingMessage, response: ServerResponse, signal: AbortSignal): ModuleSse {
+  const compressed = acceptsGzip(request.headers['accept-encoding']);
+  response.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store, no-transform', connection: 'keep-alive',
+    'x-accel-buffering': 'no', 'x-content-type-options': 'nosniff', vary: 'Accept-Encoding',
+    ...(compressed ? { 'content-encoding': 'gzip' } : {}),
+  });
+  const output = compressed ? createGzip({ level: 1, flush: zlibConstants.Z_SYNC_FLUSH }) : response;
+  if (compressed) {
+    output.pipe(response);
+    output.on('error', () => response.destroy());
+    response.once('close', () => output.destroy());
+  }
+  return {
+    signal,
+    get closed() { return response.destroyed || response.writableEnded; },
+    get pendingBytes() { return response.writableLength + (compressed ? output.writableLength : 0); },
+    get needsDrain() { return response.writableNeedDrain || output.writableNeedDrain; },
+    write: frame => output.write(frame),
+    end: () => output.end(),
+    destroy: () => response.destroy(),
+  };
 }
 
 export const MAX_LOGIN_BYTES = 4 * 1024;

@@ -11,7 +11,7 @@ import { ContractError, TRANSFER_CONFIG_KEYS, UUID, VENUES, exactKeys, parsePage
 import { NATIVE_SYMBOLS } from './live/native-symbols.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS } from './dual-leg/native-portfolio.ts';
 import type { Executor } from './executor.ts';
-import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
+import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, openModuleSse, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { isSettingsPath, serveSettingsRoute } from './http-settings.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
 import { openSessionStore, type SessionInfo, type SessionStore } from './sessions.ts';
@@ -33,6 +33,7 @@ import type { OndoViews } from './service/ondo.ts';
 import { DexOutcomeUnknown } from './dex/ipc.ts';
 import type { DexForward } from './service/dex.ts';
 import type { MevViews } from './service/mev.ts';
+import type { ModuleJsonReply, ModuleRequest } from './module-routes.ts';
 import type { RegisteredModuleHttp } from './service/module-routes.ts';
 import type { FundingBookViews } from './service/fundingbook.ts';
 import type { UnwindViews } from './aster/unwind.ts';
@@ -408,6 +409,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const negotiated = new WeakMap<ServerResponse, { key: string; known: string }>();
   type MonitorRead = { market: keyof typeof MONITOR_NAMES; revision?: number };
   const monitorReads = new WeakMap<ServerResponse, MonitorRead>();
+  const moduleReplyGuards = new WeakMap<ServerResponse, () => ModuleJsonReply | undefined>();
   const scanInstance = randomBytes(12).toString('hex');
   function negotiate(request: IncomingMessage, response: ServerResponse, url: URL, body?: unknown): void {
     const known = request.headers[READ_CACHE];
@@ -415,15 +417,25 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     const key = createHash('sha256').update(JSON.stringify([request.method, url.pathname, url.search, body])).digest('base64url');
     negotiated.set(response, { key, known });
   }
-  const send = (response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void => {
-    const observation = monitorReads.get(response);
-    if (observation && views?.monitor && status !== 401 && status !== 403) {
+  function checkReply(response: ServerResponse, status: number): ModuleJsonReply | undefined {
+    if (status === 401 || status === 403) return;
+    try {
+      const refusal = moduleReplyGuards.get(response)?.();
+      if (refusal) return refusal;
+      const observation = monitorReads.get(response);
+      if (!observation || !views?.monitor) return;
       const { market, revision } = observation;
       const state = views.monitor.state(), control = state.controls?.[market];
-      if (!state.markets.includes(market)) { status = 404; body = { code: 'not_found', message: '该行情监控未配置' }; }
-      else if (control?.enabled === false || views.monitor.enabled?.(market) === false) { status = 423; body = { code: 'monitor_disabled', message: '行情监控已关闭' }; }
-      else if (revision !== control?.revision) { status = 409; body = { code: 'monitor_changed', message: '行情监控已重新开启，请重新读取' }; }
+      if (!state.markets.includes(market)) return { status: 404, body: { code: 'not_found', message: '该行情监控未配置' } };
+      if (control?.enabled === false || views.monitor.enabled?.(market) === false) return { status: 423, body: { code: 'monitor_disabled', message: '行情监控已关闭' } };
+      if (revision !== control?.revision) return { status: 409, body: { code: 'monitor_changed', message: '行情监控已重新开启，请重新读取' } };
+    } catch {
+      return { status: 500, body: { code: 'internal', message: '执行器内部错误' } };
     }
+  }
+  const send = (response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}, validate = true): void => {
+    const refusal = validate ? checkReply(response, status) : undefined;
+    if (refusal) ({ status, body } = refusal);
     const answer = tokenAnswers.get(response);
     if (!answer) {
       const read = negotiated.get(response);
@@ -446,6 +458,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     // On libuv's thread pool, not this thread; the answer goes out whole either way.
     gzip(payload, { level: 4 }, (error, zipped) => {
       if (response.destroyed || response.headersSent) return;
+      const lateRefusal = validate && !refusal ? checkReply(response, status) : undefined;
+      if (lateRefusal) return send(response, lateRefusal.status, lateRefusal.body, headers, false);
       if (error) return sendJsonText(response, status, payload, { ...headers, vary: 'Accept-Encoding' });
       answer.zipped = zipped.length;
       sendJsonText(response, status, zipped, { ...headers, vary: 'Accept-Encoding', 'content-encoding': 'gzip' });
@@ -1276,17 +1290,44 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const requestId = typeof body?.requestId === 'string' ? body.requestId : '';
       return send(response, 200, action === 'stop' ? executor.requestStop(match[1], requestId, sessionId(request)) : executor.acknowledge(match[1], requestId, sessionId(request)));
     }
-    // The existing API keeps its paths. Modules share the checks and response sender above.
-    const moduleRoute = views?.moduleHttp?.match(request.method, url.pathname);
+    // Existing explicit API branches keep their precedence during the migration.
+    const method = request.method ?? '';
+    const moduleRoute = views?.moduleHttp?.match(method, url.pathname);
     if (moduleRoute) {
-      if (configuredMarket && moduleRoute.method === 'GET') monitorReads.set(response, configuredMarket);
+      if (configuredMarket && method === 'GET') monitorReads.set(response, configuredMarket);
       const controller = new AbortController();
       const cancel = () => controller.abort();
       response.once('close', cancel);
+      const timer = moduleRoute.timeoutMs === undefined ? undefined : setTimeout(cancel, moduleRoute.timeoutMs).unref();
+      const token = tokenAnswers.has(response);
+      let parsed: Promise<unknown> | undefined;
+      let streaming = false;
       try {
-        const reply = await moduleRoute.handle({ url, access: tokenAnswers.has(response) ? 'read-token' : 'session', readJson: () => readJson(request), signal: controller.signal });
-        if (!response.destroyed) send(response, reply.status, reply.body);
-      } finally { response.off('close', cancel); }
+        const context: ModuleRequest = {
+          url, method, params: moduleRoute.params, signal: controller.signal,
+          ...(token ? { access: 'read-token' } : { access: 'session', sessionId: sessionId(request) }),
+          readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
+            if (!token && method === 'POST') negotiate(request, response, url, body);
+            return body;
+          }),
+          guardReply: check => { moduleReplyGuards.set(response, check); },
+        };
+        const reply = await moduleRoute.handle(context);
+        if (response.destroyed) return;
+        if (reply.kind === 'disconnect') { response.destroy(); return; }
+        if (reply.kind === 'sse') {
+          if (token || method !== 'GET') return send(response, 403, { code: 'read_only', message: '事件流须通过页面会话读取' });
+          const refusal = checkReply(response, 200);
+          if (refusal) return send(response, refusal.status, refusal.body, {}, false);
+          streaming = true;
+          reply.start(openModuleSse(request, response, controller.signal));
+          return;
+        }
+        send(response, reply.status, reply.body);
+      } finally {
+        clearTimeout(timer);
+        if (!streaming) response.off('close', cancel);
+      }
       return;
     }
     return send(response, 404, { code: 'not_found', message: '不存在' });

@@ -229,6 +229,13 @@ export interface OptionsSupervisor {
   stop(): Promise<void>;
 }
 
+export function optionsSwitchBlockers(options: Pick<OptionsSupervisor, 'running'>): string[] {
+  // An engine retry supplies no evidence about tasks and orders still in its store.
+  const state = options.running()?.engine.stateView();
+  if (!state) return ['期权还没有启动成功，无法确认上次运行留下的任务与委托；启动后再关闭，或手工编辑 config.json 的 disabledModules'];
+  return [state.busy ? '有进行中的任务、委托或 RFQ' : '', state.schedule.enabled ? '定时开仓仍开着，请先在期权页关闭' : ''].filter(Boolean);
+}
+
 /**
  * Options as one part of the service that may be down while the rest runs (as CrossEx, crossex.ts): a start that fails
  * (lock, start check, options.sqlite, the state document) is logged, posted to Feishu once per reason per process,

@@ -24,7 +24,7 @@
 
 ## 3 服务端（执行进程）
 
-`src/news/eqn.ts` 解析，`src/news/feed.ts` 连接与轮询，`src/service/news.ts` 接入执行进程的后台循环（停止服务时关闭连接与定时器）。不放在行情进程：快讯与交易所盘口无关，执行进程已有页面读取接口。
+`src/news/eqn.ts` 解析，`src/news/feed.ts` 连接与轮询，`src/service/news.ts` 声明模块路由，执行进程通过 [模块清单](../src/service/executor-modules.ts) 挂载路由与后台任务，停服时关闭连接与定时器。不放在行情进程：快讯与交易所盘口无关，执行进程已有页面读取接口。
 
 ### 3.1 快讯
 
@@ -54,7 +54,7 @@
 | `GET /api/news` | `{connection: {state, since, lastPushAt, closeCode, reconnects}, rest: {at, error}, items}`；`state` 为 `connecting`、`open`、`retrying`、`closed` |
 | `GET /api/news/moves` | `{channels: [{key, name, at, error}], loading, items}` |
 
-都要登录（与其他页面接口相同），不在只读接口令牌的白名单里。刚启动、连接器还没建好时返回 503，关闭时返回 404。
+两个接口接受页面会话或带 `public` 范围的只读令牌。令牌应答把条目的 `url` 字段映射为 `link`，避免脱敏器为公开链接分配别名。刚启动、连接器还没建好时返回 503，关闭时返回 404。
 
 默认开启。`config.json` 写 `"news": false` 关闭（不连 EQN，两个接口 404，侧栏入口与页签不显示），改完执行一次 `sudo bash install.sh`。服务器需要能出站访问 `api.eqn.news:443`。
 

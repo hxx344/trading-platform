@@ -20,16 +20,13 @@ import { parseCrossexConfig, parseCrossexSecrets, type CrossexServiceConfig } fr
 import { parseOndoConfig, parseOndoSecrets, type OndoCredentials, type OndoServiceConfig } from './ondo-config.ts';
 import { assertDedicatedWallet, parseMevConfig, parseMevSecrets, type MevSecrets, type MevServiceConfig } from './mev-config.ts';
 import { parseWatchConfig, parseWatchSecret, type WatchConfig, type WatchSecret } from './watch.ts';
+import { MODULE_FLAGS, MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
+
+export { MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
 
 const ACCOUNT_NAME = /^[0-9A-Za-z_-]{1,64}$/;
 const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[0-9A-Za-z_-]{8,128}$/;
 export const MAX_PAIRS = 20;
-/** Top-level blocks of modules besides the ASTER pairs; with any of them configured, pairs may be left out. */
-export const MODULE_KEYS = ['oil', 'options', 'monitor', 'asset', 'crossex', 'ondo', 'mev'] as const;
-/** Modules the settings page can switch off while their block and keys stay in place (docs/module-switch.md). */
-export const PARKABLE_MODULES = ['oil', 'options', 'monitor', 'asset', 'crossex', 'ondo'] as const;
-export type ParkableModule = typeof PARKABLE_MODULES[number];
-
 /** `adl` seeds the pair's ADL settings when it is first registered; afterwards the page owns them. */
 export interface ServicePair { id: string; main: string; long: string; short: string; transfer: TransferConfig; adl?: AdlConfig }
 export interface ServiceConfig {
@@ -152,7 +149,7 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   // pairs may be left out only when another module is there: at least one module must be configured.
   const modules = raw !== null && typeof raw === 'object' ? MODULE_KEYS.filter(key => Object.hasOwn(raw, key)) : [];
   const hasModule = modules.length > 0;
-  const value = exactKeys(raw, hasModule ? ['secretsFile'] : ['secretsFile', 'pairs'], ['port', 'host', 'budget', 'summary', 'watch', 'news', 'varScreener', 'varLighter', 'disabledModules', ...(hasModule ? ['pairs', ...modules] : [])]);
+  const value = exactKeys(raw, hasModule ? ['secretsFile'] : ['secretsFile', 'pairs'], ['port', 'host', 'budget', 'summary', 'watch', ...MODULE_FLAGS.map(module => module.key), 'disabledModules', ...(hasModule ? ['pairs', ...modules] : [])]);
   const disabledModules = parseDisabledModules(value.disabledModules, modules);
   const oil = modules.includes('oil') ? parseOilConfig(value.oil) : undefined;
   const options = modules.includes('options') ? parseOptionsConfig(value.options) : undefined;
@@ -193,10 +190,13 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   if (limitPerMinute - adlReserve < needed) throw new Error(`${pairs.length} 个配对每分钟约需请求权重 ${needed}，而每分钟上限 ${limitPerMinute} 减去 ADL 预留 ${adlReserve} 只剩 ${limitPerMinute - adlReserve}；请调大 budget.limitPerMinute 或去掉 budget 使用自动值`);
   const summary = value.summary === undefined ? undefined : { intervalMinutes: integer(exactKeys(value.summary, ['intervalMinutes'], []).intervalMinutes, 0, 1_440, '定时摘要间隔（分钟，0 为关闭）') };
   const watch = value.watch === undefined ? undefined : parseWatchConfig(value.watch);
-  if (value.news !== undefined && typeof value.news !== 'boolean') throw new Error('news 须为 true 或 false（EQN 快讯，不写为开启）');
-  if (value.varScreener !== undefined && typeof value.varScreener !== 'boolean') throw new Error('varScreener 须为 true 或 false（Var 标的筛选，不写为开启）');
-  if (value.varLighter !== undefined && typeof value.varLighter !== 'boolean') throw new Error('varLighter 须为 true 或 false（Var/Lighter 价差，不写为开启）');
-  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...(value.news === false ? { news: false } : {}), ...(value.varScreener === false ? { varScreener: false } : {}), ...(value.varLighter === false ? { varLighter: false } : {}), ...(disabledModules.length ? { disabledModules } : {}) };
+  const flags: Partial<Record<typeof MODULE_FLAGS[number]['key'], false>> = {};
+  for (const { key, description } of MODULE_FLAGS) {
+    const setting = value[key];
+    if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
+    if (setting === false) flags[key] = false;
+  }
+  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {

@@ -83,10 +83,12 @@ test('工作台导入的提交、只读校验与 root 认领各有独立运行�
   const protocol = 'src/service/import-handoff.ts', submit = 'src/service/import-channel.ts';
   const claim = 'src/service/import-helper-channel.ts', take = 'src/service/take-handoff.ts';
   const entries = [
-    ['src/service/main.ts', [submit], [claim, take]],
+    ['src/service/main.ts', [submit, 'src/service/executor-modules.ts'], [claim, take]],
     ['src/service/module-guard.ts', [], [submit, claim, take]],
     ['src/service/import-workbench.ts', [], [submit, claim, take]],
-    ['src/service/import-helper.ts', [claim, take], [submit]],
+    ['src/service/import-helper.ts', [claim, take, 'src/service/module-config.ts'], [
+      submit, 'src/service/executor-modules.ts', 'src/service/var-screener.ts', 'src/service/news.ts',
+    ]],
   ] as const;
   for (const [entry, present, absent] of entries) {
     const reachable = new Set<string>([entry]);

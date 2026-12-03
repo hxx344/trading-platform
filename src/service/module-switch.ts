@@ -5,18 +5,15 @@
 // existing form (`"news": false`). `varLighter` is not here: switching it installs or removes the DEX service, which
 // only install.sh does. Kept free of anything but the contracts so the service and the helper both load it.
 import { ContractError, exactKeys } from '../contracts.ts';
-import { PARKABLE_MODULES, type ParkableModule } from './config.ts';
+import { MODULE_CONFIG, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
 
 export type Json = Record<string, unknown>;
-const FLAG_MODULES = ['news', 'varScreener'] as const;
-export const SWITCH_KEYS = [...PARKABLE_MODULES, ...FLAG_MODULES] as const;
+const SWITCH_MODULES = MODULE_CONFIG.filter(module => 'label' in module);
+export const SWITCH_KEYS = SWITCH_MODULES.map(module => module.key);
 export type SwitchKey = typeof SWITCH_KEYS[number];
 export type ModuleSwitches = Partial<Record<SwitchKey, boolean>>;
 
-export const SWITCH_LABELS: Record<SwitchKey, string> = {
-  oil: '执行账户（原油、海力士、金油、原生跨所套利）', options: '期权', monitor: '行情监控', asset: '资产账本', crossex: 'CrossEx', ondo: 'Ondo 挂单奖励',
-  news: '快讯与异动行情', varScreener: 'Var 标的筛选',
-};
+export const SWITCH_LABELS = Object.fromEntries(SWITCH_MODULES.map(({ key, label }) => [key, label])) as Record<SwitchKey, string>;
 
 /** on: runs; off: switched off, settings kept; absent: never set up (it comes in through the workbench import). */
 export interface ModuleState { key: SwitchKey; label: string; state: 'on' | 'off' | 'absent' }
@@ -27,9 +24,9 @@ const parked = (config: Json): string[] => Array.isArray(config.disabledModules)
 /** The states as config.json has them (the raw file, or the parsed config: both carry the same keys). */
 export function moduleStates(config: Json): ModuleState[] {
   const off = parked(config);
-  return SWITCH_KEYS.map(key => ({
-    key, label: SWITCH_LABELS[key],
-    state: parkable(key) ? (config[key] === undefined ? 'absent' : off.includes(key) ? 'off' : 'on') : config[key] === false ? 'off' : 'on',
+  return SWITCH_MODULES.map(({ key, kind, label }) => ({
+    key, label,
+    state: kind === 'parkable' ? (config[key] === undefined ? 'absent' : off.includes(key) ? 'off' : 'on') : config[key] === false ? 'off' : 'on',
   }));
 }
 

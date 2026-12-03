@@ -83,6 +83,31 @@ export function heldAttentionJobs(db: { prepare(sql: string): { get(): unknown }
   return (db.prepare("SELECT COUNT(DISTINCT l.job_id) AS count FROM locks l JOIN jobs j ON j.id = l.job_id WHERE j.status = 'attention'").get() as { count: number }).count;
 }
 
+/** The execution pages must stay available while their tasks or strategy positions need an operator. */
+export function oilSwitchBlockers(
+  executor: Pick<Executor, 'unfinished'>,
+  db: Parameters<typeof heldAttentionJobs>[0],
+  oilRules?: Pick<OilRulesRuntime, 'view'>,
+): string[] {
+  const reasons: string[] = [];
+  const jobs = executor.unfinished().length;
+  if (jobs) reasons.push(`有 ${jobs} 个未结束的执行任务`);
+  const held = heldAttentionJobs(db);
+  if (held) reasons.push(`有 ${held} 个待人工处理的任务还占着合约锁，请先在原油 / 海力士 / 金油 / 原生跨所页面确认处理`);
+  // A rule switched off can still hold a position or wait on a job (L205).
+  const rules = oilRules?.view() as { available: boolean; rules: { live: { enabled: boolean; phase: string; held: unknown; pending: unknown; job: unknown } | null }[] } | undefined;
+  if (!rules?.available) reasons.push('自动规则库读不出，无法确认规则与规则持仓');
+  else {
+    const open = rules.rules.filter(rule => rule.live && (rule.live.enabled || rule.live.held || rule.live.pending || rule.live.job || rule.live.phase === 'review')).length;
+    if (open) reasons.push(`有 ${open} 条原油 / 海力士实盘规则仍启用，或留有持仓、待核对的任务`);
+  }
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get()) {
+    const native = (db.prepare('SELECT COUNT(*) AS count FROM native_spread_rules WHERE ended=0').get() as { count: number }).count;
+    if (native) reasons.push(`有 ${native} 条原生跨所套利规则未结束（它们用这些执行账户下单）`);
+  }
+  return reasons;
+}
+
 /** The spread rules as the executor, page and market loop use them. */
 export interface OilRulesRuntime {
   checkHynixRebalance(venue: Venue, accountKey: string): void;

@@ -500,6 +500,14 @@ export interface CrossexSupervisor {
   stop(): Promise<void>;
 }
 
+export function crossexSwitchBlockers(crossex: Pick<CrossexSupervisor, 'runtime'>): string[] {
+  // It refuses to start over an order whose outcome is unknown (docs/crossex.md).
+  const runtime = crossex.runtime();
+  if (!runtime) return ['CrossEx 还没有启动成功，无法确认是否有待核实的委托；启动后再关闭，或手工编辑 config.json 的 disabledModules'];
+  const status = runtime.live.updateStatus();
+  return status.busy ? [status.reason ?? '有在途的实盘请求或委托'] : [];
+}
+
 /**
  * CrossEx as one part of the service that may be down while the rest runs: a start that fails (Gate unreachable, the key's
  * UID not the configured one, a rotated key the runtime refuses, the account locked by another process, the database)

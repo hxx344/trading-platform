@@ -50,7 +50,7 @@ import {
   type ExternalFundingQuote,
 } from '../src/var-screener/external-funding.ts';
 import { fakeExternalRestFetch, fakeVarScreener } from './var-screener-fake.ts';
-import { createVarScreenerModule, type VarScreenerViews } from '../src/service/var-screener.ts';
+import { createVarScreenerModule, varScreenerHttp, type VarScreenerViews } from '../src/service/var-screener.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 
 const T0 = Date.parse('2026-12-02T07:00:00Z');
@@ -687,11 +687,12 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     externalFundingFallback: false,
   });
   let stopHttpModule: (() => Promise<void>) | undefined;
-  const views: { varScreener?: VarScreenerViews } = {};
+  let screenerViews: VarScreenerViews | undefined;
+  const touches: (boolean | undefined)[] = [];
   const server = createExecutorServer({
     executor: eh.ex,
     accessToken: 'vs-token-0001',
-    views,
+    views: { moduleHttp: [varScreenerHttp(() => screenerViews)] },
     readTokens: createReadTokens({ dir: tokenDir, log: () => {} }),
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -704,7 +705,13 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     assert.equal((await get('/api/var-screener')).status, 404);
     assert.equal((await (await get('/api/shell')).json() as { modules: { varScreener?: boolean } }).modules.varScreener, undefined);
 
-    views.varScreener = httpModule.views;
+    screenerViews = {
+      ...httpModule.views,
+      view: options => {
+        touches.push(options?.touch);
+        return httpModule.views.view(options);
+      },
+    };
     assert.equal((await (await get('/api/shell')).json() as { modules: { varScreener?: boolean } }).modules.varScreener, true);
     assert.equal((await get('/api/var-screener')).status, 503);
 
@@ -718,6 +725,7 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     const cached = await fetch(`${base}/api/var-screener`, { headers: { cookie, 'x-pa-read-cache': version! } });
     assert.equal(cached.status, 204);
 
+    assert.equal((await get('/api/var-screener/watch')).status, 404);
     // POST watch 校验 CSRF、参数格式与正常响应。
     const noCsrf = await fetch(`${base}/api/var-screener/watch`, {
       method: 'POST',
@@ -752,6 +760,7 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     assert.equal((await get('/api/var-screener?onlyOpen=2')).status, 400);
     assert.equal((await get('/api/var-screener?compact=yes')).status, 400);
     assert.equal((await get('/api/var-screener?compact=1&onlyOpen=1')).status, 200);
+    assert.equal(touches.at(-1), true);
 
     // 只读令牌：public 范围允许 GET /api/var-screener（含 compact / onlyOpen），禁止未列参数与 POST watch，且不触发外部唤醒。
     const { token } = await (await fetch(`${base}/api/read-token/generate`, {
@@ -759,10 +768,12 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
       headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
       body: JSON.stringify({ name: 'vs', scopes: ['public'] }),
     })).json() as { token: string };
+    const callsBeforeToken = touches.length;
     assert.equal((await fetch(`${base}/api/var-screener`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
     assert.equal((await fetch(`${base}/api/var-screener?compact=1&onlyOpen=1`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
     assert.equal((await fetch(`${base}/api/var-screener?extra=1`, { headers: { authorization: `Bearer ${token}` } })).status, 403);
     assert.equal((await fetch(`${base}/api/var-screener/watch`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{"symbols":["MCD"]}' })).status, 403);
+    assert.deepEqual(touches.slice(callsBeforeToken), [false, false], '只读令牌不唤醒订阅，拒绝的查询不读取视图');
   } finally {
     await stopHttpModule?.();
     await new Promise(resolve => server.close(resolve));

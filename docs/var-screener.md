@@ -48,14 +48,14 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 
 ## 4 服务端与接口
 
-C1 将筛选器作为只读模块装配。执行服务和本地预览使用同一实例接口，公开数据采集随后台循环启动，退出时关闭连接并释放内存视图。模块输入为公开行情读取器、时钟、日志及可选的检查点目录。首份新统计到达前，原生跨所标的列表返回内置目录，来源记为 `static`。实盘账户、签名器和订单接口由原生执行域持有。
+筛选器在 [执行服务模块清单](../src/service/executor-modules.ts) 中声明 HTTP 路由和后台任务，在 [配置清单](../src/service/module-config.ts) 中登记为默认启用。执行服务和本地预览使用同一实例接口。公开数据采集随后台循环启动，退出时关闭连接并释放内存视图。模块可读取监控资金费的运行状态和报价。原生跨所通过 `listingDetail(base)` 读取单个标的，通过 `nativeBases()` 读取目录。首份新统计到达前，原生跨所标的列表返回内置目录，来源记为 `static`。实盘账户、签名器和订单接口由原生执行域持有。
 
 执行服务在数据目录的 `var-screener-retry-at` 记录筛选器公开统计轮询最近一次 HTTP 429 的重试截止时间（Unix 毫秒）。收到限流时解析 `Retry-After` 的秒数或 GMT 日期，原子替换文件。重启后仍在有效期内就等待剩余时间，再重新读取公开统计。超过 120 秒上限、过期、缺失或损坏的记录按首次启动处理，存储失败时继续在内存中退避。WS 重新连接，24 小时滚动统计重新积累。原生连接器与价差详情各自管理其直接请求。C1 按 R2 交付，回滚到 `v0.159.1` 时旧程序会忽略该文件。
 
 - **后台采集（`src/var-screener/feed.ts`、`src/service/var-screener.ts`）**：
   - REST 每轮完成后等待 30 秒再开始下一轮，单次请求由 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时。遇到 429 时，重试还须等到 `Retry-After` 指定的时刻（5–120 秒，默认 30 秒）。失败时保留本次运行中上次成功的快照与中文原因。
   - 页面读写（`view({ touch: true })` / `setWatch`）触发 `touchViewer()` 唤醒 `/prices` WS 与兜底多所 REST，空闲 120 秒休眠；显式关注列表（最多 20 个标的）2 分钟未续期时回退到按默认双低规则自动挑出的前 20 个开市标的。
-- **HTTP 接口（`src/http.ts`，均须登录）**：
+- **HTTP 接口（`src/service/var-screener.ts` 声明路由，`src/http.ts` 校验权限）**：
   - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
   - `POST /api/var-screener/watch`：须带会话与 `x-pa-executor: 1`；接收 `{ symbols: string[] }`（最多 20 个 `/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/` 且剥离 `-PERP`/`-SWAP` 后非空，与 `VALID_WATCH_SYMBOL` 一致），同步 `/prices` 实时监控名单并返回 `{ watching, limit }`；前端 `web/src/api.ts` 已将其纳入只读查询类 POST 白名单（不误报写操作状态未知）。
 

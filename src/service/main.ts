@@ -24,7 +24,8 @@ import type { WebApp } from '../web-assets.ts';
 import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { moduleStates, SWITCH_LABELS, type Json, type ModuleState } from './module-switch.ts';
-import { guardModuleSwitch, type ModuleProbes } from './module-guard.ts';
+import { guardModuleSwitch } from './module-guard.ts';
+import { assembleExecutorModules, prepareObserverModules } from './executor-modules.ts';
 import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
@@ -47,7 +48,7 @@ import { submitImportRequest } from './import-channel.ts';
 import { readImportResult } from './import-handoff.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import type { UpdateFetch } from './update.ts';
-import { goldoilViews, heldAttentionJobs, hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, oilViews, openHynixBalance, openOilPnl, openOilRules, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
+import { goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, oilSwitchBlockers, oilViews, openHynixBalance, openOilPnl, openOilRules, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
 import { closeMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor, settleMonitor, stopMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
@@ -56,9 +57,9 @@ import { monitorSummary } from './monitor-config.ts';
 import { assetSummary } from './asset-config.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
-import { createOptionsSupervisor, type OptionsSupervisor } from './options.ts';
+import { createOptionsSupervisor, optionsSwitchBlockers, type OptionsSupervisor } from './options.ts';
 import { optionsSummary } from './options-config.ts';
-import { createCrossexSupervisor, type CrossexOptions, type CrossexSupervisor } from './crossex.ts';
+import { createCrossexSupervisor, crossexSwitchBlockers, type CrossexOptions, type CrossexSupervisor } from './crossex.ts';
 import { crossexSummary } from './crossex-config.ts';
 import { createOndoModule, type OndoModule } from './ondo.ts';
 import { ondoSummary } from './ondo-config.ts';
@@ -69,8 +70,6 @@ import { createWatch, watchLoop, watchSummary, type Watch } from './watch.ts';
 import { clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } from '../crash-guard.ts';
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
-import { newsLoop, newsViews, type NewsHolder } from './news.ts';
-import { createVarScreenerModule } from './var-screener.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { mevSummary } from './mev-config.ts';
@@ -286,9 +285,9 @@ export interface StartOptions {
   updateFetch?: UpdateFetch;
   /** Tests stand in for the second server's heartbeat receiver and shorten the cadence (only with config.watch). */
   watchOptions?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; firstMs?: number; intervalMs?: number };
-  /** EQN 快讯与异动行情（docs/news.md）；不给就不连。命令行入口在 config.json 没写 `"news": false` 时给出。 */
+  /** EQN 快讯与异动行情（docs/news.md）；不给就不连。命令行入口提供默认选项，由模块读取配置开关。 */
   news?: NewsOptions;
-  /** Var 标的筛选（docs/var-screener.md）；不给就不连。命令行入口在 config.json 没写 `"varScreener": false` 时给出。 */
+  /** Var 标的筛选（docs/var-screener.md）；不给就不连。命令行入口提供默认选项，由模块读取配置开关。 */
   varScreener?: VarScreenerOptions;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
   dexSocketPath?: string;
@@ -364,13 +363,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let store: ReturnType<typeof openStore>;
   try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
-  const varScreener = varScreenerOptions ? createVarScreenerModule({
+  const { modules: observers, varDirectory } = prepareObserverModules({
+    config, dir, news: newsOptions, varScreener: varScreenerOptions,
     externalFunding: () => {
       const source = monitor?.perpetual;
       return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
     },
-    ...varScreenerOptions,
-  }, dir) : null;
+  });
   let executorRef: Executor | null = null;
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();
@@ -408,7 +407,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     session: variationalSession,
     fetcher: varFetch,
     statsLookup: base => {
-      const detail = varScreener?.listingDetail(base);
+      const detail = varDirectory?.listingDetail(base);
       return detail ? {
         symbol: detail.listing.symbol,
         contractType: detail.listing.contractType,
@@ -427,7 +426,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...(leaseWaitMs === undefined ? {} : { leaseWaitMs }),
       ...(oil ? { oil, getOilRules: () => oilRules } : {}),
       variationalConnector: varConnector,
-      enableNativeSpreads: Boolean(varScreenerOptions || variationalSession.view().configured),
+      enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured),
       syncVariationalAccount,
     });
   }
@@ -565,8 +564,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
-  // 快讯连接随后台循环开关，启动失败时不会留下连接。
-  const news: NewsHolder | null = newsOptions ? { feed: null } : null;
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。
   const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
@@ -588,49 +585,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     notify: text => notifier.notify(text, unwindCategory(text)),
     log: line => process.stderr.write(`${line}\n`),
   });
-  // Why a module cannot be switched off from the settings page right now (module-guard.ts). Read when the page asks.
-  const moduleProbes: ModuleProbes = {
-    oil: () => {
-      if (!oil) return [];
-      const reasons: string[] = [];
-      const jobs = executor.unfinished().length;
-      if (jobs) reasons.push(`有 ${jobs} 个未结束的执行任务`);
-      const held = heldAttentionJobs(store.db);
-      if (held) reasons.push(`有 ${held} 个待人工处理的任务还占着合约锁，请先在原油 / 海力士 / 金油 / 原生跨所页面确认处理`);
-      // A rule switched off can still hold a position or wait on a job (L205), so those count as much as an enabled one.
-      const rules = oilRules?.view() as { available: boolean; rules: { live: { enabled: boolean; phase: string; held: unknown; pending: unknown; job: unknown } | null }[] } | undefined;
-      if (!rules?.available) reasons.push('自动规则库读不出，无法确认规则与规则持仓');
-      else {
-        const open = rules.rules.filter(rule => rule.live && (rule.live.enabled || rule.live.held || rule.live.pending || rule.live.job || rule.live.phase === 'review')).length;
-        if (open) reasons.push(`有 ${open} 条原油 / 海力士实盘规则仍启用，或留有持仓、待核对的任务`);
-      }
-      if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get()) {
-        const native = (store.db.prepare('SELECT COUNT(*) AS count FROM native_spread_rules WHERE ended=0').get() as { count: number }).count;
-        if (native) reasons.push(`有 ${native} 条原生跨所套利规则未结束（它们用这些执行账户下单）`);
-      }
-      return reasons;
-    },
-    options: () => {
-      if (!options) return [];
-      // Not started (retrying in the background): what its store still holds from the last run cannot be seen from here.
-      const state = options.running()?.engine.stateView();
-      if (!state) return ['期权还没有启动成功，无法确认上次运行留下的任务与委托；启动后再关闭，或手工编辑 config.json 的 disabledModules'];
-      return [state.busy ? '有进行中的任务、委托或 RFQ' : '', state.schedule.enabled ? '定时开仓仍开着，请先在期权页关闭' : ''].filter(Boolean);
-    },
-    crossex: () => {
-      if (!crossex) return [];
-      // It refuses to start over an order whose outcome is unknown (docs/crossex.md): not started is not idle.
-      const runtime = crossex.runtime();
-      if (!runtime) return ['CrossEx 还没有启动成功，无法确认是否有待核实的委托；启动后再关闭，或手工编辑 config.json 的 disabledModules'];
-      const status = runtime.live.updateStatus();
-      return status.busy ? [status.reason ?? '有在途的实盘请求或委托'] : [];
-    },
-    ondo: () => {
-      const state = ondo?.views.state() as { phase: string; live: boolean; recovery?: unknown } | undefined;
-      if (!state) return [];
-      return [state.live && state.phase !== 'stopped' ? '实盘挂单会话还在运行，请先在 Ondo 页停止' : '', state.recovery ? '上次会话的撤单与成交核对还没完成' : ''].filter(Boolean);
-    },
-  };
   const nativeDetails = createNativeSpreadDetails({
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
@@ -646,7 +600,86 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       credentialVersion: row.credential_version,
     })),
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
-    varScreenerDetail: base => varScreener?.listingDetail(base) ?? null,
+    varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
+  });
+  const boundModules = assembleExecutorModules({
+    oil: oil ? {
+      views: { oil: oilViews(oil, executor, oilRules, oilPnl), hynix: hynixViews(oil, executor, hynixBalance!), goldoil: goldoilViews(oil, executor) },
+      run: context => oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')),
+      busy: () => oilSwitchBlockers(executor, store.db, oilRules),
+    } : undefined,
+    native: {
+      views: {
+        nativeSpread: {
+          varSession: {
+            view: () => variationalSession.tradingView(),
+            update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
+            refreshNow: async body => {
+              const reply = await variationalSession.refreshNow(body);
+              return { ...variationalSession.tradingView(), rotated: reply.rotated };
+            },
+            remove: async body => {
+              const reply = await variationalSession.remove(body);
+              await asset?.markSharedVariationalDisconnected?.().catch(() => undefined);
+              return reply;
+            },
+          },
+          symbols: () => {
+            const live = varDirectory?.nativeBases();
+            const bases = live ?? [...NATIVE_BASES];
+            return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
+          },
+          details: (input, signal) => nativeDetails(input, signal),
+        },
+      },
+      run: context => executor.nativeConfigured() ? executor.nativeLoop(context) : [],
+    },
+    variationalSession: {
+      run: context => variationalSession.loop(context).catch(error => {
+        process.stderr.write(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}\n`);
+      }),
+      beginStop: () => variationalSession.stop(),
+    },
+    monitor: monitor ? {
+      views: { monitor: monitorViews(monitor) },
+      run: context => monitorLoops(monitor, context),
+      beginStop: () => stopMonitor(monitor),
+    } : undefined,
+    asset: asset ? { views: { asset } } : undefined,
+    options: options ? {
+      views: { options: options.views },
+      run: context => options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) }),
+      busy: () => optionsSwitchBlockers(options),
+      beginStop: () => options.abort(),
+    } : undefined,
+    crossex: crossex ? {
+      views: { crossex: crossex.views },
+      run: context => crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) }),
+      busy: () => crossexSwitchBlockers(crossex),
+      beginStop: () => crossex.abort(),
+    } : undefined,
+    ondo: ondo ? {
+      views: { ondo: ondo.views },
+      // Samples reward markets and withdraws live quotes inside the drain.
+      run: context => ondo.loop(context),
+      busy: () => ondo.switchBlockers(),
+    } : undefined,
+    ...observers,
+    dex: dex ? {
+      views: { varlighter: dex.forward },
+      async run(context) {
+        try {
+          while (!context.stopped()) {
+            try { await dex.tick(); }
+            catch (error) { process.stderr.write(`DEX 价差服务巡检出错：${error instanceof Error ? error.message : String(error)}\n`); }
+            await context.pause(DEX_TOKEN_TICK_MS);
+          }
+        } finally { dex.close(); }
+      },
+    } : undefined,
+    mev: { views: { mev: mev.views }, run: context => mev.loop(context), beginStop: () => mev.shutdown() },
+    fundingbook: { views: { fundingbook: fundingbook.views }, run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
+    asterUnwind: { views: { asterUnwind: asterUnwind.views }, run: context => asterUnwind.loop(context), beginStop: () => asterUnwind.beginStop() },
   });
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
@@ -661,45 +694,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         const window = balanceWindow(range, Date.now());
         return window && { pairId, range, ...window, points: [], unavailable: `余额采样库无法打开，走势图不可用：${samplesError ?? '未知原因'}（不影响划转与 ADL）` };
       },
-      ...(oil ? { oil: oilViews(oil, executor, oilRules, oilPnl), hynix: hynixViews(oil, executor, hynixBalance!), goldoil: goldoilViews(oil, executor) } : {}),
-      ...(monitor ? { monitor: monitorViews(monitor) } : {}),
-      nativeSpread: {
-        varSession: {
-          view: () => variationalSession.tradingView(),
-          update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
-          refreshNow: async body => {
-            const reply = await variationalSession.refreshNow(body);
-            return { ...variationalSession.tradingView(), rotated: reply.rotated };
-          },
-          remove: async body => {
-            const reply = await variationalSession.remove(body);
-            await asset?.markSharedVariationalDisconnected?.().catch(() => undefined);
-            return reply;
-          },
-        },
-        symbols: () => {
-          const live = varScreener?.nativeBases();
-          const bases = live ?? [...NATIVE_BASES];
-          return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
-        },
-        details: (input, signal) => nativeDetails(input, signal),
-      },
+      ...boundModules.views,
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
-      ...(asset ? { asset } : {}),
-      ...(options ? { options: options.views } : {}),
-      ...(crossex ? { crossex: crossex.views } : {}),
-      ...(ondo ? { ondo: ondo.views } : {}),
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       ...(updates ? { update: updates } : {}),
-      ...(news ? { news: newsViews(news) } : {}),
-      ...(varScreener ? { varScreener: varScreener.views } : {}),
-      ...(dex ? { varlighter: dex.forward } : {}),
-      mev: mev.views,
-      fundingbook: fundingbook.views,
-      asterUnwind: asterUnwind.views,
     },
-    ...(importDir ? { imports: { submit: (body: unknown) => { guardModuleSwitch(body, modules ?? [], moduleProbes); return submitImportRequest(importDir, body); }, latest: () => readImportResult(importDir),
+    ...(importDir ? { imports: { submit: (body: unknown) => { guardModuleSwitch(body, modules ?? [], boundModules.probes); return submitImportRequest(importDir, body); }, latest: () => readImportResult(importDir),
       ...(socketPath !== undefined ? { legacyUpdate: () => legacyUpdateJob(importDir) } : {}) } } : {}),
     startedMessage: `ASTER 服务已启动（${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}）`,
     background: context => [
@@ -748,46 +749,17 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         client, credentials: byAddress.get(accountId)!, accountId, stopped: context.stopped, pause: context.pause, ...(connect ? { connect } : {}),
         push: (id, event) => { streams.onMessage(id); trading.push(id, event); }, onState: (connected, reason) => streams.onState(accountId, connected, reason),
       })),
-      ...(oil ? oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')) : []),
-      ...(executor.nativeConfigured() ? [executor.nativeLoop(context)] : []),
-      variationalSession.loop(context).catch(error => { process.stderr.write(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}\n`); }),
-      ...(monitor ? monitorLoops(monitor, context) : []),
-      ...(options ? [options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) })] : []),
-      ...(crossex ? [crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) })] : []),
-      // Samples the reward markets; on stop it withdraws a live session's quotes inside the drain.
-      ...(ondo ? [ondo.loop(context)] : []),
-      ...(news && newsOptions ? [newsLoop(news, newsOptions, context)] : []),
-      ...(varScreener ? [varScreener.run(context)] : []),
-      ...(dex ? [(async () => {
-        try {
-          while (!context.stopped()) {
-            try { await dex.tick(); }
-            catch (error) { process.stderr.write(`DEX 价差服务巡检出错：${error instanceof Error ? error.message : String(error)}\n`); }
-            await context.pause(DEX_TOKEN_TICK_MS);
-          }
-        } finally { dex.close(); }
-      })()] : []),
-      mev.loop(context),
-      fundingbook.loop(context),
-      asterUnwind.loop(context),
+      ...boundModules.run(context),
       ...(config.watch && secrets.watch ? [watchLoop(watch = createWatch({ config: config.watch, secret: secrets.watch, problem: context.notReady, ...(watchOptions?.fetchImpl ? { fetchImpl: watchOptions.fetchImpl } : {}), log: line => process.stderr.write(`${line}\n`) }), context, watchOptions)] : []),
     ],
     onStopping: (reason, detail) => {
       const text = reason === 'signal' ? '【服务停止】收到停止信号，正常退出' : `【服务异常停止】${detail || reason}。请查看服务日志和运行状态`;
       try { notifier.poll(); } catch { /* A failed event read must not suppress the stop alert. */ }
       try { notifier.notify(text, reason === 'signal' ? 'service-lifecycle' : 'service-fault'); } catch { /* best effort */ }
-      variationalSession.stop();
-      if (monitor) stopMonitor(monitor);
       // A beat or a version check in flight must not hold the stop for its timeout.
       watch?.abort();
       updates?.abort();
-      // A CrossEx or options start in flight gives up rather than hold the shutdown up.
-      crossex?.abort();
-      options?.abort();
-      // MEV：先让引擎不再发新交易，再中止在途的节点请求，这一轮不占满停服的等待时间。
-      mev.shutdown();
-      fundingbook.shutdown();
-      asterUnwind.beginStop();
+      boundModules.beginStop();
     },
     onStopped: async lateLeaseLoss => {
       // Events from the drain (an unknown transfer, an ADL batch) go out now rather than at the next start.
@@ -856,7 +828,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), ...(config.news === false ? {} : { news: {} }), ...(config.varScreener === false ? {} : { varScreener: {} }), ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

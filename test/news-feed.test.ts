@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EQN_REST, EQN_WS, numberFromUrl, parsePushFrame, parseRestItem, parseRestPage } from '../src/news/eqn.ts';
 import { createNewsFeed, MOVES_INTEREST_MS, MOVES_POLL_MS, PING_MS, SILENT_MS, type NewsSocket } from '../src/news/feed.ts';
-import { newsLoop, newsViews } from '../src/service/news.ts';
+import { newsHttp, newsLoop, newsViews } from '../src/service/news.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 
 const T0 = Date.parse('2026-11-19T12:00:00Z');
@@ -272,7 +272,8 @@ test('接口：没开快讯 404，循环开始前 503，之后返回快讯与异
   const { createHarness } = await import('./harness.ts');
   const h = createHarness();
   const holder: { feed: ReturnType<typeof createNewsFeed> | null } = { feed: null };
-  const views: { news?: ReturnType<typeof newsViews> } = {};
+  let mountedViews: ReturnType<typeof newsViews> | undefined;
+  const views = { moduleHttp: [newsHttp(() => mountedViews)] };
   const { createReadTokens } = await import('../src/read-token.ts');
   const tokenDir = mkdtempSync(join(tmpdir(), 'tp-news-token-'));
   const server = createExecutorServer({ executor: h.ex, accessToken: 'news-token-0001', views, readTokens: createReadTokens({ dir: tokenDir, log: () => {} }) });
@@ -283,7 +284,7 @@ test('接口：没开快讯 404，循环开始前 503，之后返回快讯与异
     const get = (path: string, withCookie = true) => fetch(base + path, { headers: withCookie ? { cookie } : {} });
     assert.equal((await get('/api/news', false)).status, 401);
     assert.equal((await get('/api/news')).status, 404);
-    views.news = newsViews(holder);
+    mountedViews = newsViews(holder);
     const starting = await get('/api/news/moves');
     assert.equal(starting.status, 503);
     assert.equal((await starting.json() as { message: string }).message, 'EQN 快讯正在启动');
@@ -303,8 +304,8 @@ test('接口：没开快讯 404，循环开始前 503，之后返回快讯与异
     assert.equal(moves.channels.length, 4);
     // 展示读取的版本协商：列表没变回 204，但视图每次都照常生成（异动行情靠这次读取判断“有人在看”）。
     let produced = 0;
-    const real = views.news;
-    views.news = { flash: () => { produced++; return real.flash(); }, moves: () => { produced++; return real.moves(); } };
+    const real = mountedViews;
+    mountedViews = { flash: () => { produced++; return real.flash(); }, moves: () => { produced++; return real.moves(); } };
     for (const path of ['/api/news', '/api/news/moves']) {
       const known = (path: string, version: string) => fetch(base + path, { headers: { cookie, 'x-pa-read-cache': version } });
       const first = await known(path, '1');

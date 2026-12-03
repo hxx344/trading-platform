@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ContractError, exactKeys } from '../contracts.ts';
 import type { RunContext } from '../runtime.ts';
+import type { ModuleHttp } from './module-routes.ts';
 import { createVarScreenerFeed, MAX_STATS_RETRY_MS, type VarScreenerFeed, type VarScreenerOptions } from '../var-screener/feed.ts';
 import type { VarScreenerView } from '../var-screener/model.ts';
 import { readBounded } from './handoff-file.ts';
@@ -9,6 +11,69 @@ import { readBounded } from './handoff-file.ts';
 export interface VarScreenerViews {
   view(options?: { touch?: boolean }): VarScreenerView | null;
   setWatch(symbols: readonly string[]): { watching: string[]; limit: number } | null;
+}
+
+export function varScreenerHttp(views: () => VarScreenerViews | undefined): ModuleHttp {
+  const available = (): VarScreenerViews => {
+    const view = views();
+    if (!view) throw new ContractError(404, 'not_found', '本服务没有开启 Var 标的筛选');
+    return view;
+  };
+  const ready = <T>(view: T | null): T => {
+    if (view === null) throw new ContractError(503, 'not_ready', 'Var 标的筛选正在启动');
+    return view;
+  };
+  return {
+    key: 'varScreener',
+    enabled: () => views() !== undefined,
+    routes: [
+      {
+        method: 'GET',
+        path: '/api/var-screener',
+        handle({ url, access }) {
+          const view = available();
+          const onlyOpen = url.searchParams.get('onlyOpen');
+          const compact = url.searchParams.get('compact');
+          if (onlyOpen !== null && onlyOpen !== '0' && onlyOpen !== '1') throw new ContractError(400, 'invalid_query', 'onlyOpen 须为 0 或 1');
+          if (compact !== null && compact !== '0' && compact !== '1') throw new ContractError(400, 'invalid_query', 'compact 须为 0 或 1');
+          const raw = ready(view.view({ touch: access === 'session' }));
+          let items = raw.items;
+          if (onlyOpen === '1') items = items.filter(item => item.marketStatus !== 'closed');
+          if (compact === '1') {
+            items = items.map(item => {
+              let externalFunding = item.externalFunding;
+              if (externalFunding.length > 1) {
+                const ref = item.fundingAnnualized ?? 0;
+                let best = externalFunding[0]!;
+                for (const candidate of externalFunding.slice(1)) {
+                  if (Math.abs(candidate.annualized - ref) > Math.abs(best.annualized - ref)) best = candidate;
+                }
+                externalFunding = [best];
+              }
+              return { ...item, name: '', externalFunding };
+            });
+          }
+          return { status: 200, body: items === raw.items ? raw : { ...raw, items } };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/var-screener/watch',
+        async handle({ readJson }) {
+          const view = available();
+          const { symbols } = exactKeys(await readJson(), ['symbols']);
+          if (
+            !Array.isArray(symbols)
+            || symbols.length > 20
+            || symbols.some(item => typeof item !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/.test(item) || !item.replace(/-(?:PERP|SWAP)$/i, ''))
+          ) {
+            throw new ContractError(400, 'invalid_symbols', 'symbols 须为最多 20 个标的代码字符串的数组');
+          }
+          return { status: 200, body: ready(view.setWatch(symbols)) };
+        },
+      },
+    ],
+  };
 }
 
 /** A restart must respect a confirmed public REST Retry-After. Market data is always reacquired. */

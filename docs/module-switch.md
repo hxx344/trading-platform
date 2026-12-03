@@ -50,7 +50,7 @@
 
 ## 4 受理前的拦截（服务进程）
 
-服务在把请求交给助手之前调用 `guardModuleSwitch`（`src/service/module-guard.ts`）。只检查「关闭一个当前开着的模块」：
+服务在把请求交给助手之前调用 `guardModuleSwitch`（`src/service/module-guard.ts`）。执行账户、期权、CrossEx 和 Ondo 在运行清单中提供各自的忙碌检查。开关所用的键、默认值和顺序由 [固定配置清单](../src/service/module-config.ts) 提供，导入助手通过同一清单校验交接请求。服务只在关闭当前开启的模块时检查忙碌状态。
 
 | 模块 | 不能关闭的情形 |
 | --- | --- |

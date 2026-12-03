@@ -13,7 +13,7 @@ import { SimulatedVenue } from '../src/sim-venue.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
-import { createVarScreenerModule } from '../src/service/var-screener.ts';
+import { createVarScreenerModule, varScreenerHttp } from '../src/service/var-screener.ts';
 import { fakeVarScreener } from '../test/var-screener-fake.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 
@@ -160,7 +160,7 @@ const run = runExecutor({
   app,
   passes: ['jobs', 'transfers'],
   views: {
-    varScreener: screener.views,
+    moduleHttp: [varScreenerHttp(() => screener.views)],
     nativeSpread: {
       varSession: {
         view: () => varSession.tradingView(),

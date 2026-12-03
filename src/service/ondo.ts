@@ -32,6 +32,7 @@ export interface OndoViews {
 
 export interface OndoModule {
   views: OndoViews;
+  switchBlockers(): string[];
   loop(context: { stopped(): boolean; pause(ms: number): Promise<void> }): Promise<void>;
   /** Stops the quoting timer without waiting (a start that failed later in main.ts) and releases the key's host lock. */
   close(): Promise<void>;
@@ -134,6 +135,13 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
 
   return {
     views,
+    switchBlockers() {
+      const state = mm.state();
+      return [
+        state.live && state.phase !== 'stopped' ? '实盘挂单会话还在运行，请先在 Ondo 页停止' : '',
+        state.recovery ? '上次会话的撤单与成交核对还没完成' : '',
+      ].filter(Boolean);
+    },
     async loop(context) {
       const collecting = rewards.run(context).catch(error => { log(`Ondo 奖励盘口采集异常退出：${error instanceof Error ? error.message : String(error)}`); });
       // The pause wakes as soon as the service stops.

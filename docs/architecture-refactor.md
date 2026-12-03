@@ -1,6 +1,6 @@
 # 交易平台的策略、执行与模块重构方案
 
-设计基线为 2026-12-03 的 `v0.158.0`（`6117836`）。A 至 H 已落地。`v0.166.0` 补齐执行服务的模块清单、公开资金费率排行、两种原生开仓接线，以及原油、海力士和金油的执行政策装配。第 5 至 7 节保留此前各批和 v0.166.0 的证据。第 8 节记录从 v0.166.0 继续完成业务装配和执行域整理的范围与验收。
+设计基线为 2026-12-03 的 `v0.158.0`（`6117836`）。各批完成后的共同基线为正式 `v0.166.2`。本轮补齐公开采集归属、按宿主装配能力，以及各执行域的原请求号受理与结果查询。四个常驻服务继续按既有权限运行。第 5 至 8 节保留已发布版本的实施与验收记录，包括 C1 当时在执行面运行的筛选样板。第 9 节记录本轮逐项验收。
 
 ## 1. 重构要解决的问题
 
@@ -18,27 +18,29 @@
 
 按业务组织模块，按权限向模块提供能力。模块是能被配置、运行、停用和观察的业务单元，可以提供筛选、告警，也可以包含多条交易策略。策略负责一次判断。模块的运行代码负责调度、持久化和跟踪结果。执行域指有权受理某类交易、使用相应凭据、写执行账本并在重启后接管的代码和进程。
 
-四个常驻服务通过本机协议协作。浏览器先到控制面，执行面在启动时装配模块。行情进程负责公开数据和排行检查点，DEX 负责自己的场所签名与执行账本。导入、模块开关与更新请求由相应服务写入受控交接目录，root 助手负责认领和写回。
+四个常驻服务通过本机协议协作。浏览器先到控制面，执行面处理会话并将写操作交给有权受理的业务域。行情进程持有公开采集、资金费率排行、Var 与 EQN 的采集状态，以及 Var 的限流期限。DEX 持有自己的场所签名与执行账本。导入、模块开关与更新请求由相应服务写入受控交接目录，root 助手负责认领和写回。
 
 ```mermaid
 flowchart TB
-    accTitle: 四个常驻服务的调用与受控交接
-    accDescr: 浏览器访问 control，control 把业务请求转发 executor。executor 读取 market 公开数据并访问 dex。配置与更新通过交接目录提交给 root 助手。
-    Browser["浏览器"] -->|页面和 API| Control["control<br/>页面资源与转发"]
-    Control -->|本机 HTTP 转发| Executor["executor<br/>启动装配、会话与业务请求"]
-    Executor -->|公开行情与排行 IPC| Market["market<br/>公开数据、排行与检查点"]
-    Executor -->|业务 IPC| Dex["dex<br/>场所签名与独立执行账本"]
+    accTitle: 四个常驻服务的调用和权威状态
+    accDescr: 浏览器访问 control。control 把会话和业务请求转发 executor。executor 通过本机 IPC 读取 market 的公开数据并访问 dex 的执行服务。配置与更新通过受控目录交给 root 助手。
+    Browser["浏览器"] -->|页面和 API| Control["control<br/>页面资源与 HTTP 转发"]
+    Control -->|本机 HTTP| Executor["executor<br/>会话、主 SQLite、ASTER 与 MEV"]
+    Executor -->|启用声明与公开数据 IPC| Market["market<br/>盘口、资金费排行、Var 与 EQN"]
+    Executor -->|业务 IPC| Dex["dex<br/>独立 SQLite 与场所签名"]
     Executor -->|导入及模块开关交接| Helpers["root 导入与更新助手"]
     Control -->|更新交接| Helpers
 ```
 
-| 现有运行单元 | 在目标架构中承担的职责 |
+| 现有运行单元 | 当前职责和权限 |
 | --- | --- |
-| `control` | 提供浏览器入口、页面资源和在线更新交接，按私有协议转发请求。会话校验和交易受理由现有责任方处理。[控制面](../src/control/main.ts) · [执行面 HTTP](../src/http.ts) |
-| `market` | 承接公开行情订阅、历史、快照和资金费率排行，向调用方提供来源、收包时间和连接状态。私有账户读取与 DEX 专用行情按各自权限和时效在所属进程装配。[行情协议](../src/market/protocol.ts) · [资金费率排行](funding-ranking.md) |
-| `executor` | 装配观察模块、原生双腿、ASTER 划转和 ADL 等业务。双腿任务的写者租约、账户合约锁、请求去重、订单核对与接管归执行器。期权等模块保留各自的执行语义。[服务入口](../src/service/main.ts) · [模块装配](../src/service/executor-modules.ts) · [执行边界](executor.md) |
-| `dex` | 装配 DEX 的采集、录制、策略和实盘执行。签名、在途意图和持仓核对由 DEX 负责，执行面通过本机协议访问。[DEX 协议](../src/dex/protocol.ts) · [DEX 实盘设计](dexspread.md) |
-| 安装、导入与更新助手 | 按现有权限处理配置、迁移及服务激活。常驻服务通过交接接口提交请求，root 助手的入口和文件权限独立验证。[模块导入](module-import.md) · [系统更新](update.md) |
+| `control` | 提供浏览器入口、页面资源和在线更新交接，按本机协议转发请求。执行面校验会话，各执行域受理自身交易请求。[控制面](../src/control/main.ts) · [执行面 HTTP](../src/http.ts) |
+| `market` | 由专用服务账户运行。公开行情、历史、快照和资金费率排行，以及 Var 标的筛选、EQN 快讯和异动由本进程采集。Var 向执行面提供公开标的目录和限流期限。主配置、账户凭据和执行数据目录受服务权限隔离。[行情装配](../src/market/modules.ts) · [公开采集](../src/market/observer-data.ts) · [服务单元](../deploy/trading-platform-market.service) |
+| `executor` | 处理页面会话、只读令牌、业务装配和公开读投影。主租约和主 SQLite 承载通用双腿、ASTER 划转及 ADL。GTX 用独立账本，并在发包前检查同一主租约。期权、CrossEx、Ondo 和 MEV 保留各自的受理、凭据和结果核对方式。原油、海力士和金油沿用各自的交易政策。[服务入口](../src/service/main.ts) · [执行模块](../src/service/executor-modules.ts) · [GTX](aster-unwind.md) |
+| `dex` | 用独立服务账户和状态目录装配 DEX 采集、录制、策略与执行。专用 SQLite、场所凭据、签名、在途意图和持仓核对由 DEX 持有。执行面按本机协议访问。[DEX 服务单元](../deploy/trading-platform-dex.service) · [DEX 协议](../src/dex/protocol.ts) |
+| 安装、导入与更新助手 | 按已有权限处理配置、迁移及独立组件激活。常驻服务通过交接接口提交请求，root 助手核对入口和文件权限后处理。[模块导入](module-import.md) · [系统更新](update.md) |
+
+OKX 原有的 `depositCatalog` 和 `depositBook` 向 market 提供受限的合约、币链入金资格和时效投影。真实充值地址、账户凭据和资产账本由 executor 持有，并在执行时作最终校验。Var 和 EQN 的采集使用公开来源和公开资金费读取。[原有监控投影](../src/service/remote-monitor.ts) · [充值证明](../src/service/chain-arb-ledger.ts)
 
 第一轮在这四个常驻服务中显式装配模块。随 `executor` 打包的策略，即使源码已独立，发布时仍可能重启 `executor`。当出现“执行器持续运行期间必须独立发布策略”的需求，再单独设计策略进程和跨进程受理协议。
 
@@ -53,11 +55,15 @@ flowchart TB
 
 **策略判断。** 输入是带时刻的快照、已确认持仓、策略状态、参数和判定时刻。输出是“继续观察”或带理由的业务意图。以“持续 30 秒”为例，参数和持续区间归策略，报价过期或连接换代时中断计时。在回放中注入历史快照与时钟，用同一段判断比较触发时刻和意图。实盘凭据和交易连接器只交给所属执行域。
 
-`executor` 启动时从各业务工厂读取静态声明。声明可提供 HTTP 方法和路径、后台循环、停止通知、启用配置、开关键、忙碌探测以及页面标志。原油、海力士、金油、原生跨所、期权、CrossEx、Ondo、ASTER 划转与 ADL、ASTER GTX、资产、资金费组合、MEV、监控与排行、Var 筛选、EQN 快讯和 DEX 页面转发均走这条路径。Variational 会话续期登记一次。业务所需的读取器或写入回调在入口注入。重复路径或页面标志、无效或不一致的配置和开关键会使装配失败。[启动装配](../src/service/main.ts) · [模块合同](../src/executor-module.ts) · [路由注册](../src/module-routes.ts)
+实际宿主先核对工厂的 `owner`，再按能力声明检查必需、可选与禁止的绑定。接入模块时登记其最小读取器、写回调和生命周期。HTTP 方法、路径、页面标志、开关键和配置归属都在启动时核对。错误宿主、重复路由、无效绑定或缺失必需能力会使该次装配失败，已启动资源随之清退。[宿主校验](../src/module-capabilities.ts) · [执行模块合同](../src/executor-module.ts) · [路由注册](../src/module-routes.ts)
+
+- `market` 装配公开盘口、资金费率排行、Var 与 EQN 的采集和检查点，并提供期权、Ondo 和 CrossEx 使用的公开行情操作组。
+- `executor` 装配原油、海力士、金油、原生跨所、ASTER 划转与 ADL、GTX、资产、资金费组合、期权、CrossEx、Ondo 与 MEV 的业务。监控与排行、Var 筛选、EQN 快讯和 DEX 的页面入口在此处理会话和授权转发。Variational 会话续期登记一次。
+- `dex` 装配自己的行情、录制、签名和交易执行。受控的页面与状态查询经 executor 转发。
 
 HTTP 宿主管理 Origin、会话与写请求标记、只读令牌白名单和脱敏、体积上限、展示缓存、断连与流式传输。共享执行入口、运行状态、日志、通知、导入和更新仍由宿主提供，优先匹配其固定路由。业务以普通或参数路径注册处理器，可声明未知子路径的响应、较大的输入上限和发送前复核。配置已有 root 助手认可、模块已有会话或令牌授权时，登记路由复用原权限。新增授权仍须明确修改白名单及相关配置合同。[执行面 HTTP](../src/http.ts) · [公共执行接口](../src/http-execution.ts) · [只读令牌](mcp.md)
 
-Var 筛选在 `executor` 读取公开资金费率，向原生跨所提供标的列表和详情。EQN 快讯提供公开信息。两者沿用已有默认开关及只读令牌范围与脱敏规则，Var watch 的写请求继续要求会话和页面标记。资金费率排行由配置了合约价差的监控模块登记，页面用会话读取。监控模块停用或未配置合约价差时入口返回 404，运行中暂停时返回 423 并作废在途应答。已配置但行情服务不支持新操作或断开时，排行单独返回 503。[Var 标的筛选](var-screener.md) · [EQN 快讯](news.md) · [排行转发](../src/service/funding-ranking.ts)
+Var 筛选在 `market` 使用公开资金费率和公开标的源。执行面只读取当前连接代次的公开目录，给原生跨所提供标的列表与详情。EQN 由 market 采集，执行面继续按现有会话、开关和只读令牌权限提供页面，Var 关注列表写操作仍要求会话和页面请求标记。未配置 market 的本地预览可直接采集。已配置 market 时，同一连接代次明确不支持该操作才启用旧版采集；普通断链返回暂不可用并清除旧目录。资金费率排行继续由已配置合约价差的监控模块登记，页面通过会话读取。停用或未配置时返回 404，暂停时返回 423 并作废在途应答，排行上游断开或不兼容时返回 503。[Var 标的筛选](var-screener.md) · [EQN 快讯](news.md) · [观察桥](../src/service/observer-bridge.ts) · [排行转发](../src/service/funding-ranking.ts)
 
 配置和启停使用固定的配置声明、现有设置页和导入命令。root 助手从受控交接读取固定模块键。执行账户、期权、CrossEx 和 Ondo 各自报告仍需处理的任务，例如期权启动失败时仍须核对旧委托。模块可暂停新信号，在途任务由原执行方核对。工作台的配置和数据继续通过现有导入路径接入。[配置声明](../src/service/module-config.ts) · [忙碌判断](../src/service/module-guard.ts) · [模块开关](module-switch.md) · [导入流程](module-import.md)
 
@@ -224,3 +230,28 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 发布流程的 `build`、`ci`、`publish` 全部通过。正式发布页有 22 项发布说明与 5 个资产，`SHA256SUMS` 所列四个发布文件的 SHA-256 与 GitHub 资产摘要一致。[发布流程](https://github.com/hxx344/trading-platform/actions/runs/47165179988) · [正式 v0.166.2](https://github.com/hxx344/trading-platform/releases/tag/v0.166.2)
 
 用正式 `v0.166.0` 标签归档核对模块工作包 `3ab568d`，executor 和 control 指纹变化，market 与 dex 指纹一致。Windows 扩展回归与正式标签都复现了文件模式、目录同步、资产备份和大请求断连等平台限制。Windows 验收使用临时账本和 HTTP、IPC、场所替身。安装与 systemd 证据来自 CI 的隔离 Ubuntu 运行器。[组件指纹脚本](../deploy/component-digests.mjs) · [平台 CI](../.github/workflows/ci.yml)
+
+## 9. 补齐四服务架构的逐项验收
+
+本轮按架构图从部署归属、公开采集、宿主能力、交易原号和行情连续性五项验收。本节阶段检查使用正式 `v0.166.2`（`7feecb58988a17191d79c0ece54829e69c5d3fb1`）作回退对照。Windows 检查采用临时账本、本机 HTTP/IPC、公开行情与场所替身。新旧混跑还使用该正式版归档，校验 SHA-256 `85dfd6855d19de82a5918c98f5c29e9b091035a67340521bfb07dad4b72c8f01`。[v0.166.2 发行记录](https://github.com/hxx344/trading-platform/releases/tag/v0.166.2)
+
+| 架构图要求 | 对照验收与依据 |
+| --- | --- |
+| 四服务、原业务规则与权威账本 | 启动单元和进程边界核对 `control`、`executor`、`market` 与 `dex`。ASTER 划转与 ADL 继续共用主 SQLite 与主租约，GTX 独立账本借用该租约，MEV 仍由 executor 管理。DEX 自有状态和签名。原油、海力士规则与已有归属按定向业务测试核对。[执行装配](../test/executor-modules.test.ts) · [GTX](../test/aster-unwind.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts) · [DEX 服务](../deploy/trading-platform-dex.service) |
+| Var、EQN 和资金费率归 market | Var、EQN 的采集和限流状态由 market 的公开能力运行，执行面按启用和代次提供受控入口。旧 market 在同一连接代次明确不支持时，执行面启用兼容采集。双向 IPC、原生目录、429 期限、两步独立回退、资金费率排行有固定用例。[公开采集](../test/market-observers.test.ts) · [限流交接](../test/var-cooldown-handoff.test.ts) · [资金费率排行](../test/market-funding-ranking.test.ts) · [权限单元](../deploy/trading-platform-market.service) |
+| 宿主按 `owner` 和 `requires` 装配 | 正常工厂和实际启动入口检查宿主归属、最少能力、路由重复和缺失。观察绑定失败能关主库、清退资源以及同目录重启，DEX 在打开账本前拒绝错误令牌投影。原模块停用与清退继续走原入口。[宿主能力](../test/module-host-capabilities.test.ts) · [执行装配](../test/executor-modules.test.ts) |
+| 各域原号受理与只读查询 | 主执行、ASTER 与 GTX、期权、CrossEx、Ondo、MEV 及 DEX 用各自权威域保存受理。用不同会话、重复编号、重启、响应丢失和旧发行版核对原引用及派发数。[主域](../test/trade-request-main.test.ts) · [HTTP](../test/http.test.ts) · [CrossEx](../test/crossex/live-runtime.test.mjs) · [期权](../test/options.test.ts) · [Ondo](../test/ondo-service.test.ts) · [MEV](../test/mev-setup.test.ts) · [DEX](../test/dex-trade-commands.test.ts) |
+| 行情中断时查撤、补对冲和报价保护 | 断链时按原订单查撤，已确认成交按实际量补对冲。首腿和调平遵守有效盘口与原截止，旧代次、过期与超前均无新增风险委托。[行情连续性](../test/market-continuity.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts) |
+
+### 固定点证据
+
+- **公开采集与回退。** `ab7bf010cd0038545f3a711b2c25e06ef06ce1e5` 的公开采集、资金费率、Var 和 EQN 测试 56 项通过。旧 executor 配新 market 时旧进程继续采集，新 market 等待启用声明。新 executor 配旧 market 时，同一连接明确不支持才启动旧采集，换代后先清退兼容采集，再由新 market 接管。原生目录恢复，旧订阅归零。`f9814403a4a1da7cafb469dc0f4cd7d869d5d8ee` 收到替身 429 后在原子写入与 IPC 投影之间停止。安装交接将原期限交给正式版，期限前请求为 0，期限后恢复一次公开请求。`45201d25ecbcbcd6c1ece201ddad825b03488dd5` 的原生 Git Bash 安装夹具再验证先回 market、后回 executor，和旧 IPC 较短期限的保护。四个服务单元的原归属、原有 OKX 窄投影及 market 状态与执行账本的路径隔离按固定源码核对。
+- **正常宿主与路由。** `45201d25ecbcbcd6c1ece201ddad825b03488dd5` 的拓扑、装配和路由 55 项通过。正常生产入口拒绝错误宿主、重复或缺失绑定。DEX 令牌投影在打开账本前校验。`control → executor → DEX` 的回执由原会话读回。`8cb617b606bc6e13356f20c7554d67a91b3d6bb5` 又验证一个清理回调报错后继续清退，其余资源释放且同目录能重启。
+- **主域原号与会话。** `45201d25ecbcbcd6c1ece201ddad825b03488dd5` 实测旧→新→旧和新→旧→新各重开同一主 SQLite。原号 `24bada5c-5a8a-4e2d-8112-6cb69e50817d` 与 `f0678094-84b1-4aa2-a216-bd9115173ce4` 各保留 1 个任务，两个场所各 1 次委托。原会话查回原任务，其他会话查不到，未登录返回 401。真实正式版 MEV 路由收到版本化部署请求 `06a23bd4-49bf-4616-92b5-f72f2c602083` 在分派前返回 404，替身链写入为 0。旧客户端的普通旧入口仍能提交 1 次。
+- **各业务域恢复。** `8cb617b606bc6e13356f20c7554d67a91b3d6bb5` 核对生产装配的资源清退，CrossEx 与正式旧版同库混跑，MEV 部署掉答后的交易哈希，期权、RFQ 和 Ondo 的最初业务引用，GTX 持租清退与重新启动。CrossEx 83 项通过，23 项按工作台账户写者的既有条件跳过。独立域测试中，两项旧测试夹具因沿用旧查询挂载返回 503，临时改用生产装配后均读回原回执。另两项实账户锁和文件链接失败在 Windows 的正式回退版上同样出现。
+- **DEX 操作号。** `d5cfd37dfb521b8832331e5d146c22144c577898` 的原号 `dex-v1-settings-write-f26e03d1-8ec7-438c-9fe7-05f854066f9a` 写入后丢失响应，独立 DEX 重启后原号查回修订 1。业务受理和原号查询各 1 次。同一正式回退发行包的旧测速入口拒绝新格式并发出 0 笔探针，裸 UUID `21d78d70-9662-4c25-8b64-bb75d7c10a78` 保持兼容，重复受理只发 1 笔替身探针。
+- **行情连续性。** `45201d25ecbcbcd6c1ece201ddad825b03488dd5` 复用原行情连续性与海力士调平测试，27 项通过。另用该点的 executor 配正式旧版的市场进程替身，断线时按原单 `pa1-d2b275efa7f24790a1580567-0` 查询 2 次、撤 1 次、无新增委托。海力士原请求 `4e7ae236-024a-423e-8048-cfedeee1be0c` 在行情断开时等待，新行情代次有效后同一任务提交 1 次，主租约代次保持 1。已有用例同时覆盖确认成交的补对冲与过期、超前、旧代次盘口的发单保护。[行情连续性](../test/market-continuity.test.ts) · [海力士调平](../test/hynix-rebalance.test.ts)
+
+### 最终联合候选
+
+上述阶段结果以各自提交为准。最新正式版为 `v0.167.1`（`5649099db8626adbe2fc7da8f83629afc216afc8`），是最终候选的紧邻回退基线。该版同库回退、最终候选的四进程 HTTP/IPC、浏览器以及 Ubuntu 服务验收均待固定候选后记录。[v0.167.1 发行记录](https://github.com/hxx344/trading-platform/releases/tag/v0.167.1)

@@ -1,6 +1,6 @@
 # 架构样板 · 公开资金费率排行
 
-日期 2026-12-03。开发基线为 `5fbd19b`（`v0.164.0`），中央正式回退目标为 `9b61871`（`v0.165.0`）。**R3，作者自审完成，待独立审查。** 风险来自 market 状态目录的引入、服务启动时的目录归属及相邻包交接。业务语义与回退见 [公开资金费率排行](../funding-ranking.md)。
+日期 2026-12-03。开发基线为 `5fbd19b`（`v0.164.0`），中央正式回退目标为 `9b61871`（`v0.165.0`）。**R3，市场独立复核完成，Ubuntu 验收待集成 CI。** 风险来自 market 状态目录的引入、服务启动时的目录归属及相邻包交接。业务语义与回退见 [公开资金费率排行](../funding-ranking.md)。
 
 本次范围为 `5fbd19b..codex/arch-v164-market`。排行和检查点在 `src/funding-ranking/`，IPC 入口与装配在 `src/market/`，沿用的采集器和费率函数位于 `src/monitor/perpetual-feed.ts`、`src/vendor/perpetual-spreads.ts`。接入合约价差工作区的文件在 `web/src/`。部署变动集中于 market 单元、独占状态目录的安装校验和该组件的 systemd 验收。中央另行核对 HTTP 会话鉴权、执行面装配与发布门禁。
 
@@ -20,7 +20,6 @@
 
 ## 待核实
 
-- 完成等源时冲突修复后的独立复核。
 - 在 Ubuntu CI 核对实际安装、状态目录权限、systemd 激活与相邻正式包回退。Windows 使用本机工具与替身，真实交易账户和服务器未参与验收。
 
 `test/market-funding-ranking.test.ts` 由 `scripts/test.ts` 当前的 `test/*.test.ts` 自动收录。
@@ -37,7 +36,7 @@ node --test test/market-funding-ranking.test.ts test/market-continuity.test.ts t
 
 ## 独立审查后的修复
 
-增量从固定提交 `7c42be8` 开始。**R2，待独立复核。** 范围是公开资金费合并、排行显示和 systemd 验收的路径筛选。现有行情订阅与排行共用本轮修复的采集逻辑。模块回退版本为 `v0.165.0`，按 [排行模块回退流程](../funding-ranking.md) 执行。
+增量从固定提交 `7c42be8` 开始，按 R2 审查。 范围是公开资金费合并、排行显示和 systemd 验收的路径筛选。现有行情订阅与排行共用本轮修复的采集逻辑。模块回退版本为 `v0.165.0`，按 [排行模块回退流程](../funding-ranking.md) 执行。
 
 | 级别与位置 | 复现与处理 |
 | --- | --- |
@@ -53,7 +52,7 @@ node --test test/market-funding-ranking.test.ts test/market-continuity.test.ts t
 
 ## 增量复核后的修复
 
-增量以 `4f9688d` 为父提交。**R2，待独立复核。** 范围为共享报价的周期来源与 CI 路径筛选，模块回退仍使用 `v0.165.0`。
+增量以 `4f9688d` 为父提交，按 R2 审查。 范围为共享报价的周期来源与 CI 路径筛选，模块回退仍使用 `v0.165.0`。
 
 - P1 · `src/vendor/perpetual-stream.mjs`。Bybit 目录从 8 小时刷新为 1 小时，保留的旧报价仍以 8 小时处理新连接里未带周期的费率。报价内部保留周期来源。新目录周期可以随新接纳的费率更新目录兜底，ticker 明确确认过的周期继续由 ticker 更新。旧连接、迟到帧和同源同值重放均不能把旧费率配上新周期。
 - P2 · `.github/workflows/ci.yml`。将 `src/vendor/perpetual-stream.mjs` 纳入 `platform-systemd` 路径筛选。Windows 按仓库打包脚本对比父提交与本次运行时代码，market 和 executor 摘要变化，control 与 dex 摘要一致。
@@ -62,7 +61,7 @@ node --test test/market-funding-ranking.test.ts test/market-continuity.test.ts t
 
 ## 第三轮 P1 后重新对齐
 
-增量以 `5865d38` 为父提交。**R2，待独立复核。** Bybit 完整目录的有效值可为新费率提供兜底，明确空值撤回兜底。ticker 省略字段时保留已明确的周期。费率与 ticker 周期各自按原始源时判断新旧，换周期时需有配对的费率。目录换代仅保留同一合约已经接纳的资金费证据，旧连接归属和待发布盘口随旧代退出。
+增量以 `5865d38` 为父提交，按 R2 审查。 Bybit 完整目录的有效值可为新费率提供兜底，明确空值撤回兜底。ticker 省略字段时保留已明确的周期。费率与 ticker 周期各自按原始源时判断新旧，换周期时需有配对的费率。目录换代仅保留同一合约已经接纳的资金费证据，旧连接归属和待发布盘口随旧代退出。
 
 改动影响行情监控和排行共用的 Bybit 报价。按 `v0.165.0` 的原安装包回退，配置和数据库无需迁移。本轮沿用已通过复核的 CI 路径筛选。
 
@@ -73,8 +72,18 @@ node --test test/market-funding-ranking.test.ts test/market-continuity.test.ts t
 
 ## 明确周期的同源冲突
 
-增量以 `b6b1b8c` 为父提交。**R2，待独立复核。** 更换已明确的 Bybit 周期需要严格更新的交易所源时。同源同值可确认费率配对。同源冲突的周期和费率均不能组成新配对。覆盖公开排行与原行情 JSON 订阅。回退版本仍为 `v0.164.0`。
+增量以 `b6b1b8c` 为父提交，按 R2 审查。 更换已明确的 Bybit 周期需要严格更新的交易所源时。同源同值可确认费率配对。同源冲突的周期和费率均不能组成新配对。覆盖公开排行与原行情 JSON 订阅。正式回退版本仍为 `v0.165.0`。
 
 P1 在 `src/vendor/perpetual-stream.mjs` 复现。WS 明确 1 小时周期，下一帧费率 `0.0002` 折为 `0.0016`。随后迟到的 REST 在周期源时相同的情况下报告 8 小时，旧代码曾覆盖周期并清除已接纳的费率。修复后，同样的迟到响应保留原配对。后续无周期的 `0.0003` 继续按 1 小时折为 `0.0024`。替身也验证了同源冲突无法补全配对，以及同源同值可以恢复配对。
 
-新增用例在父代码上失败，修复后通过。Windows `pnpm check` 和排行、旧 IPC、保序的 24 项相关测试通过。其余验证沿用前一轮，Ubuntu 实际 systemd 验收由中央 CI 执行。
+新增用例在父代码上失败，修复后通过。Windows `pnpm check` 和排行、旧 IPC、保序的 24 项相关测试通过。Ubuntu 实际 systemd 验收由中央 CI 执行。
+
+中央将 `6bbb482` 摘为 `b1551f1`。Windows 定向复测 53 项通过，零失败、零跳过，覆盖新增的迟到 REST 等源时冲突、等时同值确认配对、目录换代、共享合并、行情连续性及架构检查。替身核对排行与现有行情订阅的值一致。Web 文件与 `7747f45` 一致，沿用该版本的构建及页面证据。四组件源码指纹对照 `v0.165.0` 与等时修复前的 `57f3a35`，两组均只有 executor、market 变化。[采集器测试](../../test/market-funding-ranking.test.ts)
+
+```powershell
+node --test test/market-funding-ranking.test.ts test/market-continuity.test.ts test/market-monitor.test.ts test/architecture.test.ts test/perpetual/equity-units.test.mjs test/perpetual/perpetual-opportunities.test.mjs
+```
+
+### 最终独立复核
+
+`b6b1b8c..6bbb482` 的独立复核结果为 P0、P1、P2 均为 0。两项定向回归和两段生产采集器替身通过。实测相同源时的 8 小时 REST 周期抵达后，公开排行与原行情订阅均继续使用 WS 的 1 小时周期和已配对费率，后续 `0.0003` 在两处都折为 `0.0024`。同源、同周期、同费率的重复消息保留原确认时间。市场的 P1 问题全部关闭，页面与 CI 路径筛选沿用此前核验结果。

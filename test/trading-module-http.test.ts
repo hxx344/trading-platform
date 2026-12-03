@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { asterLedgerHttp, asterUnwindHttp } from '../src/aster/module-http.ts';
@@ -159,9 +160,9 @@ test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退'
     assert.equal(settings.status, 200);
     assert.deepEqual(await settings.json(), { lot: 12 });
 
-    const request = await get('/api/crossex/requests/original%252Fnumber');
-    assert.equal(request.status, 200);
-    assert.deepEqual(await request.json(), { id: 'original%2Fnumber' });
+    const receipt = await get('/api/crossex/requests/original%252Fnumber');
+    assert.equal(receipt.status, 200);
+    assert.deepEqual(await receipt.json(), { id: 'original%2Fnumber' });
     const bad = await get('/api/crossex/requests/%XY');
     assert.equal(bad.status, 400);
     assert.deepEqual(await bad.json(), { code: 'crossex', message: '请求编号无效' });
@@ -174,5 +175,22 @@ test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退'
     });
     assert.equal(saved.status, 200);
     assert.deepEqual(await saved.json(), balance);
+
+    const tooLarge = await new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+      const upload = request(base + '/api/hynix/balance/settings', {
+        method: 'POST', headers: { ...jsonHeaders, cookie, 'content-length': '2000000' },
+      }, response => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => { body += chunk; });
+        response.once('end', () => resolve({ status: response.statusCode, body }));
+        response.once('error', reject);
+      });
+      upload.once('error', reject);
+      // Only the declared length is needed to reject the payload at the shared body reader.
+      upload.end();
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(JSON.parse(tooLarge.body), { code: 'body_too_large', message: '请求体过大' });
   });
 });

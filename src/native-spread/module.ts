@@ -1,0 +1,62 @@
+import type { ExecutorModule, RunContext } from '../executor-module.ts';
+import { NATIVE_BASES, NATIVE_SYMBOLS } from '../live/native-symbols.ts';
+import { nativeSpreadHttp, type NativeSpreadHttpExecution } from './module-http.ts';
+
+interface NativeSpreadModuleExecution extends NativeSpreadHttpExecution {
+  nativeLoop(context: RunContext): Promise<void>;
+}
+
+export interface NativeSpreadModuleSources {
+  variational: {
+    tradingView(): object;
+    update(body: unknown): Promise<unknown>;
+    refreshNow(body: unknown): Promise<{ rotated: boolean }>;
+    remove(body: unknown): Promise<unknown>;
+  };
+  nativeBases?(): readonly string[] | null | undefined;
+  details(input: unknown, signal: AbortSignal): Promise<unknown>;
+  markSessionDisconnected?(): Promise<unknown>;
+}
+
+export function nativeSpreadModule(execution: NativeSpreadModuleExecution, sources: NativeSpreadModuleSources): ExecutorModule {
+  const { variational } = sources;
+  const http = nativeSpreadHttp(execution, {
+    varSession: {
+      view: () => variational.tradingView(),
+      async update(body) {
+        await variational.update(body);
+        return variational.tradingView();
+      },
+      async refreshNow(body) {
+        const reply = await variational.refreshNow(body);
+        return { ...variational.tradingView(), rotated: reply.rotated };
+      },
+      async remove(body) {
+        const reply = await variational.remove(body);
+        await sources.markSessionDisconnected?.().catch(() => undefined);
+        return reply;
+      },
+    },
+    symbols() {
+      const live = sources.nativeBases?.();
+      const bases = live ?? [...NATIVE_BASES];
+      return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
+    },
+    details: (input, signal) => sources.details(input, signal),
+  });
+  return {
+    http, shell: { key: 'nativeSpread', enabled: () => http.enabled() || undefined },
+    run: context => execution.nativeConfigured() ? execution.nativeLoop(context) : [],
+  };
+}
+
+/** Session refresh remains active independently of automatic spread rules. */
+export function variationalSessionModule(session: { loop(context: RunContext): Promise<void>; stop(): void },
+  log: (line: string) => void): ExecutorModule {
+  return {
+    run: context => session.loop(context).catch(error => {
+      log(`Var 自动续期循环异常退出：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`);
+    }),
+    beginStop: () => session.stop(),
+  };
+}

@@ -54,3 +54,31 @@
 新路由用生产 HTTP 层和本机替身，以测试前缀和公共静态匹配器进入业务处理器。这样可在旧路由仍挂载期间独立验证 RFQ 权限、JSON、请求体、原生详情拒绝重复键、断开中止、20 秒路由配置、CrossEx PUT 和原编号解码及未配置分支。最终集成需用旧公开路径验收新挂载，并复核 `/api/state` 的模块状态和控制面转发。
 
 Windows 原生 `pnpm check` 通过。静态交易 HTTP 新用例 3 项通过，含海力士设置写入与金油读取。公共 HTTP、模块匹配和架构守卫 30 项通过。ASTER 拆单原路径的鉴权、幂等及大写 `PAUSE` 用例通过。复用未改动业务层的原油、海力士、期权及 RFQ 98 项通过结果，以及 CrossEx、Ondo、划转 228 项通过与 23 项跳过的结果。扩大回归时遇到原有只读令牌和 CrossEx 的 POSIX `0600` 文件模式断言、Ondo 创建符号链接和 Linux 专用进程锁，分别适用 Linux CI。隔离复现确认海力士旧 HTTP 路径在 Windows 的 2,000,000 字节请求上直接重置连接，测试仍走原公共 HTTP，尚需联合验收确认 413。待独立审查。
+
+## 生命周期清单改动前对齐
+
+本阶段按 R3 登记公开路径、页面模块标志、后台任务、停用探测和初始停止回调。原油组只有一个 `oil` 配置与开关，正忙判断继续核对所有未结束执行、人工处理中的合约锁、规则持仓、待核对任务和未结束原生规则。原生页面标志用执行器选定的能力判断。Variational 续期独立启动和停止，保留移除会话后同步资产状态的顺序。
+
+期权与 CrossEx 已配置但 supervisor 尚未可用时，页面仍可进入并收到既有失败结果，停用探测继续保守拒绝。Ondo 的正常停机在循环内撤单，失败启动路径保留单独的立即清理。ASTER 拆单先停新动作，由原引擎收尾；主账本任务、划转和 ADL 的处理阶段与数据存储生命周期继续由执行器和宿主处理。装配失配可能导致丢失收尾回调、提前释放唯一写者锁或在规则仍持仓时允许停用。中央装配验证原顺序、启动失败清理及立即重试，避免新清单注册出错后留下仍在开放的账本或账户锁。
+
+回退沿用 `v0.166.0`、现有配置和原执行账本。先走既有停止流程，确认在途任务和场所挂单的去向，再以旧版接管。测试使用 Windows 本机替身核对未配置路由、页面标志、现有正忙响应、回调顺序、会话移除和断开时的行为。独立审查与中央挂载的联合验收待完成。
+
+## 生命周期装配交接
+
+装配仍按当前顺序展开各工厂的条目。初次预检、队列接管、服务退出时关闭账本和释放锁都沿用原步骤。可选模块缺配置时仍登记 HTTP，状态标志按旧协议给出 `false` 或省略。
+
+| 静态入口 | 注入能力 | 配置与页面 | 背景任务与停止 |
+| --- | --- | --- | --- |
+| [原油](../../src/oil/module.ts) `oilModule(runtime)` | 配置存在时提供 `{ oil, views: oilViews(...), execution: executor, ledger: store.db, rules: oilRules, pnl: oilPnl, hynixCheck, notifyRuleBlocked, log }`，否则传 `undefined`。通知沿用 `rules-blocked` 类别 | 配置和开关 `oil`，页面标志 `oil` | 原油组行情、持仓、规则、PnL 与调平告警轮询。停用探测调用现有 `oilSwitchBlockers` |
+| [海力士](../../src/hynix/module.ts) `hynixModule(views)`、[金油](../../src/goldoil/module.ts) `goldoilModule(views)` | `hynixViews(oil, executor, hynixBalance)`、`goldoilViews(oil, executor)`，无原油配置时传 `undefined` | 沿用 `oil` 页面标志 | 轮询与停用归原油条目 |
+| [原生跨所](../../src/native-spread/module.ts) `nativeSpreadModule(executor, sources)` | `{ variational: variationalSession, nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails, markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.() }` | 页面标志 `nativeSpread`，未配置时省略 | 依执行器能力启动原生规则循环 |
+| [Variational 会话](../../src/native-spread/module.ts) `variationalSessionModule(variationalSession, log)` | 会话续期与 `stop()`，保留异常日志 | 独立条目 | 续期循环，初始停止调用会话停止 |
+| [期权](../../src/options/module.ts) `optionsModule(options, notifier)`、[CrossEx](../../src/crossex/module.ts) `crossexModule(crossex, notifier, log)` | 原 supervisor 可缺省，使用已有通知器 | 分别拥有 `options` 和 `crossex` 配置、开关与页面标志 | 已配置时运行现有 supervisor，按当前实例探测正忙，初始停止调用 `abort()`。原 `stop()` 收尾继续由宿主按原顺序等待 |
+| [Ondo](../../src/ondo/module.ts) `ondoModule(ondo)` | 原模块可缺省 | `ondo` 配置、开关及页面标志 | 原采样循环及停机撤单，保留正忙探测。异常启动时宿主仍调用 `close()` |
+| [ASTER](../../src/aster/module.ts) `asterLedgerModule(executor, balanceHistory)`、`asterUnwindModule(asterUnwind)` | 执行器的窄划转/ADL 接口与原余额走势，另传原拆单引擎 | 沿用现有配对页面 | 场内头寸管理仍由主执行器负责，拆单条目声明自己的循环与 `beginStop()` |
+
+## 生命周期清单自审
+
+Windows 原生类型检查与清单、交易 HTTP、路由装配、开关及架构守卫 26 项通过。清单替身使用真实临时 SQLite 验证原油开关读取未结束的原生规则，覆盖未配置模块、会话隔离、期权/CrossEx 保守探测与停止顺序、Ondo 循环清退和 GTX 收尾启动。补测海力士静态路由收到声明为 2,000,000 字节的请求头时沿公共读取器返回原 413 和 JSON。原客户端实际传满 2,000,000 字节的 Windows 连接重置仍可复现。
+
+原生会话、CrossEx 和 Ondo 原 HTTP 与停止替身共 8 项通过。CrossEx 两项已配置路由/启动失败原因用例涉及 Linux 账户进程锁，需在 Linux CI 复核。最终生产入口挂载、旧路径、《模块开关》及异常启动后立即重试均待中央联验和独立复核。

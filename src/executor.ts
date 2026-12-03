@@ -8,7 +8,7 @@ import {
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type TransferConfig, type Venue,
 } from './contracts.ts';
 import {
-  STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, strategyRequestOf, supportsChase,
+  STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyIdentity, type StrategyReport, type StrategyStatus, type TransferConnector, type VenueConnector,
 } from './connector.ts';
 import type { Store } from './store.ts';
@@ -20,6 +20,7 @@ import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from './fou
 import { midOf, quantityForNotional } from './hynix/sizing.ts';
 import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './hynix/balance.ts';
 import { commandDigest as digest, createAcceptance, REBALANCE_ACTION } from './legs/acceptance.ts';
+import { commitPlacement, placePrepared, preparePlacement } from './legs/order-placement.ts';
 import { fitBatches } from './legs/preview-batches.ts';
 import { proportionalHedge } from './legs/sizing.ts';
 import { createTransfers, type PairRecord, type TransferDeps } from './transfer.ts';
@@ -1632,48 +1633,27 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   }
 
   async function send(job: Job, index: 0 | 1, quantity: string, attempt = 0, lead: { batch: number; price: string | null; books?: readonly Quote[] } = { batch: 0, price: null }): Promise<void> {
-    const leg = legAt(job, index), orderType = leg.orderType, clientOrderId = clientOrderIdFor(job, index, attempt);
-    let request: OrderRequest | ChaseRequest;
-    // A chasing hedge with no price goes to market (its time is up, or the job is winding down); a lead always posts.
-    if (orderType === 'local-chase' && (index === 0 || lead.price !== null)) {
-      // Post-only, so the venue refuses it rather than let it take liquidity past the chase bound.
-      if (lead.price === null) reject('chase_unsupported', '本地追价需要挂单价，未发送', 409);
-      request = { clientOrderId, symbol: leg.symbol, side: leg.orderSide, positionSide: leg.side, quantity, type: 'limit', limitPrice: lead.price, timeInForce: 'gtx', reduceOnly: leg.reduceOnly };
-    } else if (orderType === 'chase') {
-      // The preview bound is the venue-enforced protection of a chase lead, as the IOC limit is for a market lead.
-      if (index !== 0 || !leg.priceBound) reject('chase_unsupported', '追价策略只用于首腿且需要价格保护界限，未发送', 409);
-      request = { clientOrderId, symbol: leg.symbol, side: leg.orderSide, positionSide: leg.side, quantity, type: 'chase', maxChasePrice: leg.priceBound as string, reduceOnly: leg.reduceOnly };
-    } else {
-      // A market lead goes out as an IOC limit at its preview bound, so the venue itself enforces the protection (L100).
-      const protectedLead = index === 0 && orderType === 'market' && leg.priceBound != null;
-      const type = protectedLead ? 'limit' : orderType === 'local-chase' ? 'market' : orderType;
-      request = {
-        clientOrderId, symbol: leg.symbol, side: leg.orderSide, positionSide: leg.side, quantity,
-        type, limitPrice: protectedLead ? leg.priceBound as string : type === 'market' ? null : leg.limitPrice,
-        timeInForce: protectedLead || type === 'market' ? 'ioc' : 'gtc', reduceOnly: leg.reduceOnly,
-      };
-    }
-    const op: Operation = { id: randomUUID(), jobId: job.id, leg: index, attempt, ...(index === 0 ? { batch: lead.batch } : {}), venue: leg.venue, kind: request.type === 'chase' ? 'strategy' : 'order', clientOrderId, request, state: 'prepared', remoteId: null, filledQuantity: '0', averagePrice: null, venueStatus: null,
-      preparedAt: now(), sentAt: null, lastCheckedAt: null, absentChecks: 0, absentAt: null, positionMismatchAt: null, cancelSent: 0, cancelRequestedAt: null, note: null,
-      ...(request.type === 'chase' ? { strategyStatus: null, childrenSettled: false, childrenWaitSince: null, adoptedAt: null } : {}) };
+    const leg = legAt(job, index);
+    const op = preparePlacement(leg, { jobId: job.id, index, quantity, attempt, batch: lead.batch, price: lead.price,
+      clientOrderId: clientOrderIdFor(job, index, attempt), now });
     inFlight.add(op.id);
-    try { await sendPrepared(job, index, op, request, lead.books); } finally { inFlight.delete(op.id); }
+    try { await sendPrepared(job, index, op, lead.books); } finally { inFlight.delete(op.id); }
   }
-  async function sendPrepared(job: Job, index: 0 | 1, op: Operation, request: OrderRequest | ChaseRequest, books?: readonly Quote[]): Promise<void> {
-    const leg = legAt(job, index), quantity = request.quantity;
-    const binding = write(() => {
-      const current = readJob(job.id);
-      // After a takeover only the hedge may still go out; any earlier order of the same leg must be settled and older.
-      const earlier = opsOf(job.id).filter(item => item.leg === index);
-      if (FINAL_JOB.has(current.status) || (index === 0 && (current.holdNewSends || !!current.peerHalt)) || stopRequested(job.id)
-        || earlier.some(item => attemptOf(item) >= attemptOf(op) || !SETTLED.has(item.state))) reject('send_superseded', '任务状态已变化，本次不发送', 409);
-      const valid = bindingStillValid(leg);
-      db.prepare('INSERT INTO operations(id, job_id, leg, venue, client_order_id, state, settled, version, json) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)').run(op.id, job.id, index, leg.venue, op.clientOrderId, op.state, JSON.stringify(op));
-      if (current.status === 'accepted') { current.status = 'running'; saveJob(current); }
-      event(job.id, 'operation-prepared', { op: op.id, leg: index, quantity });
-      return valid;
+  async function sendPrepared(job: Job, index: 0 | 1, op: Operation, books?: readonly Quote[]): Promise<void> {
+    const leg = legAt(job, index), { request } = op;
+    const binding = commitPlacement(op, {
+      db, write, now, saveJob, saveOp,
+      currentJob() {
+        const current = readJob(job.id);
+        // A takeover may still hedge. Earlier orders on this leg must already be settled.
+        const earlier = opsOf(job.id).filter(item => item.leg === index);
+        if (FINAL_JOB.has(current.status) || (index === 0 && (current.holdNewSends || !!current.peerHalt)) || stopRequested(job.id)
+          || earlier.some(item => attemptOf(item) >= attemptOf(op) || !SETTLED.has(item.state))) reject('send_superseded', '任务状态已变化，本次不发送', 409);
+        return current;
+      },
+      binding: () => bindingStillValid(leg),
+      recordPrepared: () => event(job.id, 'operation-prepared', { op: op.id, leg: index, quantity: request.quantity }),
     });
-    write(() => { Object.assign(op, { state: 'sending', sentAt: now() }); saveOp(op); });
     let report: OrderReport | null = null, strategyId: string | null = null, failure: unknown = null;
     const beforeSend = () => {
       assertWriter();
@@ -1690,9 +1670,12 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
         catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效'); }
       }
     };
+    const place = () => placePrepared(leg, binding, request, {
+      call: call => callVenue('write', call), connectorFor, chaseConnector, beforeSend,
+    });
     try {
-      if (request.type === 'chase') strategyId = parseStrategyAck(await callVenue('write', signal => chaseConnector(leg.venue).placeChase(binding, strategyRequestOf(request), { signal, beforeSend }))).strategyId;
-      else report = parseOrderReport(await callVenue('write', signal => connectorFor(leg.venue).place(binding, request, { signal, beforeSend, ackOnly: true, positionMode: leg.positionMode, ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}) })), request, null, { matchClientOrderId: hasClientOrderId(leg.venue) });
+      if (request.type === 'chase') strategyId = parseStrategyAck(await place()).strategyId;
+      else report = parseOrderReport(await place(), request, null, { matchClientOrderId: hasClientOrderId(leg.venue) });
     } catch (error) { failure = error; }
     const ackAt = now();
     if (strategyId !== null) {

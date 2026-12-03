@@ -396,6 +396,49 @@ test('C05 落盘后、发送前崩溃：恢复为未发送，不补发', () => w
   assert.equal(h.binance.calls.place, 1);
 }));
 
+test('发送标记写入失败：prepared 已提交，接管记未发送且不补首腿', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  h.store.db.exec(`CREATE TEMP TRIGGER interrupt_mark_sending BEFORE UPDATE ON operations
+    WHEN NEW.state='sending' BEGIN SELECT RAISE(ABORT, '模拟发送标记写入失败'); END;`);
+  await h.ex.tickJobs();
+  assert.equal(opState(h, jobId, 0), 'prepared');
+  const events = h.ex.jobView(jobId).events.map(event => event.type);
+  assert.equal(events.filter(type => type === 'operation-prepared').length, 1);
+  assert.ok(!events.includes('operation-sent'));
+  assert.equal(h.binance.calls.place + h.bybit.calls.place, 0);
+
+  h.clock.now += 61_000;
+  h.restart();
+  assert.equal(h.ex.acquire(), true);
+  assert.equal(opState(h, jobId, 0), 'not-sent');
+  assert.equal((await settle(h, jobId)).status, 'failed');
+  assert.equal(h.binance.calls.place + h.bybit.calls.place, 0);
+}));
+
+test('签名后发包前被接管：旧写者的守卫拒绝，原编号在新写者处保留未知', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  const old = h.ex, place = h.binance.place.bind(h.binance);
+  let clientOrderId: string | undefined;
+  h.binance.place = (binding, request, options) => place(binding, request, { ...options, beforeSend() {
+    const row = h.store.db.prepare('SELECT state, client_order_id FROM operations WHERE job_id=?').get(jobId);
+    assert.deepEqual({ ...row }, { state: 'sending', client_order_id: request.clientOrderId });
+    clientOrderId = request.clientOrderId;
+    h.clock.now += 61_000;
+    h.restart();
+    assert.equal(h.ex.acquire(), true);
+    options.beforeSend();
+  } });
+
+  await assert.rejects(old.tickJobs(), (error: unknown) => error instanceof ContractError && error.code === 'writer_lost');
+  assert.ok(clientOrderId);
+  assert.equal(h.binance.arrived.place + h.bybit.arrived.place, 0);
+  const row = h.store.db.prepare('SELECT state, client_order_id FROM operations WHERE job_id=?').get(jobId);
+  assert.deepEqual({ ...row }, { state: 'unknown', client_order_id: clientOrderId });
+  assert.ok(!h.ex.jobView(jobId).events.some(event => event.type === 'operation-sent'));
+}));
+
 test('C06 重启：未发送的已受理任务取消并释放锁', () => withHarness(async h => {
   bindAccounts(h.ex);
   const { jobId } = await previewAndConfirm(h);

@@ -1,0 +1,123 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { reject, VENUE_NAMES, type Action, type Confirm, type PairIntent, type Venue } from '../contracts.ts';
+import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from '../executor.ts';
+import type { RebalanceMethod } from '../hynix/balance.ts';
+import type { Store } from '../store.ts';
+
+export const REBALANCE_ACTION: Record<RebalanceMethod, Action> = { reduce: 'close', add: 'open' };
+export const commandDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+type ConfirmKind = 'confirm' | 'confirm-four-leg';
+interface ConfirmReceipt { kind: string; digest: string; session: string; job_id: string }
+interface PreviewRow { session: string; expires_at: number; consumed_job: string | null; json: string }
+
+/** Every symbol a job or preview holds on its account: its legs, and a rebalance's other leg too. */
+const lockResources = (value: { legs: readonly PlannedLeg[]; rebalance?: { counter: Pick<RebalanceCounter, 'symbol'> } }): string[] =>
+  [...value.legs.map(leg => `${leg.accountKey}:${leg.symbol}`), ...(value.rebalance && value.legs[0] ? [`${value.legs[0].accountKey}:${value.rebalance.counter.symbol}`] : [])];
+
+/** Confirmation methods run inside the caller's fenced write on this SQLite connection. */
+export function createAcceptance<View>({
+  db, now, generation, draining, accountMatches, requireRebalanceAuthority, checkPlanNotional, guardNative, readJob, jobView, acceptedEvent,
+}: {
+  db: Store['db'];
+  now: () => number;
+  generation: () => number;
+  draining: () => boolean;
+  accountMatches: (leg: PlannedLeg) => boolean;
+  requireRebalanceAuthority: (venue: Venue, accountKey: string) => void;
+  checkPlanNotional: (plan: Preview, action: Action) => void;
+  guardNative: (ticket: NonNullable<PairIntent['native']>, session: string) => void;
+  readJob: (id: string) => Job;
+  jobView: (id: string) => View;
+  acceptedEvent: (jobId: string, detail: Record<string, unknown>) => void;
+}) {
+  function pendingPreview(id: string, session: string): Preview | FourLegPreview {
+    if (draining()) reject('shutting_down', '服务正在停止，不再受理新任务', 503);
+    const row = db.prepare('SELECT session,expires_at,consumed_job,json FROM previews WHERE id=?').get(id) as PreviewRow | undefined;
+    if (!row || row.session !== session || Number(row.expires_at) <= now() || row.consumed_job) return reject('preview_invalid', '预览已过期、已提交或不属于本会话，请重新预览', 409);
+    return JSON.parse(row.json) as Preview | FourLegPreview;
+  }
+
+  function currentPreview(id: string, session: string): Preview {
+    const plan = pendingPreview(id, session);
+    if (plan.writerGeneration !== generation()) reject('preview_generation', '执行器已重启或换代，请重新预览', 409);
+    if (Object.hasOwn(plan, 'fourLeg')) reject('preview_invalid', '四腿预览须用四腿确认', 409);
+    return plan as Preview;
+  }
+
+  function previousConfirm(requestId: string, kind: ConfirmKind, digest: string, session: string): string | null {
+    const row = db.prepare('SELECT kind, digest, session, job_id FROM commands WHERE request_id = ?').get(requestId) as ConfirmReceipt | undefined;
+    if (!row) return null;
+    if (row.kind !== kind || row.digest !== digest || row.session !== session) reject('request_reused', '请求编号已用于其他内容', 409);
+    return row.job_id;
+  }
+
+  function consumePreview(previewId: string, jobId: string, requestId: string, kind: ConfirmKind, digest: string, session: string): void {
+    db.prepare('UPDATE previews SET consumed_job = ? WHERE id = ?').run(jobId, previewId);
+    db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, kind, digest, session, jobId, now());
+  }
+
+  function confirmInTransaction(body: Confirm, session: string) {
+    const kind = 'confirm', payload = commandDigest({ kind, previewId: body.previewId, confirmLive: body.confirmLive });
+    const existing = previousConfirm(body.requestId, kind, payload, session);
+    if (existing !== null) return { accepted: true as const, duplicate: true, job: jobView(existing) };
+    const plan = currentPreview(body.previewId, session);
+    if (plan.intent.market === 'native' && plan.intent.native) {
+      if (plan.intent.native.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
+      guardNative(plan.intent.native, session);
+    }
+    const job = insertJob(plan, plan.id, body.requestId);
+    consumePreview(plan.id, job.id, body.requestId, kind, payload, session);
+    return { accepted: true as const, duplicate: false, job: jobView(job.id) };
+  }
+
+  /**
+   * Inside confirm's write transaction: the plan's accounts as previewed and its symbols free, then the job, its locks and
+   * its accepted event. Any refusal rolls the whole transaction back.
+   */
+  function insertJob(plan: Preview, previewId: string, requestId: string, group?: JobGroup & { jobId: string }): Job {
+    for (const leg of plan.legs) {
+      if (!accountMatches(leg)) reject('binding_changed', `${VENUE_NAMES[leg.venue]} 账户绑定已变化，请重新预览`, 409);
+      if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${leg.accountKey}:${leg.symbol}`)) reject('symbol_locked', group ? `${VENUE_NAMES[leg.venue]} ${leg.symbol} 已有未结束任务，四腿整体不确认` : '所选合约已有未结束任务', 409);
+    }
+    // A rebalance also holds its other leg, which no leg of the plan names.
+    for (const resource of lockResources(plan).slice(plan.legs.length)) if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(resource)) reject('symbol_locked', '另一腿合约已有未结束任务', 409);
+    if (plan.rebalance) requireRebalanceAuthority(plan.legs[0].venue, plan.legs[0].accountKey);
+    const action = plan.rebalance ? REBALANCE_ACTION[plan.rebalance.method] : plan.intent.action;
+    // Inside the write transaction, so two confirms cannot both fit under the running total.
+    checkPlanNotional(plan, action);
+    const base = { id: group?.jobId ?? randomUUID(), ...(plan.intent.market === 'native' ? { market: 'native' as const } : {}), ...(!plan.rebalance && plan.nativeOpenCap ? { nativeOpenCap: plan.nativeOpenCap } : {}), status: 'accepted' as const, reason: null, createdAt: now(), deadlineAt: now() + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
+    const job: Job = plan.rebalance
+      ? { ...base, legs: plan.legs, rebalance: { method: plan.rebalance.method, counter: plan.rebalance.counter } }
+      : { ...base, legs: plan.legs, ...(plan.batches && plan.intent.batches ? { batches: plan.batches, batchIntervalMs: plan.intent.batches.intervalMs, batchDoneAt: null } : {}), ...(group ? { group: { id: group.id, index: group.index, peer: group.peer }, peerHalt: null } : {}) };
+    db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)').run(job.id, job.status, job.createdAt, job.createdAt, JSON.stringify(job));
+    for (const resource of lockResources(job)) db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(resource, job.id);
+    acceptedEvent(job.id, { previewId, requestId, ...(group ? { group: group.id, peer: group.peer } : {}) });
+    return job;
+  }
+
+  /** Both jobs, locks and the receipt belong to the same fenced transaction. */
+  function confirmFourInTransaction(body: Confirm, session: string, payload: string) {
+    const kind = 'confirm-four-leg';
+    const existing = previousConfirm(body.requestId, kind, payload, session);
+    if (existing !== null) {
+      const first = readJob(existing), group = first.group ?? reject('group_missing', '四腿任务缺少分组', 500);
+      return { accepted: true as const, duplicate: true, group: group.id, jobs: [jobView(first.id), jobView(group.peer)] };
+    }
+    const plan = pendingPreview(body.previewId, session) as FourLegPreview;
+    if (plan.fourLeg !== true) reject('preview_invalid', '这不是四腿预览，请用普通确认', 409);
+    if (plan.writerGeneration !== generation()) reject('preview_generation', '执行器已重启或换代，请重新预览', 409);
+    const group = randomUUID(), ids = [randomUUID(), randomUUID()] as const;
+    const jobs = plan.parts.map((part, index) => insertJob(part, plan.id, body.requestId, { id: group, index: index as 0 | 1, peer: ids[1 - index] as string, jobId: ids[index] as string }));
+    consumePreview(plan.id, jobs[0]!.id, body.requestId, kind, payload, session);
+    return { accepted: true as const, duplicate: false, group, jobs: jobs.map(job => jobView(job.id)) };
+  }
+
+  /** Receipt lookup for callers recovering the result of an earlier confirm. */
+  function confirmedJob(requestId: string, previewId: string, session: string): string | null {
+    const kind = 'confirm';
+    return previousConfirm(requestId, kind, commandDigest({ kind, previewId, confirmLive: true }), session);
+  }
+
+  return { currentPreview, confirmInTransaction, confirmFourInTransaction, confirmedJob };
+}

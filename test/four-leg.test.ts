@@ -218,6 +218,49 @@ test('四腿锁冲突：预览后另一交易所的合约被别的任务占用�
   assert.equal(ok.jobs.length, 2);
 }));
 
+test('四腿第二个任务写入失败：第一组的任务、事件和锁全部回滚，同号可再确认', () => withHarness(async h => {
+  const preview = await h.ex.previewFourLeg(fourIntent(), SESSION);
+  const body = { previewId: preview.id, requestId: randomUUID(), confirmLive: true };
+  const db = h.store.db;
+  db.exec(`CREATE TEMP TRIGGER reject_second_group_job BEFORE INSERT ON jobs
+    WHEN EXISTS (SELECT 1 FROM jobs) BEGIN
+      SELECT CASE WHEN (SELECT count(*) FROM locks) = 2
+        AND (SELECT count(*) FROM events WHERE type='job-accepted') = 1
+        THEN RAISE(ABORT, '模拟第二个任务写入失败')
+        ELSE RAISE(ABORT, '第一个任务的锁或事件缺失') END;
+    END;`);
+  assert.throws(() => h.ex.confirmFourLeg(body, SESSION), /模拟第二个任务写入失败/);
+  for (const table of ['jobs', 'locks', 'commands', 'operations']) {
+    assert.equal(db.prepare('SELECT count(*) AS count FROM ' + table).get()!.count, 0, table);
+  }
+  assert.equal(db.prepare("SELECT count(*) AS count FROM events WHERE type='job-accepted'").get()!.count, 0);
+  assert.equal(db.prepare('SELECT consumed_job FROM previews WHERE id=?').get(preview.id)!.consumed_job, null);
+  assert.equal(h.binance.arrived.place + h.bybit.arrived.place, 0);
+
+  db.exec('DROP TRIGGER reject_second_group_job');
+  const accepted = h.ex.confirmFourLeg(body, SESSION), replay = h.ex.confirmFourLeg(body, SESSION);
+  assert.equal(accepted.duplicate, false);
+  assert.deepEqual(replay, { ...accepted, duplicate: true });
+  assert.equal(accepted.jobs.length, 2);
+  assert.equal(locks(h).length, 4);
+}));
+
+test('四腿第二组受理时累计限额计入第一组，超限后回滚整个确认', () => withHarness(async h => {
+  const preview = await h.ex.previewFourLeg(fourIntent(), SESSION);
+  assert.ok(preview.parts.every(part => Number(part.notional) < 100));
+  assert.ok(Number(preview.notional) > 120);
+  const body = { previewId: preview.id, requestId: randomUUID(), confirmLive: true };
+  const capped = (error: unknown) => error instanceof ContractError
+    && error.status === 409 && error.code === 'notional_total_cap'
+    && error.message.includes(`已用 ${preview.parts[0].notional} USDT`);
+  assert.throws(() => h.ex.confirmFourLeg(body, SESSION), capped);
+  assert.equal(h.ex.notionalLimits()!.openUsed, '0');
+  assert.equal(jobCount(h), 0);
+  assert.equal(locks(h).length, 0);
+  assert.equal(h.store.db.prepare('SELECT consumed_job FROM previews WHERE id=?').get(preview.id)!.consumed_job, null);
+  assert.throws(() => h.ex.confirmFourLeg(body, SESSION), capped, '同编号仍按原限额确认');
+}, { notionalLimits: { perJob: '100', totalOpen: '120' } }));
+
 test('四腿一边失败：先推进的交易所盘口越过界限未发送，另一边联动停止、不再发送首腿；锁各自释放', () => withHarness(async h => {
   // After the preview Binance's BZ book moves past the lead's bound, so that job fails before sending; Bybit's job, processed
   // after it in the same pass, then sends nothing.

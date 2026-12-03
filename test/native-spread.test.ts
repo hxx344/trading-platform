@@ -228,7 +228,7 @@ test('确认结果查询只返回本会话的原生预览、规则和任务，�
   assert.equal(h.ex.nativeRequestStatus({ ...query, requestId: randomUUID(), previewId: pending.id }, SESSION).state, 'expired');
 }));
 
-test('规则与任务同库受理，规则进度写入失败回滚任务、锁、命令和预览消费', () => fixture(async h => {
+test('规则与任务同库受理，规则进度写入失败回滚任务、锁、事件、命令和预览消费', () => fixture(async h => {
   const id = (await h.ex.nativePreview(auto, SESSION)).id;
   h.ex.startNative(confirm(id), SESSION);
   h.store.db.exec(`CREATE TEMP TRIGGER reject_progress BEFORE UPDATE ON native_spread_rules
@@ -245,6 +245,7 @@ test('规则与任务同库受理，规则进度写入失败回滚任务、锁�
   for (const table of ['jobs', 'locks', 'commands', 'operations']) {
     assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM ' + table).get()!.n, 0);
   }
+  assert.equal(h.store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='job-accepted'").get()!.n, 0);
   assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM previews WHERE consumed_job IS NOT NULL').get()!.n, 0);
   h.ex.close(); h.restart(); assert.ok(h.ex.acquire());
   await h.ex.tickNative();

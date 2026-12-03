@@ -712,10 +712,12 @@ test('v1 HTTP only reserves private numbers on the trusted alias and keeps expli
   } finally { await host.close(); }
 });
 
-test('v0.166.2 and v1 on the same CrossEx database preserve private receipts and pending order recovery', async t => {
+test('released CrossEx versions and v1 on the same database preserve private receipts and pending order recovery', async t => {
   const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
-  if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }
-  assert.equal(JSON.parse(readFileSync(join(oldSource, 'package.json'), 'utf8')).version, '0.166.2');
+  if (!oldSource) { t.skip('没有提供 v0.166.2 或 v0.167.1 源码'); return; }
+  const { version } = JSON.parse(readFileSync(join(oldSource, 'package.json'), 'utf8'));
+  assert.ok(['0.166.2', '0.167.1'].includes(version), `不支持的 CrossEx 回滚版本 ${version}，需要 v0.166.2 或 v0.167.1`);
+  t.diagnostic(`CrossEx 回滚源码版本 v${version}`);
   const modules = await Promise.all([
     'vendor/crossex/live-runtime.mjs', 'crossex/store.ts', 'http.ts', 'module-routes.ts', 'crossex/module-http.ts', 'service/crossex.ts', 'sessions.ts',
   ].map(file => import(pathToFileURL(join(oldSource, 'src', file)).href)));

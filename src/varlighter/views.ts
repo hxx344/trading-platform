@@ -124,7 +124,15 @@ export interface OrphanRow {
   key: string; a: LegRef | null; b: LegRef | null; venue: VenueId | null; venueName: string; symbol: string; reason: string; enabled: boolean; arb?: boolean; lastSampleAt: number | null;
   position: PositionSummary | null;
 }
+/**
+ * 名单里一个币种在某个场所的录制方式：tick 逐笔一档；stats 约每秒一批的全市场行情（Lighter 盘口名额不够时）；
+ * poll 每 60 秒轮询（Var）；idle 场所行情流没连；off 场所开关关着。
+ */
+export type RecordLegMode = 'tick' | 'stats' | 'poll' | 'idle' | 'off';
+export interface RecordSymbolView { symbol: string; /** 上架了这个代码的场所；一个都没有时为空。 */ legs: { venue: VenueId; mode: RecordLegMode }[] }
 export interface RecordingView extends RecordStats {
+  /** 按币种录制的名单与各场所的录制方式（第 50 节）。旧版状态没有这一项。 */
+  symbols?: RecordSymbolView[];
   /** 本服务是否具备录制库路径；未配置时无法开启录制。旧版状态没有这一项。 */
   available?: boolean;
   /** 持久化录制开关配置（总开关 + 按场所开关）。旧版状态没有这一项。 */

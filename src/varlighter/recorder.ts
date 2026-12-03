@@ -13,19 +13,26 @@ import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-
 export type RecordVenue = VenueId | 'binance' | 'arcus';
 export const RECORD_VENUES: readonly RecordVenue[] = ['var', 'lighter', 'rh', 'entropy', 'xyz', 'binance', 'arcus'];
 export const RECORD_SETTINGS_KEY = 'tickRecording';
-export interface RecordSettings { enabled: boolean; venues: Record<RecordVenue, boolean> }
+/** 录制名单里的币种上限。 */
+export const RECORD_SYMBOLS_MAX = 200;
+const RECORD_SYMBOL = /^[A-Za-z0-9._-]{1,24}$/;
+/**
+ * symbols 是按币种录制的名单（第 50 节），顺序即 Lighter 盘口名额的先后；
+ * 没有这一项表示还没从旧版「跟随启用配对」迁移，由录制模块首次同步时写入。
+ */
+export interface RecordSettings { enabled: boolean; venues: Record<RecordVenue, boolean>; symbols?: string[] }
 export const DEFAULT_RECORD_SETTINGS: RecordSettings = {
   enabled: true,
   venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true, arcus: true },
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const cloneRecordSettings = (value: RecordSettings): RecordSettings => ({ enabled: value.enabled, venues: { ...value.venues } });
+const cloneRecordSettings = (value: RecordSettings): RecordSettings => ({ enabled: value.enabled, venues: { ...value.venues }, ...(value.symbols ? { symbols: [...value.symbols] } : {}) });
 
-/** 校验并合并页面提交的录制开关配置（支持仅传 enabled 或局部 venues patch）。 */
+/** 校验并合并页面提交的录制开关配置（支持仅传 enabled、局部 venues 或局部 symbols patch；symbols 的值 true 加入名单、false 移出）。 */
 export function readRecordSettings(value: unknown, base: RecordSettings = DEFAULT_RECORD_SETTINGS): RecordSettings {
   if (!isPlainObject(value)) throw new ParamsError('录制设置须为对象');
-  const unknown = Object.keys(value).find(key => key !== 'enabled' && key !== 'venues');
+  const unknown = Object.keys(value).find(key => key !== 'enabled' && key !== 'venues' && key !== 'symbols');
   if (unknown) throw new ParamsError(`录制设置包含未知字段 ${unknown.slice(0, 40)}`);
   let enabled = base.enabled;
   if ('enabled' in value) {
@@ -41,7 +48,18 @@ export function readRecordSettings(value: unknown, base: RecordSettings = DEFAUL
       venues[key as RecordVenue] = flag;
     }
   }
-  return { enabled, venues };
+  if (!('symbols' in value)) return { enabled, venues, ...(base.symbols ? { symbols: [...base.symbols] } : {}) };
+  if (!isPlainObject(value.symbols)) throw new ParamsError('币种录制开关须为对象');
+  const symbols = [...base.symbols ?? []];
+  for (const [symbol, flag] of Object.entries(value.symbols)) {
+    if (!RECORD_SYMBOL.test(symbol)) throw new ParamsError(`币种代码 ${symbol.slice(0, 40)} 无效`);
+    if (typeof flag !== 'boolean') throw new ParamsError(`${symbol} 录制开关须为布尔值`);
+    const index = symbols.indexOf(symbol);
+    if (flag && index < 0) symbols.push(symbol);
+    if (!flag && index >= 0) symbols.splice(index, 1);
+  }
+  if (symbols.length > RECORD_SYMBOLS_MAX) throw new ParamsError(`录制名单最多 ${RECORD_SYMBOLS_MAX} 个币种`);
+  return { enabled, venues, symbols };
 }
 
 /** 启动读取持久化的录制开关：缺项与新版本残留的未知场所键兼容回退默认值。 */
@@ -64,7 +82,15 @@ export function normalizeRecordSettings(raw: unknown, warn?: (line: string) => v
       warn?.('varlighter: 场所录制开关配置无效，已回退默认全开');
     }
   }
-  return { enabled, venues };
+  if (!('symbols' in raw)) return { enabled, venues };
+  // 名单无效时按空名单处理而不是重新迁移：不让损坏的值把录制悄悄接回启用配对。
+  if (!Array.isArray(raw.symbols)) {
+    warn?.('varlighter: 币种录制名单配置无效，已按空名单处理');
+    return { enabled, venues, symbols: [] };
+  }
+  const symbols = [...new Set(raw.symbols.filter((item): item is string => typeof item === 'string' && RECORD_SYMBOL.test(item)))].slice(0, RECORD_SYMBOLS_MAX);
+  if (symbols.length !== raw.symbols.length) warn?.('varlighter: 币种录制名单里的无效或重复项已忽略');
+  return { enabled, venues, symbols };
 }
 
 /** 连续这么久没有记录的腿补一条同价的关键帧。 */

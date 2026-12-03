@@ -6,7 +6,7 @@ import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSet
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { ScalpExit, ScalpHow, ScalpParams } from '../../../src/varlighter/scalp.ts';
-import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordSettings, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
+import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
 export type { PairModeResult, PairStrategyMode, RecordSettings, RecordVenue };
@@ -130,11 +130,39 @@ export const RECORD_VENUE_OPTIONS: readonly { id: RecordVenue; label: string }[]
   { id: 'binance', label: 'Binance 参考腿' },
   { id: 'arcus', label: 'Arcus 参考腿' },
 ];
-export function recordingToggleBody(change: { enabled?: boolean; venue?: { id: RecordVenue; on: boolean } }): { enabled?: boolean; venues?: Partial<Record<RecordVenue, boolean>> } {
+export function recordingToggleBody(change: { enabled?: boolean; venue?: { id: RecordVenue; on: boolean }; symbol?: { id: string; on: boolean } }): { enabled?: boolean; venues?: Partial<Record<RecordVenue, boolean>>; symbols?: Record<string, boolean> } {
   return {
     ...(change.enabled !== undefined ? { enabled: change.enabled } : {}),
     ...(change.venue !== undefined ? { venues: { [change.venue.id]: change.venue.on } } : {}),
+    ...(change.symbol !== undefined ? { symbols: { [change.symbol.id]: change.symbol.on } } : {}),
   };
+}
+
+/** 录制币种名单（docs/dexspread.md 第 50 节）：代码格式与上限同 src/varlighter/recorder.ts，大小写按场所目录原样。 */
+export const RECORD_SYMBOLS_MAX = 200;
+const RECORD_SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
+export function recordSymbolInput(raw: string, listed: readonly string[]): { ok: true; symbol: string } | { ok: false; error: string } {
+  const symbol = raw.trim();
+  if (!symbol) return { ok: false, error: '请填写币种代码' };
+  if (!RECORD_SYMBOL_RE.test(symbol)) return { ok: false, error: '币种代码只能含字母、数字、点、下划线与连字符，最长 24 个字符' };
+  if (listed.includes(symbol)) return { ok: false, error: `${symbol} 已在录制名单里` };
+  if (listed.length >= RECORD_SYMBOLS_MAX) return { ok: false, error: `录制名单最多 ${RECORD_SYMBOLS_MAX} 个币种` };
+  return { ok: true, symbol };
+}
+/** 配对表里出现过、还没加入名单的代码，按字母排序，供勾选加入。 */
+export function recordCandidates(rows: readonly { a: { symbol: string }; b: { symbol: string } }[], listed: readonly string[]): string[] {
+  const found = new Set<string>();
+  for (const row of rows) for (const leg of [row.a, row.b]) if (RECORD_SYMBOL_RE.test(leg.symbol) && !listed.includes(leg.symbol)) found.add(leg.symbol);
+  return [...found].sort();
+}
+const RECORD_MODE_TEXT: Record<RecordLegMode, string> = { tick: '逐笔', stats: '全市场行情（滞后数秒）', poll: '60 秒轮询', idle: '行情未连接', off: '场所已关' };
+/** 一个币种在各场所怎么录。全市场行情是 Lighter 盘口名额用完后的低精度方式：约每秒一批，买卖价比盘口晚 0.3 到 9 秒。 */
+export function recordSymbolLegs(row: RecordSymbolView): { text: string; tone: 'info' | 'warn' | '' }[] {
+  if (!row.legs.length) return [{ text: '没有场所上架或目录未取到', tone: 'warn' }];
+  return row.legs.map(leg => ({
+    text: `${venueShort(leg.venue)} ${RECORD_MODE_TEXT[leg.mode] ?? leg.mode}`,
+    tone: leg.mode === 'tick' || leg.mode === 'poll' ? 'info' : leg.mode === 'stats' ? 'warn' : '',
+  }));
 }
 
 type RecordingBadge = { text: string; tone: 'info' | 'warn' | 'bad' | '' };
@@ -159,7 +187,9 @@ export function recordingStatus(record: RecordingView, fresh: boolean, now: numb
     if (venues && !venues.var && !venues.lighter && !venues.rh && !venues.entropy && !venues.xyz) {
       return venues.binance || venues.arcus ? { text: '已启用 · 仅录参考腿', tone: 'info' } : { text: '已启用 · 全部场所已关', tone: 'warn' };
     }
-    return { text: '已启用 · 等待配对', tone: '' };
+    const symbols = record.settings?.symbols;
+    if (symbols === undefined) return { text: '已启用 · 等待配对', tone: '' };
+    return symbols.length ? { text: '已启用 · 名单币种暂无可录场所', tone: 'warn' } : { text: '已启用 · 未选币种', tone: '' };
   }
   if (record.lastWriteAt === null) return { text: '已启用 · 等待首次写入', tone: '' };
   return { text: '已启用', tone: 'info' };

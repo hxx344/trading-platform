@@ -1,9 +1,10 @@
+import { useState, type FormEvent } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import type { RecordingView } from '../../../src/varlighter/views.ts';
 import { api } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import { Badge, useWrite } from './parts.tsx';
-import { RECORD_VENUE_OPTIONS, refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
+import { RECORD_SYMBOLS_MAX, RECORD_VENUE_OPTIONS, recordCandidates, recordSymbolInput, recordSymbolLegs, refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
 import { formatDbBytes } from './varlighter-lead-form.ts';
 
 const counts = new Intl.NumberFormat('zh-CN');
@@ -13,9 +14,11 @@ const clock = new Intl.DateTimeFormat('zh-CN', {
 const count = (value: number | undefined) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? counts.format(value) : '—';
 const time = (value: number | null | undefined) => typeof value === 'number' && Number.isFinite(new Date(value).getTime()) ? clock.format(value) : '—';
 
-/** 复用总览快照，分别按工作线程维护与参考腿报告自己的时刻判断时效。 */
-export function RecordingPanel({ record, now, fresh, onChanged }: { record?: RecordingView; now: number; fresh: boolean; onChanged?: () => Promise<void> }) {
+/** 复用总览快照，分别按工作线程维护与参考腿报告自己的时刻判断时效。rows 是配对表，只用来列出可勾选加入名单的币种。 */
+export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { record?: RecordingView; now: number; fresh: boolean; rows?: readonly { a: { symbol: string }; b: { symbol: string } }[]; onChanged?: () => Promise<void> }) {
   const write = useWrite();
+  const [draft, setDraft] = useState('');
+  const [draftError, setDraftError] = useState<string | null>(null);
   const status = record && recordingStatus(record, fresh, now);
   const policy = record?.policy, storage = record?.storage;
   const settings = record?.settings;
@@ -45,6 +48,40 @@ export function RecordingPanel({ record, now, fresh, onChanged }: { record?: Rec
         return next ? '逐笔录制总开关已打开，按已选场所恢复写入' : '逐笔录制总开关已关闭，已停写所有逐笔、信号与参考腿';
       },
     );
+  };
+  const listed = settings?.symbols, symbolRows = record?.symbols ?? [];
+  const candidates = listed ? recordCandidates(rows, listed) : [];
+  const listFull = (listed?.length ?? 0) >= RECORD_SYMBOLS_MAX;
+  /** 成功返回 true。名单里的币种在上架它的场所各录一条腿，与配对是否启用无关。 */
+  const toggleSymbol = async (id: string, next: boolean): Promise<boolean> => {
+    if (!canToggle) return false;
+    const done = await write.run(
+      `symbol:${id}`,
+      async () => {
+        const updated = await api<RecordingView>(`${VARLIGHTER_BASE}/recording`, { body: recordingToggleBody({ symbol: { id, on: next } }) });
+        await onChanged?.().catch(() => {});
+        return updated;
+      },
+      updated => {
+        if (!next) return `${id} 已移出录制名单，历史数据保留`;
+        const row = updated.symbols?.find(item => item.symbol === id);
+        const base = `${id} 已加入录制名单`;
+        if (updated.settings && !updated.settings.enabled) return `${base}（总开关仍关闭，打开总开关后生效）`;
+        if (updated.error || updated.on === false) return { tone: 'warning', text: `${base}，但写入端当前未运行${updated.error ? `：${updated.error}` : ''}` };
+        if (row && !row.legs.length) return { tone: 'warning', text: `${base}，但目前没有场所上架这个代码（或目录还没取到），上架后自动开始录` };
+        if (row?.legs.some(leg => leg.mode === 'stats')) return { tone: 'warning', text: `${base}。Lighter 盘口名额已被实盘和名单靠前的币种占满，这个币种在部分场所改用全市场行情录：约每秒一批，买卖价比盘口滞后数秒，不适合与逐笔腿直接比价差` };
+        return base;
+      },
+    );
+    return done !== null;
+  };
+  const addSymbol = (event: FormEvent) => {
+    event.preventDefault();
+    if (!canToggle || !listed) return;
+    const read = recordSymbolInput(draft, listed);
+    if (!read.ok) { setDraftError(read.error); return; }
+    setDraftError(null);
+    void toggleSymbol(read.symbol, true).then(ok => { if (ok) setDraft(''); });
   };
   const toggleVenue = (id: RecordVenue, label: string, next: boolean) => {
     if (!canToggle) return;
@@ -77,7 +114,7 @@ export function RecordingPanel({ record, now, fresh, onChanged }: { record?: Rec
             <span>逐笔录制总开关</span>
             {write.busy === 'master' ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
           </label>
-          <span className="muted">{unavailable ? '当前实例未开启录制库' : settings.enabled ? '按下列分场所勾选录库；含已开启且规格一致的配对' : '已停写所有逐笔、信号与参考腿，历史库保留'}</span>
+          <span className="muted">{unavailable ? '当前实例未开启录制库' : settings.enabled ? '录哪些币种由下方名单决定，与配对是否启用、有没有持仓无关；分场所开关决定录哪些场所' : '已停写所有逐笔、信号与参考腿，历史库保留'}</span>
         </div>
         <div className={settings.enabled ? 'vl-record-venues' : 'vl-record-venues off'} role="group" aria-label="分场所录制开关">
           {RECORD_VENUE_OPTIONS.map(item => {
@@ -91,10 +128,42 @@ export function RecordingPanel({ record, now, fresh, onChanged }: { record?: Rec
             </label>;
           })}
         </div>
-        {settings.enabled && settings.venues.var ? <p className="vl-note">Var 腿按 60 秒轮询时间戳写入（优先按量询价，无有效询价时回退公开一档），包含已开启「仅采集」且规格一致的含 Var 配对。</p> : null}
+        {settings.enabled && settings.venues.var ? <p className="vl-note">Var 腿按 60 秒轮询时间戳写入：已启用配对的币种优先用按量询价，其余用公开一档。</p> : null}
+        {listed ? <div className={settings.enabled ? 'vl-record-symbols' : 'vl-record-symbols off'} role="group" aria-label="按币种录制开关">
+          <div className="vl-record-symbols-head">
+            <strong>录制币种</strong>
+            <span className="muted">{count(listed.length)} / {RECORD_SYMBOLS_MAX} 个 · 取消勾选即停录这个币种 · Lighter 两个场所各最多 10 个盘口名额，实盘优先，其余按名单先后；排不上的用全市场行情（滞后数秒）</span>
+          </div>
+          {symbolRows.length ? <ul className="vl-record-symbol-list">
+            {symbolRows.map(row => <li key={row.symbol}>
+              <label className="vl-check on">
+                <input type="checkbox" checked disabled={!canToggle} onChange={() => { void toggleSymbol(row.symbol, false); }} />
+                <span>{row.symbol}</span>
+                {write.busy === `symbol:${row.symbol}` ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
+              </label>
+              <span className="vl-record-modes">{recordSymbolLegs(row).map(leg => <Badge key={leg.text} tone={leg.tone}>{leg.text}</Badge>)}</span>
+            </li>)}
+          </ul> : <p className="vl-note">名单是空的，当前不录任何币种的逐笔。在下面勾选或填写代码加入。</p>}
+          <form className="vl-record-add" onSubmit={addSymbol}>
+            <input type="text" value={draft} maxLength={24} placeholder="币种代码，如 BTC" aria-label="加入录制的币种代码" autoComplete="off" spellCheck={false}
+              disabled={!canToggle || listFull} onChange={event => { setDraft(event.target.value); setDraftError(null); }} />
+            <button type="submit" className="button secondary" disabled={!canToggle || listFull || !draft.trim()}>加入录制</button>
+            {draftError ? <span className="vl-note err" role="alert">{draftError}</span> : listFull ? <span className="muted">名单已满</span> : <span className="muted">代码按场所目录原样填写，区分大小写</span>}
+          </form>
+          {candidates.length ? <details className="vl-record-candidates">
+            <summary>配对表里还没录的币种（{count(candidates.length)} 个）</summary>
+            <div className="vl-record-candidate-list">
+              {candidates.map(symbol => <label key={symbol} className="vl-check">
+                <input type="checkbox" checked={false} disabled={!canToggle || listFull} onChange={() => { void toggleSymbol(symbol, true); }} />
+                <span>{symbol}</span>
+                {write.busy === `symbol:${symbol}` ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
+              </label>)}
+            </div>
+          </details> : null}
+        </div> : <p className="vl-note">币种名单尚未生成：服务完成首次同步后，会把升级时在录的币种写成名单。</p>}
         {write.message ? <div className="vl-record-feedback"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
       </div> : null}
-      <div className="vl-record-line"><strong>配对双腿与信号</strong><span>DEX 服务本次启动以来 · 跟踪 {count(record.legs)} 条腿</span></div>
+      <div className="vl-record-line"><strong>币种各腿与信号</strong><span>DEX 服务本次启动以来 · 跟踪 {count(record.legs)} 条腿</span></div>
       {record.error ? <p className="vl-note err" role="status">{fresh ? '录制错误' : '上次录制错误'}：{record.error}</p> : null}
       <dl className="vl-acc-facts vl-record-facts">
         <div><dt>积压（含在途未确认）</dt><dd>{count(record.pending)} 条</dd></div>

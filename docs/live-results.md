@@ -259,6 +259,16 @@
 - 开启「仅采集」且规格一致的含 Var 配对后，实际登录态 `TokenQuote`（同代码取最小 `qty`）与公开 `metadata/stats` 回退在 `view=ticks`（`leg=a` 或逆序对 `leg=b`）写下的时间戳是否严格按 60 秒轮询源时刻递增、`60s flush` 未多出假关键帧且 `dropped` 保持为 0。
 - `Binance 参考腿` 在关闭分场所开关时是否立即断连，且仅含 Var 的配对是否正常驱动 Binance 参考腿核价与入库。
 
+## 待实测：逐笔录制按币种名单（[dexspread.md](dexspread.md) 第 50 节，v0.164.0）
+
+只在单元测试、替身预览端（`dev-varlighter.ts`）与浏览器交互上验证过，尚未在真实服务器上跑过。上线后核对：
+
+- 升级后 `sources.record.settings.symbols` 是否等于升级前在录配对的币种，事件里是否有一条「逐笔录制改为按币种名单…」，DEX 服务重启后名单是否保持。
+- 每个币种改为在所有上架场所录之后，`venueLegs`、每日写入行数与 `ticks.sqlite` 增长相对升级前的变化，是否仍远离 20 GiB 停写线。
+- 升级前后对比 Lighter 主网与 RH 两个行情流的盘口订阅数与流量、推送判断与下单链路延时、录制的 `pending` 与 `dropped`：迁移出的币种会自动占用原本空着的盘口名额，确认没有拖慢实盘；如有影响，关对应场所的录制开关或移出币种。
+- 加入一个从未启用过配对的币种后，`view=ticks` 能否读到它在各场所的逐笔；Lighter 名额用满时排在后面的币种是否标 `stats` 且仍约每秒有一档；实盘新启用一个配对占走名额时，名单末位的币种是否从 `tick` 降为 `stats`、表里是否留下断点，停用后是否恢复。不属于任何配对的币种按 [dexspread.md](dexspread.md) 50.1「怎么读」拼配对键读取。
+- 停用一个在名单里的配对后该币种是否继续录；把在用配对的币种移出名单后是否停录而实盘盘口订阅与下单不受影响。
+
 ## 待实测：逐笔录制的 Arcus 参考腿（[dexspread.md](dexspread.md) 第 48 节，v0.161.0）
 
 已在开发机直接实测公开 `GET https://api.arcus.xyz/v1/markets` 与 `wss://api.arcus.xyz/v1/ws` `bbo`/`ping`/`unsubscribe` 报文协议，录制逻辑目前仅在单元测试、替身连接与无头浏览器开关验收上跑过。上线后经 `#/varlighter` 与只读 MCP `varlighter` 核对并回填本节：

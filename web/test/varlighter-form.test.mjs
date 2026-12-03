@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readSymbolParams, readGlobalParams, DEFAULT_SYMBOL, DEFAULT_GLOBAL } from '../../src/varlighter/strategy.ts';
 import { backtestRequest } from '../../src/varlighter/backtest.ts';
+import { readRecordSettings } from '../../src/varlighter/recorder.ts';
 import { scalpRequest } from '../../src/varlighter/scalp.ts';
 import { pairKey, parsePairKey } from '../../src/varlighter/model.ts';
 import { readCustomPair } from '../../src/varlighter/engine.ts';
@@ -21,7 +22,7 @@ import {
   EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
   SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
-  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, recordingStatus, recordingToggleBody, binanceRecordingConnection,
+  liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, binanceRecordingConnection,
   SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm,
   baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
@@ -59,6 +60,17 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   assert.equal(RECORD_VENUE_OPTIONS.length, 7);
   assert.deepEqual(recordingToggleBody({ enabled: false }), { enabled: false });
   assert.deepEqual(recordingToggleBody({ venue: { id: 'arcus', on: false } }), { venues: { arcus: false } });
+  // 按币种录制（第 50 节）
+  assert.deepEqual(recordingToggleBody({ symbol: { id: 'BTC', on: true } }), { symbols: { BTC: true } });
+  assert.deepEqual(readRecordSettings(recordingToggleBody({ symbol: { id: 'BTC', on: false } }), { ...allOn, symbols: ['BTC', 'ETH'] }).symbols, ['ETH']);
+  assert.equal(status({ legs: 0, lastWriteAt: null, settings: { ...allOn, symbols: [] } }), '已启用 · 未选币种');
+  assert.equal(status({ legs: 0, lastWriteAt: null, settings: { ...allOn, symbols: ['DOGE'] } }), '已启用 · 名单币种暂无可录场所');
+  assert.deepEqual(recordSymbolInput(' kPEPE ', ['BTC']), { ok: true, symbol: 'kPEPE' });
+  for (const [raw, listed] of [['', []], ['a b', []], ['BTC', ['BTC']], ['X'.repeat(25), []], ['NEW', Array.from({ length: RECORD_SYMBOLS_MAX }, (_, index) => `S${index}`)]]) assert.equal(recordSymbolInput(raw, listed).ok, false);
+  assert.deepEqual(recordCandidates([{ a: { symbol: 'SOL' }, b: { symbol: 'SOL' } }, { a: { symbol: 'BTC' }, b: { symbol: 'ETH' } }], ['BTC']), ['ETH', 'SOL']);
+  assert.deepEqual(recordSymbolLegs({ symbol: 'BTC', legs: [{ venue: 'var', mode: 'poll' }, { venue: 'rh', mode: 'tick' }, { venue: 'lighter', mode: 'stats' }, { venue: 'xyz', mode: 'idle' }, { venue: 'entropy', mode: 'off' }] }), [
+    { text: 'Var 60 秒轮询', tone: 'info' }, { text: 'RH 逐笔', tone: 'info' }, { text: '主网 全市场行情（滞后数秒）', tone: 'warn' }, { text: 'XYZ 行情未连接', tone: '' }, { text: 'Entropy 场所已关', tone: '' }]);
+  assert.deepEqual(recordSymbolLegs({ symbol: 'DOGE', legs: [] }), [{ text: '没有场所上架或目录未取到', tone: 'warn' }]);
 });
 
 test('Binance 的连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分', () => {

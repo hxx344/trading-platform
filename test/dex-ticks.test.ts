@@ -16,7 +16,7 @@ import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { comboPairs, lighterMarket, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
 import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
-import { createDexRecording } from '../src/varlighter/recording.ts';
+import { RECORD_SEED_RETRY_MS, createDexRecording } from '../src/varlighter/recording.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
 import { TICK_MAINTENANCE_MS, TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
@@ -817,6 +817,133 @@ test('开关校验与兼容：readRecordSettings 局部更新与严格报错，n
   const broken = normalizeRecordSettings({ enabled: 'bad', venues: 'bad' }, line => warns.push(line));
   assert.deepEqual(broken, DEFAULT_RECORD_SETTINGS);
   assert.equal(warns.length, 2);
+  // 币种名单（第 50 节）：局部增减保持顺序；没迁移过的旧配置不凭空多出名单。
+  assert.deepEqual(readRecordSettings({ symbols: { BTC: true, ETH: true } }, partial).symbols, ['BTC', 'ETH']);
+  assert.deepEqual(readRecordSettings({ symbols: { BTC: false, SOL: true, ETH: true } }, { ...partial, symbols: ['BTC', 'ETH'] }).symbols, ['ETH', 'SOL']);
+  assert.deepEqual(readRecordSettings({ enabled: false }, { ...partial, symbols: ['BTC'] }).symbols, ['BTC']);
+  for (const bad of [{ symbols: ['BTC'] }, { symbols: { 'a b': true } }, { symbols: { BTC: 1 } }, { symbols: Object.fromEntries(Array.from({ length: 201 }, (_, index) => [`S${index}`, true])) }]) {
+    assert.throws(() => readRecordSettings(bad), ParamsError);
+  }
+  assert.deepEqual(normalizeRecordSettings({ symbols: ['BTC', 'BTC', 7, 'x y', 'ETH'] }).symbols, ['BTC', 'ETH']);
+  assert.deepEqual(normalizeRecordSettings({ symbols: 'all' }).symbols, [], '名单损坏时按空名单处理，不重新跟随启用配对');
+  assert.equal('symbols' in normalizeRecordSettings({ enabled: true }), false, '旧配置没有名单，留给录制模块迁移');
+});
+
+test('按币种名单录制：名单已保存后不再跟随启用配对，空名单不录，加入币种后按上架场所录', async t => {
+  const { dir, closing } = tempDir(t);
+  const file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: [] }, T0);
+  let now = T0, resynced = 0;
+  const recording = createDexRecording({
+    store, sink: handlers => directTickSink(file, handlers, () => now),
+    activeKeys: () => [pair.key], pairOf: () => pair, pairs: () => [pair],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
+    depthOn: venue => venue === 'rh',
+    resync: () => { resynced++; recording.syncLegs(); },
+    streamOf: () => ({ running: true, topAt: (_id, at) => ({ at, bid: 99, ask: 101, mark: null, index: null, funding: null }) }),
+    now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+  });
+  closing(() => { void recording.close(); });
+  recording.syncLegs();
+  assert.deepEqual([recording.view().legs, recording.view().settings?.symbols, recording.markets('rh')], [0, [], []], '配对启用着，但名单是空的');
+  recording.onTop('rh', market.marketId, now);
+  assert.equal(recording.view().pending, 0);
+
+  const added = await recording.update({ symbols: { BTC: true, DOGE: true } });
+  assert.equal(resynced, 1, '名单变化后交给引擎重排行情订阅');
+  assert.deepEqual(added.settings?.symbols, ['BTC', 'DOGE']);
+  assert.deepEqual(added.symbols, [
+    { symbol: 'BTC', legs: [{ venue: 'rh', mode: 'tick' }, { venue: 'lighter', mode: 'stats' }] },
+    { symbol: 'DOGE', legs: [] },
+  ], '没有场所上架的代码留在名单里，不录任何腿');
+  assert.deepEqual([added.legs, recording.markets('rh').map(item => item.symbol)], [2, ['BTC']]);
+  assert.deepEqual(store.state(RECORD_SETTINGS_KEY), added.settings);
+  now += 1_000;
+  recording.onTop('rh', market.marketId, now);
+  assert.equal(recording.view().pending, 2, '断点与第一条价');
+
+  const off = await recording.update({ venues: { rh: false } });
+  assert.deepEqual(off.symbols?.[0], { symbol: 'BTC', legs: [{ venue: 'rh', mode: 'off' }, { venue: 'lighter', mode: 'stats' }] });
+  assert.deepEqual(recording.markets('rh'), [], '场所开关关着时不为录制订阅这个场所');
+  await recording.close();
+});
+
+test('按币种名单录制：Lighter 腿在盘口逐笔与全市场行情之间切换时，断点写在新口径的第一条价之前', async t => {
+  const { dir, closing } = tempDir(t);
+  const file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, venues: { ...DEFAULT_RECORD_SETTINGS.venues, lighter: false, binance: false, arcus: false }, symbols: ['BTC'] }, T0);
+  let now = T0, deep = true, bid = 99;
+  const recording = createDexRecording({
+    store, sink: handlers => directTickSink(file, handlers, () => now),
+    activeKeys: () => [], pairOf: () => undefined, pairs: () => [],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
+    depthOn: () => deep,
+    streamOf: () => ({ running: true, topAt: (_id, at) => ({ at, bid, ask: bid + 2, mark: null, index: null, funding: null }) }),
+    now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+  });
+  let closed = false;
+  closing(() => { if (!closed) void recording.close(); });
+  recording.syncLegs();
+  recording.onTop('rh', market.marketId, now);
+  // 引擎先通知口径要变，行情流随即推来一条全市场行情价，之后才同步录制腿。
+  now += 1_000; deep = false; bid = 98;
+  recording.depthChanging('rh', market.marketId, false);
+  recording.onTop('rh', market.marketId, now);
+  recording.syncLegs();
+  now += 1_000; bid = 97;
+  recording.onTop('rh', market.marketId, now);
+  // 没有事先通知的切换（行情流重建）由 syncLegs 自己发现。
+  now += 1_000; deep = true; bid = 96;
+  recording.syncLegs();
+  recording.onTop('rh', market.marketId, now);
+  await recording.close(); closed = true;
+  const reader = openTickReader(file);
+  try {
+    assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 20).map(row => row.bid), [null, 99, null, 98, 97, null, 96]);
+  } finally { reader.close(); }
+});
+
+test('按币种名单录制：迁移写库失败时退避重试且不接受名单改动，总开关关着升级后仍是升级时的币种，剥头皮配对取 Entropy 代码', async t => {
+  const { dir, closing } = tempDir(t);
+  const file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, enabled: false }, T0);
+  let now = T0, failing = true, attempts = 0;
+  const logs: string[] = [];
+  const flaky: typeof store = Object.assign(Object.create(store) as typeof store, {
+    writeLiveTransaction: (work: () => void) => { attempts++; if (failing) throw new Error('disk I/O error'); store.writeLiveTransaction(work); },
+  });
+  const recording = createDexRecording({
+    store: flaky, sink: handlers => directTickSink(file, handlers, () => now),
+    activeKeys: () => [pair.key, 'binance:NVDAUSDT|entropy:NVDA'], pairOf: key => key === pair.key ? pair : undefined, pairs: () => [pair],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
+    streamOf: () => ({ running: true, topAt: (_id, at) => ({ at, bid: 99, ask: 101, mark: null, index: null, funding: null }) }),
+    now: () => now, varGapMs: 3 * VAR_POLL_MS, log: line => logs.push(line),
+  });
+  closing(() => { void recording.close(); });
+  recording.syncLegs();
+  recording.syncLegs();
+  recording.markets('rh');
+  assert.deepEqual([attempts, logs.filter(line => line.includes('币种名单没有保存')).length, recording.view().settings?.symbols], [1, 1, undefined], '退避期内不重复写事务');
+  await assert.rejects(() => recording.update({ symbols: { ETH: true } }), (error: { status?: number; code?: string }) => error.status === 503 && error.code === 'recording_list_unsaved');
+  assert.equal(store.state<{ symbols?: string[] }>(RECORD_SETTINGS_KEY)?.symbols, undefined, '没迁移成功时不以空名单为底落库');
+
+  now += RECORD_SEED_RETRY_MS; failing = false;
+  recording.syncLegs();
+  assert.equal(attempts, 2);
+  assert.deepEqual(recording.view().settings, { ...DEFAULT_RECORD_SETTINGS, enabled: false, symbols: ['BTC', 'NVDA'] }, '总开关关着也迁移，剥头皮键取 Entropy 代码');
+  assert.equal(recording.view().legs, 0);
+  const opened = await recording.update({ enabled: true });
+  assert.deepEqual([opened.settings?.symbols, opened.legs], [['BTC', 'NVDA'], 2], '重开后录的仍是升级时的币种');
+  await recording.close();
 });
 
 test('录制缓冲：快速连切 setEnabled(false)->setEnabled(true) 仍恢复开启；gap() 仅首次写断点时返回 true', async () => {
@@ -973,7 +1100,8 @@ test('独立录制：设置事件写入失败时继续按旧场所录价，重�
       event(...args) { if (failEvent) throw new Error('audit write failed'); store.event(...args); },
     },
     sink: handlers => directTickSink(file, handlers, () => now),
-    activeKeys: () => [pair.key], pairOf: () => pair,
+    activeKeys: () => [pair.key], pairOf: () => pair, pairs: () => [pair],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
     streamOf: () => ({ running: true, topAt: (_id, at) => ({ at, bid: 99, ask: 101, mark: null, index: null, funding: null }) }),
     now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
   });
@@ -1108,6 +1236,57 @@ test('引擎：真实 workerTickSink 快速开关总开关 OFF->ON 多次无并�
   assert.deepEqual(state.logs.filter(line => line.includes('逐笔录制')), []);
 });
 
+test('引擎：按币种名单录制与配对启用无关，名单从启用配对迁移一次，Lighter 盘口名额实盘优先', async t => {
+  const { dir, closing } = tempDir(t), tickFile = path.join(dir, 'ticks.sqlite');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  store.setState(SETTINGS_KEY, { revision: 3, global: { ...DEFAULT_GLOBAL }, symbols: { [LIVE_BTC]: { ...DEFAULT_SYMBOL, enabled: true } }, confirmed: [], combos: ['rh|lighter'], pairs: [] }, T0);
+  const extras = Array.from({ length: 11 }, (_, index) => `S${String(index + 1).padStart(2, '0')}`);
+  const markets = [MARKET, ...extras.map((symbol, index) => ({ ...MARKET, symbol, market_id: index + 2 }))];
+  const clock = { now: T0 }, sockets = new Map<string, FakeSocket>();
+  const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, now: () => clock.now,
+    fetchImpl: async () => Response.json({ code: 200, order_book_details: markets }),
+    connect: url => { const socket = new FakeSocket(); sockets.set(venueOf(url), socket); return socket; } });
+  let closed = false;
+  closing(() => { if (!closed) engine.close(); });
+  engine.startStreams();
+  for (const socket of sockets.values()) socket.open();
+  for (const venue of ['rh', 'lighter'] as const) await engine.refreshCatalog(new AbortController().signal, venue);
+  for (const socket of sockets.values()) socket.push(stats(100, 'subscribed'));
+  const record = () => engine.views.state().sources.record!;
+  assert.deepEqual(record().settings?.symbols, ['BTC'], '升级后沿用启用配对的币种');
+  assert.deepEqual(record().symbols, [{ symbol: 'BTC', legs: [{ venue: 'rh', mode: 'tick' }, { venue: 'lighter', mode: 'tick' }] }]);
+
+  // 从没启用过配对的币种：加入名单即开始录。实盘的 BTC 先占一个盘口名额，名单里靠前的 9 个用剩下的，其余按全市场行情录。
+  const added = await engine.views.recording({ symbols: Object.fromEntries(extras.map(symbol => [symbol, true])) });
+  assert.deepEqual(added.settings?.symbols, ['BTC', ...extras]);
+  assert.deepEqual(added.venueLegs, { var: 0, rh: 12, lighter: 12, entropy: 0, xyz: 0 });
+  assert.deepEqual(added.symbols!.map(row => row.legs.find(leg => leg.venue === 'rh')?.mode), [...Array<string>(10).fill('tick'), 'stats', 'stats']);
+  const booked = (venue: string) => sockets.get(venue)!.sent.filter(message => message.type === 'subscribe' && String(message.channel).startsWith('order_book/')).map(message => message.channel);
+  assert.deepEqual(booked('rh'), Array.from({ length: 10 }, (_, index) => `order_book/${index + 1}`));
+  clock.now = T0 + 1_000;
+  sockets.get('rh')!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 11: { market_id: 11, best_bid_price: '49.99', best_ask_price: '50.01', mark_price: '50' } } });
+
+  // 反过来：BTC 配对仍然启用，移出名单后不再录。
+  sockets.get('rh')!.push(bookOf(100));
+  const removed = await engine.views.recording({ symbols: { BTC: false } });
+  assert.deepEqual(removed.settings?.symbols, extras);
+  assert.deepEqual(removed.symbols!.map(row => row.legs.find(leg => leg.venue === 'rh')?.mode), [...Array<string>(9).fill('tick'), 'stats', 'stats'], '实盘的 BTC 仍占着它的名额');
+  assert.deepEqual(store.state<{ symbols: string[] }>(RECORD_SETTINGS_KEY)?.symbols, extras);
+  clock.now = T0 + 2_000;
+  sockets.get('rh')!.push(bookOf(101));
+  const invalid = (error: { status?: number; code?: string }) => error.status === 400 && error.code === 'invalid_params';
+  await assert.rejects(() => engine.views.recording({ symbols: { 'bad symbol': true } }), invalid);
+  await assert.rejects(() => engine.views.recording({ symbols: ['BTC'] }), invalid);
+  engine.close(); closed = true;
+
+  const reader = openTickReader(tickFile);
+  try {
+    assert.ok(reader.ticksAfter('rh:S10', 0, 10).some(row => Math.floor(row.k / TICK_SEQ) === T0 + 1_000 && row.bid === 49.99), '没启用配对的币种录到了一档');
+    const btcRows = reader.ticksAfter('rh:BTC', 0, 50);
+    assert.ok(btcRows.length > 0 && btcRows.every(row => Math.floor(row.k / TICK_SEQ) < T0 + 2_000), '移出前录到过，移出名单后启用中的配对也不录');
+  } finally { reader.close(); }
+});
+
 test('引擎：分场所开关控制单腿与信号过滤', async t => {
   const { tickFile, engine, sockets, state, start, close } = recordingEngine(t);
   await start();
@@ -1160,7 +1339,8 @@ test('Var 游标查询失败可重试，查询期间重开场所须等本次订�
       ...directTickSink(file, handlers, now),
       async varCursors() { if (++reads === 1) throw new Error('busy'); await gate; return new Map([['BTC', T0]]); },
     }),
-    activeKeys: () => [pair.key], pairOf: () => pair, streamOf: () => null,
+    activeKeys: () => [pair.key], pairOf: () => pair, pairs: () => [pair], streamOf: () => null,
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
     now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
   });
   closing(() => { void recording.close(); });
@@ -1317,7 +1497,7 @@ test('引擎：Var 轮询录制覆盖仅采集/逆序手动对/mismatch 排除�
   tokenReplies.set('BTC:2', { bid: '99.96', ask: '100.04', mark: '100', atOffsetMs: -500 });
   await engine.pollVar(new AbortController().signal);
   assert.ok(tokenCalls.some(c => c.underlying === 'BTC' && c.qty === '2') && tokenCalls.some(c => c.underlying === 'BTC' && c.qty === '5'));
-  assert.deepEqual(engine.views.state().sources.record?.venueLegs, { var: 2, rh: 2, lighter: 1, entropy: 0, xyz: 0 }, '只纳启用非 mismatch 的 BTC（Var 不重复计数）与 SOL');
+  assert.deepEqual(engine.views.state().sources.record?.venueLegs, { var: 3, rh: 3, lighter: 3, entropy: 0, xyz: 0 }, '名单从启用配对的键迁移（目录还没取到，BTC、OPENAI、SOL），每个币种在上架它的场所各录一条腿；没启用的 ETH 不在名单里');
 
   // 加一个 200 美元名义（qty=2）配对验证最小 qty 优先：使用自定义手动配对 BTC/rh。
   // 下一步先测试公开回退时时间戳不倒退（token 失效且 quote.at <= token.at 时跳过）。
@@ -1398,6 +1578,6 @@ test('引擎：Var 轮询录制覆盖仅采集/逆序手动对/mismatch 排除�
     ]);
     assert.ok(reader.ticksAfter('var:SOL', 0, 20).length >= 2, '逆序手动对里的 Var 腿照样按轮询时刻写入');
     assert.deepEqual(reader.ticksAfter('var:ETH', 0, 20), [], '未启用配对的 Var 腿不录');
-    assert.deepEqual(reader.ticksAfter('var:OPENAI', 0, 20), [], 'mismatch 配对的 Var 腿不录');
+    assert.ok(reader.ticksAfter('var:OPENAI', 0, 20).length >= 2, '规格不一致是配对层面的判定：迁移时目录还没取到，OPENAI 按配对键进了名单，Var 上照常按币种录');
   } finally { reader.close(); }
 });

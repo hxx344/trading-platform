@@ -73,7 +73,7 @@ Windows 原生 `pnpm check` 通过。静态交易 HTTP 新用例 3 项通过，�
 | [海力士](../../src/hynix/module.ts) `hynixModule(views)`、[金油](../../src/goldoil/module.ts) `goldoilModule(views)` | `hynixViews(oil, executor, hynixBalance)`、`goldoilViews(oil, executor)`，无原油配置时传 `undefined` | 沿用 `oil` 页面标志 | 轮询与停用归原油条目 |
 | [原生跨所](../../src/native-spread/module.ts) `nativeSpreadModule(execution, sources)` | 宿主投影 `nativeConfigured`、`nativeRequestStatus`、`nativeState`、`refreshNativePortfolio`、`nativePreview`、`startNative`、`stopNative`、`nativeLoop`。来源提供会话的 `tradingView`、`update`、`refreshNow`、`remove`，及 `nativeBases`、`details`、`markSessionDisconnected` 回调 | 页面标志 `nativeSpread`，未配置时省略 | 依执行器能力启动原生规则循环 |
 | [Variational 会话](../../src/native-spread/module.ts) `variationalSessionModule(session, log)` | 宿主投影会话的 `loop` 和 `stop`，保留异常日志 | 独立条目 | 续期循环，初始停止调用会话停止 |
-| [期权](../../src/options/module.ts) `optionsModule(options, notices)`、[CrossEx](../../src/crossex/module.ts) `crossexModule(crossex, notices, log)` | 原 supervisor 可缺省，宿主投影通知器的 `notify` 和 `notifyOnce` | 分别拥有 `options` 和 `crossex` 配置、开关与页面标志 | 已配置时运行现有 supervisor，按当前实例探测正忙，初始停止调用 `abort()`。原 `stop()` 收尾继续由宿主按原顺序等待 |
+| [期权](../../src/options/module.ts) `optionsModule(runtime, notices)`、[CrossEx](../../src/crossex/module.ts) `crossexModule(runtime, notices, log)` | 配置存在时宿主投影 `{ views, loop, abort, busy }`，否则传 `undefined`。分别传 `() => optionsSwitchBlockers(options)`、`() => crossexSwitchBlockers(crossex)` 作为 `busy`。通知器投影 `notify` 和 `notifyOnce` | 分别拥有 `options` 和 `crossex` 配置、开关与页面标志 | 已配置时运行现有 supervisor，按当前实例探测正忙，初始停止调用 `abort()`。原 `stop()` 收尾继续由宿主按原顺序等待 |
 | [Ondo](../../src/ondo/module.ts) `ondoModule(ondo)` | 原模块可缺省 | `ondo` 配置、开关及页面标志 | 原采样循环及停机撤单，保留正忙探测。异常启动时宿主仍调用 `close()` |
 | [ASTER](../../src/aster/module.ts) `asterLedgerModule(execution, balanceHistory)`、`asterUnwindModule(unwind)` | 宿主投影 `transferHistory`、`setTransferEnabled`、`setTransferConfig`、`adlHistory`、`setAdlConfig`、`restartAdl` 与原余额走势。拆单接受 `views`、`loop`、`beginStop` | 沿用现有配对页面 | 场内头寸管理仍由主执行器负责，拆单条目声明自己的循环与 `beginStop()` |
 
@@ -90,3 +90,7 @@ R3 复核发现原油清单持有完整运行时和主库对象，超出轮询�
 Windows 原生类型检查通过。清单、停用探测、架构守卫 20 项通过，原油、海力士、金油的轮询与规则通知定向 7 项通过。原油清单测试只传三项市场能力、规则回调和正忙调用，仍能按原临时账本检测和解除未结束原生规则。
 
 联合快照 `521a8a3ffe7484ae2020e5c0672fdc24c9192ecd` 的清单、路由、停用和架构回归 27 项通过，另有 ASTER 鉴权/幂等、Ondo 停止与同目录装配失败重试 3 项通过。对同一快照，仅复制测试替身，并用顶层 `moduleHttp` 在旧公开路径直接挂载业务处理器。期权 RFQ、原生详情中止、CrossEx PUT、海力士 413、ASTER GTX/ADL/划转共 7 项通过。此快照覆盖生产 HTTP 调度，能力投影接入后的正式宿主联合验收和 Linux 账户锁仍待复核。
+
+同一 R3 复核继续收窄期权与 CrossEx 停用边界。宿主用现有探测函数生成 `busy()` 闭包，每次读取 supervisor 的当前实例。业务清单取得探测结果、原视图、原循环和初始停止能力。若装配漏掉探测，未启动或有未决交易时可能错误允许停用。验证重复探测调用、启动失败守卫和原停机次序，回退仍用 `v0.166.0` 和现有各域账本。
+
+Windows 原生类型检查、清单、停用探测及架构守卫 20 项通过。替身在两次停用判断中分别调用现有探测函数，期权与 CrossEx 未启动时都拒绝停用，初始停止和循环收尾的顺序仍通过。实际宿主投影和 Linux 账户锁验证仍待联合验收。

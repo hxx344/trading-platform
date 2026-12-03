@@ -73,7 +73,12 @@ function prepareJournal(db: DatabaseSync) {
   };
 }
 
-const decision = (row: Stored | undefined): Evidence | null => row?.accepted ? JSON.parse(row.accepted) as Evidence : null;
+function decision(row: Stored | undefined): Evidence | null {
+  if (!row?.accepted) return null;
+  const value: unknown = JSON.parse(row.accepted);
+  if (value === null || typeof value !== 'object' || !('receipt' in value || 'rejection' in value)) throw new Error('交易回执记录无法解析');
+  return value as Evidence;
+}
 
 /** Each caller supplies its own database, already protected by its normal single-writer rules. */
 export function openDomainRequestJournal(db: DatabaseSync) {
@@ -108,7 +113,13 @@ export function openDomainRequestJournal(db: DatabaseSync) {
       if (previous.operation !== operation || previous.owner !== owner || previous.fingerprint !== fingerprint) {
         throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
       }
-      const recorded = decision(previous);
+      let recorded: Evidence | null;
+      try { recorded = decision(previous); }
+      catch (cause) {
+        if (!options.allowWithoutReceipt) throw cause;
+        options.onStorageError?.(cause);
+        return perform();
+      }
       if (!recorded) throw new ContractError(409, 'trade_request_pending', '原请求结果尚未确认，请用原编号查询');
       if ('rejection' in recorded) throw new ContractError(recorded.status, recorded.code, recorded.message);
       return options.replay ? options.replay() : recorded.value as T;
@@ -136,8 +147,27 @@ export function openDomainRequestJournal(db: DatabaseSync) {
     }
   }
 
+  function acceptedRow(operation: string, id: string): Accepted | undefined {
+    if (!ledger) throw new Error('交易回执库不可用');
+    const row = ledger.read(id);
+    const evidence = row?.operation === operation ? decision(row) : null;
+    return evidence && 'receipt' in evidence ? evidence : undefined;
+  }
+
   return {
     run,
+    // Local reconciliation already has the exact recorded ID. The public reader always uses status and checks its owner.
+    acceptedValue(operation: string, id: string): unknown {
+      return acceptedRow(operation, id)?.value;
+    },
+    reviseRequest(operation: string, id: string, project: (value: unknown) => unknown | undefined): boolean {
+      const accepted = acceptedRow(operation, id);
+      if (!accepted) return false;
+      const value = project(accepted.value);
+      if (value === undefined) return false;
+      ledger!.save(id, { ...accepted, value });
+      return true;
+    },
     has(id: string): boolean {
       if (!ledger) throw new Error('交易回执库不可用');
       return ledger.read(id) !== undefined;

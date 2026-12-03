@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -333,6 +334,34 @@ test('Ondo 回执写入失败时未启动不会留遗留会话，已授权停止
   assert.deepEqual(module.views.tradeRequestStatus('start', failedId, subject), { state: 'unknown' });
 
   db.exec('DROP TRIGGER fail_start_receipt');
+  const marker = join(h.dir, 'ondo-mm', 'session.json'), unsentId = randomUUID();
+  const replace = fs.renameSync, remove = fs.rmSync;
+  const renameMock = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === marker && !JSON.parse(fs.readFileSync(from, 'utf8')).beforeDispatch) throw Object.assign(new Error('session rename failure'), { code: 'EIO' });
+    return replace(from, to);
+  });
+  const removeMock = t.mock.method(fs, 'rmSync', (file: fs.PathLike, options?: fs.RmOptions) => {
+    if (file === marker) throw Object.assign(new Error('session remove failure'), { code: 'EIO' });
+    return remove(file, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(module.views.start({ ...start, requestId: unsentId }, subject), /会话记录无法保存/);
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).beforeDispatch, true);
+    await module.close();
+    module = await make();
+    const stopped = module.views.state() as { recovery: unknown; lastError: string };
+    assert.equal(stopped.recovery, null);
+    assert.match(stopped.lastError, /挂单未启动.*本地会话标记/);
+    const accepted = module.views.tradeRequestStatus('start', unsentId, subject);
+    assert.ok(accepted.state === 'accepted' && accepted.result.state === 'available');
+    assert.equal((accepted.result.value as { phase: string }).phase, 'not-started');
+    assert.deepEqual(writes, []);
+  } finally { renameMock.mock.restore(); removeMock.mock.restore(); syncBuiltinESMExports(); }
+  await module.close();
+  module = await make();
+  assert.equal(existsSync(marker), false);
+
   const startId = randomUUID();
   const opened = await module.views.start({ ...start, requestId: startId }, subject) as { sessionId: string; phase: string };
   assert.equal(opened.phase, 'running');

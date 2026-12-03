@@ -22,7 +22,7 @@ export interface OndoMarketMaker {
   tick(): Promise<void>;
   initialize(): void;
   save(value: unknown): Record<string, unknown>;
-  start(input?: unknown, options?: { signal?: AbortSignal; recordLive?: (id: string, startedAt: number) => void }): Promise<OndoMarketMakerState>;
+  start(input?: unknown, options?: { signal?: AbortSignal; recordLive?: (id: string, startedAt: number) => void; recordNotStarted?: (id: string) => void }): Promise<OndoMarketMakerState>;
   stop(expected?: { sessionId?: unknown; live?: unknown }, recordStop?: () => void): Promise<OndoMarketMakerState>;
   cleanup(expectedRecovery?: string, recordCleanup?: () => void): Promise<OndoMarketMakerState>;
   discardRecovery(expectedRecovery?: string, recordDiscard?: () => void): OndoMarketMakerState;

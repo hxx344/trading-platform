@@ -150,10 +150,17 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
       return commands().run(request, 'start', [input.revision, input.confirmLive, input.confirmAccountWide, input.adoptPositions ?? false, input.observeMarkets], async editor => {
         if (mm.state().config.mode !== 'live') throw new HttpError(409, '挂单模式已变化，请刷新后重新确认');
         let startedId: string | undefined;
-        const result = await mm.start(input, { recordLive(id: string, at: number) {
-          editor!.record({ kind: 'ondo-session', id }, { phase: 'starting', sessionId: id, live: true }, at);
-          startedId = id;
-        } });
+        const result = await mm.start(input, {
+          recordLive(id: string, at: number) {
+            editor!.record({ kind: 'ondo-session', id }, { phase: 'starting', sessionId: id, live: true }, at);
+            startedId = id;
+          },
+          recordNotStarted(id: string) {
+            if (id !== startedId) return;
+            try { editor!.record({ kind: 'ondo-session', id }, { phase: 'not-started', sessionId: id, live: false }); }
+            catch (error) { say('warn')({ err: error }, '未启动的会话回执无法保存'); }
+          },
+        });
         if (startedId) editor!.record({ kind: 'ondo-session', id: startedId }, snapshot(result, startedId));
         return result;
       }, { replay: mm.state, refusal });
@@ -218,7 +225,7 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
       const current = mm.state();
       if (current.recovery?.id === id) return { ...result, result: { state: 'available', value: { phase: 'recovery', sessionId: id, recovery: current.recovery } } };
       if (current.sessionId === id) return { ...result, result: { state: 'available', value: snapshot(current, id) } };
-      if (result.result.state === 'available' && (result.result.value as { phase?: string }).phase === 'stopped') return result;
+      if (result.result.state === 'available' && ['stopped', 'not-started'].includes((result.result.value as { phase: string }).phase)) return result;
       return { ...result, result: { state: 'unavailable' } };
     },
     rewards: windowMin => rewards.state(windowMin),

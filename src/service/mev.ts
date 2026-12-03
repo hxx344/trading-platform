@@ -13,7 +13,7 @@ import { AbiReader, addressOf, quantity, selector } from '../mev/codec.ts';
 import { createMevEngine, expectedRuntimeCode, MevError, type MevEngine } from '../mev/engine.ts';
 import { SettingsError, weiToEth } from '../mev/risk.ts';
 import { createRpc, RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
-import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type MevWallet } from '../mev/setup.ts';
+import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type DeploymentSendEvidence, type MevWallet, type PendingDeploy } from '../mev/setup.ts';
 import { MEV_FILE, openMevStore } from '../mev/store.ts';
 import type { MevSetupView } from '../mev/views.ts';
 import type { MevSecrets, MevServiceConfig } from './mev-config.ts';
@@ -318,11 +318,29 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   const current = (): MevEngine => engine ?? (() => { throw new MevError(503, 'unavailable', identity() ? `MEV 套利模块不可用：${error ?? '正在启动'}` : '还没有完成启用：先在页面录入热钱包并部署执行合约'); })();
   const state = (): unknown => engine ? { ...engine.views.state(), setup: setupView() } : { setup: setupView() };
 
-  async function deploy(body: unknown, editor?: DomainRequestEditor) {
-    if (wallet?.stagedDeploy) {
-      recoverWalletEvidence();
-      if (wallet?.stagedDeploy) throw new MevError(503, 'storage', '上次准备部署的记录尚未核对');
+  function deploymentSendResult(proof: Record<string, unknown>, hash: string, sendStatus: DeploymentSendEvidence['sendStatus'] | 'not-sent') {
+    if (proof.hash !== hash) return undefined;
+    const contractStatus = sendStatus !== 'acknowledged' && proof.contractStatus === 'pending' ? 'not-started' : proof.contractStatus;
+    return { ...proof, sendStatus, contractStatus };
+  }
+
+  function saveDeploymentSend(evidence: DeploymentSendEvidence): boolean {
+    try {
+      return requestStore().reviseRequest('deploy', evidence.requestId, value =>
+        deploymentSendResult(record(value), evidence.hash, evidence.sendStatus));
+    } catch (cause) {
+      hooks.log(`mev: 部署发送回执未能更新：${errorText(cause)}`);
+      return false;
     }
+  }
+
+  function withoutRejectedDeploy(current: MevWallet): MevWallet {
+    const { deploy, ...rest } = current;
+    return deploy?.previous ? { ...rest, deploy: deploy.previous } : rest;
+  }
+
+  async function deploy(body: unknown, editor?: DomainRequestEditor, requestId?: string) {
+    if (!busy && !recoverWalletEvidence()) throw new MevError(503, 'storage', '上次部署的记录尚未核对');
     const before = pageWallet();
     confirmed(body, before);
     if (shut) throw new MevError(503, 'stopping', '服务正在停止');
@@ -357,21 +375,30 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       const signed = signDeployment(plan, before.privateKey), priorError = error;
       // 先落盘再发送：发送结果不明时，重启后仍知道该去哪个地址核对。同一个 nonce 上不论哪一笔上链，合约地址都一样。
-      const pending = { nonce: plan.nonce, hash: signed.hash, maxFeePerGas: plan.tx.maxFeePerGas.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), at: now() };
+      const pending: PendingDeploy = { nonce: plan.nonce, hash: signed.hash, maxFeePerGas: plan.tx.maxFeePerGas.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), at: now() };
+      if (requestId) {
+        pending.requestId = requestId;
+        if (before.deploy) {
+          const { previous: _previousRestore, ...previous } = before.deploy;
+          pending.previous = previous;
+        }
+      }
       const { stagedDeploy: _staged, ...walletData } = before;
       const next: MevWallet = { ...walletData, deploy: pending };
       const reference = { kind: 'mev-deployment', id: signed.hash }, address = addressOf(before.privateKey);
       const index = deploymentIndex(address, plan.nonce);
       const proof = { hash: signed.hash, nonce: plan.nonce, owner: before.owner, address: contractAddress(address, plan.nonce),
         sendStatus: 'unknown', contractStatus: 'pending', transactionStatus: 'unknown' };
-      const markSend = (sendStatus: 'rejected' | 'acknowledged') => {
-        if (!editor) return;
-        try {
-          requestStore().revise(index, (operation, value) => {
-            const saved = record(value);
-            return operation === 'deploy' && saved.hash === signed.hash ? { ...saved, sendStatus } : undefined;
-          });
-        } catch (cause) { hooks.log(`mev: 部署发送回执未能更新：${errorText(cause)}`); }
+      const markSend = (sendStatus: DeploymentSendEvidence['sendStatus']): boolean => {
+        if (!requestId) return true;
+        const evidence = { requestId, hash: signed.hash, sendStatus };
+        if (saveDeploymentSend(evidence)) return true;
+        const current = wallet;
+        if (current?.privateKey === before.privateKey && current.owner === before.owner) {
+          try { save({ ...current, deploymentSend: evidence }); return true; }
+          catch (cause) { hooks.log(`mev: 发送答复暂无法保存到钱包：${errorText(cause)}`); }
+        }
+        return false;
       };
       if (editor) {
         try {
@@ -389,8 +416,11 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
         // 节点明确拒收（不是超时或断连）：这一笔没有进交易池。恢复发送前的记录（首次发送即撤掉，可以马上重试；
         // 重发则保留原来那笔的哈希与时间），把拒收原因交给页面。链上 nonce 变化后会重新扫描已部署的合约。
         if (cause instanceof RpcError && (!editor || explicitlyRejected(cause))) {
-          if (wallet === next) { save(before); scannedAt = null; error = before.deploy ? priorError : null; }
-          markSend('rejected');
+          const evidenceSaved = markSend('rejected');
+          if (evidenceSaved && (wallet === next || requestId && wallet?.deploy === pending)) {
+            save(requestId ? withoutRejectedDeploy(wallet!) : before);
+            scannedAt = null; error = before.deploy ? priorError : null;
+          }
           hooks.log(`mev: 节点拒收部署交易 ${signed.hash}：${errorText(cause)}`);
           throw new MevError(502, 'rejected', `节点拒收部署交易：${errorText(cause)}`);
         }
@@ -408,23 +438,33 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     } finally { busy = false; }
   }
 
-  function recoverWalletEvidence(): void {
+  function recoverWalletEvidence(): boolean {
     const current = wallet;
-    if (!current) return;
-    const { stagedDeploy, deploymentChecks, ...rest } = current;
+    if (!current) return true;
+    const { stagedDeploy, deploymentChecks, deploymentSend, ...rest } = current;
     try {
-      if (stagedDeploy && requestsUnavailable && !deploymentRequests) return;
-      if (stagedDeploy && deploymentRequests) {
-        deploymentRequests.revise(deploymentIndex(addressOf(current.privateKey), stagedDeploy.nonce), (operation, value) => {
-          const proof = record(value);
-          return operation === 'deploy' && proof.hash === stagedDeploy.hash ? { ...proof, sendStatus: 'not-sent', contractStatus: 'not-started' } : undefined;
-        });
+      if (stagedDeploy?.requestId && requestsUnavailable && !deploymentRequests) return false;
+      if (stagedDeploy?.requestId && deploymentRequests) {
+        deploymentRequests.reviseRequest('deploy', stagedDeploy.requestId, value => deploymentSendResult(record(value), stagedDeploy.hash, 'not-sent'));
       }
-      const pending = deploymentChecks?.filter(check => !saveDeploymentCheck(current, check)) ?? [];
-      if (stagedDeploy || pending.length !== (deploymentChecks?.length ?? 0)) {
-        save({ ...rest, ...(pending.length ? { deploymentChecks: pending } : {}) });
+      const pendingChecks = deploymentChecks?.filter(check => !saveDeploymentCheck(current, check)) ?? [];
+      const pendingSend = deploymentSend && !saveDeploymentSend(deploymentSend) ? deploymentSend : undefined;
+      const deploy = current.deploy;
+      let rejected = false;
+      if (deploy?.requestId) {
+        const send = deploymentSend?.requestId === deploy.requestId ? deploymentSend : record(deploymentRequests?.acceptedValue('deploy', deploy.requestId));
+        rejected = send.hash === deploy.hash && send.sendStatus === 'rejected';
       }
-    } catch (cause) { hooks.log(`mev: 保留钱包里的原部署证据等待恢复：${errorText(cause)}`); }
+      if (stagedDeploy || rejected || pendingSend !== deploymentSend || pendingChecks.length !== (deploymentChecks?.length ?? 0)) {
+        save({ ...(rejected ? withoutRejectedDeploy(rest) : rest),
+          ...(pendingChecks.length ? { deploymentChecks: pendingChecks } : {}), ...(pendingSend ? { deploymentSend: pendingSend } : {}) });
+        if (rejected) scannedAt = null;
+      }
+      return !pendingSend;
+    } catch (cause) {
+      hooks.log(`mev: 保留钱包里的原部署证据等待恢复：${errorText(cause)}`);
+      return false;
+    }
   }
   recoverWalletEvidence();
 
@@ -456,11 +496,14 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       const result = requests?.status(operation, requestId, subject) ?? { state: 'unknown' };
       if (result.state !== 'accepted') return result;
       if (result.receipt.reference.kind === 'mev-deployment' && result.result.state === 'available' && wallet) {
-        const proof = record(result.result.value);
-        if (wallet.stagedDeploy?.hash === proof.hash) return { ...result, result: { state: 'available', value: { ...proof, sendStatus: 'not-sent', contractStatus: 'not-started' } } };
+        let proof = record(result.result.value);
+        if (wallet.stagedDeploy?.requestId === requestId) proof = deploymentSendResult(proof, wallet.stagedDeploy.hash, 'not-sent') ?? proof;
+        if (wallet.deploymentSend?.requestId === requestId) {
+          proof = deploymentSendResult(proof, wallet.deploymentSend.hash, wallet.deploymentSend.sendStatus) ?? proof;
+        }
         const check = wallet.deploymentChecks?.find(item => item.nonce === proof.nonce);
         const observed = check && projectDeployment(proof, wallet, check);
-        if (observed) return { ...result, result: { state: 'available', value: observed } };
+        return { ...result, result: { state: 'available', value: observed ?? proof } };
       }
       if (result.receipt.reference.kind !== 'mev-live-session') return result;
       const currentSession = engine?.currentLiveSession();
@@ -487,7 +530,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     deploy(body, subject) {
       const seen = record(body), request = domainRequest(seen.requestId, subject);
       if (!request) return deploy(body);
-      return requestStore().run(request, 'deploy', [seen.confirm], editor => deploy(body, editor), { replay: state, refusal });
+      return requestStore().run(request, 'deploy', [seen.confirm], editor => deploy(body, editor, request.requestId), { replay: state, refusal });
     },
     reset(body) {
       const before = pageWallet();
@@ -532,6 +575,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       try {
         while (!context.stopped() && !shut) {
           const at = generation;
+          if (!busy) recoverWalletEvidence();
           const started = identity() ? startEngine() : null;
           if (started) {
             if (at !== generation) { started.close(); continue; }

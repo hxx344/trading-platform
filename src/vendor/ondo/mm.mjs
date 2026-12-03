@@ -146,6 +146,15 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
   let keyHint = null, keyError = null;
   let lastObservation = null, lastLatency = null;
   let session = null, recovery = null, cleaning = null, timer = null, closed = false, cooldownUntil = 0, events = [], lastError = null, leftPositions = [], starting = null;
+  let beforeDispatchCleanup = false;
+  const beforeDispatchError = '上次挂单未启动，暂无法清理未派发的本地会话标记';
+  function clearBeforeDispatchMarker() {
+    try { rmSync(sessionPath, { force: true }); beforeDispatchCleanup = false; }
+    catch (error) {
+      if (!beforeDispatchCleanup) log.warn({ err: error, type: 'ondo-mm' }, beforeDispatchError);
+      beforeDispatchCleanup = true;
+    }
+  }
   const orphanRecoveryId = `orphan-${randomBytes(12).toString('hex')}`;
   const outcomePath = (id, phase) => path.join(directory, `recovery-${id}.${phase}.json`);
   const recoveryId = () => {
@@ -930,6 +939,7 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
       && current.verifiedOnStop && !current.syncError && !current.syncing && current.remoteOurs === 0 && current.verifiedAt > current.lastWriteAt;
   }
   async function tick() {
+    if (beforeDispatchCleanup && !starting && !session && !closed) clearBeforeDispatchMarker();
     const current = session;
     if (!current || closed) return;
     const at = now(), work = [];
@@ -1149,7 +1159,8 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
       credentials: { configured: !!keyHint, hint: keyHint, error: keyError },
       latency: current ? sample(current.latency.snapshot) ?? null : lastLatency,
       observation: current?.observation ? observationSnapshot(current) : lastObservation,
-      paused: hold !== null, pauseReason: hold ? gateText(hold) : null, halt: current?.halt ?? null, incident: current?.incident ? { ...current.incident } : null, lastError,
+      paused: hold !== null, pauseReason: hold ? gateText(hold) : null, halt: current?.halt ?? null, incident: current?.incident ? { ...current.incident } : null,
+      lastError: beforeDispatchCleanup ? beforeDispatchError : lastError,
       cooldownUntil: Math.max(cooldownUntil, current?.client.cooldownUntil() ?? 0) || null,
       stream: current?.stream?.status() ?? null, syncError: current?.syncError ?? null, rulesError: current?.rulesError ?? null, totals: current ? { ...current.totals } : null,
       markets: current ? [...current.markets.values()].map(market => {
@@ -1191,7 +1202,7 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
         const saved = readBounded(sessionPath);
         if (object(saved) && saved.beforeDispatch === true) {
           // The stream and the account-wide heartbeat could not have started in this phase.
-          rmSync(sessionPath, { force: true });
+          clearBeforeDispatchMarker();
         } else if (saved) {
           if (!object(saved)) throw new Error('invalid_recovery');
           // Legacy markers also mean that the old process never proved a clean stop.
@@ -1216,7 +1227,7 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
       config = next; revision += 1; loadError = null;
       return state();
     },
-    async start(input = {}, { signal, recordLive } = {}) {
+    async start(input = {}, { signal, recordLive, recordNotStarted } = {}) {
       if (closed) throw new HttpError(503, '服务正在关闭');
       if (starting) throw new HttpError(409, '正在启动实盘挂单，请稍后再试');
       if (session) throw new HttpError(409, '挂单已在运行');
@@ -1277,11 +1288,12 @@ export function createOndoMarketMaker({ dataDir, readCredentials = () => null, i
             recordLive(current.prefix, current.startedAt);
           }
           atomicJson(sessionPath, evidence);
+          beforeDispatchCleanup = false;
         } catch (error) {
           current.stream.close(); current.client.close();
           if (recordLive) {
-            try { rmSync(sessionPath, { force: true }); }
-            catch (cleanupError) { log.warn({ err: cleanupError, type: 'ondo-mm' }, 'Ondo 未启动会话标记将于重启时清理'); }
+            recordNotStarted?.(current.prefix);
+            clearBeforeDispatchMarker();
           }
           log.warn({ err: error, type: 'ondo-mm' }, 'Ondo 会话记录写入失败');
           throw new HttpError(503, '会话记录无法保存，未开始挂单');

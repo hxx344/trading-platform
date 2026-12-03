@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Transaction } from 'ethers';
@@ -22,7 +23,8 @@ const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'
 const OPERATOR = addressOf(KEY), OWNER = '0x000000000000000000000000000000000000b0b0';
 const SECRET_RPC = 'https://base.example.invalid/v2/rpc-key-secret';
 const LEAK = /4c0883a6|rpc-key-secret/i;
-type State = { setup: MevSetupView; mode?: string; executor?: string };
+type State = { setup: MevSetupView; mode?: string; executor?: string }
+  & Partial<Pick<MevStateView, 'head' | 'wallet' | 'fault' | 'haltReason' | 'liveSession'>>;
 
 const code = async (run: () => unknown): Promise<string> => {
   try { await run(); } catch (error) { assert.ok(error instanceof MevError, String(error)); assert.ok(!LEAK.test(error.message), error.message); return error.code; }
@@ -377,6 +379,88 @@ test('统一查询用部署原号恢复丢失的节点答复，重放与换会�
   } finally { db.close(); }
 });
 
+test('MEV 同一交易哈希的两次部署保留各自的节点答复和原会话', async t => {
+  const f = setup(t);
+  const first = { confirm: OPERATOR, requestId: randomUUID() }, second = { ...first, requestId: randomUUID() };
+  await f.views().setup({ privateKey: KEY, owner: OWNER });
+  f.chain.state.send = 'reject-definite';
+  await assert.rejects(f.views().deploy(first, 'alice'), { code: 'rejected' });
+  assert.equal(readWallet(f.dir)?.deploy, undefined);
+  f.chain.state.send = 'accept';
+  await f.views().deploy(second, 'bob');
+  const proof = (requestId: string, subject: string) => {
+    const status = f.views().tradeRequestStatus!('deploy', requestId, subject);
+    assert.ok(status.state === 'accepted' && status.result.state === 'available');
+    return status.result.value as { sendStatus: string; hash: string };
+  };
+  const verify = () => {
+    assert.equal(proof(first.requestId, 'alice').hash, proof(second.requestId, 'bob').hash);
+    assert.equal(proof(second.requestId, 'bob').hash, f.chain.state.sent[0]?.hash);
+    assert.equal(proof(first.requestId, 'alice').sendStatus, 'rejected');
+    assert.equal(proof(second.requestId, 'bob').sendStatus, 'acknowledged');
+    assert.deepEqual(f.views().tradeRequestStatus!('deploy', first.requestId, 'bob'), { state: 'unknown' });
+  };
+  verify();
+  await f.stop();
+  f.reopen();
+  verify();
+  assert.equal(f.chain.state.calls.filter(call => call === 'eth_sendRawTransaction').length, 2);
+});
+
+for (const failedStore of ['receipt', 'wallet'] as const) {
+  test(`MEV 节点拒收遇到 ${failedStore} 写故障仍保留原号并可在重启恢复`, async t => {
+    const f = setup(t);
+    const request = { requestId: randomUUID(), confirm: OPERATOR }, subject = 'owner';
+    await f.views().setup({ privateKey: KEY, owner: OWNER });
+    f.chain.state.send = 'reject-definite';
+    const stateProof = () => {
+      const status = f.views().tradeRequestStatus!('deploy', request.requestId, subject);
+      assert.ok(status.state === 'accepted' && status.result.state === 'available');
+      return status.result.value as { sendStatus: string; contractStatus: string };
+    };
+    const rename = fs.renameSync;
+    let failures = 0;
+    const db = new DatabaseSync(join(f.dir, MEV_FILE));
+    try {
+      // Initialize the receipt schema before injecting a late write failure.
+      await assert.rejects(f.views().deploy({ requestId: randomUUID(), confirm: OWNER }, subject), { code: 'confirm_required' });
+      if (failedStore === 'receipt') {
+        db.exec("CREATE TRIGGER fail_send_receipt BEFORE UPDATE ON domain_trade_requests WHEN json_extract(NEW.accepted, '$.value.sendStatus')='rejected' BEGIN SELECT RAISE(ABORT, 'send receipt failed'); END");
+        await assert.rejects(f.views().deploy(request, subject), { code: 'rejected' });
+        assert.equal(readWallet(f.dir)?.deploy, undefined);
+        assert.equal(readWallet(f.dir)?.deploymentSend?.requestId, request.requestId);
+        db.exec('DROP TRIGGER fail_send_receipt');
+      } else {
+        const replacement = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+          if (to === f.file()) {
+            const next = JSON.parse(fs.readFileSync(from, 'utf8'));
+            if (!next.deploy && !next.stagedDeploy) {
+              failures++;
+              throw Object.assign(new Error('restore wallet failed'), { code: 'EIO' });
+            }
+          }
+          return rename(from, to);
+        });
+        syncBuiltinESMExports();
+        try {
+          await assert.rejects(f.views().deploy(request, subject), { code: 'storage' });
+          assert.equal(failures, 1);
+          assert.equal(readWallet(f.dir)?.deploy?.requestId, request.requestId);
+        } finally { replacement.mock.restore(); syncBuiltinESMExports(); }
+      }
+      assert.deepEqual([stateProof().sendStatus, stateProof().contractStatus], ['rejected', 'not-started']);
+      assert.equal(f.chain.state.sent.length, 0);
+      await f.stop();
+      f.reopen();
+      assert.equal(f.state().setup.stage, 'wallet');
+      assert.equal(readWallet(f.dir)?.deploymentSend, undefined);
+      assert.deepEqual([stateProof().sendStatus, stateProof().contractStatus], ['rejected', 'not-started']);
+      await f.views().deploy(request, subject);
+      assert.equal(f.chain.state.calls.filter(call => call === 'eth_sendRawTransaction').length, 1);
+    } finally { db.close(); }
+  });
+}
+
 test('MEV 初始回执写入失败时没有发包，重开也没有伪造的在途部署', async t => {
   const f = setup(t);
   const subject = 'owner', request = { confirm: OPERATOR, requestId: randomUUID() };
@@ -410,10 +494,10 @@ test('MEV 已授权的原会话停止在回执库拒绝写入时仍停发', asyn
   const f = setup(t, { config: { executor, owner: OWNER }, secrets: { rpcUrl: SECRET_RPC, privateKey: KEY } });
   f.chain.state.deployed = true;
   f.start();
-  const ready = await f.until(view => view.mode === 'observe' && !!(view as MevStateView).head && !!(view as MevStateView).wallet, '引擎已读到链上状态') as State & MevStateView;
+  const ready = await f.until(view => view.mode === 'observe' && !!view.head && !!view.wallet, '引擎已读到链上状态');
   const subject = 'owner', startId = randomUUID();
   await f.views().start({ confirm: OPERATOR, fault: ready.fault, haltReason: ready.haltReason, requestId: startId }, subject);
-  const liveSession = (f.state() as State & { liveSession: string }).liveSession;
+  const liveSession = f.state().liveSession;
   assert.ok(liveSession);
   const db = new DatabaseSync(join(f.dir, MEV_FILE));
   try {

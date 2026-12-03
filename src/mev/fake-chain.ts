@@ -71,8 +71,8 @@ export function createFakeChain(options: FakeChainOptions) {
     hook: null as ((method: string) => void) | null,
     /** 置为文本时所有请求以 HTTP 503 失败。 */
     down: false,
-    /** 发送的处理方式：accept 收下；reject 由节点拒绝；drop 传输失败（结果不明）。 */
-    send: 'accept' as 'accept' | 'reject' | 'drop',
+    /** 发送的处理方式：accept 收下；reject 报 nonce 错误；reject-definite 明确拒收；drop 传输失败。 */
+    send: 'accept' as 'accept' | 'reject' | 'reject-definite' | 'drop',
     sent: [] as { raw: string; hash: string }[],
     receipts: new Map<string, FakeReceipt>(),
     calls: [] as string[],
@@ -184,6 +184,7 @@ export function createFakeChain(options: FakeChainOptions) {
       case 'eth_sendRawTransaction': {
         const raw = String(params[0]), hash = hashOf(raw);
         if (state.send === 'reject') return { error: { code: -32000, message: 'nonce too low' } };
+        if (state.send === 'reject-definite') return { error: { code: -32602, message: 'mock definite refusal' } };
         state.sent.push({ raw, hash });
         return { result: hash };
       }

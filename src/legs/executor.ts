@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
 import {
-  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUES, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
+  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type TransferConfig, type Venue,
 } from '../contracts.ts';
 import {
@@ -10,9 +10,6 @@ import {
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type TransferConnector, type VenueConnector,
 } from '../connector.ts';
 import type { Store } from '../store.ts';
-import type { createNativeRules as CreateNativeRules } from '../native-spread/rules.ts';
-import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
-import { createNativePortfolio, emptyNativePortfolioView } from '../dual-leg/native-portfolio.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from '../four-leg-fill.ts';
 import { midOf, proportionalHedge } from './sizing.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
@@ -311,12 +308,7 @@ function sameQuoteWindow(books: readonly Quote[], window: number): boolean {
   return Math.max(...received) - Math.min(...received) <= window && Math.max(...source) - Math.min(...source) <= window;
 }
 
-export interface ExecutorOptions {
-  /**
-   * The native spread rule journal (native-spread/rules.ts), wired in by the process that owns these accounts. Only an
-   * executor given it can accept native spread orders.
-   */
-  nativeRules?: typeof CreateNativeRules;
+export interface CoreExecutorOptions {
   store: Store;
   connectors: readonly VenueConnector[];
   environment?: Environment;
@@ -398,8 +390,15 @@ const averageOf = (ops: readonly Pick<Operation, 'filledQuantity' | 'averagePric
 /** `pa1-` + 24 hex + `-` + leg index, plus `r` + attempt for a later order of the leg (at most three digits: both legs stop at chaseOrderLimit ≤ 999). */
 const CLIENT_ORDER_ID_LENGTH = 34;
 
-export function createExecutorCore({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, nativeRules: createNativeRules, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: ExecutorOptions, policies: { pairs: Record<Market, PairExecutionPolicy>; rebalance: RebalancePolicy }) {
-  const nativeSpreads = !!createNativeRules;
+interface ExecutionLifecycle {
+  checkPairOwnership(plan: Preview, session: string): void;
+  accountChanged(): void;
+  jobFinalized(job: Job): void;
+  sendingStopped(): void;
+  close(): void;
+}
+
+export function createExecutorCore({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, checkHynixRebalance, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: CoreExecutorOptions, policies: { pairs: Record<Market, PairExecutionPolicy>; rebalance: RebalancePolicy }, lifecycle: ExecutionLifecycle) {
   const { pairs, rebalance } = policies;
   // Caps are optional; a malformed cap stops the start instead of being ignored.
   const limits = notionalLimits ? parseNotionalLimits(notionalLimits) : null;
@@ -444,11 +443,14 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
   };
   /** The last transfer-pass failure written to the event log; the same reason is written at most once a minute. */
   let transferTickFailure: { reason: string; at: number } | null = null, adlTickFailure: { reason: string; at: number } | null = null;
-  let nativePortfolioDirty = false;
   /** Operations whose send is running in this process; any other prepared or sending row was interrupted. */
   const inFlight = new Set<string>();
 
   const connectorFor = (venue: Venue): VenueConnector => venues.get(venue) ?? reject('venue_unavailable', `${VENUE_NAMES[venue]} 连接器不可用`, 503);
+  function venueAvailable(venue: Venue): boolean {
+    const connector = venues.get(venue);
+    return connector !== undefined && connector.available?.() !== false;
+  }
   const hasClientOrderId = (venue: Venue): boolean => connectorFor(venue).capabilities.clientOrderId !== false;
   const chaseConnector = (venue: Venue): ChaseConnector => {
     const connector = connectorFor(venue);
@@ -469,7 +471,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const localExpiry = lastLease ? leaseTime(lastLease.expiresAt) : '未知';
     const observed = row && row.expires_at !== lastLease?.expiresAt ? `，检测时库内租约到期 ${leaseTime(row.expires_at)}` : '';
     leaseLossDetail = `写入租约已失去（${reason}），持有者${holder}。上次成功续租 ${renewal}，本实例租约到期 ${localExpiry}${observed}，检测时间 ${leaseTime(at)}（北京时间）`;
-    nativeRules?.resetOpenObservations();
+    lifecycle.sendingStopped();
   }
 
   function checkHeldLease(row: WriterLeaseRow | undefined, at: number): boolean {
@@ -484,7 +486,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
   }
 
   function assertWriter(): void {
-    if (retired) throw new WriterLostError('执行器已失去写入权，请重启后核对');
+    if (closed || retired) throw new WriterLostError('执行器已失去写入权，请重启后核对');
     if (!held) throw new WriterLostError('执行器尚未取得写入租约');
     if (!checkHeldLease(readWriter(), now())) throw new WriterLostError('执行器写入租约已失效或被接管，本实例停止写入');
   }
@@ -558,7 +560,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
   const readOp = (id: string): Operation => JSON.parse((db.prepare('SELECT json FROM operations WHERE id = ?').get(id) as { json: string }).json) as Operation;
   function saveJob(job: Job): void {
     db.prepare('UPDATE jobs SET status = ?, final = ?, version = version + 1, updated_at = ?, json = ? WHERE id = ?').run(job.status, FINAL_JOB.has(job.status) ? 1 : 0, now(), JSON.stringify(job), job.id);
-    if (job.market === 'native' && FINAL_JOB.has(job.status)) nativePortfolioDirty = true;
+    if (FINAL_JOB.has(job.status)) lifecycle.jobFinalized(job);
   }
   function saveOp(op: Operation): void {
     db.prepare('UPDATE operations SET state = ?, settled = ?, version = version + 1, json = ? WHERE id = ?').run(op.state, SETTLED.has(op.state) ? 1 : 0, JSON.stringify(op), op.id);
@@ -779,7 +781,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
         ON CONFLICT(account_key) DO UPDATE SET account_mode = excluded.account_mode, credential_version = excluded.credential_version, updated_at = excluded.updated_at`)
         .run(key, binding.venue, binding.environment, binding.accountId, binding.accountMode, binding.credentialVersion, now());
       event(null, 'account-bound', { accountKey: key, credentialVersion: binding.credentialVersion });
-      nativePortfolioDirty = true;
+      lifecycle.accountChanged();
       return { accountKey: key, credentialVersion: binding.credentialVersion };
     });
   }
@@ -792,7 +794,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       if (lockedBy(current.account_key)) return false;
       db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       event(null, 'account-removed', { accountKey: current.account_key });
-      nativePortfolioDirty = true;
+      lifecycle.accountChanged();
       return true;
     });
   }
@@ -833,6 +835,15 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal, ...(quantity !== undefined ? { quantity } : {}) })), venue, symbol); } catch (error) { return readFailure(error); }
   }
   /** Reads variational RFQ quote(s) before CEX quote(s) so CEX timestamps stay tight within pairQuoteWindowMs. */
+  function checkPairBooks(books: readonly [Quote, Quote]): { at: number; validUntil: number } {
+    assertWriter();
+    const at = now();
+    for (const quote of books) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
+    if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', '两腿盘口不在同一时间窗', 409);
+    const oldest = Math.min(...books.map(quote => Math.min(quote.sourceTime ?? quote.receivedAt, quote.receivedAt)));
+    // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
+    return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
+  }
   async function readPairQuotes(requests: readonly { venue: Venue; symbol: string; quantity?: string }[]): Promise<Quote[]> {
     if (!requests.some(item => item.venue === 'variational')) {
       return Promise.all(requests.map(item => readQuote(item.venue, item.symbol, item.quantity)));
@@ -1134,7 +1145,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     },
     requireRebalanceAuthority,
     checkPlanNotional: (plan, action) => checkNotional(jobNotional(plan.legs), action),
-    guardNative: (ticket, session) => requireNative().guard(ticket, session),
+    checkPairOwnership: lifecycle.checkPairOwnership,
     readJob, jobView,
     acceptedEvent: (jobId, detail) => event(jobId, 'job-accepted', detail),
   });
@@ -1378,111 +1389,6 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     legs: value.legs.map(({ accountKey: _key, accountId, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
   });
 
-  let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
-  let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
-  const activeNativeBindings = (): AccountBinding[] => VENUES
-    .map(venue => accountFor(venue))
-    .filter((row): row is AccountRow => !!row && venues.get(row.venue)?.available?.() !== false)
-    .map(bindingOf);
-  const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void): Promise<PairPlan> {
-    assertWriter();
-    if (draining) reject('shutting_down', '服务正在停止', 503);
-    requireNative().guard(ticket, session);
-    if (!venues.has(ticket.longVenue) || !venues.has(ticket.shortVenue) || connectorFor(ticket.longVenue).available?.() === false || connectorFor(ticket.shortVenue).available?.() === false) {
-      reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
-    }
-    const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead);
-    if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
-    requireNative().guard(ticket, session);
-    storePreview(pair.plan, session);
-    return pair;
-  }
-  function checkNativeBooks(books: readonly [Quote, Quote]): { at: number; validUntil: number } {
-    assertWriter();
-    const at = now();
-    for (const quote of books) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
-    if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', '两腿盘口不在同一时间窗', 409);
-    const oldest = Math.min(...books.map(quote => Math.min(quote.sourceTime ?? quote.receivedAt, quote.receivedAt)));
-    // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
-    return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
-  }
-  if (createNativeRules) {
-    nativePortfolio = createNativePortfolio({
-      connectors: [...venues.values()],
-      accounts: activeNativeBindings,
-      now,
-      timeoutMs: budgets.callTimeoutMs,
-    });
-    try {
-      // Like the store's read indexes, older versions can open the same database unchanged.
-      db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
-      const hooks = {
-        now, fence: write, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkNativeBooks,
-        async preview(...args: Parameters<typeof prepareNative>) {
-          const { plan, quoteEvidence } = await prepareNative(...args);
-          return { ...plan, quoteEvidence };
-        },
-        async books(pair: NativePair, quantity: string): Promise<[Quote, Quote]> {
-          assertWriter();
-          const [long, short] = await readPairQuotes([{ venue: pair.longVenue, symbol: pair.symbol, quantity }, { venue: pair.shortVenue, symbol: pair.symbol, quantity }]);
-          const books: [Quote, Quote] = [long!, short!];
-          checkNativeBooks(books);
-          return books;
-        },
-      };
-      nativeRules = createNativeRules(db, hooks);
-    } catch { nativeError = '原生规则库无法打开，请检查执行服务的数据目录'; }
-  }
-  function nativeStateView() {
-    const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
-      (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
-      UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
-    const activeVenues = [...venues.keys()].filter(venue => nativeRules && accountFor(venue) && venues.get(venue)?.available?.() !== false);
-    const rules = nativeRules?.view() ?? [];
-    return {
-      venues: activeVenues, error: nativeError,
-      transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
-      jobs: rows.map(row => jobView(String(row.id))).sort((a, b) => b.createdAt - a.createdAt),
-      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues) : emptyNativePortfolioView(now()),
-    };
-  }
-  function startNative(input: unknown, session: string) {
-    return requireNative().start(input, session, id => {
-      const plan = currentPreview(id, session);
-      if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
-      for (const leg of plan.legs) {
-        bindingStillValid(leg);
-        if (db.prepare('SELECT 1 FROM locks WHERE resource=?').get(`${leg.accountKey}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409);
-      }
-      return plan as PairPreview;
-    });
-  }
-  /** Read-only resolution. An old tab may have outlived its login, its preview, or command retention. */
-  function nativeRequestStatus(input: unknown, session: string) {
-    const body = exactKeys(input, ['kind', 'requestId', 'previewId']);
-    if (body.kind !== 'manual' && body.kind !== 'auto') reject('native_request', '请求类型无效');
-    const previewId = text(body.previewId, '预览编号', UUID), requestId = text(body.requestId, '请求编号', UUID);
-    if (body.kind === 'auto') {
-      const prior = requireNative().requestStatus(previewId, requestId, session);
-      if (prior) return prior;
-    } else {
-      const prior = db.prepare('SELECT session,kind,digest,job_id FROM commands WHERE request_id=?').get(requestId);
-      if (prior) {
-        if (prior.session === session && prior.kind === 'confirm' && prior.digest === digest({ kind: 'confirm', previewId, confirmLive: true })
-          && readJob(String(prior.job_id)).market === 'native') return { state: 'accepted', id: String(prior.job_id) };
-        return { state: 'unknown' };
-      }
-    }
-    const row = db.prepare('SELECT session,expires_at,consumed_job,json FROM previews WHERE id=?').get(previewId);
-    if (!row || row.session !== session || row.consumed_job) return { state: 'unknown' };
-    const plan: Preview | FourLegPreview = JSON.parse(String(row.json));
-    if ('fourLeg' in plan || plan.rebalance || !plan.intent.native || !!plan.intent.native.automation !== (body.kind === 'auto')) return { state: 'unknown' };
-    // A restart may follow an independent journal restore. A missing acceptance from another writer cannot prove refusal.
-    if (plan.writerGeneration !== generation) return { state: 'unknown' };
-    if (Number(row.expires_at) <= now()) return { state: 'expired' };
-    return { state: 'available', preview: publicPreview(plan) };
-  }
   function bindingStillValid(leg: PlannedLeg): AccountBinding {
     const row = accountFor(leg.venue);
     if (!row || row.account_key !== leg.accountKey || row.credential_version !== leg.credentialVersion || row.account_mode !== leg.accountMode) reject('binding_changed', `${VENUE_NAMES[leg.venue]} 账户绑定已变化，本任务不再发送`, 409);
@@ -2583,54 +2489,8 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
 
   const executor = {
     owner,
-    nativeConfigured: () => nativeSpreads,
-    nativeRequestStatus,
-    nativeState: () => nativeStateView(),
-    refreshNativePortfolio: async (options: { minIntervalMs?: number } = {}) => {
-      assertWriter();
-      if (draining) reject('shutting_down', '服务正在停止', 503);
-      const portfolio = nativePortfolio;
-      if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-      await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
-      return nativeStateView();
-    },
-    nativePreview: async (input: unknown, session: string) => publicPreview((await prepareNative(parseNativeTicket(input), session)).plan),
-    startNative,
-    stopNative: (id: string) => requireNative().stop(id),
-    tickNative: () => draining || !held || retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
-    async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
-      const rulesLoop = (async () => {
-        while (!context.stopped() && nativeRules && !retired) {
-          let delayMs = 5_000;
-          try {
-            if (!draining) {
-              const started = performance.now();
-              await nativeRules.tick();
-              if (!context.stopped() && !draining && !retired && !closed) {
-                delayMs = nativeRules.nextPollDelayMs(performance.now() - started);
-              }
-            }
-          } catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
-          await context.pause(delayMs);
-        }
-      })();
-      const portfolioLoop = (async () => {
-        let lastRead = -Infinity;
-        while (!context.stopped() && nativePortfolio && !retired) {
-          if (!draining && held) {
-            const current = now();
-            if (nativePortfolioDirty || current - lastRead >= NATIVE_PORTFOLIO_READ_MS) {
-              nativePortfolioDirty = false;
-              lastRead = current;
-              try { await nativePortfolio.refresh(); }
-              catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所仓位与资产读取失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
-            }
-          }
-          await context.pause(500);
-        }
-      })();
-      await Promise.all([rulesLoop, portfolioLoop]);
-    },
+    /** Rechecks the shared lease at an external writer’s transport boundary, including during drain. */
+    assertWriter,
     get generation() { return generation; },
     get retired() { return retired; },
     get leaseLossDetail() { return leaseLossDetail; },
@@ -2708,13 +2568,12 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     stopSending(): void {
       if (draining) return;
       draining = true;
-      nativeRules?.resetOpenObservations();
+      lifecycle.sendingStopped();
     },
     close() {
       if (closed) return;
       closed = true;
-      nativeRules?.close();
-      nativePortfolio?.close();
+      lifecycle.close();
       adl.close();
       positions.close();
       if (held && !retired) {
@@ -2723,5 +2582,24 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       }
     },
   };
-  return { executor, history };
+  // The composition entry can lend these operations to a domain that journals intents on the same connection.
+  const pairExecution = {
+    now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks,
+    venueAvailable,
+    recordedMarket: (id: string) => readJob(id).market,
+    availableAccount(venue: Venue): AccountBinding | undefined {
+      const row = accountFor(venue);
+      return row && venueAvailable(venue) ? bindingOf(row) : undefined;
+    },
+    checkPreviewLegs(legs: readonly PlannedLeg[]) {
+      for (const leg of legs) {
+        bindingStillValid(leg);
+        if (db.prepare('SELECT 1 FROM locks WHERE resource=?').get(`${leg.accountKey}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409);
+      }
+    },
+    get held() { return held; },
+    get draining() { return draining; },
+    get closed() { return closed; },
+  };
+  return { executor, history, pairExecution };
 }

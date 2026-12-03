@@ -10,6 +10,7 @@
 // `{"id":n,"result":[…]}`); once the venue has answered, a connection that stays silent for 95 seconds is treated as
 // dead and reopened. Every disconnect is logged with its close code, error text and how long it was up.
 import { classify, type AsterClient, type AsterCredentials } from '../aster/client.ts';
+import type { SocketLike } from '../aster/socket.ts';
 
 export const STREAM_BASE = 'wss://fstream.asterdex.com/ws/';
 const LISTEN_PATH = '/fapi/v3/listenKey';
@@ -28,15 +29,7 @@ const SILENT_MS = 95_000;
 /** How long an error waits for the close that carries its code before the connection is ended anyway. */
 const CLOSE_GRACE_MS = 3_000;
 
-/** The parts of a WebSocket the stream uses, so tests can stand in for the venue. */
-export interface SocketLike {
-  addEventListener(type: 'open', listener: () => void): void;
-  addEventListener(type: 'close', listener: (event: { code?: unknown; reason?: unknown }) => void): void;
-  addEventListener(type: 'error', listener: (event: { message?: unknown }) => void): void;
-  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
-  send(data: string): void;
-  close(): void;
-}
+export type { SocketLike } from '../aster/socket.ts';
 
 export interface StreamOptions {
   client: AsterClient;

@@ -4,6 +4,7 @@
 // 30 s of its receipt, including a following sync round. Only usable public observations are kept; a failure reaches the callers waiting for
 // it and the next caller asks again. Requests that carry a body or any header besides Accept are never shared.
 import type { Fetcher, Json } from './http.ts';
+import { untilAborted } from '../../until-aborted.ts';
 
 const SHARED = [
   /^https:\/\/api\.coingecko\.com\/api\/v3\/simple\/price\?[\w,=&-]{1,200}$/,
@@ -79,17 +80,6 @@ async function load(fetcher: Fetcher, url: string): Promise<Answer> {
     chunks.push(chunk.value);
   }
   return { status: response.status, contentType, bytes: Buffer.concat(chunks, size) };
-}
-
-/** Waits for the shared read, but no longer than the caller's own signal allows; it fails the way fetch does. */
-export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | null | undefined): Promise<T> {
-  if (!signal) return work;
-  return new Promise<T>((resolve, reject) => {
-    const stop = (): void => reject(signal.reason);
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
-    if (signal.aborted) return stop();
-    signal.addEventListener('abort', stop, { once: true });
-  });
 }
 
 export function sharePublicReads(fetcher: Fetcher, now: () => number = Date.now): { fetcher: Fetcher; reset(): void } {

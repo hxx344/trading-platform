@@ -5,7 +5,7 @@
 import { ADL_SYMBOL } from '../adl-contracts.ts';
 import { cmp, decimal, isZero, type Sign } from '../decimal.ts';
 import { isRecord } from '../live/http.ts';
-import type { SocketLike } from '../service/stream.ts';
+import type { SocketLike } from './socket.ts';
 import type { AsterDepth } from './trading.ts';
 
 export const DEPTH_STREAM_BASE = 'wss://fstream.asterdex.com/ws/';

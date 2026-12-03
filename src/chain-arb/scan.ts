@@ -1,5 +1,5 @@
 import { anySignal } from '../any-signal.mjs';
-import { untilAborted } from '../asset/sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import type { ScanCandidate } from './catalog.ts';
 import { CHAIN_ARB_TTL_MS, type ChainArbVenue, type ChainArbView } from './model.ts';
 import { isDepositExecution, isVerifiedExecution, parseChainArbScan, SCAN_HISTORY_MS, type ScanInput, type ScanRow, type ScanView } from './scan-model.ts';

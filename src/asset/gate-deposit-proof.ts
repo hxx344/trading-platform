@@ -5,7 +5,7 @@ import { historyGeneration } from './history-cache.ts';
 import { revisionOf, type Unseal } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import { GateDepositThrottle, GATE_DEPOSIT_UNAVAILABLE, readGateDeposit } from './sources/gate-deposit.ts';
-import { untilAborted } from './sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { parseConnection } from './validation.ts';
 import type { GateCredential } from './sources/gate.ts';
 

@@ -1,5 +1,5 @@
 import { anySignal } from '../any-signal.mjs';
-import { untilAborted } from '../asset/sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { isObject } from '../contracts.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { isSettlementOrNative } from './dex.ts';

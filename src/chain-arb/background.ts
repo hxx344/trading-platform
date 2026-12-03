@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
-import { untilAborted } from '../asset/sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { LoopContext } from '../monitor/anthropic.ts';
 import type { AlertHooks } from '../monitor/alerts.ts';

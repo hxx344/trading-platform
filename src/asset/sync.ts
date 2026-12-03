@@ -43,7 +43,7 @@ import {
   readStoredSetting, updateDedupIdentity, type DexSpreadStoredAccount, type DexSpreadStoredState, type DexVenue,
 } from './dex-spread.ts';
 // store.ts imports this module too; the cycle is safe, nothing is called while the modules load.
-import { currentLedger } from './store.ts';
+import { currentLedger } from './ledger-read.ts';
 import { parseConnection, type AsterAccountInput, type ConnectionExchange, type Credentials } from './validation.ts';
 import { mapConcurrent, settleIndependent } from './sources/concurrency.ts';
 import type { Fetcher } from './sources/http.ts';

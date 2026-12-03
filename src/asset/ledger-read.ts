@@ -1,0 +1,66 @@
+// The ledger query of asset.sqlite: the asynchronous read behind the read endpoints and the synchronous one a write
+// uses inside its transaction. It is separate from store.ts so that the synchronizer (sync.ts) can read the ledger
+// without importing the store that owns the sync lock and calls it.
+import type { AssetDb } from './db.ts';
+import type { QueryDatabase } from './query.ts';
+import type { Asset, Connection, Ledger } from './types.ts';
+import { seedLedger, type SourceLedger } from './seed.ts';
+import { readSnapshotHistory } from './snapshot-history.ts';
+import { aggregateAster, readAsterAccounts } from './aster-accounts.ts';
+import { knownAssetValue } from './asset-values.ts';
+import { rowOrder } from './dex-spread.ts';
+
+const EXCHANGES = ['bybit', 'aster', 'binance', 'okx', 'gate', 'variational', 'hyperliquid', 'rh-lighter', 'bitget'] as const;
+
+type LedgerRows = { assets: { data: string }[]; settings: { key: string; value: string }[]; connections: string[]; snapshots: Ledger['history'] };
+
+/**
+ * Adapted from readLedger in project_aggregation modules/asset/lib/store.ts (0014655). Changes: no owner and no
+ * initialize() (the data comes from the import); the source ledger must be there instead of falling back to example
+ * data; the clock is passed in (the Aster aggregate's time). Since A-3 `configured` comes from the connections table as
+ * in the workbench, and saved Aster accounts are aggregated into the Aster connection the same way.
+ */
+function assembleLedger(rows: LedgerRows, includeHistory: boolean, at: number): Ledger {
+  const { settings, connections } = rows;
+  const source = settings.find(s => s.key === 'source-ledger');
+  if (!source) throw new Error('资产库缺少原表数据（source-ledger），请重新导入');
+  const ledger = seedLedger(JSON.parse(source.value) as SourceLedger, includeHistory);
+  ledger.assets = rows.assets.map(r => { const asset = JSON.parse(r.data) as Asset; return { ...asset, value: knownAssetValue(asset) }; }).sort((a, b) => rowOrder(a.id) - rowOrder(b.id));
+  ledger.fx = Number(settings.find(s => s.key === 'fx')?.value ?? ledger.fx);
+  ledger.fxStatus = JSON.parse(settings.find(s => s.key === 'fx-status')?.value ?? 'null') ?? ledger.fxStatus;
+  for (const name of EXCHANGES) {
+    const meta = settings.find(s => s.key === name + '-status');
+    ledger.connections[name] = { ...ledger.connections[name], ...(meta ? JSON.parse(meta.value) : {}), configured: connections.includes(name) } as Connection;
+  }
+  const savedAccounts = settings.find(s => s.key === 'aster-accounts')?.value;
+  const asterAsset = ledger.assets.find(a => a.mode === 'aster');
+  ledger.asterAccounts = readAsterAccounts(savedAccounts, connections, asterAsset, ledger.connections.aster);
+  if (savedAccounts !== undefined && asterAsset) ledger.connections.aster = aggregateAster(ledger.asterAccounts, asterAsset, new Date(at).toISOString()).connection;
+  ledger.history.push(...rows.snapshots);
+  ledger.withdrawals = JSON.parse(settings.find(s => s.key === 'withdrawals')?.value ?? '[]');
+  return ledger;
+}
+/** A file imported before A-3 and opened read-only has no connections table: nothing is connected. */
+const noConnectionsTable = (error: unknown): string[] => { if (error instanceof Error && /no such table: connections/.test(error.message)) return []; throw error; };
+const CONNECTION_NAMES = 'SELECT exchange FROM connections';
+
+export async function readLedger(database: QueryDatabase, includeHistory: boolean, at = Date.now()): Promise<Ledger> {
+  const [rows, settings, connections, snapshotRows] = await Promise.all([
+    database.prepare('SELECT data FROM assets').all<{ data: string }>(),
+    database.prepare('SELECT key,value FROM settings').all<{ key: string; value: string }>(),
+    database.prepare(CONNECTION_NAMES).all<{ exchange: string }>().then(found => found.results.map(row => row.exchange), noConnectionsTable),
+    includeHistory ? readSnapshotHistory(database) : Promise.resolve([]),
+  ]);
+  return assembleLedger({ assets: rows.results, settings: settings.results, connections, snapshots: snapshotRows }, includeHistory, at);
+}
+
+/** readLedger without history, synchronously: for a write that reads the ledger inside its transaction. */
+export function currentLedger(database: Pick<AssetDb, 'prepare'>, at: number): Ledger {
+  let connections: string[];
+  try { connections = database.prepare(CONNECTION_NAMES).rows<{ exchange: string }>().map(row => row.exchange); } catch (error) { connections = noConnectionsTable(error); }
+  return assembleLedger({
+    assets: database.prepare('SELECT data FROM assets').rows<{ data: string }>(),
+    settings: database.prepare('SELECT key,value FROM settings').rows<{ key: string; value: string }>(),
+    connections, snapshots: [],
+  }, false, at);
+}

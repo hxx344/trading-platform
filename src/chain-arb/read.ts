@@ -1,5 +1,5 @@
 import { anySignal } from '../any-signal.mjs';
-import { untilAborted } from '../asset/sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { readDex } from './dex.ts';
 import { createGateReader } from './gate.ts';

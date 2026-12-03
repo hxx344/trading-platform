@@ -11,7 +11,7 @@ import { PositionsPermissionError } from './positions-values.ts';
 import { parseConnection } from './validation.ts';
 import { createOkxRecipients } from './okx-deposit-recipient.ts';
 import { readOkxCurrencies, readOkxDepositAddresses, type OkxCredential } from './sources/okx.ts';
-import { untilAborted } from './sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 
 const UNAVAILABLE = 'OKX 币链目录不可用，请核对资产账本连接和只读权限';
 const NETWORKS: ReadonlyMap<string, Chain> = new Map([

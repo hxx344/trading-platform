@@ -6,7 +6,7 @@ import type { AssetDb } from './db.ts';
 import { historyGeneration } from './history-cache.ts';
 import { revisionOf, type Unseal } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
-import { untilAborted } from './sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 
 export type WalletConnection = { database: AssetDb; importedAt: string; encrypted: string; keyFile: string };
 type Times = { at: number; expiresAt: number };

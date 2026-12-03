@@ -1,5 +1,5 @@
 import { anySignal } from '../any-signal.mjs';
-import { untilAborted } from '../asset/sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { readJsonResponse } from '../vendor/response.mjs';
 import type { ScanCandidate } from './catalog.ts';
 import type { GateLeg } from './gate.ts';

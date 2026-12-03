@@ -1,5 +1,5 @@
 import { anySignal } from '../any-signal.mjs';
-import { untilAborted } from '../asset/sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import type { BitgetDepositSource } from '../chain-arb/bitget-deposit-proof.ts';
 import type { BinanceDepositSource } from '../chain-arb/binance-deposit-proof.ts';
 import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';

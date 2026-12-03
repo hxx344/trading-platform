@@ -2,7 +2,7 @@ import { BITGET_DEPOSIT_TTL } from '../chain-arb/bitget-deposit-proof.ts';
 import type { Unseal } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import { BitgetReadThrottle, bitgetDepositUnavailable, readBitgetAddress, readBitgetNetworks, verifyBitgetAccount, type BitgetCredential } from './sources/bitget-deposit.ts';
-import { untilAborted } from './sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { parseConnection } from './validation.ts';
 import { createWalletDepositSource, type WalletConnection } from './wallet-deposit-source.ts';
 

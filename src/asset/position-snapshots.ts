@@ -3,7 +3,7 @@ import type { HistoryGeneration } from './history-cache.ts';
 import type { DatabaseSource, SourceAccount } from './positions-service.ts';
 import type { Position } from './positions-types.ts';
 import { decimal, POSITIONS_FAILED, PositionsPermissionError, rows, uniquePositions } from './positions-values.ts';
-import { untilAborted } from './sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { anySignal } from '../any-signal.mjs';
 
 export const POSITION_TTL = 5_000;

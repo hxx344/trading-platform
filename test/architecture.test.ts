@@ -12,7 +12,7 @@ const runtime = runtimeGraph(source);
 // Directories contain both libraries and composition roots: the live canary wires an executor and a store.
 const foundation = new Set([
   'src/decimal.ts', 'src/any-signal.mjs', 'src/data-dir.ts', 'src/crash-guard.ts', 'src/redact-diagnostic.ts',
-  'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts',
+  'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts', 'src/until-aborted.ts',
 ]);
 const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts']);
 const execution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
@@ -43,8 +43,6 @@ test('架构基线：既有循环的具体文件边，含旧循环内的新增�
   // The workbench importer calls each module. Five import its readerIdentity, and Ondo imports decryptCredential.
   const importModules = ['crossex', 'modules', 'monitor-alerts', 'monitor-paper', 'monitor-variational', 'ondo'];
   checkBaseline(cycleEdges(runtime), [
-    'src/asset/store.ts -> src/asset/sync.ts', // The store owns the sync lock and calls the synchronizer.
-    'src/asset/sync.ts -> src/asset/store.ts', // currentLedger reads the snapshot.
     ...importModules.flatMap(name => [
       'src/service/import-workbench.ts -> src/service/import-' + name + '.ts',
       'src/service/import-' + name + '.ts -> src/service/import-workbench.ts',
@@ -116,6 +114,38 @@ test('工作台导入的提交、只读校验与 root 认领各有独立运行�
     for (const file of [protocol, ...present]) assert.ok(reachable.has(file), entry + ' -> ' + file);
     for (const file of absent) assert.ok(!reachable.has(file), entry + ' -> ' + file);
   }
+});
+
+function runtimeEdges(from: string, to: string): string[] {
+  const edges: string[] = [];
+  for (const [file, targets] of runtime) {
+    if (file.startsWith(from)) for (const target of targets) if (target.startsWith(to)) edges.push(file + ' -> ' + target);
+  }
+  return edges;
+}
+
+test('跨模块引用：资产账本查询、链上套利的资产端接口、期权行情回退和 ASTER 套接字类型', () => {
+  const reachable = (entry: string) => {
+    const seen = new Set([entry]);
+    for (const file of seen) for (const dependency of runtime.get(file) ?? []) seen.add(dependency);
+    return seen;
+  };
+  // The synchronizer reads the ledger through ledger-read.ts. The store keeps the lock, the credentials and the snapshot writes.
+  assert.ok(runtime.get('src/asset/sync.ts')!.has('src/asset/ledger-read.ts'));
+  assert.ok(!reachable('src/asset/ledger-read.ts').has('src/asset/store.ts'));
+  assert.ok(!reachable('src/asset/sync.ts').has('src/asset/store.ts'));
+  // Chain arbitrage declares the directory and deposit-proof sources. The asset store implements them and the service injects it.
+  checkBaseline([...runtimeEdges('src/chain-arb/', 'src/asset/'), ...runtimeEdges('src/service/chain-arb', 'src/asset/')], []);
+  assert.ok(![...reachable('src/service/chain-arb-ledger.ts')].some(file => file.startsWith('src/asset/')));
+  checkBaseline([...runtimeEdges('src/options/', 'src/market/'), ...runtimeEdges('src/market/', 'src/options/')], [
+    'src/options/client.ts -> src/market/options-data.ts', // Local public-data fallback without the market service.
+    'src/market/options-data.ts -> src/options/listing.ts', // Shared Bybit pagination; it does not load the signed client.
+  ]);
+  assert.ok(!reachable('src/market/options-data.ts').has('src/options/client.ts'));
+  // The account stream owns the listen key. The depth stream only shares the socket shape.
+  checkBaseline(runtimeEdges('src/aster/', 'src/service/'), []);
+  assert.ok(source.get('src/aster/depth-stream.ts')!.types.has('src/aster/socket.ts'));
+  assert.ok(!source.get('src/aster/depth-stream.ts')!.types.has('src/service/stream.ts'));
 });
 
 test('扫描语义：声明级类型、内联类型、重导出、动态导入与跨线程入口', () => {

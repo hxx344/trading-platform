@@ -2,7 +2,7 @@ import { anySignal } from '../any-signal.mjs';
 import { isObject } from '../contracts.ts';
 import { OKX_DIRECTORY_TTL, type OkxDirectory, type OkxNetwork, type OkxRecipient } from '../chain-arb/okx-network.ts';
 import type { Chain } from '../chain-arb/model.ts';
-import { untilAborted } from './sources/shared-reads.ts';
+import { untilAborted } from '../until-aborted.ts';
 import { OkxReadThrottle } from './sources/okx.ts';
 
 const invalid = () => new Error('未核实 OKX 在此网络当前选中的充值地址');

@@ -69,7 +69,7 @@ test('录制启用、等待首批、丢弃后的恢复、存储保护与上次�
   for (const [raw, listed] of [['', []], ['a b', []], ['BTC', ['BTC']], ['X'.repeat(25), []], ['NEW', Array.from({ length: RECORD_SYMBOLS_MAX }, (_, index) => `S${index}`)]]) assert.equal(recordSymbolInput(raw, listed).ok, false);
   assert.deepEqual(recordCandidates([{ a: { symbol: 'SOL' }, b: { symbol: 'SOL' } }, { a: { symbol: 'BTC' }, b: { symbol: 'ETH' } }], ['BTC']), ['ETH', 'SOL']);
   assert.deepEqual(recordSymbolLegs({ symbol: 'BTC', legs: [{ venue: 'var', mode: 'poll' }, { venue: 'rh', mode: 'tick' }, { venue: 'lighter', mode: 'stats' }, { venue: 'xyz', mode: 'idle' }, { venue: 'entropy', mode: 'off' }] }), [
-    { text: 'Var 60 秒轮询', tone: 'info' }, { text: 'RH 逐笔', tone: 'info' }, { text: '主网 约每秒一档', tone: 'warn' }, { text: 'XYZ 行情未连接', tone: '' }, { text: 'Entropy 场所已关', tone: '' }]);
+    { text: 'Var 60 秒轮询', tone: 'info' }, { text: 'RH 逐笔', tone: 'info' }, { text: '主网 全市场行情（滞后数秒）', tone: 'warn' }, { text: 'XYZ 行情未连接', tone: '' }, { text: 'Entropy 场所已关', tone: '' }]);
   assert.deepEqual(recordSymbolLegs({ symbol: 'DOGE', legs: [] }), [{ text: '没有场所上架或目录未取到', tone: 'warn' }]);
 });
 

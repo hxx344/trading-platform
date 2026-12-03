@@ -155,8 +155,8 @@ export function recordCandidates(rows: readonly { a: { symbol: string }; b: { sy
   for (const row of rows) for (const leg of [row.a, row.b]) if (RECORD_SYMBOL_RE.test(leg.symbol) && !listed.includes(leg.symbol)) found.add(leg.symbol);
   return [...found].sort();
 }
-const RECORD_MODE_TEXT: Record<RecordLegMode, string> = { tick: '逐笔', stats: '约每秒一档', poll: '60 秒轮询', idle: '行情未连接', off: '场所已关' };
-/** 一个币种在各场所怎么录。约每秒一档是 Lighter 盘口名额用完后的低精度方式。 */
+const RECORD_MODE_TEXT: Record<RecordLegMode, string> = { tick: '逐笔', stats: '全市场行情（滞后数秒）', poll: '60 秒轮询', idle: '行情未连接', off: '场所已关' };
+/** 一个币种在各场所怎么录。全市场行情是 Lighter 盘口名额用完后的低精度方式：约每秒一批，买卖价比盘口晚 0.3 到 9 秒。 */
 export function recordSymbolLegs(row: RecordSymbolView): { text: string; tone: 'info' | 'warn' | '' }[] {
   if (!row.legs.length) return [{ text: '没有场所上架或目录未取到', tone: 'warn' }];
   return row.legs.map(leg => ({

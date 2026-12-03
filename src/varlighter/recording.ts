@@ -52,6 +52,8 @@ interface JudgedSample {
 }
 
 const emptyCounts = (): Record<VenueId, number> => ({ var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 });
+/** 名单迁移写库失败后，隔这么久再试；期间按算出的名单录。 */
+export const RECORD_SEED_RETRY_MS = 30_000;
 
 export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, marketOf, depthOn, resync, scalpTargets, streamOf, varGapMs, now, log }: RecordingOptions) {
   let settings = normalizeRecordSettings(store.state<unknown>(RECORD_SETTINGS_KEY), log);
@@ -62,16 +64,20 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
   let counts = emptyCounts();
   /** 此刻实际在录的币种（总开关关着或写入端没起时为空），到线信号按它过滤。 */
   let recorded: ReadonlySet<string> = new Set();
-  let seedFailed = false;
+  let seedPending: { symbols: readonly string[]; retryAt: number } | null = null;
+  /** Lighter 腿上一次同步时是否订着完整盘口；精度切换时给这条腿标一个断点。 */
+  let legDepth = new Map<string, boolean>();
 
   /**
    * 旧版按「已启用或有持仓的配对」决定录什么。升级后第一次同步时把那一刻在录的币种写成名单，此后只由名单决定。
-   * 目录还没取到的配对按键里的代码计入；写库失败时这一轮先按算出的名单录，下次同步再试。
+   * 目录还没取到的配对按键里的代码计入；写库失败时先按算出的名单录，隔 RECORD_SEED_RETRY_MS 再试，
+   * 这个函数在行情订阅重排的同步路径上被反复调用，不能每次都重试写事务。
    */
   function symbolList(): readonly string[] {
     if (settings.symbols) return settings.symbols;
     // 没有录制库的实例不录，也不为它迁移名单（不往状态库写东西）。
     if (sink === null) return [];
+    if (seedPending && now() < seedPending.retryAt && now() >= seedPending.retryAt - RECORD_SEED_RETRY_MS) return seedPending.symbols;
     const found = new Set<string>();
     for (const key of activeKeys()) {
       const pair = pairOf(key);
@@ -88,10 +94,10 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
         store.setState(RECORD_SETTINGS_KEY, next, time);
         store.event(time, 'settings', null, `逐笔录制改为按币种名单：沿用升级时在录的 ${symbols.length} 个币种，此后启用或停用配对不再改变名单`);
       });
-      settings = next; seedFailed = false;
+      settings = next; seedPending = null;
     } catch (error) {
-      if (!seedFailed) log(`varlighter: 录制的币种名单没有保存，下次同步重试：${String(error instanceof Error ? error.message : error).slice(0, 200)}`);
-      seedFailed = true;
+      if (!seedPending) log(`varlighter: 录制的币种名单没有保存，稍后重试：${String(error instanceof Error ? error.message : error).slice(0, 200)}`);
+      seedPending = { symbols, retryAt: now() + RECORD_SEED_RETRY_MS };
     }
     return symbols;
   }
@@ -111,7 +117,7 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     try {
       const byMarket = new Map<string, string>(), polled = new Map<string, number>();
       const readers = new Map<string, (() => TopQuote | null) | null>();
-      const refs: BinanceRefPair[] = [], arcusRefs: BinanceRefPair[] = [], nextCounts = emptyCounts();
+      const refs: BinanceRefPair[] = [], arcusRefs: BinanceRefPair[] = [], nextCounts = emptyCounts(), nextDepth = new Map<string, boolean>();
       // 名单迁移不看开关：总开关关着时升级，重开后仍沿用升级那一刻在录的币种。
       const list = symbolList(), on = settings.enabled && recorder.enabled();
       const wanted = new Set(on ? list : []);
@@ -127,6 +133,12 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
             readers.set(name, null); // 只录真实轮询报价；每秒 flush 不给它补同价关键帧。
           } else {
             const id = market.id;
+            if (!isHyperliquidVenue(venue)) {
+              // 盘口逐笔与全市场行情（滞后数秒）是两种口径，切换处留一个断点，读的人能分段。
+              const deep = depthOn?.(venue, id) ?? false, before = legDepth.get(name);
+              nextDepth.set(name, deep);
+              if (before !== undefined && before !== deep) recorder.markGap(name);
+            }
             byMarket.set(`${venue}:${id}`, name);
             readers.set(name, () => {
               const stream = streamOf(venue);
@@ -151,6 +163,7 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
         }
       }
       recorded = wanted;
+      legDepth = nextDepth;
       marketLegs = byMarket;
       varSymbols = polled;
       counts = nextCounts;
@@ -262,6 +275,10 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     if (sink === null) throw new VarLighterError(409, 'recording_unavailable', '当前服务未配置逐笔录制库');
     let next: RecordSettings;
     symbolList();
+    // 名单还没迁移落库时不接受名单改动：否则会以空名单为底，把升级时在录的币种全部丢掉。
+    if (!settings.symbols && typeof body === 'object' && body !== null && 'symbols' in body) {
+      throw new VarLighterError(503, 'recording_list_unsaved', '录制币种名单还没有保存成功，请稍后再试');
+    }
     try { next = readRecordSettings(body, settings); }
     catch (error) { if (error instanceof ParamsError) throw new VarLighterError(400, 'invalid_params', error.message); throw error; }
     const before = settings.symbols ?? [], after = next.symbols ?? before;
@@ -289,7 +306,9 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     // 排队期间可能已有更新的局部设置。等旧写入端退出后，按最新配置和此刻的活跃配对恢复。
     applying = applying.catch(() => {}).then(async () => {
       if (settings.enabled !== recorder.enabled()) await recorder.setEnabled(settings.enabled, now());
-      if (settings.enabled === recorder.enabled()) (resync ?? syncLegs)();
+      if (settings.enabled !== recorder.enabled()) return;
+      try { (resync ?? syncLegs)(); }
+      catch (error) { log(`varlighter: 逐笔录制的行情订阅没有重排：${String(error instanceof Error ? error.message : error).slice(0, 200)}`); syncLegs(); }
     });
     await applying;
     return view();

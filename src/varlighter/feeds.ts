@@ -2,7 +2,7 @@
 // WebSocket（market_stats/all 的全市场一档、标记价与资金费，启用配对的 order_book 完整盘口与 ticker 一档）；Entropy（Hyperliquid HIP-3 `io`）的
 // 目录（metaAndAssetCtxs，只取规格与费率）、WebSocket（bbo 一档、activeAssetCtx 标记价与资金费、启用配对的 l2Book 盘口）。只读公开接口，不带任何凭据。
 // 行情流的一档按本机收到时刻记成历史，Var 报价最多晚一分多钟才拿到，对齐时回看那一刻的行情流状态。
-// 完整盘口只订阅已启用或有持仓的配对的腿（每个场所最多 MAX_DEPTH_MARKETS 个市场），其余配对只用一档。
+// 完整盘口只订阅已启用或有持仓的配对的腿，名额有余时再加上逐笔录制名单里的币种（每个场所最多 MAX_DEPTH_MARKETS 个市场），其余只用一档。
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { VARIATIONAL_STATS, VARIATIONAL_USER_AGENT } from '../vendor/variational-market.mjs';
 import { VENUE_NAMES, parseEntropyMarkets, parseHyperliquidMarkets, parseRhMarkets, parseVarListings, type HyperliquidVenue, type MarketSpec, type RhMarket, type VarListing, type Venue } from './model.ts';

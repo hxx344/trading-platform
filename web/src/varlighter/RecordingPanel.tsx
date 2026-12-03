@@ -69,7 +69,7 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
         if (updated.settings && !updated.settings.enabled) return `${base}（总开关仍关闭，打开总开关后生效）`;
         if (updated.error || updated.on === false) return { tone: 'warning', text: `${base}，但写入端当前未运行${updated.error ? `：${updated.error}` : ''}` };
         if (row && !row.legs.length) return { tone: 'warning', text: `${base}，但目前没有场所上架这个代码（或目录还没取到），上架后自动开始录` };
-        if (row?.legs.some(leg => leg.mode === 'stats')) return { tone: 'warning', text: `${base}。Lighter 盘口名额已被实盘和名单靠前的币种占满，这个币种在部分场所按约每秒一档录` };
+        if (row?.legs.some(leg => leg.mode === 'stats')) return { tone: 'warning', text: `${base}。Lighter 盘口名额已被实盘和名单靠前的币种占满，这个币种在部分场所改用全市场行情录：约每秒一批，买卖价比盘口滞后数秒，不适合与逐笔腿直接比价差` };
         return base;
       },
     );
@@ -132,7 +132,7 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
         {listed ? <div className={settings.enabled ? 'vl-record-symbols' : 'vl-record-symbols off'} role="group" aria-label="按币种录制开关">
           <div className="vl-record-symbols-head">
             <strong>录制币种</strong>
-            <span className="muted">{count(listed.length)} / {RECORD_SYMBOLS_MAX} 个 · 取消勾选即停录这个币种 · Lighter 两个场所各最多 10 个盘口名额，实盘优先，其余按名单先后</span>
+            <span className="muted">{count(listed.length)} / {RECORD_SYMBOLS_MAX} 个 · 取消勾选即停录这个币种 · Lighter 两个场所各最多 10 个盘口名额，实盘优先，其余按名单先后；排不上的用全市场行情（滞后数秒）</span>
           </div>
           {symbolRows.length ? <ul className="vl-record-symbol-list">
             {symbolRows.map(row => <li key={row.symbol}>

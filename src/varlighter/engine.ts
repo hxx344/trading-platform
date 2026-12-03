@@ -1629,7 +1629,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (lastBlockedByPair.size > LAST_BLOCKED_MAX) lastBlockedByPair.delete(lastBlockedByPair.keys().next().value!);
   }
 
-  /** 订阅完整盘口的腿：启用的与有持仓的配对的行情流腿，每个场所最多 MAX_DEPTH_MARKETS 条；同步给各场所的行情流。 */
+  /** 订阅完整盘口的腿：启用的与有持仓的配对的行情流腿，名额有余时再加上逐笔录制名单里的币种，每个场所最多 MAX_DEPTH_MARKETS 条；同步给各场所的行情流。 */
   function updateDepth(): void {
     // 有持仓的配对排在前面：腿数到上限时先保住持仓腿的 l2Book 盘口；剥头皮只读一档行情，不挤占 l2Book 槽位。
     const open = held(), depthActive = [...twoLegActiveKeys()].sort((x, y) => Number(open.has(y)) - Number(open.has(x)) || (x < y ? -1 : x > y ? 1 : 0));

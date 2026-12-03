@@ -16,7 +16,7 @@ import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { comboPairs, lighterMarket, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
 import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
-import { createDexRecording } from '../src/varlighter/recording.ts';
+import { RECORD_SEED_RETRY_MS, createDexRecording } from '../src/varlighter/recording.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
 import { TICK_MAINTENANCE_MS, TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
@@ -871,6 +871,43 @@ test('按币种名单录制：名单已保存后不再跟随启用配对，空�
   await recording.close();
 });
 
+test('按币种名单录制：迁移写库失败时退避重试且不接受名单改动，总开关关着升级后仍是升级时的币种，剥头皮配对取 Entropy 代码', async t => {
+  const { dir, closing } = tempDir(t);
+  const file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, enabled: false }, T0);
+  let now = T0, failing = true, attempts = 0;
+  const logs: string[] = [];
+  const flaky: typeof store = Object.assign(Object.create(store) as typeof store, {
+    writeLiveTransaction: (work: () => void) => { attempts++; if (failing) throw new Error('disk I/O error'); store.writeLiveTransaction(work); },
+  });
+  const recording = createDexRecording({
+    store: flaky, sink: handlers => directTickSink(file, handlers, () => now),
+    activeKeys: () => [pair.key, 'binance:NVDAUSDT|entropy:NVDA'], pairOf: key => key === pair.key ? pair : undefined, pairs: () => [pair],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
+    streamOf: () => ({ running: true, topAt: (_id, at) => ({ at, bid: 99, ask: 101, mark: null, index: null, funding: null }) }),
+    now: () => now, varGapMs: 3 * VAR_POLL_MS, log: line => logs.push(line),
+  });
+  closing(() => { void recording.close(); });
+  recording.syncLegs();
+  recording.syncLegs();
+  recording.markets('rh');
+  assert.deepEqual([attempts, logs.filter(line => line.includes('币种名单没有保存')).length, recording.view().settings?.symbols], [1, 1, undefined], '退避期内不重复写事务');
+  await assert.rejects(() => recording.update({ symbols: { ETH: true } }), (error: { status?: number; code?: string }) => error.status === 503 && error.code === 'recording_list_unsaved');
+  assert.equal(store.state<{ symbols?: string[] }>(RECORD_SETTINGS_KEY)?.symbols, undefined, '没迁移成功时不以空名单为底落库');
+
+  now += RECORD_SEED_RETRY_MS; failing = false;
+  recording.syncLegs();
+  assert.equal(attempts, 2);
+  assert.deepEqual(recording.view().settings, { ...DEFAULT_RECORD_SETTINGS, enabled: false, symbols: ['BTC', 'NVDA'] }, '总开关关着也迁移，剥头皮键取 Entropy 代码');
+  assert.equal(recording.view().legs, 0);
+  const opened = await recording.update({ enabled: true });
+  assert.deepEqual([opened.settings?.symbols, opened.legs], [['BTC', 'NVDA'], 2], '重开后录的仍是升级时的币种');
+  await recording.close();
+});
+
 test('录制缓冲：快速连切 setEnabled(false)->setEnabled(true) 仍恢复开启；gap() 仅首次写断点时返回 true', async () => {
   const batches: TickBatch[] = [];
   let closes = 0;
@@ -1192,6 +1229,7 @@ test('引擎：按币种名单录制与配对启用无关，名单从启用配�
   sockets.get('rh')!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 11: { market_id: 11, best_bid_price: '49.99', best_ask_price: '50.01', mark_price: '50' } } });
 
   // 反过来：BTC 配对仍然启用，移出名单后不再录。
+  sockets.get('rh')!.push(bookOf(100));
   const removed = await engine.views.recording({ symbols: { BTC: false } });
   assert.deepEqual(removed.settings?.symbols, extras);
   assert.deepEqual(removed.symbols!.map(row => row.legs.find(leg => leg.venue === 'rh')?.mode), [...Array<string>(9).fill('tick'), 'stats', 'stats'], '实盘的 BTC 仍占着它的名额');
@@ -1206,7 +1244,8 @@ test('引擎：按币种名单录制与配对启用无关，名单从启用配�
   const reader = openTickReader(tickFile);
   try {
     assert.ok(reader.ticksAfter('rh:S10', 0, 10).some(row => Math.floor(row.k / TICK_SEQ) === T0 + 1_000 && row.bid === 49.99), '没启用配对的币种录到了一档');
-    assert.ok(reader.ticksAfter('rh:BTC', 0, 50).every(row => Math.floor(row.k / TICK_SEQ) < T0 + 2_000), '移出名单后启用中的配对也不录');
+    const btcRows = reader.ticksAfter('rh:BTC', 0, 50);
+    assert.ok(btcRows.length > 0 && btcRows.every(row => Math.floor(row.k / TICK_SEQ) < T0 + 2_000), '移出前录到过，移出名单后启用中的配对也不录');
   } finally { reader.close(); }
 });
 
@@ -1501,6 +1540,6 @@ test('引擎：Var 轮询录制覆盖仅采集/逆序手动对/mismatch 排除�
     ]);
     assert.ok(reader.ticksAfter('var:SOL', 0, 20).length >= 2, '逆序手动对里的 Var 腿照样按轮询时刻写入');
     assert.deepEqual(reader.ticksAfter('var:ETH', 0, 20), [], '未启用配对的 Var 腿不录');
-    assert.deepEqual(reader.ticksAfter('var:OPENAI', 0, 20), [], 'mismatch 配对的 Var 腿不录');
+    assert.ok(reader.ticksAfter('var:OPENAI', 0, 20).length >= 2, '规格不一致是配对层面的判定：迁移时目录还没取到，OPENAI 按配对键进了名单，Var 上照常按币种录');
   } finally { reader.close(); }
 });

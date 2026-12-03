@@ -9,6 +9,7 @@ import type { LiveView } from './live-types.ts';
 
 export type CancelTarget = { accountId: string; exchange: string; orderId: string };
 export type PendingRequest = { version: 1; id: string; kind: 'confirm' | 'cancel'; orderId?: string; contract?: 1; target?: CancelTarget };
+type StoredNumberedRequest = PendingRequest & { settled?: true };
 type RequestStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_.:-]{8,128}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -69,21 +70,25 @@ export function createPendingRequestStore(storage: RequestStorage | null, key: s
     const value: unknown = JSON.parse(raw);
     return { request: parsePendingRequest(value), projected: record(value) && value.contract === 1 && value.projection === 1 };
   };
-  const readNumbered = (): PendingRequest[] => {
+  const readNumbered = (): StoredNumberedRequest[] => {
     const raw = storage!.getItem(numberedKey);
     if (raw === null) return [];
     const values: unknown = JSON.parse(raw);
     if (!Array.isArray(values)) throw new Error('无法读取 CrossEx 原请求列表');
-    const requests = values.map(parsePendingRequest);
-    if (requests.some(item => item.contract !== 1)) throw new Error('CrossEx 原请求列表版本不符');
-    return requests;
+    return values.map((value: unknown) => {
+      const request = parsePendingRequest(value);
+      if (request.contract !== 1 || !record(value) || value.settled !== undefined && value.settled !== true) {
+        throw new Error('CrossEx 原请求列表版本不符');
+      }
+      return value.settled === true ? { ...request, settled: true } : request;
+    });
   };
-  const saveNumbered = (requests: PendingRequest[]) => {
+  const saveNumbered = (requests: StoredNumberedRequest[]) => {
     if (requests.length) storage!.setItem(numberedKey, JSON.stringify(requests));
     else storage!.removeItem(numberedKey);
   };
   const load = () => {
-    let head: ReturnType<typeof readHead> | undefined, numbered: PendingRequest[] | undefined;
+    let head: ReturnType<typeof readHead> | undefined, numbered: StoredNumberedRequest[] | undefined;
     if (storage) {
       try { head = readHead(); } catch { /* The numbered list may still be readable. */ }
       try { numbered = readNumbered(); } catch { /* Keep any readable legacy record. */ }
@@ -93,56 +98,76 @@ export function createPendingRequestStore(storage: RequestStorage | null, key: s
   // The old UI could clear a cancel by looking at its order row. The projection supplies only its request identity.
   const project = (request: PendingRequest | undefined) => writePendingRequest(storage, key, request
     ? { version: 1, id: request.id, kind: request.kind, contract: 1 } : null, true);
-  const olderNumberedHead = (head: ReturnType<typeof readHead>) => head?.request.contract === 1 && !head.projected ? head.request : null;
-  const preserveNumberedHead = (request: PendingRequest, numbered: PendingRequest[]) => {
+  const olderNumberedHead = (head: ReturnType<typeof readHead>, numbered: StoredNumberedRequest[]) =>
+    head?.request.contract === 1 && !head.projected && !numbered.some(item => item.settled && samePendingRequest(item, head.request))
+      ? head.request : null;
+  const preserveNumberedHead = (request: PendingRequest, numbered: StoredNumberedRequest[]): StoredNumberedRequest[] => {
     const saved = numbered.some(item => samePendingRequest(item, request)) ? numbered : [request, ...numbered];
     if (saved !== numbered) saveNumbered(saved);
     project(request);
     return saved;
   };
+  const syncProjection = (head: ReturnType<typeof readHead> | undefined, numbered: StoredNumberedRequest[]) => {
+    if (head === undefined) return;
+    const pending = numbered.filter(item => !item.settled);
+    const settledHead = head && numbered.some(item => item.settled && samePendingRequest(item, head.request));
+    // Only replace a known settled identity. An unmarked slot may belong to the rolled-back UI.
+    if ((settledHead || !head && pending.length > 0) && !project(pending[0])) return;
+    if (pending.length !== numbered.length) {
+      try { saveNumbered(pending); } catch { /* The next sync can clean up the settlement markers. */ }
+    }
+  };
   return {
     read() {
       const { head, numbered } = load();
-      const requests = numbered ?? [];
+      const requests: PendingRequest[] = numbered?.filter(item => !item.settled) ?? [];
       // An interrupted projection before the numbered record is written never reaches POST.
-      if (head && (!head.projected || !numbered) && !requests.some(item => samePendingRequest(item, head.request))) requests.unshift(head.request);
-      return { requests, readable: head !== undefined && numbered !== undefined };
+      if (head && (!head.projected || !numbered) && !numbered?.some(item => samePendingRequest(item, head.request))) requests.unshift(head.request);
+      return { requests, readable: head !== undefined && numbered !== undefined,
+        projectionPending: numbered?.filter(item => item.settled).map(item => item.id) ?? [] };
     },
-    preservePreviousNumber() {
-      const { head, numbered } = load(), previous = olderNumberedHead(head ?? null);
-      if (!previous || !numbered) return false;
-      try { preserveNumberedHead(previous, numbered); return true; }
-      catch { return false; }
+    syncRollbackSlot() {
+      const { head, numbered } = load();
+      if (head === undefined || !numbered) return;
+      try {
+        const previous = olderNumberedHead(head, numbered);
+        syncProjection(head, previous ? preserveNumberedHead(previous, numbered) : numbered);
+      } catch { /* Preserve the old singleton if the numbered list could not be written. */ }
     },
     add(request: PendingRequest) {
       const { head, numbered } = load();
       if (head === undefined || !numbered || request.contract !== 1) return false;
       try {
         const next = parsePendingRequest(request);
-        const previous = olderNumberedHead(head);
+        const previous = olderNumberedHead(head, numbered);
         const requests = previous ? preserveNumberedHead(previous, numbered) : numbered;
         const needsProjection = !head || head.projected && !requests.some(item => samePendingRequest(item, head.request));
-        if (needsProjection && !project(requests[0] ?? next)) return false;
+        const firstPending = requests.find(item => !item.settled);
+        if (needsProjection && !project(firstPending ?? next)) return false;
         try { saveNumbered([...requests, next]); }
-        catch { if (needsProjection && !requests.length) project(undefined); return false; }
+        catch { if (needsProjection && !firstPending) project(undefined); return false; }
         return true;
       } catch { return false; }
     },
     remove(request: PendingRequest) {
       const { head, numbered } = load();
-      const remaining = numbered?.filter(item => !samePendingRequest(item, request));
-      try {
-        let legacyStillPending = false;
-        if (head && samePendingRequest(head.request, request)) {
-          const updated = project(remaining?.[0]);
-          if (!numbered) return updated;
-          legacyStillPending = !updated && !head.projected;
-        }
-        if (!remaining || !numbered) return false;
-        if (remaining.length !== numbered.length) saveNumbered(remaining);
-        if (head === null && remaining.length) project(remaining[0]);
-        return !legacyStillPending;
-      } catch { return false; }
+      const matchingHead = head && samePendingRequest(head.request, request) ? head.request : null;
+      if (request.contract !== 1 || !numbered) {
+        if (matchingHead) return project(numbered?.find(item => !item.settled));
+        return head !== undefined && numbered !== undefined;
+      }
+      const index = numbered.findIndex(item => samePendingRequest(item, request));
+      const original = numbered[index] ?? matchingHead;
+      if (!original) return true;
+      // Record the authority's verdict before attempting the separate old-slot write.
+      if (!numbered[index]?.settled) {
+        const settled = { ...original, settled: true as const };
+        if (index < 0) numbered.push(settled);
+        else numbered[index] = settled;
+        try { saveNumbered(numbered); } catch { return false; }
+      }
+      syncProjection(head, numbered);
+      return true;
     },
   };
 }

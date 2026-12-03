@@ -360,12 +360,12 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     }
     if (observed.size > 1) fail('交易所返回了不同账户的持仓或挂单');
   }
-  function freshCache() {
+  function freshCache(refuse = fail) {
     const record = connectionRecord(), cache = cacheRecord();
-    if (!record?.enabled) fail('请先连接 Gate CrossEx 账户');
-    if (!cache.asOf || cache.error || clock() - cache.asOf > freshnessMs || cache.asOf > clock() + 1000 || cache.version !== record.version) fail('账户或订单数据未完整同步，请刷新后再操作');
-    if (!['SINGLE', 'DUAL'].includes(cache.account?.position_mode)) fail('交易所持仓模式不明，禁止下单');
-    if (!['CROSS_EXCHANGE', 'ISOLATED_EXCHANGE'].includes(cache.account?.account_mode)) fail('交易所账户模式不明，禁止下单');
+    if (!record?.enabled) refuse('请先连接 Gate CrossEx 账户');
+    if (!cache.asOf || cache.error || clock() - cache.asOf > freshnessMs || cache.asOf > clock() + 1000 || cache.version !== record.version) refuse('账户或订单数据未完整同步，请刷新后再操作');
+    if (!['SINGLE', 'DUAL'].includes(cache.account?.position_mode)) refuse('交易所持仓模式不明，禁止下单');
+    if (!['CROSS_EXCHANGE', 'ISOLATED_EXCHANGE'].includes(cache.account?.account_mode)) refuse('交易所账户模式不明，禁止下单');
     return { record, cache };
   }
   function accountFingerprint(cache) {
@@ -1015,7 +1015,7 @@ export function createLiveRuntime(store, { market, clientFactory = createGateCli
     const orderId = String(input?.orderId || ''), request = requestRecord(input, 'cancel', orderId, scope);
     const previous = savedRequest(request, scope); if (previous) return previous;
     await refreshInternal({ includeView: false });
-    const { record, cache } = freshCache();
+    const { record, cache } = freshCache(message => refuseBeforeDispatch(request, scope, message));
     const trackedOrder = findOrder(orderId);
     let order = trackedOrder;
     if (!order) {

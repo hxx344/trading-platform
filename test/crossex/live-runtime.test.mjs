@@ -675,6 +675,52 @@ async function startReceiptHost(f, source = productionHost, overrideViews) {
   };
 }
 
+test('v1 cancel persists the pre-dispatch account sync refusal and can cancel with a new number after recovery', async t => {
+  const f = fixture(t, { storeFactory: openPlatformStore });
+  f.mode('OPEN');
+  await f.connect();
+  const { legs: [order] } = await f.confirm(await f.preview());
+  const host = await startReceiptHost(f);
+  try {
+    const owner = await host.login(), other = await host.login();
+    const statePath = crossexPath('state?opportunities=0');
+    const before = await host.get(statePath, owner);
+    assert.equal(before.body.live.orders.find(item => item.id === order.id)?.canCancel, true);
+
+    const command = { orderId: order.id, requestId: 'private-cancel-account-sync' };
+    const original = receiptPath('cancel', command.requestId);
+    f.onAccountRead(() => { throw new Error('local fixture lost the account read'); });
+    const refusal = await host.post(writePath('cancel'), owner, command);
+    assert.equal(refusal.status, 409);
+    assert.equal(refusal.body.requestStatus, 'not_submitted');
+    assert.deepEqual(f.calls.cancel, []);
+    assert.equal(f.store.db.prepare('SELECT state FROM live_orders WHERE id=?').get(order.id).state, 'OPEN');
+    const evidence = await host.get(original, owner);
+    assert.equal(evidence.status, 200);
+    assert.equal(evidence.body.state, 'rejected');
+    assert.equal(evidence.body.code, 'precondition_failed');
+    assert.equal((await host.get(original, other)).body.state, 'unknown');
+    assert.equal((await host.get(receiptPath('confirm', command.requestId), owner)).body.state, 'unknown');
+    assert.equal((await host.get(legacyReadPath(command.requestId), owner)).status, 404);
+
+    f.onAccountRead(null);
+    await f.reopen({ openStore: openPlatformStore });
+    await f.runtime.refresh();
+    assert.equal((await host.get(statePath, owner)).body.live.orders.find(item => item.id === order.id)?.canCancel, true);
+    assert.deepEqual(await host.get(original, owner), evidence);
+    assert.deepEqual(await host.post(writePath('cancel'), owner, command), refusal);
+    assert.deepEqual(f.calls.cancel, []);
+
+    const retry = { ...command, requestId: 'private-cancel-account-recovered' };
+    const accepted = await host.post(writePath('cancel'), owner, retry);
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.body.order.status, 'CANCEL_PENDING');
+    assert.equal((await host.get(receiptPath('cancel', retry.requestId), owner)).body.state, 'accepted');
+    assert.equal((await host.post(writePath('cancel'), owner, retry)).status, 200);
+    assert.deepEqual(f.calls.cancel, [order.orderId]);
+  } finally { await host.close(); }
+});
+
 test('v1 HTTP only reserves private numbers on the trusted alias and keeps explicit preflight refusals', async t => {
   const f = fixture(t, { storeFactory: openPlatformStore });
   await f.connect();

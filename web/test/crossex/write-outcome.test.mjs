@@ -26,7 +26,7 @@ test('independent original numbers survive reload and only the resolved record i
   assert.equal(store.add({ ...firstPending, quantity: '12', target: { ...firstPending.target, apiSecret: 'unused' } }), true);
   assert.equal(store.add(secondPending), true);
   const reloaded = createPendingRequestStore(storage, key);
-  assert.deepEqual(reloaded.read(), { requests: [firstPending, secondPending], readable: true });
+  assert.deepEqual(reloaded.read(), { requests: [firstPending, secondPending], readable: true, projectionPending: [] });
   assert.deepEqual(readPendingRequest(storage, key), { version: 1, contract: 1, kind: 'cancel', id: firstPending.id });
   assert.equal(reloaded.remove(firstPending), true);
   assert.deepEqual(store.read().requests, [secondPending]);
@@ -41,7 +41,7 @@ test('legacy and earlier numbered singleton records remain independently queryab
   for (const head of [legacy, { ...legacy, contract: 1 }]) {
     const storage = memoryStorage(), store = createPendingRequestStore(storage, key);
     storage.setItem(key, JSON.stringify(head));
-    assert.equal(store.preservePreviousNumber(), head.contract === 1);
+    store.syncRollbackSlot();
     assert.equal(store.add(secondPending), true);
     if (head.contract === 1) {
       assert.deepEqual(readPendingRequest(storage, key), { version: 1, contract: 1, id: head.id, kind: head.kind });
@@ -74,7 +74,7 @@ test('a blocked or corrupt journal cannot overwrite another original number', ()
   const storage = memoryStorage(), store = createPendingRequestStore(storage, key);
   storage.setItem(key, JSON.stringify(legacy));
   storage.setItem(key + ':numbered', '{broken');
-  assert.deepEqual(store.read(), { requests: [legacy], readable: false });
+  assert.deepEqual(store.read(), { requests: [legacy], readable: false, projectionPending: [] });
   assert.equal(store.add(secondPending), false);
   assert.equal(storage.getItem(key + ':numbered'), '{broken');
   storage.removeItem(key + ':numbered');
@@ -95,7 +95,7 @@ test('a projection left by a failed pre-submit write cannot invent a pending can
   const store = createPendingRequestStore(storage, key);
   assert.equal(store.add(firstPending), false);
   assert.equal(readPendingRequest(storage, key).id, firstPending.id);
-  assert.deepEqual(store.read(), { requests: [], readable: true });
+  assert.deepEqual(store.read(), { requests: [], readable: true, projectionPending: [] });
   blocked = false;
   assert.equal(store.add(secondPending), true);
   assert.deepEqual(store.read().requests, [secondPending]);
@@ -108,7 +108,7 @@ test('verified records on a readable side can be cleared without rewriting the d
   assert.equal(store.add(secondPending), true);
   storage.setItem(key, '{broken');
   assert.equal(store.remove(firstPending), true);
-  assert.deepEqual(store.read(), { requests: [secondPending], readable: false });
+  assert.deepEqual(store.read(), { requests: [secondPending], readable: false, projectionPending: [firstPending.id] });
   assert.equal(storage.getItem(key), '{broken');
 
   storage.setItem(key, JSON.stringify(legacy));
@@ -137,6 +137,65 @@ test('a verified rollback projection and its numbered record can each settle whi
   assert.equal(limited.remove(firstPending), true);
   assert.equal(readPendingRequest(storage, key).id, firstPending.id);
   assert.deepEqual(limited.read().requests, [secondPending]);
+});
+
+test('a failed legacy projection can be retried after reload using the settled original number', () => {
+  const contents = memoryStorage(), numberedKey = key + ':numbered';
+  let failNextWrite = null;
+  const storage = { ...contents, setItem(name, value) {
+    if (name === failNextWrite) { failNextWrite = null; throw new Error('storage quota'); }
+    contents.setItem(name, value);
+  } };
+  const store = createPendingRequestStore(storage, key);
+  assert.equal(store.add(firstPending), true);
+  assert.equal(store.add(secondPending), true);
+  failNextWrite = key;
+  assert.equal(store.remove(firstPending), true);
+  assert.equal(readPendingRequest(storage, key).id, firstPending.id);
+  assert.deepEqual(JSON.parse(storage.getItem(numberedKey)), [{ ...firstPending, settled: true }, secondPending]);
+
+  const reloaded = createPendingRequestStore(storage, key);
+  assert.deepEqual(reloaded.read().requests, [secondPending]);
+  assert.deepEqual(reloaded.read().projectionPending, [firstPending.id]);
+  failNextWrite = numberedKey;
+  reloaded.syncRollbackSlot();
+  assert.equal(readPendingRequest(storage, key).id, secondPending.id);
+  assert.deepEqual(reloaded.read().projectionPending, [firstPending.id]);
+  reloaded.syncRollbackSlot();
+  assert.equal(readPendingRequest(storage, key).id, secondPending.id);
+  assert.deepEqual(reloaded.read().projectionPending, []);
+  assert.deepEqual(reloaded.read().requests, [secondPending]);
+  assert.equal(reloaded.remove(secondPending), true);
+  assert.equal(storage.getItem(key), null);
+  assert.equal(storage.getItem(numberedKey), null);
+});
+
+test('failed settlement preserves a queryable original and later repair leaves a genuine legacy request intact', () => {
+  const contents = memoryStorage(), numberedKey = key + ':numbered';
+  let block = null;
+  const storage = { ...contents, setItem(name, value) {
+    if (name === block) throw new Error('storage unavailable');
+    contents.setItem(name, value);
+  } };
+  const store = createPendingRequestStore(storage, key);
+  assert.equal(store.add(firstPending), true);
+  assert.equal(store.add(secondPending), true);
+  block = numberedKey;
+  assert.equal(store.remove(firstPending), false);
+  assert.deepEqual(store.read().requests, [firstPending, secondPending]);
+  assert.equal(readPendingRequest(storage, key).id, firstPending.id);
+
+  block = key;
+  assert.equal(store.remove(firstPending), true);
+  const legacyRaw = JSON.stringify({ ...legacy, id: firstPending.id }, null, 2);
+  contents.setItem(key, legacyRaw);
+  block = null;
+  store.syncRollbackSlot();
+  assert.equal(storage.getItem(key), legacyRaw);
+  assert.deepEqual(store.read().requests, [JSON.parse(legacyRaw), secondPending]);
+  assert.equal(store.remove(secondPending), true);
+  assert.equal(storage.getItem(key), legacyRaw);
+  assert.equal(storage.getItem(numberedKey), null);
 });
 
 test('a pending cancellation follows the actual order across local aliases and scopes', () => {

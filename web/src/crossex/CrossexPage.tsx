@@ -57,8 +57,9 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     try { storage = window.sessionStorage; } catch { /* The numbered write needs durable session storage. */ }
     return createPendingRequestStore(storage, requestStorageKey(location.pathname + '#/crossex'));
   });
-  const [{ requests: pendingRequests, readable: requestStorageReadable }, setPendingRequests] = useState(() => requestStore.read());
-  useEffect(() => { if (requestStore.preservePreviousNumber()) setPendingRequests(requestStore.read()); }, [requestStore]);
+  const [{ requests: pendingRequests, readable: requestStorageReadable, projectionPending }, setPendingRequests] = useState(() => requestStore.read());
+  const syncRollbackSlot = useCallback(() => { requestStore.syncRollbackSlot(); setPendingRequests(requestStore.read()); }, [requestStore]);
+  useEffect(() => { if (hub.readActive) syncRollbackSlot(); }, [hub.readActive, syncRollbackSlot]);
   const [now, setNow] = useState(0);
   const operationPending = useRef(false);
   const lifecycle = useRef({ active: hub.readActive, mutating: false, tab }); lifecycle.current.active = hub.readActive; lifecycle.current.tab = tab;
@@ -295,6 +296,10 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
   </header><div className="crossex-main">
     {(error || tab !== 'settings' && readError) && <div className="notice error" role="alert"><AlertCircle size={16}/><span>{error || readError}</span>{error && <button type="button" onClick={() => setError('')} aria-label="关闭操作提示">×</button>}</div>}
     {!requestStorageReadable && <div className="notice warning" role="alert">浏览器无法读取已保存的请求编号。请恢复会话存储后重新读取页面。</div>}
+    {projectionPending.length > 0 && <div className="notice warning" role="status">
+      <span>请求 {projectionPending.join('、')} 已核实，旧版记录待同步。</span>
+      <button type="button" disabled={busy} onClick={syncRollbackSlot}>同步旧版记录</button>
+    </div>}
     {pending && <section aria-label="待核对请求">{pendingRequests.map(request => <div key={`${request.contract ?? 'legacy'}:${request.kind}:${request.id}`} className="notice warning" role="status">
       <span>{request.kind === 'cancel' ? '撤单' : '委托'}待核对{request.target ? ` · UID ${request.target.accountId} · ${venue(request.target.exchange)} ${request.target.orderId}` : request.orderId ? ` · 订单 ${request.orderId}` : ''}<br/>请求 {request.id}</span>
       <button type="button" disabled={busy} onClick={() => void queryPending(request)} aria-label={`查询原请求 ${request.id}`}>查询原请求</button>

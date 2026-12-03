@@ -470,6 +470,20 @@ test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支
   assert.equal(state.sent[1]!.qty, priorQty * 2);
   assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 0);
+  assert.equal(trader.active()[0]!.retryAt, 0, 'flip 零成交后不再等待');
+
+  // 1b. 零成交回报后 100 毫秒内的下一条信号立即重发（不再等 1 秒），仍是 2 倍数量、同一时刻只有一笔在途
+  state.clock = T0 + 2_600;
+  state.accountAt = state.clock;
+  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', confirmAt: state.clock } });
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 2_600);
+  setEntQuote('SNDK', 100.02, T0 + 2_600);
+  trader.onLeadTick(SNDK_BIN, T0 + 2_600);
+  await settle();
+  assert.equal(state.sent.length, 3, 'flip 零成交后的下一条信号立即重发');
+  assert.equal(state.sent[2]!.qty, priorQty * 2);
+  assert.equal(trader.active()[0]!.side, 'buy');
+  assert.equal(trader.active()[0]!.exitQty, 0);
 
   // 2. flip 部分成交
   state.clock = T0 + 4_500;
@@ -481,6 +495,21 @@ test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支
   setEntQuote('SNDK', 100.02, T0 + 4_500);
   trader.onLeadTick(SNDK_BIN, T0 + 4_500);
   await settle();
+  assert.equal(trader.active()[0]!.exitQty, 2);
+  assert.equal(trader.active()[0]!.retryAt, 0, 'flip 部分成交后不再等待');
+
+  // 2b. 部分成交回报后 100 毫秒内的下一条信号立即重发：数量 = 旧仓剩余 + 新开仓，零成交后旧仓不变
+  const sentBefore = state.sent.length;
+  state.clock = T0 + 4_600;
+  state.accountAt = state.clock;
+  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', confirmAt: state.clock } });
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 4_600);
+  setEntQuote('SNDK', 100.02, T0 + 4_600);
+  trader.onLeadTick(SNDK_BIN, T0 + 4_600);
+  await settle();
+  assert.equal(state.sent.length, sentBefore + 1, 'flip 部分成交后的下一条信号立即重发');
+  assert.equal(state.sent.at(-1)!.reduceOnly, false);
+  assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 2);
 
   // 3. flip 完整反手

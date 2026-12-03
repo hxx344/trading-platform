@@ -366,3 +366,7 @@
 - **子账户下单**：主账户累计成交额满 10 万美元并创建子账户后，录入子账户地址、所属主账户与主账户授权的 API 钱包，核实 `userRole` 对子账户返回 `subAccount` 与 `data.master`、带 `vaultAddress` 的 IOC 单在 `io` 盘被受理并成交（HTTP 与 WS 两条下单通道）、`orderStatus` 按子账户地址能查到。
 - **子账户的账户模式与读数**：`userAbstraction`、`clearinghouseState`（`dex: io`）、`userFees` 与 `userFillsByTime` 按子账户地址的返回是否与独立钱包同构；子账户是否能独立保持非统一模式（`disabled` / `default`），与主账户模式是否互相影响。
 - **与主 Entropy 共用 API 钱包**：双腿实盘与剥头皮同时下单时共用 nonce 计数器，核实没有 nonce 冲突导致的拒单。
+
+### v0.166.1 新增待实测（剥头皮反手未成交后不再等待 1 秒，[dexspread.md](dexspread.md) 第 52 节）
+
+- **反手重发节奏与请求额度**：`flip` 配对在真实账户上连续反手未成交时，核实两次反手发单的间隔降到下单往返本身（约 0.7 秒）、反手成交率与回测的差距是否缩小，并观察 Hyperliquid 按地址的请求额度有没有被未成交的 IOC 耗尽（限流拒单、连续失败停机）。

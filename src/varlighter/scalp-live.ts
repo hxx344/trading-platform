@@ -825,7 +825,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       position.state = 'open';
       position.closeReason = null;
       position.closeSignalAt = null;
-      position.retryAt = confirmAt + 1_000;
+      position.retryAt = 0; // 结果已确定，下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）
       persistActive();
       return;
     }
@@ -838,7 +838,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       position.state = 'open';
       position.closeReason = null;
       position.closeSignalAt = null;
-      position.retryAt = confirmAt + 1_000;
+      position.retryAt = 0; // 结果已确定，下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）
       persistActive();
       return;
     }

@@ -1,3 +1,4 @@
+import { bindMarketOperations } from './module-capabilities.ts';
 import { randomUUID } from 'node:crypto';
 import type { MarketOperations } from './protocol.ts';
 import { checkIdentity, depthLimit, fields, ondoName, packBook, timestamp } from './venue-protocol.ts';
@@ -23,7 +24,7 @@ interface VenueReaders {
 }
 
 /** Public collection only. No account files, API credentials, URL input or trading transports are accepted. */
-export function createVenueFeeds(readers: VenueReaders = {}): MarketOperations {
+export function createVenueFeeds(readers: VenueReaders = {}): Required<MarketOperations> {
   const stopped = new AbortController();
   const fetcher: typeof fetch = (url, init) => fetch(url, { ...init, signal: init?.signal ? anySignal([stopped.signal, init.signal]) : stopped.signal });
   const ondo = readers.ondo ?? createOndoClient({ fetchImpl: fetcher, rps: 2, timeoutMs: 5000 });
@@ -92,7 +93,7 @@ export function createVenueFeeds(readers: VenueReaders = {}): MarketOperations {
     }
     throw new Error('未知公开行情操作');
   }
-  return {
+  return bindMarketOperations('venues', { call: 'required', stream: 'required', close: 'required' }, {
     async call(op, input, signal) {
       const active = anySignal([signal, stopped.signal]);
       active.throwIfAborted();
@@ -152,5 +153,5 @@ export function createVenueFeeds(readers: VenueReaders = {}): MarketOperations {
       for (const stop of subscriptions) stop();
       terminal.close(); ondo.close();
     },
-  };
+  });
 }

@@ -1,3 +1,4 @@
+import { bindMarketOperations } from './module-capabilities.ts';
 import { MarketError, type MarketOperations } from './protocol.ts';
 import { exchange, isRecord, type FetchLike } from '../live/http.ts';
 import { bybitPages } from '../options/listing.ts';
@@ -40,7 +41,7 @@ export async function readOptionData(op: OptionRead, symbol: string | undefined,
 }
 
 export function createOptionData(): MarketOperations {
-  return {
+  return bindMarketOperations('options', { call: 'required' }, {
     async call(op, input, signal) {
       if (!['options.instruments', 'options.tickers', 'options.ticker', 'options.underlying', 'options.indexKline'].includes(op)) throw new MarketError('未知期权行情操作', 404);
       const kind = op.slice('options.'.length) as OptionRead;
@@ -48,6 +49,5 @@ export function createOptionData(): MarketOperations {
       if (kind === 'ticker' && (typeof symbol !== 'string' || !/^BTC-\d{1,2}[A-Z]{3}\d{2}-\d+(?:\.\d+)?-[CP](?:-USDT|-USDC)?$/.test(symbol) || symbol.length > 80)) throw new MarketError('期权合约无效', 400);
       return readOptionData(kind, typeof symbol === 'string' ? symbol : undefined, signal);
     },
-    stream() { throw new MarketError('期权链使用定时快照', 404); },
-  };
+  });
 }

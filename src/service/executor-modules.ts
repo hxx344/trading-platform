@@ -1,33 +1,79 @@
-import type { ExecutorModule, RunContext } from '../executor-module.ts';
+import type { ExecutorModule, ExecutorModuleRegistration, RunContext } from '../executor-module.ts';
+import { bindModuleCapabilities, isModuleCallback } from '../module-capabilities.ts';
 import type { ShellView } from '../shell-view.ts';
 import { registerModuleHttp, type ModuleHttp } from '../module-routes.ts';
 import { MODULE_CONFIG } from './module-config.ts';
 import type { ModuleProbes } from './module-guard.ts';
 import { SWITCH_KEYS, type SwitchKey } from './module-switch.ts';
 
-/** Statically wired modules follow the executor's request and shutdown boundaries. */
-export type ExecutorModuleManifest = Readonly<Record<string, ExecutorModule | undefined>>;
+export type ExecutorModuleManifest = Readonly<Record<string, ExecutorModuleRegistration>>;
 
-export function assembleExecutorModules(manifest: ExecutorModuleManifest) {
-  const mounted: [string, ExecutorModule][] = [];
-  const moduleHttp: ModuleHttp[] = [];
+export const SERVICE_MODULE_KEYS = [
+  'oil', 'hynix', 'goldoil', 'native', 'variationalSession', 'monitor', 'fundingRanking', 'asset',
+  'options', 'crossex', 'ondo', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'asterLedger', 'asterUnwind',
+] as const;
+export type ServiceModuleManifest = Readonly<Record<typeof SERVICE_MODULE_KEYS[number], ExecutorModuleRegistration>>;
+
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const shellKeys = {
+  oil: true, options: true, asset: true, crossex: true, ondo: true, news: true, varlighter: true,
+  mev: true, fundingbook: true, nativeSpread: true, varScreener: true,
+} satisfies Record<keyof ShellView['modules'], true>;
+const checks = {
+  http: (value: unknown) => isObject(value) && typeof value.key === 'string' && typeof value.enabled === 'function'
+    && Array.isArray(value.routes) && (value.fallbacks === undefined || Array.isArray(value.fallbacks)),
+  configKey: (value: unknown) => MODULE_CONFIG.some(entry => entry.key === value),
+  switchKey: (value: unknown) => SWITCH_KEYS.some(key => key === value),
+  shell: (value: unknown) => isObject(value) && ('key' in value
+    ? typeof value.key === 'string' && Object.hasOwn(shellKeys, value.key) && !('monitor' in value)
+      && (value.enabled === undefined || isModuleCallback(value.enabled))
+    : isModuleCallback(value.monitor)),
+  run: isModuleCallback,
+  beginStop: isModuleCallback,
+  busy: isModuleCallback,
+} satisfies Record<keyof ExecutorModule, (value: unknown) => boolean>;
+
+function checkRegistration(key: string, { declaration, bindings }: ExecutorModuleRegistration): ExecutorModule {
+  const { http, configKey, switchKey, shell, ...lifecycle } = declaration;
+  const supplied: ExecutorModule = bindings ?? {};
+  const module = bindModuleCapabilities(`执行模块 ${key}`, checks, {
+    http: http === undefined ? 'absent' : 'required',
+    configKey: configKey === undefined ? 'absent' : 'required',
+    switchKey: switchKey === undefined ? 'absent' : 'required',
+    shell: shell === undefined ? 'absent' : 'required',
+    ...lifecycle,
+  }, supplied);
+  if (module.http && module.http.key !== http) throw new Error(`模块 HTTP 绑定与声明不一致：${key}`);
+  if (module.configKey !== configKey) throw new Error(`模块配置键绑定与声明不一致：${key}`);
+  if (module.switchKey !== switchKey) throw new Error(`模块开关键绑定与声明不一致：${key}`);
+  if (module.shell && ('key' in module.shell ? module.shell.key : 'monitor') !== shell) {
+    throw new Error(`模块页面标志绑定与声明不一致：${key}`);
+  }
+  if (switchKey !== undefined && configKey !== undefined && configKey !== switchKey) {
+    throw new Error(`模块配置和开关键不一致：${key}`);
+  }
+  if (module.busy && switchKey === undefined) throw new Error(`停用检查必须声明模块开关：${key}`);
+  return module;
+}
+
+/** Statically wired modules follow the executor's request and shutdown boundaries. */
+export function assembleExecutorModules(manifest: ExecutorModuleManifest, expectedKeys?: readonly string[]) {
+  if (expectedKeys) {
+    for (const key of expectedKeys) {
+      if (!Object.hasOwn(manifest, key)) throw new Error(`缺少执行模块声明：${key}`);
+    }
+    for (const key of Object.keys(manifest)) {
+      if (!expectedKeys.includes(key)) throw new Error(`未知的执行模块声明：${key}`);
+    }
+  }
+  const mounted = Object.entries(manifest).map(([key, entry]) => checkRegistration(key, entry));
+  const moduleHttp = mounted.flatMap(module => module.http ? [module.http] : []);
+  const http = registerModuleHttp(moduleHttp);
   const probes: ModuleProbes = {};
   const switchOwners = new Set<SwitchKey>();
   const shellFlags = new Map<keyof ShellView['modules'], () => boolean | undefined>();
   let monitorShell: (() => ShellView['monitor']) | undefined;
-  for (const [key, module] of Object.entries(manifest)) {
-    if (!module) continue;
-    mounted.push([key, module]);
-    if (module.http) moduleHttp.push(module.http);
-  }
-  const http = registerModuleHttp(moduleHttp);
-  for (const [key, module] of mounted) {
-    if (module.configKey !== undefined && !MODULE_CONFIG.some(entry => entry.key === module.configKey)) {
-      throw new Error(`未知的模块配置键：${module.configKey}`);
-    }
-    if (module.switchKey !== undefined && !SWITCH_KEYS.includes(module.switchKey)) {
-      throw new Error(`未知的模块开关键：${module.switchKey}`);
-    }
+  for (const module of mounted) {
     if (module.shell && 'key' in module.shell) {
       const flag = module.shell;
       if (shellFlags.has(flag.key)) throw new Error(`重复的模块页面标志：${flag.key}`);
@@ -36,13 +82,11 @@ export function assembleExecutorModules(manifest: ExecutorModuleManifest) {
       if (monitorShell) throw new Error('重复的行情监控页面范围');
       monitorShell = module.shell.monitor.bind(module.shell);
     }
-    const switchKey = module.switchKey ?? (module.busy ? SWITCH_KEYS.find(valid => valid === key) : undefined);
-    if (module.busy && switchKey === undefined) throw new Error(`停用检查对应未知模块：${key}`);
-    if (switchKey !== undefined) {
-      if (module.configKey !== undefined && module.configKey !== switchKey) throw new Error(`模块配置和开关键不一致：${key}`);
-      if (switchOwners.has(switchKey)) throw new Error(`重复的模块开关：${switchKey}`);
-      switchOwners.add(switchKey);
-      if (module.busy) probes[switchKey] = module.busy.bind(module);
+    if (module.switchKey !== undefined) {
+      const key = module.switchKey;
+      if (switchOwners.has(key)) throw new Error(`重复的模块开关：${key}`);
+      switchOwners.add(key);
+      if (module.busy) probes[key] = module.busy.bind(module);
     }
   }
   return {
@@ -57,10 +101,15 @@ export function assembleExecutorModules(manifest: ExecutorModuleManifest) {
       return { modules: flags, monitor: monitorShell?.() ?? null };
     },
     run(context: RunContext): Promise<void>[] {
-      return mounted.flatMap(([, module]) => module.run?.(context) ?? []);
+      return mounted.flatMap(module => module.run?.(context) ?? []);
     },
     beginStop() {
-      for (const [, module] of mounted) module.beginStop?.();
+      const failures: unknown[] = [];
+      for (const module of mounted) {
+        try { module.beginStop?.(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, '多个模块停止通知失败');
     },
   };
 }

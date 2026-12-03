@@ -1,4 +1,5 @@
-import { openVarLighter, routePage, varLighterLoop, varLighterViews, type VarLighterOptions } from './host.ts';
+import { bindModuleCapabilities, isModuleCallback } from '../module-capabilities.ts';
+import { openVarLighter, routePage, varLighterLoop, varLighterViews, type VarLighterHolder, type VarLighterOptions } from './host.ts';
 import { DEX_TOKEN_LEASE_MS, tokenDigest, type DexTokenPush } from './protocol.ts';
 import type { DexHandlers } from './server.ts';
 
@@ -14,7 +15,7 @@ export function createVarLighterModule(stateDir: string, options: VarLighterOpti
     if (live) return { token: live.token, problem: live.problem };
     return { token: '', problem: token ? EXPIRED : WAITING };
   };
-  const holder = openVarLighter(stateDir, { ...options, tokenSource }, log);
+  const holder: VarLighterHolder = { engine: null, error: null };
   const views = varLighterViews(holder);
   const handlers = {
     page: request => routePage(views, request, log),
@@ -29,5 +30,14 @@ export function createVarLighterModule(stateDir: string, options: VarLighterOpti
     alerts: () => holder.engine?.liveAlerts() ?? [],
     accounts: () => holder.engine ? holder.engine.accounts() : { accounts: {}, problem: holder.error ? 'DEX 价差模块不可用' : null },
   } satisfies Omit<DexHandlers, 'crash'>;
-  return { handlers, run: (context: Parameters<typeof varLighterLoop>[1]) => varLighterLoop(holder, context) };
+  const { run, ...boundHandlers } = bindModuleCapabilities('dex.varLighter', {
+    page: isModuleCallback, token: isModuleCallback, tokenDigest: isModuleCallback,
+    alerts: isModuleCallback, accounts: isModuleCallback, run: isModuleCallback,
+  }, {
+    page: 'required', token: 'required', tokenDigest: 'required',
+    alerts: 'required', accounts: 'required', run: 'required',
+  }, { ...handlers, run: (context: Parameters<typeof varLighterLoop>[1]) => varLighterLoop(holder, context) });
+  // Complete structural checks before acquiring the DEX module's database and engine.
+  Object.assign(holder, openVarLighter(stateDir, { ...options, tokenSource }, log));
+  return { handlers: boundHandlers, run };
 }

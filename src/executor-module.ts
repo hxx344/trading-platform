@@ -1,3 +1,4 @@
+import type { CapabilityPresence } from './module-capabilities.ts';
 import type { ModuleHttp } from './module-routes.ts';
 import type { ShellView } from './shell-view.ts';
 import type { ModuleConfigKey } from './service/module-config.ts';
@@ -16,7 +17,7 @@ export type ModuleShell =
   | { key: keyof ShellView['modules']; enabled?(): boolean | undefined }
   | { monitor(): ShellView['monitor'] };
 
-/** A module factory receives its own capabilities and returns this static contribution. */
+/** The capabilities returned by a module factory after receiving its domain's dependencies. */
 export interface ExecutorModule {
   http?: ModuleHttp;
   configKey?: ModuleConfigKey;
@@ -25,4 +26,24 @@ export interface ExecutorModule {
   run?(context: RunContext): Promise<void> | readonly Promise<void>[];
   beginStop?(): void;
   busy?(): string[];
+}
+
+/** HTTP, settings and shell identities are checked against the factory's actual bindings. */
+export interface ExecutorModuleDeclaration {
+  readonly http?: string;
+  readonly configKey?: ModuleConfigKey;
+  readonly switchKey?: SwitchKey;
+  readonly shell?: keyof ShellView['modules'] | 'monitor';
+  readonly run?: CapabilityPresence;
+  readonly beginStop?: CapabilityPresence;
+  readonly busy?: CapabilityPresence;
+}
+
+export interface ExecutorModuleRegistration {
+  readonly declaration: ExecutorModuleDeclaration;
+  readonly bindings: ExecutorModule | undefined;
+}
+
+export function declareExecutorModule(declaration: ExecutorModuleDeclaration, bindings: ExecutorModule | undefined): ExecutorModuleRegistration {
+  return { declaration, bindings };
 }

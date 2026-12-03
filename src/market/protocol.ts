@@ -11,7 +11,7 @@ export const OPERATION_NAME = /^[a-z][a-zA-Z0-9.-]{0,95}$/;
 
 export interface MarketOperations {
   call(op: string, input: unknown, signal: AbortSignal): Promise<unknown>;
-  stream(op: string, input: unknown, emit: (value: unknown) => void, signal: AbortSignal): void | Promise<void>;
+  stream?(op: string, input: unknown, emit: (value: unknown) => void, signal: AbortSignal): void | Promise<void>;
   close?(): void;
 }
 

@@ -13,6 +13,7 @@ import { DATABASE_FILES } from '../src/data-dir.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import { tokenDigest, type DexTokenPush } from '../src/dex/protocol.ts';
 import type { DexPageRequest } from '../src/dex/ipc.ts';
+import { declareExecutorModule } from '../src/executor-module.ts';
 import { createExecutor } from '../src/executor.ts';
 import { FUNDINGBOOK_FILE } from '../src/fundingbook/store.ts';
 import { createExecutorServer } from '../src/http.ts';
@@ -40,8 +41,12 @@ import { fakeVarScreener } from './var-screener-fake.ts';
 
 test('执行服务模块装配：期权或 CrossEx 启动失败时仍阻止关闭', () => {
   const modules = assembleExecutorModules({
-    options: { busy: () => optionsSwitchBlockers({ running: () => undefined }) },
-    crossex: { busy: () => crossexSwitchBlockers({ runtime: () => undefined }) },
+    options: declareExecutorModule({ switchKey: 'options', busy: 'required' }, {
+      switchKey: 'options', busy: () => optionsSwitchBlockers({ running: () => undefined }),
+    }),
+    crossex: declareExecutorModule({ switchKey: 'crossex', busy: 'required' }, {
+      switchKey: 'crossex', busy: () => crossexSwitchBlockers({ runtime: () => undefined }),
+    }),
   });
   const states = moduleStates({ options: {}, crossex: {} });
   assert.throws(() => guardModuleSwitch({ action: 'modules', modules: { options: false, crossex: false } }, states, modules.probes),
@@ -49,16 +54,84 @@ test('执行服务模块装配：期权或 CrossEx 启动失败时仍阻止关�
       && /期权还没有启动成功.*CrossEx.*还没有启动成功/.test(error.message));
 });
 
-test('执行服务模块装配：拒绝未识别的停用检查键', () => {
-  assert.throws(() => assembleExecutorModules({ option: { busy: () => [] } }), /停用检查对应未知模块：option/);
+test('执行服务模块装配：停用检查依赖显式声明的开关', () => {
+  assert.throws(() => assembleExecutorModules({
+    options: declareExecutorModule({ busy: 'required' }, { busy: () => [] }),
+  }), /停用检查必须声明模块开关：options/);
+  assert.throws(() => assembleExecutorModules({
+    options: declareExecutorModule({ switchKey: 'options', busy: 'required' }, { switchKey: 'crossex', busy: () => [] }),
+  }), /模块开关键绑定与声明不一致：options/);
 });
 
 test('执行服务模块装配：拒绝重复的路由和 HTTP 模块名', () => {
   const http = varScreenerHttp(() => undefined);
-  assert.throws(() => assembleExecutorModules({ first: { http }, second: { http: { ...http, key: 'another' } } }),
-    /重复的模块路由：GET \/api\/var-screener/);
-  assert.throws(() => assembleExecutorModules({ first: { http }, second: { http: { ...http, routes: [] } } }),
-    /重复的 HTTP 模块：varScreener/);
+  const first = declareExecutorModule({ http: 'varScreener' }, { http });
+  assert.throws(() => assembleExecutorModules({
+    first, second: declareExecutorModule({ http: 'another' }, { http: { ...http, key: 'another' } }),
+  }), /重复的模块路由：GET \/api\/var-screener/);
+  assert.throws(() => assembleExecutorModules({
+    first, second: declareExecutorModule({ http: 'varScreener' }, { http: { ...http, routes: [] } }),
+  }), /重复的 HTTP 模块：varScreener/);
+});
+
+test('停机回调出错也会通知其余模块', () => {
+  const failure = new Error('第一个停止通知出错');
+  let stopped = false;
+  const modules = assembleExecutorModules({
+    failed: declareExecutorModule({ beginStop: 'required' }, { beginStop() { throw failure; } }),
+    draining: declareExecutorModule({ beginStop: 'required' }, { beginStop() { stopped = true; } }),
+  });
+  assert.throws(modules.beginStop, error => error === failure);
+  assert.equal(stopped, true);
+});
+
+test('真实执行入口区分未就绪和已停用的期权、CrossEx', { timeout: 15_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-supervised-modules-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const startService = await loadService();
+  for (const disabled of [false, true]) {
+    await t.test(disabled ? '配置保留且已停用' : '已启用但尚未就绪', async () => {
+      const dir = join(root, disabled ? 'disabled' : 'unready');
+      const raw = {
+        options: { accountId: '112233445566', limits: { maxRiskUsd: 500, maxMarginUsd: 1_000 } },
+        crossex: { accountUid: '665544332211', limits: { notionalPerLeg: 100, maxOpen: 3, maxTotalNotional: 1_000 } },
+        ...(disabled ? { disabledModules: ['options', 'crossex'] } : {}),
+      };
+      const options = serviceOptions(dir, raw);
+      const importDir = join(dir, 'import');
+      mkdirSync(importDir);
+      let upstreamCalls = 0;
+      const unavailable = async (): Promise<Response> => { upstreamCalls++; throw new Error('离线启动替身'); };
+      const credentials = { apiKey: 'offline-fixture', apiSecret: 'offline-fixture' };
+      const run = await startService({
+        ...options, importDir, modules: moduleStates(raw),
+        secrets: { ...options.secrets, bybitOptions: credentials, gate: credentials },
+        optionsFetch: unavailable, crossexOptions: { fetchImpl: unavailable },
+      });
+      try {
+        const { link, cookie } = await serviceLogin(dir);
+        const get = (path: string) => fetch(new URL(path, link), { headers: { cookie } });
+        const shell = await (await get('/api/shell')).json() as ShellView;
+        assert.equal(shell.modules.options, !disabled);
+        assert.equal(shell.modules.crossex, !disabled);
+        assert.equal((await get('/api/options/state')).status, disabled ? 404 : 503);
+        assert.equal((await get('/api/crossex/state')).status, disabled ? 404 : 503);
+        if (disabled) {
+          assert.equal(upstreamCalls, 0);
+        } else {
+          const request = await fetch(new URL('/api/import', link), {
+            method: 'POST', headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'modules', modules: { options: false, crossex: false } }),
+          });
+          assert.equal(request.status, 409);
+          const body = await request.json() as { code: string; message: string };
+          assert.equal(body.code, 'module_busy');
+          assert.match(body.message, /期权还没有启动成功.*CrossEx.*还没有启动成功/);
+        }
+      } finally { await run.shutdown(); await run.done; }
+      assert.throws(() => readFileSync(join(importDir, 'request.json')), { code: 'ENOENT' });
+    });
+  }
 });
 
 test('排行转发：需要会话，行情服务不兼容或断开时只影响新端点', { timeout: 15_000 }, async () => {
@@ -85,8 +158,10 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
     perpetual: () => ({ snapshot: () => ({ old: true }), summary: () => null }),
   };
   const modules = assembleExecutorModules({
-    monitor: { http: monitorHttp(monitorView) },
-    ranking: { http: fundingRankingHttp(signal => readFundingRankingSnapshot(market, signal), monitorView) },
+    monitor: declareExecutorModule({ http: 'monitor' }, { http: monitorHttp(monitorView) }),
+    ranking: declareExecutorModule({ http: 'fundingRanking' }, {
+      http: fundingRankingHttp(signal => readFundingRankingSnapshot(market, signal), monitorView),
+    }),
   });
   const tokens = createReadTokens({ dir: harness.dir, log: () => {} });
   const token = tokens.generate({ name: '排行权限检查', scopes: ['public'] }).token;
@@ -204,7 +279,9 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
           assert.equal(shell.modules.varlighter, false);
           assert.equal(shell.monitor, null);
           for (const [path, status] of [
-            ['/api/asset/state', 404], ['/api/varlighter/state', 404], ['/api/hynix/state', 404],
+            ['/api/asset/state', 404], ['/api/varlighter/state', 404], ['/api/oil/state', 404],
+            ['/api/hynix/state', 404], ['/api/goldoil/state', 404], ['/api/ondo/state', 404],
+            ['/api/news', 404], ['/api/var-screener', 404],
             ['/api/fundingbook/state', 200], ['/api/mev/state', 200], ['/api/native-spread/state', 200],
           ] as const) assert.equal((await page(path)).status, status, path);
         }
@@ -393,8 +470,16 @@ test('模块装配失败会关闭资金费组合库，同目录可以重试并�
     if (location && basename(location) === FUNDINGBOOK_FILE) closed++;
   });
 
-  await assert.rejects(startService(options), /重复的 HTTP 模块：news/);
-  assert.equal(closed, 1, '后台循环尚未启动，装配失败已释放数据库');
+  let refused = 0;
+  for (const expected of [
+    /缺少执行模块声明：asterUnwind/,
+    /模块 HTTP 绑定与声明不一致：hynix/,
+    /执行模块 asset 绑定了未声明的能力：run/,
+    /未知的执行模块声明：extra/,
+  ]) {
+    await assert.rejects(startService(options), expected);
+    assert.equal(closed, ++refused, '后台循环尚未启动，装配失败已释放数据库');
+  }
   const run = await startService(options);
   try {
     const { link, cookie } = await serviceLogin(dir);
@@ -402,7 +487,7 @@ test('模块装配失败会关闭资金费组合库，同目录可以重试并�
     assert.equal(reply.status, 200);
     assert.equal((await reply.json() as { settings: { enabled: boolean } }).settings.enabled, false);
   } finally { await run.shutdown(); await run.done; }
-  assert.equal(closed, 2, '成功重启后的正常停服只关闭一次');
+  assert.equal(closed, refused + 1, '成功重启后的正常停服只关闭一次');
 });
 
 function serviceOptions(dir: string, raw: Record<string, unknown> = {}, marketSocketPath?: string) {
@@ -443,11 +528,20 @@ async function loadService(scenario?: 'registration-failure' | 'asset-ondo-proje
     const assembly = new URL('../src/service/executor-modules.ts', import.meta.url).href;
     substitutes.set('./executor-modules.ts', `import { assembleExecutorModules as assemble } from ${JSON.stringify(assembly)};
       export * from ${JSON.stringify(assembly)};
-      let reject = true;
-      export function assembleExecutorModules(manifest) {
-        if (!reject) return assemble(manifest);
-        reject = false;
-        return assemble({ ...manifest, duplicate: manifest.news });
+      let attempts = 0;
+      export function assembleExecutorModules(manifest, expectedKeys) {
+        const { asterUnwind, ...withoutUnwind } = manifest;
+        switch (attempts++) {
+          case 0: return assemble(withoutUnwind, expectedKeys);
+          case 1: return assemble({
+            ...manifest, hynix: { ...manifest.hynix, bindings: manifest.goldoil.bindings },
+          }, expectedKeys);
+          case 2: return assemble({
+            ...manifest, asset: { ...manifest.asset, bindings: { ...manifest.asset.bindings, run: async () => {} } },
+          }, expectedKeys);
+          case 3: return assemble({ ...manifest, extra: manifest.news }, expectedKeys);
+          default: return assemble(manifest, expectedKeys);
+        }
       }`);
   }
   if (scenario === 'asset-ondo-projection') {
@@ -514,7 +608,13 @@ for (const enabled of [true, false]) {
         },
       },
     });
-    const modules = assembleExecutorModules(observers.modules);
+    const runCapability = enabled ? 'required' : 'absent';
+    const modules = assembleExecutorModules({
+      news: declareExecutorModule({ http: 'news', configKey: 'news', switchKey: 'news', shell: 'news', run: runCapability }, observers.modules.news),
+      varScreener: declareExecutorModule({
+        http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener', run: runCapability,
+      }, observers.modules.varScreener),
+    });
     const run = runExecutor({
       executor: harness.ex, store: harness.store, dir: harness.dir, port: 0, passes: [],
       moduleHttp: modules.http, shell: modules.shell, background: modules.run, onStopping: modules.beginStop, startedMessage: '模块测试已启动',

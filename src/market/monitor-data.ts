@@ -1,3 +1,4 @@
+import { bindMarketOperations } from './module-capabilities.ts';
 // Public Monitor operations. This process owns the venue sockets, abortable network reads, catalogs, rate limits and pagination.
 import type { MarketOperations } from './ipc.ts';
 import { createChainArbMarket } from '../chain-arb/read.ts';
@@ -44,7 +45,7 @@ function none(value: unknown): void { if (value !== null) throw new Error('公�
 export function createMonitorData({ fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), WebSocketImpl,
   perpetual: options = {}, variationalFetch = createVariationalFetch(), env = process.env,
 }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket;
-  perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): MarketOperations & { fundingFeed: FundingRankingFeed } {
+  perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): Required<MarketOperations> & { fundingFeed: FundingRankingFeed } {
   const gate = createBinanceGate(), common = { now, ...(fetchImpl ? { fetchImpl } : {}) };
   const chain = createChainArbMarket({ now, fetchImpl, WebSocketImpl });
   const feed = createPerpetualFeed({ ...common, log, ...options });
@@ -206,8 +207,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       default: throw new Error('未知公开行情操作');
     }
   }
-  return {
-    fundingFeed: { read: feed.fundingView, retain: () => feed.subscribe(() => {}) },
+  const operations = bindMarketOperations('monitor', { call: 'required', stream: 'required', close: 'required' }, {
     async call(op, input, signal) {
       const life = anySignal([signal, stopped.signal]); life.throwIfAborted();
       const result = await marketRead(() => read(op, input, life));
@@ -233,5 +233,6 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       for (const end of subscriptions) end();
       exchanges.stop(); feed.close();
     },
-  };
+  });
+  return { ...operations, fundingFeed: { read: feed.fundingView, retain: () => feed.subscribe(() => {}) } };
 }

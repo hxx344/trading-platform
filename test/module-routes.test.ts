@@ -7,6 +7,7 @@ import type { ModuleHttp } from '../src/module-routes.ts';
 import { hynixHttp } from '../src/hynix/module-http.ts';
 import { monitorHttp } from '../src/monitor/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
+import { declareExecutorModule } from '../src/executor-module.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { executorSessionId } from '../src/sessions.ts';
@@ -63,14 +64,29 @@ test('模块路由：精确入口、原始参数、最长前缀和注册冲突',
   assert.throws(() => registerModuleHttp([{ ...module, routes: [{ method: 'GET', path: /\/api\/example\/fixed/y, handle: exact }] }]), /不能使用 g 或 y/);
   assert.throws(() => registerModuleHttp([{ ...module, fallbacks: [...module.fallbacks!, module.fallbacks![0]!] }]), /重复的模块路由前缀/);
 
-  const descriptor = { configKey: 'options', switchKey: 'options', shell: { key: 'options' }, busy: () => ['仍有委托'] } as const;
-  const modules = assembleExecutorModules({ optionsApi: descriptor, observer: { shell: { key: 'varScreener', enabled: () => undefined } } });
+  const options = { configKey: 'options', switchKey: 'options' } as const;
+  const descriptor = { ...options, shell: { key: 'options' }, busy: () => ['仍有委托'] } as const;
+  const declared = declareExecutorModule({ ...options, shell: 'options', busy: 'required' }, descriptor);
+  const modules = assembleExecutorModules({
+    optionsApi: declared,
+    observer: declareExecutorModule({ shell: 'varScreener' }, { shell: { key: 'varScreener', enabled: () => undefined } }),
+  });
   assert.deepEqual(modules.probes.options?.(), ['仍有委托']);
   assert.deepEqual(modules.shell(), { modules: { options: true }, monitor: null });
-  assert.throws(() => assembleExecutorModules({ first: descriptor, second: { shell: descriptor.shell } }), /重复的模块页面标志/);
-  assert.throws(() => assembleExecutorModules({ first: descriptor, second: { ...descriptor, shell: undefined } }), /重复的模块开关/);
-  assert.throws(() => assembleExecutorModules({ first: { ...descriptor, configKey: 'oil' } }), /模块配置和开关键不一致/);
-  assert.throws(() => assembleExecutorModules({ options: { configKey: 'ondo', busy: () => [] } }), /模块配置和开关键不一致：options/);
+  assert.throws(() => assembleExecutorModules({
+    first: declared,
+    second: declareExecutorModule({ shell: 'options' }, { shell: descriptor.shell }),
+  }), /重复的模块页面标志/);
+  assert.throws(() => assembleExecutorModules({
+    first: declared,
+    second: declareExecutorModule(options, options),
+  }), /重复的模块开关/);
+  assert.throws(() => assembleExecutorModules({
+    first: declareExecutorModule({ ...options, configKey: 'oil' }, { ...options, configKey: 'oil' }),
+  }), /模块配置和开关键不一致/);
+  assert.throws(() => assembleExecutorModules({
+    options: declareExecutorModule({ ...options, configKey: 'ondo', busy: 'required' }, { ...options, configKey: 'ondo', busy: () => [] }),
+  }), /模块配置和开关键不一致：options/);
 });
 
 test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名单且应答脱敏', { timeout: 15_000 }, async () => {

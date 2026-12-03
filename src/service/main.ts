@@ -26,7 +26,8 @@ import { readComponentBuild } from '../component-build.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { moduleStates, SWITCH_LABELS, type Json, type ModuleState } from './module-switch.ts';
 import { guardModuleSwitch } from './module-guard.ts';
-import { assembleExecutorModules } from './executor-modules.ts';
+import { declareExecutorModule } from '../executor-module.ts';
+import { assembleExecutorModules, SERVICE_MODULE_KEYS, type ServiceModuleManifest } from './executor-modules.ts';
 import { prepareObserverModules } from './observer-modules.ts';
 import { asterPageState } from './aster-page.ts';
 import { asterLedgerExecution, nativeSpreadExecution } from './executor-capabilities.ts';
@@ -643,54 +644,92 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const moduleLog = (line: string) => { process.stderr.write(`${line}\n`); };
   const moduleNotifier = { notify: notifier.notify, notifyOnce: notifier.notifyOnce };
   const assetSession = asset?.variationalSession;
-  const moduleManifest = {
-    oil: oilModule(oil && {
-      markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
-      views: oilViews(oil, executor, oilRules, oilPnl),
-      busy: () => oilSwitchBlockers(executor, store.db, oilRules),
-      rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
-      pnl: oilPnl && { sample: oilPnl.sample, syncLedgers: oilPnl.syncLedgers },
-      hynixCheck, log: moduleLog,
-      notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
-    }),
-    hynix: hynixModule(oil && hynixViews(oil, executor, hynixBalance!)),
-    goldoil: goldoilModule(oil && goldoilViews(oil, executor)),
-    native: nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: {
-        tradingView: variationalSession.tradingView, update: variationalSession.update,
-        refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
-      },
-      nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
-      markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
-    }),
-    variationalSession: variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog),
-    ...monitorModules(monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined),
-    asset: assetModule(asset && {
-      state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
-      withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
-      editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
-      saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
-      disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,
-      variationalSession: assetSession && {
-        view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
-      },
-    }),
-    options: optionsModule(options && {
-      views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
-    }, moduleNotifier),
-    crossex: crossexModule(crossex && {
-      views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
-    }, moduleNotifier, moduleLog),
-    ondo: ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers }),
-    ...observers,
-    dex: dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close }),
-    mev: mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown }),
-    fundingbook: fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown }),
-    asterLedger: asterLedgerModule(asterLedgerExecution(executor), balanceHistory),
-    asterUnwind: asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop }),
-  } satisfies Parameters<typeof assembleExecutorModules>[0];
   let boundModules: ReturnType<typeof assembleExecutorModules>;
-  try { boundModules = assembleExecutorModules(moduleManifest); }
+  try {
+    const { monitor: monitorModule, fundingRanking } = monitorModules(
+      monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
+    );
+    const when = (active: unknown) => active ? 'required' : 'absent';
+    const moduleManifest = {
+      oil: declareExecutorModule(
+        { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
+        oilModule(oil && {
+          markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
+          views: oilViews(oil, executor, oilRules, oilPnl),
+          busy: () => oilSwitchBlockers(executor, store.db, oilRules),
+          rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
+          pnl: oilPnl && { sample: oilPnl.sample, syncLedgers: oilPnl.syncLedgers },
+          hynixCheck, log: moduleLog,
+          notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
+        }),
+      ),
+      hynix: declareExecutorModule({ http: 'hynix' }, hynixModule(oil && hynixViews(oil, executor, hynixBalance!))),
+      goldoil: declareExecutorModule({ http: 'goldoil' }, goldoilModule(oil && goldoilViews(oil, executor))),
+      native: declareExecutorModule(
+        { http: 'nativeSpread', shell: 'nativeSpread', run: 'required' },
+        nativeSpreadModule(nativeSpreadExecution(executor), {
+          variational: {
+            tradingView: variationalSession.tradingView, update: variationalSession.update,
+            refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
+          },
+          nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
+          markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
+        }),
+      ),
+      variationalSession: declareExecutorModule({ run: 'required', beginStop: 'required' },
+        variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog)),
+      monitor: declareExecutorModule({
+        http: 'monitor', configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
+        run: when(monitor), beginStop: when(monitor),
+      }, monitorModule),
+      fundingRanking: declareExecutorModule(monitor?.perpetual ? { http: 'fundingRanking' } : {}, fundingRanking),
+      asset: declareExecutorModule(
+        { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset' },
+        assetModule(asset && {
+          state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
+          withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
+          editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
+          saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
+          disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,
+          variationalSession: assetSession && {
+            view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
+          },
+        }),
+      ),
+      options: declareExecutorModule({
+        http: 'options', configKey: 'options', switchKey: 'options', shell: 'options',
+        run: when(config.options), beginStop: when(config.options), busy: when(config.options),
+      }, optionsModule(options && {
+        views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
+      }, moduleNotifier)),
+      crossex: declareExecutorModule({
+        http: 'crossex', configKey: 'crossex', switchKey: 'crossex', shell: 'crossex',
+        run: when(config.crossex), beginStop: when(config.crossex), busy: when(config.crossex),
+      }, crossexModule(crossex && {
+        views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
+      }, moduleNotifier, moduleLog)),
+      ondo: declareExecutorModule({
+        http: 'ondo', configKey: 'ondo', switchKey: 'ondo', shell: 'ondo', run: when(config.ondo), busy: when(config.ondo),
+      }, ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers })),
+      news: declareExecutorModule({
+        http: 'news', configKey: 'news', switchKey: 'news', shell: 'news', run: when(config.news !== false && newsOptions),
+      }, observers.news),
+      varScreener: declareExecutorModule({
+        http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener',
+        run: when(config.varScreener !== false && varScreenerOptions),
+      }, observers.varScreener),
+      dex: declareExecutorModule({ http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(dexSocketPath) },
+        dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close })),
+      mev: declareExecutorModule({ http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' },
+        mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown })),
+      fundingbook: declareExecutorModule({ http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' },
+        fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown })),
+      asterLedger: declareExecutorModule({ http: 'asterLedger' }, asterLedgerModule(asterLedgerExecution(executor), balanceHistory)),
+      asterUnwind: declareExecutorModule({ http: 'asterUnwind', run: 'required', beginStop: 'required' },
+        asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop })),
+    } satisfies ServiceModuleManifest;
+    boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
+  }
   catch (error) {
     fundingbook.close();
     try { asterUnwind.close(); } finally { closeBeforeRuntime(); }

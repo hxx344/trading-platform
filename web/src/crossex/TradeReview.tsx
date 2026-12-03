@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { CancelTarget } from './live-requests.ts';
 import type { LiveOrder, LivePreview } from './live-types.ts';
 import { exact, sideLabel } from './live-display.ts';
 import { time, venue } from './display.ts';
@@ -25,8 +26,8 @@ export function TradeReview({ preview, now, busy, disabled, invalidReason, error
   </dialog>;
 }
 
-export function CancelReview({ order, busy, disabled, close, confirm }: { order: LiveOrder; busy: boolean; disabled: boolean; close: () => void; confirm: () => void }) {
+export function CancelReview({ order, target, busy, valid, close, confirm }: { order: LiveOrder; target: CancelTarget; busy: boolean; valid: boolean; close: () => void; confirm: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); return () => dialog.current?.close(); }, []);
-  return <dialog ref={dialog} className="trade-dialog cancel-dialog" aria-labelledby="cancel-review-title" onCancel={e => { e.preventDefault(); if (!busy) close(); }}><div className="dialog-heading"><h2 id="cancel-review-title">核对撤单</h2><button disabled={busy} onClick={close} aria-label="关闭撤单核对">×</button></div><div className="dialog-content"><p>{order.exchange ? venue(order.exchange) : 'Gate CrossEx'} · {order.symbol} · {sideLabel(order.side)}</p><p className="order-id">订单 {order.id}</p><p>委托 <DecimalValue value={order.quantity} full/>，已成交 <DecimalValue value={order.filledQuantity} full/>。</p><p className="muted">仅撤销尚未成交的数量。已成交部分保留，最终状态以查询结果为准。</p></div><div className="dialog-actions"><button disabled={busy} onClick={close}>返回</button><button className="primary" disabled={busy || disabled} onClick={confirm}>{busy ? '正在发送…' : '确认撤销订单'}</button></div></dialog>;
+  return <dialog ref={dialog} className="trade-dialog cancel-dialog" aria-labelledby="cancel-review-title" onCancel={e => { e.preventDefault(); if (!busy) close(); }}><div className="dialog-heading"><h2 id="cancel-review-title">核对撤单</h2><button disabled={busy} onClick={close} aria-label="关闭撤单核对">×</button></div><div className="dialog-content"><p>Gate UID {target.accountId}</p><p>{venue(target.exchange)} · {order.symbol} · {sideLabel(order.side)}</p><p className="order-id">订单 {target.orderId}</p><p>委托 <DecimalValue value={order.quantity} full/>，已成交 <DecimalValue value={order.filledQuantity} full/>。</p><p className="muted">仅撤销尚未成交的数量。已成交部分保留，最终状态以查询结果为准。</p>{!busy && !valid && <p className="inline-state warning" role="alert">此订单当前无法核实为可撤，请返回检查。</p>}</div><div className="dialog-actions"><button disabled={busy} onClick={close}>返回</button><button className="primary" disabled={busy || !valid} onClick={confirm}>{busy ? '正在处理…' : '确认撤销订单'}</button></div></dialog>;
 }

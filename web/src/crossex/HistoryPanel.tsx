@@ -10,8 +10,8 @@ function Fill({ quantity, filled }: { quantity?: string | null; filled?: string 
   return percent === null ? null : <span className="fill-progress" role="img" aria-label={`已成交 ${percent.toFixed(0)}%`}><FillBar percent={percent}/></span>;
 }
 
-export default function HistoryPanel({ live, disabled, querying, query, cancel }: {
-  live: LiveView; disabled: boolean; querying: boolean; query: () => void; cancel: (order: LiveOrder) => void;
+export default function HistoryPanel({ live, mayCancel, querying, query, cancel }: {
+  live: LiveView; mayCancel: (order: LiveOrder) => boolean; querying: boolean; query: () => void; cancel: (order: LiveOrder) => void;
 }) {
   const [showClosed, setShowClosed] = useState(false);
   const { orders, hiddenClosed } = visibleOrders(live.orders, showClosed, live.closedOrdersOmitted);
@@ -23,7 +23,7 @@ export default function HistoryPanel({ live, disabled, querying, query, cancel }
         <td data-label="方向">{sideLabel(order.side)}<small>{order.reduceOnly ? '只减仓' : '开仓委托'}</small></td>
         <td data-label="委托数量"><DecimalValue value={order.quantity}/></td><td data-label="已成交"><DecimalValue value={order.filledQuantity}/><Fill quantity={order.quantity} filled={order.filledQuantity}/></td>
         <td data-label="状态"><span className={'status-tag ' + statusTone(order.status)}>{liveStatus(order.status)}</span><small>{time(order.updatedAt)}</small></td>
-        <td data-label="操作"><button disabled={disabled || !order.canCancel || !['NEW', 'OPEN', 'PARTIALLY_FILLED'].includes(order.status.toUpperCase())} onClick={() => cancel(order)}>撤销订单</button></td>
+        <td data-label="操作"><button disabled={!mayCancel(order)} onClick={() => cancel(order)}>撤销订单</button></td>
       </tr>)}</tbody></table></div> : <div className="empty"><h3>{live.connection.configured ? '当前没有可显示的订单' : '连接账户后查询订单'}</h3><p>下单后可在这里查询部分成交、挂单和撤单结果。</p></div>}
       {hiddenClosed > 0 && <p className="footnote warning">另有 {hiddenClosed} 条较早的已结束订单未显示；活动与待确认订单已全部列出。</p>}
       <div className="footnote">状态待确认的订单先查询结果；查询与刷新不会发送新的委托。活动订单全部显示，已结束订单最多显示 {CLOSED_ORDER_DISPLAY_LIMIT} 条。</div>

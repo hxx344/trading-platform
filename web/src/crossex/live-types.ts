@@ -24,6 +24,7 @@ export type LiveOrder = {
 };
 export type LiveExecution = {
   id: string; requestId?: string; kind: string; state: string; createdAt?: number; updatedAt?: number;
+  accountUid?: string | null; connectionVersion?: string | number;
   action?: 'add' | 'balance'; strategy?: 'reduce' | 'increase' | 'target'; targetQuantity?: string;
   error?: string; legs: { exchange?: string; symbol?: string; side?: string; state?: string; status?: string; orderId?: string; quantity?: string; filledQuantity?: string | null; error?: string }[];
 };

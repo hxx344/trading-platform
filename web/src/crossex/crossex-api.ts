@@ -9,11 +9,4 @@ export const CROSSEX_STATE_PATH = `${CROSSEX_API}/state`;
 export const CROSSEX_BOOTSTRAP_PATH = `${CROSSEX_API}/bootstrap`;
 export const CROSSEX_SETTINGS_PATH = `${CROSSEX_API}/settings`;
 
-/** The server proved a write never left it (workbench: requestStatus "not_submitted" on the error body). */
-export function writeNotSubmitted(error: unknown): boolean {
-  if (!(error instanceof ApiError)) return false;
-  const body = error.body as { requestStatus?: unknown } | null | undefined;
-  return error.code === 'not_submitted' || body?.requestStatus === 'not_submitted';
-}
-
 export const sessionExpired = (error: unknown): boolean => error instanceof ApiError && error.status === 401;

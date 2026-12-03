@@ -105,7 +105,7 @@ test('lost confirmation can recover through a read-only not-submitted status wit
   const restored = readPendingRequest(storage, key);
   const status = await readRequestStatus(restored, async (url, init) => {
     calls.push({ url, init });
-    return new Response(JSON.stringify({ requestStatus: 'not_submitted' }), { status: 200 });
+    return new Response(JSON.stringify({ requestId: restored.id, requestStatus: 'not_submitted' }), { status: 200 });
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/api/crossex/requests/' + pending.id);
@@ -142,7 +142,9 @@ test('submitted results unlock only the matching request with known order states
   assert.equal(resolveRequestStatus(pending, envelope({ state: 'partial', legs: [{ status: 'FILLED' }, { status: 'UNSENT' }] })).resolved, true);
   assert.equal(resolveRequestStatus(pending, envelope({ requestId: 'different-id', state: 'completed', legs: [{ status: 'FILLED' }] })).resolved, false);
   assert.equal(resolveRequestStatus(pending, envelope({ state: 'pending', legs: [{ status: 'UNRECOGNIZED' }] })).resolved, false);
-  for (const invalid of [{}, null, { requestStatus: 'unknown' }, { requestStatus: 'submitted', kind: 'cancel', result: {} }]) assert.equal(resolveRequestStatus(pending, invalid).resolved, false);
+  for (const invalid of [{}, null, { requestStatus: 'unknown' }, { requestStatus: 'not_submitted' }, { requestStatus: 'not_submitted', requestId: 'different-id' }, { requestStatus: 'submitted', kind: 'cancel', result: {} }]) {
+    assert.equal(resolveRequestStatus(pending, invalid).resolved, false);
+  }
 });
 
 test('cancel recovery retains the tracked order identity until a real terminal outcome', () => {

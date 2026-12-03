@@ -1,4 +1,5 @@
 import type { Opportunity, State } from './types.ts';
+import type { LiveView } from './live-types.ts';
 
 export const STATE_POLL_MS = 2000;
 const expired = (at: number | null | undefined, now: number) => !Number.isFinite(at) || !at || now - at > 10000 || at > now + 1000;
@@ -19,6 +20,18 @@ export function createServerClock(monotonic = () => performance.now()) {
 
 export function sourceIsStale(source: State['source'] | undefined, now: number, online: boolean) {
   return !online || !source || !['live', 'partial'].includes(source.state) || expired(source.updatedAt, now) || expired(source.generatedAt ?? source.updatedAt, now);
+}
+
+/** The account part of a snapshot may still be current while a separate order is being reconciled. */
+export function verifiedAccountSnapshot(live: LiveView | undefined, now: number): live is LiveView {
+  if (!live) return false;
+  const { connection, asOf, account } = live;
+  return connection.configured && connection.connected && connection.status === 'connected' && !connection.error &&
+    !!connection.accountId && ['verified', 'allowed'].includes(connection.permissions.read) && !!account &&
+    (account.user_id == null || String(account.user_id) === connection.accountId) &&
+    ['DUAL', 'SINGLE'].includes(String(account.position_mode)) && account.position_mode === connection.positionMode &&
+    ['CROSS_EXCHANGE', 'ISOLATED_EXCHANGE'].includes(String(account.account_mode)) &&
+    !live.stale && !!asOf && Number.isFinite(asOf) && Number.isFinite(now) && now - asOf <= 15_000 && asOf <= now + 1000;
 }
 
 /** A still-live source must not keep an individual signal or its evidence alive. */

@@ -7,22 +7,22 @@
 import './crossex.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, ArrowLeftRight, RefreshCw, LayoutDashboard, CandlestickChart, ListOrdered, Settings2 } from 'lucide-react';
-import { api } from '../api.ts';
+import { api, writeTradeRequest } from '../api.ts';
 import { cleanHubQuery } from '../../../src/vendor/hub-navigation.mjs';
 import { newRequestId } from '../request-ids.ts';
 import { createLatestRead } from './latest-read.ts';
 import { createServerClock, sourceIsStale, STATE_POLL_MS } from './freshness.ts';
 import { readPollDelay, observeReadWake, usePageActivity } from './page-activity.ts';
-import type { LiveBootstrap, LiveExecution, LiveOrder, LivePreview, LiveState, PositionActionInput, PreviewInput } from './live-types.ts';
+import type { LiveBootstrap, LiveOrder, LivePreview, LiveState, PositionActionInput, PreviewInput } from './live-types.ts';
 import { positionPreviewChanged } from './position-actions.ts';
 import { BOOTSTRAP_REFRESH_MS, latestBootstrap, needsCatalog, parseBootstrap, readRetryDelay, stateReadPath } from './live-loading.ts';
-import { time } from './display.ts';
-import { executionStatus, liveStatus, orderIsTerminal, stateIsUncertain } from './live-display.ts';
-import { tradeRequestWritePath } from '../../../src/trade-request.ts';
-import { readPendingRequest, readRequestStatus, readScopedRequestStatus, requestStorageKey, resolveRequestStatus, writePendingRequest } from './live-requests.ts';
+import { time, venue } from './display.ts';
+import { liveStatus, orderIsTerminal } from './live-display.ts';
+import { cancelAccountReady, cancellationBlocked, currentCancelOrder, selectCancelOrder, UNSETTLED_ORDER_REASON } from './cancel-order.ts';
+import type { CancelSelection } from './cancel-order.ts';
+import { createPendingRequestStore, hasKnownLegacyConfirmation, readRequestStatus, readScopedRequestStatus, requestStorageKey, resolveRequestStatus, samePendingRequest } from './live-requests.ts';
 import type { PendingRequest } from './live-requests.ts';
 import { CROSSEX_API, CROSSEX_BOOTSTRAP_PATH, CROSSEX_SETTINGS_PATH, sessionExpired } from './crossex-api.ts';
-import { writeOutcome, writeResultState } from './write-outcome.ts';
 import AccountOverview from './AccountOverview.tsx';
 import PortfolioPanel from './PortfolioPanel.tsx';
 import TradingTerminal from './TradingTerminal.tsx';
@@ -43,20 +43,24 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
   const [state, setState] = useState<LiveState | null>(null), [online, setOnline] = useState(false);
   const [bootstrap, setBootstrap] = useState<LiveBootstrap | null>(null), [bootstrapError, setBootstrapError] = useState(''), [bootstrapLoading, setBootstrapLoading] = useState(false);
   const [bootstrapRevision, setBootstrapRevision] = useState(0);
-  const [error, setError] = useState(''), [readError, setReadError] = useState(''), [notice, setNotice] = useState(''), [busy, setBusy] = useState(false);
-  const [preview, setPreview] = useState<LivePreview | null>(null), [cancelOrder, setCancelOrder] = useState<LiveOrder | null>(null);
+  const [error, setError] = useState(''), [readError, setReadError] = useState(''), [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ message: string; uncertain?: boolean } | null>(null);
+  const [preview, setPreview] = useState<LivePreview | null>(null), [cancelSelection, setCancelSelection] = useState<CancelSelection | null>(null);
+  const cancelAuthorization = useRef<CancelSelection | null>(null);
+  const reviewCancel = useCallback((next: CancelSelection | null) => { cancelAuthorization.current = next; setCancelSelection(next); }, []);
+  useLayoutEffect(() => { reviewCancel(null); return () => { cancelAuthorization.current = null; }; }, [tab, reviewCancel]);
   const [positionPreview, setPositionPreview] = useState<PositionActionInput | null>(null), [previewInvalidated, setPreviewInvalidated] = useState(false);
   const [confirmRejected, setConfirmRejected] = useState(false);
-  const previewInput = useRef<PreviewInput | null>(null), writeNotSent = useRef(false);
-  const [requestStore] = useState(() => { let storage: Storage | null = null; try { storage = window.sessionStorage; } catch { /* Writes stay blocked when their identity cannot survive reload. */ } return { storage, key: requestStorageKey(location.pathname + '#/crossex') }; });
-  const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(() => readPendingRequest(requestStore.storage, requestStore.key)), [now, setNow] = useState(0);
-  const pendingRef = useRef(pendingRequest);
+  const previewInput = useRef<PreviewInput | null>(null);
+  const [requestStore] = useState(() => {
+    let storage: Storage | null = null;
+    try { storage = window.sessionStorage; } catch { /* The numbered write needs durable session storage. */ }
+    return createPendingRequestStore(storage, requestStorageKey(location.pathname + '#/crossex'));
+  });
+  const [{ requests: pendingRequests, readable: requestStorageReadable }, setPendingRequests] = useState(() => requestStore.read());
+  useEffect(() => { if (requestStore.preservePreviousNumber()) setPendingRequests(requestStore.read()); }, [requestStore]);
+  const [now, setNow] = useState(0);
   const operationPending = useRef(false);
-  const rememberPending = useCallback((next: PendingRequest | null) => {
-    const saved = writePendingRequest(requestStore.storage, requestStore.key, next);
-    if (!saved && next) return false;
-    pendingRef.current = next; setPendingRequest(next); return true;
-  }, [requestStore]);
   const lifecycle = useRef({ active: hub.readActive, mutating: false, tab }); lifecycle.current.active = hub.readActive; lifecycle.current.tab = tab;
   const serverClock = useRef(createServerClock());
   const instruments = useInstruments(hub.readActive && needsCatalog(tab), hub.background);
@@ -122,53 +126,41 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     synchronize(); const stopWake = observeReadWake(synchronize);
     return () => { stopped = true; epoch++; clearTimeout(timer); clearInterval(ageTimer); cancelRead(); stopWake(); };
   }, [hub.readActive, hub.background, tab, refresh, cancelRead]);
+  const finishCheck = useCallback((pending: PendingRequest, result: ReturnType<typeof resolveRequestStatus>) => {
+    if (!result.resolved) return false;
+    if (!requestStore.remove(pending)) throw new Error('已核实原请求，浏览器暂时无法更新待核对记录。');
+    setPendingRequests(requestStore.read());
+    setNotice({ message: result.notSubmitted ? `服务已核实原请求 ${pending.id} 未提交。` : `已核实原请求 ${pending.id} 的结果，请核对订单与持仓。` });
+    return true;
+  }, [requestStore]);
   useEffect(() => {
-    if (!pendingRequest || pendingRequest.contract || !state || busy) return;
-    const execution = pendingRequest.kind === 'confirm' ? state.live.executions.find(item => item.requestId === pendingRequest.id || item.id === pendingRequest.id) : null;
-    const order = pendingRequest.kind === 'cancel' && pendingRequest.orderId ? state.live.orders.find(item => item.id === pendingRequest.orderId || item.orderId === pendingRequest.orderId) : null;
-    if (execution && !stateIsUncertain(execution.state) || order && orderIsTerminal(order.status)) {
-      rememberPending(null); setError(''); setNotice('已查询到先前操作的结果，请核对订单与逐腿持仓。');
+    if (busy || operationPending.current || !online || !state) return;
+    const matched = pendingRequests.find(pending => hasKnownLegacyConfirmation(pending, state.live, now));
+    if (matched) {
+      try { finishCheck(matched, { resolved: true, notSubmitted: false }); }
+      catch (cause) { if (cause instanceof Error) setError(cause.message); }
     }
-  }, [pendingRequest, state, busy, rememberPending]);
+  }, [state, online, now, busy, pendingRequests, finishCheck]);
   useEffect(() => {
-    if (!pendingRequest?.contract || busy) return;
+    if (!hub.readActive || busy || !pendingRequests.length) return;
     const controller = new AbortController();
-    void readScopedRequestStatus(pendingRequest, controller.signal).then(result => {
-      if (!controller.signal.aborted && pendingRef.current?.id === pendingRequest.id && result.resolved) {
-        rememberPending(null); setError('');
-        setNotice(result.notSubmitted ? '原请求已拒绝。请重新预览并核对后下单。' : '已查询到先前操作的结果，请核对订单与逐腿持仓。');
-      }
-    }).catch(() => { /* Keep the original number for the operator's next lookup. */ });
+    for (const pending of pendingRequests) {
+      if (!pending.contract) continue;
+      void readScopedRequestStatus(pending, controller.signal).then(result => {
+        if (!controller.signal.aborted && !operationPending.current) finishCheck(pending, result);
+      }).catch(cause => { if (!controller.signal.aborted && sessionExpired(cause)) expired.current(); });
+    }
     return () => controller.abort();
-  }, [pendingRequest, busy, rememberPending]);
+  }, [pendingRequests, busy, hub.readActive, finishCheck]);
   const connectionInfo = latestBootstrap(bootstrap, state);
 
-  async function mutate<T>(route: `/api/${string}`, input: object, actionKey?: string): Promise<T | null> {
-    const administrative = route === CROSSEX_SETTINGS_PATH;
-    writeNotSent.current = true;
-    if (operationPending.current || !administrative && (!state || tradingDisabled) || administrative && !connectionInfo || actionKey && pendingRef.current) return null;
-    operationPending.current = true; lifecycle.current.mutating = true; cancelRead(); cancelBootstrap(); setBusy(true); setError(''); setNotice('');
-    let id: string | undefined;
-    try {
-      if (actionKey) {
-        id = newRequestId();
-        const pending: PendingRequest = { version: 1, contract: 1, id, kind: actionKey.startsWith('cancel:') ? 'cancel' : 'confirm', ...(actionKey.startsWith('cancel:') ? { orderId: actionKey.slice(7) } : {}) };
-        if (!rememberPending(pending)) { setError('此浏览器无法保存待确认请求，委托尚未发送。请允许会话存储后重试。'); return null; }
-      }
-      writeNotSent.current = false;
-      type Answer = T & { execution?: { state?: string; status?: string }; order?: { id?: string; status?: string }; state?: string; status?: string };
-      const data = await api<Answer>(id ? tradeRequestWritePath(route) : route, {
-        body: { ...input, ...(id ? { requestId: id } : {}) }, timeoutMs: 30_000, ...(administrative ? { method: 'PUT' as const } : {}),
-      });
-      if (id) {
-        if (data.order?.id && pendingRef.current) rememberPending({ ...pendingRef.current, orderId: data.order.id });
-        if (writeOutcome({ ok: true, state: writeResultState(data) }).clearPending) rememberPending(null);
-      }
-      if (administrative) setOnline(false);
-      return data as T;
-    } catch (cause) {
+  async function runOperation<T>(perform: () => Promise<T>): Promise<T | null> {
+    if (operationPending.current) return null;
+    operationPending.current = true; lifecycle.current.mutating = true; cancelRead(); cancelBootstrap(); setBusy(true); setError(''); setNotice(null);
+    try { return await perform(); }
+    catch (cause) {
       if (sessionExpired(cause)) expired.current();
-      setError(actionKey ? '提交结果尚未确认。请查询最新状态，确认前不要再次提交。请求编号：' + id : cause instanceof Error ? cause.message : '请求未完成，请稍后重试');
+      setError(cause instanceof Error ? cause.message : '请求未完成，请稍后重试。');
       return null;
     } finally {
       lifecycle.current.mutating = false;
@@ -178,37 +170,46 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
       } finally { operationPending.current = false; setBusy(false); }
     }
   }
+
+  async function mutate<T>(route: `/api/${string}`, input: object): Promise<T | null> {
+    const administrative = route === CROSSEX_SETTINGS_PATH;
+    if (administrative ? !connectionInfo : !state || tradingDisabled) return null;
+    return runOperation(async () => {
+      const data = await api<T>(route, { body: input, timeoutMs: 30_000, ...(administrative ? { method: 'PUT' as const } : {}) });
+      if (administrative) setOnline(false);
+      return data;
+    });
+  }
+
+  async function dispatchPending(pending: PendingRequest, input: { orderId: string } | { previewId: string }) {
+    const saved = requestStore.add(pending);
+    setPendingRequests(requestStore.read());
+    if (!saved) throw new Error('浏览器无法保存原请求编号，本次未发送。请允许会话存储后重试。');
+    // A POST response may come from an intermediary. The original numbered GET settles the record.
+    try { await writeTradeRequest(`${CROSSEX_API}/${pending.kind}`, { ...input, requestId: pending.id }, { timeoutMs: 30_000 }); }
+    catch (cause) { if (sessionExpired(cause)) expired.current(); }
+  }
+
   const go = (value: CrossexTab) => { location.hash = crossexHref(value); window.scrollTo(0, 0); };
-  const queryAccount = async () => {
-    if (operationPending.current) return;
-    operationPending.current = true; lifecycle.current.mutating = true; cancelRead(); cancelBootstrap(); setBusy(true); setError(''); setNotice('');
-    let message = '已查询账户与订单状态。';
-    try {
-      const pending = pendingRef.current;
-      if (pending) {
-        const resolution = pending.contract ? await readScopedRequestStatus(pending)
-          : resolveRequestStatus(pending, await readRequestStatus(pending));
-        if (resolution.resolved) {
-          rememberPending(null);
-          message = resolution.notSubmitted ? '服务已确认原请求未提交。可重新预览并核对后下单。' : '已查到原请求的真实结果，请核对订单与逐腿持仓。';
-        } else {
-          if (resolution.orderId) rememberPending({ ...pending, orderId: resolution.orderId });
-          message = '原请求仍待确认，已保留原编号。';
-        }
-        if (pending.contract) { setNotice(message); return; }
-      }
-      if (!connectionInfo) { setNotice(message); throw new Error('连接信息尚未读取；未发送账户刷新请求，请重试读取连接信息。'); }
-      try { await api(`${CROSSEX_API}/refresh`, { body: {}, timeoutMs: 30_000 }); }
-      catch (cause) { throw cause instanceof Error && cause.message ? cause : new Error('账户查询未完成，请继续查询。'); }
-      setNotice(message);
-    } catch (cause) { if (sessionExpired(cause)) expired.current(); setError(cause instanceof Error ? cause.message : '状态查询未完成，待确认请求已保留。'); }
-    finally {
-      lifecycle.current.mutating = false;
-      try {
-        if (lifecycle.current.tab === 'settings') setBootstrapRevision(value => value + 1);
-        else await refresh(true);
-      } finally { operationPending.current = false; setBusy(false); }
+  const queryPending = (pending: PendingRequest) => runOperation(async () => {
+    if (!requestStore.read().requests.some(item => samePendingRequest(item, pending))) return;
+    let result: ReturnType<typeof resolveRequestStatus>;
+    try { result = pending.contract ? await readScopedRequestStatus(pending) : resolveRequestStatus(pending, await readRequestStatus(pending)); }
+    catch (cause) {
+      if (sessionExpired(cause)) expired.current();
+      setNotice({ message: `请求 ${pending.id} 暂不可读，已保留原编号。`, uncertain: true });
+      return;
     }
+    if (!finishCheck(pending, result)) setNotice({ message: `请求 ${pending.id} 仍待核对，已保留原编号。`, uncertain: true });
+  });
+  const queryAccount = () => {
+    const saved = requestStore.read();
+    if (!saved.readable || saved.requests.length) return refresh(true);
+    return runOperation(async () => {
+      if (!connectionInfo) throw new Error('连接信息尚未读取，请重试读取连接信息。');
+      await api(`${CROSSEX_API}/refresh`, { body: {}, timeoutMs: 30_000 });
+      setNotice({ message: '已查询账户与订单状态。' });
+    });
   };
   const previewGeneration = useRef(0);
   const clearHedgePreview = useCallback(() => {
@@ -227,17 +228,31 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
   const repreviewOrder = async () => { if (previewInput.current) await previewOrder(previewInput.current); };
   const confirmOrder = async () => {
     if (!preview || positionPreviewInvalid || tradingDisabled || preview.legs.some(leg => !leg.reduceOnly) && openingDisabled) return;
-    const current = preview;
-    const data = await mutate<LiveExecution | { execution: LiveExecution }>(`${CROSSEX_API}/confirm`, { previewId: current.id }, 'confirm:' + current.id);
-    // Keep the preview open only when the browser could not start the write.
-    if (!data && writeNotSent.current) { setError(message => message || '委托未发送，请重新预览。'); setConfirmRejected(true); return; }
+    const attempted = await runOperation(async () => {
+      const saved = requestStore.read();
+      if (!saved.readable || saved.requests.length) throw new Error('请先核对原请求，本次委托未发送。');
+      await dispatchPending({ version: 1, contract: 1, id: newRequestId(), kind: 'confirm' }, { previewId: preview.id });
+      return true;
+    });
+    if (!attempted) { setConfirmRejected(true); return; }
     closePreview(); go('orders');
-    if (data) { const result = 'execution' in data ? data.execution : data; setNotice('真实委托处理状态：' + executionStatus(result.state) + '。请核对逐腿成交结果。'); }
   };
   const confirmCancel = async () => {
-    if (!cancelOrder) return;
-    const data = await mutate(`${CROSSEX_API}/cancel`, { orderId: cancelOrder.id }, 'cancel:' + cancelOrder.id);
-    setCancelOrder(null); if (data) setNotice('撤单请求已处理，请核对最新订单状态。');
+    const selected = cancelAuthorization.current;
+    if (!selected || operationPending.current || !cancelSelectionValid) return;
+    await runOperation(async () => {
+      const startedAt = performance.now();
+      const current = await api<LiveState>(stateReadPath('orders'), { timeoutMs: 12_000 });
+      const snapshotTime = current.now + (performance.now() - startedAt);
+      if (cancelAuthorization.current !== selected || !lifecycle.current.active || document.hidden || !navigator.onLine || location.hash !== crossexHref('orders') ||
+          !cancelAccountReady(current.live, snapshotTime)) throw new Error('当前账户状态或撤单授权已变化，请重新核对。');
+      const order = currentCancelOrder(current.live, selected);
+      if (!order) throw new Error('当前账户、连接或所选订单已变化，请重新核对。');
+      const saved = requestStore.read();
+      if (!saved.readable || cancellationBlocked(saved.requests, current.live, selected.target)) throw new Error('请先核对原撤单请求，本次未发送。');
+      await dispatchPending({ version: 1, contract: 1, id: newRequestId(), kind: 'cancel', target: selected.target }, { orderId: order.id });
+    });
+    if (cancelAuthorization.current === selected) reviewCancel(null);
   };
   const initial = cleanHubQuery(history.state?.crossexImport) ?? {};
   const incomingId = tab === 'hedge' ? initial.importId : undefined;
@@ -247,17 +262,29 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
   const accountStale = !online || !live || live.stale || live.partial || !live.asOf || now - live.asOf > 15_000 || live.asOf > now + 1000;
   const accountStatus = !live?.connection.configured ? live?.status || 'offline'
     : !online ? 'offline' : live.partial ? 'partial' : accountStale ? 'stale' : live.status;
-  const tradingDisabled = busy || !live?.tradingAllowed || accountStale || !!pendingRequest;
+  const tradingDisabled = busy || !live?.tradingAllowed || accountStale || !requestStorageReadable || pendingRequests.length > 0;
   const openingDisabled = tradingDisabled || !!state?.config.entryPaused;
+  const cancelAccountVerified = online && cancelAccountReady(live, now);
+  const mayCancelOrder = (order: LiveOrder) => {
+    if (busy || !live || !cancelAccountVerified || !requestStorageReadable) return false;
+    const selected = selectCancelOrder(live, order);
+    return !!selected && !cancellationBlocked(pendingRequests, live, selected.target);
+  };
+  const cancelSelectionValid = !!cancelSelection && !!live && requestStorageReadable && cancelAccountVerified &&
+    !cancellationBlocked(pendingRequests, live, cancelSelection.target) && !!currentCancelOrder(live, cancelSelection);
   const positionPreviewInvalid = !!preview && !!positionPreview && (previewInvalidated || !live || positionPreviewChanged(positionPreview, live));
   useEffect(() => { if (positionPreviewInvalid) setPreviewInvalidated(true); }, [positionPreviewInvalid]);
   // The clock re-renders this page every second; the orders and positions only change with an account read.
-  const config = state?.config, orders = live?.orders, positions = live?.positions, pending = !!pendingRequest;
+  const config = state?.config, orders = live?.orders, positions = live?.positions, pending = pendingRequests.length > 0;
   const revision = useMemo(() => JSON.stringify([config, pending, orders?.map(o => [o.id, o.status, o.filledQuantity]), positions?.map(p => [p.id, p.quantity])]), [config, pending, orders, positions]);
   const capacityContext = live && state ? { live: { ...live, stale: accountStale }, active: hub.readActive, background: hub.background,
     now, readNow: serverClock.current.now, revision } : null;
   const extraAlerts = live?.alerts.map(item => typeof item === 'string' ? item : item.message || item.reason).filter((item): item is string => !!item && !live.reasons.includes(item) && item !== live.connection.error) || [];
-  const accountWarnings = live ? [...(accountStale && live.connection.configured ? [live.partial ? '账户数据不完整，保留上次已知数据，暂停交易。' : '账户数据待更新，保留上次已知数据，暂停交易。'] : []), ...live.reasons, ...(live.connection.error ? [live.connection.error] : [])].filter((item, index, all) => all.indexOf(item) === index) : [];
+  const accountWarnings = live ? [
+    ...(accountStale && live.connection.configured && !cancelAccountVerified ? [live.partial ? '账户数据不完整，保留上次已知数据，暂停交易。' : '账户数据待更新，保留上次已知数据，暂停交易。'] : []),
+    ...live.reasons.map(reason => reason === UNSETTLED_ORDER_REASON && cancelAccountVerified ? '存在待核对订单。可单独撤销已核实的其他活动订单。' : reason),
+    ...(live.connection.error ? [live.connection.error] : []),
+  ].filter((item, index, all) => all.indexOf(item) === index) : [];
   // Every source here blocks or pauses trading (server reasons gate tradingAllowed; alerts carry no severity), so all stay fully visible.
   const alerts = [...accountWarnings, ...extraAlerts.filter(item => !accountWarnings.includes(item))];
   const counts: Partial<Record<CrossexTab, number>> = live ? { positions: live.positions.length, orders: live.orders.filter(order => !orderIsTerminal(order.status)).length } : {};
@@ -266,9 +293,13 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
     <nav aria-label="模块功能">{tabs.map(([id, label, Icon]) => <button key={id} type="button" aria-current={tab === id ? 'page' : undefined} onClick={() => go(id)}><Icon size={15}/>{label}{counts[id] != null && <span className="count" aria-hidden="true">{counts[id]}</span>}</button>)}</nav>
     <div className="header-actions"><span className={'connection-badge ' + (!accountStale && live?.connection.connected ? 'positive' : 'warning')}><i className={'status-dot ' + (!accountStale && live?.connection.connected ? 'live' : '')}/>{!connectionInfo ? '读取连接信息' : !connectionInfo.connection.configured ? '未连接账户' : accountStale ? '待同步' : '账户已连接'}</span><button type="button" className="icon-button" disabled={busy} onClick={() => { if (tab === 'settings') void refreshBootstrap(); else void refresh(true); }} aria-label="刷新页面状态"><RefreshCw size={15}/></button><button type="button" className="primary small" onClick={() => go('settings')}>{connectionInfo?.connection.configured ? '管理账户' : '账户设置'}</button></div>
   </header><div className="crossex-main">
-    {(error || tab !== 'settings' && readError) && <div className="notice error" role="alert"><AlertCircle size={16}/><span>{error || readError}</span>{error && !pendingRequest && <button type="button" onClick={() => setError('')} aria-label="关闭操作提示">×</button>}</div>}
-    {pendingRequest && <div className="notice warning" role="status"><span>存在结果待确认的操作，新的交易暂不可用。请求 {pendingRequest.id}</span><button type="button" disabled={busy} onClick={() => void queryAccount()}>查询最新状态</button></div>}
-    {notice && <div className="notice success" role="status"><span>{notice}</span><button type="button" aria-label="关闭状态提示" onClick={() => setNotice('')}>×</button></div>}
+    {(error || tab !== 'settings' && readError) && <div className="notice error" role="alert"><AlertCircle size={16}/><span>{error || readError}</span>{error && <button type="button" onClick={() => setError('')} aria-label="关闭操作提示">×</button>}</div>}
+    {!requestStorageReadable && <div className="notice warning" role="alert">浏览器无法读取已保存的请求编号。请恢复会话存储后重新读取页面。</div>}
+    {pending && <section aria-label="待核对请求">{pendingRequests.map(request => <div key={`${request.contract ?? 'legacy'}:${request.kind}:${request.id}`} className="notice warning" role="status">
+      <span>{request.kind === 'cancel' ? '撤单' : '委托'}待核对{request.target ? ` · UID ${request.target.accountId} · ${venue(request.target.exchange)} ${request.target.orderId}` : request.orderId ? ` · 订单 ${request.orderId}` : ''}<br/>请求 {request.id}</span>
+      <button type="button" disabled={busy} onClick={() => void queryPending(request)} aria-label={`查询原请求 ${request.id}`}>查询原请求</button>
+    </div>)}</section>}
+    {notice && <div className={'notice ' + (notice.uncertain ? 'warning' : 'success')} role="status"><span>{notice.message}</span><button type="button" aria-label="关闭状态提示" onClick={() => setNotice(null)}>×</button></div>}
     {tab === 'settings' && <SettingsForm config={connectionInfo?.config || null} connection={connectionInfo?.connection ?? null} limits={connectionInfo?.limits ?? null} ready={!!connectionInfo} loading={bootstrapLoading} loadError={bootstrapError} retry={() => void refreshBootstrap()} busy={busy} save={async input => !!await mutate(CROSSEX_SETTINGS_PATH, input)}/>}
     {tab === 'settings' ? null : !state || !live ? <div className="empty panel loading-state"><p>{readError ? '账户状态尚未读取，可重试或先查看账户设置。' : '正在读取 Gate CrossEx 账户状态…'}</p><div className="filters"><button type="button" disabled={busy} onClick={() => void refresh(true)}>重试账户状态</button><button type="button" className="primary" onClick={() => go('settings')}>账户设置</button></div></div> : <>
       <div className="account-identity strip"><div>{alerts.length ? <span className="strip-alert warning"><AlertTriangle size={13}/>{alerts.length} 项提醒</span> : <span className="strip-quiet">无提醒</span>}<i className="strip-sep"/><span className="strip-brand">Gate CrossEx</span><strong>{live.connection.accountId ? 'UID ' + live.connection.accountId : live.connection.connected ? 'UID 未返回' : '账户尚未连接'}</strong><span>Key {live.connection.keySuffix ? '•••• ' + live.connection.keySuffix : '—'}</span><span>{live.connection.positionMode === 'SINGLE' ? '单向持仓' : live.connection.positionMode === 'DUAL' ? '双向持仓' : '持仓模式待查询'}</span><span className={accountStale ? 'warning' : 'positive'}>{liveStatus(accountStatus)}</span><i className="strip-sep"/><span>账户来源 {time(live.asOf)}</span></div><div><button type="button" className="text-button" disabled={busy || !live.connection.configured} onClick={() => void queryAccount()}><RefreshCw size={12}/>{busy ? '处理中…' : '查询账户与订单'}</button></div></div>
@@ -277,12 +308,12 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
       {tab === 'positions' && <><AccountOverview live={live} stale={accountStale}/><PortfolioPanel positionFundingRates={state.positionFundingRates} now={now} fundingOpportunities={state.fundingOpportunities || []} marketStale={marketStale} live={{ ...live, stale: accountStale }} instruments={instruments.items} disabled={tradingDisabled || !!preview} preview={previewOrder} previewError={error} budget={state.config.notionalPerLeg} entryPaused={!!state.config.entryPaused} capacityContext={capacityContext!} catalogError={instruments.error} close={positions => previewOrder({ kind: 'close', positions })}/></>}
       {tab === 'trade' && <TradingTerminal instruments={instruments.items} catalogError={instruments.error} live={live} budget={state.config.notionalPerLeg} active={hub.readActive} background={hub.background} disabled={openingDisabled} preview={previewOrder} capacityContext={capacityContext!}/>}
       {tab === 'hedge' && <ManualHedgePanel key={initial.importId ?? 'manual'} initial={initial} opportunities={state.opportunities || []} readNow={() => serverClock.current.now()} clearPreview={clearHedgePreview} instruments={instruments.items} catalogError={instruments.error} live={live} budget={state.config.notionalPerLeg} slippageBps={state.config.slippageBps} fx={state.fx} active={hub.readActive} background={hub.background} disabled={openingDisabled} fundingOpportunities={state.fundingOpportunities || []} now={now} monitorStale={marketStale} preview={previewOrder} capacityContext={capacityContext!}/>}
-      {tab === 'orders' && <><HistoryPanel live={live} disabled={tradingDisabled} querying={busy} query={() => void queryAccount()} cancel={setCancelOrder}/></>}
+      {tab === 'orders' && <HistoryPanel live={live} mayCancel={mayCancelOrder} querying={busy} query={() => void queryAccount()} cancel={order => { if (mayCancelOrder(order)) reviewCancel(selectCancelOrder(live, order)); }}/>}
 
     </>}
     <footer className="app-footer"><span><i className="status-dot"/>手动实盘 · 北京时间 · 2 秒状态刷新</span><span><a href="https://github.com/hxx344/trading-platform" target="_blank" rel="noreferrer">源代码</a><b>·</b><a href="https://github.com/your-quantguy/gate-crossex" target="_blank" rel="noreferrer">参考 your-quantguy/gate-crossex</a><b>·</b><a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer">AGPL-3.0-only</a></span></footer>
   </div>
   {preview && <TradeReview key={preview.id} preview={preview} now={now} busy={busy} disabled={positionPreviewInvalid || (preview.legs.some(leg => !leg.reduceOnly) ? openingDisabled : tradingDisabled)} invalidReason={positionPreviewInvalid ? '持仓数量、方向或账户已变化，请关闭并重新预览。' : undefined} error={error} rejected={confirmRejected} close={closePreview} confirm={() => void confirmOrder()} repreview={live && String(live.connection.version) === String(preview.connectionVersion) ? () => void repreviewOrder() : undefined}/>}
-  {cancelOrder && <CancelReview order={cancelOrder} busy={busy} disabled={tradingDisabled} close={() => setCancelOrder(null)} confirm={() => void confirmCancel()}/>}
+  {cancelSelection && <CancelReview order={cancelSelection.order} target={cancelSelection.target} busy={busy} valid={cancelSelectionValid} close={() => reviewCancel(null)} confirm={() => void confirmCancel()}/>}
   </div></div>;
 }

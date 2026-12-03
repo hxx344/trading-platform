@@ -202,7 +202,7 @@ async function replayVenue(t: TestContext, exchange: 'bybit' | 'gate', symbols: 
   t.after(() => monitor.close?.());
   const legacy = new Map<string, PerpetualQuote>();
   monitor.stream('monitor.perpetual.quotes', null, event => {
-    const frame = event as FeedEvent;
+    const frame = JSON.parse(JSON.stringify(event)) as FeedEvent;
     if (frame.type === 'quotes') for (const row of frame.quotes) legacy.set(row.symbol, row);
   }, new AbortController().signal);
   await waitFor(() => sockets.at(-1)?.readyState === 1);
@@ -341,6 +341,42 @@ test('Bybit 较早的明确 WS 周期独立于较新 REST 费率，配对后才�
   replay.receive(bybitPacket('delta', NOW + 1_500, { fundingRate: '0.0004' }), NOW + 1_500);
   replay.receive(bybitPacket('delta', NOW + 1_100, { fundingIntervalHour: '4' }));
   assert.deepEqual(replay.rank().rows.map(row => [row.intervalHours, row.rate8h, row.sourceAt]), [[1, 0.0032, NOW + 1_500]]);
+});
+
+test('Bybit 拒绝迟到 REST 的同源周期冲突，只有等时同值能确认配对', async t => {
+  const replay = await replayVenue(t, 'bybit', ['AUSDT', 'BUSDT'], { rest: () => ({
+    time: NOW + 1_000, result: { list: [
+      { symbol: 'AUSDT', fundingIntervalHour: '8', fundingRate: '0.0008' },
+      { symbol: 'BUSDT', fundingIntervalHour: '8', fundingRate: '0.0008', bid1Price: '99', bid1Size: '1' },
+    ] },
+  }) });
+  const currentRows = () => replay.rank().rows.map(row => [row.symbol, row.intervalHours, row.rate8h]);
+  const legacyFunding = (symbol: string) => {
+    const row = replay.legacy.get(symbol);
+    return [row?.fundingIntervalHours, row?.fundingRate];
+  };
+  for (const symbol of ['AUSDT', 'BUSDT']) replay.receive(bybitPacket('snapshot', NOW + 1_000,
+    { fundingIntervalHour: '1' }, symbol), NOW + 1_000);
+  replay.receive(bybitPacket('delta', NOW + 1_001, { fundingRate: '0.0002' }), NOW + 1_001);
+  assert.deepEqual(currentRows(), [['AUSDT', 1, 0.0016]]);
+  await waitFor(() => replay.legacy.get('BUSDT')?.bid === 99);
+  assert.deepEqual(legacyFunding('AUSDT'), [1, 0.0002]);
+  assert.deepEqual(legacyFunding('BUSDT'), [1, null]);
+
+  replay.receive(bybitPacket('delta', NOW + 1_002, { fundingRate: '0.0003' }), NOW + 1_002);
+  assert.deepEqual(currentRows(), [['AUSDT', 1, 0.0024]]);
+  assert.deepEqual(legacyFunding('AUSDT'), [1, 0.0003]);
+  replay.receive({ ...bybitPacket('delta', NOW + 1_003, { fundingIntervalHour: '4', fundingRate: '0.009' }), ts: undefined }, NOW + 1_003);
+  assert.deepEqual(currentRows(), [['AUSDT', 1, 0.0024]]);
+
+  replay.receive(bybitPacket('delta', NOW + 1_003, { fundingRate: '0.0004' }, 'BUSDT'));
+  replay.receive(bybitPacket('delta', NOW + 1_003, { fundingIntervalHour: '2' }, 'BUSDT'));
+  replay.receive(bybitPacket('delta', NOW + 1_003, { fundingIntervalHour: '3', fundingRate: '0.0004' }, 'BUSDT'));
+  assert.deepEqual(legacyFunding('BUSDT'), [2, null]);
+  assert.deepEqual(currentRows(), [['AUSDT', 1, 0.0024]]);
+  replay.receive(bybitPacket('delta', NOW + 1_003, { fundingIntervalHour: '2', fundingRate: '0.0004' }, 'BUSDT'));
+  assert.deepEqual(legacyFunding('BUSDT'), [2, 0.0004]);
+  assert.deepEqual(currentRows(), [['AUSDT', 1, 0.0024], ['BUSDT', 2, 0.0016]]);
 });
 
 test('Gate 资金费采用每条 ticker 的毫秒或微秒时刻，过期行不会被新封包续期', async t => {

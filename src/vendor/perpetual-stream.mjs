@@ -133,15 +133,20 @@ function mergeBybitFunding(quote, update, catalogHours, source, time, stamp) {
   const previous = quote[fundingSources];
   const hours = update.fundingIntervalHours, rate = update.fundingRate;
   const tickerTime = previous?.bybitTickerIntervalAt;
-  const takesTicker = Number.isFinite(hours) && hours > 0 && time >= (tickerTime ?? -Infinity);
+  const reportsTicker = Number.isFinite(hours) && hours > 0;
+  const takesTicker = reportsTicker && (tickerTime === undefined || (source !== null && source > tickerTime));
+  // Keep the accepted period and rate pairing when a conflicting period lacks a newer venue time.
+  if (reportsTicker && !takesTicker && hours !== quote.fundingIntervalHours) return false;
   const validRate = rate === null || Number.isFinite(rate);
   const rateTime = previous?.fundingRate ?? quote.fundingAt ?? -Infinity;
   const takesRate = validRate && time > rateTime && time >= (tickerTime ?? -Infinity);
   // A co-reported ticker period can pair with the last accepted rate at the
   // same venue time. Replaying the rate alone supplies no new pairing evidence.
-  const confirmsRate = takesTicker && source !== null && source === previous?.fundingRate
+  const confirmsTicker = takesTicker || (reportsTicker && source !== null && source === tickerTime);
+  const confirmsRate = confirmsTicker && source !== null && source === previous?.fundingRate
     && rate !== null && rate === previous?.bybitRate;
-  if (!takesTicker && !takesRate) return false;
+  const restoresRate = confirmsRate && quote.fundingRate === null;
+  if (!takesTicker && !takesRate && !restoresRate) return false;
 
   const evidence = quote[fundingSources] = { ...previous };
   if (takesTicker) {
@@ -159,7 +164,7 @@ function mergeBybitFunding(quote, update, catalogHours, source, time, stamp) {
     evidence.fundingRate = source;
     evidence.bybitRate = rate;
   }
-  if (takesRate || confirmsRate) quote.fundingRate = rate;
+  if (takesRate || restoresRate) quote.fundingRate = rate;
   return true;
 }
 

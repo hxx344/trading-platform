@@ -370,6 +370,11 @@ export function createPerpetualFeed({
     online: (exchange: string) => [...connections].some(item => item.exchange === exchange && item.socket?.readyState === 1),
     quote: (exchange: string, symbol: string) => quotes.get(`${exchange}:${symbol}`),
     market: (exchange: string, symbol: string) => states.get(exchange)?.markets?.get(symbol),
+    /** Committed public funding quotes from online venues, matching the monitor's live feed. */
+    liveFundingQuotes(): PerpetualQuote[] {
+      const online = new Set([...connections].filter(item => item.socket?.readyState === 1).map(item => item.exchange));
+      return [...quotes.values()].filter(quote => online.has(quote.exchange));
+    },
     fundingView() {
       const open = [...connections].filter(item => item.socket?.readyState === 1);
       const online = new Set(open.map(item => item.exchange));

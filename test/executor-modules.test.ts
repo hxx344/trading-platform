@@ -490,6 +490,37 @@ test('模块装配失败会关闭资金费组合库，同目录可以重试并�
   assert.equal(closed, refused + 1, '成功重启后的正常停服只关闭一次');
 });
 
+test('观察绑定校验失败会关闭主库并等待已启动模块释放账户，同目录可重启', { timeout: 15_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-observer-binding-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const startService = await loadService('observer-binding-failure');
+  const options = serviceOptions(dir, { options: { accountId: '123456', limits: { maxRiskUsd: 500, maxMarginUsd: 1000 } } });
+  const close = DatabaseSync.prototype.close;
+  let mainClosed = 0, newsStarts = 0;
+  t.mock.method(DatabaseSync.prototype, 'close', function (this: DatabaseSync): void {
+    const location = this.location();
+    close.call(this);
+    if (location && basename(location) === DATABASE_FILES.mainnet) mainClosed++;
+  });
+  const withNews = { ...options, news: {
+    fetchImpl: async () => new Response('{"items":[]}'),
+    connect() {
+      newsStarts++;
+      return { addEventListener() {}, send() {}, close() {} };
+    },
+  } };
+  await assert.rejects(startService(withNews), /executor\/news 缺少必需能力：flash/);
+  assert.equal(mainClosed, 1);
+  assert.equal(newsStarts, 0, '声明校验失败不启动观察循环');
+  const run = await startService(withNews);
+  try {
+    const { link, cookie } = await serviceLogin(dir);
+    assert.equal((await fetch(new URL('/api/news', link), { headers: { cookie } })).status, 200);
+    assert.equal(newsStarts, 1);
+  } finally { await run.shutdown(); await run.done; }
+  assert.equal(mainClosed, 2);
+});
+
 function serviceOptions(dir: string, raw: Record<string, unknown> = {}, marketSocketPath?: string) {
   // Start with an initialized directory. Fresh directory fsync and account locks are Linux-only.
   mkdirSync(dir, { recursive: true });
@@ -512,7 +543,7 @@ async function serviceLogin(dir: string) {
 }
 
 /** Run the actual service entry with test-only substitutes for its direct dependencies. */
-async function loadService(scenario?: 'registration-failure' | 'asset-ondo-projection'): Promise<typeof import('../src/service/main.ts')['startService']> {
+async function loadService(scenario?: 'registration-failure' | 'observer-binding-failure' | 'asset-ondo-projection'): Promise<typeof import('../src/service/main.ts')['startService']> {
   const entry = new URL('../src/service/main.ts', import.meta.url);
   if (scenario) entry.searchParams.set('test', scenario);
   const substitutes = new Map<string, string>();
@@ -543,6 +574,31 @@ async function loadService(scenario?: 'registration-failure' | 'asset-ondo-proje
           default: return assemble(manifest, expectedKeys);
         }
       }`);
+  }
+  if (scenario === 'observer-binding-failure') {
+    const observer = new URL('./observer-modules.ts', entry).href;
+    const capabilities = new URL('../market/observer-capabilities.ts', entry).href;
+    substitutes.set('./observer-modules.ts', [
+      'import { prepareObserverModules as prepare } from ' + JSON.stringify(observer) + ';',
+      'import { bindObserverCapabilities, observerDescriptors } from ' + JSON.stringify(capabilities) + ';',
+      'let reject = true;',
+      'export function prepareObserverModules(options) {',
+      '  const prepared = prepare(options);',
+      '  if (reject) { reject = false; bindObserverCapabilities("executor", observerDescriptors.newsExecutor, {}); }',
+      '  return prepared;',
+      '}',
+    ].join('\n'));
+    const optionSource = new URL('./options.ts', entry).href;
+    substitutes.set('./options.ts', [
+      'export * from ' + JSON.stringify(optionSource) + ';',
+      'import { setTimeout as pause } from "node:timers/promises";',
+      'let locked = false;',
+      'export function createOptionsSupervisor() { return {',
+      '  async start() { if (locked) throw Error("前次启动的期权账户仍被占用"); locked = true; },',
+      '  running: () => false, views: () => undefined, abort() {}, async loop() {},',
+      '  async stop() { await pause(30); locked = false; },',
+      '}; }',
+    ].join('\n'));
   }
   if (scenario === 'asset-ondo-projection') {
     const asset = new URL('../asset/module.ts', entry).href, ondo = new URL('../ondo/module.ts', entry).href;
@@ -608,11 +664,13 @@ for (const enabled of [true, false]) {
         },
       },
     });
-    const runCapability = enabled ? 'required' : 'absent';
+    const lifecycle = enabled ? 'required' : 'absent';
     const modules = assembleExecutorModules({
-      news: declareExecutorModule({ http: 'news', configKey: 'news', switchKey: 'news', shell: 'news', run: runCapability }, observers.modules.news),
+      news: declareExecutorModule({
+        http: 'news', configKey: 'news', switchKey: 'news', shell: 'news', run: lifecycle, beginStop: lifecycle,
+      }, observers.modules.news),
       varScreener: declareExecutorModule({
-        http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener', run: runCapability,
+        http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener', run: lifecycle, beginStop: lifecycle,
       }, observers.modules.varScreener),
     });
     const run = runExecutor({

@@ -366,9 +366,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let ondo: OndoModule | undefined;
   const releaseOil = () => {
     oil?.locks.release();
-    void stopOptions();
-    void stopCrossex();
-    void ondo?.close();
+    return Promise.allSettled([stopOptions(), stopCrossex(), ondo?.close()]);
   };
   try {
     crossex = config.crossex ? createCrossexSupervisor(config.crossex, secrets.gate, dir, {
@@ -380,13 +378,20 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let store: ReturnType<typeof openStore>;
   try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
-  const { modules: observers, varDirectory } = prepareObserverModules({
-    config, dir, news: newsOptions, varScreener: varScreenerOptions,
-    externalFunding: () => {
-      const source = monitor?.perpetual;
-      return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
-    },
-  });
+  let observation: ReturnType<typeof prepareObserverModules>;
+  try {
+    observation = prepareObserverModules({
+      config, dir, marketClient, news: newsOptions, varScreener: varScreenerOptions,
+      externalFunding: () => {
+        const source = monitor?.perpetual;
+        return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
+      },
+    });
+  } catch (error) {
+    try { store.close(); } finally { await releaseOil(); }
+    throw error;
+  }
+  const { modules: observers, varDirectory } = observation;
   let executorRef: Executor | null = null;
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();
@@ -574,7 +579,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     executor.close();
     store.close();
     locks.release();
-    releaseOil();
+    return releaseOil();
   };
   try {
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only
@@ -584,7 +589,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     if (crash) clearCrashRecord(dir);
     notifier.notify(`【服务启动】ASTER 保证金平衡与 ADL：配置 ${config.pairs.length} 个配对，已启用 ${enabled} 个${oilText}`, 'service-lifecycle');
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
-  } catch (error) { closeBeforeRuntime(); throw error; }
+  } catch (error) { await closeBeforeRuntime(); throw error; }
   notifierRef = notifier;
   // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
@@ -650,6 +655,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
     );
     const when = (active: unknown) => active ? 'required' : 'absent';
+    const newsLifecycle = when(config.news !== false && newsOptions);
+    const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
     const moduleManifest = {
       oil: declareExecutorModule(
         { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
@@ -712,11 +719,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         http: 'ondo', configKey: 'ondo', switchKey: 'ondo', shell: 'ondo', run: when(config.ondo), busy: when(config.ondo),
       }, ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers })),
       news: declareExecutorModule({
-        http: 'news', configKey: 'news', switchKey: 'news', shell: 'news', run: when(config.news !== false && newsOptions),
+        http: 'news', configKey: 'news', switchKey: 'news', shell: 'news',
+        run: newsLifecycle, beginStop: newsLifecycle,
       }, observers.news),
       varScreener: declareExecutorModule({
         http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener',
-        run: when(config.varScreener !== false && varScreenerOptions),
+        run: varScreenerLifecycle, beginStop: varScreenerLifecycle,
       }, observers.varScreener),
       dex: declareExecutorModule({ http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(dexSocketPath) },
         dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close })),
@@ -732,7 +740,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   }
   catch (error) {
     fundingbook.close();
-    try { asterUnwind.close(); } finally { closeBeforeRuntime(); }
+    try { asterUnwind.close(); } finally { await closeBeforeRuntime(); }
     throw error;
   }
   return runExecutor({

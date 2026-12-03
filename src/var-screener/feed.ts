@@ -13,7 +13,10 @@ import {
   listingLookupKey,
   type ExternalFundingSource,
 } from './external-funding.ts';
+import { MAX_STATS_RETRY_MS } from './cooldown.ts';
 import { VarScreenerHistory } from './history.ts';
+
+export { MAX_STATS_RETRY_MS } from './cooldown.ts';
 import {
   MAX_WATCH_SYMBOLS,
   QUOTE_STALE_MS,
@@ -72,12 +75,12 @@ export interface VarScreenerFeed {
   cryptoBases(): string[];
   /** null until this instance has a public stats snapshot; the caller labels its built-in fallback. */
   nativeBases(): string[] | null;
+  directory(): { fetchedAt: number; bases: readonly string[]; rows: VarListingDetail[] } | null;
   close(): void;
 }
 
 export const STATS_POLL_MS = 30_000;
 export const STATS_TIMEOUT_MS = 10_000;
-export const MAX_STATS_RETRY_MS = 120_000;
 export const WS_OPEN_TIMEOUT_MS = 15_000;
 export const PRICES_OPEN_TIMEOUT_MS = 10_000;
 export const PRICES_SILENT_MS = 20_000;
@@ -179,6 +182,8 @@ export function createVarScreenerFeed({
   const history = new VarScreenerHistory();
   let snapshot: VarStatsSnapshot | null = null;
   let quotesBySymbol = new Map<string, VarListingQuotes>();
+  const listingsByBase = new Map<string, VarStatsListing>();
+  let directoryBases: string[] | null = null;
   let restAt: number | null = null;
   let cooldownUntil = cooldown?.until ?? 0;
   let restError: string | null = cooldownUntil > now() ? 'Var 统计接口限流（429），等待重试' : null;
@@ -702,10 +707,13 @@ export function createVarScreenerFeed({
       const { snapshot: parsed, quotesBySymbol: parsedQuotes } = parseVarStatsWithQuotes(raw, now());
       snapshot = parsed;
       quotesBySymbol = parsedQuotes;
+      listingsByBase.clear();
+      directoryBases = null;
       restAt = parsed.fetchedAt;
       restError = null;
       history.record(parsed.listings, parsed.fetchedAt);
       for (const item of parsed.listings) {
+        if (listingsByBase.get(item.symbol)?.contractType !== 'perpetual') listingsByBase.set(item.symbol, item);
         if (priceEntries.has(item.symbol)) getOrCreateEntry(item);
       }
       if (pricesWs.active) syncPriceSubscriptions();
@@ -751,6 +759,42 @@ export function createVarScreenerFeed({
       };
     }
     return { state: 'pending', markPrice: null, indexPrice: null, at: null, receivedAt: null, driftBps: null };
+  }
+
+  function listingDetail(listing: VarStatsListing, fetchedAt: number, currentNow: number, watched: boolean): VarListingDetail {
+    const confirmedKey = priceEntries.get(listing.symbol)?.confirmedKey ?? null;
+    const confirmedRwaKind = confirmedKey?.startsWith('P-RWA/EQY-') ? 'equity'
+      : confirmedKey?.startsWith('P-RWA/ETF-') ? 'etf'
+      : null;
+    return {
+      listing,
+      quotes: quotesBySymbol.get(listing.symbol) ?? null,
+      marketStatus: marketStatuses.get(listing.symbol) ?? 'unknown',
+      livePrice: buildPriceView(listing, currentNow, watched),
+      confirmedRwaKind,
+      fetchedAt,
+    };
+  }
+
+  function getNativeBases(): string[] | null {
+    if (!snapshot) return null;
+    if (directoryBases) return directoryBases;
+    const coreOrder = new Map<string, number>(NATIVE_BASES.map((base, idx) => [base, idx]));
+    const out = new Set<string>(NATIVE_BASES);
+    const dynamic: { symbol: string; vol: number }[] = [];
+    for (const item of snapshot.listings) {
+      if (out.has(item.symbol)) continue;
+      if (item.contractType !== 'perpetual') continue;
+      const isCrypto = item.category === 'crypto';
+      const isVerifiedEquity = (item.category === 'equity' || item.category === 'etf') && knownEquityTickerOf(item.symbol) === item.symbol;
+      if (!isCrypto && !isVerifiedEquity) continue;
+      if (item.symbol.length > 16 || !isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
+      out.add(item.symbol);
+      dynamic.push({ symbol: item.symbol, vol: item.volume24hUsd ?? 0 });
+    }
+    dynamic.sort((a, b) => b.vol - a.vol || a.symbol.localeCompare(b.symbol));
+    const core = [...NATIVE_BASES].sort((a, b) => (coreOrder.get(a) ?? 999) - (coreOrder.get(b) ?? 999));
+    return directoryBases = [...core, ...dynamic.map(item => item.symbol)];
   }
 
   openStatusSocket();
@@ -859,28 +903,8 @@ export function createVarScreenerFeed({
     },
 
     listingDetail(base: string): VarListingDetail | null {
-      const target = base.trim().toUpperCase();
-      if (!target || !snapshot) return null;
-      let matched: VarStatsListing | null = null;
-      for (const item of snapshot.listings) {
-        if (item.symbol !== target) continue;
-        matched = item;
-        if (item.contractType === 'perpetual') break;
-      }
-      if (!matched) return null;
-      const watchedSet = new Set(watchingSymbols);
-      const confirmedKey = priceEntries.get(matched.symbol)?.confirmedKey ?? null;
-      const confirmedRwaKind = confirmedKey?.startsWith('P-RWA/EQY-') ? 'equity'
-        : confirmedKey?.startsWith('P-RWA/ETF-') ? 'etf'
-        : null;
-      return {
-        listing: matched,
-        quotes: quotesBySymbol.get(matched.symbol) ?? null,
-        marketStatus: marketStatuses.get(matched.symbol) ?? 'unknown',
-        livePrice: buildPriceView(matched, now(), watchedSet.has(matched.symbol)),
-        confirmedRwaKind,
-        fetchedAt: snapshot.fetchedAt,
-      };
+      const matched = listingsByBase.get(base.trim().toUpperCase());
+      return matched && snapshot ? listingDetail(matched, snapshot.fetchedAt, now(), watchingSymbols.includes(matched.symbol)) : null;
     },
 
     cryptoBases(): string[] {
@@ -900,23 +924,16 @@ export function createVarScreenerFeed({
     },
 
     nativeBases(): string[] | null {
-      if (!snapshot) return null;
-      const coreOrder = new Map<string, number>(NATIVE_BASES.map((base, idx) => [base, idx]));
-      const out = new Set<string>(NATIVE_BASES);
-      const dynamic: { symbol: string; vol: number }[] = [];
-      for (const item of snapshot.listings) {
-        if (out.has(item.symbol)) continue;
-        if (item.contractType !== 'perpetual') continue;
-        const isCrypto = item.category === 'crypto';
-        const isVerifiedEquity = (item.category === 'equity' || item.category === 'etf') && knownEquityTickerOf(item.symbol) === item.symbol;
-        if (!isCrypto && !isVerifiedEquity) continue;
-        if (item.symbol.length > 16 || !isDynamicNativeSymbol(`${item.symbol}USDT`)) continue;
-        out.add(item.symbol);
-        dynamic.push({ symbol: item.symbol, vol: item.volume24hUsd ?? 0 });
-      }
-      dynamic.sort((a, b) => b.vol - a.vol || a.symbol.localeCompare(b.symbol));
-      const core = [...NATIVE_BASES].sort((a, b) => (coreOrder.get(a) ?? 999) - (coreOrder.get(b) ?? 999));
-      return [...core, ...dynamic.map(item => item.symbol)];
+      const bases = getNativeBases();
+      return bases && [...bases];
+    },
+
+    directory() {
+      const bases = getNativeBases();
+      if (!bases || !snapshot) return null;
+      const { fetchedAt } = snapshot, currentNow = now(), watching = new Set(watchingSymbols);
+      const rows = Array.from(listingsByBase.values(), listing => listingDetail(listing, fetchedAt, currentNow, watching.has(listing.symbol)));
+      return { fetchedAt, bases, rows };
     },
 
     close(): void {

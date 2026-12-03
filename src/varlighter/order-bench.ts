@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { anySignal } from '../any-signal.mjs';
+import { isOrderBenchRequestId } from '../dex/order-bench-receipt.ts';
 import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
 import { floatToWire } from './hyperliquid.ts';
@@ -50,7 +51,6 @@ const BASELINE_TIMEOUT_MS = 8_000;
 const MAX_CONSECUTIVE_REJECTED = 3;
 const MAX_ALERTS = 20;
 const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
-const REQUEST_ID_RE = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const receiptKey = (requestId: string) => `orderBenchReceipt:${requestId}`;
 const MAX_CLIENT_ID = 2 ** 48 - 1;
 const benchId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > BENCH_CLIENT_ID_BASE && value <= MAX_CLIENT_ID;
@@ -124,7 +124,7 @@ function fail(status: number, code: string, message: string): never {
 }
 
 function readRequestId(value: unknown): string {
-  if (typeof value !== 'string' || !REQUEST_ID_RE.test(value)) fail(400, 'invalid_request_id', '下单测速请求编号无效');
+  if (!isOrderBenchRequestId(value)) fail(400, 'invalid_request_id', '下单测速请求编号无效');
   return value.toLowerCase();
 }
 
@@ -931,7 +931,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       probes: [],
     };
     const acceptance = requestId && fingerprint ? { runId, acceptedAt: t, fingerprint } : null;
-    if (acceptance) durable(receiptKey(requestId!), acceptance, t);
+    if (requestId && acceptance) durable(receiptKey(requestId), acceptance, t);
     const runStop = new AbortController();
     const shutdownStop = new AbortController();
     const onParentAbort = () => {

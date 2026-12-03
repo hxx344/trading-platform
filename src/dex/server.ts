@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { missingOrderBenchStartReceipt } from './order-bench-receipt.ts';
 import { DEX_INPUT_LIMIT, DEX_INSTANCE_HEADER, DEX_OUTPUT_LIMIT, DEX_PAGE_PATH, DEX_PATH, DEX_PROTOCOL, DexError,
   type DexAccountsState, type DexCrashView, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 
@@ -88,7 +89,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     if (page.method === 'GET') return json(res, 200, await handlers.page(page));
     try {
       const answer = await handlers.page(page);
-      if (answer.status === 500) { res.destroy(); return; }
+      if (answer.status === 500 || missingOrderBenchStartReceipt(page, answer)) { res.destroy(); return; }
       return json(res, 200, answer);
     } catch {
       // Once dispatched, a failed write or reply cannot prove rejection to an older executor either.

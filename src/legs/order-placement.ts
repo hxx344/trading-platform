@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { reject, type AccountBinding, type Venue } from '../contracts.ts';
 import { strategyRequestOf, type ChaseConnector, type ChaseRequest, type OrderRequest, type VenueConnector } from '../connector.ts';
-import type { Job, Operation, PlannedLeg } from '../executor.ts';
+import type { Job, Operation, PlannedLeg } from './executor.ts';
 import type { Store } from '../store.ts';
 
 function placementRequest(

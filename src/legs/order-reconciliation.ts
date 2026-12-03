@@ -3,7 +3,7 @@ import {
   OrderOwnerConflict, parseOrderReport, parseStrategyReport,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyIdentity, type StrategyReport, type VenueConnector,
 } from '../connector.ts';
-import type { Operation, PlannedLeg } from '../executor.ts';
+import type { Operation, PlannedLeg } from './executor.ts';
 
 export const isStrategy = (op: Operation): boolean => op.kind === 'strategy';
 export const ackHint = (op: Operation): string => op.ackStrategyId ? `；交易所曾回报策略编号 ${op.ackStrategyId}，核对后可认领` : '';

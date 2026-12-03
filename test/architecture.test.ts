@@ -15,7 +15,7 @@ const foundation = new Set([
   'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts', 'src/until-aborted.ts',
 ]);
 const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts', 'src/native-contracts.ts']);
-const execution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
+const execution = new Set(['src/legs/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
 
 function layer(file: string): number {
   if (foundation.has(file) || file.startsWith('src/core/')) return 0;
@@ -46,6 +46,18 @@ test('架构基线：既有循环的具体文件边，含旧循环内的新增�
 test('架构基线：基础设施、交易所接入和通用执行代码的运行时依赖方向', () => {
   for (const file of [...foundation, ...contracts, ...execution]) assert.ok(source.has(file), '更新已迁移文件的层级：' + file);
   checkBaseline(upwardEdges(runtime), []);
+});
+
+test('执行器装配入口为生产、模拟和 canary 提供同一套业务政策', () => {
+  assert.equal(layer('src/legs/executor.ts'), 2);
+  assert.equal(layer('src/executor.ts'), 3);
+  checkBaseline(runtime.get('src/executor.ts')!, [
+    'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/oil/execution-policy.ts',
+    'src/hynix/execution-policy.ts', 'src/goldoil/held.ts',
+  ]);
+  for (const entry of ['src/service/main.ts', 'src/main.ts', 'src/live/canary.ts']) {
+    assert.ok(runtime.get(entry)?.has('src/executor.ts'), entry);
+  }
 });
 
 test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {

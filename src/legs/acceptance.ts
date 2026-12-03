@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { reject, VENUE_NAMES, type Action, type Confirm, type PairIntent, type Venue } from '../contracts.ts';
-import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from '../executor.ts';
+import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from './executor.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
 import type { Store } from '../store.ts';
 

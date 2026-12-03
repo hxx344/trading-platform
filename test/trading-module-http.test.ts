@@ -39,7 +39,7 @@ async function withTradingHttp(mount: (executor: ReturnType<typeof createHarness
       } };
     },
   };
-  const server = createExecutorServer({ executor: h.ex, accessToken: 'trading-http-test-access', session: SESSION, readTokens, views: { moduleHttp } });
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'trading-http-test-access', session: SESSION, readTokens, moduleHttp });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
   try { await run(`http://127.0.0.1:${port}${testPrefix}`, `${sessionCookieName(port)}=${SESSION}`, readToken); }

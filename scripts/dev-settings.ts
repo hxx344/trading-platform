@@ -12,6 +12,7 @@ import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { parseImportBody, type ImportResult } from '../src/service/import-handoff.ts';
 import { guardModuleSwitch } from '../src/service/module-guard.ts';
@@ -46,7 +47,7 @@ const submit = (body: unknown): { id: string; at: number } => {
 
 const run = runExecutor({
   executor, store, dir, port, app, passes: [],
-  views: { status: () => ({ modules: moduleStates(config) }) },
+  ...demoHttp(executor, { views: { status: () => ({ modules: moduleStates(config) }) } }),
   imports: { submit, latest: () => result },
   startedMessage: `设置页预览（模块开关，替身导入助手）已启动，数据目录 ${dir}`,
 });

@@ -11,6 +11,8 @@ import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { dexHttp } from '../src/dex/http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { startDex } from '../src/dex/main.ts';
 import { createDexClient } from '../src/dex/ipc.ts';
@@ -1125,7 +1127,7 @@ const executor = createExecutor({ store, connectors: [binance, bybit], transfers
 if (!executor.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor, store, dir, port, app, passes: [],
-  views: { varlighter: { page: request => client.page(request) } },
+  ...demoHttp(executor, { modules: [dexHttp({ page: request => client.page(request) })], flags: { varlighter: true } }),
   startedMessage: `DEX 价差预览（替身行情）已启动，数据目录 ${dir}`,
   background: () => [],
 });

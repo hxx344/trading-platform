@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { exactKeys } from './contracts.ts';
-import type { ImportChannel, ServiceViews } from './http.ts';
+import type { ImportChannel, ExecutorViews } from './http.ts';
 import { CONTROL_HEADER, LEGACY_UPDATE_HEADER, readJson, type controlRoute } from './http-public.ts';
 import { readTokenUpdateView } from './read-token.ts';
 import type { UpdateView } from './service/update-types.ts';
@@ -20,7 +20,7 @@ export async function serveSettingsRoute({
   request: IncomingMessage;
   response: ServerResponse;
   imports: ImportChannel | undefined;
-  update: ServiceViews['update'];
+  update: ExecutorViews['update'];
   privateSocket: boolean;
   token: boolean;
   send: (response: ServerResponse, status: number, body: unknown, headers?: Record<string, string>) => void;

@@ -13,6 +13,8 @@ import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { mevHttp } from '../src/mev/http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { DEFAULT_MIDDLE_TOKENS, FACTORIES, KIND_AERO_V2, KIND_V2, USDC, WETH, type FactoryInfo, type TokenInfo } from '../src/mev/chain.ts';
 import { addressOf } from '../src/mev/codec.ts';
@@ -107,7 +109,7 @@ const service = createExecutor({ store, connectors: [binance, bybit], transfers:
 if (!service.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor: service, store, dir, port, app, passes: [],
-  views: { mev: mev.views },
+  ...demoHttp(service, { modules: [mevHttp(mev.views)], flags: { mev: true } }),
   startedMessage: `MEV 套利预览（替身节点）已启动，数据目录 ${dir}`,
   background: context => [mev.loop(context)],
 });

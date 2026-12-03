@@ -12,6 +12,8 @@ import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { crossexHttp } from '../src/crossex/module-http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import type { CrossexViews } from '../src/service/crossex.ts';
 import { INTERVALS, terminalBlockSpan } from '../src/vendor/crossex/terminal-intervals.ts';
@@ -146,7 +148,7 @@ const store = openStore(join(dir, 'executor.sqlite'));
 const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
 const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
-const run = runExecutor({ executor, store, dir, port, app, passes: [], views: { crossex }, startedMessage: `CrossEx 页面预览（替身数据，不下单）已启动，数据目录 ${dir}` });
+const run = runExecutor({ executor, store, dir, port, app, passes: [], ...demoHttp(executor, { modules: [crossexHttp(crossex)], flags: { crossex: true } }), startedMessage: `CrossEx 页面预览（替身数据，不下单）已启动，数据目录 ${dir}` });
 let link = '';
 for (let i = 0; i < 100 && !link; i++) {
   try { link = readFileSync(join(dir, 'access-url'), 'utf8').trim().split('\n').at(-1)!; }

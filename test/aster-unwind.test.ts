@@ -11,7 +11,7 @@ import { createAsterUnwind } from '../src/aster/unwind.ts';
 import { openUnwindStore } from '../src/aster/unwind-store.ts';
 import type { SocketLike } from '../src/service/stream.ts';
 import { createExecutor, type Executor } from '../src/executor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { openStore } from '../src/store.ts';
 import { add, cmp, sub } from '../src/decimal.ts';

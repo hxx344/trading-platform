@@ -11,10 +11,10 @@ import { ALERT_TEXT_MAX, QUEUE_RETRY_MS, TEST_INTERVAL_MS, createAlertService, c
 import { createMonitorStore, type MonitorStore } from '../src/monitor/store.ts';
 import { createNotifier } from '../src/service/feishu.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
-import { monitorStatus, monitorViews, openMonitor, stopMonitor } from '../src/service/monitor.ts';
+import { closeMonitor, monitorStatus, monitorViews, openMonitor, stopMonitor } from '../src/service/monitor.ts';
 import { applyAlertGrid, gridDefaults } from '../web/src/alert-grid.ts';
 import { ALERT_MARKETS, alertView, alertViewFor, historyText, newRule } from '../web/src/monitor-alerts.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues } from './monitor-fake.ts';
 
@@ -381,6 +381,7 @@ test('接口：读取、保存（409 / 400）、测试消息；须带页面请�
     await new Promise(resolve => server.close(resolve));
     h.dispose();
     stopMonitor(runtime);
+    closeMonitor(runtime);
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -17,7 +17,7 @@ import type { PositioningFetch } from '../src/vendor/perpetual-positioning.mjs';
 import type { PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { closeMonitor, monitorViews, openMonitor, perpetualQualityEnv, settleMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));

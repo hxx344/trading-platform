@@ -1632,6 +1632,8 @@ test('后台循环：停服时中断进行中的请求、关掉行情流；启�
 
 test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读写、模块关闭 404、内部错误 500 不带原文', async () => {
   const { createExecutorServer } = await import('../src/http.ts');
+  const { dexHttp } = await import('../src/dex/http.ts');
+  const { registerModuleHttp } = await import('../src/module-routes.ts');
   const { LoginThrottle } = await import('../src/login-password.ts');
   const { createReadTokens } = await import('../src/read-token.ts');
   const { bindAccounts, createHarness } = await import('./harness.ts');
@@ -1639,9 +1641,12 @@ test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读�
   const h = createHarness();
   bindAccounts(h.ex);
   const holder = openVarLighter(dir, { fetchImpl: async () => Response.json({}), connect: () => new FakeSocket() }, () => {});
-  const views: { varlighter?: ReturnType<typeof localDexForward> } = {};
-  const lines: string[] = [];
-  const server = createExecutorServer({ executor: h.ex, accessToken: 'vl-token-000001', session: 'vl-session-000001', views, log: line => lines.push(line),
+  let forward: ReturnType<typeof localDexForward> | undefined;
+  const disabled = registerModuleHttp([dexHttp(undefined)]);
+  const enabled = registerModuleHttp([dexHttp({ page: request => forward!.page(request) })]);
+  const current = () => forward ? enabled : disabled;
+  const moduleHttp = { match: (method: string, path: string) => current().match(method, path), enabled: (key: string) => current().enabled(key) };
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'vl-token-000001', session: 'vl-session-000001', moduleHttp,
     readTokens: createReadTokens({ dir, now: Date.now, log: () => {} }), tokenThrottle: () => new LoginThrottle(Date.now) });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
@@ -1653,7 +1658,7 @@ test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读�
     const get = (route: string, headers: Record<string, string> = { cookie }) => fetch(base + route, { headers });
     const post = (route: string, body: unknown, headers: Record<string, string> = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) });
     assert.equal((await get('/api/varlighter/state')).status, 404, '模块关闭');
-    views.varlighter = localDexForward(varLighterViews(holder));
+    forward = localDexForward(varLighterViews(holder));
     assert.equal((await get('/api/varlighter/state', {})).status, 401);
     assert.equal((await get('/api/varlighter/state')).status, 200);
     assert.equal((await post('/api/varlighter/settings', { revision: 0 }, { cookie, 'content-type': 'application/json' })).status, 403, '缺页面请求标记');
@@ -1697,7 +1702,7 @@ test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读�
     const tail = await page(`symbol=${encodeURIComponent('var:ETH|lighter:ETH')}&after=${packed.next}`);
     assert.deepEqual([packed.rows.length + tail.rows.length, tail.next], [1000, null]);
     assert.ok(fullBytes < READ_TOKEN_MAX_BYTES * 0.95, `1000 行 ${fullBytes} 字节`);
-    views.varlighter = localDexForward({ ...varLighterViews(holder), state: () => { throw new Error('secret /path/inside'); } });
+    forward = localDexForward({ ...varLighterViews(holder), state: () => { throw new Error('secret /path/inside'); } });
     const written: string[] = [];
     process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
     const failed = await get('/api/varlighter/state');

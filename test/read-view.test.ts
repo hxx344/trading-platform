@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { isDisplayRead, MAX_VIEW_LENGTH, READ_BASE, READ_CACHE, READ_VERSION, ReadViewCache, restoreView, versionLength } from '../src/read-view.ts';
 import { readViewReply } from '../src/read-view-server.ts';
 import { api, ApiError } from '../web/src/api.ts';
@@ -52,7 +52,7 @@ test('真实 HTTP 页面读取先核对鉴权与监控状态，按查询参数�
   const server = createExecutorServer({ executor: harness.ex, accessToken: 'read-view-test-token', views: {
     logs: (_filter, before) => { reads++; return { before, items: records }; },
     monitor: { state: () => ({ markets: ['perpetual'], controls: { perpetual: { enabled, revision } } }), enabled: () => enabled, candles: () => null, quote: () => null,
-      perpetual: () => ({ snapshot: () => ({}), summary: () => ({}), stream: () => {}, marketMetrics: async pairs => { bodyReads++; reading?.(); await gate; return { pairs, items: records }; } }) },
+      perpetual: () => ({ snapshot: () => ({}), summary: () => ({}), marketMetrics: async pairs => { bodyReads++; reading?.(); await gate; return { pairs, items: records }; } }) },
   } });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); harness.dispose(); });

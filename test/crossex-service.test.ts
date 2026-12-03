@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer, type ServiceViews } from '../src/http.ts';
+import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
 import { KEY_MARKER, SECRET_MARKER, openCrossexStore } from '../src/crossex/store.ts';
 import { CANDLE_KEEP, pruneCrossexHistory } from '../src/crossex/retention.ts';
 import { crossexSummary, limitProblem, parseCrossexConfig, parseCrossexSecrets } from '../src/service/crossex-config.ts';

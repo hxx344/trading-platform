@@ -11,7 +11,7 @@ import { createOkxConnector } from '../src/live/okx.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';

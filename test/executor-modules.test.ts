@@ -9,15 +9,22 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
+import { DATABASE_FILES } from '../src/data-dir.ts';
+import { createDexServer } from '../src/dex/server.ts';
+import { tokenDigest, type DexTokenPush } from '../src/dex/protocol.ts';
+import type { DexPageRequest } from '../src/dex/ipc.ts';
+import { createExecutor } from '../src/executor.ts';
 import { FUNDINGBOOK_FILE } from '../src/fundingbook/store.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { createMarketClient } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
 import { readFundingRankingSnapshot } from '../src/market/funding-ranking-client.ts';
+import { monitorHttp, type MonitorHttpViews } from '../src/monitor/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { activeConfig, parseServiceConfig } from '../src/service/config.ts';
-import { assembleExecutorModules, prepareObserverModules } from '../src/service/executor-modules.ts';
+import { assembleExecutorModules } from '../src/service/executor-modules.ts';
+import { prepareObserverModules } from '../src/service/observer-modules.ts';
 import { fundingRankingHttp } from '../src/service/funding-ranking.ts';
 import { crossexSwitchBlockers } from '../src/service/crossex.ts';
 import { guardModuleSwitch } from '../src/service/module-guard.ts';
@@ -25,6 +32,8 @@ import { moduleStates } from '../src/service/module-switch.ts';
 import { optionsSwitchBlockers } from '../src/service/options.ts';
 import { varScreenerHttp } from '../src/service/var-screener.ts';
 import { ContractError } from '../src/contracts.ts';
+import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
+import { openStore } from '../src/store.ts';
 import type { ShellView } from '../src/shell-view.ts';
 import { createHarness } from './harness.ts';
 import { fakeVarScreener } from './var-screener-fake.ts';
@@ -44,15 +53,12 @@ test('执行服务模块装配：拒绝未识别的停用检查键', () => {
   assert.throws(() => assembleExecutorModules({ option: { busy: () => [] } }), /停用检查对应未知模块：option/);
 });
 
-test('执行服务模块装配：拒绝重复的路由、HTTP 模块名与既有视图', () => {
+test('执行服务模块装配：拒绝重复的路由和 HTTP 模块名', () => {
   const http = varScreenerHttp(() => undefined);
   assert.throws(() => assembleExecutorModules({ first: { http }, second: { http: { ...http, key: 'another' } } }),
     /重复的模块路由：GET \/api\/var-screener/);
   assert.throws(() => assembleExecutorModules({ first: { http }, second: { http: { ...http, routes: [] } } }),
     /重复的 HTTP 模块：varScreener/);
-  const goldoil = { market: () => ({}), state: () => ({}) };
-  assert.throws(() => assembleExecutorModules({ first: { views: { goldoil } }, second: { views: { goldoil } } }),
-    /重复的模块视图：goldoil/);
 });
 
 test('排行转发：需要会话，行情服务不兼容或断开时只影响新端点', { timeout: 15_000 }, async () => {
@@ -73,31 +79,18 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
   let malformed = false;
   let holdSnapshot: (() => Promise<void>) | undefined;
   let enabled = true;
-  let legacyRouteCalls = 0;
+  const monitorView: MonitorHttpViews = {
+    state: () => ({ markets: ['perpetual'] }), enabled: () => enabled,
+    quote: () => null, candles: () => null,
+    perpetual: () => ({ snapshot: () => ({ old: true }), summary: () => null }),
+  };
   const modules = assembleExecutorModules({
-    competingRoute: { http: {
-      key: 'competingRoute',
-      enabled: () => true,
-      routes: [{
-        path: '/api/monitor/perpetual/quote',
-        method: 'GET',
-        handle: () => { legacyRouteCalls++; return { status: 200, body: { claimed: true } }; },
-      }],
-    } },
-    monitor: {
-      http: fundingRankingHttp(signal => readFundingRankingSnapshot(market, signal)),
-      views: { monitor: {
-        state: () => ({ markets: ['perpetual'] }),
-        enabled: () => enabled,
-        quote: () => null,
-        candles: () => null,
-        perpetual: () => ({ snapshot: () => ({ old: true }), summary: () => null, stream() {} }),
-      } },
-    },
+    monitor: { http: monitorHttp(monitorView) },
+    ranking: { http: fundingRankingHttp(signal => readFundingRankingSnapshot(market, signal), monitorView) },
   });
   const tokens = createReadTokens({ dir: harness.dir, log: () => {} });
   const token = tokens.generate({ name: '排行权限检查', scopes: ['public'] }).token;
-  const server = createExecutorServer({ executor: harness.ex, accessToken: 'ranking-login', views: modules.views, readTokens: tokens, log: () => {} });
+  const server = createExecutorServer({ executor: harness.ex, accessToken: 'ranking-login', moduleHttp: modules.http, shell: modules.shell, readTokens: tokens, log: () => {} });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const ranking = '/api/monitor/perpetual/funding-ranking';
@@ -149,7 +142,6 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
     assert.deepEqual(calls, [{ operation: 'fundingRanking.snapshot', input: null }]);
     malformed = true;
     await unavailable();
-    assert.equal(legacyRouteCalls, 0, '显式定义的合约价差接口仍归原 HTTP 路径');
 
     malformed = false;
     let resumeSnapshot: (() => void) | undefined;
@@ -227,11 +219,14 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
         }
         assert.deepEqual(await reply.json(), snapshot);
         assert.deepEqual(calls.slice(before), [{ operation: 'fundingRanking.snapshot', input: null }]);
-        const eventStream = await fetch(new URL('/api/monitor/perpetual/stream', link), { headers: { cookie, 'accept-encoding': 'identity' } });
-        assert.equal(eventStream.headers.get('content-type'), 'text/event-stream; charset=utf-8');
-        const reader = eventStream.body!.getReader();
-        assert.match(Buffer.from((await reader.read()).value ?? []).toString(), /^retry: 5000\ndata: /);
-        await reader.cancel();
+        for (const [encoding, expected] of [['*', null], ['br, gzip;q=0.5', 'gzip'], ['gzip;q=0, *', null]] as const) {
+          const eventStream = await fetch(new URL('/api/monitor/perpetual/stream', link), { headers: { cookie, 'accept-encoding': encoding } });
+          assert.equal(eventStream.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+          assert.equal(eventStream.headers.get('content-encoding'), expected, encoding);
+          const reader = eventStream.body!.getReader();
+          assert.match(Buffer.from((await reader.read()).value ?? []).toString(), /^retry: 5000\ndata: /);
+          await reader.cancel();
+        }
 
         heldRanking = new Promise<void>(resolve => { releaseRanking = resolve; });
         const delayed = get();
@@ -262,6 +257,86 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
       }
     });
   }
+});
+
+test('生产装配：DEX 原路径只读令牌脱敏，ASTER 会话原号重放沿用当前值', { timeout: 15_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-module-access-'));
+  let dex: ReturnType<typeof createDexServer> | undefined;
+  let run: ReturnType<typeof runExecutor> | undefined;
+  t.after(async () => {
+    try { if (run) { await run.shutdown(); await run.done; } }
+    finally {
+      if (dex?.server.listening) {
+        const closed = once(dex.server, 'close');
+        dex.close();
+        await closed;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const options = serviceOptions(dir);
+  const store = openStore(join(dir, DATABASE_FILES.mainnet));
+  const seed = createExecutor({ store, connectors: [], environment: 'mainnet' });
+  const expected = (() => {
+    try {
+      assert.equal(seed.acquire(), true);
+      return seed.registerTransferPair(SIM_TRANSFER_PAIR).config;
+    } finally { seed.close(); store.close(); }
+  })();
+  const dexSocketPath = process.platform === 'win32' ? '\\\\.\\pipe\\module-access-' + randomUUID() : join(dir, 'dex.sock');
+  const accountId = 'fixture-dex-account';
+  const dexCalls: DexPageRequest[] = [];
+  let pushed: DexTokenPush | undefined;
+  dex = createDexServer({
+    async page(request) { dexCalls.push(request); return { status: 200, body: { accountId, balance: '12.5' } }; },
+    token(push) { pushed = push; return true; },
+    tokenDigest: () => pushed ? tokenDigest(pushed) : null,
+    crash: () => null,
+  }, 'dex-module-access');
+  dex.server.listen(dexSocketPath);
+  await once(dex.server, 'listening');
+
+  const startService = await loadService();
+  run = await startService({ ...options, dexSocketPath });
+  const { link, cookie } = await serviceLogin(dir);
+  const page = (path: string, headers: Record<string, string> = { cookie }) => fetch(new URL(path, link), { headers });
+  const post = (path: string, body: unknown, headers: Record<string, string> = { cookie, 'x-pa-executor': '1' }) =>
+    fetch(new URL(path, link), { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const issued = await post('/api/read-token/generate', { name: 'module-access', scopes: ['portfolio'] });
+  assert.equal(issued.status, 200);
+  const { token } = await issued.json() as { token: string };
+  const bearer = { authorization: 'Bearer ' + token };
+  assert.deepEqual(await (await page('/api/varlighter/state')).json(), { accountId, balance: '12.5' });
+  const masked = await page('/api/varlighter/state', bearer);
+  assert.equal(masked.status, 200);
+  const maskedBody = await masked.json() as { accountId: string; balance: string };
+  assert.notEqual(maskedBody.accountId, accountId);
+  assert.ok(maskedBody.accountId);
+  assert.equal(maskedBody.balance, '12.5');
+  assert.deepEqual(dexCalls.map(({ path, noFetch }) => [path, noFetch]), [['state', undefined], ['state', true]]);
+
+  const path = '/api/transfer-pairs/' + SIM_TRANSFER_PAIR.id + '/config';
+  const { threshold: _threshold, ...unchanged } = expected;
+  const first = { ...unchanged, expected, threshold: '20', requestId: randomUUID() };
+  assert.equal((await post(path, first, { 'x-pa-executor': '1' })).status, 401);
+  assert.equal((await post(path, first, { cookie })).status, 403);
+  assert.equal((await post(path, first, { ...bearer, 'x-pa-executor': '1' })).status, 403);
+  const saved = await post(path, first);
+  assert.equal(saved.status, 200);
+  const current = (await saved.json() as { config: typeof expected }).config;
+  assert.equal(current.threshold, '20');
+  const later = await post(path, { ...first, expected: current, threshold: '30', requestId: randomUUID() });
+  assert.equal(later.status, 200);
+  const replay = await post(path, first);
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json() as { config: typeof expected }).config.threshold, '30');
+  const mismatch = await post(path, { ...first, threshold: '40' });
+  assert.equal(mismatch.status, 409);
+  assert.equal((await mismatch.json() as { code: string }).code, 'request_reused');
+  const state = await (await page('/api/state')).json() as { transfers: { pairs: { config: typeof expected }[] }; adl: unknown; positions: unknown };
+  assert.equal(state.transfers.pairs[0]!.config.threshold, '30');
+  assert.ok(state.adl);
+  assert.ok(state.positions);
 });
 
 test('模块装配失败会关闭资金费组合库，同目录可以重试并正常停服', { timeout: 15_000 }, async t => {
@@ -381,7 +456,7 @@ for (const enabled of [true, false]) {
     const modules = assembleExecutorModules(observers.modules);
     const run = runExecutor({
       executor: harness.ex, store: harness.store, dir: harness.dir, port: 0, passes: [],
-      views: modules.views, background: modules.run, onStopping: modules.beginStop, startedMessage: '模块测试已启动',
+      moduleHttp: modules.http, shell: modules.shell, background: modules.run, onStopping: modules.beginStop, startedMessage: '模块测试已启动',
     });
     try {
       const link = await waitFor(() => {

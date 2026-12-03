@@ -17,7 +17,7 @@ import { createBinanceGate } from '../src/vendor/anthropic-market.mjs';
 import { FUNDING_HISTORY_DEADLINE_MS, FUNDING_HISTORY_SNAPSHOT_MS, createExchangeReader } from '../src/monitor/exchanges.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { closeMonitor, monitorViews, openMonitor, stopMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 import { SETTLE_HOURS, fakeAnthropicVenues, venueSettledRate } from './monitor-fake.ts';
 

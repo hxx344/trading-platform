@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
 import { ASSET_DB_FILE, openAssetDb, type AssetDb } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';

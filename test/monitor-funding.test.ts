@@ -17,7 +17,7 @@ import { OIL_FUNDING_KEY, createOilMonitor } from '../src/monitor/oil.ts';
 import { HYNIX_FUNDING_KEY, HYNIX_FUNDING_SPAN_MS, createHynixMonitor } from '../src/monitor/hynix.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { FUNDING_RETENTION_DAYS as PAGE_RETENTION_DAYS, fundingEnd, fundingFirst, hynixFunding, oilFunding } from '../web/src/monitor-funding.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues, fakeSettledRate } from './monitor-fake.ts';

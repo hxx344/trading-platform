@@ -12,6 +12,11 @@ import { DATABASE_FILES, assertDedicatedDataDir, claimDataDirEnvironment, writeA
 import { createLiveConnectors, holdAccountLocks, loadLiveConfig, loadLiveCredentials, preflightLive } from './live/setup.ts';
 import { SIM_BINDINGS, SIM_TRANSFER_PAIR, createSimulatedVenues } from './simulation.ts';
 import { runExecutor } from './runtime.ts';
+import { registerModuleHttp } from './module-routes.ts';
+import { asterLedgerHttp, asterUnwindHttp } from './aster/module-http.ts';
+import { nativeSpreadHttp } from './native-spread/module-http.ts';
+import { asterPageState } from './service/aster-page.ts';
+import { asterLedgerExecution, nativeSpreadExecution } from './service/executor-capabilities.ts';
 
 export { DATABASE_FILES, assertDedicatedDataDir, claimDataDirEnvironment, writeAccessUrl };
 
@@ -52,6 +57,9 @@ async function main(): Promise<void> {
   }
 
   runExecutor({ executor, store, dir, port,
+    moduleHttp: registerModuleHttp([asterLedgerHttp(asterLedgerExecution(executor), undefined), asterUnwindHttp(undefined), nativeSpreadHttp(nativeSpreadExecution(executor), undefined)]),
+    views: { stateFields: asterPageState(executor) },
+    shell: () => ({ modules: executor.nativeConfigured() ? { nativeSpread: true } : {}, monitor: null }),
     startedMessage: live ? `执行器（实盘金丝雀：单笔上限 ${live.notionalLimits.perJob} USDT，累计开仓上限 ${live.notionalLimits.totalOpen} USDT）已启动` : '执行器原型（模拟传输）已启动' });
 }
 

@@ -17,7 +17,7 @@ import { fundingWindowTotal, type PerpetualFundingHistoryReport } from '../src/v
 import { scannerDataPairKey, type PerpetualScannerDataReport } from '../src/vendor/perpetual-scanner-data.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { closeMonitor, monitorViews, openMonitor, settleMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));

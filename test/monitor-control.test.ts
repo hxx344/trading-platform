@@ -14,7 +14,7 @@ import type { LoopContext } from '../src/monitor/anthropic.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { pendingImportKey } from '../src/monitor/alerts.ts';
 import { monitorLoops, monitorStatus, monitorViews, openMonitor, stopMonitor, type MonitorRuntime } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { disabledNotice, parseControl, parseControls, switchFailure, switchLabel, toggleBody } from '../web/src/monitor-control.ts';
 import { fakeAnthropicVenues } from './monitor-fake.ts';
 import { createHarness } from './harness.ts';
@@ -175,7 +175,7 @@ test('接口：POST 开关须带页面请求标记，返回保存后的开关；
     assert.deepEqual(monitorStatus(runtime).controls?.oil, { market: 'oil', enabled: false, revision: 1, error: null });
     runtime.store.close();
     runtime = openMonitor(config, dir, { fetchImpl: venues.fetch, WebSocketImpl: venues.WebSocket, log: () => undefined, alertHooks: hooks });
-    views.monitor = monitorViews(runtime);
+    Object.assign(views.monitor, monitorViews(runtime));
     assert.equal(runtime.control.enabled('oil'), false, '重开后保留关闭');
     assert.deepEqual((await call('/api/monitor/oil/control', { enabled: true, revision: 1 })).body, { market: 'oil', enabled: true, revision: 2, error: null });
     assert.notEqual((await call('/api/monitor/oil/alerts')).status, 423);

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { AddressInfo } from 'node:net';
-import { createExecutorServer, type ServiceViews } from '../src/http.ts';
+import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import { openVarLighterStore, SETTINGS_KEY, VARLIGHTER_FILE } from '../src/varlighter/store.ts';

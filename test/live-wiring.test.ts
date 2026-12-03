@@ -16,7 +16,7 @@ import { createBybitConnector } from '../src/live/bybit.ts';
 import { PreflightError, binancePermissionProblem, bybitPermissionProblem } from '../src/live/permissions.ts';
 import { createLiveConnectors, holdAccountLocks, loadLiveConfig, loadLiveCredentials, preflightLive, type LiveConfig } from '../src/live/setup.ts';
 import { openStore } from '../src/store.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import type { AddressInfo } from 'node:net';
 import { DATABASE_FILES, claimDataDirEnvironment } from '../src/main.ts';
 import { LIVE_PAGE, PAGE } from '../src/page.ts';

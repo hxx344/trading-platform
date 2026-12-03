@@ -63,6 +63,19 @@ test('执行器装配入口为生产、模拟和 canary 提供同一套业务政
   }
 });
 
+test('执行服务的 HTTP、运行循环和清单装配只加载公用能力', () => {
+  const sharedModuleFiles = new Set(['src/service/module-config.ts', 'src/service/module-switch.ts']);
+  const domainExecution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts']);
+  const boundaryEntries = ['src/http.ts', 'src/runtime.ts', 'src/service/executor-modules.ts', 'src/module-routes.ts'];
+  for (const entry of boundaryEntries) {
+    const reachable = new Set([entry]);
+    for (const file of reachable) for (const target of runtime.get(file) ?? []) reachable.add(target);
+    const unexpected = [...reachable].filter(file => file !== entry && (domainExecution.has(file) ||
+      (/^src\/[^/]+\//.test(file) && !/^src\/(core|live|vendor)\//.test(file) && !sharedModuleFiles.has(file))));
+    assert.deepEqual(unexpected, [], entry);
+  }
+});
+
 test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {
   const entries: string[] = [], indirect: string[] = [];
   for (const [from, deps] of source) {
@@ -102,7 +115,7 @@ test('工作台导入的提交、只读校验与 root 认领各有独立运行�
     ['src/service/module-guard.ts', [], [submit, claim, take]],
     ['src/service/import-workbench.ts', [], [submit, claim, take]],
     ['src/service/import-helper.ts', [claim, take, 'src/service/module-config.ts'], [
-      submit, 'src/service/executor-modules.ts', 'src/service/var-screener.ts', 'src/service/news.ts',
+      submit, 'src/service/executor-modules.ts', 'src/service/observer-modules.ts', 'src/service/var-screener.ts', 'src/service/news.ts',
     ]],
   ] as const;
   for (const [entry, present, absent] of entries) {

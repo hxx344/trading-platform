@@ -11,6 +11,8 @@ import { createExecutor, type Executor } from '../src/executor.ts';
 import { DATABASE_FILES, assertDedicatedDataDir } from '../src/data-dir.ts';
 import { SIM_BINDINGS, createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
+import { demoHttp } from './demo-http.ts';
+import { assetHttp } from '../src/asset/http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
@@ -111,4 +113,4 @@ const executor: Executor = createExecutor({ store, connectors: [binance, bybit],
 if (!executor.acquire()) throw new Error('另一个实例持有这个数据目录的写入租约；等它的租约过期后再启动，或换一个数据目录');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
-runExecutor({ executor, store, dir, port, app, views: { asset }, startedMessage: `资产页示例（模拟交易所）已启动，打开 http://127.0.0.1:${port}/#/asset`, onStopped: () => { variationalSession.stop(); asset.close(); } });
+runExecutor({ executor, store, dir, port, app, ...demoHttp(executor, { modules: [assetHttp(asset)], flags: { asset: true } }), startedMessage: `资产页示例（模拟交易所）已启动，打开 http://127.0.0.1:${port}/#/asset`, onStopped: () => { variationalSession.stop(); asset.close(); } });

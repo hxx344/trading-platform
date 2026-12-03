@@ -269,7 +269,7 @@ test('服务接线：循环开始前视图为 null，停服时关闭连接；con
 });
 
 test('接口：没开快讯 404，循环开始前 503，之后返回快讯与异动行情，未登录 401', async () => {
-  const { createExecutorServer } = await import('../src/http.ts');
+  const { createExecutorServer } = await import('./executor-http-fixture.ts');
   const { createHarness } = await import('./harness.ts');
   const h = createHarness();
   const holder: { feed: ReturnType<typeof createNewsFeed> | null } = { feed: null };

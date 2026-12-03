@@ -17,7 +17,7 @@ import { createBinanceGate } from '../src/vendor/anthropic-market.mjs';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorSummary } from '../src/service/monitor-config.ts';
 import { monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues, fakeOilPrice } from './monitor-fake.ts';
 

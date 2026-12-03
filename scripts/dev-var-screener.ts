@@ -7,14 +7,15 @@ import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
-import { NATIVE_BASES, NATIVE_SYMBOLS } from '../src/live/native-symbols.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { createVarScreenerModule, varScreenerHttp } from '../src/service/var-screener.ts';
-import { registerModuleHttp } from '../src/service/module-routes.ts';
+import { nativeSpreadModule } from '../src/native-spread/module.ts';
+import { nativeSpreadExecution } from '../src/service/executor-capabilities.ts';
+import { demoHttp } from './demo-http.ts';
 import { fakeVarScreener } from '../test/var-screener-fake.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 
@@ -160,23 +161,12 @@ const run = runExecutor({
   port,
   app,
   passes: ['jobs', 'transfers'],
-  views: {
-    moduleHttp: registerModuleHttp([varScreenerHttp(() => screener.views)]),
-    nativeSpread: {
-      varSession: {
-        view: () => varSession.tradingView(),
-        update: async body => { await varSession.update(body); return varSession.tradingView(); },
-        refreshNow: async body => { const r = await varSession.refreshNow(body); return { ...varSession.tradingView(), rotated: r.rotated }; },
-        remove: body => varSession.remove(body),
-      },
-      symbols: () => {
-        const live = screener.nativeBases();
-        const bases = live ?? [...NATIVE_BASES];
-        return { symbols: bases.map(b => `${b}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
-      },
-      details: (input, sig) => nativeDetails(input, sig),
-    },
-  },
+  ...demoHttp(executor, {
+    modules: [varScreenerHttp(() => screener.views), nativeSpreadModule(nativeSpreadExecution(executor), {
+      variational: varSession, nativeBases: () => screener.nativeBases(), details: nativeDetails,
+    }).http!],
+    flags: { varScreener: true },
+  }),
   startedMessage: `Var 标的筛选与原生跨所预览（替身数据）已启动，数据目录 ${dir}`,
   background: context => [
     screener.run(context),

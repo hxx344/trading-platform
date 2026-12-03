@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { bybitPermissionProblem } from '../src/live/permissions.ts';
 import { createOptionsClient } from '../src/options/client.ts';
 import { createOptionsEngine, isoWeek, MISSING_SETTLE_MAX_AGE_MS, type AutoOpenSettings, type OptionsEngine, type OptionsState, type TaskStatus } from '../src/options/engine.ts';

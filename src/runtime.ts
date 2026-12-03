@@ -6,7 +6,7 @@ import { isAbsolute } from 'node:path';
 import { WAIT_BUCKETS_MS, WAL_SIZE_LIMIT_BYTES, type Store } from './store.ts';
 import type { Executor } from './executor.ts';
 import type { RunContext } from './executor-module.ts';
-import { createExecutorServer, type ExecutorShell, type ImportChannel, type ServiceViews } from './http.ts';
+import { createExecutorServer, type ExecutorShell, type ImportChannel, type ExecutorViews } from './http.ts';
 import type { RegisteredModuleHttp } from './module-routes.ts';
 import { listenPublic, type PublicListenOptions } from './http-public.ts';
 import { writeAccessUrl } from './data-dir.ts';
@@ -62,7 +62,7 @@ export interface RunOptions {
   /** The read-only API token (docs/mcp.md); absent, a request with a token gets 401. */
   readTokens?: ReadTokens;
   /** The service's own read-only views; the status one is shown under the run's health (start, database, loops). */
-  views?: ServiceViews;
+  views?: ExecutorViews;
   moduleHttp?: RegisteredModuleHttp;
   shell?: ExecutorShell;
   /** Which passes run; the service has no two-leg jobs. */

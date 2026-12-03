@@ -8,7 +8,7 @@ import { createChainArbBackground } from '../src/chain-arb/background.ts';
 import { DEFAULT_BACKGROUND_SETTINGS, parseBackgroundSettings, type BackgroundView } from '../src/chain-arb/background-model.ts';
 import type { ChainArbVenue } from '../src/chain-arb/model.ts';
 import type { ScanInput, ScanRow, ScanView } from '../src/chain-arb/scan-model.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createMarketClient } from '../src/market/ipc.ts';
 import { createMonitorData } from '../src/market/monitor-data.ts';
 import { createMarketServer } from '../src/market/server.ts';

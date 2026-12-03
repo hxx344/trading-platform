@@ -9,7 +9,7 @@ import { createMarketClient } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
 import { createRemoteMonitor } from '../src/service/remote-monitor.ts';
 import type { ScanView } from '../src/chain-arb/scan-model.ts';
-import { createExecutorServer } from '../src/http.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
 import { createMonitorData } from '../src/market/monitor-data.ts';
 import { parseChainArb } from '../src/chain-arb/model.ts';
 import { createChainArbMarket } from '../src/chain-arb/read.ts';

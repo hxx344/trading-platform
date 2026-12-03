@@ -22,7 +22,8 @@ export interface OndoMarketMaker {
   tick(): Promise<void>;
   initialize(): void;
   save(value: unknown): Record<string, unknown>;
-  start(input?: unknown, options?: { signal?: AbortSignal; recordLive?: (id: string, startedAt: number) => void; recordNotStarted?: (id: string) => void }): Promise<OndoMarketMakerState>;
+  start(input?: unknown, options?: { signal?: AbortSignal; recordLive?: (id: string, startedAt: number) => void }): Promise<OndoMarketMakerState>;
+  beforeDispatchPending(id: string): boolean;
   stop(expected?: { sessionId?: unknown; live?: unknown }, recordStop?: () => void): Promise<OndoMarketMakerState>;
   cleanup(expectedRecovery?: string, recordCleanup?: () => void): Promise<OndoMarketMakerState>;
   discardRecovery(expectedRecovery?: string, recordDiscard?: () => void): OndoMarketMakerState;
@@ -38,6 +39,7 @@ export function createOndoMarketMaker(options: {
   notifyRisk?: (key: string, text: string) => void;
   createObservationEstimator?: (config: OndoMmConfig) => import('../../ondo/observation-earnings.ts').ObservationEstimator;
   closeWaitMs?: number;
+  confirmBeforeDispatch?: (id: string) => void;
   log?: { info(...args: unknown[]): void; warn(...args: unknown[]): void; error(...args: unknown[]): void; debug?(...args: unknown[]): void };
   now?: () => number; monotonicNow?: () => number; intervalMs?: number; fetchImpl?: typeof fetch; WebSocketImpl?: unknown;
   clientFactory?: (options: Record<string, unknown>) => unknown; streamFactory?: import('./stream.mjs').OndoStreamFactory;

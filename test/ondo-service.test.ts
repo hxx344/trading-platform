@@ -336,10 +336,11 @@ test('Ondo 回执写入失败时未启动不会留遗留会话，已授权停止
   db.exec('DROP TRIGGER fail_start_receipt');
   const marker = join(h.dir, 'ondo-mm', 'session.json'), unsentId = randomUUID();
   const replace = fs.renameSync, remove = fs.rmSync;
-  const renameMock = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+  const failActiveMarker = (from: fs.PathLike, to: fs.PathLike) => {
     if (to === marker && !JSON.parse(fs.readFileSync(from, 'utf8')).beforeDispatch) throw Object.assign(new Error('session rename failure'), { code: 'EIO' });
     return replace(from, to);
-  });
+  };
+  const renameMock = t.mock.method(fs, 'renameSync', failActiveMarker);
   const removeMock = t.mock.method(fs, 'rmSync', (file: fs.PathLike, options?: fs.RmOptions) => {
     if (file === marker) throw Object.assign(new Error('session remove failure'), { code: 'EIO' });
     return remove(file, options);
@@ -361,6 +362,43 @@ test('Ondo 回执写入失败时未启动不会留遗留会话，已授权停止
   await module.close();
   module = await make();
   assert.equal(existsSync(marker), false);
+
+  const blockedId = randomUUID();
+  db.exec("CREATE TRIGGER fail_not_started BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='start' AND json_extract(NEW.accepted, '$.value.phase')='not-started' BEGIN SELECT RAISE(ABORT, 'not-started receipt write failed'); END");
+  const activeMarkerMock = t.mock.method(fs, 'renameSync', failActiveMarker);
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(module.views.start({ ...start, requestId: blockedId }, subject), /会话记录无法保存/);
+  } finally { activeMarkerMock.mock.restore(); syncBuiltinESMExports(); }
+  const pendingMarker = fs.readFileSync(marker, 'utf8');
+  const { prefix } = JSON.parse(pendingMarker) as { prefix: string };
+  const storedPhase = () => db.prepare("SELECT json_extract(accepted, '$.value.phase') AS phase FROM domain_trade_requests WHERE id = ?").get(blockedId)?.phase;
+  const expectedNotStarted = { state: 'available', value: { phase: 'not-started', sessionId: prefix, live: false } };
+  assert.equal(storedPhase(), 'starting');
+  await module.close();
+  module = await make();
+  assert.deepEqual(writes, []);
+  assert.equal(fs.readFileSync(marker, 'utf8'), pendingMarker);
+  assert.equal((module.views.state() as { recovery: unknown }).recovery, null);
+  const notStarted = module.views.tradeRequestStatus('start', blockedId, subject);
+  assert.ok(notStarted.state === 'accepted');
+  assert.deepEqual(notStarted.result, expectedNotStarted);
+  assert.deepEqual(module.views.tradeRequestStatus('start', blockedId, 'ondo-other'), { state: 'unknown' });
+  const anotherStart = randomUUID();
+  await assert.rejects(module.views.start({ ...start, requestId: anotherStart }, subject), /挂单未启动.*本地会话标记/);
+  assert.deepEqual(module.views.tradeRequestStatus('start', anotherStart, subject), { state: 'rejected', code: 'precondition_failed' });
+  assert.equal(fs.readFileSync(marker, 'utf8'), pendingMarker);
+  assert.deepEqual(writes, []);
+
+  db.exec('DROP TRIGGER fail_not_started');
+  await module.close();
+  module = await make();
+  assert.equal(storedPhase(), 'not-started');
+  assert.equal(existsSync(marker), false);
+  await module.close();
+  module = await make();
+  assert.deepEqual(module.views.tradeRequestStatus('start', blockedId, subject), notStarted);
+  assert.deepEqual(writes, []);
 
   const startId = randomUUID();
   const opened = await module.views.start({ ...start, requestId: startId }, subject) as { sessionId: string; phase: string };

@@ -199,12 +199,12 @@ export function openDomainRequestJournal(db: DatabaseSync) {
       return records.map(row => (JSON.parse(row.accepted) as Accepted).value);
     },
     revise(referenceId: string, project: (operation: string, value: unknown) => unknown | undefined): void {
-      if (!ledger) throw new Error('交易回执库不可用');
-      const records = ledger.related.all(referenceId) as { id: string; operation: string; accepted: string }[];
+      const statements = ledger ??= prepareJournal(db);
+      const records = statements.related.all(referenceId) as { id: string; operation: string; accepted: string }[];
       for (const row of records) {
         const recorded = JSON.parse(row.accepted) as Accepted;
         const value = project(row.operation, recorded.value);
-        if (value !== undefined) ledger.save(row.id, { ...recorded, value });
+        if (value !== undefined) statements.save(row.id, { ...recorded, value });
       }
     },
   };

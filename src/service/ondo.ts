@@ -81,11 +81,30 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
   let made: OndoMarketMaker | null = null;
   let mm: OndoMarketMaker, rewards: OndoRewards;
   let requestDb: DatabaseSync | undefined;
+  let requests: ReturnType<typeof journal> | undefined;
+  function journal() {
+    const db = new DatabaseSync(join(dataDir, 'ondo-mm', 'commands.sqlite'));
+    try {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
+      const authority = openDomainRequestJournal(db);
+      requestDb = db;
+      return authority;
+    } catch (error) { db.close(); throw error; }
+  }
+  const commands = () => requests ??= journal();
+  const notStarted = (id: string) => ({ phase: 'not-started', sessionId: id, live: false });
+  const isStarting = (value: unknown, id: string): boolean => {
+    const result = value as { phase?: unknown; sessionId?: unknown } | null;
+    return result?.phase === 'starting' && result.sessionId === id;
+  };
   try {
     const market = options.marketClient;
     const publicStream: OndoStreamFactory | undefined = market ? feed => remoteOndoStream(market, feed) : undefined;
     mm = made = createOndoMarketMaker({
       dataDir, readCredentials: () => key ?? null, ...(config.initial ? { initialConfig: config.initial } : {}), closeWaitMs: ONDO_CLOSE_WAIT_MS,
+      confirmBeforeDispatch: id => {
+        commands().revise(id, (operation, value) => operation === 'start' && isStarting(value, id) ? notStarted(id) : undefined);
+      },
       createObservationEstimator: quote => {
         const pool = rewards.config();
         return (observation, status, at) => observationEarnings(quote, pool, observation, status, rewards.state(OBSERVATION_WINDOW_MIN).markets, at);
@@ -106,23 +125,13 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
   } catch (error) {
     // Nothing is left behind for a later start in this process: the quoting timer stops and the lock goes.
     void made?.close(0).catch(() => {});
+    requestDb?.close();
     lock?.release();
     throw error;
   }
 
-  function journal() {
-    const db = new DatabaseSync(join(dataDir, 'ondo-mm', 'commands.sqlite'));
-    try {
-      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;');
-      const requests = openDomainRequestJournal(db);
-      requestDb = db;
-      return requests;
-    } catch (error) { db.close(); throw error; }
-  }
-  let requests: ReturnType<typeof journal> | undefined;
-  try { requests = journal(); }
+  try { commands(); }
   catch (error) { say('warn')({ err: error }, '交易回执库不可用'); }
-  const commands = () => requests ??= journal();
   const receiptFailure = (error: unknown) => say('warn')({ err: error }, '无法保存减险操作回执，继续原操作');
   const refusal = (error: unknown) => error instanceof HttpError ? preflightRefusal(error.status, 'ondo', error.message) : undefined;
   const reduce = { replay: mm.state, allowWithoutReceipt: true, onStorageError: receiptFailure, refusal };
@@ -154,11 +163,6 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
           recordLive(id: string, at: number) {
             editor!.record({ kind: 'ondo-session', id }, { phase: 'starting', sessionId: id, live: true }, at);
             startedId = id;
-          },
-          recordNotStarted(id: string) {
-            if (id !== startedId) return;
-            try { editor!.record({ kind: 'ondo-session', id }, { phase: 'not-started', sessionId: id, live: false }); }
-            catch (error) { say('warn')({ err: error }, '未启动的会话回执无法保存'); }
           },
         });
         if (startedId) editor!.record({ kind: 'ondo-session', id: startedId }, snapshot(result, startedId));
@@ -225,6 +229,9 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
       const current = mm.state();
       if (current.recovery?.id === id) return { ...result, result: { state: 'available', value: { phase: 'recovery', sessionId: id, recovery: current.recovery } } };
       if (current.sessionId === id) return { ...result, result: { state: 'available', value: snapshot(current, id) } };
+      if (operation === 'start' && result.result.state === 'available' && isStarting(result.result.value, id) && mm.beforeDispatchPending(id)) {
+        return { ...result, result: { state: 'available', value: notStarted(id) } };
+      }
       if (result.result.state === 'available' && ['stopped', 'not-started'].includes((result.result.value as { phase: string }).phase)) return result;
       return { ...result, result: { state: 'unavailable' } };
     },

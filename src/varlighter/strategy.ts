@@ -220,6 +220,27 @@ export function effectiveExitBps(
   return Number.isFinite(result) ? result : baseExitBps;
 }
 
+/** 回归门槛，供生产持仓判断与固定样本回放共用。止损与超时由调用方先判断。 */
+export function evaluateRevertExit(
+  position: Pick<Position, 'aFeeBps' | 'bFeeBps' | 'entryCostBps'>,
+  spread: Pick<Spread, 'buyA' | 'sellA'>,
+  deviation: number,
+  exitBps: number,
+  pnlBps: number,
+  overrides?: Pick<DecideOverrides, 'revertMinNetBps' | 'revertSlippageBps'>,
+): 'revert' | 'exit_line_not_met' | 'net_floor_not_met' | 'wide_spread_loss' {
+  if (!(deviation <= exitBps)) return 'exit_line_not_met';
+  if (overrides?.revertMinNetBps !== undefined) {
+    const feeRtBps = 2 * (position.aFeeBps + position.bFeeBps);
+    // 触发层统一保留 2 * revertSlippageBps（2 bps）防抖缓冲；实盘 live.ts 执行时按 sequential（1 bps）/ parallel_ioc（0 bps）复核底线。
+    const cushionBps = 2 * Math.max(0, overrides.revertSlippageBps ?? 0);
+    if (pnlBps - feeRtBps < overrides.revertMinNetBps + cushionBps) return 'net_floor_not_met';
+  }
+  const exitCost = spread.buyA - spread.sellA;
+  if (exitCost > Math.max(15, 2.5 * Math.max(0, position.entryCostBps ?? 0)) && pnlBps < 0) return 'wide_spread_loss';
+  return 'revert';
+}
+
 /** 已有持仓：回归、止损、超时；没有持仓：按方向与偏离开仓。时段、报价时效与风控限制由调用方在开仓前另外判断。 */
 export function decide(sample: Sample, baseline: Baseline | null, params: SymbolParams, position: Position | null, spread = position ? positionSpread(sample, position) : spreadOf(sample, bucketOf(params.notionalUsd)), overrides?: DecideOverrides): Decision {
   if (!spread) return { kind: 'wait', reason: '该档位缺少可成交价格（100k 档需要两腿的完整盘口）' };
@@ -231,16 +252,7 @@ export function decide(sample: Sample, baseline: Baseline | null, params: Symbol
     const deviation = deviationToClose(position.direction, spread, baseline.median);
     const baseExit = overrides?.exitBpsByDir?.[position.direction] ?? params.exitBps;
     const exitBps = effectiveExitBps(position, baseline.median, baseExit, params.maxHoldMinutes, sample.t, overrides);
-    if (deviation <= exitBps) {
-      if (overrides?.revertMinNetBps !== undefined) {
-        const feeRtBps = 2 * (position.aFeeBps + position.bFeeBps);
-        // 触发层统一保留 2 * revertSlippageBps（2 bps）防抖缓冲；实盘 live.ts 执行时按 sequential（1 bps）/ parallel_ioc（0 bps）复核底线。
-        const cushionBps = 2 * Math.max(0, overrides.revertSlippageBps ?? 0);
-        if (pnlBps - feeRtBps < overrides.revertMinNetBps + cushionBps) return { kind: 'hold', deviation };
-      }
-      // 出场价差成本护栏：盘口点差异常拉宽且按当前价差平仓仍浮亏时暂缓回归平仓（绝不拦截止损或超时）。
-      const exitCost = spread.buyA - spread.sellA;
-      if (exitCost > Math.max(15, 2.5 * Math.max(0, position.entryCostBps ?? 0)) && pnlBps < 0) return { kind: 'hold', deviation };
+    if (evaluateRevertExit(position, spread, deviation, exitBps, pnlBps, overrides) === 'revert') {
       return { kind: 'close', reason: 'revert', spread, deviation };
     }
     return { kind: 'hold', deviation };

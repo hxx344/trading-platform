@@ -13,9 +13,9 @@ import type { SamplesView } from '../src/varlighter/views.ts';
 import { TOKEN_BLOCK_PAUSE_MS, TOKEN_ERROR_KEEP_MS, TOKEN_SYMBOL_PAUSE_MS, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, createVarQuoter, parseTokenQuote, varInstrument, type VarQuoter } from '../src/varlighter/varquote.ts';
 import { VARIATIONAL_SESSION_FILE } from '../src/monitor/variational-session.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
-import { pairMarkets, parsePairKey, parseRhMarkets, parseVarListings, parseVarQuote, regimeOf, spreadOf, midBasis, type Sample } from '../src/varlighter/model.ts';
-import { BaselineTracker, RollingWindow, baselineHalfLifeSamples, regimeStats, suggestedEntryBps } from '../src/varlighter/stats.ts';
-import { AUTO_BLOCK, DEFAULT_GLOBAL, DEFAULT_SYMBOL, closePosition, decide, effectiveExitBps, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, type GlobalParams, type Position, type SymbolParams } from '../src/varlighter/strategy.ts';
+import { pairMarkets, parsePairKey, parseRhMarkets, parseVarListings, parseVarQuote, regimeOf, spreadOf, midBasis, type Sample, type Spread } from '../src/varlighter/model.ts';
+import { BaselineTracker, RollingWindow, baselineHalfLifeSamples, regimeStats, suggestedEntryBps, type Baseline } from '../src/varlighter/stats.ts';
+import { AUTO_BLOCK, DEFAULT_GLOBAL, DEFAULT_SYMBOL, closePosition, decide, deviationToClose, effectiveExitBps, evaluateRevertExit, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, type GlobalParams, type Position, type SymbolParams } from '../src/varlighter/strategy.ts';
 import { backtestRequest, chartEquity, runBacktest } from '../src/varlighter/backtest.ts';
 import { BOOK_KEEP_LEVELS, CONNECT_TIMEOUT_MS, DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, depthAt, depthSnapshot, vwap, type SocketLike } from '../src/varlighter/feeds.ts';
 import { orderPlan } from '../src/varlighter/plan.ts';
@@ -3562,4 +3562,77 @@ test('持仓时间衰减出场：30% 前保持基础线，30%-90% 线性向保�
   assert.equal(decide(wideLoss, base, params, { ...richPos, entrySpread: 12 }).kind, 'hold');
   const wideGain = decide(wideLoss, base, params, { ...richPos, entrySpread: 25 });
   assert.deepEqual([wideGain.kind, wideGain.kind === 'close' && wideGain.reason], ['close', 'revert']);
+});
+
+const EXIT_REPLAY_BASELINE: Baseline = { regime: 'all', median: 4, sigma: 2, samples: 120, since: T0 - 3_600_000, fallback: false };
+const EXIT_REPLAY_PARAMS = { ...DEFAULT_SYMBOL, exitBps: -2, maxHoldMinutes: 100 };
+
+/** 注入取价后的基点，避免报价换算误差改变恰好等于门槛的样本。 */
+function exitReplaySpread(mid: number, costBps: number): Spread {
+  const sellA = mid - costBps / 2, buyA = mid + costBps / 2;
+  return { mid, sellA, buyA, estimated: false, prices: { aBid: 100 + sellA / 100, aAsk: 100 + buyA / 100, bBid: 100, bAsk: 100, bMid: 100 } };
+}
+
+test('D2 回归平仓回放：双方向在衰减出场线和净利底线同时到线时触发', () => {
+  const baseline = EXIT_REPLAY_BASELINE, params = EXIT_REPLAY_PARAMS, minute = 60_000;
+  const overrides = { revertMinNetBps: 2, revertSlippageBps: 1 };
+  const frames = [
+    { offset: 30 * minute, deviation: -1.75, cost: 2, exitBps: -2, pnlBps: 12.75, gate: 'exit_line_not_met' },
+    { offset: 60 * minute, deviation: 1.125, cost: 2, exitBps: 1, pnlBps: 9.875, gate: 'exit_line_not_met' },
+    { offset: 89 * minute, deviation: 3, cost: 6.25, exitBps: 3.9, pnlBps: 5.875, gate: 'net_floor_not_met' },
+    { offset: 90 * minute - 1, deviation: 4, cost: 4, exitBps: 4 - 1 / 600_000, pnlBps: 6, gate: 'exit_line_not_met' },
+    { offset: 90 * minute, deviation: 4, cost: 4, exitBps: 4, pnlBps: 6, gate: 'revert' },
+  ] as const;
+  for (const direction of ['a_rich', 'a_cheap'] as const) {
+    const sign = direction === 'a_rich' ? 1 : -1;
+    // 入场基线和当前中位数不同，回归偏离和时间衰减均使用当前基线。
+    const held = position(RH_BTC, { direction, openedAt: T0, entryBaseline: 0, entrySpread: baseline.median + sign * 12,
+      aFeeBps: 0.5, bFeeBps: 0.5, entryCostBps: 4 });
+    const triggeredAt: number[] = [];
+    for (const { offset, deviation, cost, exitBps, pnlBps, gate } of frames) {
+      const observation = sample(T0 + offset, 100);
+      const spread = exitReplaySpread(baseline.median + sign * deviation, cost);
+      const label = `${direction} ${offset}ms`;
+      const line = effectiveExitBps(held, baseline.median, params.exitBps, params.maxHoldMinutes, observation.t, overrides);
+      const actualDeviation = deviationToClose(direction, spread, baseline.median);
+      const mark = markToMarket(held, spread);
+      assert.ok(Math.abs(line - exitBps) < 1e-9, `${label} 出场线 ${line}`);
+      assert.equal(actualDeviation, deviation, label);
+      assert.equal(mark.pnlBps, pnlBps, label);
+      assert.equal(evaluateRevertExit(held, spread, actualDeviation, line, mark.pnlBps, overrides), gate, label);
+      const decision = decide(observation, baseline, params, held, spread, overrides);
+      assert.deepEqual(decision, gate === 'revert' ? { kind: 'close', reason: 'revert', spread, deviation } : { kind: 'hold', deviation }, label);
+      if (decision.kind === 'close') triggeredAt.push(observation.t);
+    }
+    assert.deepEqual(triggeredAt, [T0 + 90 * minute], direction);
+  }
+});
+
+test('D2 回归平仓回放：宽点差浮亏护栏、缺失数据和紧急出场', () => {
+  const baseline = EXIT_REPLAY_BASELINE, params = EXIT_REPLAY_PARAMS;
+  const observation = sample(T0 + 60_000, 100);
+  const legacy = position(RH_BTC, { openedAt: T0, entryBaseline: 0, entrySpread: 8 });
+  const cases = [
+    { entryCostBps: undefined, spread: exitReplaySpread(2, 15), deviation: -2, gate: 'revert' },
+    { entryCostBps: undefined, spread: exitReplaySpread(2, 15.25), deviation: -2, gate: 'wide_spread_loss' },
+    { entryCostBps: 8, spread: exitReplaySpread(2, 20), deviation: -2, gate: 'revert' },
+    { entryCostBps: 8, spread: exitReplaySpread(2, 20.25), deviation: -2, gate: 'wide_spread_loss' },
+    { entryCostBps: undefined, spread: exitReplaySpread(0, 16), deviation: -4, gate: 'revert' },
+    { entryCostBps: undefined, spread: { ...exitReplaySpread(2, 15), mid: NaN }, deviation: NaN, gate: 'exit_line_not_met' },
+  ] as const;
+  for (const { entryCostBps, spread, deviation, gate } of cases) {
+    const held = entryCostBps === undefined ? legacy : { ...legacy, entryCostBps };
+    const actualDeviation = deviationToClose(held.direction, spread, baseline.median);
+    const line = effectiveExitBps(held, baseline.median, params.exitBps, params.maxHoldMinutes, observation.t);
+    assert.equal(evaluateRevertExit(held, spread, actualDeviation, line, markToMarket(held, spread).pnlBps), gate);
+    const decision = decide(observation, baseline, params, held, spread);
+    assert.deepEqual(decision, gate === 'revert' ? { kind: 'close', reason: 'revert', spread, deviation } : { kind: 'hold', deviation });
+  }
+
+  const spread = exitReplaySpread(2, 15.25);
+  const timeoutSample = sample(T0 + params.maxHoldMinutes * 60_000, 100);
+  assert.deepEqual(decide(observation, null, params, legacy, spread), { kind: 'hold', deviation: null });
+  assert.equal(decide(timeoutSample, baseline, params, legacy, null).kind, 'wait');
+  assert.deepEqual(decide(timeoutSample, baseline, { ...params, stopBps: 1.625 }, legacy, spread), { kind: 'close', reason: 'stop', spread, deviation: -2 });
+  assert.deepEqual(decide(timeoutSample, null, params, legacy, spread), { kind: 'close', reason: 'timeout', spread, deviation: 0 });
 });

@@ -70,8 +70,10 @@ const lost = (real: number | 'all' = 0): Script => ({ outcome: unknown(), real: 
 
 function harness(t: test.TestContext) {
   const dir = mkdtempSync(path.join(tmpdir(), 'dex-live-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  const dbFile = path.join(dir, 'varlighter.sqlite');
+  let store = openVarLighterStore(dbFile);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const retiredOutput: { view: ReturnType<LiveTrader['view']>; alerts: LiveAlert[] }[] = [];
   const s = {
     clock: T0, keys: { ...ALL_KEYS } as LiveKeys, keysProblem: null as string | null, venueProblem: {} as Partial<Record<LiveVenue, string>>,
     pairs: new Map(PAIRS.map(pair => [pair.key, pair])), catalog: true,
@@ -86,6 +88,7 @@ function harness(t: test.TestContext) {
     resolveGate: {} as Partial<Record<LiveVenue, Promise<void>>>,
     realTrader: {} as Partial<Record<LiveVenue, VenueTrader>>,
     sent: [] as Sent[], resolved: [] as { venue: LiveVenue; clientId: number; sentAt: number; at: number }[], reads: [] as LiveVenue[], logs: [] as string[], traders: [] as LiveTrader[],
+    queriedOrders: [] as VenueOrder[],
     maxConcurrent: 0,
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
     legacyExec: true, wakes: [] as number[], quoteReads: 0,
@@ -122,6 +125,7 @@ function harness(t: test.TestContext) {
     },
     async resolve(order: VenueOrder, sentAt: number): Promise<ResolveOutcome> {
       s.resolved.push({ venue, clientId: order.clientId, sentAt, at: s.clock });
+      s.queriedOrders.push(order);
       await new Promise(resolve => setImmediate(resolve));
       if (s.resolveGate[venue]) await s.resolveGate[venue];
       return s.resolve[venue].shift() ?? unknown('交易所暂时查不到这笔单');
@@ -151,7 +155,13 @@ function harness(t: test.TestContext) {
     return live;
   }
   const api = {
-    s, store, boot,
+    s, get store() { return store; }, boot,
+    reopen() {
+      for (const live of s.traders.splice(0)) retiredOutput.push({ view: live.view(), alerts: live.alerts() });
+      store.close();
+      store = openVarLighterStore(dbFile);
+      return boot();
+    },
     /** 打开总开关并勾选配对。 */
     enable(live: LiveTrader, pairs: PairInfo[], limits: Partial<LiveLimits> = {}) { return live.update({ on: true, pairs: pairs.map(pair => pair.key), limits: { ...DEFAULT_LIVE_SETTINGS.limits, ...limits } }, key => s.pairs.has(key)); },
     /** 策略发出开仓信号并等这一轮推进结束；返回被挡下的原因，提交了为 null。 */
@@ -181,7 +191,7 @@ function harness(t: test.TestContext) {
       assert.equal(new Set(ids).size, ids.length, '同一个自编号发了两次');
       ids.forEach((id, index) => { assert.ok(Number.isSafeInteger(id) && id > 0 && id < 2 ** 48, '自编号须为小于 2^48 的正整数'); if (index > 0) assert.ok(id > ids[index - 1]!, '自编号须递增'); });
       for (const item of s.sent) assert.ok(item.qty > 0 && item.limit > 0 && Number.isFinite(item.qty) && Number.isFinite(item.limit), '发出的单数量与限价须为正');
-      const output = JSON.stringify([api.alerts(), store.events(1000), s.logs, s.traders.map(live => live.view()), store.state(LIVE_RUNTIME_KEY), store.state(LIVE_SETTINGS_KEY), store.state(LIVE_EXEC_KEY), store.state(LIVE_SKIP_STATS_KEY), store.liveActive(), store.liveClosed(100)]).toLowerCase();
+      const output = JSON.stringify([retiredOutput, api.alerts(), store.events(1000), s.logs, s.traders.map(live => live.view()), store.state(LIVE_RUNTIME_KEY), store.state(LIVE_SETTINGS_KEY), store.state(LIVE_EXEC_KEY), store.state(LIVE_SKIP_STATS_KEY), store.liveActive(), store.liveClosed(100)]).toLowerCase();
       for (const secret of [String(ACCOUNT), String(RH_ACCOUNT), ADDRESS.slice(2), LIGHTER_KEY.slice(0, 16), RH_KEY.slice(0, 16), ENTROPY_KEY.slice(2, 18)]) assert.ok(!output.includes(secret), `输出里带了账户标识或私钥：${secret.slice(0, 6)}…`);
     },
   };
@@ -695,6 +705,54 @@ test('第二腿与回补、平仓的单结果未知：同样只查不重发，�
   assert.ok(s.resolved.every(item => s.sent.some(order => order.clientId === item.clientId && order.at === item.sentAt && order.venue === item.venue)));
   h.check();
 });
+
+for (const bindingChanges of [false, true]) {
+  test(`重开 DEX 账本后恢复并发减仓（${bindingChanges ? '查单期间换账户' : '按账户仓位确认'}）`, async t => {
+    const h = harness(t), { s } = h, live = h.boot();
+    h.enable(live, [NVDA]);
+    assert.equal(await h.open(live, NVDA), null);
+    s.place.lighter.push(fill(0.4));
+    s.place.entropy.push(lost('all'));
+    await h.closeSignal(live, NVDA, 'manual');
+    const saved = h.store.liveActive()[0]!;
+    const pending = saved.pendingB!;
+    assert.deepEqual([saved.a.exitQty, saved.b.exitQty, saved.pending, pending.reduceOnly], [0.4, 0, null, true]);
+    assert.equal(pending.clientId, s.sent.at(-1)!.clientId);
+    const sends = s.sent.length, recovered = h.reopen();
+
+    if (bindingChanges) {
+      let release!: () => void;
+      s.resolveGate.entropy = new Promise(resolve => { release = resolve; });
+      s.resolve.entropy.push(done(1, 100));
+      s.clock += RETRY_MS;
+      recovered.tick();
+      try {
+        await waitUntil(() => s.resolved.length === 1);
+        s.keys.entropy = { ...s.keys.entropy!, address: '0x00000000000000000000000000000000000000ac' };
+      } finally { release(); }
+      await recovered.idle();
+      const stopped = h.store.liveActive()[0]!;
+      assert.deepEqual([stopped.state, stopped.a.exitQty, stopped.b.exitQty], ['stuck', 0.4, 0]);
+      assert.match(stopped.note, /原账户指纹/);
+      assert.deepEqual(stopped.pendingB, pending);
+      assert.deepEqual(stopped.orders, saved.orders);
+      assert.equal(s.sent.length, sends);
+    } else {
+      await h.step(recovered, CHECK_ENTROPY_MS);
+      assert.deepEqual(s.reads, ['entropy']);
+      assert.deepEqual(h.orders(sends), ['lighter buy 0.6 R']);
+      const trade = h.trades(recovered)[0]!;
+      assert.deepEqual([trade.a.exitQty, trade.b.exitQty, trade.pending, trade.pendingB], [1, 1, null, null]);
+      assert.deepEqual(trade.orders?.filter(order => order.clientId === pending.clientId).map(order => order.confirmSource), ['account']);
+    }
+    assert.deepEqual(s.resolved.map(({ venue, clientId, sentAt }) => [venue, clientId, sentAt]), [['entropy', pending.clientId, pending.sentAt]]);
+    assert.deepEqual(s.queriedOrders, [{
+      market: NVDA.b.market, side: pending.side, qty: pending.qty, limit: pending.limit,
+      reduceOnly: true, clientId: pending.clientId, verifyIdentity: true,
+    }]);
+    h.check();
+  });
+}
 
 test('查单一直不明：到时限后按账户持仓的差量判定（成交、没成交、部分成交），之前不读账户', async t => {
   // Lighter 的第一腿：实际全部成交，60 秒后按持仓认定。

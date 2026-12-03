@@ -15,9 +15,10 @@ import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, parsePairKey, type HyperliquidVenue, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
-import { ORDER_EXPIRY_MS, cloidOf, scrub, type BatchVenueOrder, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
+import { cloidOf, scrub, type BatchVenueOrder, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan } from './plan.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
+import { pendingVenueOrder, recoverFromAccount, stepOf, validateOrderOutcome } from './live-recovery.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
 import { openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
 
@@ -283,7 +284,6 @@ const fmt = (value: number, digits: number) => Number.isFinite(value) ? value.to
 const opposite = (side: Side): Side => side === 'buy' ? 'sell' : 'buy';
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const positionSymbol = (leg: LegInfo) => isHyperliquidVenue(leg.venue) ? leg.market.coin ?? hyperliquidCoinOf(leg.venue, leg.symbol) : leg.symbol;
-const stepOf = (leg: LegInfo) => 10 ** -(leg.market.sizeDecimals ?? 0);
 const remainingOf = (leg: LiveLeg) => leg.qty - leg.exitQty;
 
 export function readLiveSettings(value: unknown, known: (key: string) => boolean): LiveSettings {
@@ -740,7 +740,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
 
   function apply(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, outcome: Extract<OrderOutcome, { kind: 'done' }>, info: LegInfo, confirmSourceFallback: OrderConfirmSource | 'account', prePlaceMs = 0): void {
-    // 成交量超过委托量的回报在进来之前已被拦下（sane），这里只是把容差内的零头收齐。
+    // 成交量超过委托量的回报在进来之前已被拦下，这里把容差内的零头收齐。
     const leg = position[pending.leg], filled = Math.max(0, Math.min(outcome.filledQty, pending.qty));
     const price = outcome.avgPrice ?? pending.limit;
     if (filled > 0) {
@@ -863,7 +863,7 @@ export function createLiveTrader(deps: LiveDeps) {
     let anyUnknown = false;
     if (batchTrader?.placeBatch) {
       const batchOrders: BatchVenueOrder[] = committed.map(entry => ({
-        ...orderOf(entry.pend, entry.info),
+        ...pendingVenueOrder(entry.pend, entry.info),
         dex: hyperliquidDexOf(entry.venue as HyperliquidVenue),
       }));
       const openEntries = committed.filter(entry => entry.openGuard);
@@ -893,7 +893,7 @@ export function createLiveTrader(deps: LiveDeps) {
           log(`varlighter: 实盘 ${position.symbol} 批量下单回报数量不符（按结果未知处理）`);
         } else {
           for (const [index, entry] of committed.entries()) {
-            const outcome = sane(rawOutcomes[index]!, entry.pend, entry.info);
+            const outcome = validateOrderOutcome(rawOutcomes[index]!, entry.pend, entry.info);
             if (outcome.kind === 'unknown') {
               anyUnknown = true;
               log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
@@ -910,7 +910,7 @@ export function createLiveTrader(deps: LiveDeps) {
       let anyPassedBeforeSend = false;
       const placePromises = committed.map(async entry => ({
         entry,
-        outcome: sane(await deps.trader(entry.venue, keys).place({ ...orderOf(entry.pend, entry.info), beforeSend() {
+        outcome: validateOrderOutcome(await deps.trader(entry.venue, keys).place({ ...pendingVenueOrder(entry.pend, entry.info), beforeSend() {
           const current = deps.keys.read().keys;
           if (bindingProblem(position, current) || current[keyVenueOf(entry.venue)]?.privateKey !== keys[keyVenueOf(entry.venue)]?.privateKey) throw new Error('发送前交易凭据已变化');
           if (deps.stopped?.()) throw new Error('服务正在停止');
@@ -955,13 +955,6 @@ export function createLiveTrader(deps: LiveDeps) {
   async function send(position: LivePosition, info: LegInfo, order: Omit<PendingOrder, 'clientId' | 'sentAt'>, beforeCommit?: () => void, rollback?: () => void, requireHedgeAgent?: () => void, openGuard = false): Promise<boolean> {
     return sendBatch(position, [{ slot: 'pending', info, order, requireHedgeAgent, openGuard }], beforeCommit, rollback);
   }
-  /** 成交量比委托量还多的回报不可信（单位或字段读错了）：按结果未知处理，交给账户持仓核对。 */
-  function sane<T extends ResolveOutcome>(outcome: T, pending: PendingOrder, info: LegInfo): T | { kind: 'unknown'; reason: string } {
-    if (outcome.kind === 'done' && !(outcome.filledQty >= 0 && outcome.filledQty <= pending.qty + stepOf(info) / 2)) return { kind: 'unknown', reason: '回报的成交量超过委托量' };
-    return outcome;
-  }
-  const orderOf = (pending: PendingOrder, info: LegInfo): VenueOrder => ({ market: info.market, side: pending.side, qty: pending.qty, limit: pending.limit, reduceOnly: pending.reduceOnly, clientId: pending.clientId, verifyIdentity: true });
-
   /** 记录里（不含这笔在途的单）某场所某代码应有的带符号持仓（仅本执行器）。 */
   function selfExpected(venue: LiveVenue, symbol: string): number {
     let total = 0;
@@ -979,24 +972,14 @@ export function createLiveTrader(deps: LiveDeps) {
     const binding = bindingProblem(position, keys);
     if (binding) return binding;
     let queried: ResolveOutcome;
-    try { queried = sane<ResolveOutcome>(await deps.trader(venue, keys).resolve(orderOf(pending, info), pending.sentAt, deps.signalFor), pending, info); }
+    try { queried = validateOrderOutcome(await deps.trader(venue, keys).resolve(pendingVenueOrder(pending, info), pending.sentAt, deps.signalFor), pending, info); }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
-    const queryNote = queried.kind === 'done' ? '' : queried.reason;
-    let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queryNote };
-    if (outcome.kind === 'unknown' && age >= POSITION_CHECK_MS[venue]) {
-      // 查单定不下来，现读一次账户：实际持仓减去记录里应有的，就是这笔单成交的量。
-      // - 多出来了、且不超过委托量：IOC 一次撮合就是终态，按多出的量记成交。
-      // - 没有变化：这笔单可能还没被执行（Lighter 的交易 10 分钟内都可能被打包），要等它过期之后读到的账户仍没有变化才算没成交；
-      //   Entropy 没有过期机制，还要求查单这一次读成功且查无此单。
-      // - 其余（反向、超过委托量）：对不上，继续等，到时限交给人。
+    let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queried.reason };
+    if (queried.kind !== 'done' && age >= POSITION_CHECK_MS[venue]) {
+      // 账户读回后才计算账本当前净仓，同批另一腿的确认可能已在等待期间入账。
       try {
         const snapshot = await deps.readAccount(venue, deps.signalFor(), keys);
-        const delta = (actual(snapshot, leg.symbol) - expected(venue, leg.symbol)) * (pending.side === 'buy' ? 1 : -1), tolerance = stepOf(info) / 2;
-        if (delta > tolerance && delta <= pending.qty + tolerance) outcome = { kind: 'done', filledQty: Math.min(pending.qty, delta), avgPrice: null, note: '按账户持仓核对', confirmAt: now() };
-        else if (Math.abs(delta) <= tolerance) {
-          if (now() - pending.sentAt >= ORDER_EXPIRY_MS[venue] && (!isHyperliquidVenue(venue) || queried.kind === 'absent')) outcome = { kind: 'done', filledQty: 0, avgPrice: null, note: '订单已过期，账户持仓没有变化', confirmAt: now() };
-          else outcome = { kind: 'unknown', reason: `账户持仓暂时没有变化，等订单过期后再确认（${queryNote}）` };
-        } else outcome = { kind: 'unknown', reason: '账户持仓与记录对不上' };
+        outcome = recoverFromAccount(pending, info, venue, actual(snapshot, leg.symbol) - expected(venue, leg.symbol), queried, now);
       } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${scrub(error instanceof Error ? error.message : String(error))}` }; }
     }
     const changed = bindingProblem(position, deps.keys.read().keys);

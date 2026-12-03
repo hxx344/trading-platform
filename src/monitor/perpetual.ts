@@ -39,7 +39,8 @@ import { createOpportunitiesV2Reader } from '../vendor/perpetual-opportunities-v
 import type { PerpetualOpportunities, PerpetualOpportunitiesV2 } from '../vendor/perpetual-opportunities.ts';
 import type { PerpetualFxSnapshot } from '../vendor/perpetual-fx.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { constants as zlibConstants, createGzip, type Gzip } from 'node:zlib';
+import { constants as zlibConstants, createGzip } from 'node:zlib';
+import type { ModuleSse } from '../module-routes.ts';
 import type { RemotePerpetual } from '../service/remote-monitor.ts';
 import { STREAM_OBSERVATION_MS, MARKET_CATALOG_MS, MARKET_METRICS_POLL_MS, AUXILIARY_BOOK_POLL_MS } from '../vendor/perpetual-collection-policy.mjs';
 import { EXCHANGES } from '../vendor/perpetual-venues.mjs';
@@ -148,7 +149,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   let fxSnapshot: PerpetualFxSnapshot | null = null, fxTimer: ReturnType<typeof setInterval> | undefined;
   let fxRequest: Promise<PerpetualFxSnapshot> | null = null;
   const quotes = new Map<string, PerpetualQuote>(), publishedQuotes = new Map<string, PerpetualQuote>(), publishDirty = new Set<string>();
-  const clients = new Map<ServerResponse, { output: ServerResponse | Gzip; needsSnapshot: boolean }>();
+  const clients = new Map<ModuleSse, { needsSnapshot: boolean; detach(): void }>();
   const fresh = () => new Map<string, FeedVenue>(exchanges.map(({ id, name, kind }) => [id, { id, name, kind, marketCount: 0, lastMessageAt: null, error: null, reconnects: 0, lastProtocolError: null, online: false }]));
   let states = fresh(), connectionCount = 0, feedRun = 0, booksAfter = -Infinity;
   let feedEpoch: string | null = null;
@@ -371,20 +372,39 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     publishDirty.clear();
     const message = `data: ${JSON.stringify({ ...delta, baseSequence })}\n\n`;
     let fullMessage: string | null = null;
-    for (const [response, client] of clients) {
-      const { output } = client;
-      if (response.destroyed || response.writableEnded) { clients.delete(response); continue; }
-      if (response.writableLength + output.writableLength > PERPETUAL_CLIENT_BACKLOG) { response.destroy(); clients.delete(response); continue; }
-      if (response.writableNeedDrain || output.writableNeedDrain) { client.needsSnapshot = true; continue; }
+    for (const [stream, client] of clients) {
+      if (stream.closed) { client.detach(); continue; }
+      if (stream.pendingBytes > PERPETUAL_CLIENT_BACKLOG) { stream.destroy(); client.detach(); continue; }
+      if (stream.needsDrain) { client.needsSnapshot = true; continue; }
       // A slow reader cannot skip a patch and continue from a broken baseline: it gets the whole table again.
-      if (client.needsSnapshot) { fullMessage ??= `data: ${JSON.stringify({ ...current, quotes: [...publishedQuotes.values()] })}\n\n`; output.write(fullMessage); client.needsSnapshot = false; }
-      else output.write(message);
+      if (client.needsSnapshot) { fullMessage ??= `data: ${JSON.stringify({ ...current, quotes: [...publishedQuotes.values()] })}\n\n`; stream.write(fullMessage); client.needsSnapshot = false; }
+      else stream.write(message);
     }
     lastPublishMs = performance.now() - begun;
     if (!clients.size) { publishedQuotes.clear(); publishDirty.clear(); }
   }
 
-  function closeStreams(): void { for (const client of clients.values()) client.output.end(); clients.clear(); publishedQuotes.clear(); publishDirty.clear(); }
+  function closeStreams(): void {
+    for (const [stream, client] of clients) { client.detach(); stream.end(); }
+    publishedQuotes.clear(); publishDirty.clear();
+  }
+
+  function streamSse(stream: ModuleSse): void {
+    if (stream.signal.aborted || stream.closed) return;
+    const initial = snapshot();
+    if (!clients.size) { publishedQuotes.clear(); publishDirty.clear(); for (const quote of initial.quotes) publishedQuotes.set(`${quote.exchange}:${quote.symbol}`, quote); }
+    // Join the shared patch baseline exactly, including when the newest quote has not been published.
+    else initial.quotes = [...publishedQuotes.values()];
+    const detach = () => {
+      stream.signal.removeEventListener('abort', detach);
+      clients.delete(stream);
+      if (!clients.size) { publishedQuotes.clear(); publishDirty.clear(); }
+    };
+    stream.signal.addEventListener('abort', detach, { once: true });
+    clients.set(stream, { needsSnapshot: false, detach });
+    stream.write(`retry: 5000\ndata: ${JSON.stringify(initial)}\n\n`);
+    if (!running) closeStreams();
+  }
 
   return {
     running: (): boolean => running,
@@ -519,20 +539,23 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
      * One reader's SSE stream: `retry: 5000` and the whole table first, then each second a patch with `baseSequence`
      * (frames as the workbench's). gzip when the reader accepts it (one sync-flushed stream per reader).
      */
+    streamSse,
     stream(request: IncomingMessage, response: ServerResponse): void {
       const gzip = acceptsGzip(request.headers['accept-encoding']);
       response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no', 'x-content-type-options': 'nosniff', vary: 'Accept-Encoding', ...(gzip ? { 'content-encoding': 'gzip' } : {}) });
       const output = gzip ? createGzip({ level: 1, flush: zlibConstants.Z_SYNC_FLUSH }) : response;
       if (gzip) { output.pipe(response); output.on('error', () => response.destroy()); }
-      const initial = snapshot();
-      if (!clients.size) { publishedQuotes.clear(); publishDirty.clear(); for (const quote of initial.quotes) publishedQuotes.set(`${quote.exchange}:${quote.symbol}`, quote); }
-      // Join the shared patch baseline exactly: a newer quote sent now could reverse before the next patch, which would then
-      // omit that field and leave this reader with a wrong price despite a continuous sequence.
-      else initial.quotes = [...publishedQuotes.values()];
-      output.write(`retry: 5000\ndata: ${JSON.stringify(initial)}\n\n`);
-      clients.set(response, { output, needsSnapshot: false });
-      response.once('close', () => { clients.delete(response); if (!clients.size) { publishedQuotes.clear(); publishDirty.clear(); } if (gzip) output.destroy(); });
-      if (!running) closeStreams();
+      const controller = new AbortController();
+      response.once('close', () => { controller.abort(); if (gzip) output.destroy(); });
+      streamSse({
+        signal: controller.signal,
+        get closed() { return response.destroyed || response.writableEnded; },
+        get pendingBytes() { return response.writableLength + output.writableLength; },
+        get needsDrain() { return response.writableNeedDrain || output.writableNeedDrain; },
+        write: frame => output.write(frame),
+        end: () => output.end(),
+        destroy: () => response.destroy(),
+      });
     },
     closeStreams,
     /** M-5a: the public books for a long-leg USDT amount on both legs (the workbench's depth action). */

@@ -1,0 +1,114 @@
+import { ContractError } from '../contracts.ts';
+import type { ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { fillsQueryMarket } from './fills-service.ts';
+import { AssetBackupError } from './source-import.ts';
+import { IMPORT_MAX_BYTES } from './source-ledger.ts';
+import type { AssetStore } from './store.ts';
+import { AssetConflict } from './sync-lock.ts';
+import { AssetInputError, INPUT_INVALID } from './validation.ts';
+
+const UNAVAILABLE = /D1_|SQLITE|database disk image is malformed|decrypt|OperationError|fetch failed|network|aborted|timeout/i;
+const PERIOD_ID = /^[0-9A-Za-z-]{1,80}$/;
+const notConfigured = () => ({ status: 404, body: { code: 'not_found', message: '本服务没有配置资产账本' } });
+const noSession = () => ({ status: 404, body: { code: 'not_found', message: '本服务未启用共享 Variational 会话' } });
+
+function isUnavailable(error: unknown): boolean {
+  return error instanceof Error && ((error as NodeJS.ErrnoException).code === 'ERR_SQLITE_ERROR' || UNAVAILABLE.test(error.message));
+}
+
+function writeError(error: unknown): ContractError {
+  if (error instanceof AssetInputError) return new ContractError(400, 'invalid_input', INPUT_INVALID);
+  if (error instanceof AssetBackupError) return new ContractError(503, 'backup_failed', error.message);
+  if (error instanceof AssetConflict) return new ContractError(409, error.code, error.message);
+  if (isUnavailable(error)) return new ContractError(503, 'asset_unavailable', '服务暂时不可用，已保留上次数据，请稍后重试');
+  if (error instanceof SyntaxError) return new ContractError(500, 'asset_unreadable', '资产账本读取失败：库里有一项数据格式无效，请重新导入');
+  if (error instanceof Error && error.constructor === Error) return new ContractError(400, 'asset_rejected', error.message.slice(0, 200));
+  return new ContractError(500, 'internal', '执行器内部错误');
+}
+
+async function read<T>(run: () => Promise<T>): Promise<T> {
+  try { return await run(); }
+  catch (error) {
+    if (isUnavailable(error)) throw writeError(error);
+    throw new ContractError(500, 'asset_unreadable', error instanceof SyntaxError ? '资产账本读取失败：库里有一项数据格式无效，请重新导入' : '资产账本读取失败，请查看服务状态');
+  }
+}
+
+export type AssetHttpViews = Omit<AssetStore, 'close'>;
+
+export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
+  const reads = {
+    state: 'state', ledger: 'ledger', history: 'history', 'daily-changes': 'dailyChanges', withdrawals: 'withdrawals', 'cash-flows': 'cashFlows',
+  } as const;
+  const writes: Record<string, (asset: AssetHttpViews, body: unknown) => unknown> = {
+    'assets/edit': (ledger, body) => ledger.editAsset(body),
+    fx: (ledger, body) => ledger.editFx(body),
+    'withdrawals/add': (ledger, body) => ledger.saveWithdrawal(body, false),
+    'withdrawals/edit': (ledger, body) => ledger.saveWithdrawal(body, true),
+    'withdrawals/delete': (ledger, body) => ledger.deleteWithdrawal(body),
+    'cash-flows': (ledger, body) => ledger.saveCashFlow(body),
+    sync: (ledger, body) => ledger.sync(body),
+    connections: (ledger, body) => ledger.connect(body),
+    'connections/delete': (ledger, body) => ledger.disconnect(body),
+    'aster-accounts/add': (ledger, body) => ledger.saveAsterAccount(body, false),
+    'aster-accounts/edit': (ledger, body) => ledger.saveAsterAccount(body, true),
+    'aster-accounts/delete': (ledger, body) => ledger.deleteAsterAccount(body),
+    import: (ledger, body) => ledger.importSource(body),
+  };
+  const routes: ModuleRoute[] = [
+    ...Object.entries(reads).map(([path, view]): ModuleRoute => ({
+      method: 'GET', path: `/api/asset/${path}`,
+      handle: async () => asset ? { status: 200, body: await read<unknown>(() => asset[view]()) } : notConfigured(),
+    })),
+    ...Object.entries(writes).map(([path, run]): ModuleRoute => ({
+      method: 'POST', path: `/api/asset/${path}`,
+      async handle(request) {
+        if (!asset) return notConfigured();
+        const body = await request.readJson(path === 'import' ? { maxBytes: IMPORT_MAX_BYTES, tooLarge: '导入文件不能超过 5 MB' } : undefined);
+        try { return { status: 200, body: await run(asset, body) }; }
+        catch (error) { throw writeError(error); }
+      },
+    })),
+    {
+      method: 'GET', path: '/api/asset/positions',
+      async handle({ url }) {
+        if (!asset) return notConfigured();
+        const version = url.searchParams.get('schemaVersion');
+        if (version !== null && version !== '1') return { status: 400, body: { code: 'invalid_version', message: '不支持的仓位版本' } };
+        try { return { status: 200, body: await asset.positions() }; }
+        catch { return { status: 503, body: { code: 'unavailable', message: '仓位服务暂不可用，请稍后重试' } }; }
+      },
+    },
+    {
+      method: 'GET', path: '/api/asset/fills',
+      async handle({ url }) {
+        if (!asset) return notConfigured();
+        const market = fillsQueryMarket(url.searchParams);
+        if (!market) return { status: 400, body: { code: 'invalid_query', message: '不支持的成交查询参数' } };
+        try { return { status: 200, body: await asset.fills(market) }; }
+        catch { return { status: 503, body: { code: 'unavailable', message: '成交服务暂不可用，请稍后重试' } }; }
+      },
+    },
+    {
+      method: 'GET', path: '/api/asset/period',
+      async handle({ url }) {
+        if (!asset) return notConfigured();
+        const id = url.searchParams.get('id') ?? '';
+        if (!PERIOD_ID.test(id)) return { status: 400, body: { code: 'invalid_id', message: '记录编号无效' } };
+        const period = await read(() => asset.period(id));
+        return period ? { status: 200, body: period } : { status: 404, body: { code: 'not_found', message: '未找到记录' } };
+      },
+    },
+    { method: 'GET', path: '/api/asset/variational/session', handle: () => !asset ? notConfigured() : asset.variationalSession ? { status: 200, body: asset.variationalSession.view() } : noSession() },
+    ...(['update', 'refreshNow', 'remove'] as const).map((action, index): ModuleRoute => ({
+      method: 'POST', path: `/api/asset/variational/session${['', '/refresh', '/remove'][index]}`,
+      async handle(request) {
+        if (!asset) return notConfigured();
+        if (!asset.variationalSession) return noSession();
+        return { status: 200, body: await asset.variationalSession[action](await request.readJson()) };
+      },
+    })),
+  ];
+  const fallback = ({ method }: ModuleRequest) => method === 'GET' && !asset ? notConfigured() : { status: 404, body: { code: 'not_found', message: '不存在' } };
+  return { key: 'asset', enabled: () => asset !== undefined, routes, fallbacks: [{ prefix: '/api/asset/', handle: fallback }] };
+}

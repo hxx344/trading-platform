@@ -96,6 +96,63 @@ test('循环拆分：tick() 依次跑完三个循环各一轮，与各循环的�
   await within(pass, 'tick()');
 }));
 
+test('同库接管：ADL 恢复失败回滚租约、已恢复的双腿任务和划转，后继按原编号恢复', () => withLoops(async h => {
+  const second = { id: 'z-adl', mainAccountId: SIM_TRANSFER_PAIR.mainAccountId, long: `0x${'d'.repeat(40)}`, short: `0x${'e'.repeat(40)}` };
+  h.asterTrading.openAccount(second.long);
+  h.asterTrading.openAccount(second.short);
+  h.asterTrading.setPosition(second.long, SYMBOL, 'LONG', '0.05');
+  h.asterTrading.setPosition(second.short, SYMBOL, 'SHORT', '-0.05');
+  h.ex.registerTransferPair(second);
+  await h.ex.tickAdl();
+  const { jobId, requestId, preview } = await previewAndConfirm(h);
+  await enableTransfers(h);
+
+  const pending: Promise<unknown>[] = [];
+  try {
+    h.aster.inject({ operation: 'transfer', mode: 'hang-after-apply' });
+    pending.push(h.ex.tickTransfers().catch((error: unknown) => error));
+    await until(() => h.aster.arrived.transfer === 1, '原划转请求已出站');
+    h.asterTrading.adl(second.long, SYMBOL, 'LONG', '0.01');
+    h.asterTrading.inject({ operation: 'place', mode: 'hang' });
+    pending.push(h.ex.tickAdl().catch((error: unknown) => error));
+    await until(() => !!h.store.db.prepare("SELECT 1 FROM adl_batches WHERE state='sending'").get(), '原减仓批次已进入发送');
+
+    h.ex.close();
+    const candidate = h.restart();
+    const snapshot = () => ({
+      writer: h.store.db.prepare('SELECT owner,generation,expires_at FROM writer').get()!,
+      job: h.store.db.prepare('SELECT status,version FROM jobs WHERE id=?').get(jobId),
+      transfer: h.store.db.prepare('SELECT id,state,version FROM transfers').get()!,
+      batch: h.store.db.prepare('SELECT id,state,client_order_id,version FROM adl_batches').get()!,
+      locks: h.store.db.prepare('SELECT resource,job_id FROM locks ORDER BY resource').all(),
+      events: h.store.db.prepare('SELECT COUNT(*) AS n FROM events').get()!.n,
+    });
+    const before = snapshot();
+    assert.deepEqual([before.job?.status, before.transfer.state, before.batch.state, before.locks.length], ['accepted', 'sending', 'sending', 2]);
+    h.store.db.exec(`CREATE TEMP TRIGGER fail_adl_recovery BEFORE UPDATE OF state ON adl_batches
+      WHEN OLD.state='sending' AND NEW.state='unknown'
+        AND EXISTS (SELECT 1 FROM jobs WHERE status='failed')
+        AND EXISTS (SELECT 1 FROM transfers WHERE state='unknown')
+      BEGIN SELECT RAISE(ABORT, '模拟 ADL 恢复写入失败'); END`);
+    assert.throws(() => candidate.acquire(), /模拟 ADL 恢复写入失败/);
+    assert.deepEqual(snapshot(), before, '前两域、事件与写者代次一并回滚');
+    candidate.close();
+
+    h.restart();
+    assert.equal(h.ex.acquire(), true);
+    assert.equal(h.ex.generation, Number(before.writer.generation) + 1);
+    const recovered = snapshot();
+    assert.deepEqual([recovered.job?.status, recovered.transfer.state, recovered.batch.state, recovered.locks.length], ['failed', 'unknown', 'unknown', 0]);
+    assert.deepEqual([recovered.transfer.id, recovered.batch.client_order_id], [before.transfer.id, before.batch.client_order_id]);
+    assert.equal(h.ex.confirmedJob(requestId, preview.id, SESSION), jobId);
+    assert.deepEqual([h.aster.calls.transfer, h.asterTrading.calls.place], [1, 1]);
+  } finally {
+    h.aster.releaseHung();
+    h.asterTrading.releaseHung();
+    await Promise.all(pending);
+  }
+}));
+
 test('同配对互斥：ADL 减仓单在途时划转本轮不发，减仓单有结果后照常划转', () => withLoops(async h => {
   h.asterTrading.adl(LONG, SYMBOL, 'LONG', '0.01');
   h.asterTrading.inject({ operation: 'place', mode: 'hang' });

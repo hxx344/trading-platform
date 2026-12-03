@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
 import {
   ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
-  type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type TransferConfig, type Venue,
+  type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
 } from '../contracts.ts';
 import {
   STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
-  type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type TransferConnector, type VenueConnector,
+  type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type VenueConnector,
 } from '../connector.ts';
 import type { Store } from '../store.ts';
 import { fillGapText, fillGaps, hedgeSkippedQuantity, type FillLeg } from '../four-leg-fill.ts';
@@ -20,14 +20,10 @@ import { commandDigest as digest, createAcceptance, REBALANCE_ACTION } from './a
 import { commitPlacement, placePrepared, preparePlacement } from './order-placement.ts';
 import { ackHint, createOrderEvidenceReader, interruptedPlacement, isStrategy, strategyIdentity } from './order-reconciliation.ts';
 import { fitBatches } from './preview-batches.ts';
-import { createTransfers, type PairRecord, type TransferDeps } from '../transfer.ts';
-import { DEFAULT_ADL_BUDGETS, createAdl, type Adl, type AdlBudgets } from '../adl.ts';
-import type { AdlConnector } from '../adl-contracts.ts';
-import { DEFAULT_POSITIONS_BUDGETS, createPositions, type AsterPositionsConnector, type PositionsBudgets } from '../positions.ts';
+import { singleFlight } from './single-flight.ts';
 
 /** Start values come from the legacy constants registered in plan 6.4; none of them is a met performance target. */
-/** The ADL budgets are documented in adl.ts. */
-export interface Budgets extends AdlBudgets, PositionsBudgets {
+export interface LegBudgets {
   previewTtlMs: number;
   previewQuoteMaxAgeMs: number;
   sendQuoteMaxAgeMs: number;
@@ -62,37 +58,12 @@ export interface Budgets extends AdlBudgets, PositionsBudgets {
   historyRetentionMs: number;
   pruneIntervalMs: number;
   pruneBatch: number;
-  /** A transfer without an answer is labeled once this long has passed since the send, or once the signed request has expired if that is later. */
-  transferHistorySpanMs: number;
-  /** How far the venue clock may differ: receipts are read from this long before the send, and the pre-send snapshot looks back this far. */
-  transferClockToleranceMs: number;
-  /** How long a label read that fails or is incomplete may be put off before the transfer is settled from what is known. */
-  transferLabelDeferMs: number;
-  /** Least cooldown after a transfer without an answer was settled, and the longer one when it is still open whether money moved. */
-  transferSettleCooldownMs: number;
-  transferUncertainCooldownMs: number;
-  /** Spacing of read-only retries: the balance refresh after an acknowledgement and a deferred label read. */
-  transferRetryMs: number;
-  /** Timeout of one transfer read (balance, sub-account list, label history). The send keeps callTimeoutMs, which is what a transfer's expiry counts on. */
-  transferReadTimeoutMs: number;
-  /** Timeout of the optional pre-send receipt snapshot; a side not read by then is sent without one. */
-  transferBaselineTimeoutMs: number;
-  /** A transfer is only planned and sent from balance snapshots received within this long. */
-  transferBalanceMaxAgeMs: number;
-  /** How long after its acknowledgement a transfer may wait for both balances to be read again before it is settled on the acknowledgement alone. */
-  transferRefreshDeferMs: number;
-  /** Once a pass has spent this long on transfers it starts no further transfer or pair; the rest goes first in the next pass. */
-  transferTickBudgetMs: number;
 }
-export const DEFAULT_BUDGETS: Readonly<Budgets> = Object.freeze({
+export const DEFAULT_LEG_BUDGETS: Readonly<LegBudgets> = Object.freeze({
   previewTtlMs: 30_000, previewQuoteMaxAgeMs: 10_000, sendQuoteMaxAgeMs: 10_000, futureToleranceMs: 1_000, callTimeoutMs: 35_000,
   createObserveMs: 120_000, createArrivalMarginMs: 60_000, absentChecks: 2, absentSpacingMs: 5_000, cancelAttempts: 5, cancelRetryMs: 10_000, leaseTtlMs: 60_000,
   unresolvedGraceMs: 60_000, maxSlippageBps: 50, pairQuoteWindowMs: 1_500, hedgeAttempts: 5, chaseRepriceMs: 2_000, chaseOrderLimit: 300, chaseFailureLimit: 3, venueClockToleranceMs: 300_000, adoptSkewMs: 5_000,
   historyRetentionMs: 90 * 24 * 3_600_000, pruneIntervalMs: 3_600_000, pruneBatch: 500,
-  transferHistorySpanMs: 180_000, transferClockToleranceMs: 60_000, transferLabelDeferMs: 300_000, transferSettleCooldownMs: 30_000, transferUncertainCooldownMs: 300_000, transferRetryMs: 5_000,
-  transferReadTimeoutMs: 8_000, transferBaselineTimeoutMs: 1_500, transferBalanceMaxAgeMs: 8_000, transferRefreshDeferMs: 300_000, transferTickBudgetMs: 10_000,
-  ...DEFAULT_ADL_BUDGETS,
-  ...DEFAULT_POSITIONS_BUDGETS,
 });
 
 export class WriterLostError extends ContractError { constructor(message: string) { super(503, 'writer_lost', message); } }
@@ -106,8 +77,6 @@ function leaseTime(ms: number): string {
   return Number.isFinite(local.getTime()) ? local.toISOString().slice(0, -1).replace('T', ' ') : '未知';
 }
 
-/** The passes the entry schedules apart: two-leg jobs, margin transfers and ADL incidents. */
-export type LoopName = 'jobs' | 'transfers' | 'adl';
 export type JobStatus = 'accepted' | 'running' | 'completed' | 'failed' | 'stopped' | 'attention';
 const FINAL_JOB = new Set<JobStatus>(['completed', 'failed', 'stopped', 'attention']);
 /**
@@ -313,25 +282,12 @@ export interface CoreExecutorOptions {
   connectors: readonly VenueConnector[];
   environment?: Environment;
   now?: () => number;
-  budgets?: Partial<Budgets>;
-  transfers?: TransferConnector;
-  adl?: AdlConnector;
-  /** Read-only display of the pairs' ASTER positions; read by `refreshPositions`, which the entry schedules apart from the other passes. */
-  positions?: AsterPositionsConnector;
+  budgets: LegBudgets;
   /**
    * Hard notional caps checked at preview and again inside the confirm transaction; totalOpen counts every opening job ever
    * accepted. The live canary sets them; the service runs without, and then no job is bounded by notional.
    */
   notionalLimits?: NotionalLimits;
-  /** Extra checks before a transfer pair is switched on (after ownership is proven); throws a ContractError to refuse. */
-  enableGuard?: TransferDeps['enableGuard'];
-  /** Checks a transfer pair's new settings from the page before they are stored; throws a ContractError to refuse. */
-  transferConfigGuard?: TransferDeps['configGuard'];
-  /**
-   * ADL acts only on pairs whose transfers are switched on, plus any pair it still has unfinished work on. The service
-   * sets it: a configured pair is not taken over from the workbench until it is enabled here.
-   */
-  adlOnlyEnabledPairs?: boolean;
 }
 
 const exposure = (quantity: string, instrument: Instrument): string => mul(quantity, instrument.contractSize);
@@ -395,18 +351,42 @@ interface ExecutionLifecycle {
   close(): void;
 }
 
-export function createExecutorCore({ store, connectors, environment = 'simulated', now = Date.now, budgets: overrides = {}, transfers: transferConnector, adl: adlConnector, positions: positionsConnector, notionalLimits, enableGuard, transferConfigGuard, adlOnlyEnabledPairs = false }: CoreExecutorOptions, policies: {
-  pairs: PairExecutionPolicies;
-  rebalance: RebalancePolicy;
-  records: PairJobRecords;
-  requireRebalanceAuthority(venue: Venue, accountKey: string): void;
-}, lifecycle: ExecutionLifecycle) {
+export interface ExecutionAuthority {
+  db: Store['db'];
+  now(): number;
+  acquire(): boolean;
+  write<T>(operation: () => T): T;
+  assertSendable(): void;
+  callVenue<T>(kind: 'read' | 'write', operation: (signal: AbortSignal) => Promise<T>, timeoutMs?: number): Promise<T>;
+  event(jobId: string | null, type: string, detail?: Record<string, unknown>): void;
+  isWriterLost(error: unknown): boolean;
+}
+
+interface LedgerExtension<Pruned, PublicApi> {
+  api: PublicApi;
+  /** Called inside the initial lease transaction, after recovering order operations and jobs. */
+  recover(): void;
+  retainedCommandKinds: readonly string[];
+  /** Called inside the fenced history prune, after removing events, commands, and previews. */
+  prune(cutoff: number, limit: number): Pruned;
+  close(): void;
+}
+
+export function createExecutorCore<Pruned extends Record<string, number>, PublicApi>(
+  { store, connectors, environment = 'simulated', now = Date.now, budgets, notionalLimits }: CoreExecutorOptions,
+  policies: {
+    pairs: PairExecutionPolicies;
+    rebalance: RebalancePolicy;
+    records: PairJobRecords;
+    requireRebalanceAuthority(venue: Venue, accountKey: string): void;
+  },
+  lifecycle: ExecutionLifecycle,
+  openLedgerExtension: (authority: ExecutionAuthority) => LedgerExtension<Pruned, PublicApi>,
+) {
   const { pairs, rebalance, records, requireRebalanceAuthority } = policies;
   const { marketOfJob } = records;
   // Caps are optional; a malformed cap stops the start instead of being ignored.
   const limits = notionalLimits ? parseNotionalLimits(notionalLimits) : null;
-  // An override passed as undefined keeps the default instead of turning the budget into NaN arithmetic.
-  const budgets: Budgets = { ...DEFAULT_BUDGETS, ...Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined)) };
   // The client order id has three digits for a leg's order index (chaseOrderLimit caps both legs), and the band must stay strictly inside the book.
   if (!Number.isSafeInteger(budgets.hedgeAttempts) || budgets.hedgeAttempts < 1 || budgets.hedgeAttempts > 99) throw new ContractError(500, 'budget', 'hedgeAttempts 须为 1–99');
   if (!Number.isSafeInteger(budgets.chaseOrderLimit) || budgets.chaseOrderLimit < 1 || budgets.chaseOrderLimit > 999) throw new ContractError(500, 'budget', 'chaseOrderLimit 须为 1–999');
@@ -421,27 +401,11 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     if (venues.has(connector.venue)) throw new ContractError(500, 'duplicate_connector', `重复的 ${connector.venue} 连接器`);
     venues.set(connector.venue, connector);
   }
-  // Same rule as the order venues: the mainnet reaches only the real ASTER connectors, a simulation only simulated ones.
-  const asterTransport = environment === 'mainnet' ? 'live' : 'simulated';
-  for (const [name, connector] of [['划转', transferConnector], ['ADL', adlConnector], ['持仓展示', positionsConnector]] as const) {
-    if (connector && connector.capabilities.transport !== asterTransport) throw new ContractError(500, 'live_transport_refused', environment === 'mainnet' ? `实盘环境的 ASTER ${name}只接受真实连接器` : `模拟环境的 ASTER ${name}只接受模拟传输`);
-  }
   const db = store.db;
   const owner = randomUUID();
   let generation = 0, held = false, retired = false, closed = false, heldSince = 0;
   let lastLease: { at: number; expiresAt: number; initial: boolean } | null = null;
   let leaseLossDetail: string | null = null;
-  /** One pass at a time per loop; a second call while one runs joins it. */
-  const passes: Record<'all' | LoopName, Promise<void> | null> = { all: null, jobs: null, transfers: null, adl: null };
-  const singleFlight = (name: 'all' | LoopName, run: () => Promise<void>): Promise<void> => {
-    const current = passes[name];
-    if (current) return current;
-    const next = run().finally(() => { passes[name] = null; });
-    passes[name] = next;
-    return next;
-  };
-  /** The last transfer-pass failure written to the event log; the same reason is written at most once a minute. */
-  let transferTickFailure: { reason: string; at: number } | null = null, adlTickFailure: { reason: string; at: number } | null = null;
   /** Operations whose send is running in this process; any other prepared or sending row was interrupted. */
   const inFlight = new Set<string>();
 
@@ -544,8 +508,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       if (job.status === 'accepted' && !opsOf(job.id).length) finish(job, 'failed', '服务重启时任务尚未发送，已取消；请重新预览');
       else if (!job.holdNewSends) { job.holdNewSends = true; job.reason = isPair(job) ? '服务恢复：核对已发送委托；首腿不再新发并撤销挂单，已成交部分按落盘进度补发对冲腿' : '服务恢复：核对已发送的调平委托；不再新发并撤销挂单'; saveJob(job); event(job.id, 'job-held', {}); }
     }
-    transfers.recover();
-    adl.recover();
+    ledgerExtension.recover();
   }
 
   // ---- persistence -------------------------------------------------------------
@@ -809,19 +772,13 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     try { return await Promise.race([operation(controller.signal), deadline]); }
     finally { clearTimeout(timer); }
   }
-  // Transfers and ADL use this only as their send guard: the writer check, and no new send once a stop is draining.
+  // Auxiliary writers may reconcile during a drain, but their transport fence prevents new sends.
   let draining = false;
   const assertSendable = (): void => { assertWriter(); if (draining) throw new Error('服务正在停止，不再发出新的请求'); };
-  const transfers = createTransfers({ db, now, budgets, connector: transferConnector ?? null, write, assertWriter: assertSendable, callVenue, event, isWriterLost: error => error instanceof WriterLostError,
-    busy: pairId => adl.busy(pairId), adlSending: pairId => adl.sending(pairId), enableGuard, configGuard: transferConfigGuard,
-    // Only enabled pairs are watched for ADL here, so switching one on starts its watch afresh rather than catching up the pause.
-    ...(adlOnlyEnabledPairs ? { onEnabled: (pair: PairRecord, from: number) => adl.watchFrom(pair, from) } : {}) });
-  const adl: Adl = createAdl({ db, now, budgets, connector: adlConnector ?? null, write, assertWriter: assertSendable, callVenue, event, isWriterLost: error => error instanceof WriterLostError,
-    pairs: adlOnlyEnabledPairs ? () => transfers.records().filter(pair => pair.enabled || adl.busy(pair.id) !== null) : transfers.records,
-    // A pair switched off can still be given its ADL settings (the config's starting value) before it is taken over.
-    configurablePairs: transfers.records,
-    transferSending: pairId => transfers.sending(pairId) });
-  const positions = createPositions({ connector: positionsConnector ?? null, now, budgets, pairs: transfers.records, callVenue });
+  const ledgerExtension = openLedgerExtension({
+    db, now, acquire, write, assertSendable, callVenue, event,
+    isWriterLost: error => error instanceof WriterLostError,
+  });
   const readFailure = (error: unknown): never => {
     if (error instanceof ContractError) throw error;
     throw new ContractError(502, 'venue_read_failed', `交易所读取失败：${error instanceof Error ? error.message.slice(0, 160) : '未知错误'}`);
@@ -2326,25 +2283,17 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.job_id = j.id AND o.settled = 0)`;
   let prunedAt = 0;
   /** Deletes at most pruneBatch rows per table in one short transaction; returns what it removed. */
-  function prune(): { events: number; commands: number; previews: number; transfers: number; adl: number } {
+  function prune() {
     const cutoff = now() - budgets.historyRetentionMs, limit = budgets.pruneBatch;
     return write(() => {
       const events = Number(db.prepare(`DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE at < ? AND (job_id IS NULL OR job_id IN (${DONE_JOB})) ORDER BY seq LIMIT ?)`).run(cutoff, cutoff, limit).changes);
-      // Pair switches name a pair, not a job; past the retention period their request ids need no replay protection.
-      const commands = Number(db.prepare(`DELETE FROM commands WHERE request_id IN (SELECT request_id FROM commands WHERE accepted_at < ? AND (kind IN ('transfer-enable', 'transfer-config', 'adl-config', 'adl-restart') OR job_id IN (${DONE_JOB})) LIMIT ?)`).run(cutoff, cutoff, limit).changes);
+      const commandKinds = ledgerExtension.retainedCommandKinds;
+      const placeholders = commandKinds.map(() => '?').join(', ');
+      const commands = Number(db.prepare(`DELETE FROM commands WHERE request_id IN (SELECT request_id FROM commands WHERE accepted_at < ? AND (kind IN (${placeholders}) OR job_id IN (${DONE_JOB})) LIMIT ?)`).run(cutoff, ...commandKinds, cutoff, limit).changes);
       const previews = Number(db.prepare(`DELETE FROM previews WHERE id IN (SELECT id FROM previews WHERE expires_at < ? AND (consumed_job IS NULL OR consumed_job IN (${DONE_JOB})) LIMIT ?)`).run(cutoff, cutoff, limit).changes);
-      // A settled transfer is only history: used receipts, cooldown and pacing live on the pair, which is kept.
-      const transfers = Number(db.prepare('DELETE FROM transfers WHERE id IN (SELECT id FROM transfers WHERE settled = 1 AND created_at < ? ORDER BY created_at LIMIT ?)').run(cutoff, limit).changes);
-      // ADL history: settled batches of closed incidents, then the closed incidents left without batches, then handled evidence.
-      // Settings and scan progress live on adl_pairs, which is kept; recent fills (24 h) are far inside the retention period.
-      const adlBatches = Number(db.prepare(`DELETE FROM adl_batches WHERE id IN (SELECT b.id FROM adl_batches b JOIN adl_incidents i ON i.id = b.incident_id
-        WHERE b.settled = 1 AND i.final = 1 AND b.created_at < ? ORDER BY b.created_at LIMIT ?)`).run(cutoff, limit).changes);
-      const adlIncidents = Number(db.prepare(`DELETE FROM adl_incidents WHERE id IN (SELECT i.id FROM adl_incidents i WHERE i.final = 1 AND i.created_at < ?
-        AND NOT EXISTS (SELECT 1 FROM adl_batches b WHERE b.incident_id = i.id) ORDER BY i.created_at LIMIT ?)`).run(cutoff, limit).changes);
-      const adlEvidence = Number(db.prepare('DELETE FROM adl_evidence WHERE key IN (SELECT key FROM adl_evidence WHERE pending = 0 AND updated_at < ? ORDER BY updated_at LIMIT ?)').run(cutoff, limit).changes);
-      const adl = adlBatches + adlIncidents + adlEvidence;
-      if (events + commands + previews + transfers + adl) event(null, 'history-pruned', { events, commands, previews, transfers, adl, before: cutoff });
-      return { events, commands, previews, transfers, adl };
+      const removed = { events, commands, previews, ...ledgerExtension.prune(cutoff, limit) };
+      if (Object.values(removed).some(count => count > 0)) event(null, 'history-pruned', { ...removed, before: cutoff });
+      return removed;
     });
   }
 
@@ -2356,8 +2305,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     try { prune(); } catch (error) { if (error instanceof WriterLostError) throw error; }
   }
 
-  /** Two-leg jobs: reconcile, hedge and cancel. Transfers and ADL run in passes of their own. */
-
+  /** Reconcile, hedge and cancel jobs. */
   async function runJobs(): Promise<void> {
     if (!acquire()) return;
     maintain();
@@ -2396,44 +2344,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       } catch (error) { if (error instanceof WriterLostError) throw error; }
     }
   }
-  /**
-   * Margin transfers. A slow venue holds up only this pass: it is scheduled apart from the jobs and from ADL,
-   * which share nothing with it but the lease and append-only event rows.
-   */
-  async function runTransfers(): Promise<void> {
-    if (!acquire()) return;
-    try { await transfers.tick(); }
-    catch (error) {
-      if (error instanceof WriterLostError) throw error;
-      const reason = error instanceof Error ? error.message.slice(0, 160) : '未知';
-      const at = now();
-      if (!transferTickFailure || transferTickFailure.reason !== reason || at - transferTickFailure.at >= 60_000) {
-        try { write(() => event(null, 'transfer-tick-failed', { reason })); transferTickFailure = { reason, at }; }
-        catch (inner) { if (inner instanceof WriterLostError) throw inner; }
-      }
-    }
-  }
-  /** ADL incidents, on their own schedule so neither a slow transfer nor a slow job delays the emergency reduction. */
-  async function runAdl(): Promise<void> {
-    if (!acquire()) return;
-    try { await adl.tick(); }
-    catch (error) {
-      if (error instanceof WriterLostError) throw error;
-      const reason = error instanceof Error ? error.message.slice(0, 160) : '未知';
-      const at = now();
-      if (!adlTickFailure || adlTickFailure.reason !== reason || at - adlTickFailure.at >= 60_000) {
-        try { write(() => event(null, 'adl-tick-failed', { reason })); adlTickFailure = { reason, at }; }
-        catch (inner) { if (inner instanceof WriterLostError) throw inner; }
-      }
-    }
-  }
-  const tickJobs = (): Promise<void> => singleFlight('jobs', runJobs);
-  const tickTransfers = (): Promise<void> => singleFlight('transfers', runTransfers);
-  const tickAdl = (): Promise<void> => singleFlight('adl', runAdl);
-  /** One pass of each loop in turn, as tests and the measurement script drive it; the entry schedules the three apart. */
-  function tick(): Promise<void> {
-    return singleFlight('all', async () => { await tickJobs(); await tickTransfers(); await tickAdl(); });
-  }
+  const tickJobs = singleFlight(runJobs);
 
   const history = createJobHistory(db, id => {
     const job = readJob(id), ops = opsOf(id), final = FINAL_JOB.has(job.status);
@@ -2502,34 +2413,8 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     confirmNotCreated,
     releaseStrategy,
     observe,
-    tick,
     tickJobs,
-    tickTransfers,
-    tickAdl,
     jobView,
-    registerTransferPair: transfers.registerPair,
-    setTransferEnabled: transfers.setEnabled,
-    setTransferConfig: transfers.setConfig,
-    transferPairs: transfers.pairs,
-    /** Each readable pair's switch and stored settings only, without the balances, open transfer or blocks of a pair view. */
-    transferPairSettings: (): { id: string; enabled: boolean; config: TransferConfig }[] => transfers.records().map(pair => ({ id: pair.id, enabled: pair.enabled, config: pair.config })),
-    /** Unmasked pair records for internal service-level engines (e.g. bilateral GTX unwind). */
-    transferPairAccounts: (): { id: string; enabled: boolean; mainAccountId: string; long: string; short: string }[] =>
-      transfers.records().map(pair => ({ id: pair.id, enabled: pair.enabled, mainAccountId: pair.mainAccountId, long: pair.long, short: pair.short })),
-    /** Unmasked accounts of the pairs that may still write: enabled, or with an ADL incident not yet finished. */
-    writableAccounts: (): string[] => [...new Set(transfers.records().filter(pair => pair.enabled || adl.busy(pair.id) !== null).flatMap(pair => [pair.mainAccountId, pair.long, pair.short]))],
-    corruptTransferPairs: transfers.corruptPairs,
-    recentTransfers: transfers.recent,
-    transferHistory: transfers.history,
-    adlPairs: adl.pairs,
-    adlIncident: adl.incident,
-    recentAdlIncidents: adl.recent,
-    adlHistory: adl.history,
-    setAdlConfig: adl.setConfig,
-    restartAdl: adl.restart,
-    /** One read round of every paired ASTER account; never part of tick(), so a slow read cannot hold up the jobs, transfers or ADL. */
-    refreshPositions: positions.refresh,
-    asterPositions: positions.view,
     unfinished: () => unfinishedJobs().map(job => job.id),
     /** null when no caps are configured. */
     environment,
@@ -2549,22 +2434,21 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     /** Principal ids are masked: the page needs to tell accounts apart, not to see who they are. */
     accounts: () => (db.prepare('SELECT * FROM accounts WHERE environment = ? ORDER BY venue').all(environment) as unknown as AccountRow[])
       .map(row => ({ venue: row.venue, accountMode: row.account_mode, credentialVersion: row.credential_version, accountId: maskId(row.account_id) })),
-    /**
-     * Stops writing and hands the lease back so a clean restart need not wait for expiry.
-     * A write still in flight then fails the fence; its operation stays sending and the next writer recovers it as unknown.
-     */
-    /** Starts a drain: cancel rule evaluations and stop new transfer and ADL sends. Accepted jobs can still settle. */
+    /** Refuses new acceptance and auxiliary sends. Accepted jobs can still settle. */
     stopSending(): void {
       if (draining) return;
       draining = true;
       lifecycle.sendingStopped();
     },
+    /**
+     * Stops writing and hands the lease back so a clean restart need not wait for expiry.
+     * A write still in flight then fails the fence; its operation stays sending and the next writer recovers it as unknown.
+     */
     close() {
       if (closed) return;
       closed = true;
       lifecycle.close();
-      adl.close();
-      positions.close();
+      ledgerExtension.close();
       if (held && !retired) {
         store.tx(() => db.prepare('UPDATE writer SET expires_at = ? WHERE id = 1 AND owner = ? AND generation = ?').run(now(), owner, generation));
         retired = true;
@@ -2590,5 +2474,5 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     get draining() { return draining; },
     get closed() { return closed; },
   };
-  return { executor, history, pairExecution };
+  return { executor, history, pairExecution, extensionApi: ledgerExtension.api };
 }

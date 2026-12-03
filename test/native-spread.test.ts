@@ -488,24 +488,30 @@ test('首腿成交后的对冲允许兼容目录更新，合约面值变化则�
   });
 });
 
-test('未启用原生新任务的执行器接管旧任务时仍验证合约面值并保锁', () => fixture(async h => {
-  const command = confirm((await h.ex.nativePreview(manual, SESSION)).id);
-  const id = h.ex.confirm(command, SESSION).job.id;
-  await h.ex.tickJobs();
-  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
-  h.ex.close();
-  h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit], now: () => h.clock.now });
-  assert.equal(h.ex.acquire(), true);
-  assert.equal(h.ex.nativeConfigured(), false);
-  assert.equal(h.ex.confirmedJob(command.requestId, command.previewId, SESSION), id);
-  await assert.rejects(h.ex.nativePreview(manual, SESSION), { code: 'native_unavailable' });
+for (const rulesFail of [false, true]) {
+  test(`原生规则${rulesFail ? '库无法打开' : '未启用'}时接管旧任务仍验证合约面值并保锁`, () => fixture(async h => {
+    const command = confirm((await h.ex.nativePreview(manual, SESSION)).id);
+    const id = h.ex.confirm(command, SESSION).job.id;
+    await h.ex.tickJobs();
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit], now: () => h.clock.now,
+      nativeRules: rulesFail ? () => { throw new Error('模拟原生规则库无法打开'); } : undefined,
+    });
+    assert.equal(h.ex.acquire(), true);
+    assert.equal(h.ex.nativeConfigured(), rulesFail);
+    assert.equal(h.ex.confirmedJob(command.requestId, command.previewId, SESSION), id);
+    await assert.rejects(h.ex.nativePreview(manual, SESSION), { code: 'native_unavailable' });
+    assert.deepEqual(await h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation: 'native-start', requestId: randomUUID() },
+      { subject: SESSION, signal: new AbortController().signal }), { state: rulesFail ? 'unavailable' : 'unknown' });
 
-  h.bybit.instruments.get(manual.symbol)!.contractSize = '10';
-  const job = await settle(h, id);
-  assert.deepEqual([job.status, job.locked, job.market], ['attention', true, 'native']);
-  assert.match(job.reason ?? '', /原生合约目录规则已变化/);
-  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
-}));
+    h.bybit.instruments.get(manual.symbol)!.contractSize = '10';
+    const job = await settle(h, id);
+    assert.deepEqual([job.status, job.locked, job.market], ['attention', true, 'native']);
+    assert.match(job.reason ?? '', /原生合约目录规则已变化/);
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+  }));
+}
 
 test('规则达到指定轮数即结束，停止与规则二次预览交错时不接受新任务', () => fixture(async h => {
   const spec = { ...auto, automation: { ...auto.automation, rounds: 2 } };

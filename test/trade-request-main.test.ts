@@ -1,23 +1,25 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { ContractError } from '../src/contracts.ts';
-import { createExecutor } from '../src/executor.ts';
+import { createExecutor, type Executor } from '../src/executor.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
-import { openStore } from '../src/store.ts';
-import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
+import { openStore, type Store } from '../src/store.ts';
+import { SIM_ACCOUNTS, SIM_TRANSFER_PAIR, createSimulatedVenues } from '../src/simulation.ts';
 import { tradeRequestIdForDomain } from '../src/trade-request.ts';
-import { bindAccounts, createHarness, openIntent, SESSION, settle, type Harness } from './harness.ts';
+import { bindAccounts, createHarness, openIntent, SESSION, START, settle, type Harness } from './harness.ts';
 
 const nativeTicket = {
   symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10,
   automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' },
 } as const;
 
-async function status(h: Harness, domain: 'aster' | 'execution', operation: string, requestId: string, subject = SESSION) {
+async function status(h: Pick<Harness, 'ex'>, domain: 'aster' | 'execution', operation: string, requestId: string, subject = SESSION) {
   return h.ex.tradeRequestReaders[domain].read({ domain, operation, requestId }, { subject, signal: new AbortController().signal });
 }
 
@@ -44,6 +46,127 @@ test('主执行：任务回执与原号冲突跨清理、失租和接管保留',
   assert.throws(() => restart.confirm({ ...body, previewId: randomUUID() }, SESSION), error => error instanceof ContractError && error.code === 'request_reused');
   assert.equal(restart.recentJobs(10).length, 1);
   assert.deepEqual(await status(h, 'execution', 'confirm', requestId, 'other-session'), { state: 'unknown' });
+});
+
+const executionBaselineVersion = process.env.TP_EXECUTION_ENTRY_BASELINE_VERSION ?? '0.168.0';
+test(`正式 v${executionBaselineVersion} 与候选往返接管同一执行库：沿用原号、原任务和在途委托`, async t => {
+  const baseline = process.env.TP_EXECUTION_ENTRY_BASELINE_SOURCE;
+  if (!baseline) { t.skip(`没有提供 v${executionBaselineVersion} 源码`); return; }
+  assert.equal(JSON.parse(readFileSync(join(baseline, 'package.json'), 'utf8')).version, executionBaselineVersion);
+  const previousExecutor = await import(pathToFileURL(join(baseline, 'src/executor.ts')).href) as typeof import('../src/executor.ts');
+  const previousRules = await import(pathToFileURL(join(baseline, 'src/native-spread/rules.ts')).href) as typeof import('../src/native-spread/rules.ts');
+  const previousStore = await import(pathToFileURL(join(baseline, 'src/store.ts')).href) as typeof import('../src/store.ts');
+  const previous = { createExecutor: previousExecutor.createExecutor, createNativeRules: previousRules.createNativeRules, openStore: previousStore.openStore };
+  const current = { createExecutor, createNativeRules, openStore };
+  const dir = mkdtempSync(join(tmpdir(), 'tp-execution-entry-'));
+  const file = join(dir, 'executor.sqlite');
+  let at = START;
+  const { binance, bybit } = createSimulatedVenues(() => at);
+  let closeActive: () => void = () => {};
+  t.after(() => { try { closeActive(); } finally { rmSync(dir, { recursive: true, force: true }); } });
+
+  let generation = 0;
+  function takeOver(version: typeof current): { ex: Executor; store: Store } {
+    closeActive();
+    const store = version.openStore(file);
+    closeActive = () => store.close();
+    const ex = version.createExecutor({ store, connectors: [binance, bybit], now: () => at, nativeRules: version.createNativeRules });
+    closeActive = () => { try { ex.close(); } finally { store.close(); } };
+    assert.equal(ex.acquire(), true);
+    assert.equal(ex.generation, ++generation);
+    return { ex, store };
+  }
+  const nextNumber = () => tradeRequestIdForDomain('execution', randomUUID());
+  const dispatches = () => [binance.arrived.place, bybit.arrived.place];
+  async function receipt(ex: Executor, operation: string, requestId: string, kind: string, id: string) {
+    const result = await status({ ex }, 'execution', operation, requestId);
+    assert.equal(result.state, 'accepted');
+    assert.deepEqual(result.receipt.reference, { kind, id });
+    assert.deepEqual(await status({ ex }, 'execution', operation, requestId, 'another-login'), { state: 'unknown' });
+  }
+  async function finish(ex: Executor, id: string) {
+    for (let i = 0; i < 8; i++) {
+      at += 1_000;
+      await ex.tickJobs();
+      const job = ex.jobView(id);
+      if (job.status === 'completed') return job;
+    }
+    assert.fail(`任务 ${id} 未结清：${JSON.stringify(ex.jobView(id))}`);
+  }
+
+  const original = takeOver(previous);
+  const schemaVersion = original.store.schemaVersion();
+  bindAccounts(original.ex);
+  binance.setBook(nativeTicket.symbol, { bid: '98999', ask: '99000' });
+  bybit.setBook(nativeTicket.symbol, { bid: '99990', ask: '99991' });
+  const { id: ruleId } = await original.ex.nativePreview(nativeTicket, SESSION);
+  const start = { previewId: ruleId, requestId: nextNumber(), confirmLive: true };
+  assert.equal(original.ex.startNative(start, SESSION).duplicate, false);
+  await original.ex.tickNative();
+  const [nativeJob] = original.ex.nativeState().jobs;
+  assert.ok(nativeJob);
+  const nativeConfirm = original.store.db.prepare(`SELECT json_extract(json, '$.requestId') AS requestId,
+    json_extract(json, '$.previewId') AS previewId FROM jobs WHERE id=?`).get(nativeJob.id);
+  assert.ok(typeof nativeConfirm?.requestId === 'string' && typeof nativeConfirm.previewId === 'string');
+  binance.inject({ operation: 'place', mode: 'partial', filled: '0.006' });
+  await original.ex.tickJobs();
+  const originalLead = original.ex.jobView(nativeJob.id).legs[0]!.operation;
+  assert.ok(originalLead);
+  assert.equal(originalLead.filledQuantity, '0.006');
+  assert.deepEqual(dispatches(), [1, 0]);
+
+  const candidate = takeOver(current);
+  assert.equal(candidate.store.schemaVersion(), schemaVersion);
+  await receipt(candidate.ex, 'native-start', start.requestId, 'native-rule', ruleId);
+  assert.equal(candidate.ex.startNative(start, SESSION).duplicate, true);
+  assert.throws(() => candidate.ex.startNative(start, 'another-login'), { code: 'request_reused' });
+  assert.equal(candidate.ex.confirmedJob(nativeConfirm.requestId, nativeConfirm.previewId, `native-rule:${ruleId}`), nativeJob.id);
+  const hedged = await finish(candidate.ex, nativeJob.id);
+  assert.deepEqual(hedged.legs.map(leg => leg.filledQuantity), ['0.006', '0.006']);
+  assert.equal(hedged.legs[0]!.operation?.clientOrderId, originalLead.clientOrderId);
+  assert.deepEqual(dispatches(), [1, 1]);
+  await candidate.ex.tickNative();
+  assert.deepEqual(candidate.ex.nativeState().rules.map(rule => [rule.id, rule.phase, rule.held]), [[ruleId, 'holding', '0.006']]);
+  const stop = { requestId: nextNumber(), session: SESSION };
+  assert.equal(candidate.ex.stopNative(ruleId, stop).phase, 'ended');
+
+  const gold = await candidate.ex.preview({ market: 'goldoil', preset: 'same-exchange', action: 'open', timeoutMs: 60_000, legs: [
+    { venue: 'binance', symbol: 'CLUSDT', side: 'short', orderType: 'market', notional: '1000' },
+    { venue: 'binance', symbol: 'XAUUSDT', side: 'long', orderType: 'market', notional: '1000' },
+  ] }, SESSION);
+  const confirm = { previewId: gold.id, requestId: nextNumber(), confirmLive: true };
+  const goldId = candidate.ex.confirm(confirm, SESSION).job.id;
+  binance.inject({ operation: 'place', mode: 'lost-response' });
+  await candidate.ex.tickJobs();
+  const unacknowledgedLead = candidate.ex.jobView(goldId).legs[0]!.operation;
+  assert.equal(unacknowledgedLead?.state, 'unknown');
+  assert.deepEqual(dispatches(), [2, 1]);
+
+  const rollback = takeOver(previous);
+  assert.equal(rollback.store.schemaVersion(), schemaVersion);
+  await receipt(rollback.ex, 'native-stop', stop.requestId, 'native-rule', ruleId);
+  await receipt(rollback.ex, 'confirm', confirm.requestId, 'job', goldId);
+  assert.equal(rollback.ex.stopNative(ruleId, stop).phase, 'ended');
+  assert.equal(rollback.ex.confirm(confirm, SESSION).job.id, goldId);
+  assert.equal(rollback.ex.recentJobs(10).length, 2);
+  assert.deepEqual(dispatches(), [2, 1]);
+  const recoveredGold = await finish(rollback.ex, goldId);
+  assert.equal(recoveredGold.legs[0]!.operation?.clientOrderId, unacknowledgedLead.clientOrderId);
+  assert.deepEqual(recoveredGold.legs.map(leg => [leg.symbol, leg.filledQuantity, leg.attempts]), [['CLUSDT', '14.28', 1], ['XAUUSDT', '0.377', 1]]);
+  assert.deepEqual(dispatches(), [3, 1]);
+
+  const upgraded = takeOver(current);
+  await receipt(upgraded.ex, 'native-start', start.requestId, 'native-rule', ruleId);
+  await receipt(upgraded.ex, 'native-stop', stop.requestId, 'native-rule', ruleId);
+  await receipt(upgraded.ex, 'confirm', confirm.requestId, 'job', goldId);
+  assert.deepEqual(upgraded.ex.goldoilHeld(), {
+    [`binance:simulated:${SIM_ACCOUNTS.binance}`]: { long: { XAUUSDT: '0.377' }, short: { CLUSDT: '14.28' }, uncertain: { long: [], short: [] } },
+  });
+  await upgraded.ex.tick();
+  await upgraded.ex.tickNative();
+  assert.deepEqual(upgraded.ex.unfinished(), []);
+  assert.deepEqual(upgraded.ex.nativeState().rules.map(rule => [rule.id, rule.phase]), [[ruleId, 'ended']]);
+  assert.deepEqual(dispatches(), [3, 1]);
 });
 
 test('ASTER：接管后原开关回执有效，配对禁用后同号重放不再启用', async t => {

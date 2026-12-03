@@ -33,7 +33,7 @@ H2（v0.52.0）在此之上加了同所两腿名义平衡的读数、阈值设�
 ## 3 架构
 
 - `src/contracts.ts`：`HYNIX_SYMBOLS`，并入两所的可执行与可读合约；`parseIntent` 认 `market: 'hynix'`。
-- `src/executor.ts`：预览按 `notional` 折算数量、海力士不做等桶核对、`settleJob` 海力士按比例；`recentJobs` 可按品种过滤；任务视图多 `market`。
+- [海力士执行模块](../src/hynix/execution-module.ts)提供等名义金额和单腿调平政策。正式服务注入规则持仓核查，供预览和确认事务同步调用。独立主网执行器无法核实规则归属时，拒绝手动调平并指向正式服务。任务视图按品种过滤仍由核心处理。
 - 海力士用 `HYNIX_SYMBOLS` 创建独立的行情与持仓读取器。`src/hynix/market.ts` 计算 ADR 对正股的同所溢价、跨所价差，并在持仓轮次读取合约规格，供第 7 节的平衡读数与建议使用。[公共读取器](../src/dual-leg/market-reader.ts) · [海力士视图](../src/hynix/market.ts)
 - `src/service/oil.ts`：`prepareOil` 同时建海力士行情；接口 `GET /api/hynix/market`、`GET /api/hynix/state`（须登录，未配置 `oil` 时 404），原油页只列原油任务。
 - 飞书：任务消息按品种写（海力士写各腿数量、均价与溢价率）。

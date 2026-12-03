@@ -1,0 +1,39 @@
+import type { ExecutionEntryBinding, ExecutionEntryContext, ExecutionEntryModule } from '../execution-entry-contracts.ts';
+import type { TradeRequestStatusReader } from '../trade-request.ts';
+import { createNativeExecution } from './executor-runtime.ts';
+import { nativePairPolicy } from './order-policy.ts';
+import type { createNativeRules } from './rules.ts';
+
+export interface NativeExecutionOptions {
+  /** The process that owns native-spread accounts lends its rule journal to the execution entry. */
+  nativeRules?: typeof createNativeRules;
+}
+
+export function createNativeExecutionModule({ store, connectors, environment }: ExecutionEntryContext, { nativeRules }: NativeExecutionOptions) {
+  let native: ReturnType<typeof createNativeExecution>;
+  return {
+    pair: {
+      ...nativePairPolicy,
+      checkManualOwnership: (plan, session) => native.checkManualOwnership(plan, session),
+    },
+    lifecycle: {
+      accountChanged: () => native.accountChanged(),
+      jobFinalized: job => native.jobFinalized(job),
+      sendingStopped: () => native.sendingStopped(),
+      close: () => native.close(),
+    },
+    bind({ executor, pairExecution }: ExecutionEntryBinding) {
+      // Recovering native orders still needs the pair policy when no new rules can be created.
+      native = createNativeExecution({ db: store.db, connectors, environment, executor, pairExecution, createNativeRules: nativeRules });
+      const { api } = native;
+      const tradeRequests: TradeRequestStatusReader = {
+        writePaths: ['/api/native-spread/start', '/api/native-spread/stop'],
+        operations: ['native-start', 'native-stop'],
+        read({ operation, requestId }, { subject }) {
+          return api.nativeTradeRequestStatus(operation, requestId, subject);
+        },
+      };
+      return { api, tradeRequests };
+    },
+  } satisfies ExecutionEntryModule;
+}

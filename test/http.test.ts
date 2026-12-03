@@ -33,8 +33,8 @@ async function login(base: string, token = TOKEN): Promise<string> {
   assert.equal(response.status, 303);
   return (response.headers.get('set-cookie') ?? '').split(';')[0];
 }
-async function withServer(run: (base: string, cookie: string, h: ReturnType<typeof createHarness>) => Promise<void>) {
-  const h = createHarness();
+async function withServer(run: (base: string, cookie: string, h: ReturnType<typeof createHarness>) => Promise<void>, options?: Parameters<typeof createHarness>[0]) {
+  const h = createHarness(options);
   bindAccounts(h.ex);
   const { server, base } = await startServer(h);
   try { await run(base, await login(base), h); }
@@ -748,6 +748,43 @@ test('HTTP v1：写入别名保留原鉴权、标记、输入检查，只开放�
   assert.equal((await post(base, path, body, { cookie })).status, 200);
   assert.equal(h.ex.recentJobs(10).length, 1);
 }));
+
+test('HTTP v1：原生启停别名按原请求号和登录会话回查，重复提交只处理同一规则', () => withServer(async (base, cookie, h) => {
+  const plan = await post(base, '/api/native-spread/preview', {
+    symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10,
+    automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' },
+  }, { cookie });
+  assert.equal(plan.status, 200);
+  const { id } = await jsonAs<{ id: string }>(plan);
+  const start = { previewId: id, requestId: executionRequestId(), confirmLive: true };
+  const stop = { id, requestId: executionRequestId() };
+  const otherCookie = await login(base);
+  const scenarios = [
+    ['native-start', '/api/native-spread/start', start],
+    ['native-stop', '/api/native-spread/stop', stop],
+  ] as const;
+  for (const [operation, path, body] of scenarios) {
+    const versioned = tradeRequestWritePath(path);
+    assert.equal((await post(base, versioned, body, {})).status, 401);
+    assert.equal((await post(base, path, body, { cookie })).status, 400);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await post(base, versioned, body, { cookie });
+      assert.equal(response.status, 200);
+      if (operation === 'native-start') assert.equal((await jsonAs<{ duplicate: boolean }>(response)).duplicate, attempt > 0);
+      else assert.equal((await jsonAs<{ phase: string }>(response)).phase, 'ended');
+    }
+    const answer = await requestStatus(base, 'execution', operation, body.requestId, cookie);
+    assert.equal(answer.status, 200);
+    const { state, receipt } = await jsonAs<{ state: string; receipt: { reference: unknown } }>(answer);
+    assert.equal(state, 'accepted');
+    assert.deepEqual(receipt.reference, { kind: 'native-rule', id });
+    assert.deepEqual(await (await requestStatus(base, 'execution', operation, body.requestId, otherCookie)).json(),
+      { version: 1, domain: 'execution', operation, requestId: body.requestId, state: 'unknown' });
+  }
+  assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.id, rule.phase]), [[id, 'ended']]);
+  assert.deepEqual(h.ex.nativeState().jobs, []);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+}, { nativeSpread: true }));
 
 test('HTTP v1：正式 v0.166.2 找不到新版写入路径，不确认或启用', async t => {
   const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;

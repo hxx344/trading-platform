@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { statSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { cycleEdges, readDependencies, readSourceGraph, runtimeGraph } from './architecture-graph.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -40,6 +41,34 @@ function checkBaseline(actual: Iterable<string>, existing: readonly string[]) {
   assert.deepEqual([...actual].sort(), [...existing].sort(), '核对具体引用及原因；解除的例外须同时从基线删除');
 }
 
+function parsed(file: string): ts.SourceFile {
+  return ts.createSourceFile(file, readFileSync(join(root, file), 'utf8'), ts.ScriptTarget.Latest);
+}
+
+function namedValueImports(file: ts.SourceFile): Map<string, { path: string; exported: string }> {
+  const imports = new Map<string, { path: string; exported: string }>();
+  for (const node of file.statements) {
+    if (!ts.isImportDeclaration(node) || !ts.isStringLiteralLike(node.moduleSpecifier) || node.importClause?.isTypeOnly) continue;
+    const names = node.importClause?.namedBindings;
+    if (!names || !ts.isNamedImports(names)) continue;
+    const path = posix.join(posix.dirname(file.fileName), node.moduleSpecifier.text);
+    for (const item of names.elements) {
+      if (!item.isTypeOnly) imports.set(item.name.text, { path, exported: item.propertyName?.text ?? item.name.text });
+    }
+  }
+  return imports;
+}
+
+const facade = 'src/executor.ts';
+const registry = 'src/execution-entry-modules.ts';
+const entryContracts = 'src/execution-entry-contracts.ts';
+const businessDeclarations = {
+  oil: 'src/oil/execution-module.ts',
+  hynix: 'src/hynix/execution-module.ts',
+  goldoil: 'src/goldoil/execution-module.ts',
+  native: 'src/native-spread/execution-module.ts',
+} as const;
+
 test('架构基线：既有循环的具体文件边，含旧循环内的新增引用', () => {
   checkBaseline(cycleEdges(runtime), []);
 });
@@ -49,23 +78,79 @@ test('架构基线：基础设施、交易所接入和通用执行代码的运�
   checkBaseline(upwardEdges(runtime), []);
 });
 
-test('执行器装配入口为生产、模拟和 canary 提供同一套业务政策', () => {
+test('执行器入口只加载通用能力和声明目录，业务选择归属声明', () => {
   assert.equal(layer('src/legs/executor.ts'), 2);
-  assert.equal(layer('src/executor.ts'), 3);
-  checkBaseline(runtime.get('src/executor.ts')!, [
-    'src/contracts.ts', 'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/legs/legacy-pair-records.ts', 'src/legs/single-flight.ts',
-    'src/oil/execution-policy.ts', 'src/hynix/execution-policy.ts', 'src/goldoil/held.ts',
-    'src/native-spread/executor-runtime.ts', 'src/native-spread/order-policy.ts',
-    'src/aster/execution-runtime.ts',
+  assert.equal(layer(facade), 3);
+  checkBaseline(runtime.get(facade)!, [
+    registry, 'src/legs/executor.ts', 'src/legs/legacy-pair-records.ts', 'src/legs/single-flight.ts', 'src/aster/execution-runtime.ts',
   ]);
-  for (const entry of ['src/service/main.ts', 'src/main.ts', 'src/live/canary.ts']) {
-    assert.ok(runtime.get(entry)?.has('src/executor.ts'), entry);
+  checkBaseline(source.get(facade)!.types, [
+    registry, entryContracts, 'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/trade-request.ts', 'src/aster/execution-runtime.ts',
+  ]);
+  checkBaseline(runtime.get(entryContracts)!, []);
+
+  const businessTerms = new Set([
+    ...Object.keys(businessDeclarations), 'nativeRules', 'checkHynixRebalance', 'goldoilHeld', 'nativeTradeRequestStatus',
+    'native-start', 'native-stop',
+  ]);
+  const unexpected: string[] = [];
+  function checkTerms(node: ts.Node) {
+    if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) &&
+        (businessTerms.has(node.text) || node.text.startsWith('/api/native-spread/'))) unexpected.push(node.text);
+    ts.forEachChild(node, checkTerms);
+  }
+  checkTerms(parsed(facade));
+  assert.deepEqual(unexpected, []);
+});
+
+test('执行器声明目录中四个市场各自绑定其业务模块', () => {
+  const dependencies = runtime.get(registry);
+  assert.ok(dependencies, registry);
+  checkBaseline(dependencies, Object.values(businessDeclarations));
+  const file = parsed(registry);
+  const imports = namedValueImports(file);
+  const factory = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'createExecutionEntryModules');
+  assert.ok(factory && ts.isFunctionDeclaration(factory));
+  const expression = factory.body?.statements.find(ts.isReturnStatement)?.expression;
+  const declaration = expression && ts.isSatisfiesExpression(expression) ? expression.expression : expression;
+  assert.ok(declaration && ts.isObjectLiteralExpression(declaration));
+  assert.equal(declaration.properties.length, Object.keys(businessDeclarations).length);
+  const registered = declaration.properties.map(item => {
+    assert.ok(ts.isPropertyAssignment(item) && ts.isIdentifier(item.name));
+    const value = ts.isCallExpression(item.initializer) ? item.initializer.expression : item.initializer;
+    assert.ok(ts.isIdentifier(value));
+    return [item.name.text, imports.get(value.text)?.path];
+  });
+  assert.deepEqual(Object.fromEntries(registered), businessDeclarations);
+});
+
+test('发布入口：生产、模拟和 canary 都通过共用执行器加载全部业务声明', () => {
+  const declarations = new Set<string>([registry, ...Object.values(businessDeclarations)]);
+  for (const [entry, callCount] of [['src/service/main.ts', 1], ['src/main.ts', 2], ['src/live/canary.ts', 1]] as const) {
+    const file = parsed(entry);
+    const names = new Set([...namedValueImports(file)].filter(([, item]) => item.path === facade && item.exported === 'createExecutor').map(([name]) => name));
+    let actualCalls = 0;
+    function countCalls(node: ts.Node) {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(node.expression.text)) actualCalls++;
+      ts.forEachChild(node, countCalls);
+    }
+    countCalls(file);
+    assert.equal(actualCalls, callCount, entry);
+    // A direct import is reserved for the two composition steps, so another entry cannot bypass the common catalogue.
+    const reachable = new Set<string>([entry]);
+    for (const from of reachable) {
+      for (const target of runtime.get(from) ?? []) {
+        if (declarations.has(target)) assert.equal(from, target === registry ? facade : registry, from + ' -> ' + target);
+        reachable.add(target);
+      }
+    }
+    for (const declaration of declarations) assert.ok(reachable.has(declaration), entry + ' -> ' + declaration);
   }
 });
 
 test('执行服务的 HTTP、运行循环和清单装配只加载公用能力', () => {
   const sharedModuleFiles = new Set(['src/service/module-config.ts', 'src/service/module-switch.ts']);
-  const domainExecution = new Set(['src/executor.ts', 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts']);
+  const domainExecution = new Set([facade, registry, 'src/transfer.ts', 'src/adl.ts', 'src/positions.ts']);
   const boundaryEntries = ['src/http.ts', 'src/runtime.ts', 'src/service/executor-modules.ts', 'src/module-routes.ts'];
   for (const entry of boundaryEntries) {
     const reachable = new Set([entry]);

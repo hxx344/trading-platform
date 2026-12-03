@@ -85,16 +85,8 @@
   - 加 `GOLD_SYMBOL`、`GOLDOIL_SYMBOLS`；`Market` 加 `'goldoil'`（名称「金油」），`XAUUSDT` 并入三所的可执行与可读合约。
   - `marketOfSymbols(symbols)` 按全部腿判断品种，替代原来只看一个合约的 `marketOfSymbol`（已删除，避免再按首腿判断）。
   - `parsePairIntent` 认 `goldoil`：按金额下单的规则同海力士，同所两腿须一金一油，跨所 `symbol` 只能是 XAU。
-- **`src/executor.ts`**，品种判断的调用点：
-  - `marketOfJob` 改用全部腿；
-  - `planBatches`：凡不是原油都走按比例分批；
-  - `planPair`：只有原油做等桶核对，预览不带 `barrels`；
-  - `settleJob`：不是原油都按比例结算；
-  - 成交明细里的数量单位，以及任务视图的 `market`。
-  - `recentJobs(limit, market)` 的过滤：
-    - `goldoil`：任一腿为 `XAUUSDT`；
-    - `oil`：首腿属原油且没有 XAU 腿；
-    - `hynix`：不变。
+- [金油执行模块](../src/goldoil/execution-module.ts)提供等名义金额政策。公开的 `goldoilHeld()` 在实例创建后绑定到当前执行账本的成交历史，按已知成交计算持有量并保留结果未知标记。
+- 通用核心按已登记的政策分批并结算，金油按计划比例处理。[旧任务识别](../src/legs/legacy-pair-records.ts)检查全部腿。任一腿为 `XAUUSDT` 的任务记为金油，即使首腿是原油。历史列表也按这个口径过滤。
 - **`src/service/oil.ts`**：
   - 遗留任务提示按全部腿判断品种。
   - `prepareOil` 多一份金油行情。

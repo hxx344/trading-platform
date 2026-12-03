@@ -1,6 +1,6 @@
 # 架构样板 · 公开资金费率排行
 
-日期 2026-12-03。开发基线为 `5fbd19b`（`v0.164.0`），中央正式回退目标为 `9b61871`（`v0.165.0`）。**R3，市场独立复核完成，Ubuntu 验收待集成 CI。** 风险来自 market 状态目录的引入、服务启动时的目录归属及相邻包交接。业务语义与回退见 [公开资金费率排行](../funding-ranking.md)。
+日期 2026-12-03。开发基线为 `5fbd19b`（`v0.164.0`），中央正式回退目标为 `9b61871`（`v0.165.0`）。**R3，市场独立复核与 Ubuntu 候选验收均已完成。** 风险来自 market 状态目录的引入、服务启动时的目录归属及相邻包交接。业务语义与回退见 [公开资金费率排行](../funding-ranking.md)。
 
 本次范围为 `5fbd19b..codex/arch-v164-market`。排行和检查点在 `src/funding-ranking/`，IPC 入口与装配在 `src/market/`，沿用的采集器和费率函数位于 `src/monitor/perpetual-feed.ts`、`src/vendor/perpetual-spreads.ts`。接入合约价差工作区的文件在 `web/src/`。部署变动集中于 market 单元、独占状态目录的安装校验和该组件的 systemd 验收。中央另行核对 HTTP 会话鉴权、执行面装配与发布门禁。
 
@@ -18,9 +18,9 @@
 - Git for Windows 的 Bash 对 `deploy/install.sh`、`deploy/test-platform-systemd.sh` 运行 `-n`，语法检查通过。
 - Playwright 和 Edge 在替身后端以 1280 与 390 宽度验证。用排行函数生成应答，核对排名、费率周期、来源与采集时间、缺数与过期计数、503 后保留陈旧结果、上次快照、恢复、前进后退。未发现 CSP 或页面脚本错误。
 
-## 待核实
+## Ubuntu 候选验收
 
-- 在 Ubuntu CI 核对实际安装、状态目录权限、systemd 激活与相邻正式包回退。Windows 使用本机工具与替身，真实交易账户和服务器未参与验收。
+`42f06b6` 的真实 systemd 组件场景通过，核对初装、独占状态目录权限、检查点读取、重复安装与 market 失败测试包回退。场景使用候选源码构建的 `v99.1.x` 测试包。Windows 排行验证使用本机工具和替身。真实交易账户与服务器未参与验收。[行情与 DEX 场景](https://github.com/hxx344/trading-platform/actions/runs/47127242316/job/144327049542)
 
 `test/market-funding-ranking.test.ts` 由 `scripts/test.ts` 当前的 `test/*.test.ts` 自动收录。
 

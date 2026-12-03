@@ -66,6 +66,8 @@ Windows 原生 `pnpm check` 通过。72 项原生价差、策略与回放及架�
 
 ## 中央联合复测
 
-中央在 `1f7a441` 用 Windows Node 24.22.1 运行 `test/executor.test.ts` 与 `test/goldoil.test.ts`，56 项通过，零失败、零跳过。执行器停发、失租、原委托核对、接管和金油持仓计算纳入同一候选验证。原生规则联合复测同时核对了二次预览、受理与停发，加上正式 `v0.165.0` 的六个同库回退场景。原油、金油与 `v0.164.0` 的双向接管仍按原工作包范围记载。独立复核与 Ubuntu 服务验收待登记。[执行器用例](../../test/executor.test.ts) · [金油用例](../../test/goldoil.test.ts) · [原生回退记录](2026-12-03-architecture-strategy.md)
+中央在 `1f7a441` 用 Windows Node 24.22.1 运行 `test/executor.test.ts` 与 `test/goldoil.test.ts`，56 项通过，零失败、零跳过。执行器停发、失租、原委托核对、接管和金油持仓计算纳入同一候选验证。原生规则联合复测同时核对了二次预览、受理与停发，加上正式 `v0.165.0` 的六个同库回退场景。原油、金油与 `v0.164.0` 的双向接管仍按原工作包范围记载。该轮 Windows 复测时，独立复核与 Ubuntu 服务验收尚待登记。[执行器用例](../../test/executor.test.ts) · [金油用例](../../test/goldoil.test.ts) · [原生回退记录](2026-12-03-architecture-strategy.md)
 
 `8fb4457` 在共享预览入口接入持续开仓的逐腿时钟观察。联合代码 `c6f9ce1` 进一步要求持续开仓在首笔受理写入前同时核对墙钟和单调期限。中央 Windows `pnpm check` 通过，执行器与四腿 115 项通过，零失败、零跳过，涵盖普通预览、四腿预览、失租和已有任务恢复。最终到期修复通过独立复核。此前的金油业务测试仍对应 `1f7a441`。[执行器用例](../../test/executor.test.ts) · [四腿用例](../../test/four-leg.test.ts) · [受理边界审查](2026-12-03-architecture-execution-clock-final.md)
+
+`42f06b6` 的 Ubuntu 候选 CI 通过完整安装、八个测试分片和七组真实 systemd 场景。组件激活、失败回退和部署记录修复使用候选源码构建的测试包与项目固定样例。上述正式旧版同库证据仍来自 Windows 本机测试。[候选 CI](https://github.com/hxx344/trading-platform/actions/runs/47127242316)

@@ -18,7 +18,7 @@ import {
 import {
   SCALP_EXIT_SHORT, SCALP_LIVE_LIMIT_RANGES, SCALP_LIVE_PAIR_RANGES, SCALP_LIVE_STATE_LABELS, SCALP_PATH, SCALP_PRESET_MAP, SCALP_PRESETS,
   activePositionRemaining, applyPresetToPairForm, detectMatchingPresetId, findDuplicateEntropyContracts, mergeServerIntoDraft, orphanScalpPairs, parseScalpConfigForm,
-  sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpReasonLabel, summarizeOrderLatency,
+  sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpLinkLatency, scalpReasonLabel, summarizeOrderLatency,
   type ScalpConfigForm, type ScalpDraftState, type ScalpLimitsForm, type ScalpPairForm,
 } from './varlighter-scalp-form.ts';
 
@@ -231,6 +231,7 @@ export function VarLighterScalp({
   const selectedPairForm = selectedKey ? form.pairs[selectedKey] ?? null : null;
   const selectedRecPreset = selectedCandidate ? SCALP_PRESET_MAP.get(selectedCandidate.recommendedPresetId) : null;
   const latencyStats = summarizeOrderLatency(data);
+  const linkLatency = scalpLinkLatency(data);
   const pausedEntries = Object.entries(data.paused);
   const hasStuck = data.positions.some(p => p.state === 'stuck');
   const winRate = data.totals.trades > 0 ? `${(data.totals.wins / data.totals.trades * 100).toFixed(0)}%` : '—';
@@ -686,6 +687,11 @@ export function VarLighterScalp({
           均滑点 {latencyStats.avgSlippageBps === null ? '—' : `${latencyStats.avgSlippageBps.toFixed(2)} bps`}
         </span>
       </div>
+      {linkLatency ? (
+        <p className="vl-note">
+          Binance 行情到达本机（近 5 分钟）：{linkLatency.feed}；Hyperliquid 下单连接往返（近 1 小时）：{linkLatency.exec}。两项都不含链上撮合时间。
+        </p>
+      ) : null}
       {latencyStats.recentOrders.length ? (
         <div className="vl-table">
           <table>

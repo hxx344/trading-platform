@@ -388,3 +388,20 @@ export function summarizeOrderLatency(view: ScalpLiveView): {
 }
 
 export const activePositionRemaining = (pos: Pick<ScalpLivePosition, 'qty' | 'exitQty'>): number => Math.max(0, pos.qty - pos.exitQty);
+
+const linkMs = (value: number | null | undefined): string => value === null || value === undefined || !Number.isFinite(value) ? '—' : `${Math.abs(value) < 10 ? value.toFixed(1) : Math.round(value)}ms`;
+
+/** 发单链路上两段的观测（docs/dexspread.md 第 55 节）：Binance 行情到本机、本机到 Hyperliquid 下单连接的往返。旧版服务没有这些字段时返回 null，页面不显示这一行。 */
+export function scalpLinkLatency(view: Pick<ScalpLiveView, 'leadFeed' | 'entropyExec'>): { feed: string; exec: string } | null {
+  const lag = view.leadFeed.lag;
+  const ping = view.entropyExec?.pingRttMs;
+  if (!lag && !ping) return null;
+  let feed = '—';
+  if (lag && lag.rawMs.n > 0) {
+    // 没有时钟差估计时只能给原始差值，它含两边时钟的偏差，要标出来。
+    const dist = lag.adjustedMs ?? lag.rawMs;
+    feed = `P50 ${linkMs(dist.p50)} / P90 ${linkMs(dist.p90)}${lag.adjustedMs ? '' : '（未校正时钟差）'} · ${lag.rawMs.n} 条`;
+  }
+  const exec = ping && ping.n > 0 ? `P50 ${linkMs(ping.p50)} / P90 ${linkMs(ping.p90)} · ${ping.n} 次` : '—';
+  return { feed, exec };
+}

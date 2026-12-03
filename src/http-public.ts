@@ -100,7 +100,7 @@ export function openModuleSse(request: IncomingMessage, response: ServerResponse
   return {
     signal,
     get closed() { return response.destroyed || response.writableEnded; },
-    get pendingBytes() { return response.writableLength + (compressed ? output.writableLength : 0); },
+    get pendingBytes() { return response.writableLength + output.writableLength; },
     get needsDrain() { return response.writableNeedDrain || output.writableNeedDrain; },
     write: frame => output.write(frame),
     end: () => output.end(),

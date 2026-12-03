@@ -1,0 +1,20 @@
+import { createBookOperations } from './books.ts';
+import { createFundingRankingData } from './funding-ranking-data.ts';
+import { createMonitorData } from './monitor-data.ts';
+import { createOptionData } from './options-data.ts';
+import type { MarketOperations } from './protocol.ts';
+import { createVenueFeeds } from './venue-feeds.ts';
+
+/** Static IPC groups. Ranking shares the monitor feed, and both venue groups share one adapter. */
+export function createMarketModules(directory: string | undefined): Readonly<Record<string, MarketOperations>> {
+  const venues = createVenueFeeds();
+  const monitor = createMonitorData();
+  return {
+    books: createBookOperations(),
+    options: createOptionData(),
+    fundingRanking: createFundingRankingData({ feed: monitor.fundingFeed, directory }),
+    monitor,
+    ondo: venues,
+    crossex: venues,
+  };
+}

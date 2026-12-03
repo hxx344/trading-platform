@@ -1425,18 +1425,28 @@ VAR_COOLDOWN_JS
   as_user "$user" timeout --kill-after=1 5 "$NODE_BIN" --input-type=module -e "$program" "$@"
 }
 handoff_var_cooldown() { # target executor, target market, previous market, whether executor must change
-  local exe=$1 market=$2 previous_market=$3 change_ex=$4 mode=legacy retry_at
-  [[ -d "$MARKET_STATE" ]] || return 0
+  local exe=$1 market=$2 previous_market=$3 change_ex=$4 mode=legacy market_source=0 retry_at=0
   if [[ -n "$exe" && -f "$exe/src/service/observer-bridge.ts" ]]; then
     if [[ -n "$market" && -f "$market/src/market/observer-protocol.ts" ]]; then return 0; fi
     mode=bridge
   fi
-  [[ -f "$APP_DIR/market/src/market/observer-protocol.ts" ||
-     ( -n "$previous_market" && -f "$previous_market/src/market/observer-protocol.ts" ) ]] || return 0
+  if [[ -d "$MARKET_STATE" && ( -f "$APP_DIR/market/src/market/observer-protocol.ts" ||
+       ( -n "$previous_market" && -f "$previous_market/src/market/observer-protocol.ts" ) ) ]]; then
+    market_source=1
+  fi
+  if [[ "$mode" == bridge ]] && ((!market_source)); then return 0; fi
   if [[ "$mode" == legacy ]]; then
-    # An already running old executor has been the collector. An outgoing newer one must release its lease.
-    if [[ -n "$exe" ]] && ((!change_ex)) && running_from "$SERVICE" "$exe"; then return 0; fi
-    : >"$APP_DIR/.restarting-executor" && steady systemctl stop "$SERVICE" || return 1
+    # An unchanged running old executor already owns the collector.
+    if ((!change_ex)) && systemctl is-active --quiet "$SERVICE" &&
+       { [[ -z "$exe" ]] || running_from "$SERVICE" "$exe"; }; then return 0; fi
+    if [[ -e "$UNIT_FILE" ]] || [[ $(systemctl show --value -p LoadState "$SERVICE" 2>/dev/null) == loaded ]]; then
+      : >"$APP_DIR/.restarting-executor" && steady systemctl stop "$SERVICE" || return 1
+    fi
+  fi
+  if ((!market_source)); then
+    # A previous market-only rollback may have left the latest deadline in the executor's handoff file.
+    var_cooldown_io "$SERVICE_USER" legacy "$DATA_DIR" 0
+    return $?
   fi
   if [[ -f "$UNIT_DIR/$MARKET.service" ]]; then
     if [[ -n "$market" && -f "$market/src/market/observer-protocol.ts" ]] &&

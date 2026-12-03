@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createMarketClient } from '../src/market/ipc.ts';
@@ -96,20 +96,106 @@ server.listen(socket);
   } finally { fallback.close(); }
 });
 
-test('只回退 market 后，旧 IPC 镜像无法缩短安装器转交的限流期限', t => {
-  const { executor } = state(t);
-  const now = Date.now();
+function nativeBash(): string | undefined {
+  if (process.platform !== 'win32') return 'bash';
+  try {
+    const gitExecPath = execFileSync('git', ['--exec-path'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const bash = resolve(gitExecPath, '../../../bin/bash.exe');
+    return existsSync(bash) ? bash : undefined;
+  } catch { return undefined; }
+}
+
+test('安装器依次只回退 market 和 executor，旧采集仍读到期限', t => {
+  const nativeShell = nativeBash();
+  if (!nativeShell) { t.skip('找不到原生 Git Bash'); return; }
+  const bash = nativeShell;
+  const { root, market, executor } = state(t);
+  const app = join(root, 'app'), units = join(root, 'units');
+  const modern = join(root, 'modern'), legacy = join(root, 'legacy');
+  const executorUnit = join(units, 'trading-platform.service');
+  const activeMarketMarker = join(app, 'market', 'src', 'market', 'observer-protocol.ts');
+  for (const dir of [units, legacy, join(modern, 'src', 'service'), join(modern, 'src', 'market'), dirname(activeMarketMarker)]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  for (const marker of [activeMarketMarker, join(modern, 'src', 'service', 'observer-bridge.ts'), join(modern, 'src', 'market', 'observer-protocol.ts')]) {
+    writeFileSync(marker, '');
+  }
+  writeFileSync(executorUnit, 'unit\n');
+  writeFileSync(join(units, 'trading-platform-market.service'), 'unit\n');
+
+  const shellPath = (path: string) => path.replaceAll('\\', '/');
+  function record(name: string, exe: string, marketPin: string, key: string) {
+    const path = join(root, name);
+    mkdirSync(path);
+    const files = { current: shellPath(path), executor: shellPath(exe), market: shellPath(marketPin),
+      'executor-key': key, 'executor.service': 'unit' };
+    for (const [file, value] of Object.entries(files)) writeFileSync(join(path, file), value + '\n');
+    return path;
+  }
+
+  // Use the real activation gate and both file operations. Stub host service calls on the temporary deployment.
+  const source = installer.replaceAll('\r\n', '\n');
+  const handoffStart = source.indexOf('var_cooldown_io() {');
+  const handoffEnd = source.indexOf('\nenable_service() {', handoffStart);
+  const activateStart = source.indexOf('\nactivate() {', handoffEnd);
+  const activateEnd = source.indexOf('\n  if [[ -n "$ctl" ]]; then', activateStart);
+  assert.ok(handoffStart >= 0 && handoffEnd > handoffStart && activateStart > handoffEnd && activateEnd > activateStart);
+  const script = [
+    'set -euo pipefail',
+    'APP_DIR=$1 UNIT_DIR=$2 MARKET_STATE=$3 DATA_DIR=$4 NODE_BIN=$5 RUNNING_EX=$8',
+    'UNIT_FILE="$UNIT_DIR/trading-platform.service" SERVICE=trading-platform MARKET=trading-platform-market',
+    'MARKET_USER=market SERVICE_USER=executor TEST_MODE=0 configured=1',
+    'id() { printf "12000\\n"; }',
+    'log() { printf "%s\\n" "$*" >&2; }',
+    'read_value() { if [[ -e "$1" ]]; then cat -- "$1"; fi; }',
+    'steady() { "$@"; }',
+    'running_from() { [[ "$RUNNING_EX" == "$2" ]]; }',
+    'systemctl() { case "$1" in stop) printf "stop %s\\n" "$2";; is-active) [[ -n "$RUNNING_EX" ]];; esac; }',
+    'as_user() { local user=$1; shift 4; printf "%s %s\\n" "$user" "$5" >&3; "$@"; }',
+    'exec 3>&1',
+    source.slice(handoffStart, handoffEnd),
+    source.slice(activateStart, activateEnd) + '\n}',
+    'activate "$6" "$7"',
+  ].join('\n') + '\n';
+  function apply(to: string, from: string, running = modern, marketState = market): string[] {
+    const args = [app, units, marketState, executor, process.execPath, to, from, running].map(shellPath);
+    const run = spawnSync(bash, ['--noprofile', '--norc', '-s', '--', ...args], {
+      input: script, encoding: 'utf8', timeout: 12_000, env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' },
+    });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim().split(/\r?\n/).filter(Boolean);
+  }
+
+  const before = record('before', modern, modern, 'modern');
+  const compatible = record('compatible', modern, modern, 'modern-rebuilt');
+  const mixed = record('mixed', modern, legacy, 'modern');
+  const after = record('after', legacy, legacy, 'legacy');
+  const now = Date.now(), finalDeadline = String(now + 95_000), earlier = String(now + 20_000);
   const mirror = openStatsCooldown(executor, () => now);
-  const finalDeadline = String(now + 95_000);
-  transfer('bridge', executor, finalDeadline);
-  mirror.save(now + 20_000);
-  assert.equal(readFileSync(join(executor, primary), 'utf8').trim(), String(now + 20_000));
+  writeFileSync(join(market, primary), finalDeadline + '\n');
+
+  assert.deepEqual(apply(compatible, before), []);
+  assert.equal(existsSync(join(executor, handoff)), false);
+  assert.deepEqual(apply(mixed, before), ['stop trading-platform-market', 'market export', 'executor bridge']);
+  rmSync(activeMarketMarker);
+  rmSync(join(app, '.restarting-market'));
+  mirror.save(Number(earlier));
+  assert.equal(readFileSync(join(executor, primary), 'utf8').trim(), earlier);
   assert.equal(readFileSync(join(executor, handoff), 'utf8').trim(), finalDeadline);
   assert.equal(openStatsCooldown(executor, () => now + 22_000).until, Number(finalDeadline));
 
-  // A later executor-only rollback preserves the most recent deadline under the old file name.
-  transfer('legacy', executor, String(now + 40_000));
-  assert.equal(transfer('export', executor), finalDeadline);
+  assert.deepEqual(apply(after, mixed), ['stop trading-platform', 'executor legacy']);
+  assert.equal(readFileSync(join(executor, primary), 'utf8').trim(), finalDeadline);
+  rmSync(join(app, '.restarting-executor'));
+  assert.deepEqual(apply(after, after, legacy), [], '已经运行的旧 executor 保持运行');
+
+  writeFileSync(join(executor, primary), earlier + '\n');
+  assert.deepEqual(apply(after, mixed, modern, join(root, 'missing-market')), ['stop trading-platform', 'executor legacy']);
+  assert.equal(readFileSync(join(executor, primary), 'utf8').trim(), finalDeadline);
+
+  rmSync(executorUnit);
+  assert.deepEqual(apply(after, mixed, '', join(root, 'missing-market')), ['executor legacy'], '没有已安装的执行单元时直接检查本地期限');
 });
 
 test('安装器只传有限的未来时刻，并保留目标中更晚的值', t => {

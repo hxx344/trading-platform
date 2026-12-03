@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { anySignal } from '../any-signal.mjs';
-import { dexCommandKey, writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
+import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import { isOrderBenchRequestId } from '../dex/order-bench-receipt.ts';
 import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
@@ -102,6 +102,7 @@ export interface OrderBenchQuote {
 
 export interface OrderBenchDeps {
   store: OrderBenchStore;
+  commandClaimState(requestId: string): 'free' | 'claimed' | 'unavailable';
   keys: LiveKeysStore | null;
   now: () => number;
   monoNow: () => number;
@@ -922,7 +923,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         if (prior.fingerprint !== fingerprint) fail(409, 'request_conflict', '此请求编号已用于另一份下单测速参数');
         return { ...view(), receipt: receipt(requestId, prior) };
       }
-      if (store.state(dexCommandKey(requestId)) !== null) fail(409, 'request_conflict', '该编号属于新版交易请求，请在原入口核对');
+      const claim = deps.commandClaimState(requestId);
+      if (claim === 'claimed') fail(409, 'request_conflict', '该编号属于新版交易请求，请在原入口核对');
+      if (claim === 'unavailable') fail(503, 'receipt_unavailable', '下单测速编号暂无法核对，请保留原编号');
     }
     if (savedRunProblem) fail(503, 'storage_unavailable', savedRunProblem);
     if (activeRun) fail(409, 'bench_running', '已有下单测速任务正在运行，请等待完成或先停止');

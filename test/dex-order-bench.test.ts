@@ -101,7 +101,7 @@ function recoveryFixture(t: TestContext) {
   const store = openVarLighterStore(file), keys = setupKeys(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const make = () => createOrderBencher({
-    store, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
+    store, keys, commandClaimState: createDexCommandStore(store, () => T0).claimState, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
     fetchImpl: async () => assert.fail('未决期间不能访问交易所'), trader: () => assert.fail('未决期间不能发单'),
     venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
     quote: () => ({ bid: 182, ask: 182.2, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
@@ -132,7 +132,7 @@ test('测速受理和运行起点一起持久化，发送前崩溃也能查到�
   let sends = 0;
   const trader: VenueTrader = { async place() { sends++; throw new Error('测试应在送单前中止'); }, async resolve() { throw new Error('没有探针'); } };
   const make = (db: ReturnType<typeof openVarLighterStore>, fetchImpl: () => Promise<Response>) => createOrderBencher({
-    store: db, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
+    store: db, keys, commandClaimState: createDexCommandStore(db, () => T0).claimState, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
     fetchImpl, trader: () => trader, venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
     quote: () => ({ bid: 182, ask: 182.2, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
   });
@@ -299,7 +299,7 @@ test('测速意图在发送前单独落盘，模拟进程退出、滚动历史�
   let entered!: () => void;
   const enteredPlace = new Promise<void>(r => { entered = r; });
   const make = () => createOrderBencher({
-    store, keys, now: () => T0, monoNow: () => 1000, stopped: () => false, stopSignal, log() {},
+    store, keys, commandClaimState: createDexCommandStore(store, () => T0).claimState, now: () => T0, monoNow: () => 1000, stopped: () => false, stopSignal, log() {},
     fetchImpl: async () => Response.json({ code: 200 }), venueProblem: () => null,
     markets: () => [MARKET_NVDA('lighter', { id: marketId })], market: () => MARKET_NVDA('lighter', { id: marketId }),
     quote: () => ({ bid: 182.10, ask: 182.20, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
@@ -481,6 +481,7 @@ test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 �
       const b = createOrderBencher({
         store,
         keys,
+        commandClaimState: createDexCommandStore(store, () => wall).claimState,
         now: () => wall,
         monoNow: () => mono,
         log: () => {},
@@ -891,6 +892,7 @@ test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期
     const bencher = createOrderBencher({
       store,
       keys,
+      commandClaimState: createDexCommandStore(store, () => wall).claimState,
       now: () => wall,
       monoNow: () => mono,
       log: () => {},
@@ -1143,7 +1145,7 @@ test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () =>
   }
 });
 
-for (const fault of ['read', 'claim', 'receipt'] as const) test(`停止测速在回执故障 (${fault}) 后不中断在途探针，只跳过后续探针`, async () => {
+for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`停止测速在回执故障 (${fault}) 后不中断在途探针，只跳过后续探针`, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-stop-'));
   const ac = new AbortController();
   const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
@@ -1161,9 +1163,26 @@ for (const fault of ['read', 'claim', 'receipt'] as const) test(`停止测速在
     let signalAtRelease1: boolean | null = null;
     let shutdownSignalAborted = false;
 
+    const stopId = randomUUID(), stopKey = dexCommandKey(stopId);
+    let failing = true;
+    const commands = createDexCommandStore({ ...store,
+      state(key) {
+        if (failing && fault === 'read' && key === stopKey) throw new Error('模拟测速命令查询失败');
+        return store.state(key);
+      },
+      setState(key, value, at) {
+        store.setState(key, value, at);
+        if (!failing) return;
+        if (fault === 'both-writes' && key.endsWith(stopId)) throw new Error('模拟两处测速编号写入失败');
+        if (key === stopKey && (fault === 'claim' || fault === 'receipt' && (value as { receipt?: unknown })?.receipt)) {
+          throw new Error('模拟测速命令写入失败');
+        }
+      },
+    }, () => wall);
     const bencher = createOrderBencher({
       store,
       keys,
+      commandClaimState: commands.claimState,
       now: () => wall,
       monoNow: () => mono,
       log: () => {},
@@ -1212,18 +1231,7 @@ for (const fault of ['read', 'claim', 'receipt'] as const) test(`停止测速在
 
     const started = bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 2, intervalMs: 500 });
     await probe1Entered;
-    const stopId = randomUUID();
-    const commands = createDexCommandStore({ ...store,
-      state(key) {
-        if (fault === 'read' && key === dexCommandKey(stopId)) throw new Error('模拟测速命令查询失败');
-        return store.state(key);
-      },
-      setState(key, value, at) {
-        store.setState(key, value, at);
-        if (key !== dexCommandKey(stopId)) return;
-        if (fault === 'claim' || fault === 'receipt' && (value as { receipt?: unknown })?.receipt) throw new Error('模拟测速命令写入失败');
-      },
-    }, () => wall);
+
     const subject = 's'.repeat(43), stopInput = { runId: started.active!.id };
     let calls = 0;
     const stop = async (body: unknown, commit?: DexCommandWrite) => {
@@ -1231,7 +1239,8 @@ for (const fault of ['read', 'claim', 'receipt'] as const) test(`停止测速在
       return { status: 200, body: bencher.stop(body, commit) };
     };
     const outcome = await commands.submit('order-bench-stop', { requestId: stopId, input: stopInput }, subject, stop, () => undefined);
-    assert.equal((outcome.body as TradeRequestStatus).state, 'unknown', '只有停机生效，写回执失败仍保留原号');
+    assert.equal((outcome.body as TradeRequestStatus).state, fault === 'read' ? 'accepted' : 'unknown');
+    assert.equal(commands.read('order-bench-stop', stopId, subject, () => undefined).state, fault === 'read' ? 'unavailable' : 'unknown');
     assert.ok(bencher.view().active, '停止后在途探针结束前仍保留运行状态');
     const conflict = await commands.submit('order-bench-stop', { requestId: stopId, input: { runId: 'other' } }, subject, stop, () => undefined);
     assert.equal(conflict.status, 409);
@@ -1248,7 +1257,13 @@ for (const fault of ['read', 'claim', 'receipt'] as const) test(`停止测速在
     assert.equal(bencher.alerts().length, 0);
     assert.equal(bencher.liveBlock('entropy', 'NVDA'), null);
 
-    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500 });
+    failing = false;
+    const legacyStart = { confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500 };
+    assert.throws(() => bencher.start({ ...legacyStart, requestId: stopId.toUpperCase() }),
+      (error: unknown) => error instanceof OrderBenchError && error.status === 409 && error.code === 'request_conflict');
+    assert.equal(bencher.view().active, null);
+    assert.equal(placeCalls, 1);
+    bencher.start({ ...legacyStart, requestId: randomUUID() });
     await probe2Entered;
     await bencher.idle();
     assert.equal(shutdownSignalAborted, true, '停服 idle() 须立即中止在途探针信号');
@@ -1318,6 +1333,7 @@ test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/tota
     const bencher = createOrderBencher({
       store,
       keys,
+      commandClaimState: createDexCommandStore(store, () => wall).claimState,
       now: () => wall,
       monoNow: () => mono,
       log: () => {},

@@ -52,17 +52,23 @@ test('无法读取浏览器存储时，停止测速和关闭实盘仍用原带�
   });
   const sent = [];
   t.mock.method(globalThis, 'fetch', async (path, options) => {
-    sent.push({ path, method: options.method, csrf: options.headers['x-pa-executor'], body: JSON.parse(options.body) });
+    const body = JSON.parse(options.body);
+    sent.push({ path, method: options.method, csrf: options.headers['x-pa-executor'], body });
+    if (body.input.runId === 'ob-old-dex') {
+      return Response.json({ code: 'dex_command_unsupported', notSentRequestId: body.requestId }, { status: 404 });
+    }
     throw new Error('response lost');
   });
   await assert.rejects(submitDexCommand('order-bench-stop', { runId: 'ob-anchored' }), /请查询原编号/);
   await assert.rejects(submitDexCommand('live-settings', { on: false }), /请查询原编号/);
+  await assert.rejects(submitDexCommand('order-bench-stop', { runId: 'ob-old-dex' }), /本次转发未派发，保留原编号/);
   await assert.rejects(submitDexCommand('order-bench-stop', { runId: 'ob-anchored' }), /已有待核对请求/);
   await assert.rejects(submitDexCommand('live-settings', { on: true }), /尚未发送/);
   await assert.rejects(submitDexCommand('live-close', { id: 'position-A' }), /尚未发送/);
   assert.deepEqual(sent.map(item => [item.path, item.method, item.csrf, item.body.input]), [
     ['/api/varlighter/commands/v1/order-bench-stop', 'POST', '1', { runId: 'ob-anchored' }],
     ['/api/varlighter/commands/v1/live-settings', 'POST', '1', { on: false }],
+    ['/api/varlighter/commands/v1/order-bench-stop', 'POST', '1', { runId: 'ob-old-dex' }],
   ]);
   assert.deepEqual(dexPendingCommands.getSnapshot().items.map(item => item.requestId), sent.map(item => item.body.requestId));
 });

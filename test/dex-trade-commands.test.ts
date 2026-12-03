@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
-import { dexCommandKey } from '../src/dex/command-write.ts';
+import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import { dexHttp, dexTradeRequestReader } from '../src/dex/http.ts';
 import { createDexClient, pageTimeoutMs } from '../src/dex/ipc.ts';
 import { startDex } from '../src/dex/main.ts';
@@ -167,8 +167,24 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
 
   const initialLive = (await live()).settings;
   assert.equal(initialLive.on, true);
+  const legacyStart = (requestId: string) => write('/api/varlighter/order-bench/start', {
+    requestId, confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1,
+  });
   const db = new DatabaseSync(join(dir, VARLIGHTER_FILE));
   try {
+    const originalKey = dexCommandKey(configA);
+    const changeAcceptedAt = db.prepare("UPDATE state SET json = json_set(json, '$.receipt.acceptedAt', ?) WHERE key = ?");
+    changeAcceptedAt.run('invalid', originalKey);
+    const brokenStatus = await status(configA, cookie, 'live-settings');
+    assert.equal(brokenStatus.status, 503);
+    assert.equal(((await brokenStatus.json()) as TradeRequestStatus).state, 'unavailable');
+    assert.equal((await json<TradeRequestStatus>(status(configA, other, 'live-settings'))).state, 'unknown');
+    assert.equal((await write(switchPath, { requestId: configA, input: { on: false } }, other)).status, 409);
+    assert.equal((await submit(configA, { revision: 2, global: { paused: true } })).status, 409);
+    assert.equal((await live()).settings.on, true);
+    changeAcceptedAt.run(firstLimit.receipt.acceptedAt, originalKey);
+    assert.deepEqual(await json<TradeRequestStatus>(status(configA, cookie, 'live-settings')), firstLimit);
+
     db.exec("CREATE TRIGGER fail_dex_receipt BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v1:%' AND json_type(NEW.json, '$.receipt') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'receipt fault'); END");
     const reduceId = randomUUID();
     const stopInput = { on: false, limits: { ...initialLive.limits, perTradeUsd: initialLive.limits.perTradeUsd + 1 } };
@@ -187,6 +203,9 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
     assert.equal((await json<TradeRequestStatus>(submit(pauseId, { revision: 2, global: { paused: true } }))).state, 'unknown');
     assert.equal((await view()).revision, 3);
     db.exec('DROP TRIGGER fail_dex_claim');
+    const alreadyClaimed = await legacyStart(pauseId);
+    assert.equal(alreadyClaimed.status, 409);
+    assert.equal(((await alreadyClaimed.json()) as { code: string }).code, 'request_conflict');
 
     await finishDex(); finishDex = async () => {};
     const afterOutage = startDex({ socket, stateDir: dir, build: 'reopened-after-outage', options: offline, log() {} });
@@ -198,6 +217,7 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
     assert.deepEqual(await json<TradeRequestStatus>(status(rejectedLost)), denied);
     assert.deepEqual(await json<TradeRequestStatus>(status(configA, cookie, 'live-settings')), firstLimit);
     assert.equal((await submit(pauseId, { revision: 3, global: { paused: false } })).status, 409);
+    assert.equal((await legacyStart(pauseId)).status, 409, '重启后旧入口仍拒绝应急停发占用的编号');
     assert.equal((await json<TradeRequestStatus>(status(pauseId))).state, 'unknown');
     assert.equal((await view()).revision, 3);
   } finally { db.close(); }
@@ -276,5 +296,110 @@ test('并发原号在异步业务检查期间只领取一次；受理事务失�
   assert.equal(store.state('fake-position'), 'closed');
   assert.deepEqual(reopened.read('live-dismiss', failedId, subject, project), { state: 'unknown' });
   await reopened.submit('live-dismiss', { ...raw, requestId: failedId }, subject, run, project);
+  assert.equal(executions, 2);
+});
+
+for (const fault of ['回执读取失败', '受理时间损坏'] as const) test(`${fault}时，已用编号仍拒绝跨会话、异操作和异内容，空闲编号仍可停发`, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-command-identity-')), file = join(dir, VARLIGHTER_FILE);
+  let store = openVarLighterStore(file);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const original = 'a'.repeat(43), other = 'b'.repeat(43);
+  const usedId = randomUUID(), newId = randomUUID();
+  const usedKey = dexCommandKey(usedId);
+  const originalInput = { requestId: usedId, input: { runId: 'ob-original' } };
+  const newInput = { requestId: newId, input: { runId: 'ob-current' } };
+  const project = () => undefined;
+  const executions: [unknown, boolean][] = [];
+  const run = async (input: Record<string, unknown>, commit?: DexCommandWrite) => {
+    executions.push([input.runId ?? 'other-operation', !!commit]);
+    commit?.(() => {}, String(input.runId ?? 'other-operation'));
+    return { status: 200, body: { ok: true } };
+  };
+  let failRead = false;
+  const startJournal = () => createDexCommandStore({ ...store,
+    state(key) {
+      if (failRead && key === usedKey) throw new Error('模拟主回执读失败');
+      return store.state(key);
+    },
+    setState(key, value, at) {
+      if (key === dexCommandKey(newId)) throw new Error('模拟新编号主表写失败');
+      store.setState(key, value, at);
+    },
+  }, () => 10);
+  let journal = startJournal();
+  const first = (await journal.submit('order-bench-stop', originalInput, original, run, project)).body as TradeRequestStatus;
+  assert.equal(first.state, 'accepted');
+  const durable = store.state<Record<string, unknown>>(usedKey)!;
+  if (fault === '回执读取失败') failRead = true;
+  else store.setState(usedKey, { ...durable, receipt: { ...(durable.receipt as object), acceptedAt: 'invalid' } }, 20);
+
+  const assertOriginalOwner = async () => {
+    assert.equal((await journal.submit('order-bench-stop', originalInput, other, run, project)).status, 409);
+    assert.equal((await journal.submit('live-settings', { requestId: usedId, input: { on: false } }, original, run, project)).status, 409);
+    assert.equal((await journal.submit('order-bench-stop', { requestId: usedId, input: { runId: 'ob-other' } }, original, run, project)).status, 409);
+    const duplicate = (await journal.submit('order-bench-stop', originalInput, original, run, project)).body as TradeRequestStatus;
+    assert.equal(duplicate.state, 'unavailable');
+    assert.equal(journal.read('order-bench-stop', usedId, original, project).state, 'unavailable');
+    assert.equal(journal.read('order-bench-stop', usedId, other, project).state, 'unknown');
+    assert.equal(store.commandIdentity('no-primary-record', `dexCommandReduction:v1:${usedId}`), null);
+    assert.deepEqual(executions, [['ob-original', true]]);
+  };
+  await assertOriginalOwner();
+  store.close();
+  store = openVarLighterStore(file);
+  journal = startJournal();
+  await assertOriginalOwner();
+
+  assert.equal(store.commandIdentity(dexCommandKey(newId), `dexCommandReduction:v1:${newId}`), null);
+  const reduction = (await journal.submit('order-bench-stop', newInput, other, run, project)).body as TradeRequestStatus;
+  assert.equal(reduction.state, 'unknown');
+  assert.deepEqual(executions, [['ob-original', true], ['ob-current', false]]);
+  assert.equal((await journal.submit('order-bench-stop', newInput, original, run, project)).status, 409);
+
+  failRead = false;
+  store.setState(usedKey, durable, 30);
+  const recovered = journal.read('order-bench-stop', usedId, original, project);
+  assert.ok(first.state === 'accepted' && recovered.state === 'accepted');
+  assert.deepEqual(recovered.receipt, first.receipt);
+});
+
+test('编号身份整体不可读时保留进程已知冲突，暂查不到归属的编号不执行停发', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-command-unavailable-'));
+  const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const original = 'a'.repeat(43), other = 'b'.repeat(43);
+  let offline = false, executions = 0;
+  const create = () => createDexCommandStore({ ...store,
+    commandIdentity(primary, fallback) {
+      if (offline) throw new Error('模拟编号身份查询不可用');
+      return store.commandIdentity(primary, fallback);
+    },
+    state(key) {
+      if (offline) throw new Error('模拟主回执查询不可用');
+      return store.state(key);
+    },
+  }, () => 10);
+  const liveJournal = create(), coldJournal = create();
+  const first = { requestId: randomUUID(), input: { runId: 'ob-original' } };
+  const newInput = { requestId: randomUUID(), input: { runId: 'ob-current' } };
+  const project = () => undefined;
+  const stop = async (_input: unknown, commit?: DexCommandWrite) => {
+    executions++;
+    commit?.(() => {}, 'ob-original');
+    return { status: 200, body: { ok: true } };
+  };
+  assert.equal((await liveJournal.submit('order-bench-stop', first, original, stop, project)).status, 200);
+
+  offline = true;
+  assert.equal((await liveJournal.submit('order-bench-stop', first, other, stop, project)).status, 409);
+  for (const request of [first, newInput]) {
+    const result = (await coldJournal.submit('order-bench-stop', request, other, stop, project)).body as TradeRequestStatus;
+    assert.equal(result.state, 'unavailable');
+  }
+  assert.equal(executions, 1);
+
+  offline = false;
+  assert.equal((await coldJournal.submit('order-bench-stop', first, other, stop, project)).status, 409);
+  assert.equal((await coldJournal.submit('order-bench-stop', newInput, other, stop, project)).status, 200);
   assert.equal(executions, 2);
 });

@@ -293,6 +293,15 @@ export function openVarLighterStore(file: string) {
   let pruneRevision = 0;
   const pruneSnapshots = db.prepare('DELETE FROM account_snapshots WHERE at < ?');
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
+  const readCommandIdentity = db.prepare(`
+    SELECT key, json_extract(valid_json, '$.subject') AS subject,
+      json_extract(valid_json, '$.operation') AS operation,
+      json_extract(valid_json, '$.fingerprint') AS fingerprint
+    FROM (
+      SELECT key, CASE WHEN json_valid(json) THEN json END AS valid_json
+      FROM state WHERE key IN (?, ?) ORDER BY key = ? DESC LIMIT 1
+    )
+  `);
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
   const upsertEntropyLink = db.prepare('INSERT INTO entropy_order_links(cloid, account_hash, position_id, purpose, coin, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cloid) DO UPDATE SET account_hash = excluded.account_hash, position_id = excluded.position_id, purpose = excluded.purpose, coin = excluded.coin, assumed_fee_bps = excluded.assumed_fee_bps, catalog_fee_bps = excluded.catalog_fee_bps, deployer_fee_scale = excluded.deployer_fee_scale, growth_mode = excluded.growth_mode, at = excluded.at');
   const selectEntropyLink = db.prepare('SELECT cloid, account_hash, position_id, purpose, coin, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode, at FROM entropy_order_links WHERE cloid = ?');
@@ -528,6 +537,9 @@ export function openVarLighterStore(file: string) {
       else transaction(write);
     },
     state<T>(key: string): T | null { const row = readState.get(key) as { json: string } | undefined; return row ? JSON.parse(row.json) as T : null; },
+    commandIdentity(primary: string, fallback: string) {
+      return readCommandIdentity.get(primary, fallback, primary) ?? null;
+    },
     setState(key: string, value: unknown, at: number): void { writeState.run(key, JSON.stringify(value), at); },
     saveEntropyOrderLink(link: StoredEntropyOrderLink): void {
       const cloid = link.cloid.startsWith('0x') || link.cloid.startsWith('0X') ? link.cloid.toLowerCase() : link.cloid;

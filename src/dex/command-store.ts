@@ -1,21 +1,25 @@
 import { createHash } from 'node:crypto';
-import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION,
+import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION, tradeRequestResolution,
   type TradeRequestReceipt, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestRejectionCode,
 } from '../trade-request.ts';
 import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
 import { DEX_COMMANDS, dexReductionInput, isDexCommandId, isDexOperation, type DexOperation } from './trade-commands.ts';
 
-interface CommandRow {
+interface CommandIdentity {
   subject: string;
   operation: DexOperation;
   fingerprint: string;
+}
+
+interface CommandRow extends CommandIdentity {
   receipt?: TradeRequestReceipt;
   result?: unknown;
   rejected?: { status: number; code: string };
 }
 
 interface CommandStorage {
+  commandIdentity(primary: string, fallback: string): unknown;
   state<T>(key: string): T | null;
   setState(key: string, value: unknown, at: number): void;
   writeLiveTransaction(write: () => void): void;
@@ -25,6 +29,16 @@ type Project = (operation: DexOperation, reference: string) => unknown;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const digest = (text: string): string => createHash('sha256').update(text).digest('hex');
 const unknownRequest: TradeRequestResolution = { state: 'unknown' };
+const unavailableRequest: TradeRequestResolution = { state: 'unavailable' };
+
+function isIdentity(value: unknown): value is CommandIdentity {
+  return record(value) && typeof value.subject === 'string' && /^[a-f0-9]{64}$/.test(value.subject)
+    && isDexOperation(value.operation) && typeof value.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(value.fingerprint);
+}
+
+function sameIdentity(a: CommandIdentity, b: CommandIdentity): boolean {
+  return a.subject === b.subject && a.operation === b.operation && a.fingerprint === b.fingerprint;
+}
 
 function canonicalJson(value: unknown, depth = 0): string {
   if (depth > 64) throw new Error('交易参数嵌套过深');
@@ -47,34 +61,53 @@ function accepted(receipt: TradeRequestReceipt, value?: unknown): TradeRequestRe
 
 const reductionKey = (id: string) => `dexCommandReduction:v1:${id}`;
 
+type Claim = CommandIdentity & { rowKey: string | null };
+type Lookup = Claim | null | 'unavailable';
+
 export function createDexCommandStore(store: CommandStorage, now: () => number) {
-  const retainedReductions = new Map<string, CommandRow>();
-  function readRow(key: string): CommandRow | null {
-    const row = store.state<CommandRow>(key);
-    if (row === null) return null;
-    if (!row || !/^[a-f0-9]{64}$/.test(row.subject) || !/^[a-f0-9]{64}$/.test(row.fingerprint) || !isDexOperation(row.operation)
-      || row.receipt && (row.rejected || row.receipt.reference?.kind !== DEX_COMMANDS[row.operation].reference
-        || typeof row.receipt.reference.id !== 'string' || !row.receipt.reference.id || typeof row.receipt.acceptedAt !== 'number'
-        || !Number.isFinite(row.receipt.acceptedAt) || row.receipt.acceptedAt < 0)
-      || row.rejected && (!Number.isInteger(row.rejected.status) || row.rejected.status < 400 || row.rejected.status >= 500
-        || typeof row.rejected.code !== 'string')) throw new Error('DEX 交易命令记录无效');
-    return row;
+  const retainedClaims = new Map<string, Claim>();
+  function find(id: string): Lookup {
+    const retained = retainedClaims.get(id);
+    if (retained) return retained;
+    const primary = dexCommandKey(id), fallback = reductionKey(id);
+    try {
+      const row = store.commandIdentity(primary, fallback);
+      if (row === null) return null;
+      if (!record(row) || !isIdentity(row) || (row.key !== primary && row.key !== fallback)) return 'unavailable';
+      const claim = { subject: row.subject, operation: row.operation, fingerprint: row.fingerprint, rowKey: row.key };
+      retainedClaims.set(id, claim);
+      return claim;
+    } catch { return 'unavailable'; }
   }
 
-  function get(id: string): CommandRow | null {
-    const key = id.toLowerCase();
-    const readReduction = () => retainedReductions.get(key) ?? readRow(reductionKey(key));
-    let row: CommandRow | null;
-    try { row = readRow(dexCommandKey(key)); }
-    catch (error) {
-      const retained = readReduction();
-      if (retained) return retained;
-      throw error;
-    }
-    return row ?? readReduction();
+  function readRow(claim: Claim): CommandRow | undefined {
+    if (claim.rowKey === null) return claim;
+    try {
+      const row = store.state<CommandRow>(claim.rowKey);
+      if (!isIdentity(row) || !sameIdentity(row, claim)) return undefined;
+      const { receipt, rejected } = row;
+      if (receipt !== undefined && (rejected !== undefined || typeof receipt?.acceptedAt !== 'number'
+        || receipt.reference?.kind !== DEX_COMMANDS[claim.operation].reference
+        || tradeRequestResolution({ state: 'accepted', receipt, result: { state: 'unavailable' } }).state !== 'accepted')) return undefined;
+      if (rejected !== undefined && (!rejected || !Number.isInteger(rejected.status) || rejected.status < 400
+        || rejected.status >= 500 || typeof rejected.code !== 'string')) return undefined;
+      return row;
+    } catch { return undefined; }
   }
 
-  function resolve(row: CommandRow, project: Project): TradeRequestResolution {
+  // A null return here means this transaction successfully reserved a previously unused number.
+  function reserve(id: string, row: CommandRow, rowKey: string): Lookup {
+    const observed: { prior: Lookup } = { prior: null };
+    store.writeLiveTransaction(() => {
+      observed.prior = find(id);
+      if (observed.prior === null) store.setState(rowKey, row, now());
+    });
+    if (observed.prior === null) retainedClaims.set(id, { ...row, rowKey });
+    return observed.prior;
+  }
+
+  function resolve(row: CommandRow | undefined, project: Project): TradeRequestResolution {
+    if (!row) return unavailableRequest;
     if (row.rejected) {
       const { status } = row.rejected;
       const code: TradeRequestRejectionCode = status === 400 ? 'invalid_request'
@@ -89,9 +122,16 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
   }
 
   return {
+    claimState(requestId: string): 'free' | 'claimed' | 'unavailable' {
+      const claim = find(requestId.toLowerCase());
+      if (claim === 'unavailable') return claim;
+      return claim === null ? 'free' : 'claimed';
+    },
+
     read(operation: DexOperation, requestId: string, subject: string, project: Project): TradeRequestResolution {
-      const row = get(requestId);
-      return row?.subject === digest(subject) && row.operation === operation ? resolve(row, project) : unknownRequest;
+      const claim = find(requestId.toLowerCase());
+      if (claim === 'unavailable') return unavailableRequest;
+      return claim?.subject === digest(subject) && claim.operation === operation ? resolve(readRow(claim), project) : unknownRequest;
     },
 
     async submit(operation: DexOperation, raw: unknown, session: string,
@@ -105,14 +145,16 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       try { fingerprint = digest(canonicalJson(input)); }
       catch { return refused(400, 'invalid_body', '交易参数格式无效'); }
 
+      const id = requestId.toLowerCase();
+      const primary = dexCommandKey(id);
       const row: CommandRow = { subject: digest(session), operation, fingerprint };
-      const save = () => store.setState(dexCommandKey(requestId), row, now());
+      const save = () => store.setState(primary, row, now());
       const reply = (resolution: TradeRequestResolution): DexPageAnswer => ({ status: 200, body: dexTradeStatus(operation, requestId, resolution) });
-      const existingReply = (previous: CommandRow): DexPageAnswer => {
-        if (previous.subject !== row.subject || previous.operation !== operation || previous.fingerprint !== fingerprint) {
-          return refused(409, TRADE_REQUEST_CONFLICT_CODE, '这个编号已用于另一请求，请核对原操作');
-        }
-        if (previous.rejected) return refused(previous.rejected.status, previous.rejected.code, '原请求未受理，请刷新核对', requestId);
+      const existingReply = (prior: Exclude<Lookup, null>): DexPageAnswer => {
+        if (prior === 'unavailable') return reply(unavailableRequest);
+        if (!sameIdentity(prior, row)) return refused(409, TRADE_REQUEST_CONFLICT_CODE, '这个编号已用于另一请求，请核对原操作');
+        const previous = readRow(prior);
+        if (previous?.rejected) return refused(previous.rejected.status, previous.rejected.code, '原请求未受理，请刷新核对', requestId);
         return reply(resolve(previous, project));
       };
       const reduction = dexReductionInput(operation, input);
@@ -120,27 +162,26 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
         await run(body);
         return reply(unknownRequest);
       };
-      const claim: { prior: CommandRow | null } = { prior: null };
+      const prior = find(id);
+      if (prior !== null) return existingReply(prior);
       try {
-        const prior = get(requestId);
-        if (prior) return existingReply(prior);
-        store.writeLiveTransaction(() => {
-          claim.prior = get(requestId);
-          if (!claim.prior) save();
-        });
+        const concurrent = reserve(id, row, primary);
+        if (concurrent !== null) return existingReply(concurrent);
       } catch (error) {
-        if (claim.prior) return existingReply(claim.prior);
         if (!reduction) throw error;
-        // Keep the original identity even if the normal journal could not record it.
-        const key = requestId.toLowerCase();
-        let prior: CommandRow | null = null;
-        try { prior = get(requestId); } catch { /* The journal is still unavailable. */ }
-        if (prior) return existingReply(prior);
-        try { store.writeLiveTransaction(() => store.setState(reductionKey(key), row, now())); }
-        catch { retainedReductions.set(key, row); }
+        // Fall back to a stop only while a trustworthy lookup still finds the number unused.
+        const afterFailure = find(id);
+        if (afterFailure !== null) return existingReply(afterFailure);
+        try {
+          const concurrent = reserve(id, row, reductionKey(id));
+          if (concurrent !== null) return existingReply(concurrent);
+        } catch {
+          const uncertain = find(id);
+          if (uncertain !== null) return existingReply(uncertain);
+          retainedClaims.set(id, { ...row, rowKey: null });
+        }
         return reduce(reduction);
       }
-      if (claim.prior) return existingReply(claim.prior);
 
       let receipt: TradeRequestReceipt | undefined;
       let commitAttempted = false, receiptFailed = false;

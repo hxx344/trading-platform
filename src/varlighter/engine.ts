@@ -942,8 +942,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue === 'xyz' ? 'entropy' : venue, symbol) ?? null,
   }) : null;
   for (const position of liveTrader?.active() ?? []) { const sample = store.latest(position.symbol); if (sample) latest.set(position.symbol, sample); }
+  const commands = createDexCommandStore(store, now);
   orderBencher = createOrderBencher({
     store,
+    commandClaimState: commands.claimState,
     keys: liveKeys ?? null,
     now,
     monoNow,
@@ -4070,7 +4072,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     /** 测试用：立即执行一次后台补核检查（定时器每 AGENT_TICK_MS 执行的同一函数）。 */
     entropyAgentTick: agentRefreshTick,
-    commands: createDexCommandStore(store, now),
+    commands,
     commandResult(operation: DexOperation, id: string): unknown {
       switch (DEX_COMMANDS[operation].reference) {
         case 'bench-run': return orderBencher.runStatus(id);

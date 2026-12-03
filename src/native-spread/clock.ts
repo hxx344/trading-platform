@@ -25,6 +25,20 @@ export function createQuoteClock(onStep: () => void) {
   let lastTrusted: QuoteClockReading | undefined;
   let previousTrustedOrigin: QuoteClockReading | undefined;
 
+  function beginCalibration(previous: QuoteClockBasis, reading: QuoteClockReading) {
+    // The latest trusted reading may already reflect the lower offset. Keep the old
+    // basis in the cutoff as well, so old source and receive times stay ambiguous.
+    previousTrustedOrigin ??= lastTrusted ?? previous.origin;
+    const project = (origin: QuoteClockReading) => origin.wallAt + (reading.monotonicAt - origin.monotonicAt);
+    const previousWall = Math.max(project(previousTrustedOrigin), project(previous.origin), reading.wallAt);
+    basis = {
+      epoch: previous.epoch + 1, origin: reading,
+      quotesAfter: Math.max(previous.quotesAfter, previousWall + CLOCK_STEP_MS),
+      stableAfter: reading.monotonicAt + CLOCK_STABILITY_MS,
+    };
+    onStep();
+  }
+
   function observe(reading: QuoteClockReading, initialize: true): QuoteClockBasis;
   function observe(reading: QuoteClockReading): QuoteClockBasis | undefined;
   function observe(reading: QuoteClockReading, initialize = false) {
@@ -32,16 +46,10 @@ export function createQuoteClock(onStep: () => void) {
       if (initialize) basis = { epoch: 0, origin: reading, quotesAfter: -Infinity, stableAfter: -Infinity };
     } else if ((last && shiftBetween(last, reading) < -CLOCK_STEP_MS) ||
       (previousTrustedOrigin && crossedClockStep(basis.origin, reading))) {
-      // Keep the last trusted projection while a calibration is still being confirmed.
-      // The newest plausible pre-step timestamp is ambiguous under the new offset.
-      previousTrustedOrigin ??= lastTrusted ?? basis.origin;
-      const previousWall = previousTrustedOrigin.wallAt + (reading.monotonicAt - previousTrustedOrigin.monotonicAt);
-      basis = {
-        epoch: basis.epoch + 1, origin: reading,
-        quotesAfter: Math.max(basis.quotesAfter, Math.max(previousWall, reading.wallAt) + CLOCK_STEP_MS),
-        stableAfter: reading.monotonicAt + CLOCK_STABILITY_MS,
-      };
-      onStep();
+      beginCalibration(basis, reading);
+    } else if (previousTrustedOrigin && last && last.monotonicAt < basis.stableAfter && shiftBetween(basis.origin, reading) > 0) {
+      // Keep the highest offset through the stabilization wait, before quotes can use it.
+      basis = { ...basis, origin: reading };
     }
     last = reading;
     return basis;
@@ -49,6 +57,11 @@ export function createQuoteClock(onStep: () => void) {
 
   return {
     observe,
+    recover(reading: QuoteClockReading) {
+      if (!basis || previousTrustedOrigin || shiftBetween(basis.origin, reading) >= 0) return false;
+      beginCalibration(basis, reading);
+      return true;
+    },
     confirm(accepted: QuoteClockBasis, reading: QuoteClockReading) {
       if (basis !== accepted) return;
       lastTrusted = reading;

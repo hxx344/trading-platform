@@ -9,11 +9,15 @@ import { decodeRule, encodeRule, type Phase, type Principal, type Rule, type Rul
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
-interface Source {
+type ObservationDeadlines = { monotonicValidUntil: number; observedValidUntil: number };
+interface Source extends ObservationDeadlines {
   book: NonNullable<ReturnType<typeof checkOpenSource>>['book'];
   clockEpoch: number;
   latestReceivedAt: number;
-  monotonicValidUntil: number;
+}
+interface SourceState {
+  legs: [Source | undefined, Source | undefined];
+  lastPair?: NativeOpenTime & ObservationDeadlines & { clockEpoch: number };
 }
 type WallCheck = Omit<NativeOpenTime, 'monotonicValidUntil'> & { monotonicBeforeCheck: number };
 type StoredRow = { ended: number; json: string; generation: number | null };
@@ -23,6 +27,10 @@ const RULE_POLL_INTERVAL_MS = 5_000;
 const oldestQuoteTime = (book: Quote) => Math.min(book.sourceTime ?? book.receivedAt, book.receivedAt);
 const receivedOutOfOrder = (book: Quote, epoch: number, previous?: Source) => previous?.clockEpoch === epoch &&
   book.connectionGeneration === previous.book.connectionGeneration && book.receivedAt < previous.latestReceivedAt;
+const onlyAnchorExpired = (at: number, deadlines: ObservationDeadlines) =>
+  at >= deadlines.monotonicValidUntil && at < deadlines.observedValidUntil;
+const freshSource = (next: Source, previous: Source | undefined) => previous !== undefined &&
+  next.book.sourceTime > previous.book.sourceTime && next.latestReceivedAt > previous.latestReceivedAt;
 const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
   accountKey: leg.accountKey, credentialVersion: leg.credentialVersion, accountMode: leg.accountMode, contractSize: leg.instrument.contractSize,
 });
@@ -58,7 +66,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   const monotonicNow = hooks.monotonicNow ?? (() => performance.now());
   const observations = new Map<string, { percent: string; at: number; action: Action }>();
   const openChecks = new Map<string, ReturnType<Strategy['create']>>();
-  const sources = new Map<string, [Source | undefined, Source | undefined]>();
+  const sources = new Map<string, SourceState>();
   const quoteClock = createQuoteClock(() => openChecks.clear());
   const sampleClock = () => {
     const monotonicAt = monotonicNow();
@@ -157,33 +165,39 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (at >= validUntil) reject('quote_stale', '用于持续开仓的两腿盘口已过期', 409);
     return { wallAt: at, wallValidUntil: validUntil, monotonicAt: monotonicNow(), monotonicBeforeCheck };
   }
-  function checkSource(book: Quote, previous: Source | undefined, at: WallCheck, lifetimeMs: number, basis: QuoteClockBasis) {
+  function checkSource(book: Quote, previous: Source | undefined, at: WallCheck, lifetimeMs: number, basis: QuoteClockBasis): (Source & { advanced: boolean }) | null {
     if (receivedOutOfOrder(book, basis.epoch, previous) || (previous && previous.clockEpoch !== basis.epoch &&
       (book.sourceTime === null || book.sourceTime <= previous.book.sourceTime))) return null;
     const next = checkOpenSource(book, previous?.book);
     if (!next) return null;
     // Only a new source can use a new clock basis. A repeated book inherits its original deadline.
+    const source = { ...next, clockEpoch: basis.epoch, latestReceivedAt: book.receivedAt };
+    if (!next.advanced && previous) return { ...source, monotonicValidUntil: previous.monotonicValidUntil, observedValidUntil: previous.observedValidUntil };
     const origin = basis.origin;
     const wallExpiry = oldestQuoteTime(book) + lifetimeMs;
-    const monotonicValidUntil = !next.advanced && previous ? previous.monotonicValidUntil : Math.min(
-      origin.monotonicAt + (wallExpiry - origin.wallAt),
-      at.monotonicBeforeCheck + Math.min(lifetimeMs, wallExpiry - at.wallAt),
-    );
-    return { ...next, clockEpoch: basis.epoch, latestReceivedAt: book.receivedAt, monotonicValidUntil };
+    const observedValidUntil = at.monotonicBeforeCheck + Math.min(lifetimeMs, wallExpiry - at.wallAt);
+    const monotonicValidUntil = Math.min(origin.monotonicAt + (wallExpiry - origin.wallAt), observedValidUntil);
+    return { ...source, monotonicValidUntil, observedValidUntil };
   }
-  function checkSources(id: string, incoming: NativeRuleBooks) {
+  function checkSources(id: string, incoming: NativeRuleBooks, allowClockRecovery = false) {
     quoteClock.observe(sampleClock());
     const timing = checkWall(incoming);
-    const basis = quoteClock.observe({ wallAt: timing.wallAt, monotonicAt: timing.monotonicBeforeCheck }, true);
-    if (timing.monotonicAt < basis.stableAfter || incoming.some(book => oldestQuoteTime(book) <= basis.quotesAfter)) {
+    const reading = { wallAt: timing.wallAt, monotonicAt: timing.monotonicBeforeCheck };
+    const basis = quoteClock.observe(reading, true);
+    if (reading.monotonicAt < basis.stableAfter || incoming.some(book => oldestQuoteTime(book) <= basis.quotesAfter)) {
       return reject('quote_incomplete', '持续开仓等待时钟稳定及校准后的两腿新盘口', 409);
     }
     // The execution hook returns the earliest wall deadline of the pair under its configured age limit.
     const lifetimeMs = timing.wallValidUntil - Math.min(oldestQuoteTime(incoming[0]), oldestQuoteTime(incoming[1]));
-    const [lastLong, lastShort] = sources.get(id) ?? [];
+    const state: SourceState = sources.get(id) ?? { legs: [undefined, undefined] };
+    const [lastLong, lastShort] = state.legs;
     const long = checkSource(incoming[0], lastLong, timing, lifetimeMs, basis);
     const short = checkSource(incoming[1], lastShort, timing, lifetimeMs, basis);
-    sources.set(id, [long ?? lastLong, short ?? lastShort]);
+    const lastPair = state.lastPair;
+    const lostCoverage = lastPair?.clockEpoch === basis.epoch && timing.wallAt >= lastPair.wallAt &&
+      timing.wallAt < lastPair.wallValidUntil && onlyAnchorExpired(timing.monotonicAt, lastPair);
+    state.legs = [long ?? lastLong, short ?? lastShort];
+    sources.set(id, state);
     if (!long || !short) {
       if (receivedOutOfOrder(incoming[0], basis.epoch, lastLong) || receivedOutOfOrder(incoming[1], basis.epoch, lastShort)) {
         return reject('quote_incomplete', '持续开仓盘口收包时间倒退，请等待新盘口', 409);
@@ -195,9 +209,17 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const receiveChanged = books.some((book, index) => book.receivedAt !== incoming[index]!.receivedAt);
     const { wallAt, wallValidUntil, monotonicAt } = receiveChanged ? checkWall(books) : timing;
     const monotonicValidUntil = Math.min(long.monotonicValidUntil, short.monotonicValidUntil);
+    const observedValidUntil = Math.min(long.observedValidUntil, short.observedValidUntil);
+    // The relative lifetime diagnoses a shortened window. It never makes a quote usable.
+    if (allowClockRecovery && freshSource(long, lastLong) && freshSource(short, lastShort) &&
+      (lostCoverage || onlyAnchorExpired(monotonicAt, { monotonicValidUntil, observedValidUntil })) && quoteClock.recover(reading)) {
+      return reject('quote_incomplete', '持续开仓等待时钟稳定及校准后的两腿新盘口', 409);
+    }
     if (monotonicAt >= monotonicValidUntil) return reject('quote_stale', '用于持续开仓的两腿盘口已过期', 409);
+    const pairTiming = { wallAt, wallValidUntil, monotonicAt, monotonicValidUntil };
+    state.lastPair = { ...pairTiming, clockEpoch: basis.epoch, observedValidUntil };
     quoteClock.confirm(basis, { wallAt, monotonicAt });
-    return { books, advanced: long.advanced || short.advanced, timing: { wallAt, wallValidUntil, monotonicAt, monotonicValidUntil } };
+    return { books, advanced: long.advanced || short.advanced, timing: pairTiming };
   }
   function watchPreviewClock(timing: NativeOpenTime) {
     const epoch = quoteClock.observe(sampleClock())?.epoch;
@@ -240,7 +262,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (continuous) quoteClock.observe(sampleClock());
     const incoming = await hooks.books(rule.ticket, obsQuantity);
     if (!current()) return;
-    const { books, advanced, timing } = continuous ? checkSources(rule.id, incoming)
+    const { books, advanced, timing } = continuous ? checkSources(rule.id, incoming, true)
       : { books: incoming, advanced: true, timing: { wallAt: hooks.now(), wallValidUntil: Infinity, monotonicAt: 0, monotonicValidUntil: Infinity } };
     observations.set(rule.id, { percent: spreadPercent(action, books), at: timing.wallAt, action });
     let bounds: [string, string];

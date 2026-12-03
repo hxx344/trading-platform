@@ -254,3 +254,30 @@ test('连续采样含小幅双钟误差，30 秒门槛沿用实际经过时间',
   await f.sample(1);
   assert.deepEqual(f.writes(), [1, 1, 2]);
 });
+
+test('200 毫秒校准恢复慢轮询，换代重放不能给新窗口起算', async t => {
+  const f = fixture();
+  t.after(f.close);
+  const fresh = (book: Quote) => ({ ...book, sourceTime: f.wallOrigin + f.elapsed });
+  f.controls.quote = fresh;
+  f.h.clock.now += 200;
+  await f.start();
+  f.h.clock.now -= 200;
+  await f.sample(9_841);
+  await f.sample(9_841);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /校准后的两腿新盘口/);
+
+  f.h.binance.connectionGeneration++;
+  f.controls.quote = book => book.venue === 'binance' ? { ...book, sourceTime: f.wallOrigin + 20_000 } : fresh(book);
+  await f.sample(1_318);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /校准后的两腿新盘口/);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+
+  f.controls.quote = fresh;
+  await f.sample(1);
+  for (let frame = 0; frame < 3; frame++) await f.sample(9_841);
+  await f.sample(476);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  await f.sample(1);
+  assert.deepEqual(f.writes(), [1, 1, 2]);
+});

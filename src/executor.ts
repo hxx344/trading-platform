@@ -9,7 +9,7 @@ import {
 } from './contracts.ts';
 import {
   STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
-  type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyIdentity, type StrategyReport, type StrategyStatus, type TransferConnector, type VenueConnector,
+  type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type TransferConnector, type VenueConnector,
 } from './connector.ts';
 import type { Store } from './store.ts';
 import { nearestBarrels, quantityForBarrels } from './barrels.ts';
@@ -21,6 +21,7 @@ import { midOf, quantityForNotional } from './hynix/sizing.ts';
 import { pairBalance, rebalanceOrder, rebalanceStillFits, type HeldContract, type RebalanceMethod } from './hynix/balance.ts';
 import { commandDigest as digest, createAcceptance, REBALANCE_ACTION } from './legs/acceptance.ts';
 import { commitPlacement, placePrepared, preparePlacement } from './legs/order-placement.ts';
+import { ackHint, createOrderEvidenceReader, interruptedPlacement, isStrategy, strategyIdentity } from './legs/order-reconciliation.ts';
 import { fitBatches } from './legs/preview-batches.ts';
 import { proportionalHedge } from './legs/sizing.ts';
 import { createTransfers, type PairRecord, type TransferDeps } from './transfer.ts';
@@ -298,18 +299,12 @@ export interface Operation {
   note: string | null;
 }
 
-const isStrategy = (op: Operation): boolean => op.kind === 'strategy';
 /** A chasing hedge's post-only order (docs/oil.md 13); its fallback to market is an ordinary hedge order. */
 const isPostedHedge = (op: Operation): boolean => op.leg === 1 && (op.request as Partial<OrderRequest> | undefined)?.timeInForce === 'gtx';
 /** A strategy create without an answer and not released by a person: the venue takes no client id, so nothing automatic can find it or prove it absent. */
 const isOrphanStrategy = (op: Operation): boolean => op.kind === 'strategy' && op.state === 'unknown' && op.remoteId === null && op.releasedAt == null;
 /** Lower bound as for adoption; upper bound the answer's arrival, both widened by the venue clock skew. */
 const outsideAck = (op: Operation, createdAt: number, ackAt: number, skewMs: number): boolean => createdAt < op.preparedAt - skewMs || createdAt > ackAt + skewMs;
-const ackHint = (op: Operation): string => op.ackStrategyId ? `；交易所曾回报策略编号 ${op.ackStrategyId}，核对后可认领` : '';
-const strategyIdentity = (op: Operation): StrategyIdentity => {
-  const { symbol, side, positionSide, reduceOnly, quantity, maxChasePrice } = op.request as ChaseRequest;
-  return { symbol, side, positionSide, reduceOnly, quantity, maxChasePrice };
-};
 
 /** Compare original venue times as well as receipt times when determining the two-leg price window. */
 function sameQuoteWindow(books: readonly Quote[], window: number): boolean {
@@ -522,8 +517,10 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
    */
   function recoverAfterTakeover(): void {
     for (const op of unsettledOps()) {
-      if (op.state === 'prepared') { Object.assign(op, { state: 'not-sent', note: '恢复：落盘后、发送前中断，传输未调用' }); saveOp(op); event(op.jobId, 'operation-recovered', { op: op.id, state: op.state }); }
-      else if (op.state === 'sending') { Object.assign(op, { state: 'unknown', note: isStrategy(op) ? `恢复：追价策略发送中断，结果未知；交易所无客户编号，需人工认领或确认未创建${ackHint(op)}` : '恢复：发送中断，结果未知，按原客户订单号核对' }); saveOp(op); event(op.jobId, 'operation-recovered', { op: op.id, state: op.state }); }
+      const recovered = interruptedPlacement(op, 'takeover', hasClientOrderId);
+      if (!recovered) continue;
+      Object.assign(op, recovered);
+      saveOp(op); event(op.jobId, 'operation-recovered', { op: op.id, state: op.state });
     }
     // Older writers persisted a terminal lead before its deviation. Recover it before failing an as-yet unsent peer.
     const pending = unfinishedJobs();
@@ -1747,6 +1744,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   }
 
   // ---- reconciliation ----------------------------------------------------------
+  const orderEvidence = createOrderEvidenceReader({ callVenue, connectorFor, chaseConnector, hasClientOrderId });
   const createSettledAt = (op: Operation): number => (op.sentAt ?? op.preparedAt) + Math.max(budgets.createObserveMs, budgets.callTimeoutMs + budgets.createArrivalMarginMs, connectorFor(op.venue).capabilities.requestValidityMs + budgets.createArrivalMarginMs);
 
   /**
@@ -1758,10 +1756,10 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     if (op.state === 'sending' && now() - (op.sentAt ?? op.preparedAt) < budgets.callTimeoutMs) return;
     write(() => {
       const current = readOp(op.id);
-      if (inFlight.has(current.id) || (current.state !== 'prepared' && current.state !== 'sending')) return;
-      Object.assign(current, current.state === 'prepared'
-        ? { state: 'not-sent', note: '落盘后发送标记未写入，传输未调用' }
-        : { state: 'unknown', note: isStrategy(current) ? `追价策略发送结果未能写入，结果未知；交易所无客户编号，需人工认领或确认未创建${ackHint(current)}` : !hasClientOrderId(current.venue) ? `发送结果未能写入，且 ${VENUE_NAMES[current.venue]} 无客户订单号，无法按客户编号自动核对` : '发送结果未能写入，按原客户订单号核对' });
+      if (inFlight.has(current.id)) return;
+      const recovered = interruptedPlacement(current, 'idle', hasClientOrderId);
+      if (!recovered) return;
+      Object.assign(current, recovered);
       saveOp(current); event(op.jobId, 'operation-recovered', { op: op.id, state: current.state });
     });
   }
@@ -1777,16 +1775,12 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
     // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
     if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
     if (op.identityMismatchAt != null) return;
-    const binding = bindingOf(row), request = op.request as OrderRequest;
-    let report: OrderReport | null;
-    try {
-      const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, { signal, remoteId: op.remoteId, positionMode: leg.positionMode, ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}) }));
-      report = value === null ? null : parseOrderReport(value, request, op.remoteId, { matchClientOrderId: hasClientOrderId(op.venue) });
-    }
-    catch (error) {
+    const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding);
+    if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
+    if (evidence.type === 'failed') {
+      const { error } = evidence;
       write(() => {
         const current = readOp(op.id);
-        if (error instanceof OrderOwnerConflict) return holdOrderOwnerConflict(job, current);
         current.note = `核对读取失败：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`; current.lastCheckedAt = now();
         // Misses must be consecutive answers; a failed read in between starts the count again.
         if (current.state === 'unknown') { current.absentChecks = 0; current.absentAt = null; }
@@ -1794,12 +1788,11 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       });
       return;
     }
-    if (report) {
-      const found = report;
+    if (evidence.type === 'found') {
       return write(() => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state)) return;
-        const working = applyReport(current, found, !!job.fourLegQuantityIssue); current.note = null;
+        const working = applyReport(current, evidence.report, !!job.fourLegQuantityIssue); current.note = null;
         saveOp(current); event(job.id, 'operation-reconciled', { op: op.id, state: current.state });
         return working;
       });
@@ -1842,14 +1835,14 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
   async function reconcileStrategy(job: Job, op: Operation, binding: AccountBinding): Promise<boolean | void> {
     const strategyId = op.remoteId;
     if (strategyId === null) return;
-    let report: StrategyReport | null;
-    try { const value = await callVenue('read', signal => chaseConnector(op.venue).queryStrategy(binding, strategyId, { signal, symbol: op.request.symbol })); report = value === null ? null : parseStrategyReport(value, { ...strategyIdentity(op), strategyId }); }
-    catch (error) {
-      if (error instanceof ContractError && error.code === 'strategy_identity') return strategyMismatch(job, op, strategyId);
+    const evidence = await orderEvidence.strategy(op, strategyId, binding);
+    if (evidence.type === 'conflict') return strategyMismatch(job, op, strategyId);
+    if (evidence.type === 'failed') {
+      const { error } = evidence;
       write(() => { const current = readOp(op.id); current.note = `策略核对读取失败：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`; current.lastCheckedAt = now(); saveOp(current); });
       return;
     }
-    if (!report) {
+    if (evidence.type === 'missing') {
       write(() => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state) || current.remoteId !== strategyId) return;
@@ -1858,7 +1851,7 @@ export function createExecutor({ store, connectors, environment = 'simulated', n
       });
       return;
     }
-    const found = report;
+    const found = evidence.report;
     return write(() => {
       const current = readOp(op.id);
       if (SETTLED.has(current.state) || current.remoteId !== strategyId) return;

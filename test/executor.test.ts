@@ -439,6 +439,103 @@ test('签名后发包前被接管：旧写者的守卫拒绝，原编号在新�
   assert.ok(!h.ex.jobView(jobId).events.some(event => event.type === 'operation-sent'));
 }));
 
+function recoveryRows(db: Harness['store']['db']) {
+  return {
+    writer: db.prepare('SELECT * FROM writer').get(),
+    operations: db.prepare('SELECT * FROM operations ORDER BY id').all(),
+    jobs: db.prepare('SELECT * FROM jobs ORDER BY id').all(),
+    locks: db.prepare('SELECT * FROM locks ORDER BY resource').all(),
+    events: db.prepare('SELECT * FROM events ORDER BY seq').all(),
+  };
+}
+
+test('查单应答晚于接管：旧写者不能落账，新写者撤原挂单并按确认成交量对冲', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  h.binance.inject({ operation: 'place', mode: 'lost-response' });
+  const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '68', timeoutMs: 180_000 }));
+  const old = h.ex;
+  await old.tickJobs();
+  const lead = old.jobView(jobId).legs[0].operation!;
+  assert.equal(lead.state, 'unknown');
+  h.binance.fillResting(lead.clientOrderId, '0.4');
+
+  let releaseResponse!: () => void;
+  const response = new Promise<void>(resolve => { releaseResponse = resolve; });
+  const originalQuery = h.binance.query.bind(h.binance);
+  const lookedUp: string[] = [];
+  let firstReply: string | undefined;
+  h.binance.query = async (...args) => {
+    lookedUp.push(args[1].clientOrderId);
+    const report = await originalQuery(...args);
+    if (lookedUp.length === 1) {
+      firstReply = report?.filledQuantity;
+      await response;
+    }
+    return report;
+  };
+  const pending = assert.rejects(old.tickJobs(), code('writer_lost'));
+  try {
+    await waitFor(() => firstReply === '0.4', '旧写者查到部分成交');
+    h.clock.now += 61_000;
+    const next = h.restart();
+    assert.equal(next.acquire(), true);
+    assert.equal(next.jobView(jobId).holdNewSends, true);
+    const before = recoveryRows(h.store.db);
+    releaseResponse();
+    await pending;
+    assert.deepEqual(recoveryRows(h.store.db), before);
+    assert.deepEqual([h.binance.arrived.cancel, h.bybit.arrived.place], [0, 0]);
+
+    const view = await settle(h, jobId);
+    assert.equal(view.legs[0].operation?.clientOrderId, lead.clientOrderId);
+    assert.equal(view.legs[0].operation?.state, 'canceled');
+    assert.equal(view.legs[0].operation?.filledQuantity, '0.4');
+    assert.equal(view.legs[1].operation?.filledQuantity, '0.4');
+    assert.ok(lookedUp.length >= 2 && lookedUp.every(id => id === lead.clientOrderId));
+    assert.deepEqual([h.binance.arrived.place, h.binance.arrived.cancel, h.bybit.arrived.place], [1, 1, 1]);
+  } finally {
+    releaseResponse();
+  }
+}, { budgets: { callTimeoutMs: 5_000 } }));
+
+test('接管恢复委托后写任务事件失败：代次、行版本、锁和事件回滚，后继写者仅恢复一次', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  h.binance.inject({ operation: 'place', mode: 'hang-after-apply' });
+  const { jobId } = await previewAndConfirm(h);
+  const old = h.ex;
+  const pending = assert.rejects(old.tickJobs(), code('writer_lost'));
+  try {
+    await waitFor(() => h.binance.arrived.place === 1, '原首腿到达交易所');
+    const lead = old.jobView(jobId).legs[0].operation!;
+    assert.equal(lead.state, 'sending');
+    h.clock.now += 61_000;
+    const interrupted = h.restart();
+    const before = recoveryRows(h.store.db);
+    h.store.db.exec(`CREATE TEMP TRIGGER block_recovery_event BEFORE INSERT ON events
+      WHEN NEW.type = 'job-held' AND EXISTS (SELECT 1 FROM events WHERE job_id = NEW.job_id AND type = 'operation-recovered')
+      BEGIN SELECT RAISE(ABORT, 'recovering job event blocked'); END`);
+    assert.throws(() => interrupted.acquire(), /recovering job event blocked/);
+    assert.deepEqual(recoveryRows(h.store.db), before);
+    assert.equal(interrupted.jobView(jobId).locked, true);
+
+    const next = h.restart();
+    assert.equal(next.acquire(), true);
+    assert.equal(next.generation, old.generation + 1);
+    assert.equal(next.jobView(jobId).legs[0].operation?.state, 'unknown');
+    assert.equal(next.jobView(jobId).locked, true);
+    h.binance.releaseHung();
+    await pending;
+    const view = await settle(h, jobId);
+    assert.equal(view.status, 'completed');
+    assert.equal(view.legs[0].operation?.clientOrderId, lead.clientOrderId);
+    assert.equal(view.events.filter(item => item.type === 'operation-recovered').length, 1);
+    assert.equal(view.events.filter(item => item.type === 'job-held').length, 1);
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 1]);
+  } finally {
+    h.binance.releaseHung();
+  }
+}, { budgets: { callTimeoutMs: 5_000 } }));
+
 test('C06 重启：未发送的已受理任务取消并释放锁', () => withHarness(async h => {
   bindAccounts(h.ex);
   const { jobId } = await previewAndConfirm(h);

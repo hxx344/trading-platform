@@ -115,11 +115,13 @@ test('未配置的模块保留旧入口，监控清单按同一个修订号切�
   };
   const readFundingRanking = async () => { reads++; return snapshot; };
   const ranking = '/api/monitor/perpetual/funding-ranking';
-  const monitorDeclaration = { http: 'monitor', configKey: 'monitor', switchKey: 'monitor', shell: 'monitor' } as const;
+  const monitorDeclaration = {
+    http: { key: 'monitor', fallbackOnly: true }, configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
+  } as const;
   const disabled = assembleExecutorModules({
-    monitor: declareExecutorModule(monitorDeclaration, monitorModules(null, readFundingRanking).monitor),
-    asset: declareExecutorModule({ http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset' }, assetModule(null)),
-    dex: declareExecutorModule({ http: 'varlighter', configKey: 'varLighter', shell: 'varlighter' }, dexModule(undefined)),
+    monitor: declareExecutorModule('executor', monitorDeclaration, monitorModules(null, readFundingRanking).monitor),
+    asset: declareExecutorModule('executor', { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset' }, assetModule(null)),
+    dex: declareExecutorModule('executor', { http: 'varlighter', configKey: 'varLighter', shell: 'varlighter' }, dexModule(undefined)),
   });
   assert.deepEqual(disabled.shell(), { modules: { asset: false, varlighter: false }, monitor: null });
   assert.deepEqual(await exchange(disabled.http, 'GET', ranking).reply, { status: 404, body: { code: 'not_found', message: '不存在' } });
@@ -138,8 +140,8 @@ test('未配置的模块保留旧入口，监控清单按同一个修订号切�
   try {
     const modules = monitorModules(monitor, readFundingRanking);
     const bound = assembleExecutorModules({
-      monitor: declareExecutorModule({ ...monitorDeclaration, run: 'required', beginStop: 'required' }, modules.monitor),
-      fundingRanking: declareExecutorModule({ http: 'fundingRanking' }, modules.fundingRanking),
+      monitor: declareExecutorModule('executor', { ...monitorDeclaration, run: 'required', beginStop: 'required' }, modules.monitor),
+      fundingRanking: declareExecutorModule('executor', { http: 'fundingRanking' }, modules.fundingRanking),
     });
     assert.deepEqual(bound.shell().monitor, { perpetual: { enabled: true, revision: 0 } });
     const beforePause = exchange(bound.http, 'GET', ranking);
@@ -176,12 +178,12 @@ test('业务清单同时暴露原页面与后台生命周期，DEX 在巡检循�
     notReady: () => null,
   };
   const bound = assembleExecutorModules({
-    dex: declareExecutorModule({ http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: 'required' }, dexModule({
+    dex: declareExecutorModule('executor', { http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: 'required' }, dexModule({
       forward: { page: async () => ({ status: 200, body: { ok: true } }) },
       async tick() { calls.push('DEX 续租'); },
       close() { calls.push('DEX 关连接'); },
     })),
-    mev: declareExecutorModule({ http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' }, mevModule({
+    mev: declareExecutorModule('executor', { http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' }, mevModule({
       views: {
         state: () => ({}), start: async () => ({}), settings: () => ({}), stop: () => ({}),
         tokens: async () => ({}), setup: async () => ({}), deploy: async () => ({}), reset: () => ({}), rpc: () => ({}),
@@ -190,7 +192,7 @@ test('业务清单同时暴露原页面与后台生命周期，DEX 在巡检循�
       async loop(received) { assert.equal(received, context); calls.push('MEV 循环'); },
       shutdown() { calls.push('MEV 停机'); },
     })),
-    fundingbook: declareExecutorModule({ http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' }, fundingBookModule({
+    fundingbook: declareExecutorModule('executor', { http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' }, fundingBookModule({
       views: {
         state: () => ({ enabled: false }), settings: () => ({}), plan: () => ({}), reset: () => ({}), round: () => null,
         failure: () => assert.fail('未产生资金费组合错误'),

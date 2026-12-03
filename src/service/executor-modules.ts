@@ -1,5 +1,5 @@
 import type { ExecutorModule, ExecutorModuleRegistration, RunContext } from '../executor-module.ts';
-import { bindModuleCapabilities, isModuleCallback } from '../module-capabilities.ts';
+import { bindOwnedModuleCapabilities, isModuleCallback } from '../module-capabilities.ts';
 import type { ShellView } from '../shell-view.ts';
 import { registerModuleHttp, type ModuleHttp } from '../module-routes.ts';
 import { MODULE_CONFIG } from './module-config.ts';
@@ -20,8 +20,7 @@ const shellKeys = {
   mev: true, fundingbook: true, nativeSpread: true, varScreener: true,
 } satisfies Record<keyof ShellView['modules'], true>;
 const checks = {
-  http: (value: unknown) => isObject(value) && typeof value.key === 'string' && typeof value.enabled === 'function'
-    && Array.isArray(value.routes) && (value.fallbacks === undefined || Array.isArray(value.fallbacks)),
+  http: (value: unknown) => isObject(value) && typeof value.key === 'string' && isModuleCallback(value.enabled),
   configKey: (value: unknown) => MODULE_CONFIG.some(entry => entry.key === value),
   switchKey: (value: unknown) => SWITCH_KEYS.some(key => key === value),
   shell: (value: unknown) => isObject(value) && ('key' in value
@@ -33,17 +32,29 @@ const checks = {
   busy: isModuleCallback,
 } satisfies Record<keyof ExecutorModule, (value: unknown) => boolean>;
 
-function checkRegistration(key: string, { declaration, bindings }: ExecutorModuleRegistration): ExecutorModule {
+function checkRegistration(key: string, registration: ExecutorModuleRegistration): ExecutorModule {
+  if (!Object.hasOwn(registration, 'owner')) throw new Error(`执行模块 ${key} 缺少归属声明`);
+  const { owner, declaration, bindings } = registration;
   const { http, configKey, switchKey, shell, ...lifecycle } = declaration;
   const supplied: ExecutorModule = bindings ?? {};
-  const module = bindModuleCapabilities(`执行模块 ${key}`, checks, {
-    http: http === undefined ? 'absent' : 'required',
-    configKey: configKey === undefined ? 'absent' : 'required',
-    switchKey: switchKey === undefined ? 'absent' : 'required',
-    shell: shell === undefined ? 'absent' : 'required',
-    ...lifecycle,
+  const module = bindOwnedModuleCapabilities('executor', `执行模块 ${key}`, checks, {
+    owner,
+    capabilities: {
+      http: http === undefined ? 'absent' : 'required',
+      configKey: configKey === undefined ? 'absent' : 'required',
+      switchKey: switchKey === undefined ? 'absent' : 'required',
+      shell: shell === undefined ? 'absent' : 'required',
+      ...lifecycle,
+    },
   }, supplied);
-  if (module.http && module.http.key !== http) throw new Error(`模块 HTTP 绑定与声明不一致：${key}`);
+  if (module.http) {
+    const httpKey = typeof http === 'string' ? http : http?.key;
+    if (module.http.key !== httpKey) throw new Error(`模块 HTTP 绑定与声明不一致：${key}`);
+    const explicitRoutes = Array.isArray(module.http.routes) && module.http.routes.length > 0;
+    const fallbackOnly = typeof http === 'object' && 'fallbackOnly' in http && http.fallbackOnly === true;
+    if (!fallbackOnly && !explicitRoutes) throw new Error(`模块缺少明确声明的路由：${key}`);
+    if (fallbackOnly && explicitRoutes) throw new Error(`模块多出未声明的路由：${key}`);
+  }
   if (module.configKey !== configKey) throw new Error(`模块配置键绑定与声明不一致：${key}`);
   if (module.switchKey !== switchKey) throw new Error(`模块开关键绑定与声明不一致：${key}`);
   if (module.shell && ('key' in module.shell ? module.shell.key : 'monitor') !== shell) {
@@ -58,22 +69,34 @@ function checkRegistration(key: string, { declaration, bindings }: ExecutorModul
 
 /** Statically wired modules follow the executor's request and shutdown boundaries. */
 export function assembleExecutorModules(manifest: ExecutorModuleManifest, expectedKeys?: readonly string[]) {
+  const entries = Object.entries(manifest);
+  if (entries.length !== Reflect.ownKeys(manifest).length) throw new Error('执行模块声明只接受可枚举的字符串键');
   if (expectedKeys) {
+    const declared = new Set(entries.map(([key]) => key));
     for (const key of expectedKeys) {
-      if (!Object.hasOwn(manifest, key)) throw new Error(`缺少执行模块声明：${key}`);
+      if (!declared.has(key)) throw new Error(`缺少执行模块声明：${key}`);
     }
-    for (const key of Object.keys(manifest)) {
+    for (const key of declared) {
       if (!expectedKeys.includes(key)) throw new Error(`未知的执行模块声明：${key}`);
     }
   }
-  const mounted = Object.entries(manifest).map(([key, entry]) => checkRegistration(key, entry));
-  const moduleHttp = mounted.flatMap(module => module.http ? [module.http] : []);
+  const mounted = entries.map(([key, entry]) => {
+    const module = checkRegistration(key, entry);
+    return { key, module, http: entry.declaration.http };
+  });
+  const moduleHttp = mounted.flatMap(({ module }) => module.http ? [module.http] : []);
   const http = registerModuleHttp(moduleHttp);
   const probes: ModuleProbes = {};
   const switchOwners = new Set<SwitchKey>();
   const shellFlags = new Map<keyof ShellView['modules'], () => boolean | undefined>();
   let monitorShell: (() => ShellView['monitor']) | undefined;
-  for (const module of mounted) {
+  for (const { key, module, http } of mounted) {
+    if (typeof http === 'object' && 'requiredRoute' in http) {
+      const { method, path } = http.requiredRoute;
+      if (!module.http?.routes.some(route => route.method === method && route.path === path)) {
+        throw new Error(`模块缺少所需入口：${key} ${method} ${path}`);
+      }
+    }
     if (module.shell && 'key' in module.shell) {
       const flag = module.shell;
       if (shellFlags.has(flag.key)) throw new Error(`重复的模块页面标志：${flag.key}`);
@@ -101,11 +124,11 @@ export function assembleExecutorModules(manifest: ExecutorModuleManifest, expect
       return { modules: flags, monitor: monitorShell?.() ?? null };
     },
     run(context: RunContext): Promise<void>[] {
-      return mounted.flatMap(module => module.run?.(context) ?? []);
+      return mounted.flatMap(({ module }) => module.run?.(context) ?? []);
     },
     beginStop() {
       const failures: unknown[] = [];
-      for (const module of mounted) {
+      for (const { module } of mounted) {
         try { module.beginStop?.(); } catch (error) { failures.push(error); }
       }
       if (failures.length === 1) throw failures[0];

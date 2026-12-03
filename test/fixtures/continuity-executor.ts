@@ -54,7 +54,7 @@ function exchange() {
 export type ExchangeSnapshot = ReturnType<typeof exchange>;
 
 const modules = assembleExecutorModules({
-  asterLedger: declareExecutorModule({ http: 'asterLedger' }, asterLedgerModule(asterLedgerExecution(executor), undefined)),
+  asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(asterLedgerExecution(executor), undefined)),
 });
 runExecutor({ executor, store, dir, socketPath, port: Number(port), executionBuild, startedMessage: '模拟执行器',
   moduleHttp: modules.http, views: { status: () => ({ exchange: exchange() }), stateFields: asterPageState(executor) },

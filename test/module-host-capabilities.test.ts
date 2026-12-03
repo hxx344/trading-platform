@@ -52,6 +52,39 @@ test('正常行情装配为各组登记真实读能力及共享的关停能力',
   }
 });
 
+test('公开行情的真实 Var 和 EQN 工厂只接收公开读能力', async () => {
+  const { createMarketModules: assemble } = await withBindingOverride<typeof import('../src/market/modules.ts')>(
+    '../src/market/modules.ts', './observer-data.ts', undefined,
+    `import assert from 'node:assert/strict';
+    function checked(group, name) {
+      return { ...group, async call(...args) { return { checked: name, reply: await group.call(...args) }; } };
+    }
+    export function createNewsOperations(...args) {
+      assert.deepEqual(args, [undefined]);
+      return checked(actual.createNewsOperations(...args), 'news');
+    }
+    export function createVarScreenerOperations(...args) {
+      assert.equal(args.length, 2);
+      assert.equal(args[0], undefined);
+      assert.deepEqual(Reflect.ownKeys(args[1]), ['externalFunding']);
+      const funding = args[1].externalFunding();
+      assert.deepEqual(Reflect.ownKeys(funding).sort(), ['quotes', 'running']);
+      assert.equal(typeof funding.quotes, 'function');
+      assert.equal(typeof funding.running, 'function');
+      return checked(actual.createVarScreenerOperations(...args), 'varScreener');
+    }`,
+  );
+  const groups = assemble(undefined);
+  const signal = new AbortController().signal;
+  try {
+    for (const name of ['news', 'varScreener']) {
+      assert.deepEqual(await groups[name]!.call(name + '.capability', null, signal), { checked: name, reply: { protocol: 1 } });
+    }
+  } finally {
+    for (const group of new Set(Object.values(groups))) group.close?.();
+  }
+});
+
 test('行情宿主拒绝盘口工厂返回的错型回调或多余能力', async t => {
   const cases = [
     { field: "call: 'invalid'", error: /market.books 能力绑定无效：call/ },

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -41,10 +41,10 @@ import { fakeVarScreener } from './var-screener-fake.ts';
 
 test('执行服务模块装配：期权或 CrossEx 启动失败时仍阻止关闭', () => {
   const modules = assembleExecutorModules({
-    options: declareExecutorModule({ switchKey: 'options', busy: 'required' }, {
+    options: declareExecutorModule('executor', { switchKey: 'options', busy: 'required' }, {
       switchKey: 'options', busy: () => optionsSwitchBlockers({ running: () => undefined }),
     }),
-    crossex: declareExecutorModule({ switchKey: 'crossex', busy: 'required' }, {
+    crossex: declareExecutorModule('executor', { switchKey: 'crossex', busy: 'required' }, {
       switchKey: 'crossex', busy: () => crossexSwitchBlockers({ runtime: () => undefined }),
     }),
   });
@@ -56,21 +56,21 @@ test('执行服务模块装配：期权或 CrossEx 启动失败时仍阻止关�
 
 test('执行服务模块装配：停用检查依赖显式声明的开关', () => {
   assert.throws(() => assembleExecutorModules({
-    options: declareExecutorModule({ busy: 'required' }, { busy: () => [] }),
+    options: declareExecutorModule('executor', { busy: 'required' }, { busy: () => [] }),
   }), /停用检查必须声明模块开关：options/);
   assert.throws(() => assembleExecutorModules({
-    options: declareExecutorModule({ switchKey: 'options', busy: 'required' }, { switchKey: 'crossex', busy: () => [] }),
+    options: declareExecutorModule('executor', { switchKey: 'options', busy: 'required' }, { switchKey: 'crossex', busy: () => [] }),
   }), /模块开关键绑定与声明不一致：options/);
 });
 
 test('执行服务模块装配：拒绝重复的路由和 HTTP 模块名', () => {
   const http = varScreenerHttp(() => undefined);
-  const first = declareExecutorModule({ http: 'varScreener' }, { http });
+  const first = declareExecutorModule('executor', { http: 'varScreener' }, { http });
   assert.throws(() => assembleExecutorModules({
-    first, second: declareExecutorModule({ http: 'another' }, { http: { ...http, key: 'another' } }),
+    first, second: declareExecutorModule('executor', { http: 'another' }, { http: { ...http, key: 'another' } }),
   }), /重复的模块路由：GET \/api\/var-screener/);
   assert.throws(() => assembleExecutorModules({
-    first, second: declareExecutorModule({ http: 'varScreener' }, { http: { ...http, routes: [] } }),
+    first, second: first,
   }), /重复的 HTTP 模块：varScreener/);
 });
 
@@ -78,8 +78,8 @@ test('停机回调出错也会通知其余模块', () => {
   const failure = new Error('第一个停止通知出错');
   let stopped = false;
   const modules = assembleExecutorModules({
-    failed: declareExecutorModule({ beginStop: 'required' }, { beginStop() { throw failure; } }),
-    draining: declareExecutorModule({ beginStop: 'required' }, { beginStop() { stopped = true; } }),
+    failed: declareExecutorModule('executor', { beginStop: 'required' }, { beginStop() { throw failure; } }),
+    draining: declareExecutorModule('executor', { beginStop: 'required' }, { beginStop() { stopped = true; } }),
   });
   assert.throws(modules.beginStop, error => error === failure);
   assert.equal(stopped, true);
@@ -158,8 +158,8 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
     perpetual: () => ({ snapshot: () => ({ old: true }), summary: () => null }),
   };
   const modules = assembleExecutorModules({
-    monitor: declareExecutorModule({ http: 'monitor' }, { http: monitorHttp(monitorView) }),
-    ranking: declareExecutorModule({ http: 'fundingRanking' }, {
+    monitor: declareExecutorModule('executor', { http: { key: 'monitor', fallbackOnly: true } }, { http: monitorHttp(monitorView) }),
+    ranking: declareExecutorModule('executor', { http: 'fundingRanking' }, {
       http: fundingRankingHttp(signal => readFundingRankingSnapshot(market, signal), monitorView),
     }),
   });
@@ -457,28 +457,42 @@ test('生产装配：资产和 Ondo 只取得页面与循环能力，原会话�
   } finally { await run.shutdown(); await run.done; }
 });
 
-test('模块装配失败会关闭资金费组合库，同目录可以重试并正常停服', { timeout: 15_000 }, async t => {
+test('真实执行装配拒绝无效清单、关库并允许同目录重启', { timeout: 15_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-assembly-retry-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const startService = await loadService('registration-failure');
   const options = serviceOptions(dir);
   const close = DatabaseSync.prototype.close;
-  let closed = 0;
+  const closed = new Map<string, number>();
   t.mock.method(DatabaseSync.prototype, 'close', function (this: DatabaseSync): void {
     const location = this.location();
     close.call(this);
-    if (location && basename(location) === FUNDINGBOOK_FILE) closed++;
+    if (!location) return;
+    const file = basename(location);
+    closed.set(file, (closed.get(file) ?? 0) + 1);
   });
+  const assertClosed = (expected: number) => {
+    assert.equal(closed.get(DATABASE_FILES.mainnet), expected, '主库关闭次数');
+    assert.equal(closed.get(FUNDINGBOOK_FILE), expected, '资金费组合库关闭次数');
+  };
 
   let refused = 0;
   for (const expected of [
+    /原生跨所执行 缺少可调用能力：nativeState/,
     /缺少执行模块声明：asterUnwind/,
     /模块 HTTP 绑定与声明不一致：hynix/,
     /执行模块 asset 绑定了未声明的能力：run/,
     /未知的执行模块声明：extra/,
+    /执行模块 options 归属 market，不能装配到 executor/,
+    /执行模块声明只接受可枚举的字符串键/,
+    /模块缺少明确声明的路由：options/,
+    /模块路由处理器无效：options GET \/api\/options\/state/,
+    /模块路由方法无效：options/,
+    /模块缺少所需入口：options GET \/api\/options\/state/,
   ]) {
     await assert.rejects(startService(options), expected);
-    assert.equal(closed, ++refused, '后台循环尚未启动，装配失败已释放数据库');
+    assert.equal(existsSync(join(dir, 'access-url')), false, '失败装配始终早于监听');
+    assertClosed(++refused);
   }
   const run = await startService(options);
   try {
@@ -487,7 +501,7 @@ test('模块装配失败会关闭资金费组合库，同目录可以重试并�
     assert.equal(reply.status, 200);
     assert.equal((await reply.json() as { settings: { enabled: boolean } }).settings.enabled, false);
   } finally { await run.shutdown(); await run.done; }
-  assert.equal(closed, refused + 1, '成功重启后的正常停服只关闭一次');
+  assertClosed(refused + 1);
 });
 
 test('观察绑定校验失败会关闭主库并等待已启动模块释放账户，同目录可重启', { timeout: 15_000 }, async t => {
@@ -556,12 +570,30 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
       }`);
   }
   if (scenario === 'registration-failure') {
-    const assembly = new URL('../src/service/executor-modules.ts', import.meta.url).href;
+    const capabilities = new URL('./executor-capabilities.ts', entry).href;
+    substitutes.set('./executor-capabilities.ts', `import { nativeSpreadExecution as project } from ${JSON.stringify(capabilities)};
+      export * from ${JSON.stringify(capabilities)};
+      let replace = true;
+      export function nativeSpreadExecution(executor) {
+        const execution = project(executor);
+        if (!replace) return execution;
+        replace = false;
+        const { nativeState, ...withoutState } = execution;
+        return withoutState;
+      }`);
+    const assembly = new URL('./executor-modules.ts', entry).href;
     substitutes.set('./executor-modules.ts', `import { assembleExecutorModules as assemble } from ${JSON.stringify(assembly)};
       export * from ${JSON.stringify(assembly)};
       let attempts = 0;
       export function assembleExecutorModules(manifest, expectedKeys) {
         const { asterUnwind, ...withoutUnwind } = manifest;
+        const options = manifest.options;
+        const http = options.bindings.http;
+        const withRoutes = routes => assemble({ ...manifest,
+          options: { ...options, bindings: { ...options.bindings, http: { ...http, routes } } },
+        }, expectedKeys);
+        const statePath = '/api/options/state';
+        const changeStateRoute = field => withRoutes(http.routes.map(route => route.path === statePath ? { ...route, ...field } : route));
         switch (attempts++) {
           case 0: return assemble(withoutUnwind, expectedKeys);
           case 1: return assemble({
@@ -571,6 +603,12 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
             ...manifest, asset: { ...manifest.asset, bindings: { ...manifest.asset.bindings, run: async () => {} } },
           }, expectedKeys);
           case 3: return assemble({ ...manifest, extra: manifest.news }, expectedKeys);
+          case 4: return assemble({ ...manifest, options: { ...options, owner: 'market' } }, expectedKeys);
+          case 5: return assemble(Object.defineProperty({ ...manifest }, 'options', { enumerable: false }), expectedKeys);
+          case 6: return withRoutes([]);
+          case 7: return changeStateRoute({ handle: true });
+          case 8: return changeStateRoute({ method: 'go' });
+          case 9: return withRoutes(http.routes.filter(route => route.path !== statePath));
           default: return assemble(manifest, expectedKeys);
         }
       }`);
@@ -666,10 +704,10 @@ for (const enabled of [true, false]) {
     });
     const lifecycle = enabled ? 'required' : 'absent';
     const modules = assembleExecutorModules({
-      news: declareExecutorModule({
+      news: declareExecutorModule('executor', {
         http: 'news', configKey: 'news', switchKey: 'news', shell: 'news', run: lifecycle, beginStop: lifecycle,
       }, observers.modules.news),
-      varScreener: declareExecutorModule({
+      varScreener: declareExecutorModule('executor', {
         http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener', run: lifecycle, beginStop: lifecycle,
       }, observers.modules.varScreener),
     });

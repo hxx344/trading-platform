@@ -3,7 +3,7 @@ import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createExecutorServer, sessionCookieName, type ExecutorShell } from '../src/http.ts';
-import type { ModuleHttp } from '../src/module-routes.ts';
+import type { ModuleFallback, ModuleHttp } from '../src/module-routes.ts';
 import { hynixHttp } from '../src/hynix/module-http.ts';
 import { monitorHttp } from '../src/monitor/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
@@ -64,28 +64,35 @@ test('模块路由：精确入口、原始参数、最长前缀和注册冲突',
   assert.throws(() => registerModuleHttp([{ ...module, routes: [{ method: 'GET', path: /\/api\/example\/fixed/y, handle: exact }] }]), /不能使用 g 或 y/);
   assert.throws(() => registerModuleHttp([{ ...module, fallbacks: [...module.fallbacks!, module.fallbacks![0]!] }]), /重复的模块路由前缀/);
 
+  assert.throws(() => registerModuleHttp([{ ...module, routes: [{ method: 'GET', path: '/api/example?from=query', handle: exact }] }]),
+    /模块路由路径无效：fixture/);
+  assert.throws(() => registerModuleHttp([{ ...module, fallbacks: [{ prefix: '/api/example' as ModuleFallback['prefix'], handle: fallback }] }]),
+    /模块路由前缀无效：fixture/);
+  assert.throws(() => registerModuleHttp([{ ...module, fallbacks: [{ prefix: '/api/example/', handle: true as unknown as ModuleFallback['handle'] }] }]),
+    /模块回退处理器无效：fixture/);
+
   const options = { configKey: 'options', switchKey: 'options' } as const;
   const descriptor = { ...options, shell: { key: 'options' }, busy: () => ['仍有委托'] } as const;
-  const declared = declareExecutorModule({ ...options, shell: 'options', busy: 'required' }, descriptor);
+  const declared = declareExecutorModule('executor', { ...options, shell: 'options', busy: 'required' }, descriptor);
   const modules = assembleExecutorModules({
     optionsApi: declared,
-    observer: declareExecutorModule({ shell: 'varScreener' }, { shell: { key: 'varScreener', enabled: () => undefined } }),
+    observer: declareExecutorModule('executor', { shell: 'varScreener' }, { shell: { key: 'varScreener', enabled: () => undefined } }),
   });
   assert.deepEqual(modules.probes.options?.(), ['仍有委托']);
   assert.deepEqual(modules.shell(), { modules: { options: true }, monitor: null });
   assert.throws(() => assembleExecutorModules({
     first: declared,
-    second: declareExecutorModule({ shell: 'options' }, { shell: descriptor.shell }),
+    second: declareExecutorModule('executor', { shell: 'options' }, { shell: descriptor.shell }),
   }), /重复的模块页面标志/);
   assert.throws(() => assembleExecutorModules({
     first: declared,
-    second: declareExecutorModule(options, options),
+    second: declareExecutorModule('executor', options, options),
   }), /重复的模块开关/);
   assert.throws(() => assembleExecutorModules({
-    first: declareExecutorModule({ ...options, configKey: 'oil' }, { ...options, configKey: 'oil' }),
+    first: declareExecutorModule('executor', { ...options, configKey: 'oil' }, { ...options, configKey: 'oil' }),
   }), /模块配置和开关键不一致/);
   assert.throws(() => assembleExecutorModules({
-    options: declareExecutorModule({ ...options, configKey: 'ondo', busy: 'required' }, { ...options, configKey: 'ondo', busy: () => [] }),
+    options: declareExecutorModule('executor', { ...options, configKey: 'ondo', busy: 'required' }, { ...options, configKey: 'ondo', busy: () => [] }),
   }), /模块配置和开关键不一致：options/);
 });
 

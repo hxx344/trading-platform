@@ -30,7 +30,7 @@ import { declareExecutorModule } from '../executor-module.ts';
 import { assembleExecutorModules, SERVICE_MODULE_KEYS, type ServiceModuleManifest } from './executor-modules.ts';
 import { prepareObserverModules } from './observer-modules.ts';
 import { asterPageState } from './aster-page.ts';
-import { asterLedgerExecution, nativeSpreadExecution } from './executor-capabilities.ts';
+import { asterLedgerExecution, nativeSpreadExecution, verifyAsterLedgerExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
 import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
@@ -70,6 +70,7 @@ import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
 import { goldoilModule } from '../goldoil/module.ts';
 import { nativeSpreadModule, variationalSessionModule } from '../native-spread/module.ts';
+import { OPTIONS_STATE_ROUTE } from '../options/module-http.ts';
 import { optionsModule } from '../options/module.ts';
 import { crossexModule } from '../crossex/module.ts';
 import { ondoModule } from '../ondo/module.ts';
@@ -658,7 +659,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     const newsLifecycle = when(config.news !== false && newsOptions);
     const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
     const moduleManifest = {
-      oil: declareExecutorModule(
+      oil: declareExecutorModule('executor',
         { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
         oilModule(oil && {
           markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
@@ -670,11 +671,11 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
           notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
         }),
       ),
-      hynix: declareExecutorModule({ http: 'hynix' }, hynixModule(oil && hynixViews(oil, executor, hynixBalance!))),
-      goldoil: declareExecutorModule({ http: 'goldoil' }, goldoilModule(oil && goldoilViews(oil, executor))),
-      native: declareExecutorModule(
+      hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule(oil && hynixViews(oil, executor, hynixBalance!))),
+      goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(oil && goldoilViews(oil, executor))),
+      native: declareExecutorModule('executor',
         { http: 'nativeSpread', shell: 'nativeSpread', run: 'required' },
-        nativeSpreadModule(nativeSpreadExecution(executor), {
+        nativeSpreadModule(verifyNativeSpreadExecution(nativeSpreadExecution(executor)), {
           variational: {
             tradingView: variationalSession.tradingView, update: variationalSession.update,
             refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
@@ -683,14 +684,14 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
           markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
         }),
       ),
-      variationalSession: declareExecutorModule({ run: 'required', beginStop: 'required' },
+      variationalSession: declareExecutorModule('executor', { run: 'required', beginStop: 'required' },
         variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog)),
-      monitor: declareExecutorModule({
-        http: 'monitor', configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
+      monitor: declareExecutorModule('executor', {
+        http: { key: 'monitor', fallbackOnly: true }, configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
         run: when(monitor), beginStop: when(monitor),
       }, monitorModule),
-      fundingRanking: declareExecutorModule(monitor?.perpetual ? { http: 'fundingRanking' } : {}, fundingRanking),
-      asset: declareExecutorModule(
+      fundingRanking: declareExecutorModule('executor', monitor?.perpetual ? { http: 'fundingRanking' } : {}, fundingRanking),
+      asset: declareExecutorModule('executor',
         { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset' },
         assetModule(asset && {
           state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
@@ -703,37 +704,37 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
           },
         }),
       ),
-      options: declareExecutorModule({
-        http: 'options', configKey: 'options', switchKey: 'options', shell: 'options',
+      options: declareExecutorModule('executor', {
+        http: { key: 'options', requiredRoute: OPTIONS_STATE_ROUTE }, configKey: 'options', switchKey: 'options', shell: 'options',
         run: when(config.options), beginStop: when(config.options), busy: when(config.options),
       }, optionsModule(options && {
         views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
       }, moduleNotifier)),
-      crossex: declareExecutorModule({
+      crossex: declareExecutorModule('executor', {
         http: 'crossex', configKey: 'crossex', switchKey: 'crossex', shell: 'crossex',
         run: when(config.crossex), beginStop: when(config.crossex), busy: when(config.crossex),
       }, crossexModule(crossex && {
         views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
       }, moduleNotifier, moduleLog)),
-      ondo: declareExecutorModule({
+      ondo: declareExecutorModule('executor', {
         http: 'ondo', configKey: 'ondo', switchKey: 'ondo', shell: 'ondo', run: when(config.ondo), busy: when(config.ondo),
       }, ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers })),
-      news: declareExecutorModule({
+      news: declareExecutorModule('executor', {
         http: 'news', configKey: 'news', switchKey: 'news', shell: 'news',
         run: newsLifecycle, beginStop: newsLifecycle,
       }, observers.news),
-      varScreener: declareExecutorModule({
+      varScreener: declareExecutorModule('executor', {
         http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener',
         run: varScreenerLifecycle, beginStop: varScreenerLifecycle,
       }, observers.varScreener),
-      dex: declareExecutorModule({ http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(dexSocketPath) },
+      dex: declareExecutorModule('executor', { http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(dexSocketPath) },
         dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close })),
-      mev: declareExecutorModule({ http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' },
+      mev: declareExecutorModule('executor', { http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' },
         mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown })),
-      fundingbook: declareExecutorModule({ http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' },
+      fundingbook: declareExecutorModule('executor', { http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' },
         fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown })),
-      asterLedger: declareExecutorModule({ http: 'asterLedger' }, asterLedgerModule(asterLedgerExecution(executor), balanceHistory)),
-      asterUnwind: declareExecutorModule({ http: 'asterUnwind', run: 'required', beginStop: 'required' },
+      asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(verifyAsterLedgerExecution(asterLedgerExecution(executor)), balanceHistory)),
+      asterUnwind: declareExecutorModule('executor', { http: 'asterUnwind', run: 'required', beginStop: 'required' },
         asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop })),
     } satisfies ServiceModuleManifest;
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);

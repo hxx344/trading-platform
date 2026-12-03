@@ -12,38 +12,38 @@
 
 ## 公用绑定接口
 
-`src/module-capabilities.ts` 提供 `bindModuleCapabilities(name, checks, declaration, bindings)`。领域宿主提供本域已知字段及值检查，静态声明逐项写 `required`、`optional` 或 `absent`，省略表示不提供。把领域工厂返回的窄投影传给绑定函数。通过校验的原值进入实际路由或运行器。启停条件用配置和宿主已知的启动条件表达，运行时状态继续由现有视图与探测回调提供。
+`src/module-capabilities.ts` 提供 `bindOwnedModuleCapabilities(host, name, checks, { owner, capabilities }, bindings)`。宿主独立提供实际宿主名、本域已知字段及值检查。静态声明指定 `owner`，并逐项写 `required`、`optional` 或 `absent`，省略表示不提供。把领域工厂返回的窄投影传给绑定函数。通过校验的原值进入实际路由或运行器。启停条件用配置和宿主已知的启动条件表达，运行时状态继续由现有视图与探测回调提供。
 
 ```ts
 const book = createBookOperations();
-const books = bindModuleCapabilities(
-  'market.books',
+const books = bindOwnedModuleCapabilities(
+  'market', 'market.books',
   { call: isModuleCallback, stream: isModuleCallback, close: isModuleCallback },
-  { call: 'required', stream: 'absent', close: 'absent' },
+  { owner: 'market', capabilities: { call: 'required', stream: 'absent', close: 'absent' } },
   { call: book.call },
 );
 ```
 
-market 继续负责现有协议对不支持流的拒绝，监控与排行共用行情源，Ondo 与 CrossEx 共用场所适配器。执行面的观察代理声明 HTTP、配置、开关和页面状态。迁到 market 后停止在执行面登记观察循环。DEX 在本域绑定页面、令牌写入及摘要、告警、账户摘要和采集循环，崩溃状态仍由宿主提供。执行面只接收 DEX 转发和连接续期所需的投影。
+market 继续负责现有协议对不支持流的拒绝，监控与排行共用行情源，Ondo 与 CrossEx 共用场所适配器。执行面的观察代理声明 HTTP、配置、开关和页面状态。联合装配继续登记执行面观察代理的续期和关停回调。DEX 在本域绑定页面、令牌写入及摘要、告警、账户摘要和采集循环，崩溃状态仍由宿主提供。执行面只接收 DEX 转发和连接续期所需的投影。
 
 以 DEX 为例，校验页面、令牌租约、告警、只读账户摘要和循环。校验通过后打开本域数据库并沿用同一个 holder。
 
 ```ts
-const { run, ...boundHandlers } = bindModuleCapabilities('dex.varLighter', {
-  page: isModuleCallback, token: isModuleCallback, tokenDigest: isModuleCallback,
+const { run, ...boundHandlers } = bindOwnedModuleCapabilities('dex', 'dex.varLighter', {
+  page: isModuleCallback, trade: isModuleCallback, token: isModuleCallback, tokenDigest: isModuleCallback,
   alerts: isModuleCallback, accounts: isModuleCallback, run: isModuleCallback,
-}, {
-  page: 'required', token: 'required', tokenDigest: 'required',
+}, { owner: 'dex', capabilities: {
+  page: 'required', trade: 'required', token: 'required', tokenDigest: 'required',
   alerts: 'required', accounts: 'required', run: 'required',
-}, { ...handlers, run: runVarLighter });
+} }, { ...handlers, run: runVarLighter });
 ```
 
 ## 联合装配接缝
 
-- public 批在 `src/market/modules.ts` 登记 Var/EQN。本批现有盘口、期权、排行、监控和场所工厂已在各自返回前校验。保留 `src/market/protocol.ts` 中可缺省的 `stream` 与 `src/market/server.ts` 对无订阅组的原断开行为。新增组可在同一入口接入自己的绑定；不要从 IPC 组名派生回调。
-- 两批都改了 `src/market/monitor-data.ts`。保留本批 `Required<MarketOperations>` 和操作绑定，再把排行的 `fundingFeed` 与 Var 的 `screenerFunding` 作为相邻领域的读源返回。在 `src/market/modules.ts` 把这两个读源从传给服务分派的监控操作组拆出。Ondo 和 CrossEx 保留同一个注册对象，行情宿主关闭一次。
-- public 批在 `src/service/main.ts` 初始化观察代理时新增 `marketClient`。与本批同文件的清单分开改动。其执行面桥在观察已启用且提供启动选项时提供 `run` 和 `beginStop`，无论由 market 采集还是兼容旧进程时本地采集。合并时在 `news` 和 `varScreener` 声明使用同一条件要求这两项，停用时拒绝多余回调。真实 market 工厂的参数需要直接断言只含公开读，运行态协议继续受原 HTTP 会话和只读令牌约束。
-- 两批都改了 `src/dex/modules.ts`。保留 DEX 批显式声明的独立 `trade` 回调及既有 `page`，把这两项连同令牌、告警、账户摘要及循环一起在打开 SQLite 前校验。按本批方式先建立空 holder，绑定通过后用 `openVarLighter` 填充。合并时保留 DEX 最小绑定及本批启动失败测试，测试匹配令牌摘要的缺失字段。
+- public 提交 `e6b3bf3` 在 `src/market/modules.ts` 一次校验八个真实工厂返回组，覆盖既有盘口、期权、排行、监控、两组场所及 Var/EQN。同形状错归属及错型回调用例在 public 批。本轮执行面补丁无需再移植一套行情校验。初始提交提供的 `src/market/protocol.ts` 可缺省 `stream` 和 `src/market/server.ts` 的无订阅拒绝继续供联合代码使用。
+- public 批收口 `src/market/{books,funding-ranking-data,monitor-data,module-capabilities,options-data,venue-feeds}.ts`，晚于初始提交的工厂局部校验。监控返回排行的 `fundingFeed` 和 Var 的 `screenerFunding`，两者由组合入口给各自读端。实际注册只暴露监控的操作回调。Ondo 和 CrossEx 共用一个注册对象。
+- `src/service/main.ts` 保留 public 批的观察初始化、启动故障清理和声明条件。其执行面桥在观察已启用且提供启动选项时提供 `run` 和 `beginStop`。`news` 和 `varScreener` 的明示 owner 与这两个回调一起核对。运行态继续经过原 HTTP 会话和只读令牌。
+- 初始提交和 DEX 批在 `src/dex/modules.ts` 共用打开 SQLite 前检查的顺序。联合候选采用 DEX 批的 `owner: 'dex'`、独立 `trade` 及既有 `page`，由该批调整 `test/module-host-capabilities.test.ts` 的 DEX 替身和诊断名称。本轮执行面补丁未再修改这两个文件。
 
 ## 验收
 
@@ -55,7 +55,27 @@ const { run, ...boundHandlers } = bindModuleCapabilities('dex.varLighter', {
 ## 并行批核对
 
 - 在 public 提交 `d3b4ffef` 的实际 `createMarketModules` 入口拦截两个工厂的参数并继续装配原工厂。默认 EQN 参数为空。Var 只取得 `externalFunding`，读取源只含 `quotes` 和 `running`。两组登记的 IPC 能力均为 `call`、`stream` 和 `close`。此用例在 public 源码上通过，联合候选还需保留这一断言。
-- public 的 `src/service/observer-modules.ts` 已在初始化时调用共享校验。当前 `src/service/main.ts` 是先打开主库并启动监管器，再准备观察模块。若观察校验抛错，当前外层异常只清理日志和行情客户端。合并时把观察初始化放入释放主库和模块资源的错误路径，并仅投影 `news` 与 `varScreener` 两个配置字段。用启动失败并同目录重试覆盖这段清理。
-- DEX 批编号写入的独立入口使用 `trade`。原生测试已经覆盖本批的解锁先后顺序与既有 DEX 路由。新回执和 `trade` 的同号核对必须在联合代码上运行。共享合同的源文件及测试由共同提交 `270b180` 或其等价摘取提供。
+- 早期 public 固定版的观察校验位于主库打开及监管器启动之后，失败会绕开资源清退。`e69d778` 已纳入 public 修正，观察校验失败时关闭主库并等监管器释放资源。合流后复跑了失败、释放账户和同目录重启用例。
+- DEX 批编号写入的独立入口使用 `trade`。原生测试已经覆盖本批的打开 SQLite 前检查顺序与既有 DEX 路由。新回执和 `trade` 的同号核对必须在联合代码上运行。共享合同的源文件及测试由共同提交 `270b180` 或其等价摘取提供。
 - 使用仓库分片函数核对新增的两个测试文件由现有 glob 收录，各只进入一个分片。Windows 下得到公用合同 8/8、宿主合同 1/8。没改分片脚本。
 - Codex Security 差异工具无法解析当前 Windows 链接工作树的 HEAD，未生成扫描报告。固定差异自审核对了鉴权、只读令牌白名单、模块开关和 root 交接、执行关停及基线 DEX 协议的源文件。原有替身权限和停止用例通过。正式独审和 Ubuntu 验收待统筹。
+
+## 宿主归属增量
+
+按 R3 复核。生产执行面、market 和 DEX 各自提供自己的实际宿主标识，模块声明显式记录 owner。即使回调形状完全一致，交给另一个宿主仍会在挂载和开库之前被拒绝。失败由原装配清理路径处理，默认关闭和未就绪的逻辑沿用本批前述约定。回退版本仍为 `v0.166.2`，无需迁移配置、接口或账本。
+
+独审复现三种错误绑定绕过原装配门禁。正确的 options 模块键配上空路由组、不可调用的处理器或无效方法仍能通过旧校验。归属增量同时在现有 HTTP 注册器校验实际路由与回退组，并拒绝装配遍历不可见的声明键。错误应在监听前报告，由原路径清理已打开的资源。修正不改变路由优先级和已声明的真实入口。
+
+独审同时确认，替换投影后漏掉原生状态读取或直接替换行情工厂的返回对象，原门禁仍会启动。执行面复用已有的原生与 ASTER 窄投影，在交给工厂前核对实际回调。期权状态路由定义由 HTTP 工厂和静态清单共享。行情工厂返回值的检查由 public 批完成。
+
+### 本轮固定差异验收
+
+- 基于 `aba39da` 的执行面补丁。变更落在清单登记、执行回调投影与共享 HTTP 注册器。涉及设置时只校验执行模块声明中的配置键、开关键和页面标志。主 SQLite 与 ASTER 同库、各领域状态库位置及归属、SQLite 表和迁移、交易请求与签名、原油与海力士规则、MEV 位置、会话和只读令牌、root 设置交接、四进程入口均沿用原实现。
+- 在正常 `startService` 中保留真实 options 模块键，分别注入空路由组、布尔处理器、无效方法和缺失状态入口，并注入省略 `nativeState` 的真实原生工厂投影。同一入口拒绝错误归属和不可枚举键。十次失败均未监听，主库和资金费组合库各释放一次，随后同目录正常启动和关闭。隔离用例仍保留期权和 CrossEx 已停用的 404、已配置未就绪的 503 及正忙时的 409。另覆盖非法路径、前缀及非函数回退处理器。
+- 初版执行面提交 `15fe2f2` 在 Windows 原生通过执行面及路由 35 项、公共能力、运行清退和控制连续性 8 项、`pnpm check` 及 `git diff --check`。
+
+### 叠加合流基线复验
+
+- 将执行面补丁叠到 `e69d778f6a41ea08f3e0c71584e189d643a309ad`。冲突处保留 public 的观察 `run`、`beginStop` 以及启动失败清退。期权已存在的独立域查询回调、会话标识投递、写入和授权由合流基线提供，该补丁复用期权状态原路由定义。
+- `test/module-host-capabilities.test.ts` 增加公开工厂实参断言，通过正常的 `createMarketModules` 调用两个真实工厂并读取已注册的能力接口。EQN 工厂收到 `undefined`，Var 的唯一能力选项是 `externalFunding`，读源只返回 `quotes` 和 `running`。保留原 DEX 用例，由 DEX 批次适配其替身和诊断。
+- Windows 原生验收共 63 项通过。执行面、路由、运行清退、控制连续性及独立域交易查询 51 项，行情宿主选定 7 项，公开观察启动、停机和回退 5 项。另通过 `pnpm check` 及差异检查。最终独立复核、整套 Ubuntu CI、systemd、真实账户和生产发布由统筹覆盖。

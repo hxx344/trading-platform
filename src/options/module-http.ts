@@ -18,6 +18,7 @@ export interface OptionsHttpViews {
 }
 
 const prefix = '/api/options/';
+export const OPTIONS_STATE_ROUTE = { method: 'GET', path: `${prefix}state` } as const;
 const stopTask = /^\/api\/options\/tasks\/([0-9a-f]{16})\/stop$/;
 const unavailable = { status: 404, body: { code: 'not_found', message: '本服务没有配置期权模块' } };
 const ok = (body: unknown) => ({ status: 200, body });
@@ -43,7 +44,7 @@ export function optionsHttp(options: OptionsHttpViews | undefined): ModuleHttp {
     routes: [
       route('GET', `${prefix}market`, (view, { url }) => ok(view.market(url.searchParams.get('expiry')))),
       route('GET', `${prefix}preview`, (view, { url }) => ok(view.preview(url.searchParams.get('quantity'), url.searchParams.get('mode')))),
-      route('GET', `${prefix}state`, view => ok(view.state())),
+      route(OPTIONS_STATE_ROUTE.method, OPTIONS_STATE_ROUTE.path, view => ok(view.state())),
       route('GET', `${prefix}performance`, view => ok(view.performance())),
       route('POST', `${prefix}plans`, async (view, request) => ok(await view.plan(await request.readJson()))),
       route('POST', `${prefix}tasks`, async (view, request) => ok(await view.start(await request.readJson(), subject(request)))),

@@ -43,12 +43,12 @@ test('原油组只登记一个停用开关，探测器读同一执行账本的�
   const rules = openOilRules(oil, h.dir, { log: unexpected });
   try {
     const modules = assembleExecutorModules({
-      oil: declareExecutorModule({ ...oilDeclaration, run: 'required', busy: 'required' }, oilModule({
+      oil: declareExecutorModule('executor', { ...oilDeclaration, run: 'required', busy: 'required' }, oilModule({
         markets, views: oilViews(oil, h.ex, rules), rules: { tick: rules.tick, notices: rules.notices, noticeSent: rules.noticeSent },
         busy: () => oilSwitchBlockers(h.ex, h.store.db, rules), notifyRuleBlocked: unexpected, log: unexpected,
       })),
-      hynix: declareExecutorModule({ http: 'hynix' }, hynixModule({ market: empty, state: empty })),
-      goldoil: declareExecutorModule({ http: 'goldoil' }, goldoilModule({ market: empty, state: empty })),
+      hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule({ market: empty, state: empty })),
+      goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule({ market: empty, state: empty })),
     });
     assert.deepEqual(modules.shell(), { modules: { oil: true }, monitor: null });
     assert.deepEqual(Object.keys(modules.probes), ['oil']);
@@ -65,12 +65,12 @@ test('原油组只登记一个停用开关，探测器读同一执行账本的�
 
 test('未配置交易模块保留路由，不启动后台任务或停用探测', () => {
   const modules = assembleExecutorModules({
-    oil: declareExecutorModule(oilDeclaration, oilModule(undefined)),
-    hynix: declareExecutorModule({ http: 'hynix' }, hynixModule(undefined)),
-    goldoil: declareExecutorModule({ http: 'goldoil' }, goldoilModule(undefined)),
-    options: declareExecutorModule(optionsDeclaration, optionsModule(undefined, silentNotifier)),
-    crossex: declareExecutorModule(crossexDeclaration, crossexModule(undefined, silentNotifier, unexpected)),
-    ondo: declareExecutorModule(ondoDeclaration, ondoModule(undefined)),
+    oil: declareExecutorModule('executor', oilDeclaration, oilModule(undefined)),
+    hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule(undefined)),
+    goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(undefined)),
+    options: declareExecutorModule('executor', optionsDeclaration, optionsModule(undefined, silentNotifier)),
+    crossex: declareExecutorModule('executor', crossexDeclaration, crossexModule(undefined, silentNotifier, unexpected)),
+    ondo: declareExecutorModule('executor', ondoDeclaration, ondoModule(undefined)),
   });
   assert.deepEqual(modules.shell(), { modules: { oil: false, options: false, crossex: false, ondo: false }, monitor: null });
   assert.deepEqual(modules.probes, {});
@@ -94,7 +94,7 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
   };
   const body = { version: 1 };
   const modules = assembleExecutorModules({
-    native: declareExecutorModule({ http: 'nativeSpread', shell: 'nativeSpread', run: 'required' }, nativeSpreadModule(execution, {
+    native: declareExecutorModule('executor', { http: 'nativeSpread', shell: 'nativeSpread', run: 'required' }, nativeSpreadModule(execution, {
       details: unexpected,
       variational: {
         tradingView: empty, update: unexpected, refreshNow: unexpected,
@@ -106,7 +106,7 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
       },
       async markSessionDisconnected() { events.push('asset'); throw new Error('read model unavailable'); },
     })),
-    variational: declareExecutorModule(lifecycle, variationalSessionModule({
+    variational: declareExecutorModule('executor', lifecycle, variationalSessionModule({
       async loop() { events.push('refresh'); },
       stop() { events.push('stop-refresh'); },
     }, unexpected)),
@@ -141,7 +141,7 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
     notifyOnce(_key: string, _text: string, category?: string) { events.push(category!); return true; },
   };
   const modules = assembleExecutorModules({
-    options: declareExecutorModule({ ...optionsDeclaration, ...supervised }, optionsModule({
+    options: declareExecutorModule('executor', { ...optionsDeclaration, ...supervised }, optionsModule({
       views: {
         market: empty, preview: empty, state: empty, performance: empty, plan: emptyAsync, start: emptyAsync,
         stop: empty, autoOpen: empty, rfq: empty, rfqCreate: emptyAsync, rfqExecute: emptyAsync, rfqCancel: emptyAsync,
@@ -150,7 +150,7 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
       async loop(_context, { notify }) { notify('【期权已启动】'); },
       abort() { events.push('options-abort'); },
     }, notifier)),
-    crossex: declareExecutorModule({ ...crossexDeclaration, ...supervised }, crossexModule({
+    crossex: declareExecutorModule('executor', { ...crossexDeclaration, ...supervised }, crossexModule({
       views: {
         state: empty, bootstrap: empty, settings: empty, refresh: emptyAsync, instruments: emptyAsync, market: emptyAsync,
         preview: emptyAsync, openCapacity: emptyAsync, confirm: emptyAsync, cancel: emptyAsync, request: emptyAsync, failure: unexpected,
@@ -159,15 +159,15 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
       async loop(_context, { notifyOnce }) { notifyOnce('previous-request', '【CrossEx 已启动】'); },
       abort() { events.push('crossex-abort'); },
     }, notifier, unexpected)),
-    ondo: declareExecutorModule({ ...ondoDeclaration, run: 'required', busy: 'required' }, ondoModule({
+    ondo: declareExecutorModule('executor', { ...ondoDeclaration, run: 'required', busy: 'required' }, ondoModule({
       views: { state: empty, save: empty, start: emptyAsync, stop: emptyAsync, cleanup: emptyAsync, discardRecovery: empty,
         rewards: empty, saveRewards: empty, book: emptyAsync, failure: unexpected },
       async loop(ctx) { await ctx.pause(10); events.push('ondo-drain'); },
       switchBlockers: () => ['有活动挂单'],
     })),
-    ledger: declareExecutorModule({ http: 'asterLedger' },
+    ledger: declareExecutorModule('executor', { http: 'asterLedger' },
       asterLedgerModule({ transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl }, undefined)),
-    unwind: declareExecutorModule({ http: 'asterUnwind', ...lifecycle }, asterUnwindModule({
+    unwind: declareExecutorModule('executor', { http: 'asterUnwind', ...lifecycle }, asterUnwindModule({
       views: { state: unexpected, preview: unexpected, start: unexpected, pause: unexpected, resume: unexpected, cancel: unexpected, failure: unexpected },
       async loop() { events.push('unwind-run'); },
       beginStop() { events.push('unwind-stop'); },

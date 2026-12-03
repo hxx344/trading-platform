@@ -1,5 +1,5 @@
-import type { CapabilityPresence } from './module-capabilities.ts';
-import type { ModuleHttp } from './module-routes.ts';
+import type { CapabilityPresence, ModuleHost } from './module-capabilities.ts';
+import type { ModuleHttp, ModuleRoute } from './module-routes.ts';
 import type { ShellView } from './shell-view.ts';
 import type { ModuleConfigKey } from './service/module-config.ts';
 import type { SwitchKey } from './service/module-switch.ts';
@@ -30,7 +30,10 @@ export interface ExecutorModule {
 
 /** HTTP, settings and shell identities are checked against the factory's actual bindings. */
 export interface ExecutorModuleDeclaration {
-  readonly http?: string;
+  /** A named HTTP module has explicit routes unless declared as fallback-only. */
+  readonly http?: string
+    | { readonly key: string; readonly fallbackOnly: true }
+    | { readonly key: string; readonly requiredRoute: Readonly<Pick<ModuleRoute, 'method' | 'path'>> };
   readonly configKey?: ModuleConfigKey;
   readonly switchKey?: SwitchKey;
   readonly shell?: keyof ShellView['modules'] | 'monitor';
@@ -40,10 +43,12 @@ export interface ExecutorModuleDeclaration {
 }
 
 export interface ExecutorModuleRegistration {
+  readonly owner: ModuleHost;
   readonly declaration: ExecutorModuleDeclaration;
   readonly bindings: ExecutorModule | undefined;
 }
 
-export function declareExecutorModule(declaration: ExecutorModuleDeclaration, bindings: ExecutorModule | undefined): ExecutorModuleRegistration {
-  return { declaration, bindings };
+export function declareExecutorModule(owner: ModuleHost, declaration: ExecutorModuleDeclaration,
+  bindings: ExecutorModule | undefined): ExecutorModuleRegistration {
+  return { owner, declaration, bindings };
 }

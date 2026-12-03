@@ -303,6 +303,42 @@ test('金油累计净持有逐任务计算：新成交后更新、部分成交�
   assert.deepEqual(h.ex.goldoilHeld()[bn]!.uncertain, { long: [], short: ['CLUSDT'] });
 }));
 
+test('金油历史增量窗口：读到行号上界后追加油腿在前的金油任务，下次读取计入', t => withHarness(async h => {
+  bindAccounts(h.ex);
+  const first = await settle(h, (await previewAndConfirm(h, sameIntent({ lead: 'CLUSDT' }))).jobId);
+  assert.equal(first.status, 'completed');
+  const preview = await h.ex.preview(sameIntent({ venue: 'bybit', lead: 'CLUSDT' }), SESSION);
+  const prepare = h.store.db.prepare.bind(h.store.db);
+  let lateId = '';
+  t.mock.method(h.store.db, 'prepare', (sql: string) => {
+    const statement = prepare(sql);
+    if (!lateId && sql === 'SELECT COALESCE(MAX(rowid), 0) AS row FROM jobs') {
+      const get = statement.get.bind(statement);
+      t.mock.method(statement, 'get', () => {
+        const cutoff = get();
+        lateId = h.ex.confirm({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION).job.id;
+        return cutoff;
+      }, { times: 1 });
+    }
+    return statement;
+  });
+
+  const bn = `binance:simulated:${SIM_ACCOUNTS.binance}`, by = `bybit:simulated:${SIM_ACCOUNTS.bybit}`;
+  const held = (job: typeof first) => ({
+    long: { XAUUSDT: job.legs[1]!.filledQuantity }, short: { CLUSDT: job.legs[0]!.filledQuantity }, uncertain: { long: [], short: [] },
+  });
+  assert.deepEqual(h.ex.goldoilHeld(), { [bn]: held(first) });
+  assert.ok(lateId, '替身已在读取上界后、扫描前确认任务');
+  const late = await settle(h, lateId);
+  assert.equal(late.status, 'completed');
+  assert.equal(late.legs[0]!.symbol, 'CLUSDT');
+  const both = { [bn]: held(first), [by]: held(late) };
+  assert.deepEqual(h.ex.goldoilHeld(), both);
+  assert.deepEqual(h.ex.goldoilHeld(), both, '后续读取不会重复计入');
+  assert.deepEqual(h.ex.recentJobs(20, 'goldoil').map(job => job.id), [lateId, first.id]);
+  assert.deepEqual(h.ex.recentJobs(20, 'oil'), []);
+}));
+
 test('XAU 读不到不拖累原油与海力士：合约规则、盘口、持仓读取都抛错时，两者视图与循环照常，原油预览成功', () => withHarness(async h => {
   bindAccounts(h.ex);
   const broken = () => Promise.reject(new Error('XAU 不可读'));

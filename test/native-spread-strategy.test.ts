@@ -86,6 +86,12 @@ async function sample(h: Harness, ms = 0) {
   await h.ex.tickNative();
 }
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function hold(h: Harness) {
   for (let step = 0; step < 5; step++) await sample(h, 5_000);
   await sample(h, 4_999);
@@ -180,6 +186,101 @@ for (const failure of ['连接换代', '报价过期'] as const) {
     assert.equal(controls.submitted.length, 1);
   }));
 }
+
+for (const { stop, waitFor, quoteCall, rejectPreview } of [
+  { stop: '停发', waitFor: '观测盘口', quoteCall: 1 },
+  { stop: '停发', waitFor: '二次预览', quoteCall: 2 },
+  { stop: '停发', waitFor: '二次预览', quoteCall: 2, rejectPreview: true },
+  { stop: '失租', waitFor: '二次预览', quoteCall: 2 },
+] as const) {
+  test(`原生持续规则在${waitFor}期间${stop}，迟到${rejectPreview ? '拒绝' : '结果'}不进入受理`, () => fixture(async (h, controls) => {
+    h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+    await sample(h);
+    for (let i = 0; i < 5; i++) await sample(h, 5_000);
+    const entered = deferred(), resume = deferred();
+    const quote = h.binance.quote.bind(h.binance);
+    let calls = 0;
+    h.binance.quote = async (...args) => {
+      if (++calls === quoteCall) { entered.resolve(); await resume.promise; }
+      return quote(...args);
+    };
+    h.advance(5_000);
+    const pending = h.ex.tickNative();
+    try {
+      await Promise.race([entered.promise, pending.then(() => assert.fail('应停在交易所替身的读请求'))]);
+      const before = h.ex.nativeState().rules;
+      let previewRefused = false;
+      if (rejectPreview) controls.afterPreview = () => {
+        previewRefused = true;
+        reject('shutting_down', '服务正在停止', 503);
+      };
+      if (stop === '停发') h.ex.stopSending();
+      else {
+        h.clock.now += h.ex.budgets.leaseTtlMs;
+        assert.equal(h.ex.acquire(), false);
+        assert.equal(h.ex.retired, true);
+      }
+      resume.resolve();
+      await pending;
+      await h.ex.tickNative();
+
+      assert.equal(previewRefused, rejectPreview === true);
+      assert.deepEqual(controls.submitted, []);
+      assert.deepEqual(h.ex.nativeState().rules, before);
+      for (const table of ['jobs', 'commands', 'locks']) assert.equal(h.store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n, 0);
+      assert.equal(calls, quoteCall);
+    } finally {
+      resume.resolve();
+      await pending;
+    }
+  }));
+}
+
+test('原生持仓规则停发后收到迟到的平仓观测，重启仍按已成交数量平仓', () => fixture(async (h, controls) => {
+  h.ex.startNative(confirm((await autoPreview(h, 'sustained-30s')).id), SESSION);
+  await sample(h);
+  await hold(h);
+  const [opening] = h.ex.nativeState().jobs;
+  assert.ok(opening);
+  h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.006' });
+  assert.equal((await settle(h, opening.id)).status, 'completed');
+  await sample(h);
+  const before = h.ex.nativeState().rules;
+  assert.deepEqual([before[0]!.phase, before[0]!.held], ['holding', '0.006']);
+
+  h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99012' });
+  const entered = deferred(), resume = deferred();
+  const quote = h.bybit.quote.bind(h.bybit);
+  h.bybit.quote = async (...args) => {
+    entered.resolve();
+    await resume.promise;
+    return quote(...args);
+  };
+  const pending = h.ex.tickNative();
+  try {
+    await Promise.race([entered.promise, pending.then(() => assert.fail('应停在平仓盘口读取'))]);
+    h.ex.stopSending();
+    resume.resolve();
+    await pending;
+    assert.equal(controls.submitted.length, 1);
+    assert.deepEqual(h.ex.nativeState().rules, before);
+    assert.deepEqual(h.ex.nativeState().jobs.map(job => job.id), [opening.id]);
+  } finally {
+    resume.resolve();
+    await pending;
+    h.bybit.quote = quote;
+  }
+
+  controls.restart();
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'holding');
+  await sample(h);
+  const closing = h.ex.nativeState().jobs.find(job => job.action === 'close');
+  assert.ok(closing);
+  assert.deepEqual(closing.legs.map(leg => leg.plannedQuantity), ['0.006', '0.006']);
+  assert.equal((await settle(h, closing.id)).status, 'completed');
+  await sample(h);
+  assert.deepEqual(h.ex.nativeState().rules.map(rule => [rule.phase, rule.held, rule.completed]), [['ended', '0', 1]]);
+}));
 
 for (const response of ['recovered', 'missing'] as const) {
   test(`受理应答未知时使用原编号核对，回执${response === 'recovered' ? '匹配时登记任务' : '查无时整体回滚'}`, () => fixture(async (h, controls) => {

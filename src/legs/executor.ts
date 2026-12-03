@@ -468,6 +468,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const localExpiry = lastLease ? leaseTime(lastLease.expiresAt) : '未知';
     const observed = row && row.expires_at !== lastLease?.expiresAt ? `，检测时库内租约到期 ${leaseTime(row.expires_at)}` : '';
     leaseLossDetail = `写入租约已失去（${reason}），持有者${holder}。上次成功续租 ${renewal}，本实例租约到期 ${localExpiry}${observed}，检测时间 ${leaseTime(at)}（北京时间）`;
+    nativeRules?.resetOpenObservations();
   }
 
   function checkHeldLease(row: WriterLeaseRow | undefined, at: number): boolean {
@@ -2682,8 +2683,12 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
      * Stops writing and hands the lease back so a clean restart need not wait for expiry.
      * A write still in flight then fails the fence; its operation stays sending and the next writer recovers it as unknown.
      */
-    /** Starts a drain: transfers and ADL send nothing new (not-sent), while results of sends already out are still written. */
-    stopSending(): void { draining = true; },
+    /** Starts a drain: cancel rule evaluations and stop new transfer and ADL sends. Accepted jobs can still settle. */
+    stopSending(): void {
+      if (draining) return;
+      draining = true;
+      nativeRules?.resetOpenObservations();
+    },
     close() {
       if (closed) return;
       closed = true;

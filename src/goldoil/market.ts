@@ -3,7 +3,7 @@
 // their own books, and no rule judges on these. The oil books are read here apart from the oil market's.
 import { GOLD_SYMBOL, GOLDOIL_SYMBOLS, OIL_SYMBOLS } from '../contracts.ts';
 import { createMarketReader, type BookSlot, type MarketReadOptions } from '../dual-leg/market-reader.ts';
-import { midOf } from '../hynix/sizing.ts';
+import { midOf } from '../legs/sizing.ts';
 import { goldOilRatio } from './ratio.ts';
 
 /**

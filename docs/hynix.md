@@ -81,7 +81,7 @@ H2（v0.52.0）在此之上加了同所两腿名义平衡的读数、阈值设�
 - 名义金额 = 持仓数量 × 合约乘数 × 盘口中间价。净敞口 = |多头腿名义 − 空头腿名义|，方向取名义较大的一腿；百分比 = 净敞口 ÷ 较大一腿名义。
 - 成对：两个合约各只有一个方向的持仓，且一多一空。只有单腿、两腿同向、同一合约同时有多空都算不成对，页面显示原因，不提供调平（要先人工处理），告警按尽快处理。
 - 调平数量 = 净敞口 ÷（该腿中间价 × 合约乘数），向下取整到数量步长，所以按计算时的价格不会越过平衡点。减仓调平平掉名义较大一腿的一部分（只减仓）；加仓调平给名义较小一腿加仓。不足该腿最小下单量时不提供。
-- 计算在 `src/hynix/balance.ts`，页面读数、告警与执行器预览共用。
+- 计算在 `src/legs/pair-balance.ts`（`src/hynix/balance.ts` 按原名转出，并保留偏离档位的设置），页面读数、告警与执行器预览共用。
 
 ### 7.3 调平任务（执行器）
 
@@ -176,7 +176,7 @@ H2（v0.52.0）在此之上加了同所两腿名义平衡的读数、阈值设�
 ### 8.7 实施记录
 
 按 8.1–8.5 实施，与计划一致；补充：
-- 执行器：`src/hynix/sizing.ts` 新增 `proportionalHedge`（对冲目标 = ⌊H × 首腿累计 ÷ L⌋，执行器的 `hedgeQuantityFor` 与分批规划共用这一处）、`splitSteps`（按步长均分）、`comparePremium`（溢价与阈值的精确比较）。`src/executor.ts` 的 `planBatches` 对海力士转到 `planHynixBatches`，逐批调用既有的 `checkQuantity`，失败改报 `batch_size` 并写明第几批、两腿数量；预览说明写「首腿每批 a / b（合约数量），对冲腿每批按计划比例」。
+- 执行器：`src/hynix/sizing.ts`（数量计算现位于 `src/legs/sizing.ts`，本文件按原名转出）新增 `proportionalHedge`（对冲目标 = ⌊H × 首腿累计 ÷ L⌋，执行器的 `hedgeQuantityFor` 与分批规划共用这一处）、`splitSteps`（按步长均分）、`comparePremium`（溢价与阈值的精确比较）。`src/executor.ts` 的 `planBatches` 对海力士转到 `planHynixBatches`，逐批调用既有的 `checkQuantity`，失败改报 `batch_size` 并写明第几批、两腿数量；预览说明写「首腿每批 a / b（合约数量），对冲腿每批按计划比例」。
 - 规则：`RuleConfig` 多 `market`（内存里总有，存储时原油省略，见 `storedConfig`）、`notional`、`batches`；`parseRuleConfig` 按品种要求 `barrels` 或 `notional`、拒绝另一个；`batches.count` 为 1 时丢弃。`rule-live.ts` 用 `RULE_LEGS` / `PREMIUM_LEG` / `BASE_LEG` 按品种取合约，`ruleTimeout` 算最长执行，`settleJob` 收整份规则参数；持有记录按规则品种的合约读，合约不符转待核对。
 - 记录文案：海力士写「溢价 2.8971%」与「ADR x、正股 y」；原油记录文案与旧版一致（价差不带单位）。规则库打不开与判断失败的日志仍叫“原油自动规则…”（两品种共用一份库与一轮判断），交易所未配置的提示改为“执行账户”。
 - 后台：`oilLoops` 里原油与海力士盘口循环各自读完后触发判断（同一时刻只有一轮）；停服时两个盘口循环都等进行中的判断轮结束。

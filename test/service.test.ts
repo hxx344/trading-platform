@@ -998,6 +998,29 @@ test('服务进程：没有配对也启动，页面导入接口可用；重启�
   }
 });
 
+test('服务装配：原生规则账本由服务入口注入执行器；未启用时不建表，启用过一次后凭库里的规则表继续注入', async () => {
+  const dir = tempDir();
+  const store = openStore(join(dir, 'executor-live.sqlite'));
+  const fake = new FakeAster();
+  const secrets: ServiceSecrets = { accounts: new Map([['main', MAIN], ['a', LONG], ['b', SHORT]]), feishu: null };
+  const config = parseServiceConfig(configRaw());
+  const hasTable = () => !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+  try {
+    let { executor } = await wired(fake, store, config);
+    assert.equal(executor.nativeConfigured(), false);
+    assert.equal(hasTable(), false, '没有注入时不创建规则表');
+    executor.close();
+    ({ executor } = await wireService(config, secrets, store, { fetchImpl: fake.fetch, log: () => {}, enableNativeSpreads: true }));
+    assert.equal(executor.nativeConfigured(), true);
+    assert.equal(hasTable(), true, '注入的规则账本在执行器的库里建表');
+    executor.close();
+    // No oil accounts and no Variational session this time: the journal's table alone keeps the rules wired in.
+    ({ executor } = await wired(fake, store, config));
+    assert.equal(executor.nativeConfigured(), true);
+    executor.close();
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('服务装配：配置里的 ADL 设置只在配对首次登记时作为初始值，之后以页面为准', async () => {
   const dir = tempDir();
   const store = openStore(join(dir, 'executor-live.sqlite'));

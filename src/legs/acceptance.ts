@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { reject, VENUE_NAMES, type Action, type Confirm, type PairIntent, type Venue } from '../contracts.ts';
 import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from '../executor.ts';
-import type { RebalanceMethod } from '../hynix/balance.ts';
+import type { RebalanceMethod } from './pair-balance.ts';
 import type { Store } from '../store.ts';
 
 export const REBALANCE_ACTION: Record<RebalanceMethod, Action> = { reduce: 'close', add: 'open' };

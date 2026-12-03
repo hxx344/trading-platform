@@ -110,21 +110,23 @@ export function fakeVarScreener(): VarScreenerOptions {
 
   const connect = (url: string): VarScreenerSocket => {
     const listeners: Record<string, ((event: any) => void)[]> = {};
+    let closed = false;
     const emit = (type: string, event: unknown = {}) => {
+      if (closed && type !== 'close') return;
       for (const fn of listeners[type] ?? []) fn(event);
     };
     let timer: ReturnType<typeof setInterval> | undefined;
     const subscribed = new Map<string, string>();
 
-    setTimeout(() => {
+    const opening = setTimeout(() => {
       emit('open');
+      if (closed) return;
       if (url === VAR_WS_MARKET_STATUS_URL) {
         const statuses = Object.keys(baseMarks).map(sym => [sym, sym === 'AAPL' ? 'closed' : 'open']);
         emit('message', { data: JSON.stringify(statuses) });
         return;
       }
       if (url === VAR_WS_PRICES_URL) {
-        emit('message', { data: JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() }) });
         timer = setInterval(() => {
           const ts = new Date().toISOString();
           emit('message', { data: JSON.stringify({ type: 'heartbeat', timestamp: ts }) });
@@ -141,13 +143,14 @@ export function fakeVarScreener(): VarScreenerOptions {
             });
           }
         }, 1_500);
+        emit('message', { data: JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() }) });
       }
     }, 80);
 
     return {
       addEventListener(type, listener) { (listeners[type] ??= []).push(listener); },
       send(data: string) {
-        if (url !== VAR_WS_PRICES_URL) return;
+        if (closed || url !== VAR_WS_PRICES_URL) return;
         let frame: { action?: string; instruments?: Record<string, unknown>[] };
         try { frame = JSON.parse(data); } catch { return; }
         const list = Array.isArray(frame.instruments) ? frame.instruments : [];
@@ -183,6 +186,9 @@ export function fakeVarScreener(): VarScreenerOptions {
         }
       },
       close() {
+        if (closed) return;
+        closed = true;
+        clearTimeout(opening);
         clearInterval(timer);
         setTimeout(() => emit('close', { code: 1000 }), 0);
       },

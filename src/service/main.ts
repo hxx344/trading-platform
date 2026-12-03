@@ -68,7 +68,7 @@ import { clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } 
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { newsLoop, newsViews, type NewsHolder } from './news.ts';
-import { varScreenerLoop, varScreenerViews, type VarScreenerHolder } from './var-screener.ts';
+import { createVarScreenerModule } from './var-screener.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { mevSummary } from './mev-config.ts';
@@ -361,7 +361,14 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   } catch (error) { releaseOil(); throw error; }
   let store: ReturnType<typeof openStore>;
   try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
-  let varScreener: VarScreenerHolder | null = null;
+  let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
+  const varScreener = varScreenerOptions ? createVarScreenerModule({
+    externalFunding: () => {
+      const source = monitor?.perpetual;
+      return source ? { running: () => source.running(), quotes: () => source.liveQuotes() } : null;
+    },
+    ...varScreenerOptions,
+  }, dir) : null;
   let executorRef: Executor | null = null;
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();
@@ -399,7 +406,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     session: variationalSession,
     fetcher: varFetch,
     statsLookup: base => {
-      const detail = varScreener?.feed?.listingDetail(base);
+      const detail = varScreener?.listingDetail(base);
       return detail ? {
         symbol: detail.listing.symbol,
         contractType: detail.listing.contractType,
@@ -431,7 +438,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   try { locks = await holdAccountLocks(writable.map(accountId => ({ venue: 'aster', accountId }))); }
   catch (error) { executor.close(); store.close(); releaseOil(); throw error; }
 
-  let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
   const chainArbNotificationExpiry = (key: string, text: string): number | null => {
     let deadline: number | null = null;
     const current = monitor?.chainArbBackground?.notificationsCurrent(key, text, expires => { deadline = expires; });
@@ -548,8 +554,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const readTokens = createReadTokens({ dir });
   // 快讯连接随后台循环开关，启动失败时不会留下连接。
   const news: NewsHolder | null = newsOptions ? { feed: null } : null;
-  // Var 标的筛选随后台循环开关，停服时一并关闭连接。
-  varScreener = varScreenerOptions ? { feed: null } : null;
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。
   const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
@@ -629,7 +633,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       credentialVersion: row.credential_version,
     })),
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
-    varScreenerDetail: base => varScreener?.feed?.listingDetail(base) ?? null,
+    varScreenerDetail: base => varScreener?.listingDetail(base) ?? null,
   });
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
@@ -657,8 +661,9 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
           remove: body => variationalSession.remove(body),
         },
         symbols: () => {
-          const bases = varScreener?.feed?.nativeBases() ?? [...NATIVE_BASES];
-          return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: varScreener?.feed ? 'var-screener' : 'static' };
+          const live = varScreener?.nativeBases();
+          const bases = live ?? [...NATIVE_BASES];
+          return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
         },
         details: (input, signal) => nativeDetails(input, signal),
       },
@@ -671,7 +676,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       ...(updates ? { update: updates } : {}),
       ...(news ? { news: newsViews(news) } : {}),
-      ...(varScreener ? { varScreener: varScreenerViews(varScreener) } : {}),
+      ...(varScreener ? { varScreener: varScreener.views } : {}),
       ...(dex ? { varlighter: dex.forward } : {}),
       mev: mev.views,
       fundingbook: fundingbook.views,
@@ -735,13 +740,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       // Samples the reward markets; on stop it withdraws a live session's quotes inside the drain.
       ...(ondo ? [ondo.loop(context)] : []),
       ...(news && newsOptions ? [newsLoop(news, newsOptions, context)] : []),
-      ...(varScreener && varScreenerOptions ? [varScreenerLoop(varScreener, {
-        externalFunding: () => monitor?.perpetual ? {
-          running: () => monitor.perpetual!.running(),
-          quotes: () => monitor.perpetual!.liveQuotes(),
-        } : null,
-        ...varScreenerOptions,
-      }, context)] : []),
+      ...(varScreener ? [varScreener.run(context)] : []),
       ...(dex ? [(async () => {
         try {
           while (!context.stopped()) {

@@ -1,5 +1,5 @@
 // Var 标的筛选混合采集器（docs/var-screener.md）：
-// 1) REST /metadata/v2/stats 每 30 秒顺延拉取全量 OI 与三档点差（扣除请求耗时，429 按 Retry-After 冷却）；
+// 1) REST /metadata/v2/stats 每轮完成后至少等 30 秒拉取下一轮 OI 与三档点差，429 遵守 Retry-After；
 // 2) 常驻 WS /market_status 实时感知全市场开/休市状态；
 // 3) 按需 WS /prices 在页面查看期间订阅候选标的（最多 20 个 + BTC 哨兵）获取实时标记价与指数价。
 import { anySignal } from '../any-signal.mjs';
@@ -70,12 +70,14 @@ export interface VarScreenerFeed {
   setWatch(symbols: readonly string[]): { watching: string[]; limit: number };
   listingDetail(base: string): VarListingDetail | null;
   cryptoBases(): string[];
-  nativeBases(): string[];
+  /** null until this instance has a public stats snapshot; the caller labels its built-in fallback. */
+  nativeBases(): string[] | null;
   close(): void;
 }
 
 export const STATS_POLL_MS = 30_000;
 export const STATS_TIMEOUT_MS = 10_000;
+export const MAX_STATS_RETRY_MS = 120_000;
 export const WS_OPEN_TIMEOUT_MS = 15_000;
 export const PRICES_OPEN_TIMEOUT_MS = 10_000;
 export const PRICES_SILENT_MS = 20_000;
@@ -147,7 +149,7 @@ export function createVarScreenerFeed({
   externalFunding,
   externalFetchImpl,
   externalFundingFallback = true,
-}: VarScreenerOptions = {}): VarScreenerFeed {
+}: VarScreenerOptions = {}, cooldown?: { until: number; save(deadline: number): void }): VarScreenerFeed {
   const stopped = new AbortController();
   const extCollector = createExternalFundingCollector({
     ...(externalFunding ? { source: externalFunding } : {}),
@@ -178,8 +180,8 @@ export function createVarScreenerFeed({
   let snapshot: VarStatsSnapshot | null = null;
   let quotesBySymbol = new Map<string, VarListingQuotes>();
   let restAt: number | null = null;
-  let restError: string | null = null;
-  let cooldownUntil = 0;
+  let cooldownUntil = cooldown?.until ?? 0;
+  let restError: string | null = cooldownUntil > now() ? 'Var 统计接口限流（429），等待重试' : null;
   let statsTimer: ReturnType<typeof setTimeout> | undefined;
   let statsReading = false;
 
@@ -672,13 +674,22 @@ export function createVarScreenerFeed({
         headers: { accept: 'application/json', 'user-agent': VAR_USER_AGENT },
         signal,
       });
-      if (response.status === 429) {
-        const header = response.headers.get('retry-after');
-        const retry = header === null || header.trim() === '' ? NaN : Number(header);
-        const waitSeconds = Math.min(120, Math.max(5, Number.isFinite(retry) ? retry : 30));
-        cooldownUntil = now() + waitSeconds * 1_000;
+      if (stopped.signal.aborted) {
         await response.body?.cancel().catch(() => {});
-        restError = `Var 统计接口限流（429），${waitSeconds} 秒后重试`;
+        return;
+      }
+      if (response.status === 429) {
+        const at = now();
+        const header = response.headers.get('retry-after')?.trim() ?? '';
+        const seconds = header ? Number(header) : NaN;
+        // HTTP dates use GMT, including the legacy asctime form that omits its zone.
+        const httpDate = header.endsWith('GMT') ? header : header + ' GMT';
+        const requestedMs = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(httpDate) - at;
+        const waitMs = Number.isNaN(requestedMs) ? STATS_POLL_MS : Math.min(MAX_STATS_RETRY_MS, Math.max(5_000, requestedMs));
+        cooldownUntil = Math.ceil(at + waitMs);
+        cooldown?.save(cooldownUntil);
+        await response.body?.cancel().catch(() => {});
+        restError = `Var 统计接口限流（429），${Math.ceil(waitMs / 1_000)} 秒后重试`;
         return;
       }
       if (!response.ok) {
@@ -687,6 +698,7 @@ export function createVarScreenerFeed({
         return;
       }
       const raw = await readJsonResponse(response, { maxBytes: MAX_STATS_BYTES, signal });
+      if (stopped.signal.aborted) return;
       const { snapshot: parsed, quotesBySymbol: parsedQuotes } = parseVarStatsWithQuotes(raw, now());
       snapshot = parsed;
       quotesBySymbol = parsedQuotes;
@@ -887,11 +899,12 @@ export function createVarScreenerFeed({
       return [...core, ...dynamic.map(item => item.symbol)];
     },
 
-    nativeBases(): string[] {
+    nativeBases(): string[] | null {
+      if (!snapshot) return null;
       const coreOrder = new Map<string, number>(NATIVE_BASES.map((base, idx) => [base, idx]));
       const out = new Set<string>(NATIVE_BASES);
       const dynamic: { symbol: string; vol: number }[] = [];
-      for (const item of snapshot?.listings ?? []) {
+      for (const item of snapshot.listings) {
         if (out.has(item.symbol)) continue;
         if (item.contractType !== 'perpetual') continue;
         const isCrypto = item.category === 'crypto';

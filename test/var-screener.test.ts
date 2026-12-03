@@ -3,7 +3,7 @@
 // 按需 WS /prices（哨兵、时间戳去重、不支持编码降级黑名单、空闲关闭）、服务配置与 HTTP 接口。
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -49,8 +49,8 @@ import {
   parseHyperliquidBulkFunding,
   type ExternalFundingQuote,
 } from '../src/var-screener/external-funding.ts';
-import { fakeExternalRestFetch } from './var-screener-fake.ts';
-import { varScreenerLoop, varScreenerViews, type VarScreenerHolder } from '../src/service/var-screener.ts';
+import { fakeExternalRestFetch, fakeVarScreener } from './var-screener-fake.ts';
+import { createVarScreenerModule, type VarScreenerViews } from '../src/service/var-screener.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 
 const T0 = Date.parse('2026-12-02T07:00:00Z');
@@ -69,6 +69,14 @@ class FakeSocket implements VarScreenerSocket {
 
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
 async function advance(ms: number) { mock.timers.tick(ms); await settle(); }
+
+function startModule(screener: ReturnType<typeof createVarScreenerModule>) {
+  let stopped = false;
+  let wake!: () => void;
+  const paused = new Promise<void>(resolve => { wake = resolve; });
+  const done = screener.run({ stopped: () => stopped, pause: () => paused });
+  return async () => { stopped = true; wake(); await done; };
+}
 
 function makeListing(ticker: string, opts: {
   name?: string;
@@ -496,6 +504,152 @@ test('容错：REST 500/非 JSON 恢复与 /market_status WS 断线重连退避'
   assert.ok(RETRY_MAX_MS >= 60_000);
 });
 
+test('Var 统计限流的秒数与三种 HTTP 日期在非 UTC 时区得到同一截止时间', async t => {
+  const oldTz = process.env.TZ;
+  process.env.TZ = 'Asia/Shanghai';
+  t.after(() => { if (oldTz === undefined) delete process.env.TZ; else process.env.TZ = oldTz; });
+  for (const [header, seconds] of [
+    ['90', 90], ['Wed, 02 Dec 2026 07:01:30 GMT', 90], ['Wednesday, 02-Dec-26 07:01:30 GMT', 90],
+    ['Wed Dec  2 07:01:30 2026', 90], ['1', 5], ['180', 120], ['invalid', 30],
+  ] as const) {
+    let saved = 0;
+    const feed = createVarScreenerFeed({
+      now: () => T0, connect: url => new FakeSocket(url), externalFundingFallback: false,
+      fetchImpl: async () => new Response(null, { status: 429, headers: { 'retry-after': header } }),
+    }, { until: 0, save: at => { saved = at; } });
+    try { await settle(); assert.equal(saved, T0 + seconds * 1_000, header); } finally { feed.close(); }
+  }
+});
+
+test('只读模块重启沿用 REST 限流截止时间，公开目录与两条 WS 独立重新获取', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const dir = mkdtempSync(join(tmpdir(), 'var-screener-restart-'));
+  const file = join(dir, 'var-screener-retry-at');
+  const requests: number[] = [], sockets: FakeSocket[] = [];
+  const options = {
+    fetchImpl: async () => {
+      requests.push(Date.now());
+      if (requests.length === 1) {
+        return new Response(null, { status: 429, headers: { 'retry-after': new Date(T0 + 90_000).toUTCString() } });
+      }
+      return Response.json({ listings: [makeListing('ETH-PERP')] });
+    },
+    connect: (url: string) => { const socket = new FakeSocket(url); sockets.push(socket); return socket; },
+    externalFundingFallback: false,
+  };
+  let stop = startModule(createVarScreenerModule(options, dir));
+  t.after(async () => { await stop(); mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
+  await settle();
+  assert.equal(Number(readFileSync(file, 'utf8')), T0 + 90_000);
+  await stop();
+  assert.ok(sockets.every(s => s.closed));
+
+  await advance(20_000);
+  const next = createVarScreenerModule(options, dir);
+  assert.equal(next.nativeBases(), null);
+  stop = startModule(next);
+  assert.match(next.views.view({ touch: false })!.rest.error!, /429/);
+  assert.equal(next.listingDetail('ETH'), null);
+  assert.equal(next.nativeBases(), null, '首份新统计到达前使用静态目录及其来源标记');
+  assert.ok(sockets.every(s => s.url === VAR_WS_MARKET_STATUS_URL));
+  await advance(69_999);
+  assert.deepEqual(requests, [T0]);
+  await advance(1);
+  assert.deepEqual(requests, [T0, T0 + 90_000]);
+  assert.equal(next.views.view({ touch: false })!.rest.error, null);
+  assert.equal(next.listingDetail('ETH')!.fetchedAt, T0 + 90_000);
+  assert.ok(next.nativeBases()?.includes('ETH'));
+  await stop();
+  assert.equal(next.listingDetail('ETH'), null);
+  assert.equal(next.views.setWatch(['ETH']), null);
+});
+
+test('无效或过期检查点允许采集，文件写入失败仍遵守内存退避', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const dir = mkdtempSync(join(tmpdir(), 'var-screener-storage-'));
+  const file = join(dir, 'var-screener-retry-at');
+  let requests = 0;
+  const logs: string[] = [];
+  const module = createVarScreenerModule({
+    fetchImpl: async () => { requests++; return new Response(null, { status: 429, headers: { 'retry-after': '50' } }); },
+    connect: url => new FakeSocket(url),
+    externalFundingFallback: false,
+    log: line => logs.push(line),
+  }, dir);
+  t.after(() => { mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
+  for (const value of ['bad', String(T0 + 120_001), String(T0 - 1)]) {
+    writeFileSync(file, value);
+    const before = requests;
+    const stop = startModule(module);
+    try { await settle(); assert.equal(requests, before + 1); } finally { await stop(); }
+  }
+  rmSync(file);
+  mkdirSync(file);
+  const before = requests, messages = logs.length;
+  await module.run({ stopped: () => true, pause: async () => {} });
+  assert.equal(logs.length, messages, '已停止的上下文不读取检查点');
+  assert.equal(requests, before);
+  const stop = startModule(module);
+  try {
+    await settle();
+    assert.ok(logs.some(line => line.includes('保存失败')));
+    assert.deepEqual(readdirSync(dir), ['var-screener-retry-at']);
+    await advance(49_999);
+    assert.equal(requests, before + 1);
+    await advance(1);
+    assert.equal(requests, before + 2);
+  } finally { await stop(); }
+});
+
+test('停服前在途的 429 迟到时不能覆盖新实例的截止时间', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'var-screener-late-'));
+  const file = join(dir, 'var-screener-retry-at');
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  const options = { now: () => T0, connect: (url: string) => new FakeSocket(url), externalFundingFallback: false };
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stopOld = startModule(createVarScreenerModule({ ...options, fetchImpl: () => pending }, dir));
+  await stopOld();
+  const stopNew = startModule(createVarScreenerModule({ ...options,
+    fetchImpl: async () => new Response(null, { status: 429, headers: { 'retry-after': '30' } }),
+  }, dir));
+  try {
+    await settle();
+    finish(new Response(null, { status: 429, headers: { 'retry-after': '120' } }));
+    await settle();
+    assert.equal(Number(readFileSync(file, 'utf8')), T0 + 30_000);
+  } finally { await stopNew(); }
+});
+
+test('本地预览在两个 WS 握手中停服或正常停服后均停止推送', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: T0 });
+  t.after(() => mock.timers.reset());
+  const fake = fakeVarScreener();
+  const opened: string[] = [], messages: string[] = [];
+  const module = createVarScreenerModule({ ...fake, connect: url => {
+    const socket = fake.connect!(url);
+    socket.addEventListener('open', () => opened.push(url));
+    socket.addEventListener('message', () => messages.push(url));
+    return socket;
+  } });
+  const stopDuringOpen = startModule(module);
+  module.views.view();
+  await stopDuringOpen();
+  await advance(2_000);
+  assert.equal(opened.length, 0);
+  assert.equal(messages.length, 0);
+
+  const stopAfterOpen = startModule(module);
+  module.views.view();
+  await advance(80);
+  assert.deepEqual(opened, [VAR_WS_MARKET_STATUS_URL, VAR_WS_PRICES_URL]);
+  assert.ok(messages.includes(VAR_WS_PRICES_URL));
+  await stopAfterOpen();
+  const count = messages.length;
+  await advance(2_000);
+  assert.equal(messages.length, count);
+});
+
 test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、204 协商及只读令牌白名单', async () => {
   const baseCfg = { secretsFile: '/etc/trading-platform/secrets.json', pairs: [] };
   assert.equal(parseServiceConfig(baseCfg).varScreener, undefined);
@@ -506,20 +660,17 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
   // 停服循环关闭连接。
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   const closedSockets: FakeSocket[] = [];
-  const holder: VarScreenerHolder = { feed: null };
-  let stopped = false;
-  let wake = () => {};
-  const loop = varScreenerLoop(holder, {
+  const module = createVarScreenerModule({
     fetchImpl: async () => new Response(JSON.stringify({ listings: [] }), { status: 200 }),
     connect: url => { const s = new FakeSocket(url); closedSockets.push(s); return s; },
     log: () => {},
     externalFundingFallback: false,
-  }, { stopped: () => stopped, pause: () => new Promise<void>(resolve => { wake = resolve; }) });
+  });
+  const stop = startModule(module);
   await settle();
-  assert.notEqual(varScreenerViews(holder).view(), null);
-  stopped = true;
-  wake();
-  await loop;
+  assert.notEqual(module.views.view(), null);
+  await stop();
+  assert.equal(module.views.view(), null);
   mock.timers.reset();
   assert.ok(closedSockets.every(s => s.closed));
 
@@ -529,8 +680,14 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
   const { createReadTokens } = await import('../src/read-token.ts');
   const eh = createExecHarness();
   const tokenDir = mkdtempSync(join(tmpdir(), 'tp-vs-token-'));
-  const httpHolder: VarScreenerHolder = { feed: null };
-  const views: { varScreener?: ReturnType<typeof varScreenerViews> } = {};
+  const httpModule = createVarScreenerModule({
+    fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('MCD-PERP', { name: "McDonald's Corporation" })] })),
+    connect: url => new FakeSocket(url),
+    log: () => {},
+    externalFundingFallback: false,
+  });
+  let stopHttpModule: (() => Promise<void>) | undefined;
+  const views: { varScreener?: VarScreenerViews } = {};
   const server = createExecutorServer({
     executor: eh.ex,
     accessToken: 'vs-token-0001',
@@ -547,16 +704,11 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     assert.equal((await get('/api/var-screener')).status, 404);
     assert.equal((await (await get('/api/shell')).json() as { modules: { varScreener?: boolean } }).modules.varScreener, undefined);
 
-    views.varScreener = varScreenerViews(httpHolder);
+    views.varScreener = httpModule.views;
     assert.equal((await (await get('/api/shell')).json() as { modules: { varScreener?: boolean } }).modules.varScreener, true);
     assert.equal((await get('/api/var-screener')).status, 503);
 
-    httpHolder.feed = createVarScreenerFeed({
-      fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('MCD-PERP', { name: "McDonald's Corporation" })] }), { status: 200 }),
-      connect: url => new FakeSocket(url),
-      log: () => {},
-      externalFundingFallback: false,
-    });
+    stopHttpModule = startModule(httpModule);
     await settle();
 
     const first = await fetch(`${base}/api/var-screener`, { headers: { cookie, 'x-pa-read-cache': '1' } });
@@ -612,7 +764,7 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     assert.equal((await fetch(`${base}/api/var-screener?extra=1`, { headers: { authorization: `Bearer ${token}` } })).status, 403);
     assert.equal((await fetch(`${base}/api/var-screener/watch`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{"symbols":["MCD"]}' })).status, 403);
   } finally {
-    httpHolder.feed?.close();
+    await stopHttpModule?.();
     await new Promise(resolve => server.close(resolve));
     eh.dispose();
     rmSync(tokenDir, { recursive: true, force: true });
@@ -908,6 +1060,7 @@ test('cryptoBases 仅含加密永续，nativeBases 另含已核对 1:1 股票/ET
   assert.equal(bases.includes('1000PEPE'), false);
 
   const nBases = feed.nativeBases();
+  assert.ok(nBases);
   assert.ok(nBases.includes('BTC'));
   assert.ok(nBases.includes('INTC'));
   assert.ok(nBases.includes('AAPL'));

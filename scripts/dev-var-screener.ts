@@ -13,7 +13,7 @@ import { SimulatedVenue } from '../src/sim-venue.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
-import { varScreenerLoop, varScreenerViews, type VarScreenerHolder } from '../src/service/var-screener.ts';
+import { createVarScreenerModule } from '../src/service/var-screener.ts';
 import { fakeVarScreener } from '../test/var-screener-fake.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4735' } } });
@@ -127,7 +127,7 @@ const executor = createExecutor({ store, nativeSpreads: true, connectors: [binan
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
-const holder: VarScreenerHolder = { feed: null };
+const screener = createVarScreenerModule(fakeVarScreener(), dir);
 const varSession = createVariationalSession({
   dir,
   fetcher: fakeVarFetch as never,
@@ -148,7 +148,7 @@ const nativeDetails = createNativeSpreadDetails({
   connectors: [binance, bybit, variational],
   accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
     .map(r => ({ venue: r.venue, environment: r.environment, accountId: r.account_id, accountMode: r.account_mode, credentialVersion: r.credential_version })),
-  varScreenerDetail: base => holder.feed?.listingDetail(base) ?? null,
+  varScreenerDetail: base => screener.listingDetail(base),
 });
 
 const run = runExecutor({
@@ -159,7 +159,7 @@ const run = runExecutor({
   app,
   passes: ['jobs', 'transfers'],
   views: {
-    varScreener: varScreenerViews(holder),
+    varScreener: screener.views,
     nativeSpread: {
       varSession: {
         view: () => varSession.tradingView(),
@@ -168,15 +168,16 @@ const run = runExecutor({
         remove: body => varSession.remove(body),
       },
       symbols: () => {
-        const bases = holder.feed?.nativeBases() ?? [...NATIVE_BASES];
-        return { symbols: bases.map(b => `${b}USDT`), bases, core: [...NATIVE_SYMBOLS], source: holder.feed ? 'var-screener' : 'static' };
+        const live = screener.nativeBases();
+        const bases = live ?? [...NATIVE_BASES];
+        return { symbols: bases.map(b => `${b}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
       },
       details: (input, sig) => nativeDetails(input, sig),
     },
   },
   startedMessage: `Var 标的筛选与原生跨所预览（替身数据）已启动，数据目录 ${dir}`,
   background: context => [
-    varScreenerLoop(holder, fakeVarScreener(), context),
+    screener.run(context),
     executor.nativeLoop(context),
     varSession.loop(context),
   ],

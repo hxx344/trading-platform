@@ -19,7 +19,7 @@
 
 | 来源 | 地址 | 频率/方式 | 返回内容与已知限制 |
 | --- | --- | --- | --- |
-| 公开统计 REST | `https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/v2/stats` | 每 30 秒顺延拉取（Dedupe/扣除请求耗时） | 全量标的（实测 597 个，含永续 `perpetual` 与差价/指数 `swap`）的 `open_interest.{long_open_interest, short_open_interest}`（单边交易者 USDC 持仓）、`base_spread_bps`、`quotes.{updated_at, base, size_1k, size_100k}`、`mark_price`、`volume_24h`、`funding`、`contract_type`；平台总 `open_interest` 为双边（交易者 + OLP）；边缘缓存约 30–60 秒；低流动性标的 `size_100k.bid` 可能为负数（实测如 `-0.002021`），解析为无效（`null`，界面显示 `—`） |
+| 公开统计 REST | `https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/v2/stats` | 每轮完成后至少等 30 秒 | 全量标的（实测 597 个，含永续 `perpetual` 与差价/指数 `swap`）的 `open_interest.{long_open_interest, short_open_interest}`（单边交易者 USDC 持仓）、`base_spread_bps`、`quotes.{updated_at, base, size_1k, size_100k}`、`mark_price`、`volume_24h`、`funding`、`contract_type`；平台总 `open_interest` 为双边（交易者 + OLP）；边缘缓存约 30–60 秒；低流动性标的 `size_100k.bid` 可能为负数（实测如 `-0.002021`），解析为无效（`null`，界面显示 `—`） |
 | 市场状态 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/market_status` | 常驻一条公开 WS | 连接即推全量状态数组 `[[symbol, "open" \| "closed"], ...]`，实时区分开盘与休市标的 |
 | 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价并仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
 
@@ -48,8 +48,12 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 
 ## 4 服务端与接口
 
+C1 将筛选器作为只读模块装配。执行服务和本地预览使用同一实例接口，公开数据采集随后台循环启动，退出时关闭连接并释放内存视图。模块输入为公开行情读取器、时钟、日志及可选的检查点目录。首份新统计到达前，原生跨所标的列表返回内置目录，来源记为 `static`。实盘账户、签名器和订单接口由原生执行域持有。
+
+执行服务在数据目录的 `var-screener-retry-at` 记录筛选器公开统计轮询最近一次 HTTP 429 的重试截止时间（Unix 毫秒）。收到限流时解析 `Retry-After` 的秒数或 GMT 日期，原子替换文件。重启后仍在有效期内就等待剩余时间，再重新读取公开统计。超过 120 秒上限、过期、缺失或损坏的记录按首次启动处理，存储失败时继续在内存中退避。WS 重新连接，24 小时滚动统计重新积累。原生连接器与价差详情各自管理其直接请求。C1 按 R2 交付，回滚到 `v0.159.1` 时旧程序会忽略该文件。
+
 - **后台采集（`src/var-screener/feed.ts`、`src/service/var-screener.ts`）**：
-  - REST 轮询完成本轮后才排期下一轮（扣除请求耗时，L049）；每次请求用 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时（不使用原生 `AbortSignal.any`，L206）；`429` 按 `Retry-After`（5–120 秒，默认 30 秒）冷却；失败保留上次快照与中文原因。
+  - REST 每轮完成后等待 30 秒再开始下一轮，单次请求由 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时。遇到 429 时，重试还须等到 `Retry-After` 指定的时刻（5–120 秒，默认 30 秒）。失败时保留本次运行中上次成功的快照与中文原因。
   - 页面读写（`view({ touch: true })` / `setWatch`）触发 `touchViewer()` 唤醒 `/prices` WS 与兜底多所 REST，空闲 120 秒休眠；显式关注列表（最多 20 个标的）2 分钟未续期时回退到按默认双低规则自动挑出的前 20 个开市标的。
 - **HTTP 接口（`src/http.ts`，均须登录）**：
   - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。

@@ -1108,7 +1108,10 @@ test('带号手动平仓先保存平仓意图和回执，写入失败不发单�
     if (key === dexCommandKey(failedId) && (value as { receipt?: unknown })?.receipt) throw new Error('模拟回执写失败');
   } }, () => s.clock);
   const project = (_: unknown, positionId: string) => h.store.liveStatus(positionId);
-  const close = async (input: unknown, commit: DexCommandWrite) => ({ status: 200, body: live.close(input, commit) });
+  const close = async (input: unknown, commit?: DexCommandWrite) => {
+    assert.ok(commit);
+    return { status: 200, body: live.close(input, commit) };
+  };
   const body = (requestId: string) => ({ requestId, input: { id } });
   await assert.rejects(denied.submit('live-close', body(failedId), session, close, project));
   assert.equal(h.position(live).state, 'open');

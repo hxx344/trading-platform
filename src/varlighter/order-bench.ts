@@ -496,6 +496,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     ledgerProblem = '测速未决记录读取失败，已停止新开仓和测速。请从备份核对并修复记录';
     log(`varlighter: ${ledgerProblem}`);
   }
+  let savedRunProblem: string | null = null;
   // A started run is never resumed after restart. Its separately journaled probes still require their original checks.
   try {
     const saved = store.state<unknown>(ORDER_BENCH_ACTIVE_KEY);
@@ -512,8 +513,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       history = restored;
     }
   } catch {
-    ledgerProblem ??= '测速启动记录暂不可用，已停止新开仓和测速，请核对待核对测速记录';
-    log(`varlighter: ${ledgerProblem}`);
+    savedRunProblem = '测速历史恢复失败，新测速已暂停。原测速订单仍可逐笔核对';
+    log(`varlighter: ${savedRunProblem}`);
   }
   let runSeq = 0;
   let activeRun: OrderBenchRunView | null = null;
@@ -521,7 +522,6 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   let activeShutdownStop: AbortController | null = null;
   let activeStopRequested = false;
   let activePromise: Promise<void> | null = null;
-  let savedRunProblem: string | null = null;
   const benchAlerts: LiveAlert[] = [];
   if (legacy) pushAlert('orderbench:legacy', '【DEX 测速单待核对】旧版测速缺少订单记录，请到下单测速页核对原账户');
   for (const item of pending) pushAlert(`orderbench:pending:${item.clientId}`, `【DEX 测速单待核对】${VENUE_NAMES[item.venue]} ${item.symbol} 自编号 ${item.clientId}，请在下单测速页核对`);
@@ -873,7 +873,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       maxCount: ORDER_BENCH_MAX_COUNT,
       maxNotionalUsd: ORDER_BENCH_MAX_NOTIONAL_USD,
       historyLimit: ORDER_BENCH_HISTORY_LIMIT,
-      keysProblem: ledgerProblem ?? (deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据'),
+      keysProblem: ledgerProblem ?? savedRunProblem ?? (deps.keys ? (keysRead?.problem ?? null) : '这个服务没有开启实盘下单凭据'),
       venues,
       active: activeRun ? cloneRun(activeRun) : null,
       history: history.map(cloneRun),

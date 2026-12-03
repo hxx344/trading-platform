@@ -1143,6 +1143,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const stageLiveSettings = (body: unknown) => {
     const staged = liveCall(trader => trader.prepareUpdate(body, key => pairsByKey.has(key) || parsePairKey(key) !== null));
     return {
+      next: staged.next,
       write: () => liveCall(() => staged.write()),
       apply: () => staged.apply(),
     };
@@ -1150,7 +1151,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const commitLiveSettings = (body: unknown, command?: DexCommandWrite) => {
     const hadXyz = accountReads.has('xyz');
     const staged = stageLiveSettings(body);
-    writeDexChange(command, 'live/settings', staged.write);
+    writeDexChange(command, command?.requestId ?? 'live/settings', staged.write, staged.next);
     const next = staged.apply();
     clearArbCaches();
     syncPrivateStreams();
@@ -3786,11 +3787,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   function commitArbConfig(next: ArbConfig, command?: DexCommandWrite, stagedLive?: ReturnType<typeof stageLiveSettings>): ArbConfig {
     const time = now();
-    writeDexChange(command, 'arb/config', () => {
+    writeDexChange(command, command?.requestId ?? 'arb/config', () => {
       stagedLive?.write();
       store.setState(ARB_CONFIG_KEY, next, time);
       store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
-    });
+    }, next);
     stagedLive?.apply();
     arbConfig = next;
     arbConfigRev++;
@@ -4008,7 +4009,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         store.event(time, 'settings', key, `${pairTitle(key)} 策略模式切换为「${modeText}」${fresh.newlyConfirmed ? '（已确认规格）' : ''}${fresh.liveChanged ? '（同步实盘白名单）' : ''}`);
         stagedLive?.write();
       };
-      writeDexChange(command, key, () => store.writeLiveTransaction(write));
+      const result: PairModeResult = {
+        symbol: key,
+        mode,
+        confirmed: fresh.confirmedNow,
+        liveSynced: !!liveTrader && isDualLive,
+        settingsRevision: fresh.nextSettings.revision,
+        arbEnabled: fresh.nextArb.enabled,
+        arbPairs: [...fresh.nextArb.pairs],
+        livePairs: [...(stagedLive?.next.pairs ?? liveTrader?.settings().pairs ?? [])],
+      };
+      writeDexChange(command, key, () => store.writeLiveTransaction(write), result);
       if (fresh.settingsChanged) {
         settings = fresh.nextSettings;
         autoKeys = new Set(fresh.nextSettings.auto);
@@ -4018,7 +4029,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         arbConfig = fresh.nextArb;
         arbConfigRev++;
       }
-      const updatedLive = stagedLive?.apply() ?? null;
+      stagedLive?.apply();
       clearArbCaches();
       updateDepth();
       syncPrivateStreams();
@@ -4028,17 +4039,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const entropyKey = liveKeys?.read().keys.entropy;
         if (entropyKey) entropySlot.refreshProof(entropyKey);
       }
-      const livePairs = updatedLive ? updatedLive.pairs : (liveTrader?.settings().pairs ?? []);
-      return {
-        symbol: key,
-        mode,
-        confirmed: fresh.confirmedNow,
-        liveSynced: !!liveTrader && isDualLive,
-        settingsRevision: settings.revision,
-        arbEnabled: arbConfig.enabled,
-        arbPairs: [...arbConfig.pairs],
-        livePairs: [...livePairs],
-      };
+      return result;
     };
 
     if (liveTrader && (initialPlan.liveChanged || initialPlan.needsAgentCheck)) {
@@ -4082,11 +4083,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const state = scalpOf().positionStatus(id);
           return state ? { id, state } : undefined;
         }
-        case 'settings-revision': return { revision: settings.revision };
-        case 'pair': return { symbol: id, mode: isArbPair(id) ? 'adaptive' : settings.symbols[id]?.enabled ? 'normal' : 'off' };
-        case 'live-settings': return liveOf().settings();
-        case 'scalp-config': return scalpOf().config();
-        case 'arb-config': return arbConfig;
+        case 'settings-revision': return { revision: Number(id) };
         default: return undefined;
       }
     },

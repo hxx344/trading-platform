@@ -39,6 +39,28 @@ export function isDexTradeStatus(value: unknown, operation: DexOperation, reques
     || status.operation !== operation || status.requestId !== requestId) return false;
   if (status.state === 'unknown' || status.state === 'unavailable') return true;
   const resolution = tradeRequestResolution(status);
+  if (status.state === 'rejected') return resolution.state === 'rejected';
   return resolution.state === 'accepted' && resolution.receipt.acceptedAt !== null
     && resolution.receipt.reference.kind === DEX_COMMANDS[operation].reference;
+}
+
+// Apply only the reduction during a receipt outage, including for a submitted form with other edits.
+export function dexReductionInput(operation: DexOperation, input: Record<string, unknown>): Record<string, unknown> | undefined {
+  switch (operation) {
+    case 'live-settings':
+    case 'scalp-config':
+      return input.on === false ? { on: false } : undefined;
+    case 'settings': {
+      const global = input.global as { paused?: unknown } | null | undefined;
+      return global?.paused === true ? { revision: input.revision, global: { paused: true } } : undefined;
+    }
+    case 'pair-mode':
+      return input.mode === 'off' ? { symbol: input.symbol, mode: 'off', ...(Object.hasOwn(input, 'revision') && { revision: input.revision }) } : undefined;
+    case 'arb-config':
+      return input.enabled === false ? { enabled: false } : undefined;
+    case 'order-bench-stop':
+      return typeof input.runId === 'string' && input.runId.trim() ? { runId: input.runId } : undefined;
+    default:
+      return undefined;
+  }
 }

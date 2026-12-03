@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPendingDexCommands, dexCommandStatusUrl } from '../src/varlighter/dex-trade-requests.ts';
+import { createPendingDexCommands, dexCommandStatusUrl, dexPendingCommands, submitDexCommand } from '../src/varlighter/dex-trade-requests.ts';
 
 test('刷新后只保留原编号和目标，阻止再发同一操作并允许独立减险', () => {
   const entries = new Map();
@@ -9,21 +9,60 @@ test('刷新后只保留原编号和目标，阻止再发同一操作并允许�
   const tab = createPendingDexCommands(storage, () => first);
   tab.begin('live-settings', { on: true, limits: { maxNotionalUsd: 200 } });
   assert.equal([...entries.values()][0].includes('maxNotionalUsd'), false);
-  assert.equal(tab.getSnapshot()[0].sending, true);
+  assert.equal(tab.getSnapshot().items[0].sending, true);
   const reloaded = createPendingDexCommands(storage, () => next);
-  assert.deepEqual(reloaded.getSnapshot(), [{ operation: 'live-settings', target: '', requestId: first, sending: false }]);
-  assert.equal(dexCommandStatusUrl(reloaded.getSnapshot()[0]), `/api/trade-requests/v1/status?domain=dex&operation=live-settings&requestId=${first}`);
+  assert.deepEqual(reloaded.getSnapshot().items, [{ operation: 'live-settings', target: '', requestId: first, sending: false }]);
+  assert.equal(dexCommandStatusUrl(reloaded.getSnapshot().items[0]), `/api/trade-requests/v1/status?domain=dex&operation=live-settings&requestId=${first}`);
   assert.throws(() => reloaded.begin('live-settings', { on: true, limits: { maxNotionalUsd: 300 } }), new RegExp(first));
   assert.equal(reloaded.begin('live-settings', { on: false }).requestId, next);
   assert.equal(reloaded.clear(first), true);
-  assert.deepEqual(reloaded.getSnapshot().map(item => item.requestId), [next]);
+  assert.deepEqual(reloaded.getSnapshot().items.map(item => item.requestId), [next]);
 });
 
 test('无法存储编号时拒绝发送，损坏的记录保留到用户核对', () => {
   const broken = createPendingDexCommands(() => ({ getItem: () => '{broken' }));
-  assert.equal(broken.getSnapshot(), 'invalid');
+  assert.equal(broken.getSnapshot().storage, 'invalid');
   assert.throws(() => broken.begin('live-resume', {}), /尚未发送/);
   const writeFailed = createPendingDexCommands(() => ({ getItem: () => null, setItem: () => { throw new Error('disk'); } }));
   assert.throws(() => writeFailed.begin('scalp-resume', {}), /尚未发送/);
-  assert.deepEqual(writeFailed.getSnapshot(), []);
+  assert.deepEqual(writeFailed.getSnapshot().items, []);
+});
+
+test('存储拒绝写入时，纯停用保留原编号，旧有待查编号和混合设置仍受门禁', () => {
+  const pendingId = '44111111-eeee-4333-9444-555555555555', stopId = '44111111-eeee-4333-9444-555555555556';
+  const storage = () => ({
+    getItem: () => JSON.stringify([{ operation: 'pair-mode', target: '停用 A', requestId: pendingId }]),
+    setItem: () => { throw new Error('quota'); },
+  });
+  const tab = createPendingDexCommands(storage, () => stopId);
+  assert.throws(() => tab.begin('pair-mode', { symbol: 'A', mode: 'off', revision: 1 }), new RegExp(pendingId));
+  assert.throws(() => tab.begin('live-settings', { on: false, limits: { maxOpen: 10 } }), /尚未发送/);
+  assert.equal(tab.begin('live-settings', { on: false }).requestId, stopId);
+  assert.deepEqual(tab.getSnapshot().items.map(item => [item.requestId, item.transient]), [[pendingId, undefined], [stopId, true]]);
+  assert.equal(tab.clear(stopId), true);
+  assert.deepEqual(tab.getSnapshot().items.map(item => item.requestId), [pendingId]);
+});
+
+test('无法读取浏览器存储时，停止测速和关闭实盘仍用原带号路径，持续失联时同一目标不会再次提交', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('blocked'); } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    sent.push({ path, method: options.method, csrf: options.headers['x-pa-executor'], body: JSON.parse(options.body) });
+    throw new Error('response lost');
+  });
+  await assert.rejects(submitDexCommand('order-bench-stop', { runId: 'ob-anchored' }), /请查询原编号/);
+  await assert.rejects(submitDexCommand('live-settings', { on: false }), /请查询原编号/);
+  await assert.rejects(submitDexCommand('order-bench-stop', { runId: 'ob-anchored' }), /已有待核对请求/);
+  await assert.rejects(submitDexCommand('live-settings', { on: true }), /尚未发送/);
+  await assert.rejects(submitDexCommand('live-close', { id: 'position-A' }), /尚未发送/);
+  assert.deepEqual(sent.map(item => [item.path, item.method, item.csrf, item.body.input]), [
+    ['/api/varlighter/commands/v1/order-bench-stop', 'POST', '1', { runId: 'ob-anchored' }],
+    ['/api/varlighter/commands/v1/live-settings', 'POST', '1', { on: false }],
+  ]);
+  assert.deepEqual(dexPendingCommands.getSnapshot().items.map(item => item.requestId), sent.map(item => item.body.requestId));
 });

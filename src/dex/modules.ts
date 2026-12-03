@@ -1,4 +1,4 @@
-import { bindModuleCapabilities, isModuleCallback, type CapabilityDeclaration } from '../module-capabilities.ts';
+import { bindOwnedModuleCapabilities, isModuleCallback, type ModuleHost, type OwnedCapabilityDeclaration } from '../module-capabilities.ts';
 import { openVarLighter, routeDexTrade, routePage, varLighterLoop, varLighterViews, type VarLighterHolder, type VarLighterOptions } from './host.ts';
 import { DEX_TOKEN_LEASE_MS, tokenDigest, type DexTokenPush } from './protocol.ts';
 import type { DexHandlers } from './server.ts';
@@ -10,14 +10,14 @@ const checks = { page: isModuleCallback, trade: isModuleCallback, token: isModul
   tokenDigest: isModuleCallback, alerts: isModuleCallback, accounts: isModuleCallback, run: isModuleCallback };
 
 export const DEX_VARLIGHTER_MODULE = {
-  key: 'varlighter', host: 'dex',
+  key: 'dex.varLighter', owner: 'dex',
   capabilities: {
     page: 'required', trade: 'required', token: 'required', tokenDigest: 'required', alerts: 'required', accounts: 'required', run: 'required',
-  } satisfies CapabilityDeclaration<keyof typeof checks>,
-} as const;
+  },
+} as const satisfies OwnedCapabilityDeclaration<keyof typeof checks> & { key: string };
 
 /** The DEX process owns this module's token lease, signers, state and loop. */
-export function createVarLighterModule(stateDir: string, options: VarLighterOptions, log: (line: string) => void, now: () => number) {
+export function createVarLighterModule(host: ModuleHost, stateDir: string, options: VarLighterOptions, log: (line: string) => void, now: () => number) {
   let token: DexTokenPush | null = null, receivedAt = 0;
   const current = (): DexTokenPush | null => token && now() - receivedAt <= DEX_TOKEN_LEASE_MS ? token : null;
   const tokenSource = () => {
@@ -42,7 +42,7 @@ export function createVarLighterModule(stateDir: string, options: VarLighterOpti
     accounts: () => holder.engine ? holder.engine.accounts() : { accounts: {}, problem: holder.error ? 'DEX 价差模块不可用' : null },
     run: (context: Parameters<typeof varLighterLoop>[1]) => varLighterLoop(holder, context),
   } satisfies Omit<DexHandlers, 'crash'> & { run: (context: Parameters<typeof varLighterLoop>[1]) => Promise<void> };
-  const { run, ...handlers } = bindModuleCapabilities(DEX_VARLIGHTER_MODULE.key, checks, DEX_VARLIGHTER_MODULE.capabilities, bindings);
+  const { run, ...handlers } = bindOwnedModuleCapabilities(host, DEX_VARLIGHTER_MODULE.key, checks, DEX_VARLIGHTER_MODULE, bindings);
   // Complete structural checks before acquiring the DEX module's database and engine.
   Object.assign(holder, openVarLighter(stateDir, { ...options, tokenSource }, log));
   return { handlers, run };

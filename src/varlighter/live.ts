@@ -1747,7 +1747,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
 
   /** 两阶段更新实盘设置：write() 仅在事务内写库，待外层 COMMIT 成功后再执行 apply() 发布内存状态与事件。 */
-  function prepareUpdate(body: unknown, known: (key: string) => boolean): { write: () => void; apply: () => LiveSettings } {
+  function prepareUpdate(body: unknown, known: (key: string) => boolean): { next: LiveSettings; write: () => void; apply: () => LiveSettings } {
     if (!isObject(body)) throw new LiveError('invalid_params', '实盘设置格式无效');
     const { exec: execRaw, ...rest } = body;
     const hasBase = Object.keys(rest).length > 0, hasExec = 'exec' in body;
@@ -1756,6 +1756,7 @@ export function createLiveTrader(deps: LiveDeps) {
       : settings;
     const nextExec = hasExec ? readLiveExecSettings(execRaw, execSettings) : execSettings;
     return {
+      next,
       write() {
         if (!hasBase && !hasExec) return;
         const save = store.saveLiveState ?? store.setState, time = now();

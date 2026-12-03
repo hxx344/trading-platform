@@ -113,22 +113,25 @@ test('行情宿主拒绝归属 executor 的观察操作组', async () => {
   assert.throws(() => assemble(undefined), /market.news 归属 executor，不能装配到 market/);
 });
 
-test('DEX 启动在打开数据库前拒绝缺失的令牌摘要能力', async t => {
+test('DEX 启动在打开数据库前拒绝归属错误或缺失的令牌摘要能力', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-dex-capabilities-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { startDex } = await withBindingOverride<typeof import('../src/dex/main.ts')>(
     '../src/dex/main.ts', './modules.ts', '../module-capabilities.ts',
-    `export function bindModuleCapabilities(name, checks, declaration, bindings) {
+    `let attempt = 0;
+    export function bindOwnedModuleCapabilities(host, name, checks, declaration, bindings) {
+      if (++attempt === 1) return actual.bindOwnedModuleCapabilities(host, name, checks, { ...declaration, owner: 'executor' }, bindings);
       const { tokenDigest, ...withoutTokenDigest } = bindings;
-      return actual.bindModuleCapabilities(name, checks, declaration, withoutTokenDigest);
+      return actual.bindOwnedModuleCapabilities(host, name, checks, declaration, withoutTokenDigest);
     }`,
   );
   const socket = process.platform === 'win32' ? `\\\\.\\pipe\\dex-capabilities-${randomUUID()}` : join(dir, 'dex.sock');
   let started: ReturnType<typeof startDex> | undefined;
   try {
-    assert.throws(() => { started = startDex({ socket, stateDir: dir, build: 'test', log() {} }); },
-      /dex.varLighter 缺少必需能力：tokenDigest/);
-    assert.equal(existsSync(join(dir, VARLIGHTER_FILE)), false);
+    for (const expected of [/dex\.varLighter 归属 executor，不能装配到 dex/, /dex\.varLighter 缺少必需能力：tokenDigest/]) {
+      assert.throws(() => { started = startDex({ socket, stateDir: dir, build: 'test', log() {} }); }, expected);
+      assert.equal(existsSync(join(dir, VARLIGHTER_FILE)), false);
+    }
   } finally {
     if (started) {
       await started.ready.catch(() => undefined);

@@ -1,16 +1,17 @@
 import { createHash } from 'node:crypto';
 import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION,
-  type TradeRequestReceipt, type TradeRequestResolution, type TradeRequestStatus,
+  type TradeRequestReceipt, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestRejectionCode,
 } from '../trade-request.ts';
 import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
-import { DEX_COMMANDS, isDexCommandId, isDexOperation, type DexOperation } from './trade-commands.ts';
+import { DEX_COMMANDS, dexReductionInput, isDexCommandId, isDexOperation, type DexOperation } from './trade-commands.ts';
 
 interface CommandRow {
   subject: string;
   operation: DexOperation;
   fingerprint: string;
   receipt?: TradeRequestReceipt;
+  result?: unknown;
   rejected?: { status: number; code: string };
 }
 
@@ -44,9 +45,12 @@ function accepted(receipt: TradeRequestReceipt, value?: unknown): TradeRequestRe
   return { state: 'accepted', receipt, result: value === undefined ? { state: 'unavailable' } : { state: 'available', value } };
 }
 
+const reductionKey = (id: string) => `dexCommandReduction:v1:${id}`;
+
 export function createDexCommandStore(store: CommandStorage, now: () => number) {
-  function get(id: string): CommandRow | null {
-    const row = store.state<CommandRow>(dexCommandKey(id));
+  const retainedReductions = new Map<string, CommandRow>();
+  function readRow(key: string): CommandRow | null {
+    const row = store.state<CommandRow>(key);
     if (row === null) return null;
     if (!row || !/^[a-f0-9]{64}$/.test(row.subject) || !/^[a-f0-9]{64}$/.test(row.fingerprint) || !isDexOperation(row.operation)
       || row.receipt && (row.rejected || row.receipt.reference?.kind !== DEX_COMMANDS[row.operation].reference
@@ -57,8 +61,28 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
     return row;
   }
 
+  function get(id: string): CommandRow | null {
+    const key = id.toLowerCase();
+    const readReduction = () => retainedReductions.get(key) ?? readRow(reductionKey(key));
+    let row: CommandRow | null;
+    try { row = readRow(dexCommandKey(key)); }
+    catch (error) {
+      const retained = readReduction();
+      if (retained) return retained;
+      throw error;
+    }
+    return row ?? readReduction();
+  }
+
   function resolve(row: CommandRow, project: Project): TradeRequestResolution {
+    if (row.rejected) {
+      const { status } = row.rejected;
+      const code: TradeRequestRejectionCode = status === 400 ? 'invalid_request'
+        : status === 401 || status === 403 ? 'not_permitted' : 'precondition_failed';
+      return { state: 'rejected', code };
+    }
     if (!row.receipt) return unknownRequest;
+    if (row.result !== undefined) return accepted(row.receipt, row.result);
     let value: unknown;
     try { value = project(row.operation, row.receipt.reference.id); } catch { /* The durable receipt can still be reported. */ }
     return accepted(row.receipt, value);
@@ -71,7 +95,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
     },
 
     async submit(operation: DexOperation, raw: unknown, session: string,
-      run: (input: Record<string, unknown>, commit: DexCommandWrite) => Promise<DexPageAnswer>, project: Project): Promise<DexPageAnswer> {
+      run: (input: Record<string, unknown>, commit?: DexCommandWrite) => Promise<DexPageAnswer>, project: Project): Promise<DexPageAnswer> {
       if (!record(raw) || !isDexCommandId(raw.requestId)) return refused(400, 'request_id', '交易请求编号无效');
       const { requestId, input } = raw;
       if (Object.keys(raw).length !== 2 || !record(input) || Object.hasOwn(input, 'requestId')) {
@@ -84,36 +108,70 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       const row: CommandRow = { subject: digest(session), operation, fingerprint };
       const save = () => store.setState(dexCommandKey(requestId), row, now());
       const reply = (resolution: TradeRequestResolution): DexPageAnswer => ({ status: 200, body: dexTradeStatus(operation, requestId, resolution) });
-      let prior: CommandRow | null = null;
-      store.writeLiveTransaction(() => {
-        prior = get(requestId);
-        if (!prior) save();
-      });
-      const previous = prior as CommandRow | null;
-      if (previous) {
+      const existingReply = (previous: CommandRow): DexPageAnswer => {
         if (previous.subject !== row.subject || previous.operation !== operation || previous.fingerprint !== fingerprint) {
           return refused(409, TRADE_REQUEST_CONFLICT_CODE, '这个编号已用于另一请求，请核对原操作');
         }
         if (previous.rejected) return refused(previous.rejected.status, previous.rejected.code, '原请求未受理，请刷新核对', requestId);
         return reply(resolve(previous, project));
+      };
+      const reduction = dexReductionInput(operation, input);
+      const reduce = async (body: Record<string, unknown>): Promise<DexPageAnswer> => {
+        await run(body);
+        return reply(unknownRequest);
+      };
+      const claim: { prior: CommandRow | null } = { prior: null };
+      try {
+        const prior = get(requestId);
+        if (prior) return existingReply(prior);
+        store.writeLiveTransaction(() => {
+          claim.prior = get(requestId);
+          if (!claim.prior) save();
+        });
+      } catch (error) {
+        if (claim.prior) return existingReply(claim.prior);
+        if (!reduction) throw error;
+        // Keep the original identity even if the normal journal could not record it.
+        const key = requestId.toLowerCase();
+        let prior: CommandRow | null = null;
+        try { prior = get(requestId); } catch { /* The journal is still unavailable. */ }
+        if (prior) return existingReply(prior);
+        try { store.writeLiveTransaction(() => store.setState(reductionKey(key), row, now())); }
+        catch { retainedReductions.set(key, row); }
+        return reduce(reduction);
       }
+      if (claim.prior) return existingReply(claim.prior);
 
       let receipt: TradeRequestReceipt | undefined;
-      let commitAttempted = false;
-      const commit: DexCommandWrite = Object.assign((write: () => void, reference: string) => {
+      let commitAttempted = false, receiptFailed = false;
+      const commit: DexCommandWrite = Object.assign((write: () => void, reference: string, result?: unknown) => {
         if (commitAttempted || !reference) throw new Error('DEX 交易命令提交无效');
         commitAttempted = true;
         const entry: TradeRequestReceipt = { acceptedAt: now(), reference: { kind: DEX_COMMANDS[operation].reference, id: reference } };
-        store.writeLiveTransaction(() => {
-          write();
-          row.receipt = entry;
-          save();
-        });
+        let businessFailed = false;
+        try {
+          store.writeLiveTransaction(() => {
+            try { write(); }
+            catch (error) { businessFailed = true; throw error; }
+            row.receipt = entry;
+            if (result !== undefined) row.result = result;
+            save();
+          });
+        } catch (error) {
+          receiptFailed = !businessFailed;
+          throw error;
+        }
         receipt = entry;
       }, { requestId });
 
-      const answer = await run(input, commit);
-      if (receipt) return reply(accepted(receipt, answer.status === 200 ? answer.body : undefined));
+      let answer: DexPageAnswer;
+      try { answer = await run(input, commit); }
+      catch (error) {
+        if (receiptFailed && reduction) return reduce(reduction);
+        throw error;
+      }
+      if (receipt) return reply(accepted(receipt, row.result ?? (answer.status === 200 ? answer.body : undefined)));
+      if (receiptFailed && reduction) return reduce(reduction);
       if (!commitAttempted && answer.status >= 400 && answer.status < 500) {
         const body = answer.body as { code: string; message: string };
         row.rejected = { status: answer.status, code: body.code };

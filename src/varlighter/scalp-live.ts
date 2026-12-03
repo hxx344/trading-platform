@@ -1677,7 +1677,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const time = now();
     const save = () => saveStateDirect(SCALP_LIVE_CONFIG_KEY, next, time);
     try {
-      writeDexChange(command, 'scalp/config', () => store.writeLiveTransaction(save));
+      writeDexChange(command, command?.requestId ?? 'scalp/config', () => store.writeLiveTransaction(save), next);
     } catch (error) {
       throw new LiveError('storage_unavailable', `保存剥头皮配置失败：${message(error)}`, 503);
     }

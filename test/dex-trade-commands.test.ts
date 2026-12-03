@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
@@ -17,8 +18,10 @@ import { DEX_COMMAND_PATH, DEX_COMMAND_STATUS } from '../src/dex/trade-commands.
 import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
+import { openSessionStore } from '../src/sessions.ts';
 import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
+import { DEFAULT_LIVE_SETTINGS, LIVE_SETTINGS_KEY, type LiveSettings } from '../src/varlighter/live.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { createHarness } from './harness.ts';
 
@@ -26,13 +29,17 @@ const socketIn = (dir: string, name: string) => process.platform === 'win32'
   ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`);
 const offline = { fetchImpl: (async () => { throw new Error('不接外网'); }) as typeof fetch, connect: () => { throw new Error('不接外网'); } };
 
+
 test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知，写后按号核对且重启不重做', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-dex-trade-'));
   const socket = socketIn(dir, 'dex');
   const h = createHarness();
   const client = createDexClient(socket);
   const forward = { page: client.page };
-  const module = createVarLighterModule(dir, offline, () => {}, Date.now);
+  const seeded = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+  seeded.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true }, Date.now());
+  seeded.close();
+  const module = createVarLighterModule('dex', dir, offline, () => {}, Date.now);
   const path = `${DEX_COMMAND_PATH}settings`;
   let fault: 'before' | 'after' | null = null;
   let dispatched = 0;
@@ -48,25 +55,33 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
     dex.close(); await closed;
     await module.run({ stopped: () => true, pause: async () => {} });
   };
-  const server = createExecutorServer({ executor: h.ex, accessToken: 'test-dex-access-only', readTokens: createReadTokens({ dir, log() {} }), log() {},
-    moduleHttp: registerModuleHttp([dexHttp(forward), tradeRequestStatusHttp({ dex: dexTradeRequestReader(forward) })]) });
-  t.after(async () => {
-    client.close(); server.closeAllConnections();
+  const executorHttp = () => createExecutorServer({
+    executor: h.ex, accessToken: 'test-dex-access-only', readTokens: createReadTokens({ dir, log() {} }), log() {},
+    sessions: openSessionStore({ file: join(dir, 'http-session'), log() {} }),
+    moduleHttp: registerModuleHttp([dexHttp(forward), tradeRequestStatusHttp({ dex: dexTradeRequestReader(forward) })]),
+  });
+  let server = executorHttp();
+  const stopExecutor = async () => {
+    server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
+  };
+  t.after(async () => {
+    client.close(); await stopExecutor();
     await finishDex(); h.dispose(); rmSync(dir, { recursive: true, force: true });
   });
   await new Promise<void>(resolve => dex.server.listen(socket, resolve));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const executorPort = (server.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${executorPort}`;
   const login = async () => (await fetch(`${base}/login?token=test-dex-access-only`, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
   const cookie = await login(), other = await login();
   const write = (path: string, body: unknown, identity = cookie, csrf = true) => fetch(base + path, { method: 'POST',
-    headers: { cookie: identity, 'content-type': 'application/json', ...(csrf ? { 'x-pa-executor': '1' } : {}) }, body: JSON.stringify(body) });
+    headers: { connection: 'close', cookie: identity, 'content-type': 'application/json', ...(csrf ? { 'x-pa-executor': '1' } : {}) }, body: JSON.stringify(body) });
   const submit = (requestId: string, input: unknown, identity = cookie) => write(`/api/varlighter/${path}`, { requestId, input }, identity);
   const statusUrl = (id: string, operation = 'settings') => `${base}/api/trade-requests/v1/status?domain=dex&operation=${operation}&requestId=${id}`;
-  const status = (id: string, identity = cookie, operation = 'settings') => fetch(statusUrl(id, operation), { headers: { cookie: identity } });
+  const status = (id: string, identity = cookie, operation = 'settings') => fetch(statusUrl(id, operation), { headers: { connection: 'close', cookie: identity } });
   const json = async <T,>(reply: Promise<Response>) => await (await reply).json() as T;
-  const view = async () => (await json<{ settings: { revision: number } }>(fetch(`${base}/api/varlighter/state`, { headers: { cookie } }))).settings;
+  const view = async () => (await json<{ settings: { revision: number } }>(fetch(`${base}/api/varlighter/state`, { headers: { connection: 'close', cookie } }))).settings;
   const input = { revision: 0, global: { paused: true } };
 
   assert.equal((await fetch(statusUrl(randomUUID()))).status, 401);
@@ -100,6 +115,14 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
   assert.equal((await submit(after, { ...input, global: { paused: false } })).status, 409);
   assert.equal((await view()).revision, 1);
 
+  const rejectedLost = randomUUID();
+  fault = 'after';
+  await assert.rejects(submit(rejectedLost, input));
+  fault = null;
+  const denied = await json<TradeRequestStatus>(status(rejectedLost));
+  assert.deepEqual(denied, { version: 1, domain: 'dex', operation: 'settings', requestId: rejectedLost, state: 'rejected', code: 'precondition_failed' });
+  assert.equal((await json<TradeRequestStatus>(status(rejectedLost, other))).state, 'unknown');
+
   // Legacy executor adapter leaves the new request on the legacy IPC page path.
   assert.equal((await client.page({ method: 'POST', path, query: [], body: { requestId: randomUUID(), input } })).status, 404);
   assert.equal((await client.page({ method: 'GET', path: DEX_COMMAND_STATUS, query: [['operation', 'settings'], ['requestId', after]] })).status, 404);
@@ -114,9 +137,70 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
   assert.ok(repeat.state === 'accepted');
   assert.deepEqual(repeat.receipt, proof.receipt);
   assert.equal((await view()).revision, 1);
-  assert.equal(dispatched, 4, '写前断开没有进入处理，重复和冲突只进回执层');
+  assert.equal(dispatched, 5, '写前断开没有进入处理，重复和冲突只进回执层');
   assert.equal((await write('/api/varlighter/settings', { revision: 1, global: { paused: false } })).status, 200);
   assert.equal((await view()).revision, 2);
+  const original = await json<TradeRequestStatus>(status(after));
+  assert.ok(original.state === 'accepted');
+  assert.deepEqual(original.result, { state: 'available', value: { revision: 1 } });
+  assert.deepEqual(await json<TradeRequestStatus>(submit(after, input)), original);
+  const rejectedId = randomUUID();
+  assert.equal((await submit(rejectedId, input)).status, 409);
+  assert.deepEqual(await json<TradeRequestStatus>(status(rejectedId)), {
+    version: 1, domain: 'dex', operation: 'settings', requestId: rejectedId, state: 'rejected', code: 'precondition_failed',
+  });
+
+  const live = () => json<{ settings: LiveSettings }>(fetch(`${base}/api/varlighter/live`, { headers: { connection: 'close', cookie } }));
+  const switchPath = `/api/varlighter/${DEX_COMMAND_PATH}live-settings`;
+  const initialLimits = (await live()).settings.limits;
+  const initialLimit = initialLimits.perTradeUsd;
+  const firstCfg = { limits: { ...initialLimits, perTradeUsd: initialLimit + 1 } };
+  const configA = randomUUID();
+  const firstLimit = await json<TradeRequestStatus>(write(switchPath, { requestId: configA, input: firstCfg }));
+  assert.equal(firstLimit.state, 'accepted', JSON.stringify(firstLimit));
+  if (firstLimit.state !== 'accepted') throw new Error('缺少实盘设置回执');
+  assert.equal(firstLimit.receipt.reference.id, configA);
+  assert.equal((await write(switchPath, { requestId: randomUUID(), input: { limits: { ...initialLimits, perTradeUsd: initialLimit + 2 } } })).status, 200);
+  assert.equal((await live()).settings.limits.perTradeUsd, initialLimit + 2);
+  assert.deepEqual(await json<TradeRequestStatus>(status(configA, cookie, 'live-settings')), firstLimit);
+  assert.deepEqual(await json<TradeRequestStatus>(write(switchPath, { requestId: configA, input: firstCfg })), firstLimit);
+
+  const initialLive = (await live()).settings;
+  assert.equal(initialLive.on, true);
+  const db = new DatabaseSync(join(dir, VARLIGHTER_FILE));
+  try {
+    db.exec("CREATE TRIGGER fail_dex_receipt BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v1:%' AND json_type(NEW.json, '$.receipt') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'receipt fault'); END");
+    const reduceId = randomUUID();
+    const stopInput = { on: false, limits: { ...initialLive.limits, perTradeUsd: initialLive.limits.perTradeUsd + 1 } };
+    const stop = await json<TradeRequestStatus>(write(switchPath, { requestId: reduceId, input: stopInput }));
+    assert.equal(stop.state, 'unknown');
+    assert.equal((await live()).settings.on, false);
+    assert.deepEqual((await live()).settings.limits, initialLive.limits);
+    assert.equal((await json<TradeRequestStatus>(status(reduceId, cookie, 'live-settings'))).state, 'unknown');
+    assert.equal((await write(switchPath, { requestId: reduceId, input: { on: true } })).status, 409);
+    db.exec('DROP TRIGGER fail_dex_receipt');
+
+    db.exec("CREATE TRIGGER fail_dex_claim BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v1:%' BEGIN SELECT RAISE(ABORT, 'claim fault'); END");
+    const pauseId = randomUUID();
+    await assert.rejects(submit(randomUUID(), { revision: 2, global: { minSamples: 180 } }));
+    assert.equal((await view()).revision, 2);
+    assert.equal((await json<TradeRequestStatus>(submit(pauseId, { revision: 2, global: { paused: true } }))).state, 'unknown');
+    assert.equal((await view()).revision, 3);
+    db.exec('DROP TRIGGER fail_dex_claim');
+
+    await finishDex(); finishDex = async () => {};
+    const afterOutage = startDex({ socket, stateDir: dir, build: 'reopened-after-outage', options: offline, log() {} });
+    finishDex = afterOutage.stop;
+    await afterOutage.ready;
+    await stopExecutor();
+    server = executorHttp();
+    await new Promise<void>(resolve => server.listen(executorPort, '127.0.0.1', resolve));
+    assert.deepEqual(await json<TradeRequestStatus>(status(rejectedLost)), denied);
+    assert.deepEqual(await json<TradeRequestStatus>(status(configA, cookie, 'live-settings')), firstLimit);
+    assert.equal((await submit(pauseId, { revision: 3, global: { paused: false } })).status, 409);
+    assert.equal((await json<TradeRequestStatus>(status(pauseId))).state, 'unknown');
+    assert.equal((await view()).revision, 3);
+  } finally { db.close(); }
 });
 
 test('新版执行面遇到旧 DEX 时不会调度旧 page handler，旧路径仍可用', async t => {
@@ -160,6 +244,7 @@ test('并发原号在异步业务检查期间只领取一次；受理事务失�
   const run = async (_input: unknown, commit: Parameters<Parameters<typeof journal.submit>[3]>[1]) => {
     executions++;
     await hold;
+    assert.ok(commit);
     commit(() => store.setState('fake-position', 'closed', 10), 'position-A');
     return { status: 200, body: { ok: true } };
   };
@@ -181,6 +266,7 @@ test('并发原号在异步业务检查期间只领取一次；受理事务失�
   } }, () => 10);
   await assert.rejects(faulty.submit('live-dismiss', { ...raw, requestId: failedId }, subject, async (_input, commit) => {
     executions++;
+    assert.ok(commit);
     commit(() => store.setState('fake-position', 'bad-write', 10), 'position-A');
     return { status: 200, body: { ok: true } };
   }, project), /模拟回执提交失败/);

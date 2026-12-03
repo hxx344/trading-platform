@@ -524,7 +524,7 @@ export function openVarLighterStore(file: string) {
         writeState.run(SETTINGS_KEY, JSON.stringify(settings), at);
         insertEvent.run(at, 'settings', null, message.slice(0, 500));
       };
-      if (command) writeDexChange(command, String(settings.revision), write);
+      if (command) writeDexChange(command, String(settings.revision), write, { revision: settings.revision });
       else transaction(write);
     },
     state<T>(key: string): T | null { const row = readState.get(key) as { json: string } | undefined; return row ? JSON.parse(row.json) as T : null; },

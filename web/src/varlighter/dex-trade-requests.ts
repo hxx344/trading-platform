@@ -1,4 +1,4 @@
-import { DEX_COMMAND_PATH, isDexCommandId, isDexOperation, isDexTradeStatus, type DexOperation } from '../../../src/dex/trade-commands.ts';
+import { DEX_COMMAND_PATH, isDexCommandId, isDexOperation, isDexTradeStatus, dexReductionInput, type DexOperation } from '../../../src/dex/trade-commands.ts';
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
 import { newRequestId } from '../request-ids.ts';
@@ -6,28 +6,28 @@ import { VARLIGHTER_BASE } from './varlighter-form.ts';
 
 type Input = Record<string, unknown>;
 export type PendingDexCommand = { operation: DexOperation; target: string; requestId: string };
-type PendingView = PendingDexCommand & { sending: boolean };
-type Snapshot = PendingView[] | 'invalid' | 'unavailable';
+type PendingView = PendingDexCommand & { sending: boolean; transient?: true };
+type Snapshot = { storage: 'ready' | 'invalid' | 'unavailable'; items: PendingView[] };
 type Accepted = Extract<TradeRequestStatus, { state: 'accepted' }>;
 const storageKey = 'trading-platform:dex-commands:v1';
 
 function readPending(getStorage: () => Storage): Snapshot {
   let saved: string | null;
-  try { saved = getStorage().getItem(storageKey); } catch { return 'unavailable'; }
-  if (saved === null) return [];
+  try { saved = getStorage().getItem(storageKey); } catch { return { storage: 'unavailable', items: [] }; }
+  if (saved === null) return { storage: 'ready', items: [] };
   try {
     const items: unknown = JSON.parse(saved);
-    if (!Array.isArray(items)) return 'invalid';
+    if (!Array.isArray(items)) return { storage: 'invalid', items: [] };
     const ids = new Set<string>();
     const pending: PendingView[] = [];
     for (const item of items) {
       if (!item || !isDexOperation(item.operation) || !isDexCommandId(item.requestId) || ids.has(item.requestId)
-        || typeof item.target !== 'string' || item.target.length > 300) return 'invalid';
+        || typeof item.target !== 'string' || item.target.length > 300) return { storage: 'invalid', items: [] };
       ids.add(item.requestId);
       pending.push({ operation: item.operation, target: item.target, requestId: item.requestId, sending: false });
     }
-    return pending;
-  } catch { return 'invalid'; }
+    return { storage: 'ready', items: pending };
+  } catch { return { storage: 'invalid', items: [] }; }
 }
 
 function targetOf(operation: DexOperation, input: Input): string {
@@ -38,44 +38,65 @@ function targetOf(operation: DexOperation, input: Input): string {
   return String(input.id ?? input.runId ?? input.clientId ?? input.firstClientId ?? '');
 }
 
+function isPureReduction(operation: DexOperation, input: Input): boolean {
+  const reduced = dexReductionInput(operation, input);
+  if (!reduced || !Object.keys(input).every(key => Object.hasOwn(reduced, key))) return false;
+  return operation !== 'settings' || Object.keys(input.global as object).length === 1;
+}
+
 export function createPendingDexCommands(getStorage: () => Storage, makeId = newRequestId) {
   let snapshot: Snapshot | undefined;
   const listeners = new Set<() => void>();
   const getSnapshot = () => snapshot ??= readPending(getStorage);
   const publish = (next: Snapshot) => { snapshot = next; for (const listener of listeners) listener(); };
-  const save = (next: PendingView[]) => {
+  const save = (items: PendingView[]) => {
     const storage = getStorage();
-    if (next.length) storage.setItem(storageKey, JSON.stringify(next.map(({ operation, target, requestId }) => ({ operation, target, requestId }))));
+    const durable = items.filter(item => !item.transient).map(({ operation, target, requestId }) => ({ operation, target, requestId }));
+    if (durable.length) storage.setItem(storageKey, JSON.stringify(durable));
     else storage.removeItem(storageKey);
-    publish(next);
+    publish({ storage: 'ready', items });
   };
   return {
     getSnapshot,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    begin(operation: DexOperation, input: object): PendingDexCommand {
+    begin(operation: DexOperation, body: object): PendingDexCommand {
       const current = getSnapshot();
-      if (!Array.isArray(current)) throw new ApiError('会话存储暂不可用，请先核对待查请求。指令尚未发送', 409);
-      const target = targetOf(operation, input as Input).slice(0, 300);
-      const existing = current.find(item => item.operation === operation && item.target === target);
+      const input = body as Input;
+      const canStop = isPureReduction(operation, input);
+      if (current.storage !== 'ready' && !canStop) throw new ApiError('会话存储暂不可用，请先核对待查请求。指令尚未发送', 409);
+      const target = targetOf(operation, input).slice(0, 300);
+      const existing = current.items.find(item => item.operation === operation && item.target === target);
       if (existing) throw new ApiError(`已有待核对请求 ${existing.requestId}，请先查询原编号`, 409);
       const pending = { operation, target, requestId: makeId() };
-      try { save([...current, { ...pending, sending: true }]); }
-      catch { throw new ApiError('无法保存交易请求编号。指令尚未发送', 409); }
+      const sending = { ...pending, sending: true };
+      if (current.storage === 'ready') {
+        try { save([...current.items, sending]); return pending; }
+        catch { if (!canStop) throw new ApiError('无法保存交易请求编号。指令尚未发送', 409); }
+      }
+      // A pure stop can still use the authenticated numbered path. Keep its id until this page closes.
+      publish({ storage: current.storage === 'invalid' ? 'invalid' : 'unavailable', items: [...current.items, { ...sending, transient: true }] });
       return pending;
     },
     sent(requestId: string) {
       const current = getSnapshot();
-      if (Array.isArray(current) && current.some(item => item.requestId === requestId && item.sending)) {
-        publish(current.map(item => item.requestId === requestId ? { ...item, sending: false } : item));
+      if (current.items.some(item => item.requestId === requestId && item.sending)) {
+        publish({ ...current, items: current.items.map(item => item.requestId === requestId ? { ...item, sending: false } : item) });
       }
     },
     clear(requestId: string): boolean {
       const current = getSnapshot();
-      if (!Array.isArray(current) || !current.some(item => item.requestId === requestId)) return false;
-      try { save(current.filter(item => item.requestId !== requestId)); return true; } catch { return false; }
+      const entry = current.items.find(item => item.requestId === requestId);
+      if (!entry) return false;
+      const items = current.items.filter(item => item.requestId !== requestId);
+      if (entry.transient) { publish({ ...current, items }); return true; }
+      try { save(items); return true; } catch { return false; }
     },
     resetInvalid(): void {
-      if (getSnapshot() === 'invalid') try { save([]); } catch { publish('unavailable'); }
+      const current = getSnapshot();
+      if (current.storage === 'invalid') {
+        try { save(current.items.filter(item => item.transient)); }
+        catch { publish({ ...current, storage: 'unavailable' }); }
+      }
     },
   };
 }

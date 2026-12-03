@@ -198,7 +198,9 @@ H 批随 `v0.162.1` 发布，紧邻回退版本为 `v0.162.0`。本批搬移代�
 
 ## 8. 从 v0.166.0 继续完成装配与执行边界
 
-本批开发基线为 `8fd3740`，回退目标为正式 `v0.166.0`（`0524cd4`）。保留四个进程的运行角色、配置约定、现有账本和默认启用规则。版本回退按各执行域停发、排空和核对原委托的流程进行，继续使用当前配置、授权及账本。回退程序时保留新旧服务都要接管的未决记录。第 6 节的 v0.165.0 是上一批的回退证据。[正式回退包](https://github.com/hxx344/trading-platform/releases/tag/v0.166.0) · [模块开关](module-switch.md) · [执行器](executor.md)
+本批以 `8fd3740` 为开发基线。主线发布正式 `v0.166.1`（`57bc035`）后，重构的 23 个提交完整重放到 `6f70715be59df8aaf4d8eb7e3aa8a308b70388d1`，逐个补丁对照一致。四个进程继续使用现有配置、授权和账本。版本回退按各执行域先停发、排空并核对原委托，再由旧版按原号接管未决记录。[执行器](executor.md)
+
+紧邻回退目标为正式 `v0.166.1`。DEX 独立兼容复核核对了 `v0.166.0` 和 `v0.166.1` 的测速解析、历史和待核对记录读回、SQLite 存储以及 IPC。最终候选沿用原账本和协议。执行域的 Windows 同库回退与复升实测使用正式 `v0.166.0`（`0524cd4`）。[DEX 兼容复核](reviews/2026-12-04-architecture-market.md) · [紧邻回退目标](https://github.com/hxx344/trading-platform/releases/tag/v0.166.1) · [Windows 同库实测版本](https://github.com/hxx344/trading-platform/releases/tag/v0.166.0)
 
 | 边界 | 接入方式与归属 |
 | --- | --- |
@@ -211,6 +213,14 @@ H 批随 `v0.162.1` 发布，紧邻回退版本为 `v0.162.0`。本批搬移代�
 
 Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 项通过，覆盖模块清单、实际启动、事件流清理、交易与市场路由；第二组 61 项通过，覆盖 HTTP、控制面、监控与缓存；租约拆单、DEX、只读令牌和实际装配组 65 项通过，3 项 DEX 库复制按 Windows 条件跳过。相邻组各自报告，启动装配用例在其中重叠。生产入口替身在 DEX 原路径确认仅有白名单范围的令牌才可读取，输出标识脱敏且转发为 `noFetch`。同一入口的 ASTER 配置写入要求会话和请求标记，原号重放保持后续写入值，同号异内容返回 409。合约价差 SSE 验证显式可用的 gzip、单星号和 gzip 禁用三种头值。监控和 DEX 路由的夹具复测 25 项通过。[模块审查](reviews/2026-12-04-architecture-modules.md) · [生产装配测试](../test/executor-modules.test.ts)
 
-工作包独审已关闭 `5697693` 的原生持仓 P1，复测使用正式旧版源码和同一临时执行账本。ASTER 主执行域的 `38479e6` 联验覆盖主租约、同事务恢复和 GTX，初始化复核项在 `a16605d` 关闭。交易生命周期的最小能力回传在 `0b1abfa`、`b06e153` 后通过独立复核。中央 HTTP 收口已接入联合检查点 `31d322a`，该差异的最终独审与 Ubuntu 门禁待记。[执行域审查](reviews/2026-12-04-architecture-execution.md) · [交易模块审查](reviews/2026-12-04-architecture-strategy.md)
+工作包独审已关闭 `5697693` 的原生持仓 P1，复测使用正式旧版源码和同一临时执行账本。ASTER 主执行域在 `38479e6` 核对主租约、同事务恢复和 GTX，初始化复核项在 `a16605d` 关闭。交易生命周期的最小能力复核已完成，资产与 Ondo 的最后两项 P2 由 `9799141` 关闭。HTTP 最终独审无 P0–P3，核对了生产 SSE 的起停和 gzip、会话鉴权及 DEX 只读转发。DEX 测速的两项 P2 通过本机命名管道和 Edge 替身关闭，掉答时保留原请求号，刷新后只查询该请求。[执行域审查](reviews/2026-12-04-architecture-execution.md) · [交易模块审查](reviews/2026-12-04-architecture-strategy.md) · [市场与 DEX 审查](reviews/2026-12-04-architecture-market.md)
 
-用正式 `v0.166.0` 标签归档核对模块候选 `3ab568d` 的组件指纹，executor 和 control 变化，market 与 dex 的指纹一致。独立执行和 DEX 页面的其他增量随联合候选再核对。Windows 扩展回归与正式标签都复现了文件模式、目录同步、资产备份与大请求断连等平台限制。联合候选的代码审查、组件指纹和 Ubuntu 安装门禁由统筹根据固定提交复核。七组 systemd 覆盖组件启动、升级与回退。Windows 证据来自临时账本和 HTTP、IPC 或场所替身。第 5 节已通过的 Ubuntu 运行对应 v0.166.0 上一轮源码。[平台 CI](../.github/workflows/ci.yml)
+最初候选 `59c3043` 的 Ubuntu 第 1 分片因连续性夹具遗漏 ASTER 路由返回 404。`5164b26` 接回生产路由工厂和状态投影。独审用两个固定源码归档分别复现旧版 404 和修复后完整用例 1/1 通过。控制面退出期间，原执行器和租约持续运行，两腿、划转及 ADL 按原记录结清，控制面重启后按原编号恢复。[初次失败任务](https://github.com/hxx344/trading-platform/actions/runs/47161150767/job/144448674550) · [模块审查](reviews/2026-12-04-architecture-modules.md)
+
+`11853f4` 与重放后的最终候选 `6f70715` 各自通过 Ubuntu 完整安装 `install (all)`、八个测试分片及七组真实 systemd 场景。七组覆盖迁移与导入、行情与 DEX、控制与执行、换端口、新旧拓扑、损坏的降级和部署记录修复。`6f70715` 的 Windows DEX 与控制面回归通过 64 项，3 项 Linux 专用用例按平台条件跳过。[重放前 Ubuntu 验收](https://github.com/hxx344/trading-platform/actions/runs/47163475133) · [最终候选 Ubuntu 验收](https://github.com/hxx344/trading-platform/actions/runs/47164266682)
+
+正式 `v0.166.2` 的发布提交为 `7feecb58988a17191d79c0ece54829e69c5d3fb1`，相对 `6f70715` 只改了 `package.json` 的版本号。主线 CI 通过八个测试分片及八个安装分片，`platform-plan` 核对版本号差异后复用最终候选的七组 Ubuntu 验收。[主线 CI](https://github.com/hxx344/trading-platform/actions/runs/47165180099) · [systemd 验收复用记录](https://github.com/hxx344/trading-platform/actions/runs/47165180099/job/144463180888)
+
+发布流程的 `build`、`ci`、`publish` 全部通过。正式发布页有 22 项发布说明与 5 个资产，`SHA256SUMS` 所列四个发布文件的 SHA-256 与 GitHub 资产摘要一致。[发布流程](https://github.com/hxx344/trading-platform/actions/runs/47165179988) · [正式 v0.166.2](https://github.com/hxx344/trading-platform/releases/tag/v0.166.2)
+
+用正式 `v0.166.0` 标签归档核对模块工作包 `3ab568d`，executor 和 control 指纹变化，market 与 dex 指纹一致。Windows 扩展回归与正式标签都复现了文件模式、目录同步、资产备份和大请求断连等平台限制。Windows 验收使用临时账本和 HTTP、IPC、场所替身。安装与 systemd 证据来自 CI 的隔离 Ubuntu 运行器。[组件指纹脚本](../deploy/component-digests.mjs) · [平台 CI](../.github/workflows/ci.yml)

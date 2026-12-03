@@ -1,6 +1,6 @@
 // Entropy 单边剥头皮实盘执行器（docs/dexspread.md 第 45、49 节，R3）：
 // - 使用独立的非统一 Entropy 剥头皮账户（entropy_scalp），与双腿实盘 / 下单测速完全隔离，使用 2^45..2^46-1 独立 clientId 号段；
-// - 领先腿严格限定为 Binance 美股 U 本位永续，fail-closed 校验独立主钱包、非统一账户模式（disabled/default）与 5% 实时价差保护；
+// - 领先腿严格限定为 Binance 美股 U 本位永续，fail-closed 校验独立主钱包或子账户（地址不同于主 Entropy）、非统一账户模式（disabled/default）与 5% 实时价差保护；
 // - 全部状态持久化在 store 的 state 键值中，零 SQLite 表结构变更，发单前原子落 pending 意图（L039、L084、L091、L093、L212）。
 import type { KeyVenue } from '../dex/keys.ts';
 import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';

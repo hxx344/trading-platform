@@ -594,7 +594,7 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
       : !data.configured
         ? <>
           <TableEmpty>{account === 'entropy_scalp'
-            ? '尚未配置 Entropy 剥头皮独立主钱包地址。在上方「下单凭据」录入剥头皮账户后，自动采集 io 市场实扣手续费与返佣。'
+            ? '尚未配置 Entropy 剥头皮账户地址。在上方「下单凭据」录入剥头皮账户后，自动采集 io 市场实扣手续费与返佣。'
             : '尚未配置 Entropy 主账户地址。在上方「下单凭据」录入或用命令行配置只读账户后，自动采集 io 市场实扣手续费与 HYPE 价格。'}</TableEmpty>
           {byAccountTable}
         </>

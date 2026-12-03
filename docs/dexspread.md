@@ -2006,7 +2006,7 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 - `EntropyKey` 加可选 `master`（小写主账户地址），`address` 始终是交易账户。余额、持仓、账户模式、成交与手续费、订单查询、账户指纹（`accountHashOf`）都继续按 `address` 读，所以账户页、资产账本、成本面板与持仓归属不用改。
 - 子账户没有自己的私钥和 API 钱包。下单时请求体 `vaultAddress` 填子账户地址，动作哈希的金库标记由 `0x00` 换成 `0x01` 加 20 字节地址（`actionHash` / `signL1Action` 的 `vault` 参数），签名者仍是主账户授权的 API 钱包；与官方 Python SDK `test_l1_action_signing_matches_with_vault` 的向量对拍。HTTP 与 WS 下单共用同一份请求体。
 - 授权核对（`verifyEntropyAgent`）在有 `master` 时：API 钱包的归属（`userRole`）与有效期（`extraAgents` / `webData2`）按所属主账户查，另查子账户地址的 `userRole` 必须是 `subAccount` 且 `data.master` 等于所填主账户。明确不符按拒绝处理（`EntropyAgentDenied`），应答读不懂按暂时无法核实处理，两种情况都不发单。
-- nonce 按签名者计。剥头皮的 API 钱包私钥与主 Entropy 相同时改用主 Entropy 的 nonce 计数器，避免两个计数器在同一毫秒给出相同的 nonce；不同时仍各用各的。
+- nonce 按签名者计。引擎的 nonce 计数器由原来的「主 Entropy、剥头皮各一个」改为按 API 钱包私钥各建一个：剥头皮子账户与主 Entropy 共用同一把 API 钱包时自然共用计数器，不会在同一毫秒给出相同的 nonce；不同时仍各用各的。主 Entropy 的取号规则（上一个加一与当前毫秒取大）不变。
 - 凭据比较（`sameAgent`、发送前的凭据变化检查）把 `master` 计入，改了所属主账户会作废已记住的授权核对结果。
 
 ### 51.3 影响面、失败时的表现与回滚
@@ -2018,5 +2018,7 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 
 ### 51.4 验证
 
-- `pnpm check`、`pnpm build:web`；`test/dex-hyperliquid.test.ts`（金库签名向量）、`test/dex-orders.test.ts`（子账户下单的请求体与签名、归属不符时不发单）、`test/dex-livekeys.test.ts`（`master` 解析与拒绝）。
+- `pnpm check`、`pnpm build:web`；`test/dex-hyperliquid.test.ts`（金库签名向量）、`test/dex-orders.test.ts`（子账户经 HTTP 与 WS 下单的请求体与签名、归属不符或查询失败时不发单）、`test/dex-livekeys.test.ts`（`master` 解析与拒绝；经正式录入入口核对子账户归属，只改所属主账户也重新核对）。
+- 浏览器在 `scripts/dev-varlighter.ts` 替身上按 1280 与 390 宽度查看实盘准备页的凭据表单。
+- 一轮独立只读 R3 审查，记录见 [2026-12-03-dexspread-scalp-subaccount.md](reviews/2026-12-03-dexspread-scalp-subaccount.md)。
 - 真实子账户上的下单、账户模式读取与订单流待实测，登记在 [live-results.md](live-results.md)。

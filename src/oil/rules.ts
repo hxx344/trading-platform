@@ -305,8 +305,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const writeRevision = db.prepare('UPDATE rules SET revision = ?, state = ? WHERE id = ?');
   const remove = db.prepare('DELETE FROM rules WHERE id = ?');
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
-  const selectReceipt = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_requests WHERE request_id=?');
-  const acceptReceipt = db.prepare('INSERT INTO rule_trade_requests(request_id,action,digest,session,rule_id,accepted_at) VALUES (?,?,?,?,?,?)');
+  const selectReceipt = (requestId: string) => db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_requests WHERE request_id=?').get(requestId);
   const observed = new Map<string, Observed>();
   /** Books read at or before this time do not count for the rule (set at start, edit, reset, restart and after each try). */
   const freshAfter = new Map<string, number>();
@@ -804,16 +803,27 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     let receiptUnavailable = false;
     db.exec('BEGIN IMMEDIATE');
     try {
-      const prior = selectReceipt.get(requestId);
+      let prior;
+      try { prior = selectReceipt(requestId); }
+      catch (error) {
+        if (action !== 'disable') throw error;
+        receiptUnavailable = true;
+        // A partial archive row can still identify a known conflict or an already used number.
+        try { prior = db.prepare('SELECT * FROM rule_trade_requests WHERE request_id=?').get(requestId); }
+        catch { /* The existing rule and its revision remain authoritative for disable. */ }
+      }
       if (prior) {
-        if (prior.session !== session || prior.action !== action || prior.digest !== digest) {
+        if ((prior.session !== undefined && prior.session !== session) || (prior.action !== undefined && prior.action !== action) ||
+          (prior.digest !== undefined && prior.digest !== digest) || (prior.rule_id !== undefined && prior.rule_id !== id)) {
           reject(TRADE_REQUEST_CONFLICT_CODE, '请求编号已用于其他内容', 409);
         }
       } else {
         if (confirming) assertWriter?.();
         applied = applyAction(id, action, raw, confirming);
-        try { acceptReceipt.run(requestId, action, digest, session, id, now()); }
-        catch (error) {
+        try {
+          db.prepare('INSERT INTO rule_trade_requests(request_id,action,digest,session,rule_id,accepted_at) VALUES (?,?,?,?,?,?)')
+            .run(requestId, action, digest, session, id, now());
+        } catch (error) {
           // Stop and clearing actions retain their normal revision and business checks.
           if (confirming || !db.isTransaction) throw error;
           receiptUnavailable = true;
@@ -831,7 +841,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     writePaths: [/^\/api\/oil\/rules\/[0-9a-f-]{36}\/(live|enable|disable|reset|delete)$/],
     operations: OIL_RULE_TRADE_OPERATIONS,
     read({ operation, requestId }, { subject }) {
-      const prior = selectReceipt.get(requestId);
+      const prior = selectReceipt(requestId);
       if (!prior || prior.session !== subject || prior.action !== operation) return { state: 'unknown' };
       const id = String(prior.rule_id), receipt = { acceptedAt: Number(prior.accepted_at), reference: { kind: 'spread-rule', id } };
       try {

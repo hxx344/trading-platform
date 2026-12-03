@@ -42,7 +42,10 @@ export function readCommandReceipt(db: DatabaseSync, requestId: string): Command
     UNION ALL
     SELECT kind, digest, session, job_id, accepted_at, NULL, NULL, NULL FROM commands WHERE request_id = ?
     LIMIT 1`).get(requestId, requestId) as CommandReceipt | undefined;
-  if (row) return row;
+  return row ?? readNativeStart(db, requestId);
+}
+
+function readNativeStart(db: DatabaseSync, requestId: string): CommandReceipt | undefined {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'native_spread_rules'").get()) return;
   // Native starts already recorded the preview ID, original request and session atomically in this table.
   const rule = db.prepare(`
@@ -67,6 +70,39 @@ export function replayedCommand(db: DatabaseSync, requestId: string, kind: strin
 
 interface CommandInput {
   requestId: string; kind: string; digest: string; session: string; target: string; acceptedAt: number;
+}
+
+/** Keep the original stop transaction available if the optional receipt projection fails. */
+export function applyStopCommand<T>(db: DatabaseSync, write: <R>(operation: () => R) => R,
+    command: CommandInput & { pairIdentity?: string }, apply: () => T, replay: () => T): T {
+  const { requestId, kind, digest, session } = command;
+  const result = write(() => {
+    const original = db.prepare('SELECT kind,digest,session FROM commands WHERE request_id=?').get(requestId);
+    let archived;
+    try {
+      // Read only this row even if a column used by the public status projection is damaged.
+      archived = db.prepare('SELECT * FROM trade_request_receipts WHERE request_id=?').get(requestId);
+    } catch { /* The original command table and fenced stop are still usable. */ }
+    const prior = original ?? archived ?? readNativeStart(db, requestId);
+    for (const row of [prior, archived]) {
+      if (row && ((row.kind !== undefined && row.kind !== kind) || (row.digest !== undefined && row.digest !== digest) ||
+        (row.session !== undefined && row.session !== session))) {
+        reject(TRADE_REQUEST_CONFLICT_CODE, '请求编号已用于其他内容', 409);
+      }
+    }
+    const value = prior ? replay() : apply();
+    let receiptAvailable = false;
+    try {
+      if (!prior) recordCommand(db, command);
+      const receipt = readCommandReceipt(db, requestId);
+      receiptAvailable = !!receipt && !receipt.refusal_code;
+    } catch (error) {
+      if (!db.isTransaction) throw error;
+    }
+    return { value, receiptAvailable };
+  });
+  if (!result.receiptAvailable) reject('trade_request_unavailable', '已记录停止，请求回执暂不可用', 503);
+  return result.value;
 }
 
 export function decidePreviewCommand<T>(db: DatabaseSync, write: <R>(operation: () => R) => R, command: CommandInput, run: () => T): T {

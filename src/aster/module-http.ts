@@ -53,7 +53,7 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
       { method: 'GET', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/incidents$/, handle: ({ params, url: { searchParams } }) =>
         ok(execution.adlHistory(params[0]!, parsePage(searchParams.get('before'), searchParams.get('limit'), ADL_PAGE_MAX, 10))) },
       { method: 'POST', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/config$/, handle: async request => {
-        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional']);
+        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional'], request.numberedTradeWrite ? ['stopOnly'] : []);
         return ok(execution.setAdlConfig({ pairId: request.params[0], ...body }, session(request)));
       } },
       { method: 'POST', path: /^\/api\/adl\/incidents\/([0-9a-f-]{36})\/restart$/, handle: async request => {

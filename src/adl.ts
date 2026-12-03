@@ -18,7 +18,7 @@ import {
   type AdlAccountSnapshot, type AdlConfig, type AdlConnector, type AdlEvidenceRow, type AdlOrderReport, type AdlOrderRequest, type AdlPositionSide, type AdlRule, type Direction,
 } from './adl-contracts.ts';
 import type { PairRecord } from './transfer.ts';
-import { commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
+import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
 
 const SIDES = ['long', 'short'] as const;
 const SIDE_NAMES: Record<PairSide, string> = { long: '多侧', short: '空侧' };
@@ -968,21 +968,38 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
 
   /** Durable, idempotent change of a pair's ADL settings; it applies from the next evaluation. */
   function setConfig(input: unknown, session: string) {
-    const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional']);
+    const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional'], ['stopOnly']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseAdlConfig({ autoReduce: raw.autoReduce, batchNotional: raw.batchNotional });
     const kind = 'adl-config', payload = commandDigest({ kind, pairId, config });
+    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: undefined as string | undefined };
+    const requirePair = () => configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
+    const saveConfig = (record: AdlPairRecord) => {
+      record.config = config;
+      saveAdlPair(record);
+      const open = openIncident(pairId);
+      if (open && open.status === 'blocked') { open.retryAt = 0; saveIncident(open); }
+      event(null, 'adl-config-changed', { pair: pairId, ...config, requestId });
+    };
+    if (raw.stopOnly !== undefined) {
+      if (raw.stopOnly !== true || config.autoReduce) reject('invalid_value', '应急关闭仅允许关闭自动减仓');
+      return applyStopCommand(db, write, command, () => {
+        const pair = requirePair(), record = readAdlPair(pairId);
+        if (!record || record.identity !== pair.identity || record.config.batchNotional !== config.batchNotional) {
+          return reject('adl_config_changed', 'ADL 配对或批次金额已变化，请刷新后再关闭', 409);
+        }
+        command.pairIdentity = pair.identity;
+        saveConfig(record);
+        return pairView(pair, pairs());
+      }, () => pairView(requirePair(), pairs()));
+    }
     return write(() => {
-      const pair = configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
+      const pair = requirePair();
       if (!replayedCommand(db, requestId, kind, payload, session)) {
         const record = installPair(pair);
-        recordCommand(db, { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: pair.identity });
-        record.config = config;
-        saveAdlPair(record);
-        const open = openIncident(pairId);
-        if (open && open.status === 'blocked') { open.retryAt = 0; saveIncident(open); }
-        event(null, 'adl-config-changed', { pair: pairId, ...config, requestId });
+        recordCommand(db, { ...command, pairIdentity: pair.identity });
+        saveConfig(record);
       }
       return pairView(pair, pairs());
     });

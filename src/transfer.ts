@@ -12,7 +12,7 @@ import {
   type PageCursor, type PairSide, type TransferBalance, type TransferConfig, type TransferPairInput, type TransferReceipt,
 } from './contracts.ts';
 import { VenueError, parseTransferAck, type TransferAck, type TransferConnector } from './connector.ts';
-import { commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
+import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
 
 /**
  * prepared: persisted, transport not called. sending: transport may have been called.
@@ -705,17 +705,26 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     if (typeof enabled !== 'boolean') return reject('invalid_value', '启用标记无效');
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled });
+    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: undefined as string | undefined };
+    if (!enabled) {
+      // Projecting a replacement pair requires the identity captured by the stop transaction.
+      return applyStopCommand(db, write, command, () => {
+        const current = requirePair(pairId);
+        command.pairIdentity = current.identity;
+        current.switchRequest = { id: requestId, checking: false };
+        current.enabled = false;
+        event(null, 'transfer-pair-switched', { pair: pairId, enabled, requestId });
+        savePair(current);
+        return pairView(current);
+      }, () => pairView(requirePair(pairId)));
+    }
     // Reserve the request before awaiting the venue. A retry of a superseded enable must not start a new enable,
     // including after a restart. The current pending request may retry its checks if the first read failed.
     const pair = write(() => {
       const existing = replayedCommand(db, requestId, kind, payload, session), current = requirePair(pairId);
       if (existing) return current;
-      recordCommand(db, { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: current.identity });
-      current.switchRequest = { id: requestId, checking: enabled };
-      if (!enabled) {
-        current.enabled = false;
-        event(null, 'transfer-pair-switched', { pair: pairId, enabled, requestId });
-      }
+      recordCommand(db, { ...command, pairIdentity: current.identity });
+      current.switchRequest = { id: requestId, checking: true };
       savePair(current);
       return current;
     });

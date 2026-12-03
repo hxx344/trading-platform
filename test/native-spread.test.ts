@@ -2268,3 +2268,14 @@ test('原生规则的新增停止回执写入失败时，已获准的规则依�
   assert.deepEqual(await h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation: 'native-stop', requestId: stopId },
     { subject: SESSION, signal: new AbortController().signal }), { state: 'unknown' });
 }));
+
+test('原生规则的回执投影列不可读时仍停止原规则并拒绝已知冲突', () => fixture(async h => {
+  const { id } = await h.ex.nativePreview(auto, SESSION), start = confirm(id);
+  h.ex.startNative(start, SESSION);
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN pair_identity TO missing_projection');
+  assert.throws(() => h.ex.stopNative(id, { requestId: start.requestId, session: SESSION }), { code: 'request_reused' });
+  assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'waiting');
+  const stop = { requestId: randomUUID(), session: SESSION };
+  assert.throws(() => h.ex.stopNative(id, stop), { code: 'trade_request_unavailable' });
+  assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'ended');
+}));

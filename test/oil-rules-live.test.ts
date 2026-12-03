@@ -919,3 +919,27 @@ test('页面按钮与服务端一致：每个阶段页面给出的操作服务�
     agree('重置后未启用');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }));
+
+test('原油和海力士停用不依赖回执读取，保留规则修订和已知编号约束', () => withLive(async ({ rules: firstRun, file, reopen }) => {
+  firstRun.create({ config: settings() });
+  const { barrels: _barrels, ...base } = settings();
+  firstRun.create({ config: { ...base, market: 'hynix', openThreshold: '2.5', closeThreshold: '0.5', notional: '100' } });
+  const rows = (rules: Rules) => (rules.view() as { rules: RuleView[] }).rules;
+  const session = 'current-login', known = randomUUID();
+  rows(firstRun).forEach((rule, index) => firstRun.act(rule.id, 'live',
+    { revision: rule.revision, confirmLive: true, requestId: index === 0 ? known : randomUUID() }, session));
+  const db = new DatabaseSync(file);
+  try { db.exec('ALTER TABLE rule_trade_requests RENAME COLUMN digest TO missing_digest'); }
+  finally { db.close(); }
+  const rules = reopen();
+  for (const rule of rows(rules)) {
+    const body = { revision: rule.revision, requestId: randomUUID() };
+    assert.throws(() => rules.act(rule.id, 'disable', { ...body, requestId: known }, session), code('request_reused'));
+    assert.throws(() => rules.act(rule.id, 'disable', { ...body, revision: body.revision - 1 }, session), code('stale_revision'));
+    assert.equal(rows(rules).find(row => row.id === rule.id)!.live!.enabled, true);
+    assert.throws(() => rules.act(rule.id, 'disable', body, session), code('trade_request_unavailable'));
+    assert.throws(() => rules.tradeRequests.read({ domain: 'oil-rules', operation: 'disable', requestId: body.requestId },
+      { subject: session, signal: new AbortController().signal }), /digest/);
+  }
+  assert.deepEqual(rows(rules).map(rule => rule.live!.enabled), [false, false]);
+}));

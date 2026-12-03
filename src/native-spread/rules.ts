@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
-import { commandDigest, decidePreviewCommand, recordCommand, replayedCommand } from '../legs/command-receipts.ts';
+import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand } from '../legs/command-receipts.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
@@ -111,10 +111,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     rule.note = rule.positionVerified ? '已完成设定轮数' : '已停止自动触发，请在两家交易所核对持仓。' + reviewNote;
   }
   function stop(id: string, request?: { requestId: string; session: string }) {
-    const kind = 'native-stop', digest = commandDigest({ kind, id });
-    let receiptUnavailable = false;
-    const result = hooks.fence(() => {
-      if (request && replayedCommand(db, request.requestId, kind, digest, request.session)) return view(read(id));
+    const apply = () => {
       const rule = read(id);
       if (rule.phase !== 'ended' && !rule.stopping) {
         rule.stopping = true;
@@ -122,17 +119,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         else end(rule);
         update(rule);
       }
-      if (request) {
-        try { recordCommand(db, { ...request, kind, digest, target: id, acceptedAt: hooks.now() }); }
-        catch (error) {
-          if (!db.isTransaction) throw error;
-          receiptUnavailable = true;
-        }
-      }
       return view(rule);
-    });
-    if (receiptUnavailable) reject('trade_request_unavailable', '规则停止已记录，请求回执暂不可用', 503);
-    return result;
+    };
+    if (!request) return hooks.fence(apply);
+    const kind = 'native-stop', digest = commandDigest({ kind, id });
+    return applyStopCommand(db, hooks.fence, { ...request, kind, digest, target: id, acceptedAt: hooks.now() }, apply, () => view(read(id)));
   }
   function review(rule: Rule, reason: string) {
     openChecks.delete(rule.id); sources.delete(rule.id);

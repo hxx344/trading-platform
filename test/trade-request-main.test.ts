@@ -126,3 +126,56 @@ test('合约任务详情损坏时，保留原回执并阻止自动规则按拒�
   if (answer.state === 'accepted') assert.deepEqual(answer.result, { state: 'unavailable' });
   assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM jobs').get()!.n, 1);
 });
+
+test('回执投影列不可读时，保持已知冲突并按原租约停止任务和 ASTER 划转', async t => {
+  const h = createHarness();
+  t.after(() => h.dispose());
+  bindAccounts(h.ex);
+  const pairId = SIM_TRANSFER_PAIR.id, enableId = randomUUID();
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  await h.ex.setTransferEnabled({ pairId, requestId: enableId, enabled: true }, SESSION);
+  const preview = await h.ex.preview(openIntent(), SESSION);
+  const { job } = h.ex.confirm({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+  const db = h.store.db;
+  // Leave one known ID only in the archive. The original business tables remain readable.
+  db.prepare('DELETE FROM commands WHERE request_id=?').run(enableId);
+  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN pair_identity TO missing_projection');
+  assert.throws(() => h.ex.requestStop(job.id, enableId, SESSION), { code: 'request_reused' });
+  assert.equal(h.ex.jobView(job.id).stopRequested, false);
+  const stopId = randomUUID(), disableId = randomUUID();
+  assert.throws(() => h.ex.requestStop(job.id, stopId, SESSION), { code: 'trade_request_unavailable' });
+  assert.equal(h.ex.jobView(job.id).stopRequested, true);
+  assert.throws(() => h.ex.requestStop(job.id, stopId, 'another-login'), { code: 'request_reused' });
+  await assert.rejects(h.ex.setTransferEnabled({ pairId, requestId: disableId, enabled: false }, SESSION),
+    { code: 'trade_request_unavailable' });
+  assert.equal(h.ex.transferPairs()[0]!.enabled, false);
+  await assert.rejects(status(h, 'aster', 'transfer-switch', disableId), /pair_identity/);
+  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN missing_projection TO pair_identity');
+  assert.equal((await status(h, 'execution', 'stop', stopId)).state, 'accepted');
+  await h.ex.setTransferEnabled({ pairId, requestId: randomUUID(), enabled: true }, SESSION);
+  assert.equal((await h.ex.setTransferEnabled({ pairId, requestId: disableId, enabled: false }, SESSION)).enabled, true);
+  h.clock.now += 60_000;
+  await assert.rejects(h.ex.setTransferEnabled({ pairId, requestId: randomUUID(), enabled: false }, SESSION), /租约|写入权/);
+  assert.equal(h.ex.transferPairs()[0]!.enabled, true);
+});
+
+test('回执投影列不可读时，ADL 只允许保持批次金额的显式停止', async t => {
+  const h = createHarness();
+  t.after(() => h.dispose());
+  const pairId = SIM_TRANSFER_PAIR.id;
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const config = { pairId, autoReduce: true, batchNotional: '500', requestId: randomUUID() };
+  h.ex.setAdlConfig(config, SESSION);
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN pair_identity TO missing_projection');
+  const stop = { ...config, autoReduce: false, stopOnly: true };
+  assert.throws(() => h.ex.setAdlConfig(stop, SESSION), { code: 'request_reused' });
+  assert.throws(() => h.ex.setAdlConfig({ ...stop, batchNotional: '300', requestId: randomUUID() }, SESSION), { code: 'adl_config_changed' });
+  assert.throws(() => h.ex.setAdlConfig({ ...stop, autoReduce: true, requestId: randomUUID() }, SESSION), { code: 'invalid_value' });
+  const requestId = randomUUID();
+  assert.throws(() => h.ex.setAdlConfig({ ...stop, requestId }, SESSION), { code: 'trade_request_unavailable' });
+  await assert.rejects(status(h, 'aster', 'adl-config', requestId), /pair_identity/);
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN missing_projection TO pair_identity');
+  const found = await status(h, 'aster', 'adl-config', requestId);
+  assert.equal(found.state, 'accepted');
+  assert.deepEqual(h.ex.setAdlConfig({ ...stop, requestId }, SESSION).config, { autoReduce: false, batchNotional: '500' });
+});

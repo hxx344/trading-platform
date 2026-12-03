@@ -17,7 +17,7 @@ import { createJobHistory, type PairJobRecords } from './job-history.ts';
 import type { LegRuleReads, PairExecutionPolicies } from './pair-policy.ts';
 import type { RebalanceLegRead, RebalancePolicy } from './rebalance-policy.ts';
 import { createAcceptance, REBALANCE_ACTION } from './acceptance.ts';
-import { commandResolution, commandDigest as digest, decidePreviewCommand, installCommandReceipts, readCommandReceipt, recordCommand, replayedCommand } from './command-receipts.ts';
+import { applyStopCommand, commandResolution, commandDigest as digest, decidePreviewCommand, installCommandReceipts, readCommandReceipt, recordCommand, replayedCommand } from './command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { commitPlacement, placePrepared, preparePlacement } from './order-placement.ts';
 import { ackHint, createOrderEvidenceReader, interruptedPlacement, isStrategy, strategyIdentity } from './order-reconciliation.ts';
@@ -1153,19 +1153,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   function requestStop(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
     if (!UUID.test(requestId)) reject('request_id', '请求编号无效');
     const kind = 'stop', payload = digest({ kind, jobId });
-    return write(() => {
-      const existing = replayedCommand(db, requestId, kind, payload, session);
+    const command = { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() };
+    return applyStopCommand(db, write, command, () => {
       const job = readJob(jobId);
-      if (!existing) {
-        recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
-        if (!FINAL_JOB.has(job.status)) { db.prepare('INSERT OR IGNORE INTO stop_requests(job_id, request_id, requested_at) VALUES (?, ?, ?)').run(jobId, requestId, now()); event(jobId, 'stop-requested', { requestId }); }
-        // A four-leg stop stops both venues' jobs (docs/oil.md 11.3).
-        // The other venue gets the linked halt, not a stop: its lead stops and is withdrawn, its fills are still hedged, so
-        // no exposure is left on the venue the user did not stop.
-        if (job.group && !FINAL_JOB.has(job.status)) haltPeer(job, `${VENUE_NAMES[job.legs[0].venue]} 任务已请求停止`, { requestId });
+      if (!FINAL_JOB.has(job.status)) {
+        db.prepare('INSERT OR IGNORE INTO stop_requests(job_id, request_id, requested_at) VALUES (?, ?, ?)').run(jobId, requestId, now());
+        event(jobId, 'stop-requested', { requestId });
+        // Halt the peer lead while its already filled exposure continues to be hedged.
+        if (job.group) haltPeer(job, `${VENUE_NAMES[job.legs[0].venue]} 任务已请求停止`, { requestId });
       }
       return jobView(jobId);
-    });
+    }, () => jobView(jobId));
   }
 
   /** A person has handled an attention job's exposure outside the executor; only then are its symbols free again. */

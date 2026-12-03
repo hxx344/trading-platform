@@ -1,20 +1,31 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { assetHttp, type AssetHttpViews } from '../src/asset/http.ts';
+import { assetModule } from '../src/asset/module.ts';
 import { IMPORT_MAX_BYTES } from '../src/asset/source-ledger.ts';
 import { ContractError } from '../src/contracts.ts';
+import { dexModule } from '../src/dex/executor-module.ts';
 import { dexHttp } from '../src/dex/http.ts';
 import { DexOutcomeUnknown } from '../src/dex/ipc.ts';
 import { fundingBookHttp } from '../src/fundingbook/http.ts';
+import { fundingBookModule } from '../src/fundingbook/module.ts';
+import type { FundingRankingSnapshot } from '../src/market/funding-ranking-client.ts';
 import { mevHttp } from '../src/mev/http.ts';
-import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../src/module-routes.ts';
+import { mevModule } from '../src/mev/module.ts';
+import { registerModuleHttp, type ModuleJsonReply, type ModuleRequest, type RegisteredModuleHttp } from '../src/module-routes.ts';
 import { monitorHttp, type MonitorHttpViews } from '../src/monitor/http.ts';
+import { monitorModules } from '../src/monitor/module.ts';
+import { DEX_TOKEN_TICK_MS } from '../src/service/dex.ts';
+import { assembleExecutorModules } from '../src/service/executor-modules.ts';
 import { fundingRankingHttp } from '../src/service/funding-ranking.ts';
-import { registerModuleHttp } from '../src/service/module-routes.ts';
+import { closeMonitor, openMonitor } from '../src/service/monitor.ts';
 
-function exchange(modules: ModuleHttp[], method: string, path: string, extras: Partial<Pick<ModuleRequest, 'readJson' | 'signal'>> = {}, readToken = false) {
+function exchange(http: RegisteredModuleHttp, method: string, path: string, extras: Partial<Pick<ModuleRequest, 'readJson' | 'signal'>> = {}, readToken = false) {
   const url = new URL(path, 'http://localhost');
-  const route = registerModuleHttp(modules).match(method, url.pathname);
+  const route = http.match(method, url.pathname);
   assert.ok(route, `${method} ${path}`);
   let guard: (() => ModuleJsonReply | undefined) | undefined;
   const request: ModuleRequest = {
@@ -33,7 +44,7 @@ test('监控静态模块保留禁用、会话 SSE、405 与在途读取版本门
     quote: () => null, candles: () => null,
     perpetual: () => ({ summary: () => ({}), snapshot: () => ({}), streamSse() {}, marketMetrics: async body => body }),
   };
-  const modules = [monitorHttp(monitor), fundingRankingHttp(undefined, monitor)];
+  const modules = registerModuleHttp([monitorHttp(monitor), fundingRankingHttp(undefined, monitor)]);
   const stream = await exchange(modules, 'GET', '/api/monitor/perpetual/stream').reply;
   assert.equal(stream.kind, 'sse');
   assert.deepEqual(await exchange(modules, 'POST', '/api/monitor/perpetual/alerts').reply,
@@ -54,7 +65,7 @@ test('监控静态模块保留禁用、会话 SSE、405 与在途读取版本门
 
 test('资产导入、资金费组合和 MEV 保留原解析边界与业务错误', async () => {
   const asset = { importSource: async (body: unknown) => body } as AssetHttpViews;
-  const modules = [
+  const modules = registerModuleHttp([
     assetHttp(asset),
     fundingBookHttp({
       state: () => ({ enabled: false }), settings: () => ({}), plan: () => ({}), reset: () => ({}), round: id => id,
@@ -65,7 +76,7 @@ test('资产导入、资金费组合和 MEV 保留原解析边界与业务错误
       tokens: async () => ({}), setup: async () => ({}), deploy: async () => ({}), reset: () => ({}), rpc: () => ({}),
       failure: () => assert.fail('JSON 层的拒绝由 HTTP 宿主应答'),
     }),
-  ];
+  ]);
   const imported = { apply: false };
   assert.deepEqual(await exchange(modules, 'POST', '/api/asset/import', {
     async readJson(limit) {
@@ -82,15 +93,112 @@ test('资产导入、资金费组合和 MEV 保留原解析边界与业务错误
 });
 
 test('DEX HTTP 转发保留只读调用限制与设置限额，已发出时让宿主断开连接', async () => {
-  const module = dexHttp({
+  const module = registerModuleHttp([dexHttp({
     async page(request) {
       if (request.method === 'POST') throw new DexOutcomeUnknown('替身断开');
       return { status: 200, body: request };
     },
-  });
-  assert.deepEqual(await exchange([module], 'GET', '/api/varlighter/state', {}, true).reply,
+  })]);
+  assert.deepEqual(await exchange(module, 'GET', '/api/varlighter/state', {}, true).reply,
     { status: 200, body: { method: 'GET', path: 'state', query: [], noFetch: true } });
-  assert.deepEqual(await exchange([module], 'POST', '/api/varlighter/settings', {
+  assert.deepEqual(await exchange(module, 'POST', '/api/varlighter/settings', {
     async readJson(limit) { assert.deepEqual(limit, { maxBytes: 64 * 1024 }); return {}; },
   }).reply, { kind: 'disconnect' });
+});
+
+test('未配置的模块保留旧入口，监控清单按同一个修订号切换排行与页面范围', async t => {
+  let reads = 0;
+  const snapshot: FundingRankingSnapshot = {
+    schemaVersion: 1, status: 'connecting', generatedAt: 1,
+    coverage: { venues: 0, onlineVenues: 0, contracts: 0, eligible: 0, missing: 0, stale: 0 }, rows: [],
+  };
+  const readFundingRanking = async () => { reads++; return snapshot; };
+  const ranking = '/api/monitor/perpetual/funding-ranking';
+  const disabled = assembleExecutorModules({
+    ...monitorModules(null, readFundingRanking), asset: assetModule(null), dex: dexModule(undefined),
+  });
+  assert.deepEqual(disabled.shell(), { modules: { asset: false, varlighter: false }, monitor: null });
+  assert.deepEqual(await exchange(disabled.http, 'GET', ranking).reply, { status: 404, body: { code: 'not_found', message: '不存在' } });
+  assert.deepEqual(await exchange(disabled.http, 'GET', '/api/asset/state').reply,
+    { status: 404, body: { code: 'not_found', message: '本服务没有配置资产账本' } });
+  assert.deepEqual(await exchange(disabled.http, 'GET', '/api/varlighter/state').reply,
+    { status: 404, body: { code: 'not_found', message: '本服务没有开启 Var/Lighter 价差模块' } });
+  assert.equal(reads, 0);
+
+  const dir = mkdtempSync(join(tmpdir(), 'tp-market-manifest-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const monitor = openMonitor({ perpetual: {} }, dir, {
+    fetchImpl: async () => assert.fail('静态装配不发出外部请求'),
+    log() {}, env: {},
+  });
+  try {
+    const bound = assembleExecutorModules(monitorModules(monitor, readFundingRanking));
+    assert.deepEqual(bound.shell().monitor, { perpetual: { enabled: true, revision: 0 } });
+    const beforePause = exchange(bound.http, 'GET', ranking);
+    assert.deepEqual(await beforePause.reply, { status: 200, body: snapshot });
+    assert.equal(beforePause.guard(), undefined);
+    monitor.control.update('perpetual', { enabled: false, revision: 0 });
+    assert.deepEqual(bound.shell().monitor, { perpetual: { enabled: false, revision: 1 } });
+    const paused = await exchange(bound.http, 'GET', ranking).reply;
+    assert.ok(!paused.kind && paused.status === 423);
+    assert.equal(beforePause.guard()?.status, 423);
+    assert.equal(reads, 1);
+    monitor.control.update('perpetual', { enabled: true, revision: 1 });
+    assert.deepEqual(bound.shell().monitor, { perpetual: { enabled: true, revision: 2 } });
+    assert.equal(beforePause.guard()?.status, 409);
+    assert.deepEqual(await exchange(bound.http, 'GET', ranking).reply, { status: 200, body: snapshot });
+    assert.equal(reads, 2);
+  } finally { closeMonitor(monitor); }
+});
+
+test('业务清单同时暴露原页面与后台生命周期，DEX 在巡检循环退出后释放连接', { timeout: 5_000 }, async () => {
+  const calls: string[] = [];
+  let stopped = false;
+  let reachedPause!: () => void;
+  const paused = new Promise<void>(resolve => { reachedPause = resolve; });
+  let finishPause!: () => void;
+  const waiting = new Promise<void>(resolve => { finishPause = resolve; });
+  const context = {
+    stopped: () => stopped,
+    pause(ms: number) {
+      assert.equal(ms, DEX_TOKEN_TICK_MS);
+      reachedPause();
+      return waiting;
+    },
+    notReady: () => null,
+  };
+  const bound = assembleExecutorModules({
+    dex: dexModule({
+      forward: { page: async () => ({ status: 200, body: { ok: true } }) },
+      async tick() { calls.push('DEX 续租'); },
+      close() { calls.push('DEX 关连接'); },
+    }),
+    mev: mevModule({
+      views: {
+        state: () => ({}), start: async () => ({}), settings: () => ({}), stop: () => ({}),
+        tokens: async () => ({}), setup: async () => ({}), deploy: async () => ({}), reset: () => ({}), rpc: () => ({}),
+        failure: () => assert.fail('没有 MEV 请求'),
+      },
+      async loop(received) { assert.equal(received, context); calls.push('MEV 循环'); },
+      shutdown() { calls.push('MEV 停机'); },
+    }),
+    fundingbook: fundingBookModule({
+      views: {
+        state: () => ({ enabled: false }), settings: () => ({}), plan: () => ({}), reset: () => ({}), round: () => null,
+        failure: () => assert.fail('未产生资金费组合错误'),
+      },
+      async loop(received) { assert.equal(received, context); calls.push('资金费组合循环'); },
+      shutdown() { calls.push('资金费组合停机'); },
+    }),
+  });
+  assert.deepEqual(bound.shell().modules, { varlighter: true, mev: true, fundingbook: true });
+  assert.deepEqual(await exchange(bound.http, 'GET', '/api/fundingbook/state').reply, { status: 200, body: { enabled: false } });
+  const running = bound.run(context);
+  await paused;
+  assert.deepEqual(calls, ['DEX 续租', 'MEV 循环', '资金费组合循环']);
+  stopped = true;
+  bound.beginStop();
+  finishPause();
+  await Promise.all(running);
+  assert.deepEqual(calls.slice(3), ['MEV 停机', '资金费组合停机', 'DEX 关连接']);
 });

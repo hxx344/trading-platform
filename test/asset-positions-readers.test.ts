@@ -22,6 +22,8 @@ function mock(handler: (url: URL, init: RequestInit) => unknown): typeof fetch {
 }
 const linearPosition = (positionAmt = '1.000000000000000001', positionSide = 'BOTH') => ({ symbol: 'BTCUSDT', positionAmt, positionSide, entryPrice: '90000.123456789012345678', markPrice: '95000', notional: '95000', unRealizedProfit: '-1.000000000000000001', updateTime: at });
 const linearMetadata = { symbols: [{ symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT', marginAsset: 'USDT' }] };
+const optionPosition = { symbol: 'BTC-261225-70000-C', side: 'SHORT', quantity: '-0.125000000001', entryPrice: '1000',
+  markPrice: '1050.0138', markValue: '131.2517', unrealizedPNL: '-6.251725000001', quoteAsset: 'USDT', time: at };
 
 test('Binance UM and PM UM preserve precision, both hedge legs, fixed GET signature and explicit empty positions', async () => {
   for (const scope of ['um', 'pm-um'] as const) {
@@ -56,6 +58,43 @@ test('Binance CM and PM CM preserve contract counts, face size, and coin P&L wit
     }), undefined, scope);
     assert.equal(result.quantity, '7'); assert.equal(result.contractSize, '100'); assert.equal(result.notional, '700');
     assert.equal(result.quantityUnit, '张（USD/张）'); assert.equal(result.notionalCurrency, 'USD'); assert.equal(result.pnlCurrency, 'BTC');
+  }
+});
+
+test('Binance Options uses the signed EAPI GET and preserves native quantities, currencies and unrealized P&L', async () => {
+  const calls: string[] = [];
+  const [short, long] = await readBinancePositions(c, mock((url, init) => {
+    calls.push(url.origin + url.pathname);
+    if (url.pathname.endsWith('/apiRestrictions')) return permissions();
+    assert.equal(new Headers(init.headers).get('X-MBX-APIKEY'), c.apiKey);
+    const query = new URLSearchParams(url.search), signature = query.get('signature');
+    query.delete('signature');
+    assert.equal(signature, createHmac('sha256', c.apiSecret).update(query.toString()).digest('hex'));
+    assert.equal(query.has('symbol'), false, 'sample every option position in one request');
+    return [optionPosition, { ...optionPosition, symbol: 'ETH-261225-3200-P', side: 'LONG', quantity: '2.5', unrealizedPNL: '14.2', quoteAsset: 'USDC' },
+      { ...optionPosition, quantity: '0' }];
+  }), undefined, 'options');
+  assert.deepEqual(calls, ['https://api.binance.com/sapi/v1/account/apiRestrictions', 'https://eapi.binance.com/eapi/v1/position']);
+  assert.deepEqual([short.symbol, short.side, short.quantity, short.quantityUnit, short.unrealizedPnl, short.pnlCurrency, short.sourceUpdatedAt],
+    [optionPosition.symbol, 'short', '0.125000000001', 'contracts', optionPosition.unrealizedPNL, 'USDT', new Date(at).toISOString()]);
+  assert.deepEqual([long.symbol, long.side, long.quantity, long.unrealizedPnl, long.pnlCurrency], ['ETH-261225-3200-P', 'long', '2.5', '14.2', 'USDC']);
+  assert.deepEqual(await readBinancePositions(c, mock(url => url.pathname.endsWith('/apiRestrictions') ? permissions() : []), undefined, 'options'), []);
+});
+
+test('Binance Options rejects incomplete reads and checks whether product denial revokes the key', async () => {
+  for (const payload of [{}, [optionPosition, optionPosition], [{ ...optionPosition, side: 'LONG' }], [{ ...optionPosition, quoteAsset: undefined }],
+    [{ ...optionPosition, unrealizedPNL: 'NaN' }]]) {
+    await assert.rejects(readBinancePositions(c, mock(url => url.pathname.endsWith('/apiRestrictions') ? permissions() : payload), undefined, 'options'), /仓位数据/);
+  }
+  for (const revoked of [false, true]) {
+    let checks = 0;
+    const fetcher: typeof fetch = async input => {
+      if (new URL(String(input)).pathname === '/eapi/v1/position') return Response.json({ code: -2015, msg: 'not allowed' }, { status: 401 });
+      return Response.json({ ...permissions(), enableVanillaOptions: ++checks > 1 && revoked });
+    };
+    await assert.rejects(readBinancePositions(c, fetcher, undefined, 'options'), error => error instanceof Error &&
+      (error instanceof PositionsPermissionError) === revoked && !error.message.includes('not allowed'));
+    assert.equal(checks, 2);
   }
 });
 
@@ -383,6 +422,7 @@ test('read allowlists and sanitized transport errors prevent writes, redirects, 
   for (const exchange of ['binance', 'bybit', 'okx'] as const) {
     await assert.rejects(positionsGet(exchange, { ...okx, region: 'global' }, '/order', new URLSearchParams(), mock(() => assert.fail('network must not run'))), /只读/);
   }
+  await assert.rejects(positionsGet('binance', c, '/eapi/v1/order', new URLSearchParams(), mock(() => assert.fail('network must not run'))), /只读/);
   const secretFailure = (async () => { throw new Error('https://upstream?signature=PRIVATE ' + c.apiSecret); }) as typeof fetch;
   await assert.rejects(readBinancePositions(c, secretFailure), error => error instanceof Error && !error.message.includes('PRIVATE') && !error.message.includes(c.apiSecret));
   const redirect = (async () => new Response('', { status: 302, headers: { Location: 'https://evil.invalid' } })) as typeof fetch;
@@ -399,7 +439,7 @@ const refused = async (read: (fetcher: typeof fetch) => Promise<unknown>, answer
 };
 
 test('Binance refuses every write permission and a missing read permission before reading positions', async () => {
-  for (const scope of ['um', 'pm-um'] as const) {
+  for (const scope of ['um', 'pm-um', 'options'] as const) {
     for (const key of writes) await refused(f => readBinancePositions(c, f, undefined, scope), () => ({ ...permissions(), [key]: true }), `${scope} ${key}`);
     for (const key of writes) await refused(f => readBinancePositions(c, f, undefined, scope), () => { const value: Record<string, unknown> = permissions(); delete value[key]; return value; }, `${scope} ${key} missing`);
     for (const key of ['enableFixApiTrade', 'enablePortfolioMarginTrading']) await refused(f => readBinancePositions(c, f, undefined, scope), () => ({ ...permissions(), [key]: true }), `${scope} ${key}`);

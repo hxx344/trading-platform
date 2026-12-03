@@ -1,6 +1,7 @@
 // Adapted from project_aggregation modules/asset/lib/daily-positions.ts at 0014655.
 import type { Position, PositionCycle } from './positions-types.ts';
 import type { QuoteEvidence } from './types.ts';
+import { BINANCE_OPTIONS_SCOPE } from './positions-catalog.ts';
 
 /** Positions as cached when a daily snapshot was written; balances and holdings share that moment. */
 export type SnapshotCycle = Pick<PositionCycle, 'status' | 'since' | 'realizedPnl' | 'fees' | 'funding' | 'net' | 'currency' | 'updatedAt'>;
@@ -16,19 +17,21 @@ export const COMBOS: { id: ComboId; label: string; bases: string[] }[] = [
   { id: 'anthropic', label: 'ANT 套利', bases: ['ANTHROPIC', 'ANT'] },
 ];
 export type PositionChange = {
-  key: string; account: string; symbol: string; side: Position['side']; combo: ComboId | null;
+  key: string; account: string; symbol: string; side: Position['side']; group: GroupId;
   previousQuantity: string | null; quantity: string | null; quantityUnit: string;
   /** Native PnL currency; `change` is converted to USD. */
   currency: string | null; unrealizedChange: number | null; cashFlowChange: number | null; change: number | null;
   /** Funding, fees and realized PnL are missing from `change`, or the whole change is unknown. */
   partial: boolean; note: string | null;
 };
-export type GroupId = ComboId | 'other';
-/** `change` sums known contributions only and is null when nothing is known; `complete` also requires every scope read live at both snapshots. */
+export type GroupId = ComboId | 'binance-options' | 'other';
+/** `change` sums known contributions and is null when nothing is known. `complete` also requires live coverage of the relevant scopes. */
 export type GroupImpact = { id: GroupId; label: string; change: number | null; complete: boolean; legs: number };
 /** `groups` is empty until two captures can be compared; `recorded` says the current snapshot holds any scope. */
 export type PositionAnalysis = { compared: boolean; recorded: boolean; capturedAt: string; previousCapturedAt: string | null; groups: GroupImpact[] };
-export const POSITION_GROUPS: ReadonlyArray<{ id: GroupId; label: string }> = [...COMBOS.map(({ id, label }) => ({ id, label })), { id: 'other', label: '其他持仓' }];
+export const POSITION_GROUPS: ReadonlyArray<{ id: GroupId; label: string }> = [
+  ...COMBOS.map(({ id, label }) => ({ id, label })), { id: 'binance-options', label: '币安期权' }, { id: 'other', label: '其他持仓' },
+];
 type BalanceRow = { mode?: string; value: number | null; details?: { coin: string; value: number; price: number }[]; quote?: QuoteEvidence };
 
 const CENT = 0.005;
@@ -95,6 +98,7 @@ function usdRate(currency: string | null, rows: BalanceRow[], exchange: string, 
   return null;
 }
 const scopeKey = (scope: Pick<SnapshotScope, 'exchange' | 'account' | 'generation' | 'scope'>) => JSON.stringify([scope.exchange, scope.account, scope.generation, scope.scope]);
+const isBinanceOptions = (scope: SnapshotScope) => scope.exchange === 'binance' && scope.scope === BINANCE_OPTIONS_SCOPE;
 const knownSum = (values: (number | null)[]) => values.some(value => value !== null) ? cents(values.reduce<number>((sum, value) => sum + (value ?? 0), 0)) : null;
 
 const lagging = (cycle: SnapshotCycle, at: string) => !cycle.updatedAt || Date.parse(at) - Date.parse(cycle.updatedAt) > CYCLE_MAX_LAG;
@@ -112,7 +116,8 @@ function cashFlow(previous: SnapshotPosition | undefined, current: SnapshotPosit
 
 function positionChange(previous: SnapshotPosition | undefined, current: SnapshotPosition | undefined, at: { usable: boolean; previous: string | null; current: string }, rate: (currency: string | null) => number | null, scope: SnapshotScope, key: string): PositionChange {
   const held = current ?? previous!, { usable, previous: previousAt } = at;
-  const base = { key, account: scope.accountName, symbol: held.symbol, side: held.side, combo: comboOf(held, scope.exchange), previousQuantity: previous?.quantity ?? null, quantity: current?.quantity ?? null,
+  const group: GroupId = isBinanceOptions(scope) ? 'binance-options' : comboOf(held, scope.exchange) ?? 'other';
+  const base = { key, account: scope.accountName, symbol: held.symbol, side: held.side, group, previousQuantity: previous?.quantity ?? null, quantity: current?.quantity ?? null,
     quantityUnit: held.quantityUnit, currency: held.pnlCurrency };
   const unknown = (note: string): PositionChange => ({ ...base, unrealizedChange: null, cashFlowChange: null, change: null, partial: true, note });
   if (!usable || previousAt === null) return unknown(previousAt === null ? '前一份快照未记录持仓' : '持仓未在两份快照中同时有效读取');
@@ -129,18 +134,20 @@ function positionChange(previous: SnapshotPosition | undefined, current: Snapsho
 }
 
 type CompareInput = { previous: PositionsCapture | null | undefined; current: PositionsCapture; rows: BalanceRow[] };
-/** Per-position changes. `readable` is false when any scope was not read live at both captures, so an empty group may still hide holdings. */
-export function comparePositions(input: CompareInput): { positions: PositionChange[]; readable: boolean } {
+/** Per-position changes and live coverage for the ordinary groups and Binance Options. */
+export function comparePositions(input: CompareInput): { positions: PositionChange[]; readable: boolean; optionsReadable: boolean } {
   const { previous, current } = input;
   const before = new Map((previous?.scopes ?? []).map(scope => [scopeKey(scope), scope]));
   const after = new Map(current.scopes.map(scope => [scopeKey(scope), scope]));
   const positions: PositionChange[] = [];
-  // Older captures omitted unread scopes. Use their known legs, but require explicit coverage to prove a group is empty.
-  let readable = previous?.scopeCoverage === 'configured' && current.scopeCoverage === 'configured' && before.size > 0 && after.size > 0;
+  // Older captures omitted unread scopes. Explicit coverage and at least one comparable scope are needed to prove an empty group.
+  const covered = previous?.scopeCoverage === 'configured' && current.scopeCoverage === 'configured';
+  const coverage: { holdings: boolean | null; options: boolean | null } = { holdings: null, options: null };
   for (const key of new Set([...after.keys(), ...before.keys()])) {
     const old = before.get(key), next = after.get(key), scope = next ?? old!;
     const usable = old?.status === 'live' && next?.status === 'live' && Date.parse(next.fetchedAt) > Date.parse(old.fetchedAt);
-    if (!usable) readable = false;
+    const scopeType = isBinanceOptions(scope) ? 'options' : 'holdings';
+    coverage[scopeType] = (coverage[scopeType] ?? covered) && usable;
     const oldPositions = new Map((old?.positions ?? []).map(item => [item.id, item]));
     const nextPositions = new Map((next?.positions ?? []).map(item => [item.id, item]));
     for (const id of new Set([...nextPositions.keys(), ...oldPositions.keys()])) {
@@ -148,19 +155,19 @@ export function comparePositions(input: CompareInput): { positions: PositionChan
         currency => usdRate(currency, input.rows, scope.exchange, next?.fetchedAt ?? current.capturedAt), scope, JSON.stringify([key, id])));
     }
   }
-  return { positions, readable };
+  return { positions, readable: coverage.holdings === true, optionsReadable: coverage.options === true };
 }
 
-/** Arbitrage legs by underlying, and all other holdings as one total. Unknown stays unknown, never zero. */
+/** Arbitrage legs by underlying, Binance Options, and the remaining holdings. */
 export function analyzePositions(input: Omit<CompareInput, 'current'> & { current: PositionsCapture | null | undefined }): PositionAnalysis | null {
   const { previous, current } = input;
   if (!current) return null;
-  const { positions, readable } = comparePositions({ ...input, current });
+  const { positions, readable, optionsReadable } = comparePositions({ ...input, current });
   const groups = !previous ? [] : POSITION_GROUPS.map(group => {
-    const legs = positions.filter(item => (item.combo ?? 'other') === group.id);
-    // No legs only proves "no holdings" when every scope was read live at both captures.
-    const change = legs.length ? knownSum(legs.map(item => item.change)) : readable ? 0 : null;
-    return { ...group, change, complete: readable && legs.every(item => item.change !== null && !item.partial), legs: legs.length };
+    const legs = positions.filter(item => item.group === group.id);
+    const covered = group.id === 'binance-options' ? optionsReadable : readable;
+    const change = legs.length ? knownSum(legs.map(item => item.change)) : covered ? 0 : null;
+    return { ...group, change, complete: covered && legs.every(item => item.change !== null && !item.partial), legs: legs.length };
   });
   return { compared: !!previous, recorded: current.scopes.length > 0, capturedAt: current.capturedAt, previousCapturedAt: previous?.capturedAt ?? null, groups };
 }

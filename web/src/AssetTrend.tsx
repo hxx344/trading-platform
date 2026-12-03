@@ -172,7 +172,7 @@ function DailyChanges({ version, writer, onExpired }: { version: string; writer:
     <div className="performance-monthly-body">
       {open ? <CashFlows version={version} writer={writer} onExpired={onExpired} /> : null}
       <p className="performance-note">逐日对比上一份已有快照，缺失日期不补造。来源为各资产行估值变化，展开可看交易所按账户、币种的分项；出金单列并加回，与“剔除出金影响”口径一致。入金未剔除，资产变化不等于投资收益。</p>
-      <p className="performance-note">持仓影响按资产已接入的合约分组，Hyperliquid 覆盖 xyz 和 io。金额以 USD 显示，含浮盈亏变化和可比的已实现盈亏、手续费及资金费。“部分”表示只统计了能核对的金额，“—”表示缺少可比数据。</p>
+      <p className="performance-note">持仓影响按合约分组，以 USD 显示。币安期权仅计快照之间的浮盈亏变化，Hyperliquid 覆盖 xyz 和 io。其他已核实的盈亏、手续费和资金费按可比记录计入。“部分”表示只统计了能核对的金额，“—”表示缺少可比数据。</p>
       {open && failure ? <p className="error-text" role="alert">{failure}{report ? '，当前显示上次读取结果' : null} <button type="button" className="text-button" disabled={loading || status === 'offline'} onClick={() => void refresh()}>{loading ? '正在重试' : '重试'}</button></p> : null}
       {!report ? (loading && !failure ? <p className="help" role="status">读取每日波动…</p> : null)
         : !days.length ? <p className="help">近 {DAILY_CHANGE_DAYS} 天不足两份快照，暂无逐日变化。</p>

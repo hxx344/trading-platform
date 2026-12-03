@@ -1,12 +1,13 @@
-// Copied from project_aggregation modules/asset/lib/positions-catalog.ts at 7745181 (same as 0014655), unchanged.
+// Adapted from project_aggregation modules/asset/lib/positions-catalog.ts at 7745181 (same as 0014655).
 export type PositionsExchangeId = 'binance' | 'bybit' | 'okx' | 'aster' | 'variational' | 'rh-lighter' | 'hyperliquid';
 export type ScopeDefinition = { id: string; label: string; unsupported?: string; accountMode?: 'classic' | 'portfolio' };
+export const BINANCE_OPTIONS_SCOPE = 'options';
 export const POSITIONS_CATALOG: { id: PositionsExchangeId; name: string; scopes: ScopeDefinition[] }[] = [
   { id: 'binance', name: 'Binance', scopes: [
     { id: 'um', label: '普通 USDⓈ-M 合约', accountMode: 'classic' }, { id: 'pm-um', label: 'Portfolio Margin · USDⓈ-M', accountMode: 'portfolio' },
     { id: 'cm', label: '普通 COIN-M 合约（张数）', accountMode: 'classic' },
     { id: 'pm-cm', label: 'Portfolio Margin · COIN-M（张数）', accountMode: 'portfolio' },
-    { id: 'options', label: '期权', unsupported: '暂未接入 Binance 期权' },
+    { id: BINANCE_OPTIONS_SCOPE, label: '期权' },
   ] },
   { id: 'bybit', name: 'Bybit', scopes: [
     { id: 'linear-usdt', label: 'USDT 线性合约' }, { id: 'linear-usdc', label: 'USDC 线性合约' },

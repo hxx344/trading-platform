@@ -317,7 +317,9 @@ test('holdings split into crude-oil, SK hynix, ANT and other totals in USD at th
   ] }).days;
   const positions = day.positions!;
   assert.equal(positions.compared, true);
-  assert.deepEqual(positions.groups.map(item => [item.id, item.label]), [['oil', '原油套利'], ['hynix', '海力士套利'], ['anthropic', 'ANT 套利'], ['other', '其他持仓']]);
+  assert.deepEqual(positions.groups.map(item => [item.id, item.label]), [
+    ['oil', '原油套利'], ['hynix', '海力士套利'], ['anthropic', 'ANT 套利'], ['binance-options', '币安期权'], ['other', '其他持仓'],
+  ]);
   const oil = group(positions, 'oil'), hynix = group(positions, 'hynix'), other = group(positions, 'other');
   assert.ok(Math.abs(oil.change! - 2.5 * 0.999) < 1e-9); assert.equal(oil.complete, true); assert.equal(oil.legs, 2);
   assert.ok(Math.abs(hynix.change! - 1.7 * 0.999) < 1e-9, 'opened after the previous capture counts its whole cycle; the closed leg is unknown');
@@ -326,7 +328,42 @@ test('holdings split into crude-oil, SK hynix, ANT and other totals in USD at th
   assert.equal(other.complete, true); assert.equal(other.legs, 2);
   const by = (symbol: string) => legs(previous, current).positions.find(item => item.symbol === symbol)!;
   assert.equal(by('SKHYUSDT').change, null); assert.equal(by('SKHYUSDT').note, '已平仓，平仓盈亏未单独统计');
-  assert.equal(by('CLOUDUSDT').combo, null);
+  assert.equal(by('CLOUDUSDT').group, 'other');
+});
+
+test('Binance Options attributable coverage is independent of other holdings and missing samples stay unknown', () => {
+  const beforeAt = '2026-10-21T15:00:00.000Z', afterAt = '2026-10-22T15:00:00.000Z';
+  const option = leg('BTC-261225-70000-C', 'short', '1', '-10', null);
+  const previous = capture(beforeAt, []), current = capture(afterAt, []);
+  const oldScope = { ...previous.scopes[0], scope: 'options', positions: [option] };
+  const nextScope = { ...current.scopes[0], scope: 'options', positions: [{ ...option, unrealizedPnl: '10' }] };
+  const days = (before: PositionsCapture, after: PositionsCapture, details = [usdt(1050, 0.98)]) => calculateDailyChanges({ ...base, snapshots: [
+    snap('2026-10-21', [binance(1000)], { positions: before }), snap('2026-10-22', [binance(1050, details)], { positions: after }),
+  ] }).days[0];
+  const before = { ...previous, scopes: [...previous.scopes, oldScope] };
+  const after = { ...current, scopes: [...current.scopes, nextScope] };
+  const comparable = days(before, after);
+  assert.deepEqual(group(comparable.positions!, 'binance-options'), { id: 'binance-options', label: '币安期权', change: 19.6, complete: false, legs: 1 });
+  assert.equal(group(comparable.positions!, 'other').change, 0);
+  assert.equal(comparable.change, 50);
+  assert.equal(comparable.attribution.knownPositionChange, 19.6);
+  assert.equal(comparable.attribution.unexplained, 30.4);
+
+  const staleFutures = days(before, { ...after, scopes: [{ ...current.scopes[0], status: 'stale' }, nextScope] }).positions!;
+  assert.equal(group(staleFutures, 'binance-options').change, 19.6);
+  assert.equal(group(staleFutures, 'other').change, null);
+  const invalidScopes: PositionsCapture['scopes'] = [
+    { ...nextScope, status: 'stale' }, { ...nextScope, generation: 'replaced' }, { ...nextScope, fetchedAt: beforeAt }, { ...nextScope, positions: [] },
+  ];
+  const uncomparable = [days(previous, after), ...invalidScopes.map(scope => days(before, { ...current, scopes: [...current.scopes, scope] }))];
+  for (const { positions } of uncomparable) {
+    assert.equal(group(positions!, 'binance-options').change, null);
+    assert.equal(group(positions!, 'other').complete, true);
+  }
+  const flat = days({ ...previous, scopes: [...previous.scopes, { ...oldScope, positions: [] }] },
+    { ...current, scopes: [...current.scopes, { ...nextScope, positions: [] }] }).positions!;
+  assert.deepEqual([group(flat, 'binance-options').change, group(flat, 'binance-options').complete], [0, true]);
+  assert.equal(group(days(before, after, []).positions!, 'binance-options').change, null);
 });
 
 test('stale scopes, first captures, new cycles and missing prices stay unknown or partial', () => {
@@ -374,7 +411,8 @@ test('unknown holdings never become zero: cold caches and replaced credentials',
     snap('2026-10-21', [binance(1000)], { positions: previous }), snap('2026-10-22', [binance(1010)], { positions: current }),
   ] }).days[0].positions!;
   const emptyLive = day(capture('2026-10-21T15:00:00.000Z', []), capture('2026-10-22T15:00:00.000Z', []));
-  assert.ok(emptyLive.groups.every(item => item.change === 0 && item.complete), 'live scopes without holdings are zero');
+  assert.ok(emptyLive.groups.filter(item => item.id !== 'binance-options').every(item => item.change === 0 && item.complete), 'live scopes without holdings are zero');
+  assert.equal(group(emptyLive, 'binance-options').change, null, 'a legacy futures-only capture provides no options coverage');
   const cold = day({ capturedAt: '2026-10-21T15:00:00.000Z', scopes: [] }, { capturedAt: '2026-10-22T15:00:00.000Z', scopes: [] });
   assert.ok(cold.groups.every(item => item.change === null && !item.complete), 'a cold cache proves nothing');
   assert.equal(cold.recorded, false);

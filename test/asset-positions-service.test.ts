@@ -187,12 +187,13 @@ test('GET returns loading promptly, single-flights within TTL and marks only suc
   const service = createPositionsService({ now: () => clock, read: async () => { reads++; return pending.promise; } });
   const initial = await service.read(() => f.database, f.unseal);
   assert.equal(scope(initial).status, 'loading'); assert.equal(scope(initial).refreshing, true); assert.equal(scope(initial).fetchedAt, null);
-  assert.equal(scope(initial, 'binance', 'default', 'options').status, 'unsupported');
-  await flush(); await service.read(() => f.database, f.unseal); assert.equal(reads, 3, 'global cap includes queued fourth Binance scope');
-  pending.resolve([]); await service.idle(); assert.equal(reads, 4);
+  assert.equal(scope(initial, 'binance', 'default', 'options').status, 'loading');
+  await flush(); await service.read(() => f.database, f.unseal); assert.equal(reads, 3, 'remaining Binance scopes wait for the global cap');
+  pending.resolve([]); await service.idle(); assert.equal(reads, 5);
   const result = await service.read(() => f.database, f.unseal);
   assert.equal(scope(result).status, 'live'); assert.deepEqual(scope(result).positions, []); assert.equal(scope(result).fetchedAt, new Date(at).toISOString());
-  clock += 4_999; await service.read(() => f.database, f.unseal); assert.equal(reads, 4);
+  assert.equal(scope(result, 'binance', 'default', 'options').status, 'live');
+  clock += 4_999; await service.read(() => f.database, f.unseal); assert.equal(reads, 5);
   assert.equal(JSON.stringify(result).includes('synthetic-secret'), false);
 });
 
@@ -329,7 +330,7 @@ test('Binance hides and stops polling the account mode that fails while the othe
     assert.deepEqual(ids(settled), ids(first).filter(id => !restricted.includes(id)));
     assert.equal(scope(settled, 'binance', 'default', working[0]).positions.length, 1);
     clock += 30_000; reads.length = 0; await service.read(() => f.database, f.unseal); await service.idle();
-    assert.deepEqual(reads.sort(), [...working].sort(), 'hidden mode is not polled');
+    assert.deepEqual(reads.sort(), [...working, 'options'].sort(), 'options are polled with either account mode');
     broken = true; clock += 30_000; await service.read(() => f.database, f.unseal); await service.idle();
     const failed = await service.read(() => f.database, f.unseal);
     assert.deepEqual(ids(failed), ['um', 'pm-um', 'cm', 'pm-cm', 'options']);
@@ -401,7 +402,7 @@ test('peek returns cached holdings for snapshots without reading, and drops repl
   const um = live.find(item => item.scope === 'um')!;
   assert.equal(um.status, 'live'); assert.equal(um.exchange, 'binance'); assert.equal(um.fetchedAt, new Date(at).toISOString());
   assert.deepEqual(um.positions.map(item => [item.symbol, item.quantity, item.cycle]), [['BTCUSDT', '1.000000000000000001', null]]);
-  assert.equal(live.some(item => item.scope === 'options'), false, 'unsupported scopes are not captured');
+  assert.equal(live.find(item => item.scope === 'options')?.status, 'live');
   clock += 90_000; assert.equal((await service.peek(f.database)).find(item => item.scope === 'um')!.status, 'stale');
   assert.equal(reads, before, 'peek never starts a read');
   await f.save();

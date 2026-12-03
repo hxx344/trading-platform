@@ -347,15 +347,51 @@ test('仅刷新资产即可积累套利仓位快照，缺失的一侧保留部�
   await w.store.sync({});
   const day = (await w.store.dailyChanges()).days[0];
   assert.deepEqual(day.positions?.groups.map(({ id, change, legs }) => [id, change, legs]), [
-    ['oil', 5, 1], ['hynix', -2, 2], ['anthropic', 6, 3], ['other', 0, 0],
+    ['oil', 5, 1], ['hynix', -2, 2], ['anthropic', 6, 3], ['binance-options', 0, 0], ['other', 0, 0],
   ]);
   assert.equal(day.change, 0, '持仓贡献与资产余额口径分开');
   w.clock.at += 86_400_000; sourceAt = w.clock.at; failed = true;
   await w.store.sync({});
   const incomplete = (await w.store.dailyChanges()).days[0];
   assert.deepEqual(incomplete.positions?.groups.map(({ id, change, complete }) => [id, change, complete]), [
-    ['oil', 0, false], ['hynix', null, false], ['anthropic', 0, false], ['other', null, false],
+    ['oil', 0, false], ['hynix', null, false], ['anthropic', 0, false], ['binance-options', 0, true], ['other', null, false],
   ]);
+});
+
+test('资产同步通过币安期权接口写入每日快照，读取失败时仍可比较其他仓位', async t => {
+  const symbol = 'BTC-261225-70000-C', price = 0.875;
+  let unrealizedPNL = '-10', balance = 200, optionsDenied = false;
+  const fetch: typeof globalThis.fetch = async input => {
+    const { pathname } = new URL(String(input));
+    if (pathname.endsWith('/apiRestrictions')) return Response.json({ enableReading: true, enableWithdrawals: false, enableInternalTransfer: false,
+      enableMargin: false, enableFutures: false, permitsUniversalTransfer: false, enableVanillaOptions: false, enableSpotAndMarginTrading: false });
+    if (pathname.endsWith('/positionRisk')) return Response.json([]);
+    assert.equal(pathname, '/eapi/v1/position');
+    return optionsDenied ? Response.json({ code: -2015 }, { status: 401 })
+      : Response.json([{ symbol, side: 'SHORT', quantity: '-1', unrealizedPNL, quoteAsset: 'USDT' }]);
+  };
+  const w = world(t, { fetch, sources: { ...sources,
+    async quotes() { return { VIRTUAL: { price: 1, at: new Date(NOW).toISOString(), source: '替身' } }; },
+    async syncBinance() { return { total: balance * price, details: [{ coin: 'USDT', account: 'Options', quantity: balance, price, value: balance * price }] }; },
+  } });
+  await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });
+  await w.store.sync({});
+  w.clock.at += 86_400_000;
+  unrealizedPNL = '10'; balance = 240;
+  await w.store.sync({});
+  const snapshot = w.latestDaily().positions as PositionsCapture;
+  const saved = snapshot.scopes.find(scope => scope.exchange === 'binance' && scope.scope === 'options')!;
+  assert.equal(saved.status, 'live');
+  assert.deepEqual(saved.positions.map(held => [held.symbol, held.unrealizedPnl, held.pnlCurrency, held.cycle]), [[symbol, '10', 'USDT', null]]);
+  const [day] = (await w.store.dailyChanges()).days;
+  assert.deepEqual(day.positions?.groups.find(group => group.id === 'binance-options'), { id: 'binance-options', label: '币安期权', change: 17.5, complete: false, legs: 1 });
+  assert.deepEqual([day.change, day.attribution.knownPositionChange, day.attribution.unexplained], [35, 17.5, 17.5]);
+
+  w.clock.at += 86_400_000; optionsDenied = true;
+  await w.store.sync({});
+  const [incomplete] = (await w.store.dailyChanges()).days;
+  assert.equal(incomplete.positions?.groups.find(group => group.id === 'binance-options')?.change, null);
+  assert.equal(incomplete.positions?.groups.find(group => group.id === 'other')?.complete, true);
 });
 
 test('成交：读取写入 fill_cache；换密钥后旧成交作废，断开连接清掉该连接的缓存；海力士与原油各自一行', async t => {

@@ -1,9 +1,8 @@
 // Copied from project_aggregation modules/asset/lib/positions-readers.ts at 7745181 (same as 0014655).
 // Changes: signing and response imports point at src/vendor and ./sources; the Aster signature uses this repository's
 // src/aster/eip712.ts signAsterMessage (the same EIP-712 domain and Message type ethers' signTypedData signs, see
-// ./sources/aster.ts) instead of an ethers Wallet. Hosts, the read-only endpoint allowlist, the permission checks,
-// timeouts, limits, catalogs and messages are unchanged, except that a failed permission check throws the typed
-// PositionsPermissionError (same message) so the fill refresh can stop (A-5 review; the workbench throws a plain Error).
+// ./sources/aster.ts) instead of an ethers Wallet. Permission failures use PositionsPermissionError so the fill
+// refresh can stop. Binance Options adds a fixed read-only EAPI position endpoint.
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { bybitAuthHeaders } from '../vendor/bybit.mjs';
 import { okxAuthHeaders } from '../vendor/okx.mjs';
@@ -14,6 +13,7 @@ import { signAsterMessage } from '../aster/eip712.ts';
 import { readBinanceSignedResponse, readBinanceWallet } from './sources/binance-wallet.ts';
 import type { BinanceCredential, BybitCredential } from './sources/exchanges.ts';
 import { okxAccessDenied, type OkxCredential } from './sources/okx.ts';
+import { BINANCE_OPTIONS_SCOPE } from './positions-catalog.ts';
 import type { Position } from './positions-types.ts';
 import type { Credentials } from './validation.ts';
 import { absolute, bybitReadOnly, decimal, isZero, multiplyDecimals, optionalDecimal, position, positionId, record, rows, text, timestamp, uniquePositions, POSITIONS_FAILED, POSITIONS_INVALID, PositionsPermissionError } from './positions-values.ts';
@@ -24,7 +24,7 @@ type Json = Record<string, unknown>;
 const BYBIT_HOSTS = { global: 'https://api.bybit.com', nl: 'https://api.bybit.nl', tr: 'https://api.bybit-tr.com', kz: 'https://api.bybit.kz', ge: 'https://api.bybitgeorgia.ge', ae: 'https://api.bybit.ae', eu: 'https://api.bybit.eu' };
 const ENDPOINTS = {
   binance: new Set(['/api/v3/account', '/sapi/v1/account/apiRestrictions', '/fapi/v3/positionRisk', '/papi/v1/um/positionRisk', '/fapi/v1/exchangeInfo',
-    '/dapi/v1/positionRisk', '/papi/v1/cm/positionRisk', '/dapi/v1/exchangeInfo',
+    '/dapi/v1/positionRisk', '/papi/v1/cm/positionRisk', '/dapi/v1/exchangeInfo', '/eapi/v1/position',
     '/fapi/v1/userTrades', '/papi/v1/um/userTrades', '/fapi/v1/income', '/papi/v1/um/income']),
   bybit: new Set(['/v5/user/query-api', '/v5/position/list', '/v5/market/instruments-info', '/v5/account/transaction-log']),
   okx: new Set(['/api/v5/account/config', '/api/v5/account/positions', '/api/v5/public/instruments', '/api/v5/trade/fills-history', '/api/v5/account/bills-archive']),
@@ -64,7 +64,7 @@ export async function positionsGet(exchange: 'binance' | 'bybit' | 'okx', creden
   let host: string; let payload: unknown;
   if (exchange === 'binance') {
     host = path.startsWith('/sapi/') || path === '/api/v3/account' ? 'https://api.binance.com' : path.startsWith('/papi/') ? 'https://papi.binance.com'
-      : path.startsWith('/dapi/') ? 'https://dapi.binance.com' : 'https://fapi.binance.com';
+      : path.startsWith('/dapi/') ? 'https://dapi.binance.com' : path === '/eapi/v1/position' ? 'https://eapi.binance.com' : 'https://fapi.binance.com';
     let search = query.toString();
     if (!path.endsWith('/exchangeInfo')) {
       try {
@@ -201,7 +201,7 @@ function normalizeLinear(data: unknown, metadata: unknown): Position[] {
   }));
 }
 
-export type BinanceScope = 'um' | 'pm-um' | 'cm' | 'pm-cm';
+export type BinanceScope = 'um' | 'pm-um' | 'cm' | 'pm-cm' | typeof BINANCE_OPTIONS_SCOPE;
 async function binancePermission(c: BinanceCredential, fetcher: Fetcher, signal?: AbortSignal) {
   try { await readBinanceWallet(c, { kind: 'permissions' }, fetcher, anySignal([signal], 10_000)); }
   catch (error) { if (error instanceof PositionsPermissionError) throw error; throw new Error(POSITIONS_FAILED); }
@@ -224,6 +224,10 @@ export async function verifyAssetPermission(c: Credentials, fetcher: Fetcher, si
 }
 export async function readBinancePositions(c: BinanceCredential, fetcher: Fetcher = fetch, signal?: AbortSignal, scope: BinanceScope = 'um', authorized?: () => void): Promise<Position[]> {
   if (authorized) authorized(); else await binancePermission(c, fetcher, signal);
+  if (scope === BINANCE_OPTIONS_SCOPE) {
+    const data = await positionsGet('binance', c, '/eapi/v1/position', new URLSearchParams(), fetcher, signal);
+    return normalizeBinanceOptions(data);
+  }
   const coinMargined = scope === 'cm' || scope === 'pm-cm', portfolioMargin = scope.startsWith('pm-');
   const path = portfolioMargin ? '/papi/v1/' + (coinMargined ? 'cm' : 'um') + '/positionRisk' : coinMargined ? '/dapi/v1/positionRisk' : '/fapi/v3/positionRisk';
   const data = await positionsGet('binance', c, path, new URLSearchParams(), fetcher, signal);
@@ -234,6 +238,22 @@ export async function readBinancePositions(c: BinanceCredential, fetcher: Fetche
     () => positionsGet('binance', c, catalogPath, new URLSearchParams(), fetcher, signal),
     metadata => coinMargined ? normalizeBinanceInverse(data, metadata) : normalizeLinear(data, metadata));
   return portfolioMargin ? result.map(item => ({ ...item, marginMode: 'portfolio' })) : result;
+}
+
+function normalizeBinanceOptions(data: unknown): Position[] {
+  return uniquePositions(rows(data).flatMap(row => {
+    const quantity = decimal(row.quantity);
+    if (isZero(quantity)) return [];
+    const short = quantity.startsWith('-');
+    if (row.side !== (short ? 'SHORT' : 'LONG')) throw new Error(POSITIONS_INVALID);
+    const symbol = text(row.symbol), currency = text(row.quoteAsset);
+    if (!/^[A-Z0-9]{1,20}$/.test(currency)) throw new Error(POSITIONS_INVALID);
+    const side = short ? 'short' : 'long';
+    return [{ ...position(symbol, side, quantity, 'contracts'), positionSide: side,
+      entryPrice: optionalDecimal(row.entryPrice), markPrice: optionalDecimal(row.markPrice),
+      unrealizedPnl: optionalDecimal(row.unrealizedPNL), priceCurrency: currency, pnlCurrency: currency,
+      sourceUpdatedAt: timestamp(row.time) }];
+  }));
 }
 
 function normalizeBinanceInverse(data: unknown, metadata: unknown): Position[] {

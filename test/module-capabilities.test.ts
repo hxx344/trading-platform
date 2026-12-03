@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bindModuleCapabilities, isModuleCallback, type CapabilityDeclaration } from '../src/module-capabilities.ts';
+import { bindModuleCapabilities, bindOwnedModuleCapabilities, isModuleCallback, type CapabilityDeclaration } from '../src/module-capabilities.ts';
 
 const checks = { call: isModuleCallback, stream: isModuleCallback, close: isModuleCallback };
 const call = () => '公开读';
@@ -25,4 +25,14 @@ test('模块能力拒绝传错的值以及未知声明和绑定', () => {
   assert.throws(() => bindModuleCapabilities('market.books', checks, { call: 'required' }, inherited), /能力绑定无效：call/);
   const hidden = Object.defineProperty({}, 'call', { value: undefined });
   assert.throws(() => bindModuleCapabilities('market.books', checks, hidden, { call }), /声明了未知能力：call/);
+});
+
+test('同形状的模块能力只能绑定到声明的宿主', () => {
+  const declaration = { owner: 'market', capabilities: { call: 'required' } } as const;
+  const bindings = { call };
+  assert.equal(bindOwnedModuleCapabilities('market', 'books', checks, declaration, bindings), bindings);
+  for (const host of ['executor', 'dex'] as const) {
+    assert.throws(() => bindOwnedModuleCapabilities(host, 'books', checks, declaration, bindings),
+      new RegExp('books 归属 market，不能装配到 ' + host));
+  }
 });

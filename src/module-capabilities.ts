@@ -38,3 +38,24 @@ export function bindModuleCapabilities<Key extends string, Bindings extends obje
   }
   return bindings;
 }
+
+export type ModuleHost = 'executor' | 'market' | 'dex';
+
+export type OwnedCapabilityDeclaration<Key extends string> = Readonly<{
+  owner: ModuleHost;
+  capabilities: CapabilityDeclaration<Key>;
+}>;
+
+/** The caller supplies the actual host independently of the module's declaration. */
+export function bindOwnedModuleCapabilities<Key extends string, Bindings extends object>(
+  host: ModuleHost,
+  name: string,
+  checks: CapabilityChecks<Key>,
+  declaration: OwnedCapabilityDeclaration<NoInfer<Key>>,
+  bindings: Bindings,
+): Bindings {
+  if (!Object.hasOwn(declaration, 'owner') || declaration.owner !== host) {
+    throw new Error(`${name} 归属 ${declaration.owner ?? '未声明'}，不能装配到 ${host}`);
+  }
+  return bindModuleCapabilities(name, checks, declaration.capabilities, bindings);
+}

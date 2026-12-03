@@ -1,7 +1,7 @@
 import type { ExecutorModule, ExecutorModuleRegistration, RunContext } from '../executor-module.ts';
 import { bindOwnedModuleCapabilities, isModuleCallback } from '../module-capabilities.ts';
 import type { ShellView } from '../shell-view.ts';
-import { registerModuleHttp, type ModuleHttp } from '../module-routes.ts';
+import { registerModuleHttp, type ModuleHttp, type ModuleHttpContract } from '../module-routes.ts';
 import { MODULE_CONFIG } from './module-config.ts';
 import type { ModuleProbes } from './module-guard.ts';
 import { SWITCH_KEYS, type SwitchKey } from './module-switch.ts';
@@ -80,23 +80,20 @@ export function assembleExecutorModules(manifest: ExecutorModuleManifest, expect
       if (!expectedKeys.includes(key)) throw new Error(`未知的执行模块声明：${key}`);
     }
   }
+  const contracts = new Map<string, ModuleHttpContract>();
   const mounted = entries.map(([key, entry]) => {
     const module = checkRegistration(key, entry);
-    return { key, module, http: entry.declaration.http };
+    const { http } = entry.declaration;
+    if (typeof http === 'object' && 'routeIdentities' in http) contracts.set(http.key, http);
+    return module;
   });
-  const moduleHttp = mounted.flatMap(({ module }) => module.http ? [module.http] : []);
-  const http = registerModuleHttp(moduleHttp);
+  const moduleHttp = mounted.flatMap(module => module.http ? [module.http] : []);
+  const http = registerModuleHttp(moduleHttp, contracts);
   const probes: ModuleProbes = {};
   const switchOwners = new Set<SwitchKey>();
   const shellFlags = new Map<keyof ShellView['modules'], () => boolean | undefined>();
   let monitorShell: (() => ShellView['monitor']) | undefined;
-  for (const { key, module, http } of mounted) {
-    if (typeof http === 'object' && 'requiredRoute' in http) {
-      const { method, path } = http.requiredRoute;
-      if (!module.http?.routes.some(route => route.method === method && route.path === path)) {
-        throw new Error(`模块缺少所需入口：${key} ${method} ${path}`);
-      }
-    }
+  for (const module of mounted) {
     if (module.shell && 'key' in module.shell) {
       const flag = module.shell;
       if (shellFlags.has(flag.key)) throw new Error(`重复的模块页面标志：${flag.key}`);
@@ -124,11 +121,11 @@ export function assembleExecutorModules(manifest: ExecutorModuleManifest, expect
       return { modules: flags, monitor: monitorShell?.() ?? null };
     },
     run(context: RunContext): Promise<void>[] {
-      return mounted.flatMap(({ module }) => module.run?.(context) ?? []);
+      return mounted.flatMap(module => module.run?.(context) ?? []);
     },
     beginStop() {
       const failures: unknown[] = [];
-      for (const { module } of mounted) {
+      for (const module of mounted) {
         try { module.beginStop?.(); } catch (error) { failures.push(error); }
       }
       if (failures.length === 1) throw failures[0];

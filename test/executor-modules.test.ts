@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
+import { UNWIND_DB_FILE } from '../src/aster/unwind-store.ts';
 import { DATABASE_FILES } from '../src/data-dir.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import { tokenDigest, type DexTokenPush } from '../src/dex/protocol.ts';
@@ -20,6 +21,7 @@ import { createExecutorServer } from '../src/http.ts';
 import { createMarketClient } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
 import { readFundingRankingSnapshot } from '../src/market/funding-ranking-client.ts';
+import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
 import { monitorHttp, type MonitorHttpViews } from '../src/monitor/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { runExecutor } from '../src/runtime.ts';
@@ -38,6 +40,8 @@ import { openStore } from '../src/store.ts';
 import type { ShellView } from '../src/shell-view.ts';
 import { createHarness } from './harness.ts';
 import { fakeVarScreener } from './var-screener-fake.ts';
+
+const OPTIONS_STOP_PATH = '/api/options/tasks/0123456789abcdef/stop';
 
 test('执行服务模块装配：期权或 CrossEx 启动失败时仍阻止关闭', () => {
   const modules = assembleExecutorModules({
@@ -461,8 +465,19 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
   const dir = mkdtempSync(join(tmpdir(), 'tp-assembly-retry-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const startService = await loadService('registration-failure');
-  const options = serviceOptions(dir);
+  const service = serviceOptions(dir, {
+    options: { accountId: '123456', limits: { maxRiskUsd: 500, maxMarginUsd: 1_000 } },
+  });
+  const options = {
+    ...service, optionsFetch: service.fetchImpl,
+    secrets: { ...service.secrets, bybitOptions: { apiKey: 'offline-fixture', apiSecret: 'offline-fixture' } },
+  };
+  const mevFile = join(dir, MEV_FILE);
+  const seededMev = openMevStore(mevFile);
+  try { seededMev.writeState('assembly-retry-fixture', 'existing data', 1); }
+  finally { seededMev.close(); }
   const close = DatabaseSync.prototype.close;
+  let failMevClose = false;
   const closed = new Map<string, number>();
   t.mock.method(DatabaseSync.prototype, 'close', function (this: DatabaseSync): void {
     const location = this.location();
@@ -470,10 +485,16 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
     if (!location) return;
     const file = basename(location);
     closed.set(file, (closed.get(file) ?? 0) + 1);
+    if (file === MEV_FILE && failMevClose) {
+      failMevClose = false;
+      throw new Error('MEV 关库替身报错');
+    }
   });
   const assertClosed = (expected: number) => {
     assert.equal(closed.get(DATABASE_FILES.mainnet), expected, '主库关闭次数');
     assert.equal(closed.get(FUNDINGBOOK_FILE), expected, '资金费组合库关闭次数');
+    assert.equal(closed.get(UNWIND_DB_FILE), expected, 'ASTER 拆单库关闭次数');
+    assert.equal(closed.get(MEV_FILE), expected, 'MEV 库关闭次数');
   };
 
   let refused = 0;
@@ -489,10 +510,21 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
     /模块路由处理器无效：options GET \/api\/options\/state/,
     /模块路由方法无效：options/,
     /模块缺少所需入口：options GET \/api\/options\/state/,
+    /模块多出未声明的入口：options GET RegExp .*tasks.*stop/,
   ]) {
-    await assert.rejects(startService(options), expected);
+    failMevClose = refused === 1;
+    await assert.rejects(startService(options).then(async run => {
+      await run.shutdown();
+      await run.done;
+    }), expected);
+    assert.equal(failMevClose, false, 'MEV 清理抛错时仍应保留装配错误并关闭其余库');
     assert.equal(existsSync(join(dir, 'access-url')), false, '失败装配始终早于监听');
     assertClosed(++refused);
+    if (refused === 1) {
+      const moved = mevFile + '.moved';
+      renameSync(mevFile, moved);
+      renameSync(moved, mevFile);
+    }
   }
   const run = await startService(options);
   try {
@@ -500,8 +532,18 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
     const reply = await fetch(new URL('/api/fundingbook/state', link), { headers: { cookie } });
     assert.equal(reply.status, 200);
     assert.equal((await reply.json() as { settings: { enabled: boolean } }).settings.enabled, false);
+    const stop = new URL(OPTIONS_STOP_PATH, link);
+    const headers = { cookie, 'content-type': 'application/json' };
+    assert.equal((await fetch(stop, { headers: { cookie } })).status, 404);
+    assert.equal((await fetch(stop, { method: 'POST', headers, body: '{}' })).status, 403);
+    const posted = await fetch(stop, { method: 'POST', headers: { ...headers, 'x-pa-executor': '1' }, body: '{}' });
+    assert.equal(posted.status, 503);
+    assert.equal((await posted.json() as { code: string }).code, 'options_unavailable');
   } finally { await run.shutdown(); await run.done; }
   assertClosed(refused + 1);
+  const reopenedMev = openMevStore(mevFile);
+  try { assert.equal(reopenedMev.readState('assembly-retry-fixture'), 'existing data'); }
+  finally { reopenedMev.close(); }
 });
 
 test('观察绑定校验失败会关闭主库并等待已启动模块释放账户，同目录可重启', { timeout: 15_000 }, async t => {
@@ -594,6 +636,11 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
         }, expectedKeys);
         const statePath = '/api/options/state';
         const changeStateRoute = field => withRoutes(http.routes.map(route => route.path === statePath ? { ...route, ...field } : route));
+        const changeStopRoute = replace => {
+          const target = http.routes.find(route => route.path instanceof RegExp && route.path.test(${JSON.stringify(OPTIONS_STOP_PATH)}));
+          if (!target) throw new Error('测试找不到期权停单路由');
+          return withRoutes(http.routes.map(route => route === target ? replace(route) : route));
+        };
         switch (attempts++) {
           case 0: return assemble(withoutUnwind, expectedKeys);
           case 1: return assemble({
@@ -609,7 +656,8 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
           case 7: return changeStateRoute({ handle: true });
           case 8: return changeStateRoute({ method: 'go' });
           case 9: return withRoutes(http.routes.filter(route => route.path !== statePath));
-          default: return assemble(manifest, expectedKeys);
+          case 10: return changeStopRoute(route => ({ ...route, method: 'GET' }));
+          default: return changeStopRoute(route => Object.defineProperty({ ...route }, 'handle', { enumerable: false }));
         }
       }`);
   }

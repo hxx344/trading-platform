@@ -77,9 +77,10 @@ test('公开行情的真实 Var 和 EQN 工厂只接收公开读能力', async (
   const groups = assemble(undefined);
   const signal = new AbortController().signal;
   try {
-    for (const name of ['news', 'varScreener']) {
-      assert.deepEqual(await groups[name]!.call(name + '.capability', null, signal), { checked: name, reply: { protocol: 1 } });
-    }
+    assert.deepEqual(await groups.news!.call('news.capability', null, signal), { checked: 'news', reply: { protocol: 1 } });
+    assert.deepEqual(await groups.varScreener!.call('varScreener.capability', null, signal), {
+      checked: 'varScreener', reply: { protocol: 1, active: false },
+    });
   } finally {
     for (const group of new Set(Object.values(groups))) group.close?.();
   }

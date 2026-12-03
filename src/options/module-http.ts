@@ -1,5 +1,5 @@
 import type { TradeRequestResolution, TradeRequestStatusReader } from '../trade-request.ts';
-import type { ModuleHandler, ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { moduleRouteIdentity, type ModuleHandler, type ModuleHttp, type ModuleHttpContract, type ModuleRequest, type ModuleRoute } from '../module-routes.ts';
 
 export interface OptionsHttpViews {
   market(expiry: string | null): unknown;
@@ -18,7 +18,6 @@ export interface OptionsHttpViews {
 }
 
 const prefix = '/api/options/';
-export const OPTIONS_STATE_ROUTE = { method: 'GET', path: `${prefix}state` } as const;
 const stopTask = /^\/api\/options\/tasks\/([0-9a-f]{16})\/stop$/;
 const unavailable = { status: 404, body: { code: 'not_found', message: '本服务没有配置期权模块' } };
 const ok = (body: unknown) => ({ status: 200, body });
@@ -35,27 +34,42 @@ export function optionsTradeRequests(view: OptionsHttpViews | undefined): TradeR
   };
 }
 
+type OptionsRoute = Pick<ModuleRoute, 'method' | 'path'> & {
+  handle(view: OptionsHttpViews, request: ModuleRequest): ReturnType<ModuleHandler>;
+};
+
+const route = (method: OptionsRoute['method'], path: OptionsRoute['path'], handle: OptionsRoute['handle']): OptionsRoute => ({ method, path, handle });
+const routes = [
+  route('GET', `${prefix}market`, (view, { url }) => ok(view.market(url.searchParams.get('expiry')))),
+  route('GET', `${prefix}preview`, (view, { url }) => ok(view.preview(url.searchParams.get('quantity'), url.searchParams.get('mode')))),
+  route('GET', `${prefix}state`, view => ok(view.state())),
+  route('GET', `${prefix}performance`, view => ok(view.performance())),
+  route('POST', `${prefix}plans`, async (view, request) => ok(await view.plan(await request.readJson()))),
+  route('POST', `${prefix}tasks`, async (view, request) => ok(await view.start(await request.readJson(), subject(request)))),
+  route('POST', stopTask, async (view, request) => ok(await view.stop(request.params[0]!, await request.readJson(), subject(request)))),
+  route('POST', `${prefix}auto-open`, async (view, request) => ok(await view.autoOpen(await request.readJson(), subject(request)))),
+  route('GET', `${prefix}rfq`, view => ok(view.rfq())),
+  route('POST', `${prefix}rfq`, async (view, request) => ok(await view.rfqCreate(await request.readJson(), subject(request)))),
+  route('POST', `${prefix}rfq/execute`, async (view, request) => ok(await view.rfqExecute(await request.readJson(), subject(request)))),
+  route('POST', `${prefix}rfq/cancel`, async (view, request) => ok(await view.rfqCancel(await request.readJson(), subject(request)))),
+];
+
+export const OPTIONS_HTTP_CONTRACT: ModuleHttpContract = {
+  key: 'options',
+  routeIdentities: routes.map(({ method, path }) => moduleRouteIdentity(method, path)),
+  fallbackPrefixes: [prefix],
+};
+
 export function optionsHttp(options: OptionsHttpViews | undefined): ModuleHttp {
-  const route = (method: ModuleRoute['method'], path: ModuleRoute['path'], handle: (view: OptionsHttpViews, request: ModuleRequest) => ReturnType<ModuleHandler>): ModuleRoute => ({
-    method, path, handle: request => options ? handle(options, request) : unavailable,
-  });
   return {
-    key: 'options',
+    key: OPTIONS_HTTP_CONTRACT.key,
     enabled: () => options !== undefined,
-    routes: [
-      route('GET', `${prefix}market`, (view, { url }) => ok(view.market(url.searchParams.get('expiry')))),
-      route('GET', `${prefix}preview`, (view, { url }) => ok(view.preview(url.searchParams.get('quantity'), url.searchParams.get('mode')))),
-      route(OPTIONS_STATE_ROUTE.method, OPTIONS_STATE_ROUTE.path, view => ok(view.state())),
-      route('GET', `${prefix}performance`, view => ok(view.performance())),
-      route('POST', `${prefix}plans`, async (view, request) => ok(await view.plan(await request.readJson()))),
-      route('POST', `${prefix}tasks`, async (view, request) => ok(await view.start(await request.readJson(), subject(request)))),
-      route('POST', stopTask, async (view, request) => ok(await view.stop(request.params[0]!, await request.readJson(), subject(request)))),
-      route('POST', `${prefix}auto-open`, async (view, request) => ok(await view.autoOpen(await request.readJson(), subject(request)))),
-      route('GET', `${prefix}rfq`, view => ok(view.rfq())),
-      route('POST', `${prefix}rfq`, async (view, request) => ok(await view.rfqCreate(await request.readJson(), subject(request)))),
-      route('POST', `${prefix}rfq/execute`, async (view, request) => ok(await view.rfqExecute(await request.readJson(), subject(request)))),
-      route('POST', `${prefix}rfq/cancel`, async (view, request) => ok(await view.rfqCancel(await request.readJson(), subject(request)))),
-    ],
-    fallbacks: [{ prefix, handle: () => options ? { status: 404, body: { code: 'not_found', message: '不存在' } } : unavailable }],
+    routes: routes.map(({ method, path, handle }) => ({
+      method, path, handle: request => options ? handle(options, request) : unavailable,
+    })),
+    fallbacks: [{
+      prefix,
+      handle: () => options ? { status: 404, body: { code: 'not_found', message: '不存在' } } : unavailable,
+    }],
   };
 }

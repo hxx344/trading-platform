@@ -1,5 +1,5 @@
 import type { CapabilityPresence, ModuleHost } from './module-capabilities.ts';
-import type { ModuleHttp, ModuleRoute } from './module-routes.ts';
+import type { ModuleHttp, ModuleHttpContract } from './module-routes.ts';
 import type { ShellView } from './shell-view.ts';
 import type { ModuleConfigKey } from './service/module-config.ts';
 import type { SwitchKey } from './service/module-switch.ts';
@@ -33,7 +33,7 @@ export interface ExecutorModuleDeclaration {
   /** A named HTTP module has explicit routes unless declared as fallback-only. */
   readonly http?: string
     | { readonly key: string; readonly fallbackOnly: true }
-    | { readonly key: string; readonly requiredRoute: Readonly<Pick<ModuleRoute, 'method' | 'path'>> };
+    | ModuleHttpContract;
   readonly configKey?: ModuleConfigKey;
   readonly switchKey?: SwitchKey;
   readonly shell?: keyof ShellView['modules'] | 'monitor';

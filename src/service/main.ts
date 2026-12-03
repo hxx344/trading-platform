@@ -70,7 +70,7 @@ import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
 import { goldoilModule } from '../goldoil/module.ts';
 import { nativeSpreadModule, variationalSessionModule } from '../native-spread/module.ts';
-import { OPTIONS_STATE_ROUTE } from '../options/module-http.ts';
+import { OPTIONS_HTTP_CONTRACT } from '../options/module-http.ts';
 import { optionsModule } from '../options/module.ts';
 import { crossexModule } from '../crossex/module.ts';
 import { ondoModule } from '../ondo/module.ts';
@@ -705,7 +705,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         }),
       ),
       options: declareExecutorModule('executor', {
-        http: { key: 'options', requiredRoute: OPTIONS_STATE_ROUTE }, configKey: 'options', switchKey: 'options', shell: 'options',
+        http: OPTIONS_HTTP_CONTRACT, configKey: 'options', switchKey: 'options', shell: 'options',
         run: when(config.options), beginStop: when(config.options), busy: when(config.options),
       }, optionsModule(options && {
         views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
@@ -740,8 +740,10 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    fundingbook.close();
-    try { asterUnwind.close(); } finally { await closeBeforeRuntime(); }
+    for (const close of [() => mev.shutdown(), () => fundingbook.close(), () => asterUnwind.close(), closeBeforeRuntime]) {
+      try { await close(); }
+      catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
+    }
     throw error;
   }
   return runExecutor({

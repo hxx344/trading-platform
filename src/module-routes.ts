@@ -63,6 +63,17 @@ export interface ModuleHttp {
   fallbacks?: readonly ModuleFallback[];
 }
 
+/** The registrar compares these identities with the actual bound routes. */
+export interface ModuleHttpContract {
+  readonly key: string;
+  readonly routeIdentities: readonly string[];
+  readonly fallbackPrefixes: readonly ModuleFallback['prefix'][];
+}
+
+export function moduleRouteIdentity(method: ModuleMethod, path: `/api/${string}` | Pick<RegExp, 'source' | 'flags'>): string {
+  return typeof path === 'string' ? `${method} ${path}` : `${method} RegExp /${path.source}/${path.flags}`;
+}
+
 export interface RegisteredModuleRoute {
   handle: ModuleHandler;
   params: readonly (string | undefined)[];
@@ -79,7 +90,7 @@ function isApiPath(path: unknown): path is `/api/${string}` {
     && URL.parse('http://module.invalid' + path)?.pathname === path;
 }
 
-export function registerModuleHttp(modules: readonly ModuleHttp[]): RegisteredModuleHttp {
+export function registerModuleHttp(modules: readonly ModuleHttp[], contracts?: ReadonlyMap<string, ModuleHttpContract>): RegisteredModuleHttp {
   const byKey = new Map<string, ModuleHttp>();
   const exactRoutes = new Map<string, ModuleRoute>();
   const patterns = new Map<string, ModuleRoute & { path: RegExp }>();
@@ -88,36 +99,49 @@ export function registerModuleHttp(modules: readonly ModuleHttp[]): RegisteredMo
   for (const module of modules) {
     if (byKey.has(module.key)) throw new Error(`重复的 HTTP 模块：${module.key}`);
     byKey.set(module.key, module);
-    const { fallbacks: moduleFallbacks = [] } = module;
-    if (!Array.isArray(module.routes) || !Array.isArray(moduleFallbacks) || (!module.routes.length && !moduleFallbacks.length)) {
+    const contract = contracts?.get(module.key);
+    const expectedRoutes = contract && new Set(contract.routeIdentities);
+    const expectedFallbacks = contract && new Set(contract.fallbackPrefixes);
+    const { routes, fallbacks: moduleFallbacks = [] } = module;
+    if (!Array.isArray(routes) || !Array.isArray(moduleFallbacks) || (!routes.length && !moduleFallbacks.length)) {
       throw new Error(`HTTP 模块没有可用路由：${module.key}`);
     }
-    for (const route of module.routes) {
-      if (!route || !methods.includes(route.method)) throw new Error(`模块路由方法无效：${module.key}`);
-      const path = route.path;
-      if (!(typeof path === 'string' ? isApiPath(path) : path instanceof RegExp)) {
+    for (const route of routes) {
+      if (!route) throw new Error(`模块路由方法无效：${module.key}`);
+      const { method, path: declaredPath, handle, timeoutMs }: ModuleRoute = route;
+      if (!methods.includes(method)) throw new Error(`模块路由方法无效：${module.key}`);
+      if (!(typeof declaredPath === 'string' ? isApiPath(declaredPath) : declaredPath instanceof RegExp)) {
         throw new Error(`模块路由路径无效：${module.key}`);
       }
-      const key = `${route.method} ${path}`;
-      if (typeof route.handle !== 'function') throw new Error(`模块路由处理器无效：${module.key} ${key}`);
-      if (typeof path === 'string') {
-        if (exactRoutes.has(key)) throw new Error(`重复的模块路由：${key}`);
-        exactRoutes.set(key, route);
-      } else {
-        if (path.global || path.sticky) throw new Error(`模块路由不能使用 g 或 y：${key}`);
-        if (patterns.has(key)) throw new Error(`重复的模块路由：${key}`);
-        const fullPath = new RegExp(`^(?:${path.source})$(?![\\s\\S])`, path.flags);
-        patterns.set(key, { ...route, path: fullPath });
+      const path = typeof declaredPath === 'string' ? declaredPath : { source: declaredPath.source, flags: declaredPath.flags };
+      const identity = moduleRouteIdentity(method, path);
+      if (typeof handle !== 'function') throw new Error(`模块路由处理器无效：${module.key} ${identity}`);
+      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647)) {
+        throw new Error(`模块路由超时无效：${module.key} ${identity}`);
       }
+      if (typeof path === 'string') {
+        if (exactRoutes.has(identity)) throw new Error(`重复的模块路由：${identity}`);
+        exactRoutes.set(identity, { method, path, handle, timeoutMs });
+      } else {
+        if (path.flags.includes('g') || path.flags.includes('y')) throw new Error(`模块路由不能使用 g 或 y：${identity}`);
+        if (patterns.has(identity)) throw new Error(`重复的模块路由：${identity}`);
+        const fullPath = new RegExp(`^(?:${path.source})$(?![\\s\\S])`, path.flags);
+        patterns.set(identity, { method, path: fullPath, handle, timeoutMs });
+      }
+      if (expectedRoutes && !expectedRoutes.delete(identity)) throw new Error(`模块多出未声明的入口：${module.key} ${identity}`);
     }
     for (const fallback of moduleFallbacks) {
-      if (!fallback || !isApiPath(fallback.prefix) || !fallback.prefix.endsWith('/')) {
-        throw new Error(`模块路由前缀无效：${module.key}`);
-      }
-      if (typeof fallback.handle !== 'function') throw new Error(`模块回退处理器无效：${module.key} ${fallback.prefix}`);
-      if (fallbacks.has(fallback.prefix)) throw new Error(`重复的模块路由前缀：${fallback.prefix}`);
-      fallbacks.set(fallback.prefix, fallback);
+      const { prefix, handle }: Partial<ModuleFallback> = fallback ?? {};
+      if (!isApiPath(prefix) || !prefix.endsWith('/')) throw new Error(`模块路由前缀无效：${module.key}`);
+      if (typeof handle !== 'function') throw new Error(`模块回退处理器无效：${module.key} ${prefix}`);
+      if (fallbacks.has(prefix)) throw new Error(`重复的模块路由前缀：${prefix}`);
+      fallbacks.set(prefix, { prefix, handle });
+      if (expectedFallbacks && !expectedFallbacks.delete(prefix)) throw new Error(`模块多出未声明的回退：${module.key} ${prefix}`);
     }
+    const missingRoute = expectedRoutes?.values().next().value;
+    if (missingRoute !== undefined) throw new Error(`模块缺少所需入口：${module.key} ${missingRoute}`);
+    const missingFallback = expectedFallbacks?.values().next().value;
+    if (missingFallback !== undefined) throw new Error(`模块缺少所需回退：${module.key} ${missingFallback}`);
   }
   const orderedFallbacks = [...fallbacks.values()].sort((a, b) => b.prefix.length - a.prefix.length);
 

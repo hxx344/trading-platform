@@ -1,6 +1,8 @@
 import type { ModuleHttp, ModuleRequest, ModuleReply } from '../module-routes.ts';
 import type { DexForward } from '../service/dex.ts';
+import { tradeRequestResolution, type TradeRequestStatusReader } from '../trade-request.ts';
 import { DexOutcomeUnknown } from './ipc.ts';
+import { DEX_COMMAND_PATH, DEX_COMMANDS, DEX_COMMAND_STATUS, DEX_OPERATIONS, dexCommandOperation, isDexOperation, isDexTradeStatus } from './trade-commands.ts';
 
 const PREFIX = '/api/varlighter/';
 
@@ -10,10 +12,14 @@ export function dexHttp(forward: DexForward | undefined): ModuleHttp {
     const { method, url, access } = request;
     if (method !== 'GET' && method !== 'POST') return { status: 404, body: { code: 'not_found', message: '不存在' } };
     const path = url.pathname.slice(PREFIX.length);
-    const body = method === 'POST' ? await request.readJson(path === 'settings' || path === 'scalp/config' ? { maxBytes: 64 * 1024 } : undefined) : undefined;
+    const operation = method === 'POST' ? dexCommandOperation(path) : undefined;
+    if (operation && access !== 'session') return { status: 403, body: { code: 'read_only', message: '交易请求须通过原页面会话提交' } };
+    const inputPath = operation ? DEX_COMMANDS[operation].path : path;
+    const body = method === 'POST' ? await request.readJson(inputPath === 'settings' || inputPath === 'scalp/config' ? { maxBytes: 64 * 1024 } : undefined) : undefined;
     try {
       return await forward.page({ method, path, query: [...url.searchParams],
-        ...(method === 'POST' ? { body } : {}), ...(access === 'read-token' ? { noFetch: true } : {}) });
+        ...(method === 'POST' ? { body } : {}), ...(access === 'read-token' ? { noFetch: true } : {}),
+        ...(operation && request.access === 'session' ? { tradeSubject: request.sessionId } : {}) });
     } catch (error) {
       if (!(error instanceof DexOutcomeUnknown)) throw error;
       process.stderr.write(`DEX 价差接口 ${path} 的应答丢失，已断开页面连接：${error.message}\n`);
@@ -22,7 +28,22 @@ export function dexHttp(forward: DexForward | undefined): ModuleHttp {
   }
   return {
     key: 'varlighter', enabled: () => forward !== undefined,
-    routes: [{ method: 'GET', path: '/api/varlighter/order-bench/request-status', handle }],
+    routes: [
+      { method: 'GET', path: '/api/varlighter/order-bench/request-status', handle },
+      ...DEX_OPERATIONS.map(operation => ({ method: 'POST' as const, path: `${PREFIX}${DEX_COMMAND_PATH}${operation}` as const, handle })),
+    ],
     fallbacks: [{ prefix: PREFIX, handle }],
+  };
+}
+
+export function dexTradeRequestReader(forward: DexForward | undefined): TradeRequestStatusReader {
+  return {
+    operations: DEX_OPERATIONS,
+    async read({ operation, requestId }, { subject, signal }) {
+      if (!forward || !isDexOperation(operation)) return { state: 'unavailable' };
+      const reply = await forward.page({ method: 'GET', path: DEX_COMMAND_STATUS, tradeSubject: subject,
+        query: [['operation', operation], ['requestId', requestId]] }, signal);
+      return isDexTradeStatus(reply.body, operation, requestId) ? tradeRequestResolution(reply.body) : { state: 'unavailable' };
+    },
   };
 }

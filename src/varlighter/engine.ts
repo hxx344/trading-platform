@@ -32,7 +32,10 @@ import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
 import { sampleExtrema } from './account-curves.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
+import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
+import { createDexCommandStore } from '../dex/command-store.ts';
 import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
+import { DEX_COMMANDS, type DexOperation } from '../dex/trade-commands.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
   bothLive, bucketOf, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
@@ -1144,10 +1147,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       apply: () => staged.apply(),
     };
   };
-  const commitLiveSettings = (body: unknown) => {
+  const commitLiveSettings = (body: unknown, command?: DexCommandWrite) => {
     const hadXyz = accountReads.has('xyz');
     const staged = stageLiveSettings(body);
-    staged.write();
+    writeDexChange(command, 'live/settings', staged.write);
     const next = staged.apply();
     clearArbCaches();
     syncPrivateStreams();
@@ -1157,13 +1160,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   };
   const applyLiveSettings = <T = ReturnType<typeof commitLiveSettings>>(
     body: unknown,
-    hooks?: { applicable?: () => boolean; beforeCommit?: () => void; skipAgentCheck?: boolean; runCommit?: (stageLive: () => ReturnType<typeof stageLiveSettings>) => T },
+    hooks?: { applicable?: () => boolean; beforeCommit?: () => void; skipAgentCheck?: boolean; runCommit?: (stageLive: () => ReturnType<typeof stageLiveSettings>) => T; command?: DexCommandWrite },
   ): T | Promise<T> => {
     const revision = ++liveSettingsRevision;
     const current = liveOf().settings();
     const run = () => {
       hooks?.beforeCommit?.();
-      return hooks?.runCommit ? hooks.runCommit(() => stageLiveSettings(body)) : (commitLiveSettings(body) as T);
+      return hooks?.runCommit ? hooks.runCommit(() => stageLiveSettings(body)) : (commitLiveSettings(body, hooks?.command) as T);
     };
     if (hooks?.skipAgentCheck || !isObject(body) || body.on === false || (body.on !== true && !(current.on && 'pairs' in body))) {
       return run();
@@ -1186,10 +1189,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 授权');
     });
   };
-  const liveSettings = (body: unknown) => applyLiveSettings(body);
-  const liveClose = (body: unknown) => liveCall(trader => trader.close(body));
-  const liveDismiss = (body: unknown) => liveCall(trader => trader.dismiss(body));
-  const liveResume = () => liveCall(trader => trader.resume());
+  const liveSettings = (body: unknown, command?: DexCommandWrite) => applyLiveSettings(body, { command });
+  const liveClose = (body: unknown, command?: DexCommandWrite) => liveCall(trader => trader.close(body, command));
+  const liveDismiss = (body: unknown, command?: DexCommandWrite) => liveCall(trader => trader.dismiss(body, command));
+  const liveResume = (command?: DexCommandWrite) => liveCall(trader => trader.resume(command));
 
   let scalpConfigSaveSeq = 0;
   function scalpView(options?: { touch?: boolean }): ScalpLiveView {
@@ -1288,7 +1291,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       venueNames: { ...VENUE_NAMES, binance: 'Binance 美股永续' },
     };
   }
-  function scalpConfig(body: unknown): ScalpLiveConfig | Promise<ScalpLiveConfig> {
+  function scalpConfig(body: unknown, command?: DexCommandWrite): ScalpLiveConfig | Promise<ScalpLiveConfig> {
     const trader = scalpOf();
     const current = trader.config();
     let preview: ScalpLiveConfig;
@@ -1303,7 +1306,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const commit = () => {
       if (seq !== scalpConfigSaveSeq || liveStop.signal.aborted) return reject('busy', '剥头皮配置请求已过期，请刷新', 409);
       try {
-        return trader.updateConfig(body, scalpCandidateOf);
+        return trader.updateConfig(body, scalpCandidateOf, command);
       } catch (error) {
         return liveFailure(error);
       }
@@ -1325,9 +1328,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return reject('invalid_keys', error instanceof Error ? error.message : '未能核实 Entropy 剥头皮账户授权');
     });
   }
-  const scalpClose = (body: unknown) => { try { return scalpOf().manualClose(body); } catch (error) { return liveFailure(error); } };
-  const scalpDismiss = (body: unknown) => { try { return scalpOf().dismiss(body); } catch (error) { return liveFailure(error); } };
-  const scalpResume = () => { try { return scalpOf().resume(); } catch (error) { return liveFailure(error); } };
+  const scalpClose = (body: unknown, command?: DexCommandWrite) => { try { return scalpOf().manualClose(body, command); } catch (error) { return liveFailure(error); } };
+  const scalpDismiss = (body: unknown, command?: DexCommandWrite) => { try { return scalpOf().dismiss(body, command); } catch (error) { return liveFailure(error); } };
+  const scalpResume = (command?: DexCommandWrite) => { try { return scalpOf().resume(command); } catch (error) { return liveFailure(error); } };
 
   function normalizeSettings(saved: Settings | null): Settings {
     if (!saved) return DEFAULT_SETTINGS;
@@ -3187,7 +3190,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return { symbol, rows, next: rows.length && (found.length === limit || rows.length < found.length) ? rows[rows.length - 1].id : null, retentionDays: TICK_RETENTION_DAYS };
   }
 
-  function updateSettings(body: unknown): Settings {
+  function updateSettings(body: unknown, command?: DexCommandWrite): Settings {
     if (!isObject(body)) return reject('invalid_body', '请求格式无效');
     const unknown = Object.keys(body).find(key => !['revision', 'global', 'symbols', 'confirmed', 'combos', 'pairs', 'auto'].includes(key));
     if (unknown) reject('invalid_body', `包含未知字段 ${unknown.slice(0, 40)}`);
@@ -3265,7 +3268,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const usedBefore = usedVenues();
       const next = { revision: settings.revision + 1, global, symbols, confirmed, combos, pairs: custom, auto: autoList };
       ++configSaveSeq;
-      store.saveSettings(next, now(), `参数已更新（版本 ${next.revision}）${pairsChanged ? `，组合：${combos.map(comboName).join('、') || '无'}，手动配对 ${custom.length} 个` : ''}`);
+      store.saveSettings(next, now(), `参数已更新（版本 ${next.revision}）${pairsChanged ? `，组合：${combos.map(comboName).join('、') || '无'}，手动配对 ${custom.length} 个` : ''}`, command);
       settings = next;
       autoKeys = new Set(autoList);
       // 统计窗口随基线窗口变；不再用自动配置的配对不留缓存。
@@ -3781,10 +3784,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
   }
 
-  function commitArbConfig(next: ArbConfig): ArbConfig {
+  function commitArbConfig(next: ArbConfig, command?: DexCommandWrite, stagedLive?: ReturnType<typeof stageLiveSettings>): ArbConfig {
     const time = now();
-    store.setState(ARB_CONFIG_KEY, next, time);
-    store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
+    writeDexChange(command, 'arb/config', () => {
+      stagedLive?.write();
+      store.setState(ARB_CONFIG_KEY, next, time);
+      store.event(time, 'live', null, `自适应套利已更新：${next.enabled ? '启用' : '关闭'}，配对 ${next.pairs.length} 个，模式 ${next.openMode}，切片 ${next.clipUsd} USD（最多 ${next.maxClipsPerPair} 笔）`);
+    });
+    stagedLive?.apply();
     arbConfig = next;
     arbConfigRev++;
     clearArbCaches();
@@ -3800,7 +3807,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
 
   let configSaveSeq = 0;
-  function updateArbConfig(body: unknown): ArbConfig | Promise<ArbConfig> {
+  function updateArbConfig(body: unknown, command?: DexCommandWrite): ArbConfig | Promise<ArbConfig> {
     if (!isObject(body)) return reject('invalid_params', '自适应套利设置须为对象');
     const { syncLivePairs, ...configBody } = body;
     if (syncLivePairs !== undefined && typeof syncLivePairs !== 'boolean') {
@@ -3822,6 +3829,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const sameSet = syncedPairs.length === currentLive.pairs.length && syncedPairs.every(key => currentLive.pairs.includes(key));
       if (!sameSet) {
         const seq = ++configSaveSeq;
+        if (command) return applyLiveSettings({ pairs: syncedPairs }, {
+          applicable: () => seq === configSaveSeq,
+          beforeCommit: () => assertArbDepthLimit(next),
+          runCommit: stageLive => commitArbConfig(next, command, stageLive()),
+        });
         const liveResult = applyLiveSettings(
           { pairs: syncedPairs },
           { applicable: () => seq === configSaveSeq, beforeCommit: () => assertArbDepthLimit(next) },
@@ -3833,14 +3845,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
     }
     ++configSaveSeq;
-    return commitArbConfig(next);
+    return commitArbConfig(next, command);
   }
 
   /**
    * 统一切换单个配对的策略模式（'off' | 'normal' | 'adaptive'）：
    * 在单次持久事务中互斥更新普通策略、自适应套利及双行情流配对的实盘白名单，避免三处重复勾选与不同步。
    */
-  function setPairMode(body: unknown): PairModeResult | Promise<PairModeResult> {
+  function setPairMode(body: unknown, command?: DexCommandWrite): PairModeResult | Promise<PairModeResult> {
     if (!isObject(body)) return reject('invalid_body', '请求格式无效');
     const allowed = new Set(['symbol', 'mode', 'confirmSpec', 'auto', 'revision']);
     const unknown = Object.keys(body).find(k => !allowed.has(k));
@@ -3986,7 +3998,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const modeText = mode === 'adaptive' ? '自适应套利' : mode === 'normal' ? (isDualLive ? '普通策略' : '仅采集') : '停用';
       const hadXyz = accountReads.has('xyz');
       const stagedLive = stageLive?.() ?? null;
-      store.writeLiveTransaction(() => {
+      const write = () => {
         if (fresh.settingsChanged) {
           store.setState(SETTINGS_KEY, fresh.nextSettings, time);
         }
@@ -3995,7 +4007,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         }
         store.event(time, 'settings', key, `${pairTitle(key)} 策略模式切换为「${modeText}」${fresh.newlyConfirmed ? '（已确认规格）' : ''}${fresh.liveChanged ? '（同步实盘白名单）' : ''}`);
         stagedLive?.write();
-      });
+      };
+      writeDexChange(command, key, () => store.writeLiveTransaction(write));
       if (fresh.settingsChanged) {
         settings = fresh.nextSettings;
         autoKeys = new Set(fresh.nextSettings.auto);
@@ -4056,6 +4069,27 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     /** 测试用：立即执行一次后台补核检查（定时器每 AGENT_TICK_MS 执行的同一函数）。 */
     entropyAgentTick: agentRefreshTick,
+    commands: createDexCommandStore(store, now),
+    commandResult(operation: DexOperation, id: string): unknown {
+      switch (DEX_COMMANDS[operation].reference) {
+        case 'bench-run': return orderBencher.runStatus(id);
+        case 'bench-probe': return orderBencher.probeStatus(id);
+        case 'live-position': {
+          const state = store.liveStatus(id);
+          return state ? { id, state } : undefined;
+        }
+        case 'scalp-position': {
+          const state = scalpOf().positionStatus(id);
+          return state ? { id, state } : undefined;
+        }
+        case 'settings-revision': return { revision: settings.revision };
+        case 'pair': return { symbol: id, mode: isArbPair(id) ? 'adaptive' : settings.symbols[id]?.enabled ? 'normal' : 'off' };
+        case 'live-settings': return liveOf().settings();
+        case 'scalp-config': return scalpOf().config();
+        case 'arb-config': return arbConfig;
+        default: return undefined;
+      }
+    },
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
@@ -4071,11 +4105,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       leadClear: (body: unknown) => leadTester.clearData(body),
       leadRefreshCatalog: () => leadTester.refreshCatalog(),
       orderBench: () => orderBencher.view(),
-      orderBenchStart: (body: unknown) => orderBencher.start(body),
+      orderBenchStart: (body: unknown, command?: DexCommandWrite) => orderBencher.start(body, command),
       orderBenchRequestStatus: (requestId: string | null) => orderBencher.requestStatus(requestId),
-      orderBenchStop: (body: unknown) => orderBencher.stop(body),
-      orderBenchReconcile: (body: unknown) => orderBencher.reconcile(body),
-      orderBenchSettle: (body: unknown) => orderBencher.settle(body),
+      orderBenchStop: (body: unknown, command?: DexCommandWrite) => orderBencher.stop(body, command),
+      orderBenchReconcile: (body: unknown, command?: DexCommandWrite) => orderBencher.reconcile(body, command),
+      orderBenchSettle: (body: unknown, command?: DexCommandWrite) => orderBencher.settle(body, command),
       orderBenchClear: () => orderBencher.clear() },
     /**
      * 后台循环：连上用到的行情流（一档、标记价、资金费与启用配对的盘口都走行情流）并在后台每 10 分钟取各场所目录，然后每分钟拉 Var 报价（连同询价），

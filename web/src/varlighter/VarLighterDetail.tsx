@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, CircleAlert, LoaderCircle, Play, Save } from 'lucide-react';
 import { api } from '../api.ts';
+import { dexCommand } from './dex-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -157,10 +158,7 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
       }
     }
     void write.run('mode', async () => {
-      await api(`${VARLIGHTER_BASE}/pair-mode`, {
-        body: pairModeBody(data.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }),
-        timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS,
-      });
+      await dexCommand('pair-mode', pairModeBody(data.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
       await onChanged().catch(() => {});
     }, () => targetMode === 'off' ? `${label} 已停用` : `${label} 模式已切换`);
   };
@@ -170,12 +168,12 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
     const bodyParams = symbolRequest({ ...form, enabled: snapEnabled });
     if (!bodyParams.ok) return;
     void write.run('save', async () => {
-      await api(`${VARLIGHTER_BASE}/settings`, { body: settingsBody(snapSettings, { symbol: { symbol: data.key, params: bodyParams.value } }) });
+      await dexCommand('settings', settingsBody(snapSettings, { symbol: { symbol: data.key, params: bodyParams.value } }));
       await onChanged().catch(() => {});
     }, () => { return auto.on ? '参数已保存；自动配置开着，入场、出场、止损与最长持有仍用推荐值' : '参数已保存，策略从下一个样本起按新参数运行'; });
   };
   const setAuto = (on: boolean) => {
-    void write.run('auto', async () => { await api(`${VARLIGHTER_BASE}/settings`, { body: autoBody(viewRef.current.settings, data.key, on) }); await onChanged().catch(() => {}); },
+    void write.run('auto', async () => { await dexCommand('settings', autoBody(viewRef.current.settings, data.key, on)); await onChanged().catch(() => {}); },
       () => { return on ? '已改用自动配置：新开的仓按推荐的入场、出场、止损与最长持有，推荐值随行情更新' : '已关闭自动配置，按下面保存的参数运行'; });
   };
   const modeOptions: { id: PairStrategyMode; label: string }[] = varPair

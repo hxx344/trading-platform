@@ -10,6 +10,9 @@ import { ParamsError } from '../varlighter/strategy.ts';
 import { createVarQuoter, tokenFileSource, type TokenSource } from '../varlighter/varquote.ts';
 import type { LeadAnalyzeView, LeadSeriesPoint } from '../varlighter/views.ts';
 import type { DexAccountsSource } from './keys.ts';
+import { dexTradeStatus, type createDexCommandStore } from './command-store.ts';
+import type { DexCommandWrite } from './command-write.ts';
+import { DEX_COMMANDS, DEX_COMMAND_STATUS, dexCommandOperation, isDexCommandId, isDexOperation, isTradeSubject, type DexOperation } from './trade-commands.ts';
 import { createLiveKeysStore } from '../varlighter/livekeys.ts';
 import type { DexPageAnswer, DexPageRequest } from './protocol.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
@@ -32,24 +35,24 @@ export interface VarLighterViews {
   readiness(): unknown;
   accounts(options?: { trades?: string | null; funding?: string | null; points?: string | null; live?: string | null }): unknown;
   accountsRefresh(): unknown;
-  settings(body: unknown): unknown;
-  pairMode(body: unknown): Promise<unknown> | unknown;
+  settings(body: unknown, command?: DexCommandWrite): unknown;
+  pairMode(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   recording(body: unknown): Promise<unknown> | unknown;
   live(): unknown;
   liveKeys(body: unknown): unknown;
   liveKeysRemove(body: unknown): unknown;
-  liveSettings(body: unknown): unknown;
-  liveClose(body: unknown): unknown;
-  liveDismiss(body: unknown): unknown;
-  liveResume(): unknown;
+  liveSettings(body: unknown, command?: DexCommandWrite): unknown;
+  liveClose(body: unknown, command?: DexCommandWrite): unknown;
+  liveDismiss(body: unknown, command?: DexCommandWrite): unknown;
+  liveResume(command?: DexCommandWrite): unknown;
   scalp(options?: { touch?: boolean }): unknown;
-  scalpConfig(body: unknown): Promise<unknown> | unknown;
-  scalpClose(body: unknown): unknown;
-  scalpDismiss(body: unknown): unknown;
-  scalpResume(): unknown;
+  scalpConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
+  scalpClose(body: unknown, command?: DexCommandWrite): unknown;
+  scalpDismiss(body: unknown, command?: DexCommandWrite): unknown;
+  scalpResume(command?: DexCommandWrite): unknown;
   arb(): unknown;
   arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
-  arbConfig(body: unknown): Promise<unknown> | unknown;
+  arbConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   arbBacktest(body: unknown): Promise<unknown> | unknown;
   entropyCost(from: string | null, to: string | null, limit: string | null, account?: string | null): unknown;
   entropyCostSync(): unknown;
@@ -61,12 +64,14 @@ export interface VarLighterViews {
   leadClear(body: unknown): unknown;
   leadRefreshCatalog(): unknown;
   orderBench(): unknown;
-  orderBenchStart(body: unknown): unknown;
+  orderBenchStart(body: unknown, command?: DexCommandWrite): unknown;
   orderBenchRequestStatus(requestId: string | null): unknown;
-  orderBenchStop(body: unknown): unknown;
-  orderBenchReconcile(body: unknown): unknown;
-  orderBenchSettle(body: unknown): unknown;
+  orderBenchStop(body: unknown, command?: DexCommandWrite): unknown;
+  orderBenchReconcile(body: unknown, command?: DexCommandWrite): unknown;
+  orderBenchSettle(body: unknown, command?: DexCommandWrite): unknown;
   orderBenchClear(): unknown;
+  commands(): ReturnType<typeof createDexCommandStore>;
+  commandResult(operation: DexOperation, reference: string): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
 }
 
@@ -101,24 +106,24 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     readiness: () => engine().views.readiness(),
     accounts: options => engine().views.accounts(options),
     accountsRefresh: () => engine().views.accountsRefresh(),
-    settings: body => engine().views.settings(body),
-    pairMode: body => engine().views.pairMode(body),
+    settings: (body, command) => engine().views.settings(body, command),
+    pairMode: (body, command) => engine().views.pairMode(body, command),
     recording: body => engine().views.recording(body),
     live: () => engine().views.live(),
     liveKeys: body => engine().views.liveKeys(body),
     liveKeysRemove: body => engine().views.liveKeysRemove(body),
-    liveSettings: body => engine().views.liveSettings(body),
-    liveClose: body => engine().views.liveClose(body),
-    liveDismiss: body => engine().views.liveDismiss(body),
-    liveResume: () => engine().views.liveResume(),
+    liveSettings: (body, command) => engine().views.liveSettings(body, command),
+    liveClose: (body, command) => engine().views.liveClose(body, command),
+    liveDismiss: (body, command) => engine().views.liveDismiss(body, command),
+    liveResume: command => engine().views.liveResume(command),
     scalp: options => engine().views.scalp(options),
-    scalpConfig: body => engine().views.scalpConfig(body),
-    scalpClose: body => engine().views.scalpClose(body),
-    scalpDismiss: body => engine().views.scalpDismiss(body),
-    scalpResume: () => engine().views.scalpResume(),
+    scalpConfig: (body, command) => engine().views.scalpConfig(body, command),
+    scalpClose: (body, command) => engine().views.scalpClose(body, command),
+    scalpDismiss: (body, command) => engine().views.scalpDismiss(body, command),
+    scalpResume: command => engine().views.scalpResume(command),
     arb: () => engine().views.arb(),
     arbHistory: (symbol, hours, points) => engine().views.arbHistory(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
-    arbConfig: body => engine().views.arbConfig(body),
+    arbConfig: (body, command) => engine().views.arbConfig(body, command),
     arbBacktest: body => engine().views.arbBacktest(body),
     entropyCost: (from, to, limit, account) => engine().views.entropyCost(from, to, limit, account),
     entropyCostSync: () => engine().views.entropyCostSync(),
@@ -130,12 +135,14 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     leadClear: body => engine().views.leadClear(body),
     leadRefreshCatalog: () => engine().views.leadRefreshCatalog(),
     orderBench: () => engine().views.orderBench(),
-    orderBenchStart: body => engine().views.orderBenchStart(body),
+    orderBenchStart: (body, command) => engine().views.orderBenchStart(body, command),
     orderBenchRequestStatus: requestId => engine().views.orderBenchRequestStatus(requestId),
-    orderBenchStop: body => engine().views.orderBenchStop(body),
-    orderBenchReconcile: body => engine().views.orderBenchReconcile(body),
-    orderBenchSettle: body => engine().views.orderBenchSettle(body),
+    orderBenchStop: (body, command) => engine().views.orderBenchStop(body, command),
+    orderBenchReconcile: (body, command) => engine().views.orderBenchReconcile(body, command),
+    orderBenchSettle: (body, command) => engine().views.orderBenchSettle(body, command),
     orderBenchClear: () => engine().views.orderBenchClear(),
+    commands: () => engine().commands,
+    commandResult: (operation, reference) => engine().commandResult(operation, reference),
     failure(error) {
       if (error instanceof VarLighterError || error instanceof LeadError || error instanceof OrderBenchError) {
         return { status: error.status, body: { code: error.code, message: error.message }, internal: false };
@@ -228,7 +235,7 @@ function downsampleLeadSeries(series: readonly LeadSeriesPoint[], limit: number)
   return out;
 }
 
-export async function routePage(views: VarLighterViews, request: DexPageRequest, log: (line: string) => void): Promise<DexPageAnswer> {
+export async function routePage(views: VarLighterViews, request: DexPageRequest, log: (line: string) => void, command?: DexCommandWrite): Promise<DexPageAnswer> {
   const { method, path } = request, query = new URLSearchParams(request.query), body = request.body ?? null;
   try {
     if (method === 'GET' && path === 'state') return { status: 200, body: views.state() };
@@ -240,28 +247,28 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'GET' && path === 'accounts') return { status: 200, body: views.accounts(parseAccountsQuery(query)) };
     if (method === 'POST' && path === 'accounts/refresh') return { status: 200, body: views.accountsRefresh() };
     if (method === 'POST' && path === 'backtest') return { status: 200, body: await views.backtest(body) };
-    if (method === 'POST' && path === 'settings') return { status: 200, body: views.settings(body) };
-    if (method === 'POST' && path === 'pair-mode') return { status: 200, body: await views.pairMode(body) };
+    if (method === 'POST' && path === 'settings') return { status: 200, body: views.settings(body, command) };
+    if (method === 'POST' && path === 'pair-mode') return { status: 200, body: await views.pairMode(body, command) };
     if (method === 'POST' && path === 'recording') return { status: 200, body: await views.recording(body) };
     if (method === 'GET' && path === 'live') return { status: 200, body: views.live() };
     // 凭据的请求体带私钥：这里不记、不回显，出错时也只给固定文案。
     if (method === 'POST' && path === 'live/keys') return { status: 200, body: await views.liveKeys(body) };
     if (method === 'POST' && path === 'live/keys/remove') return { status: 200, body: views.liveKeysRemove(body) };
-    if (method === 'POST' && path === 'live/settings') return { status: 200, body: await views.liveSettings(body) };
-    if (method === 'POST' && path === 'live/close') return { status: 200, body: views.liveClose(body) };
-    if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body) };
-    if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume() };
+    if (method === 'POST' && path === 'live/settings') return { status: 200, body: await views.liveSettings(body, command) };
+    if (method === 'POST' && path === 'live/close') return { status: 200, body: views.liveClose(body, command) };
+    if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body, command) };
+    if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume(command) };
     if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp({ touch: request.noFetch !== true }) };
-    if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body) };
-    if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body) };
-    if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body) };
-    if (method === 'POST' && path === 'scalp/resume') return { status: 200, body: views.scalpResume() };
+    if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body, command) };
+    if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body, command) };
+    if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body, command) };
+    if (method === 'POST' && path === 'scalp/resume') return { status: 200, body: views.scalpResume(command) };
     if (method === 'GET' && path === 'arb') return { status: 200, body: views.arb() };
     if (method === 'GET' && path === 'arb/history') {
       const q = parseArbHistoryQuery(query);
       return { status: 200, body: await views.arbHistory(q.symbol, q.hours, q.points) };
     }
-    if (method === 'POST' && path === 'arb/config') return { status: 200, body: await views.arbConfig(body) };
+    if (method === 'POST' && path === 'arb/config') return { status: 200, body: await views.arbConfig(body, command) };
     if (method === 'POST' && path === 'arb/backtest') return { status: 200, body: await views.arbBacktest(body) };
     if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit'), query.get('account')) };
     if (method === 'POST' && path === 'entropy-cost/sync') return { status: 200, body: await views.entropyCostSync() };
@@ -290,10 +297,10 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
       if (query.size !== 1 || !query.has('requestId')) throw new OrderBenchError(400, 'invalid_query', '只接受一个下单测速请求编号');
       return { status: 200, body: views.orderBenchRequestStatus(query.get('requestId')) };
     }
-    if (method === 'POST' && path === 'order-bench/start') return { status: 200, body: views.orderBenchStart(body) };
-    if (method === 'POST' && path === 'order-bench/stop') return { status: 200, body: views.orderBenchStop(body) };
-    if (method === 'POST' && path === 'order-bench/reconcile') return { status: 200, body: await views.orderBenchReconcile(body) };
-    if (method === 'POST' && path === 'order-bench/settle') return { status: 200, body: await views.orderBenchSettle(body) };
+    if (method === 'POST' && path === 'order-bench/start') return { status: 200, body: views.orderBenchStart(body, command) };
+    if (method === 'POST' && path === 'order-bench/stop') return { status: 200, body: views.orderBenchStop(body, command) };
+    if (method === 'POST' && path === 'order-bench/reconcile') return { status: 200, body: await views.orderBenchReconcile(body, command) };
+    if (method === 'POST' && path === 'order-bench/settle') return { status: 200, body: await views.orderBenchSettle(body, command) };
     if (method === 'POST' && path === 'order-bench/clear') return { status: 200, body: views.orderBenchClear() };
   } catch (error) {
     const failure = views.failure(error);
@@ -303,7 +310,29 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
   return { status: 404, body: { code: 'not_found', message: '不存在' } };
 }
 
+export async function routeDexTrade(views: VarLighterViews, request: DexPageRequest, log: (line: string) => void): Promise<DexPageAnswer> {
+  const subject = request.tradeSubject;
+  if (request.noFetch || !isTradeSubject(subject)) return { status: 403, body: { code: 'read_only', message: '需要原网页会话' } };
+  if (request.method === 'GET' && request.path === DEX_COMMAND_STATUS) {
+    const query = new URLSearchParams(request.query);
+    const operation = query.get('operation'), requestId = query.get('requestId');
+    if (query.size !== 2 || !isDexOperation(operation) || !isDexCommandId(requestId)) {
+      return { status: 400, body: { code: 'trade_request_query', message: '须提供 DEX 交易请求操作和原编号' } };
+    }
+    try {
+      const result = views.commands().read(operation, requestId, subject, views.commandResult);
+      return { status: 200, body: dexTradeStatus(operation, requestId, result) };
+    } catch {
+      return { status: 503, body: dexTradeStatus(operation, requestId, { state: 'unavailable' }) };
+    }
+  }
+  const operation = dexCommandOperation(request.path);
+  if (request.method !== 'POST' || !operation || request.query.length) return { status: 404, body: { code: 'not_found', message: '不存在' } };
+  return views.commands().submit(operation, request.body, subject, (body, commit) =>
+    routePage(views, { method: 'POST', path: DEX_COMMANDS[operation].path, query: [], body }, log, commit), views.commandResult);
+}
+
 /** 同一进程里的转发（测试用）：和经套接字转发的行为一致，只是不经过 DEX 服务。 */
 export function localDexForward(views: VarLighterViews, log: (line: string) => void = line => process.stderr.write(`${line}\n`)) {
-  return { page: (request: DexPageRequest) => routePage(views, request, log) };
+  return { page: (request: DexPageRequest) => request.tradeSubject ? routeDexTrade(views, request, log) : routePage(views, request, log) };
 }

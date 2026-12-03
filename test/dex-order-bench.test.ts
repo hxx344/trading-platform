@@ -9,7 +9,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
 import { dexHttp } from '../src/dex/http.ts';
 import { createDexClient } from '../src/dex/ipc.ts';
@@ -33,7 +34,7 @@ import {
   readOrderBenchRequest,
   summarizeBenchProbes,
 } from '../src/varlighter/order-bench.ts';
-import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
+import { createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import type { OrderBenchProbeView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchVenue, OrderBenchView } from '../src/varlighter/views.ts';
 import { createHarness } from './harness.ts';
@@ -118,6 +119,55 @@ function recoveryFixture(t: TestContext) {
   };
   return { store, file, make, legacyRun, legacyWrite };
 }
+
+test('测速受理和运行起点一起持久化，发送前崩溃也能查到中止，不重复派发', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-bench-acceptance-'));
+  const file = path.join(dir, VARLIGHTER_FILE), snapshot = path.join(dir, 'before-probes.sqlite');
+  const keys = setupKeys(dir), store = openVarLighterStore(file);
+  let releaseBaseline!: (value: Response) => void;
+  const baseline = new Promise<Response>(resolve => { releaseBaseline = resolve; });
+  let sends = 0;
+  const trader: VenueTrader = { async place() { sends++; throw new Error('测试应在送单前中止'); }, async resolve() { throw new Error('没有探针'); } };
+  const make = (db: ReturnType<typeof openVarLighterStore>, fetchImpl: () => Promise<Response>) => createOrderBencher({
+    store: db, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
+    fetchImpl, trader: () => trader, venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
+    quote: () => ({ bid: 182, ask: 182.2, at: T0 }), hasActivePosition: () => false, privateWsSubscribed: () => false,
+  });
+  const bencher = make(store, () => baseline);
+  const db = new DatabaseSync(file, { readOnly: true });
+  t.after(async () => {
+    const idle = bencher.idle(); releaseBaseline(new Response('{}'));
+    await idle; db.close(); store.close(); rmSync(dir, { recursive: true, force: true });
+  });
+  const subject = 's'.repeat(43), requestId = '33111111-eeee-4333-9444-555555555555';
+  const input = { venue: 'lighter', symbol: 'NVDA', confirmed: true, count: 1 };
+  const first = await createDexCommandStore(store, () => T0).submit('order-bench-start', { requestId, input }, subject, async (body, commit) => ({
+    status: 200, body: bencher.start(body, commit),
+  }), () => undefined);
+  const runId = bencher.view().active!.id;
+  assert.equal(first.status, 200);
+  assert.equal((first.body as { receipt: { reference: { id: string } } }).receipt.reference.id, runId);
+  assert.equal(sends, 0);
+  // This is the exact durable image an abrupt process exit leaves before the first probe.
+  await backup(db, snapshot);
+  const reopened = openVarLighterStore(snapshot);
+  try {
+    const recovered = make(reopened, async () => assert.fail('重启不能恢复发送测速'));
+    assert.equal(recovered.view().active, null);
+    assert.deepEqual(recovered.runStatus(runId), { runId, status: 'aborted' });
+    assert.equal(recovered.view().legacy, undefined);
+    const read = createDexCommandStore(reopened, () => T0);
+    assert.deepEqual(read.read('order-bench-start', requestId, subject, (_operation, id) => recovered.runStatus(id)), {
+      state: 'accepted', receipt: { acceptedAt: T0, reference: { kind: 'bench-run', id: runId } },
+      result: { state: 'available', value: { runId, status: 'aborted' } },
+    });
+    recovered.clear();
+    assert.equal(read.read('order-bench-start', requestId, subject, () => undefined).state, 'accepted');
+    await read.submit('order-bench-start', { requestId, input }, subject, async () => assert.fail('清历史不释放原编号'), () => undefined);
+    assert.throws(() => recovered.start({ ...input, requestId }), (error: unknown) => error instanceof OrderBenchError && error.code === 'request_conflict');
+    assert.equal(sends, 0);
+  } finally { reopened.close(); }
+});
 
 test('旧测速高水位迁移：新库、已有新账本、完整旧历史与缺失历史分别处理，人工结清后跨重启不重复上锁', async t => {
   const base = BENCH_CLIENT_ID_BASE;

@@ -12,7 +12,8 @@ import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { demoHttp } from './demo-http.ts';
-import { dexHttp } from '../src/dex/http.ts';
+import { dexHttp, dexTradeRequestReader } from '../src/dex/http.ts';
+import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { startDex } from '../src/dex/main.ts';
 import { createDexClient } from '../src/dex/ipc.ts';
@@ -1120,6 +1121,7 @@ const dex = startDex({
 });
 await dex.ready;
 const client = createDexClient(socket);
+const forward = { page: client.page };
 await client.pushToken({ seq: Date.now(), token: '', problem: '' });
 const store = openStore(join(dir, 'executor.sqlite'));
 const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
@@ -1127,7 +1129,7 @@ const executor = createExecutor({ store, connectors: [binance, bybit], transfers
 if (!executor.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor, store, dir, port, app, passes: [],
-  ...demoHttp(executor, { modules: [dexHttp({ page: request => client.page(request) })], flags: { varlighter: true } }),
+  ...demoHttp(executor, { modules: [dexHttp(forward), tradeRequestStatusHttp({ dex: dexTradeRequestReader(forward) })], flags: { varlighter: true } }),
   startedMessage: `DEX 价差预览（替身行情）已启动，数据目录 ${dir}`,
   background: () => [],
 });

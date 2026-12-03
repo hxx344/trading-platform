@@ -7,7 +7,7 @@ import type { MarketClient } from '../market/ipc.ts';
 // is retried every 60 s (createOptionsSupervisor). Only config.json / secrets.json that do not parse refuse start.
 import { join } from 'node:path';
 import { ContractError, exactKeys, reject } from '../contracts.ts';
-import { domainRequest, type DomainRequestEditor } from './domain-request-journal.ts';
+import { domainRequest, preflightRefusal, type DomainRequestEditor } from './domain-request-journal.ts';
 import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import type { FetchLike } from '../live/http.ts';
@@ -138,18 +138,23 @@ const usd = (value: unknown, name: string): number | undefined => {
 /** The page's reads and writes; request bodies are checked here, the engine answers ContractError on a refusal. */
 export function optionsViews(engine: OptionsEngine) {
   function run<T>(operation: string, id: unknown, subject: string | undefined, intent: unknown,
-    perform: (editor?: DomainRequestEditor) => T | Promise<T>): T | Promise<T> {
+    perform: (editor?: DomainRequestEditor) => T | Promise<T>, allowWithoutReceipt = false): T | Promise<T> {
     const request = domainRequest(id, subject, OPTIONS_REQUEST_ID);
     if (!request) return perform();
-    if (!engine.requests.has(request.requestId)) {
-      const state = engine.state();
-      const currentRfq = state.rfq?.requestId === request.requestId;
-      const task = Object.values(state.tasks).find(task => task.requestId === request.requestId);
-      // Legacy data has no authenticated owner. Let the original method check the original payload.
-      if ((currentRfq && operation === 'rfq-create') || (task && !task.rfq && operation === 'task-start')) return perform();
-      if (currentRfq || task) throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    const state = engine.state();
+    const currentRfq = state.rfq?.requestId === request.requestId;
+    const task = Object.values(state.tasks).find(task => task.requestId === request.requestId);
+    const nativeOperation = currentRfq || task?.rfq ? 'rfq-create' : task ? 'task-start' : undefined;
+    if (nativeOperation && nativeOperation !== operation) throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
+    if (nativeOperation && !engine.requests.has(request.requestId)) {
+      // Legacy data has no authenticated owner. Let the current native object check the payload.
+      if (currentRfq || !task?.rfq) return perform();
+      throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
     }
-    return engine.requests.run(request, operation, intent, perform);
+    return engine.requests.run(request, operation, intent, perform, {
+      allowWithoutReceipt,
+      refusal: error => error instanceof ContractError ? preflightRefusal(error.status, error.code, error.message) : undefined,
+    });
   }
   return {
     tradeRequestStatus: (operation: string, requestId: string, subject: string) => engine.tradeRequestStatus(operation, requestId, subject),
@@ -177,12 +182,12 @@ export function optionsViews(engine: OptionsEngine) {
     },
     stop: (taskId: string, body: unknown, subject?: string) => {
       const { requestId } = exactKeys(body ?? {}, [], ['requestId']);
-      return run('task-stop', requestId, subject, [taskId], editor => engine.stopTask(taskId, editor));
+      return run('task-stop', requestId, subject, [taskId], editor => engine.stopTask(taskId, editor), true);
     },
     autoOpen: (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['enabled'], ['requestId']);
       if (typeof value.enabled !== 'boolean') reject('invalid_value', 'enabled 须为 true / false');
-      return run('auto-open', value.requestId, subject, [value.enabled], editor => engine.setAutoOpen(value.enabled as boolean, editor));
+      return run('auto-open', value.requestId, subject, [value.enabled], editor => engine.setAutoOpen(value.enabled as boolean, editor), !value.enabled);
     },
     // 组合询价 (G2c)
     rfq: () => engine.rfqView(),
@@ -205,7 +210,7 @@ export function optionsViews(engine: OptionsEngine) {
     rfqCancel: async (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['rfqId'], ['requestId']);
       if (typeof value.rfqId !== 'string' || !/^[\w-]{1,80}$/.test(value.rfqId)) reject('invalid_value', 'rfqId 无效');
-      return run('rfq-cancel', value.requestId, subject, [value.rfqId], editor => engine.cancelRfq({ rfqId: value.rfqId as string }, editor));
+      return run('rfq-cancel', value.requestId, subject, [value.rfqId], editor => engine.cancelRfq({ rfqId: value.rfqId as string }, editor), true);
     },
   };
 }

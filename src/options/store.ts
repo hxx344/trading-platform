@@ -14,6 +14,8 @@ export interface OptionsStore {
   load(): unknown | null;
   save(document: unknown, writeRequest?: () => void): void;
   requests: ReturnType<typeof openDomainRequestJournal>;
+  saveRfqEvidence(linkId: string, evidence: unknown): void;
+  readRfqEvidence(linkId: string): unknown | null;
   /** Inserts or replaces ledger rows by execution id, all in one transaction. */
   saveExecutions(records: readonly ExecutionRecord[]): void;
   executions(): ExecutionRecord[];
@@ -35,10 +37,13 @@ export function openOptionsStore(file: string): OptionsStore {
       + 'CREATE TABLE IF NOT EXISTS samples (group_id TEXT NOT NULL, time INTEGER NOT NULL, pnl TEXT NOT NULL, PRIMARY KEY (group_id, time))');
     const columns = db.prepare('PRAGMA table_info(samples)').all();
     if (!columns.some(row => row.name === 'archived_gap')) db.exec('ALTER TABLE samples ADD COLUMN archived_gap INTEGER');
+    db.exec('CREATE TABLE IF NOT EXISTS rfq_evidence (link_id TEXT PRIMARY KEY, json TEXT NOT NULL)');
     requests = openDomainRequestJournal(db);
   } catch (error) { db.close(); throw error; }
   const read = db.prepare('SELECT version, json FROM state WHERE id = 1');
   const write = db.prepare('INSERT INTO state (id, version, json, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, json = excluded.json, updated_at = excluded.updated_at');
+  const writeRfq = db.prepare('INSERT INTO rfq_evidence (link_id, json) VALUES (?, ?) ON CONFLICT(link_id) DO UPDATE SET json = excluded.json');
+  const readRfq = db.prepare('SELECT json FROM rfq_evidence WHERE link_id = ?');
   const writeExecution = db.prepare('INSERT INTO executions (exec_id, exec_time, json) VALUES (?, ?, ?) ON CONFLICT(exec_id) DO UPDATE SET exec_time = excluded.exec_time, json = excluded.json');
   const readExecutions = db.prepare('SELECT json FROM executions ORDER BY exec_time, exec_id');
   const writeSample = db.prepare('INSERT OR REPLACE INTO samples (group_id, time, pnl) VALUES (?, ?, ?)');
@@ -53,6 +58,11 @@ export function openOptionsStore(file: string): OptionsStore {
       try { return JSON.parse(row.json); } catch { throw new Error('期权状态库内容无法解析'); }
     },
     requests,
+    saveRfqEvidence(linkId, evidence) { writeRfq.run(linkId, JSON.stringify(evidence)); },
+    readRfqEvidence(linkId) {
+      const row = readRfq.get(linkId) as { json: string } | undefined;
+      return row ? JSON.parse(row.json) as unknown : null;
+    },
     save(document, writeRequest) {
       const save = () => write.run(OPTIONS_STATE_VERSION, JSON.stringify(document), Date.now());
       if (!writeRequest) { save(); return; }

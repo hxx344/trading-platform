@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +14,8 @@ import { deploymentData } from '../src/mev/deploy-data.ts';
 import { MevError } from '../src/mev/engine.ts';
 import { createFakeChain } from '../src/mev/fake-chain.ts';
 import { contractAddress, KNOWN_FILE, parseRpcUrl, parseSetup, readKnown, readWallet, REDEPLOY_AFTER_MS, WALLET_FILE, writeWallet } from '../src/mev/setup.ts';
-import type { MevSetupView } from '../src/mev/views.ts';
+import type { MevSetupView, MevStateView } from '../src/mev/views.ts';
+import { MEV_FILE } from '../src/mev/store.ts';
 import { openMev, type MevSource } from '../src/service/mev.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
@@ -340,6 +342,95 @@ test('统一查询用部署原号恢复丢失的节点答复，重放与换会�
   await f.views().deploy(request, subject);
   await assert.rejects(f.views().deploy(request, another), { code: 'request_reused' });
   assert.equal(f.chain.state.sent.length, 1);
+
+  f.chain.state.send = 'accept';
+  const replacement = { ...request, requestId: randomUUID() };
+  await f.views().deploy(replacement, subject);
+  const replacementHash = f.chain.state.sent[1]!.hash;
+  assert.notEqual(replacementHash, hash);
+  const db = new DatabaseSync(join(f.dir, MEV_FILE));
+  try {
+    db.exec("CREATE TRIGGER lose_final_deploy_receipt BEFORE UPDATE ON domain_trade_requests WHEN json_extract(NEW.accepted, '$.value.contractStatus')='ready' BEGIN SELECT RAISE(ABORT, 'final receipt write failed'); END");
+    f.chain.state.deployed = true;
+    const address = contractAddress(OPERATOR, 0);
+    f.chain.mine(hash, 'success', { contractAddress: address });
+    f.chain.advance();
+    f.start();
+    await f.until(view => view.mode === 'observe', '原哈希已上链，模块可观察');
+    const proof = (id: string) => {
+      const status = f.views().tradeRequestStatus!('deploy', id, subject);
+      assert.equal(status.state, 'accepted');
+      assert.ok(status.state === 'accepted' && status.result.state === 'available');
+      return status.result.value as { hash: string; contractStatus: string; transactionStatus: string };
+    };
+    assert.deepEqual([proof(request.requestId).hash, proof(request.requestId).contractStatus, proof(request.requestId).transactionStatus], [hash, 'ready', 'mined-success']);
+    assert.deepEqual([proof(replacement.requestId).hash, proof(replacement.requestId).contractStatus, proof(replacement.requestId).transactionStatus], [replacementHash, 'ready', 'unknown']);
+    assert.equal(readWallet(f.dir)?.deploy, undefined);
+    assert.ok(readWallet(f.dir)?.deploymentChecks?.length);
+    await f.stop();
+    db.exec('DROP TRIGGER lose_final_deploy_receipt');
+    f.reopen();
+    assert.equal(readWallet(f.dir)?.deploymentChecks, undefined);
+    assert.equal(proof(request.requestId).transactionStatus, 'mined-success');
+    assert.equal(proof(replacement.requestId).transactionStatus, 'unknown');
+    assert.equal(f.chain.state.sent.length, 2);
+  } finally { db.close(); }
+});
+
+test('MEV 初始回执写入失败时没有发包，重开也没有伪造的在途部署', async t => {
+  const f = setup(t);
+  const subject = 'owner', request = { confirm: OPERATOR, requestId: randomUUID() };
+  f.start();
+  await f.views().setup({ privateKey: KEY, owner: OWNER });
+  // One numbered failure creates the journal and proves a refused preflight by its own number.
+  f.chain.state.balance = 1n;
+  await f.views().rpc({ rpcUrl: SECRET_RPC });
+  const denied = { ...request, requestId: randomUUID() };
+  await assert.rejects(f.views().deploy(denied, subject), { code: 'low_balance' });
+  assert.deepEqual(f.views().tradeRequestStatus!('deploy', denied.requestId, subject), { state: 'rejected', code: 'precondition_failed' });
+  await assert.rejects(f.views().deploy(denied, subject), { code: 'low_balance' });
+  f.chain.state.balance = 10n ** 16n;
+
+  const db = new DatabaseSync(join(f.dir, MEV_FILE));
+  try {
+    db.exec("CREATE TRIGGER lose_initial_deploy_receipt BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='deploy' BEGIN SELECT RAISE(ABORT, 'initial receipt write failed'); END");
+    await assert.rejects(f.views().deploy(request, subject), /initial receipt write failed/);
+    assert.equal(f.chain.state.sent.length, 0);
+    assert.equal(readWallet(f.dir)?.deploy, undefined);
+    assert.equal(readWallet(f.dir)?.stagedDeploy, undefined);
+    await f.stop();
+    f.reopen();
+    assert.equal(f.state().setup.stage, 'wallet');
+    assert.deepEqual(f.views().tradeRequestStatus!('deploy', request.requestId, subject), { state: 'unknown' });
+  } finally { db.close(); }
+});
+
+test('MEV 已授权的原会话停止在回执库拒绝写入时仍停发', async t => {
+  const executor = contractAddress(OPERATOR, 0);
+  const f = setup(t, { config: { executor, owner: OWNER }, secrets: { rpcUrl: SECRET_RPC, privateKey: KEY } });
+  f.chain.state.deployed = true;
+  f.start();
+  const ready = await f.until(view => view.mode === 'observe' && !!(view as MevStateView).head && !!(view as MevStateView).wallet, '引擎已读到链上状态') as State & MevStateView;
+  const subject = 'owner', startId = randomUUID();
+  await f.views().start({ confirm: OPERATOR, fault: ready.fault, haltReason: ready.haltReason, requestId: startId }, subject);
+  const liveSession = (f.state() as State & { liveSession: string }).liveSession;
+  assert.ok(liveSession);
+  const db = new DatabaseSync(join(f.dir, MEV_FILE));
+  try {
+    db.exec("CREATE TRIGGER fail_live_stop_reserve BEFORE INSERT ON domain_trade_requests WHEN NEW.operation='live-stop' BEGIN SELECT RAISE(ABORT, 'receipt store full'); END");
+    await assert.rejects(Promise.resolve(f.views().stop({ requestId: startId, liveSession }, subject)), { code: 'request_reused' });
+    await assert.rejects(Promise.resolve(f.views().stop({ requestId: randomUUID(), liveSession: randomUUID() }, subject)), { code: 'stale' });
+    assert.equal(f.state().mode, 'live');
+    const stopId = randomUUID();
+    assert.deepEqual(await f.views().stop({ requestId: stopId, liveSession }, subject), { mode: 'observe' });
+    assert.deepEqual(f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    await f.stop();
+    f.reopen();
+    f.start();
+    await f.until(view => view.mode === 'observe', '重启保持观察');
+    assert.deepEqual(f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    assert.equal(f.chain.state.sent.length, 0);
+  } finally { db.close(); }
 });
 
 test('部署没成：nonce 被用掉而地址上没有预期代码，连续几轮后清掉记录并说明，可以重新部署', async t => {

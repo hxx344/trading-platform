@@ -28,6 +28,7 @@ const subject = (request: ModuleRequest): string | undefined => request.access =
 export function optionsTradeRequests(view: OptionsHttpViews | undefined): TradeRequestStatusReader {
   return {
     operations: ['task-start', 'task-stop', 'auto-open', 'rfq-create', 'rfq-execute', 'rfq-cancel'],
+    writePaths: [`${prefix}tasks`, stopTask, `${prefix}auto-open`, `${prefix}rfq`, `${prefix}rfq/execute`, `${prefix}rfq/cancel`],
     read({ operation, requestId }, context) {
       return view?.tradeRequestStatus?.(operation, requestId, context.subject) ?? { state: 'unavailable' };
     },

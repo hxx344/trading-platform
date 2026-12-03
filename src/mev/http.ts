@@ -6,6 +6,7 @@ import type { MevViews } from '../service/mev.ts';
 export function mevTradeRequests(view: MevViews | undefined): TradeRequestStatusReader {
   return {
     operations: ['live-start', 'live-stop', 'deploy'],
+    writePaths: ['/api/mev/live/start', '/api/mev/live/stop', '/api/mev/setup/deploy'],
     read({ operation, requestId }, context) {
       return view?.tradeRequestStatus?.(operation, requestId, context.subject) ?? { state: 'unavailable' };
     },

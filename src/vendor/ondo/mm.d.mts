@@ -26,6 +26,7 @@ export interface OndoMarketMaker {
   stop(expected?: { sessionId?: unknown; live?: unknown }, recordStop?: () => void): Promise<OndoMarketMakerState>;
   cleanup(expectedRecovery?: string, recordCleanup?: () => void): Promise<OndoMarketMakerState>;
   discardRecovery(expectedRecovery?: string, recordDiscard?: () => void): OndoMarketMakerState;
+  recoveryOutcome(id: string): 'checked' | 'discarded' | null;
   prepareStop(): Promise<void>;
   restingOrders(): OndoRestingOrder[];
   close(waitMs?: number): Promise<void>;

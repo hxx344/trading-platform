@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { domainRequest, openDomainRequestJournal } from './domain-request-journal.ts';
+import { domainRequest, openDomainRequestJournal, preflightRefusal } from './domain-request-journal.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { createOndoMarketMaker, HttpError, type OndoMarketMaker } from '../vendor/ondo/mm.mjs';
@@ -123,6 +123,13 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
   try { requests = journal(); }
   catch (error) { say('warn')({ err: error }, '交易回执库不可用'); }
   const commands = () => requests ??= journal();
+  const receiptFailure = (error: unknown) => say('warn')({ err: error }, '无法保存减险操作回执，继续原操作');
+  const refusal = (error: unknown) => error instanceof HttpError ? preflightRefusal(error.status, 'ondo', error.message) : undefined;
+  const reduce = { replay: mm.state, allowWithoutReceipt: true, onStorageError: receiptFailure, refusal };
+  const reductionJournal = () => {
+    try { return commands(); }
+    catch (error) { receiptFailure(error); return undefined; }
+  };
   const snapshot = (state: ReturnType<typeof mm.state>, id: string) => ({
     phase: state.sessionId === id ? state.phase : 'stopped', sessionId: id,
     live: state.sessionId === id && state.live, recovery: state.recovery?.id === id ? state.recovery : null,
@@ -149,7 +156,7 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
         } });
         if (startedId) editor!.record({ kind: 'ondo-session', id: startedId }, snapshot(result, startedId));
         return result;
-      }, mm.state);
+      }, { replay: mm.state, refusal });
     },
     stop(body, subject) {
       const { requestId, ...input } = only(body ?? {}, 'sessionId', 'live', 'requestId');
@@ -157,28 +164,35 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
       if (!request) return mm.stop(input);
       if (input.live !== true || typeof input.sessionId !== 'string') throw new HttpError(400, '须提供页面所见的实盘会话');
       const id = input.sessionId;
-      return commands().run(request, 'stop', [id, true], async editor => {
+      const authority = reductionJournal();
+      if (!authority) return mm.stop(input);
+      return authority.run(request, 'stop', [id, true], async editor => {
         const reference = { kind: 'ondo-session', id };
-        // A storage failure must not prevent an authenticated stop in the current process.
-        const result = await mm.stop(input, () => {
-          try { editor!.record(reference, { phase: 'stopping', sessionId: id, live: true }); }
-          catch (error) { say('warn')({ err: error }, '无法保存停止回执，继续安全停止'); }
-        });
-        try { editor!.record(reference, snapshot(result, id)); }
-        catch (error) { say('warn')({ err: error }, '停止结果未能保存，请核对原会话'); }
+        const result = await mm.stop(input, editor && (() => {
+          try { editor.record(reference, { phase: 'stopping', sessionId: id, live: true }); }
+          catch (error) { receiptFailure(error); }
+        }));
+        try { editor?.record(reference, snapshot(result, id)); }
+        catch (error) { receiptFailure(error); }
         return result;
-      }, mm.state);
+      }, reduce);
     },
     cleanup(body, subject) {
       const { requestId, recoveryId } = only(body ?? {}, 'requestId', 'recoveryId');
       const request = domainRequest(requestId, subject);
       if (!request) return mm.cleanup();
       const id = recoveryTarget(recoveryId), reference = { kind: 'ondo-recovery', id };
-      return commands().run(request, 'cleanup', [id], async editor => {
-        const result = await mm.cleanup(id, () => editor!.record(reference, { phase: 'cleaning', recoveryId: id }));
-        editor!.record(reference, { phase: 'checked', recovery: result.recovery?.id === id ? result.recovery : null });
+      const authority = reductionJournal();
+      if (!authority) return mm.cleanup(id);
+      return authority.run(request, 'cleanup', [id], async editor => {
+        const result = await mm.cleanup(id, editor && (() => {
+          try { editor.record(reference, { phase: 'cleaning', recoveryId: id }); }
+          catch (error) { receiptFailure(error); }
+        }));
+        try { editor?.record(reference, { phase: 'checked', recovery: result.recovery?.id === id ? result.recovery : null }); }
+        catch (error) { receiptFailure(error); }
         return result;
-      }, mm.state);
+      }, reduce);
     },
     discardRecovery(body, subject) {
       const { requestId, recoveryId } = only(body ?? {}, 'requestId', 'recoveryId');
@@ -187,14 +201,21 @@ export async function createOndoModule(config: OndoServiceConfig, key: OndoCrede
       const id = recoveryTarget(recoveryId), reference = { kind: 'ondo-recovery', id };
       return commands().run(request, 'recovery-discard', [id], editor => {
         const result = mm.discardRecovery(id, () => editor!.record(reference, { phase: 'pending', recoveryId: id }));
-        editor!.record(reference, { phase: 'discarded', recovery: null });
+        try { editor!.record(reference, { phase: 'discarded', recovery: null }); }
+        catch (error) { say('warn')({ err: error }, '丢弃回执待核对原会话标记'); }
         return result;
-      }, mm.state);
+      }, { replay: mm.state, refusal });
     },
     tradeRequestStatus(operation, requestId, subject) {
       const result = requests?.status(operation, requestId, subject) ?? { state: 'unavailable' as const };
-      if (result.state !== 'accepted' || result.receipt.reference.kind !== 'ondo-session') return result;
-      const id = result.receipt.reference.id, current = mm.state();
+      if (result.state !== 'accepted') return result;
+      const { id, kind } = result.receipt.reference;
+      if (kind === 'ondo-recovery') {
+        const phase = mm.recoveryOutcome(id);
+        if (phase) return { ...result, result: { state: 'available', value: { phase, recovery: null } } };
+        return result;
+      }
+      const current = mm.state();
       if (current.recovery?.id === id) return { ...result, result: { state: 'available', value: { phase: 'recovery', sessionId: id, recovery: current.recovery } } };
       if (current.sessionId === id) return { ...result, result: { state: 'available', value: snapshot(current, id) } };
       if (result.result.state === 'available' && (result.result.value as { phase?: string }).phase === 'stopped') return result;

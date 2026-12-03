@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, UUID, text } from '../contracts.ts';
-import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestReceipt, type TradeRequestResolution } from '../trade-request.ts';
+import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestReceipt, type TradeRequestRejectionCode, type TradeRequestResolution } from '../trade-request.ts';
 
 export interface DomainRequest {
   requestId: string;
@@ -11,18 +11,41 @@ export interface DomainRequest {
 interface Accepted {
   receipt: TradeRequestReceipt;
   value: unknown;
+  index?: string;
 }
 
+interface Refused {
+  rejection: TradeRequestRejectionCode;
+  status: number;
+  code: string;
+  message: string;
+}
+
+type Evidence = Accepted | Refused;
+
 export interface DomainRequestEditor {
-  record(reference: TradeRequestReceipt['reference'], value: unknown, acceptedAt?: number): void;
+  record(reference: TradeRequestReceipt['reference'], value: unknown, acceptedAt?: number, index?: string): void;
 }
 
 type Stored = {
   operation: string;
   owner: string;
   fingerprint: string;
-  accepted: Accepted | null;
+  accepted: string | null;
 };
+
+interface RunOptions<T> {
+  replay?: () => T;
+  allowWithoutReceipt?: boolean;
+  onStorageError?: (cause: unknown) => void;
+  refusal?: (cause: unknown) => Refused | undefined;
+}
+
+export function preflightRefusal(status: number, code: string, message: string): Refused | undefined {
+  if (status === 400 || status === 422) return { rejection: 'invalid_request', status, code, message };
+  if (status === 409 && code !== 'trade_request_pending') return { rejection: 'precondition_failed', status, code, message };
+  return undefined;
+}
 
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -32,8 +55,7 @@ export function domainRequest(requestId: unknown, subject: string | undefined, p
   return { requestId: text(requestId, '请求编号', pattern), subject };
 }
 
-/** Each caller supplies its own database, already protected by its normal single-writer rules. */
-export function openDomainRequestJournal(db: DatabaseSync) {
+function prepareJournal(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS domain_trade_requests (
     id TEXT PRIMARY KEY, operation TEXT NOT NULL, owner TEXT NOT NULL, fingerprint TEXT NOT NULL,
     reference_id TEXT, accepted TEXT
@@ -43,57 +65,104 @@ export function openDomainRequestJournal(db: DatabaseSync) {
   const insert = db.prepare('INSERT OR IGNORE INTO domain_trade_requests (id, operation, owner, fingerprint) VALUES (?, ?, ?, ?)');
   const update = db.prepare('UPDATE domain_trade_requests SET reference_id = ?, accepted = ? WHERE id = ?');
   const related = db.prepare('SELECT id, operation, accepted FROM domain_trade_requests WHERE reference_id = ?');
-  const save = (id: string, accepted: Accepted): void => { update.run(accepted.receipt.reference.id, JSON.stringify(accepted), id); };
+  return {
+    read: (id: string) => get.get(id) as Stored | undefined,
+    insert,
+    related,
+    save: (id: string, evidence: Evidence) => update.run('receipt' in evidence ? evidence.index ?? evidence.receipt.reference.id : null, JSON.stringify(evidence), id),
+  };
+}
 
-  function read(id: string): Stored | null {
-    const row = get.get(id) as { operation: string; owner: string; fingerprint: string; accepted: string | null } | undefined;
-    return row ? { ...row, accepted: row.accepted === null ? null : JSON.parse(row.accepted) as Accepted } : null;
-  }
+const decision = (row: Stored | undefined): Evidence | null => row?.accepted ? JSON.parse(row.accepted) as Evidence : null;
+
+/** Each caller supplies its own database, already protected by its normal single-writer rules. */
+export function openDomainRequestJournal(db: DatabaseSync) {
+  let ledger: ReturnType<typeof prepareJournal> | undefined;
+  try { ledger = prepareJournal(db); }
+  catch { /* Keep the native store available. A command can try opening the receipt ledger again. */ }
 
   async function run<T>(
     request: DomainRequest | undefined,
     operation: string,
     intent: unknown,
     perform: (editor?: DomainRequestEditor) => T | Promise<T>,
-    replay?: () => T,
+    options: RunOptions<T> = {},
   ): Promise<T> {
     if (!request) return perform();
     const { requestId, subject } = request;
     const owner = digest(subject), fingerprint = digest(intent);
-    if (insert.run(requestId, operation, owner, fingerprint).changes === 0) {
-      const previous = read(requestId);
-      if (!previous || previous.operation !== operation || previous.owner !== owner || previous.fingerprint !== fingerprint) {
+    let statements: ReturnType<typeof prepareJournal>, previous: Stored | undefined;
+    try {
+      statements = ledger ??= prepareJournal(db);
+      previous = statements.read(requestId);
+      if (!previous && statements.insert.run(requestId, operation, owner, fingerprint).changes === 0) {
+        previous = statements.read(requestId);
+        if (!previous) throw new Error('原交易请求无法读取');
+      }
+    } catch (cause) {
+      if (!options.allowWithoutReceipt) throw cause;
+      options.onStorageError?.(cause);
+      return perform();
+    }
+    if (previous) {
+      if (previous.operation !== operation || previous.owner !== owner || previous.fingerprint !== fingerprint) {
         throw new ContractError(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号已被用于其他操作');
       }
-      if (!previous.accepted) throw new ContractError(409, 'trade_request_pending', '原请求结果尚未确认，请用原编号查询');
-      return replay ? replay() : previous.accepted.value as T;
+      const recorded = decision(previous);
+      if (!recorded) throw new ContractError(409, 'trade_request_pending', '原请求结果尚未确认，请用原编号查询');
+      if ('rejection' in recorded) throw new ContractError(recorded.status, recorded.code, recorded.message);
+      return options.replay ? options.replay() : recorded.value as T;
     }
-    return perform({
-      record(reference, value, acceptedAt = Date.now()) {
-        const previous = read(requestId)?.accepted;
-        if (previous && (previous.receipt.reference.kind !== reference.kind || previous.receipt.reference.id !== reference.id)) {
-          throw new Error('交易回执的业务引用已变化');
-        }
-        const receipt = previous?.receipt ?? { reference, acceptedAt };
-        save(requestId, { receipt, value });
-      },
-    });
+    let acceptanceWritten = false;
+    try {
+      return await perform({
+        record(reference, value, acceptedAt = Date.now(), index) {
+          const recorded = decision(statements.read(requestId));
+          if (recorded && (!('receipt' in recorded) || recorded.receipt.reference.kind !== reference.kind || recorded.receipt.reference.id !== reference.id || recorded.index !== index)) {
+            throw new Error('交易回执的业务引用已变化');
+          }
+          const receipt = recorded?.receipt ?? { reference, acceptedAt };
+          statements.save(requestId, { receipt, value, ...(index === undefined ? {} : { index }) });
+          acceptanceWritten = true;
+        },
+      });
+    } catch (cause) {
+      const refusal = !acceptanceWritten ? options.refusal?.(cause) : undefined;
+      if (refusal) {
+        try { statements.save(requestId, refusal); }
+        catch (error) { options.onStorageError?.(error); }
+      }
+      throw cause;
+    }
   }
 
   return {
     run,
-    has: (id: string): boolean => !!get.get(id),
+    has(id: string): boolean {
+      if (!ledger) throw new Error('交易回执库不可用');
+      return ledger.read(id) !== undefined;
+    },
     status(operation: string, id: string, subject: string): TradeRequestResolution {
-      const row = read(id);
-      if (!row?.accepted || row.operation !== operation || row.owner !== digest(subject)) return { state: 'unknown' };
-      return { state: 'accepted', receipt: row.accepted.receipt, result: { state: 'available', value: row.accepted.value } };
+      if (!ledger) return { state: 'unavailable' };
+      const row = ledger.read(id);
+      if (!row || row.operation !== operation || row.owner !== digest(subject)) return { state: 'unknown' };
+      const recorded = decision(row);
+      if (!recorded) return { state: 'unknown' };
+      if ('rejection' in recorded) return { state: 'rejected', code: recorded.rejection };
+      return { state: 'accepted', receipt: recorded.receipt, result: { state: 'available', value: recorded.value } };
+    },
+    values(referenceIndex: string): unknown[] {
+      if (!ledger) return [];
+      const records = ledger.related.all(referenceIndex) as { accepted: string }[];
+      return records.map(row => (JSON.parse(row.accepted) as Accepted).value);
     },
     revise(referenceId: string, project: (operation: string, value: unknown) => unknown | undefined): void {
-      const records = related.all(referenceId) as { id: string; operation: string; accepted: string }[];
+      if (!ledger) throw new Error('交易回执库不可用');
+      const records = ledger.related.all(referenceId) as { id: string; operation: string; accepted: string }[];
       for (const row of records) {
-        const accepted = JSON.parse(row.accepted) as Accepted;
-        const value = project(row.operation, accepted.value);
-        if (value !== undefined) save(row.id, { ...accepted, value });
+        const recorded = JSON.parse(row.accepted) as Accepted;
+        const value = project(row.operation, recorded.value);
+        if (value !== undefined) ledger.save(row.id, { ...recorded, value });
       }
     },
   };

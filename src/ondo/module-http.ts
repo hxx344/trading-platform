@@ -25,6 +25,7 @@ const subject = (request: ModuleRequest): string | undefined => request.access =
 export function ondoTradeRequests(view: OndoHttpViews | undefined): TradeRequestStatusReader {
   return {
     operations: ['start', 'stop', 'cleanup', 'recovery-discard'],
+    writePaths: [`${prefix}start`, `${prefix}stop`, `${prefix}cleanup`, `${prefix}recovery/discard`],
     read({ operation, requestId }, context) {
       return view?.tradeRequestStatus?.(operation, requestId, context.subject) ?? { state: 'unavailable' };
     },

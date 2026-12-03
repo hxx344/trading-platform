@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -276,11 +277,16 @@ test('统一查询和同号重放只核对原 Ondo 遗留会话', async t => {
   const first = { requestId, recoveryId: 'tpo-first-session' };
   setRecovery(first.recoveryId);
   module = await make();
-  await module.views.discardRecovery(first, subject);
-  assert.equal(existsSync(session), false);
+  const ledger = new DatabaseSync(join(dir, 'commands.sqlite'));
+  try {
+    ledger.exec("CREATE TRIGGER fail_final_receipt BEFORE UPDATE ON domain_trade_requests WHEN json_extract(NEW.accepted, '$.value.phase')='discarded' BEGIN SELECT RAISE(ABORT, 'final receipt write failed'); END");
+    await module.views.discardRecovery(first, subject);
+    assert.equal(existsSync(session), false);
+  } finally { ledger.close(); }
   const accepted = module.views.tradeRequestStatus('recovery-discard', requestId, subject);
   assert.equal(accepted.state, 'accepted');
   assert.equal(accepted.state === 'accepted' && accepted.receipt.reference.id, first.recoveryId);
+  assert.deepEqual(accepted.state === 'accepted' && accepted.result, { state: 'available', value: { phase: 'discarded', recovery: null } });
   await module.close();
 
   const second = 'tpo-second-session';
@@ -293,6 +299,55 @@ test('统一查询和同号重放只核对原 Ondo 遗留会话', async t => {
   assert.equal(existsSync(session), true);
   module.views.discardRecovery({});
   assert.equal(existsSync(session), false);
+});
+
+test('Ondo 回执写入失败时未启动不会留遗留会话，已授权停止仍生效', async t => {
+  const h = createHarness();
+  const writes: string[] = [];
+  class OfflineSocket extends EventTarget { readyState = 0; close() {} }
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (init?.method !== 'GET') writes.push(path);
+    if (path === '/v1/markets') return Response.json({ success: true, result: { perps: { tradingPairs: [
+      { market: 'NVDA-USD.P', quoteIncrement: '0.01', baseIncrement: '0.01', tradingState: 'TRADING' },
+    ] } } });
+    if (path === '/v1/perps/orders' || path === '/v1/perps/positions') return Response.json({ success: true, result: [] });
+    return Response.json({ success: true, result: [] });
+  };
+  const make = () => createOndoModule(parseOndoConfig({ initial: { ...LIVE, markets: ['NVDA-USD.P'] } }), KEY, h.dir, {
+    fetchImpl, WebSocketImpl: OfflineSocket, mmIntervalMs: 0, log: () => {}, locks: async () => ({ release() {} }),
+  });
+  let module = await make();
+  const db = new DatabaseSync(join(h.dir, 'ondo-mm', 'commands.sqlite'));
+  t.after(async () => { db.close(); await module.close(); h.dispose(); });
+  const subject = 'ondo-owner';
+  const config = module.views.save({ config: { ...LIVE, markets: ['NVDA-USD.P'] } }) as { revision: number };
+  const start = { revision: config.revision, confirmLive: true, confirmAccountWide: true };
+  db.exec("CREATE TRIGGER fail_start_receipt BEFORE UPDATE ON domain_trade_requests WHEN NEW.operation='start' BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END");
+  const failedId = randomUUID();
+  await assert.rejects(module.views.start({ ...start, requestId: failedId }, subject), /会话记录无法保存/);
+  assert.equal(existsSync(join(h.dir, 'ondo-mm', 'session.json')), false);
+  await module.close();
+  module = await make();
+  assert.equal((module.views.state() as { recovery: unknown }).recovery, null);
+  assert.deepEqual(module.views.tradeRequestStatus('start', failedId, subject), { state: 'unknown' });
+
+  db.exec('DROP TRIGGER fail_start_receipt');
+  const startId = randomUUID();
+  const opened = await module.views.start({ ...start, requestId: startId }, subject) as { sessionId: string; phase: string };
+  assert.equal(opened.phase, 'running');
+  db.exec("CREATE TRIGGER fail_stop_reserve BEFORE INSERT ON domain_trade_requests WHEN NEW.operation='stop' BEGIN SELECT RAISE(ABORT, 'receipt store full'); END");
+  await assert.rejects(module.views.stop({ sessionId: opened.sessionId, live: true, requestId: startId }, subject), { code: 'request_reused' });
+  await assert.rejects(module.views.stop({ sessionId: 'tpo-stale', live: true, requestId: randomUUID() }, subject), /会话已变化/);
+  assert.equal((module.views.state() as { phase: string }).phase, 'running');
+  const stopId = randomUUID();
+  const stopped = await module.views.stop({ sessionId: opened.sessionId, live: true, requestId: stopId }, subject) as { phase: string };
+  assert.equal(stopped.phase, 'stopped');
+  assert.deepEqual(module.views.tradeRequestStatus('stop', stopId, subject), { state: 'unknown' });
+  await module.close();
+  module = await make();
+  assert.equal((module.views.state() as { recovery: unknown }).recovery, null);
+  assert.deepEqual(writes, []);
 });
 
 test('专用账户的本机进程锁防止重复启动，状态和错误不返回密钥', async () => {

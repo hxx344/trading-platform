@@ -20,6 +20,12 @@ export const DEFAULT_RPC_URL = 'https://mainnet.base.org';
 export const REDEPLOY_AFTER_MS = 5 * 60_000;
 
 export interface PendingDeploy { nonce: number; hash: string; maxFeePerGas: string; maxPriorityFeePerGas: string; at: number }
+export interface DeploymentCheck {
+  nonce: number;
+  owner: string;
+  contractStatus: 'ready' | 'nonce-spent';
+  outcomes: Record<string, 'mined-success' | 'mined-reverted'>;
+}
 export interface MevWallet {
   privateKey: string;
   /** 利润收款地址，也是执行合约的 owner。 */
@@ -29,15 +35,32 @@ export interface MevWallet {
   /** 部署完成并核对过代码后才有。 */
   executor?: string;
   deploy?: PendingDeploy;
+  stagedDeploy?: PendingDeploy;
+  deploymentChecks?: DeploymentCheck[];
 }
+
+const validPending = (value: unknown): boolean => {
+  if (!value || typeof value !== 'object') return false;
+  const pending = value as Record<string, unknown>;
+  return Number.isSafeInteger(pending.nonce) && typeof pending.hash === 'string'
+    && typeof pending.maxFeePerGas === 'string' && typeof pending.maxPriorityFeePerGas === 'string' && Number.isFinite(pending.at);
+};
+const validDeploymentCheck = (value: unknown): boolean => {
+  if (!value || typeof value !== 'object') return false;
+  const check = value as Record<string, unknown>;
+  return Number.isSafeInteger(check.nonce) && isAddress(check.owner) && ['ready', 'nonce-spent'].includes(String(check.contractStatus))
+    && !!check.outcomes && typeof check.outcomes === 'object' && !Array.isArray(check.outcomes)
+    && Object.entries(check.outcomes).every(([hash, outcome]) => /^0x[0-9a-f]{64}$/i.test(hash) && (outcome === 'mined-success' || outcome === 'mined-reverted'));
+};
 
 const validWallet = (value: unknown): value is MevWallet => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const raw = value as Record<string, unknown>, deploy = raw.deploy as Record<string, unknown> | undefined;
+  const raw = value as Record<string, unknown>;
   return typeof raw.privateKey === 'string' && /^0x[0-9a-fA-F]{64}$/.test(raw.privateKey) && isAddress(raw.owner)
     && (raw.rpcUrl === undefined || validRpcUrl(raw.rpcUrl)) && (raw.executor === undefined || isAddress(raw.executor))
-    && (deploy === undefined || (!!deploy && typeof deploy === 'object' && Number.isSafeInteger(deploy.nonce) && typeof deploy.hash === 'string'
-      && typeof deploy.maxFeePerGas === 'string' && typeof deploy.maxPriorityFeePerGas === 'string' && Number.isFinite(deploy.at)));
+    && (raw.deploy === undefined || validPending(raw.deploy))
+    && (raw.stagedDeploy === undefined || validPending(raw.stagedDeploy))
+    && (raw.deploymentChecks === undefined || (Array.isArray(raw.deploymentChecks) && raw.deploymentChecks.every(validDeploymentCheck)));
 };
 
 /** 没有文件返回 null；读不懂时抛错（不带文件内容）。 */

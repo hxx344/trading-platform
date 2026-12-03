@@ -307,11 +307,12 @@ function addressFailures(make: () => LoginThrottle) {
 const sameSecret = (given: string, expected: string): boolean =>
   timingSafeEqual(createHash('sha256').update(given).digest(), createHash('sha256').update(expected).digest());
 
-export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp = views?.moduleHttp, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
+export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp: mountedHttp, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
   if (!accessToken) throw new Error('需要访问令牌');
   if (session !== undefined && sameSecret(session, accessToken)) throw new Error('会话值不能与访问令牌相同');
   const sessions = given ?? openSessionStore({ seed: session === undefined ? [] : [session] });
   const commonExecution = registerModuleHttp([executionHttp(executor)]);
+  const moduleHttp = mountedHttp ?? views?.moduleHttp;
   // The executor records which session asked for each command; it gets a digest, so the stored rows never hold the cookie.
   const requestSessions = new WeakMap<IncomingMessage, { value: string; session: SessionInfo }>();
   const sessionId = (request: IncomingMessage): string => {
@@ -714,6 +715,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const token = tokenAnswers.get(response);
       return send(response, 200, token && !token.scopes.includes('portfolio') ? readTokenSystemStatus(view) : view);
     }
+    if (isSettingsPath(url.pathname) && await serveSettingsRoute({
+      path: url.pathname, kind, request, response, imports, update: views?.update, privateSocket,
+      token: tokenAnswers.has(response), send, handOff,
+    })) return;
+    // Production mounts the migrated families explicitly. The view fixtures below still use their previous dispatch.
+    const mountedRoute = mountedHttp?.match(method, url.pathname);
+    if (mountedRoute) return serveModule(request, response, url, method, mountedRoute);
     if (request.method === 'GET' && (url.pathname === '/api/oil/market' || url.pathname === '/api/oil/state')) {
       if (!views?.oil) return send(response, 404, { code: 'not_found', message: '本服务没有配置原油执行' });
       return send(response, 200, url.pathname === '/api/oil/market' ? views.oil.market() : views.oil.state());
@@ -1232,10 +1240,6 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (typeof intervalMinutes !== 'number') return send(response, 400, { code: 'summary_interval', message: '间隔须为整数分钟' });
       return send(response, 200, views.summary.setInterval(intervalMinutes));
     }
-    if (isSettingsPath(url.pathname) && await serveSettingsRoute({
-      path: url.pathname, kind, request, response, imports, update: views?.update, privateSocket,
-      token: tokenAnswers.has(response), send, handOff,
-    })) return;
     if (request.method === 'GET' && url.pathname === '/api/native-spread/var-session') {
       if (!views?.nativeSpread?.varSession) return send(response, 404, { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' });
       return send(response, 200, views.nativeSpread.varSession.view());
@@ -1310,7 +1314,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       return send(response, 200, executor.restartAdl({ incidentId: adlRestart[1], requestId: body.requestId }, sessionId(request)));
     }
     // Existing explicit API branches keep their precedence during the migration.
-    const moduleRoute = moduleHttp?.match(method, url.pathname);
+    const moduleRoute = mountedHttp ? undefined : moduleHttp?.match(method, url.pathname);
     if (moduleRoute) {
       if (configuredMarket && method === 'GET') monitorReads.set(response, configuredMarket);
       return serveModule(request, response, url, method, moduleRoute);

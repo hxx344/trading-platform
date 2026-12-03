@@ -81,10 +81,10 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
             const oldest = Math.min(...books.map(book => Math.min(book.receivedAt, book.sourceTime ?? book.receivedAt)));
             return { at, validUntil: oldest + sendQuoteMaxAgeMs + 1 };
           },
-          confirmInTransaction(command, session) {
+          confirmInTransaction(command, session, sampleAcceptanceTime) {
             assert.equal(db.isTransaction, true);
             controls.submitted.push({ command, session });
-            const answer = hooks.confirmInTransaction(command, session);
+            const answer = hooks.confirmInTransaction(command, session, sampleAcceptanceTime);
             return controls.receipt === 'known' ? answer : { accepted: 'unknown' };
           },
           confirmedJob(requestId, previewId, session) {

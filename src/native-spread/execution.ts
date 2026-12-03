@@ -33,7 +33,7 @@ type NativeRuleAcceptance = { accepted: true; job: { id: string } } | { accepted
 export interface NativeRuleExecution {
   /** onQuoteRead observes each internal leg read before the preview result is delivered. */
   preview(ticket: NativeTicket, session: string, bounds: [string, string], openCap?: string, onQuoteRead?: () => void): Promise<NativeRulePreview>;
-  confirmInTransaction(body: Confirm, session: string): NativeRuleAcceptance;
+  confirmInTransaction(body: Confirm, session: string, sampleAcceptanceTime?: () => number): NativeRuleAcceptance;
   confirmedJob?(requestId: string, previewId: string, session: string): string | null;
   job(id: string): NativeRuleResult;
 }
@@ -51,8 +51,8 @@ export interface NativeRuleHooks extends NativeRuleExecution {
 }
 
 /** Must run in the same fenced SQLite transaction as the owning rule's progress update. */
-export function acceptNativeIntent(execution: NativeRuleExecution, command: Confirm, session: string): string {
-  const answer = execution.confirmInTransaction(command, session);
+export function acceptNativeIntent(execution: NativeRuleExecution, command: Confirm, session: string, sampleAcceptanceTime?: () => number): string {
+  const answer = execution.confirmInTransaction(command, session, sampleAcceptanceTime);
   if (answer.accepted === true) return answer.job.id;
   let id: string | null | undefined;
   try { id = execution.confirmedJob?.(command.requestId, command.previewId, session); }

@@ -228,16 +228,24 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const now = sampleClock();
       const basis = quoteClock.observe(now);
       valid &&= basis?.epoch === epoch && !crossedClockStep(timing, now);
-      return valid;
+      return valid ? now : null;
     };
     observe();
     return observe;
   }
-  function continuousPreviewValid(id: string, books: NativeRuleBooks, timing: NativeOpenTime, evidence?: NativeRuleBooks) {
-    if (!evidence || !coversNextObservation(timing, checkWall(books)) || evidence.some((quote, i) =>
-      quote.connectionGeneration !== books[i]!.connectionGeneration || quote.venue !== books[i]!.venue || quote.symbol !== books[i]!.symbol)) return false;
+  function continuousAcceptanceTime(id: string, books: NativeRuleBooks, timing: NativeOpenTime, observe: ReturnType<typeof watchPreviewClock>, evidence?: NativeRuleBooks) {
+    const invalid = () => reject('quote_incomplete', '持续开仓观察在预览期间已失效，请等待新盘口', 409);
+    if (!observe() || !evidence || !coversNextObservation(timing, checkWall(books)) || evidence.some((quote, i) =>
+      quote.connectionGeneration !== books[i]!.connectionGeneration || quote.venue !== books[i]!.venue || quote.symbol !== books[i]!.symbol)) return invalid();
     const preview = checkSources(id, evidence).timing;
-    return coversNextObservation(timing, preview) && monotonicNow() < Math.min(timing.monotonicValidUntil, preview.monotonicValidUntil);
+    if (!coversNextObservation(timing, preview)) return invalid();
+    const wallValidUntil = Math.min(timing.wallValidUntil, preview.wallValidUntil);
+    const monotonicValidUntil = Math.min(timing.monotonicValidUntil, preview.monotonicValidUntil);
+    return () => {
+      const now = observe();
+      if (!now || now.wallAt >= wallValidUntil || now.monotonicAt >= monotonicValidUntil) return invalid();
+      return now.wallAt;
+    };
   }
   async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean) {
     if (inFlight(rule.phase)) { reconcile(rule); return; }
@@ -286,10 +294,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     validatePlan(rule, plan, action);
     hooks.fence(() => {
       if (!current()) return;
-      if (observePreviewClock && (!observePreviewClock() || !continuousPreviewValid(rule.id, books, timing, plan.quoteEvidence) || !observePreviewClock())) {
-        return reject('quote_incomplete', '持续开仓观察在预览期间已失效，请等待新盘口', 409);
-      }
-      const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session);
+      const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock, plan.quoteEvidence);
+      const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session, sampleAcceptanceTime);
       rule.pending = { jobId, action }; rule.lastJob = jobId;
       rule.phase = 'working'; rule.note = action === 'open' ? '开仓执行中' : '平仓执行中';
       // A job cannot survive without its owning rule's progress, or vice versa.

@@ -52,12 +52,12 @@ export function createAcceptance<View>({
     return row.job_id;
   }
 
-  function consumePreview(previewId: string, jobId: string, requestId: string, kind: ConfirmKind, digest: string, session: string): void {
+  function consumePreview(previewId: string, jobId: string, requestId: string, kind: ConfirmKind, digest: string, session: string, acceptedAt?: number): void {
     db.prepare('UPDATE previews SET consumed_job = ? WHERE id = ?').run(jobId, previewId);
-    db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, kind, digest, session, jobId, now());
+    db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, kind, digest, session, jobId, acceptedAt ?? now());
   }
 
-  function confirmInTransaction(body: Confirm, session: string) {
+  function confirmInTransaction(body: Confirm, session: string, sampleAcceptanceTime?: () => number) {
     const kind = 'confirm', payload = commandDigest({ kind, previewId: body.previewId, confirmLive: body.confirmLive });
     const existing = previousConfirm(body.requestId, kind, payload, session);
     if (existing !== null) return { accepted: true as const, duplicate: true, job: jobView(existing) };
@@ -66,8 +66,8 @@ export function createAcceptance<View>({
       if (plan.intent.native.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
       guardNative(plan.intent.native, session);
     }
-    const job = insertJob(plan, plan.id, body.requestId);
-    consumePreview(plan.id, job.id, body.requestId, kind, payload, session);
+    const job = insertJob(plan, plan.id, body.requestId, { sampleAcceptanceTime });
+    consumePreview(plan.id, job.id, body.requestId, kind, payload, session, sampleAcceptanceTime ? job.createdAt : undefined);
     return { accepted: true as const, duplicate: false, job: jobView(job.id) };
   }
 
@@ -75,7 +75,9 @@ export function createAcceptance<View>({
    * Inside confirm's write transaction: the plan's accounts as previewed and its symbols free, then the job, its locks and
    * its accepted event. Any refusal rolls the whole transaction back.
    */
-  function insertJob(plan: Preview, previewId: string, requestId: string, group?: JobGroup & { jobId: string }): Job {
+  function insertJob(plan: Preview, previewId: string, requestId: string, {
+    group, sampleAcceptanceTime,
+  }: { group?: JobGroup & { jobId: string }; sampleAcceptanceTime?: () => number } = {}): Job {
     for (const leg of plan.legs) {
       if (!accountMatches(leg)) reject('binding_changed', `${VENUE_NAMES[leg.venue]} 账户绑定已变化，请重新预览`, 409);
       if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${leg.accountKey}:${leg.symbol}`)) reject('symbol_locked', group ? `${VENUE_NAMES[leg.venue]} ${leg.symbol} 已有未结束任务，四腿整体不确认` : '所选合约已有未结束任务', 409);
@@ -86,11 +88,15 @@ export function createAcceptance<View>({
     const action = plan.rebalance ? REBALANCE_ACTION[plan.rebalance.method] : plan.intent.action;
     // Inside the write transaction, so two confirms cannot both fit under the running total.
     checkPlanNotional(plan, action);
-    const base = { id: group?.jobId ?? randomUUID(), ...(plan.intent.market === 'native' ? { market: 'native' as const } : {}), ...(!plan.rebalance && plan.nativeOpenCap ? { nativeOpenCap: plan.nativeOpenCap } : {}), status: 'accepted' as const, reason: null, createdAt: now(), deadlineAt: now() + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
+    const id = group?.jobId ?? randomUUID();
+    const insert = db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)');
+    // Validate any caller-provided acceptance time after the reads, just before writing the job.
+    const acceptedAt = sampleAcceptanceTime?.();
+    const base = { id, ...(plan.intent.market === 'native' ? { market: 'native' as const } : {}), ...(!plan.rebalance && plan.nativeOpenCap ? { nativeOpenCap: plan.nativeOpenCap } : {}), status: 'accepted' as const, reason: null, createdAt: acceptedAt ?? now(), deadlineAt: (acceptedAt ?? now()) + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
     const job: Job = plan.rebalance
       ? { ...base, legs: plan.legs, rebalance: { method: plan.rebalance.method, counter: plan.rebalance.counter } }
       : { ...base, legs: plan.legs, ...(plan.batches && plan.intent.batches ? { batches: plan.batches, batchIntervalMs: plan.intent.batches.intervalMs, batchDoneAt: null } : {}), ...(group ? { group: { id: group.id, index: group.index, peer: group.peer }, peerHalt: null } : {}) };
-    db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)').run(job.id, job.status, job.createdAt, job.createdAt, JSON.stringify(job));
+    insert.run(job.id, job.status, job.createdAt, job.createdAt, JSON.stringify(job));
     for (const resource of lockResources(job)) db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(resource, job.id);
     acceptedEvent(job.id, { previewId, requestId, ...(group ? { group: group.id, peer: group.peer } : {}) });
     return job;
@@ -108,7 +114,7 @@ export function createAcceptance<View>({
     if (plan.fourLeg !== true) reject('preview_invalid', '这不是四腿预览，请用普通确认', 409);
     if (plan.writerGeneration !== generation()) reject('preview_generation', '执行器已重启或换代，请重新预览', 409);
     const group = randomUUID(), ids = [randomUUID(), randomUUID()] as const;
-    const jobs = plan.parts.map((part, index) => insertJob(part, plan.id, body.requestId, { id: group, index: index as 0 | 1, peer: ids[1 - index] as string, jobId: ids[index] as string }));
+    const jobs = plan.parts.map((part, index) => insertJob(part, plan.id, body.requestId, { group: { id: group, index: index as 0 | 1, peer: ids[1 - index] as string, jobId: ids[index] as string } }));
     consumePreview(plan.id, jobs[0]!.id, body.requestId, kind, payload, session);
     return { accepted: true as const, duplicate: false, group, jobs: jobs.map(job => jobView(job.id)) };
   }

@@ -55,6 +55,7 @@ function fixture() {
   return {
     h, controls, wallOrigin, advance, sample, sampleThrough,
     get elapsed() { return elapsed; },
+    advanceClocks(wallMs: number, monotonicMs: number) { h.clock.now += wallMs; elapsed += monotonicMs; },
     writes: () => ['jobs', 'commands', 'locks'].map(table => h.store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n),
     async start() {
       const preview = await h.ex.nativePreview(ticket, SESSION);
@@ -180,6 +181,42 @@ test('原生规则在确认事务最后一次报价校验跨过有效期时仍�
   assert.equal(checks, 2);
   assert.deepEqual(f.writes(), [0, 0, 0]);
 });
+
+for (const [wallMs, monotonicMs] of [[0, 0], [1, 1], [500, 500], [1, 0], [0, 1]] as const) {
+  test(`原生规则首笔写入前墙钟前进 ${wallMs} 毫秒、单调钟前进 ${monotonicMs} 毫秒`, async t => {
+    const f = fixture();
+    t.after(f.close);
+    await f.start();
+    await f.sampleThrough(25_000);
+
+    const db = f.h.store.db;
+    const prepare = db.prepare.bind(db);
+    let reachedInsert = false;
+    f.controls.afterPreview = () => {
+      f.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs);
+      t.mock.method(db, 'prepare', (sql: string) => {
+        const statement = prepare(sql);
+        if (!reachedInsert && sql.startsWith('INSERT INTO jobs(')) {
+          assert.equal(db.isTransaction, true);
+          reachedInsert = true;
+          f.advanceClocks(wallMs, monotonicMs);
+        }
+        return statement;
+      });
+    };
+    await f.sample(5_000);
+
+    assert.equal(reachedInsert, true);
+    assert.deepEqual([f.h.clock.now - f.wallOrigin, f.elapsed], [40_000 + wallMs, 40_000 + monotonicMs]);
+    const accepted = wallMs === 0 && monotonicMs === 0;
+    assert.deepEqual(f.writes(), accepted ? [1, 1, 2] : [0, 0, 0]);
+    assert.equal(f.h.ex.nativeState().rules[0]!.phase, accepted ? 'working' : 'waiting');
+    if (accepted) {
+      assert.equal(db.prepare('SELECT created_at FROM jobs').get()!.created_at, f.wallOrigin + 40_000);
+      assert.equal(db.prepare('SELECT accepted_at FROM commands').get()!.accepted_at, f.wallOrigin + 40_000);
+    }
+  });
+}
 
 test('正常连接换代沿用原入口，从新代次观察满 30 秒才受理', async t => {
   const f = fixture();

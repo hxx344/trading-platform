@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoaderCircle, Play, RefreshCw, Save, Square } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
-import { submitDomainTrade } from '../domain-trade-requests.ts';
+import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade, type ScopedTradeStop } from '../domain-trade-requests.ts';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { useDialogGuard } from '../AppDialog.tsx';
 import type { OndoMmConfig, OndoMmSide, OndoMmSnapshot } from './ondo-mm-types.ts';
@@ -43,6 +43,9 @@ const message = (reason: unknown) => reason instanceof Error ? reason.message : 
 const marketList = (text: string) => text.split(/[\s,，、]+/).filter(Boolean).map(item => item.toUpperCase());
 const stopNotice = (live: boolean) => live ? '实盘已停止，已核对本模块挂单。请核实账户余仓。' : '观察已停止，本次统计已保留。';
 const STOP_SESSION_CHANGED = '会话已变化，本次请求未停止新会话。请核对刷新后的运行状态。';
+const validSnapshot = (data: OndoMmSnapshot) => typeof data?.live === 'boolean' && Number.isInteger(data.revision)
+  && ['running', 'stopping', 'stopped'].includes(data.phase) && (data.sessionId === null || typeof data.sessionId === 'string')
+  && Array.isArray(data.config?.markets) && Array.isArray(data.markets) && Array.isArray(data.leftPositions);
 
 function SideCell({ side }: { side: OndoMmSide }) {
   if (side.state === 'none') return <td><span className="muted">未挂</span>{side.reason ? <small>{REASONS[side.reason] ?? side.reason}</small> : null}</td>;
@@ -104,7 +107,7 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
     const controller = new AbortController(); lifetime.current = controller;
     return () => { controller.abort(); };
   }, []);
-  const execute = async (name: string, path: string, method: 'POST' | 'PUT', body: unknown, done: string, replace: () => boolean | undefined = () => undefined, timeoutMs = 30_000, operation?: string, stopTarget?: string): Promise<{ data: OndoMmSnapshot } | { error: unknown } | null> => {
+  const execute = async (name: string, path: string, method: 'POST' | 'PUT', body: unknown, done: string, replace: () => boolean | undefined = () => undefined, timeoutMs = 30_000, operation?: string, stopping?: ScopedTradeStop): Promise<{ data: OndoMmSnapshot } | { error: unknown } | null> => {
     const signal = lifetime.current?.signal;
     if (!signal || signal.aborted || busyRef.current) return null;
     busyRef.current = true;
@@ -112,8 +115,18 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
     try {
       const route = operation ? tradeRequestWritePath(`${ROOT}${path}`) : ROOT + path;
       const send = (input: unknown) => api<OndoMmSnapshot>(route, { method, body: input, signal, timeoutMs });
-      const data = await (operation ? submitDomainTrade('ondo', operation, requestId => send({ ...(body as object), requestId }), stopTarget) : send(body));
-      if (signal.aborted) return null;
+      const result = operation ? await submitDomainTrade('ondo', operation, requestId => send({ ...(body as object), requestId }), {
+        accepts: data => validSnapshot(data) && (operation === 'start' ? data.phase === 'running' && data.live && typeof data.sessionId === 'string'
+          : operation === 'stop' ? data.phase === 'stopped' && !data.live || data.phase === 'stopping' && data.live && data.sessionId === stopping?.target
+            : data.phase === 'stopped' && (data.recovery === null || typeof data.recovery?.id === 'string')),
+        stop: stopping,
+      }) : { state: 'submitted' as const, value: await send(body) };
+      if (signal.aborted || result.state === 'cancelled') return null;
+      if (result.state === 'recovered') {
+        setNotice(confirmedDomainTrade(result.requestId)); void resource.refresh();
+        return null;
+      }
+      const data = result.value;
       if (!data.config) throw new Error('服务应答缺少挂单状态，正在重新读取。');
       accept(data, replace()); resource.commit(data); setNotice(done);
       return { data };
@@ -148,7 +161,18 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
   const stop = async () => {
     if (!stopRequest || busyRef.current) return;
     setStopPending(null);
-    const result = await execute('stop', '/stop', 'POST', stopRequest, '', undefined, 60_000, stopRequest.live ? 'stop' : undefined, stopRequest.live ? stopRequest.sessionId : undefined);
+    const result = await execute('stop', '/stop', 'POST', stopRequest, '', undefined, 60_000, stopRequest.live ? 'stop' : undefined, stopRequest.live ? {
+      target: stopRequest.sessionId,
+      visible: dialog.isAlive,
+      current: async () => {
+        const seen = await api<OndoMmSnapshot>(ONDO_STATE_PATH, { timeoutMs: ONDO_READ_TIMEOUT_MS });
+        return dialog.isAlive() && (seen?.phase === 'running' || seen?.phase === 'stopping')
+          && seen.live === true && seen.sessionId === stopRequest.sessionId;
+      },
+      confirm: original => dialog.confirm(scopedStopQuestion(original, '确认停止当前 Ondo 实盘会话并撤单？'), {
+        title: '确认再次停止挂单', confirmLabel: '停止并撤单', tone: 'danger',
+      }),
+    } : undefined);
     if (!result) return;
     if ('error' in result) {
       if (result.error instanceof ApiError) {

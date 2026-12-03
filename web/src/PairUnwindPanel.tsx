@@ -3,7 +3,7 @@ import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { formatNumber as fmt } from './number-format.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
-import { submitDomainTrade } from './domain-trade-requests.ts';
+import { scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { clock, stamp } from './labels.ts';
@@ -49,6 +49,13 @@ function legLabel(task: UnwindTaskView, leg: 'sellLong' | 'buyShort'): string {
   return leg === 'sellLong' ? `${tag} 平多卖出` : `${tag} 平空买入`;
 }
 
+type UnwindAnswer = { duplicate: boolean; task: UnwindTaskView };
+const acceptsUnwind = (answer: UnwindAnswer, pairId: string) => typeof answer?.duplicate === 'boolean'
+  && typeof answer.task?.id === 'string' && answer.task.pairId === pairId
+  && typeof answer.task.status === 'string' && Object.hasOwn(UNWIND_STATUS_LABELS, answer.task.status);
+
+const canEndTask = (status: UnwindTaskView['status']) => status !== 'completed' && status !== 'canceled' && status !== 'stopping';
+
 function ActiveTaskView({
   task, orders, pairEnabled, hasOpenAdl, stale, onRefresh,
 }: {
@@ -68,24 +75,38 @@ function ActiveTaskView({
   const sourceTag = task.market?.source === 'ws' ? ' · WS 实时' : task.market?.source === 'rest' ? ' · REST 兜底' : '';
   const canPause = task.status === 'running';
   const canResume = (task.status === 'paused' || task.status === 'halted') && pairEnabled && !hasOpenAdl;
-  const canCancel = task.status !== 'completed' && task.status !== 'canceled' && task.status !== 'stopping';
+  const canCancel = canEndTask(task.status);
+  const currentStatus = useRef(task.status);
+  currentStatus.current = task.status;
 
   const runAction = async (op: 'pause' | 'resume' | 'cancel') => {
     if (busyRef.current) return;
-    if (op === 'cancel') {
-      const ok = await dialog.confirm(
-        `确认结束 ${task.symbol} 双边拆单任务？服务端会撤销全部在途 ${tif} 挂单并结束任务（已成交部分保留）。`,
-        { title: '确认结束拆单任务', confirmLabel: '结束任务', tone: 'danger' },
-      );
-      if (!ok || !dialog.isAlive()) return;
-    }
     busyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
-      await submitDomainTrade('aster-gtx', op, requestId =>
-        api(tradeRequestWritePath(`/api/aster/unwind/${encodeURIComponent(task.id)}/${op}`), { body: { requestId }, timeoutMs: 25_000 }), op === 'resume' ? undefined : task.id);
-      if (dialog.isAlive()) onRefresh();
+      const result = await submitDomainTrade('aster-gtx', op, requestId =>
+        api<UnwindAnswer>(tradeRequestWritePath(`/api/aster/unwind/${encodeURIComponent(task.id)}/${op}`), { body: { requestId }, timeoutMs: 25_000 }), {
+        accepts: answer => acceptsUnwind(answer, task.pairId) && answer.task.id === task.id,
+        stop: op === 'resume' ? undefined : {
+          target: task.id,
+          visible: () => dialog.isAlive() && (op === 'pause' ? currentStatus.current === 'running' : canEndTask(currentStatus.current)),
+          current: async () => {
+            const latest = await api<UnwindStateView>(`/api/aster/unwind/state?pairId=${encodeURIComponent(task.pairId)}`);
+            const active = latest?.activeTask;
+            return dialog.isAlive() && latest?.available === true && latest.pairId === task.pairId && active?.id === task.id
+              && (op === 'pause' ? active.status === 'running' : canEndTask(active.status));
+          },
+          confirmFirst: op === 'cancel',
+          confirm: original => dialog.confirm(scopedStopQuestion(original, op === 'cancel'
+            ? `确认结束 ${task.symbol} 双边拆单任务？将撤销该任务在途的 ${tif} 挂单，保留已成交部分。`
+            : `确认暂停 ${task.symbol} 双边拆单任务并撤销该任务的在途挂单？`), {
+            title: op === 'cancel' ? '确认结束拆单任务' : '确认再次暂停拆单任务',
+            confirmLabel: op === 'cancel' ? '结束任务' : '暂停任务', tone: 'danger',
+          }),
+        },
+      });
+      if (result.state !== 'cancelled' && dialog.isAlive()) onRefresh();
     } catch (error) {
       if (dialog.isAlive()) setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -229,6 +250,8 @@ export function PairUnwindPanel({
   const recentTasks = data?.recentTasks ?? [];
   const latestPairTaskId = recentTasks[0]?.id ?? null;
   const currentMarker = `${activeTask?.id ?? ''}|${latestPairTaskId ?? ''}`;
+  const currentScope = useRef({ pairId: pair.id, marker: currentMarker });
+  currentScope.current = { pairId: pair.id, marker: currentMarker };
   const [scopedDraft, setScopedDraft] = useState<ScopedDraft | null>(null);
   const [prefs, setPrefs] = useState<StoredUnwindPrefs>(() => readStoredUnwindPrefs().prefs);
   const prefsRef = useRef<StoredUnwindPrefs>(prefs);
@@ -312,19 +335,29 @@ export function PairUnwindPanel({
     setFormError(null);
     try {
       const preview = await api<UnwindPreviewView>('/api/aster/unwind/preview', { body, timeoutMs: 20_000 });
-      if (!dialog.isAlive()) return;
-      const confirmed = await dialog.confirm(unwindConfirmText(preview), {
-        title: `确认启动双边挂单平仓 · ${preview.symbol}`,
-        confirmLabel: '确认启动',
+      if (!dialog.isAlive() || preview?.pairId !== pair.id || preview.symbol !== body.symbol) return;
+      const result = await submitDomainTrade('aster-gtx', 'start', requestId =>
+        api<UnwindAnswer>(tradeRequestWritePath('/api/aster/unwind/start'), { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }), {
+        accepts: answer => acceptsUnwind(answer, preview.pairId) && answer.task.symbol === preview.symbol,
+        preview: {
+          id: preview.previewId,
+          current: async () => {
+            const latest = await api<UnwindStateView>(path);
+            const scope = currentScope.current;
+            return dialog.isAlive() && scope.pairId === pair.id && scope.marker === currentMarker
+              && Date.now() < preview.expiresAt && latest?.pairId === pair.id && latest.available && latest.pairEnabled
+              && !latest.hasOpenAdl && latest.activeTask === null && (latest.recentTasks?.[0]?.id ?? null) === latestPairTaskId;
+          },
+          confirm: original => dialog.confirm(original
+            ? `原请求 ${original} 的受理结果未知，将继续保留原编号。请核对本次新预览。\n\n${unwindConfirmText(preview)}`
+            : unwindConfirmText(preview), { title: `确认启动双边挂单平仓 · ${preview.symbol}`, confirmLabel: '确认启动' }),
+        },
       });
-      if (!confirmed || !dialog.isAlive()) return;
-      await submitDomainTrade('aster-gtx', 'start', requestId =>
-        api(tradeRequestWritePath('/api/aster/unwind/start'), { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }));
-      if (dialog.isAlive()) {
-        if (data && selectedCandidate) {
-          commitPrefs(base => saveSymbolUnwindPrefs(base, pair.id, effectiveDraft, symbolTaskId, latestPairTaskId));
+      if (result.state !== 'cancelled' && dialog.isAlive()) {
+        if (result.state === 'submitted') {
+          if (data && selectedCandidate) commitPrefs(base => saveSymbolUnwindPrefs(base, pair.id, effectiveDraft, symbolTaskId, latestPairTaskId));
+          setScopedDraft(null);
         }
-        setScopedDraft(null);
         void live.refresh();
         onChanged();
       }
@@ -349,6 +382,7 @@ export function PairUnwindPanel({
     {live.error ? <p className="message message-error" role="alert">读取拆单状态失败：{live.error.message}</p> : null}
 
     {activeTask ? <ActiveTaskView
+      key={activeTask.id}
       task={activeTask}
       orders={data?.activeOrders ?? []}
       pairEnabled={pair.enabled}

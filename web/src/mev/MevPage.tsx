@@ -8,7 +8,7 @@ import { LoaderCircle, Play, Plus, Save, Square, Trash2 } from 'lucide-react';
 import { api } from '../api.ts';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
-import { submitDomainTrade } from '../domain-trade-requests.ts';
+import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from '../domain-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -94,13 +94,40 @@ function Overview({ view, write, onChanged }: { view: MevStateView; write: Write
       void dialog.alert('运行状态或风控参数在确认期间已发生变化，已取消开启实盘，请核对后再试', { title: '状态已变更', tone: 'warning' });
       return;
     }
-    void write.run('start', () => submitDomainTrade('mev', 'live-start', requestId => api(tradeRequestWritePath(`${MEV_BASE}/live/start`), { body: { confirm: seen.operator, fault: seen.fault, haltReason: seen.haltReason, requestId } })), () => { void onChanged(); return '实盘已开始'; });
+    void write.run('start', () => submitDomainTrade('mev', 'live-start', requestId =>
+      api<{ mode: string }>(tradeRequestWritePath(`${MEV_BASE}/live/start`), { body: { confirm: seen.operator, fault: seen.fault, haltReason: seen.haltReason, requestId } }),
+    { accepts: answer => answer?.mode === 'live' }), result => {
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : '实盘已开始';
+    });
   };
   const stop = () => {
-    const liveSession = viewRef.current.liveSession;
-    void write.run('stop', () => liveSession
-      ? submitDomainTrade('mev', 'live-stop', requestId => api(tradeRequestWritePath(`${MEV_BASE}/live/stop`), { body: { liveSession, requestId } }), liveSession)
-      : api(`${MEV_BASE}/live/stop`, { body: {} }), () => { void onChanged(); return '已停止实盘，回到观察模式；未结清的交易继续核对'; });
+    const seen = viewRef.current, { liveSession } = seen;
+    const stopped = '已停止实盘，回到观察模式。未结清的交易继续核对。';
+    if (!liveSession) {
+      void write.run('stop', () => api(`${MEV_BASE}/live/stop`, { body: {} }), () => { void onChanged(); return stopped; });
+      return;
+    }
+    void write.run('stop', () => submitDomainTrade('mev', 'live-stop', requestId =>
+      api<{ mode: string }>(tradeRequestWritePath(`${MEV_BASE}/live/stop`), { body: { liveSession, requestId } }), {
+      accepts: answer => answer?.mode === 'observe',
+      stop: {
+        target: liveSession,
+        visible: dialog.isAlive,
+        current: async () => {
+          const latest = parseState(await api(STATE_PATH)).engine;
+          return dialog.isAlive() && latest?.mode === 'live' && latest.liveSession === liveSession
+            && latest.operator === seen.operator && latest.executor === seen.executor;
+        },
+        confirm: original => dialog.confirm(scopedStopQuestion(original, '确认停止当前 MEV 实盘会话？'), {
+          title: '确认再次停止实盘', confirmLabel: '确认停止', tone: 'danger',
+        }),
+      },
+    }), result => {
+      if (result.state === 'cancelled') return '已取消再次停止。';
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : stopped;
+    });
   };
   return <>
     {view.fault ? <Callout tone="error">故障：{view.fault}</Callout> : null}

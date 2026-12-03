@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { sha256 } from 'ethers/crypto';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -6,7 +7,7 @@ import {
 } from './options-form.ts';
 import type { RfqAccepted, RfqQuote, RfqStatus, RfqView, StrategyMode } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
-import { hasPendingDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
+import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
 // 组合询价 (G2c) follows the workbench Greeks page's RFQ tab (modules/greeks/app/static/index.html and app.js renderRfq,
@@ -30,6 +31,11 @@ const diffClass = (value: number | null): string => value === null ? '' : value 
 const sideText = (side: 'Buy' | 'Sell'): string => side === 'Sell' ? '卖出' : '买入';
 const rfqKey = (rfq: { linkId: string; status: string }): string => `${rfq.linkId}|${rfq.status}`;
 const SENT_TEXT: Partial<Record<RfqStatus, string>> = { Filled: '已成交', PendingFill: '等待成交', ExecutionUnknown: '执行结果待核对' };
+const RFQ_STATUSES: readonly RfqStatus[] = ['CreationUnknown', 'ExecutionUnknown', 'CancelUnknown', 'Active', 'PendingFill', 'Filled', 'Canceled', 'Expired', 'Failed'];
+const acceptsRfq = (answer: RfqAccepted) => typeof answer?.linkId === 'string' && /^tporfq[0-9a-z]{8,16}$/i.test(answer.linkId)
+  && answer.linkId === `tporfq${answer.taskId}` && (answer.rfqId === null || typeof answer.rfqId === 'string')
+  && (answer.error === null || typeof answer.error === 'string') && RFQ_STATUSES.includes(answer.status);
+const quoteGeneration = (rfqId: string, view: RfqView) => JSON.stringify(view.quotes.map(quote => quoteFingerprint(rfqId, quote)).sort());
 
 interface Selected { rfqId: string; quote: RfqQuote; fingerprint: string }
 
@@ -97,6 +103,8 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
   const openRef = useRef(false);
   const read = useLiveResource<RfqView>(RFQ_PATH, { intervalMs: openRef.current ? OPEN_MS : IDLE_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const view = read.data;
+  const viewRef = useRef(view);
+  viewRef.current = view;
   openRef.current = view ? !view.finished : false;
   const rfq = view?.rfq ?? null;
   // The server clock against this browser's, so a quote's seconds left do not depend on the browser clock.
@@ -142,8 +150,6 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
   const open = rfqOpen(rfq);
   const createProblemRef = useRef(createProblem);
   createProblemRef.current = createProblem;
-  const rfqStateRef = useRef({ open, rfqId: rfq?.rfqId ?? null });
-  rfqStateRef.current = { open, rfqId: rfq?.rfqId ?? null };
   const executeBlocked = !open ? '询价已不在可执行状态' : sending || canceling ? '另一项操作进行中' : null;
 
   async function create() {
@@ -152,7 +158,12 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
     if (!dialog.isAlive() || creatingRef.current || createProblemRef.current !== null) return;
     setCreating(true); setNotice(null);
     try {
-      const accepted = await submitDomainTrade('options', 'rfq-create', requestId => api<RfqAccepted>(tradeRequestWritePath(RFQ_PATH), { body: { ...rfqCreateBody(quantity, strategy), requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
+      const result = await submitDomainTrade('options', 'rfq-create', requestId =>
+        api<RfqAccepted>(tradeRequestWritePath(RFQ_PATH), { body: { ...rfqCreateBody(quantity, strategy), requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
+      { accepts: acceptsRfq });
+      if (result.state === 'cancelled') return;
+      if (result.state === 'recovered') { setNotice({ tone: 'info', text: confirmedDomainTrade(result.requestId) }); return; }
+      const accepted = result.value;
       const key = rfqKey(accepted);
       setNotice(accepted.status === 'Active' ? { tone: 'info', text: '询价已发出，等待做市商报价。', key }
         : accepted.status === 'CreationUnknown' ? { tone: 'error', text: accepted.error ?? '询价创建结果待核对，状态以本页为准。', key }
@@ -163,24 +174,51 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy
     } finally { setCreating(false); void read.refresh(); onChanged(); }
   }
   async function cancel() {
-    const rfqId = rfqStateRef.current.rfqId;
-    if (!rfqId || cancelingRef.current || !rfqStateRef.current.open) return;
-    if (!await dialog.confirm(CANCEL_CONFIRM, { title: '取消询价', confirmLabel: '确认取消', tone: 'danger' })) return;
-    if (!dialog.isAlive() || cancelingRef.current || !rfqStateRef.current.open || rfqStateRef.current.rfqId !== rfqId) return;
+    const shown = viewRef.current, seen = shown?.rfq;
+    const rfqId = seen?.rfqId;
+    if (!shown || !seen || !rfqId || cancelingRef.current || !rfqOpen(seen)) return;
+    const generation = quoteGeneration(rfqId, shown);
+    cancelingRef.current = true;
     setCanceling(true); setNotice(null);
     try {
-      const answer = await submitDomainTrade('options', 'rfq-cancel', requestId => api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/cancel`), { body: { rfqId, requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
+      const result = await submitDomainTrade('options', 'rfq-cancel', requestId =>
+        api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/cancel`), { body: { rfqId, requestId }, timeoutMs: WRITE_TIMEOUT_MS }), {
+        accepts: answer => acceptsRfq(answer) && answer.rfqId === rfqId && answer.linkId === seen.linkId,
+        stop: {
+          target: JSON.stringify([rfqId, seen.linkId, seen.createdAt, seen.updatedAt, sha256(new TextEncoder().encode(generation))]),
+          visible: dialog.isAlive,
+          current: async () => {
+            const latest = await api<RfqView>(RFQ_PATH, { timeoutMs: READ_TIMEOUT_MS });
+            return dialog.isAlive() && latest?.rfq?.rfqId === rfqId && latest.rfq.linkId === seen.linkId
+              && latest.rfq.createdAt === seen.createdAt && latest.rfq.updatedAt === seen.updatedAt && rfqOpen(latest.rfq)
+              && latest.finished === false && Array.isArray(latest.quotes) && quoteGeneration(rfqId, latest) === generation;
+          },
+          confirmFirst: true,
+          checkFirst: true,
+          confirm: original => dialog.confirm(scopedStopQuestion(original, `询价 ${rfqId}。 ${CANCEL_CONFIRM}`), {
+            title: '取消询价', confirmLabel: '确认取消', tone: 'danger',
+          }),
+        },
+      });
+      if (result.state === 'cancelled') return;
+      if (result.state === 'recovered') { setNotice({ tone: 'info', text: confirmedDomainTrade(result.requestId) }); return; }
+      const answer = result.value;
       setNotice(answer.status === 'Active' ? { tone: 'error', text: answer.error ?? '取消未生效', key: rfqKey(answer) } : { tone: 'info', text: '取消已提交，等待交易所确认。', key: rfqKey(answer) });
     } catch (error) {
       setNotice({ tone: 'error', text: `取消请求未确认：${errorText(error)}；页面会继续核对状态` });
       if (error instanceof ApiError && error.status === 401) onExpired();
-    } finally { setCanceling(false); void read.refresh(); onChanged(); }
+    } finally { cancelingRef.current = false; setCanceling(false); void read.refresh(); onChanged(); }
   }
   async function execute(choice: Selected) {
     setSending(true); setDialogError(null);
     try {
-      const answer = await submitDomainTrade('options', 'rfq-execute', requestId => api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/execute`), { body: { ...rfqExecuteBody(choice.rfqId, choice.quote.quoteId), requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
+      const result = await submitDomainTrade('options', 'rfq-execute', requestId =>
+        api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/execute`), { body: { ...rfqExecuteBody(choice.rfqId, choice.quote.quoteId), requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
+      { accepts: answer => acceptsRfq(answer) && answer.rfqId === choice.rfqId });
+      if (result.state === 'cancelled') return;
       setSelected(null);
+      if (result.state === 'recovered') { setNotice({ tone: 'info', text: confirmedDomainTrade(result.requestId) }); return; }
+      const answer = result.value;
       if (answer.status === 'Active') setNotice({ tone: 'error', text: `报价未成交：${answer.error ?? '交易所未接受'}；可以选择其它报价。`, key: rfqKey(answer) });
       else setNotice({ tone: answer.status === 'ExecutionUnknown' ? 'error' : 'info', text: `报价已提交（${SENT_TEXT[answer.status] ?? answer.status}），成交后按开仓组合跟踪。`, key: rfqKey(answer) });
     } catch (error) {

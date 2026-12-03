@@ -6,9 +6,9 @@ import {
   autoOpenConfirm, chainLines, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
   signedMoney, startBody, STATUS_TEXT, scheduleTime, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
 } from './options-form.ts';
-import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
+import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, ScheduleView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
-import { hasPendingDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
+import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { PerformancePane, type PerformanceChoice } from './OptionsPerformance.tsx';
@@ -32,6 +32,8 @@ const TABS: { tab: OptionsTab; href: string; text: string }[] = [
   { tab: 'performance', href: '#/options/performance', text: '收益' }, { tab: 'rfq', href: '#/options/rfq', text: '组合询价' },
 ];
 const STOP_CONFIRM = '停止只撤未成交委托，已成交部分保留。确认停止？';
+const acceptsTask = (answer: TaskAccepted, planId: string) => answer?.planId === planId && /^[0-9a-f]{16}$/.test(answer.taskId)
+  && (answer.operation === 'open' || answer.operation === 'close') && Object.hasOwn(STATUS_TEXT, answer.status);
 const UNKNOWN_START = '提交结果未知：请求可能已被受理。可以关闭对话框，在交易回执中按原编号查询。';
 const LEAVE_UNANSWERED = '上次提交没有收到应答，任务可能已被受理。关闭后请到“组合执行”核对，不要重复开仓。确定关闭？';
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -338,11 +340,15 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
     if ('error' in built) { setPlanError(built.error); return; }
     setSending(true);
     try {
-      const accepted = await submitDomainTrade('options', 'task-start', requestId => api<TaskAccepted>(tradeRequestWritePath('/api/options/tasks'), { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
+      const result = await submitDomainTrade('options', 'task-start', requestId =>
+        api<TaskAccepted>(tradeRequestWritePath('/api/options/tasks'), { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
+      { accepts: answer => acceptsTask(answer, plan.planId) && answer.operation === plan.operation });
+      if (result.state === 'cancelled') return;
       setPlan(null);
       setUnanswered(null);
       setRiskChecked(false);
-      setNotice({ tone: 'info', text: `${accepted.operation === 'close' ? '平仓' : '开仓'}任务已受理（${STATUS_TEXT[accepted.status]}），进度见“组合执行”。` });
+      setNotice({ tone: 'info', text: result.state === 'recovered' ? confirmedDomainTrade(result.requestId)
+        : `${result.value.operation === 'close' ? '平仓' : '开仓'}任务已受理（${STATUS_TEXT[result.value.status]}），进度见“组合执行”。` });
       location.hash = '#/options/orders';
       void state.refresh();
     } catch (error) {
@@ -354,15 +360,35 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   }
   async function toggleAutoOpen(enabled: boolean) {
     if (!data?.schedule || togglingRef.current) return;
-    if (enabled && !await dialog.confirm(autoOpenConfirm(data.settings, data.schedule), { title: '打开定时开仓', confirmLabel: '确认打开' })) return;
+    const schedule = data.schedule;
+    if (enabled && !await dialog.confirm(autoOpenConfirm(data.settings, schedule), { title: '打开定时开仓', confirmLabel: '确认打开' })) return;
     if (!dialog.isAlive() || togglingRef.current) return;
     togglingRef.current = true;
     setToggling(true);
     try {
-      await submitDomainTrade('options', 'auto-open', requestId => api(tradeRequestWritePath('/api/options/auto-open'), { body: { enabled, requestId }, timeoutMs: WRITE_TIMEOUT_MS }), enabled ? undefined : 'schedule');
-      if (!dialog.isAlive()) return;
+      const result = await submitDomainTrade('options', 'auto-open', requestId =>
+        api<ScheduleView>(tradeRequestWritePath('/api/options/auto-open'), { body: { enabled, requestId }, timeoutMs: WRITE_TIMEOUT_MS }), {
+        accepts: answer => answer?.enabled === enabled && answer.source === 'page' && Number.isInteger(answer.hourUtc)
+          && Number.isInteger(answer.minuteUtc) && Number.isInteger(answer.windowSeconds),
+        stop: enabled ? undefined : {
+          target: 'schedule',
+          visible: dialog.isAlive,
+          current: async () => {
+            const latest = await api<OptionsState>(OPTIONS_STATE_PATH, { timeoutMs: OPTIONS_READ_TIMEOUT_MS });
+            const current = latest?.schedule;
+            return dialog.isAlive() && latest?.account === data.account && latest.settings?.strategyMode === data.settings.strategyMode
+              && current?.enabled === true && current.source === schedule.source && current.hourUtc === schedule.hourUtc
+              && current.minuteUtc === schedule.minuteUtc && current.windowSeconds === schedule.windowSeconds;
+          },
+          confirm: original => dialog.confirm(scopedStopQuestion(original, '确认关闭本账户的定时开仓？'), {
+            title: '确认再次关闭定时开仓', confirmLabel: '确认关闭', tone: 'danger',
+          }),
+        },
+      });
+      if (!dialog.isAlive() || result.state === 'cancelled') return;
       const running = tasksRef.current.some(task => task.scheduled && isActive(task));
-      setNotice({ tone: 'info', text: enabled ? `定时开仓已打开：${scheduleTime(data.schedule)}。` : running ? '定时开仓已关闭；已受理的定时任务仍在执行，要停下请在“组合执行”里停止。' : '定时开仓已关闭。' });
+      setNotice({ tone: 'info', text: result.state === 'recovered' ? confirmedDomainTrade(result.requestId)
+        : enabled ? `定时开仓已打开：${scheduleTime(schedule)}。` : running ? '定时开仓已关闭；已受理的定时任务仍在执行，要停下请在“组合执行”里停止。' : '定时开仓已关闭。' });
       void state.refresh();
     } catch (error) {
       if (!dialog.isAlive()) return;
@@ -372,16 +398,34 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   }
   async function stop(task: Task) {
     if (stopsRef.current.has(task.id)) return;
-    if (!await dialog.confirm(STOP_CONFIRM, { title: '停止组合执行', confirmLabel: '确认停止', tone: 'danger' })) return;
-    if (!dialog.isAlive() || stopsRef.current.has(task.id)) return;
-    const latest = tasksRef.current.find(item => item.id === task.id);
-    if (!latest || !isActive(latest)) return;
     const adding = new Set(stopsRef.current).add(task.id);
     stopsRef.current = adding;
     setStops(adding);
     try {
-      await submitDomainTrade('options', 'task-stop', requestId => api(tradeRequestWritePath(`/api/options/tasks/${task.id}/stop`), { body: { requestId }, timeoutMs: WRITE_TIMEOUT_MS }), task.id);
-      if (dialog.isAlive()) void state.refresh();
+      const result = await submitDomainTrade('options', 'task-stop', requestId =>
+        api<TaskAccepted>(tradeRequestWritePath(`/api/options/tasks/${task.id}/stop`), { body: { requestId }, timeoutMs: WRITE_TIMEOUT_MS }), {
+        accepts: answer => acceptsTask(answer, task.planId) && answer.taskId === task.id,
+        stop: {
+          target: task.id,
+          visible: () => {
+            const target = tasksRef.current.find(item => item.id === task.id);
+            return dialog.isAlive() && !!target && target.planId === task.planId && isActive(target) && target.stopRequested === false;
+          },
+          current: async () => {
+            const latest = await api<OptionsState>(OPTIONS_STATE_PATH, { timeoutMs: OPTIONS_READ_TIMEOUT_MS });
+            const target = latest?.tasks?.find(item => item.id === task.id);
+            return dialog.isAlive() && !!target && target.planId === task.planId && isActive(target) && target.stopRequested === false;
+          },
+          confirmFirst: true,
+          confirm: original => dialog.confirm(scopedStopQuestion(original, STOP_CONFIRM), {
+            title: '停止组合执行', confirmLabel: '确认停止', tone: 'danger',
+          }),
+        },
+      });
+      if (dialog.isAlive() && result.state !== 'cancelled') {
+        if (result.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(result.requestId) });
+        void state.refresh();
+      }
     } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `停止请求未确认：${errorText(error)}；请刷新核对后再试` }); }
     finally {
       const next = new Set(stopsRef.current);

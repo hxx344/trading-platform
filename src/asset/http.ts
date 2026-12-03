@@ -34,7 +34,13 @@ async function read<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-export type AssetHttpViews = Omit<AssetStore, 'close'>;
+export type AssetHttpViews = Pick<AssetStore,
+  'state' | 'ledger' | 'history' | 'dailyChanges' | 'withdrawals' | 'cashFlows' | 'period' | 'positions' | 'fills'
+  | 'editAsset' | 'editFx' | 'saveWithdrawal' | 'deleteWithdrawal' | 'saveCashFlow' | 'importSource' | 'sync'
+  | 'connect' | 'disconnect' | 'saveAsterAccount' | 'deleteAsterAccount'
+> & {
+  variationalSession?: Pick<NonNullable<AssetStore['variationalSession']>, 'view' | 'update' | 'refreshNow' | 'remove'>;
+};
 
 export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
   const reads = {

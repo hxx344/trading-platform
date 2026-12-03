@@ -642,6 +642,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   };
   const moduleLog = (line: string) => { process.stderr.write(`${line}\n`); };
   const moduleNotifier = { notify: notifier.notify, notifyOnce: notifier.notifyOnce };
+  const assetSession = asset?.variationalSession;
   const moduleManifest = {
     oil: oilModule(oil && {
       markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
@@ -664,14 +665,23 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     }),
     variationalSession: variationalSessionModule({ loop: variationalSession.loop, stop: variationalSession.stop }, moduleLog),
     ...monitorModules(monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined),
-    asset: assetModule(asset),
+    asset: assetModule(asset && {
+      state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
+      withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
+      editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
+      saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
+      disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,
+      variationalSession: assetSession && {
+        view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
+      },
+    }),
     options: optionsModule(options && {
       views: options.views, loop: options.loop, abort: options.abort, busy: () => optionsSwitchBlockers(options),
     }, moduleNotifier),
     crossex: crossexModule(crossex && {
       views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
     }, moduleNotifier, moduleLog),
-    ondo: ondoModule(ondo),
+    ondo: ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers }),
     ...observers,
     dex: dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close }),
     mev: mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown }),

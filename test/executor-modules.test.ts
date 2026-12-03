@@ -339,10 +339,51 @@ test('生产装配：DEX 原路径只读令牌脱敏，ASTER 会话原号重放�
   assert.ok(state.positions);
 });
 
+test('生产装配：资产和 Ondo 只取得页面与循环能力，原会话路由和停机可用', { timeout: 15_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-asset-ondo-projection-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const startService = await loadService('asset-ondo-projection');
+  const options = serviceOptions(dir, { asset: {}, ondo: {} });
+  const run = await startService({
+    ...options,
+    ondoOptions: {
+      fetchImpl: options.fetchImpl, mmIntervalMs: 0,
+      rewardsClient: () => ({
+        cooldownUntil: () => 0, markets: async () => new Map(),
+        async depth() { throw new Error('测试无奖励市场盘口'); },
+        close() {},
+      }),
+      rewardsStream: () => ({
+        start() {}, close() {},
+        status: () => ({ connected: false, publicReady: false, privateReady: false, lastFrameAt: null, error: null }),
+      }),
+    },
+  });
+  try {
+    const { link, cookie } = await serviceLogin(dir);
+    const get = (path: string) => fetch(new URL(path, link), { headers: { cookie } });
+    const state = await get('/api/asset/state');
+    assert.equal(state.status, 200);
+    assert.equal((await state.json() as { imported: boolean }).imported, false);
+    const shared = await get('/api/asset/variational/session');
+    assert.equal(shared.status, 200);
+    const { configured, revision } = await shared.json() as { configured: boolean; revision: number };
+    assert.equal(configured, false);
+    const notConfigured = await fetch(new URL('/api/asset/variational/session/refresh', link), {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ revision }),
+    });
+    assert.equal(notConfigured.status, 400);
+    assert.equal((await notConfigured.json() as { code: string }).code, 'refresh_not_configured');
+    const ondo = await get('/api/ondo/state');
+    assert.equal(ondo.status, 200);
+    assert.equal((await ondo.json() as { credentials: { configured: boolean } }).credentials.configured, false);
+  } finally { await run.shutdown(); await run.done; }
+});
+
 test('模块装配失败会关闭资金费组合库，同目录可以重试并正常停服', { timeout: 15_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-assembly-retry-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const startService = await loadService(true);
+  const startService = await loadService('registration-failure');
   const options = serviceOptions(dir);
   const close = DatabaseSync.prototype.close;
   let closed = 0;
@@ -386,8 +427,9 @@ async function serviceLogin(dir: string) {
 }
 
 /** Run the actual service entry with test-only substitutes for its direct dependencies. */
-async function loadService(rejectFirstAssembly = false): Promise<typeof import('../src/service/main.ts')['startService']> {
+async function loadService(scenario?: 'registration-failure' | 'asset-ondo-projection'): Promise<typeof import('../src/service/main.ts')['startService']> {
   const entry = new URL('../src/service/main.ts', import.meta.url);
+  if (scenario) entry.searchParams.set('test', scenario);
   const substitutes = new Map<string, string>();
   if (process.platform !== 'linux') {
     const locks = new URL('../src/live/setup.ts', import.meta.url).href;
@@ -397,8 +439,7 @@ async function loadService(rejectFirstAssembly = false): Promise<typeof import('
         return { release() {} };
       }`);
   }
-  if (rejectFirstAssembly) {
-    entry.search = '?test=registration-failure';
+  if (scenario === 'registration-failure') {
     const assembly = new URL('../src/service/executor-modules.ts', import.meta.url).href;
     substitutes.set('./executor-modules.ts', `import { assembleExecutorModules as assemble } from ${JSON.stringify(assembly)};
       export * from ${JSON.stringify(assembly)};
@@ -407,6 +448,26 @@ async function loadService(rejectFirstAssembly = false): Promise<typeof import('
         if (!reject) return assemble(manifest);
         reject = false;
         return assemble({ ...manifest, duplicate: manifest.news });
+      }`);
+  }
+  if (scenario === 'asset-ondo-projection') {
+    const asset = new URL('../asset/module.ts', entry).href, ondo = new URL('../ondo/module.ts', entry).href;
+    substitutes.set('../asset/module.ts', `import assert from 'node:assert/strict';
+      import { assetModule as mount } from ${JSON.stringify(asset)};
+      export function assetModule(views) {
+        assert.deepEqual(Object.keys(views).sort(), [
+          'cashFlows', 'connect', 'dailyChanges', 'deleteAsterAccount', 'deleteWithdrawal', 'disconnect', 'editAsset', 'editFx',
+          'fills', 'history', 'importSource', 'ledger', 'period', 'positions', 'saveAsterAccount', 'saveCashFlow', 'saveWithdrawal',
+          'state', 'sync', 'variationalSession', 'withdrawals',
+        ]);
+        assert.deepEqual(Object.keys(views.variationalSession).sort(), ['refreshNow', 'remove', 'update', 'view']);
+        return mount(views);
+      }`);
+    substitutes.set('../ondo/module.ts', `import assert from 'node:assert/strict';
+      import { ondoModule as mount } from ${JSON.stringify(ondo)};
+      export function ondoModule(runtime) {
+        assert.deepEqual(Object.keys(runtime).sort(), ['loop', 'switchBlockers', 'views']);
+        return mount(runtime);
       }`);
   }
   const hooks = registerHooks({ resolve(specifier, context, nextResolve) {

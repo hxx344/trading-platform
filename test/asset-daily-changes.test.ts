@@ -337,8 +337,9 @@ test('Binance Options attributable coverage is independent of other holdings and
   const previous = capture(beforeAt, []), current = capture(afterAt, []);
   const oldScope = { ...previous.scopes[0], scope: 'options', positions: [option] };
   const nextScope = { ...current.scopes[0], scope: 'options', positions: [{ ...option, unrealizedPnl: '10' }] };
-  const days = (before: PositionsCapture, after: PositionsCapture, details = [usdt(1050, 0.98)]) => calculateDailyChanges({ ...base, snapshots: [
-    snap('2026-10-21', [binance(1000)], { positions: before }), snap('2026-10-22', [binance(1050, details)], { positions: after }),
+  const days = (before: PositionsCapture, after: PositionsCapture, override: Partial<ChangeSnapshot['rows'][number]> = {}) => calculateDailyChanges({ ...base, snapshots: [
+    snap('2026-10-21', [binance(1000)], { positions: before }),
+    snap('2026-10-22', [{ ...binance(1050, [usdt(1050, 0.98)]), updatedAt: afterAt, ...override }], { positions: after }),
   ] }).days[0];
   const before = { ...previous, scopes: [...previous.scopes, oldScope] };
   const after = { ...current, scopes: [...current.scopes, nextScope] };
@@ -363,7 +364,9 @@ test('Binance Options attributable coverage is independent of other holdings and
   const flat = days({ ...previous, scopes: [...previous.scopes, { ...oldScope, positions: [] }] },
     { ...current, scopes: [...current.scopes, { ...nextScope, positions: [] }] }).positions!;
   assert.deepEqual([group(flat, 'binance-options').change, group(flat, 'binance-options').complete], [0, true]);
-  assert.equal(group(days(before, after, []).positions!, 'binance-options').change, null);
+  for (const row of [{ details: [] }, { error: '同步失败' }, { updatedAt: '2026-10-22T14:44:00.000Z' }, { mode: 'bybit' }]) {
+    assert.equal(group(days(before, after, row).positions!, 'binance-options').change, null);
+  }
 });
 
 test('stale scopes, first captures, new cycles and missing prices stay unknown or partial', () => {

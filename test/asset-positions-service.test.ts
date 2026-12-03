@@ -410,6 +410,44 @@ test('peek returns cached holdings for snapshots without reading, and drops repl
   assert.equal(JSON.stringify(live).includes('synthetic'), false);
 });
 
+test('同轮币安拒权后，已完成的期权采样须重新读取才能进入每日归因', async t => {
+  const f = fixture(); t.after(() => f.database.close()); await f.save();
+  const firstFutures = deferred<Response>(), nextOptions = deferred<Response>();
+  let clock = at, enabledWriting = false, recovering = false;
+  const option = (unrealizedPNL: string) => Response.json([{ symbol: 'BTC-261225-70000-C', quantity: '-1', side: 'SHORT', quoteAsset: 'USDT', unrealizedPNL }]);
+  const fetcher: typeof fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith('/apiRestrictions')) return Response.json({ enableReading: true, enableWithdrawals: false, enableInternalTransfer: false,
+      enableMargin: false, enableFutures: false, permitsUniversalTransfer: false, enableVanillaOptions: enabledWriting, enableSpotAndMarginTrading: false });
+    if (path === '/fapi/v3/positionRisk' && !recovering) return firstFutures.promise;
+    if (path === '/eapi/v1/position') return recovering ? nextOptions.promise : option('12');
+    assert.ok(path.endsWith('/positionRisk'), path);
+    return Response.json([]);
+  };
+  const service = createPositionsService({ now: () => clock, fetcher });
+  const read = () => service.read(() => f.database, f.unseal);
+  const options = () => service.peek(f.database).find(item => item.scope === 'options')!;
+  try {
+    await read(); await flush();
+    assert.deepEqual([options().status, options().positions[0]?.unrealizedPnl], ['live', '12']);
+    enabledWriting = true;
+    firstFutures.resolve(Response.json({ code: -2015 }, { status: 401 }));
+    await service.idle();
+    assert.equal(options().status, 'stale');
+
+    enabledWriting = false; recovering = true; clock += 5000;
+    await read(); await flush();
+    assert.equal(scope(await read()).status, 'live');
+    assert.equal(options().status, 'stale', 'renewed permissions cannot validate the previous sample');
+    nextOptions.resolve(option('18'));
+    await service.idle();
+    assert.deepEqual([options().status, options().positions[0]?.unrealizedPnl], ['live', '18']);
+  } finally {
+    firstFutures.resolve(Response.json([])); nextOptions.resolve(Response.json([]));
+    service.close(); await service.idle();
+  }
+});
+
 test('peek keeps a cycle summary only while it matches the held size and entry, and digests the credential', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save(); let clock = at;
   let held = [{ ...position('CLUSDT', 'long', '2', 'CL'), pnlCurrency: 'USDT' }];

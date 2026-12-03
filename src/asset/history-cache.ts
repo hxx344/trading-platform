@@ -88,7 +88,7 @@ export function historyGeneration(database: DatabaseSource, account: string, rev
     await access.pending;
     assertVerified();
   }
-  return { current, assertVerified, verify, deny, signal, deniedAt: access.deniedAt };
+  return { current, permissionCurrent, assertVerified, verify, deny, signal, deniedAt: access.deniedAt };
 }
 export type HistoryGeneration = ReturnType<typeof historyGeneration>;
 

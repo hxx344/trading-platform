@@ -45,7 +45,7 @@ type CycleRead = (credentials: Credentials, scope: string, request: CycleRequest
 /** `entryPrice` joins the signature so a close and same-size reopen between two reads is not mistaken for the old cycle. */
 type CycleSlot = { side: Position['side']; quantity: string; entryPrice: string | null; cycle: PositionCycle; at: number };
 type Entry = { revision: string; sessionRevision?: number; scope: PositionsScope; attemptedAt: number; touchedAt: number; pending?: Promise<void>; abort?: AbortController;
-  restoredUnder?: HistoryGeneration; cycles?: Map<string, CycleSlot>; cycleGeneration?: HistoryGeneration; cycleJob?: Promise<void>; cycleAbort?: AbortController };
+  restoredUnder?: HistoryGeneration; positionGeneration?: HistoryGeneration; cycles?: Map<string, CycleSlot>; cycleGeneration?: HistoryGeneration; cycleJob?: Promise<void>; cycleAbort?: AbortController };
 // Variational reads start a Python process per refresh. Lighter RH shares a 60-requests-per-minute limit with other
 // modules; its reader also reuses one account read per address for 30 seconds.
 const SLOW_TTL: Partial<Record<PositionsExchangeId, number>> = { variational: 30_000, 'rh-lighter': 30_000, hyperliquid: 30_000 };
@@ -288,7 +288,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         const previousObservation = c.exchange === 'hyperliquid' ? entry.scope.fetchedAt : null;
         if (previousObservation && observedAt < previousObservation) throw new Error(POSITIONS_FAILED);
         entry.restoredUnder = restored ? generation : undefined;
-        if (c.exchange === 'binance' || c.exchange === 'bybit' || c.exchange === 'okx') sampleStartedAt = startedAt;
+        if (c.exchange === 'binance' || c.exchange === 'bybit' || c.exchange === 'okx') {
+          sampleStartedAt = startedAt;
+          entry.positionGeneration = generation;
+        }
         entry.scope = { ...entry.scope, positions: observedAt === previousObservation ? entry.scope.positions : positions,
           status: 'live', refreshing: false, fetchedAt: observedAt, error: null };
         if (cyclesFor(account.exchange, entry.scope.id)) scheduleCycles(database, account, entry, key, c, startedAt, generation);
@@ -397,8 +400,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
             continue;
           }
           const cycles = cyclesFor(account.exchange, definition.id);
+          // A sibling read may revoke this credential after a position read succeeds. Renewal cannot validate the old sample.
+          const authorized = entry.positionGeneration?.permissionCurrent() ?? true;
           scopes.push({ exchange: account.exchange, account: account.id, accountName: account.name, generation, scope: definition.id, fetchedAt,
-            status: entry.scope.status === 'live' && now() - Date.parse(fetchedAt) < STALE_AFTER ? 'live' : 'stale',
+            status: authorized && entry.scope.status === 'live' && now() - Date.parse(fetchedAt) < STALE_AFTER ? 'live' : 'stale',
             positions: entry.scope.positions.map(item => {
               // Unlike the live view, a snapshot keeps a summary only while it still describes the held size and entry.
               const slot = cycles && entry.cycleGeneration?.current() && historyPermission(database, account.key, revision) === 'verified' ? entry.cycles?.get(item.id) : undefined;

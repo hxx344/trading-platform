@@ -360,7 +360,7 @@ test('仅刷新资产即可积累套利仓位快照，缺失的一侧保留部�
 
 test('资产同步通过币安期权接口写入每日快照，读取失败时仍可比较其他仓位', async t => {
   const symbol = 'BTC-261225-70000-C', price = 0.875;
-  let unrealizedPNL = '-10', balance = 200, optionsDenied = false;
+  let unrealizedPNL = '-10', balance = 200, optionsDenied = false, walletFailed = false;
   const fetch: typeof globalThis.fetch = async input => {
     const { pathname } = new URL(String(input));
     if (pathname.endsWith('/apiRestrictions')) return Response.json({ enableReading: true, enableWithdrawals: false, enableInternalTransfer: false,
@@ -372,7 +372,10 @@ test('资产同步通过币安期权接口写入每日快照，读取失败时�
   };
   const w = world(t, { fetch, sources: { ...sources,
     async quotes() { return { VIRTUAL: { price: 1, at: new Date(NOW).toISOString(), source: '替身' } }; },
-    async syncBinance() { return { total: balance * price, details: [{ coin: 'USDT', account: 'Options', quantity: balance, price, value: balance * price }] }; },
+    async syncBinance() {
+      if (walletFailed) throw new Error('模拟钱包读取失败');
+      return { total: balance * price, details: [{ coin: 'USDT', account: 'Options', quantity: balance, price, value: balance * price }] };
+    },
   } });
   await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });
   await w.store.sync({});
@@ -387,7 +390,14 @@ test('资产同步通过币安期权接口写入每日快照，读取失败时�
   assert.deepEqual(day.positions?.groups.find(group => group.id === 'binance-options'), { id: 'binance-options', label: '币安期权', change: 17.5, complete: false, legs: 1 });
   assert.deepEqual([day.change, day.attribution.knownPositionChange, day.attribution.unexplained], [35, 17.5, 17.5]);
 
-  w.clock.at += 86_400_000; optionsDenied = true;
+  w.clock.at += 86_400_000; walletFailed = true; unrealizedPNL = '25';
+  await w.store.sync({});
+  const whenWalletFailed = w.latestDaily().positions as PositionsCapture;
+  assert.equal(whenWalletFailed.scopes.find(scope => scope.scope === 'options')?.status, 'live');
+  const [noValuation] = (await w.store.dailyChanges()).days;
+  assert.equal(noValuation.positions?.groups.find(group => group.id === 'binance-options')?.change, null);
+
+  w.clock.at += 86_400_000; walletFailed = false; optionsDenied = true;
   await w.store.sync({});
   const [incomplete] = (await w.store.dailyChanges()).days;
   assert.equal(incomplete.positions?.groups.find(group => group.id === 'binance-options')?.change, null);

@@ -32,7 +32,7 @@ export type PositionAnalysis = { compared: boolean; recorded: boolean; capturedA
 export const POSITION_GROUPS: ReadonlyArray<{ id: GroupId; label: string }> = [
   ...COMBOS.map(({ id, label }) => ({ id, label })), { id: 'binance-options', label: '币安期权' }, { id: 'other', label: '其他持仓' },
 ];
-type BalanceRow = { mode?: string; value: number | null; details?: { coin: string; value: number; price: number }[]; quote?: QuoteEvidence };
+type BalanceRow = { mode?: string; value: number | null; updatedAt?: string; error?: string; details?: { coin: string; value: number; price: number }[]; quote?: QuoteEvidence };
 
 const CENT = 0.005;
 // Cycle summaries refresh every few minutes, so a flow landing just before a capture can shift to the next day; anything older means the summary stalled.
@@ -69,6 +69,7 @@ const QUOTE_EVIDENCE_MODES = new Set(['hyperliquid']);
 // of the same snapshot are a live read of the last 90 s, so a quote received more than 5 minutes from that observation came
 // from another sync (a later failed read keeps the old row and its quote) and is not this snapshot's price.
 const QUOTE_SOURCE_MAX_AGE = 15 * 60_000, QUOTE_RECEIPT_WINDOW = 5 * 60_000, QUOTE_FUTURE_TOLERANCE = 60_000;
+const isBinanceOptions = (scope: SnapshotScope) => scope.exchange === 'binance' && scope.scope === BINANCE_OPTIONS_SCOPE;
 /** The evidence's USD price when it was fresh at the holdings' observation time `at`; null when it was not. */
 function evidencedRate(quote: QuoteEvidence, at: string): number | null {
   const observed = Date.parse(at), priced = Date.parse(quote.at), received = Date.parse(quote.receivedAt);
@@ -76,29 +77,37 @@ function evidencedRate(quote: QuoteEvidence, at: string): number | null {
   if (priced - received > QUOTE_FUTURE_TOLERANCE || received - priced > QUOTE_SOURCE_MAX_AGE) return null;
   return Math.abs(received - observed) <= QUOTE_RECEIPT_WINDOW ? quote.usd : null;
 }
+/** Binance records the wallet's USDT quote time on the row when it values a nonzero balance. */
+function freshBinanceBalance(row: BalanceRow, at: string): boolean {
+  if (row.mode !== 'binance' || !row.updatedAt) return false;
+  const age = Date.parse(at) - Date.parse(row.updatedAt);
+  return age >= -QUOTE_FUTURE_TOLERANCE && age <= QUOTE_SOURCE_MAX_AGE;
+}
 /**
  * USD per unit of `currency`, from the snapshot's own rows so the rate matches the balances: a row's quote evidence for
  * that coin (issue #63) decides for its row (its balance details were priced with the same quote, so a stale quote
  * proves nothing through them either); other rows, and snapshots written before the evidence existed, use the balance
  * details as before. Only the current snapshot's rows are passed in: a quote never carries over from another snapshot.
  */
-function usdRate(currency: string | null, rows: BalanceRow[], exchange: string, at: string) {
+function usdRate(currency: string | null, rows: BalanceRow[], scope: SnapshotScope, at: string) {
   if (currency === 'USD') return 1;
   if (!currency) return null;
+  const { exchange } = scope, options = isBinanceOptions(scope);
   const candidates = [...rows.filter(row => row.mode === exchange), ...rows.filter(row => row.mode !== exchange)];
   for (const row of candidates) {
+    if (options && row.error) continue;
     const quote = row.mode !== undefined && QUOTE_EVIDENCE_MODES.has(row.mode) ? quoteOf(row.quote) : undefined;
     if (quote?.coin === currency) {
       const rate = evidencedRate(quote, at);
       if (rate !== null) return rate;
       continue;
     }
+    if (options && !freshBinanceBalance(row, at)) continue;
     for (const detail of row.details ?? []) if (detail.coin === currency && detail.price > 0) return detail.price;
   }
   return null;
 }
 const scopeKey = (scope: Pick<SnapshotScope, 'exchange' | 'account' | 'generation' | 'scope'>) => JSON.stringify([scope.exchange, scope.account, scope.generation, scope.scope]);
-const isBinanceOptions = (scope: SnapshotScope) => scope.exchange === 'binance' && scope.scope === BINANCE_OPTIONS_SCOPE;
 const knownSum = (values: (number | null)[]) => values.some(value => value !== null) ? cents(values.reduce<number>((sum, value) => sum + (value ?? 0), 0)) : null;
 
 const lagging = (cycle: SnapshotCycle, at: string) => !cycle.updatedAt || Date.parse(at) - Date.parse(cycle.updatedAt) > CYCLE_MAX_LAG;
@@ -152,7 +161,7 @@ export function comparePositions(input: CompareInput): { positions: PositionChan
     const nextPositions = new Map((next?.positions ?? []).map(item => [item.id, item]));
     for (const id of new Set([...nextPositions.keys(), ...oldPositions.keys()])) {
       positions.push(positionChange(oldPositions.get(id), nextPositions.get(id), { usable, previous: previous ? old?.fetchedAt ?? previous.capturedAt : null, current: next?.fetchedAt ?? current.capturedAt },
-        currency => usdRate(currency, input.rows, scope.exchange, next?.fetchedAt ?? current.capturedAt), scope, JSON.stringify([key, id])));
+        currency => usdRate(currency, input.rows, scope, next?.fetchedAt ?? current.capturedAt), scope, JSON.stringify([key, id])));
     }
   }
   return { positions, readable: coverage.holdings === true, optionsReadable: coverage.options === true };

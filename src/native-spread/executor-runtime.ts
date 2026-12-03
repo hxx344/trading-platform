@@ -1,0 +1,181 @@
+import { exactKeys, reject, text, UUID, VENUES, type Environment, type Quote } from '../contracts.ts';
+import type { VenueConnector } from '../connector.ts';
+import { createNativePortfolio, emptyNativePortfolioView } from '../dual-leg/native-portfolio.ts';
+import { commandDigest as digest } from '../legs/acceptance.ts';
+import type { createExecutorCore, FourLegPreview, PairPreview, Preview, Job } from '../legs/executor.ts';
+import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
+import type { Store } from '../store.ts';
+import type { createNativeRules as CreateNativeRules } from './rules.ts';
+
+type Core = ReturnType<typeof createExecutorCore>;
+
+export function createNativeExecution({ db, connectors, environment, executor, pairExecution, createNativeRules }: {
+  db: Store['db'];
+  connectors: readonly VenueConnector[];
+  environment: Environment;
+  executor: Pick<Core['executor'], 'assertWriter' | 'budgets' | 'confirmedJob' | 'generation' | 'jobView' | 'publicPreview' | 'retired'>;
+  pairExecution: Core['pairExecution'];
+  createNativeRules?: typeof CreateNativeRules;
+}) {
+  const { assertWriter, confirmedJob, jobView, publicPreview } = executor;
+  const { now, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks } = pairExecution;
+  const nativeSpreads = !!createNativeRules;
+  let nativePortfolioDirty = false;
+
+  let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
+  let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
+  const activeNativeBindings = () => VENUES.flatMap(venue => pairExecution.availableAccount(venue) ?? []);
+  const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void) {
+    assertWriter();
+    if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
+    requireNative().guard(ticket, session);
+    if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
+      reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
+    }
+    const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead);
+    if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
+    requireNative().guard(ticket, session);
+    storePreview(pair.plan, session);
+    return pair;
+  }
+  if (createNativeRules) {
+    nativePortfolio = createNativePortfolio({
+      connectors,
+      accounts: activeNativeBindings,
+      now,
+      timeoutMs: executor.budgets.callTimeoutMs,
+    });
+    try {
+      // Like the store's read indexes, older versions can open the same database unchanged.
+      db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
+      const hooks = {
+        now, fence: pairExecution.fence, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkPairBooks,
+        async preview(...args: Parameters<typeof prepareNative>) {
+          const { plan, quoteEvidence } = await prepareNative(...args);
+          return { ...plan, quoteEvidence };
+        },
+        async books(pair: NativePair, quantity: string): Promise<[Quote, Quote]> {
+          assertWriter();
+          const [long, short] = await readPairQuotes([{ venue: pair.longVenue, symbol: pair.symbol, quantity }, { venue: pair.shortVenue, symbol: pair.symbol, quantity }]);
+          const books: [Quote, Quote] = [long!, short!];
+          checkPairBooks(books);
+          return books;
+        },
+      };
+      nativeRules = createNativeRules(db, hooks);
+    } catch { nativeError = '原生规则库无法打开，请检查执行服务的数据目录'; }
+  }
+  function nativeStateView() {
+    const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
+      (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
+      UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
+    const activeVenues = connectors.map(connector => connector.venue).filter(venue => nativeRules && pairExecution.availableAccount(venue));
+    const rules = nativeRules?.view() ?? [];
+    return {
+      venues: activeVenues, error: nativeError,
+      transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
+      jobs: rows.map(row => jobView(String(row.id))).sort((a, b) => b.createdAt - a.createdAt),
+      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues) : emptyNativePortfolioView(now()),
+    };
+  }
+  function startNative(input: unknown, session: string) {
+    return requireNative().start(input, session, id => {
+      const plan = currentPreview(id, session);
+      if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
+      pairExecution.checkPreviewLegs(plan.legs);
+      return plan as PairPreview;
+    });
+  }
+  /** Read-only resolution. An old tab may have outlived its login, its preview, or command retention. */
+  function nativeRequestStatus(input: unknown, session: string) {
+    const body = exactKeys(input, ['kind', 'requestId', 'previewId']);
+    if (body.kind !== 'manual' && body.kind !== 'auto') reject('native_request', '请求类型无效');
+    const previewId = text(body.previewId, '预览编号', UUID), requestId = text(body.requestId, '请求编号', UUID);
+    if (body.kind === 'auto') {
+      const prior = requireNative().requestStatus(previewId, requestId, session);
+      if (prior) return prior;
+    } else {
+      const prior = db.prepare('SELECT session,kind,digest,job_id FROM commands WHERE request_id=?').get(requestId);
+      if (prior) {
+        if (prior.session === session && prior.kind === 'confirm' && prior.digest === digest({ kind: 'confirm', previewId, confirmLive: true })
+          && pairExecution.recordedMarket(String(prior.job_id)) === 'native') return { state: 'accepted', id: String(prior.job_id) };
+        return { state: 'unknown' };
+      }
+    }
+    const row = db.prepare('SELECT session,expires_at,consumed_job,json FROM previews WHERE id=?').get(previewId);
+    if (!row || row.session !== session || row.consumed_job) return { state: 'unknown' };
+    const plan: Preview | FourLegPreview = JSON.parse(String(row.json));
+    if ('fourLeg' in plan || plan.rebalance || !plan.intent.native || !!plan.intent.native.automation !== (body.kind === 'auto')) return { state: 'unknown' };
+    // A restart may follow an independent journal restore. A missing acceptance from another writer cannot prove refusal.
+    if (plan.writerGeneration !== executor.generation) return { state: 'unknown' };
+    if (Number(row.expires_at) <= now()) return { state: 'expired' };
+    return { state: 'available', preview: publicPreview(plan) };
+  }
+  const api = {
+    nativeConfigured: () => nativeSpreads,
+    nativeRequestStatus,
+    nativeState: () => nativeStateView(),
+    refreshNativePortfolio: async (options: { minIntervalMs?: number } = {}) => {
+      assertWriter();
+      if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
+      const portfolio = nativePortfolio;
+      if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
+      await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
+      return nativeStateView();
+    },
+    nativePreview: async (input: unknown, session: string) => publicPreview((await prepareNative(parseNativeTicket(input), session)).plan),
+    startNative,
+    stopNative: (id: string) => requireNative().stop(id),
+    tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
+    async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
+      const rulesLoop = (async () => {
+        while (!context.stopped() && nativeRules && !executor.retired) {
+          let delayMs = 5_000;
+          try {
+            if (!pairExecution.draining) {
+              const started = performance.now();
+              await nativeRules.tick();
+              if (!context.stopped() && !pairExecution.draining && !executor.retired && !pairExecution.closed) {
+                delayMs = nativeRules.nextPollDelayMs(performance.now() - started);
+              }
+            }
+          } catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
+          await context.pause(delayMs);
+        }
+      })();
+      const portfolioLoop = (async () => {
+        let lastRead = -Infinity;
+        while (!context.stopped() && nativePortfolio && !executor.retired) {
+          if (!pairExecution.draining && pairExecution.held) {
+            const current = now();
+            if (nativePortfolioDirty || current - lastRead >= NATIVE_PORTFOLIO_READ_MS) {
+              nativePortfolioDirty = false;
+              lastRead = current;
+              try { await nativePortfolio.refresh(); }
+              catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所仓位与资产读取失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
+            }
+          }
+          await context.pause(500);
+        }
+      })();
+      await Promise.all([rulesLoop, portfolioLoop]);
+    },
+  };
+  return {
+    api,
+    checkPairOwnership(plan: Preview, session: string) {
+      if (plan.intent.market === 'native' && plan.intent.native) {
+        if (plan.intent.native.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
+        requireNative().guard(plan.intent.native, session);
+      }
+    },
+    accountChanged() { nativePortfolioDirty = true; },
+    jobFinalized(job: Job) { if (job.market === 'native') nativePortfolioDirty = true; },
+    sendingStopped() { nativeRules?.resetOpenObservations(); },
+    close() {
+      nativeRules?.close();
+      nativePortfolio?.close();
+    },
+  };
+}

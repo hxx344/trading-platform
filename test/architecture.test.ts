@@ -53,7 +53,7 @@ test('执行器装配入口为生产、模拟和 canary 提供同一套业务政
   assert.equal(layer('src/executor.ts'), 3);
   checkBaseline(runtime.get('src/executor.ts')!, [
     'src/legs/executor.ts', 'src/legs/pair-policy.ts', 'src/oil/execution-policy.ts',
-    'src/hynix/execution-policy.ts', 'src/goldoil/held.ts',
+    'src/hynix/execution-policy.ts', 'src/goldoil/held.ts', 'src/native-spread/executor-runtime.ts',
   ]);
   for (const entry of ['src/service/main.ts', 'src/main.ts', 'src/live/canary.ts']) {
     assert.ok(runtime.get(entry)?.has('src/executor.ts'), entry);

@@ -10,7 +10,7 @@ import { COMBINED_STREAM_BASE, createAsterDepthStream, DEPTH_STREAM_BASE, type A
 import { createAsterUnwind } from '../src/aster/unwind.ts';
 import { openUnwindStore } from '../src/aster/unwind-store.ts';
 import type { SocketLike } from '../src/service/stream.ts';
-import { createExecutor } from '../src/executor.ts';
+import { createExecutor, type Executor } from '../src/executor.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { openStore } from '../src/store.ts';
@@ -291,15 +291,15 @@ function setupUnwind({ limit = 2400, reserve = 200 } = {}) {
     }],
   });
 
-  const makeEngine = (opts?: { depthStream?: AsterDepthStream }) => createAsterUnwind({
+  const makeEngine = (opts?: { depthStream?: AsterDepthStream; writer?: Pick<Executor, 'assertWriter' | 'retired'> }) => createAsterUnwind({
     dir,
     trading,
     ...(opts?.depthStream ? { depthStream: opts.depthStream } : {}),
     pairs: () => [{ id: 'xau', enabled: pairEnabled, mainAccountId: MAIN.user, long: LONG.user, short: SHORT.user }],
     positionsView: positionsSnapshot,
     hasOpenAdl: () => openAdl,
-    isWriterActive: () => writerActive,
-    assertWriter: () => { if (!writerActive) throw new Error('lost writer'); },
+    isWriterActive: () => opts?.writer ? !opts.writer.retired : writerActive,
+    assertWriter: opts?.writer?.assertWriter ?? (() => { if (!writerActive) throw new Error('lost writer'); }),
     notify: text => notifications.push(text),
     now: () => fake.clockNow,
     log: () => undefined,
@@ -325,6 +325,42 @@ const DEFAULT_BODY = {
   pairId: 'xau', symbol: 'XAGUSD1', mode: 'flatten', targetQty: null,
   clipQty: '300', maxImbalanceQty: '500', improveTicks: 1, skewTicks: 2, minGapTicks: 1, intervalMs: 3_000,
 };
+
+for (const expired of [true, false]) {
+  test(expired ? 'ASTER 拆单发包时发现未经续租检查的主租约到期' : 'ASTER 拆单持有主租约停机时照常撤单', async () => {
+    const ctx = setupUnwind();
+    const store = openStore(join(ctx.dir, 'executor.sqlite'));
+    const leaseTtlMs = 1_000;
+    const writer = createExecutor({ store, connectors: [], now: () => ctx.fake.clockNow, budgets: { leaseTtlMs } });
+    const engine = ctx.makeEngine({ writer });
+    try {
+      assert.equal(writer.acquire(), true);
+      const plan = await engine.views.preview(DEFAULT_BODY, SESSION);
+      engine.views.start({ requestId: randomUUID(), previewId: plan.previewId }, SESSION);
+      if (expired) {
+        ctx.advance(leaseTtlMs);
+        assert.equal(writer.retired, false);
+        await engine.tick();
+        assert.equal(writer.retired, true);
+        assert.match(writer.leaseLossDetail ?? '', /续租超时/);
+        assert.equal(ctx.fake.calls.filter(call => call.method === 'POST' && call.path === '/fapi/v3/order').length, 0);
+      } else {
+        await engine.tick();
+        const orders = [...ctx.fake.bookOrders.values()];
+        assert.equal(orders.length, 2);
+        writer.stopSending();
+        await engine.shutdown();
+        assert.equal(writer.retired, false);
+        assert.deepEqual(orders.map(order => order.status), ['CANCELED', 'CANCELED']);
+      }
+    } finally {
+      engine.close();
+      writer.close();
+      store.close();
+      ctx.cleanup();
+    }
+  });
+}
 
 test('连接器限价扩展：priority=normal 不占 ADL 预留、双向/单向 reduceOnly 区别、-2011 查单与 -5022 分类', async () => {
   const { fake, budget, trading, cleanup } = setupUnwind({ limit: 100, reserve: 50 });

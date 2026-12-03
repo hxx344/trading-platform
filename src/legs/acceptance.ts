@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { reject, VENUE_NAMES, type Action, type Confirm, type PairIntent, type Venue } from '../contracts.ts';
+import { reject, VENUE_NAMES, type Action, type Confirm, type Venue } from '../contracts.ts';
 import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from './executor.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
 import type { Store } from '../store.ts';
@@ -17,7 +17,7 @@ const lockResources = (value: { legs: readonly PlannedLeg[]; rebalance?: { count
 
 /** Confirmation methods run inside the caller's fenced write on this SQLite connection. */
 export function createAcceptance<View>({
-  db, now, generation, draining, accountMatches, requireRebalanceAuthority, checkPlanNotional, guardNative, readJob, jobView, acceptedEvent,
+  db, now, generation, draining, accountMatches, requireRebalanceAuthority, checkPlanNotional, checkPairOwnership, readJob, jobView, acceptedEvent,
 }: {
   db: Store['db'];
   now: () => number;
@@ -26,7 +26,7 @@ export function createAcceptance<View>({
   accountMatches: (leg: PlannedLeg) => boolean;
   requireRebalanceAuthority: (venue: Venue, accountKey: string) => void;
   checkPlanNotional: (plan: Preview, action: Action) => void;
-  guardNative: (ticket: NonNullable<PairIntent['native']>, session: string) => void;
+  checkPairOwnership: (plan: Preview, session: string) => void;
   readJob: (id: string) => Job;
   jobView: (id: string) => View;
   acceptedEvent: (jobId: string, detail: Record<string, unknown>) => void;
@@ -62,10 +62,7 @@ export function createAcceptance<View>({
     const existing = previousConfirm(body.requestId, kind, payload, session);
     if (existing !== null) return { accepted: true as const, duplicate: true, job: jobView(existing) };
     const plan = currentPreview(body.previewId, session);
-    if (plan.intent.market === 'native' && plan.intent.native) {
-      if (plan.intent.native.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
-      guardNative(plan.intent.native, session);
-    }
+    checkPairOwnership(plan, session);
     const job = insertJob(plan, plan.id, body.requestId, { sampleAcceptanceTime });
     consumePreview(plan.id, job.id, body.requestId, kind, payload, session, sampleAcceptanceTime ? job.createdAt : undefined);
     return { accepted: true as const, duplicate: false, job: jobView(job.id) };

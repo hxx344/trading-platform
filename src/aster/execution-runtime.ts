@@ -70,12 +70,13 @@ export function createAsterExecution({ db, now, acquire, write, assertSendable, 
     busy: pairId => adl.busy(pairId), adlSending: pairId => adl.sending(pairId), enableGuard, configGuard: transferConfigGuard,
     // Only enabled pairs are watched for ADL here, so switching one on starts its watch afresh rather than catching up the pause.
     ...(adlOnlyEnabledPairs ? { onEnabled: (pair: PairRecord, from: number) => adl.watchFrom(pair, from) } : {}) });
+  // Validate position budgets before ADL subscribes to venue events.
+  const positions = createPositions({ connector: positionsConnector ?? null, now, budgets, pairs: transfers.records, callVenue });
   const adl: Adl = createAdl({ db, now, budgets, connector: adlConnector ?? null, write, assertWriter: assertSendable, callVenue, event, isWriterLost,
     pairs: adlOnlyEnabledPairs ? () => transfers.records().filter(pair => pair.enabled || adl.busy(pair.id) !== null) : transfers.records,
     // A pair switched off can still be given its ADL settings (the config's starting value) before it is taken over.
     configurablePairs: transfers.records,
     transferSending: pairId => transfers.sending(pairId) });
-  const positions = createPositions({ connector: positionsConnector ?? null, now, budgets, pairs: transfers.records, callVenue });
 
   // The two passes share the writer and the pair's send state. Each has its own schedule and failure marker.
   function pass(tick: () => Promise<void>, failureEvent: string): () => Promise<void> {

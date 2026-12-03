@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import { MAX_ANSWER_ROWS, MAX_POSITION_ROWS, parseAsterPositions } from '../src/positions.ts';
+import { SimulatedAsterTrading } from '../src/sim-aster-trading.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import { createHarness, type Harness } from './harness.ts';
 import { createExecutor, type Budgets } from '../src/executor.ts';
@@ -175,6 +176,32 @@ test('持仓预算：有效期须大于刷新间隔加读取时限，非模拟�
     assert.throws(() => createExecutor({ store, connectors: [], now: h.now, budgets: { positionsConcurrency: 0 } }), code('budget'));
     const live = { venue: 'aster' as const, capabilities: { transport: 'live' as unknown as 'simulated' }, positions: async () => ({}) };
     assert.throws(() => createExecutor({ store, connectors: [], now: h.now, positions: live }), code('live_transport_refused'));
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ASTER 初始化：拒绝无效持仓预算后不保留 ADL 监听或写入租约', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-executor-'));
+  const store = openStore(join(dir, 'executor.sqlite'));
+  try {
+    const now = () => NOW;
+    const trading = new SimulatedAsterTrading(now);
+    const listeners = new Set<Parameters<SimulatedAsterTrading['subscribe']>[0]>();
+    t.mock.method(trading, 'subscribe', (listener: Parameters<SimulatedAsterTrading['subscribe']>[0]) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    });
+    const options = { store, connectors: [], now, adl: trading, positions: trading };
+    assert.throws(() => createExecutor({ ...options, budgets: { positionsMaxAgeMs: 23_000 } }), code('budget'));
+    assert.equal(listeners.size, 0);
+    assert.equal(store.db.prepare('SELECT generation FROM writer').get(), undefined);
+
+    const ready = createExecutor(options);
+    try {
+      assert.equal(listeners.size, 1);
+      assert.equal(ready.acquire(), true);
+      assert.equal(ready.generation, 1);
+    } finally { ready.close(); }
+    assert.equal(listeners.size, 0);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

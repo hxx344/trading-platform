@@ -30,6 +30,7 @@ import {
   isFreshBenchMarket,
   orderBenchConfirmText,
   orderBenchRequestStore,
+  orderBenchRunConfirmed,
   parseOrderBenchView,
   previewProbeOrder,
   validateOrderBenchForm,
@@ -74,19 +75,19 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     onExpired,
   });
   const accepted = receipt.status === 'ready' ? receipt.data : null;
-  const seenRun = accepted && (data?.active?.id === accepted.runId || data?.history.some(item => item.id === accepted.runId));
+  const confirmed = accepted && orderBenchRunConfirmed(data, accepted) ? accepted : null;
   const clearRequest = useCallback((expected: string) => {
     requests.clear(expected);
     setSavedRequest(requests.read());
   }, []);
   const clearWriteMessage = write.clear;
   useEffect(() => {
-    if (!requestId || !seenRun || !accepted || accepted.status === null) return;
-    setSelectedRunId(accepted.runId);
-    setRecoveredRunId(accepted.runId);
+    if (!requestId || !confirmed) return;
+    setSelectedRunId(confirmed.runId);
+    setRecoveredRunId(confirmed.runId);
     clearWriteMessage();
     clearRequest(requestId);
-  }, [accepted, clearRequest, clearWriteMessage, requestId, seenRun]);
+  }, [clearRequest, clearWriteMessage, confirmed, requestId]);
 
   useEffect(() => {
     setFastPoll(Boolean(data?.active));
@@ -219,17 +220,22 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
         try {
           const res = await api<OrderBenchStartView>(`${ORDER_BENCH_PATH}/start`, { body: { ...recheck.body, requestId: pending.id } });
           const ack = requireReceipt(res.receipt, pending.id);
-          if (ack.status === null) throw new Error('原测速已受理，结果待核对');
-          return { view: parseOrderBenchView(res), ack };
+          const view = parseOrderBenchView(res);
+          if (!orderBenchRunConfirmed(view, ack)) throw new Error('尚未从状态视图确认原测速运行');
+          return { view, ack };
         } catch (error) {
-          if (error instanceof ApiError && error.code && error.code !== 'request_conflict' && confirmRefused(error)) {
-            clearRequest(pending.id);
-            if (error.status === 400 && error.code === 'invalid_body' && error.message.includes('requestId')) {
-              throw new ApiError('当前 DEX 服务版本不支持带请求编号的测速启动。', error.status, error.code);
+          if (error instanceof ApiError) {
+            const notSent = error.status === 503 && error.code === 'dex_unavailable'
+              && (error.body as { notSentRequestId?: unknown } | null)?.notSentRequestId === pending.id;
+            if (notSent || (error.code && error.code !== 'request_conflict' && confirmRefused(error))) {
+              clearRequest(pending.id);
+              if (error.status === 400 && error.code === 'invalid_body' && error.message.includes('requestId')) {
+                throw new ApiError('当前 DEX 服务版本不支持带请求编号的测速启动。', error.status, error.code);
+              }
+              throw error;
             }
-            throw error;
           }
-          throw new Error('未收到匹配的测速受理应答，请按原编号查询');
+          throw new Error('尚未确认原请求的测速运行，请按原编号查询');
         }
       },
       ({ view, ack }) => {

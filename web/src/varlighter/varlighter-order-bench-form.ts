@@ -4,6 +4,7 @@ import type {
   OrderBenchClassification,
   OrderBenchLatencyStatsView,
   OrderBenchMarketOption,
+  OrderBenchReceiptView,
   OrderBenchRunStatus,
   OrderBenchVenue,
   OrderBenchVenueView,
@@ -77,6 +78,10 @@ export function parseOrderBenchView(raw: unknown): OrderBenchView {
     throw new Error('下单测速应答格式不对');
   }
   return value;
+}
+
+export function orderBenchRunConfirmed(view: Pick<OrderBenchView, 'active' | 'history'> | null, receipt: OrderBenchReceiptView): boolean {
+  return receipt.status !== null && (view?.active?.id === receipt.runId || view?.history.some(run => run.id === receipt.runId) === true);
 }
 
 type StoredRequest = { id: string } | 'invalid' | 'unavailable' | null;

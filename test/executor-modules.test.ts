@@ -178,8 +178,13 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
     rows: [],
   };
   const calls: { operation: string; input: unknown }[] = [];
+  let heldRanking: Promise<void> | undefined;
   const market = createMarketServer({ fundingRanking: {
-    call(operation, input) { calls.push({ operation, input }); return Promise.resolve(snapshot); },
+    async call(operation, input) {
+      calls.push({ operation, input });
+      await heldRanking;
+      return snapshot;
+    },
     stream() {},
   } }, 'market-ranking');
   t.after(() => market.close());
@@ -197,9 +202,20 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
     await t.test(scenario.name, async () => {
       const dir = join(root, 'executor-' + index);
       const run = await startService(serviceOptions(dir, scenario.config, scenario.ipc));
+      let releaseRanking: (() => void) | undefined;
       try {
         const { link, cookie } = await serviceLogin(dir);
-        const get = () => fetch(new URL(ranking, link), { headers: { cookie } });
+        const page = (path: string) => fetch(new URL(path, link), { headers: { cookie } });
+        const get = () => page(ranking);
+        if (index === 0) {
+          const shell = await (await page('/api/shell')).json() as ShellView;
+          assert.equal(shell.modules.varlighter, false);
+          assert.equal(shell.monitor, null);
+          for (const [path, status] of [
+            ['/api/asset/state', 404], ['/api/varlighter/state', 404], ['/api/hynix/state', 404],
+            ['/api/fundingbook/state', 200], ['/api/mev/state', 200], ['/api/native-spread/state', 200],
+          ] as const) assert.equal((await page(path)).status, status, path);
+        }
         const before = calls.length;
         const reply = await get();
         assert.equal(reply.status, scenario.status);
@@ -211,17 +227,39 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
         }
         assert.deepEqual(await reply.json(), snapshot);
         assert.deepEqual(calls.slice(before), [{ operation: 'fundingRanking.snapshot', input: null }]);
-        const paused = await fetch(new URL('/api/monitor/perpetual/control', link), {
+        const eventStream = await fetch(new URL('/api/monitor/perpetual/stream', link), { headers: { cookie, 'accept-encoding': 'identity' } });
+        assert.equal(eventStream.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+        const reader = eventStream.body!.getReader();
+        assert.match(Buffer.from((await reader.read()).value ?? []).toString(), /^retry: 5000\ndata: /);
+        await reader.cancel();
+
+        heldRanking = new Promise<void>(resolve => { releaseRanking = resolve; });
+        const delayed = get();
+        await waitFor(() => calls.length === before + 2 ? true : undefined);
+        const control = (enabled: boolean, revision: number) => fetch(new URL('/api/monitor/perpetual/control', link), {
           method: 'POST', headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' },
-          body: JSON.stringify({ enabled: false, revision: 0 }),
+          body: JSON.stringify({ enabled, revision }),
         });
+        const paused = await control(false, 0);
         assert.equal(paused.status, 200);
-        assert.equal((await paused.json() as { enabled: boolean }).enabled, false);
+        const pausedState = await paused.json() as { enabled: boolean; revision: number };
+        assert.equal(pausedState.enabled, false);
         const disabled = await get();
         assert.equal(disabled.status, 423);
         assert.equal((await disabled.json() as { code: string }).code, 'monitor_disabled');
-        assert.equal(calls.length, before + 1, '监控暂停后不再向 market 请求排行');
-      } finally { await run.shutdown(); await run.done; }
+        assert.equal(calls.length, before + 2, '监控暂停后不再向 market 请求排行');
+        assert.equal((await page('/api/monitor/perpetual/unknown')).status, 423);
+        assert.equal((await control(true, pausedState.revision)).status, 200);
+        releaseRanking?.();
+        const expired = await delayed;
+        assert.equal(expired.status, 409);
+        assert.equal((await expired.json() as { code: string }).code, 'monitor_changed');
+      } finally {
+        releaseRanking?.();
+        heldRanking = undefined;
+        await run.shutdown();
+        await run.done;
+      }
     });
   }
 });

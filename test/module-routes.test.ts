@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createExecutorServer, sessionCookieName, type ExecutorShell } from '../src/http.ts';
 import type { ModuleHttp } from '../src/module-routes.ts';
+import { hynixHttp } from '../src/hynix/module-http.ts';
+import { monitorHttp } from '../src/monitor/http.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
@@ -224,5 +227,56 @@ test('模块 HTTP：仅在应答前复核有效性，保留 SSE gzip、关闭通
       method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}',
     }), TypeError);
     assert.equal(sent, 1);
+  });
+});
+
+
+test('已装配的公开路径保留海力士分块请求 413 和行情展示 POST 缓存', { timeout: 15_000 }, async () => {
+  let writes = 0;
+  const hynix = hynixHttp({
+    market: () => ({}), state: () => ({}),
+    saveBalanceSettings: body => { writes++; return body; },
+  });
+  const monitor = monitorHttp({
+    state: () => ({ markets: ['perpetual'] }), quote: () => null, candles: () => null,
+    perpetual: () => ({ snapshot: () => null, summary: () => null, marketMetrics: async body => body }),
+  });
+  await withModule({ routes: [...hynix.routes, ...monitor.routes], fallbacks: monitor.fallbacks }, async ({ base, cookie }) => {
+    const headers = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
+    const settings = base + '/api/hynix/balance/settings';
+    const rejected = await new Promise<{ status?: number; connection?: string; body: string }>((resolve, reject) => {
+      const request = httpRequest(settings, { method: 'POST', headers }, response => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => { body += chunk; });
+        response.on('error', reject);
+        response.on('end', () => resolve({ status: response.statusCode, connection: response.headers.connection, body }));
+      });
+      request.on('error', reject);
+      request.write('{"input":"');
+      request.write('x'.repeat(17_000));
+      request.end('"}');
+    });
+    assert.equal(rejected.status, 413);
+    assert.equal(rejected.connection, 'close');
+    assert.deepEqual(JSON.parse(rejected.body), { code: 'body_too_large', message: '请求体过大' });
+    assert.equal(writes, 0);
+    const saved = await fetch(settings, { method: 'POST', headers, body: '{}' });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(await saved.json(), {});
+    assert.equal(writes, 1);
+
+    const metrics = (body: string, version: string) => fetch(base + '/api/monitor/perpetual/metrics', {
+      method: 'POST', headers: { ...headers, 'x-pa-read-cache': version }, body,
+    });
+    const first = await metrics('{"pairs":[]}', '1');
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { pairs: [] });
+    const version = first.headers.get('x-pa-read-version');
+    assert.ok(version);
+    assert.equal((await metrics('{ "pairs" : [] }', version)).status, 204, '缓存按解析后的请求正文匹配');
+    const changed = await metrics('{"pairs":[1]}', version);
+    assert.equal(changed.status, 200);
+    assert.deepEqual(await changed.json(), { pairs: [1] });
   });
 });

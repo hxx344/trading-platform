@@ -58,6 +58,19 @@ import { pushedBooks } from '../dual-leg/pushed-books.ts';
 import { monitorSummary } from './monitor-config.ts';
 import { assetSummary } from './asset-config.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
+import { assetHttp } from '../asset/http.ts';
+import { monitorHttp } from '../monitor/http.ts';
+import { fundingBookHttp } from '../fundingbook/http.ts';
+import { mevHttp } from '../mev/http.ts';
+import { dexHttp } from '../dex/http.ts';
+import { asterLedgerHttp, asterUnwindHttp } from '../aster/module-http.ts';
+import { oilHttp } from '../oil/module-http.ts';
+import { hynixHttp } from '../hynix/module-http.ts';
+import { goldoilHttp } from '../goldoil/module-http.ts';
+import { nativeSpreadHttp } from '../native-spread/module-http.ts';
+import { optionsHttp } from '../options/module-http.ts';
+import { crossexHttp } from '../crossex/module-http.ts';
+import { ondoHttp } from '../ondo/module-http.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
 import { createOptionsSupervisor, optionsSwitchBlockers, type OptionsSupervisor } from './options.ts';
 import { optionsSummary } from './options-config.ts';
@@ -601,7 +614,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     positionsView: () => executor.asterPositions(),
     hasOpenAdl: pairId => executor.adlPairs().some(pair => pair.pairId === pairId && pair.incident !== null),
     isWriterActive: () => !executor.retired,
-    assertWriter: () => { if (executor.retired) throw new Error('执行器已失去写入权'); },
+    assertWriter: executor.assertWriter,
     notify: text => notifier.notify(text, unwindCategory(text)),
     log: line => process.stderr.write(`${line}\n`),
   });
@@ -623,38 +636,47 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
   const monitorPage = monitor ? monitorViews(monitor) : undefined;
+  const monitorRoutes = monitorHttp(monitorPage);
+  const rankingRoutes = monitor?.perpetual && monitorPage
+    ? fundingRankingHttp(marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined, monitorPage)
+    : undefined;
+  const balanceHistory = (pairId: string, range: string) => {
+    if (samples) return samples.history(pairId, range);
+    const window = balanceWindow(range, Date.now());
+    return window && { pairId, range, ...window, points: [], unavailable: `余额采样库无法打开，走势图不可用：${samplesError ?? '未知原因'}（不影响划转与 ADL）` };
+  };
   const moduleManifest = {
-    oil: oil ? {
-      configKey: 'oil', switchKey: 'oil', shell: { key: 'oil' },
-      views: { oil: oilViews(oil, executor, oilRules, oilPnl), hynix: hynixViews(oil, executor, hynixBalance!), goldoil: goldoilViews(oil, executor) },
-      run: context => oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')),
-      busy: () => oilSwitchBlockers(executor, store.db, oilRules),
-    } : undefined,
+    oil: {
+      configKey: 'oil', switchKey: 'oil', shell: { key: 'oil', enabled: () => oil !== undefined },
+      http: oilHttp(oil && oilViews(oil, executor, oilRules, oilPnl)),
+      run: oil ? context => oilLoops(oil, context, line => process.stderr.write(`${line}\n`), oilRules, oilPnl, hynixCheck, (key, text) => notifier.notifyOnce(key, text, 'rules-blocked')) : undefined,
+      busy: oil ? () => oilSwitchBlockers(executor, store.db, oilRules) : undefined,
+    },
+    hynix: { configKey: 'oil', http: hynixHttp(oil && hynixViews(oil, executor, hynixBalance!)) },
+    goldoil: { configKey: 'oil', http: goldoilHttp(oil && goldoilViews(oil, executor)) },
     native: {
       shell: { key: 'nativeSpread', enabled: () => executor.nativeConfigured() || undefined },
-      views: {
-        nativeSpread: {
-          varSession: {
-            view: () => variationalSession.tradingView(),
-            update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
-            refreshNow: async body => {
-              const reply = await variationalSession.refreshNow(body);
-              return { ...variationalSession.tradingView(), rotated: reply.rotated };
-            },
-            remove: async body => {
-              const reply = await variationalSession.remove(body);
-              await asset?.markSharedVariationalDisconnected?.().catch(() => undefined);
-              return reply;
-            },
+      http: nativeSpreadHttp(executor, {
+        varSession: {
+          view: () => variationalSession.tradingView(),
+          update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
+          refreshNow: async body => {
+            const reply = await variationalSession.refreshNow(body);
+            return { ...variationalSession.tradingView(), rotated: reply.rotated };
           },
-          symbols: () => {
-            const live = varDirectory?.nativeBases();
-            const bases = live ?? [...NATIVE_BASES];
-            return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
+          remove: async body => {
+            const reply = await variationalSession.remove(body);
+            await asset?.markSharedVariationalDisconnected?.().catch(() => undefined);
+            return reply;
           },
-          details: (input, signal) => nativeDetails(input, signal),
         },
-      },
+        symbols: () => {
+          const live = varDirectory?.nativeBases();
+          const bases = live ?? [...NATIVE_BASES];
+          return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
+        },
+        details: (input, signal) => nativeDetails(input, signal),
+      }),
       run: context => executor.nativeConfigured() ? executor.nativeLoop(context) : [],
     },
     variationalSession: {
@@ -663,41 +685,40 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       }),
       beginStop: () => variationalSession.stop(),
     },
-    monitor: monitor && monitorPage ? {
+    monitor: {
       configKey: 'monitor', switchKey: 'monitor',
-      shell: { monitor: () => monitorScopes(monitorPage.state()) },
-      views: { monitor: monitorPage },
-      http: monitor.perpetual ? fundingRankingHttp(marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined) : undefined,
-      run: context => monitorLoops(monitor, context),
-      beginStop: () => stopMonitor(monitor),
-    } : undefined,
-    asset: asset ? { configKey: 'asset', switchKey: 'asset', shell: { key: 'asset' }, views: { asset } } : undefined,
-    options: options ? {
-      configKey: 'options', switchKey: 'options', shell: { key: 'options' },
-      views: { options: options.views },
-      run: context => options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) }),
-      busy: () => optionsSwitchBlockers(options),
-      beginStop: () => options.abort(),
-    } : undefined,
-    crossex: crossex ? {
-      configKey: 'crossex', switchKey: 'crossex', shell: { key: 'crossex' },
-      views: { crossex: crossex.views },
-      run: context => crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) }),
-      busy: () => crossexSwitchBlockers(crossex),
-      beginStop: () => crossex.abort(),
-    } : undefined,
-    ondo: ondo ? {
-      configKey: 'ondo', switchKey: 'ondo', shell: { key: 'ondo' },
-      views: { ondo: ondo.views },
+      shell: { monitor: () => monitorScopes(monitorPage?.state()) },
+      http: rankingRoutes ? { ...monitorRoutes, routes: [...monitorRoutes.routes, ...rankingRoutes.routes] } : monitorRoutes,
+      run: monitor ? context => monitorLoops(monitor, context) : undefined,
+      beginStop: monitor ? () => stopMonitor(monitor) : undefined,
+    },
+    asset: { configKey: 'asset', switchKey: 'asset', shell: { key: 'asset', enabled: () => asset !== null }, http: assetHttp(asset ?? undefined) },
+    options: {
+      configKey: 'options', switchKey: 'options', shell: { key: 'options', enabled: () => options !== undefined },
+      http: optionsHttp(options?.views),
+      run: options ? context => options.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, optionsCategory(text)), notify: text => notifier.notify(text, optionsCategory(text)) }) : undefined,
+      busy: options ? () => optionsSwitchBlockers(options) : undefined,
+      beginStop: options ? () => options.abort() : undefined,
+    },
+    crossex: {
+      configKey: 'crossex', switchKey: 'crossex', shell: { key: 'crossex', enabled: () => crossex !== undefined },
+      http: crossexHttp(crossex?.views),
+      run: crossex ? context => crossex.loop(context, { notifyOnce: (key, text) => notifier.notifyOnce(key, text, crossexCategory(text)), notify: text => notifier.notify(text, crossexCategory(text)), log: line => process.stderr.write(`${line}\n`) }) : undefined,
+      busy: crossex ? () => crossexSwitchBlockers(crossex) : undefined,
+      beginStop: crossex ? () => crossex.abort() : undefined,
+    },
+    ondo: {
+      configKey: 'ondo', switchKey: 'ondo', shell: { key: 'ondo', enabled: () => ondo !== undefined },
+      http: ondoHttp(ondo?.views),
       // Samples reward markets and withdraws live quotes inside the drain.
-      run: context => ondo.loop(context),
-      busy: () => ondo.switchBlockers(),
-    } : undefined,
+      run: ondo ? context => ondo.loop(context) : undefined,
+      busy: ondo ? () => ondo.switchBlockers() : undefined,
+    },
     ...observers,
-    dex: dex ? {
-      configKey: 'varLighter', shell: { key: 'varlighter' },
-      views: { varlighter: dex.forward },
-      async run(context) {
+    dex: {
+      configKey: 'varLighter', shell: { key: 'varlighter', enabled: () => dex !== null },
+      http: dexHttp(dex?.forward),
+      run: dex ? async context => {
         try {
           while (!context.stopped()) {
             try { await dex.tick(); }
@@ -705,11 +726,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
             await context.pause(DEX_TOKEN_TICK_MS);
           }
         } finally { dex.close(); }
-      },
-    } : undefined,
-    mev: { configKey: 'mev', shell: { key: 'mev' }, views: { mev: mev.views }, run: context => mev.loop(context), beginStop: () => mev.shutdown() },
-    fundingbook: { shell: { key: 'fundingbook' }, views: { fundingbook: fundingbook.views }, run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
-    asterUnwind: { views: { asterUnwind: asterUnwind.views }, run: context => asterUnwind.loop(context), beginStop: () => asterUnwind.beginStop() },
+      } : undefined,
+    },
+    mev: { configKey: 'mev', shell: { key: 'mev' }, http: mevHttp(mev.views), run: context => mev.loop(context), beginStop: () => mev.shutdown() },
+    fundingbook: { shell: { key: 'fundingbook' }, http: fundingBookHttp(fundingbook.views), run: context => fundingbook.loop(context), beginStop: () => fundingbook.shutdown() },
+    asterLedger: { http: asterLedgerHttp(executor, balanceHistory) },
+    asterUnwind: { http: asterUnwindHttp(asterUnwind.views), run: context => asterUnwind.loop(context), beginStop: () => asterUnwind.beginStop() },
   } satisfies Parameters<typeof assembleExecutorModules>[0];
   let boundModules: ReturnType<typeof assembleExecutorModules>;
   try { boundModules = assembleExecutorModules(moduleManifest); }
@@ -728,11 +750,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       status: () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
         ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
         ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) }),
-      balanceHistory: (pairId, range) => {
-        if (samples) return samples.history(pairId, range);
-        const window = balanceWindow(range, Date.now());
-        return window && { pairId, range, ...window, points: [], unavailable: `余额采样库无法打开，走势图不可用：${samplesError ?? '未知原因'}（不影响划转与 ADL）` };
-      },
       ...boundModules.views,
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },

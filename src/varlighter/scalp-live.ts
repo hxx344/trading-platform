@@ -825,7 +825,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       position.state = 'open';
       position.closeReason = null;
       position.closeSignalAt = null;
-      position.retryAt = 0; // 结果已确定，下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）
+      // IOC 正常没对上：下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）。
+      // 交易所拒单、没有受理（限流、保证金等）或查单得到的零成交仍等 1 秒，不让拒单按下单往返的节奏连发。
+      position.retryAt = outcome.iocMiss === true ? 0 : confirmAt + 1_000;
       persistActive();
       return;
     }
@@ -838,7 +840,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       position.state = 'open';
       position.closeReason = null;
       position.closeSignalAt = null;
-      position.retryAt = 0; // 结果已确定，下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）
+      position.retryAt = 0; // 有成交即已撮合、余量按 IOC 撤销：下一条领先腿行情即可重新判断（见 docs/dexspread.md 第 52 节）
       persistActive();
       return;
     }

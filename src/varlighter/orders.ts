@@ -33,6 +33,7 @@ export type OrderSubmitTransport = 'ws' | 'http';
 export type OrderOutcome =
   | {
       kind: 'done'; filledQty: number; /** 成交均价；交易所没给时为 null（上层按限价估）。 */ avgPrice: number | null; note: string;
+      /** IOC 到达时没有可成交的对手价（正常的没对上，不是拒单）。只有交易所的同步应答明确这样说时才为 true；拒单、没有受理与查单得到的零成交都不带。 */ iocMiss?: boolean;
       ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource;
       prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
     }
@@ -191,7 +192,11 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
   type UnknownMeta = { prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
   function parseStatusItem(item: unknown, meta: OutcomeMeta): OrderOutcome | null {
     if (!isRecord(item)) return null;
-    if (typeof item.error === 'string') return done(0, null, `未成交：${scrub(item.error)}`, meta);
+    if (typeof item.error === 'string') {
+      const outcome = done(0, null, `未成交：${scrub(item.error)}`, meta);
+      // 单笔 error 里既有 IOC 没对上，也有保证金不足、最小金额、价格带等拒单；只把前者标出来，其余按拒单对待。
+      return /could not immediately match/i.test(item.error) ? { ...outcome, iocMiss: true } : outcome;
+    }
     if (isRecord(item.filled)) {
       const size = numberOf(item.filled.totalSz), price = numberOf(item.filled.avgPx);
       return size !== null && size >= 0 ? done(size, price !== null && price > 0 ? price : null, '已成交', meta) : null;

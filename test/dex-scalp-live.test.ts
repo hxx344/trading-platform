@@ -457,10 +457,10 @@ test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支
   await settle();
   const priorQty = state.sent[0]!.qty;
 
-  // 1. flip 零成交
+  // 1. flip 零成交（IOC 正常没对上）
   state.clock = T0 + 2_500;
   state.accountAt = state.clock;
-  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', confirmAt: state.clock } });
+  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', iocMiss: true, confirmAt: state.clock } });
   setLeadQuote('SNDKUSDT', 100.15, T0 + 1_500);
   setEntQuote('SNDK', 100.02, T0 + 1_500);
   setLeadQuote('SNDKUSDT', 100.0, T0 + 2_500);
@@ -470,12 +470,12 @@ test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支
   assert.equal(state.sent[1]!.qty, priorQty * 2);
   assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 0);
-  assert.equal(trader.active()[0]!.retryAt, 0, 'flip 零成交后不再等待');
+  assert.equal(trader.active()[0]!.retryAt, 0, 'flip 的 IOC 没对上后不再等待');
 
   // 1b. 零成交回报后 100 毫秒内的下一条信号立即重发（不再等 1 秒），仍是 2 倍数量、同一时刻只有一笔在途
   state.clock = T0 + 2_600;
   state.accountAt = state.clock;
-  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', confirmAt: state.clock } });
+  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所没有受理（HTTP 429）', confirmAt: state.clock } });
   setLeadQuote('SNDKUSDT', 100.0, T0 + 2_600);
   setEntQuote('SNDK', 100.02, T0 + 2_600);
   trader.onLeadTick(SNDK_BIN, T0 + 2_600);
@@ -485,30 +485,52 @@ test('平仓模式（reverse / timeout 无 tick 定时平仓）与 flip 4 分支
   assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 0);
 
+  // 1c. 上一笔是交易所没有受理（限流等拒单，不带 iocMiss）：仍等 1 秒，期间满足条件的信号不发单，到点后才重发
+  assert.equal(trader.active()[0]!.retryAt, T0 + 3_600, '拒单后保留 1 秒等待');
+  state.clock = T0 + 2_700;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 2_700);
+  setEntQuote('SNDK', 100.02, T0 + 2_700);
+  trader.onLeadTick(SNDK_BIN, T0 + 2_700);
+  await settle();
+  assert.equal(state.sent.length, 3, '拒单后的 1 秒内不重发');
+  state.clock = T0 + 3_800;
+  state.accountAt = state.clock;
+  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: '未成交：Insufficient margin', confirmAt: state.clock } });
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 2_800);
+  setEntQuote('SNDK', 100.02, T0 + 2_800);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 3_800);
+  setEntQuote('SNDK', 100.02, T0 + 3_800);
+  trader.onLeadTick(SNDK_BIN, T0 + 3_800);
+  await settle();
+  assert.equal(state.sent.length, 4, '等待到点后重发');
+  assert.equal(trader.active()[0]!.retryAt, T0 + 4_800, '单笔 error 但不是 IOC 没对上（保证金不足等）同样保留 1 秒');
+
   // 2. flip 部分成交
-  state.clock = T0 + 4_500;
+  state.clock = T0 + 4_900;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'done', filledQty: 2, avgPrice: 100.02, note: '部分成交', confirmAt: state.clock } });
-  setLeadQuote('SNDKUSDT', 100.15, T0 + 3_500);
-  setEntQuote('SNDK', 100.02, T0 + 3_500);
-  setLeadQuote('SNDKUSDT', 100.0, T0 + 4_500);
-  setEntQuote('SNDK', 100.02, T0 + 4_500);
-  trader.onLeadTick(SNDK_BIN, T0 + 4_500);
+  setLeadQuote('SNDKUSDT', 100.15, T0 + 3_900);
+  setEntQuote('SNDK', 100.02, T0 + 3_900);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 4_900);
+  setEntQuote('SNDK', 100.02, T0 + 4_900);
+  trader.onLeadTick(SNDK_BIN, T0 + 4_900);
   await settle();
   assert.equal(trader.active()[0]!.exitQty, 2);
   assert.equal(trader.active()[0]!.retryAt, 0, 'flip 部分成交后不再等待');
 
   // 2b. 部分成交回报后 100 毫秒内的下一条信号立即重发：数量 = 旧仓剩余 + 新开仓，零成交后旧仓不变
   const sentBefore = state.sent.length;
-  state.clock = T0 + 4_600;
+  state.clock = T0 + 5_000;
   state.accountAt = state.clock;
-  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', confirmAt: state.clock } });
-  setLeadQuote('SNDKUSDT', 100.0, T0 + 4_600);
-  setEntQuote('SNDK', 100.02, T0 + 4_600);
-  trader.onLeadTick(SNDK_BIN, T0 + 4_600);
+  state.placeQueue.push({ outcome: { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成', iocMiss: true, confirmAt: state.clock } });
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 5_000);
+  setEntQuote('SNDK', 100.02, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
   await settle();
   assert.equal(state.sent.length, sentBefore + 1, 'flip 部分成交后的下一条信号立即重发');
   assert.equal(state.sent.at(-1)!.reduceOnly, false);
+  assert.ok(Math.abs(state.sent.at(-1)!.qty - (priorQty * 2 - 2)) < 1e-9, '重发数量 = 旧仓剩余（已平掉 2）+ 新开仓');
   assert.equal(trader.active()[0]!.side, 'buy');
   assert.equal(trader.active()[0]!.exitQty, 2);
 

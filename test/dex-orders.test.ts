@@ -169,6 +169,10 @@ test('Entropy 下单：IOC 没有对手盘是确定的未成交，交易所拒�
   const missed = await h.trader.place(order(IO, 11), signalFor);
   assert.deepEqual([missed.kind, missed.kind === 'done' && missed.filledQty, missed.kind === 'done' && missed.avgPrice], ['done', 0, null]);
   assert.match((missed as { note: string }).note, /^未成交：Order could not immediately match/);
+  assert.equal((missed as { iocMiss?: boolean }).iocMiss, true, 'IOC 没对上带 iocMiss');
+  h.exchange = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Insufficient margin to place order. asset=120003' }] } } });
+  const noMargin = await h.trader.place(order(IO, 14), signalFor);
+  assert.deepEqual([noMargin.kind, noMargin.kind === 'done' && noMargin.filledQty, (noMargin as { iocMiss?: boolean }).iocMiss], ['done', 0, undefined], '单笔 error 里的拒单不带 iocMiss');
   assert.ok(!(missed as { note: string }).note.includes('120003'));
   clean(missed, 'IOC 未成交');
 
@@ -778,6 +782,7 @@ test('Entropy 下单耗时测量（monoNow）：正常零成交、前置拒绝�
     filledQty: 0,
     avgPrice: null,
     note: '未成交：Order could not immediately match',
+    iocMiss: true,
     ackAt: T0,
     confirmAt: T0,
     confirmSource: 'sync',

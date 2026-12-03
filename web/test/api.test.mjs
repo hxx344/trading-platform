@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, ApiError } from '../src/api.ts';
+import { api, ApiError, writeTradeRequest } from '../src/api.ts';
 
 function withFetch(handler, fn) {
   const original = globalThis.fetch;
@@ -116,4 +116,34 @@ test('api：写入接口仅 204 或 content-length 0 返回空对象，截断 HT
       error => !(error instanceof ApiError) && error.status === undefined && /结果未知/.test(error.message),
     );
   });
+});
+
+test('api：版本化写入要求 200 和非空业务对象，其他成功状态或空正文结果待核对', async () => {
+  const request = () => writeTradeRequest('/api/confirm', {
+    previewId: 'p1', requestId: '12345678-0000-0000-0000-123456789abc',
+  });
+  const replies = [
+    ['204', new Response(null, { status: 204 })],
+    ['显式空 200', new Response('', { headers: { 'content-length': '0' } })],
+    ['无长度的空 200', new Response('')],
+    ['空对象', Response.json({})],
+    ['null', Response.json(null)],
+    ['数组', Response.json([{ id: 'job' }])],
+    ['字符串', Response.json('ok')],
+    ['截断的 JSON', new Response('{"job":')],
+    ['202 带对象', Response.json({ job: { id: 'job' } }, { status: 202 })],
+  ];
+  for (const [name, reply] of replies) {
+    await withFetch(async () => reply, async () => {
+      await assert.rejects(request(), error => !(error instanceof ApiError) && error.status === undefined && /结果未知/.test(error.message), name);
+    });
+  }
+
+  const accepted = { job: { id: 'job' } };
+  await withFetch(async (path, init) => {
+    assert.equal(path, '/api/trade-requests/v1/write/confirm');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers['x-pa-executor'], '1');
+    return Response.json(accepted);
+  }, async () => assert.deepEqual(await request(), accepted));
 });

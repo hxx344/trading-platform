@@ -672,8 +672,14 @@ test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标�
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('HTTP v1：代理 JSON 409/400 替换已落盘的确认应答时，页面继续按原号查证', async () => {
-  for (const proxyStatus of [409, 400]) await withServer(async (base, cookie, h) => {
+test('HTTP v1：代理错误或空应答替换已落盘的确认应答时，页面继续按原号查证', async () => {
+  const replies = [
+    ...[409, 400].map(status => () => Response.json({ code: 'proxy_conflict', message: '合成代理应答' }, { status })),
+    () => new Response(null, { status: 204 }),
+    () => new Response('', { headers: { 'content-length': '0' } }),
+    () => Response.json({}),
+  ];
+  for (const reply of replies) await withServer(async (base, cookie, h) => {
     const preview = await (await post(base, '/api/preview', openIntent(), { cookie })).json() as { id: string };
     const requestId = randomUUID(), queries: string[] = [];
     let writes = 0, value: string | null = null;
@@ -693,7 +699,7 @@ test('HTTP v1：代理 JSON 409/400 替换已落盘的确认应答时，页面�
         assert.equal(response.status, 200);
         await response.arrayBuffer();
         assert.equal(h.ex.recentJobs(10).length, 1, '执行器在代理替换响应前已经持久受理');
-        return Response.json({ code: 'proxy_conflict', message: '合成代理应答' }, { status: proxyStatus });
+        return reply();
       }
       if (url.pathname === TRADE_REQUEST_STATUS_PATH) queries.push(url.searchParams.get('requestId')!);
       return response;

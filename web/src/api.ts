@@ -19,13 +19,15 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const controller = new AbortController();
   const verb = body === undefined ? 'GET' : method;
   const requestPathname = path.split('?', 1)[0];
-  const pathname = tradeRequestOriginalWritePath(requestPathname) ?? requestPathname;
-  const display = isDisplayRead(verb, pathname);
+  const originalWritePath = tradeRequestOriginalWritePath(requestPathname);
+  const pathname = originalWritePath ?? requestPathname;
+  const numberedWrite = verb !== 'GET' && originalWritePath !== undefined;
+  const display = !numberedWrite && isDisplayRead(verb, pathname);
   const payload = body === undefined ? undefined : JSON.stringify(body);
   // Preview and apply share the same route. Only an explicit preview in the submitted JSON is read-only.
   const importPreview = verb === 'POST' && pathname === '/api/asset/import' && payload !== undefined && JSON.parse(payload)?.apply === false;
   const query = verb === 'POST' && /^\/api\/(?:preview|four-leg\/preview|native-spread\/(?:preview|request-status|refresh)|options\/plans|crossex\/(?:open-capacity|preview)|read-token\/lookup|var-screener\/watch|varlighter\/(?:backtest|arb\/backtest|lead\/analyze)|monitor\/perpetual\/(?:price-history|depth|exit)|aster\/unwind\/preview)$/.test(pathname);
-  const writing = verb !== 'GET' && !display && !query && !importPreview;
+  const writing = numberedWrite || (verb !== 'GET' && !display && !query && !importPreview);
   const key = display ? path + '\n' + verb + '\n' + (payload ?? '') : undefined;
   const readTimeout = importPreview ? '原表预览超时，请重新选择文件' : '数据读取超时，稍后自动重试';
   const timeout = () => new DOMException(writing ? '请求超时，结果未知；请刷新核对后再操作' : readTimeout, 'TimeoutError');
@@ -53,8 +55,12 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     const response = await request();
     const data = await response.json().catch(() => null);
     controller.signal.throwIfAborted();
-    // Explicit empty write answers (204 or content-length: 0) succeeded; a non-empty unreadable 200 body leaves the outcome
-    // unknown, like a read without a readable body: it fails without a status, and a read keeps the last data.
+    // A numbered write needs a readable business reply. An ambiguous response is checked by the caller using the original ID.
+    if (numberedWrite && (response.status !== 200 || data === null || typeof data !== 'object' ||
+        Array.isArray(data) || Object.keys(data).length === 0)) {
+      throw new Error('响应无法解析，结果未知；请刷新核对后再操作');
+    }
+    // Legacy writes also allow explicit empty answers (204 or content-length: 0).
     if (data === null) {
       if (writing && (response.status === 204 || response.headers.get('content-length') === '0')) return {} as T;
       if (writing) throw new Error('响应无法解析，结果未知；请刷新核对后再操作');

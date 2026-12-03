@@ -602,9 +602,10 @@ test('HTTP v1：划转和 ADL 停发核对原配对版本，同编号同尾号�
   const disable = tradeRequestWritePath(`/api/transfer-pairs/${pairId}/disable`);
   const configureAdl = tradeRequestWritePath(adl);
   const batchNotional = '500';
-  const switchOn = (expectedPair: typeof old.pairVersion) => post(base, enable, { requestId: executionRequestId(), expectedPair }, { cookie });
-  const adlOn = (expectedPair?: typeof old.pairVersion) =>
-    post(base, configureAdl, { requestId: executionRequestId(), expectedPair, autoReduce: true, batchNotional }, { cookie });
+  const switchOn = (expectedPair: typeof old.pairVersion, requestId = executionRequestId(), subject = cookie) =>
+    post(base, enable, { requestId, expectedPair }, { cookie: subject });
+  const adlOn = (expectedPair?: typeof old.pairVersion, requestId = executionRequestId(), subject = cookie) =>
+    post(base, configureAdl, { requestId, expectedPair, autoReduce: true, batchNotional }, { cookie: subject });
   const errorCode = async (answer: Response) => [answer.status, (await jsonAs<{ code: string }>(answer)).code];
   assert.equal((await adlOn()).status, 400);
   assert.equal((await post(base, adl, { requestId: randomUUID(), autoReduce: false, batchNotional }, { cookie })).status, 200);
@@ -628,21 +629,32 @@ test('HTTP v1：划转和 ADL 停发核对原配对版本，同编号同尾号�
   assert.deepEqual([current.mainAccountId, current.long, current.short], [old.mainAccountId, old.long, old.short]);
   assert.notEqual(current.pairVersion, old.pairVersion);
   assert.doesNotMatch(JSON.stringify(current), new RegExp(replacement));
-  assert.deepEqual(await errorCode(await switchOn(old.pairVersion)), [409, 'pair_changed']);
-  assert.deepEqual(await errorCode(await adlOn(old.pairVersion)), [409, 'pair_changed']);
+  const other = await login(base);
+  for (const [operation, submit] of [['transfer-switch', switchOn], ['adl-config', adlOn]] as const) {
+    const requestId = executionRequestId();
+    const duplicate = await Promise.all([submit(old.pairVersion, requestId), submit(old.pairVersion, requestId)]);
+    for (const reply of duplicate) assert.deepEqual(await errorCode(reply), [409, 'pair_changed']);
+    const authority = await requestStatus(base, 'aster', operation, requestId, cookie);
+    assert.deepEqual(await authority.json(), { version: 1, domain: 'aster', operation, requestId, state: 'rejected', code: 'precondition_failed' });
+    assert.equal((await jsonAs<{ state: string }>(await requestStatus(base, 'aster', operation, requestId, other))).state, 'unknown');
+    assert.deepEqual(await errorCode(await submit(current.pairVersion, requestId)), [409, 'request_reused']);
+    assert.deepEqual(await errorCode(await submit(old.pairVersion, requestId, other)), [409, 'request_reused']);
+  }
   assert.equal(h.ex.transferPairs()[0]!.enabled, false);
   assert.equal((await switchOn(current.pairVersion)).status, 200);
   assert.equal((await adlOn(current.pairVersion)).status, 200);
 
-  for (const [operation, path, body] of [
-    ['transfer-switch', disable, firstSwitch], ['adl-config', configureAdl, firstAdl], ['adl-config', configureAdl, ordinary],
+  for (const [operation, path, body, staleState] of [
+    ['transfer-switch', disable, firstSwitch, 'unknown'],
+    ['adl-config', configureAdl, firstAdl, 'unknown'],
+    ['adl-config', configureAdl, ordinary, 'rejected'],
   ] as const) {
     assert.deepEqual(await errorCode(await post(base, path, body, { cookie })), [503, 'trade_request_result_unavailable']);
     const original = await jsonAs<{ state: string; result: unknown }>(await requestStatus(base, 'aster', operation, body.requestId, cookie));
     assert.deepEqual([original.state, original.result], ['accepted', { state: 'unavailable' }]);
     const requestId = executionRequestId();
     assert.deepEqual(await errorCode(await post(base, path, { ...body, requestId }, { cookie })), [409, 'pair_changed']);
-    assert.equal((await jsonAs<{ state: string }>(await requestStatus(base, 'aster', operation, requestId, cookie))).state, 'unknown');
+    assert.equal((await jsonAs<{ state: string }>(await requestStatus(base, 'aster', operation, requestId, cookie))).state, staleState);
     assert.equal((await post(base, path, { ...body, requestId: executionRequestId(), expectedPair: undefined }, { cookie })).status, 400);
   }
   assert.equal(h.ex.transferPairs()[0]!.enabled, true);

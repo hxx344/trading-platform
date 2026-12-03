@@ -10,7 +10,7 @@ import { PairAdlPanel } from './PairAdlPanel.tsx';
 import { PairUnwindPanel } from './PairUnwindPanel.tsx';
 import { AdlHistory, TransferHistory, transferText } from './PairHistory.tsx';
 import { PairSettings } from './PairSettings.tsx';
-import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
+import { TradeRequestRejected, tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 import { pairHref } from './route.ts';
 import { StatePanel } from './StateViews.tsx';
 import { ADL_STATUS, BASIS, TRANSFER_STATE, clock, label, seconds } from './labels.ts';
@@ -52,7 +52,7 @@ function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => voi
     setBusy(true); setFailure(null);
     try {
       const action = enable ? 'enable' : 'disable';
-      const answer = await tradeRequests.submit({ slot: `transfer-switch:${pair.id}:${action}`, label: enable ? '启用 ASTER 配对' : '停用 ASTER 配对', domain: 'aster', operation: 'transfer-switch' }, async requestId => {
+      const answer = await tradeRequests.submit({ slot: `transfer-switch:${pair.id}:${action}:${expectedPair}`, label: enable ? '启用 ASTER 配对' : '停用 ASTER 配对', domain: 'aster', operation: 'transfer-switch' }, async requestId => {
         const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId, expectedPair }, { timeoutMs: 60_000 });
         if (result?.id !== pair.id || result.pairVersion !== expectedPair) throw new Error('应答无法确认原配对');
         return result;
@@ -67,7 +67,9 @@ function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => voi
       if (answer.state === 'recovered') setFailure(tradeAcceptanceText(answer.acceptance));
       onChanged();
     } catch (error) {
-      if (dialog.isAlive()) setFailure(error instanceof Error ? error.message : String(error));
+      if (!dialog.isAlive()) return;
+      setFailure(error instanceof Error ? error.message : String(error));
+      if (error instanceof TradeRequestRejected) onChanged();
     } finally { if (dialog.isAlive()) setBusy(false); }
   };
   const cooling = pair.cooldownUntil > Date.now();

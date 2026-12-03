@@ -9,6 +9,7 @@ import { createExecutor } from '../src/executor.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 import { openStore } from '../src/store.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
+import { tradeRequestIdForDomain } from '../src/trade-request.ts';
 import { bindAccounts, createHarness, openIntent, SESSION, settle, type Harness } from './harness.ts';
 
 const nativeTicket = {
@@ -88,6 +89,61 @@ test('ASTER：旧配对从原主库取得稳定版本，拒绝过期配置在预
   assert.throws(() => h.ex.setTransferConfig({ ...body, config: changed }, SESSION), { code: 'request_reused' });
   assert.deepEqual(h.ex.transferPairs()[0]!.config, expected);
   assert.deepEqual(change(expected, body.config).config, body.config);
+});
+
+test('ASTER 换绑拒绝用原账本持久化，失租和配对版本不可读时无法断定拒绝', async t => {
+  const h = createHarness();
+  t.after(() => h.dispose());
+  const { id: pairId, pairVersion: expectedPair, config: expected, long } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const replacement = `0x${'d'.repeat(36)}${long.slice(-4)}`;
+  const newPair = h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: replacement });
+  assert.equal(newPair.long, long);
+  assert.notEqual(newPair.pairVersion, expectedPair);
+  const adlBefore = h.ex.adlPairs()[0]!.config;
+  const nextNumber = () => tradeRequestIdForDomain('aster', randomUUID());
+  const switchBody = { pairId, requestId: nextNumber(), enabled: true, expectedPair };
+  const configBody = { pairId, requestId: nextNumber(), expected, config: { ...expected, threshold: '20' }, expectedPair };
+  const adlBody = { pairId, requestId: nextNumber(), autoReduce: true, batchNotional: '750', expectedPair };
+
+  h.clock.now += 100_000;
+  await assert.rejects(h.ex.setTransferEnabled(switchBody, SESSION), { code: 'writer_lost' });
+  assert.throws(() => h.ex.setAdlConfig(adlBody, SESSION), { code: 'writer_lost' });
+  assert.deepEqual(await status(h, 'aster', 'transfer-switch', switchBody.requestId), { state: 'unknown' });
+  assert.deepEqual(await status(h, 'aster', 'adl-config', adlBody.requestId), { state: 'unknown' });
+  assert.equal(h.restart().acquire(), true);
+
+  h.store.db.prepare("UPDATE transfer_pairs SET json=json_remove(json, '$.versionNonce') WHERE id=?").run(pairId);
+  const unknown = { code: 'trade_request_result_unavailable', status: 503 };
+  await assert.rejects(h.ex.setTransferEnabled(switchBody, SESSION), unknown);
+  assert.throws(() => h.ex.setAdlConfig(adlBody, SESSION), unknown);
+  assert.throws(() => h.ex.setTransferConfig(configBody, SESSION), unknown);
+  for (const [operation, body] of [['transfer-switch', switchBody], ['transfer-config', configBody], ['adl-config', adlBody]] as const) {
+    assert.deepEqual(await status(h, 'aster', operation, body.requestId), { state: 'unknown' });
+  }
+
+  const current = h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: replacement });
+  assert.ok(current.pairVersion);
+  h.store.db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN pair_identity TO unreadable_pair_identity');
+  const reads = h.aster.calls['sub-accounts'];
+  await assert.rejects(h.ex.setTransferEnabled(switchBody, SESSION), { code: 'pair_changed' });
+  assert.throws(() => h.ex.setAdlConfig(adlBody, SESSION), { code: 'pair_changed' });
+  assert.throws(() => h.ex.setTransferConfig(configBody, SESSION), { code: 'config_changed' });
+  assert.equal(h.aster.calls['sub-accounts'], reads);
+  assert.equal(h.ex.transferPairs()[0]!.enabled, false);
+  assert.deepEqual(h.ex.transferPairs()[0]!.config, expected);
+  assert.deepEqual(h.ex.adlPairs()[0]!.config, adlBefore);
+
+  h.ex.close();
+  assert.equal(h.restart().acquire(), true);
+  for (const [operation, body] of [['transfer-switch', switchBody], ['transfer-config', configBody], ['adl-config', adlBody]] as const) {
+    assert.deepEqual(await status(h, 'aster', operation, body.requestId), { state: 'rejected', code: 'precondition_failed' });
+    assert.deepEqual(await status(h, 'aster', operation, body.requestId, 'different-session'), { state: 'unknown' });
+    assert.equal(h.store.db.prepare('SELECT 1 FROM commands WHERE request_id=?').get(body.requestId), undefined);
+  }
+  await assert.rejects(h.ex.setTransferEnabled(switchBody, SESSION), { code: 'pair_changed' });
+  assert.throws(() => h.ex.setAdlConfig(adlBody, SESSION), { code: 'pair_changed' });
+  await assert.rejects(h.ex.setTransferEnabled({ ...switchBody, expectedPair: current.pairVersion }, SESSION), { code: 'request_reused' });
+  assert.throws(() => h.ex.setAdlConfig({ ...adlBody, expectedPair: current.pairVersion }, SESSION), { code: 'request_reused' });
 });
 
 test('v0.166.2 与 v1：旧写者清理原命令后仍可查证且不能以旧编号写入', async t => {

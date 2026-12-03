@@ -127,8 +127,8 @@ export function readCommandReceipt(db: DatabaseSync, requestId: string, scope?: 
   return { ...identity, pair_identity: pairIdentity };
 }
 
-export function replayedCommand(db: DatabaseSync, requestId: string, kind: string, digest: string, session: string, { acceptedOnly = false } = {}): CommandIdentity | undefined {
-  const expected = { kind, digest, session };
+export function replayedCommand(db: DatabaseSync, requestId: string, kind: string, digest: string, session: string, { acceptedOnly = false, target }: { acceptedOnly?: boolean; target?: string } = {}): CommandIdentity | undefined {
+  const expected = { kind, digest, session, target };
   let row = readIdentity(db, requestId, { expected });
   if (!row && kind === 'native-start') {
     row = readNativeStart(db, requestId);

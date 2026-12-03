@@ -171,10 +171,18 @@ export function asterPairVersion(pair: PairRecord): string | null {
 export function expectedAsterPair(value: unknown): string | undefined {
   return value === undefined ? undefined : text(value, '配对版本', PAIR_VERSION);
 }
-export function assertAsterPairVersion(pair: PairRecord, expected: string | undefined, replaying = false): void {
-  if (expected === undefined || asterPairVersion(pair) === expected) return;
-  if (replaying) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
-  reject('pair_changed', '配对账户已变化，请刷新后再操作', 409);
+export function asterPairVersionError(pair: PairRecord, expected: string | undefined, replaying: boolean): ContractError | undefined {
+  if (expected === undefined) return;
+  const current = asterPairVersion(pair);
+  if (current === expected) return;
+  if (replaying) return new ContractError(503, 'trade_request_result_unavailable', '配对已变化，请按原编号查询受理');
+  if (current === null) return new ContractError(503, 'trade_request_result_unavailable', '当前配对版本暂不可读，请刷新后再操作');
+  return new ContractError(409, 'pair_changed', '配对账户已变化，请刷新后再操作');
+}
+
+export function assertAsterPairVersion(pair: PairRecord, expected: string | undefined, replaying: boolean): void {
+  const error = asterPairVersionError(pair, expected, replaying);
+  if (error) throw error;
 }
 export function asterPairCommandIdentity(pair: PairRecord): string | undefined {
   const version = asterPairVersion(pair);
@@ -766,18 +774,26 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     }
     // Reserve the request before awaiting the venue. A retry of a superseded enable must not start a new enable,
     // including after a restart. The current pending request may retry its checks if the first read failed.
-    const pair = write(() => {
-      const existing = replayedCommand(db, requestId, kind, payload, session);
-      const current = requireTarget(!!existing);
-      if (existing) {
-        if (current.switchRequest?.id === requestId && current.switchRequest.checking) verifyNativeNumber(db, requestId);
-        return current;
+    const decision = write(() => {
+      const existing = replayedCommand(db, requestId, kind, payload, session, { target: pairId });
+      const current = requirePair(pairId);
+      const refusal = asterPairVersionError(current, expectedPair, !!existing);
+      if (refusal) {
+        if (refusal.code !== 'pair_changed') throw refusal;
+        recordCommandRefusal(db, command, refusal);
+        return { refusal };
       }
-      recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(current) });
-      current.switchRequest = { id: requestId, checking: true };
-      savePair(current);
-      return current;
+      if (!existing) {
+        recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(current) });
+        current.switchRequest = { id: requestId, checking: true };
+        savePair(current);
+      } else if (current.switchRequest?.id === requestId && current.switchRequest.checking) {
+        verifyNativeNumber(db, requestId);
+      }
+      return { value: current };
     });
+    if (decision.refusal) throw decision.refusal;
+    const pair = decision.value;
     if (pair.switchRequest?.id !== requestId || !pair.switchRequest.checking) return pairView(pair);
     // Taken before the checks read anything, so whatever they did not see is still ahead of the ADL watch.
     const checksFrom = now();
@@ -817,14 +833,12 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     const kind = 'transfer-config', payload = commandDigest({ kind, pairId, expected, config, expectedPair });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
     const decision = write(() => {
-      const prior = replayedCommand(db, requestId, kind, payload, session);
+      const prior = replayedCommand(db, requestId, kind, payload, session, { target: pairId });
       const current = requirePair(pairId);
-      const targetChanged = expectedPair !== undefined && asterPairVersion(current) !== expectedPair;
-      if (prior) {
-        if (targetChanged) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
-        return { value: pairView(current) };
-      }
-      if (targetChanged || canonicalConfig(current.config) !== expected) {
+      const versionError = asterPairVersionError(current, expectedPair, !!prior);
+      if (versionError?.code === 'trade_request_result_unavailable') throw versionError;
+      if (prior) return { value: pairView(current) };
+      if (versionError || canonicalConfig(current.config) !== expected) {
         const refusal = new ContractError(409, 'config_changed', '参数已被其他页面修改，请重新载入后再改');
         if (expectedPair === undefined) throw refusal;
         recordCommandRefusal(db, command, refusal);

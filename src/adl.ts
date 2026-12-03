@@ -17,8 +17,8 @@ import {
   DEFAULT_ADL_CONFIG, DIRECTION_NAMES, HEDGE_TOLERANCE_BPS, TERMINAL_ADL_ORDER, evidenceDirection, hedgeGap, parseAdlAccount, parseAdlConfig, parseAdlEvidence, parseAdlOrderReport, parseAdlRule,
   type AdlAccountSnapshot, type AdlConfig, type AdlConnector, type AdlEvidenceRow, type AdlOrderReport, type AdlOrderRequest, type AdlPositionSide, type AdlRule, type Direction,
 } from './adl-contracts.ts';
-import { assertAsterPairVersion, asterPairCommandIdentity, asterPairVersion, expectedAsterPair, type PairRecord } from './transfer.ts';
-import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
+import { assertAsterPairVersion, asterPairCommandIdentity, asterPairVersion, asterPairVersionError, expectedAsterPair, type PairRecord } from './transfer.ts';
+import { applyStopCommand, commandDigest, recordCommand, recordCommandRefusal, replayedCommand } from './legs/command-receipts.ts';
 
 const SIDES = ['long', 'short'] as const;
 const SIDE_NAMES: Record<PairSide, string> = { long: '多侧', short: '空侧' };
@@ -982,8 +982,9 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     const kind = 'adl-config';
     const payload = commandDigest({ kind, pairId, config, expectedPair, stopOnly: expectedPair !== undefined || stopOnly ? stopOnly : undefined });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
+    const readTarget = () => configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
     const requireTarget = (replaying: boolean) => {
-      const pair = configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
+      const pair = readTarget();
       assertAsterPairVersion(pair, expectedPair, replaying);
       return pair;
     };
@@ -1006,16 +1007,24 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
         return pairView(pair, pairs());
       }, () => pairView(requireTarget(true), pairs()));
     }
-    return write(() => {
-      const prior = replayedCommand(db, requestId, kind, payload, session);
-      const pair = requireTarget(!!prior);
+    const decision = write(() => {
+      const prior = replayedCommand(db, requestId, kind, payload, session, { target: pairId });
+      const pair = readTarget();
+      const refusal = asterPairVersionError(pair, expectedPair, !!prior);
+      if (refusal) {
+        if (refusal.code !== 'pair_changed') throw refusal;
+        recordCommandRefusal(db, command, refusal);
+        return { refusal };
+      }
       if (!prior) {
         const record = installPair(pair);
         recordCommand(db, { ...command, pairIdentity: asterPairCommandIdentity(pair) });
         saveConfig(record, pair);
       }
-      return pairView(pair, pairs());
+      return { value: pairView(pair, pairs()) };
     });
+    if (decision.refusal) throw decision.refusal;
+    return decision.value;
   }
 
   /** The manual way out of a halted incident: time and batch limits start again, every guard still applies. */

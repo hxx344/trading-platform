@@ -68,7 +68,7 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
     if (!dialog.isAlive() || busyRef.current || JSON.stringify(expectedRef.current) !== snapshot) return;
     busyRef.current = true; setBusy(true);
     try {
-      const answer = await tradeRequests.submit({ slot: `transfer-config:${pair.id}`, label: '保存 ASTER 划转参数', domain: 'aster', operation: 'transfer-config' }, async requestId => {
+      const answer = await tradeRequests.submit({ slot: `transfer-config:${pair.id}:${expectedPair}`, label: '保存 ASTER 划转参数', domain: 'aster', operation: 'transfer-config' }, async requestId => {
         const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/config`, { requestId, expected, expectedPair, ...body.config });
         if (result?.id !== pair.id || result.pairVersion !== expectedPair || !result.config) throw new Error('应答缺少原划转设置');
         return result;
@@ -131,7 +131,7 @@ function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean
     if (!expectedPair) { setMessage({ tone: 'err', text: PAIR_VERSION_MISSING }); return; }
     setBusy(true);
     try {
-      const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}${stopOnly ? ':stop' : ''}`, label: stopOnly ? '关闭 ADL 自动减仓' : '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
+      const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}:${stopOnly ? 'stop' : 'save'}:${expectedPair}`, label: stopOnly ? '关闭 ADL 自动减仓' : '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
         const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, expectedPair, ...body, ...(stopOnly ? { stopOnly: true } : {}) });
         if (result?.pairId !== pair.pairId || result.pairVersion !== expectedPair || !result.config) throw new Error('应答缺少原 ADL 设置');
         return result;
@@ -152,7 +152,9 @@ function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean
       setMessage({ tone: 'ok', text: '已保存' });
       onChanged();
     } catch (error) {
-      if (dialog.isAlive()) setMessage({ tone: 'err', text: errorText(error) });
+      if (!dialog.isAlive()) return;
+      setMessage({ tone: 'err', text: errorText(error) });
+      if (error instanceof TradeRequestRejected) onChanged();
     } finally { if (dialog.isAlive()) setBusy(false); }
   };
   const toggle = `${pair.pairId}-adl-auto`;

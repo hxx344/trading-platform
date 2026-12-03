@@ -154,6 +154,40 @@ test('资产库无法写入时两个只读入口仍共用五秒内的持仓，�
   } finally { positions.close(); fills.close(); }
 });
 
+test('拒权清理遇到库写锁时，重新核验后仍须跳过拒权前落盘的期权样本', async t => {
+  const f = fixture(); t.after(() => f.database.close()); await f.save();
+  const db = () => f.database;
+  const prepare = f.database.prepare;
+  const storedAt = () => prepare("SELECT started_at FROM asset_position_snapshots WHERE scope='options'").get<{ started_at: number }>()?.started_at;
+  let clock = at, optionsReads = 0;
+  const reader = () => createPositionsService({ now: () => clock, cycle: null, read: async (_c, id) => id === 'options'
+    ? [position('BTC-261231-90000-C', 'long', String(++optionsReads), 'contracts')] : [] });
+  const first = reader();
+  try { await first.refreshForSnapshot(db, f.unseal); }
+  finally { first.close(); }
+  assert.equal(storedAt(), at);
+
+  f.database.prepare = sql => {
+    if (sql.startsWith('DELETE FROM asset_position_snapshots')) throw new Error('SQLite busy');
+    return prepare(sql);
+  };
+  clock += 1_000;
+  const denied = createPositionsService({ now: () => clock, read: async () => assert.fail('permission required'),
+    permission: async () => { throw new PositionsPermissionError(); } });
+  try { await denied.refreshForSnapshot(db, f.unseal); }
+  finally { denied.close(); }
+  assert.equal(storedAt(), at, 'the busy database retained the pre-denial sample');
+
+  clock += 1_000;
+  const renewed = reader();
+  try {
+    await renewed.refreshForSnapshot(db, f.unseal);
+    const latest = renewed.peek(f.database).find(item => item.scope === 'options')!;
+    assert.deepEqual([latest.status, latest.fetchedAt, latest.positions[0].quantity], ['live', new Date(clock).toISOString(), '2']);
+    assert.equal(storedAt(), clock);
+  } finally { renewed.close(); }
+});
+
 test('Hyperliquid cache preserves an observation when the venue repeats or rolls back its time', async t => {
   const f = fixture(); t.after(() => f.database.close());
   await f.save('owner', 'hyperliquid', { exchange: 'hyperliquid', walletAddress: '0x00000000000000000000000000000000000000ab' });

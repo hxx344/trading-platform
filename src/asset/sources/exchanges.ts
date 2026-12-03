@@ -1,6 +1,6 @@
 // Copied from project_aggregation modules/asset/lib/exchanges.ts (Bybit and Binance readers) at 0014655.
 // Changes: split out of exchanges.ts (Aster lives in ./aster.ts, readJson in ./http.ts, quotes in ./quotes.ts);
-// signing imports point at src/vendor. Logic, hosts, read-only path allowlists and messages are unchanged.
+// signing imports point at src/vendor. Binance wallet details retain the quote timestamp for daily attribution.
 import type { Balance } from '../types.ts';
 import { bybitReadOnly, PositionsPermissionError } from '../positions-values.ts';
 import { readBinanceWallet } from './binance-wallet.ts';
@@ -80,5 +80,5 @@ export async function syncBinance(c: BinanceCredential, prices: Record<string, Q
     // This endpoint is the sole balance source: do not add spot, futures or P&L again.
     details.push({ coin: 'USDT', account: name + '（折合 USDT）', quantity: quantity === 0 ? 0 : quantity, price: quote.price, value: value === 0 ? 0 : value });
   }
-  return { total, details, ...(details.some(row => row.quantity !== 0) ? { updatedAt: new Date(Math.min(Date.now(), quoteAt)).toISOString() } : {}) };
+  return { total, details, ...(details.length ? { updatedAt: new Date(Math.min(Date.now(), quoteAt)).toISOString() } : {}) };
 }

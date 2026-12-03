@@ -43,10 +43,12 @@ function decode(data: string): Position[] {
 }
 
 function load(file: Pick<AssetDb, 'prepare'>, ctx: Context, tick: number, maxAge: number): Snapshot | null {
+  // Revocation also fences disk reads when clearing the old snapshots could not acquire the writer lock.
+  const after = Math.max(tick - maxAge, ctx.generation.deniedAt);
   try {
     const row = file.prepare(`SELECT started_at,completed_at,data FROM asset_position_snapshots
       WHERE account=? AND scope=? AND revision=? AND started_at>? AND completed_at<=? AND length(CAST(data AS BLOB))<=?`)
-      .bind(ctx.account.key, ctx.scope, ctx.revision, tick - maxAge, tick, MAX_BYTES).get<Stored>();
+      .bind(ctx.account.key, ctx.scope, ctx.revision, after, tick, MAX_BYTES).get<Stored>();
     if (!row || !Number.isSafeInteger(row.started_at) || !Number.isSafeInteger(row.completed_at) || row.started_at < 0 || row.started_at > row.completed_at) return null;
     return { startedAt: row.started_at, completedAt: row.completed_at, positions: decode(row.data) };
   } catch { return null; } // Missing on older read-only files; an incomplete or malformed row is a cache miss.

@@ -1,4 +1,4 @@
-// Copied from project_aggregation modules/asset/tests/binance.test.ts at 0014655; imports point at src/asset/sources, expectations unchanged.
+// Adapted from project_aggregation modules/asset/tests/binance.test.ts at 0014655.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
@@ -54,8 +54,10 @@ test('Binance wallet aggregates are counted once and do not add per-asset balanc
 });
 
 test('Binance accepts real zero and negative totals while skipping inactive zero wallets',async()=>{
-  const zero=await syncBinance(credential,prices(),response([wallet('-0.000'),wallet('0','Options',false)]));
+  const quote={ USDT:{ ...prices().USDT, at:new Date(Date.now()-60_000).toISOString() } };
+  const zero=await syncBinance(credential,quote,response([wallet('-0.000'),wallet('0','Options',false)]));
   assert.equal(zero.total,0);assert.equal(zero.details.length,1);assert.equal(zero.details[0].quantity,0);assert.equal(zero.details[0].value,0);
+  assert.equal(zero.updatedAt,quote.USDT.at);
   const inactive=await syncBinance(credential,prices(),response([wallet('0','Options',false)]));
   assert.deepEqual(inactive,{total:0,details:[]});
   const negative=await syncBinance(credential,prices(),response([wallet('-10')]));

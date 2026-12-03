@@ -77,7 +77,7 @@ function evidencedRate(quote: QuoteEvidence, at: string): number | null {
   if (priced - received > QUOTE_FUTURE_TOLERANCE || received - priced > QUOTE_SOURCE_MAX_AGE) return null;
   return Math.abs(received - observed) <= QUOTE_RECEIPT_WINDOW ? quote.usd : null;
 }
-/** Binance records the wallet's USDT quote time on the row when it values a nonzero balance. */
+/** Binance records the USDT quote time on the wallet row when it supplies balance details. */
 function freshBinanceBalance(row: BalanceRow, at: string): boolean {
   if (row.mode !== 'binance' || !row.updatedAt) return false;
   const age = Date.parse(at) - Date.parse(row.updatedAt);

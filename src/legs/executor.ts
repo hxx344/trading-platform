@@ -2597,9 +2597,17 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
       const rulesLoop = (async () => {
         while (!context.stopped() && nativeRules && !retired) {
-          try { if (!draining) await nativeRules.tick(); }
-          catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
-          await context.pause(5000);
+          let delayMs = 5_000;
+          try {
+            if (!draining) {
+              const started = performance.now();
+              await nativeRules.tick();
+              if (!context.stopped() && !draining && !retired && !closed) {
+                delayMs = nativeRules.nextPollDelayMs(performance.now() - started);
+              }
+            }
+          } catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
+          await context.pause(delayMs);
         }
       })();
       const portfolioLoop = (async () => {

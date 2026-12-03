@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
+import { createExecutor, DEFAULT_BUDGETS, type PairPreview } from '../src/executor.ts';
 import type { VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
@@ -64,11 +64,12 @@ test('原生规则二次预览传递实际用到的两腿报价，落盘与公�
   assert.ok('quoteEvidence' in plan);
   assert.deepEqual(plan.quoteEvidence, quoteEvidence);
   const previewQuotes = quoteEvidence.map(({ bid, ask, receivedAt, connectionGeneration, sequence }) => ({ bid, ask, receivedAt, connectionGeneration, sequence }));
-  assert.deepEqual(plan.legs.map(leg => leg.quote), previewQuotes);
 
   const row = h.store.db.prepare('SELECT json FROM previews WHERE id = ?').get(plan.id);
   assert.ok(row);
-  assert.equal(Object.hasOwn(JSON.parse(String(row.json)), 'quoteEvidence'), false);
+  const stored: PairPreview = JSON.parse(String(row.json));
+  assert.equal(Object.hasOwn(stored, 'quoteEvidence'), false);
+  assert.deepEqual(stored.legs.map(leg => leg.quote), previewQuotes);
   const publicPlan = await h.ex.nativePreview(manual, SESSION);
   const status = h.ex.nativeRequestStatus({ kind: 'manual', previewId: plan.id, requestId: randomUUID() }, SESSION);
   assert.ok(status.state === 'available' && 'preview' in status && status.preview);
@@ -89,6 +90,61 @@ test('原生规则报价有效期包含报价年龄上限的最后一毫秒', ()
   h.advance(1);
   assert.throws(() => hooks.checkBooks!(books), { code: 'quote_stale' });
 }));
+
+for (const openStrategy of ['immediate', 'sustained-30s'] as const) {
+  const sustained = openStrategy === 'sustained-30s';
+  test(`生产原生轮询串行处理 12 条${sustained ? '持续规则并在断档后重新计时' : '即时规则，保持 5 秒等待'}`, { timeout: 10_000 }, t => executionFixture(async (h, hooks) => {
+    const symbols = Array.from({ length: 12 }, (_, index) => `POLL${index + 1}USDT`);
+    const bn = h.binance.instruments.get(manual.symbol)!, by = h.bybit.instruments.get(manual.symbol)!;
+    for (const symbol of symbols) {
+      h.binance.listInstrument({ ...bn, symbol }, { bid: '98999', ask: '99000' });
+      h.bybit.listInstrument({ ...by, symbol }, { bid: '99990', ask: '99991' });
+      h.binance.setPositionMode(SIM_ACCOUNTS.binance, symbol, 'one-way');
+      h.bybit.setPositionMode(SIM_ACCOUNTS.bybit, symbol, 'one-way');
+      const ticket = { ...auto, symbol, automation: { ...auto.automation, ...(sustained ? { openStrategy } : {}) } };
+      h.ex.startNative(confirm((await h.ex.nativePreview(ticket, SESSION)).id), SESSION);
+    }
+
+    let monotonic = 0;
+    t.mock.method(performance, 'now', () => monotonic);
+    const readBooks = hooks.books;
+    let reading = false;
+    t.mock.method(hooks, 'books', async (...args: Parameters<typeof readBooks>) => {
+      assert.equal(reading, false, '规则盘口按顺序读取');
+      reading = true;
+      try {
+        // Simulate a slow round with a slower wall clock. Scheduling must follow elapsed time.
+        monotonic += 500;
+        h.advance(250);
+        return await readBooks(...args);
+      } finally { reading = false; }
+    });
+
+    let stopped = false, wakePortfolio!: () => void;
+    const portfolioWait = new Promise<void>(resolve => { wakePortfolio = resolve; });
+    const rounds: { wait: number; accepted: number; monotonic: number }[] = [];
+    await h.ex.nativeLoop({
+      stopped: () => stopped,
+      async pause(ms) {
+        if (ms === 500) return portfolioWait;
+        rounds.push({ wait: ms, accepted: h.ex.nativeState().jobs.length, monotonic });
+        if (rounds.length === (sustained ? 8 : 1)) {
+          stopped = true;
+          wakePortfolio();
+          return;
+        }
+        // Pause the process once without moving the wall clock through the full gap.
+        monotonic += ms + (rounds.length === 2 ? DEFAULT_BUDGETS.sendQuoteMaxAgeMs : 0);
+        h.advance(ms);
+      },
+    });
+
+    assert.equal(rounds[0]!.monotonic, 6_000);
+    assert.deepEqual(rounds.map(round => round.wait), sustained ? [1, 1, 1, 1, 1, 1, 1, 5_000] : [5_000]);
+    assert.deepEqual(rounds.map(round => round.accepted), sustained ? [0, 0, 0, 0, 0, 0, 0, 12] : [12]);
+    assert.deepEqual(h.ex.nativeState().jobs.map(job => job.legs[0].symbol).reverse(), symbols);
+  }));
+}
 
 test('原生手动开平仓按实际币量配平，幂等确认与旧市场隔离', () => fixture(async h => {
   const hedge = h.bybit.instruments.get(manual.symbol)!;

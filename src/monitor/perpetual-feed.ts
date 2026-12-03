@@ -1,7 +1,7 @@
 // Shared venue collector. One owner runs the catalog, WS generations, REST supplements and source-time merge.
 // Subscribers receive a baseline and bounded incremental batches. Receipt in another process never timestamps a book.
 import { EXCHANGES, createSubscriptions, discoverMarkets, getControlResponse, parseMessage, type PerpetualRequestOptions, type PerpetualSpec, type PerpetualVenue } from '../vendor/perpetual-exchanges.mjs';
-import { fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
+import { carryBybitFunding, fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, perpetualPriceIdentity, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
 
@@ -172,7 +172,8 @@ export function createPerpetualFeed({
           if (state.sourceLagMs < -MAX_FUTURE_MS) { state.rejectedFuture++; state.error = '行情时间领先服务器，请检查服务器时钟。'; }
         }
         const key = `${exchange}:${update.symbol}`, previous = pendingQuotes.get(key) ?? quotes.get(key);
-        const next = mergePerpetualQuote(previous, transport === 'rest' ? { ...update, transport } : update, now);
+        const market = state.markets?.get(update.symbol);
+        const next = mergePerpetualQuote(previous, transport === 'rest' ? { ...update, transport } : update, now, market?.fundingIntervalHours);
         if (next && next !== previous) {
           const source = Number.isSafeInteger(update.sourceTime) && update.sourceTime! > 0 ? update.sourceTime! : null;
           const stamped = source === null ? now : Math.min(now, source);
@@ -186,7 +187,7 @@ export function createPerpetualFeed({
           if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) owner.bid = { connection, at: stamped, source };
           if (update.ask != null && update.ask === next.ask && next.askAt === stamped) owner.ask = { connection, at: stamped, source };
           if (owner.bid || owner.ask) sides.set(key, owner);
-          pendingQuotes.set(key, withMarketMetadata(next, state.markets?.get(update.symbol)));
+          pendingQuotes.set(key, withMarketMetadata(next, market));
           if (transport === 'ws') connection.lastQuoteAt = now;
           state.lastMessageAt = now; state.error = null; attempt = 0;
           if (observationIntervalMs <= 0) observe();
@@ -298,22 +299,36 @@ export function createPerpetualFeed({
         // fields reach readers without a new price and without resubscribing.
         const identities = new Map(markets.map(market => [market.symbol, market]));
         const signature = JSON.stringify([...markets].sort((left, right) => left.symbol.localeCompare(right.symbol)), (key, value) => CATALOG_FIELDS.has(key) ? undefined : value);
+        const newGeneration = signature !== state.signature;
         state.markets = identities;
         publishMarkets(exchange, markets, publish);
         for (const [key, quote] of quotes) {
-          if (quote.exchange !== exchange || !identities.has(quote.symbol)) continue;
-          const current = withMarketMetadata(quote, identities.get(quote.symbol));
-          if (current !== quote) changedQuote(key, current);
-        }
-        if (signature === state.signature) { if (observationIntervalMs <= 0) observe(); return; }
-        // A retired subscription generation must not publish a buffered quote of an old contract.
-        for (const [key, quote] of pendingQuotes) if (quote.exchange === exchange) pendingQuotes.delete(key);
-        for (const [key, quote] of quotes) {
           if (quote.exchange !== exchange) continue;
           const market = identities.get(quote.symbol);
-          if (!market || quote.base !== market.base || quote.quoteCurrency !== market.quoteCurrency || (quote.multiplier ?? 1) !== (market.multiplier ?? 1)
-            || (market.contractUnit && market.contractUnit !== quote.contractUnit) || (market.comparable === false && quote.comparable !== false)) {
+          if (newGeneration && (!market || quote.base !== market.base || quote.quoteCurrency !== market.quoteCurrency
+            || (quote.multiplier ?? 1) !== (market.multiplier ?? 1) || (market.contractUnit && market.contractUnit !== quote.contractUnit)
+            || (market.comparable === false && quote.comparable !== false)
+            || (exchange === 'bybit' && quote.historyIdentity !== perpetualPriceIdentity(market)))) {
             quotes.delete(key); sides.delete(key); dirty.add(key);
+            continue;
+          }
+          if (market) {
+            const current = withMarketMetadata(quote, market);
+            if (current !== quote) changedQuote(key, current);
+          }
+        }
+        if (!newGeneration) { if (observationIntervalMs <= 0) observe(); return; }
+        for (const [key, quote] of pendingQuotes) {
+          if (quote.exchange !== exchange) continue;
+          pendingQuotes.delete(key);
+          const market = identities.get(quote.symbol);
+          // A new Bybit subscription for the same contract retains the funding
+          // observations accepted before this batch was published.
+          if (exchange === 'bybit' && market && quote.historyIdentity === perpetualPriceIdentity(market)
+            && (market.comparable !== false || quote.comparable === false)) {
+            const published = quotes.get(key);
+            const carried = carryBybitFunding(published, quote);
+            if (carried && carried !== published) changedQuote(key, withMarketMetadata(carried, market));
           }
         }
         // Retire the previous generation's reconnect timers as well as its live connections.

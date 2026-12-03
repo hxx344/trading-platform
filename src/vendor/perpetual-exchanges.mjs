@@ -437,14 +437,10 @@ function quote(row, receivedAt, sourceTime, fields, venueTime = sourceTime, unit
 }
 
 function bybitTickerQuote(market, receivedAt, sourceTime, row, fields) {
-  const interval = number(row.fundingIntervalHour, true);
-  const fallback = interval === null && number(row.fundingRate) !== null ? number(market?.fundingIntervalHours, true) : null;
-  const update = quote(market, receivedAt, sourceTime, {
+  return quote(market, receivedAt, sourceTime, {
     ...fields, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime,
-    fundingIntervalHours: interval ?? fallback ?? undefined,
+    fundingIntervalHours: number(row.fundingIntervalHour, true) ?? undefined,
   });
-  if (update && fallback !== null) update.fundingIntervalFromCatalog = true;
-  return update;
 }
 
 function gateTickerTime(row, envelope) {

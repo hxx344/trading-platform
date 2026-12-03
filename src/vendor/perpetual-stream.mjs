@@ -105,8 +105,66 @@ export function createPerpetualDelta(snapshot, previous, freshnessMs = 5_000) {
   return { ...metadata, type: 'delta', updates, removed };
 }
 
+function emptyQuote(update, multiplier, now, sourceTime) {
+  return {
+    exchange: update.exchange, symbol: update.symbol, base: update.base, quoteCurrency: update.quoteCurrency,
+    multiplier,
+    bid: null, ask: null, mark: null, last: null, fundingRate: null, fundingIntervalHours: null, nextFundingAt: null,
+    receivedAt: now, sourceTime, transport: 'ws',
+  };
+}
+
+/** A directory change carries accepted funding for the same contract across an observation boundary. */
+export function carryBybitFunding(published, pending) {
+  const evidence = pending[fundingSources];
+  if (!evidence) return published;
+  const base = published ?? {
+    ...emptyQuote(pending, pending.multiplier ?? 1, pending.receivedAt, null),
+    displayBase: pending.displayBase, contractUnit: pending.contractUnit, comparable: pending.comparable,
+  };
+  return { ...base, [fundingSources]: evidence,
+    fundingRate: pending.fundingRate, fundingAt: pending.fundingAt,
+    fundingIntervalHours: pending.fundingIntervalHours, fundingIntervalHoursUpdatedAt: pending.fundingIntervalHoursUpdatedAt,
+    nextFundingAt: pending.nextFundingAt, nextFundingAtUpdatedAt: pending.nextFundingAtUpdatedAt,
+  };
+}
+
+function mergeBybitFunding(quote, update, catalogHours, source, time, stamp) {
+  const previous = quote[fundingSources];
+  const hours = update.fundingIntervalHours, rate = update.fundingRate;
+  const tickerTime = previous?.bybitTickerIntervalAt;
+  const takesTicker = Number.isFinite(hours) && hours > 0 && time >= (tickerTime ?? -Infinity);
+  const validRate = rate === null || Number.isFinite(rate);
+  const rateTime = previous?.fundingRate ?? quote.fundingAt ?? -Infinity;
+  const takesRate = validRate && time > rateTime && time >= (tickerTime ?? -Infinity);
+  // A co-reported ticker period can pair with the last accepted rate at the
+  // same venue time. Replaying the rate alone supplies no new pairing evidence.
+  const confirmsRate = takesTicker && source !== null && source === previous?.fundingRate
+    && rate !== null && rate === previous?.bybitRate;
+  if (!takesTicker && !takesRate) return false;
+
+  const evidence = quote[fundingSources] = { ...previous };
+  if (takesTicker) {
+    if (quote.fundingIntervalHours !== hours && !takesRate && !confirmsRate) quote.fundingRate = null;
+    quote.fundingIntervalHours = hours;
+    quote.fundingIntervalHoursUpdatedAt = stamp;
+    evidence.bybitTickerIntervalAt = time;
+  } else if (tickerTime === undefined && takesRate && rate !== null && Number.isFinite(catalogHours)
+    && catalogHours > 0 && quote.fundingIntervalHours !== catalogHours) {
+    quote.fundingIntervalHours = catalogHours;
+    quote.fundingIntervalHoursUpdatedAt = stamp;
+  }
+  if (takesRate) {
+    quote.fundingAt = stamp;
+    evidence.fundingRate = source;
+    evidence.bybitRate = rate;
+  }
+  if (takesRate || confirmsRate) quote.fundingRate = rate;
+  return true;
+}
+
 /** Merge sparse ticker messages without letting funding updates refresh old prices. */
-export function mergePerpetualQuote(previous, update, now = Date.now()) {
+export function mergePerpetualQuote(previous, update, now = Date.now(), catalogHours) {
   if (!update || typeof update.exchange !== 'string' || typeof update.symbol !== 'string' || typeof update.base !== 'string' || !['USD', 'USDT', 'USDC', 'USD1', 'USDG'].includes(update.quoteCurrency)) return previous;
   const sourceTime = Number.isFinite(update.sourceTime) ? update.sourceTime : null;
   if (sourceTime !== null && sourceTime > now + MAX_FUTURE_MS) return previous;
@@ -116,19 +174,14 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
   const fundingStamp = Math.min(now, fundingTime);
   const multiplier = Number.isFinite(update.multiplier) && update.multiplier > 0 ? update.multiplier : 1;
   const identityChanged = previous && (previous.base !== update.base || previous.quoteCurrency !== update.quoteCurrency || (previous.multiplier ?? 1) !== multiplier || (typeof update.contractUnit === 'string' && previous.contractUnit !== update.contractUnit));
-  const next = previous && !identityChanged ? { ...previous } : {
-    exchange: update.exchange, symbol: update.symbol, base: update.base, quoteCurrency: update.quoteCurrency,
-    multiplier,
-    bid: null, ask: null, mark: null, last: null, fundingRate: null, fundingIntervalHours: null, nextFundingAt: null,
-    receivedAt: now, sourceTime, transport: 'ws',
-  };
-  let changed = false, rateUpdated = false, rateConfirmed = false;
+  const next = previous && !identityChanged ? { ...previous } : emptyQuote(update, multiplier, now, sourceTime);
+  const bybit = update.exchange === 'bybit', previousFunding = next[fundingSources];
+  let changed = bybit && mergeBybitFunding(next, update, catalogHours, fundingSource, fundingTime, fundingStamp), rateUpdated = false;
   const equity = ranksAsEquity(update);
   const raw = update.equitySourceUs;
   const range = equity && Array.isArray(raw) && raw.length === 2 && raw[0] > 0 && raw[1] >= raw[0] && raw.every(Number.isSafeInteger)
     && Math.floor(raw[0] / 1_000) === sourceTime ? raw : null;
   const previousEvidence = next.equityEvidence, row = (previousEvidence?.sequence ?? 0) + 1;
-  const previousFunding = next[fundingSources];
   function record(field, evidence) {
     if (next.equityEvidence === previousEvidence) next.equityEvidence = { ...previousEvidence, sequence: row };
     next.equityEvidence[field] = evidence;
@@ -136,27 +189,22 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
   }
   for (const field of fields) {
     if (!Object.hasOwn(update, field)) continue;
+    if (bybit && (field === 'fundingRate' || field === 'fundingIntervalHours')) continue;
     const value = update[field], price = priceFields.has(field);
     if (value !== null && (!Number.isFinite(value) || (price && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
     const stamp = price ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
     if (!price) {
-      if (field === 'fundingIntervalHours' && update.fundingIntervalFromCatalog) {
-        // Carry a changed directory estimate with a newly accepted rate.
-        if (!rateUpdated || value === null || value === next.fundingIntervalHours) continue;
-        if (next.fundingIntervalHours != null && !previousFunding?.intervalFromCatalog) continue;
-      }
       if (fundingTime < (previousFunding?.[field] ?? next[stamp] ?? -Infinity)) continue;
       if (field === 'fundingRate') {
         // A delayed rate cannot revive a value from before the current interval.
         if (fundingTime < (previousFunding?.fundingIntervalHours ?? next.fundingIntervalHoursUpdatedAt ?? -Infinity)) continue;
         if (fundingSource !== null && fundingSource === previousFunding?.fundingRate && value === next.fundingRate) {
-          rateConfirmed = true;
+          rateUpdated = true;
           continue;
         }
       }
       if (next[fundingSources] === previousFunding) next[fundingSources] = { ...previousFunding };
       next[fundingSources][field] = fundingSource;
-      if (field === 'fundingIntervalHours') next[fundingSources].intervalFromCatalog = update.fundingIntervalFromCatalog === true;
     } else if (equity && equityFields.has(field)) {
       const old = previousEvidence?.[field];
       if (range && old && range[1] < old.fromUs) continue;
@@ -175,9 +223,9 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
       record(field, { fromUs: range?.[0] ?? old?.fromUs ?? 0, throughUs: range?.[1] ?? old?.throughUs ?? 0, confirmedFromUs: range?.[0] ?? 0,
         row: range ? row : 0, ambiguous: !range && (old?.ambiguous ?? false) });
     } else if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
-    if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateConfirmed) next.fundingRate = null;
+    if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateUpdated) next.fundingRate = null;
     next[field] = value; next[stamp] = price ? time : fundingStamp; changed = true;
-    if (field === 'fundingRate') rateConfirmed = rateUpdated = true;
+    if (field === 'fundingRate') rateUpdated = true;
   }
   if (!changed) return previous;
   for (const field of ['displayBase', 'contractUnit', 'collateralCurrency']) if (typeof update[field] === 'string') next[field] = update[field];
@@ -193,6 +241,11 @@ export function withMarketMetadata(quote, market) {
   // Directory classification is display metadata, not a new price confirmation or
   // permission to compare contracts. Old subscription contexts cannot override it.
   let classified = quote;
+  // A complete Bybit directory can withdraw or replace an estimate. A new
+  // estimate takes effect only when another rate is accepted.
+  if (quote.exchange === 'bybit' && quote[fundingSources]?.bybitTickerIntervalAt === undefined
+    && market?.fundingIntervalHours !== undefined && quote.fundingIntervalHours !== null
+    && quote.fundingIntervalHours !== market.fundingIntervalHours) classified = { ...quote, fundingIntervalHours: null };
   for (const field of identityFields) {
     const candidate = market?.[field];
     const valid = field === 'identityVerified' ? typeof candidate === 'boolean' : typeof candidate === 'string' && candidate.trim().length > 0;

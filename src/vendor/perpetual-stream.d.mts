@@ -36,12 +36,12 @@ export interface PerpetualDelta extends Omit<PerpetualSnapshot, 'quotes'> { type
 export type PerpetualUpdate = Partial<PerpetualQuote> & {
   exchange: string; symbol: string; base: string; quoteCurrency: string;
   equitySourceUs?: [number, number] | null;
-  /** A directory estimate may fill or update an estimated interval with an accepted rate. */
-  fundingIntervalFromCatalog?: true;
 };
 /** A contract from a venue's directory (discoverMarkets). */
 export interface PerpetualMarket {
   id: string; exchange: string; symbol: string; base: string; quoteCurrency: string; multiplier?: number; contractUnit?: string;
+  /** A complete Bybit discovery reports null when the directory supplies no period. */
+  fundingIntervalHours?: number | null;
   comparable?: boolean; delisting?: boolean; delistingAt?: number | null; [key: string]: unknown;
 }
 
@@ -52,6 +52,7 @@ export function perpetualPriceIdentity(market: PerpetualMarket): string;
 export function createPerpetualPatch(snapshot: PerpetualSnapshot, previous: Map<string, PerpetualQuote>, freshnessMs?: number): PerpetualPatch;
 export function createPerpetualChangedPatch(metadata: Omit<PerpetualSnapshot, 'quotes'> | PerpetualSnapshot, quotes: Map<string, PerpetualQuote>, previous: Map<string, PerpetualQuote>, keys: Iterable<string>, freshnessMs?: number): PerpetualPatch;
 export function createPerpetualDelta(snapshot: PerpetualSnapshot, previous: Map<string, PerpetualQuote>, freshnessMs?: number): PerpetualDelta;
-export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number): PerpetualQuote | undefined;
+export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number, catalogHours?: number | null): PerpetualQuote | undefined;
 export function fundingRateSourceAt(quote: PerpetualQuote | undefined): number | null;
+export function carryBybitFunding(published: PerpetualQuote | undefined, pending: PerpetualQuote): PerpetualQuote | undefined;
 export function withMarketMetadata(quote: PerpetualQuote, market: PerpetualMarket | undefined): PerpetualQuote;

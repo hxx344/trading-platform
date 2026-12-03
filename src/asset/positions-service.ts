@@ -27,6 +27,8 @@ import type { CycleRequest } from './positions-cycle-readers.ts';
 import { readBinancePositions, readBybitPositions, readOkxPositions, readAsterPositions, verifyAssetPermission } from './positions-readers.ts';
 import type { BinanceScope, BybitScope } from './positions-readers.ts';
 import { readVariationalPythonPositions } from './sources/variational-python.ts';
+import { VARIATIONAL_ERRORS } from './sources/variational-shared.ts';
+import type { AssetVariationalSession } from './types.ts';
 import { readRhLighterPositions } from './sources/rh-lighter.ts';
 import { readHyperliquidPositions } from './sources/hyperliquid.ts';
 import { anySignal } from '../any-signal.mjs';
@@ -35,14 +37,14 @@ export type Database = Pick<AssetDb, 'prepare'>;
 /** The open asset.sqlite at the moment of the call; null before the first import. */
 export type DatabaseSource = () => Pick<AssetDb, 'prepare' | 'transaction'> | null;
 export type ConnectionRow = { exchange: string; encrypted: string };
-export type SourceAccount = { id: string; name: string; exchange: PositionsExchangeId; key: string; row?: ConnectionRow };
+export type SourceAccount = { id: string; name: string; exchange: PositionsExchangeId; key: string; row?: ConnectionRow; sharedVar?: { revision: string; sessionRevision: number } };
 export type Unseal = (encrypted: string, name: string) => unknown;
 export type Fetcher = typeof fetch;
 type Read = (credentials: Credentials, scope: string, signal: AbortSignal) => Promise<Position[]>;
 type CycleRead = (credentials: Credentials, scope: string, request: CycleRequest, signal: AbortSignal, history: AccountHistory) => Promise<PositionCycle>;
 /** `entryPrice` joins the signature so a close and same-size reopen between two reads is not mistaken for the old cycle. */
 type CycleSlot = { side: Position['side']; quantity: string; entryPrice: string | null; cycle: PositionCycle; at: number };
-type Entry = { revision: string; scope: PositionsScope; attemptedAt: number; touchedAt: number; pending?: Promise<void>; abort?: AbortController;
+type Entry = { revision: string; sessionRevision?: number; scope: PositionsScope; attemptedAt: number; touchedAt: number; pending?: Promise<void>; abort?: AbortController;
   restoredUnder?: HistoryGeneration; cycles?: Map<string, CycleSlot>; cycleGeneration?: HistoryGeneration; cycleJob?: Promise<void>; cycleAbort?: AbortController };
 // Variational reads start a Python process per refresh. Lighter RH shares a 60-requests-per-minute limit with other
 // modules; its reader also reuses one account read per address for 30 seconds.
@@ -81,12 +83,26 @@ export function connectionRow(database: Database | SnapshotDb | null, key: strin
   return database ? withoutTable(() => database.prepare('SELECT encrypted FROM connections WHERE exchange = ?').bind(key).get<{ encrypted: string }>(), null) : null;
 }
 
-export function sourceAccounts(database: Database | null): SourceAccount[] {
+function sharedVarSlot(variationalSession?: AssetVariationalSession): { revision: string; sessionRevision: number } | null | undefined {
+  if (!variationalSession) return undefined;
+  const view = variationalSession.view();
+  if (!view.configured) return null;
+  return {
+    revision: revisionOf(`shared-var:${view.credentialVersion}:${view.addressMasked ?? ''}`),
+    sessionRevision: view.revision,
+  };
+}
+
+export function sourceAccounts(database: Database | null, variationalSession?: AssetVariationalSession): SourceAccount[] {
   const stored = connectionRows(database);
   const settings = database ? withoutTable(() => database.prepare('SELECT value FROM settings WHERE key = ?').bind('aster-accounts').get<{ value: string }>(), null) : null;
-  const accounts: SourceAccount[] = POSITIONS_CATALOG.filter(item => item.id !== 'aster').map(item => ({
-    id: 'default', name: '默认账号', exchange: item.id, key: item.id, row: stored.find(row => row.exchange === item.id),
-  }));
+  const accounts: SourceAccount[] = POSITIONS_CATALOG.filter(item => item.id !== 'aster').map(item => {
+    if (item.id === 'variational' && variationalSession) {
+      const slot = sharedVarSlot(variationalSession);
+      return { id: 'default', name: '默认账号', exchange: item.id, key: item.id, ...(slot ? { sharedVar: slot } : {}) };
+    }
+    return { id: 'default', name: '默认账号', exchange: item.id, key: item.id, row: stored.find(row => row.exchange === item.id) };
+  });
   const aster = new Map<string, string>();
   if (settings) {
     const values: unknown = JSON.parse(settings.value);
@@ -108,13 +124,14 @@ export function sourceAccounts(database: Database | null): SourceAccount[] {
   return accounts;
 }
 
-export type PositionsServiceOptions = { now?: () => number; ttl?: number; deadline?: number; concurrency?: number; read?: Read; cycle?: CycleRead | null; fetcher?: Fetcher; permission?: typeof verifyAssetPermission };
+export type PositionsServiceOptions = { now?: () => number; ttl?: number; deadline?: number; concurrency?: number; read?: Read; cycle?: CycleRead | null; fetcher?: Fetcher; permission?: typeof verifyAssetPermission; variationalSession?: AssetVariationalSession };
 export type PositionsService = ReturnType<typeof createPositionsService>;
 
 /** Each poll reads current vault revisions. Only normalized positions of positively verified connections can be restored. */
 export function createPositionsService(options: PositionsServiceOptions = {}) {
   const now = options.now ?? Date.now;
   const fetcher = options.fetcher ?? fetch;
+  const variationalSession = options.variationalSession;
   const defaultCycle: CycleRead = (credentials, scope, request, signal, history) => readPositionCycle(credentials, scope, request, { signal, fetcher, now, history });
   // An injected position reader has no matching fill history unless a cycle reader is injected with it.
   const cycleRead = options.cycle !== undefined ? options.cycle : options.read ? null : defaultCycle;
@@ -165,6 +182,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       refreshing: false, fetchedAt: null, error: configured ? scope.unsupported ?? null : null, positions: [] };
   }
   function current(database: DatabaseSource, account: SourceAccount, revision: string) {
+    if (account.sharedVar) return sharedVarSlot(variationalSession)?.revision === revision;
     const row = connectionRow(database(), account.key);
     return !!row && revisionOf(row.encrypted) === revision;
   }
@@ -224,9 +242,19 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       const abort = new AbortController(); entry.abort = abort;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let sampleStartedAt: number | undefined;
+      let sharedVarSessionRev: number | undefined;
       try {
         const work = async () => {
-          const c = parseConnection(unseal(account.row!.encrypted, account.key));
+          let c: Credentials;
+          if (account.sharedVar) {
+            const cur = variationalSession!.current();
+            sharedVarSessionRev = cur.revision;
+            entry.sessionRevision = cur.revision;
+            if (!cur.token) throw new Error(POSITIONS_FAILED);
+            c = { exchange: 'variational', vrToken: cur.token };
+          } else {
+            c = parseConnection(unseal(account.row!.encrypted, account.key));
+          }
           if (!generation.current() || c.exchange !== account.exchange || !current(database, account, entry.revision)) throw new Error(POSITIONS_FAILED);
           const signal = anySignal([abort.signal, generation.signal]);
           const scope = entry.scope.id;
@@ -256,6 +284,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         })]);
         if (entries.get(key) !== entry || !current(database, account, entry.revision)) return;
         if (!generation.current()) throw new Error(POSITIONS_FAILED);
+        if (account.sharedVar && sharedVarSessionRev !== undefined) variationalSession?.report?.(sharedVarSessionRev, 'ready');
         const previousObservation = c.exchange === 'hyperliquid' ? entry.scope.fetchedAt : null;
         if (previousObservation && observedAt < previousObservation) throw new Error(POSITIONS_FAILED);
         entry.restoredUnder = restored ? generation : undefined;
@@ -265,6 +294,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         if (cyclesFor(account.exchange, entry.scope.id)) scheduleCycles(database, account, entry, key, c, startedAt, generation);
       } catch (error) {
         if (error instanceof PositionsPermissionError) generation.deny(error);
+        if (account.sharedVar && sharedVarSessionRev !== undefined && error instanceof Error && error.message === VARIATIONAL_ERRORS.unauthorized) {
+          variationalSession?.report?.(sharedVarSessionRev, 'rejected');
+        }
         let still = false;
         try { still = current(database, account, entry.revision); } catch { /* the file is gone: the next poll rebuilds */ }
         if (entries.get(key) === entry && still) {
@@ -280,15 +312,15 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   }
   async function read(database: DatabaseSource, unseal: Unseal, pending?: Set<Promise<void>>): Promise<HubPositions> {
     const file = database(); selectFile(file);
-    const accounts = sourceAccounts(file);
+    const accounts = sourceAccounts(file, variationalSession);
     const keep = new Set<string>();
     const restoredViews: { scope: PositionsScope; generation: HistoryGeneration }[] = [];
     const cycleViews: { account: SourceAccount; entry: Entry; positions: Position[] }[] = [];
     const exchanges = POSITIONS_CATALOG.map(exchange => ({ id: exchange.id, name: exchange.name,
       accounts: accounts.filter(account => account.exchange === exchange.id).map(account => {
-        const revision = account.row ? revisionOf(account.row.encrypted) : null;
+        const revision = account.sharedVar ? account.sharedVar.revision : account.row ? revisionOf(account.row.encrypted) : null;
         const inactive = inactiveScopes(account, exchange.scopes, revision);
-        return { id: account.id, name: account.name, configured: !!account.row, revision, scopes: exchange.scopes.flatMap(scope => {
+        return { id: account.id, name: account.name, configured: !!revision, revision, scopes: exchange.scopes.flatMap(scope => {
           const key = cacheKey(account.key, scope.id); keep.add(key);
           let entry = entries.get(key);
           if (entry && entry.revision !== revision) { stop(entry); entries.delete(key); entry = undefined; }
@@ -299,7 +331,8 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           }
           entry.touchedAt = now();
           checkRestored(entry);
-          if (!entry.pending && now() - entry.attemptedAt >= ttlFor(account.exchange)) refresh(database, account, entry, key, unseal);
+          const sessionRotatedAfterError = Boolean(account.sharedVar && entry.scope.status === 'error' && entry.sessionRevision !== account.sharedVar.sessionRevision);
+          if (!entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
           if (entry.restoredUnder) restoredViews.push({ scope: result, generation: entry.restoredUnder });
@@ -319,6 +352,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     if (database() !== file) throw new Error(POSITIONS_FAILED);
     const latest = connectionRows(database());
     for (const account of accounts) {
+      if (variationalSession && account.exchange === 'variational') {
+        if ((sharedVarSlot(variationalSession)?.revision ?? null) !== (account.sharedVar?.revision ?? null)) throw new Error(POSITIONS_FAILED);
+        continue;
+      }
       const row = latest.find(item => item.exchange === account.key);
       if ((row?.encrypted ?? null) !== (account.row?.encrypted ?? null)) throw new Error(POSITIONS_FAILED);
     }
@@ -345,9 +382,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     peek(database: Database | null): SnapshotScope[] {
       selectFile(database);
       const scopes: SnapshotScope[] = [];
-      for (const account of sourceAccounts(database)) {
-        if (!account.row) continue;
-        const revision = revisionOf(account.row.encrypted), catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
+      for (const account of sourceAccounts(database, variationalSession)) {
+        if (!account.row && !account.sharedVar) continue;
+        const revision = account.sharedVar ? account.sharedVar.revision : revisionOf(account.row!.encrypted), catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
         const generation = revisionOf('daily-snapshot:' + revision).slice(0, 16), inactive = inactiveScopes(account, catalog.scopes, revision);
         for (const definition of catalog.scopes) {
           if (definition.unsupported || inactive.has(definition.id)) continue;

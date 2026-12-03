@@ -55,7 +55,7 @@ import { pushedBooks } from '../dual-leg/pushed-books.ts';
 import { monitorSummary } from './monitor-config.ts';
 import { assetSummary } from './asset-config.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
-import { createAssetStore } from '../asset/store.ts';
+import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
 import { createOptionsSupervisor, type OptionsSupervisor } from './options.ts';
 import { optionsSummary } from './options-config.ts';
 import { createCrossexSupervisor, type CrossexOptions, type CrossexSupervisor } from './crossex.ts';
@@ -510,8 +510,19 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   }
   // DEX 价差在自己的服务里（docs/dexspread.md 第 11 节）：这里只转发页面请求、推送 Var token 与只读场所账户标识。
   const dex = dexSocketPath ? createDexLink({ socketPath: dexSocketPath, dir, notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'dex-live'); }, log: line => process.stderr.write(`${line}\n`) }) : null;
+  const assetVarSession: AssetVariationalSession = {
+    view: () => variationalSession.tradingView(),
+    current: () => variationalSession.current(),
+    report: (revision, next, reason) => variationalSession.report(revision, next, reason),
+    update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
+    refreshNow: async body => { const reply = await variationalSession.refreshNow(body); return { ...variationalSession.tradingView(), rotated: reply.rotated }; },
+    remove: body => variationalSession.remove(body),
+  };
   // The ledger opens its file on demand, including when it is first imported after startup.
-  const asset = config.asset ? createAssetStore(join(dir, ASSET_DB_FILE), dex ? { dexAccounts: () => dex.client.accounts() } : {}) : null;
+  const asset = config.asset ? createAssetStore(join(dir, ASSET_DB_FILE), {
+    ...(dex ? { dexAccounts: () => dex.client.accounts() } : {}),
+    variationalSession: assetVarSession,
+  }) : null;
   if (config.monitor) {
     const alertHooks = marketAlertHooks({ secrets, notifier, monitorOutbox, monitorOutboxError, send: (secret, text, opportunityReceipt) => sendFeishu(secret, { msg_type: 'text', content: { text } }, { fetchImpl: notifyFetch, opportunityReceipt }) });
     try { monitor = openMonitor(config.monitor, dir, { ...(monitorFetch ? { fetchImpl: monitorFetch } : {}),
@@ -660,7 +671,11 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
             const reply = await variationalSession.refreshNow(body);
             return { ...variationalSession.tradingView(), rotated: reply.rotated };
           },
-          remove: body => variationalSession.remove(body),
+          remove: async body => {
+            const reply = await variationalSession.remove(body);
+            await asset?.markSharedVariationalDisconnected?.().catch(() => undefined);
+            return reply;
+          },
         },
         symbols: () => {
           const live = varScreener?.nativeBases();

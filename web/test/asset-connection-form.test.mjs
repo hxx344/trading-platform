@@ -14,5 +14,4 @@ test('连接表单仅向所选交易所提供对应的凭据字段', () => {
   assert.deepEqual(connectionCredentials('bybit', input), { exchange: 'bybit', ...pair, region: 'eu' });
   assert.deepEqual(connectionCredentials('binance', input), { exchange: 'binance', ...pair });
   assert.deepEqual(connectionCredentials('hyperliquid', input), { exchange: 'hyperliquid', walletAddress: 'address' });
-  assert.deepEqual(connectionCredentials('variational', input), { exchange: 'variational', vrToken: 'token' });
 });

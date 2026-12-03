@@ -386,3 +386,22 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - **进度**：当前境界门槛到下一境门槛之间按线性比例，显示「距 <下一境> 还差 ¥…」。金额以万、亿为单位显示。
 - **实现**：境界表与计算在不依赖 DOM 的 `web/src/asset-cultivation.ts`，测试 `test/asset-cultivation.test.ts`；页面在 `AssetPage.tsx` 的 `Overview` 汇总格之后渲染，进度条用原生 `<progress>`（CSP 不允许 `style=`），样式写在 `asset.css` 末尾《修为境界》。工作台没有对应页面。
 - **回滚**：回到 v0.119.0，无需迁移。
+
+## Variational 复用共享会话（v0.163.0，R3，回滚版本 v0.162.1）
+
+2026-12-03 用户决定：资产账本中的 Variational（Var）直接复用全局共享的 `variationalSession`（`monitor-variational-session.json`，与原油行情监控、DEX 价差及原生跨所共用同一份本机 0600 会话，支持 `vr-ll-token` 自动续期），统一在一处填写与续期。
+
+- **可见行为**：
+  - 资产页「交易所连接」的 Variational 卡片改为展示共享会话状态，按钮为「配置共享会话 / 管理共享会话」；点击展开共享 `VariationalSessionForm`（`vr-token`、`vr-ll-token`、「立即续期」、「刷新配置」、「移除 token」）。
+  - 保存、续期或移除共享 Var 会话时，资产账本的余额同步、持仓读取与监控/DEX 价差/原生跨所实时联动，并在资产页/原油监控/原生跨所任一入口变更后自动作废受影响工作区的在途及已缓存读取。
+  - 原先在资产页独立连接 Variational 的入口（`POST /api/asset/connections`、`POST /api/asset/connections/delete` 传 `exchange: 'variational'`）在共享会话启用时明确拒绝（400），不再读写 `asset.sqlite` 的独立 `variational` 凭据。
+- **后端与隔离（`src/asset/types.ts`、`ledger-read.ts`、`sync.ts`、`store.ts`、`positions-service.ts`、`service/main.ts`、`http.ts`）**：
+  - `src/asset/types.ts` 定义纯类型结构接口 `AssetVariationalSession` / `AssetVariationalSessionView` / `AssetVariationalStatus`（由 `sync.ts` 与 `store.ts` 重导出），`src/service/main.ts` 在 `createAssetStore` 时注入由全局 `variationalSession` 适配的共享会话句柄（满足 `sync.ts -> ledger-read.ts` 单向零循环架构约束）。
+  - `src/asset/ledger-read.ts` 中的 `readLedger` / `currentLedger` 在共享会话启用时忽略 `asset.sqlite` 中可能遗留的 `connections(exchange='variational')` 行，严格以共享会话磁盘状态（`tradingView()`）为准；并在 `status === 'expired' | 'rejected'` 或 `sessionRevision` 换代时准确更新报错与清理过期错误。
+  - `syncSharedVariationalSource` 在有效会话下按需新建或接管 `var` 行并记录 `sessionRevision`，在 `lease.write` 提交前复核 `configured` 与 `credentialVersion`（自动续期同钱包允许写入，切钱包或移除则丢弃）；401 报错触发 `report(rev, 'rejected')` 唤醒后台自动续期，且旧 token 失败不会覆盖已更新的 `revision`。
+  - `positions-service.ts` 将共享 Var 缓存键和每日快照 `generation` 绑定于 `credentialVersion + addressMasked`（不绑定单小时 `vr-token`），`vr-ll-token` 续期不打断每日持仓归因；移除或失配时立即作废缓存并返回未配置。
+  - `src/http.ts` 新增登录与 `x-pa-executor` 鉴权后的 `/api/asset/variational/session`（GET/POST）、`/refresh`、`/remove` 路由，位于 `ASSET_WRITES` 错误映射之外以原样透传 `ContractError`（含 `409 session_conflict` / `409 account_busy` 等）。
+- **失败路径与回滚**：
+  - 保存/移除共享会话成功后的即时账本同步与断开标定为 best-effort（账本未导入、只读或锁忙时不影响会话接口返回，下一轮同步会自动对齐）。
+  - **回滚**：`sudo bash install.sh --version v0.162.1`。无需迁移配置或库结构：`asset.sqlite` 表结构不变，`monitor-variational-session.json` 格式不变；回退后资产页回到按 `asset.sqlite` 的 `connections` 表独立保存 `vr-token`。
+- **本次不做（登记）**：工作台导入（`src/service/import-monitor-variational.ts`）仍仅导入 `vr-token`，不导入 `vr-ll-token`；`asset.sqlite` 的 `connections` 表不再删除或迁移历史上已有的 `variational` 行，仅在共享模式下忽略。

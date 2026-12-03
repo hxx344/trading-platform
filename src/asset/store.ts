@@ -25,6 +25,8 @@ import { CREDENTIAL_KEY_FILE, dataDirVault } from './credentials.ts';
 import { readLedger } from './ledger-read.ts';
 export { currentLedger, readLedger } from './ledger-read.ts';
 import * as sync from './sync.ts';
+import type { AssetVariationalSession } from './types.ts';
+export type { AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
 import { connectionRow, createPositionsService, type PositionsServiceOptions } from './positions-service.ts';
 import { createOkxScanDirectory } from './okx-scan-directory.ts';
 import type { OkxDirectorySource } from '../chain-arb/okx-network.ts';
@@ -53,7 +55,6 @@ import {
 
 const DAILY_KEY = "date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'";
 const IMPORT_INFO = "SELECT value FROM settings WHERE key = 'import-info'";
-
 /** Adapted from loadCashFlows in project_aggregation modules/asset/lib/cash-flow-store.ts (0014655): no owner. */
 export async function loadCashFlows(database: QueryDatabase): Promise<CashFlowRecord[]> {
   const row = await database.prepare('SELECT value FROM settings WHERE key = ?').bind(CASH_FLOW_KEY).first<{ value: string }>();
@@ -126,6 +127,14 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
    */
   positions(): Promise<HubPositions>;
   fills(market: FillMarket): Promise<HubFills>;
+  /** Shared Variational session endpoints reused by the asset connections panel. */
+  variationalSession?: {
+    view(): unknown;
+    update(body: unknown): Promise<unknown>;
+    refreshNow(body: unknown): Promise<unknown>;
+    remove(body: unknown): Promise<unknown>;
+  };
+  markSharedVariationalDisconnected?(): Promise<void>;
   close(): void;
 }
 /** A write refused because the service may not write the file (opened read-only). */
@@ -145,15 +154,17 @@ export interface AssetStoreOptions {
   fills?: FillsServiceOptions;
   /** Read-only DEX spread account identifiers from the DEX service; omitted when DEX spread is disabled. */
   dexAccounts?: () => Promise<DexAccountsState>;
+  /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
+  variationalSession?: AssetVariationalSession;
 }
-export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts }: AssetStoreOptions = {}): AssetStore {
+export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, variationalSession }: AssetStoreOptions = {}): AssetStore {
   const shared = sharePublicReads(fetcher, now);
   const sources: AssetSources = { ...liveSources(fetcher, shared), ...replaced };
   const vault = dataDirVault(dirname(file));
-  const positionsService = createPositionsService({ now, fetcher: shared.fetcher, ...positionsOptions });
+  const positionsService = createPositionsService({ now, fetcher: shared.fetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
-  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}) });
+  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(variationalSession ? { variationalSession } : {}) });
   const peek = positionsService.peek;
   // Why the open handle is read-only: the files are not the service's to write, or another writer held the file too long.
   let handle: AssetDb | null = null, opened = '', writable = false, busy = false;
@@ -251,10 +262,11 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     const found = await current();
     return found ? () => handle : () => null;
   }
+  const sharedVarView = () => variationalSession?.view();
   const stamp = (info: ImportInfo) => ({ imported: true, importedAt: info.importedAt });
   async function ledger(): Promise<AssetLedgerView> {
     const day = today();
-    return await snapshot(async (database, info) => ({ ...stamp(info), today: day, ...ledgerView(await readLedger(database, false), day) })) ?? notImported.ledger(day);
+    return await snapshot(async (database, info) => ({ ...stamp(info), today: day, ...ledgerView(await readLedger(database, false, now(), sharedVarView()), day) })) ?? notImported.ledger(day);
   }
   async function cashFlows(): Promise<AssetCashFlowsView> {
     return await snapshot(async (database, info) => ({ ...stamp(info), ...cashFlowsView(await loadCashFlows(database)) })) ?? notImported.cashFlows();
@@ -279,7 +291,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     ledger,
     async history() {
       const day = today();
-      return await snapshot(async (database, info) => ({ ...stamp(info), today: day, ...historyView(await readLedger(database, true), day) })) ?? notImported.history(day);
+      return await snapshot(async (database, info) => ({ ...stamp(info), today: day, ...historyView(await readLedger(database, true, now(), sharedVarView()), day) })) ?? notImported.history(day);
     },
     async dailyChanges() {
       const at = now();
@@ -289,7 +301,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       return { imported: false, importedAt: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] };
     },
     async withdrawals() {
-      return await snapshot(async (database, info) => ({ ...stamp(info), ...withdrawalsView(await readLedger(database, false)) })) ?? notImported.withdrawals();
+      return await snapshot(async (database, info) => ({ ...stamp(info), ...withdrawalsView(await readLedger(database, false, now(), sharedVarView())) })) ?? notImported.withdrawals();
     },
     cashFlows,
     okxScanDirectory: okxDirectory.okxScanDirectory,
@@ -315,12 +327,12 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async editAsset(body) {
       const input = parseEdit(body);
-      await locked(async (database, lease) => writes.editAsset(database, lease, await readLedger(database, false), input, now(), peek));
+      await locked(async (database, lease) => writes.editAsset(database, lease, await readLedger(database, false, now(), sharedVarView()), input, now(), peek));
       return ledger();
     },
     async editFx(body) {
       const fx = parseFx(body);
-      await locked(async (database, lease) => writes.editFx(database, lease, await readLedger(database, false), fx, now(), peek));
+      await locked(async (database, lease) => writes.editFx(database, lease, await readLedger(database, false, now(), sharedVarView()), fx, now(), peek));
       return ledger();
     },
     async sync() {
@@ -331,6 +343,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async connect(body) {
       const input = parseConnection(body);
+      if (variationalSession && input.exchange === 'variational') {
+        throw new Error('Variational 已改用全局共享会话，请在 Variational 卡片中管理共享 Var 会话');
+      }
       await locked(async (database, lease) => {
         if (input.exchange === 'bitget') {
           const at = await bitgetDeposits.verifyConnection(input);
@@ -350,6 +365,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async disconnect(body) {
       const exchange = parseDisconnect(body);
+      if (variationalSession && exchange === 'variational') {
+        throw new Error('Variational 已改用全局共享会话，请在 Variational 卡片中管理共享 Var 会话');
+      }
       await locked((database, lease) => sync.disconnect(context(database, lease), exchange));
       if (exchange === 'okx') okxDirectory.reset();
       if (exchange === 'gate') gateDeposits.reset();
@@ -369,17 +387,17 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async saveWithdrawal(body, editing) {
       const input = parseWithdrawal(body);
-      await locked(async (database, lease) => writes.saveWithdrawal(database, lease, await readLedger(database, false), input, editing, now(), peek));
+      await locked(async (database, lease) => writes.saveWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), input, editing, now(), peek));
       return ledger();
     },
     async deleteWithdrawal(body) {
       const id = parseWithdrawalId(body);
-      await locked(async (database, lease) => writes.deleteWithdrawal(database, lease, await readLedger(database, false), id, now(), peek));
+      await locked(async (database, lease) => writes.deleteWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), id, now(), peek));
       return ledger();
     },
     async importSource(body) {
       const input = parseImportBody(body);
-      const result = await locked(async (database, lease) => importSource(database, lease, await readLedger(database, false, now()), input, { dbFile: file, now, peek }));
+      const result = await locked(async (database, lease) => importSource(database, lease, await readLedger(database, false, now(), sharedVarView()), input, { dbFile: file, now, peek }));
       if (result.kind === 'preview') return { preview: true, summary: result.summary, fingerprint: result.fingerprint };
       return { ...await ledger(), preview: false, alreadyImported: result.kind === 'already', import: result.kind === 'applied' ? { summary: result.summary, backupName: result.backupName } : null };
     },
@@ -391,6 +409,33 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async positions() { return positionsService.read(await source(), vault.unseal); },
     async fills(market) { return fillsService.read(await source(), vault.unseal, market); },
+    ...(variationalSession ? {
+      variationalSession: {
+        view: () => variationalSession.view(),
+        update: async (body: unknown) => {
+          if (!variationalSession.update) throw new Error('当前环境不支持更新 Variational 会话');
+          const reply = await variationalSession.update(body);
+          await locked((database, lease) => sync.syncSharedVariational(context(database, lease))).catch(() => undefined);
+          return reply;
+        },
+        refreshNow: async (body: unknown) => {
+          if (!variationalSession.refreshNow) throw new Error('当前环境不支持续期 Variational 会话');
+          const reply = await variationalSession.refreshNow(body);
+          if (reply.rotated) {
+            await locked((database, lease) => sync.syncSharedVariational(context(database, lease))).catch(() => undefined);
+          }
+          return reply;
+        },
+        remove: async (body: unknown) => {
+          if (!variationalSession.remove) throw new Error('当前环境不支持移除 Variational 会话');
+          const reply = await variationalSession.remove(body);
+          await locked((database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined);
+          return reply;
+        },
+      },
+      markSharedVariationalDisconnected: () =>
+        locked((database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined),
+    } : {}),
     close() { okxDirectory.close(); gateDeposits.close(); binanceDeposits.close(); bitgetDeposits.close(); positionsService.close(); fillsService.close(); shared.reset(); drop(); },
   };
 }

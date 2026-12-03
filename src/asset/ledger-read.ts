@@ -3,7 +3,7 @@
 // without importing the store that owns the sync lock and calls it.
 import type { AssetDb } from './db.ts';
 import type { QueryDatabase } from './query.ts';
-import type { Asset, Connection, Ledger } from './types.ts';
+import type { Asset, AssetVariationalSessionView, Connection, Ledger } from './types.ts';
 import { seedLedger, type SourceLedger } from './seed.ts';
 import { readSnapshotHistory } from './snapshot-history.ts';
 import { aggregateAster, readAsterAccounts } from './aster-accounts.ts';
@@ -20,7 +20,7 @@ type LedgerRows = { assets: { data: string }[]; settings: { key: string; value: 
  * data; the clock is passed in (the Aster aggregate's time). Since A-3 `configured` comes from the connections table as
  * in the workbench, and saved Aster accounts are aggregated into the Aster connection the same way.
  */
-function assembleLedger(rows: LedgerRows, includeHistory: boolean, at: number): Ledger {
+function assembleLedger(rows: LedgerRows, includeHistory: boolean, at: number, sharedVariational?: AssetVariationalSessionView): Ledger {
   const { settings, connections } = rows;
   const source = settings.find(s => s.key === 'source-ledger');
   if (!source) throw new Error('资产库缺少原表数据（source-ledger），请重新导入');
@@ -30,7 +30,25 @@ function assembleLedger(rows: LedgerRows, includeHistory: boolean, at: number): 
   ledger.fxStatus = JSON.parse(settings.find(s => s.key === 'fx-status')?.value ?? 'null') ?? ledger.fxStatus;
   for (const name of EXCHANGES) {
     const meta = settings.find(s => s.key === name + '-status');
-    ledger.connections[name] = { ...ledger.connections[name], ...(meta ? JSON.parse(meta.value) : {}), configured: connections.includes(name) } as Connection;
+    const parsed = meta ? JSON.parse(meta.value) as Connection & { sessionRevision?: number } : null;
+    if (name === 'variational' && sharedVariational) {
+      let error: string | null = null;
+      if (sharedVariational.configured) {
+        if (sharedVariational.status === 'expired') error = 'Var 会话已过期，请更新 Var token 或等待自动续期';
+        else if (sharedVariational.status === 'rejected') error = 'Var 会话已失效，请重新保存 Var token';
+        else if (parsed && parsed.sessionRevision === sharedVariational.revision) {
+          error = typeof parsed.error === 'string' ? parsed.error : null;
+        }
+      }
+      ledger.connections[name] = {
+        ...ledger.connections[name],
+        ...(parsed ? { lastSync: parsed.lastSync ?? null, scope: parsed.scope ?? ledger.connections[name].scope } : {}),
+        configured: sharedVariational.configured,
+        error,
+      } as Connection;
+      continue;
+    }
+    ledger.connections[name] = { ...ledger.connections[name], ...(parsed ?? {}), configured: connections.includes(name) } as Connection;
   }
   const savedAccounts = settings.find(s => s.key === 'aster-accounts')?.value;
   const asterAsset = ledger.assets.find(a => a.mode === 'aster');
@@ -44,23 +62,23 @@ function assembleLedger(rows: LedgerRows, includeHistory: boolean, at: number): 
 const noConnectionsTable = (error: unknown): string[] => { if (error instanceof Error && /no such table: connections/.test(error.message)) return []; throw error; };
 const CONNECTION_NAMES = 'SELECT exchange FROM connections';
 
-export async function readLedger(database: QueryDatabase, includeHistory: boolean, at = Date.now()): Promise<Ledger> {
+export async function readLedger(database: QueryDatabase, includeHistory: boolean, at = Date.now(), sharedVariational?: AssetVariationalSessionView): Promise<Ledger> {
   const [rows, settings, connections, snapshotRows] = await Promise.all([
     database.prepare('SELECT data FROM assets').all<{ data: string }>(),
     database.prepare('SELECT key,value FROM settings').all<{ key: string; value: string }>(),
     database.prepare(CONNECTION_NAMES).all<{ exchange: string }>().then(found => found.results.map(row => row.exchange), noConnectionsTable),
     includeHistory ? readSnapshotHistory(database) : Promise.resolve([]),
   ]);
-  return assembleLedger({ assets: rows.results, settings: settings.results, connections, snapshots: snapshotRows }, includeHistory, at);
+  return assembleLedger({ assets: rows.results, settings: settings.results, connections, snapshots: snapshotRows }, includeHistory, at, sharedVariational);
 }
 
 /** readLedger without history, synchronously: for a write that reads the ledger inside its transaction. */
-export function currentLedger(database: Pick<AssetDb, 'prepare'>, at: number): Ledger {
+export function currentLedger(database: Pick<AssetDb, 'prepare'>, at: number, sharedVariational?: AssetVariationalSessionView): Ledger {
   let connections: string[];
   try { connections = database.prepare(CONNECTION_NAMES).rows<{ exchange: string }>().map(row => row.exchange); } catch (error) { connections = noConnectionsTable(error); }
   return assembleLedger({
     assets: database.prepare('SELECT data FROM assets').rows<{ data: string }>(),
     settings: database.prepare('SELECT key,value FROM settings').rows<{ key: string; value: string }>(),
     connections, snapshots: [],
-  }, false, at);
+  }, false, at, sharedVariational);
 }

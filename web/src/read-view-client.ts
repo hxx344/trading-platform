@@ -21,10 +21,20 @@ export function invalidateReadViews(key?: string): void {
 
 // A completed edit can use its last body as a delta base. Changing the account, login or monitor scope drops it.
 export function invalidateMutationReads(path: string, finished: boolean): void {
+  const sharedVar = /^\/api\/(?:monitor\/oil\/exchanges\/variational\/session|native-spread\/var-session|asset\/variational\/session)(?:\/(?:refresh|remove))?$/.test(path);
+  if (sharedVar) {
+    for (const groupPrefix of ['/api/asset/', '/api/monitor/oil/', '/api/native-spread/']) {
+      views.deletePrefix(groupPrefix);
+      for (const key of pending.keys()) {
+        if (key.startsWith(groupPrefix)) pending.delete(key);
+      }
+    }
+    return;
+  }
   const monitor = /^\/api\/monitor\/(oil|goldoil|hynix|anthropic|perpetual)\//.exec(path);
   const prefix = path.startsWith('/api/asset/') ? '/api/asset/' : monitor?.[0] ?? '/api/';
   const changesScope = /^\/api\/(?:asset\/(?:connections|aster-accounts|import)(?:\/|$)|import$)/.test(path) ||
-    Boolean(monitor && /\/(?:control|variational\/session(?:\/refresh)?)$/.test(path));
+    Boolean(monitor && /\/control$/.test(path));
   if (changesScope) views.deletePrefix(prefix);
   // The ledger can show its saved values while a valuation sync is still contacting exchanges.
   if (!changesScope && !finished) return;

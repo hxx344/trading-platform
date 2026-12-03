@@ -913,6 +913,10 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         }
       };
       // A-5: the workbench's app/api/hub/positions and hub/fills routes at 7745181 (their checks and messages; any failure is 503).
+      if (url.pathname === '/api/asset/variational/session') {
+        if (!asset.variationalSession) return send(response, 404, { code: 'not_found', message: '本服务未启用共享 Variational 会话' });
+        return send(response, 200, asset.variationalSession.view());
+      }
       if (url.pathname === '/api/asset/positions') {
         const version = url.searchParams.get('schemaVersion');
         if (version !== null && version !== '1') return send(response, 400, { code: 'invalid_version', message: '不支持的仓位版本' });
@@ -934,6 +938,19 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const view = Object.hasOwn(ASSET_READS, url.pathname) ? ASSET_READS[url.pathname as keyof typeof ASSET_READS] : null;
       if (!view) return send(response, 404, { code: 'not_found', message: '不存在' });
       return send(response, 200, await read<unknown>(() => asset[view]()));
+    }
+    if (request.method === 'POST' && (
+      url.pathname === '/api/asset/variational/session'
+      || url.pathname === '/api/asset/variational/session/refresh'
+      || url.pathname === '/api/asset/variational/session/remove'
+    )) {
+      const asset = views?.asset;
+      if (!asset) return send(response, 404, { code: 'not_found', message: '本服务没有配置资产账本' });
+      if (!asset.variationalSession) return send(response, 404, { code: 'not_found', message: '本服务未启用共享 Variational 会话' });
+      const body = await readJson(request);
+      if (url.pathname === '/api/asset/variational/session') return send(response, 200, await asset.variationalSession.update(body));
+      if (url.pathname === '/api/asset/variational/session/refresh') return send(response, 200, await asset.variationalSession.refreshNow(body));
+      return send(response, 200, await asset.variationalSession.remove(body));
     }
     if (request.method === 'POST' && Object.hasOwn(ASSET_WRITES, url.pathname)) {
       const asset = views?.asset;

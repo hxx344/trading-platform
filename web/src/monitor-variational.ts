@@ -12,6 +12,11 @@ export const NATIVE_VAR_SESSION_ENDPOINTS = {
   refresh: '/api/native-spread/var-session/refresh',
   remove: '/api/native-spread/var-session/remove',
 } as const;
+export const ASSET_VAR_SESSION_ENDPOINTS = {
+  session: '/api/asset/variational/session',
+  refresh: '/api/asset/variational/session/refresh',
+  remove: '/api/asset/variational/session/remove',
+} as const;
 export type SessionStatus = 'missing' | 'ready' | 'expired' | 'rejected' | 'unavailable';
 export type AutoRefreshStatus = 'disabled' | 'ready' | 'rejected' | 'unavailable';
 export type AutoRefreshView = {

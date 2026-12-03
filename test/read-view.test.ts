@@ -362,3 +362,46 @@ test('Var 自动续期写入（session/refresh）会作废同范围原油展示�
   assert.equal(sent.at(-1), '1', '已缓存版本基准在 session/refresh 后重置为 1');
   assert.equal(reads, 4);
 });
+
+test('共享 Var 会话变更（资产页/原油监控/原生跨所）互相作废在途与已缓存版本，无关市场保留', async t => {
+  for (const mutationPath of [
+    '/api/asset/variational/session',
+    '/api/asset/variational/session/refresh',
+    '/api/asset/variational/session/remove',
+    '/api/native-spread/var-session',
+    '/api/native-spread/var-session/refresh',
+    '/api/native-spread/var-session/remove',
+    '/api/monitor/oil/exchanges/variational/session',
+  ]) {
+    const targets = ['/api/asset/positions', '/api/asset/ledger', '/api/monitor/oil/exchanges/variational'];
+    const unrelated = '/api/monitor/hynix/quote';
+    const server = new ReadViewCache(), sent = new Map<string, string[]>();
+    const oldReads = gate();
+    let step = 1, stall = false;
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      if (url === mutationPath) return Response.json({ ok: true, rotated: true });
+      const known = new Headers(init.headers).get(READ_CACHE)!;
+      sent.set(url, [...(sent.get(url) ?? []), known]);
+      if (stall && targets.includes(url)) await oldReads.wait;
+      const answer = readViewReply(server, url, known, { step });
+      return new Response(answer.status === 204 ? null : answer.text, { status: answer.status, headers: answer.headers });
+    });
+    for (const path of [...targets, unrelated]) {
+      await api(path);
+      await api(path);
+      assert.ok(versionLength(sent.get(path)![1]!) > 0, path);
+    }
+    stall = true;
+    const inFlight = targets.map(path => api<{ step: number }>(path));
+    await api(mutationPath, { body: { revision: 1 } });
+    oldReads.open();
+    for (const req of inFlight) await assert.rejects(req, /重新读取/);
+    step = 2;
+    for (const path of targets) {
+      assert.deepEqual(await api<{ step: number }>(path), { step: 2 });
+      assert.equal(sent.get(path)!.at(-1), '1', `${mutationPath} 后重置 ${path}`);
+    }
+    assert.deepEqual(await api<{ step: number }>(unrelated), { step: 2 });
+    assert.ok(versionLength(sent.get(unrelated)!.at(-1)!) > 0, `${mutationPath} 不影响 ${unrelated}`);
+  }
+});

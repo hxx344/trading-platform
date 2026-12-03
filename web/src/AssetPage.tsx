@@ -94,6 +94,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const goHistory = useCallback(() => navigate('history'), [navigate]);
   const goWithdrawals = useCallback(() => navigate('withdrawals'), [navigate]);
   const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
+  const onVarSessionChanged = useCallback(() => { void state.refresh(); void refreshLedger(); void refreshHistory(); }, [state.refresh, refreshLedger, refreshHistory]);
 
   const stateError = readFailure(state), ledgerError = readFailure(ledger);
   if (!state.data) return <div className="asset-desk"><div className="page"><header className="wb-heading"><div><h1>资产账本</h1></div></header>{stateError
@@ -147,7 +148,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
           {view === 'overview' ? <Overview data={data as LoadedLedger} history={history.data?.imported ? history.data : null} historyError={readFailure(history)} version={version} example={example} writer={writer} onHistory={goHistory} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History history={history.data?.imported ? history.data : null} error={readFailure(history)} />
             : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
-            : <ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} />}
+            : <ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} />}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
         </>}
     </div>

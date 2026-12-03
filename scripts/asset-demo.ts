@@ -14,9 +14,11 @@ import { runExecutor } from '../src/runtime.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
-import { createAssetStore } from '../src/asset/store.ts';
+import { createAssetStore, type AssetVariationalSession } from '../src/asset/store.ts';
 import type { AssetSources } from '../src/asset/sync.ts';
 import type { Balance } from '../src/asset/types.ts';
+import { createVariationalSession } from '../src/monitor/variational-session.ts';
+import type { VariationalFetcher } from '../src/vendor/variational-market.mjs';
 import { OWNER, writeWorkbenchLedger } from '../test/asset-fixture.ts';
 
 const { values } = parseArgs({ options: { 'data-dir': { type: 'string' }, port: { type: 'string', default: '4730' }, 'with-dex-spread': { type: 'boolean', default: false } } });
@@ -63,8 +65,43 @@ const demoSources: AssetSources = {
   },
   rhLighterAccountIndices: async () => [202],
 };
+const demoJwt = (expSec: number, addr = '0x1111111111111111111111111111111111111111') => {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ address: addr, exp: expSec })).toString('base64url');
+  return `${header}.${payload}.demo`;
+};
+const demoVarFetch: VariationalFetcher = async (url, init) => {
+  const cookie = new Headers(init?.headers).get('cookie') ?? '';
+  if (cookie.includes('fail')) return Response.json({ message: 'invalid session' }, { status: 401 });
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  if (url.endsWith('/api/me')) {
+    const token = demoJwt(exp);
+    return Response.json({ token, address: '0x1111111111111111111111111111111111111111' });
+  }
+  if (url.endsWith('/api/auth/refresh')) {
+    const nextToken = demoJwt(exp + 300);
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'set-cookie': `vr-token=${nextToken}; Path=/; HttpOnly`,
+      },
+    });
+  }
+  return Response.json({ error: 'unsupported' }, { status: 404 });
+};
+const variationalSession = createVariationalSession({ dir, fetcher: demoVarFetch });
+const assetVarSession: AssetVariationalSession = {
+  view: () => variationalSession.tradingView(),
+  current: () => variationalSession.current(),
+  report: (revision, next, reason) => variationalSession.report(revision, next, reason),
+  update: async body => { await variationalSession.update(body); return variationalSession.tradingView(); },
+  refreshNow: async body => { const reply = await variationalSession.refreshNow(body); return { ...variationalSession.tradingView(), rotated: reply.rotated }; },
+  remove: body => variationalSession.remove(body),
+};
 const asset = createAssetStore(join(dir, ASSET_DB_FILE), {
   sources: demoSources,
+  variationalSession: assetVarSession,
   ...(values['with-dex-spread'] ? { dexAccounts: async () => ({ accounts: { lighter: { accountIndex: 101 }, rh: { accountIndex: 202 }, entropy: { address: '0x' + 'cc'.repeat(20) } }, problem: null }) } : {}),
 });
 // The environment marker is left out: its directory fsync is refused on Windows, and this directory only ever holds the demo.
@@ -74,4 +111,4 @@ const executor: Executor = createExecutor({ store, connectors: [binance, bybit],
 if (!executor.acquire()) throw new Error('另一个实例持有这个数据目录的写入租约；等它的租约过期后再启动，或换一个数据目录');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
-runExecutor({ executor, store, dir, port, app, views: { asset }, startedMessage: `资产页示例（模拟交易所）已启动，打开 http://127.0.0.1:${port}/#/asset`, onStopped: () => asset.close() });
+runExecutor({ executor, store, dir, port, app, views: { asset }, startedMessage: `资产页示例（模拟交易所）已启动，打开 http://127.0.0.1:${port}/#/asset`, onStopped: () => { variationalSession.stop(); asset.close(); } });

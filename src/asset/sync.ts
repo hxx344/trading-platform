@@ -31,7 +31,7 @@ import { historyGeneration } from './history-cache.ts';
 import { revisionOf } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import { AssetConflict, type SyncLease } from './sync-lock.ts';
-import type { Asset, AsterAccount, Balance, FxStatus, Ledger, QuoteEvidence } from './types.ts';
+import type { Asset, AsterAccount, AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus, Balance, FxStatus, Ledger, QuoteEvidence } from './types.ts';
 import type { Vault } from './credentials.ts';
 import { asterKey, aggregateAster, mergeAsterRefresh, readAsterAccounts, type AsterRefresh } from './aster-accounts.ts';
 import { knownAssetValue, refreshMarketAsset } from './asset-values.ts';
@@ -59,7 +59,10 @@ import { syncHyperliquid, type HyperliquidCredential } from './sources/hyperliqu
 import { readRhLighterSnapshot, syncRhLighter, type RhLighterCredential } from './sources/rh-lighter.ts';
 import { syncLighterAccount, syncRhLighterAccount, type LighterIndexRead } from './sources/lighter-account.ts';
 import { syncVariational, type VariationalCredential } from './sources/variational.ts';
+import { VARIATIONAL_ERRORS } from './sources/variational-shared.ts';
 import { yuanQuote } from './sources/fx.ts';
+
+export type { AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
 
 type Prices = Record<string, Quote>;
 type Read = { total: number; details: Balance[]; updatedAt?: string; quote?: QuoteEvidence };
@@ -114,6 +117,8 @@ export interface SyncContext {
   positions?: PositionsPeek;
   /** Read-only DEX spread account identifiers from the DEX service; omitted when DEX spread is disabled. */
   dexAccounts?: () => Promise<DexAccountsState>;
+  /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
+  variationalSession?: AssetVariationalSession;
 }
 type Run = () => void;
 const iso = (at: number) => new Date(at).toISOString();
@@ -148,8 +153,8 @@ function commit(ctx: SyncContext, statements: Run[]): void {
   });
 }
 /** The workbench's snapshot(), inside a transaction already open. */
-function snapshotNow(ctx: SyncContext, at: number): void { saveSnapshot(ctx.database, currentLedger(ctx.database, at), at, ctx.positions); }
-const ledgerReader = currentLedger;
+function snapshotNow(ctx: SyncContext, at: number): void { saveSnapshot(ctx.database, currentLedger(ctx.database, at, ctx.variationalSession?.view()), at, ctx.positions); }
+const ledgerReader = (database: AssetDb, at: number, session?: AssetVariationalSession) => currentLedger(database, at, session?.view());
 
 const MATCHED_BY_PROJECT: Partial<Record<ConnectionExchange, (project: string) => boolean>> = {
   variational: isVariationalProject, gate: isGateProject, hyperliquid: isHyperliquidProject,
@@ -181,7 +186,7 @@ export function saveBitgetConnection(ctx: SyncContext, c: BitgetCredential, veri
 export async function connect(ctx: SyncContext, input: Exclude<Credentials, BitgetCredential>): Promise<void> {
   if (input.exchange === 'aster') return connectAsterAccount(ctx, { ...input, id: 'default', name: '默认账号' }, 'legacy');
   const { database, sources, vault } = ctx;
-  const ledger = ledgerReader(database, ctx.now());
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession);
   const byProject = MATCHED_BY_PROJECT[input.exchange];
   const matches = ledger.assets.filter(a => a.mode === input.exchange || (a.mode === 'manual' && !!byProject?.(a.project)));
   if (matches.length > 1) throw new Error('已有多条交易所资产，请先合并重复记录');
@@ -231,7 +236,7 @@ export async function disconnect(ctx: SyncContext, exchange: ConnectionExchange)
   }
   if (exchange === 'aster') return deleteAsterAccount(ctx, 'default', 'disconnect');
   const { database } = ctx;
-  const ledger = ledgerReader(database, ctx.now()), asset = ledger.assets.find(a => a.mode === exchange);
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession), asset = ledger.assets.find(a => a.mode === exchange);
   commit(ctx, [
     deleteConnection(database, exchange),
     () => { database.prepare('DELETE FROM fill_cache WHERE account = ?').bind(exchange).run(); },
@@ -260,7 +265,7 @@ const walletOf = (value: unknown): string | undefined => {
 
 export async function connectAsterAccount(ctx: SyncContext, input: AsterAccountInput, editing: boolean | 'legacy'): Promise<void> {
   const { database, sources, vault } = ctx;
-  const ledger = ledgerReader(database, ctx.now()), accounts = ledger.asterAccounts, existing = accounts.find(a => a.id === input.id);
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession), accounts = ledger.asterAccounts, existing = accounts.find(a => a.id === input.id);
   if (editing === true && !existing) throw new Error('未找到该 Aster 账号，请刷新页面');
   if (editing === false && existing) throw new Error('账号已存在，请使用更新连接');
   if (!existing && accounts.length >= 10) throw new Error('最多添加 10 个 Aster 账号');
@@ -286,7 +291,7 @@ export async function connectAsterAccount(ctx: SyncContext, input: AsterAccountI
 
 export async function deleteAsterAccount(ctx: SyncContext, id: string, action: 'disconnect' | 'remove'): Promise<void> {
   const { database, vault } = ctx;
-  const ledger = ledgerReader(database, ctx.now()), existing = ledger.asterAccounts.find(a => a.id === id);
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession), existing = ledger.asterAccounts.find(a => a.id === id);
   if (!existing) throw new Error('未找到该 Aster 账号，请刷新页面');
   const asset = asterAsset(ledger);
   if (action === 'disconnect' && !existing.walletAddress) {
@@ -310,10 +315,151 @@ const DATED: Record<DatedSource, { missing: string; status: string; prefix: stri
   'rh-lighter': { missing: 'Lighter RH 资产记录不存在，请更新连接', status: '只读同步 · 获取时间', prefix: 'Lighter RH ', hidden: 'Lighter RH 同步失败，请更新连接或稍后重试；已保留上次数据' },
 };
 
+async function syncSharedVariationalSource(ctx: SyncContext, ledger: Ledger, commitSnapshot: boolean): Promise<void> {
+  const session = ctx.variationalSession;
+  if (!session) return;
+  const { database, lease, sources } = ctx;
+  const startView = session.view();
+  if (!startView.configured) {
+    const rawText = readStoredSetting(database, 'variational-status');
+    let rawStatus: { configured?: unknown; error?: unknown } | null = null;
+    if (rawText) {
+      try { rawStatus = JSON.parse(rawText) as { configured?: unknown; error?: unknown }; }
+      catch { rawStatus = { configured: true }; }
+    }
+    const hasConnMetaUpdate = Boolean(rawStatus && (rawStatus.configured !== false || rawStatus.error !== null));
+    const shouldDisconnectRow = (row: Asset) => {
+      if (row.mode !== 'variational') return false;
+      if (row.error !== undefined) return true;
+      if (row.status === '待连接 · 表格值' && rawStatus?.configured !== true) return false;
+      return row.status !== '已断开 · 保留旧值';
+    };
+    const hasVarRowUpdate = ledger.assets.some(shouldDisconnectRow);
+    if (!hasVarRowUpdate && !hasConnMetaUpdate) return;
+    const at = ctx.now();
+    lease.write(() => {
+      if (session.view().configured) return;
+      const live = currentLedger(database, at, session.view());
+      for (const a of live.assets.filter(shouldDisconnectRow)) {
+        assetStatement(database, { ...a, status: '已断开 · 保留旧值', error: undefined })();
+      }
+      settingStatement(database, 'variational-status', {
+        configured: false,
+        lastSync: live.connections.variational.lastSync,
+        error: null,
+        scope: live.connections.variational.scope,
+      })();
+      if (commitSnapshot) snapshotNow(ctx, at);
+    });
+    return;
+  }
+
+  const startSession = session.current();
+  const writeSharedError = (err: string, checkRevision: boolean) => {
+    const at = ctx.now();
+    lease.write(() => {
+      const curView = session.view();
+      if (!curView.configured) return;
+      if (checkRevision && curView.revision !== startSession.revision) return;
+      const live = currentLedger(database, at, curView);
+      const row = live.assets.find(a => a.mode === 'variational');
+      if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+      settingStatement(database, 'variational-status', {
+        configured: true,
+        lastSync: live.connections.variational.lastSync,
+        error: err,
+        scope: live.connections.variational.scope,
+        sessionRevision: curView.revision,
+      })();
+      if (commitSnapshot) snapshotNow(ctx, at);
+    });
+  };
+
+  const matches = ledger.assets.filter(a => a.mode === 'variational' || (a.mode === 'manual' && isVariationalProject(a.project)));
+  if (matches.length > 1) {
+    writeSharedError('已有多条交易所资产，请先合并重复记录', true);
+    return;
+  }
+  if (!startSession.token) {
+    const err = startSession.status === 'expired'
+      ? 'Var 会话已过期，请更新 Var token 或等待自动续期；已保留上次数据'
+      : VARIATIONAL_ERRORS.unauthorized;
+    writeSharedError(err, true);
+    return;
+  }
+
+  try {
+    const result = await sources.syncVariational({ vrToken: startSession.token });
+    session.report?.(startSession.revision, 'ready');
+    const at = ctx.now(), syncedAt = iso(at);
+    lease.write(() => {
+      const curView = session.view();
+      if (!curView.configured || curView.credentialVersion !== startView.credentialVersion) return;
+      const live = currentLedger(database, at, curView);
+      const currentMatches = live.assets.filter(a => a.mode === 'variational' || (a.mode === 'manual' && isVariationalProject(a.project)));
+      if (currentMatches.length > 1) {
+        const err = '已有多条交易所资产，请先合并重复记录';
+        const row = live.assets.find(a => a.mode === 'variational');
+        if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+        settingStatement(database, 'variational-status', {
+          configured: true, lastSync: live.connections.variational.lastSync, error: err,
+          scope: live.connections.variational.scope, sessionRevision: curView.revision,
+        })();
+        if (commitSnapshot) snapshotNow(ctx, at);
+        return;
+      }
+      let target = currentMatches[0];
+      if (!target) {
+        const allocated = nextRowAllocation(live.assets);
+        target = { id: allocated.id, project: 'var', kind: '资产', quantity: 0, price: 1, value: 0, cell: allocated.cell, mode: 'variational', updatedAt: '', status: '' };
+      }
+      const next: Asset = {
+        ...withQuote(target, result),
+        mode: 'variational',
+        quantity: result.total,
+        price: 1,
+        value: result.total,
+        details: result.details,
+        updatedAt: result.updatedAt ?? syncedAt,
+        status: DATED.variational.status,
+        error: undefined,
+      };
+      upsertAsset(database, next)();
+      settingStatement(database, 'variational-status', {
+        configured: true,
+        lastSync: syncedAt,
+        error: null,
+        scope: live.connections.variational.scope,
+        sessionRevision: curView.revision,
+      })();
+      if (commitSnapshot) snapshotNow(ctx, at);
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === VARIATIONAL_ERRORS.unauthorized) {
+      session.report?.(startSession.revision, 'rejected');
+    }
+    const { prefix, hidden } = DATED.variational;
+    const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
+    writeSharedError(err, true);
+  }
+}
+
+export async function syncSharedVariational(ctx: SyncContext): Promise<void> {
+  if (!ctx.variationalSession) return;
+  const ledger = ledgerReader(ctx.database, ctx.now(), ctx.variationalSession);
+  await syncSharedVariationalSource(ctx, ledger, true);
+}
+
+export async function markSharedVariationalDisconnected(ctx: SyncContext): Promise<void> {
+  if (!ctx.variationalSession || ctx.variationalSession.view().configured) return;
+  const ledger = ledgerReader(ctx.database, ctx.now(), ctx.variationalSession);
+  await syncSharedVariationalSource(ctx, ledger, true);
+}
+
 /** The workbench's refresh(): false when it was skipped (an attempt less than 30 s ago). */
 export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise<void>): Promise<boolean> {
   const { database, lease, sources, vault } = ctx;
-  const ledger = ledgerReader(database, ctx.now());
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession);
   const last = database.prepare("SELECT value FROM settings WHERE key = 'last-attempt'").get<{ value: string }>();
   if (last && ctx.now() - Number(last.value) < SYNC_THROTTLE_MS) return false;
   lease.write(() => saveSetting(database, 'last-attempt', String(ctx.now())));
@@ -425,7 +571,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   },
   () => dated('okx', c => sources.syncOkx(c)),
   () => dated('gate', c => sources.syncGate(c)),
-  () => dated('variational', c => sources.syncVariational(c)),
+  () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c)),
   () => dated('hyperliquid', c => sources.syncHyperliquid(c, {}), hlIdentity.status === 'ok' ? [() => updateDedupIdentity(database, 'hyperliquid', { walletHash: hlIdentity.walletHash })] : []),
   async () => {
     if (rhIdentity.status !== 'ok') {

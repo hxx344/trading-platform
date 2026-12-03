@@ -826,7 +826,7 @@ Anthropic 详情的成交标记不做（A-5 范围外，登记在 asset.md）；
 
 **本次不做（登记）**：
 
-- 资产账本（`src/asset/` 与 `scripts/variational-balance.py`）和工作台导入（`import-monitor-variational.ts`）暂不接入 `vr-ll-token`。
+- 工作台导入（`import-monitor-variational.ts`）暂不接入 `vr-ll-token`；资产账本已自 v0.163.0 起直接复用本节的共享 Var 会话（见 [asset.md](asset.md)《Variational 复用共享会话》）。
 - 真实线上 `omni.variational.io/api/auth/refresh` 的服务器连通性、1 小时 token 实际换发窗口与 `vr-ll-token` 滑动续期行为待实测，登记于 [live-results.md](live-results.md)。
 
 **实施记录（v0.148.0）**：已按上述设计实现并完成本地类型检查、构建、定向单测（不含依赖 Linux `0o600` 的 Windows 平台权限断言）与替身后端浏览器 1280/390 验收，经三轮独立审查闭环，详情见 [2026-12-02-var-token-auto-refresh.md](reviews/2026-12-02-var-token-auto-refresh.md)。

@@ -13,3 +13,29 @@ export type Withdrawal = { id: string; date: string; amount: number; note: strin
 export type Connection = { configured: boolean; lastSync: string | null; error: string | null; scope: string; label?: string };
 export type AsterAccount = Connection & { id: string; name: string; value: number | null; details: Balance[]; updatedAt: string; includeSpot: boolean; walletAddress?: string };
 export type Ledger = { dataKind: 'example' | 'personal'; assets: Asset[]; history: Period[]; withdrawals: Withdrawal[]; asterAccounts: AsterAccount[]; fx: number; fxStatus: FxStatus; baselineDate: string; startedAt: string; baselineTotal: number; connections: { bybit: Connection; aster: Connection; binance: Connection; bitget: Connection & { accountMode?: 'classic' | 'uta' }; okx: Connection; gate: Connection; variational: Connection; hyperliquid: Connection; 'rh-lighter': Connection } };
+
+export type AssetVariationalStatus = 'missing' | 'expired' | 'ready' | 'rejected' | 'unavailable';
+export interface AssetVariationalSessionView {
+  available: true;
+  configured: boolean;
+  revision: number;
+  expiresAt: string | null;
+  updatedAt: string | null;
+  status: AssetVariationalStatus;
+  error: string;
+  autoRefresh: { configured: boolean; status: string; updatedAt: string | null; expiresAt: string | null; lastRefreshedAt: string | null; error: string };
+  addressMasked: string | null;
+  credentialVersion: number;
+  canRemove: boolean;
+}
+export interface AssetVariationalSession {
+  /** 严格核对磁盘状态的交易/共享视图（对应 variationalSession.tradingView()，遵循 L207）。 */
+  view(): AssetVariationalSessionView;
+  /** 当前可用 token、会话 revision 与状态（对应 variationalSession.current()）。 */
+  current(): { token: string | null; revision: number; status: AssetVariationalStatus };
+  /** 回报 401/ready，用于触发 vr-ll-token 后台自动续期（对应 variationalSession.report()）。 */
+  report?(revision: number, next: 'ready' | 'rejected' | 'unavailable', reason?: string): void;
+  update?(body: unknown): Promise<AssetVariationalSessionView>;
+  refreshNow?(body: unknown): Promise<AssetVariationalSessionView & { rotated: boolean }>;
+  remove?(body: unknown): Promise<AssetVariationalSessionView>;
+}

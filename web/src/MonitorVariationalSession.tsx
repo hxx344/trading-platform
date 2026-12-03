@@ -23,6 +23,7 @@ type Props = {
   allowRemove?: boolean;
   title?: string;
   helpText?: string;
+  writeTimeoutMs?: number;
   onRemoved?: () => void;
 };
 
@@ -36,6 +37,7 @@ export function VariationalSessionForm({
   allowRemove = false,
   title = '更新 Var token',
   helpText = '公开价格和资金费无需 token。需要认证报价时，从已登录 Variational 的浏览器 Cookie 分别复制 vr-token 与（可选）vr-ll-token 的值，均不要粘贴整段 Cookie；填了 vr-ll-token 后后台会在到期前自动续期，留空则关闭自动续期。',
+  writeTimeoutMs = 20_000,
   onRemoved,
 }: Props) {
   const [view, setView] = useState<SessionView | null>(null);
@@ -60,7 +62,8 @@ export function VariationalSessionForm({
         ? (endpoints.remove ?? endpoints.session)
         : endpoints.session;
     try {
-      const raw = await api<unknown>(endpoint, { signal: controller.signal, timeoutMs: kind === 'loading' ? 12_000 : 20_000, ...(body === undefined ? {} : { body }) });
+      const actionTimeoutMs = Math.max(20_000, writeTimeoutMs);
+      const raw = await api<unknown>(endpoint, { signal: controller.signal, timeoutMs: kind === 'loading' ? 12_000 : actionTimeoutMs, ...(body === undefined ? {} : { body }) });
       if (controller.signal.aborted) return;
       if (kind === 'refreshing') {
         const { view: nextView, rotated } = parseRefreshReply(raw);
@@ -75,14 +78,14 @@ export function VariationalSessionForm({
       if (kind === 'saving') {
         if (!data.available || !data.configured) throw new Error('保存结果未确认');
         setSuccessMessage(data.autoRefresh.configured
-          ? '已保存并启用自动续期，Variational 认证报价与交易绑定已同步。'
-          : '已保存 Var token，Variational 认证报价与交易绑定已同步。');
+          ? '已保存并启用自动续期，共用 Variational 会话的模块已同步。'
+          : '已保存 Var token，共用 Variational 会话的模块已同步。');
         setHasToken(false);
         if (input.current) input.current.value = '';
         if (llInput.current) llInput.current.value = '';
         callbacks.current.onSaved();
       } else if (kind === 'removing') {
-        setSuccessMessage('已移除本地 Var token，并解除 Variational 交易凭证缓存。');
+        setSuccessMessage('已移除本地 Var token，并解除 Variational 共享会话绑定。');
         setHasToken(false);
         if (input.current) input.current.value = '';
         if (llInput.current) llInput.current.value = '';
@@ -100,7 +103,7 @@ export function VariationalSessionForm({
     } finally {
       if (!controller.signal.aborted && pending.current === controller) { pending.current = null; setBusy(null); }
     }
-  }, [endpoints.refresh, endpoints.remove, endpoints.session]);
+  }, [endpoints.refresh, endpoints.remove, endpoints.session, writeTimeoutMs]);
 
   useEffect(() => {
     const field = input.current, llField = llInput.current;
@@ -133,7 +136,7 @@ export function VariationalSessionForm({
   };
   const removeToken = async () => {
     if (pending.current || document.hidden || !view?.available || !endpoints.remove || needsReload) return;
-    if (!await dialog.confirm('移除后将立即删除本地凭证并取消 Variational 交易绑定；若有在途 Variational 任务，将转为人工处理。确认移除当前 Var token？', {
+    if (!await dialog.confirm('移除后将立即删除本地凭证并取消共享 Variational 会话绑定（同时影响原油监控、DEX 价差、原生跨所及资产账本）；若有在途 Variational 任务，将转为人工处理。确认移除当前 Var token？', {
       title: '移除 Variational 会话',
       confirmLabel: '确认移除',
       tone: 'danger',

@@ -1,0 +1,51 @@
+import { useEffect, useState } from 'react';
+import {
+  acknowledgeTradeRequest, parsePendingTradeRequests, pendingTradeRequests,
+  readTradeRequest, watchPendingTradeRequests, type PendingDomainRequest,
+} from './domain-trade-requests.ts';
+import type { TradeRequestResolution } from '../../src/trade-request.ts';
+
+type Domain = Parameters<typeof pendingTradeRequests>[0];
+const operations: Record<string, string> = {
+  start: '启动', pause: '暂停', resume: '继续', cancel: '结束',
+  'task-start': '执行组合', 'task-stop': '停止组合', 'auto-open': '定时开仓开关',
+  'rfq-create': '发起询价', 'rfq-execute': '执行报价', 'rfq-cancel': '取消询价',
+  stop: '停止挂单', cleanup: '清理遗留委托', 'recovery-discard': '结束恢复跟踪',
+  'live-start': '开始实盘', 'live-stop': '停止实盘', deploy: '部署合约',
+};
+
+type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };
+
+export function DomainTradeRecovery({ domain, onAcknowledged }: { domain: Domain; onAcknowledged?: () => void }) {
+  const [revision, setRevision] = useState(0);
+  const [checks, setChecks] = useState<Check[]>(() => parsePendingTradeRequests(pendingTradeRequests(domain)));
+  useEffect(() => watchPendingTradeRequests(domain, () => setRevision(value => value + 1)), [domain]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const pending = parsePendingTradeRequests(pendingTradeRequests(domain));
+    setChecks(pending);
+    void Promise.all(pending.map(async item => ({
+      ...item,
+      resolution: await readTradeRequest(domain, item.operation, item.requestId, controller.signal)
+        .catch(() => ({ state: 'unavailable' as const })),
+    }))).then(results => { if (!controller.signal.aborted) setChecks(results); });
+    return () => controller.abort();
+  }, [domain, revision]);
+
+  if (!checks.length) return null;
+  return <div aria-label="交易回执" role="status">
+    {checks.map(({ operation, requestId, resolution, volatile }) => <p className="vl-note" key={requestId}>
+      <strong>{operations[operation] ?? operation}</strong>{' '}
+      {resolution?.state === 'accepted' ? `已受理（${resolution.receipt.reference.id}），业务进度见页面状态。`
+        : resolution?.state === 'rejected' ? '原请求已拒绝，未向场所提交。'
+          : resolution?.state === 'unknown' ? '受理结果未知，已保留原编号。'
+          : resolution?.state === 'unavailable' ? '原回执暂不可读，已保留原编号。' : '正在查原回执。'}{' '}
+      <span className="muted">请求 {requestId}{volatile && ' · 编号仅在当前页面保留'}</span>{' '}
+      {resolution?.state === 'accepted' || resolution?.state === 'rejected'
+        ? <button type="button" className="button secondary" onClick={() => {
+          if (acknowledgeTradeRequest(domain, requestId)) onAcknowledged?.();
+        }}>已核对</button>
+        : <button type="button" className="button secondary" onClick={() => setRevision(value => value + 1)}>查询原回执</button>}
+    </p>)}
+  </div>;
+}

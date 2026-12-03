@@ -69,6 +69,7 @@
 - `POST /api/aster/unwind/preview`：拉取实时规则、持仓、挂单与深度，校验无现有挂单后生成 30 秒有效预览（`previewId`）。
 - `POST /api/aster/unwind/start`：校验 `{ requestId, previewId }`，幂等落盘并启动任务。
 - `POST /api/aster/unwind/:id/pause` / `resume` / `cancel`：按具体任务编号校验 `{ requestId }` 执行幂等控制。
+- [统一回执查询](trade-requests.md) 使用 `aster-gtx` 域和 `start`、`pause`、`resume`、`cancel` 操作名。受理时在 `aster-unwind.sqlite` 同事务保存命令与原登录会话摘要，任务清理后仍能凭命令回执核对受理。旧命令沿用原请求摘要检查，经原会话和原参数重放后可补齐查询证据。守卫继续检查主执行器租约。新版页面按 v1 别名提交这些操作。浏览器会话存储不可用时，仍可对已选定的任务暂停或结束；原号可在当前页面核对。
 
 ## 5. 待实测项
 

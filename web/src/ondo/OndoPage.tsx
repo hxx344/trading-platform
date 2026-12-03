@@ -7,6 +7,9 @@ import './ondo.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoaderCircle, Play, RefreshCw, Save, Square } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
+import { tradeRequestWritePath } from '../../../src/trade-request.ts';
+import { submitDomainTrade } from '../domain-trade-requests.ts';
+import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { useDialogGuard } from '../AppDialog.tsx';
 import type { OndoMmConfig, OndoMmSide, OndoMmSnapshot } from './ondo-mm-types.ts';
 import type { OndoRewardsView } from '../../../src/ondo/reward-types.ts';
@@ -101,13 +104,15 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
     const controller = new AbortController(); lifetime.current = controller;
     return () => { controller.abort(); };
   }, []);
-  const execute = async (name: string, path: string, method: 'POST' | 'PUT', body: unknown, done: string, replace: () => boolean | undefined = () => undefined, timeoutMs = 30_000): Promise<{ data: OndoMmSnapshot } | { error: unknown } | null> => {
+  const execute = async (name: string, path: string, method: 'POST' | 'PUT', body: unknown, done: string, replace: () => boolean | undefined = () => undefined, timeoutMs = 30_000, operation?: string, stopTarget?: string): Promise<{ data: OndoMmSnapshot } | { error: unknown } | null> => {
     const signal = lifetime.current?.signal;
     if (!signal || signal.aborted || busyRef.current) return null;
     busyRef.current = true;
     setBusy(name); setActionError(''); setNotice('');
     try {
-      const data = await api<OndoMmSnapshot>(ROOT + path, { method, body, signal, timeoutMs });
+      const route = operation ? tradeRequestWritePath(`${ROOT}${path}`) : ROOT + path;
+      const send = (input: unknown) => api<OndoMmSnapshot>(route, { method, body: input, signal, timeoutMs });
+      const data = await (operation ? submitDomainTrade('ondo', operation, requestId => send({ ...(body as object), requestId }), stopTarget) : send(body));
       if (signal.aborted) return null;
       if (!data.config) throw new Error('服务应答缺少挂单状态，正在重新读取。');
       accept(data, replace()); resource.commit(data); setNotice(done);
@@ -137,13 +142,13 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
     if (!await dialog.confirm(preview, { title: '确认启动实盘挂单', confirmLabel: '确认启动', tone: 'danger' })) return;
     const current = guardRef.current;
     if (!dialog.isAlive() || busyRef.current || current.active || current.startBlock || current.snapshot?.revision !== snapshot.revision) return;
-    await execute('start', '/start', 'POST', body, '实盘会话已启动');
+    await execute('start', '/start', 'POST', body, '实盘会话已启动', undefined, undefined, 'start');
   };
   const stopRequest = quoteStopRequest(snapshot);
   const stop = async () => {
     if (!stopRequest || busyRef.current) return;
     setStopPending(null);
-    const result = await execute('stop', '/stop', 'POST', stopRequest, '', undefined, 60_000);
+    const result = await execute('stop', '/stop', 'POST', stopRequest, '', undefined, 60_000, stopRequest.live ? 'stop' : undefined, stopRequest.live ? stopRequest.sessionId : undefined);
     if (!result) return;
     if ('error' in result) {
       if (result.error instanceof ApiError) {
@@ -167,14 +172,18 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
   }, [stopPending, snapshot]);
 
   const cleanup = async () => {
-    const checked = await execute('cleanup', '/cleanup', 'POST', {}, '', undefined, 60_000);
+    const recoveryId = guardRef.current.snapshot?.recovery?.id;
+    const checked = await execute('cleanup', '/cleanup', 'POST', recoveryId ? { recoveryId } : {}, '', undefined, 60_000, recoveryId ? 'cleanup' : undefined);
     if (checked && 'data' in checked && !checked.data.recovery) setNotice('已完成上次实盘的恢复核对。');
   };
   const discard = async () => {
-    if (busyRef.current || !guardRef.current.snapshot?.recovery || guardRef.current.active) return;
+    const recovery = guardRef.current.snapshot?.recovery;
+    if (busyRef.current || !recovery || guardRef.current.active) return;
     if (await dialog.confirm('请先在 Ondo 核实已撤清本模块挂单，并确认剩余仓位由你自行处理。现在结束上次会话的恢复跟踪？实盘须另行手动启动。', { title: '结束恢复跟踪', confirmLabel: '确认结束', tone: 'danger' })) {
-      if (!dialog.isAlive() || busyRef.current || !guardRef.current.snapshot?.recovery || guardRef.current.active) return;
-      void execute('discard', '/recovery/discard', 'POST', {}, '已按人工核对结果结束恢复跟踪。');
+      const latest = guardRef.current.snapshot?.recovery;
+      if (!dialog.isAlive() || busyRef.current || !latest || latest.id !== recovery.id || latest.startedAt !== recovery.startedAt || guardRef.current.active) return;
+      const recoveryId = latest.id;
+      void execute('discard', '/recovery/discard', 'POST', recoveryId ? { recoveryId } : {}, '已按人工核对结果结束恢复跟踪。', undefined, undefined, recoveryId ? 'recovery-discard' : undefined);
     }
   };
   const recovery = snapshot?.recovery;
@@ -192,6 +201,7 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
   </div></header>;
   const disabled = active || !!busy;
   return <div className="wb-page">
+    <DomainTradeRecovery domain="ondo" onAcknowledged={() => { setActionError(''); void resource.refresh(); }} />
     {heading}
     {actionError ? <Callout tone="error">{actionError}</Callout> : null}
     {notice && !snapshot?.incident ? <Callout tone="success">{notice}</Callout> : null}

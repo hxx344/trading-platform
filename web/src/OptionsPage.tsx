@@ -4,10 +4,12 @@ import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
   autoOpenConfirm, chainLines, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
-  signedMoney, startBody, startRefused, STATUS_TEXT, scheduleTime, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
+  signedMoney, startBody, STATUS_TEXT, scheduleTime, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
 } from './options-form.ts';
 import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
-import { RequestIds } from './request-ids.ts';
+import { tradeRequestWritePath } from '../../src/trade-request.ts';
+import { hasPendingDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
+import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { PerformancePane, type PerformanceChoice } from './OptionsPerformance.tsx';
 import { RfqPane } from './OptionsRfq.tsx';
@@ -30,7 +32,7 @@ const TABS: { tab: OptionsTab; href: string; text: string }[] = [
   { tab: 'performance', href: '#/options/performance', text: '收益' }, { tab: 'rfq', href: '#/options/rfq', text: '组合询价' },
 ];
 const STOP_CONFIRM = '停止只撤未成交委托，已成交部分保留。确认停止？';
-const UNKNOWN_START = '提交结果未知：请求可能已被受理。不要换方案重下；再点“确认”会用同一请求编号向服务核对。';
+const UNKNOWN_START = '提交结果未知：请求可能已被受理。可以关闭对话框，在交易回执中按原编号查询。';
 const LEAVE_UNANSWERED = '上次提交没有收到应答，任务可能已被受理。关闭后请到“组合执行”核对，不要重复开仓。确定关闭？';
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const fixed = (value: number, digits: number): string => `${value > 0 ? '+' : ''}${value.toFixed(digits)}`;
@@ -277,7 +279,6 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   // M50: the BTC perpetual beside the opening, off unless picked; 'custom' takes the typed percentage.
   const [hedgePreset, setHedgePreset] = useState<string>('off');
   const [hedgeCustom, setHedgeCustom] = useState('100');
-  const ids = useRef(new RequestIds());
   const dialog = useDialogGuard();
   const sendingRef = useRef(false);
   sendingRef.current = sending;
@@ -337,7 +338,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
     if ('error' in built) { setPlanError(built.error); return; }
     setSending(true);
     try {
-      const accepted = await ids.current.run('start', `${plan.planId}|${limit.trim()}`, requestId => api<TaskAccepted>('/api/options/tasks', { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }), startRefused);
+      const accepted = await submitDomainTrade('options', 'task-start', requestId => api<TaskAccepted>(tradeRequestWritePath('/api/options/tasks'), { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }));
       setPlan(null);
       setUnanswered(null);
       setRiskChecked(false);
@@ -345,9 +346,9 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
       location.hash = '#/options/orders';
       void state.refresh();
     } catch (error) {
-      const refused = startRefused(error);
-      setUnanswered(refused ? null : plan.planId);
-      setPlanError(refused ? `服务拒绝：${errorText(error)}` : `${UNKNOWN_START}（${errorText(error)}）`);
+      const pending = hasPendingDomainTrade('options', 'task-start');
+      setUnanswered(pending ? plan.planId : null);
+      setPlanError(pending ? `${UNKNOWN_START}（${errorText(error)}）` : errorText(error));
       if (error instanceof ApiError && error.status === 401) onExpired();
     } finally { setSending(false); }
   }
@@ -358,7 +359,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
     togglingRef.current = true;
     setToggling(true);
     try {
-      await api('/api/options/auto-open', { body: { enabled }, timeoutMs: WRITE_TIMEOUT_MS });
+      await submitDomainTrade('options', 'auto-open', requestId => api(tradeRequestWritePath('/api/options/auto-open'), { body: { enabled, requestId }, timeoutMs: WRITE_TIMEOUT_MS }), enabled ? undefined : 'schedule');
       if (!dialog.isAlive()) return;
       const running = tasksRef.current.some(task => task.scheduled && isActive(task));
       setNotice({ tone: 'info', text: enabled ? `定时开仓已打开：${scheduleTime(data.schedule)}。` : running ? '定时开仓已关闭；已受理的定时任务仍在执行，要停下请在“组合执行”里停止。' : '定时开仓已关闭。' });
@@ -379,7 +380,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
     stopsRef.current = adding;
     setStops(adding);
     try {
-      await api(`/api/options/tasks/${task.id}/stop`, { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
+      await submitDomainTrade('options', 'task-stop', requestId => api(tradeRequestWritePath(`/api/options/tasks/${task.id}/stop`), { body: { requestId }, timeoutMs: WRITE_TIMEOUT_MS }), task.id);
       if (dialog.isAlive()) void state.refresh();
     } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `停止请求未确认：${errorText(error)}；请刷新核对后再试` }); }
     finally {
@@ -422,6 +423,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
       <span className="item">{schedule?.applicable === false ? 'M50 按每日信号手动确认' : schedule?.enabled ? `定时开仓 ${scheduleTime(schedule)}` : '只手动开仓'}{schedule?.marketFallback ? ' + IOC 兜底' : ''} · 每腿 {data?.settings.legQty ?? '--'} BTC · 最大亏损上限 {data ? money(data.settings.maxRiskUsd) : '--'} · 保证金上限 {data ? money(data.settings.maxMarginUsd) : '--'}</span>
     </div>
     <main className="shell">
+      <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); }} />
       {notice ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
       {tab === 'desk' ? <div className="tab-pane">
         <section className="panel kpi-panel" aria-label="策略指标"><div className="kpis">

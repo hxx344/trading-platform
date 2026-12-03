@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { formatNumber as fmt } from './number-format.ts';
-import { RequestIds } from './request-ids.ts';
+import { tradeRequestWritePath } from '../../src/trade-request.ts';
+import { submitDomainTrade } from './domain-trade-requests.ts';
+import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { clock, stamp } from './labels.ts';
 import {
@@ -13,8 +15,6 @@ import {
   type StoredUnwindPrefs, type UnwindDraft, type UnwindPreviewView, type UnwindStateView, type UnwindTaskView,
 } from './unwind-form.ts';
 import type { AdlPairView, PairView } from './types.ts';
-
-const requests = new RequestIds();
 
 type ScopedDraft = {
   pairId: string;
@@ -83,8 +83,8 @@ function ActiveTaskView({
     setBusy(true);
     setActionError(null);
     try {
-      await requests.run(`unwind-${op}:${task.id}`, `${task.id}:${task.updatedAt}`, requestId =>
-        api(`/api/aster/unwind/${encodeURIComponent(task.id)}/${op}`, { body: { requestId }, timeoutMs: 25_000 }));
+      await submitDomainTrade('aster-gtx', op, requestId =>
+        api(tradeRequestWritePath(`/api/aster/unwind/${encodeURIComponent(task.id)}/${op}`), { body: { requestId }, timeoutMs: 25_000 }), op === 'resume' ? undefined : task.id);
       if (dialog.isAlive()) onRefresh();
     } catch (error) {
       if (dialog.isAlive()) setActionError(error instanceof Error ? error.message : String(error));
@@ -318,8 +318,8 @@ export function PairUnwindPanel({
         confirmLabel: '确认启动',
       });
       if (!confirmed || !dialog.isAlive()) return;
-      await requests.run(`unwind-start:${pair.id}`, preview.previewId, requestId =>
-        api('/api/aster/unwind/start', { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }));
+      await submitDomainTrade('aster-gtx', 'start', requestId =>
+        api(tradeRequestWritePath('/api/aster/unwind/start'), { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }));
       if (dialog.isAlive()) {
         if (data && selectedCandidate) {
           commitPrefs(base => saveSymbolUnwindPrefs(base, pair.id, effectiveDraft, symbolTaskId, latestPairTaskId));
@@ -337,6 +337,7 @@ export function PairUnwindPanel({
   };
 
   return <section className="panel pair-unwind-panel" aria-label="双边挂单平仓（错价挂单）" data-unwind-pair={pair.id}>
+    <DomainTradeRecovery domain="aster-gtx" onAcknowledged={() => { setFormError(null); void live.refresh(); onChanged(); }} />
     <div className="section-head">
       <div>
         <h2>双边挂单平仓（错价挂单）</h2>

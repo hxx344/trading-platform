@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ONDO_MM_DEFAULTS, validateOndoMmConfig } from '../src/vendor/ondo/mm.mjs';
-import { observeStartRequest, quoteConfigRequest, quoteStartRequest, quoteStopRequest } from '../web/src/ondo/quote-form.ts';
+import { ONDO_MM_DEFAULTS, createOndoMarketMaker, validateOndoMmConfig } from '../src/vendor/ondo/mm.mjs';
+import { isOndoStateSnapshot, observeStartRequest, quoteConfigRequest, quoteStartRequest, quoteStopRequest } from '../web/src/ondo/quote-form.ts';
 import { capitalUsd, netAprPct, readObservationCapital } from '../web/src/ondo/observation-form.ts';
 
 test('Ondo 挂单表单与服务使用一致的开仓保护、持仓和退出范围', () => {
@@ -37,6 +37,20 @@ test('Ondo 停止请求绑定所见会话和实盘标记；缺少活动会话就
   assert.equal(quoteStopRequest({ phase: 'running', sessionId: null, live: true }), null);
   assert.deepEqual(quoteStopRequest({ phase: 'running', sessionId: 'first', live: false }), { sessionId: 'first', live: false });
   assert.deepEqual(quoteStopRequest({ phase: 'stopping', sessionId: 'next', live: true }), { sessionId: 'next', live: true });
+});
+
+test('Ondo 交易应答要求实际状态字段，缺少凭据摘要或事件时留给原号核对', () => {
+  const maker = createOndoMarketMaker({ dataDir: 'unused', intervalMs: 0 });
+  // Reading this fixture state does not initialize the engine or create its data directory.
+  const snapshot = maker.state();
+  assert.equal(isOndoStateSnapshot(snapshot), true);
+  for (const missing of ['credentials', 'events', 'observation', 'leftPositions']) {
+    const truncated = { ...snapshot };
+    delete truncated[missing];
+    assert.equal(isOndoStateSnapshot(truncated), false, missing);
+  }
+  assert.equal(isOndoStateSnapshot({ ...snapshot, phase: 'running', live: true, sessionId: 'tpo-fixture' }), true);
+  assert.equal(isOndoStateSnapshot({ ...snapshot, phase: 'running', live: true }), false);
 });
 
 test('并行观察独立传入勾选市场与版本，实盘模式、空选、重复代码或超过二十个时拒绝', () => {

@@ -8,6 +8,7 @@ function fixture(t) {
   const posts = [], reads = [];
   let reply = () => new Response(null, { status: 204 });
   let resolution = () => ({ state: 'unknown' });
+  let statusCode = 200;
   let blocked = false;
   const storage = () => { if (blocked) throw new Error('storage denied'); return values; };
   t.mock.method(globalThis, 'fetch', async (path, request) => {
@@ -17,7 +18,7 @@ function fixture(t) {
     }
     const params = Object.fromEntries(new URL(path, 'http://test.invalid').searchParams);
     reads.push(params);
-    return Response.json({ version: 1, ...params, ...resolution(params) });
+    return Response.json({ version: 1, ...params, ...resolution(params) }, { status: statusCode });
   });
   const keys = ['location', 'sessionStorage'];
   const originals = keys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
@@ -37,6 +38,7 @@ function fixture(t) {
     posts, reads, send: requestId => api('/api/trade-requests/v1/write/test', { body: { requestId } }),
     setReply: fn => { reply = fn; },
     setResolution: fn => { resolution = fn; },
+    setStatusCode: code => { statusCode = code; },
     blockStorage: () => { blocked = true; },
     clearStorage: () => values.clear(),
     pending: domain => parsePendingTradeRequests(pendingTradeRequests(domain)),
@@ -62,6 +64,33 @@ test('有范围的停发收到空应答后保留原号，再次停发需读同�
   assert.equal(f.posts.length, 2);
   assert.notEqual(f.posts[1].requestId, old);
   assert.deepEqual(f.pending('mev'), [{ operation: 'live-stop', requestId: old, stopTarget: 'live-generation-1', retained: true }]);
+});
+
+test('原回执 503 时只允许核对当前仍可停的目标后明确再次停发', async t => {
+  const f = fixture(t);
+  f.setStatusCode(503);
+  let running = true, confirmed = false;
+  const confirmations = [];
+  const stop = () => submitDomainTrade('ondo', 'stop', f.send, {
+    accepts: reply => reply?.phase === 'stopped',
+    stop: { target: 'session-1', visible: () => true, current: async () => running,
+      confirm: async id => { confirmations.push(id); return confirmed; } },
+  });
+  await assert.rejects(stop(), /仍在核对原请求/);
+  const old = f.posts[0].requestId;
+  running = false;
+  await assert.rejects(stop(), /停发目标已变化/);
+  assert.deepEqual(confirmations, []);
+  running = true;
+  assert.deepEqual(await stop(), { state: 'cancelled' });
+  assert.equal(f.posts.length, 1);
+  confirmed = true;
+  f.setReply(() => Response.json({ phase: 'stopped' }));
+  assert.equal((await stop()).state, 'submitted');
+  assert.deepEqual(confirmations, [old, old]);
+  assert.equal(f.posts.length, 2);
+  assert.notEqual(f.posts[1].requestId, old);
+  assert.deepEqual(f.pending('ondo').map(item => item.requestId), [old]);
 });
 
 test('残缺 JSON 只凭匹配域、操作和原号的权威答复确认受理', async t => {
@@ -122,6 +151,9 @@ test('GTX 未决编号保留，新预览必须不同、当前目标经重新核�
   await assert.rejects(open('expired'), /仍在核对原请求/);
   const old = f.posts[0].requestId;
   await assert.rejects(open('expired'), /仍在核对原请求/);
+  f.setStatusCode(503);
+  await assert.rejects(open('fresh'), /仍在核对原请求/);
+  f.setStatusCode(200);
   await assert.rejects(open('changed', false), /配对状态已变化/);
   assert.deepEqual(confirmed, [undefined]);
   f.setReply(() => Response.json({ task: 'started' }));

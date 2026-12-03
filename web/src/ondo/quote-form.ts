@@ -32,6 +32,26 @@ export function quoteStopRequest(snapshot: Pick<OndoMmSnapshot, 'phase' | 'sessi
   return { sessionId: snapshot.sessionId, live: snapshot.live };
 }
 
+export function isOndoStateSnapshot(value: unknown): value is OndoMmSnapshot {
+  const data = value as Partial<OndoMmSnapshot> | null;
+  const config = data?.config, credentials = data?.credentials;
+  const configTextFields = ['orderUsd', 'targetBps', 'minBps', 'maxBps', 'wallUsd', 'maxPositionUsd', 'maxTotalUsd', 'maxLossBps', 'exitSlippageBps'] as const;
+  return data?.schema === 1 && typeof data.live === 'boolean' && typeof data.paused === 'boolean'
+    && (data.phase === 'stopped' ? !data.live && data.sessionId === null
+      : (data.phase === 'running' || data.phase === 'stopping') && typeof data.sessionId === 'string' && data.sessionId.length > 0)
+    && Number.isInteger(data.revision) && Number.isFinite(data.serverNow)
+    && (config?.mode === 'observe' || config?.mode === 'live') && Array.isArray(config.markets)
+    && config.markets.every(market => typeof market === 'string') && configTextFields.every(field => typeof config[field] === 'string')
+    && typeof config.wallEnabled === 'boolean' && Number.isFinite(config.dwellMs) && Number.isFinite(config.rps) && Number.isFinite(config.maxHoldSec)
+    && (config.exitMode === 'makerThenIoc' || config.exitMode === 'makerThenManual')
+    && typeof credentials?.configured === 'boolean' && (credentials.hint === null || typeof credentials.hint === 'string')
+    && (credentials.error === null || typeof credentials.error === 'string')
+    && Array.isArray(data.markets) && data.markets.every(market => typeof market?.market === 'string' && !!market.buy && !!market.sell)
+    && Array.isArray(data.leftPositions) && data.leftPositions.every(position => typeof position?.market === 'string' && typeof position.position === 'string')
+    && Array.isArray(data.events) && data.events.every(event => typeof event?.at === 'string' && typeof event.text === 'string')
+    && (data.observation === null || Array.isArray(data.observation?.rows)) && (data.latency == null || Array.isArray(data.latency.markets));
+}
+
 export const ACCOUNT_WIDE_CONFIRMATION = '我使用专用永续账户。账户任一市场已有外部挂单时拒绝启动。交易所连续 30 秒收不到本服务的心跳，将撤销这个账户的全部永续挂单。';
 
 export function exitSummary(config: OndoMmConfig) {

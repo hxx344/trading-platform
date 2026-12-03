@@ -18,7 +18,7 @@ import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { OndoObservationPanel } from './OndoObservation.tsx';
 import { OndoLatencyPanel } from './OndoLatency.tsx';
 import { OndoRewards } from './OndoRewards.tsx';
-import { ACCOUNT_WIDE_CONFIRMATION, exitSummary, quoteConfigRequest, quoteStartRequest, quoteStopRequest, type OndoStopRequest } from './quote-form.ts';
+import { ACCOUNT_WIDE_CONFIRMATION, exitSummary, isOndoStateSnapshot, quoteConfigRequest, quoteStartRequest, quoteStopRequest, type OndoStopRequest } from './quote-form.ts';
 
 const ROOT = '/api/ondo';
 export const ONDO_STATE_PATH = `${ROOT}/state`;
@@ -43,9 +43,6 @@ const message = (reason: unknown) => reason instanceof Error ? reason.message : 
 const marketList = (text: string) => text.split(/[\s,，、]+/).filter(Boolean).map(item => item.toUpperCase());
 const stopNotice = (live: boolean) => live ? '实盘已停止，已核对本模块挂单。请核实账户余仓。' : '观察已停止，本次统计已保留。';
 const STOP_SESSION_CHANGED = '会话已变化，本次请求未停止新会话。请核对刷新后的运行状态。';
-const validSnapshot = (data: OndoMmSnapshot) => typeof data?.live === 'boolean' && Number.isInteger(data.revision)
-  && ['running', 'stopping', 'stopped'].includes(data.phase) && (data.sessionId === null || typeof data.sessionId === 'string')
-  && Array.isArray(data.config?.markets) && Array.isArray(data.markets) && Array.isArray(data.leftPositions);
 
 function SideCell({ side }: { side: OndoMmSide }) {
   if (side.state === 'none') return <td><span className="muted">未挂</span>{side.reason ? <small>{REASONS[side.reason] ?? side.reason}</small> : null}</td>;
@@ -116,7 +113,7 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
       const route = operation ? tradeRequestWritePath(`${ROOT}${path}`) : ROOT + path;
       const send = (input: unknown) => api<OndoMmSnapshot>(route, { method, body: input, signal, timeoutMs });
       const result = operation ? await submitDomainTrade('ondo', operation, requestId => send({ ...(body as object), requestId }), {
-        accepts: data => validSnapshot(data) && (operation === 'start' ? data.phase === 'running' && data.live && typeof data.sessionId === 'string'
+        accepts: data => isOndoStateSnapshot(data) && (operation === 'start' ? data.phase === 'running' && data.live && typeof data.sessionId === 'string'
           : operation === 'stop' ? data.phase === 'stopped' && !data.live || data.phase === 'stopping' && data.live && data.sessionId === stopping?.target
             : data.phase === 'stopped' && (data.recovery === null || typeof data.recovery?.id === 'string')),
         stop: stopping,
@@ -128,7 +125,9 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
       }
       const data = result.value;
       if (!data.config) throw new Error('服务应答缺少挂单状态，正在重新读取。');
-      accept(data, replace()); resource.commit(data); setNotice(done);
+      if (operation) void resource.refresh();
+      else { accept(data, replace()); resource.commit(data); }
+      setNotice(done);
       return { data };
     } catch (error) {
       if (signal.aborted) return null;
@@ -166,7 +165,7 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
       visible: dialog.isAlive,
       current: async () => {
         const seen = await api<OndoMmSnapshot>(ONDO_STATE_PATH, { timeoutMs: ONDO_READ_TIMEOUT_MS });
-        return dialog.isAlive() && (seen?.phase === 'running' || seen?.phase === 'stopping')
+        return dialog.isAlive() && isOndoStateSnapshot(seen) && seen.phase === 'running'
           && seen.live === true && seen.sessionId === stopRequest.sessionId;
       },
       confirm: original => dialog.confirm(scopedStopQuestion(original, '确认停止当前 Ondo 实盘会话并撤单？'), {

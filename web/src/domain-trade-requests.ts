@@ -149,7 +149,9 @@ export async function submitDomainTrade<T>(
   if (original) {
     const state = await resolveOriginal(domain, original);
     if (state === 'accepted') return { state: 'recovered', requestId: original.requestId };
-    if (state !== 'unknown' || (!stop && (!preview || preview.id === original.previewId))) throw pendingError(original.requestId);
+    const canRequestStop = stop && (state === 'unknown' || state === 'unavailable');
+    const canConfirmPreview = preview && state === 'unknown' && preview.id !== original.previewId;
+    if (!canRequestStop && !canConfirmPreview) throw pendingError(original.requestId);
   }
   if (stop) {
     const current = () => (original || stop.checkFirst) ? stop.current() : stop.visible();

@@ -336,6 +336,7 @@ export function PairUnwindPanel({
     try {
       const preview = await api<UnwindPreviewView>('/api/aster/unwind/preview', { body, timeoutMs: 20_000 });
       if (!dialog.isAlive() || preview?.pairId !== pair.id || preview.symbol !== body.symbol) return;
+      if (typeof preview.previewId !== 'string' || !preview.previewId || !Number.isFinite(preview.expiresAt)) throw new Error('应答缺少可核对的预览');
       const result = await submitDomainTrade('aster-gtx', 'start', requestId =>
         api<UnwindAnswer>(tradeRequestWritePath('/api/aster/unwind/start'), { body: { requestId, previewId: preview.previewId }, timeoutMs: 20_000 }), {
         accepts: answer => acceptsUnwind(answer, preview.pairId) && answer.task.symbol === preview.symbol,
@@ -344,9 +345,9 @@ export function PairUnwindPanel({
           current: async () => {
             const latest = await api<UnwindStateView>(path);
             const scope = currentScope.current;
-            return dialog.isAlive() && scope.pairId === pair.id && scope.marker === currentMarker
-              && Date.now() < preview.expiresAt && latest?.pairId === pair.id && latest.available && latest.pairEnabled
-              && !latest.hasOpenAdl && latest.activeTask === null && (latest.recentTasks?.[0]?.id ?? null) === latestPairTaskId;
+            return dialog.isAlive() && scope.pairId === pair.id && scope.marker === currentMarker && latest?.pairId === pair.id
+              && latest.available === true && latest.pairEnabled === true && latest.hasOpenAdl === false && latest.activeTask === null
+              && Array.isArray(latest.recentTasks) && (latest.recentTasks[0]?.id ?? null) === latestPairTaskId;
           },
           confirm: original => dialog.confirm(original
             ? `原请求 ${original} 的受理结果未知，将继续保留原编号。请核对本次新预览。\n\n${unwindConfirmText(preview)}`

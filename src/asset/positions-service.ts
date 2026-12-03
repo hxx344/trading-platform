@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import type { AssetDb, SnapshotDb } from './db.ts';
 import { parseConnection, type Credentials } from './validation.ts';
-import { POSITIONS_CATALOG } from './positions-catalog.ts';
+import { BINANCE_OPTIONS_SCOPE, POSITIONS_CATALOG } from './positions-catalog.ts';
 import type { PositionsExchangeId, ScopeDefinition } from './positions-catalog.ts';
 import type { HubPositions, Position, PositionCycle, PositionsScope } from './positions-types.ts';
 import type { SnapshotScope } from './daily-positions.ts';
@@ -261,6 +261,15 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           const read = (s: AbortSignal) => options.read ? options.read(c, scope, s) : defaultRead(c, scope, s, fetcher, generation.assertVerified);
           if (c.exchange === 'binance' || c.exchange === 'bybit' || c.exchange === 'okx') {
             await generation.verify(shared => (options.permission ?? verifyAssetPermission)(c, fetcher, shared));
+            if (c.exchange === 'binance' && scope === BINANCE_OPTIONS_SCOPE) {
+              // Options have no fill replay consumer. A reopened database needs a new EAPI observation.
+              const startedAt = now();
+              const positions = await read(signal);
+              signal.throwIfAborted(); generation.assertVerified();
+              const completedAt = now();
+              if (completedAt < startedAt) throw new Error(POSITIONS_FAILED);
+              return { c, positions, startedAt, observedAt: new Date(completedAt).toISOString(), restored: false };
+            }
             const snapshot = await verifiedPositionSnapshot({ database, account, scope, revision: entry.revision, generation, signal, now, maxAge: ttlFor(c.exchange) }, read,
               entry.scope.fetchedAt ? undefined : saved => {
                 entry.restoredUnder = generation;
@@ -317,7 +326,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     const file = database(); selectFile(file);
     const accounts = sourceAccounts(file, variationalSession);
     const keep = new Set<string>();
-    const restoredViews: { scope: PositionsScope; generation: HistoryGeneration }[] = [];
+    const checkedViews: { scope: PositionsScope; allowed: () => boolean }[] = [];
     const cycleViews: { account: SourceAccount; entry: Entry; positions: Position[] }[] = [];
     const exchanges = POSITIONS_CATALOG.map(exchange => ({ id: exchange.id, name: exchange.name,
       accounts: accounts.filter(account => account.exchange === exchange.id).map(account => {
@@ -338,7 +347,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           if (!entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
-          if (entry.restoredUnder) restoredViews.push({ scope: result, generation: entry.restoredUnder });
+          if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current });
+          if (account.exchange === 'binance' && scope.id === BINANCE_OPTIONS_SCOPE && entry.positionGeneration) {
+            checkedViews.push({ scope: result, allowed: entry.positionGeneration.permissionCurrent });
+          }
           if (result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
           if (result.status === 'live' && result.fetchedAt && now() - Date.parse(result.fetchedAt) >= STALE_AFTER) result.status = 'stale';
           return [result];
@@ -362,7 +374,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       const row = latest.find(item => item.exchange === account.key);
       if ((row?.encrypted ?? null) !== (account.row?.encrypted ?? null)) throw new Error(POSITIONS_FAILED);
     }
-    for (const restored of restoredViews) if (!restored.generation.current()) hideRevoked(restored.scope);
+    for (const result of checkedViews) if (!result.allowed()) hideRevoked(result.scope);
     for (const { account, entry, positions } of cycleViews) {
       const allowed = entry.cycleGeneration?.current() && historyPermission(database(), account.key, entry.revision) === 'verified';
       for (const item of positions) item.cycle = allowed ? cycleView(entry, item) : cycleUnavailable(CYCLE_LOADING, null, 'loading');
@@ -394,14 +406,15 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           const cached = entries.get(cacheKey(account.key, definition.id)), entry = cached?.revision === revision ? cached : undefined;
           if (entry) checkRestored(entry);
           const fetchedAt = entry?.scope.fetchedAt;
-          if (!entry || !fetchedAt) {
+          // A sibling read may revoke this credential after a position read succeeds. Renewal cannot validate the old sample.
+          const authorized = entry?.positionGeneration?.permissionCurrent() ?? true;
+          const optionsRevoked = !authorized && account.exchange === 'binance' && definition.id === BINANCE_OPTIONS_SCOPE;
+          if (!entry || !fetchedAt || optionsRevoked) {
             // Keep evidence of unread configured scopes so a successful read elsewhere can't turn missing data into zero.
             scopes.push({ exchange: account.exchange, account: account.id, accountName: account.name, generation, scope: definition.id, fetchedAt: '', status: 'stale', positions: [] });
             continue;
           }
           const cycles = cyclesFor(account.exchange, definition.id);
-          // A sibling read may revoke this credential after a position read succeeds. Renewal cannot validate the old sample.
-          const authorized = entry.positionGeneration?.permissionCurrent() ?? true;
           scopes.push({ exchange: account.exchange, account: account.id, accountName: account.name, generation, scope: definition.id, fetchedAt,
             status: authorized && entry.scope.status === 'live' && now() - Date.parse(fetchedAt) < STALE_AFTER ? 'live' : 'stale',
             positions: entry.scope.positions.map(item => {

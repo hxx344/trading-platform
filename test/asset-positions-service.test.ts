@@ -154,14 +154,14 @@ test('资产库无法写入时两个只读入口仍共用五秒内的持仓，�
   } finally { positions.close(); fills.close(); }
 });
 
-test('拒权清理遇到库写锁时，重新核验后仍须跳过拒权前落盘的期权样本', async t => {
+test('拒权清理遇到库写锁时，重新核验后仍须跳过拒权前落盘的合约样本', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save();
   const db = () => f.database;
   const prepare = f.database.prepare;
-  const storedAt = () => prepare("SELECT started_at FROM asset_position_snapshots WHERE scope='options'").get<{ started_at: number }>()?.started_at;
-  let clock = at, optionsReads = 0;
-  const reader = () => createPositionsService({ now: () => clock, cycle: null, read: async (_c, id) => id === 'options'
-    ? [position('BTC-261231-90000-C', 'long', String(++optionsReads), 'contracts')] : [] });
+  const storedAt = () => prepare("SELECT started_at FROM asset_position_snapshots WHERE scope='um'").get<{ started_at: number }>()?.started_at;
+  let clock = at, futuresReads = 0;
+  const reader = () => createPositionsService({ now: () => clock, cycle: null, read: async (_c, id) => id === 'um'
+    ? [position('BTCUSDT', 'long', String(++futuresReads), 'BTC')] : [] });
   const first = reader();
   try { await first.refreshForSnapshot(db, f.unseal); }
   finally { first.close(); }
@@ -182,7 +182,7 @@ test('拒权清理遇到库写锁时，重新核验后仍须跳过拒权前落�
   const renewed = reader();
   try {
     await renewed.refreshForSnapshot(db, f.unseal);
-    const latest = renewed.peek(f.database).find(item => item.scope === 'options')!;
+    const latest = renewed.peek(f.database).find(item => item.scope === 'um')!;
     assert.deepEqual([latest.status, latest.fetchedAt, latest.positions[0].quantity], ['live', new Date(clock).toISOString(), '2']);
     assert.equal(storedAt(), clock);
   } finally { renewed.close(); }
@@ -468,11 +468,14 @@ test('同轮币安拒权后，已完成的期权采样须重新读取才能进�
     firstFutures.resolve(Response.json({ code: -2015 }, { status: 401 }));
     await service.idle();
     assert.equal(options().status, 'stale');
+    assert.deepEqual(options().positions, []);
+    assert.deepEqual(scope(await read(), 'binance', 'default', 'options').positions, []);
 
     enabledWriting = false; recovering = true; clock += 5000;
     await read(); await flush();
     assert.equal(scope(await read()).status, 'live');
     assert.equal(options().status, 'stale', 'renewed permissions cannot validate the previous sample');
+    assert.deepEqual(scope(await read(), 'binance', 'default', 'options').positions, []);
     nextOptions.resolve(option('18'));
     await service.idle();
     assert.deepEqual([options().status, options().positions[0]?.unrealizedPnl], ['live', '18']);

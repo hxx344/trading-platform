@@ -21,6 +21,8 @@ import { readFills } from '../src/asset/fills-readers.ts';
 import { FILLS_PERMISSION } from '../src/asset/fills-types.ts';
 import type { FxStatus } from '../src/asset/types.ts';
 import { position } from '../src/asset/positions-values.ts';
+import { createPositionsService, revisionOf } from '../src/asset/positions-service.ts';
+import { historyGeneration } from '../src/asset/history-cache.ts';
 import { verifyAssetPermission } from '../src/asset/positions-readers.ts';
 import type { PositionsCapture } from '../src/asset/daily-positions.ts';
 import type { HubPositions, Position, PositionCycle } from '../src/asset/positions-types.ts';
@@ -386,6 +388,7 @@ test('资产同步通过币安期权接口写入每日快照，读取失败时�
   const saved = snapshot.scopes.find(scope => scope.exchange === 'binance' && scope.scope === 'options')!;
   assert.equal(saved.status, 'live');
   assert.deepEqual(saved.positions.map(held => [held.symbol, held.unrealizedPnl, held.pnlCurrency, held.cycle]), [[symbol, '10', 'USDT', null]]);
+  assert.equal(w.positionRows().some(row => row.scope === 'options'), false, '期权样本只写入每日历史');
   const [day] = (await w.store.dailyChanges()).days;
   assert.deepEqual(day.positions?.groups.find(group => group.id === 'binance-options'), { id: 'binance-options', label: '币安期权', change: 17.5, complete: false, legs: 1 });
   assert.deepEqual([day.change, day.attribution.knownPositionChange, day.attribution.unexplained], [35, 17.5, 17.5]);
@@ -402,6 +405,46 @@ test('资产同步通过币安期权接口写入每日快照，读取失败时�
   const [incomplete] = (await w.store.dailyChanges()).days;
   assert.equal(incomplete.positions?.groups.find(group => group.id === 'binance-options')?.change, null);
   assert.equal(incomplete.positions?.groups.find(group => group.id === 'other')?.complete, true);
+});
+
+test('拒权清理失败后重开账本，币安期权须重新采样才能用于页面和日归因', async t => {
+  const w = world(t), credentials = { exchange: 'binance' as const, apiKey: KEY, apiSecret: SECRET };
+  const old = { ...position('BTC-261225-70000-C', 'long', '1', 'contracts'), unrealizedPnl: '-10', pnlCurrency: 'USDT' };
+  await w.store.connect(credentials);
+  w.store.close();
+  const seed = openAssetDb(w.file, { mode: 'service' });
+  let revision: string;
+  try {
+    revision = revisionOf(seed.prepare("SELECT encrypted FROM connections WHERE exchange='binance'").get<{ encrypted: string }>()!.encrypted);
+    seed.prepare('INSERT INTO asset_position_snapshots VALUES (?,?,?,?,?,?)').bind('binance', 'options', revision, NOW, NOW, JSON.stringify([old])).run();
+  } finally { seed.close(); }
+
+  const revoked = openAssetDb(w.file, { readOnly: true });
+  try { historyGeneration(() => revoked, 'binance', revision, () => NOW + 500).deny(); }
+  finally { revoked.close(); }
+  const storedOptions = () => w.positionRows().find(row => row.scope === 'options');
+  assert.equal(storedOptions()?.started_at, NOW, '只读句柄无法清理旧持仓缓存');
+
+  const reopened = openAssetDb(w.file, { mode: 'service' }), resume = deferred();
+  let optionReads = 0;
+  const service = createPositionsService({ now: () => NOW + 1000, cycle: null, permission: async () => {}, read: async (_credentials, id) => {
+    if (id !== 'options') return [];
+    optionReads++; await resume.promise;
+    return [{ ...old, unrealizedPnl: '18' }];
+  } });
+  const read = async () => scopeOf(await service.read(() => reopened, () => credentials), 'binance', 'options');
+  const peek = () => service.peek(reopened).find(item => item.scope === 'options')!;
+  try {
+    await read(); await settle();
+    assert.equal(optionReads, 1);
+    const waiting = await read();
+    assert.deepEqual([waiting.fetchedAt, waiting.positions], [null, []]);
+    assert.deepEqual([peek().status, peek().positions], ['stale', []]);
+    resume.resolve(); await service.idle();
+    assert.deepEqual([peek().status, peek().positions[0]?.unrealizedPnl], ['live', '18']);
+    const live = await read();
+    assert.deepEqual([live.status, live.positions[0]?.unrealizedPnl, optionReads, storedOptions()?.started_at], ['live', '18', 1, NOW]);
+  } finally { resume.resolve(); service.close(); reopened.close(); }
 });
 
 test('成交：读取写入 fill_cache；换密钥后旧成交作废，断开连接清掉该连接的缓存；海力士与原油各自一行', async t => {

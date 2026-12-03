@@ -626,72 +626,27 @@ test('原油与海力士规则操作：回执与实盘启停同事务，失败�
   assert.equal(live(after).enabled, false);
 }));
 
-test('原油和海力士实盘停用独立于可回滚投影，重启后同号不再停止', () => withLive(async ({ rules, file, ex, reopen }) => {
+test('原油和海力士实盘停用记录跨重启，重新启用后原号不再停发', () => withLive(async ({ rules, ex, reopen }) => {
   for (const config of [oil(), hynix()]) rules.create({ config });
   const snapshots = (rules.view() as { rules: RuleView[] }).rules;
   const subject = 'original-session', signal = new AbortController().signal;
-  const other = new DatabaseSync(file);
-  try {
-    other.exec("CREATE TRIGGER test_disable_receipt_error BEFORE INSERT ON rule_trade_requests WHEN NEW.action='disable' BEGIN SELECT RAISE(ROLLBACK,'receipt error'); END");
-    const stopped = [];
-    for (const snapshot of snapshots) {
-      rules.act(snapshot.id, 'live', { revision: snapshot.revision, confirmLive: true }, subject);
-      const requestId = randomUUID(), operation = 'disable';
-      const body = { revision: snapshot.revision + 1, requestId };
-      rules.act(snapshot.id, operation, body, subject);
-      stopped.push({ id: snapshot.id, body });
-      assert.equal((await rules.tradeRequests.read({ domain: 'oil-rules', operation, requestId }, { subject, signal })).state, 'accepted');
-    }
-    assert.ok((rules.view() as { rules: RuleView[] }).rules.every(rule => rule.live?.enabled === false));
-    await rules.tick();
-    assert.equal(ex.confirms.length, 0);
-    const restarted = reopen();
-    for (const { id, body } of stopped) {
-      restarted.act(id, 'enable', { revision: body.revision + 1, confirmLive: true }, subject);
-      assert.throws(() => restarted.act(id, 'disable', body, 'another-login'), code('request_reused'));
-      restarted.act(id, 'disable', body, subject);
-      assert.equal((restarted.view() as { rules: RuleView[] }).rules.find(rule => rule.id === id)!.live!.enabled, true);
-    }
-  } finally { other.close(); }
-}));
-
-test('原油和海力士过渡表不可索引仍按原账本停用，修复后补迁可再次运行', () => withLive(async ({ rules, file, reopen }) => {
-  const subject = 'original-session', signal = new AbortController().signal;
-  for (const config of [oil(), hynix()]) rules.create({ config });
-  const snapshots = (rules.view() as { rules: RuleView[] }).rules;
-  const other = new DatabaseSync(file);
-  try {
-    for (const snapshot of snapshots) rules.act(snapshot.id, 'live', { revision: snapshot.revision, confirmLive: true });
-    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN request_id TO unreadable_number');
-    const stopped = snapshots.map(({ id, revision }) => {
-      const body = { revision: revision + 1, requestId: randomUUID() };
-      rules.act(id, 'disable', body, subject);
-      return { id, body };
-    });
-    const status = (active: Rules, requestId: string, session = subject) =>
-      active.tradeRequests.read({ domain: 'oil-rules', operation: 'disable', requestId }, { subject: session, signal });
-    assert.ok((rules.view() as { rules: RuleView[] }).rules.every(rule => rule.live?.enabled === false));
-    for (const { body } of stopped) assert.equal((await status(rules, body.requestId)).state, 'accepted');
-
-    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN unreadable_number TO request_id');
-    const prior = stopped[0]!.body.requestId, authoritative = stopped[1]!.body.requestId;
-    other.prepare('INSERT INTO rule_trade_requests SELECT * FROM rule_trade_identities WHERE request_id=? OR request_id=?').run(prior, authoritative);
-    other.prepare("UPDATE rule_trade_requests SET session='other-session' WHERE request_id=?").run(authoritative);
-    other.prepare('DELETE FROM rule_trade_identities WHERE request_id=?').run(prior);
-    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN digest TO unreadable_digest');
-    reopen();
-    assert.equal(other.prepare('SELECT 1 FROM rule_trade_identities WHERE request_id=?').get(prior), undefined);
-    other.exec('ALTER TABLE rule_trade_requests RENAME COLUMN unreadable_digest TO digest');
-    const recovered = reopen();
-    other.exec('DROP TABLE rule_trade_requests');
-
-    assert.equal((await status(recovered, prior)).state, 'accepted');
-    assert.equal((await status(recovered, authoritative)).state, 'accepted');
-    assert.deepEqual(await status(recovered, authoritative, 'other-session'), { state: 'unknown' });
-    for (const { id, body } of stopped) {
-      recovered.act(id, 'enable', { revision: body.revision + 1, confirmLive: true, requestId: randomUUID() }, subject);
-      recovered.act(id, 'disable', body, subject);
-      assert.equal((recovered.view() as { rules: RuleView[] }).rules.find(rule => rule.id === id)!.live!.enabled, true);
-    }
-  } finally { other.close(); }
+  const stopped = [];
+  for (const snapshot of snapshots) {
+    rules.act(snapshot.id, 'live', { revision: snapshot.revision, confirmLive: true }, subject);
+    const requestId = randomUUID(), operation = 'disable';
+    const body = { revision: snapshot.revision + 1, requestId };
+    rules.act(snapshot.id, operation, body, subject);
+    stopped.push({ id: snapshot.id, body });
+    assert.equal((await rules.tradeRequests.read({ domain: 'oil-rules', operation, requestId }, { subject, signal })).state, 'accepted');
+  }
+  assert.ok((rules.view() as { rules: RuleView[] }).rules.every(rule => rule.live?.enabled === false));
+  await rules.tick();
+  assert.equal(ex.confirms.length, 0);
+  const restarted = reopen();
+  for (const { id, body } of stopped) {
+    restarted.act(id, 'enable', { revision: body.revision + 1, confirmLive: true }, subject);
+    assert.throws(() => restarted.act(id, 'disable', body, 'another-login'), code('request_reused'));
+    restarted.act(id, 'disable', body, subject);
+    assert.equal((restarted.view() as { rules: RuleView[] }).rules.find(rule => rule.id === id)!.live!.enabled, true);
+  }
 }));

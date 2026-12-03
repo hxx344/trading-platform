@@ -1082,8 +1082,7 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     commandPair(id: string, identity: string | null, requestId: string) {
       const pair = configurablePairs().find(item => item.id === id);
       if (!pair) return;
-      if (identity?.startsWith('v1:')) return asterPairCommandIdentity(pair) === identity ? pairView(pair, pairs()) : undefined;
-      if (identity !== null && pair.identity !== identity) return;
+      if (identity !== null) return asterPairCommandIdentity(pair) === identity ? pairView(pair, pairs()) : undefined;
       const version = asterPairVersion(pair), current = readAdlPair(id);
       if (version && current?.identity === pair.identity && current.configRequestId === requestId &&
           current.configRequestPairVersion === version) return pairView(pair, pairs());

@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { CEX_VENUES, ContractError, MAX_BATCHES, MAX_BATCH_INTERVAL_MS, UUID, VENUE_NAMES, exactKeys, integer, oneOf, reject, type Venue } from '../contracts.ts';
 import { cmp, decimal, sub } from '../decimal.ts';
-import { commandDigest, earlierTradeRequest, rethrowCommandWrite } from '../legs/command-receipts.ts';
+import { commandDigest, rethrowCommandWrite } from '../legs/command-receipts.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestStatusReader } from '../trade-request.ts';
 import { QUOTE_FUTURE_MS, QUOTE_MAX_AGE_MS } from '../dual-leg/read-timing.ts';
 import { comparePremium, premiumPercent } from '../hynix/sizing.ts';
@@ -261,17 +261,9 @@ function openDatabase(file: string): DatabaseSync {
     // A table left by something else is refused before the version is stamped on it.
     const columns = (db.prepare('PRAGMA table_info(rules)').all() as { name: string }[]).map(column => column.name).join(',');
     if (columns !== 'id,revision,created_at,config,state') throw new Error(`rules 表结构不符：${columns}`);
-    db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION}; BEGIN IMMEDIATE;
+    db.exec(`PRAGMA user_version=${RULES_SCHEMA_VERSION};
       CREATE TABLE IF NOT EXISTS rule_trade_identities (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
-        digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS rule_trade_requests (request_id TEXT PRIMARY KEY, action TEXT NOT NULL,
         digest TEXT NOT NULL, session TEXT NOT NULL, rule_id TEXT NOT NULL, accepted_at INTEGER NOT NULL)`);
-    try {
-      db.exec(`INSERT OR IGNORE INTO rule_trade_identities (request_id, action, digest, session, rule_id, accepted_at)
-        SELECT request_id, action, digest, session, rule_id, accepted_at FROM rule_trade_requests AS candidate
-        WHERE NOT EXISTS (SELECT 1 FROM rule_trade_identities WHERE request_id=candidate.request_id)`);
-    } catch (error) { if (!db.isTransaction) throw error; }
-    db.exec('COMMIT');
   } catch (error) { db.close(); throw error; }
   return db;
 }
@@ -314,15 +306,11 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const remove = db.prepare('DELETE FROM rules WHERE id = ?');
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
   function selectReceipt(requestId: string, scope: { action: string; session: string }, expected?: { digest: string; rule_id: string }) {
-    const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId)
-      ?? earlierTradeRequest(db, 'rule_trade_requests', requestId,
-        ['action', 'session', 'rule_id', 'digest', 'accepted_at'], { allowUnindexed: !!expected && scope.action === 'disable' });
+    const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId);
     if (!prior) return;
-    const differentScope = (prior.session !== undefined && prior.session !== scope.session) ||
-      (prior.action !== undefined && prior.action !== scope.action);
+    const differentScope = prior.session !== scope.session || prior.action !== scope.action;
     if (differentScope && !expected) return;
-    if (expected && (differentScope || (prior.rule_id !== undefined && prior.rule_id !== expected.rule_id) ||
-      (prior.digest !== undefined && prior.digest !== expected.digest))) {
+    if (expected && (differentScope || prior.rule_id !== expected.rule_id || prior.digest !== expected.digest)) {
       reject(TRADE_REQUEST_CONFLICT_CODE, '请求编号已用于其他内容', 409);
     }
     if (typeof prior.session !== 'string' || typeof prior.action !== 'string' || typeof prior.rule_id !== 'string' ||

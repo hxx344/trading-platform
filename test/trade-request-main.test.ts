@@ -252,7 +252,7 @@ test('正式 v0.166.2 接管：原生启动号与未清理、已归档的主命�
   assert.equal(h.ex.startNative(oldStart, SESSION).duplicate, true);
 });
 
-test('过渡表编号列不可读时，原任务、原生、ASTER 划转和 ADL 仍可按原号停发', async t => {
+test('ASTER 可选投影编号列不可读时，原任务、原生、划转和 ADL 仍可按原号停发', async t => {
   const h = createHarness({ nativeSpread: true });
   t.after(() => h.dispose());
   bindAccounts(h.ex);
@@ -345,7 +345,7 @@ test('回执投影列不可读时，保持已知冲突并按原租约停止任�
   const db = h.store.db;
   // Leave one known ID only in the archive. The original business tables remain readable.
   db.prepare('DELETE FROM commands WHERE request_id=?').run(enableId);
-  db.prepare('DELETE FROM trade_request_identities WHERE request_id=?').run(enableId);
+  assert.equal(db.prepare('SELECT kind FROM trade_request_identities WHERE request_id=?').get(enableId)!.kind, 'transfer-enable');
   db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN pair_identity TO missing_projection');
   await assert.rejects(h.ex.setTransferEnabled({ pairId, requestId: enableId, enabled: false }, 'other-login'), { code: 'request_reused' });
   assert.equal(h.ex.transferPairs()[0]!.enabled, true);
@@ -385,23 +385,33 @@ test('回执投影列不可读时，ADL 只允许保持批次金额的显式停�
   assert.deepEqual(h.ex.setAdlConfig({ ...stop, requestId }, SESSION).config, { autoReduce: false, batchNotional: '500' });
 });
 
-test('候选归档摘要不可读取时也拒绝已知的不同任务和会话', async t => {
+test('ASTER 配对投影只有与权威命令完全匹配才可显示详情，孤立投影不占号', async t => {
   const h = createHarness();
   t.after(() => h.dispose());
-  bindAccounts(h.ex);
-  const preview = await h.ex.preview(openIntent(), SESSION);
-  const { job } = h.ex.confirm({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
-  const requestId = randomUUID(), db = h.store.db;
-  db.prepare('INSERT INTO trade_request_receipts(request_id,kind,digest,session,job_id,accepted_at) VALUES (?,?,?,?,?,?)')
-    .run(requestId, 'stop', 'old-fixture', SESSION, randomUUID(), h.clock.now);
-  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN digest TO broken_digest');
-  assert.throws(() => h.ex.requestStop(job.id, requestId, SESSION), { status: 409, code: 'request_reused' });
-  db.prepare('UPDATE trade_request_receipts SET job_id=? WHERE request_id=?').run(job.id, requestId);
-  assert.throws(() => h.ex.requestStop(job.id, requestId, 'other-login'), { status: 409, code: 'request_reused' });
-  assert.deepEqual(await status(h, 'execution', 'stop', requestId, 'other-login'), { state: 'unknown' });
-  assert.deepEqual(await status(h, 'execution', 'acknowledge', requestId), { state: 'unknown' });
-  assert.throws(() => h.ex.requestStop(job.id, requestId, SESSION), { status: 503, code: 'trade_request_unavailable' });
-  assert.equal(h.ex.jobView(job.id).stopRequested, false);
+  const { id: pairId, config: expected } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const requestId = randomUUID(), config = { ...expected, threshold: '20' };
+  h.ex.setTransferConfig({ pairId, requestId, expected, config }, SESSION);
+  const db = h.store.db;
+  const projection = db.prepare('SELECT kind,session,job_id,digest FROM trade_request_receipts WHERE request_id=?').get(requestId)!;
+  for (const field of ['kind', 'session', 'job_id', 'digest']) {
+    const write = db.prepare(`UPDATE trade_request_receipts SET ${field}=? WHERE request_id=?`);
+    write.run('different', requestId);
+    const result = await status(h, 'aster', 'transfer-config', requestId);
+    assert.equal(result.state, 'accepted');
+    if (result.state === 'accepted') assert.deepEqual(result.result, { state: 'unavailable' });
+    write.run(projection[field]!, requestId);
+  }
+  const proven = await status(h, 'aster', 'transfer-config', requestId);
+  assert.equal(proven.state === 'accepted' && proven.result.state, 'available');
+  const orphan = randomUUID();
+  db.prepare(`INSERT INTO trade_request_receipts(request_id,kind,digest,session,job_id,pair_identity)
+    SELECT ?,kind,digest,session,job_id,pair_identity FROM trade_request_receipts WHERE request_id=?`).run(orphan, requestId);
+  assert.deepEqual(await status(h, 'aster', 'transfer-config', orphan), { state: 'unknown' });
+  const fresh = { ...config, threshold: '30' };
+  assert.deepEqual(h.ex.setTransferConfig({ pairId, requestId: orphan, expected: config, config: fresh }, SESSION).config, fresh);
+  const accepted = await status(h, 'aster', 'transfer-config', orphan);
+  assert.equal(accepted.state, 'accepted');
+  if (accepted.state === 'accepted') assert.deepEqual(accepted.result, { state: 'unavailable' });
 });
 
 test('删去旧投影后停发仍落最小凭证，清理和重启后旧号不能停掉后来的重新启用', async t => {
@@ -469,37 +479,4 @@ test('原生旧启动编号只须查占用，原生会话列失效不阻断其�
   assert.equal(h.ex.jobView(job.id).stopRequested, false);
   assert.equal(h.ex.requestStop(job.id, randomUUID(), SESSION).stopRequested, true);
   assert.equal((await h.ex.setTransferEnabled({ pairId, requestId: randomUUID(), enabled: false }, SESSION)).enabled, false);
-});
-
-test('旧候选补迁失败，修复后接管重试并保留现有权威归属与旧拒绝', async t => {
-  const h = createHarness();
-  t.after(() => h.dispose());
-  const requestId = randomUUID(), refusalId = randomUUID(), currentId = randomUUID(), target = randomUUID();
-  const currentTarget = randomUUID();
-  h.ex.close();
-  const db = h.store.db;
-  db.exec('DROP TRIGGER trade_request_archive; DROP TRIGGER trade_request_no_reuse; DROP TABLE trade_request_identities');
-  const old = db.prepare('INSERT INTO trade_request_receipts(request_id,kind,digest,session,job_id,accepted_at,refusal_code) VALUES (?,?,?,?,?,?,?)');
-  old.run(requestId, 'stop', 'candidate', SESSION, target, h.clock.now, null);
-  old.run(refusalId, 'confirm', 'candidate', SESSION, target, h.clock.now, 'preview_invalid');
-  old.run(currentId, 'stop', 'candidate', 'old-login', target, h.clock.now, null);
-  db.prepare('INSERT INTO commands(request_id,kind,digest,session,job_id,accepted_at) VALUES (?,?,?,?,?,?)')
-    .run(currentId, 'stop', 'current', SESSION, currentTarget, h.clock.now);
-  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN digest TO unreadable_digest');
-  assert.equal(h.restart().acquire(), true);
-  assert.equal(db.prepare('SELECT 1 FROM trade_request_identities WHERE request_id=?').get(requestId), undefined);
-  db.exec('ALTER TABLE trade_request_receipts RENAME COLUMN unreadable_digest TO digest');
-  h.ex.close();
-  assert.equal(h.restart().acquire(), true);
-  db.exec('DROP TABLE trade_request_receipts');
-  assert.equal(db.prepare('SELECT 1 FROM trade_request_identities WHERE request_id=?').get(currentId), undefined);
-  const current = await status(h, 'execution', 'stop', currentId);
-  assert.equal(current.state, 'accepted');
-  if (current.state === 'accepted') assert.equal(current.receipt.reference.id, currentTarget);
-  assert.deepEqual(await status(h, 'execution', 'stop', currentId, 'old-login'), { state: 'unknown' });
-  const migrated = await status(h, 'execution', 'stop', requestId);
-  assert.equal(migrated.state, 'accepted');
-  if (migrated.state === 'accepted') assert.equal(migrated.receipt.reference.id, target);
-  assert.deepEqual(await status(h, 'execution', 'confirm', refusalId), { state: 'rejected', code: 'precondition_failed' });
-  assert.throws(() => h.ex.requestStop(randomUUID(), requestId, SESSION), { code: 'request_reused' });
 });

@@ -920,7 +920,7 @@ test('页面按钮与服务端一致：每个阶段页面给出的操作服务�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }));
 
-test('原油和海力士停用不依赖回执读取，保留规则修订和已知编号约束', () => withLive(async ({ rules: firstRun, file, reopen }) => {
+test('原油和海力士停用保留规则修订与权威编号约束', () => withLive(async ({ rules: firstRun, reopen }) => {
   firstRun.create({ config: settings() });
   const { barrels: _barrels, ...base } = settings();
   firstRun.create({ config: { ...base, market: 'hynix', openThreshold: '2.5', closeThreshold: '0.5', notional: '100' } });
@@ -928,13 +928,6 @@ test('原油和海力士停用不依赖回执读取，保留规则修订和已�
   const session = 'current-login', known = randomUUID();
   rows(firstRun).forEach((rule, index) => firstRun.act(rule.id, 'live',
     { revision: rule.revision, confirmLive: true, requestId: index === 0 ? known : randomUUID() }, session));
-  const db = new DatabaseSync(file);
-  try {
-    db.prepare('INSERT INTO rule_trade_requests SELECT * FROM rule_trade_identities WHERE request_id=?').run(known);
-    db.prepare('DELETE FROM rule_trade_identities WHERE request_id=?').run(known);
-    db.exec('ALTER TABLE rule_trade_requests RENAME COLUMN digest TO missing_digest');
-  }
-  finally { db.close(); }
   const rules = reopen();
   for (const rule of rows(rules)) {
     const body = { revision: rule.revision, requestId: randomUUID() };

@@ -864,9 +864,9 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     commandPair(id: string, { identity, switchRequestId }: { identity: string | null; switchRequestId?: string }) {
       const pair = readPair(id);
       if (!pair) return;
-      if (identity?.startsWith('v1:')) {
+      if (identity !== null) {
         if (asterPairCommandIdentity(pair) !== identity) return;
-      } else if ((identity !== null && pair.identity !== identity) || !switchRequestId || pair.switchRequest?.id !== switchRequestId) return;
+      } else if (!switchRequestId || pair.switchRequest?.id !== switchRequestId) return;
       const currentSwitch = pair.switchRequest;
       const phase = !switchRequestId ? undefined : currentSwitch?.id !== switchRequestId ? 'superseded'
         : currentSwitch.checking ? 'checking' : 'applied';

@@ -19,7 +19,7 @@ const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
 const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
 const historyIdentities = new WeakMap();
-// Raw per-field clocks survive local quote copies and stay out of serialized frames.
+// Funding evidence survives local quote copies and stays out of serialized frames.
 const fundingSources = Symbol('fundingSources');
 export const fundingRateSourceAt = quote => quote?.[fundingSources]?.fundingRate ?? null;
 
@@ -122,7 +122,7 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
     bid: null, ask: null, mark: null, last: null, fundingRate: null, fundingIntervalHours: null, nextFundingAt: null,
     receivedAt: now, sourceTime, transport: 'ws',
   };
-  let changed = false, rateUpdated = false;
+  let changed = false, rateUpdated = false, rateConfirmed = false;
   const equity = ranksAsEquity(update);
   const raw = update.equitySourceUs;
   const range = equity && Array.isArray(raw) && raw.length === 2 && raw[0] > 0 && raw[1] >= raw[0] && raw.every(Number.isSafeInteger)
@@ -140,18 +140,23 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
     if (value !== null && (!Number.isFinite(value) || (price && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
     const stamp = price ? `${field}At` : field === 'fundingRate' ? 'fundingAt' : `${field}UpdatedAt`;
     if (!price) {
-      if (field === 'fundingIntervalHours' && update.fundingIntervalFromCatalog && (!rateUpdated || next.fundingIntervalHours != null)) continue;
+      if (field === 'fundingIntervalHours' && update.fundingIntervalFromCatalog) {
+        // Carry a changed directory estimate with a newly accepted rate.
+        if (!rateUpdated || value === null || value === next.fundingIntervalHours) continue;
+        if (next.fundingIntervalHours != null && !previousFunding?.intervalFromCatalog) continue;
+      }
       if (fundingTime < (previousFunding?.[field] ?? next[stamp] ?? -Infinity)) continue;
       if (field === 'fundingRate') {
         // A delayed rate cannot revive a value from before the current interval.
         if (fundingTime < (previousFunding?.fundingIntervalHours ?? next.fundingIntervalHoursUpdatedAt ?? -Infinity)) continue;
         if (fundingSource !== null && fundingSource === previousFunding?.fundingRate && value === next.fundingRate) {
-          rateUpdated = true;
+          rateConfirmed = true;
           continue;
         }
       }
       if (next[fundingSources] === previousFunding) next[fundingSources] = { ...previousFunding };
       next[fundingSources][field] = fundingSource;
+      if (field === 'fundingIntervalHours') next[fundingSources].intervalFromCatalog = update.fundingIntervalFromCatalog === true;
     } else if (equity && equityFields.has(field)) {
       const old = previousEvidence?.[field];
       if (range && old && range[1] < old.fromUs) continue;
@@ -170,9 +175,9 @@ export function mergePerpetualQuote(previous, update, now = Date.now()) {
       record(field, { fromUs: range?.[0] ?? old?.fromUs ?? 0, throughUs: range?.[1] ?? old?.throughUs ?? 0, confirmedFromUs: range?.[0] ?? 0,
         row: range ? row : 0, ambiguous: !range && (old?.ambiguous ?? false) });
     } else if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
-    if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateUpdated) next.fundingRate = null;
+    if (field === 'fundingIntervalHours' && next[field] !== null && value !== next[field] && !rateConfirmed) next.fundingRate = null;
     next[field] = value; next[stamp] = price ? time : fundingStamp; changed = true;
-    if (field === 'fundingRate') rateUpdated = true;
+    if (field === 'fundingRate') rateConfirmed = rateUpdated = true;
   }
   if (!changed) return previous;
   for (const field of ['displayBase', 'contractUnit', 'collateralCurrency']) if (typeof update[field] === 'string') next[field] = update[field];

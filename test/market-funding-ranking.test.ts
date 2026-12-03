@@ -171,7 +171,9 @@ test('同一 market socket 支持旧操作、独立排行和代次恢复，资�
   } finally { unsubscribe?.(); client.close(); service.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-async function replayVenue(t: TestContext, exchange: 'bybit' | 'gate', symbols: string[], rest?: () => unknown) {
+async function replayVenue(t: TestContext, exchange: 'bybit' | 'gate', symbols: string[], {
+  rest, directoryHours = () => 8, discoveryIntervalMs,
+}: { rest?: () => unknown; directoryHours?: () => number; discoveryIntervalMs?: number } = {}) {
   let now = NOW;
   const { sockets, VenueSocket } = venueSockets();
   const fetchImpl = async (url: string) => {
@@ -179,8 +181,8 @@ async function replayVenue(t: TestContext, exchange: 'bybit' | 'gate', symbols: 
     return Response.json(rest());
   };
   const monitor = createMonitorData({ now: () => now, log: quiet, perpetual: {
-    exchanges: [{ id: exchange, name: exchange, kind: 'cex' }], observationIntervalMs: 0,
-    discover: async () => symbols.map(symbol => ({ ...quote(symbol, { exchange }), id: `${exchange}:${symbol}`, fundingIntervalHours: 8 })),
+    exchanges: [{ id: exchange, name: exchange, kind: 'cex' }], observationIntervalMs: 0, discoveryIntervalMs,
+    discover: async () => symbols.map(symbol => ({ ...quote(symbol, { exchange }), id: `${exchange}:${symbol}`, fundingIntervalHours: directoryHours() })),
     subscriptions: (_exchange, markets) => [{
       url: 'wss://venue.invalid/', markets,
       ...(rest ? { snapshot: options => fetchBookSnapshots(exchange, markets, options) } : {}),
@@ -195,20 +197,20 @@ async function replayVenue(t: TestContext, exchange: 'bybit' | 'gate', symbols: 
   }, new AbortController().signal);
   await waitFor(() => sockets.at(-1)?.readyState === 1);
   return {
-    legacy, rank: () => rankFunding(monitor.fundingFeed.read(), now),
+    legacy, sockets, rank: () => rankFunding(monitor.fundingFeed.read(), now),
     advance: (at: number) => { now = at; },
     receive: (data: unknown, at = now) => { now = at; sockets.at(-1)!.emit('message', data); },
   };
 }
 
-function bybitPacket(type: 'snapshot' | 'delta', ts: number, fields: Record<string, unknown>) {
-  return { topic: 'tickers.AUSDT', type, ts, data: { symbol: 'AUSDT', ...fields } };
+function bybitPacket(type: 'snapshot' | 'delta', ts: number, fields: Record<string, unknown>, symbol = 'AUSDT') {
+  return { topic: `tickers.${symbol}`, type, ts, data: { symbol, ...fields } };
 }
 
 test('Bybit 首次缺周期走目录，WS 增量及 REST 缺字段均保留已确认的结算周期', async t => {
-  const replay = await replayVenue(t, 'bybit', ['AUSDT'], () => ({
+  const replay = await replayVenue(t, 'bybit', ['AUSDT'], { rest: () => ({
     time: NOW + 3_000, result: { list: [{ symbol: 'AUSDT', fundingRate: '0.0003' }] },
-  }));
+  }) });
   replay.receive(bybitPacket('snapshot', NOW, { fundingRate: '0.0001' }));
   assert.equal(replay.rank().rows[0]?.intervalHours, 8);
   replay.receive(bybitPacket('snapshot', NOW + 1_000, { fundingIntervalHour: '1', fundingRate: '0.0001' }), NOW + 1_000);
@@ -224,6 +226,32 @@ test('Bybit 首次缺周期走目录，WS 增量及 REST 缺字段均保留已�
   assert.deepEqual(replay.rank().rows, []);
   replay.receive(bybitPacket('delta', NOW + 5_000, { fundingRate: '0.0004' }), NOW + 5_000);
   assert.deepEqual(replay.rank().rows.map(row => [row.intervalHours, row.rate8h]), [[4, 0.0008]]);
+});
+
+test('Bybit 目录换代后以新费率采用新兜底周期，保留 ticker 明确确认的同值周期', async t => {
+  let directoryHours = 8;
+  const replay = await replayVenue(t, 'bybit', ['AUSDT', 'BUSDT'], { directoryHours: () => directoryHours, discoveryIntervalMs: 25 });
+  for (const symbol of ['AUSDT', 'BUSDT']) replay.receive(bybitPacket('snapshot', NOW, { fundingRate: '0.0001' }, symbol));
+  replay.receive(bybitPacket('delta', NOW + 1, { fundingIntervalHour: '8' }, 'BUSDT'), NOW + 1);
+  assert.deepEqual(replay.rank().rows.map(row => [row.symbol, row.intervalHours]), [['AUSDT', 8], ['BUSDT', 8]]);
+
+  const original = replay.sockets[0]!;
+  directoryHours = 1;
+  replay.advance(NOW + 2_000);
+  await waitFor(() => replay.sockets.length === 2 && replay.sockets[1]?.readyState === 1);
+  assert.equal(original.readyState, 3);
+  original.emit('message', bybitPacket('delta', NOW + 1_900, { fundingRate: '0.009' }));
+  replay.receive(bybitPacket('delta', NOW - 1, { fundingRate: '0.003' }));
+  replay.receive(bybitPacket('delta', NOW, { fundingRate: '0.0001' }));
+  assert.deepEqual(replay.rank().rows, []);
+  assert.equal(replay.legacy.get('AUSDT')?.fundingIntervalHours, 8, '同源重放不能让旧费率配上新周期');
+  assert.equal(replay.legacy.get('AUSDT')?.fundingAt, NOW);
+
+  for (const symbol of ['AUSDT', 'BUSDT']) replay.receive(bybitPacket('delta', NOW + 2_000, { fundingRate: '0.0002' }, symbol));
+  assert.deepEqual(replay.rank().rows.map(row => [row.symbol, row.intervalHours, row.rate8h, row.sourceAt]),
+    [['AUSDT', 1, 0.0016, NOW + 2_000], ['BUSDT', 8, 0.0002, NOW + 2_000]]);
+  assert.equal(replay.legacy.get('AUSDT')?.fundingIntervalHoursUpdatedAt, NOW + 2_000);
+  assert.equal(replay.legacy.get('BUSDT')?.fundingIntervalHoursUpdatedAt, NOW + 1);
 });
 
 test('Gate 资金费采用每条 ticker 的毫秒或微秒时刻，过期行不会被新封包续期', async t => {

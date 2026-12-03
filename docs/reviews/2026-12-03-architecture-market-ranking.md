@@ -40,3 +40,12 @@
 排行给共享归一化函数传入完整采集报价。`src/vendor/perpetual-spreads.ts` 的签名与 `v0.164.0` 一致，移除了原改动中仅由该签名造成的 executor 指纹差异。
 
 本轮在 Windows 上通过 `pnpm check`、`pnpm build:web`、行情与旧 IPC 的 40 项相关检查，以及 CI 复用逻辑和页面读资源的 12 项检查。三条采集回归在修复前均失败。Edge 以延迟应答分别复验网络恢复和切回前台，确认旧行保持快照标记，新应答到达后显示新行并恢复实时，未见 CSP 或页面脚本错误。Ubuntu 实际 systemd 验收留给中央集成 CI。
+
+## 增量复核后的修复
+
+增量以 `4f9688d` 为父提交。**R2，待独立复核。** 范围为共享报价的周期来源与 CI 路径筛选，模块回退仍使用 `v0.164.0`。
+
+- P1 · `src/vendor/perpetual-stream.mjs`。Bybit 目录从 8 小时刷新为 1 小时，保留的旧报价仍以 8 小时处理新连接里未带周期的费率。报价内部保留周期来源。新目录周期可以随新接纳的费率更新目录兜底，ticker 明确确认过的周期继续由 ticker 更新。旧连接、迟到帧和同源同值重放均不能把旧费率配上新周期。
+- P2 · `.github/workflows/ci.yml`。将 `src/vendor/perpetual-stream.mjs` 纳入 `platform-systemd` 路径筛选。Windows 按仓库打包脚本对比父提交与本次运行时代码，market 和 executor 摘要变化，control 与 dex 摘要一致。
+
+真实采集器替身触发目录换代和 WS 重建。费率均为 0.0002 时，目录来源的合约折为 8 小时 0.0016，ticker 已明确 8 小时周期的合约仍为 0.0002。新增用例在父提交复现，修复后通过。Windows 上 `pnpm check` 和行情、旧 IPC、共享保序的 39 项测试通过。实际 systemd 验收待中央集成 CI。

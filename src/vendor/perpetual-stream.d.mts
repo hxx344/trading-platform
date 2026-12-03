@@ -36,7 +36,7 @@ export interface PerpetualDelta extends Omit<PerpetualSnapshot, 'quotes'> { type
 export type PerpetualUpdate = Partial<PerpetualQuote> & {
   exchange: string; symbol: string; base: string; quoteCurrency: string;
   equitySourceUs?: [number, number] | null;
-  /** Directory evidence may initialize a missing interval when the rate is accepted. */
+  /** A directory estimate may fill or update an estimated interval with an accepted rate. */
   fundingIntervalFromCatalog?: true;
 };
 /** A contract from a venue's directory (discoverMarkets). */

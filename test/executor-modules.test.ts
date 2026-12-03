@@ -13,7 +13,7 @@ import { UNWIND_DB_FILE, commandDigest, openUnwindStore } from '../src/aster/unw
 import { createControl } from '../src/control/main.ts';
 import { DATABASE_FILES } from '../src/data-dir.ts';
 import { createVarLighterModule } from '../src/dex/modules.ts';
-import { DEX_COMMAND_PATH, dexCommandId } from '../src/dex/trade-commands.ts';
+import { DEX_COMMAND_PATH } from '../src/dex/trade-commands.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import { tokenDigest, type DexTokenPush } from '../src/dex/protocol.ts';
 import type { DexPageRequest } from '../src/dex/ipc.ts';
@@ -43,6 +43,7 @@ import { executorSessionId } from '../src/sessions.ts';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath, type TradeRequestStatus } from '../src/trade-request.ts';
 import { openStore } from '../src/store.ts';
 import type { ShellView } from '../src/shell-view.ts';
+import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import { createHarness } from './harness.ts';
 import { fakeVarScreener } from './var-screener-fake.ts';
 
@@ -905,7 +906,7 @@ test('生产回执：control 经执行器到 DEX，独立域按原登录会话�
     TRADE_REQUEST_STATUS_PATH + '?' + new URLSearchParams({ domain, operation, requestId });
 
   const input = { revision: 0, global: { paused: true } };
-  const dexId = dexCommandId('settings', 'stop', randomUUID(), input);
+  const dexId = dexCommandFixtureId('settings', input);
   const command = { requestId: dexId, input };
   const dexStatus = statusPath('dex', 'settings', dexId);
   const uncertain = await post('/api/varlighter/' + DEX_COMMAND_PATH + 'settings', command);

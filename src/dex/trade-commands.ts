@@ -1,5 +1,3 @@
-import { sha256 } from 'ethers/crypto';
-import { encodeBase64 } from 'ethers/utils';
 import { UUID } from '../contracts.ts';
 import { TRADE_REQUEST_VERSION, tradeRequestResolution, type TradeRequestStatus } from '../trade-request.ts';
 
@@ -47,15 +45,10 @@ export function canonicalJson(value: unknown, depth = 0): string {
   return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key], depth + 1)}`).join(',')}}`;
 }
 
-export function dexCommandFingerprintSuffix(hex: string): string {
-  return '.' + encodeBase64(`0x${hex}`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-export function dexCommandId(operation: DexOperation, intent: DexCommandIntent, nonce: string, input: Record<string, unknown>): string {
+export function formatDexCommandId(operation: DexOperation, intent: DexCommandIntent, nonce: string, fingerprint: string): string {
   if (nonce.length !== UUID_LENGTH || !UUID.test(nonce)) throw new Error('DEX 交易请求随机编号无效');
-  // The same SHA-256 implementation also works on plain HTTP without SubtleCrypto.
-  const hex = sha256(new TextEncoder().encode(canonicalJson(input))).slice(2);
-  return commandIdPrefix(operation, intent) + nonce.toLowerCase() + dexCommandFingerprintSuffix(hex);
+  if (fingerprint.length !== FINGERPRINT_LENGTH || !FINGERPRINT.test(fingerprint)) throw new Error('DEX 交易请求指纹无效');
+  return `${commandIdPrefix(operation, intent)}${nonce.toLowerCase()}.${fingerprint}`;
 }
 
 export function isDexCommandId(value: unknown, operation: DexOperation, intent?: DexCommandIntent): value is string {

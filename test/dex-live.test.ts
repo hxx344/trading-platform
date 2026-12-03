@@ -4,14 +4,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
-import { dexCommandId } from '../src/dex/trade-commands.ts';
+import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
@@ -1103,8 +1102,8 @@ test('带号手动平仓先保存平仓意图和回执，写入失败不发单�
   await h.open(live, NVDA);
   const { id } = h.position(live);
   const session = 's'.repeat(43), input = { id };
-  const failedId = dexCommandId('live-close', 'write', randomUUID(), input);
-  const acceptedId = dexCommandId('live-close', 'write', randomUUID(), input);
+  const failedId = dexCommandFixtureId('live-close', input);
+  const acceptedId = dexCommandFixtureId('live-close', input);
   const store = h.store;
   const denied = createDexCommandStore({ ...store, setState(key, value, at) {
     store.setState(key, value, at);

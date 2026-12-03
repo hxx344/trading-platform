@@ -13,7 +13,7 @@ import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
-import { dexCommandId } from '../src/dex/trade-commands.ts';
+import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
 import { dexHttp } from '../src/dex/http.ts';
@@ -144,7 +144,7 @@ test('测速受理和运行起点一起持久化，发送前崩溃也能查到�
     await idle; db.close(); store.close(); rmSync(dir, { recursive: true, force: true });
   });
   const input = { venue: 'lighter', symbol: 'NVDA', confirmed: true, count: 1 };
-  const subject = 's'.repeat(43), requestId = dexCommandId('order-bench-start', 'write', '33111111-eeee-4333-9444-555555555555', input);
+  const subject = 's'.repeat(43), requestId = dexCommandFixtureId('order-bench-start', input, '33111111-eeee-4333-9444-555555555555');
   const first = await createDexCommandStore(store, () => T0).submit('order-bench-start', { requestId, input }, subject, async (body, commit) => ({
     status: 200, body: bencher.start(body, commit),
   }), () => undefined);
@@ -1219,7 +1219,7 @@ for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`
     await probe1Entered;
 
     const subject = 's'.repeat(43), stopInput = { runId: started.active!.id };
-    const stopId = dexCommandId('order-bench-stop', 'stop', randomUUID(), stopInput), stopKey = dexCommandKey(stopId);
+    const stopId = dexCommandFixtureId('order-bench-stop', stopInput), stopKey = dexCommandKey(stopId);
     let failing = true;
     const commands = createDexCommandStore({ ...store,
       state(key) {

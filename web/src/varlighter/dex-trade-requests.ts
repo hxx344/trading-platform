@@ -1,4 +1,6 @@
-import { DEX_COMMAND_PATH, dexCommandId, isDexCommandId, isDexOperation, isDexTradeStatus, isPureDexReduction, type DexOperation } from '../../../src/dex/trade-commands.ts';
+import { sha256 } from 'ethers/crypto';
+import { encodeBase64 } from 'ethers/utils';
+import { DEX_COMMAND_PATH, canonicalJson, formatDexCommandId, isDexCommandId, isDexOperation, isDexTradeStatus, isPureDexReduction, type DexOperation } from '../../../src/dex/trade-commands.ts';
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
 import { newRequestId } from '../request-ids.ts';
@@ -63,7 +65,11 @@ export function createPendingDexCommands(getStorage: () => Storage, makeNonce = 
       const target = targetOf(operation, input).slice(0, 300);
       const existing = current.items.find(item => item.operation === operation && item.target === target);
       if (existing) throw new ApiError(`已有待核对请求 ${existing.requestId}，请先查询原编号`, 409);
-      const pending = { operation, target, requestId: dexCommandId(operation, canStop ? 'stop' : 'write', makeNonce(), input) };
+      // Plain HTTP does not expose SubtleCrypto.
+      const digest = sha256(new TextEncoder().encode(canonicalJson(input)));
+      const fingerprint = encodeBase64(digest).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const requestId = formatDexCommandId(operation, canStop ? 'stop' : 'write', makeNonce(), fingerprint);
+      const pending = { operation, target, requestId };
       const submission = { ...pending, input };
       const sending = { ...pending, sending: true };
       if (current.storage === 'ready') {

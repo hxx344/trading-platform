@@ -14,7 +14,7 @@ import { createDexClient, pageTimeoutMs } from '../src/dex/ipc.ts';
 import { startDex } from '../src/dex/main.ts';
 import { createVarLighterModule } from '../src/dex/modules.ts';
 import { createDexServer } from '../src/dex/server.ts';
-import { DEX_COMMAND_PATH, DEX_COMMAND_STATUS, dexCommandId, isPureDexReduction, type DexOperation } from '../src/dex/trade-commands.ts';
+import { DEX_COMMAND_PATH, DEX_COMMAND_STATUS } from '../src/dex/trade-commands.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
@@ -24,14 +24,12 @@ import { DEFAULT_LIVE_SETTINGS, LIVE_SETTINGS_KEY, type LiveSettings } from '../
 import { openVarLighterStore, SETTINGS_KEY, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import type { Settings } from '../src/varlighter/views.ts';
+import { dexCommandFixtureId as commandId } from './dex-command-fixture.ts';
 import { createHarness } from './harness.ts';
 
 const socketIn = (dir: string, name: string) => process.platform === 'win32'
   ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`);
 const offline = { fetchImpl: (async () => { throw new Error('不接外网'); }) as typeof fetch, connect: () => { throw new Error('不接外网'); } };
-
-const commandId = (operation: DexOperation, input: Record<string, unknown>) =>
-  dexCommandId(operation, isPureDexReduction(operation, input) ? 'stop' : 'write', randomUUID(), input);
 
 test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知，写后按号核对且重启不重做', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-dex-trade-'));

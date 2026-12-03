@@ -4,7 +4,7 @@ import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION, tradeRequestResolut
 } from '../trade-request.ts';
 import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
-import { DEX_COMMANDS, canonicalJson, dexCommandFingerprintSuffix, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
+import { DEX_COMMANDS, canonicalJson, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
 
 interface CommandIdentity {
   subject: string;
@@ -133,16 +133,16 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       if (!isDexCommandId(requestId, operation, pureStop ? 'stop' : 'write')) {
         return refused(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号的停发范围与提交参数不符，请核对原操作');
       }
-      let fingerprint: string;
-      try { fingerprint = digest(canonicalJson(input)); }
+      let fingerprint: Buffer;
+      try { fingerprint = createHash('sha256').update(canonicalJson(input)).digest(); }
       catch { return refused(400, 'invalid_body', '交易参数格式无效'); }
 
-      if (!requestId.endsWith(dexCommandFingerprintSuffix(fingerprint))) {
+      if (!requestId.endsWith(`.${fingerprint.toString('base64url')}`)) {
         return refused(409, TRADE_REQUEST_CONFLICT_CODE, '请求编号的参数指纹与提交内容不符，请核对原操作');
       }
 
       const primary = dexCommandKey(requestId);
-      const row: CommandRow = { subject: digest(session), operation, fingerprint };
+      const row: CommandRow = { subject: digest(session), operation, fingerprint: fingerprint.toString('hex') };
       const save = () => store.setState(primary, row, now());
       const reply = (resolution: TradeRequestResolution): DexPageAnswer => ({ status: 200, body: dexTradeStatus(operation, requestId, resolution) });
       const existingReply = (prior: Exclude<Lookup, null>): DexPageAnswer => {

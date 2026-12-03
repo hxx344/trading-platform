@@ -1112,7 +1112,7 @@ test('HTTP 鉴权、只读令牌隔离、幂等重放与敏感地址脱敏', asy
     assert.equal(wrongPause.status, 404);
 
     // Pause and cancel real task.
-    const pauseOk = await post(`/api/aster/unwind/${startData.task.id}/pause`, { requestId: randomUUID() });
+    const pauseOk = await post(`/api/aster/unwind/${startData.task.id}/PAUSE`, { requestId: randomUUID() });
     assert.equal(pauseOk.status, 200);
     const cancelOk = await post(`/api/aster/unwind/${startData.task.id}/cancel`, { requestId: randomUUID() });
     assert.equal(cancelOk.status, 200);

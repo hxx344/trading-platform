@@ -579,6 +579,87 @@ test('HTTP v1：ASTER 回执只认原会话、动作与配对，旧开关重放�
   assert.deepEqual(afterChange.result, { state: 'unavailable' });
 }));
 
+test('HTTP v1：划转和 ADL 停发核对原配对版本，同编号同尾号的替换账户不能被旧操作停用', () => withServer(async (base, cookie, h) => {
+  const { id: pairId, mainAccountId, long } = SIM_TRANSFER_PAIR;
+  const old = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  assert.match(old.pairVersion ?? '', /^[0-9a-f]{64}$/);
+  const transfer = `/api/transfer-pairs/${pairId}`;
+  const adl = `/api/adl/pairs/${pairId}/config` as const;
+  const disable = tradeRequestWritePath(`/api/transfer-pairs/${pairId}/disable`);
+  const stopAdl = tradeRequestWritePath(adl);
+  const batchNotional = '500';
+  const switchOn = () => post(base, transfer + '/enable', { requestId: randomUUID() }, { cookie });
+  const adlOn = () => post(base, adl, { requestId: randomUUID(), autoReduce: true, batchNotional }, { cookie });
+  const errorCode = async (answer: Response) => [answer.status, (await jsonAs<{ code: string }>(answer)).code];
+  assert.equal((await switchOn()).status, 200);
+  assert.equal((await adlOn()).status, 200);
+  const firstSwitch = { requestId: randomUUID(), expectedPair: old.pairVersion };
+  const firstAdl = { requestId: randomUUID(), expectedPair: old.pairVersion, stopOnly: true, autoReduce: false, batchNotional };
+  assert.equal((await post(base, stopAdl, firstAdl, { cookie })).status, 200);
+  assert.equal((await post(base, disable, firstSwitch, { cookie })).status, 200);
+
+  const replacement = `0x${'d'.repeat(36)}${long.slice(-4)}`;
+  h.aster.openSubAccount(mainAccountId, replacement, { available: '600' });
+  h.asterTrading.openAccount(replacement);
+  const current = h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: replacement });
+  assert.deepEqual([current.mainAccountId, current.long, current.short], [old.mainAccountId, old.long, old.short]);
+  assert.notEqual(current.pairVersion, old.pairVersion);
+  assert.doesNotMatch(JSON.stringify(current), new RegExp(replacement));
+  assert.equal((await switchOn()).status, 200);
+  assert.equal((await adlOn()).status, 200);
+
+  for (const [operation, path, body] of [['transfer-switch', disable, firstSwitch], ['adl-config', stopAdl, firstAdl]] as const) {
+    assert.deepEqual(await errorCode(await post(base, path, body, { cookie })), [503, 'trade_request_result_unavailable']);
+    const original = await jsonAs<{ state: string; result: unknown }>(await requestStatus(base, 'aster', operation, body.requestId, cookie));
+    assert.deepEqual([original.state, original.result], ['accepted', { state: 'unavailable' }]);
+    const requestId = randomUUID();
+    assert.deepEqual(await errorCode(await post(base, path, { ...body, requestId }, { cookie })), [409, 'pair_changed']);
+    assert.equal((await jsonAs<{ state: string }>(await requestStatus(base, 'aster', operation, requestId, cookie))).state, 'unknown');
+    assert.equal((await post(base, path, { ...body, requestId: randomUUID(), expectedPair: undefined }, { cookie })).status, 400);
+  }
+  assert.equal(h.ex.transferPairs()[0]!.enabled, true);
+  assert.deepEqual(h.ex.adlPairs()[0]!.config, { autoReduce: true, batchNotional });
+  assert.equal(h.ex.adlPairs()[0]!.pairVersion, current.pairVersion);
+  assert.equal((await post(base, stopAdl, { ...firstAdl, requestId: randomUUID(), expectedPair: current.pairVersion }, { cookie })).status, 200);
+  assert.deepEqual(h.ex.adlPairs()[0]!.config, { autoReduce: false, batchNotional });
+  assert.equal((await post(base, disable, { ...firstSwitch, requestId: randomUUID(), expectedPair: current.pairVersion }, { cookie })).status, 200);
+  assert.equal(h.ex.transferPairs()[0]!.enabled, false);
+}));
+
+test('HTTP v1：ASTER 过期划转参数持久拒绝原号，载入新值后可用新号修改', () => withServer(async (base, cookie, h) => {
+  const { id: pairId, pairVersion: expectedPair, config: expected } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const legacy = `/api/transfer-pairs/${pairId}/config` as const;
+  const path = tradeRequestWritePath(legacy);
+  const latest = { ...expected, threshold: '20' };
+  const body = { ...expected, threshold: '30', requestId: randomUUID(), expected, expectedPair };
+  assert.equal((await post(base, path, { ...body, expectedPair: undefined }, { cookie })).status, 400);
+  assert.equal((await post(base, legacy, { ...latest, requestId: randomUUID(), expected }, { cookie })).status, 200);
+  const refused = await post(base, path, body, { cookie });
+  assert.deepEqual([refused.status, (await jsonAs<{ code: string }>(refused)).code], [409, 'config_changed']);
+  const status = (id: string, subject = cookie) => requestStatus(base, 'aster', 'transfer-config', id, subject);
+  const verdict = { version: 1, domain: 'aster', operation: 'transfer-config', requestId: body.requestId, state: 'rejected', code: 'precondition_failed' };
+  assert.deepEqual(await (await status(body.requestId)).json(), verdict);
+  assert.equal((await jsonAs<{ state: string }>(await status(body.requestId, await login(base)))).state, 'unknown');
+  assert.equal(h.store.db.prepare('SELECT 1 FROM commands WHERE request_id=?').get(body.requestId), undefined);
+  assert.deepEqual(h.ex.transferPairs()[0]!.config, latest);
+  const conflict = await post(base, path, { ...body, expected: latest }, { cookie });
+  assert.deepEqual([conflict.status, (await jsonAs<{ code: string }>(conflict)).code], [409, 'request_reused']);
+
+  const legacyId = randomUUID();
+  assert.equal((await post(base, legacy, { ...body, requestId: legacyId, expectedPair: undefined }, { cookie })).status, 409);
+  assert.equal((await jsonAs<{ state: string }>(await status(legacyId))).state, 'unknown');
+  const reloaded = { ...body, requestId: randomUUID(), expected: latest };
+  assert.equal((await post(base, path, reloaded, { cookie })).status, 200);
+  assert.equal((await jsonAs<{ state: string }>(await status(reloaded.requestId))).state, 'accepted');
+  assert.equal(h.ex.transferPairs()[0]!.config.threshold, '30');
+  h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: `0x${'d'.repeat(40)}` });
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const original = await jsonAs<{ state: string; result: unknown }>(await status(reloaded.requestId));
+  assert.deepEqual([original.state, original.result], ['accepted', { state: 'unavailable' }]);
+  assert.equal((await post(base, path, reloaded, { cookie })).status, 503);
+  assert.deepEqual(await (await status(body.requestId)).json(), verdict);
+}));
+
 test('HTTP v1：两腿及四腿确认的明确预览拒绝可按原号核对，跨会话和错误操作不可见', () => withServer(async (base, cookie, h) => {
   for (const [operation, path] of [['confirm', '/api/confirm'], ['confirm-four-leg', '/api/four-leg/confirm']] as const) {
     const body = { previewId: randomUUID(), requestId: randomUUID(), confirmLive: true };

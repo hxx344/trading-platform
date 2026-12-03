@@ -47,24 +47,28 @@ function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => voi
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const toggle = async (enable: boolean) => {
+    const expectedPair = pair.pairVersion;
+    if (!enable && !expectedPair) { setFailure('当前配对版本缺失，请刷新后再停用。'); return; }
     setBusy(true); setFailure(null);
     try {
       const action = enable ? 'enable' : 'disable';
       const answer = await tradeRequests.submit({ slot: `transfer-switch:${pair.id}:${action}`, label: enable ? '启用 ASTER 配对' : '停用 ASTER 配对', domain: 'aster', operation: 'transfer-switch' }, async requestId => {
-        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId }, { timeoutMs: 60_000 });
-        if (result?.id !== pair.id) throw new Error('应答缺少原配对编号');
+        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId, ...(!enable ? { expectedPair } : {}) }, { timeoutMs: 60_000 });
+        if (result?.id !== pair.id || (!enable && result.pairVersion !== expectedPair)) throw new Error('应答无法确认原配对');
         return result;
       }, {
         continueTransferCheck: enable, allowUnstoredStop: !enable,
         replacePending: enable ? undefined : original => confirmPendingStop(dialog, original, async () => {
           const current = (await api<ServiceState>('/api/state?jobs=0')).transfers.pairs.find(item => item.id === pair.id);
-          return current?.enabled === true && current.mainAccountId === pair.mainAccountId && current.long === pair.long && current.short === pair.short;
+          return current?.enabled === true && current.pairVersion === expectedPair;
         }),
       });
+      if (!dialog.isAlive()) return;
       if (answer.state === 'recovered') setFailure(tradeAcceptanceText(answer.acceptance));
       onChanged();
-    } catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
+    } catch (error) {
+      if (dialog.isAlive()) setFailure(error instanceof Error ? error.message : String(error));
+    } finally { if (dialog.isAlive()) setBusy(false); }
   };
   const cooling = pair.cooldownUntil > Date.now();
   return <section className="panel pair-status-panel" aria-label="配对组运行状态" data-pair-row={pair.id}>
@@ -209,7 +213,7 @@ export function PairsWorkspace({ state, pairId, stale, onChanged, onExpired }: {
     {stale ? <p className="message" role="status">页面数据未能刷新，下面的数字停留在上次读取，不代表当前。</p> : null}
     {!pairs.length ? <StatePanel kind="empty" title="还没有配对" detail={<>在「<a href="#/settings">设置</a>」页从工作台导入配对后，这里显示每个配对的余额、持仓与 ADL 处理。</>} />
       : !pair || !id ? <StatePanel kind="empty" title="没有这个配对" detail="它可能已被删除；从右上角选择一个配对。" /> : <>
-        <StatusPanel key={pair.id} pair={pair} onChanged={onChanged} />
+        <StatusPanel key={`${pair.id}:${pair.pairVersion ?? ''}`} pair={pair} onChanged={onChanged} />
         <div className="pair-layout">
           <div className="pair-main">
             <PairAccountPositions side="long" view={positions?.long ?? null} refreshMs={state.positions.refreshMs} maxAgeMs={state.positions.maxAgeMs} stale={stale} />

@@ -12,7 +12,7 @@ import {
   type PageCursor, type PairSide, type TransferBalance, type TransferConfig, type TransferPairInput, type TransferReceipt,
 } from './contracts.ts';
 import { VenueError, parseTransferAck, type TransferAck, type TransferConnector } from './connector.ts';
-import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
+import { applyStopCommand, commandDigest, recordCommand, recordCommandRefusal, replayedCommand } from './legs/command-receipts.ts';
 
 /**
  * prepared: persisted, transport not called. sending: transport may have been called.
@@ -48,6 +48,8 @@ export interface PairRecord extends TransferPairInput {
   switchRequest?: { id: string; checking: boolean };
   /** Hash of the pair id and its three accounts; a transfer settles against the identity it was sent under. */
   identity: string;
+  /** Adds an opaque account-binding version to browser commands. */
+  versionNonce?: string;
   createdAt: number;
   cooldownUntil: number;
   nextCheckAt: number;
@@ -161,6 +163,15 @@ const why = (error: unknown): string => error instanceof Error ? error.message.s
 const maskId = (id: string): string => `***${id.slice(-4)}`;
 const fingerprint = ({ id, mainAccountId, long, short }: Pick<TransferPairInput, 'id' | 'mainAccountId' | 'long' | 'short'>): string =>
   createHash('sha256').update(JSON.stringify({ pair: id, main: mainAccountId, long, short })).digest('hex');
+const PAIR_VERSION = /^[0-9a-f]{64}$/;
+export function asterPairVersion(pair: PairRecord): string | null {
+  return typeof pair.identity === 'string' && typeof pair.versionNonce === 'string' && UUID.test(pair.versionNonce)
+    ? commandDigest(['aster-pair/v1', pair.identity, pair.versionNonce]) : null;
+}
+export function expectedAsterPair(value: unknown): string | undefined {
+  return value === undefined ? undefined : text(value, '配对版本', PAIR_VERSION);
+}
+
 const isCandidate = (row: TransferReceipt, role: Role, amount: string): boolean =>
   row.asset === TRANSFER_ASSET && row.type === 'transfer' && row.direction === (role === 'source' ? 'out' : 'in') && cmp(row.amount, amount) === 0;
 const sameSet = (left: Set<string>, right: Set<string>): boolean => left.size === right.size && [...left].every(item => right.has(item));
@@ -300,6 +311,11 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
   }
   /** Runs inside the lease transaction of a takeover. */
   function recover(): void {
+    for (const pair of listPairs().pairs) {
+      if (typeof pair.identity !== 'string' || asterPairVersion(pair)) continue;
+      pair.versionNonce = randomUUID();
+      savePair(pair);
+    }
     for (const { transfer } of unsettled()) {
       if (!transfer) continue;
       interrupt(transfer, '恢复');
@@ -663,7 +679,8 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     try { current = open ? transferView(JSON.parse(open.json) as Transfer) : null; } catch { /* an unreadable row shows through blocked */ }
     const balance = (value: TransferBalance) => ({ available: value.available, equity: value.equity, maxWithdraw: value.maxWithdraw, receivedAt: value.receivedAt });
     return {
-      id: pair.id, mainAccountId: maskId(pair.mainAccountId), long: maskId(pair.long), short: maskId(pair.short), config: pair.config, enabled: pair.enabled,
+      id: pair.id, pairVersion: asterPairVersion(pair), mainAccountId: maskId(pair.mainAccountId), long: maskId(pair.long), short: maskId(pair.short),
+      config: pair.config, enabled: pair.enabled,
       cooldownUntil: pair.cooldownUntil, nextCheckAt: pair.nextCheckAt, balances: pair.balances ? { long: balance(pair.balances.long), short: balance(pair.balances.short) } : null,
       blocked: pair.enabled ? blockedBy(pair) : null, note: pair.note, noteIdle: pair.note !== null && pair.noteIdle === true, current,
       // The shown balances were read after the last settled transfer on these accounts, so they still describe the margin now.
@@ -683,13 +700,16 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
       }
       const existing = readPair(parsed.id);
       if (!existing) {
-        const pair: PairRecord = { ...parsed, enabled: false, identity, createdAt: now(), cooldownUntil: 0, nextCheckAt: 0, usedReceipts: [], balances: null, note: null };
+        const pair: PairRecord = { ...parsed, enabled: false, identity, versionNonce: randomUUID(), createdAt: now(), cooldownUntil: 0, nextCheckAt: 0, usedReceipts: [], balances: null, note: null };
         db.prepare('INSERT INTO transfer_pairs(id, enabled, version, updated_at, json) VALUES (?, 0, 1, ?, ?)').run(pair.id, now(), JSON.stringify(pair));
       } else {
         const changed = existing.identity !== identity;
         const reason = changed ? busy?.(parsed.id) ?? null : null;
         if (reason) reject('adl_incident_open', reason, 409);
-        if (changed) delete existing.switchRequest;
+        if (changed) {
+          delete existing.switchRequest;
+          existing.versionNonce = randomUUID();
+        } else if (!asterPairVersion(existing)) existing.versionNonce = randomUUID();
         Object.assign(existing, parsed, { identity }, changed ? { enabled: false, balances: null, note: '配对账户已更换，已停用；核对后重新启用', noteIdle: false } : {});
         savePair(existing);
       }
@@ -700,22 +720,31 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
 
   /** Durable, idempotent switch; a replayed request never undoes a later one. Enabling first proves both sub-accounts belong to the main account. */
   async function setEnabled(input: unknown, session: string): Promise<ReturnType<typeof pairView>> {
-    const raw = exactKeys(input, ['pairId', 'enabled', 'requestId']);
+    const raw = exactKeys(input, ['pairId', 'enabled', 'requestId'], ['expectedPair']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId, enabled = raw.enabled;
     if (typeof enabled !== 'boolean') return reject('invalid_value', '启用标记无效');
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
-    const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled });
+    const expectedPair = expectedAsterPair(raw.expectedPair);
+    const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled, expectedPair });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
     if (!enabled) {
+      const requireTarget = (replaying: boolean) => {
+        const current = requirePair(pairId);
+        if (expectedPair !== undefined && asterPairVersion(current) !== expectedPair) {
+          if (replaying) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
+          reject('pair_changed', '配对账户已变化，请刷新后再停用', 409);
+        }
+        return current;
+      };
       // The original switchRequest binds status to this pair until the switch changes.
       return applyStopCommand(db, write, command, () => {
-        const current = requirePair(pairId);
+        const current = requireTarget(false);
         current.switchRequest = { id: requestId, checking: false };
         current.enabled = false;
         event(null, 'transfer-pair-switched', { pair: pairId, enabled, requestId });
         savePair(current);
         return pairView(current);
-      }, () => pairView(requirePair(pairId)));
+      }, () => pairView(requireTarget(true)));
     }
     // Reserve the request before awaiting the venue. A retry of a superseded enable must not start a new enable,
     // including after a restart. The current pending request may retry its checks if the first read failed.
@@ -756,18 +785,30 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
    * round. A transfer already sent is not affected, and the switch stays as it is.
    */
   function setConfig(input: unknown, session: string): ReturnType<typeof pairView> {
-    const raw = exactKeys(input, ['pairId', 'requestId', 'expected', 'config']);
+    const raw = exactKeys(input, ['pairId', 'requestId', 'expected', 'config'], ['expectedPair']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseTransferConfig(raw.config, { strict: true });
     const expected = canonicalConfig(exactKeys(raw.expected, TRANSFER_CONFIG_KEYS));
-    const kind = 'transfer-config', payload = commandDigest({ kind, pairId, expected, config });
-    return write(() => {
-      if (replayedCommand(db, requestId, kind, payload, session)) return pairView(requirePair(pairId));
+    const expectedPair = expectedAsterPair(raw.expectedPair);
+    const kind = 'transfer-config', payload = commandDigest({ kind, pairId, expected, config, expectedPair });
+    const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
+    const decision = write(() => {
+      const prior = replayedCommand(db, requestId, kind, payload, session);
       const current = requirePair(pairId);
-      if (canonicalConfig(current.config) !== expected) reject('config_changed', '参数已被其他页面修改，请重新载入后再改', 409);
+      const targetChanged = expectedPair !== undefined && asterPairVersion(current) !== expectedPair;
+      if (prior) {
+        if (targetChanged) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
+        return { value: pairView(current) };
+      }
+      if (targetChanged || canonicalConfig(current.config) !== expected) {
+        const refusal = new ContractError(409, 'config_changed', '参数已被其他页面修改，请重新载入后再改');
+        if (expectedPair === undefined) throw refusal;
+        recordCommandRefusal(db, command, refusal);
+        return { refusal };
+      }
       configGuard?.(pairId, config, listPairs().pairs);
-      recordCommand(db, { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: current.identity });
+      recordCommand(db, { ...command, pairIdentity: expectedPair === undefined ? current.identity : 'v1:' + expectedPair });
       const before = current.config;
       if (JSON.stringify(before) !== JSON.stringify(config)) {
         current.config = config;
@@ -777,8 +818,10 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
         savePair(current);
         event(null, 'transfer-pair-config', { pair: pairId, before, after: config, requestId });
       }
-      return pairView(current);
+      return { value: pairView(current) };
     });
+    if (decision.refusal) throw decision.refusal;
+    return decision.value;
   }
 
   /** Rows that are not usable pair records are left out and named, so one of them does not fail the whole listing. */
@@ -801,7 +844,10 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     corruptPairs: () => listPairs().corrupt,
     commandPair(id: string, { identity, switchRequestId }: { identity: string | null; switchRequestId?: string }) {
       const pair = readPair(id);
-      if (!pair || (identity !== null ? pair.identity !== identity : !switchRequestId || pair.switchRequest?.id !== switchRequestId)) return;
+      if (!pair) return;
+      if (identity?.startsWith('v1:')) {
+        if (asterPairVersion(pair) !== identity.slice(3)) return;
+      } else if (identity !== null ? pair.identity !== identity : !switchRequestId || pair.switchRequest?.id !== switchRequestId) return;
       const currentSwitch = pair.switchRequest;
       const phase = !switchRequestId ? undefined : currentSwitch?.id !== switchRequestId ? 'superseded'
         : currentSwitch.checking ? 'checking' : 'applied';

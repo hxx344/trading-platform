@@ -55,6 +55,33 @@ test('ASTER：接管后原开关回执有效，配对禁用后同号重放不再
   assert.deepEqual(await status(h, 'aster', 'adl-config', requestId), { state: 'unknown' });
 });
 
+test('ASTER：旧配对从原主库取得稳定版本，拒绝过期配置在预期恢复及接管后仍有效', async t => {
+  const h = createHarness();
+  t.after(() => h.dispose());
+  const { id: pairId, config: expected } = h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  h.store.db.prepare("UPDATE transfer_pairs SET json=json_remove(json, '$.versionNonce') WHERE id=?").run(pairId);
+  assert.equal(h.ex.transferPairs()[0]!.pairVersion, null);
+  h.ex.close();
+  assert.equal(h.restart().acquire(), true);
+  const expectedPair = h.ex.transferPairs()[0]!.pairVersion;
+  assert.match(expectedPair ?? '', /^[0-9a-f]{64}$/);
+  const changed = { ...expected, threshold: '20' };
+  const change = (before: typeof expected, config: typeof expected) =>
+    h.ex.setTransferConfig({ pairId, expected: before, config, expectedPair, requestId: randomUUID() }, SESSION);
+  assert.deepEqual(change(expected, changed).config, changed);
+  const body = { pairId, expected, config: { ...expected, threshold: '30' }, expectedPair, requestId: randomUUID() };
+  assert.throws(() => h.ex.setTransferConfig(body, SESSION), { code: 'config_changed' });
+  assert.deepEqual(change(changed, expected).config, expected);
+  h.ex.close();
+  assert.equal(h.restart().acquire(), true);
+  assert.equal(h.ex.transferPairs()[0]!.pairVersion, expectedPair);
+  assert.deepEqual(await status(h, 'aster', 'transfer-config', body.requestId), { state: 'rejected', code: 'precondition_failed' });
+  assert.throws(() => h.ex.setTransferConfig(body, SESSION), { code: 'config_changed' });
+  assert.throws(() => h.ex.setTransferConfig({ ...body, config: changed }, SESSION), { code: 'request_reused' });
+  assert.deepEqual(h.ex.transferPairs()[0]!.config, expected);
+  assert.deepEqual(change(expected, body.config).config, body.config);
+});
+
 test('v0.166.2 与 v1：旧写者清理原命令后仍可查证且不能以旧编号写入', async t => {
   const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
   if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }

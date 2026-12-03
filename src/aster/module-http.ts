@@ -42,18 +42,22 @@ export function asterLedgerHttp(execution: AsterLedgerHttpExecution, balanceHist
       } },
       { method: 'POST', path: /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/(enable|disable)$/, handle: async request => {
         const [pairId, action] = request.params;
-        const body = exactKeys(await request.readJson(), ['requestId']);
-        return ok(await execution.setTransferEnabled({ pairId, enabled: action === 'enable', requestId: body.requestId }, session(request)));
+        const expected = request.numberedTradeWrite && action === 'disable' ? ['expectedPair'] : [];
+        const body = exactKeys(await request.readJson(), ['requestId', ...expected]);
+        return ok(await execution.setTransferEnabled({ pairId, enabled: action === 'enable', ...body }, session(request)));
       } },
       { method: 'POST', path: /^\/api\/transfer-pairs\/([0-9A-Za-z_-]{1,64})\/config$/, handle: async request => {
         // `expected` is the stored settings the page's draft started from.
-        const { requestId, expected, ...config } = exactKeys(await request.readJson(), ['requestId', 'expected', ...TRANSFER_CONFIG_KEYS]);
-        return ok(execution.setTransferConfig({ pairId: request.params[0], requestId, expected, config }, session(request)));
+        const target = request.numberedTradeWrite ? ['expectedPair'] : [];
+        const { requestId, expected, expectedPair, ...config } = exactKeys(await request.readJson(), ['requestId', 'expected', ...target, ...TRANSFER_CONFIG_KEYS]);
+        return ok(execution.setTransferConfig({ pairId: request.params[0], requestId, expected, expectedPair, config }, session(request)));
       } },
       { method: 'GET', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/incidents$/, handle: ({ params, url: { searchParams } }) =>
         ok(execution.adlHistory(params[0]!, parsePage(searchParams.get('before'), searchParams.get('limit'), ADL_PAGE_MAX, 10))) },
       { method: 'POST', path: /^\/api\/adl\/pairs\/([0-9A-Za-z_-]{1,64})\/config$/, handle: async request => {
-        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional'], request.numberedTradeWrite ? ['stopOnly'] : []);
+        const numberedOptions = request.numberedTradeWrite ? ['stopOnly', 'expectedPair'] : [];
+        const body = exactKeys(await request.readJson(), ['requestId', 'autoReduce', 'batchNotional'], numberedOptions);
+        if (body.stopOnly === true && body.expectedPair === undefined) throw new ContractError(400, 'expected_pair', '关闭自动减仓需要当前配对版本');
         return ok(execution.setAdlConfig({ pairId: request.params[0], ...body }, session(request)));
       } },
       { method: 'POST', path: /^\/api\/adl\/incidents\/([0-9a-f-]{36})\/restart$/, handle: async request => {

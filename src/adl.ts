@@ -17,7 +17,7 @@ import {
   DEFAULT_ADL_CONFIG, DIRECTION_NAMES, HEDGE_TOLERANCE_BPS, TERMINAL_ADL_ORDER, evidenceDirection, hedgeGap, parseAdlAccount, parseAdlConfig, parseAdlEvidence, parseAdlOrderReport, parseAdlRule,
   type AdlAccountSnapshot, type AdlConfig, type AdlConnector, type AdlEvidenceRow, type AdlOrderReport, type AdlOrderRequest, type AdlPositionSide, type AdlRule, type Direction,
 } from './adl-contracts.ts';
-import type { PairRecord } from './transfer.ts';
+import { asterPairVersion, expectedAsterPair, type PairRecord } from './transfer.ts';
 import { applyStopCommand, commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
 
 const SIDES = ['long', 'short'] as const;
@@ -968,11 +968,12 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
 
   /** Durable, idempotent change of a pair's ADL settings; it applies from the next evaluation. */
   function setConfig(input: unknown, session: string) {
-    const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional'], ['stopOnly']);
+    const raw = exactKeys(input, ['pairId', 'requestId', 'autoReduce', 'batchNotional'], ['stopOnly', 'expectedPair']);
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId;
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseAdlConfig({ autoReduce: raw.autoReduce, batchNotional: raw.batchNotional });
-    const kind = 'adl-config', payload = commandDigest({ kind, pairId, config });
+    const expectedPair = expectedAsterPair(raw.expectedPair);
+    const kind = 'adl-config', payload = commandDigest({ kind, pairId, config, expectedPair });
     const command = { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now() };
     const requirePair = () => configurablePairs().find(item => item.id === pairId) ?? reject('pair_missing', '划转配对不存在', 404);
     const saveConfig = (record: AdlPairRecord) => {
@@ -985,14 +986,22 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     };
     if (raw.stopOnly !== undefined) {
       if (raw.stopOnly !== true || config.autoReduce) reject('invalid_value', '应急关闭仅允许关闭自动减仓');
+      const requireTarget = (replaying: boolean) => {
+        const pair = requirePair();
+        if (expectedPair !== undefined && asterPairVersion(pair) !== expectedPair) {
+          if (replaying) reject('trade_request_result_unavailable', '配对已变化，请按原编号查询受理', 503);
+          reject('pair_changed', '配对账户已变化，请刷新后再关闭', 409);
+        }
+        return pair;
+      };
       return applyStopCommand(db, write, command, () => {
-        const pair = requirePair(), record = readAdlPair(pairId);
+        const pair = requireTarget(false), record = readAdlPair(pairId);
         if (!record || record.identity !== pair.identity || record.config.batchNotional !== config.batchNotional) {
           return reject('adl_config_changed', 'ADL 配对或批次金额已变化，请刷新后再关闭', 409);
         }
         saveConfig(record);
         return pairView(pair, pairs());
-      }, () => pairView(requirePair(), pairs()));
+      }, () => pairView(requireTarget(true), pairs()));
     }
     return write(() => {
       const pair = requirePair();
@@ -1053,7 +1062,8 @@ export function createAdl({ db, now, budgets, connector, write, assertWriter, ca
     const candidates = (db.prepare('SELECT json FROM adl_evidence WHERE pair_id = ? ORDER BY updated_at DESC LIMIT 20').all(pair.id) as { json: string }[])
       .map(row => JSON.parse(row.json) as Evidence).filter(item => isZero(item.filledQuantity) && !item.conflict).map(evidenceView);
     return {
-      pairId: pair.id, long: maskId(pair.long), short: maskId(pair.short), config: record?.config ?? { ...DEFAULT_ADL_CONFIG }, shared: sharedWith(pair, list),
+      pairId: pair.id, pairVersion: asterPairVersion(pair), long: maskId(pair.long), short: maskId(pair.short),
+      config: record?.config ?? { ...DEFAULT_ADL_CONFIG }, shared: sharedWith(pair, list),
       scans: record ? Object.fromEntries(SIDES.map(side => [side, { coveredUntil: record.scans[side].coveredUntil, pendingWindows: record.scans[side].windows.length, nextAt: record.scans[side].nextAt, note: record.scans[side].note }])) : null,
       incident: open ? incidentView(open) : null, candidates,
     };

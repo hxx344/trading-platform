@@ -11,7 +11,7 @@ export interface TransferView {
   sentAt: number | null; ackAt: number | null; tranId: string | null; evidence: number; baseline: ('source' | 'destination')[]; settledAt: number | null; balancesRefreshedAt: number | null;
 }
 export interface PairView {
-  id: string; mainAccountId: string; enabled: boolean; long: string; short: string; balances: Record<Side, Balance> | null;
+  id: string; pairVersion?: string | null; mainAccountId: string; enabled: boolean; long: string; short: string; balances: Record<Side, Balance> | null;
   blocked: string | null; cooldownUntil: number; note: string | null; current: TransferView | null;
   config: TransferConfig; nextCheckAt: number; noteIdle: boolean; balancesFresh: boolean;
 }
@@ -37,7 +37,7 @@ export interface AdlIncident {
 }
 export interface AdlScan { coveredUntil: number | null; pendingWindows: number; note: string | null }
 export interface AdlPairView {
-  pairId: string; long: string; short: string; shared: string | null; config: { autoReduce: boolean; batchNotional: string };
+  pairId: string; pairVersion?: string | null; long: string; short: string; shared: string | null; config: { autoReduce: boolean; batchNotional: string };
   scans: Record<Side, AdlScan> | null; incident: AdlIncident | null;
 }
 

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { parseAdlConfig, type AdlConfig } from '../../src/adl-contracts.ts';
 import { ApiError, api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { TradeRequestPending, tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
+import { TradeRequestPending, TradeRequestRejected, tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 import { confirmPendingStop } from './order-confirm.ts';
 import { TRANSFER_FIELDS, defaultText, transferBody, transferChanges, transferDraft, type TransferDraft } from './transfer-form.ts';
 import type { AdlPairView, PairView, ServiceState, TransferConfig } from './types.ts';
@@ -14,6 +14,7 @@ import type { AdlPairView, PairView, ServiceState, TransferConfig } from './type
 type Message = { tone: 'ok' | 'err'; text: string } | null;
 type AdlDraft = { autoReduce: boolean; batchNotional: string };
 const STALE_TITLE = '页面数据不是最新的，等刷新恢复后再保存';
+const PAIR_VERSION_MISSING = '当前配对版本缺失，请刷新后再保存。';
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -37,7 +38,7 @@ function Note({ message, data, inline }: { message: Message; data?: Record<strin
 function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boolean; onChanged: () => void }) {
   // What the operator typed survives the periodic refresh until it is saved; the saved answer shows until the refresh has it.
   // A draft remembers the stored settings it started from: the server refuses the save when they changed meanwhile.
-  const [draft, setDraft] = useState<{ values: TransferDraft; expected: TransferConfig } | null>(null);
+  const [draft, setDraft] = useState<{ values: TransferDraft; expected: TransferConfig; pairVersion: PairView['pairVersion'] } | null>(null);
   const [saved, setSaved] = useState<TransferConfig | null>(null);
   const dialog = useDialogGuard();
   const [busy, setBusy] = useState(false);
@@ -50,9 +51,10 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
   const current = saved ?? pair.config;
   const input = draft?.values ?? transferDraft(current);
   const expected = draft?.expected ?? current;
+  const expectedPair = draft ? draft.pairVersion : pair.pairVersion;
   const expectedRef = useRef(expected);
   expectedRef.current = expected;
-  const edit = (values: TransferDraft) => { setDraft({ values, expected }); if (!conflict) setMessage(null); };
+  const edit = (values: TransferDraft) => { setDraft({ values, expected, pairVersion: expectedPair }); if (!conflict) setMessage(null); };
   const reload = () => { setDraft(null); setSaved(null); setConflict(false); setMessage(null); onChanged(); };
   const save = async () => {
     if (busyRef.current) return;
@@ -60,14 +62,15 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
     if ('error' in body) { setMessage({ tone: 'err', text: body.error }); return; }
     const changes = transferChanges(expected, body.config);
     if (!changes.length) { setDraft(null); setMessage({ tone: 'ok', text: '没有改动' }); return; }
+    if (!expectedPair) { setMessage({ tone: 'err', text: PAIR_VERSION_MISSING }); return; }
     const snapshot = JSON.stringify(expected);
     if (!await dialog.confirm(`修改配对 ${pair.id} 的划转参数，保存后下一轮检查起生效：\n${changes.join('\n')}\n确定？`, { title: '确认修改划转参数', confirmLabel: '保存修改' })) return;
     if (!dialog.isAlive() || busyRef.current || JSON.stringify(expectedRef.current) !== snapshot) return;
     busyRef.current = true; setBusy(true);
     try {
       const answer = await tradeRequests.submit({ slot: `transfer-config:${pair.id}`, label: '保存 ASTER 划转参数', domain: 'aster', operation: 'transfer-config' }, async requestId => {
-        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/config`, { requestId, expected, ...body.config });
-        if (result?.id !== pair.id || !result.config) throw new Error('应答缺少原划转设置');
+        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/config`, { requestId, expected, expectedPair, ...body.config });
+        if (result?.id !== pair.id || result.pairVersion !== expectedPair || !result.config) throw new Error('应答缺少原划转设置');
         return result;
       });
       if (!dialog.isAlive()) return;
@@ -85,9 +88,10 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
       if (!dialog.isAlive()) return;
       // Changed from another page: the input stays, and the operator chooses to load the latest settings.
       const cause = error instanceof TradeRequestPending ? error.cause : error;
-      if (cause instanceof ApiError && cause.code === 'config_changed') {
+      if (error instanceof TradeRequestRejected || (cause instanceof ApiError && cause.code === 'config_changed')) {
         setConflict(true);
-        setMessage({ tone: 'err', text: `${errorText(error)} 提交响应提示参数有变化，可载入最新设置。` });
+        const hint = error instanceof TradeRequestRejected ? '请载入最新设置后再改。' : '提交响应提示参数有变化，可载入最新设置。';
+        setMessage({ tone: 'err', text: `${errorText(error)} ${hint}` });
         onChanged();
       } else setMessage({ tone: 'err', text: errorText(error) });
     } finally { busyRef.current = false; if (dialog.isAlive()) setBusy(false); }
@@ -123,18 +127,19 @@ function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean
     try { body = parseAdlConfig({ autoReduce: input.autoReduce, batchNotional: input.batchNotional.trim() }); }
     catch (error) { setMessage({ tone: 'err', text: errorText(error) }); return; }
     const stopOnly = pair.config.autoReduce && !body.autoReduce && body.batchNotional === pair.config.batchNotional;
+    const expectedPair = pair.pairVersion;
+    if (stopOnly && !expectedPair) { setMessage({ tone: 'err', text: PAIR_VERSION_MISSING }); return; }
     setBusy(true);
     try {
       const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}${stopOnly ? ':stop' : ''}`, label: stopOnly ? '关闭 ADL 自动减仓' : '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
-        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, ...body, ...(stopOnly ? { stopOnly: true } : {}) });
-        if (result?.pairId !== pair.pairId || !result.config) throw new Error('应答缺少原 ADL 设置');
+        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, ...body, ...(stopOnly ? { stopOnly: true, expectedPair } : {}) });
+        if (result?.pairId !== pair.pairId || (stopOnly && result.pairVersion !== expectedPair) || !result.config) throw new Error('应答缺少原 ADL 设置');
         return result;
       }, {
         allowUnstoredStop: stopOnly,
         replacePending: stopOnly ? original => confirmPendingStop(dialog, original, async () => {
           const current = (await api<ServiceState>('/api/state?jobs=0')).adl.pairs.find(item => item.pairId === pair.pairId);
-          return current?.config.autoReduce === true && current.config.batchNotional === body.batchNotional &&
-            current.long === pair.long && current.short === pair.short && current.shared === pair.shared;
+          return current?.pairVersion === expectedPair && current?.config.autoReduce === true && current.config.batchNotional === body.batchNotional;
         }) : undefined,
       });
       if (!dialog.isAlive()) return;
@@ -146,8 +151,9 @@ function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean
       setDraft(null);
       setMessage({ tone: 'ok', text: '已保存' });
       onChanged();
-    } catch (error) { setMessage({ tone: 'err', text: errorText(error) }); }
-    finally { setBusy(false); }
+    } catch (error) {
+      if (dialog.isAlive()) setMessage({ tone: 'err', text: errorText(error) });
+    } finally { if (dialog.isAlive()) setBusy(false); }
   };
   const toggle = `${pair.pairId}-adl-auto`;
   return <form className="pair-settings-form form-stack" data-adl-pair={pair.pairId} onSubmit={event => { event.preventDefault(); if (!busy && !stale) void save(); }}>
@@ -177,8 +183,8 @@ function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean
 export function PairSettings({ pair, adl, stale, onChanged }: { pair: PairView; adl: AdlPairView | null; stale: boolean; onChanged: () => void }) {
   return <div data-settings-pair={pair.id}>
     {stale ? <p className="settings-lock amber" data-settings-stale>页面数据不是最新的，等刷新恢复后才能保存。</p> : null}
-    {adl ? <AdlForm pair={adl} stale={stale} onChanged={onChanged} /> : <p className="settings-lock muted">ADL 设置在配对启用后显示。</p>}
-    <TransferForm pair={pair} stale={stale} onChanged={onChanged} />
+    {adl ? <AdlForm key={`adl:${adl.pairVersion ?? adl.pairId}`} pair={adl} stale={stale} onChanged={onChanged} /> : <p className="settings-lock muted">ADL 设置在配对启用后显示。</p>}
+    <TransferForm key={`transfer:${pair.pairVersion ?? pair.id}`} pair={pair} stale={stale} onChanged={onChanged} />
     <p className="settings-lock muted">设置保存在本服务的数据库里；配置文件 config.json 中的 transfer 与 adl 只在配对第一次登记时作为初始值。</p>
   </div>;
 }

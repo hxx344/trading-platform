@@ -195,15 +195,22 @@ export function decidePreviewCommand<T>(db: DatabaseSync, write: <R>(operation: 
       const preview = db.prepare('SELECT session FROM previews WHERE id=?').get(command.target);
       if (preview && preview.session !== command.session) throw error;
       // An authorized lookup of this normalized preview has already proved it cannot dispatch.
-      db.prepare(`INSERT OR IGNORE INTO trade_request_identities
-        (request_id, kind, digest, session, job_id, accepted_at, refusal_code, refusal_message)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(command.requestId, command.kind, command.digest, command.session, command.target, command.acceptedAt, error.code, error.message);
+      recordCommandRefusal(db, command, error);
       return { ok: false as const, refusal: error };
     }
   });
   if (!decision.ok) throw decision.refusal;
   return decision.value;
+}
+
+export function recordCommandRefusal(db: DatabaseSync, command: CommandInput, error: Pick<ContractError, 'code' | 'message'>): void {
+  try {
+    db.prepare(`INSERT INTO trade_request_identities
+      (request_id, kind, digest, session, job_id, accepted_at, refusal_code, refusal_message)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(request_id) DO NOTHING`)
+      .run(command.requestId, command.kind, command.digest, command.session, command.target, command.acceptedAt, error.code, error.message);
+  } catch (error) { rethrowCommandWrite(error); }
 }
 
 export function recordCommand(db: DatabaseSync, { requestId, kind, digest, session, target, acceptedAt, pairIdentity }: CommandInput & { pairIdentity?: string }): void {

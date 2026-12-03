@@ -2119,7 +2119,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 
 ### 55.1 用户可见行为
 
-- `GET /api/varlighter/scalp` 的 `leadFeed` 多一项 `lag`，`entropyExec` 多两项 `pingRttMs`、`lastPingRttMs`（双腿实盘 `GET /api/varlighter/live` 的 `entropyExec` 同样多这两项）。只读 MCP 的 `varlighter(view="scalp")` 原样带出。页面本版不改。
+- `GET /api/varlighter/scalp` 的 `leadFeed` 多一项 `lag`，`entropyExec` 多两项 `pingRttMs`、`lastPingRttMs`（双腿实盘 `GET /api/varlighter/live` 的 `entropyExec` 同样多这两项）。只读 MCP 的 `varlighter(view="scalp")` 原样带出。页面在 v0.170.0 加了显示（55.7）。
 - 旧版服务没有这些字段，类型上都是可选。
 
 ### 55.2 Binance 行情到达延迟（[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)）
@@ -2151,3 +2151,11 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - `pnpm check`；`test/dex-feed-latency.test.ts`（样本窗的分位数、过期与覆盖；`T` 优先于 `E`、无时刻与离谱时刻不计、行情照常；连上之前不探测、一分钟内不重复、每次探测只按第二遍计时、往返更长的探测不顶替、探测失败保留旧估计、探测在途时不并发、行情断线后不探测；`ping` 往返、无在途 `ping` 的 `pong` 不计、断线前发出的 `ping` 不与重连后的 `pong` 配对）；`test/dex-binance-scalp-feed.test.ts`、`test/dex-orders.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp-stats.test.ts`、`test/mcp-readonly.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-live.test.ts` 在 Windows 本机通过。
 - 审查记录见 [reviews/2026-12-04-dexspread-feed-latency.md](reviews/2026-12-04-dexspread-feed-latency.md)。
 - 真实服务器上的取值待实测，登记在 [live-results.md](live-results.md)。
+
+### 55.7 页面显示（v0.170.0，R1，回滚版本 v0.169.0）
+
+- 剥头皮页（`#/varlighter/scalp`）「全链路下单延时与滑点遥测」面板的表格上方多一行说明：`Binance 行情到达本机（近 5 分钟）：P50 … / P90 … · N 条；Hyperliquid 下单连接往返（近 1 小时）：P50 … / P90 … · N 次。两项都不含链上撮合时间。`
+- 到达延迟优先显示 `adjustedMs`；没有时钟差估计时显示 `rawMs` 并标「未校正时钟差」；没有样本显示「—」。往返取 `entropyExec.pingRttMs`，下单连接没有建立（没有剥头皮凭据、未连上）时显示「—」。服务端没有这两个字段（v0.169.0 之前）时整行不显示。
+- 文字拼装在 [varlighter-scalp-form.ts](../web/src/varlighter/varlighter-scalp-form.ts) 的 `scalpLinkLatency`，测试在 `web/test/varlighter-scalp-form.test.mjs`。沿用 `vl-note` 样式，不加新样式。只改显示，不改接口与发单。
+- 预览后端 `scripts/dev-varlighter.ts` 同时补了 `fapi/v1/time` 的替身应答，并修正替身连接的判断顺序：`fstream.binance.com` 原先被 `stream.binance.com` 的判断先命中、按现货格式推送（没有 `T`、`E`），预览里到达延迟一直没有样本。
+- 浏览器验收：`node scripts/dev-varlighter.ts --port 4748`，无头 Edge 1280×900 与 390×844。两种宽度都显示 `P50 17ms / P90 17ms · 165 条`（替身行情固定滞后 5 毫秒、替身时钟差 12 毫秒），往返为「—」（预览没有下单连接）；没有页面报错与控制台报错，没有整页横向溢出，面板内没有内联 `style`。

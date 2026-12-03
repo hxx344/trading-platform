@@ -24,6 +24,7 @@ import {
   recommendedScalpPresetId,
   scalpConfigToForm,
   scalpEnableConfirmText,
+  scalpLinkLatency,
   summarizeOrderLatency,
 } from '../src/varlighter/varlighter-scalp-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -192,4 +193,25 @@ test('脏草稿保留与延时遥测汇总', () => {
   assert.equal(parseScalpConfigForm(activeHoldForm, [cand('binance:SNDKUSDT|entropy:SNDK', '剥头皮账户在 Entropy SNDK 还有持仓')]).ok, false);
   assert.equal(scalpEnableConfirmText({ on: false, limits: SERVER_LIMITS, pairs: {} }), null);
   assert.equal(detectMatchingPresetId({ ...activeHoldForm.pairs['binance:SNDKUSDT|entropy:SNDK'], triggerBps: '99' }), 'custom');
+});
+
+test('链路延时：优先用校正后的到达延迟，没有时钟差估计时标明未校正，旧版服务没有字段时不显示', () => {
+  const dist = (n, p50, p90) => ({ n, min: p50, p50, p90, max: p90 });
+  const lead = lag => ({ leadFeed: { ...(lag ? { lag } : {}) }, entropyExec: null });
+  assert.equal(scalpLinkLatency(lead(null)), null);
+  assert.deepEqual(
+    scalpLinkLatency({
+      leadFeed: { lag: { windowMs: 300_000, rawMs: dist(120, 60, 140.4), clock: { offsetMs: 25, rttMs: 20, at: 1 }, clockError: null, adjustedMs: { p50: 85, p90: 165.4 } } },
+      entropyExec: { pingRttMs: dist(40, 8.26, 42.5), lastPingRttMs: 9 },
+    }),
+    { feed: 'P50 85ms / P90 165ms · 120 条', exec: 'P50 8.3ms / P90 43ms · 40 次' },
+  );
+  assert.deepEqual(
+    scalpLinkLatency(lead({ windowMs: 300_000, rawMs: dist(3, -12.4, 30), clock: null, clockError: 'x', adjustedMs: null })),
+    { feed: 'P50 -12ms / P90 30ms（未校正时钟差） · 3 条', exec: '—' },
+  );
+  assert.deepEqual(
+    scalpLinkLatency({ leadFeed: { lag: { windowMs: 300_000, rawMs: { n: 0, min: null, p50: null, p90: null, max: null }, clock: null, clockError: null, adjustedMs: null } }, entropyExec: { pingRttMs: dist(0, null, null), lastPingRttMs: null } }),
+    { feed: '—', exec: '—' },
+  );
 });

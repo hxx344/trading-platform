@@ -871,6 +871,7 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
       })),
     });
   }
+  if (url.includes('fapi.binance.com/fapi/v1/time')) return Response.json({ serverTime: tNow + 12 });
   if (url.includes('data-api.binance.vision/api/v3/ticker/bookTicker')) {
     return Response.json(MARKETS.filter(m => crypto(m)).map(m => {
       const top = leadTopOf(m, -20);
@@ -1032,6 +1033,8 @@ const socket = process.platform === 'win32' ? `\\\\.\\pipe\\tp-dex-preview-${pro
 const connectMockSocket = (url: string): SocketLike => {
   if (url.includes('arcus.xyz')) return new FakeArcus();
   if (url.includes('nbstream.binance.com')) return new FakeBinance('equity');
+  // fstream 也含 stream.binance.com 这段文字，要先判断，否则永续流会被当成现货格式（没有 T、E 时刻）。
+  if (url.includes('fstream.binance.com')) return new FakeBinance('perp');
   if (url.includes('stream.binance.com')) return new FakeBinance('spot');
   if (url.includes('binance.com')) return new FakeBinance('perp');
   if (url.includes('coinbase.com')) return new FakeCoinbase();

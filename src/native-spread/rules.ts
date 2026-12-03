@@ -4,6 +4,7 @@ import { ContractError, parseConfirm, reject, type Action, type Confirm } from '
 import { cmp, mul, sub } from '../decimal.ts';
 import type { PairPreview } from '../executor.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTicket } from './model.ts';
+import { decideNativeOpen } from './strategy.ts';
 
 type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
 interface Pending { action: Action; jobId: string }
@@ -147,12 +148,19 @@ export function createNativeRules(db: DatabaseSync, hooks: Hooks) {
     const books = await hooks.books(rule.ticket, obsQuantity);
     if (!current()) return;
     observations.set(rule.id, { percent: spreadPercent(action, books), at: hooks.now(), action });
-    const threshold = action === 'open' ? spec.openPercent : spec.closePercent;
-    if (!meetsThreshold(action, books, threshold)) return;
+    let bounds: [string, string];
+    if (action === 'open') {
+      const intent = decideNativeOpen(books, spec.openPercent);
+      if (!intent) return;
+      bounds = intent.bounds;
+    } else {
+      if (!meetsThreshold(action, books, spec.closePercent)) return;
+      bounds = spreadPrices(action, books);
+    }
     const { automation: _spec, ...fixed } = rule.ticket;
     const ticket = { ...fixed, action, quantity: action === 'open' ? fixed.quantity : rule.held };
     const session = ruleSession(rule.id);
-    const plan = await hooks.preview(ticket, session, spreadPrices(action, books), action === 'open' ? spec.maxLegUsdt : undefined);
+    const plan = await hooks.preview(ticket, session, bounds, action === 'open' ? spec.maxLegUsdt : undefined);
     if (!current()) return;
     validatePlan(rule, plan, action);
     hooks.fence(() => {

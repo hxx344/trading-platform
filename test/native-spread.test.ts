@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { createExecutor } from '../src/executor.ts';
+import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
+import type { VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
@@ -96,6 +97,90 @@ test('自动规则在可成交边界触发；持仓重启仍归同一规则，�
   assert.equal(state.rules[0]?.held, '0'); assert.equal(state.jobs.length, 2);
 }));
 
+test('即时开仓要求两腿盘口新鲜、同窗且属于各自当前连接代次', () => fixture(async h => {
+  h.binance.setBook(manual.symbol, { bid: '98999', ask: '99000' });
+  h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' }); // exactly 1% above the long ask
+  h.bybit.connectionGeneration = 5;
+  const id = (await h.ex.nativePreview(auto, SESSION)).id;
+  h.ex.startNative(confirm(id), SESSION);
+
+  const staysWaiting = async (note: RegExp) => {
+    await h.ex.tickNative();
+    const { jobs, rules: [rule] } = h.ex.nativeState();
+    assert.deepEqual(jobs, []);
+    assert.equal(rule!.phase, 'waiting');
+    assert.equal(rule!.observation, null);
+    assert.match(rule!.note, note);
+  };
+  const { sendQuoteMaxAgeMs, pairQuoteWindowMs } = DEFAULT_BUDGETS;
+  const bybitQuote = h.bybit.quote.bind(h.bybit);
+  for (const timestamp of ['sourceTime', 'receivedAt'] as const) {
+    for (const [age, note] of [
+      [sendQuoteMaxAgeMs + 1, /盘口已过期/],
+      [pairQuoteWindowMs + 1, /不在同一时间窗/],
+    ] as const) {
+      h.bybit.quote = async (...args) => ({ ...await bybitQuote(...args), [timestamp]: h.clock.now - age });
+      await staysWaiting(note);
+    }
+  }
+  h.bybit.quote = bybitQuote;
+
+  for (const venue of [h.binance, h.bybit]) {
+    const connector: VenueConnector = venue;
+    connector.quoteCurrent = quote => quote.connectionGeneration === venue.connectionGeneration;
+    const quote = venue.quote.bind(venue);
+    venue.quote = async (...args) => {
+      const previous = await quote(...args);
+      venue.connectionGeneration++;
+      return previous;
+    };
+    await staysWaiting(/行情连接已切换/);
+    venue.quote = quote;
+  }
+
+  for (const venue of [h.binance, h.bybit]) venue.setBook(manual.symbol, { ageMs: sendQuoteMaxAgeMs });
+  await h.ex.tickNative();
+  const { jobs, rules: [rule] } = h.ex.nativeState();
+  assert.equal(jobs.length, 1);
+  assert.equal(rule!.jobId, jobs[0]!.id);
+  assert.deepEqual(rule!.observation, { action: 'open', at: h.clock.now, percent: '1' });
+  assert.deepEqual(jobs[0]!.legs.map(leg => [leg.venue, leg.orderSide, leg.priceBound]), [
+    ['binance', 'buy', '99000'], ['bybit', 'sell', '99990'],
+  ]);
+}));
+
+test('同账户同合约的两条规则争用时，只有胜出规则可受理任务和持有仓位', () => fixture(async h => {
+  const otherSession = 'test-session-0002';
+  const reversed = { ...auto, longVenue: auto.shortVenue, shortVenue: auto.longVenue };
+  const [first, second] = await Promise.all([
+    h.ex.nativePreview(auto, SESSION), h.ex.nativePreview(reversed, otherSession),
+  ]);
+  const winner = confirm(first.id), contender = confirm(second.id);
+  const [accepted, rejected] = await Promise.allSettled([
+    Promise.resolve().then(() => h.ex.startNative(winner, SESSION)),
+    Promise.resolve().then(() => h.ex.startNative(contender, otherSession)),
+  ]);
+  assert.equal(accepted.status, 'fulfilled');
+  assert.equal(accepted.value.duplicate, false);
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.reason.code, 'native_owned');
+  assert.equal(h.ex.startNative(winner, SESSION).duplicate, true);
+
+  await h.ex.tickNative();
+  const { jobs, rules } = h.ex.nativeState();
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(rules.map(rule => [rule.id, rule.jobId]), [[first.id, jobs[0]!.id]]);
+  const opening = await settle(h, jobs[0]!.id);
+  assert.equal(opening.status, 'completed');
+  assert.equal(opening.locked, false);
+  await h.ex.tickNative();
+  const [holding] = h.ex.nativeState().rules;
+  assert.equal(holding!.id, first.id);
+  assert.equal(holding!.phase, 'holding');
+  assert.equal(holding!.held, '0.01');
+  assert.throws(() => h.ex.startNative(contender, otherSession), { code: 'native_owned' });
+}));
+
 test('自动触发核对行情、持仓与持久化受理编号，重启后不重复开仓', () => fixture(async h => {
   await assert.rejects(h.ex.nativePreview({ ...auto, automation: { ...auto.automation, maxLegUsdt: '5' } }, SESSION), /名义额/);
   const start = confirm((await h.ex.nativePreview(auto, SESSION)).id);
@@ -147,14 +232,25 @@ test('规则与任务同库受理，规则进度写入失败回滚任务、锁�
   const id = (await h.ex.nativePreview(auto, SESSION)).id;
   h.ex.startNative(confirm(id), SESSION);
   h.store.db.exec(`CREATE TEMP TRIGGER reject_progress BEFORE UPDATE ON native_spread_rules
-    WHEN json_extract(NEW.json,'$.phase')='working' BEGIN SELECT RAISE(ABORT,'模拟进度写入失败'); END;`);
+    WHEN json_extract(NEW.json,'$.phase')='working' BEGIN
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM jobs WHERE id=json_extract(NEW.json,'$.pending.jobId'))
+        THEN RAISE(ABORT,'模拟进度写入失败') ELSE RAISE(ABORT,'任务尚未写入') END;
+    END;`);
   await h.ex.tickNative();
-  assert.equal(h.ex.nativeState().rules[0]!.phase, 'review');
+  const [rule] = h.ex.nativeState().rules;
+  assert.equal(rule!.phase, 'review');
+  assert.match(rule!.note, /模拟进度写入失败/);
+  assert.equal(rule!.jobId, null);
   assert.deepEqual(h.ex.nativeState().jobs, []);
-  for (const table of ['locks', 'commands', 'operations']) {
+  for (const table of ['jobs', 'locks', 'commands', 'operations']) {
     assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM ' + table).get()!.n, 0);
   }
   assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM previews WHERE consumed_job IS NOT NULL').get()!.n, 0);
+  h.ex.close(); h.restart(); assert.ok(h.ex.acquire());
+  await h.ex.tickNative();
+  const state = h.ex.nativeState();
+  assert.deepEqual(state.rules.map(rule => [rule.id, rule.phase, rule.jobId, rule.held, rule.completed]), [[id, 'review', null, '0', 0]]);
+  assert.deepEqual(state.jobs, []);
   assert.equal(h.binance.arrived.place + h.bybit.arrived.place, 0);
 }));
 

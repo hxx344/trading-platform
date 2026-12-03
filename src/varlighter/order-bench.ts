@@ -3,6 +3,7 @@
 // - 测速前自动记录公共 REST 基线延时与 Entropy 的 userAbstraction 账户模式（统一账户 unifiedAccount vs 标准分账 default/disabled）；
 // - 严格防冲突：共享实盘 VenueTrader 队列、2^46 起独立 clientId 号段、不记入 entropy_cost、禁止同标的活跃持仓并发、$30 硬上限、
 //   意外成交或结果未知立即中止并告警、连续 3 次前置拒绝提前结束且不混入成功分布（L039、L202、L203、L206、L212）。
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { anySignal } from '../any-signal.mjs';
 import { cleanEntropyMode, entropyAccountModeLabel } from './accounts.ts';
@@ -21,7 +22,9 @@ import type {
   OrderBenchMarketOption,
   OrderBenchPendingView,
   OrderBenchProbeView,
+  OrderBenchReceiptView,
   OrderBenchRunView,
+  OrderBenchStartView,
   OrderBenchSummaryView,
   OrderBenchVenue,
   OrderBenchVenueView,
@@ -47,6 +50,8 @@ const BASELINE_TIMEOUT_MS = 8_000;
 const MAX_CONSECUTIVE_REJECTED = 3;
 const MAX_ALERTS = 20;
 const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
+const REQUEST_ID_RE = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+const receiptKey = (requestId: string) => `orderBenchReceipt:${requestId}`;
 const MAX_CLIENT_ID = 2 ** 48 - 1;
 const benchId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > BENCH_CLIENT_ID_BASE && value <= MAX_CLIENT_ID;
 const highWater = (value: unknown): value is number => value === BENCH_CLIENT_ID_BASE || benchId(value);
@@ -62,12 +67,19 @@ export class OrderBenchError extends Error {
 }
 
 export interface OrderBenchRequest {
+  requestId?: string;
   venue: OrderBenchVenue;
   symbol: string;
   count: number;
   intervalMs: number;
   offsetBps: number;
   note: string;
+}
+
+interface OrderBenchAcceptance {
+  runId: string;
+  acceptedAt: number;
+  fingerprint: string;
 }
 
 export interface OrderBenchStore {
@@ -111,6 +123,11 @@ function fail(status: number, code: string, message: string): never {
   throw new OrderBenchError(status, code, message);
 }
 
+function readRequestId(value: unknown): string {
+  if (typeof value !== 'string' || !REQUEST_ID_RE.test(value)) fail(400, 'invalid_request_id', '下单测速请求编号无效');
+  return value.toLowerCase();
+}
+
 function readInt(raw: unknown, name: string, min: number, max: number, fallback: number): number {
   if (raw === undefined) return fallback;
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max) {
@@ -123,7 +140,7 @@ function readInt(raw: unknown, name: string, min: number, max: number, fallback:
 export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
   if (!isRecord(raw)) fail(400, 'invalid_body', '下单测速请求格式须为对象');
   const obj = raw as Record<string, unknown>;
-  const allowed = new Set(['venue', 'symbol', 'count', 'intervalMs', 'offsetBps', 'note', 'confirmed']);
+  const allowed = new Set(['requestId', 'venue', 'symbol', 'count', 'intervalMs', 'offsetBps', 'note', 'confirmed']);
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) fail(400, 'invalid_body', `包含未知参数 ${key.slice(0, 40)}`);
   }
@@ -144,7 +161,8 @@ export function readOrderBenchRequest(raw: unknown): OrderBenchRequest {
     if (cleaned.length > 60) fail(400, 'invalid_body', '备注最多 60 个字符');
     note = scrub(cleaned).slice(0, 60);
   }
-  return { venue, symbol, count, intervalMs, offsetBps, note };
+  const requestId = obj.requestId === undefined ? undefined : readRequestId(obj.requestId);
+  return { venue, symbol, count, intervalMs, offsetBps, note, ...(requestId && { requestId }) };
 }
 
 /** 计算远价买单 IOC 探针的限价、数量与估算名义额，并在发送前执行 $30 硬上限保护。 */
@@ -829,11 +847,43 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     };
   }
 
-  function start(raw: unknown): OrderBenchView {
+  function readAcceptance(requestId: string): OrderBenchAcceptance | null {
+    const row = store.state<unknown>(receiptKey(requestId));
+    if (row === null) return null;
+    if (!isRecord(row) || row.runId !== `ob-${requestId}` || typeof row.acceptedAt !== 'number' || !Number.isFinite(row.acceptedAt)
+      || typeof row.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(row.fingerprint)) {
+      fail(503, 'receipt_unavailable', '下单测速受理记录暂不可用，请核对原任务');
+    }
+    return { runId: row.runId, acceptedAt: row.acceptedAt, fingerprint: row.fingerprint };
+  }
+
+  function receipt(requestId: string, acceptance: OrderBenchAcceptance): OrderBenchReceiptView {
+    const { runId, acceptedAt } = acceptance;
+    const run = activeRun?.id === runId ? activeRun : history.find(item => item.id === runId);
+    return { requestId, runId, acceptedAt, status: run?.status ?? null };
+  }
+
+  function requestStatus(rawId: unknown): OrderBenchReceiptView {
+    const requestId = readRequestId(rawId);
+    const acceptance = readAcceptance(requestId);
+    if (!acceptance) fail(404, 'receipt_unknown', '暂未查到下单测速受理记录，请核对原任务');
+    return receipt(requestId, acceptance);
+  }
+
+  function start(raw: unknown): OrderBenchStartView {
     if (deps.stopped() || stopSignal.aborted) fail(503, 'unavailable', '服务正在停止，不能启动下单测速');
     const keysStore = deps.keys;
     if (!keysStore) fail(503, 'unavailable', '这个服务没有开启实盘下单');
     const req = readOrderBenchRequest(raw);
+    const { requestId } = req;
+    const fingerprint = requestId ? createHash('sha256').update(JSON.stringify([req.venue, req.symbol, req.count, req.intervalMs, req.offsetBps, req.note])).digest('hex') : null;
+    if (requestId) {
+      const prior = readAcceptance(requestId);
+      if (prior) {
+        if (prior.fingerprint !== fingerprint) fail(409, 'request_conflict', '此请求编号已用于另一份下单测速参数');
+        return { ...view(), receipt: receipt(requestId, prior) };
+      }
+    }
     if (activeRun) fail(409, 'bench_running', '已有下单测速任务正在运行，请等待完成或先停止');
 
     const keysRead = keysStore.read();
@@ -853,7 +903,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     // 启动前先用当前盘口核验一次限价、数量与 $30 硬上限，不合格直接同步拒绝。
     computeProbeOrder(req.venue, market, deps.quote(req.venue, market.symbol), req.offsetBps, t);
 
-    const runId = `ob-${t.toString(36)}-${++runSeq}`;
+    const runId = requestId ? `ob-${requestId}` : `ob-${t.toString(36)}-${++runSeq}`;
     const cachedMode = req.venue === 'entropy' ? (deps.cachedAccountMode?.() ?? null) : null;
     const run: OrderBenchRunView = {
       id: runId,
@@ -880,6 +930,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       summary: summarizeBenchProbes([]),
       probes: [],
     };
+    const acceptance = requestId && fingerprint ? { runId, acceptedAt: t, fingerprint } : null;
+    if (acceptance) durable(receiptKey(requestId!), acceptance, t);
     const runStop = new AbortController();
     const shutdownStop = new AbortController();
     const onParentAbort = () => {
@@ -903,7 +955,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         stopSignal.removeEventListener('abort', onParentAbort);
       });
 
-    return view();
+    const result = view();
+    return requestId && acceptance ? { ...result, receipt: receipt(requestId, acceptance) } : result;
   }
 
   /** 绑定运行标识停止当前测速（L202），不匹配返回 409。 */
@@ -997,6 +1050,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   return {
     view,
     start,
+    requestStatus,
     stop,
     clear,
     reconcile: (raw: unknown) => resolveProbe(raw, false),

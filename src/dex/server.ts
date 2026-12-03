@@ -84,7 +84,16 @@ export function createDexServer(handlers: DexHandlers, build: string) {
       const accepted = handlers.token(push);
       return json(res, 200, { accepted, token: handlers.tokenDigest() });
     }
-    return json(res, 200, await handlers.page(parsePageRequest(input)));
+    const page = parsePageRequest(input);
+    if (page.method === 'GET') return json(res, 200, await handlers.page(page));
+    try {
+      const answer = await handlers.page(page);
+      if (answer.status === 500) { res.destroy(); return; }
+      return json(res, 200, answer);
+    } catch {
+      // Once dispatched, a failed write or reply cannot prove rejection to an older executor either.
+      res.destroy();
+    }
   }
   const server = createServer((req, res) => {
     void handle(req, res).catch(error => {

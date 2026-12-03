@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { closeSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -119,6 +120,39 @@ test('POST 发出后应答丢失：写操作结果未知，回测返回 504，�
   assert.equal(pageTimeoutMs({ method: 'POST', path: 'backtest' }), DEX_BACKTEST_TIMEOUT_MS);
   assert.equal(pageTimeoutMs({ method: 'POST', path: 'arb/backtest' }), DEX_BACKTEST_TIMEOUT_MS);
   assert.equal(pageTimeoutMs({ method: 'GET', path: 'scalp' }), DEX_READ_TIMEOUT_MS);
+});
+
+test('旧 DEX 的裸异常和不完整应答不能代替写入结果，确认的拒绝保留', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-bad-reply-'));
+  const socket = socketIn(dir, 'reply');
+  let status = 200, answer: unknown = null;
+  const server = createHttpServer((req, res) => {
+    req.once('end', () => { res.writeHead(status); res.end(JSON.stringify(answer)); });
+    req.resume();
+  });
+  await new Promise<void>(resolve => server.listen(socket, resolve));
+  const client = createDexClient(socket);
+  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+  const post = { method: 'POST', path: 'order-bench/start', query: [], body: {} } as const;
+  const write = () => client.page({ ...post, query: [] });
+  for (const reply of [
+    { status: 500, body: { message: '写入后应答失效' } },
+    { status: 200, body: { status: 200 } },
+    { status: 200, body: { status: 500, body: { code: 'internal' } } },
+    { status: 400, body: null },
+  ]) {
+    status = reply.status; answer = reply.body;
+    await assert.rejects(write(), DexOutcomeUnknown);
+  }
+  status = 400; answer = { message: 'DEX 页面请求无效' };
+  assert.equal((await write()).status, 404, '派发前的明确拒绝沿用旧状态');
+  status = 200; answer = { status: 409, body: { code: 'bench_running', message: '已有测速在运行' } };
+  assert.deepEqual(await write(), answer);
+  status = 500; answer = { message: '旧版异常' };
+  assert.equal((await client.page({ method: 'POST', path: 'backtest', query: [], body: {} })).status, 504);
+  assert.equal((await client.page({ method: 'GET', path: 'order-bench/request-status', query: [] })).status, 503);
+  status = 200; answer = { status: 404, body: { code: 'not_found', message: '不存在' } };
+  assert.deepEqual(await client.page({ method: 'GET', path: 'order-bench/request-status', query: [] }), answer);
 });
 
 function makeDb(dir: string, rows: number): void {

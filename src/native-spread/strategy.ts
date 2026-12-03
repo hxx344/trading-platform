@@ -12,6 +12,8 @@ export interface NativeOpenTime {
   /** Exclusive wall-clock end of the already validated pair's freshness window. */
   readonly wallValidUntil: number;
   readonly monotonicAt: number;
+  /** Exclusive end of the earlier leg's captured monotonic lifetime. */
+  readonly monotonicValidUntil: number;
 }
 
 export interface NativeOpenObservation extends NativeOpenTime {
@@ -20,12 +22,10 @@ export interface NativeOpenObservation extends NativeOpenTime {
   readonly advanced: boolean;
 }
 
-/** Check the earlier quote interval against both clocks. A slower wall clock cannot hide a physical gap. */
-export function coversNextObservation(previous: NativeOpenTime, next: NativeOpenTime): boolean {
-  const remaining = previous.wallValidUntil - previous.wallAt;
-  const wallElapsed = next.wallAt - previous.wallAt;
-  const elapsed = next.monotonicAt - previous.monotonicAt;
-  return wallElapsed >= 0 && wallElapsed < remaining && elapsed >= 0 && elapsed < remaining;
+/** Check the earlier quote interval against the deadlines captured on both clocks. */
+export function coversNextObservation(previous: NativeOpenTime, next: Pick<NativeOpenTime, 'wallAt' | 'monotonicAt'>): boolean {
+  return next.wallAt >= previous.wallAt && next.wallAt < previous.wallValidUntil &&
+    next.monotonicAt >= previous.monotonicAt && next.monotonicAt < previous.monotonicValidUntil;
 }
 
 type SourceQuote = Quote & { sourceTime: number };
@@ -51,7 +51,8 @@ interface OpenStrategy {
 }
 
 function immediate(openPercent: string): OpenCheck {
-  return frame => frame.wallAt < frame.wallValidUntil ? decideNativeOpen(frame.books, openPercent) : null;
+  return frame => frame.wallAt < frame.wallValidUntil && frame.monotonicAt < frame.monotonicValidUntil
+    ? decideNativeOpen(frame.books, openPercent) : null;
 }
 
 function sustained(openPercent: string, holdMs: number): OpenCheck {

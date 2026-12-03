@@ -133,9 +133,10 @@ for (const openStrategy of ['immediate', 'sustained-30s'] as const) {
           wakePortfolio();
           return;
         }
-        // Pause the process once without moving the wall clock through the full gap.
-        monotonic += ms + (rounds.length === 2 ? DEFAULT_BUDGETS.sendQuoteMaxAgeMs : 0);
-        h.advance(ms);
+        const gap = rounds.length === 2 ? DEFAULT_BUDGETS.sendQuoteMaxAgeMs : 0;
+        monotonic += ms + gap;
+        // Restore the lagged clock after each pass so subsequent simulated source stamps stay fresh.
+        h.advance(ms + gap + symbols.length * 250);
       },
     });
 

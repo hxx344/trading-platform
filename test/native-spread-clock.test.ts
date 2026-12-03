@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import type { Quote } from '../src/contracts.ts';
+import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { bindAccounts, createHarness, SESSION } from './harness.ts';
+
+const symbol = 'BTCUSDT';
+const ticket = {
+  symbol, longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10,
+  automation: { openStrategy: 'sustained-30s', openPercent: '1', closePercent: '0.2', maxLegUsdt: '1100', rounds: 1 },
+};
+
+function fixture() {
+  const h = createHarness();
+  let elapsed = 0;
+  const wallOrigin = h.clock.now;
+  const controls = {
+    quote: (book: Quote): Quote => book,
+    afterPreview: () => {},
+    afterBookCheck: () => {},
+  };
+  h.ex.close();
+  h.ex = createExecutor({
+    store: h.store, connectors: [h.binance, h.bybit], now: () => h.clock.now,
+    nativeRules: (db, hooks) => createNativeRules(db, {
+      ...hooks,
+      monotonicNow: () => elapsed,
+      checkBooks(books) {
+        const value = hooks.checkBooks!(books);
+        controls.afterBookCheck();
+        return value;
+      },
+      async preview(...args) {
+        const plan = await hooks.preview(...args);
+        controls.afterPreview();
+        return plan;
+      },
+    }),
+  });
+  assert.equal(h.ex.acquire(), true);
+  bindAccounts(h.ex);
+  h.binance.setBook(symbol, { bid: '98999', ask: '99000' });
+  h.bybit.setBook(symbol, { bid: '99990', ask: '99991' });
+  for (const venue of [h.binance, h.bybit]) {
+    const quote = venue.quote.bind(venue);
+    venue.quote = async (...args) => controls.quote({ ...await quote(...args), sequence: null });
+  }
+  function advance(ms: number) { elapsed += ms; h.advance(ms); }
+  async function sample(ms: number) { advance(ms); await h.ex.tickNative(); }
+  async function sampleThrough(elapsedMs: number) {
+    while (elapsed < elapsedMs) await sample(Math.min(5_000, elapsedMs - elapsed));
+  }
+  return {
+    h, controls, wallOrigin, advance, sample, sampleThrough,
+    get elapsed() { return elapsed; },
+    writes: () => ['jobs', 'commands', 'locks'].map(table => h.store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n),
+    async start() {
+      const preview = await h.ex.nativePreview(ticket, SESSION);
+      h.ex.startNative({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+      await sample(0);
+    },
+    close() { h.ex.close(); h.dispose(); },
+  };
+}
+
+test('轮询间墙钟回拨后，单腿重传不会延期至实际 30.5 秒', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(20_000);
+  f.h.clock.now -= 4_500;
+  f.controls.quote = book => f.elapsed === 25_000 && book.venue === 'binance' ? { ...book, sourceTime: f.wallOrigin + 20_000 } : book;
+  await f.sample(5_000);
+  assert.equal(f.h.clock.now - f.wallOrigin, 20_500);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  await f.sample(5_500);
+  assert.equal(f.h.clock.now - f.wallOrigin, 26_000);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  assert.equal(f.h.ex.nativeState().rules[0]!.phase, 'waiting');
+});
+
+test('墙钟回拨不增加两腿新来源的剩余时效，恢复后可重新累计', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(20_000);
+  f.h.clock.now -= 4_500;
+  await f.sample(5_000);
+  assert.equal(f.h.clock.now - f.wallOrigin, 20_500);
+  await f.sample(6_000);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+
+  f.h.clock.now += 4_500;
+  await f.sample(0);
+  await f.sampleThrough(60_999);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  await f.sample(1);
+  assert.deepEqual(f.writes(), [1, 1, 2]);
+});
+
+test('二次预览的来源推进而收包倒退时，不登记任务、受理回执或锁', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(25_000);
+  const observed: number[][] = [];
+  f.controls.quote = book => {
+    if (observed.length === 2) { f.h.clock.now -= 500; f.advance(100); }
+    const receivedAt = f.h.clock.now;
+    observed.push([f.elapsed, receivedAt - f.wallOrigin]);
+    return { ...book, receivedAt, sourceTime: f.wallOrigin + f.elapsed };
+  };
+  f.controls.afterPreview = () => f.advance(401);
+  await f.sample(5_000);
+  assert.deepEqual(observed, [[30_000, 30_000], [30_000, 30_000], [30_100, 29_600], [30_100, 29_600]]);
+  assert.equal(f.h.clock.now - f.wallOrigin, 30_001);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /收包时间倒退/);
+});
+
+test('重复不刷新有效期，其较新的收包时刻仍用于拒绝下一条倒退收包', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(25_000);
+  f.controls.quote = book => ({ ...book, sourceTime: f.wallOrigin + 25_000 });
+  await f.sample(2_500);
+  f.controls.quote = book => ({ ...book, receivedAt: f.wallOrigin + 26_000 });
+  await f.sample(2_500);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  assert.match(f.h.ex.nativeState().rules[0]!.note, /收包时间倒退/);
+});
+
+for (const beyondLimit of [0, 1]) {
+  test(`原生受理在原报价最后有效毫秒后 ${beyondLimit} 毫秒的边界`, async t => {
+    const f = fixture();
+    t.after(f.close);
+    await f.start();
+    await f.sampleThrough(25_000);
+    f.controls.afterPreview = () => f.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs + beyondLimit);
+    await f.sample(5_000);
+    assert.deepEqual(f.writes(), beyondLimit === 0 ? [1, 1, 2] : [0, 0, 0]);
+  });
+}
+
+test('原生规则在确认事务最后一次报价校验跨过有效期时仍拒绝受理', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(25_000);
+  let checks = 0;
+  f.controls.afterPreview = () => {
+    f.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs);
+    f.controls.afterBookCheck = () => { if (++checks === 2) f.advance(1); };
+  };
+  await f.sample(5_000);
+  assert.equal(checks, 2);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+});
+
+test('正常连接换代沿用原入口，从新代次观察满 30 秒才受理', async t => {
+  const f = fixture();
+  t.after(f.close);
+  await f.start();
+  await f.sampleThrough(25_000);
+  f.h.binance.connectionGeneration++;
+  await f.sample(5_000);
+  await f.sampleThrough(59_999);
+  assert.deepEqual(f.writes(), [0, 0, 0]);
+  await f.sample(1);
+  assert.deepEqual(f.writes(), [1, 1, 2]);
+});

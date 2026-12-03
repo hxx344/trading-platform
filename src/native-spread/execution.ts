@@ -45,7 +45,7 @@ export interface NativeRuleHooks extends NativeRuleExecution {
   monotonicNow?(): number;
   fence<T>(work: () => T): T;
   books(pair: NativePair, quantity: string): Promise<NativeRuleBooks>;
-  /** Whole-pair and connection checks with wall-clock freshness. Required for continuous opening. */
+  /** Check both legs and their connection. validUntil is the earlier exclusive wall-clock expiry. */
   checkBooks?(books: NativeRuleBooks): { at: number; validUntil: number };
 }
 

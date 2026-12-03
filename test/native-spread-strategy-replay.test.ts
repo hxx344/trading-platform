@@ -30,6 +30,7 @@ test('原生价差离线回放：即时与持续 30 秒两个策略共享同一�
         wallAt: at,
         wallValidUntil: scenario === 'stale' && second === 25 ? at : at + 1_500,
         monotonicAt: at,
+        monotonicValidUntil: at + 1_500,
         advanced: true,
         generations: [scenario === 'long reconnect' && second >= 25 ? 2 : 1, scenario === 'short reconnect' && second >= 25 ? 2 : 1],
         books: scenario === 'below' && second === 25 ? below : qualifying,
@@ -42,7 +43,8 @@ test('原生价差离线回放：即时与持续 30 秒两个策略共享同一�
 
 test('持续回放要求单调和墙钟均接续原报价窗口', () => {
   const frame = (monotonicAt: number, wallAt: number): NativeOpenObservation => ({
-    wallAt, wallValidUntil: wallAt + 10_001, monotonicAt, advanced: true, books: qualifying, generations: [1, 2],
+    wallAt, wallValidUntil: wallAt + 10_001, monotonicAt, monotonicValidUntil: monotonicAt + 10_001,
+    advanced: true, books: qualifying, generations: [1, 2],
   });
   const cases = [
     [25_000, 15_000], // 墙钟回拨

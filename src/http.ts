@@ -22,6 +22,8 @@ import { readViewReply } from './read-view-server.ts';
 import type { ShellView } from './shell-view.ts';
 import { registerModuleHttp, type ModuleJsonReply, type ModuleRequest, type RegisteredModuleHttp, type RegisteredModuleRoute } from './module-routes.ts';
 import { executionHttp } from './http-execution.ts';
+import { tradeRequestStatusHttp, tradeRequestWriteTarget } from './trade-request-http.ts';
+import { TRADE_REQUEST_WRITE_PREFIX, validTradeRequestId, type TradeRequestStatusReaders } from './trade-request.ts';
 import { operationsHttp, type OperationsViews } from './http-operations.ts';
 
 export { sessionCookieName } from './http-public.ts';
@@ -71,7 +73,7 @@ export interface ExecutorViews extends OperationsViews {
 }
 
 export interface HttpOptions {
-  executor: Pick<Executor, 'generation' | 'retired' | 'environment' | 'accounts' | 'notionalLimits' | 'recentJobs'> & Parameters<typeof executionHttp>[0];
+  executor: Pick<Executor, 'generation' | 'retired' | 'environment' | 'accounts' | 'notionalLimits' | 'recentJobs'> & Parameters<typeof executionHttp>[0] & Partial<Pick<Executor, 'tradeRequestReaders'>>;
   accessToken: string;
   /** The page sessions; without them a store that lives as long as the server, holding `session` if given. */
   sessions?: SessionStore;
@@ -84,6 +86,7 @@ export interface HttpOptions {
   imports?: ImportChannel;
   views?: ExecutorViews;
   moduleHttp?: RegisteredModuleHttp;
+  tradeRequests?: Omit<TradeRequestStatusReaders, 'execution' | 'aster'>;
   shell?: ExecutorShell;
   /** The login password's digest; without one only the access token logs in. */
   password?: PasswordHash;
@@ -146,11 +149,13 @@ function addressFailures(make: () => LoginThrottle) {
 const sameSecret = (given: string, expected: string): boolean =>
   timingSafeEqual(createHash('sha256').update(given).digest(), createHash('sha256').update(expected).digest());
 
-export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
+export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp, tradeRequests, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
   if (!accessToken) throw new Error('需要访问令牌');
   if (session !== undefined && sameSecret(session, accessToken)) throw new Error('会话值不能与访问令牌相同');
   const sessions = given ?? openSessionStore({ seed: session === undefined ? [] : [session] });
-  const commonRoutes = registerModuleHttp([executionHttp(executor), operationsHttp(views)]);
+  const tradeReaders = { ...tradeRequests, ...executor.tradeRequestReaders };
+  const commonRoutes = registerModuleHttp([executionHttp(executor), operationsHttp(views), tradeRequestStatusHttp(tradeReaders)]);
+  const tradeWritePrefix = TRADE_REQUEST_WRITE_PREFIX + '/';
   // The executor records which session asked for each command; it gets a digest, so the stored rows never hold the cookie.
   const requestSessions = new WeakMap<IncomingMessage, { value: string; session: SessionInfo }>();
   const sessionId = (request: IncomingMessage): string => {
@@ -362,6 +367,9 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (!allowedHost(request.headers.host ?? '')) return send(response, 421, { code: 'host', message: '访问地址不在允许范围内' });
     if (privateSocket && request.headers[EXECUTION_HEADER] !== executionBuild) return send(response, 503, { code: 'execution_version', message: '页面与执行器版本尚未匹配，请稍后重试' }, { [EXECUTION_HEADER]: executionBuild });
     const url = new URL(request.url ?? '/', 'http://localhost');
+    if (request.url?.startsWith(tradeWritePrefix) && !url.pathname.startsWith(tradeWritePrefix)) {
+      return send(response, 404, { code: 'not_found', message: '不存在' });
+    }
     // Before the login and the cookie: a token never logs in, opens the page or acts as a session.
     if (request.headers.authorization !== undefined) return tokenRoute(request, response, url);
     if (request.method === 'POST' && url.pathname === '/login') return passwordLogin(request, response);
@@ -465,7 +473,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     return serve(request, response, url, kind);
   }
 
-  async function serveModule(request: IncomingMessage, response: ServerResponse, url: URL, method: string, moduleRoute: RegisteredModuleRoute): Promise<void> {
+  async function serveModule(request: IncomingMessage, response: ServerResponse, url: URL, method: string, moduleRoute: RegisteredModuleRoute, numberedWrite = false): Promise<void> {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     response.once('close', cancel);
@@ -479,8 +487,12 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     try {
       const context: ModuleRequest = {
         url, method, params: moduleRoute.params, signal: controller.signal,
+        ...(numberedWrite ? { numberedTradeWrite: true as const } : {}),
         ...(token ? { access: 'read-token' } : { access: 'session', sessionId: sessionId(request) }),
         readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
+          if (numberedWrite && (Array.isArray(body) || !validTradeRequestId((body as { requestId?: unknown } | null)?.requestId))) {
+            throw new ContractError(400, 'request_id', '交易请求须携带原编号');
+          }
           if (!token && method === 'POST') negotiate(request, response, url, body);
           return body;
         }),
@@ -508,6 +520,18 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   /** The routes behind the session (or the read-only token's whitelist), once the caller is let in. */
   async function serve(request: IncomingMessage, response: ServerResponse, url: URL, kind: ReturnType<typeof controlRoute>): Promise<void> {
     const method = request.method ?? '';
+    if (url.pathname.startsWith(tradeWritePrefix)) {
+      const original = method === 'POST' && !tokenAnswers.has(response) ? tradeRequestWriteTarget(url.pathname, tradeReaders) : undefined;
+      if (original !== undefined) {
+        const target = commonRoutes.match(method, original) ?? moduleHttp?.match(method, original);
+        if (target) {
+          const originalUrl = new URL(url);
+          originalUrl.pathname = original;
+          return serveModule(request, response, originalUrl, method, target, true);
+        }
+      }
+      return send(response, 404, { code: 'not_found', message: '不存在' });
+    }
     const commonRoute = commonRoutes.match(method, url.pathname);
     if (commonRoute) return serveModule(request, response, url, method, commonRoute);
     if (request.method === 'GET' && url.pathname === '/api/shell') {

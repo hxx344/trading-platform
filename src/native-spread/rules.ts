@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
+import { commandDigest, decidePreviewCommand, recordCommand, replayedCommand } from '../legs/command-receipts.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
@@ -81,7 +82,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   }
   function start(input: unknown, session: string, takePlan: (id: string) => NativeRulePreview) {
     const body = parseConfirm(input);
-    return hooks.fence(() => {
+    const kind = 'native-start', digest = commandDigest({ kind, previewId: body.previewId, confirmLive: true });
+    return decidePreviewCommand(db, hooks.fence, { requestId: body.requestId, kind, digest, session, target: body.previewId, acceptedAt: hooks.now() }, () => {
+      replayedCommand(db, body.requestId, kind, digest, session);
       const prior = db.prepare('SELECT id, request, session FROM native_spread_rules WHERE id=? OR request=?').all(body.previewId, body.requestId);
       if (prior.length) {
         if (prior.length !== 1 || prior[0]!.id !== body.previewId || prior[0]!.request !== body.requestId || prior[0]!.session !== session) reject('request_reused', '规则预览或请求编号已被使用', 409);
@@ -107,14 +110,29 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (rule.stopping) rule.positionVerified = false;
     rule.note = rule.positionVerified ? '已完成设定轮数' : '已停止自动触发，请在两家交易所核对持仓。' + reviewNote;
   }
-  function stop(id: string) {
-    const rule = read(id);
-    if (rule.phase === 'ended' || rule.stopping) return view(rule);
-    rule.stopping = true;
-    if (inFlight(rule.phase)) rule.note = '等待在途任务结清后停止';
-    else end(rule);
-    save(rule);
-    return view(rule);
+  function stop(id: string, request?: { requestId: string; session: string }) {
+    const kind = 'native-stop', digest = commandDigest({ kind, id });
+    let receiptUnavailable = false;
+    const result = hooks.fence(() => {
+      if (request && replayedCommand(db, request.requestId, kind, digest, request.session)) return view(read(id));
+      const rule = read(id);
+      if (rule.phase !== 'ended' && !rule.stopping) {
+        rule.stopping = true;
+        if (inFlight(rule.phase)) rule.note = '等待在途任务结清后停止';
+        else end(rule);
+        update(rule);
+      }
+      if (request) {
+        try { recordCommand(db, { ...request, kind, digest, target: id, acceptedAt: hooks.now() }); }
+        catch (error) {
+          if (!db.isTransaction) throw error;
+          receiptUnavailable = true;
+        }
+      }
+      return view(rule);
+    });
+    if (receiptUnavailable) reject('trade_request_unavailable', '规则停止已记录，请求回执暂不可用', 503);
+    return result;
   }
   function review(rule: Rule, reason: string) {
     openChecks.delete(rule.id); sources.delete(rule.id);
@@ -335,6 +353,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     }
   }
   return { guard, start, stop, resetOpenObservations,
+    readPublic: (id: string) => view(read(id)),
     requestStatus(previewId: string, requestId: string, session: string) {
       const rows = db.prepare('SELECT id,request,session FROM native_spread_rules WHERE id=? OR request=?').all(previewId, requestId);
       if (!rows.length) return null;

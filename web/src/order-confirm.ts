@@ -1,7 +1,7 @@
-import type { RequestIds } from './request-ids.ts';
+import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
 
 /** 共享实盘下单确认、未知结果离开确认与结果文案工具（由原油/海力士/金油页及海力士调平共用）。 */
-export const LEAVE_UNANSWERED_CONFIRM = '上次确认没有收到应答，可能已经受理并下单。返回修改后会放弃核对，再次预览确认会是新的请求，可能重复下单。确定返回？';
+export const LEAVE_UNANSWERED_CONFIRM = '上次确认可能已经受理。返回后会保留原请求编号，可在待核对交易请求中查询。确定返回？';
 
 export type OrderConfirmMessage = { tone: 'ok' | 'err' | 'muted'; text: string };
 
@@ -19,7 +19,8 @@ export const statusOf = (error: unknown): number | undefined => {
 // A refusal given before the executor looks the id up (401, 403, 421, 5xx) or a reused id leaves the first request's result unknown.
 export const confirmRefused = (error: unknown): boolean => {
   const status = statusOf(error);
-  return (status === 400 || status === 409) && (error as { code?: unknown } | null)?.code !== 'request_reused';
+  const code = (error as { code?: unknown } | null)?.code;
+  return (status === 400 || status === 409) && typeof code === 'string' && code !== '' && code !== 'request_reused';
 };
 
 export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -41,7 +42,10 @@ export interface OrderConfirmOptions<R> {
   confirmText: string;
   confirmTitle: string;
   dialog: DialogConfirmGuard;
-  ids: RequestIds;
+  slot: string;
+  label: string;
+  operation: 'confirm' | 'confirm-four-leg';
+  tracker?: Pick<typeof tradeRequests, 'has' | 'submit'>;
   isBusy: () => boolean;
   setBusy: (busy: boolean) => void;
   currentPreviewId: () => string | undefined;
@@ -56,33 +60,39 @@ export interface OrderConfirmOptions<R> {
 /** 弹窗确认并按 previewId 发送幂等确认请求；未知结果保留 requestId 与 unanswered 状态。 */
 export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): Promise<void> {
   const {
-    previewId, confirmText, confirmTitle, dialog, ids, isBusy, setBusy,
+    previewId, confirmText, confirmTitle, dialog, slot, label, operation, tracker = tradeRequests, isBusy, setBusy,
     currentPreviewId, send, formatAccepted, onAccepted, clearPreview, setUnanswered, setMessage,
   } = options;
   if (isBusy()) return;
-  if (!await dialog.confirm(confirmText, { title: confirmTitle, confirmLabel: '确定发送', tone: 'danger' })) return;
-  if (!dialog.isAlive() || isBusy() || currentPreviewId() !== previewId) return;
-  setBusy(true);
-  setMessage({ tone: 'muted', text: '发送中…' });
+  let ownsBusy = false;
   try {
-    const accepted = await ids.run('confirm', previewId, async requestId => {
+    const recovering = tracker.has(slot);
+    if (!recovering && !await dialog.confirm(confirmText, { title: confirmTitle, confirmLabel: '确定发送', tone: 'danger' })) return;
+    if (!dialog.isAlive() || isBusy() || currentPreviewId() !== previewId) return;
+    ownsBusy = true;
+    setBusy(true);
+    setMessage({ tone: 'muted', text: recovering ? '正在核对原请求…' : '发送中…' });
+    const answer = await tracker.submit({ slot, label, domain: 'execution', operation }, async requestId => {
       const result = await send(requestId);
       return { result, text: formatAccepted(result) };
-    }, confirmRefused);
+    }, { refused: confirmRefused });
     if (!dialog.isAlive()) return;
     clearPreview();
     setUnanswered(null);
-    setMessage({ tone: 'ok', text: accepted.text });
-    onAccepted(accepted.result);
+    if (answer.state === 'submitted') {
+      setMessage({ tone: 'ok', text: answer.value.text });
+      onAccepted(answer.value.result);
+    } else {
+      setMessage({ tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });
+    }
   } catch (error) {
     if (!dialog.isAlive()) return;
-    // Without an answer the job may have been accepted: the retry reuses the request id, so it cannot run twice.
-    // Only the confirm's own refusal settles it; anything else (no answer, 401, 5xx, a reused id) keeps the result unknown and the id for the retry.
-    const unknown = !confirmRefused(error);
-    setUnanswered(unknown ? previewId : null);
-    setMessage({ tone: 'err', text: unknown ? `${errorText(error)}（结果未知，可再次点击确认，沿用同一请求编号）` : errorText(error) });
+    let unanswered = false;
+    try { unanswered = tracker.has(slot); } catch { /* The error already explains why storage is unavailable. */ }
+    setUnanswered(unanswered ? previewId : null);
+    setMessage({ tone: 'err', text: errorText(error) });
   } finally {
-    setBusy(false);
+    if (ownsBusy) setBusy(false);
   }
 }
 

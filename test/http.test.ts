@@ -5,12 +5,15 @@ import { request as httpRequest } from 'node:http';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer, sessionCookieName } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { openSessionStore } from '../src/sessions.ts';
 import { assertDedicatedDataDir, writeAccessUrl } from '../src/main.ts';
 import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../src/trade-request.ts';
 import { bindAccounts, chaseIntent, createHarness, openIntent, settle } from './harness.ts';
 
 const TOKEN = 'http-access-token-0001';
@@ -497,4 +500,172 @@ test('HTTP：/api/native-spread/state 返回三币种分离脱敏组合快照，
     await new Promise(resolve => server.close(resolve));
     h.dispose();
   }
+});
+
+const jsonAs = async <T>(response: Response) => await response.json() as T;
+
+const requestStatus = (base: string, domain: string, operation: string, requestId: string, cookie?: string) =>
+  fetch(base + TRADE_REQUEST_STATUS_PATH + '?' + new URLSearchParams({ domain, operation, requestId }), { headers: cookie ? { cookie } : {} });
+
+test('HTTP v1：确认响应丢失后同号查原任务；隔离会话，旧确认接口保持原响应', () => withServer(async (base, cookie, h) => {
+  const preview = await jsonAs<{ id: string }>(await post(base, '/api/preview', openIntent(), { cookie }));
+  const requestId = randomUUID(), body = { previewId: preview.id, requestId, confirmLive: true };
+  const [first, replay] = await Promise.all([
+    post(base, tradeRequestWritePath('/api/confirm'), body, { cookie }), post(base, '/api/confirm', body, { cookie }),
+  ]);
+  assert.equal(first.status, 200);
+  assert.equal(replay.status, 200);
+  await first.body?.cancel(); // The caller can lose the submit response after acceptance.
+  const duplicate = await jsonAs<{ accepted: boolean; job: { id: string } }>(replay);
+  assert.equal(duplicate.accepted, true);
+  const response = await requestStatus(base, 'execution', 'confirm', requestId, cookie);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.status, 200);
+  const answer = await jsonAs<{ receipt: unknown; result: { value: { status: string } } }>(response);
+  assert.deepEqual(answer.receipt, { acceptedAt: h.clock.now, reference: { kind: 'job', id: duplicate.job.id } });
+  assert.equal(answer.result.value.status, 'accepted');
+  assert.doesNotMatch(JSON.stringify(answer), /accountKey|BN1001|BY2002|"session"/);
+  assert.equal(h.ex.recentJobs(10).length, 1);
+  assert.equal((await requestStatus(base, 'execution', 'confirm', requestId)).status, 401);
+  const unknown = { version: 1, domain: 'execution', operation: 'confirm', requestId, state: 'unknown' };
+  assert.deepEqual(await (await requestStatus(base, 'execution', 'confirm', requestId, await login(base))).json(), unknown);
+  assert.deepEqual(await (await requestStatus(base, 'execution', 'stop', requestId, cookie)).json(), { ...unknown, operation: 'stop' });
+  const conflict = await post(base, '/api/confirm', { ...body, previewId: randomUUID() }, { cookie });
+  assert.equal(conflict.status, 409);
+  assert.equal((await jsonAs<{ code: string }>(conflict)).code, 'request_reused');
+  const stopped = await post(base, `/api/jobs/${duplicate.job.id}/stop`, { requestId: randomUUID() }, { cookie });
+  assert.equal(stopped.status, 200);
+  await settle(h, duplicate.job.id);
+  assert.equal((await jsonAs<{ result: { value: { status: string } } }>(await requestStatus(base, 'execution', 'confirm', requestId, cookie))).result.value.status, 'stopped');
+}));
+
+test('HTTP v1：受理事务回滚时没有回执、任务或锁', () => withServer(async (base, cookie, h) => {
+  const preview = await jsonAs<{ id: string }>(await post(base, '/api/preview', openIntent(), { cookie }));
+  const requestId = randomUUID(), body = { previewId: preview.id, requestId, confirmLive: true };
+  h.store.db.exec(`CREATE TRIGGER test_receipt_failed BEFORE INSERT ON commands WHEN NEW.request_id='${requestId}'
+    BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`);
+  assert.equal((await post(base, '/api/confirm', body, { cookie })).status, 500);
+  assert.equal((await jsonAs<{ state: string }>(await requestStatus(base, 'execution', 'confirm', requestId, cookie))).state, 'unknown');
+  assert.equal(h.ex.recentJobs(10).length, 0);
+  assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM locks').get()!.n, 0);
+  h.store.db.exec('DROP TRIGGER test_receipt_failed');
+  assert.equal((await post(base, '/api/confirm', body, { cookie })).status, 200);
+}));
+
+test('HTTP v1：ASTER 回执只认原会话、动作与配对，旧开关重放不会重新打开', () => withServer(async (base, cookie, h) => {
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const pairId = SIM_TRANSFER_PAIR.id, requestId = randomUUID();
+  const prefix = '/api/transfer-pairs/' + pairId;
+  const enabled = await post(base, tradeRequestWritePath(`/api/transfer-pairs/${pairId}/enable`), { requestId }, { cookie });
+  assert.equal(enabled.status, 200);
+  assert.equal((await jsonAs<{ enabled: boolean }>(enabled)).enabled, true);
+  const disabled = await post(base, prefix + '/disable', { requestId: randomUUID() }, { cookie });
+  assert.equal(disabled.status, 200);
+  type SwitchStatus = { state: string; receipt: { reference: unknown }; result: { value: { phase: string; pair: { enabled: boolean } } } };
+  const answer = await jsonAs<SwitchStatus>(await requestStatus(base, 'aster', 'transfer-switch', requestId, cookie));
+  assert.equal(answer.state, 'accepted');
+  assert.deepEqual(answer.receipt.reference, { kind: 'transfer-pair', id: pairId });
+  assert.equal(answer.result.value.phase, 'superseded');
+  assert.equal(answer.result.value.pair.enabled, false);
+  const conflict = await post(base, prefix + '/disable', { requestId }, { cookie });
+  assert.equal(conflict.status, 409);
+  assert.equal((await jsonAs<{ code: string }>(conflict)).code, 'request_reused');
+  assert.equal((await jsonAs<{ enabled: boolean }>(await post(base, prefix + '/enable', { requestId }, { cookie }))).enabled, false);
+  h.ex.registerTransferPair({ ...SIM_TRANSFER_PAIR, long: `0x${'d'.repeat(40)}` });
+  const afterChange = await jsonAs<{ state: string; result: unknown }>(await requestStatus(base, 'aster', 'transfer-switch', requestId, cookie));
+  assert.equal(afterChange.state, 'accepted');
+  assert.deepEqual(afterChange.result, { state: 'unavailable' });
+}));
+
+test('HTTP v1：两腿及四腿确认的明确预览拒绝可按原号核对，跨会话和错误操作不可见', () => withServer(async (base, cookie, h) => {
+  for (const [operation, path] of [['confirm', '/api/confirm'], ['confirm-four-leg', '/api/four-leg/confirm']] as const) {
+    const body = { previewId: randomUUID(), requestId: randomUUID(), confirmLive: true };
+    const refused = await post(base, path, body, { cookie });
+    assert.equal(refused.status, 409);
+    assert.equal((await jsonAs<{ code: string }>(refused)).code, 'preview_invalid');
+    const key = { version: 1, domain: 'execution', operation, requestId: body.requestId };
+    const answer = await requestStatus(base, 'execution', operation, body.requestId, cookie);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(await answer.json(), { ...key, state: 'rejected', code: 'precondition_failed' });
+    assert.deepEqual(await (await requestStatus(base, 'execution', operation, body.requestId, await login(base))).json(),
+      { ...key, state: 'unknown' });
+    assert.deepEqual(await (await requestStatus(base, 'execution', 'native-start', body.requestId, cookie)).json(),
+      { ...key, operation: 'native-start', state: 'unknown' });
+
+    const replay = await post(base, path, body, { cookie });
+    assert.equal((await jsonAs<{ code: string }>(replay)).code, 'preview_invalid');
+    const changed = await post(base, path, { ...body, previewId: randomUUID() }, { cookie });
+    assert.equal((await jsonAs<{ code: string }>(changed)).code, 'request_reused');
+    assert.equal(h.ex.recentJobs(10).length, 0);
+  }
+}));
+
+test('HTTP v1：写入别名保留原鉴权、标记、输入检查，只开放登记的 POST', () => withServer(async (base, cookie, h) => {
+  const preview = await jsonAs<{ id: string }>(await post(base, '/api/preview', openIntent(), { cookie }));
+  const path = tradeRequestWritePath('/api/confirm');
+  const body = { previewId: preview.id, requestId: randomUUID(), confirmLive: true };
+  assert.equal((await post(base, path, body, {})).status, 401);
+  assert.equal((await post(base, path, body, { cookie, 'x-pa-executor': '0' })).status, 403);
+  assert.equal((await fetch(base + path, { headers: { cookie } })).status, 404);
+  assert.equal((await post(base, tradeRequestWritePath('/api/session/logout-all'), {}, { cookie })).status, 404);
+  assert.equal((await post(base, tradeRequestWritePath('/api/preview'), openIntent(), { cookie })).status, 404);
+  assert.equal((await post(base, path, { ...body, requestId: undefined }, { cookie })).status, 400);
+  assert.equal(h.ex.recentJobs(10).length, 0);
+  assert.equal((await post(base, path, body, { cookie })).status, 200);
+  assert.equal(h.ex.recentJobs(10).length, 1);
+}));
+
+test('HTTP v1：正式 v0.166.2 找不到新版写入路径，不确认或启用', async t => {
+  const oldSource = process.env.TP_TRADE_REQUEST_ROLLBACK_SOURCE;
+  if (!oldSource) { t.skip('没有提供 v0.166.2 源码'); return; }
+  const fixture = await import(pathToFileURL(join(oldSource, 'test/executor-http-fixture.ts')).href) as typeof import('./executor-http-fixture.ts');
+  const baseline = await import(pathToFileURL(join(oldSource, 'test/harness.ts')).href) as typeof import('./harness.ts');
+  const h = baseline.createHarness();
+  baseline.bindAccounts(h.ex);
+  h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
+  const server = fixture.createExecutorServer({ executor: h.ex, accessToken: TOKEN });
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const cookie = await login(base);
+    const enable = '/api/transfer-pairs/sim-pair/enable', requestId = randomUUID();
+    const preview = await jsonAs<{ id: string }>(await post(base, '/api/preview', openIntent(), { cookie }));
+    const body = { previewId: preview.id, requestId: randomUUID(), confirmLive: true };
+    assert.equal((await post(base, tradeRequestWritePath('/api/confirm'), body, { cookie })).status, 404);
+    assert.equal((await post(base, tradeRequestWritePath(enable), { requestId }, { cookie })).status, 404);
+    assert.equal(h.ex.recentJobs(10).length, 0);
+    assert.equal(h.ex.transferPairs()[0]!.enabled, false);
+    assert.equal((await post(base, '/api/confirm', body, { cookie })).status, 200);
+    assert.equal((await post(base, enable, { requestId }, { cookie })).status, 200);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    h.dispose();
+  }
+});
+
+test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标记', async t => {
+  const h = createHarness(), path = '/api/crossex/receipt-fixture';
+  t.after(() => h.dispose());
+  const readTokens = createReadTokens({ dir: h.dir, log: () => {} });
+  const issued = readTokens.generate({ name: 'ro', scopes: ['public', 'system', 'portfolio'] });
+  const moduleHttp = registerModuleHttp([{ key: 'receiptFixture', enabled: () => true, routes: [{
+    method: 'POST', path, async handle(request) {
+      await request.readJson();
+      return { status: 200, body: { numbered: request.numberedTradeWrite === true, session: request.access === 'session' } };
+    },
+  }] }]);
+  const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, moduleHttp, readTokens, tradeRequests: {
+    crossex: { operations: ['fixture'], writePaths: [path], read: () => ({ state: 'unknown' }) },
+  } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const cookie = await login(base), requestId = randomUUID();
+    const legacy = await post(base, path, { requestId, numberedTradeWrite: true }, { cookie, 'x-numbered-trade-write': 'true' });
+    assert.deepEqual(await legacy.json(), { numbered: false, session: true });
+    const versioned = await post(base, tradeRequestWritePath(path), { requestId }, { cookie });
+    assert.deepEqual(await versioned.json(), { numbered: true, session: true });
+    const readOnly = await post(base, tradeRequestWritePath(path), { requestId }, { authorization: 'Bearer ' + issued.token, cookie });
+    assert.equal(readOnly.status, 403);
+  } finally { await new Promise(resolve => server.close(resolve)); }
 });

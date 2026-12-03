@@ -2,250 +2,172 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/api.ts';
 import { acceptedFourLegText, acceptedJobText, confirmRefused, executeOrderConfirm, leaveOrderPreview } from '../src/order-confirm.ts';
-import { RequestIds } from '../src/request-ids.ts';
+import { createTradeRequestTracker, pendingTradeRequests, TradeRequestPending } from '../src/trade-request-client.ts';
 
-function setup({ previewId = 'prev-1', alive = true, confirmAnswer = true } = {}) {
-  let busy = false, currentId = previewId, unanswered = null, message = null, isAlive = alive;
-  let seq = 0;
-  const accepted = [], confirms = [];
-  const ids = new RequestIds(() => `req-${++seq}`);
+const id = number => `12345678-0000-0000-0000-${String(number).padStart(12, '0')}`;
+const accepted = (value, kind = 'job') => ({
+  state: 'accepted', receipt: { acceptedAt: 123, reference: { kind, id: 'original' } }, result: { state: 'available', value },
+});
+
+function setup({ previewId = 'prev-1', confirmAnswer = true } = {}) {
+  let busy = false, currentId = previewId, unanswered = null, message = null, alive = true, seq = 0;
+  let resolution = { state: 'unknown' };
+  const jobs = [], confirms = [], reads = [];
+  const items = new Map();
+  const storage = () => ({ getItem: key => items.get(key) ?? null, setItem: (key, value) => items.set(key, value), removeItem: key => items.delete(key) });
+  const tracker = () => createTradeRequestTracker({
+    storage, makeId: () => id(++seq), read: async (domain, operation, requestId) => { reads.push({ domain, operation, requestId }); return resolution; },
+  });
+  const first = tracker();
   const dialog = {
-    async confirm(text, opts) { confirms.push({ text, opts }); return typeof confirmAnswer === 'function' ? confirmAnswer(text, opts) : confirmAnswer; },
-    isAlive: () => isAlive,
+    async confirm(text, opts) { confirms.push({ text, opts }); return confirmAnswer; },
+    isAlive: () => alive,
   };
   return {
-    dialog, ids, accepted, confirms,
-    setBusyValue: v => { busy = v; },
-    setPreviewId: id => { currentId = id; },
-    setAlive: v => { isAlive = v; },
+    dialog, tracker, first, jobs, confirms, reads,
+    resolve: next => { resolution = next; },
+    setBusy: value => { busy = value; },
+    setPreview: value => { currentId = value; },
+    setAlive: value => { alive = value; },
     state: () => ({ busy, currentId, unanswered, message }),
     options: (overrides = {}) => ({
       previewId,
-      confirmText: '确认发送测试单',
-      confirmTitle: '确认实盘执行',
-      dialog,
-      ids,
-      isBusy: () => busy,
-      setBusy: next => { busy = next; },
-      currentPreviewId: () => currentId,
-      send: async requestId => ({ duplicate: false, job: { id: `job-${requestId}-1234`, status: 'accepted' } }),
+      confirmText: '确认发送测试单', confirmTitle: '确认实盘执行',
+      dialog, slot: 'oil-confirm', label: '原油确认', operation: 'confirm', tracker: first,
+      isBusy: () => busy, setBusy: next => { busy = next; }, currentPreviewId: () => currentId,
+      send: async requestId => ({ duplicate: false, job: { id: `job-${requestId}`, status: 'accepted' } }),
       formatAccepted: result => acceptedJobText(result, '已受理'),
-      onAccepted: result => accepted.push(result.job),
-      clearPreview: () => { currentId = undefined; },
-      setUnanswered: value => { unanswered = value; },
+      onAccepted: result => jobs.push(result.job),
+      clearPreview: () => { currentId = undefined; }, setUnanswered: value => { unanswered = value; },
       setMessage: value => { message = value; },
       ...overrides,
     }),
   };
 }
 
-test('executeOrderConfirm：成功受理清预览并注销 requestId；未知失败保留 requestId 供同号重试，4xx 明确拒绝销毁 requestId', async () => {
-  const s = setup();
-  let calls = 0;
-  const seenIds = [];
-
-  // 1. Network error (no status) -> unanswered kept, requestId retained for retry.
-  await executeOrderConfirm(s.options({
-    send: async requestId => { seenIds.push(requestId); calls++; throw new Error('断网'); },
-  }));
-  assert.equal(calls, 1);
+test('确认掉答后刷新和重复点击只读原号，待核对与暂不可读均保留编号', async () => {
+  const s = setup(), sends = [];
+  const send = async number => { sends.push(number); throw new ApiError('暂不可读', 503); };
+  await executeOrderConfirm(s.options({ send }));
+  assert.deepEqual(sends, [id(1)]);
   assert.equal(s.state().unanswered, 'prev-1');
-  assert.equal(s.state().currentId, 'prev-1');
-  assert.match(s.state().message.text, /结果未知，可再次点击确认/);
-  assert.equal(s.state().busy, false);
-
-  // 2. Retry reuses exact same requestId and succeeds.
-  await executeOrderConfirm(s.options({
-    send: async requestId => { seenIds.push(requestId); return { duplicate: true, job: { id: 'abcdef1234', status: 'accepted' } }; },
-  }));
-  assert.deepEqual(seenIds, ['req-1', 'req-1']);
-  assert.equal(s.state().unanswered, null);
+  assert.match(s.state().message.text, /无法确认受理结果/);
+  const refreshed = s.tracker();
+  s.resolve({ state: 'unavailable' });
+  await executeOrderConfirm(s.options({ tracker: refreshed, send }));
+  assert.match(s.state().message.text, /暂不可读/);
+  assert.equal(s.confirms.length, 1, '重复点击只查询，不打开发送确认');
+  const [record] = pendingTradeRequests(refreshed.snapshot());
+  assert.equal(record.requestId, id(1));
+  s.resolve(accepted({ status: 'running' }));
+  await executeOrderConfirm(s.options({ tracker: refreshed, send }));
+  assert.deepEqual(sends, [id(1)]);
+  assert.ok(s.reads.every(call => call.requestId === record.requestId && call.operation === 'confirm'));
+  assert.equal(refreshed.snapshot(), null);
   assert.equal(s.state().currentId, undefined);
-  assert.equal(s.accepted.length, 1);
-  assert.match(s.state().message.text, /该请求已受理过/);
-
-  // 3. Explicit 400 refusal clears unanswered and retires requestId, while request_reused keeps unanswered.
-  s.setPreviewId('prev-1');
-  await executeOrderConfirm(s.options({
-    send: async requestId => { seenIds.push(requestId); throw new ApiError('余额不足', 400, 'insufficient'); },
-  }));
-  assert.equal(seenIds.at(-1), 'req-2');
-  assert.equal(s.state().unanswered, null);
-  assert.equal(confirmRefused(new ApiError('reused', 409, 'request_reused')), false);
-
-  // Next attempt allocates fresh req-3 after 400 settled req-2.
-  await executeOrderConfirm(s.options({
-    send: async requestId => { seenIds.push(requestId); throw new ApiError('stale', 409, 'request_reused'); },
-  }));
-  assert.equal(seenIds.at(-1), 'req-3');
-  assert.equal(s.state().unanswered, 'prev-1');
+  assert.match(s.state().message.text, /已核实受理 original/);
 });
 
-test('executeOrderConfirm：确认取消、并发 busy、预览已变化或组件卸载均不发送且清理正确', async () => {
+test('明确的首次拒绝清理记录，伪成功和冲突改走原号查询', async () => {
+  const s = setup(), sends = [];
+  await executeOrderConfirm(s.options({ send: async number => { sends.push(number); throw new ApiError('被锁定', 409, 'symbol_locked'); } }));
+  assert.equal(s.first.snapshot(), null);
+  assert.match(s.state().message.text, /被锁定/);
+  await executeOrderConfirm(s.options({ send: async number => { sends.push(number); return { job: null }; } }));
+  assert.equal(s.state().unanswered, 'prev-1');
+  assert.deepEqual(sends, [id(1), id(2)]);
+  assert.equal(confirmRefused(new ApiError('reused', 409, 'request_reused')), false);
+  assert.equal(confirmRefused(new ApiError('proxy conflict', 409)), false);
+  assert.equal(confirmRefused(new ApiError('session lost', 401, 'session')), false);
+  assert.deepEqual(pendingTradeRequests(s.first.snapshot()).map(record => record.requestId), [id(2)]);
+  assert.throws(() => acceptedJobText({}, '已受理'), /确认响应缺少任务编号/);
+  assert.throws(() => acceptedFourLegText({ group: 'group', jobs: [] }), /确认响应缺少四腿任务编号/);
+  assert.match(acceptedFourLegText({ group: 'group12345', jobs: [{ id: 'aaaa1111' }, { id: 'bbbb2222' }] }), /四腿组 group123，任务 aaaa1111、bbbb2222/);
+});
+
+test('确认成功、取消、预览切换、并发 busy 和卸载', async () => {
+  const ok = setup();
+  await executeOrderConfirm(ok.options());
+  assert.equal(ok.state().currentId, undefined);
+  assert.equal(ok.state().unanswered, null);
+  assert.equal(ok.jobs.length, 1);
+  assert.equal(ok.first.snapshot(), null);
+
   const canceled = setup({ confirmAnswer: false });
   let sent = 0;
-  await executeOrderConfirm(canceled.options({ send: async () => { sent++; return {}; } }));
-  assert.equal(sent, 0);
-
+  const send = async () => { sent++; return {}; };
+  await executeOrderConfirm(canceled.options({ send }));
   const changed = setup();
-  changed.options();
-  await executeOrderConfirm(changed.options({
-    dialog: { async confirm() { changed.setPreviewId('prev-2'); return true; }, isAlive: () => true },
-    send: async () => { sent++; return {}; },
+  await executeOrderConfirm(changed.options({ dialog: { async confirm() { changed.setPreview('new-preview'); return true; }, isAlive: () => true }, send }));
+  const busy = setup();
+  busy.setBusy(true);
+  await executeOrderConfirm(busy.options({ send }));
+  assert.equal(busy.state().busy, true);
+  const raced = setup();
+  await executeOrderConfirm(raced.options({
+    dialog: { async confirm() { raced.setBusy(true); return true; }, isAlive: () => true }, send,
   }));
+  assert.equal(raced.state().busy, true);
   assert.equal(sent, 0);
 
-  const busyCase = setup();
-  busyCase.setBusyValue(true);
-  await executeOrderConfirm(busyCase.options({ send: async () => { sent++; return {}; } }));
-  assert.equal(sent, 0);
-  assert.equal(busyCase.confirms.length, 0);
-
-  const unmounted = setup();
-  await executeOrderConfirm(unmounted.options({
-    send: async () => { unmounted.setAlive(false); return { job: { id: 'j1', status: 'accepted' } }; },
-  }));
-  assert.equal(unmounted.accepted.length, 0);
-  assert.equal(unmounted.state().busy, false);
+  const dead = setup();
+  await executeOrderConfirm(dead.options({ send: async () => { dead.setAlive(false); throw new Error('断网'); } }));
+  assert.equal(dead.state().busy, false);
+  assert.equal(dead.state().unanswered, null);
+  assert.equal(pendingTradeRequests(dead.first.snapshot()).length, 1);
 });
 
-test('leaveOrderPreview：无未知结果直接清理；有未知结果须二次确认且确认期间换预览不误清', async () => {
+test('离开预览保留待核对状态且切换预览不会误清', async () => {
   let cleared = 0;
   const s = setup();
-  await leaveOrderPreview({
-    dialog: s.dialog,
-    isBusy: () => false,
-    currentPreviewId: () => 'prev-1',
-    unansweredId: null,
-    onClear: () => { cleared++; },
-  });
+  const options = { dialog: s.dialog, isBusy: () => false, currentPreviewId: () => 'prev-1', onClear: () => { cleared++; } };
+  await leaveOrderPreview({ ...options, unansweredId: null });
   assert.equal(cleared, 1);
   assert.equal(s.confirms.length, 0);
-
-  // With unanswered: confirm false keeps preview; confirm true clears; switched preview aborts clear.
   const denied = setup({ confirmAnswer: false });
-  await leaveOrderPreview({
-    dialog: denied.dialog,
-    isBusy: () => false,
-    currentPreviewId: () => 'prev-1',
-    unansweredId: 'prev-1',
-    onClear: () => { cleared++; },
-  });
+  await leaveOrderPreview({ ...options, dialog: denied.dialog, unansweredId: 'prev-1' });
   assert.equal(cleared, 1);
-  assert.equal(denied.confirms.length, 1);
-
   let current = 'prev-1';
-  const switched = {
-    async confirm() { current = 'prev-2'; return true; },
-    isAlive: () => true,
-  };
-  await leaveOrderPreview({
-    dialog: switched,
-    isBusy: () => false,
-    currentPreviewId: () => current,
-    unansweredId: 'prev-1',
-    onClear: () => { cleared++; },
-  });
+  await leaveOrderPreview({ ...options, unansweredId: 'prev-1', currentPreviewId: () => current,
+    dialog: { async confirm() { current = 'prev-2'; return true; }, isAlive: () => true } });
   assert.equal(cleared, 1);
 });
 
-test('executeOrderConfirm：500/401/403与空对象响应保留 requestId 与预览，非 request_reused 409 注销 requestId，卸载失败路径不更新状态', async () => {
-  for (const status of [500, 401, 403]) {
-    const s = setup();
-    const seen = [];
-    await executeOrderConfirm(s.options({
-      send: async requestId => { seen.push(requestId); throw new ApiError(`fail-${status}`, status); },
-    }));
-    await executeOrderConfirm(s.options({
-      send: async requestId => { seen.push(requestId); return { duplicate: true, job: { id: 'settled123', status: 'accepted' } }; },
-    }));
-    assert.deepEqual(seen, ['req-1', 'req-1'], `HTTP ${status} 须保留 requestId`);
-  }
+test('ASTER 只在确认已受理且仍在核对归属时按原号继续，未知绝不发送', async () => {
+  const s = setup(), scope = { slot: 'pair-enabled', label: '启用配对', domain: 'aster', operation: 'transfer-switch' };
+  const sent = [];
+  await assert.rejects(s.first.submit(scope, async number => { sent.push(number); throw new Error('连接中断'); }), TradeRequestPending);
+  await assert.rejects(s.tracker().submit(scope, async number => { sent.push(number); }, { continueTransferCheck: true }), TradeRequestPending);
+  s.resolve(accepted({ phase: 'checking' }, 'transfer-pair'));
+  const record = pendingTradeRequests(s.first.snapshot())[0];
+  await s.first.recover(record);
+  assert.equal(pendingTradeRequests(s.first.snapshot()).length, 1);
+  await s.tracker().submit(scope, async number => { sent.push(number); return { enabled: true }; }, { continueTransferCheck: true });
+  assert.deepEqual(sent, [id(1), id(1)]);
+  assert.equal(s.first.snapshot(), null);
+});
 
-  // Empty/malformed {} response must throw inside ids.run BEFORE retiring requestId or clearing preview.
-  const empty = setup();
-  const seenEmpty = [];
-  await executeOrderConfirm(empty.options({
-    send: async requestId => { seenEmpty.push(requestId); return {}; },
-  }));
-  assert.equal(empty.state().currentId, 'prev-1');
-  assert.equal(empty.state().unanswered, 'prev-1');
-  assert.match(empty.state().message.text, /确认响应缺少任务编号.*沿用同一请求编号/);
-  await executeOrderConfirm(empty.options({
-    send: async requestId => { seenEmpty.push(requestId); return { duplicate: true, job: { id: 'ok12345678', status: 'accepted' } }; },
-  }));
-  assert.deepEqual(seenEmpty, ['req-1', 'req-1']);
-  assert.equal(empty.state().currentId, undefined);
-  assert.equal(empty.state().unanswered, null);
+test('原号查到权威拒绝才把曾经掉答的记录清除，第二次点击不提交', async () => {
+  const s = setup(), sends = [];
+  const send = async number => { sends.push(number); throw new Error('连接中断'); };
+  await executeOrderConfirm(s.options({ send }));
+  assert.equal(pendingTradeRequests(s.first.snapshot()).length, 1);
+  s.resolve({ state: 'rejected', code: 'precondition_failed' });
+  await executeOrderConfirm(s.options({ tracker: s.tracker(), send }));
+  assert.deepEqual(sends, [id(1)]);
+  assert.equal(s.first.snapshot(), null);
+  assert.match(s.state().message.text, /已核实原请求被拒绝，未派发/);
+});
 
-  // Non-request_reused 409 retires requestId and clears unanswered.
-  const conflict = setup();
-  const seen409 = [];
-  await executeOrderConfirm(conflict.options({
-    send: async requestId => { seen409.push(requestId); throw new ApiError('被锁定', 409, 'locked'); },
-  }));
-  assert.equal(conflict.state().unanswered, null);
-  await executeOrderConfirm(conflict.options({
-    send: async requestId => { seen409.push(requestId); return { duplicate: false, job: { id: 'next123456', status: 'accepted' } }; },
-  }));
-  assert.deepEqual(seen409, ['req-1', 'req-2']);
-
-  // Four-leg accepted formatter + malformed input checks (including empty jobs array).
-  assert.match(acceptedFourLegText({ group: 'group12345', jobs: [{ id: 'aaaa1111' }, { id: 'bbbb2222' }] }), /已受理：四腿组 group123，任务 aaaa1111、bbbb2222/);
-  assert.match(acceptedFourLegText({ duplicate: true, group: 'group12345', jobs: [{ id: 'aaaa1111' }] }), /该请求已受理过：四腿组 group123/);
-  assert.throws(() => acceptedJobText({}, '已受理'), /确认响应缺少任务编号/);
-  assert.throws(() => acceptedFourLegText({}), /确认响应缺少四腿任务编号/);
-  assert.throws(() => acceptedFourLegText({ group: 'g1', jobs: [] }), /确认响应缺少四腿任务编号/);
-  assert.throws(() => acceptedFourLegText({ group: 'g1', jobs: [{}] }), /确认响应缺少四腿任务编号/);
-
-  // Real caller pattern `result?.job?.status ?? ''` must reach acceptedJobText without TypeError and preserve requestId/preview.
-  for (const malformed of [{}, { job: null }]) {
-    const callerState = setup();
-    const seenIds = [];
-    await executeOrderConfirm(callerState.options({
-      send: async requestId => { seenIds.push(requestId); return malformed; },
-      formatAccepted: result => acceptedJobText(result, result?.job?.status ?? ''),
-    }));
-    assert.equal(callerState.state().currentId, 'prev-1');
-    assert.equal(callerState.state().unanswered, 'prev-1');
-    assert.match(callerState.state().message.text, /^确认响应缺少任务编号（结果未知/);
-    await executeOrderConfirm(callerState.options({
-      send: async requestId => { seenIds.push(requestId); return { duplicate: true, job: { id: 'ok88888888', status: 'accepted' } }; },
-      formatAccepted: result => acceptedJobText(result, result?.job?.status ?? ''),
-    }));
-    assert.deepEqual(seenIds, ['req-1', 'req-1']);
-    assert.equal(callerState.state().unanswered, null);
-  }
-
-  // Empty four-leg jobs array in executeOrderConfirm also preserves requestId and preview.
-  const emptyFour = setup();
-  await executeOrderConfirm(emptyFour.options({
-    send: async () => ({ group: 'g1', jobs: [] }),
-    formatAccepted: acceptedFourLegText,
-  }));
-  assert.equal(emptyFour.state().currentId, 'prev-1');
-  assert.equal(emptyFour.state().unanswered, 'prev-1');
-  assert.match(emptyFour.state().message.text, /^确认响应缺少四腿任务编号（结果未知/);
-
-  // Unmounted on catch branch resets busy without touching message or unanswered.
-  const deadErr = setup();
-  await executeOrderConfirm(deadErr.options({
-    send: async () => { deadErr.setAlive(false); throw new Error('断网'); },
-  }));
-  assert.equal(deadErr.state().busy, false);
-  assert.equal(deadErr.state().unanswered, null);
-  assert.equal(deadErr.state().message.text, '发送中…');
-
-  // leaveOrderPreview guards busy and unmounted after confirm.
-  let extraClears = 0;
-  await leaveOrderPreview({ dialog: deadErr.dialog, isBusy: () => true, currentPreviewId: () => 'prev-1', unansweredId: null, onClear: () => { extraClears++; } });
-  const deadLeave = setup();
-  await leaveOrderPreview({
-    dialog: { async confirm() { deadLeave.setAlive(false); return true; }, isAlive: () => deadLeave.dialog.isAlive() },
-    isBusy: () => false,
-    currentPreviewId: () => 'prev-1',
-    unansweredId: 'prev-1',
-    onClear: () => { extraClears++; },
-  });
-  assert.equal(extraClears, 0);
+test('浏览器存储故障时纯停止仍可提交一次，待核对在本页继续原号查询', async () => {
+  const sends = [];
+  const tracker = createTradeRequestTracker({ storage() { throw new Error('storage unavailable'); }, makeId: () => id(1), read: async () => ({ state: 'unknown' }) });
+  const stop = { slot: 'jobs:stop', domain: 'execution', operation: 'stop', label: '停止任务' };
+  const open = { slot: 'order', domain: 'execution', operation: 'confirm', label: '新任务' };
+  const send = async number => { sends.push(number); throw new Error('lost'); };
+  await assert.rejects(tracker.submit(open, send), /操作尚未发送/);
+  await assert.rejects(tracker.submit(stop, send, { allowUnstoredStop: true }), TradeRequestPending);
+  assert.equal(pendingTradeRequests(tracker.snapshot())[0].requestId, id(1));
+  await assert.rejects(tracker.submit(stop, send, { allowUnstoredStop: true }), TradeRequestPending);
+  assert.deepEqual(sends, [id(1)]);
 });

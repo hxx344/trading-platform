@@ -1,6 +1,6 @@
 import { CirclePause, CirclePlay } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { api } from './api.ts';
+import { useCallback, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { api, writeTradeRequest } from './api.ts';
 import { BalanceChart } from './BalanceChart.tsx';
 import { formatNumber as fmt, formatPercent } from './number-format.ts';
 import { PairAccountPositions, PairTotals, positionsOf } from './PairPositions.tsx';
@@ -8,7 +8,7 @@ import { PairAdlPanel } from './PairAdlPanel.tsx';
 import { PairUnwindPanel } from './PairUnwindPanel.tsx';
 import { AdlHistory, TransferHistory, transferText } from './PairHistory.tsx';
 import { PairSettings } from './PairSettings.tsx';
-import { RequestIds } from './request-ids.ts';
+import { tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
 import { pairHref } from './route.ts';
 import { StatePanel } from './StateViews.tsx';
 import { ADL_STATUS, BASIS, TRANSFER_STATE, clock, label, seconds } from './labels.ts';
@@ -18,8 +18,6 @@ import type { PairView, ServiceState, Side, TransferView } from './types.ts';
 // with the pair picker, the run status with the four balance figures, then positions and records on the left and ADL
 // and margin balance on the right. The workbench's strategy execution, symbol and delete parts have no counterpart here.
 
-// A switch keeps its requestId only while no answer arrived, so a lost response is replayed safely.
-const switches = new RequestIds();
 const OPEN_STATES = new Set(['prepared', 'sending', 'acknowledged', 'unknown']);
 
 function PairSide({ side, pair }: { side: Side; pair: PairView }) {
@@ -45,13 +43,16 @@ function PairSide({ side, pair }: { side: Side; pair: PairView }) {
 function StatusPanel({ pair, onChanged }: { pair: PairView; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  // Once the page shows the switch in a state, a request for that state whose answer was lost has taken effect (or is
-  // moot): its id is dropped, so a later click for the same state, after switching back, is a new request and not a replay.
-  useEffect(() => { switches.answered(`${pair.id}:${pair.enabled ? 1 : 0}`); }, [pair.id, pair.enabled]);
   const toggle = async (enable: boolean) => {
     setBusy(true); setFailure(null);
     try {
-      await switches.run(`${pair.id}:${enable ? 1 : 0}`, '', requestId => api(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${enable ? 'enable' : 'disable'}`, { body: { requestId }, timeoutMs: 60_000 }));
+      const action = enable ? 'enable' : 'disable';
+      const answer = await tradeRequests.submit({ slot: `transfer-switch:${pair.id}:${action}`, label: enable ? '启用 ASTER 配对' : '停用 ASTER 配对', domain: 'aster', operation: 'transfer-switch' }, async requestId => {
+        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/${action}`, { requestId }, { timeoutMs: 60_000 });
+        if (result?.id !== pair.id) throw new Error('应答缺少原配对编号');
+        return result;
+      }, { refused: enable ? undefined : tradeWriteRefused, continueTransferCheck: enable, allowUnstoredStop: !enable });
+      if (answer.state === 'recovered') setFailure(tradeAcceptanceText(answer.acceptance));
       onChanged();
     } catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }

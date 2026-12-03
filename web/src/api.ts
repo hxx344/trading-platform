@@ -1,3 +1,4 @@
+import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
 import { notifyReadSessionExpired } from './read-cache-events.ts';
 import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './read-view-client.ts';
@@ -18,7 +19,8 @@ export class ApiError extends Error {
 export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST' }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT' } = {}): Promise<T> {
   const controller = new AbortController();
   const verb = body === undefined ? 'GET' : method;
-  const pathname = path.split('?', 1)[0];
+  const requestPathname = path.split('?', 1)[0];
+  const pathname = tradeRequestOriginalWritePath(requestPathname) ?? requestPathname;
   const display = isDisplayRead(verb, pathname);
   const payload = body === undefined ? undefined : JSON.stringify(body);
   // Preview and apply share the same route. Only an explicit preview in the submitted JSON is read-only.
@@ -68,4 +70,9 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
   }
+}
+
+/** Submits the numbered request through the v1 route and keeps the original endpoint's response. */
+export function writeTradeRequest<T>(path: `/api/${string}`, body: Record<string, unknown> & { requestId: string }, options: { timeoutMs?: number; signal?: AbortSignal } = {}) {
+  return api<T>(tradeRequestWritePath(path), { ...options, body });
 }

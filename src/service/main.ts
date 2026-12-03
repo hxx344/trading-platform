@@ -747,6 +747,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
+    tradeRequests: { 'oil-rules': oilRules?.tradeRequests },
     shell: boundModules.shell,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
     views: {

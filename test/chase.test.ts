@@ -627,3 +627,39 @@ test('追价认领：核对等待交易所期间人工确认处理，本轮也�
   assert.equal(h.bybit.calls['strategy-stop'], 1);
   h.bybit.releaseHung();
 }, { budgets: { callTimeoutMs: 400 } }));
+
+test('追价认领：同号并发只让成功受理的一份主动发出停策略请求', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-response', filled: '0.3' });
+  h.bybit.inject({ operation: 'strategy-stop', mode: 'reject', times: 2 });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  const [strategy] = h.bybit.strategiesOf('BY2002');
+  const query = h.bybit.queryStrategy.bind(h.bybit);
+  let reads = 0;
+  let markSecondRead!: () => void, release!: () => void;
+  const secondRead = new Promise<void>(resolve => { markSecondRead = resolve; });
+  const waitForRelease = new Promise<void>(resolve => { release = resolve; });
+  h.bybit.queryStrategy = async (...args) => {
+    const index = ++reads;
+    const result = await query(...args);
+    if (index === 2) {
+      markSecondRead();
+      await waitForRelease;
+    }
+    return result;
+  };
+  try {
+    const body = { jobId, requestId: randomUUID(), strategyId: strategy.strategyId };
+    const first = h.ex.adoptStrategy(body, SESSION), replay = h.ex.adoptStrategy(body, SESSION);
+    await secondRead;
+    await first;
+    assert.equal(h.bybit.calls['strategy-stop'], 1);
+    h.advance(h.ex.budgets.cancelRetryMs + 1);
+    release();
+    assert.equal((await replay).legs[0].operation?.remoteId, strategy.strategyId);
+    assert.equal(h.bybit.calls['strategy-stop'], 1);
+  } finally {
+    release();
+    h.bybit.queryStrategy = query;
+  }
+}, { budgets: { callTimeoutMs: 1_000 } }));

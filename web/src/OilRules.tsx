@@ -6,7 +6,8 @@
 // resetting its position record each ask for a browser confirmation first.
 import { Bot, CircleAlert, Pencil, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, Zap } from 'lucide-react';
 import { memo, useRef, useState } from 'react';
-import { api, ApiError } from './api.ts';
+import { api, ApiError, writeTradeRequest } from './api.ts';
+import { TradeRequestRejected, tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { stamp } from './labels.ts';
 import { RULE_BATCH_LIMITS, RULE_MARKET_TEXT, conditionText, directionText, emptyRuleForm, heldText, liveConfirmText, ruleActions, ruleConfigOf, ruleFormOf, sizeText, type OilRule, type OilRulesView, type RuleAction, type RuleDirection, type RuleForm, type RuleMarket, type RuleVenue } from './oil-rules-form.ts';
@@ -126,19 +127,32 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
   guardRef.current = { busy, evidenceValid };
 
   /** Sends a write; returns null when it went through, else the message to show. */
-  async function write(path: string, body: unknown, done: string, inline = false): Promise<string | null> {
+  async function write(path: `/api/${string}`, body: Record<string, unknown>, done: string, inline = false, tracked?: { id: string; operation: RuleAction }): Promise<string | null> {
     if (busy) return '上一次操作尚未完成';
     setBusy(true); setWriteError(''); setNotice('');
     try {
-      const next = await api<OilRulesView>(path, { body });
-      if (!next || typeof next !== 'object' || !Array.isArray(next.rules) || (next.available && !Array.isArray(next.venues))) throw new Error('规则响应格式无效');
-      live.commit(next);
+      const send = async (requestId?: string) => {
+        const next = requestId === undefined ? await api<OilRulesView>(path, { body })
+          : await writeTradeRequest<OilRulesView>(path, { ...body, requestId });
+        if (!next || !Array.isArray(next.rules) || (next.available && !Array.isArray(next.venues))) throw new Error('规则响应格式无效');
+        return next;
+      };
+      if (tracked) {
+        const { id, operation } = tracked;
+        const answer = await tradeRequests.submit({ slot: `oil-rule:${id}:${operation}`, label: '实盘自动规则操作', domain: 'oil-rules', operation }, send, { refused: tradeWriteRefused, allowUnstoredStop: operation === 'disable' });
+        if (answer.state === 'recovered') {
+          setNotice(tradeAcceptanceText(answer.acceptance));
+          void live.refresh();
+          return null;
+        }
+        live.commit(answer.value);
+      } else live.commit(await send());
       setNotice(done);
       return null;
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return '会话已过期'; }
       // Without a definite answer the write may have been saved: re-read before anything is retried.
-      const unknown = !(error instanceof ApiError) || error.status >= 500;
+      const unknown = !(error instanceof TradeRequestRejected) && (!(error instanceof ApiError) || error.status >= 500);
       // A changed revision or a rule deleted meanwhile: the list on screen is out of date.
       const gone = error instanceof ApiError && (error.code === 'stale_revision' || error.code === 'not_found');
       const stale = unknown || gone || (error instanceof ApiError && error.status === 409);
@@ -170,7 +184,8 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
     if ((action === 'live' || action === 'enable' || action === 'reset') && !await dialog.confirm(liveConfirmText(rule, action, VENUES[rule.config.venue]), { title: '确认自动规则操作', confirmLabel: '确认执行', tone: 'danger' })) return;
     if (!dialog.isAlive() || guardRef.current.busy || !guardRef.current.evidenceValid) return;
     const body = action === 'live' || action === 'enable' ? { revision: rule.revision, confirmLive: true } : { revision: rule.revision };
-    void write(`${OIL_RULES_PATH}/${rule.id}/${action}`, body, ACTION_DONE[action]);
+    const tracked = ['live', 'enable', 'disable', 'reset'].includes(action) || (action === 'delete' && rule.mode === 'live');
+    void write(`${OIL_RULES_PATH}/${rule.id}/${action}`, body, ACTION_DONE[action], false, tracked ? { id: rule.id, operation: action } : undefined);
   }
 
   const venues = view?.available ? view.venues : [];

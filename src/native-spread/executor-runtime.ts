@@ -1,7 +1,8 @@
 import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Environment, type Quote } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { createNativePortfolio, emptyNativePortfolioView } from '../dual-leg/native-portfolio.ts';
-import { commandDigest as digest } from '../legs/acceptance.ts';
+import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
+import type { TradeRequestResolution } from '../trade-request.ts';
 import type { createExecutorCore, FourLegPreview, PairPreview, Preview, Job } from '../legs/executor.ts';
 import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
 import type { Store } from '../store.ts';
@@ -99,9 +100,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const prior = requireNative().requestStatus(previewId, requestId, session);
       if (prior) return prior;
     } else {
-      const prior = db.prepare('SELECT session,kind,digest,job_id FROM commands WHERE request_id=?').get(requestId);
+      const prior = readCommandReceipt(db, requestId);
       if (prior) {
-        if (prior.session === session && prior.kind === 'confirm' && prior.digest === digest({ kind: 'confirm', previewId, confirmLive: true })
+        if (!prior.refusal_code && prior.session === session && prior.kind === 'confirm' && prior.digest === digest({ kind: 'confirm', previewId, confirmLive: true })
           && pairExecution.recordedMarket(String(prior.job_id)) === 'native') return { state: 'accepted', id: String(prior.job_id) };
         return { state: 'unknown' };
       }
@@ -115,7 +116,14 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     if (Number(row.expires_at) <= now()) return { state: 'expired' };
     return { state: 'available', preview: publicPreview(plan) };
   }
+  function nativeTradeRequestStatus(operation: string, requestId: string, session: string): TradeRequestResolution {
+    const prior = readCommandReceipt(db, requestId);
+    if (!prior && nativeError) return { state: 'unavailable' };
+    if (!prior || prior.kind !== operation || prior.session !== session) return { state: 'unknown' };
+    return commandResolution(prior, 'native-rule', () => nativeRules?.readPublic(prior.job_id));
+  }
   const api = {
+    nativeTradeRequestStatus,
     nativeConfigured: () => nativeSpreads,
     nativeRequestStatus,
     nativeState: () => nativeStateView(),
@@ -129,7 +137,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     },
     nativePreview: async (input: unknown, session: string) => publicPreview((await prepareNative(parseNativeTicket(input), session)).plan),
     startNative,
-    stopNative: (id: string) => requireNative().stop(id),
+    stopNative: (id: string, request?: { requestId: string; session: string }) => requireNative().stop(id, request),
     tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
     async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
       const rulesLoop = (async () => {

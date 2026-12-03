@@ -4,19 +4,19 @@ import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
 import { NATIVE_PORTFOLIO_READ_MS, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../src/live/native-symbols.ts';
-import { api, ApiError } from './api.ts';
+import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Choice, JobsSection } from './OilPage.tsx';
 import type { OilJob } from './oil-types.ts';
 import { errorText, type OrderConfirmMessage } from './order-confirm.ts';
-import { RequestIds } from './request-ids.ts';
+import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
   balanceCurrencyLabel, formatNativeMoney, formatNativePercent, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
   nativeAssetClassLabel, nativeMarginModeLabel, nativeReadState, prefillNativeClose, VENUE_SETTLE, type NativeForm, type NativeSlotState,
 } from './native-spread-form.ts';
-import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, nativeResolution, nativeWriteRefused, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
+import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, nativeWriteRefused, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NATIVE_VAR_SESSION_ENDPOINTS, parseSessionView, SESSION_STATUS_LABELS, type SessionView } from './monitor-variational.ts';
 import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
@@ -520,21 +520,23 @@ function Ticket({
     const controller = new AbortController(), epoch = navigation.current;
     async function check(command: NativeCommand) {
       try {
-        const result = nativeResolution(command, await api('/api/native-spread/request-status', { body: command, signal: controller.signal }));
+        const auto = command.kind === 'auto';
+        const result = await readTradeRequest('execution', auto ? 'native-start' : 'confirm', command.requestId, controller.signal);
         if (controller.signal.aborted || !here(epoch)) return;
-        if (result.state === 'available') {
-          setPlan(result.preview);
-          setMessage({ tone: 'muted', text: '当前会话已取回原预览，服务尚未查到受理记录。可以继续查询，或按原请求编号确认。' });
-        } else if (result.state === 'accepted') {
+        if (result.state === 'accepted' && result.receipt.reference.kind === (auto ? 'native-rule' : 'job')) {
+          const id = nativeAcceptedId(command, result.receipt.reference.id);
           if (!clear(command)) return;
-          setMessage({ tone: 'ok', text: `已核实${command.kind === 'auto' ? '规则' : '委托'}受理 · ${result.id.slice(0, 8)}` });
-          onAccepted(command.kind === 'manual' ? result.id : null);
-        } else if (result.state === 'expired') {
+          setMessage({ tone: 'ok', text: tradeAcceptanceText(result) });
+          onAccepted(auto ? null : id);
+        } else if (result.state === 'rejected') {
           if (!clear(command)) return;
-          setMessage({ tone: 'muted', text: '服务已核实原预览失效，原请求未受理。' });
+          setPlan(null);
+          setMessage({ tone: 'err', text: tradeRejectionText(result.code) });
         } else {
           setPlan(null);
-          setMessage({ tone: 'err', text: '当前登录无法确认原请求。请核对任务、自动规则和两所账户后再操作。' });
+          setMessage({ tone: 'err', text: result.state === 'unknown'
+            ? '当前登录无法确认原请求，已保留原编号。请核对任务、自动规则和两所账户。'
+            : '交易请求状态暂不可读，已保留原编号。' });
         }
       } catch (cause) {
         if (controller.signal.aborted || !here(epoch)) return;
@@ -571,27 +573,27 @@ function Ticket({
   async function confirm(current: NativePreview) {
     const ticket = current.intent.native, auto = !!ticket.automation;
     const epoch = navigation.current;
-    if (sending.current || lookup || !await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。')
-      + orderText(ticket) + (pending ? '\n继续使用原请求编号。如果尚未受理，这次将提交原委托或启动原规则。' : ''),
+    if (sending.current || lookup) return;
+    if (pending) { setPlan(null); setLookup(pending); return; }
+    if (!await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。') + orderText(ticket),
     { title: auto ? '启动自动开平仓规则' : '确认原生双腿委托', confirmLabel: '确定发送', tone: 'danger' })) return;
     if (!here(epoch) || sending.current || planRef.current?.id !== current.id) return;
     if (current.expiresAt <= Date.now()) {
-      if (pending) setLookup(pending);
-      else setMessage({ tone: 'err', text: '预览已过期，请返回修改后重新预览。' });
+      setMessage({ tone: 'err', text: '预览已过期，请返回修改后重新预览。' });
       return;
     }
     let command: NativeCommand;
-    try { command = store.begin(auto ? 'auto' : 'manual', current.id, pending); }
+    try { command = store.begin(auto ? 'auto' : 'manual', current.id, null); }
     catch (cause) {
       const currentRecord = store.read();
-      if (!pending || isNativeCommand(currentRecord)) setRecord(currentRecord);
+      setRecord(currentRecord);
       if (isNativeCommand(currentRecord)) { setPlan(null); setLookup(currentRecord); }
       setMessage({ tone: 'err', text: errorText(cause) }); return;
     }
     setRecord(command); block(true); setMessage({ tone: 'muted', text: '正在提交…' });
     try {
-      const result = await api<{ rule?: { id: string }; job?: { id: string } }>(auto ? '/api/native-spread/start' : '/api/confirm',
-        { body: { previewId: command.previewId, requestId: command.requestId, confirmLive: true } });
+      const result = await writeTradeRequest<{ rule?: { id: string }; job?: { id: string } }>(auto ? '/api/native-spread/start' : '/api/confirm',
+        { previewId: command.previewId, requestId: command.requestId, confirmLive: true });
       const id = nativeAcceptedId(command, auto ? result.rule?.id : result.job?.id);
       if (!here(epoch)) return;
       if (!clear(command)) return;
@@ -601,9 +603,9 @@ function Ticket({
       if (!here(epoch)) return;
       setPlan(null);
       if (cause instanceof ApiError && cause.status === 401) onExpired();
-      if (nativeWriteRefused(cause, pending !== null)) {
+      if (nativeWriteRefused(cause, false)) {
         if (clear(command)) setMessage({ tone: 'err', text: errorText(cause) });
-      } else setMessage({ tone: 'err', text: `提交结果待核对，已保留原请求编号。 ${errorText(cause)}` });
+      } else { setMessage({ tone: 'err', text: `提交结果待核对，已保留原请求编号。 ${errorText(cause)}` }); setLookup(command); }
     } finally { if (here(epoch)) block(false); }
   }
   function readRecord() {
@@ -782,7 +784,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const historical = useLiveResource<OilJob>(`/api/jobs/${tracked}`, {
     enabled: !!tracked && !!desk.data && !listed, intervalMs: null, onExpired: sessionExpired,
   });
-  const dialog = useDialogGuard(), ids = useRef(new RequestIds());
+  const dialog = useDialogGuard();
   const refresh = desk.refresh;
   const refreshVarSession = varSessionRes.refresh;
   const accepted = useCallback((id: string | null) => {
@@ -830,7 +832,14 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
 
   async function stop(rule: RuleView) {
     if (!await dialog.confirm('停止新的开平仓触发，在途任务继续结清。剩余仓位交由手动管理。', { title: '停止这条自动规则', confirmLabel: '停止规则', tone: 'danger' }) || !dialog.isAlive()) return;
-    try { await ids.current.run('stop:' + rule.id, rule.id, requestId => api('/api/native-spread/stop', { body: { id: rule.id, requestId } })); setError(''); void desk.refresh(); }
+    try {
+      await tradeRequests.submit({ slot: 'native-stop:' + rule.id, label: '停止原生规则', domain: 'execution', operation: 'native-stop' }, async requestId => {
+        const result = await writeTradeRequest<{ id: string }>('/api/native-spread/stop', { id: rule.id, requestId });
+        if (result?.id !== rule.id) throw new Error('应答缺少原规则编号');
+        return result;
+      }, { refused: tradeWriteRefused, allowUnstoredStop: true });
+      setError(''); void desk.refresh();
+    }
     catch (e) { if (dialog.isAlive()) setError(e instanceof Error ? e.message : '停止规则未收到应答'); }
   }
   return <div className="trading-page oil-page">

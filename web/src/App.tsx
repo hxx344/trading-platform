@@ -14,6 +14,7 @@ import { clock } from './labels.ts';
 import { invalidateMonitorDisplay, revalidateMonitorState, useLiveResource } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
+import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
 import type { ServiceState } from './types.ts';
 import { breadcrumbOf, entryOf, navEntries, workspaceGroups, type NavEntry } from './workspace-nav.ts';
 
@@ -253,6 +254,7 @@ export function App() {
           {state?.retired ? <Callout tone="error">当前进程已失去写入权，请重启服务以恢复写入。</Callout> : null}
           {failed && !state ? <Callout tone="error" action={{ label: '重试', onClick: changed }}>无法连接服务：{error?.message ?? '网络离线'}</Callout> : null}
           {stale && status !== 'paused' ? <Callout tone="warning" action={{ label: '刷新', onClick: changed }}>{status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，下方仍是 ${clock(receivedAt)} 的结果`}</Callout> : null}
+          {!expired && <TradeRequestsPanel />}
           <LazyBoundary key={current} what={crumb.page}>
             <Suspense fallback={<StatePanel kind="loading" title="加载中…" />}>
               {aster ? <div className="aster-desk"><div className="aster-module">{pageContent()}</div></div> : pageContent()}

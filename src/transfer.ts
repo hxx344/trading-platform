@@ -12,6 +12,7 @@ import {
   type PageCursor, type PairSide, type TransferBalance, type TransferConfig, type TransferPairInput, type TransferReceipt,
 } from './contracts.ts';
 import { VenueError, parseTransferAck, type TransferAck, type TransferConnector } from './connector.ts';
+import { commandDigest, recordCommand, replayedCommand } from './legs/command-receipts.ts';
 
 /**
  * prepared: persisted, transport not called. sending: transport may have been called.
@@ -703,18 +704,13 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     const pairId = text(raw.pairId, '配对编号', PAIR_ID), requestId = raw.requestId, enabled = raw.enabled;
     if (typeof enabled !== 'boolean') return reject('invalid_value', '启用标记无效');
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
-    const payload = createHash('sha256').update(JSON.stringify({ kind: 'transfer-enable', pairId, enabled })).digest('hex');
-    const replayed = (): boolean => {
-      const existing = db.prepare('SELECT digest, session FROM commands WHERE request_id = ?').get(requestId) as { digest: string; session: string } | undefined;
-      if (existing && (existing.digest !== payload || existing.session !== session)) reject('request_reused', '请求编号已用于其他内容', 409);
-      return !!existing;
-    };
+    const kind = 'transfer-enable', payload = commandDigest({ kind, pairId, enabled });
     // Reserve the request before awaiting the venue. A retry of a superseded enable must not start a new enable,
     // including after a restart. The current pending request may retry its checks if the first read failed.
     const pair = write(() => {
-      const existing = replayed(), current = requirePair(pairId);
+      const existing = replayedCommand(db, requestId, kind, payload, session), current = requirePair(pairId);
       if (existing) return current;
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'transfer-enable', payload, session, pairId, now());
+      recordCommand(db, { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: current.identity });
       current.switchRequest = { id: requestId, checking: enabled };
       if (!enabled) {
         current.enabled = false;
@@ -757,15 +753,13 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     if (typeof requestId !== 'string' || !UUID.test(requestId)) return reject('request_id', '请求编号无效');
     const config = parseTransferConfig(raw.config, { strict: true });
     const expected = canonicalConfig(exactKeys(raw.expected, TRANSFER_CONFIG_KEYS));
-    const payload = createHash('sha256').update(JSON.stringify({ kind: 'transfer-config', pairId, expected, config })).digest('hex');
+    const kind = 'transfer-config', payload = commandDigest({ kind, pairId, expected, config });
     return write(() => {
-      const existing = db.prepare('SELECT digest, session FROM commands WHERE request_id = ?').get(requestId) as { digest: string; session: string } | undefined;
-      if (existing && (existing.digest !== payload || existing.session !== session)) reject('request_reused', '请求编号已用于其他内容', 409);
-      if (existing) return pairView(requirePair(pairId));
+      if (replayedCommand(db, requestId, kind, payload, session)) return pairView(requirePair(pairId));
       const current = requirePair(pairId);
       if (canonicalConfig(current.config) !== expected) reject('config_changed', '参数已被其他页面修改，请重新载入后再改', 409);
       configGuard?.(pairId, config, listPairs().pairs);
-      db.prepare('INSERT INTO commands(request_id, kind, digest, session, job_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, 'transfer-config', payload, session, pairId, now());
+      recordCommand(db, { requestId, kind, digest: payload, session, target: pairId, acceptedAt: now(), pairIdentity: current.identity });
       const before = current.config;
       if (JSON.stringify(before) !== JSON.stringify(config)) {
         current.config = config;
@@ -797,6 +791,14 @@ export function createTransfers({ db, now, budgets, connector, write, assertWrit
     /** Readable pair records, for the ADL handling of the same sub-accounts. */
     records: () => listPairs().pairs,
     corruptPairs: () => listPairs().corrupt,
+    commandPair(id: string, { identity, switchRequestId }: { identity: string | null; switchRequestId?: string }) {
+      const pair = readPair(id);
+      if (!pair || (identity !== null ? pair.identity !== identity : !switchRequestId || pair.switchRequest?.id !== switchRequestId)) return;
+      const currentSwitch = pair.switchRequest;
+      const phase = !switchRequestId ? undefined : currentSwitch?.id !== switchRequestId ? 'superseded'
+        : currentSwitch.checking ? 'checking' : 'applied';
+      return { pair: pairView(pair), ...(phase ? { phase } : {}) };
+    },
     /** One page of a pair's transfers, newest first; next is where the following page starts, null after the oldest. */
     history(pairId: string, page: { before: PageCursor | null; limit: number }) {
       const rows = (page.before

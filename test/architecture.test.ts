@@ -14,7 +14,7 @@ const foundation = new Set([
   'src/decimal.ts', 'src/any-signal.mjs', 'src/data-dir.ts', 'src/crash-guard.ts', 'src/redact-diagnostic.ts',
   'src/component-build.ts', 'src/candle-blocks.ts', 'src/candle-blocks-server.ts', 'src/service/handoff-file.ts', 'src/until-aborted.ts',
 ]);
-const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts', 'src/native-contracts.ts']);
+const contracts = new Set(['src/connector.ts', 'src/contracts.ts', 'src/adl-contracts.ts', 'src/market/protocol.ts', 'src/dex/protocol.ts', 'src/native-contracts.ts', 'src/trade-request.ts']);
 const execution = new Set(['src/legs/executor.ts', 'src/store.ts', 'src/barrels.ts', 'src/four-leg-fill.ts']);
 
 function layer(file: string): number {

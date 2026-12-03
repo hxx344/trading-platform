@@ -1,12 +1,11 @@
 import { ArrowRightLeft, ChevronDown, LoaderCircle } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api } from './api.ts';
+import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
 import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, contractName, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type SettingsForm } from './hynix-balance.ts';
 import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, OilConfirmResult, OilJob, RebalanceMethod } from './oil-types.ts';
 import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './OilPage.tsx';
-import { RequestIds } from './request-ids.ts';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
 
 // The H2 panel of the hynix page (docs/hynix.md section 7): each venue's two legs by USDT notional, the net exposure and
@@ -165,7 +164,6 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
   previewRef.current = preview;
   const [unanswered, setUnanswered] = useState<string | null>(null);
   const [message, setMessage] = useState<Message | null>(null);
-  const ids = useRef(new RequestIds());
   const reviewRef = useRef<HTMLDivElement>(null);
   // Bumped when a preview is dropped: one answered after the cancel is not shown.
   const version = useRef(0);
@@ -189,8 +187,8 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
       previewId: current.id,
       confirmText: rebalanceConfirmText(current),
       confirmTitle: '确认名义平衡下单',
-      dialog, ids: ids.current, isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
-      send: requestId => api<OilConfirmResult>('/api/confirm', { body: { previewId: current.id, requestId, confirmLive: true } }),
+      dialog, slot: 'hynix-balance-confirm', label: '海力士名义平衡确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true }),
       formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? ''), '下方'),
       onAccepted: result => onAccepted(result.job),
       clearPreview: () => { version.current++; setPreview(null); },

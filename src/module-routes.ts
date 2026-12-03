@@ -5,6 +5,8 @@ export type ModuleMethod = typeof methods[number];
 export type ModuleRequest = {
   readonly url: URL;
   readonly method: string;
+  /** Set by the HTTP host after matching a registered v1 numbered POST alias. */
+  readonly numberedTradeWrite?: true;
   /** Positional captures from the original URL pathname, without extra decoding. */
   readonly params: readonly (string | undefined)[];
   readonly signal: AbortSignal;

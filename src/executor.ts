@@ -10,6 +10,7 @@ import { createGoldOilHeld } from './goldoil/held.ts';
 import { createNativeExecution } from './native-spread/executor-runtime.ts';
 import { nativePairPolicy } from './native-spread/order-policy.ts';
 import type { createNativeRules } from './native-spread/rules.ts';
+import type { TradeRequestStatusReader } from './trade-request.ts';
 
 export { WriterLostError } from './legs/executor.ts';
 export type * from './legs/executor.ts';
@@ -64,7 +65,20 @@ export function createExecutor({
     await tickTransfers();
     await tickAdl();
   });
-  return Object.assign(executor, native.api, aster, { tick, budgets, goldoilHeld: createGoldOilHeld(history) });
+  const executionTradeRequests: TradeRequestStatusReader = {
+    writePaths: ['/api/confirm', '/api/four-leg/confirm', '/api/native-spread/start', '/api/native-spread/stop',
+      /^\/api\/jobs\/[0-9a-f-]{36}\/(stop|acknowledge|adopt-strategy|confirm-not-created|release-strategy)$/i],
+    operations: ['confirm', 'confirm-four-leg', 'stop', 'acknowledge', 'adopt-strategy', 'confirm-not-created', 'release-strategy', 'native-start', 'native-stop'],
+    read({ requestId, operation }, { subject }) {
+      return operation === 'native-start' || operation === 'native-stop'
+        ? native.api.nativeTradeRequestStatus(operation, requestId, subject)
+        : executor.jobRequestStatus(operation, requestId, subject);
+    },
+  };
+  return Object.assign(executor, native.api, aster, {
+    tick, budgets, goldoilHeld: createGoldOilHeld(history),
+    tradeRequestReaders: { execution: executionTradeRequests, aster: aster.asterTradeRequests },
+  });
 }
 
 export type Executor = ReturnType<typeof createExecutor>;

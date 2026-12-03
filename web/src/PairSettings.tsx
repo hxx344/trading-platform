@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ApiError, api } from './api.ts';
+import { ApiError, api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { RequestIds } from './request-ids.ts';
+import { tradeAcceptanceText, tradeRequests, tradeWriteRefused } from './trade-request-client.ts';
 import { TRANSFER_FIELDS, defaultText, transferBody, transferChanges, transferDraft, type TransferDraft } from './transfer-form.ts';
 import type { AdlPairView, PairView, TransferConfig } from './types.ts';
 
@@ -9,8 +9,6 @@ import type { AdlPairView, PairView, TransferConfig } from './types.ts';
 // b2fae14): fieldsets with a legend, two columns of labelled inputs, the actions underneath. The two parts are saved
 // separately because the service stores them through two endpoints.
 
-// A request keeps its id until an answer arrives; a changed input is a new request.
-const requests = new RequestIds();
 type Message = { tone: 'ok' | 'err'; text: string } | null;
 type AdlDraft = { autoReduce: boolean; batchNotional: string };
 const STALE_TITLE = '页面数据不是最新的，等刷新恢复后再保存';
@@ -65,10 +63,18 @@ function TransferForm({ pair, stale, onChanged }: { pair: PairView; stale: boole
     if (!dialog.isAlive() || busyRef.current || JSON.stringify(expectedRef.current) !== snapshot) return;
     busyRef.current = true; setBusy(true);
     try {
-      const answer = await requests.run(`transfer-config:${pair.id}`, JSON.stringify({ expected, config: body.config }), requestId =>
-        api<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/config`, { body: { requestId, expected, ...body.config } }));
+      const answer = await tradeRequests.submit({ slot: `transfer-config:${pair.id}`, label: '保存 ASTER 划转参数', domain: 'aster', operation: 'transfer-config' }, async requestId => {
+        const result = await writeTradeRequest<PairView>(`/api/transfer-pairs/${encodeURIComponent(pair.id)}/config`, { requestId, expected, ...body.config });
+        if (result?.id !== pair.id || !result.config) throw new Error('应答缺少原划转设置');
+        return result;
+      }, { refused: tradeWriteRefused });
       if (!dialog.isAlive()) return;
-      if (answer && typeof answer.config === 'object') setSaved(answer.config);
+      if (answer.state === 'recovered') {
+        setMessage({ tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });
+        onChanged();
+        return;
+      }
+      setSaved(answer.value.config);
       setDraft(null);
       setConflict(false);
       setMessage({ tone: 'ok', text: '已保存' });
@@ -112,7 +118,16 @@ function AdlForm({ pair, stale, onChanged }: { pair: AdlPairView; stale: boolean
     const body = { autoReduce: input.autoReduce, batchNotional: input.batchNotional.trim() };
     setBusy(true);
     try {
-      await requests.run(`adl-config:${pair.pairId}`, JSON.stringify(body), requestId => api(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { body: { requestId, ...body } }));
+      const answer = await tradeRequests.submit({ slot: `adl-config:${pair.pairId}`, label: '保存 ADL 设置', domain: 'aster', operation: 'adl-config' }, async requestId => {
+        const result = await writeTradeRequest<AdlPairView>(`/api/adl/pairs/${encodeURIComponent(pair.pairId)}/config`, { requestId, ...body });
+        if (result?.pairId !== pair.pairId || !result.config) throw new Error('应答缺少原 ADL 设置');
+        return result;
+      }, { refused: tradeWriteRefused });
+      if (answer.state === 'recovered') {
+        setMessage({ tone: 'ok', text: tradeAcceptanceText(answer.acceptance) });
+        onChanged();
+        return;
+      }
       setDraft(null);
       setMessage({ tone: 'ok', text: '已保存' });
       onChanged();

@@ -25,6 +25,7 @@ import * as bn from './live-fake-binance.ts';
 import * as by from './live-fake-bybit.ts';
 import * as ok from './live-fake-okx.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
+import type { NativeRuleHooks } from '../src/native-spread/execution.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 
 const manual: NativeTicket = { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 };
@@ -34,6 +35,60 @@ async function fixture(run: (h: Harness) => Promise<void>) {
   const h = createHarness({ nativeSpread: true });
   try { bindAccounts(h.ex); await run(h); } finally { h.ex.close(); h.dispose(); }
 }
+
+async function executionFixture(run: (h: Harness, hooks: NativeRuleHooks) => Promise<void>) {
+  await fixture(async h => {
+    h.ex.close();
+    let hooks!: NativeRuleHooks;
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit], now: () => h.clock.now, nativeRules(db, execution) {
+      hooks = execution;
+      return createNativeRules(db, execution);
+    } });
+    assert.equal(h.ex.acquire(), true);
+    await run(h, hooks);
+  });
+}
+
+test('原生规则二次预览传递实际用到的两腿报价，落盘与公开回查使用原预览字段', t => executionFixture(async (h, hooks) => {
+  h.binance.setBook(manual.symbol, { bid: '98999', ask: '99000' });
+  h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' });
+  const [long, short] = await hooks.books(manual, manual.quantity);
+  const quoteEvidence = [
+    { ...long, bid: '98998', ask: '98999', sourceTime: h.clock.now - 240, receivedAt: h.clock.now - 120, sequence: 17, connectionGeneration: 3 },
+    { ...short, bid: '99991', ask: '99992', sourceTime: h.clock.now - 210, receivedAt: h.clock.now - 90, sequence: 28, connectionGeneration: 5 },
+  ] as const;
+  t.mock.method(h.binance, 'quote', async () => quoteEvidence[0]);
+  t.mock.method(h.bybit, 'quote', async () => quoteEvidence[1]);
+
+  const plan = await hooks.preview(manual, SESSION, [long.ask, short.bid]);
+  assert.ok('quoteEvidence' in plan);
+  assert.deepEqual(plan.quoteEvidence, quoteEvidence);
+  const previewQuotes = quoteEvidence.map(({ bid, ask, receivedAt, connectionGeneration, sequence }) => ({ bid, ask, receivedAt, connectionGeneration, sequence }));
+  assert.deepEqual(plan.legs.map(leg => leg.quote), previewQuotes);
+
+  const row = h.store.db.prepare('SELECT json FROM previews WHERE id = ?').get(plan.id);
+  assert.ok(row);
+  assert.equal(Object.hasOwn(JSON.parse(String(row.json)), 'quoteEvidence'), false);
+  const publicPlan = await h.ex.nativePreview(manual, SESSION);
+  const status = h.ex.nativeRequestStatus({ kind: 'manual', previewId: plan.id, requestId: randomUUID() }, SESSION);
+  assert.ok(status.state === 'available' && 'preview' in status && status.preview);
+  for (const preview of [publicPlan, status.preview]) {
+    assert.equal(Object.hasOwn(preview, 'quoteEvidence'), false);
+    assert.deepEqual(preview.legs.map(leg => leg.quote), previewQuotes);
+  }
+}));
+
+test('原生规则报价有效期包含报价年龄上限的最后一毫秒', () => executionFixture(async (h, hooks) => {
+  const [long, short] = await hooks.books(manual, manual.quantity);
+  const oldest = h.clock.now - 350;
+  const books = [{ ...long, sourceTime: oldest }, { ...short, sourceTime: null, receivedAt: h.clock.now - 100 }] as const;
+  assert.ok(hooks.checkBooks);
+  const latest = oldest + DEFAULT_BUDGETS.sendQuoteMaxAgeMs;
+  h.advance(latest - h.clock.now);
+  assert.deepEqual(hooks.checkBooks(books), { at: latest, validUntil: latest + 1 });
+  h.advance(1);
+  assert.throws(() => hooks.checkBooks!(books), { code: 'quote_stale' });
+}));
 
 test('原生手动开平仓按实际币量配平，幂等确认与旧市场隔离', () => fixture(async h => {
   const hedge = h.bybit.instruments.get(manual.symbol)!;

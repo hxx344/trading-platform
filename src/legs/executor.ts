@@ -163,6 +163,7 @@ interface PreviewBase {
   notes: string[];
 }
 export interface PairPreview extends PreviewBase { intent: PairIntent; legs: PairLegs; rebalance?: undefined; nativeOpenCap?: string }
+interface PairPlan { plan: PairPreview; quoteEvidence: readonly [Quote, Quote] }
 /** before and after: USDT notional at the preview's book midpoints; after is the estimate once the order fills in full. */
 export interface RebalancePreview extends PreviewBase {
   intent: RebalanceIntent;
@@ -920,10 +921,11 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const intent = parseIntent(input);
     assertWriter();
     if (intent.preset === 'rebalance') return previewRebalance(intent, session);
-    return storePreview(await planPair(intent), session);
+    const { plan } = await planPair(intent);
+    return storePreview(plan, session);
   }
   /** A same-exchange or cross-exchange plan from the books, rules and accounts just read; stored by the caller. */
-  async function planPair(intent: PairIntent): Promise<PairPreview> {
+  async function planPair(intent: PairIntent): Promise<PairPlan> {
     const accounts = intent.legs.map(leg => accountFor(leg.venue) ?? reject('account_missing', `${VENUE_NAMES[leg.venue]} 尚未绑定已核验的账户`, 409));
     for (const leg of intent.legs) {
       const cap = connectorFor(leg.venue).capabilities;
@@ -967,8 +969,9 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const policy = pairs[intent.market];
     const quantities = policy.size(intent, [reads[0]!, reads[1]!]);
     const at = now();
-    for (const { quote } of reads) checkBook(quote, at, budgets.previewQuoteMaxAgeMs);
-    if (!sameQuoteWindow(reads.map(read => read.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，请重新预览`, 409);
+    const quoteEvidence = [reads[0]!.quote, reads[1]!.quote] as const;
+    for (const quote of quoteEvidence) checkBook(quote, at, budgets.previewQuoteMaxAgeMs);
+    if (!sameQuoteWindow(quoteEvidence, budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，请重新预览`, 409);
     const slippageBps = intent.maxSlippageBps ?? budgets.maxSlippageBps;
     const legs = intent.legs.map((leg, index) => {
       const { binding, instrument, quote, snapshot } = reads[index];
@@ -1004,7 +1007,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     const byNotional = policy.exposure === null;
     const [leadExposure, hedgeExposure] = legs.map(leg => exposure(leg.quantity, leg.instrument));
     if (!byNotional && cmp(leadExposure, hedgeExposure) !== 0) reject('unbalanced', `两腿桶数不相等：${leadExposure} 与 ${hedgeExposure}`);
-    const batches = intent.batches ? fitBatches(legs, intent.batches, [reads[0]!.quote, reads[1]!.quote], intent.action, policy.split, checkQuantity) : null;
+    const batches = intent.batches ? fitBatches(legs, intent.batches, quoteEvidence, intent.action, policy.split, checkQuantity) : null;
     const bounded = intent.legs.some(leg => leg.priceBound !== undefined);
     const notional = jobNotional(legs);
     checkNotional(notional, intent.action);
@@ -1042,7 +1045,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
         environment === 'mainnet' ? '实盘传输：确认后委托会发送到真实交易所账户。' : '模拟传输：不会访问任何真实交易所。',
       ],
     };
-    return value;
+    return { plan: value, quoteEvidence };
   }
   function storePreview<T extends Preview | FourLegPreview>(value: T, session: string): T {
     write(() => {
@@ -1153,7 +1156,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       if (error instanceof ContractError) throw new ContractError(error.status, error.code, error.message.startsWith(venue) ? error.message : `${venue}：${error.message}`);
       throw error;
     }
-    const parts = settled.map(item => (item as PromiseFulfilledResult<PairPreview>).value) as [PairPreview, PairPreview];
+    const parts = settled.map(item => (item as PromiseFulfilledResult<PairPlan>).value.plan) as [PairPreview, PairPreview];
     if (parts[0].barrels !== parts[1].barrels) reject('unbalanced', `两个交易所每腿桶数不相等：${parts[0].barrels} 与 ${parts[1].barrels}`);
     const venues = parts.map(part => VENUE_NAMES[part.legs[0].venue]);
     const batchCounts = parts.map(part => part.batches?.length ?? 1);
@@ -1378,17 +1381,18 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     .filter((row): row is AccountRow => !!row && venues.get(row.venue)?.available?.() !== false)
     .map(bindingOf);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string): Promise<PairPreview> {
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string): Promise<PairPlan> {
     assertWriter();
     if (draining) reject('shutting_down', '服务正在停止', 503);
     requireNative().guard(ticket, session);
     if (!venues.has(ticket.longVenue) || !venues.has(ticket.shortVenue) || connectorFor(ticket.longVenue).available?.() === false || connectorFor(ticket.shortVenue).available?.() === false) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
-    const plan = await planPair(nativeIntent(ticket, bounds));
-    if (openCap && ticket.action === 'open') plan.nativeOpenCap = openCap;
+    const pair = await planPair(nativeIntent(ticket, bounds));
+    if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
     requireNative().guard(ticket, session);
-    return storePreview(plan, session);
+    storePreview(pair.plan, session);
+    return pair;
   }
   function checkNativeBooks(books: readonly [Quote, Quote]): { at: number; validUntil: number } {
     assertWriter();
@@ -1396,7 +1400,8 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
     for (const quote of books) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
     if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', '两腿盘口不在同一时间窗', 409);
     const oldest = Math.min(...books.map(quote => Math.min(quote.sourceTime ?? quote.receivedAt, quote.receivedAt)));
-    return { at, validUntil: oldest + budgets.sendQuoteMaxAgeMs };
+    // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
+    return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
   }
   if (createNativeRules) {
     nativePortfolio = createNativePortfolio({
@@ -1409,7 +1414,11 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       // Like the store's read indexes, older versions can open the same database unchanged.
       db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
       const hooks = {
-        now, fence: write, preview: prepareNative, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkNativeBooks,
+        now, fence: write, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkNativeBooks,
+        async preview(...args: Parameters<typeof prepareNative>) {
+          const { plan, quoteEvidence } = await prepareNative(...args);
+          return { ...plan, quoteEvidence };
+        },
         async books(pair: NativePair, quantity: string): Promise<[Quote, Quote]> {
           assertWriter();
           const [long, short] = await readPairQuotes([{ venue: pair.longVenue, symbol: pair.symbol, quantity }, { venue: pair.shortVenue, symbol: pair.symbol, quantity }]);
@@ -2581,7 +2590,7 @@ export function createExecutorCore({ store, connectors, environment = 'simulated
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
       return nativeStateView();
     },
-    nativePreview: async (input: unknown, session: string) => publicPreview(await prepareNative(parseNativeTicket(input), session)),
+    nativePreview: async (input: unknown, session: string) => publicPreview((await prepareNative(parseNativeTicket(input), session)).plan),
     startNative,
     stopNative: (id: string) => requireNative().stop(id),
     tickNative: () => draining || !held || retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),

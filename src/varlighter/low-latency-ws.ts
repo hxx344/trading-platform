@@ -233,30 +233,28 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     },
   };
 
-  const rawSocket = net.connect({
-    host: targetHost,
-    port,
-    autoSelectFamily: false,
-  });
-  rawSocket.setNoDelay(noDelay);
-  if (keepAliveMs > 0) rawSocket.setKeepAlive(true, keepAliveMs);
-
-  const tlsSocket = isTls
+  const stream: net.Socket | tls.TLSSocket = isTls
     ? tls.connect({
-        socket: rawSocket,
-        ...(net.isIP(cleanHostname) ? { host: cleanHostname } : { servername: cleanHostname }),
+        host: targetHost,
+        port,
+        ...(net.isIP(cleanHostname) ? {} : { servername: cleanHostname }),
+        checkServerIdentity: (_host, cert) => tls.checkServerIdentity(cleanHostname, cert),
         ...(options?.ca !== undefined ? { ca: options.ca as string | Buffer | Array<string | Buffer> } : {}),
         ALPNProtocols: ['http/1.1'],
         minVersion: 'TLSv1.2',
         rejectUnauthorized: true,
       })
-    : null;
-  const stream: net.Socket | tls.TLSSocket = tlsSocket ?? rawSocket;
+    : net.connect({
+        host: targetHost,
+        port,
+        autoSelectFamily: false,
+      });
+  stream.setNoDelay(noDelay);
+  if (keepAliveMs > 0) stream.setKeepAlive(true, keepAliveMs);
 
   function destroyAll(): void {
     clearTimers();
-    if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy();
-    if (!rawSocket.destroyed) rawSocket.destroy();
+    if (!stream.destroyed) stream.destroy();
   }
 
   function emitErrorOnce(err: unknown): void {
@@ -502,30 +500,28 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     connectTimer.unref?.();
   }
 
-  rawSocket.on('connect', () => {
-    rawSocket.setNoDelay(noDelay);
-    if (keepAliveMs > 0) rawSocket.setKeepAlive(true, keepAliveMs);
-    if (!isTls) sendUpgradeRequest();
-  });
-
-  if (tlsSocket) {
-    tlsSocket.on('secureConnect', () => {
-      if (!tlsSocket.authorized) {
-        failAndClose(tlsSocket.authorizationError ?? new Error('TLS 证书校验失败'));
+  if (isTls) {
+    const tlsStream = stream as tls.TLSSocket;
+    tlsStream.on('secureConnect', () => {
+      if (!tlsStream.authorized) {
+        failAndClose(tlsStream.authorizationError ?? new Error('TLS 证书校验失败'));
         return;
       }
-      rawSocket.setNoDelay(noDelay);
+      tlsStream.setNoDelay(noDelay);
+      if (keepAliveMs > 0) tlsStream.setKeepAlive(true, keepAliveMs);
       sendUpgradeRequest();
     });
-    tlsSocket.on('data', handleData);
-    tlsSocket.on('error', err => failAndClose(err));
-    tlsSocket.on('close', emitCloseOnce);
   } else {
-    rawSocket.on('data', handleData);
+    stream.on('connect', () => {
+      stream.setNoDelay(noDelay);
+      if (keepAliveMs > 0) stream.setKeepAlive(true, keepAliveMs);
+      sendUpgradeRequest();
+    });
   }
 
-  rawSocket.on('error', err => failAndClose(err));
-  rawSocket.on('close', emitCloseOnce);
+  stream.on('data', handleData);
+  stream.on('error', err => failAndClose(err));
+  stream.on('close', emitCloseOnce);
 
   return wrapper;
 }

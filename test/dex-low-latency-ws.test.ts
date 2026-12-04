@@ -1,12 +1,30 @@
 // 零依赖低延迟 WebSocket 客户端测试（docs/dexspread.md 第 56 节）：
 // 覆盖：禁用 Sec-WebSocket-Extensions、101 同包尾随帧、TCP 拆包/黏包、分片消息与交错 ping/pong、发送掩码、
 // 违规扩展/RSV1/错误 Accept 拒绝、connectTimeout、幂等 close 状态机、连接被拒单次 onclose、TLS 证书拒绝与代理回退。
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
 import { createLowLatencyWs, envHasProxyFor, resolveHostIps } from '../src/varlighter/low-latency-ws.ts';
+
+function trackServer(t: TestContext, srv: net.Server | tls.Server): void {
+  const sockets = new Set<net.Socket>();
+  const attach = (sock: net.Socket) => {
+    sockets.add(sock);
+    sock.on('error', () => {});
+    sock.once('close', () => sockets.delete(sock));
+  };
+  srv.on('connection', attach);
+  if (srv instanceof tls.Server) {
+    srv.on('secureConnection', attach);
+    srv.on('tlsClientError', () => {});
+  }
+  t.after(() => new Promise<void>(resolve => {
+    for (const s of sockets) s.destroy();
+    srv.close(() => resolve());
+  }));
+}
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -63,7 +81,7 @@ function decodeClientFrames(buf: Buffer): { frames: { opcode: number; masked: bo
   return { frames, rest: Buffer.from(buf.subarray(off)) };
 }
 
-test('envHasProxyFor：按 NODE_USE_ENV_PROXY 与 NO_PROXY 判定是否走代理回退', () => {
+test('envHasProxyFor：按 NODE_USE_ENV_PROXY 与 NO_PROXY 判定是否走代理回退', { timeout: 10_000 }, () => {
   const wssUrl = new URL('wss://fstream.binance.com/public/ws');
   const wsUrl = new URL('ws://127.0.0.1:8080/ws');
 
@@ -88,7 +106,7 @@ test('envHasProxyFor：按 NODE_USE_ENV_PROXY 与 NO_PROXY 判定是否走代理
   assert.equal(fb.lowLatency, undefined);
 });
 
-test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分片与交错 Ping/Pong、发送掩码与干净关闭', async t => {
+test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分片与交错 Ping/Pong、发送掩码与干净关闭', { timeout: 10_000 }, async t => {
   let reqRaw = '';
   const serverReceived: { opcode: number; masked: boolean; text: string }[] = [];
   let serverConn: net.Socket | null = null;
@@ -132,7 +150,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
     });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
+  trackServer(t, server);
   const addr = server.address() as net.AddressInfo;
 
   const states: number[] = [];
@@ -199,7 +217,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
   assert.throws(() => ws.send('after-close'));
 });
 
-test('低延迟 WS：拒绝违规扩展与 RSV1、拒绝错误 Accept、连接被拒不漏错误', async t => {
+test('低延迟 WS：拒绝违规扩展与 RSV1、拒绝错误 Accept、连接被拒不漏错误', { timeout: 10_000 }, async t => {
   const modeRef = { mode: 'ext' as 'ext' | 'bad_accept' | 'rsv1' };
   const server = net.createServer(conn => {
     let buf: Buffer = Buffer.alloc(0);
@@ -222,7 +240,7 @@ test('低延迟 WS：拒绝违规扩展与 RSV1、拒绝错误 Accept、连接�
     });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
+  trackServer(t, server);
   const addr = server.address() as net.AddressInfo;
 
   for (const mode of ['ext', 'bad_accept', 'rsv1'] as const) {
@@ -260,12 +278,12 @@ test('低延迟 WS：拒绝违规扩展与 RSV1、拒绝错误 Accept、连接�
   assert.equal(refusedState, 3);
 });
 
-test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧、WSS 证书拒绝与 resolveHostIps', async t => {
+test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧与 WSS 证书拒绝', { timeout: 10_000 }, async t => {
   const silentSrv = net.createServer(conn => {
     conn.on('data', () => { /* 不回复 101，测试超时 */ });
   });
   await new Promise<void>(resolve => silentSrv.listen(0, '127.0.0.1', resolve));
-  t.after(() => silentSrv.close());
+  trackServer(t, silentSrv);
   const silentPort = (silentSrv.address() as net.AddressInfo).port;
 
   let timeoutErr = '';
@@ -281,6 +299,13 @@ test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧�
   // 服务端主动发 0x8 Close 帧：客户端回 Close 并单次触发 onclose
   const closeSrv = net.createServer(conn => {
     let buf: Buffer = Buffer.alloc(0);
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+    conn.once('close', () => {
+      if (closeTimer) {
+        clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+    });
     conn.on('data', chunk => {
       buf = Buffer.concat([buf, chunk]);
       const end = buf.indexOf('\r\n\r\n');
@@ -291,15 +316,18 @@ test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧�
       const accept = createHash('sha1').update(`${keyMatch[1]!.trim()}${WS_GUID}`).digest('base64');
       buf = Buffer.alloc(0);
       conn.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, 'latin1');
-      setTimeout(() => {
+      closeTimer = setTimeout(() => {
+        closeTimer = null;
+        if (conn.destroyed || !conn.writable) return;
         const closePayload = Buffer.alloc(2);
         closePayload.writeUInt16BE(1000, 0);
         conn.write(encodeServerFrame(0x8, closePayload));
       }, 15);
+      closeTimer.unref?.();
     });
   });
   await new Promise<void>(resolve => closeSrv.listen(0, '127.0.0.1', resolve));
-  t.after(() => closeSrv.close());
+  trackServer(t, closeSrv);
   const closePort = (closeSrv.address() as net.AddressInfo).port;
   let srvClosed = 0;
   let finalState = -1;
@@ -377,7 +405,7 @@ test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧�
       });
     });
     await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
-    t.after(() => srv.close());
+    trackServer(t, srv);
     return (srv.address() as net.AddressInfo).port;
   };
 
@@ -432,7 +460,9 @@ test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧�
     ws.onclose = () => resolve();
   });
   assert.match(domBadErr, /wrong\.example\.test|altnames|Hostname/i);
+});
 
+test('resolveHostIps：IP 字面量直返，无效域名返回空数组', { timeout: 10_000 }, async () => {
   assert.deepEqual(await resolveHostIps('127.0.0.1'), ['127.0.0.1']);
   assert.deepEqual(await resolveHostIps('nonexistent.invalid'), []);
 });

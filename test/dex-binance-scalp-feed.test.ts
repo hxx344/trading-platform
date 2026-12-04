@@ -1,8 +1,9 @@
 // Binance 美股 U 本位永续剥头皮行情源测试（docs/dexspread.md 第 49 节）。
 // 覆盖：TRADIFI_PERPETUAL + EQUITY 严格筛选、USDT 优先、去分隔符唯一匹配、目录重试、动态订退、保活/静默重连、分段历史与停止清理。
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BINANCE_FAPI_TIME,
   SCALP_LEAD_CATALOG_RETRY_MS,
   SCALP_LEAD_TOP_MAX_AGE_MS,
   createBinanceScalpFeed,
@@ -46,6 +47,52 @@ const mkMarket = (symbol: string, id: number): MarketSpec => ({
 });
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 15));
+
+async function subscriptionFixture(t: TestContext, symbols = ['NVDA'], connections = 3) {
+  let clock = Date.parse('2026-12-04T12:00:00Z');
+  const sockets: { index: number; socket: FakeSocket }[] = [];
+  const feed = createBinanceScalpFeed({
+    fetchImpl: async url => {
+      if (String(url) === BINANCE_FAPI_TIME) return Response.json({ serverTime: clock });
+      assert.equal(String(url), BINANCE_FAPI_EXCHANGE_INFO);
+      return Response.json({
+        symbols: symbols.map(baseAsset => ({
+          symbol: `${baseAsset}USDT`, baseAsset, quoteAsset: 'USDT', marginAsset: 'USDT',
+          contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING',
+        })),
+      });
+    },
+    connect: (url, meta) => {
+      const socket = new FakeSocket(url);
+      sockets.push({ index: meta!.slotIndex, socket });
+      return socket;
+    },
+    connections,
+    now: () => clock,
+    stopSignal: new AbortController().signal,
+  });
+  t.after(() => feed.close());
+  feed.setEntropyMarkets(symbols.map((symbol, index) => mkMarket(symbol, index + 1)));
+  feed.setActivePairs(symbols.map(symbol => `binance:${symbol}USDT|entropy:${symbol}`));
+  feed.start();
+  await feed.refreshCatalog();
+  assert.equal(sockets.length, connections);
+  for (const { socket } of sockets) socket.open();
+  return {
+    feed, sockets, now: () => clock,
+    advance(ms: number) {
+      clock += ms;
+      feed.tick();
+    },
+  };
+}
+
+function latestRequestId(socket: FakeSocket, method: string): number {
+  const request = socket.sent.at(-1);
+  assert.equal(request?.method, method);
+  assert.ok(typeof request?.id === 'number');
+  return request.id;
+}
 
 test('目录筛选：仅放行 Binance TRADIFI_PERPETUAL + underlyingType=EQUITY，USDT 优先与去点号唯一匹配', () => {
   const entries: LeadRefCatalogEntry[] = [
@@ -144,7 +191,7 @@ test('WS 生命周期：目录退避重试、动态订退、保活/静默重连�
     clock += 45_000;
     feed.tick();
     assert.equal(s1.sent.at(-1)!.method, 'LIST_SUBSCRIPTIONS');
-    s1.push({ result: ['coinusdt@bookTicker', 'nvdausdt@bookTicker'], id: 5 });
+    s1.push({ result: ['nvdausdt@bookTicker'], id: latestRequestId(s1, 'LIST_SUBSCRIPTIONS') });
 
     const beforeDisconnect = clock;
     clock += 90_001;
@@ -367,4 +414,164 @@ test('多连接竞速与按实盘标的订阅：3 路按 u 去重、慢路保活
   } finally {
     feed.close();
   }
+});
+
+test('订阅按请求 ID 确认；有效清单维持休市连接，盘口仍按行情时刻过期', async t => {
+  const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 2);
+  const [{ socket: first }, { socket: second }] = sockets;
+  assert.equal(feed.status().subscribedCount, 0);
+  second.push({ result: null, id: latestRequestId(first, 'SUBSCRIBE') });
+  assert.equal(feed.status().subscribedCount, 0, '其他槽位的 ACK 无效');
+  first.push({ result: null, id: latestRequestId(first, 'SUBSCRIBE') });
+  assert.equal(feed.status().subscribedCount, 2);
+  assert.equal(feed.top('NVDAUSDT'), null, '确认订阅后仍须等待真实报价');
+
+  first.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' });
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  const confirmed = ['nvdausdt@bookTicker', 'aaplusdt@bookTicker'];
+  advance(45_000);
+  for (const socket of [first, second]) {
+    socket.push({ result: confirmed, id: latestRequestId(socket, 'LIST_SUBSCRIPTIONS') });
+  }
+  first.onclose?.({});
+  assert.equal(feed.status().subscribedCount, 2, '一直无 ACK 的槽位可由清单独立确认');
+  advance(1_000);
+  const replacement = sockets[2]!.socket;
+  replacement.open();
+  for (let i = 0; i < 3; i++) {
+    advance(45_000);
+    for (const socket of [second, replacement]) {
+      socket.push({ result: confirmed, id: latestRequestId(socket, 'LIST_SUBSCRIPTIONS') });
+    }
+    assert.equal(feed.status().subscribedCount, 2, '完整清单也能确认未收到 ACK 的订阅');
+    assert.equal(feed.status().connections, 2);
+    assert.equal(feed.top('NVDAUSDT'), null);
+    assert.equal(feed.topAt('NVDAUSDT', now()), null, '清单响应不延长盘口有效期');
+  }
+  assert.equal(feed.status().reconnects, 1);
+});
+
+test('单槽漏订时独立退避，保留其他槽位的报价和更新号', async t => {
+  const { feed, sockets, advance } = await subscriptionFixture(t);
+  const [{ socket: failed }, { socket: live }, { socket: standby }] = sockets;
+  for (const { socket } of sockets) socket.push({ result: null, id: latestRequestId(socket, 'SUBSCRIBE') });
+  advance(45_000);
+
+  const top = { e: 'bookTicker', s: 'NVDAUSDT', u: 10, b: '180.10', a: '180.12' };
+  live.push(top);
+  const healthyId = latestRequestId(live, 'LIST_SUBSCRIPTIONS');
+  const failedId = latestRequestId(failed, 'LIST_SUBSCRIPTIONS');
+  failed.push({ result: [], id: healthyId });
+  failed.push({ result: null, id: failedId });
+  assert.equal(feed.status().connections, 3, '跨槽或形状错误的应答不能触发恢复');
+  live.push({ result: ['nvdausdt@bookTicker'], id: healthyId });
+  standby.push({ result: ['nvdausdt@bookTicker'], id: latestRequestId(standby, 'LIST_SUBSCRIPTIONS') });
+  failed.push({ result: [], id: failedId });
+  assert.equal(feed.status().connections, 2);
+  assert.equal(feed.status().reconnects, 1);
+  assert.equal(feed.status().subscribedCount, 1);
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+
+  advance(999);
+  assert.equal(sockets.length, 3);
+  advance(1);
+  assert.equal(sockets.length, 4);
+  const { index, socket: replacement } = sockets[3]!;
+  assert.equal(index, 0);
+  replacement.open();
+  assert.deepEqual(replacement.sent[0]?.params, ['nvdausdt@bookTicker']);
+  replacement.push({ ...top, b: '180.00', a: '180.02' });
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  assert.equal(feed.status().dedupDropped, 1);
+});
+
+test('全槽返回空清单触发恢复，最后一个已确认槽位丢失时撤销报价', async t => {
+  const { feed, sockets, advance, now } = await subscriptionFixture(t);
+  advance(45_000);
+  const [{ socket: first }, { socket: second }, { socket: third }] = sockets;
+  first.push({ e: 'bookTicker', s: 'NVDAUSDT', u: 99, b: '180.10', a: '180.12' });
+  assert.equal(feed.status().subscribedCount, 1, '先到的盘口可以确认订阅');
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  const oldMessage = first.onmessage!;
+  const failedId = latestRequestId(first, 'LIST_SUBSCRIPTIONS');
+  first.push({ result: [], id: failedId });
+  assert.equal(feed.status().connections, 2);
+  assert.equal(feed.status().subscribedCount, 0);
+  assert.equal(feed.top('NVDAUSDT'), null);
+  const lostAt = now();
+  assert.equal(feed.topAt('NVDAUSDT', lostAt), null, '尚未确认的槽位不能延长旧盘口分段');
+
+  for (const socket of [second, third]) socket.push({ result: [], id: latestRequestId(socket, 'LIST_SUBSCRIPTIONS') });
+  oldMessage({ data: JSON.stringify({ result: [], id: failedId }) });
+  assert.equal(feed.status().reconnects, 3, '关闭槽位的迟到应答不会重复重连');
+  assert.equal(feed.status().connections, 0);
+  advance(1_000);
+  assert.equal(sockets.length, 6);
+  const replacement = sockets[3]!.socket;
+  replacement.open();
+  replacement.push({ result: null, id: latestRequestId(replacement, 'SUBSCRIBE') });
+  assert.equal(feed.top('NVDAUSDT'), null, '新订阅确认不会恢复旧价');
+  replacement.push({ e: 'bookTicker', s: 'NVDAUSDT', u: 1, b: '180.20', a: '180.22' });
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.2);
+  assert.equal(feed.topAt('NVDAUSDT', lostAt + 1), null, '核对失败后的空档不会被重连合并');
+});
+
+test('改订期间忽略已经过期的清单和被替换的订阅 ACK', async t => {
+  const { feed, sockets, advance } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 1);
+  const { socket } = sockets[0]!;
+  const originalSubscribeId = latestRequestId(socket, 'SUBSCRIBE');
+  advance(45_000);
+  const originalListId = latestRequestId(socket, 'LIST_SUBSCRIPTIONS');
+
+  feed.setActivePairs([], ['AAPLUSDT']);
+  assert.deepEqual(socket.sent.at(-1)?.params, ['nvdausdt@bookTicker']);
+  assert.equal(socket.sent.at(-1)?.method, 'UNSUBSCRIBE');
+  socket.push({ result: ['nvdausdt@bookTicker'], id: originalListId });
+  socket.push({ result: null, id: originalSubscribeId });
+  socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' });
+  assert.equal(feed.isWanted('NVDAUSDT'), false);
+  assert.equal(feed.top('NVDAUSDT'), null);
+  assert.equal(feed.status().subscribedCount, 1, '旧批次的 ACK 只确认仍保留的持仓标的');
+
+  feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA'], ['AAPLUSDT']);
+  const replacementId = latestRequestId(socket, 'SUBSCRIBE');
+  assert.notEqual(replacementId, originalSubscribeId);
+  socket.push({ result: ['nvdausdt@bookTicker', 'aaplusdt@bookTicker'], id: originalListId });
+  socket.push({ result: null, id: originalSubscribeId });
+  assert.equal(feed.status().subscribedCount, 1);
+  socket.push({ result: null, id: replacementId });
+  assert.equal(feed.status().subscribedCount, 2);
+  assert.equal(feed.status().reconnects, 0);
+});
+
+test('缺少有效确认会超时，连续订阅拒绝逐次延长同槽位退避', async t => {
+  const { feed, sockets, advance } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 1);
+  const { socket } = sockets[0]!;
+  advance(45_000);
+  const listId = latestRequestId(socket, 'LIST_SUBSCRIPTIONS');
+  advance(44_999);
+  socket.push({ e: 'bookTicker', s: 'AAPLUSDT', b: '160.10', a: '160.12' });
+  assert.equal(feed.status().subscribedCount, 1);
+  socket.push({ result: ['nvdausdt@bookTicker', null], id: listId });
+  socket.push({ result: null, id: -1 });
+  assert.equal(feed.status().connections, 1);
+  advance(1);
+  assert.equal(feed.status().connections, 0);
+  assert.match(feed.status().lastError ?? '', /订阅确认超时/);
+
+  advance(1_000);
+  const firstRetry = sockets[1]!.socket;
+  firstRetry.open();
+  firstRetry.push({ code: 2, msg: 'synthetic rejection', id: latestRequestId(firstRetry, 'SUBSCRIBE') });
+  assert.equal(feed.status().connections, 0);
+  assert.match(feed.status().lastError ?? '', /synthetic rejection/);
+  advance(1_999);
+  assert.equal(sockets.length, 2, '仅打开 TCP 不会重置失败退避');
+  advance(1);
+  const secondRetry = sockets[2]!.socket;
+  secondRetry.open();
+  secondRetry.push({ result: null, id: latestRequestId(secondRetry, 'SUBSCRIBE') });
+  secondRetry.onclose?.({});
+  advance(1_000);
+  assert.equal(sockets.length, 4, '订阅确认后恢复到初始退避');
 });

@@ -2170,7 +2170,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - `lag` 在保留原有 `rawMs` 与 `adjustedMs` 的同时，新增可选字段 `exchangeQueueMs`（`E − T`，同源交易所时钟不受时钟差影响，过滤 `[-1000, 600000]` ms）、`wireRawMs`（`本机接收 − E`）与 `wireAdjustedMs`（`wireRawMs + clock.offsetMs`）。仅多路竞速胜出的有效行情写入三个滚动窗口。
 2. **3 路并行竞速与按 `u` 去重（[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)、[engine.ts](../src/varlighter/engine.ts)）**：
    - 剥头皮领先流支持 `connections`（引擎接入传 `SCALP_LEAD_RACE_CONNECTIONS = 3`），异步调用 `resolveIps` 获取 `fstream.binance.com` IPv4 列表并缓存 5 分钟，轮流分配给不同槽位。
-   - 消费端按 `bookTicker` 的单调更新号 `u` 去重（`updateId <= lastUpdateId.get(sym)` 时丢弃并记入 `dedupDropped`），在去重之前先刷新对应槽位的 `lastMessageMono`，防止持续慢几毫秒的备用连接误触 90 秒静默断线。仅当所有槽位都断开时才结束分段、清空 `latestTops` 与 `lastUpdateId`。
+   - 消费端按 `bookTicker` 的单调更新号 `u` 去重（`updateId <= lastUpdateId.get(sym)` 时丢弃并记入 `dedupDropped`），在去重之前先刷新对应槽位的 `lastMessageMono`，防止持续慢几毫秒的备用连接误触 90 秒静默断线。订阅核对与分段关闭条件见第 56.4 节。
    - `leadFeed` 状态新增可选字段 `connections`、`targetConnections`、`dedupDropped`、`transport`（`'direct' | 'native'`）。
 3. **零依赖无压缩直连与 `TCP_NODELAY`（[low-latency-ws.ts](../src/varlighter/low-latency-ws.ts)）**：
    - 基于 Node 内置 `node:net`、`node:tls`、`node:crypto`、`node:dns/promises` 实现轻量 RFC 6455 客户端（零运行时外部依赖）：握手请求不发送 `Sec-WebSocket-Extensions`（彻底关闭 `permessage-deflate`）并拒绝服务端协商压缩扩展或非零 `RSV` 位；强制 `setNoDelay(true)` 与 15s TCP Keep-Alive；按预解析 IP 直连时保留原域名 SNI 与默认 `rejectUnauthorized: true` 证书校验；若环境设置了 `NODE_USE_ENV_PROXY=1` 且命中对应代理规则（排除 `NO_PROXY`），自动回退原生 `WebSocket`。
@@ -2190,6 +2190,13 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - `pnpm check`、`pnpm build:web`；`test/dex-low-latency-ws.test.ts`（禁用扩展握手、101 尾随帧、拆包/黏包、分片与交错 Ping/Pong、发送掩码、错误扩展/RSV/Accept 拒绝、超时与连接被拒单次 `onclose`、TLS 证书拒绝与代理回退）、`test/dex-binance-scalp-feed.test.ts`（3 路按 `u` 去重、慢路保活不误断、DNS 分片、单路断开不断分段、`setActivePairs` 按实盘/持仓启停与空档 `noMerge`）、`test/dex-feed-latency.test.ts`（`E−T`、`本机−E` 拆分、去重慢包不入窗、待机不探测时钟）、`test/dex-scalp-live.test.ts`、`test/mcp-readonly.test.ts`、`web/test/varlighter-scalp-form.test.mjs`。
 - 浏览器验收与独立只读审查记录见 [frontend.md](frontend.md) 末尾与 [reviews/2026-12-04-dexspread-binance-ws-racing.md](reviews/2026-12-04-dexspread-binance-ws-racing.md)。
 - 真实服务器上新字段表现待实测，登记在 [live-results.md](live-results.md)。
+
+### 56.4 订阅确认与故障恢复（R2，回滚版本 v0.171.1）
+
+- 每路只记录当前请求的标的。匹配请求 ID 的成功订阅应答（`result: null`）、完整订阅清单或有效 `bookTicker` 才确认订阅。`leadFeed.subscribedCount` 统计至少一路确认过的标的。退订后立即丢弃该标的行情，在途清单随订阅变更作废。[Binance USDⓈ-M WebSocket 订阅协议](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Live-Subscribing-Unsubscribing-to-streams)
+- 每路每 45 秒用 `LIST_SUBSCRIPTIONS` 对照当前清单，只保留最近一次查询的 ID。清单不符、当前订阅请求被拒绝或请求 90 秒仍未确认时，独立按 1 秒起步、最多 30 秒的退避重连，完整确认后恢复初始退避。正常清单能在休市或盘口无更新时维持连接，盘口仍按本地接收时刻过期。
+- 仅当某标的失去最后一路确认的订阅时，撤销当前盘口和更新号并结束该标的历史分段。清单不符导致的空档单独保留，恢复后的首笔有效行情开始新段。任一路仍有该标的确认订阅时，其他路的恢复不会清掉共用盘口和更新号。
+- 改动范围为 Binance 剥头皮只读行情、状态和重连。部署回滚可用 `sudo bash install.sh --version v0.171.1`，无配置或数据库迁移。
 
 ## 57. 剥头皮全链路下单与链路延时按时间范围查询（v0.172.0，R3，回滚版本 v0.171.1）
 

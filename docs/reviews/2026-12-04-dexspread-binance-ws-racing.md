@@ -4,7 +4,7 @@
 - 分级：R2
 - 基线提交：`a83bebc`（`v0.170.0`）
 - 回滚版本：`v0.170.0`
-- 目标版本：`v0.171.0`
+- 目标版本：`v0.171.1`（`v0.171.0` 因 Linux CI `test (8)` 挂起被门禁拦下未发布）
 - 设计参考：[dexspread.md](../dexspread.md)（第 56 节）
 
 ## 变更范围
@@ -34,6 +34,14 @@
 
 - 结果：**PASS**（P0 `0` / P1 `0` / P2 `0` / P3 `0`）。
 - 第 1 轮全部已关闭代码问题核实通过，且复核期间 `pnpm check` 与 `test/dex-low-latency-ws.test.ts`、`test/dex-scalp-live.test.ts` 共 14 项测试全部通过；当时唯一余项为补写本审查记录文档。
+
+### 第 3 轮（只读子代理，复核 Linux TLS 建连修复 `6c79d63`）
+
+- 结果：**PASS**（P0 `0` / P1 `0` / P2 `0` / P3 `0`）。
+- 复核范围：针对 Linux Ubuntu 24.04 / Node 24.15.0 上 `test (8)` 挂起与随后单测竞态的两笔修复提交：
+  - `6c79d63`：`src/varlighter/low-latency-ws.ts` 在 `wss:` 场景改用单条 `tls.connect({ host: targetHost, port, ... })` 直接建连并保持 `checkServerIdentity: (_host, cert) => tls.checkServerIdentity(cleanHostname, cert)`、`servername`（仅非 IP 时）、`rejectUnauthorized: true`、`setNoDelay` 与 `setKeepAlive`；`test/dex-low-latency-ws.test.ts` 接入 `trackServer` 强制回收测试服务器连接与清理定时器、添加 `{ timeout: 10_000 }` 并拆分 `resolveHostIps` 用例。
+  - `6c0d328`：将 `test/dex-low-latency-ws.test.ts` 中 3 处固定 30/40ms 等待替换为条件轮询 `waitUntil`，消除 CI 并发负载下的 `pong` 回包抢跑。
+- 实测结论：分支 CI `47307259428` 中 `test (8)`（含 `test/dex-low-latency-ws.test.ts`）以及 `test (2)`/`test (5)`/`test (7)`（含本轮其余 4 个测试文件）均在 Ubuntu 24.04 / Node 24.15.0 通过；`test (3)` 曾出现与本改动无关的 `test/executor-modules.test.ts` Node test runner 偶发 IPC 反序列化错误，改由 `v0.171.1` 正式主线 CI 门禁复验把关。
 
 ## 验证记录
 

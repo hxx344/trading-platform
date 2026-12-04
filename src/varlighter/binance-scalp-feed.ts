@@ -129,7 +129,7 @@ interface SubscriptionRequest {
 }
 
 interface FeedSlot {
-  readonly index: number;
+  index: number;
   socket: LowLatencySocket | null;
   connected: boolean;
   lowLatency: boolean;
@@ -265,7 +265,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let heldFallbackSymbols = new Set<string>();
 
   const slots = Array.from({ length: connectionCount }, (_, index) => createSlot(index));
-  let gapRecovery: { original: FeedSlot; candidate: FeedSlot; symbol: string; deadlineMono: number } | null = null;
+  let gapRecovery: { original: FeedSlot; candidate: FeedSlot; symbol: string; deadlineMono: number; bookAt: Map<string, number> } | null = null;
+  let nextRecoveryRoute: number | null = null;
   let lastMessageAt: number | null = null;
   let reconnects = 0;
   let lastError: string | null = null;
@@ -414,6 +415,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     for (const sym of removed) {
       slot.subscriptions.delete(sym);
       slot.retiredSymbols.add(sym);
+      if (gapRecovery?.candidate === slot) gapRecovery.bookAt.delete(sym);
     }
     if (removed.length) updateConfirmDeadline(slot);
     if (!sendChunks(slot, 'UNSUBSCRIBE', removed)) return;
@@ -556,15 +558,21 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     const recovery = gapRecovery;
     if (!recovery || recovery.candidate !== slot || slot.subscriptions.get(recovery.symbol)?.confirmByMono !== null) return false;
     if (monoNow() >= recovery.deadlineMono) return false;
-    for (const [sym, request] of recovery.original.subscriptions) {
-      if (request.confirmByMono === null && slot.subscriptions.get(sym)?.confirmByMono !== null) return false;
+    const original = slots.find(peer => peer !== slot && !peer.connected) ?? recovery.original;
+    const at = now();
+    for (const [sym, request] of original.subscriptions) {
+      if (request.confirmByMono !== null) continue;
+      if (slot.subscriptions.get(sym)?.confirmByMono !== null) return false;
+      if (sym !== recovery.symbol && currentTop(sym, at) !== null
+          && at - (recovery.bookAt.get(sym) ?? -Infinity) > SCALP_LEAD_TOP_MAX_AGE_MS) return false;
     }
     slots.pop();
-    slots[slots.indexOf(recovery.original)] = slot;
+    slot.index = original.index;
+    slots[slots.indexOf(original)] = slot;
     gapRecovery = null;
     reconnects++;
-    lastMessageAt = now();
-    dropSlot(recovery.original, null, false);
+    lastMessageAt = at;
+    dropSlot(original, null, false);
     return true;
   }
 
@@ -598,11 +606,11 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
   }
 
-  function openSlot(slot: FeedSlot): void {
-    const ip = resolvedIps.length > 0 ? resolvedIps[slot.index % resolvedIps.length] : undefined;
+  function openSlot(slot: FeedSlot, route = slot.index): void {
+    const ip = resolvedIps.length > 0 ? resolvedIps[route % resolvedIps.length] : undefined;
     let ws: LowLatencySocket;
     try {
-      ws = connect(wsUrl, { slotIndex: slot.index, ...(ip ? { ip } : {}) });
+      ws = connect(wsUrl, { slotIndex: route, ...(ip ? { ip } : {}) });
     } catch (error) {
       lastError = cleanText(error);
       dropSlot(slot, lastError, true);
@@ -660,12 +668,13 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         if (gap.sourceFloor === undefined && clockEvidence && clockEvidence.id > gap.afterProbe) gap.sourceFloor = clockEvidence.serverTime;
         if (gap.sourceFloor === undefined || tMatch === null || tMatch <= gap.sourceFloor) return;
       }
-      if (gapRecovery?.candidate === slot) {
-        if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
-        if (!takeOverRecoveredSlot(slot)) return;
-      }
       const updateId = positiveInt(data.u);
       const prevId = lastUpdateId.get(sym);
+      if (gapRecovery?.candidate === slot) {
+        if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
+        if (prevId === undefined || (updateId !== null && updateId >= prevId)) gapRecovery.bookAt.set(sym, at);
+        if (!takeOverRecoveredSlot(slot)) return;
+      }
       if (prevId !== undefined && updateId === null && !latestTops.has(sym)) return;
       if (updateId !== null && prevId !== undefined && updateId <= prevId) {
         // A redundant ticker may confirm a standby slot while the symbol still has a live price.
@@ -872,9 +881,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         if (!slot.subscriptions.has(sym) || currentTop(sym, tNow) !== null) continue;
         lastGapRecoveryMono = mono;
         const candidate = createSlot(slot.index);
+        const route = nextRecoveryRoute ?? slot.index;
+        const routeCount = Math.max(connectionCount, resolvedIps.length);
+        nextRecoveryRoute = (route + 1) % routeCount;
         slots.push(candidate);
-        gapRecovery = { original: slot, candidate, symbol: sym, deadlineMono: mono + CONNECT_TIMEOUT_MS + SUBSCRIPTION_CONFIRM_MS };
-        openSlot(candidate);
+        gapRecovery = { original: slot, candidate, symbol: sym, deadlineMono: mono + CONNECT_TIMEOUT_MS + SUBSCRIPTION_CONFIRM_MS, bookAt: new Map() };
+        openSlot(candidate, route);
         return;
       }
     }

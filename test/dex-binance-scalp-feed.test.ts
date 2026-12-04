@@ -611,7 +611,7 @@ test('时间接口持续不可用时先确认替代连接，较慢的新连接�
   assert.equal(feed.top('NVDAUSDT')?.bid, 180.1, '同一断档中旧线路相继掉线，不会把新连接标成旧连接');
 });
 
-test('恢复断档标的时，替代连接失败或只确认部分标的均保留旧路的其他报价', async t => {
+test('替代路失败后换路尝试并优先接管离线槽，独家供价的旧路不受漏订影响', async t => {
   const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 2, false);
   const [first, active] = sockets.map(({ socket }) => socket);
   const nvda = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
@@ -631,16 +631,48 @@ test('恢复断档标的时，替代连接失败或只确认部分标的均保�
   assert.equal(feed.top('AAPLUSDT')?.bid, 161);
   advance(21_000);
   const replacement = sockets.at(-1)!;
-  assert.equal(replacement.index, 1);
+  assert.equal(replacement.index, 0, '同一路新建失败后尝试另一个接入槽位');
   replacement.socket.open();
   active.push({ ...aapl, u: 61 });
   replacement.socket.push({ ...nvda, u: 42, T: now() });
-  assert.equal(active.readyState, 1, '仅确认 NVDA 时继续使用原 AAPL 订阅');
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  assert.equal(active.readyState, 1, '离线槽接管不撤销原 AAPL 订阅');
   assert.equal(feed.top('AAPLUSDT')?.bid, 161);
-  replacement.socket.push({ result: null, id: latestRequestId(replacement.socket, 'SUBSCRIBE') });
+  advance(19_000);
+  active.push({ result: ['aaplusdt@bookTicker', 'nvdausdt@bookTicker'], id: latestRequestId(active, 'LIST_SUBSCRIPTIONS') });
+  advance(26_000);
+  active.push({ ...aapl, u: 62 });
+  replacement.socket.push({ result: ['nvdausdt@bookTicker'], id: latestRequestId(replacement.socket, 'LIST_SUBSCRIPTIONS') });
+  assert.equal(replacement.socket.readyState, 3);
+  assert.equal(active.readyState, 1);
+  assert.equal(feed.top('AAPLUSDT')?.bid, 161, '新路的 AAPL 漏订不影响旧路的实时报价');
+});
+
+test('槽位全部在线时替代连接须先证明其他在报价的标的可用', async t => {
+  const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 2, false);
+  const [first, active] = sockets.map(({ socket }) => socket);
+  const nvda = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
+  const aapl = { e: 'bookTicker', s: 'AAPLUSDT', b: '161.00', a: '161.10' };
+  advance(45_000);
+  first.push({ ...nvda, u: 40 });
+  active.push({ ...aapl, u: 60 });
+  first.push({ result: [], id: latestRequestId(first, 'LIST_SUBSCRIPTIONS') });
+  active.push({ result: ['aaplusdt@bookTicker', 'nvdausdt@bookTicker'], id: latestRequestId(active, 'LIST_SUBSCRIPTIONS') });
+  active.push({ ...nvda, u: 41, T: now() });
+  advance(5_000);
+  const replacement = sockets.slice(2).find(entry => entry.index === 1)?.socket;
+  const rebuilding = sockets.slice(2).find(entry => entry.index === 0)?.socket;
+  assert.ok(replacement && rebuilding);
+  rebuilding.open();
+  replacement.open();
+  replacement.push({ result: null, id: latestRequestId(replacement, 'SUBSCRIBE') });
+  replacement.push({ ...nvda, u: 42, T: now() });
+  assert.equal(active.readyState, 1, '订阅应答不能取代正在工作的 AAPL 行情');
+  assert.equal(feed.top('AAPLUSDT')?.bid, 161);
+  replacement.push({ ...aapl, u: 61, b: '161.05' });
   assert.equal(active.readyState, 3);
-  assert.equal(feed.top('AAPLUSDT')?.bid, 161, '已确认订阅接管时保留原盘口和历史');
-  replacement.socket.push({ ...nvda, u: 43, T: now() });
+  assert.equal(feed.top('AAPLUSDT')?.bid, 161.05);
+  replacement.push({ ...nvda, u: 43, T: now() });
   assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
 });
 

@@ -193,16 +193,16 @@ test('配置与接口：monitor.goldoil 不带设置；未配置 404，首轮前
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // v0.83.0 起只读令牌也可读当前报价（docs/mcp.md 8.3）；K 线、测试告警与开关仍不放行。
-  for (const path of ['/api/monitor/goldoil/alerts', '/api/monitor/goldoil/quote']) assert.ok(readTokenAllows(new URL(`http://x${path}`)), path);
-  for (const path of ['/api/monitor/goldoil/candles', '/api/monitor/goldoil/alerts/test', '/api/monitor/goldoil/control']) assert.equal(readTokenAllows(new URL(`http://x${path}`)), false, path);
-  assert.ok(readTokenAllows(new URL('http://x/api/monitor/oil/alerts')) && readTokenAllows(new URL('http://x/api/monitor/oil/quote')) && !readTokenAllows(new URL('http://x/api/monitor/oil/candles')), '与原油一致');
+  // v0.83.0 起只读令牌可读当前报价，v0.179.0 起开放 K 线（仅限可选 days 参数，docs/mcp.md 10.2）；测试告警、开关及未知参数仍不放行。
+  for (const path of ['/api/monitor/goldoil/alerts', '/api/monitor/goldoil/quote', '/api/monitor/goldoil/candles', '/api/monitor/goldoil/candles?days=7']) assert.ok(readTokenAllows(new URL(`http://x${path}`)), path);
+  for (const path of ['/api/monitor/goldoil/candles?known=1', '/api/monitor/goldoil/alerts/test', '/api/monitor/goldoil/control']) assert.equal(readTokenAllows(new URL(`http://x${path}`)), false, path);
+  assert.ok(readTokenAllows(new URL('http://x/api/monitor/oil/alerts')) && readTokenAllows(new URL('http://x/api/monitor/oil/quote')) && readTokenAllows(new URL('http://x/api/monitor/oil/candles')), '与原油一致');
   assert.ok(isDisplayRead('GET', '/api/monitor/goldoil/quote'));
   const tool = TOOLS.find(item => item.name === 'monitor')!;
   assert.deepEqual((tool.inputSchema as { properties: { market: { enum: string[] } } }).properties.market.enum, ['oil', 'goldoil', 'hynix']);
   const paths: string[] = [];
   await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'monitor', arguments: {} } }, async path => { paths.push(path); return {}; });
-  assert.deepEqual(paths, ['/api/monitor/oil/alerts', '/api/monitor/goldoil/alerts', '/api/monitor/hynix/alerts', '/api/monitor/state']);
+  assert.deepEqual(paths, ['/api/monitor/state', '/api/monitor/oil/alerts', '/api/monitor/goldoil/alerts', '/api/monitor/hynix/alerts']);
 });
 
 test('告警：XAU / CL 与 XAU / BZ 两个指标，阈值须大于 0；只判 75 秒内的实时报价；飞书文案列出两腿与比值', () => {

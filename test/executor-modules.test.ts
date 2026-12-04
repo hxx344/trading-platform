@@ -174,14 +174,17 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
     }),
   });
   const tokens = createReadTokens({ dir: harness.dir, log: () => {} });
-  const token = tokens.generate({ name: '排行权限检查', scopes: ['public'] }).token;
+  const pubToken = tokens.generate({ name: '排行公开读取', scopes: ['public'] }).token;
+  const sysToken = tokens.generate({ name: '排行范围检查', scopes: ['system'] }).token;
   const server = createExecutorServer({ executor: harness.ex, accessToken: 'ranking-login', moduleHttp: modules.http, shell: modules.shell, readTokens: tokens, log: () => {} });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const ranking = '/api/monitor/perpetual/funding-ranking';
   try {
     assert.equal((await fetch(base + ranking)).status, 401);
-    assert.equal((await fetch(base + ranking, { headers: { authorization: `Bearer ${token}` } })).status, 403);
+    assert.equal((await fetch(base + ranking, { headers: { authorization: `Bearer ${sysToken}` } })).status, 403);
+    assert.equal((await fetch(base + ranking + '?extra=1', { headers: { authorization: `Bearer ${pubToken}` } })).status, 403);
+    assert.equal((await fetch(base + ranking, { headers: { authorization: `Bearer ${pubToken}` } })).status, 503);
     const login = await fetch(base + '/login?token=ranking-login', { redirect: 'manual' });
     const cookie = login.headers.getSetCookie()[0]!.split(';', 1)[0]!;
     const get = (path: string) => fetch(base + path, { headers: { cookie } });
@@ -219,12 +222,16 @@ test('排行转发：需要会话，行情服务不兼容或断开时只影响�
     await once(marketServer.server, 'listening');
     await waitFor(() => market.epoch() ?? undefined);
     assert.equal((await fetch(base + ranking)).status, 401);
-    assert.equal((await fetch(base + ranking, { headers: { authorization: `Bearer ${token}` } })).status, 403);
+    assert.equal((await fetch(base + ranking, { headers: { authorization: `Bearer ${sysToken}` } })).status, 403);
+    assert.equal((await fetch(base + ranking + '?extra=1', { headers: { authorization: `Bearer ${pubToken}` } })).status, 403);
     assert.equal(calls.length, 0, '被拒绝的请求不触发本机排行读取');
     const response = await get(ranking);
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), snapshot);
     assert.deepEqual(calls, [{ operation: 'fundingRanking.snapshot', input: null }]);
+    const pubResponse = await fetch(base + ranking, { headers: { authorization: `Bearer ${pubToken}` } });
+    assert.equal(pubResponse.status, 200);
+    assert.deepEqual(await pubResponse.json(), snapshot);
     malformed = true;
     await unavailable();
 

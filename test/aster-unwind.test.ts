@@ -1064,11 +1064,21 @@ test('HTTP 鉴权、只读令牌隔离、幂等重放与敏感地址脱敏', asy
     const unauth = await fetch(`${base}/api/aster/unwind/state?pairId=xau`);
     assert.equal(unauth.status, 401);
 
-    // 2. Read-only token -> 403 read_only even with all scopes.
+    // 2. Read-only token: GET state is allowed on portfolio scope (masked), blocked on public-only scope, and POST mutations are always 403 read_only.
     const tokenGet = await fetch(`${base}/api/aster/unwind/state?pairId=xau`, {
       headers: { authorization: `Bearer ${issued.token}` },
     });
-    assert.equal(tokenGet.status, 403);
+    assert.equal(tokenGet.status, 200);
+    const tokenStateText = await tokenGet.text();
+    assert.ok(!tokenStateText.includes(LONG.user) && !tokenStateText.includes(SHORT.user) && !tokenStateText.includes(MAIN.user));
+    const pubOnly = readTokens.generate({ name: 'pub-only', scopes: ['public'] });
+    assert.equal((await fetch(`${base}/api/aster/unwind/state?pairId=xau`, { headers: { authorization: `Bearer ${pubOnly.token}` } })).status, 403);
+    const tokenPost = await fetch(`${base}/api/aster/unwind/preview`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${issued.token}`, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify(DEFAULT_BODY),
+    });
+    assert.equal(tokenPost.status, 403);
 
     // 3. POST missing x-pa-executor -> 403.
     const noCsrf = await fetch(`${base}/api/aster/unwind/preview`, {

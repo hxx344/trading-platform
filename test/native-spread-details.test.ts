@@ -50,7 +50,7 @@ function usePrivateFileModeOnWindows(t: TestContext, file: string): void {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-test('Var 启动核对读取后的文件身份，同钱包换证沿用已登记代次', async t => {
+test('Var 启动读盘遇到短时冲突后接回原文件，同钱包换证沿用已登记代次', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-var-start-read-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, VARIATIONAL_SESSION_FILE);
@@ -75,17 +75,20 @@ test('Var 启动核对读取后的文件身份，同钱包换证沿用已登记�
   });
   syncBuiltinESMExports();
   try {
+    const logs: string[] = [];
     const session = createVariationalSession({
       dir, now: () => now, initialBinding: { address, credentialVersion: 8 },
-      fetcher: async () => assert.fail('本地读取无需请求交易所'), log: () => {},
+      fetcher: async () => assert.fail('本地读取无需请求交易所'), log: line => logs.push(line),
     });
     try {
       assert.equal(vanished, true);
-      assert.equal(session.tradingCredentials(), null);
+      assert.ok(logs.some(line => line.includes('文件正在变更')));
+      vanished = false;
       assert.equal(session.matchesTradingBinding(address, 8), false);
+      assert.equal(session.tradingCredentials()?.token, token, '首次刷新接回身份完全相同的文件');
+      assert.equal(session.matchesTradingBinding(address, 8), true);
       const replacement = fakeVariationalToken(now + 3_600_000, 'new-start', address);
       await writeVariationalSessionFile(file, { version: 1, revision: 2, token: replacement, updatedAt: new Date(now).toISOString() });
-      vanished = false;
       assert.equal(session.tradingCredentials()?.token, replacement);
       assert.equal(session.matchesTradingBinding(address, 8), true);
     } finally { session.stop(); }

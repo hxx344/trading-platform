@@ -74,9 +74,9 @@ const optionalDate = (value: unknown): string | undefined => {
 };
 
 /** Reads the saved token; a bad file gives an empty state and the reason (shown on the form, never its content). */
-export function readVariationalSessionFile(file: string, identity = variationalFileIdentity(file)): { state: Saved; problem: string } {
+export function readVariationalSessionFile(file: string, identity = variationalFileIdentity(file)): { state: Saved; problem: string; retry?: true } {
   const empty: Saved = { version: 1, revision: 0, token: '', updatedAt: null };
-  const changed = { state: empty, problem: '保存的 Var token 文件正在变更，请稍后刷新。' };
+  const changed = { state: empty, problem: '保存的 Var token 文件正在变更，请稍后刷新。', retry: true as const };
   let descriptor: number | undefined;
   try {
     descriptor = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
@@ -106,7 +106,7 @@ export function readVariationalSessionFile(file: string, identity = variationalF
       problem: '',
     };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: empty, problem: '' };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return identity ? changed : { state: empty, problem: '' };
     return { state: empty, problem: '保存的 Var token 文件无法读取或内容无效，已忽略；请重新保存 token。' };
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
@@ -181,6 +181,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   // The file's identity when last read or written, whether a valid file is currently present on disk (L207),
   // and whether the page's save is writing it (then it is not re-read).
   let seen = initialIdentity, diskReady = Boolean(loaded.state.token) && !loaded.problem, saving = false, refreshProblem = '';
+  let retryRead = loaded.retry === true;
   let changingBinding = false;
   let credentialAddress = initialBinding?.address.toLowerCase() ?? null;
   let credentialEpoch = initialBinding?.credentialVersion ?? 0;
@@ -243,15 +244,17 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   const refresh = (): void => {
     if (saving) return;
     const current = variationalFileIdentity(file);
-    if (current === seen) return;
+    if (current === seen && !retryRead) return;
     seen = current;
     const next = readVariationalSessionFile(file, current);
+    const wasRetrying = retryRead;
+    retryRead = next.retry === true;
     const wasDiskReady = diskReady;
     if (next.problem || !next.state.token) {
       diskReady = false;
       const reason = next.problem || 'Var token 文件已被删除，继续用内存中的 token。';
       if (reason !== refreshProblem) { refreshProblem = reason; log(`行情监控：${reason}`); }
-      if (wasDiskReady) accountChanged();
+      if (wasDiskReady || (wasRetrying && !retryRead)) accountChanged();
       return;
     }
     const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
@@ -302,7 +305,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     return readTradingCredentials();
   };
   const currentAccountTarget = (): VariationalAccountTarget => {
-    if (!diskReady) return { action: 'unregister' };
+    if (!diskReady) return { action: retryRead ? 'wait' : 'unregister' };
     const creds = readTradingCredentials();
     return creds?.address
       ? { action: 'register', address: creds.address, credentialVersion: creds.credentialVersion }
@@ -488,7 +491,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           }
           const prevUsable = readTradingCredentials() !== null;
           saving = false; changingBinding = false;
-          state = next; problem = ''; if (rotatedToken) { observation = ''; observationReason = ''; } seen = written; diskReady = true; refreshProblem = '';
+          state = next; problem = ''; if (rotatedToken) { observation = ''; observationReason = ''; } seen = written; retryRead = false; diskReady = true; refreshProblem = '';
           if (next.address && next.token) lastMeAddress = { token: next.token, address: next.address };
           resetRefreshState();
           const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
@@ -638,7 +641,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           if (error instanceof ContractError) throw error;
           throw new ContractError(503, 'session_unsaved', 'Var token 保存失败，原配置已保留；请检查数据目录权限和磁盘空间。');
         } finally { saving = false; changingBinding = false; }
-        state = next; problem = ''; observation = ''; observationReason = ''; seen = written; diskReady = true; refreshProblem = '';
+        state = next; problem = ''; observation = ''; observationReason = ''; seen = written; retryRead = false; diskReady = true; refreshProblem = '';
         lastMeAddress = verifiedAddress ? { token: token as string, address: verifiedAddress } : null;
         rememberTradingAddress(nextNorm);
         resetRefreshState();
@@ -670,7 +673,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         }
         state = { version: 1, revision: state.revision + 1, token: '', updatedAt: null };
         problem = ''; refreshProblem = ''; observation = ''; observationReason = '';
-        seen = ''; diskReady = false; lastMeAddress = null;
+        seen = ''; retryRead = false; diskReady = false; lastMeAddress = null;
         credentialAddress = null;
         credentialEpoch = Math.max(1, credentialEpoch + 1);
         resetRefreshState();

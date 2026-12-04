@@ -5,10 +5,10 @@
 ## 1 范围与定级
 
 - 首次接入为 R2。迁移公开采集和原生目录到 market 为 R3，组件回退至 `v0.166.2`。[迁移审查](reviews/2026-12-04-architecture-public-observers.md)
-- **历史资金费、资费稳定性与点差回本时间（R3，回滚版本 `v0.172.0`）**：[审查记录](reviews/2026-12-04-var-screener-funding-history.md)
+- **历史资金费、资费稳定性与点差回本时间（R3，回滚版本 `v0.172.1`）**：[审查记录](reviews/2026-12-04-var-screener-funding-history.md)
   - **用户可见变化**：主列表新增「资费稳定（24h/3d/7d）」与「点差回本」两列及对应排序、筛选与历史窗口/回本口径/外所成交方式切换；展开行展示各外所点差/费率、回本拆解及 `SvgPlot` 历史资金费与净费差走势图。
   - **影响面**：在采集进程私有状态目录按需新增独立 SQLite 库 `var-screener.sqlite`（15 分钟桶、保留 8 天、不触碰主库 `executor-live.sqlite` 与 `config.json`）；增量扩展 `market`/`executor` 私有 IPC（`varScreener.fundingStats`、`varScreener.history`，保持 `OBSERVER_PROTOCOL = 1`）、`ReadViewCache` 204 路径与只读令牌 `public` 白名单。
-  - **失败与回滚**：SQLite 打开或读写失败自动降级为内存记录并展示中文提示，不阻塞主筛选；新 `executor` 连到旧 `market`（返回 404）时主接口 `/api/var-screener` 保持 200、历史接口优雅降级返回 `501`，页面清除过期统计并保留实时回本估算。回退执行 `sudo bash install.sh --version v0.172.0`，无需修改配置，遗留 `var-screener.sqlite` 会被旧版本忽略。
+  - **失败与回滚**：SQLite 打开或读写失败自动降级为内存记录并展示中文提示，不阻塞主筛选；新 `executor` 连到旧 `market`（返回 404）时主接口 `/api/var-screener` 保持 200、历史接口优雅降级返回 `501`，页面清除过期统计并保留实时回本估算。回退执行 `sudo bash install.sh --version v0.172.1`，无需修改配置，遗留 `var-screener.sqlite` 会被旧版本忽略。
   - **本次不做**：不调用外部历史结算接口回补冷启动前数据（Variational 无公开历史资金费接口，无法拼出同源历史费差）；无行情监控时仍维持空闲 120 秒休眠而不额外后台轮询 4 所。
 - 筛选器默认开启。可在设置页的模块开关中停用，或在 `config.json` 写 `"varScreener": false`。停用时结束采集、`/api/var-screener*` 返回 404、侧栏入口隐藏。
 - **不进「从工作台导入」**：本模块仅访问 Variational 及各交易所公开免鉴权行情接口，不依赖工作台数据或任何账户密钥，无需导入向导。

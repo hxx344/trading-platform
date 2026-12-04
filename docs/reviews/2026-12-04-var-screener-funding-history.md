@@ -1,7 +1,7 @@
 # R3 独立代码审查记录：Var 标的筛选历史资金费、资费稳定性与点差回本时间
 
-- **分支与基准**：`var_websocket_support`（基于 `b6a5db5`，`v0.172.0`）
-- **拟发布版本 / 回滚目标**：`v0.173.0` / `v0.172.0`
+- **分支与基准**：`var_websocket_support`（已变基对齐 `36408b8`，`v0.172.1`）
+- **拟发布版本 / 回滚目标**：`v0.173.0` / `v0.172.1`
 - **风险定级**：R3（在采集进程私有状态目录按需新增持久化 `var-screener.sqlite`、扩展 `market`/`executor` 私有 IPC 与宿主能力声明、扩展只读令牌 `public` 白名单与 204 展示缓存）
 - **改动范围**：
   - 后端存储与采集：`src/var-screener/funding-store.ts`（新增）、`src/var-screener/model.ts`、`src/var-screener/external-funding.ts`、`src/var-screener/feed.ts`

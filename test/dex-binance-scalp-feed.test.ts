@@ -502,6 +502,7 @@ test('全槽返回空清单触发恢复，最后一个已确认槽位丢失时�
   const lostAt = now();
   assert.equal(feed.topAt('NVDAUSDT', lostAt), null, '尚未确认的槽位不能延长旧盘口分段');
 
+  advance(0);
   for (const socket of [second, third]) socket.push({ result: [], id: latestRequestId(socket, 'LIST_SUBSCRIPTIONS') });
   oldMessage({ data: JSON.stringify({ result: [], id: failedId }) });
   assert.equal(feed.status().reconnects, 3, '关闭槽位的迟到应答不会重复重连');
@@ -543,6 +544,7 @@ test('幸存槽位拒绝迟到的旧更新，恢复分段的首笔同价行情�
   const [{ socket: first }, { socket: standby }] = sockets;
   const ticker = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
   advance(45_000);
+  const oldList = latestRequestId(standby, 'LIST_SUBSCRIPTIONS');
   first.push({ ...ticker, u: 100 });
   advance(100);
   const lostAt = now();
@@ -550,15 +552,54 @@ test('幸存槽位拒绝迟到的旧更新，恢复分段的首笔同价行情�
   assert.equal(feed.top('NVDAUSDT'), null);
   advance(100);
   standby.push({ ...ticker, u: 99 });
+  standby.push({ ...ticker, u: 101 });
   standby.push(ticker);
+  standby.push({ result: ['nvdausdt@bookTicker'], id: oldList });
+  standby.push({ result: null, id: standby.sent[0]!.id });
   assert.equal(feed.status().subscribedCount, 0);
   assert.equal(feed.top('NVDAUSDT'), null);
 
-  standby.push({ ...ticker, u: 101 });
+  standby.push({ result: ['nvdausdt@bookTicker'], id: latestRequestId(standby, 'LIST_SUBSCRIPTIONS') });
+  standby.push({ ...ticker, u: 102 });
   assert.equal(feed.status().subscribedCount, 1);
   assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
   assert.equal(feed.topAt('NVDAUSDT', lostAt + 1), null);
   assert.deepEqual(feed.topAt('NVDAUSDT', now()), { bid: 180.1, ask: 180.12, at: now() });
+});
+
+test('频繁改订与无关标的活跃时，清单核对的原截止时间仍然生效', async t => {
+  const { feed, sockets, advance } = await subscriptionFixture(t, ['NVDA', 'AAPL', 'AMZN'], 1);
+  const { socket } = sockets[0]!;
+  socket.push({ result: null, id: latestRequestId(socket, 'SUBSCRIBE') });
+  advance(45_000);
+  const keep = ['NVDAUSDT', 'AAPLUSDT'];
+  for (const extra of [[], ['AMZNUSDT'], [], ['AMZNUSDT']]) {
+    advance(10_000);
+    feed.setActivePairs([], [...keep, ...extra]);
+    socket.push({ result: null, id: socket.sent.at(-1)!.id });
+    socket.push({ e: 'bookTicker', s: 'AAPLUSDT', b: '160.10', a: '160.12' });
+  }
+  assert.equal(feed.status().connections, 1);
+  advance(5_000);
+  assert.equal(feed.status().connections, 0);
+  assert.match(feed.status().lastError ?? '', /清单核对超时/);
+});
+
+test('清单与订阅确认一同超时时仍保留历史断档', async t => {
+  const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 1);
+  const { socket } = sockets[0]!;
+  advance(45_000);
+  advance(44_900);
+  const ticker = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
+  socket.push({ ...ticker, u: 100 });
+  advance(100);
+  const lostAt = now();
+  advance(1_000);
+  const replacement = sockets[1]!.socket;
+  replacement.open();
+  replacement.push({ ...ticker, u: 101 });
+  assert.equal(feed.top('NVDAUSDT')?.at, now());
+  assert.equal(feed.topAt('NVDAUSDT', lostAt + 500), null, '重连不会补出失核期间的行情');
 });
 
 test('改订期间忽略已经过期的清单和被替换的订阅 ACK', async t => {

@@ -124,6 +124,7 @@ interface StreamSegment {
 interface SubscriptionRequest {
   readonly id: number;
   readonly controlRequired: boolean;
+  requireList?: boolean;
   /** null 表示已由订阅 ACK、清单或有效盘口确认。 */
   confirmByMono: number | null;
 }
@@ -140,7 +141,7 @@ interface FeedSlot {
   retryAtMono: number;
   subscriptions: Map<string, SubscriptionRequest>;
   retiredSymbols: Set<string>;
-  listRequest: { id: number; deadlineMono: number } | null;
+  listRequest: { id: number | null; deadlineMono: number } | null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -361,7 +362,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       socket.send(JSON.stringify(payload));
       return slot.socket === socket;
     } catch (error) {
-      if (slot.socket === socket) reconnectSlot(slot, `发送失败：${cleanText(error)}`);
+      if (slot.socket === socket) reconnectSlot(slot, `发送失败：${cleanText(error)}`, true);
       return false;
     }
   }
@@ -382,14 +383,19 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     return true;
   }
 
+  function rescheduleList(slot: FeedSlot): void {
+    // Keep the deadline so a frequently changing target set cannot defer verification indefinitely.
+    if (slot.listRequest) slot.listRequest.id = null;
+    slot.nextListMono = monoNow();
+  }
+
   function syncSubscriptions(slot: FeedSlot, wanted: ReadonlySet<string>): void {
     const removed = [...slot.subscriptions.keys()].filter(sym => !wanted.has(sym));
     const added = [...wanted].filter(sym => !slot.subscriptions.has(sym));
     if (!removed.length && !added.length) return;
 
     // 清单只代表发出请求时的订阅集合。改订后按下一份清单核对。
-    if (slot.listRequest) slot.nextListMono = monoNow();
-    slot.listRequest = null;
+    if (slot.listRequest) rescheduleList(slot);
     for (const sym of removed) {
       slot.subscriptions.delete(sym);
       slot.retiredSymbols.add(sym);
@@ -438,11 +444,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     const pending = [...slot.subscriptions.values()].filter(request => request.id === raw.id && request.confirmByMono !== null);
     if (!pending.length) return false;
     if (error !== null) {
-      reconnectSlot(slot, `Binance 订阅请求被拒绝：${error}`);
+      reconnectSlot(slot, `Binance 订阅请求被拒绝：${error}`, true);
       return false;
     }
-    confirmSubscriptions(slot, pending);
-    return true;
+    const confirmed = pending.filter(request => !request.requireList);
+    confirmSubscriptions(slot, confirmed);
+    return confirmed.length > 0;
   }
 
   function noteMessage(slot: FeedSlot, mono: number, at: number): void {
@@ -501,6 +508,15 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
     const lost = [...subscriptions].filter(([sym, request]) => request.confirmByMono === null && !isSubscribed(sym));
     discardQuotes(lost.map(([sym]) => sym), noMerge);
+    for (const [sym] of lost) {
+      for (const peer of slots) {
+        const request = peer.subscriptions.get(sym);
+        if (!request) continue;
+        // Neither an in-flight ticker nor a reply sent before the gap can establish a new segment.
+        request.requireList = true;
+        rescheduleList(peer);
+      }
+    }
     // Retain the sequence floor while a remaining socket could still deliver data from this subscription.
     for (const sym of [...subscriptions.keys(), ...retiredSymbols]) {
       if (!slots.some(peer => peer.subscriptions.has(sym) || peer.retiredSymbols.has(sym))) lastUpdateId.delete(sym);
@@ -588,7 +604,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const bid = positive(data.b), ask = positive(data.a);
       if (bid === null || ask === null || ask < bid) return;
       noteMessage(slot, mono, at);
-      if (request.confirmByMono !== null && request.controlRequired) return;
+      if (request.confirmByMono !== null && (request.controlRequired || request.requireList)) return;
       const updateId = positiveInt(data.u);
       const prevId = lastUpdateId.get(sym);
       if (prevId !== undefined && updateId === null && !latestTops.has(sym)) return;
@@ -794,16 +810,17 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (slot.socket && !slot.connected && slot.connectingMono !== null && mono - slot.connectingMono > CONNECT_TIMEOUT_MS) {
         reconnectSlot(slot, '连接超时');
       } else if (slot.socket && slot.connected) {
-        if (slot.lastMessageMono !== null && mono - slot.lastMessageMono > SILENCE_MS) {
-          reconnectSlot(slot, '长时间没有消息');
-        } else if ([...slot.subscriptions.values()].some(request => request.confirmByMono !== null && mono >= request.confirmByMono)) {
-          reconnectSlot(slot, 'Binance 订阅确认超时');
+        if ([...slot.subscriptions.values()].some(request => request.confirmByMono !== null && mono >= request.confirmByMono)) {
+          reconnectSlot(slot, 'Binance 订阅确认超时', true);
         } else if (slot.listRequest && mono >= slot.listRequest.deadlineMono) {
           reconnectSlot(slot, 'Binance 订阅清单核对超时', true);
-        } else if (!slot.listRequest && mono >= slot.nextListMono) {
+        } else if (slot.lastMessageMono !== null && mono - slot.lastMessageMono > SILENCE_MS) {
+          reconnectSlot(slot, '长时间没有消息');
+        } else if (slot.listRequest?.id == null && mono >= slot.nextListMono) {
+          const id = ++reqId;
           slot.nextListMono = mono + KEEPALIVE_MS;
-          slot.listRequest = { id: ++reqId, deadlineMono: mono + LIST_REPLY_MS };
-          safeSend(slot, { method: 'LIST_SUBSCRIPTIONS', id: slot.listRequest.id });
+          slot.listRequest = { id, deadlineMono: slot.listRequest?.deadlineMono ?? mono + LIST_REPLY_MS };
+          safeSend(slot, { method: 'LIST_SUBSCRIPTIONS', id });
         }
       }
     }

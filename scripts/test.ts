@@ -12,6 +12,15 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const durationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
 const patterns = ['test/*.test.ts', 'test/crossex/*.test.mjs', 'web/test/*.test.mjs', 'web/test/crossex/*.test.mjs', 'test/perpetual/*.test.mjs', 'test/ondo/*.test.mjs', 'web/test/perpetual/*.test.mjs'];
 const files = [...new Set(patterns.flatMap(pattern => globSync(pattern, { cwd: root })))].sort();
+const executorModulesTest = 'test/executor-modules.test.ts';
+
+function testArgs(testFiles: readonly string[], extra: readonly string[] = []): string[] {
+  const args = ['--test', '--test-reporter=dot'];
+  // Run this file alone without Node 24.15's result pipe, which can fail when service logs share its stdout.
+  // It still has its own OS process. See https://github.com/nodejs/node/issues/64061.
+  if (testFiles.length === 1 && testFiles[0] === executorModulesTest) args.push('--test-isolation=none');
+  return [...args, ...extra, ...testFiles];
+}
 
 export function shardFiles(all: readonly string[], durations: Record<string, number>, index: number, total: number): string[] {
   const known = all.map(file => durations[file]).filter((ms): ms is number => typeof ms === 'number' && ms >= 0).sort((a, b) => a - b);
@@ -45,7 +54,7 @@ async function measure(): Promise<void> {
   const worker = async () => {
     for (let file = queue.shift(); file; file = queue.shift()) {
       const started = performance.now();
-      const code = await new Promise<number | null>(resolve => spawn(process.execPath, ['--test', '--test-reporter=dot', file], { cwd: root, stdio: 'ignore' }).on('close', resolve).on('error', () => resolve(null)));
+      const code = await new Promise<number | null>(resolve => spawn(process.execPath, testArgs([file]), { cwd: root, stdio: 'ignore' }).on('close', resolve).on('error', () => resolve(null)));
       const ms = Math.round(performance.now() - started);
       if (code === 0) result[file] = ms;
       else { failed++; if (typeof previous[file] === 'number') result[file] = previous[file]; }
@@ -72,8 +81,14 @@ if (import.meta.main) {
       // node --test with no files would fall back to its own default patterns.
       if (!selected.length) process.exit(0);
     }
-    const run = spawnSync(process.execPath, ['--test', '--test-reporter=dot', ...process.argv.slice(2), ...selected], { cwd: root, stdio: 'inherit' });
-    if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
-    process.exit(run.status ?? 1);
+    const groups = [selected.filter(file => file !== executorModulesTest), selected.filter(file => file === executorModulesTest)];
+    let exitCode = 0;
+    for (const group of groups) {
+      if (!group.length) continue;
+      const run = spawnSync(process.execPath, testArgs(group, process.argv.slice(2)), { cwd: root, stdio: 'inherit' });
+      if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
+      exitCode ||= run.status ?? 1;
+    }
+    process.exit(exitCode);
   }
 }

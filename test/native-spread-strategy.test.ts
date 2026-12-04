@@ -476,7 +476,7 @@ test('两次同版接管都核对了同一在途任务时可继续管理该规�
 }));
 
 const rollbackSource = process.env.TP_NATIVE_ROLLBACK_SOURCE;
-test('从 v0.165.0 归档加载原规则和执行器，接管同一 SQLite 后再次升级', { skip: !rollbackSource }, async t => {
+test('从 v0.165.0 归档加载原规则和执行器，接管同一 SQLite 后再次升级', { skip: !rollbackSource && '未设置 TP_NATIVE_ROLLBACK_SOURCE' }, async t => {
   assert.ok(rollbackSource);
   assert.equal(JSON.parse(readFileSync(resolve(rollbackSource, 'package.json'), 'utf8')).version, '0.165.0');
   const [executor, rules, store] = await Promise.all(['executor.ts', 'native-spread/rules.ts', 'store.ts']
@@ -613,7 +613,7 @@ test('从 v0.165.0 归档加载原规则和执行器，接管同一 SQLite 后�
 });
 
 const rollback166Source = process.env.TP_NATIVE_ROLLBACK_166_SOURCE;
-test('v0.166.0 与当前执行器双向接管同一 SQLite 的持续规则与已发送任务', { skip: !rollback166Source }, async t => {
+test('v0.166.0 与当前执行器双向接管同一 SQLite 的持续规则与已发送任务', { skip: !rollback166Source && '未设置 TP_NATIVE_ROLLBACK_166_SOURCE' }, async t => {
   assert.ok(rollback166Source);
   assert.equal(JSON.parse(readFileSync(resolve(rollback166Source, 'package.json'), 'utf8')).version, '0.166.0');
   const [executor, rules, store] = await Promise.all(['executor.ts', 'native-spread/rules.ts', 'store.ts']

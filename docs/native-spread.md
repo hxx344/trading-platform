@@ -47,6 +47,8 @@ C2 将即时开仓判断接入生产规则与离线回放。生产先核验两�
 
 本次改版（`v0.151.0`）回退基线为 `v0.150.0`（历史库兼容基线仍为 `v0.143.0`）。因 `v0.150.0` 的 `parseNativeTicket` 与执行器仅接受 Binance、Bybit、OKX 三所，回退前须先停止所有自动规则（尤其是含 `variational` 的规则与 12 币种之外的动态合约规则），在任务进度与各交易所核实并结清在途单、两腿持仓及未决敞口，再在系统更新中选择旧版本 `v0.150.0`。保留数据目录。真实账户按所的成交及恢复结果待实测。
 
+常规 CI 的 `check` 作业固定从 `v0.165.0` 和 `v0.166.0` 的 Git 提交提取源码与 `package.json`，核对对象与版本，再用模拟交易所和临时 SQLite 执行两套同库矩阵。日志列出每个子场景。夹具缺失、错误、用例跳过或未执行都会使专项检查失败。Windows 或 Linux 本地已有两个 Git 对象时，可用 `node scripts/test-native-rollback.ts` 离线复现。普通本地测试缺少对应的 `TP_NATIVE_ROLLBACK_SOURCE` 或 `TP_NATIVE_ROLLBACK_166_SOURCE` 时可跳过该矩阵。用 `node --test --test-reporter=spec test/native-spread-strategy.test.ts` 查看跳过原因。[CI 配置](../.github/workflows/ci.yml) · [专项检查](../scripts/test-native-rollback.ts)
+
 手动恢复历史主库前，先停止服务并撤下原生执行账户。恢复后在无下单账户的页面停止未结束规则，核对所有在途任务、交易所实际持仓、成交与轮数，再接回账户。软件升级与版本回退保留当前执行账本。
 
 ## 交易请求原号核对

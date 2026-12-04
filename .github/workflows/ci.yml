@@ -35,6 +35,9 @@ jobs:
           server=$!
           node_modules/.bin/tsc -p web/tsconfig.json || { wait "$server" || true; exit 1; }
           wait "$server"
+      - name: 原生策略 SQLite 升级与回退
+        timeout-minutes: 5
+        run: node scripts/test-native-rollback.ts --fetch
 
   # Needs no Node, so it skips the setup the other jobs share.
   lint:

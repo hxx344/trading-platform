@@ -579,6 +579,17 @@ test('本机拉逐笔：配对对应的 Binance 腿按平台记下的腿键拉�
     assert.deepEqual(state.probes, [KEY, PAIR2, OLD, NONE], '每个配对各问一次腿键');
     const again = await pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} });
     assert.deepEqual(again.ticks!.filter(item => item.leg.startsWith('binance:')).map(item => item.added), [0], '按游标续拉，不重复');
+    // 升级后返回 5 列含挂单量行，沿原 3 列文件与游标平滑续拉。
+    refRows.push({ k: (T0 + 10) * 1000, row: [T0 + 10, 110, 111, 12.5, 8.2] as number[] });
+    const withQty = await pull({ get: Object.assign(async (path: string) => {
+      const reply = await get(path) as { columns?: string[]; rows?: unknown[] };
+      if (new URL(path, 'http://x').pathname === '/api/varlighter/ticks' && reply.columns) {
+        return { ...reply, columns: ['t', 'bid', 'ask', 'bidQty', 'askQty'] };
+      }
+      return reply;
+    }, { source: get.source }), dir, symbols: [KEY], ticks: true, sleep: async () => {} });
+    assert.deepEqual(withQty.ticks!.filter(item => item.leg.startsWith('binance:')).map(item => [item.added, item.last]), [[1, T0 + 10]]);
+    assert.deepEqual(JSON.parse(readFileSync(tickFile(local, 'binance:BTCUSDT'), 'utf8').trim().split('\n').at(-1)!), [T0 + 10, 110, 111, 12.5, 8.2]);
     state.legKey = 'binance:../../x';
     await assert.rejects(pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} }), /Binance 腿键无效/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

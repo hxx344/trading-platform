@@ -580,10 +580,10 @@ const now = Date.now();
     mid = Number((mid * (1 + jump / 10_000)).toFixed(3));
     lead.push([t, mid]);
   }
-  const rows: [string, number, number, number][] = [];
+  const rows: [string, number, number, number, number?, number?][] = [];
   const quote = (value: number, lagged: number): [number, number] => [Number((value - 0.01).toFixed(3)), Number((lagged + 0.01).toFixed(3))];
   for (const [t, value] of lead) rows.push(['lighter:NVDA', t * TICK_SEQ, ...quote(value, value)]);
-  for (const [t, value] of lead) rows.push(['binance:NVDAUSDT', t * TICK_SEQ, ...quote(value, value)]);
+  for (const [t, value] of lead) rows.push(['binance:NVDAUSDT', t * TICK_SEQ, ...quote(value, value), 12.5, 8.2]);
   for (const [t, value] of lead) { const late = value * (1 + (random() - 0.5) * 0.6 / 10_000); rows.push(['entropy:NVDA', (t + 600) * TICK_SEQ, ...quote(late, late)]); }
   ticks.appendTicks(rows);
   ticks.close();

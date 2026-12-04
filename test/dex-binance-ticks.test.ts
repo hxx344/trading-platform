@@ -96,7 +96,11 @@ test('Binance 参考腿：目录失败后重试，按代码对应合约并按标
   const reader = openTickReader(file);
   closing(() => reader.close());
   const rows = () => reader.ticksAfter('binance:NVDAUSDT', 0, 100);
-  assert.deepEqual(rows(), [{ k: k(tA), bid: null, ask: null }, { k: k(tA, 1), bid: 149.9, ask: 150.1 }, { k: k(tA + 400), bid: 149.9, ask: 150.2 }], '第一行之前先记断点');
+  assert.deepEqual(rows(), [
+    { k: k(tA), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(tA, 1), bid: 149.9, ask: 150.1, bidQty: 1, askQty: 1 },
+    { k: k(tA + 400), bid: 149.9, ask: 150.2, bidQty: 1, askQty: 1 },
+  ], '第一行之前先记断点');
   assert.deepEqual(reader.ticksAfter('binance:TUSDT', 0, 10), []);
   assert.deepEqual([reader.refOf(NVDA), reader.refOf(TPAIR), reader.refOf('rh:ZZZ|lighter:ZZZ')], ['binance:NVDAUSDT', null, null]);
   assert.deepEqual([feed.status().matched, feed.status().symbols, feed.status().written, feed.status().lastTickAt], [1, 1, 3, tA + 400]);
@@ -111,7 +115,7 @@ test('Binance 参考腿：目录失败后重试，按代码对应合约并按标
   state.clock = tB; first.onclose?.({});
   assert.equal(feed.status().connected, false);
   state.clock = tB + 500; feed.tick();
-  assert.deepEqual(rows().at(-1), { k: k(tB + 500), bid: null, ask: null });
+  assert.deepEqual(rows().at(-1), { k: k(tB + 500), bid: null, ask: null, bidQty: null, askQty: null });
   assert.equal(state.sockets.length, 1, '退避时间没到不重连');
   state.clock = tB + 1_100; feed.tick();
   const second = state.sockets[1]!;
@@ -119,7 +123,7 @@ test('Binance 参考腿：目录失败后重试，按代码对应合约并按标
   assert.deepEqual(second.sent, [{ method: 'SUBSCRIBE', params: ['nvdausdt@bookTicker'], id: 4 }]);
   second.push(ticker('NVDAUSDT', '149.90', '150.20'));
   state.clock += 1_000; feed.tick();
-  assert.deepEqual(rows().at(-1), { k: k(tB + 1_100), bid: 149.9, ask: 150.2 });
+  assert.deepEqual(rows().at(-1), { k: k(tB + 1_100), bid: 149.9, ask: 150.2, bidQty: 1, askQty: 1 });
 
   // 长时间没有消息：断开；目录到期重取后，上次不符的合约重新核一次。
   state.clock += BINANCE_CATALOG_TTL_MS; feed.tick(); await settle();
@@ -307,7 +311,7 @@ test('引擎：启用配对对应的 Binance 合约随两腿一起录；只读�
   const second = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'second.sqlite')), tickStoreFile: tickFile, connect: () => new FakeSocket(), now: () => T0 + 10_000 });
   closing(() => second.close());
   const page = second.views.ticks(LIVE_BTC, 'binance', null, null);
-  assert.deepEqual([page.leg, page.rows, page.next, page.firstAt, page.lastAt], ['binance:BTCUSDT', [[T0 + 1_000, null, null], [T0 + 1_000, 100.02, 100.03], [T0 + 2_000, 100.04, 100.05]], null, T0 + 1_000, T0 + 2_000]);
+  assert.deepEqual([page.leg, page.columns, page.rows, page.next, page.firstAt, page.lastAt], ['binance:BTCUSDT', ['t', 'bid', 'ask', 'bidQty', 'askQty'], [[T0 + 1_000, null, null, null, null], [T0 + 1_000, 100.02, 100.03, 1, 1], [T0 + 2_000, 100.04, 100.05, 1, 1]], null, T0 + 1_000, T0 + 2_000]);
   assert.equal(second.views.ticks(LIVE_BTC, 'binance', String(k(T0 + 1_000, 1)), '1').rows.length, 1);
   assert.equal(second.views.ticks(LIVE_BTC, 'a', null, null).leg, 'rh:BTC', '两腿的读法不变');
   assert.throws(() => second.views.ticks('lighter:NVDA|entropy:NVDA', 'binance', null, null), (error: { status?: number; code?: string }) => error.status === 404 && error.code === 'binance_unmapped');
@@ -369,7 +373,8 @@ test('引擎：Var 配对也触发 Binance 参考腿录制；关闭 Binance 分�
   closing(() => readerEngine.close());
   const binView = readerEngine.views.ticks(VAR_BTC, 'binance', null, null);
   assert.equal(binView.leg, 'binance:BTCUSDT');
-  assert.deepEqual(binView.rows, [[T0 + 2_000, null, null], [T0 + 2_000, 100.03, 100.04]]);
+  assert.deepEqual(binView.columns, ['t', 'bid', 'ask', 'bidQty', 'askQty']);
+  assert.deepEqual(binView.rows, [[T0 + 2_000, null, null, null, null], [T0 + 2_000, 100.03, 100.04, 1, 1]]);
 });
 
 test('Binance 参考腿：显式 binanceSymbol 直连指定合约且仍受 5% 价差核对保护', async t => {
@@ -413,4 +418,70 @@ test('Binance 参考腿：显式 binanceSymbol 不在当前目录时不回退按
   const reader = openTickReader(file);
   closing(() => reader.close());
   assert.equal(reader.refOf('binance:NVDAUSDC|entropy:NVDA'), null);
+});
+
+test('Binance 参考腿 B/A 挂单量录制：节流窗口内去重、20% 量变或 0.15 失衡变化入库，价变不受量节流', async t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const store = openTickStore(file), writer = createTickWriter(store, () => {});
+  closing(() => store.close());
+  const state = { clock: T0, mono: T0, sockets: [] as FakeSocket[] };
+  const feed = hostBinanceFeed({
+    now: () => state.clock, monoNow: () => state.mono, log: () => {},
+    connect: url => { const s = new FakeSocket(url); state.sockets.push(s); return s; },
+    fetchImpl: async () => Response.json({ symbols: [contract('NVDA', 'TRADIFI_PERPETUAL')] }),
+  }, batch => writer.write(batch), (rows, at) => store.saveRefs(rows, at));
+  closing(() => feed.close());
+  feed.setPairs([{ pair: 'binance:NVDAUSDT|entropy:NVDA', binanceSymbol: 'NVDAUSDT', bases: [{ symbol: 'NVDA', mark: 180 }] }]);
+  await settle();
+  const ws = state.sockets[0]!;
+  ws.open();
+  const push = (bid: string, B: string, ask: string, A: string) => ws.push({ e: 'bookTicker', u: 1, s: 'NVDAUSDT', b: bid, B, a: ask, A });
+  const advance = (ms: number, wallDelta = ms) => { state.mono += ms; state.clock += wallDelta; };
+
+  // t=0: 首笔入库 (10, 10)
+  push('180.00', '10', '180.10', '10');
+  // t+50ms: 不足 100ms，即便数量剧变也节流
+  advance(50);
+  push('180.00', '90', '180.10', '10');
+  // t+120ms: 已超 100ms，但数量变化仅 +10%（<20%）且 |Δimb| < 0.15，跳过
+  advance(70);
+  push('180.00', '11', '180.10', '10');
+  // t+250ms: 与上次落库(10, 10, imb=0)比较：11.5(+15%) 与 8.2(-18%) 均低于 20%，但失衡变为 +0.1675 >= 0.15，应落库
+  advance(130);
+  push('180.00', '11.5', '180.10', '8.2');
+  // t+360ms: 相对上次落库(11.5, 8.2) 买量暴增 >= 20%，应落库
+  advance(110);
+  push('180.00', '15', '180.10', '8.2');
+  // t+380ms: 仅过 20ms 但价格变化，立即落库
+  advance(20);
+  push('180.01', '15', '180.11', '8.2');
+  // NTP 墙钟回拨 500ms，但单调时钟前进 150ms：同价显著量变仍正常落库，不因墙钟回拨冻结。
+  advance(150, -500);
+  push('180.01', '0', '180.11', '0'); // 合法 0/0 不除零
+  // 0 -> >0 与非法负量/NaN/空串/倒挂边界（负量忽略仅丢量保留价，倒挂整体丢弃）
+  advance(120);
+  push('180.01', '5', '180.11', '0');
+  advance(120);
+  push('180.02', '-1', '180.12', 'bad');
+  advance(20);
+  push('180.20', '9', '180.10', '9'); // 倒挂忽略
+  advance(1_000);
+  feed.tick();
+
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  assert.deepEqual(
+    reader.ticksAfter('binance:NVDAUSDT', 0, 20).map(r => [Math.floor(r.k / TICK_SEQ), r.bid, r.ask, r.bidQty, r.askQty]),
+    [
+      [T0, null, null, null, null],
+      [T0, 180, 180.1, 10, 10],
+      [T0 + 250, 180, 180.1, 11.5, 8.2],
+      [T0 + 360, 180, 180.1, 15, 8.2],
+      [T0 + 380, 180.01, 180.11, 15, 8.2],
+      // 墙钟回拨期间单调节流放行写入，recorder 保持游标 k 沿上一条毫秒 T0+380 单调递增
+      [T0 + 380, 180.01, 180.11, 0, 0],
+      [T0 + 380, 180.01, 180.11, 5, 0],
+      [T0 + 380, 180.02, 180.12, null, null],
+    ],
+  );
 });

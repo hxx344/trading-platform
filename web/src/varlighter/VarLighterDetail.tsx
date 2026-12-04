@@ -277,6 +277,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
       ...current,
       triggerBps: String(p.triggerBps),
       exitBps: String(p.exitBps),
+      trailBps: String(p.trailBps ?? 6),
       windowMs: String(p.windowMs),
       limitBps: String(p.limitBps),
       followShare: String(p.followShare),
@@ -308,12 +309,27 @@ function ScalpPanel({ data }: { data: SymbolView }) {
       ))}
     </div>
     <div className="vl-fields">
-      {SCALP_FIELDS.map(field => <label className="vl-field" key={field.key}>{field.label}{field.unit ? `（${field.unit}）` : ''}
-        <input inputMode="decimal" value={form[field.key]} onChange={event => set({ [field.key]: event.target.value } as Partial<ScalpForm>)} />
-        {field.hint ? <small>{field.hint}</small> : null}</label>)}
-      <label className="vl-field">平仓方式<select value={form.exit} onChange={event => set({ exit: event.target.value as ScalpForm['exit'] })}>
+      {SCALP_FIELDS.map(field => {
+        if (field.key === 'trailBps' && form.exit !== 'trail') return null;
+        if (field.key === 'exitBps' && (form.exit === 'hold' || form.exit === 'trail')) return null;
+        return <label className="vl-field" key={field.key}>{field.label}{field.unit ? `（${field.unit}）` : ''}
+          <input inputMode="decimal" value={form[field.key]} onChange={event => set({ [field.key]: event.target.value } as Partial<ScalpForm>)} />
+          {field.hint ? <small>{field.hint}</small> : null}</label>;
+      })}
+      <label className="vl-field">平仓方式<select value={form.exit} onChange={event => {
+        const nextExit = event.target.value as ScalpForm['exit'];
+        const triggerNum = Number(form.triggerBps.trim());
+        const fallbackExit = Number.isFinite(triggerNum) && triggerNum >= 0.5 && triggerNum <= 200 ? String(triggerNum) : '8';
+        const exitNum = Number(form.exitBps.trim());
+        const badExit = !Number.isFinite(exitNum) || exitNum < 0.5 || exitNum > 200;
+        set({
+          exit: nextExit,
+          ...(nextExit !== 'trail' ? { trailBps: '6' } : {}),
+          ...((nextExit === 'hold' || nextExit === 'trail') && (!form.exitBps.trim() || badExit) ? { exitBps: fallbackExit } : {}),
+        });
+      }}>
         {SCALP_EXIT_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select>
-        <small>四种都在最长持有到时吃单平仓</small></label>
+        <small>所有平仓方式都在最长持有到时吃单兜底</small></label>
     </div>
     <div className="vl-actions">
       <label className="vl-field">回测范围<select value={hours} onChange={event => setHours(Number(event.target.value))}>{SCALP_HOURS.map(value => <option key={value} value={value}>最近 {value} 小时</option>)}</select></label>
@@ -328,7 +344,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
 function ScalpResultView({ result }: { result: ScalpView }) {
   const s = result.summary;
   const coverage = (side: ScalpView['lead']) => side.rows ? `${side.leg} ${side.rows.toLocaleString()} 行（${stampText(side.firstAt!)} 至 ${stampText(side.lastAt!)}）` : `${side.leg} 没有逐笔`;
-  const hows = (Object.keys(SCALP_HOW_LABELS) as (keyof typeof SCALP_HOW_LABELS)[]).filter(how => s.byHow[how].trades > 0);
+  const hows = (Object.keys(SCALP_HOW_LABELS) as (keyof typeof SCALP_HOW_LABELS)[]).filter(how => (s.byHow[how]?.trades ?? 0) > 0);
   return <div aria-label="剥头皮回测结果">
     <div className="vl-metrics inset">
       <Metric label="净盈亏" value={signedUsd(s.netUsd)} tone={tone(s.netUsd)} foot={`每笔 ${usd(result.params.notionalUsd, 0)} · 每边手续费 ${plain(result.params.feeBps, 2)} 基点已扣`} />

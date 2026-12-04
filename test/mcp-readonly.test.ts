@@ -99,6 +99,18 @@ test('MCP：DEX 信号被保留期清空后，沿原 HTTP 游标恰好读到一�
     assert.equal(response.status, 200);
     const session = await response.json() as SignalsView;
     assert.equal(session.rows[0].reason, `账户 ${ADDRESS}`);
+
+    // view=ticks：Binance 腿返回 5 列（含 bidQty/askQty），无挂单量的 DEX 腿保持 3 列。
+    writer.appendTicks([
+      ['binance:NVDAUSDT', now * 1000, 180.1, 180.2, 12.5, 8.2],
+      ['lighter:NVDA', now * 1000, 180.0, 180.3],
+    ]);
+    const binTicks = JSON.parse((await call(get, 'varlighter', { view: 'ticks', symbol: 'binance:NVDAUSDT|entropy:NVDA' })).result!.content[0]!.text) as { columns: string[]; rows: unknown[][] };
+    assert.deepEqual(binTicks.columns, ['t', 'bid', 'ask', 'bidQty', 'askQty']);
+    assert.deepEqual(binTicks.rows, [[now, 180.1, 180.2, 12.5, 8.2]]);
+    const dexTicks = JSON.parse((await call(get, 'varlighter', { view: 'ticks', symbol: 'lighter:NVDA|entropy:NVDA', leg: 'a' })).result!.content[0]!.text) as { columns: string[]; rows: unknown[][] };
+    assert.deepEqual(dexTicks.columns, ['t', 'bid', 'ask']);
+    assert.deepEqual(dexTicks.rows, [[now, 180.0, 180.3]]);
   } finally { await p?.close(); writer.close(); holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

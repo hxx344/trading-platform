@@ -14,7 +14,7 @@ export const TICK_MIN_FREE_BYTES = 2 * 1024 ** 3;
 export const TICK_SEQ = 1000;
 
 /** 一条逐笔一档：腿键「场所:代码」、游标 k、买一、卖一；买卖价为 null 是断点（一档不可用）。 */
-export type TickRow = [leg: string, k: number, bid: number | null, ask: number | null];
+export type TickRow = [leg: string, k: number, bid: number | null, ask: number | null, bidQty?: number | null, askQty?: number | null];
 export type SignalOutcome = 'opened' | 'blocked' | 'unsent';
 /** 一次到线信号的判断结果。 */
 export interface SignalRow {
@@ -30,6 +30,7 @@ export function freeBytesOf(file: string): number | null {
 }
 
 const num = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const qtyNum = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 
 // 旧库没有记录已删除的最大 id。为升级后的新行保留独立编号段，保留旧行及客户端手里的游标。
 // 旧录制器每秒至多交 1 万个信号，发到这个编号需要 890 多年；新编号仍是 JS 安全整数。
@@ -49,7 +50,7 @@ export function openTickStore(file: string) {
     const hadSignals = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'signals'").get();
     db.exec(`
       CREATE TABLE IF NOT EXISTS legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
-      CREATE TABLE IF NOT EXISTS ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, bid_qty REAL, ask_qty REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS signals (
         id INTEGER PRIMARY KEY, t INTEGER NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
         deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL
@@ -65,6 +66,9 @@ export function openTickStore(file: string) {
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS signal_cursor (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), floor INTEGER NOT NULL);
     `);
+    const tickCols = new Set((db.prepare('PRAGMA table_info(ticks)').all() as { name: string }[]).map(col => col.name));
+    if (!tickCols.has('bid_qty')) db.exec('ALTER TABLE ticks ADD COLUMN bid_qty REAL;');
+    if (!tickCols.has('ask_qty')) db.exec('ALTER TABLE ticks ADD COLUMN ask_qty REAL;');
     db.prepare('INSERT OR IGNORE INTO signal_cursor (singleton, floor) VALUES (1, ?)').run(hadSignals ? LEGACY_SIGNAL_CURSOR_FLOOR : 0);
     // 仅在清理抬高水位或 SQLite 要复用编号时写额外数据。触发器随库保留，回退后的旧写入程序同样遵守。
     db.exec(`
@@ -82,7 +86,7 @@ export function openTickStore(file: string) {
   const legIds = new Map<string, number>();
   const addLeg = db.prepare('INSERT OR IGNORE INTO legs (key) VALUES (?)'), legId = db.prepare('SELECT id FROM legs WHERE key = ?');
   const allLegs = db.prepare('SELECT id FROM legs');
-  const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask) VALUES (?, ?, ?, ?)');
+  const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask, bid_qty, ask_qty) VALUES (?, ?, ?, ?, ?, ?)');
   const addSignal = db.prepare('INSERT INTO signals (t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
   const addRef = db.prepare('INSERT INTO pair_refs (pair, leg, at) VALUES (?, ?, ?) ON CONFLICT(pair) DO UPDATE SET leg = excluded.leg, at = excluded.at');
@@ -117,9 +121,12 @@ export function openTickStore(file: string) {
       if (!rows.length) return 0;
       return transaction(() => {
         let written = 0;
-        for (const [leg, k, bid, ask] of rows) {
+        for (const [leg, k, bid, ask, bidQty, askQty] of rows) {
           if (typeof leg !== 'string' || !Number.isSafeInteger(k) || k < 0) continue;
-          written += Number(addTick.run(idOf(leg), k, num(bid), num(ask)).changes);
+          const b = num(bid), a = num(ask);
+          const bq = b === null || a === null ? null : qtyNum(bidQty);
+          const aq = b === null || a === null ? null : qtyNum(askQty);
+          written += Number(addTick.run(idOf(leg), k, b, a, bq, aq).changes);
         }
         return written;
       });
@@ -171,23 +178,41 @@ export function openTickReader(file: string) {
   const prepared = (() => {
     try {
       db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON');
+      const tableInfo = db.prepare('PRAGMA table_info(ticks)');
+      const hasQtyCols = (): boolean => {
+        const tickCols = new Set((tableInfo.all() as { name: string }[]).map(col => col.name));
+        return tickCols.has('bid_qty') && tickCols.has('ask_qty');
+      };
+      const hasQty = hasQtyCols();
       return {
         legId: db.prepare('SELECT id FROM legs WHERE key = ?'),
-        page: db.prepare('SELECT k, bid, ask FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?'),
+        hasQtyCols,
+        hasQty,
+        page: db.prepare(hasQty
+          ? 'SELECT k, bid, ask, bid_qty, ask_qty FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?'
+          : 'SELECT k, bid, ask, NULL AS bid_qty, NULL AS ask_qty FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?'),
         first: db.prepare('SELECT min(k) AS k FROM ticks WHERE leg = ?'), last: db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?'),
         signalsAll: db.prepare('SELECT * FROM signals WHERE id > ? ORDER BY id LIMIT ?'), signalsPair: db.prepare('SELECT * FROM signals WHERE pair = ? AND id > ? ORDER BY id LIMIT ?'),
       };
     } catch (error) { db.close(); throw error; }
   })();
-  const { legId, page, first, last, signalsAll, signalsPair } = prepared;
+  const { legId, hasQtyCols, first, last, signalsAll, signalsPair } = prepared;
+  let { hasQty, page } = prepared;
   const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
   let refStatement: typeof first | null = null;
   let sourceRefStatement: typeof first | null = null;
   const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
   return {
-    ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null }[] {
+    ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null; bidQty: number | null; askQty: number | null }[] {
       const id = idOf(leg);
-      return id === null ? [] : (page.all(id, after, limit) as { k: number; bid: number | null; ask: number | null }[]).map(row => ({ k: Number(row.k), bid: row.bid, ask: row.ask }));
+      if (id === null) return [];
+      if (!hasQty && hasQtyCols()) {
+        hasQty = true;
+        page = db.prepare('SELECT k, bid, ask, bid_qty, ask_qty FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?');
+      }
+      return (page.all(id, after, limit) as { k: number; bid: number | null; ask: number | null; bid_qty: number | null; ask_qty: number | null }[]).map(row => ({
+        k: Number(row.k), bid: num(row.bid), ask: num(row.ask), bidQty: qtyNum(row.bid_qty), askQty: qtyNum(row.ask_qty),
+      }));
     },
     /** 这条腿最早与最晚一行的毫秒时刻；没有记录为 null。 */
     range(leg: string): { firstAt: number | null; lastAt: number | null } {

@@ -103,7 +103,7 @@ export const TICK_RESPAWN_MS = 30_000;
 export const SIGNAL_REPEAT_MS = 1_000;
 const LOG_MS = 60_000, MAX_SIGNALS = 10_000, CLOSE_MS = 1_500;
 
-export interface TopQuote { bid: number; ask: number }
+export interface TopQuote { bid: number; ask: number; bidQty?: number | null; askQty?: number | null }
 /** 状态视图里的录制状态（服务启动以来，只在内存）。 */
 export interface RecordStats {
   on: boolean; legs: number; written: number; signals: number; dropped: number; pending: number;
@@ -308,7 +308,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
 }
 
 interface LegState {
-  read: (() => TopQuote | null) | null; ms: number; n: number; bid: number | null; ask: number | null; at: number; seen: boolean;
+  read: (() => TopQuote | null) | null; ms: number; n: number; bid: number | null; ask: number | null; bidQty: number | null; askQty: number | null; at: number; seen: boolean;
   /** 下一行之前要先记一条断点：这条腿刚开始录（进程启动、重新启用），或它前面有行没写进库。 */ gap: boolean;
 }
 
@@ -344,7 +344,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
       if (!affected.has(key)) continue;
       const count = counts.get(key);
       if (count === undefined) state.gap = true;
-      else if (count === 1) { state.bid = null; state.ask = null; state.gap = false; }
+      else if (count === 1) { state.bid = null; state.ask = null; state.bidQty = null; state.askQty = null; state.gap = false; }
     }
   };
   let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '', arcusRefsSent = '';
@@ -410,24 +410,28 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
   if (desiredEnabled) openSink();
 
   /** 追加一行并推进这条腿的游标；缓冲已满时丢弃，并让下一行之前先记断点。 */
-  function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null): boolean {
+  const qtyOrNull = (value: number | null | undefined): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null): boolean {
     // 同一毫秒内按序号区分；时钟回拨时沿用上一条的毫秒，保证同一条腿的 k 单调递增。
     if (state.seen && t <= state.ms) state.n++; else { state.ms = t; state.n = 0; }
     state.seen = true;
     if (state.n >= TICK_SEQ || ticks.length + (inFlight?.ticks.length ?? 0) >= maxPending) { stats.dropped++; state.gap = true; return false; }
-    ticks.push([key, state.ms * TICK_SEQ + state.n, bid, ask]);
+    const bq = bid === null || ask === null ? null : qtyOrNull(bidQty);
+    const aq = bid === null || ask === null ? null : qtyOrNull(askQty);
+    ticks.push(bq === null && aq === null ? [key, state.ms * TICK_SEQ + state.n, bid, ask] : [key, state.ms * TICK_SEQ + state.n, bid, ask, bq, aq]);
     return true;
   }
   /** 记一行；没写进缓冲时不更新这条腿「最后记下的价」，下一秒的核对会再补。 */
-  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null): boolean {
+  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null): boolean {
     if (state.gap) {
       // 缺口自描述：前面可能缺行时先记一条断点，读取方不会把缺口当成「价格没变」。
       if (!emit(key, state, t, null, null)) return false;
-      state.gap = false; state.bid = null; state.ask = null; state.at = t;
+      state.gap = false; state.bid = null; state.ask = null; state.bidQty = null; state.askQty = null; state.at = t;
       if (bid === null) return true;
     }
-    if (!emit(key, state, t, bid, ask)) return false;
-    state.bid = bid; state.ask = ask; state.at = t;
+    if (!emit(key, state, t, bid, ask, bidQty, askQty)) return false;
+    const valid = bid !== null && ask !== null;
+    state.bid = bid; state.ask = ask; state.bidQty = valid ? qtyOrNull(bidQty) : null; state.askQty = valid ? qtyOrNull(askQty) : null; state.at = t;
     return true;
   }
 
@@ -518,7 +522,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
         for (const key of [...legs.keys()]) if (!next.has(key)) legs.delete(key);
         for (const [key, read] of next) {
           const state = legs.get(key);
-          if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, bid: null, ask: null, at: -Infinity, seen: false, gap: true });
+          if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, bid: null, ask: null, bidQty: null, askQty: null, at: -Infinity, seen: false, gap: true });
         }
         stats.legs = legs.size;
       } catch { /* 录制不影响调用方 */ }
@@ -544,11 +548,11 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
       } catch { /* 录制不影响调用方 */ }
     },
     /** 行情流通知一档变化或轮询腿收到报价时调用；返回是否写入内存缓冲。 */
-    tick(key: string, bid: number, ask: number, t: number): boolean {
+    tick(key: string, bid: number, ask: number, t: number, bidQty: number | null = null, askQty: number | null = null): boolean {
       if (!sink || closed || !enabled) return false;
       try {
         const state = legs.get(key);
-        return !!(state && bid > 0 && ask >= bid && push(key, state, t, bid, ask));
+        return !!(state && bid > 0 && ask >= bid && push(key, state, t, bid, ask, bidQty, askQty));
       } catch { stats.dropped++; return false; }
     },
     /** 轮询腿单轮漏采时标记缺口，下一条报价到达时先按当时报价时刻写断点。 */
@@ -593,7 +597,8 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
           try { top = state.read(); } catch { top = null; }
           if (top && !(top.bid > 0 && top.ask >= top.bid)) top = null;
           if (!top) { if (state.bid !== null) push(key, state, t, null, null); continue; }
-          if (state.gap || state.bid !== top.bid || state.ask !== top.ask || t - state.at >= TICK_KEYFRAME_MS) push(key, state, t, top.bid, top.ask);
+          const nextBidQty = qtyOrNull(top.bidQty), nextAskQty = qtyOrNull(top.askQty);
+          if (state.gap || state.bid !== top.bid || state.ask !== top.ask || t - state.at >= TICK_KEYFRAME_MS) push(key, state, t, top.bid, top.ask, nextBidQty, nextAskQty);
         }
         postBuffered();
       } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }

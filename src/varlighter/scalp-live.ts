@@ -14,6 +14,7 @@ import { floorTo, limitPrice } from './plan.ts';
 import { SCALP_PATH_MAX, SCALP_PATH_STEP_MS } from './scalp-stats.ts';
 import {
   DEFAULT_SCALP_LIVE_CONFIG,
+  DEFAULT_SCALP_TRAIL_BPS,
   defaultScalpPairParams,
   loadScalpLiveConfig,
   parseScalpLiveConfig,
@@ -67,6 +68,7 @@ export interface ScalpPendingOrder {
   expectedPrice: number;
   signalAt: number;
   leadMoveBps: number;
+  leadMidAtSend?: number | null;
   priorQty?: number;
   priorSide?: Side;
   nextSide?: Side;
@@ -135,6 +137,7 @@ export interface ScalpLivePosition {
     maxHoldSec: number;
     exit: ScalpExit;
     exitBps: number;
+    trailBps?: number;
     followShare: number;
     windowMs: number;
     feeBps: number;
@@ -142,6 +145,8 @@ export interface ScalpLivePosition {
     cooldownSec: number;
     presetId: ScalpPresetId | 'custom' | null;
   };
+  bestLeadMid?: number | null;
+  bestLeadAt?: number | null;
   pending: ScalpPendingOrder | null;
   tries: number;
   closeNotSentTries?: number;
@@ -413,11 +418,29 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
 
   let busy = false;
   let reschedule = false;
+  let scheduled = false;
   const idleWaiters: (() => void)[] = [];
   const flushIdleWaiters = () => {
-    if (!busy && !reschedule) {
+    if (!busy && !reschedule && !scheduled) {
       while (idleWaiters.length) idleWaiters.shift()!();
     }
+  };
+  const finishCycle = () => {
+    busy = false;
+    if (reschedule && !deps.stopped?.()) {
+      reschedule = false;
+      if (!scheduled) {
+        scheduled = true;
+        const timer = setImmediate(() => {
+          scheduled = false;
+          if (!deps.stopped?.()) void drive(); else flushIdleWaiters();
+        });
+        timer.unref?.();
+      }
+      return;
+    }
+    reschedule = false;
+    flushIdleWaiters();
   };
   let posSeq = 0;
   // openMisses 只是统计用的旁路记录：随下一次状态写盘一起落库，不计入 hasDirty，写不进去不挡发单。
@@ -859,6 +882,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         position.feesUsd = totalFee;
         if (outcome.avgPrice === null) position.estimated = true;
         position.retryAt = 0;
+        initTrailPeak(position, outcome.ackAt ?? confirmAt, pending.leadMidAtSend ?? null);
         persistActive();
         return;
       }
@@ -955,6 +979,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         note: '',
         orders: [makeOrderRecord('flip', pending.nextQty ?? newFill, newFill)],
       };
+      initTrailPeak(nextPos, outcome.ackAt ?? confirmAt, pending.leadMidAtSend ?? null);
       recordClosed(position, 'flip', confirmAt, nextPos);
     };
     settle();
@@ -1303,15 +1328,69 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const time = now();
     if (position.state === 'open') {
       const holdMs = position.plan.maxHoldSec * 1000;
-      if (time - position.openedAt < holdMs) return;
-      position.state = 'closing';
-      position.closeReason = 'timeout';
-      position.closeSignalAt = time;
-      position.retryAt = 0;
+      if (time - position.openedAt >= holdMs) {
+        position.state = 'closing';
+        position.closeReason = 'timeout';
+        position.closeSignalAt = time;
+        position.retryAt = 0;
+      } else if (position.plan.exit === 'trail' && time >= position.retryAt) {
+        if (!updateAndCheckTrail(position, time)) return;
+        position.state = 'closing';
+        position.closeReason = 'trail';
+        position.closeSignalAt = time;
+        position.retryAt = 0;
+      } else {
+        return;
+      }
     }
     if (position.state === 'closing' && time >= position.retryAt) {
       await sendCloseOrder(position, legForPosition(position));
     }
+  }
+
+  function validLeadMidAt(symbol: string, at: number): number | null {
+    const top = deps.leadQuoteAt(symbol, at);
+    if (!top || !(top.bid > 0 && top.ask >= top.bid)) return null;
+    const mid = (top.bid + top.ask) / 2;
+    return Number.isFinite(mid) && mid > 0 ? mid : null;
+  }
+
+  function initTrailPeak(position: ScalpLivePosition, at: number, fallbackLeadMid: number | null): void {
+    if (position.plan.exit !== 'trail') return;
+    const mid = validLeadMidAt(position.leadSymbol, at)
+      ?? (typeof fallbackLeadMid === 'number' && Number.isFinite(fallbackLeadMid) && fallbackLeadMid > 0 ? fallbackLeadMid : null);
+    if (mid === null) return;
+    position.bestLeadMid = mid;
+    position.bestLeadAt = at;
+  }
+
+  function updateAndCheckTrail(position: ScalpLivePosition, at: number): boolean {
+    if (isLegacyPosition(position) || position.plan.exit !== 'trail') return false;
+    const top = deps.leadQuoteAt(position.leadSymbol, at);
+    if (!top || !(top.bid > 0 && top.ask >= top.bid)) return false;
+    if (at - top.at > config.limits.maxQuoteAgeSec * 1000) return false;
+    const mid = (top.bid + top.ask) / 2;
+    if (!Number.isFinite(mid) || !(mid > 0)) return false;
+    const curBest = typeof position.bestLeadMid === 'number' && Number.isFinite(position.bestLeadMid) && position.bestLeadMid > 0
+      ? position.bestLeadMid
+      : null;
+    if (curBest === null) {
+      position.bestLeadMid = mid;
+      position.bestLeadAt = at;
+      dirtyKeys.active = true;
+      return false;
+    }
+    const dir = position.side === 'buy' ? 1 : -1;
+    const improved = dir > 0 ? mid > curBest : mid < curBest;
+    const peak = improved ? mid : curBest;
+    if (improved) {
+      position.bestLeadMid = peak;
+      position.bestLeadAt = at;
+      dirtyKeys.active = true;
+    }
+    const trailBps = position.plan.trailBps ?? DEFAULT_SCALP_TRAIL_BPS;
+    const pullbackBps = dir * ((peak - mid) / peak) * 10_000;
+    return pullbackBps >= trailBps;
   }
 
   function reconcile(): void {
@@ -1389,15 +1468,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       }
       try { reconcile(); } catch (error) { log(`varlighter: 剥头皮对账失败：${message(error)}`); }
     } finally {
-      busy = false;
-      if (reschedule && !deps.stopped?.()) {
-        reschedule = false;
-        const timer = setImmediate(() => { if (!deps.stopped?.()) void drive(); else flushIdleWaiters(); });
-        timer.unref?.();
-      } else {
-        reschedule = false;
-        flushIdleWaiters();
-      }
+      finishCycle();
     }
   }
 
@@ -1410,6 +1481,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     side: Side;
     entTop: { bid: number; ask: number; at: number };
     moveBps: number;
+    leadMid: number;
   } | null {
     const maxAgeMs = config.limits.maxQuoteAgeSec * 1000;
     const winMs = position ? position.plan.windowMs : cfg.windowMs;
@@ -1437,19 +1509,19 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
 
     if (position) {
       const plan = position.plan;
-      if (plan.exit === 'hold') return null;
+      if (plan.exit === 'hold' || plan.exit === 'trail') return null;
       if (side === position.side) return null;
       if (Math.abs(moveBps) < plan.exitBps) return null;
       const mirror = followedBps < plan.exitBps * plan.followShare;
-      if (plan.exit === 'reverse') return { kind: 'close', side, entTop: e1, moveBps };
-      if (plan.exit === 'mirror') return mirror ? { kind: 'close', side, entTop: e1, moveBps } : null;
+      if (plan.exit === 'reverse') return { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 };
+      if (plan.exit === 'mirror') return mirror ? { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 } : null;
       if (!mirror) return null;
       // flip：若新开条件此时不允许开新仓（含实时价差超 5%），自动降级为只减仓平掉原持仓（不拦风控降险）
       if (gapBps === null || gapBps > IDENTITY_MAX_GAP_BPS) {
-        return { kind: 'close', side, entTop: e1, moveBps };
+        return { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 };
       }
       const gate = openGate(candidate, cfg, position);
-      return gate ? { kind: 'close', side, entTop: e1, moveBps } : { kind: 'flip', side, entTop: e1, moveBps };
+      return gate ? { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 } : { kind: 'flip', side, entTop: e1, moveBps, leadMid: aMid1 };
     }
 
     if (gapBps === null || gapBps > IDENTITY_MAX_GAP_BPS) {
@@ -1458,19 +1530,53 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
     if (Math.abs(moveBps) < cfg.triggerBps) return null;
     if (followedBps >= cfg.triggerBps * cfg.followShare) return null;
-    return { kind: 'open', side, entTop: e1, moveBps };
+    return { kind: 'open', side, entTop: e1, moveBps, leadMid: aMid1 };
   }
 
   /** 行情流领先腿一档推进热路径：完全同步筛选，确定发单才进入异步执行。 */
   function onLeadTick(candidate: ScalpLiveCandidate, at = now()): void {
-    if (deps.stopped?.() || busy) return;
+    if (deps.stopped?.()) return;
     const position = [...active.values()].find(pos => pos.pairKey === candidate.pairKey);
+    if (busy) {
+      if (
+        position
+        && !isLegacyPosition(position)
+        && position.state === 'open'
+        && position.pending === null
+        && position.plan.exit === 'trail'
+      ) {
+        if (at - position.openedAt >= position.plan.maxHoldSec * 1000) {
+          reschedule = true;
+        } else if (at >= position.retryAt && updateAndCheckTrail(position, at)) {
+          reschedule = true;
+        }
+      }
+      return;
+    }
     if (!position && runtime.halt) return;
     if (position && (isLegacyPosition(position) || position.state !== 'open' || position.pending !== null || at < position.retryAt)) return;
     const cfg = config.pairs[candidate.pairKey];
     if (!position && (!config.on || !cfg?.enabled)) return;
     if (position && at - position.openedAt >= position.plan.maxHoldSec * 1000) {
       kick();
+      return;
+    }
+    if (position && position.plan.exit === 'trail') {
+      if (!updateAndCheckTrail(position, at)) return;
+      busy = true;
+      void (async () => {
+        try {
+          position.state = 'closing';
+          position.closeReason = 'trail';
+          position.closeSignalAt = at;
+          position.retryAt = 0;
+          await sendCloseOrder(position, candidate.entropy);
+        } catch (error) {
+          log(`varlighter: 剥头皮 ${candidate.pairKey} trail 平仓执行失败：${message(error)}`);
+        } finally {
+          finishCycle();
+        }
+      })();
       return;
     }
     const effCfg = cfg ?? defaultScalpPairParams(candidate.pairKey);
@@ -1492,15 +1598,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       } catch (error) {
         log(`varlighter: 剥头皮 ${candidate.pairKey} 信号执行失败：${message(error)}`);
       } finally {
-        busy = false;
-        if (reschedule && !deps.stopped?.()) {
-          reschedule = false;
-          const timer = setImmediate(() => { if (!deps.stopped?.()) void drive(); else flushIdleWaiters(); });
-          timer.unref?.();
-        } else {
-          reschedule = false;
-          flushIdleWaiters();
-        }
+        finishCycle();
       }
     })();
   }
@@ -1509,7 +1607,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     candidate: ScalpLiveCandidate,
     cfg: ScalpLivePairParams,
     position: ScalpLivePosition | undefined,
-    signal: { kind: 'open' | 'close' | 'flip'; side: Side; entTop: { bid: number; ask: number; at: number }; moveBps: number },
+    signal: { kind: 'open' | 'close' | 'flip'; side: Side; entTop: { bid: number; ask: number; at: number }; moveBps: number; leadMid: number },
     signalAt: number,
   ): Promise<void> {
     const entLeg = candidate.entropy;
@@ -1580,6 +1678,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           maxHoldSec: cfg.maxHoldSec,
           exit: cfg.exit,
           exitBps: cfg.exitBps,
+          ...(cfg.trailBps !== undefined ? { trailBps: cfg.trailBps } : {}),
           followShare: cfg.followShare,
           windowMs: cfg.windowMs,
           feeBps,
@@ -1607,6 +1706,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
             expectedPrice,
             signalAt,
             leadMoveBps: signal.moveBps,
+            leadMidAtSend: signal.leadMid,
           },
           entLeg,
           undefined,
@@ -1656,6 +1756,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         maxHoldSec: cfg.maxHoldSec,
         exit: cfg.exit,
         exitBps: cfg.exitBps,
+        ...(cfg.trailBps !== undefined ? { trailBps: cfg.trailBps } : {}),
         followShare: cfg.followShare,
         windowMs: cfg.windowMs,
         feeBps,
@@ -1676,6 +1777,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
             expectedPrice,
             signalAt,
             leadMoveBps: signal.moveBps,
+            leadMidAtSend: signal.leadMid,
             priorQty: priorRem,
             priorSide: position.side,
             nextSide: signal.side,
@@ -1757,7 +1859,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const id = isObject(body) && typeof body.id === 'string' ? body.id : null;
     const position = id ? (active.get(id) ?? (command ? undefined : [...active.values()].find(item => item.pairKey === id))) : undefined;
     if (!position) throw new LiveError('not_found', '没有这笔剥头皮持仓', 404);
-    if (busy || position.state !== 'open' || position.pending) {
+    if (busy || scheduled || position.state !== 'open' || position.pending) {
       throw new LiveError('busy', position.state === 'stuck' ? '该持仓已卡住，请人工结清' : '该持仓正在开仓或平仓中', 409);
     }
     const time = now();
@@ -1891,8 +1993,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     ordersExpected,
     alerts: (): LiveAlert[] => [...alerts],
     venueInUse: (venue: KeyVenue) => venue === 'entropy_scalp' && [...active.values()].some(pos => !isLegacyPosition(pos)),
-    isBusy: () => busy || reschedule,
-    idle: (): Promise<void> => (!busy && !reschedule ? Promise.resolve() : new Promise(resolve => idleWaiters.push(resolve))),
+    isBusy: () => busy || reschedule || scheduled,
+    idle: (): Promise<void> => (!busy && !reschedule && !scheduled ? Promise.resolve() : new Promise(resolve => idleWaiters.push(resolve))),
     view: stateView,
     /** 全部成交历史（最多 SCALP_HISTORY_LIMIT 笔），只读，供汇总统计。 */
     history: (): readonly ScalpClosedTrade[] => history,

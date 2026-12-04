@@ -88,6 +88,14 @@ export const SCALP_PRESETS: readonly ScalpPreset[] = [
     note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，适合 Binance 美股永续领先新标的小额试跑。',
     params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
   },
+  {
+    id: 'nvda_trail',
+    name: '领先峰值追踪',
+    tagline: 'Binance 美股 · 500ms / 6bp / 峰值回撤6bp / 限价2bp',
+    recommendedFor: [],
+    note: '持仓期间单向追踪 Binance 领先价最有利极值，自极值逆向回撤 ≥ 6bp 时平仓并配 30s 超时兜底。',
+    params: { triggerBps: 6, exitBps: 6, trailBps: 6, windowMs: 500, limitBps: 2, followShare: 0.5, exit: 'trail', maxHoldSec: 30, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 5 },
+  },
 ];
 
 export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
@@ -113,6 +121,7 @@ export type ScalpPairNumericKey = Exclude<keyof ScalpLivePairParams, 'enabled' |
 export const SCALP_LIVE_PAIR_RANGES: Record<ScalpPairNumericKey, readonly [min: number, max: number, integer: boolean, label: string]> = {
   triggerBps: [0.5, 200, false, '开仓阈值（基点）'],
   exitBps: [0.5, 200, false, '平仓阈值（基点）'],
+  trailBps: [0.5, 200, false, '回撤止盈阈值（基点）'],
   windowMs: [100, 10_000, true, '判断窗口（毫秒）'],
   limitBps: [0, 100, false, '限价余量（基点）'],
   followShare: [0, 1, false, '已跟上比例'],
@@ -124,6 +133,7 @@ export const SCALP_LIVE_PAIR_RANGES: Record<ScalpPairNumericKey, readonly [min: 
 
 export const SCALP_EXIT_SHORT: Record<ScalpExit, string> = {
   flip: '反手',
+  trail: '峰值追踪',
   mirror: '条件平',
   reverse: '反向平',
   hold: '持有到期',
@@ -132,6 +142,7 @@ export const SCALP_EXIT_SHORT: Record<ScalpExit, string> = {
 export const SCALP_LIVE_REASON_LABELS: Record<string, string> = {
   reverse: '反向触发平仓',
   flip: '反手换边',
+  trail: '峰值回撤止盈/止损',
   timeout: '最长持有到时',
   manual: '人工平仓',
   dismissed: '人工结清',
@@ -189,6 +200,7 @@ export function pairParamsToForm(params: ScalpLivePairParams): ScalpPairForm {
     exit: params.exit,
     triggerBps: String(params.triggerBps),
     exitBps: String(params.exitBps),
+    trailBps: String(params.trailBps ?? 6),
     windowMs: String(params.windowMs),
     limitBps: String(params.limitBps),
     followShare: String(params.followShare),
@@ -206,12 +218,14 @@ export function applyPresetToPairForm(current: ScalpPairForm, presetId: ScalpPre
 }
 
 export function detectMatchingPresetId(form: ScalpPairForm): ScalpPresetId | 'custom' {
+  const needExitBps = form.exit !== 'hold' && form.exit !== 'trail';
   for (const preset of SCALP_PRESETS) {
     const p = preset.params;
     if (
       form.exit === p.exit
       && Number(form.triggerBps) === p.triggerBps
-      && Number(form.exitBps) === p.exitBps
+      && (!needExitBps || Number(form.exitBps) === p.exitBps)
+      && (form.exit !== 'trail' || Number(form.trailBps) === (p.trailBps ?? 6))
       && Number(form.windowMs) === p.windowMs
       && Number(form.limitBps) === p.limitBps
       && Number(form.followShare) === p.followShare
@@ -308,17 +322,29 @@ export function parseScalpConfigForm(form: ScalpConfigForm, candidates: readonly
         return { ok: false, error: `${key} 存在冲突：${cand.conflict}` };
       }
     }
-    const nums = {} as Record<ScalpPairNumericKey, number>;
+    const nums = {} as Partial<Record<ScalpPairNumericKey, number>>;
     for (const [field, range] of Object.entries(SCALP_LIVE_PAIR_RANGES) as [ScalpPairNumericKey, readonly [number, number, boolean, string]][]) {
+      if (field === 'trailBps' && pairForm.exit !== 'trail') continue;
+      if (field === 'exitBps' && (pairForm.exit === 'hold' || pairForm.exit === 'trail')) continue;
       const res = readNum(pairForm[field], range, `${key} `);
       if (!res.ok) return res;
       nums[field] = res.value;
     }
+    const exitBps = nums.exitBps ?? nums.triggerBps!;
     pairsOut[key] = {
       enabled: pairForm.enabled,
       presetId: detectMatchingPresetId(pairForm),
       exit: pairForm.exit,
-      ...nums,
+      triggerBps: nums.triggerBps!,
+      exitBps,
+      ...(pairForm.exit === 'trail' ? { trailBps: nums.trailBps! } : {}),
+      windowMs: nums.windowMs!,
+      limitBps: nums.limitBps!,
+      followShare: nums.followShare!,
+      maxHoldSec: nums.maxHoldSec!,
+      notionalUsd: nums.notionalUsd!,
+      closeSlippageBps: nums.closeSlippageBps!,
+      cooldownSec: nums.cooldownSec!,
     };
   }
 
@@ -332,8 +358,19 @@ export function parseScalpConfigForm(form: ScalpConfigForm, candidates: readonly
   };
 }
 
+const canonicalPairForm = (pair: ScalpPairForm): ScalpPairForm => ({
+  ...pair,
+  exitBps: pair.exit === 'hold' || pair.exit === 'trail' ? '' : pair.exitBps,
+  trailBps: pair.exit === 'trail' ? pair.trailBps : '',
+});
+
+const canonicalConfigForm = (form: ScalpConfigForm): ScalpConfigForm => ({
+  ...form,
+  pairs: Object.fromEntries(Object.entries(form.pairs).map(([key, pair]) => [key, canonicalPairForm(pair)])),
+});
+
 export function sameScalpConfigForm(a: ScalpConfigForm, b: ScalpConfigForm): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return JSON.stringify(canonicalConfigForm(a)) === JSON.stringify(canonicalConfigForm(b));
 }
 
 export interface ScalpDraftState {

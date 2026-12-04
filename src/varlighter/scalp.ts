@@ -3,11 +3,13 @@
 import { ParamsError } from './strategy.ts';
 import { type Leg } from './model.ts';
 
-export type ScalpExit = 'hold' | 'reverse' | 'mirror' | 'flip';
-export const SCALP_EXITS: readonly ScalpExit[] = ['hold', 'reverse', 'mirror', 'flip'];
+export type ScalpExit = 'hold' | 'reverse' | 'mirror' | 'flip' | 'trail';
+export const SCALP_EXITS: readonly ScalpExit[] = ['hold', 'reverse', 'mirror', 'flip', 'trail'];
+export const DEFAULT_SCALP_TRAIL_BPS = 6;
 export interface ScalpParams {
   /** 开仓：领先腿 windowMs 内中间价走了不少于这么多基点。 */ triggerBps: number;
-  /** 平仓：领先腿反向走了不少于这么多基点（hold 不用）。 */ exitBps: number;
+  /** 平仓：领先腿反向走了不少于这么多基点（hold、trail 不用）。 */ exitBps: number;
+  /** 移动止盈/止损：持仓期间领先腿自最有利极值逆向回撤不少于这么多基点时平仓（仅 trail 使用）。 */ trailBps?: number;
   windowMs: number;
   /** 发单到撮合的毫秒数：开仓、反手与平仓都按这个延迟后的一档成交。 */ latencyMs: number;
   /** IOC 限价比信号时的对价再让多少基点（开仓与反手）。 */ limitBps: number;
@@ -26,18 +28,20 @@ export const SCALP_TRADES_SHOWN = 200;
 export const SCALP_ROWS_MAX = 10_000_000;
 
 const RANGES: Record<Exclude<keyof ScalpParams, 'exit'>, [min: number, max: number, label: string]> = {
-  triggerBps: [0.5, 200, '开仓阈值（基点）'], exitBps: [0.5, 200, '平仓阈值（基点）'], windowMs: [100, 10_000, '判断窗口（毫秒）'], latencyMs: [0, 5000, '下单延迟（毫秒）'],
+  triggerBps: [0.5, 200, '开仓阈值（基点）'], exitBps: [0.5, 200, '平仓阈值（基点）'], trailBps: [0.5, 200, '回撤止盈阈值（基点）'],
+  windowMs: [100, 10_000, '判断窗口（毫秒）'], latencyMs: [0, 5000, '下单延迟（毫秒）'],
   limitBps: [0, 100, '限价余量（基点）'], followShare: [0, 1, '已跟上比例'], maxHoldSec: [1, 86_400, '最长持有（秒）'], notionalUsd: [1, 1_000_000, '每笔名义金额（美元）'], feeBps: [0, 50, '每边手续费（基点）'],
 };
 
 // ---- 实盘配置与调优预设（docs/dexspread.md 第 45 节） ----
-export type ScalpPresetId = 'sndk_balanced' | 'sndk_impulse' | 'rh_strict' | 'nvda_short_flip' | 'nvda_conservative_rev';
+export type ScalpPresetId = 'sndk_balanced' | 'sndk_impulse' | 'rh_strict' | 'nvda_short_flip' | 'nvda_conservative_rev' | 'nvda_trail';
 
 export interface ScalpLivePairParams {
   enabled: boolean;
   presetId: ScalpPresetId | 'custom' | null;
   triggerBps: number;
   exitBps: number;
+  trailBps?: number;
   windowMs: number;
   limitBps: number;
   followShare: number;
@@ -115,6 +119,14 @@ export const SCALP_PRESETS: readonly ScalpPreset[] = [
     note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，适合 Binance 美股永续领先新标的小额试跑。',
     params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
   },
+  {
+    id: 'nvda_trail',
+    name: '领先峰值追踪',
+    tagline: 'Binance 美股 · 500ms / 6bp / 峰值回撤6bp / 限价2bp',
+    recommendedFor: [],
+    note: '持仓期间单向追踪 Binance 领先价最有利极值，自极值逆向回撤 ≥ 6bp 时平仓并配 30s 超时兜底。',
+    params: { triggerBps: 6, exitBps: 6, trailBps: DEFAULT_SCALP_TRAIL_BPS, windowMs: 500, limitBps: 2, followShare: 0.5, exit: 'trail', maxHoldSec: 30, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 5 },
+  },
 ];
 
 export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
@@ -146,6 +158,7 @@ type ScalpPairNumericKey = Exclude<keyof ScalpLivePairParams, 'enabled' | 'prese
 export const SCALP_LIVE_PAIR_RANGES: Record<ScalpPairNumericKey, [min: number, max: number, integer: boolean, label: string]> = {
   triggerBps: [0.5, 200, false, '开仓阈值（基点）'],
   exitBps: [0.5, 200, false, '平仓阈值（基点）'],
+  trailBps: [0.5, 200, false, '回撤止盈阈值（基点）'],
   windowMs: [100, 10_000, true, '判断窗口（毫秒）'],
   limitBps: [0, 100, false, '限价余量（基点）'],
   followShare: [0, 1, false, '已跟上比例'],
@@ -200,7 +213,7 @@ export function parseScalpPairParams(key: string, raw: unknown, fallback?: Scalp
   }
   let exit: ScalpExit = base.exit;
   if ('exit' in obj) {
-    if (typeof obj.exit !== 'string' || !SCALP_EXITS.includes(obj.exit as ScalpExit)) throw new ParamsError(`配对 ${key} 的平仓方式须为 hold、reverse、mirror 或 flip`);
+    if (typeof obj.exit !== 'string' || !SCALP_EXITS.includes(obj.exit as ScalpExit)) throw new ParamsError(`配对 ${key} 的平仓方式须为 hold、reverse、mirror、flip 或 trail`);
     exit = obj.exit as ScalpExit;
   }
   let presetId: ScalpLivePairParams['presetId'] = base.presetId;
@@ -219,12 +232,16 @@ export function parseScalpPairParams(key: string, raw: unknown, fallback?: Scalp
     }
     nums[field] = val;
   }
+  const trailBps = exit === 'trail'
+    ? (typeof nums.trailBps === 'number' ? nums.trailBps : DEFAULT_SCALP_TRAIL_BPS)
+    : undefined;
   return {
     enabled,
     presetId,
     exit,
     triggerBps: nums.triggerBps as number,
     exitBps: nums.exitBps as number,
+    ...(trailBps !== undefined ? { trailBps } : {}),
     windowMs: nums.windowMs as number,
     limitBps: nums.limitBps as number,
     followShare: nums.followShare as number,
@@ -369,7 +386,7 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
   const extra = Object.keys(given).find(key => !(key in RANGES) && key !== 'exit');
   if (extra) fail(`回测参数包含未知字段 ${extra.slice(0, 40)}`);
   const exit = given.exit === undefined ? SCALP_DEFAULTS.exit : given.exit;
-  if (!SCALP_EXITS.includes(exit as ScalpExit)) fail('平仓方式须为 hold、reverse、mirror 或 flip');
+  if (!SCALP_EXITS.includes(exit as ScalpExit)) fail('平仓方式须为 hold、reverse、mirror、flip 或 trail');
   const pick = (key: Exclude<keyof ScalpParams, 'exit'>, fallback: number | null): number => {
     const [min, max, label] = RANGES[key], value = given[key] === undefined ? fallback : given[key];
     if (value === null) return fail(`${label}未知，请填写`);
@@ -377,8 +394,11 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
     return value as number;
   };
   const triggerBps = pick('triggerBps', SCALP_DEFAULTS.triggerBps);
+  const trailBps = exit === 'trail' || given.trailBps !== undefined ? pick('trailBps', DEFAULT_SCALP_TRAIL_BPS) : undefined;
   const params: ScalpParams = {
-    triggerBps, exitBps: pick('exitBps', triggerBps), windowMs: pick('windowMs', SCALP_DEFAULTS.windowMs), latencyMs: pick('latencyMs', SCALP_DEFAULTS.latencyMs),
+    triggerBps, exitBps: pick('exitBps', triggerBps),
+    ...(trailBps !== undefined ? { trailBps } : {}),
+    windowMs: pick('windowMs', SCALP_DEFAULTS.windowMs), latencyMs: pick('latencyMs', SCALP_DEFAULTS.latencyMs),
     limitBps: pick('limitBps', SCALP_DEFAULTS.limitBps), followShare: pick('followShare', SCALP_DEFAULTS.followShare), exit: exit as ScalpExit,
     maxHoldSec: pick('maxHoldSec', SCALP_DEFAULTS.maxHoldSec), notionalUsd: pick('notionalUsd', SCALP_DEFAULTS.notionalUsd), feeBps: pick('feeBps', defaultFeeBps(symbol)),
   };
@@ -388,7 +408,7 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
 /** 一条腿的逐笔：t 为本机接收毫秒（升序），买卖价 NaN 为断点。 */
 export interface ScalpLeg { t: Float64Array; bid: Float64Array; ask: Float64Array; n: number }
 
-export type ScalpHow = 'reverse' | 'flip' | 'timeout' | 'end';
+export type ScalpHow = 'reverse' | 'flip' | 'trail' | 'timeout' | 'end';
 export interface ScalpTrade { openedAt: number; closedAt: number; side: 'long' | 'short'; entry: number; exit: number; netBps: number; netUsd: number; how: ScalpHow }
 export interface ScalpSummary {
   sent: number; filled: number; flipSent: number; flipFilled: number;
@@ -425,8 +445,13 @@ export function scalpTop(leg: ScalpLeg, at: number): { bid: number; ask: number;
 export function runScalp(symbol: string, legs: { lead: string; entropy: string }, lead: ScalpLeg, ent: ScalpLeg, from: number, to: number, p: ScalpParams): ScalpResult {
   const trades: ScalpTrade[] = [];
   let sent = 0, filled = 0, flipSent = 0, flipFilled = 0, unknown = 0, unclosed = false;
-  let pos: { dir: number; px: number; at: number } | null = null, busyUntil = -Infinity;
-  const hold = p.maxHoldSec * 1000, usd = (bps: number) => bps * p.notionalUsd / 10_000;
+  let pos: { dir: number; px: number; at: number; bestLeadMid: number } | null = null, busyUntil = -Infinity;
+  const hold = p.maxHoldSec * 1000, trailBps = p.trailBps ?? DEFAULT_SCALP_TRAIL_BPS, usd = (bps: number) => bps * p.notionalUsd / 10_000;
+  const openPos = (t: number, dir: number, px: number, fallbackLeadMid: number): { dir: number; px: number; at: number; bestLeadMid: number } => {
+    const fillAt = t + p.latencyMs;
+    const fillLead = p.exit === 'trail' ? scalpTop(lead, fillAt) : null;
+    return { dir, px, at: fillAt, bestLeadMid: fillLead ? fillLead.mid : fallbackLeadMid };
+  };
   const record = (closedAt: number, out: number, how: ScalpHow) => {
     const position = pos!, netBps = position.dir * (out - position.px) / position.px * 10_000 - 2 * p.feeBps;
     trades.push({ openedAt: position.at, closedAt, side: position.dir > 0 ? 'long' : 'short', entry: position.px, exit: out, netBps, netUsd: usd(netBps), how });
@@ -455,6 +480,14 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
     if (t < busyUntil) continue;
     if (t > to - p.latencyMs) continue; // 撮合会落在回放区间之外（to 之后没有数据）：不再开、平或反手，持仓留到期末平
     if (pos && t - pos.at >= hold) { close(t, 'timeout'); continue; }
+    if (pos && p.exit === 'trail') {
+      const a1 = scalpTop(lead, t);
+      if (!a1) { unknown++; continue; }
+      const peak = pos.dir > 0 ? Math.max(pos.bestLeadMid, a1.mid) : Math.min(pos.bestLeadMid, a1.mid);
+      pos.bestLeadMid = peak;
+      if (peak > 0 && pos.dir * (peak - a1.mid) / peak * 10_000 >= trailBps) close(t, 'trail');
+      continue;
+    }
     const a1 = scalpTop(lead, t), a0 = scalpTop(lead, t - p.windowMs), e1 = scalpTop(ent, t), e0 = scalpTop(ent, t - p.windowMs);
     if (!a1 || !a0 || !e1 || !e0) { unknown++; continue; }
     const move = (a1.mid - a0.mid) / a0.mid * 10_000, dir = Math.sign(move);
@@ -470,7 +503,7 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
       if (px === null) continue;
       flipFilled++;
       record(t + p.latencyMs, px, 'flip');
-      pos = { dir, px, at: t + p.latencyMs };
+      pos = openPos(t, dir, px, a1.mid);
       continue;
     }
     if (Math.abs(move) < p.triggerBps || followed >= p.triggerBps * p.followShare) continue;
@@ -478,9 +511,9 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
     const px = ioc(t, dir, e1);
     if (px === null) continue;
     filled++;
-    pos = { dir, px, at: t + p.latencyMs };
+    pos = openPos(t, dir, px, a1.mid);
   }
-  const open = pos as { dir: number; px: number; at: number } | null;
+  const open = pos as { dir: number; px: number; at: number; bestLeadMid: number } | null;
   if (open) {
     // 回放结束：按 to 时刻的一档平掉（「期末」），取价规则同 scalpTop；不知道价就记为没能平掉。
     const fill = scalpTop(ent, to);
@@ -494,7 +527,7 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   const variance = count > 1 && mean !== null ? trades.reduce((sum, trade) => sum + (trade.netBps - mean) ** 2, 0) / (count - 1) : null;
   const holds = trades.map(trade => trade.closedAt - trade.openedAt).sort((a, b) => a - b);
   const byNet = trades.map(trade => trade.netUsd).sort((a, b) => b - a);
-  const byHow = { reverse: { trades: 0, netUsd: 0 }, flip: { trades: 0, netUsd: 0 }, timeout: { trades: 0, netUsd: 0 }, end: { trades: 0, netUsd: 0 } };
+  const byHow = { reverse: { trades: 0, netUsd: 0 }, flip: { trades: 0, netUsd: 0 }, trail: { trades: 0, netUsd: 0 }, timeout: { trades: 0, netUsd: 0 }, end: { trades: 0, netUsd: 0 } };
   for (const trade of trades) { byHow[trade.how].trades++; byHow[trade.how].netUsd += trade.netUsd; }
   const middle = from + (to - from) / 2, halves: ScalpSummary['halves'] = [{ trades: 0, netUsd: 0 }, { trades: 0, netUsd: 0 }];
   for (const trade of trades) { const half = halves[trade.closedAt < middle ? 0 : 1]; half.trades++; half.netUsd += trade.netUsd; }

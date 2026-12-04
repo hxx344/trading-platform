@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { varLighterViews } from '../src/dex/host.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
-import { SCALP_HOURS_MAX, SCALP_STALE_MS, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
+import { DEFAULT_SCALP_TRAIL_BPS, SCALP_HOURS_MAX, SCALP_STALE_MS, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
 import { readLeg, scalpJob, type ScalpJob } from '../src/varlighter/scalp-worker.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
@@ -104,9 +104,13 @@ test('参数：缺省补默认、平仓阈值随开仓阈值、手续费未知�
     [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: SCALP_HOURS_MAX + 1 }, /1 到 72 小时/],
     [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, extra: 1 }, /未知字段 extra/], [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { foo: 1 } }, /未知字段 foo/],
     [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { exit: 'x' } }, /平仓方式/], [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { latencyMs: -1 } }, /下单延迟/],
-    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { followShare: 2 } }, /已跟上比例/], [null, /格式无效/],
+    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { followShare: 2 } }, /已跟上比例/],
+    [{ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { trailBps: 0.2 } }, /回撤止盈阈值/],
+    [null, /格式无效/],
   ];
   for (const [body, message] of bad) assert.throws(() => scalpRequest(body, fee), message);
+  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { exit: 'trail' } }, fee).params.trailBps, DEFAULT_SCALP_TRAIL_BPS);
+  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { exit: 'trail', trailBps: 5 } }, fee).params.trailBps, 5);
   assert.throws(() => scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1 }, () => null), /每边手续费（基点）未知/);
   assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { feeBps: 0 } }, () => null).params.feeBps, 0);
 });
@@ -163,4 +167,52 @@ test('工作线程读录制库：按腿键与时段读逐笔，经同一个回�
   const bare = path.join(dir, 'bare.sqlite'), raw = new DatabaseSync(bare);
   raw.exec('PRAGMA user_version = 1'); raw.close();
   assert.deepEqual(scalpJob({ ...job, file: bare }), { rejected: { code: 'ticks_unavailable', message: '逐笔录制库还没建好，稍后重试', status: 503 } });
+});
+
+test('trail 退出：多空双边单向追踪成交后领先峰值、忽略小回撤并在达阈值/超时/期末平仓', () => {
+  // 多头：10s 领先涨 +12bp 触发做多，latency=500ms 成交在 10.5s（此时领先已走高到 100.16）；
+  // 随后 11s 领先推高至 100.25（新高），11.5s 小回撤 3bp 不平，12s 再创新高 100.30（peak 绝不放宽），
+  // 13s 自 100.30 回撤 7bp（100.22979 < 100.30*(1-6bp)）触发 trail，并于 13.5s 吃单平仓。
+  const longLead: Row[] = [
+    [0, 100],
+    [10_000, 100.12],
+    [10_500, 100.16],
+    [11_000, 100.25],
+    [11_500, 100.22],
+    [12_000, 100.30],
+    [13_000, 100.22],
+    [20_000, 100.22],
+  ];
+  // 刻意在持仓期省略 Entropy 中间行，验证 trail 判断不依赖持仓期 Entropy a0/e0 连续报价。
+  const longEnt: Row[] = [[0, 100], [10_500, 100.01], [13_500, 100.21], [25_000, 100.21]];
+  const longRes = run({ exit: 'trail', trailBps: 6, triggerBps: 8, latencyMs: 500, windowMs: 1000, maxHoldSec: 30 }, longLead, longEnt, 30_000);
+  assert.equal(longRes.trades.length, 1);
+  assert.deepEqual([longRes.trades[0]!.side, longRes.trades[0]!.how, longRes.trades[0]!.openedAt, longRes.trades[0]!.closedAt], ['long', 'trail', T0 + 10_500, T0 + 13_500]);
+  assert.deepEqual(longRes.summary.byHow.trail, { trades: 1, netUsd: longRes.summary.netUsd });
+
+  // 验证 peak 使用的是成交时刻 10.5s 的领先价（100.16）而非信号时刻（100.12）：
+  // 10.8s 领先回落到 100.09（距 100.16 回撤 6.99bp >= 6bp，距 100.12 仅 3bp），必须能按 100.16 峰值触发平仓。
+  const peakInitLead: Row[] = [[0, 100], [10_000, 100.12], [10_500, 100.16], [10_800, 100.09], [20_000, 100.09]];
+  const peakInitEnt: Row[] = [[0, 100], [10_500, 100.01], [11_300, 100.08], [20_000, 100.08]];
+  const peakInitRes = run({ exit: 'trail', trailBps: 6, triggerBps: 8, latencyMs: 500, windowMs: 1000, maxHoldSec: 30 }, peakInitLead, peakInitEnt, 25_000);
+  assert.deepEqual([peakInitRes.trades[0]!.how, peakInitRes.trades[0]!.closedAt], ['trail', T0 + 11_300]);
+
+  // 空头：跌 12bp 开空，持续追踪更低 trough，反弹 >= trailBps 时平仓。
+  const shortLead: Row[] = [[0, 100], [10_000, 99.88], [10_500, 99.85], [11_000, 99.70], [11_500, 99.74], [12_000, 99.80], [20_000, 99.80]];
+  const shortEnt: Row[] = [[0, 100], [10_500, 99.99], [12_500, 99.82], [25_000, 99.82]];
+  const shortRes = run({ exit: 'trail', trailBps: 6, triggerBps: 8, latencyMs: 500, windowMs: 1000, maxHoldSec: 30 }, shortLead, shortEnt, 30_000);
+  assert.deepEqual([shortRes.trades[0]!.side, shortRes.trades[0]!.how, shortRes.trades[0]!.closedAt], ['short', 'trail', T0 + 12_500]);
+
+  // 一直横盘不回撤则由 maxHoldSec 兜底超时平仓；期间遇到领先断点时计入 unknown 不损坏峰值也不误平。
+  const flatLead: Row[] = [[0, 100], [10_000, 100.12], [10_500, 100.15], [12_000, null], [13_000, 100.15], [16_000, 100.14], [25_000, 100.14]];
+  const flatEnt: Row[] = [[0, 100], [10_500, 100.01], [16_500, 100.12], [25_000, 100.12]];
+  const timeoutRes = run({ exit: 'trail', trailBps: 6, triggerBps: 8, latencyMs: 500, windowMs: 1000, maxHoldSec: 5 }, flatLead, flatEnt, 25_000);
+  assert.deepEqual([timeoutRes.trades[0]!.how, timeoutRes.trades[0]!.closedAt], ['timeout', T0 + 16_500]);
+  assert.ok(timeoutRes.summary.unknown >= 1);
+
+  // 开仓撮合时刻 10.5s 恰好落在领先断点，应回退信号时刻领先价 100.12 作为初始峰值，且直到回放终点未回撤则按 end 期末平仓。
+  const fallbackEndLead: Row[] = [[0, 100], [10_000, 100.12], [10_300, 100.12], [10_500, null], [12_000, 100.07], [20_000, 100.07]];
+  const fallbackEndEnt: Row[] = [[0, 100], [10_500, 100.01], [20_000, 100.06]];
+  const fallbackEndRes = run({ exit: 'trail', trailBps: 6, triggerBps: 8, latencyMs: 500, windowMs: 1000, maxHoldSec: 60 }, fallbackEndLead, fallbackEndEnt, 20_000);
+  assert.deepEqual([fallbackEndRes.trades[0]!.how, fallbackEndRes.trades[0]!.closedAt], ['end', T0 + 20_000]);
 });

@@ -165,6 +165,12 @@ const positive = (value: unknown): number | null => {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
+const nonNeg = (value: unknown): number | null => {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value !== 'string' || value.length > 40 || value.trim() === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+};
 const positiveInt = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
   if (typeof value !== 'string' || value.length > 20 || value.trim() === '') return null;
@@ -727,7 +733,14 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (gap) gap.blockedAtMono = undefined;
       unresolvedQuoteGaps.delete(sym);
 
-      const top: TimedTopQuote = { bid, ask, at };
+      const bidQty = nonNeg(data.B), askQty = nonNeg(data.A);
+      const top: TimedTopQuote = {
+        bid,
+        ask,
+        at,
+        ...(bidQty !== null ? { bidQty } : {}),
+        ...(askQty !== null ? { askQty } : {}),
+      };
       let rawLag: number | null = null;
       let queueLag: number | null = null;
       let wireLag: number | null = null;
@@ -1003,7 +1016,13 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const point = points[i]!;
       if (point.at > t) continue;
       if (point.at < activeSeg.start || t - point.at > SCALP_LEAD_TOP_MAX_AGE_MS) return null;
-      return { bid: point.bid, ask: point.ask, at: point.at };
+      return {
+        bid: point.bid,
+        ask: point.ask,
+        at: point.at,
+        ...(point.bidQty !== undefined ? { bidQty: point.bidQty } : {}),
+        ...(point.askQty !== undefined ? { askQty: point.askQty } : {}),
+      };
     }
     return null;
   }

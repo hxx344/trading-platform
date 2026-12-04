@@ -12,6 +12,10 @@ export const BINANCE_CATALOG_TTL_MS = 10 * 60_000;
 export const BINANCE_CATALOG_RETRY_MS = 60_000;
 /** 配对到合约的对应关系隔这么久重写一次时刻，在录的配对不会被保留期清掉。 */
 export const BINANCE_REFS_REFRESH_MS = 3_600_000;
+/** 同价档仅挂单量变化时的最小落库间隔与显著变化阈值（控制磁盘体积同时保留 OFI 信号）。 */
+export const BINANCE_QTY_MIN_INTERVAL_MS = 100;
+export const BINANCE_QTY_REL_CHANGE = 0.20;
+export const BINANCE_IMB_DELTA = 0.15;
 const CATALOG_ERROR = '合约目录：', CATALOG_TIMEOUT_MS = 10_000, CATALOG_MAX_BYTES = 8_000_000;
 const KEEPALIVE_MS = 45_000, SILENCE_MS = 90_000, SUBSCRIBE_CHUNK = 50, LOG_MS = 600_000;
 
@@ -36,6 +40,30 @@ const price = (value: unknown): number | null => {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
+const qty = (value: unknown): number | null => {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value !== 'string' || value.length > 40 || value.trim() === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+};
+const relChanged = (prev: number | null | undefined, next: number | null): boolean => {
+  const a = prev ?? null;
+  if (a === next) return false;
+  if (a === null || next === null) return true;
+  if (a === 0) return next > 0;
+  return Math.abs(next - a) / a >= BINANCE_QTY_REL_CHANGE;
+};
+const imbOf = (bidQty: number | null | undefined, askQty: number | null | undefined): number | null => {
+  if (bidQty === null || bidQty === undefined || askQty === null || askQty === undefined) return null;
+  const total = bidQty + askQty;
+  return total > 0 ? (bidQty - askQty) / total : null;
+};
+const shouldRecordSamePriceQty = (last: TopQuote & { monoAt: number }, bidQty: number | null, askQty: number | null, monoAt: number): boolean => {
+  if (monoAt - last.monoAt < BINANCE_QTY_MIN_INTERVAL_MS) return false;
+  if (relChanged(last.bidQty, bidQty) || relChanged(last.askQty, askQty)) return true;
+  const imbPrev = imbOf(last.bidQty, last.askQty), imbNext = imbOf(bidQty, askQty);
+  return imbPrev !== null && imbNext !== null && Math.abs(imbNext - imbPrev) >= BINANCE_IMB_DELTA;
+};
 /** 代码按 1000 倍计价时的单位倍数（1000PEPE 是 1000 个 PEPE）。 */
 const unitOf = (base: string): number => base.startsWith('1000') && base.length > 4 ? 1000 : 1;
 interface Candidate { symbol: string; /** 换到合约计价单位后的各腿标记价。 */ marks: number[] }
@@ -47,7 +75,7 @@ export function createBinanceTickFeed({ connect, fetchImpl, now, monoNow, log, r
   /** 配对 → 候选合约与标记价；候选合约 → 对应到它的配对。 */
   let candidates = new Map<string, Candidate>(), symbolPairs = new Map<string, string[]>();
   /** 按配对记的核价结论：合约有一档时各配对用自己的标记价核一次，ok 的才算对上；bad 的等下一次目录刷新再试。合约至少有一个 ok 的配对才录。 */
-  const verdicts = new Map<string, 'ok' | 'bad'>(), tops = new Map<string, TopQuote>(), rejected = new Set<string>();
+  const verdicts = new Map<string, 'ok' | 'bad'>(), tops = new Map<string, TopQuote & { monoAt: number }>(), rejected = new Set<string>();
   let socket: SocketLike | null = null, connected = false, subscribed = new Set<string>();
   let attempt = 0, retryAt = -Infinity, connectingAt = 0, lastMessageAt = 0, lastKeepalive = 0, reqId = 0;
   let error: string | null = null, lastTickAt: number | null = null, refsSavedAt = -Infinity, logAt = -Infinity, closed = false;
@@ -129,13 +157,15 @@ export function createBinanceTickFeed({ connect, fetchImpl, now, monoNow, log, r
     const symbol = data.s.toUpperCase(), bid = price(data.b), ask = price(data.a);
     const list = symbolPairs.get(symbol);
     if (!list || bid === null || ask === null || ask < bid) return;
+    const bidQty = qty(data.B), askQty = qty(data.A);
     judge(symbol, (bid + ask) / 2);
     if (!list.some(pair => verdicts.get(pair) === 'ok')) return;
     const last = tops.get(symbol);
-    if (last && last.bid === bid && last.ask === ask) return;
+    const monoAt = monoNow();
+    if (last && last.bid === bid && last.ask === ask && !shouldRecordSamePriceQty(last, bidQty, askQty, monoAt)) return;
     const t = now();
-    tops.set(symbol, { bid, ask }); lastTickAt = t;
-    recorder.tick(BINANCE_LEG_PREFIX + symbol, bid, ask, t);
+    tops.set(symbol, { bid, ask, ...(bidQty !== null ? { bidQty } : {}), ...(askQty !== null ? { askQty } : {}), monoAt }); lastTickAt = t;
+    recorder.tick(BINANCE_LEG_PREFIX + symbol, bid, ask, t, bidQty, askQty);
   }
   /** 同代码不一定是同一个标的（美股代码与代币重名）：逐个配对核对，合约的中间价对不上这个配对任何一条腿的标记价就不给它录。标记价还没有时先不判。 */
   function judge(symbol: string, mid: number): void {

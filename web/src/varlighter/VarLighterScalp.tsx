@@ -1,5 +1,5 @@
 // Entropy 单边剥头皮实盘页签（#/varlighter/scalp，docs/dexspread.md 第 45 节）：
-// - 全局总开关与风控限额 + 5 套调优预设一键应用 + 分标的独立参数配置与热切换保护；
+// - 全局总开关与风控限额 + 6 套调优预设一键应用 + 分标的独立参数配置与热切换保护；
 // - 实时展示 Entropy 账户余额、在途/卡住持仓（平仓 / DISMISS 人工结清）、分标的盈亏汇总、成交历史与全链路下单延时/滑点遥测。
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, LoaderCircle, RotateCcw, Save, SlidersHorizontal, Zap } from 'lucide-react';
@@ -501,7 +501,7 @@ export function VarLighterScalp({
                       {cand.recommendedPresetId === pf?.presetId ? <small>匹配推荐</small> : null}
                     </td>
                     <td className="num">
-                      {pf ? `${pf.windowMs}ms / ${pf.triggerBps}bp / ${SCALP_EXIT_SHORT[pf.exit]}` : '—'}
+                      {pf ? `${pf.windowMs}ms / ${pf.triggerBps}bp / ${SCALP_EXIT_SHORT[pf.exit]}${pf.exit === 'trail' ? ` ${pf.trailBps}bp` : ''}` : '—'}
                       <small>{pf ? `限价 ${pf.limitBps}bp · $${pf.notionalUsd}` : ''}</small>
                     </td>
                     <td>
@@ -566,16 +566,31 @@ export function VarLighterScalp({
               <div className="vl-fields">
                 <label className="vl-field vl-scalp-field-full">
                   平仓方式
-                  <select value={selectedPairForm.exit} onChange={e => patchPair(selectedKey, { exit: e.target.value as ScalpExit })}>
+                  <select value={selectedPairForm.exit} onChange={e => {
+                    const nextExit = e.target.value as ScalpExit;
+                    const triggerNum = Number(selectedPairForm.triggerBps.trim());
+                    const fallbackExit = Number.isFinite(triggerNum) && triggerNum >= 0.5 && triggerNum <= 200 ? String(triggerNum) : '6';
+                    const exitNum = Number(selectedPairForm.exitBps.trim());
+                    const badExit = !Number.isFinite(exitNum) || exitNum < 0.5 || exitNum > 200;
+                    patchPair(selectedKey, {
+                      exit: nextExit,
+                      ...(nextExit !== 'trail' ? { trailBps: '6' } : {}),
+                      ...((nextExit === 'hold' || nextExit === 'trail') && (!selectedPairForm.exitBps.trim() || badExit) ? { exitBps: fallbackExit } : {}),
+                    });
+                  }}>
                     {SCALP_EXIT_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
                   </select>
                 </label>
-                {(Object.entries(SCALP_LIVE_PAIR_RANGES) as [keyof typeof SCALP_LIVE_PAIR_RANGES, readonly [number, number, boolean, string]][]).map(([field, [, , , label]]) => (
-                  <label className="vl-field" key={field}>
-                    {label}
-                    <input inputMode="decimal" value={selectedPairForm[field]} onChange={e => patchPair(selectedKey, { [field]: e.target.value } as Partial<ScalpPairForm>)} />
-                  </label>
-                ))}
+                {(Object.entries(SCALP_LIVE_PAIR_RANGES) as [keyof typeof SCALP_LIVE_PAIR_RANGES, readonly [number, number, boolean, string]][]).map(([field, [, , , label]]) => {
+                  if (field === 'trailBps' && selectedPairForm.exit !== 'trail') return null;
+                  if (field === 'exitBps' && (selectedPairForm.exit === 'hold' || selectedPairForm.exit === 'trail')) return null;
+                  return (
+                    <label className="vl-field" key={field}>
+                      {label}
+                      <input inputMode="decimal" value={selectedPairForm[field]} onChange={e => patchPair(selectedKey, { [field]: e.target.value } as Partial<ScalpPairForm>)} />
+                    </label>
+                  );
+                })}
               </div>
 
               <div className="vl-actions">
@@ -623,7 +638,7 @@ export function VarLighterScalp({
                   <tr key={pos.id}>
                     <td>
                       <strong>{pos.pairKey}</strong>
-                      <small>{pos.side === 'buy' ? '做多' : '做空'} {pos.entropySymbol} · {SCALP_EXIT_SHORT[pos.plan.exit]}</small>
+                      <small>{pos.side === 'buy' ? '做多' : '做空'} {pos.entropySymbol} · {SCALP_EXIT_SHORT[pos.plan.exit]}{pos.plan.exit === 'trail' ? ` ${pos.plan.trailBps ?? 6}bp` : ''}</small>
                     </td>
                     <td>
                       <Badge tone={pos.state === 'stuck' ? 'bad' : pos.state === 'open' ? 'ok' : 'warn'}>{SCALP_LIVE_STATE_LABELS[pos.state]}</Badge>
@@ -632,7 +647,7 @@ export function VarLighterScalp({
                     <td className="num">{price(rem)}<small>总 {price(pos.qty)} / 已平 {price(pos.exitQty)}</small></td>
                     <td className="num">{price(entryPx)}<small>{usd(pos.plan.notionalUsd, 0)}</small></td>
                     <td className="num">{holdText(holdElapsed)}<small>上限 {pos.plan.maxHoldSec}s · 试 {pos.tries}</small></td>
-                    <td>{pos.note || (pos.pending ? `在途 #${pos.pending.clientId}（${pos.pending.purpose}）` : '等待信号或到期')}</td>
+                    <td>{pos.note || (pos.pending ? `在途 #${pos.pending.clientId}（${pos.pending.purpose}）` : (pos.plan.exit === 'trail' && typeof pos.bestLeadMid === 'number' ? `峰值 ${price(pos.bestLeadMid)} · 回撤 ≥ ${pos.plan.trailBps ?? 6}bp 平` : '等待信号或到期'))}</td>
                     <td>
                       <div className="vl-actions">
                         {pos.state === 'open' && !pos.pending ? (

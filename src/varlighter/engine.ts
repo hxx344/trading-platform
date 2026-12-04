@@ -3436,16 +3436,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           : legKey(side === 'a' ? parsed.a : parsed.b);
     }
     const found = db ? db.ticksAfter(leg, after, limit) : [];
+    const includeQty = leg.startsWith('binance:') || found.some(row => row.bidQty !== null || row.askQty !== null);
     const rows: TicksView['rows'] = [];
     let bytes = 0;
     for (const row of found) {
-      const item: TicksView['rows'][number] = [Math.floor(row.k / TICK_SEQ), row.bid, row.ask];
+      const item: TicksView['rows'][number] = includeQty
+        ? [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.bidQty, row.askQty]
+        : [Math.floor(row.k / TICK_SEQ), row.bid, row.ask];
       bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
-      if (bytes > SAMPLE_ROWS_MAX_BYTES) break;
+      if (bytes > SAMPLE_ROWS_MAX_BYTES && rows.length) break;
       rows.push(item);
     }
     return {
-      leg, columns: ['t', 'bid', 'ask'], rows,
+      leg,
+      columns: includeQty ? ['t', 'bid', 'ask', 'bidQty', 'askQty'] : ['t', 'bid', 'ask'],
+      rows,
       next: found.length && (found.length === limit || rows.length < found.length) ? found[rows.length - 1].k : null,
       ...(db ? db.range(leg) : { firstAt: null, lastAt: null }), retentionDays: TICK_RETENTION_DAYS,
     };

@@ -2239,3 +2239,32 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - `pnpm check`、`pnpm build:web`、`node --test` 覆盖 `test/dex-scalp-telemetry.test.ts`（双分辨率直方图精度/负值/常量/损坏 JSON、分钟+整点无重无漏、非整点跨整点分钟级 `firstFeedInWindowAt` 回归、flip 全分支与 `close` 单次实单回调、回调/写盘/回填失败隔离、引擎缓存与时钟回拨失效、停服刷盘、14 天清理、参数校验、零外网请求与 `user_version === 0`）、`web/test/varlighter-scalp-form.test.mjs`、`test/read-token.test.ts`、`test/mcp-readonly.test.ts`（含 `limit=0`、90 KiB 裁剪、互斥参数与真实引擎脱敏）、`test/dex-feed-latency.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp-stats.test.ts`、`test/dex-binance-scalp-feed.test.ts`、`test/architecture.test.ts`。
 - 浏览器双视口验收见 [frontend.md](frontend.md) 末尾；三轮 R3 独立只读审查记录见 [reviews/2026-12-04-dexspread-scalp-telemetry-range.md](reviews/2026-12-04-dexspread-scalp-telemetry-range.md)。
 - 真实服务器上 14 天库体积、长周期查询耗时与升级首日部分覆盖提示表现待实测，登记在 [live-results.md](live-results.md)。
+
+## 58. 剥头皮领先峰值回撤退出（`trail`）与 `@bookTicker` 挂单量录制（v0.174.0，R3，回滚版本 v0.173.0）
+
+定为 R3 的原因：调整剥头皮实盘平仓状态机（新增 `trail` 退出与内存极值持久化）、修改逐笔行情 SQLite 表结构（`ticks` 新增 `bid_qty`/`ask_qty` 列及迁移）并扩展只读 API / MCP 返回结构。
+
+### 58.1 领先峰值回撤移动止盈/止损 `trail`（[scalp.ts](../src/varlighter/scalp.ts) / [scalp-live.ts](../src/varlighter/scalp-live.ts)）
+
+- **参数与预设**：`ScalpExit` 新增 `'trail'`，新增可选参数 `trailBps`（`[0.5, 200]`，默认 `DEFAULT_SCALP_TRAIL_BPS = 6` 基点）；`SCALP_PRESETS` 新增第 6 套预设 `nvda_trail`（「领先峰值追踪」，`500ms / 6bp / trail 6bp / limit 2bp / maxHoldSec 30 / $300`），保留 `recommendedScalpPreset` 既有默认映射不变。`parseScalpPairParams` 在传入 `trailBps` 时仍按 `[0.5, 200]` 校验，序列化返回值仅当 `exit === 'trail'` 时输出 `trailBps`（非 `trail` 配对与预设均省略以保持向后兼容）。
+- **回测模型（`runScalp`）**：开仓或 `flip` 成交后按成交确认时刻 `t + latencyMs` 的领先中间价初始化 `bestLeadMid`（取不到时回退信号时刻领先中间价）。持仓期间仅依领先腿逐笔 `a1` 单向推高（做多 `Math.max`）或压低（做空 `Math.min`）`bestLeadMid`，不依赖持仓期间 Entropy `e0`/`e1` 或领先 `a0` 回看窗；当自极值逆向回撤 `dir * (bestLeadMid - a1.mid) / bestLeadMid * 10_000 >= trailBps` 时按 `latencyMs` 吃单平仓（`how = 'trail'`），并继续保留 `maxHoldSec` 超时兜底（`timeout`）及回放期末平仓（`end`）。`ScalpHow` 与 `byHow` 新增 `trail`。
+- **实盘执行器（`scalp-live.ts`）**：`ScalpPendingOrder` 新增 `leadMidAtSend`；`ScalpLivePosition.plan` 新增可选 `trailBps`，持仓新增 `bestLeadMid` / `bestLeadAt`。开仓/反手成交后按 `ackAt ?? confirmAt` 查 Binance 历史初始化 `bestLeadMid`（取不到则用 `leadMidAtSend`，仍缺则在首条有效新鲜领先行情时懒初始化）。持仓中在 `onLeadTick` 热路径（含 `busy === true` 期间同步追峰并在触发回撤时设 `reschedule = true`）与 `advancePosition`（1 秒 `drive()` 及 `scheduled` 调度接管）双路径更新极值（仅设 `dirtyKeys.active = true` 随周期写盘，热路径不同步落库；`isBusy()`/`idle()` 纳入 `scheduled` 消除 `setImmediate` 空窗）；触发回撤后直接转入 `closing`（`closeReason = 'trail'`）并走只减仓 `sendCloseOrder`，不受 `halt`、配对冷却或 5% 价差开仓保护拦截；过旧领先报价（`> maxQuoteAgeSec`）不更新极值也不误触发平仓；部分成交保持 `closing` 与 `closeReason = 'trail'` 重试至平完，重启从 `SCALP_LIVE_ACTIVE_KEY` 恢复 `bestLeadMid`。
+
+### 58.2 `@bookTicker` 买一/卖一量录制与兼容升级（[tick-store.ts](../src/varlighter/tick-store.ts) / [recorder.ts](../src/varlighter/recorder.ts) / [binance-ticks.ts](../src/varlighter/binance-ticks.ts) / [binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)）
+
+- **解析与传递**：`binance-scalp-feed.ts` 与 `binance-ticks.ts` 解析 `@bookTicker` 报文中的非负有限挂单量 `B`/`A` 写入 `bidQty`/`askQty`（无效或缺失时仅忽略挂单量，不丢弃价格；仅在非空时附带属性保持已有测试/结构兼容）。`TopQuote` 与 `TickRecorder` 扩展可选 `bidQty`/`askQty`（DEX 场所不含挂单量时保持 `null` 且缓冲仍走 4 元组，关键帧带上最新挂单量，断点行强制置 `null`）。
+- **同价量变节流（`binance-ticks.ts`）**：`tops` 记录最近一次已落库的 `{ bid, ask, bidQty, askQty, monoAt }`。价格变化立即落库；买卖价均不变时，需同时满足单调时钟间隔 `monoNow() - last.monoAt >= 100ms`（`BINANCE_QTY_MIN_INTERVAL_MS`，防 NTP 时钟回拨误冻结）且（买一或卖一量相对变化 `>= 20%` `BINANCE_QTY_REL_CHANGE`，或盘口失衡度 `imb = (B - A)/(B + A)` 变化绝对值 `>= 0.15` `BINANCE_IMB_DELTA`）才落库，兼顾 OFI 回测有效信号与磁盘体积。
+- **SQLite 平滑迁移与读取（`tick-store.ts` / `engine.ts` / `views.ts` / MCP）**：`openTickStore` 在 `CREATE TABLE IF NOT EXISTS ticks` 后检查 `PRAGMA table_info(ticks)`，对旧 4 列 `WITHOUT ROWID` 表通过 `ALTER TABLE ticks ADD COLUMN bid_qty REAL / ask_qty REAL` 原地无损升级（历史行保持 `NULL`）；`openTickReader` 在检测到新列前每次 `ticksAfter` 重查 `PRAGMA table_info(ticks)`，未迁移时返回 `NULL AS bid_qty, NULL AS ask_qty`，检测到写线程完成升级后立即永久切换为 5 列预编译语句，避免长期缓存的 `TickReader` 实例在进程生命周期内卡在 `NULL` 口径；`ticksAfter` 返回 `{ k, bid, ask, bidQty, askQty }`。`scalp-worker.ts` 显式只读 `SELECT k, bid, ask`。`GET /api/varlighter/ticks`（`TicksView`）在 `binance:*` 腿或存在非空挂单量行时返回 5 列 `columns: ['t', 'bid', 'ask', 'bidQty', 'askQty']`，其余无量 DEX 腿维持 3 列 `['t', 'bid', 'ask']`。
+
+### 58.3 前端、影响面与回滚
+
+- **前端（`web/src/varlighter/`）**：详见 [frontend.md](frontend.md) 末尾。
+- **影响面**：限于 DEX 价差服务（`src/varlighter/*`）、只读 `TicksView` 与 MCP `varlighter`（`ticks`/`scalp` 工具描述）及 DEX 价差前端。
+- **回滚（`sudo bash install.sh --version v0.173.0`）**：
+  - `ticks.sqlite` 新增的 `bid_qty`/`ask_qty` 为可空列，`v0.173.0` 全部按 `(leg, k, bid, ask)` 显式列名读写，可直接降级无需改库；
+  - **关键前置条件**：`v0.173.0` 会拒绝含 `exit: 'trail'` 或 `trailBps` 的剥头皮配对配置并关停总开关，且会把未识别的 `exit` 当作 `flip` 执行。**回滚前必须先平掉全部 `trail` 持仓，并将配置中的 `trail` 配对切回 `reverse`/`flip`/`mirror`/`hold` 后再降级**（未启用 `trail` 的配对已省略 `trailBps`，可直接回退）。
+
+### 58.4 验证与审查
+
+- 类型检查与构建：`pnpm check`、`pnpm build:web`；后端与前端单测及双视口浏览器验收详见审查记录 [reviews/2026-12-04-dexspread-trail-and-tick-qty.md](reviews/2026-12-04-dexspread-trail-and-tick-qty.md)。
+- 浏览器验证见 [frontend.md](frontend.md) 末尾。

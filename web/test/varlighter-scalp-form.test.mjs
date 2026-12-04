@@ -1,5 +1,5 @@
 // 单边剥头皮实盘前端表单与预设校验（web/src/varlighter/varlighter-scalp-form.ts）：
-// 确保前端镜像的 5 套预设、限额范围、配对参数范围与推荐预设映射和后端 src/varlighter/scalp.ts 1:1 完全一致，
+// 确保前端镜像的 6 套预设、限额范围、配对参数范围与推荐预设映射和后端 src/varlighter/scalp.ts 1:1 完全一致，
 // 并验证分标的编辑、同合约冲突检测、脏草稿保留、开启确认提示与延时统计聚合。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,6 +23,7 @@ import {
   SCALP_PRESETS,
   SCALP_TELEMETRY_RANGES,
   SCALP_TELEMETRY_TABLE_LIMIT,
+  SCALP_EXIT_SHORT,
   applyPresetToPairForm,
   detectMatchingPresetId,
   findDuplicateEntropyContracts,
@@ -33,10 +34,12 @@ import {
   parseScalpConfigForm,
   parseScalpTelemetryView,
   recommendedScalpPresetId,
+  sameScalpConfigForm,
   scalpConfigToForm,
   scalpEnableConfirmText,
   scalpLeadFeedFoot,
   scalpLinkLatency,
+  scalpReasonLabel,
   scalpTelemetryCoverageNote,
   scalpTelemetryRangeLabel,
   scalpTelemetryUrl,
@@ -102,8 +105,34 @@ test('分标的预设填入、同合约互斥检查与范围拦截', () => {
     assert.equal(okRes.value.pairs['binance:SNDKUSDT|entropy:SNDK'].exit, 'flip');
     assert.equal(okRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'].exit, 'reverse');
     assert.equal(okRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'].notionalUsd, 300);
+    assert.equal('trailBps' in okRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'], false, '非 trail 配对不序列化 trailBps');
     assert.match(scalpEnableConfirmText(okRes.value) ?? '', /binance:SNDKUSDT\|entropy:SNDK.*binance:NVDAUSDT\|entropy:NVDA/);
   }
+
+  // nvda_trail 预设套用、识别、trailBps 校验与中文标签
+  form.pairs['binance:NVDAUSDT|entropy:NVDA'] = { ...applyPresetToPairForm(form.pairs['binance:NVDAUSDT|entropy:NVDA'], 'nvda_trail'), enabled: true };
+  assert.equal(detectMatchingPresetId({ ...form.pairs['binance:NVDAUSDT|entropy:NVDA'], exitBps: '99' }), 'nvda_trail', 'trail 预设匹配忽略隐藏的 exitBps');
+  const trailRes = parseScalpConfigForm({
+    ...form,
+    pairs: { ...form.pairs, 'binance:NVDAUSDT|entropy:NVDA': { ...form.pairs['binance:NVDAUSDT|entropy:NVDA'], exitBps: '0.1' } },
+  }, candidates);
+  assert.equal(trailRes.ok, true, 'trail 模式隐藏的 exitBps 不阻塞保存');
+  if (trailRes.ok) {
+    assert.equal(trailRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'].exit, 'trail');
+    assert.equal(trailRes.value.pairs['binance:NVDAUSDT|entropy:NVDA'].trailBps, 6);
+  }
+  assert.equal(SCALP_EXIT_SHORT.trail, '峰值追踪');
+  assert.equal(scalpReasonLabel('trail'), '峰值回撤止盈/止损');
+  assert.equal(sameScalpConfigForm(form, {
+    ...form,
+    pairs: { ...form.pairs, 'binance:SNDKUSDT|entropy:SNDK': { ...form.pairs['binance:SNDKUSDT|entropy:SNDK'], trailBps: '12' } },
+  }), true, '非 trail 配对隐藏字段 trailBps 不触发误报未保存');
+  assert.equal(parseScalpConfigForm({
+    ...form,
+    pairs: { ...form.pairs, 'binance:SNDKUSDT|entropy:SNDK': { ...form.pairs['binance:SNDKUSDT|entropy:SNDK'], trailBps: '0.2' } },
+  }, candidates).ok, true, '非 trail 模式隐藏字段 trailBps 不阻塞保存');
+  form.pairs['binance:NVDAUSDT|entropy:NVDA'].trailBps = '0.2';
+  assert.equal(parseScalpConfigForm(form, candidates).ok, false);
 
   // 同时开启同合约 binance:SNDKUSDC|entropy:SNDK -> 前端立即阻断并标记两个冲突对
   form.pairs['binance:SNDKUSDC|entropy:SNDK'].enabled = true;

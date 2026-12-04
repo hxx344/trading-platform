@@ -214,7 +214,12 @@ function setupScalpHarness(t: test.TestContext) {
 }
 
 test('预设模型、仅允许 Binance 美股领先校验与同 Entropy 合约互斥（400）', () => {
-  assert.equal(SCALP_PRESETS.length, 5);
+  assert.equal(SCALP_PRESETS.length, 6);
+  const trailPreset = SCALP_PRESET_MAP.get('nvda_trail')!;
+  assert.equal(trailPreset.params.exit, 'trail');
+  assert.equal(trailPreset.params.trailBps, 6);
+  assert.equal(trailPreset.params.maxHoldSec, 30);
+  assert.equal('trailBps' in SCALP_PRESET_MAP.get('nvda_conservative_rev')!.params, false, '非 trail 预设不序列化 trailBps，保持回退兼容');
   assert.equal(recommendedScalpPreset('binance:SNDKUSDT|entropy:SNDK').id, 'sndk_balanced');
   assert.equal(recommendedScalpPreset('binance:NVDAUSDT|entropy:NVDA').id, 'nvda_conservative_rev');
   assert.equal(recommendedScalpPreset('binance:AAPLUSDT|entropy:AAPL').id, 'nvda_conservative_rev');
@@ -238,6 +243,22 @@ test('预设模型、仅允许 Binance 美股领先校验与同 Entropy 合约�
   });
   assert.equal(parsedOk.pairs['binance:SNDKUSDT|entropy:SNDK']!.windowMs, 500);
   assert.equal(parsedOk.pairs['binance:NVDAUSDT|entropy:NVDA']!.exit, 'reverse');
+  assert.equal('trailBps' in parsedOk.pairs['binance:NVDAUSDT|entropy:NVDA']!, false);
+  const parsedTrail = parseScalpLiveConfig({
+    on: true,
+    pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, presetId: 'nvda_trail', ...trailPreset.params } },
+  });
+  assert.deepEqual([parsedTrail.pairs['binance:NVDAUSDT|entropy:NVDA']!.exit, parsedTrail.pairs['binance:NVDAUSDT|entropy:NVDA']!.trailBps], ['trail', 6]);
+  // 非 trail 改回序列化时主动剥离 trailBps，保证与 v0.173.0 回滚兼容。
+  const strippedRev = parseScalpLiveConfig({
+    on: true,
+    pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, presetId: 'custom', ...trailPreset.params, exit: 'reverse' } },
+  });
+  assert.equal('trailBps' in strippedRev.pairs['binance:NVDAUSDT|entropy:NVDA']!, false);
+  assert.throws(() => parseScalpLiveConfig({
+    on: true,
+    pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, presetId: 'custom', ...trailPreset.params, trailBps: 0.1 } },
+  }), /回撤止盈阈值/);
 
   assert.throws(() => parseScalpLiveConfig({
     on: true,
@@ -888,7 +909,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     candidates: { pairKey: string; lead: { venue: string; symbol: string; stale: boolean; subscribed?: boolean } }[];
     venueNames: Record<string, string>;
   };
-  assert.equal(scalpBody.presets.length, 5);
+  assert.equal(scalpBody.presets.length, 6);
   const statBody = viewRes.body as unknown as {
     stats: { historyTrades: number; all: { orders: { sent: number; filled: number }; latency: { httpMs: { p50: number | null }; sendToMatchMs: unknown; matchToAckMs: { p50: number | null } } }; byPair: Record<string, unknown> };
     trades: { id: string; orders: { matchedAt: number | null; sendToMatchMs: number | null; matchToAckMs: number | null }[] }[];
@@ -1558,4 +1579,220 @@ for (const recovery of ['tick', 'numbered'] as const) test(`零成交开仓单�
   assert.equal(persisted?.length, 1, '补写后新键落库');
   assert.equal(persisted![0]!.order.clientId, trader.openMisses()[0]!.order.clientId);
   assert.equal((store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY) ?? []).length, 0);
+});
+
+test('trail 实盘状态机：ackAt 峰值追踪、halt/5%价差不拦平仓、部分成交与重启恢复', async t => {
+  const { store, state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
+  const NVDA_BIN = makeCand('NVDAUSDT', 'NVDA', 2);
+  state.candidates.set(NVDA_BIN.pairKey, NVDA_BIN);
+  const p = SCALP_PRESET_MAP.get('nvda_trail')!.params;
+  store.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS },
+    pairs: { [NVDA_BIN.pairKey]: { enabled: true, presetId: 'nvda_trail', ...p } },
+  }, T0);
+
+  let releaseOpen: (() => void) | null = null;
+  const openAckAt = T0 + 1_120;
+  state.placeQueue.push(
+    {
+      outcome: order => new Promise(resolve => {
+        releaseOpen = () => resolve({ kind: 'done', filledQty: order.qty, avgPrice: 100.01, note: '已成交', ackAt: openAckAt, confirmAt: T0 + 1_150, confirmSource: 'sync' });
+      }) as unknown as OrderOutcome,
+    },
+    // 第一次平仓故意只成交 1 股（部分成交），第二次平完剩余部分。
+    { outcome: () => ({ kind: 'done', filledQty: 1, avgPrice: 100.25, note: '部分成交', ackAt: state.clock + 40, confirmAt: state.clock + 50, confirmSource: 'sync' }) },
+    { outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.24, note: '已成交', ackAt: state.clock + 40, confirmAt: state.clock + 50, confirmSource: 'sync' }) },
+  );
+  const trader = build();
+
+  // t=1000ms 领先腿急涨 +10bp 开多，并在 ackAt=1120ms 时领先价抬升到 100.20；随后再涨至 100.30。
+  state.clock = T0 + 1_000;
+  state.accountAt = T0 + 1_000;
+  setLeadQuote('NVDAUSDT', 100.0, T0 + 500);
+  setEntQuote('NVDA', 100.0, T0 + 500);
+  setLeadQuote('NVDAUSDT', 100.10, T0 + 1_000);
+  setEntQuote('NVDA', 100.0, T0 + 1_000);
+  trader.onLeadTick(NVDA_BIN, T0 + 1_000);
+  await settle();
+  state.clock = T0 + 1_120;
+  setLeadQuote('NVDAUSDT', 100.20, T0 + 1_120);
+  releaseOpen!();
+  await settle();
+  await trader.idle();
+
+  const opened = trader.active()[0]!;
+  assert.equal(opened.state, 'open');
+  assert.ok(Math.abs(opened.bestLeadMid! - 100.2) < 1e-9, `按 ackAt 时刻的领先价初始化 bestLeadMid: ${opened.bestLeadMid}`);
+
+  // 推高至 100.30，再小回撤 -3bp 到 100.27 不触发平仓，且 peak 保持在 100.30。
+  state.clock = T0 + 1_300;
+  setLeadQuote('NVDAUSDT', 100.30, T0 + 1_300);
+  trader.onLeadTick(NVDA_BIN, T0 + 1_300);
+  state.clock = T0 + 1_400;
+  setLeadQuote('NVDAUSDT', 100.27, T0 + 1_400);
+  trader.onLeadTick(NVDA_BIN, T0 + 1_400);
+  assert.equal(trader.active()[0]!.state, 'open');
+  assert.ok(Math.abs(trader.active()[0]!.bestLeadMid! - 100.3) < 1e-9);
+
+  // 重启恢复：先 drive() 把内存 bestLeadMid 刷盘，重启后 peak=100.30 应保留；
+  // 接着即使触发 halt 且 Entropy 偏离 >5%，领先回撤 >= 6bp 至 100.22 仍须发减仓平仓单并完成结算。
+  await trader.drive();
+  store.setState(SCALP_LIVE_RUNTIME_KEY, { ...store.state(SCALP_LIVE_RUNTIME_KEY) as object, halt: '模拟暂停不影响减仓' }, T0 + 1_450);
+  const restarted = build();
+  assert.ok(Math.abs(restarted.active()[0]!.bestLeadMid! - 100.3) < 1e-9, '重启后保留峰值');
+
+  state.clock = T0 + 2_000;
+  setEntQuote('NVDA', 112.0, T0 + 2_000);
+  setLeadQuote('NVDAUSDT', 100.22, T0 + 2_000);
+  restarted.onLeadTick(NVDA_BIN, T0 + 2_000);
+  await settle();
+  await restarted.idle();
+
+  // 第一次平仓部分成交：必须留在 closing 且保留 closeReason='trail'，未到重试窗口不重复发单，到期后完成结算为 reason='trail'。
+  const partialPos = restarted.active()[0]!;
+  assert.equal(partialPos.state, 'closing');
+  assert.equal(partialPos.closeReason, 'trail');
+  state.clock = T0 + 3_200;
+  state.accountAt = state.clock;
+  setEntQuote('NVDA', 100.24, T0 + 3_200);
+  await restarted.drive();
+  assert.equal(restarted.active().length, 1, 'SCALP_RETRY_MS (5s) 内不提前重发平仓');
+  state.clock = T0 + 7_500;
+  state.accountAt = state.clock;
+  setEntQuote('NVDA', 100.24, T0 + 7_500);
+  restarted.tick();
+  await settle();
+  await restarted.idle();
+  assert.equal(restarted.active().length, 0);
+  assert.equal(restarted.history()[0]!.reason, 'trail');
+
+  // 验证做空 trail 懒初始化、过期报价保护，以及 busy 期间回调由 drive() 兜底接管。
+  const h2 = setupScalpHarness(t);
+  h2.state.candidates.set(NVDA_BIN.pairKey, NVDA_BIN);
+  h2.store.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS },
+    pairs: { [NVDA_BIN.pairKey]: { enabled: true, presetId: 'nvda_trail', ...p, trailBps: 5, maxHoldSec: 30 } },
+  }, T0);
+  const shortSeed: ScalpLivePosition = {
+    id: 'scalp-short-trail',
+    pairKey: NVDA_BIN.pairKey,
+    symbol: 'NVDA',
+    leadVenue: 'binance',
+    leadSymbol: 'NVDAUSDT',
+    leadMarketId: null,
+    entropySymbol: NVDA_BIN.entropyCoin,
+    entropyCode: NVDA_BIN.entropy.symbol,
+    entropyMarketId: NVDA_BIN.entropy.market.id,
+    accountHash: accountHashOf('entropy_scalp', ALL_KEYS)!,
+    market: NVDA_BIN.entropy.market,
+    side: 'sell',
+    state: 'open',
+    openedAt: T0,
+    updatedAt: T0,
+    qty: 3,
+    entryQuote: 300,
+    exitQty: 0,
+    exitQuote: 0,
+    feesUsd: 0.01,
+    estimated: false,
+    plan: {
+      notionalUsd: 300,
+      limitBps: 2,
+      maxHoldSec: 30,
+      exit: 'trail',
+      exitBps: 6,
+      trailBps: 5,
+      followShare: 0.5,
+      windowMs: 500,
+      feeBps: 0.2,
+      closeSlippageBps: 30,
+      cooldownSec: 5,
+      presetId: 'nvda_trail',
+    },
+    bestLeadMid: null,
+    bestLeadAt: null,
+    pending: null,
+    tries: 0,
+    retryAt: 0,
+    closeReason: null,
+    closeSignalAt: null,
+    note: '',
+    orders: [],
+  };
+  h2.store.setState(SCALP_LIVE_ACTIVE_KEY, [shortSeed], T0);
+  h2.state.book.set('io:NVDA', -3);
+  h2.state.clock = T0 + 25_000;
+  h2.state.accountAt = h2.state.clock;
+  h2.setLeadQuote('NVDAUSDT', 99.80, T0 + 1_000); // > 10s 过期报价
+  h2.setEntQuote('NVDA', 99.85, T0 + 25_000);
+  const shortTrader = h2.build();
+  await shortTrader.drive();
+  assert.equal(h2.state.sent.length, 0, '过期报价不初始化也不平仓');
+  assert.equal(shortTrader.active()[0]!.bestLeadMid ?? null, null);
+
+  // 新鲜报价懒初始化空头峰值 99.80 -> 下探至 99.70 -> 回升 6bp 至 99.76 经 drive() 触发 trail 平仓。
+  h2.setLeadQuote('NVDAUSDT', 99.80, T0 + 25_000);
+  shortTrader.onLeadTick(NVDA_BIN, T0 + 25_000);
+  assert.ok(Math.abs(shortTrader.active()[0]!.bestLeadMid! - 99.8) < 1e-9);
+  h2.state.clock = T0 + 25_200;
+  h2.setLeadQuote('NVDAUSDT', 99.70, T0 + 25_200);
+  shortTrader.onLeadTick(NVDA_BIN, T0 + 25_200);
+  assert.ok(Math.abs(shortTrader.active()[0]!.bestLeadMid! - 99.7) < 1e-9);
+  h2.state.clock = T0 + 25_400;
+  h2.state.accountAt = h2.state.clock;
+  h2.setLeadQuote('NVDAUSDT', 99.76, T0 + 25_400);
+  await shortTrader.drive();
+  assert.equal(h2.state.sent.length, 1);
+  assert.equal(shortTrader.history()[0]!.reason, 'trail');
+
+  // busy 期间收到 trail 回撤 tick：onLeadTick 设置 reschedule，待前单结束后由 drive() 自动接管平仓（无需等到 1s 定时轮询）。
+  const h3 = setupScalpHarness(t);
+  h3.state.candidates.set(NVDA_BIN.pairKey, NVDA_BIN);
+  const busySeed: ScalpLivePosition = { ...shortSeed, id: 'scalp-busy-trail', side: 'buy', bestLeadMid: 100.3, bestLeadAt: T0 + 1_000 };
+  const sndkCfg = SCALP_PRESET_MAP.get('sndk_balanced')!.params;
+  h3.store.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxOpen: 2 },
+    pairs: {
+      [SNDK_BIN.pairKey]: { enabled: true, presetId: 'sndk_balanced', ...sndkCfg },
+      [NVDA_BIN.pairKey]: { enabled: true, presetId: 'nvda_trail', ...p, trailBps: 5, maxHoldSec: 30 },
+    },
+  }, T0);
+  h3.store.setState(SCALP_LIVE_ACTIVE_KEY, [busySeed], T0);
+  h3.state.book.set('io:NVDA', 3);
+  let releaseBusyOpen: (() => void) | null = null;
+  h3.state.placeQueue.push(
+    {
+      outcome: order => new Promise(resolve => {
+        releaseBusyOpen = () => resolve({ kind: 'done', filledQty: order.qty, avgPrice: 50.01, note: '已成交', ackAt: T0 + 2_100, confirmAt: T0 + 2_100, confirmSource: 'sync' });
+      }) as unknown as OrderOutcome,
+    },
+    { outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.22, note: '已成交', ackAt: T0 + 2_200, confirmAt: T0 + 2_200, confirmSource: 'sync' }) },
+  );
+  h3.state.clock = T0 + 2_000;
+  h3.state.accountAt = h3.state.clock;
+  h3.setLeadQuote('SNDKUSDT', 50, T0 + 1_000);
+  h3.setEntQuote('SNDK', 50, T0 + 1_000);
+  h3.setLeadQuote('SNDKUSDT', 50.10, T0 + 2_000);
+  h3.setEntQuote('SNDK', 50, T0 + 2_000);
+  h3.setEntQuote('NVDA', 100.22, T0 + 2_000);
+  const busyTrader = h3.build();
+  busyTrader.onLeadTick(SNDK_BIN, T0 + 2_000); // 占住 busy=true
+  assert.equal(busyTrader.isBusy(), true);
+  // busy 期间领先腿先创出高于原峰值(100.30)的新高 100.50，再回撤到 100.40（距新高 10bp >= 5bp，但仍高于原峰值 100.30）。
+  h3.state.clock = T0 + 2_050;
+  h3.setLeadQuote('NVDAUSDT', 100.50, T0 + 2_050);
+  busyTrader.onLeadTick(NVDA_BIN, T0 + 2_050);
+  h3.state.clock = T0 + 2_100;
+  h3.state.accountAt = h3.state.clock;
+  h3.setLeadQuote('NVDAUSDT', 100.40, T0 + 2_100);
+  busyTrader.onLeadTick(NVDA_BIN, T0 + 2_100);
+  assert.equal(busyTrader.isBusy(), true);
+  releaseBusyOpen!();
+  assert.equal(busyTrader.isBusy(), true, 'scheduled 重调度期间 isBusy() 保持 true，idle() 不提前放行');
+  await busyTrader.idle();
+  assert.equal(busyTrader.isBusy(), false);
+  assert.equal(busyTrader.history().some(item => item.pairKey === NVDA_BIN.pairKey && item.reason === 'trail'), true, 'busy 期间先创新高再回撤由同步追峰+drive 自动平仓');
 });

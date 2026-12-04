@@ -59,9 +59,13 @@ test('录制库：一批一个事务、主键重复忽略、按游标分页、�
   const reader = openTickReader(file);
   closing(() => reader.close());
   const first = reader.ticksAfter('rh:BTC', 0, 3);
-  assert.deepEqual(first, [{ k: k(T0), bid: 100, ask: 100.02 }, { k: k(T0, 1), bid: 100.01, ask: 100.03 }, { k: k(T0 + 5), bid: null, ask: null }]);
+  assert.deepEqual(first, [
+    { k: k(T0), bid: 100, ask: 100.02, bidQty: null, askQty: null },
+    { k: k(T0, 1), bid: 100.01, ask: 100.03, bidQty: null, askQty: null },
+    { k: k(T0 + 5), bid: null, ask: null, bidQty: null, askQty: null },
+  ]);
   assert.deepEqual(reader.ticksAfter('rh:BTC', first[2]!.k, 10).map(row => row.k), [k(T0 + 9), k(T0 + 10), k(T0 + 12)], '游标不含本身');
-  assert.deepEqual(reader.ticksAfter('rh:BTC', k(T0 + 10), 10), [{ k: k(T0 + 12), bid: null, ask: null }]);
+  assert.deepEqual(reader.ticksAfter('rh:BTC', k(T0 + 10), 10), [{ k: k(T0 + 12), bid: null, ask: null, bidQty: null, askQty: null }]);
   assert.deepEqual(reader.ticksAfter('entropy:BTC', 0, 10), [], '没录过的腿');
   assert.deepEqual(reader.range('rh:BTC'), { firstAt: T0, lastAt: T0 + 12 });
   assert.deepEqual(reader.range('entropy:BTC'), { firstAt: null, lastAt: null });
@@ -559,8 +563,8 @@ test('工作线程写库：批次经线程落进库文件并应答；关闭后�
   assert.deepEqual(logs, []);
   const reader = openTickReader(file);
   try {
-    assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 10), [{ k: k(T0), bid: 100, ask: 100.02 }, { k: k(T0, 1), bid: 100.01, ask: 100.03 }]);
-    assert.deepEqual(reader.ticksAfter('lighter:BTC', 0, 10), [{ k: k(T0 + 1), bid: null, ask: null }]);
+    assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 10), [{ k: k(T0), bid: 100, ask: 100.02, bidQty: null, askQty: null }, { k: k(T0, 1), bid: 100.01, ask: 100.03, bidQty: null, askQty: null }]);
+    assert.deepEqual(reader.ticksAfter('lighter:BTC', 0, 10), [{ k: k(T0 + 1), bid: null, ask: null, bidQty: null, askQty: null }]);
     assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
   } finally { reader.close(); }
 });
@@ -763,7 +767,7 @@ test('工作线程起不来：批次计入丢弃并记日志，主线程不受�
     assert.equal(lost, 1);
   } finally { await sink.close(); }
   const reader = openTickReader(file);
-  try { assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 10), [{ k: k(T0 + 2), bid: 3, ask: 4 }]); } finally { reader.close(); }
+  try { assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 10), [{ k: k(T0 + 2), bid: 3, ask: 4, bidQty: null, askQty: null }]); } finally { reader.close(); }
 });
 
 test('引擎：录制库文件损坏时不录、不影响引擎；只读接口报 503 而不是空页', t => {
@@ -1580,4 +1584,55 @@ test('引擎：Var 轮询录制覆盖仅采集/逆序手动对/mismatch 排除�
     assert.deepEqual(reader.ticksAfter('var:ETH', 0, 20), [], '未启用配对的 Var 腿不录');
     assert.ok(reader.ticksAfter('var:OPENAI', 0, 20).length >= 2, '规格不一致是配对层面的判定：迁移时目录还没取到，OPENAI 按配对键进了名单，Var 上照常按币种录');
   } finally { reader.close(); }
+});
+
+test('tickStore：旧 4 列库自动兼容迁移、旧版本写入兼容与断点/无效挂单量归零规范', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { dir, closing } = tempDir(t), legacyFile = path.join(dir, 'legacy-ticks.sqlite');
+  const raw = new DatabaseSync(legacyFile);
+  raw.exec(`
+    CREATE TABLE legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
+    CREATE TABLE ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
+    CREATE TABLE signals (id INTEGER PRIMARY KEY, t INTEGER NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
+      deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL);
+    INSERT INTO legs (id, key) VALUES (1, 'binance:NVDAUSDT'), (2, 'rh:NVDA');
+    INSERT INTO ticks (leg, k, bid, ask) VALUES (1, ${k(T0)}, 180.1, 180.2), (2, ${k(T0)}, 180.0, 180.3);
+  `);
+  raw.close();
+
+  // 未迁移前只读打开旧库（保留实例跨越原位迁移）：迁移前返回 null，后台迁移并写入 6 元组后同一个只读实例无需重开即可读出真实挂单量。
+  const longLivedReader = openTickReader(legacyFile);
+  closing(() => longLivedReader.close());
+  assert.deepEqual(longLivedReader.ticksAfter('binance:NVDAUSDT', 0, 10), [{ k: k(T0), bid: 180.1, ask: 180.2, bidQty: null, askQty: null }]);
+
+  // 新版 store 打开旧库：就地 ALTER TABLE 补列并保留历史行，可继续写 6 元组（含 0 与断点归 null、负数/NaN 忽略）。
+  const store = openTickStore(legacyFile);
+  closing(() => store.close());
+  assert.equal(store.appendTicks([
+    ['binance:NVDAUSDT', k(T0 + 1), 180.15, 180.25, 12.5, 0],
+    ['binance:NVDAUSDT', k(T0 + 2), null, null, 8, 9],
+    ['binance:NVDAUSDT', k(T0 + 3), 180.2, 180.3, -1, Number.NaN],
+  ]), 3);
+  assert.deepEqual(longLivedReader.ticksAfter('binance:NVDAUSDT', k(T0), 10), [
+    { k: k(T0 + 1), bid: 180.15, ask: 180.25, bidQty: 12.5, askQty: 0 },
+    { k: k(T0 + 2), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(T0 + 3), bid: 180.2, ask: 180.3, bidQty: null, askQty: null },
+  ], '长缓存只读端在写端迁移后自动切换到 5 列查询');
+
+  // 模拟回退到 v0.173.0：仅插入 (leg, k, bid, ask) 四列仍可成功。
+  const compatDb = new DatabaseSync(legacyFile);
+  try {
+    compatDb.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask) VALUES (?, ?, ?, ?)').run(1, k(T0 + 4), 180.22, 180.32);
+  } finally { compatDb.close(); }
+
+  const postReader = openTickReader(legacyFile);
+  closing(() => postReader.close());
+  assert.deepEqual(postReader.ticksAfter('binance:NVDAUSDT', 0, 10), [
+    { k: k(T0), bid: 180.1, ask: 180.2, bidQty: null, askQty: null },
+    { k: k(T0 + 1), bid: 180.15, ask: 180.25, bidQty: 12.5, askQty: 0 },
+    { k: k(T0 + 2), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(T0 + 3), bid: 180.2, ask: 180.3, bidQty: null, askQty: null },
+    { k: k(T0 + 4), bid: 180.22, ask: 180.32, bidQty: null, askQty: null },
+  ]);
+  assert.deepEqual(postReader.ticksAfter('rh:NVDA', 0, 10), [{ k: k(T0), bid: 180, ask: 180.3, bidQty: null, askQty: null }]);
 });

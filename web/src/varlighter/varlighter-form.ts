@@ -507,14 +507,19 @@ export function backtestBody(symbol: string, hours: number, form: SymbolForm, gl
 // ---- 单边剥头皮回测（docs/dexspread.md 第 35 节）----
 export const SCALP_HOURS: readonly number[] = [6, 24, 48, 72];
 export const SCALP_EXIT_OPTIONS: readonly { id: ScalpExit; label: string }[] = [
-  { id: 'flip', label: '反向且 Entropy 没跟上时反手' }, { id: 'mirror', label: '反向且 Entropy 没跟上才平' }, { id: 'reverse', label: '领先腿反向就平' }, { id: 'hold', label: '只按最长持有平（对照）' },
+  { id: 'flip', label: '反向且 Entropy 没跟上时反手' },
+  { id: 'trail', label: '领先峰值回撤止盈/止损（trail）' },
+  { id: 'mirror', label: '反向且 Entropy 没跟上才平' },
+  { id: 'reverse', label: '领先腿反向就平' },
+  { id: 'hold', label: '只按最长持有平（对照）' },
 ];
-export const SCALP_HOW_LABELS: Record<ScalpHow, string> = { reverse: '反向平仓', flip: '反手', timeout: '到最长持有', end: '期末' };
+export const SCALP_HOW_LABELS: Record<ScalpHow, string> = { reverse: '反向平仓', flip: '反手', trail: '峰值回撤', timeout: '到最长持有', end: '期末' };
 type ScalpNumber = Exclude<keyof ScalpParams, 'exit'>;
 /** 与服务端 scalpRequest 同样的范围（服务端仍会再校验）。 */
 export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
   { key: 'triggerBps', label: '开仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿在判断窗口内走了至少这么多' },
   { key: 'exitBps', label: '平仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿反向走了至少这么多' },
+  { key: 'trailBps', label: '回撤止盈阈值', min: 0.5, max: 200, unit: '基点', hint: '持仓期间领先腿自极值逆向回撤至少这么多时平仓（仅 trail 使用）' },
   { key: 'windowMs', label: '判断窗口', min: 100, max: 10_000, integer: true, unit: '毫秒' },
   { key: 'followShare', label: '已跟上比例', min: 0, max: 1, unit: '', hint: 'Entropy 同窗口已走了阈值的这个比例就算跟上' },
   { key: 'latencyMs', label: '下单延迟', min: 0, max: 5000, integer: true, unit: '毫秒', hint: '发单到撮合，开平仓都按它' },
@@ -526,7 +531,7 @@ export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
 export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit };
 /** 默认表单：同服务端默认值；手续费取 Entropy 腿的吃单费率，未知时留空要填。 */
 export function scalpForm(feeBps: number | null): ScalpForm {
-  return { triggerBps: '8', exitBps: '8', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: feeBps === null ? '' : String(feeBps), exit: 'flip' };
+  return { triggerBps: '8', exitBps: '8', trailBps: '6', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: feeBps === null ? '' : String(feeBps), exit: 'flip' };
 }
 /** 剥头皮的持有时间：一分钟以内按秒（多为几秒），否则同 duration。 */
 export function holdText(ms: number | null | undefined): string {
@@ -539,6 +544,8 @@ export function scalpBody(symbol: string, hours: number, form: ScalpForm): Parse
   if (!SCALP_HOURS.includes(hours)) return { ok: false, error: '回测时长须为 6、24、48 或 72 小时' };
   const params: Record<string, unknown> = { exit: form.exit };
   for (const field of SCALP_FIELDS) {
+    if (field.key === 'trailBps' && form.exit !== 'trail') continue;
+    if (field.key === 'exitBps' && (form.exit === 'hold' || form.exit === 'trail')) continue;
     const parsed = readNumber(field, form[field.key]);
     if (!parsed.ok) return parsed;
     params[field.key] = parsed.value;

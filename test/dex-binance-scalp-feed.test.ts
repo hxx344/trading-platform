@@ -187,6 +187,13 @@ test('WS 生命周期：目录退避重试、动态订退、保活/静默重连�
     assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 182.12, ask: 182.22, at: tTick });
     assert.deepEqual(feed.topAt('NVDAUSDT', tTick), { bid: 182.12, ask: 182.22, at: tTick });
 
+    // B/A parsed into bidQty/askQty; invalid negative qty ignored without dropping price.
+    s1.push({ e: 'bookTicker', u: 2, s: 'NVDAUSDT', b: '182.15', B: '12.5', a: '182.25', A: '7.25' });
+    assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 182.15, ask: 182.25, at: tTick, bidQty: 12.5, askQty: 7.25 });
+    assert.deepEqual(feed.topAt('NVDAUSDT', tTick), { bid: 182.15, ask: 182.25, at: tTick, bidQty: 12.5, askQty: 7.25 });
+    s1.push({ e: 'bookTicker', u: 3, s: 'NVDAUSDT', b: '182.16', B: '-1', a: '182.26', A: 'bad' });
+    assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 182.16, ask: 182.26, at: tTick });
+
     // Dynamic target update: add COIN, keep NVDA -> SUBSCRIBE only coinusdt@bookTicker.
     feed.setEntropyMarkets([mkMarket('NVDA', 1), mkMarket('COIN', 4)]);
     assert.deepEqual(s1.sent.at(-1), { method: 'SUBSCRIBE', params: ['coinusdt@bookTicker'], id: 2 });

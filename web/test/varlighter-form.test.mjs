@@ -23,7 +23,7 @@ import {
   SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, binanceRecordingConnection,
-  SCALP_FIELDS, SCALP_HOURS, holdText, scalpBody, scalpForm,
+  SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm,
   baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
@@ -209,8 +209,9 @@ test('scalp backtest form: defaults match the server, field ranges agree, only E
   const request = scalpRequest(body.value, () => null);
   assert.deepEqual(request, scalpRequest({ mode: 'scalp', symbol: key, hours: 24, params: { feeBps: 0.25 } }, () => null), '默认表单与服务端默认值一致');
   for (const field of SCALP_FIELDS) {
-    for (const value of [field.min, field.max]) assert.ok(scalpRequest(scalpBody(key, 24, { ...scalpForm(0.25), [field.key]: String(value) }).value, () => null), `${field.key}=${value} 服务端也收`);
-    const below = scalpBody(key, 24, { ...scalpForm(0.25), [field.key]: String(field.min - 1) });
+    const base = field.key === 'trailBps' ? { ...scalpForm(0.25), exit: 'trail' } : scalpForm(0.25);
+    for (const value of [field.min, field.max]) assert.ok(scalpRequest(scalpBody(key, 24, { ...base, [field.key]: String(value) }).value, () => null), `${field.key}=${value} 服务端也收`);
+    const below = scalpBody(key, 24, { ...base, [field.key]: String(field.min - 1) });
     assert.equal(below.ok, false, `${field.key} 低于下限`);
     assert.throws(() => scalpRequest({ mode: 'scalp', symbol: key, hours: 24, params: { feeBps: 0.25, [field.key]: field.min - 1 } }, () => null), new RegExp('须在'), `${field.key} 服务端同样拒绝`);
   }
@@ -218,6 +219,14 @@ test('scalp backtest form: defaults match the server, field ranges agree, only E
   assert.equal(scalpBody(key, 168, scalpForm(0)).ok, false);
   assert.equal(scalpBody(key, 24, scalpForm(null)).ok, false, '手续费未知要填');
   assert.equal(scalpBody(key, 24, { ...scalpForm(0), exit: 'mirror' }).value.params.exit, 'mirror');
+  const trailBody = scalpBody(key, 24, { ...scalpForm(0.25), exit: 'trail', trailBps: '5.5', exitBps: '0.1' });
+  assert.equal(trailBody.ok, true, 'trail 模式下隐藏的 exitBps 不阻塞提交');
+  assert.deepEqual([trailBody.value.params.exit, trailBody.value.params.trailBps], ['trail', 5.5]);
+  assert.equal(scalpRequest(trailBody.value, () => null).params.trailBps, 5.5);
+  assert.equal(scalpBody(key, 24, { ...scalpForm(0.25), exit: 'hold', exitBps: '' }).ok, true, 'hold 模式下隐藏的 exitBps 不阻塞提交');
+  assert.equal(scalpBody(key, 24, { ...scalpForm(0.25), exit: 'reverse', trailBps: '0.2' }).ok, true, '非 trail 模式下隐藏的 trailBps 不阻塞提交');
+  assert.equal('trailBps' in body.value.params, false, '非 trail 退出不带 trailBps');
+  assert.equal(SCALP_HOW_LABELS.trail, '峰值回撤');
   assert.equal(scalpBody('lighter:NVDA|entropy:NVDA', 24, scalpForm(0.25)).ok, false);
   assert.equal(scalpBody('binance:NVDAUSDT|entropy:NVDA', 24, scalpForm(0.25)).ok, true);
   assert.deepEqual([holdText(700), holdText(12_400), holdText(86_000), holdText(null)], ['0.7 秒', '12 秒', '1 分钟', '—']);

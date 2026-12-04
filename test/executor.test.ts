@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ContractError } from '../src/contracts.ts';
-import { createExecutor } from '../src/executor.ts';
+import { createExecutor, type Operation } from '../src/executor.ts';
 import { OrderOwnerConflict, type OrderRequest } from '../src/connector.ts';
 import { SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
@@ -641,6 +641,108 @@ test('停止：首腿限价挂单被撤销；部分成交后停止不发对冲�
   assert.equal(h.bybit.calls.place, 0);
 }));
 
+function useUncancelableLead(h: Harness): void {
+  // Like Variational, this venue can only reconcile the original venue ID and rejects cancels locally.
+  Object.assign(h.binance.capabilities, {
+    cancelable: false, clientOrderId: false, queryByClientOrderId: false, cancelByClientOrderId: false, maxClientOrderIdLength: 0,
+  });
+  h.binance.inject({ operation: 'cancel', mode: 'not-sent', times: 20 });
+}
+
+function assertNoLeadCancel(h: Harness, jobId: string): void {
+  assert.equal(h.binance.calls.cancel, 0, '不可撤委托不调用连接器撤单');
+  const row = h.store.db.prepare('SELECT json FROM operations WHERE job_id = ? AND leg = 0').get(jobId);
+  assert.ok(row && typeof row.json === 'string');
+  const op = JSON.parse(row.json) as Operation;
+  assert.deepEqual([op.cancelSent, op.cancelRequestedAt, op.cancelNotSentSince ?? null, op.manualStops ?? 0, op.manualStopAt ?? null],
+    [0, null, null, 0, null], '执行中和转人工后的撤单预算均未使用');
+  assert.equal(h.store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE job_id = ? AND type = 'cancel-sent'").get(jobId)!.n, 0);
+}
+
+test('#128 不可撤委托停止后跨多个周期按原编号核对并记录迟到成交', () => withHarness(async h => {
+  useUncancelableLead(h);
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00' }));
+  await h.ex.tickJobs();
+  const original = h.ex.jobView(jobId).legs[0].operation!;
+  assert.ok(original.remoteId);
+  h.binance.fillResting(original.clientOrderId, '0.3');
+  h.ex.requestStop(jobId, randomUUID(), SESSION);
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(jobId).status, 'running');
+
+  h.advance(h.ex.budgets.unresolvedGraceMs);
+  await h.ex.tickJobs();
+  const attention = h.ex.jobView(jobId);
+  assert.deepEqual([attention.status, attention.locked], ['attention', true]);
+  assert.match(attention.reason ?? '', /不支持撤单/);
+  assert.equal(attention.legs[0].filledQuantity, '0.3');
+
+  const queried: (string | null | undefined)[] = [];
+  const query = h.binance.query.bind(h.binance);
+  h.binance.query = (binding, request, options) => {
+    queried.push(options.remoteId);
+    return query(binding, request, options);
+  };
+  h.binance.inject({ operation: 'query', mode: 'not-found', times: 2 });
+  const cycles = h.ex.budgets.cancelAttempts + 3;
+  for (let i = 0; i < cycles; i++) {
+    h.advance(h.ex.budgets.cancelRetryMs);
+    await h.ex.tickJobs();
+    const view = h.ex.jobView(jobId), op = view.legs[0].operation!;
+    assert.deepEqual([view.reason, view.locked, op.state, op.remoteId, op.filledQuantity],
+      [attention.reason, true, 'open', original.remoteId, '0.3']);
+  }
+  assert.deepEqual(queried, Array(cycles).fill(original.remoteId));
+  assertNoLeadCancel(h, jobId);
+
+  h.binance.fillResting(original.clientOrderId, '0.7');
+  await h.ex.tickJobs();
+  const latest = h.ex.jobView(jobId), op = latest.legs[0].operation!;
+  assert.deepEqual([latest.status, latest.locked, latest.reason, op.state, op.remoteId, op.filledQuantity],
+    ['attention', true, attention.reason, 'filled', original.remoteId, '1']);
+  assert.deepEqual([h.binance.calls.place, h.bybit.calls.place], [1, 0]);
+}, { budgets: { unresolvedGraceMs: 2_000, cancelAttempts: 3, cancelRetryMs: 1_000 } }));
+
+for (const [scenario, mode, filled, cause] of [
+  ['被拒绝', 'reject', '0', /对冲腿被交易所拒绝/],
+  ['部分成交达到补发上限', 'partial', '0.2', /对冲腿已有 1 笔未全部成交/],
+] as const) test(`#128 对冲${scenario}时保留不可撤首腿和失败原因`, () => withHarness(async h => {
+  useUncancelableLead(h);
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00' }));
+  await h.ex.tickJobs();
+  const original = h.ex.jobView(jobId).legs[0].operation!;
+  assert.ok(original.remoteId);
+  h.binance.fillResting(original.clientOrderId, '0.6');
+  h.bybit.inject({ operation: 'place', mode, filled });
+  await h.ex.tickJobs();
+  assert.equal(h.bybit.calls.place, 1);
+  await h.ex.tickJobs();
+  const waiting = h.ex.jobView(jobId);
+  assert.equal(waiting.status, 'running');
+  assert.match(waiting.reason ?? '', cause);
+  assert.match(waiting.reason ?? '', /不支持撤单/);
+  assertNoLeadCancel(h, jobId);
+
+  h.advance(h.ex.budgets.unresolvedGraceMs);
+  await h.ex.tickJobs();
+  const attention = h.ex.jobView(jobId);
+  assert.deepEqual([attention.status, attention.locked], ['attention', true]);
+  assert.match(attention.reason ?? '', cause);
+  assert.match(attention.reason ?? '', /不支持撤单/);
+  assert.deepEqual(attention.legs.map(leg => leg.filledQuantity), ['0.6', filled]);
+
+  h.binance.fillResting(original.clientOrderId, '0.4');
+  h.advance(h.ex.budgets.cancelRetryMs);
+  await h.ex.tickJobs();
+  const latest = h.ex.jobView(jobId), lead = latest.legs[0].operation!;
+  assert.deepEqual([latest.status, latest.locked, latest.reason, lead.state, lead.remoteId, lead.filledQuantity],
+    ['attention', true, attention.reason, 'filled', original.remoteId, '1']);
+  assert.deepEqual([h.binance.calls.place, h.bybit.calls.place], [1, 1]);
+  assertNoLeadCancel(h, jobId);
+}, { budgets: { unresolvedGraceMs: 2_000, cancelRetryMs: 1_000, hedgeAttempts: 1 } }));
+
 test('超过最长执行时间：撤销未成交挂单，任务失败', () => withHarness(async h => {
   bindAccounts(h.ex);
   const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00', timeoutMs: 30_000 }));
@@ -761,17 +863,31 @@ test('#7 未认领 attention 任务下的普通挂单从 unknown 核对为 open 
   assert.equal(opState(h, first.jobId, 0), 'canceled');
   h.ex.acknowledge(first.jobId, randomUUID(), SESSION);
 
-  // Acknowledged attention job: unknown -> open keeps resting without auto-cancel.
+  // A person takes over while the read that would allow automatic withdrawal is in flight.
   const second = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00' }));
   h.binance.inject({ operation: 'place', mode: 'lost-response' });
   h.binance.inject({ operation: 'query', mode: 'read-fail', times: 9 });
   for (let i = 0; i < 9 && h.ex.jobView(second.jobId).status !== 'attention'; i++) { await h.ex.tick(); h.advance(1_000); }
-  assert.equal(h.ex.jobView(second.jobId).status, 'attention');
-  h.ex.acknowledge(second.jobId, randomUUID(), SESSION);
+  const attention = h.ex.jobView(second.jobId);
+  assert.deepEqual([attention.status, attention.locked], ['attention', true]);
+  const clientOrderId = attention.legs[0].operation!.clientOrderId;
+  let handedOff = false;
+  const query = h.binance.query.bind(h.binance);
+  h.binance.query = async (binding, request, options) => {
+    const report = await query(binding, request, options);
+    if (report?.clientOrderId === clientOrderId && report.status === 'new' && !handedOff) {
+      h.ex.acknowledge(second.jobId, randomUUID(), SESSION);
+      handedOff = true;
+    }
+    return report;
+  };
   const cancelsBefore = h.binance.calls.cancel;
   for (let i = 0; i < 6; i++) { await h.ex.tick(); h.advance(500); }
-  assert.equal(opState(h, second.jobId, 0), 'open');
+  const acknowledged = h.ex.jobView(second.jobId);
+  assert.deepEqual([handedOff, acknowledged.locked, acknowledged.legs[0].operation?.state], [true, false, 'open']);
+  assert.equal(acknowledged.legs[0].operation?.remoteId, h.binance.orders.get(clientOrderId)?.remoteId);
   assert.equal(h.binance.calls.cancel, cancelsBefore);
+  assert.equal(acknowledged.events.some(event => event.type === 'cancel-sent'), false);
 }, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, unresolvedGraceMs: 1_000, cancelRetryMs: 1_000, cancelAttempts: 3 } }));
 
 test('#8 停服排水：stopSending 拒绝新确认与四腿确认，且停发新首腿但保留已成交首腿的对冲发送', () => withHarness(async h => {

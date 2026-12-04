@@ -255,7 +255,7 @@ export interface Operation {
   identityMismatchAt?: number | null;
   /** Strategy only: a person released a create without an answer, accepting that it may have executed; it stays unknown and is never adopted or resent. */
   releasedAt?: number | null;
-  /** Strategy only: stops tried for an adopted strategy while its job waits for a person, bounded by cancelAttempts. */
+  /** Withdrawal attempts while the job waits for a person, bounded by cancelAttempts. */
   manualStops?: number;
   manualStopAt?: number | null;
   /** Strategy only: the id the create's answer named, written before it is checked so a takeover mid-check still shows it to a person. */
@@ -1753,10 +1753,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     return job.action === 'open' ? add(leg.baseline, filled) : sub(leg.baseline, filled);
   }
 
+  const canCancel = (op: Operation): boolean => connectorFor(op.venue).capabilities.cancelable !== false;
   const cancelDue = (op: Operation): boolean => op.cancelSent < budgets.cancelAttempts && (op.cancelRequestedAt === null || now() - op.cancelRequestedAt >= budgets.cancelRetryMs);
   /** For a strategy this is a stop, which only proves the venue accepted it; the strategy is read again whatever the answer. */
   async function cancel(job: Job, op: Operation, reason?: string): Promise<void> {
-    if (!cancelDue(op) || op.identityMismatchAt != null) return;
+    if (!cancelDue(op) || op.identityMismatchAt != null || !canCancel(op)) return;
     const strategyId = isStrategy(op) ? op.remoteId : undefined;
     // Checked here too, so no caller can stop a strategy id that no read has shown to be this create's.
     if (strategyId === null || (strategyId !== undefined && op.identityVerifiedAt == null)) return;
@@ -1825,8 +1826,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (unresolved) {
       const reason = `${VENUE_NAMES[unresolved.venue]} 委托超过观察窗仍无法确认（${(unresolved.note ?? '无回报').slice(0, 120)}），不再发送；需人工核对`;
       // A lead order still resting would keep filling with nobody hedging: it is withdrawn before the job goes to a person.
-      if (!restingLeadOrder(job.id)) { write(() => finish(readJob(job.id), 'attention', reason)); return; }
-      holdLead(job.id, reason);
+      const resting = restingLeadOrder(job.id);
+      if (!resting) { write(() => finish(readJob(job.id), 'attention', reason)); return; }
+      holdLead(resting, reason);
     }
     job = readJob(job.id);
     const stop = stopRequested(job.id);
@@ -1834,7 +1836,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // After a takeover nothing new is sent, so resting orders are withdrawn instead of waiting for the deadline; so too when the hedge cannot go on.
     const withdraw = stop || pastDeadline || job.holdNewSends || !!job.leadWithdraw || !!job.peerHalt;
     for (const op of opsOf(job.id).filter(item => item.state === 'open')) {
-      if (!wantsStop(op, withdraw) || connectorFor(op.venue).capabilities.cancelable === false) continue;
+      if (!wantsStop(op, withdraw) || !canCancel(op)) continue;
       const latest = readJob(job.id);
       if (FINAL_JOB.has(latest.status)) return;
       await cancel(latest, op, withdraw ? undefined : '追价策略被交易所暂停，已停止；按实际成交对冲');
@@ -1842,10 +1844,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     job = readJob(job.id);
     const deviation = job.leadDeviation ?? null;
     if (FINAL_JOB.has(job.status)) return;
-    const uncancelable = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && connectorFor(item.venue).capabilities.cancelable === false
+    const uncancelable = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && !canCancel(item)
       && now() >= Math.max(item.sentAt ?? item.preparedAt, heldSince) + budgets.unresolvedGraceMs);
     if (uncancelable) {
-      write(() => finish(readJob(job.id), 'attention', `${VENUE_NAMES[uncancelable.venue]} 委托不支持撤单且超过 ${budgets.unresolvedGraceMs} 毫秒仍未确认终态；需人工核对`));
+      const reason = `${VENUE_NAMES[uncancelable.venue]} 委托不支持撤单且超过 ${budgets.unresolvedGraceMs} 毫秒仍未确认终态，需人工核对`;
+      write(() => finish(readJob(job.id), 'attention', job.leadWithdraw ? `${job.leadWithdraw}。${reason}` : reason));
       return;
     }
     // A chasing hedge's post whose cancels ran out waits while a lead order is still being withdrawn, so the job does not go to a
@@ -1853,7 +1856,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // (a cancel that is never sent does not count), after which the post goes to a person whatever the lead's state.
     const leadUnsettled = withdraw && opsOf(job.id).some(item => item.leg === 0 && !isStrategy(item) && !SETTLED.has(item.state));
     const leadWait = budgets.cancelAttempts * budgets.cancelRetryMs + budgets.unresolvedGraceMs;
-    const exhausted = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && item.cancelSent >= budgets.cancelAttempts && item.cancelRequestedAt !== null
+    const exhausted = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && canCancel(item) && item.cancelSent >= budgets.cancelAttempts && item.cancelRequestedAt !== null
       && now() - item.cancelRequestedAt >= (leadUnsettled && isPostedHedge(item) ? Math.max(budgets.cancelRetryMs, leadWait) : budgets.cancelRetryMs));
     if (exhausted) {
       const which = isPair(job) ? (exhausted.leg === 0 ? '首腿' : '对冲腿') : '';
@@ -1862,7 +1865,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return;
     }
     const notSentLimit = budgets.cancelAttempts * budgets.cancelRetryMs + budgets.unresolvedGraceMs;
-    const notSentStuck = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && item.cancelNotSentSince != null && now() >= Math.max(item.cancelNotSentSince, heldSince) + notSentLimit);
+    const notSentStuck = opsOf(job.id).find(item => item.state === 'open' && wantsStop(item, withdraw) && canCancel(item) && item.cancelNotSentSince != null
+      && now() >= Math.max(item.cancelNotSentSince, heldSince) + notSentLimit);
     if (notSentStuck) { write(() => finish(readJob(job.id), 'attention', `${withdrawnFor(job)}撤单连续未能发送超过 ${notSentLimit} 毫秒（${(notSentStuck.note ?? '').slice(0, 120)}），委托仍在挂单；需人工核对`)); return; }
     const lagging = opsOf(job.id).find(item => item.state === 'open' && item.childrenWaitSince != null && now() >= Math.max(item.childrenWaitSince, heldSince) + budgets.unresolvedGraceMs);
     if (lagging) { write(() => finish(readJob(job.id), 'attention', `${VENUE_NAMES[lagging.venue]} 追价策略已结束，但子单超过 ${budgets.unresolvedGraceMs} 毫秒仍未结清，成交量无法确认；需人工核对`)); return; }
@@ -1944,12 +1948,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     // Escalation while a lead order rests withdraws it first; the job goes to a person once it has settled.
     const escalate = async (reason: string): Promise<void> => {
-      if (resting) { holdLead(job.id, reason); await cancel(readJob(job.id), resting); return; }
+      if (resting) { holdLead(resting, reason); await cancel(readJob(job.id), resting); return; }
       write(() => finish(readJob(job.id), 'attention', reason));
     };
     if (postedHedge) {
       // A post whose cancels all went unconfirmed may still rest: the lead stops and a person checks it, rather than waiting for the deadline.
-      if (postedHedge.cancelSent >= budgets.cancelAttempts && postedHedge.cancelRequestedAt !== null && now() - postedHedge.cancelRequestedAt >= budgets.cancelRetryMs) {
+      if (canCancel(postedHedge) && postedHedge.cancelSent >= budgets.cancelAttempts && postedHedge.cancelRequestedAt !== null && now() - postedHedge.cancelRequestedAt >= budgets.cancelRetryMs) {
         await escalate(`对冲腿追价挂单撤单 ${postedHedge.cancelSent} 次仍未确认，委托可能仍在挂单；首腿敞口保留，需人工核对`);
         return;
       }
@@ -2010,7 +2014,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (job.hedgeChaseSince != null) write(() => { const current = readJob(job.id); current.hedgeChaseSince = null; saveJob(current); });
     if (resting) {
       // A refused hedge will not be sent again, so the lead must not fill any further.
-      if (refused && !withdraw) { holdLead(job.id, `对冲腿被交易所拒绝（${(hedges.at(-1)?.note ?? '').slice(0, 80)}）`); await cancel(readJob(job.id), resting); return; }
+      if (refused && !withdraw) { await escalate(`对冲腿被交易所拒绝（${(hedges.at(-1)?.note ?? '').slice(0, 80)}）`); return; }
       // A local chase follows the book; any other resting lead waits for its fills, the deadline or a stop.
       if (job.legs[0].orderType === 'local-chase' && !withdraw) await reprice(job, resting);
       return;
@@ -2078,9 +2082,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
   /** The job's lead order still resting at the venue (a strategy is handled by its own paths). */
   const restingLeadOrder = (jobId: string): Operation | undefined => legOps(jobId, 0).find(item => item.state === 'open' && !isStrategy(item));
-  /** Records why the lead is being withdrawn; the first reason stays. */
-  function holdLead(jobId: string, reason: string): void {
-    write(() => { const current = readJob(jobId); if (current.leadWithdraw) return; current.leadWithdraw = reason.slice(0, 240); current.reason = `${isPair(current) ? '正在撤销首腿挂单' : '正在撤销调平委托'}：${reason.slice(0, 160)}`; saveJob(current); });
+  /** Records why the resting lead needs to settle before the job can continue; the first reason stays. */
+  function holdLead(op: Operation, reason: string): void {
+    write(() => {
+      const current = readJob(op.jobId);
+      if (current.leadWithdraw) return;
+      current.leadWithdraw = reason.slice(0, 240);
+      const detail = reason.slice(0, 160);
+      current.reason = canCancel(op)
+        ? `${isPair(current) ? '正在撤销首腿挂单' : '正在撤销调平委托'}：${detail}`
+        : `${VENUE_NAMES[op.venue]} 委托不支持撤单，继续核对原委托。${detail}`;
+      saveJob(current);
+    });
   }
   /** Why the lead was being withdrawn, ahead of a reason that would otherwise hide it. */
   const withdrawnFor = (job: Job): string => job.leadWithdraw ? `${isPair(job) ? '撤首腿挂单' : '撤调平委托'}（${job.leadWithdraw.slice(0, 120)}）时：` : '';
@@ -2195,8 +2208,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const unknownOrder = opsOf(jobId).find(isUnverifiableOrder);
     if (!unknownOrder) return false;
     const reason = unverifiableOrderReason(unknownOrder);
-    if (restingLeadOrder(jobId)) {
-      holdLead(jobId, reason);
+    const resting = restingLeadOrder(jobId);
+    if (resting) {
+      holdLead(resting, reason);
       return false;
     }
     write(() => {
@@ -2327,8 +2341,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const latest = readOp(op.id);
         // Read again: a person may have acknowledged the job while the reconcile above was waiting on the venue.
         const shouldWithdraw = verifyWithdrawal ? verifiedOpen === true : latest.adoptedAt != null;
-        if (shouldWithdraw && readJob(op.jobId).acknowledgedAt == null && latest.state === 'open' && wantsStop(latest, true) && cancelDue(latest)
-          && (latest.manualStopAt == null || now() - latest.manualStopAt >= budgets.cancelRetryMs)) {
+        if (shouldWithdraw && readJob(op.jobId).acknowledgedAt == null && latest.state === 'open' && wantsStop(latest, true) && canCancel(latest)
+          && cancelDue(latest) && (latest.manualStopAt == null || now() - latest.manualStopAt >= budgets.cancelRetryMs)) {
           if ((latest.manualStops ?? 0) >= budgets.cancelAttempts) {
             const note = verifyWithdrawal ? `原委托已尝试撤销 ${latest.manualStops} 次，需人工核对` : strategyNote(latest);
             if (latest.note !== note) write(() => { const current = readOp(op.id); current.note = note; saveOp(current); });

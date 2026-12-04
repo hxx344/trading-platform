@@ -801,7 +801,8 @@ for (const enabled of [true, false]) {
     });
     const run = runExecutor({
       executor: harness.ex, store: harness.store, dir: harness.dir, port: 0, passes: [],
-      moduleHttp: modules.http, shell: modules.shell, background: modules.run, onStopping: modules.beginStop, startedMessage: '模块测试已启动',
+      // Node 24.15 node:test 的 #processRawBuffer 解析完 V8 帧后会直接按有符号 <<24 读后续文本第 3 字节，首字为中文时会得到负长度并抛反序列化错误；前缀保持 ASCII。
+      moduleHttp: modules.http, shell: modules.shell, background: modules.run, onStopping: modules.beginStop, startedMessage: 'executor-modules 模块测试已启动',
     });
     try {
       const link = await waitFor(() => {

@@ -78,14 +78,22 @@ export function readVariationalSessionFile(file: string, identity = variationalF
   const empty: Saved = { version: 1, revision: 0, token: '', updatedAt: null };
   const changed = { state: empty, problem: '保存的 Var token 文件正在变更，请稍后刷新。', retry: true as const };
   let descriptor: number | undefined;
+  let content: string;
   try {
     descriptor = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
     const metadata = fstatSync(descriptor, { bigint: true });
     if (stamp(metadata) !== identity) return changed;
     if (!metadata.isFile() || metadata.size > VARIATIONAL_SESSION_MAX_BYTES) return { state: empty, problem: '保存的 Var token 文件无效（不是普通文件或过大），已忽略；请重新保存 token。' };
     if (metadata.mode & 0o077n) return { state: empty, problem: '保存的 Var token 文件权限不是 600，已忽略；请重新保存 token。' };
-    const content = readFileSync(descriptor, 'utf8');
+    content = readFileSync(descriptor, 'utf8');
     if (variationalFileIdentity(file) !== identity) return changed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return identity ? changed : { state: empty, problem: '' };
+    return { state: empty, problem: '保存的 Var token 文件暂时无法读取，稍后会重试。', retry: true };
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+  try {
     const saved = JSON.parse(content) as Partial<Saved>;
     if (!saved || typeof saved !== 'object' || Array.isArray(saved) || saved.version !== 1 || !Number.isSafeInteger(saved.revision) || (saved.revision as number) < 1 || typeof saved.updatedAt !== 'string' || !Number.isFinite(Date.parse(saved.updatedAt))) throw new Error();
     variationalTokenExpiry(saved.token);
@@ -105,11 +113,8 @@ export function readVariationalSessionFile(file: string, identity = variationalF
       }),
       problem: '',
     };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return identity ? changed : { state: empty, problem: '' };
+  } catch {
     return { state: empty, problem: '保存的 Var token 文件无法读取或内容无效，已忽略；请重新保存 token。' };
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
@@ -252,6 +257,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     const wasDiskReady = diskReady;
     if (next.problem || !next.state.token) {
       diskReady = false;
+      if (!state.token) problem = next.problem;
       const reason = next.problem || 'Var token 文件已被删除，继续用内存中的 token。';
       if (reason !== refreshProblem) { refreshProblem = reason; log(`行情监控：${reason}`); }
       if (wasDiskReady || (wasRetrying && !retryRead)) accountChanged();

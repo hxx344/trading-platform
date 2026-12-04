@@ -99,6 +99,48 @@ test('Var 启动读盘遇到短时冲突后接回原文件，同钱包换证沿�
   }
 });
 
+for (const outcome of ['restored', 'invalid'] as const) {
+  test(`Var 暂时读盘失败期间保留登记，随后确认 ${outcome}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-var-start-io-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, VARIATIONAL_SESSION_FILE);
+    const now = Date.UTC(2026, 11, 4, 8, 0);
+    const address = '0x111122223333444455556666777788889999aaaa';
+    const token = fakeVariationalToken(now + 3_600_000, 'io-recovery', address);
+    await writeVariationalSessionFile(file, { version: 1, revision: 1, token, updatedAt: new Date(now).toISOString() });
+    usePrivateFileModeOnWindows(t, file);
+    const { openSync: open } = fs;
+    let interrupted = true;
+    const fileIO = t.mock.method(fs, 'openSync', (path: fs.PathLike, ...args: unknown[]) => {
+      if (path === file && interrupted) throw Object.assign(new Error('模拟文件描述符暂时耗尽'), { code: 'EMFILE' });
+      return Reflect.apply(open, fs, [path, ...args]);
+    });
+    syncBuiltinESMExports();
+    const session = createVariationalSession({
+      dir, now: () => now, initialBinding: { address, credentialVersion: 8 },
+      fetcher: async () => assert.fail('本地读取无需请求交易所'), log: () => {},
+    });
+    try {
+      assert.deepEqual(session.accountTarget(), { action: 'wait' });
+      assert.equal(session.tradingCredentials(), null);
+      assert.match(session.view().error, /稍后会重试/);
+      interrupted = false;
+      if (outcome === 'restored') {
+        assert.deepEqual(session.accountTarget(), { action: 'register', address, credentialVersion: 8 });
+        assert.equal(session.tradingCredentials()?.token, token);
+      } else {
+        writeFileSync(file, 'invalid');
+        assert.deepEqual(session.accountTarget(), { action: 'unregister' });
+        assert.match(session.view().error, /内容无效/);
+      }
+    } finally {
+      session.stop();
+      fileIO.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
 test('Var 导回明确拒绝的同一交易凭据时，即使元数据不同仍保持拒绝', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-var-reimport-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -141,7 +141,7 @@ interface FeedSlot {
   subscriptions: Map<string, SubscriptionRequest>;
   confirmDeadlineMono: number;
   retiredSymbols: Set<string>;
-  quoteGaps: Map<string, { afterProbe: number; sourceFloor?: number }>;
+  quoteGaps: Map<string, { afterProbe: number; sourceFloor?: number; blockedAtMono?: number }>;
   listRequest: { id: number | null; deadlineMono: number } | null;
 }
 
@@ -300,6 +300,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let lastClockProbeMono = -Infinity;
   let clockProbeId = 0;
   let clockEvidence: { id: number; serverTime: number } | null = null;
+  let lastGapRecoveryMono = -Infinity;
 
   const streamParam = (symbol: string) => `${symbol.toLowerCase()}@bookTicker`;
   const connectedCount = (): number => slots.reduce((acc, s) => acc + (s.connected ? 1 : 0), 0);
@@ -629,8 +630,9 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const exchangeAt = tMatch ?? tEvent;
       const gap = slot.quoteGaps.get(sym);
       if (gap) {
+        gap.blockedAtMono ??= mono;
         if (gap.sourceFloor === undefined && clockEvidence && clockEvidence.id > gap.afterProbe) gap.sourceFloor = clockEvidence.serverTime;
-        if (gap.sourceFloor === undefined || exchangeAt === null || exchangeAt <= gap.sourceFloor) return;
+        if (gap.sourceFloor === undefined || tMatch === null || tMatch <= gap.sourceFloor) return;
       }
       const updateId = positiveInt(data.u);
       const prevId = lastUpdateId.get(sym);
@@ -643,6 +645,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
       if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
       if (updateId !== null) lastUpdateId.set(sym, updateId);
+      if (gap) gap.blockedAtMono = undefined;
 
       const top: TimedTopQuote = { bid, ask, at };
       let rawLag: number | null = null;
@@ -752,7 +755,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     return inFlightCatalog;
   }
 
-  /** 读一次 Binance 服务器时间，估计两边时钟的偏差；只用于观测，失败不影响行情与发单。 */
+  /** 估计时钟偏差，也帮助仍开放的连接识别断档后的报价。 */
   async function probeClock(): Promise<void> {
     if (clockInFlight || closed || stopSignal.aborted) return;
     clockInFlight = true;
@@ -822,6 +825,21 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
   }
 
+  function recoverBlockedQuote(tNow: number, mono: number): void {
+    // Let one replacement connect before touching another slot. A quiet market has no blocked tick.
+    if (mono - lastGapRecoveryMono < CONNECT_TIMEOUT_MS + BASE_BACKOFF_MS) return;
+    for (const slot of slots) {
+      if (!slot.connected) continue;
+      for (const [sym, gap] of slot.quoteGaps) {
+        if (gap.blockedAtMono === undefined || mono < gap.blockedAtMono + CLOCK_TIMEOUT_MS) continue;
+        if (!slot.subscriptions.has(sym) || currentTop(sym, tNow) !== null) continue;
+        lastGapRecoveryMono = mono;
+        reconnectSlot(slot, 'Binance 断档报价尚未通过时刻核对', true);
+        return;
+      }
+    }
+  }
+
   function tick(): void {
     if (closed || stopSignal.aborted) return;
     const tNow = now();
@@ -846,6 +864,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         }
       }
     }
+    recoverBlockedQuote(tNow, mono);
     const needsGapClock = slots.some(slot => [...slot.quoteGaps.values()].some(gap => gap.afterProbe >= clockProbeId));
     if (connectedCount() > 0 && (needsGapClock || mono - lastClockProbeMono >= SCALP_LEAD_CLOCK_PROBE_MS)) void probeClock();
     syncSockets();

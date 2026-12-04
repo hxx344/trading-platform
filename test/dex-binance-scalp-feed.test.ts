@@ -48,12 +48,15 @@ const mkMarket = (symbol: string, id: number): MarketSpec => ({
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 15));
 
-async function subscriptionFixture(t: TestContext, symbols = ['NVDA'], connections = 3) {
+async function subscriptionFixture(t: TestContext, symbols = ['NVDA'], connections = 3, timeAvailable = true) {
   let clock = Date.parse('2026-12-04T12:00:00Z');
   const sockets: { index: number; socket: FakeSocket }[] = [];
   const feed = createBinanceScalpFeed({
     fetchImpl: async url => {
-      if (String(url) === BINANCE_FAPI_TIME) return Response.json({ serverTime: clock });
+      if (String(url) === BINANCE_FAPI_TIME) {
+        if (!timeAvailable) throw new Error('模拟时间接口暂不可用');
+        return Response.json({ serverTime: clock });
+      }
       assert.equal(String(url), BINANCE_FAPI_EXCHANGE_INFO);
       return Response.json({
         symbols: symbols.map(baseAsset => ({
@@ -568,10 +571,43 @@ test('幸存槽位用断档后采样的交易所时间拒绝旧包，恢复分�
   assert.equal(feed.top('NVDAUSDT'), null, '清单和同连接退订再订不能证明先前的高更新号属于新行情');
 
   advance(1);
-  standby.push({ ...ticker, u: 103, T: now() });
+  standby.push({ ...ticker, u: 103, E: now() });
+  assert.equal(feed.top('NVDAUSDT'), null, '网关推送时间不能证明撮合发生在断档之后');
+  standby.push({ ...ticker, u: 104, T: now() });
   assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
   assert.equal(feed.topAt('NVDAUSDT', lostAt + 1), null);
   assert.deepEqual(feed.topAt('NVDAUSDT', now()), { bid: 180.1, ask: 180.12, at: now() });
+});
+
+test('时间接口持续不可用时逐路轮换旧连接，独立恢复断档行情', async t => {
+  const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA'], 3, false);
+  const [first, standby, other] = sockets.map(({ socket }) => socket);
+  const ticker = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
+  advance(45_000);
+  first.push({ ...ticker, u: 100 });
+  first.push({ result: [], id: latestRequestId(first, 'LIST_SUBSCRIPTIONS') });
+  for (const socket of [standby, other]) {
+    socket.push({ result: ['nvdausdt@bookTicker'], id: latestRequestId(socket, 'LIST_SUBSCRIPTIONS') });
+    socket.push({ ...ticker, u: 101, T: now() });
+  }
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.match(feed.status().lag.clockError ?? '', /时间探测失败/);
+  advance(4_999);
+  assert.equal(standby.readyState, 1);
+  assert.equal(feed.top('NVDAUSDT'), null);
+  assert.equal(sockets[3]?.index, 0, '第一路重连仍未建立');
+  advance(1);
+  assert.equal(standby.readyState, 3);
+  assert.equal(other.readyState, 1, '保留另一路直至重连有机会建立');
+  advance(1_000);
+  const replacement = sockets[4]!;
+  assert.equal(replacement.index, 1);
+  replacement.socket.open();
+  standby.push({ ...ticker, u: 102, T: now() });
+  assert.equal(feed.top('NVDAUSDT'), null);
+  replacement.socket.push({ ...ticker, u: 103, T: now() });
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  assert.equal(other.readyState, 1);
 });
 
 test('频繁改订与无关标的活跃时，清单核对的原截止时间仍然生效', async t => {
@@ -589,6 +625,18 @@ test('频繁改订与无关标的活跃时，清单核对的原截止时间仍�
   assert.equal(feed.status().connections, 1);
   advance(5_000);
   assert.equal(feed.status().connections, 0);
+  assert.match(feed.status().lastError ?? '', /清单核对超时/);
+});
+
+test('订阅已确认时，迟到的完整清单仍触发清单超时', async t => {
+  const { feed, sockets, advance } = await subscriptionFixture(t, ['NVDA'], 1);
+  const { socket } = sockets[0]!;
+  socket.push({ result: null, id: latestRequestId(socket, 'SUBSCRIBE') });
+  advance(45_000);
+  const id = latestRequestId(socket, 'LIST_SUBSCRIPTIONS');
+  advance(45_000, false);
+  socket.push({ result: ['nvdausdt@bookTicker'], id });
+  assert.equal(feed.status().subscribedCount, 0);
   assert.match(feed.status().lastError ?? '', /清单核对超时/);
 });
 

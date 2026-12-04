@@ -773,11 +773,12 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   const hlSockets: FakeSocket[] = [];
   class FakeSocket implements SocketLike {
     readyState = 1;
+    sent: Record<string, unknown>[] = [];
     onopen: ((event: unknown) => void) | null = null;
     onmessage: ((event: { data: unknown }) => void) | null = null;
     onclose: ((event: unknown) => void) | null = null;
     onerror: ((event: unknown) => void) | null = null;
-    send() {}
+    send(data: string) { this.sent.push(JSON.parse(data) as Record<string, unknown>); }
     close() { this.readyState = 3; }
   }
   const fetchMock: typeof fetch = async (url, init) => {
@@ -879,9 +880,9 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   assert.equal(viewRes.status, 200);
   const scalpBody = viewRes.body as {
     config: { on: boolean }; presets: unknown[];
-    leadFeed: { catalogOkAt: number | null; targetCount: number };
+    leadFeed: { catalogOkAt: number | null; targetCount: number; subscribedCount: number; connected: boolean; connections?: number; targetConnections?: number };
     account: { configured: boolean; sameAsMain: boolean; isNonUnified: boolean; accountMode: string | null };
-    candidates: { pairKey: string; lead: { venue: string; symbol: string } }[];
+    candidates: { pairKey: string; lead: { venue: string; symbol: string; stale: boolean; subscribed?: boolean } }[];
     venueNames: Record<string, string>;
   };
   assert.equal(scalpBody.presets.length, 5);
@@ -899,18 +900,33 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   assert.equal(statBody.trades[0]!.orders[0]!.sendToMatchMs, -2000);
   assert.equal(Object.keys(viewRes.body as object).at(-1), 'trades', '成交明细排在应答最后');
   assert.ok(scalpBody.leadFeed.catalogOkAt !== null);
+  assert.equal(binanceSockets.length, 0, '总开关关且无持仓时不打开 Binance WS');
+  assert.equal(scalpBody.leadFeed.subscribedCount, 0);
+  assert.equal(scalpBody.leadFeed.targetConnections, 0);
+  assert.equal(scalpBody.leadFeed.connected, false);
   assert.equal(scalpBody.account.configured, true);
   assert.equal(scalpBody.account.sameAsMain, false);
   assert.equal(scalpBody.account.isNonUnified, true);
   assert.equal(scalpBody.venueNames.binance, 'Binance 美股永续');
-  assert.ok(scalpBody.candidates.some(c => c.pairKey === 'binance:NVDAUSDT|entropy:NVDA' && c.lead.venue === 'binance'));
+  assert.ok(scalpBody.candidates.some(c => c.pairKey === 'binance:NVDAUSDT|entropy:NVDA' && c.lead.venue === 'binance' && c.lead.subscribed === false && c.lead.stale === false));
 
-  // 3. 启用剥头皮 binance:NVDAUSDT|entropy:NVDA -> 200
+  // 3. 启用剥头皮 binance:NVDAUSDT|entropy:NVDA -> 200，立即建立 3 路竞速 WS 订阅 NVDAUSDT
   const cfg = await routePage(views, { method: 'POST', path: 'scalp/config', query: [], body: {
     on: true,
     pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 } },
   } }, () => {});
   assert.equal(cfg.status, 200);
+  assert.equal(binanceSockets.length, 3, '启用实盘配对后建立 3 路并行竞速连接');
+  for (const ws of binanceSockets) ws.onopen?.({});
+  const activeScalp = (await routePage(views, { method: 'GET', path: 'scalp', query: [], body: null }, () => {})).body as typeof scalpBody;
+  assert.equal(activeScalp.leadFeed.connected, true);
+  assert.equal(activeScalp.leadFeed.connections, 3);
+  assert.equal(activeScalp.leadFeed.targetConnections, 3);
+  assert.equal(activeScalp.leadFeed.subscribedCount, 1);
+  assert.equal(activeScalp.candidates[0]!.lead.subscribed, true);
+  for (const ws of binanceSockets) {
+    assert.deepEqual(ws.sent, [{ method: 'SUBSCRIBE', params: ['nvdausdt@bookTicker'], id: ws.sent[0]!.id }]);
+  }
 
   // 4. 账户隔离后：主 Entropy 账户的双腿实盘 / 自适应套利 / 测速 与 entropy_scalp 同标的不再互斥！
   const liveOk = await routePage(views, { method: 'POST', path: 'live/settings', query: [], body: {
@@ -949,6 +965,18 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   await vlTool.run({ view: 'scalp' }, Object.assign(async (p: string) => { mcpPath = p; return viewRes.body; }, { source: { origin: 'http://127.0.0.1:1' } as never }), null);
   assert.equal(mcpPath, '/api/varlighter/scalp');
 
+  // 6b. 关掉剥头皮总开关后（且无持仓），3 路 Binance WS 自动断开
+  const cfgOff = await routePage(views, { method: 'POST', path: 'scalp/config', query: [], body: {
+    on: false,
+    pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 } },
+  } }, () => {});
+  assert.equal(cfgOff.status, 200);
+  assert.ok(binanceSockets.every(ws => ws.readyState === 3), '关闭总开关且无持仓后关闭全部 Binance WS');
+  const offScalp = (await routePage(views, { method: 'GET', path: 'scalp', query: [], body: null }, () => {})).body as typeof scalpBody;
+  assert.equal(offScalp.leadFeed.connected, false);
+  assert.equal(offScalp.leadFeed.targetConnections, 0);
+  assert.equal(offScalp.leadFeed.subscribedCount, 0);
+
   // 7. 存在活跃 entropy_scalp 持仓时，仅拦截更换/移除 entropy_scalp，不拦截主 entropy！
   const posDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-lock2-'));
   const posStore = openVarLighterStore(path.join(posDir, 's.sqlite'));
@@ -980,6 +1008,76 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   const remMain200 = await routePage(views2, { method: 'POST', path: 'live/keys/remove', query: [], body: { venue: 'entropy' } }, () => {});
   assert.equal(remMain200.status, 200, 'entropy_scalp 持仓不阻断移除主 entropy 凭据');
   assert.equal((await routePage(views2, { method: 'POST', path: 'scalp/close', query: [], body: { id: 'active-nvda-1' } }, () => {})).status, 200);
+
+  // 8. 存在活跃持仓时关闭总开关（或清空启用配对）：引擎仍保持 3 路 Binance WS 订阅，平仓结清后自动全部断开
+  const holdDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-hold-ws-'));
+  const holdStore = openVarLighterStore(path.join(holdDir, 'h.sqlite'));
+  holdStore.setState(SCALP_LIVE_CONFIG_KEY, {
+    on: true,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: { 'binance:NVDAUSDT|entropy:NVDA': { enabled: true, ...SCALP_PRESET_MAP.get('nvda_conservative_rev')!.params } },
+  }, T0);
+  holdStore.setState(SCALP_LIVE_ACTIVE_KEY, [{
+    id: 'hold-ws-nvda-1', pairKey: 'binance:NVDAUSDT|entropy:NVDA', symbol: 'NVDA', leadVenue: 'binance', leadSymbol: 'NVDAUSDT', leadMarketId: null,
+    entropySymbol: 'io:NVDA', entropyCode: 'NVDA', entropyMarketId: 0, accountHash: accountHashOf('entropy_scalp', ALL_KEYS)!,
+    market: makeMarket('NVDA', 0), side: 'buy', state: 'open', openedAt: T0, updatedAt: T0, qty: 2, entryQuote: 360,
+    exitQty: 0, exitQuote: 0, feesUsd: 0.01, estimated: false,
+    plan: { notionalUsd: 360, limitBps: 2, maxHoldSec: 300, exit: 'flip', exitBps: 8, followShare: 0.5, windowMs: 1000, feeBps: 0.2, closeSlippageBps: 30, cooldownSec: 5, presetId: 'nvda_conservative_rev' },
+    pending: null, tries: 0, retryAt: 0, closeReason: null, closeSignalAt: null, note: '', orders: [],
+  } satisfies ScalpLivePosition], T0);
+  const holdBinanceSockets: FakeSocket[] = [];
+  const holdHlSockets: FakeSocket[] = [];
+  const engHold = createVarLighterEngine({
+    store: holdStore, now: () => T0, fetchImpl: fetchMock,
+    connect: url => {
+      const ws = new FakeSocket();
+      if (url.includes('binance.com')) holdBinanceSockets.push(ws);
+      else if (url.includes('hyperliquid.xyz')) holdHlSockets.push(ws);
+      return ws;
+    },
+    liveKeys: {
+      read: () => ({ keys: ALL_KEYS, problem: null }),
+      view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: true }),
+      accounts: () => ({ entropy: { address: ENTROPY_ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } }),
+      set: () => {}, remove: () => {},
+    },
+    signerProblem: () => null,
+    traders: () => ({
+      async place(order) { return { kind: 'done', filledQty: order.qty, avgPrice: 180, note: 'mock', confirmAt: T0, confirmSource: 'sync' }; },
+      async resolve() { return { kind: 'absent', reason: 'mock' }; },
+    }),
+    accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } }, problem: null }),
+  });
+  t.after(() => { engHold.close(); rmSync(holdDir, { recursive: true, force: true }); });
+  await engHold.refreshCatalog(new AbortController().signal, 'entropy');
+  engHold.startStreams();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const holdHlWs = holdHlSockets.at(-1);
+  if (holdHlWs) {
+    holdHlWs.onopen?.({});
+    holdHlWs.onmessage?.({ data: JSON.stringify({ channel: 'bbo', data: { coin: 'io:NVDA', time: T0, bbo: [{ px: '179.95', sz: '10', n: 1 }, { px: '180.05', sz: '10', n: 1 }] } }) });
+  }
+  assert.equal(holdBinanceSockets.length, 3);
+  for (const ws of holdBinanceSockets) ws.onopen?.({});
+
+  const viewsHold = varLighterViews({ engine: engHold, error: null });
+  const disableRes = await routePage(viewsHold, { method: 'POST', path: 'scalp/config', query: [], body: { on: false, pairs: {} } }, () => {});
+  assert.equal(disableRes.status, 200);
+  const duringHold = (await routePage(viewsHold, { method: 'GET', path: 'scalp', query: [], body: null }, () => {})).body as typeof scalpBody;
+  assert.equal(duringHold.leadFeed.connected, true, '持仓期间关总开关不能断开对应 Binance WS');
+  assert.equal(duringHold.leadFeed.targetConnections, 3);
+  assert.equal(duringHold.leadFeed.subscribedCount, 1);
+  assert.ok(holdBinanceSockets.every(ws => ws.readyState === 1));
+
+  const closeHoldRes = await routePage(viewsHold, { method: 'POST', path: 'scalp/close', query: [], body: { id: 'hold-ws-nvda-1' } }, () => {});
+  assert.equal(closeHoldRes.status, 200);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const afterClose = (await routePage(viewsHold, { method: 'GET', path: 'scalp', query: [], body: null }, () => {})).body as typeof scalpBody;
+  assert.equal(afterClose.leadFeed.connected, false, '持仓平仓结清后自动断开全部 Binance WS');
+  assert.equal(afterClose.leadFeed.targetConnections, 0);
+  assert.equal(afterClose.leadFeed.subscribedCount, 0);
+  assert.ok(holdBinanceSockets.every(ws => ws.readyState === 3));
 });
 
 test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主地址同址拦、beforeSend 行情失真 fail-closed、缺目录关开关、noFetch 零请求', async t => {

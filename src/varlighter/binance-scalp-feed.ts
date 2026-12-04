@@ -1,12 +1,13 @@
-// 剥头皮专用 Binance 美股 U 本位永续行情源（docs/dexspread.md 第 49 节）：
+// 剥头皮专用 Binance 美股 U 本位永续行情源（docs/dexspread.md 第 49、55、56 节）：
 // - 严格只收 Binance `fapi/v1/exchangeInfo` 中状态 TRADING、contractType === 'TRADIFI_PERPETUAL'、
 //   underlyingType === 'EQUITY' 且计价与保证金同为 USDT/USDC（优先 USDT）的美股永续合约；
-// - 单连接复用 `wss://fstream.binance.com/public/ws` 的 `<symbol>@bookTicker`（45s LIST_SUBSCRIPTIONS 保活、90s 静默重连）；
-// - 维护有界 120s 历史与断档区间分段，供剥头皮实时评估、候选视图及逐笔录制共享；始终使用 anySignal（L206）。
+// - 仅对当前实盘活跃标的（持仓中或总开关开且已启用）维持多路并行 `wss://fstream.binance.com/public/ws` `<symbol>@bookTicker`，按 `u` 竞速去重（45s LIST_SUBSCRIPTIONS 保活、90s 静默重连）；
+// - 维护有界 120s 历史与断档区间分段，并记录撮合→网关（E−T）与网关→本机（本机−E）延时拆分；始终使用 anySignal（L206）。
 import { anySignal } from '../any-signal.mjs';
-import { CONNECT_TIMEOUT_MS, TOP_MAX_AGE_MS, readJson, type Connect, type FetchLike, type SocketLike } from './feeds.ts';
+import { CONNECT_TIMEOUT_MS, TOP_MAX_AGE_MS, readJson, type FetchLike } from './feeds.ts';
 import { createLatencyWindow, type LatencyDist } from './latency-window.ts';
 import { BINANCE_FAPI_EXCHANGE_INFO, BINANCE_FSTREAM_WS, parseBinanceExchangeInfo } from './lead.ts';
+import type { LowLatencySocket } from './low-latency-ws.ts';
 import { KNOWN_KINDS, type MarketSpec } from './model.ts';
 import type { TopQuote } from './recorder.ts';
 import type { LeadRefCatalogEntry } from './views.ts';
@@ -14,6 +15,7 @@ import type { LeadRefCatalogEntry } from './views.ts';
 export const SCALP_LEAD_CATALOG_TTL_MS = 10 * 60_000;
 export const SCALP_LEAD_CATALOG_RETRY_MS = 30_000;
 export const SCALP_LEAD_TOP_MAX_AGE_MS = TOP_MAX_AGE_MS;
+export const SCALP_LEAD_RACE_CONNECTIONS = 3;
 const CATALOG_TIMEOUT_MS = 10_000;
 const CATALOG_MAX_BYTES = 8 * 1024 * 1024;
 const KEEPALIVE_MS = 45_000;
@@ -24,6 +26,7 @@ const STREAM_GAP_MS = 5_000;
 const LIVE_SLACK_MS = 1_000;
 const BASE_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
+const IP_CACHE_TTL_MS = 5 * 60_000;
 export const BINANCE_FAPI_TIME = 'https://fapi.binance.com/fapi/v1/time';
 export const SCALP_LEAD_LAG_WINDOW_MS = 5 * 60_000;
 const LAG_SAMPLES = 4096;
@@ -48,10 +51,14 @@ export interface TimedTopQuote extends TopQuote {
   at: number;
 }
 
+export type ScalpFeedConnect = (url: string, meta?: { slotIndex: number; ip?: string }) => LowLatencySocket;
+
 /**
- * Binance 行情到达延迟（docs/dexspread.md 第 55 节）：rawMs 是本机接收时刻减消息里的交易所时刻（撮合时刻 T，没有就用事件时刻 E），
- * 含两边时钟的偏差；clock.offsetMs 是 Binance 时钟减本机时钟（取最近几次探测里往返最短的一次，误差不超过 rttMs 的一半），
- * adjustedMs = rawMs + offsetMs 是扣掉时钟偏差后的到达延迟。探测不到时钟时 clock、adjustedMs 为 null。
+ * Binance 行情到达延迟（docs/dexspread.md 第 55、56 节）：
+ * - rawMs 是本机接收时刻减撮合时刻 T（没有 T 用事件时刻 E），含两边时钟偏差；
+ * - exchangeQueueMs 是 E − T（Binance 内部撮合到推送排队耗时，同一交易所时钟、不受时钟差影响）；
+ * - wireRawMs 是本机接收时刻减事件时刻 E（含时钟差），wireAdjustedMs 是扣掉 clock.offsetMs 后的网络与本机接收耗时；
+ * - adjustedMs = rawMs + clock.offsetMs 是扣掉时钟偏差后的总到达延迟。
  */
 export interface BinanceScalpFeedLag {
   windowMs: number;
@@ -59,6 +66,9 @@ export interface BinanceScalpFeedLag {
   clock: { offsetMs: number; rttMs: number; at: number } | null;
   clockError: string | null;
   adjustedMs: { p50: number; p90: number } | null;
+  exchangeQueueMs?: LatencyDist;
+  wireRawMs?: LatencyDist;
+  wireAdjustedMs?: { p50: number; p90: number } | null;
 }
 
 export interface BinanceScalpFeedStatus {
@@ -71,12 +81,18 @@ export interface BinanceScalpFeedStatus {
   lastError: string | null;
   targetCount: number;
   subscribedCount: number;
+  connections?: number;
+  targetConnections?: number;
+  dedupDropped?: number;
+  transport?: 'direct' | 'native';
   lag: BinanceScalpFeedLag;
 }
 
 export interface BinanceScalpFeedOptions {
   fetchImpl: FetchLike;
-  connect: Connect;
+  connect: ScalpFeedConnect;
+  connections?: number;
+  resolveIps?: (host: string) => Promise<string[]>;
   now: () => number;
   monoNow?: () => number;
   stopSignal: AbortSignal;
@@ -94,12 +110,31 @@ interface StreamSegment {
   noMerge?: boolean;
 }
 
+interface FeedSlot {
+  readonly index: number;
+  socket: LowLatencySocket | null;
+  connected: boolean;
+  lowLatency: boolean;
+  connectingMono: number | null;
+  lastMessageMono: number | null;
+  lastKeepaliveMono: number;
+  attempt: number;
+  retryAtMono: number;
+  subscribed: Set<string>;
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const positive = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
   if (typeof value !== 'string' || value.length > 40 || value.trim() === '') return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+};
+const positiveInt = (value: unknown): number | null => {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value !== 'string' || value.length > 20 || value.trim() === '') return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 };
 const cleanTickerKey = (symbol: string): string => symbol.toUpperCase().replace(/[._-]/g, '');
 const cleanText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
@@ -182,6 +217,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   const exchangeInfoUrl = options.exchangeInfoUrl ?? BINANCE_FAPI_EXCHANGE_INFO;
   const wsUrl = options.wsUrl ?? BINANCE_FSTREAM_WS;
   const timeUrl = options.timeUrl ?? BINANCE_FAPI_TIME;
+  const rawConn = options.connections ?? 1;
+  const connectionCount = Number.isFinite(rawConn) ? Math.max(1, Math.min(4, Math.trunc(rawConn))) : 1;
 
   let started = false;
   let closed = false;
@@ -196,51 +233,110 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let currentTargets: ScalpTarget[] = [];
   let byPair = new Map<string, ScalpTarget>();
   let pairsByBinance = new Map<string, ScalpTarget[]>();
+  let activePairFilter: Set<string> | null = null;
+  let heldFallbackSymbols = new Set<string>();
 
-  let socket: SocketLike | null = null;
-  let connected = false;
-  let connectingMono: number | null = null;
+  const slots: FeedSlot[] = Array.from({ length: connectionCount }, (_, index) => ({
+    index,
+    socket: null,
+    connected: false,
+    lowLatency: false,
+    connectingMono: null,
+    lastMessageMono: null,
+    lastKeepaliveMono: 0,
+    attempt: 0,
+    retryAtMono: -Infinity,
+    subscribed: new Set<string>(),
+  }));
   let lastMessageAt: number | null = null;
-  let lastMessageMono: number | null = null;
-  let lastKeepaliveMono = 0;
   let reconnects = 0;
-  let attempt = 0;
-  let retryAtMono = -Infinity;
   let lastError: string | null = null;
   let reqId = 0;
-  let subscribed = new Set<string>();
+  let dedupDropped = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
 
+  let resolvedIps: string[] = [];
+  let resolvedIpsMono = -Infinity;
+  let resolvingIps = false;
+
   const latestTops = new Map<string, TimedTopQuote>();
+  const lastUpdateId = new Map<string, number>();
   const history = new Map<string, TimedTopQuote[]>();
   const symbolSegments = new Map<string, StreamSegment[]>();
 
   const lagWindow = createLatencyWindow(SCALP_LEAD_LAG_WINDOW_MS, LAG_SAMPLES);
+  const exchangeQueueWindow = createLatencyWindow(SCALP_LEAD_LAG_WINDOW_MS, LAG_SAMPLES);
+  const wireLagWindow = createLatencyWindow(SCALP_LEAD_LAG_WINDOW_MS, LAG_SAMPLES);
   const clockProbes: { offsetMs: number; rttMs: number; at: number }[] = [];
   let clockError: string | null = null;
   let clockInFlight = false;
   let lastClockProbeMono = -Infinity;
 
   const streamParam = (symbol: string) => `${symbol.toLowerCase()}@bookTicker`;
-  const wantedSymbols = (): string[] => [...new Set(currentTargets.map(t => t.binanceSymbol))].sort();
+  const connectedCount = (): number => slots.reduce((acc, s) => acc + (s.connected ? 1 : 0), 0);
 
-  function safeSend(payload: unknown): boolean {
-    if (!socket || socket.readyState !== 1) return false;
+  function subscribedSymbolsSet(): Set<string> {
+    const out = new Set<string>();
+    for (const slot of slots) {
+      if (!slot.connected) continue;
+      for (const sym of slot.subscribed) out.add(sym);
+    }
+    return out;
+  }
+
+  function wantedSymbols(): string[] {
+    if (activePairFilter === null) {
+      return [...new Set(currentTargets.map(t => t.binanceSymbol))].sort();
+    }
+    const syms = new Set<string>();
+    for (const target of currentTargets) {
+      if (activePairFilter.has(target.pairKey)) syms.add(target.binanceSymbol);
+    }
+    for (const extra of heldFallbackSymbols) {
+      const normalized = extra.trim().toUpperCase();
+      if (normalized) syms.add(normalized);
+    }
+    return [...syms].sort();
+  }
+
+  function refreshIpsIfNeeded(): void {
+    if (!options.resolveIps || closed || stopSignal.aborted) return;
+    const mono = monoNow();
+    if (resolvingIps) return;
+    if (resolvedIps.length > 0 && mono - resolvedIpsMono < IP_CACHE_TTL_MS) return;
+    if (resolvedIps.length === 0 && resolvedIpsMono > -Infinity && mono - resolvedIpsMono < SCALP_LEAD_CATALOG_RETRY_MS) return;
+    let host = '';
+    try { host = new URL(wsUrl).hostname; } catch { return; }
+    if (!host) return;
+    resolvingIps = true;
+    void options.resolveIps(host).then(ips => {
+      if (closed || stopSignal.aborted) return;
+      resolvedIps = [...new Set(ips.filter(ip => typeof ip === 'string' && ip.trim() !== ''))];
+      resolvedIpsMono = monoNow();
+    }).catch(() => {
+      if (!closed && !stopSignal.aborted) resolvedIpsMono = monoNow();
+    }).finally(() => {
+      resolvingIps = false;
+    });
+  }
+
+  function safeSend(slot: FeedSlot, payload: unknown): boolean {
+    if (!slot.socket || slot.socket.readyState !== 1) return false;
     try {
-      socket.send(JSON.stringify(payload));
+      slot.socket.send(JSON.stringify(payload));
       return true;
     } catch (error) {
       reconnects++;
-      dropSocket(`发送失败：${cleanText(error)}`, true);
+      dropSlot(slot, `发送失败：${cleanText(error)}`, true);
       return false;
     }
   }
 
-  function sendChunks(method: 'SUBSCRIBE' | 'UNSUBSCRIBE', symbols: readonly string[]): boolean {
-    if (!socket || socket.readyState !== 1 || !symbols.length) return false;
+  function sendChunks(slot: FeedSlot, method: 'SUBSCRIBE' | 'UNSUBSCRIBE', symbols: readonly string[]): boolean {
+    if (!slot.socket || slot.socket.readyState !== 1 || !symbols.length) return false;
     for (let i = 0; i < symbols.length; i += SUBSCRIBE_CHUNK) {
       const chunk = symbols.slice(i, i + SUBSCRIBE_CHUNK).map(streamParam);
-      if (!safeSend({ method, params: chunk, id: ++reqId })) return false;
+      if (!safeSend(slot, { method, params: chunk, id: ++reqId })) return false;
     }
     return true;
   }
@@ -267,14 +363,14 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
   }
 
-  function dropSocket(reason: string | null, scheduleRetry: boolean): void {
-    const prev = socket;
-    socket = null;
-    connected = false;
-    connectingMono = null;
-    subscribed = new Set<string>();
-    closeOpenSegments(now());
-    latestTops.clear();
+  function dropSlot(slot: FeedSlot, reason: string | null, scheduleRetry: boolean): void {
+    const prev = slot.socket;
+    const wasConnected = slot.connected;
+    slot.socket = null;
+    slot.connected = false;
+    slot.lowLatency = false;
+    slot.connectingMono = null;
+    slot.subscribed = new Set<string>();
     if (reason !== null) lastError = reason;
     if (prev) {
       prev.onopen = null;
@@ -283,75 +379,100 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       prev.onclose = null;
       try { prev.close(); } catch { /* 已关闭 */ }
     }
+    if (wasConnected && connectedCount() === 0) {
+      closeOpenSegments(now());
+      latestTops.clear();
+      lastUpdateId.clear();
+    }
     if (scheduleRetry && !closed && !stopSignal.aborted && wantedSymbols().length > 0) {
-      const delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(attempt, 5));
-      attempt++;
-      retryAtMono = monoNow() + delay;
+      const delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(slot.attempt, 5));
+      slot.attempt++;
+      slot.retryAtMono = monoNow() + delay;
     }
   }
 
-  function syncSocket(): void {
+  function syncSockets(): void {
     if (closed || stopSignal.aborted || !started) return;
+    refreshIpsIfNeeded();
     const wanted = wantedSymbols();
     if (!wanted.length) {
-      if (socket) dropSocket(null, false);
+      closeOpenSegments(now(), undefined, true);
+      for (const slot of slots) {
+        if (slot.socket || slot.connected) dropSlot(slot, null, false);
+        slot.attempt = 0;
+        slot.retryAtMono = -Infinity;
+      }
+      latestTops.clear();
+      lastUpdateId.clear();
       return;
     }
-    if (!socket) {
-      if (monoNow() < retryAtMono) return;
-      openSocket();
-      return;
-    }
-    if (!connected) return;
+
     const wantedSet = new Set(wanted);
-    const removed = [...subscribed].filter(s => !wantedSet.has(s));
-    const added = wanted.filter(s => !subscribed.has(s));
-    if (removed.length) {
-      const at = now();
-      closeOpenSegments(at, removed, true);
-      sendChunks('UNSUBSCRIBE', removed);
-      for (const s of removed) {
-        subscribed.delete(s);
+    const prevAllSub = subscribedSymbolsSet();
+    const globallyRemoved = [...prevAllSub].filter(s => !wantedSet.has(s));
+    if (globallyRemoved.length) {
+      closeOpenSegments(now(), globallyRemoved, true);
+      for (const s of globallyRemoved) {
         latestTops.delete(s);
+        lastUpdateId.delete(s);
       }
     }
-    if (socket && connected && added.length && sendChunks('SUBSCRIBE', added)) {
-      for (const s of added) subscribed.add(s);
+
+    const mono = monoNow();
+    for (const slot of slots) {
+      if (!slot.socket) {
+        if (mono >= slot.retryAtMono) openSlot(slot);
+        continue;
+      }
+      if (!slot.connected) continue;
+      const removed = [...slot.subscribed].filter(s => !wantedSet.has(s));
+      const added = wanted.filter(s => !slot.subscribed.has(s));
+      if (removed.length) {
+        sendChunks(slot, 'UNSUBSCRIBE', removed);
+        for (const s of removed) slot.subscribed.delete(s);
+      }
+      if (slot.socket && slot.connected && added.length && sendChunks(slot, 'SUBSCRIBE', added)) {
+        for (const s of added) slot.subscribed.add(s);
+      }
     }
   }
 
-  function openSocket(): void {
-    let ws: SocketLike;
+  function openSlot(slot: FeedSlot): void {
+    const ip = resolvedIps.length > 0 ? resolvedIps[slot.index % resolvedIps.length] : undefined;
+    let ws: LowLatencySocket;
     try {
-      ws = connect(wsUrl);
+      ws = connect(wsUrl, { slotIndex: slot.index, ...(ip ? { ip } : {}) });
     } catch (error) {
       lastError = cleanText(error);
-      dropSocket(lastError, true);
+      dropSlot(slot, lastError, true);
       return;
     }
-    socket = ws;
-    connectingMono = monoNow();
-    connected = false;
+    slot.socket = ws;
+    slot.connectingMono = monoNow();
+    slot.connected = false;
+    slot.lowLatency = Boolean(ws.lowLatency);
     ws.onopen = () => {
-      if (socket !== ws || closed || stopSignal.aborted) return;
-      connected = true;
-      connectingMono = null;
-      attempt = 0;
+      if (slot.socket !== ws || closed || stopSignal.aborted) return;
+      slot.connected = true;
+      slot.lowLatency = Boolean(ws.lowLatency);
+      slot.connectingMono = null;
+      slot.attempt = 0;
       const mono = monoNow();
-      lastMessageMono = mono;
-      lastKeepaliveMono = mono;
+      slot.lastMessageMono = mono;
+      slot.lastKeepaliveMono = mono;
       lastMessageAt = now();
       lastError = null;
       const wanted = wantedSymbols();
-      subscribed = new Set(wanted);
-      if (wanted.length) sendChunks('SUBSCRIBE', wanted);
+      slot.subscribed = new Set(wanted);
+      if (wanted.length) sendChunks(slot, 'SUBSCRIBE', wanted);
     };
     ws.onmessage = event => {
-      if (socket !== ws || closed || stopSignal.aborted) return;
+      if (slot.socket !== ws || closed || stopSignal.aborted) return;
       if (typeof event.data !== 'string') return;
       const mono = monoNow();
       const at = now();
-      lastMessageMono = mono;
+      // 必须先刷新该槽位保活与最近收包时刻，避免被 u 去重的较慢备用连接误判为 90 秒静默断开
+      slot.lastMessageMono = mono;
       lastMessageAt = at;
       let raw: unknown;
       try { raw = JSON.parse(event.data); } catch { return; }
@@ -365,12 +486,37 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const isSpotBook = data.e === undefined && data.u !== undefined && data.b !== undefined && data.a !== undefined;
       if (data.e !== 'bookTicker' && !isSpotBook) return;
       const sym = typeof data.s === 'string' ? data.s.trim().toUpperCase() : '';
-      if (!sym || !subscribed.has(sym)) return;
+      if (!sym || !slot.subscribed.has(sym)) return;
       const bid = positive(data.b), ask = positive(data.a);
       if (bid === null || ask === null || ask < bid) return;
+
+      const updateId = positiveInt(data.u);
+      if (updateId !== null) {
+        const prevId = lastUpdateId.get(sym);
+        if (prevId !== undefined && updateId <= prevId) {
+          dedupDropped++;
+          return;
+        }
+        lastUpdateId.set(sym, updateId);
+      }
+
       const top: TimedTopQuote = { bid, ask, at };
-      const exchangeAt = positive(data.T) ?? positive(data.E);
-      if (exchangeAt !== null && Math.abs(at - exchangeAt) <= LAG_MAX_ABS_MS) lagWindow.add(mono, at - exchangeAt);
+      const tMatch = positive(data.T);
+      const tEvent = positive(data.E);
+      const exchangeAt = tMatch ?? tEvent;
+      if (exchangeAt !== null && Math.abs(at - exchangeAt) <= LAG_MAX_ABS_MS) {
+        lagWindow.add(mono, at - exchangeAt);
+      }
+      if (tMatch !== null && tEvent !== null) {
+        const queueMs = tEvent - tMatch;
+        if (queueMs >= -1_000 && queueMs <= LAG_MAX_ABS_MS) {
+          exchangeQueueWindow.add(mono, queueMs);
+        }
+      }
+      if (tEvent !== null && Math.abs(at - tEvent) <= LAG_MAX_ABS_MS) {
+        wireLagWindow.add(mono, at - tEvent);
+      }
+
       ensureSegmentOpen(sym, at);
       latestTops.set(sym, top);
       let points = history.get(sym);
@@ -395,14 +541,14 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
     };
     ws.onerror = event => {
-      if (socket !== ws || closed) return;
+      if (slot.socket !== ws || closed) return;
       const msg = isRecord(event) && typeof event.message === 'string' ? event.message : 'WebSocket 错误';
       lastError = msg.slice(0, 160);
     };
     ws.onclose = () => {
-      if (socket !== ws) return;
+      if (slot.socket !== ws) return;
       reconnects++;
-      dropSocket('连接关闭', true);
+      dropSlot(slot, '连接关闭', true);
     };
   }
 
@@ -417,7 +563,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       nextByBin.set(target.binanceSymbol, list);
     }
     pairsByBinance = nextByBin;
-    syncSocket();
+    syncSockets();
     if (onTargetsChanged && currentTargets.map(t => t.pairKey).join(',') !== prevKeys) {
       onTargetsChanged(currentTargets);
     }
@@ -482,23 +628,37 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   }
 
   function lagStatus(): BinanceScalpFeedLag {
-    const rawMs = lagWindow.view(monoNow());
-    const best = clockProbes.reduce<{ offsetMs: number; rttMs: number; at: number } | null>((min, probe) => min === null || probe.rttMs < min.rttMs ? probe : min, null);
+    const mono = monoNow();
+    const rawMs = lagWindow.view(mono);
+    const exchangeQueueMs = exchangeQueueWindow.view(mono);
+    const wireRawMs = wireLagWindow.view(mono);
+    const best = clockProbes.reduce<{ offsetMs: number; rttMs: number; at: number } | null>(
+      (min, probe) => min === null || probe.rttMs < min.rttMs ? probe : min,
+      null,
+    );
     const round1 = (value: number) => Math.round(value * 10) / 10;
     return {
       windowMs: SCALP_LEAD_LAG_WINDOW_MS,
       rawMs,
       clock: best ? { offsetMs: round1(best.offsetMs), rttMs: round1(best.rttMs), at: best.at } : null,
       clockError,
-      adjustedMs: best && rawMs.p50 !== null && rawMs.p90 !== null ? { p50: round1(rawMs.p50 + best.offsetMs), p90: round1(rawMs.p90 + best.offsetMs) } : null,
+      adjustedMs: best && rawMs.p50 !== null && rawMs.p90 !== null
+        ? { p50: round1(rawMs.p50 + best.offsetMs), p90: round1(rawMs.p90 + best.offsetMs) }
+        : null,
+      exchangeQueueMs,
+      wireRawMs,
+      wireAdjustedMs: best && wireRawMs.p50 !== null && wireRawMs.p90 !== null
+        ? { p50: round1(wireRawMs.p50 + best.offsetMs), p90: round1(wireRawMs.p90 + best.offsetMs) }
+        : null,
     };
   }
 
   function pruneHistory(at: number): void {
     const cutoff = at - HISTORY_MS;
+    const sub = subscribedSymbolsSet();
     for (const [sym, points] of history) {
       while (points.length > 0 && points[0]!.at < cutoff) points.shift();
-      if (!points.length && !subscribed.has(sym)) history.delete(sym);
+      if (!points.length && !sub.has(sym)) history.delete(sym);
     }
     for (const [sym, segs] of symbolSegments) {
       while (segs.length > 1 && segs[0]!.end !== null && segs[0]!.end! < cutoff) segs.shift();
@@ -516,20 +676,22 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const dueError = catalogError === null || tNow - catalogAttemptAt >= SCALP_LEAD_CATALOG_RETRY_MS;
       if (dueSuccess && dueError) void refreshCatalog(false);
     }
-    if (socket && !connected && connectingMono !== null && mono - connectingMono > CONNECT_TIMEOUT_MS) {
-      reconnects++;
-      dropSocket('连接超时', true);
-    } else if (socket && connected) {
-      if (lastMessageMono !== null && mono - lastMessageMono > SILENCE_MS) {
+    for (const slot of slots) {
+      if (slot.socket && !slot.connected && slot.connectingMono !== null && mono - slot.connectingMono > CONNECT_TIMEOUT_MS) {
         reconnects++;
-        dropSocket('长时间没有消息', true);
-      } else if (mono - lastKeepaliveMono >= KEEPALIVE_MS) {
-        lastKeepaliveMono = mono;
-        safeSend({ method: 'LIST_SUBSCRIPTIONS', id: ++reqId });
+        dropSlot(slot, '连接超时', true);
+      } else if (slot.socket && slot.connected) {
+        if (slot.lastMessageMono !== null && mono - slot.lastMessageMono > SILENCE_MS) {
+          reconnects++;
+          dropSlot(slot, '长时间没有消息', true);
+        } else if (mono - slot.lastKeepaliveMono >= KEEPALIVE_MS) {
+          slot.lastKeepaliveMono = mono;
+          safeSend(slot, { method: 'LIST_SUBSCRIPTIONS', id: ++reqId });
+        }
       }
-      if (socket && connected && mono - lastClockProbeMono >= SCALP_LEAD_CLOCK_PROBE_MS) void probeClock();
     }
-    syncSocket();
+    if (connectedCount() > 0 && mono - lastClockProbeMono >= SCALP_LEAD_CLOCK_PROBE_MS) void probeClock();
+    syncSockets();
   }
 
   function start(): void {
@@ -539,15 +701,16 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       timer = setInterval(() => tick(), 1_000);
       timer.unref?.();
     }
+    refreshIpsIfNeeded();
     void refreshCatalog(false);
-    syncSocket();
+    syncSockets();
   }
 
   function close(): void {
     if (closed) return;
     closed = true;
     if (timer) { clearInterval(timer); timer = null; }
-    dropSocket(null, false);
+    for (const slot of slots) dropSlot(slot, null, false);
   }
 
   function topAt(binanceSymbol: string, t: number): TimedTopQuote | null {
@@ -574,9 +737,9 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   }
 
   function currentTop(binanceSymbol: string, at = now()): TimedTopQuote | null {
-    if (!connected) return null;
+    if (connectedCount() === 0) return null;
     const sym = binanceSymbol.toUpperCase();
-    if (!subscribed.has(sym)) return null;
+    if (!slots.some(slot => slot.connected && slot.subscribed.has(sym))) return null;
     const top = latestTops.get(sym);
     if (!top || at - top.at > SCALP_LEAD_TOP_MAX_AGE_MS) return null;
     return top;
@@ -591,22 +754,42 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       entropyMarkets = markets;
       rebuildTargets();
     },
+    setActivePairs(pairKeys: readonly string[] | null, extraBinanceSymbols: readonly string[] = []): void {
+      activePairFilter = pairKeys === null ? null : new Set(pairKeys);
+      heldFallbackSymbols = new Set(extraBinanceSymbols.map(s => s.trim().toUpperCase()).filter(Boolean));
+      syncSockets();
+    },
+    isWanted(binanceSymbol: string): boolean {
+      const upper = binanceSymbol.trim().toUpperCase();
+      return wantedSymbols().includes(upper);
+    },
     targets: (): readonly ScalpTarget[] => currentTargets,
     targetByPair: (pairKey: string): ScalpTarget | undefined => byPair.get(pairKey),
     top: currentTop,
     topAt,
-    status: (): BinanceScalpFeedStatus => ({
-      catalogAt,
-      catalogOkAt,
-      catalogError,
-      connected,
-      lastMessageAt,
-      reconnects,
-      lastError,
-      targetCount: currentTargets.length,
-      subscribedCount: subscribed.size,
-      lag: lagStatus(),
-    }),
+    status: (): BinanceScalpFeedStatus => {
+      const conns = connectedCount();
+      const targetConns = wantedSymbols().length > 0 ? connectionCount : 0;
+      const transport: 'direct' | 'native' | undefined = conns > 0
+        ? (slots.some(s => s.connected && s.lowLatency) ? 'direct' : 'native')
+        : undefined;
+      return {
+        catalogAt,
+        catalogOkAt,
+        catalogError,
+        connected: conns > 0,
+        lastMessageAt,
+        reconnects,
+        lastError,
+        targetCount: currentTargets.length,
+        subscribedCount: subscribedSymbolsSet().size,
+        connections: conns,
+        targetConnections: targetConns,
+        dedupDropped,
+        ...(transport !== undefined ? { transport } : {}),
+        lag: lagStatus(),
+      };
+    },
   };
 }
 

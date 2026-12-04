@@ -2159,3 +2159,34 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - 文字拼装在 [varlighter-scalp-form.ts](../web/src/varlighter/varlighter-scalp-form.ts) 的 `scalpLinkLatency`，测试在 `web/test/varlighter-scalp-form.test.mjs`。沿用 `vl-note` 样式，不加新样式。只改显示，不改接口与发单。
 - 预览后端 `scripts/dev-varlighter.ts` 同时补了 `fapi/v1/time` 的替身应答，并修正替身连接的判断顺序：`fstream.binance.com` 原先被 `stream.binance.com` 的判断先命中、按现货格式推送（没有 `T`、`E`），预览里到达延迟一直没有样本。
 - 浏览器验收：`node scripts/dev-varlighter.ts --port 4748`，无头 Edge 1280×900 与 390×844。两种宽度都显示 `P50 17ms / P90 17ms · 165 条`（替身行情固定滞后 5 毫秒、替身时钟差 12 毫秒），往返为「—」（预览没有下单连接）；没有页面报错与控制台报错，没有整页横向溢出，面板内没有内联 `style`。
+
+## 56. Binance 美股永续领先流多路竞速、无压缩直连、延时拆分与按实盘订阅（v0.171.0，R2，回滚版本 v0.170.0）
+
+起因：在 16:01（08:01 UTC 整点结算脉冲窗口）实盘曾观察到 `Binance 行情到达本机` 从常态 P50 13ms / P90 30ms 飙升至 P50 131ms / P90 263ms，且原有统计把「Binance 内部撮合→网关推送排队」与「网络+本机接收」混在一起、15 个美股永续共用一条 `undici` 默认开启 `permessage-deflate` 压缩的连接，且即使未启用剥头皮实盘也全量开着 WS。本节定为 R2（只改只读行情流传输、观测拆分与订阅集合，不改下单、状态机与数据库结构）。
+
+### 56.1 改动内容
+
+1. **延时拆分（[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)）**：
+   - `lag` 在保留原有 `rawMs` 与 `adjustedMs` 的同时，新增可选字段 `exchangeQueueMs`（`E − T`，同源交易所时钟不受时钟差影响，过滤 `[-1000, 600000]` ms）、`wireRawMs`（`本机接收 − E`）与 `wireAdjustedMs`（`wireRawMs + clock.offsetMs`）。仅多路竞速胜出的有效行情写入三个滚动窗口。
+2. **3 路并行竞速与按 `u` 去重（[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)、[engine.ts](../src/varlighter/engine.ts)）**：
+   - 剥头皮领先流支持 `connections`（引擎接入传 `SCALP_LEAD_RACE_CONNECTIONS = 3`），异步调用 `resolveIps` 获取 `fstream.binance.com` IPv4 列表并缓存 5 分钟，轮流分配给不同槽位。
+   - 消费端按 `bookTicker` 的单调更新号 `u` 去重（`updateId <= lastUpdateId.get(sym)` 时丢弃并记入 `dedupDropped`），在去重之前先刷新对应槽位的 `lastMessageMono`，防止持续慢几毫秒的备用连接误触 90 秒静默断线。仅当所有槽位都断开时才结束分段、清空 `latestTops` 与 `lastUpdateId`。
+   - `leadFeed` 状态新增可选字段 `connections`、`targetConnections`、`dedupDropped`、`transport`（`'direct' | 'native'`）。
+3. **零依赖无压缩直连与 `TCP_NODELAY`（[low-latency-ws.ts](../src/varlighter/low-latency-ws.ts)）**：
+   - 基于 Node 内置 `node:net`、`node:tls`、`node:crypto`、`node:dns/promises` 实现轻量 RFC 6455 客户端（零运行时外部依赖）：握手请求不发送 `Sec-WebSocket-Extensions`（彻底关闭 `permessage-deflate`）并拒绝服务端协商压缩扩展或非零 `RSV` 位；强制 `setNoDelay(true)` 与 15s TCP Keep-Alive；按预解析 IP 直连时保留原域名 SNI 与默认 `rejectUnauthorized: true` 证书校验；若环境设置了 `NODE_USE_ENV_PROXY=1` 且命中对应代理规则（排除 `NO_PROXY`），自动回退原生 `WebSocket`。
+   - 本批仅接入 `binanceScalpFeed`，`entropyExecStream` 与双腿行情流保持原样。
+4. **仅对实盘活跃或持仓标的打开 WS（[engine.ts](../src/varlighter/engine.ts)、[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts)）**：
+   - 新增 `setActivePairs(pairKeys, extraBinanceSymbols)`，在引擎启动、配置变更、持仓结束及视图读取前按 `scalpActiveKeys()` 与持仓 `leadSymbol` 同步过滤集。总开关关且无持仓时保持 0 条 Binance WS 连接（仅保留 10 分钟一次的 HTTP 目录拉取以支持候选列表与参数校验，且不探测 `fapi/v1/time`）；开启或持仓期间仅订阅相关合约，全部关闭时以 `noMerge` 标记分段并清空最新盘口。
+   - 候选视图 `lead` 新增可选字段 `subscribed?: boolean`，未订阅时 `stale: false` 不误报陈旧；[VarLighterScalp.tsx](../web/src/varlighter/VarLighterScalp.tsx) 与 [varlighter-scalp-form.ts](../web/src/varlighter/varlighter-scalp-form.ts) 对应展示「待机」「3/3 路 · 无压缩」「未订阅」及拆分后的延时读数（旧版服务端无新字段时保持兼容）。
+
+### 56.2 影响面、失败表现与回滚
+
+- **影响面**：剥头皮 Binance 领先流改用 3 条无压缩直连（无活跃实盘标的时为 0 连接）；只读视图 `leadFeed`、`candidates[].lead` 与 MCP `varlighter(view="scalp")` 增加可选字段。不改发单、策略判定、逐笔录制（`binance-ticks.ts` 独立）、`entropyExecStream` 及数据库结构。
+- **失败时**：DNS 解析失败或超 5 分钟缓存过期直接按域名连；任一槽位断线/超限/校验失败按各自指数退避重连，其余在线槽位无缝续接；遇代理环境自动回退原生 `WebSocket`；服务端返回非零 `RSV` 或错误 `Sec-WebSocket-Accept` 立即断开重连而不解析脏帧。
+- **回滚**：`sudo bash install.sh --version v0.170.0`，无数据库或配置迁移。
+
+### 56.3 验证与审查
+
+- `pnpm check`、`pnpm build:web`；`test/dex-low-latency-ws.test.ts`（禁用扩展握手、101 尾随帧、拆包/黏包、分片与交错 Ping/Pong、发送掩码、错误扩展/RSV/Accept 拒绝、超时与连接被拒单次 `onclose`、TLS 证书拒绝与代理回退）、`test/dex-binance-scalp-feed.test.ts`（3 路按 `u` 去重、慢路保活不误断、DNS 分片、单路断开不断分段、`setActivePairs` 按实盘/持仓启停与空档 `noMerge`）、`test/dex-feed-latency.test.ts`（`E−T`、`本机−E` 拆分、去重慢包不入窗、待机不探测时钟）、`test/dex-scalp-live.test.ts`、`test/mcp-readonly.test.ts`、`web/test/varlighter-scalp-form.test.mjs`。
+- 浏览器验收与独立只读审查记录见 [frontend.md](frontend.md) 末尾与 [reviews/2026-12-04-dexspread-binance-ws-racing.md](reviews/2026-12-04-dexspread-binance-ws-racing.md)。
+- 真实服务器上新字段表现待实测，登记在 [live-results.md](live-results.md)。

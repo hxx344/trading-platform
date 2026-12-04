@@ -883,6 +883,8 @@ export interface ScalpLeadLegRef {
   code: string;
   price: number | null;
   stale: boolean;
+  /** 当前是否有实盘持仓或已启用剥头皮并订阅该标的行情（第 56 节）；旧服务没有。 */
+  subscribed?: boolean;
 }
 
 export interface ScalpCandidateView {
@@ -954,7 +956,12 @@ export interface ScalpLiveView {
     lastError: string | null;
     targetCount: number;
     subscribedCount: number;
-    /** Binance 行情到达延迟与时钟差（第 55 节）；旧服务没有。 */
+    /** 当前已连路数 / 目标路数、按 u 去重丢弃条数与底层传输方式（第 56 节）；旧服务没有。 */
+    connections?: number;
+    targetConnections?: number;
+    dedupDropped?: number;
+    transport?: 'direct' | 'native';
+    /** Binance 行情到达延迟与时钟差（第 55、56 节）；旧服务没有。 */
     lag?: BinanceScalpFeedLag;
   };
   entropyExec: EntropyExecStatus | null;

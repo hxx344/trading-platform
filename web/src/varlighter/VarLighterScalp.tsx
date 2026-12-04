@@ -18,7 +18,7 @@ import {
 import {
   SCALP_EXIT_SHORT, SCALP_LIVE_LIMIT_RANGES, SCALP_LIVE_PAIR_RANGES, SCALP_LIVE_STATE_LABELS, SCALP_PATH, SCALP_PRESET_MAP, SCALP_PRESETS,
   activePositionRemaining, applyPresetToPairForm, detectMatchingPresetId, findDuplicateEntropyContracts, mergeServerIntoDraft, orphanScalpPairs, parseScalpConfigForm,
-  sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpLinkLatency, scalpReasonLabel, summarizeOrderLatency,
+  sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpLeadFeedFoot, scalpLinkLatency, scalpReasonLabel, summarizeOrderLatency,
   type ScalpConfigForm, type ScalpDraftState, type ScalpLimitsForm, type ScalpPairForm,
 } from './varlighter-scalp-form.ts';
 
@@ -294,7 +294,7 @@ export function VarLighterScalp({
       <Metric
         label="Binance 领先流与限额"
         value={`${data.positions.length} / ${data.config.limits.maxOpen} 笔`}
-        foot={`Binance ${data.leadFeed.connected ? 'WS 已连' : 'WS 未连'}（${data.leadFeed.subscribedCount}/${data.leadFeed.targetCount}）· HL ${wsCooldown ? 'WS 冷却 REST' : data.entropyExec?.connected ? 'WS 就绪' : 'REST'} · 上限 ${usd(data.config.limits.maxNotionalUsd, 0)}`}
+        foot={`${scalpLeadFeedFoot(data.leadFeed)} · HL ${wsCooldown ? 'WS 冷却 REST' : data.entropyExec?.connected ? 'WS 就绪' : 'REST'} · 上限 ${usd(data.config.limits.maxNotionalUsd, 0)}`}
       />
       <Metric
         label="当日剥头皮净盈亏"
@@ -447,7 +447,7 @@ export function VarLighterScalp({
                       >
                         <strong>{cand.pairKey}</strong>
                       </button>
-                      <small>{venueShort(cand.lead.venue)}（{cand.quoteAsset ?? 'USDT'}）{cand.lead.price !== null ? ` $${price(cand.lead.price)}` : ''}{cand.lead.stale ? ' · 行情旧' : ''} → {cand.entropyCoin}</small>
+                      <small>{venueShort(cand.lead.venue)}（{cand.quoteAsset ?? 'USDT'}）{cand.lead.price !== null ? ` $${price(cand.lead.price)}` : ''}{cand.lead.subscribed === false ? ' · 未订阅' : cand.lead.stale ? ' · 行情旧' : ''} → {cand.entropyCoin}</small>
                     </td>
                     <td>
                       {presetObj ? <Badge tone="info">{presetObj.name}</Badge> : <Badge>自定义</Badge>}

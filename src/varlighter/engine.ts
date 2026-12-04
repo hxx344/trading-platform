@@ -12,7 +12,8 @@ import { backtestRequest, type AdaptiveBacktestMeta } from './backtest.ts';
 import type { ReplayJob } from './replay-worker.ts';
 import { SCALP_PRESETS, defaultScalpPairParams, parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset, scalpRequest, type ScalpLiveConfig } from './scalp.ts';
 import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
-import { createBinanceScalpFeed, SCALP_LEAD_TOP_MAX_AGE_MS } from './binance-scalp-feed.ts';
+import { createBinanceScalpFeed, SCALP_LEAD_RACE_CONNECTIONS, SCALP_LEAD_TOP_MAX_AGE_MS } from './binance-scalp-feed.ts';
+import { createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
 import { ACCOUNT_VENUE_NAMES, isSeparateHlMode } from './accounts.ts';
 import { IDENTITY_MAX_GAP_BPS } from './model.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
@@ -469,7 +470,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const makeTickSink = tickSink ?? (useLeadWorker ? workerTickSink : directTickSink);
   const binanceScalpFeed = createBinanceScalpFeed({
     fetchImpl,
-    connect: open,
+    connect: connect ?? ((url, meta) => createLowLatencyWs(url, { ip: meta?.ip, noDelay: true })),
+    connections: SCALP_LEAD_RACE_CONNECTIONS,
+    ...(connect ? {} : { resolveIps: resolveHostIps }),
     now,
     monoNow,
     stopSignal: liveStop.signal,
@@ -1234,6 +1237,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         scalpBrowsed = true;
         if (running && !liveStop.signal.aborted) syncStreams();
       } else if (running && !liveStop.signal.aborted) {
+        syncScalpFeedTargets();
         binanceScalpFeed.start();
       }
     }
@@ -1284,13 +1288,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const rec = recommendedScalpPreset(target.pairKey);
       const cfg = base.config.pairs[target.pairKey] ?? defaultScalpPairParams(target.pairKey);
       const blocker = cfg.enabled || (priceGapBps !== null && priceGapBps > IDENTITY_MAX_GAP_BPS) ? trader.pairBlocker(cand) : null;
+      const leadWanted = binanceScalpFeed.isWanted(target.binanceSymbol);
       const leadRef: ScalpLeadLegRef = {
         venue: 'binance',
         name: 'Binance 美股永续',
         symbol: target.binanceSymbol,
         code: target.binanceSymbol,
         price: leadMid,
-        stale: !leadTop,
+        stale: leadWanted ? !leadTop : false,
+        subscribed: leadWanted,
       };
       candidates.push({
         pairKey: target.pairKey,
@@ -1601,6 +1607,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const enabled = cfg.on ? Object.entries(cfg.pairs).filter(([, p]) => p.enabled).map(([k]) => k) : [];
     return [...new Set([...scalpTrader.active().map(pos => pos.pairKey), ...enabled])];
   };
+  /** 只让 Binance 剥头皮行情流订阅当前实盘活跃或持仓中的标的；无实盘标的时保持 0 条 WS 连接。 */
+  function syncScalpFeedTargets(): void {
+    const keys = scalpActiveKeys();
+    const heldBinance = (scalpTrader?.active() ?? [])
+      .filter(pos => pos.leadVenue === 'binance' && typeof pos.leadSymbol === 'string' && pos.leadSymbol.length > 0)
+      .map(pos => pos.leadSymbol);
+    binanceScalpFeed.setActivePairs(keys, heldBinance);
+  }
+  syncScalpFeedTargets();
   /** 已启用、纳入自适应套利、纳入单边剥头皮或有实盘持仓的配对键（用于采集；逐笔录制只在迁移名单与归属 Var 按量询价时用它，见第 50 节）。 */
   const activeKeys = (): Set<string> => new Set([
     ...twoLegActiveKeys(),
@@ -1774,6 +1789,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); runtime.tickIds = new Set(); }
     }
+    syncScalpFeedTargets();
     if (scalpFeedWanted()) binanceScalpFeed.start();
     syncPrivateStreams();
   }

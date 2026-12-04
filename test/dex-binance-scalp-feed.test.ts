@@ -242,3 +242,129 @@ test('异常防护：send 抛错平滑重连、onTick 异常隔离、停订重�
     feed.close();
   }
 });
+
+test('多连接竞速与按实盘标的订阅：3 路按 u 去重、慢路保活不误断、DNS 分片与 setActivePairs 启停', async () => {
+  let clock = Date.parse('2026-12-04T12:00:00Z');
+  let mono = 1_000;
+  const created: { slotIndex: number; ip?: string; sock: FakeSocket & { lowLatency?: boolean } }[] = [];
+  const ticks: { pairKey: string; bid: number }[] = [];
+
+  class TaggedSocket extends FakeSocket {
+    readonly lowLatency = true;
+  }
+
+  const feed = createBinanceScalpFeed({
+    fetchImpl: async () => Response.json({
+      symbols: [
+        { symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
+        { symbol: 'AAPLUSDT', baseAsset: 'AAPL', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
+      ],
+    }),
+    connect: (url, meta) => {
+      const sock = new TaggedSocket(url);
+      created.push({ slotIndex: meta?.slotIndex ?? -1, ip: meta?.ip, sock });
+      return sock;
+    },
+    connections: 3,
+    resolveIps: async () => ['10.0.0.1', '10.0.0.2'],
+    now: () => clock,
+    monoNow: () => mono,
+    stopSignal: new AbortController().signal,
+    onTick: (pairKey, _sym, top) => { ticks.push({ pairKey, bid: top.bid }); },
+  });
+
+  try {
+    // 1. 设为空实盘列表：0 连接待机，但目录照常加载
+    feed.setActivePairs([]);
+    feed.setEntropyMarkets([mkMarket('NVDA', 1), mkMarket('AAPL', 2)]);
+    feed.start();
+    await settle();
+    assert.equal(created.length, 0, '无实盘标的不建 WS');
+    assert.equal(feed.status().targetCount, 2);
+    assert.equal(feed.status().subscribedCount, 0);
+    assert.equal(feed.status().targetConnections, 0);
+    assert.equal(feed.isWanted('NVDAUSDT'), false);
+
+    // 2. 启用 NVDA：开启 3 路连接并按 DNS IP 轮流分配，只订阅 NVDAUSDT
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    assert.equal(created.length, 3);
+    assert.deepEqual(created.map(c => [c.slotIndex, c.ip]), [[0, '10.0.0.1'], [1, '10.0.0.2'], [2, '10.0.0.1']]);
+    for (const c of created) c.sock.open();
+    assert.deepEqual(created[0]!.sock.sent, [{ method: 'SUBSCRIBE', params: ['nvdausdt@bookTicker'], id: 1 }]);
+    assert.equal(feed.status().connections, 3);
+    assert.equal(feed.status().targetConnections, 3);
+    assert.equal(feed.status().transport, 'direct');
+    assert.equal(feed.isWanted('NVDAUSDT'), true);
+    assert.equal(feed.isWanted('AAPLUSDT'), false);
+
+    // 3. 竞速去重：slot 1 先收到 u=10，slot 0/2 稍后收到 u=10 与乱序 u=9 被丢弃，onTick 只触发一次
+    created[1]!.sock.push({ e: 'bookTicker', u: 10, s: 'NVDAUSDT', b: '180.10', a: '180.12', T: clock - 8, E: clock - 4 });
+    created[0]!.sock.push({ e: 'bookTicker', u: 10, s: 'NVDAUSDT', b: '180.10', a: '180.12', T: clock - 8, E: clock - 4 });
+    created[2]!.sock.push({ e: 'bookTicker', u: 9, s: 'NVDAUSDT', b: '180.00', a: '180.02', T: clock - 10, E: clock - 5 });
+    assert.equal(ticks.length, 1);
+    assert.equal(ticks[0]!.bid, 180.1);
+    assert.equal(feed.status().dedupDropped, 2);
+
+    // 4. 较慢槽位只收到被去重的包仍须刷新静默计时，不误触发 90s 静默重连
+    clock += 70_000;
+    mono += 70_000;
+    created[0]!.sock.push({ e: 'bookTicker', u: 11, s: 'NVDAUSDT', b: '180.20', a: '180.22', T: clock - 6, E: clock - 2 });
+    created[1]!.sock.push({ e: 'bookTicker', u: 11, s: 'NVDAUSDT', b: '180.20', a: '180.22', T: clock - 6, E: clock - 2 });
+    created[2]!.sock.push({ e: 'bookTicker', u: 11, s: 'NVDAUSDT', b: '180.20', a: '180.22', T: clock - 6, E: clock - 2 });
+    clock += 25_000;
+    mono += 25_000;
+    const beforeTick = created.length;
+    feed.tick();
+    assert.equal(created.length, beforeTick, '三路都在 70s 收到过包，95s 时不误判静默重连');
+    assert.equal(feed.status().connections, 3);
+
+    // 5. 单路断开不影响其余两路与 topAt 连续性；三路全断才关分段
+    const tMid = clock;
+    created[0]!.sock.onclose?.({});
+    assert.equal(feed.status().connected, true);
+    assert.equal(feed.status().connections, 2);
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 180.2);
+    created[1]!.sock.onclose?.({});
+    created[2]!.sock.onclose?.({});
+    assert.equal(feed.status().connected, false);
+    assert.equal(feed.topAt('NVDAUSDT', tMid + SCALP_LEAD_TOP_MAX_AGE_MS + 1), null);
+
+    // 6. 重连后持仓保留 + 关闭后退订清零（且短时重新开启不误合并空档）
+    clock += 2_000;
+    mono += 2_000;
+    feed.tick();
+    assert.equal(created.length, 6);
+    for (let i = 3; i < 6; i++) created[i]!.sock.open();
+    created[3]!.sock.push({ e: 'bookTicker', u: 12, s: 'NVDAUSDT', b: '180.30', a: '180.32', T: clock - 5, E: clock - 1 });
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 180.3);
+
+    // 持仓兜底 symbol（即使不在 activePairs 中也保持订阅）
+    feed.setActivePairs([], ['AAPLUSDT']);
+    assert.equal(feed.isWanted('AAPLUSDT'), true);
+    assert.equal(feed.isWanted('NVDAUSDT'), false);
+    assert.equal(feed.status().connections, 3);
+
+    // 切回单标的 NVDAUSDT（复用已连槽位 3..5）后再直接清空全部实盘标的，验证 !wanted.length 分支关闭全部连接且不桥接短空档
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    assert.equal(created.length, 6);
+    created[3]!.sock.push({ e: 'bookTicker', u: 13, s: 'NVDAUSDT', b: '180.35', a: '180.37', T: clock - 5, E: clock - 1 });
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 180.35);
+
+    feed.setActivePairs([]);
+    assert.equal(feed.status().connected, false);
+    assert.equal(feed.status().targetConnections, 0);
+    clock += 500;
+    mono += 500;
+    const tPauseGap = clock;
+    clock += 500;
+    mono += 500;
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    assert.equal(created.length, 9);
+    for (let i = 6; i < 9; i++) created[i]!.sock.open();
+    created[6]!.sock.push({ e: 'bookTicker', u: 1, s: 'NVDAUSDT', b: '180.40', a: '180.42', T: clock - 5, E: clock - 1 });
+    assert.equal(feed.topAt('NVDAUSDT', tPauseGap), null, '停订空档期不误合并旧分段');
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 180.4);
+  } finally {
+    feed.close();
+  }
+});

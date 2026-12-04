@@ -1064,3 +1064,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 ## 行情监控页 · 公开资金费率排行
 
 「行情监控 → 合约价差 → 资金费率排行」沿用工作台 `7745181` 的 `modules/monitor/app/perpetual-panel.tsx` 工作区和本页资金费表格、配色及刷新组件。窄屏导航在 `styles.css` 换行，排名表框可横向滚动。回退版本为 `v0.164.0`。[排行口径与行为](funding-ranking.md)
+
+## DEX 价差：剥头皮页显示链路拆解、多路状态与待机状态（v0.171.0，R2，回滚版本 v0.170.0）
+
+- `varlighter-scalp-form.ts` 新增 `scalpLeadFeedFoot` 并在 `scalpLinkLatency` 补充「币安内部（`E−T`）」「网络与本机（`本机−E`）」拆分显示（旧版服务缺字段时退回原显示，不加新样式）。`VarLighterScalp.tsx` 指标卡支持「Binance WS 待机（0/N）」及「Binance WS 已连（M/N · 3/3 路 · 无压缩）」，候选表在未订阅实盘标的行显示「未订阅」而不误报「行情旧」。
+- 浏览器验收：`node scripts/dev-varlighter.ts --port 4749`，无头 Chromium（`playwright-cli`）在 `1280×900` 与 `390×844` 双视口实测：初始未开启显示 `Binance WS 待机（0/5）` 与候选 `未订阅`；勾选开启并确认保存后显示 `Binance WS 已连（1/5 · 3/3 路）`、`SNDK` 实时价与 `P50 24ms / P90 24ms（币安内部 P50 8.0ms / P90 8.0ms · 网络与本机 P50 16ms / P90 16ms）`；全程零 `pageerror`、零 JS/CSP 报错（仅 dev 预览缺失的 `/api/update`、`/api/host`、`/api/read-token`、`/favicon.ico` 返回 404）、面板内联 `style=` 为 `0`、两宽度整页零横向溢出。

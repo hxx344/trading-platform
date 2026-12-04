@@ -391,7 +391,7 @@ export const activePositionRemaining = (pos: Pick<ScalpLivePosition, 'qty' | 'ex
 
 const linkMs = (value: number | null | undefined): string => value === null || value === undefined || !Number.isFinite(value) ? '—' : `${Math.abs(value) < 10 ? value.toFixed(1) : Math.round(value)}ms`;
 
-/** 发单链路上两段的观测（docs/dexspread.md 第 55 节）：Binance 行情到本机、本机到 Hyperliquid 下单连接的往返。旧版服务没有这些字段时返回 null，页面不显示这一行。 */
+/** 发单链路上两段的观测（docs/dexspread.md 第 55、56 节）：Binance 行情到本机（含内部排队与网络本机拆分）、本机到 Hyperliquid 下单连接的往返。旧版服务没有这些字段时返回 null，页面不显示这一行。 */
 export function scalpLinkLatency(view: Pick<ScalpLiveView, 'leadFeed' | 'entropyExec'>): { feed: string; exec: string } | null {
   const lag = view.leadFeed.lag;
   const ping = view.entropyExec?.pingRttMs;
@@ -400,8 +400,33 @@ export function scalpLinkLatency(view: Pick<ScalpLiveView, 'leadFeed' | 'entropy
   if (lag && lag.rawMs.n > 0) {
     // 没有时钟差估计时只能给原始差值，它含两边时钟的偏差，要标出来。
     const dist = lag.adjustedMs ?? lag.rawMs;
-    feed = `P50 ${linkMs(dist.p50)} / P90 ${linkMs(dist.p90)}${lag.adjustedMs ? '' : '（未校正时钟差）'} · ${lag.rawMs.n} 条`;
+    const parts: string[] = [];
+    if (lag.exchangeQueueMs && lag.exchangeQueueMs.n > 0) {
+      parts.push(`币安内部 P50 ${linkMs(lag.exchangeQueueMs.p50)} / P90 ${linkMs(lag.exchangeQueueMs.p90)}`);
+    }
+    if (lag.wireRawMs && lag.wireRawMs.n > 0) {
+      const wireDist = lag.adjustedMs ? lag.wireAdjustedMs : lag.wireRawMs;
+      if (wireDist) {
+        parts.push(`网络与本机 P50 ${linkMs(wireDist.p50)} / P90 ${linkMs(wireDist.p90)}`);
+      }
+    }
+    const detail = parts.length ? `（${parts.join(' · ')}）` : '';
+    feed = `P50 ${linkMs(dist.p50)} / P90 ${linkMs(dist.p90)}${lag.adjustedMs ? '' : '（未校正时钟差）'}${detail} · ${lag.rawMs.n} 条`;
   }
   const exec = ping && ping.n > 0 ? `P50 ${linkMs(ping.p50)} / P90 ${linkMs(ping.p90)} · ${ping.n} 次` : '—';
   return { feed, exec };
+}
+
+/** 顶部指标卡里的 Binance WS 连接摘要：区分待机（无实盘标的 0 连接）、多路直连、与旧版服务。 */
+export function scalpLeadFeedFoot(leadFeed: Pick<ScalpLiveView['leadFeed'], 'connected' | 'subscribedCount' | 'targetCount' | 'connections' | 'targetConnections' | 'transport'>): string {
+  if (leadFeed.targetConnections === 0 && leadFeed.subscribedCount === 0 && !leadFeed.connected) {
+    return `Binance WS 待机（0/${leadFeed.targetCount}）`;
+  }
+  if (leadFeed.connected) {
+    const multi = typeof leadFeed.connections === 'number' && typeof leadFeed.targetConnections === 'number' && leadFeed.targetConnections > 1;
+    const route = multi ? ` · ${leadFeed.connections}/${leadFeed.targetConnections} 路` : '';
+    const mode = leadFeed.transport === 'direct' ? ' · 无压缩' : '';
+    return `Binance WS 已连（${leadFeed.subscribedCount}/${leadFeed.targetCount}${route}${mode}）`;
+  }
+  return `Binance WS 未连（${leadFeed.subscribedCount}/${leadFeed.targetCount}）`;
 }

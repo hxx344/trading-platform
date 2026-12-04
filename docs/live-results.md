@@ -386,3 +386,9 @@
 - **Binance 行情到达延迟**：`leadFeed.lag` 的 `rawMs`、`clock.offsetMs` 与 `adjustedMs` 在美股盘中与休市时段各读一次；真实 `bookTicker` 是否都带 `T`（`rawMs.n` 是否接近行情条数），`fapi/v1/time` 在服务器上是否读得到（`clockError`），`clock.rttMs` 多大（它的一半是时钟差的误差上限；每次探测先读一遍建连、只给第二遍计时，量级应与 `pingRttMs` 相近，明显偏大说明连接没有被复用）。
 - **下单连接往返**：`entropyExec.pingRttMs` 的中位与 P90，和下单测速的 `infoRttMs`（2026-11-30 至 12-03 四次为 23、39、43、123 毫秒）对比；P90 明显高于中位时再查线路与服务器位置。
 - **对发单的影响**：行情回调多了一次样本写入，升级前后对比 `prepMs` 的 P90。
+
+### v0.171.0 新增待实测（Binance 领先流多路竞速、无压缩直连与延时拆分，[dexspread.md](dexspread.md) 第 56 节）
+
+- **直连无压缩与 3 路竞速**：在生产服务器上确认 `leadFeed.transport === 'direct'`、`leadFeed.connections === 3`（启用至少一个配对后），观察 `dedupDropped` 是否随 3 路收包稳定递增，以及慢连接是否能平稳维持在线不因去重而每 90 秒重连。
+- **尖峰归因拆分**：在 08:00 UTC 整点结算脉冲与美股盘中时段读取 `leadFeed.lag.exchangeQueueMs`（`E−T`）与 `wireAdjustedMs`（`本机−E`），核实 100–260ms 尖峰主要落在币安内部排队还是网络链路、3 路竞速是否明显削平 P90。
+- **按实盘按需开 WS**：关掉剥头皮总开关且无持仓后核实 `leadFeed.targetConnections === 0`、`subscribedCount === 0`、`connected === false`，而候选题与参数配置仍可正常显示与保存；在有活跃持仓但总开关关闭时核实对应合约仍持续接收行情直至平仓结束。

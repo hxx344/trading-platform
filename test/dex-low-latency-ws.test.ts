@@ -1,0 +1,438 @@
+// 零依赖低延迟 WebSocket 客户端测试（docs/dexspread.md 第 56 节）：
+// 覆盖：禁用 Sec-WebSocket-Extensions、101 同包尾随帧、TCP 拆包/黏包、分片消息与交错 ping/pong、发送掩码、
+// 违规扩展/RSV1/错误 Accept 拒绝、connectTimeout、幂等 close 状态机、连接被拒单次 onclose、TLS 证书拒绝与代理回退。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import net from 'node:net';
+import tls from 'node:tls';
+import { createLowLatencyWs, envHasProxyFor, resolveHostIps } from '../src/varlighter/low-latency-ws.ts';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeServerFrame(opcode: number, payload: Buffer, opts: { fin?: boolean; rsv1?: boolean } = {}): Buffer {
+  const fin = opts.fin ?? true;
+  const rsv1 = opts.rsv1 ?? false;
+  const b0 = (fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | (opcode & 0x0f);
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.from([b0, len]);
+  } else if (len <= 0xffff) {
+    header = Buffer.alloc(4);
+    header[0] = b0;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = b0;
+    header[1] = 127;
+    header.writeUInt32BE(Math.floor(len / 0x1_0000_0000), 2);
+    header.writeUInt32BE(len >>> 0, 6);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function decodeClientFrames(buf: Buffer): { frames: { opcode: number; masked: boolean; payload: Buffer }[]; rest: Buffer } {
+  const frames: { opcode: number; masked: boolean; payload: Buffer }[] = [];
+  let off = 0;
+  while (buf.length - off >= 2) {
+    const opcode = buf[off]! & 0x0f;
+    const masked = (buf[off + 1]! & 0x80) !== 0;
+    let len = buf[off + 1]! & 0x7f;
+    let hdr = 2;
+    if (len === 126) {
+      if (buf.length - off < 4) break;
+      len = buf.readUInt16BE(off + 2);
+      hdr = 4;
+    } else if (len === 127) {
+      if (buf.length - off < 10) break;
+      len = buf.readUInt32BE(off + 2) * 0x1_0000_0000 + buf.readUInt32BE(off + 6);
+      hdr = 10;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (buf.length - off < hdr + maskLen + len) break;
+    const rawPayload = Buffer.from(buf.subarray(off + hdr + maskLen, off + hdr + maskLen + len));
+    if (masked) {
+      const mask = buf.subarray(off + hdr, off + hdr + 4);
+      for (let i = 0; i < rawPayload.length; i++) rawPayload[i] = rawPayload[i]! ^ mask[i & 3]!;
+    }
+    frames.push({ opcode, masked, payload: rawPayload });
+    off += hdr + maskLen + len;
+  }
+  return { frames, rest: Buffer.from(buf.subarray(off)) };
+}
+
+test('envHasProxyFor：按 NODE_USE_ENV_PROXY 与 NO_PROXY 判定是否走代理回退', () => {
+  const wssUrl = new URL('wss://fstream.binance.com/public/ws');
+  const wsUrl = new URL('ws://127.0.0.1:8080/ws');
+
+  assert.equal(envHasProxyFor(wssUrl, { HTTPS_PROXY: 'http://127.0.0.1:7890' }), false, '未开 NODE_USE_ENV_PROXY=1 时不走代理');
+  assert.equal(envHasProxyFor(wssUrl, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:7890' }), true);
+  assert.equal(envHasProxyFor(wssUrl, { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: 'http://127.0.0.1:7890' }), false, 'wss 不读取 HTTP_PROXY');
+  assert.equal(envHasProxyFor(wssUrl, { NODE_USE_ENV_PROXY: '1', all_proxy: 'socks5://127.0.0.1:1080' }), true);
+  assert.equal(envHasProxyFor(wssUrl, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: '.binance.com:443,localhost' }), false);
+  assert.equal(envHasProxyFor(wssUrl, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: '*.binance.com' }), false);
+  assert.equal(envHasProxyFor(wssUrl, { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:7890', no_proxy: '*' }), false);
+  assert.equal(envHasProxyFor(wsUrl, { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: 'http://127.0.0.1:7890' }), true);
+
+  let fallbackUrl = '';
+  const fb = createLowLatencyWs('wss://fstream.binance.com/public/ws', {
+    env: { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://127.0.0.1:7890' },
+    fallback: url => {
+      fallbackUrl = url;
+      return { readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} };
+    },
+  });
+  assert.equal(fallbackUrl, 'wss://fstream.binance.com/public/ws');
+  assert.equal(fb.lowLatency, undefined);
+});
+
+test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分片与交错 Ping/Pong、发送掩码与干净关闭', async t => {
+  let reqRaw = '';
+  const serverReceived: { opcode: number; masked: boolean; text: string }[] = [];
+  let serverConn: net.Socket | null = null;
+
+  const server = net.createServer(conn => {
+    serverConn = conn;
+    let upgraded = false;
+    let buf: Buffer = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        reqRaw = buf.subarray(0, end).toString('latin1');
+        buf = Buffer.from(buf.subarray(end + 4));
+        const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(reqRaw);
+        const accept = createHash('sha1').update(`${keyMatch![1]!.trim()}${WS_GUID}`).digest('base64');
+        upgraded = true;
+        const resp = [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+          '',
+          '',
+        ].join('\r\n');
+        const trailing = encodeServerFrame(0x1, Buffer.from('{"hello":"trailing"}'));
+        // 与 101 响应同包发出尾随数据帧
+        conn.write(Buffer.concat([Buffer.from(resp, 'latin1'), trailing]));
+        return;
+      }
+      const decoded = decodeClientFrames(buf);
+      buf = decoded.rest;
+      for (const f of decoded.frames) {
+        serverReceived.push({ opcode: f.opcode, masked: f.masked, text: f.payload.toString('utf8') });
+        if (f.opcode === 0x8) {
+          conn.write(encodeServerFrame(0x8, Buffer.alloc(0)));
+          conn.end();
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const addr = server.address() as net.AddressInfo;
+
+  const states: number[] = [];
+  const messages: string[] = [];
+  let errors = 0;
+  let closes = 0;
+  let opened!: () => void;
+  const openDone = new Promise<void>(r => { opened = r; });
+
+  const ws = createLowLatencyWs(`ws://127.0.0.1:${addr.port}/public/ws`, { env: {} });
+  assert.equal(ws.lowLatency, true);
+  assert.equal(ws.readyState, 0);
+  states.push(ws.readyState);
+
+  ws.onopen = () => {
+    states.push(ws.readyState);
+    ws.send('{"method":"SUBSCRIBE"}');
+    opened();
+  };
+  ws.onmessage = e => { messages.push(String(e.data)); };
+  ws.onerror = () => { errors++; };
+  ws.onclose = () => {
+    states.push(ws.readyState);
+    closes++;
+  };
+
+  await openDone;
+  await new Promise(r => setTimeout(r, 30));
+
+  assert.equal(/sec-websocket-extensions/i.test(reqRaw), false, '握手请求不发送 Sec-WebSocket-Extensions');
+  assert.equal(/permessage-deflate/i.test(reqRaw), false);
+  assert.deepEqual(messages, ['{"hello":"trailing"}'], '101 同包尾随帧立即投递');
+  assert.equal(serverReceived.length, 1);
+  assert.equal(serverReceived[0]!.masked, true, '客户端发出帧必须带掩码');
+  assert.equal(serverReceived[0]!.text, '{"method":"SUBSCRIBE"}');
+
+  // 发送 >126 字节负载（16-bit 长度），按单字节拆包投递；再发分片文本帧，中间插入 ping 帧
+  const longText = JSON.stringify({ sym: 'NVDAUSDT', pad: 'x'.repeat(180) });
+  const longFrame = encodeServerFrame(0x1, Buffer.from(longText));
+  for (let i = 0; i < longFrame.length; i += 3) {
+    serverConn!.write(longFrame.subarray(i, i + 3));
+  }
+  const frag1 = encodeServerFrame(0x1, Buffer.from('{"part":'), { fin: false });
+  const ping = encodeServerFrame(0x9, Buffer.from('hb'));
+  const frag2 = encodeServerFrame(0x0, Buffer.from('"ok"}'), { fin: true });
+  serverConn!.write(Buffer.concat([frag1, ping, frag2]));
+
+  await new Promise(r => setTimeout(r, 40));
+  assert.deepEqual(messages, ['{"hello":"trailing"}', longText, '{"part":"ok"}']);
+  const pongFrame = serverReceived.find(f => f.opcode === 0xA);
+  assert.ok(pongFrame, '收到分片中间交错的 ping 立刻回复 pong');
+  assert.equal(pongFrame.masked, true);
+  assert.equal(pongFrame.text, 'hb');
+
+  // 幂等 close：0/1 -> 2 -> 3，onclose 最多一次，close 后不再收消息
+  ws.close();
+  assert.equal(ws.readyState, 2);
+  ws.close();
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(ws.readyState, 3);
+  assert.equal(closes, 1);
+  assert.equal(errors, 0);
+  assert.deepEqual(states, [0, 1, 3]);
+  assert.throws(() => ws.send('after-close'));
+});
+
+test('低延迟 WS：拒绝违规扩展与 RSV1、拒绝错误 Accept、连接被拒不漏错误', async t => {
+  const modeRef = { mode: 'ext' as 'ext' | 'bad_accept' | 'rsv1' };
+  const server = net.createServer(conn => {
+    let buf: Buffer = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const req = buf.subarray(0, end).toString('latin1');
+      const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(req);
+      const accept = modeRef.mode === 'bad_accept'
+        ? 'INVALID_ACCEPT=='
+        : createHash('sha1').update(`${keyMatch![1]!.trim()}${WS_GUID}`).digest('base64');
+      const extra = modeRef.mode === 'ext' ? 'Sec-WebSocket-Extensions: permessage-deflate\r\n' : '';
+      const resp = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extra}\r\n`;
+      if (modeRef.mode === 'rsv1') {
+        conn.write(Buffer.concat([Buffer.from(resp, 'latin1'), encodeServerFrame(0x1, Buffer.from('bad'), { rsv1: true })]));
+      } else {
+        conn.write(resp, 'latin1');
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const addr = server.address() as net.AddressInfo;
+
+  for (const mode of ['ext', 'bad_accept', 'rsv1'] as const) {
+    modeRef.mode = mode;
+    let errCount = 0;
+    let closeCount = 0;
+    let msgCount = 0;
+    await new Promise<void>(resolve => {
+      const ws = createLowLatencyWs(`ws://127.0.0.1:${addr.port}/ws`, { env: {} });
+      ws.onmessage = () => { msgCount++; };
+      ws.onerror = () => { errCount++; };
+      ws.onclose = () => { closeCount++; resolve(); };
+    });
+    assert.equal(msgCount, 0, `${mode} 不得投递消息`);
+    assert.equal(errCount, 1, `${mode} 触发一次错误`);
+    assert.equal(closeCount, 1, `${mode} 触发一次关闭`);
+  }
+
+  // 端口关闭时连接被拒：单次 onerror + 单次 onclose
+  const probe = net.createServer();
+  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const deadPort = (probe.address() as net.AddressInfo).port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+
+  let refusedErr = 0;
+  let refusedClose = 0;
+  let refusedState = -1;
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`ws://127.0.0.1:${deadPort}/ws`, { env: {} });
+    ws.onerror = () => { refusedErr++; };
+    ws.onclose = () => { refusedClose++; refusedState = ws.readyState; resolve(); };
+  });
+  assert.equal(refusedErr, 1);
+  assert.equal(refusedClose, 1);
+  assert.equal(refusedState, 3);
+});
+
+test('低延迟 WS：connectTimeoutMs 超时断连、服务端主动 Close 帧、WSS 证书拒绝与 resolveHostIps', async t => {
+  const silentSrv = net.createServer(conn => {
+    conn.on('data', () => { /* 不回复 101，测试超时 */ });
+  });
+  await new Promise<void>(resolve => silentSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => silentSrv.close());
+  const silentPort = (silentSrv.address() as net.AddressInfo).port;
+
+  let timeoutErr = '';
+  let timeoutClose = 0;
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`ws://127.0.0.1:${silentPort}/ws`, { connectTimeoutMs: 40, env: {} });
+    ws.onerror = e => { timeoutErr = String((e as { message?: string })?.message ?? ''); };
+    ws.onclose = () => { timeoutClose++; resolve(); };
+  });
+  assert.match(timeoutErr, /超时/);
+  assert.equal(timeoutClose, 1);
+
+  // 服务端主动发 0x8 Close 帧：客户端回 Close 并单次触发 onclose
+  const closeSrv = net.createServer(conn => {
+    let buf: Buffer = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const req = buf.subarray(0, end).toString('latin1');
+      const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(req);
+      if (!keyMatch) return;
+      const accept = createHash('sha1').update(`${keyMatch[1]!.trim()}${WS_GUID}`).digest('base64');
+      buf = Buffer.alloc(0);
+      conn.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, 'latin1');
+      setTimeout(() => {
+        const closePayload = Buffer.alloc(2);
+        closePayload.writeUInt16BE(1000, 0);
+        conn.write(encodeServerFrame(0x8, closePayload));
+      }, 15);
+    });
+  });
+  await new Promise<void>(resolve => closeSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => closeSrv.close());
+  const closePort = (closeSrv.address() as net.AddressInfo).port;
+  let srvClosed = 0;
+  let finalState = -1;
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`ws://127.0.0.1:${closePort}/ws`, { env: {} });
+    ws.onclose = () => { srvClosed++; finalState = ws.readyState; resolve(); };
+  });
+  assert.equal(srvClosed, 1);
+  assert.equal(finalState, 3);
+
+  // TLS 证书与身份校验：
+  // 1) 未授信自签名证书必须被拒绝；
+  // 2) IP 字面量 URL 按 IP SAN 校验证书（正确 IP 通过，错 IP 拒绝）；
+  // 3) 指定解析 ip 连域名 URL 时保留 SNI 与 DNS SAN 校验（匹配通过，不匹配拒绝）。
+  const derLen = (n: number): Buffer => {
+    if (n < 128) return Buffer.from([n]);
+    const a: number[] = [];
+    for (let v = n; v > 0; v >>= 8) a.unshift(v & 0xff);
+    return Buffer.from([0x80 | a.length, ...a]);
+  };
+  const der = (tag: number, ...parts: Buffer[]): Buffer => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  };
+  const oid = (s: string): Buffer => {
+    const nums = s.split('.').map(Number);
+    const out = [40 * nums[0]! + nums[1]!];
+    for (const v of nums.slice(2)) {
+      const bytes = [v & 0x7f];
+      for (let x = v >> 7; x > 0; x >>= 7) bytes.unshift((x & 0x7f) | 0x80);
+      out.push(...bytes);
+    }
+    return der(0x06, Buffer.from(out));
+  };
+  const makeSelfSignedCert = (cn: string, sanDns: string[], sanIp: string[]) => {
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    const alg = der(0x30, oid('1.2.840.10045.4.3.2'));
+    const name = der(0x30, der(0x31, der(0x30, oid('2.5.4.3'), der(0x0c, Buffer.from(cn)))));
+    const yr = new Date().getUTCFullYear() % 100;
+    const fmtYr = (y: number) => String((y + 100) % 100).padStart(2, '0');
+    const validity = der(0x30, der(0x17, Buffer.from(`${fmtYr(yr - 1)}0101000000Z`)), der(0x17, Buffer.from(`${fmtYr(yr + 5)}0101000000Z`)));
+    const sans = [
+      ...sanDns.map(d => der(0x82, Buffer.from(d))),
+      ...sanIp.map(ip => der(0x87, Buffer.from(ip.split('.').map(Number)))),
+    ];
+    const ext = der(0xa3, der(0x30, der(0x30, oid('2.5.29.17'), der(0x04, der(0x30, ...sans)))));
+    const tbs = der(0x30, der(0xa0, der(0x02, Buffer.from([2]))), der(0x02, Buffer.from([1])), alg, name, validity, name, spki, ext);
+    const sig = sign('sha256', tbs, privateKey);
+    const certDer = der(0x30, tbs, alg, der(0x03, Buffer.concat([Buffer.from([0]), sig])));
+    const b64 = certDer.toString('base64').match(/.{1,64}/g)!.join('\n');
+    return { key: privateKey.export({ type: 'pkcs8', format: 'pem' }), cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n` };
+  };
+
+  const ipCreds = makeSelfSignedCert('127.0.0.1', [], ['127.0.0.1']);
+  const ipMismatchCreds = makeSelfSignedCert('127.0.0.2', [], ['127.0.0.2']);
+  const domCreds = makeSelfSignedCert('ws.example.test', ['ws.example.test'], []);
+
+  const startTlsWsServer = async (creds: { key: string | Buffer; cert: string }) => {
+    const srv = tls.createServer(creds, conn => {
+      let buf: Buffer = Buffer.alloc(0);
+      conn.on('data', chunk => {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const req = buf.subarray(0, end).toString('latin1');
+        const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(req);
+        if (!keyMatch) return;
+        const accept = createHash('sha1').update(`${keyMatch[1]!.trim()}${WS_GUID}`).digest('base64');
+        buf = Buffer.alloc(0);
+        conn.write(Buffer.concat([
+          Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, 'latin1'),
+          encodeServerFrame(0x1, Buffer.from('{"tls":"ok"}')),
+        ]));
+      });
+    });
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+    t.after(() => srv.close());
+    return (srv.address() as net.AddressInfo).port;
+  };
+
+  const ipPort = await startTlsWsServer(ipCreds);
+  const ipBadPort = await startTlsWsServer(ipMismatchCreds);
+  const domPort = await startTlsWsServer(domCreds);
+
+  // 未授信证书必须被拒
+  let untrustedErr = 0;
+  let untrustedClose = 0;
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`wss://127.0.0.1:${ipPort}/ws`, { env: {} });
+    ws.onerror = () => { untrustedErr++; };
+    ws.onclose = () => { untrustedClose++; resolve(); };
+  });
+  assert.equal(untrustedErr, 1);
+  assert.equal(untrustedClose, 1);
+
+  // IP 字面量 URL + 匹配 IP SAN 证书通过校验并收帧
+  const ipMsgs: string[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const ws = createLowLatencyWs(`wss://127.0.0.1:${ipPort}/ws`, { ca: ipCreds.cert, env: {} });
+    ws.onmessage = e => { ipMsgs.push(String(e.data)); ws.close(); };
+    ws.onerror = e => reject(new Error(String((e as { message?: string })?.message ?? 'unexpected tls error')));
+    ws.onclose = () => resolve();
+  });
+  assert.deepEqual(ipMsgs, ['{"tls":"ok"}']);
+
+  // IP 字面量 URL + 不匹配 IP SAN 证书必须被拒
+  let ipSanErr = '';
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`wss://127.0.0.1:${ipBadPort}/ws`, { ca: ipMismatchCreds.cert, env: {} });
+    ws.onerror = e => { ipSanErr = String((e as { message?: string })?.message ?? ''); };
+    ws.onclose = () => resolve();
+  });
+  assert.match(ipSanErr, /127\.0\.0\.1|IP|cert/i);
+
+  // 域名 URL 指定解析 ip 连接：通过 SNI 与 DNS SAN 校验并收帧；错域名必拒
+  const domMsgs: string[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const ws = createLowLatencyWs(`wss://ws.example.test:${domPort}/ws`, { ip: '127.0.0.1', ca: domCreds.cert, env: {} });
+    ws.onmessage = e => { domMsgs.push(String(e.data)); ws.close(); };
+    ws.onerror = e => reject(new Error(String((e as { message?: string })?.message ?? 'unexpected dom tls error')));
+    ws.onclose = () => resolve();
+  });
+  assert.deepEqual(domMsgs, ['{"tls":"ok"}']);
+
+  let domBadErr = '';
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`wss://wrong.example.test:${domPort}/ws`, { ip: '127.0.0.1', ca: domCreds.cert, env: {} });
+    ws.onerror = e => { domBadErr = String((e as { message?: string })?.message ?? ''); };
+    ws.onclose = () => resolve();
+  });
+  assert.match(domBadErr, /wrong\.example\.test|altnames|Hostname/i);
+
+  assert.deepEqual(await resolveHostIps('127.0.0.1'), ['127.0.0.1']);
+  assert.deepEqual(await resolveHostIps('nonexistent.invalid'), []);
+});

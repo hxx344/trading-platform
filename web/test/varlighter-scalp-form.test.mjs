@@ -24,6 +24,7 @@ import {
   recommendedScalpPresetId,
   scalpConfigToForm,
   scalpEnableConfirmText,
+  scalpLeadFeedFoot,
   scalpLinkLatency,
   summarizeOrderLatency,
 } from '../src/varlighter/varlighter-scalp-form.ts';
@@ -214,4 +215,46 @@ test('链路延时：优先用校正后的到达延迟，没有时钟差估计�
     scalpLinkLatency({ leadFeed: { lag: { windowMs: 300_000, rawMs: { n: 0, min: null, p50: null, p90: null, max: null }, clock: null, clockError: null, adjustedMs: null } }, entropyExec: { pingRttMs: dist(0, null, null), lastPingRttMs: null } }),
     { feed: '—', exec: '—' },
   );
+  // 带 E-T 与 本机-E 拆分
+  assert.deepEqual(
+    scalpLinkLatency({
+      leadFeed: {
+        lag: {
+          windowMs: 300_000,
+          rawMs: dist(4096, 13.2, 30.4),
+          clock: { offsetMs: 8.6, rttMs: 20.9, at: 1 },
+          clockError: null,
+          adjustedMs: { p50: 13.2, p90: 30.4 },
+          exchangeQueueMs: dist(4096, 3.1, 8.4),
+          wireRawMs: dist(4096, 1.5, 13.4),
+          wireAdjustedMs: { p50: 10.1, p90: 22.0 },
+        },
+      },
+      entropyExec: null,
+    }),
+    { feed: 'P50 13ms / P90 30ms（币安内部 P50 3.1ms / P90 8.4ms · 网络与本机 P50 10ms / P90 22ms） · 4096 条', exec: '—' },
+  );
+  // 未校正时钟差时，网络与本机走 wireRawMs
+  assert.deepEqual(
+    scalpLinkLatency(lead({
+      windowMs: 300_000,
+      rawMs: dist(10, -4.2, 12),
+      clock: null,
+      clockError: 'err',
+      adjustedMs: null,
+      exchangeQueueMs: dist(10, 2.0, 4.0),
+      wireRawMs: dist(10, -6.2, 8.0),
+      wireAdjustedMs: null,
+    })),
+    { feed: 'P50 -4.2ms / P90 12ms（未校正时钟差）（币安内部 P50 2.0ms / P90 4.0ms · 网络与本机 P50 -6.2ms / P90 8.0ms） · 10 条', exec: '—' },
+  );
+});
+
+test('Binance WS 连接摘要：区分待机、3 路直连、未连与旧服', () => {
+  assert.equal(scalpLeadFeedFoot({ connected: false, subscribedCount: 0, targetCount: 15, connections: 0, targetConnections: 0 }), 'Binance WS 待机（0/15）');
+  assert.equal(scalpLeadFeedFoot({ connected: true, subscribedCount: 1, targetCount: 15, connections: 3, targetConnections: 3, transport: 'direct' }), 'Binance WS 已连（1/15 · 3/3 路 · 无压缩）');
+  assert.equal(scalpLeadFeedFoot({ connected: false, subscribedCount: 0, targetCount: 15, connections: 0, targetConnections: 3 }), 'Binance WS 未连（0/15）');
+  // 旧版服务缺少新字段
+  assert.equal(scalpLeadFeedFoot({ connected: true, subscribedCount: 15, targetCount: 15 }), 'Binance WS 已连（15/15）');
+  assert.equal(scalpLeadFeedFoot({ connected: false, subscribedCount: 0, targetCount: 15 }), 'Binance WS 未连（0/15）');
 });

@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { addressOf } from '../src/aster/eip712.ts';
 import { openStore } from '../src/store.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
@@ -562,6 +563,8 @@ abstract class FakeSocket implements SocketLike {
   close() { this.readyState = 3; clearInterval(this.timer); this.onclose?.({}); }
 }
 // 替身 Binance 行情流（perp bookTicker / spot 无 e 字段 bookTicker / equity @quote）：按领先偏移推送变化。
+const sharedPerpState = new Map<string, { bid: string; u: number }>();
+let sharedPerpSeq = 1;
 class FakeBinance extends FakeSocket {
   private readonly subs = new Set<string>();
   private readonly mode: 'perp' | 'spot' | 'equity';
@@ -588,7 +591,12 @@ class FakeBinance extends FakeSocket {
       } else if (this.mode === 'spot') {
         this.push({ u: ++this.updateId, s: sym, b, B: '5.0', a, A: '5.0' });
       } else {
-        this.push({ e: 'bookTicker', u: ++this.updateId, s: sym, b, B: '5.0', a, A: '5.0', T: now - 5, E: now });
+        let shared = sharedPerpState.get(sym);
+        if (!shared || shared.bid !== b) {
+          shared = { bid: b, u: ++sharedPerpSeq };
+          sharedPerpState.set(sym, shared);
+        }
+        this.push({ e: 'bookTicker', u: shared.u, s: sym, b, B: '5.0', a, A: '5.0', T: now - 12, E: now - 4 });
       }
     }
   }
@@ -596,6 +604,9 @@ class FakeBinance extends FakeSocket {
     const msg = JSON.parse(data) as { method?: string; params?: string[]; id?: number };
     if (msg.method === 'SUBSCRIBE' && Array.isArray(msg.params)) {
       for (const p of msg.params) this.subs.add(p);
+      this.push({ result: null, id: msg.id });
+    } else if (msg.method === 'UNSUBSCRIBE' && Array.isArray(msg.params)) {
+      for (const p of msg.params) this.subs.delete(p);
       this.push({ result: null, id: msg.id });
     } else if (msg.method === 'LIST_SUBSCRIPTIONS') {
       this.push({ result: [...this.subs], id: msg.id });
@@ -943,6 +954,19 @@ const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Pro
         { universe: listed.map(({ market }) => ({ name: `xyz:${market.symbol}`, szDecimals: market.price > 100 ? 2 : 1, maxLeverage: 10, deployerFeeScale: '1.0', growthMode: market.symbol === 'GOLD' ? 'disabled' : 'enabled' })), collateralToken: 0 },
         listed.map(({ market }) => { const mid = leadTopOf(market, 40).mid; return { markPx: mid.toFixed(3), oraclePx: (mid * 0.9998).toFixed(3), funding: '0.000018', openInterest: '1000' }; }),
       ]);
+    }
+    if (req.type === 'userRole') {
+      const mainAgent = addressOf(previewKeysState.entropy!.privateKey).toLowerCase();
+      const scalpAgent = addressOf(previewKeysState.entropy_scalp!.privateKey).toLowerCase();
+      const who = req.user?.toLowerCase();
+      if (who === scalpAgent) return Response.json({ role: 'agent', data: { user: PREVIEW_ACCOUNTS.entropy_scalp.address } });
+      if (who === mainAgent) return Response.json({ role: 'agent', data: { user: PREVIEW_ACCOUNTS.entropy.address } });
+      return Response.json({ role: 'user', data: {} });
+    }
+    if (req.type === 'extraAgents') {
+      const isScalp = req.user?.toLowerCase() === PREVIEW_ACCOUNTS.entropy_scalp.address.toLowerCase();
+      const agent = addressOf((isScalp ? previewKeysState.entropy_scalp : previewKeysState.entropy)!.privateKey);
+      return Response.json([{ address: agent, name: 'preview', validUntil: 4_102_444_800_000 }]);
     }
     if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
     if (req.type === 'userAbstraction') return Response.json(isScalpUser ? 'disabled' : 'unifiedAccount');

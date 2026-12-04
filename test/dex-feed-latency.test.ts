@@ -72,7 +72,16 @@ test('Binance 领先行情：到达延迟按消息里的交易所时刻统计，
     assert.deepEqual(timeCalls, [], '没连上行情之前不探测时钟');
     const socket = sockets[0]!;
     socket.open();
-    assert.deepEqual(feed.status().lag, { windowMs: SCALP_LEAD_LAG_WINDOW_MS, rawMs: { n: 0, min: null, p50: null, p90: null, max: null }, clock: null, clockError: null, adjustedMs: null });
+    assert.deepEqual(feed.status().lag, {
+      windowMs: SCALP_LEAD_LAG_WINDOW_MS,
+      rawMs: { n: 0, min: null, p50: null, p90: null, max: null },
+      clock: null,
+      clockError: null,
+      adjustedMs: null,
+      exchangeQueueMs: { n: 0, min: null, p50: null, p90: null, max: null },
+      wireRawMs: { n: 0, min: null, p50: null, p90: null, max: null },
+      wireAdjustedMs: null,
+    });
 
     // 撮合时刻 T 优先于事件时刻 E；没有时刻、时刻离谱、买卖倒挂的消息不计。
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '150.10', a: '150.12', T: clock - 40, E: clock - 5 });
@@ -81,6 +90,8 @@ test('Binance 领先行情：到达延迟按消息里的交易所时刻统计，
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '150.13', a: '150.15', T: clock - 3_600_000 });
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '151.00', a: '150.00', T: clock - 999 });
     assert.deepEqual(feed.status().lag.rawMs, { n: 2, min: 40, p50: 60, p90: 60, max: 60 });
+    assert.deepEqual(feed.status().lag.exchangeQueueMs, { n: 1, min: 35, p50: 35, p90: 35, max: 35 }, '仅同时有 T 和 E 时统计 E-T');
+    assert.deepEqual(feed.status().lag.wireRawMs, { n: 2, min: 5, p50: 60, p90: 60, max: 60 }, 'at - E 统计');
     assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 150.13, ask: 150.15, at: clock }, '没有时刻的行情照常使用');
 
     feed.tick();
@@ -89,6 +100,7 @@ test('Binance 领先行情：到达延迟按消息里的交易所时刻统计，
     let lag = feed.status().lag;
     assert.deepEqual([lag.clock?.offsetMs, lag.clock?.rttMs, lag.clockError], [25, 20, null], '只按第二次计时');
     assert.deepEqual(lag.adjustedMs, { p50: 85, p90: 85 }, '到达延迟 = 本机接收 − 交易所时刻 + 时钟差');
+    assert.deepEqual(lag.wireAdjustedMs, { p50: 85, p90: 85 });
 
     feed.tick();
     await settle();
@@ -140,6 +152,62 @@ test('Binance 领先行情：到达延迟按消息里的交易所时刻统计，
     clock += SCALP_LEAD_LAG_WINDOW_MS + 1;
     assert.equal(feed.status().lag.rawMs.n, 0, '超过五分钟的样本不计');
     assert.equal(feed.status().lag.adjustedMs, null);
+    assert.equal(feed.status().lag.exchangeQueueMs?.n, 0);
+    assert.equal(feed.status().lag.wireRawMs?.n, 0);
+    assert.equal(feed.status().lag.wireAdjustedMs, null);
+  } finally {
+    feed.close();
+  }
+});
+
+test('延时拆分：多连接去重后的慢包不进三个延时窗口，无实盘标时不探测时钟', async () => {
+  let clock = Date.parse('2026-12-04T12:00:00Z');
+  let timeCalls = 0;
+  const sockets: FakeSocket[] = [];
+  const feed = createBinanceScalpFeed({
+    now: () => clock,
+    monoNow: () => clock,
+    stopSignal: new AbortController().signal,
+    connections: 2,
+    fetchImpl: (async url => {
+      if (String(url) === BINANCE_FAPI_TIME) {
+        timeCalls++;
+        clock += 5;
+        const serverTime = clock + 10;
+        clock += 5;
+        return Response.json({ serverTime });
+      }
+      return Response.json({ symbols: [{ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' }] });
+    }) as typeof fetch,
+    connect: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+  });
+  try {
+    feed.setActivePairs([]);
+    feed.setEntropyMarkets([market]);
+    feed.start();
+    await settle();
+    feed.tick();
+    await settle();
+    assert.equal(timeCalls, 0, '无实盘标的不建 WS 也不探测时钟');
+
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    assert.equal(sockets.length, 2);
+    sockets[0]!.open();
+    sockets[1]!.open();
+
+    // 快包先到 (u=1, T=clock-12, E=clock-9)；慢包后到 (u=1, T=clock-150, E=clock-50) 须被忽略
+    sockets[0]!.push({ e: 'bookTicker', u: 1, s: 'NVDAUSDT', b: '150.0', a: '150.1', T: clock - 12, E: clock - 9 });
+    sockets[1]!.push({ e: 'bookTicker', u: 1, s: 'NVDAUSDT', b: '150.0', a: '150.1', T: clock - 150, E: clock - 50 });
+    // 异常 E-T (< -1000) 不进 exchangeQueueMs，但 E 正常可进 wireRawMs
+    sockets[0]!.push({ e: 'bookTicker', u: 2, s: 'NVDAUSDT', b: '150.1', a: '150.2', T: clock + 5000, E: clock - 5 });
+
+    feed.tick();
+    await settle();
+    const lag = feed.status().lag;
+    assert.equal(lag.rawMs.n, 2, '被去重的慢包不计入 rawMs');
+    assert.deepEqual(lag.exchangeQueueMs, { n: 1, min: 3, p50: 3, p90: 3, max: 3 });
+    assert.deepEqual(lag.wireRawMs, { n: 2, min: 5, p50: 9, p90: 9, max: 9 });
+    assert.deepEqual(lag.wireAdjustedMs, { p50: 19, p90: 19 });
   } finally {
     feed.close();
   }

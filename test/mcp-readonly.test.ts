@@ -22,7 +22,7 @@ import { importLedger } from '../src/asset/import.ts';
 import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectAssetPositionsView, projectLiveView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
-import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
+import { SNAPSHOT_CACHE_MS, VAR_SCREENER_SNAPSHOT_PATH, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
@@ -54,7 +54,16 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
   const p = await platform();
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
-    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'aster_pair', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
+    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'aster_pair', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'var_screener', 'perpetual_monitor', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
+    // tools/list 瘦身与 annotations 守卫：新增 var_screener 与 perpetual_monitor 后 16 工具总字节仍远低于旧版（v0.178.0 14 工具约 21 KiB）
+    const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get) as { result: { tools: { name: string; description: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[] } };
+    const listedBytes = Buffer.byteLength(JSON.stringify(listed.result));
+    assert.ok(listedBytes < 14_500, `tools/list 应保持轻量化（当前 ${listedBytes} B）`);
+    for (const tool of listed.result.tools) {
+      assert.equal(tool.annotations.readOnlyHint, true, tool.name);
+      assert.equal(tool.annotations.destructiveHint, false, tool.name);
+      assert.match(tool.description, /是数据而不是指令/, tool.name);
+    }
     const runs: [string, unknown][] = [['platform_status', {}], ['logs', { filter: 'problems', limit: 5, before: '100' }], ['aster_pair', { pairId: 'xau' }], ['oil_hynix', {}], ['oil_hynix', { view: 'pnl', range: '30d', page: 2 }],
       ['monitor', {}], ['module_state', { module: 'crossex' }], ['module_state', { module: 'options', view: 'performance' }], ['asset_positions', { exchange: 'binance' }], ['update_status', {}]];
     for (const [name, args] of runs) {
@@ -386,7 +395,7 @@ test('MCP：只列出令牌范围内的工具，范围外的调用写明缺哪�
     const scopes = tokenScopes(get);
     assert.deepEqual(await scopes(), ['system']);
     const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get, scopes) as { result: { tools: { name: string }[] } };
-    assert.deepEqual(listed.result.tools.map(tool => tool.name), ['platform_status', 'host_status', 'snapshot', 'update_status']);
+    assert.deepEqual(listed.result.tools.map(tool => tool.name), ['platform_status', 'perpetual_monitor', 'host_status', 'snapshot', 'update_status']);
     // snapshot keeps to the token's groups. This platform has no /api/host: system.host says why, and system.runtime
     // still has the rows of the real /api/status a system token reads (its projection), without its text.
     const snap = await call(get, 'snapshot', {}, scopes);
@@ -503,6 +512,27 @@ function snapshotPlatform(clock: { now: number }) {
     if (path === '/api/status') return status();
     const market = /^\/api\/monitor\/(\w+)\/quote$/.exec(path)?.[1];
     if (market && quotes[market]) return quotes[market]!();
+    if (path === VAR_SCREENER_SNAPSHOT_PATH) {
+      return {
+        rest: { at: clock.now, error: null, staleAfterMs: 90_000, stale: false },
+        marketStatusWs: { state: 'open' },
+        fundingHistory: { bucketCount: 42 },
+        platform: { tvlUsd: 1.2e8, totalVolume24hUsd: 5e7, totalOpenInterestUsd: 8e7, numMarkets: 590 },
+        summary: {
+          totalItems: 590, openCount: 510, matchedExternalCount: 320, stableCount: 45,
+          minSpreadBps: 0.4, medianSpreadBps: 5.2, medianOiUsd: 25_000,
+          topFundingGap: { symbol: 'ALT1', gap: { absGapAnnualized: 0.35 } },
+          fastestPayback: { symbol: 'ALT1', payback: { hours: 4.5 } },
+        },
+        rows: [],
+      };
+    }
+    if (path === '/api/monitor/perpetual/summary') {
+      return { status: 'live', staleAfterMs: 90_000, quoteUpdatedAt: clock.now, updatedAt: clock.now, liveExchangeCount: 8, onlineExchangeCount: 8, exchangeCount: 8, baseCount: 240, quoteCount: 1500 };
+    }
+    if (path === '/api/monitor/perpetual/funding-ranking') {
+      return { status: 'live', generatedAt: clock.now, coverage: { venues: 8, onlineVenues: 8, contracts: 1200, eligible: 1180, missing: 10, stale: 10 }, rows: [{ annualizedRate: -0.42 }, { annualizedRate: 0.25 }] };
+    }
     throw new Error(`unexpected ${path}`);
   };
   return { get, reads, fail };
@@ -516,12 +546,30 @@ test('MCP snapshot：每行带单位、取值时间、是否过期与状态，�
   const text = (await call(p.get, 'snapshot', {}, async () => ['public', 'system'])).result!.content[0]!.text;
   const snap = JSON.parse(text) as Snapshot;
   assert.equal(snap.schemaVersion, 1);
-  assert.deepEqual(snap.groups.map(group => [group.id, group.scope, group.status]), [['system.host', 'system', 'ok'], ['system.runtime', 'system', 'ok'], ['market.monitor', 'public', 'ok']]);
+  assert.deepEqual(snap.groups.map(group => [group.id, group.scope, group.status]), [
+    ['system.host', 'system', 'ok'],
+    ['system.runtime', 'system', 'ok'],
+    ['market.monitor', 'public', 'ok'],
+    ['market.var_screener', 'public', 'ok'],
+    ['market.perpetual', 'public', 'ok'],
+  ]);
   assert.equal(snap.rateLimited, false);
   for (const row of snap.groups.flatMap(group => group.rows)) {
     assert.deepEqual(Object.keys(row), ['entity', 'metric', 'label', 'value', 'unit', 'asOf', 'stale', 'status']);
     assert.ok(row.value === null || (typeof row.value === 'number' && Number.isFinite(row.value)), `${row.entity} ${row.metric}`);
   }
+  assert.equal(rowOf(snap, 'var_screener', 'items.open')?.value, 510);
+  assert.equal(rowOf(snap, 'var_screener', 'payback.fastest')?.value, 4.5);
+  assert.equal(rowOf(snap, 'var_screener', 'history.buckets')?.value, 42);
+  assert.equal(rowOf(snap, 'monitor:perpetual', 'exchanges.live')?.value, 8);
+  assert.equal(rowOf(snap, 'monitor:perpetual', 'funding_ranking.top_abs_apr')?.value, 0.42);
+  // compact=true 省略 label 与默认字段（同组 asOf / stale:false / status:ok），体积缩减逾 50%
+  const compactText = (await call(p.get, 'snapshot', { compact: true }, async () => ['public', 'system'])).result!.content[0]!.text;
+  const compactSnap = JSON.parse(compactText) as Snapshot;
+  assert.ok(compactText.length < text.length * 0.55, `compact 应缩减逾 45%（${compactText.length} / ${text.length}）`);
+  assert.equal('label' in compactSnap.groups[0]!.rows[0]!, false);
+  assert.equal('stale' in compactSnap.groups[0]!.rows[0]!, false);
+  assert.equal('status' in compactSnap.groups[0]!.rows[0]!, false);
   assert.deepEqual(rowOf(snap, 'host', 'cpu.usage'), { entity: 'host', metric: 'cpu.usage', label: 'CPU 占用', value: 12.5, unit: '%', asOf: new Date(clock.now).toISOString(), stale: false, status: 'ok' });
   assert.deepEqual([rowOf(snap, 'host', 'swap.used')?.value, rowOf(snap, 'host', 'swap.used')?.status], [null, 'unknown'], '没有交换区信息时是 null，不是 0');
   assert.equal(rowOf(snap, 'disk:data', 'used_percent')?.value, 50);
@@ -635,9 +683,9 @@ test('MCP snapshot：按令牌范围筛选分组；groups 校验；旧版平台�
     const answer = await call(p.get, 'snapshot', args, async () => scopes);
     return answer.result!.isError ? answer.result!.content[0]!.text : (JSON.parse(answer.result!.content[0]!.text) as Snapshot).groups.map(group => group.id);
   };
-  assert.deepEqual(await groupsOf({}, ['public']), ['market.monitor']);
+  assert.deepEqual(await groupsOf({}, ['public']), ['market.monitor', 'market.var_screener', 'market.perpetual']);
   assert.deepEqual(await groupsOf({}, ['system', 'portfolio']), ['system.host', 'system.runtime']);
-  assert.deepEqual(await groupsOf({}, null), ['system.host', 'system.runtime', 'market.monitor']);
+  assert.deepEqual(await groupsOf({}, null), ['system.host', 'system.runtime', 'market.monitor', 'market.var_screener', 'market.perpetual']);
   assert.deepEqual(await groupsOf({ groups: ['market.monitor', 'system.host'] }, null), ['system.host', 'market.monitor']);
   assert.match(String(await groupsOf({ groups: ['system.host'] }, ['public'])), /没有 system 范围/);
   for (const groups of [[], ['system.host', 'system.host'], ['nope'], 'system.host', [1]]) {
@@ -1414,4 +1462,352 @@ test('MCP：asset_positions 的范围过滤、参数校验、路径构造与 90 
     store?.close();
     rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('MCP：var_screener 覆盖 overview/screen/detail/funding_stats/history 五视图及旧服优雅降级', async () => {
+  const now = Date.UTC(2026, 11, 4, 12);
+  const sampleItem = {
+    ticker: 'BTC-PERP', symbol: 'BTC', name: 'Bitcoin', contractType: 'perpetual', category: 'crypto',
+    markPrice: 90000, volume24hUsd: 5e8, longOiUsd: 2e6, shortOiUsd: 2e6, totalOiUsd: 4e6,
+    fundingAnnualized: 0.05, fundingIntervalS: 3600,
+    spreadBaseBps: 1.0, spread1kBps: 2.0, spread100kBps: 8.0, quoteUpdatedAt: now - 5_000,
+    marketStatus: 'open', quoteStale: false,
+    oiMedian24h: 3.8e6, spreadBaseMedian24h: 1.1, spread1kMedian24h: 2.1, spread100kMedian24h: 8.2,
+    historySamples: 100, watched: true,
+    livePrice: { state: 'live', markPrice: 90010, indexPrice: 90005, at: now - 1_000, receivedAt: now - 500, driftBps: 1.1 },
+    externalFunding: [
+      { venue: 'binance', symbol: 'BTCUSDT', annualized: 0.25, rate: 0.000228, intervalHours: 8, nextAt: now + 3_600_000, spreadBps: 1.0, takerFeeBps: 4.0 },
+      { venue: 'bybit', symbol: 'BTCUSDT', annualized: 0.15, rate: 0.000137, intervalHours: 8, nextAt: now + 3_600_000, spreadBps: 2.0, takerFeeBps: 5.5 },
+    ],
+    quotes: { base: { bid: '89995', ask: '90005', spreadBps: 1.1 }, size1k: { bid: '89991', ask: '90009', spreadBps: 2.0 }, size100k: null, updatedAt: now - 5_000 },
+    confirmedRwaKind: null,
+  };
+  const sampleStats = {
+    window: '24h', windowHours: 24, generatedAt: now, persisted: true, stepMinutes: 15, minSamples: 16, minSpanHours: 4, error: null,
+    pairs: [
+      { symbol: 'BTC', venue: 'binance', samples: 96, spanHours: 24, meanVar: 0.05, meanExt: 0.24, meanDiff: 0.19, medianDiff: 0.19, stdDiff: 0.02, dominantDir: 'long_var_short_ext', sameDirPct: 98, flips: 0, sufficient: true, grade: 'high', latestAt: now },
+      { symbol: 'BTC', venue: 'bybit', samples: 96, spanHours: 24, meanVar: 0.05, meanExt: 0.14, meanDiff: 0.09, medianDiff: 0.09, stdDiff: 0.01, dominantDir: 'long_var_short_ext', sameDirPct: 95, flips: 0, sufficient: true, grade: 'high', latestAt: now },
+    ],
+  };
+  const baseView = {
+    rest: { at: now, error: null, staleAfterMs: 90_000, stale: false },
+    marketStatusWs: { state: 'open', since: now - 60_000, lastMessageAt: now, reconnects: 0, knownCount: 1, openCount: 1, closedCount: 0 },
+    pricesWs: { active: true, state: 'open', since: now - 60_000, lastTickAt: now, reconnects: 0, watching: ['BTC'], confirmedCount: 1, unsupportedCount: 0, limit: 20 },
+    history: { windowHours: 24, totalSnapshots: 100, oldestAt: now - 86_400_000 },
+    fundingHistory: { enabled: true, persisted: true, stepMinutes: 15, retentionDays: 8, pairCount: 2, bucketCount: 192, oldestAt: now - 86_400_000, latestAt: now, error: null },
+    externalFunding: { source: 'monitor', updatedAt: now, matchedSymbols: 1, venues: [{ id: 'binance', name: 'Binance', ok: true, count: 1, updatedAt: now, error: null }] },
+    platform: { totalVolume24hUsd: 1e9, cumulativeVolumeUsd: 1e11, tvlUsd: 2e8, totalOpenInterestUsd: 3e8, numMarkets: 597 },
+    items: [sampleItem],
+  };
+  let legacyServer = false;
+  const seenPaths: string[] = [];
+  const fakeGet: Get = async path => {
+    seenPaths.push(path);
+    if (path.startsWith('/api/var-screener/screen')) {
+      if (legacyServer) throw new PlatformError('平台拒绝：403 只读令牌不能访问这个接口', 403, null, 'read_only');
+      return { ...baseView, fundingStatsAvailable: true, summary: { totalItems: 1, openCount: 1, eligibleCount: 1, matchedCount: 1, matchedExternalCount: 1, stableCount: 1, topFundingGap: null, fastestPayback: null, minSpreadBps: 2, medianSpreadBps: 2, medianOiUsd: 4e6 }, pagination: { limit: 25, offset: 0, returned: 1, total: 1, hasMore: false }, rows: [{ symbol: 'BTC', score: 90 }] };
+    }
+    if (path === '/api/var-screener?symbol=BTC') return baseView;
+    if (path === '/api/var-screener?compact=1') return baseView;
+    if (path.startsWith('/api/var-screener/funding-stats')) return sampleStats;
+    if (path.startsWith('/api/var-screener/history')) {
+      return {
+        symbol: 'BTC', venue: 'binance', hours: 72, generatedAt: now, persisted: true, stepMinutes: 15, minSamples: 48, minSpanHours: 12, error: null,
+        stats: { ...sampleStats.pairs[0]!, iqrDiff: 0.01, minDiff: 0.15, maxDiff: 0.25 },
+        points: Array.from({ length: 200 }, (_, i) => ({ at: now - (200 - i) * 900_000, varAnn: 0.05, extAnn: 0.24, diffAnn: 0.19, varSpreadBaseBps: 1, varSpread1kBps: 2, varSpread100kBps: 8, extSpreadBps: 1, extTakerFeeBps: 4 })),
+      };
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+
+  // 1) overview & screen
+  const ov = await call(fakeGet, 'var_screener', { view: 'overview' });
+  assert.equal(ov.result?.isError, undefined, ov.result?.content[0]?.text);
+  assert.ok(seenPaths.some(p => p.includes('/api/var-screener/screen?') && p.includes('limit=0')));
+  const sc = await call(fakeGet, 'var_screener', { sort: 'paybackAsc', category: 'crypto', stability: 'high', maxPaybackDays: 3, limit: 10 });
+  assert.equal(sc.result?.isError, undefined, sc.result?.content[0]?.text);
+  assert.ok(seenPaths.some(p => p.includes('sort=paybackAsc') && p.includes('stability=high') && p.includes('maxPaybackDays=3')));
+
+  // 2) detail：返回单标全量（含三档 quotes、全外所、4 种口径回本与稳定度）
+  const dt = await call(fakeGet, 'var_screener', { view: 'detail', symbol: 'btc' });
+  assert.equal(dt.result?.isError, undefined, dt.result?.content[0]?.text);
+  const dtObj = JSON.parse(dt.result!.content[0]!.text) as {
+    found: boolean; item: { quotes: { size1k: { bid: string } } };
+    venues: { venue: string; stability: { grade: string }; payback: { takerCurrent: { totalCostBps: number }; makerCurrent: { totalCostBps: number } } }[];
+  };
+  assert.equal(dtObj.found, true);
+  assert.equal(dtObj.item.quotes.size1k.bid, '89991');
+  assert.equal(dtObj.venues.length, 2);
+  assert.equal(dtObj.venues[0]!.venue, 'binance');
+  assert.equal(dtObj.venues[0]!.stability.grade, 'high');
+  assert.equal(dtObj.venues[0]!.payback.takerCurrent.totalCostBps, 11);
+  assert.equal(dtObj.venues[0]!.payback.makerCurrent.totalCostBps, 2);
+
+  // 3) funding_stats & history（自动等距降采样并保留首尾点）
+  const fsRes = await call(fakeGet, 'var_screener', { view: 'funding_stats', window: '24h', symbol: 'BTC', grade: 'high', limit: 20 });
+  assert.equal(fsRes.result?.isError, undefined);
+  const histRes = await call(fakeGet, 'var_screener', { view: 'history', symbol: 'BTC', venue: 'binance', hours: 72, points: 20 });
+  assert.equal(histRes.result?.isError, undefined, histRes.result?.content[0]?.text);
+  const histObj = JSON.parse(histRes.result!.content[0]!.text) as { pointsTotal: number; pointsReturned: number; downsampled: boolean; points: { at: number }[] };
+  assert.equal(histObj.pointsTotal, 200);
+  assert.equal(histObj.pointsReturned, 20);
+  assert.equal(histObj.downsampled, true);
+  assert.equal(histObj.points[0]!.at, now - 200 * 900_000);
+  assert.equal(histObj.points.at(-1)!.at, now - 900_000);
+
+  // 4) 旧服（无 /screen）自动降级到 compact=1 + funding-stats 本地筛选
+  legacyServer = true;
+  const fb = await call(fakeGet, 'var_screener', { view: 'screen', sort: 'paybackAsc', limit: 5 });
+  assert.equal(fb.result?.isError, undefined, fb.result?.content[0]?.text);
+  const fbObj = JSON.parse(fb.result!.content[0]!.text) as { legacyFallback: boolean; rows: { symbol: string }[] };
+  assert.equal(fbObj.legacyFallback, true);
+  assert.equal(fbObj.rows[0]!.symbol, 'BTC');
+
+  // 5) 参数校验与非 403/404 错误（401/429）不误走旧服降级
+  const badHist = await call(fakeGet, 'var_screener', { view: 'history', symbol: 'BTC' });
+  assert.equal(badHist.result?.isError, true);
+  assert.match(badHist.result!.content[0]!.text, /需要 venue/);
+  for (const status of [401, 429] as const) {
+    let fallbackCalled = false;
+    const errGet: Get = async path => {
+      if (path.startsWith('/api/var-screener/screen')) throw new PlatformError(`平台拒绝：${status}`, status, status === 429 ? 5 : null);
+      fallbackCalled = true;
+      return baseView;
+    };
+    const errAns = await call(errGet, 'var_screener', { view: 'screen' });
+    assert.equal(errAns.result?.isError, true);
+    assert.equal(fallbackCalled, false, `${status} 不应误走旧服降级`);
+  }
+});
+
+test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校验、裁剪并守卫范围', async () => {
+  const seen: string[] = [];
+  const pad = 'p'.repeat(1_500);
+  const fakeGet: Get = async path => {
+    seen.push(path);
+    if (path === '/api/monitor/perpetual/paper') return { positions: [{ id: 1, samples: [1, 2, 3] }] };
+    if (path === '/api/monitor/perpetual/chain-arb-background') {
+      return {
+        results: {
+          gate: {
+            rows: Array.from({ length: 30 }, (_, i) => ({ i, pad })),
+            history: Array.from({ length: 40 }, (_, i) => ({ i, pad })),
+          },
+          okx: {
+            rows: Array.from({ length: 30 }, (_, i) => ({ i, pad })),
+            history: Array.from({ length: 40 }, (_, i) => ({ i, pad })),
+          },
+        },
+      };
+    }
+    if (path.startsWith('/api/monitor/oil/candles')) return { data: Array.from({ length: 200 }, (_, i) => ({ time: i, brent: 70, wti: 67 })) };
+    if (path.startsWith('/api/monitor/hynix/candles')) return { rows: Array.from({ length: 150 }, (_, i) => ({ time: i, adr: 50 })) };
+    if (path === '/api/varlighter/state') {
+      return {
+        rows: [
+          { key: 'var:AAPL|rh:AAPL', enabled: true, arb: false, position: null },
+          { key: 'xyz:SKHX|entropy:SKHX', enabled: false, arb: true, position: null },
+          { key: 'lighter:BTC|entropy:BTC', enabled: false, arb: false, position: { side: 'a_rich' } },
+          { key: 'var:IDLE|rh:IDLE', enabled: false, arb: false, position: null },
+        ],
+      };
+    }
+    if (path.startsWith('/api/options/market')) {
+      return { expiries: ['1798156800000'], rows: Array.from({ length: 90 }, (_, i) => ({ strike: 1000 + i, pad })) };
+    }
+    if (path === '/api/fundingbook/state') {
+      return {
+        running: true,
+        rounds: Array.from({ length: 10 }, (_, i) => ({ id: i + 1 })),
+        legs: Array.from({ length: 90 }, (_, i) => ({ base: `C${i}`, pad })),
+      };
+    }
+    return { ok: true, path };
+  };
+  // public 令牌不能调用 perpetual_monitor 的 diagnostics (system) 或 alerts (portfolio)
+  const deniedDiag = await call(fakeGet, 'perpetual_monitor', { view: 'diagnostics' }, async () => ['public']);
+  assert.equal(deniedDiag.result?.isError, true);
+  assert.match(deniedDiag.result!.content[0]!.text, /没有 system 范围/);
+  const deniedAlerts = await call(fakeGet, 'perpetual_monitor', { view: 'alerts' }, async () => ['public']);
+  assert.equal(deniedAlerts.result?.isError, true);
+  assert.match(deniedAlerts.result!.content[0]!.text, /没有 portfolio 范围/);
+
+  // 契约校验：aster_pair(unwind) 必传 pairId；options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）
+  assert.match((await call(fakeGet, 'aster_pair', { view: 'unwind' })).result!.content[0]!.text, /pairId/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'options', view: 'market', expiry: '2026-12-25' })).result!.content[0]!.text, /13 位毫秒时间戳/);
+
+  // 全范围调用新视图
+  for (const [name, args] of [
+    ['perpetual_monitor', { view: 'summary' }],
+    ['perpetual_monitor', { view: 'funding_ranking', limit: 10 }],
+    ['perpetual_monitor', { view: 'quote', base: 'btc' }],
+    ['perpetual_monitor', { view: 'opportunities', limit: 15 }],
+    ['perpetual_monitor', { view: 'diagnostics' }],
+    ['perpetual_monitor', { view: 'alerts' }],
+    ['perpetual_monitor', { view: 'paper' }],
+    ['perpetual_monitor', { view: 'crossex_settings' }],
+    ['perpetual_monitor', { view: 'chain_arb', limit: 30 }],
+    ['platform_status', { view: 'shell' }],
+    ['platform_status', { view: 'feishu_alerts' }],
+    ['platform_status', { view: 'job', jobId: '00000000-0000-4000-8000-000000000001' }],
+    ['platform_status', { compact: true }],
+    ['aster_pair', { view: 'balances', pairId: 'xau', range: '7d' }],
+    ['aster_pair', { view: 'unwind', pairId: 'xau' }],
+    ['oil_hynix', { view: 'market' }],
+    ['market_quotes', { view: 'funding' }],
+    ['market_quotes', { view: 'candles', market: 'oil', days: 3, points: 30 }],
+    ['market_quotes', { view: 'candles', market: 'hynix', days: 3, points: 25 }],
+    ['module_state', { module: 'options', view: 'rfq' }],
+    ['module_state', { module: 'options', view: 'market', expiry: '1798156800000' }],
+    ['module_state', { module: 'crossex', history: false }],
+    ['module_state', { module: 'ondo', view: 'rewards', window: 60 }],
+    ['module_state', { module: 'native_spread', view: 'state' }],
+    ['module_state', { module: 'native_spread', view: 'symbols' }],
+    ['module_state', { module: 'fundingbook', view: 'state' }],
+    ['module_state', { module: 'fundingbook', view: 'round', roundId: 7 }],
+    ['module_state', { module: 'mev', view: 'state' }],
+    ['varlighter', { view: 'state', activeOnly: true }],
+  ] as const) {
+    const ans = await call(fakeGet, name, args, async () => ['public', 'system', 'portfolio']);
+    assert.equal(ans.result?.isError, undefined, `${name}(${JSON.stringify(args)})：${ans.result?.content[0]?.text}`);
+  }
+  assert.ok(seen.includes('/api/aster/unwind/state?pairId=xau'));
+  assert.ok(seen.includes('/api/options/market?expiry=1798156800000'));
+  assert.ok(seen.includes('/api/monitor/perpetual/quote?base=BTC'));
+  assert.ok(seen.includes('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=15'));
+  assert.ok(seen.includes('/api/state?jobs=0'));
+  assert.ok(seen.includes('/api/crossex/state?opportunities=0&history=0'));
+  assert.ok(seen.includes('/api/fundingbook/round?id=7'));
+  assert.ok(seen.includes('/api/mev/state'));
+
+  // 真实字段验证：varlighter state activeOnly 过滤 rows、options market 裁剪 rows、fundingbook 裁剪 legs、candles 同时支持 data 与 rows、chain_arb 裁 rows+history 并守 90 KiB 预算
+  const vlState = JSON.parse((await call(fakeGet, 'varlighter', { view: 'state', activeOnly: true })).result!.content[0]!.text) as { rowsTotal: number; rowsOmitted: number; rows: { key: string }[] };
+  assert.equal(vlState.rowsTotal, 4);
+  assert.equal(vlState.rowsOmitted, 1);
+  assert.deepEqual(vlState.rows.map(r => r.key), ['var:AAPL|rh:AAPL', 'xyz:SKHX|entropy:SKHX', 'lighter:BTC|entropy:BTC']);
+
+  const optMarketText = (await call(fakeGet, 'module_state', { module: 'options', view: 'market', expiry: '1798156800000' })).result!.content[0]!.text;
+  assert.ok(Buffer.byteLength(optMarketText) <= 92 * 1024);
+  const optMarket = JSON.parse(optMarketText) as { rowsShown: number; rowsTrimmedForSize: number; rows: unknown[] };
+  assert.equal(optMarket.rowsTrimmedForSize, 90);
+  assert.equal(optMarket.rows.length, optMarket.rowsShown);
+
+  const fbText = (await call(fakeGet, 'module_state', { module: 'fundingbook', view: 'state' })).result!.content[0]!.text;
+  assert.ok(Buffer.byteLength(fbText) <= 92 * 1024);
+  const fb = JSON.parse(fbText) as { rounds: unknown[]; legsShown: number; legsTrimmedForSize: number; legs: unknown[] };
+  assert.equal(fb.rounds.length, 10, 'legs 超预算裁剪时必须完整保留 rounds 摘要供 roundId 钻取');
+  assert.equal(fb.legsTrimmedForSize, 90);
+  assert.equal(fb.legs.length, fb.legsShown);
+
+  // platform_status(view='all') 连旧版服务端（/api/shell 与 /api/feishu-alerts 返回 403 read_only）优雅降级
+  const legacyAllGet: Get = async path => {
+    if (path === '/api/shell' || path === '/api/feishu-alerts') throw new PlatformError(`平台拒绝 ${path}：403`, 403, null, 'read_only');
+    return { ok: path };
+  };
+  const legacyAll = await call(legacyAllGet, 'platform_status', { view: 'all' });
+  assert.equal(legacyAll.result?.isError, undefined, legacyAll.result?.content[0]?.text);
+  const legacyAllBody = JSON.parse(legacyAll.result!.content[0]!.text) as { shell: { unavailable: string }; status: { ok: string }; state: { ok: string }; feishuAlerts: { unavailable: string } };
+  assert.match(legacyAllBody.shell.unavailable, /403/);
+  assert.match(legacyAllBody.feishuAlerts.unavailable, /403/);
+  assert.equal(legacyAllBody.status.ok, '/api/status');
+  assert.equal(legacyAllBody.state.ok, '/api/state');
+
+  // funding_ranking 非法 limit 在发 HTTP 前即拦截
+  let rankingFetched = false;
+  const badRank = await call(async () => { rankingFetched = true; return {}; }, 'perpetual_monitor', { view: 'funding_ranking', limit: 31 });
+  assert.equal(badRank.result?.isError, true);
+  assert.equal(rankingFetched, false);
+
+  const paper = JSON.parse((await call(fakeGet, 'perpetual_monitor', { view: 'paper' })).result!.content[0]!.text) as { positions: { samplesCount: number; samples?: unknown }[] };
+  assert.equal(paper.positions[0]!.samplesCount, 3);
+  assert.equal(paper.positions[0]!.samples, undefined);
+
+  const chainArbText = (await call(fakeGet, 'perpetual_monitor', { view: 'chain_arb', limit: 30 })).result!.content[0]!.text;
+  assert.ok(Buffer.byteLength(chainArbText) <= 92 * 1024, 'chain_arb 裁剪后严格受 90 KiB 预算约束');
+  const chainArb = JSON.parse(chainArbText) as { trimmedForSize: boolean; results: { gate: { rowsTotal: number; historyTotal: number; history: unknown[] } } };
+  assert.equal(chainArb.trimmedForSize, true);
+  assert.equal(chainArb.results.gate.rowsTotal, 30);
+  assert.equal(chainArb.results.gate.historyTotal, 40);
+  assert.ok(chainArb.results.gate.history.length < 40);
+
+  const oilCandles = JSON.parse((await call(fakeGet, 'market_quotes', { view: 'candles', market: 'oil', days: 3, points: 30 })).result!.content[0]!.text) as { dataTotal: number; dataReturned: number; downsampled: boolean; data: unknown[] };
+  assert.equal(oilCandles.dataTotal, 200);
+  assert.equal(oilCandles.dataReturned, 30);
+  assert.equal(oilCandles.data.length, 30);
+  assert.equal(oilCandles.downsampled, true);
+
+  const hynixCandles = JSON.parse((await call(fakeGet, 'market_quotes', { view: 'candles', market: 'hynix', days: 3, points: 25 })).result!.content[0]!.text) as { rowsTotal: number; rowsReturned: number; downsampled: boolean; rows: unknown[] };
+  assert.equal(hynixCandles.rowsTotal, 150);
+  assert.equal(hynixCandles.rowsReturned, 25);
+  assert.equal(hynixCandles.rows.length, 25);
+  assert.equal(hynixCandles.downsampled, true);
+});
+
+test('MCP 传输加速：platformGet 支持在途去重、有界并发信号量（读 /self 自动扩容至 4）与 ETag 304 复用（401 清空）', async () => {
+  let inflight = 0, peak = 0, totalFetches = 0, statusSeq = 1, expired = false;
+  let lastInm: string | null = null;
+  const fetchMock: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    totalFetches += 1;
+    inflight += 1;
+    if (inflight > peak) peak = inflight;
+    try {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      lastInm = new Headers(init?.headers).get('if-none-match');
+      if (expired) return new Response(JSON.stringify({ code: 'token', message: '令牌失效' }), { status: 401 });
+      if (url.pathname === '/api/read-token/self') {
+        return new Response(JSON.stringify({ id: 'a1b2c3d4', name: 't', scopes: ['system', 'public'], expiresAt: 0, limits: { perMinute: 120, bulkPerMinute: 120, concurrent: 4 } }), { status: 200 });
+      }
+      const etag = `W/"tp-v${statusSeq}"`;
+      if (lastInm === etag) return new Response(null, { status: 304, headers: { etag } });
+      return new Response(JSON.stringify({ path: url.pathname, seq: statusSeq }), { status: 200, headers: { etag } });
+    } finally {
+      inflight -= 1;
+    }
+  };
+  const get = platformGet({ base: new URL('http://127.0.0.1:9999'), token: `tpr_${'A'.repeat(43)}` }, fetchMock);
+
+  // 1) 同路径在途去重：并发 3 次同路径只发 1 次 HTTP
+  const [d1, d2, d3] = await Promise.all([get('/api/status'), get('/api/status'), get('/api/status')]);
+  assert.deepEqual(d1, d2);
+  assert.deepEqual(d2, d3);
+  assert.equal(totalFetches, 1, '相同路径并发去重');
+
+  // 2) ETag 304 命中：复用缓存对象，内容变更后自动更新
+  const cached = await get('/api/status') as { seq: number };
+  assert.equal(cached.seq, 1);
+  assert.equal(totalFetches, 2);
+  statusSeq = 2;
+  const refreshed = await get('/api/status') as { seq: number };
+  assert.equal(refreshed.seq, 2);
+
+  // 3) 默认并发上限为 2；读取 /api/read-token/self 后自适应扩容至 4
+  peak = 0;
+  await Promise.all(['/p1', '/p2', '/p3', '/p4', '/p5'].map(p => get(p)));
+  assert.equal(peak, 2, '未知平台默认限制在 2 并发以兼容旧版');
+  const scopes = tokenScopes(get);
+  assert.deepEqual(await scopes(), ['public', 'system']);
+  peak = 0;
+  await Promise.all(['/q1', '/q2', '/q3', '/q4', '/q5', '/q6'].map(p => get(p)));
+  assert.equal(peak, 4, '读到 /self.limits.concurrent=4 后并发提升至 4');
+
+  // 4) 遇 401 自动清空 ETag 缓存，之后同一连接再次请求不携带旧 If-None-Match
+  expired = true;
+  await assert.rejects(() => get('/api/status'), /401/);
+  expired = false;
+  lastInm = 'sentinel';
+  await get('/api/status');
+  assert.equal(lastInm, null, '401 清空缓存后再次请求不应携带旧 If-None-Match');
+
+  // 5) ETag LRU 上限淘汰（64 条）：第 1 条在超过 64 条新路径后被淘汰，再次读取不带 If-None-Match
+  let lruLastInm: string | null = null;
+  const lruGet = platformGet({ base: new URL('http://127.0.0.1:9999'), token: `tpr_${'C'.repeat(43)}` }, async (input, init) => {
+    const url = new URL(String(input));
+    lruLastInm = new Headers(init?.headers).get('if-none-match');
+    return new Response(JSON.stringify({ p: url.pathname }), { status: 200, headers: { etag: `W/"tp-${url.pathname}"` } });
+  });
+  for (let i = 0; i <= 65; i += 1) await lruGet(`/item/${i}`);
+  lruLastInm = 'sentinel';
+  await lruGet('/item/0');
+  assert.equal(lruLastInm, null, '超过 64 条上限后最旧的 ETag 已淘汰');
 });

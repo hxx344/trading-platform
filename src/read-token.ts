@@ -16,13 +16,13 @@ export const READ_TOKEN_TTL_MS = 90 * 86_400_000;
 /** The page and the sidebar warn from this long before expiry; the robot sends at 7 days and at 1 day. */
 export const READ_TOKEN_WARN_MS = 7 * 86_400_000;
 const REMINDERS = [{ key: '7d', beforeMs: 7 * 86_400_000 }, { key: '1d', beforeMs: 86_400_000 }] as const;
-/** Per token. */
-export const READ_TOKEN_PER_MINUTE = 30;
+/** Per token (aligned with workbench agent-feed; multi-source MCP tools & concurrent agent calls). */
+export const READ_TOKEN_PER_MINUTE = 120;
 /** Per token, counted apart from READ_TOKEN_PER_MINUTE: the paged exports a local backtest pulls (READ_TOKEN_BULK_ROUTES). */
 export const READ_TOKEN_BULK_PER_MINUTE = 120;
-export const READ_TOKEN_CONCURRENT = 2;
+export const READ_TOKEN_CONCURRENT = 4;
 /** All tokens together, so several cannot crowd out the trading work. */
-export const READ_TOKEN_TOTAL_CONCURRENT = 4;
+export const READ_TOKEN_TOTAL_CONCURRENT = 8;
 export const READ_TOKEN_MAX = 8;
 /** A token answer larger than this is refused with 413 rather than cut, so the caller narrows the query. */
 export const READ_TOKEN_MAX_BYTES = 512 * 1024;
@@ -52,7 +52,13 @@ export interface ReadTokenItem {
 }
 export interface ReadTokenView { tokens: ReadTokenItem[]; max: number; error: string | null }
 /** What a token reads about itself (GET /api/read-token/self): no digest, no key. */
-export interface ReadTokenSelf { id: string; name: string; scopes: ReadScope[]; expiresAt: number }
+export interface ReadTokenSelf {
+  id: string;
+  name: string;
+  scopes: ReadScope[];
+  expiresAt: number;
+  limits: { perMinute: number; bulkPerMinute: number; concurrent: number };
+}
 
 const digestOf = (token: string): Buffer => createHash('sha256').update(token).digest();
 const isInt = (value: unknown): value is number => Number.isSafeInteger(value);
@@ -257,7 +263,15 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
     },
     self(id) {
       const token = find(id);
-      return token ? { id: token.id, name: token.name, scopes: [...token.scopes], expiresAt: token.expiresAt } : null;
+      return token
+        ? {
+            id: token.id,
+            name: token.name,
+            scopes: [...token.scopes],
+            expiresAt: token.expiresAt,
+            limits: { perMinute: READ_TOKEN_PER_MINUTE, bulkPerMinute: READ_TOKEN_BULK_PER_MINUTE, concurrent: READ_TOKEN_CONCURRENT },
+          }
+        : null;
     },
     admit(id, bulk = false) {
       const at = now();
@@ -318,25 +332,48 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
  */
 export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadScope; query: readonly string[] }[] = [
   { path: '/api/status', scope: 'system', query: [] },
-  { path: '/api/state', scope: 'portfolio', query: [] },
+  { path: '/api/shell', scope: 'system', query: [] },
+  { path: '/api/feishu-alerts', scope: 'system', query: [] },
+  { path: '/api/state', scope: 'portfolio', query: ['jobs'] },
+  { path: /^\/api\/jobs\/[0-9a-f-]{36}$/i, scope: 'portfolio', query: [] },
   { path: /^\/api\/transfer-pairs\/[0-9A-Za-z_-]{1,64}\/history$/, scope: 'portfolio', query: ['before', 'limit'] },
+  // Pure local samples.sqlite read (src/service/balance-samples.ts), no exchange call.
+  { path: /^\/api\/transfer-pairs\/[0-9A-Za-z_-]{1,64}\/balances$/, scope: 'portfolio', query: ['range'] },
   { path: /^\/api\/adl\/pairs\/[0-9A-Za-z_-]{1,64}\/incidents$/, scope: 'portfolio', query: ['before', 'limit'] },
+  { path: '/api/aster/unwind/state', scope: 'portfolio', query: ['pairId'] },
   { path: '/api/logs', scope: 'portfolio', query: ['before', 'limit'] },
   { path: '/api/logs/problems', scope: 'portfolio', query: ['before', 'limit'] },
   { path: '/api/oil/state', scope: 'portfolio', query: [] },
+  { path: '/api/oil/market', scope: 'portfolio', query: [] },
   { path: '/api/hynix/state', scope: 'portfolio', query: [] },
+  { path: '/api/hynix/market', scope: 'portfolio', query: [] },
   { path: '/api/goldoil/state', scope: 'portfolio', query: [] },
+  { path: '/api/goldoil/market', scope: 'portfolio', query: [] },
   { path: '/api/oil/pnl', scope: 'portfolio', query: ['range', 'page'] },
   { path: '/api/oil/rules', scope: 'portfolio', query: [] },
   { path: '/api/monitor/state', scope: 'portfolio', query: [] },
   { path: '/api/monitor/oil/alerts', scope: 'portfolio', query: [] },
   { path: '/api/monitor/hynix/alerts', scope: 'portfolio', query: [] },
   { path: '/api/monitor/goldoil/alerts', scope: 'portfolio', query: [] },
+  { path: '/api/monitor/perpetual/alerts', scope: 'portfolio', query: [] },
+  { path: '/api/monitor/perpetual/paper', scope: 'portfolio', query: [] },
+  { path: '/api/monitor/perpetual/crossex-settings', scope: 'portfolio', query: [] },
+  { path: '/api/monitor/perpetual/chain-arb-background', scope: 'portfolio', query: [] },
+  { path: '/api/native-spread/state', scope: 'portfolio', query: [] },
+  { path: '/api/native-spread/symbols', scope: 'portfolio', query: [] },
+  { path: '/api/fundingbook/state', scope: 'portfolio', query: [] },
+  { path: '/api/fundingbook/round', scope: 'portfolio', query: ['id'] },
+  { path: '/api/mev/state', scope: 'portfolio', query: [] },
   { path: '/api/options/state', scope: 'portfolio', query: [] },
   { path: '/api/options/performance', scope: 'portfolio', query: [] },
+  // Pure in-memory option chain & RFQ snapshots (src/options/engine.ts), no exchange call.
+  { path: '/api/options/market', scope: 'portfolio', query: ['expiry'] },
+  { path: '/api/options/rfq', scope: 'portfolio', query: [] },
   // history=0 only leaves the recent trades and the account book out of the answer; funding would ask the exchange and stays out.
   { path: '/api/crossex/state', scope: 'portfolio', query: ['opportunities', 'history'] },
   { path: '/api/ondo/state', scope: 'portfolio', query: [] },
+  // Pure in-memory reward statistics (src/ondo/rewards.ts); rewards/book asks the exchange and stays out.
+  { path: '/api/ondo/rewards', scope: 'portfolio', query: ['window'] },
   { path: '/api/update', scope: 'system', query: [] },
   // docs/mcp.md 8.3: Var/Lighter (public market data and the strategy state, local database only), the server's own load,
   // the monitors' quote snapshots and the EQN feed. None asks an exchange; Var/Lighter's POSTs (backtest included) stay out.
@@ -358,13 +395,30 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/varlighter/lead/analyze', scope: 'portfolio', query: ['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series'] },
   { path: '/api/varlighter/order-bench', scope: 'portfolio', query: [] },
   { path: '/api/host', scope: 'system', query: [] },
+  { path: '/api/monitor/perpetual/diagnostics', scope: 'system', query: [] },
   { path: /^\/api\/monitor\/(oil|goldoil|hynix|anthropic)\/quote$/, scope: 'public', query: [] },
+  { path: /^\/api\/monitor\/(oil|hynix)\/funding$/, scope: 'public', query: [] },
+  { path: /^\/api\/monitor\/(oil|goldoil|hynix|anthropic)\/candles$/, scope: 'public', query: ['days'] },
+  { path: '/api/monitor/perpetual/summary', scope: 'public', query: [] },
+  { path: '/api/monitor/perpetual/funding-ranking', scope: 'public', query: [] },
+  { path: '/api/monitor/perpetual/quote', scope: 'public', query: ['base'] },
+  { path: '/api/monitor/perpetual/opportunities-v2', scope: 'public', query: ['quotes', 'limit'] },
   // Reading the moves keeps the EQN poll going for another 90 seconds (src/news/feed.ts): public, bounded, no credential.
   { path: '/api/news', scope: 'public', query: [] },
   { path: '/api/news/moves', scope: 'public', query: [] },
-  // 令牌读取不唤醒按需 WS / 公开 REST（touch: false），只读当前内存快照；支持 compact=1 / onlyOpen=1 避免超 512 KiB。
-  { path: '/api/var-screener', scope: 'public', query: ['compact', 'onlyOpen'] },
-  { path: '/api/var-screener/funding-stats', scope: 'public', query: ['window', 'venue', 'sufficient'] },
+  // 令牌读取不唤醒按需 WS / 公开 REST（touch: false），只读当前内存快照与本地历史；支持服务端筛选与分页避免超 512 KiB。
+  { path: '/api/var-screener', scope: 'public', query: ['compact', 'onlyOpen', 'symbol', 'venue', 'category'] },
+  {
+    path: '/api/var-screener/screen',
+    scope: 'public',
+    query: [
+      'q', 'category', 'contractType', 'venue', 'onlyOpen', 'hideStale', 'onlyLive',
+      'spreadTier', 'basis', 'minOi', 'maxOi', 'maxSpreadBps', 'minVolume24h',
+      'sort', 'window', 'paybackBasis', 'extExecMode', 'stability', 'maxPaybackDays',
+      'limit', 'offset', 'includeVenues',
+    ],
+  },
+  { path: '/api/var-screener/funding-stats', scope: 'public', query: ['window', 'venue', 'sufficient', 'symbol', 'grade', 'limit', 'offset'] },
   { path: '/api/var-screener/history', scope: 'public', query: ['symbol', 'venue', 'hours'] },
   // docs/mcp.md 9：资产账本仅开放实时持仓只读查询（受 TTL、3 路并发与只读权限校验约束）；其余 /api/asset/* 仍 403。
   { path: '/api/asset/positions', scope: 'portfolio', query: ['schemaVersion', 'exchange', 'wait'] },

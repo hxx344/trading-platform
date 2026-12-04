@@ -13,7 +13,7 @@ import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_H
 import { isSettingsPath, serveSettingsRoute } from './http-settings.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
 import { openSessionStore, type SessionInfo, type SessionStore } from './sessions.ts';
-import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, ReadTokenError, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens } from './read-token.ts';
+import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, READ_TOKEN_TOTAL_CONCURRENT, ReadTokenError, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens } from './read-token.ts';
 import type { Redactor } from './read-redact.ts';
 import type { WebApp } from './web-assets.ts';
 import type { UpdateView } from './service/update-types.ts';
@@ -32,8 +32,20 @@ export type ExecutorShell = () => { modules: Partial<ShellView['modules']>; moni
 
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 
-/** A token answer at least this large goes out gzip-compressed when the client takes it (docs/dexspread.md 33). */
-const TOKEN_GZIP_MIN_BYTES = 16 * 1024;
+/** A token answer at least this large goes out gzip-compressed when the client takes it (docs/mcp.md). */
+const TOKEN_GZIP_MIN_BYTES = 4 * 1024;
+const MAX_IF_NONE_MATCH_LENGTH = 256;
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header || header.length > MAX_IF_NONE_MATCH_LENGTH) return false;
+  const canonical = etag.startsWith('W/') ? etag.slice(2) : etag;
+  for (const part of header.split(',')) {
+    const tag = part.trim();
+    const norm = tag.startsWith('W/') ? tag.slice(2) : tag;
+    if (norm === canonical) return true;
+  }
+  return false;
+}
 
 const LOGIN_STYLE = '<style>'
   + '*{box-sizing:border-box}'
@@ -252,7 +264,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   }
   // A read-only token's answers are masked and size-capped on their way out; a session's pass unchanged (docs/mcp.md 3).
   // gzip: the client takes a gzip body; zipped: the bytes sent when the answer went out compressed (docs/dexspread.md 33).
-  const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; zipped?: number }>();
+  const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; ifNoneMatch?: string; zipped?: number }>();
   const readViews = new ReadViewCache();
   const negotiated = new WeakMap<ServerResponse, { key: string; known: string }>();
   const moduleReplyGuards = new WeakMap<ServerResponse, () => ModuleJsonReply | undefined>();
@@ -290,16 +302,31 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       answer.bytes = Buffer.byteLength(refusal);
       return sendJsonText(response, 413, refusal);
     }
+    // Control-plane handoff (e.g. split-mode legacy /api/update) is parsed directly by control/main.ts: never 304 or gzip it.
+    if (headers[CONTROL_HEADER] === '1') {
+      answer.bytes = bytes;
+      return sendJsonText(response, status, payload, headers);
+    }
+    const baseHeaders = answer.gzip ? { ...headers, vary: 'Accept-Encoding' } : headers;
+    // Weak ETag over the post-redaction, post-projection JSON payload (RFC 9110: encoding may vary with gzip; scope/key changes always miss).
+    const etag = status === 200 ? `W/"tp-${createHash('sha256').update(payload).digest('base64url').slice(0, 22)}"` : undefined;
+    if (etag && etagMatches(answer.ifNoneMatch, etag)) {
+      answer.bytes = 0;
+      response.writeHead(304, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...baseHeaders, etag });
+      response.end();
+      return;
+    }
+    const outHeaders = etag ? { ...baseHeaders, etag } : baseHeaders;
     answer.bytes = bytes;
-    if (!answer.gzip || bytes < TOKEN_GZIP_MIN_BYTES) return sendJsonText(response, status, payload, answer.gzip ? { ...headers, vary: 'Accept-Encoding' } : headers);
+    if (!answer.gzip || bytes < TOKEN_GZIP_MIN_BYTES) return sendJsonText(response, status, payload, outHeaders);
     // On libuv's thread pool, not this thread; the answer goes out whole either way.
     gzip(payload, { level: 4 }, (error, zipped) => {
       if (response.destroyed || response.headersSent) return;
       const lateRefusal = validate && !refusal ? checkReply(response, status) : undefined;
       if (lateRefusal) return send(response, lateRefusal.status, lateRefusal.body, headers, false);
-      if (error) return sendJsonText(response, status, payload, { ...headers, vary: 'Accept-Encoding' });
+      if (error) return sendJsonText(response, status, payload, outHeaders);
       answer.zipped = zipped.length;
-      sendJsonText(response, status, zipped, { ...headers, vary: 'Accept-Encoding', 'content-encoding': 'gzip' });
+      sendJsonText(response, status, zipped, { ...outHeaders, 'content-encoding': 'gzip' });
     });
   };
   /**
@@ -345,7 +372,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (!self && scope === null) return sendJson(response, 403, { code: 'read_only', message: '只读令牌不能访问这个接口' });
     if (scope !== null && !checked.scopes.includes(scope)) return sendJson(response, 403, { code: 'token_scope', scope, message: `这个令牌没有「${READ_SCOPE_NAMES[scope]}」（${scope}）范围，请在设置页生成带这个范围的令牌` });
     const release = readTokens!.admit(checked.id, READ_TOKEN_BULK_ROUTES.has(url.pathname));
-    if (!release) return sendJson(response, 429, { code: 'token_rate', message: `请求过于频繁：每个令牌每分钟最多 ${READ_TOKEN_PER_MINUTE} 次（样本、逐笔、信号的分页导出另计 ${READ_TOKEN_BULK_PER_MINUTE} 次）、同时 2 个，全部令牌同时最多 4 个` }, { 'retry-after': '5' });
+    if (!release) return sendJson(response, 429, { code: 'token_rate', message: `请求过于频繁：每个令牌每分钟最多 ${READ_TOKEN_PER_MINUTE} 次（样本、逐笔、信号的分页导出另计 ${READ_TOKEN_BULK_PER_MINUTE} 次）、同时 ${READ_TOKEN_CONCURRENT} 个，全部令牌同时最多 ${READ_TOKEN_TOTAL_CONCURRENT} 个` }, { 'retry-after': '5' });
     response.once('close', release);
     if (self) {
       const answer = readTokens!.self(checked.id);
@@ -353,7 +380,14 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     const redact = readTokens!.redactor();
     if (!redact) { release(); return sendJson(response, 401, { code: 'token', message: '令牌无效或已吊销' }); }
-    tokenAnswers.set(response, { redact, bytes: 0, scopes: checked.scopes, gzip: acceptsGzip(request.headers['accept-encoding']) });
+    const rawIfNoneMatch = request.headers['if-none-match'];
+    tokenAnswers.set(response, {
+      redact,
+      bytes: 0,
+      scopes: checked.scopes,
+      gzip: acceptsGzip(request.headers['accept-encoding']),
+      ...(typeof rawIfNoneMatch === 'string' && rawIfNoneMatch.length <= MAX_IF_NONE_MATCH_LENGTH ? { ifNoneMatch: rawIfNoneMatch } : {}),
+    });
     return serve(request, response, url, controlRoute(request.method, url.pathname));
   }
   const tokenThrottles = addressFailures(tokenThrottle);

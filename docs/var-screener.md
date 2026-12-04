@@ -76,10 +76,12 @@ market 和 executor 在各自私有状态目录使用同名 `var-screener-retry-
   - REST 每轮完成后等待 30 秒再开始下一轮，单次请求由 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时。遇到 429 时，重试还须等到 `Retry-After` 指定的时刻（5–120 秒，默认 30 秒）。失败时保留本次运行中上次成功的快照与中文原因。
   - 页面读写（`view({ touch: true })` / `setWatch`）触发 `touchViewer()` 唤醒 `/prices` WS 与兜底多所 REST，空闲 120 秒休眠；显式关注列表（最多 20 个标的）2 分钟未续期时回退到按默认双低规则自动挑出的前 20 个开市标的。
 - **HTTP 接口（`src/service/observer-http.ts` 声明路由，`src/http.ts` 校验权限）**：
-  - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；外所项附带可选 `spreadBps` / `takerFeeBps`，顶层附带 `fundingHistory` 元信息；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
-  - `GET /api/var-screener/funding-stats`：支持 `?window=24h|3d|7d`（默认 `24h`）及可选裁切参数 `venue=<已接入外所>`、`sufficient=0|1`；接入 204 缓存与只读令牌 `public` 白名单（允许参数 `['window', 'venue', 'sufficient']`），纯读内存缓存不触发外网请求；连接旧版 `market`（IPC 返回 404）时优雅返回 `501 unsupported`，正常断链返回 `503`。
+  - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）、`?compact=0|1`（精简名称并每标保留最高费差或指定外所 1 所），以及执行面后过滤 `?symbol=<SYM>`（单标全量，保留全部 11 所外所并由执行面目录附带三档原始买卖报价 `quotes` 与 `confirmedRwaKind`）、`?venue=<已接入外所>`、`?category=<类别>`；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
+  - `GET /api/var-screener/screen`：执行面基于全量未压缩视图与历史资金费统计运行共享 `src/var-screener/analytics.ts`（`filterAndRankVarScreener`），支持全部页面筛选条件、排序、双口径点差回本与稳定度评估、分页（`limit=0–200` 默认 `30`、`offset`、`includeVenues=0|1`），`limit=0` 仅返回状态与全市场 KPI（<2 KiB）；保持 `OBSERVER_PROTOCOL = 1` 不改 `market` IPC，旧版 `market` 下历史统计缺失时优雅降级并保留实时筛选与回本；只读令牌（`public` 范围）以 `touch: false` 纯本地只读。
+  - `GET /api/var-screener/funding-stats`：支持 `?window=24h|3d|7d`（默认 `24h`）及可选裁切参数 `venue=<已接入外所>`、`sufficient=0|1`、`symbol=<SYM>`、`grade=high|medium|medium_plus|low|insufficient`、`limit=0–2000`、`offset`；接入 204 缓存与只读令牌 `public` 白名单，纯读内存缓存不触发外网请求；连接旧版 `market`（IPC 返回 404）时优雅返回 `501 unsupported`，正常断链返回 `503`。
   - `GET /api/var-screener/history`：支持 `?symbol=<SYM>&venue=<VENUE>&hours=24|72|168`（默认 `24`）；返回单对 15 分钟桶完整时序点与详细统计（含 IQR 与极值），接入 204 缓存与只读令牌 `public` 白名单（允许参数 `['symbol', 'venue', 'hours']`），纯读本地库/内存不触发外网请求；旧版 `market` 返回 `501`。
   - `POST /api/var-screener/watch`：须带会话与 `x-pa-executor: 1`；接收 `{ symbols: string[] }`（最多 20 个 `/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/` 且剥离 `-PERP`/`-SWAP` 后非空，与 `VALID_WATCH_SYMBOL` 一致），同步 `/prices` 实时监控名单并返回 `{ watching, limit }`；前端 `web/src/api.ts` 已将其纳入只读查询类 POST 白名单（不误报写操作状态未知）。
+  - **只读 MCP 接入**：`tools/mcp/var-screener.ts` 提供 `var_screener` 工具（`overview`/`screen`/`detail`/`funding_stats`/`history` 五视图，连旧服自动回退），`snapshot` 工具新增 `market.var_screener` 组；详见 [mcp.md](mcp.md) 第 9 节。
 
 ## 5 页面（`#/var-screener`）
 

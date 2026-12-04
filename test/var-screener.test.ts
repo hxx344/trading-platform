@@ -1482,3 +1482,124 @@ test('外所盘口点差新鲜度校验、吃单费率换算与 600×6 满载 fu
   const prodSlice = { ...feed.fundingStats('24h'), pairs: feed.fundingStats('24h').pairs.slice(0, 1000) };
   assert.ok(Buffer.byteLength(JSON.stringify(prodSlice)) < 524_288, '1000 对 fundingStats 应小于 512 KiB');
 });
+
+test('Var 筛选服务端精准过滤：单标详查附三档原始买卖报价、/screen 全量筛选排序与 /funding-stats 裁切', async t => {
+  const { varScreenerHttp } = await import('../src/service/observer-http.ts');
+  const { registerModuleHttp } = await import('../src/module-routes.ts');
+  const { createExecutorServer } = await import('./executor-http-fixture.ts');
+  const { createReadTokens } = await import('../src/read-token.ts');
+  const { ObserverUnsupportedError } = await import('../src/service/observer-bridge.ts');
+  const { bindAccounts, createHarness } = await import('./harness.ts');
+
+  const now = Date.UTC(2026, 11, 4, 12);
+  const feed = createVarScreenerFeed({
+    now: () => now,
+    fetchImpl: async () => new Response(JSON.stringify({
+      listings: [
+        makeListing('BTC-PERP', { name: 'Bitcoin', mark: '90000', longOi: '500000', shortOi: '500000', baseSpread: '1.2', bid1k: '89991', ask1k: '90009', updatedAt: new Date(now - 5_000).toISOString() }),
+        makeListing('SMALL-PERP', { name: 'Small Coin', mark: '1', longOi: '2000', shortOi: '2000', baseSpread: '0.5', bid1k: '0.99995', ask1k: '1.00005', updatedAt: new Date(now - 5_000).toISOString() }),
+        makeListing('NVDA-PERP', { name: 'NVIDIA Corporation', mark: '150', longOi: '10000', shortOi: '10000', baseSpread: '3.0', bid1k: '149.97', ask1k: '150.03', updatedAt: new Date(now - 5_000).toISOString() }),
+      ],
+    }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    externalFunding: () => ({
+      running: () => true,
+      quotes: () => [
+        { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', fundingRate: 0.0005, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000, fundingAt: now - 1_000, bid: 90000, ask: 90009, bidAskAt: now - 1_000, takerFeeRate: 0.0004, takerFeeAt: now - 1_000, assetClass: 'crypto' },
+        { exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', fundingRate: 0.0002, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000, fundingAt: now - 1_000, bid: 90000, ask: 90018, bidAskAt: now - 1_000, takerFeeRate: 0.00055, takerFeeAt: now - 1_000, takerFeeSource: 'bybit-standard', assetClass: 'crypto' },
+        { exchange: 'binance', symbol: 'SMALLUSDT', base: 'SMALL', quoteCurrency: 'USDT', fundingRate: 0.001, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000, fundingAt: now - 1_000, bid: 1, ask: 1.0002, bidAskAt: now - 1_000, takerFeeRate: 0.0004, takerFeeAt: now - 1_000, assetClass: 'crypto' },
+      ],
+    }),
+    externalFundingFallback: false,
+    log: () => {},
+  });
+  t.after(() => feed.close());
+  await new Promise(r => setTimeout(r, 30));
+
+  let failStatsUnsupported = false;
+  const dir = mkdtempSync(join(tmpdir(), 'tp-vs-screen-'));
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const tokens = createReadTokens({ dir, log: () => {} });
+  const routes = registerModuleHttp([varScreenerHttp(() => ({
+    view: opts => feed.view(opts),
+    setWatch: syms => feed.setWatch(syms),
+    fundingStats: q => {
+      if (failStatsUnsupported) throw new ObserverUnsupportedError('旧版 market');
+      return feed.fundingStats(q.window, { venue: q.venue, sufficientOnly: q.sufficientOnly });
+    },
+    fundingHistory: (sym, venue, hours) => feed.fundingHistory(sym, venue, hours),
+    listingDetail: base => feed.listingDetail(base),
+  }))]);
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'vs-tok', session: 'vs-sess', readTokens: tokens, moduleHttp: routes, log: () => {} });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); h.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { token } = tokens.generate({ name: 'pub', scopes: ['public'] });
+  const get = (path: string) => fetch(base + path, { headers: { authorization: `Bearer ${token}` } });
+
+  // 1) 单标详查保留全名、全部外所并附带三档原始 quotes；传 -PERP 别名与组合 venue 过滤同样正确生效
+  const detailRes = await get('/api/var-screener?symbol=BTC');
+  assert.equal(detailRes.status, 200);
+  const detailBody = await detailRes.json() as { items: { symbol: string; name: string; externalFunding: { venue: string }[]; quotes: { base: { bid: string } | null; size1k: { bid: string } | null } | null }[] };
+  assert.equal(detailBody.items.length, 1);
+  assert.equal(detailBody.items[0]!.symbol, 'BTC');
+  assert.equal(detailBody.items[0]!.name, 'Bitcoin');
+  assert.equal(detailBody.items[0]!.externalFunding.length, 2, '单标详查保留全部外所');
+  assert.ok(detailBody.items[0]!.quotes?.size1k?.bid, '单标详查附带三档原始报价');
+
+  const aliasRes = await get('/api/var-screener?symbol=BTC-PERP&venue=binance');
+  assert.equal(aliasRes.status, 200);
+  const aliasBody = await aliasRes.json() as { items: { symbol: string; externalFunding: { venue: string }[]; quotes: { size1k: { bid: string } | null } | null }[] };
+  assert.equal(aliasBody.items.length, 1);
+  assert.ok(aliasBody.items[0]!.quotes?.size1k?.bid, 'BTC-PERP 归一化后仍能取到执行面三档原始报价');
+  assert.deepEqual(aliasBody.items[0]!.externalFunding.map(e => e.venue), ['binance'], 'symbol 与 venue 组合筛选按预期生效');
+
+  // 2) compact=1&venue=bybit 保留全部 3 标的（全市场百分位不丢）但仅留 bybit 外所
+  const venueRes = await get('/api/var-screener?compact=1&venue=bybit');
+  assert.equal(venueRes.status, 200);
+  const venueBody = await venueRes.json() as { items: { symbol: string; externalFunding: { venue: string }[] }[] };
+  assert.equal(venueBody.items.length, 3);
+  assert.deepEqual(venueBody.items.find(i => i.symbol === 'BTC')!.externalFunding.map(e => e.venue), ['bybit']);
+  assert.deepEqual(venueBody.items.find(i => i.symbol === 'SMALL')!.externalFunding, []);
+
+  // 3) /api/var-screener/screen：全量筛选排序 + 分页 + limit=0 摘要
+  const screenRes = await get('/api/var-screener/screen?sort=paybackAsc&limit=2&includeVenues=1');
+  assert.equal(screenRes.status, 200);
+  const screen = await screenRes.json() as {
+    fundingStatsAvailable: boolean;
+    summary: { totalItems: number; matchedCount: number; matchedExternalCount: number; fastestPayback: { symbol: string } | null };
+    pagination: { returned: number; total: number; hasMore: boolean };
+    rows: { symbol: string; score: number | null; focusPayback: { hours: number | null } | null; externalFunding?: unknown[] }[];
+  };
+  assert.equal(screen.fundingStatsAvailable, true);
+  assert.equal(screen.summary.totalItems, 3);
+  assert.equal(screen.summary.matchedExternalCount, 2);
+  assert.equal(screen.pagination.returned, 2);
+  assert.equal(screen.pagination.hasMore, true);
+  assert.equal(screen.rows[0]!.symbol, 'SMALL', 'SMALL 费差大且点差低，回本最快排第一');
+  assert.ok(screen.rows[0]!.focusPayback?.hours && screen.rows[0]!.focusPayback.hours > 0);
+  assert.ok(Array.isArray(screen.rows[0]!.externalFunding));
+
+  // limit=0 摘要体积极小且不含 rows
+  const overviewRes = await get('/api/var-screener/screen?limit=0&onlyOpen=1&hideStale=0');
+  assert.equal(overviewRes.status, 200);
+  const overviewText = await overviewRes.text();
+  assert.ok(Buffer.byteLength(overviewText) < 4096);
+  assert.equal((JSON.parse(overviewText) as { rows: unknown[] }).rows.length, 0);
+
+  // /funding-stats 新增 symbol/grade/limit 裁切
+  const statsRes = await get('/api/var-screener/funding-stats?window=24h&symbol=BTC&limit=1');
+  assert.equal(statsRes.status, 200);
+  const statsBody = await statsRes.json() as { pairs: { symbol: string }[]; totalPairs: number; hasMore: boolean };
+  assert.equal(statsBody.pairs.length, 1);
+  assert.equal(statsBody.pairs[0]!.symbol, 'BTC');
+  assert.equal(statsBody.totalPairs, 2);
+  assert.equal(statsBody.hasMore, true);
+
+  // 旧版 market 不支持 fundingStats 时 /screen 优雅降级返回 200
+  failStatsUnsupported = true;
+  const degraded = await get('/api/var-screener/screen?limit=5');
+  assert.equal(degraded.status, 200);
+  assert.equal((await degraded.json() as { fundingStatsAvailable: boolean }).fundingStatsAvailable, false);
+});

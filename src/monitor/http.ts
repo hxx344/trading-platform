@@ -125,7 +125,21 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
         guardMonitorReply(request, monitor, 'perpetual', state.controls?.perpetual?.revision);
         return { kind: 'sse', start: stream => streamSse.call(perpetual, stream) };
       }
-      return answer(200, perpetualRoute === 'quote' ? perpetual.snapshot() : perpetual.summary());
+      if (perpetualRoute === 'quote') {
+        const snap = perpetual.snapshot();
+        const rawBase = url.searchParams.get('base');
+        if (rawBase === null) return answer(200, snap);
+        const base = rawBase.trim().toUpperCase();
+        if (!/^[A-Z0-9._:-]{1,32}$/.test(base)) return answer(400, { code: 'invalid_query', message: 'base 须为有效的标的代码' });
+        const quotes = Array.isArray((snap as { quotes?: unknown }).quotes)
+          ? (snap as { quotes: { base?: unknown; symbol?: unknown }[] }).quotes
+          : [];
+        const filtered = quotes.filter(q =>
+          (typeof q.base === 'string' && q.base.toUpperCase() === base)
+          || (typeof q.symbol === 'string' && q.symbol.toUpperCase() === base));
+        return answer(200, { ...(snap as Record<string, unknown>), base, totalQuotes: quotes.length, quotes: filtered });
+      }
+      return answer(200, perpetual.summary());
     }
     // M-5a: the workbench's depth / exit (POST) and fx (GET) actions — one public read each, refused with the venue's reason.
     // M-5b1: metrics (POST) — the cached 24h volume and open interest of up to 30 pairs, registered for the 30 s refresh.
@@ -156,7 +170,31 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
       if (!collector) return answer(404, { code: 'not_found', message: '本服务没有配置合约价差行情监控' });
       const actions: Record<string, (() => unknown) | undefined> = {
         'GET diagnostics': collector.diagnostics, 'GET opportunities': collector.opportunities && (() => collector.opportunities!(1)),
-        'GET opportunities-v2': collector.opportunities && (() => collector.opportunities!(2)),
+        'GET opportunities-v2': collector.opportunities && (() => {
+          const rawQuotes = url.searchParams.get('quotes');
+          const rawLimit = url.searchParams.get('limit');
+          if (rawQuotes !== null && rawQuotes !== '0' && rawQuotes !== '1') {
+            throw new ContractError(400, 'invalid_query', 'quotes 须为 0 或 1');
+          }
+          let limit: number | undefined;
+          if (rawLimit !== null) {
+            if (!/^\d{1,3}$/.test(rawLimit) || Number(rawLimit) > 200) {
+              throw new ContractError(400, 'invalid_query', 'limit 须为 0–200 的整数');
+            }
+            limit = Number(rawLimit);
+          }
+          const view = collector.opportunities!(2);
+          if (rawQuotes === null && limit === undefined) return view;
+          if (!view || typeof view !== 'object') return view;
+          const obj = view as Record<string, unknown>;
+          const allQuotes = Array.isArray(obj.quotes) ? obj.quotes : [];
+          const allSignals = Array.isArray(obj.signals) ? obj.signals : [];
+          return {
+            ...obj,
+            ...(rawQuotes === '0' ? { quotes: [], quoteCount: allQuotes.length } : {}),
+            ...(limit !== undefined ? { signals: allSignals.slice(0, limit), totalSignals: allSignals.length } : {}),
+          };
+        }),
         'GET crossex-settings': collector.crossExSettings, 'GET alerts': collector.alerts,
         'PUT crossex-settings': collector.updateCrossExSettings && (async () => collector.updateCrossExSettings!(await request.readJson())),
         'PUT alerts': collector.alertsUpdate && (async () => collector.alertsUpdate!(await request.readJson())),

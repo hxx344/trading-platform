@@ -4,9 +4,9 @@
 export type ReadScope = 'public' | 'system' | 'portfolio';
 export const READ_SCOPES: readonly ReadScope[] = ['public', 'system', 'portfolio'];
 export const READ_SCOPE_TEXT: Record<ReadScope, { name: string; detail: string }> = {
-  public: { name: '公开行情', detail: '行情监控报价、EQN 快讯与异动行情' },
-  system: { name: '系统状态', detail: '运行状态（不含飞书消息原文与账户行情流）、服务器负载、在线更新' },
-  portfolio: { name: '账户与策略', detail: '日志、执行器、划转与 ADL、原油、海力士、金油、告警、期权、CrossEx、Ondo、DEX 价差、资产账本实时持仓' },
+  public: { name: '公开行情', detail: '行情监控报价/资金费/K 线、合约价差与资金费排行、Var 标的筛选（含历史资金费与回本）、EQN 快讯与异动' },
+  system: { name: '系统状态', detail: '模块清单、运行状态（不含飞书消息原文与账户行情流）、飞书告警开关、服务器负载、永续行情诊断、在线更新' },
+  portfolio: { name: '账户与策略', detail: '日志、执行器与任务、划转/余额/ADL/拆单平仓、原油/海力士/金油、告警与模拟盘、原生跨所、资金费组合、MEV、链上折价、期权、CrossEx、Ondo、DEX 价差、资产账本实时持仓' },
 };
 
 export interface ReadTokenItem {

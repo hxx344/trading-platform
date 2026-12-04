@@ -2,7 +2,7 @@
 import { VARIATIONAL_USER_AGENT } from '../vendor/variational-market.mjs';
 import {
   RAW_TICKER, asRecord, normalizeSymbol, parseVarTimestamp, positiveNumber,
-  type AssetCategory, type ContractType, type VarStatsListing, type VarStatsPlatformSummary,
+  type AssetCategory, type ContractType, type VarListingQuotes, type VarStatsListing, type VarStatsPlatformSummary,
 } from '../vendor/variational-stats.ts';
 
 // 保留旧的公开统计解析入口。
@@ -180,6 +180,10 @@ export interface VarScreenerItem extends VarStatsListing {
   watched: boolean;
   livePrice: VarPriceStateView;
   externalFunding: ExternalVenueFunding[];
+  /** 单标详查时由执行面目录附带的三档原始买卖报价（base / size1k / size100k）。 */
+  quotes?: VarListingQuotes | null;
+  /** 单标详查时附带的 /prices WS 实测确认 RWA 类型（equity / etf）。 */
+  confirmedRwaKind?: 'equity' | 'etf' | null;
 }
 
 export interface VarScreenerView {

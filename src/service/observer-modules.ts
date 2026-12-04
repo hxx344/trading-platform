@@ -84,6 +84,7 @@ export function prepareObserverModules({ config, dir, news, varScreener, marketC
     setWatch: varUnit.watch,
     fundingStats: varUnit.fundingStats,
     fundingHistory: varUnit.fundingHistory,
+    listingDetail: varUnit.listingDetail,
   });
   const modules = {
     news: {

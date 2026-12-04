@@ -267,3 +267,24 @@ test('拆分部署：执行面校验令牌后交回的 /api/update，控制面�
   assert.deepEqual(Object.keys(masked).sort(), ['available', 'checkFailed', 'checkedAt', 'checking', 'current', 'enabled', 'job', 'latest', 'pending']);
 });
 
+test('控制面透传 If-None-Match 头并原样回传 304 与 ETag', async t => {
+  const seen: (string | undefined)[] = [];
+  const { base } = await listener(t, (request, response) => {
+    seen.push(request.headers['if-none-match']);
+    if (request.headers['if-none-match'] === 'W/"tp-abc"') {
+      response.writeHead(304, { etag: 'W/"tp-abc"', 'cache-control': 'no-store' });
+      response.end();
+      return;
+    }
+    sendJson(response, 200, { ok: true }, { etag: 'W/"tp-abc"' });
+  });
+  const token = `tpr_${'A'.repeat(43)}`;
+  const first = await fetch(`${base}/api/status`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('etag'), 'W/"tp-abc"');
+  const second = await fetch(`${base}/api/status`, { headers: { authorization: `Bearer ${token}`, 'if-none-match': 'W/"tp-abc"' } });
+  assert.equal(second.status, 304);
+  assert.equal(second.headers.get('etag'), 'W/"tp-abc"');
+  assert.deepEqual(seen, [undefined, 'W/"tp-abc"']);
+});
+

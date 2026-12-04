@@ -6,9 +6,11 @@ import { ANTHROPIC_LEGS } from '../../src/vendor/anthropic-market.mjs';
 
 export type SnapshotScope = 'system' | 'public';
 export const SNAPSHOT_GROUPS = [
-  { id: 'system.host', scope: 'system', about: '服务器：CPU 占用与核数、1/5/15 分钟负载、内存与交换区、数据目录与系统盘、开机时长' },
-  { id: 'system.runtime', scope: 'system', about: '交易服务：运行时长、数据库 WAL 与写入等待、各执行循环的连续失败次数与距上次成功的秒数、行情服务与控制面进程、未恢复的告警数、进程内存与事件循环延迟、各服务连线' },
-  { id: 'market.monitor', scope: 'public', about: '行情监控的报价摘要：原油（Brent、WTI 与价差、资金费率）、金油比、海力士（ADR、本股折算与溢价）、Anthropic 各场所价格与资金费率' },
+  { id: 'system.host', scope: 'system', about: '服务器：CPU、负载、内存/交换区、磁盘、开机时长' },
+  { id: 'system.runtime', scope: 'system', about: '交易服务：运行时长、WAL/写等待、循环健康、进程与连线、事件循环延迟、告警数' },
+  { id: 'market.monitor', scope: 'public', about: '监控报价：原油、金油比、海力士溢价、Anthropic 各所价格与费率' },
+  { id: 'market.var_screener', scope: 'public', about: 'Var 标的筛选：平台 TVL/OI/成交额、开市/匹配/稳态数、极值点差/费差/回本与历史桶' },
+  { id: 'market.perpetual', scope: 'public', about: '合约价差监控：在线交易所/盘口数、资金费排行覆盖与最高年化费率' },
 ] as const satisfies readonly { id: string; scope: SnapshotScope; about: string }[];
 export type SnapshotGroupId = typeof SNAPSHOT_GROUPS[number]['id'];
 export const SNAPSHOT_GROUP_IDS: readonly SnapshotGroupId[] = SNAPSHOT_GROUPS.map(group => group.id);
@@ -18,7 +20,7 @@ export type Source = { ok: true; value: unknown } | { ok: false; message: string
 export type Read = (path: string) => Promise<Source>;
 
 export type RowStatus = 'ok' | 'warn' | 'down' | 'unknown';
-export interface SnapshotRow { entity: string; metric: string; label: string; value: number | null; unit: string; asOf: string | null; stale: boolean; status: RowStatus }
+export interface SnapshotRow { entity: string; metric: string; label?: string; value: number | null; unit: string; asOf?: string | null; stale?: boolean; status?: RowStatus }
 export interface SnapshotGroup { id: SnapshotGroupId; scope: SnapshotScope; status: 'ok' | 'partial' | 'unavailable'; message: string | null; asOf: string | null; rows: SnapshotRow[] }
 /** `rateLimited`: some source was refused by the token's per-minute or concurrent limit (429); wait before calling again. */
 export interface Snapshot { schemaVersion: 1; generatedAt: string; rateLimited: boolean; groups: SnapshotGroup[] }
@@ -31,6 +33,7 @@ const SYSTEM_TTL_MS = 60_000;
 const QUOTE_TTL_MS = 120_000;
 const MAX_LOOPS = 50;
 export const QUOTE_MARKETS = ['oil', 'goldoil', 'hynix', 'anthropic'] as const;
+export const VAR_SCREENER_SNAPSHOT_PATH = '/api/var-screener/screen?limit=0&onlyOpen=1&hideStale=0';
 
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : null;
@@ -182,8 +185,6 @@ function quoteRows(market: typeof QUOTE_MARKETS[number], quote: Json, now: numbe
     out.add(entity, 'spread', 'ADR − 折算价', num(quote.spread), 'USD');
     out.add(entity, 'premium', 'ADR 溢价', num(quote.premium), '%');
   } else {
-    // Binance quotes the contract in USDT and settles funding every few hours; Hyperliquid funding is hourly. The legs
-    // quote different units (io:ANTH and Lighter RH one unit per 17.68 shares), so `per_share` is the comparable price.
     for (const [name, label, unit, period] of [['binance', 'Binance', 'USDT', '每期'], ['xyz', 'Hyperliquid xyz', 'USD', '每小时'], ['io', 'Hyperliquid io', 'USD', '每小时'], ['rh', 'RH Lighter', 'USD', '每期']] as const) {
       const shares = ANTHROPIC_LEGS[name].sharesPerUnit, price = num(leg(name)?.markPx);
       out.add(entity, `${name}.price`, `Anthropic ${label} 标记价（每单位 ${shares} 股，各场所口径不同，比较用 per_share）`, price, unit);
@@ -194,16 +195,92 @@ function quoteRows(market: typeof QUOTE_MARKETS[number], quote: Json, now: numbe
   return out.list;
 }
 
-const latest = (list: readonly SnapshotRow[]): string | null => list.reduce<string | null>((best, row) => row.asOf !== null && (best === null || row.asOf > best) ? row.asOf : best, null);
+function varScreenerRows(view: Json, now: number): SnapshotRow[] {
+  const rest = object(view.rest);
+  const ttl = num(rest?.staleAfterMs) ?? QUOTE_TTL_MS;
+  const out = rows(now, at(rest?.at), ttl, rest?.stale === true);
+  const entity = 'var_screener';
+  const platform = object(view.platform);
+  const summary = object(view.summary);
+  const ws = object(view.marketStatusWs);
+  const fh = object(view.fundingHistory);
+  const topGap = object(object(summary?.topFundingGap)?.gap);
+  const fastest = object(object(summary?.fastestPayback)?.payback);
+  out.add(entity, 'platform.tvl', 'Variational 平台 TVL', num(platform?.tvlUsd), 'USD');
+  out.add(entity, 'platform.volume_24h', 'Variational 24h 成交额', num(platform?.totalVolume24hUsd), 'USD');
+  out.add(entity, 'platform.open_interest', 'Variational 平台总 OI', num(platform?.totalOpenInterestUsd), 'USD');
+  out.add(entity, 'platform.markets', 'Variational 市场总数', num(platform?.numMarkets), 'count');
+  out.add(entity, 'items.total', '筛选器标的总数', num(summary?.totalItems), 'count');
+  out.add(entity, 'items.open', '当前开市标的数', num(summary?.openCount), 'count');
+  out.add(entity, 'items.matched_external', '已匹配他所资金费标的数', num(summary?.matchedExternalCount), 'count');
+  out.add(entity, 'items.stable', '资费高稳/较稳标的数', num(summary?.stableCount), 'count');
+  out.add(entity, 'spread.min', '最低点差', round(num(summary?.minSpreadBps), 2), 'bps');
+  out.add(entity, 'spread.median', '中位点差', round(num(summary?.medianSpreadBps), 2), 'bps');
+  out.add(entity, 'oi.median', '中位 OI', round(num(summary?.medianOiUsd), 2), 'USD');
+  out.add(entity, 'funding_gap.top', '当前最大跨所年化费差', round(num(topGap?.absGapAnnualized), 4), 'ratio');
+  out.add(entity, 'payback.fastest', '最快点差回本耗时', round(num(fastest?.hours), 2), 'h');
+  const wsOpen = ws?.state === 'open';
+  out.add(entity, 'ws.market_status', '开休市 WS 已连接（1 为是）', ws ? (wsOpen ? 1 : 0) : null, 'bool', !ws ? 'unknown' : wsOpen ? 'ok' : 'warn');
+  if (fh) out.add(entity, 'history.buckets', '历史资金费已累计 15m 桶数', num(fh.bucketCount), 'count');
+  return out.list;
+}
+
+function perpetualSummaryRows(summary: Json, now: number): SnapshotRow[] {
+  const ttl = num(summary.staleAfterMs) ?? QUOTE_TTL_MS;
+  const asOf = at(summary.quoteUpdatedAt) ?? at(summary.updatedAt);
+  const out = rows(now, asOf, ttl, summary.status !== 'live');
+  const entity = 'monitor:perpetual';
+  const live = num(summary.liveExchangeCount);
+  const total = num(summary.exchangeCount);
+  out.add(entity, 'exchanges.live', '盘口新鲜的交易所数', live, 'count', live !== null && total !== null && live < total ? 'warn' : undefined);
+  out.add(entity, 'exchanges.online', '在线交易所数', num(summary.onlineExchangeCount), 'count');
+  out.add(entity, 'exchanges.total', '配置交易所总数', total, 'count');
+  out.add(entity, 'bases.total', '可见标的数量', num(summary.baseCount), 'count');
+  out.add(entity, 'quotes.total', '全量合约报价数', num(summary.quoteCount), 'count');
+  return out.list;
+}
+
+function fundingRankingRows(ranking: Json, now: number): SnapshotRow[] {
+  const out = rows(now, at(ranking.generatedAt), QUOTE_TTL_MS, ranking.status !== 'live' && ranking.status !== 'partial');
+  const entity = 'monitor:perpetual';
+  const cov = object(ranking.coverage);
+  const list = Array.isArray(ranking.rows) ? ranking.rows : [];
+  let topAbsApr: number | null = null;
+  for (const entry of list) {
+    const apr = num(object(entry)?.annualizedRate);
+    if (apr !== null && (topAbsApr === null || Math.abs(apr) > topAbsApr)) topAbsApr = Math.abs(apr);
+  }
+  out.add(entity, 'funding_ranking.venues_online', '资金费排行在线交易所数', num(cov?.onlineVenues), 'count');
+  out.add(entity, 'funding_ranking.eligible', '资金费排行有效合约数', num(cov?.eligible), 'count');
+  out.add(entity, 'funding_ranking.top_abs_apr', '资金费排行最高绝对年化费率', round(topAbsApr, 4), 'ratio');
+  return out.list;
+}
+
+const latest = (list: readonly SnapshotRow[]): string | null => list.reduce<string | null>((best, row) => row.asOf !== undefined && row.asOf !== null && (best === null || row.asOf > best) ? row.asOf : best, null);
 /** ok with every source read, partial with some, unavailable with none; `message` gives each source that was missing. */
-const group = (id: SnapshotGroupId, scope: SnapshotScope, list: SnapshotRow[], missing: readonly string[]): SnapshotGroup => ({
-  id, scope, status: missing.length === 0 ? 'ok' : list.length ? 'partial' : 'unavailable', message: missing.length ? missing.join('；') : null, asOf: latest(list), rows: list,
-});
+const group = (id: SnapshotGroupId, scope: SnapshotScope, list: SnapshotRow[], missing: readonly string[], compact = false): SnapshotGroup => {
+  const groupAsOf = latest(list);
+  return {
+    id,
+    scope,
+    status: missing.length === 0 ? 'ok' : list.length ? 'partial' : 'unavailable',
+    message: missing.length ? missing.join('；') : null,
+    asOf: groupAsOf,
+    rows: compact
+      ? list.map(({ label: _omit, asOf, stale, status, ...rest }) => ({
+          ...rest,
+          ...(asOf !== groupAsOf ? { asOf } : {}),
+          ...(stale ? { stale } : {}),
+          ...(status !== 'ok' ? { status } : {}),
+        }))
+      : list,
+  };
+};
 
 /**
  * The snapshot builder: one per platform connection. Each GET is reused for SNAPSHOT_CACHE_MS after it settles (one read
- * in flight per path), reads run one after another (a token may have only 2 requests open), and a group whose sources
- * cannot be read comes back `partial` or `unavailable` while the others still answer.
+ * in flight per path). All needed sources are fetched concurrently (bounded by the caller's transport semaphore), and a
+ * group whose sources cannot be read comes back `partial` or `unavailable` while the others still answer.
  */
 export function createSnapshot(read: Read, now: () => number = Date.now) {
   // `at` is stamped when the read settles: a read still pending is always shared, however long it takes.
@@ -217,38 +294,75 @@ export function createSnapshot(read: Read, now: () => number = Date.now) {
     value.then(() => { entry.at = now(); }, () => { if (cache.get(path) === entry) cache.delete(path); });
     return value;
   };
-  return async (ids: readonly SnapshotGroupId[]): Promise<Snapshot> => {
-    const groups: SnapshotGroup[] = [];
+  return async (ids: readonly SnapshotGroupId[], { compact = false }: { compact?: boolean } = {}): Promise<Snapshot> => {
     let rateLimited = false;
-    const source = async (path: string): Promise<Source> => { const answer = await cached(path); if (!answer.ok && answer.rateLimited) rateLimited = true; return answer; };
-    for (const { id, scope } of SNAPSHOT_GROUPS.filter(group => ids.includes(group.id))) {
+    const source = async (path: string): Promise<Source> => {
+      const answer = await cached(path);
+      if (!answer.ok && answer.rateLimited) rateLimited = true;
+      return answer;
+    };
+    const selected = SNAPSHOT_GROUPS.filter(item => ids.includes(item.id));
+    const groups = await Promise.all(selected.map(async ({ id, scope }) => {
       if (id === 'system.host') {
         const host = await source('/api/host');
         const value = host.ok ? object(host.value) : null;
-        groups.push(!host.ok ? group(id, scope, [], [host.message]) : !value ? group(id, scope, [], ['/api/host 的应答不是对象']) : group(id, scope, hostRows(value, now()), []));
-      } else if (id === 'system.runtime') {
-        // Two sources: one that cannot be read leaves the other's rows, and the group is partial.
+        return !host.ok
+          ? group(id, scope, [], [host.message], compact)
+          : !value
+            ? group(id, scope, [], ['/api/host 的应答不是对象'], compact)
+            : group(id, scope, hostRows(value, now()), [], compact);
+      }
+      if (id === 'system.runtime') {
+        const [statusAns, hostAns] = await Promise.all([source('/api/status'), source('/api/host')]);
         const list: SnapshotRow[] = [], missing: string[] = [];
-        for (const [path, build] of [['/api/status', statusRows], ['/api/host', hostProcessRows]] as const) {
-          const answer = await source(path);
+        for (const [path, answer, build] of [
+          ['/api/status', statusAns, statusRows],
+          ['/api/host', hostAns, hostProcessRows],
+        ] as const) {
           const value = answer.ok ? object(answer.value) : null;
           if (!answer.ok) missing.push(answer.message);
           else if (!value) missing.push(`${path} 的应答不是对象`);
           else list.push(...build(value, now()));
         }
-        groups.push(group(id, scope, list, missing));
-      } else {
+        return group(id, scope, list, missing, compact);
+      }
+      if (id === 'market.monitor') {
+        const answers = await Promise.all(QUOTE_MARKETS.map(async market => [market, await source(`/api/monitor/${market}/quote`)] as const));
         const list: SnapshotRow[] = [], missing: string[] = [];
-        for (const market of QUOTE_MARKETS) {
-          const quote = await source(`/api/monitor/${market}/quote`);
+        for (const [market, quote] of answers) {
           const value = quote.ok ? object(quote.value) : null;
           if (!quote.ok) missing.push(`${market}：${quote.message}`);
           else if (!value) missing.push(`${market}：应答不是对象`);
           else list.push(...quoteRows(market, value, now()));
         }
-        groups.push(group(id, scope, list, missing));
+        return group(id, scope, list, missing, compact);
       }
-    }
+      if (id === 'market.var_screener') {
+        const answer = await source(VAR_SCREENER_SNAPSHOT_PATH);
+        const value = answer.ok ? object(answer.value) : null;
+        return !answer.ok
+          ? group(id, scope, [], [answer.message], compact)
+          : !value
+            ? group(id, scope, [], ['/api/var-screener/screen 的应答不是对象'], compact)
+            : group(id, scope, varScreenerRows(value, now()), [], compact);
+      }
+      // market.perpetual
+      const [summaryAns, rankAns] = await Promise.all([
+        source('/api/monitor/perpetual/summary'),
+        source('/api/monitor/perpetual/funding-ranking'),
+      ]);
+      const list: SnapshotRow[] = [], missing: string[] = [];
+      for (const [label, answer, build] of [
+        ['summary', summaryAns, perpetualSummaryRows],
+        ['funding_ranking', rankAns, fundingRankingRows],
+      ] as const) {
+        const value = answer.ok ? object(answer.value) : null;
+        if (!answer.ok) missing.push(`${label}：${answer.message}`);
+        else if (!value) missing.push(`${label}：应答不是对象`);
+        else list.push(...build(value, now()));
+      }
+      return group(id, scope, list, missing, compact);
+    }));
     return { schemaVersion: 1, generatedAt: new Date(now()).toISOString(), rateLimited, groups };
   };
 }

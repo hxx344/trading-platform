@@ -12,13 +12,13 @@ export type AliasKind = 'acct' | 'addr' | 'tx';
  * the read-only routes (docs/mcp.md 3.1); a field added later that identifies an account belongs here too.
  */
 export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
-  // Wallets and signers (ASTER, on-chain).
-  'user', 'users', 'signer', 'signers', 'address', 'addresses', 'wallet', 'walletaddress', 'owner', 'trader', 'accountaddress',
+  // Wallets and signers (ASTER, on-chain, MEV executor contract).
+  'user', 'users', 'signer', 'signers', 'address', 'addresses', 'wallet', 'walletaddress', 'owner', 'trader', 'accountaddress', 'executor',
   // Exchange accounts: ids, uids (Gate `user_id`, CrossEx `accountUid`), the ***last4 forms (`account`, `mainAccountId`).
   // An object under one of these names (CrossEx `live.account`) is walked like any other.
   'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
-  // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, Ondo `hint`), monitor login, URLs.
-  'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'url',
+  // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, Ondo `hint`), monitor login, RPC host, URLs.
+  'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'url',
 ]);
 
 const fieldKey = (name: string): string => name.toLowerCase().replace(/[_-]/g, '');
@@ -46,7 +46,7 @@ export interface Redactor {
 }
 
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
-const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|stack|[a-z]*problem|note|[a-z]*halt|blocker|status)$/i;
+const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|stack|[a-z]*problem|note|[a-z]*halt|[a-z]*fault|blocker|status)$/i;
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z]*reasons|[a-z]*errors|[a-z]*problems|messages|notes|blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);

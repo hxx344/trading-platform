@@ -974,9 +974,10 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   assert.equal(benchOk.status, 200);
   await routePage(views, { method: 'POST', path: 'order-bench/stop', query: [], body: {} }, () => {});
 
-  // 5. 详情页关联 scalpBacktestKey，accounts 展示 entropy_scalp，readiness 纳入准备检查
+  // 5. 详情页关联 scalpBacktestKey 与默认剥头皮净费率（无快照回退目录 -0.27），accounts 展示 entropy_scalp，readiness 纳入准备检查
   const detail = await engine.views.symbolAsync('lighter:NVDA|entropy:NVDA', 24, 100);
   assert.equal(detail.scalpBacktestKey, 'binance:NVDAUSDT|entropy:NVDA');
+  assert.ok(Math.abs((detail.scalpFeeBps ?? 0) - (-0.27)) < 1e-12, '无快照时 SymbolView.scalpFeeBps 回退目录 130% 净费率 -0.27');
   const accts = engine.views.accounts({ trades: 10, funding: 10, points: 0 });
   assert.equal(accts.venues.find(v => v.venue === 'entropy_scalp')?.name, 'Entropy 剥头皮');
   assert.ok(engine.views.readiness().items.some(i => i.key === 'accounts' && i.detail.includes('Entropy 剥头皮')));
@@ -1884,11 +1885,11 @@ test('v0.175.0 修复：静默 bbo 连接段存活放行、L084 过旧行情不�
   assert.equal(trader.history()[0]!.reason, 'timeout');
 });
 
-test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、旧仓兼容与引擎 feeModel 无地址泄漏', async t => {
+test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净费率守恒、跨日清零、旧仓/旧口径兼容、默认负费率回测与引擎 feeModel 无地址泄漏', async t => {
   const h = setupScalpHarness(t);
   const { store, state, setLeadQuote, setEntQuote, settle } = h;
-  const t3Rate: ScalpFeeRate = { grossFeeBps: 0.864, rebateRate: 0.8, rebateBps: 0.6912, netFeeBps: 0.1728 };
-  state.feeRate = () => t3Rate;
+  const fullRate: ScalpFeeRate = { grossFeeBps: 0.864, rebateRate: 1.3, rebateBps: 1.1232, netFeeBps: -0.2592 };
+  state.feeRate = () => fullRate;
 
   const trader = h.build();
   const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
@@ -1898,7 +1899,7 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
     pairs: { 'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, exit: 'flip', triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, maxHoldSec: 60, notionalUsd: 500, cooldownSec: 0 } },
   }, k => state.candidates.get(k));
 
-  // 1) 开仓 + 反手（flip）+ 平仓，检查每笔拆账与等式守恒
+  // 1) 开仓 + 反手（flip）+ 平仓，检查每笔 130% 拆账、负 feesUsd 与等式守恒
   state.clock = T0 + 10_000;
   state.accountAt = state.clock;
   setEntQuote('SNDK', 100.0, T0 + 9_500);
@@ -1911,10 +1912,11 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
   trader.onLeadTick(SNDK_BIN, T0 + 10_000);
   await settle();
   await trader.idle();
-  assert.ok(Math.abs((state.orderLinks.at(-1)?.assumedFeeBps ?? 0) - 0.1728) < 1e-12, 'onOrderSent 按 T3 净费率落关联');
+  assert.ok(Math.abs((state.orderLinks.at(-1)?.assumedFeeBps ?? 0) - (-0.2592)) < 1e-12, 'onOrderSent 按 130% 负净费率落关联');
   const pos1 = trader.active()[0]!;
   assert.ok(Math.abs((pos1.grossFeesUsd ?? 0) - pos1.qty * 100 * 0.864 / 10_000) < 1e-12);
-  assert.ok(Math.abs((pos1.rebateUsd ?? 0) - (pos1.grossFeesUsd ?? 0) * 0.8) < 1e-12);
+  assert.ok(Math.abs((pos1.rebateUsd ?? 0) - (pos1.grossFeesUsd ?? 0) * 1.3) < 1e-12);
+  assert.ok(pos1.feesUsd < 0, '130% 返佣下持仓净手续费为负');
   assert.ok(Math.abs(pos1.feesUsd - ((pos1.grossFeesUsd ?? 0) - (pos1.rebateUsd ?? 0))) < 1e-12);
 
   // 反手（flip）平多开空
@@ -1932,13 +1934,15 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
   await trader.idle();
   const trade1 = trader.history()[0]!;
   assert.equal(trade1.reason, 'flip');
+  assert.ok(trade1.feesUsd < 0, '已平仓成交净手续费为负（返佣超实扣）');
+  assert.ok(trade1.netUsd > trade1.grossUsd, '130% 返佣下净盈亏高于毛盈亏');
   assert.ok(Math.abs((trade1.grossFeesUsd ?? 0) - (trade1.rebateUsd ?? 0) - trade1.feesUsd) < 1e-12);
   assert.ok(Math.abs((trade1.netBeforeRebateUsd ?? 0) + (trade1.rebateUsd ?? 0) - trade1.netUsd) < 1e-12);
-  assert.ok((trade1.rebateUsd ?? 0) > 0);
-  // flip 建出的新仓 plan 同样保留 grossFeeBps 与 rebateRate
+  assert.ok((trade1.rebateUsd ?? 0) > (trade1.grossFeesUsd ?? 0));
+  // flip 建出的新仓 plan 同样保留 grossFeeBps 与 rebateRate = 1.3
   const flippedPos = trader.active()[0]!;
   assert.ok(Math.abs((flippedPos.plan.grossFeeBps ?? 0) - 0.864) < 1e-12);
-  assert.equal(flippedPos.plan.rebateRate, 0.8);
+  assert.ok(Math.abs((flippedPos.plan.rebateRate ?? 0) - 1.3) < 1e-12);
   // flip 部分成交（filled < priorRem）后人工结清（dismiss）同样保持 T3 费用守恒
   const flipPartialClock = T0 + 20_000;
   state.clock = flipPartialClock;
@@ -2121,6 +2125,44 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
   assert.ok(Math.abs((closedLegacy.grossFeesUsd ?? 0) - (closedLegacy.rebateUsd ?? 0) - closedLegacy.feesUsd) < 1e-12);
   assert.ok(Math.abs((closedLegacy.netBeforeRebateUsd ?? 0) + (closedLegacy.rebateUsd ?? 0) - closedLegacy.netUsd) < 1e-12);
 
+  // 2.5) 80% 旧汇总与 130% 新成交混合叠加守恒，且 rebateRate 超过 ENTROPY_MAX_REBATE_RATE(2) 被钳位
+  state.clock += 5_000;
+  state.accountAt = state.clock;
+  state.feeRate = () => ({ grossFeeBps: 0.864, rebateRate: 5, rebateBps: 4.32, netFeeBps: -3.456 });
+  store.setState(SCALP_LIVE_SUMMARY_KEY, {
+    day: Math.floor(state.clock / 86_400_000) * 86_400_000,
+    dayNetUsd: 0.9667,
+    dayGrossFeesUsd: 0.0865,
+    dayRebateUsd: 0.0692,
+    dayNetBeforeRebateUsd: 0.8975,
+    totals: { trades: 1, wins: 1, netUsd: 0.9667, grossUsd: 0.984, feesUsd: 0.0173, grossFeesUsd: 0.0865, rebateUsd: 0.0692, netBeforeRebateUsd: 0.8975 },
+    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 1, wins: 1, netUsd: 0.9667, grossUsd: 0.984, feesUsd: 0.0173, grossFeesUsd: 0.0865, rebateUsd: 0.0692, netBeforeRebateUsd: 0.8975 } },
+  }, state.clock);
+  const clampedTrader = h.build();
+  setEntQuote('SNDK', 100.0, state.clock - 500, 0.01, state.clock);
+  setLeadQuote('SNDKUSDT', 100.0, state.clock - 500);
+  setLeadQuote('SNDKUSDT', 100.2, state.clock);
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.0, note: 'clamped-open', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  clampedTrader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  await clampedTrader.idle();
+  const clampedPos = clampedTrader.active()[0]!;
+  assert.equal(clampedPos.plan.rebateRate, 2, '异常 rebateRate=5 钳位至 ENTROPY_MAX_REBATE_RATE=2');
+  assert.ok(Math.abs(clampedPos.plan.feeBps - (-0.864)) < 1e-12);
+  state.feeRate = () => fullRate;
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.0, note: 'clamped-close', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  clampedTrader.manualClose({ id: clampedPos.id });
+  await settle();
+  await clampedTrader.idle();
+  const mixedView = clampedTrader.view();
+  assert.equal(mixedView.totals.trades, 2);
+  assert.ok(Math.abs((mixedView.todayNetBeforeRebateUsd ?? 0) + (mixedView.todayRebateUsd ?? 0) - mixedView.todayNetUsd) < 1e-12, '80% 旧笔与 130% 新笔混合汇总守恒');
+  assert.ok(Math.abs((mixedView.totals.grossFeesUsd ?? 0) - (mixedView.totals.rebateUsd ?? 0) - (mixedView.totals.feesUsd ?? 0)) < 1e-12);
+
   // 3) 引擎 scalpView：验证独立钱包不跨账户借用主 Entropy 快照、子账户借用主账户快照时推荐折扣置 0、自有快照优先生效，且 feeModel 不含地址/哈希
   const eDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-fee-model-'));
   const eStore = openVarLighterStore(path.join(eDir, 'varlighter.sqlite'));
@@ -2149,11 +2191,22 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
           universe: [
             { name: 'io:NVDA', szDecimals: 2, deployerFeeScale: '1', growthMode: 'enabled' },
             { name: 'io:GOLD', szDecimals: 2, deployerFeeScale: '1', growthMode: 'disabled' },
+            { name: 'io:BTC', szDecimals: 3, deployerFeeScale: '1', growthMode: 'enabled' },
           ],
           collateralToken: 0,
         },
-        [{ markPx: '145' }, { markPx: '3000' }],
+        [{ markPx: '145' }, { markPx: '3000' }, { markPx: '95000' }],
       ]);
+    }
+    if (String(url).includes('orderBookDetails')) {
+      return Response.json({
+        code: 200,
+        order_book_details: [
+          { symbol: 'NVDA', market_id: 112, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 145, status: 'active' },
+          { symbol: 'GOLD', market_id: 113, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 3000, status: 'active' },
+          { symbol: 'BTC', market_id: 114, market_type: 'perp', supported_size_decimals: 3, supported_price_decimals: 1, min_base_amount: '0.001', min_quote_amount: '10', last_trade_price: 95000, status: 'active' },
+        ],
+      });
     }
     return Response.json({ listings: [], order_book_details: [] });
   }) as typeof fetch;
@@ -2165,6 +2218,7 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
     liveKeys: keysStore,
   });
   eEngine = engine;
+  await engine.refreshCatalog(new AbortController().signal, 'lighter');
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
   engine.startStreams();
   // 首次 scalp() 触发 Binance 目录拉取
@@ -2172,7 +2226,7 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
   await settle();
   await settle();
 
-  // 先仅写入主 Entropy 账户的快照（0.00035 + 4% 推荐折扣）：独立剥头皮钱包（master 未设）绝不跨账户借用，仍走目录回退 0.90 / 0.18
+  // 先仅写入主 Entropy 账户的快照（0.00035 + 4% 推荐折扣）：独立剥头皮钱包（master 未设）绝不跨账户借用，仍走目录回退 0.90 / -0.27
   eStore.addEntropyFeeSnapshot({
     accountHash: entropyAccountHashOf(ENTROPY_ADDRESS),
     at: T0 - 90_000,
@@ -2185,20 +2239,26 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
   });
   const catalogView = engine.views.scalp({ touch: false });
   assert.equal(catalogView.feeModel?.source, 'catalog', '独立剥头皮钱包不借用主 Entropy 账户快照');
+  assert.ok(Math.abs((catalogView.feeModel?.rebateRate ?? 0) - 1.3) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.selfRebateRate ?? 0) - 0.8) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.referrerRebateRate ?? 0) - 0.5) < 1e-12);
   assert.ok(Math.abs((catalogView.feeModel?.grossFeeBps ?? 0) - 0.9) < 1e-12);
-  assert.ok(Math.abs((catalogView.feeModel?.netFeeBps ?? 0) - 0.18) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.rebateBps ?? 0) - 1.17) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.selfRebateBps ?? 0) - 0.72) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.referrerRebateBps ?? 0) - 0.45) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.netFeeBps ?? 0) - (-0.27)) < 1e-12);
   assert.ok(!/0x[0-9a-f]{16,}/i.test(JSON.stringify(catalogView.feeModel)));
   assert.ok(!JSON.stringify(catalogView.feeModel).toLowerCase().includes(SCALP_ADDRESS.slice(-8).toLowerCase()));
 
-  // 切换为显式子账户（master = ENTROPY_ADDRESS），在子账户自身尚未同步前借用主账户档位（0.00035）且 referralDiscount 强制归 0 -> 0.70 / 0.14 bps
+  // 切换为显式子账户（master = ENTROPY_ADDRESS），在子账户自身尚未同步前借用主账户档位（0.00035）且 referralDiscount 强制归 0 -> 0.70 / -0.21 bps
   engineKeys = { ...ALL_KEYS, entropy_scalp: { address: SCALP_ADDRESS, master: ENTROPY_ADDRESS, privateKey: SCALP_KEY } };
   const subFallbackView = engine.views.scalp({ touch: false });
   assert.equal(subFallbackView.feeModel?.source, 'snapshot');
   assert.equal(subFallbackView.feeModel?.referralDiscount, 0, '子账户借用主账户快照时不继承推荐折扣');
   assert.ok(Math.abs((subFallbackView.feeModel?.grossFeeBps ?? 0) - 0.7) < 1e-12);
-  assert.ok(Math.abs((subFallbackView.feeModel?.netFeeBps ?? 0) - 0.14) < 1e-12);
+  assert.ok(Math.abs((subFallbackView.feeModel?.netFeeBps ?? 0) - (-0.21)) < 1e-12);
 
-  // 写入 entropy_scalp 自身快照（HL Tier 0 + 4% 推荐折扣）：自有快照优先 -> 0.864 / 0.6912 / 0.1728 / 往返 0.3456
+  // 写入 entropy_scalp 自身快照（HL Tier 0 + 4% 推荐折扣）：自有快照优先 -> 0.864 / 1.1232 / -0.2592 / 往返 -0.5184
   eStore.addEntropyFeeSnapshot({
     accountHash: entropyAccountHashOf(SCALP_ADDRESS),
     at: T0 - 60_000,
@@ -2207,17 +2267,35 @@ test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、�
     referralDiscount: 0.04,
     stakingDiscount: 0,
     hypePriceUsd: 66,
-    assumedFeeBps: 0.1728,
+    assumedFeeBps: -0.2592,
   });
   const snapView = engine.views.scalp({ touch: false });
   assert.equal(snapView.feeModel?.source, 'snapshot');
   assert.ok(Math.abs((snapView.feeModel?.grossFeeBps ?? 0) - 0.864) < 1e-12);
-  assert.ok(Math.abs((snapView.feeModel?.rebateBps ?? 0) - 0.6912) < 1e-12);
-  assert.ok(Math.abs((snapView.feeModel?.netFeeBps ?? 0) - 0.1728) < 1e-12);
-  assert.ok(Math.abs((snapView.feeModel?.roundTripNetFeeBps ?? 0) - 0.3456) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.rebateBps ?? 0) - 1.1232) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.selfRebateBps ?? 0) - 0.6912) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.referrerRebateBps ?? 0) - 0.432) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.netFeeBps ?? 0) - (-0.2592)) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.roundTripNetFeeBps ?? 0) - (-0.5184)) < 1e-12);
   const nvdaCand = snapView.candidates.find(c => c.symbol === 'NVDA');
   const goldCand = snapView.candidates.find(c => c.symbol === 'GOLD');
-  assert.ok(nvdaCand && Math.abs((nvdaCand.feeBps ?? 0) - 0.1728) < 1e-12);
-  assert.ok(goldCand && Math.abs((goldCand.feeBps ?? 0) - 1.728) < 1e-12, '非 growthMode 候选按 10× 算（1.728 bps）');
+  assert.ok(nvdaCand && Math.abs((nvdaCand.feeBps ?? 0) - (-0.2592)) < 1e-12);
+  assert.ok(goldCand && Math.abs((goldCand.feeBps ?? 0) - (-2.592)) < 1e-12, '非 growthMode 候选按 10× 算（-2.592 bps）');
   assert.ok(!JSON.stringify(snapView.feeModel).includes(entropyAccountHashOf(SCALP_ADDRESS)));
+
+  // 4) SymbolView.scalpFeeBps 多场景（快照 Growth -0.2592、非 Growth -2.592、无剥头皮关联省略）与默认负费率回测
+  const nvdaSymbol = engine.views.symbol('lighter:NVDA|entropy:NVDA', 24, 0);
+  assert.equal(nvdaSymbol.scalpBacktestKey, 'binance:NVDAUSDT|entropy:NVDA');
+  assert.ok(Math.abs((nvdaSymbol.scalpFeeBps ?? 0) - (-0.2592)) < 1e-12, 'Growth 快照 SymbolView.scalpFeeBps 为 -0.2592');
+  const goldSymbol = engine.views.symbol('lighter:GOLD|entropy:GOLD', 24, 0);
+  assert.equal(goldSymbol.scalpBacktestKey, 'binance:GOLDUSDT|entropy:GOLD');
+  assert.ok(Math.abs((goldSymbol.scalpFeeBps ?? 0) - (-2.592)) < 1e-12, '非 Growth 快照 SymbolView.scalpFeeBps 为 -2.592');
+  const btcSymbol = engine.views.symbol('lighter:BTC|entropy:BTC', 24, 0);
+  assert.equal(btcSymbol.scalpBacktestKey, null);
+  assert.equal('scalpFeeBps' in btcSymbol, false, '无剥头皮关联配对不输出 scalpFeeBps');
+  await assert.rejects(
+    () => engine.views.scalpBacktest({ mode: 'scalp', symbol: 'binance:NVDAUSDT|entropy:NVDA', hours: 1 }),
+    (err: unknown) => err instanceof Error && /还没有逐笔录制库/.test(err.message),
+    '省略 feeBps 时自动套用 -0.2592 通过参数校验并进入逐笔库检查',
+  );
 });

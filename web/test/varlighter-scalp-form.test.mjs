@@ -401,15 +401,17 @@ test('时间范围遥测：URL/标签、前后端常量一致、摘要截断文�
   assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: 1_000_000 + 100_000 }, fmt), '全量记录始于 T1600000（更早仅含升级前保留样本）');
 });
 
-test('T3 返佣口径展示：费率格式化、候选拆分、口径说明与旧版服务回退', () => {
+test('130% 返佣口径展示：负费率格式化、候选拆分、自返+推荐口径说明与旧版服务回退', () => {
+  assert.equal(formatScalpFeeBps(-0.2592), '-0.2592');
   assert.equal(formatScalpFeeBps(0.1728), '0.1728');
   assert.equal(formatScalpFeeBps(0.864), '0.864');
   assert.equal(formatScalpFeeBps(0.9), '0.9');
+  assert.equal(formatScalpFeeBps(-0), '0');
   assert.equal(formatScalpFeeBps(null), '—');
 
   assert.equal(
-    formatScalpCandidateFee({ feeBps: 0.1728, grossFeeBps: 0.864, rebateBps: 0.6912, feeSource: 'snapshot' }),
-    'T3 净 0.1728 bps（实扣 0.864）',
+    formatScalpCandidateFee({ feeBps: -0.2592, grossFeeBps: 0.864, rebateBps: 1.1232, feeSource: 'snapshot' }),
+    '返后净 -0.2592 bps（实扣 0.864）',
   );
   assert.equal(formatScalpCandidateFee({ feeBps: 0.2 }), '单边 0.2 bps');
   assert.equal(formatScalpCandidateFee({ feeBps: null }), '费率未知');
@@ -417,26 +419,47 @@ test('T3 返佣口径展示：费率格式化、候选拆分、口径说明与�
   assert.equal(formatScalpFeeModelNote(undefined, () => '12:00'), null);
   const note = formatScalpFeeModelNote({
     tier: 'T3',
-    label: 'Entropy T3（Preferred · 160%×50% = 80% 返佣）',
-    rebateRate: 0.8,
+    label: 'Entropy T3 自返 80%（160%×50%）+ 推荐人 T4 全返 50%（100%×50%）= 130%',
+    rebateRate: 1.3,
+    selfRebateRate: 0.8,
+    referrerRebateRate: 0.5,
     source: 'snapshot',
     snapshotAt: 123,
     userCrossRate: 0.00045,
     referralDiscount: 0.04,
     stakingDiscount: 0,
     grossFeeBps: 0.864,
-    rebateBps: 0.6912,
-    netFeeBps: 0.1728,
-    roundTripNetFeeBps: 0.3456,
+    rebateBps: 1.1232,
+    selfRebateBps: 0.6912,
+    referrerRebateBps: 0.432,
+    netFeeBps: -0.2592,
+    roundTripNetFeeBps: -0.5184,
   }, () => '12:00');
-  assert.ok(note?.includes('实扣 0.864 bps − 返佣 0.6912 bps = 单边净 0.1728 bps（往返 0.3456 bps'));
+  assert.ok(note?.includes('实扣 0.864 bps − 返佣 1.1232 bps（自返 0.6912 + 推荐全返 0.432） = 单边净 -0.2592 bps（往返 -0.5184 bps'));
   assert.ok(note?.includes('HL 费率快照 12:00，含 推荐折扣 4%'));
+
+  // 旧版 v0.175.0 应答不含 selfRebateBps / referrerRebateBps 时仍正常退回合并展示
+  const legacyNote = formatScalpFeeModelNote({
+    tier: 'T3',
+    label: 'Entropy T3（Preferred · 160%×50% = 80% 返佣）',
+    rebateRate: 0.8,
+    source: 'catalog',
+    snapshotAt: null,
+    userCrossRate: null,
+    referralDiscount: null,
+    stakingDiscount: null,
+    grossFeeBps: 0.9,
+    rebateBps: 0.72,
+    netFeeBps: 0.18,
+    roundTripNetFeeBps: 0.36,
+  }, () => '12:00');
+  assert.ok(legacyNote?.includes('实扣 0.9 bps − 返佣 0.72 bps = 单边净 0.18 bps（往返 0.36 bps'));
 
   const fmtUsd = (v, d = 2) => `$${v.toFixed(d)}`;
   const fmtSigned = (v, d = 2) => `${v >= 0 ? '+' : '-'}$${Math.abs(v).toFixed(d)}`;
   assert.equal(
-    formatScalpTodayFoot({ todayNetBeforeRebateUsd: -0.5, todayRebateUsd: 0.69, config: { limits: { dailyLossUsd: 20 } }, skipStats: { total: 3 } }, fmtUsd, fmtSigned),
-    '返前 -$0.50 · T3 返 +$0.69 · 日亏上限 $20 · 今日跳过 3 次',
+    formatScalpTodayFoot({ todayNetBeforeRebateUsd: -0.5, todayRebateUsd: 1.12, config: { limits: { dailyLossUsd: 20 } }, skipStats: { total: 3 } }, fmtUsd, fmtSigned),
+    '返前 -$0.50 · 预期返 +$1.12 · 日亏上限 $20 · 今日跳过 3 次',
   );
   assert.equal(
     formatScalpTodayFoot({ config: { limits: { dailyLossUsd: 20 } }, skipStats: { total: 0 } }, fmtUsd, fmtSigned),

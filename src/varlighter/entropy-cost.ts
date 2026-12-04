@@ -12,20 +12,31 @@ import type { EntropyCostAccountFilter, EntropyCostAccountSummary, EntropyCostSu
 export const ENTROPY_COST_SYNC_KEY = 'entropy_cost_sync';
 export const ENTROPY_COST_POLL_MS = 5 * 60_000;
 export const ENTROPY_COST_AFTER_FILL_MS = 8_000;
-/** Entropy Early Bird Tier 3（Preferred）：返还 Entropy 协议分成（50%）的 160%，即交易所实扣手续费的 80%（净付 20%）。 */
-export const ENTROPY_T3_SELF_REBATE_OF_HALF = 1.6;
+/**
+ * Entropy Early Bird 返佣口径（均以 Entropy 的 50% HIP-3 协议分成为基数）：
+ * - 本人 Tier 3（Preferred）自返佣：160% × 50% = 交易所实扣手续费的 80%；
+ * - 推荐人 Tier 4（Partner）推荐奖励全返（一分不留）：100% × 50% = 交易所实扣手续费的 50%；
+ * - 合计总返佣 = 130%，净手续费系数 = -30%（负值代表净返佣收入）。
+ */
 export const ENTROPY_PROTOCOL_SHARE = 0.5;
-export const ENTROPY_T3_REBATE_RATE = ENTROPY_T3_SELF_REBATE_OF_HALF * ENTROPY_PROTOCOL_SHARE;
+export const ENTROPY_T3_SELF_REBATE_OF_HALF = 1.6;
+export const ENTROPY_T3_SELF_REBATE_RATE = ENTROPY_T3_SELF_REBATE_OF_HALF * ENTROPY_PROTOCOL_SHARE;
+export const ENTROPY_REFERRER_REBATE_OF_HALF = 1.0;
+export const ENTROPY_REFERRER_REBATE_RATE = ENTROPY_REFERRER_REBATE_OF_HALF * ENTROPY_PROTOCOL_SHARE;
+/** 合计预期返佣比例（自返 80% + 推荐人 T4 全返 50% = 130%）。 */
+export const ENTROPY_T3_REBATE_RATE = ENTROPY_T3_SELF_REBATE_RATE + ENTROPY_REFERRER_REBATE_RATE;
 export const ENTROPY_T3_NET_FEE_FACTOR = 1 - ENTROPY_T3_REBATE_RATE;
+/** 返佣比例防御上限（覆盖 200% 总返佣，防止异常输入放大）。 */
+export const ENTROPY_MAX_REBATE_RATE = 2;
 
 export interface EntropyFeeBreakdownBps {
   /** 交易所单边实扣费率（bps，已含 HL 推荐/质押折扣与 growthMode 缩放）。 */
   grossFeeBps: number;
-  /** 返佣比例（0..1，T3 固定 0.80）。 */
+  /** 返佣比例（0..ENTROPY_MAX_REBATE_RATE，默认 T3 自返 0.80 + 推荐全返 0.50 = 1.30）。 */
   rebateRate: number;
   /** 预期单边返佣（bps）。 */
   rebateBps: number;
-  /** 扣减预期返佣后的单边净费率（bps）。 */
+  /** 扣减预期返佣后的单边净费率（bps；返佣超过 100% 时为负值，代表净返佣收入）。 */
   netFeeBps: number;
   /** 费率来源：snapshot（最新 HL userFees 快照）或 catalog（无快照时回退目录费率）。 */
   source: 'snapshot' | 'catalog';
@@ -58,7 +69,7 @@ export function entropyTier3Fee(
 ): EntropyFeeBreakdownBps | null {
   const ex = entropyExchangeFeeBps(catalogFeeBps, snap);
   if (!ex) return null;
-  const clampedRebate = Number.isFinite(rebateRate) ? Math.min(1, Math.max(0, rebateRate)) : ENTROPY_T3_REBATE_RATE;
+  const clampedRebate = Number.isFinite(rebateRate) ? Math.min(ENTROPY_MAX_REBATE_RATE, Math.max(0, rebateRate)) : ENTROPY_T3_REBATE_RATE;
   const rebateBps = ex.feeBps * clampedRebate;
   return {
     grossFeeBps: ex.feeBps,
@@ -540,7 +551,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
   function summarizeFills(rows: readonly StoredEntropyFill[], assumedFeeBps: number | null): EntropyCostSummary {
     let takerFills = 0, makerFills = 0, platformFills = 0, externalFills = 0;
     let notionalUsd = 0, usdcFeeUsd = 0, usdcNotionalUsd = 0, builderFeeUsd = 0, nonUsdcFeeCount = 0;
-    let assumedFeeUsd = 0, expectedTier3RebateUsd = 0, hypeWeighted = 0, hypeNotional = 0;
+    let assumedFeeUsd = 0, expectedSelfRebateUsd = 0, expectedReferrerRebateUsd = 0, hypeWeighted = 0, hypeNotional = 0;
     for (const fill of rows) {
       if (fill.crossed) takerFills++; else makerFills++;
       if (fill.livePositionId) platformFills++; else externalFills++;
@@ -549,7 +560,10 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       if (fill.feeToken === 'USDC') {
         usdcFeeUsd += fill.feeUsd;
         usdcNotionalUsd += fill.notionalUsd;
-        if (fill.feeUsd > 0) expectedTier3RebateUsd += fill.feeUsd * ENTROPY_T3_REBATE_RATE;
+        if (fill.feeUsd > 0) {
+          expectedSelfRebateUsd += fill.feeUsd * ENTROPY_T3_SELF_REBATE_RATE;
+          expectedReferrerRebateUsd += fill.feeUsd * ENTROPY_REFERRER_REBATE_RATE;
+        }
       } else {
         nonUsdcFeeCount++;
       }
@@ -561,6 +575,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       }
     }
     const actualFeeBps = usdcNotionalUsd > 0 ? (usdcFeeUsd / usdcNotionalUsd) * 10_000 : null;
+    const expectedTier3RebateUsd = expectedSelfRebateUsd + expectedReferrerRebateUsd;
     const expectedTier3NetFeeUsd = usdcFeeUsd - expectedTier3RebateUsd;
     const expectedTier3NetFeeBps = usdcNotionalUsd > 0 ? (expectedTier3NetFeeUsd / usdcNotionalUsd) * 10_000 : null;
     return {
@@ -571,6 +586,8 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       assumedFeeUsd,
       rebateGapUsd: usdcFeeUsd - assumedFeeUsd,
       expectedTier3RebateUsd,
+      expectedSelfRebateUsd,
+      expectedReferrerRebateUsd,
       expectedTier3NetFeeUsd,
       expectedTier3NetFeeBps,
       weightedHypePriceUsd: hypeNotional > 0 ? hypeWeighted / hypeNotional : null,
@@ -613,7 +630,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       snapByAccount.set(item.key, snap);
       syncByAccount.set(item.key, syncState);
       const estimatedExchange = estimatedFeeBpsOf(snap, catalogFeeBps);
-      const tier3Net = estimatedExchange !== null ? estimatedExchange * ENTROPY_T3_NET_FEE_FACTOR : null;
+      const tier3Net = estimatedExchange !== null ? estimatedExchange - estimatedExchange * ENTROPY_T3_REBATE_RATE : null;
       byAccount[item.key] = {
         configured: true,
         estimatedExchangeFeeBps: estimatedExchange,
@@ -629,7 +646,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       fills: 0, takerFills: 0, makerFills: 0, platformFills: 0, externalFills: 0,
       notionalUsd: 0, usdcNotionalUsd: 0, usdcFeeUsd: 0, builderFeeUsd: 0, nonUsdcFeeCount: 0,
       actualFeeBps: null, actualRoundTripBps: null, assumedFeeUsd: 0, rebateGapUsd: 0,
-      expectedTier3RebateUsd: 0, expectedTier3NetFeeUsd: 0, expectedTier3NetFeeBps: null,
+      expectedTier3RebateUsd: 0, expectedSelfRebateUsd: 0, expectedReferrerRebateUsd: 0, expectedTier3NetFeeUsd: 0, expectedTier3NetFeeBps: null,
       weightedHypePriceUsd: null, hypeCoveredNotionalRatio: null,
     };
     const selected = account === 'all'
@@ -640,7 +657,8 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
         now: tNow, configured: false, from, to, account, accounts: accountsFlag, assumedFeeBps,
         assumedRoundTripBps: assumedFeeBps !== null ? 2 * assumedFeeBps : null,
         catalogFeeBps, estimatedExchangeFeeBps: null,
-        tier3RebateRate: ENTROPY_T3_REBATE_RATE, tier3NetFeeBps: null, tier3RoundTripBps: null,
+        tier3RebateRate: ENTROPY_T3_REBATE_RATE, selfRebateRate: ENTROPY_T3_SELF_REBATE_RATE, referrerRebateRate: ENTROPY_REFERRER_REBATE_RATE,
+        tier3NetFeeBps: null, tier3RoundTripBps: null,
         snapshot: null,
         sync: { lastSyncAt: null, lastOkAt: null, incomplete: false, error: null },
         summary: emptySummary, fills: [], byAccount,
@@ -671,13 +689,15 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     }));
 
     const primaryEstimated = estimatedFeeBpsOf(primarySnap, catalogFeeBps);
-    const primaryTier3Net = primaryEstimated !== null ? primaryEstimated * ENTROPY_T3_NET_FEE_FACTOR : null;
+    const primaryTier3Net = primaryEstimated !== null ? primaryEstimated - primaryEstimated * ENTROPY_T3_REBATE_RATE : null;
     return {
       now: tNow, configured: true, from, to, account, accounts: accountsFlag, assumedFeeBps,
       assumedRoundTripBps: assumedFeeBps !== null ? 2 * assumedFeeBps : null,
       catalogFeeBps,
       estimatedExchangeFeeBps: primaryEstimated,
       tier3RebateRate: ENTROPY_T3_REBATE_RATE,
+      selfRebateRate: ENTROPY_T3_SELF_REBATE_RATE,
+      referrerRebateRate: ENTROPY_REFERRER_REBATE_RATE,
       tier3NetFeeBps: primaryTier3Net,
       tier3RoundTripBps: primaryTier3Net !== null ? 2 * primaryTier3Net : null,
       snapshot: snapshotView(primarySnap),

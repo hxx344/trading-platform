@@ -23,7 +23,7 @@ import {
   SIMPLE_SORT_KEYS, directionSides, entryProgress, isLegacyUnlinked, isVarPair, matchesCombo, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, readOverviewMode, rebateAudit, settingsBody, signal, sortRows, costBreakdown, symbolForm, symbolRequest, toggleConfirmed, usd, varLighterHref, AUTO_FIELDS, autoBody, autoFormPatch,
   VARLIGHTER_TABS, reasonLabel, ACCOUNT_VENUE_FILTERS, accountActivityFoot, filterAccountPositions, filterAccountTrades, filterAccountFunding, selectedEquitySeries, selectedVenuePnlCurve, formatCurrencyAmount, signedCurrencyAmount, formatRatePct, marginModeLabel, tradeDirLabel, accountHealthBadge,
   liveExecFields, liveExecForm, parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, binanceRecordingConnection,
-  SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm,
+  SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, formatScalpFeeInput, holdText, scalpBody, scalpForm,
   baselineMissing, blockedAtEntry, breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, liveCandidateStatus, liveLimitsForm, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm,
   tradedPositions, untradedPositions, BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
 } from '../src/varlighter/varlighter-form.ts';
@@ -229,6 +229,14 @@ test('scalp backtest form: defaults match the server, field ranges agree, only E
   assert.equal(SCALP_HOW_LABELS.trail, '峰值回撤');
   assert.equal(scalpBody('lighter:NVDA|entropy:NVDA', 24, scalpForm(0.25)).ok, false);
   assert.equal(scalpBody('binance:NVDAUSDT|entropy:NVDA', 24, scalpForm(0.25)).ok, true);
+  // 负净费率（如 130% 返佣 -0.2592）自动去掉浮点尾零并通过前后端校验
+  assert.equal(formatScalpFeeInput(0.864 - 0.864 * 1.3), '-0.2592');
+  assert.equal(formatScalpFeeInput(-0), '0');
+  const negForm = scalpForm(0.864 - 0.864 * 1.3);
+  assert.equal(negForm.feeBps, '-0.2592');
+  const negBody = scalpBody(key, 24, negForm);
+  assert.equal(negBody.ok, true);
+  assert.equal(scalpRequest(negBody.value, () => null).params.feeBps, -0.2592);
   assert.deepEqual([holdText(700), holdText(12_400), holdText(86_000), holdText(null)], ['0.7 秒', '12 秒', '1 分钟', '—']);
 });
 
@@ -471,6 +479,13 @@ test('cost sorting prefers totalCost and rebateAudit calculates real fee rates',
   assert.equal(rebateAudit({ notionalUsd: 100, usdcFeeUsd: 0.01, assumedFeeBps: 0.2, weightedHypePriceUsd: 60 }), null);
   const directUsd = rebateAudit({ notionalUsd: 10_000, usdcFeeUsd: 0.864, assumedFeeBps: null, weightedHypePriceUsd: null, payoutUsd: 0.6912 });
   assert.ok(directUsd && Math.abs(directUsd.realOneWayBps - 0.1728) < 1e-9 && directUsd.deltaOneWayBps === null);
+  const full130 = rebateAudit({ notionalUsd: 10_000, usdcFeeUsd: 0.864, assumedFeeBps: -0.2592, weightedHypePriceUsd: 80, payoutUsd: 1.1232 });
+  assert.ok(full130);
+  assert.ok(Math.abs(full130.rebatePctOfTotalFee - 130) < 1e-9);
+  assert.ok(Math.abs(full130.rebatePctOfEntropyHalf - 260) < 1e-9);
+  assert.ok(Math.abs(full130.realOneWayBps - (-0.2592)) < 1e-9);
+  assert.ok(Math.abs(full130.realRoundTripBps - (-0.5184)) < 1e-9);
+  assert.ok(Math.abs(full130.deltaOneWayBps - 0) < 1e-9);
 });
 
 test('live exec form round-trips with server readLiveExecSettings and formats trade telemetry', () => {

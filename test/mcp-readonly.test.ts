@@ -767,25 +767,29 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
     cooldown: { [K2]: 1796283639000 },
     errors: {},
     positions: [{ id: 'p1', pairKey: K1, orders: [orderOf(1000)] }],
-    todayNetUsd: -3.85,
+    todayNetUsd: -3.418,
     todayGrossFeesUsd: 0.864,
-    todayRebateUsd: 0.6912,
+    todayRebateUsd: 1.1232,
     todayNetBeforeRebateUsd: -4.5412,
     feeModel: {
       tier: 'T3',
-      label: 'Entropy T3（Preferred · 160%×50% = 80% 返佣）',
-      rebateRate: 0.8,
+      label: 'Entropy T3 自返 80%（160%×50%）+ 推荐人 T4 全返 50%（100%×50%）= 130%',
+      rebateRate: 1.3,
+      selfRebateRate: 0.8,
+      referrerRebateRate: 0.5,
       source: 'snapshot',
       snapshotAt: 1796283600000,
       userCrossRate: 0.00045,
       referralDiscount: 0.04,
       stakingDiscount: 0,
       grossFeeBps: 0.864,
-      rebateBps: 0.6912,
-      netFeeBps: 0.1728,
-      roundTripNetFeeBps: 0.3456,
+      rebateBps: 1.1232,
+      selfRebateBps: 0.6912,
+      referrerRebateBps: 0.432,
+      netFeeBps: -0.2592,
+      roundTripNetFeeBps: -0.5184,
     },
-    totals: { trades: 30, wins: 10, netUsd: -3.85, rebateUsd: 0.6912 },
+    totals: { trades: 30, wins: 10, netUsd: -3.418, rebateUsd: 1.1232 },
     byPair: [{ pairKey: K1, trades: 15, netUsd: -2 }, { pairKey: K2, trades: 15, netUsd: -1.85 }],
     presets: [{ id: 'sndk_impulse' }],
     candidates: [K1, K2, K3, K4, ...Array.from({ length: 20 }, (_, i) => `binance:T${i}USDT|entropy:T${i}`)].map(candidateOf),
@@ -807,7 +811,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
     configPairsTotal: number; configPairsOmitted: number; config: { on: boolean; limits: unknown; pairs: Record<string, unknown> };
     positions: { id: string }[]; byPair: { pairKey: string }[]; events: { id: number }[];
     stats: { all: unknown; byPair: Record<string, unknown> }; paused: Record<string, string>; cooldown: Record<string, number>; totals: unknown;
-    feeModel?: { tier: string; netFeeBps: number }; todayRebateUsd?: number; todayNetBeforeRebateUsd?: number;
+    feeModel?: { tier: string; rebateRate: number; selfRebateBps?: number; referrerRebateBps?: number; netFeeBps: number }; todayRebateUsd?: number; todayNetBeforeRebateUsd?: number;
   };
   const parsed = JSON.parse(text) as Shown;
   assert.equal(parsed.tradesTotal, 50);
@@ -824,8 +828,11 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
   assert.equal(parsed.filteredSymbol, undefined);
   assert.deepEqual(parsed.stats, scalpStub.stats);
   assert.deepEqual(parsed.totals, scalpStub.totals);
-  assert.equal(parsed.feeModel?.netFeeBps, 0.1728);
-  assert.equal(parsed.todayRebateUsd, 0.6912);
+  assert.equal(parsed.feeModel?.rebateRate, 1.3);
+  assert.equal(parsed.feeModel?.selfRebateBps, 0.6912);
+  assert.equal(parsed.feeModel?.referrerRebateBps, 0.432);
+  assert.equal(parsed.feeModel?.netFeeBps, -0.2592);
+  assert.equal(parsed.todayRebateUsd, 1.1232);
   assert.equal(parsed.todayNetBeforeRebateUsd, -4.5412);
   assert.ok(text.indexOf('"feeModel"') < text.lastIndexOf('"trades":['), '返佣口径排在成交明细之前');
   assert.equal(parsed.events.length, 3);

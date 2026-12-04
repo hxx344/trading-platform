@@ -12,9 +12,9 @@ import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, sta
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
-  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, holdText, scalpBody, scalpForm, type ScalpForm,
+  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, formatScalpFeeInput, holdText, scalpBody, scalpForm, type ScalpForm,
 } from './varlighter-form.ts';
-import { SCALP_PRESETS, recommendedScalpPresetId } from './varlighter-scalp-form.ts';
+import { SCALP_PRESETS, formatScalpFeeBps, recommendedScalpPresetId } from './varlighter-scalp-form.ts';
 import type { ScalpPreset } from '../../../src/varlighter/scalp.ts';
 
 const RANGES: readonly { hours: number; label: string }[] = [{ hours: 6, label: '6 小时' }, { hours: 24, label: '1 天' }, { hours: 72, label: '3 天' }, { hours: 168, label: '7 天' }, { hours: 336, label: '14 天' }];
@@ -259,7 +259,8 @@ function BacktestResultView({ result }: { result: BacktestView }) {
 
 function ScalpPanel({ data }: { data: SymbolView }) {
   const scalpKey = data.scalpBacktestKey!;
-  const fee = data.a.venue === 'entropy' ? data.fees.a : data.b.venue === 'entropy' ? data.fees.b : null;
+  const fallbackFee = data.a.venue === 'entropy' ? data.fees.a : data.b.venue === 'entropy' ? data.fees.b : null;
+  const fee = data.scalpFeeBps !== undefined ? data.scalpFeeBps : fallbackFee;
   const leadSymbol = scalpKey.split('|')[0]?.replace(/^binance:/, '') || 'Binance';
   const [form, setForm] = useState<ScalpForm>(() => scalpForm(fee));
   const [loadedFor, setLoadedFor] = useState(scalpKey);
@@ -268,7 +269,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
   const write = useWrite(), clearMessage = write.clear;
   useEffect(() => { if (loadedFor !== scalpKey) { setForm(scalpForm(fee)); setHours(24); setLoadedFor(scalpKey); setResult(null); clearMessage(); } }, [scalpKey, fee, loadedFor, clearMessage]);
   // 首屏费率还没到、之后才拿到：手续费仍空着就补上，用户已填的不动。
-  useEffect(() => { if (fee !== null) setForm(current => current.feeBps === '' ? { ...current, feeBps: String(fee) } : current); }, [fee]);
+  useEffect(() => { if (fee !== null) setForm(current => current.feeBps === '' ? { ...current, feeBps: formatScalpFeeInput(fee) } : current); }, [fee]);
   const body = scalpBody(scalpKey, hours, form);
   const recommendedId = recommendedScalpPresetId(scalpKey);
   const applyPreset = (preset: ScalpPreset) => {
@@ -313,7 +314,7 @@ function ScalpPanel({ data }: { data: SymbolView }) {
         if (field.key === 'trailBps' && form.exit !== 'trail') return null;
         if (field.key === 'exitBps' && (form.exit === 'hold' || form.exit === 'trail')) return null;
         return <label className="vl-field" key={field.key}>{field.label}{field.unit ? `（${field.unit}）` : ''}
-          <input inputMode="decimal" value={form[field.key]} onChange={event => set({ [field.key]: event.target.value } as Partial<ScalpForm>)} />
+          <input inputMode={field.min < 0 ? 'text' : 'decimal'} value={form[field.key]} onChange={event => set({ [field.key]: event.target.value } as Partial<ScalpForm>)} />
           {field.hint ? <small>{field.hint}</small> : null}</label>;
       })}
       <label className="vl-field">平仓方式<select value={form.exit} onChange={event => {
@@ -347,7 +348,7 @@ function ScalpResultView({ result }: { result: ScalpView }) {
   const hows = (Object.keys(SCALP_HOW_LABELS) as (keyof typeof SCALP_HOW_LABELS)[]).filter(how => (s.byHow[how]?.trades ?? 0) > 0);
   return <div aria-label="剥头皮回测结果">
     <div className="vl-metrics inset">
-      <Metric label="净盈亏" value={signedUsd(s.netUsd)} tone={tone(s.netUsd)} foot={`每笔 ${usd(result.params.notionalUsd, 0)} · 每边手续费 ${plain(result.params.feeBps, 2)} 基点已扣`} />
+      <Metric label="净盈亏" value={signedUsd(s.netUsd)} tone={tone(s.netUsd)} foot={`每笔 ${usd(result.params.notionalUsd, 0)} · ${result.params.feeBps < 0 ? `每边净返佣 ${formatScalpFeeBps(-result.params.feeBps)} 基点已计` : `每边手续费 ${formatScalpFeeBps(result.params.feeBps)} 基点已扣`}`} />
       <Metric label="平仓" value={`${s.trades} 笔`} foot={`胜率 ${percent(s.winRate)} · 持有中位 ${holdText(s.medianHoldMs)}`} />
       <Metric label="每笔均值" value={`${bps(s.avgNetBps)} 基点`} foot={s.stdErrBps === null ? '笔数不足，没有标准误' : `标准误 ±${plain(s.stdErrBps, 2)} 基点`} />
       <Metric label="最大回撤" value={usd(s.maxDrawdownUsd)} foot={`去掉最好 5 笔 ${signedUsd(s.withoutTop5Usd)}`} />

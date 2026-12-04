@@ -526,12 +526,18 @@ export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
   { key: 'limitBps', label: '限价余量', min: 0, max: 100, unit: '基点', hint: 'IOC 限价比信号时的对价再让这么多' },
   { key: 'maxHoldSec', label: '最长持有', min: 1, max: 86_400, integer: true, unit: '秒' },
   { key: 'notionalUsd', label: '每笔名义金额', min: 1, max: 1_000_000, unit: '美元' },
-  { key: 'feeBps', label: '每边手续费', min: 0, max: 50, unit: '基点' },
+  { key: 'feeBps', label: '每边手续费', min: -50, max: 50, unit: '基点', hint: '负值表示返佣超过实扣（净返佣）' },
 ];
 export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit };
-/** 默认表单：同服务端默认值；手续费取 Entropy 腿的吃单费率，未知时留空要填。 */
+/** 格式化剥头皮回测默认费率输入，去掉 IEEE-754 浮点尾零并把 -0 归零。 */
+export function formatScalpFeeInput(feeBps: number | null | undefined): string {
+  if (!finite(feeBps)) return '';
+  const text = feeBps.toFixed(6).replace(/\.?0+$/, '');
+  return text === '-0' ? '0' : text;
+}
+/** 默认表单：同服务端默认值；手续费取 Entropy 腿的净费率，未知时留空要填。 */
 export function scalpForm(feeBps: number | null): ScalpForm {
-  return { triggerBps: '8', exitBps: '8', trailBps: '6', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: feeBps === null ? '' : String(feeBps), exit: 'flip' };
+  return { triggerBps: '8', exitBps: '8', trailBps: '6', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: formatScalpFeeInput(feeBps), exit: 'flip' };
 }
 /** 剥头皮的持有时间：一分钟以内按秒（多为几秒），否则同 duration。 */
 export function holdText(ms: number | null | undefined): string {

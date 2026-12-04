@@ -289,13 +289,13 @@ const now = Date.now();
       exitPrice: 61.14,
       notionalUsd: 500.36,
       grossUsd: 0.984,
-      feesUsd: 0.0173,
+      feesUsd: -0.02595,
       grossFeesUsd: 0.0865,
-      rebateUsd: 0.0692,
+      rebateUsd: 0.11245,
       netBeforeRebateUsd: 0.8975,
       netBeforeRebateBps: 17.94,
-      netUsd: 0.9667,
-      netBps: 19.32,
+      netUsd: 1.00995,
+      netBps: 20.18,
       reason: 'flip',
       estimated: false,
       orders: [
@@ -374,12 +374,12 @@ const now = Date.now();
   store.mergeScalpLinkHist(seedLinkItems);
   store.setState(SCALP_LIVE_SUMMARY_KEY, {
     day: Math.floor(now / 86_400_000) * 86_400_000,
-    dayNetUsd: 0.5417,
+    dayNetUsd: 0.58495,
     dayGrossFeesUsd: 0.1065,
-    dayRebateUsd: 0.0692,
+    dayRebateUsd: 0.11245,
     dayNetBeforeRebateUsd: 0.4725,
-    totals: { trades: 2, wins: 1, netUsd: 0.5417, grossUsd: 0.579, feesUsd: 0.0373, grossFeesUsd: 0.1065, rebateUsd: 0.0692, netBeforeRebateUsd: 0.4725 },
-    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 2, wins: 1, netUsd: 0.5417, grossUsd: 0.579, feesUsd: 0.0373, grossFeesUsd: 0.1065, rebateUsd: 0.0692, netBeforeRebateUsd: 0.4725 } },
+    totals: { trades: 2, wins: 1, netUsd: 0.58495, grossUsd: 0.579, feesUsd: -0.00595, grossFeesUsd: 0.1065, rebateUsd: 0.11245, netBeforeRebateUsd: 0.4725 },
+    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 2, wins: 1, netUsd: 0.58495, grossUsd: 0.579, feesUsd: -0.00595, grossFeesUsd: 0.1065, rebateUsd: 0.11245, netBeforeRebateUsd: 0.4725 } },
   }, now);
   store.event(now - 1_760_000, 'scalp', 'binance:SNDKUSDT|entropy:SNDK', '（预览）剥头皮配置与 2 笔示例成交已加载');
   // 预写入近两天的账户权益快照（按 sha256("场所:标识").slice(0,16) 隔离），让账户资产页的权益走势图立即可见。
@@ -407,7 +407,7 @@ const now = Date.now();
     accountHash: scalpPreviewHash, tid: 91001, oid: 81001, cloid: '0x00000000000000000000000000000011',
     time: now - 1_785_000, coin: 'io:SNDK', side: 'A', dir: 'Close Long', crossed: true, px: 61.14, sz: 8.2,
     notionalUsd: 501.348, feeUsd: 0.043316, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: 0.984,
-    livePositionId: 'preview-scalp-1', livePurpose: 'flip', assumedFeeBps: 0.1728, catalogFeeBps: 0.9,
+    livePositionId: 'preview-scalp-1', livePurpose: 'flip', assumedFeeBps: -0.2592, catalogFeeBps: 0.9,
     deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04,
     hlStakingDiscount: 0, hypePriceUsd: 66.12, recordedAt: now - 1_780_000,
   }]);

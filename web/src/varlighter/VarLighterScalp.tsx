@@ -340,7 +340,7 @@ export function VarLighterScalp({
         foot={`${scalpLeadFeedFoot(data.leadFeed)} · HL ${wsCooldown ? 'WS 冷却 REST' : data.entropyExec?.connected ? 'WS 就绪' : 'REST'} · 上限 ${usd(data.config.limits.maxNotionalUsd, 0)}`}
       />
       <Metric
-        label={data.feeModel ? '当日剥头皮净盈亏（含 T3 返佣）' : '当日剥头皮净盈亏'}
+        label={data.feeModel ? `当日剥头皮净盈亏（含 ${Math.round(data.feeModel.rebateRate * 100)}% 返佣）` : '当日剥头皮净盈亏'}
         value={signedUsd(data.todayNetUsd)}
         tone={tone(data.todayNetUsd)}
         foot={formatScalpTodayFoot(data, usd, signedUsd)}

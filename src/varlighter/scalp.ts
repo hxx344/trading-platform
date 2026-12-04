@@ -30,7 +30,7 @@ export const SCALP_ROWS_MAX = 10_000_000;
 const RANGES: Record<Exclude<keyof ScalpParams, 'exit'>, [min: number, max: number, label: string]> = {
   triggerBps: [0.5, 200, '开仓阈值（基点）'], exitBps: [0.5, 200, '平仓阈值（基点）'], trailBps: [0.5, 200, '回撤止盈阈值（基点）'],
   windowMs: [100, 10_000, '判断窗口（毫秒）'], latencyMs: [0, 5000, '下单延迟（毫秒）'],
-  limitBps: [0, 100, '限价余量（基点）'], followShare: [0, 1, '已跟上比例'], maxHoldSec: [1, 86_400, '最长持有（秒）'], notionalUsd: [1, 1_000_000, '每笔名义金额（美元）'], feeBps: [0, 50, '每边手续费（基点）'],
+  limitBps: [0, 100, '限价余量（基点）'], followShare: [0, 1, '已跟上比例'], maxHoldSec: [1, 86_400, '最长持有（秒）'], notionalUsd: [1, 1_000_000, '每笔名义金额（美元）'], feeBps: [-50, 50, '每边手续费（基点）'],
 };
 
 // ---- 实盘配置与调优预设（docs/dexspread.md 第 45 节） ----
@@ -369,7 +369,7 @@ export function loadScalpLiveConfig(raw: unknown): { config: ScalpLiveConfig; dr
 }
 
 export interface ScalpRequest { symbol: string; hours: number; params: ScalpParams }
-/** 页面请求 { mode: 'scalp', symbol, hours, params? }；params 缺的字段用默认值，feeBps 缺省用 defaultFeeBps（Entropy 腿的吃单费率，未知时必须给）。 */
+/** 页面请求 { mode: 'scalp', symbol, hours, params? }；params 缺的字段用默认值，feeBps 缺省用 defaultFeeBps（Entropy 腿的净费率，未知时必须给）。 */
 export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => number | null): ScalpRequest {
   const fail = (message: string): never => { throw new ParamsError(message); };
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return fail('回测请求格式无效');

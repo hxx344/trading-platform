@@ -73,7 +73,7 @@ import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKe
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
-import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
+import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
@@ -1494,10 +1494,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ? [...growthCatalogFees].sort((a, b) => a - b)[Math.floor(growthCatalogFees.length / 2)]!
       : 0.9;
     const modelBreakdown = entropyTier3Fee(refCatalogBps, scalpFeeSnap)!;
+    const selfRebateBps = modelBreakdown.grossFeeBps * ENTROPY_T3_SELF_REBATE_RATE;
+    const referrerRebateBps = modelBreakdown.grossFeeBps * ENTROPY_REFERRER_REBATE_RATE;
     const feeModel: ScalpFeeModelView = {
       tier: 'T3',
-      label: 'Entropy T3（Preferred · 160%×50% = 80% 返佣）',
+      label: 'Entropy T3 自返 80%（160%×50%）+ 推荐人 T4 全返 50%（100%×50%）= 130%',
       rebateRate: modelBreakdown.rebateRate,
+      selfRebateRate: ENTROPY_T3_SELF_REBATE_RATE,
+      referrerRebateRate: ENTROPY_REFERRER_REBATE_RATE,
       source: modelBreakdown.source,
       snapshotAt: scalpFeeSnap?.at ?? null,
       userCrossRate: scalpFeeSnap?.userCrossRate ?? null,
@@ -1505,6 +1509,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       stakingDiscount: scalpFeeSnap?.stakingDiscount ?? null,
       grossFeeBps: modelBreakdown.grossFeeBps,
       rebateBps: modelBreakdown.rebateBps,
+      selfRebateBps,
+      referrerRebateBps,
       netFeeBps: modelBreakdown.netFeeBps,
       roundTripNetFeeBps: modelBreakdown.netFeeBps * 2,
     };
@@ -3315,6 +3321,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const scalpBacktestKey = entropyLeg
       ? binanceScalpFeed.targets().find(target => target.entropySymbol === entropyLeg.symbol)?.pairKey ?? null
       : null;
+    const scalpFeeBps = scalpBacktestKey && entropyLeg
+      ? (() => {
+          const fee = scalpFeeOf(entropyLeg.market);
+          return fee.source !== null ? fee.rate.netFeeBps : legFeeBps(settings.global, 'entropy', entropyLeg.market.takerFeeBps);
+        })()
+      : null;
     return {
       key: pair.key, a: { ...pair.a, name: VENUE_NAMES[pair.a.venue] }, b: { ...pair.b, name: VENUE_NAMES[pair.b.venue] }, ratio: pair.ratio, custom: pair.custom, note: pair.note,
       venue: pair.b.venue, venueName: VENUE_NAMES[pair.b.venue],
@@ -3324,6 +3336,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       params: storedOf(pair.key), effective: params, auto: { on: autoKeys.has(pair.key), ...recommendation(pair.key) }, global: settings.global, latest: sample ?? null, plans,
       fees: { a: legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps), b: legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps) },
       scalpBacktestKey,
+      ...(scalpBacktestKey ? { scalpFeeBps } : {}),
       position: position && current ? { ...position, state: current.state, mark: sample && current.state === 'open' ? markOf(position, sample) : null } : null,
       trades: store.liveClosed(LIVE_TRADES_SCAN).filter(item => item.symbol === pair.key && (item.closedAt ?? 0) >= from).flatMap(item => liveTradeOf(item) ?? []).reverse().slice(-500),
     };

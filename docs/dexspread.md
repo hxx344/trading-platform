@@ -2303,3 +2303,25 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 
 - `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（确认执行面零变动并清理临时摘要文件），以及定向单测 `test/varlighter.test.ts`、`test/dex-live.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-arb-adaptive.test.ts`、`test/dex-binance-scalp-feed.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-entropy-cost.test.ts`、`test/dex-scalp.test.ts`、`test/dex-scalp-stats.test.ts`、`test/dex-scalp-telemetry.test.ts`、`test/mcp-readonly.test.ts`、`test/read-redact.test.ts`、`test/architecture.test.ts`、`web/test/varlighter-scalp-form.test.mjs` 全部通过。
 - 浏览器双视口验收见 [frontend.md](frontend.md) 末尾；两轮 R3 独立只读审查记录见 [reviews/2026-12-04-dexspread-scalp-live-fixes.md](reviews/2026-12-04-dexspread-scalp-live-fixes.md)；生产待实测项登记在 [live-results.md](live-results.md)。
+
+## 60. Entropy 130% 返佣口径（T3 自返 80% + 推荐人 T4 全返 50%）与负净费率全链路支持（v0.176.0，R3，回滚版本 v0.175.0）
+
+起因：在 `v0.175.0` 的 Entropy Tier 3 自返佣（`160% × 50% = 80%`）基础上，实盘绑定推荐人为 Entropy Tier 4（Partner，推荐奖励 `100% × 50% = 50%`）并按约定 100% 全返（一分不留）；两笔返佣由 Entropy 独立发放，合计占交易所实扣手续费的 **130%**（净费率系数 `-30%`，即负净手续费）。本节定为 R3：改动实盘手续费/返佣入账口径（`feesUsd`、`netFeeBps` 可为负）、剥头皮回测 `feeBps` 参数下限与日亏熔断所依赖的 `dayNetUsd` 统计口径；零 SQLite 表结构变更、零 `scalpLiveConfig` 配置键变更、执行面零改动。
+
+### 60.1 费率模型、钳位与负净费率全链路（[entropy-cost.ts](../src/varlighter/entropy-cost.ts) / [scalp-live.ts](../src/varlighter/scalp-live.ts) / [scalp.ts](../src/varlighter/scalp.ts) / [engine.ts](../src/varlighter/engine.ts) / [views.ts](../src/varlighter/views.ts)）
+
+- **130% 返佣拆分常量与钳位上限**：`entropy-cost.ts` 导出 `ENTROPY_T3_SELF_REBATE_RATE = 0.8`（`1.6 × 0.5`）、`ENTROPY_REFERRER_REBATE_OF_HALF = 1.0`、`ENTROPY_REFERRER_REBATE_RATE = 0.5`（`1.0 × 0.5`）、`ENTROPY_T3_REBATE_RATE = 1.3`、`ENTROPY_T3_NET_FEE_FACTOR = -0.3` 及共享防御上限 `ENTROPY_MAX_REBATE_RATE = 2`。`entropyTier3Fee` 与 `scalp-live.ts` 的 `feeRateOf` 均将 `rebateRate` 钳位上限由 `1` 放宽至 `ENTROPY_MAX_REBATE_RATE`，避免 `1.3` 被静默截成 `1.0`。
+- **各档单边 / 往返净费率**：
+  - Growth Mode + HL Tier 0（`0.00045`）+ 4% 推荐折扣：实扣 `0.864 bps`，预期返佣 `1.1232 bps`（自返 `0.6912` + 推荐全返 `0.432`），单边净 **`-0.2592 bps`**（往返 **`-0.5184 bps`**）。
+  - 目录回退（无快照）：实扣 `0.90 bps`，返佣 `1.17 bps`（`0.72 + 0.45`），单边净 **`-0.27 bps`**（往返 **`-0.54 bps`**）。
+  - 非 Growth Mode（10×）：实扣 `8.64 bps`，返佣 `11.232 bps`，单边净 **`-2.592 bps`**（往返 **`-5.184 bps`**）。
+- **向后兼容拆项字段**：保留 `tier3RebateRate`、`tier3NetFeeBps`、`tier3RoundTripBps`、`expectedTier3RebateUsd`、`expectedTier3NetFeeUsd`、`expectedTier3NetFeeBps` 与 `feeModel` 全部既有字段名；`EntropyCostSummary` 新增 `expectedSelfRebateUsd` / `expectedReferrerRebateUsd`（仅对 `feeToken === 'USDC' && feeUsd > 0` 计提，负 Maker 返佣不倒算，且精确满足 `expectedSelfRebateUsd + expectedReferrerRebateUsd === expectedTier3RebateUsd`），`EntropyCostView` 新增 `selfRebateRate` / `referrerRebateRate`，`ScalpFeeModelView` 新增 `selfRebateRate` / `referrerRebateRate` / `selfRebateBps` / `referrerRebateBps`（仍不含地址与哈希）。
+- **剥头皮实盘守恒与日亏熔断取舍**：`open`/`close`/`flip`（全反手、部分成交、零新腿）/`dismiss`、历史 `v0.174.0`（无返佣）与 `v0.175.0`（80%）旧记录叠加 130% 新记录，均严格保持 `grossFeesUsd - rebateUsd === feesUsd` 与 `netBeforeRebateUsd + rebateUsd === netUsd` 守恒；`onOrderSent` 同步写入精确负净费率 `assumedFeeBps`（`store.ts` 的 `REAL` 列无正数约束）。日亏熔断继续按返佣后 `summary.dayNetUsd <= -config.limits.dailyLossUsd` 判定，避免靠返佣盈利的高频剥头皮被返前 USDC 实时支出误熔断；同时须知双周自领 HYPE（80%）与推荐人链下全返（50%）均滞后于交易所实时扣款，账户实时现金回撤由 `avail * 0.95` 可用保证金闸门兜底（后续视首期实领核对情况评估是否增设独立的返前现金日亏提醒）。
+- **剥头皮回测负费率支持**：`scalp.ts` 的 `RANGES.feeBps` 与前端 `SCALP_FIELDS.feeBps` 同步放宽为 `[-50, 50]`，`runScalp` 的 `- 2 * p.feeBps` 对负值自动加回净返佣；`SymbolView` 新增可选 `scalpFeeBps`（有 `scalpBacktestKey` 时由 `engine.ts` 按 `scalpFeeOf` 填充），前后端默认回测均无缝复用当前 `-0.2592 bps`（或目录 `-0.27 bps`），不再被旧下限 `0` 拦截。
+
+### 60.2 前端、只读 MCP、回滚与验证
+
+- **前端与只读 MCP**：详见 [frontend.md](frontend.md) 末尾与 [mcp.md](mcp.md)（`varlighter` 的 `scalp` 与 `entropy_cost`）。
+- **影响面与不做**：仅限 DEX 价差模块（`src/varlighter/*`）、只读 MCP（`tools/mcp/readonly.ts`）及 DEX 价差前端；不改动双腿实盘 `settings.global.entropyFeeBps`（仍为 `0.2` 及 `[0, 100]`），不回写/重算历史已平仓成交，不新增 `scalpLiveConfig` 配置键或 SQLite 表迁移。
+- **回滚（`sudo bash install.sh --version v0.175.0`）**：无需修改配置或数据库。已核实 `v0.175.0` 的 `store.ts`、`scalp-live.ts`（`normalizeSummary`、`addFees`、`closedTradeOf`）与前端 `usd()` 均可无损读取本版写出的负 `feesUsd`、负 `assumedFeeBps`、`plan.rebateRate = 1.3` 及新增可选字段；降级后仅新开仓恢复按 80% 计提且剥头皮回测不再接受负 `feeBps` 输入。
+- **验证与审查**：`pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（执行面零变动），以及 `test/dex-entropy-cost.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp.test.ts`、`test/mcp-readonly.test.ts`、`test/read-redact.test.ts`、`test/architecture.test.ts`、`test/varlighter.test.ts`、`web/test/varlighter-scalp-form.test.mjs`、`web/test/varlighter-form.test.mjs` 全部通过；浏览器双视口验收见 [frontend.md](frontend.md) 末尾；独立 R3 审查留痕见 [reviews/2026-12-04-dexspread-entropy-130-rebate.md](reviews/2026-12-04-dexspread-entropy-130-rebate.md)；线上待核对项记入 [live-results.md](live-results.md)。

@@ -5,6 +5,7 @@
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import type { KeyVenue } from '../dex/keys.ts';
 import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';
+import { ENTROPY_MAX_REBATE_RATE } from './entropy-cost.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { LiveError, SKIP_EVENT_MS, type LiveAlert, type LiveBlock, type LiveStore } from './live.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
@@ -67,11 +68,11 @@ export interface ScalpQuote {
 export interface ScalpFeeRate {
   /** 交易所单边实扣费率（bps）。 */
   grossFeeBps: number;
-  /** 返佣比例（0..1，如 Entropy T3 为 0.80）。 */
+  /** 返佣比例（0..ENTROPY_MAX_REBATE_RATE，如 T3 自返 0.80 + 推荐人 T4 全返 0.50 = 1.30）。 */
   rebateRate: number;
   /** 预期单边返佣（bps）。 */
   rebateBps: number;
-  /** 扣减预期返佣后的单边净费率（bps）。 */
+  /** 扣减预期返佣后的单边净费率（bps；返佣超 100% 时为负值，代表净返佣收入）。 */
   netFeeBps: number;
 }
 
@@ -151,7 +152,7 @@ export interface ScalpLivePosition {
   feesUsd: number;
   /** 交易所实扣手续费（美元，返佣前）；旧版本未记录。 */
   grossFeesUsd?: number;
-  /** 预期返佣（美元，如 Entropy T3 80%）；旧版本未记录。 */
+  /** 预期返佣（美元，如 T3 自返 80% + 推荐全返 50% = 130%）；旧版本未记录。 */
   rebateUsd?: number;
   estimated: boolean;
   plan: {
@@ -560,7 +561,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const custom = deps.feeRate?.(leg);
     if (custom) {
       const gross = Number.isFinite(custom.grossFeeBps) && custom.grossFeeBps >= 0 ? custom.grossFeeBps : 0;
-      const rate = Number.isFinite(custom.rebateRate) ? Math.min(1, Math.max(0, custom.rebateRate)) : 0;
+      const rate = Number.isFinite(custom.rebateRate) ? Math.min(ENTROPY_MAX_REBATE_RATE, Math.max(0, custom.rebateRate)) : 0;
       const rebate = gross * rate;
       return { grossFeeBps: gross, rebateRate: rate, rebateBps: rebate, netFeeBps: gross - rebate };
     }

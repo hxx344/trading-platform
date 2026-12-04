@@ -403,3 +403,8 @@
 - **静默 `bbo` 跳过率与 3s 提前保活**：升级后观察 `binance:NVDAUSDT|entropy:NVDA` 的 `skipStats.byReason['行情不可用']` 是否从升级前高占比（529/529）显著回落，以及 `HyperliquidStream` 的 3s 静默提前 `ping` 在低波动夜间时段是否维持连续连接段而不触发 Hyperliquid 限流或假死漏判。
 - **纯量变过滤与 5 位有效数字外向限价**：核实 Binance `@bookTicker` 纯挂单量变化不再引起冷却解除后的延迟追单、到期平仓由 `onHeartbeat` 正常唤醒，以及 Hyperliquid 委托 `limit_px` 严格外向取整后的 IOC 成交率变化。
 - **Entropy T3 返佣实领对账**：在下一期双周 HYPE 返佣发放后，用 `#/varlighter/ready`「Entropy 实际成本与返佣核对」面板将实领 HYPE 折算返佣率与 `expectedTier3RebateUsd`（80% 返佣 / `0.1728 bps` 单边净费率）逐笔核对，确认子账户实际是否享有相同 T3 返佣比例及推荐折扣归零口径。
+
+### v0.176.0 新增待实测（Entropy 130% 返佣口径与负净费率，[dexspread.md](dexspread.md) 第 60 节）
+
+- **T3 自返 80% + 推荐人 T4 全返 50% 实领对账**：在下一期双周返佣发放并收到推荐人链下全返后，分别核对自领 HYPE 与 `expectedSelfRebateUsd`（80%）、推荐人实转金额与 `expectedReferrerRebateUsd`（50%），以及合计返佣率是否符合 130%（Growth Mode 单边净 `-0.2592 bps` / 往返 `-0.5184 bps`）；同时确认剥头皮钱包在 Entropy 侧已正确绑定推荐人 T4 邀请码。
+- **延迟返佣现金流与 `dailyLossUsd` 观察**：在高频交易日对比当日 `todayNetUsd`（含 130% 预期返佣）与 `todayNetBeforeRebateUsd`（实时实扣 USDC 后净值）及账户可用余额变化，确认是否存在微亏高频刷量导致返前现金支出显著超出日亏上限的情况，再决定是否增加独立的返前日亏提醒。

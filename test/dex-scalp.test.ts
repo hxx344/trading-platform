@@ -113,6 +113,15 @@ test('参数：缺省补默认、平仓阈值随开仓阈值、手续费未知�
   assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { exit: 'trail', trailBps: 5 } }, fee).params.trailBps, 5);
   assert.throws(() => scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1 }, () => null), /每边手续费（基点）未知/);
   assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { feeBps: 0 } }, () => null).params.feeBps, 0);
+  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { feeBps: -0.2592 } }, () => null).params.feeBps, -0.2592);
+  assert.equal(scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { feeBps: -50 } }, () => null).params.feeBps, -50);
+  assert.throws(() => scalpRequest({ mode: 'scalp', symbol: 'binance:AUSDT|entropy:A', hours: 1, params: { feeBps: -50.1 } }, () => null), /每边手续费（基点）须在 -50 到 50 之间/);
+  // 负 feeBps（返佣超过实扣）在回测中按往返净返佣加回每笔 netBps
+  const zeroFee = run({ feeBps: 0 });
+  const negFee = run({ feeBps: -0.2592 });
+  assert.equal(negFee.trades.length, zeroFee.trades.length);
+  assert.ok(negFee.trades.length > 0);
+  near(negFee.trades[0]!.netBps - zeroFee.trades[0]!.netBps, 0.5184, '负手续费往返加回 +0.5184 bps');
 });
 
 class FakeSocket implements SocketLike {

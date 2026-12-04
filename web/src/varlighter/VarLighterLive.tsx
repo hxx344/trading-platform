@@ -560,7 +560,7 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
       <td className="num">{usd(row.summary.usdcFeeUsd, 4)}</td>
       <td className="num">
         {row.summary.actualFeeBps === null ? '—' : `${plain(row.summary.actualFeeBps, 3)} bps`}
-        {typeof row.summary.expectedTier3NetFeeBps === 'number' ? <small>T3 净 {plain(row.summary.expectedTier3NetFeeBps, 4)} bps</small> : null}
+        {typeof row.summary.expectedTier3NetFeeBps === 'number' ? <small>返后净 {plain(row.summary.expectedTier3NetFeeBps, 4)} bps</small> : null}
       </td>
       <td className={`num vl-${tone(row.summary.rebateGapUsd) || 'dim'}`}>{signedUsd(row.summary.rebateGapUsd, 4)}</td>
       <td>{row.summary.weightedHypePriceUsd === null ? '—' : usd(row.summary.weightedHypePriceUsd, 2)}<small>{row.sync.error ? row.sync.error : age(row.sync.lastOkAt ?? row.sync.lastSyncAt, data!.now)}</small></td>
@@ -603,7 +603,7 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
           <section className="vl-metrics inset" aria-label="Entropy 成本汇总">
             <Metric label="策略假设费率（单边 / 往返）"
               value={`${data.assumedFeeBps === null ? '按目录' : `${plain(data.assumedFeeBps, 2)} bps`} / ${data.assumedRoundTripBps === null ? '—' : `${plain(data.assumedRoundTripBps, 2)} bps`}`}
-              foot={`目录原始 ${data.catalogFeeBps === null ? '—' : `${plain(data.catalogFeeBps, 2)} bps`} · 链上实扣预估 ${data.estimatedExchangeFeeBps === null ? '—' : `${plain(data.estimatedExchangeFeeBps, 3)} bps`}${typeof data.tier3NetFeeBps === 'number' ? ` · T3 净 ${plain(data.tier3NetFeeBps, 4)} bps（往返 ${plain(data.tier3RoundTripBps ?? 2 * data.tier3NetFeeBps, 4)}）` : ''}`} />
+              foot={`目录原始 ${data.catalogFeeBps === null ? '—' : `${plain(data.catalogFeeBps, 2)} bps`} · 链上实扣预估 ${data.estimatedExchangeFeeBps === null ? '—' : `${plain(data.estimatedExchangeFeeBps, 3)} bps`}${typeof data.tier3NetFeeBps === 'number' ? ` · 返后净 ${plain(data.tier3NetFeeBps, 4)} bps（往返 ${plain(data.tier3RoundTripBps ?? 2 * data.tier3NetFeeBps, 4)}${typeof data.selfRebateRate === 'number' && typeof data.referrerRebateRate === 'number' ? ` · T3 ${Math.round(data.selfRebateRate * 100)}%+推荐 ${Math.round(data.referrerRebateRate * 100)}%` : ''}）` : ''}`} />
             <Metric label="区间成交额（io:*）" value={usd(data.summary.notionalUsd, 2)}
               foot={`${data.summary.fills} 笔（吃单 ${data.summary.takerFills} / 挂单 ${data.summary.makerFills} · 本平台 ${data.summary.platformFills} / 外部 ${data.summary.externalFills}）`} />
             <Metric label="交易所当下实扣"
@@ -611,12 +611,16 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
               foot={`往返约 ${data.summary.actualRoundTripBps === null ? '—' : `${plain(data.summary.actualRoundTripBps, 3)} bps`} · 前端费 ${usd(data.summary.builderFeeUsd, 4)}${data.summary.nonUsdcFeeCount ? ` · 另有 ${data.summary.nonUsdcFeeCount} 笔非 USDC 计费` : ''}`} />
             <Metric label="待返佣缺口（相对假设）"
               value={signedUsd(data.summary.rebateGapUsd, 4)}
-              foot={`按当时假设合计 ${usd(data.summary.assumedFeeUsd, 4)}${typeof data.summary.expectedTier3RebateUsd === 'number' ? ` · T3 预期返佣 ${usd(data.summary.expectedTier3RebateUsd, 4)}（净 ${usd(data.summary.expectedTier3NetFeeUsd ?? 0, 4)}${typeof data.summary.expectedTier3NetFeeBps === 'number' ? ` / ${plain(data.summary.expectedTier3NetFeeBps, 4)} bps` : ''}）` : ''} · 成交加权 HYPE ${data.summary.weightedHypePriceUsd === null ? '—' : usd(data.summary.weightedHypePriceUsd, 2)}${data.summary.hypeCoveredNotionalRatio !== null ? `（覆盖 ${percent(data.summary.hypeCoveredNotionalRatio, 0)}）` : ''}`} />
+              foot={`按当时假设合计 ${usd(data.summary.assumedFeeUsd, 4)}${typeof data.summary.expectedTier3RebateUsd === 'number'
+                ? (typeof data.summary.expectedSelfRebateUsd === 'number' && typeof data.summary.expectedReferrerRebateUsd === 'number'
+                  ? ` · 预期返佣（${typeof data.tier3RebateRate === 'number' ? `${Math.round(data.tier3RebateRate * 100)}%` : '130%'}）${usd(data.summary.expectedTier3RebateUsd, 4)}（自返 ${usd(data.summary.expectedSelfRebateUsd, 4)} + 推荐 ${usd(data.summary.expectedReferrerRebateUsd, 4)}，净 ${usd(data.summary.expectedTier3NetFeeUsd ?? 0, 4)}${typeof data.summary.expectedTier3NetFeeBps === 'number' ? ` / ${plain(data.summary.expectedTier3NetFeeBps, 4)} bps` : ''}）`
+                  : ` · T3 预期返佣 ${usd(data.summary.expectedTier3RebateUsd, 4)}（净 ${usd(data.summary.expectedTier3NetFeeUsd ?? 0, 4)}${typeof data.summary.expectedTier3NetFeeBps === 'number' ? ` / ${plain(data.summary.expectedTier3NetFeeBps, 4)} bps` : ''}）`)
+                : ''} · 成交加权 HYPE ${data.summary.weightedHypePriceUsd === null ? '—' : usd(data.summary.weightedHypePriceUsd, 2)}${data.summary.hypeCoveredNotionalRatio !== null ? `（覆盖 ${percent(data.summary.hypeCoveredNotionalRatio, 0)}）` : ''}`} />
           </section>
           <div className="vl-fields">
             <label className="vl-field">下次返佣核对 · 实领 HYPE 数量
               <input inputMode="decimal" value={payoutHype} placeholder="例：0.0037" onChange={event => setPayoutHype(event.target.value)} />
-              <small>输入下一期双周发放领到的 HYPE，立即反算真实成本</small>
+              <small>输入双周自领 HYPE（对照 T3 自返 80%）或叠加推荐人全返总额（对照 130%），立即反算真实成本</small>
             </label>
             <label className="vl-field">领币时 HYPE 单价（美元）
               <input inputMode="decimal" value={payoutPrice} placeholder="例：66.1" onChange={event => { priceTouched.current = true; setPayoutPrice(event.target.value); }} />

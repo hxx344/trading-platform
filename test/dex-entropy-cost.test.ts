@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { ENTROPY_T3_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyTier3Fee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
+import { ENTROPY_MAX_REBATE_RATE, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyTier3Fee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
@@ -510,33 +510,42 @@ test('entropyFirstFillTimes：同一自编号取最早一条成交，限行数�
   }
 });
 
-test('Entropy T3（Preferred 80% 返佣）口径：快照/目录/Growth/非 Growth 拆算与负 Maker 返佣不倒算', async () => {
+test('Entropy T3 自返 80% + 推荐人 T4 全返 50%（合计 130%）：快照/目录/非 Growth 拆算、上限钳位与负 Maker 返佣不倒算', async () => {
   const snap0 = { userCrossRate: 0.00045, referralDiscount: 0.04, stakingDiscount: 0 };
   const growthSnap = entropyTier3Fee(0.9, snap0)!;
   assert.equal(growthSnap.source, 'snapshot');
   assert.equal(growthSnap.rebateRate, ENTROPY_T3_REBATE_RATE);
+  assert.ok(Math.abs(ENTROPY_T3_SELF_REBATE_RATE - 0.8) < 1e-12);
+  assert.ok(Math.abs(ENTROPY_REFERRER_REBATE_RATE - 0.5) < 1e-12);
+  assert.ok(Math.abs(ENTROPY_T3_REBATE_RATE - 1.3) < 1e-12);
   assert.ok(Math.abs(growthSnap.grossFeeBps - 0.864) < 1e-12);
-  assert.ok(Math.abs(growthSnap.rebateBps - 0.6912) < 1e-12);
-  assert.ok(Math.abs(growthSnap.netFeeBps - 0.1728) < 1e-12);
+  assert.ok(Math.abs(growthSnap.rebateBps - 1.1232) < 1e-12);
+  assert.ok(Math.abs(growthSnap.netFeeBps - (-0.2592)) < 1e-12);
 
   const growthCatalog = entropyTier3Fee(0.9, null)!;
   assert.equal(growthCatalog.source, 'catalog');
   assert.ok(Math.abs(growthCatalog.grossFeeBps - 0.9) < 1e-12);
-  assert.ok(Math.abs(growthCatalog.rebateBps - 0.72) < 1e-12);
-  assert.ok(Math.abs(growthCatalog.netFeeBps - 0.18) < 1e-12);
+  assert.ok(Math.abs(growthCatalog.rebateBps - 1.17) < 1e-12);
+  assert.ok(Math.abs(growthCatalog.netFeeBps - (-0.27)) < 1e-12);
 
   const nonGrowth = entropyTier3Fee(9.0, snap0)!;
   assert.ok(Math.abs(nonGrowth.grossFeeBps - 8.64) < 1e-12);
-  assert.ok(Math.abs(nonGrowth.netFeeBps - 1.728) < 1e-12);
+  assert.ok(Math.abs(nonGrowth.rebateBps - 11.232) < 1e-12);
+  assert.ok(Math.abs(nonGrowth.netFeeBps - (-2.592)) < 1e-12);
+
+  // 返佣比例越界防御：低于 0 归 0，高于 ENTROPY_MAX_REBATE_RATE 钳位至上限
+  assert.equal(entropyTier3Fee(0.9, snap0, -0.5)!.rebateRate, 0);
+  assert.equal(entropyTier3Fee(0.9, snap0, 5)!.rebateRate, ENTROPY_MAX_REBATE_RATE);
+  assert.ok(Math.abs(entropyTier3Fee(0.9, snap0, 5)!.netFeeBps - (-0.864)) < 1e-12);
 
   // 市场目录费率未知时 fail-closed 返回 null，不猜成 Growth Mode
   assert.equal(entropyTier3Fee(null, snap0), null);
   // 非有限折扣（如 NaN）防御性按 0 处理，绝不污染 feeBps 为 NaN
   const nanDisc = entropyTier3Fee(0.9, { userCrossRate: 0.00045, referralDiscount: Number.NaN, stakingDiscount: Number.NaN })!;
   assert.ok(Math.abs(nanDisc.grossFeeBps - 0.9) < 1e-12);
-  assert.ok(Math.abs(nanDisc.netFeeBps - 0.18) < 1e-12);
+  assert.ok(Math.abs(nanDisc.netFeeBps - (-0.27)) < 1e-12);
 
-  // 成本汇总：负 Maker 返佣与非 USDC 计费不倒算 T3 返佣
+  // 成本汇总：负 Maker 返佣与非 USDC 计费不倒算返佣，并输出自返/推荐拆项
   const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-t3-'));
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   try {
@@ -558,17 +567,22 @@ test('Entropy T3（Preferred 80% 返佣）口径：快照/目录/Growth/非 Grow
       now: () => T0,
       signalFor: () => AbortSignal.timeout(1000),
       entropyAccounts: () => ({ entropy: ADDR_A }),
-      assumedFeeBps: () => 0.1728,
+      assumedFeeBps: () => -0.2592,
       markets: () => [MARKET_SNDK],
     });
     await collector.sync(true);
     const v = collector.view(0, T0, 50, 'entropy');
-    assert.equal(v.tier3RebateRate, 0.8);
-    assert.ok(Math.abs((v.tier3NetFeeBps ?? 0) - 0.1728) < 1e-12);
-    assert.ok(Math.abs((v.tier3RoundTripBps ?? 0) - 0.3456) < 1e-12);
-    assert.ok(Math.abs((v.byAccount?.entropy?.tier3NetFeeBps ?? 0) - 0.1728) < 1e-12);
-    assert.ok(Math.abs((v.summary.expectedTier3RebateUsd ?? 0) - 0.00864 * 0.8) < 1e-12);
-    const expectedNet = (0.00864 - 0.002) - 0.00864 * 0.8;
+    assert.ok(Math.abs((v.tier3RebateRate ?? 0) - 1.3) < 1e-12);
+    assert.ok(Math.abs((v.selfRebateRate ?? 0) - 0.8) < 1e-12);
+    assert.ok(Math.abs((v.referrerRebateRate ?? 0) - 0.5) < 1e-12);
+    assert.ok(Math.abs((v.tier3NetFeeBps ?? 0) - (-0.2592)) < 1e-12);
+    assert.ok(Math.abs((v.tier3RoundTripBps ?? 0) - (-0.5184)) < 1e-12);
+    assert.ok(Math.abs((v.byAccount?.entropy?.tier3NetFeeBps ?? 0) - (-0.2592)) < 1e-12);
+    assert.ok(Math.abs((v.summary.expectedSelfRebateUsd ?? 0) - 0.00864 * 0.8) < 1e-12);
+    assert.ok(Math.abs((v.summary.expectedReferrerRebateUsd ?? 0) - 0.00864 * 0.5) < 1e-12);
+    assert.ok(Math.abs((v.summary.expectedTier3RebateUsd ?? 0) - 0.00864 * 1.3) < 1e-12);
+    const expectedNet = (0.00864 - 0.002) - 0.00864 * 1.3;
+    assert.ok(expectedNet < 0, '130% 返佣下净手续费为负（净返佣收入）');
     assert.ok(Math.abs((v.summary.expectedTier3NetFeeUsd ?? 0) - expectedNet) < 1e-12);
     assert.ok(Math.abs((v.summary.expectedTier3NetFeeBps ?? 0) - (expectedNet / 200) * 10_000) < 1e-10);
   } finally {

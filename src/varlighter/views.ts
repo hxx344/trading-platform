@@ -177,6 +177,8 @@ export interface SymbolView {
   /** 两腿手续费（基点）；取不到为 null。 */ fees: { a: number | null; b: number | null };
   /** 详情页关联的 Binance 美股永续 ↔ Entropy 单边剥头皮回测配对键（有对应 Binance 合约时提供）。 */
   scalpBacktestKey?: string | null;
+  /** 关联剥头皮配对按当前返佣口径折算的单边净费率（bps，返佣超 100% 时为负值；旧服务未提供时前端回退 fees）。 */
+  scalpFeeBps?: number | null;
   /** 这个配对未结束的实盘持仓，按策略口径（入场为两腿实际成交均价）；mark 只在持有中时估。 */
   position: (Position & { state: LiveState; mark: PositionMark | null }) | null;
   /** 这个时段内这个配对已结束的实盘成交（两腿都开过、都平掉过的），按平仓时刻升序。 */
@@ -375,11 +377,15 @@ export interface EntropyCostSummary {
   notionalUsd: number; usdcNotionalUsd: number; usdcFeeUsd: number; builderFeeUsd: number; nonUsdcFeeCount: number;
   actualFeeBps: number | null; actualRoundTripBps: number | null;
   assumedFeeUsd: number; rebateGapUsd: number;
-  /** 按 Entropy Tier 3（160%×50% = 80%）口径估算的预期返佣（仅统计正向 USDC 扣费）。 */
+  /** 按当前返佣口径（T3 自返 80% + 推荐人 T4 全返 50% = 130%）估算的预期总返佣（仅统计正向 USDC 扣费）。 */
   expectedTier3RebateUsd?: number;
-  /** 扣减预期 T3 返佣后的 USDC 净手续费（美元）。 */
+  /** 预期本人 T3 自返佣部分（80%，美元）。 */
+  expectedSelfRebateUsd?: number;
+  /** 预期推荐人 T4 全返部分（50%，美元）。 */
+  expectedReferrerRebateUsd?: number;
+  /** 扣减预期总返佣后的 USDC 净手续费（美元；返佣超 100% 时为负值，代表净返佣收入）。 */
   expectedTier3NetFeeUsd?: number;
-  /** 扣减预期 T3 返佣后的单边净费率（bps，按 USDC 计费成交额加权）。 */
+  /** 扣减预期总返佣后的单边净费率（bps，按 USDC 计费成交额加权；返佣超 100% 时为负值）。 */
   expectedTier3NetFeeBps?: number | null;
   weightedHypePriceUsd: number | null; hypeCoveredNotionalRatio: number | null;
 }
@@ -397,8 +403,12 @@ export interface EntropyCostView {
   account?: EntropyCostAccountFilter;
   accounts?: { entropy: boolean; entropy_scalp: boolean };
   assumedFeeBps: number | null; assumedRoundTripBps: number | null; catalogFeeBps: number | null; estimatedExchangeFeeBps: number | null;
-  /** Entropy Tier 3（Preferred）预期返佣比例（0.80 = 160% × 50%）。 */
+  /** 合计预期返佣比例（1.30 = T3 自返 0.80 + 推荐人 T4 全返 0.50）。 */
   tier3RebateRate?: number;
+  /** 本人 T3 自返佣比例（0.80 = 160% × 50%）。 */
+  selfRebateRate?: number;
+  /** 推荐人 T4 全返比例（0.50 = 100% × 50%）。 */
+  referrerRebateRate?: number;
   tier3NetFeeBps?: number | null;
   tier3RoundTripBps?: number | null;
   snapshot: EntropyFeeSnapshotView | null;
@@ -915,7 +925,7 @@ export interface ScalpCandidateView {
   feeBps: number | null;
   /** 交易所单边实扣费率（bps，按 HL userFees 快照或目录费率折算）。 */
   grossFeeBps?: number | null;
-  /** 预期 T3 单边返佣（bps）。 */
+  /** 预期单边总返佣（bps）。 */
   rebateBps?: number | null;
   /** 剥头皮费率来源：snapshot（最新 HL userFees 快照）或 catalog（无快照时回退目录费率）。 */
   feeSource?: 'snapshot' | 'catalog' | null;
@@ -951,14 +961,18 @@ export interface ScalpFeeModelView {
   tier: 'T3';
   label: string;
   rebateRate: number;
+  selfRebateRate?: number;
+  referrerRebateRate?: number;
   source: 'snapshot' | 'catalog';
   snapshotAt: number | null;
   userCrossRate: number | null;
   referralDiscount: number | null;
   stakingDiscount: number | null;
-  /** Growth Mode 标准合约的单边实扣 / 返佣 / 净费率与往返净费率（bps）。 */
+  /** Growth Mode 标准合约的单边实扣 / 总返佣（及自返、推荐拆项）/ 净费率与往返净费率（bps；返佣超 100% 时净费率为负）。 */
   grossFeeBps: number;
   rebateBps: number;
+  selfRebateBps?: number;
+  referrerRebateBps?: number;
   netFeeBps: number;
   roundTripNetFeeBps: number;
 }

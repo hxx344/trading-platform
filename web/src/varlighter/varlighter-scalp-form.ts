@@ -570,20 +570,20 @@ export function scalpTelemetryCoverageNote(
   return `记录始于 ${formatTime(view.telemetrySince)}`;
 }
 
-/** 格式化剥头皮费率基点（最多保留 4 位有效小数并去掉尾零，如 0.1728 / 0.864 / 0.9）。 */
+/** 格式化剥头皮费率基点（最多保留 4 位有效小数并去掉尾零，如 -0.2592 / 0.864 / 0.9）。 */
 export function formatScalpFeeBps(value: number | null | undefined, maxDecimals = 4): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   const fixed = value.toFixed(maxDecimals).replace(/\.?0+$/, '');
   return fixed === '-0' ? '0' : fixed;
 }
 
-/** 候选配对行里的费率文案：有 T3 拆分时展示净费率与实扣费率，旧版服务回退单边费率。 */
+/** 候选配对行里的费率文案：有返佣拆分时展示返后净费率与实扣费率，旧版服务回退单边费率。 */
 export function formatScalpCandidateFee(
   cand: Pick<ScalpCandidateView, 'feeBps' | 'grossFeeBps' | 'rebateBps' | 'feeSource'>,
 ): string {
   if (typeof cand.feeBps !== 'number' || !Number.isFinite(cand.feeBps)) return '费率未知';
   if (typeof cand.grossFeeBps === 'number' && Number.isFinite(cand.grossFeeBps) && typeof cand.rebateBps === 'number' && cand.rebateBps > 0) {
-    return `T3 净 ${formatScalpFeeBps(cand.feeBps)} bps（实扣 ${formatScalpFeeBps(cand.grossFeeBps)}）`;
+    return `返后净 ${formatScalpFeeBps(cand.feeBps)} bps（实扣 ${formatScalpFeeBps(cand.grossFeeBps)}）`;
   }
   return `单边 ${formatScalpFeeBps(cand.feeBps)} bps`;
 }
@@ -605,10 +605,15 @@ export function formatScalpFeeModelNote(
     discounts.push(`质押折扣 ${(feeModel.stakingDiscount * 100).toFixed(1).replace(/\.0$/, '')}%`);
   }
   const discText = discounts.length ? `，含 ${discounts.join('、')}` : '';
-  return `当前返佣口径：${feeModel.label} · 实扣 ${formatScalpFeeBps(feeModel.grossFeeBps)} bps − 返佣 ${formatScalpFeeBps(feeModel.rebateBps)} bps = 单边净 ${formatScalpFeeBps(feeModel.netFeeBps)} bps（往返 ${formatScalpFeeBps(feeModel.roundTripNetFeeBps)} bps · ${source}${discText}）`;
+  const hasSplit = typeof feeModel.selfRebateBps === 'number' && Number.isFinite(feeModel.selfRebateBps)
+    && typeof feeModel.referrerRebateBps === 'number' && Number.isFinite(feeModel.referrerRebateBps);
+  const rebatePart = hasSplit
+    ? `返佣 ${formatScalpFeeBps(feeModel.rebateBps)} bps（自返 ${formatScalpFeeBps(feeModel.selfRebateBps)} + 推荐全返 ${formatScalpFeeBps(feeModel.referrerRebateBps)}）`
+    : `返佣 ${formatScalpFeeBps(feeModel.rebateBps)} bps`;
+  return `当前返佣口径：${feeModel.label} · 实扣 ${formatScalpFeeBps(feeModel.grossFeeBps)} bps − ${rebatePart} = 单边净 ${formatScalpFeeBps(feeModel.netFeeBps)} bps（往返 ${formatScalpFeeBps(feeModel.roundTripNetFeeBps)} bps · ${source}${discText}）`;
 }
 
-/** 顶部当日盈亏指标卡脚注：有当日预期返佣时展开返佣前净盈亏与 T3 返佣。 */
+/** 顶部当日盈亏指标卡脚注：有当日预期返佣时展开返佣前净盈亏与预期返佣。 */
 export function formatScalpTodayFoot(
   view: Pick<ScalpLiveView, 'todayNetBeforeRebateUsd' | 'todayRebateUsd' | 'config' | 'skipStats'>,
   fmtUsd: (value: number, digits?: number) => string,
@@ -616,7 +621,7 @@ export function formatScalpTodayFoot(
 ): string {
   const base = `日亏上限 ${fmtUsd(view.config.limits.dailyLossUsd, 0)} · 今日跳过 ${view.skipStats.total} 次`;
   if (typeof view.todayRebateUsd === 'number' && view.todayRebateUsd > 0 && typeof view.todayNetBeforeRebateUsd === 'number' && Number.isFinite(view.todayNetBeforeRebateUsd)) {
-    return `返前 ${fmtSignedUsd(view.todayNetBeforeRebateUsd, 2)} · T3 返 +${fmtUsd(view.todayRebateUsd, 2)} · ${base}`;
+    return `返前 ${fmtSignedUsd(view.todayNetBeforeRebateUsd, 2)} · 预期返 +${fmtUsd(view.todayRebateUsd, 2)} · ${base}`;
   }
   return base;
 }

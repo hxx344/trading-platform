@@ -452,8 +452,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       variationalConnector: varConnector,
       enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured),
       syncVariationalAccount: exec => {
-        syncVariationalAccount(exec, variationalSession.accountTarget(), notifyVarRemovalBlocked);
         executorRef = exec;
+        variationalSession.syncTradingAccount();
       },
     });
   }

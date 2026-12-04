@@ -26,19 +26,84 @@ import { createNativeRules } from '../src/native-spread/rules.ts';
 function usePrivateFileModeOnWindows(t: TestContext, file: string): void {
   if (process.platform !== 'win32') return;
   // Windows lacks POSIX group/other bits. Use the writable attribute for the valid fixture mode.
-  const stat = fs.statSync;
+  const { statSync: stat, fstatSync: fstat } = fs;
+  const useOwnerMode = (info: fs.Stats | fs.BigIntStats | undefined) => {
+    if (!info?.isFile()) return;
+    if (typeof info.mode === 'bigint') {
+      if (info.mode & 0o200n) (info as fs.BigIntStats).mode &= ~0o077n;
+    } else if (info.mode & 0o200) (info as fs.Stats).mode &= ~0o077;
+  };
   const mock = t.mock.method(fs, 'statSync', (path: fs.PathLike, options?: fs.StatOptions) => {
     const info = Reflect.apply(stat, fs, [path, options]) as fs.Stats | fs.BigIntStats | undefined;
-    if (path === file && info?.isFile() && typeof info.mode === 'number' && (info.mode & 0o200)) {
-      (info as fs.Stats).mode &= ~0o077;
-    }
+    if (path === file) useOwnerMode(info);
+    return info;
+  });
+  const descriptorMock = t.mock.method(fs, 'fstatSync', (descriptor: number, options?: fs.StatOptions) => {
+    const info = Reflect.apply(fstat, fs, [descriptor, options]) as fs.Stats | fs.BigIntStats;
+    const current = stat(file, { bigint: true, throwIfNoEntry: false });
+    if (current && BigInt(info.ino) === current.ino && BigInt(info.dev) === current.dev) useOwnerMode(info);
     return info;
   });
   syncBuiltinESMExports();
-  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  t.after(() => { descriptorMock.mock.restore(); mock.mock.restore(); syncBuiltinESMExports(); });
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+test('Var 启动从已打开文件读完后仍要核对路径是否有效', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-var-start-read-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, VARIATIONAL_SESSION_FILE);
+  const now = Date.UTC(2026, 11, 4, 8, 0);
+  const address = '0x111122223333444455556666777788889999aaaa';
+  const token = fakeVariationalToken(now + 3_600_000, 'old-start', address);
+  await writeVariationalSessionFile(file, { version: 1, revision: 1, token, updatedAt: new Date(now).toISOString() });
+  usePrivateFileModeOnWindows(t, file);
+  const { readFileSync: read, statSync: stat } = fs;
+  let vanished = false;
+  const stats = t.mock.method(fs, 'statSync', (path: fs.PathLike, options?: fs.StatOptions) => {
+    if (path === file && vanished) throw Object.assign(new Error('synthetic path replacement'), { code: 'ENOENT' });
+    return Reflect.apply(stat, fs, [path, options]);
+  });
+  const contents = t.mock.method(fs, 'readFileSync', (path: fs.PathOrFileDescriptor, options?: unknown) => {
+    const result = Reflect.apply(read, fs, [path, options]);
+    if (typeof path === 'number') vanished = true;
+    return result;
+  });
+  syncBuiltinESMExports();
+  try {
+    const session = createVariationalSession({ dir, now: () => now, fetcher: async () => assert.fail('本地读取无需请求交易所'), log: () => {} });
+    try {
+      assert.equal(vanished, true);
+      assert.equal(session.tradingCredentials(), null);
+      assert.equal(session.matchesTradingBinding(address, 1), false);
+    } finally { session.stop(); }
+  } finally {
+    contents.mock.restore();
+    stats.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Var 导回明确拒绝的同一交易凭据时，即使元数据不同仍保持拒绝', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-var-reimport-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, VARIATIONAL_SESSION_FILE);
+  const now = Date.UTC(2026, 11, 4, 8, 0);
+  const address = '0x111122223333444455556666777788889999aaaa';
+  const token = fakeVariationalToken(now + 3_600_000, 'same-rejected', address);
+  const saved = { version: 1 as const, revision: 1, token, updatedAt: new Date(now).toISOString() };
+  await writeVariationalSessionFile(file, { ...saved, address, llToken: 'fixture-ll-token-1234567890' });
+  usePrivateFileModeOnWindows(t, file);
+  const session = createVariationalSession({ dir, now: () => now, fetcher: async () => assert.fail('导入不能当作新认证'), log: () => {} });
+  try {
+    assert.equal(session.current().status, 'ready');
+    session.report(saved.revision, 'rejected');
+    await writeVariationalSessionFile(file, saved);
+    assert.equal(session.current().status, 'rejected');
+    assert.equal(session.tradingCredentials(), null);
+  } finally { session.stop(); }
+});
 
 test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开 /funding/v2 不带 cookie 与跨币结算提示', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-details-'));

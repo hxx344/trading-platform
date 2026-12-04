@@ -211,6 +211,8 @@ export interface VenueConnector {
   readonly capabilities: ConnectorCapabilities;
   /** False when dynamic credentials/session for this venue are currently unavailable. */
   available?(): boolean;
+  /** Called inside a fenced job acceptance. Must not write to the executor. */
+  matchesBinding?(binding: AccountBinding): boolean;
   instrument(symbol: string, options: CallOptions): Promise<Instrument>;
   quote(symbol: string, options: QuoteOptions): Promise<Quote>;
   /** Rechecked before a price-dependent send, including after signing or a venue clock retry. */

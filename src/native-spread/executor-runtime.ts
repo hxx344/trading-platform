@@ -1,4 +1,5 @@
 import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Environment, type Quote } from '../contracts.ts';
+import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import { createNativePortfolio, emptyNativePortfolioView } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
@@ -9,6 +10,7 @@ import type { Store } from '../store.ts';
 import type { createNativeRules as CreateNativeRules } from './rules.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
+const VAR_PREVIEW_TIMEOUT_MS = 55_000;
 
 export function createNativeExecution({ db, connectors, environment, executor, pairExecution, createNativeRules }: {
   db: Store['db'];
@@ -30,14 +32,16 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   const activeNativeBindings = () => VENUES.map(pairExecution.boundAccount)
     .filter((binding): binding is AccountBinding => binding !== undefined && byVenue.get(binding.venue)?.available?.() !== false);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void) {
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     assertWriter();
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
     requireNative().guard(ticket, session);
     if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
-    const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead);
+    const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
+    signal?.throwIfAborted();
     if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
     requireNative().guard(ticket, session);
     storePreview(pair.plan, session);
@@ -135,7 +139,23 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
       return nativeStateView();
     },
-    nativePreview: async (input: unknown, session: string) => publicPreview((await prepareNative(parseNativeTicket(input), session)).plan),
+    async nativePreview(input: unknown, session: string, requestSignal?: AbortSignal) {
+      const ticket = parseNativeTicket(input);
+      const hasVar = ticket.longVenue === 'variational' || ticket.shortVenue === 'variational';
+      const deadline = hasVar ? new AbortController() : null;
+      const timer = deadline && setTimeout(() => deadline.abort(new DOMException('原生配对预览已超时', 'TimeoutError')), VAR_PREVIEW_TIMEOUT_MS);
+      timer?.unref();
+      const signal = deadline ? anySignal(requestSignal ? [deadline.signal, requestSignal] : [deadline.signal]) : requestSignal;
+      try {
+        return publicPreview((await prepareNative(ticket, session, undefined, undefined, undefined, signal)).plan);
+      } catch (error) {
+        if (deadline?.signal.aborted) return reject('native_preview_timeout', '等待两所的账户和报价超时，请重新预览', 504);
+        throw error;
+      } finally {
+        if (timer) clearTimeout(timer);
+        deadline?.abort();
+      }
+    },
     startNative,
     stopNative: (id: string, request?: { requestId: string; session: string }) => requireNative().stop(id, request),
     tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),

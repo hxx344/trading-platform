@@ -537,6 +537,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     venue: 'variational',
     capabilities,
     available: () => session.tradingCredentials() !== null,
+    matchesBinding: binding => session.matchesTradingBinding(binding.accountId, binding.credentialVersion),
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => {
       const base = variationalBase(symbol);
@@ -612,10 +613,10 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       const creds = await requireCreds(false, binding, signal);
       const [rawPositions, rawOrders] = await (async () => {
         try {
-          return await Promise.all([
-            requestVariational('/positions', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) }),
-            requestVariational('/orders/v2?limit=50', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) }),
-          ]);
+          // A working order may fill while we read the account. Its position must be sampled after orders.
+          const orders = await requestVariational('/orders/v2?limit=50', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
+          const positions = await requestVariational('/positions', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
+          return [positions, orders];
         } catch (error) {
           return handleRequestError(error, creds, false, '账户读取');
         }

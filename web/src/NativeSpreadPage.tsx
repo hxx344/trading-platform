@@ -562,7 +562,8 @@ function Ticket({
     block(true); setMessage(null);
     try {
       const ticket = makeNativeTicket({ ...form, symbol: normalizedSymbol });
-      const result = nativePreview(await api('/api/native-spread/preview', { body: ticket, timeoutMs: 30_000 }));
+      const hasVar = ticket.longVenue === 'variational' || ticket.shortVenue === 'variational';
+      const result = nativePreview(await api('/api/native-spread/preview', { body: ticket, timeoutMs: hasVar ? 60_000 : 30_000 }));
       if (result.intent.native.automation?.openStrategy !== ticket.automation?.openStrategy) throw new Error('服务返回的开仓触发方式与所选方式不一致，请重新预览。');
       if (here(epoch)) setPlan(result);
     } catch (error) {

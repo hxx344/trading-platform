@@ -6,7 +6,7 @@
 // M-3d-2: the file may also be replaced by the workbench import (src/monitor/variational-import-writer.ts); each use of the
 // token and each status read compares the file's identity (device, inode, mode, mtime, size) and re-reads it once it changed; a
 // token taken on this way gets a revision above any this process used.
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -74,13 +74,19 @@ const optionalDate = (value: unknown): string | undefined => {
 };
 
 /** Reads the saved token; a bad file gives an empty state and the reason (shown on the form, never its content). */
-export function readVariationalSessionFile(file: string): { state: Saved; problem: string } {
+export function readVariationalSessionFile(file: string, identity = variationalFileIdentity(file)): { state: Saved; problem: string } {
   const empty: Saved = { version: 1, revision: 0, token: '', updatedAt: null };
+  const changed = { state: empty, problem: '保存的 Var token 文件正在变更，请稍后刷新。' };
+  let descriptor: number | undefined;
   try {
-    const metadata = statSync(file);
+    descriptor = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const metadata = fstatSync(descriptor, { bigint: true });
+    if (stamp(metadata) !== identity) return changed;
     if (!metadata.isFile() || metadata.size > VARIATIONAL_SESSION_MAX_BYTES) return { state: empty, problem: '保存的 Var token 文件无效（不是普通文件或过大），已忽略；请重新保存 token。' };
-    if (metadata.mode & 0o077) return { state: empty, problem: '保存的 Var token 文件权限不是 600，已忽略；请重新保存 token。' };
-    const saved = JSON.parse(readFileSync(file, 'utf8')) as Partial<Saved>;
+    if (metadata.mode & 0o077n) return { state: empty, problem: '保存的 Var token 文件权限不是 600，已忽略；请重新保存 token。' };
+    const content = readFileSync(descriptor, 'utf8');
+    if (variationalFileIdentity(file) !== identity) return changed;
+    const saved = JSON.parse(content) as Partial<Saved>;
     if (!saved || typeof saved !== 'object' || Array.isArray(saved) || saved.version !== 1 || !Number.isSafeInteger(saved.revision) || (saved.revision as number) < 1 || typeof saved.updatedAt !== 'string' || !Number.isFinite(Date.parse(saved.updatedAt))) throw new Error();
     variationalTokenExpiry(saved.token);
     const llToken = saved.llToken === undefined ? undefined : validateVariationalLlToken(saved.llToken);
@@ -102,6 +108,8 @@ export function readVariationalSessionFile(file: string): { state: Saved; proble
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: empty, problem: '' };
     return { state: empty, problem: '保存的 Var token 文件无法读取或内容无效，已忽略；请重新保存 token。' };
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
@@ -117,7 +125,7 @@ export function variationalFileIdentity(file: string): string {
  * file, so a rename by someone else right after does not pass for this one). With `expect`, the rename is given up when the
  * file's identity is no longer that (someone else wrote it since it was read).
  */
-export async function writeVariationalSessionFile(file: string, next: Saved, expect?: string): Promise<string> {
+export async function writeVariationalSessionFile(file: string, next: Saved, expect?: string, beforeCommit?: () => void): Promise<string> {
   const temporary = `${file}.${randomUUID()}.tmp`;
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
@@ -127,6 +135,7 @@ export async function writeVariationalSessionFile(file: string, next: Saved, exp
     const written = stamp(await handle.stat({ bigint: true }));
     await handle.close(); handle = null;
     if (expect !== undefined && variationalFileIdentity(file) !== expect) throw new Error('Var token 文件在判断后被改动（可能是页面刚保存过），未写入');
+    beforeCommit?.();
     await rename(temporary, file);
     return written;
   } finally { await handle?.close().catch(() => undefined); await unlink(temporary).catch(() => undefined); }
@@ -165,11 +174,13 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   const pollMs = timing.pollMs ?? VARIATIONAL_REFRESH_POLL_MS;
 
   const file = join(dir, VARIATIONAL_SESSION_FILE);
-  const loaded = readVariationalSessionFile(file);
+  const initialIdentity = variationalFileIdentity(file);
+  const loaded = readVariationalSessionFile(file, initialIdentity);
   let state = loaded.state, problem = loaded.problem, queue: Promise<unknown> = Promise.resolve(), lastAttempt = -Infinity, lastManualRefresh = -Infinity;
   // The file's identity when last read or written, whether a valid file is currently present on disk (L207),
   // and whether the page's save is writing it (then it is not re-read).
-  let seen = variationalFileIdentity(file), diskReady = Boolean(loaded.state.token) && !loaded.problem, saving = false, refreshProblem = '';
+  let seen = initialIdentity, diskReady = Boolean(loaded.state.token) && !loaded.problem, saving = false, refreshProblem = '';
+  let changingBinding = false;
   let credentialEpoch = diskReady ? Math.max(1, initialEpoch) : Math.max(0, initialEpoch);
   let lastMeAddress: { token: string; address: string } | null = loaded.state.token && loaded.state.address ? { token: loaded.state.token, address: loaded.state.address } : null;
   // The last reader's verdict on the current revision ('' until one has been reported).
@@ -227,7 +238,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     const current = variationalFileIdentity(file);
     if (current === seen) return;
     seen = current;
-    const next = readVariationalSessionFile(file);
+    const next = readVariationalSessionFile(file, current);
     const wasDiskReady = diskReady;
     if (next.problem || !next.state.token) {
       diskReady = false;
@@ -246,11 +257,13 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     }
     // Revisions key the readers' shared results: a different token never takes a revision this process has used (the import
     // writes 1 over a bad or deleted file, and may race a save to the same number).
+    const tokenChanged = next.state.token !== state.token;
     state = next.state.revision > state.revision ? next.state : { ...next.state, revision: state.revision + 1 };
     const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
     const bindingChanged = !prevRaw || !nextRaw || prevRaw !== nextRaw;
     if (bindingChanged) credentialEpoch = Math.max(1, credentialEpoch + 1);
-    problem = ''; observation = ''; observationReason = '';
+    problem = '';
+    if (tokenChanged || observation !== 'rejected') { observation = ''; observationReason = ''; }
     resetRefreshState();
     log(`行情监控：已载入数据目录中的 Var token（版本 ${state.revision}，声明到期 ${new Date(variationalTokenExpiry(state.token)).toISOString()}${state.llToken ? '，已启用自动续期' : ''}）`);
     if (bindingChanged || (!prevUsable && nextRaw)) accountChanged();
@@ -447,13 +460,18 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
             llExpiresAt: refreshed.llExpiresAt ?? (rotatedLl ? undefined : state.llExpiresAt),
             lastRefreshedAt: rotatedToken ? nowIso : state.lastRefreshedAt,
           });
+          const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
+          const nextAddress = (next.address ?? (next.token === state.token ? prevRaw : variationalTokenAddress(next.token)))?.toLowerCase() ?? null;
+          const willChangeBinding = prevRaw !== nextAddress;
           saving = true;
+          changingBinding = willChangeBinding;
           let written: string;
-          try { written = await writeVariationalSessionFile(file, next, snap.seen); }
-          catch {
-            saving = false;
+          try { written = await writeVariationalSessionFile(file, next, snap.seen, () => beforeSave?.(nextAddress, willChangeBinding)); }
+          catch (error) {
+            saving = false; changingBinding = false;
             refresh();
-            const message = '自动续期后的 Var token 保存失败，原配置已保留。';
+            const message = error instanceof ContractError && error.code === 'account_busy'
+              ? '自动续期未更换钱包，原钱包还有未结束任务。' : '自动续期后的 Var token 保存失败，原配置已保留。';
             if (diskReady && state.revision === snap.revision) {
               const delay = backoffMs[Math.min(backoffStep, backoffMs.length - 1)]!;
               backoffStep = Math.min(backoffStep + 1, backoffMs.length - 1);
@@ -461,9 +479,8 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
             }
             return { ok: false, rejected: false, message, reason: 'unavailable' };
           }
-          const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
           const prevUsable = readTradingCredentials() !== null;
-          saving = false;
+          saving = false; changingBinding = false;
           state = next; problem = ''; if (rotatedToken) { observation = ''; observationReason = ''; } seen = written; diskReady = true; refreshProblem = '';
           if (next.address && next.token) lastMeAddress = { token: next.token, address: next.address };
           resetRefreshState();
@@ -521,9 +538,19 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     view,
     tradingView,
     tradingCredentials,
+    matchesTradingBinding(address: string, credentialVersion: number): boolean {
+      // Called within job acceptance. A session change must not trigger a second SQLite write here.
+      if (changingBinding || variationalFileIdentity(file) !== seen) return false;
+      const creds = readTradingCredentials();
+      return creds?.address === address && creds.credentialVersion === credentialVersion;
+    },
     accountTarget(): VariationalAccountTarget {
       refresh();
       return currentAccountTarget();
+    },
+    syncTradingAccount(): void {
+      refresh();
+      if (!accountSync) accountChanged();
     },
     noteAddress({ token, revision }: Pick<VariationalTradingCredentials, 'token' | 'revision'>, address: string): void {
       const creds = tradingCredentials();
@@ -597,10 +624,13 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           ...(llToken ? { llToken, llUpdatedAt: nowIso, ...(address ? { address } : {}) } : {}),
         });
         saving = true;
+        changingBinding = willChangeBinding;
         let written: string;
-        try { written = await writeVariationalSessionFile(file, next); }
-        catch { throw new ContractError(503, 'session_unsaved', 'Var token 保存失败，原配置已保留；请检查数据目录权限和磁盘空间。'); }
-        finally { saving = false; }
+        try { written = await writeVariationalSessionFile(file, next, seen, () => beforeSave?.(nextNorm, willChangeBinding)); }
+        catch (error) {
+          if (error instanceof ContractError) throw error;
+          throw new ContractError(503, 'session_unsaved', 'Var token 保存失败，原配置已保留；请检查数据目录权限和磁盘空间。');
+        } finally { saving = false; changingBinding = false; }
         state = next; problem = ''; observation = ''; observationReason = ''; seen = written; diskReady = true; refreshProblem = '';
         lastMeAddress = verifiedAddress ? { token: token as string, address: verifiedAddress } : null;
         if (willChangeBinding) credentialEpoch = Math.max(1, credentialEpoch + 1);

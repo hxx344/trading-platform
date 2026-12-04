@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -208,6 +210,134 @@ test('Var 冷合约目录与按量询价并发，同窗首份询价可直接用�
   assert.deepEqual(preview.legs.map(leg => leg.quote.receivedAt), Array(2).fill(startedAt + blockingMs));
 }));
 
+test('Var 冷目录和两轮 RFQ 合计超过 30 秒仍可预览，活动委托先于持仓读取', t => fixture(async h => {
+  const now = () => h.clock.now;
+  const wallet = '0x111122223333444455556666777788889999aaaa';
+  const token = fakeVariationalToken(now() + 3_600_000, 'cold-preview', wallet);
+  let verified = { token, address: wallet };
+  const ticket = { ...mixedPairTicket, quantity: '0.02' };
+  const accountRequests: string[] = [];
+  let sizedQuotes = 0, hasPosition = false, confirmFill = false;
+  const fetcher: Parameters<typeof createVariationalSession>[0]['fetcher'] = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/me') return Response.json(verified);
+    if (path === '/api/orders/v2') {
+      accountRequests.push('orders');
+      if (confirmFill) hasPosition = true;
+      return Response.json([]);
+    }
+    if (path === '/api/positions') {
+      accountRequests.push('positions');
+      return Response.json(hasPosition ? [{
+        position_info: { qty: '0.02', instrument: { underlying: 'BTC', instrument_type: 'perpetual_future', settlement_asset: 'USDC' } },
+      }] : []);
+    }
+    if (path === '/api/quotes/indicative') {
+      const { qty, instrument } = JSON.parse(String(init.body));
+      const delay = qty === ticket.quantity ? (++sizedQuotes === 1 ? 0 : 9_700) : 9_800;
+      if (delay) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        h.advance(delay);
+      }
+      return Response.json({
+        qty, instrument, quote_id: 'preview-rfq', timestamp: new Date(now()).toISOString(), bid: '99010', ask: '99011', mark_price: '99010',
+        qty_limits: { bid: { min_qty: '0.001', max_qty: '100', min_qty_tick: '0.001' }, ask: { min_qty: '0.001', max_qty: '100', min_qty_tick: '0.001' } },
+      });
+    }
+    assert.fail(`请求了意外的 Var 端点 ${path}`);
+  };
+  const session = createVariationalSession({ dir: h.dir, now, fetcher, log: () => {} });
+  try {
+    await session.update({ token, revision: 0 });
+    const connector = createVariationalConnector({
+      session, now, fetcher,
+      statsFetch: async () => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        h.advance(11_500);
+        return Response.json({
+          listings: [{ ticker: 'BTC-PERP', contract_type: 'perpetual', name: 'Bitcoin', mark_price: '99010', funding: { interval_seconds: 3600 } }],
+        });
+      },
+    });
+    h.ex.close();
+    const offlineConnector: VenueConnector = {
+      ...connector,
+      capabilities: { ...connector.capabilities, transport: 'simulated' },
+      account: (binding, symbols, options) => connector.account({ ...binding, environment: 'mainnet' }, symbols, options),
+    };
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, offlineConnector], now, nativeRules: createNativeRules });
+    assert.equal(h.ex.acquire(), true);
+    const binding = { venue: 'variational', environment: 'simulated', accountId: wallet, accountMode: 'one-way', credentialVersion: 1 } as const;
+    h.ex.registerAccount(binding);
+    const startedAt = now();
+    const preview = await h.ex.nativePreview(ticket, SESSION);
+    assert.equal(now() - startedAt, 31_000);
+    assert.equal(sizedQuotes, 2);
+    assert.deepEqual(preview.legs.map(leg => leg.quote.receivedAt), [now(), now()]);
+    assert.deepEqual(accountRequests, ['orders', 'positions', 'orders', 'positions'], '长时间等待后两家账户重新核对');
+
+    confirmFill = true;
+    const account = await offlineConnector.account(binding, [ticket.symbol], { signal: new AbortController().signal });
+    assert.deepEqual(account.positions, [{ symbol: ticket.symbol, side: 'long', quantity: '0.02' }]);
+    assert.deepEqual(accountRequests.slice(-2), ['orders', 'positions']);
+
+    await t.test('会话改绑时旧预览无法确认或建立任务锁', async st => {
+      const { rename } = fsPromises;
+      const path = join(h.dir, VARIATIONAL_SESSION_FILE);
+      const blocked = st.mock.fn(() => {
+        assert.throws(() => h.ex.confirm(confirm(preview.id), SESSION), { code: 'binding_changed' });
+      });
+      const swap = st.mock.method(fsPromises, 'rename', async (from: string, to: string) => {
+        if (to === path) blocked();
+        return rename(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        const address = '0x222233334444555566667777888899990000aaaa';
+        verified = { address, token: fakeVariationalToken(now() + 3_600_000, 'next-wallet', address) };
+        await session.update({ token: verified.token, revision: session.current().revision });
+      } finally {
+        swap.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(blocked.mock.callCount(), 1);
+      assert.throws(() => h.ex.confirm(confirm(preview.id), SESSION), { code: 'binding_changed' });
+      assert.equal(h.store.db.prepare('SELECT count(*) AS count FROM locks').get()?.count, 0);
+    });
+  } finally { session.stop(); }
+}));
+
+test('Var 交互预览用总时限中止第二次询价且不保存预览', t => variationalPairFixture(async (h, variational) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let releaseRules!: () => void;
+  const pausedRules = new Promise<void>(resolve => { releaseRules = resolve; });
+  const instrument = variational.instrument.bind(variational);
+  t.mock.method(variational, 'instrument', async (...args: Parameters<typeof instrument>) => {
+    await pausedRules;
+    return instrument(...args);
+  });
+  let startRetry!: (signal: AbortSignal) => void;
+  const retry = new Promise<AbortSignal>(resolve => { startRetry = resolve; });
+  const quote = variational.quote.bind(variational);
+  let quotes = 0;
+  t.mock.method(variational, 'quote', async (...args: Parameters<typeof quote>) => {
+    if (++quotes === 1) return quote(...args);
+    startRetry(args[1].signal);
+    return new Promise<never>(() => {});
+  });
+  const preview = h.ex.nativePreview(mixedPairTicket, SESSION);
+  const failed = assert.rejects(preview, { status: 504, code: 'native_preview_timeout' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  h.advance(30_000);
+  t.mock.timers.tick(30_000);
+  releaseRules();
+  const transportSignal = await retry;
+  t.mock.timers.tick(25_000);
+  await failed;
+  assert.equal(transportSignal.aborted, true);
+  assert.equal(h.store.db.prepare('SELECT count(*) AS count FROM previews').get()?.count, 0);
+}));
+
 for (const positionChanged of [false, true]) {
   test(`Var 等待合约规则后刷新过期账户快照（${positionChanged ? '反向仓位拒发' : '账户状态有效可发'}）`, t => variationalPairFixture(async (h, variational) => {
     h.binance.setPositionMode(SIM_ACCOUNTS.binance, manual.symbol, 'one-way');
@@ -245,6 +375,8 @@ test('Var 配对的最终发送在两腿行情仍有效时也会拒绝过期的�
   await h.ex.tickJobs();
   const view = h.ex.jobView(job.id);
   assert.match(view.legs[0].operation?.note ?? '', /账户快照已过期/);
+  await h.ex.tickJobs();
+  assert.match(h.ex.jobView(job.id).reason ?? '', /账户快照已过期/);
   assert.deepEqual([h.binance.arrived.place, variational.arrived.place], [0, 0]);
 }));
 

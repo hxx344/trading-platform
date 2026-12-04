@@ -13,6 +13,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { ContractError } from '../src/contracts.ts';
 import { calculateExchangeSpread, validateExchangeQuote } from '../src/vendor/exchange-comparison.mjs';
 import { createBinanceGate } from '../src/vendor/anthropic-market.mjs';
 import {
@@ -1155,6 +1156,56 @@ test('Var 交易会话：移除尚在提交时，凭据读取已尊重磁盘撤�
     }
     assert.deepEqual(hasCredentials, [true, false]);
   } finally { s.dispose(); }
+});
+
+test('Var 交易会话：换钱包在临时文件写好之后再次核对任务锁', async t => {
+  const dir = temp();
+  const file = join(dir, VARIATIONAL_SESSION_FILE);
+  const first = '0x1000000000000000000000000000000000000001';
+  const second = '0x2000000000000000000000000000000000000002';
+  let now = T0, locked = false;
+  const venues = fakeAnthropicVenues({ now: () => now });
+  const session = createVariationalSession({
+    dir, fetcher: venues.variationalFetch, now: () => now, log: () => {},
+    beforeSave(address) {
+      if (address === second && locked) throw new ContractError(409, 'account_busy', '原钱包仍有任务');
+    },
+  });
+  try {
+    venues.variationalAddress = first;
+    const token = fakeVariationalToken(T0 + DAY, 'wallet-a', first);
+    const saved = await session.update({ token, revision: 0 });
+    const existing = readFileSync(file);
+    const version = session.tradingCredentials()!.credentialVersion;
+    assert.equal(session.matchesTradingBinding(first, version), true);
+
+    now += 4_000;
+    venues.variationalAddress = second;
+    const { open } = fsPromises;
+    const inProgress: boolean[] = [];
+    const staged = t.mock.method(fsPromises, 'open', async (...args: Parameters<typeof open>) => {
+      if (typeof args[0] === 'string' && args[0].startsWith(`${file}.`)) {
+        inProgress.push(session.matchesTradingBinding(first, version), session.tradingCredentials()?.address === first);
+        locked = true;
+      }
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(session.update({ token: fakeVariationalToken(T0 + DAY, 'wallet-b', second), revision: saved.revision }), {
+        status: 409, code: 'account_busy',
+      });
+    } finally {
+      staged.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(inProgress, [false, true], '暂停新任务确认，原钱包交易凭据仍可供原任务使用');
+    assert.deepEqual(readFileSync(file), existing);
+    assert.equal(session.matchesTradingBinding(first, version), true);
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('Var 交易会话：同一修订的迟到响应不能清除明确拒绝，验证新会话后可恢复', async () => {

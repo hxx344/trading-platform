@@ -770,15 +770,24 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // ---- venue calls -------------------------------------------------------------
-  async function callVenue<T>(kind: 'read' | 'write', operation: (signal: AbortSignal) => Promise<T>, timeoutMs = budgets.callTimeoutMs): Promise<T> {
+  async function callVenue<T>(kind: 'read' | 'write', operation: (signal: AbortSignal) => Promise<T>, timeoutMs = budgets.callTimeoutMs, parentSignal?: AbortSignal): Promise<T> {
+    parentSignal?.throwIfAborted();
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let abortWithParent: (() => void) | undefined;
     const deadline = new Promise<never>((_resolve, fail) => {
+      if (parentSignal) {
+        abortWithParent = () => { fail(parentSignal.reason); controller.abort(parentSignal.reason); };
+        parentSignal.addEventListener('abort', abortWithParent, { once: true });
+      }
       timer = setTimeout(() => { controller.abort(); fail(new VenueError(kind === 'write' ? 'uncertain' : 'read-failed', `交易所调用超过 ${timeoutMs} 毫秒`)); }, timeoutMs);
       (timer as { unref?: () => void }).unref?.();
     });
     try { return await Promise.race([operation(controller.signal), deadline]); }
-    finally { clearTimeout(timer); }
+    finally {
+      clearTimeout(timer);
+      if (abortWithParent) parentSignal?.removeEventListener('abort', abortWithParent);
+    }
   }
   // Auxiliary writers may reconcile during a drain, but their transport fence prevents new sends.
   let draining = false;
@@ -795,8 +804,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     checkQuoteFresh(quote, at, maxAge, budgets.futureToleranceMs);
     if (connectorFor(quote.venue).quoteCurrent?.(quote) === false) reject('quote_incomplete', '行情连接已切换，请等待新盘口', 409);
   }
-  async function readQuote(venue: Venue, symbol: string, quantity?: string): Promise<Quote> {
-    try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal, ...(quantity !== undefined ? { quantity } : {}) })), venue, symbol); } catch (error) { return readFailure(error); }
+  async function readQuote(venue: Venue, symbol: string, quantity?: string, parentSignal?: AbortSignal): Promise<Quote> {
+    try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal, ...(quantity !== undefined ? { quantity } : {}) }), undefined, parentSignal), venue, symbol); } catch (error) { return readFailure(error); }
   }
   function checkPairBooks(books: readonly [Quote, Quote]): { at: number; validUntil: number } {
     assertWriter();
@@ -827,11 +836,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }));
     return Promise.all(requests.map((item, index) => varQuotes[index] ?? read(item)));
   }
-  async function readAccount(binding: AccountBinding, symbol: string): Promise<AccountSnapshot> {
+  async function readAccount(binding: AccountBinding, symbol: string, parentSignal?: AbortSignal): Promise<AccountSnapshot> {
     let snapshot: AccountSnapshot;
-    try { snapshot = parseAccountSnapshot(await callVenue('read', signal => connectorFor(binding.venue).account(binding, [symbol], { signal })), binding.venue); } catch (error) { return readFailure(error); }
+    try { snapshot = parseAccountSnapshot(await callVenue('read', signal => connectorFor(binding.venue).account(binding, [symbol], { signal }), undefined, parentSignal), binding.venue); } catch (error) { return readFailure(error); }
     if (snapshot.accountId !== binding.accountId) reject('account_identity', `${VENUE_NAMES[binding.venue]} 账户真实身份与绑定不一致`, 409);
     return snapshot;
+  }
+  async function readPairAccount(binding: AccountBinding, symbol: string, signal?: AbortSignal): Promise<AccountSnapshot> {
+    const startedAt = now();
+    const snapshot = await readAccount(binding, symbol, signal);
+    if (snapshot.receivedAt > now() + budgets.futureToleranceMs) reject('venue_read_failed', `${VENUE_NAMES[binding.venue]} 账户快照时间超出容差，未使用`, 409);
+    // A connector may combine several requests and report when the last one finished.
+    return { ...snapshot, receivedAt: Math.min(startedAt, snapshot.receivedAt) };
   }
   function accountSnapshotFresh(snapshot: AccountSnapshot, at: number, maxAgeMs: number): boolean {
     const age = at - snapshot.receivedAt;
@@ -840,8 +856,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   function checkAccountFresh(snapshot: AccountSnapshot, at: number, maxAgeMs: number): void {
     if (!accountSnapshotFresh(snapshot, at, maxAgeMs)) reject('venue_read_failed', `${VENUE_NAMES[snapshot.venue]} 账户快照已失去时效，未使用`, 409);
   }
-  async function readInstrument(venue: Venue, symbol: string): Promise<Instrument> {
-    try { return parseInstrument(await callVenue('read', signal => connectorFor(venue).instrument(symbol, { signal })), venue, symbol); } catch (error) { return readFailure(error); }
+  async function readInstrument(venue: Venue, symbol: string, parentSignal?: AbortSignal): Promise<Instrument> {
+    try { return parseInstrument(await callVenue('read', signal => connectorFor(venue).instrument(symbol, { signal }), undefined, parentSignal), venue, symbol); } catch (error) { return readFailure(error); }
   }
 
   // ---- preview -----------------------------------------------------------------
@@ -909,7 +925,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     return storePreview(plan, session);
   }
   /** A same-exchange or cross-exchange plan from the books, rules and accounts just read; stored by the caller. */
-  async function planPair(intent: PairIntent, onQuoteRead?: () => void): Promise<PairPlan> {
+  async function planPair(intent: PairIntent, onQuoteRead?: () => void, signal?: AbortSignal): Promise<PairPlan> {
     const accounts = intent.legs.map(leg => accountFor(leg.venue) ?? reject('account_missing', `${VENUE_NAMES[leg.venue]} 尚未绑定已核验的账户`, 409));
     for (const leg of intent.legs) {
       const cap = connectorFor(leg.venue).capabilities;
@@ -921,22 +937,22 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const policy = pairs[intent.market];
     const quoteQuantity = policy.quoteQuantity?.(intent);
     const readPlanQuote = (leg: PairIntent['legs'][number]) => {
-      const quote = readQuote(leg.venue, leg.symbol, leg.quantity ?? quoteQuantity);
+      const quote = readQuote(leg.venue, leg.symbol, leg.quantity ?? quoteQuantity, signal);
       return onQuoteRead ? quote.then(book => { onQuoteRead(); return book; }) : quote;
     };
     const reads = await (async () => {
       if (!intent.legs.some(leg => leg.venue === 'variational')) {
         return Promise.all(intent.legs.map(async (leg, index) => {
           const binding = bindingOf(accounts[index]!);
-          const [instrument, quote, snapshot] = await Promise.all([readInstrument(leg.venue, leg.symbol), readPlanQuote(leg), readAccount(binding, leg.symbol)]);
+          const [instrument, quote, snapshot] = await Promise.all([readInstrument(leg.venue, leg.symbol, signal), readPlanQuote(leg), readAccount(binding, leg.symbol, signal)]);
           return { binding, instrument, quote, snapshot };
         }));
       }
       const baseReads = await Promise.all(intent.legs.map(async (leg, index) => {
         const binding = bindingOf(accounts[index]!);
         const [instrument, snapshot, quoteRead] = await Promise.all([
-          readInstrument(leg.venue, leg.symbol),
-          readAccount(binding, leg.symbol),
+          readInstrument(leg.venue, leg.symbol, signal),
+          readPairAccount(binding, leg.symbol, signal),
           readVariationalQuote(leg, readPlanQuote),
         ]);
         return { binding, instrument, snapshot, quoteRead };
@@ -945,7 +961,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const at = now();
       const reads = await Promise.all(baseReads.map(async ({ binding, instrument, snapshot }, index) => ({
         binding, instrument, quote: quotes[index]!,
-        snapshot: accountSnapshotFresh(snapshot, at, budgets.previewQuoteMaxAgeMs) ? snapshot : await readAccount(binding, intent.legs[index]!.symbol),
+        snapshot: accountSnapshotFresh(snapshot, at, budgets.previewQuoteMaxAgeMs) ? snapshot : await readPairAccount(binding, intent.legs[index]!.symbol, signal),
       })));
       for (const read of reads) checkAccountFresh(read.snapshot, now(), budgets.previewQuoteMaxAgeMs);
       return reads;
@@ -1106,7 +1122,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     db, now, generation: () => generation, draining: () => draining,
     accountMatches(leg) {
       const row = accountFor(leg.venue);
-      return row !== undefined && row.account_key === leg.accountKey && row.credential_version === leg.credentialVersion && row.account_mode === leg.accountMode;
+      return row !== undefined && row.account_key === leg.accountKey && row.credential_version === leg.credentialVersion && row.account_mode === leg.accountMode
+        && venues.get(leg.venue)?.matchesBinding?.(bindingOf(row)) !== false;
     },
     requireRebalanceAuthority,
     checkPlanNotional: (plan, action) => checkNotional(jobNotional(plan.legs), action),
@@ -1395,7 +1412,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const initial = await Promise.all(job.legs.map(async leg => {
         const binding = bindingStillValid(leg);
         const [snapshot, , quoteRead] = await Promise.all([
-          readAccount(binding, leg.symbol),
+          readPairAccount(binding, leg.symbol),
           orderRules?.checkInstrument(job, leg, legRuleReads),
           readVariationalQuote(leg, readLeadQuote),
         ]);
@@ -1406,7 +1423,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const at = now();
       return Promise.all(initial.map(async ({ leg, snapshot }, index) => ({
         leg, quote: quotes[index]!,
-        snapshot: accountSnapshotFresh(snapshot, at, budgets.sendQuoteMaxAgeMs) ? snapshot : await readAccount(bindingStillValid(leg), leg.symbol),
+        snapshot: accountSnapshotFresh(snapshot, at, budgets.sendQuoteMaxAgeMs) ? snapshot : await readPairAccount(bindingStillValid(leg), leg.symbol),
       })));
     })();
     const at = now();
@@ -2289,7 +2306,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const expired = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'canceled' && isZero(item.filledQuantity));
       const priceMoved = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'not-sent' && item.reasonCode === 'price_moved' && isZero(item.filledQuantity));
       const stopped = stopRequested(job.id) || !!job.peerHalt;
-      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? lead?.state ?? '未发送'}），未发送对冲腿`, !stopped ? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined) : undefined);
+      const refusal = lead?.state === 'not-sent' ? lead.note : undefined;
+      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, !stopped ? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined) : undefined);
       return;
     }
     const pairExposure = pairs[marketOfJob(job)].exposure;
@@ -2522,7 +2540,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     },
     checkPreviewLegs(legs: readonly PlannedLeg[]) {
       for (const leg of legs) {
-        bindingStillValid(leg);
+        const binding = bindingStillValid(leg);
+        if (venues.get(leg.venue)?.matchesBinding?.(binding) === false) reject('binding_changed', `${VENUE_NAMES[leg.venue]} 账户绑定暂不可用，请重新预览`, 409);
         if (db.prepare('SELECT 1 FROM locks WHERE resource=?').get(`${leg.accountKey}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409);
       }
     },

@@ -275,6 +275,12 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
       expiresAt: expiry,
     };
   };
+  const tradingCredentials = (): VariationalTradingCredentials | null => {
+    refresh();
+    // An in-progress file write defers adopting new state, but cannot defer revocation.
+    if (saving && variationalFileIdentity(file) !== seen) return null;
+    return readTradingCredentials();
+  };
   const currentAccountTarget = (): VariationalAccountTarget => {
     if (!diskReady) return { action: 'unregister' };
     const creds = readTradingCredentials();
@@ -514,18 +520,13 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   return {
     view,
     tradingView,
-    /** L207-strict trading credentials: always checks diskReady so file deletion or removal immediately revokes trading. */
-    tradingCredentials(): VariationalTradingCredentials | null {
-      refresh();
-      return readTradingCredentials();
-    },
+    tradingCredentials,
     accountTarget(): VariationalAccountTarget {
       refresh();
       return currentAccountTarget();
     },
     noteAddress({ token, revision }: Pick<VariationalTradingCredentials, 'token' | 'revision'>, address: string): void {
-      refresh();
-      const creds = readTradingCredentials();
+      const creds = tradingCredentials();
       if (creds?.token !== token || creds.revision !== revision || creds.address || !VARIATIONAL_ADDRESS_PATTERN.test(address)) return;
       lastMeAddress = { token, address };
       accountChanged();
@@ -536,9 +537,9 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
       const current = status(), usable = !['missing', 'expired', 'rejected'].includes(current);
       return { token: usable ? state.token : null, revision: state.revision, status: current };
     },
-    /** A reader's verdict and, when unavailable, its reason (a fixed text); ignored when the token changed since that read began. */
+    /** A reader's verdict. A definitive rejection lasts until the session is verified again. */
     report(revision: number, next: 'ready' | 'rejected' | 'unavailable', reason = ''): void {
-      if (state.revision !== revision) return;
+      if (state.revision !== revision || (observation === 'rejected' && next !== 'rejected')) return;
       observation = next;
       observationReason = next === 'unavailable' ? reason : '';
       if (next === 'rejected' && state.llToken && llObservation !== 'rejected' && now() - lastRejectedTriggerAt >= rejectedCooldownMs) {

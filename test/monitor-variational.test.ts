@@ -1132,6 +1132,54 @@ test('Var 交易会话：beforeSave 拦截更换冲突不覆盖原文件，remov
   }
 });
 
+test('Var 交易会话：移除尚在提交时，凭据读取已尊重磁盘撤销', async t => {
+  const s = setup();
+  try {
+    const token = fakeVariationalToken(T0 + DAY, 'removal-in-progress');
+    const saved = await s.variational.update({ token, revision: 0 });
+    const file = join(s.dir, VARIATIONAL_SESSION_FILE);
+    const { unlink } = fsPromises;
+    const hasCredentials: boolean[] = [];
+    const unlinkMock = t.mock.method(fsPromises, 'unlink', async (path: string) => {
+      if (path !== file) return unlink(path);
+      hasCredentials.push(s.variational.tradingCredentials()?.token === token);
+      await unlink(path);
+      hasCredentials.push(s.variational.tradingCredentials() !== null);
+    });
+    syncBuiltinESMExports();
+    try {
+      await s.variational.remove({ revision: saved.revision });
+    } finally {
+      unlinkMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(hasCredentials, [true, false]);
+  } finally { s.dispose(); }
+});
+
+test('Var 交易会话：同一修订的迟到响应不能清除明确拒绝，验证新会话后可恢复', async () => {
+  const s = setup();
+  try {
+    const token = fakeVariationalToken(T0 + DAY, 'rejected-revision');
+    const { revision } = await s.variational.update({ token, revision: 0 });
+    s.variational.report(revision, 'unavailable', '暂时不可用');
+    s.variational.report(revision, 'ready');
+    assert.equal(s.variational.current().status, 'ready');
+
+    s.variational.report(revision, 'rejected');
+    s.variational.report(revision, 'ready');
+    s.variational.report(revision, 'unavailable', '暂时不可用');
+    assert.equal(s.variational.current().status, 'rejected');
+    assert.equal(s.variational.tradingCredentials(), null);
+
+    const replacement = fakeVariationalToken(T0 + DAY, 'verified-revision');
+    s.advance(4_000);
+    await s.variational.update({ token: replacement, revision });
+    s.variational.report(revision, 'rejected');
+    assert.equal(s.variational.tradingCredentials()?.token, replacement);
+  } finally { s.dispose(); }
+});
+
 test('Var 交易会话：同钱包更新保留 credentialVersion 不触发锁冲突，后台 refresh 同步失败不退出续期循环', async () => {
   const dir = temp();
   let t = T0;

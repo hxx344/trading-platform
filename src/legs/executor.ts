@@ -802,23 +802,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
     return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
   }
-  /** Reads Variational RFQs first so CEX timestamps stay tight within pairQuoteWindowMs. */
-  async function readPairQuotes(requests: readonly { venue: Venue; symbol: string; quantity?: string }[]): Promise<Quote[]> {
-    if (!requests.some(item => item.venue === 'variational')) {
-      return Promise.all(requests.map(item => readQuote(item.venue, item.symbol, item.quantity)));
-    }
-    const results = new Array<Quote>(requests.length);
-    const varIndices: number[] = [], otherIndices: number[] = [];
-    requests.forEach((item, index) => (item.venue === 'variational' ? varIndices : otherIndices).push(index));
-    await Promise.all(varIndices.map(async index => {
-      const req = requests[index]!;
-      results[index] = await readQuote(req.venue, req.symbol, req.quantity);
-    }));
-    await Promise.all(otherIndices.map(async index => {
-      const req = requests[index]!;
-      results[index] = await readQuote(req.venue, req.symbol, req.quantity);
-    }));
-    return results;
+  /** Sample CEX books after the slower Variational RFQs return, preserving the caller's leg order. */
+  async function readPairQuotes<T extends { venue: Venue; symbol: string; quantity?: string | null }>(
+    requests: readonly T[], read: (request: T) => Promise<Quote> = item => readQuote(item.venue, item.symbol, item.quantity ?? undefined),
+  ): Promise<Quote[]> {
+    if (!requests.some(item => item.venue === 'variational')) return Promise.all(requests.map(read));
+    const varQuotes = await Promise.all(requests.map(item => item.venue === 'variational' ? read(item) : null));
+    return Promise.all(requests.map((item, index) => varQuotes[index] ?? read(item)));
   }
   async function readAccount(binding: AccountBinding, symbol: string): Promise<AccountSnapshot> {
     let snapshot: AccountSnapshot;
@@ -918,21 +908,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           return { binding, instrument, quote, snapshot };
         }));
       }
-      // Run slow Variational reads in parallel with CEX instrument/account, then read CEX quote right after Var resolves so quotes stay within pairQuoteWindowMs.
+      // Slow account or catalog reads must finish before either leg's book is sampled.
       const baseReads = await Promise.all(intent.legs.map(async (leg, index) => {
         const binding = bindingOf(accounts[index]!);
-        const [instrument, snapshot, quote] = await Promise.all([
+        const [instrument, snapshot] = await Promise.all([
           readInstrument(leg.venue, leg.symbol),
           readAccount(binding, leg.symbol),
-          leg.venue === 'variational' ? readPlanQuote(leg) : Promise.resolve(null),
         ]);
-        return { binding, instrument, snapshot, quote };
+        return { binding, instrument, snapshot };
       }));
-      return Promise.all(intent.legs.map(async (leg, index) => {
-        const base = baseReads[index]!;
-        const quote = base.quote ?? await readPlanQuote(leg);
-        return { binding: base.binding, instrument: base.instrument, quote, snapshot: base.snapshot };
-      }));
+      const quotes = await readPairQuotes(intent.legs, readPlanQuote);
+      return baseReads.map((base, index) => ({ ...base, quote: quotes[index]! }));
     })();
     const quantities = policy.size(intent, [reads[0]!, reads[1]!]);
     const at = now();
@@ -1357,7 +1343,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    * its post price is checked by chaseTarget. Both books remain evidence until transmission.
    */
   async function guardLead(job: PairJob, leadQuantity?: string): Promise<Quote[]> {
-    if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
+    const checkDeadline = () => {
+      if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
+    };
+    checkDeadline();
     const orderRules = pairs[marketOfJob(job)].orders;
     const hasVar = job.legs.some(leg => leg.venue === 'variational');
     const quoteQty = (leg: PlannedLeg) => leg.index === 0 && leadQuantity ? leadQuantity : unfilledOf(job, leg.index);
@@ -1371,18 +1360,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       const initial = await Promise.all(job.legs.map(async leg => {
         const binding = bindingStillValid(leg);
-        const [snapshot, , quote] = await Promise.all([
+        const [snapshot] = await Promise.all([
           readAccount(binding, leg.symbol),
           orderRules?.checkInstrument(job, leg, legRuleReads),
-          leg.venue === 'variational' ? readQuote(leg.venue, leg.symbol, quoteQty(leg)) : Promise.resolve(null),
         ]);
-        return { leg, snapshot, quote };
+        return { leg, snapshot };
       }));
-      return Promise.all(initial.map(async item => ({
-        leg: item.leg,
-        snapshot: item.snapshot,
-        quote: item.quote ?? await readQuote(item.leg.venue, item.leg.symbol),
-      })));
+      const quotes = await readPairQuotes(job.legs, async leg => {
+        checkDeadline();
+        return readQuote(leg.venue, leg.symbol, leg.venue === 'variational' ? quoteQty(leg) : undefined);
+      });
+      checkDeadline();
+      return initial.map((item, index) => ({ ...item, quote: quotes[index]! }));
     })();
     const at = now();
     // A stale or broken book is a refusal; only two fresh books read too far apart are retried, like a failed read.

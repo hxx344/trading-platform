@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createExecutor, DEFAULT_BUDGETS, type PairPreview } from '../src/executor.ts';
-import type { VenueConnector } from '../src/connector.ts';
+import type { QuoteOptions, VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
 import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-contracts.ts';
@@ -46,6 +47,22 @@ async function executionFixture(run: (h: Harness, hooks: NativeRuleHooks) => Pro
     } });
     assert.equal(h.ex.acquire(), true);
     await run(h, hooks);
+  });
+}
+
+async function variationalPairFixture(run: (h: Harness, variational: SimulatedVenue) => Promise<void>) {
+  await fixture(async h => {
+    const now = () => h.clock.now;
+    const variational = new SimulatedVenue('variational', now);
+    const { symbol } = manual;
+    const accountId = 'VAR1003';
+    variational.listInstrument({ ...h.binance.instruments.get(symbol)!, settleAsset: 'USDC' }, { bid: '99010', ask: '99011' });
+    variational.openAccount(accountId, { [symbol]: 'one-way' });
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit, variational], now, nativeRules: createNativeRules });
+    assert.equal(h.ex.acquire(), true);
+    h.ex.registerAccount({ venue: 'variational', environment: 'simulated', accountId, accountMode: 'one-way', credentialVersion: 1 });
+    await run(h, variational);
   });
 }
 
@@ -114,6 +131,100 @@ test('原生规则报价有效期包含报价年龄上限的最后一毫秒', ()
   assert.deepEqual(hooks.checkBooks(books), { at: latest, validUntil: latest + 1 });
   h.advance(1);
   assert.throws(() => hooks.checkBooks!(books), { code: 'quote_stale' });
+}));
+
+const mixedPairTicket: NativeTicket = { ...manual, shortVenue: 'variational' };
+const quoteWindowMs = DEFAULT_BUDGETS.pairQuoteWindowMs;
+
+for (const [longVenue, shortVenue] of [['variational', 'binance'], ['binance', 'variational']] as const) {
+  for (const [slowVenue, slowRead] of [
+    ['binance', 'account'], ['binance', 'instrument'], ['variational', 'account'], ['variational', 'instrument'],
+  ] as const) {
+    test(`Var 双腿报价在 ${longVenue} 首腿、${slowVenue} ${slowRead} 慢时仍可预览并发送`, t => variationalPairFixture(async (h, variational) => {
+      const slow = slowVenue === 'variational' ? variational : h.binance;
+      const delayMs = quoteWindowMs + 1;
+      const delayPrerequisite = async () => {
+        // An RFQ started with the prerequisites finishes before this read is released.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        h.advance(delayMs);
+      };
+      if (slowRead === 'account') {
+        const account = slow.account.bind(slow);
+        t.mock.method(slow, 'account', async (...args: Parameters<typeof account>) => {
+          await delayPrerequisite();
+          return account(...args);
+        });
+      } else {
+        const instrument = slow.instrument.bind(slow);
+        t.mock.method(slow, 'instrument', async (...args: Parameters<typeof instrument>) => {
+          await delayPrerequisite();
+          return instrument(...args);
+        });
+      }
+
+      const quote = variational.quote.bind(variational);
+      const rfq = t.mock.method(variational as VenueConnector, 'quote', async (symbol: string, options: QuoteOptions) => {
+        // A CEX quote started alongside this RFQ would also fall outside the window.
+        await Promise.resolve();
+        h.advance(delayMs);
+        return quote(symbol, options);
+      });
+      const ticket = { ...manual, longVenue, shortVenue };
+      const start = h.clock.now;
+      const plan = await h.ex.nativePreview(ticket, SESSION);
+      assert.deepEqual(plan.legs.map(leg => [leg.venue, leg.quote.receivedAt]), [[longVenue, start + 2 * delayMs], [shortVenue, start + 2 * delayMs]]);
+      h.ex.confirm(confirm(plan.id), SESSION);
+      await h.ex.tickJobs();
+
+      const [lead, hedge] = longVenue === 'variational' ? [variational, h.binance] : [h.binance, variational];
+      assert.deepEqual([lead.arrived.place, hedge.calls.place], [1, 0]);
+      assert.equal(slow.calls[slowRead], 2);
+      assert.deepEqual(rfq.mock.calls.map(call => call.arguments[1].quantity), [ticket.quantity, ticket.quantity]);
+      assert.equal(h.binance.calls.quote, 2);
+    }));
+  }
+}
+
+for (const [field, lag, code, reason] of [
+  ['sourceTime', Math.max(DEFAULT_BUDGETS.previewQuoteMaxAgeMs, DEFAULT_BUDGETS.sendQuoteMaxAgeMs) + 1, 'quote_stale', /盘口已过期/],
+  ['sourceTime', quoteWindowMs + 1, 'quote_window', /两腿盘口时间相差超过/],
+  ['receivedAt', quoteWindowMs + 1, 'quote_window', /两腿盘口时间相差超过/],
+  ['connectionGeneration', 1, 'quote_incomplete', /行情连接已切换/],
+] as const) {
+  test(`Var 双腿报价仍拒绝 ${field} 的 ${code} 且不调用下单`, t => variationalPairFixture(async (h, variational) => {
+    const plan = await h.ex.nativePreview(mixedPairTicket, SESSION);
+    const cex: VenueConnector = h.binance;
+    cex.quoteCurrent = book => book.connectionGeneration === h.binance.connectionGeneration;
+    const quote = h.binance.quote.bind(h.binance);
+    t.mock.method(h.binance, 'quote', async (...args: Parameters<typeof quote>) => {
+      const book = await quote(...args);
+      return { ...book, [field]: book[field]! - lag };
+    });
+
+    await assert.rejects(h.ex.nativePreview(mixedPairTicket, SESSION), { code });
+    const { job } = h.ex.confirm(confirm(plan.id), SESSION);
+    await h.ex.tickJobs();
+    assert.match(h.ex.jobView(job.id).reason ?? '', reason);
+    assert.deepEqual([h.binance.calls.place, variational.calls.place], [0, 0]);
+    assert.deepEqual([h.binance.calls.quote, variational.calls.quote], [3, 3]);
+  }));
+}
+
+test('Var 双腿报价等待账户时到达任务期限则结束且不再询价或下单', t => variationalPairFixture(async (h, variational) => {
+  const plan = await h.ex.nativePreview(mixedPairTicket, SESSION);
+  const { job } = h.ex.confirm(confirm(plan.id), SESSION);
+  const account = h.binance.account.bind(h.binance);
+  t.mock.method(h.binance, 'account', async (...args: Parameters<typeof account>) => {
+    h.advance(job.deadlineAt - h.clock.now);
+    return account(...args);
+  });
+
+  await h.ex.tickJobs();
+  const ended = h.ex.jobView(job.id);
+  assert.equal(ended.status, 'failed');
+  assert.match(ended.reason ?? '', /任务已超过最长执行时间/);
+  assert.deepEqual([h.binance.calls.quote, variational.calls.quote], [1, 1]);
+  assert.deepEqual([h.binance.calls.place, variational.calls.place], [0, 0]);
 }));
 
 for (const openStrategy of ['immediate', 'sustained-30s'] as const) {

@@ -974,16 +974,26 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       try { beforeSend(); }
       catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '发送前守卫拒绝'); }
 
+      let sendCreds: VariationalTradingCredentials | null;
+      try { sendCreds = session.tradingCredentials(); }
+      catch { throw new VenueError('not-sent', 'Variational 委托未发送：无法核对当前会话'); }
+      // A same-wallet renewal keeps the account binding. A quote obtained with a different token cannot be reused.
+      if (!sendCreds || sendCreds.address !== binding.accountId || sendCreds.address !== creds.address
+        || sendCreds.credentialVersion !== binding.credentialVersion || sendCreds.credentialVersion !== creds.credentialVersion
+        || sendCreds.token !== creds.token) {
+        throw new VenueError('not-sent', 'Variational 委托未发送：当前会话与账户绑定或询价身份不一致');
+      }
+
       let answer: unknown;
       try {
-        answer = await requestVariationalWrite('/orders/new/market', creds.token, {
+        answer = await requestVariationalWrite('/orders/new/market', sendCreds.token, {
           fetcher,
-          address: creds.rawAddress,
+          address: sendCreds.rawAddress,
           signal: anySignal([signal], timeoutMs),
           body: { quote_id: quoted.quoteId, side: request.side, max_slippage: maxSlippage, is_reduce_only: request.reduceOnly },
         });
       } catch (error) {
-        return handleRequestError(error, creds, true, '下单');
+        return handleRequestError(error, sendCreds, true, '下单');
       }
       try {
         const row = record(answer, 'Variational 下单回执');

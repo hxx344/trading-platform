@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import type { OrderRequest } from '../src/connector.ts';
+import type { AccountBinding } from '../src/contracts.ts';
+import { createVariationalConnector } from '../src/live/variational.ts';
+import { createVariationalSession, VARIATIONAL_SAVE_INTERVAL_MS } from '../src/monitor/variational-session.ts';
+import type { VariationalFetcher } from '../src/vendor/variational-market.mjs';
+import { fakeVariationalToken } from './monitor-fake.ts';
+
+const wallet = '0x000000000000000000000000000000000000aBcD';
+const request: OrderRequest = {
+  clientOrderId: 'local-order', symbol: 'BTCUSDT', side: 'buy', positionSide: 'long',
+  quantity: '2', type: 'limit', limitPrice: '100.5', timeInForce: 'ioc', reduceOnly: false,
+};
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'tp-var-send-'));
+  let now = Date.UTC(2026, 11, 4);
+  const token = fakeVariationalToken(now + 3_600_000, 'initial', wallet);
+  const renewed = fakeVariationalToken(now + 7_200_000, 'renewed', wallet);
+  const quotes: Array<{ id: string; cookie: string | null; quantity: string }> = [];
+  const orders: Array<{ cookie: string | null; wallet: string | null; body: unknown }> = [];
+  let onQuote: (() => Promise<unknown>) | undefined;
+  const fetcher: VariationalFetcher = async (url, init) => {
+    const path = new URL(url).pathname;
+    const headers = new Headers(init.headers);
+    const cookie = headers.get('cookie');
+    if (path === '/api/me') {
+      assert.ok(cookie === `vr-token=${token}` || cookie === `vr-token=${renewed}`);
+      return Response.json({ token: cookie.slice('vr-token='.length), address: wallet });
+    }
+    if (path === '/api/quotes/indicative') {
+      const body = JSON.parse(String(init.body)) as { instrument: unknown; qty: string };
+      const quoteId = `quote-${quotes.length + 1}`;
+      quotes.push({ id: quoteId, cookie, quantity: body.qty });
+      const afterQuote = onQuote;
+      onQuote = undefined;
+      await afterQuote?.();
+      return Response.json({ quote_id: quoteId, instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now });
+    }
+    if (path === '/api/orders/new/market') {
+      orders.push({ cookie, wallet: headers.get('vr-connected-address'), body: JSON.parse(String(init.body)) });
+      return Response.json({ rfq_id: 'venue-order' });
+    }
+    throw new Error(`意外的替身接口 ${path}`);
+  };
+  const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
+  t.after(async () => {
+    session.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await session.update({ token, revision: 0 });
+  const initial = session.tradingCredentials()!;
+  const binding: AccountBinding = {
+    venue: 'variational', environment: 'mainnet', accountMode: 'one-way', accountId: wallet.toLowerCase(),
+    credentialVersion: initial.credentialVersion,
+  };
+  const connector = createVariationalConnector({
+    session, fetcher, now: () => now,
+    statsLookup: symbol => ({ symbol, contractType: 'perpetual', category: 'crypto', fundingIntervalS: 3600 }),
+  });
+  return {
+    session, binding, token, renewed, quotes, orders,
+    onNextQuote(change: () => Promise<unknown>) { onQuote = change; },
+    save(newToken: string, llToken?: string) {
+      now += VARIATIONAL_SAVE_INTERVAL_MS;
+      return session.update({ token: newToken, llToken, revision: session.tradingView().revision });
+    },
+    place({ account = binding, beforeSend = () => {} }: { account?: AccountBinding; beforeSend?: () => void } = {}) {
+      return connector.place(account, request, { signal: new AbortController().signal, beforeSend });
+    },
+  };
+}
+
+test('Variational 账户与询价身份有效，按原报价和保护价发送一次', async t => {
+  const h = await fixture(t);
+  const report = await h.place();
+
+  assert.equal(report.clientOrderId, request.clientOrderId);
+  assert.equal(report.remoteId, 'venue-order');
+  assert.deepEqual(h.quotes, [{ id: 'quote-1', cookie: `vr-token=${h.token}`, quantity: '2' }]);
+  assert.deepEqual(h.orders, [{
+    cookie: `vr-token=${h.token}`, wallet,
+    body: { quote_id: 'quote-1', side: 'buy', max_slippage: 0.005, is_reduce_only: false },
+  }]);
+});
+
+test('Variational 会话移除后，保留的账户绑定无法发送已询价委托', async t => {
+  const h = await fixture(t);
+  h.onNextQuote(() => h.session.remove({ revision: h.session.tradingView().revision }));
+
+  await assert.rejects(h.place(), { kind: 'not-sent', message: /当前会话/ });
+  assert.equal(h.session.tradingCredentials(), null);
+  assert.equal(h.quotes.length, 1);
+  assert.equal(h.orders.length, 0);
+});
+
+test('Variational 账户绑定版本不一致时拒绝发送', async t => {
+  const h = await fixture(t);
+  const account = { ...h.binding, credentialVersion: h.binding.credentialVersion + 1 };
+
+  await assert.rejects(h.place({ account }), { kind: 'not-sent', message: /当前会话/ });
+  assert.equal(h.orders.length, 0);
+});
+
+test('Variational 在现有发送守卫之后核对会话可用性', async t => {
+  const h = await fixture(t);
+  await assert.rejects(h.place({ beforeSend() {
+    h.session.report(h.session.tradingView().revision, 'rejected');
+  } }), { kind: 'not-sent', message: /当前会话/ });
+  assert.equal(h.quotes.length, 1);
+  assert.equal(h.orders.length, 0);
+});
+
+test('Variational 同钱包续期换发交易 token 后，原绑定可用新报价发送', async t => {
+  const h = await fixture(t);
+  h.onNextQuote(() => h.save(h.renewed));
+
+  await assert.rejects(h.place(), { kind: 'not-sent', message: /当前会话/ });
+  assert.equal(h.session.tradingCredentials()?.credentialVersion, h.binding.credentialVersion);
+  assert.equal(h.quotes.length, 1);
+  assert.equal(h.orders.length, 0);
+
+  await h.place();
+  assert.deepEqual(h.quotes[1], { id: 'quote-2', cookie: `vr-token=${h.renewed}`, quantity: '2' });
+  assert.deepEqual(h.orders, [{
+    cookie: `vr-token=${h.renewed}`, wallet,
+    body: { quote_id: 'quote-2', side: 'buy', max_slippage: 0.005, is_reduce_only: false },
+  }]);
+});
+
+test('Variational 只修改自动续期凭据时，原交易 token 的询价仍可用', async t => {
+  const h = await fixture(t);
+  h.onNextQuote(() => h.save(h.token, 'synthetic-long-lived-token'));
+
+  await h.place();
+  assert.equal(h.session.tradingView().revision, 2);
+  assert.equal(h.quotes.length, 1);
+  assert.equal(h.orders.length, 1);
+});

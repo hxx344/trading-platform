@@ -27,7 +27,7 @@ const SCALP_PAIR_KEY_BODY = 'binance:[A-Za-z0-9._-]{1,24}\\|entropy:[A-Za-z0-9._
 const PAIR_KEY = new RegExp(`^${PAIR_KEY_BODY}$`);
 const VARLIGHTER_SYMBOL_PATTERN = `^(?:${PAIR_KEY_BODY}|${SCALP_PAIR_KEY_BODY}|[A-Za-z0-9._-]{1,24})$`;
 const isValidPairKey = (value: unknown): value is string => typeof value === 'string' && PAIR_KEY.test(value) && upgradeKey(value) !== null;
-const VARLIGHTER_VIEWS = ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'arb', 'arb_history', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] as const;
+const VARLIGHTER_VIEWS = ['state', 'symbol', 'samples', 'ticks', 'signals', 'live', 'scalp', 'scalp_telemetry', 'arb', 'arb_history', 'accounts', 'entropy_cost', 'readiness', 'lead', 'lead_analyze', 'order_bench'] as const;
 const LIVE_TRADES_DEFAULT = 15;
 const LIVE_TRADES_MAX = 100;
 const SCALP_TRADES_DEFAULT = 15;
@@ -244,6 +244,23 @@ const stripScalpOrderQuotes = (trade: unknown): unknown => {
 };
 const pairKeyOf = (item: unknown): string | null => (isPlainObject(item) && typeof item.pairKey === 'string' ? item.pairKey : null);
 
+/** 裁剪 view=scalp_telemetry：orders 放在最后并受 90 KiB 预算约束，避免 limit=200 + 长状态文本触发 100 KiB 硬截断。 */
+export function projectScalpTelemetryView(raw: unknown): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.orders)) return raw;
+  const { orders: rawOrders, ...rest } = raw;
+  const full = { ...rest, orders: rawOrders };
+  if (Buffer.byteLength(JSON.stringify(full)) <= SCALP_OUTPUT_BUDGET_BYTES) return full;
+  let lo = 0;
+  let hi = rawOrders.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    const candidate = { ...rest, ordersShown: mid, ordersTrimmedForSize: rawOrders.length, orders: rawOrders.slice(0, mid) };
+    if (Buffer.byteLength(JSON.stringify(candidate)) <= SCALP_OUTPUT_BUDGET_BYTES) lo = mid;
+    else hi = mid - 1;
+  }
+  return { ...rest, ordersShown: lo, ordersTrimmedForSize: rawOrders.length, orders: rawOrders.slice(0, lo) };
+}
+
 /**
  * 裁剪 view=scalp：成交明细按 trades 截取并放在最后，汇总（stats、totals、byPair）在前；
  * 不传 symbol 时配对参数与候选只留已启用、有持仓、有成交统计或被暂停/报错的配对并给出省略数量，
@@ -456,7 +473,7 @@ export const TOOLS: readonly Tool[] = [
   {
     name: 'varlighter', scope: 'portfolio',
     outputHint: '请缩小 points、limit、trades、funding、events、series，或关闭 includeCatalog / includeLive',
-    description: `DEX 价差模块（原 Var/Lighter 价差回归；场所 var、rh（Lighter RH）、lighter（Lighter 主网）、entropy、xyz（Hyperliquid XYZ），两腿 A/B；v0.112.0 起没有模拟盘，策略信号直接驱动实盘）：view=state 为各配对的价差、基线、参数、来源状态与实盘持仓摘要（已启用且没有持仓的配对带 gate；sources.record 另含录制总开关/分场所开关与录制币种名单 settings（settings.symbols；录哪些币种只看这份名单，与配对是否启用无关）、名单里每个币种在各上架场所的录制方式 symbols（mode：tick 逐笔、stats 没排上 Lighter 盘口名额、改用约每秒一批且比盘口滞后 0.3–9 秒的全市场行情，与 tick 切换处写一个断点、poll Var 60 秒轮询、idle 行情未连接、off 场所已关；mode 只说明录的方式，是否真的在写要结合 on 与 settings.enabled）、分场所跟踪腿数 venueLegs 及参考腿状态 binance/arcus）；symbol 为单个配对（symbol 为配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC、xyz:SKHX|entropy:SKHX，hours 1–336 默认 24，points 0–1500 默认 0）的走势、分时段统计与实盘成交；samples 为单个配对的原始采样分页（必传 symbol，after 毫秒游标默认 0，limit 1–1000 默认 100；按返回的 next 续读，直到 next 为 null）；ticks 为实盘逐笔一档录制里一条腿的分页（v0.127.0 起；必传配对键或剥头皮配对键 symbol 如 binance:NVDAUSDT|entropy:NVDA，leg 取 a 或 b 默认 a；v0.139.0 起 leg=binance 为配对对应的 Binance U 本位永续的一档，应答的 leg 是 binance:<合约代码>；v0.161.0 起 leg=arcus 为对应的 Arcus 永续的一档，应答的 leg 是 arcus:<市场代码>，没有对应合约或价格核对不上的配对答 404；录制名单里在 Var 上架的币种其 var: 腿按每 60 秒轮询录制，有可用 Var token 时优先录实时询价，否则录公开报价自带时刻；after 为上一页返回的 next 默认 0，limit 1–1000 默认 500；每行 [本机接收毫秒, 买一, 卖一]，买卖价为 null 是断点：一档不可用，或录制在它之前有缺口（重启、丢行、开关关闭），断点的前一行到断点后第一条有价的行之间价格都按不知道；保留 7 天）；signals 为到线信号的判断结果分页（symbol 可省，after 为上一页的 next，limit 1–1000 默认 100；outcome 为 opened 已发单、blocked 被挡（reason 是原因）、unsent 提交前复核没过）；live 为实盘开关、执行优化设置、私有流状态、日级跳过统计、在途持仓（含完整 market）与 marks、结果计数 outcomes、盈亏分组 breakdown 及裁剪后的近期成交（可选 trades 0–${LIVE_TRADES_MAX} 默认 ${LIVE_TRADES_DEFAULT}，0 只看汇总；已平仓成交省略重复的 a/b.market 快照）；scalp 为 Entropy 单边剥头皮实盘状态（使用独立非统一账户 entropy_scalp 与 Binance 美股 U 本位永续领先源，含总开关与风控限额、5 套调优预设、各配对独立参数、在途/卡住持仓、延时/滑点遥测与跳过统计；Binance 行情 WS 仅对有持仓或总开关开启且已启用的标的建连并按 3 路并行按 u 去重竞速，leadFeed.connections / targetConnections / dedupDropped / transport 反映连接路数、去重与直连无压缩传输状态；leadFeed.lag 为 Binance 行情到达延迟（最近 5 分钟，rawMs 是本机接收减交易所时刻、含时钟差，adjustedMs 已按 clock.offsetMs 校正，v0.171.0 起另带 exchangeQueueMs=E−T 与 wireRawMs/wireAdjustedMs=本机−E 拆解）、entropyExec.pingRttMs 为下单连接 ping 往返毫秒（最近 1 小时）；v0.167.0 起 stats.all 与 stats.byPair[配对键] 是成交历史（最多 200 笔）加在途持仓的订单汇总：orders 发单/成交/IOC 没对上/其他零成交与成交率、latency 的 prepMs/httpMs（发出到回报）/sendToMatchMs（发出到交易所撮合）/matchToAckMs（撮合到回报）各给 n/p50/p90/max、slippageBps、miss.gapBps（没对上的订单回报时对手价越过限价的基点）与 miss.fillableAtMs（发出后第 ms 毫秒对手价仍在限价内的订单数 n/有价订单数 of，只按一档估计）、trades 把成交分成全部对上与含零成交订单两组的笔数和净盈亏；每笔订单带 quotes（发单与回报时刻 Entropy、Binance 的 [买一, 卖一]）、零成交订单带 path（每 100 毫秒的对手价）、已成交订单带 matchedAt/sendToMatchMs/matchToAckMs（成交明细同步前为 null，本机与交易所时钟差未校正）；可选 trades 0–${SCALP_TRADES_MAX} 默认 ${SCALP_TRADES_DEFAULT}（0 只看汇总，成交明细排在最后；应答接近 100 KiB 时从最旧的成交起少给，tradesShown 是实际笔数、tradesTrimmedForSize 是原本要给的笔数），可选 symbol 为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）只看一个配对；不传 symbol 时成交明细里的订单省略 quotes 与 path（在途持仓的订单保留；在途持仓本身就超预算时先省略其订单的 quotes 与 path 并标 orderQuotesOmittedInPositions，还超就每仓只留最近 5 条并标 positionOrdersTrimmedForSize、给出 ordersTotal），不传 symbol 时配对参数与候选只留已启用、有持仓、有统计或被暂停的配对，省略数量见 configPairsOmitted、candidatesOmitted）；arb 为自适应套利总览、全局配置、汇总、候选配对自适应参数快照（半衰期、动态置信度、盘口冲击估算、入/出场线等）与 24h 遥测（默认仅返回已勾选/有持仓/有发单的候选并省略 spark；传 symbol 可单看一个配对含 spark，或 includeCatalog=true 展开全部候选不含 spark）；arb_history 为单个实时配对的自适应参数因果演化历史与构成拆解（必传 symbol，hours 1–${ARB_HISTORY_HOURS_MAX} 默认 24，points 0–${ARB_HISTORY_POINTS_MAX} 默认 0 只看摘要与当前快照）；accounts 为场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（默认 trades=50、funding=50、points=0、includeLive=false；曲线与实盘历史可按需展开）；entropy_cost 为 Entropy 实际扣费与返佣明细（可选 from/to 毫秒时刻、limit 1–500 默认 50，及 account：all/entropy/entropy_scalp）；readiness 为实盘前核对清单；lead 为多参考源领先测速常驻流与近 30 分钟摘要（不触发外网目录拉取；默认 includeCatalog=false 略去全量合约目录，设 true 可展开）；lead_analyze 为单个基础标的（symbol 如 NVDA、BTC）的离线领先测速分析（排行榜、三场所分位延迟、互相关峰值、分时段趋势，hours 1–168 默认 6 或成对 from/to，可选 leadSource、events 0–200 默认 30、series 0–500 默认 0）；order_bench 为 DEX 三场所（Lighter、Lighter RH、Entropy）远价买单 IOC 下单测速当前状态与历史记录（含 REST 基线与 Entropy 账户模式）。要回测或扫参数用 varlighter_backtest。${DATA_NOTE}`,
+    description: `DEX 价差模块（原 Var/Lighter 价差回归；场所 var、rh（Lighter RH）、lighter（Lighter 主网）、entropy、xyz（Hyperliquid XYZ），两腿 A/B；v0.112.0 起没有模拟盘，策略信号直接驱动实盘）：view=state 为各配对的价差、基线、参数、来源状态与实盘持仓摘要（已启用且没有持仓的配对带 gate；sources.record 另含录制总开关/分场所开关与录制币种名单 settings（settings.symbols；录哪些币种只看这份名单，与配对是否启用无关）、名单里每个币种在各上架场所的录制方式 symbols（mode：tick 逐笔、stats 没排上 Lighter 盘口名额、改用约每秒一批且比盘口滞后 0.3–9 秒的全市场行情，与 tick 切换处写一个断点、poll Var 60 秒轮询、idle 行情未连接、off 场所已关；mode 只说明录的方式，是否真的在写要结合 on 与 settings.enabled）、分场所跟踪腿数 venueLegs 及参考腿状态 binance/arcus）；symbol 为单个配对（symbol 为配对键，如 var:AAPL|rh:AAPL、lighter:BTC|entropy:BTC、xyz:SKHX|entropy:SKHX，hours 1–336 默认 24，points 0–1500 默认 0）的走势、分时段统计与实盘成交；samples 为单个配对的原始采样分页（必传 symbol，after 毫秒游标默认 0，limit 1–1000 默认 100；按返回的 next 续读，直到 next 为 null）；ticks 为实盘逐笔一档录制里一条腿的分页（v0.127.0 起；必传配对键或剥头皮配对键 symbol 如 binance:NVDAUSDT|entropy:NVDA，leg 取 a 或 b 默认 a；v0.139.0 起 leg=binance 为配对对应的 Binance U 本位永续的一档，应答的 leg 是 binance:<合约代码>；v0.161.0 起 leg=arcus 为对应的 Arcus 永续的一档，应答的 leg 是 arcus:<市场代码>，没有对应合约或价格核对不上的配对答 404；录制名单里在 Var 上架的币种其 var: 腿按每 60 秒轮询录制，有可用 Var token 时优先录实时询价，否则录公开报价自带时刻；after 为上一页返回的 next 默认 0，limit 1–1000 默认 500；每行 [本机接收毫秒, 买一, 卖一]，买卖价为 null 是断点：一档不可用，或录制在它之前有缺口（重启、丢行、开关关闭），断点的前一行到断点后第一条有价的行之间价格都按不知道；保留 7 天）；signals 为到线信号的判断结果分页（symbol 可省，after 为上一页的 next，limit 1–1000 默认 100；outcome 为 opened 已发单、blocked 被挡（reason 是原因）、unsent 提交前复核没过）；live 为实盘开关、执行优化设置、私有流状态、日级跳过统计、在途持仓（含完整 market）与 marks、结果计数 outcomes、盈亏分组 breakdown 及裁剪后的近期成交（可选 trades 0–${LIVE_TRADES_MAX} 默认 ${LIVE_TRADES_DEFAULT}，0 只看汇总；已平仓成交省略重复的 a/b.market 快照）；scalp 为 Entropy 单边剥头皮实盘状态（使用独立非统一账户 entropy_scalp 与 Binance 美股 U 本位永续领先源，含总开关与风控限额、5 套调优预设、各配对独立参数、在途/卡住持仓、延时/滑点遥测与跳过统计；Binance 行情 WS 仅对有持仓或总开关开启且已启用的标的建连并按 3 路并行按 u 去重竞速，leadFeed.connections / targetConnections / dedupDropped / transport 反映连接路数、去重与直连无压缩传输状态；leadFeed.lag 为 Binance 行情到达延迟（最近 5 分钟，rawMs 是本机接收减交易所时刻、含时钟差，adjustedMs 已按 clock.offsetMs 校正，v0.171.0 起另带 exchangeQueueMs=E−T 与 wireRawMs/wireAdjustedMs=本机−E 拆解）、entropyExec.pingRttMs 为下单连接 ping 往返毫秒（最近 1 小时）；v0.167.0 起 stats.all 与 stats.byPair[配对键] 是成交历史（最多 200 笔）加在途持仓的订单汇总：orders 发单/成交/IOC 没对上/其他零成交与成交率、latency 的 prepMs/httpMs（发出到回报）/sendToMatchMs（发出到交易所撮合）/matchToAckMs（撮合到回报）各给 n/p50/p90/max、slippageBps、miss.gapBps（没对上的订单回报时对手价越过限价的基点）与 miss.fillableAtMs（发出后第 ms 毫秒对手价仍在限价内的订单数 n/有价订单数 of，只按一档估计）、trades 把成交分成全部对上与含零成交订单两组的笔数和净盈亏；每笔订单带 quotes（发单与回报时刻 Entropy、Binance 的 [买一, 卖一]）、零成交订单带 path（每 100 毫秒的对手价）、已成交订单带 matchedAt/sendToMatchMs/matchToAckMs（成交明细同步前为 null，本机与交易所时钟差未校正）；可选 trades 0–${SCALP_TRADES_MAX} 默认 ${SCALP_TRADES_DEFAULT}（0 只看汇总，成交明细排在最后；应答接近 100 KiB 时从最旧的成交起少给，tradesShown 是实际笔数、tradesTrimmedForSize 是原本要给的笔数），可选 symbol 为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）只看一个配对；不传 symbol 时成交明细里的订单省略 quotes 与 path（在途持仓的订单保留；在途持仓本身就超预算时先省略其订单的 quotes 与 path 并标 orderQuotesOmittedInPositions，还超就每仓只留最近 5 条并标 positionOrdersTrimmedForSize、给出 ordersTotal），不传 symbol 时配对参数与候选只留已启用、有持仓、有统计或被暂停的配对，省略数量见 configPairsOmitted、candidatesOmitted）；scalp_telemetry 为剥头皮按时间范围（hours 1–336 默认 24，limit 0–200 默认 40、0 只看汇总，可选剥头皮配对键 symbol；接近 100 KiB 预算时从最旧订单起裁短 orders 并标 ordersTrimmedForSize）聚合的持久化全链路下单延时/滑点汇总、最新明细及 Binance 行情到达（含币安内部/网络本机拆解）与 Hyperliquid 下单连接 ping 往返直方图分布（最多保留 14 天，不触发外网请求）；arb 为自适应套利总览、全局配置、汇总、候选配对自适应参数快照（半衰期、动态置信度、盘口冲击估算、入/出场线等）与 24h 遥测（默认仅返回已勾选/有持仓/有发单的候选并省略 spark；传 symbol 可单看一个配对含 spark，或 includeCatalog=true 展开全部候选不含 spark）；arb_history 为单个实时配对的自适应参数因果演化历史与构成拆解（必传 symbol，hours 1–${ARB_HISTORY_HOURS_MAX} 默认 24，points 0–${ARB_HISTORY_POINTS_MAX} 默认 0 只看摘要与当前快照）；accounts 为场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（默认 trades=50、funding=50、points=0、includeLive=false；曲线与实盘历史可按需展开）；entropy_cost 为 Entropy 实际扣费与返佣明细（可选 from/to 毫秒时刻、limit 1–500 默认 50，及 account：all/entropy/entropy_scalp）；readiness 为实盘前核对清单；lead 为多参考源领先测速常驻流与近 30 分钟摘要（不触发外网目录拉取；默认 includeCatalog=false 略去全量合约目录，设 true 可展开）；lead_analyze 为单个基础标的（symbol 如 NVDA、BTC）的离线领先测速分析（排行榜、三场所分位延迟、互相关峰值、分时段趋势，hours 1–168 默认 6 或成对 from/to，可选 leadSource、events 0–200 默认 30、series 0–500 默认 0）；order_bench 为 DEX 三场所（Lighter、Lighter RH、Entropy）远价买单 IOC 下单测速当前状态与历史记录（含 REST 基线与 Entropy 账户模式）。要回测或扫参数用 varlighter_backtest。${DATA_NOTE}`,
     inputSchema: schema({
       view: { type: 'string', enum: [...VARLIGHTER_VIEWS] },
       leg: { type: 'string', enum: ['a', 'b', 'binance', 'arcus'] },
@@ -464,7 +481,7 @@ export const TOOLS: readonly Tool[] = [
       hours: { type: 'integer', minimum: 1, maximum: 336 },
       points: { type: 'integer', minimum: 0, maximum: 1500 },
       after: { type: 'integer', minimum: 0 },
-      limit: { type: 'integer', minimum: 1, maximum: 1000 },
+      limit: { type: 'integer', minimum: 0, maximum: 1000 },
       account: { type: 'string', enum: ['all', 'entropy', 'entropy_scalp'] },
       trades: { type: 'integer', minimum: 0, maximum: 200 },
       funding: { type: 'integer', minimum: 0, maximum: 200 },
@@ -478,14 +495,14 @@ export const TOOLS: readonly Tool[] = [
     }),
     run: async (args, get) => {
       const view = pick(args, 'view', VARLIGHTER_VIEWS, 'state');
-      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'scalp' && view !== 'arb' && view !== 'arb_history') {
-        throw new ToolInputError('symbol 只适用于 view=symbol、lead_analyze、samples、ticks、signals、scalp、arb 或 arb_history');
+      if (args.symbol !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'scalp' && view !== 'scalp_telemetry' && view !== 'arb' && view !== 'arb_history') {
+        throw new ToolInputError('symbol 只适用于 view=symbol、lead_analyze、samples、ticks、signals、scalp、scalp_telemetry、arb 或 arb_history');
       }
       if (args.leg !== undefined && view !== 'ticks') {
         throw new ToolInputError('leg 只适用于 view=ticks');
       }
-      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'arb_history') {
-        throw new ToolInputError('hours 只适用于 view=symbol、lead_analyze 或 arb_history');
+      if (args.hours !== undefined && view !== 'symbol' && view !== 'lead_analyze' && view !== 'arb_history' && view !== 'scalp_telemetry') {
+        throw new ToolInputError('hours 只适用于 view=symbol、lead_analyze、arb_history 或 scalp_telemetry');
       }
       if (args.points !== undefined && view !== 'symbol' && view !== 'accounts' && view !== 'arb_history') {
         throw new ToolInputError('points 只适用于 view=symbol、accounts 或 arb_history');
@@ -493,8 +510,8 @@ export const TOOLS: readonly Tool[] = [
       if (args.after !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals') {
         throw new ToolInputError('after 只适用于 view=samples、ticks 或 signals');
       }
-      if (args.limit !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'entropy_cost') {
-        throw new ToolInputError('limit 只适用于 view=samples、ticks、signals 或 entropy_cost');
+      if (args.limit !== undefined && view !== 'samples' && view !== 'ticks' && view !== 'signals' && view !== 'entropy_cost' && view !== 'scalp_telemetry') {
+        throw new ToolInputError('limit 只适用于 view=samples、ticks、signals、entropy_cost 或 scalp_telemetry');
       }
       if (args.trades !== undefined && view !== 'accounts' && view !== 'live' && view !== 'scalp') {
         throw new ToolInputError('trades 只适用于 view=accounts、view=live 或 view=scalp');
@@ -561,6 +578,16 @@ export const TOOLS: readonly Tool[] = [
         }
         const trades = int(args, 'trades', 0, SCALP_TRADES_MAX, SCALP_TRADES_DEFAULT);
         return projectScalpView(await optional(get, '/api/varlighter/scalp'), { trades, symbol: args.symbol as string | undefined });
+      }
+      if (view === 'scalp_telemetry') {
+        if (args.symbol !== undefined && (typeof args.symbol !== 'string' || parseScalpPairKey(args.symbol) === null)) {
+          throw new ToolInputError('view=scalp_telemetry 的 symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）');
+        }
+        const hours = int(args, 'hours', 1, 336, 24);
+        const limit = int(args, 'limit', 0, 200, 40);
+        const qs = new URLSearchParams({ hours: String(hours), limit: String(limit) });
+        if (args.symbol !== undefined) qs.set('symbol', args.symbol as string);
+        return projectScalpTelemetryView(await optional(get, `/api/varlighter/scalp/telemetry?${qs.toString()}`));
       }
       if (view === 'arb') {
         if (args.symbol !== undefined && args.includeCatalog !== undefined) {

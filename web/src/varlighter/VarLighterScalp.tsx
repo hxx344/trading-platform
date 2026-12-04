@@ -3,26 +3,28 @@
 // - 实时展示 Entropy 账户余额、在途/卡住持仓（平仓 / DISMISS 人工结清）、分标的盈亏汇总、成交历史与全链路下单延时/滑点遥测。
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, LoaderCircle, RotateCcw, Save, SlidersHorizontal, Zap } from 'lucide-react';
+import { ApiError } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { readFailure } from '../live-resource.ts';
 import type { ScalpExit, ScalpLiveConfig, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { ScalpLiveView } from '../../../src/varlighter/views.ts';
+import type { ScalpLiveView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { entropyAccountModeBadge } from './varlighter-order-bench-form.ts';
 import {
   IDENTITY_LABELS, SCALP_EXIT_OPTIONS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, bps, holdText, price, signedUsd, tone, usd, varLighterHref, venueShort,
 } from './varlighter-form.ts';
 import {
-  SCALP_EXIT_SHORT, SCALP_LIVE_LIMIT_RANGES, SCALP_LIVE_PAIR_RANGES, SCALP_LIVE_STATE_LABELS, SCALP_PATH, SCALP_PRESET_MAP, SCALP_PRESETS,
-  activePositionRemaining, applyPresetToPairForm, detectMatchingPresetId, findDuplicateEntropyContracts, mergeServerIntoDraft, orphanScalpPairs, parseScalpConfigForm,
-  sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpLeadFeedFoot, scalpLinkLatency, scalpReasonLabel, summarizeOrderLatency,
-  type ScalpConfigForm, type ScalpDraftState, type ScalpLimitsForm, type ScalpPairForm,
+  DEFAULT_SCALP_TELEMETRY_HOURS, SCALP_EXIT_SHORT, SCALP_LIVE_LIMIT_RANGES, SCALP_LIVE_PAIR_RANGES, SCALP_LIVE_STATE_LABELS, SCALP_PATH, SCALP_PRESET_MAP, SCALP_PRESETS, SCALP_TELEMETRY_RANGES,
+  activePositionRemaining, applyPresetToPairForm, detectMatchingPresetId, findDuplicateEntropyContracts, formatScalpTelemetryLink, formatScalpTelemetrySummary, mergeServerIntoDraft, orphanScalpPairs, parseScalpConfigForm, parseScalpTelemetryView,
+  sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpLeadFeedFoot, scalpLinkLatency, scalpReasonLabel, scalpTelemetryCoverageNote, scalpTelemetryRangeLabel, scalpTelemetryUrl, summarizeOrderLatency,
+  type ScalpConfigForm, type ScalpDraftState, type ScalpLimitsForm, type ScalpPairForm, type ScalpTelemetryHours,
 } from './varlighter-scalp-form.ts';
 
 const SCALP_REFRESH_MS = 2_000;
+const SCALP_TELEMETRY_REFRESH_MS = 15_000;
 const READ_TIMEOUT_MS = 15_000;
 
 function parseScalpView(raw: unknown): ScalpLiveView {
@@ -50,6 +52,20 @@ export function VarLighterScalp({
   const [draft, setDraft] = useState<ScalpDraftState | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [query, setQuery] = useState('');
+  const [telemetryHours, setTelemetryHours] = useState<ScalpTelemetryHours>(DEFAULT_SCALP_TELEMETRY_HOURS);
+  const [telemetryLegacy, setTelemetryLegacy] = useState(false);
+  const telemetryPath = scalpTelemetryUrl(telemetryHours);
+  const telemetry = useLiveResource<ScalpTelemetryView>(telemetryPath, {
+    intervalMs: SCALP_TELEMETRY_REFRESH_MS,
+    timeoutMs: READ_TIMEOUT_MS,
+    parse: parseScalpTelemetryView,
+    enabled: !telemetryLegacy,
+    onExpired,
+  });
+  const isLegacyTelemetry = telemetryLegacy || (telemetry.error instanceof ApiError && telemetry.error.status === 404);
+  const telemetryRefreshRef = useRef(telemetry.refresh);
+  telemetryRefreshRef.current = telemetry.refresh;
+  const telemetryPathRef = useRef(telemetryPath);
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
   const opWriteBusyRef = useRef(opWrite.busy);
@@ -60,6 +76,27 @@ export function VarLighterScalp({
   positionsRef.current = data?.positions ?? [];
   const candidatesRef = useRef(data?.candidates ?? []);
   candidatesRef.current = data?.candidates ?? [];
+
+  useEffect(() => {
+    if (telemetry.error instanceof ApiError && telemetry.error.status === 404) {
+      setTelemetryLegacy(true);
+    }
+  }, [telemetry.error]);
+
+  const activeOrderCount = data ? data.positions.reduce((n, p) => n + p.orders.length, 0) : 0;
+  const orderActivityKey = data ? `${data.totals.trades}:${data.stats?.all.orders.sent ?? 0}:${activeOrderCount}` : '';
+  const prevActivityRef = useRef('');
+  useEffect(() => {
+    const pathChanged = telemetryPathRef.current !== telemetryPath;
+    telemetryPathRef.current = telemetryPath;
+    if (!orderActivityKey) return;
+    const prev = prevActivityRef.current;
+    prevActivityRef.current = orderActivityKey;
+    // 切换时间范围当帧 useLiveResource 已立即发起新请求，跳过伴随的重复刷新。
+    if (!pathChanged && prev && prev !== orderActivityKey && !isLegacyTelemetry) {
+      void telemetryRefreshRef.current();
+    }
+  }, [orderActivityKey, telemetryPath, isLegacyTelemetry]);
 
   useEffect(() => {
     if (!data) return;
@@ -232,6 +269,12 @@ export function VarLighterScalp({
   const selectedRecPreset = selectedCandidate ? SCALP_PRESET_MAP.get(selectedCandidate.recommendedPresetId) : null;
   const latencyStats = summarizeOrderLatency(data);
   const linkLatency = scalpLinkLatency(data);
+  const telemetryData = !isLegacyTelemetry && telemetry.data && telemetry.data.hours === telemetryHours ? telemetry.data : null;
+  const telemetryFailure = !isLegacyTelemetry ? readFailure(telemetry) : null;
+  const telemetryLoading = !isLegacyTelemetry && !telemetryData && telemetry.status === 'loading';
+  const rangeLabel = scalpTelemetryRangeLabel(telemetryHours);
+  const telemetryLink = telemetryData ? formatScalpTelemetryLink(telemetryData.link) : null;
+  const telemetryCoverage = telemetryData ? scalpTelemetryCoverageNote(telemetryData, stampText) : null;
   const pausedEntries = Object.entries(data.paused);
   const hasStuck = data.positions.some(p => p.state === 'stuck');
   const winRate = data.totals.trades > 0 ? `${(data.totals.wins / data.totals.trades * 100).toFixed(0)}%` : '—';
@@ -306,7 +349,11 @@ export function VarLighterScalp({
         label="累计绩效与下单延时"
         value={signedUsd(data.totals.netUsd)}
         tone={tone(data.totals.netUsd)}
-        foot={`${data.totals.trades} 笔 · 胜率 ${winRate} · P50 ${latencyStats.p50TotalMs === null ? '—' : `${Math.round(latencyStats.p50TotalMs)}ms`}`}
+        foot={isLegacyTelemetry
+          ? `${data.totals.trades} 笔 · 胜率 ${winRate} · P50 ${latencyStats.p50TotalMs === null ? '—' : `${Math.round(latencyStats.p50TotalMs)}ms`}`
+          : telemetryData
+            ? `${data.totals.trades} 笔 · 胜率 ${winRate} · 近 ${rangeLabel}${telemetryCoverage ? '（部分覆盖）' : ''} P50 ${telemetryData.summary.totalMs.p50 === null ? '—' : `${Math.round(telemetryData.summary.totalMs.p50)}ms`}`
+            : `${data.totals.trades} 笔 · 胜率 ${winRate} · 近 ${rangeLabel} P50 ${telemetryLoading ? '读取中…' : '—'}`}
       />
     </section>
 
@@ -681,50 +728,133 @@ export function VarLighterScalp({
       <div className="panel-heading">
         <h2>全链路下单延时与滑点遥测</h2>
         <span className="muted">
-          共 {latencyStats.sent} 笔 · 成交 {latencyStats.filled} 笔 ·
-          P50 {latencyStats.p50TotalMs === null ? '—' : `${Math.round(latencyStats.p50TotalMs)}ms`} /
-          P90 {latencyStats.p90TotalMs === null ? '—' : `${Math.round(latencyStats.p90TotalMs)}ms`} ·
-          均滑点 {latencyStats.avgSlippageBps === null ? '—' : `${latencyStats.avgSlippageBps.toFixed(2)} bps`}
+          {isLegacyTelemetry ? (
+            <>
+              共 {latencyStats.sent} 笔 · 成交 {latencyStats.filled} 笔 ·
+              P50 {latencyStats.p50TotalMs === null ? '—' : `${Math.round(latencyStats.p50TotalMs)}ms`} /
+              P90 {latencyStats.p90TotalMs === null ? '—' : `${Math.round(latencyStats.p90TotalMs)}ms`} ·
+              均滑点 {latencyStats.avgSlippageBps === null ? '—' : `${latencyStats.avgSlippageBps.toFixed(2)} bps`}
+            </>
+          ) : telemetryData ? (
+            formatScalpTelemetrySummary(telemetryData)
+          ) : telemetryLoading ? (
+            '读取中…'
+          ) : (
+            '—'
+          )}
         </span>
       </div>
-      {linkLatency ? (
+      {!isLegacyTelemetry ? (
+        <div className="vl-toolbar">
+          <div className="vl-seg" role="group" aria-label="遥测时间范围">
+            {SCALP_TELEMETRY_RANGES.map(item => (
+              <button
+                type="button"
+                key={item.hours}
+                aria-pressed={telemetryHours === item.hours}
+                onClick={() => setTelemetryHours(item.hours)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <span className="grow" />
+          {telemetryLoading ? (
+            <span className="muted"><LoaderCircle size={13} className="spin" aria-hidden="true" /> 读取中</span>
+          ) : telemetryCoverage ? (
+            <span className="muted">{telemetryCoverage}</span>
+          ) : telemetryData ? (
+            <span className="muted">近 {rangeLabel}（保留 {telemetryData.retentionDays} 天）</span>
+          ) : null}
+        </div>
+      ) : (
+        <p className="vl-note">当前服务版本不支持按时间范围查询，仅展示内存近期遥测。</p>
+      )}
+      {telemetryFailure ? (
+        <div className="vl-actions vl-pause"><Callout tone="warning" role="status">读取遥测失败：{telemetryFailure}</Callout></div>
+      ) : null}
+      {isLegacyTelemetry ? (
+        linkLatency ? (
+          <p className="vl-note">
+            Binance 行情到达本机（近 5 分钟）：{linkLatency.feed}；Hyperliquid 下单连接往返（近 1 小时）：{linkLatency.exec}。两项都不含链上撮合时间。
+          </p>
+        ) : null
+      ) : telemetryLink ? (
         <p className="vl-note">
-          Binance 行情到达本机（近 5 分钟）：{linkLatency.feed}；Hyperliquid 下单连接往返（近 1 小时）：{linkLatency.exec}。两项都不含链上撮合时间。
+          Binance 行情到达本机（近 {rangeLabel}）：{telemetryLink.feed}；Hyperliquid 下单连接往返（近 {rangeLabel}）：{telemetryLink.exec}。两项都不含链上撮合时间。
         </p>
       ) : null}
-      {latencyStats.recentOrders.length ? (
-        <div className="vl-table">
-          <table>
-            <thead>
-              <tr>
-                <th>发送时刻</th>
-                <th>配对 · 角色</th>
-                <th className="num">领先触发 / 数量</th>
-                <th className="num">预期 / 限价 / 成交</th>
-                <th className="num">逆向滑点</th>
-                <th className="num">总耗时 (准备/请求)</th>
-                <th>通道与状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {latencyStats.recentOrders.map(({ pairKey, order }) => {
-                const total = order.totalMs ?? (order.confirmAt - order.sentAt);
-                return (
-                  <tr key={`${pairKey}-${order.clientId}`}>
-                    <td>{stampMsText(order.sentAt)}<small>#{order.clientId}</small></td>
-                    <td><strong>{pairKey}</strong><small>{order.role} · {order.side === 'buy' ? '买' : '卖'}</small></td>
-                    <td className="num">{order.leadMoveBps ? `${order.leadMoveBps.toFixed(1)} bps` : '—'}<small>{price(order.filledQty)} / {price(order.qty)}</small></td>
-                    <td className="num">{price(order.expectedPrice)} / {price(order.limitPrice)}<small>成 {price(order.avgPrice)}</small></td>
-                    <td className="num">{order.slippageBps === null ? '—' : `${order.slippageBps.toFixed(2)} bps`}</td>
-                    <td className="num">{Math.round(total)} ms<small>{order.prepMs ?? '—'} / {order.httpMs ?? '—'} ms</small></td>
-                    <td>{order.submitTransport ?? order.confirmSource}<small>{order.status}</small></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : <TableEmpty>暂无下单遥测明细</TableEmpty>}
+      {isLegacyTelemetry ? (
+        latencyStats.recentOrders.length ? (
+          <div className="vl-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>发送时刻</th>
+                  <th>配对 · 角色</th>
+                  <th className="num">领先触发 / 数量</th>
+                  <th className="num">预期 / 限价 / 成交</th>
+                  <th className="num">逆向滑点</th>
+                  <th className="num">总耗时 (准备/请求)</th>
+                  <th>通道与状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {latencyStats.recentOrders.map(({ pairKey, order }) => {
+                  const total = order.totalMs ?? (order.confirmAt - order.sentAt);
+                  return (
+                    <tr key={`${pairKey}-${order.clientId}`}>
+                      <td>{stampMsText(order.sentAt)}<small>#{order.clientId}</small></td>
+                      <td><strong>{pairKey}</strong><small>{order.role} · {order.side === 'buy' ? '买' : '卖'}</small></td>
+                      <td className="num">{order.leadMoveBps ? `${order.leadMoveBps.toFixed(1)} bps` : '—'}<small>{price(order.filledQty)} / {price(order.qty)}</small></td>
+                      <td className="num">{price(order.expectedPrice)} / {price(order.limitPrice)}<small>成 {price(order.avgPrice)}</small></td>
+                      <td className="num">{order.slippageBps === null ? '—' : `${order.slippageBps.toFixed(2)} bps`}</td>
+                      <td className="num">{Math.round(total)} ms<small>{order.prepMs ?? '—'} / {order.httpMs ?? '—'} ms</small></td>
+                      <td>{order.submitTransport ?? order.confirmSource}<small>{order.status}</small></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : <TableEmpty>暂无下单遥测明细</TableEmpty>
+      ) : telemetryData ? (
+        telemetryData.orders.length ? (
+          <div className="vl-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>发送时刻</th>
+                  <th>配对 · 角色</th>
+                  <th className="num">领先触发 / 数量</th>
+                  <th className="num">预期 / 限价 / 成交</th>
+                  <th className="num">逆向滑点</th>
+                  <th className="num">总耗时 (准备/请求)</th>
+                  <th>通道与状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {telemetryData.orders.map(order => {
+                  const total = order.totalMs ?? (order.confirmAt - order.sentAt);
+                  return (
+                    <tr key={`${order.pairKey}-${order.clientId}`}>
+                      <td>{stampMsText(order.sentAt)}<small>#{order.clientId}</small></td>
+                      <td><strong>{order.pairKey}</strong><small>{order.role} · {order.side === 'buy' ? '买' : '卖'}</small></td>
+                      <td className="num">{order.leadMoveBps ? `${order.leadMoveBps.toFixed(1)} bps` : '—'}<small>{price(order.filledQty)} / {price(order.qty)}</small></td>
+                      <td className="num">{price(order.expectedPrice)} / {price(order.limitPrice)}<small>成 {price(order.avgPrice)}</small></td>
+                      <td className="num">{order.slippageBps === null ? '—' : `${order.slippageBps.toFixed(2)} bps`}</td>
+                      <td className="num">{Math.round(total)} ms<small>{order.prepMs ?? '—'} / {order.httpMs ?? '—'} ms</small></td>
+                      <td>{order.submitTransport ?? order.confirmSource}<small>{order.status}</small></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : <TableEmpty>近 {rangeLabel} 暂无下单遥测明细</TableEmpty>
+      ) : (
+        <TableEmpty>{telemetryLoading ? `正在加载近 ${rangeLabel} 遥测数据…` : telemetryFailure ? '遥测读取失败，稍后自动重试' : '暂无下单遥测明细'}</TableEmpty>
+      )}
     </section>
   </>;
 }

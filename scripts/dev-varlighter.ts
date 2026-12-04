@@ -28,6 +28,7 @@ import { KNOWN_KINDS, REVIEW_KINDS, pairKey, regimeOf, varHourly, type Leg, type
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import { DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP } from '../src/varlighter/scalp.ts';
 import { SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_SUMMARY_KEY, type ScalpClosedTrade } from '../src/varlighter/scalp-live.ts';
+import { addLinkSample, createLinkBucket, floorMinute, type ScalpLinkBucket, type ScalpLinkMetric, type StoredScalpOrder } from '../src/varlighter/scalp-telemetry.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
@@ -324,6 +325,49 @@ const now = Date.now();
     },
   ];
   store.setState(SCALP_LIVE_HISTORY_KEY, scalpTrades, now);
+  // 预写入跨 10 天的剥头皮下单与链路延时遥测，便于在 1 小时 / 6 小时 / 1 天 / 3 天 / 7 天 / 14 天间切换验收（14 天触发覆盖起点提示）。
+  store.setState('scalpTelemetrySince', now - 10 * 86_400_000, now);
+  const seedTelemetryOrders: StoredScalpOrder[] = [
+    { clientId: 2 ** 45 + 10, pairKey: 'binance:NVDAUSDT|entropy:NVDA', role: 'open', side: 'buy', qty: 2.0, filledQty: 0, expectedPrice: 144.52, limitPrice: 144.55, avgPrice: null, slippageBps: null, leadMoveBps: 7.4, signalAt: now - 15 * 60_000 - 690, sentAt: now - 15 * 60_000 - 680, ackAt: now - 15 * 60_000 - 10, confirmAt: now - 15 * 60_000, confirmSource: 'sync', status: 'Order could not immediately match', prepMs: 4, httpMs: 670, totalMs: 680, submitTransport: 'ws', iocMiss: true },
+    { clientId: 2 ** 45 + 11, pairKey: 'binance:NVDAUSDT|entropy:NVDA', role: 'open', side: 'buy', qty: 2.0, filledQty: 2.0, expectedPrice: 144.60, limitPrice: 144.63, avgPrice: 144.61, slippageBps: 0.69, leadMoveBps: 8.1, signalAt: now - 3 * 3_600_000 - 750, sentAt: now - 3 * 3_600_000 - 740, ackAt: now - 3 * 3_600_000 - 15, confirmAt: now - 3 * 3_600_000, confirmSource: 'sync', status: '已成交', prepMs: 5, httpMs: 725, totalMs: 740, submitTransport: 'ws', iocMiss: false },
+    { clientId: 2 ** 45 + 12, pairKey: 'binance:NVDAUSDT|entropy:NVDA', role: 'close', side: 'sell', qty: 2.0, filledQty: 2.0, expectedPrice: 144.78, limitPrice: 144.35, avgPrice: 144.76, slippageBps: 1.38, leadMoveBps: -6.8, signalAt: now - 12 * 3_600_000 - 820, sentAt: now - 12 * 3_600_000 - 810, ackAt: now - 12 * 3_600_000 - 20, confirmAt: now - 12 * 3_600_000, confirmSource: 'sync', status: '已成交', prepMs: 6, httpMs: 790, totalMs: 810, submitTransport: 'ws', iocMiss: false },
+    { clientId: 2 ** 45 + 13, pairKey: 'binance:SNDKUSDT|entropy:SNDK', role: 'open', side: 'sell', qty: 8.0, filledQty: 8.0, expectedPrice: 61.30, limitPrice: 61.28, avgPrice: 61.29, slippageBps: 1.63, leadMoveBps: -9.2, signalAt: now - 48 * 3_600_000 - 900, sentAt: now - 48 * 3_600_000 - 890, ackAt: now - 48 * 3_600_000 - 15, confirmAt: now - 48 * 3_600_000, confirmSource: 'sync', status: '已成交', prepMs: 5, httpMs: 875, totalMs: 890, submitTransport: 'ws', iocMiss: false },
+    { clientId: 2 ** 45 + 14, pairKey: 'binance:SNDKUSDT|entropy:SNDK', role: 'close', side: 'buy', qty: 8.0, filledQty: 8.0, expectedPrice: 61.12, limitPrice: 61.30, avgPrice: 61.14, slippageBps: 3.27, leadMoveBps: 0, signalAt: now - 120 * 3_600_000 - 960, sentAt: now - 120 * 3_600_000 - 950, ackAt: now - 120 * 3_600_000 - 20, confirmAt: now - 120 * 3_600_000, confirmSource: 'sync', status: '已成交', prepMs: 7, httpMs: 930, totalMs: 950, submitTransport: 'ws', iocMiss: false },
+    { clientId: 2 ** 45 + 15, pairKey: 'binance:NVDAUSDT|entropy:NVDA', role: 'open', side: 'buy', qty: 1.5, filledQty: 1.5, expectedPrice: 141.20, limitPrice: 141.24, avgPrice: 141.23, slippageBps: 2.12, leadMoveBps: 10.5, signalAt: now - 216 * 3_600_000 - 1020, sentAt: now - 216 * 3_600_000 - 1010, ackAt: now - 216 * 3_600_000 - 20, confirmAt: now - 216 * 3_600_000, confirmSource: 'sync', status: '已成交', prepMs: 8, httpMs: 990, totalMs: 1010, submitTransport: 'http', iocMiss: false },
+  ];
+  store.backfillScalpOrders(seedTelemetryOrders);
+  const seedLinkItems: { minuteAt: number; metric: ScalpLinkMetric; bucket: ScalpLinkBucket }[] = [];
+  const pushSeedMinute = (offsetMin: number, baseAdj: number, baseQueue: number, basePing: number, samples: number) => {
+    const minuteAt = floorMinute(now - offsetMin * 60_000);
+    const bAdj = createLinkBucket(), bRaw = createLinkBucket(), bQ = createLinkBucket(), bWAdj = createLinkBucket(), bWRaw = createLinkBucket(), bPing = createLinkBucket();
+    for (let k = 0; k < samples; k++) {
+      const jitter = (k % 5) * 1.5;
+      const adj = baseAdj + jitter;
+      const q = baseQueue + (k % 3) * 0.8;
+      const w = Math.max(1, adj - q);
+      addLinkSample(bAdj, adj);
+      addLinkSample(bRaw, adj - 12);
+      addLinkSample(bQ, q);
+      addLinkSample(bWAdj, w);
+      addLinkSample(bWRaw, w - 12);
+    }
+    for (let k = 0; k < 4; k++) addLinkSample(bPing, basePing + k * 0.5);
+    seedLinkItems.push(
+      { minuteAt, metric: 'feed_adj', bucket: bAdj },
+      { minuteAt, metric: 'feed_raw', bucket: bRaw },
+      { minuteAt, metric: 'feed_queue', bucket: bQ },
+      { minuteAt, metric: 'feed_wire_adj', bucket: bWAdj },
+      { minuteAt, metric: 'feed_wire_raw', bucket: bWRaw },
+      { minuteAt, metric: 'hl_ping', bucket: bPing },
+    );
+  };
+  pushSeedMinute(15, 14, 3.2, 5.5, 40);
+  pushSeedMinute(180, 18, 4.0, 6.2, 50);
+  pushSeedMinute(720, 22, 4.5, 7.1, 60);
+  pushSeedMinute(2_880, 28, 6.0, 8.4, 70);
+  pushSeedMinute(7_200, 35, 8.0, 9.8, 80);
+  pushSeedMinute(13_000, 42, 9.5, 11.2, 90);
+  store.mergeScalpLinkHist(seedLinkItems);
   store.setState(SCALP_LIVE_SUMMARY_KEY, {
     day: Math.floor(now / 86_400_000) * 86_400_000,
     dayNetUsd: 0.539,

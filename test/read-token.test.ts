@@ -152,6 +152,9 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal((await s.read(token, '/api/goldoil/market')).status, 403);
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?hours=24&limit=40', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?hours=168&symbol=binance:NVDAUSDT|entropy:NVDA', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?foo=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/config', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb?foo=1', 'http://x')), false);
@@ -755,6 +758,25 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
                           candidates: [],
                         },
                       }
+                      : req.path === 'scalp/telemetry'
+                        ? {
+                          status: 200,
+                          body: {
+                            now: 1_000,
+                            hours: 24,
+                            from: 0,
+                            to: 1_000,
+                            retentionDays: 14,
+                            symbol: null,
+                            telemetrySince: 0,
+                            earliestOrderAt: 500,
+                            ordersShown: 1,
+                            ordersTotal: 1,
+                            summary: { sent: 1, filled: 0, iocMiss: 0, otherZero: 1 },
+                            link: {},
+                            orders: [{ clientId: 1, pairKey: 'binance:NVDAUSDT|entropy:NVDA', status: `拒单 https://e.local/err 10.0.0.8 ${ADDRESS}` }],
+                          },
+                        }
                       : req.path === 'arb'
                         ? {
                           status: 200,
@@ -786,6 +808,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
     for (const p of [
       '/api/varlighter/live',
       '/api/varlighter/scalp',
+      '/api/varlighter/scalp/telemetry?hours=24&limit=40',
       '/api/varlighter/arb',
       '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
       '/api/varlighter/accounts?trades=5&points=0&live=1',
@@ -840,6 +863,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         '/api/varlighter/arb',
         '/api/varlighter/live',
         '/api/varlighter/scalp',
+        '/api/varlighter/scalp/telemetry?hours=24&limit=40',
         '/api/varlighter/entropy-cost?from=0&limit=10',
         '/api/varlighter/accounts?trades=10&funding=10&points=0&live=1',
         '/api/varlighter/samples?symbol=lighter:NVDA|entropy:NVDA&after=0&limit=10',

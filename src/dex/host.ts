@@ -46,6 +46,7 @@ export interface VarLighterViews {
   liveDismiss(body: unknown, command?: DexCommandWrite): unknown;
   liveResume(command?: DexCommandWrite): unknown;
   scalp(options?: { touch?: boolean }): unknown;
+  scalpTelemetry(hours: string | null, limit: string | null, symbol: string | null): unknown;
   scalpConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   scalpClose(body: unknown, command?: DexCommandWrite): unknown;
   scalpDismiss(body: unknown, command?: DexCommandWrite): unknown;
@@ -117,6 +118,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveDismiss: (body, command) => engine().views.liveDismiss(body, command),
     liveResume: command => engine().views.liveResume(command),
     scalp: options => engine().views.scalp(options),
+    scalpTelemetry: (hours, limit, symbol) => engine().views.scalpTelemetry(hours, limit, symbol),
     scalpConfig: (body, command) => engine().views.scalpConfig(body, command),
     scalpClose: (body, command) => engine().views.scalpClose(body, command),
     scalpDismiss: (body, command) => engine().views.scalpDismiss(body, command),
@@ -190,6 +192,14 @@ function parseArbHistoryQuery(query: URLSearchParams): { symbol: string | null; 
   return { symbol: query.get('symbol'), hours: query.get('hours'), points: query.get('points') };
 }
 
+function parseScalpTelemetryQuery(query: URLSearchParams): { hours: string | null; limit: string | null; symbol: string | null } {
+  const allowed = new Set(['hours', 'limit', 'symbol']);
+  for (const key of query.keys()) {
+    if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `剥头皮遥测查询包含未知参数 ${key.slice(0, 40)}`);
+  }
+  return { hours: query.get('hours'), limit: query.get('limit'), symbol: query.get('symbol') };
+}
+
 function parseLeadAnalyzeQuery(query: URLSearchParams): { body: Record<string, unknown>; events: number; series: number } {
   const allowed = new Set(['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series']);
   for (const key of query.keys()) {
@@ -259,6 +269,10 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body, command) };
     if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume(command) };
     if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp({ touch: request.noFetch !== true }) };
+    if (method === 'GET' && path === 'scalp/telemetry') {
+      const q = parseScalpTelemetryQuery(query);
+      return { status: 200, body: views.scalpTelemetry(q.hours, q.limit, q.symbol) };
+    }
     if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body, command) };
     if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body, command) };
     if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body, command) };

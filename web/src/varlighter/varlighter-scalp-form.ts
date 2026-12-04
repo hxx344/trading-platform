@@ -1,9 +1,51 @@
 // 单边剥头皮实盘页（docs/dexspread.md 第 45、49 节）不依赖 DOM 的表单与统计工具。
 // 与 src/varlighter/scalp.ts 镜像相同的预设与参数范围（页面只 import type，数值一致性由 web/test/varlighter-scalp-form.test.mjs 断言）。
 import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { ScalpCandidateView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView } from '../../../src/varlighter/views.ts';
+import type { ScalpCandidateView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 
 export const SCALP_PATH = '/api/varlighter/scalp';
+export const SCALP_TELEMETRY_PATH = '/api/varlighter/scalp/telemetry';
+export const SCALP_TELEMETRY_TABLE_LIMIT = 40;
+export const SCALP_TELEMETRY_RANGES = [
+  { hours: 1, label: '1 小时' },
+  { hours: 6, label: '6 小时' },
+  { hours: 24, label: '1 天' },
+  { hours: 72, label: '3 天' },
+  { hours: 168, label: '7 天' },
+  { hours: 336, label: '14 天' },
+] as const;
+export type ScalpTelemetryHours = typeof SCALP_TELEMETRY_RANGES[number]['hours'];
+export const DEFAULT_SCALP_TELEMETRY_HOURS: ScalpTelemetryHours = 24;
+
+export function scalpTelemetryRangeLabel(hours: number): string {
+  const hit = SCALP_TELEMETRY_RANGES.find(item => item.hours === hours);
+  if (hit) return hit.label;
+  return hours >= 24 && hours % 24 === 0 ? `${hours / 24} 天` : `${hours} 小时`;
+}
+
+export function scalpTelemetryUrl(hours: number, limit = SCALP_TELEMETRY_TABLE_LIMIT): string {
+  return `${SCALP_TELEMETRY_PATH}?hours=${encodeURIComponent(String(hours))}&limit=${encodeURIComponent(String(limit))}`;
+}
+
+const isDistLike = (val: unknown): boolean => Boolean(val && typeof val === 'object' && typeof (val as { n?: unknown }).n === 'number' && Number.isFinite((val as { n: number }).n));
+
+export function parseScalpTelemetryView(raw: unknown): ScalpTelemetryView {
+  const value = raw as ScalpTelemetryView | null;
+  if (
+    !value || typeof value !== 'object'
+    || typeof value.hours !== 'number' || !Number.isFinite(value.hours)
+    || !value.summary || typeof value.summary !== 'object'
+    || !isDistLike(value.summary.totalMs) || !isDistLike(value.summary.slippageBps)
+    || !value.link || typeof value.link !== 'object'
+    || !isDistLike(value.link.feedAdjustedMs) || !isDistLike(value.link.feedRawMs)
+    || !isDistLike(value.link.exchangeQueueMs) || !isDistLike(value.link.wireAdjustedMs)
+    || !isDistLike(value.link.wireRawMs) || !isDistLike(value.link.execPingRttMs)
+    || !Array.isArray(value.orders)
+  ) {
+    throw new Error('剥头皮遥测视图应答格式不对');
+  }
+  return value;
+}
 
 export const SCALP_PRESETS: readonly ScalpPreset[] = [
   {
@@ -429,4 +471,64 @@ export function scalpLeadFeedFoot(leadFeed: Pick<ScalpLiveView['leadFeed'], 'con
     return `Binance WS 已连（${leadFeed.subscribedCount}/${leadFeed.targetCount}${route}${mode}）`;
   }
   return `Binance WS 未连（${leadFeed.subscribedCount}/${leadFeed.targetCount}）`;
+}
+
+/** 格式化时间范围遥测的面板头部摘要。 */
+export function formatScalpTelemetrySummary(view: Pick<ScalpTelemetryView, 'summary' | 'ordersShown' | 'ordersTotal'>): string {
+  const { summary, ordersShown, ordersTotal } = view;
+  const p50 = summary.totalMs.p50 === null ? '—' : `${Math.round(summary.totalMs.p50)}ms`;
+  const p90 = summary.totalMs.p90 === null ? '—' : `${Math.round(summary.totalMs.p90)}ms`;
+  const slip = summary.slippageBps.mean === null ? '—' : `${summary.slippageBps.mean.toFixed(2)} bps`;
+  const head = summary.truncated
+    ? `共 ${ordersTotal} 笔（汇总取最新 ${summary.sent} 笔）`
+    : `共 ${summary.sent} 笔`;
+  const tail = ordersTotal > ordersShown && ordersShown > 0 ? ` · 表列最新 ${ordersShown} 笔` : '';
+  return `${head} · 成交 ${summary.filled} 笔 · P50 ${p50} / P90 ${p90} · 均滑点 ${slip}${tail}`;
+}
+
+/** 格式化时间范围遥测的链路延时（Binance 到达与拆解 + Hyperliquid ping 往返）。 */
+export function formatScalpTelemetryLink(link: ScalpTelemetryLinkView): { feed: string; exec: string } {
+  let feed = '—';
+  if (link.feedAdjustedMs.n > 0) {
+    const parts: string[] = [];
+    if (link.exchangeQueueMs.n > 0) {
+      parts.push(`币安内部 P50 ${linkMs(link.exchangeQueueMs.p50)} / P90 ${linkMs(link.exchangeQueueMs.p90)}`);
+    }
+    if (link.wireAdjustedMs.n > 0) {
+      parts.push(`网络与本机 P50 ${linkMs(link.wireAdjustedMs.p50)} / P90 ${linkMs(link.wireAdjustedMs.p90)}`);
+    }
+    const detail = parts.length ? `（${parts.join(' · ')}）` : '';
+    const count = link.feedRawMs.n > link.feedAdjustedMs.n
+      ? `已校正 ${link.feedAdjustedMs.n} / ${link.feedRawMs.n} 条`
+      : `${link.feedAdjustedMs.n} 条`;
+    feed = `P50 ${linkMs(link.feedAdjustedMs.p50)} / P90 ${linkMs(link.feedAdjustedMs.p90)}${detail} · ${count}`;
+  } else if (link.feedRawMs.n > 0) {
+    const parts: string[] = [];
+    if (link.exchangeQueueMs.n > 0) {
+      parts.push(`币安内部 P50 ${linkMs(link.exchangeQueueMs.p50)} / P90 ${linkMs(link.exchangeQueueMs.p90)}`);
+    }
+    if (link.wireRawMs.n > 0) {
+      parts.push(`网络与本机 P50 ${linkMs(link.wireRawMs.p50)} / P90 ${linkMs(link.wireRawMs.p90)}`);
+    }
+    const detail = parts.length ? `（${parts.join(' · ')}）` : '';
+    feed = `P50 ${linkMs(link.feedRawMs.p50)} / P90 ${linkMs(link.feedRawMs.p90)}（未校正时钟差）${detail} · ${link.feedRawMs.n} 条`;
+  }
+  const exec = link.execPingRttMs.n > 0
+    ? `P50 ${linkMs(link.execPingRttMs.p50)} / P90 ${linkMs(link.execPingRttMs.p90)} · ${link.execPingRttMs.n} 次`
+    : '—';
+  return { feed, exec };
+}
+
+const COVERAGE_SLACK_MS = 5 * 60_000;
+
+/** 窗口起点早于持久化遥测启用时刻时返回诚实的覆盖范围提示，避免误判为完整窗口。 */
+export function scalpTelemetryCoverageNote(
+  view: Pick<ScalpTelemetryView, 'from' | 'telemetrySince' | 'earliestOrderAt'>,
+  formatTime: (ms: number) => string,
+): string | null {
+  if (view.telemetrySince === null || view.telemetrySince <= view.from + COVERAGE_SLACK_MS) return null;
+  if (view.earliestOrderAt !== null && view.earliestOrderAt < view.telemetrySince) {
+    return `全量记录始于 ${formatTime(view.telemetrySince)}（更早仅含升级前保留样本）`;
+  }
+  return `记录始于 ${formatTime(view.telemetrySince)}`;
 }

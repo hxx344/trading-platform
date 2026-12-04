@@ -392,3 +392,8 @@
 - **直连无压缩与 3 路竞速**：在生产服务器上确认 `leadFeed.transport === 'direct'`、`leadFeed.connections === 3`（启用至少一个配对后），观察 `dedupDropped` 是否随 3 路收包稳定递增，以及慢连接是否能平稳维持在线不因去重而每 90 秒重连。
 - **尖峰归因拆分**：在 08:00 UTC 整点结算脉冲与美股盘中时段读取 `leadFeed.lag.exchangeQueueMs`（`E−T`）与 `wireAdjustedMs`（`本机−E`），核实 100–260ms 尖峰主要落在币安内部排队还是网络链路、3 路竞速是否明显削平 P90。
 - **按实盘按需开 WS**：关掉剥头皮总开关且无持仓后核实 `leadFeed.targetConnections === 0`、`subscribedCount === 0`、`connected === false`，而候选题与参数配置仍可正常显示与保存；在有活跃持仓但总开关关闭时核实对应合约仍持续接收行情直至平仓结束。
+
+### v0.172.0 新增待实测（剥头皮全链路下单与链路延时按时间范围查询，[dexspread.md](dexspread.md) 第 57 节）
+
+- **长周期查询耗时与库体积**：线上持续运行 7–14 天后，实测 `GET /api/varlighter/scalp/telemetry?hours=168` 与 `hours=336` 在主线程的响应耗时，核实 `scalp_orders` 与双分辨率 `scalp_link_hist` 在 `varlighter.sqlite` 中的磁盘增长是否在预期内（满载约 12–17 MB）且不影响发单 `prepMs` P90。
+- **升级首日回填与覆盖提示**：核实从 `v0.171.1` 升级后首次打开 `#/varlighter/scalp` 时，历史成交与零成交开仓单已幂等回填进 `scalp_orders`、切换 `7 天 / 14 天` 时诚实显示「全量记录始于 …」与顶卡「（部分覆盖）」、以及新下单后 15 秒轮询与活动指纹刷新及时呈现。

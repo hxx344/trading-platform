@@ -9,6 +9,8 @@ import type { BacktestResult } from './backtest.ts';
 import type { ScalpLiveConfig, ScalpLivePairParams, ScalpPreset, ScalpPresetId, ScalpResult } from './scalp.ts';
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSummaryRow, ScalpSkipStats } from './scalp-live.ts';
 import type { ScalpStatsView, ScalpTimedOrder } from './scalp-stats.ts';
+import type { LatencyDist } from './latency-window.ts';
+import type { ScalpTelemetryOrderSummary, StoredScalpOrder } from './scalp-telemetry.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
 import type { RecordSettings, RecordStats, RecordVenue } from './recorder.ts';
@@ -972,4 +974,40 @@ export interface ScalpLiveView {
   events: ScalpLiveEventView[];
   alerts: LiveAlert[];
   venueNames: Record<VenueId | 'binance', string>;
+}
+
+/** 剥头皮按时间范围查询的全链路下单与链路延时遥测（docs/dexspread.md 第 57 节）。 */
+export type ScalpTelemetryOrderRow = StoredScalpOrder;
+
+export interface ScalpTelemetryLinkView {
+  feedAdjustedMs: LatencyDist;
+  feedRawMs: LatencyDist;
+  exchangeQueueMs: LatencyDist;
+  wireAdjustedMs: LatencyDist;
+  wireRawMs: LatencyDist;
+  execPingRttMs: LatencyDist;
+  /** 本地直方图表保留的最早行情/连接样本分钟时刻；尚无样本时为 null。 */
+  earliestFeedAt: number | null;
+  earliestExecAt: number | null;
+  /** 本查询窗口内最早命中样本的分钟时刻；窗口内无样本时为 null。 */
+  firstFeedInWindowAt: number | null;
+  firstExecInWindowAt: number | null;
+}
+
+export interface ScalpTelemetryView {
+  now: number;
+  hours: number;
+  from: number;
+  to: number;
+  retentionDays: number;
+  symbol: string | null;
+  /** 持久化遥测首次启用的时刻（早于此时刻仅含升级前从内存历史回填的近期样本）。 */
+  telemetrySince: number | null;
+  /** 订单遥测表里最早一笔订单的发单时刻（按当前 symbol 过滤或全量）。 */
+  earliestOrderAt: number | null;
+  ordersShown: number;
+  ordersTotal: number;
+  summary: ScalpTelemetryOrderSummary;
+  link: ScalpTelemetryLinkView;
+  orders: ScalpTelemetryOrderRow[];
 }

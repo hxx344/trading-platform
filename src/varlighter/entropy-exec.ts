@@ -35,6 +35,8 @@ export interface EntropyExecOptions {
   monoNow?: () => number;
   url?: string;
   log?: (line: string) => void;
+  /** 收到有效 pong 往返样本时的旁路回调（仅观测，异常不抛入连接）。 */
+  onPingRtt?: (at: number, rttMs: number) => void;
 }
 
 const PING_MS = 15_000;
@@ -244,6 +246,9 @@ export class EntropyExecStream {
         if (rtt >= 0) {
           this.lastPingRttMs = Math.round(rtt * 10) / 10;
           this.pingRtt.add(mono, rtt);
+          if (this.options.onPingRtt) {
+            try { this.options.onPingRtt(time, rtt); } catch { /* 观测回调绝不抛入连接 */ }
+          }
         }
       }
       return;

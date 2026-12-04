@@ -11,21 +11,35 @@ import {
   recommendedScalpPreset,
 } from '../../src/varlighter/scalp.ts';
 import {
+  SCALP_TELEMETRY_DEFAULT_HOURS as SERVER_TEL_DEFAULT_HOURS,
+  SCALP_TELEMETRY_DEFAULT_LIMIT as SERVER_TEL_DEFAULT_LIMIT,
+  SCALP_TELEMETRY_MAX_HOURS as SERVER_TEL_MAX_HOURS,
+} from '../../src/varlighter/scalp-telemetry.ts';
+import {
   DEFAULT_SCALP_LIVE_LIMITS,
+  DEFAULT_SCALP_TELEMETRY_HOURS,
   SCALP_LIVE_LIMIT_RANGES,
   SCALP_LIVE_PAIR_RANGES,
   SCALP_PRESETS,
+  SCALP_TELEMETRY_RANGES,
+  SCALP_TELEMETRY_TABLE_LIMIT,
   applyPresetToPairForm,
   detectMatchingPresetId,
   findDuplicateEntropyContracts,
+  formatScalpTelemetryLink,
+  formatScalpTelemetrySummary,
   mergeServerIntoDraft,
   orphanScalpPairs,
   parseScalpConfigForm,
+  parseScalpTelemetryView,
   recommendedScalpPresetId,
   scalpConfigToForm,
   scalpEnableConfirmText,
   scalpLeadFeedFoot,
   scalpLinkLatency,
+  scalpTelemetryCoverageNote,
+  scalpTelemetryRangeLabel,
+  scalpTelemetryUrl,
   summarizeOrderLatency,
 } from '../src/varlighter/varlighter-scalp-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -257,4 +271,99 @@ test('Binance WS 连接摘要：区分待机、3 路直连、未连与旧服', (
   // 旧版服务缺少新字段
   assert.equal(scalpLeadFeedFoot({ connected: true, subscribedCount: 15, targetCount: 15 }), 'Binance WS 已连（15/15）');
   assert.equal(scalpLeadFeedFoot({ connected: false, subscribedCount: 0, targetCount: 15 }), 'Binance WS 未连（0/15）');
+});
+
+test('时间范围遥测：URL/标签、前后端常量一致、摘要截断文案、链路拆解与诚实覆盖起点提示', () => {
+  assert.equal(DEFAULT_SCALP_TELEMETRY_HOURS, SERVER_TEL_DEFAULT_HOURS);
+  assert.equal(SCALP_TELEMETRY_TABLE_LIMIT, SERVER_TEL_DEFAULT_LIMIT);
+  assert.equal(SCALP_TELEMETRY_RANGES.at(-1)?.hours, SERVER_TEL_MAX_HOURS);
+  assert.deepEqual(SCALP_TELEMETRY_RANGES.map(r => r.hours), [1, 6, 24, 72, 168, 336]);
+  assert.equal(scalpTelemetryRangeLabel(1), '1 小时');
+  assert.equal(scalpTelemetryRangeLabel(24), '1 天');
+  assert.equal(scalpTelemetryRangeLabel(168), '7 天');
+  assert.equal(scalpTelemetryRangeLabel(48), '2 天');
+  assert.equal(scalpTelemetryRangeLabel(12), '12 小时');
+  assert.equal(scalpTelemetryUrl(168), '/api/varlighter/scalp/telemetry?hours=168&limit=40');
+  assert.throws(() => parseScalpTelemetryView({ hours: 'bad' }), /应答格式不对/);
+  assert.throws(() => parseScalpTelemetryView({ hours: 24, summary: { totalMs: { n: 0 }, slippageBps: { n: 0 } }, link: {}, orders: [] }), /应答格式不对/);
+
+  const dist = (n, p50, p90) => ({ n, min: p50, p50, p90, max: p90 });
+  const emptyDist = () => ({ n: 0, min: null, p50: null, p90: null, max: null });
+  const validPayload = {
+    hours: 24,
+    summary: { totalMs: emptyDist(), slippageBps: { ...emptyDist(), mean: null } },
+    link: {
+      feedAdjustedMs: emptyDist(), feedRawMs: emptyDist(), exchangeQueueMs: emptyDist(),
+      wireAdjustedMs: emptyDist(), wireRawMs: emptyDist(), execPingRttMs: emptyDist(),
+    },
+    orders: [],
+  };
+  assert.equal(parseScalpTelemetryView(validPayload).hours, 24);
+  const baseSummary = {
+    sent: 120, filled: 80, iocMiss: 35, otherZero: 5, fillRate: 80 / 120,
+    byRole: { open: { sent: 60, filled: 40 }, flip: { sent: 40, filled: 25 }, close: { sent: 20, filled: 15 } },
+    totalMs: dist(120, 734.2, 906.4), prepMs: dist(120, 4, 8), httpMs: dist(120, 730, 900),
+    slippageBps: { ...dist(80, 0.3, 1.2), mean: 0.42 }, earliestSentAt: 1000, latestSentAt: 2000, truncated: false,
+  };
+  assert.equal(
+    formatScalpTelemetrySummary({ summary: baseSummary, ordersShown: 40, ordersTotal: 120 }),
+    '共 120 笔 · 成交 80 笔 · P50 734ms / P90 906ms · 均滑点 0.42 bps · 表列最新 40 笔',
+  );
+  assert.equal(
+    formatScalpTelemetrySummary({ summary: { ...baseSummary, sent: 0, filled: 0, totalMs: emptyDist(), slippageBps: { ...emptyDist(), mean: null } }, ordersShown: 0, ordersTotal: 0 }),
+    '共 0 笔 · 成交 0 笔 · P50 — / P90 — · 均滑点 —',
+  );
+  assert.equal(
+    formatScalpTelemetrySummary({ summary: { ...baseSummary, sent: 12, filled: 10 }, ordersShown: 12, ordersTotal: 12 }),
+    '共 12 笔 · 成交 10 笔 · P50 734ms / P90 906ms · 均滑点 0.42 bps',
+  );
+  assert.equal(
+    formatScalpTelemetrySummary({ summary: { ...baseSummary, truncated: true }, ordersShown: 40, ordersTotal: 62000 }),
+    '共 62000 笔（汇总取最新 120 笔） · 成交 80 笔 · P50 734ms / P90 906ms · 均滑点 0.42 bps · 表列最新 40 笔',
+  );
+
+  // 全量校正与部分校正、未校正时钟差、空分布
+  assert.deepEqual(
+    formatScalpTelemetryLink({
+      feedAdjustedMs: emptyDist(), feedRawMs: emptyDist(), exchangeQueueMs: emptyDist(),
+      wireAdjustedMs: emptyDist(), wireRawMs: emptyDist(), execPingRttMs: emptyDist(),
+      earliestFeedAt: null, earliestExecAt: null, firstFeedInWindowAt: null, firstExecInWindowAt: null,
+    }),
+    { feed: '—', exec: '—' },
+  );
+  assert.deepEqual(
+    formatScalpTelemetryLink({
+      feedAdjustedMs: dist(500, 15.2, 46.1), feedRawMs: dist(500, 3.2, 34.1),
+      exchangeQueueMs: dist(500, 3.1, 8.4), wireAdjustedMs: dist(500, 12.1, 38.0), wireRawMs: dist(500, 0.1, 26.0),
+      execPingRttMs: dist(239, 5.8, 7.3), earliestFeedAt: 1, earliestExecAt: 1, firstFeedInWindowAt: 1, firstExecInWindowAt: 1,
+    }),
+    {
+      feed: 'P50 15ms / P90 46ms（币安内部 P50 3.1ms / P90 8.4ms · 网络与本机 P50 12ms / P90 38ms） · 500 条',
+      exec: 'P50 5.8ms / P90 7.3ms · 239 次',
+    },
+  );
+  assert.equal(
+    formatScalpTelemetryLink({
+      feedAdjustedMs: dist(480, 15, 40), feedRawMs: dist(500, 3, 28),
+      exchangeQueueMs: dist(0, null, null), wireAdjustedMs: dist(0, null, null), wireRawMs: dist(0, null, null),
+      execPingRttMs: dist(0, null, null), earliestFeedAt: 1, earliestExecAt: null, firstFeedInWindowAt: 1, firstExecInWindowAt: null,
+    }).feed,
+    'P50 15ms / P90 40ms · 已校正 480 / 500 条',
+  );
+  assert.equal(
+    formatScalpTelemetryLink({
+      feedAdjustedMs: dist(0, null, null), feedRawMs: dist(12, -4.2, 12),
+      exchangeQueueMs: dist(12, 2.0, 4.0), wireAdjustedMs: dist(0, null, null), wireRawMs: dist(12, -6.2, 8.0),
+      execPingRttMs: dist(0, null, null), earliestFeedAt: 1, earliestExecAt: null, firstFeedInWindowAt: 1, firstExecInWindowAt: null,
+    }).feed,
+    'P50 -4.2ms / P90 12ms（未校正时钟差）（币安内部 P50 2.0ms / P90 4.0ms · 网络与本机 P50 -6.2ms / P90 8.0ms） · 12 条',
+  );
+
+  // 覆盖起点提示
+  const fmt = ms => `T${ms}`;
+  assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: null, earliestOrderAt: null }, fmt), null);
+  assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 60_000, earliestOrderAt: null }, fmt), null);
+  assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: null }, fmt), '记录始于 T1600000');
+  assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: 1_000_000 + 700_000 }, fmt), '记录始于 T1600000');
+  assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: 1_000_000 + 100_000 }, fmt), '全量记录始于 T1600000（更早仅含升级前保留样本）');
 });

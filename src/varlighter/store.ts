@@ -10,6 +10,21 @@ import { upgradePosition, type ClosedTrade, type LegFees, type Position } from '
 import type { Settings } from './views.ts';
 import type { LivePosition } from './live.ts';
 import { FIRST_LEG_MISSED_NOTE } from './live-summary.ts';
+import {
+  SCALP_LINK_METRICS,
+  SCALP_TELEMETRY_HOUR_MS,
+  SCALP_TELEMETRY_RETENTION_DAYS,
+  createLinkBucket,
+  floorHour,
+  floorMinute,
+  mergeStoredLinkHist,
+  type ScalpLinkBucket,
+  type ScalpLinkMetric,
+  type ScalpLinkResolution,
+  type ScalpOrderSummaryRow,
+  type StoredScalpLinkHistRow,
+  type StoredScalpOrder,
+} from './scalp-telemetry.ts';
 
 export const VARLIGHTER_FILE = 'varlighter.sqlite';
 /** 样本保留天数：约 300 个配对每分钟各一条（两腿都是行情流的配对每 20 秒一条、启用的每 5 秒一条，条数随这类配对的个数变），容量估算见 docs/varlighter.md 第 7 节。 */
@@ -197,6 +212,43 @@ export function openVarLighterStore(file: string) {
     CREATE TABLE IF NOT EXISTS entropy_order_links (cloid TEXT PRIMARY KEY, account_hash TEXT NOT NULL, position_id TEXT NOT NULL, purpose TEXT NOT NULL,
       coin TEXT NOT NULL, assumed_fee_bps REAL, catalog_fee_bps REAL, deployer_fee_scale REAL, growth_mode TEXT, at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS entropy_order_links_at ON entropy_order_links(at);
+    CREATE TABLE IF NOT EXISTS scalp_orders (
+      client_id INTEGER PRIMARY KEY,
+      pair_key TEXT NOT NULL,
+      role TEXT NOT NULL,
+      side TEXT NOT NULL,
+      qty REAL NOT NULL,
+      filled_qty REAL NOT NULL,
+      expected_price REAL NOT NULL,
+      limit_price REAL NOT NULL,
+      avg_price REAL,
+      slippage_bps REAL,
+      lead_move_bps REAL NOT NULL,
+      signal_at INTEGER NOT NULL,
+      sent_at INTEGER NOT NULL,
+      ack_at INTEGER,
+      confirm_at INTEGER NOT NULL,
+      confirm_source TEXT NOT NULL,
+      status TEXT NOT NULL,
+      prep_ms REAL,
+      http_ms REAL,
+      total_ms REAL,
+      submit_transport TEXT,
+      ioc_miss INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS scalp_orders_sent ON scalp_orders(sent_at DESC, client_id DESC);
+    CREATE INDEX IF NOT EXISTS scalp_orders_pair_sent ON scalp_orders(pair_key, sent_at DESC, client_id DESC);
+    CREATE TABLE IF NOT EXISTS scalp_link_hist (
+      res INTEGER NOT NULL,
+      bucket_at INTEGER NOT NULL,
+      metric TEXT NOT NULL,
+      n INTEGER NOT NULL,
+      min_val REAL NOT NULL,
+      max_val REAL NOT NULL,
+      bins TEXT NOT NULL,
+      PRIMARY KEY (res, bucket_at, metric)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS scalp_link_hist_metric ON scalp_link_hist(res, metric, bucket_at);
     CREATE INDEX IF NOT EXISTS events_at ON events(at);`);
     // v0.81.0、v0.82.0 给旧表加的可空列；新版本不再写旧表，但旧库可能还没有这些列（读旧样本时按列名读）。
     db.exec('BEGIN IMMEDIATE');
@@ -324,6 +376,92 @@ export function openVarLighterStore(file: string) {
     WHERE account_hash = ? AND time >= ? AND cloid IS NOT NULL GROUP BY cloid ORDER BY time DESC LIMIT ?`);
   const insertEntropySnapshot = db.prepare('INSERT INTO entropy_fee_snapshots(account_hash, at, user_cross_rate, user_add_rate, referral_discount, staking_discount, hype_price_usd, assumed_fee_bps) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const selectLatestEntropySnapshot = db.prepare('SELECT id, account_hash, at, user_cross_rate, user_add_rate, referral_discount, staking_discount, hype_price_usd, assumed_fee_bps FROM entropy_fee_snapshots WHERE account_hash = ? ORDER BY id DESC LIMIT 1');
+  // 剥头皮全链路下单与链路延时遥测（docs/dexspread.md 第 57 节）：新表，旧版本不读不写。
+  const upsertScalpOrderStmt = db.prepare(`INSERT INTO scalp_orders(
+    client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
+    lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(client_id) DO UPDATE SET
+    pair_key = excluded.pair_key, role = excluded.role, side = excluded.side, qty = excluded.qty, filled_qty = excluded.filled_qty,
+    expected_price = excluded.expected_price, limit_price = excluded.limit_price, avg_price = excluded.avg_price, slippage_bps = excluded.slippage_bps,
+    lead_move_bps = excluded.lead_move_bps, signal_at = excluded.signal_at, sent_at = excluded.sent_at, ack_at = excluded.ack_at,
+    confirm_at = excluded.confirm_at, confirm_source = excluded.confirm_source, status = excluded.status,
+    prep_ms = excluded.prep_ms, http_ms = excluded.http_ms, total_ms = excluded.total_ms, submit_transport = excluded.submit_transport, ioc_miss = excluded.ioc_miss`);
+  const insertIgnoreScalpOrderStmt = db.prepare(`INSERT OR IGNORE INTO scalp_orders(
+    client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
+    lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const selectScalpSummaryAll = db.prepare(`SELECT role, filled_qty, slippage_bps, sent_at, confirm_at, prep_ms, http_ms, total_ms, ioc_miss, status
+    FROM scalp_orders WHERE sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
+  const selectScalpSummaryPair = db.prepare(`SELECT role, filled_qty, slippage_bps, sent_at, confirm_at, prep_ms, http_ms, total_ms, ioc_miss, status
+    FROM scalp_orders WHERE pair_key = ? AND sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
+  const countScalpOrdersAll = db.prepare('SELECT COUNT(*) AS n FROM scalp_orders WHERE sent_at >= ? AND sent_at <= ?');
+  const countScalpOrdersPair = db.prepare('SELECT COUNT(*) AS n FROM scalp_orders WHERE pair_key = ? AND sent_at >= ? AND sent_at <= ?');
+  const selectScalpOrdersAll = db.prepare(`SELECT client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
+    lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
+    FROM scalp_orders WHERE sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
+  const selectScalpOrdersPair = db.prepare(`SELECT client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
+    lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
+    FROM scalp_orders WHERE pair_key = ? AND sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
+  const earliestScalpOrderAll = db.prepare('SELECT MIN(sent_at) AS first FROM scalp_orders');
+  const earliestScalpOrderPair = db.prepare('SELECT MIN(sent_at) AS first FROM scalp_orders WHERE pair_key = ?');
+  const pruneScalpOrdersStmt = db.prepare('DELETE FROM scalp_orders WHERE client_id IN (SELECT client_id FROM scalp_orders WHERE sent_at < ? ORDER BY sent_at LIMIT ?)');
+  const selectLinkHistOne = db.prepare('SELECT res, bucket_at, metric, n, min_val, max_val, bins FROM scalp_link_hist WHERE res = ? AND bucket_at = ? AND metric = ?');
+  const upsertLinkHistStmt = db.prepare(`INSERT INTO scalp_link_hist(res, bucket_at, metric, n, min_val, max_val, bins) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(res, bucket_at, metric) DO UPDATE SET n = excluded.n, min_val = excluded.min_val, max_val = excluded.max_val, bins = excluded.bins`);
+  const selectLinkHistRange = db.prepare('SELECT res, bucket_at, metric, n, min_val, max_val, bins FROM scalp_link_hist WHERE res = ? AND bucket_at >= ? AND bucket_at <= ? ORDER BY bucket_at');
+  const earliestLinkHistMetric = db.prepare('SELECT MIN(bucket_at) AS first FROM scalp_link_hist WHERE res = 60 AND metric = ?');
+  const earliestLinkHistMetricInRange = db.prepare('SELECT MIN(bucket_at) AS first FROM scalp_link_hist WHERE res = 60 AND metric = ? AND bucket_at >= ? AND bucket_at <= ?');
+  const pruneLinkHistBatchStmt = db.prepare('DELETE FROM scalp_link_hist WHERE (res, bucket_at, metric) IN (SELECT res, bucket_at, metric FROM scalp_link_hist WHERE res = ? AND bucket_at < ? ORDER BY bucket_at LIMIT ?)');
+  const scalpOrderParams = (o: StoredScalpOrder) => [
+    o.clientId, o.pairKey, o.role, o.side, o.qty, o.filledQty, o.expectedPrice, o.limitPrice, o.avgPrice, o.slippageBps,
+    o.leadMoveBps, o.signalAt, o.sentAt, o.ackAt, o.confirmAt, o.confirmSource, o.status, o.prepMs, o.httpMs, o.totalMs, o.submitTransport, o.iocMiss ? 1 : 0,
+  ] as const;
+  const mapScalpOrder = (row: Record<string, unknown>): StoredScalpOrder => ({
+    clientId: row.client_id as number,
+    pairKey: row.pair_key as string,
+    role: row.role as StoredScalpOrder['role'],
+    side: row.side === 'sell' ? 'sell' : 'buy',
+    qty: row.qty as number,
+    filledQty: row.filled_qty as number,
+    expectedPrice: row.expected_price as number,
+    limitPrice: row.limit_price as number,
+    avgPrice: nullable(row.avg_price),
+    slippageBps: nullable(row.slippage_bps),
+    leadMoveBps: row.lead_move_bps as number,
+    signalAt: row.signal_at as number,
+    sentAt: row.sent_at as number,
+    ackAt: nullable(row.ack_at),
+    confirmAt: row.confirm_at as number,
+    confirmSource: row.confirm_source as string,
+    status: row.status as string,
+    prepMs: nullable(row.prep_ms),
+    httpMs: nullable(row.http_ms),
+    totalMs: nullable(row.total_ms),
+    submitTransport: (row.submit_transport as string | null) ?? null,
+    iocMiss: row.ioc_miss === 1,
+  });
+  const mapScalpSummaryRow = (row: Record<string, unknown>): ScalpOrderSummaryRow => ({
+    role: row.role as string,
+    filledQty: row.filled_qty as number,
+    slippageBps: nullable(row.slippage_bps),
+    sentAt: row.sent_at as number,
+    confirmAt: row.confirm_at as number,
+    prepMs: nullable(row.prep_ms),
+    httpMs: nullable(row.http_ms),
+    totalMs: nullable(row.total_ms),
+    iocMiss: row.ioc_miss === 1,
+    status: row.status as string,
+  });
+  const mapLinkHistRow = (row: Record<string, unknown>): StoredScalpLinkHistRow => ({
+    res: row.res as ScalpLinkResolution,
+    bucketAt: row.bucket_at as number,
+    metric: row.metric as ScalpLinkMetric,
+    n: row.n as number,
+    minVal: row.min_val as number,
+    maxVal: row.max_val as number,
+    bins: row.bins as string,
+  });
   const mapEntropyFill = (row: Record<string, unknown>): StoredEntropyFill => ({
     accountHash: row.account_hash as string,
     tid: row.tid as number,
@@ -599,6 +737,102 @@ export function openVarLighterStore(file: string) {
     },
     pruneEntropyOrderLinks(now: number): number {
       return Number(pruneEntropyLinks.run(now - 90 * 86_400_000).changes);
+    },
+    upsertScalpOrder(order: StoredScalpOrder): void {
+      upsertScalpOrderStmt.run(...scalpOrderParams(order));
+    },
+    backfillScalpOrders(orders: readonly StoredScalpOrder[]): number {
+      if (!orders.length) return 0;
+      return transaction(() => {
+        let added = 0;
+        for (const order of orders) added += Number(insertIgnoreScalpOrderStmt.run(...scalpOrderParams(order)).changes);
+        return added;
+      });
+    },
+    scalpOrderSummaryRows(from: number, to: number, pairKey: string | null, limit: number): ScalpOrderSummaryRow[] {
+      const rows = pairKey
+        ? selectScalpSummaryPair.all(pairKey, from, to, limit)
+        : selectScalpSummaryAll.all(from, to, limit);
+      return (rows as Record<string, unknown>[]).map(mapScalpSummaryRow);
+    },
+    scalpOrdersCount(from: number, to: number, pairKey: string | null): number {
+      const row = (pairKey ? countScalpOrdersPair.get(pairKey, from, to) : countScalpOrdersAll.get(from, to)) as { n: number };
+      return row.n;
+    },
+    scalpOrdersRecent(from: number, to: number, pairKey: string | null, limit: number): StoredScalpOrder[] {
+      if (limit <= 0) return [];
+      const rows = pairKey
+        ? selectScalpOrdersPair.all(pairKey, from, to, limit)
+        : selectScalpOrdersAll.all(from, to, limit);
+      return (rows as Record<string, unknown>[]).map(mapScalpOrder);
+    },
+    earliestScalpOrderAt(pairKey?: string | null): number | null {
+      const row = (pairKey ? earliestScalpOrderPair.get(pairKey) : earliestScalpOrderAll.get()) as { first: number | null } | undefined;
+      return typeof row?.first === 'number' ? row.first : null;
+    },
+    pruneScalpOrders(now: number, limit: number): number {
+      return Number(pruneScalpOrdersStmt.run(now - SCALP_TELEMETRY_RETENTION_DAYS * 86_400_000, limit).changes);
+    },
+    /** 将已完成的分钟增量单事务累加写入 1 分钟与 1 小时双分辨率直方图表。 */
+    mergeScalpLinkHist(items: readonly { minuteAt: number; metric: ScalpLinkMetric; bucket: ScalpLinkBucket }[]): void {
+      if (!items.length) return;
+      const byHour = new Map<string, { hourAt: number; metric: ScalpLinkMetric; bucket: ScalpLinkBucket }>();
+      const mergeInto = (target: ScalpLinkBucket, src: ScalpLinkBucket) => {
+        if (src.n <= 0) return;
+        target.n += src.n;
+        if (src.min < target.min) target.min = src.min;
+        if (src.max > target.max) target.max = src.max;
+        for (const [idx, cnt] of src.bins) target.bins.set(idx, (target.bins.get(idx) ?? 0) + cnt);
+      };
+      for (const item of items) {
+        if (item.bucket.n <= 0) continue;
+        const hourAt = floorHour(item.minuteAt);
+        const key = `${hourAt}:${item.metric}`;
+        let acc = byHour.get(key);
+        if (!acc) { acc = { hourAt, metric: item.metric, bucket: createLinkBucket() }; byHour.set(key, acc); }
+        mergeInto(acc.bucket, item.bucket);
+      }
+      transaction(() => {
+        const writeOne = (res: ScalpLinkResolution, bucketAt: number, metric: ScalpLinkMetric, delta: ScalpLinkBucket) => {
+          if (delta.n <= 0) return;
+          const prevRaw = selectLinkHistOne.get(res, bucketAt, metric) as Record<string, unknown> | undefined;
+          const merged = mergeStoredLinkHist(res, bucketAt, metric, prevRaw ? mapLinkHistRow(prevRaw) : null, delta);
+          if (merged.n > 0) upsertLinkHistStmt.run(merged.res, merged.bucketAt, merged.metric, merged.n, merged.minVal, merged.maxVal, merged.bins);
+        };
+        for (const item of items) writeOne(60, item.minuteAt, item.metric, item.bucket);
+        for (const item of byHour.values()) writeOne(3600, item.hourAt, item.metric, item.bucket);
+      });
+    },
+    scalpLinkHistRange(res: ScalpLinkResolution, fromBucket: number, toBucketInclusive: number): StoredScalpLinkHistRow[] {
+      return (selectLinkHistRange.all(res, fromBucket, toBucketInclusive) as Record<string, unknown>[]).map(mapLinkHistRow);
+    },
+    earliestScalpLinkAt(): { feed: number | null; exec: number | null } {
+      let feed: number | null = null;
+      let exec: number | null = null;
+      for (const metric of SCALP_LINK_METRICS) {
+        const row = earliestLinkHistMetric.get(metric) as { first: number | null } | undefined;
+        if (typeof row?.first !== 'number') continue;
+        if (metric === 'hl_ping') exec = exec === null ? row.first : Math.min(exec, row.first);
+        else feed = feed === null ? row.first : Math.min(feed, row.first);
+      }
+      return { feed, exec };
+    },
+    earliestScalpLinkInRange(fromMin: number, toMinInclusive: number): { feed: number | null; exec: number | null } {
+      let feed: number | null = null;
+      let exec: number | null = null;
+      for (const metric of SCALP_LINK_METRICS) {
+        const row = earliestLinkHistMetricInRange.get(metric, fromMin, toMinInclusive) as { first: number | null } | undefined;
+        if (typeof row?.first !== 'number') continue;
+        if (metric === 'hl_ping') exec = exec === null ? row.first : Math.min(exec, row.first);
+        else feed = feed === null ? row.first : Math.min(feed, row.first);
+      }
+      return { feed, exec };
+    },
+    pruneScalpLinkHist(now: number, limit = 5_000): number {
+      const cutoff = now - SCALP_TELEMETRY_RETENTION_DAYS * 86_400_000;
+      const minDeleted = Number(pruneLinkHistBatchStmt.run(60, floorMinute(cutoff) - SCALP_TELEMETRY_HOUR_MS, limit).changes);
+      if (minDeleted >= limit) return minDeleted;
+      return minDeleted + Number(pruneLinkHistBatchStmt.run(3600, floorHour(cutoff) - SCALP_TELEMETRY_HOUR_MS, limit - minDeleted).changes);
     },
     /**
      * 首次启动的一次性迁移（已有完成标记时什么都不做，返回 false）：旧持仓与成交换成两腿口径复制到新表，旧参数（settings）

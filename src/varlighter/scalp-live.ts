@@ -245,6 +245,8 @@ export interface ScalpLiveDeps {
     at: number;
   }) => void;
   onEntropyFill?: () => void;
+  /** 单笔交易所实单结算落盘后的旁路遥测回调（含零成交开仓单，flip 仅按整单触发一次）；异常不阻断状态机。 */
+  onOrderRecorded?: (pairKey: string, order: ScalpLiveOrder) => void;
   onConfigChanged?: (next: ScalpLiveConfig) => void;
   onFinished?: (trade: ScalpClosedTrade | null) => void;
 }
@@ -833,119 +835,130 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     position.updatedAt = confirmAt;
     lastOperationAt = confirmAt;
 
-    if (pending.purpose === 'open') {
-      const openRecord = makeOrderRecord('open', pending.qty, filled);
-      pushOrder(position.orders, openRecord);
-      if (filled <= tol) {
-        openMisses = [{ pairKey: position.pairKey, order: openRecord }, ...openMisses].slice(0, SCALP_OPEN_MISS_LIMIT);
-        dirtyKeys.openMisses = true;
-        recordClosed(position, 'not_filled', confirmAt);
+    const canonical = makeOrderRecord(pending.purpose, pending.qty, filled <= tol ? 0 : filled);
+    const emitTelemetry = () => {
+      if (!deps.onOrderRecorded) return;
+      try { deps.onOrderRecorded(position.pairKey, canonical); }
+      catch (error) { log(`varlighter: 剥头皮订单遥测回调失败：${message(error)}`); }
+    };
+
+    const settle = () => {
+      if (pending.purpose === 'open') {
+        const openRecord = makeOrderRecord('open', pending.qty, filled);
+        pushOrder(position.orders, openRecord);
+        if (filled <= tol) {
+          openMisses = [{ pairKey: position.pairKey, order: openRecord }, ...openMisses].slice(0, SCALP_OPEN_MISS_LIMIT);
+          dirtyKeys.openMisses = true;
+          recordClosed(position, 'not_filled', confirmAt);
+          return;
+        }
+        position.state = 'open';
+        position.openedAt = confirmAt;
+        position.qty = filled;
+        position.entryQuote = filled * price;
+        position.feesUsd = totalFee;
+        if (outcome.avgPrice === null) position.estimated = true;
+        position.retryAt = 0;
+        persistActive();
         return;
       }
-      position.state = 'open';
-      position.openedAt = confirmAt;
-      position.qty = filled;
-      position.entryQuote = filled * price;
-      position.feesUsd = totalFee;
-      if (outcome.avgPrice === null) position.estimated = true;
-      position.retryAt = 0;
-      persistActive();
-      return;
-    }
 
-    if (pending.purpose === 'close') {
-      pushOrder(position.orders, makeOrderRecord('close', pending.qty, filled));
-      if (filled > tol) {
+      if (pending.purpose === 'close') {
+        pushOrder(position.orders, makeOrderRecord('close', pending.qty, filled));
+        if (filled > tol) {
+          position.exitQty += filled;
+          position.exitQuote += filled * price;
+          position.feesUsd += totalFee;
+          if (outcome.avgPrice === null) position.estimated = true;
+        }
+        const remaining = remainingOf(position);
+        if (remaining < step - tol) {
+          recordClosed(position, position.closeReason ?? 'close', confirmAt);
+          return;
+        }
+        position.state = 'closing';
+        position.retryAt = confirmAt + SCALP_RETRY_MS;
+        persistActive();
+        return;
+      }
+
+      // flip 4 分支结算：先结清原持仓，再决定是否建新反向持仓
+      const priorRem = pending.priorQty ?? remainingOf(position);
+      if (filled <= tol) {
+        pushOrder(position.orders, makeOrderRecord('flip', pending.qty, 0));
+        position.state = 'open';
+        position.closeReason = null;
+        position.closeSignalAt = null;
+        // IOC 正常没对上：下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）。
+        // 交易所拒单、没有受理（限流、保证金等）或查单得到的零成交仍等 1 秒，不让拒单按下单往返的节奏连发。
+        position.retryAt = outcome.iocMiss === true ? 0 : confirmAt + 1_000;
+        persistActive();
+        return;
+      }
+      if (filled < priorRem - tol) {
+        pushOrder(position.orders, makeOrderRecord('flip', pending.qty, filled));
         position.exitQty += filled;
         position.exitQuote += filled * price;
         position.feesUsd += totalFee;
         if (outcome.avgPrice === null) position.estimated = true;
-      }
-      const remaining = remainingOf(position);
-      if (remaining < step - tol) {
-        recordClosed(position, position.closeReason ?? 'close', confirmAt);
+        position.state = 'open';
+        position.closeReason = null;
+        position.closeSignalAt = null;
+        position.retryAt = 0; // 有成交即已撮合、余量按 IOC 撤销：下一条领先腿行情即可重新判断（见 docs/dexspread.md 第 52 节）
+        persistActive();
         return;
       }
-      position.state = 'closing';
-      position.retryAt = confirmAt + SCALP_RETRY_MS;
-      persistActive();
-      return;
-    }
-
-    // flip 4 分支结算：先结清原持仓，再决定是否建新反向持仓
-    const priorRem = pending.priorQty ?? remainingOf(position);
-    if (filled <= tol) {
-      pushOrder(position.orders, makeOrderRecord('flip', pending.qty, 0));
-      position.state = 'open';
-      position.closeReason = null;
-      position.closeSignalAt = null;
-      // IOC 正常没对上：下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）。
-      // 交易所拒单、没有受理（限流、保证金等）或查单得到的零成交仍等 1 秒，不让拒单按下单往返的节奏连发。
-      position.retryAt = outcome.iocMiss === true ? 0 : confirmAt + 1_000;
-      persistActive();
-      return;
-    }
-    if (filled < priorRem - tol) {
-      pushOrder(position.orders, makeOrderRecord('flip', pending.qty, filled));
-      position.exitQty += filled;
-      position.exitQuote += filled * price;
-      position.feesUsd += totalFee;
+      const closeFill = Math.min(filled, priorRem);
+      const newFill = Math.max(0, filled - closeFill);
+      const closeFee = totalFee * (closeFill / filled);
+      const newFee = totalFee - closeFee;
+      pushOrder(position.orders, makeOrderRecord('flip', closeFill, closeFill));
+      position.exitQty += closeFill;
+      position.exitQuote += closeFill * price;
+      position.feesUsd += closeFee;
       if (outcome.avgPrice === null) position.estimated = true;
-      position.state = 'open';
-      position.closeReason = null;
-      position.closeSignalAt = null;
-      position.retryAt = 0; // 有成交即已撮合、余量按 IOC 撤销：下一条领先腿行情即可重新判断（见 docs/dexspread.md 第 52 节）
-      persistActive();
-      return;
-    }
-    const closeFill = Math.min(filled, priorRem);
-    const newFill = Math.max(0, filled - closeFill);
-    const closeFee = totalFee * (closeFill / filled);
-    const newFee = totalFee - closeFee;
-    pushOrder(position.orders, makeOrderRecord('flip', closeFill, closeFill));
-    position.exitQty += closeFill;
-    position.exitQuote += closeFill * price;
-    position.feesUsd += closeFee;
-    if (outcome.avgPrice === null) position.estimated = true;
-    position.closeReason = 'flip';
+      position.closeReason = 'flip';
 
-    if (newFill <= tol) {
-      recordClosed(position, 'flip', confirmAt);
-      return;
-    }
-    const nextPlan = pending.nextPlan ?? position.plan;
-    const nextPos: ScalpLivePosition = {
-      id: `scalp-${confirmAt}-${++posSeq}`,
-      pairKey: position.pairKey,
-      symbol: position.symbol,
-      leadVenue: position.leadVenue,
-      leadSymbol: position.leadSymbol,
-      leadMarketId: position.leadMarketId,
-      entropySymbol: position.entropySymbol,
-      entropyCode: position.entropyCode,
-      entropyMarketId: position.entropyMarketId,
-      accountHash: position.accountHash,
-      market: position.market,
-      side: pending.nextSide ?? opposite(position.side),
-      state: 'open',
-      openedAt: confirmAt,
-      updatedAt: confirmAt,
-      qty: newFill,
-      entryQuote: newFill * price,
-      exitQty: 0,
-      exitQuote: 0,
-      feesUsd: newFee,
-      estimated: outcome.avgPrice === null,
-      plan: nextPlan,
-      pending: null,
-      tries: 0,
-      retryAt: 0,
-      closeReason: null,
-      closeSignalAt: null,
-      note: '',
-      orders: [makeOrderRecord('flip', pending.nextQty ?? newFill, newFill)],
+      if (newFill <= tol) {
+        recordClosed(position, 'flip', confirmAt);
+        return;
+      }
+      const nextPlan = pending.nextPlan ?? position.plan;
+      const nextPos: ScalpLivePosition = {
+        id: `scalp-${confirmAt}-${++posSeq}`,
+        pairKey: position.pairKey,
+        symbol: position.symbol,
+        leadVenue: position.leadVenue,
+        leadSymbol: position.leadSymbol,
+        leadMarketId: position.leadMarketId,
+        entropySymbol: position.entropySymbol,
+        entropyCode: position.entropyCode,
+        entropyMarketId: position.entropyMarketId,
+        accountHash: position.accountHash,
+        market: position.market,
+        side: pending.nextSide ?? opposite(position.side),
+        state: 'open',
+        openedAt: confirmAt,
+        updatedAt: confirmAt,
+        qty: newFill,
+        entryQuote: newFill * price,
+        exitQty: 0,
+        exitQuote: 0,
+        feesUsd: newFee,
+        estimated: outcome.avgPrice === null,
+        plan: nextPlan,
+        pending: null,
+        tries: 0,
+        retryAt: 0,
+        closeReason: null,
+        closeSignalAt: null,
+        note: '',
+        orders: [makeOrderRecord('flip', pending.nextQty ?? newFill, newFill)],
+      };
+      recordClosed(position, 'flip', confirmAt, nextPos);
     };
-    recordClosed(position, 'flip', confirmAt, nextPos);
+    settle();
+    emitTelemetry();
   }
 
   function sane(outcome: ResolveOutcome, pending: ScalpPendingOrder, market: MarketSpec): ResolveOutcome | { kind: 'unknown'; reason: string } {

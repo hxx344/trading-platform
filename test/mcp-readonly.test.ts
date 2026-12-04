@@ -15,7 +15,7 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
-import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
+import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -108,7 +108,7 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args] of [
-      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'live', trades: 5 }], ['varlighter', { view: 'scalp' }], ['varlighter', { view: 'arb' }], ['varlighter', { view: 'arb', includeCatalog: true }], ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'readiness' }],
+      ['varlighter', {}], ['varlighter', { view: 'live' }], ['varlighter', { view: 'live', trades: 5 }], ['varlighter', { view: 'scalp' }], ['varlighter', { view: 'scalp_telemetry', hours: 24, limit: 20 }], ['varlighter', { view: 'arb' }], ['varlighter', { view: 'arb', includeCatalog: true }], ['varlighter', { view: 'arb', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX' }], ['varlighter', { view: 'readiness' }],
       ['varlighter', { view: 'accounts' }], ['varlighter', { view: 'accounts', trades: 10, funding: 5, points: 20, includeLive: true }],
       ['varlighter', { view: 'samples', symbol: 'rh:AAPL' }], ['varlighter', { view: 'samples', symbol: 'lighter:BTC|entropy:BTC', after: 1000, limit: 25 }], ['varlighter', { view: 'samples', symbol: 'xyz:SKHX|entropy:SKHX', after: 0, limit: 10 }],
       ['varlighter', { view: 'entropy_cost' }], ['varlighter', { view: 'entropy_cost', from: 1000, to: 2000, limit: 10, account: 'entropy_scalp' }],
@@ -148,6 +148,8 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'lead_analyze', symbol: 'nvda', leadSource: 'binance_equity', from: 1000, to: 2000, events: 15, series: 10 });
     await call(recGet, 'varlighter', { view: 'order_bench' });
     await call(recGet, 'varlighter', { view: 'scalp' });
+    await call(recGet, 'varlighter', { view: 'scalp_telemetry' });
+    await call(recGet, 'varlighter', { view: 'scalp_telemetry', hours: 168, limit: 0, symbol: 'binance:NVDAUSDT|entropy:NVDA' });
     await call(recGet, 'varlighter', { view: 'live', trades: 10 });
     await call(recGet, 'varlighter', { view: 'arb' });
     await call(recGet, 'varlighter', { view: 'arb', includeCatalog: true });
@@ -172,6 +174,8 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/lead/analyze?symbol=NVDA&leadSource=binance_equity&from=1000&to=2000&events=15&series=10',
       '/api/varlighter/order-bench',
       '/api/varlighter/scalp',
+      '/api/varlighter/scalp/telemetry?hours=24&limit=40',
+      '/api/varlighter/scalp/telemetry?hours=168&limit=0&symbol=binance%3ANVDAUSDT%7Centropy%3ANVDA',
       '/api/varlighter/live',
       '/api/varlighter/arb',
       '/api/varlighter/arb',
@@ -217,6 +221,19 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'ticks', symbol: 'bad:NVDA|entropy:NVDA' }, /symbol/],
       ['varlighter', { view: 'scalp', trades: 51 }, /trades 须为 0–50/], ['varlighter', { view: 'scalp', symbol: 'rh:AAPL' }, /剥头皮配对键/],
       ['varlighter', { view: 'scalp', symbol: 'lighter:NVDA|entropy:NVDA' }, /剥头皮配对键/],
+      ['varlighter', { view: 'scalp_telemetry', hours: 0 }, /hours 须为 1–336/],
+      ['varlighter', { view: 'scalp_telemetry', hours: 337 }, /hours 须为 1–336/],
+      ['varlighter', { view: 'scalp_telemetry', limit: -1 }, /limit 须为 0–200/],
+      ['varlighter', { view: 'scalp_telemetry', limit: 201 }, /limit 须为 0–200/],
+      ['varlighter', { view: 'scalp_telemetry', symbol: 'lighter:NVDA|entropy:NVDA' }, /剥头皮配对键/],
+      ['varlighter', { view: 'scalp_telemetry', trades: 10 }, /trades 只适用于/],
+      ['varlighter', { view: 'scalp_telemetry', points: 10 }, /points 只适用于/],
+      ['varlighter', { view: 'scalp_telemetry', after: 0 }, /after 只适用于/],
+      ['varlighter', { view: 'scalp_telemetry', from: 1 }, /from 与 to 只适用于/],
+      ['varlighter', { view: 'scalp_telemetry', leg: 'a' }, /leg 只适用于/],
+      ['varlighter', { view: 'scalp_telemetry', account: 'all' }, /account 只适用于/],
+      ['varlighter', { view: 'scalp_telemetry', includeCatalog: true }, /includeCatalog 只适用于/],
+      ['varlighter', { view: 'samples', symbol: 'rh:AAPL', limit: 0 }, /limit 须为 1–1000/],
       ['varlighter', { view: 'readiness', symbol: 'rh:AAPL' }, /symbol 只适用于/],
       ['varlighter', { view: 'symbol', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
       ['varlighter', { view: 'samples', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
@@ -877,6 +894,24 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
   assert.equal('stats' in old, false);
   assert.deepEqual(old.candidates.map(c => c.pairKey), [K1, K2, K4]);
   assert.deepEqual(projectScalpView({ unavailable: '404' }, { trades: 15 }), { unavailable: '404' });
+
+  // view=scalp_telemetry 超 90 KiB 预算时从最旧订单起裁短，保证输出完整合法 JSON 且不触发 100 KiB 截断
+  const bigTelemetry = {
+    now: 2_000, hours: 24, from: 0, to: 2_000, retentionDays: 14, symbol: null, telemetrySince: 0, earliestOrderAt: 100,
+    ordersShown: 200, ordersTotal: 200,
+    summary: { sent: 200, filled: 100, iocMiss: 100, otherZero: 0 },
+    link: {},
+    orders: Array.from({ length: 200 }, (_, i) => ({
+      clientId: 2 ** 45 + 200 - i, pairKey: K1, role: 'open', side: 'buy', qty: 1, filledQty: 0,
+      status: '拒单详情_' + '测'.repeat(200),
+    })),
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(bigTelemetry)) > OUTPUT_MAX_BYTES);
+  const trimmed = projectScalpTelemetryView(bigTelemetry) as { ordersShown: number; ordersTrimmedForSize?: number; orders: unknown[] };
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) <= OUTPUT_MAX_BYTES);
+  assert.equal(trimmed.ordersTrimmedForSize, 200);
+  assert.equal(trimmed.ordersShown, trimmed.orders.length);
+  assert.ok(trimmed.orders.length > 0 && trimmed.orders.length < 200);
 });
 
 test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 与 xyz 配对，非双实时流 arb_history 报错', async () => {
@@ -967,6 +1002,27 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     const live = JSON.parse(liveRes.result!.content[0]!.text) as { tradesTotal: number; marketOmittedInClosedTrades: boolean };
     assert.equal(live.tradesTotal, 0);
     assert.equal(live.marketOmittedInClosedTrades, true);
+
+    // 真实 openVarLighter 引擎下读取 view=scalp_telemetry（含 status 中 URL/IP/地址服务端脱敏）
+    const telStore = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+    try {
+      telStore.upsertScalpOrder({
+        clientId: 2 ** 45 + 99, pairKey: 'binance:NVDAUSDT|entropy:NVDA', role: 'open', side: 'buy',
+        qty: 1, filledQty: 0, expectedPrice: 150, limitPrice: 150.1, avgPrice: null, slippageBps: null,
+        leadMoveBps: 8, signalAt: clock - 1_000, sentAt: clock - 900, ackAt: clock - 100, confirmAt: clock,
+        confirmSource: 'sync', status: `拒单 https://internal.local/x 10.0.0.9 ${ADDRESS}`,
+        prepMs: 3, httpMs: 800, totalMs: 900, submitTransport: 'ws', iocMiss: false,
+      });
+    } finally { telStore.close(); }
+    const telRes = await call(get, 'varlighter', { view: 'scalp_telemetry', hours: 24, limit: 10 });
+    assert.equal(telRes.result?.isError, undefined, telRes.result?.content[0]?.text);
+    const telText = telRes.result!.content[0]!.text;
+    assert.doesNotMatch(telText, /https?:\/\/|10\.0\.0\.9/);
+    assert.ok(!telText.includes(ADDRESS));
+    const tel = JSON.parse(telText) as { hours: number; ordersTotal: number; orders: { clientId: number }[] };
+    assert.equal(tel.hours, 24);
+    assert.equal(tel.ordersTotal, 1);
+    assert.equal(tel.orders[0]?.clientId, 2 ** 45 + 99);
 
     const varRejected = await call(get, 'varlighter', { view: 'arb_history', symbol: 'var:NVDA|rh:NVDA' });
     assert.equal(varRejected.result?.isError, true);

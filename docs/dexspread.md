@@ -2190,3 +2190,45 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - `pnpm check`、`pnpm build:web`；`test/dex-low-latency-ws.test.ts`（禁用扩展握手、101 尾随帧、拆包/黏包、分片与交错 Ping/Pong、发送掩码、错误扩展/RSV/Accept 拒绝、超时与连接被拒单次 `onclose`、TLS 证书拒绝与代理回退）、`test/dex-binance-scalp-feed.test.ts`（3 路按 `u` 去重、慢路保活不误断、DNS 分片、单路断开不断分段、`setActivePairs` 按实盘/持仓启停与空档 `noMerge`）、`test/dex-feed-latency.test.ts`（`E−T`、`本机−E` 拆分、去重慢包不入窗、待机不探测时钟）、`test/dex-scalp-live.test.ts`、`test/mcp-readonly.test.ts`、`web/test/varlighter-scalp-form.test.mjs`。
 - 浏览器验收与独立只读审查记录见 [frontend.md](frontend.md) 末尾与 [reviews/2026-12-04-dexspread-binance-ws-racing.md](reviews/2026-12-04-dexspread-binance-ws-racing.md)。
 - 真实服务器上新字段表现待实测，登记在 [live-results.md](live-results.md)。
+
+## 57. 剥头皮全链路下单与链路延时按时间范围查询（v0.172.0，R3，回滚版本 v0.171.1）
+
+起因：剥头皮页（`#/varlighter/scalp`）「全链路下单延时与滑点遥测」面板原有订单汇总仅从 2 秒轮询返回的最近 50 笔平仓成交与在途持仓在前端拼凑（无时间筛选、缺零成交开仓单，后端 `scalpLiveHistory` 也只留 200 笔），且链路延时固定为 Binance 近 5 分钟与 Hyperliquid 近 1 小时，无法按最近几小时或最近几天回看下单延时、逆向滑点与链路表现。本节定为 R3：新增模块状态库 `varlighter.sqlite` 两张遥测表（只加不改既有表与 `user_version`）、在 `scalp-live.ts` 结算路径挂载旁路回调并扩展只读令牌白名单。
+
+### 57.1 用户可见行为
+
+- `#/varlighter/scalp`「全链路下单延时与滑点遥测」面板新增 6 档时间范围切换（`1 小时 / 6 小时 / 1 天 / 3 天 / 7 天 / 14 天`，默认 `1 天`）：面板头部汇总、顶部「累计绩效与下单延时」指标卡脚注、链路延时说明行与明细表均随所选窗口联动。
+- 订单统计覆盖所选窗口内全部已结算实单（开仓、反手、平仓与零成交开仓单；反手 `flip` 同一 `clientId` 按 1 笔真实委托记账），表列最新 40 笔，汇总最多扫描 50,000 笔（超出时仍给出全量总笔数并明确标注截断）。
+- 持久化遥测启用时刻晚于所选窗口起点超过 5 分钟时，工具栏诚实提示「记录始于 …」或「全量记录始于 …（更早仅含升级前保留样本）」，顶部指标卡同步附「（部分覆盖）」标记。
+- 旧版服务端不支持新端点（返回 404）时，前端自动停询并降级回原有内存近期遥测（`近 5 分钟 / 近 1 小时`）。`GET /api/varlighter/scalp` 既有 2 秒响应体与 `stats` 口径保持完全向后兼容。
+
+### 57.2 存储与双分辨率直方图（[scalp-telemetry.ts](../src/varlighter/scalp-telemetry.ts) / [store.ts](../src/varlighter/store.ts) / [engine.ts](../src/varlighter/engine.ts)）
+
+- **订单遥测表 `scalp_orders`**：以 `client_id` 为主键（建 `(sent_at DESC, client_id DESC)` 与 `(pair_key, sent_at DESC, client_id DESC)` 索引），保留 14 天，不落盘 `quotes`/`path` 大字段。
+  - `scalp-live.ts` 的 `applyOutcome` 在完成 `persistActive()` / `recordClosed()` 后，对每笔实单（含零成交开仓单，flip 四分支均只记 1 笔整单）经旁路回调 `onOrderRecorded` 写入 `scalp_orders` 并递增 `scalpTelemetryEpoch` 立即失效查询缓存；写盘失败仅暂存有界重试队列（上限 64 条，空闲时补写，单调时钟限频 60s 记日志），绝不抛入或阻断实盘状态机。
+  - 引擎启动后从既有的 `scalpLiveActive`、`scalpLiveHistory`（跨仓同 `clientId` 的 flip 拆单按委托量与成交量合并）与 `scalpLiveOpenMisses` 做一次性幂等回填（`INSERT OR IGNORE`，不覆盖已落盘的规范实单），并写入可选 `state` 键 `scalpTelemetrySince` 标识全量持久化起点。
+  - 未知订单用途清洗保留短字符串，统计时归入 `unknownRole` 不污染 `byRole.open`；滑点均值与分位仅计 `filledQty > 0` 的成交单，恒满足 `filled + iocMiss + otherZero === sent`。
+- **双分辨率链路延时直方图表 `scalp_link_hist`**：主键 `(res, bucket_at, metric) WITHOUT ROWID` 与索引 `(res, metric, bucket_at)`，同时维护 1 分钟（`res = 60`）与 1 小时（`res = 3600`）两层稀疏直方图（固定 238 条边界 / 239 桶，覆盖负时钟差至 `600s+`，单点常量钳位到精确 `[min, max]` 零误差，损坏 JSON 读时安全跳过）。
+  - 指标共 6 项：`feed_adj`（采样时刻即叠加缓存的 `bestClockOffset`）、`feed_raw`、`feed_queue`（`E−T`）、`feed_wire_adj`、`feed_wire_raw`、`hl_ping`（仅挂载于剥头皮专用 `scalpExecStream`）。
+  - 采集回调（`binance-scalp-feed.ts` 的 `onLagSample` 位于 `u` 去重之后、`entropy-exec.ts` 的 `onPingRtt`）只向内存 `PendingLinkHist`（上限 10 分钟防写盘故障无界增长）做 O(1) 桶计数；后台 1 秒循环在到期且 `!scalpTrader?.isBusy()` 时才推进下一次落盘时刻并将已完成分钟以单事务增量叠加（read-merge-upsert）同时写入 1 分钟与 1 小时行；停服 `loop` `finally` 与 `close()` 在关库前刷出当前未结束分钟，重启前后零重复计数。
+  - 跨多小时/多天查询按互斥三段 `[fromMin, firstFullHour)`（`res=60`）+ `[firstFullHour, lastFullHour)`（`res=3600`）+ `[lastFullHour, toMin]`（`res=60`）拼接并叠加内存 `pending`；窗口内最早样本时刻 `firstFeedInWindowAt` / `firstExecInWindowAt` 独立经 `res=60` 索引按分钟查询，避免命中整点桶被截断到整点。
+- **滚动清理**：在每小时 `pruneSamples` 中按 `PRUNE_BATCH` 分批删除超过 14 天的 `scalp_orders` 与 `scalp_link_hist`（后者留 1 小时边界余量），批间让出事件循环，删除后递增 `scalpTelemetryEpoch`。
+
+### 57.3 接口、缓存与只读通路（[host.ts](../src/dex/host.ts) / [read-token.ts](../src/read-token.ts) / [tools/mcp/readonly.ts](../tools/mcp/readonly.ts)）
+
+- 新增只读端点 `GET /api/varlighter/scalp/telemetry`：仅接受 `hours`（`1–336` 默认 `24`）、`limit`（`0–200` 默认 `40`，`0` 只看汇总）与可选 `symbol`（剥头皮配对键），非法或未知参数一律回 `400 invalid_params`；全程纯读本地库与内存增量，不触发任何外网请求或 WS 建连。
+- 按 `${hours}:${limit}:${symbol}` 缓存 10 秒（上限 24 项，防御时钟回拨），新单落盘、补写成功与清理完成后立即失效。
+- `src/read-token.ts` 白名单新增 `/api/varlighter/scalp/telemetry`（`portfolio` 范围，仅 `hours`/`limit`/`symbol`），`orders[].status` 经 `read-redact.ts` 诊断脱敏；MCP `varlighter` 新增 `view="scalp_telemetry"`（支持 `hours` `1–336`、`limit` `0–200`、可选 `symbol`，并在 90 KiB 预算内自动裁短最旧订单并标 `ordersTrimmedForSize`）。
+
+### 57.4 影响面、失败表现、回滚与不做
+
+- **影响面**：限于 DEX 价差服务（`src/varlighter/*`、`src/dex/host.ts`）、只读令牌白名单、只读 MCP 与前端剥头皮页签；执行面不导入 `src/varlighter/**`。
+- **失败时**：订单遥测写盘失败入有界重试队列、链路直方图落盘失败留在有界 `PendingLinkHist`（上限 10 分钟）、启动回填失败仅限频记日志，均不影响下单/平仓/反手状态机与行情流。
+- **回滚**：`sudo bash install.sh --version v0.171.1`，无需修改配置或数据。两张新表均为 `CREATE TABLE IF NOT EXISTS`，未修改任何既有表结构或 `PRAGMA user_version`（保持 0），`scalpTelemetrySince` 为可选 `state` 键，旧版本完全忽略。
+- **不做**：不改 `GET /api/varlighter/scalp` 既有 2 秒响应体与 `stats`；不为「最近剥头皮成交」或「分标的累计绩效汇总」加时间筛选；不按标的拆分链路直方图；不在 `scalp_orders` 存 `quotes`/`path` 或跨 14 天扫 `entropy_fills` 补撮合时刻。
+
+### 57.5 验证与审查
+
+- `pnpm check`、`pnpm build:web`、`node --test` 覆盖 `test/dex-scalp-telemetry.test.ts`（双分辨率直方图精度/负值/常量/损坏 JSON、分钟+整点无重无漏、非整点跨整点分钟级 `firstFeedInWindowAt` 回归、flip 全分支与 `close` 单次实单回调、回调/写盘/回填失败隔离、引擎缓存与时钟回拨失效、停服刷盘、14 天清理、参数校验、零外网请求与 `user_version === 0`）、`web/test/varlighter-scalp-form.test.mjs`、`test/read-token.test.ts`、`test/mcp-readonly.test.ts`（含 `limit=0`、90 KiB 裁剪、互斥参数与真实引擎脱敏）、`test/dex-feed-latency.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp-stats.test.ts`、`test/dex-binance-scalp-feed.test.ts`、`test/architecture.test.ts`。
+- 浏览器双视口验收见 [frontend.md](frontend.md) 末尾；三轮 R3 独立只读审查记录见 [reviews/2026-12-04-dexspread-scalp-telemetry-range.md](reviews/2026-12-04-dexspread-scalp-telemetry-range.md)。
+- 真实服务器上 14 天库体积、长周期查询耗时与升级首日部分覆盖提示表现待实测，登记在 [live-results.md](live-results.md)。

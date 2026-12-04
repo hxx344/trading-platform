@@ -88,6 +88,14 @@ export interface BinanceScalpFeedStatus {
   lag: BinanceScalpFeedLag;
 }
 
+export interface ScalpLeadLagSample {
+  at: number;
+  rawMs: number | null;
+  queueMs: number | null;
+  wireRawMs: number | null;
+  clockOffsetMs: number | null;
+}
+
 export interface BinanceScalpFeedOptions {
   fetchImpl: FetchLike;
   connect: ScalpFeedConnect;
@@ -98,6 +106,7 @@ export interface BinanceScalpFeedOptions {
   stopSignal: AbortSignal;
   onTick?: (pairKey: string, binanceSymbol: string, top: TimedTopQuote, nowMs: number) => void;
   onTargetsChanged?: (targets: readonly ScalpTarget[]) => void;
+  onLagSample?: (sample: ScalpLeadLagSample) => void;
   log?: (line: string) => void;
   exchangeInfoUrl?: string;
   wsUrl?: string;
@@ -212,7 +221,7 @@ export function matchBinanceUsEquityCatalog(
 }
 
 export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
-  const { fetchImpl, connect, now, stopSignal, onTick, onTargetsChanged, log = () => {} } = options;
+  const { fetchImpl, connect, now, stopSignal, onTick, onTargetsChanged, onLagSample, log = () => {} } = options;
   const monoNow = options.monoNow ?? now;
   const exchangeInfoUrl = options.exchangeInfoUrl ?? BINANCE_FAPI_EXCHANGE_INFO;
   const wsUrl = options.wsUrl ?? BINANCE_FSTREAM_WS;
@@ -268,6 +277,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   const exchangeQueueWindow = createLatencyWindow(SCALP_LEAD_LAG_WINDOW_MS, LAG_SAMPLES);
   const wireLagWindow = createLatencyWindow(SCALP_LEAD_LAG_WINDOW_MS, LAG_SAMPLES);
   const clockProbes: { offsetMs: number; rttMs: number; at: number }[] = [];
+  let bestClockOffset: number | null = null;
   let clockError: string | null = null;
   let clockInFlight = false;
   let lastClockProbeMono = -Infinity;
@@ -504,17 +514,28 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const tMatch = positive(data.T);
       const tEvent = positive(data.E);
       const exchangeAt = tMatch ?? tEvent;
+      let rawLag: number | null = null;
+      let queueLag: number | null = null;
+      let wireLag: number | null = null;
       if (exchangeAt !== null && Math.abs(at - exchangeAt) <= LAG_MAX_ABS_MS) {
-        lagWindow.add(mono, at - exchangeAt);
+        rawLag = at - exchangeAt;
+        lagWindow.add(mono, rawLag);
       }
       if (tMatch !== null && tEvent !== null) {
         const queueMs = tEvent - tMatch;
         if (queueMs >= -1_000 && queueMs <= LAG_MAX_ABS_MS) {
+          queueLag = queueMs;
           exchangeQueueWindow.add(mono, queueMs);
         }
       }
       if (tEvent !== null && Math.abs(at - tEvent) <= LAG_MAX_ABS_MS) {
-        wireLagWindow.add(mono, at - tEvent);
+        wireLag = at - tEvent;
+        wireLagWindow.add(mono, wireLag);
+      }
+      if (onLagSample && (rawLag !== null || queueLag !== null || wireLag !== null)) {
+        try {
+          onLagSample({ at, rawMs: rawLag, queueMs: queueLag, wireRawMs: wireLag, clockOffsetMs: bestClockOffset });
+        } catch { /* 观测回调绝不抛进行情热路径 */ }
       }
 
       ensureSegmentOpen(sym, at);
@@ -619,6 +640,9 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (serverTime === null || !(rttMs >= 0)) throw new Error('应答没有 serverTime');
       clockProbes.push({ offsetMs: serverTime - (sentAt + rttMs / 2), rttMs, at: now() });
       while (clockProbes.length > CLOCK_KEEP) clockProbes.shift();
+      let bestProbe: { offsetMs: number; rttMs: number } | null = null;
+      for (const probe of clockProbes) if (bestProbe === null || probe.rttMs < bestProbe.rttMs) bestProbe = probe;
+      bestClockOffset = bestProbe ? bestProbe.offsetMs : null;
       clockError = null;
     } catch (error) {
       if (!closed && !stopSignal.aborted) clockError = `Binance 时间探测失败：${cleanText(error)}`;

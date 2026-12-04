@@ -12,6 +12,7 @@ import { readFailure } from '../live-resource.ts';
 import type { ScalpExit, ScalpLiveConfig, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { ScalpLiveView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
+import { ScalpProfitPanel } from './ScalpProfitPanel.tsx';
 import { entropyAccountModeBadge } from './varlighter-order-bench-form.ts';
 import {
   IDENTITY_LABELS, SCALP_EXIT_OPTIONS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, bps, holdText, price, signedUsd, tone, usd, varLighterHref, venueShort,
@@ -356,6 +357,8 @@ export function VarLighterScalp({
             : `${data.totals.trades} 笔 · 胜率 ${winRate} · 近 ${rangeLabel} P50 ${telemetryLoading ? '读取中…' : '—'}`}
       />
     </section>
+
+    <ScalpProfitPanel liveData={data} onExpired={onExpired} />
 
     <section className="panel" aria-label="全局开关与风控限额">
       <div className="panel-heading">

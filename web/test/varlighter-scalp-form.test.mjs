@@ -16,28 +16,45 @@ import {
   SCALP_TELEMETRY_MAX_HOURS as SERVER_TEL_MAX_HOURS,
 } from '../../src/varlighter/scalp-telemetry.ts';
 import {
+  SCALP_PROFIT_DEFAULT_HOURS as SERVER_PROFIT_DEFAULT_HOURS,
+  SCALP_PROFIT_DEFAULT_POINTS as SERVER_PROFIT_DEFAULT_POINTS,
+} from '../../src/varlighter/scalp-profit.ts';
+import { bandPath } from '../src/svg-plot-geometry.ts';
+import {
   DEFAULT_SCALP_LIVE_LIMITS,
+  DEFAULT_SCALP_PROFIT_HOURS,
   DEFAULT_SCALP_TELEMETRY_HOURS,
   SCALP_LIVE_LIMIT_RANGES,
   SCALP_LIVE_PAIR_RANGES,
   SCALP_PRESETS,
+  SCALP_PROFIT_POINTS,
+  SCALP_PROFIT_RANGES,
   SCALP_TELEMETRY_RANGES,
   SCALP_TELEMETRY_TABLE_LIMIT,
   SCALP_EXIT_SHORT,
   applyPresetToPairForm,
+  buildLegacyScalpProfitView,
+  buildScalpProfitPlotModel,
   detectMatchingPresetId,
   findDuplicateEntropyContracts,
   formatScalpCandidateFee,
   formatScalpFeeBps,
   formatScalpFeeModelNote,
+  formatScalpProfitFactor,
   formatScalpTelemetryLink,
   formatScalpTelemetrySummary,
   formatScalpTodayFoot,
+  mergeScalpProfitPairs,
   mergeServerIntoDraft,
   orphanScalpPairs,
   parseScalpConfigForm,
+  parseScalpProfitView,
   parseScalpTelemetryView,
   recommendedScalpPresetId,
+  scalpProfitCoverageNote,
+  scalpProfitRangeLabel,
+  scalpProfitTickDigits,
+  scalpProfitUrl,
   sameScalpConfigForm,
   scalpConfigToForm,
   scalpEnableConfirmText,
@@ -465,4 +482,139 @@ test('130% 返佣口径展示：负费率格式化、候选拆分、自返+推�
     formatScalpTodayFoot({ config: { limits: { dailyLossUsd: 20 } }, skipStats: { total: 0 } }, fmtUsd, fmtSigned),
     '日亏上限 $20 · 今日跳过 0 次',
   );
+});
+
+test('剥头皮盈利曲线纯函数：常量一致、单笔锚点、404 降级曲线、覆盖提示与阶梯面积路径', () => {
+  assert.equal(DEFAULT_SCALP_PROFIT_HOURS, SERVER_PROFIT_DEFAULT_HOURS);
+  assert.equal(SCALP_PROFIT_POINTS, SERVER_PROFIT_DEFAULT_POINTS);
+  assert.deepEqual(SCALP_PROFIT_RANGES.map(r => r.hours), [24, 72, 168, 336, 720, 0]);
+  assert.equal(scalpProfitRangeLabel(0), '全部');
+  assert.equal(scalpProfitRangeLabel(168), '7 天');
+  assert.equal(scalpProfitRangeLabel(720), '30 天');
+  assert.equal(scalpProfitRangeLabel(48), '2 天');
+  assert.equal(scalpProfitUrl(168, null), '/api/varlighter/scalp/profit?hours=168&points=300');
+  assert.equal(
+    scalpProfitUrl(0, 'binance:NVDAUSDT|entropy:NVDA', 200),
+    '/api/varlighter/scalp/profit?hours=0&points=200&symbol=binance%3ANVDAUSDT%7Centropy%3ANVDA',
+  );
+
+  assert.throws(() => parseScalpProfitView(null), /应答格式不对/);
+  assert.throws(() => parseScalpProfitView({ hours: 168, points: [] }), /应答格式不对/);
+  const validView = {
+    now: 2_000, hours: 168, from: 1_000, to: 2_000, retentionDays: 90, symbol: null,
+    tradesSince: 1_000, earliestTradeAt: 1_500, tradesTotal: 1, pointsShown: 1, downsampled: false,
+    availablePairs: ['binance:SNDKUSDT|entropy:SNDK'],
+    summary: {
+      trades: 1, wins: 1, losses: 0, flat: 0, winRate: 1, grossUsd: 1, feesUsd: -0.02, grossFeesUsd: 0.08,
+      rebateUsd: 0.1, netBeforeRebateUsd: 0.92, netUsd: 1.02, avgNetUsd: 1.02, avgNetBps: 20, avgNetBeforeRebateBps: 18,
+      grossProfitUsd: 1.02, grossLossUsd: 0, profitFactor: null, maxDrawdownUsd: 0, maxDrawdownBeforeRebateUsd: 0,
+      bestTradeUsd: 1.02, worstTradeUsd: 1.02, bestTradeBps: 20, worstTradeBps: 20, withoutTop5Usd: 0,
+      medianHoldMs: 10_000, notionalUsd: 500, truncated: false, byReason: {},
+    },
+    points: [{
+      t: 1_500_000, cumTrades: 1, count: 1, cumNetUsd: 1.02, cumNetBeforeRebateUsd: 0.92, cumGrossUsd: 1, cumRebateUsd: 0.1,
+      drawdownNetUsd: 0, drawdownBeforeRebateUsd: 0, deltaNetUsd: 1.02, deltaNetBeforeRebateUsd: 0.92,
+      pairKey: 'binance:SNDKUSDT|entropy:SNDK', side: 'buy', reason: 'flip', netBps: 20, estimated: false,
+    }],
+  };
+  assert.equal(parseScalpProfitView(validView).hours, 168);
+
+  // 空点列返回 null；单笔成交自动补 $0 锚点，确保可绘制阶梯图
+  assert.equal(buildScalpProfitPlotModel([], 0, false), null);
+  const singlePlot = buildScalpProfitPlotModel(validView.points, 1_000_000, false);
+  assert.ok(singlePlot);
+  assert.equal(singlePlot.rows.length, 2);
+  assert.equal(singlePlot.rows[0].isAnchor, true);
+  assert.equal(singlePlot.rows[0].cumNetUsd, 0);
+  assert.ok(singlePlot.rows[0].time < singlePlot.rows[1].time);
+  assert.equal(singlePlot.ddDomain[1], 0, '零回撤时回撤子图顶部锚在 0');
+
+  // 压缩步进标记（cumTrades 跳变 > count）与叠加毛盈亏扩展纵轴
+  const compressedPlot = buildScalpProfitPlotModel([
+    validView.points[0],
+    {
+      ...validView.points[0], t: 2_500_000, cumTrades: 12, count: 1,
+      cumNetUsd: 3.5, cumNetBeforeRebateUsd: 2.1, cumGrossUsd: 8.4, cumRebateUsd: 1.4,
+      drawdownNetUsd: -0.6, drawdownBeforeRebateUsd: -1.1, deltaNetUsd: 0.3, deltaNetBeforeRebateUsd: 0.2,
+    },
+  ], 1_000_000, true);
+  assert.ok(compressedPlot);
+  assert.equal(compressedPlot.rows[2].isCompressedStep, true);
+  assert.equal(compressedPlot.rows[2].stepTrades, 11);
+  assert.ok(compressedPlot.yDomain[1] >= 8.4, '勾选叠加毛盈亏后纵轴须覆盖毛盈亏峰值');
+
+  // hours=0（from===first.t）、全平（yMin=yMax=0）、全亏、同刻多笔非压缩点边界
+  const allWindowPlot = buildScalpProfitPlotModel(validView.points, validView.points[0].t, false);
+  assert.ok(allWindowPlot && allWindowPlot.rows[0].isAnchor && allWindowPlot.rows[0].time < allWindowPlot.rows[1].time);
+  const flatPlot = buildScalpProfitPlotModel([{ ...validView.points[0], cumNetUsd: 0, cumNetBeforeRebateUsd: 0, cumGrossUsd: 0, cumRebateUsd: 0 }], 0, false);
+  assert.ok(flatPlot && flatPlot.yDomain[0] < 0 && flatPlot.yDomain[1] > 0);
+  const sameMsNonCompressed = buildScalpProfitPlotModel([
+    validView.points[0],
+    { ...validView.points[0], t: 1_900_000, cumTrades: 3, count: 2, cumNetUsd: -1.5, cumNetBeforeRebateUsd: -1.8, drawdownNetUsd: -2.52, drawdownBeforeRebateUsd: -2.72 },
+  ], 0, false);
+  assert.ok(sameMsNonCompressed);
+  assert.equal(sameMsNonCompressed.rows[2].isCompressedStep, false, '同刻 2 笔合并时 stepTrades===count 不应误判压缩节点');
+  assert.ok(sameMsNonCompressed.ddDomain[0] <= -2.72 && sameMsNonCompressed.ddDomain[1] === 0);
+
+  // 404 旧版服务降级退化曲线（按窗口和配对过滤，并真实触发同毫秒合并与残缺返佣互补守恒）
+  const sameMs = 99 * 3_600_000;
+  const legacyLive = {
+    now: 100 * 3_600_000,
+    byPair: [{ pairKey: 'binance:SNDKUSDT|entropy:SNDK' }],
+    trades: [
+      { id: 'l4', pairKey: 'binance:SNDKUSDT|entropy:SNDK', symbol: 'SNDK', leadVenue: 'binance', entropySymbol: 'io:SNDK', side: 'buy', openedAt: sameMs - 5000, closedAt: sameMs, qty: 8, entryPrice: 60, exitPrice: 60.2, notionalUsd: 480, grossUsd: 1.6, feesUsd: -0.02, grossFeesUsd: 0.08, rebateUsd: 0.1, netBeforeRebateUsd: 1.52, netUsd: 1.62, netBps: 33.7, reason: 'flip', estimated: false, orders: [] },
+      { id: 'l3', pairKey: 'binance:SNDKUSDT|entropy:SNDK', symbol: 'SNDK', leadVenue: 'binance', entropySymbol: 'io:SNDK', side: 'sell', openedAt: sameMs - 4000, closedAt: sameMs, qty: 8, entryPrice: 60.2, exitPrice: 60.35, notionalUsd: 480, grossUsd: -1.2, feesUsd: 0.02, rebateUsd: 0.08, netUsd: -1.22, netBps: -25.4, reason: 'toString', estimated: false, orders: [] },
+      { id: 'l2', pairKey: 'binance:SNDKUSDT|entropy:SNDK', symbol: 'SNDK', leadVenue: 'binance', entropySymbol: 'io:SNDK', side: 'sell', openedAt: 98 * 3_600_000 - 5000, closedAt: 98 * 3_600_000, qty: 8, entryPrice: 60, exitPrice: 60.1, notionalUsd: 480, grossUsd: -0.8, feesUsd: 0.04, netUsd: -0.84, netBps: -17.5, reason: 'reverse', estimated: false, orders: [] },
+      { id: 'l1', pairKey: 'binance:NVDAUSDT|entropy:NVDA', symbol: 'NVDA', leadVenue: 'binance', entropySymbol: 'io:NVDA', side: 'buy', openedAt: 10 * 3_600_000 - 5000, closedAt: 10 * 3_600_000, qty: 2, entryPrice: 140, exitPrice: 141, notionalUsd: 280, grossUsd: 2, feesUsd: 0.02, netUsd: 1.98, netBps: 70, reason: 'trail', estimated: false, orders: [] },
+    ],
+  };
+  const legacy24h = buildLegacyScalpProfitView(legacyLive, 24, null);
+  assert.equal(legacy24h.summary.trades, 3, '24h 窗口过滤掉 90h 前旧成交');
+  assert.equal(legacy24h.points.length, 2, 'l3 与 l4 同毫秒合并为 1 个点');
+  assert.equal(legacy24h.points[1].count, 2);
+  assert.equal(legacy24h.points[1].pairKey, undefined, '同毫秒合并点应清除单笔 pairKey');
+  assert.equal(legacy24h.points[1].reason, undefined);
+  assert.ok(Math.abs(legacy24h.summary.maxDrawdownUsd - 2.06) < 1e-9, 'l2(-0.84) 后同刻 l3(-1.22) 触及最深回撤 2.06');
+  assert.ok(Math.abs(legacy24h.points[1].drawdownNetUsd - (-2.06)) < 1e-9, '同刻合并点保留刻内最深回撤');
+  assert.ok(Math.abs(legacy24h.summary.netUsd - (-0.84 - 1.22 + 1.62)) < 1e-9);
+  assert.ok(Math.abs((legacy24h.summary.grossFeesUsd - legacy24h.summary.rebateUsd) - legacy24h.summary.feesUsd) < 1e-9, '残缺返佣项互补守恒');
+  assert.equal(legacy24h.summary.byReason.toString?.trades, 1, '原型同名 reason 键安全计数');
+  const legacyNvda = buildLegacyScalpProfitView(legacyLive, 0, 'binance:NVDAUSDT|entropy:NVDA');
+  assert.equal(legacyNvda.summary.trades, 1);
+
+  // 覆盖提示与指标格式化
+  const fmt = ms => `T${ms}`;
+  assert.equal(scalpProfitCoverageNote({ hours: 168, from: 1_000_000, tradesSince: 1_000_000 + 60_000, earliestTradeAt: null, tradesTotal: 0, symbol: null }, 0, fmt), null);
+  assert.equal(scalpProfitCoverageNote({ hours: 168, from: 1_000_000, tradesSince: 1_000_000 + 600_000, earliestTradeAt: 1_000_000 + 100_000, tradesTotal: 5, symbol: null }, 5, fmt), '全量逐笔记录始于 T1600000（更早仅含升级前保留样本）');
+  assert.equal(scalpProfitCoverageNote({ hours: 0, from: 1_000_000, tradesSince: 2_000_000, earliestTradeAt: 2_100_000, tradesTotal: 10, symbol: null }, 50, fmt), '全量逐笔记录始于 T2000000（更早仅含升级前保留样本）');
+
+  assert.equal(formatScalpProfitFactor({ trades: 0, profitFactor: null, grossProfitUsd: 0, grossLossUsd: 0 }), '—');
+  assert.equal(formatScalpProfitFactor({ trades: 3, profitFactor: null, grossProfitUsd: 5, grossLossUsd: 0 }), '∞');
+  assert.equal(formatScalpProfitFactor({ trades: 3, profitFactor: 1.856, grossProfitUsd: 5, grossLossUsd: 2.69 }), '1.86');
+  assert.equal(scalpProfitTickDigits(20), 0);
+  assert.equal(scalpProfitTickDigits(2), 1);
+  assert.equal(scalpProfitTickDigits(0.25), 2);
+  assert.deepEqual(
+    mergeScalpProfitPairs(
+      ['binance:SNDKUSDT|entropy:SNDK', 'rh:SNDK|entropy:SNDK'],
+      [{ pairKey: 'binance:NVDAUSDT|entropy:NVDA' }, { pairKey: 'lighter:NVDA|entropy:NVDA' }],
+      [{ pairKey: 'binance:AAPLUSDT|entropy:AAPL', config: { enabled: true } }],
+      '',
+    ),
+    ['binance:SNDKUSDT|entropy:SNDK', 'binance:NVDAUSDT|entropy:NVDA', 'binance:AAPLUSDT|entropy:AAPL'],
+  );
+
+  // bandPath(step=true) 全边界：纯负值、跨零轴正负交替、null 断点两段闭合、单点、变量 lower 键逆向阶梯与 step=false 回归
+  const stepArea = bandPath([{ time: 0, v: 0 }, { time: 10, v: -2 }, { time: 20, v: -1 }], 'v', 0, t => t, v => -v * 10, true);
+  assert.equal(stepArea, 'M0.0,0.0H10.0V20.0H20.0V10.0L20.0,0.0V0.0H10.0V0.0H0.0Z');
+  const crossZero = bandPath([{ time: 0, v: 2 }, { time: 10, v: -2 }, { time: 20, v: 1 }], 'v', 0, t => t, v => 50 - v * 10, true);
+  assert.equal(crossZero, 'M0.0,30.0H10.0V70.0H20.0V40.0L20.0,50.0V50.0H10.0V50.0H0.0Z');
+  const withNull = bandPath([{ time: 0, v: 1 }, { time: 10, v: 2 }, { time: 20, v: null }, { time: 30, v: 3 }, { time: 40, v: 1 }], 'v', 0, t => t, v => 50 - v * 10, true);
+  assert.equal(withNull.split('Z').length - 1, 2, 'null 断点应分成两个独立闭合多边形');
+  const singlePt = bandPath([{ time: 5, v: 2 }], 'v', 0, t => t, v => 50 - v * 10, true);
+  assert.equal(singlePt, 'M5.0,30.0L5.0,50.0Z');
+  const varLower = bandPath([{ time: 0, hi: 4, lo: 1 }, { time: 10, hi: 6, lo: 2 }], 'hi', 'lo', t => t, v => 100 - v * 10, true);
+  assert.equal(varLower, 'M0.0,60.0H10.0V40.0L10.0,80.0V90.0H0.0Z');
+  const linearReg = bandPath([{ time: 0, v: 1 }, { time: 10, v: 2 }], 'v', 0, t => t, v => 50 - v * 10);
+  assert.equal(linearReg, 'M0.0,40.0L10.0,30.0L10.0,50.0L0.0,50.0Z');
 });

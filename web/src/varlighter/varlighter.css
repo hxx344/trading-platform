@@ -508,6 +508,15 @@ a.vl-symbol:hover{color:var(--accent)}
 .vl-scalp-bottom-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .vl-scalp-quick-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:0 16px 10px}
 .vl-scalp-quick-presets .button{font-size:.75rem;padding:4px 10px;min-height:28px}
+.vl-page .vl-toolbar .vl-scalp-profit-select{min-width:190px;max-width:100%}
+.vl-scalp-profit-main{height:240px;padding:8px 4px 4px 14px}
+.vl-scalp-profit-dd-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding:6px 16px 0;border-top:1px solid var(--surface-3);font-size:.75rem;color:var(--text-secondary)}
+.vl-scalp-profit-dd{height:110px;padding:4px 4px 4px 14px}
+.vl-legend i.scalp-net{border-color:var(--accent)}
+.vl-legend i.scalp-before{border-color:var(--warning);border-top-style:dashed}
+.vl-legend i.scalp-gross{border-color:var(--text-secondary);border-top-style:dotted}
+.vl-legend i.scalp-dd{border-color:var(--error)}
+.vl-legend i.scalp-dd-before{border-color:var(--warning);border-top-style:dashed}
 
 @media (max-width:1100px){
   .vl-scalp-presets{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -522,4 +531,8 @@ a.vl-symbol:hover{color:var(--accent)}
   .vl-scalp-quick-presets{padding:0 10px 8px}
   .vl-scalp-orphans{padding:8px 10px 0}
   .vl-page .vl-toolbar .vl-search{min-width:0}
+  .vl-page .vl-toolbar .vl-scalp-profit-select{min-width:0;width:100%}
+  .vl-scalp-profit-main{height:200px;padding-left:6px}
+  .vl-scalp-profit-dd-head{padding:6px 10px 0}
+  .vl-scalp-profit-dd{height:96px;padding-left:6px}
 }

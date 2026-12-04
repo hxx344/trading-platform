@@ -1,10 +1,58 @@
 // 单边剥头皮实盘页（docs/dexspread.md 第 45、49 节）不依赖 DOM 的表单与统计工具。
 // 与 src/varlighter/scalp.ts 镜像相同的预设与参数范围（页面只 import type，数值一致性由 web/test/varlighter-scalp-form.test.mjs 断言）。
 import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { ScalpCandidateView, ScalpFeeModelView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
+import type { ScalpCandidateView, ScalpFeeModelView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpProfitPoint, ScalpProfitReasonStat, ScalpProfitSummary, ScalpProfitView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
+import { niceAxis } from '../svg-plot-geometry.ts';
 
 export const SCALP_PATH = '/api/varlighter/scalp';
 export const SCALP_TELEMETRY_PATH = '/api/varlighter/scalp/telemetry';
+export const SCALP_PROFIT_PATH = '/api/varlighter/scalp/profit';
+export const SCALP_PROFIT_POINTS = 300;
+export const SCALP_PROFIT_RANGES = [
+  { hours: 24, label: '1 天' },
+  { hours: 72, label: '3 天' },
+  { hours: 168, label: '7 天' },
+  { hours: 336, label: '14 天' },
+  { hours: 720, label: '30 天' },
+  { hours: 0, label: '全部' },
+] as const;
+export type ScalpProfitHours = typeof SCALP_PROFIT_RANGES[number]['hours'];
+export const DEFAULT_SCALP_PROFIT_HOURS: ScalpProfitHours = 168;
+
+export function scalpProfitRangeLabel(hours: number): string {
+  if (hours === 0) return '全部';
+  const hit = SCALP_PROFIT_RANGES.find(item => item.hours === hours);
+  if (hit) return hit.label;
+  return hours >= 24 && hours % 24 === 0 ? `${hours / 24} 天` : `${hours} 小时`;
+}
+
+export function scalpProfitUrl(hours: number, symbol: string | null = null, points = SCALP_PROFIT_POINTS): string {
+  const base = `${SCALP_PROFIT_PATH}?hours=${encodeURIComponent(String(hours))}&points=${encodeURIComponent(String(points))}`;
+  return symbol ? `${base}&symbol=${encodeURIComponent(symbol)}` : base;
+}
+
+const isFiniteNum = (val: unknown): val is number => typeof val === 'number' && Number.isFinite(val);
+
+export function parseScalpProfitView(raw: unknown): ScalpProfitView {
+  const value = raw as ScalpProfitView | null;
+  if (
+    !value || typeof value !== 'object'
+    || !isFiniteNum(value.hours) || !isFiniteNum(value.from) || !isFiniteNum(value.to)
+    || !isFiniteNum(value.retentionDays) || !isFiniteNum(value.tradesTotal) || !isFiniteNum(value.pointsShown)
+    || typeof value.downsampled !== 'boolean'
+    || !Array.isArray(value.availablePairs)
+    || !Array.isArray(value.points)
+    || !value.summary || typeof value.summary !== 'object'
+    || !isFiniteNum(value.summary.trades) || !isFiniteNum(value.summary.wins)
+    || !isFiniteNum(value.summary.netUsd) || !isFiniteNum(value.summary.netBeforeRebateUsd)
+    || !isFiniteNum(value.summary.grossUsd) || !isFiniteNum(value.summary.rebateUsd)
+    || !isFiniteNum(value.summary.maxDrawdownUsd) || !isFiniteNum(value.summary.maxDrawdownBeforeRebateUsd)
+  ) {
+    throw new Error('剥头皮盈利曲线应答格式不对');
+  }
+  return value;
+}
+
 export const SCALP_TELEMETRY_TABLE_LIMIT = 40;
 export const SCALP_TELEMETRY_RANGES = [
   { hours: 1, label: '1 小时' },
@@ -624,4 +672,387 @@ export function formatScalpTodayFoot(
     return `返前 ${fmtSignedUsd(view.todayNetBeforeRebateUsd, 2)} · 预期返 +${fmtUsd(view.todayRebateUsd, 2)} · ${base}`;
   }
   return base;
+}
+
+export interface ScalpProfitPlotRow {
+  time: number;
+  isAnchor: boolean;
+  isCompressedStep: boolean;
+  stepTrades: number;
+  stepDeltaNetUsd: number;
+  stepDeltaBeforeUsd: number;
+  cumTrades: number;
+  count: number;
+  cumNetUsd: number;
+  cumNetBeforeRebateUsd: number;
+  cumGrossUsd: number;
+  cumRebateUsd: number;
+  drawdownNetUsd: number;
+  drawdownBeforeRebateUsd: number;
+  deltaNetUsd: number;
+  deltaNetBeforeRebateUsd: number;
+  pairKey?: string;
+  side?: 'buy' | 'sell';
+  reason?: string;
+  netBps?: number;
+  estimated?: boolean;
+}
+
+export interface ScalpProfitPlotModel {
+  rows: ScalpProfitPlotRow[];
+  xDomain: [number, number];
+  yDomain: [number, number];
+  yTicks: number[];
+  yStep: number;
+  ddDomain: [number, number];
+  ddTicks: number[];
+  ddStep: number;
+}
+
+/** 根据后端返回的真实成交曲线点生成主图与回撤副图的坐标轴与起点 $0 锚点（确保单笔成交也能绘制阶梯跳变）。 */
+export function buildScalpProfitPlotModel(
+  points: readonly ScalpProfitPoint[],
+  from: number,
+  showGross = false,
+): ScalpProfitPlotModel | null {
+  if (!points.length) return null;
+  const first = points[0]!;
+  const last = points[points.length - 1]!;
+  const span = Math.max(0, last.t - first.t);
+  const pad = span > 0 ? Math.max(60_000, Math.round(span * 0.03)) : 60_000;
+  let anchorTime = first.t > 0 ? Math.max(0, first.t - pad) : 0;
+  if (from > 0 && from < first.t) anchorTime = Math.max(from, anchorTime);
+  if (anchorTime >= first.t && first.t > 0) anchorTime = first.t - 1;
+
+  const rows: ScalpProfitPlotRow[] = [];
+  if (anchorTime < first.t) {
+    rows.push({
+      time: anchorTime,
+      isAnchor: true,
+      isCompressedStep: false,
+      stepTrades: 0,
+      stepDeltaNetUsd: 0,
+      stepDeltaBeforeUsd: 0,
+      cumTrades: 0,
+      count: 0,
+      cumNetUsd: 0,
+      cumNetBeforeRebateUsd: 0,
+      cumGrossUsd: 0,
+      cumRebateUsd: 0,
+      drawdownNetUsd: 0,
+      drawdownBeforeRebateUsd: 0,
+      deltaNetUsd: 0,
+      deltaNetBeforeRebateUsd: 0,
+    });
+  }
+
+  let yMin = 0;
+  let yMax = 0;
+  let ddMin = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!;
+    const prev = i > 0 ? points[i - 1]! : null;
+    const stepTrades = p.cumTrades - (prev?.cumTrades ?? 0);
+    const stepDeltaNetUsd = p.cumNetUsd - (prev?.cumNetUsd ?? 0);
+    const stepDeltaBeforeUsd = p.cumNetBeforeRebateUsd - (prev?.cumNetBeforeRebateUsd ?? 0);
+    rows.push({
+      time: p.t,
+      isAnchor: false,
+      isCompressedStep: stepTrades > p.count,
+      stepTrades,
+      stepDeltaNetUsd,
+      stepDeltaBeforeUsd,
+      cumTrades: p.cumTrades,
+      count: p.count,
+      cumNetUsd: p.cumNetUsd,
+      cumNetBeforeRebateUsd: p.cumNetBeforeRebateUsd,
+      cumGrossUsd: p.cumGrossUsd,
+      cumRebateUsd: p.cumRebateUsd,
+      drawdownNetUsd: p.drawdownNetUsd,
+      drawdownBeforeRebateUsd: p.drawdownBeforeRebateUsd,
+      deltaNetUsd: p.deltaNetUsd,
+      deltaNetBeforeRebateUsd: p.deltaNetBeforeRebateUsd,
+      ...(p.pairKey !== undefined ? { pairKey: p.pairKey } : {}),
+      ...(p.side !== undefined ? { side: p.side } : {}),
+      ...(p.reason !== undefined ? { reason: p.reason } : {}),
+      ...(p.netBps !== undefined ? { netBps: p.netBps } : {}),
+      ...(p.estimated !== undefined ? { estimated: p.estimated } : {}),
+    });
+    yMin = Math.min(yMin, p.cumNetUsd, p.cumNetBeforeRebateUsd, ...(showGross ? [p.cumGrossUsd] : []));
+    yMax = Math.max(yMax, p.cumNetUsd, p.cumNetBeforeRebateUsd, ...(showGross ? [p.cumGrossUsd] : []));
+    ddMin = Math.min(ddMin, p.drawdownNetUsd, p.drawdownBeforeRebateUsd);
+  }
+
+  const yAxis = yMin === 0 && yMax === 0 ? niceAxis(-0.5, 0.5, 5) : niceAxis(yMin, yMax, 5);
+  const yStep = yAxis.ticks.length > 1 ? Math.abs(yAxis.ticks[1]! - yAxis.ticks[0]!) : 1;
+  const ddAxis = niceAxis(ddMin < 0 ? ddMin : -0.1, 0, 3);
+  const ddStep = ddAxis.ticks.length > 1 ? Math.abs(ddAxis.ticks[1]! - ddAxis.ticks[0]!) : 1;
+  const xStart = rows[0]!.time;
+  const xEnd = rows[rows.length - 1]!.time;
+  return {
+    rows,
+    xDomain: [xStart, xEnd > xStart ? xEnd : xStart + 60_000],
+    yDomain: yAxis.domain,
+    yTicks: yAxis.ticks,
+    yStep,
+    ddDomain: ddAxis.domain,
+    ddTicks: ddAxis.ticks,
+    ddStep,
+  };
+}
+
+/** 404 旧版服务降级：基于 GET /api/varlighter/scalp 返回的最近 50 笔内存成交按所选窗口和标的就地计算退化曲线。 */
+export function buildLegacyScalpProfitView(
+  view: Pick<ScalpLiveView, 'now' | 'trades' | 'byPair'>,
+  hours: number,
+  symbol: string | null,
+): ScalpProfitView {
+  const queryFrom = hours === 0 ? 0 : Math.max(0, view.now - hours * 3_600_000);
+  const availablePairs = [...new Set([...view.byPair.map(r => r.pairKey), ...view.trades.map(t => t.pairKey)])];
+  const filtered = view.trades
+    .filter(t => t.closedAt >= queryFrom && t.closedAt <= view.now && (!symbol || t.pairKey === symbol))
+    .slice()
+    .sort((a, b) => a.closedAt - b.closedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const n = filtered.length;
+  let wins = 0;
+  let losses = 0;
+  let flat = 0;
+  let grossUsd = 0;
+  let feesUsd = 0;
+  let grossFeesUsd = 0;
+  let rebateUsd = 0;
+  let netBeforeRebateUsd = 0;
+  let netUsd = 0;
+  let sumNetBps = 0;
+  let sumNetBeforeBps = 0;
+  let grossProfitUsd = 0;
+  let grossLossUsd = 0;
+  let notionalUsd = 0;
+  let peakNet = 0;
+  let peakBefore = 0;
+  let maxDrawdownUsd = 0;
+  let maxDrawdownBeforeRebateUsd = 0;
+  let bestTradeUsd: number | null = null;
+  let worstTradeUsd: number | null = null;
+  let bestTradeBps: number | null = null;
+  let worstTradeBps: number | null = null;
+  const byReasonMap = new Map<string, ScalpProfitReasonStat>();
+  const holds: number[] = [];
+  const netList: number[] = [];
+  const points: ScalpProfitPoint[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const trade = filtered[i]!;
+    const hasGrossFees = isFiniteNum(trade.grossFeesUsd);
+    const hasRebate = isFiniteNum(trade.rebateUsd);
+    let tGrossFees: number;
+    let tRebate: number;
+    if (hasGrossFees && hasRebate) {
+      tGrossFees = trade.grossFeesUsd!;
+      tRebate = trade.rebateUsd!;
+    } else if (hasRebate) {
+      tRebate = trade.rebateUsd!;
+      tGrossFees = trade.feesUsd + tRebate;
+    } else if (hasGrossFees) {
+      tGrossFees = trade.grossFeesUsd!;
+      tRebate = tGrossFees - trade.feesUsd;
+    } else {
+      tGrossFees = trade.feesUsd;
+      tRebate = 0;
+    }
+    const tNetBefore = isFiniteNum(trade.netBeforeRebateUsd) ? trade.netBeforeRebateUsd : (trade.netUsd - tRebate);
+    const tNetBeforeBps = isFiniteNum(trade.netBeforeRebateBps)
+      ? trade.netBeforeRebateBps
+      : (trade.notionalUsd > 0 ? (tNetBefore / trade.notionalUsd) * 10_000 : trade.netBps);
+
+    if (trade.netUsd > 0) { wins++; grossProfitUsd += trade.netUsd; }
+    else if (trade.netUsd < 0) { losses++; grossLossUsd += -trade.netUsd; }
+    else flat++;
+
+    grossUsd += trade.grossUsd;
+    feesUsd += trade.feesUsd;
+    grossFeesUsd += tGrossFees;
+    rebateUsd += tRebate;
+    netBeforeRebateUsd += tNetBefore;
+    netUsd += trade.netUsd;
+    sumNetBps += trade.netBps;
+    sumNetBeforeBps += tNetBeforeBps;
+    notionalUsd += trade.notionalUsd;
+    holds.push(Math.max(0, trade.closedAt - trade.openedAt));
+    netList.push(trade.netUsd);
+
+    if (bestTradeUsd === null || trade.netUsd > bestTradeUsd) bestTradeUsd = trade.netUsd;
+    if (worstTradeUsd === null || trade.netUsd < worstTradeUsd) worstTradeUsd = trade.netUsd;
+    if (bestTradeBps === null || trade.netBps > bestTradeBps) bestTradeBps = trade.netBps;
+    if (worstTradeBps === null || trade.netBps < worstTradeBps) worstTradeBps = trade.netBps;
+
+    if (netUsd > peakNet) peakNet = netUsd;
+    if (netBeforeRebateUsd > peakBefore) peakBefore = netBeforeRebateUsd;
+    const ddNet = netUsd - peakNet;
+    const ddBefore = netBeforeRebateUsd - peakBefore;
+    if (-ddNet > maxDrawdownUsd) maxDrawdownUsd = -ddNet;
+    if (-ddBefore > maxDrawdownBeforeRebateUsd) maxDrawdownBeforeRebateUsd = -ddBefore;
+
+    const rKey = trade.reason || 'unknown';
+    const rRow = byReasonMap.get(rKey) ?? { trades: 0, wins: 0, netUsd: 0, netBeforeRebateUsd: 0 };
+    rRow.trades++;
+    if (trade.netUsd > 0) rRow.wins++;
+    rRow.netUsd += trade.netUsd;
+    rRow.netBeforeRebateUsd += tNetBefore;
+    byReasonMap.set(rKey, rRow);
+
+    const prev = points.length > 0 ? points[points.length - 1]! : null;
+    if (prev && prev.t === trade.closedAt) {
+      prev.cumTrades = i + 1;
+      prev.count += 1;
+      prev.cumNetUsd = netUsd;
+      prev.cumNetBeforeRebateUsd = netBeforeRebateUsd;
+      prev.cumGrossUsd = grossUsd;
+      prev.cumRebateUsd = rebateUsd;
+      prev.drawdownNetUsd = Math.min(prev.drawdownNetUsd, ddNet);
+      prev.drawdownBeforeRebateUsd = Math.min(prev.drawdownBeforeRebateUsd, ddBefore);
+      prev.deltaNetUsd += trade.netUsd;
+      prev.deltaNetBeforeRebateUsd += tNetBefore;
+      delete prev.pairKey;
+      delete prev.side;
+      delete prev.reason;
+      delete prev.netBps;
+      delete prev.estimated;
+    } else {
+      points.push({
+        t: trade.closedAt,
+        cumTrades: i + 1,
+        count: 1,
+        cumNetUsd: netUsd,
+        cumNetBeforeRebateUsd: netBeforeRebateUsd,
+        cumGrossUsd: grossUsd,
+        cumRebateUsd: rebateUsd,
+        drawdownNetUsd: ddNet,
+        drawdownBeforeRebateUsd: ddBefore,
+        deltaNetUsd: trade.netUsd,
+        deltaNetBeforeRebateUsd: tNetBefore,
+        pairKey: trade.pairKey,
+        side: trade.side,
+        reason: rKey,
+        netBps: trade.netBps,
+        estimated: trade.estimated,
+      });
+    }
+  }
+
+  holds.sort((a, b) => a - b);
+  netList.sort((a, b) => b - a);
+  const top5Sum = netList.slice(0, 5).reduce((sum, v) => sum + v, 0);
+  const earliestTradeAt = view.trades.reduce<number | null>((min, t) => {
+    if (symbol && t.pairKey !== symbol) return min;
+    return min === null ? t.closedAt : Math.min(min, t.closedAt);
+  }, null);
+
+  const byReason: Record<string, ScalpProfitReasonStat> = Object.create(null);
+  for (const [k, v] of byReasonMap) byReason[k] = v;
+
+  const summary: ScalpProfitSummary = {
+    trades: n,
+    wins,
+    losses,
+    flat,
+    winRate: n > 0 ? wins / n : null,
+    grossUsd,
+    feesUsd,
+    grossFeesUsd,
+    rebateUsd,
+    netBeforeRebateUsd,
+    netUsd,
+    avgNetUsd: n > 0 ? netUsd / n : null,
+    avgNetBps: n > 0 ? sumNetBps / n : null,
+    avgNetBeforeRebateBps: n > 0 ? sumNetBeforeBps / n : null,
+    grossProfitUsd,
+    grossLossUsd,
+    profitFactor: grossLossUsd > 0 ? grossProfitUsd / grossLossUsd : null,
+    maxDrawdownUsd,
+    maxDrawdownBeforeRebateUsd,
+    bestTradeUsd,
+    worstTradeUsd,
+    bestTradeBps,
+    worstTradeBps,
+    withoutTop5Usd: n > 0 ? netUsd - top5Sum : 0,
+    medianHoldMs: n > 0 ? holds[n >> 1]! : null,
+    notionalUsd,
+    truncated: false,
+    byReason,
+  };
+
+  return {
+    now: view.now,
+    hours,
+    from: hours === 0 ? (earliestTradeAt ?? view.now) : queryFrom,
+    to: view.now,
+    retentionDays: 0,
+    symbol,
+    tradesSince: null,
+    earliestTradeAt,
+    tradesTotal: n,
+    pointsShown: points.length,
+    downsampled: false,
+    availablePairs,
+    summary,
+    points,
+  };
+}
+
+/** 盈利曲线数据覆盖诚实提示：窗口起点早于持久化启用时刻或「全部」少于全生命周期笔数时明确标注。 */
+export function scalpProfitCoverageNote(
+  view: Pick<ScalpProfitView, 'hours' | 'from' | 'tradesSince' | 'earliestTradeAt' | 'tradesTotal' | 'symbol'>,
+  lifetimeTrades: number,
+  formatTime: (ms: number) => string,
+): string | null {
+  if (view.tradesSince === null) return null;
+  if (view.hours === 0) {
+    const hasBackfilledEarlier = view.earliestTradeAt !== null && view.earliestTradeAt < view.tradesSince;
+    const missingLifetime = view.symbol === null && lifetimeTrades > view.tradesTotal;
+    if (hasBackfilledEarlier || missingLifetime) {
+      return `全量逐笔记录始于 ${formatTime(view.tradesSince)}（更早仅含升级前保留样本）`;
+    }
+    return null;
+  }
+  if (view.tradesSince <= view.from + COVERAGE_SLACK_MS) return null;
+  if (view.earliestTradeAt !== null && view.earliestTradeAt < view.tradesSince) {
+    return `全量逐笔记录始于 ${formatTime(view.tradesSince)}（更早仅含升级前保留样本）`;
+  }
+  return `记录始于 ${formatTime(view.tradesSince)}`;
+}
+
+/** 格式化盈亏比（总盈利 / 总亏损）：无亏损且有盈利时返回 ∞，无成交返回 —。 */
+export function formatScalpProfitFactor(summary: Pick<ScalpProfitSummary, 'trades' | 'profitFactor' | 'grossProfitUsd' | 'grossLossUsd'>): string {
+  if (summary.trades <= 0) return '—';
+  if (summary.profitFactor !== null && Number.isFinite(summary.profitFactor)) return summary.profitFactor.toFixed(2);
+  if (summary.grossProfitUsd > 0 && summary.grossLossUsd === 0) return '∞';
+  return '0.00';
+}
+
+/** 根据纵轴刻度步长选择美元小数位，避免小额剥头皮盈亏显示成一排 $0。 */
+export function scalpProfitTickDigits(step: number): number {
+  return step >= 10 ? 0 : step >= 1 ? 1 : 2;
+}
+
+/** 合并可供盈利曲线筛选的配对列表（去重并过滤非法旧领先源键，保留历史成交配对优先顺序）。 */
+export function mergeScalpProfitPairs(
+  availablePairs: readonly string[],
+  byPair: readonly { pairKey: string }[],
+  candidates: readonly Pick<ScalpCandidateView, 'pairKey' | 'config'>[],
+  selectedSymbol: string,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (key: string) => {
+    if (!key || seen.has(key) || parseScalpClientPair(key) === null) return;
+    seen.add(key);
+    out.push(key);
+  };
+  for (const key of availablePairs) push(key);
+  for (const row of byPair) push(row.pairKey);
+  for (const cand of candidates) if (cand.config.enabled) push(cand.pairKey);
+  if (selectedSymbol) push(selectedSymbol);
+  return out;
 }

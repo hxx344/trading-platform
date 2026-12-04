@@ -15,7 +15,7 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
-import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
+import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -134,6 +134,14 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       assert.equal(answer.result?.isError, undefined, `${name}：${answer.result?.content[0]?.text}`);
       assert.doesNotMatch(answer.result!.content[0]!.text, /0x[0-9a-fA-F]{40}|\*\*\*1234/, name);
     }
+    // 剥头皮盈利曲线单起平台核验，避免挤满上方每分钟 30 次单令牌限速额度
+    const pProfit = await platform();
+    try {
+      const getProfit = platformGet({ base: new URL(pProfit.base), token: pProfit.token });
+      const profitAns = await call(getProfit, 'varlighter', { view: 'scalp_profit', hours: 168, points: 0 });
+      assert.equal(profitAns.result?.isError, undefined, profitAns.result?.content[0]?.text);
+      assert.doesNotMatch(profitAns.result!.content[0]!.text, /0x[0-9a-fA-F]{40}|\*\*\*1234/);
+    } finally { await pProfit.close(); }
     const backtestTool = TOOLS.find(tool => tool.name === 'varlighter_backtest')!;
     const backtestPattern = new RegExp((backtestTool.inputSchema.properties as { symbol: { pattern: string } }).symbol.pattern);
     assert.equal(backtestPattern.test('xyz:SKHX|entropy:SKHX'), true, 'varlighter_backtest 应放行 xyz 场所');
@@ -162,6 +170,8 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
     await call(recGet, 'varlighter', { view: 'scalp' });
     await call(recGet, 'varlighter', { view: 'scalp_telemetry' });
     await call(recGet, 'varlighter', { view: 'scalp_telemetry', hours: 168, limit: 0, symbol: 'binance:NVDAUSDT|entropy:NVDA' });
+    await call(recGet, 'varlighter', { view: 'scalp_profit' });
+    await call(recGet, 'varlighter', { view: 'scalp_profit', hours: 0, points: 300, symbol: 'binance:NVDAUSDT|entropy:NVDA' });
     await call(recGet, 'varlighter', { view: 'live', trades: 10 });
     await call(recGet, 'varlighter', { view: 'arb' });
     await call(recGet, 'varlighter', { view: 'arb', includeCatalog: true });
@@ -188,6 +198,8 @@ test('MCP：DEX 价差、服务器状态、监控报价与快讯工具经令牌�
       '/api/varlighter/scalp',
       '/api/varlighter/scalp/telemetry?hours=24&limit=40',
       '/api/varlighter/scalp/telemetry?hours=168&limit=0&symbol=binance%3ANVDAUSDT%7Centropy%3ANVDA',
+      '/api/varlighter/scalp/profit?hours=168&points=0',
+      '/api/varlighter/scalp/profit?hours=0&points=300&symbol=binance%3ANVDAUSDT%7Centropy%3ANVDA',
       '/api/varlighter/live',
       '/api/varlighter/arb',
       '/api/varlighter/arb',
@@ -245,6 +257,23 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
       ['varlighter', { view: 'scalp_telemetry', leg: 'a' }, /leg 只适用于/],
       ['varlighter', { view: 'scalp_telemetry', account: 'all' }, /account 只适用于/],
       ['varlighter', { view: 'scalp_telemetry', includeCatalog: true }, /includeCatalog 只适用于/],
+      ['varlighter', { view: 'scalp_profit', hours: -1 }, /hours 须为 0–2160/],
+      ['varlighter', { view: 'scalp_profit', hours: 2161 }, /hours 须为 0–2160/],
+      ['varlighter', { view: 'scalp_profit', points: -1 }, /points 须为 0–1000/],
+      ['varlighter', { view: 'scalp_profit', points: 1001 }, /points 须为 0–1000/],
+      ['varlighter', { view: 'scalp_profit', symbol: 'lighter:NVDA|entropy:NVDA' }, /剥头皮配对键/],
+      ['varlighter', { view: 'scalp_profit', limit: 10 }, /limit 只适用于/],
+      ['varlighter', { view: 'scalp_profit', trades: 10 }, /trades 只适用于/],
+      ['varlighter', { view: 'scalp_profit', after: 0 }, /after 只适用于/],
+      ['varlighter', { view: 'scalp_profit', from: 1 }, /from 与 to 只适用于/],
+      ['varlighter', { view: 'scalp_profit', leg: 'a' }, /leg 只适用于/],
+      ['varlighter', { view: 'scalp_profit', account: 'all' }, /account 只适用于/],
+      ['varlighter', { view: 'scalp_profit', includeCatalog: true }, /includeCatalog 只适用于/],
+      ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', hours: 0 }, /hours 须为 1–336/],
+      ['varlighter', { view: 'symbol', symbol: 'var:AAPL|rh:AAPL', hours: 337 }, /hours 须为 1–336/],
+      ['varlighter', { view: 'arb_history', symbol: 'xyz:SKHX|entropy:SKHX', hours: 0 }, /hours 须为 1–168/],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 0 }, /hours 须为 1–168/],
+      ['varlighter', { view: 'lead_analyze', symbol: 'NVDA', hours: 169 }, /hours 须为 1–168/],
       ['varlighter', { view: 'samples', symbol: 'rh:AAPL', limit: 0 }, /limit 须为 1–1000/],
       ['varlighter', { view: 'readiness', symbol: 'rh:AAPL' }, /symbol 只适用于/],
       ['varlighter', { view: 'symbol', symbol: 'binance:NVDAUSDT|entropy:NVDA' }, /需要 symbol/],
@@ -953,6 +982,54 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
   assert.equal(trimmed.ordersTrimmedForSize, 200);
   assert.equal(trimmed.ordersShown, trimmed.orders.length);
   assert.ok(trimmed.orders.length > 0 && trimmed.orders.length < 200);
+
+  // view=scalp_profit 超 90 KiB 预算时保峰谷压缩 points，保留终点、极值与最深回撤
+  let cum = 0;
+  let peak = 0;
+  const bigProfitPoints = Array.from({ length: 600 }, (_, i) => {
+    const delta = i === 150 ? 25 : i === 300 ? -40 : 0.2;
+    cum += delta;
+    if (cum > peak) peak = cum;
+    const dd = cum - peak;
+    return {
+      t: 1_700_000_000_000 + i * 1_000,
+      cumTrades: i + 1,
+      count: 1,
+      cumNetUsd: cum,
+      cumNetBeforeRebateUsd: cum - 0.1 * (i + 1),
+      cumGrossUsd: cum,
+      cumRebateUsd: 0.1 * (i + 1),
+      drawdownNetUsd: dd,
+      drawdownBeforeRebateUsd: dd - 0.1 * (i + 1),
+      deltaNetUsd: delta,
+      deltaNetBeforeRebateUsd: delta - 0.1,
+      pairKey: K1,
+      side: 'buy',
+      reason: 'flip',
+      netBps: 10,
+      estimated: false,
+    };
+  });
+  const bigProfit = {
+    now: 2_000, hours: 168, from: 0, to: 2_000, retentionDays: 90, symbol: null, tradesSince: 0, earliestTradeAt: 100,
+    tradesTotal: 600, pointsShown: 600, downsampled: false, availablePairs: [K1],
+    summary: { trades: 600, wins: 599, netUsd: cum, maxDrawdownUsd: 40 },
+    points: bigProfitPoints,
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(bigProfit)) > OUTPUT_MAX_BYTES);
+  const trimmedProfit = projectScalpProfitView(bigProfit) as {
+    pointsShown: number;
+    downsampled: boolean;
+    pointsTrimmedForSize?: number;
+    points: { cumNetUsd: number; drawdownNetUsd: number }[];
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmedProfit)) <= OUTPUT_MAX_BYTES);
+  assert.equal(trimmedProfit.pointsTrimmedForSize, 600);
+  assert.equal(trimmedProfit.downsampled, true);
+  assert.equal(trimmedProfit.pointsShown, trimmedProfit.points.length);
+  assert.ok(trimmedProfit.points.length > 0 && trimmedProfit.points.length < 600);
+  assert.equal(trimmedProfit.points.at(-1)!.cumNetUsd, cum);
+  assert.equal(Math.min(...trimmedProfit.points.map(p => p.drawdownNetUsd)), -40);
 });
 
 test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 与 xyz 配对，非双实时流 arb_history 报错', async () => {
@@ -1054,6 +1131,12 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
         confirmSource: 'sync', status: `拒单 https://internal.local/x 10.0.0.9 ${ADDRESS}`,
         prepMs: 3, httpMs: 800, totalMs: 900, submitTransport: 'ws', iocMiss: false,
       });
+      telStore.upsertScalpTrade({
+        id: 'mcp-profit-1', pairKey: 'binance:NVDAUSDT|entropy:NVDA', symbol: 'NVDA', entropySymbol: 'io:NVDA',
+        side: 'buy', openedAt: clock - 20_000, closedAt: clock - 5_000, qty: 2, entryPrice: 150, exitPrice: 150.5,
+        notionalUsd: 300, grossUsd: 1.0, feesUsd: -0.02, grossFeesUsd: 0.08, rebateUsd: 0.1,
+        netBeforeRebateUsd: 0.92, netBeforeRebateBps: 30.67, netUsd: 1.02, netBps: 34.0, reason: 'flip', estimated: false,
+      });
     } finally { telStore.close(); }
     const telRes = await call(get, 'varlighter', { view: 'scalp_telemetry', hours: 24, limit: 10 });
     assert.equal(telRes.result?.isError, undefined, telRes.result?.content[0]?.text);
@@ -1064,6 +1147,16 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     assert.equal(tel.hours, 24);
     assert.equal(tel.ordersTotal, 1);
     assert.equal(tel.orders[0]?.clientId, 2 ** 45 + 99);
+
+    const profitRes = await call(get, 'varlighter', { view: 'scalp_profit', hours: 168, points: 10 });
+    assert.equal(profitRes.result?.isError, undefined, profitRes.result?.content[0]?.text);
+    const profitText = profitRes.result!.content[0]!.text;
+    assert.ok(!profitText.includes(ADDRESS));
+    const profit = JSON.parse(profitText) as { hours: number; tradesTotal: number; pointsShown: number; summary: { netUsd: number } };
+    assert.equal(profit.hours, 168);
+    assert.equal(profit.tradesTotal, 1);
+    assert.equal(profit.pointsShown, 1);
+    assert.equal(profit.summary.netUsd, 1.02);
 
     const varRejected = await call(get, 'varlighter', { view: 'arb_history', symbol: 'var:NVDA|rh:NVDA' });
     assert.equal(varRejected.result?.isError, true);

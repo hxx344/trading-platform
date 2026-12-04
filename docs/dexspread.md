@@ -2325,3 +2325,45 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **影响面与不做**：仅限 DEX 价差模块（`src/varlighter/*`）、只读 MCP（`tools/mcp/readonly.ts`）及 DEX 价差前端；不改动双腿实盘 `settings.global.entropyFeeBps`（仍为 `0.2` 及 `[0, 100]`），不回写/重算历史已平仓成交，不新增 `scalpLiveConfig` 配置键或 SQLite 表迁移。
 - **回滚（`sudo bash install.sh --version v0.175.0`）**：无需修改配置或数据库。已核实 `v0.175.0` 的 `store.ts`、`scalp-live.ts`（`normalizeSummary`、`addFees`、`closedTradeOf`）与前端 `usd()` 均可无损读取本版写出的负 `feesUsd`、负 `assumedFeeBps`、`plan.rebateRate = 1.3` 及新增可选字段；降级后仅新开仓恢复按 80% 计提且剥头皮回测不再接受负 `feeBps` 输入。
 - **验证与审查**：`pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（执行面零变动），以及 `test/dex-entropy-cost.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp.test.ts`、`test/mcp-readonly.test.ts`、`test/read-redact.test.ts`、`test/architecture.test.ts`、`test/varlighter.test.ts`、`web/test/varlighter-scalp-form.test.mjs`、`web/test/varlighter-form.test.mjs` 全部通过；浏览器双视口验收见 [frontend.md](frontend.md) 末尾；独立 R3 审查留痕见 [reviews/2026-12-04-dexspread-entropy-130-rebate.md](reviews/2026-12-04-dexspread-entropy-130-rebate.md)；线上待核对项记入 [live-results.md](live-results.md)。
+
+## 61. 剥头皮盈利曲线与 90 天平仓流水持久化（v0.177.0，R3，回滚版本 v0.176.0）
+
+起因：`#/varlighter/scalp` 实盘页此前只有顶部累计汇总卡、分标的累计表与最近 50 笔成交表，后端 `scalpLiveHistory` 也仅在 `state` 表里保留最近 200 笔（高频剥头皮一天即可溢出），无法直观查看一段时期内的累计盈利走势、水中回撤，以及 130% 返佣口径下「含返佣净盈亏」与「返佣前现金净盈亏」的背离趋势。本节定为 R3：新增 `varlighter.sqlite` 表 `scalp_trades`（只加不改既有表与 `PRAGMA user_version`）、复用 `scalp-live.ts` 的 `onFinished` 旁路回调持久化平仓流水，并扩展 `src/read-token.ts` 白名单与只读 MCP。
+
+### 61.1 用户可见行为
+
+- `#/varlighter/scalp` 顶部 4 张 `.vl-metrics` 汇总卡下方新增「剥头皮盈利曲线与回撤」面板：
+  - **主图（累计盈利阶梯曲线）**与**副图（水中回撤曲线）**通过共享 `HoverStore` 同步十字光标与单点浮层：主图以 `var(--accent)` 实线与渐变阶梯面积展示含返佣净盈亏，以 `var(--warning)` 虚线对比返佣前现金净盈亏，支持工具栏勾选「叠加毛盈亏」；副图以 `var(--error)` 向下阶梯面积展示含返佣水中回撤并叠加返前现金回撤虚线。
+  - 支持 6 档时间范围（`1 天 / 3 天 / 7 天 / 14 天 / 30 天 / 全部`，默认 `7 天`，窗口起点归零）、按曾成交剥头皮配对筛选（自动过滤升级前非 `binance:*|entropy:*` 旧键，避免触发 400）及 4 张区间 KPI 指标卡（区间净盈亏含返/返前/返佣/毛盈亏、区间最大回撤含返/返前与持有中位、胜率与盈亏比/均笔基点、成交 ≥ 6 笔展示去 Top5 净盈亏否则展示单笔最佳与实扣费）。
+  - 所选窗口起点早于 `tradesSince` 超过 5 分钟，或「全部」档位存在升级前回填样本/少于全生命周期总笔数时，工具栏诚实提示「记录始于 … / 全量逐笔记录始于 …（更早仅含升级前保留样本）」；降采样或超扫描上限时同步标示。
+  - 兼容旧版服务：首次收到 `404` 自动停止轮询并基于 `GET /api/varlighter/scalp` 返回的内存最近 50 笔成交就地绘制退化曲线，且明确标注降级口径；非 404 报错不进入降级并保留当前窗口上次数据或显式告警。`GET /api/varlighter/scalp` 既有 2 秒响应体保持不变。
+
+### 61.2 存储、双口径回撤与保峰谷降采样（[scalp-profit.ts](../src/varlighter/scalp-profit.ts) / [store.ts](../src/varlighter/store.ts) / [engine.ts](../src/varlighter/engine.ts)）
+
+- **平仓流水表 `scalp_trades`**：主键 `id`，索引 `scalp_trades_closed(closed_at ASC, id ASC)` 与 `scalp_trades_pair_closed(pair_key, closed_at ASC, id ASC)`，不存 `orders` JSON 大字段，保留 **90 天**（`SCALP_PROFIT_RETENTION_DAYS = 90`）。
+  - `toStoredScalpTrade` 兼容 `v0.174.0`（无返佣）、`v0.175.0`（80% 返佣）、`v0.176.0`（130% 负净费率）及仅缺单一返佣/实扣字段的残缺记录，严格保持 `grossFeesUsd - rebateUsd === feesUsd` 与 `netBeforeRebateUsd + rebateUsd === netUsd` 守恒。
+  - `engine.ts` 在 `scalpTrader` 的 `onFinished` 回调里经旁路 `enqueueScalpTrade` 写盘并立即递增 `scalpProfitEpoch` 失效查询缓存；写盘异常按 `id` 去重暂存至有界重试队列 `pendingTradeWrites`（上限 `64` 条，独立 60s 单调时钟限频记日志），在每 60 秒空闲周期（`!scalpTrader?.isBusy()`）及 `loop finally` / `close()` 关库前统一补写，绝不阻断实盘结算；查询期自动合并去重内存待写记录，写盘故障窗口也不漏计最新成交（L093）。
+  - 引擎启动后写入独立 `state` 键 `scalpTradesSince`（仅在写盘成功后赋值，不复用 `scalpTelemetrySince`）并一次性从 `scalpTrader.history()` 近 90 天记录经 `INSERT OR IGNORE` 幂等回填。
+- **汇总、同刻合并与保峰谷降采样**：
+  - 单次查询扫描上限 `SCALP_PROFIT_MAX_SCAN = 100_000`：未超限按升序全扫，超限按 `(closed_at DESC, id DESC) LIMIT 100_000` 取最新 10 万笔反转升序并置 `summary.truncated = true`，同时用 SQL `COUNT(*)` 给出真实 `tradesTotal`。
+  - 先全量逐笔计算窗口归零累计盈亏、双口径最大回撤（峰值初始为 `0`，首笔即亏正确计入回撤）、胜率/平局（`netUsd === 0` 独立计入 `flat`）、盈亏比、`withoutTop5Usd`、`medianHoldMs` 与 `byReason`（`Object.create(null)` 防原型键碰撞）；再将同 `closedAt` 连续多笔合并为单一严格递增时间点并保留刻内最深回撤（省略单笔明细）；最后超出 `points` 预算时执行保峰谷降采样，强制保留首点、尾点、双口径全局最高/最低/最深回撤及各桶代表点，严格保证终点一致、极值与双口径最大回撤零丢失、时间严格递增。
+- **滚动清理**：每小时 `pruneSamples` 按 `PRUNE_BATCH` 分批删除超过 90 天的 `scalp_trades` 行并在批间 `setImmediate` 让出事件循环，有删除时递增 `scalpProfitEpoch`。
+
+### 61.3 接口、缓存与只读通路（[host.ts](../src/dex/host.ts) / [read-token.ts](../src/read-token.ts) / [tools/mcp/readonly.ts](../tools/mcp/readonly.ts)）
+
+- 新增只读端点 `GET /api/varlighter/scalp/profit`：仅接受 `hours`（`0` 表示全部保留期或 `1–2160` 默认 `168`）、`points`（`0–1000` 默认 `300`，`0` 仅返回汇总与元数据）与可选剥头皮配对键 `symbol`，未知或非法参数一律回 `400 invalid_params`；全程纯读本地库与内存，零外网请求；`hours=0` 遇时钟回拨按 `Math.min(earliestTradeAt, time)` 保证 `from <= to`；`availablePairs` 按历史成交频次排序并过滤非 `binance:*|entropy:*` 旧键。
+- 按 `${hours}:${points}:${symbol}` 缓存 10 秒（上限 24 项，防时钟回拨），新平仓、补写成功与清理完成后立即失效。
+- `src/read-token.ts` 白名单新增 `/api/varlighter/scalp/profit`（`portfolio` 范围，仅 `hours`/`symbol`/`points`），响应体不含地址、哈希、凭据或原始错误文本。
+- MCP `varlighter` 新增 `view="scalp_profit"`（默认 `hours=168`、`points=0`，支持 `hours` `0–2160`、`points` `0–1000` 与可选剥头皮 `symbol`，超 90 KiB 预算时通过 `projectScalpProfitView` 保峰谷压缩 `points` 并标 `pointsTrimmedForSize`）；既有 `symbol` / `arb_history` / `scalp_telemetry` / `lead_analyze` 的 `hours` 运行时上下限校验维持不变。
+
+### 61.4 影响面、失败表现、回滚与不做
+
+- **影响面**：限于 DEX 价差模块（`src/varlighter/*`、`src/dex/host.ts`）、只读令牌白名单（`src/read-token.ts`）、只读 MCP（`tools/mcp/readonly.ts`）与前端剥头皮页签（及 `svg-plot` 可选 `step` 阶梯面积绘制）；执行面不导入 `src/varlighter/**`。
+- **失败时**：平仓流水写盘失败入 64 条有界重试队列且查询实时合并内存队列、启动回填失败限频记日志，均不阻断实盘开平仓与反手状态机；旧服 404 时前端自动停询并降级为最近 50 笔曲线。
+- **回滚（`sudo bash install.sh --version v0.176.0`）**：无需修改配置或数据库。`scalp_trades` 为 `CREATE TABLE IF NOT EXISTS` 新表，未修改任何既有表结构或 `PRAGMA user_version`（保持 `0`），`scalpTradesSince` 为可选 `state` 键，`v0.176.0` 完全忽略。
+- **不做**：不改 `GET /api/varlighter/scalp` 既有 2 秒响应体；不改回测 `ScalpResultView` 的 `EquityChart`；不在 `scalp_trades` 存 `orders` JSON；不把未实现浮盈混入已平仓曲线。
+
+### 61.5 验证与审查
+
+- `pnpm check`、`pnpm build:web`、`node --test` 覆盖 `test/dex-scalp-profit.test.ts`、`web/test/varlighter-scalp-form.test.mjs`、`test/mcp-readonly.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp-telemetry.test.ts`、`test/varlighter.test.ts`、`test/architecture.test.ts` 及 `test/read-token.test.ts`（21/22 通过，仅 POSIX `0o600` 文件权限断言因 Windows 不支持权限位未通过，以 Linux CI 为准）。
+- 浏览器双视口验收见 [frontend.md](frontend.md) 末尾；R3 独立只读审查记录见 [reviews/2026-12-05-dexspread-scalp-profit-curve.md](reviews/2026-12-05-dexspread-scalp-profit-curve.md)。

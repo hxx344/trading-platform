@@ -25,6 +25,10 @@ import {
   type StoredScalpLinkHistRow,
   type StoredScalpOrder,
 } from './scalp-telemetry.ts';
+import {
+  SCALP_PROFIT_RETENTION_DAYS,
+  type StoredScalpTrade,
+} from './scalp-profit.ts';
 
 export const VARLIGHTER_FILE = 'varlighter.sqlite';
 /** 样本保留天数：约 300 个配对每分钟各一条（两腿都是行情流的配对每 20 秒一条、启用的每 5 秒一条，条数随这类配对的个数变），容量估算见 docs/varlighter.md 第 7 节。 */
@@ -249,6 +253,31 @@ export function openVarLighterStore(file: string) {
       PRIMARY KEY (res, bucket_at, metric)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS scalp_link_hist_metric ON scalp_link_hist(res, metric, bucket_at);
+    CREATE TABLE IF NOT EXISTS scalp_trades (
+      id TEXT PRIMARY KEY,
+      pair_key TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      entropy_symbol TEXT NOT NULL,
+      side TEXT NOT NULL,
+      opened_at INTEGER NOT NULL,
+      closed_at INTEGER NOT NULL,
+      qty REAL NOT NULL,
+      entry_price REAL NOT NULL,
+      exit_price REAL NOT NULL,
+      notional_usd REAL NOT NULL,
+      gross_usd REAL NOT NULL,
+      fees_usd REAL NOT NULL,
+      gross_fees_usd REAL NOT NULL,
+      rebate_usd REAL NOT NULL,
+      net_before_rebate_usd REAL NOT NULL,
+      net_before_rebate_bps REAL NOT NULL,
+      net_usd REAL NOT NULL,
+      net_bps REAL NOT NULL,
+      reason TEXT NOT NULL,
+      estimated INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS scalp_trades_closed ON scalp_trades(closed_at ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS scalp_trades_pair_closed ON scalp_trades(pair_key, closed_at ASC, id ASC);
     CREATE INDEX IF NOT EXISTS events_at ON events(at);`);
     // v0.81.0、v0.82.0 给旧表加的可空列；新版本不再写旧表，但旧库可能还没有这些列（读旧样本时按列名读）。
     db.exec('BEGIN IMMEDIATE');
@@ -413,6 +442,58 @@ export function openVarLighterStore(file: string) {
   const earliestLinkHistMetric = db.prepare('SELECT MIN(bucket_at) AS first FROM scalp_link_hist WHERE res = 60 AND metric = ?');
   const earliestLinkHistMetricInRange = db.prepare('SELECT MIN(bucket_at) AS first FROM scalp_link_hist WHERE res = 60 AND metric = ? AND bucket_at >= ? AND bucket_at <= ?');
   const pruneLinkHistBatchStmt = db.prepare('DELETE FROM scalp_link_hist WHERE (res, bucket_at, metric) IN (SELECT res, bucket_at, metric FROM scalp_link_hist WHERE res = ? AND bucket_at < ? ORDER BY bucket_at LIMIT ?)');
+  // 剥头皮 90 天平仓流水与盈利曲线（docs/dexspread.md 第 61 节）：新表，旧版本不读不写。
+  const scalpTradeColumns = `id, pair_key, symbol, entropy_symbol, side, opened_at, closed_at, qty, entry_price, exit_price,
+    notional_usd, gross_usd, fees_usd, gross_fees_usd, rebate_usd, net_before_rebate_usd, net_before_rebate_bps, net_usd, net_bps, reason, estimated`;
+  const upsertScalpTradeStmt = db.prepare(`INSERT INTO scalp_trades(${scalpTradeColumns})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      pair_key = excluded.pair_key, symbol = excluded.symbol, entropy_symbol = excluded.entropy_symbol, side = excluded.side,
+      opened_at = excluded.opened_at, closed_at = excluded.closed_at, qty = excluded.qty, entry_price = excluded.entry_price,
+      exit_price = excluded.exit_price, notional_usd = excluded.notional_usd, gross_usd = excluded.gross_usd, fees_usd = excluded.fees_usd,
+      gross_fees_usd = excluded.gross_fees_usd, rebate_usd = excluded.rebate_usd, net_before_rebate_usd = excluded.net_before_rebate_usd,
+      net_before_rebate_bps = excluded.net_before_rebate_bps, net_usd = excluded.net_usd, net_bps = excluded.net_bps,
+      reason = excluded.reason, estimated = excluded.estimated`);
+  const insertIgnoreScalpTradeStmt = db.prepare(`INSERT OR IGNORE INTO scalp_trades(${scalpTradeColumns})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const selectScalpTradesAscAll = db.prepare(`SELECT ${scalpTradeColumns} FROM scalp_trades WHERE closed_at >= ? AND closed_at <= ? ORDER BY closed_at ASC, id ASC LIMIT ?`);
+  const selectScalpTradesAscPair = db.prepare(`SELECT ${scalpTradeColumns} FROM scalp_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ? ORDER BY closed_at ASC, id ASC LIMIT ?`);
+  const selectScalpTradesDescAll = db.prepare(`SELECT ${scalpTradeColumns} FROM scalp_trades WHERE closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
+  const selectScalpTradesDescPair = db.prepare(`SELECT ${scalpTradeColumns} FROM scalp_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
+  const countScalpTradesAll = db.prepare('SELECT COUNT(*) AS n FROM scalp_trades WHERE closed_at >= ? AND closed_at <= ?');
+  const countScalpTradesPair = db.prepare('SELECT COUNT(*) AS n FROM scalp_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ?');
+  const earliestScalpTradeAll = db.prepare('SELECT MIN(closed_at) AS first FROM scalp_trades');
+  const earliestScalpTradePair = db.prepare('SELECT MIN(closed_at) AS first FROM scalp_trades WHERE pair_key = ?');
+  const selectScalpTradePairs = db.prepare('SELECT pair_key FROM scalp_trades GROUP BY pair_key ORDER BY COUNT(*) DESC, pair_key ASC');
+  const pruneScalpTradesStmt = db.prepare('DELETE FROM scalp_trades WHERE id IN (SELECT id FROM scalp_trades WHERE closed_at < ? ORDER BY closed_at ASC, id ASC LIMIT ?)');
+  const scalpTradeParams = (t: StoredScalpTrade) => [
+    t.id, t.pairKey, t.symbol, t.entropySymbol, t.side, t.openedAt, t.closedAt, t.qty, t.entryPrice, t.exitPrice,
+    t.notionalUsd, t.grossUsd, t.feesUsd, t.grossFeesUsd, t.rebateUsd, t.netBeforeRebateUsd, t.netBeforeRebateBps,
+    t.netUsd, t.netBps, t.reason, t.estimated ? 1 : 0,
+  ] as const;
+  const mapScalpTrade = (row: Record<string, unknown>): StoredScalpTrade => ({
+    id: row.id as string,
+    pairKey: row.pair_key as string,
+    symbol: row.symbol as string,
+    entropySymbol: row.entropy_symbol as string,
+    side: row.side === 'sell' ? 'sell' : 'buy',
+    openedAt: row.opened_at as number,
+    closedAt: row.closed_at as number,
+    qty: row.qty as number,
+    entryPrice: row.entry_price as number,
+    exitPrice: row.exit_price as number,
+    notionalUsd: row.notional_usd as number,
+    grossUsd: row.gross_usd as number,
+    feesUsd: row.fees_usd as number,
+    grossFeesUsd: row.gross_fees_usd as number,
+    rebateUsd: row.rebate_usd as number,
+    netBeforeRebateUsd: row.net_before_rebate_usd as number,
+    netBeforeRebateBps: row.net_before_rebate_bps as number,
+    netUsd: row.net_usd as number,
+    netBps: row.net_bps as number,
+    reason: row.reason as string,
+    estimated: row.estimated === 1,
+  });
   const scalpOrderParams = (o: StoredScalpOrder) => [
     o.clientId, o.pairKey, o.role, o.side, o.qty, o.filledQty, o.expectedPrice, o.limitPrice, o.avgPrice, o.slippageBps,
     o.leadMoveBps, o.signalAt, o.sentAt, o.ackAt, o.confirmAt, o.confirmSource, o.status, o.prepMs, o.httpMs, o.totalMs, o.submitTransport, o.iocMiss ? 1 : 0,
@@ -833,6 +914,45 @@ export function openVarLighterStore(file: string) {
       const minDeleted = Number(pruneLinkHistBatchStmt.run(60, floorMinute(cutoff) - SCALP_TELEMETRY_HOUR_MS, limit).changes);
       if (minDeleted >= limit) return minDeleted;
       return minDeleted + Number(pruneLinkHistBatchStmt.run(3600, floorHour(cutoff) - SCALP_TELEMETRY_HOUR_MS, limit - minDeleted).changes);
+    },
+    upsertScalpTrade(trade: StoredScalpTrade): void {
+      upsertScalpTradeStmt.run(...scalpTradeParams(trade));
+    },
+    backfillScalpTrades(trades: readonly StoredScalpTrade[]): number {
+      if (!trades.length) return 0;
+      return transaction(() => {
+        let added = 0;
+        for (const trade of trades) added += Number(insertIgnoreScalpTradeStmt.run(...scalpTradeParams(trade)).changes);
+        return added;
+      });
+    },
+    scalpTradesRangeAsc(from: number, to: number, pairKey: string | null, limit: number): StoredScalpTrade[] {
+      if (limit <= 0) return [];
+      const rows = pairKey
+        ? selectScalpTradesAscPair.all(pairKey, from, to, limit)
+        : selectScalpTradesAscAll.all(from, to, limit);
+      return (rows as Record<string, unknown>[]).map(mapScalpTrade);
+    },
+    scalpTradesRecentDesc(from: number, to: number, pairKey: string | null, limit: number): StoredScalpTrade[] {
+      if (limit <= 0) return [];
+      const rows = pairKey
+        ? selectScalpTradesDescPair.all(pairKey, from, to, limit)
+        : selectScalpTradesDescAll.all(from, to, limit);
+      return (rows as Record<string, unknown>[]).map(mapScalpTrade);
+    },
+    scalpTradesCount(from: number, to: number, pairKey: string | null): number {
+      const row = (pairKey ? countScalpTradesPair.get(pairKey, from, to) : countScalpTradesAll.get(from, to)) as { n: number };
+      return row.n;
+    },
+    earliestScalpTradeAt(pairKey?: string | null): number | null {
+      const row = (pairKey ? earliestScalpTradePair.get(pairKey) : earliestScalpTradeAll.get()) as { first: number | null } | undefined;
+      return typeof row?.first === 'number' ? row.first : null;
+    },
+    scalpTradePairs(): string[] {
+      return (selectScalpTradePairs.all() as { pair_key: string }[]).map(row => row.pair_key);
+    },
+    pruneScalpTrades(now: number, limit: number): number {
+      return Number(pruneScalpTradesStmt.run(now - SCALP_PROFIT_RETENTION_DAYS * 86_400_000, limit).changes);
     },
     /**
      * 首次启动的一次性迁移（已有完成标记时什么都不做，返回 false）：旧持仓与成交换成两腿口径复制到新表，旧参数（settings）

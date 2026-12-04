@@ -50,13 +50,21 @@ export function linePath(rows: readonly ({ time: number })[], key: string, x: Sc
 }
 
 /** Closed polygons between `upper` and `lower` (a key or a constant baseline) for each unbroken run. */
-export function bandPath(rows: readonly ({ time: number })[], upper: string, lower: string | number, x: Scale, y: Scale) {
+export function bandPath(rows: readonly ({ time: number })[], upper: string, lower: string | number, x: Scale, y: Scale, step = false) {
   let path = "", run: { time: number; high: number; low: number }[] = [];
   const flush = () => {
     if (run.length) {
-      const lower: string[] = [];
-      for (let index = run.length - 1; index >= 0; index--) lower.push(point(x(run[index].time), y(run[index].low)));
-      path += `M${run.map(item => point(x(item.time), y(item.high))).join("L")}L${lower.join("L")}Z`;
+      if (step) {
+        let up = `M${point(x(run[0]!.time), y(run[0]!.high))}`;
+        for (let i = 1; i < run.length; i++) up += `H${x(run[i]!.time).toFixed(1)}V${y(run[i]!.high).toFixed(1)}`;
+        let down = `L${point(x(run[run.length - 1]!.time), y(run[run.length - 1]!.low))}`;
+        for (let i = run.length - 2; i >= 0; i--) down += `V${y(run[i]!.low).toFixed(1)}H${x(run[i]!.time).toFixed(1)}`;
+        path += `${up}${down}Z`;
+      } else {
+        const lowerPts: string[] = [];
+        for (let index = run.length - 1; index >= 0; index--) lowerPts.push(point(x(run[index]!.time), y(run[index]!.low)));
+        path += `M${run.map(item => point(x(item.time), y(item.high))).join("L")}L${lowerPts.join("L")}Z`;
+      }
     }
     run = [];
   };

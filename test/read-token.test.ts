@@ -155,6 +155,9 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?hours=24&limit=40', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?hours=168&symbol=binance:NVDAUSDT|entropy:NVDA', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/telemetry?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/profit?hours=168&points=300', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/profit?hours=0&points=0&symbol=binance:NVDAUSDT|entropy:NVDA', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/profit?foo=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp/config', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/arb?foo=1', 'http://x')), false);
@@ -777,6 +780,26 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
                             orders: [{ clientId: 1, pairKey: 'binance:NVDAUSDT|entropy:NVDA', status: `拒单 https://e.local/err 10.0.0.8 ${ADDRESS}` }],
                           },
                         }
+                      : req.path === 'scalp/profit'
+                        ? {
+                          status: 200,
+                          body: {
+                            now: 1_000,
+                            hours: 168,
+                            from: 0,
+                            to: 1_000,
+                            retentionDays: 90,
+                            symbol: null,
+                            tradesSince: 0,
+                            earliestTradeAt: 500,
+                            tradesTotal: 1,
+                            pointsShown: 1,
+                            downsampled: false,
+                            availablePairs: ['binance:NVDAUSDT|entropy:NVDA'],
+                            summary: { trades: 1, wins: 1, netUsd: 1.0 },
+                            points: [{ t: 500, cumTrades: 1, count: 1, cumNetUsd: 1.0, cumNetBeforeRebateUsd: 0.9, drawdownNetUsd: 0, drawdownBeforeRebateUsd: 0 }],
+                          },
+                        }
                       : req.path === 'arb'
                         ? {
                           status: 200,
@@ -809,6 +832,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       '/api/varlighter/live',
       '/api/varlighter/scalp',
       '/api/varlighter/scalp/telemetry?hours=24&limit=40',
+      '/api/varlighter/scalp/profit?hours=168&points=300',
       '/api/varlighter/arb',
       '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
       '/api/varlighter/accounts?trades=5&points=0&live=1',
@@ -864,6 +888,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
         '/api/varlighter/live',
         '/api/varlighter/scalp',
         '/api/varlighter/scalp/telemetry?hours=24&limit=40',
+        '/api/varlighter/scalp/profit?hours=168&points=0',
         '/api/varlighter/entropy-cost?from=0&limit=10',
         '/api/varlighter/accounts?trades=10&funding=10&points=0&live=1',
         '/api/varlighter/samples?symbol=lighter:NVDA|entropy:NVDA&after=0&limit=10',

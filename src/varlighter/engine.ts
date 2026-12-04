@@ -43,7 +43,7 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
-import { createScalpTrader, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
+import { createScalpTrader, type ScalpClosedTrade, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
 import { scalpOrderTiming, scalpStats, type ScalpStatsView, type ScalpTimedOrder } from './scalp-stats.ts';
 import {
   PendingLinkHist,
@@ -68,6 +68,21 @@ import {
   type StoredScalpLinkHistRow,
   type StoredScalpOrder,
 } from './scalp-telemetry.ts';
+import {
+  SCALP_PROFIT_DEFAULT_HOURS,
+  SCALP_PROFIT_DEFAULT_POINTS,
+  SCALP_PROFIT_HOUR_MS,
+  SCALP_PROFIT_MAX_HOURS,
+  SCALP_PROFIT_MAX_POINTS,
+  SCALP_PROFIT_MAX_SCAN,
+  SCALP_PROFIT_RETENTION_DAYS,
+  SCALP_PROFIT_TRADE_RETRY_MAX,
+  buildScalpProfitSeries,
+  collectBackfillScalpTrades,
+  mergePendingScalpTrades,
+  toStoredScalpTrade,
+  type StoredScalpTrade,
+} from './scalp-profit.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
@@ -81,7 +96,7 @@ import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsErr
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
 import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
-  ScalpAccountSummaryView, ScalpLeadLegRef, ScalpTelemetryView, SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
+  ScalpAccountSummaryView, ScalpLeadLegRef, ScalpProfitView, ScalpTelemetryView, SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
 export const CATALOG_MS = 10 * 60_000;
@@ -495,15 +510,29 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const SCALP_TELEMETRY_CACHE_MS = 10_000;
   const SCALP_TELEMETRY_CACHE_MAX = 24;
   const SCALP_TELEMETRY_FLUSH_MS = 60_000;
+  const SCALP_TRADES_SINCE_KEY = 'scalpTradesSince';
+  const SCALP_PROFIT_CACHE_MS = 10_000;
+  const SCALP_PROFIT_CACHE_MAX = 24;
   const pendingLinkHist = new PendingLinkHist();
   const pendingOrderWrites: StoredScalpOrder[] = [];
+  const pendingTradeWrites: StoredScalpTrade[] = [];
   let scalpTelemetryEpoch = 0;
+  let scalpProfitEpoch = 0;
   let scalpTelemetryErrorLogMono = -Infinity;
+  let scalpProfitErrorLogMono = -Infinity;
   const scalpTelemetryCache = new Map<string, { at: number; epoch: number; value: ScalpTelemetryView }>();
+  const scalpProfitCache = new Map<string, { at: number; epoch: number; value: ScalpProfitView }>();
   const logTelemetryError = (tag: string, error: unknown) => {
     const mono = monoNow();
     if (mono < scalpTelemetryErrorLogMono || mono - scalpTelemetryErrorLogMono >= 60_000) {
       scalpTelemetryErrorLogMono = mono;
+      log(`varlighter: ${tag}：${message(error)}`);
+    }
+  };
+  const logProfitError = (tag: string, error: unknown) => {
+    const mono = monoNow();
+    if (mono < scalpProfitErrorLogMono || mono - scalpProfitErrorLogMono >= 60_000) {
+      scalpProfitErrorLogMono = mono;
       log(`varlighter: ${tag}：${message(error)}`);
     }
   };
@@ -519,6 +548,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       logTelemetryError('剥头皮订单遥测写入失败，已暂存重试', error);
     }
   }
+  function enqueueScalpTrade(trade: ScalpClosedTrade | null): void {
+    const stored = toStoredScalpTrade(trade);
+    if (!stored) return;
+    scalpProfitEpoch++;
+    try {
+      store.upsertScalpTrade(stored);
+    } catch (error) {
+      const existingIdx = pendingTradeWrites.findIndex(item => item.id === stored.id);
+      if (existingIdx >= 0) pendingTradeWrites.splice(existingIdx, 1);
+      pendingTradeWrites.push(stored);
+      while (pendingTradeWrites.length > SCALP_PROFIT_TRADE_RETRY_MAX) pendingTradeWrites.shift();
+      logProfitError('剥头皮平仓流水写入失败，已暂存重试', error);
+    }
+  }
   function flushScalpTelemetry(includeCurrentMinute: boolean): void {
     if (pendingOrderWrites.length) {
       while (pendingOrderWrites.length) {
@@ -529,6 +572,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           scalpTelemetryEpoch++;
         } catch (error) {
           logTelemetryError('剥头皮订单遥测补写失败', error);
+          break;
+        }
+      }
+    }
+    if (pendingTradeWrites.length) {
+      while (pendingTradeWrites.length) {
+        const next = pendingTradeWrites[0]!;
+        try {
+          store.upsertScalpTrade(next);
+          pendingTradeWrites.shift();
+          scalpProfitEpoch++;
+        } catch (error) {
+          logProfitError('剥头皮平仓流水补写失败', error);
           break;
         }
       }
@@ -1157,7 +1213,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
     onOrderRecorded: (pairKey, order) => enqueueScalpOrder(pairKey, order),
-    onFinished: () => {
+    onFinished: trade => {
+      enqueueScalpTrade(trade);
       updateDepth();
       syncStreams();
       scheduleImmediateAccountsRefresh();
@@ -1170,6 +1227,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
   }) : null;
   let scalpTelemetrySince: number | null = null;
+  let scalpTradesSince: number | null = null;
   if (scalpTrader) {
     try {
       const savedSince = store.state<unknown>(SCALP_TELEMETRY_SINCE_KEY);
@@ -1184,6 +1242,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (seedRows.length) store.backfillScalpOrders(seedRows);
     } catch (error) {
       logTelemetryError('剥头皮遥测初始化回填失败', error);
+    }
+    try {
+      const savedTradesSince = store.state<unknown>(SCALP_TRADES_SINCE_KEY);
+      if (typeof savedTradesSince === 'number' && Number.isFinite(savedTradesSince) && savedTradesSince > 0) {
+        scalpTradesSince = savedTradesSince;
+      } else {
+        const initAt = now();
+        store.setState(SCALP_TRADES_SINCE_KEY, initAt, initAt);
+        scalpTradesSince = initAt;
+      }
+      const profitCutoff = now() - SCALP_PROFIT_RETENTION_DAYS * 86_400_000;
+      const seedTrades = collectBackfillScalpTrades(scalpTrader.history(), profitCutoff);
+      if (seedTrades.length) store.backfillScalpTrades(seedTrades);
+    } catch (error) {
+      logProfitError('剥头皮平仓流水初始化回填失败', error);
     }
   }
   const scalpOf = (): ScalpTrader => scalpTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
@@ -1628,6 +1701,75 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     if (scalpTelemetryCache.size >= SCALP_TELEMETRY_CACHE_MAX) scalpTelemetryCache.clear();
     scalpTelemetryCache.set(cacheKey, { at: time, epoch: scalpTelemetryEpoch, value: view });
+    return view;
+  }
+  function scalpProfitView(hoursRaw?: string | null, pointsRaw?: string | null, symbolRaw?: string | null): ScalpProfitView {
+    scalpOf();
+    const hours = parseTelemetryInt(hoursRaw, 0, SCALP_PROFIT_MAX_HOURS, SCALP_PROFIT_DEFAULT_HOURS, 'hours');
+    const points = parseTelemetryInt(pointsRaw, 0, SCALP_PROFIT_MAX_POINTS, SCALP_PROFIT_DEFAULT_POINTS, 'points');
+    let symbol: string | null = null;
+    if (symbolRaw !== null && symbolRaw !== undefined && symbolRaw !== '') {
+      if (parseScalpPairKey(symbolRaw) === null) return reject('invalid_params', 'symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）', 400);
+      symbol = symbolRaw;
+    }
+    const time = now();
+    const cacheKey = `${hours}:${points}:${symbol ?? ''}`;
+    const hit = scalpProfitCache.get(cacheKey);
+    if (hit && hit.epoch === scalpProfitEpoch && time >= hit.at && time - hit.at <= SCALP_PROFIT_CACHE_MS) {
+      return hit.value;
+    }
+    const queryFrom = hours === 0 ? 0 : Math.max(0, time - hours * SCALP_PROFIT_HOUR_MS);
+    const dbTotal = store.scalpTradesCount(queryFrom, time, symbol);
+    const dbTruncated = dbTotal > SCALP_PROFIT_MAX_SCAN;
+    const dbRows = dbTotal === 0
+      ? []
+      : dbTruncated
+        ? store.scalpTradesRecentDesc(queryFrom, time, symbol, SCALP_PROFIT_MAX_SCAN).reverse()
+        : store.scalpTradesRangeAsc(queryFrom, time, symbol, SCALP_PROFIT_MAX_SCAN);
+    const merged = mergePendingScalpTrades(dbRows, dbTotal, pendingTradeWrites, queryFrom, time, symbol, dbTruncated, SCALP_PROFIT_MAX_SCAN);
+    const { summary, points: curvePoints, downsampled } = buildScalpProfitSeries(merged.rows, points, merged.truncated);
+
+    let earliestTradeAt = store.earliestScalpTradeAt(symbol);
+    for (const item of pendingTradeWrites) {
+      if (symbol && item.pairKey !== symbol) continue;
+      earliestTradeAt = earliestTradeAt === null ? item.closedAt : Math.min(earliestTradeAt, item.closedAt);
+    }
+    const availablePairs = store.scalpTradePairs().filter(key => parseScalpPairKey(key) !== null);
+    if (pendingTradeWrites.length) {
+      const seen = new Set(availablePairs);
+      const extras: string[] = [];
+      for (const item of pendingTradeWrites) {
+        if (parseScalpPairKey(item.pairKey) !== null && !seen.has(item.pairKey)) {
+          seen.add(item.pairKey);
+          extras.push(item.pairKey);
+        }
+      }
+      extras.sort();
+      availablePairs.push(...extras);
+    }
+
+    const from = hours === 0
+      ? (earliestTradeAt !== null ? Math.min(earliestTradeAt, time) : Math.max(0, time - SCALP_PROFIT_RETENTION_DAYS * 86_400_000))
+      : queryFrom;
+
+    const view: ScalpProfitView = {
+      now: time,
+      hours,
+      from,
+      to: time,
+      retentionDays: SCALP_PROFIT_RETENTION_DAYS,
+      symbol,
+      tradesSince: scalpTradesSince,
+      earliestTradeAt,
+      tradesTotal: merged.total,
+      pointsShown: curvePoints.length,
+      downsampled,
+      availablePairs,
+      summary,
+      points: curvePoints,
+    };
+    if (scalpProfitCache.size >= SCALP_PROFIT_CACHE_MAX) scalpProfitCache.clear();
+    scalpProfitCache.set(cacheKey, { at: time, epoch: scalpProfitEpoch, value: view });
     return view;
   }
   function scalpConfig(body: unknown, command?: DexCommandWrite): ScalpLiveConfig | Promise<ScalpLiveConfig> {
@@ -2716,6 +2858,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       await new Promise(resolve => setImmediate(resolve));
     }
     if (prunedScalp > 0) scalpTelemetryEpoch++;
+    let prunedProfit = 0;
+    while (!stopped()) {
+      const deleted = store.pruneScalpTrades(time, PRUNE_BATCH);
+      prunedProfit += deleted;
+      if (deleted < PRUNE_BATCH) break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (prunedProfit > 0) scalpProfitEpoch++;
     firsts.clear(); firstSample = undefined;
   }
   function firstOf(key: string): number | null {
@@ -4468,7 +4618,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
-      scalp: scalpView, scalpTelemetry: scalpTelemetryView, scalpConfig, scalpClose, scalpDismiss, scalpResume,
+      scalp: scalpView, scalpTelemetry: scalpTelemetryView, scalpProfit: scalpProfitView, scalpConfig, scalpClose, scalpDismiss, scalpResume,
       arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown, account?: unknown) => entropyCost.view(from, to, limit, account),
       entropyCostSync: () => entropyCost.sync(true),

@@ -29,6 +29,7 @@ import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adapti
 import { DEFAULT_SCALP_LIVE_LIMITS, SCALP_PRESET_MAP } from '../src/varlighter/scalp.ts';
 import { SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_SUMMARY_KEY, type ScalpClosedTrade } from '../src/varlighter/scalp-live.ts';
 import { addLinkSample, createLinkBucket, floorMinute, type ScalpLinkBucket, type ScalpLinkMetric, type StoredScalpOrder } from '../src/varlighter/scalp-telemetry.ts';
+import type { StoredScalpTrade } from '../src/varlighter/scalp-profit.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { SETTINGS_KEY } from '../src/varlighter/engine.ts';
 import type { OrderBenchProbeView, OrderBenchRunView, Settings } from '../src/varlighter/views.ts';
@@ -329,6 +330,73 @@ const now = Date.now();
     },
   ];
   store.setState(SCALP_LIVE_HISTORY_KEY, scalpTrades, now);
+  // 预写入跨 18 天、含双标的、新旧返佣口径（0% / 80% / 130% 负净费）、阶段回撤与同毫秒合并的剥头皮平仓流水，便于验收盈利曲线与覆盖提示。
+  store.setState('scalpTradesSince', now - 10 * 86_400_000, now);
+  const makeSeedTrade = (
+    id: string,
+    pairKey: string,
+    ageHours: number,
+    holdSec: number,
+    side: 'buy' | 'sell',
+    grossUsd: number,
+    grossFeesUsd: number,
+    rebateRate: number,
+    reason: string,
+    notionalUsd = 500,
+  ): StoredScalpTrade => {
+    const closedAt = Math.round(now - ageHours * 3_600_000);
+    const rebateUsd = grossFeesUsd * rebateRate;
+    const feesUsd = grossFeesUsd - rebateUsd;
+    const netBeforeRebateUsd = grossUsd - grossFeesUsd;
+    const netUsd = grossUsd - feesUsd;
+    const isNvda = pairKey.includes('NVDA');
+    const entryPrice = isNvda ? 144.2 : 61.1;
+    const qty = Number((notionalUsd / entryPrice).toFixed(2));
+    const exitPrice = Number((entryPrice + (side === 'buy' ? 1 : -1) * (grossUsd / Math.max(qty, 0.01))).toFixed(4));
+    return {
+      id,
+      pairKey,
+      symbol: isNvda ? 'NVDA' : 'SNDK',
+      entropySymbol: isNvda ? 'io:NVDA' : 'io:SNDK',
+      side,
+      openedAt: closedAt - holdSec * 1_000,
+      closedAt,
+      qty,
+      entryPrice,
+      exitPrice,
+      notionalUsd,
+      grossUsd,
+      feesUsd,
+      grossFeesUsd,
+      rebateUsd,
+      netBeforeRebateUsd,
+      netBeforeRebateBps: notionalUsd > 0 ? (netBeforeRebateUsd / notionalUsd) * 10_000 : 0,
+      netUsd,
+      netBps: notionalUsd > 0 ? (netUsd / notionalUsd) * 10_000 : 0,
+      reason,
+      estimated: false,
+    };
+  };
+  const sameMsAgeHours = 36;
+  const seedProfitTrades: StoredScalpTrade[] = [
+    makeSeedTrade('preview-p-01', 'binance:SNDKUSDT|entropy:SNDK', 420, 18, 'buy', 0.92, 0.086, 0, 'flip'),
+    makeSeedTrade('preview-p-02', 'binance:NVDAUSDT|entropy:NVDA', 360, 24, 'sell', -0.45, 0.052, 0, 'reverse', 300),
+    makeSeedTrade('preview-p-03', 'binance:SNDKUSDT|entropy:SNDK', 290, 15, 'buy', 1.15, 0.086, 0.8, 'flip'),
+    makeSeedTrade('preview-p-04', 'binance:NVDAUSDT|entropy:NVDA', 210, 22, 'buy', 0.64, 0.052, 0.8, 'trail', 300),
+    makeSeedTrade('preview-p-05', 'binance:SNDKUSDT|entropy:SNDK', 152, 16, 'sell', 1.38, 0.086, 1.3, 'flip'),
+    makeSeedTrade('preview-p-06', 'binance:NVDAUSDT|entropy:NVDA', 136, 19, 'buy', 0.72, 0.052, 1.3, 'trail', 300),
+    makeSeedTrade('preview-p-07', 'binance:SNDKUSDT|entropy:SNDK', 118, 35, 'buy', -1.24, 0.086, 1.3, 'reverse'),
+    makeSeedTrade('preview-p-08', 'binance:SNDKUSDT|entropy:SNDK', 102, 28, 'sell', -0.88, 0.086, 1.3, 'timeout'),
+    makeSeedTrade('preview-p-09', 'binance:NVDAUSDT|entropy:NVDA', 88, 14, 'sell', 0.96, 0.052, 1.3, 'trail', 300),
+    makeSeedTrade('preview-p-10', 'binance:SNDKUSDT|entropy:SNDK', 66, 12, 'buy', 1.55, 0.086, 1.3, 'flip'),
+    makeSeedTrade('preview-p-11', 'binance:NVDAUSDT|entropy:NVDA', 54, 21, 'buy', 0.58, 0.052, 1.3, 'reverse', 300),
+    makeSeedTrade('preview-p-12', 'binance:SNDKUSDT|entropy:SNDK', sameMsAgeHours, 11, 'sell', 0.74, 0.086, 1.3, 'flip'),
+    makeSeedTrade('preview-p-13', 'binance:NVDAUSDT|entropy:NVDA', sameMsAgeHours, 9, 'buy', 0.42, 0.052, 1.3, 'trail', 300),
+    makeSeedTrade('preview-p-14', 'binance:SNDKUSDT|entropy:SNDK', 20, 17, 'buy', -0.52, 0.086, 1.3, 'reverse'),
+    makeSeedTrade('preview-p-15', 'binance:NVDAUSDT|entropy:NVDA', 12, 13, 'sell', 0.89, 0.052, 1.3, 'trail', 300),
+    makeSeedTrade('preview-p-16', 'binance:SNDKUSDT|entropy:SNDK', 5, 10, 'buy', 1.26, 0.086, 1.3, 'flip'),
+  ];
+  store.backfillScalpTrades(seedProfitTrades);
   // 预写入跨 10 天的剥头皮下单与链路延时遥测，便于在 1 小时 / 6 小时 / 1 天 / 3 天 / 7 天 / 14 天间切换验收（14 天触发覆盖起点提示）。
   store.setState('scalpTelemetrySince', now - 10 * 86_400_000, now);
   const seedTelemetryOrders: StoredScalpOrder[] = [
@@ -372,16 +440,49 @@ const now = Date.now();
   pushSeedMinute(7_200, 35, 8.0, 9.8, 80);
   pushSeedMinute(13_000, 42, 9.5, 11.2, 90);
   store.mergeScalpLinkHist(seedLinkItems);
+  const allPreviewTrades = [
+    ...seedProfitTrades,
+    ...scalpTrades.map(t => ({
+      pairKey: t.pairKey,
+      closedAt: t.closedAt,
+      grossUsd: t.grossUsd,
+      feesUsd: t.feesUsd,
+      grossFeesUsd: t.grossFeesUsd ?? t.feesUsd,
+      rebateUsd: t.rebateUsd ?? 0,
+      netBeforeRebateUsd: t.netBeforeRebateUsd ?? (t.netUsd - (t.rebateUsd ?? 0)),
+      netUsd: t.netUsd,
+    })),
+  ];
+  const todayUtc = Math.floor(now / 86_400_000) * 86_400_000;
+  const sumPreview = (list: typeof allPreviewTrades) => list.reduce((acc, item) => {
+    acc.trades++;
+    if (item.netUsd > 0) acc.wins++;
+    acc.netUsd += item.netUsd;
+    acc.grossUsd += item.grossUsd;
+    acc.feesUsd += item.feesUsd;
+    acc.grossFeesUsd += item.grossFeesUsd;
+    acc.rebateUsd += item.rebateUsd;
+    acc.netBeforeRebateUsd += item.netBeforeRebateUsd;
+    return acc;
+  }, { trades: 0, wins: 0, netUsd: 0, grossUsd: 0, feesUsd: 0, grossFeesUsd: 0, rebateUsd: 0, netBeforeRebateUsd: 0 });
+  const todaySum = sumPreview(allPreviewTrades.filter(item => item.closedAt >= todayUtc));
+  const totalSum = sumPreview(allPreviewTrades);
+  const byPairPreview = Object.fromEntries(
+    [...new Set(allPreviewTrades.map(item => item.pairKey))].map(pairKey => [
+      pairKey,
+      { pairKey, ...sumPreview(allPreviewTrades.filter(item => item.pairKey === pairKey)) },
+    ]),
+  );
   store.setState(SCALP_LIVE_SUMMARY_KEY, {
-    day: Math.floor(now / 86_400_000) * 86_400_000,
-    dayNetUsd: 0.58495,
-    dayGrossFeesUsd: 0.1065,
-    dayRebateUsd: 0.11245,
-    dayNetBeforeRebateUsd: 0.4725,
-    totals: { trades: 2, wins: 1, netUsd: 0.58495, grossUsd: 0.579, feesUsd: -0.00595, grossFeesUsd: 0.1065, rebateUsd: 0.11245, netBeforeRebateUsd: 0.4725 },
-    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 2, wins: 1, netUsd: 0.58495, grossUsd: 0.579, feesUsd: -0.00595, grossFeesUsd: 0.1065, rebateUsd: 0.11245, netBeforeRebateUsd: 0.4725 } },
+    day: todayUtc,
+    dayNetUsd: todaySum.netUsd,
+    dayGrossFeesUsd: todaySum.grossFeesUsd,
+    dayRebateUsd: todaySum.rebateUsd,
+    dayNetBeforeRebateUsd: todaySum.netBeforeRebateUsd,
+    totals: totalSum,
+    byPair: byPairPreview,
   }, now);
-  store.event(now - 1_760_000, 'scalp', 'binance:SNDKUSDT|entropy:SNDK', '（预览）剥头皮配置与 2 笔示例成交已加载');
+  store.event(now - 1_760_000, 'scalp', 'binance:SNDKUSDT|entropy:SNDK', '（预览）剥头皮配置与 18 笔跨 18 天示例成交已加载');
   // 预写入近两天的账户权益快照（按 sha256("场所:标识").slice(0,16) 隔离），让账户资产页的权益走势图立即可见。
   const hashOf = (venue: string, id: string) => createHash('sha256').update(`${venue}:${id}`).digest('hex').slice(0, 16);
   const previewHashes = { lighter: hashOf('lighter', '1001'), rh: hashOf('rh', '2002'), entropy: hashOf('entropy', '0x' + 'ab'.repeat(20)), entropy_scalp: hashOf('entropy_scalp', '0x' + 'cd'.repeat(20)), xyz: hashOf('xyz', '0x' + 'ab'.repeat(20)) };

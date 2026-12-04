@@ -11,6 +11,7 @@ import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSumm
 import type { ScalpStatsView, ScalpTimedOrder } from './scalp-stats.ts';
 import type { LatencyDist } from './latency-window.ts';
 import type { ScalpTelemetryOrderSummary, StoredScalpOrder } from './scalp-telemetry.ts';
+import type { ScalpProfitPoint, ScalpProfitReasonStat, ScalpProfitSummary } from './scalp-profit.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
 import type { RecordSettings, RecordStats, RecordVenue } from './recorder.ts';
@@ -1073,4 +1074,31 @@ export interface ScalpTelemetryView {
   summary: ScalpTelemetryOrderSummary;
   link: ScalpTelemetryLinkView;
   orders: ScalpTelemetryOrderRow[];
+}
+
+/** 剥头皮按时间范围与标的查询的持久化盈利曲线与回撤视图（docs/dexspread.md 第 61 节）。 */
+export type { ScalpProfitPoint, ScalpProfitReasonStat, ScalpProfitSummary };
+
+export interface ScalpProfitView {
+  now: number;
+  /** 查询时间范围小时数；0 表示全部保留期。 */
+  hours: number;
+  from: number;
+  to: number;
+  retentionDays: number;
+  symbol: string | null;
+  /** 持久化剥头皮平仓流水首次启用的时刻（早于此时刻仅含升级前从内存历史回填的近期成交）。 */
+  tradesSince: number | null;
+  /** 本地平仓流水表里最早一笔成交的平仓时刻（按当前 symbol 过滤或全量）。 */
+  earliestTradeAt: number | null;
+  /** 窗口内实际总成交笔数（含未截断全量）。 */
+  tradesTotal: number;
+  /** 实际返回曲线点数（points=0 时为 0）。 */
+  pointsShown: number;
+  /** 是否因超出 points 预算执行了保峰谷降采样。 */
+  downsampled: boolean;
+  /** 历史曾成交的全部剥头皮配对键（不受当前 symbol 过滤影响）。 */
+  availablePairs: string[];
+  summary: ScalpProfitSummary;
+  points: ScalpProfitPoint[];
 }

@@ -147,6 +147,7 @@ interface FeedSlot {
 
 interface RecoveryBook {
   updateId: number | null;
+  at: number;
   mono: number;
   publish(): void;
 }
@@ -561,21 +562,29 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
   }
 
+  function canPublishRecoveryBook(sym: string, book: RecoveryBook, mono: number): boolean {
+    return mono - book.mono <= SCALP_LEAD_TOP_MAX_AGE_MS
+      && book.at >= (history.get(sym)?.at(-1)?.at ?? -Infinity)
+      && (book.updateId ?? -Infinity) >= (lastUpdateId.get(sym) ?? -Infinity);
+  }
+
   function takeOverRecoveredSlot(slot: FeedSlot, liveBook?: RecoveryBook): boolean {
     const recovery = gapRecovery;
     if (!recovery || recovery.candidate !== slot || slot.subscriptions.get(recovery.symbol)?.confirmByMono !== null) return false;
     const mono = monoNow();
     if (mono >= recovery.deadlineMono) return false;
-    const original = slots.find(peer => peer !== slot && !peer.connected) ?? recovery.original;
     const at = now();
+    if (currentTop(recovery.symbol, at) !== null) {
+      dropSlot(slot, null, false);
+      return false;
+    }
+    const original = slots.find(peer => peer !== slot && !peer.connected) ?? recovery.original;
     for (const [sym, request] of original.subscriptions) {
       if (request.confirmByMono !== null) continue;
       if (slot.subscriptions.get(sym)?.confirmByMono !== null) return false;
-      if (sym === recovery.symbol || currentTop(sym, at) === null) continue;
+      if (currentTop(sym, at) === null) continue;
       const book = recovery.books.get(sym);
-      const latestId = lastUpdateId.get(sym);
-      if (!book || mono - book.mono > SCALP_LEAD_TOP_MAX_AGE_MS
-          || (latestId !== undefined && (book.updateId ?? -Infinity) < latestId)) return false;
+      if (!book || !canPublishRecoveryBook(sym, book, mono)) return false;
     }
     slots.pop();
     slot.index = original.index;
@@ -693,15 +702,16 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         const requiredId = Math.max(prevId ?? -Infinity, recovery.books.get(sym)?.updateId ?? -Infinity);
         let liveBook: RecoveryBook | undefined;
         if ((updateId ?? -Infinity) >= requiredId) {
-          liveBook = {
-            updateId, mono,
+          const book: RecoveryBook = {
+            updateId, at, mono,
             publish() {
               if (slot.socket !== ws || closed || stopSignal.aborted || slot.subscriptions.get(sym) !== request
-                  || monoNow() - mono > SCALP_LEAD_TOP_MAX_AGE_MS || (history.get(sym)?.at(-1)?.at ?? -Infinity) > at) return;
+                  || !canPublishRecoveryBook(sym, book, monoNow())) return;
               handleTicker(data, mono, at, true, clockOffset);
             },
           };
-          recovery.books.set(sym, liveBook);
+          recovery.books.set(sym, book);
+          liveBook = book;
         }
         if (!takeOverRecoveredSlot(slot, liveBook) || !liveBook || slot.subscriptions.get(sym) !== request) return;
       }
@@ -898,7 +908,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
 
   function recoverBlockedQuote(tNow: number, mono: number): void {
     if (gapRecovery) {
-      if (mono >= gapRecovery.deadlineMono || !wantedSymbols().includes(gapRecovery.symbol)) {
+      if (mono >= gapRecovery.deadlineMono || !wantedSymbols().includes(gapRecovery.symbol)
+          || currentTop(gapRecovery.symbol, tNow) !== null) {
         dropSlot(gapRecovery.candidate, null, false);
       } else {
         takeOverRecoveredSlot(gapRecovery.candidate);

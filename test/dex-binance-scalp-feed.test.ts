@@ -686,15 +686,44 @@ test('槽位全部在线时接管须追平其他盘口，并保留原时刻收�
   active.push({ ...aapl, u: 62, b: '161.05' });
   replacement.push({ ...amzn, u: 71 });
   assert.equal(active.readyState, 1, '候选 AAPL 盘口已被原连接的更新超越');
+  active.push({ ...amzn, u: 72 });
+  replacement.push({ ...aapl, u: 64, b: '161.07' });
+  advance(1, false);
+  active.push({ ...aapl, u: 63, b: '161.06' });
+  replacement.push({ ...amzn, u: 72 });
+  assert.equal(active.readyState, 1, '接管证据也必须保持已记录行情的接收顺序');
   const previousNvdaTicks = ticks.filter(sym => sym === 'NVDAUSDT').length;
-  replacement.push({ ...aapl, u: 62, b: '161.05' });
+  replacement.push({ ...aapl, u: 64, b: '161.07' });
   assert.equal(active.readyState, 3);
-  assert.equal(feed.top('AAPLUSDT')?.bid, 161.05);
+  assert.equal(feed.top('AAPLUSDT')?.bid, 161.07);
   const quote = { bid: 180.1, ask: 180.12, at: quoteAt };
   assert.deepEqual(feed.top('NVDAUSDT'), quote, '无需再收到一笔 NVDA 才能恢复');
   assert.deepEqual(feed.topAt('NVDAUSDT', quoteAt), quote);
   assert.equal(ticks.filter(sym => sym === 'NVDAUSDT').length, previousNvdaTicks);
   assert.deepEqual(lagSamples, [{ at: quoteAt, rawMs: 12, queueMs: 5, wireRawMs: 7, clockOffsetMs: null }]);
+});
+
+test('旧路自行恢复最新行情时取消正在等待的替代连接', async t => {
+  const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA'], 2);
+  const [first, active] = sockets.map(({ socket }) => socket);
+  const nvda = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
+  advance(45_000);
+  first.push({ ...nvda, u: 40 });
+  first.push({ result: [], id: latestRequestId(first, 'LIST_SUBSCRIPTIONS') });
+  active.push({ result: ['nvdausdt@bookTicker'], id: latestRequestId(active, 'LIST_SUBSCRIPTIONS') });
+  active.push({ ...nvda, u: 41, T: now() - 10 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  advance(0);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  advance(5_000);
+  const replacement = sockets.slice(2).find(entry => entry.index === 1)?.socket;
+  assert.ok(replacement);
+  replacement.open();
+  active.push({ ...nvda, u: 42, T: now() });
+  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  replacement.push({ result: null, id: latestRequestId(replacement, 'SUBSCRIBE') });
+  assert.equal(replacement.readyState, 3);
+  assert.equal(active.readyState, 1);
 });
 
 test('频繁改订与无关标的活跃时，清单核对的原截止时间仍然生效', async t => {

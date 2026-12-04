@@ -8,7 +8,13 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_ROUTES, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_ROUTES, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenAssetPositionsView, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
+import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
+import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
+import { createAssetStore } from '../src/asset/store.ts';
+import { importLedger } from '../src/asset/import.ts';
+import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
+import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
 import { createRedactor, identifierField } from '../src/read-redact.ts';
 import { createOndoModule } from '../src/service/ondo.ts';
 import type { UpdateView } from '../src/service/update-types.ts';
@@ -141,8 +147,23 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal((await both.json() as { code: string }).code, 'token_cookie');
     const page = await s.read(token, '/');
     assert.equal(page.headers.get('set-cookie'), null, '令牌换不到 cookie');
-    // The list itself: only GET reads, none of them an asset, import, exchange or stream route.
-    for (const { path } of READ_TOKEN_ROUTES) assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|balances|rewards|market|preview|rfq|bootstrap|instruments|session|read-token|check|apply/);
+    // The list itself: only GET reads; asset exposes /api/asset/positions only, never ledger/flows/connections/fills/import/streams.
+    for (const { path } of READ_TOKEN_ROUTES) {
+      if (path === '/api/asset/positions') continue;
+      assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|balances|rewards|market|preview|rfq|bootstrap|instruments|session|read-token|check|apply/);
+    }
+    assert.equal(readTokenScope(new URL('/api/asset/positions', 'http://x')), 'portfolio');
+    assert.equal(readTokenScope(new URL('/api/asset/positions?exchange=binance&wait=1&schemaVersion=1', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/asset/positions?owner=x', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/asset/positions?foo=1', 'http://x')), false);
+    for (const blockedAsset of ['/api/asset/state', '/api/asset/ledger', '/api/asset/history', '/api/asset/daily-changes', '/api/asset/withdrawals', '/api/asset/cash-flows', '/api/asset/period?id=p1', '/api/asset/fills?market=oil', '/api/asset/variational/session']) {
+      assert.equal(readTokenAllows(new URL(blockedAsset, 'http://x')), false, blockedAsset);
+      assert.equal((await s.read(token, blockedAsset)).status, 403, blockedAsset);
+    }
+    for (const blockedAssetPost of ['/api/asset/sync', '/api/asset/connections', '/api/asset/assets/edit', '/api/asset/fx', '/api/asset/withdrawals/add', '/api/asset/cash-flows', '/api/asset/import']) {
+      const response = await s.read(token, blockedAssetPost, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
+      assert.equal(response.status, 403, blockedAssetPost);
+    }
     // Gold-oil as hynix: its state (accounts, positions, jobs) is readable, its books are not.
     assert.equal(readTokenAllows(new URL('/api/goldoil/state', 'http://x')), true);
     // history=0 only shortens the answer; funding would ask the exchange.
@@ -443,7 +464,7 @@ test('只读令牌范围：范围外的接口 403 token_scope 并写明范围；
   try {
     const system = await s.generate(['system'], '只看系统');
     assert.equal((await s.read(system, '/api/status')).status, 200);
-    for (const [path, scope] of [['/api/state', 'portfolio'], ['/api/news', 'public'], ['/api/oil/state', 'portfolio']] as const) {
+    for (const [path, scope] of [['/api/state', 'portfolio'], ['/api/news', 'public'], ['/api/oil/state', 'portfolio'], ['/api/asset/positions', 'portfolio']] as const) {
       const refused = await s.read(system, path);
       assert.equal(refused.status, 403, path);
       const body = await refused.json() as { code: string; scope: string; message: string };
@@ -1000,4 +1021,261 @@ test('只读令牌：接受 gzip 且应答不小于 16 KiB 时压缩发出，413
     assert.match(audit[0]!, /→ 200，\d+ 字节（gzip \d+）/);
     assert.ok(!audit[1]!.includes('gzip'));
   } finally { await s.close(); }
+});
+
+test('只读令牌：/api/asset/positions 真实持仓投影剔除 revision/name/positions.id/cycle.evidence，打码账户并支持单所冷刷等待', async () => {
+  clock.now = Date.UTC(2026, 10, 19);
+  const workDir = mkdtempSync(join(tmpdir(), 'tp-read-token-asset-'));
+  const wbFile = join(workDir, 'workbench.sqlite');
+  const dataDir = join(workDir, 'data');
+  const assetFile = join(dataDir, ASSET_DB_FILE);
+  const ASTER_UUID = '550e8400-e29b-41d4-a716-446655440000';
+  const ASTER_NAME = '张三私密大号-alice@example.com';
+  const ASTER_PK = '0x' + '11'.repeat(32);
+  const BN_KEY = 'bn-readonly-key-secret-0001';
+  const BN_SEC = 'bn-readonly-sec-secret-0002';
+  const EVIDENCE_ID = 'trade-secret-99887766';
+  const calls: string[] = [];
+  let resolveCycleDone!: () => void;
+  const cycleDone = new Promise<void>(resolve => { resolveCycleDone = resolve; });
+  let store: ReturnType<typeof createAssetStore> | undefined;
+  let s: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    writeWorkbenchLedger(wbFile, { now: clock.now });
+    importLedger({ from: wbFile, owner: OWNER, dataDir, now: () => clock.now });
+    writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64) + '\n', { mode: 0o600, flag: 'wx' });
+    const seedDb = openAssetDb(assetFile, { mode: 'service' });
+    try { seedDb.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run(); } finally { seedDb.close(); }
+    const bigEvidenceRows = Array.from({ length: 400 }, (_, i) => ({
+      id: `${EVIDENCE_ID}-${i}`, time: new Date(clock.now - i * 1000).toISOString(), kind: 'fill' as const, status: 'included' as const,
+      quantity: '1', price: '51000', fraction: '1', side: 'sell' as const, closingQuantity: null,
+      realizedPnl: '0', fee: '-1', feeCurrency: 'USDT', amount: null, currency: 'USDT', reason: 'padding-'.repeat(40),
+    }));
+    store = createAssetStore(assetFile, {
+      now: () => clock.now,
+      sources: {
+        quotes: async () => ({}),
+        yuanQuote: async () => ({ rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(clock.now).toISOString(), rateDate: null, error: null } }),
+        syncBinance: async () => ({ total: 50000, details: [] }),
+        syncAster: async () => ({ total: 10000, details: [] }),
+        validateAsterWallet: () => ({ address: ADDRESS }),
+      },
+      positions: {
+        permission: async () => {},
+        read: async (c, id) => {
+          calls.push(`${c.exchange}:${id}`);
+          if (c.exchange === 'binance' && id === 'pm-um') {
+            return [{ ...makeAssetPosition('BTCUSDT', 'short', '1.85', 'BTC'), entryPrice: '51818.63', markPrice: '51004', unrealizedPnl: '1507', pnlCurrency: 'USDT' }];
+          }
+          if (c.exchange === 'binance' && id === 'options') {
+            return [{ ...makeAssetPosition('BTC-261211-52000-C', 'short', '1', 'BTC'), entryPrice: '1230', markPrice: '1244', unrealizedPnl: '-14', pnlCurrency: 'USDT' }];
+          }
+          if (c.exchange === 'binance' && (id === 'um' || id === 'cm')) throw new Error('classic unavailable');
+          if (c.exchange === 'aster') {
+            return [{ ...makeAssetPosition('XAUUSDT', 'long', '5', 'XAU'), entryPrice: '4000', markPrice: '4010', unrealizedPnl: '50', pnlCurrency: 'USDT' }];
+          }
+          return [];
+        },
+        cycle: async (_c, _scope, req) => {
+          resolveCycleDone();
+          return {
+            status: 'complete', since: new Date(clock.now - 3600_000).toISOString(), closedQuantity: '0', closePrice: null,
+            realizedPnl: '120', fees: '-5', funding: '3', net: '118', currency: 'USDT',
+            note: `调试 https://internal.local/api 10.0.0.8 ${ADDRESS} ${req.position.symbol}`,
+            updatedAt: new Date(clock.now).toISOString(),
+            evidence: { version: 1, coverageStart: new Date(clock.now - 3600_000).toISOString(), coverageEnd: new Date(clock.now).toISOString(), openingFound: true, totalRows: bigEvidenceRows.length, truncated: false, rows: bigEvidenceRows },
+          };
+        },
+      },
+    });
+    await store.connect({ exchange: 'binance', apiKey: BN_KEY, apiSecret: BN_SEC });
+    await store.saveAsterAccount({ id: ASTER_UUID, name: ASTER_NAME, walletAddress: ADDRESS, privateKey: ASTER_PK }, false);
+
+    s = await start({ extra: { asset: store } });
+    const portToken = await s.generate(['portfolio'], '持仓');
+    const pubToken = await s.generate(['public'], '行情');
+    const pubRes = await s.read(pubToken, '/api/asset/positions');
+    assert.equal(pubRes.status, 403);
+    await pubRes.text();
+
+    // 1. 单所冷刷（exchange=binance）：默认 wait=1 直接返回 live，不触碰 aster
+    const binRes = await s.read(portToken, '/api/asset/positions?exchange=binance');
+    assert.equal(binRes.status, 200);
+    const binText = await binRes.text();
+    assert.ok(!binText.includes(BN_KEY) && !binText.includes(BN_SEC));
+    assert.ok(!binText.includes(EVIDENCE_ID) && !binText.includes('evidence'));
+    assert.ok(!binText.includes('revision'));
+    assert.equal(calls.some(c => c.startsWith('aster:')), false, '单所查询 binance 不应触发 aster');
+    const binJson = JSON.parse(binText) as { exchanges: { id: string; accounts: { accountId: string; scopes: { id: string; status: string; positions: Record<string, unknown>[] }[] }[] }[] };
+    assert.deepEqual(binJson.exchanges.map(e => e.id), ['binance']);
+    const bnAcct = binJson.exchanges[0]!.accounts[0]!;
+    assert.match(bnAcct.accountId, /^acct-[0-9a-f]{8}$/);
+    const pmUm = bnAcct.scopes.find(sc => sc.id === 'pm-um')!;
+    const opt = bnAcct.scopes.find(sc => sc.id === 'options')!;
+    assert.equal(pmUm.status, 'live');
+    assert.equal(pmUm.positions[0]!.symbol, 'BTCUSDT');
+    assert.equal('id' in pmUm.positions[0]!, false, 'positions[].id 须剔除');
+    assert.equal(opt.status, 'live');
+    assert.equal(opt.positions[0]!.symbol, 'BTC-261211-52000-C');
+
+    // 2. 令牌 HTTP 参数校验：白名单外参数 403 read_only，非法/重复参数 400
+    for (const extra of ['?exchange=binance&extra=1', '?waitMs=1000']) {
+      const res = await s.read(portToken, '/api/asset/positions' + extra);
+      assert.equal(res.status, 403, extra);
+      await res.text();
+    }
+    for (const bad of ['?exchange=gate', '?wait=2', '?schemaVersion=2', '?exchange=binance&exchange=okx', '?wait=0&wait=1']) {
+      const res = await s.read(portToken, '/api/asset/positions' + bad);
+      assert.equal(res.status, 400, bad);
+      await res.text();
+    }
+
+    // 3. 全所查询（含 Aster 自定义敏感名、UUID 与大体积 cycle.evidence）：确定性等待 cycle 落槽，不触发 413、彻底脱敏且会话可反查别名
+    await store.positions({ exchange: 'aster', wait: true });
+    await cycleDone;
+    type AllPositionsResp = { exchanges: { id: string; accounts: { accountId: string; scopes: { id: string; positions: { symbol: string; cycle?: { status?: string; note?: string; net?: string } }[] }[] }[] }[] };
+    let allJson!: AllPositionsResp;
+    let allText = '';
+    for (let i = 0; i < 40; i++) {
+      const resp: Response = await s.read(portToken, '/api/asset/positions');
+      assert.equal(resp.status, 200, '剔除大体积 cycle.evidence 后不应 413');
+      allText = await resp.text();
+      allJson = JSON.parse(allText) as AllPositionsResp;
+      const pmCycle = allJson.exchanges.find(e => e.id === 'binance')!.accounts[0]!.scopes.find(sc => sc.id === 'pm-um')!.positions[0]?.cycle;
+      if (pmCycle?.status === 'complete') break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const pmCycle = allJson.exchanges.find(e => e.id === 'binance')!.accounts[0]!.scopes.find(sc => sc.id === 'pm-um')!.positions[0]?.cycle;
+    assert.equal(pmCycle?.status, 'complete', 'cycle 须已落槽以便验证脱敏与大体积 evidence 剔除');
+    assert.equal(pmCycle?.net, '118');
+    assert.match(pmCycle?.note ?? '', /\[URL\]/);
+    assert.match(pmCycle?.note ?? '', /\[IP\]/);
+    assert.match(pmCycle?.note ?? '', /addr-[0-9a-f]{8}/);
+    for (const leak of [ASTER_UUID, ASTER_NAME, ADDRESS, BN_KEY, BN_SEC, EVIDENCE_ID, 'https://internal.local', '10.0.0.8', '"revision"', '"evidence"']) {
+      assert.equal(allText.includes(leak), false, `令牌应答不得包含 ${leak}`);
+    }
+    const asterAcct = allJson.exchanges.find(e => e.id === 'aster')!.accounts.find(a => a.scopes.some(sc => sc.positions.length > 0))!;
+    assert.match(asterAcct.accountId, /^acct-[0-9a-f]{8}$/);
+    // 会话端可反查别名回 aster:<UUID>
+    const lookupRes = await fetch(`${s.base}/api/read-token/lookup`, {
+      method: 'POST',
+      headers: { cookie: s.cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ alias: asterAcct.accountId }),
+    });
+    assert.equal(lookupRes.status, 200);
+    assert.equal((await lookupRes.json() as { original: string }).original, `aster:${ASTER_UUID}`);
+
+    // 4. 会话读取仍拿到完整未脱敏结构（含 id、name、revision、positions[].id、cycle.evidence）
+    const sessAsterRes = await fetch(`${s.base}/api/asset/positions?exchange=aster`, { headers: { cookie: s.cookie } });
+    assert.equal(sessAsterRes.status, 200);
+    const sessAsterText = await sessAsterRes.text();
+    assert.ok(sessAsterText.includes(ASTER_UUID) && sessAsterText.includes(ASTER_NAME) && sessAsterText.includes('"revision"'));
+    const sessBinRes = await fetch(`${s.base}/api/asset/positions?exchange=binance`, { headers: { cookie: s.cookie } });
+    assert.equal(sessBinRes.status, 200);
+    const sessBinText = await sessBinRes.text();
+    assert.ok(sessBinText.includes('"evidence"') && sessBinText.includes(EVIDENCE_ID), '会话读 binance 仍保留大体积 cycle.evidence');
+
+    // 5. 直接单测 readTokenAssetPositionsView 不会透传任何未来新增的未知字段
+    const projected = readTokenAssetPositionsView({
+      schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+      exchanges: [{ id: 'binance', name: 'Binance', accounts: [{ id: 'default', name: '敏感名', configured: true, revision: 'a'.repeat(64), extraAcct: 'LEAK', scopes: [{ id: 'um', label: 'UM', status: 'live', refreshing: false, fetchedAt: null, error: null, positions: [{ ...makeAssetPosition('BTCUSDT', 'long', '1', 'BTC'), extraPos: 'LEAK' } as never] }] } as never] }],
+    });
+    assert.equal(JSON.stringify(projected).includes('LEAK'), false);
+    assert.equal(JSON.stringify(projected).includes('敏感名'), false);
+    assert.equal(JSON.stringify(projected).includes('a'.repeat(64)), false);
+  } finally {
+    await s?.close();
+    store?.close();
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('只读令牌：HTTP 客户端断连中断 /api/asset/positions?wait=1 立即释放并发槽、记录连接中断且后台刷新照常完成', async () => {
+  clock.now = Date.UTC(2026, 10, 19);
+  const workDir = mkdtempSync(join(tmpdir(), 'tp-read-token-disc-'));
+  const wbFile = join(workDir, 'workbench.sqlite');
+  const dataDir = join(workDir, 'data');
+  const assetFile = join(dataDir, ASSET_DB_FILE);
+  let resolveEntered!: () => void;
+  const entered = new Promise<void>(resolve => { resolveEntered = resolve; });
+  let releaseRead!: () => void;
+  const holdRead = new Promise<void>(resolve => { releaseRead = resolve; });
+  let readAborted = false;
+  let store: ReturnType<typeof createAssetStore> | undefined;
+  let s: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    writeWorkbenchLedger(wbFile, { now: clock.now });
+    importLedger({ from: wbFile, owner: OWNER, dataDir, now: () => clock.now });
+    writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '2'.repeat(64) + '\n', { mode: 0o600, flag: 'wx' });
+    const seedDb = openAssetDb(assetFile, { mode: 'service' });
+    try { seedDb.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run(); } finally { seedDb.close(); }
+    store = createAssetStore(assetFile, {
+      now: () => clock.now,
+      sources: {
+        quotes: async () => ({}),
+        yuanQuote: async () => ({ rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(clock.now).toISOString(), rateDate: null, error: null } }),
+        syncBinance: async () => ({ total: 50000, details: [] }),
+        syncAster: async () => ({ total: 0, details: [] }),
+      },
+      positions: {
+        permission: async () => {},
+        cycle: null,
+        read: async (_c, id, signal) => {
+          if (id === 'pm-um') {
+            signal.addEventListener('abort', () => { readAborted = true; });
+            resolveEntered();
+            await holdRead;
+            return [makeAssetPosition('BTCUSDT', 'short', '2.45', 'BTC')];
+          }
+          if (id === 'um' || id === 'cm') throw new Error('classic unavailable');
+          return [];
+        },
+      },
+    });
+    await store.connect({ exchange: 'binance', apiKey: 'disc-key-0001', apiSecret: 'disc-sec-0002' });
+    s = await start({ extra: { asset: store } });
+    const token = await s.generate(['portfolio'], '断连测试');
+
+    // 占满单令牌 2 并发槽并确认第 3 路触发 429，再双双从客户端断连
+    const ac1 = new AbortController(), ac2 = new AbortController();
+    const req1 = s.read(token, '/api/asset/positions?exchange=binance&wait=1', { signal: ac1.signal }).catch(() => null);
+    await entered;
+    const req2 = s.read(token, '/api/asset/positions?exchange=binance&wait=1', { signal: ac2.signal }).catch(() => null);
+    let saw429 = false;
+    for (let i = 0; i < 40; i++) {
+      const probe = await s.read(token, '/api/asset/positions?exchange=binance&wait=0');
+      await probe.text();
+      if (probe.status === 429) { saw429 = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(saw429, true, '两路 wait=1 应已占满单令牌 2 并发槽');
+    ac1.abort();
+    ac2.abort();
+    await Promise.all([req1, req2]);
+
+    // 等待服务端 close 事件记录连接中断并释放全部并发槽，随后请求不应 429
+    for (let i = 0; i < 40; i++) {
+      if (s.lines.filter(line => line.includes('/api/asset/positions') && line.includes('连接中断')).length >= 2) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(s.lines.filter(line => line.includes('/api/asset/positions') && line.includes('连接中断')).length >= 2, '审计日志须记录两次连接中断');
+    const quick = await s.read(token, '/api/asset/positions?exchange=binance&wait=0');
+    assert.equal(quick.status, 200, '断连后并发槽须已释放，不应 429');
+    await quick.text();
+    assert.equal(readAborted, false, '客户端断连不得中止后台共享刷新');
+
+    // 放行后台刷新后，再次读 wait=1 直接拿到已落槽的实时持仓
+    releaseRead();
+    const after = await s.read(token, '/api/asset/positions?exchange=binance&wait=1');
+    assert.equal(after.status, 200);
+    const body = await after.json() as { exchanges: { accounts: { scopes: { id: string; status: string; positions: { symbol: string }[] }[] }[] }[] };
+    const pmUm = body.exchanges[0]!.accounts[0]!.scopes.find(sc => sc.id === 'pm-um')!;
+    assert.equal(pmUm.status, 'live');
+    assert.equal(pmUm.positions[0]?.symbol, 'BTCUSDT');
+  } finally {
+    releaseRead();
+    await s?.close();
+    store?.close();
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });

@@ -27,7 +27,7 @@ export { currentLedger, readLedger } from './ledger-read.ts';
 import * as sync from './sync.ts';
 import type { AssetVariationalSession } from './types.ts';
 export type { AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
-import { connectionRow, createPositionsService, type PositionsServiceOptions } from './positions-service.ts';
+import { connectionRow, createPositionsService, type PositionsReadOptions, type PositionsServiceOptions } from './positions-service.ts';
 import { createOkxScanDirectory } from './okx-scan-directory.ts';
 import type { OkxDirectorySource } from '../chain-arb/okx-network.ts';
 import { createGateDepositSource } from './gate-deposit-proof.ts';
@@ -125,7 +125,7 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
    * The positions and fills of the saved connections (A-5), read-only and cached (the workbench's hub positions and
    * fills). Before the import every account is unconfigured. A failure throws (the HTTP layer answers 503).
    */
-  positions(): Promise<HubPositions>;
+  positions(options?: PositionsReadOptions): Promise<HubPositions>;
   fills(market: FillMarket): Promise<HubFills>;
   /** Shared Variational session endpoints reused by the asset connections panel. */
   variationalSession?: {
@@ -407,7 +407,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       await locked(async (database, lease) => writes.saveCashFlow(database, lease, await loadCashFlows(database), input, now()));
       return cashFlows();
     },
-    async positions() { return positionsService.read(await source(), vault.unseal); },
+    async positions(options?: PositionsReadOptions) { return positionsService.read(await source(), vault.unseal, options); },
     async fills(market) { return fillsService.read(await source(), vault.unseal, market); },
     ...(variationalSession ? {
       variationalSession: {

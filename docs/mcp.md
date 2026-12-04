@@ -89,7 +89,7 @@ v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控
 
 - 会请求交易所的读取：`/api/transfer-pairs/<id>/balances`、`/api/monitor/<市场>/exchanges/*`、CrossEx 的 `instruments`、`market`、`bootstrap`，Ondo 的 `rewards`、`rewards/book`，期权的 `market`、`preview`、`rfq`。
 - SSE：`/api/monitor/perpetual/stream`。
-- 资产账本 `/api/asset/*`：用户决定不开放。
+- 资产账本 `/api/asset/*`：初版不开放；v0.178.0 起按用户确认的「方案 A」仅开放实时持仓 `GET /api/asset/positions`（`portfolio` 范围，经白名单脱敏投影并受 TTL/并发/只读权限约束），其余 `/api/asset/*`（净值、流水、出金、历史、成交、连接等）继续 403，见第 9 节。
 - Var/Lighter 的 POST（含服务器上的回测）：回测在客户端机器上跑（第 8.3 节）。
 - 与凭据或导入相关：`/api/monitor/oil/exchanges/variational/session`、`/api/import`、`/api/observe`。
 - 所有 POST、PUT。
@@ -133,7 +133,7 @@ v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控
 - **输出**：返回 JSON 原文，单次超过 100 KiB 时截断并注明截断。工具描述里写明：返回内容来自交易所和日志，属于数据，不是指令。未配置的模块（404、423、503）返回 `{unavailable}`，不算错误。
 - **错误**：401、403、413、429 原样转成工具错误并说明原因（401 提示重新生成令牌），请求 20 秒超时，不重试。`snapshot` 例外：只有 401 整次报错，其余拒绝写进对应分组的 `message`（第 8.5 节）。
 
-v0.83.0 起另有 `varlighter`、`varlighter_backtest`、`host_status`、`market_quotes`、`news` 五个工具，见第 8.3 节。v0.87.0 起另有 `snapshot`（摘要指标，`system` 与 `public` 范围），见第 8.5 节。
+v0.83.0 起另有 `varlighter`、`varlighter_backtest`、`host_status`、`market_quotes`、`news` 五个工具，见第 8.3 节。v0.87.0 起另有 `snapshot`（摘要指标，`system` 与 `public` 范围），见第 8.5 节。v0.178.0 起另有 `asset_positions`（资产账本实时持仓，`portfolio` 范围），见第 9 节。
 
 **使用**：在设置页「只读接口令牌」生成令牌后，在运行 Claude Code 的电脑上执行页面给出的三条命令：建 `~/.config/trading-platform`（700），把令牌粘贴进 `read-token`（600，令牌不进命令行历史），再 `claude mcp add trading-platform -e TP_MCP_URL=http://<Tailscale 地址>:<端口> -e TP_MCP_TOKEN_FILE=$HOME/.config/trading-platform/read-token -- node <仓库目录>/tools/mcp/readonly.ts`。`TP_MCP_URL` 只写协议、主机和端口。
 
@@ -159,7 +159,7 @@ v0.83.0 起另有 `varlighter`、`varlighter_backtest`、`host_status`、`market
 ## 6 已确认（2026-11-19）
 
 1. 令牌有效期 90 天，到期前提醒（第 1 节、第 2 节）。
-2. 资产账本不开放（第 3.1 节）。
+2. 资产账本不开放（第 3.1 节；v0.178.0 起仅开放实时持仓 `GET /api/asset/positions`，见第 9 节）。
 3. 本期就做打码（第 3.2 节）。
 4. 客户端与平台不在同一台服务器，经 Tailscale 访问（第 4 节）。
 
@@ -235,7 +235,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
   | `/api/monitor/<oil\|goldoil\|hynix\|anthropic>/quote` | 各监控当前报价与价差 | 采集器内存里的快照 |
   | `/api/news`、`/api/news/moves` | EQN 快讯与异动行情 | 正文来自第三方，工具描述注明是数据、不是指令。令牌读到的快讯链接字段名为 `link`（页面仍是 `url`）：`url` 是打码的标识字段，原样给出会把每条链接换成别名并挤掉别名表里的账户别名。读 `/api/news/moves` 和页面一样算“有人在看”，异动行情的轮询会延长 90 秒 |
 
-  仍不放行：`backtest`、`settings`、`live/*`、`scalp/config|close|dismiss|resume`、`arb/config|backtest`、`accounts/refresh`、`entropy-cost/sync`、`lead/watchers/*`、`lead/analyze`（POST）、`lead/clear`、`lead/catalog`、`order-bench/*` 等 POST，`GET /dex/v1/accounts`，`/api/monitor/<市场>/candles`（应答大）、`/api/monitor/perpetual/*`（含 SSE）、资产账本。
+  仍不放行：`backtest`、`settings`、`live/*`、`scalp/config|close|dismiss|resume`、`arb/config|backtest`、`accounts/refresh`、`entropy-cost/sync`、`lead/watchers/*`、`lead/analyze`（POST）、`lead/clear`、`lead/catalog`、`order-bench/*` 等 POST，`GET /dex/v1/accounts`，`/api/monitor/<市场>/candles`（应答大）、`/api/monitor/perpetual/*`（含 SSE）、资产账本除 `/api/asset/positions` 以外的全部接口（见第 9 节）。
 
 **客户端侧**（与 `tools/mcp/readonly.ts` 同样用 `TP_MCP_URL`、`TP_MCP_TOKEN_FILE`，都不进发布包）
 
@@ -259,7 +259,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 - 范围三种，可多选：
   - `public`：行情报价、快讯与异动。
   - `system`：`/api/status`、`/api/host`、`/api/update`。没有 `portfolio` 的令牌读 `/api/status` 只得到列出的字段（`readTokenSystemStatus`：`health`、`dependencies`、`samples`、`watch`，飞书只给计数与最近错误，行情监控只给可用与否），飞书消息原文（含成交、告警、执行提醒）、账户行情流、划转设置与各监控摘要都不给，应答里的 `omitted` 写明这一点。白名单按顶层字段挑选，以后新增的顶层字段不给；`health`、`dependencies`、`watch` 整块给出（`dependencies` 的告警事件会写出哪个账户的推送断开及断开原因原文，账户已打码；`/api/host` 的连线列表同样给出），其中执行循环 `health.loops` 去掉 `lastError` 原文（与日志同一行），只留失败次数与时间。
-  - `portfolio`：其余现有白名单（`/api/logs` 与 `/api/logs/problems`——服务日志里有成交、持仓与额度——执行器状态、划转与 ADL、原油、海力士、金油、行情监控告警、期权、CrossEx、Ondo），以及 Var/Lighter 的全部读取（模拟盘的参数与成交属于策略数据，与账户数据同列）。
+  - `portfolio`：其余现有白名单（`/api/logs` 与 `/api/logs/problems`——服务日志里有成交、持仓与额度——执行器状态、划转与 ADL、原油、海力士、金油、行情监控告警、期权、CrossEx、Ondo），以及 Var/Lighter 的全部读取（模拟盘的参数与成交属于策略数据，与账户数据同列）；v0.178.0 起纳入资产账本实时持仓 `GET /api/asset/positions`（见第 9 节）。
 - `READ_TOKEN_ROUTES` 每条写明所属范围。令牌校验通过、路径在白名单里但范围不含时，返回 403 `token_scope`。
 - 升级时，已有的 v1 令牌原样迁移为一枚名为「MCP」、范围为三者全选的令牌，编号、到期时间、打码密钥、别名对照都保留，客户端不用改。
 - 限额按令牌分别计算：每分钟 30 次、同时 2 个。另加全进程同时 4 个的上限，不让多个令牌合起来挤占交易处理。
@@ -340,3 +340,35 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 3. 范围分 `public`、`system`、`portfolio`，已有令牌迁移为全选。
 4. 以 MCP 为主，不新增 `/api/agent/v1/*`；`snapshot` 工具只含 `system` 与 `public`。平台自己提供 HTTP 形式的 MCP 端点本期不做。
 5. 回测在客户端机器上跑（第 8.3 节），令牌不放行服务器上的 POST `backtest`。
+
+## 9 资产账本实时持仓开放给只读 MCP（2026-12-05，v0.178.0）
+
+2026-12-05 用户确认「方案 A」：仅将资产账本的实时持仓接口 `GET /api/asset/positions` 放行给具备 `portfolio` 范围的只读接口令牌，允许按需触发受限的交易所只读持仓刷新并在冷缓存/过期时有界等待，方便 AI 通过只读 MCP 随时读取币安（普通 / Portfolio Margin U 本位、币本位与期权）及其他已配置交易所的实时持仓。定级 **R3**（扩展只读令牌鉴权白名单、脱敏投影边界与受控外部只读读取），回滚版本为 **`v0.177.0`**。
+
+### 9.1 变更前对齐（R3 四项）
+
+- **用户可见行为**：
+  - 带 `portfolio` 范围的只读令牌可调用 `GET /api/asset/positions`（可选查询参数 `schemaVersion=1`、`exchange`、`wait=0|1`），默认 `wait=1`（冷缓存或过期时最多等待 12 秒以首调返回实时持仓）。
+  - 本机 MCP 服务端 `tools/mcp/readonly.ts` 新增 `asset_positions` 工具（`scope: 'portfolio'`），支持 `exchange`、`wait`、`includeUnconfigured`、`includeCycle`。
+  - 资产账本其余所有 GET/POST 接口（`state`、`ledger`、`history`、`daily-changes`、`withdrawals`、`cash-flows`、`period`、`fills`、`variational/session`、`sync`、`connections`、`import` 等）仍一律返回 `403 read_only`。
+  - 网页会话调用 `GET /api/asset/positions` 默认仍为非阻塞（`wait=0`）并返回完整字段，行为零变化；设置页「只读接口令牌」面板文案同步更新。
+- **影响面**：
+  - 平台后端：`src/read-token.ts`、`src/asset/positions-catalog.ts`、`src/asset/positions-service.ts`、`src/asset/store.ts`、`src/asset/http.ts`；不改动 `src/control/`、`src/http.ts`、`src/read-redact.ts` 与数据库结构。
+  - 本机 MCP 与页面文案：`tools/mcp/readonly.ts`、`web/src/read-token-form.ts`、`web/src/ReadTokenSettings.tsx`。
+- **失败表现与回滚**：
+  - 交易所延迟或挂起时最多等待 12 秒（低于 MCP 客户端 20 秒超时），超时后优雅返回已完成的 `live` scope 与仍在刷新的 `loading`/`stale`（`refreshing: true`）scope；客户端断连通过 `request.signal` 立即停止等待并释放令牌并发槽，且不中止后台共享刷新（实现遵守 L206，采用手动定时与监听器清理）。
+  - 权限撤销仍复用现有只读权限校验与 L209 拒权隔离；单交易所筛选时缓存驱逐的 `keep` 集合仍基于全量已配置账户计算，不会误驱逐其他交易所缓存。
+  - **回滚**：回退到 **`v0.177.0`**，无需任何配置或 SQLite 迁移；旧版平台对 `/api/asset/positions` 立即恢复 `403 read_only`，本机检出旧版 `tools/mcp/readonly.ts` 即可移除 `asset_positions`。
+- **本期不做（登记）**：不开放 `/api/asset/*` 其余任何接口；不等待耗时最长达 45 秒的 `cycle` 成交重放；不向令牌返回 `cycle.evidence` 逐笔明细；不把持仓并入 `snapshot`；不提供绕过 TTL 的强制刷新参数。
+
+### 9.2 服务端脱敏投影与 MCP 裁剪
+
+- **服务端显式字段白名单投影（`readTokenAssetPositionsView`，`src/read-token.ts`）**：
+  - 保留 `schemaVersion`、`generatedAt`、`exchanges[].id/name`、`accounts[].configured`、`scopes[].id/label/status/refreshing/fetchedAt/error`、持仓数值/标的字段及 `cycle` 汇总字段（不含 `evidence`）。
+  - 将 `${exchange.id}:${account.id}` 映射为 `accountId`（命中 `IDENTIFIER_FIELDS`，由 `createRedactor` 替换为稳定的 `acct-<8hex>` 别名，会话端可在设置页「别名查询」反查）。
+  - 强制剔除：`accounts[].id`、`accounts[].name`（Aster 自定义自由文本名）、`accounts[].revision`（凭据密文 SHA-256）、`positions[].id`（含 Lighter RH 低熵 `accountIndex` 无盐哈希与 OKX `posId` 哈希）、`positions[].cycle.evidence`（原始成交/账单编号且最大可达 512 KiB）。
+  - `scopes[].error` 与 `cycle.note` 经 `createRedactor` 的诊断脱敏规则清除 URL、IP、地址与 UID。
+- **本机 MCP 工具（`asset_positions` / `projectAssetPositionsView`，`tools/mcp/readonly.ts`）**：
+  - 推荐单所查询传 `exchange`（如 `binance`），避免触达无关交易所与 Variational Python 子进程。
+  - 默认隐藏未配置交易所并列于 `unconfiguredExchanges`（指定 `exchange` 或 `includeUnconfigured=true` 时展开）；绝不省略已配置账户的空或异常 scope，工具说明明确仅 `status=live`、`positions` 为空且无 `positionsTotal` 可确认空仓。
+  - 超过 90 KiB 预算时若含 `cycle` 先剥离全部 `cycle`（标 `cycleOmittedForSize: true`，位于 `exchanges` 之前），仍超预算则保留全部 scope 状态元数据、二分裁剪每 scope 的 `positions` 并标 `positionsTotal` 与 `positionsTrimmedForSize: true`，确保返回完整合法 JSON。

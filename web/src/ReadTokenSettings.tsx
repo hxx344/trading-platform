@@ -95,7 +95,7 @@ export function ReadTokenSettings({ resource }: { resource: LiveResource<ReadTok
           </tr>;
         })}</tbody>
       </table></div> : <p className="muted" data-read-token-empty>还没有令牌。</p>}
-      <p className="muted">令牌只能读取所选范围内的接口，不含资产账本，不能下单、划转或改设置；应答里的账户与地址在服务器上替换为别名，所有令牌的别名一致。每次使用都记入「日志」。要改范围就生成新令牌，再吊销旧的。</p>
+      <p className="muted">令牌只能读取所选范围内的接口（资产账本仅开放实时持仓，不含净值总表、流水、出金与连接管理），不能下单、划转或改设置；应答里的账户与地址在服务器上替换为别名，所有令牌的别名一致。每次使用都记入「日志」。要改范围就生成新令牌，再吊销旧的。</p>
       {issued ? <div className="form-stack" data-read-token-issued>
         <Callout tone="warning">「{issued.name}」的令牌只显示这一次，离开或刷新页面后无法再看到。</Callout>
         <label htmlFor="read-token-value">令牌<input id="read-token-value" data-slot="input" type="text" readOnly value={issued.token} onFocus={event => event.currentTarget.select()} /></label>

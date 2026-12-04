@@ -524,7 +524,21 @@ test('接口：GET /api/asset/positions 与 /api/asset/fills 的参数校验、4
   assert.equal((await fetch(ok + '/api/asset/positions')).status, 401, '未登录不可读');
   assert.equal((await get(ok, '/api/asset/positions')).status, 200);
   assert.equal((await get(ok, '/api/asset/positions?schemaVersion=1')).status, 200);
+  assert.equal((await get(ok, '/api/asset/positions?exchange=binance&wait=1')).status, 200);
+  assert.equal((await get(ok, '/api/asset/positions?exchange=binance&wait=0')).status, 200);
+  const fullSession = (await get(ok, '/api/asset/positions?exchange=binance&wait=1')).body as unknown as HubPositions;
+  assert.deepEqual(fullSession.exchanges.map(e => e.id), ['binance']);
+  assert.equal(fullSession.exchanges[0]!.accounts[0]!.id, 'default', '会话仍保留完整账户字段');
+  assert.ok(fullSession.exchanges[0]!.accounts[0]!.revision, '会话仍保留 revision');
   assert.deepEqual(await get(ok, '/api/asset/positions?schemaVersion=2'), { status: 400, body: { code: 'invalid_version', message: '不支持的仓位版本' } });
+  assert.deepEqual(await get(ok, '/api/asset/positions?schemaVersion=1&schemaVersion=1'), { status: 400, body: { code: 'invalid_version', message: '不支持的仓位版本' } });
+  assert.deepEqual(await get(ok, '/api/asset/positions?exchange=gate'), { status: 400, body: { code: 'invalid_query', message: '不支持的交易所筛选参数' } });
+  assert.deepEqual(await get(ok, '/api/asset/positions?exchange=binance&exchange=okx'), { status: 400, body: { code: 'invalid_query', message: '不支持的交易所筛选参数' } });
+  assert.deepEqual(await get(ok, '/api/asset/positions?wait=2'), { status: 400, body: { code: 'invalid_query', message: 'wait 须为 0 或 1' } });
+  assert.deepEqual(await get(ok, '/api/asset/positions?wait=0&wait=1'), { status: 400, body: { code: 'invalid_query', message: 'wait 须为 0 或 1' } });
+  for (const query of ['?exchnage=binance', '?owner=x', '?waitMs=1000', '?exchange=binance&extra=1']) {
+    assert.deepEqual(await get(ok, '/api/asset/positions' + query), { status: 400, body: { code: 'invalid_query', message: '不支持的仓位查询参数' } }, query);
+  }
   for (const query of ['', '?market=oil', '?market=hynix', '?schemaVersion=1&market=hynix']) assert.equal((await get(ok, '/api/asset/fills' + query)).status, 200, query);
   for (const query of ['?market=anthropic', '?market=oil&market=hynix', '?schemaVersion=2', '?market=oil&owner=x', '?limit=1']) {
     assert.deepEqual(await get(ok, '/api/asset/fills' + query), { status: 400, body: { code: 'invalid_query', message: '不支持的成交查询参数' } }, query);

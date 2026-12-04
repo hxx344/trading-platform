@@ -8,6 +8,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRedactor, type Redactor } from './read-redact.ts';
+import type { HubPositions } from './asset/positions-types.ts';
 import type { UpdateView } from './service/update-types.ts';
 
 export const READ_TOKEN_FILE = 'read-token.json';
@@ -310,8 +311,9 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
 /**
  * The GET routes a read-only token may call (docs/mcp.md 3.1), with the scope a token needs (8.4) and the query
  * parameters each takes; anything else, another parameter included, is refused with 403. Kept apart from the routes so
- * the list is reviewed as one table: each entry reads only this process's memory or local databases and answers no
- * credential. public: market quotes and the news feed; system: the platform's own health; portfolio: accounts, positions,
+ * the list is reviewed as one table: each entry answers no credential, and except for `/api/asset/positions` (which uses
+ * the read-only positions cache with TTL/concurrency bounds, docs/mcp.md 9) reads only this process's memory or local
+ * databases. public: market quotes and the news feed; system: the platform's own health; portfolio: accounts, positions,
  * the modules' records and Var/Lighter's strategy data.
  */
 export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadScope; query: readonly string[] }[] = [
@@ -364,6 +366,8 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/var-screener', scope: 'public', query: ['compact', 'onlyOpen'] },
   { path: '/api/var-screener/funding-stats', scope: 'public', query: ['window', 'venue', 'sufficient'] },
   { path: '/api/var-screener/history', scope: 'public', query: ['symbol', 'venue', 'hours'] },
+  // docs/mcp.md 9：资产账本仅开放实时持仓只读查询（受 TTL、3 路并发与只读权限校验约束）；其余 /api/asset/* 仍 403。
+  { path: '/api/asset/positions', scope: 'portfolio', query: ['schemaVersion', 'exchange', 'wait'] },
 ];
 
 /**
@@ -423,6 +427,70 @@ export function readTokenScope(url: URL): ReadScope | null {
 export const READ_TOKEN_BULK_ROUTES: ReadonlySet<string> = new Set(['/api/varlighter/samples', '/api/varlighter/ticks', '/api/varlighter/signals']);
 /** Whether some read-only token may GET this URL (its scopes aside). */
 export const readTokenAllows = (url: URL): boolean => readTokenScope(url) !== null;
+
+/**
+ * What a token reads of `/api/asset/positions` (docs/mcp.md 9): explicit field whitelist only. Drops `accounts[].revision`
+ * (credential ciphertext SHA-256), free-text `accounts[].name`, raw `accounts[].id` (mapped into `accountId` so
+ * `createRedactor` aliases it as `acct-*`), `positions[].id` (unsalted venue account hashes), and `cycle.evidence`
+ * (raw fill/bill IDs and up to 512 KiB bloat).
+ */
+export function readTokenAssetPositionsView(view: HubPositions): unknown {
+  return {
+    schemaVersion: view.schemaVersion,
+    generatedAt: view.generatedAt,
+    exchanges: view.exchanges.map(exchange => ({
+      id: exchange.id,
+      name: exchange.name,
+      accounts: exchange.accounts.map(account => ({
+        accountId: `${exchange.id}:${account.id}`,
+        configured: account.configured,
+        scopes: account.scopes.map(scope => ({
+          id: scope.id,
+          label: scope.label,
+          status: scope.status,
+          refreshing: scope.refreshing,
+          fetchedAt: scope.fetchedAt,
+          error: scope.error,
+          positions: scope.positions.map(item => ({
+            symbol: item.symbol,
+            instrumentId: item.instrumentId,
+            side: item.side,
+            ...(item.positionSide !== undefined ? { positionSide: item.positionSide } : {}),
+            quantity: item.quantity,
+            quantityUnit: item.quantityUnit,
+            contractSize: item.contractSize,
+            entryPrice: item.entryPrice,
+            markPrice: item.markPrice,
+            notional: item.notional,
+            unrealizedPnl: item.unrealizedPnl,
+            leverage: item.leverage,
+            liquidationPrice: item.liquidationPrice,
+            priceCurrency: item.priceCurrency,
+            notionalCurrency: item.notionalCurrency,
+            pnlCurrency: item.pnlCurrency,
+            marginMode: item.marginMode,
+            sourceUpdatedAt: item.sourceUpdatedAt,
+            ...(item.cycle !== undefined ? {
+              cycle: item.cycle === null ? null : {
+                status: item.cycle.status,
+                since: item.cycle.since,
+                closedQuantity: item.cycle.closedQuantity,
+                closePrice: item.cycle.closePrice,
+                realizedPnl: item.cycle.realizedPnl,
+                fees: item.cycle.fees,
+                funding: item.cycle.funding,
+                net: item.cycle.net,
+                currency: item.cycle.currency,
+                note: item.cycle.note,
+                updatedAt: item.cycle.updatedAt,
+              },
+            } : {}),
+          })),
+        })),
+      })),
+    })),
+  };
+}
 
 /**
  * What a token reads of the online update: versions, state and times, without the install output, messages and release

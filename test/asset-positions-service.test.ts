@@ -506,3 +506,262 @@ test('peek keeps a cycle summary only while it matches the held size and entry, 
   await f.save(); await service.read(() => f.database, f.unseal); await service.idle();
   assert.notEqual((await um()).generation, first.generation, 'a replaced credential changes the generation');
 });
+
+test('单交易所过滤不触发也不驱逐其他已配置交易所缓存，wait=true 冷启动一次拿到最新持仓且不因超 TTL 重刷', async t => {
+  const f = fixture(); t.after(() => f.database.close());
+  await f.save('owner', 'binance', credential);
+  await f.save('owner', 'okx', { exchange: 'okx', apiKey: 'okx-key', apiSecret: 'okx-sec', passphrase: 'okx-p' });
+  let clock = at;
+  const calls: string[] = [];
+  const service = createPositionsService({
+    now: () => clock,
+    ttl: 5_000,
+    cycle: null,
+    read: async (c, id) => {
+      calls.push(`${c.exchange}:${id}`);
+      if (c.exchange === 'okx') return id === 'SWAP' ? [position('ETH-USDT-SWAP', 'long', '2', 'ETH')] : [];
+      // 模拟 Binance 为 Portfolio Margin：classic 失败，pm-um 与 options 成功，且耗时 6s (> ttl 5s)
+      if (id === 'um' || id === 'cm') throw new Error(POSITIONS_FAILED);
+      clock += 6_000;
+      if (id === 'pm-um') return [position('BTCUSDT', 'short', '1.85', 'BTC')];
+      if (id === 'options') return [position('BTC-261211-52000-C', 'short', '1', 'BTC')];
+      return [];
+    },
+  });
+  t.after(async () => { service.close(); await service.idle(); });
+
+  // 先预热 OKX 缓存
+  const okxWarm = await service.read(() => f.database, f.unseal, { exchange: 'okx', wait: true });
+  assert.deepEqual(okxWarm.exchanges.map(e => e.id), ['okx']);
+  assert.equal(scope(okxWarm, 'okx', 'default', 'SWAP').status, 'live');
+  assert.equal(calls.some(c => c.startsWith('binance:')), false, '过滤 okx 时不应触发 binance');
+
+  // 单查 binance 并 wait=true：不应再查 okx，也不应驱逐 okx 缓存，且 pm-um 成功后自动隐藏 classic，不触发二轮刷新
+  const beforeBinance = calls.length;
+  const binanceLive = await service.read(() => f.database, f.unseal, { exchange: 'binance', wait: true });
+  const binanceCalls = calls.slice(beforeBinance);
+  assert.equal(binanceCalls.some(c => c.startsWith('okx:')), false, '单查 binance 不应触发 okx');
+  assert.deepEqual(binanceLive.exchanges.map(e => e.id), ['binance']);
+  const scopes = binanceLive.exchanges[0]!.accounts[0]!.scopes;
+  assert.deepEqual(scopes.map(s => s.id), ['pm-um', 'pm-cm', 'options'], '二次只读快照自动隐藏已失效的 classic scopes');
+  assert.equal(scopes.find(s => s.id === 'pm-um')!.positions[0]!.symbol, 'BTCUSDT');
+  assert.equal(scopes.find(s => s.id === 'options')!.positions[0]!.symbol, 'BTC-261211-52000-C');
+  assert.equal(scopes.every(s => s.status === 'live' && !s.refreshing), true);
+  assert.equal(binanceCalls.filter(c => c === 'binance:pm-um').length, 1, '耗时超 ttl 时二次只读快照不得触发第二轮刷新');
+
+  // 验证 OKX 缓存未被驱逐
+  const peekedOkx = service.peek(f.database).find(s => s.exchange === 'okx' && s.scope === 'SWAP')!;
+  assert.equal(peekedOkx.status, 'live');
+  assert.equal(peekedOkx.positions[0]!.symbol, 'ETH-USDT-SWAP');
+});
+
+test('wait=true 超时与调用方 signal 中止均优雅返回且不中断后台共享刷新，等待期遇 L209 拒权隐藏期权仓位', async t => {
+  const f = fixture(); t.after(() => f.database.close());
+  await f.save();
+  const slow = deferred<Position[]>();
+  let slowAborted = false;
+  const service = createPositionsService({
+    now: () => at,
+    waitMs: 25,
+    cycle: null,
+    read: async (_c, id, signal) => {
+      if (id === 'um') return sample;
+      if (id === 'options') {
+        signal.addEventListener('abort', () => { slowAborted = true; });
+        return slow.promise;
+      }
+      return [];
+    },
+  });
+  try {
+    // 1. 等待超时：已完成的 um 返回 live，慢的 options 返回 loading + refreshing，且后台刷新不被取消
+    const partial = await service.read(() => f.database, f.unseal, { exchange: 'binance', wait: true });
+    assert.equal(scope(partial, 'binance', 'default', 'um').status, 'live');
+    const optScope = scope(partial, 'binance', 'default', 'options');
+    assert.equal(optScope.status, 'loading');
+    assert.equal(optScope.refreshing, true);
+    assert.equal(slowAborted, false, 'wait 超时不取消后台共享刷新');
+
+    // 2. 调用方 signal 中止：立即返回且不取消共享刷新
+    const ac = new AbortController();
+    const waitCall = service.read(() => f.database, f.unseal, { exchange: 'binance', wait: true, waitMs: 5_000, signal: ac.signal });
+    await flush();
+    ac.abort();
+    await waitCall;
+    assert.equal(slowAborted, false, '客户端断连不取消后台共享刷新');
+
+    slow.resolve([position('BTC-261206-52000-C', 'short', '1', 'BTC')]);
+    await service.idle();
+    const after = await service.read(() => f.database, f.unseal, { exchange: 'binance', wait: false });
+    assert.equal(scope(after, 'binance', 'default', 'options').status, 'live');
+  } finally {
+    slow.resolve([]);
+    service.close();
+    await service.idle();
+  }
+
+  // 3. L209：wait=true 等待期间同轮触发币安权限拒绝，二次快照不返回被拒权的期权持仓
+  const f2 = fixture(); t.after(() => f2.database.close());
+  await f2.save();
+  let allowReadOnly = true;
+  const gateFutures = deferred<Response>();
+  const deniedService = createPositionsService({
+    now: () => at,
+    waitMs: 2_000,
+    fetcher: async input => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/apiRestrictions')) {
+        return Response.json({
+          enableReading: true, enableWithdrawals: false, enableInternalTransfer: false,
+          enableMargin: false, enableFutures: false, permitsUniversalTransfer: false,
+          enableVanillaOptions: !allowReadOnly, enableSpotAndMarginTrading: false,
+        });
+      }
+      if (path === '/eapi/v1/position') {
+        allowReadOnly = false;
+        gateFutures.resolve(Response.json({ code: -2015 }, { status: 401 }));
+        return Response.json([{ symbol: 'BTC-261225-70000-C', quantity: '-1', side: 'SHORT', quoteAsset: 'USDT', unrealizedPNL: '5' }]);
+      }
+      if (path === '/fapi/v3/positionRisk') return gateFutures.promise;
+      return Response.json([]);
+    },
+  });
+  try {
+    const res = await deniedService.read(() => f2.database, f2.unseal, { exchange: 'binance', wait: true });
+    const bnScopes = res.exchanges[0]!.accounts[0]!.scopes;
+    const opt = scope(res, 'binance', 'default', 'options');
+    assert.deepEqual(opt.positions, [], '同轮触发写权限拒权后 wait=true 不得返回已读期权持仓');
+    assert.equal(opt.status, 'error');
+    assert.equal(bnScopes.some(s => s.status === 'live'), false, '同轮拒权后任何同世代合约范围均不得保持 live');
+    assert.equal(bnScopes.some(s => s.id === 'um'), true, '被拒权的同世代范围不得经 inactiveScopes 隐藏对侧模式');
+  } finally {
+    gateFutures.resolve(Response.json([]));
+    deniedService.close();
+    await deniedService.idle();
+  }
+
+  // 4. L209 反向顺序：PM 合约先于 classic 完成并落槽 live，随后 classic 触发写权限拒权，pm-um 不得保持 live 且不得隐藏 classic
+  const f3 = fixture(); t.after(() => f3.database.close());
+  await f3.save();
+  let pmAllowReadOnly = true;
+  let pmDeniedService!: ReturnType<typeof createPositionsService>;
+  pmDeniedService = createPositionsService({
+    now: () => at,
+    waitMs: 2_000,
+    fetcher: async input => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/apiRestrictions')) {
+        return Response.json({
+          enableReading: true, enableWithdrawals: false, enableInternalTransfer: false,
+          enableMargin: false, enableFutures: !pmAllowReadOnly, permitsUniversalTransfer: false,
+          enableVanillaOptions: false, enableSpotAndMarginTrading: false,
+        });
+      }
+      if (path === '/papi/v1/um/positionRisk') {
+        return Response.json([{ symbol: 'BTCUSDT', positionAmt: '-1.5', positionSide: 'BOTH', entryPrice: '51000', markPrice: '50000', notional: '-75000', unRealizedProfit: '1500', leverage: '5', marginType: 'cross', updateTime: at }]);
+      }
+      if (path === '/fapi/v1/exchangeInfo') {
+        return Response.json({ symbols: [{ symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT', marginAsset: 'USDT' }] });
+      }
+      if (path === '/fapi/v3/positionRisk') {
+        for (let i = 0; i < 80; i++) {
+          if (pmDeniedService.peek(f3.database).some(s => s.scope === 'pm-um' && s.status === 'live')) break;
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        pmAllowReadOnly = false;
+        return Response.json({ code: -2015 }, { status: 401 });
+      }
+      if (path === '/eapi/v1/position') {
+        return Response.json([{ symbol: 'BTC-261225-70000-C', quantity: '-1', side: 'SHORT', quoteAsset: 'USDT', unrealizedPNL: '5' }]);
+      }
+      return Response.json([]);
+    },
+  });
+  try {
+    const res = await pmDeniedService.read(() => f3.database, f3.unseal, { exchange: 'binance', wait: true });
+    const bnScopes = res.exchanges[0]!.accounts[0]!.scopes;
+    assert.deepEqual(bnScopes.map(s => s.id).sort(), ['cm', 'options', 'pm-cm', 'pm-um', 'um'], '已失权世代的 pm-um 不得隐藏 classic scopes');
+    const pmUm = scope(res, 'binance', 'default', 'pm-um');
+    assert.equal(pmUm.status, 'error', '同轮失权后已完成的合约范围应标为 error 而非 live');
+    assert.equal(pmUm.error, POSITIONS_FAILED);
+    assert.equal(pmUm.positions[0]?.symbol, 'BTCUSDT', '合约范围保留上次完整快照');
+    const opt = scope(res, 'binance', 'default', 'options');
+    assert.equal(opt.status, 'error');
+    assert.deepEqual(opt.positions, [], '期权持仓仍清空');
+  } finally {
+    pmDeniedService.close();
+    await pmDeniedService.idle();
+  }
+
+  // 5. wait=true 等待期间发生凭据轮换、断开连接与库句柄切换（重导），二次只读快照不泄漏旧持仓且不抛错
+  const f4 = fixture(); t.after(() => f4.database.close());
+  await f4.save();
+  const rotEntered = deferred<void>(), rotRelease = deferred<Position[]>();
+  const rotService = createPositionsService({
+    now: () => at,
+    waitMs: 500,
+    cycle: null,
+    read: async () => { rotEntered.resolve(); return rotRelease.promise; },
+  });
+  try {
+    const waitingRotate = rotService.read(() => f4.database, f4.unseal, { exchange: 'binance', wait: true });
+    await rotEntered.promise;
+    await f4.save('owner', 'binance', { ...credential, apiKey: 'rotated-key' });
+    rotRelease.resolve(sample);
+    const rotated = await waitingRotate;
+    assert.equal(scope(rotated, 'binance', 'default', 'um').status, 'loading');
+    assert.deepEqual(scope(rotated, 'binance', 'default', 'um').positions, []);
+  } finally {
+    rotRelease.resolve([]);
+    rotService.close();
+    await rotService.idle();
+  }
+
+  const f5 = fixture(); t.after(() => f5.database.close());
+  await f5.save();
+  const discEntered = deferred<void>(), discRelease = deferred<Position[]>();
+  const discService = createPositionsService({
+    now: () => at,
+    waitMs: 500,
+    cycle: null,
+    read: async () => { discEntered.resolve(); return discRelease.promise; },
+  });
+  try {
+    const waitingDisc = discService.read(() => f5.database, f5.unseal, { exchange: 'binance', wait: true });
+    await discEntered.promise;
+    f5.database.prepare('DELETE FROM connections').run();
+    discRelease.resolve(sample);
+    const disconnected = await waitingDisc;
+    assert.equal(scope(disconnected, 'binance', 'default', 'um').status, 'unconfigured');
+    assert.deepEqual(scope(disconnected, 'binance', 'default', 'um').positions, []);
+  } finally {
+    discRelease.resolve([]);
+    discService.close();
+    await discService.idle();
+  }
+
+  const f6a = fixture(); t.after(() => f6a.database.close());
+  const f6b = fixture(); t.after(() => f6b.database.close());
+  await f6a.save();
+  let activeDb = f6a.database;
+  const swapEntered = deferred<void>(), swapRelease = deferred<Position[]>();
+  const swapService = createPositionsService({
+    now: () => at,
+    waitMs: 500,
+    cycle: null,
+    read: async () => { swapEntered.resolve(); return swapRelease.promise; },
+  });
+  try {
+    const waitingSwap = swapService.read(() => activeDb, f6a.unseal, { exchange: 'binance', wait: true });
+    await swapEntered.promise;
+    activeDb = f6b.database;
+    swapRelease.resolve(sample);
+    const swapped = await waitingSwap;
+    assert.equal(scope(swapped, 'binance', 'default', 'um').status, 'unconfigured', '切库重导后不泄漏旧库持仓');
+    assert.deepEqual(scope(swapped, 'binance', 'default', 'um').positions, []);
+  } finally {
+    swapRelease.resolve([]);
+    swapService.close();
+    await swapService.idle();
+  }
+});

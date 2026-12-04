@@ -15,19 +15,26 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
-import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectLiveView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
+import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
+import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
+import { createAssetStore } from '../src/asset/store.ts';
+import { importLedger } from '../src/asset/import.ts';
+import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
+import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
+import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectAssetPositionsView, projectLiveView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { SNAPSHOT_CACHE_MS, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
 
-async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter']) {
+async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter'], asset?: ServiceViews['asset']) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-'));
   const h = createHarness();
   bindAccounts(h.ex);
   const server = createExecutorServer({ executor: h.ex, accessToken: 'mcp-access-0001', session: 'mcp-session-0001', readTokens: createReadTokens({ dir, log: () => {} }), log: () => {},
     views: {
       varlighter,
+      asset,
       status: () => ({ wallet: ADDRESS }),
       logs: (filter, before, limit) => ({ items: [{ id: '9', at: 1, level: filter === 'problems' ? 'problem' : 'info', text: `签名者 ${ADDRESS} before=${before} limit=${limit}` }], next: null }),
       oil: { market: () => ({}), state: () => ({ accountId: '***1234' }), pnl: (range, page) => ({ range, page }) },
@@ -47,9 +54,9 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
   const p = await platform();
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
-    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'aster_pair', 'oil_hynix', 'monitor', 'module_state', 'varlighter', 'varlighter_backtest', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
+    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'aster_pair', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
     const runs: [string, unknown][] = [['platform_status', {}], ['logs', { filter: 'problems', limit: 5, before: '100' }], ['aster_pair', { pairId: 'xau' }], ['oil_hynix', {}], ['oil_hynix', { view: 'pnl', range: '30d', page: 2 }],
-      ['monitor', {}], ['module_state', { module: 'crossex' }], ['module_state', { module: 'options', view: 'performance' }], ['update_status', {}]];
+      ['monitor', {}], ['module_state', { module: 'crossex' }], ['module_state', { module: 'options', view: 'performance' }], ['asset_positions', { exchange: 'binance' }], ['update_status', {}]];
     for (const [name, args] of runs) {
       const answer = await call(get, name, args);
       assert.equal(answer.result?.isError, undefined, `${name}：${answer.result?.content[0]?.text}`);
@@ -1165,5 +1172,246 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     await p?.close();
     holder.engine?.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('MCP：asset_positions 的范围过滤、参数校验、路径构造与 90 KiB 裁剪投影', async () => {
+  // 1. 范围过滤：system 令牌看不到且不能调 asset_positions，portfolio 令牌列出
+  const pSys = await platform(['system']);
+  try {
+    const get = platformGet({ base: new URL(pSys.base), token: pSys.token });
+    const scopes = tokenScopes(get);
+    const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get, scopes) as { result: { tools: { name: string }[] } };
+    assert.equal(listed.result.tools.some(t => t.name === 'asset_positions'), false);
+    const refused = await call(get, 'asset_positions', { exchange: 'binance' }, scopes);
+    assert.equal(refused.result?.isError, true);
+    assert.match(refused.result!.content[0]!.text, /portfolio/);
+  } finally { await pSys.close(); }
+
+  // 2. 参数校验与生成的 HTTP 查询串
+  const seen: string[] = [];
+  const fakeGet: Get = async path => {
+    seen.push(path);
+    return {
+      schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+      exchanges: [
+        { id: 'binance', name: 'Binance', accounts: [{ accountId: 'acct-11112222', name: 'SHOULD_STRIP_NAME', configured: true, revision: 'SHOULD_STRIP', scopes: [{ id: 'pm-um', label: 'PM UM', status: 'live', refreshing: false, fetchedAt: '2026-12-05T00:00:00.000Z', error: null, positions: [{ id: 'pos-hash', symbol: 'BTCUSDT', instrumentId: 'BTCUSDT', side: 'short', quantity: '2.45', quantityUnit: 'BTC', cycle: { status: 'complete', net: '100', evidence: { rows: ['secret'] } } }] }] }] },
+        { id: 'okx', name: 'OKX', accounts: [{ accountId: 'acct-33334444', configured: false, scopes: [{ id: 'SWAP', label: 'SWAP', status: 'unconfigured', refreshing: false, fetchedAt: null, error: null, positions: [] }] }] },
+      ],
+    };
+  };
+  const rDefault = await call(fakeGet, 'asset_positions', {});
+  assert.equal(rDefault.result?.isError, undefined);
+  assert.equal(seen[0], '/api/asset/positions?wait=1');
+  const parsedDefault = JSON.parse(rDefault.result!.content[0]!.text) as { unconfiguredExchanges: string[]; exchanges: { id: string; accounts: { revision?: unknown; scopes: { positions: { id?: unknown; cycle?: { evidence?: unknown; net?: string } }[] }[] }[] }[] };
+  assert.deepEqual(parsedDefault.exchanges.map(e => e.id), ['binance']);
+  assert.deepEqual(parsedDefault.unconfiguredExchanges, ['okx']);
+  assert.equal('revision' in parsedDefault.exchanges[0]!.accounts[0]!, false);
+  assert.equal('name' in parsedDefault.exchanges[0]!.accounts[0]!, false);
+  assert.equal('id' in parsedDefault.exchanges[0]!.accounts[0]!.scopes[0]!.positions[0]!, false);
+  assert.equal('evidence' in parsedDefault.exchanges[0]!.accounts[0]!.scopes[0]!.positions[0]!.cycle!, false);
+  assert.equal(parsedDefault.exchanges[0]!.accounts[0]!.scopes[0]!.positions[0]!.cycle!.net, '100');
+
+  const rFiltered = await call(fakeGet, 'asset_positions', { exchange: 'binance', wait: false, includeCycle: false });
+  assert.equal(rFiltered.result?.isError, undefined);
+  assert.equal(seen[1], '/api/asset/positions?exchange=binance&wait=0');
+  assert.equal('cycle' in JSON.parse(rFiltered.result!.content[0]!.text).exchanges[0].accounts[0].scopes[0].positions[0], false);
+
+  for (const badArgs of [
+    { exchange: 'gate' },
+    { wait: '1' },
+    { includeUnconfigured: 1 },
+    { includeCycle: 'yes' },
+    { extra: true },
+  ]) {
+    const res = await call(fakeGet, 'asset_positions', badArgs);
+    assert.equal(res.result?.isError, true, JSON.stringify(badArgs));
+  }
+
+  // 3. projectAssetPositionsView：指定未配置 exchange、includeUnconfigured=true、非 live scope 完整保留、90 KiB 各档裁剪边界
+  const unconfExplicit = projectAssetPositionsView({
+    schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+    exchanges: [{ id: 'okx', name: 'OKX', accounts: [{ accountId: 'acct-33334444', configured: false, scopes: [{ id: 'SWAP', status: 'unconfigured', positions: [] }] }] }],
+  }, { exchange: 'okx', includeUnconfigured: false, includeCycle: true }) as { exchanges: { id: string }[]; unconfiguredExchanges?: string[] };
+  assert.deepEqual(unconfExplicit.exchanges.map(e => e.id), ['okx']);
+  assert.equal(unconfExplicit.unconfiguredExchanges, undefined);
+
+  // includeUnconfigured=true 展开未配置交易所且保留已配置账户全部非 live 及空 live scope
+  const expanded = projectAssetPositionsView({
+    schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+    exchanges: [
+      { id: 'binance', name: 'Binance', accounts: [{ accountId: 'acct-11112222', configured: true, scopes: [
+        { id: 'um', status: 'loading', refreshing: true, positions: [] },
+        { id: 'cm', status: 'stale', refreshing: false, positions: [] },
+        { id: 'pm-um', status: 'error', refreshing: false, error: '失败', positions: [] },
+        { id: 'pm-cm', status: 'unsupported', refreshing: false, error: '暂不支持', positions: [] },
+        { id: 'options', status: 'live', refreshing: false, positions: [] },
+      ] }] },
+      { id: 'okx', name: 'OKX', accounts: [{ accountId: 'acct-33334444', configured: false, scopes: [{ id: 'SWAP', status: 'unconfigured', positions: [] }] }] },
+    ],
+  }, { includeUnconfigured: true, includeCycle: true }) as { unconfiguredExchanges?: string[]; exchanges: { id: string; accounts: { scopes: { id: string; status: string }[] }[] }[] };
+  assert.deepEqual(expanded.exchanges.map(e => e.id), ['binance', 'okx']);
+  assert.equal(expanded.unconfiguredExchanges, undefined);
+  assert.deepEqual(expanded.exchanges[0]!.accounts[0]!.scopes.map(s => [s.id, s.status]), [
+    ['um', 'loading'], ['cm', 'stale'], ['pm-um', 'error'], ['pm-cm', 'unsupported'], ['options', 'live'],
+  ]);
+
+  // 3a. 仅去 cycle 即可满足 90 KiB：标 cycleOmittedForSize（位于 exchanges 前），不裁剪 positions
+  const cycleOnlyHeavy = Array.from({ length: 120 }, (_, i) => ({
+    symbol: `CYC${i}USDT`, instrumentId: `CYC${i}USDT`, side: 'long', quantity: '1', quantityUnit: 'CYC',
+    cycle: { status: 'complete', net: '10', note: 'c'.repeat(800) },
+  }));
+  const droppedCycleOnly = projectAssetPositionsView({
+    schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+    exchanges: [{ id: 'binance', name: 'Binance', accounts: [{ accountId: 'acct-11112222', configured: true, scopes: [{ id: 'pm-um', status: 'live', positions: cycleOnlyHeavy }] }] }],
+  }, { exchange: 'binance', includeUnconfigured: false, includeCycle: true }) as Record<string, unknown>;
+  assert.ok(Buffer.byteLength(JSON.stringify(droppedCycleOnly)) <= 90 * 1024);
+  assert.equal(droppedCycleOnly.cycleOmittedForSize, true);
+  assert.equal(droppedCycleOnly.positionsTrimmedForSize, undefined);
+  const droppedKeys = Object.keys(droppedCycleOnly);
+  assert.ok(droppedKeys.indexOf('cycleOmittedForSize') < droppedKeys.indexOf('exchanges'), 'cycleOmittedForSize 须位于 exchanges 之前');
+
+  // 3b. 去 cycle 后仍超 90 KiB：同步裁剪 positions
+  const manyPositions = Array.from({ length: 450 }, (_, i) => ({
+    symbol: `SYM${i}USDT`, instrumentId: `SYM${i}USDT`, side: 'long', quantity: '10', quantityUnit: 'SYM',
+    contractSize: '1', entryPrice: '100', markPrice: '101', notional: '1010', unrealizedPnl: '10',
+    leverage: '5', liquidationPrice: '50', priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross',
+    sourceUpdatedAt: '2026-12-05T00:00:00.000Z',
+    cycle: { status: 'complete', since: '2026-12-01T00:00:00.000Z', closedQuantity: '0', closePrice: null, realizedPnl: '0', fees: '0', funding: '0', net: '0', currency: 'USDT', note: 'n'.repeat(120), updatedAt: '2026-12-05T00:00:00.000Z' },
+  }));
+  const trimmed = projectAssetPositionsView({
+    schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+    exchanges: [{ id: 'binance', name: 'Binance', accounts: [{ accountId: 'acct-11112222', configured: true, scopes: [{ id: 'pm-um', label: 'PM UM', status: 'live', refreshing: false, fetchedAt: '2026-12-05T00:00:00.000Z', error: null, positions: manyPositions }] }] }],
+  }, { exchange: 'binance', includeUnconfigured: false, includeCycle: true }) as { cycleOmittedForSize?: boolean; positionsTrimmedForSize?: boolean; exchanges: { accounts: { scopes: { positionsTotal?: number; positions: unknown[] }[] }[] }[] };
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) <= 90 * 1024);
+  assert.equal(trimmed.cycleOmittedForSize, true);
+  assert.equal(trimmed.positionsTrimmedForSize, true);
+  assert.ok(Object.keys(trimmed).indexOf('cycleOmittedForSize') < Object.keys(trimmed).indexOf('exchanges'));
+  const scopeOut = trimmed.exchanges[0]!.accounts[0]!.scopes[0]!;
+  assert.equal(scopeOut.positionsTotal, 450);
+  assert.ok(scopeOut.positions.length > 0 && scopeOut.positions.length < 450);
+
+  // 3c. includeCycle=false 超 90 KiB 或无 cycle 持仓超 90 KiB：均不得误报 cycleOmittedForSize
+  const trimmedNoCycleArg = projectAssetPositionsView({
+    schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+    exchanges: [{ id: 'binance', name: 'Binance', accounts: [{ accountId: 'acct-11112222', configured: true, scopes: [{ id: 'pm-um', status: 'live', positions: manyPositions }] }] }],
+  }, { exchange: 'binance', includeUnconfigured: false, includeCycle: false }) as { cycleOmittedForSize?: boolean; positionsTrimmedForSize?: boolean };
+  assert.equal(trimmedNoCycleArg.cycleOmittedForSize, undefined);
+  assert.equal(trimmedNoCycleArg.positionsTrimmedForSize, true);
+
+  const manyOptionsWithoutCycle = manyPositions.map(({ cycle: _cycle, ...rest }) => rest);
+  const trimmedOptions = projectAssetPositionsView({
+    schemaVersion: 1, generatedAt: '2026-12-05T00:00:00.000Z',
+    exchanges: [{ id: 'binance', name: 'Binance', accounts: [{ accountId: 'acct-11112222', configured: true, scopes: [{ id: 'options', status: 'live', positions: manyOptionsWithoutCycle }] }] }],
+  }, { exchange: 'binance', includeUnconfigured: false, includeCycle: true }) as { cycleOmittedForSize?: boolean; positionsTrimmedForSize?: boolean };
+  assert.equal(trimmedOptions.cycleOmittedForSize, undefined, '输入不含 cycle 时不得误报 cycleOmittedForSize');
+  assert.equal(trimmedOptions.positionsTrimmedForSize, true);
+
+  // 4. MCP 层失败路径与状态码透传（经真实 HTTP platformGet）：旧版 403 read_only、401、429、413 必须报错，503/423 转为 { unavailable }
+  let mockStatus = 503;
+  let mockBody: Record<string, unknown> = { code: 'unavailable', message: '仓位服务暂不可用' };
+  const statusServer = createServer((_req, res) => {
+    res.writeHead(mockStatus, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(mockBody));
+  });
+  await new Promise<void>(resolve => statusServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const statusGet = platformGet({ base: new URL(`http://127.0.0.1:${(statusServer.address() as AddressInfo).port}`), token: 'synthetic-token' });
+    for (const [status, code, msg] of [
+      [403, 'read_only', '只读令牌不能访问这个接口'],
+      [401, 'token', '令牌无效或已吊销'],
+      [429, 'token_rate', '请求过于频繁'],
+      [413, 'too_large', '应答过大'],
+    ] as const) {
+      mockStatus = status;
+      mockBody = { code, message: msg };
+      const res = await call(statusGet, 'asset_positions', { exchange: 'binance' });
+      assert.equal(res.result?.isError, true, `status ${status} 须返回工具错误`);
+      assert.ok(res.result!.content[0]!.text.includes(msg));
+    }
+    for (const status of [503, 423] as const) {
+      mockStatus = status;
+      mockBody = { code: 'unavailable', message: '暂不可用' };
+      const res = await call(statusGet, 'asset_positions', { exchange: 'binance' });
+      assert.equal(res.result?.isError, undefined, `status ${status} 应转为 unavailable`);
+      assert.match(res.result!.content[0]!.text, /unavailable/);
+    }
+  } finally {
+    await new Promise(resolve => statusServer.close(resolve));
+  }
+
+  // 5. 端到端：未配置资产账本时返回 { unavailable } 而不报错
+  const pNoAsset = await platform(['portfolio']);
+  try {
+    const get = platformGet({ base: new URL(pNoAsset.base), token: pNoAsset.token });
+    const res = await call(get, 'asset_positions', { exchange: 'binance' });
+    assert.equal(res.result?.isError, undefined);
+    assert.match(res.result!.content[0]!.text, /unavailable/);
+  } finally { await pNoAsset.close(); }
+
+  // 6. 端到端真实资产后端：handle → platformGet → assetHttp → readTokenAssetPositionsView → createRedactor → projectAssetPositionsView
+  const workDir = mkdtempSync(join(tmpdir(), 'tp-mcp-asset-e2e-'));
+  const wbFile = join(workDir, 'workbench.sqlite');
+  const dataDir = join(workDir, 'data');
+  const assetFile = join(dataDir, ASSET_DB_FILE);
+  const now = Date.UTC(2026, 11, 5);
+  const BN_KEY = 'mcp-e2e-bn-key-0001';
+  const BN_SEC = 'mcp-e2e-bn-sec-0002';
+  const ASTER_UUID = '660e8400-e29b-41d4-a716-446655440000';
+  const ASTER_NAME = '私密账号备注';
+  const EVIDENCE_ID = 'mcp-e2e-evidence-777';
+  let store: ReturnType<typeof createAssetStore> | undefined;
+  let pAsset: Awaited<ReturnType<typeof platform>> | undefined;
+  try {
+    writeWorkbenchLedger(wbFile, { now });
+    importLedger({ from: wbFile, owner: OWNER, dataDir, now: () => now });
+    writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '3'.repeat(64) + '\n', { mode: 0o600, flag: 'wx' });
+    const seedDb = openAssetDb(assetFile, { mode: 'service' });
+    try { seedDb.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run(); } finally { seedDb.close(); }
+    store = createAssetStore(assetFile, {
+      now: () => now,
+      sources: {
+        quotes: async () => ({}),
+        yuanQuote: async () => ({ rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(now).toISOString(), rateDate: null, error: null } }),
+        syncBinance: async () => ({ total: 50000, details: [] }),
+        syncAster: async () => ({ total: 1000, details: [] }),
+        validateAsterWallet: () => ({ address: ADDRESS }),
+      },
+      positions: {
+        permission: async () => {},
+        read: async (c, id) => {
+          if (c.exchange === 'binance' && id === 'pm-um') return [makeAssetPosition('BTCUSDT', 'short', '2.45', 'BTC')];
+          if (c.exchange === 'binance' && (id === 'um' || id === 'cm')) throw new Error('classic unavailable');
+          if (c.exchange === 'aster') return [makeAssetPosition('XAUUSDT', 'long', '2', 'XAU')];
+          return [];
+        },
+        cycle: async () => ({
+          status: 'complete', since: new Date(now - 3600_000).toISOString(), closedQuantity: '0', closePrice: null,
+          realizedPnl: '10', fees: '-1', funding: '2', net: '11', currency: 'USDT',
+          note: `诊断 https://secret.internal/x ${ADDRESS}`,
+          updatedAt: new Date(now).toISOString(),
+          evidence: { version: 1, coverageStart: new Date(now - 3600_000).toISOString(), coverageEnd: new Date(now).toISOString(), openingFound: true, totalRows: 1, truncated: false, rows: [{ id: EVIDENCE_ID, time: new Date(now).toISOString(), kind: 'fill', status: 'included', quantity: '1', price: '50000', fraction: '1', side: 'sell', closingQuantity: null, realizedPnl: '0', fee: '-1', feeCurrency: 'USDT', amount: null, currency: 'USDT', reason: '' }] },
+        }),
+      },
+    });
+    await store.connect({ exchange: 'binance', apiKey: BN_KEY, apiSecret: BN_SEC });
+    await store.saveAsterAccount({ id: ASTER_UUID, name: ASTER_NAME, walletAddress: ADDRESS, privateKey: '0x' + '22'.repeat(32) }, false);
+    pAsset = await platform(['portfolio'], undefined, store);
+    const get = platformGet({ base: new URL(pAsset.base), token: pAsset.token });
+    const res = await call(get, 'asset_positions', {});
+    assert.equal(res.result?.isError, undefined, res.result?.content[0]?.text);
+    const text = res.result!.content[0]!.text;
+    for (const leak of [BN_KEY, BN_SEC, ASTER_UUID, ASTER_NAME, ADDRESS, EVIDENCE_ID, 'https://secret.internal', '"revision"', '"evidence"']) {
+      assert.equal(text.includes(leak), false, `MCP 端到端输出不得泄露 ${leak}`);
+    }
+    const parsed = JSON.parse(text) as { unconfiguredExchanges: string[]; exchanges: { id: string; accounts: { accountId: string; scopes: { id: string; status: string; positions: { symbol: string }[] }[] }[] }[] };
+    assert.deepEqual(parsed.exchanges.map(e => e.id), ['binance', 'aster']);
+    assert.ok(parsed.unconfiguredExchanges.includes('okx') && parsed.unconfiguredExchanges.includes('variational'));
+    assert.match(parsed.exchanges[0]!.accounts[0]!.accountId, /^acct-[0-9a-f]{8}$/);
+    assert.equal(parsed.exchanges[0]!.accounts[0]!.scopes.find(s => s.id === 'pm-um')!.positions[0]!.symbol, 'BTCUSDT');
+  } finally {
+    await pAsset?.close();
+    store?.close();
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

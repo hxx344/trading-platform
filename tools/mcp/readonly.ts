@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
+import { POSITIONS_EXCHANGE_IDS } from '../../src/asset/positions-catalog.ts';
 import { VENUE_IDS, upgradeKey } from '../../src/varlighter/model.ts';
 import { parseScalpPairKey } from '../../src/varlighter/scalp.ts';
 import {
@@ -164,7 +165,7 @@ const cursor = (args: Args): string => {
 /** A route the service may not run (a module not configured answers 404): its refusal goes in the result. */
 const optional = async (get: Get, path: string): Promise<unknown> => {
   try { return await get(path); }
-  catch (error) { if (error instanceof PlatformError && /：(404|423|503) /.test(error.message)) return { unavailable: error.message }; throw error; }
+  catch (error) { if (error instanceof PlatformError && (error.status === 404 || error.status === 423 || error.status === 503 || /：(404|423|503) /.test(error.message))) return { unavailable: error.message }; throw error; }
 };
 /** A read another scope covers: the refusal goes in the result, so the rest of the tool's answer still comes back. */
 const outOfScope = async (get: Get, path: string): Promise<unknown> => {
@@ -441,6 +442,111 @@ export function projectArbView(raw: unknown, opts: { symbol?: string; includeCat
   };
 }
 
+const ASSET_POSITIONS_BUDGET_BYTES = 90 * 1024;
+
+function sanitizeAssetPosition(item: unknown, includeCycle: boolean): unknown {
+  if (!isPlainObject(item)) return item;
+  const { id: _id, cycle, ...rest } = item;
+  if (!includeCycle || cycle === undefined) return rest;
+  if (!isPlainObject(cycle)) return { ...rest, cycle };
+  const { evidence: _evidence, ...cycleSummary } = cycle;
+  return { ...rest, cycle: cycleSummary };
+}
+
+function buildAssetPositionsPayload(
+  rest: Record<string, unknown>,
+  exchanges: unknown[],
+  unconfiguredExchanges: string[] | undefined,
+  opts: { includeCycle: boolean; maxPerScope?: number; cycleOmittedForSize?: boolean },
+): Record<string, unknown> {
+  let trimmed = false;
+  const projected = exchanges.map(exchange => {
+    if (!isPlainObject(exchange) || !Array.isArray(exchange.accounts)) return exchange;
+    return {
+      ...exchange,
+      accounts: exchange.accounts.map(account => {
+        if (!isPlainObject(account) || !Array.isArray(account.scopes)) return account;
+        const { revision: _revision, name: _name, ...acctRest } = account;
+        return {
+          ...acctRest,
+          scopes: account.scopes.map(scope => {
+            if (!isPlainObject(scope) || !Array.isArray(scope.positions)) return scope;
+            const total = scope.positions.length;
+            const limit = opts.maxPerScope === undefined ? total : Math.min(total, opts.maxPerScope);
+            if (limit < total) trimmed = true;
+            return {
+              ...scope,
+              ...(limit < total ? { positionsTotal: total } : {}),
+              positions: scope.positions.slice(0, limit).map(pos => sanitizeAssetPosition(pos, opts.includeCycle)),
+            };
+          }),
+        };
+      }),
+    };
+  });
+  return {
+    ...rest,
+    ...(unconfiguredExchanges !== undefined ? { unconfiguredExchanges } : {}),
+    ...(opts.cycleOmittedForSize ? { cycleOmittedForSize: true } : {}),
+    ...(trimmed ? { positionsTrimmedForSize: true } : {}),
+    exchanges: projected,
+  };
+}
+
+/** 投影 /api/asset/positions：默认隐藏未配置交易所，剔除残留敏感/大字段，超 90 KiB 时先省 cycle 再按 scope 截断 positions。 */
+export function projectAssetPositionsView(raw: unknown, opts: { exchange?: string; includeUnconfigured: boolean; includeCycle: boolean }): unknown {
+  if (!isPlainObject(raw) || !Array.isArray(raw.exchanges)) return raw;
+  const { exchanges: allExchanges, ...rest } = raw;
+  let kept = allExchanges;
+  let unconfiguredExchanges: string[] | undefined;
+  if (opts.exchange === undefined && !opts.includeUnconfigured) {
+    kept = [];
+    unconfiguredExchanges = [];
+    for (const exchange of allExchanges) {
+      if (!isPlainObject(exchange) || !Array.isArray(exchange.accounts)) {
+        kept.push(exchange);
+        continue;
+      }
+      const hasConfigured = exchange.accounts.some(account => isPlainObject(account) && account.configured === true);
+      if (hasConfigured) kept.push(exchange);
+      else if (typeof exchange.id === 'string') unconfiguredExchanges.push(exchange.id);
+    }
+  }
+  let out = buildAssetPositionsPayload(rest, kept, unconfiguredExchanges, { includeCycle: opts.includeCycle });
+  if (Buffer.byteLength(JSON.stringify(out)) <= ASSET_POSITIONS_BUDGET_BYTES) return out;
+  let hasAnyCycle = false;
+  let maxPositions = 0;
+  for (const exchange of kept) {
+    if (!isPlainObject(exchange) || !Array.isArray(exchange.accounts)) continue;
+    for (const account of exchange.accounts) {
+      if (!isPlainObject(account) || !Array.isArray(account.scopes)) continue;
+      for (const scope of account.scopes) {
+        if (!isPlainObject(scope) || !Array.isArray(scope.positions)) continue;
+        if (scope.positions.length > maxPositions) maxPositions = scope.positions.length;
+        if (!hasAnyCycle && scope.positions.some(pos => isPlainObject(pos) && pos.cycle !== undefined)) hasAnyCycle = true;
+      }
+    }
+  }
+  const cycleOmittedForSize = opts.includeCycle && hasAnyCycle;
+  if (cycleOmittedForSize) {
+    out = buildAssetPositionsPayload(rest, kept, unconfiguredExchanges, { includeCycle: false, cycleOmittedForSize: true });
+    if (Buffer.byteLength(JSON.stringify(out)) <= ASSET_POSITIONS_BUDGET_BYTES) return out;
+  }
+  let lo = 0, hi = maxPositions;
+  let best = buildAssetPositionsPayload(rest, kept, unconfiguredExchanges, { includeCycle: false, maxPerScope: 0, cycleOmittedForSize });
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = buildAssetPositionsPayload(rest, kept, unconfiguredExchanges, { includeCycle: false, maxPerScope: mid, cycleOmittedForSize });
+    if (Buffer.byteLength(JSON.stringify(candidate)) <= ASSET_POSITIONS_BUDGET_BYTES) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 const schema = (properties: Record<string, unknown> = {}, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const TOOLS: readonly Tool[] = [
@@ -511,6 +617,28 @@ export const TOOLS: readonly Tool[] = [
       if (module === 'options') return optional(get, `/api/options/${view}`);
       if (module === 'crossex') return optional(get, `/api/crossex/state${args.opportunities === true ? '' : '?opportunities=0'}`);
       return optional(get, '/api/ondo/state');
+    },
+  },
+  {
+    name: 'asset_positions', scope: 'portfolio',
+    outputHint: '请指定 exchange（如 binance）或设 includeCycle=false',
+    description: `资产账本中已连接交易所的实时持仓（含 Binance 普通/统一账户 U 本位、币本位与期权，以及 Bybit、OKX、Aster、Variational、Lighter RH、Hyperliquid；走只读权限核验并复用 5–30 秒缓存与 3 路并发上限）。单所查询强烈建议传 exchange（如 binance），避免触发无关交易所与 Variational 子进程。wait 默认 true（冷缓存或过期时最多等待 12 秒以返回最新持仓，设 false 立即读当前缓存）。仅 status=live、positions 为空且无 positionsTotal 可确认空仓；loading、stale、error、unconfigured、unsupported 均不代表无持仓。默认省略未配置交易所（列于 unconfiguredExchanges），includeUnconfigured=true 可展开；includeCycle 默认 true（含本轮盈亏汇总，不含逐笔 evidence）。其余资产账本接口（净值、出金、流水、连接）不开放。${DATA_NOTE}`,
+    inputSchema: schema({
+      exchange: { type: 'string', enum: [...POSITIONS_EXCHANGE_IDS] },
+      wait: { type: 'boolean' },
+      includeUnconfigured: { type: 'boolean' },
+      includeCycle: { type: 'boolean' },
+    }),
+    run: async (args, get) => {
+      const exchange = args.exchange === undefined ? undefined : pick(args, 'exchange', POSITIONS_EXCHANGE_IDS, 'binance');
+      const wait = bool(args, 'wait', true);
+      const includeUnconfigured = bool(args, 'includeUnconfigured', false);
+      const includeCycle = bool(args, 'includeCycle', true);
+      const qs = new URLSearchParams();
+      if (exchange !== undefined) qs.set('exchange', exchange);
+      qs.set('wait', wait ? '1' : '0');
+      const raw = await optional(get, `/api/asset/positions?${qs.toString()}`);
+      return projectAssetPositionsView(raw, { exchange, includeUnconfigured, includeCycle });
     },
   },
   {

@@ -1,5 +1,8 @@
 // Adapted from project_aggregation modules/asset/lib/positions-catalog.ts at 7745181 (same as 0014655).
 export type PositionsExchangeId = 'binance' | 'bybit' | 'okx' | 'aster' | 'variational' | 'rh-lighter' | 'hyperliquid';
+export const POSITIONS_EXCHANGE_IDS: readonly PositionsExchangeId[] = ['binance', 'bybit', 'okx', 'aster', 'variational', 'rh-lighter', 'hyperliquid'];
+const POSITIONS_EXCHANGE_SET: ReadonlySet<string> = new Set(POSITIONS_EXCHANGE_IDS);
+export const isPositionsExchangeId = (value: string): value is PositionsExchangeId => POSITIONS_EXCHANGE_SET.has(value);
 export type ScopeDefinition = { id: string; label: string; unsupported?: string; accountMode?: 'classic' | 'portfolio' };
 export const BINANCE_OPTIONS_SCOPE = 'options';
 export const POSITIONS_CATALOG: { id: PositionsExchangeId; name: string; scopes: ScopeDefinition[] }[] = [

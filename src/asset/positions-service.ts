@@ -124,7 +124,8 @@ export function sourceAccounts(database: Database | null, variationalSession?: A
   return accounts;
 }
 
-export type PositionsServiceOptions = { now?: () => number; ttl?: number; deadline?: number; concurrency?: number; read?: Read; cycle?: CycleRead | null; fetcher?: Fetcher; permission?: typeof verifyAssetPermission; variationalSession?: AssetVariationalSession };
+export type PositionsReadOptions = { exchange?: PositionsExchangeId; wait?: boolean; waitMs?: number; signal?: AbortSignal };
+export type PositionsServiceOptions = { now?: () => number; ttl?: number; deadline?: number; waitMs?: number; concurrency?: number; read?: Read; cycle?: CycleRead | null; fetcher?: Fetcher; permission?: typeof verifyAssetPermission; variationalSession?: AssetVariationalSession };
 export type PositionsService = ReturnType<typeof createPositionsService>;
 
 /** Each poll reads current vault revisions. Only normalized positions of positively verified connections can be restored. */
@@ -170,7 +171,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       if (!mode || scope.accountMode !== mode) return false;
       const entry = entries.get(cacheKey(account.key, scope.id));
       if (entry) checkRestored(entry);
-      return !!revision && entry?.revision === revision && entry.scope.status === 'live';
+      return !!revision && entry?.revision === revision && entry.scope.status === 'live' && entry.positionGeneration?.permissionCurrent() !== false;
     });
     // Binance account modes are exclusive; suppress an unread mode only if its counterpart is working.
     const classic = healthyMode('classic'), portfolio = healthyMode('portfolio');
@@ -322,34 +323,67 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       if (entries.get(key) === entry) entry.scope = { ...entry.scope, status: 'error', refreshing: false, error: POSITIONS_FAILED };
     }).finally(() => { entry.pending = undefined; });
   }
-  async function read(database: DatabaseSource, unseal: Unseal, pending?: Set<Promise<void>>): Promise<HubPositions> {
+  /** Waits for pending refreshes up to timeoutMs or caller abort using manual timer/listener cleanup (L206) without aborting shared refreshes. */
+  function waitPending(pending: Set<Promise<void>>, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (!pending.size || signal?.aborted) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, timeoutMs));
+      timer.unref?.();
+      signal?.addEventListener('abort', done, { once: true });
+      void Promise.allSettled(pending).then(done);
+    });
+  }
+  async function readSnapshot(database: DatabaseSource, unseal: Unseal, spec: { exchange?: PositionsExchangeId; pending?: Set<Promise<void>>; triggerRefresh: boolean }): Promise<HubPositions> {
+    const { exchange, pending, triggerRefresh } = spec;
     const file = database(); selectFile(file);
-    const accounts = sourceAccounts(file, variationalSession);
+    const allAccounts = sourceAccounts(file, variationalSession);
+    // Build eviction keep-set from every configured account so a single-exchange read never evicts sibling exchange caches.
     const keep = new Set<string>();
-    const checkedViews: { scope: PositionsScope; allowed: () => boolean }[] = [];
+    for (const catalog of POSITIONS_CATALOG) {
+      for (const account of allAccounts) {
+        if (account.exchange !== catalog.id) continue;
+        for (const scope of catalog.scopes) keep.add(cacheKey(account.key, scope.id));
+      }
+    }
+    const catalogList = exchange ? POSITIONS_CATALOG.filter(item => item.id === exchange) : POSITIONS_CATALOG;
+    const targetAccounts = exchange ? allAccounts.filter(account => account.exchange === exchange) : allAccounts;
+    const checkedViews: { scope: PositionsScope; allowed: () => boolean; clear: boolean }[] = [];
     const cycleViews: { account: SourceAccount; entry: Entry; positions: Position[] }[] = [];
-    const exchanges = POSITIONS_CATALOG.map(exchange => ({ id: exchange.id, name: exchange.name,
-      accounts: accounts.filter(account => account.exchange === exchange.id).map(account => {
+    const exchanges = catalogList.map(catalog => ({ id: catalog.id, name: catalog.name,
+      accounts: targetAccounts.filter(account => account.exchange === catalog.id).map(account => {
         const revision = account.sharedVar ? account.sharedVar.revision : account.row ? revisionOf(account.row.encrypted) : null;
-        const inactive = inactiveScopes(account, exchange.scopes, revision);
-        return { id: account.id, name: account.name, configured: !!revision, revision, scopes: exchange.scopes.flatMap(scope => {
-          const key = cacheKey(account.key, scope.id); keep.add(key);
+        const inactive = inactiveScopes(account, catalog.scopes, revision);
+        return { id: account.id, name: account.name, configured: !!revision, revision, scopes: catalog.scopes.flatMap(scope => {
+          const key = cacheKey(account.key, scope.id);
           let entry = entries.get(key);
           if (entry && entry.revision !== revision) { stop(entry); entries.delete(key); entry = undefined; }
           if (!revision || scope.unsupported) return [empty(scope, !!revision)];
           if (inactive.has(scope.id)) return [];
           if (!entry) {
+            if (!triggerRefresh) return [empty(scope, true)];
             entry = { revision, scope: empty(scope, true), attemptedAt: -Infinity, touchedAt: now() }; entries.set(key, entry);
           }
-          entry.touchedAt = now();
+          if (triggerRefresh) entry.touchedAt = now();
           checkRestored(entry);
           const sessionRotatedAfterError = Boolean(account.sharedVar && entry.scope.status === 'error' && entry.sessionRevision !== account.sharedVar.sessionRevision);
-          if (!entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal);
+          if (triggerRefresh && !entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
-          if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current });
-          if (account.exchange === 'binance' && scope.id === BINANCE_OPTIONS_SCOPE && entry.positionGeneration) {
-            checkedViews.push({ scope: result, allowed: entry.positionGeneration.permissionCurrent });
+          if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current, clear: true });
+          if (entry.positionGeneration) {
+            checkedViews.push({
+              scope: result,
+              allowed: entry.positionGeneration.permissionCurrent,
+              clear: account.exchange === 'binance' && scope.id === BINANCE_OPTIONS_SCOPE,
+            });
           }
           if (result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
           if (result.status === 'live' && result.fetchedAt && now() - Date.parse(result.fetchedAt) >= STALE_AFTER) result.status = 'stale';
@@ -366,7 +400,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     await Promise.resolve();
     if (database() !== file) throw new Error(POSITIONS_FAILED);
     const latest = connectionRows(database());
-    for (const account of accounts) {
+    for (const account of targetAccounts) {
       if (variationalSession && account.exchange === 'variational') {
         if ((sharedVarSlot(variationalSession)?.revision ?? null) !== (account.sharedVar?.revision ?? null)) throw new Error(POSITIONS_FAILED);
         continue;
@@ -374,24 +408,37 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       const row = latest.find(item => item.exchange === account.key);
       if ((row?.encrypted ?? null) !== (account.row?.encrypted ?? null)) throw new Error(POSITIONS_FAILED);
     }
-    for (const result of checkedViews) if (!result.allowed()) hideRevoked(result.scope);
+    for (const view of checkedViews) {
+      if (view.allowed()) continue;
+      if (view.clear) hideRevoked(view.scope);
+      else if (view.scope.status === 'live' || view.scope.status === 'stale') {
+        view.scope.status = 'error';
+        view.scope.error = POSITIONS_FAILED;
+      }
+    }
     for (const { account, entry, positions } of cycleViews) {
       const allowed = entry.cycleGeneration?.current() && historyPermission(database(), account.key, entry.revision) === 'verified';
       for (const item of positions) item.cycle = allowed ? cycleView(entry, item) : cycleUnavailable(CYCLE_LOADING, null, 'loading');
     }
     return boundPositionEvidence({ schemaVersion: 1, generatedAt: new Date(now()).toISOString(), exchanges });
   }
+  async function read(database: DatabaseSource, unseal: Unseal, readOptions?: PositionsReadOptions): Promise<HubPositions> {
+    const exchange = readOptions?.exchange;
+    const pending = readOptions?.wait ? new Set<Promise<void>>() : undefined;
+    const first = await readSnapshot(database, unseal, { exchange, pending, triggerRefresh: true });
+    if (!readOptions?.wait || !pending?.size || readOptions.signal?.aborted) return first;
+    const maxWait = Math.min(readOptions.waitMs ?? options.waitMs ?? SNAPSHOT_WAIT, options.deadline ?? DEADLINE);
+    await waitPending(pending, maxWait, readOptions.signal);
+    if (readOptions.signal?.aborted) return first;
+    return readSnapshot(database, unseal, { exchange, triggerRefresh: false });
+  }
   return {
     read,
     /** Share the live reads, but cap how long the ledger waits and leave cycle reads in the background. */
     async refreshForSnapshot(database: DatabaseSource, unseal: Unseal): Promise<void> {
       const pending = new Set<Promise<void>>();
-      await read(database, unseal, pending);
-      if (!pending.size) return;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([Promise.all(pending), new Promise<void>(resolve => { timer = setTimeout(resolve, SNAPSHOT_WAIT); })]);
-      } finally { clearTimeout(timer); }
+      await readSnapshot(database, unseal, { pending, triggerRefresh: true });
+      await waitPending(pending, options.waitMs ?? SNAPSHOT_WAIT);
     },
     /** Cached scopes for daily snapshots; never starts a read and does not keep idle entries alive. */
     peek(database: Database | null): SnapshotScope[] {

@@ -1,6 +1,8 @@
 import { ContractError } from '../contracts.ts';
 import type { ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { readTokenAssetPositionsView } from '../read-token.ts';
 import { fillsQueryMarket } from './fills-service.ts';
+import { isPositionsExchangeId, type PositionsExchangeId } from './positions-catalog.ts';
 import { AssetBackupError } from './source-import.ts';
 import { IMPORT_MAX_BYTES } from './source-ledger.ts';
 import type { AssetStore } from './store.ts';
@@ -9,6 +11,7 @@ import { AssetInputError, INPUT_INVALID } from './validation.ts';
 
 const UNAVAILABLE = /D1_|SQLITE|database disk image is malformed|decrypt|OperationError|fetch failed|network|aborted|timeout/i;
 const PERIOD_ID = /^[0-9A-Za-z-]{1,80}$/;
+const POSITIONS_QUERY_KEYS = new Set(['schemaVersion', 'exchange', 'wait']);
 const notConfigured = () => ({ status: 404, body: { code: 'not_found', message: '本服务没有配置资产账本' } });
 const noSession = () => ({ status: 404, body: { code: 'not_found', message: '本服务未启用共享 Variational 会话' } });
 
@@ -77,11 +80,33 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
     })),
     {
       method: 'GET', path: '/api/asset/positions',
-      async handle({ url }) {
+      async handle({ url, access, signal }) {
         if (!asset) return notConfigured();
-        const version = url.searchParams.get('schemaVersion');
-        if (version !== null && version !== '1') return { status: 400, body: { code: 'invalid_version', message: '不支持的仓位版本' } };
-        try { return { status: 200, body: await asset.positions() }; }
+        if (signal.aborted) return { kind: 'disconnect' };
+        for (const key of url.searchParams.keys()) {
+          if (!POSITIONS_QUERY_KEYS.has(key)) {
+            return { status: 400, body: { code: 'invalid_query', message: '不支持的仓位查询参数' } };
+          }
+        }
+        const versions = url.searchParams.getAll('schemaVersion');
+        if (versions.length > 1 || (versions.length === 1 && versions[0] !== '1')) {
+          return { status: 400, body: { code: 'invalid_version', message: '不支持的仓位版本' } };
+        }
+        const exchanges = url.searchParams.getAll('exchange');
+        if (exchanges.length > 1 || (exchanges.length === 1 && !isPositionsExchangeId(exchanges[0]!))) {
+          return { status: 400, body: { code: 'invalid_query', message: '不支持的交易所筛选参数' } };
+        }
+        const waits = url.searchParams.getAll('wait');
+        if (waits.length > 1 || (waits.length === 1 && waits[0] !== '0' && waits[0] !== '1')) {
+          return { status: 400, body: { code: 'invalid_query', message: 'wait 须为 0 或 1' } };
+        }
+        const exchange = exchanges[0] as PositionsExchangeId | undefined;
+        const wait = waits.length === 1 ? waits[0] === '1' : access === 'read-token';
+        try {
+          const data = await asset.positions({ exchange, wait, signal });
+          if (signal.aborted) return { kind: 'disconnect' };
+          return { status: 200, body: access === 'read-token' ? readTokenAssetPositionsView(data) : data };
+        }
         catch { return { status: 503, body: { code: 'unavailable', message: '仓位服务暂不可用，请稍后重试' } }; }
       },
     },

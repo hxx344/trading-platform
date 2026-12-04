@@ -413,3 +413,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
   - 保存/移除共享会话成功后的即时账本同步与断开标定为 best-effort（账本未导入、只读或锁忙时不影响会话接口返回，下一轮同步会自动对齐）。
   - **回滚**：`sudo bash install.sh --version v0.162.1`。无需迁移配置或库结构：`asset.sqlite` 表结构不变，`monitor-variational-session.json` 格式不变；回退后资产页回到按 `asset.sqlite` 的 `connections` 表独立保存 `vr-token`。
 - **本次不做（登记）**：工作台导入（`src/service/import-monitor-variational.ts`）仍仅导入 `vr-token`，不导入 `vr-ll-token`；`asset.sqlite` 的 `connections` 表不再删除或迁移历史上已有的 `variational` 行，仅在共享模式下忽略。
+
+## 实时持仓查询参数与只读令牌开放（v0.178.0，R3，回滚版本 v0.177.0）
+
+- `GET /api/asset/positions` 新增可选查询参数 `exchange`（取值同 `POSITIONS_EXCHANGE_IDS`，只读取并刷新单个交易所，不驱逐其他已配置交易所缓存）与 `wait`（`0` 立即返回缓存、`1` 在冷缓存或过期时最多等待 12 秒待本轮刷新完成后返回二次只读快照，且响应客户端断连而不中止后台共享刷新）。网页会话默认 `wait=0` 保持原非阻塞行为；带 `portfolio` 范围的只读接口令牌默认 `wait=1`，经 `readTokenAssetPositionsView` 显式白名单投影剔除 `revision`、自定义账户名、`positions[].id` 与 `cycle.evidence` 后再统一打码。其余 `/api/asset/*` 接口仍对只读令牌返回 403。详见 [mcp.md](mcp.md) 第 9 节。

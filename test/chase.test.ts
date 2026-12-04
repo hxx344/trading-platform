@@ -86,7 +86,8 @@ test('追价首腿：已结束但子单持续未结清，超过宽限转人工�
   assert.equal(h.bybit.arrived['strategy-stop'], 1);
 }));
 
-test('追价首腿：策略被交易所暂停时立即停止，按已成交量对冲', () => withHarness(async h => {
+test('追价首腿：普通委托不可撤时仍可停止已暂停的原生策略并按已成交量对冲', () => withHarness(async h => {
+  h.bybit.capabilities.cancelable = false;
   h.bybit.inject({ operation: 'strategy-place', mode: 'paused', filled: '0.5' });
   const { jobId } = await previewAndConfirm(h, chaseIntent({ timeoutMs: 3_600_000 }));
   await h.ex.tick();
@@ -98,6 +99,7 @@ test('追价首腿：策略被交易所暂停时立即停止，按已成交量�
   assert.match(view.legs[0].operation?.note ?? '', /暂停，已停止/);
   assert.equal(h.binance.position('BN1001', 'CLUSDT', 'short'), '0.5');
   assert.equal(h.bybit.arrived['strategy-stop'], 1);
+  assert.equal(h.bybit.calls.cancel, 0);
 }));
 
 test('追价 ACK 丢失：不重发、不自动核对，立即转人工；确认被拒；错误编号、身份不符、时段外均不能认领；认领后停止剩余并结清', () => withHarness(async h => {

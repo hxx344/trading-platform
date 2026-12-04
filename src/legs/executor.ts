@@ -71,6 +71,8 @@ export const DEFAULT_LEG_BUDGETS: Readonly<LegBudgets> = Object.freeze({
 export class WriterLostError extends ContractError { constructor(message: string) { super(503, 'writer_lost', message); } }
 
 type WriterLeaseRow = { owner: string; generation: number; expires_at: number };
+type QuoteRead = { quote: Quote; completedAt: number };
+type SendEvidence = { books: readonly Quote[]; accountsValidUntil?: number };
 
 /** Match the Beijing time shown to the operator, including milliseconds at the expiry boundary. */
 function leaseTime(ms: number): string {
@@ -701,12 +703,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const filled = boundedFill(op);
     return filled !== null && op.identityMismatchAt == null && (filled > 0n || op.verifiedWorking === true);
   }
-  async function peerFirstLeadEvidence(job: PairJob): Promise<Quote[] | string> {
-    if (!job.group || legOps(job.id, 0).some(acceptedLead)) return [];
+  async function peerFirstLeadEvidence(job: PairJob): Promise<SendEvidence | string> {
+    if (!job.group || legOps(job.id, 0).some(acceptedLead)) return { books: [] };
     const peer = readJob(job.group.peer);
     if (!isPair(peer)) return '四腿任务的另一组身份无效';
     const leads = legOps(peer.id, 0);
-    if (leads.some(acceptedLead)) return [];
+    if (leads.some(acceptedLead)) return { books: [] };
     if (leads.length || FINAL_JOB.has(peer.status) || peer.peerHalt || peer.holdNewSends || stopRequested(peer.id)) {
       return `${VENUE_NAMES[peer.legs[0].venue]} 首腿尚无已受理的有效委托或成交`;
     }
@@ -718,10 +720,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   /** Applies to a repost too when the venue has never accepted a lead of this group. */
-  async function groupLeadBooks(job: PairJob, leadQuantity?: string): Promise<Quote[]> {
-    const [books, peer] = await Promise.all([guardLead(job, leadQuantity), peerFirstLeadEvidence(job)]);
+  async function groupLeadEvidence(job: PairJob, leadQuantity?: string): Promise<SendEvidence> {
+    const [lead, peer] = await Promise.all([guardLead(job, leadQuantity), peerFirstLeadEvidence(job)]);
     if (typeof peer === 'string') return reject('four_leg_peer', `四腿另一交易所首腿暂不能发送（${peer}），本所首腿等待`, 409);
-    return [...books, ...peer];
+    return {
+      books: [...lead.books, ...peer.books],
+      accountsValidUntil: Math.min(lead.accountsValidUntil ?? Infinity, peer.accountsValidUntil ?? Infinity),
+    };
   }
 
   // ---- accounts ----------------------------------------------------------------
@@ -802,12 +807,24 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
     return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
   }
-  /** Sample CEX books after the slower Variational RFQs return, preserving the caller's leg order. */
+  async function readVariationalQuote<T extends { venue: Venue }>(item: T, read: (request: T) => Promise<Quote>): Promise<QuoteRead | null> {
+    if (item.venue !== 'variational') return null;
+    return { quote: await read(item), completedAt: now() };
+  }
+
+  /** If unrelated reads delayed an early RFQ, sample it once more before sampling the CEX books. */
   async function readPairQuotes<T extends { venue: Venue; symbol: string; quantity?: string | null }>(
     requests: readonly T[], read: (request: T) => Promise<Quote> = item => readQuote(item.venue, item.symbol, item.quantity ?? undefined),
+    initial: readonly (QuoteRead | null)[] = [],
   ): Promise<Quote[]> {
     if (!requests.some(item => item.venue === 'variational')) return Promise.all(requests.map(read));
-    const varQuotes = await Promise.all(requests.map(item => item.venue === 'variational' ? read(item) : null));
+    const at = now();
+    const varQuotes = await Promise.all(requests.map((item, index) => {
+      if (item.venue !== 'variational') return null;
+      const result = initial[index];
+      const waited = result ? at - result.completedAt : Infinity;
+      return result && waited >= 0 && waited <= budgets.pairQuoteWindowMs ? result.quote : read(item);
+    }));
     return Promise.all(requests.map((item, index) => varQuotes[index] ?? read(item)));
   }
   async function readAccount(binding: AccountBinding, symbol: string): Promise<AccountSnapshot> {
@@ -815,6 +832,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     try { snapshot = parseAccountSnapshot(await callVenue('read', signal => connectorFor(binding.venue).account(binding, [symbol], { signal })), binding.venue); } catch (error) { return readFailure(error); }
     if (snapshot.accountId !== binding.accountId) reject('account_identity', `${VENUE_NAMES[binding.venue]} 账户真实身份与绑定不一致`, 409);
     return snapshot;
+  }
+  function accountSnapshotFresh(snapshot: AccountSnapshot, at: number, maxAgeMs: number): boolean {
+    const age = at - snapshot.receivedAt;
+    return age >= -budgets.futureToleranceMs && age <= maxAgeMs;
+  }
+  function checkAccountFresh(snapshot: AccountSnapshot, at: number, maxAgeMs: number): void {
+    if (!accountSnapshotFresh(snapshot, at, maxAgeMs)) reject('venue_read_failed', `${VENUE_NAMES[snapshot.venue]} 账户快照已失去时效，未使用`, 409);
   }
   async function readInstrument(venue: Venue, symbol: string): Promise<Instrument> {
     try { return parseInstrument(await callVenue('read', signal => connectorFor(venue).instrument(symbol, { signal })), venue, symbol); } catch (error) { return readFailure(error); }
@@ -908,17 +932,23 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           return { binding, instrument, quote, snapshot };
         }));
       }
-      // Slow account or catalog reads must finish before either leg's book is sampled.
       const baseReads = await Promise.all(intent.legs.map(async (leg, index) => {
         const binding = bindingOf(accounts[index]!);
-        const [instrument, snapshot] = await Promise.all([
+        const [instrument, snapshot, quoteRead] = await Promise.all([
           readInstrument(leg.venue, leg.symbol),
           readAccount(binding, leg.symbol),
+          readVariationalQuote(leg, readPlanQuote),
         ]);
-        return { binding, instrument, snapshot };
+        return { binding, instrument, snapshot, quoteRead };
       }));
-      const quotes = await readPairQuotes(intent.legs, readPlanQuote);
-      return baseReads.map((base, index) => ({ ...base, quote: quotes[index]! }));
+      const quotes = await readPairQuotes(intent.legs, readPlanQuote, baseReads.map(base => base.quoteRead));
+      const at = now();
+      const reads = await Promise.all(baseReads.map(async ({ binding, instrument, snapshot }, index) => ({
+        binding, instrument, quote: quotes[index]!,
+        snapshot: accountSnapshotFresh(snapshot, at, budgets.previewQuoteMaxAgeMs) ? snapshot : await readAccount(binding, intent.legs[index]!.symbol),
+      })));
+      for (const read of reads) checkAccountFresh(read.snapshot, now(), budgets.previewQuoteMaxAgeMs);
+      return reads;
     })();
     const quantities = policy.size(intent, [reads[0]!, reads[1]!]);
     const at = now();
@@ -1342,7 +1372,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    * the first order). A local chase lead posts on its own side, so only the hedge's taker price is held to its bound here;
    * its post price is checked by chaseTarget. Both books remain evidence until transmission.
    */
-  async function guardLead(job: PairJob, leadQuantity?: string): Promise<Quote[]> {
+  async function guardLead(job: PairJob, leadQuantity?: string): Promise<SendEvidence> {
     const checkDeadline = () => {
       if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
     };
@@ -1358,28 +1388,36 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           return { leg, quote, snapshot };
         }));
       }
-      const initial = await Promise.all(job.legs.map(async leg => {
-        const binding = bindingStillValid(leg);
-        const [snapshot] = await Promise.all([
-          readAccount(binding, leg.symbol),
-          orderRules?.checkInstrument(job, leg, legRuleReads),
-        ]);
-        return { leg, snapshot };
-      }));
-      const quotes = await readPairQuotes(job.legs, async leg => {
+      const readLeadQuote = (leg: PlannedLeg) => {
         checkDeadline();
         return readQuote(leg.venue, leg.symbol, leg.venue === 'variational' ? quoteQty(leg) : undefined);
-      });
+      };
+      const initial = await Promise.all(job.legs.map(async leg => {
+        const binding = bindingStillValid(leg);
+        const [snapshot, , quoteRead] = await Promise.all([
+          readAccount(binding, leg.symbol),
+          orderRules?.checkInstrument(job, leg, legRuleReads),
+          readVariationalQuote(leg, readLeadQuote),
+        ]);
+        return { leg, snapshot, quoteRead };
+      }));
+      const quotes = await readPairQuotes(job.legs, readLeadQuote, initial.map(item => item.quoteRead));
       checkDeadline();
-      return initial.map((item, index) => ({ ...item, quote: quotes[index]! }));
+      const at = now();
+      return Promise.all(initial.map(async ({ leg, snapshot }, index) => ({
+        leg, quote: quotes[index]!,
+        snapshot: accountSnapshotFresh(snapshot, at, budgets.sendQuoteMaxAgeMs) ? snapshot : await readAccount(bindingStillValid(leg), leg.symbol),
+      })));
     })();
     const at = now();
+    if (hasVar) checkDeadline();
     // A stale or broken book is a refusal; only two fresh books read too far apart are retried, like a failed read.
     for (const { quote } of checks) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
     if (!sameQuoteWindow(checks.map(check => check.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，暂不发送`, 409);
     // This job's own orders may still show in a snapshot read just after they ended.
     const own = opsOf(job.id);
     for (const { leg, quote, snapshot } of checks) {
+      if (hasVar) checkAccountFresh(snapshot, at, budgets.sendQuoteMaxAgeMs);
       const price = leg.orderSide === 'buy' ? quote.ask : quote.bid, bound = leg.priceBound ?? null;
       orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }));
       const posting = leg.index === 0 && leg.orderType === 'local-chase';
@@ -1387,7 +1425,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: unfilledOf(job, leg.index) }, snapshot, job.action, own);
       if (cmp(baseline, expectedPosition(job, leg.index)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，请重新预览`, 409);
     }
-    return checks.map(check => check.quote);
+    return {
+      books: checks.map(check => check.quote),
+      accountsValidUntil: hasVar ? Math.min(...checks.map(({ snapshot }) => snapshot.receivedAt)) + budgets.sendQuoteMaxAgeMs : undefined,
+    };
   }
   /**
    * Final send guard of a rebalance order: its book fresh and inside the preview bound, its account where the preview left it,
@@ -1467,14 +1508,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     checkQuantity,
   };
 
-  async function send(job: Job, index: 0 | 1, quantity: string, attempt = 0, lead: { batch: number; price: string | null; books?: readonly Quote[] } = { batch: 0, price: null }): Promise<void> {
+  async function send(job: Job, index: 0 | 1, quantity: string, attempt = 0, lead: { batch: number; price: string | null; evidence?: SendEvidence } = { batch: 0, price: null }): Promise<void> {
     const leg = legAt(job, index);
     const op = preparePlacement(leg, { jobId: job.id, index, quantity, attempt, batch: lead.batch, price: lead.price,
       clientOrderId: clientOrderIdFor(job, index, attempt), now });
     inFlight.add(op.id);
-    try { await sendPrepared(job, index, op, lead.books); } finally { inFlight.delete(op.id); }
+    try { await sendPrepared(job, index, op, lead.evidence); } finally { inFlight.delete(op.id); }
   }
-  async function sendPrepared(job: Job, index: 0 | 1, op: Operation, books?: readonly Quote[]): Promise<void> {
+  async function sendPrepared(job: Job, index: 0 | 1, op: Operation, evidence?: SendEvidence): Promise<void> {
     const leg = legAt(job, index), { request } = op;
     const binding = commitPlacement(op, {
       db, write, now, saveJob, saveOp,
@@ -1495,13 +1536,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (draining && index === 0) throw new VenueError('not-sent', '服务正在停止，不再发出新的首腿委托');
       const current = readJob(job.id);
       if (stopRequested(job.id) || FINAL_JOB.has(current.status)) throw new VenueError('not-sent', '任务已停止或结束，不再发出新委托');
-      if (books) {
+      if (evidence) {
         const at = now();
         if (at >= current.deadlineAt || current.holdNewSends || current.peerHalt || current.leadWithdraw) {
           throw new VenueError('not-sent', '任务已停止、到期或不再允许发出新委托');
         }
         if (index === 1 && isPair(current) && hedgeChaseTimedOut(current, at)) throw new VenueError('not-sent', '对冲腿本段追价已到时限');
-        try { for (const book of books) checkBook(book, at, budgets.sendQuoteMaxAgeMs); }
+        if (evidence.accountsValidUntil !== undefined && at > evidence.accountsValidUntil) throw new VenueError('not-sent', '账户快照已过期，未发送委托');
+        try { for (const book of evidence.books) checkBook(book, at, budgets.sendQuoteMaxAgeMs); }
         catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效'); }
       }
     };
@@ -1753,7 +1795,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     return job.action === 'open' ? add(leg.baseline, filled) : sub(leg.baseline, filled);
   }
 
-  const canCancel = (op: Operation): boolean => connectorFor(op.venue).capabilities.cancelable !== false;
+  const canCancel = (op: Operation): boolean => {
+    const connector = connectorFor(op.venue);
+    return isStrategy(op) ? supportsChase(connector) : connector.capabilities.cancelable !== false;
+  };
   const cancelDue = (op: Operation): boolean => op.cancelSent < budgets.cancelAttempts && (op.cancelRequestedAt === null || now() - op.cancelRequestedAt >= budgets.cancelRetryMs);
   /** For a strategy this is a stop, which only proves the venue accepted it; the strategy is read again whatever the answer. */
   async function cancel(job: Job, op: Operation, reason?: string): Promise<void> {
@@ -1891,8 +1936,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (job.peerHalt) { write(() => finish(readJob(job.id), 'stopped', `四腿联动停止（${job.peerHalt}），未发送任何委托`)); return; }
       if (job.holdNewSends) { write(() => finish(readJob(job.id), 'failed', '服务恢复后不再发送新委托')); return; }
       // Four legs: the other venue's job is checked alongside (in parallel, so this one's quote stays fresh for the send).
-      let books: Quote[];
-      try { books = await groupLeadBooks(job); }
+      let evidence: SendEvidence;
+      try { evidence = await groupLeadEvidence(job); }
       catch (error) {
         if (error instanceof WriterLostError) throw error;
         const reason = error instanceof Error ? error.message.slice(0, 200) : '发送前检查失败';
@@ -1902,7 +1947,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const endCode = code === 'price_moved' ? code : code ? pairs[marketOfJob(job)].orders?.leadEndCode(code) : undefined;
         write(() => finish(readJob(job.id), 'failed', reason, endCode)); return;
       }
-      try { await sendLead(job, books, 0, 0); }
+      try { await sendLead(job, evidence, 0, 0); }
       catch (error) {
         if (!(error instanceof ContractError) || error.code !== 'price_moved') throw error;
         write(() => finish(readJob(job.id), 'failed', error.message.slice(0, 200), 'price_moved')); return;
@@ -2007,7 +2052,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         write(() => { const current = readJob(job.id); if (current.reason !== reason) { current.reason = reason; saveJob(current); } });
         return;
       }
-      await send(job, 1, hedgeNow, hedges.length, { batch: 0, price, books: [quote] });
+      await send(job, 1, hedgeNow, hedges.length, { batch: 0, price, evidence: { books: [quote] } });
       return;
     }
     // Nothing left to hedge for now: the next gap gets its own chase time.
@@ -2027,8 +2072,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (job.batchDoneAt == null) write(() => { const current = readJob(job.id); current.batchDoneAt = doneAt; saveJob(current); });
         if (now() < doneAt + (job.batchIntervalMs ?? 0)) return;
       }
-      let quote: Quote[];
-      try { quote = await groupLeadBooks(job, next.quantity); }
+      let evidence: SendEvidence;
+      try { evidence = await groupLeadEvidence(job, next.quantity); }
       catch (error) {
         if (error instanceof WriterLostError) throw error;
         if (error instanceof ContractError && error.code === 'binding_changed') { write(() => settleJob(readJob(job.id), error.message.slice(0, 120))); return; }
@@ -2037,7 +2082,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         write(() => { const current = readJob(job.id); if (current.reason !== reason) { current.reason = reason; saveJob(current); } });
         return;
       }
-      try { await sendLead(job, quote, next.batch, leads.length, next.quantity); }
+      try { await sendLead(job, evidence, next.batch, leads.length, next.quantity); }
       catch (error) {
         if (!(error instanceof ContractError) || error.code !== 'price_moved') throw error;
         write(() => { const current = readJob(job.id); current.reason = `首腿等待发送：${error.message.slice(0, 160)}`; saveJob(current); });
@@ -2068,7 +2113,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (retry && now() < job.deadlineAt) { write(() => { const current = readJob(job.id); current.reason = reason; saveJob(current); }); return; }
         write(() => finish(readJob(job.id), 'failed', reason)); return;
       }
-      await sendLead(job, quote, 0, 0);
+      await sendLead(job, { books: quote }, 0, 0);
       return;
     }
     if (orders.some(item => !SETTLED.has(item.state))) return;
@@ -2076,9 +2121,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   /** The lead's next order: a market or limit lead sends the batch whole, a local chase posts it at its target price. */
-  async function sendLead(job: Job, books: readonly Quote[], batch: number, attempt: number, quantity = (job.batches ?? [job.legs[0].quantity])[0] as string): Promise<void> {
+  async function sendLead(job: Job, evidence: SendEvidence, batch: number, attempt: number, quantity = (job.batches ?? [job.legs[0].quantity])[0] as string): Promise<void> {
     const lead = job.legs[0];
-    await send(job, 0, quantity, attempt, { batch, price: lead.orderType === 'local-chase' ? chaseTarget(lead, books[0]) : null, books });
+    await send(job, 0, quantity, attempt, { batch, price: lead.orderType === 'local-chase' ? chaseTarget(lead, evidence.books[0]) : null, evidence });
   }
   /** The job's lead order still resting at the venue (a strategy is handled by its own paths). */
   const restingLeadOrder = (jobId: string): Operation | undefined => legOps(jobId, 0).find(item => item.state === 'open' && !isStrategy(item));

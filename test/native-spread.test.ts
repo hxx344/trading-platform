@@ -172,18 +172,81 @@ for (const [longVenue, shortVenue] of [['variational', 'binance'], ['binance', '
       const ticket = { ...manual, longVenue, shortVenue };
       const start = h.clock.now;
       const plan = await h.ex.nativePreview(ticket, SESSION);
-      assert.deepEqual(plan.legs.map(leg => [leg.venue, leg.quote.receivedAt]), [[longVenue, start + 2 * delayMs], [shortVenue, start + 2 * delayMs]]);
+      assert.deepEqual(plan.legs.map(leg => [leg.venue, leg.quote.receivedAt]), [[longVenue, start + 3 * delayMs], [shortVenue, start + 3 * delayMs]]);
       h.ex.confirm(confirm(plan.id), SESSION);
       await h.ex.tickJobs();
 
       const [lead, hedge] = longVenue === 'variational' ? [variational, h.binance] : [h.binance, variational];
       assert.deepEqual([lead.arrived.place, hedge.calls.place], [1, 0]);
       assert.equal(slow.calls[slowRead], 2);
-      assert.deepEqual(rfq.mock.calls.map(call => call.arguments[1].quantity), [ticket.quantity, ticket.quantity]);
+      assert.deepEqual(rfq.mock.calls.map(call => call.arguments[1].quantity), Array(4).fill(ticket.quantity));
       assert.equal(h.binance.calls.quote, 2);
     }));
   }
 }
+
+test('Var 冷合约目录与按量询价并发，同窗首份询价可直接用于页面预览', t => variationalPairFixture(async (h, variational) => {
+  let finishDirectory!: () => void;
+  const directory = new Promise<void>(resolve => { finishDirectory = resolve; });
+  const blockingMs = 23_500;
+  const quote = variational.quote.bind(variational);
+  const rfq = t.mock.method(variational, 'quote', async (...args: Parameters<typeof quote>) => {
+    await directory;
+    return quote(...args);
+  });
+  const instrument = variational.instrument.bind(variational);
+  t.mock.method(variational, 'instrument', async (...args: Parameters<typeof instrument>) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(rfq.mock.callCount(), 1);
+    h.advance(blockingMs);
+    finishDirectory();
+    return instrument(...args);
+  });
+  const startedAt = h.clock.now;
+  const preview = await h.ex.nativePreview(mixedPairTicket, SESSION);
+  assert.equal(rfq.mock.callCount(), 1);
+  assert.deepEqual(preview.legs.map(leg => leg.quote.receivedAt), Array(2).fill(startedAt + blockingMs));
+}));
+
+for (const positionChanged of [false, true]) {
+  test(`Var 等待合约规则后刷新过期账户快照（${positionChanged ? '反向仓位拒发' : '账户状态有效可发'}）`, t => variationalPairFixture(async (h, variational) => {
+    h.binance.setPositionMode(SIM_ACCOUNTS.binance, manual.symbol, 'one-way');
+    const preview = await h.ex.nativePreview(mixedPairTicket, SESSION);
+    const { job } = h.ex.confirm(confirm(preview.id), SESSION);
+    const instrument = variational.instrument.bind(variational);
+    t.mock.method(variational, 'instrument', async (...args: Parameters<typeof instrument>) => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      h.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1);
+      if (positionChanged) h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'short', '0.01');
+      return instrument(...args);
+    });
+    await h.ex.tickJobs();
+    assert.equal(h.binance.calls.account, 3);
+    assert.deepEqual([h.binance.arrived.place, variational.arrived.place], [positionChanged ? 0 : 1, 0]);
+    if (positionChanged) assert.match(h.ex.jobView(job.id).reason ?? '', /单向模式已有反向仓位/);
+  }));
+}
+
+test('Var 配对的最终发送在两腿行情仍有效时也会拒绝过期的账户快照', t => variationalPairFixture(async (h, variational) => {
+  const plan = await h.ex.nativePreview(mixedPairTicket, SESSION);
+  const { job } = h.ex.confirm(confirm(plan.id), SESSION);
+  const quoteDelayMs = 1_000;
+  const quote = variational.quote.bind(variational);
+  t.mock.method(variational, 'quote', async (...args: Parameters<typeof quote>) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    h.advance(quoteDelayMs);
+    return quote(...args);
+  });
+  const place = h.binance.place.bind(h.binance);
+  t.mock.method(h.binance, 'place', async (...args: Parameters<typeof place>) => {
+    h.advance(DEFAULT_BUDGETS.sendQuoteMaxAgeMs - quoteDelayMs + 1);
+    return place(...args);
+  });
+  await h.ex.tickJobs();
+  const view = h.ex.jobView(job.id);
+  assert.match(view.legs[0].operation?.note ?? '', /账户快照已过期/);
+  assert.deepEqual([h.binance.arrived.place, variational.arrived.place], [0, 0]);
+}));
 
 for (const [field, lag, code, reason] of [
   ['sourceTime', Math.max(DEFAULT_BUDGETS.previewQuoteMaxAgeMs, DEFAULT_BUDGETS.sendQuoteMaxAgeMs) + 1, 'quote_stale', /盘口已过期/],

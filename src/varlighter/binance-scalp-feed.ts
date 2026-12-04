@@ -145,6 +145,12 @@ interface FeedSlot {
   listRequest: { id: number | null; deadlineMono: number } | null;
 }
 
+const createSlot = (index: number): FeedSlot => ({
+  index, socket: null, connected: false, lowLatency: false, connectingMono: null, lastMessageMono: null,
+  nextListMono: 0, attempt: 0, retryAtMono: -Infinity, subscriptions: new Map(), confirmDeadlineMono: Infinity,
+  retiredSymbols: new Set(), quoteGaps: new Map(), listRequest: null,
+});
+
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const positive = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
@@ -258,22 +264,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let activePairFilter: Set<string> | null = null;
   let heldFallbackSymbols = new Set<string>();
 
-  const slots: FeedSlot[] = Array.from({ length: connectionCount }, (_, index) => ({
-    index,
-    socket: null,
-    connected: false,
-    lowLatency: false,
-    connectingMono: null,
-    lastMessageMono: null,
-    nextListMono: 0,
-    attempt: 0,
-    retryAtMono: -Infinity,
-    subscriptions: new Map(),
-    confirmDeadlineMono: Infinity,
-    retiredSymbols: new Set(),
-    quoteGaps: new Map(),
-    listRequest: null,
-  }));
+  const slots = Array.from({ length: connectionCount }, (_, index) => createSlot(index));
+  let gapRecovery: { original: FeedSlot; candidate: FeedSlot; symbol: string; deadlineMono: number } | null = null;
   let lastMessageAt: number | null = null;
   let reconnects = 0;
   let lastError: string | null = null;
@@ -287,6 +279,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
 
   const latestTops = new Map<string, TimedTopQuote>();
   const lastUpdateId = new Map<string, number>();
+  const unresolvedQuoteGaps = new Set<string>();
   const history = new Map<string, TimedTopQuote[]>();
   const symbolSegments = new Map<string, StreamSegment[]>();
 
@@ -303,15 +296,16 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let lastGapRecoveryMono = -Infinity;
 
   const streamParam = (symbol: string) => `${symbol.toLowerCase()}@bookTicker`;
-  const connectedCount = (): number => slots.reduce((acc, s) => acc + (s.connected ? 1 : 0), 0);
+  const activeSlot = (slot: FeedSlot): boolean => slot.connected && gapRecovery?.candidate !== slot;
+  const connectedCount = (): number => slots.filter(activeSlot).length;
 
   const isSubscribed = (sym: string): boolean =>
-    slots.some(slot => slot.connected && slot.subscriptions.get(sym)?.confirmByMono === null);
+    slots.some(slot => activeSlot(slot) && slot.subscriptions.get(sym)?.confirmByMono === null);
 
   function subscribedSymbolsSet(): Set<string> {
     const out = new Set<string>();
     for (const slot of slots) {
-      if (!slot.connected) continue;
+      if (!activeSlot(slot)) continue;
       for (const [sym, request] of slot.subscriptions) {
         if (request.confirmByMono === null) out.add(sym);
       }
@@ -473,7 +467,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
 
   function noteMessage(slot: FeedSlot, mono: number, at: number): void {
     slot.lastMessageMono = mono;
-    lastMessageAt = at;
+    if (activeSlot(slot)) lastMessageAt = at;
   }
 
   function closeOpenSegments(at: number, symbols?: readonly string[], noMerge = false): void {
@@ -507,6 +501,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   }
 
   function dropSlot(slot: FeedSlot, reason: string | null, scheduleRetry: boolean, noMerge = false): void {
+    const candidate = gapRecovery?.candidate === slot;
+    if (candidate) {
+      // The temporary connection is appended after the configured slots.
+      slots.pop();
+      gapRecovery = null;
+    }
     const prev = slot.socket;
     const subscriptions = slot.subscriptions;
     const retiredSymbols = slot.retiredSymbols;
@@ -527,9 +527,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       prev.onclose = null;
       try { prev.close(); } catch { /* 已关闭 */ }
     }
-    const lost = [...subscriptions].filter(([sym, request]) => request.confirmByMono === null && !isSubscribed(sym));
-    discardQuotes(lost.map(([sym]) => sym), noMerge);
+    const lost = candidate ? [] : [...subscriptions].filter(([sym, request]) => request.confirmByMono === null && !isSubscribed(sym));
     for (const [sym] of lost) {
+      if (unresolvedQuoteGaps.has(sym)) continue;
+      unresolvedQuoteGaps.add(sym);
       for (const peer of slots) {
         if (peer.subscriptions.has(sym) || peer.retiredSymbols.has(sym)) {
           // A control reply only confirms the subscription. This socket may still receive old matches.
@@ -537,15 +538,34 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         }
       }
     }
+    discardQuotes(lost.map(([sym]) => sym), noMerge);
     // Retain the sequence floor while a remaining socket could still deliver data from this subscription.
     for (const sym of [...subscriptions.keys(), ...retiredSymbols]) {
-      if (!slots.some(peer => peer.subscriptions.has(sym) || peer.retiredSymbols.has(sym))) lastUpdateId.delete(sym);
+      if (slots.some(peer => peer.subscriptions.has(sym) || peer.retiredSymbols.has(sym))) continue;
+      lastUpdateId.delete(sym);
+      unresolvedQuoteGaps.delete(sym);
     }
-    if (scheduleRetry && !closed && !stopSignal.aborted && wantedSymbols().length > 0) {
+    if (!candidate && scheduleRetry && !closed && !stopSignal.aborted && wantedSymbols().length > 0) {
       const delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(slot.attempt, 5));
       slot.attempt++;
       slot.retryAtMono = monoNow() + delay;
     }
+  }
+
+  function takeOverRecoveredSlot(slot: FeedSlot): boolean {
+    const recovery = gapRecovery;
+    if (!recovery || recovery.candidate !== slot || slot.subscriptions.get(recovery.symbol)?.confirmByMono !== null) return false;
+    if (monoNow() >= recovery.deadlineMono) return false;
+    for (const [sym, request] of recovery.original.subscriptions) {
+      if (request.confirmByMono === null && slot.subscriptions.get(sym)?.confirmByMono !== null) return false;
+    }
+    slots.pop();
+    slots[slots.indexOf(recovery.original)] = slot;
+    gapRecovery = null;
+    reconnects++;
+    lastMessageAt = now();
+    dropSlot(recovery.original, null, false);
+    return true;
   }
 
   function syncSockets(): void {
@@ -561,6 +581,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
       latestTops.clear();
       lastUpdateId.clear();
+      unresolvedQuoteGaps.clear();
       return;
     }
 
@@ -599,8 +620,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const mono = monoNow();
       slot.lastMessageMono = mono;
       slot.nextListMono = mono + KEEPALIVE_MS;
-      lastMessageAt = now();
-      lastError = null;
+      if (activeSlot(slot)) {
+        lastMessageAt = now();
+        lastError = null;
+      }
       syncSubscriptions(slot, new Set(wantedSymbols()));
     };
     ws.onmessage = event => {
@@ -612,7 +635,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       try { raw = JSON.parse(event.data); } catch { return; }
       if (!isRecord(raw)) return;
       if ('id' in raw || 'error' in raw || typeof raw.code === 'number') {
-        if (handleSubscriptionReply(slot, raw)) noteMessage(slot, mono, at);
+        if (handleSubscriptionReply(slot, raw)) {
+          noteMessage(slot, mono, at);
+          takeOverRecoveredSlot(slot);
+        }
         return;
       }
       const data = typeof raw.stream === 'string' && isRecord(raw.data) ? raw.data : raw;
@@ -634,6 +660,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         if (gap.sourceFloor === undefined && clockEvidence && clockEvidence.id > gap.afterProbe) gap.sourceFloor = clockEvidence.serverTime;
         if (gap.sourceFloor === undefined || tMatch === null || tMatch <= gap.sourceFloor) return;
       }
+      if (gapRecovery?.candidate === slot) {
+        if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
+        if (!takeOverRecoveredSlot(slot)) return;
+      }
       const updateId = positiveInt(data.u);
       const prevId = lastUpdateId.get(sym);
       if (prevId !== undefined && updateId === null && !latestTops.has(sym)) return;
@@ -646,6 +676,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
       if (updateId !== null) lastUpdateId.set(sym, updateId);
       if (gap) gap.blockedAtMono = undefined;
+      unresolvedQuoteGaps.delete(sym);
 
       const top: TimedTopQuote = { bid, ask, at };
       let rawLag: number | null = null;
@@ -826,7 +857,13 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   }
 
   function recoverBlockedQuote(tNow: number, mono: number): void {
-    // Let one replacement connect before touching another slot. A quiet market has no blocked tick.
+    if (gapRecovery) {
+      if (mono >= gapRecovery.deadlineMono || !wantedSymbols().includes(gapRecovery.symbol)) {
+        dropSlot(gapRecovery.candidate, null, false);
+      }
+      return;
+    }
+    // Keep original subscriptions running until one spare connection can take them over.
     if (mono - lastGapRecoveryMono < CONNECT_TIMEOUT_MS + BASE_BACKOFF_MS) return;
     for (const slot of slots) {
       if (!slot.connected) continue;
@@ -834,7 +871,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         if (gap.blockedAtMono === undefined || mono < gap.blockedAtMono + CLOCK_TIMEOUT_MS) continue;
         if (!slot.subscriptions.has(sym) || currentTop(sym, tNow) !== null) continue;
         lastGapRecoveryMono = mono;
-        reconnectSlot(slot, 'Binance 断档报价尚未通过时刻核对', true);
+        const candidate = createSlot(slot.index);
+        slots.push(candidate);
+        gapRecovery = { original: slot, candidate, symbol: sym, deadlineMono: mono + CONNECT_TIMEOUT_MS + SUBSCRIPTION_CONFIRM_MS };
+        openSlot(candidate);
         return;
       }
     }
@@ -947,7 +987,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const conns = connectedCount();
       const targetConns = wantedSymbols().length > 0 ? connectionCount : 0;
       const transport: 'direct' | 'native' | undefined = conns > 0
-        ? (slots.some(s => s.connected && s.lowLatency) ? 'direct' : 'native')
+        ? (slots.some(s => activeSlot(s) && s.lowLatency) ? 'direct' : 'native')
         : undefined;
       return {
         catalogAt,

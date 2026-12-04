@@ -9,6 +9,7 @@ import {
   createBinanceScalpFeed,
   isBinanceUsEquityPerp,
   matchBinanceUsEquityCatalog,
+  type ScalpLeadLagSample,
 } from '../src/varlighter/binance-scalp-feed.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { BINANCE_FAPI_EXCHANGE_INFO, BINANCE_FSTREAM_WS } from '../src/varlighter/lead.ts';
@@ -50,7 +51,9 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 15));
 
 async function subscriptionFixture(t: TestContext, symbols = ['NVDA'], connections = 3, timeAvailable = true) {
   let clock = Date.parse('2026-12-04T12:00:00Z');
-  const sockets: { index: number; socket: FakeSocket }[] = [];
+  const sockets: { index: number; ip: string | undefined; socket: FakeSocket }[] = [];
+  const lagSamples: ScalpLeadLagSample[] = [];
+  const ticks: string[] = [];
   const feed = createBinanceScalpFeed({
     fetchImpl: async url => {
       if (String(url) === BINANCE_FAPI_TIME) {
@@ -67,10 +70,13 @@ async function subscriptionFixture(t: TestContext, symbols = ['NVDA'], connectio
     },
     connect: (url, meta) => {
       const socket = new FakeSocket(url);
-      sockets.push({ index: meta!.slotIndex, socket });
+      sockets.push({ index: meta!.slotIndex, ip: meta!.ip, socket });
       return socket;
     },
     connections,
+    resolveIps: async () => ['192.0.2.1', '192.0.2.2', '192.0.2.3'].slice(0, connections),
+    onLagSample: sample => lagSamples.push(sample),
+    onTick: (_pair, symbol) => ticks.push(symbol),
     now: () => clock,
     stopSignal: new AbortController().signal,
   });
@@ -82,7 +88,7 @@ async function subscriptionFixture(t: TestContext, symbols = ['NVDA'], connectio
   assert.equal(sockets.length, connections);
   for (const { socket } of sockets) socket.open();
   return {
-    feed, sockets, now: () => clock,
+    feed, sockets, lagSamples, ticks, now: () => clock,
     advance(ms: number, tick = true) {
       clock += ms;
       if (tick) feed.tick();
@@ -626,12 +632,14 @@ test('替代路失败后换路尝试并优先接管离线槽，独家供价的�
   advance(5_000);
   const failed = sockets.slice(2).find(entry => entry.index === 1);
   assert.ok(failed);
+  assert.equal(failed.ip, '192.0.2.2');
   failed.socket.onclose?.({});
   assert.equal(active.readyState, 1);
   assert.equal(feed.top('AAPLUSDT')?.bid, 161);
   advance(21_000);
   const replacement = sockets.at(-1)!;
   assert.equal(replacement.index, 0, '同一路新建失败后尝试另一个接入槽位');
+  assert.equal(replacement.ip, '192.0.2.1');
   replacement.socket.open();
   active.push({ ...aapl, u: 61 });
   replacement.socket.push({ ...nvda, u: 42, T: now() });
@@ -648,16 +656,18 @@ test('替代路失败后换路尝试并优先接管离线槽，独家供价的�
   assert.equal(feed.top('AAPLUSDT')?.bid, 161, '新路的 AAPL 漏订不影响旧路的实时报价');
 });
 
-test('槽位全部在线时替代连接须先证明其他在报价的标的可用', async t => {
-  const { feed, sockets, advance, now } = await subscriptionFixture(t, ['NVDA', 'AAPL'], 2, false);
+test('槽位全部在线时接管须追平其他盘口，并保留原时刻收到的首笔报价', async t => {
+  const { feed, sockets, lagSamples, ticks, advance, now } = await subscriptionFixture(t, ['NVDA', 'AAPL', 'AMZN'], 2, false);
   const [first, active] = sockets.map(({ socket }) => socket);
   const nvda = { e: 'bookTicker', s: 'NVDAUSDT', b: '180.10', a: '180.12' };
   const aapl = { e: 'bookTicker', s: 'AAPLUSDT', b: '161.00', a: '161.10' };
+  const amzn = { e: 'bookTicker', s: 'AMZNUSDT', b: '193.00', a: '193.10' };
   advance(45_000);
   first.push({ ...nvda, u: 40 });
   active.push({ ...aapl, u: 60 });
+  active.push({ ...amzn, u: 70 });
   first.push({ result: [], id: latestRequestId(first, 'LIST_SUBSCRIPTIONS') });
-  active.push({ result: ['aaplusdt@bookTicker', 'nvdausdt@bookTicker'], id: latestRequestId(active, 'LIST_SUBSCRIPTIONS') });
+  active.push({ result: ['aaplusdt@bookTicker', 'amznusdt@bookTicker', 'nvdausdt@bookTicker'], id: latestRequestId(active, 'LIST_SUBSCRIPTIONS') });
   active.push({ ...nvda, u: 41, T: now() });
   advance(5_000);
   const replacement = sockets.slice(2).find(entry => entry.index === 1)?.socket;
@@ -666,14 +676,25 @@ test('槽位全部在线时替代连接须先证明其他在报价的标的可�
   rebuilding.open();
   replacement.open();
   replacement.push({ result: null, id: latestRequestId(replacement, 'SUBSCRIBE') });
-  replacement.push({ ...nvda, u: 42, T: now() });
+  const quoteAt = now();
+  replacement.push({ ...nvda, u: 42, T: quoteAt - 12, E: quoteAt - 7 });
+  assert.equal(feed.top('NVDAUSDT'), null);
+  assert.equal(lagSamples.length, 0, '尚未接管的报价不提前计入遥测');
   assert.equal(active.readyState, 1, '订阅应答不能取代正在工作的 AAPL 行情');
-  assert.equal(feed.top('AAPLUSDT')?.bid, 161);
-  replacement.push({ ...aapl, u: 61, b: '161.05' });
+  advance(70, false);
+  replacement.push({ ...aapl, u: 61 });
+  active.push({ ...aapl, u: 62, b: '161.05' });
+  replacement.push({ ...amzn, u: 71 });
+  assert.equal(active.readyState, 1, '候选 AAPL 盘口已被原连接的更新超越');
+  const previousNvdaTicks = ticks.filter(sym => sym === 'NVDAUSDT').length;
+  replacement.push({ ...aapl, u: 62, b: '161.05' });
   assert.equal(active.readyState, 3);
   assert.equal(feed.top('AAPLUSDT')?.bid, 161.05);
-  replacement.push({ ...nvda, u: 43, T: now() });
-  assert.equal(feed.top('NVDAUSDT')?.bid, 180.1);
+  const quote = { bid: 180.1, ask: 180.12, at: quoteAt };
+  assert.deepEqual(feed.top('NVDAUSDT'), quote, '无需再收到一笔 NVDA 才能恢复');
+  assert.deepEqual(feed.topAt('NVDAUSDT', quoteAt), quote);
+  assert.equal(ticks.filter(sym => sym === 'NVDAUSDT').length, previousNvdaTicks);
+  assert.deepEqual(lagSamples, [{ at: quoteAt, rawMs: 12, queueMs: 5, wireRawMs: 7, clockOffsetMs: null }]);
 });
 
 test('频繁改订与无关标的活跃时，清单核对的原截止时间仍然生效', async t => {

@@ -145,6 +145,12 @@ interface FeedSlot {
   listRequest: { id: number | null; deadlineMono: number } | null;
 }
 
+interface RecoveryBook {
+  updateId: number | null;
+  mono: number;
+  publish(): void;
+}
+
 const createSlot = (index: number): FeedSlot => ({
   index, socket: null, connected: false, lowLatency: false, connectingMono: null, lastMessageMono: null,
   nextListMono: 0, attempt: 0, retryAtMono: -Infinity, subscriptions: new Map(), confirmDeadlineMono: Infinity,
@@ -265,7 +271,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   let heldFallbackSymbols = new Set<string>();
 
   const slots = Array.from({ length: connectionCount }, (_, index) => createSlot(index));
-  let gapRecovery: { original: FeedSlot; candidate: FeedSlot; symbol: string; deadlineMono: number; bookAt: Map<string, number> } | null = null;
+  let gapRecovery: { original: FeedSlot; candidate: FeedSlot; symbol: string; deadlineMono: number; books: Map<string, RecoveryBook> } | null = null;
   let nextRecoveryRoute: number | null = null;
   let lastMessageAt: number | null = null;
   let reconnects = 0;
@@ -415,7 +421,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     for (const sym of removed) {
       slot.subscriptions.delete(sym);
       slot.retiredSymbols.add(sym);
-      if (gapRecovery?.candidate === slot) gapRecovery.bookAt.delete(sym);
+      if (gapRecovery?.candidate === slot) gapRecovery.books.delete(sym);
     }
     if (removed.length) updateConfirmDeadline(slot);
     if (!sendChunks(slot, 'UNSUBSCRIBE', removed)) return;
@@ -537,6 +543,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         if (peer.subscriptions.has(sym) || peer.retiredSymbols.has(sym)) {
           // A control reply only confirms the subscription. This socket may still receive old matches.
           peer.quoteGaps.set(sym, { afterProbe: clockProbeId });
+          if (gapRecovery?.candidate === peer) gapRecovery.books.delete(sym);
         }
       }
     }
@@ -554,17 +561,21 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
   }
 
-  function takeOverRecoveredSlot(slot: FeedSlot): boolean {
+  function takeOverRecoveredSlot(slot: FeedSlot, liveBook?: RecoveryBook): boolean {
     const recovery = gapRecovery;
     if (!recovery || recovery.candidate !== slot || slot.subscriptions.get(recovery.symbol)?.confirmByMono !== null) return false;
-    if (monoNow() >= recovery.deadlineMono) return false;
+    const mono = monoNow();
+    if (mono >= recovery.deadlineMono) return false;
     const original = slots.find(peer => peer !== slot && !peer.connected) ?? recovery.original;
     const at = now();
     for (const [sym, request] of original.subscriptions) {
       if (request.confirmByMono !== null) continue;
       if (slot.subscriptions.get(sym)?.confirmByMono !== null) return false;
-      if (sym !== recovery.symbol && currentTop(sym, at) !== null
-          && at - (recovery.bookAt.get(sym) ?? -Infinity) > SCALP_LEAD_TOP_MAX_AGE_MS) return false;
+      if (sym === recovery.symbol || currentTop(sym, at) === null) continue;
+      const book = recovery.books.get(sym);
+      const latestId = lastUpdateId.get(sym);
+      if (!book || mono - book.mono > SCALP_LEAD_TOP_MAX_AGE_MS
+          || (latestId !== undefined && (book.updateId ?? -Infinity) < latestId)) return false;
     }
     slots.pop();
     slot.index = original.index;
@@ -573,6 +584,9 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     reconnects++;
     lastMessageAt = at;
     dropSlot(original, null, false);
+    for (const book of recovery.books.values()) {
+      if (book !== liveBook) book.publish();
+    }
     return true;
   }
 
@@ -650,6 +664,9 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         return;
       }
       const data = typeof raw.stream === 'string' && isRecord(raw.data) ? raw.data : raw;
+      handleTicker(data, mono, at);
+    };
+    function handleTicker(data: Record<string, unknown>, mono: number, at: number, replayed = false, clockOffset = bestClockOffset): void {
       const isSpotBook = data.e === undefined && data.u !== undefined && data.b !== undefined && data.a !== undefined;
       if (data.e !== 'bookTicker' && !isSpotBook) return;
       const sym = typeof data.s === 'string' ? data.s.trim().toUpperCase() : '';
@@ -657,7 +674,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (!request) return;
       const bid = positive(data.b), ask = positive(data.a);
       if (bid === null || ask === null || ask < bid) return;
-      noteMessage(slot, mono, at);
+      if (!replayed) noteMessage(slot, mono, at);
       if (request.confirmByMono !== null && request.controlRequired) return;
       const tMatch = positive(data.T);
       const tEvent = positive(data.E);
@@ -670,10 +687,23 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
       const updateId = positiveInt(data.u);
       const prevId = lastUpdateId.get(sym);
-      if (gapRecovery?.candidate === slot) {
+      const recovery = gapRecovery;
+      if (recovery?.candidate === slot) {
         if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
-        if (prevId === undefined || (updateId !== null && updateId >= prevId)) gapRecovery.bookAt.set(sym, at);
-        if (!takeOverRecoveredSlot(slot)) return;
+        const requiredId = Math.max(prevId ?? -Infinity, recovery.books.get(sym)?.updateId ?? -Infinity);
+        let liveBook: RecoveryBook | undefined;
+        if ((updateId ?? -Infinity) >= requiredId) {
+          liveBook = {
+            updateId, mono,
+            publish() {
+              if (slot.socket !== ws || closed || stopSignal.aborted || slot.subscriptions.get(sym) !== request
+                  || monoNow() - mono > SCALP_LEAD_TOP_MAX_AGE_MS || (history.get(sym)?.at(-1)?.at ?? -Infinity) > at) return;
+              handleTicker(data, mono, at, true, clockOffset);
+            },
+          };
+          recovery.books.set(sym, liveBook);
+        }
+        if (!takeOverRecoveredSlot(slot, liveBook) || !liveBook || slot.subscriptions.get(sym) !== request) return;
       }
       if (prevId !== undefined && updateId === null && !latestTops.has(sym)) return;
       if (updateId !== null && prevId !== undefined && updateId <= prevId) {
@@ -708,7 +738,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
       if (onLagSample && (rawLag !== null || queueLag !== null || wireLag !== null)) {
         try {
-          onLagSample({ at, rawMs: rawLag, queueMs: queueLag, wireRawMs: wireLag, clockOffsetMs: bestClockOffset });
+          onLagSample({ at, rawMs: rawLag, queueMs: queueLag, wireRawMs: wireLag, clockOffsetMs: clockOffset });
         } catch { /* 观测回调绝不抛进行情热路径 */ }
       }
 
@@ -723,7 +753,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         while (points.length > 0 && points[0]!.at < cutoff) points.shift();
       }
       const list = pairsByBinance.get(sym);
-      if (list && onTick) {
+      // Quotes received before the socket was active fill history without replaying trading signals.
+      if (list && onTick && !replayed) {
         for (const target of list) {
           try {
             onTick(target.pairKey, sym, top, at);
@@ -734,7 +765,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
           }
         }
       }
-    };
+    }
     ws.onerror = event => {
       if (slot.socket !== ws || closed) return;
       const msg = isRecord(event) && typeof event.message === 'string' ? event.message : 'WebSocket 错误';
@@ -869,6 +900,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     if (gapRecovery) {
       if (mono >= gapRecovery.deadlineMono || !wantedSymbols().includes(gapRecovery.symbol)) {
         dropSlot(gapRecovery.candidate, null, false);
+      } else {
+        takeOverRecoveredSlot(gapRecovery.candidate);
       }
       return;
     }
@@ -885,7 +918,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         const routeCount = Math.max(connectionCount, resolvedIps.length);
         nextRecoveryRoute = (route + 1) % routeCount;
         slots.push(candidate);
-        gapRecovery = { original: slot, candidate, symbol: sym, deadlineMono: mono + CONNECT_TIMEOUT_MS + SUBSCRIPTION_CONFIRM_MS, bookAt: new Map() };
+        gapRecovery = { original: slot, candidate, symbol: sym, deadlineMono: mono + CONNECT_TIMEOUT_MS + SUBSCRIPTION_CONFIRM_MS, books: new Map() };
         openSlot(candidate, route);
         return;
       }

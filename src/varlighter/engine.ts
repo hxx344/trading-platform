@@ -1398,15 +1398,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const rec = recommendedScalpPreset(target.pairKey);
       const cfg = base.config.pairs[target.pairKey] ?? defaultScalpPairParams(target.pairKey);
       const blocker = cfg.enabled || (priceGapBps !== null && priceGapBps > IDENTITY_MAX_GAP_BPS) ? trader.pairBlocker(cand) : null;
-      const leadWanted = binanceScalpFeed.isWanted(target.binanceSymbol);
+      const leadSubscribed = binanceScalpFeed.isSubscribed(target.binanceSymbol);
       const leadRef: ScalpLeadLegRef = {
         venue: 'binance',
         name: 'Binance 美股永续',
         symbol: target.binanceSymbol,
         code: target.binanceSymbol,
         price: leadMid,
-        stale: leadWanted ? !leadTop : false,
-        subscribed: leadWanted,
+        stale: leadSubscribed && !leadTop,
+        subscribed: leadSubscribed,
       };
       candidates.push({
         pairKey: target.pairKey,

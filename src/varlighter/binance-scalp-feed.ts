@@ -21,6 +21,7 @@ const CATALOG_MAX_BYTES = 8 * 1024 * 1024;
 const KEEPALIVE_MS = 45_000;
 const SILENCE_MS = 90_000;
 const SUBSCRIPTION_CONFIRM_MS = 2 * KEEPALIVE_MS;
+const LIST_REPLY_MS = KEEPALIVE_MS;
 const SUBSCRIBE_CHUNK = 50;
 const HISTORY_MS = 120_000;
 const STREAM_GAP_MS = 5_000;
@@ -122,6 +123,7 @@ interface StreamSegment {
 
 interface SubscriptionRequest {
   readonly id: number;
+  readonly controlRequired: boolean;
   /** null 表示已由订阅 ACK、清单或有效盘口确认。 */
   confirmByMono: number | null;
 }
@@ -133,11 +135,12 @@ interface FeedSlot {
   lowLatency: boolean;
   connectingMono: number | null;
   lastMessageMono: number | null;
-  lastKeepaliveMono: number;
+  nextListMono: number;
   attempt: number;
   retryAtMono: number;
   subscriptions: Map<string, SubscriptionRequest>;
-  listRequestId: number | null;
+  retiredSymbols: Set<string>;
+  listRequest: { id: number; deadlineMono: number } | null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -260,11 +263,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     lowLatency: false,
     connectingMono: null,
     lastMessageMono: null,
-    lastKeepaliveMono: 0,
+    nextListMono: 0,
     attempt: 0,
     retryAtMono: -Infinity,
     subscriptions: new Map(),
-    listRequestId: null,
+    retiredSymbols: new Set(),
+    listRequest: null,
   }));
   let lastMessageAt: number | null = null;
   let reconnects = 0;
@@ -368,7 +372,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const id = ++reqId;
       if (method === 'SUBSCRIBE') {
         const confirmByMono = monoNow() + SUBSCRIPTION_CONFIRM_MS;
-        for (const sym of chunk) slot.subscriptions.set(sym, { id, confirmByMono });
+        for (const sym of chunk) {
+          // The same socket can still deliver a ticker queued before an unsubscribe.
+          slot.subscriptions.set(sym, { id, confirmByMono, controlRequired: slot.retiredSymbols.delete(sym) });
+        }
       }
       if (!safeSend(slot, { method, params: chunk.map(streamParam), id })) return false;
     }
@@ -381,8 +388,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     if (!removed.length && !added.length) return;
 
     // 清单只代表发出请求时的订阅集合。改订后按下一份清单核对。
-    slot.listRequestId = null;
-    for (const sym of removed) slot.subscriptions.delete(sym);
+    if (slot.listRequest) slot.nextListMono = monoNow();
+    slot.listRequest = null;
+    for (const sym of removed) {
+      slot.subscriptions.delete(sym);
+      slot.retiredSymbols.add(sym);
+    }
     if (!sendChunks(slot, 'UNSUBSCRIBE', removed)) return;
     sendChunks(slot, 'SUBSCRIBE', added);
   }
@@ -395,7 +406,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
   }
 
   /** 返回当前槽位是否收到能证明连接仍有效的订阅控制响应。 */
-  function handleSubscriptionReply(slot: FeedSlot, raw: Record<string, unknown>): boolean {
+  function handleSubscriptionReply(slot: FeedSlot, raw: Record<string, unknown>, mono: number): boolean {
     const fault = raw.error ?? (typeof raw.code === 'number' ? raw : null);
     const details = isRecord(fault) ? fault.msg : fault;
     const error = fault === null ? null : cleanText(details ?? 'Binance 订阅控制失败');
@@ -404,13 +415,15 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       return false;
     }
 
-    if (raw.id === slot.listRequestId) {
+    const pendingList = slot.listRequest;
+    if (pendingList?.id === raw.id) {
+      if (mono >= pendingList.deadlineMono) return false;
       if (error !== null) {
-        reconnectSlot(slot, `Binance 订阅核对失败：${error}`);
+        reconnectSlot(slot, `Binance 订阅核对失败：${error}`, true);
         return false;
       }
       if (!Array.isArray(raw.result) || !raw.result.every(stream => typeof stream === 'string')) return false;
-      slot.listRequestId = null;
+      slot.listRequest = null;
       const actual = new Set(raw.result.map(stream => stream.toLowerCase()));
       const wanted = [...slot.subscriptions.keys()];
       if (actual.size !== wanted.length || wanted.some(sym => !actual.has(streamParam(sym).toLowerCase()))) {
@@ -448,34 +461,36 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
   }
 
-  function ensureSegmentOpen(sym: string, at: number): void {
+  function ensureSegmentOpen(sym: string, at: number): boolean {
     let segs = symbolSegments.get(sym);
     if (!segs) { segs = []; symbolSegments.set(sym, segs); }
     const last = segs.at(-1);
-    if (!last || last.end !== null) {
-      if (last && last.end !== null && !last.noMerge && at - last.end <= STREAM_GAP_MS) last.end = null;
-      else segs.push({ start: at, end: null });
+    if (last?.end === null) return false;
+    if (last && !last.noMerge && at - last.end <= STREAM_GAP_MS) {
+      last.end = null;
+      return false;
     }
+    segs.push({ start: at, end: null });
+    return true;
   }
 
   function discardQuotes(symbols: readonly string[], noMerge = false): void {
     if (!symbols.length) return;
     closeOpenSegments(now(), symbols, noMerge);
-    for (const sym of symbols) {
-      latestTops.delete(sym);
-      lastUpdateId.delete(sym);
-    }
+    for (const sym of symbols) latestTops.delete(sym);
   }
 
   function dropSlot(slot: FeedSlot, reason: string | null, scheduleRetry: boolean, noMerge = false): void {
     const prev = slot.socket;
     const subscriptions = slot.subscriptions;
+    const retiredSymbols = slot.retiredSymbols;
     slot.socket = null;
     slot.connected = false;
     slot.lowLatency = false;
     slot.connectingMono = null;
     slot.subscriptions = new Map();
-    slot.listRequestId = null;
+    slot.retiredSymbols = new Set();
+    slot.listRequest = null;
     if (reason !== null) lastError = reason;
     if (prev) {
       prev.onopen = null;
@@ -486,6 +501,10 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
     }
     const lost = [...subscriptions].filter(([sym, request]) => request.confirmByMono === null && !isSubscribed(sym));
     discardQuotes(lost.map(([sym]) => sym), noMerge);
+    // Retain the sequence floor while a remaining socket could still deliver data from this subscription.
+    for (const sym of [...subscriptions.keys(), ...retiredSymbols]) {
+      if (!slots.some(peer => peer.subscriptions.has(sym) || peer.retiredSymbols.has(sym))) lastUpdateId.delete(sym);
+    }
     if (scheduleRetry && !closed && !stopSignal.aborted && wantedSymbols().length > 0) {
       const delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(slot.attempt, 5));
       slot.attempt++;
@@ -543,7 +562,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       slot.connectingMono = null;
       const mono = monoNow();
       slot.lastMessageMono = mono;
-      slot.lastKeepaliveMono = mono;
+      slot.nextListMono = mono + KEEPALIVE_MS;
       lastMessageAt = now();
       lastError = null;
       syncSubscriptions(slot, new Set(wantedSymbols()));
@@ -557,7 +576,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       try { raw = JSON.parse(event.data); } catch { return; }
       if (!isRecord(raw)) return;
       if ('id' in raw || 'error' in raw || typeof raw.code === 'number') {
-        if (handleSubscriptionReply(slot, raw)) noteMessage(slot, mono, at);
+        if (handleSubscriptionReply(slot, raw, mono)) noteMessage(slot, mono, at);
         return;
       }
       const data = typeof raw.stream === 'string' && isRecord(raw.data) ? raw.data : raw;
@@ -568,19 +587,19 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       if (!request) return;
       const bid = positive(data.b), ask = positive(data.a);
       if (bid === null || ask === null || ask < bid) return;
-      // 有效盘口本身能确认订阅。先刷新槽位，再按 u 去重，备用连接也能持续保活。
       noteMessage(slot, mono, at);
-      if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
-
+      if (request.confirmByMono !== null && request.controlRequired) return;
       const updateId = positiveInt(data.u);
-      if (updateId !== null) {
-        const prevId = lastUpdateId.get(sym);
-        if (prevId !== undefined && updateId <= prevId) {
-          dedupDropped++;
-          return;
-        }
-        lastUpdateId.set(sym, updateId);
+      const prevId = lastUpdateId.get(sym);
+      if (prevId !== undefined && updateId === null && !latestTops.has(sym)) return;
+      if (updateId !== null && prevId !== undefined && updateId <= prevId) {
+        // A redundant ticker may confirm a standby slot while the symbol still has a live price.
+        if (request.confirmByMono !== null && latestTops.has(sym)) confirmSubscriptions(slot, [request]);
+        dedupDropped++;
+        return;
       }
+      if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
+      if (updateId !== null) lastUpdateId.set(sym, updateId);
 
       const top: TimedTopQuote = { bid, ask, at };
       const tMatch = positive(data.T);
@@ -610,12 +629,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         } catch { /* 观测回调绝不抛进行情热路径 */ }
       }
 
-      ensureSegmentOpen(sym, at);
+      const newSegment = ensureSegmentOpen(sym, at);
       latestTops.set(sym, top);
       let points = history.get(sym);
       if (!points) { points = []; history.set(sym, points); }
       const last = points.at(-1);
-      if (!last || last.bid !== bid || last.ask !== ask || at - last.at >= 1_000) {
+      if (newSegment || !last || last.bid !== bid || last.ask !== ask || at - last.at >= 1_000) {
         points.push(top);
         const cutoff = at - HISTORY_MS;
         while (points.length > 0 && points[0]!.at < cutoff) points.shift();
@@ -779,10 +798,12 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
           reconnectSlot(slot, '长时间没有消息');
         } else if ([...slot.subscriptions.values()].some(request => request.confirmByMono !== null && mono >= request.confirmByMono)) {
           reconnectSlot(slot, 'Binance 订阅确认超时');
-        } else if (mono - slot.lastKeepaliveMono >= KEEPALIVE_MS) {
-          slot.lastKeepaliveMono = mono;
-          slot.listRequestId = ++reqId;
-          safeSend(slot, { method: 'LIST_SUBSCRIPTIONS', id: slot.listRequestId });
+        } else if (slot.listRequest && mono >= slot.listRequest.deadlineMono) {
+          reconnectSlot(slot, 'Binance 订阅清单核对超时', true);
+        } else if (!slot.listRequest && mono >= slot.nextListMono) {
+          slot.nextListMono = mono + KEEPALIVE_MS;
+          slot.listRequest = { id: ++reqId, deadlineMono: mono + LIST_REPLY_MS };
+          safeSend(slot, { method: 'LIST_SUBSCRIPTIONS', id: slot.listRequest.id });
         }
       }
     }
@@ -858,6 +879,7 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const upper = binanceSymbol.trim().toUpperCase();
       return wantedSymbols().includes(upper);
     },
+    isSubscribed,
     targets: (): readonly ScalpTarget[] => currentTargets,
     targetByPair: (pairKey: string): ScalpTarget | undefined => byPair.get(pairKey),
     top: currentTop,

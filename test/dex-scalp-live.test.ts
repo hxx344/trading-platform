@@ -781,8 +781,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     send(data: string) { this.sent.push(JSON.parse(data) as Record<string, unknown>); }
     close() { this.readyState = 3; }
   }
-  const openBinanceWithAck = (ws: FakeSocket): void => {
-    ws.onopen?.({});
+  const ackBinance = (ws: FakeSocket): void => {
     ws.onmessage?.({ data: JSON.stringify({ result: null, id: ws.sent[0]!.id }) });
   };
   const fetchMock: typeof fetch = async (url, init) => {
@@ -921,7 +920,12 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   } }, () => {});
   assert.equal(cfg.status, 200);
   assert.equal(binanceSockets.length, 3, '启用实盘配对后建立 3 路并行竞速连接');
-  for (const ws of binanceSockets) openBinanceWithAck(ws);
+  for (const ws of binanceSockets) ws.onopen?.({});
+  const pendingScalp = (await routePage(views, { method: 'GET', path: 'scalp', query: [], body: null }, () => {})).body as typeof scalpBody;
+  assert.equal(pendingScalp.leadFeed.subscribedCount, 0);
+  assert.equal(pendingScalp.candidates[0]!.lead.subscribed, false);
+  assert.equal(pendingScalp.candidates[0]!.lead.stale, false);
+  for (const ws of binanceSockets) ackBinance(ws);
   const activeScalp = (await routePage(views, { method: 'GET', path: 'scalp', query: [], body: null }, () => {})).body as typeof scalpBody;
   assert.equal(activeScalp.leadFeed.connected, true);
   assert.equal(activeScalp.leadFeed.connections, 3);
@@ -1063,7 +1067,10 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     holdHlWs.onmessage?.({ data: JSON.stringify({ channel: 'bbo', data: { coin: 'io:NVDA', time: T0, bbo: [{ px: '179.95', sz: '10', n: 1 }, { px: '180.05', sz: '10', n: 1 }] } }) });
   }
   assert.equal(holdBinanceSockets.length, 3);
-  for (const ws of holdBinanceSockets) openBinanceWithAck(ws);
+  for (const ws of holdBinanceSockets) {
+    ws.onopen?.({});
+    ackBinance(ws);
+  }
 
   const viewsHold = varLighterViews({ engine: engHold, error: null });
   const disableRes = await routePage(viewsHold, { method: 'POST', path: 'scalp/config', query: [], body: { on: false, pairs: {} } }, () => {});

@@ -63,7 +63,17 @@ test('Binance 领先行情：到达延迟按消息里的交易所时刻统计，
       clock += half;
       return Response.json({ serverTime });
     }) as typeof fetch,
-    connect: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; },
+    connect: () => {
+      const socket = new FakeSocket();
+      const send = socket.send.bind(socket);
+      socket.send = data => {
+        send(data);
+        const request = JSON.parse(data);
+        if (request.method === 'LIST_SUBSCRIPTIONS') socket.push({ id: request.id, result: ['nvdausdt@bookTicker'] });
+      };
+      sockets.push(socket);
+      return socket;
+    },
   });
   try {
     feed.setEntropyMarkets([market]);

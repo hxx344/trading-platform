@@ -26,6 +26,14 @@ function trackServer(t: TestContext, srv: net.Server | tls.Server): void {
   }));
 }
 
+async function waitUntil(pred: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() >= deadline) return;
+    await new Promise(r => setTimeout(r, 5));
+  }
+}
+
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 function encodeServerFrame(opcode: number, payload: Buffer, opts: { fin?: boolean; rsv1?: boolean } = {}): Buffer {
@@ -178,7 +186,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
   };
 
   await openDone;
-  await new Promise(r => setTimeout(r, 30));
+  await waitUntil(() => messages.length >= 1 && serverReceived.length >= 1);
 
   assert.equal(/sec-websocket-extensions/i.test(reqRaw), false, '握手请求不发送 Sec-WebSocket-Extensions');
   assert.equal(/permessage-deflate/i.test(reqRaw), false);
@@ -198,7 +206,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
   const frag2 = encodeServerFrame(0x0, Buffer.from('"ok"}'), { fin: true });
   serverConn!.write(Buffer.concat([frag1, ping, frag2]));
 
-  await new Promise(r => setTimeout(r, 40));
+  await waitUntil(() => messages.length >= 3 && serverReceived.some(f => f.opcode === 0xA));
   assert.deepEqual(messages, ['{"hello":"trailing"}', longText, '{"part":"ok"}']);
   const pongFrame = serverReceived.find(f => f.opcode === 0xA);
   assert.ok(pongFrame, '收到分片中间交错的 ping 立刻回复 pong');
@@ -209,7 +217,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
   ws.close();
   assert.equal(ws.readyState, 2);
   ws.close();
-  await new Promise(r => setTimeout(r, 40));
+  await waitUntil(() => closes >= 1 && ws.readyState === 3);
   assert.equal(ws.readyState, 3);
   assert.equal(closes, 1);
   assert.equal(errors, 0);

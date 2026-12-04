@@ -14,6 +14,7 @@ import {
   type ExternalFundingSource,
 } from './external-funding.ts';
 import { MAX_STATS_RETRY_MS } from './cooldown.ts';
+import { openVarFundingStore, type FundingBucketSample, type VarFundingStatsFilter } from './funding-store.ts';
 import { VarScreenerHistory } from './history.ts';
 
 export { MAX_STATS_RETRY_MS } from './cooldown.ts';
@@ -31,9 +32,13 @@ import {
   parsePriceFrame,
   parseSymbolFromInstrumentKey,
   type ConnectionState,
+  type FundingHistoryHours,
+  type FundingHistoryWindow,
   type MarketStatus,
   type VarInstrumentSpec,
   type VarPriceStateView,
+  type VarScreenerFundingStatsView,
+  type VarScreenerHistoryView,
   type VarScreenerItem,
   type VarScreenerView,
 } from './model.ts';
@@ -49,6 +54,7 @@ export interface VarScreenerSocket {
 }
 
 export interface VarScreenerOptions {
+  dir?: string;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   connect?: (url: string) => VarScreenerSocket;
   now?: () => number;
@@ -71,6 +77,8 @@ export interface VarListingDetail {
 export interface VarScreenerFeed {
   view(options?: { touch?: boolean }): VarScreenerView;
   setWatch(symbols: readonly string[]): { watching: string[]; limit: number };
+  fundingStats(window: FundingHistoryWindow, filter?: VarFundingStatsFilter): VarScreenerFundingStatsView;
+  fundingHistory(symbol: string, venue: string, hours: FundingHistoryHours): VarScreenerHistoryView;
   listingDetail(base: string): VarListingDetail | null;
   cryptoBases(): string[];
   /** null until this instance has a public stats snapshot; the caller labels its built-in fallback. */
@@ -144,6 +152,7 @@ function round2(value: number): number {
 }
 
 export function createVarScreenerFeed({
+  dir,
   fetchImpl = fetch,
   connect = url => new WebSocket(url) as unknown as VarScreenerSocket,
   now = Date.now,
@@ -154,12 +163,47 @@ export function createVarScreenerFeed({
   externalFundingFallback = true,
 }: VarScreenerOptions = {}, cooldown?: { until: number; save(deadline: number): void }): VarScreenerFeed {
   const stopped = new AbortController();
+  const fundingStore = openVarFundingStore({ dir, now, log });
+  let snapshot: VarStatsSnapshot | null = null;
+  let quotesBySymbol = new Map<string, VarListingQuotes>();
+  const listingsByBase = new Map<string, VarStatsListing>();
+
+  function recordFundingBucket(at: number): void {
+    if (stopped.signal.aborted || !snapshot) return;
+    if (at - snapshot.fetchedAt > STATS_POLL_MS * 3) return;
+    const ext = extCollector.snapshot();
+    if (ext.byKey.size === 0) return;
+    const batch: FundingBucketSample[] = [];
+    for (const listing of listingsByBase.values()) {
+      if (listing.fundingAnnualized === null) continue;
+      const extKey = listingLookupKey(listing);
+      if (!extKey) continue;
+      const entries = ext.byKey.get(extKey);
+      if (!entries || entries.length === 0) continue;
+      for (const entry of entries) {
+        batch.push({
+          symbol: listing.symbol,
+          venue: entry.venue,
+          varAnn: listing.fundingAnnualized,
+          extAnn: entry.annualized,
+          varSpreadBaseBps: listing.spreadBaseBps,
+          varSpread1kBps: listing.spread1kBps,
+          varSpread100kBps: listing.spread100kBps,
+          extSpreadBps: entry.spreadBps ?? null,
+          extTakerFeeBps: entry.takerFeeBps ?? null,
+        });
+      }
+    }
+    if (batch.length > 0) fundingStore.record(batch, at);
+  }
+
   const extCollector = createExternalFundingCollector({
     ...(externalFunding ? { source: externalFunding } : {}),
     ...(externalFetchImpl ? { fetchImpl: externalFetchImpl } : {}),
     now,
     log,
     enableFallback: externalFundingFallback,
+    onFallbackUpdated: at => recordFundingBucket(at),
   });
   const timers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -180,9 +224,6 @@ export function createVarScreenerFeed({
   };
 
   const history = new VarScreenerHistory();
-  let snapshot: VarStatsSnapshot | null = null;
-  let quotesBySymbol = new Map<string, VarListingQuotes>();
-  const listingsByBase = new Map<string, VarStatsListing>();
   let directoryBases: string[] | null = null;
   let restAt: number | null = null;
   let cooldownUntil = cooldown?.until ?? 0;
@@ -716,6 +757,7 @@ export function createVarScreenerFeed({
         if (listingsByBase.get(item.symbol)?.contractType !== 'perpetual') listingsByBase.set(item.symbol, item);
         if (priceEntries.has(item.symbol)) getOrCreateEntry(item);
       }
+      recordFundingBucket(parsed.fetchedAt);
       if (pricesWs.active) syncPriceSubscriptions();
     } catch (error) {
       if (stopped.signal.aborted) return;
@@ -877,6 +919,7 @@ export function createVarScreenerFeed({
           limit: MAX_WATCH_SYMBOLS,
         },
         history: history.summary(currentNow),
+        fundingHistory: fundingStore.meta(),
         externalFunding: {
           ...ext.summary,
           matchedSymbols: matchedExternalSet.size,
@@ -900,6 +943,14 @@ export function createVarScreenerFeed({
       explicitWatchAt = now();
       touchViewer();
       return { watching: [...watchingSymbols], limit: MAX_WATCH_SYMBOLS };
+    },
+
+    fundingStats(window: FundingHistoryWindow, filter?: VarFundingStatsFilter): VarScreenerFundingStatsView {
+      return fundingStore.stats(window, now(), filter);
+    },
+
+    fundingHistory(symbol: string, venue: string, hours: FundingHistoryHours): VarScreenerHistoryView {
+      return fundingStore.history(symbol, venue, hours, now());
     },
 
     listingDetail(base: string): VarListingDetail | null {
@@ -939,6 +990,7 @@ export function createVarScreenerFeed({
     close(): void {
       stopped.abort();
       extCollector.close();
+      fundingStore.close();
       cancel(statsTimer);
       statusGen++;
       pricesGen++;

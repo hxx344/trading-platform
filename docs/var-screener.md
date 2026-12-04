@@ -1,14 +1,19 @@
 # Var 标的筛选（`var-screener`）
 
-在 Variational Omni 全市场中持续采集各标的持仓量（OI）、三档点差与开休市状态，在页面查看期间按候选名单订阅 WebSocket 实时标记价，并同步对比其他交易所永续资金费率，筛出 **OI 与点差同时处于低位** 及存在跨所费差的品种。
+在 Variational Omni 全市场中持续采集各标的持仓量（OI）、三档点差与开休市状态，在页面查看期间按候选名单订阅 WebSocket 实时标记价，同步对比其他交易所永续资金费率、持久化积累 15 分钟桶历史资金费并评估资费稳定性与点差回本时间，筛出 **OI 与点差同时处于低位** 及具备稳定跨所费差的品种。
 
 ## 1 范围与定级
 
 - 首次接入为 R2。迁移公开采集和原生目录到 market 为 R3，组件回退至 `v0.166.2`。[迁移审查](reviews/2026-12-04-architecture-public-observers.md)
+- **历史资金费、资费稳定性与点差回本时间（R3，回滚版本 `v0.172.0`）**：[审查记录](reviews/2026-12-04-var-screener-funding-history.md)
+  - **用户可见变化**：主列表新增「资费稳定（24h/3d/7d）」与「点差回本」两列及对应排序、筛选与历史窗口/回本口径/外所成交方式切换；展开行展示各外所点差/费率、回本拆解及 `SvgPlot` 历史资金费与净费差走势图。
+  - **影响面**：在采集进程私有状态目录按需新增独立 SQLite 库 `var-screener.sqlite`（15 分钟桶、保留 8 天、不触碰主库 `executor-live.sqlite` 与 `config.json`）；增量扩展 `market`/`executor` 私有 IPC（`varScreener.fundingStats`、`varScreener.history`，保持 `OBSERVER_PROTOCOL = 1`）、`ReadViewCache` 204 路径与只读令牌 `public` 白名单。
+  - **失败与回滚**：SQLite 打开或读写失败自动降级为内存记录并展示中文提示，不阻塞主筛选；新 `executor` 连到旧 `market`（返回 404）时主接口 `/api/var-screener` 保持 200、历史接口优雅降级返回 `501`，页面清除过期统计并保留实时回本估算。回退执行 `sudo bash install.sh --version v0.172.0`，无需修改配置，遗留 `var-screener.sqlite` 会被旧版本忽略。
+  - **本次不做**：不调用外部历史结算接口回补冷启动前数据（Variational 无公开历史资金费接口，无法拼出同源历史费差）；无行情监控时仍维持空闲 120 秒休眠而不额外后台轮询 4 所。
 - 筛选器默认开启。可在设置页的模块开关中停用，或在 `config.json` 写 `"varScreener": false`。停用时结束采集、`/api/var-screener*` 返回 404、侧栏入口隐藏。
 - **不进「从工作台导入」**：本模块仅访问 Variational 及各交易所公开免鉴权行情接口，不依赖工作台数据或任何账户密钥，无需导入向导。
-- **对照页面**：工作台没有同功能页面；按 [frontend.md](frontend.md)《页面开发规则》第 2 条复用本服务 `.aster-module` 面板（`.panel` + `.section-head` + `.connection` + `.table-wrap` + `table.data` + `StateViews.tsx` + `use-live-resource.ts`）。
-- 撤销首次接入可回滚至 `v0.148.0`（`sudo bash install.sh --version v0.148.0`）。本模块无持久化数据库与密钥文件；回退前若 `config.json` 中显式写过 `"varScreener"` 字段，须先删除该键（旧版本 `exactKeys` 不认识该键）。
+- **对照页面**：工作台没有同功能页面；按 [frontend.md](frontend.md)《页面开发规则》第 2 条复用本服务 `.aster-module` 面板（`.panel` + `.section-head` + `.connection` + `.table-wrap` + `table.data` + `StateViews.tsx` + `use-live-resource.ts` + `svg-plot.tsx`）。
+- 撤销首次接入可回滚至 `v0.148.0`（`sudo bash install.sh --version v0.148.0`）。本模块无账户密钥文件，独立历史库 `var-screener.sqlite` 仅作只读历史缓存；回退至 `v0.148.0` 前若 `config.json` 中显式写过 `"varScreener"` 字段，须先删除该键（旧版本 `exactKeys` 不认识该键）。
 - market 通过私有 `varScreener` 操作组持有公开采集、期限和筛选视图。执行面保留 HTTP 与同代目录投影，仅在独立运行或旧同行降级时加载本地采集器。公开 REST 元数据继续使用共用解析器。
 
 ## 2 上游接口与数据口径
@@ -39,12 +44,21 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 - **统一年化口径与命名空间隔离**：
   - 所有单期费率统一折算为年化小数：`annualized = rate × (8760 / intervalHours)`（校验 `|rate| < 1`、`0 < intervalHours <= 168`、`|annualized| < 100`），与 Variational `fundingAnnualized` 同口径对比；`diff = ext.annualized - varAnnualized`（`> 0` 对应 `多Var/空外所`，`< 0` 对应 `空Var/多外所`）。
   - **加密与股票/ETF 严格命名空间隔离**：Var `crypto` 映射到 `crypto:<normalizeCryptoBase>`（兼容 `1000PEPE`/`kPEPE`、`kraken:XBT -> BTC`、`gate/okx:LUNA -> LUNA2`）；Var `equity`/`etf` 仅按 `equity:<SYMBOL>` 匹配监控 `EQUITY:<SYMBOL>` 或 `src/vendor/perpetual-equities.mjs` 的 `verifiedEquityTicker`；`commodity`（如 `XAU`）、`index`（如 `US500`）与 `other` 返回 `null` 不按代码瞎猜匹配。同所多计价币按 `USDT > USDC > USD > USDG > USD1`、较新时间戳与合约名字典序去重，每所每标的至多一条。
+  - **外所盘口点差与公开吃单费率**：`monitor` 模式下对 `bid`/`ask` 严格执行 60 秒新鲜度校验（`bidAskAt`）计算一档 `spreadBps`，并复用 `src/vendor/perpetual-fees.ts` 的 `resolveTakerFee`（含 15 分钟元数据新鲜度）折算单边公开普通档 `takerFeeBps`；`public_rest` 兜底模式下仅对 Bybit 解析 60 秒内有效的 `bid1Price`/`ask1Price` 点差（超 60 秒自动剥离旧点差但保留 5 分钟内资金费率），Binance / Gate / Hyperliquid 加密永续给出已核实公开费率且不编造点差。
 
-## 3 24h 内存滚动统计与双低评分
+## 3 历史统计、资费稳定性与点差回本口径
 
-- **滚动统计（`src/var-screener/history.ts`）**：纯内存环形缓冲，不建 SQLite；每个标的按不短于 60 秒的步长写入当前总 OI 与三档点差，保留最近 24 小时（最多 1440 个样本点），自动清理超过 24 小时未出现的下架标的。服务重启后重新积累。
+- **24h 内存滚动统计（`src/var-screener/history.ts`）**：纯内存环形缓冲，每个标的按不短于 60 秒的步长写入当前总 OI 与三档点差，保留最近 24 小时（最多 1440 个样本点），服务重启后重新积累。
 - **双低综合分**：在全市场有效基准池（开市或状态未知、OI 与选中口径点差均有效）内，分别按总 OI 升序和选中档位/口径点差升序计算百分位排名（0–100，越低越靠前）：
   - `双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2`（0–100 分，越高表示 OI 与点差同时处于越低位置）。
+- **历史资金费持久化（`src/var-screener/funding-store.ts`，`var-screener.sqlite`）**：
+  - 存放于采集进程私有状态目录（拆分模式在 `market` 状态目录，独立/旧同行模式在 `executor` 目录）。启动时若库文件已存在则立即打开并加载最近 7 天紧凑时间轴到内存；若尚不存在则延迟至首条有效样本写入时建库。
+  - 按 **15 分钟桶**落盘同轮有效的 `(Var, 外所)` 年化费率、带符号净费差 `diff_ann = ext_ann - var_ann`、Var 三档点差及外所点差/费率，磁盘保留 **8 天**并每小时清理过期桶及 `PASSIVE` checkpoint。
+  - 遵守 L214：启动记录 `bootMaxBucketAt`，重启后不覆写 `<= bootMaxBucketAt` 的旧桶、运行时不接受时钟回拨；任何打开/写/读异常均触发降级为内存模式、立即失效聚合缓存并保留降级前内存时间轴（`/history` 与 `/funding-stats` 样本数始终一致）。
+- **资费稳定性（`24h` / `3d` / `7d`）**：全部均值、中位数、标准差与 IQR 均基于带符号费差 `diff_ann`（严禁用 `mean(|d|)` 高估震荡标的）；±0.5% 年化死区内的抖动不计方向翻转；主导方向门槛 `|meanDiff| >= 1%`（否则为 `flat` 且 `sameDirPct = null`）。冷启动样本门控：`24h` 须 `>= 16` 桶且跨度 `>= 4h`，`3d` 须 `>= 48` 桶 / `>= 12h`，`7d` 须 `>= 96` 桶 / `>= 24h`，不足统一标为 `insufficient`（样本不足）。样本充足时分档：`high`（高稳：同向 `>= 90%`、翻转 `<= 1` [7d `<= 2`]、`|meanDiff| >= 5%`、`std <= 0.6*|meanDiff|`）、`medium`（较稳：同向 `>= 75%`、翻转 `<= 4` [7d `<= 6`]、`|meanDiff| >= 3%`）、其余 `low`（易翻）。若当前即时方向与历史主导方向相反，界面标红「已反转」。
+- **点差回本时间（`web/src/var-screener.ts`）**：
+  - 吃单模式（默认）：`totalCostBps = varSpreadBps + extSpreadBps + 2 * extTakerFeeBps`（Var 0 手续费；开+平穿过完整点差 `1×`，外所吃单开+平付 `2×`）；挂单 0 费模式：`totalCostBps = varSpreadBps`。
+  - 统一 `8760` 小时/年：`paybackHours = (totalCostBps / 10000) / (absGapAnnualized / 8760) = totalCostBps * 0.876 / absGapAnnualized`。支持「即时费差」与「历史均值（仅样本充足时计算）」两种收益口径；费差 `<= 0.01%/年` 显示 `∞`；吃单模式下缺外所点差或费率时按已知项算下界并前缀 `≥` 与中文标注（`仅含Var点差` / `未含外所点差` / `未含外所费率`），排序与顶部「最快回本」KPI 优先完整成本对。
 
 ## 4 服务端与接口
 
@@ -62,15 +76,17 @@ market 和 executor 在各自私有状态目录使用同名 `var-screener-retry-
   - REST 每轮完成后等待 30 秒再开始下一轮，单次请求由 `src/any-signal.mjs` 的 `anySignal` 绑定 10 秒超时。遇到 429 时，重试还须等到 `Retry-After` 指定的时刻（5–120 秒，默认 30 秒）。失败时保留本次运行中上次成功的快照与中文原因。
   - 页面读写（`view({ touch: true })` / `setWatch`）触发 `touchViewer()` 唤醒 `/prices` WS 与兜底多所 REST，空闲 120 秒休眠；显式关注列表（最多 20 个标的）2 分钟未续期时回退到按默认双低规则自动挑出的前 20 个开市标的。
 - **HTTP 接口（`src/service/observer-http.ts` 声明路由，`src/http.ts` 校验权限）**：
-  - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
+  - `GET /api/var-screener`：支持 `?onlyOpen=0|1`（仅开市）与 `?compact=0|1`（精简名称并每标保留最高费差 1 所）；外所项附带可选 `spreadBps` / `takerFeeBps`，顶层附带 `fundingHistory` 元信息；页面会话读唤醒按需流并接入 `src/read-view.ts` 204/增量协商；只读令牌（`src/read-token.ts` `public` 范围，允许参数 `['compact', 'onlyOpen']`）以 `touch: false` 读取当前内存快照，不触发任何外部请求。
+  - `GET /api/var-screener/funding-stats`：支持 `?window=24h|3d|7d`（默认 `24h`）及可选裁切参数 `venue=<已接入外所>`、`sufficient=0|1`；接入 204 缓存与只读令牌 `public` 白名单（允许参数 `['window', 'venue', 'sufficient']`），纯读内存缓存不触发外网请求；连接旧版 `market`（IPC 返回 404）时优雅返回 `501 unsupported`，正常断链返回 `503`。
+  - `GET /api/var-screener/history`：支持 `?symbol=<SYM>&venue=<VENUE>&hours=24|72|168`（默认 `24`）；返回单对 15 分钟桶完整时序点与详细统计（含 IQR 与极值），接入 204 缓存与只读令牌 `public` 白名单（允许参数 `['symbol', 'venue', 'hours']`），纯读本地库/内存不触发外网请求；旧版 `market` 返回 `501`。
   - `POST /api/var-screener/watch`：须带会话与 `x-pa-executor: 1`；接收 `{ symbols: string[] }`（最多 20 个 `/^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/` 且剥离 `-PERP`/`-SWAP` 后非空，与 `VALID_WATCH_SYMBOL` 一致），同步 `/prices` 实时监控名单并返回 `{ watching, limit }`；前端 `web/src/api.ts` 已将其纳入只读查询类 POST 白名单（不误报写操作状态未知）。
 
 ## 5 页面（`#/var-screener`）
 
 - **入口**：侧栏「市场与机会 → Var 标的筛选」（位于「快讯」之后），`GET /api/shell` 返回 `modules.varScreener: true` 时显示。
 - **分类修正与 `nativeBases()`（`src/vendor/variational-stats.ts`、`src/var-screener/feed.ts`）**：`classifyAsset` 修正误分类——将 `DIA` 从 `KNOWN_ETF` 移除并收窄 `Trust`/`Fund` 正则使 `TWT`/`GIGGLE` 保持 `'crypto'`，扩充企业法律后缀（`Incorporated|S.p.A.|A/S|Oyj|N.V.|PBC|& Co.`）及非冲突白名单代码（如 `BRKB`/`XIAOMI`/`NVDL`）使 `BSP`/`JPM`/`NVO`/`NOK`/`TXN` 等准确识别为 `'equity'`/`'etf'`；`listingDetail()` 透传 `/prices` WS 实测确认的 `confirmedRwaKind`（`P-RWA/EQY-*` → `'equity'`，`P-RWA/ETF-*` → `'etf'`）；`nativeBases()` 额外按 24h 成交额排序补充已核对 1:1 股票/ETF 永续，同时保持 `cryptoBases()` 仅含加密永续；`scripts/variational-request.py` 与 `src/monitor/variational-transport.ts` 同步允许 `perpetual_rwa_future` 携带 `kind: 'etf'`。
-- **能力**：页头 4 个状态胶囊（REST 统计更新时间、开休市 WS、按需实时价 WS、他所资金费来源与可用所数）；4 格 KPI 摘要（含已匹配他所数量与当前最大跨所费差）；筛选区支持搜索、Base/1k/100k 点差档位、当前/24h 中位口径、资产类别、合约类型、他所资金费筛选（`全部` / `仅有他所费率` / 11 个指定交易所）、多列排序（含「跨所资金费差」）、总 OI 上下限与点差上限及快捷预设、最低 24h 成交额与三条质量开关；表格第 9/10 列展示 Var 年化/周期与跨所最佳费差方向、最多 4 个芯片（`+N`）及可点击展开的明细卡片网格（含单期费率、周期与下次结算时间）。当 `modules.nativeSpread` 启用且标的为 1:1 加密永续或通过 `knownEquityTickerOf` 核对的 1:1 股票/ETF 永续（其中股票/ETF 必须至少匹配一家已核对 1:1 的 `binance`/`bybit`/`okx` 外部费率），主行展示「跨所」入口且展开卡片中可点击「去原生跨所」跳转至 `#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，按资金费套利有利方向自动预填多空场所（未启用 `nativeSpread`、非 1:1 股票别名、未核对股票、商品/指数或 `swap` 标的隐藏跳转入口）。
-- **本地预览**：`pnpm build:web; node scripts/dev-var-screener.ts --port 4735`（使用 `test/var-screener-fake.ts` 与替身双边盘口数据，支持直接从 `#/var-screener` 跳转 `#/native-spread` 演练与 Playwright 验证，不连真实外网）。
+- **能力**：页头 5 个状态胶囊（REST 统计更新时间、开休市 WS、按需实时价 WS、他所资金费来源与可用所数、历史资金费落盘/降级状态）；4 格 KPI 摘要（含已匹配他所数量、当前最大跨所费差、最快点差回本与较稳以上标的数量）；筛选区支持搜索、Base/1k/100k 点差档位、当前/24h 中位口径、资产类别、合约类型、他所资金费筛选（`全部` / `仅有他所费率` / 11 个指定交易所）、多列排序（含「跨所资金费差」「点差回本」「资费稳定度」「历史均值费差」）、历史资金费窗口（`24h`/`3d`/`7d`）、回本收益口径（`即时费差`/`历史均值`）、外所成本方式（`吃单 Taker`/`挂单 0费`）、资费稳定度筛选、回本上限（天及快捷预设）、总 OI 上下限与点差上限及快捷预设、最低 24h 成交额与三条质量开关；表格新增第 11/12 列展示「资费稳定」与「点差回本」（含 `已反转` 红色警示与缺项 `≥` 标注），展开行内由 `VarScreenerHistoryPanel.tsx` 展示各外所明细卡与基于 `SvgPlot` 的历史资金费与净费差三线图（>30 分钟自动断线、切换外所/窗口立即清空旧数据防串读）。当 `modules.nativeSpread` 启用且标的为 1:1 加密永续或通过 `knownEquityTickerOf` 核对的 1:1 股票/ETF 永续（其中股票/ETF 必须至少匹配一家已核对 1:1 的 `binance`/`bybit`/`okx` 外部费率），主行展示「跨所」入口且展开卡片中可点击「去原生跨所」跳转至 `#/native-spread/<SYMBOL>/<longVenue>/<shortVenue>`，按资金费套利有利方向自动预填多空场所（未启用 `nativeSpread`、非 1:1 股票别名、未核对股票、商品/指数或 `swap` 标的隐藏跳转入口）。
+- **本地预览**：`pnpm build:web; node scripts/dev-var-screener.ts --port 4735`（使用 `test/var-screener-fake.ts` 预置 4 天模拟历史桶与替身双边盘口数据，支持直接从 `#/var-screener` 查看曲线/回本并跳转 `#/native-spread` 演练与浏览器验收，不连真实外网）。
 
 ## 6 验证记录
 

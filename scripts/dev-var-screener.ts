@@ -16,7 +16,7 @@ import { createVarScreenerModule, varScreenerHttp } from '../src/service/var-scr
 import { nativeSpreadModule } from '../src/native-spread/module.ts';
 import { nativeSpreadExecution } from '../src/service/executor-capabilities.ts';
 import { demoHttp } from './demo-http.ts';
-import { fakeVarScreener } from '../test/var-screener-fake.ts';
+import { fakeVarScreener, seedFakeFundingHistory } from '../test/var-screener-fake.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4735' } } });
@@ -130,6 +130,7 @@ const executor = createExecutor({ store, nativeRules: createNativeRules, connect
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
+seedFakeFundingHistory(dir);
 const screener = createVarScreenerModule(fakeVarScreener(), dir);
 const varSession = createVariationalSession({
   dir,

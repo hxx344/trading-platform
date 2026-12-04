@@ -12,6 +12,14 @@ const PEER_CHECK_MS = 1_000;
 const CLAIM_TIMEOUT_MS = 5_000;
 const staleReply = (): ModuleJsonReply => ({ status: 503, body: { code: 'not_ready', message: '公开行情服务已切换，请重新读取' } });
 
+/** 远端行情服务在线且同代，但尚未实现该增量只读操作（旧版本同行优雅降级用）。 */
+export class ObserverUnsupportedError extends Error {
+  constructor(message = '当前行情服务版本暂不支持该查询') {
+    super(message);
+    this.name = 'ObserverUnsupportedError';
+  }
+}
+
 interface ObserverProjection {
   claim(): Record<string, unknown>;
   retryAt(value: unknown): void;
@@ -110,7 +118,12 @@ export function createObserverBridge<Feed extends { close(): void }>(
 
     ready(): boolean { return !!remote && remoteCurrent(remote); },
 
-    async read<T>(operation: string, input: Record<string, unknown>, request?: ObserverRequest): Promise<T | null> {
+    async read<T>(
+      operation: string,
+      input: Record<string, unknown>,
+      request?: ObserverRequest,
+      options?: { reportUnsupported?: boolean },
+    ): Promise<T | null> {
       const owner = remote;
       if (!market || !owner || !remoteCurrent(owner)) return null;
       request?.guardReply(() => remoteCurrent(owner) ? undefined : staleReply());
@@ -118,7 +131,12 @@ export function createObserverBridge<Feed extends { close(): void }>(
       try {
         const result = await market.call<T>(group + '.' + operation, { ...input, owner: owner.owner }, signal);
         return !signal.aborted && remoteCurrent(owner) ? result : null;
-      } catch { return null; }
+      } catch (error) {
+        if (options?.reportUnsupported && !signal.aborted && remoteCurrent(owner) && error instanceof MarketError && error.status === 404) {
+          throw new ObserverUnsupportedError('当前行情服务版本暂不支持历史资金费');
+        }
+        return null;
+      }
     },
 
     async run(context: RunContext): Promise<void> {

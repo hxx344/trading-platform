@@ -33,6 +33,91 @@ export interface ExternalVenueFunding {
   rate: number;
   intervalHours: number;
   nextAt: number | null;
+  /** 外所当前一档买卖点差（bp），盘口缺失或超过新鲜度窗口时省略或为 null。 */
+  spreadBps?: number | null;
+  /** 外所已核实的单边公开普通档 taker 手续费（bp），未核实时省略或为 null。 */
+  takerFeeBps?: number | null;
+}
+
+export const FUNDING_HISTORY_WINDOWS = ['24h', '3d', '7d'] as const;
+export type FundingHistoryWindow = typeof FUNDING_HISTORY_WINDOWS[number];
+export const FUNDING_HISTORY_HOURS = [24, 72, 168] as const;
+export type FundingHistoryHours = typeof FUNDING_HISTORY_HOURS[number];
+export type FundingStabilityGrade = 'high' | 'medium' | 'low' | 'insufficient';
+export type FundingDominantDirection = 'long_var_short_ext' | 'short_var_long_ext' | 'flat';
+
+export interface FundingHistoryMeta {
+  enabled: boolean;
+  persisted: boolean;
+  stepMinutes: number;
+  retentionDays: number;
+  pairCount: number;
+  bucketCount: number;
+  oldestAt: number | null;
+  latestAt: number | null;
+  error: string | null;
+}
+
+export interface PairFundingStability {
+  symbol: string;
+  venue: string;
+  samples: number;
+  spanHours: number;
+  meanVar: number;
+  meanExt: number;
+  meanDiff: number;
+  medianDiff: number;
+  stdDiff: number | null;
+  dominantDir: FundingDominantDirection;
+  sameDirPct: number | null;
+  flips: number;
+  sufficient: boolean;
+  grade: FundingStabilityGrade;
+  latestAt: number;
+}
+
+export interface VarScreenerFundingStatsView {
+  window: FundingHistoryWindow;
+  windowHours: number;
+  generatedAt: number | null;
+  persisted: boolean;
+  stepMinutes: number;
+  minSamples: number;
+  minSpanHours: number;
+  error: string | null;
+  pairs: PairFundingStability[];
+}
+
+export interface FundingHistoryPoint {
+  at: number;
+  varAnn: number;
+  extAnn: number;
+  diffAnn: number;
+  varSpreadBaseBps: number | null;
+  varSpread1kBps: number | null;
+  varSpread100kBps: number | null;
+  extSpreadBps: number | null;
+  extTakerFeeBps: number | null;
+}
+
+export interface PairFundingDetailStats extends PairFundingStability {
+  iqrDiff: number | null;
+  minDiff: number;
+  maxDiff: number;
+}
+
+export interface VarScreenerHistoryView {
+  symbol: string;
+  venue: string;
+  hours: FundingHistoryHours;
+  generatedAt: number | null;
+  persisted: boolean;
+  stepMinutes: number;
+  minSamples: number;
+  minSpanHours: number;
+  error: string | null;
+  stats: PairFundingDetailStats | null;
+  points: FundingHistoryPoint[];
 }
 
 export interface ExternalFundingVenueStatus {
@@ -124,6 +209,7 @@ export interface VarScreenerView {
     totalSnapshots: number;
     oldestAt: number | null;
   };
+  fundingHistory?: FundingHistoryMeta;
   externalFunding: ExternalFundingSummary;
   platform: VarStatsPlatformSummary;
   items: VarScreenerItem[];

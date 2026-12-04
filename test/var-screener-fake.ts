@@ -1,6 +1,12 @@
 // 替身 Variational 公开统计、双 WS 与多所资金费率（docs/var-screener.md）：用于本地预览与集成测试，不连真实网络。
 import { VAR_WS_MARKET_STATUS_URL, VAR_WS_PRICES_URL, instrumentKeyOf } from '../src/var-screener/model.ts';
 import {
+  FUNDING_HISTORY_STEP_MS,
+  bucketFloor,
+  openVarFundingStore,
+  type FundingBucketSample,
+} from '../src/var-screener/funding-store.ts';
+import {
   BINANCE_FUNDING_INFO_URL,
   BINANCE_PREMIUM_INDEX_URL,
   BYBIT_LINEAR_TICKERS_URL,
@@ -143,9 +149,11 @@ export function fakeVarScreener(): VarScreenerOptions {
             });
           }
         }, 1_500);
+        timer.unref?.();
         emit('message', { data: JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() }) });
       }
     }, 80);
+    opening.unref?.();
 
     return {
       addEventListener(type, listener) { (listeners[type] ??= []).push(listener); },
@@ -199,6 +207,20 @@ export function fakeVarScreener(): VarScreenerOptions {
   const quantizedFundingAt = () => Math.floor(Date.now() / 15_000) * 15_000 - 2_000;
   const nextHourAt = () => (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000;
 
+  const feeSourceOf = (exchange: string): { takerFeeRate?: number; takerFeeAt?: number; takerFeeSource?: string } => {
+    const at = quantizedFundingAt();
+    if (exchange === 'okx') return { takerFeeRate: 0.0005, takerFeeAt: at, takerFeeSource: 'okx-standard' };
+    if (exchange === 'bybit') return { takerFeeRate: 0.00055, takerFeeAt: at, takerFeeSource: 'bybit-standard' };
+    if (exchange === 'bitget') return { takerFeeRate: 0.0006, takerFeeAt: at, takerFeeSource: 'bitget-contract' };
+    return {};
+  };
+
+  const bookOf = (mark: number | undefined, spreadBps: number): { bid?: number; ask?: number; bidAskAt?: number } => {
+    if (!mark || !(mark > 0)) return {};
+    const half = (spreadBps / 10_000) * mark * 0.5;
+    return { bid: +(mark - half).toFixed(6), ask: +(mark + half).toFixed(6), bidAskAt: quantizedFundingAt() };
+  };
+
   const q = (
     exchange: string,
     symbol: string,
@@ -206,32 +228,38 @@ export function fakeVarScreener(): VarScreenerOptions {
     rate: number,
     hours: number,
     extra: Partial<ExternalFundingQuote> = {},
-  ): ExternalFundingQuote => ({
-    exchange,
-    symbol,
-    base,
-    quoteCurrency: symbol.endsWith('USDC') ? 'USDC' : 'USDT',
-    fundingRate: rate,
-    fundingIntervalHours: hours,
-    nextFundingAt: nextHourAt(),
-    fundingAt: quantizedFundingAt(),
-    comparable: true,
-    assetClass: base.startsWith('EQUITY:') ? 'equity' : 'crypto',
-    delisting: false,
-    ...extra,
-  });
+  ): ExternalFundingQuote => {
+    const cleanBase = base.startsWith('EQUITY:') ? base.slice('EQUITY:'.length) : base;
+    return {
+      exchange,
+      symbol,
+      base,
+      quoteCurrency: symbol.endsWith('USDC') ? 'USDC' : 'USDT',
+      fundingRate: rate,
+      fundingIntervalHours: hours,
+      nextFundingAt: nextHourAt(),
+      fundingAt: quantizedFundingAt(),
+      comparable: true,
+      assetClass: base.startsWith('EQUITY:') ? 'equity' : 'crypto',
+      delisting: false,
+      ...bookOf(baseMarks[cleanBase], exchange === 'binance' ? 1.8 : exchange === 'bybit' ? 2.6 : 3.2),
+      ...feeSourceOf(exchange),
+      ...extra,
+    };
+  };
 
   const externalFunding = (): ExternalFundingSource => ({
     running: () => true,
     quotes: () => [
       // ALT1：5 所命中（触发 +1 与明细展开），且存在明显跨所费差（Var -12.0% vs Binance +21.9% -> 差 33.9%）。
       q('binance', 'ALT1USDT', 'ALT1', 0.0002, 8),
-      q('bybit', 'ALT1USDT', 'ALT1', 0.00015, 8),
+      // Bybit 故意缺 takerFeeSource 以演示「未含外所费率」与「≥」标注；Hyperliquid 故意缺盘口以演示「未含外所点差」。
+      q('bybit', 'ALT1USDT', 'ALT1', 0.00015, 8, { takerFeeRate: null, takerFeeSource: null }),
       q('okx', 'ALT1-USDT-SWAP', 'ALT1', 0.00012, 8),
       q('gate', 'ALT1_USDT', 'ALT1', 0.0001, 8),
-      q('hyperliquid', 'ALT1', 'ALT1', 0.00002, 1),
+      q('hyperliquid', 'ALT1', 'ALT1', 0.00002, 1, { bid: null, ask: null, bidAskAt: null }),
       // BTC：6 所对比，包含同所 USDC 次优对与 1 条过期 Kraken 干扰项。
-      q('binance', 'BTCUSDT', 'BTC', 0.0001, 8),
+      q('binance', 'BTCUSDT', 'BTC', 0.00015, 8),
       q('binance', 'BTCUSDC', 'BTC', 0.00005, 8),
       q('bybit', 'BTCUSDT', 'BTC', 0.00011, 8),
       q('okx', 'BTC-USDT-SWAP', 'BTC', 0.00009, 8),
@@ -267,6 +295,100 @@ export function fakeVarScreener(): VarScreenerOptions {
     externalFundingFallback: false,
     log: line => process.stdout.write(`[替身Var筛选] ${line}\n`),
   };
+}
+
+/** 为本地替身预览预置最近 4 天（15 分钟桶）的确定性历史资金费，覆盖高稳、较稳、易翻、方向反转、样本不足与曲线断档。 */
+export function seedFakeFundingHistory(dir: string, now = Date.now()): void {
+  const store = openVarFundingStore({ dir, now: () => now, log: () => {} });
+  try {
+    const latest = bucketFloor(now) - FUNDING_HISTORY_STEP_MS;
+    const totalBuckets = 96 * 4; // 4 天（96 桶/天）
+    for (let i = totalBuckets - 1; i >= 0; i--) {
+      const at = latest - i * FUNDING_HISTORY_STEP_MS;
+      const step = totalBuckets - 1 - i;
+      const batch: FundingBucketSample[] = [
+        // ALT1 / binance：高稳正费差（约 +34%，同向 100%，0 翻转）
+        {
+          symbol: 'ALT1',
+          venue: 'binance',
+          varAnn: -0.12 + Math.sin(step / 9) * 0.015,
+          extAnn: 0.22 + Math.cos(step / 11) * 0.02,
+          varSpreadBaseBps: 6.1,
+          varSpread1kBps: 8.6,
+          varSpread100kBps: 24.5,
+          extSpreadBps: 1.8,
+          extTakerFeeBps: 5,
+        },
+        // ALT1 / bybit：较稳正费差（约 +22%，偶发 1 次短时回落形成 2 次翻转，处于较稳区间）
+        {
+          symbol: 'ALT1',
+          venue: 'bybit',
+          varAnn: -0.10 + Math.sin(step / 6) * 0.03,
+          extAnn: step === 320 ? -0.14 : 0.12 + Math.cos(step / 7) * 0.04,
+          varSpreadBaseBps: 6.1,
+          varSpread1kBps: 8.6,
+          varSpread100kBps: 24.5,
+          extSpreadBps: 2.6,
+          extTakerFeeBps: null,
+        },
+        // ALT1 / okx：易翻震荡（正负频繁切换）
+        {
+          symbol: 'ALT1',
+          venue: 'okx',
+          varAnn: -0.02,
+          extAnn: Math.sin(step / 3) * 0.18,
+          varSpreadBaseBps: 6.1,
+          varSpread1kBps: 8.6,
+          varSpread100kBps: 24.5,
+          extSpreadBps: 3.2,
+          extTakerFeeBps: 5,
+        },
+        // BTC / binance：历史稳定负费差（空Var/多BN），而当前实时为正，触发「已反转」警示
+        {
+          symbol: 'BTC',
+          venue: 'binance',
+          varAnn: 0.14 + Math.sin(step / 14) * 0.01,
+          extAnn: -0.04 + Math.cos(step / 14) * 0.01,
+          varSpreadBaseBps: 0.9,
+          varSpread1kBps: 1.0,
+          varSpread100kBps: 2.1,
+          extSpreadBps: 0.5,
+          extTakerFeeBps: 5,
+        },
+      ];
+      // EIDO / binance：高稳美股 ETF，并在中间人为留 1 小时断档（4 桶）验证曲线断线
+      if (i < 40 || i > 44) {
+        batch.push({
+          symbol: 'EIDO',
+          venue: 'binance',
+          varAnn: 0.02,
+          extAnn: 0.105 + Math.sin(step / 10) * 0.01,
+          varSpreadBaseBps: 4.26,
+          varSpread1kBps: 5.4,
+          varSpread100kBps: 18.0,
+          extSpreadBps: 2.1,
+          extTakerFeeBps: null,
+        });
+      }
+      // MCD / bybit：仅保留最近 8 桶（2h），触发「样本不足」门控
+      if (i < 8) {
+        batch.push({
+          symbol: 'MCD',
+          venue: 'bybit',
+          varAnn: 0,
+          extAnn: 0.11,
+          varSpreadBaseBps: 3.47,
+          varSpread1kBps: 3.66,
+          varSpread100kBps: 12.0,
+          extSpreadBps: 2.6,
+          extTakerFeeBps: 5.5,
+        });
+      }
+      store.record(batch, at);
+    }
+  } finally {
+    store.close();
+  }
 }
 
 export function fakeExternalRestFetch(now: () => number = Date.now) {

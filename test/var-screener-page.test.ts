@@ -5,19 +5,28 @@ import assert from 'node:assert/strict';
 import type { VarScreenerItem, VarScreenerView } from '../src/var-screener/model.ts';
 import {
   DEFAULT_VAR_SCREENER_FILTERS,
+  comparePaybackAsc,
   computeBestFundingGap,
+  computePairPayback,
   externalFundingStatusText,
   filterAndRankVarScreener,
   formatBps,
   formatFunding,
   formatFundingGap,
   formatIntervalRate,
+  formatPayback,
   formatPrice,
   formatUsd,
   fundingGapDirectionText,
+  fundingHistoryStatusText,
+  parseVarFundingHistory,
+  parseVarFundingStats,
   parseVarScreener,
+  resolveActiveFundingStats,
+  resolveHistoryPanelState,
   sanitizeFilters,
   selectWatchSymbols,
+  stabilityGradeLabel,
 } from '../web/src/var-screener.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import { breadcrumbOf, workspaceGroups } from '../web/src/workspace-nav.ts';
@@ -283,4 +292,205 @@ test('他所资金费：应答解析、跨所费差方向计算、按交易所�
   assert.equal(formatIntervalRate(0.0001, 8), '+0.0100% / 8h');
   assert.equal(externalFundingStatusText(parsed).tone, 'warn');
   assert.match(externalFundingStatusText(parsed).text, /公开REST 2\/4 · 异常 1/);
+});
+
+test('点差回本公式（完整/缺失≥标注/挂单0费/双口径/∞）、稳定度排序筛选与方向反转检测', () => {
+  const fullExt = {
+    venue: 'binance', symbol: 'ALT1USDT', annualized: 0.22, rate: 0.0002, intervalHours: 8,
+    nextAt: T0 + 3_600_000, spreadBps: 2, takerFeeBps: 5,
+  };
+  const highStab = {
+    symbol: 'ALT1', venue: 'binance', samples: 40, spanHours: 10,
+    meanVar: -0.12, meanExt: 0.22, meanDiff: 0.34, medianDiff: 0.34, stdDiff: 0.02,
+    dominantDir: 'long_var_short_ext' as const, sameDirPct: 100, flips: 0,
+    sufficient: true, grade: 'high' as const, latestAt: T0,
+  };
+  // 完整吃单：Var 5bp + 外所 2bp + 2*5bp = 17bp；年化差 34% -> 17 * 0.876 / 0.34 = 43.8h。
+  const pbFull = computePairPayback(5, -0.12, fullExt, highStab, 'current', 'taker')!;
+  assert.equal(pbFull.complete, true);
+  assert.equal(pbFull.totalCostBps, 17);
+  assert.equal(pbFull.missingNote, null);
+  assert.ok(Math.abs(pbFull.hours! - 43.8) < 0.05);
+  assert.equal(formatPayback(pbFull, 'current'), '43.8h');
+
+  // 挂单 0 费模式仅含 Var 点差 5bp -> 5 * 0.876 / 0.34 = 12.88h。
+  const pbMaker = computePairPayback(5, -0.12, fullExt, highStab, 'current', 'maker')!;
+  assert.equal(pbMaker.complete, true);
+  assert.equal(pbMaker.totalCostBps, 5);
+  assert.equal(formatPayback(pbMaker, 'current'), '12.9h');
+
+  // 缺外所点差 / 缺外所费率 / 双缺均标 complete=false 并带 ≥ 前缀与准确说明。
+  const pbNoSpread = computePairPayback(5, -0.12, { ...fullExt, spreadBps: null }, highStab, 'current', 'taker')!;
+  assert.equal(pbNoSpread.complete, false);
+  assert.equal(pbNoSpread.missingNote, '未含外所点差');
+  assert.match(formatPayback(pbNoSpread, 'current'), /^≥/);
+
+  const pbNoFee = computePairPayback(5, -0.12, { ...fullExt, takerFeeBps: null }, highStab, 'current', 'taker')!;
+  assert.equal(pbNoFee.missingNote, '未含外所费率');
+  assert.match(formatPayback(pbNoFee, 'current'), /^≥/);
+
+  const pbNeither = computePairPayback(5, -0.12, { ...fullExt, spreadBps: null, takerFeeBps: null }, highStab, 'current', 'taker')!;
+  assert.equal(pbNeither.missingNote, '仅含Var点差');
+  assert.equal(pbNeither.totalCostBps, 5);
+
+  // 历史口径下样本不足不计算伪回本时间；费差 ≤ 0.01% 返回 ∞。
+  const coldStab = { ...highStab, samples: 6, spanHours: 1.5, sufficient: false, grade: 'insufficient' as const };
+  const pbCold = computePairPayback(5, -0.12, fullExt, coldStab, 'history', 'taker')!;
+  assert.equal(pbCold.hours, null);
+  assert.equal(formatPayback(pbCold, 'history'), '样本不足');
+
+  const pbFlat = computePairPayback(5, 0.1, { ...fullExt, annualized: 0.1 }, highStab, 'current', 'taker')!;
+  assert.equal(pbFlat.hours, Infinity);
+  assert.equal(formatPayback(pbFlat, 'current'), '∞');
+
+  // 解析 /funding-stats 与 /history，含非法格式拒绝。
+  const statsView = parseVarFundingStats({
+    window: '24h', windowHours: 24, generatedAt: T0, persisted: true, stepMinutes: 15, minSamples: 16, minSpanHours: 4, error: null,
+    pairs: [
+      highStab,
+      // BTC 历史为负费差（空Var/多BN），而当前实时为正，应检测为方向反转。
+      {
+        symbol: 'BTC', venue: 'binance', samples: 40, spanHours: 10,
+        meanVar: 0.15, meanExt: -0.05, meanDiff: -0.20, medianDiff: -0.20, stdDiff: 0.02,
+        dominantDir: 'short_var_long_ext', sameDirPct: 95, flips: 0,
+        sufficient: true, grade: 'high', latestAt: T0,
+      },
+      { ...coldStab, symbol: 'MCD', venue: 'bybit' },
+    ],
+  });
+  assert.equal(statsView.pairs.length, 3);
+  assert.throws(() => parseVarFundingStats({ window: '99d', pairs: [] }), /窗口无效/);
+  const histView = parseVarFundingHistory({
+    symbol: 'ALT1', venue: 'binance', hours: 24, generatedAt: T0, persisted: true, stepMinutes: 15, minSamples: 16, minSpanHours: 4, error: null,
+    stats: { ...highStab, iqrDiff: 0.01, minDiff: 0.31, maxDiff: 0.37 },
+    points: [{ at: T0, varAnn: -0.12, extAnn: 0.22, diffAnn: 0.34, varSpreadBaseBps: 4, varSpread1kBps: 5, varSpread100kBps: 15, extSpreadBps: 2, extTakerFeeBps: 5 }],
+  });
+  assert.equal(histView.points.length, 1);
+  assert.equal(histView.stats?.iqrDiff, 0.01);
+  assert.throws(() => parseVarFundingHistory({ symbol: 'ALT1', venue: 'binance', hours: 99, points: [] }), /窗口无效/);
+
+  // 排序、稳定度筛选、回本上限筛选与方向反转标记。
+  const screenerView = makeView([
+    makeItem('ALT1-PERP', { fundingAnnualized: -0.12, spread1kBps: 5, externalFunding: [fullExt] }),
+    makeItem('BTC-PERP', { fundingAnnualized: 0.05, spread1kBps: 2, externalFunding: [{ ...fullExt, symbol: 'BTCUSDT', annualized: 0.20 }] }),
+    makeItem('MCD-PERP', { fundingAnnualized: 0, spread1kBps: 4, externalFunding: [{ ...fullExt, venue: 'bybit', symbol: 'MCDUSDT', annualized: 0.05 }] }),
+  ]);
+  const rankedByPayback = filterAndRankVarScreener(screenerView, {
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    maxOiUsd: null,
+    maxSpreadBps: null,
+    sort: 'paybackAsc',
+  }, T0, statsView);
+  assert.equal(rankedByPayback.rows[0]!.item.symbol, 'ALT1', 'ALT1 回本最快排第一');
+  assert.equal(rankedByPayback.rows.find(r => r.item.symbol === 'BTC')?.directionFlipped, true, 'BTC 当前方向与历史主导方向相反标反转');
+  assert.equal(rankedByPayback.rows.find(r => r.item.symbol === 'ALT1')?.directionFlipped, false);
+
+  const highOnly = filterAndRankVarScreener(screenerView, {
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    maxOiUsd: null,
+    maxSpreadBps: null,
+    stabilityFilter: 'high',
+    maxPaybackDays: 3,
+  }, T0, statsView);
+  assert.deepEqual(highOnly.rows.map(r => r.item.symbol), ['ALT1']);
+
+  // 旧 localStorage 存档向后兼容自动补默认值。
+  const legacySan = sanitizeFilters({ spreadTier: '1k', sort: 'score' });
+  assert.equal(legacySan.historyWindow, '24h');
+  assert.equal(legacySan.paybackBasis, 'current');
+  assert.equal(legacySan.extExecMode, 'taker');
+  assert.equal(legacySan.stabilityFilter, 'all');
+  assert.equal(legacySan.maxPaybackDays, null);
+
+  assert.equal(stabilityGradeLabel('high'), '高稳');
+  assert.equal(stabilityGradeLabel('insufficient'), '样本不足');
+  assert.equal(fundingHistoryStatusText(undefined, null, true).tone, 'warn');
+
+  // 回归（P1-3 & P2-3）：多所标的下筛选与排序正交，且完整成本在排序和 KPI 中优先于缺项「≥」下界。
+  const multiView = makeView([
+    // ALT1：OKX 即时费差更大（+38%）但历史为 low（易翻），Binance 费差 +34% 且为 high（高稳、完整成本 17bp）
+    makeItem('ALT1-PERP', {
+      fundingAnnualized: -0.12,
+      spread1kBps: 5,
+      externalFunding: [
+        { venue: 'okx', symbol: 'ALT1-USDT-SWAP', annualized: 0.26, rate: 0.00024, intervalHours: 8, nextAt: T0 + 3_600_000, spreadBps: 2, takerFeeBps: 5 },
+        { venue: 'binance', symbol: 'ALT1USDT', annualized: 0.22, rate: 0.0002, intervalHours: 8, nextAt: T0 + 3_600_000, spreadBps: 2, takerFeeBps: 5 },
+      ],
+    }),
+    // PARTIAL：费差 34%、缺外所费率导致下界回本极短（仅 5bp -> 12.9h，但 complete=false），不应在 paybackAsc 压过完整成本对 ALT1
+    makeItem('PARTIAL-PERP', {
+      fundingAnnualized: -0.12,
+      spread1kBps: 5,
+      externalFunding: [
+        { venue: 'bybit', symbol: 'PARTIALUSDT', annualized: 0.22, rate: 0.0002, intervalHours: 8, nextAt: T0 + 3_600_000, spreadBps: null, takerFeeBps: null },
+      ],
+    }),
+  ]);
+  const multiStats = parseVarFundingStats({
+    window: '24h', windowHours: 24, generatedAt: T0, persisted: true, stepMinutes: 15, minSamples: 16, minSpanHours: 4, error: null,
+    pairs: [
+      highStab,
+      { ...highStab, venue: 'okx', grade: 'low', flips: 12, sameDirPct: 55, meanDiff: 0.02 },
+      { ...highStab, symbol: 'PARTIAL', venue: 'bybit' },
+    ],
+  });
+  const byScoreHigh = filterAndRankVarScreener(multiView, {
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    maxOiUsd: null,
+    maxSpreadBps: null,
+    stabilityFilter: 'high',
+    sort: 'score',
+  }, T0, multiStats);
+  const byStabHigh = filterAndRankVarScreener(multiView, {
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    maxOiUsd: null,
+    maxSpreadBps: null,
+    stabilityFilter: 'high',
+    sort: 'stabilityDesc',
+  }, T0, multiStats);
+  assert.deepEqual(
+    byScoreHigh.rows.map(r => r.item.symbol).sort(),
+    byStabHigh.rows.map(r => r.item.symbol).sort(),
+    '切换排序方式不得改变高稳筛选命中集',
+  );
+  assert.equal(byScoreHigh.rows.find(r => r.item.symbol === 'ALT1')?.focusVenue, 'binance', 'ALT1 自动将焦点落到合格的 Binance');
+
+  const byPayback = filterAndRankVarScreener(multiView, {
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    maxOiUsd: null,
+    maxSpreadBps: null,
+    sort: 'paybackAsc',
+  }, T0, multiStats);
+  assert.equal(byPayback.rows[0]!.item.symbol, 'ALT1', '完整成本 ALT1 排在缺失费率下界 PARTIAL 之前');
+  assert.equal(byPayback.fastestPayback?.symbol, 'ALT1', '顶部最快回本 KPI 优先完整成本对');
+  assert.ok(comparePaybackAsc(pbFull, pbNoFee) < 0);
+
+  // 回归（P1-2 & P1-4）：展开面板切外所/切窗在途不串用旧数据、本地空窗不误用顶部其他窗口统计；501 时清掉旧 statsData。
+  const mismatch = resolveHistoryPanelState({
+    history: histView, // ALT1 / binance / 24h
+    symbol: 'ALT1',
+    selectedVenue: 'okx',
+    hours: 24,
+    chartWindow: '24h',
+    pageWindow: '24h',
+    loading: true,
+    fallbackStability: highStab,
+  });
+  assert.equal(mismatch.matchedHistory, null, '切到 OKX 在途时不沿用 Binance 历史曲线');
+  assert.equal(mismatch.detailStats, null);
+
+  const emptyLocal24h = resolveHistoryPanelState({
+    history: { ...histView, points: [], stats: null, hours: 24 },
+    symbol: 'ALT1',
+    selectedVenue: 'binance',
+    hours: 24,
+    chartWindow: '24h',
+    pageWindow: '7d',
+    loading: false,
+    fallbackStability: highStab,
+  });
+  assert.equal(emptyLocal24h.selectedStats, null, '本地 24h 无数据时不回退显示顶部 7d 统计');
+
+  assert.equal(resolveActiveFundingStats(statsView, '24h', false), statsView);
+  assert.equal(resolveActiveFundingStats(statsView, '24h', true), null, 'market 回退 501 时清除旧稳定度缓存');
 });

@@ -5,6 +5,8 @@
 import { anySignal } from '../any-signal.mjs';
 import { canonicalBase } from '../vendor/asset-identity.mjs';
 import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
+import { resolveTakerFee } from '../vendor/perpetual-fees.ts';
+import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import type {
   ExternalFundingSourceKind,
@@ -32,6 +34,7 @@ export const FALLBACK_VENUE_IDS = ['binance', 'bybit', 'gate', 'hyperliquid'] as
 export type FallbackVenueId = typeof FALLBACK_VENUE_IDS[number];
 
 export const EXTERNAL_FUNDING_STALE_MS = 300_000;
+export const EXTERNAL_BOOK_STALE_MS = 60_000;
 export const EXTERNAL_POLL_MS = 60_000;
 export const EXTERNAL_TIMEOUT_MS = 10_000;
 export const BINANCE_FUNDING_INFO_TTL_MS = 10 * 60_000;
@@ -75,6 +78,12 @@ export interface ExternalFundingQuote {
   comparable?: boolean | null;
   assetClass?: string | null;
   delisting?: boolean | null;
+  bid?: number | null;
+  ask?: number | null;
+  bidAskAt?: number | null;
+  takerFeeRate?: number | null;
+  takerFeeAt?: number | null;
+  takerFeeSource?: string | null;
 }
 
 export interface ExternalFundingSource {
@@ -158,6 +167,26 @@ function roundInterval(hours: number): number {
   return Math.round(hours * 1000) / 1000;
 }
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/** 计算外所一档买卖点差（bp），买卖价倒挂、非正或异常宽（>500%）时返回 null。 */
+export function computeBookSpreadBps(bid: number | null | undefined, ask: number | null | undefined): number | null {
+  if (typeof bid !== 'number' || typeof ask !== 'number' || !Number.isFinite(bid) || !Number.isFinite(ask)) return null;
+  if (bid <= 0 || ask < bid) return null;
+  const mid = (bid + ask) / 2;
+  if (!(mid > 0)) return null;
+  const bps = ((ask - bid) / mid) * 10_000;
+  if (!Number.isFinite(bps) || bps < 0 || bps > 50_000) return null;
+  return round2(bps);
+}
+
+function resolveQuoteTakerFeeBps(quote: ExternalFundingQuote, now: number): number | null {
+  const fee = resolveTakerFee(quote as unknown as PerpetualQuote, {}, now);
+  return fee.percent !== null ? round2(fee.percent * 100) : null;
+}
+
 function preferEntry(candidate: RankedVenueEntry, current: RankedVenueEntry | undefined): boolean {
   if (!current) return true;
   const qpNew = QUOTE_PRIORITY.get(candidate.quoteCurrency) ?? 0;
@@ -228,6 +257,13 @@ export function indexMonitorQuotes(quotes: readonly ExternalFundingQuote[], now:
     const nextAt = typeof quote.nextFundingAt === 'number' && Number.isFinite(quote.nextFundingAt) && quote.nextFundingAt > 0
       ? Math.round(quote.nextFundingAt)
       : null;
+    const bookFresh = typeof quote.bidAskAt === 'number'
+      && Number.isFinite(quote.bidAskAt)
+      && quote.bidAskAt > 0
+      && now - quote.bidAskAt <= EXTERNAL_BOOK_STALE_MS
+      && quote.bidAskAt <= now + 5_000;
+    const spreadBps = bookFresh ? computeBookSpreadBps(quote.bid, quote.ask) : null;
+    const takerFeeBps = resolveQuoteTakerFeeBps(quote, now);
     const candidate: RankedVenueEntry = {
       key,
       quoteCurrency: quote.quoteCurrency,
@@ -239,6 +275,8 @@ export function indexMonitorQuotes(quotes: readonly ExternalFundingQuote[], now:
         rate: quote.fundingRate,
         intervalHours: roundInterval(quote.fundingIntervalHours),
         nextAt,
+        ...(spreadBps !== null ? { spreadBps } : {}),
+        ...(takerFeeBps !== null ? { takerFeeBps } : {}),
       },
     };
     if (preferEntry(candidate, venueMap.get(key))) {
@@ -312,9 +350,11 @@ export function parseBinanceBulkFunding(
     const eqTicker = verifiedEquityTicker('binance', row.symbol);
     const key = eqTicker ? `equity:${eqTicker}` : `crypto:${normalizeCryptoBase(match[1]!, 'binance')}`;
     const observedAt = positiveMs(row.time) ?? now;
+    const quoteCurrency = match[2]!;
+    const takerFeeBps = eqTicker ? null : (quoteCurrency === 'USDT' ? 5 : quoteCurrency === 'USDC' ? 4 : null);
     entries.push({
       key,
-      quoteCurrency: match[2]!,
+      quoteCurrency,
       observedAt,
       funding: {
         venue: 'binance',
@@ -323,6 +363,7 @@ export function parseBinanceBulkFunding(
         rate,
         intervalHours: roundInterval(intervalHours),
         nextAt,
+        ...(takerFeeBps !== null ? { takerFeeBps } : {}),
       },
     });
   }
@@ -358,6 +399,8 @@ export function parseBybitBulkFunding(payload: unknown, now: number): Map<string
     if (!eqTicker && /STOCK(?:USDT|USDC)$/.test(row.symbol)) continue;
     const key = eqTicker ? `equity:${eqTicker}` : `crypto:${normalizeCryptoBase(match[1]!, 'bybit')}`;
     const nextAt = positiveMs(row.nextFundingTime);
+    const bookFresh = respTime === null || (now - respTime <= EXTERNAL_BOOK_STALE_MS && respTime <= now + 5_000);
+    const spreadBps = bookFresh ? computeBookSpreadBps(decimal(row.bid1Price), decimal(row.ask1Price)) : null;
     entries.push({
       key,
       quoteCurrency: match[2]!,
@@ -369,6 +412,7 @@ export function parseBybitBulkFunding(payload: unknown, now: number): Map<string
         rate,
         intervalHours: roundInterval(intervalHours),
         nextAt,
+        ...(spreadBps !== null ? { spreadBps } : {}),
       },
     });
   }
@@ -401,6 +445,7 @@ export function parseGateBulkFunding(payload: unknown, now: number): Map<string,
     const nextAt = nextSec !== null ? Math.round(nextSec * 1000) : null;
     const rawBase = row.name.slice(0, -5);
     const key = eqTicker ? `equity:${eqTicker}` : `crypto:${normalizeCryptoBase(rawBase, 'gate')}`;
+    const takerFeeBps = eqTicker ? null : 5;
     entries.push({
       key,
       quoteCurrency: 'USDT',
@@ -412,6 +457,7 @@ export function parseGateBulkFunding(payload: unknown, now: number): Map<string,
         rate,
         intervalHours: roundInterval(intervalHours),
         nextAt,
+        ...(takerFeeBps !== null ? { takerFeeBps } : {}),
       },
     });
   }
@@ -451,6 +497,7 @@ export function parseHyperliquidBulkFunding(payload: unknown, now: number): Map<
         rate,
         intervalHours: 1,
         nextAt,
+        takerFeeBps: 4.5,
       },
     });
   }
@@ -464,6 +511,7 @@ export interface ExternalFundingCollectorOptions {
   now?: () => number;
   log?: (line: string) => void;
   enableFallback?: boolean;
+  onFallbackUpdated?: (at: number) => void;
 }
 
 export interface ExternalFundingCollector {
@@ -518,6 +566,7 @@ export function createExternalFundingCollector({
   now = Date.now,
   log = line => process.stderr.write(`${line}\n`),
   enableFallback = true,
+  onFallbackUpdated,
 }: ExternalFundingCollectorOptions = {}): ExternalFundingCollector {
   const closedController = new AbortController();
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -693,6 +742,23 @@ export function createExternalFundingCollector({
     inflightController = batch;
     try {
       await Promise.allSettled(FALLBACK_VENUE_IDS.map(id => pollOneVenue(id, batch.signal)));
+      if (!batch.signal.aborted && !closedController.signal.aborted && !isMonitorRunning()) {
+        const at = now();
+        let anyUpdated = false;
+        for (const state of venueCache.values()) {
+          if (state.updatedAt !== null && at - state.updatedAt <= EXTERNAL_FUNDING_STALE_MS && state.entries.size > 0) {
+            anyUpdated = true;
+            break;
+          }
+        }
+        if (anyUpdated) {
+          try {
+            onFallbackUpdated?.(at);
+          } catch (err) {
+            log(`Var 标的筛选外所历史回调异常：${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
     } finally {
       if (inflightController === batch) inflightController = null;
       polling = false;
@@ -761,9 +827,24 @@ export function createExternalFundingCollector({
           continue;
         }
         const fresh = state.updatedAt !== null && currentNow - state.updatedAt <= EXTERNAL_FUNDING_STALE_MS;
+        const bookFresh = state.updatedAt !== null && currentNow - state.updatedAt <= EXTERNAL_BOOK_STALE_MS;
         if (fresh) {
           anyAttempted = true;
-          freshMaps.push(state.entries);
+          if (bookFresh) {
+            freshMaps.push(state.entries);
+          } else {
+            // 超过 60s 盘口新鲜度后剥离旧一档点差，仅保留 5 分钟内有效的资金费率。
+            const stripped = new Map<string, ExternalVenueFunding>();
+            for (const [k, item] of state.entries) {
+              if (item.spreadBps !== undefined) {
+                const { spreadBps: _dropped, ...rest } = item;
+                stripped.set(k, rest);
+              } else {
+                stripped.set(k, item);
+              }
+            }
+            freshMaps.push(stripped);
+          }
           if (updatedAt === null || state.updatedAt! > updatedAt) updatedAt = state.updatedAt;
           venues.push({
             id: meta.id,

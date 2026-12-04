@@ -1,6 +1,6 @@
 import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { AssetCategory, ContractType } from '../../src/var-screener/model.ts';
-import { api } from './api.ts';
+import { ApiError, api } from './api.ts';
 import { clock } from './labels.ts';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
@@ -9,34 +9,47 @@ import {
   CONTRACT_LABELS,
   DEFAULT_VAR_SCREENER_FILTERS,
   EXTERNAL_VENUE_IDS,
+  FUNDING_HISTORY_WINDOWS,
+  VAR_SCREENER_FUNDING_STATS_PATH,
+  VAR_SCREENER_FUNDING_STATS_REFRESH_MS,
   VAR_SCREENER_PATH,
   VAR_SCREENER_READ_TIMEOUT_MS,
   VAR_SCREENER_REFRESH_MS,
   VAR_SCREENER_WATCH_PATH,
-  computeBestFundingGap,
   externalFundingStatusText,
   filterAndRankVarScreener,
   formatBps,
   formatFunding,
   formatFundingGap,
   formatIntervalRate,
+  formatPayback,
   formatPrice,
   formatUsd,
   fundingGapDirectionText,
+  fundingHistoryStatusText,
   loadVarScreenerFilters,
   marketStatusWsText,
+  parseVarFundingStats,
   parseVarScreener,
   pricesWsText,
+  resolveActiveFundingStats,
   saveVarScreenerFilters,
   selectWatchSymbols,
+  stabilityGradeLabel,
   venueLabel,
   venueShortLabel,
+  type ExternalExecMode,
+  type FundingHistoryWindow,
   type MetricBasis,
+  type PaybackBasis,
   type SortMode,
   type SpreadTier,
+  type StabilityFilter,
   type VarScreenerFilters,
+  type VarScreenerFundingStatsView,
   type VarScreenerView,
 } from './var-screener.ts';
+import { VarScreenerHistoryPanel } from './VarScreenerHistoryPanel.tsx';
 import { varScreenerNativeHref } from './native-spread-form.ts';
 
 // Var 标的筛选页（#/var-screener，docs/var-screener.md）：
@@ -58,6 +71,14 @@ const SPREAD_PRESETS: readonly { label: string; value: number | null }[] = [
   { label: '不限', value: null },
 ];
 
+const PAYBACK_PRESETS: readonly { label: string; value: number | null }[] = [
+  { label: '1天', value: 1 },
+  { label: '3天', value: 3 },
+  { label: '7天', value: 7 },
+  { label: '14天', value: 14 },
+  { label: '不限', value: null },
+];
+
 const PAGE_LIMIT = 100;
 const WATCH_RENEW_MS = 60_000;
 
@@ -66,6 +87,14 @@ function parseInputNumber(text: string): number | null {
   if (!trimmed) return null;
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function parsePaybackDaysInput(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(365, Math.max(0.01, parsed));
 }
 
 function ageLabel(at: number | null, now: number): string {
@@ -88,6 +117,18 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const [showAll, setShowAll] = useState(false);
   const [expandedTickers, setExpandedTickers] = useState<Set<string>>(() => new Set());
   const deferredQuery = useDeferredValue(filters.query);
+
+  const statsLive = useLiveResource<VarScreenerFundingStatsView>(
+    `${VAR_SCREENER_FUNDING_STATS_PATH}?window=${filters.historyWindow}`,
+    {
+      intervalMs: VAR_SCREENER_FUNDING_STATS_REFRESH_MS,
+      timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
+      parse: parseVarFundingStats,
+      onExpired,
+    },
+  );
+  const statsUnsupported = statsLive.error instanceof ApiError && statsLive.error.status === 501;
+  const fundingStatsData = resolveActiveFundingStats(statsLive.data, filters.historyWindow, statsUnsupported);
 
   const toggleExpand = (ticker: string) => {
     setExpandedTickers(prev => {
@@ -122,8 +163,8 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     [filters, deferredQuery],
   );
   const result = useMemo(
-    () => (data ? filterAndRankVarScreener(data, effectiveFilters, serverNow) : null),
-    [data, effectiveFilters, serverNow],
+    () => (data ? filterAndRankVarScreener(data, effectiveFilters, serverNow, fundingStatsData) : null),
+    [data, effectiveFilters, serverNow, fundingStatsData],
   );
 
   // 将当前筛选命中的前 20 个开市候选同步给服务端 WS /prices 订阅实时标记价；不随 3 秒轮询中止在途请求。
@@ -167,6 +208,9 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const statusInfo = data ? marketStatusWsText(data) : null;
   const pricesInfo = data ? pricesWsText(data) : null;
   const extFundingInfo = data ? externalFundingStatusText(data) : null;
+  const histFundingInfo = data
+    ? fundingHistoryStatusText(data.fundingHistory, statsUnsupported ? null : (statsLive.error?.message ?? null), statsUnsupported)
+    : null;
   const failedExtVenues = data?.externalFunding.source === 'public_rest'
     ? data.externalFunding.venues.filter(v => v.error !== null)
     : [];
@@ -198,12 +242,17 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
         {extFundingInfo ? <span className={`connection ${extFundingInfo.tone === 'ok' ? 'mint' : extFundingInfo.tone === 'warn' ? 'amber' : ''}`} data-var-ext-funding>
           <i />{extFundingInfo.text}
         </span> : null}
-        <button type="button" className="button secondary" data-slot="button" onClick={() => void refresh()}>刷新</button>
+        {histFundingInfo ? <span className={`connection ${histFundingInfo.tone === 'ok' ? 'mint' : histFundingInfo.tone === 'warn' ? 'amber' : ''}`} data-var-hist-funding>
+          <i />{histFundingInfo.text}
+        </span> : null}
+        <button type="button" className="button secondary" data-slot="button" onClick={() => { void refresh(); void statsLive.refresh(); }}>刷新</button>
       </div>
     </div>
 
     {error && data ? <p className="panel-note err">页面拉取失败：{error.message}（停留在 {clock(receivedAt)}）</p> : null}
     {data?.rest.error ? <p className="panel-note err">统计源异常：{data.rest.error}{data.rest.at ? '（保留上一轮数据）' : ''}</p> : null}
+    {statsUnsupported ? <p className="panel-note">当前行情服务版本暂不支持历史资金费统计，主筛选与即时回本估算仍可正常使用。</p> : null}
+    {data?.fundingHistory?.error ? <p className="panel-note err">历史资金费库提示：{data.fundingHistory.error}</p> : null}
     {failedExtVenues.length > 0
       ? <p className="panel-note">部分公开交易所资金费率受限（{failedExtVenues.map(v => `${v.name}：${v.error}`).join('；')}）；若已开启行情监控永续采集，将自动复用 11 家交易所实时流。</p>
       : null}
@@ -233,11 +282,14 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
           <small>24h 总成交 {formatUsd(data.platform.totalVolume24hUsd)}（平台 OI 为双边）</small>
         </div>
         <div className="var-screener-kpi">
-          <span>24h 滚动覆盖 · WS 实时价</span>
-          <strong>{data.history.windowHours.toFixed(1)}h · {data.pricesWs.confirmedCount}/{data.pricesWs.limit}</strong>
+          <span>24h 滚动覆盖 · 最快点差回本</span>
+          <strong>
+            {result.fastestPayback
+              ? `${formatPayback(result.fastestPayback.payback, filters.paybackBasis)} (${result.fastestPayback.symbol})`
+              : `${data.history.windowHours.toFixed(1)}h · ${data.pricesWs.confirmedCount}/${data.pricesWs.limit}`}
+          </strong>
           <small>
-            统计轮询 {data.history.totalSnapshots} 次
-            {data.pricesWs.unsupportedCount > 0 ? ` · 暂不支持 ${data.pricesWs.unsupportedCount}` : ''}
+            稳定（较稳+）{result.stableCount} · WS {data.pricesWs.confirmedCount}/{data.pricesWs.limit}
             {result.topFundingGap ? ` · 最大费差 ${formatFundingGap(result.topFundingGap.gap.absGapAnnualized)} (${result.topFundingGap.symbol}/${venueShortLabel(result.topFundingGap.gap.venue)})` : ''}
           </small>
         </div>
@@ -346,7 +398,105 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
               <option value="volumeDesc">24h 成交额（高→低）</option>
               <option value="fundingAbsDesc">年化资金费绝对值</option>
               <option value="fundingGapDesc">跨所资金费差（高→低）</option>
+              <option value="paybackAsc">点差回本（快→慢）</option>
+              <option value="stabilityDesc">资费稳定度（高→低）</option>
+              <option value="histGapDesc">历史均值费差（高→低）</option>
             </select>
+          </div>
+        </div>
+
+        <div className="var-screener-row">
+          <div className="var-screener-field">
+            <span className="var-screener-label">历史资金费窗口</span>
+            <div className="var-screener-seg" role="group" aria-label="历史资金费窗口">
+              {FUNDING_HISTORY_WINDOWS.map(w => (
+                <button
+                  key={w}
+                  type="button"
+                  className={filters.historyWindow === w ? 'active' : ''}
+                  aria-pressed={filters.historyWindow === w}
+                  onClick={() => updateFilters({ historyWindow: w as FundingHistoryWindow })}
+                >
+                  {w}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="var-screener-field">
+            <span className="var-screener-label">回本收益口径</span>
+            <div className="var-screener-seg" role="group" aria-label="回本收益口径">
+              {([['current', '即时费差'], ['history', '历史均值']] as readonly [PaybackBasis, string][]).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={filters.paybackBasis === mode ? 'active' : ''}
+                  aria-pressed={filters.paybackBasis === mode}
+                  onClick={() => updateFilters({ paybackBasis: mode })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="var-screener-field">
+            <span className="var-screener-label">外所成本方式</span>
+            <div className="var-screener-seg" role="group" aria-label="外所成本方式">
+              {([['taker', '吃单 Taker'], ['maker', '挂单 0费']] as readonly [ExternalExecMode, string][]).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={filters.extExecMode === mode ? 'active' : ''}
+                  aria-pressed={filters.extExecMode === mode}
+                  onClick={() => updateFilters({ extExecMode: mode })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="var-screener-field">
+            <label htmlFor="vs-stability">资费稳定度</label>
+            <select
+              id="vs-stability"
+              value={filters.stabilityFilter}
+              onChange={event => updateFilters({ stabilityFilter: event.target.value as StabilityFilter })}
+            >
+              <option value="all">全部稳定度</option>
+              <option value="sufficient">仅样本充足</option>
+              <option value="medium_plus">较稳及以上</option>
+              <option value="high">仅高稳</option>
+            </select>
+          </div>
+
+          <div className="var-screener-field">
+            <label htmlFor="vs-max-payback">回本上限（天）</label>
+            <div className="var-screener-input-presets">
+              <input
+                id="vs-max-payback"
+                type="number"
+                min={0.01}
+                max={365}
+                step={0.5}
+                value={filters.maxPaybackDays ?? ''}
+                placeholder="不限"
+                onChange={event => updateFilters({ maxPaybackDays: parsePaybackDaysInput(event.target.value) })}
+              />
+              <div className="var-screener-presets">
+                {PAYBACK_PRESETS.map(p => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className={filters.maxPaybackDays === p.value ? 'active' : ''}
+                    onClick={() => updateFilters({ maxPaybackDays: p.value })}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
 
@@ -508,11 +658,21 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
                     他所资金费 / 费差{filters.sort === 'fundingGapDesc' ? ' ↓' : ''}
                   </button>
                 </th>
+                <th>
+                  <button type="button" className={`var-screener-th-btn${filters.sort === 'stabilityDesc' ? ' active' : ''}`} onClick={() => toggleSortHeader('stabilityDesc')}>
+                    资费稳定({filters.historyWindow}){filters.sort === 'stabilityDesc' ? ' ↓' : ''}
+                  </button>
+                </th>
+                <th className="num">
+                  <button type="button" className={`var-screener-th-btn${filters.sort === 'paybackAsc' ? ' active' : ''}`} onClick={() => toggleSortHeader('paybackAsc')}>
+                    点差回本{filters.sort === 'paybackAsc' ? ' ↑' : ''}
+                  </button>
+                </th>
               </tr>
             </thead>
             <tbody>
               {visibleRows.map((row, idx) => {
-                const { item, visibleExternalFunding, bestFundingGap } = row;
+                const { item, visibleExternalFunding, bestFundingGap, focusStability, focusPayback, focusVenue, directionFlipped } = row;
                 const liveState = item.livePrice.state;
                 const priceShown = liveState === 'live' && item.livePrice.markPrice !== null
                   ? item.livePrice.markPrice
@@ -599,10 +759,10 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
                               type="button"
                               className="var-ext-toggle"
                               aria-expanded={isExpanded}
-                              aria-label={isExpanded ? `收起 ${item.symbol} 他所资金费明细` : `展开 ${item.symbol} 他所资金费明细`}
+                              aria-label={isExpanded ? `收起 ${item.symbol} 他所资金费明细与曲线` : `展开 ${item.symbol} 他所资金费明细与曲线`}
                               onClick={() => toggleExpand(item.ticker)}
                             >
-                              {isExpanded ? '收起' : `明细(${visibleExternalFunding.length})`}
+                              {isExpanded ? '收起' : `曲线/明细(${visibleExternalFunding.length})`}
                             </button>
                           </div>
                           <div className="var-ext-chips">
@@ -628,39 +788,53 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
                         </div>
                       )}
                     </td>
+                    <td className="var-stab-cell">
+                      {!focusStability ? (
+                        <span className="muted">—</span>
+                      ) : (
+                        <div className="var-stab-wrap">
+                          <div className="var-stab-head">
+                            <span className={`var-stab-badge ${focusStability.grade}`}>{stabilityGradeLabel(focusStability.grade)}</span>
+                            {directionFlipped ? <span className="var-stab-badge flipped">已反转</span> : null}
+                            {focusVenue ? <span className="var-stab-venue">{venueShortLabel(focusVenue)}</span> : null}
+                          </div>
+                          <small className="var-screener-sub">
+                            {focusStability.sufficient
+                              ? `均差 ${formatFunding(focusStability.meanDiff)} · 同向 ${focusStability.sameDirPct !== null ? `${focusStability.sameDirPct.toFixed(0)}%` : '—'} · 翻${focusStability.flips}`
+                              : `${focusStability.samples}点 / ${focusStability.spanHours.toFixed(1)}h`}
+                          </small>
+                        </div>
+                      )}
+                    </td>
+                    <td className="num var-payback-cell">
+                      {!focusPayback ? (
+                        <span className="muted">—</span>
+                      ) : (
+                        <>
+                          <strong className={focusPayback.days !== null && Number.isFinite(focusPayback.days) && focusPayback.days <= 3 ? 'ok' : ''}>
+                            {formatPayback(focusPayback, filters.paybackBasis)}
+                          </strong>
+                          <small className="var-screener-sub">
+                            成本 {formatBps(focusPayback.totalCostBps)}
+                            {focusPayback.missingNote ? ` · ${focusPayback.missingNote}` : focusVenue ? ` · ${venueShortLabel(focusVenue)}` : ''}
+                          </small>
+                        </>
+                      )}
+                    </td>
                   </tr>
                   {isExpanded && visibleExternalFunding.length > 0 ? (
                     <tr className="var-ext-detail-row" data-var-ext-detail={item.ticker}>
-                      <td colSpan={10}>
-                        <div className="var-ext-detail-grid">
-                          {visibleExternalFunding.map(ext => {
-                            const pairGap = computeBestFundingGap(item.fundingAnnualized, [ext]);
-                            const extHref = hasNativeSpread ? varScreenerNativeHref(item, ext.venue) : null;
-                            return (
-                              <div key={ext.venue} className="var-ext-detail-card">
-                                <div className="var-ext-detail-top">
-                                  <strong>{venueLabel(ext.venue)}</strong>
-                                  <code>{ext.symbol}</code>
-                                  {extHref ? <a className="var-native-jump" href={extHref}>去原生跨所</a> : null}
-                                </div>
-                                <div className="var-ext-detail-mid">
-                                  <span className={ext.annualized > 0 ? 'ok' : ext.annualized < 0 ? 'err' : ''}>
-                                    年化 {formatFunding(ext.annualized)}
-                                  </span>
-                                  <span className="muted">{formatIntervalRate(ext.rate, ext.intervalHours)}</span>
-                                </div>
-                                <div className="var-ext-detail-bot">
-                                  <span>
-                                    {pairGap
-                                      ? `相对 Var ${fundingGapDirectionText(pairGap.direction, ext.venue, false)} · 差 ${formatFundingGap(pairGap.absGapAnnualized)}`
-                                      : 'Var 费率缺失'}
-                                  </span>
-                                  <span className="muted">下次结算 {ext.nextAt !== null ? clock(ext.nextAt) : '—'}</span>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+                      <td colSpan={12}>
+                        <VarScreenerHistoryPanel
+                          item={item}
+                          visibleExternalFunding={visibleExternalFunding}
+                          filters={filters}
+                          stabilityByVenue={row.stabilityByVenue}
+                          paybackByVenue={row.paybackByVenue}
+                          defaultVenue={focusVenue}
+                          hasNativeSpread={hasNativeSpread}
+                          statsUnsupported={statsUnsupported}
+                        />
                       </td>
                     </tr>
                   ) : null}
@@ -681,7 +855,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
       ) : null}
 
       <p className="panel-note var-screener-foot">
-        双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2，仅在开市且有效报价池内计算；单标的 OI 为交易者多空之和，顶部平台总 OI 为双边口径。24h 中位数随服务运行内存滚动积累，重启后重置。他所资金费率均按单期费率 × (8760 / 周期小时) 折算为年化：开启行情监控永续采集时直接复用其 11 所实时流，未开启则在页面查看期间按需拉取 Binance / Bybit / Gate / Hyperliquid 公开接口。
+        双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2，仅在开市且有效报价池内计算；单标的 OI 为交易者多空之和，顶部平台总 OI 为双边口径。历史资金费按 15 分钟桶持久化保留 8 天（开启行情监控永续采集时 24×7 连续采样 11 所；未开启时仅页面查看期间采 4 所公开接口）。点差回本 = 双边摩擦成本（Var 点差 + 外所点差 + 2×外所吃单费，挂单 0 费模式仅计 Var 点差）÷（年化费差 / 8760）；缺外所点差或费率时前缀「≥」并标明口径，历史均值口径仅在样本充足时计算。
       </p>
     </>}
   </section>;

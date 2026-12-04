@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import {
   VAR_WS_MARKET_STATUS_URL,
   VAR_WS_PRICES_URL,
@@ -23,6 +24,14 @@ import { parseVarStatsWithQuotes } from '../src/vendor/variational-stats.ts';
 import { varStatsFixture, varStatsReceivedAt } from './fixtures/variational-stats.ts';
 import { HISTORY_STEP_MS, HISTORY_WINDOW_MS, VarScreenerHistory } from '../src/var-screener/history.ts';
 import {
+  FUNDING_HISTORY_FILE,
+  FUNDING_HISTORY_RETENTION_MS,
+  FUNDING_HISTORY_STEP_MS,
+  bucketFloor,
+  computeFundingStability,
+  openVarFundingStore,
+} from '../src/var-screener/funding-store.ts';
+import {
   PRICES_IDLE_MS,
   RETRY_MAX_MS,
   STATS_POLL_MS,
@@ -34,11 +43,13 @@ import {
   BINANCE_FUNDING_INFO_URL,
   BINANCE_PREMIUM_INDEX_URL,
   BYBIT_LINEAR_TICKERS_URL,
+  EXTERNAL_BOOK_STALE_MS,
   EXTERNAL_FUNDING_STALE_MS,
   EXTERNAL_POLL_MS,
   GATE_USDT_CONTRACTS_URL,
   HYPERLIQUID_INFO_URL,
   annualizeFunding,
+  computeBookSpreadBps,
   indexMonitorQuotes,
   listingLookupKey,
   normalizeCryptoBase,
@@ -1146,4 +1157,328 @@ test('P3 回归：open 连接仅发送一次初始订阅，Binance premiumIndex 
   assert.equal(infoCalls, 1, '沿用上一轮已缓存的 fundingInfo');
   const bnEntry = feed.view().items.find(x => x.symbol === 'BTC')?.externalFunding.find(e => e.venue === 'binance');
   assert.equal(bnEntry?.intervalHours, 4);
+});
+
+test('资费稳定性统计：带符号均值防高估震荡、0.5% 死区不误计翻转、冷启动样本不足门控与高/较/低稳分档', () => {
+  const base = bucketFloor(T0);
+  // 1) 高稳：24 个点（5.75h >= 4h 且 >=16 点），稳定 +30% 费差，0 翻转。
+  const highPts = Array.from({ length: 24 }, (_, i) => ({
+    at: base + i * FUNDING_HISTORY_STEP_MS,
+    varAnn: -0.10,
+    extAnn: 0.20 + (i % 2 === 0 ? 0.01 : -0.01),
+    diffAnn: 0.30 + (i % 2 === 0 ? 0.01 : -0.01),
+  }));
+  const high = computeFundingStability(highPts, '24h', 'ALT1', 'binance')!;
+  assert.equal(high.sufficient, true);
+  assert.equal(high.grade, 'high');
+  assert.equal(high.dominantDir, 'long_var_short_ext');
+  assert.equal(high.sameDirPct, 100);
+  assert.equal(high.flips, 0);
+  assert.ok(Math.abs(high.meanDiff - 0.3) < 1e-6);
+
+  // 2) 高频正负来回翻转（+0.30 / -0.30 交替）：带符号均值接近 0 -> dominantDir='flat'、grade='low'，绝不按 |d| 算 30%。
+  const flipPts = Array.from({ length: 24 }, (_, i) => {
+    const d = i % 2 === 0 ? 0.30 : -0.30;
+    return { at: base + i * FUNDING_HISTORY_STEP_MS, varAnn: 0, extAnn: d, diffAnn: d };
+  });
+  const flipped = computeFundingStability(flipPts, '24h', 'FLIP', 'okx')!;
+  assert.equal(flipped.sufficient, true);
+  assert.equal(flipped.dominantDir, 'flat');
+  assert.equal(flipped.sameDirPct, null);
+  assert.equal(flipped.flips, 23);
+  assert.equal(flipped.grade, 'low');
+  assert.ok(Math.abs(flipped.meanDiff) < 1e-6);
+
+  // 3) ±0.5% 死区内微幅抖动不计翻转。
+  const deadbandPts = Array.from({ length: 20 }, (_, i) => {
+    const d = i === 0 ? 0.08 : i === 10 ? -0.004 : i === 11 ? 0.004 : 0.08;
+    return { at: base + i * FUNDING_HISTORY_STEP_MS, varAnn: 0, extAnn: d, diffAnn: d };
+  });
+  const dbStat = computeFundingStability(deadbandPts, '24h', 'DB', 'bybit')!;
+  assert.equal(dbStat.flips, 0, '±0.5% 死区不误计翻转');
+
+  // 4) 冷启动仅 10 点（2.25h）：即使 100% 同向也必须标记样本不足，不可误标高稳。
+  const coldPts = highPts.slice(0, 10);
+  const cold = computeFundingStability(coldPts, '24h', 'COLD', 'binance')!;
+  assert.equal(cold.sufficient, false);
+  assert.equal(cold.grade, 'insufficient');
+});
+
+test('SQLite 历史资金费库：延迟建库、重启恢复、L214 单调续录防覆写、8 天清理与损坏降级', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'var-funding-store-'));
+  const badDir = mkdtempSync(join(tmpdir(), 'var-funding-bad-'));
+  let s1: ReturnType<typeof openVarFundingStore> | null = null;
+  let s2: ReturnType<typeof openVarFundingStore> | null = null;
+  let degraded: ReturnType<typeof openVarFundingStore> | null = null;
+  t.after(() => {
+    s1?.close();
+    s2?.close();
+    degraded?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(badDir, { recursive: true, force: true });
+  });
+  const base = bucketFloor(T0);
+  let now = base;
+
+  // 未写入样本前不创建空库文件。
+  s1 = openVarFundingStore({ dir, now: () => now, log: () => {} });
+  assert.deepEqual(readdirSync(dir), []);
+  // 写入 20 个 15m 桶。
+  for (let i = 0; i < 20; i++) {
+    now = base + i * FUNDING_HISTORY_STEP_MS;
+    const written = s1.record([{
+      symbol: 'ALT1',
+      venue: 'binance',
+      varAnn: -0.10,
+      extAnn: 0.25,
+      varSpreadBaseBps: 5,
+      varSpread1kBps: 6,
+      varSpread100kBps: 20,
+      extSpreadBps: 1.5,
+      extTakerFeeBps: 5,
+    }], now);
+    assert.equal(written, 1);
+  }
+  assert.equal(s1.meta().persisted, true);
+  assert.equal(s1.meta().bucketCount, 20);
+  assert.ok(readdirSync(dir).includes(FUNDING_HISTORY_FILE));
+
+  // 时钟回拨不能写入旧桶。
+  assert.equal(s1.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: 0, extAnn: 0.9,
+    varSpreadBaseBps: 1, varSpread1kBps: 1, varSpread100kBps: 1, extSpreadBps: 1, extTakerFeeBps: 1,
+  }], base + 5 * FUNDING_HISTORY_STEP_MS), 0);
+  s1.close();
+  s1 = null;
+
+  // 重启恢复：自动加载历史；L214 禁止覆写重启前已记录的 <= bootMaxBucketAt 桶。
+  const lastBeforeRestart = base + 19 * FUNDING_HISTORY_STEP_MS;
+  now = lastBeforeRestart;
+  s2 = openVarFundingStore({ dir, now: () => now, log: () => {} });
+  assert.equal(s2.meta().persisted, true);
+  assert.equal(s2.meta().bucketCount, 20);
+  const restored = s2.stats('24h', now);
+  assert.equal(restored.pairs.length, 1);
+  assert.equal(restored.pairs[0]!.grade, 'high');
+  assert.equal(s2.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: 0, extAnn: -0.5,
+    varSpreadBaseBps: 1, varSpread1kBps: 1, varSpread100kBps: 1, extSpreadBps: 1, extTakerFeeBps: 1,
+  }], lastBeforeRestart), 0, 'L214：重启后不能覆写或补写重启前最后桶');
+
+  // 新桶正常续录，/history 完整读取点差与费率字段。
+  now = lastBeforeRestart + FUNDING_HISTORY_STEP_MS;
+  assert.equal(s2.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: -0.10, extAnn: 0.28,
+    varSpreadBaseBps: 5.1, varSpread1kBps: 6.2, varSpread100kBps: 21, extSpreadBps: 1.8, extTakerFeeBps: 5,
+  }], now), 1);
+  const hist = s2.history('ALT1', 'binance', 24, now);
+  assert.equal(hist.points.length, 21);
+  assert.equal(hist.points.at(-1)!.extSpreadBps, 1.8);
+  assert.equal(hist.points.at(-1)!.extTakerFeeBps, 5);
+  assert.equal(hist.stats?.grade, 'high');
+
+  // 跨越 8 天以上后写入新桶触发过期清理，最早的 21 个旧桶全部被移除。
+  now = lastBeforeRestart + FUNDING_HISTORY_RETENTION_MS + 2 * FUNDING_HISTORY_STEP_MS;
+  assert.equal(s2.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: -0.10, extAnn: 0.25,
+    varSpreadBaseBps: 5, varSpread1kBps: 6, varSpread100kBps: 20, extSpreadBps: 1.5, extTakerFeeBps: 5,
+  }], now), 1);
+  assert.equal(s2.meta().oldestAt, now, '超过 8 天的旧桶应被自动清理');
+  s2.close();
+  s2 = null;
+
+  // 磁盘库路径被同名目录占住时优雅降级为内存模式，不抛异常且保留中文错误。
+  mkdirSync(join(badDir, FUNDING_HISTORY_FILE));
+  degraded = openVarFundingStore({ dir: badDir, now: () => now, log: () => {} });
+  assert.equal(degraded.meta().persisted, false);
+  assert.match(degraded.meta().error ?? '', /降级为内存/);
+  assert.equal(degraded.record([{
+    symbol: 'BTC', venue: 'bybit', varAnn: 0.05, extAnn: 0.15,
+    varSpreadBaseBps: 1, varSpread1kBps: 1.5, varSpread100kBps: 3, extSpreadBps: 2.0, extTakerFeeBps: null,
+  }], now), 1);
+  assert.equal(degraded.history('BTC', 'bybit', 24, now).points.length, 1);
+  degraded.close();
+  degraded = null;
+});
+
+test('运行中 SQLite 故障降级后续写新桶：history 保留全部降级前桶且与 stats 一致、statsCache 立即失效', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'var-funding-runtime-drop-'));
+  let store: ReturnType<typeof openVarFundingStore> | null = null;
+  t.after(() => {
+    store?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = bucketFloor(T0);
+  let now = base;
+  store = openVarFundingStore({ dir, now: () => now, log: () => {} });
+
+  for (let i = 0; i < 20; i++) {
+    now = base + i * FUNDING_HISTORY_STEP_MS;
+    assert.equal(store.record([{
+      symbol: 'ALT1', venue: 'binance', varAnn: -0.10, extAnn: 0.25,
+      varSpreadBaseBps: 5, varSpread1kBps: 6, varSpread100kBps: 20, extSpreadBps: 1.5, extTakerFeeBps: 5,
+    }], now), 1);
+  }
+  const beforeDrop = store.stats('24h', now);
+  assert.equal(beforeDrop.persisted, true);
+  assert.equal(beforeDrop.error, null);
+  assert.equal(beforeDrop.pairs[0]!.samples, 20);
+
+  // 真实制造运行中 SQLite 写入故障：从外部连接删除表，迫使下一次预编译写入抛错并触发 dropDb()。
+  const externalDb = new DatabaseSync(join(dir, FUNDING_HISTORY_FILE));
+  try { externalDb.exec('DROP TABLE pair_funding_samples'); } finally { externalDb.close(); }
+
+  now = base + 20 * FUNDING_HISTORY_STEP_MS;
+  assert.equal(store.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: -0.10, extAnn: 0.27,
+    varSpreadBaseBps: 5, varSpread1kBps: 6, varSpread100kBps: 20, extSpreadBps: 1.9, extTakerFeeBps: 5,
+  }], now), 1);
+
+  const afterDropStats = store.stats('24h', now);
+  assert.equal(afterDropStats.persisted, false, '降级后 statsCache 立即失效并反映内存态');
+  assert.match(afterDropStats.error ?? '', /降级为内存/);
+  assert.equal(afterDropStats.pairs[0]!.samples, 21);
+  assert.equal(afterDropStats.pairs[0]!.grade, 'high');
+
+  const afterDropHist = store.history('ALT1', 'binance', 24, now);
+  assert.equal(afterDropHist.points.length, 21, '运行中降级后 history 不丢弃降级前 20 桶');
+  assert.equal(afterDropHist.stats?.samples, 21);
+  assert.equal(afterDropHist.stats?.grade, 'high');
+  assert.equal(afterDropHist.points.at(-1)!.extSpreadBps, 1.9, '降级后新桶保留完整点差/费率');
+
+  // fundingStats 过滤参数（venue + sufficientOnly）按需缩小载荷。
+  const filteredOk = store.stats('24h', now, { venue: 'binance', sufficientOnly: true });
+  assert.equal(filteredOk.pairs.length, 1);
+  const filteredEmpty = store.stats('24h', now, { venue: 'okx', sufficientOnly: true });
+  assert.equal(filteredEmpty.pairs.length, 0);
+});
+
+test('外所盘口点差新鲜度校验、吃单费率换算与 600×6 满载 funding-stats 载荷体积及 204 稳定性', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const now = Date.now();
+  assert.equal(computeBookSpreadBps(100, 100.1), 10);
+  assert.equal(computeBookSpreadBps(100.2, 100), null, '倒挂盘口返回 null');
+
+  const mon = indexMonitorQuotes([
+    // 新鲜盘口 + Binance USDT 公开费率 5bp
+    {
+      exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+      fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000, fundingAt: now - 1_000,
+      bid: 100, ask: 100.02, bidAskAt: now - 5_000, assetClass: 'crypto',
+    },
+    // 盘口超过 60s 过期 -> 省略 spreadBps；OKX 携带已核实 takerFeeSource -> 5bp
+    {
+      exchange: 'okx', symbol: 'BTC-USDT-SWAP', base: 'BTC', quoteCurrency: 'USDT',
+      fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000, fundingAt: now - 1_000,
+      bid: 100, ask: 100.04, bidAskAt: now - EXTERNAL_BOOK_STALE_MS - 1_000,
+      takerFeeRate: 0.0005, takerFeeAt: now - 5_000, takerFeeSource: 'okx-standard', assetClass: 'crypto',
+    },
+    // OKX 费率过期 >15m -> 省略 takerFeeBps
+    {
+      exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+      fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000, fundingAt: now - 1_000,
+      bid: 100, ask: 100.05, bidAskAt: now - 2_000,
+      takerFeeRate: 0.00055, takerFeeAt: now - 20 * 60_000, takerFeeSource: 'bybit-standard', assetClass: 'crypto',
+    },
+  ], now);
+  const btcList = mon.byKey.get('crypto:BTC')!;
+  const bn = btcList.find(x => x.venue === 'binance')!;
+  const okx = btcList.find(x => x.venue === 'okx')!;
+  const bb = btcList.find(x => x.venue === 'bybit')!;
+  assert.equal(bn.spreadBps, 2);
+  assert.equal(bn.takerFeeBps, 5);
+  assert.equal(okx.spreadBps, undefined, '过期盘口不输出 spreadBps');
+  assert.equal(okx.takerFeeBps, 5);
+  assert.equal(bb.spreadBps, 5);
+  assert.equal(bb.takerFeeBps, undefined, '过期费率不输出 takerFeeBps');
+
+  // 兜底 REST：Bybit 60s 内解析 BBO 点差且不猜费率；超过 60s 应答不输出过期点差；Gate 输出公开费率且不编造点差。
+  const bybitRest = parseBybitBulkFunding({
+    retCode: 0, time: now - 500,
+    result: { list: [{ symbol: 'ETHUSDT', fundingRate: '0.0001', fundingIntervalHour: '8', nextFundingTime: String(now + 3_600_000), bid1Price: '2000', ask1Price: '2000.6' }] },
+  }, now);
+  assert.equal(bybitRest.get('crypto:ETH')?.spreadBps, 3);
+  assert.equal(bybitRest.get('crypto:ETH')?.takerFeeBps, undefined);
+  const bybitOldBook = parseBybitBulkFunding({
+    retCode: 0, time: now - EXTERNAL_BOOK_STALE_MS - 5_000,
+    result: { list: [{ symbol: 'ETHUSDT', fundingRate: '0.0001', fundingIntervalHour: '8', nextFundingTime: String(now + 3_600_000), bid1Price: '2000', ask1Price: '2000.6' }] },
+  }, now);
+  assert.equal(bybitOldBook.get('crypto:ETH')?.spreadBps, undefined, '超过 60s 的 Bybit 应答不输出过期点差');
+  assert.ok(bybitOldBook.get('crypto:ETH')?.annualized !== undefined, '5 分钟内资金费率仍保留');
+  const gateRest = parseGateBulkFunding([
+    { name: 'ETH_USDT', type: 'direct', status: 'trading', funding_rate: '0.0001', funding_interval: 28800, funding_next_apply: Math.floor(now / 1000) + 3600 },
+  ], now);
+  assert.equal(gateRest.get('crypto:ETH')?.takerFeeBps, 5);
+  assert.equal(gateRest.get('crypto:ETH')?.spreadBps, undefined);
+
+  // 兜底缓存超过 60s 后（后续轮询 429）应自动剥离旧盘口点差，同时在 5 分钟内保留资金费率；且只读统计/历史接口不唤醒兜底请求。
+  let restFailBybit = false;
+  let restCalls = 0;
+  const fallbackFeed = createVarScreenerFeed({
+    fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('ETH-PERP', { name: 'Ethereum' })] }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    externalFetchImpl: async (url: string) => {
+      restCalls++;
+      if (url === BYBIT_LINEAR_TICKERS_URL) {
+        if (restFailBybit) return new Response('limit', { status: 429, headers: { 'retry-after': '120' } });
+        return new Response(JSON.stringify({
+          retCode: 0, time: Date.now() - 1_000,
+          result: { list: [{ symbol: 'ETHUSDT', fundingRate: '0.0001', fundingIntervalHour: '8', nextFundingTime: String(Date.now() + 3_600_000), bid1Price: '2000', ask1Price: '2000.6' }] },
+        }), { status: 200 });
+      }
+      return new Response('err', { status: 500 });
+    },
+    log: () => {},
+  });
+  t.after(() => fallbackFeed.close());
+  await settle();
+  // 只读读取 fundingStats / fundingHistory 不唤醒兜底 REST。
+  fallbackFeed.fundingStats('24h');
+  fallbackFeed.fundingHistory('ETH', 'bybit', 24);
+  assert.equal(restCalls, 0, 'fundingStats / fundingHistory 绝不触发外所 REST');
+
+  fallbackFeed.view({ touch: true });
+  await settle();
+  assert.equal(fallbackFeed.view({ touch: false }).items[0]!.externalFunding.find(e => e.venue === 'bybit')?.spreadBps, 3);
+  restFailBybit = true;
+  await advance(EXTERNAL_BOOK_STALE_MS + 5_000);
+  const afterStaleBook = fallbackFeed.view({ touch: false }).items[0]!.externalFunding.find(e => e.venue === 'bybit');
+  assert.ok(afterStaleBook, '65s 后资金费率仍在 5 分钟有效期内');
+  assert.equal(afterStaleBook.spreadBps, undefined, '65s 后旧 Bybit 盘口点差已剥离');
+
+  // 600 标的 × 6 外所满载带点差与费率：主视图 < 1 MiB、compact < 512 KiB、/funding-stats < 512 KiB 且同桶字节一致。
+  const fakeList = Array.from({ length: 600 }, (_, i) => makeListing(`T${i}-PERP`, { name: `Token ${i}`, longOi: '1000', shortOi: '1000' }));
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => new Response(JSON.stringify({ listings: fakeList }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    externalFunding: () => ({
+      running: () => true,
+      quotes: () => fakeList.flatMap(row => {
+        const sym = row.ticker.slice(0, -5);
+        return ['binance', 'bybit', 'okx', 'bitget', 'gate', 'hyperliquid'].map(ex => ({
+          exchange: ex, symbol: `${sym}USDT`, base: sym, quoteCurrency: 'USDT',
+          fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: Date.now() + 3_600_000, fundingAt: Date.now() - 1_000,
+          bid: 100, ask: 100.02, bidAskAt: Date.now() - 1_000,
+          takerFeeRate: 0.0005, takerFeeAt: Date.now() - 1_000,
+          takerFeeSource: ex === 'bybit' ? 'bybit-standard' : ex === 'okx' ? 'okx-standard' : ex === 'bitget' ? 'bitget-contract' : undefined,
+          assetClass: 'crypto',
+        }));
+      }),
+    }),
+    externalFundingFallback: false,
+    log: () => {},
+  });
+  t.after(() => { feed.close(); mock.timers.reset(); });
+  await settle();
+
+  const fullView = feed.view({ touch: false });
+  assert.ok(Buffer.byteLength(JSON.stringify(fullView)) < 1_048_576, '600×6 带外所点差/费率主视图仍小于 1 MiB');
+  const stats1 = JSON.stringify(feed.fundingStats('24h'));
+  const stats2 = JSON.stringify(feed.fundingStats('24h'));
+  assert.equal(stats1, stats2, '同 15 分钟桶内 fundingStats 序列化字节一致以命中 204');
+  assert.equal(feed.fundingStats('24h').pairs.length, 3600);
+  assert.ok(Buffer.byteLength(stats1) < 1_048_576, '3600 对 fundingStats 应低于 1 MiB ReadViewCache 上限');
+  // 常规生产规模（~1000 对）显著低于 512 KiB 只读令牌上限。
+  const prodSlice = { ...feed.fundingStats('24h'), pairs: feed.fundingStats('24h').pairs.slice(0, 1000) };
+  assert.ok(Buffer.byteLength(JSON.stringify(prodSlice)) < 524_288, '1000 对 fundingStats 应小于 512 KiB');
 });

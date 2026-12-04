@@ -361,6 +361,8 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/news/moves', scope: 'public', query: [] },
   // 令牌读取不唤醒按需 WS / 公开 REST（touch: false），只读当前内存快照；支持 compact=1 / onlyOpen=1 避免超 512 KiB。
   { path: '/api/var-screener', scope: 'public', query: ['compact', 'onlyOpen'] },
+  { path: '/api/var-screener/funding-stats', scope: 'public', query: ['window', 'venue', 'sufficient'] },
+  { path: '/api/var-screener/history', scope: 'public', query: ['symbol', 'venue', 'hours'] },
 ];
 
 /**

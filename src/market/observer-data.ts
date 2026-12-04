@@ -3,7 +3,18 @@ import { openStatsCooldown } from '../var-screener/cooldown.ts';
 import { createVarScreenerFeed, type VarListingDetail, type VarScreenerFeed, type VarScreenerOptions } from '../var-screener/feed.ts';
 import { filterVarScreenerView } from '../var-screener/view.ts';
 import { bindObserverCapabilities, observerDescriptors } from './observer-capabilities.ts';
-import { OBSERVER_PROTOCOL, VAR_DIRECTORY_BATCH, validWatchSymbols, type ObserverGroup, type VarDirectoryBatch } from './observer-protocol.ts';
+import {
+  OBSERVER_PROTOCOL,
+  VAR_DIRECTORY_BATCH,
+  validFundingHours,
+  validFundingSymbol,
+  validFundingVenue,
+  validFundingWindow,
+  validWatchSymbols,
+  type ObserverGroup,
+  type VarDirectoryBatch,
+} from './observer-protocol.ts';
+import type { FundingHistoryHours, FundingHistoryWindow } from '../var-screener/model.ts';
 import { MarketError, type MarketOperations } from './protocol.ts';
 
 type RecordValue = Record<string, unknown>;
@@ -139,11 +150,11 @@ function publishDirectory(read: VarScreenerFeed['directory'], emit: Emit): () =>
 }
 
 export function createVarScreenerOperations(dir?: string, options: VarScreenerOptions = {}): MarketOperations {
-  const { open, view, watch, directory } = bindObserverCapabilities('market', observerDescriptors.varMarket, {
+  const { open, view, watch, directory, fundingStats, fundingHistory } = bindObserverCapabilities('market', observerDescriptors.varMarket, {
     open(retryAt: number, emit: Emit) {
       const stored = openStatsCooldown(dir, options.now ?? Date.now, options.log);
       stored.save(retryAt);
-      const feed = createVarScreenerFeed(options, {
+      const feed = createVarScreenerFeed({ dir, ...options }, {
         until: stored.until,
         save(deadline) {
           stored.save(deadline);
@@ -156,6 +167,10 @@ export function createVarScreenerOperations(dir?: string, options: VarScreenerOp
       filterVarScreenerView(feed.view({ touch: query.touch }), query),
     watch: (feed: VarScreenerFeed, symbols: string[]) => feed.setWatch(symbols),
     directory: (feed: VarScreenerFeed) => feed.directory(),
+    fundingStats: (feed: VarScreenerFeed, query: { window: FundingHistoryWindow; venue?: string; sufficientOnly?: boolean }) =>
+      feed.fundingStats(query.window, { venue: query.venue, sufficientOnly: query.sufficientOnly }),
+    fundingHistory: (feed: VarScreenerFeed, query: { symbol: string; venue: string; hours: FundingHistoryHours }) =>
+      feed.fundingHistory(query.symbol, query.venue, query.hours),
   });
   return observerOperations('varScreener', ['retryAt'], ({ retryAt }, emit) => {
     if (typeof retryAt !== 'number' || !Number.isSafeInteger(retryAt) || retryAt < 0) badInput();
@@ -175,6 +190,22 @@ export function createVarScreenerOperations(dir?: string, options: VarScreenerOp
       read(feed, { symbols }) {
         if (!validWatchSymbols(symbols)) badInput();
         return watch(feed, symbols);
+      },
+    },
+    fundingStats: {
+      keys: ['window', 'venue', 'sufficientOnly'],
+      read(feed, { window, venue, sufficientOnly }) {
+        if (!validFundingWindow(window)) badInput();
+        if (venue !== undefined && !validFundingVenue(venue)) badInput();
+        if (sufficientOnly !== undefined && typeof sufficientOnly !== 'boolean') badInput();
+        return fundingStats(feed, { window, venue, sufficientOnly });
+      },
+    },
+    history: {
+      keys: ['symbol', 'venue', 'hours'],
+      read(feed, { symbol, venue, hours }) {
+        if (!validFundingSymbol(symbol) || !validFundingVenue(venue) || !validFundingHours(hours)) badInput();
+        return fundingHistory(feed, { symbol, venue, hours });
       },
     },
   });

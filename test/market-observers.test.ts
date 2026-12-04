@@ -25,7 +25,7 @@ import type { VarListingDetail } from '../src/var-screener/feed.ts';
 import { VAR_WS_MARKET_STATUS_URL, VAR_WS_PRICES_URL, type VarScreenerView } from '../src/var-screener/model.ts';
 import { parseVarStatsWithQuotes, VAR_STATS_V2_URL } from '../src/vendor/variational-stats.ts';
 import { fakeNews } from './news-fake.ts';
-import { fakeVarScreener } from './var-screener-fake.ts';
+import { fakeVarScreener, seedFakeFundingHistory } from './var-screener-fake.ts';
 
 const COOLDOWN_FILE = 'var-screener-retry-at';
 const outside = async () => { throw new Error('测试只使用公开行情替身'); };
@@ -382,4 +382,105 @@ test('Native 目录分批提交、拒绝跨快照更新并保留实际接收时�
   directory.clear();
   now = fetchedAt;
   assert.equal(directory.listingDetail('MCD'), null);
+});
+
+test('跨进程 Var 历史资金费 IPC、只读令牌白名单与旧 market 404 优雅降级', { timeout: 28_000 }, async t => {
+  const { executorDir, marketDir, socket } = state(t);
+  seedFakeFundingHistory(marketDir);
+  let stopMarket: (() => Promise<void>) | undefined;
+  let running: Awaited<ReturnType<typeof executor>> | undefined;
+  const activeSockets = new Set<string>();
+  const startMarket = (blockHistoryOps = false) => {
+    const news = fakeNews();
+    const varFake = fakeVarScreener();
+    const groups = createMarketModules(marketDir, {
+      news: { ...news, log() {}, connect: () => reportSocket(() => {}, true) },
+      varScreener: {
+        ...varFake,
+        log() {},
+        connect: url => {
+          activeSockets.add(url);
+          const upstream = varFake.connect!(url);
+          return { ...upstream, close() { activeSockets.delete(url); upstream.close(); } };
+        },
+      },
+    });
+    return listen(socket, {
+      ...groups,
+      varScreener: {
+        ...groups.varScreener,
+        async call(op, input, signal) {
+          if (blockHistoryOps && (op === 'varScreener.fundingStats' || op === 'varScreener.history')) {
+            throw new MarketError('未知公开采集操作', 404);
+          }
+          return groups.varScreener.call(op, input, signal);
+        },
+      },
+    });
+  };
+  try {
+    stopMarket = await startMarket(false);
+    running = await executor(executorDir, socket, {
+      news: { fetchImpl: outside, connect: () => reportSocket(() => {}) },
+      varScreener: { fetchImpl: outside, connect: () => reportSocket(() => {}) },
+    });
+    const app = running;
+    await waitFor(async () => {
+      const res = await app.page('/api/var-screener/funding-stats?window=24h');
+      return res.status === 200 ? await res.json() as { pairs: unknown[] } : undefined;
+    }, 'Var 历史资金费统计未就绪');
+
+    const statsRes = await app.page('/api/var-screener/funding-stats?window=7d');
+    assert.equal(statsRes.status, 200);
+    const statsBody = await statsRes.json() as { window: string; persisted: boolean; pairs: { symbol: string; venue: string; grade: string }[] };
+    assert.equal(statsBody.window, '7d');
+    assert.equal(statsBody.persisted, true);
+    assert.ok(statsBody.pairs.some(p => p.symbol === 'ALT1' && p.venue === 'binance' && p.grade === 'high'));
+
+    const histRes = await app.page('/api/var-screener/history?symbol=ALT1&venue=binance&hours=24');
+    assert.equal(histRes.status, 200);
+    const histBody = await histRes.json() as { symbol: string; venue: string; points: unknown[]; stats: { grade: string } | null };
+    assert.equal(histBody.symbol, 'ALT1');
+    assert.equal(histBody.venue, 'binance');
+    assert.ok(histBody.points.length >= 16);
+    assert.equal(histBody.stats?.grade, 'high');
+
+    // 参数校验与未登录拦截
+    assert.equal((await app.open('/api/var-screener/funding-stats?window=24h')).status, 401);
+    assert.equal((await app.open('/api/var-screener/history?symbol=ALT1&venue=binance&hours=24')).status, 401);
+    assert.equal((await app.page('/api/var-screener/funding-stats?window=99d')).status, 400);
+    assert.equal((await app.page('/api/var-screener/history?symbol=ALT1&venue=unknown&hours=24')).status, 400);
+    assert.equal((await app.page('/api/var-screener/history?symbol=ALT1&venue=binance&hours=99')).status, 400);
+
+    // 只读令牌白名单：放行合法参数（含 venue/sufficient 裁切参数），拒绝多余参数，且不唤醒 WS /prices。
+    const tokenGet = await app.readToken();
+    assert.equal((await tokenGet('/api/var-screener/funding-stats?window=24h')).status, 200);
+    const filteredStats = await tokenGet('/api/var-screener/funding-stats?window=24h&venue=binance&sufficient=1');
+    assert.equal(filteredStats.status, 200);
+    const filteredBody = await filteredStats.json() as { pairs: { venue: string; sufficient: boolean }[] };
+    assert.ok(filteredBody.pairs.length > 0 && filteredBody.pairs.every(p => p.venue === 'binance' && p.sufficient));
+    assert.equal((await tokenGet('/api/var-screener/funding-stats?window=24h&extra=1')).status, 403);
+    assert.equal((await tokenGet('/api/var-screener/history?symbol=ALT1&venue=binance&hours=24')).status, 200);
+    assert.equal((await tokenGet('/api/var-screener/history?symbol=ALT1&venue=binance&hours=24&extra=1')).status, 403);
+    assert.ok(!activeSockets.has(VAR_WS_PRICES_URL), '只读令牌读取历史接口不唤醒 WS /prices');
+
+    // market 正常断连停服期间应返回 503（不误判为旧版本 501）。
+    await stopMarket();
+    stopMarket = undefined;
+    await waitFor(async () => (await app.page('/api/var-screener/funding-stats?window=24h')).status === 503 ? true : undefined, 'market 断连后未返回 503');
+    assert.equal((await app.page('/api/var-screener/history?symbol=ALT1&venue=binance&hours=24')).status, 503);
+
+    // 切换为模拟旧版 market（对新操作返回 404）：主视图保持 200，新接口优雅降级返回 501。
+    stopMarket = await startMarket(true);
+    await waitFor(async () => (await app.page('/api/var-screener')).status === 200 ? true : undefined, '旧版 market 重连后主视图未恢复');
+    assert.equal((await app.page('/api/var-screener')).status, 200);
+    const degradedStats = await app.page('/api/var-screener/funding-stats?window=24h');
+    assert.equal(degradedStats.status, 501);
+    assert.equal((await degradedStats.json() as { code: string }).code, 'unsupported');
+    const degradedHist = await app.page('/api/var-screener/history?symbol=ALT1&venue=binance&hours=24');
+    assert.equal(degradedHist.status, 501);
+  } finally {
+    await running?.stop();
+    await stopMarket?.();
+  }
 });

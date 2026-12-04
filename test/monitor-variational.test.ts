@@ -8,6 +8,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -969,6 +971,122 @@ test('手动续期接口：登录与请求头保护、原油关闭时 423、未�
     await new Promise(resolve => server.close(resolve));
     h.dispose(); stopMonitor(runtime); runtime.store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('Var 执行账户重试有界，同钱包重新保存可清除已结束的重试状态', async t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let time = T0, failed = true;
+  const calls: number[] = [], logs: string[] = [];
+  const address = '0x1000000000000000000000000000000000000001';
+  const token = fakeVariationalToken(T0 + DAY, 'retry-fixture', address);
+  const venues = fakeAnthropicVenues({ now: () => time });
+  venues.variationalAddress = address;
+  const session = createVariationalSession({
+    dir, fetcher: venues.variationalFetch, now: () => time, log: line => logs.push(line),
+    onChange: target => {
+      assert.equal(target.action, 'register');
+      calls.push(time - T0);
+      if (failed) throw new Error(`${token} ${address}`);
+    },
+  });
+  t.after(() => session.stop());
+  const saved = await session.update({ token, revision: 0 });
+  const initialVersion = session.tradingView().credentialVersion;
+  assert.equal(saved.accountSync, 'retrying');
+  assert.equal(session.tradingView().accountSync, 'retrying');
+  assert.deepEqual(calls, [0]);
+  let pauses = 0;
+  await session.loop({ stopped: () => pauses === 6, pause: async ms => { assert.ok(ms > 0); time += ms; pauses++; } });
+  assert.deepEqual(calls, [0, 1_000, 6_000, 21_000]);
+  const exhausted = session.tradingView();
+  assert.deepEqual([exhausted.status, exhausted.accountSync], ['ready', 'failed']);
+  assert.match(exhausted.error, /自动重试已结束/);
+  assert.equal(logs.filter(line => line.includes('执行账户同步失败')).length, 2);
+  const diagnostics = [...logs, JSON.stringify(exhausted)].join('\n');
+  assert.equal(diagnostics.includes(token), false);
+  assert.equal(diagnostics.includes(address), false);
+
+  failed = false;
+  const retried = await session.update({ token, revision: saved.revision });
+  assert.equal(calls.length, 5);
+  assert.deepEqual([retried.accountSync, retried.error, session.tradingView().credentialVersion], [undefined, '', initialVersion]);
+});
+
+test('Var 登记回调重读期间发现撤销，循环只同步最新状态且不会递归', async t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let time = T0;
+  const address = '0x1000000000000000000000000000000000000001';
+  const venues = fakeAnthropicVenues({ now: () => time });
+  venues.variationalAddress = address;
+  const targets: string[] = [];
+  const session = createVariationalSession({
+    dir, fetcher: venues.variationalFetch, now: () => time, log: () => {},
+    onChange: target => {
+      targets.push(target.action);
+      if (target.action === 'register') {
+        rmSync(join(dir, VARIATIONAL_SESSION_FILE));
+        assert.equal(session.tradingCredentials(), null);
+        assert.deepEqual(targets, ['register']);
+      }
+    },
+  });
+  t.after(() => session.stop());
+  await session.update({ token: fakeVariationalToken(T0 + DAY, 'reentrant-fixture', address), revision: 0 });
+  assert.deepEqual(targets, ['register']);
+  assert.equal(session.tradingView().accountSync, 'retrying');
+  let pauses = 0;
+  await session.loop({ stopped: () => pauses === 2, pause: async ms => { assert.ok(ms > 0); time += ms; pauses++; } });
+  assert.deepEqual(targets, ['register', 'unregister']);
+  assert.equal(session.tradingCredentials(), null);
+  assert.equal(session.tradingView().accountSync, undefined);
+});
+
+test('Var 会话真实文件操作失败保留原状态，不派发账户同步', async t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, VARIATIONAL_SESSION_FILE);
+  let time = T0, callbacks = 0;
+  const venues = fakeAnthropicVenues({ now: () => time });
+  const address = '0x1000000000000000000000000000000000000001';
+  venues.variationalAddress = address;
+  const session = createVariationalSession({
+    dir, fetcher: venues.variationalFetch, now: () => time, log: () => {},
+    onChange: () => { callbacks++; },
+  });
+  t.after(() => session.stop());
+  const token = fakeVariationalToken(T0 + DAY, 'original-file', address);
+  const saved = await session.update({ token, revision: 0 });
+  const bytes = readFileSync(file);
+  const original = session.tradingCredentials();
+
+  const { rename, unlink } = fsPromises;
+  const renameMock = t.mock.method(fsPromises, 'rename', async (from: string, to: string) => {
+    if (to === file) throw Object.assign(new Error('synthetic rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  });
+  const unlinkMock = t.mock.method(fsPromises, 'unlink', async (path: string) => {
+    if (path === file) throw Object.assign(new Error('synthetic unlink failure'), { code: 'EACCES' });
+    return unlink(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    time += 4_000;
+    await assert.rejects(session.update({
+      token: fakeVariationalToken(T0 + DAY, 'different-file', address), revision: saved.revision,
+    }), { status: 503, code: 'session_unsaved' });
+    await assert.rejects(session.remove({ revision: saved.revision }), { status: 503, code: 'session_unsaved' });
+    assert.deepEqual(readFileSync(file), bytes);
+    assert.deepEqual(session.tradingCredentials(), original);
+    assert.equal(session.tradingView().accountSync, undefined);
+    assert.equal(callbacks, 1);
+  } finally {
+    renameMock.mock.restore();
+    unlinkMock.mock.restore();
+    syncBuiltinESMExports();
   }
 });
 

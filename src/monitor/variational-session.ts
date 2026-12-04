@@ -29,6 +29,7 @@ export const VARIATIONAL_REFRESH_BLOCKED_MS = 300_000;
 export const VARIATIONAL_REFRESH_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000] as const;
 export const VARIATIONAL_REFRESH_REJECTED_COOLDOWN_MS = 15_000;
 export const VARIATIONAL_REFRESH_POLL_MS = 15_000;
+const ACCOUNT_SYNC_RETRY_MS = [1_000, 5_000, 15_000] as const;
 
 export type VariationalStatus = 'missing' | 'expired' | 'ready' | 'rejected' | 'unavailable';
 export type VariationalRefreshStatus = 'disabled' | 'ready' | 'rejected' | 'unavailable';
@@ -38,6 +39,7 @@ export interface VariationalAutoRefreshView {
 export interface VariationalSessionView {
   available: true; configured: boolean; revision: number; expiresAt: string | null; updatedAt: string | null; status: VariationalStatus; error: string;
   autoRefresh: VariationalAutoRefreshView;
+  accountSync?: 'retrying' | 'failed';
 }
 export interface SavedVariationalSession {
   version: 1; revision: number; token: string; updatedAt: string | null;
@@ -145,9 +147,14 @@ export interface VariationalTradingView extends VariationalSessionView {
   canRemove: boolean;
 }
 
+export type VariationalAccountTarget =
+  | { action: 'unregister' }
+  | { action: 'wait' }
+  | { action: 'register'; address: string; credentialVersion: number };
+
 export function createVariationalSession({ dir, fetcher, now = Date.now, log = line => process.stderr.write(`${line}\n`), timing = {}, initialEpoch = 0, beforeSave, onChange }: {
   dir: string; fetcher: VariationalFetcher; now?: () => number; log?: (line: string) => void; timing?: VariationalSessionTiming;
-  initialEpoch?: number; beforeSave?: (nextAddress: string | null, willChangeBinding: boolean) => void; onChange?: () => void;
+  initialEpoch?: number; beforeSave?: (nextAddress: string | null, willChangeBinding: boolean) => void; onChange?: (target: VariationalAccountTarget) => void;
 }) {
   const leadMs = timing.leadMs ?? VARIATIONAL_REFRESH_LEAD_MS;
   const windowMs = timing.windowMs ?? VARIATIONAL_REFRESH_WINDOW_MS;
@@ -174,6 +181,8 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     | { ok: true; rotated: boolean; revision: number }
     | { ok: false; rejected: boolean; message: string; reason: 'not_configured' | 'aborted' | 'rejected' | 'unavailable' };
   let wakeLoop: (() => void) | null = null;
+  let accountSync: { failures: number; retryAt: number | null } | null = null;
+  let syncingAccount = false;
   if (problem) log(`行情监控：${problem}`);
   const stopping = new AbortController();
   const wake = () => { const trigger = wakeLoop; wakeLoop = null; trigger?.(); };
@@ -182,9 +191,34 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     backoffStep = 0; nextRefreshAt = 0; lastRejectedTriggerAt = -Infinity;
   };
 
-  const safeOnChange = (): void => {
-    try { onChange?.(); }
-    catch (error) { log(`行情监控：同步 Variational 账户状态失败（${(error as Error).message}）`); }
+  const syncAccount = (): void => {
+    const attempt = accountSync;
+    if (!onChange || !attempt || attempt.retryAt === null || attempt.retryAt > now()
+      || syncingAccount || saving || stopping.signal.aborted) return;
+    syncingAccount = true;
+    try {
+      const target = currentAccountTarget();
+      onChange(target);
+      if (accountSync !== attempt) return;
+      accountSync = null;
+      if (attempt.failures && target.action !== 'wait') log('行情监控：Variational 执行账户已同步。');
+    } catch {
+      if (accountSync !== attempt) return;
+      const delay = ACCOUNT_SYNC_RETRY_MS[attempt.failures];
+      accountSync = { failures: attempt.failures + 1, retryAt: delay === undefined ? null : now() + delay };
+      if (!attempt.failures) log('行情监控：Variational 执行账户同步失败，后台将重试。');
+      if (delay === undefined) log('行情监控：Variational 执行账户同步失败，自动重试已结束。');
+    } finally {
+      syncingAccount = false;
+    }
+  };
+
+  const accountChanged = (): void => {
+    if (!onChange || stopping.signal.aborted) return;
+    // A synchronous observer can re-read the file and discover another change. Process that state on the loop.
+    accountSync = { failures: 0, retryAt: now() + (syncingAccount ? ACCOUNT_SYNC_RETRY_MS[0] : 0) };
+    syncAccount();
+    wake();
   };
 
   /** Takes on a token written by someone else (the workbench import) once the file changed; a bad file leaves the current one. */
@@ -194,18 +228,22 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     if (current === seen) return;
     seen = current;
     const next = readVariationalSessionFile(file);
+    const wasDiskReady = diskReady;
     if (next.problem || !next.state.token) {
-      const wasDiskReady = diskReady;
       diskReady = false;
       const reason = next.problem || 'Var token 文件已被删除，继续用内存中的 token。';
       if (reason !== refreshProblem) { refreshProblem = reason; log(`行情监控：${reason}`); }
-      if (wasDiskReady) safeOnChange();
+      if (wasDiskReady) accountChanged();
       return;
     }
-    const prevRaw = diskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
+    const prevRaw = wasDiskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
+    const prevUsable = readTradingCredentials() !== null;
     diskReady = true;
     refreshProblem = '';
-    if (next.state.token === state.token && next.state.llToken === state.llToken && next.state.address === state.address) return;
+    if (next.state.token === state.token && next.state.llToken === state.llToken && next.state.address === state.address) {
+      if (!wasDiskReady) accountChanged();
+      return;
+    }
     // Revisions key the readers' shared results: a different token never takes a revision this process has used (the import
     // writes 1 over a bad or deleted file, and may race a save to the same number).
     state = next.state.revision > state.revision ? next.state : { ...next.state, revision: state.revision + 1 };
@@ -215,13 +253,34 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     problem = ''; observation = ''; observationReason = '';
     resetRefreshState();
     log(`行情监控：已载入数据目录中的 Var token（版本 ${state.revision}，声明到期 ${new Date(variationalTokenExpiry(state.token)).toISOString()}${state.llToken ? '，已启用自动续期' : ''}）`);
-    if (bindingChanged) safeOnChange();
+    if (bindingChanged || (!prevUsable && nextRaw)) accountChanged();
   };
   const resolvedRawAddress = (): string | null => {
     if (!state.token) return null;
     if (state.address && VARIATIONAL_ADDRESS_PATTERN.test(state.address)) return state.address;
     if (lastMeAddress && lastMeAddress.token === state.token && VARIATIONAL_ADDRESS_PATTERN.test(lastMeAddress.address)) return lastMeAddress.address;
     return variationalTokenAddress(state.token);
+  };
+  const readTradingCredentials = (): VariationalTradingCredentials | null => {
+    if (!diskReady || !state.token) return null;
+    const expiry = variationalTokenExpiry(state.token);
+    if (expiry <= now() + VARIATIONAL_EXPIRY_MARGIN_MS || observation === 'rejected') return null;
+    const rawAddress = resolvedRawAddress();
+    return {
+      token: state.token,
+      address: rawAddress ? rawAddress.toLowerCase() : null,
+      rawAddress,
+      revision: state.revision,
+      credentialVersion: Math.max(1, credentialEpoch),
+      expiresAt: expiry,
+    };
+  };
+  const currentAccountTarget = (): VariationalAccountTarget => {
+    if (!diskReady) return { action: 'unregister' };
+    const creds = readTradingCredentials();
+    return creds?.address
+      ? { action: 'register', address: creds.address, credentialVersion: creds.credentialVersion }
+      : { action: 'wait' };
   };
   const maskAddress = (address: string | null): string | null => {
     if (!address) return null;
@@ -255,11 +314,16 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   const view = (): VariationalSessionView => {
     refresh();
     const current = status();
+    const error = problem || (current === 'expired' ? 'Var token 已过期，请更新；公开行情不受影响。' : current === 'rejected' ? 'Variational 未通过会话认证，请更新 token；公开行情不受影响。' : current === 'unavailable' ? `认证行情暂不可用${variationalReasonNote(observationReason)}，后台将自动重试；公开行情不受影响。` : '');
+    const syncStatus = accountSync ? (accountSync.retryAt === null ? 'failed' : 'retrying') : undefined;
+    const syncMessage = syncStatus === 'retrying' ? 'Variational 执行账户尚待同步，后台将重试。'
+      : syncStatus === 'failed' ? 'Variational 执行账户同步失败，自动重试已结束。' : '';
     return {
       available: true, configured: Boolean(state.token), revision: state.revision,
       expiresAt: state.token ? new Date(variationalTokenExpiry(state.token)).toISOString() : null, updatedAt: state.updatedAt, status: current,
-      error: problem || (current === 'expired' ? 'Var token 已过期，请更新；公开行情不受影响。' : current === 'rejected' ? 'Variational 未通过会话认证，请更新 token；公开行情不受影响。' : current === 'unavailable' ? `认证行情暂不可用${variationalReasonNote(observationReason)}，后台将自动重试；公开行情不受影响。` : ''),
+      error: [error, syncMessage].filter(Boolean).join(' '),
       autoRefresh: autoRefreshView(),
+      ...(syncStatus ? { accountSync: syncStatus } : {}),
     };
   };
 
@@ -392,15 +456,14 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
             return { ok: false, rejected: false, message, reason: 'unavailable' };
           }
           const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
+          const prevUsable = readTradingCredentials() !== null;
           saving = false;
           state = next; problem = ''; if (rotatedToken) { observation = ''; observationReason = ''; } seen = written; diskReady = true; refreshProblem = '';
           if (next.address && next.token) lastMeAddress = { token: next.token, address: next.address };
           resetRefreshState();
           const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
-          if (prevRaw && nextRaw && prevRaw !== nextRaw) {
-            credentialEpoch = Math.max(1, credentialEpoch + 1);
-            safeOnChange();
-          }
+          if (prevRaw && nextRaw && prevRaw !== nextRaw) credentialEpoch = Math.max(1, credentialEpoch + 1);
+          if (nextRaw && (!prevUsable || prevRaw !== nextRaw)) accountChanged();
           if (rotatedToken) {
             log(`行情监控：已自动续期 Var token（版本 ${next.revision}，声明到期 ${new Date(refreshed.expiresAt).toISOString()}）`);
           }
@@ -416,7 +479,8 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   };
 
   const pauseLoop = (context: LoopContext, ms: number): Promise<void> => {
-    const waitMs = Math.max(0, ms);
+    const retryAt = accountSync?.retryAt;
+    const waitMs = Math.max(0, !saving && retryAt != null ? Math.min(ms, retryAt - now()) : ms);
     if (!waitMs) return Promise.resolve();
     return new Promise<void>(resolve => {
       let settled = false;
@@ -453,24 +517,18 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     /** L207-strict trading credentials: always checks diskReady so file deletion or removal immediately revokes trading. */
     tradingCredentials(): VariationalTradingCredentials | null {
       refresh();
-      if (!diskReady || !state.token) return null;
-      const expiry = variationalTokenExpiry(state.token);
-      if (expiry <= now() + VARIATIONAL_EXPIRY_MARGIN_MS || observation === 'rejected') return null;
-      const rawAddress = resolvedRawAddress();
-      return {
-        token: state.token,
-        address: rawAddress ? rawAddress.toLowerCase() : null,
-        rawAddress,
-        revision: state.revision,
-        credentialVersion: Math.max(1, credentialEpoch),
-        expiresAt: expiry,
-      };
+      return readTradingCredentials();
     },
-    noteAddress(token: string, address: string): void {
-      if (state.token === token && VARIATIONAL_ADDRESS_PATTERN.test(address)) {
-        lastMeAddress = { token, address };
-        onChange?.();
-      }
+    accountTarget(): VariationalAccountTarget {
+      refresh();
+      return currentAccountTarget();
+    },
+    noteAddress({ token, revision }: Pick<VariationalTradingCredentials, 'token' | 'revision'>, address: string): void {
+      refresh();
+      const creds = readTradingCredentials();
+      if (creds?.token !== token || creds.revision !== revision || creds.address || !VARIATIONAL_ADDRESS_PATTERN.test(address)) return;
+      lastMeAddress = { token, address };
+      accountChanged();
     },
     /** The token a reader may use now (null when missing, expired or rejected) and the revision it belongs to. */
     current(): { token: string | null; revision: number; status: VariationalStatus } {
@@ -520,12 +578,14 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           if (variationalTokenExpiry(confirmed) <= now() || variationalTokenExpiry(token) <= now() + VARIATIONAL_EXPIRY_MARGIN_MS) throw new Error();
         } catch { throw new ContractError(400, 'session_rejected', 'Variational 未确认有效会话，请重新获取 Var token。原配置未修改。'); }
         const verifiedAddress = extractVariationalAddress(result, token);
+        // Read the latest local binding after /me so the save guards the current account.
+        refresh();
         const prevRaw = diskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
+        const prevUsable = readTradingCredentials() !== null;
         const nextNorm = verifiedAddress ? verifiedAddress.toLowerCase() : null;
         const willChangeBinding = !prevRaw || !nextNorm || prevRaw !== nextNorm;
         beforeSave?.(nextNorm, willChangeBinding);
         // An import that landed while Variational was asked is overwritten by this explicit save, under a later revision.
-        refresh();
         const nowIso = new Date(now()).toISOString();
         const address = llToken ? (verifiedAddress ?? undefined) : undefined;
         const next: Saved = compactSaved({
@@ -545,7 +605,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         if (willChangeBinding) credentialEpoch = Math.max(1, credentialEpoch + 1);
         resetRefreshState();
         wake();
-        if (willChangeBinding) onChange?.();
+        if (willChangeBinding || !prevUsable || accountSync) accountChanged();
         log(`行情监控：已更新 Var token（版本 ${next.revision}，声明到期 ${new Date(expiry).toISOString()}${llToken ? '，已启用自动续期' : ''}）`);
         return view();
       });
@@ -564,23 +624,21 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           throw new ContractError(409, 'session_conflict', 'Var token 已被另一页面更新，请先刷新配置后再试。');
         }
         saving = true;
-        try {
-          try { await unlink(file); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new ContractError(503, 'session_unsaved', 'Var token 移除失败，请检查数据目录权限。');
-          }
-          state = { version: 1, revision: state.revision + 1, token: '', updatedAt: null };
-          problem = ''; refreshProblem = ''; observation = ''; observationReason = '';
-          seen = ''; diskReady = false; lastMeAddress = null;
-          credentialEpoch = Math.max(1, credentialEpoch + 1);
-          resetRefreshState();
-          wake();
-          onChange?.();
-          log('行情监控：已移除 Var token');
-          return tradingView();
+        try { await unlink(file); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new ContractError(503, 'session_unsaved', 'Var token 移除失败，请检查数据目录权限。');
         } finally {
           saving = false;
         }
+        state = { version: 1, revision: state.revision + 1, token: '', updatedAt: null };
+        problem = ''; refreshProblem = ''; observation = ''; observationReason = '';
+        seen = ''; diskReady = false; lastMeAddress = null;
+        credentialEpoch = Math.max(1, credentialEpoch + 1);
+        resetRefreshState();
+        wake();
+        accountChanged();
+        log('行情监控：已移除 Var token');
+        return tradingView();
       });
       queue = operation.catch(() => undefined);
       return operation;
@@ -621,6 +679,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     async loop(context: LoopContext): Promise<void> {
       while (!context.stopped() && !stopping.signal.aborted) {
         refresh();
+        syncAccount();
         if (!diskReady || !state.token || !state.llToken || llObservation === 'rejected' || (state.llExpiresAt && Date.parse(state.llExpiresAt) <= now())) {
           await pauseLoop(context, pollMs);
           continue;

@@ -36,7 +36,7 @@ import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { createVariationalConnector } from '../live/variational.ts';
-import { createVariationalSession } from '../monitor/variational-session.ts';
+import { createVariationalSession, type VariationalAccountTarget } from '../monitor/variational-session.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
 import { createNativeSpreadDetails } from '../native-spread/details.ts';
@@ -122,6 +122,14 @@ export interface ServiceWiring {
   writable: string[];
   /** Config changes that did not apply, for the operator. */
   warnings: string[];
+}
+
+export function syncVariationalAccount(executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>, target: VariationalAccountTarget, onRemovalBlocked: () => void): void {
+  if (target.action === 'unregister') {
+    if (!executor.unregisterAccount('variational')) onRemovalBlocked();
+  } else if (target.action === 'register') {
+    executor.registerAccount({ venue: 'variational', environment: 'mainnet', accountId: target.address, accountMode: 'one-way', credentialVersion: target.credentialVersion });
+  }
 }
 
 /** Builds the connectors and the executor on an open store and brings the registered pairs in line with the config. */
@@ -399,19 +407,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();
   const storedVar = store.db.prepare('SELECT account_id, credential_version FROM accounts WHERE venue = ? AND environment = ?').get('variational', 'mainnet') as { account_id: string; credential_version: number } | undefined;
-  const syncVariationalAccount = (exec: Executor | null = executorRef) => {
-    if (!exec) return;
-    executorRef = exec;
-    const tv = variationalSession.tradingView();
-    if (!tv.configured) {
-      const removed = exec.unregisterAccount('variational');
-      if (!removed) notifierRef?.notify('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理', 'job-fault');
-      return;
-    }
-    const creds = variationalSession.tradingCredentials();
-    if (creds?.address) {
-      exec.registerAccount({ venue: 'variational', environment: 'mainnet', accountId: creds.address, accountMode: 'one-way', credentialVersion: creds.credentialVersion });
-    }
+  const notifyVarRemovalBlocked = () => {
+    notifierRef?.notify('【原生跨所】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理', 'job-fault');
   };
   const variationalSession = createVariationalSession({
     dir,
@@ -425,7 +422,9 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         if (busy) throw new ContractError(409, 'account_busy', '该 Variational 钱包有未结束任务，先完成核对再更换账号');
       }
     },
-    onChange: () => syncVariationalAccount(),
+    onChange: target => {
+      if (executorRef) syncVariationalAccount(executorRef, target, notifyVarRemovalBlocked);
+    },
     log: line => process.stderr.write(`${line}\n`),
   });
   const varConnector = createVariationalConnector({
@@ -452,7 +451,10 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...(oil ? { oil, getOilRules: () => oilRules } : {}),
       variationalConnector: varConnector,
       enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured),
-      syncVariationalAccount,
+      syncVariationalAccount: exec => {
+        syncVariationalAccount(exec, variationalSession.accountTarget(), notifyVarRemovalBlocked);
+        executorRef = exec;
+      },
     });
   }
   catch (error) { store.close(); releaseOil(); throw error; }

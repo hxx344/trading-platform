@@ -69,7 +69,7 @@ export function VariationalSessionForm({
         const { view: nextView, rotated } = parseRefreshReply(raw);
         setView(nextView); setNeedsReload(false);
         setSuccessMessage(rotated
-          ? '已续期 Var token，新会话会立即用于 Variational 报价与下单。'
+          ? '已续期 Var token。'
           : '续期接口正常，当前 token 尚未进入换发窗口，到期前后台将自动续期。');
         if (rotated) callbacks.current.onSaved();
         return;
@@ -78,14 +78,14 @@ export function VariationalSessionForm({
       if (kind === 'saving') {
         if (!data.available || !data.configured) throw new Error('保存结果未确认');
         setSuccessMessage(data.autoRefresh.configured
-          ? '已保存并启用自动续期，共用 Variational 会话的模块已同步。'
-          : '已保存 Var token，共用 Variational 会话的模块已同步。');
+          ? '已保存 Var token，已启用自动续期。'
+          : '已保存 Var token。');
         setHasToken(false);
         if (input.current) input.current.value = '';
         if (llInput.current) llInput.current.value = '';
         callbacks.current.onSaved();
       } else if (kind === 'removing') {
-        setSuccessMessage('已移除本地 Var token，并解除 Variational 共享会话绑定。');
+        setSuccessMessage('已移除本地 Var token。');
         setHasToken(false);
         if (input.current) input.current.value = '';
         if (llInput.current) llInput.current.value = '';
@@ -136,7 +136,7 @@ export function VariationalSessionForm({
   };
   const removeToken = async () => {
     if (pending.current || document.hidden || !view?.available || !endpoints.remove || needsReload) return;
-    if (!await dialog.confirm('移除后将立即删除本地凭证并取消共享 Variational 会话绑定（同时影响原油监控、DEX 价差、原生跨所及资产账本）；若有在途 Variational 任务，将转为人工处理。确认移除当前 Var token？', {
+    if (!await dialog.confirm('移除后将立即删除本地凭证并停用共享 Variational 会话（同时影响原油监控、DEX 价差、原生跨所及资产账本）；若有在途 Variational 任务，将转为人工处理。确认移除当前 Var token？', {
       title: '移除 Variational 会话',
       confirmLabel: '确认移除',
       tone: 'danger',
@@ -152,7 +152,7 @@ export function VariationalSessionForm({
     <div className="variational-session-status" aria-live="polite">
       {view && status ? <>
         <p>{view.available ? SESSION_STATUS_LABELS[status] : '当前环境无法更新会话'}</p>
-        {view.addressMasked ? <p>当前绑定钱包：<span className="mono">{view.addressMasked}</span></p> : null}
+        {view.addressMasked ? <p>会话钱包：<span className="mono">{view.addressMasked}</span></p> : null}
         {view.configured ? <p>{view.expiresAt ? `token 声明到期时间：${utc(view.expiresAt)}` : '到期时间未知'}{view.updatedAt ? `；最近保存：${utc(view.updatedAt)}` : ''}</p> : null}
         {view.configured || view.autoRefresh.configured ? <p>自动续期：{AUTO_REFRESH_LABELS[view.autoRefresh.status]}{view.autoRefresh.lastRefreshedAt ? `；最近续期：${utc(view.autoRefresh.lastRefreshedAt)}` : ''}{view.autoRefresh.expiresAt ? `；vr-ll-token 到期：${utc(view.autoRefresh.expiresAt)}` : ''}</p> : null}
         {view.error ? <p className="variational-session-warning">{view.error}</p> : null}

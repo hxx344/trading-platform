@@ -12,7 +12,7 @@ import { cmp, decimal, isMultiple, isZero, mul, sub, units } from '../decimal.ts
 import type { VariationalSession, VariationalTradingCredentials } from '../monitor/variational-session.ts';
 import { isDedicatedCommodityBase, isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf } from './native-symbols.ts';
 import {
-  VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
+  VARIATIONAL_ADDRESS_PATTERN, VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
 import { VAR_STATS_V2_URL, parseVarStats } from '../vendor/variational-stats.ts';
 import { exchange, type FetchLike } from './http.ts';
@@ -284,20 +284,25 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       return fail(mutation ? 'not-sent' : 'read-failed', 'Variational 会话未配置、已移除或已过期');
     }
     if (!creds.address) {
+      let address: string;
       try {
-        const me = await requestVariational('/me', creds.token, { fetcher, signal: anySignal([signal], timeoutMs) });
-        const rawAddr = typeof (me as { address?: unknown } | null)?.address === 'string' ? (me as { address: string }).address : null;
-        if (!rawAddr || !/^0x[0-9a-fA-F]{40}$/.test(rawAddr)) {
-          return fail(mutation ? 'not-sent' : 'read-failed', '无法确认 Variational 钱包地址');
+        const me = await requestVariational('/me', creds.token, { fetcher, signal: anySignal([signal], timeoutMs) }) as { address?: unknown } | null;
+        if (typeof me?.address !== 'string' || !VARIATIONAL_ADDRESS_PATTERN.test(me.address)) {
+          throw new Error('无法确认 Variational 钱包地址');
         }
-        session.noteAddress(creds.token, rawAddr);
-        creds = { ...creds, rawAddress: rawAddr, address: rawAddr.toLowerCase() };
+        address = me.address;
       } catch (error) {
         const err = error as { rejected?: boolean; message?: string; variational?: boolean };
         const text = err?.variational && err.message ? err.message : `Variational 身份读取失败：${describe(error)}`;
         session.report(creds.revision, err?.rejected ? 'rejected' : 'unavailable', err?.rejected ? '' : text);
-        throw new VenueError(mutation ? 'not-sent' : 'read-failed', text);
+        return fail(mutation ? 'not-sent' : 'read-failed', text);
       }
+      session.noteAddress(creds, address);
+      const current = session.tradingCredentials();
+      if (current?.revision !== creds.revision || current.address !== address.toLowerCase()) {
+        return fail(mutation ? 'not-sent' : 'read-failed', 'Variational 本地会话在核验钱包期间已变更或不可用，请重试');
+      }
+      creds = current;
     }
     if (binding && creds.address !== binding.accountId) {
       return fail(mutation ? 'not-sent' : 'read-failed', 'Variational 当前会话钱包与账户绑定不一致');

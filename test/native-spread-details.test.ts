@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { test } from 'node:test';
-import { ContractError } from '../src/contracts.ts';
+import { test, type TestContext } from 'node:test';
+import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createOkxConnector } from '../src/live/okx.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
-import { createVariationalSession } from '../src/monitor/variational-session.ts';
+import { createVariationalSession, VARIATIONAL_SESSION_FILE, writeVariationalSessionFile, type VariationalAccountTarget } from '../src/monitor/variational-session.ts';
+import { syncVariationalAccount } from '../src/service/main.ts';
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createExecutor } from '../src/executor.ts';
@@ -20,6 +22,21 @@ import * as ok from './live-fake-okx.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
 import { varStatsFixture, varStatsReceivedAt } from './fixtures/variational-stats.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+
+function usePrivateFileModeOnWindows(t: TestContext, file: string): void {
+  if (process.platform !== 'win32') return;
+  // Windows lacks POSIX group/other bits. Use the writable attribute for the valid fixture mode.
+  const stat = fs.statSync;
+  const mock = t.mock.method(fs, 'statSync', (path: fs.PathLike, options?: fs.StatOptions) => {
+    const info = Reflect.apply(stat, fs, [path, options]) as fs.Stats | fs.BigIntStats | undefined;
+    if (path === file && info?.isFile() && typeof info.mode === 'number' && (info.mode & 0o200)) {
+      (info as fs.Stats).mode &= ~0o077;
+    }
+    return info;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -243,8 +260,10 @@ test('跨所详情：OKX 盘口按 ctVal 精确换算基础币深度，缺少合
   }
 });
 
-test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定账户切换 409、移除立即注销与详情接口', async () => {
+test('HTTP 原生 Var 会话管理：登录保护、钱包锁、保存和移除提交后的登记重试', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-http-'));
+  const sessionFile = join(dir, VARIATIONAL_SESSION_FILE);
+  usePrivateFileModeOnWindows(t, sessionFile);
   let now = Date.UTC(2026, 11, 2, 7, 0, 0);
   const addrA = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const addrB = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -269,11 +288,14 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
 
   const store = openStore(join(dir, 'executor.sqlite'));
   let exRef: ReturnType<typeof createExecutor> | null = null;
+  const logs: string[] = [];
+  const fault = { register: true, unregister: false };
+  let removalBlocked = 0;
   const session = createVariationalSession({
     dir,
     fetcher: varFetch as never,
     now: () => now,
-    log: () => {},
+    log: line => logs.push(line),
     beforeSave: next => {
       if (!exRef) return;
       const row = store.db.prepare('SELECT account_key, account_id FROM accounts WHERE venue = ? AND environment = ?').get('variational', 'mainnet') as { account_key: string; account_id: string } | undefined;
@@ -282,11 +304,19 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
         if (busy) throw new ContractError(409, 'account_busy', '账户占用');
       }
     },
-    onChange: () => {
-      const creds = session.tradingCredentials();
-      if (!exRef) return;
-      if (!creds) { exRef.unregisterAccount('variational'); return; }
-      if (creds.address) exRef.registerAccount({ venue: 'variational', environment: 'mainnet', accountId: creds.address, accountMode: 'one-way', credentialVersion: creds.credentialVersion });
+    onChange: target => {
+      const executor = exRef;
+      assert.ok(executor);
+      syncVariationalAccount({
+        registerAccount(binding) {
+          if (fault.register) throw new Error(`synthetic database error ${tokenA} ${addrA}`);
+          return executor.registerAccount(binding);
+        },
+        unregisterAccount(venue) {
+          if (fault.unregister) throw new Error(`synthetic database error ${tokenA} ${addrA}`);
+          return executor.unregisterAccount(venue);
+        },
+      }, target, () => { removalBlocked++; });
     },
   });
   const { binance, aster, asterTrading } = createSimulatedVenues(() => now);
@@ -299,6 +329,12 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
   exRef = ex;
   ex.acquire();
   ex.registerAccount(bn.binding());
+  const varAccounts = () => ex.accounts().filter(account => account.venue === 'variational');
+  const retry = async () => {
+    let pauses = 0;
+    await session.loop({ stopped: () => pauses === 2, pause: async ms => { now += ms; pauses++; } });
+    assert.equal(session.tradingView().accountSync, undefined);
+  };
 
   const detailsFn = createNativeSpreadDetails({
     fetchImpl: publicFetch as never,
@@ -343,9 +379,19 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
     assert.equal((await post('/api/native-spread/var-session', {}, { 'content-type': 'application/json' })).status, 403);
     assert.equal((await post('/api/native-spread/var-session/remove', {}, { 'content-type': 'application/json' })).status, 403);
 
-    const saved = await (await post('/api/native-spread/var-session', { token: tokenA, revision: 0 })).json() as { configured: boolean; revision: number; addressMasked: string };
-    assert.equal(saved.configured, true);
-    assert.match(saved.addressMasked, /^0xaaaa.*aaaa$/i);
+    const saveResponse = await post('/api/native-spread/var-session', { token: tokenA, revision: 0 });
+    assert.equal(saveResponse.status, 200);
+    const saved = await saveResponse.json() as ReturnType<typeof session.tradingView>;
+    assert.deepEqual([saved.configured, saved.status, saved.accountSync], [true, 'ready', 'retrying']);
+    assert.match(saved.addressMasked ?? '', /^0xaaaa.*aaaa$/i);
+    assert.match(saved.error, /执行账户尚待同步/);
+    assert.equal(session.tradingCredentials()?.token, tokenA);
+    const savedFile = readFileSync(sessionFile);
+    assert.equal(JSON.parse(savedFile.toString()).token, tokenA);
+    assert.equal(varAccounts().length, 0);
+    fault.register = false;
+    await retry();
+    assert.equal(varAccounts()[0]?.credentialVersion, saved.credentialVersion);
 
     const syms = await (await fetch(`${base}/api/native-spread/symbols`, { headers: { cookie } })).json() as { symbols: string[] };
     assert.deepEqual(syms.symbols, ['BTCUSDT', 'KAITOUSDT']);
@@ -383,7 +429,10 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
 
     // Simulate active lock on addrA -> switching to addrB blocked before file overwrite
     const lockJobId = randomUUID();
-    store.db.prepare("INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, 'running', 0, 1, ?, ?, '{}')").run(lockJobId, now, now);
+    const stoppedJobId = randomUUID();
+    const insertJob = store.db.prepare("INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, ?, 1, ?, ?, '{}')");
+    insertJob.run(lockJobId, 'running', 0, now, now);
+    insertJob.run(stoppedJobId, 'stopped', 1, now, now);
     store.db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(`variational:mainnet:${addrA}:BTCUSDT`, lockJobId);
     now += 4_000;
     activeAddr = addrB;
@@ -391,18 +440,152 @@ test('HTTP 原生 Var 会话管理：未登录 401、缺请求头 403、锁定�
     assert.equal(blocked.status, 409);
     assert.equal(session.tradingCredentials()?.address, addrA);
 
-    // Clear lock -> remove succeeds and clears credentials immediately (L207)
-    store.db.prepare('DELETE FROM locks').run();
-    const removed = await (await post('/api/native-spread/var-session/remove', { revision: saved.revision })).json() as { configured: boolean; status: string };
-    assert.equal(removed.configured, false);
-    assert.equal(removed.status, 'missing');
+    assert.deepEqual(readFileSync(sessionFile), savedFile, '锁在写盘前拒绝换钱包');
+    rmSync(sessionFile);
     assert.equal(session.tradingCredentials(), null);
+    assert.equal(varAccounts().length, 1, '未结束任务继续保留账户登记和锁');
+    assert.equal(removalBlocked, 1);
+    writeFileSync(sessionFile, savedFile, { mode: 0o600 });
+    assert.equal(session.tradingCredentials()?.credentialVersion, saved.credentialVersion);
+    assert.equal(store.db.prepare('SELECT job_id FROM locks').get()?.job_id, lockJobId);
+    assert.equal(store.db.prepare('SELECT status FROM jobs WHERE id = ?').get(stoppedJobId)?.status, 'stopped');
+
+    store.db.prepare('DELETE FROM locks').run();
+    fault.unregister = true;
+    const removeResponse = await post('/api/native-spread/var-session/remove', { revision: saved.revision });
+    assert.equal(removeResponse.status, 200);
+    const removed = await removeResponse.json() as ReturnType<typeof session.tradingView>;
+    assert.deepEqual([removed.configured, removed.status, removed.accountSync], [false, 'missing', 'retrying']);
+    assert.equal(session.tradingCredentials(), null);
+    assert.equal(existsSync(sessionFile), false);
+    assert.equal(varAccounts().length, 1);
+    fault.unregister = false;
+    await retry();
+    assert.equal(varAccounts().length, 0);
+
+    const diagnostics = [...logs, JSON.stringify(saved), JSON.stringify(removed)].join('\n');
+    assert.equal(diagnostics.includes(tokenA), false);
+    assert.equal(diagnostics.includes(addrA), false);
   } finally {
     await new Promise(resolve => server.close(resolve));
     session.stop();
     ex.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Var 会话文件原样恢复后重新登记，无地址时等待核验，同值读取保持幂等', async t => {
+  for (const hasLlToken of [false, true]) {
+    for (const knownWallet of [false, true]) {
+      await t.test(`续期凭据 ${hasLlToken}，钱包已知 ${knownWallet}`, async t => {
+        const dir = mkdtempSync(join(tmpdir(), 'tp-var-restore-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const file = join(dir, VARIATIONAL_SESSION_FILE);
+        usePrivateFileModeOnWindows(t, file);
+        const now = varStatsReceivedAt;
+        const address = '0x1234567890abcdef1234567890abcdef12345678';
+        const token = fakeVariationalToken(now + 3_600_000);
+        await writeVariationalSessionFile(file, {
+          version: 1, revision: 5, token, updatedAt: new Date(now).toISOString(),
+          ...(hasLlToken ? { llToken: 'synthetic-refresh-token' } : {}),
+          ...(knownWallet ? { address } : {}),
+        });
+        const original = readFileSync(file);
+        let binding: AccountBinding | null = null;
+        const executor = {
+          registerAccount(input: unknown) {
+            binding = input as AccountBinding;
+            return { accountKey: 'var-fixture-key', credentialVersion: binding.credentialVersion };
+          },
+          unregisterAccount() { binding = null; return true; },
+        };
+        const applyTarget = (target: VariationalAccountTarget) => syncVariationalAccount(executor, target, () => assert.fail('unexpected lock'));
+        const actions: string[] = [];
+        const session = createVariationalSession({
+          dir, now: () => now, initialEpoch: 8, log: () => {},
+          fetcher: async () => assert.fail('restoring the file must not call Variational'),
+          onChange: target => { actions.push(target.action); applyTarget(target); },
+        });
+        t.after(() => session.stop());
+        applyTarget(session.accountTarget());
+        const expected = knownWallet ? { venue: 'variational', environment: 'mainnet', accountId: address, accountMode: 'one-way', credentialVersion: 8 } : null;
+        assert.deepEqual(binding, expected);
+        for (const fault of ['missing', 'invalid', 'mode'] as const) {
+          if (fault === 'missing') rmSync(file);
+          else if (fault === 'invalid') writeFileSync(file, '{invalid json');
+          else chmodSync(file, process.platform === 'win32' ? 0o444 : 0o644);
+          assert.equal(session.tradingCredentials(), null, fault);
+          assert.equal(binding, null, fault);
+          assert.equal(session.tradingView().configured, false, fault);
+
+          if (fault === 'mode') chmodSync(file, 0o600);
+          else writeFileSync(file, original, { mode: 0o600 });
+          for (let read = 0; read < 3; read++) {
+            const restored = session.tradingCredentials();
+            assert.deepEqual(restored && [restored.token, restored.address, restored.revision, restored.credentialVersion], [token, knownWallet ? address : null, 5, 8]);
+            assert.deepEqual(binding, expected, fault);
+          }
+          assert.deepEqual(actions.splice(0), ['unregister', knownWallet ? 'register' : 'wait']);
+        }
+      });
+    }
+  }
+});
+
+test('Var /me 分别保留本地登记失败、远端拒绝和核验期间移除的语义', async t => {
+  for (const fault of ['register', 'rejected', 'removed'] as const) {
+    await t.test(fault, async t => {
+      const dir = mkdtempSync(join(tmpdir(), 'tp-var-me-'));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const file = join(dir, VARIATIONAL_SESSION_FILE);
+      usePrivateFileModeOnWindows(t, file);
+      const now = varStatsReceivedAt;
+      const address = '0x1234567890abcdef1234567890abcdef12345678';
+      const token = fakeVariationalToken(now + 3_600_000);
+      await writeVariationalSessionFile(file, { version: 1, revision: 1, token, updatedAt: new Date(now).toISOString() });
+      const requests: string[] = [];
+      const fetcher = async (url: string): Promise<Response> => {
+        const path = new URL(url).pathname;
+        requests.push(path);
+        if (path === '/api/me') {
+          if (fault === 'rejected') return new Response('{}', { status: 401, headers: { 'x-omni-auth': 'r' } });
+          if (fault === 'removed') await session.remove({ revision: 1 });
+          return json({ address });
+        }
+        assert.equal(path, '/api/portfolio');
+        assert.deepEqual([session.tradingView().status, session.tradingView().accountSync], ['ready', 'retrying']);
+        return json({ balance: '101' });
+      };
+      let registrations = 0;
+      const session = createVariationalSession({
+        dir, now: () => now, fetcher, log: () => {},
+        onChange: target => {
+          if (target.action === 'register') {
+            registrations++;
+            throw new Error('synthetic registration failure');
+          }
+        },
+      });
+      t.after(() => session.stop());
+      const connector = createVariationalConnector({ session, fetcher, now: () => now });
+      const binding: AccountBinding = { venue: 'variational', environment: 'mainnet', accountId: address, accountMode: 'one-way', credentialVersion: 1 };
+      const call = { signal: new AbortController().signal };
+      if (fault === 'register') {
+        const balance = await connector.accountBalance!(binding, call);
+        assert.equal(balance.equity, '101');
+        assert.equal(session.tradingCredentials()?.address, address);
+        session.noteAddress(session.tradingCredentials()!, address);
+        assert.equal(registrations, 1, '重复确认相同钱包不提前触发重试');
+        assert.deepEqual(requests, ['/api/me', '/api/portfolio']);
+      } else {
+        await assert.rejects(connector.accountBalance!(binding, call), fault === 'removed' ? /本地会话.*不可用/ : /认证/);
+        assert.equal(session.tradingView().status, fault === 'removed' ? 'missing' : 'rejected');
+        assert.equal(session.tradingView().accountSync, undefined);
+        assert.equal(registrations, 0);
+        assert.deepEqual(requests, ['/api/me']);
+      }
+    });
   }
 });
 

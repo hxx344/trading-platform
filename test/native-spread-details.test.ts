@@ -50,7 +50,7 @@ function usePrivateFileModeOnWindows(t: TestContext, file: string): void {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-test('Var 启动从已打开文件读完后仍要核对路径是否有效', async t => {
+test('Var 启动核对读取后的文件身份，同钱包换证沿用已登记代次', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-var-start-read-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, VARIATIONAL_SESSION_FILE);
@@ -60,23 +60,34 @@ test('Var 启动从已打开文件读完后仍要核对路径是否有效', asyn
   await writeVariationalSessionFile(file, { version: 1, revision: 1, token, updatedAt: new Date(now).toISOString() });
   usePrivateFileModeOnWindows(t, file);
   const { readFileSync: read, statSync: stat } = fs;
-  let vanished = false;
+  let vanished = false, interrupted = false;
   const stats = t.mock.method(fs, 'statSync', (path: fs.PathLike, options?: fs.StatOptions) => {
     if (path === file && vanished) throw Object.assign(new Error('synthetic path replacement'), { code: 'ENOENT' });
     return Reflect.apply(stat, fs, [path, options]);
   });
   const contents = t.mock.method(fs, 'readFileSync', (path: fs.PathOrFileDescriptor, options?: unknown) => {
     const result = Reflect.apply(read, fs, [path, options]);
-    if (typeof path === 'number') vanished = true;
+    if (typeof path === 'number' && !interrupted) {
+      vanished = true;
+      interrupted = true;
+    }
     return result;
   });
   syncBuiltinESMExports();
   try {
-    const session = createVariationalSession({ dir, now: () => now, fetcher: async () => assert.fail('本地读取无需请求交易所'), log: () => {} });
+    const session = createVariationalSession({
+      dir, now: () => now, initialBinding: { address, credentialVersion: 8 },
+      fetcher: async () => assert.fail('本地读取无需请求交易所'), log: () => {},
+    });
     try {
       assert.equal(vanished, true);
       assert.equal(session.tradingCredentials(), null);
-      assert.equal(session.matchesTradingBinding(address, 1), false);
+      assert.equal(session.matchesTradingBinding(address, 8), false);
+      const replacement = fakeVariationalToken(now + 3_600_000, 'new-start', address);
+      await writeVariationalSessionFile(file, { version: 1, revision: 2, token: replacement, updatedAt: new Date(now).toISOString() });
+      vanished = false;
+      assert.equal(session.tradingCredentials()?.token, replacement);
+      assert.equal(session.matchesTradingBinding(address, 8), true);
     } finally { session.stop(); }
   } finally {
     contents.mock.restore();
@@ -568,7 +579,7 @@ test('Var 会话文件原样恢复后重新登记，无地址时等待核验，�
         const applyTarget = (target: VariationalAccountTarget) => syncVariationalAccount(executor, target, () => assert.fail('unexpected lock'));
         const actions: string[] = [];
         const session = createVariationalSession({
-          dir, now: () => now, initialEpoch: 8, log: () => {},
+          dir, now: () => now, initialBinding: { address, credentialVersion: 8 }, log: () => {},
           fetcher: async () => assert.fail('restoring the file must not call Variational'),
           onChange: target => { actions.push(target.action); applyTarget(target); },
         });

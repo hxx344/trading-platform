@@ -1560,7 +1560,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         }
         if (index === 1 && isPair(current) && hedgeChaseTimedOut(current, at)) throw new VenueError('not-sent', '对冲腿本段追价已到时限');
         if (evidence.accountsValidUntil !== undefined && at > evidence.accountsValidUntil) throw new VenueError('not-sent', '账户快照已过期，未发送委托');
-        try { for (const book of evidence.books) checkBook(book, at, budgets.sendQuoteMaxAgeMs); }
+        try {
+          for (const book of evidence.books) checkBook(book, at, budgets.sendQuoteMaxAgeMs);
+          if (index === 0 && isPair(current)) {
+            for (const leg of current.legs) {
+              const connector = venues.get(leg.venue);
+              if (connector?.matchesBinding && !connector.matchesBinding(bindingStillValid(leg))) {
+                reject('binding_changed', `${VENUE_NAMES[leg.venue]} 账户绑定暂不可用，未发送首腿委托`, 409);
+              }
+            }
+          }
+        }
         catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效'); }
       }
     };

@@ -413,7 +413,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const variationalSession = createVariationalSession({
     dir,
     fetcher: varFetch,
-    initialEpoch: storedVar?.credential_version ?? 0,
+    initialBinding: storedVar ? { address: storedVar.account_id, credentialVersion: storedVar.credential_version } : undefined,
     beforeSave: (nextAddress, willChangeBinding) => {
       if (!executorRef) return;
       const current = store.db.prepare('SELECT account_key, account_id FROM accounts WHERE venue = ? AND environment = ?').get('variational', 'mainnet') as { account_key: string; account_id: string } | undefined;

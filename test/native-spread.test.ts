@@ -380,6 +380,21 @@ test('Var 配对的最终发送在两腿行情仍有效时也会拒绝过期的�
   assert.deepEqual([h.binance.arrived.place, variational.arrived.place], [0, 0]);
 }));
 
+test('CEX 首腿最终发送时拒绝 Var 对冲账户刚失效的配对', t => variationalPairFixture(async (h, variational) => {
+  let bound = true;
+  (variational as VenueConnector).matchesBinding = () => bound;
+  const { id } = await h.ex.nativePreview(mixedPairTicket, SESSION);
+  const { job } = h.ex.confirm(confirm(id), SESSION);
+  const place = h.binance.place.bind(h.binance);
+  t.mock.method(h.binance, 'place', (...args: Parameters<typeof place>) => {
+    bound = false;
+    return place(...args);
+  });
+  await h.ex.tickJobs();
+  assert.match(h.ex.jobView(job.id).legs[0].operation?.note ?? '', /Variational 账户绑定暂不可用/);
+  assert.deepEqual([h.binance.arrived.place, variational.arrived.place], [0, 0]);
+}));
+
 for (const [field, lag, code, reason] of [
   ['sourceTime', Math.max(DEFAULT_BUDGETS.previewQuoteMaxAgeMs, DEFAULT_BUDGETS.sendQuoteMaxAgeMs) + 1, 'quote_stale', /盘口已过期/],
   ['sourceTime', quoteWindowMs + 1, 'quote_window', /两腿盘口时间相差超过/],

@@ -161,9 +161,10 @@ export type VariationalAccountTarget =
   | { action: 'wait' }
   | { action: 'register'; address: string; credentialVersion: number };
 
-export function createVariationalSession({ dir, fetcher, now = Date.now, log = line => process.stderr.write(`${line}\n`), timing = {}, initialEpoch = 0, beforeSave, onChange }: {
+export function createVariationalSession({ dir, fetcher, now = Date.now, log = line => process.stderr.write(`${line}\n`), timing = {}, initialBinding, beforeSave, onChange }: {
   dir: string; fetcher: VariationalFetcher; now?: () => number; log?: (line: string) => void; timing?: VariationalSessionTiming;
-  initialEpoch?: number; beforeSave?: (nextAddress: string | null, willChangeBinding: boolean) => void; onChange?: (target: VariationalAccountTarget) => void;
+  initialBinding?: { address: string; credentialVersion: number };
+  beforeSave?: (nextAddress: string | null, willChangeBinding: boolean) => void; onChange?: (target: VariationalAccountTarget) => void;
 }) {
   const leadMs = timing.leadMs ?? VARIATIONAL_REFRESH_LEAD_MS;
   const windowMs = timing.windowMs ?? VARIATIONAL_REFRESH_WINDOW_MS;
@@ -181,7 +182,13 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   // and whether the page's save is writing it (then it is not re-read).
   let seen = initialIdentity, diskReady = Boolean(loaded.state.token) && !loaded.problem, saving = false, refreshProblem = '';
   let changingBinding = false;
-  let credentialEpoch = diskReady ? Math.max(1, initialEpoch) : Math.max(0, initialEpoch);
+  let credentialAddress = initialBinding?.address.toLowerCase() ?? null;
+  let credentialEpoch = initialBinding?.credentialVersion ?? 0;
+  const rememberTradingAddress = (address: string | null): void => {
+    if (!address || credentialAddress === address) return;
+    credentialAddress = address;
+    credentialEpoch = Math.max(1, credentialEpoch + 1);
+  };
   let lastMeAddress: { token: string; address: string } | null = loaded.state.token && loaded.state.address ? { token: loaded.state.token, address: loaded.state.address } : null;
   // The last reader's verdict on the current revision ('' until one has been reported).
   let observation: '' | 'ready' | 'rejected' | 'unavailable' = '', observationReason = '';
@@ -247,7 +254,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
       if (wasDiskReady) accountChanged();
       return;
     }
-    const prevRaw = wasDiskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
+    const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
     const prevUsable = readTradingCredentials() !== null;
     diskReady = true;
     refreshProblem = '';
@@ -260,13 +267,12 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     const tokenChanged = next.state.token !== state.token;
     state = next.state.revision > state.revision ? next.state : { ...next.state, revision: state.revision + 1 };
     const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
-    const bindingChanged = !prevRaw || !nextRaw || prevRaw !== nextRaw;
-    if (bindingChanged) credentialEpoch = Math.max(1, credentialEpoch + 1);
+    rememberTradingAddress(nextRaw);
     problem = '';
     if (tokenChanged || observation !== 'rejected') { observation = ''; observationReason = ''; }
     resetRefreshState();
     log(`行情监控：已载入数据目录中的 Var token（版本 ${state.revision}，声明到期 ${new Date(variationalTokenExpiry(state.token)).toISOString()}${state.llToken ? '，已启用自动续期' : ''}）`);
-    if (bindingChanged || (!prevUsable && nextRaw)) accountChanged();
+    if (prevRaw !== nextRaw || (!prevUsable && nextRaw)) accountChanged();
   };
   const resolvedRawAddress = (): string | null => {
     if (!state.token) return null;
@@ -274,6 +280,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     if (lastMeAddress && lastMeAddress.token === state.token && VARIATIONAL_ADDRESS_PATTERN.test(lastMeAddress.address)) return lastMeAddress.address;
     return variationalTokenAddress(state.token);
   };
+  if (diskReady) rememberTradingAddress(resolvedRawAddress()?.toLowerCase() ?? null);
   const readTradingCredentials = (): VariationalTradingCredentials | null => {
     if (!diskReady || !state.token) return null;
     const expiry = variationalTokenExpiry(state.token);
@@ -462,7 +469,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           });
           const prevRaw = resolvedRawAddress()?.toLowerCase() ?? null;
           const nextAddress = (next.address ?? (next.token === state.token ? prevRaw : variationalTokenAddress(next.token)))?.toLowerCase() ?? null;
-          const willChangeBinding = prevRaw !== nextAddress;
+          const willChangeBinding = credentialAddress !== nextAddress;
           saving = true;
           changingBinding = willChangeBinding;
           let written: string;
@@ -485,7 +492,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
           if (next.address && next.token) lastMeAddress = { token: next.token, address: next.address };
           resetRefreshState();
           const nextRaw = resolvedRawAddress()?.toLowerCase() ?? null;
-          if (prevRaw && nextRaw && prevRaw !== nextRaw) credentialEpoch = Math.max(1, credentialEpoch + 1);
+          rememberTradingAddress(nextRaw);
           if (nextRaw && (!prevUsable || prevRaw !== nextRaw)) accountChanged();
           if (rotatedToken) {
             log(`行情监控：已自动续期 Var token（版本 ${next.revision}，声明到期 ${new Date(refreshed.expiresAt).toISOString()}）`);
@@ -556,6 +563,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
       const creds = tradingCredentials();
       if (creds?.token !== token || creds.revision !== revision || creds.address || !VARIATIONAL_ADDRESS_PATTERN.test(address)) return;
       lastMeAddress = { token, address };
+      rememberTradingAddress(address.toLowerCase());
       accountChanged();
     },
     /** The token a reader may use now (null when missing, expired or rejected) and the revision it belongs to. */
@@ -608,10 +616,9 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         const verifiedAddress = extractVariationalAddress(result, token);
         // Read the latest local binding after /me so the save guards the current account.
         refresh();
-        const prevRaw = diskReady ? (resolvedRawAddress()?.toLowerCase() ?? null) : null;
         const prevUsable = readTradingCredentials() !== null;
         const nextNorm = verifiedAddress ? verifiedAddress.toLowerCase() : null;
-        const willChangeBinding = !prevRaw || !nextNorm || prevRaw !== nextNorm;
+        const willChangeBinding = !nextNorm || credentialAddress !== nextNorm;
         beforeSave?.(nextNorm, willChangeBinding);
         // An import that landed while Variational was asked is overwritten by this explicit save, under a later revision.
         const nowIso = new Date(now()).toISOString();
@@ -633,7 +640,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         } finally { saving = false; changingBinding = false; }
         state = next; problem = ''; observation = ''; observationReason = ''; seen = written; diskReady = true; refreshProblem = '';
         lastMeAddress = verifiedAddress ? { token: token as string, address: verifiedAddress } : null;
-        if (willChangeBinding) credentialEpoch = Math.max(1, credentialEpoch + 1);
+        rememberTradingAddress(nextNorm);
         resetRefreshState();
         wake();
         if (willChangeBinding || !prevUsable || accountSync) accountChanged();
@@ -664,6 +671,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         state = { version: 1, revision: state.revision + 1, token: '', updatedAt: null };
         problem = ''; refreshProblem = ''; observation = ''; observationReason = '';
         seen = ''; diskReady = false; lastMeAddress = null;
+        credentialAddress = null;
         credentialEpoch = Math.max(1, credentialEpoch + 1);
         resetRefreshState();
         wake();

@@ -2268,3 +2268,38 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 
 - 类型检查与构建：`pnpm check`、`pnpm build:web`；后端与前端单测及双视口浏览器验收详见审查记录 [reviews/2026-12-04-dexspread-trail-and-tick-qty.md](reviews/2026-12-04-dexspread-trail-and-tick-qty.md)。
 - 浏览器验证见 [frontend.md](frontend.md) 末尾。
+
+## 59. 剥头皮实盘 3 项执行偏差修复与 Entropy Tier 3（80% 返佣）实盘拆账（v0.175.0，R3，回滚版本 v0.174.0）
+
+起因：核对 `binance:NVDAUSDT|entropy:NVDA` 线上实盘与逐笔回测差异时确认四项实盘侧问题：（1）Hyperliquid `bbo` 仅在最优价变化时推送且纯剥头皮标的未订 `l2Book`（`ENTROPY_CONFIRM_MS = 50s`），实盘按 `maxQuoteAgeSec = 10s` 直接比 `e1.at` 导致静默但健康的 Entropy 盘口被误判过旧（当日 529/529 次跳过），且检查写在 `if (position)` 之前，存在静默拦截 `reverse`/`mirror`/`flip` 平仓的风险（L084）；（2）Binance `@bookTicker` 在仅挂单量变化、买卖价未变时也调用 `onTick`，冷却/锁解除后会把旧行情窗口重新评成延迟入场；（3）`plan.ts` 的 `limitPrice()` 对 Hyperliquid 先调用四舍五入 `toPrecision(5)` 再定向取整，导致买卖限价随机向内偏移半格（约 ±0.35 bps），同路径 `order-bench.ts` 也有同样问题；（4）实盘按固定 `0.2 bps` 粗估费用，未按 Entropy Early Bird Tier 3（Preferred：`160% × 50% = 80%` 返佣，净付 `20%`）拆账记录返佣前实扣、预期返佣与净盈亏，也不区分 Growth Mode 与非 Growth Mode 10× 费率。本节定为 R3：改动实盘开平仓门禁、共享限价取整函数及费用入账口径，零 SQLite 表结构与配置键变更。
+
+### 59.1 三项执行偏差修复
+
+- **静默 `bbo` 连接段存活判定与 L084 平仓保护（[feeds.ts](../src/varlighter/feeds.ts) / [engine.ts](../src/varlighter/engine.ts) / [scalp-live.ts](../src/varlighter/scalp-live.ts)）**：
+  - `LiveStream` 新增可选 `segmentAliveAt?(t)`，`HyperliquidStream` 实现同连续连接段内的存活证明时刻（未断线且收包后为 `Math.min(t, Math.max(segment.start, lastMessageAt))`，历史分段封顶 `segment.end`，超过 `LIVE_SLACK_MS = 5s` 无消息仍 fail-closed 返回 `null`）。新增 `ENTROPY_IDLE_PING_MS = 3_000`，全连接静默达 3 秒时 `tick()`（1 秒周期，最坏 4 秒 + 往返 < 5 秒，L049）提前发 `ping`，由 `pong` 续期活连接，假死连接仍按 5 秒 fail-closed。
+  - `engine.ts` 的 `entropyQuoteAt` 附带 `streamAt = Math.max(top.at, stream.segmentAliveAt(at))`；`scalp-live.ts` 的 `evalPairSignal` 与 `gapGuardProblem` 按 `Math.max(q.at, q.streamAt ?? q.at)` 判新鲜度，仅在无持仓开新仓与反手新开前拦截超期报价。已有持仓时绝不因 `quoteStale` 静默跳过 `reverse` / `mirror` 减仓平仓；`flip` 遇 `quoteStale`（含 `beforeSend` 复核阶段）自动降级为只减仓 `close`（L084）；`trail` 退出仍由领先腿与周期驱动独立处理不受影响。
+- **Binance `bookTicker` 纯量变过滤与轻量心跳（[binance-scalp-feed.ts](../src/varlighter/binance-scalp-feed.ts) / [scalp-live.ts](../src/varlighter/scalp-live.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
+  - `handleTicker` 在 `u` 去重、延时采样及 `latestTops` / `history`（含 `bidQty`/`askQty`）刷新之后，仅当 `newSegment || !prevTop || prevTop.bid !== bid || prevTop.ask !== ask` 且 `!replayed` 时触发 `onTick`；纯挂单量变化改为触发轻量 `onHeartbeat`（`scalpTrader.onLeadHeartbeat`），不跑开平信号评估，仅在持仓已满 `maxHoldSec` 时唤醒 `kick()`（或在 `busy` 时置 `reschedule = true`）到期平仓。全部断线或退订标的时清空 `prevTop`，重连或新段首帧即使同价也触发 `onTick`。
+- **Hyperliquid 5 位有效数字严格外向取整（[plan.ts](../src/varlighter/plan.ts) / [order-bench.ts](../src/varlighter/order-bench.ts) / [live.ts](../src/varlighter/live.ts)）**：
+  - `plan.ts` 导出 `roundHyperliquidPrice(value, priceDecimals, up)`，按数量级计算允许小数位 `effectiveDecimals = Math.min(priceDecimals, Math.max(0, 4 - exp))`（整数不受 5 位有效数字截断限制），再调用 `roundTo(value, effectiveDecimals, up)` 严格向有利成交方向外向取整（买向上、卖向下，整数倍不偏移）。`limitPrice()` 对 `entropy` / `xyz` 与 `order-bench.ts` 的 `computeProbeOrder()` 均改用此函数。
+
+### 59.2 Entropy Tier 3（80% 返佣）实盘拆账与展示
+
+- **统一费率公式（[entropy-cost.ts](../src/varlighter/entropy-cost.ts)）**：导出 `ENTROPY_T3_REBATE_RATE = 0.8`（`1.6 × 0.5`）、`ENTROPY_T3_NET_FEE_FACTOR = 0.2`、`entropyExchangeFeeBps(catalogFeeBps, snap)` 与 `entropyTier3Fee(catalogFeeBps, snap)`。以 Growth Mode 目录 `0.90 bps` + HL Tier 0（`0.00045`）+ 4% 推荐折扣为例：交易所实扣 `0.864 bps/边`，T3 预期返佣 `-0.6912 bps/边`，T3 净费率 `0.1728 bps/边`（往返 `0.3456 bps`）；无快照时回退目录 `0.90 / -0.72 / 0.18 bps`；非 Growth Mode 按 10× 折算（`8.64 / -6.912 / 1.728 bps`）；目录费率未知时 fail-closed 返回 `null` 不猜成 Growth Mode，非有限折扣防御性归 0。
+- **账户隔离与子账户快照查找（[engine.ts](../src/varlighter/engine.ts)）**：`latestScalpFeeSnapshot()` 优先读取 `entropy_scalp` 自身快照；仅当显式声明了子账户所属主账户 `keys.entropy_scalp.master` 时，在首轮同步前借用 `master` 快照且强制 `referralDiscount: 0`（HL 推荐折扣不适用于子账户）；独立剥头皮钱包绝不跨账户借用主 `entropy` 账户快照。`scalpBacktest` 缺省费率同步复用 `scalpFeeOf(market)`。
+- **剥头皮实盘拆账与成本汇总（[scalp-live.ts](../src/varlighter/scalp-live.ts) / [views.ts](../src/varlighter/views.ts) / [entropy-cost.ts](../src/varlighter/entropy-cost.ts) / [tools/mcp/readonly.ts](../tools/mcp/readonly.ts)）**：
+  - `ScalpLivePosition`、`ScalpClosedTrade`、`ScalpPairSummaryRow`、`ScalpSummaryStorage` 均以可选字段补充 `grossFeesUsd`、`rebateUsd`、`netBeforeRebateUsd`、`netBeforeRebateBps` 及当日四项（`todayGrossFeesUsd` / `todayRebateUsd` / `todayNetBeforeRebateUsd` / `todayNetUsd`，随 UTC 自然日一并清零），原有 `feesUsd` / `netUsd` 保持返佣后净口径，日亏熔断继续按返佣后净盈亏判断；`open`/`close`/`flip`（含部分成交、零新腿与人工结清）及升级前旧仓/旧汇总归一化均严格保持 `grossFeesUsd - rebateUsd === feesUsd` 与 `netBeforeRebateUsd + rebateUsd === netUsd` 守恒。`onOrderSent` 同步写入精确 T3 净费率 `assumedFeeBps`。
+  - `ScalpLiveView` 新增不含地址与哈希的 `feeModel` 与候选配对 `grossFeeBps`/`rebateBps`/`feeSource`；`EntropyCostSummary`/`EntropyCostView` 新增 `tier3RebateRate`、`tier3NetFeeBps`、`tier3RoundTripBps`、`expectedTier3RebateUsd`（仅计正向 USDC 扣费，负 Maker 返佣不倒算）、`expectedTier3NetFeeUsd`、`expectedTier3NetFeeBps`。
+- **前端展示（[VarLighterScalp.tsx](../web/src/varlighter/VarLighterScalp.tsx) / [VarLighterLive.tsx](../web/src/varlighter/VarLighterLive.tsx) / [varlighter-scalp-form.ts](../web/src/varlighter/varlighter-scalp-form.ts)）**：不增表格列、零内联 `style=`，在剥头皮顶卡、风控面板 `.vl-note`、候选配对行、`byPair` 与 `trades` 单元格副行展示 T3 拆账并兼容无返佣字段的旧记录与旧服务；在「Entropy 实际成本与返佣核对」面板指标卡与分账户表中补充 T3 净费率与预期返佣。
+
+### 59.3 影响面、失败表现、回滚与不做
+
+- **影响面**：限于 DEX 价差模块（`src/varlighter/*`）、只读 MCP（`tools/mcp/readonly.ts`）与前端剥头皮/成本页签；执行面（`src/executor.ts`、`src/http.ts`、`src/service/`、`src/read-token.ts`）与 SQLite 表结构零改动。
+- **失败时**：Entropy WS 真断线/假死超过 5 秒仍 fail-closed 拦截开仓而不拦只减仓平仓；HL 费率快照缺失或失败时自动回退目录 T3 口径（`0.90 / 0.18 bps`），不阻断下单或页面读取。
+- **回滚**：`sudo bash install.sh --version v0.174.0`，无需修改配置或数据库。未改动 `scalpLiveConfig` 任何键，全部新增拆账字段均为 `scalpLiveActive` / `scalpLiveHistory` / `scalpLiveSummary` 中的可选数值字段，`v0.174.0` 读取时安全忽略且 `feesUsd`/`netUsd` 语义不变。
+- **不做**：本次不改逐笔回测仿真引擎（`src/varlighter/scalp.ts`）的信号/撮合口径；不新增 `scalpLiveConfig` 返佣等级配置项；不修改双腿实盘 `settings.global.entropyFeeBps`。
+
+### 59.4 验证与审查
+
+- `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`（确认执行面零变动并清理临时摘要文件），以及定向单测 `test/varlighter.test.ts`、`test/dex-live.test.ts`、`test/dex-order-bench.test.ts`、`test/dex-arb-adaptive.test.ts`、`test/dex-binance-scalp-feed.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-entropy-cost.test.ts`、`test/dex-scalp.test.ts`、`test/dex-scalp-stats.test.ts`、`test/dex-scalp-telemetry.test.ts`、`test/mcp-readonly.test.ts`、`test/read-redact.test.ts`、`test/architecture.test.ts`、`web/test/varlighter-scalp-form.test.mjs` 全部通过。
+- 浏览器双视口验收见 [frontend.md](frontend.md) 末尾；两轮 R3 独立只读审查记录见 [reviews/2026-12-04-dexspread-scalp-live-fixes.md](reviews/2026-12-04-dexspread-scalp-live-fixes.md)；生产待实测项登记在 [live-results.md](live-results.md)。

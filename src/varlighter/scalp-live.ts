@@ -56,6 +56,25 @@ const SCALP_MAX_ALERTS = 20;
 export type ScalpOrderRole = 'open' | 'close' | 'flip';
 type Side = 'buy' | 'sell';
 
+export interface ScalpQuote {
+  bid: number;
+  ask: number;
+  at: number;
+  /** 所属连续连接段的最新存活时刻（不早于 at）；用于静默 bbo 区分真断线与静默不变价。 */
+  streamAt?: number;
+}
+
+export interface ScalpFeeRate {
+  /** 交易所单边实扣费率（bps）。 */
+  grossFeeBps: number;
+  /** 返佣比例（0..1，如 Entropy T3 为 0.80）。 */
+  rebateRate: number;
+  /** 预期单边返佣（bps）。 */
+  rebateBps: number;
+  /** 扣减预期返佣后的单边净费率（bps）。 */
+  netFeeBps: number;
+}
+
 export interface ScalpPendingOrder {
   accountHash: string;
   purpose: ScalpOrderRole;
@@ -130,6 +149,10 @@ export interface ScalpLivePosition {
   exitQty: number;
   exitQuote: number;
   feesUsd: number;
+  /** 交易所实扣手续费（美元，返佣前）；旧版本未记录。 */
+  grossFeesUsd?: number;
+  /** 预期返佣（美元，如 Entropy T3 80%）；旧版本未记录。 */
+  rebateUsd?: number;
   estimated: boolean;
   plan: {
     notionalUsd: number;
@@ -141,6 +164,8 @@ export interface ScalpLivePosition {
     followShare: number;
     windowMs: number;
     feeBps: number;
+    grossFeeBps?: number;
+    rebateRate?: number;
     closeSlippageBps: number;
     cooldownSec: number;
     presetId: ScalpPresetId | 'custom' | null;
@@ -174,6 +199,10 @@ export interface ScalpClosedTrade {
   notionalUsd: number;
   grossUsd: number;
   feesUsd: number;
+  grossFeesUsd?: number;
+  rebateUsd?: number;
+  netBeforeRebateUsd?: number;
+  netBeforeRebateBps?: number;
   netUsd: number;
   netBps: number;
   reason: string;
@@ -188,6 +217,9 @@ export interface ScalpPairSummaryRow {
   netUsd: number;
   grossUsd: number;
   feesUsd: number;
+  grossFeesUsd?: number;
+  rebateUsd?: number;
+  netBeforeRebateUsd?: number;
 }
 
 export interface ScalpRuntimeState {
@@ -202,7 +234,19 @@ export interface ScalpRuntimeState {
 export interface ScalpSummaryStorage {
   day: number;
   dayNetUsd: number;
-  totals: { trades: number; wins: number; netUsd: number };
+  dayGrossFeesUsd?: number;
+  dayRebateUsd?: number;
+  dayNetBeforeRebateUsd?: number;
+  totals: {
+    trades: number;
+    wins: number;
+    netUsd: number;
+    grossUsd?: number;
+    feesUsd?: number;
+    grossFeesUsd?: number;
+    rebateUsd?: number;
+    netBeforeRebateUsd?: number;
+  };
   byPair: Record<string, ScalpPairSummaryRow>;
 }
 
@@ -232,9 +276,11 @@ export interface ScalpLiveDeps {
   trader(keys: LiveKeys): VenueTrader;
   venueProblem(): string | null;
   candidateOf(key: string): ScalpLiveCandidate | undefined;
-  leadQuoteAt(binanceSymbol: string, at: number): { bid: number; ask: number; at: number } | null;
-  entropyQuoteAt(leg: LegInfo, at: number): { bid: number; ask: number; at: number } | null;
+  leadQuoteAt(binanceSymbol: string, at: number): ScalpQuote | null;
+  entropyQuoteAt(leg: LegInfo, at: number): ScalpQuote | null;
   takerFeeBps(leg: LegInfo): number;
+  /** 可选：返回交易所实扣、返佣比例与净费率拆分；未提供时回退 takerFeeBps（rebateRate = 0）。 */
+  feeRate?(leg: LegInfo): ScalpFeeRate;
   account(): { at: number; snapshot: AccountSnapshot } | null;
   readAccount(signal: AbortSignal, accounts: LiveKeys): Promise<AccountSnapshot>;
   entropyExec?: () => EntropyExecStatus | null;
@@ -287,7 +333,15 @@ function priceGapBpsOf(lead: { bid: number; ask: number }, ent: { bid: number; a
 }
 
 function emptySummary(day: number): ScalpSummaryStorage {
-  return { day, dayNetUsd: 0, totals: { trades: 0, wins: 0, netUsd: 0 }, byPair: {} };
+  return {
+    day,
+    dayNetUsd: 0,
+    dayGrossFeesUsd: 0,
+    dayRebateUsd: 0,
+    dayNetBeforeRebateUsd: 0,
+    totals: { trades: 0, wins: 0, netUsd: 0, grossUsd: 0, feesUsd: 0, grossFeesUsd: 0, rebateUsd: 0, netBeforeRebateUsd: 0 },
+    byPair: {},
+  };
 }
 
 function normalizeRuntime(raw: unknown): ScalpRuntimeState {
@@ -312,31 +366,51 @@ function normalizeRuntime(raw: unknown): ScalpRuntimeState {
 
 function normalizeSummary(raw: unknown, today: number): ScalpSummaryStorage {
   if (!isObject(raw) || !isObject(raw.totals)) return emptySummary(today);
-  const day = typeof raw.day === 'number' && Number.isFinite(raw.day) ? raw.day : today;
-  const dayNetUsd = day === today && typeof raw.dayNetUsd === 'number' && Number.isFinite(raw.dayNetUsd) ? raw.dayNetUsd : 0;
-  const totalsObj = raw.totals;
-  const totals = {
-    trades: typeof totalsObj.trades === 'number' && Number.isFinite(totalsObj.trades) ? totalsObj.trades : 0,
-    wins: typeof totalsObj.wins === 'number' && Number.isFinite(totalsObj.wins) ? totalsObj.wins : 0,
-    netUsd: typeof totalsObj.netUsd === 'number' && Number.isFinite(totalsObj.netUsd) ? totalsObj.netUsd : 0,
-  };
+  const finiteNum = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const day = finiteNum(raw.day) ?? today;
+  const sameDay = day === today;
+  const dayNetUsd = sameDay ? (finiteNum(raw.dayNetUsd) ?? 0) : 0;
+  const dayGrossFeesUsd = sameDay ? (finiteNum(raw.dayGrossFeesUsd) ?? 0) : 0;
+  const dayRebateUsd = sameDay ? (finiteNum(raw.dayRebateUsd) ?? 0) : 0;
+  const dayNetBeforeRebateUsd = sameDay ? (finiteNum(raw.dayNetBeforeRebateUsd) ?? (dayNetUsd - dayRebateUsd)) : 0;
   const byPair: Record<string, ScalpPairSummaryRow> = {};
   if (isObject(raw.byPair)) {
     for (const [key, item] of Object.entries(raw.byPair)) {
       if (!isObject(item)) continue;
       if (typeof item.trades === 'number' && typeof item.wins === 'number' && typeof item.netUsd === 'number') {
+        const feesUsd = finiteNum(item.feesUsd) ?? 0;
+        const grossUsd = finiteNum(item.grossUsd) ?? item.netUsd;
+        const rebateUsd = finiteNum(item.rebateUsd) ?? 0;
         byPair[key] = {
           pairKey: key,
           trades: item.trades,
           wins: item.wins,
           netUsd: item.netUsd,
-          grossUsd: typeof item.grossUsd === 'number' ? item.grossUsd : item.netUsd,
-          feesUsd: typeof item.feesUsd === 'number' ? item.feesUsd : 0,
+          grossUsd,
+          feesUsd,
+          grossFeesUsd: finiteNum(item.grossFeesUsd) ?? feesUsd,
+          rebateUsd,
+          netBeforeRebateUsd: finiteNum(item.netBeforeRebateUsd) ?? (item.netUsd - rebateUsd),
         };
       }
     }
   }
-  return { day: today, dayNetUsd, totals, byPair };
+  const sumByPair = (pick: (row: ScalpPairSummaryRow) => number) =>
+    Object.values(byPair).reduce((sum, row) => sum + pick(row), 0);
+  const totalsObj = raw.totals;
+  const totalNetUsd = finiteNum(totalsObj.netUsd) ?? 0;
+  const totalRebateUsd = finiteNum(totalsObj.rebateUsd) ?? sumByPair(row => row.rebateUsd ?? 0);
+  const totals = {
+    trades: finiteNum(totalsObj.trades) ?? 0,
+    wins: finiteNum(totalsObj.wins) ?? 0,
+    netUsd: totalNetUsd,
+    grossUsd: finiteNum(totalsObj.grossUsd) ?? sumByPair(row => row.grossUsd),
+    feesUsd: finiteNum(totalsObj.feesUsd) ?? sumByPair(row => row.feesUsd),
+    grossFeesUsd: finiteNum(totalsObj.grossFeesUsd) ?? sumByPair(row => row.grossFeesUsd ?? row.feesUsd),
+    rebateUsd: totalRebateUsd,
+    netBeforeRebateUsd: finiteNum(totalsObj.netBeforeRebateUsd) ?? (totalNetUsd - totalRebateUsd),
+  };
+  return { day: today, dayNetUsd, dayGrossFeesUsd, dayRebateUsd, dayNetBeforeRebateUsd, totals, byPair };
 }
 
 function skipBucket(reason: string): string {
@@ -354,11 +428,15 @@ function closedTradeOf(position: ScalpLivePosition, closedAt: number, reason: st
   const matchedFraction = Math.min(1, position.exitQty / position.qty);
   const usedEntryQuote = position.entryQuote * matchedFraction;
   const grossUsd = dir * (position.exitQuote - usedEntryQuote);
+  const grossFeesUsd = position.grossFeesUsd ?? position.feesUsd;
+  const rebateUsd = position.rebateUsd ?? 0;
   const netUsd = grossUsd - position.feesUsd;
+  const netBeforeRebateUsd = grossUsd - grossFeesUsd;
   const entryPrice = position.entryQuote / position.qty;
   const exitPrice = position.exitQuote / position.exitQty;
   const notionalUsd = usedEntryQuote > 0 ? usedEntryQuote : position.plan.notionalUsd;
   const netBps = notionalUsd > 0 ? (netUsd / notionalUsd) * 10_000 : 0;
+  const netBeforeRebateBps = notionalUsd > 0 ? (netBeforeRebateUsd / notionalUsd) * 10_000 : 0;
   return {
     id: position.id,
     pairKey: position.pairKey,
@@ -374,6 +452,10 @@ function closedTradeOf(position: ScalpLivePosition, closedAt: number, reason: st
     notionalUsd,
     grossUsd,
     feesUsd: position.feesUsd,
+    grossFeesUsd,
+    rebateUsd,
+    netBeforeRebateUsd,
+    netBeforeRebateBps,
     netUsd,
     netBps,
     reason,
@@ -470,7 +552,21 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   };
   const rollSummaryDay = (time: number) => {
     const today = dayStart(time);
-    if (summary.day !== today) summary = { ...summary, day: today, dayNetUsd: 0 };
+    if (summary.day !== today) {
+      summary = { ...summary, day: today, dayNetUsd: 0, dayGrossFeesUsd: 0, dayRebateUsd: 0, dayNetBeforeRebateUsd: 0 };
+    }
+  };
+  const feeRateOf = (leg: LegInfo): ScalpFeeRate => {
+    const custom = deps.feeRate?.(leg);
+    if (custom) {
+      const gross = Number.isFinite(custom.grossFeeBps) && custom.grossFeeBps >= 0 ? custom.grossFeeBps : 0;
+      const rate = Number.isFinite(custom.rebateRate) ? Math.min(1, Math.max(0, custom.rebateRate)) : 0;
+      const rebate = gross * rate;
+      return { grossFeeBps: gross, rebateRate: rate, rebateBps: rebate, netFeeBps: gross - rebate };
+    }
+    const raw = deps.takerFeeBps(leg);
+    const net = Number.isFinite(raw) && raw >= 0 ? raw : 0;
+    return { grossFeeBps: net, rebateRate: 0, rebateBps: 0, netFeeBps: net };
   };
   const persistState = (keys: { runtime?: boolean; active?: boolean; history?: boolean; summary?: boolean }, at = now(), command?: DexCommandWrite, reference = 'scalp/runtime'): boolean => {
     const req = {
@@ -738,18 +834,32 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     active.delete(position.id);
     if (nextOpen) active.set(nextOpen.id, nextOpen);
     if (trade) {
+      const tradeGrossFees = trade.grossFeesUsd ?? trade.feesUsd;
+      const tradeRebate = trade.rebateUsd ?? 0;
+      const tradeNetBeforeRebate = trade.netBeforeRebateUsd ?? trade.netUsd;
       rollSummaryDay(confirmAt);
       summary = {
         day: summary.day,
         dayNetUsd: summary.dayNetUsd + trade.netUsd,
+        dayGrossFeesUsd: (summary.dayGrossFeesUsd ?? 0) + tradeGrossFees,
+        dayRebateUsd: (summary.dayRebateUsd ?? 0) + tradeRebate,
+        dayNetBeforeRebateUsd: (summary.dayNetBeforeRebateUsd ?? summary.dayNetUsd) + tradeNetBeforeRebate,
         totals: {
           trades: summary.totals.trades + 1,
           wins: summary.totals.wins + (trade.netUsd > 0 ? 1 : 0),
           netUsd: summary.totals.netUsd + trade.netUsd,
+          grossUsd: (summary.totals.grossUsd ?? 0) + trade.grossUsd,
+          feesUsd: (summary.totals.feesUsd ?? 0) + trade.feesUsd,
+          grossFeesUsd: (summary.totals.grossFeesUsd ?? summary.totals.feesUsd ?? 0) + tradeGrossFees,
+          rebateUsd: (summary.totals.rebateUsd ?? 0) + tradeRebate,
+          netBeforeRebateUsd: (summary.totals.netBeforeRebateUsd ?? summary.totals.netUsd) + tradeNetBeforeRebate,
         },
         byPair: { ...summary.byPair },
       };
-      const prevRow = summary.byPair[trade.pairKey] ?? { pairKey: trade.pairKey, trades: 0, wins: 0, netUsd: 0, grossUsd: 0, feesUsd: 0 };
+      const prevRow = summary.byPair[trade.pairKey] ?? {
+        pairKey: trade.pairKey, trades: 0, wins: 0, netUsd: 0, grossUsd: 0, feesUsd: 0,
+        grossFeesUsd: 0, rebateUsd: 0, netBeforeRebateUsd: 0,
+      };
       summary.byPair[trade.pairKey] = {
         pairKey: trade.pairKey,
         trades: prevRow.trades + 1,
@@ -757,6 +867,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         netUsd: prevRow.netUsd + trade.netUsd,
         grossUsd: prevRow.grossUsd + trade.grossUsd,
         feesUsd: prevRow.feesUsd + trade.feesUsd,
+        grossFeesUsd: (prevRow.grossFeesUsd ?? prevRow.feesUsd) + tradeGrossFees,
+        rebateUsd: (prevRow.rebateUsd ?? 0) + tradeRebate,
+        netBeforeRebateUsd: (prevRow.netBeforeRebateUsd ?? prevRow.netUsd) + tradeNetBeforeRebate,
       };
       history = [trade, ...history].slice(0, SCALP_HISTORY_LIMIT);
     }
@@ -810,8 +923,20 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const tol = step / 2;
     const price = outcome.avgPrice ?? pending.limit;
     const confirmAt = outcome.confirmAt ?? now();
-    const feeRate = deps.takerFeeBps(leg) / 10_000;
-    const totalFee = filled * price * feeRate;
+    const fee = feeRateOf(leg);
+    const fillNotional = filled * price;
+    const grossFee = fillNotional * (fee.grossFeeBps / 10_000);
+    const rebateFee = fillNotional * (fee.rebateBps / 10_000);
+    const netFee = grossFee - rebateFee;
+    const addFees = (target: ScalpLivePosition, addGross: number, addRebate: number) => {
+      const prevGross = target.grossFeesUsd ?? target.feesUsd;
+      const prevRebate = target.rebateUsd ?? 0;
+      const nextGross = prevGross + addGross;
+      const nextRebate = prevRebate + addRebate;
+      target.grossFeesUsd = nextGross;
+      target.rebateUsd = nextRebate;
+      target.feesUsd = nextGross - nextRebate;
+    };
     const slippageBps = filled > 0 && pending.expectedPrice > 0
       ? ((pending.side === 'buy' ? price - pending.expectedPrice : pending.expectedPrice - price) / pending.expectedPrice) * 10_000
       : null;
@@ -879,7 +1004,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         position.openedAt = confirmAt;
         position.qty = filled;
         position.entryQuote = filled * price;
-        position.feesUsd = totalFee;
+        position.grossFeesUsd = grossFee;
+        position.rebateUsd = rebateFee;
+        position.feesUsd = netFee;
         if (outcome.avgPrice === null) position.estimated = true;
         position.retryAt = 0;
         initTrailPeak(position, outcome.ackAt ?? confirmAt, pending.leadMidAtSend ?? null);
@@ -892,7 +1019,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         if (filled > tol) {
           position.exitQty += filled;
           position.exitQuote += filled * price;
-          position.feesUsd += totalFee;
+          addFees(position, grossFee, rebateFee);
           if (outcome.avgPrice === null) position.estimated = true;
         }
         const remaining = remainingOf(position);
@@ -923,7 +1050,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         pushOrder(position.orders, makeOrderRecord('flip', pending.qty, filled));
         position.exitQty += filled;
         position.exitQuote += filled * price;
-        position.feesUsd += totalFee;
+        addFees(position, grossFee, rebateFee);
         if (outcome.avgPrice === null) position.estimated = true;
         position.state = 'open';
         position.closeReason = null;
@@ -934,12 +1061,15 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       }
       const closeFill = Math.min(filled, priorRem);
       const newFill = Math.max(0, filled - closeFill);
-      const closeFee = totalFee * (closeFill / filled);
-      const newFee = totalFee - closeFee;
+      const closeShare = closeFill / filled;
+      const closeGrossFee = grossFee * closeShare;
+      const newGrossFee = grossFee - closeGrossFee;
+      const closeRebateFee = rebateFee * closeShare;
+      const newRebateFee = rebateFee - closeRebateFee;
       pushOrder(position.orders, makeOrderRecord('flip', closeFill, closeFill));
       position.exitQty += closeFill;
       position.exitQuote += closeFill * price;
-      position.feesUsd += closeFee;
+      addFees(position, closeGrossFee, closeRebateFee);
       if (outcome.avgPrice === null) position.estimated = true;
       position.closeReason = 'flip';
 
@@ -968,7 +1098,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         entryQuote: newFill * price,
         exitQty: 0,
         exitQuote: 0,
-        feesUsd: newFee,
+        feesUsd: newGrossFee - newRebateFee,
+        grossFeesUsd: newGrossFee,
+        rebateUsd: newRebateFee,
         estimated: outcome.avgPrice === null,
         plan: nextPlan,
         pending: null,
@@ -1090,7 +1222,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           positionId: position.id,
           purpose: pending.purpose,
           leg,
-          assumedFeeBps: deps.takerFeeBps(leg),
+          assumedFeeBps: feeRateOf(leg).netFeeBps,
           at: pending.sentAt,
         });
       } catch (error) {
@@ -1479,7 +1611,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   function evalPairSignal(candidate: ScalpLiveCandidate, cfg: ScalpLivePairParams, position: ScalpLivePosition | undefined, time: number): {
     kind: 'open' | 'close' | 'flip';
     side: Side;
-    entTop: { bid: number; ask: number; at: number };
+    entTop: ScalpQuote;
     moveBps: number;
     leadMid: number;
   } | null {
@@ -1488,8 +1620,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const a1 = deps.leadQuoteAt(candidate.binanceSymbol, time);
     const e1 = deps.entropyQuoteAt(candidate.entropy, time);
     if (!a1 || !e1 || !(a1.bid > 0 && a1.ask >= a1.bid && e1.bid > 0 && e1.ask >= e1.bid)) return null;
-    if (time - a1.at > maxAgeMs || time - e1.at > maxAgeMs) {
-      if (!position) skip(candidate.pairKey, '一档行情已超过有效期');
+    // 用连接段存活时刻 streamAt（未提供时回退 at）判新鲜度，避免 Hyperliquid bbo 静默不变价被误判过旧；
+    // 已有持仓时绝不因行情年龄静默拦掉风控减仓/反向平仓（L084），仅开新仓与反手新开受其约束。
+    const leadFreshAt = a1.streamAt !== undefined ? Math.max(a1.at, a1.streamAt) : a1.at;
+    const entFreshAt = e1.streamAt !== undefined ? Math.max(e1.at, e1.streamAt) : e1.at;
+    const quoteStale = time - leadFreshAt > maxAgeMs || time - entFreshAt > maxAgeMs;
+    if (!position && quoteStale) {
+      skip(candidate.pairKey, '一档行情已超过有效期');
       return null;
     }
     const gapBps = priceGapBpsOf(a1, e1);
@@ -1516,8 +1653,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       if (plan.exit === 'reverse') return { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 };
       if (plan.exit === 'mirror') return mirror ? { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 } : null;
       if (!mirror) return null;
-      // flip：若新开条件此时不允许开新仓（含实时价差超 5%），自动降级为只减仓平掉原持仓（不拦风控降险）
-      if (gapBps === null || gapBps > IDENTITY_MAX_GAP_BPS) {
+      // flip：若新开条件此时不允许开新仓（含行情超期或实时价差超 5%），自动降级为只减仓平掉原持仓（不拦风控降险）
+      if (quoteStale || gapBps === null || gapBps > IDENTITY_MAX_GAP_BPS) {
         return { kind: 'close', side, entTop: e1, moveBps, leadMid: aMid1 };
       }
       const gate = openGate(candidate, cfg, position);
@@ -1531,6 +1668,16 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (Math.abs(moveBps) < cfg.triggerBps) return null;
     if (followedBps >= cfg.triggerBps * cfg.followShare) return null;
     return { kind: 'open', side, entTop: e1, moveBps, leadMid: aMid1 };
+  }
+
+  /** Binance 仅挂单量变化、最优买卖价未变时的轻量心跳：不评估信号，仅在持仓到期时唤醒平仓。 */
+  function onLeadHeartbeat(pairKey: string, at = now()): void {
+    if (deps.stopped?.()) return;
+    const position = [...active.values()].find(pos => pos.pairKey === pairKey);
+    if (!position || isLegacyPosition(position) || position.state !== 'open' || position.pending !== null || at < position.retryAt) return;
+    if (at - position.openedAt < position.plan.maxHoldSec * 1000) return;
+    if (busy) { reschedule = true; return; }
+    kick();
   }
 
   /** 行情流领先腿一档推进热路径：完全同步筛选，确定发单才进入异步执行。 */
@@ -1607,12 +1754,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     candidate: ScalpLiveCandidate,
     cfg: ScalpLivePairParams,
     position: ScalpLivePosition | undefined,
-    signal: { kind: 'open' | 'close' | 'flip'; side: Side; entTop: { bid: number; ask: number; at: number }; moveBps: number; leadMid: number },
+    signal: { kind: 'open' | 'close' | 'flip'; side: Side; entTop: ScalpQuote; moveBps: number; leadMid: number },
     signalAt: number,
   ): Promise<void> {
     const entLeg = candidate.entropy;
     const step = stepOf(entLeg.market);
-    const feeBps = deps.takerFeeBps(entLeg);
+    const fee = feeRateOf(entLeg);
+    const feeBps = fee.netFeeBps;
     const gapGuardProblem = (): string | null => {
       const checkAt = now();
       const maxAgeMs = config.limits.maxQuoteAgeSec * 1000;
@@ -1621,7 +1769,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       if (!leadTop || !entTop || !(leadTop.bid > 0 && leadTop.ask >= leadTop.bid && entTop.bid > 0 && entTop.ask >= entTop.bid)) {
         return 'Binance 或 Entropy 实时报价暂不可用，已阻止开新仓';
       }
-      if (checkAt - leadTop.at > maxAgeMs || checkAt - entTop.at > maxAgeMs) {
+      const leadFreshAt = leadTop.streamAt !== undefined ? Math.max(leadTop.at, leadTop.streamAt) : leadTop.at;
+      const entFreshAt = entTop.streamAt !== undefined ? Math.max(entTop.at, entTop.streamAt) : entTop.at;
+      if (checkAt - leadFreshAt > maxAgeMs || checkAt - entFreshAt > maxAgeMs) {
         return 'Binance 或 Entropy 实时报价已超过新鲜度阈值，已阻止开新仓';
       }
       const gapBps = priceGapBpsOf(leadTop, entTop);
@@ -1682,6 +1832,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           followShare: cfg.followShare,
           windowMs: cfg.windowMs,
           feeBps,
+          grossFeeBps: fee.grossFeeBps,
+          rebateRate: fee.rebateRate,
           closeSlippageBps: cfg.closeSlippageBps,
           cooldownSec: cfg.cooldownSec,
           presetId: cfg.presetId,
@@ -1760,6 +1912,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         followShare: cfg.followShare,
         windowMs: cfg.windowMs,
         feeBps,
+        grossFeeBps: fee.grossFeeBps,
+        rebateRate: fee.rebateRate,
         closeSlippageBps: cfg.closeSlippageBps,
         cooldownSec: cfg.cooldownSec,
         presetId: cfg.presetId,
@@ -1970,6 +2124,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       positions: activeList(),
       trades: history.slice(0, SCALP_TRADES_SHOWN),
       todayNetUsd: summary.dayNetUsd,
+      todayGrossFeesUsd: summary.dayGrossFeesUsd ?? 0,
+      todayRebateUsd: summary.dayRebateUsd ?? 0,
+      todayNetBeforeRebateUsd: summary.dayNetBeforeRebateUsd ?? summary.dayNetUsd,
       totals: { ...summary.totals },
       byPair: Object.values(summary.byPair).sort((a, b) => Math.abs(b.netUsd) - Math.abs(a.netUsd)),
       lastSkip,
@@ -1982,6 +2139,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     tick: kick,
     drive,
     onLeadTick,
+    onLeadHeartbeat,
     config: () => config,
     active: activeList,
     positionStatus: (id: string) => active.get(id)?.state ?? (history.some(trade => trade.id === id) ? 'closed' : undefined),

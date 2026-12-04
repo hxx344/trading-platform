@@ -107,6 +107,8 @@ export interface BinanceScalpFeedOptions {
   monoNow?: () => number;
   stopSignal: AbortSignal;
   onTick?: (pairKey: string, binanceSymbol: string, top: TimedTopQuote, nowMs: number) => void;
+  /** 仅挂单量变化、最优买卖价未变时的轻量心跳回调（用于到期平仓唤醒，不触发信号判断）。 */
+  onHeartbeat?: (pairKey: string, binanceSymbol: string, top: TimedTopQuote, nowMs: number) => void;
   onTargetsChanged?: (targets: readonly ScalpTarget[]) => void;
   onLagSample?: (sample: ScalpLeadLagSample) => void;
   log?: (line: string) => void;
@@ -253,7 +255,7 @@ export function matchBinanceUsEquityCatalog(
 }
 
 export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
-  const { fetchImpl, connect, now, stopSignal, onTick, onTargetsChanged, onLagSample, log = () => {} } = options;
+  const { fetchImpl, connect, now, stopSignal, onTick, onHeartbeat, onTargetsChanged, onLagSample, log = () => {} } = options;
   const monoNow = options.monoNow ?? now;
   const exchangeInfoUrl = options.exchangeInfoUrl ?? BINANCE_FAPI_EXCHANGE_INFO;
   const wsUrl = options.wsUrl ?? BINANCE_FSTREAM_WS;
@@ -766,6 +768,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
 
       const newSegment = ensureSegmentOpen(sym, at);
+      const prevTop = latestTops.get(sym);
+      const priceChanged = newSegment || !prevTop || prevTop.bid !== bid || prevTop.ask !== ask;
       latestTops.set(sym, top);
       let points = history.get(sym);
       if (!points) { points = []; history.set(sym, points); }
@@ -777,10 +781,11 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
       const list = pairsByBinance.get(sym);
       // Quotes received before the socket was active fill history without replaying trading signals.
-      if (list && onTick && !replayed) {
+      const cb = priceChanged ? onTick : onHeartbeat;
+      if (list && cb && !replayed) {
         for (const target of list) {
           try {
-            onTick(target.pairKey, sym, top, at);
+            cb(target.pairKey, sym, top, at);
           } catch (error) {
             const msg = cleanText(error);
             lastError = `回调失败：${msg}`;

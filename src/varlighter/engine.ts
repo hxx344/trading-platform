@@ -43,7 +43,7 @@ import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUE
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
-import { createScalpTrader, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
+import { createScalpTrader, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
 import { scalpOrderTiming, scalpStats, type ScalpStatsView, type ScalpTimedOrder } from './scalp-stats.ts';
 import {
   PendingLinkHist,
@@ -73,14 +73,14 @@ import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKe
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
-import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector } from './entropy-cost.ts';
+import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   ScalpAccountSummaryView, ScalpLeadLegRef, ScalpTelemetryView, SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -556,6 +556,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (!running) return;
       const cand = scalpCandidateOf(pairKey);
       if (cand) scalpTrader?.onLeadTick(cand, nowMs);
+    },
+    onHeartbeat: (pairKey, _binanceSymbol, _top, nowMs) => {
+      if (!running) return;
+      scalpTrader?.onLeadHeartbeat(pairKey, nowMs);
     },
     onTargetsChanged: () => {
       syncHyperliquidMarkets('entropy');
@@ -1071,6 +1075,49 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     stopped: () => liveStop.signal.aborted,
     stopSignal: liveStop.signal,
   });
+  const latestScalpFeeSnapshot = () => {
+    const keys = liveKeys?.read().keys;
+    const accounts = accountSource().accounts;
+    const scalpAddr = keys?.entropy_scalp?.address ?? accounts.entropy_scalp?.address ?? null;
+    if (scalpAddr) {
+      try {
+        const snap = store.latestEntropyFeeSnapshot(entropyAccountHashOf(scalpAddr));
+        if (snap && snap.userCrossRate !== null) return snap;
+      } catch { /* 忽略无效地址 */ }
+    }
+    // 仅当 entropy_scalp 显式配置了 Hyperliquid 子账户所属主账户（master）时，首轮同步前借用主账户档位与质押折扣，
+    // 且将 referralDiscount 置 0（HL 推荐折扣不适用于子账户）；独立剥头皮钱包绝不跨账户借用主 Entropy 快照。
+    const masterAddr = keys?.entropy_scalp?.master ?? null;
+    if (masterAddr) {
+      try {
+        const snap = store.latestEntropyFeeSnapshot(entropyAccountHashOf(masterAddr));
+        if (snap && snap.userCrossRate !== null) return { ...snap, referralDiscount: 0 };
+      } catch { /* 忽略无效地址 */ }
+    }
+    return null;
+  };
+  const scalpFeeOf = (
+    market: MarketSpec,
+    snap = latestScalpFeeSnapshot(),
+  ): { rate: ScalpFeeRate; source: 'snapshot' | 'catalog' | null } => {
+    const breakdown = entropyTier3Fee(market.takerFeeBps, snap);
+    if (breakdown) {
+      return {
+        rate: {
+          grossFeeBps: breakdown.grossFeeBps,
+          rebateRate: breakdown.rebateRate,
+          rebateBps: breakdown.rebateBps,
+          netFeeBps: breakdown.netFeeBps,
+        },
+        source: breakdown.source,
+      };
+    }
+    const fallback = legFeeBps(settings.global, 'entropy', market.takerFeeBps) ?? 0;
+    return {
+      rate: { grossFeeBps: fallback, rebateRate: 0, rebateBps: 0, netFeeBps: fallback },
+      source: null,
+    };
+  };
   scalpTrader = liveKeys ? createScalpTrader({
     stopped: () => liveStop.signal.aborted,
     store,
@@ -1084,10 +1131,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     candidateOf: scalpCandidateOf,
     leadQuoteAt: (binanceSymbol, at) => binanceScalpFeed.topAt(binanceSymbol, at),
     entropyQuoteAt: (leg, at) => {
-      const top = live.get('entropy')!.stream?.topAt(leg.market.id, at) ?? null;
-      return top && top.bid > 0 && top.ask >= top.bid ? { bid: top.bid, ask: top.ask, at: top.at } : null;
+      const stream = live.get('entropy')!.stream;
+      const top = stream?.topAt(leg.market.id, at) ?? null;
+      if (!top || !(top.bid > 0 && top.ask >= top.bid)) return null;
+      const aliveAt = stream?.segmentAliveAt?.(at) ?? null;
+      const streamAt = aliveAt !== null && aliveAt >= top.at ? aliveAt : top.at;
+      return { bid: top.bid, ask: top.ask, at: top.at, streamAt };
     },
-    takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
+    takerFeeBps: leg => scalpFeeOf(leg.market).rate.netFeeBps,
+    feeRate: leg => scalpFeeOf(leg.market).rate,
     account: () => {
       const read = accountReads.get('entropy_scalp');
       return read && read.hash === accountHashOf('entropy_scalp', liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null;
@@ -1375,6 +1427,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       error: acctProblem ?? scalpRead?.error ?? null,
     };
     const entRuntime = live.get('entropy')!;
+    const scalpFeeSnap = latestScalpFeeSnapshot();
     const time = base.now;
     const candidates: ScalpCandidateView[] = [];
     for (const target of binanceScalpFeed.targets()) {
@@ -1394,7 +1447,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const entMid = entTop && entTop.bid > 0 && entTop.ask >= entTop.bid ? (entTop.bid + entTop.ask) / 2 : null;
       const priceGapBps = leadMid !== null && entMid !== null ? (Math.abs(leadMid - entMid) / Math.min(leadMid, entMid)) * 10_000 : null;
       const identity = priceGapBps !== null && priceGapBps > IDENTITY_MAX_GAP_BPS ? 'mismatch' : 'verified';
-      const feeBps = legFeeBps(settings.global, 'entropy', market.takerFeeBps);
+      const fee = scalpFeeOf(market, scalpFeeSnap);
+      const feeBps = fee.source !== null ? fee.rate.netFeeBps : legFeeBps(settings.global, 'entropy', market.takerFeeBps);
+      const grossFeeBps = fee.source !== null ? fee.rate.grossFeeBps : null;
+      const rebateBps = fee.source !== null ? fee.rate.rebateBps : null;
+      const feeSource = fee.source;
       const rec = recommendedScalpPreset(target.pairKey);
       const cfg = base.config.pairs[target.pairKey] ?? defaultScalpPairParams(target.pairKey);
       const blocker = cfg.enabled || (priceGapBps !== null && priceGapBps > IDENTITY_MAX_GAP_BPS) ? trader.pairBlocker(cand) : null;
@@ -1418,6 +1475,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         identity,
         growthMode: market.growthMode ?? null,
         feeBps,
+        grossFeeBps,
+        rebateBps,
+        feeSource,
         priceGapBps,
         quoteAsset: target.quoteAsset,
         config: cfg,
@@ -1426,6 +1486,28 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         conflict: null,
       });
     }
+    const growthCatalogFees = candidates
+      .filter(item => item.growthMode === 'enabled')
+      .map(item => entRuntime.bySymbol.get(item.symbol)?.takerFeeBps)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    const refCatalogBps = growthCatalogFees.length
+      ? [...growthCatalogFees].sort((a, b) => a - b)[Math.floor(growthCatalogFees.length / 2)]!
+      : 0.9;
+    const modelBreakdown = entropyTier3Fee(refCatalogBps, scalpFeeSnap)!;
+    const feeModel: ScalpFeeModelView = {
+      tier: 'T3',
+      label: 'Entropy T3（Preferred · 160%×50% = 80% 返佣）',
+      rebateRate: modelBreakdown.rebateRate,
+      source: modelBreakdown.source,
+      snapshotAt: scalpFeeSnap?.at ?? null,
+      userCrossRate: scalpFeeSnap?.userCrossRate ?? null,
+      referralDiscount: scalpFeeSnap?.referralDiscount ?? null,
+      stakingDiscount: scalpFeeSnap?.stakingDiscount ?? null,
+      grossFeeBps: modelBreakdown.grossFeeBps,
+      rebateBps: modelBreakdown.rebateBps,
+      netFeeBps: modelBreakdown.netFeeBps,
+      roundTripNetFeeBps: modelBreakdown.netFeeBps * 2,
+    };
     const { trades: shownTrades, positions: livePositions, ...baseRest } = base;
     const fullHistory = trader.history();
     let earliest: number | null = null;
@@ -1447,6 +1529,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ...baseRest,
       positions: livePositions.map(position => ({ ...position, orders: timed(position.orders) })),
       presets: SCALP_PRESETS,
+      feeModel,
       leadFeed: binanceScalpFeed.status(),
       keys: liveKeys!.view(),
       keysProblem: read.problem,
@@ -3310,6 +3393,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const request = scalpRequest(body, key => {
       const { entropy } = scalpPair(key);
       const market = live.get('entropy')?.bySymbol.get(entropy.symbol);
+      if (market) {
+        const fee = scalpFeeOf(market);
+        if (fee.source !== null) return fee.rate.netFeeBps;
+      }
       return legFeeBps(settings.global, 'entropy', market?.takerFeeBps ?? null);
     });
     const { entropy, lead } = scalpPair(request.symbol);

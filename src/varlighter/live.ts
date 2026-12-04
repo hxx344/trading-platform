@@ -543,7 +543,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (baseline === undefined || !Number.isFinite(baseline) || !(leadLeg.qty > 0) || leadLeg.estimated) return slip;
     const bound = hedgeBound(position.direction, leadName, leadLeg.entryQuote / leadLeg.qty, position.ratio, baseline, execSettings.hedgeEdgeBps);
     if (bound === null) return slip;
-    // 经济边界向保守一侧取整：买不高于它、卖不低于它。Entropy 的 5 位有效数字是四舍五入，可能越过边界不到半个基点：越过时再让 1 基点。
+    // 经济边界向保守一侧取整：买不高于它、卖不低于它（方向性取整后首轮即落保守侧，保留浮点边界防御兜底）。
     let [economic] = limitPrice(hedge, opposite(side), bound, 0);
     if (side === 'buy' ? economic > bound : economic < bound) [economic] = limitPrice(hedge, opposite(side), bound, 1);
     const [widest] = limitPrice(hedge, side, top, flattenSlippage(0));

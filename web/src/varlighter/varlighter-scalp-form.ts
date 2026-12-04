@@ -1,7 +1,7 @@
 // 单边剥头皮实盘页（docs/dexspread.md 第 45、49 节）不依赖 DOM 的表单与统计工具。
 // 与 src/varlighter/scalp.ts 镜像相同的预设与参数范围（页面只 import type，数值一致性由 web/test/varlighter-scalp-form.test.mjs 断言）。
 import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { ScalpCandidateView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
+import type { ScalpCandidateView, ScalpFeeModelView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 
 export const SCALP_PATH = '/api/varlighter/scalp';
 export const SCALP_TELEMETRY_PATH = '/api/varlighter/scalp/telemetry';
@@ -568,4 +568,55 @@ export function scalpTelemetryCoverageNote(
     return `全量记录始于 ${formatTime(view.telemetrySince)}（更早仅含升级前保留样本）`;
   }
   return `记录始于 ${formatTime(view.telemetrySince)}`;
+}
+
+/** 格式化剥头皮费率基点（最多保留 4 位有效小数并去掉尾零，如 0.1728 / 0.864 / 0.9）。 */
+export function formatScalpFeeBps(value: number | null | undefined, maxDecimals = 4): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  const fixed = value.toFixed(maxDecimals).replace(/\.?0+$/, '');
+  return fixed === '-0' ? '0' : fixed;
+}
+
+/** 候选配对行里的费率文案：有 T3 拆分时展示净费率与实扣费率，旧版服务回退单边费率。 */
+export function formatScalpCandidateFee(
+  cand: Pick<ScalpCandidateView, 'feeBps' | 'grossFeeBps' | 'rebateBps' | 'feeSource'>,
+): string {
+  if (typeof cand.feeBps !== 'number' || !Number.isFinite(cand.feeBps)) return '费率未知';
+  if (typeof cand.grossFeeBps === 'number' && Number.isFinite(cand.grossFeeBps) && typeof cand.rebateBps === 'number' && cand.rebateBps > 0) {
+    return `T3 净 ${formatScalpFeeBps(cand.feeBps)} bps（实扣 ${formatScalpFeeBps(cand.grossFeeBps)}）`;
+  }
+  return `单边 ${formatScalpFeeBps(cand.feeBps)} bps`;
+}
+
+/** 顶部风控限额面板下的返佣口径说明；旧版服务无 feeModel 时返回 null。 */
+export function formatScalpFeeModelNote(
+  feeModel: ScalpFeeModelView | null | undefined,
+  formatTime: (ms: number) => string,
+): string | null {
+  if (!feeModel) return null;
+  const source = feeModel.source === 'snapshot'
+    ? (feeModel.snapshotAt ? `HL 费率快照 ${formatTime(feeModel.snapshotAt)}` : 'HL 费率快照')
+    : '目录费率回退（尚无 HL 费率快照）';
+  const discounts: string[] = [];
+  if (typeof feeModel.referralDiscount === 'number' && feeModel.referralDiscount > 0) {
+    discounts.push(`推荐折扣 ${(feeModel.referralDiscount * 100).toFixed(1).replace(/\.0$/, '')}%`);
+  }
+  if (typeof feeModel.stakingDiscount === 'number' && feeModel.stakingDiscount > 0) {
+    discounts.push(`质押折扣 ${(feeModel.stakingDiscount * 100).toFixed(1).replace(/\.0$/, '')}%`);
+  }
+  const discText = discounts.length ? `，含 ${discounts.join('、')}` : '';
+  return `当前返佣口径：${feeModel.label} · 实扣 ${formatScalpFeeBps(feeModel.grossFeeBps)} bps − 返佣 ${formatScalpFeeBps(feeModel.rebateBps)} bps = 单边净 ${formatScalpFeeBps(feeModel.netFeeBps)} bps（往返 ${formatScalpFeeBps(feeModel.roundTripNetFeeBps)} bps · ${source}${discText}）`;
+}
+
+/** 顶部当日盈亏指标卡脚注：有当日预期返佣时展开返佣前净盈亏与 T3 返佣。 */
+export function formatScalpTodayFoot(
+  view: Pick<ScalpLiveView, 'todayNetBeforeRebateUsd' | 'todayRebateUsd' | 'config' | 'skipStats'>,
+  fmtUsd: (value: number, digits?: number) => string,
+  fmtSignedUsd: (value: number, digits?: number) => string,
+): string {
+  const base = `日亏上限 ${fmtUsd(view.config.limits.dailyLossUsd, 0)} · 今日跳过 ${view.skipStats.total} 次`;
+  if (typeof view.todayRebateUsd === 'number' && view.todayRebateUsd > 0 && typeof view.todayNetBeforeRebateUsd === 'number' && Number.isFinite(view.todayNetBeforeRebateUsd)) {
+    return `返前 ${fmtSignedUsd(view.todayNetBeforeRebateUsd, 2)} · T3 返 +${fmtUsd(view.todayRebateUsd, 2)} · ${base}`;
+  }
+  return base;
 }

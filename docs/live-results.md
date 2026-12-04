@@ -397,3 +397,9 @@
 
 - **长周期查询耗时与库体积**：线上持续运行 7–14 天后，实测 `GET /api/varlighter/scalp/telemetry?hours=168` 与 `hours=336` 在主线程的响应耗时，核实 `scalp_orders` 与双分辨率 `scalp_link_hist` 在 `varlighter.sqlite` 中的磁盘增长是否在预期内（满载约 12–17 MB）且不影响发单 `prepMs` P90。
 - **升级首日回填与覆盖提示**：核实从 `v0.171.1` 升级后首次打开 `#/varlighter/scalp` 时，历史成交与零成交开仓单已幂等回填进 `scalp_orders`、切换 `7 天 / 14 天` 时诚实显示「全量记录始于 …」与顶卡「（部分覆盖）」、以及新下单后 15 秒轮询与活动指纹刷新及时呈现。
+
+### v0.175.0 新增待实测（剥头皮实盘 3 项执行偏差修复与 Entropy T3 返佣拆账，[dexspread.md](dexspread.md) 第 59 节）
+
+- **静默 `bbo` 跳过率与 3s 提前保活**：升级后观察 `binance:NVDAUSDT|entropy:NVDA` 的 `skipStats.byReason['行情不可用']` 是否从升级前高占比（529/529）显著回落，以及 `HyperliquidStream` 的 3s 静默提前 `ping` 在低波动夜间时段是否维持连续连接段而不触发 Hyperliquid 限流或假死漏判。
+- **纯量变过滤与 5 位有效数字外向限价**：核实 Binance `@bookTicker` 纯挂单量变化不再引起冷却解除后的延迟追单、到期平仓由 `onHeartbeat` 正常唤醒，以及 Hyperliquid 委托 `limit_px` 严格外向取整后的 IOC 成交率变化。
+- **Entropy T3 返佣实领对账**：在下一期双周 HYPE 返佣发放后，用 `#/varlighter/ready`「Entropy 实际成本与返佣核对」面板将实领 HYPE 折算返佣率与 `expectedTier3RebateUsd`（80% 返佣 / `0.1728 bps` 单边净费率）逐笔核对，确认子账户实际是否享有相同 T3 返佣比例及推荐折扣归零口径。

@@ -853,3 +853,79 @@ test('缺少有效确认会超时，连续订阅拒绝逐次延长同槽位退�
   advance(1_000);
   assert.equal(sockets.length, 4, '订阅确认后恢复到初始退避');
 });
+
+test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照常更新 latestTops、history 与到达延时', async () => {
+  let clock = 1_700_000_000_000;
+  let mono = 10_000;
+  const sockets: FakeSocket[] = [];
+  const ticks: { bid: number; ask: number; at: number }[] = [];
+  const heartbeats: { bid: number; ask: number; at: number }[] = [];
+
+  const feed = createBinanceScalpFeed({
+    fetchImpl: async () => Response.json({
+      symbols: [{ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' }],
+    }),
+    connect: url => { const s = new FakeSocket(url); sockets.push(s); return s; },
+    connections: 1,
+    now: () => clock,
+    monoNow: () => mono,
+    stopSignal: new AbortController().signal,
+    onTick: (_pair, _sym, top) => { ticks.push({ bid: top.bid, ask: top.ask, at: top.at }); },
+    onHeartbeat: (_pair, _sym, top) => { heartbeats.push({ bid: top.bid, ask: top.ask, at: top.at }); },
+  });
+
+  try {
+    feed.setEntropyMarkets([mkMarket('NVDA', 1)]);
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    feed.start();
+    await settle();
+    sockets[0]!.open();
+
+    // 首帧（无 prevTop）触发 onTick
+    sockets[0]!.push({ e: 'bookTicker', u: 100, s: 'NVDAUSDT', b: '145.00', B: '10', a: '145.02', A: '12', T: clock - 8, E: clock - 4 });
+    assert.equal(ticks.length, 1);
+    assert.equal(heartbeats.length, 0);
+
+    // 仅挂单量变化（bid/ask 完全不变）：不触发 onTick，触发 onHeartbeat，且刷新 latestTops/history 与 lag
+    clock += 5_000;
+    mono += 5_000;
+    sockets[0]!.push({ e: 'bookTicker', u: 101, s: 'NVDAUSDT', b: '145.00', B: '25', a: '145.02', A: '8', T: clock - 6, E: clock - 2 });
+    assert.equal(ticks.length, 1, '纯挂单量变化不触发信号回调 onTick');
+    assert.equal(heartbeats.length, 1, '纯挂单量变化触发轻量心跳 onHeartbeat');
+    assert.equal(feed.top('NVDAUSDT', clock)?.at, clock, 'latestTops.at 照常刷新');
+    assert.equal(feed.topAt('NVDAUSDT', clock)?.at, clock, 'history 照常保鲜');
+    assert.equal(feed.status().lag.rawMs.n, 2, '到达延时照常采样');
+
+    // 买一或卖一价格变化：再次触发 onTick
+    clock += 200;
+    mono += 200;
+    sockets[0]!.push({ e: 'bookTicker', u: 102, s: 'NVDAUSDT', b: '145.01', B: '25', a: '145.02', A: '8', T: clock - 5, E: clock - 1 });
+    assert.equal(ticks.length, 2);
+    assert.equal(heartbeats.length, 1);
+    assert.equal(ticks[1]!.bid, 145.01);
+
+    // 全部断线重连后 prevTop 清空：即使重连首帧与断线前同价，也必须触发 onTick 而非被误判为无价变
+    sockets[0]!.onclose?.({});
+    clock += 2_000;
+    mono += 2_000;
+    feed.tick();
+    assert.equal(sockets.length, 2);
+    sockets[1]!.open();
+    sockets[1]!.push({ e: 'bookTicker', u: 103, s: 'NVDAUSDT', b: '145.01', B: '30', a: '145.02', A: '9', T: clock - 4, E: clock - 1 });
+    assert.equal(ticks.length, 3, '断线重连后同价首帧必须触发 onTick');
+    assert.equal(heartbeats.length, 1);
+
+    // 停订并重新订阅同一标的时 prevTop 同样清空：首帧即使同价也触发 onTick
+    feed.setActivePairs([]);
+    clock += 1_000;
+    mono += 1_000;
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    assert.equal(sockets.length, 3);
+    sockets[2]!.open();
+    sockets[2]!.push({ e: 'bookTicker', u: 1, s: 'NVDAUSDT', b: '145.01', B: '35', a: '145.02', A: '10', T: clock - 4, E: clock - 1 });
+    assert.equal(ticks.length, 4, '退订重订后同价首帧必须触发 onTick');
+    assert.equal(heartbeats.length, 1);
+  } finally {
+    feed.close();
+  }
+});

@@ -18,7 +18,7 @@ import {
 } from './varlighter-form.ts';
 import {
   DEFAULT_SCALP_TELEMETRY_HOURS, SCALP_EXIT_SHORT, SCALP_LIVE_LIMIT_RANGES, SCALP_LIVE_PAIR_RANGES, SCALP_LIVE_STATE_LABELS, SCALP_PATH, SCALP_PRESET_MAP, SCALP_PRESETS, SCALP_TELEMETRY_RANGES,
-  activePositionRemaining, applyPresetToPairForm, detectMatchingPresetId, findDuplicateEntropyContracts, formatScalpTelemetryLink, formatScalpTelemetrySummary, mergeServerIntoDraft, orphanScalpPairs, parseScalpConfigForm, parseScalpTelemetryView,
+  activePositionRemaining, applyPresetToPairForm, detectMatchingPresetId, findDuplicateEntropyContracts, formatScalpCandidateFee, formatScalpFeeModelNote, formatScalpTelemetryLink, formatScalpTelemetrySummary, formatScalpTodayFoot, mergeServerIntoDraft, orphanScalpPairs, parseScalpConfigForm, parseScalpTelemetryView,
   sameScalpConfigForm, scalpConfigToForm, scalpEnableConfirmText, scalpLeadFeedFoot, scalpLinkLatency, scalpReasonLabel, scalpTelemetryCoverageNote, scalpTelemetryRangeLabel, scalpTelemetryUrl, summarizeOrderLatency,
   type ScalpConfigForm, type ScalpDraftState, type ScalpLimitsForm, type ScalpPairForm, type ScalpTelemetryHours,
 } from './varlighter-scalp-form.ts';
@@ -340,10 +340,10 @@ export function VarLighterScalp({
         foot={`${scalpLeadFeedFoot(data.leadFeed)} · HL ${wsCooldown ? 'WS 冷却 REST' : data.entropyExec?.connected ? 'WS 就绪' : 'REST'} · 上限 ${usd(data.config.limits.maxNotionalUsd, 0)}`}
       />
       <Metric
-        label="当日剥头皮净盈亏"
+        label={data.feeModel ? '当日剥头皮净盈亏（含 T3 返佣）' : '当日剥头皮净盈亏'}
         value={signedUsd(data.todayNetUsd)}
         tone={tone(data.todayNetUsd)}
-        foot={`日亏上限 ${usd(data.config.limits.dailyLossUsd, 0)} · 今日跳过 ${data.skipStats.total} 次`}
+        foot={formatScalpTodayFoot(data, usd, signedUsd)}
       />
       <Metric
         label="累计绩效与下单延时"
@@ -392,6 +392,9 @@ export function VarLighterScalp({
       {!parsed?.ok && parsed ? <Callout tone="warning" role="status">{parsed.error}</Callout> : null}
       {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
       {opWrite.message ? <Callout tone={opWrite.message.tone}>{opWrite.message.text}</Callout> : null}
+      {data.feeModel ? (
+        <p className="vl-note">{formatScalpFeeModelNote(data.feeModel, stampText)}</p>
+      ) : null}
       {data.lastSkip ? (
         <p className="vl-note">最近跳过开仓（{stampText(data.lastSkip.at)} · {data.lastSkip.pairKey}）：{data.lastSkip.reason}</p>
       ) : null}
@@ -506,7 +509,7 @@ export function VarLighterScalp({
                     </td>
                     <td>
                       <Badge tone={cand.growthMode === 'disabled' ? 'warn' : cand.growthMode === 'enabled' ? 'ok' : ''}>{cand.growthMode === 'enabled' ? 'growthMode' : cand.growthMode === 'disabled' ? '非 growth 10×' : 'growth 未知'}</Badge>
-                      <small>{cand.feeBps === null ? '费率未知' : `单边 ${cand.feeBps} bps`} · {IDENTITY_LABELS[cand.identity]}{cand.priceGapBps !== null ? ` · 价差 ${cand.priceGapBps.toFixed(0)}bp` : ''}</small>
+                      <small>{formatScalpCandidateFee(cand)} · {IDENTITY_LABELS[cand.identity]}{cand.priceGapBps !== null ? ` · 价差 ${cand.priceGapBps.toFixed(0)}bp` : ''}</small>
                     </td>
                     <td>
                       {dupConflict ? (
@@ -683,8 +686,14 @@ export function VarLighterScalp({
                     <td className="num">{row.trades}</td>
                     <td className="num">{row.trades ? `${(row.wins / row.trades * 100).toFixed(0)}%` : '—'}</td>
                     <td className="num">{signedUsd(row.grossUsd)}</td>
-                    <td className="num">{usd(row.feesUsd, 2)}</td>
-                    <td className={`num vl-${tone(row.netUsd) || 'dim'}`}>{signedUsd(row.netUsd)}</td>
+                    <td className="num">
+                      {usd(row.feesUsd, 2)}
+                      {typeof row.rebateUsd === 'number' && row.rebateUsd > 0 ? <small>实扣 {usd(row.grossFeesUsd ?? row.feesUsd, 2)} · 返 {usd(row.rebateUsd, 2)}</small> : null}
+                    </td>
+                    <td className={`num vl-${tone(row.netUsd) || 'dim'}`}>
+                      {signedUsd(row.netUsd)}
+                      {typeof row.rebateUsd === 'number' && row.rebateUsd > 0 && typeof row.netBeforeRebateUsd === 'number' ? <small>返前 {signedUsd(row.netBeforeRebateUsd, 2)}</small> : null}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -730,7 +739,15 @@ export function VarLighterScalp({
                   <td className="num">{price(trade.entryPrice)} / {price(trade.exitPrice)}</td>
                   <td className="num">{holdText(trade.closedAt - trade.openedAt)}</td>
                   <td><Badge tone={trade.reason === 'flip' ? 'info' : ''}>{scalpReasonLabel(trade.reason)}</Badge></td>
-                  <td className={`num vl-${tone(trade.netUsd) || 'dim'}`}>{signedUsd(trade.netUsd)}<small>{bps(trade.netBps)} bps</small></td>
+                  <td className={`num vl-${tone(trade.netUsd) || 'dim'}`}>
+                    {signedUsd(trade.netUsd)}
+                    <small>
+                      {bps(trade.netBps)} bps
+                      {typeof trade.rebateUsd === 'number' && trade.rebateUsd > 0 && typeof trade.netBeforeRebateUsd === 'number'
+                        ? ` · 返前 ${signedUsd(trade.netBeforeRebateUsd, 2)} · 返 +${usd(trade.rebateUsd, 3)}`
+                        : ''}
+                    </small>
+                  </td>
                 </tr>
               ))}
             </tbody>

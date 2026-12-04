@@ -375,11 +375,19 @@ export interface EntropyCostSummary {
   notionalUsd: number; usdcNotionalUsd: number; usdcFeeUsd: number; builderFeeUsd: number; nonUsdcFeeCount: number;
   actualFeeBps: number | null; actualRoundTripBps: number | null;
   assumedFeeUsd: number; rebateGapUsd: number;
+  /** 按 Entropy Tier 3（160%×50% = 80%）口径估算的预期返佣（仅统计正向 USDC 扣费）。 */
+  expectedTier3RebateUsd?: number;
+  /** 扣减预期 T3 返佣后的 USDC 净手续费（美元）。 */
+  expectedTier3NetFeeUsd?: number;
+  /** 扣减预期 T3 返佣后的单边净费率（bps，按 USDC 计费成交额加权）。 */
+  expectedTier3NetFeeBps?: number | null;
   weightedHypePriceUsd: number | null; hypeCoveredNotionalRatio: number | null;
 }
 export interface EntropyCostAccountSummary {
   configured: boolean;
   estimatedExchangeFeeBps: number | null;
+  tier3NetFeeBps?: number | null;
+  tier3RoundTripBps?: number | null;
   snapshot: EntropyFeeSnapshotView | null;
   sync: { lastSyncAt: number | null; lastOkAt: number | null; incomplete: boolean; error: string | null };
   summary: EntropyCostSummary;
@@ -389,6 +397,10 @@ export interface EntropyCostView {
   account?: EntropyCostAccountFilter;
   accounts?: { entropy: boolean; entropy_scalp: boolean };
   assumedFeeBps: number | null; assumedRoundTripBps: number | null; catalogFeeBps: number | null; estimatedExchangeFeeBps: number | null;
+  /** Entropy Tier 3（Preferred）预期返佣比例（0.80 = 160% × 50%）。 */
+  tier3RebateRate?: number;
+  tier3NetFeeBps?: number | null;
+  tier3RoundTripBps?: number | null;
   snapshot: EntropyFeeSnapshotView | null;
   sync: { lastSyncAt: number | null; lastOkAt: number | null; incomplete: boolean; error: string | null };
   summary: EntropyCostSummary;
@@ -901,6 +913,12 @@ export interface ScalpCandidateView {
   identity: Identity;
   growthMode: string | null;
   feeBps: number | null;
+  /** 交易所单边实扣费率（bps，按 HL userFees 快照或目录费率折算）。 */
+  grossFeeBps?: number | null;
+  /** 预期 T3 单边返佣（bps）。 */
+  rebateBps?: number | null;
+  /** 剥头皮费率来源：snapshot（最新 HL userFees 快照）或 catalog（无快照时回退目录费率）。 */
+  feeSource?: 'snapshot' | 'catalog' | null;
   priceGapBps: number | null;
   quoteAsset: string | null;
   config: ScalpLivePairParams;
@@ -929,6 +947,22 @@ export interface ScalpLiveEventView {
   message: string;
 }
 
+export interface ScalpFeeModelView {
+  tier: 'T3';
+  label: string;
+  rebateRate: number;
+  source: 'snapshot' | 'catalog';
+  snapshotAt: number | null;
+  userCrossRate: number | null;
+  referralDiscount: number | null;
+  stakingDiscount: number | null;
+  /** Growth Mode 标准合约的单边实扣 / 返佣 / 净费率与往返净费率（bps）。 */
+  grossFeeBps: number;
+  rebateBps: number;
+  netFeeBps: number;
+  roundTripNetFeeBps: number;
+}
+
 export interface ScalpLiveView {
   now: number;
   config: ScalpLiveConfig;
@@ -946,7 +980,20 @@ export interface ScalpLiveView {
    */
   stats: ScalpStatsView & { at: number };
   todayNetUsd: number;
-  totals: { trades: number; wins: number; netUsd: number };
+  todayGrossFeesUsd?: number;
+  todayRebateUsd?: number;
+  todayNetBeforeRebateUsd?: number;
+  totals: {
+    trades: number;
+    wins: number;
+    netUsd: number;
+    grossUsd?: number;
+    feesUsd?: number;
+    grossFeesUsd?: number;
+    rebateUsd?: number;
+    netBeforeRebateUsd?: number;
+  };
+  feeModel?: ScalpFeeModelView;
   byPair: ScalpPairSummaryRow[];
   lastSkip: { at: number; pairKey: string; reason: string } | null;
   skipStats: ScalpSkipStats;

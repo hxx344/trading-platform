@@ -27,8 +27,12 @@ import {
   applyPresetToPairForm,
   detectMatchingPresetId,
   findDuplicateEntropyContracts,
+  formatScalpCandidateFee,
+  formatScalpFeeBps,
+  formatScalpFeeModelNote,
   formatScalpTelemetryLink,
   formatScalpTelemetrySummary,
+  formatScalpTodayFoot,
   mergeServerIntoDraft,
   orphanScalpPairs,
   parseScalpConfigForm,
@@ -395,4 +399,47 @@ test('时间范围遥测：URL/标签、前后端常量一致、摘要截断文�
   assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: null }, fmt), '记录始于 T1600000');
   assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: 1_000_000 + 700_000 }, fmt), '记录始于 T1600000');
   assert.equal(scalpTelemetryCoverageNote({ from: 1_000_000, telemetrySince: 1_000_000 + 600_000, earliestOrderAt: 1_000_000 + 100_000 }, fmt), '全量记录始于 T1600000（更早仅含升级前保留样本）');
+});
+
+test('T3 返佣口径展示：费率格式化、候选拆分、口径说明与旧版服务回退', () => {
+  assert.equal(formatScalpFeeBps(0.1728), '0.1728');
+  assert.equal(formatScalpFeeBps(0.864), '0.864');
+  assert.equal(formatScalpFeeBps(0.9), '0.9');
+  assert.equal(formatScalpFeeBps(null), '—');
+
+  assert.equal(
+    formatScalpCandidateFee({ feeBps: 0.1728, grossFeeBps: 0.864, rebateBps: 0.6912, feeSource: 'snapshot' }),
+    'T3 净 0.1728 bps（实扣 0.864）',
+  );
+  assert.equal(formatScalpCandidateFee({ feeBps: 0.2 }), '单边 0.2 bps');
+  assert.equal(formatScalpCandidateFee({ feeBps: null }), '费率未知');
+
+  assert.equal(formatScalpFeeModelNote(undefined, () => '12:00'), null);
+  const note = formatScalpFeeModelNote({
+    tier: 'T3',
+    label: 'Entropy T3（Preferred · 160%×50% = 80% 返佣）',
+    rebateRate: 0.8,
+    source: 'snapshot',
+    snapshotAt: 123,
+    userCrossRate: 0.00045,
+    referralDiscount: 0.04,
+    stakingDiscount: 0,
+    grossFeeBps: 0.864,
+    rebateBps: 0.6912,
+    netFeeBps: 0.1728,
+    roundTripNetFeeBps: 0.3456,
+  }, () => '12:00');
+  assert.ok(note?.includes('实扣 0.864 bps − 返佣 0.6912 bps = 单边净 0.1728 bps（往返 0.3456 bps'));
+  assert.ok(note?.includes('HL 费率快照 12:00，含 推荐折扣 4%'));
+
+  const fmtUsd = (v, d = 2) => `$${v.toFixed(d)}`;
+  const fmtSigned = (v, d = 2) => `${v >= 0 ? '+' : '-'}$${Math.abs(v).toFixed(d)}`;
+  assert.equal(
+    formatScalpTodayFoot({ todayNetBeforeRebateUsd: -0.5, todayRebateUsd: 0.69, config: { limits: { dailyLossUsd: 20 } }, skipStats: { total: 3 } }, fmtUsd, fmtSigned),
+    '返前 -$0.50 · T3 返 +$0.69 · 日亏上限 $20 · 今日跳过 3 次',
+  );
+  assert.equal(
+    formatScalpTodayFoot({ config: { limits: { dailyLossUsd: 20 } }, skipStats: { total: 0 } }, fmtUsd, fmtSigned),
+    '日亏上限 $20 · 今日跳过 0 次',
+  );
 });

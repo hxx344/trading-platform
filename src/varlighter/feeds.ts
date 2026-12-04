@@ -264,6 +264,8 @@ export interface LiveStream {
   topAt(marketId: number, t: number): TopPoint | null;
   /** t 时刻所用一档的买卖价最近变化时刻；同价确认不算变化。没有实现时调用方退回 topAt 的确认时刻。 */
   topChangedAt?(marketId: number, t: number): number | null;
+  /** t 时刻所在连续连接区间的存活证明时刻（同连接段内最新收包或段结束时刻，不晚于 t）；用于区分静默但健康的 bbo 与真断线。 */
+  segmentAliveAt?(t: number): number | null;
   /** 要订阅完整盘口的市场：编号 → 订阅用的代码（Lighter 不用，Entropy 是 io: 代码）；新加的立即订阅，去掉的退订。 */
   setDepthMarkets(markets: ReadonlyMap<number, string>): void;
   /** 同一订阅内已确认的盘口；推送判断可短暂复用该盘口的冲击。失效、断线或过期为 null。 */
@@ -787,6 +789,8 @@ export const ENTROPY_CONFIRM_MS = 50_000;
 /** 每分钟最多发这么多次确认查询（l2Book 权重 2，IP 每分钟 1200 权重，留足余量给目录）。 */
 const ENTROPY_CONFIRM_PER_MIN = 60;
 const ENTROPY_PING_MS = 15_000;
+/** 全连接静默达到该时长时提前发一次 ping：1 秒定时器最坏晚 1 秒触发，加往返仍低于 LIVE_SLACK_MS（5 秒），活连接由 pong 续期，假死连接按 5 秒 fail-closed。 */
+export const ENTROPY_IDLE_PING_MS = 3_000;
 /** Hyperliquid 空闲连接 60 秒断开；每 15 秒 ping 一次，45 秒没有任何消息就重连。 */
 const ENTROPY_SILENCE_MS = 45_000;
 /** l2Book 推送的一档与上一条相同时，至少隔这么久才再记一条（作为确认），免得每个区块都记。 */
@@ -913,6 +917,13 @@ export class HyperliquidStream implements LiveStream {
     const segment = this.segmentAt(t);
     return segment ? Math.max(segment.start, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start) : null;
   }
+  /** t 时刻所在连续连接区间的存活证明时刻（未断线且已收包时的 lastMessageAt，历史分段为 segment.end，不晚于 t）；不在连续区间返回 null。 */
+  segmentAliveAt(t: number): number | null {
+    const segment = this.segmentAt(t);
+    if (!segment) return null;
+    const alive = segment.end ?? (this.state.lastMessageAt ?? segment.start);
+    return Math.min(t, Math.max(segment.start, alive));
+  }
   depth(marketId: number): DepthSnapshot | null {
     const coin = this.depthCoins.get(marketId), snapshot = coin && this.books.get(coin)?.snapshot;
     if (!snapshot || !this.state.connected || this.now() - snapshot.at > DEPTH_MAX_GAP_MS) return null;
@@ -944,7 +955,10 @@ export class HyperliquidStream implements LiveStream {
     if (this.state.connected && this.state.lastMessageAt !== null && now - this.state.lastMessageAt > ENTROPY_SILENCE_MS) { this.drop('长时间没有消息'); return; }
     if (!this.state.connected && this.socket && this.connectingAt !== null && now - this.connectingAt > CONNECT_TIMEOUT_MS) { this.drop('连接超时'); return; }
     if (!this.state.connected) return;
-    if (now - (this.lastPing ?? 0) >= ENTROPY_PING_MS) { this.lastPing = now; this.send({ method: 'ping' }); }
+    const idlePing = this.state.lastMessageAt !== null
+      && now - this.state.lastMessageAt >= ENTROPY_IDLE_PING_MS
+      && now - (this.lastPing ?? 0) >= ENTROPY_IDLE_PING_MS;
+    if (now - (this.lastPing ?? 0) >= ENTROPY_PING_MS || idlePing) { this.lastPing = now; this.send({ method: 'ping' }); }
     for (const [coin, book] of this.books) {
       const expired = book.snapshot ? now - book.snapshot.at > DEPTH_MAX_GAP_MS : now - book.askedAt > BOOK_RESYNC_MAX_MS;
       if (!expired) continue;

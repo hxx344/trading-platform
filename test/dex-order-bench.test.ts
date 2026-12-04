@@ -421,7 +421,8 @@ test('下单测速参数与单笔探针计算：$30 硬上限、报价过期、8
 
   const nvda = MARKET_NVDA('entropy');
   const spec = computeProbeOrder('entropy', nvda, { bid: 182.1, ask: 182.2, at: T0 }, 300, T0 + 2_000);
-  assert.equal(spec.limit, 176.64);
+  // 182.1 * 0.97 = 176.637，Entropy 5 位有效数字严格向下取整为 176.63（绝不向上贴近买一）。
+  assert.equal(spec.limit, 176.63);
   assert.ok(spec.limit < spec.bid && spec.limit < spec.ask);
   assert.ok(spec.notionalUsd >= 10 && spec.notionalUsd <= 30, `actual=${spec.notionalUsd}`);
 

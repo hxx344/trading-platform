@@ -17,8 +17,8 @@ import { pairMarkets, parsePairKey, parseRhMarkets, parseVarListings, parseVarQu
 import { BaselineTracker, RollingWindow, baselineHalfLifeSamples, regimeStats, suggestedEntryBps, type Baseline } from '../src/varlighter/stats.ts';
 import { AUTO_BLOCK, DEFAULT_GLOBAL, DEFAULT_SYMBOL, closePosition, decide, deviationToClose, effectiveExitBps, evaluateRevertExit, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, type GlobalParams, type Position, type SymbolParams } from '../src/varlighter/strategy.ts';
 import { backtestRequest, chartEquity, runBacktest } from '../src/varlighter/backtest.ts';
-import { BOOK_KEEP_LEVELS, CONNECT_TIMEOUT_MS, DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, depthAt, depthSnapshot, vwap, type SocketLike } from '../src/varlighter/feeds.ts';
-import { orderPlan } from '../src/varlighter/plan.ts';
+import { BOOK_KEEP_LEVELS, CONNECT_TIMEOUT_MS, DEPTH_MAX_GAP_MS, ENTROPY_IDLE_PING_MS, HyperliquidStream, LighterStream, depthAt, depthSnapshot, vwap, type SocketLike } from '../src/varlighter/feeds.ts';
+import { limitPrice, orderPlan, roundHyperliquidPrice } from '../src/varlighter/plan.ts';
 import { MIGRATED_KEY, openVarLighterStore } from '../src/varlighter/store.ts';
 import { AUTO_JITTER_MS, COOLDOWN_KEY, ENTROPY_FEE_DEFAULT_MIGRATED_KEY, LEGACY_UPGRADE, SETTINGS_KEY, createVarLighterEngine, customKey, downsample, readCustomPair, upgradeSettings } from '../src/varlighter/engine.ts';
 import { READ_TOKEN_MAX_BYTES } from '../src/read-token.ts';
@@ -796,11 +796,11 @@ test('下单预演：按场所精度向下取整，核对最小数量与金额�
   assert.ok(plan.sequence.some(line => line.includes('Lighter（市场 1）')), '计划写明对手场所与市场编号');
   const small = orderPlan(pair, value, 'a_cheap', 20, 20, T0 + 30_000);
   assert.ok(small.checks.some(check => !check.ok && /最小数量/.test(check.label)));
-  // Entropy：sz 两位、价格小数位 6 − 2 = 4，买入限价向上取。
+  // Entropy：sz 两位、价格小数位 6 − 2 = 4，买入限价严格向上取到 5 位有效数字（100.02×1.002 = 100.22004 → 100.2300）。
   const [entropy] = parseEntropyMarkets([{ universe: [{ name: 'io:SNDK', szDecimals: 2, deployerFeeScale: '0.5', growthMode: 'disabled' }], collateralToken: 0 }, [{ markPx: '100' }]]);
   const sndk = comboPairs('var|entropy', [varMarket({ ...listing, ticker: 'SNDK', name: 'Sandisk' })], [entropy])[0];
   const entropyPlan = orderPlan(sndk, sample(T0, 100.3, 100, { symbol: sndk.key }), 'a_rich', 999.7, 20, T0 + 30_000);
-  assert.deepEqual(entropyPlan.legs[1].fields, { coin: 'io:SNDK', is_buy: true, sz: '9.99', limit_px: '100.2200', order_type: 'limit', tif: 'Ioc', reduce_only: false });
+  assert.deepEqual(entropyPlan.legs[1].fields, { coin: 'io:SNDK', is_buy: true, sz: '9.99', limit_px: '100.2300', order_type: 'limit', tif: 'Ioc', reduce_only: false });
   assert.ok(!entropyPlan.sequence.some(line => line.includes('（市场')), 'Entropy 按代码下单，不写市场编号');
   assert.equal(entropyPlan.ready, false, '带 Var 腿');
   // 两腿都是下单场所（Lighter 主网对 Entropy）：没有恒假的检查，条件都满足时就绪；数量不够或报价太旧时仍不就绪。
@@ -3638,6 +3638,87 @@ test('D2 回归平仓回放：宽点差浮亏护栏、缺失数据和紧急出�
   const timeoutSample = sample(T0 + params.maxHoldMinutes * 60_000, 100);
   assert.deepEqual(decide(observation, null, params, legacy, spread), { kind: 'hold', deviation: null });
   assert.equal(decide(timeoutSample, baseline, params, legacy, null).kind, 'wait');
+  assert.equal(decide(timeoutSample, baseline, { ...params, stopBps: 1.625 }, legacy, spread).kind, 'close');
   assert.deepEqual(decide(timeoutSample, baseline, { ...params, stopBps: 1.625 }, legacy, spread), { kind: 'close', reason: 'stop', spread, deviation: -2 });
   assert.deepEqual(decide(timeoutSample, null, params, legacy, spread), { kind: 'close', reason: 'timeout', spread, deviation: 0 });
+});
+
+test('Hyperliquid 价格外向取整（roundHyperliquidPrice 与 limitPrice）：严格满足 5 位有效数字与小数位上限且永不向内舍入', () => {
+  // 1) $145 量级（priceDecimals=4，5 位有效数字→步长 0.01）：买向上、卖向下、整数倍不偏移
+  assert.equal(roundHyperliquidPrice(145.0001, 4, true), 145.01);
+  assert.equal(roundHyperliquidPrice(145.0099, 4, false), 145);
+  assert.equal(roundHyperliquidPrice(145.12, 4, true), 145.12);
+  assert.equal(roundHyperliquidPrice(145.12, 4, false), 145.12);
+  // 2) 跨数量级边界（99.999 -> 100）：买单跨进 100，卖单不越界
+  assert.equal(roundHyperliquidPrice(99.9991, 4, true), 100);
+  assert.equal(roundHyperliquidPrice(100.001, 4, false), 100);
+  // 3) 小数位紧于 5 位有效数字（priceDecimals=1）
+  assert.equal(roundHyperliquidPrice(12.31, 1, true), 12.4);
+  assert.equal(roundHyperliquidPrice(12.39, 1, false), 12.3);
+  // 4) 小于 1 的高小数价格（0.123456 -> 5 位有效数字 5 位小数）
+  assert.equal(roundHyperliquidPrice(0.123451, 6, true), 0.12346);
+  assert.equal(roundHyperliquidPrice(0.123459, 6, false), 0.12345);
+  // 5) 超过 5 位有效数字的整数（HL 允许任意位数整数）
+  assert.equal(roundHyperliquidPrice(123456.2, 4, true), 123457);
+  assert.equal(roundHyperliquidPrice(123456.8, 4, false), 123456);
+
+  // limitPrice 集成验证：NVDA $145 + 1.5bps = 145.02175（买应向上取 145.03，绝不退回 145.02）；卖 145 * (1 - 1.5e-4) = 144.97825（应向下取 144.97）
+  const [nvda] = parseEntropyMarkets([{ universe: [{ name: 'io:NVDA', szDecimals: 2, deployerFeeScale: '1', growthMode: 'enabled' }], collateralToken: 0 }, [{ markPx: '145' }]]);
+  const entLeg = { venue: 'entropy' as const, symbol: 'NVDA', market: nvda };
+  const [buyPx, buyText] = limitPrice(entLeg, 'buy', 145, 1.5);
+  const [sellPx, sellText] = limitPrice(entLeg, 'sell', 145, 1.5);
+  assert.deepEqual([buyPx, buyText], [145.03, '145.0300']);
+  assert.deepEqual([sellPx, sellText], [144.97, '144.9700']);
+  assert.ok(buyPx >= 145 * (1 + 1.5 / 10_000));
+  assert.ok(sellPx <= 145 * (1 - 1.5 / 10_000));
+});
+
+test('HyperliquidStream.segmentAliveAt 与静默提前 ping：静默健康流由 pong 续期，真断线或超时仍 fail-closed', () => {
+  let clock = T0;
+  const sent: unknown[] = [];
+  let sock!: SocketLike;
+  const stream = new HyperliquidStream({
+    now: () => clock,
+    connect: () => {
+      sock = {
+        readyState: 1,
+        onopen: null, onmessage: null, onclose: null, onerror: null,
+        send: data => { sent.push(JSON.parse(data)); },
+        close: () => { sock.readyState = 3; },
+      };
+      return sock;
+    },
+  });
+  try {
+    stream.setMarkets(new Map([[1, 'io:NVDA']]));
+    stream.start();
+    sock.onopen?.({});
+    sock.onmessage?.({ data: JSON.stringify({ channel: 'bbo', data: { coin: 'io:NVDA', bbo: [{ px: '145.00', sz: '10' }, { px: '145.02', sz: '10' }] } }) });
+    assert.equal(stream.topAt(1, clock)?.at, T0);
+    assert.equal(stream.segmentAliveAt(clock), T0);
+
+    // 静默达到 ENTROPY_IDLE_PING_MS 后 tick 提前发送 ping；收到 pong 刷新 segmentAliveAt，但 bbo.at 保持原价变时刻
+    clock = T0 + ENTROPY_IDLE_PING_MS;
+    sent.length = 0;
+    stream.tick();
+    assert.deepEqual(sent, [{ method: 'ping' }]);
+    clock += 100;
+    sock.onmessage?.({ data: JSON.stringify({ channel: 'pong' }) });
+    const tCheck = clock + 200;
+    assert.equal(stream.topAt(1, tCheck)?.at, T0);
+    assert.equal(stream.segmentAliveAt(tCheck), T0 + ENTROPY_IDLE_PING_MS + 100);
+
+    // 超过 LIVE_SLACK_MS（5s）未收到任何消息（假死）：topAt 与 segmentAliveAt 同时 fail-closed 返回 null
+    const tDead = T0 + ENTROPY_IDLE_PING_MS + 100 + 5_001;
+    assert.equal(stream.topAt(1, tDead), null);
+    assert.equal(stream.segmentAliveAt(tDead), null);
+
+    // 断线后历史段查询仍以 segment.end 封顶
+    clock = T0 + ENTROPY_IDLE_PING_MS + 500;
+    sock.onclose?.({});
+    assert.equal(stream.segmentAliveAt(T0 + 2_000), T0 + 2_000);
+    assert.equal(stream.segmentAliveAt(T0 + ENTROPY_IDLE_PING_MS + 400), null);
+  } finally {
+    stream.close();
+  }
 });

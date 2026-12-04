@@ -16,7 +16,7 @@ import type { LiveAlert } from './live.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type MarketSpec } from './model.ts';
 import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
-import { roundTo, significant } from './plan.ts';
+import { roundHyperliquidPrice, roundTo } from './plan.ts';
 import type {
   OrderBenchClassification,
   OrderBenchLatencyStatsView,
@@ -188,7 +188,7 @@ export function computeProbeOrder(
   const rawLimit = quote.bid * (1 - offsetBps / 10_000);
   const priceDecimals = market.priceDecimals;
   const sizeDecimals = market.sizeDecimals;
-  const limit = roundTo(venue === 'entropy' ? significant(rawLimit, 5) : rawLimit, priceDecimals, false);
+  const limit = venue === 'entropy' ? roundHyperliquidPrice(rawLimit, priceDecimals, false) : roundTo(rawLimit, priceDecimals, false);
   if (!Number.isFinite(limit) || !(limit > 0) || !(limit < quote.bid) || !(limit < quote.ask)) {
     fail(400, 'invalid_limit', `${VENUE_NAMES[venue]} ${market.symbol} 计算后的限价无法严格低于买卖一档，请调整偏离基点或换用其他标的`);
   }

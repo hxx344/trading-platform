@@ -21,8 +21,8 @@ import {
   parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset,
 } from '../src/varlighter/scalp.ts';
 import {
-  SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_OPEN_MISSES_KEY, SCALP_LIVE_RUNTIME_KEY, createScalpTrader,
-  type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpTrader,
+  SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_OPEN_MISSES_KEY, SCALP_LIVE_RUNTIME_KEY, SCALP_LIVE_SUMMARY_KEY, createScalpTrader,
+  type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpTrader,
 } from '../src/varlighter/scalp-live.ts';
 import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -79,7 +79,7 @@ const makeCand = (binanceSymbol: string, entropySymbol: string, id: number, grow
 const SNDK_BIN = makeCand('SNDKUSDT', 'SNDK', 1);
 const GOLD_NOGROWTH = makeCand('GOLDUSDT', 'GOLD', 3, 'disabled');
 
-interface Top { bid: number; ask: number; at: number }
+interface Top { bid: number; ask: number; at: number; streamAt?: number }
 type Script = { outcome: OrderOutcome | ((order: VenueOrder) => OrderOutcome); real?: number | ((order: VenueOrder) => number) };
 
 function setupScalpHarness(t: test.TestContext) {
@@ -108,21 +108,23 @@ function setupScalpHarness(t: test.TestContext) {
     resolveQueue: [] as ResolveOutcome[],
     sent: [] as VenueOrder[],
     resolved: [] as { clientId: number; sentAt: number }[],
-    orderLinks: [] as Array<{ venue: string; address: string; cloid: string; positionId: string; purpose: string }>,
+    orderLinks: [] as Array<{ venue: string; address: string; cloid: string; positionId: string; purpose: string; assumedFeeBps: number }>,
+    feeRate: null as ((leg: { market: MarketSpec }) => ScalpFeeRate) | null,
+    beforePlace: null as ((order: VenueOrder) => void) | null,
     entropyFills: 0,
     finishedCount: 0,
   };
 
-  const setLeadQuote = (binanceSymbol: string, mid: number, at: number, half = 0.01) => {
+  const setLeadQuote = (binanceSymbol: string, mid: number, at: number, half = 0.01, streamAt?: number) => {
     const arr = state.leadHistory.get(binanceSymbol) ?? [];
-    arr.push({ bid: Number((mid - half).toFixed(4)), ask: Number((mid + half).toFixed(4)), at });
+    arr.push({ bid: Number((mid - half).toFixed(4)), ask: Number((mid + half).toFixed(4)), at, ...(streamAt !== undefined ? { streamAt } : {}) });
     arr.sort((a, b) => a.at - b.at);
     state.leadHistory.set(binanceSymbol, arr);
   };
 
-  const setEntQuote = (entropySymbol: string, mid: number, at: number, half = 0.01) => {
+  const setEntQuote = (entropySymbol: string, mid: number, at: number, half = 0.01, streamAt?: number) => {
     const arr = state.entHistory.get(entropySymbol) ?? [];
-    arr.push({ bid: Number((mid - half).toFixed(4)), ask: Number((mid + half).toFixed(4)), at });
+    arr.push({ bid: Number((mid - half).toFixed(4)), ask: Number((mid + half).toFixed(4)), at, ...(streamAt !== undefined ? { streamAt } : {}) });
     arr.sort((a, b) => a.at - b.at);
     state.entHistory.set(entropySymbol, arr);
   };
@@ -142,6 +144,7 @@ function setupScalpHarness(t: test.TestContext) {
 
   const traderImpl: VenueTrader = {
     async place(order, _signalFor) {
+      state.beforePlace?.(order);
       order.beforeSend?.();
       state.sent.push(order);
       const next = state.placeQueue.shift();
@@ -184,7 +187,8 @@ function setupScalpHarness(t: test.TestContext) {
     candidateOf: key => state.candidates.get(key),
     leadQuoteAt: (binanceSymbol, at) => pickAt(state.leadHistory, binanceSymbol, at),
     entropyQuoteAt: (leg, at) => pickAt(state.entHistory, leg.symbol, at),
-    takerFeeBps: leg => leg.market.takerFeeBps ?? 0,
+    takerFeeBps: leg => state.feeRate ? state.feeRate(leg).netFeeBps : (leg.market.takerFeeBps ?? 0),
+    ...(true ? { feeRate: (leg: { market: MarketSpec }) => state.feeRate ? state.feeRate(leg) : { grossFeeBps: leg.market.takerFeeBps ?? 0, rebateRate: 0, rebateBps: 0, netFeeBps: leg.market.takerFeeBps ?? 0 } } : {}),
     account: () => state.accountAt === null ? null : {
       at: state.accountAt,
       snapshot: {
@@ -1795,4 +1799,425 @@ test('trail 实盘状态机：ackAt 峰值追踪、halt/5%价差不拦平仓、�
   await busyTrader.idle();
   assert.equal(busyTrader.isBusy(), false);
   assert.equal(busyTrader.history().some(item => item.pairKey === NVDA_BIN.pairKey && item.reason === 'trail'), true, 'busy 期间先创新高再回撤由同步追峰+drive 自动平仓');
+});
+
+test('v0.175.0 修复：静默 bbo 连接段存活放行、L084 过旧行情不拦平仓/反手降级与纯量变心跳到期平仓', async t => {
+  const h = setupScalpHarness(t);
+  const { state, setLeadQuote, setEntQuote, settle } = h;
+  const trader = h.build();
+  const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxQuoteAgeSec: 10, requireGrowthMode: true },
+    pairs: { 'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, exit: 'flip', triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, maxHoldSec: 30, notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
+
+  // 1) Entropy bbo 25s 未变价，但连接段 streamAt 仅 1s 前存活：不误判过旧，正常触发开仓！
+  state.clock = T0 + 30_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, T0 + 5_000, 0.01, T0 + 29_000);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 29_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 30_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 30_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 1, 'bbo 静默但连接段新鲜时照常开仓');
+  assert.equal(state.sent[0]!.side, 'buy');
+  assert.equal(trader.active().length, 1);
+
+  // 2) 已有持仓（flip 模式）时 Entropy 真的过旧（streamAt = 29_000，当前 T0+45_000 超过 maxQuoteAgeSec=10s）：
+  // 绝不静默丢弃信号（L084），且 flip 自动降级为只减仓平仓（reduceOnly=true），不反向开新仓！
+  state.clock = T0 + 45_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 44_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 45_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 45_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 2, '过旧行情下已有持仓的 flip 必须降级平仓而非静默跳过');
+  assert.equal(state.sent[1]!.reduceOnly, true);
+  assert.equal(state.sent[1]!.side, 'sell');
+  assert.equal(trader.active().length, 0);
+
+  // 3) 无持仓且行情真过旧：仍 fail-closed 拦截开仓
+  state.clock = T0 + 46_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 45_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 46_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 46_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 2, '无持仓时真过旧行情照常拦截');
+  assert.equal(trader.view().lastSkip?.reason, '一档行情已超过有效期');
+
+  // 4) reverse 模式持仓 + 过旧行情同样直接减仓平仓，再测 onLeadHeartbeat 到期唤醒
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxQuoteAgeSec: 10, requireGrowthMode: true },
+    pairs: { 'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, exit: 'reverse', triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, maxHoldSec: 5, notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
+  state.clock = T0 + 50_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, T0 + 49_000, 0.01, T0 + 49_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 49_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 50_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 50_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 3);
+  assert.equal(trader.active().length, 1);
+
+  // 未到 maxHoldSec=5s 时纯量变心跳不触发平仓
+  state.clock = T0 + 53_000;
+  trader.onLeadHeartbeat(SNDK_BIN.pairKey, state.clock);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 3);
+  // 达到 maxHoldSec=5s 时纯量变心跳唤醒到期平仓
+  state.clock = T0 + 55_000;
+  trader.onLeadHeartbeat(SNDK_BIN.pairKey, state.clock);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, 4, '纯量变心跳在持仓到期时唤醒平仓');
+  assert.equal(state.sent[3]!.reduceOnly, true);
+  assert.equal(trader.active().length, 0);
+  assert.equal(trader.history()[0]!.reason, 'timeout');
+});
+
+test('v0.175.0 T3 返佣拆账：open/close/flip 比例守恒、跨日清零、旧仓兼容与引擎 feeModel 无地址泄漏', async t => {
+  const h = setupScalpHarness(t);
+  const { store, state, setLeadQuote, setEntQuote, settle } = h;
+  const t3Rate: ScalpFeeRate = { grossFeeBps: 0.864, rebateRate: 0.8, rebateBps: 0.6912, netFeeBps: 0.1728 };
+  state.feeRate = () => t3Rate;
+
+  const trader = h.build();
+  const preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxQuoteAgeSec: 10, requireGrowthMode: true },
+    pairs: { 'binance:SNDKUSDT|entropy:SNDK': { enabled: true, presetId: preset.id, ...preset.params, exit: 'flip', triggerBps: 10, exitBps: 10, windowMs: 500, followShare: 0.5, maxHoldSec: 60, notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
+
+  // 1) 开仓 + 反手（flip）+ 平仓，检查每笔拆账与等式守恒
+  state.clock = T0 + 10_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, T0 + 9_500);
+  setEntQuote('SNDK', 100.0, T0 + 10_000);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 9_500);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 10_000);
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.0, note: 'filled', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  trader.onLeadTick(SNDK_BIN, T0 + 10_000);
+  await settle();
+  await trader.idle();
+  assert.ok(Math.abs((state.orderLinks.at(-1)?.assumedFeeBps ?? 0) - 0.1728) < 1e-12, 'onOrderSent 按 T3 净费率落关联');
+  const pos1 = trader.active()[0]!;
+  assert.ok(Math.abs((pos1.grossFeesUsd ?? 0) - pos1.qty * 100 * 0.864 / 10_000) < 1e-12);
+  assert.ok(Math.abs((pos1.rebateUsd ?? 0) - (pos1.grossFeesUsd ?? 0) * 0.8) < 1e-12);
+  assert.ok(Math.abs(pos1.feesUsd - ((pos1.grossFeesUsd ?? 0) - (pos1.rebateUsd ?? 0))) < 1e-12);
+
+  // 反手（flip）平多开空
+  state.clock = T0 + 15_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.2, T0 + 14_500);
+  setEntQuote('SNDK', 100.2, T0 + 15_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 14_500);
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 15_000);
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.2, note: 'flipped', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  trader.onLeadTick(SNDK_BIN, T0 + 15_000);
+  await settle();
+  await trader.idle();
+  const trade1 = trader.history()[0]!;
+  assert.equal(trade1.reason, 'flip');
+  assert.ok(Math.abs((trade1.grossFeesUsd ?? 0) - (trade1.rebateUsd ?? 0) - trade1.feesUsd) < 1e-12);
+  assert.ok(Math.abs((trade1.netBeforeRebateUsd ?? 0) + (trade1.rebateUsd ?? 0) - trade1.netUsd) < 1e-12);
+  assert.ok((trade1.rebateUsd ?? 0) > 0);
+  // flip 建出的新仓 plan 同样保留 grossFeeBps 与 rebateRate
+  const flippedPos = trader.active()[0]!;
+  assert.ok(Math.abs((flippedPos.plan.grossFeeBps ?? 0) - 0.864) < 1e-12);
+  assert.equal(flippedPos.plan.rebateRate, 0.8);
+  // flip 部分成交（filled < priorRem）后人工结清（dismiss）同样保持 T3 费用守恒
+  const flipPartialClock = T0 + 20_000;
+  state.clock = flipPartialClock;
+  state.accountAt = flipPartialClock;
+  setEntQuote('SNDK', 100.0, flipPartialClock - 500);
+  setEntQuote('SNDK', 100.0, flipPartialClock);
+  setLeadQuote('SNDKUSDT', 100.0, flipPartialClock - 500);
+  setLeadQuote('SNDKUSDT', 100.2, flipPartialClock);
+  const partialFillQty = Number((flippedPos.qty / 2).toFixed(2));
+  state.placeQueue.push({
+    outcome: () => ({ kind: 'done', filledQty: partialFillQty, avgPrice: 100.0, note: 'partial-flip', confirmAt: flipPartialClock, confirmSource: 'sync' }),
+  });
+  trader.onLeadTick(SNDK_BIN, flipPartialClock);
+  await settle();
+  await trader.idle();
+  const afterPartial = trader.active()[0]!;
+  assert.equal(afterPartial.id, flippedPos.id);
+  assert.ok(Math.abs((afterPartial.grossFeesUsd ?? 0) - (afterPartial.rebateUsd ?? 0) - afterPartial.feesUsd) < 1e-12);
+  // 再发一次刚好只平完原仓、无新仓腿（newFill === 0）的 flip
+  const flipExactClock = T0 + 22_000;
+  state.clock = flipExactClock;
+  state.accountAt = flipExactClock;
+  setEntQuote('SNDK', 99.9, flipExactClock - 500);
+  setEntQuote('SNDK', 99.9, flipExactClock);
+  setLeadQuote('SNDKUSDT', 99.9, flipExactClock - 500);
+  setLeadQuote('SNDKUSDT', 100.1, flipExactClock);
+  const remAfterPartial = afterPartial.qty - afterPartial.exitQty;
+  state.placeQueue.push({
+    outcome: () => ({ kind: 'done', filledQty: remAfterPartial, avgPrice: 99.9, note: 'exact-close-flip', confirmAt: flipExactClock, confirmSource: 'sync' }),
+  });
+  trader.onLeadTick(SNDK_BIN, flipExactClock);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 0);
+  const exactFlipTrade = trader.history()[0]!;
+  assert.equal(exactFlipTrade.id, flippedPos.id);
+  assert.ok(Math.abs((exactFlipTrade.grossFeesUsd ?? 0) - (exactFlipTrade.rebateUsd ?? 0) - exactFlipTrade.feesUsd) < 1e-12);
+  assert.ok(Math.abs((exactFlipTrade.netBeforeRebateUsd ?? 0) + (exactFlipTrade.rebateUsd ?? 0) - exactFlipTrade.netUsd) < 1e-12);
+  const v1 = trader.view();
+  assert.ok(Math.abs((v1.todayNetBeforeRebateUsd ?? 0) + (v1.todayRebateUsd ?? 0) - v1.todayNetUsd) < 1e-12);
+  assert.ok(Math.abs((v1.todayGrossFeesUsd ?? 0) - ((trade1.grossFeesUsd ?? 0) + (exactFlipTrade.grossFeesUsd ?? 0))) < 1e-12);
+
+  // 跨 UTC 自然日清零当日四项，但 totals 与 byPair 累计保留
+  state.clock = T0 + 86_400_000 + 10_000;
+  const vNextDay = trader.view();
+  assert.equal(vNextDay.todayNetUsd, 0);
+  assert.equal(vNextDay.todayGrossFeesUsd, 0);
+  assert.equal(vNextDay.todayRebateUsd, 0);
+  assert.equal(vNextDay.todayNetBeforeRebateUsd, 0);
+  assert.equal(vNextDay.totals.trades, 2);
+  assert.ok((vNextDay.totals.rebateUsd ?? 0) > 0);
+
+  // 1.5) beforeSend 阶段 gapGuardProblem 复核：streamAt 在发单前突然超期时拦截开仓；flip 则降级为 reduceOnly 平仓
+  state.clock = T0 + 86_400_000 + 20_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, state.clock - 15_000, 0.01, state.clock - 9_500);
+  setLeadQuote('SNDKUSDT', 100.0, state.clock - 500);
+  setLeadQuote('SNDKUSDT', 100.2, state.clock);
+  const sentBeforeGuard = state.sent.length;
+  const openSentAt = state.clock;
+  state.beforePlace = () => {
+    state.beforePlace = null;
+    state.clock = openSentAt + 2_000;
+    state.accountAt = state.clock;
+  };
+  trader.onLeadTick(SNDK_BIN, openSentAt);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, sentBeforeGuard, 'beforeSend 复核时 streamAt 已超期，拦截开新仓不发单');
+  assert.match(trader.view().lastSkip?.reason ?? '', /新鲜度阈值/);
+
+  // 先正常开一笔仓，再验证 flip 在 beforeSend 遇 streamAt 超期时降级为 reduceOnly 平仓
+  state.clock = openSentAt + 10_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, state.clock - 1_000, 0.01, state.clock - 500);
+  setLeadQuote('SNDKUSDT', 100.0, state.clock - 500);
+  setLeadQuote('SNDKUSDT', 100.2, state.clock);
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.0, note: 'opened-for-guard', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  trader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 1);
+
+  const flipGuardT = state.clock + 9_000; // streamAt=state.clock-500，距 flipGuardT 为 9.5s <= 10s
+  state.clock = flipGuardT;
+  state.accountAt = flipGuardT;
+  setLeadQuote('SNDKUSDT', 100.2, flipGuardT - 500);
+  setLeadQuote('SNDKUSDT', 100.0, flipGuardT);
+  const sentBeforeFlipGuard = state.sent.length;
+  state.beforePlace = order => {
+    if (!order.reduceOnly) {
+      state.beforePlace = null;
+      state.clock = flipGuardT + 2_000; // beforeSend 复核时 streamAt 达 11.5s > 10s -> open_guard 触发降级为 reduceOnly 平仓
+      state.accountAt = state.clock;
+    }
+  };
+  trader.onLeadTick(SNDK_BIN, flipGuardT);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, sentBeforeFlipGuard + 1, 'flip 在 beforeSend 遇 streamAt 超期时降级为只减仓平仓');
+  assert.equal(state.sent.at(-1)?.reduceOnly, true);
+  assert.equal(trader.active().length, 0);
+
+  // 1.6) 部分平仓后卡住人工结清（dismiss）同样保持 T3 费用守恒，且不完整 summary 归一化仍守恒
+  state.clock += 5_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, state.clock - 500, 0.01, state.clock);
+  setLeadQuote('SNDKUSDT', 100.0, state.clock - 500);
+  setLeadQuote('SNDKUSDT', 100.2, state.clock);
+  trader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  await trader.idle();
+  const dismissPos = trader.active()[0]!;
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: Number((order.qty / 2).toFixed(2)), avgPrice: 100.05, note: 'partial-close', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  trader.manualClose({ id: dismissPos.id });
+  await settle();
+  await trader.idle();
+  const stuckPos: ScalpLivePosition = { ...trader.active()[0]!, state: 'stuck', note: 'test-stuck' };
+  store.setState(SCALP_LIVE_ACTIVE_KEY, [stuckPos], state.clock);
+  store.setState(SCALP_LIVE_SUMMARY_KEY, {
+    day: Math.floor(state.clock / 86_400_000) * 86_400_000,
+    dayNetUsd: 1.0,
+    dayRebateUsd: 0.2,
+    totals: { trades: 1, wins: 1, netUsd: 1.0, rebateUsd: 0.2 },
+    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 1, wins: 1, netUsd: 1.0, grossUsd: 1.05, feesUsd: 0.05, rebateUsd: 0.2 } },
+  }, state.clock);
+  const partialSummaryTrader = h.build();
+  assert.ok(Math.abs((partialSummaryTrader.view().todayNetBeforeRebateUsd ?? 0) - 0.8) < 1e-12, '缺 dayNetBeforeRebateUsd 时按 dayNetUsd - dayRebateUsd 守恒');
+  assert.ok(Math.abs((partialSummaryTrader.view().totals.netBeforeRebateUsd ?? 0) - 0.8) < 1e-12);
+  assert.ok(Math.abs((partialSummaryTrader.view().byPair[0]!.netBeforeRebateUsd ?? 0) - 0.8) < 1e-12);
+  partialSummaryTrader.dismiss({ id: dismissPos.id, confirm: 'DISMISS' });
+  const dismissedTrade = partialSummaryTrader.history()[0]!;
+  assert.equal(dismissedTrade.reason, 'dismissed');
+  assert.ok(Math.abs((dismissedTrade.grossFeesUsd ?? 0) - (dismissedTrade.rebateUsd ?? 0) - dismissedTrade.feesUsd) < 1e-12);
+  assert.ok(Math.abs((dismissedTrade.netBeforeRebateUsd ?? 0) + (dismissedTrade.rebateUsd ?? 0) - dismissedTrade.netUsd) < 1e-12);
+
+  // 重新开仓一笔用于后续升级前旧仓构造
+  state.clock += 5_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.0, state.clock - 500, 0.01, state.clock);
+  setLeadQuote('SNDKUSDT', 100.0, state.clock - 500);
+  setLeadQuote('SNDKUSDT', 100.2, state.clock);
+  partialSummaryTrader.onLeadTick(SNDK_BIN, state.clock);
+  await settle();
+  await partialSummaryTrader.idle();
+  assert.equal(partialSummaryTrader.active().length, 1);
+
+  // 2) 升级前旧仓（无 grossFeesUsd / rebateUsd）与旧 summary 重启兼容
+  const legacyPos: ScalpLivePosition = {
+    ...partialSummaryTrader.active()[0]!,
+    id: 'legacy-open-1',
+    feesUsd: 0.01,
+  };
+  delete legacyPos.grossFeesUsd;
+  delete legacyPos.rebateUsd;
+  store.setState(SCALP_LIVE_ACTIVE_KEY, [legacyPos], state.clock);
+  store.setState(SCALP_LIVE_SUMMARY_KEY, {
+    day: Math.floor(state.clock / 86_400_000) * 86_400_000,
+    dayNetUsd: -0.5,
+    totals: { trades: 1, wins: 0, netUsd: -0.5 },
+    byPair: { 'binance:SNDKUSDT|entropy:SNDK': { pairKey: 'binance:SNDKUSDT|entropy:SNDK', trades: 1, wins: 0, netUsd: -0.5, grossUsd: -0.48, feesUsd: 0.02 } },
+  }, state.clock);
+  const reborn = h.build();
+  assert.equal(reborn.view().todayNetBeforeRebateUsd, -0.5);
+  assert.equal(reborn.view().todayRebateUsd, 0);
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 100.1, state.clock);
+  state.placeQueue.push({
+    outcome: order => ({ kind: 'done', filledQty: order.qty, avgPrice: 100.1, note: 'closed', confirmAt: state.clock, confirmSource: 'sync' }),
+  });
+  reborn.manualClose({ id: 'legacy-open-1' });
+  await settle();
+  await reborn.idle();
+  const closedLegacy = reborn.history()[0]!;
+  assert.equal(closedLegacy.id, 'legacy-open-1');
+  assert.ok(Math.abs((closedLegacy.grossFeesUsd ?? 0) - (closedLegacy.rebateUsd ?? 0) - closedLegacy.feesUsd) < 1e-12);
+  assert.ok(Math.abs((closedLegacy.netBeforeRebateUsd ?? 0) + (closedLegacy.rebateUsd ?? 0) - closedLegacy.netUsd) < 1e-12);
+
+  // 3) 引擎 scalpView：验证独立钱包不跨账户借用主 Entropy 快照、子账户借用主账户快照时推荐折扣置 0、自有快照优先生效，且 feeModel 不含地址/哈希
+  const eDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-fee-model-'));
+  const eStore = openVarLighterStore(path.join(eDir, 'varlighter.sqlite'));
+  let eEngine: ReturnType<typeof createVarLighterEngine> | null = null;
+  t.after(() => { if (eEngine) eEngine.close(); else eStore.close(); rmSync(eDir, { recursive: true, force: true }); });
+  let engineKeys: LiveKeys = { ...ALL_KEYS };
+  const keysStore: LiveKeysStore = {
+    read: () => ({ keys: engineKeys, problem: null }),
+    view: () => ({ lighter: true, rh: true, entropy: true, entropy_scalp: true }),
+    accounts: () => ({ entropy: { address: ENTROPY_ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } }),
+    set: () => { throw new Error('unused'); },
+    remove: () => { throw new Error('unused'); },
+  };
+  const fetchImpl = (async (url: string) => {
+    if (String(url).includes('exchangeInfo')) {
+      return Response.json({
+        symbols: [
+          { symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
+          { symbol: 'GOLDUSDT', baseAsset: 'GOLD', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
+        ],
+      });
+    }
+    if (String(url).includes('hyperliquid')) {
+      return Response.json([
+        {
+          universe: [
+            { name: 'io:NVDA', szDecimals: 2, deployerFeeScale: '1', growthMode: 'enabled' },
+            { name: 'io:GOLD', szDecimals: 2, deployerFeeScale: '1', growthMode: 'disabled' },
+          ],
+          collateralToken: 0,
+        },
+        [{ markPx: '145' }, { markPx: '3000' }],
+      ]);
+    }
+    return Response.json({ listings: [], order_book_details: [] });
+  }) as typeof fetch;
+  const engine = createVarLighterEngine({
+    store: eStore,
+    fetchImpl,
+    connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }) as SocketLike,
+    now: () => T0,
+    liveKeys: keysStore,
+  });
+  eEngine = engine;
+  await engine.refreshCatalog(new AbortController().signal, 'entropy');
+  engine.startStreams();
+  // 首次 scalp() 触发 Binance 目录拉取
+  engine.views.scalp();
+  await settle();
+  await settle();
+
+  // 先仅写入主 Entropy 账户的快照（0.00035 + 4% 推荐折扣）：独立剥头皮钱包（master 未设）绝不跨账户借用，仍走目录回退 0.90 / 0.18
+  eStore.addEntropyFeeSnapshot({
+    accountHash: entropyAccountHashOf(ENTROPY_ADDRESS),
+    at: T0 - 90_000,
+    userCrossRate: 0.00035,
+    userAddRate: 0.0001,
+    referralDiscount: 0.04,
+    stakingDiscount: 0,
+    hypePriceUsd: 66,
+    assumedFeeBps: 0.2,
+  });
+  const catalogView = engine.views.scalp({ touch: false });
+  assert.equal(catalogView.feeModel?.source, 'catalog', '独立剥头皮钱包不借用主 Entropy 账户快照');
+  assert.ok(Math.abs((catalogView.feeModel?.grossFeeBps ?? 0) - 0.9) < 1e-12);
+  assert.ok(Math.abs((catalogView.feeModel?.netFeeBps ?? 0) - 0.18) < 1e-12);
+  assert.ok(!/0x[0-9a-f]{16,}/i.test(JSON.stringify(catalogView.feeModel)));
+  assert.ok(!JSON.stringify(catalogView.feeModel).toLowerCase().includes(SCALP_ADDRESS.slice(-8).toLowerCase()));
+
+  // 切换为显式子账户（master = ENTROPY_ADDRESS），在子账户自身尚未同步前借用主账户档位（0.00035）且 referralDiscount 强制归 0 -> 0.70 / 0.14 bps
+  engineKeys = { ...ALL_KEYS, entropy_scalp: { address: SCALP_ADDRESS, master: ENTROPY_ADDRESS, privateKey: SCALP_KEY } };
+  const subFallbackView = engine.views.scalp({ touch: false });
+  assert.equal(subFallbackView.feeModel?.source, 'snapshot');
+  assert.equal(subFallbackView.feeModel?.referralDiscount, 0, '子账户借用主账户快照时不继承推荐折扣');
+  assert.ok(Math.abs((subFallbackView.feeModel?.grossFeeBps ?? 0) - 0.7) < 1e-12);
+  assert.ok(Math.abs((subFallbackView.feeModel?.netFeeBps ?? 0) - 0.14) < 1e-12);
+
+  // 写入 entropy_scalp 自身快照（HL Tier 0 + 4% 推荐折扣）：自有快照优先 -> 0.864 / 0.6912 / 0.1728 / 往返 0.3456
+  eStore.addEntropyFeeSnapshot({
+    accountHash: entropyAccountHashOf(SCALP_ADDRESS),
+    at: T0 - 60_000,
+    userCrossRate: 0.00045,
+    userAddRate: 0.00015,
+    referralDiscount: 0.04,
+    stakingDiscount: 0,
+    hypePriceUsd: 66,
+    assumedFeeBps: 0.1728,
+  });
+  const snapView = engine.views.scalp({ touch: false });
+  assert.equal(snapView.feeModel?.source, 'snapshot');
+  assert.ok(Math.abs((snapView.feeModel?.grossFeeBps ?? 0) - 0.864) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.rebateBps ?? 0) - 0.6912) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.netFeeBps ?? 0) - 0.1728) < 1e-12);
+  assert.ok(Math.abs((snapView.feeModel?.roundTripNetFeeBps ?? 0) - 0.3456) < 1e-12);
+  const nvdaCand = snapView.candidates.find(c => c.symbol === 'NVDA');
+  const goldCand = snapView.candidates.find(c => c.symbol === 'GOLD');
+  assert.ok(nvdaCand && Math.abs((nvdaCand.feeBps ?? 0) - 0.1728) < 1e-12);
+  assert.ok(goldCand && Math.abs((goldCand.feeBps ?? 0) - 1.728) < 1e-12, '非 growthMode 候选按 10× 算（1.728 bps）');
+  assert.ok(!JSON.stringify(snapView.feeModel).includes(entropyAccountHashOf(SCALP_ADDRESS)));
 });

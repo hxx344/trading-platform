@@ -21,6 +21,16 @@ export const floorTo = (value: number, decimals: number) => { const scale = 10 *
 export const roundTo = (value: number, decimals: number, up: boolean) => { const scale = 10 ** decimals; return (up ? Math.ceil(value * scale - 1e-9) : Math.floor(value * scale + 1e-9)) / scale; };
 /** Hyperliquid 价格最多 5 位有效数字。 */
 export const significant = (value: number, digits: number) => Number(value.toPrecision(digits));
+/**
+ * Hyperliquid 价格方向性取整：同时满足最多 5 位有效数字（整数不受限）与最多 priceDecimals 位小数；
+ * 买单向上（不低于原值）、卖单向下（不高于原值），消除先 toPrecision(5) 四舍五入导致的反向漂移。
+ */
+export function roundHyperliquidPrice(value: number, priceDecimals: number, up: boolean): number {
+  if (!(value > 0) || !Number.isFinite(value)) return roundTo(value, priceDecimals, up);
+  const exp = Number(value.toExponential().split('e')[1]);
+  const effectiveDecimals = Math.min(priceDecimals, Math.max(0, 4 - exp));
+  return roundTo(value, effectiveDecimals, up);
+}
 
 /** 下单前报价须足够新、两边须对得上：较慢一腿报价距现在与两腿报价时刻之差的上限。 */
 export const PLAN_MAX_QUOTE_AGE_MS = 90_000;
@@ -37,11 +47,11 @@ function legFields(leg: LegInfo, side: 'buy' | 'sell', qty: number, qtyText: str
   return { market_index: market.id, base_amount: Math.round(qty * 10 ** sizeDecimals), price: Math.round(limit * 10 ** priceDecimals), is_ask: side === 'sell', order_type: 'LIMIT', time_in_force: 'IMMEDIATE_OR_CANCEL', reduce_only: false };
 }
 
-/** 带滑点保护的限价（数值与按精度写出的文本）：买单向上、卖单向下取整；Hyperliquid 盘口先取 5 位有效数字。 */
+/** 带滑点保护的限价（数值与按精度写出的文本）：买单向上、卖单向下取整；Hyperliquid 盘口按 5 位有效数字与小数位同步方向性取整。 */
 export function limitPrice(leg: LegInfo, side: 'buy' | 'sell', expected: number, slippageBps: number): [number, string] {
   const slip = slippageBps / 10_000, raw = side === 'buy' ? expected * (1 + slip) : expected * (1 - slip), decimals = leg.market.priceDecimals;
   if (leg.venue === 'var' || decimals === null) return [raw, raw.toPrecision(8)];
-  const rounded = roundTo(isHyperliquidVenue(leg.venue) ? significant(raw, 5) : raw, decimals, side === 'buy');
+  const rounded = isHyperliquidVenue(leg.venue) ? roundHyperliquidPrice(raw, decimals, side === 'buy') : roundTo(raw, decimals, side === 'buy');
   return [rounded, rounded.toFixed(decimals)];
 }
 

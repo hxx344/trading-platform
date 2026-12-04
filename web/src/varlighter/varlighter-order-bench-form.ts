@@ -118,8 +118,11 @@ function roundTo(value: number, decimals: number, up: boolean): number {
   return (up ? Math.ceil(value * scale - 1e-9) : Math.floor(value * scale + 1e-9)) / scale;
 }
 
-function significant(value: number, digits: number): number {
-  return Number(value.toPrecision(digits));
+function roundHyperliquidPrice(value: number, priceDecimals: number, up: boolean): number {
+  if (!(value > 0) || !Number.isFinite(value)) return value;
+  const exp = Number(value.toExponential().split('e')[1]);
+  const effectiveDecimals = Math.min(priceDecimals, Math.max(0, 4 - exp));
+  return roundTo(value, effectiveDecimals, up);
 }
 
 function fits8Decimals(value: number): boolean {
@@ -184,7 +187,7 @@ export function previewProbeOrder(
     return { ok: false, reason: `${label} 报价已过期或未就绪，请等待行情刷新` };
   }
   const rawLimit = market.bid * (1 - offsetBps / 10_000);
-  const limit = roundTo(venue === 'entropy' ? significant(rawLimit, 5) : rawLimit, market.priceDecimals, false);
+  const limit = venue === 'entropy' ? roundHyperliquidPrice(rawLimit, market.priceDecimals, false) : roundTo(rawLimit, market.priceDecimals, false);
   if (!Number.isFinite(limit) || !(limit > 0) || !(limit < market.bid) || !(limit < market.ask)) {
     return { ok: false, reason: `${label} 计算后的限价无法严格低于买卖一档，请调整偏离基点或换用其他标的` };
   }

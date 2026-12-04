@@ -257,8 +257,8 @@ test('实盘开平仓：先下 A、按 A 的实际成交量乘乘数下 B，跟�
   await h.open(live, NVDA, { notionalUsd: 500 });
   assert.deepEqual(h.s.sent.map(({ clientId: _id, at: _at, ...rest }) => rest), [
     { venue: 'lighter', symbol: 'NVDA', side: 'sell', qty: 1, limit: 100.25, reduceOnly: false },
-    // B 的限价按下单时的盘口卖一 100.01 上浮 30 基点、5 位有效数字、向上取整。
-    { venue: 'entropy', symbol: 'io:NVDA', side: 'buy', qty: 1, limit: 100.31, reduceOnly: false },
+    // B 的限价按下单时的盘口卖一 100.01 上浮 30 基点（100.31003）、5 位有效数字严格向上取整为 100.32。
+    { venue: 'entropy', symbol: 'io:NVDA', side: 'buy', qty: 1, limit: 100.32, reduceOnly: false },
   ]);
   const opened = h.position(live);
   assert.deepEqual([opened.state, opened.pending, opened.singleLeg, opened.a.qty, opened.b.qty, opened.a.estimated, opened.b.estimated, opened.a.symbol, opened.b.symbol], ['open', null, false, 1, 1, false, false, 'NVDA', 'io:NVDA']);
@@ -1907,7 +1907,7 @@ test('v0.113.0 执行优化：余额 95% 自动缩量与回滚键隔离、实时
   const scaledPos = h.position(live, NVDA);
   assert.equal(scaledPos.strategy!.notionalUsd, 474, '499.62 × 0.95 向下取整为 474（<= 1x 可用保证金）');
   assert.equal(s.sent[0]!.limit, 100.25, '开仓 A 腿用 2bp 紧限价');
-  assert.equal(s.sent[1]!.limit, 100.31, '对冲 B 腿继续用 limits.slippageBps=30bp');
+  assert.equal(s.sent[1]!.limit, 100.32, '对冲 B 腿继续用 limits.slippageBps=30bp');
 
   // 并发平仓：A 与 B 同时下发，maxConcurrent === 2；两腿结束后记全 4 笔订单遥测。
   await h.closeSignal(live, NVDA, 'revert');
@@ -2126,8 +2126,8 @@ test('第 23 节 先发腿：配对里有 Entropy 腿时先发它，另一条腿
   s.place.entropy.push(fill(0.6, 100.01));
   s.place.lighter.push(fill(0.6, 100.29));
   await h.open(live, NVDA);
-  // 第一腿 Entropy 用收紧的 2 基点（可成交卖价 100.02 上浮后 100.04）；第二腿 Lighter 只发第一腿实际成交的 0.6，限价是买一 100.29 下浮 30 基点。
-  assert.deepEqual(sentRows(s), ['entropy buy 1 @ 100.04', 'lighter sell 0.6 @ 99.98']);
+  // 第一腿 Entropy 用收紧的 2 基点（可成交卖价 100.02 上浮 100.040004 严格向上取整 100.05）；第二腿 Lighter 只发第一腿实际成交的 0.6，限价是买一 100.29 下浮 30 基点。
+  assert.deepEqual(sentRows(s), ['entropy buy 1 @ 100.05', 'lighter sell 0.6 @ 99.98']);
   const opened = h.position(live);
   assert.deepEqual([opened.state, opened.first, opened.singleLeg, opened.a.qty, opened.b.qty, opened.plan.bQty, opened.hedge?.sends, opened.hedge?.limit], ['open', 'b', false, 0.6, 0.6, 1, 1, 99.98]);
   assert.deepEqual(opened.orders?.map(item => [item.role, item.leg, item.venue]), [['openA', 'b', 'entropy'], ['openB', 'a', 'lighter']], '角色按先后，leg 是实际的腿');
@@ -2358,11 +2358,11 @@ test('第 23 节 回归平仓保利限价：已亏损不发出、有利润按保
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
   s.place.lighter.push(miss(), miss()); s.place.entropy.push(miss(), miss());
   await h.closeSignal(live, NVDA, 'revert');
-  assert.deepEqual(sentRows(s, from), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R']);
-  const worst = (100.29 - 99.97) + (99.83 - 100.01) - (100.29 + 99.97) * 2 / 10_000 - (100.01 + 99.83) * 5 / 10_000;
+  assert.deepEqual(sentRows(s, from), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.82 R']);
+  const worst = (100.29 - 99.97) + (99.82 - 100.01) - (100.29 + 99.97) * 2 / 10_000 - (100.01 + 99.82) * 5 / 10_000;
   assert.ok(worst > -0.01, `两腿都成交在限价上时净额 ${worst.toFixed(4)}，不亏（差一个价格步长以内）`);
   await h.step(live, RETRY_MS);
-  assert.deepEqual(sentRows(s, from + 2), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R'], '第二次仍按保利限价');
+  assert.deepEqual(sentRows(s, from + 2), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.82 R'], '第二次仍按保利限价');
   assert.deepEqual([h.position(live, NVDA).state, h.position(live, NVDA).closeReason, h.position(live, NVDA).tries], ['open', null, 0], '两次未成后退回持有状态');
   await h.step(live, RETRY_MS);
   assert.equal(sentRows(s, from).length, 4, '退回后不再按 100 bps 倒亏强平');
@@ -2371,7 +2371,7 @@ test('第 23 节 回归平仓保利限价：已亏损不发出、有利润按保
   assert.equal(sentRows(s, from).length, 4, '冷却期内拦截 revert');
   s.clock += REVERT_ABORT_COOLDOWN_MS;
   await h.closeSignal(live, NVDA, 'revert');
-  assert.deepEqual(sentRows(s, from + 4), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R']);
+  assert.deepEqual(sentRows(s, from + 4), ['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.82 R']);
   assert.equal(live.view().positions.length, 0);
   // 3) 正在 closing(revert) 等待重试期间触发 stop：立即升级并按宽滑点平仓
   from = await open();
@@ -2387,7 +2387,7 @@ test('第 23 节 回归平仓保利限价：已亏损不发出、有利润按保
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
   s.place.lighter.push(miss());
   await h.closeSignal(live, NVDA, 'revert');
-  assert.deepEqual([sentRows(s, from), s.sent.slice(from).every(item => item.at === s.clock), live.view().positions.length], [['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.83 R', 'lighter buy 1 @ 100.31 R'], true, 0]);
+  assert.deepEqual([sentRows(s, from), s.sent.slice(from).every(item => item.at === s.clock), live.view().positions.length], [['lighter buy 1 @ 99.97 R', 'entropy sell 1 @ 99.82 R', 'lighter buy 1 @ 100.31 R'], true, 0]);
   // 5) 止损、超时、手动：不收紧。
   from = await open();
   s.quotes.set('lighter:NVDA', { bid: 99.79, ask: 99.81 });
@@ -2438,7 +2438,7 @@ test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知
   // 过了按持仓判定的时刻：账户里多出 1，记第一腿成交（价格按限价估），再按它发第二腿；估的价格不用来算经济边界。
   await h.run(reborn, 2 * RETRY_MS, RETRY_MS);
   const opened = h.position(reborn);
-  assert.deepEqual([sentRows(s), opened.state, opened.singleLeg, opened.a.qty, opened.b.qty, opened.b.estimated], [['entropy buy 1 @ 100.04', 'lighter sell 1 @ 99.98'], 'open', false, 1, 1, true]);
+  assert.deepEqual([sentRows(s), opened.state, opened.singleLeg, opened.a.qty, opened.b.qty, opened.b.estimated], [['entropy buy 1 @ 100.05', 'lighter sell 1 @ 99.98'], 'open', false, 1, 1, true]);
   assert.deepEqual([s.book.get('lighter:NVDA'), s.book.get('entropy:io:NVDA')], [-1, 1]);
   await h.closeSignal(reborn, NVDA, 'stop');
 
@@ -2453,7 +2453,7 @@ test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知
   const again = h.boot();
   await h.step(again, 500);
   const resumed = h.position(again);
-  assert.deepEqual([sentRows(s, from), resumed.state, resumed.singleLeg, resumed.hedge?.sends], [['entropy buy 1 @ 100.04', 'lighter sell 1 @ 99.98', 'lighter sell 1 @ 99.98'], 'open', false, 2]);
+  assert.deepEqual([sentRows(s, from), resumed.state, resumed.singleLeg, resumed.hedge?.sends], [['entropy buy 1 @ 100.05', 'lighter sell 1 @ 99.98', 'lighter sell 1 @ 99.98'], 'open', false, 2]);
   h.check();
 });
 

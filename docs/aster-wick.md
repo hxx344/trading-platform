@@ -87,7 +87,7 @@
 }
 ```
 
-- `asterAccount`（必填）：引用 `secrets.json` `accounts` 中的专用 Aster 账户名（不能与 `transferPairs` 重复，也不能与 `transferPairs` 共用 `signer`）。
+- `asterAccount`（必填）：引用 `secrets.json` `accounts` 中的专用 Aster 账户名（不能与 `transferPairs` 重复，也不能与 `transferPairs` 共用 `signer`；可以是同一主钱包名下新开的子账号，见第 10 节）。
 - `binanceSource`（可选，默认 `'oil'`）：`'oil'` 复用 `oil` 配置的 Binance 账户；`'dedicated'` 须同时填写 `binanceAccount`（`{ accountId, accountMode, credentialVersion }`）并在 `secrets.json` 中配 `asterWickBinance`（`{ apiKey, apiSecret }`）。
 - **页面直接录入（v0.186.0 起，默认推荐）**：不要求修改 `config.json` 与 `secrets.json`，见第 9 节。当 `config.json` 配置了 `asterWick` 时，以 `config.json` 为托管优先（页面只读）。
 
@@ -175,3 +175,16 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 热更换与移除须在引擎空闲（`stopped`，或零实盘持仓/挂单/对冲/待核对的 `halted`）时执行，经同步原子守卫 `tryBeginDeactivate()` 封闭与并发 `start`/`config` 的竞态。
   - 录入、更换与移除均推送脱敏的飞书进度通知（仅含首尾脱敏地址，不含任何私钥或 API 密钥）；非 HTTPS 非本机打开页面时表单顶部展示明文风险提醒。
 - **回滚到 `v0.185.1`**：先在页面停止策略；若不想在服务器保留页面录入的私钥文件，在「参数与风控 → 账户与凭据管理」点击「移除账户凭据」后再回退。`v0.185.1` 及更早版本忽略 `aster-wick-credentials.json` 与 `aster-wick-account.json`；使用 `config.json` 托管的不受影响。
+
+---
+
+## 10. 账户地址文案与冲突报错（v0.186.2，R1）
+
+- **回滚基线**：`v0.186.1`。只改文案与报错文本，接受与拒绝的判定不变，不改凭据文件、状态库与接口字段。
+- **起因**：页面栏名写「Aster 主钱包地址（user）」，用户想用配对所在主钱包名下的子账号时填了主钱包地址，被 `shared_wallet` 拒绝，报错又只说“已被其他账户或模块使用”，看不出撞了谁、该填什么。
+- **`user` 的含义**：实际下单账户自己的地址。配对的多侧、空侧子账号也是各自用子账号地址作 `user`、各自的 API 钱包签名（`src/aster/trading.ts`）。所以接针可以用**同一主钱包名下新开的子账号**：填该子账号的地址与单独授权给它的 API 钱包。冲突校验只比对地址本身（`secrets.json` `accounts` 的全部 `user` 与 `signer`、MEV 热钱包、Apyx 钱包），不查所属主钱包。
+- **仍然拒绝**：主钱包自己的地址（配对的主账户已登记在 `accounts`）、配对已在用的多侧或空侧子账号、任何已登记账户在用的 API 钱包。
+- **改动**：
+  - 栏名改为「Aster 账户地址（user）」，提示写明可填独立钱包或子账号地址、不填主钱包地址；相关校验文案同步把「主钱包地址」改为「账户地址」。
+  - `shared_wallet` 与 `shared_signer` 的报错指出撞上的是哪一项（如「ASTER 账户「main」的账户地址」「MEV 热钱包」）并给出子账号的填法。归属由 `AsterWickSetupConflicts.describeAddress` 提供（`src/service/main.ts`），只在已判定冲突后用于拼文案，不参与判定；未提供时退回通用说法。保存时与启动时的校验共用同一文案。
+- **待实测**：同一主钱包名下第三个子账号实盘跑接针尚未在真实账户上验证（子账号间保证金隔离、单向持仓模式、用户流），按第 8 节清单先影子后小额核对，结果回填 [live-results.md](live-results.md)。

@@ -265,12 +265,34 @@ test('表单解析与冲突矩阵：自动推导 signer、拒绝共用钱包/sig
   // Shared user or shared signer with transferPairs / MEV rejected
   assert.throws(
     () => parseAsterWickSetup({ asterUser: USER_OTHER, asterPrivateKey: KEY_A, binanceSource: 'oil' }, conflicts),
-    (err: unknown) => err instanceof ContractError && err.code === 'shared_wallet',
+    (err: unknown) => err instanceof ContractError && err.code === 'shared_wallet' && /其他账户或模块在用的地址/.test(err.message) && /子账号自己的地址/.test(err.message),
   );
   assert.throws(
     () => parseAsterWickSetup({ asterUser: USER_A, asterPrivateKey: KEY_OTHER, binanceSource: 'oil' }, conflicts),
     (err: unknown) => err instanceof ContractError && err.code === 'shared_signer',
   );
+  // The rejection names the colliding owner when the service can tell: the hook gets the lower-cased address,
+  // is not asked when nothing collides, and the message never echoes the key.
+  const asked: string[] = [];
+  const named: AsterWickSetupConflicts = {
+    ...conflicts,
+    describeAddress: address => {
+      asked.push(address);
+      return address === USER_OTHER.toLowerCase() ? ' ASTER 账户「main」的账户地址' : ' ASTER 账户「main」的 API 钱包';
+    },
+  };
+  assert.throws(
+    () => parseAsterWickSetup({ asterUser: `0x${USER_OTHER.slice(2).toUpperCase()}`, asterPrivateKey: KEY_A, binanceSource: 'oil' }, named),
+    (err: unknown) => err instanceof ContractError && err.code === 'shared_wallet' && err.message.includes('ASTER 账户「main」的账户地址') && !err.message.includes(KEY_A.slice(2)),
+  );
+  assert.throws(
+    () => parseAsterWickSetup({ asterUser: USER_A, asterPrivateKey: KEY_OTHER, binanceSource: 'oil' }, named),
+    (err: unknown) => err instanceof ContractError && err.code === 'shared_signer' && err.message.includes('ASTER 账户「main」的 API 钱包') && !err.message.includes(KEY_OTHER.slice(2)),
+  );
+  assert.deepEqual(asked, [USER_OTHER.toLowerCase(), SIGNER_OTHER.toLowerCase()]);
+  asked.length = 0;
+  parseAsterWickSetup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil' }, named);
+  assert.deepEqual(asked, [], '没有冲突时不询问归属');
 
   // Oil unavailable rejected with 409
   assert.throws(
@@ -527,7 +549,7 @@ test('config.json 托管优先且页面只读；启动期磁盘凭据冲突降�
     const cState = conflictMgr.views.state() as { setup: AsterWickSetupView };
     assert.equal(cState.setup.stage, 'none');
     assert.equal(cState.setup.storedFileOnDisk, true);
-    assert.match(cState.setup.error ?? '', /必须使用独立专用账户/);
+    assert.match(cState.setup.error ?? '', /接针不能与它共用同一个账户/);
 
     // Clear broken/conflicted file via confirm: 'clear'
     await conflictMgr.views.reset({ confirm: 'clear' });

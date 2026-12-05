@@ -186,6 +186,7 @@ const wickManager = setupMode
       oilBinanceBinding: binanceBinding,
       oilBinanceCredentials: { apiKey: 'demo-oil-key', apiSecret: 'demo-oil-secret' },
       otherAddresses: () => ['0x9999999999999999999999999999999999999999'],
+      describeAddress: () => ' ASTER 账户「main」的账户地址',
       asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
       executorDb: store.db,
     }, dir, {

@@ -51,6 +51,8 @@ export interface AsterWickSource {
   oilBinanceCredentials?: LiveCredentials;
   /** Dynamic list of other wallet/signer addresses (secrets.accounts + mev + apyx hot wallets). */
   otherAddresses: () => readonly string[];
+  /** Names the owner of one of those addresses (lower-cased) for the rejection text; optional and never decides a conflict. */
+  describeAddress?: (address: string) => string | null;
   /** Optional peer modules sharing the oil Binance account (e.g. Apyx STRCUSDT hedger) for L205 exclusion. */
   peerBusySymbols?: () => ReadonlySet<string>;
   /** Shared AsterClient (shares global RequestBudget and IP_CEILING). */
@@ -186,6 +188,7 @@ export function openAsterWick(
 
   const currentConflicts = (): AsterWickSetupConflicts => ({
     otherAddresses: source.otherAddresses(),
+    ...(source.describeAddress ? { describeAddress: source.describeAddress } : {}),
     oilBinanceBinding: source.oilBinanceBinding,
     oilBinanceApiKey: source.oilBinanceCredentials?.apiKey,
   });
@@ -565,7 +568,7 @@ export function openAsterWick(
     const prevIdentity = activeIdentity;
     if (prevIdentity) {
       if (confirm !== prevIdentity.aster.user.toLowerCase()) {
-        throw new ContractError(400, 'confirm_required', '须带上当前 Aster 主钱包地址确认移除');
+        throw new ContractError(400, 'confirm_required', '须带上当前 Aster 账户地址确认移除');
       }
     } else if (storedFileOnDisk) {
       if (confirm !== 'clear') {

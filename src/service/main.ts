@@ -731,6 +731,16 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
       ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []),
     ],
+    // 只用于拒绝文案：指出撞上的是哪个已登记账户，方便分清主钱包与子账号（docs/aster-wick.md 第 10 节）。
+    describeAddress: address => {
+      for (const [name, account] of secrets.accounts) {
+        if (account.user.toLowerCase() === address) return ` ASTER 账户「${name}」的账户地址`;
+        if (account.signer.toLowerCase() === address) return ` ASTER 账户「${name}」的 API 钱包`;
+      }
+      if (mev.operatorAddress()?.toLowerCase() === address) return ' MEV 热钱包';
+      if (apyxRef?.walletAddress()?.toLowerCase() === address) return ' Apyx 钱包';
+      return null;
+    },
     peerBusySymbols: () => (apyx ? apyx.busySymbols() : new Set()),
     asterClient: client,
     executorDb: store.db,

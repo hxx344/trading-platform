@@ -12,6 +12,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["scripts/dev-varlighter.ts", "--port", "4746"],
       "port": 4746
+    },
+    {
+      "name": "aster-wick-setup-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-aster-wick.ts", "--port", "4740", "--setup"],
+      "port": 4740
     }
   ]
 }

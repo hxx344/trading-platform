@@ -69,7 +69,7 @@ function CredentialsFormFields({
           <small className="muted">仅用于页面展示（字母、数字、_ 或 -，默认 wick）。</small>
         </label>
         <label className="aw-field">
-          <span>Aster 主钱包地址（user）</span>
+          <span>Aster 账户地址（user）</span>
           <input
             className="aw-input aw-mono"
             autoComplete="off"
@@ -78,7 +78,7 @@ function CredentialsFormFields({
             onChange={e => setField('asterUser', e.target.value)}
             placeholder="0x…"
           />
-          <small className="muted">必须专用，不能与划转配对或其他模块共用，且须为单向持仓模式（One-Way）。</small>
+          <small className="muted">填实际下单账户自己的地址：可以是独立钱包，也可以是主钱包名下新开的子账号（填子账号地址，不填主钱包地址）。不能是划转配对或其他模块已在用的账户，且须为单向持仓模式（One-Way）。</small>
         </label>
         <label className="aw-field">
           <span>Aster API 钱包私钥（privateKey）</span>
@@ -91,7 +91,7 @@ function CredentialsFormFields({
             onChange={e => setField('asterPrivateKey', e.target.value)}
             placeholder="64 位十六进制（可带 0x）"
           />
-          <small className="muted">须为独立 API 签名钱包私钥（不能是主钱包自身私钥，也不得与划转配对共用）。</small>
+          <small className="muted">须为给这个账户单独授权的 API 钱包私钥（不能是账户钱包自身的私钥，也不得与划转配对共用）。</small>
         </label>
         <label className="aw-field">
           <span>Aster API 钱包地址核对（signer，可选）</span>

@@ -76,6 +76,8 @@ export interface AsterWickSetupView {
 export interface AsterWickSetupConflicts {
   /** Wallet/signer addresses belonging to transferPairs, secrets.accounts, or MEV hot wallet. */
   otherAddresses: readonly string[];
+  /** Names the owner of a lower-cased address in otherAddresses for the rejection text only; never decides a conflict. */
+  describeAddress?: (address: string) => string | null;
   /** Active oil Binance account binding, if oil module is active with Binance. */
   oilBinanceBinding?: AccountBinding;
   /** Active oil Binance API key (never returned or logged) to block key reuse under a forged UID. */
@@ -432,11 +434,14 @@ export function checkStoredCredentialsConflicts(
   conflicts: AsterWickSetupConflicts,
 ): void {
   const others = new Set(conflicts.otherAddresses.map(a => a.trim().toLowerCase()).filter(Boolean));
-  if (others.has(creds.aster.user.toLowerCase())) {
-    throw new ContractError(400, 'shared_wallet', '该 Aster 主钱包地址已被本平台其他账户或模块使用，Aster 接针必须使用独立专用账户');
+  const owner = (address: string): string => conflicts.describeAddress?.(address) ?? '其他账户或模块在用的地址';
+  const user = creds.aster.user.toLowerCase();
+  if (others.has(user)) {
+    throw new ContractError(400, 'shared_wallet', `填写的 Aster 账户地址是本平台${owner(user)}，接针不能与它共用同一个账户。若想用同一主钱包名下的子账号，请新开一个子账号并填该子账号自己的地址，不要填主钱包地址`);
   }
-  if (others.has(creds.aster.signer.toLowerCase())) {
-    throw new ContractError(400, 'shared_signer', '该 API 签名钱包已被本平台其他账户或模块使用；为防队列争抢 ADL/划转，须使用独立 API 钱包');
+  const signer = creds.aster.signer.toLowerCase();
+  if (others.has(signer)) {
+    throw new ContractError(400, 'shared_signer', `这把私钥对应的 API 钱包是本平台${owner(signer)}；为防队列争抢 ADL/划转，请给接针账户单独授权一个新的 API 钱包`);
   }
   if (creds.binanceSource === 'oil') {
     if (!conflicts.oilBinanceBinding) {
@@ -486,7 +491,7 @@ export function parseAsterWickSetup(
 
   const rawUser = typeof raw.asterUser === 'string' ? raw.asterUser.trim() : '';
   if (!ADDRESS_RE.test(rawUser) || /^0x0{40}$/i.test(rawUser)) {
-    throw new ContractError(400, 'invalid_user', 'Aster 主钱包地址须为 0x 开头的 40 位十六进制地址');
+    throw new ContractError(400, 'invalid_user', 'Aster 账户地址须为 0x 开头的 40 位十六进制地址');
   }
 
   const rawKey = typeof raw.asterPrivateKey === 'string' ? raw.asterPrivateKey.trim() : '';

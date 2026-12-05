@@ -509,7 +509,7 @@ export function asterWickSetupRequest(
   }
   const user = form.asterUser.trim();
   if (!/^0x[0-9a-fA-F]{40}$/.test(user) || /^0x0{40}$/i.test(user)) {
-    return { ok: false, message: 'Aster 主钱包地址须为 0x 开头的 40 位十六进制地址' };
+    return { ok: false, message: 'Aster 账户地址须为 0x 开头的 40 位十六进制地址' };
   }
   const rawKey = form.asterPrivateKey.trim().replace(/^0x/i, '');
   if (!/^[0-9a-fA-F]{64}$/.test(rawKey)) {
@@ -520,7 +520,7 @@ export function asterWickSetupRequest(
     return { ok: false, message: 'Aster API 钱包地址（signer）须为 0x 开头的 40 位十六进制地址' };
   }
   if (signer && signer.toLowerCase() === user.toLowerCase()) {
-    return { ok: false, message: 'Aster API 钱包地址（signer）不能与主钱包地址相同，必须使用独立 API 钱包' };
+    return { ok: false, message: 'Aster API 钱包地址（signer）不能与账户地址相同，必须使用独立 API 钱包' };
   }
 
   const body: Record<string, unknown> = {

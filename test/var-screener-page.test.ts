@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import type { VarScreenerItem, VarScreenerView } from '../src/var-screener/model.ts';
 import {
   DEFAULT_VAR_SCREENER_FILTERS,
+  advancedFilterCount,
   comparePaybackAsc,
   computeBestFundingGap,
   computePairPayback,
@@ -27,6 +28,7 @@ import {
   sanitizeFilters,
   selectWatchSymbols,
   stabilityGradeLabel,
+  summarizeScreenerHealth,
   varFundingStatsRetention,
   varScreenerRetention,
 } from '../web/src/var-screener.ts';
@@ -631,4 +633,35 @@ test('页面资源保留策略：有效期内切回免重读、超期保留旧�
   assert.equal(expiredSnap!.data, null);
   assert.equal(timers.size, 0, '401 后不排下一次自动重试定时器');
   leave5();
+});
+
+test('页头汇总胶囊：按需数据源待机不算异常，必备数据源未就绪时不报正常，warn 点名', () => {
+  assert.deepEqual(
+    summarizeScreenerHealth([{ label: '统计', tone: 'ok', core: true }, { label: '实时价', tone: 'muted' }]),
+    { text: '数据正常', tone: 'ok' },
+  );
+  assert.deepEqual(
+    summarizeScreenerHealth([{ label: '统计', tone: 'muted', core: true }, { label: '开休市', tone: 'ok', core: true }, { label: '实时价', tone: 'muted' }]),
+    { text: '等待数据', tone: 'muted' },
+  );
+  assert.deepEqual(
+    summarizeScreenerHealth([
+      { label: '统计', tone: 'ok' },
+      { label: '他所费率', tone: 'warn' },
+      { label: '历史资金费', tone: 'warn' },
+    ]),
+    { text: '异常：他所费率、历史资金费', tone: 'warn' },
+  );
+});
+
+test('更多筛选计数：只数折叠区内偏离默认值的条件', () => {
+  assert.equal(advancedFilterCount(DEFAULT_VAR_SCREENER_FILTERS), 0);
+  assert.equal(advancedFilterCount({
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    query: 'btc', sort: 'paybackAsc', category: 'crypto', externalVenue: 'binance', maxOiUsd: null, maxSpreadBps: 3, onlyOpen: false,
+  }), 0);
+  assert.equal(advancedFilterCount({
+    ...DEFAULT_VAR_SCREENER_FILTERS,
+    spreadTier: 'base', hideStale: false, maxPaybackDays: 3, minVolume24hUsd: 1000,
+  }), 4);
 });

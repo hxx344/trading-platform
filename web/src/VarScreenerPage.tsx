@@ -17,12 +17,12 @@ import {
   VAR_SCREENER_READ_TIMEOUT_MS,
   VAR_SCREENER_REFRESH_MS,
   VAR_SCREENER_WATCH_PATH,
+  advancedFilterCount,
   externalFundingStatusText,
   filterAndRankVarScreener,
   formatBps,
   formatFunding,
   formatFundingGap,
-  formatIntervalRate,
   formatPayback,
   formatPrice,
   formatUsd,
@@ -37,10 +37,10 @@ import {
   saveVarScreenerFilters,
   selectWatchSymbols,
   stabilityGradeLabel,
+  summarizeScreenerHealth,
   varFundingStatsRetention,
   varScreenerRetention,
   venueLabel,
-  venueShortLabel,
   type ExternalExecMode,
   type FundingHistoryWindow,
   type MetricBasis,
@@ -48,6 +48,7 @@ import {
   type SortMode,
   type SpreadTier,
   type StabilityFilter,
+  type StatusTone,
   type VarScreenerFilters,
   type VarScreenerFundingStatsView,
   type VarScreenerRow,
@@ -60,7 +61,7 @@ const VarScreenerHistoryPanel = lazy(() => import('./VarScreenerHistoryPanel.tsx
 // Var 标的筛选页（#/var-screener，docs/var-screener.md）：
 // 展示全量 Variational 标的的 OI、三档点差与开休市状态，按「低 OI + 低点差」双低口径筛选并订阅前 20 个候选的 WS 实时标记价。
 
-const OI_PRESETS: readonly { label: string; value: number | null }[] = [
+const OI_PRESETS: readonly Preset[] = [
   { label: '2万', value: 20_000 },
   { label: '5万', value: 50_000 },
   { label: '10万', value: 100_000 },
@@ -68,7 +69,7 @@ const OI_PRESETS: readonly { label: string; value: number | null }[] = [
   { label: '不限', value: null },
 ];
 
-const SPREAD_PRESETS: readonly { label: string; value: number | null }[] = [
+const SPREAD_PRESETS: readonly Preset[] = [
   { label: '3 bp', value: 3 },
   { label: '5 bp', value: 5 },
   { label: '10 bp', value: 10 },
@@ -76,7 +77,7 @@ const SPREAD_PRESETS: readonly { label: string; value: number | null }[] = [
   { label: '不限', value: null },
 ];
 
-const PAYBACK_PRESETS: readonly { label: string; value: number | null }[] = [
+const PAYBACK_PRESETS: readonly Preset[] = [
   { label: '1天', value: 1 },
   { label: '3天', value: 3 },
   { label: '7天', value: 7 },
@@ -84,8 +85,17 @@ const PAYBACK_PRESETS: readonly { label: string; value: number | null }[] = [
   { label: '不限', value: null },
 ];
 
+const SPREAD_TIER_OPTIONS: readonly (readonly [SpreadTier, string])[] = [['base', 'Base'], ['1k', '1k'], ['100k', '100k']];
+const BASIS_OPTIONS: readonly (readonly [MetricBasis, string])[] = [['current', '当前'], ['median24h', '24h 中位']];
+const WINDOW_OPTIONS: readonly (readonly [FundingHistoryWindow, string])[] = FUNDING_HISTORY_WINDOWS.map(w => [w, w] as const);
+const PAYBACK_BASIS_OPTIONS: readonly (readonly [PaybackBasis, string])[] = [['current', '即时费差'], ['history', '历史均值']];
+const EXEC_MODE_OPTIONS: readonly (readonly [ExternalExecMode, string])[] = [['taker', '吃单 Taker'], ['maker', '挂单 0费']];
+
 const PAGE_LIMIT = 100;
 const WATCH_RENEW_MS = 60_000;
+const TABLE_COLUMNS = 10;
+
+interface Preset { label: string; value: number | null }
 
 function parseInputNumber(text: string): number | null {
   const trimmed = text.trim();
@@ -110,6 +120,64 @@ function ageLabel(at: number | null, now: number): string {
   return min < 60 ? `${min}m 前` : `${Math.round(min / 60)}h 前`;
 }
 
+const toneClass = (tone: StatusTone) => (tone === 'ok' ? 'mint' : tone === 'warn' ? 'amber' : '');
+
+function Seg<T extends string>({ label, options, value, onChange }: {
+  label: string;
+  options: readonly (readonly [T, string])[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return <div className="var-screener-field">
+    <span className="var-screener-label">{label}</span>
+    <div className="var-screener-seg" role="group" aria-label={label}>
+      {options.map(([key, text]) => (
+        <button key={key} type="button" className={value === key ? 'active' : ''} aria-pressed={value === key} onClick={() => onChange(key)}>
+          {text}
+        </button>
+      ))}
+    </div>
+  </div>;
+}
+
+function NumberField({ id, label, value, placeholder, min, max, step, presets, inline = false, parse = parseInputNumber, onChange }: {
+  id: string;
+  label: string;
+  value: number | null;
+  placeholder: string;
+  min: number;
+  max?: number;
+  step: number;
+  presets?: readonly Preset[];
+  inline?: boolean;
+  parse?: (text: string) => number | null;
+  onChange: (value: number | null) => void;
+}) {
+  const input = <input
+    id={id}
+    type="number"
+    min={min}
+    max={max}
+    step={step}
+    value={value ?? ''}
+    placeholder={placeholder}
+    onChange={event => onChange(parse(event.target.value))}
+  />;
+  return <div className={inline ? 'var-screener-inline' : 'var-screener-field'}>
+    <label htmlFor={id}>{label}</label>
+    {presets ? <div className="var-screener-input-presets">
+      {input}
+      <div className="var-screener-presets">
+        {presets.map(p => (
+          <button key={p.label} type="button" className={value === p.value ? 'active' : ''} onClick={() => onChange(p.value)}>
+            {p.label}
+          </button>
+        ))}
+      </div>
+    </div> : input}
+  </div>;
+}
+
 const VarScreenerTableRow = memo(function VarScreenerTableRow({
   row,
   rank,
@@ -132,117 +200,85 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
   onToggleExpand: (ticker: string) => void;
 }) {
   const { item, visibleExternalFunding, bestFundingGap, focusStability, focusPayback, focusVenue, directionFlipped } = row;
-  const liveState = item.livePrice.state;
-  const priceShown = liveState === 'live' && item.livePrice.markPrice !== null
-    ? item.livePrice.markPrice
-    : item.markPrice;
-  const tierSub = `B ${formatBps(item.spreadBaseBps)} · 1k ${formatBps(item.spread1kBps)} · 100k ${formatBps(item.spread100kBps)}`;
-  const top4 = visibleExternalFunding.slice(0, 4);
-  const extraCount = visibleExternalFunding.length - top4.length;
+  const live = item.livePrice.state === 'live' && item.livePrice.markPrice !== null;
+  const priceShown = live ? item.livePrice.markPrice : item.markPrice;
+  const priceTitle = live
+    ? `WS 实时价 · 漂移 ${item.livePrice.driftBps !== null ? `${item.livePrice.driftBps >= 0 ? '+' : ''}${item.livePrice.driftBps.toFixed(1)} bp` : '—'} · ${item.livePrice.receivedAt !== null ? clock(item.livePrice.receivedAt) : '—'}`
+    : `统计标记价 · 报价 ${ageLabel(item.quoteUpdatedAt, serverNow)}${item.livePrice.state === 'unsupported' ? ' · 实时价不支持' : item.livePrice.state === 'pending' ? ' · 实时价订阅中' : ''}`;
   const nativeHref = hasNativeSpread ? varScreenerNativeHref(item) : null;
   return <Fragment>
     <tr data-ticker={item.ticker}>
-      <td className="num">{rank}</td>
       <td>
         <div className="var-screener-sym">
+          <span className="var-screener-rank">{rank}</span>
           <span className={`var-status-dot ${item.marketStatus}`} title={item.marketStatus === 'open' ? '开市中' : item.marketStatus === 'closed' ? '休市中' : '状态未知'} />
-          <strong>{item.symbol}</strong>
+          <strong title={item.name || item.ticker}>{item.symbol}</strong>
           <span className="var-badge">{CATEGORY_LABELS[item.category]}</span>
           {item.contractType === 'swap' ? <span className="var-badge swap">{CONTRACT_LABELS.swap}</span> : null}
           {item.marketStatus === 'closed' ? <span className="var-badge closed">休市</span> : null}
           {row.staleQuote ? <span className="var-badge stale">报价较旧</span> : null}
           {nativeHref ? <a className="var-native-jump" href={nativeHref} title={`跳转原生跨所详情与交易：${item.symbol}`}>跨所</a> : null}
         </div>
-        <small className="var-screener-sub">{item.name || item.ticker}</small>
       </td>
-      <td className="num">
+      <td
+        className="num"
+        title={row.oiPercentile !== null && row.spreadPercentile !== null
+          ? `OI 全市场分位 P${Math.round(row.oiPercentile)} · 点差分位 P${Math.round(row.spreadPercentile)}`
+          : undefined}
+      >
         <strong className={row.score !== null && row.score >= 80 ? 'ok' : ''}>{row.score ?? '—'}</strong>
-        <small className="var-screener-sub">
-          {row.oiPercentile !== null && row.spreadPercentile !== null
-            ? `OI P${Math.round(row.oiPercentile)} · 差 P${Math.round(row.spreadPercentile)}`
-            : '—'}
-        </small>
       </td>
-      <td className="num">
+      <td className="num" title={`多 ${formatUsd(item.longOiUsd)} / 空 ${formatUsd(item.shortOiUsd)}`}>
         <strong>{formatUsd(row.oi)}</strong>
-        <small className="var-screener-sub">{formatUsd(item.longOiUsd)} / {formatUsd(item.shortOiUsd)}</small>
       </td>
-      <td className="num">
+      <td
+        className="num"
+        title={`Base ${formatBps(item.spreadBaseBps)} · 1k ${formatBps(item.spread1kBps)} · 100k ${formatBps(item.spread100kBps)}（24h 中位 ${formatBps(row.spreadMedian24h)}，${item.historySamples} 样本）`}
+      >
         <strong>{formatBps(row.spread)}</strong>
-        <small className="var-screener-sub">{tierSub}</small>
-      </td>
-      <td className="num">
-        <span>{formatBps(row.spreadMedian24h)}</span>
-        <small className="var-screener-sub">{item.historySamples} 样本</small>
-      </td>
-      <td className="num">
-        <div className="var-screener-price">
-          {liveState === 'live' ? <span className="var-live-tag">WS</span> : null}
-          {liveState === 'pending' ? <span className="var-live-tag pending">订阅中</span> : null}
-          {liveState === 'unsupported' ? <span className="var-live-tag warn">不支持</span> : null}
-          <strong>{formatPrice(priceShown)}</strong>
-        </div>
-        <small className="var-screener-sub">
-          {liveState === 'live'
-            ? `漂移 ${item.livePrice.driftBps !== null ? `${item.livePrice.driftBps >= 0 ? '+' : ''}${item.livePrice.driftBps.toFixed(1)} bp` : '—'} · ${item.livePrice.receivedAt !== null ? clock(item.livePrice.receivedAt) : '—'}`
-            : `报价 ${ageLabel(item.quoteUpdatedAt, serverNow)}`}
-        </small>
+        <small className="var-screener-sub">中位 {formatBps(row.spreadMedian24h)}</small>
       </td>
       <td className="num">{formatUsd(item.volume24hUsd)}</td>
-      <td className="num">
-        <strong className={item.fundingAnnualized !== null ? (item.fundingAnnualized > 0 ? 'ok' : item.fundingAnnualized < 0 ? 'err' : '') : ''}>
+      <td className="num" title={priceTitle}>
+        <div className="var-screener-price">
+          {live ? <span className="var-live-dot" role="img" aria-label="WS 实时价" /> : null}
+          <span>{formatPrice(priceShown)}</span>
+        </div>
+      </td>
+      <td
+        className="num"
+        title={item.fundingIntervalS !== null ? `结算周期 ${Math.round((item.fundingIntervalS / 3600) * 100) / 100}h` : undefined}
+      >
+        <span className={item.fundingAnnualized !== null ? (item.fundingAnnualized > 0 ? 'ok' : item.fundingAnnualized < 0 ? 'err' : '') : ''}>
           {formatFunding(item.fundingAnnualized)}
-        </strong>
-        <small className="var-screener-sub">
-          {item.fundingIntervalS !== null ? `${Math.round((item.fundingIntervalS / 3600) * 100) / 100}h 周期` : '—'}
-        </small>
+        </span>
       </td>
       <td className="var-ext-cell">
         {visibleExternalFunding.length === 0 ? (
           <span className="muted">—</span>
         ) : (
-          <div className="var-ext-wrap">
-            <div className="var-ext-head">
-              {bestFundingGap ? (
-                <span
+          <div className="var-ext-head">
+            <div>
+              {bestFundingGap ? <>
+                <strong
                   className={`var-ext-gap${bestFundingGap.absGapAnnualized >= 0.15 ? ' high' : ''}`}
                   title={`Var ${formatFunding(bestFundingGap.varAnnualized)} 对 ${venueLabel(bestFundingGap.venue)}（${bestFundingGap.symbol}）${formatFunding(bestFundingGap.extAnnualized)}`}
                 >
-                  差 {formatFundingGap(bestFundingGap.absGapAnnualized)} · {fundingGapDirectionText(bestFundingGap.direction, bestFundingGap.venue, true)}
-                </span>
-              ) : (
-                <span className="muted">共 {visibleExternalFunding.length} 所</span>
-              )}
-              <button
-                type="button"
-                className="var-ext-toggle"
-                aria-expanded={isExpanded}
-                aria-label={isExpanded ? `收起 ${item.symbol} 他所资金费明细与曲线` : `展开 ${item.symbol} 他所资金费明细与曲线`}
-                onClick={() => onToggleExpand(item.ticker)}
-              >
-                {isExpanded ? '收起' : `曲线/明细(${visibleExternalFunding.length})`}
-              </button>
+                  {formatFundingGap(bestFundingGap.absGapAnnualized)}
+                </strong>
+                <small className="var-screener-sub">{fundingGapDirectionText(bestFundingGap.direction, bestFundingGap.venue, true)}</small>
+              </> : <span className="muted">共 {visibleExternalFunding.length} 所</span>}
             </div>
-            <div className="var-ext-chips">
-              {top4.map(ext => (
-                <span
-                  key={ext.venue}
-                  className={`var-ext-chip${ext.annualized > 0 ? ' pos' : ext.annualized < 0 ? ' neg' : ''}`}
-                  title={`${venueLabel(ext.venue)} ${ext.symbol}：年化 ${formatFunding(ext.annualized)}（单期 ${formatIntervalRate(ext.rate, ext.intervalHours)}）`}
-                >
-                  {venueShortLabel(ext.venue)} {formatFunding(ext.annualized)}
-                </span>
-              ))}
-              {extraCount > 0 && !isExpanded ? (
-                <button
-                  type="button"
-                  className="var-ext-chip more"
-                  onClick={() => onToggleExpand(item.ticker)}
-                >
-                  +{extraCount}
-                </button>
-              ) : null}
-            </div>
+            <button
+              type="button"
+              className="var-ext-toggle"
+              aria-expanded={isExpanded}
+              aria-label={isExpanded ? `收起 ${item.symbol} 他所资金费明细与曲线` : `展开 ${item.symbol} 他所资金费明细与曲线`}
+              title={`${visibleExternalFunding.length} 所资金费明细与历史曲线`}
+              onClick={() => onToggleExpand(item.ticker)}
+            >
+              {isExpanded ? '收起' : '明细'}
+            </button>
           </div>
         )}
       </td>
@@ -250,21 +286,26 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
         {!focusStability ? (
           <span className="muted">—</span>
         ) : (
-          <div className="var-stab-wrap">
+          <div
+            className="var-stab-wrap"
+            title={`${focusVenue ? `${venueLabel(focusVenue)} · ` : ''}${focusStability.sufficient ? `历史均值费差 ${formatFunding(focusStability.meanDiff)} · 方向翻转 ${focusStability.flips} 次 · ` : ''}${focusStability.samples} 个样本`}
+          >
             <div className="var-stab-head">
               <span className={`var-stab-badge ${focusStability.grade}`}>{stabilityGradeLabel(focusStability.grade)}</span>
               {directionFlipped ? <span className="var-stab-badge flipped">已反转</span> : null}
-              {focusVenue ? <span className="var-stab-venue">{venueShortLabel(focusVenue)}</span> : null}
             </div>
             <small className="var-screener-sub">
               {focusStability.sufficient
-                ? `均差 ${formatFunding(focusStability.meanDiff)} · 同向 ${focusStability.sameDirPct !== null ? `${focusStability.sameDirPct.toFixed(0)}%` : '—'} · 翻${focusStability.flips}`
+                ? `均 ${formatFunding(focusStability.meanDiff)} · 同向 ${focusStability.sameDirPct !== null ? `${focusStability.sameDirPct.toFixed(0)}%` : '—'}`
                 : `${focusStability.samples}点 / ${focusStability.spanHours.toFixed(1)}h`}
             </small>
           </div>
         )}
       </td>
-      <td className="num var-payback-cell">
+      <td
+        className="num var-payback-cell"
+        title={focusPayback ? `往返成本 ${formatBps(focusPayback.totalCostBps)}${focusVenue ? ` · ${venueLabel(focusVenue)}` : ''}` : undefined}
+      >
         {!focusPayback ? (
           <span className="muted">—</span>
         ) : (
@@ -272,17 +313,14 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
             <strong className={focusPayback.days !== null && Number.isFinite(focusPayback.days) && focusPayback.days <= 3 ? 'ok' : ''}>
               {formatPayback(focusPayback, paybackBasis)}
             </strong>
-            <small className="var-screener-sub">
-              成本 {formatBps(focusPayback.totalCostBps)}
-              {focusPayback.missingNote ? ` · ${focusPayback.missingNote}` : focusVenue ? ` · ${venueShortLabel(focusVenue)}` : ''}
-            </small>
+            {focusPayback.missingNote ? <small className="var-screener-sub">{focusPayback.missingNote}</small> : null}
           </>
         )}
       </td>
     </tr>
     {isExpanded && expandedFilters && visibleExternalFunding.length > 0 ? (
       <tr className="var-ext-detail-row" data-var-ext-detail={item.ticker}>
-        <td colSpan={12}>
+        <td colSpan={TABLE_COLUMNS}>
           <LazyBoundary key={item.ticker} what={`${item.symbol} 历史曲线`} className="var-hist-empty err">
             <Suspense fallback={<p className="var-hist-empty">正在加载历史曲线组件…</p>}>
               <VarScreenerHistoryPanel
@@ -302,7 +340,6 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
     ) : null}
   </Fragment>;
 });
-
 export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNativeSpread?: boolean; onExpired: () => void }) {
   const live = useLiveResource<VarScreenerView>(VAR_SCREENER_PATH, {
     intervalMs: VAR_SCREENER_REFRESH_MS,
@@ -314,6 +351,8 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
 
   const [filters, setFilters] = useState<VarScreenerFilters>(loadVarScreenerFilters);
   const [showAll, setShowAll] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showHealth, setShowHealth] = useState(false);
   const [expandedTickers, setExpandedTickers] = useState<Set<string>>(() => new Set());
   const deferredQuery = useDeferredValue(filters.query);
 
@@ -420,37 +459,51 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const restStale = data?.rest.stale === true || localRestStale || status === 'offline' || error !== null;
   const visibleRows = result ? (showAll ? result.rows : result.rows.slice(0, PAGE_LIMIT)) : [];
 
-  const toggleSortHeader = (col: SortMode) => {
-    updateFilters({ sort: col });
-  };
+  const restInfo: { text: string; tone: StatusTone } | null = data
+    ? data.rest.at
+      ? { text: `统计更新 ${clock(data.rest.at)}`, tone: restStale || syncingCached || data.rest.error ? 'warn' : 'ok' }
+      : { text: '统计 等待首轮', tone: restStale || data.rest.error ? 'warn' : 'muted' }
+    : null;
+  const healthParts = restInfo && statusInfo && pricesInfo && extFundingInfo && histFundingInfo ? [
+    { key: 'rest', label: '统计', core: true, ...restInfo },
+    { key: 'status-ws', label: '开休市', core: true, ...statusInfo },
+    { key: 'prices-ws', label: '实时价', ...pricesInfo },
+    { key: 'ext-funding', label: '他所费率', ...extFundingInfo },
+    { key: 'hist-funding', label: '历史资金费', ...histFundingInfo },
+  ] : null;
+  const health = healthParts ? summarizeScreenerHealth(healthParts) : null;
+  const advancedCount = advancedFilterCount(filters);
+  const sortBtn = (col: SortMode, label: string, arrow: string) => (
+    <button type="button" className={`var-screener-th-btn${filters.sort === col ? ' active' : ''}`} onClick={() => updateFilters({ sort: col })}>
+      {label}{filters.sort === col ? ` ${arrow}` : ''}
+    </button>
+  );
 
   return <section className="panel var-screener-panel" aria-label="Var 标的筛选" data-var-screener>
     <div className="section-head">
-      <div>
-        <h1>Var 标的筛选 · OI 与点差双低扫描</h1>
-        <p className="var-screener-subtitle">
-          全量统计来自 Variational REST（<code>/metadata/v2/stats</code>），开休市与候选实时标记价来自 WS，并对比其他交易所永续资金费率。
-        </p>
-      </div>
+      <h1>Var 标的筛选</h1>
       <div className="var-screener-statuses">
-        {data?.rest.at ? <span className={`connection ${restStale || syncingCached || data.rest.error ? 'amber' : 'mint'}`} data-var-rest>
-          <i />统计更新 {clock(data.rest.at)}
-        </span> : null}
-        {statusInfo ? <span className={`connection ${statusInfo.tone === 'ok' ? 'mint' : statusInfo.tone === 'warn' ? 'amber' : ''}`} data-var-status-ws>
-          <i />{statusInfo.text}
-        </span> : null}
-        {pricesInfo ? <span className={`connection ${pricesInfo.tone === 'ok' ? 'mint' : pricesInfo.tone === 'warn' ? 'amber' : ''}`} data-var-prices-ws>
-          <i />{pricesInfo.text}
-        </span> : null}
-        {extFundingInfo ? <span className={`connection ${extFundingInfo.tone === 'ok' ? 'mint' : extFundingInfo.tone === 'warn' ? 'amber' : ''}`} data-var-ext-funding>
-          <i />{extFundingInfo.text}
-        </span> : null}
-        {histFundingInfo ? <span className={`connection ${histFundingInfo.tone === 'ok' ? 'mint' : histFundingInfo.tone === 'warn' ? 'amber' : ''}`} data-var-hist-funding>
-          <i />{histFundingInfo.text}
-        </span> : null}
+        {health ? <button
+          type="button"
+          className={`connection var-screener-health ${toneClass(health.tone)}`}
+          aria-expanded={showHealth}
+          aria-controls={showHealth ? 'vs-health' : undefined}
+          data-var-health
+          onClick={() => setShowHealth(prev => !prev)}
+        >
+          <i />{health.text}{data?.rest.at ? ` · ${clock(data.rest.at)}` : ''}
+        </button> : null}
         <button type="button" className="button secondary" data-slot="button" onClick={() => { void refresh(); void statsLive.refresh(); }}>刷新</button>
       </div>
     </div>
+
+    {showHealth && healthParts ? <div className="var-screener-health-list" id="vs-health">
+      {healthParts.map(part => (
+        <span key={part.key} className={`connection ${toneClass(part.tone)}`} data-var-health-part={part.key}>
+          <i />{part.text}
+        </span>
+      ))}
+    </div> : null}
 
     {error && data ? <p className="panel-note err">页面拉取失败：{error.message}（停留在 {clock(receivedAt)}）</p> : null}
     {!error && data && status === 'offline' ? (
@@ -475,80 +528,62 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     ) : !result ? null : <>
       <div className="var-screener-kpis">
         <div className="var-screener-kpi">
-          <span>命中双低标的</span>
-          <strong>{result.rows.length} / {data.items.length}</strong>
-          <small>有效基准池 {result.eligibleCount} · 开市 {result.openCount} · 有他所费率 {result.matchedExternalCount}</small>
+          <span>命中标的</span>
+          <strong>{result.rows.length}<em> / {data.items.length}</em></strong>
+          <small>中位点差 {formatBps(result.medianSpreadBps)} · 中位 OI {formatUsd(result.medianOiUsd)}</small>
         </div>
         <div className="var-screener-kpi">
-          <span>命中最小 / 中位点差</span>
-          <strong>{formatBps(result.minSpreadBps)} / {formatBps(result.medianSpreadBps)}</strong>
-          <small>当前口径：{filters.spreadTier.toUpperCase()} · {filters.basis === 'median24h' ? '24h 中位' : '实时'}</small>
+          <span>最快点差回本</span>
+          <strong>{result.fastestPayback ? formatPayback(result.fastestPayback.payback, filters.paybackBasis) : '—'}</strong>
+          <small>{result.fastestPayback ? result.fastestPayback.symbol : '暂无可估算的配对'}</small>
         </div>
         <div className="var-screener-kpi">
-          <span>命中中位 OI · 平台总 OI</span>
-          <strong>{formatUsd(result.medianOiUsd)} / {formatUsd(data.platform.totalOpenInterestUsd)}</strong>
-          <small>24h 总成交 {formatUsd(data.platform.totalVolume24hUsd)}（平台 OI 为双边）</small>
-        </div>
-        <div className="var-screener-kpi">
-          <span>24h 滚动覆盖 · 最快点差回本</span>
-          <strong>
-            {result.fastestPayback
-              ? `${formatPayback(result.fastestPayback.payback, filters.paybackBasis)} (${result.fastestPayback.symbol})`
-              : `${data.history.windowHours.toFixed(1)}h · ${data.pricesWs.confirmedCount}/${data.pricesWs.limit}`}
-          </strong>
+          <span>最大跨所费差</span>
+          <strong>{result.topFundingGap ? formatFundingGap(result.topFundingGap.gap.absGapAnnualized) : '—'}</strong>
           <small>
-            稳定（较稳+）{result.stableCount} · WS {data.pricesWs.confirmedCount}/{data.pricesWs.limit}
-            {result.topFundingGap ? ` · 最大费差 ${formatFundingGap(result.topFundingGap.gap.absGapAnnualized)} (${result.topFundingGap.symbol}/${venueShortLabel(result.topFundingGap.gap.venue)})` : ''}
+            {result.topFundingGap
+              ? `${result.topFundingGap.symbol} · ${fundingGapDirectionText(result.topFundingGap.gap.direction, result.topFundingGap.gap.venue, true)}`
+              : '暂无可比的他所费率'}
           </small>
+        </div>
+        <div className="var-screener-kpi">
+          <span>资费较稳以上</span>
+          <strong>{result.stableCount}</strong>
+          <small>{filters.historyWindow} 窗口 · 有他所费率 {result.matchedExternalCount}</small>
         </div>
       </div>
 
       <div className="var-screener-controls">
         <div className="var-screener-row">
           <div className="var-screener-field var-screener-search">
-            <label htmlFor="vs-query">搜索标的 / 名称</label>
+            <label htmlFor="vs-query">搜索</label>
             <input
               id="vs-query"
               type="search"
               data-slot="input"
               value={filters.query}
               onChange={event => updateFilters({ query: event.target.value })}
-              placeholder="如 MCD EIDO 黄金"
+              placeholder="标的或名称，如 MCD 黄金"
             />
           </div>
 
           <div className="var-screener-field">
-            <span className="var-screener-label">点差档位</span>
-            <div className="var-screener-seg" role="group" aria-label="点差档位">
-              {(['base', '1k', '100k'] as readonly SpreadTier[]).map(tier => (
-                <button
-                  key={tier}
-                  type="button"
-                  className={filters.spreadTier === tier ? 'active' : ''}
-                  aria-pressed={filters.spreadTier === tier}
-                  onClick={() => updateFilters({ spreadTier: tier })}
-                >
-                  {tier === 'base' ? 'Base' : tier}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="var-screener-field">
-            <span className="var-screener-label">统计口径</span>
-            <div className="var-screener-seg" role="group" aria-label="统计口径">
-              {([['current', '当前'], ['median24h', '24h 中位']] as readonly [MetricBasis, string][]).map(([basis, label]) => (
-                <button
-                  key={basis}
-                  type="button"
-                  className={filters.basis === basis ? 'active' : ''}
-                  aria-pressed={filters.basis === basis}
-                  onClick={() => updateFilters({ basis })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <label htmlFor="vs-sort">排序</label>
+            <select
+              id="vs-sort"
+              value={filters.sort}
+              onChange={event => updateFilters({ sort: event.target.value as SortMode })}
+            >
+              <option value="score">双低综合分（高→低）</option>
+              <option value="spreadAsc">点差（低→高）</option>
+              <option value="oiAsc">总 OI（低→高）</option>
+              <option value="volumeDesc">24h 成交额（高→低）</option>
+              <option value="fundingAbsDesc">年化资金费绝对值</option>
+              <option value="fundingGapDesc">跨所资金费差（高→低）</option>
+              <option value="paybackAsc">点差回本（快→慢）</option>
+              <option value="stabilityDesc">资费稳定度（高→低）</option>
+              <option value="histGapDesc">历史均值费差（高→低）</option>
+            </select>
           </div>
 
           <div className="var-screener-field">
@@ -566,19 +601,6 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
           </div>
 
           <div className="var-screener-field">
-            <label htmlFor="vs-contract">合约类型</label>
-            <select
-              id="vs-contract"
-              value={filters.contractType}
-              onChange={event => updateFilters({ contractType: event.target.value as 'all' | ContractType })}
-            >
-              <option value="all">全部类型</option>
-              <option value="perpetual">永续（PERP）</option>
-              <option value="swap">差价（SWAP）</option>
-            </select>
-          </div>
-
-          <div className="var-screener-field">
             <label htmlFor="vs-ext-venue">他所资金费</label>
             <select
               id="vs-ext-venue"
@@ -592,202 +614,17 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
               ))}
             </select>
           </div>
-
-          <div className="var-screener-field">
-            <label htmlFor="vs-sort">排序方式</label>
-            <select
-              id="vs-sort"
-              value={filters.sort}
-              onChange={event => updateFilters({ sort: event.target.value as SortMode })}
-            >
-              <option value="score">双低综合分（高→低）</option>
-              <option value="spreadAsc">点差（低→高）</option>
-              <option value="oiAsc">总 OI（低→高）</option>
-              <option value="volumeDesc">24h 成交额（高→低）</option>
-              <option value="fundingAbsDesc">年化资金费绝对值</option>
-              <option value="fundingGapDesc">跨所资金费差（高→低）</option>
-              <option value="paybackAsc">点差回本（快→慢）</option>
-              <option value="stabilityDesc">资费稳定度（高→低）</option>
-              <option value="histGapDesc">历史均值费差（高→低）</option>
-            </select>
-          </div>
         </div>
 
-        <div className="var-screener-row">
-          <div className="var-screener-field">
-            <span className="var-screener-label">历史资金费窗口</span>
-            <div className="var-screener-seg" role="group" aria-label="历史资金费窗口">
-              {FUNDING_HISTORY_WINDOWS.map(w => (
-                <button
-                  key={w}
-                  type="button"
-                  className={filters.historyWindow === w ? 'active' : ''}
-                  aria-pressed={filters.historyWindow === w}
-                  onClick={() => updateFilters({ historyWindow: w as FundingHistoryWindow })}
-                >
-                  {w}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="var-screener-field">
-            <span className="var-screener-label">回本收益口径</span>
-            <div className="var-screener-seg" role="group" aria-label="回本收益口径">
-              {([['current', '即时费差'], ['history', '历史均值']] as readonly [PaybackBasis, string][]).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  className={filters.paybackBasis === mode ? 'active' : ''}
-                  aria-pressed={filters.paybackBasis === mode}
-                  onClick={() => updateFilters({ paybackBasis: mode })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="var-screener-field">
-            <span className="var-screener-label">外所成本方式</span>
-            <div className="var-screener-seg" role="group" aria-label="外所成本方式">
-              {([['taker', '吃单 Taker'], ['maker', '挂单 0费']] as readonly [ExternalExecMode, string][]).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  className={filters.extExecMode === mode ? 'active' : ''}
-                  aria-pressed={filters.extExecMode === mode}
-                  onClick={() => updateFilters({ extExecMode: mode })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="var-screener-field">
-            <label htmlFor="vs-stability">资费稳定度</label>
-            <select
-              id="vs-stability"
-              value={filters.stabilityFilter}
-              onChange={event => updateFilters({ stabilityFilter: event.target.value as StabilityFilter })}
-            >
-              <option value="all">全部稳定度</option>
-              <option value="sufficient">仅样本充足</option>
-              <option value="medium_plus">较稳及以上</option>
-              <option value="high">仅高稳</option>
-            </select>
-          </div>
-
-          <div className="var-screener-field">
-            <label htmlFor="vs-max-payback">回本上限（天）</label>
-            <div className="var-screener-input-presets">
-              <input
-                id="vs-max-payback"
-                type="number"
-                min={0.01}
-                max={365}
-                step={0.5}
-                value={filters.maxPaybackDays ?? ''}
-                placeholder="不限"
-                onChange={event => updateFilters({ maxPaybackDays: parsePaybackDaysInput(event.target.value) })}
-              />
-              <div className="var-screener-presets">
-                {PAYBACK_PRESETS.map(p => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={filters.maxPaybackDays === p.value ? 'active' : ''}
-                    onClick={() => updateFilters({ maxPaybackDays: p.value })}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="var-screener-row">
-          <div className="var-screener-field">
-            <label htmlFor="vs-max-oi">总 OI 上限（USDC）</label>
-            <div className="var-screener-input-presets">
-              <input
-                id="vs-max-oi"
-                type="number"
-                min={0}
-                step={1000}
-                value={filters.maxOiUsd ?? ''}
-                placeholder="不限"
-                onChange={event => updateFilters({ maxOiUsd: parseInputNumber(event.target.value) })}
-              />
-              <div className="var-screener-presets">
-                {OI_PRESETS.map(p => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={filters.maxOiUsd === p.value ? 'active' : ''}
-                    onClick={() => updateFilters({ maxOiUsd: p.value })}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="var-screener-field">
-            <label htmlFor="vs-max-spread">点差上限（bp）</label>
-            <div className="var-screener-input-presets">
-              <input
-                id="vs-max-spread"
-                type="number"
-                min={0}
-                step={0.5}
-                value={filters.maxSpreadBps ?? ''}
-                placeholder="不限"
-                onChange={event => updateFilters({ maxSpreadBps: parseInputNumber(event.target.value) })}
-              />
-              <div className="var-screener-presets">
-                {SPREAD_PRESETS.map(p => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={filters.maxSpreadBps === p.value ? 'active' : ''}
-                    onClick={() => updateFilters({ maxSpreadBps: p.value })}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="var-screener-field">
-            <label htmlFor="vs-min-oi">总 OI 下限（USDC）</label>
-            <input
-              id="vs-min-oi"
-              type="number"
-              min={0}
-              step={100}
-              value={filters.minOiUsd ?? ''}
-              placeholder="0"
-              onChange={event => updateFilters({ minOiUsd: parseInputNumber(event.target.value) })}
-            />
-          </div>
-
-          <div className="var-screener-field">
-            <label htmlFor="vs-min-vol">最低 24h 成交（USDC）</label>
-            <input
-              id="vs-min-vol"
-              type="number"
-              min={0}
-              step={1000}
-              value={filters.minVolume24hUsd ?? ''}
-              placeholder="不限"
-              onChange={event => updateFilters({ minVolume24hUsd: parseInputNumber(event.target.value) })}
-            />
-          </div>
+        <div className="var-screener-thresholds">
+          <NumberField
+            id="vs-max-oi" label="总 OI ≤（USDC）" value={filters.maxOiUsd} placeholder="不限" inline
+            min={0} step={1000} presets={OI_PRESETS} onChange={maxOiUsd => updateFilters({ maxOiUsd })}
+          />
+          <NumberField
+            id="vs-max-spread" label="点差 ≤（bp）" value={filters.maxSpreadBps} placeholder="不限" inline
+            min={0} step={0.5} presets={SPREAD_PRESETS} onChange={maxSpreadBps => updateFilters({ maxSpreadBps })}
+          />
         </div>
 
         <div className="var-screener-toggles">
@@ -799,26 +636,88 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
             />
             仅看开市
           </label>
-          <label className="var-screener-check">
-            <input
-              type="checkbox"
-              checked={filters.hideStale}
-              onChange={event => updateFilters({ hideStale: event.target.checked })}
-            />
-            过滤陈旧/异常报价（&gt;10m 或负深度）
-          </label>
-          <label className="var-screener-check">
-            <input
-              type="checkbox"
-              checked={filters.onlyLive}
-              onChange={event => updateFilters({ onlyLive: event.target.checked })}
-            />
-            仅看 WS 实时价
-          </label>
+          <button
+            type="button"
+            className={`var-screener-more-btn${advancedCount > 0 ? ' active' : ''}`}
+            aria-expanded={showAdvanced}
+            aria-controls={showAdvanced ? 'vs-advanced' : undefined}
+            data-var-advanced-toggle
+            onClick={() => setShowAdvanced(prev => !prev)}
+          >
+            {showAdvanced ? '收起更多筛选' : '更多筛选'}{advancedCount > 0 ? `（已设 ${advancedCount} 项）` : ''}
+          </button>
           <button type="button" className="button secondary var-screener-reset" data-slot="button" onClick={resetFilters}>
             恢复默认
           </button>
         </div>
+
+        {showAdvanced ? <div className="var-screener-advanced" id="vs-advanced">
+          <div className="var-screener-row">
+            <Seg label="点差档位" options={SPREAD_TIER_OPTIONS} value={filters.spreadTier} onChange={spreadTier => updateFilters({ spreadTier })} />
+            <Seg label="统计口径" options={BASIS_OPTIONS} value={filters.basis} onChange={basis => updateFilters({ basis })} />
+            <Seg label="历史资金费窗口" options={WINDOW_OPTIONS} value={filters.historyWindow} onChange={historyWindow => updateFilters({ historyWindow })} />
+            <Seg label="回本收益口径" options={PAYBACK_BASIS_OPTIONS} value={filters.paybackBasis} onChange={paybackBasis => updateFilters({ paybackBasis })} />
+            <Seg label="外所成本方式" options={EXEC_MODE_OPTIONS} value={filters.extExecMode} onChange={extExecMode => updateFilters({ extExecMode })} />
+          </div>
+          <div className="var-screener-row">
+            <div className="var-screener-field">
+              <label htmlFor="vs-contract">合约类型</label>
+              <select
+                id="vs-contract"
+                value={filters.contractType}
+                onChange={event => updateFilters({ contractType: event.target.value as 'all' | ContractType })}
+              >
+                <option value="all">全部类型</option>
+                <option value="perpetual">永续（PERP）</option>
+                <option value="swap">差价（SWAP）</option>
+              </select>
+            </div>
+            <div className="var-screener-field">
+              <label htmlFor="vs-stability">资费稳定度</label>
+              <select
+                id="vs-stability"
+                value={filters.stabilityFilter}
+                onChange={event => updateFilters({ stabilityFilter: event.target.value as StabilityFilter })}
+              >
+                <option value="all">全部稳定度</option>
+                <option value="sufficient">仅样本充足</option>
+                <option value="medium_plus">较稳及以上</option>
+                <option value="high">仅高稳</option>
+              </select>
+            </div>
+            <NumberField
+              id="vs-min-oi" label="总 OI 下限（USDC）" value={filters.minOiUsd} placeholder="0"
+              min={0} step={100} onChange={minOiUsd => updateFilters({ minOiUsd })}
+            />
+            <NumberField
+              id="vs-min-vol" label="最低 24h 成交（USDC）" value={filters.minVolume24hUsd} placeholder="不限"
+              min={0} step={1000} onChange={minVolume24hUsd => updateFilters({ minVolume24hUsd })}
+            />
+          </div>
+          <div className="var-screener-toggles">
+            <NumberField
+              id="vs-max-payback" label="回本 ≤（天）" value={filters.maxPaybackDays} placeholder="不限" inline
+              min={0.01} max={365} step={0.5} presets={PAYBACK_PRESETS} parse={parsePaybackDaysInput}
+              onChange={maxPaybackDays => updateFilters({ maxPaybackDays })}
+            />
+            <label className="var-screener-check">
+              <input
+                type="checkbox"
+                checked={filters.hideStale}
+                onChange={event => updateFilters({ hideStale: event.target.checked })}
+              />
+              过滤陈旧/异常报价（&gt;10m 或负深度）
+            </label>
+            <label className="var-screener-check">
+              <input
+                type="checkbox"
+                checked={filters.onlyLive}
+                onChange={event => updateFilters({ onlyLive: event.target.checked })}
+              />
+              仅看 WS 实时价
+            </label>
+          </div>
+        </div> : null}
       </div>
 
       {visibleRows.length === 0 ? (
@@ -832,50 +731,16 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
           <table className="data var-screener-table" aria-label="Var 双低筛选结果">
             <thead>
               <tr>
-                <th>#</th>
                 <th>标的</th>
-                <th className="num">
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'score' ? ' active' : ''}`} onClick={() => toggleSortHeader('score')}>
-                    双低分{filters.sort === 'score' ? ' ↓' : ''}
-                  </button>
-                </th>
-                <th className="num">
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'oiAsc' ? ' active' : ''}`} onClick={() => toggleSortHeader('oiAsc')}>
-                    总 OI（多 / 空）{filters.sort === 'oiAsc' ? ' ↑' : ''}
-                  </button>
-                </th>
-                <th className="num">
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'spreadAsc' ? ' active' : ''}`} onClick={() => toggleSortHeader('spreadAsc')}>
-                    点差（{filters.spreadTier.toUpperCase()}）{filters.sort === 'spreadAsc' ? ' ↑' : ''}
-                  </button>
-                </th>
-                <th className="num">24h 点差中位</th>
-                <th className="num">标记价 / WS 实时</th>
-                <th className="num">
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'volumeDesc' ? ' active' : ''}`} onClick={() => toggleSortHeader('volumeDesc')}>
-                    24h 成交{filters.sort === 'volumeDesc' ? ' ↓' : ''}
-                  </button>
-                </th>
-                <th className="num">
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'fundingAbsDesc' ? ' active' : ''}`} onClick={() => toggleSortHeader('fundingAbsDesc')}>
-                    Var 年化费率{filters.sort === 'fundingAbsDesc' ? ' ↓' : ''}
-                  </button>
-                </th>
-                <th>
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'fundingGapDesc' ? ' active' : ''}`} onClick={() => toggleSortHeader('fundingGapDesc')}>
-                    他所资金费 / 费差{filters.sort === 'fundingGapDesc' ? ' ↓' : ''}
-                  </button>
-                </th>
-                <th>
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'stabilityDesc' ? ' active' : ''}`} onClick={() => toggleSortHeader('stabilityDesc')}>
-                    资费稳定({filters.historyWindow}){filters.sort === 'stabilityDesc' ? ' ↓' : ''}
-                  </button>
-                </th>
-                <th className="num">
-                  <button type="button" className={`var-screener-th-btn${filters.sort === 'paybackAsc' ? ' active' : ''}`} onClick={() => toggleSortHeader('paybackAsc')}>
-                    点差回本{filters.sort === 'paybackAsc' ? ' ↑' : ''}
-                  </button>
-                </th>
+                <th className="num">{sortBtn('score', '双低分', '↓')}</th>
+                <th className="num">{sortBtn('oiAsc', '总 OI', '↑')}</th>
+                <th className="num">{sortBtn('spreadAsc', `点差（${filters.spreadTier === 'base' ? 'Base' : filters.spreadTier}）`, '↑')}</th>
+                <th className="num">{sortBtn('volumeDesc', '24h 成交', '↓')}</th>
+                <th className="num">标记价</th>
+                <th className="num">{sortBtn('fundingAbsDesc', 'Var 费率', '↓')}</th>
+                <th>{sortBtn('fundingGapDesc', '跨所费差', '↓')}</th>
+                <th>{sortBtn('stabilityDesc', `稳定度（${filters.historyWindow}）`, '↓')}</th>
+                <th className="num">{sortBtn('paybackAsc', '点差回本', '↑')}</th>
               </tr>
             </thead>
             <tbody>
@@ -908,9 +773,12 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
         </div>
       ) : null}
 
-      <p className="panel-note var-screener-foot">
-        双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2，仅在开市且有效报价池内计算；单标的 OI 为交易者多空之和，顶部平台总 OI 为双边口径。历史资金费按 15 分钟桶持久化保留 8 天（开启行情监控永续采集时 24×7 连续采样 11 所；未开启时仅页面查看期间采 4 所公开接口）。点差回本 = 双边摩擦成本（Var 点差 + 外所点差 + 2×外所吃单费，挂单 0 费模式仅计 Var 点差）÷（年化费差 / 8760）；缺外所点差或费率时前缀「≥」并标明口径，历史均值口径仅在样本充足时计算。
-      </p>
+      <details className="var-screener-foot">
+        <summary>口径说明</summary>
+        <p>
+          双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2，仅在开市且有效报价池内计算；单标的 OI 为交易者多空之和。历史资金费按 15 分钟桶持久化保留 8 天（开启行情监控永续采集时 24×7 连续采样 11 所；未开启时仅页面查看期间采 4 所公开接口）。点差回本 = 双边摩擦成本（Var 点差 + 外所点差 + 2×外所吃单费，挂单 0 费模式仅计 Var 点差）÷（年化费差 / 8760）；缺外所点差或费率时前缀「≥」并标明口径，历史均值口径仅在样本充足时计算。各单元格悬停可看分位、多空 OI、三档点差与成本拆解。
+        </p>
+      </details>
     </>}
   </section>;
 }

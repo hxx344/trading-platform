@@ -648,3 +648,26 @@ export function pricesWsText(view: VarScreenerView): { text: string; tone: 'ok' 
   if (ws.state === 'connecting') return { text: 'WS 实时价连接中', tone: 'muted' };
   return { text: 'WS 实时价重连中', tone: 'warn' };
 }
+
+export type StatusTone = 'ok' | 'warn' | 'muted';
+
+/** 页头只显示一枚汇总胶囊：warn 点名；按需数据源待机不算异常，但必备数据源（core）未就绪时不报「正常」。 */
+export function summarizeScreenerHealth(
+  parts: readonly { label: string; tone: StatusTone; core?: boolean }[],
+): { text: string; tone: StatusTone } {
+  const warned = parts.filter(part => part.tone === 'warn').map(part => part.label);
+  if (warned.length > 0) return { text: `异常：${warned.join('、')}`, tone: 'warn' };
+  return parts.some(part => part.core && part.tone !== 'ok')
+    ? { text: '等待数据', tone: 'muted' }
+    : { text: '数据正常', tone: 'ok' };
+}
+
+const ADVANCED_FILTER_KEYS = [
+  'spreadTier', 'basis', 'historyWindow', 'paybackBasis', 'extExecMode', 'contractType',
+  'stabilityFilter', 'maxPaybackDays', 'minOiUsd', 'minVolume24hUsd', 'hideStale', 'onlyLive',
+] as const satisfies readonly (keyof VarScreenerFilters)[];
+
+/** 折叠在「更多筛选」里且偏离默认值的条件数，折叠时也要让用户看到有隐藏条件在生效。 */
+export function advancedFilterCount(filters: VarScreenerFilters): number {
+  return ADVANCED_FILTER_KEYS.filter(key => filters[key] !== DEFAULT_VAR_SCREENER_FILTERS[key]).length;
+}

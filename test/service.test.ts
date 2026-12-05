@@ -978,7 +978,7 @@ test('服务进程：没有配对也启动，页面导入接口可用；重启�
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/transfer-pairs/p1/balances?range=1y`, { headers: { cookie } })).status, 400);
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/import`, { headers: { cookie } })).json(), { result: null });
     // The settings page's module switches: the states come with the status, and a module never set up is refused before the helper is asked.
-    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['crossex', 'absent'], ['ondo', 'absent'], ['news', 'on'], ['varScreener', 'on']]);
+    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['crossex', 'absent'], ['ondo', 'absent'], ['asterWick', 'absent'], ['news', 'on'], ['varScreener', 'on']]);
     const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
     assert.deepEqual([absent.status, ((await absent.json()) as { code: string }).code], [409, 'module_absent']);
     assert.ok(!existsSync(join(importDir, 'request.json')), '被拒绝的开关请求不交给导入助手');

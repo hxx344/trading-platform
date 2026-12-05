@@ -6,7 +6,7 @@ export const MODULE_CONFIG = [
   { key: 'asset', kind: 'parkable', label: '资产账本' },
   { key: 'crossex', kind: 'parkable', label: 'CrossEx' },
   { key: 'ondo', kind: 'parkable', label: 'Ondo 挂单奖励' },
-  { key: 'asterWick', kind: 'parkable', label: 'Aster 接针' },
+  { key: 'asterWick', kind: 'block' },
   { key: 'mev', kind: 'block' },
   { key: 'news', kind: 'flag', label: '快讯与异动行情', description: 'EQN 快讯' },
   { key: 'varScreener', kind: 'flag', label: 'Var 标的筛选', description: 'Var 标的筛选' },

@@ -66,6 +66,10 @@ export interface WickEngineDeps {
   /** Fast synchronous local SQLite L205 check (locks + native_spread_rules) evaluated every quote tick (P0-6). */
   readLocalL205Blocked?: () => Set<string>;
   isAsterStreamHealthy?: () => boolean;
+  /** Optional L207 check invoked inside start() before starting a new session. */
+  beforeStartCheck?: () => void;
+  /** Optional L207 continuous integrity check evaluated before placing new quotes. */
+  isCredentialsValid?: () => boolean;
   onAlert?: (category: 'aster-wick-fault' | 'aster-wick-progress', text: string) => void;
   fetchImpl?: FetchLike;
   wsFactory?: WebSocketFactory;
@@ -141,6 +145,8 @@ export class WickEngine {
   private readonly binance: VenueConnector;
   private readonly readLocalL205Blocked: () => Set<string>;
   private readonly isAsterStreamHealthy: () => boolean;
+  private readonly beforeStartCheck?: () => void;
+  private readonly isCredentialsValid?: () => boolean;
   private readonly notifyAlert: (category: 'aster-wick-fault' | 'aster-wick-progress', text: string) => void;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
@@ -190,6 +196,7 @@ export class WickEngine {
 
   /** Serializes all lifecycle mutations (start/pause/stop/emergencyCancel/forceUnwind) (P1-4). */
   private lifecycleQueue: Promise<void> = Promise.resolve();
+  private lifecycleActive = 0;
   /** Coalesces concurrent duplicate requestIds in flight (P1-4). */
   private readonly inFlightCommands = new Map<string, { operation: string; digest: string; sHash: string; promise: Promise<unknown> }>();
 
@@ -213,6 +220,8 @@ export class WickEngine {
     this.binance = deps.binance;
     this.readLocalL205Blocked = deps.readLocalL205Blocked ?? (() => new Set());
     this.isAsterStreamHealthy = deps.isAsterStreamHealthy ?? (() => true);
+    this.beforeStartCheck = deps.beforeStartCheck;
+    this.isCredentialsValid = deps.isCredentialsValid;
     this.notifyAlert = deps.onAlert ?? (() => undefined);
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? (line => process.stderr.write(`[aster-wick] ${line}\n`));
@@ -309,9 +318,11 @@ export class WickEngine {
 
     // 1. Verify unsettled Binance hedges
     const recovery = await this.hedger.recoverUnsettledHedges(signal).catch(error => {
+      if (signal.aborted || this.stopping) return { checked: 0, resolved: 0, attentionCount: 0, requiresHalt: false };
       this.log(`冷启动对冲核验失败：${sanitizeErrorText(error)}`);
       return { checked: 0, resolved: 0, attentionCount: 1, requiresHalt: true };
     });
+    if (signal.aborted || this.stopping) return;
 
     // 2. Inspect and cancel orphan live `wk-*` open orders, capturing any fills accrued before/during cancel
     let orphanFillsDetected = 0;
@@ -364,8 +375,10 @@ export class WickEngine {
       }
       if (orphans.length > 0) this.log(`冷启动核查并清理遗留 wk-* 挂单 ${orphans.length} 笔`);
     } catch (error) {
+      if (signal.aborted || this.stopping) return;
       this.log(`冷启动读取遗留挂单失败：${sanitizeErrorText(error)}`);
     }
+    if (signal.aborted || this.stopping) return;
 
     // 3. Reconcile DB open live orders that were NOT in venue openOrders (they may have filled while process was down!)
     const dbActive = this.store.listActiveOrders();
@@ -407,6 +420,7 @@ export class WickEngine {
       }
     }
 
+    if (signal.aborted || this.stopping) return;
     const attnCount = Math.max(recovery.attentionCount, this.store.listAttentionPositions().length);
     if (recovery.requiresHalt || attnCount > 0 || unresolvedLiveOrders > 0) {
       this.status = 'halted';
@@ -524,16 +538,55 @@ export class WickEngine {
     const reasons: string[] = [];
     if (this.status === 'running') reasons.push('Aster 接针正在实盘运行');
     else if (this.status === 'shadow') reasons.push('Aster 接针正在影子模式运行');
+    else if (this.status === 'paused') reasons.push('Aster 接针处于暂停状态（请先停止会话）');
     else if (this.status === 'pausing' || this.status === 'draining') reasons.push('Aster 接针正在撤单结清');
+    if (this.hedger.activeInFlightCount() > 0) {
+      reasons.push(`Aster 接针有 ${this.hedger.activeInFlightCount()} 笔在途 Binance 对冲`);
+    }
+    if (this.inFlightCommands.size > 0 || this.lifecycleActive > 0) {
+      reasons.push('Aster 接针有正在执行的控制命令');
+    }
     if (this.dbClosed) return reasons;
     const livePos = this.store.listActivePositions('live');
     if (livePos.length > 0) reasons.push(`Aster 接针有 ${livePos.length} 笔未平实盘持仓`);
     const attn = this.store.listAttentionPositions();
     if (attn.length > 0) reasons.push(`Aster 接针有 ${attn.length} 笔待人工核对仓位`);
-    if (this.mode === 'live' && this.quoter.activeOrderCount() > 0) {
+    const liveOrders = this.store.listActiveOrders('live');
+    if (liveOrders.length > 0) reasons.push(`Aster 接针有 ${liveOrders.length} 笔未终结实盘挂单`);
+    const unsettledHedges = this.store.listUnsettledHedges();
+    if (unsettledHedges.length > 0) reasons.push(`Aster 接针有 ${unsettledHedges.length} 笔未结清 Binance 对冲单`);
+    if (this.mode === 'live' && this.quoter.activeOrderCount() > 0 && liveOrders.length === 0) {
       reasons.push(`Aster 接针有 ${this.quoter.activeOrderCount()} 笔活动挂单`);
     }
     return reasons;
+  }
+
+  isHalted(): boolean {
+    return this.status === 'halted';
+  }
+
+  /**
+   * Checks whether this engine can safely be deactivated (reconfigure / remove credentials).
+   * Permits `stopped`, and permits `halted` ONLY when live positions, attention items, live open orders,
+   * unsettled/inflight hedges, active quotes, and in-flight commands are ALL zero (prevents halt deadlock).
+   */
+  deactivationBlockers(): string[] {
+    if (this.stopping) return ['Aster 接针正在停止'];
+    const reasons = this.busy();
+    if (this.quoter.activeOrderCount() > 0 && !reasons.some(r => r.includes('挂单'))) {
+      reasons.push(`Aster 接针有 ${this.quoter.activeOrderCount()} 笔活动挂单`);
+    }
+    return reasons;
+  }
+
+  /** Synchronous atomic check + stop-fence for manager hot-reconfigure / reset (closes start/config race). */
+  tryBeginDeactivate(): { ok: true } | { ok: false; reasons: string[] } {
+    const reasons = this.deactivationBlockers();
+    if (reasons.length > 0) return { ok: false, reasons };
+    this.stopping = true;
+    this.lifecycleGeneration++;
+    this.status = 'draining';
+    return { ok: true };
   }
 
   /**
@@ -570,6 +623,7 @@ export class WickEngine {
   }
 
   private runSerialized<T>(work: () => Promise<T>): Promise<T> {
+    this.lifecycleActive++;
     const prev = this.lifecycleQueue;
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -577,7 +631,10 @@ export class WickEngine {
     return (async () => {
       await prev;
       try { return await work(); }
-      finally { release(); }
+      finally {
+        this.lifecycleActive--;
+        release();
+      }
     })();
   }
 
@@ -701,6 +758,7 @@ export class WickEngine {
   ): Promise<WickStateView> {
     return this.runIdempotent('start', input.requestId, sessionId, input, 'aster-wick-session', async () => {
       this.assertOpen();
+      this.beforeStartCheck?.();
       const myGen = this.lifecycleGeneration;
 
       // Server-side revision & session verification to close confirm-dialog race window (Frontend P0-2)
@@ -807,6 +865,7 @@ export class WickEngine {
     if (this.stopping || this.dbClosed || this.lifecycleGeneration !== expectedGen) {
       throw new ContractError(409, 'interrupted', '启动过程已被停机或急停指令中断');
     }
+    this.beforeStartCheck?.();
   }
 
   private assertNotInterrupted(expectedGen: number, label: string): void {
@@ -906,6 +965,7 @@ export class WickEngine {
   forceUnwindPosition(input: { requestId: string; positionId: string; expectedSessionId: string }, sessionId: string): Promise<WickPositionRecord> {
     return this.runIdempotent('unwind', input.requestId, sessionId, input, 'aster-wick-position', async () => {
       this.assertOpen();
+      this.beforeStartCheck?.();
       this.assertSessionMatch(input.expectedSessionId);
       this.readGeneration++;
       try {
@@ -1220,7 +1280,21 @@ export class WickEngine {
       this.store.prune(at);
     }
 
-    if (this.status !== 'stopped' && at - this.lastBalanceAt >= BALANCE_INTERVAL_MS && !this.balanceInFlight) {
+    if (this.status === 'stopped') return;
+
+    // L207: verify disk credentials remain intact across ALL non-stopped/non-draining states
+    // (including already-halted ticks) BEFORE balance refresh, cooldown resume, reconciliation,
+    // unwinding, or quote management so revoked in-memory keys are never reused on Tick 2+.
+    if (this.status !== 'draining' && this.isCredentialsValid && !this.isCredentialsValid()) {
+      if (this.status !== 'halted') {
+        const reason = '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常，已停机并撤回活动挂单';
+        this.enterHalted(reason);
+        this.notifyAlert('aster-wick-fault', `【Aster 接针凭据失效停机】${reason}`);
+      }
+      return;
+    }
+
+    if (at - this.lastBalanceAt >= BALANCE_INTERVAL_MS && !this.balanceInFlight) {
       void this.refreshBalances(signal).catch(err => {
         if (!this.dbClosed) this.log(`余额刷新异常：${sanitizeErrorText(err)}`);
       });
@@ -1231,8 +1305,6 @@ export class WickEngine {
       this.pauseReason = null;
       this.status = this.mode === 'live' ? 'running' : 'shadow';
     }
-
-    if (this.status === 'stopped') return;
 
     // Sweep any lingering catch orders if paused/halted (belt-and-suspenders for Round-2 P0-1)
     if ((this.status === 'paused' || this.status === 'halted') && this.quoter.activeOrderCount() > 0) {

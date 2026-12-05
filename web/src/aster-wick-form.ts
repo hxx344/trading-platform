@@ -1,5 +1,6 @@
 // Pure, DOM-free helpers, formatting, draft validation and request builders for AsterWickPage.
 import type { WickStateView } from '../../src/aster-wick/engine.ts';
+import type { AsterWickSetupView } from '../../src/aster-wick/setup.ts';
 import type {
   UniverseExcludedEntry,
   WickConfig,
@@ -459,4 +460,123 @@ export function sessionActionBody(requestId: string, expectedSessionId: string, 
 
 export function saveConfigBody(requestId: string, expectedRevision: number, config: WickConfig) {
   return { requestId, expectedRevision, config };
+}
+
+// ---- Page-based credential setup helpers (DOM-free for unit tests) ---------------------------------
+
+export type AsterWickStatePayload = (WickStateView & { setup?: AsterWickSetupView }) | { setup: AsterWickSetupView };
+
+export function isEngineReadyState(data: AsterWickStatePayload | null): data is WickStateView & { setup?: AsterWickSetupView } {
+  return data !== null && 'status' in data && 'config' in data;
+}
+
+export interface AsterWickSetupForm {
+  asterAccountName: string;
+  asterUser: string;
+  asterSigner: string;
+  asterPrivateKey: string;
+  binanceSource: 'oil' | 'dedicated';
+  binanceAccountId: string;
+  binanceAccountMode: 'standard' | 'portfolio-margin';
+  binanceApiKey: string;
+  binanceApiSecret: string;
+}
+
+export const emptySetupForm = (oilAvailable: boolean): AsterWickSetupForm => ({
+  asterAccountName: 'wick',
+  asterUser: '',
+  asterSigner: '',
+  asterPrivateKey: '',
+  binanceSource: oilAvailable ? 'oil' : 'dedicated',
+  binanceAccountId: '',
+  binanceAccountMode: 'portfolio-margin',
+  binanceApiKey: '',
+  binanceApiSecret: '',
+});
+
+/** Plain HTTP on non-loopback host: warn before submitting private keys. */
+export const insecurePage = (location: { protocol: string; hostname: string }): boolean =>
+  location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+
+/** Format-only validation; errors NEVER echo privateKey, apiKey, or apiSecret. */
+export function asterWickSetupRequest(
+  form: AsterWickSetupForm,
+  options: { existingAsterUser?: string | null } = {},
+): { ok: true; body: Record<string, unknown> } | { ok: false; message: string } {
+  const accountName = form.asterAccountName.trim() || 'wick';
+  if (!/^[0-9A-Za-z_-]{1,32}$/.test(accountName)) {
+    return { ok: false, message: '账户展示名须为 1–32 位字母、数字、_ 或 -' };
+  }
+  const user = form.asterUser.trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(user) || /^0x0{40}$/i.test(user)) {
+    return { ok: false, message: 'Aster 主钱包地址须为 0x 开头的 40 位十六进制地址' };
+  }
+  const rawKey = form.asterPrivateKey.trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+    return { ok: false, message: 'Aster API 私钥须为 64 位十六进制（可带 0x），不支持助记词' };
+  }
+  const signer = form.asterSigner.trim();
+  if (signer && !/^0x[0-9a-fA-F]{40}$/.test(signer)) {
+    return { ok: false, message: 'Aster API 钱包地址（signer）须为 0x 开头的 40 位十六进制地址' };
+  }
+  if (signer && signer.toLowerCase() === user.toLowerCase()) {
+    return { ok: false, message: 'Aster API 钱包地址（signer）不能与主钱包地址相同，必须使用独立 API 钱包' };
+  }
+
+  const body: Record<string, unknown> = {
+    asterAccountName: accountName,
+    asterUser: user,
+    asterPrivateKey: `0x${rawKey}`,
+    binanceSource: form.binanceSource,
+    ...(signer ? { asterSigner: signer } : {}),
+    ...(options.existingAsterUser ? { confirm: options.existingAsterUser } : {}),
+  };
+
+  if (form.binanceSource === 'dedicated') {
+    const accountId = form.binanceAccountId.trim();
+    if (!/^[0-9A-Za-z_-]{1,64}$/.test(accountId)) {
+      return { ok: false, message: '独立 Binance 账户 UID 格式无效（1–64 位字母、数字、_ 或 -）' };
+    }
+    if (form.binanceAccountMode !== 'standard' && form.binanceAccountMode !== 'portfolio-margin') {
+      return { ok: false, message: 'Binance 账户模式无效' };
+    }
+    const apiKey = form.binanceApiKey.trim();
+    const apiSecret = form.binanceApiSecret.trim();
+    if (!apiKey || apiKey.length > 256 || /\s/.test(apiKey)) {
+      return { ok: false, message: '请填写有效的独立 Binance API Key' };
+    }
+    if (!apiSecret || apiSecret.length > 256 || /\s/.test(apiSecret)) {
+      return { ok: false, message: '请填写有效的独立 Binance API Secret' };
+    }
+    body.binanceAccountId = accountId;
+    body.binanceAccountMode = form.binanceAccountMode;
+    body.binanceApiKey = apiKey;
+    body.binanceApiSecret = apiSecret;
+  }
+
+  return { ok: true, body };
+}
+
+export function removeCredentialsConfirmText(setup: AsterWickSetupView): string {
+  const lines = [
+    `确认移除 Aster 接针专用账户 ${setup.asterUser ?? '—'}？`,
+    '服务器数据目录中的 aster-wick-credentials.json 私钥文件将被立即删除，模块回到未配置状态。',
+    '交易所内的历史成交与账户资金不受影响；本地历史记录库 aster-wick.sqlite 仍保留。',
+  ];
+  if (setup.engineHalted) {
+    lines.push('注意：当前模块处于异常停机（halted）状态，移除前请先在 Aster 与 Binance 核实没有遗留活动挂单或未平仓位。');
+  }
+  return lines.join('\n');
+}
+
+export function reconfigureConfirmText(setup: AsterWickSetupView, nextUser: string, nextSource: 'oil' | 'dedicated'): string {
+  const lines = [
+    `确认将 Aster 接针专用账户从 ${setup.asterUser ?? '—'} 更换为 ${nextUser}？`,
+    `新对冲腿：${nextSource === 'oil' ? '复用 oil Binance（含 L205 隔离）' : '独立 Binance 账户'}。`,
+    '更换后会重新初始化引擎并回到已停止（stopped）状态，需重新手动启动。',
+  ];
+  if (setup.engineHalted) {
+    lines.push('注意：当前模块处于异常停机（halted）状态，请先核实原账户无遗留挂单与持仓。');
+  }
+  return lines.join('\n');
 }

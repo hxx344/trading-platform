@@ -196,8 +196,8 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
       if (!(oil && oil.accounts.some(a => a.venue === 'binance'))) {
         throw new Error('asterWick.binanceSource 为 oil，但 config.json 未配置包含 Binance 的 oil.accounts');
       }
-      if (disabledModules.includes('oil') && !disabledModules.includes('asterWick')) {
-        throw new Error('Aster 接针正在复用 oil 的 Binance 账户，不能单独停用 oil；请先停用 asterWick 或改为独立 Binance 账户');
+      if (disabledModules.includes('oil')) {
+        throw new Error('Aster 接针（config.json）正在复用 oil 的 Binance 账户，不能停用 oil；请先移除 asterWick 或改为独立 Binance 账户');
       }
     } else if (asterWick.binanceAccount && oil && oil.accounts.some(a => a.venue === 'binance' && a.accountId === asterWick.binanceAccount!.accountId)) {
       throw new Error(`asterWick.binanceSource 为 dedicated 时，binanceAccount.accountId（${asterWick.binanceAccount.accountId}）不能与 oil.accounts 的 Binance 账户相同；如需共用请将 binanceSource 设为 oil`);
@@ -222,7 +222,10 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
   if (raw === undefined) return [];
-  if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule => (PARKABLE_MODULES as readonly unknown[]).includes(item))) throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}`);
+  if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule => (PARKABLE_MODULES as readonly unknown[]).includes(item))) {
+    const hint = Array.isArray(raw) && raw.includes('asterWick') ? '（asterWick 自 v0.186.0 起改为在页面内启停，请先从 disabledModules 中移除）' : '';
+    throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}${hint}`);
+  }
   if (new Set(raw).size !== raw.length) throw new Error('disabledModules 有重复项');
   const missing = raw.find(key => !configured.includes(key));
   if (missing !== undefined) throw new Error(`disabledModules 里的 ${missing} 没有对应的配置块`);

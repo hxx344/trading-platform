@@ -1,16 +1,14 @@
-// ExecutorModule entry for aster-wick.
+// ExecutorModule entry for aster-wick (always mounted, modeled on src/mev/module.ts).
 import type { ExecutorModule } from '../executor-module.ts';
-import type { WickEngine } from './engine.ts';
+import type { AsterWickManager } from '../service/aster-wick.ts';
 import { asterWickHttp } from './http.ts';
 
-export function asterWickModule(engine: WickEngine | undefined): ExecutorModule {
+export function asterWickModule(manager: Pick<AsterWickManager, 'views' | 'loop' | 'beginStop'>): ExecutorModule {
   return {
-    http: asterWickHttp(engine),
+    http: asterWickHttp(manager.views),
     configKey: 'asterWick',
-    switchKey: 'asterWick',
-    shell: { key: 'asterWick', enabled: () => engine !== undefined },
-    run: engine ? ctx => engine.runLoop(ctx) : undefined,
-    beginStop: engine ? () => engine.beginStop() : undefined,
-    busy: engine ? () => engine.busy() : undefined,
+    shell: { key: 'asterWick' },
+    run: ctx => manager.loop(ctx),
+    beginStop: () => manager.beginStop(),
   };
 }

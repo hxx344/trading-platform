@@ -103,6 +103,8 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
+| v0.186.0 | 在页面启用过「Aster 接针」的：先在「Aster 接针」页停止策略并结清实盘持仓；不想让专用私钥留在服务器上，就在「参数与风控 → 账户与凭据管理」移除账户凭据，然后回退 | v0.185.1 及更早版本不读数据目录里的 `aster-wick-credentials.json` 与 `aster-wick-account.json`，回退后未写 `config.json` `asterWick` 时入口隐藏、引擎不再运行；文件与 `aster-wick.sqlite` 留着不影响旧版本。用 `config.json` 托管的不受影响（注：从 v0.180.0–v0.185.1 升级到 v0.186.0 前，若 `config.json` 的 `disabledModules` 含 `asterWick`，须先移除该项） | [docs/aster-wick.md](docs/aster-wick.md) 第 9 节 |
+| v0.180.0 | 配置了 `config.json` `asterWick` 或 `secrets.json` `asterWickBinance` 的：先在「Aster 接针」页急停全撤并结清全部实盘持仓，再删去这两项配置块后回退 | 旧版本不认识 `asterWick` / `asterWickBinance`，配置检查会失败；`aster-wick.sqlite` 旧版本不读，留着即可 | [docs/aster-wick.md](docs/aster-wick.md) 第 2.3 节 |
 | v0.155.0 | 在「设置」页的「模块开关」里把已关闭的模块全部开启（或手工删掉 `config.json` 的 `disabledModules`），然后回退 | 旧版本不认识 `disabledModules`，配置检查失败；`"news": false`、`"varScreener": false` 旧版本认识，不用处理。回退后要停用模块只能手工删改配置块 | [docs/module-switch.md](docs/module-switch.md) |
 | v0.90.0 | 用 v0.90.0 或更新的安装器指定旧版（不要直接运行旧版本自带的 install.sh） | 安装器停用 DEX 价差服务，把 `varlighter.sqlite` 复制回执行面数据目录，旧执行进程接着采集；用旧安装器回退时 DEX 服务继续运行，旧执行进程读不到拆分后的样本 | [docs/dexspread.md](docs/dexspread.md) 11.6 |
 | v0.86.0 | 在页面启用过 MEV 套利的：先在「MEV 套利」页停止实盘；不想让热钱包私钥留在服务器上，就在「设置」页签移除热钱包，然后回退 | v0.85.0 不读数据目录里的 `mev-wallet.json`，回退后「MEV 套利」页消失、引擎不再运行；文件与 `mev.sqlite` 留着不影响旧版本，重新升级接着用。用 `--set-mev` 启用的不受影响 | [docs/mev.md](docs/mev.md) 1.9 |

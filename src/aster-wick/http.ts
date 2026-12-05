@@ -5,12 +5,19 @@
 import { ContractError, exactKeys, parsePage } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
+import type { AsterWickViews } from '../service/aster-wick.ts';
 import type { WickEngine } from './engine.ts';
 import { sanitizeErrorText, type WickMode } from './types.ts';
 
 const basePath = '/api/aster-wick';
 const unwindPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/unwind$/;
 const dismissPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/dismiss$/;
+const SETUP_MAX_BYTES = 16 * 1024;
+
+export type AsterWickHttpTarget = AsterWickViews | WickEngine;
+
+const isViews = (target: AsterWickHttpTarget): target is AsterWickViews =>
+  typeof (target as AsterWickViews).setup === 'function';
 
 const unconfigured: ModuleJsonReply = { status: 404, body: { code: 'not_found', message: '本服务未启用 Aster 接针模块' } };
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
@@ -45,7 +52,7 @@ function parseModeFilter(raw: string | null): WickMode | 'all' {
   return 'all';
 }
 
-export function asterWickTradeRequests(engine: WickEngine | undefined): TradeRequestStatusReader {
+export function asterWickTradeRequests(target: AsterWickHttpTarget | undefined): TradeRequestStatusReader {
   return {
     operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss'],
     writePaths: [
@@ -58,8 +65,9 @@ export function asterWickTradeRequests(engine: WickEngine | undefined): TradeReq
       dismissPath,
     ],
     read({ operation, requestId }, { subject }) {
-      if (!engine) return { state: 'unavailable' };
-      const cmd = engine.command(requestId, subject);
+      if (!target) return { state: 'unavailable' };
+      if (isViews(target)) return target.tradeRequestStatus(operation, requestId, subject);
+      const cmd = target.command(requestId, subject);
       if (!cmd || cmd.operation !== operation) return { state: 'unknown' };
       if (cmd.state === 'rejected') {
         return { state: 'rejected', code: cmd.rejectionCode ?? 'precondition_failed' };
@@ -75,50 +83,64 @@ export function asterWickTradeRequests(engine: WickEngine | undefined): TradeReq
   };
 }
 
-export function asterWickHttp(engine: WickEngine | undefined): ModuleHttp {
+export function asterWickHttp(target: AsterWickHttpTarget | undefined): ModuleHttp {
   const route = (
     method: ModuleRoute['method'],
     path: ModuleRoute['path'],
-    handle: (target: WickEngine, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>,
+    handle: (active: AsterWickHttpTarget, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>,
   ): ModuleRoute => ({
     method,
     path,
     async handle(request) {
       requireSession(request);
-      if (!engine) return unconfigured;
-      return await handle(engine, request);
+      if (!target) return unconfigured;
+      return await handle(target, request);
     },
   });
 
   return {
     key: 'asterWick',
-    enabled: () => engine !== undefined,
+    enabled: () => target !== undefined,
     routes: [
-      route('GET', `${basePath}/state`, target => ok(target.stateView())),
-      route('GET', `${basePath}/universe`, target => ok(target.universeView())),
-      route('GET', `${basePath}/history`, (target, { url: { searchParams } }) => {
+      route('GET', `${basePath}/state`, active => ok(isViews(active) ? active.state() : active.stateView())),
+      route('GET', `${basePath}/universe`, active => ok(isViews(active) ? active.universe() : active.universeView())),
+      route('GET', `${basePath}/history`, (active, { url: { searchParams } }) => {
         const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);
-        return ok(target.historyView({
+        const opts = {
           before: page.before,
           limit: page.limit,
           mode: parseModeFilter(searchParams.get('mode')),
-        }));
+        };
+        return ok(isViews(active) ? active.history(opts) : active.historyView(opts));
       }),
-      route('GET', `${basePath}/telemetry`, (target, { url: { searchParams } }) => {
+      route('GET', `${basePath}/telemetry`, (active, { url: { searchParams } }) => {
         const rawHours = Number(searchParams.get('hours') ?? '24');
         const hours = Number.isFinite(rawHours) ? rawHours : 24;
-        return ok(target.telemetryView(hours, parseModeFilter(searchParams.get('mode'))));
+        const mode = parseModeFilter(searchParams.get('mode'));
+        return ok(isViews(active) ? active.telemetry(hours, mode) : active.telemetryView(hours, mode));
       }),
-      route('POST', `${basePath}/config`, async (target, request) => {
+      route('POST', `${basePath}/setup`, async (active, request) => {
+        requireSession(request);
+        if (!isViews(active)) throw new ContractError(409, 'managed', '当前服务模式不支持页面配置 Aster 接针账户');
+        const body = await request.readJson({ maxBytes: SETUP_MAX_BYTES, tooLarge: '账户配置请求体过大' });
+        return ok(await active.setup(body));
+      }),
+      route('POST', `${basePath}/setup/reset`, async (active, request) => {
+        requireSession(request);
+        if (!isViews(active)) throw new ContractError(409, 'managed', '当前服务模式不支持页面移除 Aster 接针账户');
+        const body = await request.readJson({ maxBytes: SETUP_MAX_BYTES, tooLarge: '请求体过大' });
+        return ok(await active.reset(body));
+      }),
+      route('POST', `${basePath}/config`, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
         const requestId = requireRequestId(body.requestId);
         if (typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 1) {
           throw new ContractError(400, 'invalid_revision', 'expectedRevision 须为正整数');
         }
-        return ok(await target.saveConfig({ requestId, expectedRevision: body.expectedRevision, config: body.config }, sessionId));
+        return ok(await active.saveConfig({ requestId, expectedRevision: body.expectedRevision, config: body.config }, sessionId));
       }),
-      route('POST', `${basePath}/start`, async (target, request) => {
+      route('POST', `${basePath}/start`, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId', 'mode'], ['confirmLive', 'clearHalt', 'expectedRevision', 'expectedSessionId']);
         const requestId = requireRequestId(body.requestId);
@@ -133,7 +155,7 @@ export function asterWickHttp(engine: WickEngine | undefined): ModuleHttp {
           expectedRevision = body.expectedRevision;
         }
         const expectedSessionId = body.expectedSessionId === undefined ? undefined : requireSessionToken(body.expectedSessionId);
-        return ok(await target.start({
+        return ok(await active.start({
           requestId,
           mode: body.mode,
           confirmLive: body.confirmLive === true,
@@ -142,44 +164,44 @@ export function asterWickHttp(engine: WickEngine | undefined): ModuleHttp {
           expectedSessionId,
         }, sessionId));
       }),
-      route('POST', `${basePath}/pause`, async (target, request) => {
+      route('POST', `${basePath}/pause`, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
-        return ok(await target.pause({
+        return ok(await active.pause({
           requestId: requireRequestId(body.requestId),
           expectedSessionId: requireSessionToken(body.expectedSessionId),
         }, sessionId));
       }),
-      route('POST', `${basePath}/stop`, async (target, request) => {
+      route('POST', `${basePath}/stop`, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
-        return ok(await target.stop({
+        return ok(await active.stop({
           requestId: requireRequestId(body.requestId),
           expectedSessionId: requireSessionToken(body.expectedSessionId),
         }, sessionId));
       }),
-      route('POST', `${basePath}/emergency-cancel`, async (target, request) => {
+      route('POST', `${basePath}/emergency-cancel`, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId'], ['reason']);
-        return ok(await target.emergencyCancel({
+        return ok(await active.emergencyCancel({
           requestId: requireRequestId(body.requestId),
           expectedSessionId: requireSessionToken(body.expectedSessionId),
           reason: parseOptionalText(body.reason, 120, 'reason'),
         }, sessionId));
       }),
-      route('POST', unwindPath, async (target, request) => {
+      route('POST', unwindPath, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
-        return ok(await target.forceUnwindPosition({
+        return ok(await active.forceUnwindPosition({
           requestId: requireRequestId(body.requestId),
           positionId: request.params[0]!,
           expectedSessionId: requireSessionToken(body.expectedSessionId),
         }, sessionId));
       }),
-      route('POST', dismissPath, async (target, request) => {
+      route('POST', dismissPath, async (active, request) => {
         const sessionId = requireSession(request);
         const body = exactKeys(await request.readJson(), ['requestId'], ['note']);
-        return ok(await target.dismissPosition({
+        return ok(await active.dismissPosition({
           requestId: requireRequestId(body.requestId),
           positionId: request.params[0]!,
           note: parseOptionalText(body.note, 120, 'note') ?? '',
@@ -191,7 +213,7 @@ export function asterWickHttp(engine: WickEngine | undefined): ModuleHttp {
         prefix: '/api/aster-wick/',
         handle: request => {
           requireSession(request);
-          return engine ? notFound : unconfigured;
+          return target ? notFound : unconfigured;
         },
       },
     ],

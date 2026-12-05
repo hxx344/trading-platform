@@ -4,11 +4,13 @@ import './varlighter/varlighter.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Pause, Play, RefreshCw, Save, ShieldAlert, Square } from 'lucide-react';
 import type { WickStateView } from '../../src/aster-wick/engine.ts';
+import type { AsterWickSetupView } from '../../src/aster-wick/setup.ts';
 import type { WickTelemetrySummary } from '../../src/aster-wick/store.ts';
 import type { UniverseSnapshot, WickConfig, WickMode, WickPositionRecord } from '../../src/aster-wick/types.ts';
 import type { QuoteSlotSummary } from '../../src/aster-wick/quoter.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { AccountCredentialsCard, AsterWickSetupPanel } from './AsterWickSetup.tsx';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
@@ -31,6 +33,7 @@ import {
   formatMs,
   formatSignedUsd,
   formatUsd,
+  isEngineReadyState,
   liveStartBlocker,
   liveStartConfirmText,
   POSITION_STATUS_LABELS,
@@ -40,6 +43,7 @@ import {
   shortAddress,
   startBody,
   validateDraft,
+  type AsterWickStatePayload,
   type AsterWickTab,
   type WickConfigDraft,
 } from './aster-wick-form.ts';
@@ -55,20 +59,30 @@ const UNIVERSE_PATH = `${ASTER_WICK_BASE}/universe`;
 const stamp = (at: number | null) => at ? new Date(at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
 
 export function AsterWickPage({ tab, onExpired }: { tab: AsterWickTab; onExpired: () => void }) {
-  const live = useLiveResource<WickStateView>(STATE_PATH, { intervalMs: 2_500, timeoutMs: 10_000, onExpired });
+  const [fastPoll, setFastPoll] = useState(false);
+  const live = useLiveResource<AsterWickStatePayload>(STATE_PATH, { intervalMs: fastPoll ? 1_500 : 2_500, timeoutMs: 10_000, onExpired });
+  const state = isEngineReadyState(live.data) ? live.data : null;
+  const setup = live.data?.setup ?? null;
+  useEffect(() => {
+    setFastPoll(setup?.stage === 'starting');
+  }, [setup?.stage]);
   const telemetry = useLiveResource<WickTelemetrySummary>(`${ASTER_WICK_BASE}/telemetry?hours=24`, {
     intervalMs: tab === 'overview' ? 10_000 : null,
     timeoutMs: 10_000,
-    enabled: live.data !== null,
+    enabled: state !== null,
     onExpired,
   });
   const write = useWrite();
-  const state = live.data;
   const liveError = live.error?.message ?? null;
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([live.refresh(), telemetry.refresh()]);
-  }, [live, telemetry]);
+    await live.refresh();
+    if (state !== null) await telemetry.refresh();
+  }, [live, telemetry, state]);
+
+  const refreshStateOnly = useCallback(async () => {
+    await live.refresh();
+  }, [live]);
 
   return <div className="vl-page aw-page" data-aster-wick>
     <header className="wb-heading">
@@ -79,29 +93,35 @@ export function AsterWickPage({ tab, onExpired }: { tab: AsterWickTab; onExpired
       {state ? <StatusChips state={state} /> : null}
     </header>
 
-    <nav className="vl-tabs" aria-label="Aster 接针页签">
-      {ASTER_WICK_TABS.map(item => (
-        <a key={item.id} href={asterWickHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>
-      ))}
-    </nav>
+    {state ? (
+      <nav className="vl-tabs" aria-label="Aster 接针页签">
+        {ASTER_WICK_TABS.map(item => (
+          <a key={item.id} href={asterWickHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>
+        ))}
+      </nav>
+    ) : null}
 
-    {live.error && state ? (
+    {live.error && (state || setup) ? (
       <p className="vl-note err" role="status">刷新失败：{live.error.message}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）</p>
     ) : null}
 
-    <DomainTradeRecovery domain="aster-wick" onAcknowledged={() => { write.clear(); void refreshAll(); }} />
+    {state ? <DomainTradeRecovery domain="aster-wick" onAcknowledged={() => { write.clear(); void refreshAll(); }} /> : null}
     {write.message ? <Callout tone={write.message.tone} action={{ label: '知道了', onClick: write.clear }}>{write.message.text}</Callout> : null}
 
     {!state ? (
-      live.status === 'error' || live.status === 'offline'
-        ? <StatePanel kind="error" title="读取 Aster 接针模块失败" detail={live.error?.message ?? '网络离线或模块未配置'} />
-        : <StatePanel kind="loading" title="加载 Aster 接针状态…" />
+      setup ? (
+        <AsterWickSetupPanel setup={setup} write={write} onChanged={refreshStateOnly} />
+      ) : live.status === 'error' || live.status === 'offline' ? (
+        <StatePanel kind="error" title="读取 Aster 接针模块失败" detail={live.error?.message ?? '网络离线或模块未启用'} />
+      ) : (
+        <StatePanel kind="loading" title="加载 Aster 接针状态…" />
+      )
     ) : tab === 'overview' ? (
       <OverviewTab state={state} telemetry={telemetry.data} liveError={liveError} write={write} onChanged={refreshAll} />
     ) : tab === 'universe' ? (
       <UniverseTab state={state} onExpired={onExpired} />
     ) : tab === 'settings' ? (
-      <SettingsTab state={state} liveError={liveError} write={write} onChanged={refreshAll} />
+      <SettingsTab state={state} setup={setup} liveError={liveError} write={write} onChanged={refreshAll} onCredentialsChanged={refreshStateOnly} />
     ) : (
       <HistoryTab onExpired={onExpired} />
     )}
@@ -656,11 +676,13 @@ function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: ()
   </div>;
 }
 
-function SettingsTab({ state, liveError, write, onChanged }: {
+function SettingsTab({ state, setup, liveError, write, onChanged, onCredentialsChanged }: {
   state: WickStateView;
+  setup: AsterWickSetupView | null;
   liveError: string | null;
   write: Write;
   onChanged: () => Promise<void>;
+  onCredentialsChanged: () => Promise<void>;
 }) {
   const [base, setBase] = useState<{ rev: number; cfg: WickConfig }>(() => ({ rev: state.configRevision, cfg: state.config }));
   const [draft, setDraft] = useState<WickConfigDraft>(() => configToDraft(state.config));
@@ -822,6 +844,7 @@ function SettingsTab({ state, liveError, write, onChanged }: {
         </fieldset>
       </div>
     </section>
+    {setup ? <AccountCredentialsCard setup={setup} write={write} onChanged={onCredentialsChanged} /> : null}
   </div>;
 }
 

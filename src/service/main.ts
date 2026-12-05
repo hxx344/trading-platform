@@ -70,10 +70,9 @@ import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
 import { independentTradeRequestReaders } from './independent-trade-requests.ts';
 import { asterLedgerModule, asterUnwindModule } from '../aster/module.ts';
-import { WickEngine } from '../aster-wick/engine.ts';
 import { asterWickModule } from '../aster-wick/module.ts';
 import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
-import { createBinanceConnector } from '../live/binance.ts';
+import { openAsterWick, type AsterWickManager, type AsterWickOptions } from './aster-wick.ts';
 import { asterWickSummary } from './aster-wick-config.ts';
 import { oilModule } from '../oil/module.ts';
 import { hynixModule } from '../hynix/module.ts';
@@ -156,8 +155,6 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   const budget = new RequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
   const subAccounts = [...new Set(config.pairs.flatMap(pair => [address(pair.long), address(pair.short)]))];
-  const wickAccountAddress = config.asterWick ? address(config.asterWick.asterAccount) : null;
-  const streamedAccounts = [...new Set([...subAccounts, ...(wickAccountAddress ? [wickAccountAddress] : [])])];
   const transfers = new AsterTransferConnector({ client, credentials, knownAccounts: () => subAccounts, now });
   const trading = new AsterTradingConnector({ client, credentials, now });
   const takeoverGuard = createTakeoverGuard({ transfers, trading, now });
@@ -257,10 +254,9 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   // transferPairs() masks the accounts; the locks need the real addresses.
   const writable = [...new Set([
     ...config.pairs.flatMap(pair => [address(pair.main), address(pair.long), address(pair.short)]),
-    ...(wickAccountAddress ? [wickAccountAddress] : []),
     ...executor.writableAccounts(),
   ])];
-  return { executor, trading, client, byAddress, streamed: streamedAccounts, writable, warnings };
+  return { executor, trading, client, byAddress, streamed: subAccounts, writable, warnings };
 }
 
 /**
@@ -345,6 +341,8 @@ export interface StartOptions {
   mevOptions?: MevOptions;
   /** Deribit 期权 IV 监控（docs/options.md）；不给就不启。命令行入口默认开启。 */
   optionsIv?: OptionsIvServiceOptions;
+  /** 测试替换 Aster 接针模块的连接器、锁与时钟。 */
+  asterWickOptions?: AsterWickOptions;
 }
 
 /** Opens the data directory, wires the executor and runs it with the alerts and the user streams until shutdown. */
@@ -369,7 +367,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -466,7 +464,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   });
   let wiring: ServiceWiring;
   let oilRules: OilRulesRuntime | undefined;
-  let asterWick: WickEngine | undefined;
+  let asterWick: AsterWickManager | undefined;
   let apyxRef: ReturnType<typeof openApyx> | undefined;
   try {
     wiring = await wireService(config, secrets, store, {
@@ -483,7 +481,10 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         if (!venues.includes('binance')) return;
         const sym = symbol.trim().toUpperCase();
         const normalized = sym.endsWith('USDT') ? sym : `${sym}USDT`;
-        if (config.asterWick?.binanceSource === 'oil' && asterWick) {
+        if (asterWick?.usesOilBinance()) {
+          if (asterWick.isStarting()) {
+            throw new ContractError(409, 'aster_wick_starting', 'Aster 接针正在初始化核对同账户实盘状态（L205 隔离），请几秒后重试');
+          }
           const busy = asterWick.busySymbols();
           if (busy.has(sym) || busy.has(normalized)) {
             throw new ContractError(409, 'aster_wick_busy', `${normalized} 正在「Aster 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离），请先在 Aster 接针页暂停或平仓`);
@@ -505,12 +506,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // drops the locks on exit.
   let locks: { release(): void };
   try {
-    locks = await holdAccountLocks([
-      ...writable.map(accountId => ({ venue: 'aster' as const, accountId })),
-      ...(config.asterWick?.binanceSource === 'dedicated' && config.asterWick.binanceAccount
-        ? [{ venue: 'binance' as const, accountId: config.asterWick.binanceAccount.accountId }]
-        : []),
-    ]);
+    locks = await holdAccountLocks(writable.map(accountId => ({ venue: 'aster' as const, accountId })));
   }
   catch (error) { executor.close(); store.close(); releaseOil(); throw error; }
 
@@ -521,8 +517,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   };
   // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
   // modules this service runs; they are read on each request, once the modules below exist.
-  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
-    ...(config.asterWick ? ['aster-wick' as const] : []),
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
     ...(options ? ['options' as const] : []), ...(crossex ? ['crossex' as const] : []), ...(ondo ? ['ondo' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
@@ -664,12 +659,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
-  // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 ASTER / Apyx 双向动态互斥。
+  // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 ASTER / Aster 接针 / Apyx 三向动态互斥。
   const asterWallets = [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]);
   const mev = openMev({
     config: config.mev,
     secrets: secrets.mev,
-    others: () => [...asterWallets, ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : [])],
+    others: () => [...asterWallets, ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? [])],
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
@@ -696,9 +691,9 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     ? openApyx(dir, {
         perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
         ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
-        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : [])],
+        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? [])],
         ...(oilBinanceKey ? { readLocalL205: () => readLocalBinanceL205(store.db, oilBinanceKey) } : {}),
-        peerBusySymbols: () => (config.asterWick?.binanceSource === 'oil' && asterWick ? asterWick.busySymbols() : new Set()),
+        peerBusySymbols: () => (asterWick?.usesOilBinance() ? asterWick.busySymbols() : new Set()),
         ...apyxOptions,
       }, {
         log: line => process.stderr.write(`${line}\n`),
@@ -723,91 +718,30 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     notify: text => notifier.notify(text, unwindCategory(text)),
     log: line => process.stderr.write(`${line}\n`),
   });
-  // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：独立状态库 aster-wick.sqlite + 直连 Binance WS；打不开库只停用本模块。
-  if (config.asterWick) {
-    const wickCfg = config.asterWick;
-    const wickAsterCred = secrets.accounts.get(wickCfg.asterAccount);
-    const binanceBinding = wickCfg.binanceSource === 'dedicated'
-      ? wickCfg.binanceAccount
-      : config.oil?.accounts.find(a => a.venue === 'binance');
-    const binanceCred = wickCfg.binanceSource === 'dedicated'
-      ? secrets.asterWickBinance
-      : secrets.exchanges?.get('binance');
-    if (wickAsterCred && binanceBinding && binanceCred) {
-      try {
-        const wickBinance = createBinanceConnector({
-          nativeSpreads: true,
-          allowMultiplierCrypto: true,
-          credentials: () => binanceCred,
-          ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
-        });
-        const wickAsterAddress = wickAsterCred.user;
-        const binanceAccKey = accountKey(binanceBinding);
-        asterWick = new WickEngine({
-          dataDir: dir,
-          asterAccountName: wickCfg.asterAccount,
-          asterAccountId: wickAsterAddress,
-          binanceSource: wickCfg.binanceSource,
-          binanceBinding,
-          aster: trading,
-          binance: wickBinance,
-          ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
-          isAsterStreamHealthy: () => streams.isConnected(wickAsterAddress),
-          onAlert: (category, text) => notifier.notify(text, category),
-          log: line => process.stderr.write(`[aster-wick] ${line}\n`),
-          ...(wickCfg.binanceSource === 'oil'
-            ? {
-                readLocalL205Blocked: () => new Set([
-                  ...readLocalBinanceL205(store.db, binanceAccKey).keys(),
-                  ...(apyx ? apyx.busySymbols() : []),
-                ]),
-              }
-            : {}),
-          l205Check: async signal => {
-            const blocked = new Map<string, string>();
-            const ownLiveSyms = new Set(asterWick?.store.listActivePositions('live').map(p => p.symbol) ?? []);
-            // 1. Live Binance positions not owned by aster-wick
-            if (wickBinance.nativePositions) {
-              const snap = await wickBinance.nativePositions(binanceBinding, { signal });
-              for (const pos of snap.positions) {
-                const sym = pos.symbol.toUpperCase();
-                if (!ownLiveSyms.has(sym)) {
-                  blocked.set(sym, `Binance 账户已有外部持仓（${pos.side === 'long' ? '多' : '空'} ${pos.quantity}），按 L205 隔离跳过`);
-                }
-              }
-            }
-            // 2. Live Binance ordinary + algo open orders not owned by aster-wick (P0-6)
-            if (wickBinance.allOpenOrderSymbols) {
-              const openSyms = await wickBinance.allOpenOrderSymbols(binanceBinding, { signal });
-              for (const symRaw of openSyms) {
-                const sym = symRaw.toUpperCase();
-                if (!ownLiveSyms.has(sym) && !blocked.has(sym)) {
-                  blocked.set(sym, 'Binance 账户已有外部未成交委托（含普通挂单或条件单），按 L205 隔离跳过');
-                }
-              }
-            }
-            // 3. Executor contract locks + active Binance native_spread_rules (fail-closed)
-            if (wickCfg.binanceSource === 'oil') {
-              const localBlocked = readLocalBinanceL205(store.db, binanceAccKey);
-              for (const [sym, reason] of localBlocked) {
-                if (!blocked.has(sym)) blocked.set(sym, reason);
-              }
-              if (apyx) {
-                for (const sym of apyx.busySymbols()) {
-                  if (!blocked.has(sym)) blocked.set(sym, 'Apyx 脱锚执行正在使用同一 Binance 账户对冲或挂单（L205 隔离）');
-                }
-              }
-            }
-            return { blocked };
-          },
-        });
-      } catch (error) {
-        process.stderr.write(`Aster 接针模块初始化失败，已降级停用（不影响主服务）：${error instanceof Error ? error.message.slice(0, 200) : String(error)}\n`);
-        notifier.notify(`【Aster 接针不可用】数据库或初始化失败，仅本模块降级停用：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`, 'aster-wick-fault');
-        asterWick = undefined;
-      }
-    }
-  }
+  // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：常驻管理器，支持 config.json 托管与页面直接录入。
+  const wickManagedAster = config.asterWick ? secrets.accounts.get(config.asterWick.asterAccount) : undefined;
+  const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
+  asterWick = openAsterWick({
+    ...(config.asterWick ? { config: config.asterWick } : {}),
+    ...(wickManagedAster ? { asterCredentials: wickManagedAster } : {}),
+    ...(secrets.asterWickBinance ? { dedicatedBinanceCredentials: secrets.asterWickBinance } : {}),
+    ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
+    otherAddresses: () => [
+      ...asterWallets,
+      ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
+      ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []),
+    ],
+    peerBusySymbols: () => (apyx ? apyx.busySymbols() : new Set()),
+    asterClient: client,
+    executorDb: store.db,
+  }, dir, {
+    ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
+    ...(connect ? { connect } : {}),
+    ...asterWickOptions,
+  }, {
+    log: line => process.stderr.write(`${line}\n`),
+    notify: (category, text) => notifier.notify(text, category),
+  });
   const nativeDetails = createNativeSpreadDetails({
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
@@ -859,12 +793,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
             store.db,
             oilRules,
             () => [
-              ...(config.asterWick?.binanceSource === 'oil'
-                ? [
-                    'Aster 接针正在复用 oil 的 Binance 账户，请先在设置页关闭「Aster 接针」后再关闭执行账户',
-                    ...(asterWick ? asterWick.busy() : []),
-                  ]
-                : []),
+              ...asterWick.oilSwitchBlockers(),
               ...(apyx ? apyx.busy() : []),
             ],
           ),
@@ -948,8 +877,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       asterUnwind: declareExecutorModule('executor', { http: 'asterUnwind', run: 'required', beginStop: 'required' },
         asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop })),
       asterWick: declareExecutorModule('executor', {
-        http: 'asterWick', configKey: 'asterWick', switchKey: 'asterWick', shell: 'asterWick',
-        run: when(asterWick), beginStop: when(asterWick), busy: when(asterWick),
+        http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
       }, asterWickModule(asterWick)),
     } satisfies ServiceModuleManifest;
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
@@ -965,7 +893,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
     tradeRequests: {
-      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick, apyx: apyx?.views.exec, options: options?.views, crossex: crossex?.views,
+      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, options: options?.views, crossex: crossex?.views,
         ondo: ondo?.views, mev: mev.views }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,

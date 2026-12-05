@@ -1,12 +1,14 @@
 // Aster 接针页（#/aster-wick，docs/aster-wick.md）本地替身预览：零外网、零真实密钥，预置逼真的选币池、挂单网、在途持仓、异常核对样本与历史曲线。
-//   pnpm build:web; node scripts/dev-aster-wick.ts [--port 4739]
+//   pnpm build:web; node scripts/dev-aster-wick.ts [--port 4739] [--setup]
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { AsterClient, RequestBudget } from '../src/aster/client.ts';
 import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport } from '../src/aster/trading.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { asterWickHttp, asterWickTradeRequests } from '../src/aster-wick/http.ts';
+import { openAsterWick } from '../src/service/aster-wick.ts';
 import type { WsLike } from '../src/aster-wick/binance-feed.ts';
 import type { AccountBinding } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
@@ -16,9 +18,10 @@ import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { demoHttp } from './demo-http.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4739' } } });
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4739' }, setup: { type: 'boolean', default: false } } });
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
+const setupMode = values.setup === true;
 
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-aster-wick-'));
@@ -178,99 +181,123 @@ const binanceBinding: AccountBinding = {
   venue: 'binance', environment: 'mainnet', accountId: '10008899', accountMode: 'portfolio-margin', credentialVersion: 1,
 };
 
-const wick = new WickEngine({
-  dataDir: dir,
-  asterAccountName: 'wick-demo',
-  asterAccountId: '0x111122223333444455556666777788889999abcd',
-  binanceSource: 'oil',
-  binanceBinding,
-  aster: fakeAster,
-  binance,
-  fetchImpl: fakeFetch,
-  wsFactory,
-  isAsterStreamHealthy: () => true,
-  l205Check: async () => ({
-    blocked: new Map([['BTWUSDT', 'Binance 账户已有外部持仓（空 52120），按 L205 隔离跳过']]),
-  }),
-});
+const wickManager = setupMode
+  ? openAsterWick({
+      oilBinanceBinding: binanceBinding,
+      oilBinanceCredentials: { apiKey: 'demo-oil-key', apiSecret: 'demo-oil-secret' },
+      otherAddresses: () => ['0x9999999999999999999999999999999999999999'],
+      asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+      executorDb: store.db,
+    }, dir, {
+      fetchImpl: fakeFetch,
+      wsFactory,
+      locks: async () => ({ release() {} }),
+      createAster: () => fakeAster,
+      createBinance: () => binance,
+    }, {
+      log: line => process.stderr.write(`${line}\n`),
+      notify: (cat, text) => process.stderr.write(`[notify:${cat}] ${text}\n`),
+    })
+  : null;
+
+const wick = setupMode
+  ? null
+  : new WickEngine({
+      dataDir: dir,
+      asterAccountName: 'wick-demo',
+      asterAccountId: '0x111122223333444455556666777788889999abcd',
+      binanceSource: 'oil',
+      binanceBinding,
+      aster: fakeAster,
+      binance,
+      fetchImpl: fakeFetch,
+      wsFactory,
+      isAsterStreamHealthy: () => true,
+      l205Check: async () => ({
+        blocked: new Map([['BTWUSDT', 'Binance 账户已有外部持仓（空 52120），按 L205 隔离跳过']]),
+      }),
+    });
 
 // Seed realistic history + 1 active hedged position + 1 attention position + telemetry samples
-for (let i = 0; i < 6; i++) {
-  const closedAt = now - (6 - i) * 35 * 60_000;
-  const pnl = i === 2 ? -4.2 : 12.5 + i * 3.8;
-  const fees = 1.65;
+if (wick) {
+  for (let i = 0; i < 6; i++) {
+    const closedAt = now - (6 - i) * 35 * 60_000;
+    const pnl = i === 2 ? -4.2 : 12.5 + i * 3.8;
+    const fees = 1.65;
+    wick.store.upsertPosition({
+      id: `00000000-0000-4000-8000-00000000000${i + 1}`,
+      mode: 'shadow',
+      symbol: MOCK_COINS[i % 4]!.symbol,
+      direction: i % 2 === 0 ? 'short_aster' : 'long_aster',
+      status: 'closed',
+      asterQty: '12000',
+      asterAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+      asterClosedQty: '12000',
+      asterCloseAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+      binanceQty: '12000',
+      binanceAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+      binanceClosedQty: '12000',
+      binanceCloseAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+      residualQty: '0',
+      entrySpreadBps: 112.5 + i * 14,
+      exitSpreadBps: 9.4,
+      realizedPnlUsd: (pnl + fees).toFixed(4),
+      feesUsd: fees.toFixed(4),
+      netPnlUsd: pnl.toFixed(4),
+      openedAt: closedAt - 185_000,
+      hedgedAt: closedAt - 184_900,
+      unwindingAt: closedAt - 12_000,
+      closedAt,
+      attentionReason: null,
+      updatedAt: closedAt,
+    });
+    wick.store.insertTelemetry({
+      at: closedAt - 184_900, mode: 'shadow', kind: 'hedge', symbol: MOCK_COINS[i % 4]!.symbol,
+      wsDelayMs: 18 + i * 4, prepMs: 3, roundTripMs: 38 + i * 9, expectedSlipBps: 35, actualSlipBps: 2.1 + i * 0.4, note: '第 1 轮 LIMIT_IOC',
+    });
+  }
   wick.store.upsertPosition({
-    id: `00000000-0000-4000-8000-00000000000${i + 1}`,
+    id: '11111111-1111-4111-8111-111111111111',
     mode: 'shadow',
-    symbol: MOCK_COINS[i % 4]!.symbol,
-    direction: i % 2 === 0 ? 'short_aster' : 'long_aster',
-    status: 'closed',
+    symbol: 'ALGOUSDT',
+    direction: 'short_aster',
+    status: 'hedged',
     asterQty: '12000',
-    asterAvgPrice: String(MOCK_COINS[i % 4]!.mid),
-    asterClosedQty: '12000',
-    asterCloseAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+    asterAvgPrice: '0.1672',
+    asterClosedQty: '0',
+    asterCloseAvgPrice: null,
     binanceQty: '12000',
-    binanceAvgPrice: String(MOCK_COINS[i % 4]!.mid),
-    binanceClosedQty: '12000',
-    binanceCloseAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+    binanceAvgPrice: '0.1651',
+    binanceClosedQty: '0',
+    binanceCloseAvgPrice: null,
     residualQty: '0',
-    entrySpreadBps: 112.5 + i * 14,
-    exitSpreadBps: 9.4,
-    realizedPnlUsd: (pnl + fees).toFixed(4),
-    feesUsd: fees.toFixed(4),
-    netPnlUsd: pnl.toFixed(4),
-    openedAt: closedAt - 185_000,
-    hedgedAt: closedAt - 184_900,
-    unwindingAt: closedAt - 12_000,
-    closedAt,
+    entrySpreadBps: 127.2,
+    exitSpreadBps: null,
+    realizedPnlUsd: null,
+    feesUsd: null,
+    netPnlUsd: null,
+    openedAt: now - 75_000,
+    hedgedAt: now - 74_940,
+    unwindingAt: null,
+    closedAt: null,
     attentionReason: null,
-    updatedAt: closedAt,
+    updatedAt: now - 74_940,
   });
-  wick.store.insertTelemetry({
-    at: closedAt - 184_900, mode: 'shadow', kind: 'hedge', symbol: MOCK_COINS[i % 4]!.symbol,
-    wsDelayMs: 18 + i * 4, prepMs: 3, roundTripMs: 38 + i * 9, expectedSlipBps: 35, actualSlipBps: 2.1 + i * 0.4, note: '第 1 轮 LIMIT_IOC',
-  });
+
+  await wick.initialize(new AbortController().signal);
+  await wick.start({ requestId: '00000000-0000-4000-8000-000000000099', mode: 'shadow' }, 'demo-session');
 }
-wick.store.upsertPosition({
-  id: '11111111-1111-4111-8111-111111111111',
-  mode: 'shadow',
-  symbol: 'ALGOUSDT',
-  direction: 'short_aster',
-  status: 'hedged',
-  asterQty: '12000',
-  asterAvgPrice: '0.1672',
-  asterClosedQty: '0',
-  asterCloseAvgPrice: null,
-  binanceQty: '12000',
-  binanceAvgPrice: '0.1651',
-  binanceClosedQty: '0',
-  binanceCloseAvgPrice: null,
-  residualQty: '0',
-  entrySpreadBps: 127.2,
-  exitSpreadBps: null,
-  realizedPnlUsd: null,
-  feesUsd: null,
-  netPnlUsd: null,
-  openedAt: now - 75_000,
-  hedgedAt: now - 74_940,
-  unwindingAt: null,
-  closedAt: null,
-  attentionReason: null,
-  updatedAt: now - 74_940,
-});
 
-await wick.initialize(new AbortController().signal);
-await wick.start({ requestId: '00000000-0000-4000-8000-000000000099', mode: 'shadow' }, 'demo-session');
-
+const httpTarget = wickManager ? wickManager.views : wick!;
 const run = runExecutor({
   executor: service, store, dir, port, app, passes: [],
-  tradeRequests: { 'aster-wick': asterWickTradeRequests(wick) },
+  tradeRequests: { 'aster-wick': asterWickTradeRequests(httpTarget) },
   ...demoHttp(service, {
-    modules: [asterWickHttp(wick)],
+    modules: [asterWickHttp(httpTarget)],
     flags: { asterWick: true },
   }),
-  startedMessage: `Aster 接针预览（替身后端）已启动，数据目录 ${dir}`,
-  background: ctx => [wick.runLoop(ctx)],
+  startedMessage: `Aster 接针预览（${setupMode ? '页面配置向导模式' : '替身后端'}）已启动，数据目录 ${dir}`,
+  background: ctx => [wickManager ? wickManager.loop(ctx) : wick!.runLoop(ctx)],
 });
 
 let link = '';
@@ -282,7 +309,8 @@ process.stdout.write(`登录预览地址：${link ? `${link.replace(/#.*$/, '')}
 
 const stop = async () => {
   clearInterval(tickTimer);
-  await wick.drain().catch(() => undefined);
+  if (wickManager) await wickManager.drain().catch(() => undefined);
+  else await wick?.drain().catch(() => undefined);
   await run.shutdown('signal');
   rmSync(dir, { recursive: true, force: true });
   process.exit(0);

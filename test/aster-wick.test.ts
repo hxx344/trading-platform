@@ -181,7 +181,7 @@ function makeFakeAsterApi(overrides: Partial<EngineAsterApi> = {}): EngineAsterA
 
 // ---- 1. Config, Signer Isolation & L205 Reverse Guards ---------------------------------------------
 
-test('配置与账户隔离：拒绝复用划转账户与同 signer；支持 oil 复用与 dedicated 独立账户；允许 disabledModules 停用', () => {
+test('配置与账户隔离：拒绝复用划转账户与同 signer；支持 oil 复用与 dedicated 独立账户；block 模式不进入 disabledModules', () => {
   const base = {
     secretsFile: '/etc/tp/secrets.json',
     pairs: [{ id: 'xau', main: 'm1', long: 'l1', short: 's1' }],
@@ -197,11 +197,14 @@ test('配置与账户隔离：拒绝复用划转账户与同 signer；支持 oil
     () => parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', pairs: [], asterWick: { asterAccount: 'wick', binanceSource: 'oil' } }),
     /未配置包含 Binance 的 oil\.accounts/,
   );
-  // Valid oil reuse + parkable in disabledModules
-  const cfg = parseServiceConfig({ ...base, asterWick: { asterAccount: 'wick' }, disabledModules: ['asterWick'] });
+  // Valid oil reuse; asterWick is a page-managed block (not parkable in disabledModules)
+  const cfg = parseServiceConfig({ ...base, asterWick: { asterAccount: 'wick' } });
   assert.equal(cfg.asterWick?.asterAccount, 'wick');
   assert.equal(cfg.asterWick?.binanceSource, 'oil');
-  assert.deepEqual(cfg.disabledModules, ['asterWick']);
+  assert.throws(
+    () => parseServiceConfig({ ...base, asterWick: { asterAccount: 'wick' }, disabledModules: ['asterWick'] }),
+    /disabledModules 须为列表/,
+  );
 
   // Dedicated Binance mode requires asterWickBinance secret
   const dedCfg = parseServiceConfig({
@@ -1330,10 +1333,7 @@ test('R3 P0-4 / P1-2 / P0-6 / P1-6：影子模式下真实成交强制实盘对�
   };
   assert.throws(
     () => parseServiceConfig({ ...oilBase, asterWick: { asterAccount: 'wick', binanceSource: 'oil' }, disabledModules: ['oil'] }),
-    /不能单独停用 oil/,
-  );
-  assert.doesNotThrow(
-    () => parseServiceConfig({ ...oilBase, asterWick: { asterAccount: 'wick', binanceSource: 'oil' }, disabledModules: ['oil', 'asterWick'] }),
+    /不能停用 oil/,
   );
   assert.throws(
     () => parseServiceConfig({

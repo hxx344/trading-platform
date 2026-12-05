@@ -1,7 +1,7 @@
 # `aster-wick`：Aster 挂单接针 + Binance 同步对冲模块
 
 > **风险等级：R3（高风险）** — 涉及 Aster / Binance 真实资金双边开平仓下单、账户凭据与并发写边界、独立状态库持久化及模块启停守卫。
-> **回滚基线**：`v0.179.0`。
+> **回滚基线**：首版模块基线 `v0.179.0`；页面凭据录入与动态激活（第 9 节）基线 `v0.185.1`。
 
 ---
 
@@ -25,8 +25,8 @@
    - 首版同时交付 **影子观测模式（`shadow`）** 与 **实盘模式（`live`）**（默认 `stopped`，首次运行须在页面明确确认；支持先开影子模式零资金验证真实接针信号与模拟对冲滑点）。
    - 提供总控开关（启动 / 暂停接新单 / 急停全撤）、风险限额配置、自动选币池预览与手工黑白名单、实时挂单网监控、在途持仓管理（含人工强平与异常确认）、逐笔盈亏/延时遥测与盈利曲线。
 2. **设置页与告警集成**：
-   - 支持通过设置页「模块开关」（`disabledModules`）整体停用本模块（有在途挂单、持仓或待人工核对时返回 409 拒绝关闭）。
-   - 复用「执行账户（`oil`）」中的 Binance 账户时，关闭 `oil` 模块前也会把本模块的忙碌状态纳入拦截。
+   - 自 `v0.186.0` 起改为在 `#/aster-wick` 页面内直接录入、更换与移除账户凭据并启停（同 `MEV`，不进设置页「模块开关」与 `disabledModules`）；若曾在 `v0.180.0–v0.185.1` 将 `asterWick` 加入 `disabledModules`，升级前须先从 `disabledModules` 移除。
+   - 复用「执行账户（`oil`）」中的 Binance 账户时，关闭 `oil` 模块前也会把本模块的启用与忙碌状态纳入拦截。
    - 新增飞书告警分组「Aster 接针」，区分关键告警（对冲失败、裸露敞口转人工、熔断停机、WS 断连）与进度通知（接针成交、平仓汇总）。
 3. **未配置或关闭时的零影响**：不配置 `asterWick` 块（或在页面未开启运行）时，既有划转、ADL、拆单平仓、原油/海力士/金油、原生跨所、DEX 价差等模块行为与 `v0.179.0` 完全一致。
 
@@ -83,14 +83,13 @@
 ```json
 "asterWick": {
   "asterAccount": "wick",
-  "binanceSource": "oil",
-  "binanceAccountId": "optional-explicit-uid"
+  "binanceSource": "oil"
 }
 ```
 
 - `asterAccount`（必填）：引用 `secrets.json` `accounts` 中的专用 Aster 账户名（不能与 `transferPairs` 重复，也不能与 `transferPairs` 共用 `signer`）。
-- `binanceSource`（可选，默认 `'oil'`）：`'oil'` 复用 `oil` 配置的 Binance 账户；`'dedicated'` 使用 `secrets.json` 中 `asterWickBinance`（`{ accountId, accountMode, apiKey, apiSecret }`）独立账户。
-- 不配置 `asterWick` 时，模块处于未配置态，不打开 `aster-wick.sqlite`，不启动额外 WS 流。
+- `binanceSource`（可选，默认 `'oil'`）：`'oil'` 复用 `oil` 配置的 Binance 账户；`'dedicated'` 须同时填写 `binanceAccount`（`{ accountId, accountMode, credentialVersion }`）并在 `secrets.json` 中配 `asterWickBinance`（`{ apiKey, apiSecret }`）。
+- **页面直接录入（v0.186.0 起，默认推荐）**：不要求修改 `config.json` 与 `secrets.json`，见第 9 节。当 `config.json` 配置了 `asterWick` 时，以 `config.json` 为托管优先（页面只读）。
 
 ### 4.2 L205 四道防线（复用 `oil` Binance 账户时）
 
@@ -156,3 +155,22 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 1. **配置与账户边界**：在服务器 `config.json` 与 `secrets.json` 配置独立专用 Aster 账户（独立地址与独立 API signer，绝不与划转配对共用）并确认 Aster 合约账户已设为单向持仓模式（One-Way / `BOTH`）；复用 `oil` Binance 账户时确认 `oil` 模块开启，独立账户时补充 `asterWickBinance` 密钥。
 2. **先跑影子观测（24–72 小时）**：升级并重启后进入 `#/aster-wick`，先以 `shadow` 模式核对自动选币池、L205 隔离清单、Binance 直连 WS 延迟与 Aster 用户流稳定性，确认无频繁断流或基差异常。
 3. **小额实盘首测**：调低参数（如单档 `50–100` 美元、`maxTotalNotionalUsd = 500`、`maxActiveSymbols = 2`）勾选确认启动 `live`，核对首笔接针 `wk-c*` → Binance `wh-*` 同步对冲延迟、实际滑点与方案 A `wk-u*` Maker 回归平仓全链路后再逐步放量。
+
+---
+
+## 9. 页面直接录入与动态激活（v0.186.0，R3）
+
+- **回滚基线**：`v0.185.1`（`sudo bash install.sh --version v0.185.1`）。不改动 `deploy/install.sh`、systemd 单元与 `executor-live.sqlite` 结构。
+- **常驻入口与模块开关对齐**：`src/service/module-config.ts` 中 `asterWick` 改为 `kind: 'block'`（与 `mev` 一致），不再进入设置页「模块开关」显示“未配置 / 先导入”。左侧栏「交易中心 → Aster 接针」始终可见；未配置账户时整页展示账户配置向导，**不创建 `aster-wick.sqlite`、不连 WS、不占账户锁**。
+- **凭据存储与安全边界**：
+  - 页面提交至 `POST /api/aster-wick/setup`（移除走 `POST /api/aster-wick/setup/reset`），请求体限 16 KiB，强制登录会话 + `x-pa-executor: 1`，只读令牌一律 403，且不写入 `wick_commands` 与日志。
+  - 凭据以 `0o600` 原子临时文件（`O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync` + `rename`）保存在服务数据目录 `aster-wick-credentials.json`（与 `mev-wallet.json` 同构），读取校验普通文件、无符号链接、16 KiB 上限及 POSIX 600 权限与属主，启动与移除时清扫遗留 `.tmp`。
+  - 冲突防线：校验私钥推导的 `signer !== user`，与 `secrets.accounts` 全部钱包/signer 及 `MEV` 热钱包双向防撞；`binanceSource === 'dedicated'` 时拒绝与 `oil` 共用 `accountId` 或 `apiKey`；`config.json` 已有 `asterWick` 时托管优先（页面接口返回 `409 managed`）。
+  - 跨账户旧库保护：非秘密元数据 `aster-wick-account.json` 记录上次活跃账户；若 `aster-wick.sqlite` 仍有未平实盘持仓、`attention`、未终结实盘挂单或未结清对冲，禁止直接切换到不同账户（允许重录原账户恢复结清）。
+  - L207 吊销核验：非托管模式下每次 `start()` 前核验磁盘凭据文件仍在，手工删除文件后拒绝启动新会话且不回写内存旧凭据。
+- **常驻管理器与动态隔离（`src/service/aster-wick.ts`）**：
+  - 按代次（`generation`）在共享 `AsterClient`（共用出口 IP 权重预算）上动态创建 `AsterTradingConnector`、按代次拉起/终止 Aster `runUserStream` 与主机账户锁 `holdAccountLocks`。
+  - 激活后无需重启立即生效 L205 本地 SQLite 隔离、`native-spread` 反向冲突拦截、`oilSwitchBlockers` 与 `DomainTradeRecovery`。
+  - 热更换与移除须在引擎空闲（`stopped`，或零实盘持仓/挂单/对冲/待核对的 `halted`）时执行，经同步原子守卫 `tryBeginDeactivate()` 封闭与并发 `start`/`config` 的竞态。
+  - 录入、更换与移除均推送脱敏的飞书进度通知（仅含首尾脱敏地址，不含任何私钥或 API 密钥）；非 HTTPS 非本机打开页面时表单顶部展示明文风险提醒。
+- **回滚到 `v0.185.1`**：先在页面停止策略；若不想在服务器保留页面录入的私钥文件，在「参数与风控 → 账户与凭据管理」点击「移除账户凭据」后再回退。`v0.185.1` 及更早版本忽略 `aster-wick-credentials.json` 与 `aster-wick-account.json`；使用 `config.json` 托管的不受影响。

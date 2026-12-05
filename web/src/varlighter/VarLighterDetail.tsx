@@ -364,7 +364,7 @@ function ScalpResultView({ result }: { result: ScalpView }) {
     <p className="vl-note">数据：领先腿 {coverage(result.lead)}；Entropy {coverage(result.entropy)}。{s.unknown ? `${s.unknown.toLocaleString()} 次因某条腿价格不知道（断线、录制缺口）没判断。` : ''}
       {result.clock ? result.clock.used === 'exchange'
         ? `撮合价按交易所时间取：Entropy ${percent(result.entropy.rows ? result.clock.srcRows / result.entropy.rows : null)} 的行带区块时间，其余按滞后中位 ${plain(result.clock.lagMs ?? 0, 0)} 毫秒估。`
-        : result.params.fillClock === 'exchange' ? '这段录制没有交易所时间，撮合价按本机接收时间取（旧口径，偏乐观）。' : '撮合价按本机接收时间取（旧口径，偏乐观）。' : ''}
+        : result.params.fillClock === 'exchange' ? `这段录制带区块时间的行不够（${result.clock.srcRows.toLocaleString()} 行），撮合价按本机接收时间取（旧口径，偏乐观）。` : '撮合价按本机接收时间取（旧口径，偏乐观）。' : ''}
       {s.unclosed ? '期末持仓找不到可用一档，没有计入。' : ''}{result.truncated ? `成交只列最近 ${result.trades.length} 笔，汇总按全部。` : ''}</p>
     {result.trades.length ? <div className="vl-table"><table>
       <thead><tr><th>平仓时间</th><th>方向</th><th className="num">开仓 / 平仓价</th><th className="num">持有</th><th>方式</th><th className="num">净</th></tr></thead>

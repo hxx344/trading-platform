@@ -527,7 +527,7 @@ export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
   { key: 'trailBps', label: '回撤止盈阈值', min: 0.5, max: 200, unit: '基点', hint: '持仓期间领先腿自极值逆向回撤至少这么多时平仓（仅 trail 使用）' },
   { key: 'windowMs', label: '判断窗口', min: 100, max: 10_000, integer: true, unit: '毫秒' },
   { key: 'followShare', label: '已跟上比例', min: 0, max: 1, unit: '', hint: 'Entropy 同窗口已走了阈值的这个比例就算跟上' },
-  { key: 'latencyMs', label: '下单延迟', min: 0, max: 5000, integer: true, unit: '毫秒', hint: '发单到撮合，开平仓都按它' },
+  { key: 'latencyMs', label: '下单延迟', min: 0, max: 5000, integer: true, unit: '毫秒', hint: '发单到撮合，开平仓都按它；按交易所时间取价时不含应答回程' },
   { key: 'limitBps', label: '限价余量', min: 0, max: 100, unit: '基点', hint: 'IOC 限价比信号时的对价再让这么多' },
   { key: 'maxHoldSec', label: '最长持有', min: 1, max: 86_400, integer: true, unit: '秒' },
   { key: 'notionalUsd', label: '每笔名义金额', min: 1, max: 1_000_000, unit: '美元' },

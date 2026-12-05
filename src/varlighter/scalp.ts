@@ -28,7 +28,7 @@ export const SCALP_HOURS_MAX = 72;
 /** 回放结束时最后一行距今超过这么久就当不知道价（录制每 60 秒至少一条关键帧，第 30.2 节）。 */
 export const SCALP_STALE_MS = 65_000;
 export const SCALP_TRADES_SHOWN = 200;
-/** 两条腿合计读入的逐笔行数上限：每行 24 字节（按交易所时间取价时 Entropy 腿读入期间每行再多 16 字节），约 240 MB；工作线程与实盘同一个 DEX 进程，超过就拒绝、请缩短小时数。 */
+/** 两条腿合计读入的逐笔行数上限：每行 24 字节（按交易所时间取价时 Entropy 腿建时间轴期间每行最多再多 24 字节，建好后多 8 字节），约 240 MB；工作线程与实盘同一个 DEX 进程，超过就拒绝、请缩短小时数。 */
 export const SCALP_ROWS_MAX = 10_000_000;
 
 const RANGES: Record<Exclude<keyof ScalpParams, 'exit' | 'fillClock'>, [min: number, max: number, label: string]> = {
@@ -414,21 +414,27 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
 /** 一条腿的逐笔：t 为本机接收毫秒（升序），买卖价 NaN 为断点。x 是每行的交易所毫秒时间（不回退），只有按交易所时间取价的 Entropy 腿才有。 */
 export interface ScalpLeg { t: Float64Array; bid: Float64Array; ask: Float64Array; n: number; x?: Float64Array; srcRows?: number; lagMs?: number | null }
 
+/** 带来源时间的行少于这么多就不建交易所时间轴：个别行的滞后（如确认查询应答的几秒）不足以代表整段。 */
+export const SCALP_SRC_ROWS_MIN = 30;
+/** 来源时间比本机接收时刻超前这么多毫秒以上的行当作没有来源时间：时间轴不回退，超前的一行会把后面的行都钉在它的时刻上。 */
+export const SCALP_SRC_AHEAD_MS = 1_000;
 /**
  * 每行的交易所时间轴（第 64.2 节）：有来源时间的行用它，没有的行用「本机接收时刻 − 带来源时间行的滞后中位数」，
- * 再取到当前行为止的最大值保证不回退。src 里 NaN 表示没有；一行都没有时返回 null（没有滞后可估）。
+ * 再取到当前行为止的最大值保证不回退。src 里 NaN 表示没有；超前本机时刻太多的来源时间不算。
+ * 可用的来源时间少于 minRows 行时不建轴（x 为 null），srcRows 仍如实回报。
  */
-export function exchangeAxis(t: Float64Array, src: Float64Array, n: number): { x: Float64Array; srcRows: number; lagMs: number } | null {
+export function exchangeAxis(t: Float64Array, src: Float64Array, n: number, minRows = SCALP_SRC_ROWS_MIN): { x: Float64Array | null; srcRows: number; lagMs: number | null } {
+  const usable = (i: number) => !Number.isNaN(src[i]!) && src[i]! <= t[i]! + SCALP_SRC_AHEAD_MS;
   let srcRows = 0;
-  for (let i = 0; i < n; i++) if (!Number.isNaN(src[i]!)) srcRows++;
-  if (!srcRows) return null;
+  for (let i = 0; i < n; i++) if (usable(i)) srcRows++;
+  if (!srcRows || srcRows < minRows) return { x: null, srcRows, lagMs: null };
   const lags = new Float64Array(srcRows);
-  for (let i = 0, j = 0; i < n; i++) if (!Number.isNaN(src[i]!)) lags[j++] = t[i]! - src[i]!;
+  for (let i = 0, j = 0; i < n; i++) if (usable(i)) lags[j++] = t[i]! - src[i]!;
   lags.sort();
   const lagMs = lags[srcRows >> 1]!, x = new Float64Array(n);
   let last = -Infinity;
   for (let i = 0; i < n; i++) {
-    const at = Number.isNaN(src[i]!) ? t[i]! - lagMs : src[i]!;
+    const at = usable(i) ? src[i]! : t[i]! - lagMs;
     last = at > last ? at : last;
     x[i] = last;
   }

@@ -48,7 +48,7 @@ export function readLeg(db: DatabaseSync, key: string, from: number, to: number,
   if (withSrc) {
     const axis = src ? exchangeAxis(leg.t, src, leg.n) : null;
     leg.srcRows = axis?.srcRows ?? 0; leg.lagMs = axis?.lagMs ?? null;
-    if (axis) leg.x = axis.x;
+    if (axis?.x) leg.x = axis.x;
   }
   return leg;
 }
@@ -58,6 +58,7 @@ export function scalpJob(job: ScalpJob, rowsMax = SCALP_ROWS_MAX): object {
   const db = new DatabaseSync(job.file, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON; BEGIN');
+    // Entropy 腿按本机时刻多读 latencyMs + 65 秒：按交易所时间取价要用到本机更晚才收到的行，行情滞后实测不到 1 秒，余量足够。
     const margin = job.params.windowMs + SCALP_STALE_MS;
     const leadFrom = job.from - margin, entTo = job.to + job.params.latencyMs + SCALP_STALE_MS;
     const rows = legRows(db, job.leadLeg, leadFrom, job.to) + legRows(db, job.entropyLeg, leadFrom, entTo);

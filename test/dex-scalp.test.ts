@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { varLighterViews } from '../src/dex/host.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
-import { DEFAULT_SCALP_TRAIL_BPS, SCALP_HOURS_MAX, SCALP_STALE_MS, exchangeAxis, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
+import { DEFAULT_SCALP_TRAIL_BPS, SCALP_HOURS_MAX, SCALP_SRC_AHEAD_MS, SCALP_SRC_ROWS_MIN, SCALP_STALE_MS, exchangeAxis, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
 import { readLeg, scalpJob, type ScalpJob } from '../src/varlighter/scalp-worker.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
@@ -233,20 +233,43 @@ test('trail 退出：多空双边单向追踪成交后领先峰值、忽略小�
 const NO = Number.NaN;
 /** 给一条腿加上交易所时间轴：src 为每行的交易所时刻（相对 T0），null 表示这一行没有。 */
 function withAxis(base: ScalpLeg, src: readonly (number | null)[]): ScalpLeg {
-  const axis = exchangeAxis(base.t, Float64Array.from(src, value => value === null ? NO : T0 + value), base.n);
-  return axis ? { ...base, x: axis.x, srcRows: axis.srcRows, lagMs: axis.lagMs } : { ...base, srcRows: 0, lagMs: null };
+  const axis = exchangeAxis(base.t, Float64Array.from(src, value => value === null ? NO : T0 + value), base.n, 1);
+  return axis.x ? { ...base, x: axis.x, srcRows: axis.srcRows, lagMs: axis.lagMs } : { ...base, srcRows: axis.srcRows, lagMs: null };
 }
 
 test('交易所时间轴：有来源时间的行用它，没有的行按滞后中位数估，时间轴不回退，一行都没有时为空', () => {
   const t = Float64Array.from([1_000, 2_000, 3_000, 3_100, 4_000, 5_000]);
   // 滞后 300、100、250 → 中位 250；第 2 行没有来源时间按 2_000 − 250；第 4 行的来源时间比上一行早，取上一行的值。
-  const axis = exchangeAxis(t, Float64Array.from([700, NO, 2_900, 2_850, NO, NO]), 6)!;
+  const axis = exchangeAxis(t, Float64Array.from([700, NO, 2_900, 2_850, NO, NO]), 6, 1);
   assert.deepEqual([axis.srcRows, axis.lagMs], [3, 250]);
-  assert.deepEqual([...axis.x], [700, 1_750, 2_900, 2_900, 3_750, 4_750]);
-  assert.equal(exchangeAxis(t, Float64Array.from([NO, NO, NO, NO, NO, NO]), 6), null);
-  assert.equal(exchangeAxis(new Float64Array(0), new Float64Array(0), 0), null);
+  assert.deepEqual([...axis.x!], [700, 1_750, 2_900, 2_900, 3_750, 4_750]);
+  const none = { x: null, srcRows: 0, lagMs: null };
+  assert.deepEqual(exchangeAxis(t, Float64Array.from([NO, NO, NO, NO, NO, NO]), 6, 1), none);
+  assert.deepEqual(exchangeAxis(new Float64Array(0), new Float64Array(0), 0, 1), none);
   // 只看前 n 行：后面的不计。
-  assert.deepEqual(exchangeAxis(t, Float64Array.from([NO, NO, 2_900, NO, NO, NO]), 2), null);
+  assert.deepEqual(exchangeAxis(t, Float64Array.from([NO, NO, 2_900, NO, NO, NO]), 2, 1), none);
+  // 带来源时间的行不到下限：不建轴，行数如实回报（缺省下限 SCALP_SRC_ROWS_MIN）。
+  assert.deepEqual(exchangeAxis(t, Float64Array.from([700, NO, 2_900, 2_850, NO, NO]), 6), { x: null, srcRows: 3, lagMs: null });
+  assert.deepEqual(exchangeAxis(t, Float64Array.from([700, NO, 2_900, 2_850, NO, NO]), 6, 4), { x: null, srcRows: 3, lagMs: null });
+  assert.ok(SCALP_SRC_ROWS_MIN > 3);
+  // 来源时间超前本机时刻太多的行当作没有：否则不回退的时间轴会把后面的行都钉在它的时刻上。
+  const ahead = exchangeAxis(t, Float64Array.from([700, 2_000 + SCALP_SRC_AHEAD_MS + 1, 2_900, 2_850, NO, 5_000 + SCALP_SRC_AHEAD_MS]), 6, 1);
+  assert.deepEqual([ahead.srcRows, ahead.lagMs, [...ahead.x!]], [4, 250, [700, 1_750, 2_900, 2_900, 3_750, 5_000 + SCALP_SRC_AHEAD_MS]]);
+});
+
+test('按交易所时间取价：断点、断点之前那一段、最后一行太旧的规则换到交易所时间轴上', () => {
+  // 本机 0s、1s 有价，2s 断点，3s 恢复；每行的交易所时间早 300 毫秒，断点行没有来源时间。
+  const l = withAxis(leg([[0, 100], [1_000, 101], [2_000, null], [3_000, 102]]), [-300, 700, null, 2_700]);
+  assert.deepEqual([...l.x!].map(value => value - T0), [-300, 700, 1_700, 2_700]);
+  assert.equal(scalpTop(l, T0 - 301, l.x), null, '第一行的交易所时间之前');
+  assert.equal(scalpTop(l, T0 + 699, l.x)!.mid, 100);
+  assert.equal(scalpTop(l, T0 + 700, l.x), null, '下一行是断点：这一段不知道');
+  assert.equal(scalpTop(l, T0 + 1_700, l.x), null, '断点本身');
+  assert.equal(scalpTop(l, T0 + 2_699, l.x), null);
+  assert.equal(scalpTop(l, T0 + 2_700, l.x)!.mid, 102, '本机 3s 才收到的行，交易所时间 2.7s 起就算数');
+  assert.equal(scalpTop(l, T0 + 2_700, l.t), null, '本机时间轴上 2.7s 还在断点里');
+  assert.equal(scalpTop(l, T0 + 2_700 + SCALP_STALE_MS, l.x)!.mid, 102);
+  assert.equal(scalpTop(l, T0 + 2_700 + SCALP_STALE_MS + 1, l.x), null, '最后一行太旧按交易所时间算');
 });
 
 test('按交易所时间取撮合价：行情晚到时本机口径以为能成交的 IOC，实际撮合时对价已越过限价', () => {
@@ -265,6 +288,13 @@ test('按交易所时间取撮合价：行情晚到时本机口径以为能成�
   // 平仓同样按交易所时间：40s 反向触发，40.7s 撮合时链上已是 99.98（本机 41s 才收到）。
   assert.equal(loose.trades[0]!.exit, 99.97);
   assert.equal(go(stamped, { fillClock: 'local', limitBps: 12 }).trades[0]!.exit, 100.09, '旧口径平在还没更新的旧价上');
+  // 反手与到时平仓同样按交易所时间：40s 反手的 2 倍 IOC 在 40.7s 撮合，链上已是 99.98，成交在 99.97 而不是本机看到的 100.09。
+  const flip = go(stamped, { fillClock: 'exchange', limitBps: 12, exit: 'flip' });
+  assert.deepEqual([flip.summary.flipSent, flip.summary.flipFilled, flip.trades[0]!.how, flip.trades[0]!.exit, flip.trades[1]!.side, flip.trades[1]!.entry], [1, 1, 'flip', 99.97, 'short', 99.97]);
+  assert.equal(go(stamped, { fillClock: 'local', limitBps: 12, exit: 'flip' }).trades[0]!.exit, 100.09);
+  const timeout = go(stamped, { fillClock: 'exchange', limitBps: 12, exit: 'hold', maxHoldSec: 29 });
+  assert.deepEqual([timeout.trades[0]!.how, timeout.trades[0]!.exit], ['timeout', 99.97], '40s 那行到时，40.7s 撮合按链上的 99.98');
+  assert.equal(go(stamped, { fillClock: 'local', limitBps: 12, exit: 'hold', maxHoldSec: 29 }).trades[0]!.exit, 100.09);
   // 请求了交易所口径但这条腿没有时间轴（整段没有来源时间）：退回本机口径并如实回报。
   const none = go(withAxis(ent, [null, null, null, null]), { fillClock: 'exchange' });
   assert.deepEqual([none.clock, none.summary.filled], [{ used: 'local', srcRows: 0, lagMs: null }, 1]);
@@ -277,7 +307,10 @@ test('工作线程按交易所时间读库：带来源时间的行建时间轴�
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'ticks.sqlite'), ticks = openTickStore(file);
   const top = (mid: number) => [fix(mid - 0.01), fix(mid + 0.01)] as const;
+  // 回放区间之前先有 SCALP_SRC_ROWS_MIN 行带来源时间的 Entropy 行（滞后都是 300 毫秒），够建时间轴。
+  const warm = Array.from({ length: SCALP_SRC_ROWS_MIN }, (_, index) => T0 - 40_000 + index * 1_000);
   ticks.appendTicks([
+    ...warm.map(at => ['entropy:X', at * TICK_SEQ, ...top(100), null, null, at - 300] as const),
     ...LEAD.map(([at, mid]) => ['binance:XUSDT', (T0 + at) * TICK_SEQ, ...top(mid!), null, null, T0 + at - 4] as const),
     ['entropy:X', T0 * TICK_SEQ, ...top(100), null, null, T0 - 300],
     ['entropy:X', (T0 + 10_900) * TICK_SEQ, ...top(100.1), null, null, T0 + 10_600],
@@ -288,12 +321,14 @@ test('工作线程按交易所时间读库：带来源时间的行建时间轴�
   const job: ScalpJob = { file, symbol: 'binance:XUSDT|entropy:X', leadLeg: 'binance:XUSDT', entropyLeg: 'entropy:X', from: T0, to: T0 + 70_000, params: { ...P, fillClock: 'exchange' } };
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const read = readLeg(db, 'entropy:X', T0 - 1_000, T0 + 70_000, true);
-    assert.deepEqual([read.srcRows, read.lagMs, [...read.x!]], [3, 300, [T0 - 300, T0 + 10_600, T0 + 40_700, T0 + 59_700]]);
-    assert.equal(readLeg(db, 'entropy:X', T0 - 1_000, T0 + 70_000).x, undefined, '不要求时不读来源时间');
+    const read = readLeg(db, 'entropy:X', T0 - 66_000, T0 + 70_000, true);
+    assert.deepEqual([read.n, read.srcRows, read.lagMs, [...read.x!.slice(-4)]], [SCALP_SRC_ROWS_MIN + 4, SCALP_SRC_ROWS_MIN + 3, 300, [T0 - 300, T0 + 10_600, T0 + 40_700, T0 + 59_700]]);
+    assert.equal(readLeg(db, 'entropy:X', T0 - 66_000, T0 + 70_000).x, undefined, '不要求时不读来源时间');
+    const few = readLeg(db, 'entropy:X', T0 - 1_000, T0 + 70_000, true);
+    assert.deepEqual([few.x, few.srcRows, few.lagMs], [undefined, 3, null], '带来源时间的行不到下限：不建轴');
   } finally { db.close(); }
   const exchange = scalpJob(job) as ScalpView;
-  assert.deepEqual([exchange.params.fillClock, exchange.clock, exchange.summary.sent, exchange.summary.filled], ['exchange', { used: 'exchange', srcRows: 3, lagMs: 300 }, 2, 0]);
+  assert.deepEqual([exchange.params.fillClock, exchange.clock, exchange.summary.sent, exchange.summary.filled], ['exchange', { used: 'exchange', srcRows: SCALP_SRC_ROWS_MIN + 3, lagMs: 300 }, 2, 0]);
   const local = scalpJob({ ...job, params: { ...P, fillClock: 'local' } }) as ScalpView;
   assert.deepEqual([local.clock, local.summary.filled], [{ used: 'local', srcRows: 0, lagMs: null }, 1]);
   // 升级前录制线程没打开过的旧库：没有 src_ms 列，按全空读，不报错。

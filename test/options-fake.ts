@@ -70,6 +70,9 @@ export class FakeOptions {
   perpMode: 'fill' | 'partial' | 'rest' | 'lost' | 'refused' | 'dropped' = 'fill';
   perpVisible = true;
   perpCreates: Row[] = [];
+  extraExpiries: { expiry: number; day: string; strikes?: readonly number[] }[] = [];
+  blankDeltaSymbols = new Set<string>();
+  missingTickerSymbols = new Set<string>();
   private seq = 0;
   /** Returns the fake's clock (ms); the tests shift it to a Friday. */
   private readonly clock: () => number;
@@ -77,8 +80,14 @@ export class FakeOptions {
 
   rows(): Row[] {
     const rows: Row[] = [];
-    for (const [expiry, day] of [[EXPIRY, DAY], [NEXT_EXPIRY, '22NOV26']] as const) {
-      for (let strike = 80_000; strike <= 120_000; strike += 2_000) {
+    const defaultStrikes = Array.from({ length: 21 }, (_, index) => 80_000 + index * 2_000);
+    const entries: { expiry: number; day: string; strikes: readonly number[] }[] = [
+      { expiry: EXPIRY, day: DAY, strikes: defaultStrikes },
+      { expiry: NEXT_EXPIRY, day: '22NOV26', strikes: defaultStrikes },
+      ...this.extraExpiries.map(item => ({ expiry: item.expiry, day: item.day, strikes: item.strikes ?? defaultStrikes })),
+    ];
+    for (const { expiry, day, strikes } of entries) {
+      for (const strike of strikes) {
         for (const type of ['C', 'P'] as const) rows.push({ symbol: symbolOf(strike, type, day), strike, type, expiry });
       }
     }
@@ -92,7 +101,7 @@ export class FakeOptions {
     const [, , strikeText, type] = symbol.split('-');
     const strike = Number(strikeText), delta = this.delta(strike, type as 'C' | 'P');
     const mark = Math.round(Math.abs(delta) * 2_000 + 50) + this.quoteShift + (this.shifts.get(symbol) ?? 0);
-    return { symbol, markPrice: String(mark), bid1Price: String(mark - 10), ask1Price: String(mark + 10), bid1Size: '5', ask1Size: '5', delta: String(delta), gamma: '0.00001', vega: '20', theta: '-30', markIv: '0.5', volume24h: '10', openInterest: '100' };
+    return { symbol, markPrice: String(mark), bid1Price: String(mark - 10), ask1Price: String(mark + 10), bid1Size: '5', ask1Size: '5', delta: this.blankDeltaSymbols.has(symbol) ? '' : String(delta), gamma: '0.00001', vega: '20', theta: '-30', markIv: '0.5', volume24h: '10', openInterest: '100' };
   }
 
   private fill(order: FakeOrder, qty: number, execType = 'Trade'): void {
@@ -153,7 +162,7 @@ export class FakeOptions {
         if (params.get('category') === 'linear') return list([{ symbol: 'BTCUSDT', indexPrice: String(this.index), markPrice: String(this.index), bid1Price: String(this.perpBid), ask1Price: String(this.perpAsk) }]);
         const symbol = params.get('symbol');
         if (symbol && this.tickerGate) await this.tickerGate;
-        return list((symbol ? [symbol] : this.rows().map(row => row.symbol as string)).map(item => this.quote(item)));
+        return list((symbol ? [symbol] : this.rows().map(row => row.symbol as string).filter(item => !this.missingTickerSymbols.has(item))).map(item => this.quote(item)));
       }
       case '/v5/user/query-api': return ok({ readOnly: 0, permissions: this.permissions, ips: this.ips, userID: this.uid });
       case '/v5/account/info': return ok({ unifiedMarginStatus: 5, marginMode: this.marginMode });

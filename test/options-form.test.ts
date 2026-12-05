@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLines, hedgePlanLines, hedgeTaskLine, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, taskSummary } from '../web/src/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, taskSummary } from '../web/src/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options-types.ts';
 
 const PLAN: Plan = {
@@ -69,8 +69,70 @@ test('期权页面：期权链显示离指数最近的 12 个行权价，加上�
   assert.equal(lines.length, 13);
   assert.equal(lines[0]!.strike, 60_000);
   assert.ok(lines[0]!.selected);
+  assert.equal(lines[0]!.reference, false);
   assert.deepEqual(lines.filter(line => line.atm).map(line => line.strike), [100_000]);
   assert.deepEqual(chainLines([], null, []), []);
+
+  // Viewing another expiry: legSymbols belong to strategy expiry, so rows stay unselected; matching referenceStrikes are annotated.
+  const other = chainLines(rows, 100_500, ['BTC-22NOV26-60000-P'], [60_000, 98_000, 99_500]);
+  assert.equal(other.length, 13);
+  assert.ok(other.every(line => line.selected === false));
+  assert.equal(other[0]!.strike, 60_000);
+  assert.equal(other[0]!.reference, true);
+  assert.equal(other.find(line => line.strike === 98_000)!.reference, true);
+  assert.equal(other.some(line => line.strike === 99_500), false, '当前到期日不存在的行权价不凭空补行');
+});
+
+test('期权页面：多到期日路径、默认跟随与策略推荐切换、DTE 格式化及跨到期日腿参照', () => {
+  const sun1 = Date.UTC(2026, 10, 15, 8);
+  const fri1 = Date.UTC(2026, 10, 20, 8);
+  const sun2 = Date.UTC(2026, 10, 22, 8);
+  const friFar = Date.UTC(2027, 2, 26, 8);
+  const expiries = [fri1, sun1, sun2, friFar];
+  const now = Date.UTC(2026, 10, 13, 10);
+
+  assert.equal(marketPath(null), '/api/options/market');
+  assert.equal(marketPath(sun1), `/api/options/market?expiry=${sun1}`);
+  assert.equal(marketPath(123), '/api/options/market');
+  assert.equal(defaultMarketExpiry(expiries), sun1);
+  assert.equal(defaultMarketExpiry([fri1, friFar]), fri1);
+  assert.equal(defaultMarketExpiry([]), null);
+
+  assert.equal(fallbackStrategyExpiry('iron_condor', expiries, now), sun1);
+  assert.equal(fallbackStrategyExpiry('trend_m50', expiries, now), sun2);
+  assert.equal(fallbackStrategyExpiry('trend_m50', [sun1], now), null, '不足 2 天时不选作 M50 到期');
+
+  assert.equal(resolveChainRequestExpiry(null, sun1, 'iron_condor', expiries), null, '铁鹰默认周日省略 query');
+  assert.equal(resolveChainRequestExpiry(null, sun2, 'iron_condor', expiries), sun2, '若默认周日不可用导致推荐后延则显式请求');
+  assert.equal(resolveChainRequestExpiry(null, sun2, 'trend_m50', expiries), sun2, 'M50 自动请求 14 天推荐到期日');
+  assert.equal(resolveChainRequestExpiry(null, sun2, 'trend_m50', []), sun2, 'M50 首屏预览先返回时直接请求推荐到期日');
+  assert.equal(resolveChainRequestExpiry(friFar, sun1, 'iron_condor', expiries), friFar, '手动选中别的到期日优先');
+  assert.equal(resolveViewingExpiry(null, null, sun1, expiries), sun1, '非周日列首时加载期不回退到周五');
+  assert.equal(resolveViewingExpiry(null, null, null, expiries), sun1);
+  assert.equal(resolveViewingExpiry(null, friFar, sun1, expiries), friFar);
+  assert.equal(resolveViewingExpiry(sun2, friFar, sun1, expiries), sun2);
+  assert.equal(resolveViewingExpiry(null, null, null, []), null);
+  assert.equal(stickyStrategyExpiry({ key: 'iron_condor|', expiry: sun2 }, 'iron_condor|', false, false), sun2, '切回页签首帧或清空数量时保留上次推荐到期日');
+  assert.equal(stickyStrategyExpiry({ key: 'iron_condor|', expiry: sun2 }, 'iron_condor|', false, true), null, '预览出错或 409 时不粘滞');
+  assert.equal(stickyStrategyExpiry({ key: 'iron_condor|', expiry: sun2 }, 'trend_m50|2026-11-13|Put', false, false), null, '切换策略或信号键后不沿用旧到期日');
+
+  assert.equal(formatDte(now - 1, now), '已到期');
+  assert.equal(formatDte(now + 1_800_000, now), '<1h');
+  assert.equal(formatDte(now + 6 * 3_600_000, now), '6h');
+  assert.equal(formatDte(sun1, now), '1.9d');
+  assert.equal(formatDte(sun1, null), null);
+  assert.equal(formatExpiryOption(sun1, now, sun1), '2026-11-15 周日 · 1.9d · 策略推荐');
+  assert.equal(formatExpiryOption(friFar, null, sun1), '2027-03-26 周五');
+
+  const legs = [leg('p1', 'Buy', 'Put', 84_000), leg('p2', 'Sell', 'Put', 98_000), leg('c2', 'Sell', 'Call', 98_000), leg('c1', 'Buy', 'Call', 116_000)];
+  const refs = chainStrikeRefs(legs);
+  assert.equal(refs.get(84_000), '买P');
+  assert.equal(refs.get(98_000), '卖P/卖C');
+  assert.equal(refs.get(116_000), '买C');
+  assert.deepEqual(chainLegSummary(legs, sun1, sun1), { text: 'BUY 2 · SELL 2', sameExpiry: true, otherExpiry: false });
+  assert.deepEqual(chainLegSummary(legs, sun1, friFar), { text: '策略(11月15日) BUY 2 · SELL 2', sameExpiry: false, otherExpiry: true });
+  assert.deepEqual(chainLegSummary([], null, friFar), { text: '暂无策略腿', sameExpiry: false, otherExpiry: false });
+  assert.equal(strategyLegsText(legs), '买P 84,000 / 卖C 98,000 / 卖P 98,000 / 买C 116,000');
 });
 
 const TASK = {

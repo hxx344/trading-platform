@@ -1986,3 +1986,51 @@ test('期权 #12b：前一组经 close 任务平仓且 60 秒内开同腿新组�
     } finally { s.dispose(); }
   }
 });
+
+test('期权链视图返回全部可用到期日、支持按 expiry 过滤并统一空/缺失 ticker 的 delta 为 null，不干扰策略预览与开仓', async () => {
+  const s = setup();
+  const nonSunday = Date.UTC(2026, 10, 27, 8);
+  const crossYear = Date.UTC(2027, 2, 26, 8);
+  const nextExpiry = Date.UTC(2026, 10, 22, 8);
+  s.fake.extraExpiries = [
+    { expiry: nonSunday, day: '27NOV26', strikes: [90_000, 100_000, 110_000] },
+    { expiry: crossYear, day: '26MAR27', strikes: [80_000, 100_000, 120_000] },
+  ];
+  const blankSymbol = symbolOf(90_000, 'C', '27NOV26');
+  const missingSymbol = symbolOf(120_000, 'P', '26MAR27');
+  s.fake.blankDeltaSymbols.add(blankSymbol);
+  s.fake.missingTickerSymbols.add(missingSymbol);
+  try {
+    await s.market.refresh();
+    const views = optionsViews(s.engine);
+
+    const defaultView = views.market(null) as { expiries: number[]; expiry: number; rows: { symbol: string; expiry: number; delta: number | null }[] };
+    assert.deepEqual(defaultView.expiries, [EXPIRY, nextExpiry, nonSunday, crossYear]);
+    assert.equal(defaultView.expiry, EXPIRY);
+    assert.ok(defaultView.rows.every(row => row.expiry === EXPIRY));
+
+    const nov27View = views.market(String(nonSunday)) as { expiries: number[]; expiry: number; rows: { symbol: string; expiry: number; delta: number | null }[] };
+    assert.equal(nov27View.expiry, nonSunday);
+    assert.ok(nov27View.rows.length === 6 && nov27View.rows.every(row => row.expiry === nonSunday));
+    assert.equal(nov27View.rows.find(row => row.symbol === blankSymbol)?.delta, null, 'ticker 留空 delta 返回 null');
+
+    const mar27View = views.market(String(crossYear)) as { expiry: number; rows: { symbol: string; expiry: number; delta: number | null; gamma?: number | null }[] };
+    assert.equal(mar27View.expiry, crossYear);
+    const missingRow = mar27View.rows.find(row => row.symbol === missingSymbol)!;
+    assert.equal(missingRow.delta, null, '缺失 ticker 时 delta 统一为 null');
+    assert.equal(missingRow.gamma, null);
+
+    // Invalid or absent expiry falls back safely to the default Sunday expiry.
+    const invalid = views.market('bad-expiry') as { expiry: number };
+    const absent = views.market(String(Date.UTC(2028, 0, 1, 8))) as { expiry: number };
+    assert.equal(invalid.expiry, EXPIRY);
+    assert.equal(absent.expiry, EXPIRY);
+
+    // Strategy preview and plan creation remain anchored to the strategy's own expiry.
+    const condorPreview = views.preview('0.5', 'iron_condor') as { preview: { expiry: number; legs: { symbol: string }[] }; riskProblem: string | null };
+    assert.equal(condorPreview.preview.expiry, EXPIRY);
+    assert.equal(condorPreview.riskProblem, null);
+    const plan = await views.plan({ operation: 'open', quantity: '0.5', mode: 'iron_condor' }) as { legs: { expiry: number }[] };
+    assert.ok(plan.legs.every(leg => leg.expiry === EXPIRY));
+  } finally { s.dispose(); }
+});

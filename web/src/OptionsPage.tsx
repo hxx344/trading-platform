@@ -4,8 +4,8 @@ import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  autoOpenConfirm, chainLines, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
-  signedMoney, startBody, STATUS_TEXT, scheduleTime, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
+  autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, fallbackStrategyExpiry, formatExpiryOption, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, marketPath, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
+  resolveChainRequestExpiry, resolveViewingExpiry, signedMoney, startBody, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, strategyLegsText, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
 } from './options-form.ts';
 import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, ScheduleView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
@@ -70,36 +70,111 @@ function quoteCell(row: ChainRow | null, value: (row: ChainRow) => string, class
 }
 function deltaCell(row: ChainRow | null, side: 'call' | 'put') {
   if (!row) return <td className="empty-cell">--</td>;
-  return <td className={`delta ${side}`}><span className="delta-value">{row.delta.toFixed(3)}</span><Bar className="delta-track" ratio={Math.abs(row.delta)} /></td>;
+  const delta = typeof row.delta === 'number' && Number.isFinite(row.delta) ? row.delta : null;
+  return <td className={`delta ${side}`}><span className="delta-value">{delta === null ? '--' : delta.toFixed(3)}</span><Bar className="delta-track" ratio={delta === null ? null : Math.abs(delta)} /></td>;
 }
 function legCell(row: ChainRow | null, legs: Map<string, 'Buy' | 'Sell'>) {
   const side = row ? legs.get(row.symbol) : undefined;
   return <td className="position">{side ? <span className={`selected-mark ${side.toLowerCase()}`}>{side === 'Sell' ? 'S' : 'B'}</span> : '--'}</td>;
 }
 
-function ChainPanel({ market, preview }: { market: OptionsMarket | null; preview: Preview | null }) {
+interface ChainPanelProps {
+  market: OptionsMarket | null;
+  marketStatus: 'loading' | 'ready' | 'error' | 'paused' | 'offline';
+  marketReadError: string | null;
+  expiries: readonly number[];
+  viewingExpiry: number | null;
+  recommendedExpiry: number | null;
+  referenceAt: number | null;
+  canReset: boolean;
+  onSelectExpiry: (expiry: number | null) => void;
+  preview: Preview | null;
+}
+
+function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingExpiry, recommendedExpiry, referenceAt, canReset, onSelectExpiry, preview }: ChainPanelProps) {
   const [full, setFull] = useState(false);
   const rows = market?.rows ?? [];
-  const legs = new Map((preview?.legs ?? []).map(leg => [leg.symbol, leg.side] as const));
-  const lines = chainLines(rows, market?.index ?? null, [...legs.keys()]);
-  const buys = preview?.legs.filter(leg => leg.side === 'Buy').length ?? 0, sells = (preview?.legs.length ?? 0) - buys;
+  const legSummary = chainLegSummary(preview?.legs ?? [], preview?.expiry ?? null, viewingExpiry);
+  const otherExpiry = viewingExpiry !== null && ((preview !== null && preview.expiry !== viewingExpiry) || (preview === null && recommendedExpiry !== null && recommendedExpiry !== viewingExpiry));
+  const activeLegs = otherExpiry ? new Map<string, 'Buy' | 'Sell'>() : new Map((preview?.legs ?? []).map(leg => [leg.symbol, leg.side] as const));
+  const referenceStrikes = legSummary.otherExpiry && preview ? preview.legs.map(leg => leg.strike) : [];
+  const strikeRefs = legSummary.otherExpiry && preview ? chainStrikeRefs(preview.legs) : new Map<number, string>();
+  const lines = chainLines(rows, market?.index ?? null, [...activeLegs.keys()], referenceStrikes);
   const n = (row: ChainRow, key: 'volume' | 'openInterest' | 'bidSize' | 'askSize' | 'bid' | 'ask' | 'mark') => number(row[key]);
+  const selectValue = viewingExpiry !== null && expiries.includes(viewingExpiry) ? String(viewingExpiry) : expiries.length ? String(expiries[0]!) : '';
+  const marketError = market?.error ?? marketReadError;
+  const indexValue = market?.index ?? preview?.index ?? null;
+  const emptyText = marketError ? `期权链读取失败：${marketError}` : marketStatus === 'loading' && expiries.length ? `正在读取 ${utcDate(viewingExpiry)} 期权链…` : '等待合约数据';
   return <section className="panel chain-panel" data-depth={full ? 'full' : 'compact'} data-availability={rows.length ? undefined : 'unavailable'} aria-label="盘口">
-    <div className="panel-h"><h2>期权链<span className="heading-detail">双侧盘口</span></h2><span className="source-tag">Bybit</span><span className="expiry-tag">到期 {utcDate(market?.expiry)}</span><div className="right"><span className="spot-tag">BTC <b>{market?.index ? number(market.index, 0) : '--'}</b></span></div></div>
-    <div className="chain-toolbar"><span>到期日 <b>{utcDate(market?.expiry)}</b></span><span className="sep" aria-hidden="true" /><span>每 <b>10</b> 秒更新</span><span className="leg-summary">BUY {buys} · SELL {sells}</span>
-      <span className="toolbar-right"><span className="legend"><i className="legend-buy" />Bid 买价<i className="legend-sell" />Ask 卖价</span><button className="table-toggle" type="button" aria-pressed={full} onClick={() => setFull(value => !value)}>{full ? '精简盘口 ↙' : '完整盘口 ↗'}</button></span></div>
+    <div className="panel-h">
+      <h2>期权链<span className="heading-detail">双侧盘口</span></h2>
+      <span className="source-tag">Bybit</span>
+      <span className={`expiry-tag${otherExpiry ? ' chain-expiry-other' : ''}`}>
+        {otherExpiry ? `仅查看 ${utcDate(viewingExpiry)} · 非下单腿` : `到期 ${utcDate(viewingExpiry)}${recommendedExpiry !== null && viewingExpiry === recommendedExpiry ? ' · 策略推荐' : ''}`}
+      </span>
+      <div className="right"><span className="spot-tag">BTC <b>{indexValue ? number(indexValue, 0) : '--'}</b></span></div>
+    </div>
+    <div className="chain-toolbar">
+      <span className="chain-expiry-control">
+        <label htmlFor="optionsChainExpiry">到期日</label>
+        <select
+          id="optionsChainExpiry"
+          className="chain-expiry-select"
+          aria-label="选择期权链到期日"
+          disabled={!expiries.length}
+          value={selectValue}
+          onChange={event => {
+            const next = Number(event.target.value);
+            if (!Number.isSafeInteger(next) || next <= 0) return;
+            onSelectExpiry(next === recommendedExpiry ? null : next);
+          }}
+        >
+          {expiries.length ? expiries.map(expiry => (
+            <option key={expiry} value={String(expiry)}>
+              {formatExpiryOption(expiry, referenceAt, recommendedExpiry)}
+            </option>
+          )) : <option value="">等待到期日…</option>}
+        </select>
+        {canReset ? (
+          <button type="button" className="chain-reset-btn" onClick={() => onSelectExpiry(null)}>
+            {recommendedExpiry !== null ? '切回策略推荐' : '恢复默认跟随'}
+          </button>
+        ) : null}
+      </span>
+      <span className="sep" aria-hidden="true" />
+      <span>每 <b>10</b> 秒更新</span>
+      <span className={`leg-summary${legSummary.otherExpiry ? ' other-expiry' : ''}`}>{legSummary.text}</span>
+      <span className="toolbar-right">
+        <span className="legend"><i className="legend-buy" />Bid 买价<i className="legend-sell" />Ask 卖价</span>
+        <button className="table-toggle" type="button" aria-pressed={full} onClick={() => setFull(value => !value)}>{full ? '精简盘口 ↙' : '完整盘口 ↗'}</button>
+      </span>
+    </div>
     <div className="chain-wrap" tabIndex={0} role="region" aria-label="双侧期权盘口，可横向滚动">
       <table className="chain-table" aria-label="BTC 期权链">
         <thead><tr><th colSpan={9} className="call-head" scope="colgroup">CALLS <span>看涨期权</span></th><th className="strike-head" scope="col">STRIKE</th><th colSpan={9} className="put-head" scope="colgroup"><span>看跌期权</span> PUTS</th></tr>
           <tr>{['24H VOL', 'OI', 'DELTA', 'BID SIZE', 'BID', 'MARK', 'ASK', 'ASK SIZE', 'LEG', '行权价', 'LEG', 'ASK SIZE', 'ASK', 'MARK', 'BID', 'BID SIZE', 'DELTA', 'OI', '24H VOL'].map((text, index) => <th key={index} scope="col">{text}</th>)}</tr></thead>
-        <tbody>{lines.map(line => <tr key={line.strike} className={`${line.atm ? 'atm ' : ''}${line.selected ? 'selected' : ''}`.trim() || undefined}>
-          {quoteCell(line.call, row => n(row, 'volume'))}{quoteCell(line.call, row => n(row, 'openInterest'))}{deltaCell(line.call, 'call')}{quoteCell(line.call, row => n(row, 'bidSize'))}{quoteCell(line.call, row => n(row, 'bid'), 'bid')}{quoteCell(line.call, row => n(row, 'mark'), 'mark')}{quoteCell(line.call, row => n(row, 'ask'), 'ask')}{quoteCell(line.call, row => n(row, 'askSize'))}{legCell(line.call, legs)}
-          <td className="strike">{line.strike.toLocaleString('en-US')}</td>
-          {legCell(line.put, legs)}{quoteCell(line.put, row => n(row, 'askSize'))}{quoteCell(line.put, row => n(row, 'ask'), 'ask')}{quoteCell(line.put, row => n(row, 'mark'), 'mark')}{quoteCell(line.put, row => n(row, 'bid'), 'bid')}{quoteCell(line.put, row => n(row, 'bidSize'))}{deltaCell(line.put, 'put')}{quoteCell(line.put, row => n(row, 'openInterest'))}{quoteCell(line.put, row => n(row, 'volume'))}
-        </tr>)}</tbody>
+        <tbody>{lines.length ? lines.map(line => {
+          const refLabel = line.reference ? strikeRefs.get(line.strike) : undefined;
+          const rowClass = [line.atm ? 'atm' : '', line.selected ? 'selected' : '', line.reference ? 'ref-strike' : ''].filter(Boolean).join(' ') || undefined;
+          return <tr key={line.strike} className={rowClass}>
+            {quoteCell(line.call, row => n(row, 'volume'))}{quoteCell(line.call, row => n(row, 'openInterest'))}{deltaCell(line.call, 'call')}{quoteCell(line.call, row => n(row, 'bidSize'))}{quoteCell(line.call, row => n(row, 'bid'), 'bid')}{quoteCell(line.call, row => n(row, 'mark'), 'mark')}{quoteCell(line.call, row => n(row, 'ask'), 'ask')}{quoteCell(line.call, row => n(row, 'askSize'))}{legCell(line.call, activeLegs)}
+            <td className="strike"><span>{line.strike.toLocaleString('en-US')}</span>{refLabel ? <small className="strike-ref-tag" title={`策略(${utcDate(preview?.expiry)})参考行权价`}>策略 {refLabel}</small> : null}</td>
+            {legCell(line.put, activeLegs)}{quoteCell(line.put, row => n(row, 'askSize'))}{quoteCell(line.put, row => n(row, 'ask'), 'ask')}{quoteCell(line.put, row => n(row, 'mark'), 'mark')}{quoteCell(line.put, row => n(row, 'bid'), 'bid')}{quoteCell(line.put, row => n(row, 'bidSize'))}{deltaCell(line.put, 'put')}{quoteCell(line.put, row => n(row, 'openInterest'))}{quoteCell(line.put, row => n(row, 'volume'))}
+          </tr>;
+        }) : <tr><td className="empty-cell" colSpan={19}>{emptyText}</td></tr>}</tbody>
       </table>
     </div>
-    <div className="chain-foot"><span>{rows.length ? `${rows.length} 个合约 · 展示 ${lines.length} 个行权价` : market?.error ? `期权链读取失败：${market.error}` : '等待合约数据'}</span><span>高亮为策略腿 <span className="text-divider">·</span> B 买入 / S 卖出<span className="compact-note"> <span className="text-divider">·</span> 精简盘口隐藏 Vol / OI / Size 列</span></span></div>
+    <div className="chain-foot">
+      <span>{rows.length ? `${expiries.length} 个到期日 · ${rows.length} 个合约 · 展示 ${lines.length} 个行权价` : expiries.length ? `共 ${expiries.length} 个可用到期日` : '暂无到期日'}</span>
+      <span>
+        {legSummary.otherExpiry && preview
+          ? `当前仅查看 ${utcDate(viewingExpiry)} 盘口 · 策略(${utcDate(preview.expiry)})：${strategyLegsText(preview.legs)}`
+          : otherExpiry
+            ? `当前仅查看 ${utcDate(viewingExpiry)} 盘口（开仓仍按策略推荐到期日）`
+            : <>高亮为策略腿 <span className="text-divider">·</span> B 买入 / S 卖出</>}
+        <span className="compact-note"> <span className="text-divider">·</span> 精简盘口隐藏 Vol / OI / Size 列</span>
+      </span>
+    </div>
   </section>;
 }
 
@@ -127,7 +202,7 @@ function PayoffChart({ preview }: { preview: Preview }) {
 function StrategyPanel({ preview, problem }: { preview: Preview | null; problem: string | null }) {
   const curve = preview ? payoffCurve(preview) : null;
   const current = preview && preview.index !== null ? payoffAt(preview.index, preview) : null;
-  return <Panel className="strategy-panel" title="组合结构" detail={<span className="muted">{preview?.mode === 'trend_m50' ? `均线择边 · 卖出 ${preview.legs[0]?.optionType ?? ''}` : preview?.mode === 'short_strangle' ? '双侧卖出 · 无保护腿' : '双侧卖出 · 远端保护'}</span>} right="到期盈亏曲线按当前报价估算 · USD">
+  return <Panel className="strategy-panel" title="组合结构" detail={<span className="muted">{preview?.mode === 'trend_m50' ? `均线择边 · 卖出 ${preview.legs[0]?.optionType ?? ''}` : preview?.mode === 'short_strangle' ? '双侧卖出 · 无保护腿' : '双侧卖出 · 远端保护'}{preview?.expiry ? ` · 到期 ${utcDate(preview.expiry)}` : ''}</span>} right="到期盈亏曲线按当前报价估算 · USD">
     {preview ? <>
       <div className="strategy-body">
         <div className="legs"><table className="legs-table" aria-label="策略腿"><thead><tr><th scope="col">腿</th><th scope="col">合约</th><th scope="col" className="r">Δ / 目标</th><th scope="col" className="r">标记价</th><th scope="col" className="r">预估费 / 封顶</th></tr></thead>
@@ -310,11 +385,14 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const strategy = mode ?? data?.settings.strategyMode ?? 'iron_condor';
   const quantityInput = preset === '' ? data?.settings.legQty ?? '1' : preset === 'custom' ? custom : preset;
   const quantity = parseQuantity(quantityInput);
-  // M50's leg sits on the ~14-day expiry, so its chain is read for the previewed expiry rather than the nearest Sunday.
-  const [chainExpiry, setChainExpiry] = useState<number | null>(null);
-  const market = useLiveResource<OptionsMarket>(chainExpiry === null ? '/api/options/market' : `/api/options/market?expiry=${chainExpiry}`, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' });
+  // Chain expiry: null follows the active strategy's recommended expiry; picking another expiry only switches the read view.
+  const [selectedChainExpiry, setSelectedChainExpiry] = useState<number | null>(null);
+  const [knownExpiries, setKnownExpiries] = useState<number[]>([]);
+  const [knownMarketAt, setKnownMarketAt] = useState<number | null>(null);
   // M50: the day's signal is part of the address, so a new day or a flipped side starts a fresh read instead of showing the old leg.
   const m50Key = strategy === 'trend_m50' ? `${data?.m50?.day ?? ''}|${data?.m50?.signal?.side ?? ''}` : '';
+  const strategyKey = `${strategy}|${m50Key}`;
+  const [lastRecommended, setLastRecommended] = useState<{ key: string; expiry: number } | null>(null);
   const previewPath = `/api/options/preview?quantity=${encodeURIComponent(quantity ?? '1')}&mode=${strategy}${m50Key ? `&signal=${encodeURIComponent(m50Key)}` : ''}`;
   const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && quantity !== null });
   // An M50 read refused by the service (409: no signal yet, side changed) must not leave the last day's leg on the desk;
@@ -322,8 +400,30 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const m50Stale = strategy === 'trend_m50' && (previewRead.error as { status?: number } | null)?.status === 409;
   const preview = quantity !== null && !m50Stale ? previewRead.data?.preview ?? null : null;
   const riskProblem = quantity === null ? '每腿数量须为正数（最多 8 位小数）' : m50Stale ? previewRead.error!.message : previewRead.data?.riskProblem ?? (previewRead.error && !previewRead.data ? previewRead.error.message : null);
-  const previewExpiry = strategy === 'trend_m50' ? preview?.expiry ?? null : null;
-  useEffect(() => { setChainExpiry(previewExpiry); }, [previewExpiry]);
+  useEffect(() => {
+    if (preview?.expiry) setLastRecommended({ key: strategyKey, expiry: preview.expiry });
+    else if (m50Stale || (previewRead.error && previewRead.data === null && quantity !== null)) {
+      setLastRecommended(current => current?.key === strategyKey ? null : current);
+    }
+  }, [strategyKey, preview?.expiry, m50Stale, previewRead.error, previewRead.data, quantity]);
+  const stickyRecommended = stickyStrategyExpiry(
+    lastRecommended,
+    strategyKey,
+    preview !== null,
+    m50Stale || previewRead.error !== null,
+  );
+  const fallbackRecommended = fallbackStrategyExpiry(strategy, knownExpiries, knownMarketAt ?? data?.market.at ?? null);
+  const recommendedExpiry = preview?.expiry ?? stickyRecommended ?? fallbackRecommended;
+  const requestExpiry = resolveChainRequestExpiry(selectedChainExpiry, recommendedExpiry, strategy, knownExpiries);
+  const market = useLiveResource<OptionsMarket>(marketPath(requestExpiry), { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' });
+  useEffect(() => {
+    if (!market.data) return;
+    setKnownExpiries(market.data.expiries);
+    setKnownMarketAt(market.data.at);
+    if (selectedChainExpiry !== null && market.data.expiries.length > 0 && !market.data.expiries.includes(selectedChainExpiry)) {
+      setSelectedChainExpiry(null);
+    }
+  }, [market.data, selectedChainExpiry]);
   const busy = data?.busy === true;
   const tasks = data?.tasks ?? [];
   const tasksRef = useRef(tasks);
@@ -448,9 +548,12 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     }
   }
 
-  const marketAt = market.data?.at ?? data?.market.at ?? null;
+  const marketAt = market.data?.at ?? knownMarketAt ?? data?.market.at ?? null;
   // Off the desk tab the market is not read; the state carries the server's own verdict.
   const marketStale = market.data?.stale ?? data?.market.stale ?? true;
+  const chainExpiries = market.data?.expiries.length ? market.data.expiries : knownExpiries;
+  const viewingExpiry = resolveViewingExpiry(market.data?.expiry, requestExpiry, recommendedExpiry, chainExpiries);
+  const canResetChain = selectedChainExpiry !== null && (recommendedExpiry === null || selectedChainExpiry !== recommendedExpiry);
   const strip: string[] = [];
   if (data?.market.error) strip.push(`行情读取失败：${data.market.error}`);
   if (data?.reconciliation.error) strip.push(`对账：${data.reconciliation.error}`);
@@ -497,11 +600,22 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           <article className="kpi"><span className="l">保证金需求</span><strong>{money(preview?.estimatedMarginUsd)}</strong><small>{preview ? marginLabel(preview.marginMode) : '官方公式估算'}</small></article>
           <article className="kpi"><span className="l">维护保证金</span><strong>{money(preview?.estimatedMaintenanceMarginUsd)}</strong><small>短期权 MM</small></article>
           <article className="kpi"><span className="l">交易成本</span><strong>{money(preview?.estimatedTradingCostUsd)}</strong><small>手续费率 {preview ? `${(preview.feeRate * 100).toFixed(3)}%` : '--'}</small></article>
-          <article className="kpi metric-status"><span className="l">行情状态</span><strong>{market.data?.error ? '读取失败' : !marketAt ? '准备中' : marketStale ? '已过期' : '正常'}</strong><small>{marketAt ? `${utcTime(marketAt).slice(6)} UTC` : '等待行情'}</small></article>
+          <article className="kpi metric-status"><span className="l">行情状态</span><strong>{market.data?.error || market.error ? '读取失败' : !marketAt ? '准备中' : marketStale ? '已过期' : '正常'}</strong><small>{marketAt ? `${utcTime(marketAt).slice(6)} UTC` : '等待行情'}</small></article>
         </div></section>
         <div className="desk-grid">
           <div className="stack desk-main">
-            <ChainPanel market={market.data} preview={preview} />
+            <ChainPanel
+              market={market.data}
+              marketStatus={market.status}
+              marketReadError={market.error?.message ?? null}
+              expiries={chainExpiries}
+              viewingExpiry={viewingExpiry}
+              recommendedExpiry={recommendedExpiry}
+              referenceAt={marketAt ?? preview?.marketAt ?? null}
+              canReset={canResetChain}
+              onSelectExpiry={setSelectedChainExpiry}
+              preview={preview}
+            />
             <StrategyPanel preview={preview} problem={riskProblem} />
             <GreeksPanel state={data} />
           </div>
@@ -512,7 +626,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
                 <div className="mode-box" data-mode="live"><span className="mode-icon" aria-hidden="true">!</span><div><strong>主网实盘</strong><p>确认后向 Bybit 发送真实期权限价单，按盘口最优价跟价。</p></div></div>
                 <div className="execution-inputs">
                   <div className="field"><label htmlFor="optionsStrategy">开仓结构 <span>STRATEGY</span></label>
-                    <select id="optionsStrategy" value={strategy} onChange={event => setMode(event.target.value as StrategyMode)}><option value="iron_condor">四腿铁鹰 · 带保护腿</option><option value="short_strangle">双腿卖出 · 无保护腿</option><option value="trend_m50">M50 均线择边 · 单腿卖出</option></select>
+                    <select id="optionsStrategy" value={strategy} onChange={event => { setMode(event.target.value as StrategyMode); setSelectedChainExpiry(null); }}><option value="iron_condor">四腿铁鹰 · 带保护腿</option><option value="short_strangle">双腿卖出 · 无保护腿</option><option value="trend_m50">M50 均线择边 · 单腿卖出</option></select>
                     <small className="field-hint strategy-risk" data-unbounded={String(strategy !== 'iron_condor')} role="status">{strategy === 'short_strangle' ? '不买保护腿，亏损无上限；按保证金上限控制风险。' : strategy === 'trend_m50' ? '指数在 MA50 上方卖 Put、下方卖 Call，约 14 天到期 |Δ| 0.30；无保护腿，按保证金上限控制风险。' : '买入远端保护腿，按最大亏损控制风险。'}</small></div>
                   <div className="field"><label htmlFor="optionsQuantity">每腿数量 <span>BTC</span></label>
                     <div className="quantity-row"><select aria-label="每腿数量预设" value={preset === '' ? (QUANTITY_PRESETS as readonly string[]).includes(quantityInput) ? quantityInput : 'custom' : preset} onChange={event => { setPreset(event.target.value); if (event.target.value === 'custom') setCustom(quantityInput); }}>

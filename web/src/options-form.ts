@@ -2,7 +2,7 @@
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
 // 2f0593d).
-import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, ScheduleView, StrategyMode, Task, TaskStatus, TaskStrategyMode, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
+import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, PreviewLeg, ScheduleView, StrategyMode, Task, TaskStatus, TaskStrategyMode, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
 
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'];
 export const isActive = (task: Pick<Task, 'status'>): boolean => ACTIVE_STATUSES.includes(task.status);
@@ -120,21 +120,168 @@ export function payoffCurve(preview: Pick<Preview, 'netCreditUsd' | 'legs'> & { 
   return { low, high, samples, breakevens, min: Math.min(...values, 0), max: Math.max(...values, 0) };
 }
 
-export interface ChainLine { strike: number; call: ChainRow | null; put: ChainRow | null; atm: boolean; selected: boolean }
-/** The 12 strikes nearest the index plus the strategy's strikes, ascending, with the call and the put of each. */
-export function chainLines(rows: readonly ChainRow[], index: number | null, legSymbols: readonly string[]): ChainLine[] {
+const DAY_MS = 86_400_000;
+const M50_MIN_MS = 2 * DAY_MS;
+const M50_TARGET_MS = 14 * DAY_MS;
+const EXPIRY_MS_MIN = 1_000_000_000_000;
+const EXPIRY_MS_MAX = 9_999_999_999_999;
+const UTC_WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+const isUtcSunday = (ms: number): boolean => new Date(ms).getUTCDay() === 0;
+
+/** Path for GET /api/options/market, keeping valid 13-digit ms timestamps only. */
+export const marketPath = (expiry: number | null): string =>
+  expiry !== null && Number.isSafeInteger(expiry) && expiry >= EXPIRY_MS_MIN && expiry <= EXPIRY_MS_MAX
+    ? `/api/options/market?expiry=${expiry}`
+    : '/api/options/market';
+
+/** Mirrors engine.ts marketView(null): earliest Sunday expiry in `expiries`, else first expiry. */
+export function defaultMarketExpiry(expiries: readonly number[]): number | null {
+  if (!expiries.length) return null;
+  const sorted = [...new Set(expiries)].sort((a, b) => a - b);
+  return sorted.find(isUtcSunday) ?? sorted[0] ?? null;
+}
+
+/** Fallback strategy expiry when preview is temporarily unavailable (e.g. M50 pre-08:15 no_signal or risk refusal). */
+export function fallbackStrategyExpiry(mode: StrategyMode, expiries: readonly number[], now: number | null): number | null {
+  const sorted = [...new Set(expiries)].sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  if (mode !== 'trend_m50') {
+    const future = now !== null && Number.isFinite(now) ? sorted.filter(expiry => expiry > now) : sorted;
+    return future.find(isUtcSunday) ?? future[0] ?? sorted[0] ?? null;
+  }
+  if (now === null || !Number.isFinite(now)) return null;
+  const eligible = sorted.filter(expiry => expiry - now >= M50_MIN_MS);
+  if (!eligible.length) return null;
+  return eligible.reduce((best, expiry) => Math.abs(expiry - now - M50_TARGET_MS) < Math.abs(best - now - M50_TARGET_MS) ? expiry : best);
+}
+
+/**
+ * Resolves the `expiry` query param for `GET /api/options/market`:
+ * - When the user picked an expiry (`selectedExpiry !== null`), request that expiry;
+ * - Otherwise follow `recommendedExpiry`, omitting `?expiry=` whenever it already matches the backend's default.
+ */
+export function resolveChainRequestExpiry(
+  selectedExpiry: number | null,
+  recommendedExpiry: number | null,
+  strategy: StrategyMode,
+  knownExpiries: readonly number[],
+): number | null {
+  if (selectedExpiry !== null) return selectedExpiry;
+  if (recommendedExpiry === null) return null;
+  if (!knownExpiries.length) return strategy === 'trend_m50' ? recommendedExpiry : null;
+  return recommendedExpiry === defaultMarketExpiry(knownExpiries) ? null : recommendedExpiry;
+}
+
+/** Resolves the expiry shown in the chain header & selector without flashing on loading transitions. */
+export function resolveViewingExpiry(
+  marketExpiry: number | null | undefined,
+  requestExpiry: number | null,
+  recommendedExpiry: number | null,
+  knownExpiries: readonly number[],
+): number | null {
+  if (marketExpiry !== null && marketExpiry !== undefined) return marketExpiry;
+  if (requestExpiry !== null) return requestExpiry;
+  if (!knownExpiries.length) return null;
+  return recommendedExpiry ?? defaultMarketExpiry(knownExpiries);
+}
+
+/** Keeps the last confirmed strategy expiry while preview is pending (`loading`/`paused`/`offline`) without errors. */
+export function stickyStrategyExpiry(
+  lastRecommended: { key: string; expiry: number } | null,
+  strategyKey: string,
+  hasPreview: boolean,
+  hasError: boolean,
+): number | null {
+  if (hasPreview || hasError || !lastRecommended || lastRecommended.key !== strategyKey) return null;
+  return lastRecommended.expiry;
+}
+
+/** Formats remaining time to `expiry` from `referenceAt` (both ms). */
+export function formatDte(expiry: number, referenceAt: number | null): string | null {
+  if (referenceAt === null || !Number.isFinite(referenceAt)) return null;
+  const diff = expiry - referenceAt;
+  if (diff <= 0) return '已到期';
+  if (diff < 3_600_000) return '<1h';
+  if (diff < DAY_MS) return `${Math.round(diff / 3_600_000)}h`;
+  return `${(diff / DAY_MS).toFixed(1)}d`;
+}
+
+/** Formats an option expiry `<option>` label in UTC with weekday, DTE and strategy marker. */
+export function formatExpiryOption(expiry: number, referenceAt: number | null, recommendedExpiry: number | null): string {
+  const date = new Date(expiry);
+  const iso = date.toISOString().slice(0, 10);
+  const weekday = UTC_WEEKDAYS[date.getUTCDay()] ?? '';
+  const dte = formatDte(expiry, referenceAt);
+  const parts = [`${iso} ${weekday}`];
+  if (dte !== null) parts.push(dte);
+  if (recommendedExpiry !== null && expiry === recommendedExpiry) parts.push('策略推荐');
+  return parts.join(' · ');
+}
+
+export interface ChainLine { strike: number; call: ChainRow | null; put: ChainRow | null; atm: boolean; selected: boolean; reference: boolean }
+/**
+ * The 12 strikes nearest the index plus the strategy's own leg strikes (and, when browsing another expiry, any
+ * matching strikes from `referenceStrikes`), ascending, with the call and the put of each.
+ */
+export function chainLines(
+  rows: readonly ChainRow[],
+  index: number | null,
+  legSymbols: readonly string[],
+  referenceStrikes: readonly number[] = [],
+): ChainLine[] {
   const strikes = [...new Set(rows.map(row => row.strike))].sort((a, b) => a - b);
   if (!strikes.length) return [];
   const mid = index ?? strikes.reduce((a, b) => a + b, 0) / strikes.length;
   const atm = strikes.reduce((nearest, strike) => Math.abs(strike - mid) < Math.abs(nearest - mid) ? strike : nearest, strikes[0]!);
   const chosen = new Set(legSymbols);
+  const strikeSet = new Set(strikes);
+  const refSet = new Set(referenceStrikes.filter(strike => strikeSet.has(strike)));
   const legStrikes = rows.filter(row => chosen.has(row.symbol)).map(row => row.strike);
   const nearby = [...strikes].sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid)).slice(0, 12);
-  return [...new Set([...nearby, ...legStrikes])].sort((a, b) => a - b).map(strike => {
+  return [...new Set([...nearby, ...legStrikes, ...refSet])].sort((a, b) => a - b).map(strike => {
     const call = rows.find(row => row.optionType === 'Call' && row.strike === strike) ?? null;
     const put = rows.find(row => row.optionType === 'Put' && row.strike === strike) ?? null;
-    return { strike, call, put, atm: strike === atm, selected: [call, put].some(row => row !== null && chosen.has(row.symbol)) };
+    const selected = [call, put].some(row => row !== null && chosen.has(row.symbol));
+    return { strike, call, put, atm: strike === atm, selected, reference: !selected && refSet.has(strike) };
   });
+}
+
+const legShortLabel = (leg: Pick<PreviewLeg, 'side' | 'optionType'>): string =>
+  `${leg.side === 'Buy' ? '买' : '卖'}${leg.optionType[0]}`;
+
+/** Compact strike -> label map (e.g. 98000 -> "卖P") for annotating matching strikes on other expiries. */
+export function chainStrikeRefs(legs: readonly Pick<PreviewLeg, 'side' | 'optionType' | 'strike'>[]): Map<number, string> {
+  const grouped = new Map<number, string[]>();
+  for (const leg of legs) {
+    const list = grouped.get(leg.strike) ?? [];
+    list.push(legShortLabel(leg));
+    grouped.set(leg.strike, list);
+  }
+  return new Map([...grouped.entries()].map(([strike, labels]) => [strike, labels.join('/')]));
+}
+
+export interface ChainLegSummary { text: string; sameExpiry: boolean; otherExpiry: boolean }
+/** Toolbar leg summary distinguishing the strategy's own expiry from browsing another expiry. */
+export function chainLegSummary(
+  legs: readonly Pick<PreviewLeg, 'side'>[],
+  previewExpiry: number | null,
+  viewingExpiry: number | null,
+): ChainLegSummary {
+  if (!legs.length || previewExpiry === null) return { text: '暂无策略腿', sameExpiry: false, otherExpiry: false };
+  const buys = legs.filter(leg => leg.side === 'Buy').length;
+  const sells = legs.length - buys;
+  if (viewingExpiry !== null && previewExpiry !== viewingExpiry) {
+    return { text: `策略(${utcDate(previewExpiry)}) BUY ${buys} · SELL ${sells}`, sameExpiry: false, otherExpiry: true };
+  }
+  return { text: `BUY ${buys} · SELL ${sells}`, sameExpiry: true, otherExpiry: false };
+}
+
+/** Compact summary of the active strategy's legs and strikes for the chain footer when browsing another expiry. */
+export function strategyLegsText(legs: readonly Pick<PreviewLeg, 'side' | 'optionType' | 'strike'>[]): string {
+  return [...legs]
+    .sort((a, b) => a.strike - b.strike || a.optionType.localeCompare(b.optionType))
+    .map(leg => `${legShortLabel(leg)} ${leg.strike.toLocaleString('en-US')}`)
+    .join(' / ');
 }
 
 export interface TaskLeg { symbol: string; side: 'Buy' | 'Sell'; target: number; filled: number; remaining: number; complete: boolean; unknown: boolean; orders: OrderRow[] }

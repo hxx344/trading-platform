@@ -9,7 +9,7 @@ export type CustomRiskType = 'defined' | 'calendar_covered' | 'naked_short';
 export type TaskStatus = 'accepted' | 'running' | 'stopping' | 'recovering' | 'recovery_needed' | 'completed' | 'partial' | 'stopped' | 'failed';
 
 export interface ChainRow {
-  symbol: string; expiry: number; strike: number; optionType: OptionType; delta: number; mark: number; bid: number; ask: number;
+  symbol: string; expiry: number; strike: number; optionType: OptionType; delta: number | null; mark: number; bid: number; ask: number;
   iv: number; volume: number; openInterest: number; bidSize: number; askSize: number;
   gamma?: number | null; vega?: number | null; theta?: number | null;
 }

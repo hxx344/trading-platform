@@ -325,3 +325,14 @@
 - 观察其他交易所或其他模块的持仓；
 - 跨到期日组合纳入单一到期日综合收益曲线；
 - `agy acp` 页面对话流或直接调用 Gemini API Key 适配器（已保留 `AiRunner` 抽象接口供后续扩展）。
+
+## 期权链多到期日查看（R2）
+
+2026-12-06 扩展 `#/options` 执行台「期权链」面板，在保留策略默认跟随到期日与既有下单边界的前提下，支持切换查看 Bybit 全部可用到期日（`GET /api/options/market?expiry=<13位毫秒时间戳>` 返回的升序 `expiries`）。
+
+- **后端口径一致性**：`src/options/engine.ts` 的 `marketView` 对缺少 ticker 的合约统一将 `greeks` 置为 `null`（与有 ticker 但 `delta` 留空的合约一致，避免用 `0` 冒充未知 Greek）；策略预览 `preview` 与方案生成 `createPlan` 仍只读全链 `snapshot.rows` 并按 `iron_condor` / `short_strangle`（最近周日）与 `trend_m50`（约 14 天）独立选腿。
+- **页面切换与安全边界**：
+  - 默认处于跟随模式（`selectedChainExpiry === null`），自动展示当前策略推荐到期日（无预览时按策略规则兜底，编辑数量时不回跳）；切换「开仓结构」或所选到期日下线时自动恢复跟随；
+  - 手动切换至别的到期日后，`ChainPanel` 显示「仅查看 … · 非下单腿」提示与「切回策略推荐」按钮，`LEG` 列仅展示 `--`（不误标 `B`/`S`），匹配的同位行权价在 `STRIKE` 列标注 `策略 买/卖C/P`（当前到期日不存在的行权价不凭空补行，在页脚列出完整策略腿参考），`StrategyPanel` 标题同步标出策略实际到期日；
+  - 下单预览 `POST /api/options/plans`、确认框 `PlanDialog`、`trend_m50` 永续对冲及 RFQ 创建均不读取浏览中的期权链到期日。
+- **回滚版本**：`v0.192.1`（`sudo bash install.sh --version v0.192.1`，不改动配置或数据库）。

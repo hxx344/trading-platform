@@ -1066,3 +1066,29 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .options-desk .ai-check{grid-column:span 1}
   .options-desk .ai-pill{white-space:normal;overflow-wrap:anywhere;max-width:100%}
 }
+
+/* 期权链多到期日切换与参考行权价标注（OptionsPage.tsx，规则权重高于懒加载的 options.css） */
+.options-desk .chain-panel .chain-expiry-control{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0;max-width:100%}
+.options-desk .chain-panel .chain-expiry-control label{color:var(--text-secondary);font-size:11px;white-space:nowrap}
+.options-desk .chain-panel .chain-expiry-select{min-width:0;max-width:100%;height:30px;padding:3px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font:11.5px var(--mono);font-variant-numeric:tabular-nums}
+.options-desk .chain-panel .chain-expiry-select:hover:not(:disabled){border-color:var(--accent)}
+.options-desk .chain-panel .chain-reset-btn{min-height:28px;padding:3px 9px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--accent-subtle);color:var(--accent);font-size:11px;font-weight:550;white-space:nowrap}
+.options-desk .chain-panel .chain-reset-btn:hover{background:var(--surface-4);color:var(--text-primary)}
+.options-desk .chain-panel .expiry-tag.chain-expiry-other{color:var(--warning);border-color:var(--warning-border);background:var(--warning-soft)}
+.options-desk .chain-panel .leg-summary.other-expiry{border-color:var(--warning-border);color:var(--warning);background:var(--warning-soft)}
+.options-desk .chain-panel .chain-table tbody tr.ref-strike td.strike{background:var(--surface-3);color:var(--text-primary)}
+.options-desk .chain-panel .chain-table tbody tr.atm.ref-strike td.strike{color:var(--accent)}
+.options-desk .chain-panel .strike-ref-tag{display:inline-block;margin:3px auto 0;padding:1px 5px;border:1px solid var(--accent-border);border-radius:4px;background:var(--accent-subtle);color:var(--accent);font:550 9px/1.35 var(--mono);white-space:nowrap}
+.options-desk .chain-panel .chain-table td.strike>span{display:block}
+.options-desk .chain-panel .chain-table tbody td.empty-cell{white-space:normal;overflow-wrap:anywhere}
+.options-desk .chain-panel .chain-foot>span{min-width:0;max-width:100%;overflow-wrap:anywhere}
+@media (max-width:760px){
+  .options-desk .chain-panel .chain-expiry-select{font-size:16px;min-height:36px}
+  .options-desk .chain-panel .chain-reset-btn{min-height:36px;padding:4px 10px;font-size:12px}
+}
+@media (max-width:580px){
+  .options-desk .chain-panel .expiry-tag{font-size:10px;max-width:100%;white-space:normal}
+  .options-desk .chain-panel .chain-expiry-control{width:100%}
+  .options-desk .chain-panel .chain-expiry-select{flex:1 1 200px}
+  .options-desk .chain-panel .chain-toolbar .sep{display:none}
+}

@@ -2157,7 +2157,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return {
       at: snapshot?.at ?? null, stale: !snapshot || now() - snapshot.at > QUOTE_STALE_MS, index: snapshot?.index ?? null, error: error?.message ?? null,
       expiries, expiry: selected,
-      rows: rows.filter(row => row.expiry === selected).sort((a, b) => a.strike - b.strike || a.optionType.localeCompare(b.optionType)).map(row => ({ ...row, ...snapshot!.greeks.get(row.symbol) })),
+      rows: rows.filter(row => row.expiry === selected).sort((a, b) => a.strike - b.strike || a.optionType.localeCompare(b.optionType)).map(row => {
+        const greeks = snapshot?.greeks.get(row.symbol);
+        return { ...row, ...(greeks ?? { delta: null, gamma: null, vega: null, theta: null }) };
+      }),
     };
   }
   function previewView(quantity: string | null, mode: StrategyMode | null) {

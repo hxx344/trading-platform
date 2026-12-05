@@ -2018,3 +2018,162 @@ test('R3 Round-2 P0-4 / P1-1 / P1-3 / P1-4 / P1-5 / P1-6：停机防绕过、冷
     cleanDir(dir);
   }
 });
+
+test('AsterWick SQLite 预编译、dailyClosedStats 与 telemetrySummary 分层边界缓存及回滚/跨日/滑窗失效', () => {
+  const dir = tempDir();
+  try {
+    let clock = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const store = openWickStore(dir, () => clock);
+
+    const mkClosedPos = (id: string, closedAt: number, netPnlUsd: string, mode: 'live' | 'shadow' = 'live') => ({
+      id, mode, symbol: 'ALGOUSDT', direction: 'long_aster' as const, status: 'closed' as const,
+      asterQty: '100', asterAvgPrice: '0.2', asterClosedQty: '100', asterCloseAvgPrice: '0.21',
+      binanceQty: '100', binanceAvgPrice: '0.2', binanceClosedQty: '100', binanceCloseAvgPrice: '0.2',
+      residualQty: '0', entrySpreadBps: 50, exitSpreadBps: 5, realizedPnlUsd: netPnlUsd, feesUsd: '0', netPnlUsd,
+      openedAt: closedAt - 10_000, hedgedAt: closedAt - 9_000, unwindingAt: closedAt - 1_000, closedAt,
+      attentionReason: null, updatedAt: closedAt,
+    });
+
+    const day1Start = Date.UTC(2026, 11, 1, 0, 0, 0);
+    store.upsertPosition(mkClosedPos('11111111-1111-4111-8111-111111111101', clock - 3_600_000, '-12.5'));
+    store.upsertPosition(mkClosedPos('11111111-1111-4111-8111-111111111102', clock - 1_800_000, '-7.5'));
+    const stats1 = store.dailyClosedStats(day1Start, 'live');
+    assert.equal(stats1.netPnlUsd, -20);
+    assert.equal(stats1.consecutiveLosses, 2);
+
+    // 事务回滚后，dailyClosedStats 与 telemetrySummary 绝不残留假数据
+    assert.throws(() => {
+      store.tx(() => {
+        store.upsertPosition(mkClosedPos('11111111-1111-4111-8111-111111111103', clock - 60_000, '-500'));
+        store.insertTelemetry({
+          at: clock - 30_000, mode: 'live', kind: 'hedge', symbol: 'ALGOUSDT',
+          wsDelayMs: 5, prepMs: 2, roundTripMs: 42, expectedSlipBps: 1, actualSlipBps: 1.5, note: null,
+        });
+        throw new Error('rollback wick');
+      });
+    }, /rollback wick/);
+    assert.equal(store.dailyClosedStats(day1Start, 'live').total, 2, '回滚不得污染 dailyClosedStats 缓存');
+    assert.equal(store.telemetrySummary(24, clock).hedgeCount, 0, '回滚不得污染 telemetrySummary 缓存');
+
+    // 插入一条遥测后：telemetry 统计立即更新，且复用权益曲线
+    const telT1 = clock - 20 * 3_600_000; // 4 小时前于 24h 左边界内，20 小时后刚好从 24h 左边界滑出
+    store.insertTelemetry({
+      at: telT1, mode: 'live', kind: 'hedge', symbol: 'ALGOUSDT',
+      wsDelayMs: 10, prepMs: 2, roundTripMs: 30, expectedSlipBps: 1, actualSlipBps: 2, note: null,
+    });
+    const sum1 = store.telemetrySummary(24, clock, 'live');
+    assert.equal(sum1.hedgeCount, 1);
+    assert.equal(sum1.equityCurve.length, 2);
+
+    // 在边界之内推进时钟（since <= minTelemetryAt && since <= minClosedAt）命中缓存且结果严格一致
+    clock += 60_000;
+    const sumWithin = store.telemetrySummary(24, clock, 'live');
+    assert.deepEqual(sumWithin, sum1);
+
+    // 时钟前进导致最老遥测 telT1 滑出 24h 窗口（since > telT1），即便零写入也必须立即重算，且仍复用到期的 2 笔平仓曲线
+    clock = telT1 + 24 * 3_600_000 + 1;
+    const sumSlidTel = store.telemetrySummary(24, clock, 'live');
+    assert.equal(sumSlidTel.hedgeCount, 0, '最老遥测滑出时间窗口后必须立即失效重算');
+    assert.equal(sumSlidTel.equityCurve.length, 2, '平仓曲线仍在 24h 内应继续保留');
+
+    // 继续推进时钟使全部已平仓位置也滑出 24h 窗口，即便零写入也必须立即清空 equityCurve
+    clock = day1Start + 12 * 3_600_000 + 24 * 3_600_000;
+    const sumSlidAll = store.telemetrySummary(24, clock, 'live');
+    assert.equal(sumSlidAll.equityCurve.length, 0, '已平仓曲线滑出 24h 窗口后也应立即失效重算');
+
+    // 跨 UTC 零点传新 sinceMs 必须清零当日起算统计
+    const day2Start = Date.UTC(2026, 11, 2, 0, 0, 0);
+    assert.equal(store.dailyClosedStats(day2Start, 'live').total, 0);
+
+    // prune 清理超过保留期的遥测须失效缓存
+    store.insertTelemetry({
+      at: clock - 20 * 86_400_000, mode: 'live', kind: 'cancel', symbol: 'ALGOUSDT',
+      wsDelayMs: null, prepMs: null, roundTripMs: null, expectedSlipBps: null, actualSlipBps: null, note: null,
+    });
+    assert.equal(store.telemetrySummary(336, clock - 19 * 86_400_000, 'live').cancelCount, 1);
+    store.prune(clock);
+    assert.equal(store.telemetrySummary(336, clock - 19 * 86_400_000, 'live').cancelCount, 0);
+
+    // P3：非有限 hours 兜底与同毫秒并列边界/时钟回拨/外部篡改防御
+    const nanFallback = store.telemetrySummary(Number.NaN, clock, 'live');
+    assert.equal(nanFallback.hours, 24);
+
+    const tieAt = clock + 100_000;
+    store.insertTelemetry({
+      at: tieAt, mode: 'live', kind: 'hedge', symbol: 'ALGOUSDT',
+      wsDelayMs: 5, prepMs: 1, roundTripMs: 25, expectedSlipBps: 1, actualSlipBps: 1, note: 'tie-1',
+    });
+    store.insertTelemetry({
+      at: tieAt, mode: 'live', kind: 'hedge', symbol: 'ALGOUSDT',
+      wsDelayMs: 6, prepMs: 1, roundTripMs: 35, expectedSlipBps: 1, actualSlipBps: 2, note: 'tie-2',
+    });
+    const atTieExact = store.telemetrySummary(1, tieAt + 3_600_000, 'live');
+    assert.equal(atTieExact.hedgeCount, 2, 'since === minTelemetryAt 时应完整包含同毫秒并列行');
+    const pastTie = store.telemetrySummary(1, tieAt + 3_600_000 + 1, 'live');
+    assert.equal(pastTie.hedgeCount, 0, 'since > minTelemetryAt 时应立即清零');
+    // 时钟回拨（since < sinceLo）且扩大查询覆盖历史记录时不得误命中窄窗缓存
+    store.insertTelemetry({
+      at: tieAt - 10 * 3_600_000, mode: 'live', kind: 'cancel', symbol: 'ALGOUSDT',
+      wsDelayMs: null, prepMs: null, roundTripMs: null, expectedSlipBps: null, actualSlipBps: null, note: null,
+    });
+    const earlierRollback = store.telemetrySummary(1, tieAt - 9 * 3_600_000, 'live');
+    assert.equal(earlierRollback.cancelCount, 1);
+
+    // 修改返回样本副本不得污染缓存
+    const copyCheck1 = store.telemetrySummary(1, tieAt + 3_600_000, 'live');
+    if (copyCheck1.recentSamples[0]) copyCheck1.recentSamples[0].symbol = 'MUTATED';
+    const copyCheck2 = store.telemetrySummary(1, tieAt + 3_600_000, 'live');
+    assert.notEqual(copyCheck2.recentSamples[0]?.symbol, 'MUTATED');
+
+    store.close();
+  } finally {
+    cleanDir(dir);
+  }
+
+  // LIMIT 2000 截断与双层窗口独立滑出精确边沿验证
+  const limitDir = tempDir();
+  try {
+    const t0 = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const lStore = openWickStore(limitDir, () => t0);
+    lStore.tx(() => {
+      for (let i = 0; i < 2005; i++) {
+        const at = t0 + i * 1_000;
+        lStore.insertTelemetry({
+          at, mode: 'shadow', kind: 'hedge', symbol: 'ALGOUSDT',
+          wsDelayMs: 5, prepMs: 1, roundTripMs: 20, expectedSlipBps: 1, actualSlipBps: 1, note: null,
+        });
+        lStore.upsertPosition({
+          id: `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`,
+          mode: 'shadow', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'closed',
+          asterQty: '10', asterAvgPrice: '0.2', asterClosedQty: '10', asterCloseAvgPrice: '0.21',
+          binanceQty: '10', binanceAvgPrice: '0.2', binanceClosedQty: '10', binanceCloseAvgPrice: '0.2',
+          residualQty: '0', entrySpreadBps: 40, exitSpreadBps: 5, realizedPnlUsd: '1', feesUsd: '0', netPnlUsd: '1',
+          openedAt: at - 100, hedgedAt: at - 50, unwindingAt: at - 10, closedAt: at,
+          attentionReason: null, updatedAt: at,
+        });
+      }
+    });
+
+    // since = t0: DESC LIMIT 2000 选中 i=5..2004 (minTelemetryAt = t0 + 5000); ASC LIMIT 2000 选中 i=0..1999 (minClosedAt = t0)
+    const sAt0 = lStore.telemetrySummary(1, t0 + 3_600_000, 'shadow');
+    assert.equal(sAt0.hedgeCount, 2000);
+    assert.equal(sAt0.equityCurve.length, 2000);
+    assert.equal(sAt0.equityCurve[0]!.at, t0);
+
+    // since = t0 + 5000: 遥测仍 <= minTelemetryAt 保持 2000，平仓曲线越过 minClosedAt (t0) 重算到 i=5..2004
+    const sAt5000 = lStore.telemetrySummary(1, t0 + 3_600_000 + 5_000, 'shadow');
+    assert.equal(sAt5000.hedgeCount, 2000);
+    assert.equal(sAt5000.equityCurve.length, 2000);
+    assert.equal(sAt5000.equityCurve[0]!.at, t0 + 5_000);
+
+    // since = t0 + 5001: 同时越过 minTelemetryAt 与新 minClosedAt (t0 + 5000)，两者立即降为 1999
+    const sAt5001 = lStore.telemetrySummary(1, t0 + 3_600_000 + 5_001, 'shadow');
+    assert.equal(sAt5001.hedgeCount, 1999);
+    assert.equal(sAt5001.equityCurve.length, 1999);
+    assert.equal(sAt5001.equityCurve[0]!.at, t0 + 6_000);
+
+    lStore.close();
+  } finally {
+    cleanDir(limitDir);
+  }
+});

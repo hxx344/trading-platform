@@ -69,16 +69,16 @@ export function AsterWickPage({ tab, onExpired }: { tab: AsterWickTab; onExpired
   const telemetry = useLiveResource<WickTelemetrySummary>(`${ASTER_WICK_BASE}/telemetry?hours=24`, {
     intervalMs: tab === 'overview' ? 10_000 : null,
     timeoutMs: 10_000,
-    enabled: state !== null,
+    enabled: state !== null && tab === 'overview',
     onExpired,
   });
   const write = useWrite();
   const liveError = live.error?.message ?? null;
 
   const refreshAll = useCallback(async () => {
-    await live.refresh();
-    if (state !== null) await telemetry.refresh();
-  }, [live, telemetry, state]);
+    if (state !== null && tab === 'overview') await Promise.all([live.refresh(), telemetry.refresh()]);
+    else await live.refresh();
+  }, [live, telemetry, state, tab]);
 
   const refreshStateOnly = useCallback(async () => {
     await live.refresh();

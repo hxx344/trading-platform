@@ -703,3 +703,37 @@ test('兼容的无版本旧账本及只缺 paperAuto 的旧参数正常继续，
     assert.equal(f.db.prepare("SELECT json FROM state WHERE key='settings'").get()!.json, raw);
   } finally { f.close(); }
 });
+
+test('fundingbook views.state checkedAt 在停用/停止态锚定并在活跃运行态保持实时语义', async t => {
+  const { engine, advance, market, now } = harness(t);
+  // 1) 未启用时推进时钟，checkedAt 保持不变，序列化 JSON 完全一致（保证 ReadViewCache 命中 204）
+  const idle1 = engine.views.state();
+  advance(30_000);
+  const idle2 = engine.views.state();
+  assert.equal(idle2.checkedAt, idle1.checkedAt);
+  assert.equal(JSON.stringify(idle2), JSON.stringify(idle1));
+
+  // 2) 运行态下启用且无故障时，checkedAt 随实时时钟推进，绝不在越过 nextRoundAt 或估值期间滞后
+  engine.views.settings(settingsFor());
+  const active1 = engine.views.state();
+  assert.equal(active1.checkedAt, now());
+  advance(5_000);
+  assert.equal(engine.views.state().checkedAt, now());
+
+  await oneTick(engine);
+  const afterRound = engine.views.state();
+  assert.ok(afterRound.round !== null);
+  assert.ok(afterRound.nextRoundAt !== null && afterRound.nextRoundAt > afterRound.checkedAt);
+
+  // 运行中推进时间越过 nextRoundAt 且不执行采集：checkedAt 必须实时推进以正确反映已到待规划时刻
+  advance((afterRound.nextRoundAt! - now()) + 1_000);
+  const overdue = engine.views.state();
+  assert.equal(overdue.checkedAt, now());
+  assert.ok(overdue.checkedAt > overdue.nextRoundAt!);
+
+  // 3) 市场停止（running=false）后推进时钟，checkedAt 重回锚定不随空转时钟漂移（命中 204）
+  market.stop();
+  const stoppedAt = engine.views.state().checkedAt;
+  advance(45_000);
+  assert.equal(engine.views.state().checkedAt, stoppedAt);
+});

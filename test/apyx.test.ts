@@ -855,3 +855,98 @@ test('RPC 响应超 2 MiB 限制与总预算耗尽保护，以及 STRC 缺 mark 
   assert.equal(res.ok, true);
   assert.equal(res.comparison.markPrice, 87.0);
 });
+
+test('Apyx 存储缓存与 feed.history 时间戳锚定：稳定命中且写入/回填态变化立即失效', async () => {
+  let t = 1_775_386_000_000;
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-cache-'));
+  try {
+    const store = createApyxStore({ dir, log: () => {} });
+    const feed = createApyxFeed({
+      store,
+      now: () => t,
+      log: () => {},
+      enableBackfill: false,
+      rpc: {
+        async fetchOnchainSnapshot() {
+          return {
+            endpointLabel: 'mock', blockNumber: 100, blockTimestamp: t,
+            apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: 1.47, stakedSharePct: null,
+            cappedCr: 0.9, cappedCrRoundId: ((1n << 64n) | 1n).toString(), cappedCrUpdatedAt: t,
+            strcOracleUsd: null, strcOracleUpdatedAt: null,
+            flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
+            curves: {
+              apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.85, spotMidPrice: 0.85, spotSpreadBps: 0, tiers: [] },
+              apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.45, spotMidPrice: 1.45, spotSpreadBps: 0, tiers: [] },
+            },
+            morphoCoreMarkets: new Map(),
+          };
+        },
+        async fetchOracleRoundsBatch() { return []; },
+      },
+      morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+      strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+    });
+
+    // 1) 首次轮询前（空库冷启）：推进时钟不应改变 history 的 from/to/generatedAt
+    const cold1 = feed.history('7d');
+    t += 12_000;
+    const cold2 = feed.history('7d');
+    assert.deepEqual(cold2, cold1);
+
+    // 2) 首次轮询后：锚定到 lastPollAt，两次轮询之间时钟推进仍字节级一致
+    await feed.pollOnce();
+    const poll1At = t;
+    const h1 = feed.history('7d');
+    assert.equal(h1.to, poll1At);
+    assert.equal(h1.generatedAt, poll1At);
+    assert.equal(h1.samples.length, 1);
+
+    t += 15_000;
+    const h2 = feed.history('7d');
+    assert.equal(JSON.stringify(h2), JSON.stringify(h1), '轮询间隙推进时钟不得引起 history 字节变化');
+
+    // 3) 写入新 5m 桶样本（或预言机轮次）后缓存立即失效且更新视图
+    t += 300_000;
+    await feed.pollOnce();
+    const h3 = feed.history('7d');
+    assert.equal(h3.to, t);
+    assert.equal(h3.samples.length, 2);
+
+    // 4) backfillState 切换时读取同一时间戳的 store.history 必须立即体现新状态
+    const idleView = store.history('24h', t, 'idle');
+    const doneView = store.history('24h', t, 'done');
+    assert.equal(idleView.storage.backfillState, 'idle');
+    assert.equal(doneView.storage.backfillState, 'done');
+
+    assert.equal(store.upsertOracleRounds([{ roundId: '99', at: t + 1_000, cr: 0.91 }]), 1);
+    const afterRound = store.history('24h', t + 1_000, 'done');
+    assert.equal(afterRound.oracleRounds.length, 2);
+
+    // 5) range='all' 途中触发 DB 异常降级时，from 必须同步回退到降级后内存态起点而非旧 DB 起点
+    const degradeDir = mkdtempSync(join(tmpdir(), 'apyx-degrade-from-'));
+    try {
+      const sDeg = createApyxStore({ dir: degradeDir, log: () => {} });
+      sDeg.upsertOracleRounds([{ roundId: '1', at: t - 30 * 86_400_000, cr: 0.85 }]);
+      sDeg.recordSample({
+        cappedCr: 0.9, apxUsd: 0.85, apyInApx: 1.45, apyVaultRate: 1.47, apyImpliedUsd: 1.23,
+        strcUsd: 87, apxToCr: 0.95, apyToVault: 0.98, apyToNav: 0.94,
+        curveUsdcBal: 1e6, morphoUsdcUtil: 0.9, morphoUsdcBorrowApy: 0.2, morphoApxUtil: 0.8, morphoApxBorrowApy: 0.1,
+      }, t - 30 * 86_400_000);
+      // 先通过 DatabaseSync 删除表，随后在 history('all') 时触发 SQL 错误并降级内存态（此时 mem 为空）
+      const rawConn = new (await import('node:sqlite')).DatabaseSync(join(degradeDir, 'apyx.sqlite'));
+      rawConn.exec('DROP TABLE apyx_samples');
+      rawConn.close();
+      const degAll = sDeg.history('all', t, 'idle');
+      assert.equal(degAll.storage.degraded, true);
+      assert.equal(degAll.from, t - 90 * 86_400_000, 'all 降级为空内存态后 from 不应保留降级前旧库起点');
+      sDeg.close();
+    } finally {
+      rmSync(degradeDir, { recursive: true, force: true });
+    }
+
+    feed.close();
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

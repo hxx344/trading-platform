@@ -216,6 +216,39 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     throw error;
   }
 
+  let positionsVer = 0;
+  let telemetryVer = 0;
+  const dailyStatsCache = new Map<WickMode, {
+    ver: number;
+    sinceMs: number;
+    value: { netPnlUsd: number; wins: number; losses: number; total: number; consecutiveLosses: number };
+  }>();
+  const activePositionsCache = new Map<'all' | WickMode, { ver: number; value: WickPositionRecord[] }>();
+  type TelemetryStatsPart = Omit<WickTelemetrySummary, 'hours' | 'equityCurve'>;
+  const telemetryStatsCache = new Map<string, {
+    ver: number;
+    sinceLo: number;
+    validUntilSince: number;
+    value: TelemetryStatsPart;
+  }>();
+  const equityCurveCache = new Map<string, {
+    ver: number;
+    sinceLo: number;
+    validUntilSince: number;
+    value: WickTelemetrySummary['equityCurve'];
+  }>();
+
+  const invalidatePositions = (): void => {
+    positionsVer++;
+    dailyStatsCache.clear();
+    activePositionsCache.clear();
+    equityCurveCache.clear();
+  };
+  const invalidateTelemetry = (): void => {
+    telemetryVer++;
+    telemetryStatsCache.clear();
+  };
+
   let depth = 0;
   function tx<T>(fn: () => T): T {
     if (depth > 0) return fn();
@@ -227,11 +260,112 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
       return result;
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      invalidatePositions();
+      invalidateTelemetry();
       throw error;
     } finally {
       depth--;
     }
   }
+
+  const stmtGetConfig = db.prepare('SELECT revision, updated_at, json FROM wick_config WHERE id = 1');
+  const stmtSaveConfig = db.prepare('UPDATE wick_config SET revision = revision + 1, updated_at = ?, json = ? WHERE id = 1 AND revision = ?');
+  const stmtUpsertOrder = db.prepare(`
+    INSERT INTO wick_orders (
+      client_order_id, exchange_order_id, mode, symbol, role, tier, side, price, qty, filled_qty, accounted_qty, avg_price,
+      anchor_price, target_bps, status, position_id, created_at, updated_at, closed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(client_order_id) DO UPDATE SET
+      exchange_order_id = COALESCE(excluded.exchange_order_id, wick_orders.exchange_order_id),
+      filled_qty = excluded.filled_qty,
+      avg_price = COALESCE(excluded.avg_price, wick_orders.avg_price),
+      status = excluded.status,
+      position_id = COALESCE(excluded.position_id, wick_orders.position_id),
+      updated_at = excluded.updated_at,
+      closed_at = COALESCE(wick_orders.closed_at, excluded.closed_at)
+  `);
+  const stmtGetOrder = db.prepare('SELECT * FROM wick_orders WHERE client_order_id = ?');
+  const stmtBindOrderPosition = db.prepare('UPDATE wick_orders SET position_id = COALESCE(position_id, ?), updated_at = ? WHERE client_order_id = ?');
+  const stmtSelectOrderFill = db.prepare('SELECT accounted_qty, filled_qty FROM wick_orders WHERE client_order_id = ?');
+  const stmtUpdateOrderFill = db.prepare('UPDATE wick_orders SET accounted_qty = ?, filled_qty = ?, updated_at = ? WHERE client_order_id = ?');
+  const stmtListActiveOrdersMode = db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL AND mode = ? ORDER BY created_at DESC');
+  const stmtListActiveOrdersAll = db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL ORDER BY created_at DESC');
+  const stmtListOrdersForPosition = db.prepare('SELECT * FROM wick_orders WHERE position_id = ? ORDER BY created_at ASC');
+  const stmtUpsertPosition = db.prepare(`
+    INSERT INTO wick_positions (
+      id, mode, symbol, direction, status, aster_qty, aster_avg_price, aster_closed_qty, aster_close_avg_price,
+      binance_qty, binance_avg_price, binance_closed_qty, binance_close_avg_price, residual_qty,
+      entry_spread_bps, exit_spread_bps, realized_pnl_usd, fees_usd, net_pnl_usd,
+      opened_at, hedged_at, unwinding_at, closed_at, attention_reason, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      status = excluded.status,
+      aster_qty = excluded.aster_qty,
+      aster_avg_price = excluded.aster_avg_price,
+      aster_closed_qty = excluded.aster_closed_qty,
+      aster_close_avg_price = excluded.aster_close_avg_price,
+      binance_qty = excluded.binance_qty,
+      binance_avg_price = excluded.binance_avg_price,
+      binance_closed_qty = excluded.binance_closed_qty,
+      binance_close_avg_price = excluded.binance_close_avg_price,
+      residual_qty = excluded.residual_qty,
+      entry_spread_bps = excluded.entry_spread_bps,
+      exit_spread_bps = excluded.exit_spread_bps,
+      realized_pnl_usd = excluded.realized_pnl_usd,
+      fees_usd = excluded.fees_usd,
+      net_pnl_usd = excluded.net_pnl_usd,
+      hedged_at = excluded.hedged_at,
+      unwinding_at = excluded.unwinding_at,
+      closed_at = excluded.closed_at,
+      attention_reason = excluded.attention_reason,
+      updated_at = excluded.updated_at
+  `);
+  const stmtGetPosition = db.prepare('SELECT * FROM wick_positions WHERE id = ?');
+  const stmtListActivePositionsMode = db.prepare("SELECT * FROM wick_positions WHERE status != 'closed' AND mode = ? ORDER BY opened_at DESC");
+  const stmtListActivePositionsAll = db.prepare("SELECT * FROM wick_positions WHERE status != 'closed' ORDER BY opened_at DESC");
+  const stmtListAttentionPositions = db.prepare("SELECT * FROM wick_positions WHERE status = 'attention' ORDER BY updated_at DESC");
+  const stmtListClosedAll = db.prepare("SELECT * FROM wick_positions WHERE status = 'closed' ORDER BY closed_at DESC, id DESC LIMIT ?");
+  const stmtListClosedAllBefore = db.prepare("SELECT * FROM wick_positions WHERE status = 'closed' AND (closed_at < ? OR (closed_at = ? AND id < ?)) ORDER BY closed_at DESC, id DESC LIMIT ?");
+  const stmtListClosedMode = db.prepare("SELECT * FROM wick_positions WHERE status = 'closed' AND mode = ? ORDER BY closed_at DESC, id DESC LIMIT ?");
+  const stmtListClosedModeBefore = db.prepare("SELECT * FROM wick_positions WHERE status = 'closed' AND mode = ? AND (closed_at < ? OR (closed_at = ? AND id < ?)) ORDER BY closed_at DESC, id DESC LIMIT ?");
+  const stmtDailyClosedStats = db.prepare(
+    "SELECT net_pnl_usd FROM wick_positions WHERE status = 'closed' AND mode = ? AND closed_at >= ? AND net_pnl_usd IS NOT NULL ORDER BY closed_at DESC, id DESC",
+  );
+  const stmtInsertHedge = db.prepare(`
+    INSERT INTO wick_hedges (
+      client_order_id, position_id, mode, role, attempt, symbol, side, order_type, limit_price,
+      qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, fill_trigger_at, error
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtUpdateHedge = db.prepare(`
+    UPDATE wick_hedges SET
+      filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, error = ?
+    WHERE client_order_id = ?
+  `);
+  const stmtGetHedge = db.prepare('SELECT * FROM wick_hedges WHERE client_order_id = ?');
+  const stmtListUnsettledHedges = db.prepare("SELECT * FROM wick_hedges WHERE status IN ('inflight', 'unknown') ORDER BY sent_at ASC");
+  const stmtListHedgesForPosition = db.prepare('SELECT * FROM wick_hedges WHERE position_id = ? ORDER BY sent_at ASC');
+  const stmtInsertTelemetry = db.prepare(`
+    INSERT INTO wick_telemetry (at, mode, kind, symbol, ws_delay_ms, prep_ms, round_trip_ms, expected_slip_bps, actual_slip_bps, note)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtTelemetryAll = db.prepare('SELECT * FROM wick_telemetry WHERE at >= ? ORDER BY at DESC LIMIT 2000');
+  const stmtTelemetryMode = db.prepare('SELECT * FROM wick_telemetry WHERE at >= ? AND mode = ? ORDER BY at DESC LIMIT 2000');
+  const stmtClosedCurveAll = db.prepare(
+    "SELECT closed_at, mode, symbol, net_pnl_usd FROM wick_positions WHERE status = 'closed' AND closed_at >= ? AND net_pnl_usd IS NOT NULL ORDER BY closed_at ASC LIMIT 2000",
+  );
+  const stmtClosedCurveMode = db.prepare(
+    "SELECT closed_at, mode, symbol, net_pnl_usd FROM wick_positions WHERE status = 'closed' AND closed_at >= ? AND net_pnl_usd IS NOT NULL AND mode = ? ORDER BY closed_at ASC LIMIT 2000",
+  );
+  const stmtGetCommand = db.prepare('SELECT * FROM wick_commands WHERE request_id = ?');
+  const stmtSaveCommand = db.prepare(`
+    INSERT INTO wick_commands (
+      request_id, operation, digest, state, rejection_code, reference_kind, reference_id, accepted_at, response_json, session_digest
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtBindCommandSession = db.prepare('UPDATE wick_commands SET session_digest = ? WHERE request_id = ? AND session_digest IS NULL');
+  const stmtPruneTelemetry = db.prepare('DELETE FROM wick_telemetry WHERE at < ?');
+  const stmtPruneCommands = db.prepare('DELETE FROM wick_commands WHERE accepted_at < ?');
 
   const mapOrder = (row: Record<string, unknown>): WickOrderRecord => ({
     clientOrderId: String(row.client_order_id),
@@ -325,7 +459,7 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     tx,
 
     getConfig(): WickConfigRow {
-      const row = db.prepare('SELECT revision, updated_at, json FROM wick_config WHERE id = 1').get() as { revision: number; updated_at: number; json: string };
+      const row = stmtGetConfig.get() as { revision: number; updated_at: number; json: string };
       return {
         config: normalizeWickConfig(JSON.parse(row.json), DEFAULT_WICK_CONFIG),
         revision: row.revision,
@@ -335,28 +469,14 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
 
     saveConfig(config: WickConfig, expectedRevision: number, updatedAt: number): WickConfigRow | null {
       return tx(() => {
-        const res = db.prepare('UPDATE wick_config SET revision = revision + 1, updated_at = ?, json = ? WHERE id = 1 AND revision = ?')
-          .run(updatedAt, JSON.stringify(config), expectedRevision);
+        const res = stmtSaveConfig.run(updatedAt, JSON.stringify(config), expectedRevision);
         if (Number(res.changes) === 0) return null;
         return { config, revision: expectedRevision + 1, updatedAt };
       });
     },
 
     upsertOrder(order: WickOrderRecord): void {
-      db.prepare(`
-        INSERT INTO wick_orders (
-          client_order_id, exchange_order_id, mode, symbol, role, tier, side, price, qty, filled_qty, accounted_qty, avg_price,
-          anchor_price, target_bps, status, position_id, created_at, updated_at, closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(client_order_id) DO UPDATE SET
-          exchange_order_id = COALESCE(excluded.exchange_order_id, wick_orders.exchange_order_id),
-          filled_qty = excluded.filled_qty,
-          avg_price = COALESCE(excluded.avg_price, wick_orders.avg_price),
-          status = excluded.status,
-          position_id = COALESCE(excluded.position_id, wick_orders.position_id),
-          updated_at = excluded.updated_at,
-          closed_at = COALESCE(wick_orders.closed_at, excluded.closed_at)
-      `).run(
+      stmtUpsertOrder.run(
         order.clientOrderId, order.exchangeOrderId, order.mode, order.symbol, order.role, order.tier, order.side,
         order.price, order.qty, order.filledQty, order.accountedQty, order.avgPrice, order.anchorPrice, order.targetBps, order.status,
         order.positionId, order.createdAt, order.updatedAt, order.closedAt,
@@ -364,118 +484,87 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     },
 
     getOrder(clientOrderId: string): WickOrderRecord | null {
-      const row = db.prepare('SELECT * FROM wick_orders WHERE client_order_id = ?').get(clientOrderId) as Record<string, unknown> | undefined;
+      const row = stmtGetOrder.get(clientOrderId) as Record<string, unknown> | undefined;
       return row ? mapOrder(row) : null;
     },
 
     bindOrderPosition(clientOrderId: string, positionId: string, updatedAt: number): void {
-      db.prepare('UPDATE wick_orders SET position_id = COALESCE(position_id, ?), updated_at = ? WHERE client_order_id = ?')
-        .run(positionId, updatedAt, clientOrderId);
+      stmtBindOrderPosition.run(positionId, updatedAt, clientOrderId);
     },
 
     claimOrderFillDelta(clientOrderId: string, newFilledQty: string, updatedAt: number): string {
-      const row = db.prepare('SELECT accounted_qty, filled_qty FROM wick_orders WHERE client_order_id = ?').get(clientOrderId) as { accounted_qty: string; filled_qty: string } | undefined;
+      const row = stmtSelectOrderFill.get(clientOrderId) as { accounted_qty: string; filled_qty: string } | undefined;
       if (!row) return '0';
       const accounted = String(row.accounted_qty ?? '0');
       if (cmp(newFilledQty, accounted) <= 0) return '0';
       const delta = sub(newFilledQty, accounted);
       const nextFilled = cmp(newFilledQty, String(row.filled_qty ?? '0')) >= 0 ? newFilledQty : String(row.filled_qty);
-      db.prepare('UPDATE wick_orders SET accounted_qty = ?, filled_qty = ?, updated_at = ? WHERE client_order_id = ?')
-        .run(newFilledQty, nextFilled, updatedAt, clientOrderId);
+      stmtUpdateOrderFill.run(newFilledQty, nextFilled, updatedAt, clientOrderId);
       return delta;
     },
 
     listActiveOrders(mode?: WickMode): WickOrderRecord[] {
       const rows = mode
-        ? db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL AND mode = ? ORDER BY created_at DESC').all(mode)
-        : db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL ORDER BY created_at DESC').all();
+        ? stmtListActiveOrdersMode.all(mode)
+        : stmtListActiveOrdersAll.all();
       return (rows as Record<string, unknown>[]).map(mapOrder);
     },
 
     listOrdersForPosition(positionId: string): WickOrderRecord[] {
-      const rows = db.prepare('SELECT * FROM wick_orders WHERE position_id = ? ORDER BY created_at ASC').all(positionId);
+      const rows = stmtListOrdersForPosition.all(positionId);
       return (rows as Record<string, unknown>[]).map(mapOrder);
     },
 
     upsertPosition(pos: WickPositionRecord): void {
-      db.prepare(`
-        INSERT INTO wick_positions (
-          id, mode, symbol, direction, status, aster_qty, aster_avg_price, aster_closed_qty, aster_close_avg_price,
-          binance_qty, binance_avg_price, binance_closed_qty, binance_close_avg_price, residual_qty,
-          entry_spread_bps, exit_spread_bps, realized_pnl_usd, fees_usd, net_pnl_usd,
-          opened_at, hedged_at, unwinding_at, closed_at, attention_reason, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          status = excluded.status,
-          aster_qty = excluded.aster_qty,
-          aster_avg_price = excluded.aster_avg_price,
-          aster_closed_qty = excluded.aster_closed_qty,
-          aster_close_avg_price = excluded.aster_close_avg_price,
-          binance_qty = excluded.binance_qty,
-          binance_avg_price = excluded.binance_avg_price,
-          binance_closed_qty = excluded.binance_closed_qty,
-          binance_close_avg_price = excluded.binance_close_avg_price,
-          residual_qty = excluded.residual_qty,
-          entry_spread_bps = excluded.entry_spread_bps,
-          exit_spread_bps = excluded.exit_spread_bps,
-          realized_pnl_usd = excluded.realized_pnl_usd,
-          fees_usd = excluded.fees_usd,
-          net_pnl_usd = excluded.net_pnl_usd,
-          hedged_at = excluded.hedged_at,
-          unwinding_at = excluded.unwinding_at,
-          closed_at = excluded.closed_at,
-          attention_reason = excluded.attention_reason,
-          updated_at = excluded.updated_at
-      `).run(
+      stmtUpsertPosition.run(
         pos.id, pos.mode, pos.symbol, pos.direction, pos.status, pos.asterQty, pos.asterAvgPrice,
         pos.asterClosedQty, pos.asterCloseAvgPrice, pos.binanceQty, pos.binanceAvgPrice,
         pos.binanceClosedQty, pos.binanceCloseAvgPrice, pos.residualQty,
         pos.entrySpreadBps, pos.exitSpreadBps, pos.realizedPnlUsd, pos.feesUsd, pos.netPnlUsd,
         pos.openedAt, pos.hedgedAt, pos.unwindingAt, pos.closedAt, pos.attentionReason, pos.updatedAt,
       );
+      invalidatePositions();
     },
 
     getPosition(id: string): WickPositionRecord | null {
-      const row = db.prepare('SELECT * FROM wick_positions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+      const row = stmtGetPosition.get(id) as Record<string, unknown> | undefined;
       return row ? mapPosition(row) : null;
     },
 
     listActivePositions(mode?: WickMode): WickPositionRecord[] {
+      const cacheKey: 'all' | WickMode = mode ?? 'all';
+      const cached = activePositionsCache.get(cacheKey);
+      if (cached && cached.ver === positionsVer) return cached.value.map(pos => ({ ...pos }));
       const rows = mode
-        ? db.prepare("SELECT * FROM wick_positions WHERE status != 'closed' AND mode = ? ORDER BY opened_at DESC").all(mode)
-        : db.prepare("SELECT * FROM wick_positions WHERE status != 'closed' ORDER BY opened_at DESC").all();
-      return (rows as Record<string, unknown>[]).map(mapPosition);
+        ? stmtListActivePositionsMode.all(mode)
+        : stmtListActivePositionsAll.all();
+      const value = (rows as Record<string, unknown>[]).map(mapPosition);
+      activePositionsCache.set(cacheKey, { ver: positionsVer, value });
+      return value.map(pos => ({ ...pos }));
     },
 
     listAttentionPositions(): WickPositionRecord[] {
-      const rows = db.prepare("SELECT * FROM wick_positions WHERE status = 'attention' ORDER BY updated_at DESC").all();
+      const rows = stmtListAttentionPositions.all();
       return (rows as Record<string, unknown>[]).map(mapPosition);
     },
 
     listClosedPositions({ before, limit, mode = 'all' }): { items: WickPositionRecord[]; hasMore: boolean } {
       const cap = Math.min(Math.max(1, Math.trunc(limit)), 100);
-      const clauses = ["status = 'closed'"];
-      const args: (string | number)[] = [];
-      if (mode !== 'all') {
-        clauses.push('mode = ?');
-        args.push(mode);
-      }
-      if (before) {
-        clauses.push('(closed_at < ? OR (closed_at = ? AND id < ?))');
-        args.push(before.at, before.at, before.id);
-      }
-      args.push(cap + 1);
-      const rows = db.prepare(`SELECT * FROM wick_positions WHERE ${clauses.join(' AND ')} ORDER BY closed_at DESC, id DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+      const rows = (mode === 'all'
+        ? (before ? stmtListClosedAllBefore.all(before.at, before.at, before.id, cap + 1) : stmtListClosedAll.all(cap + 1))
+        : (before ? stmtListClosedModeBefore.all(mode, before.at, before.at, before.id, cap + 1) : stmtListClosedMode.all(mode, cap + 1))) as Record<string, unknown>[];
       const hasMore = rows.length > cap;
       const items = (hasMore ? rows.slice(0, cap) : rows).map(mapPosition);
       return { items, hasMore };
     },
 
     dailyClosedStats(sinceMs: number, mode: WickMode) {
+      const cached = dailyStatsCache.get(mode);
+      if (cached && cached.ver === positionsVer && cached.sinceMs === sinceMs) {
+        return { ...cached.value };
+      }
       // Exclude dismissed attention rows (net_pnl_usd IS NULL) so manual archival never inflates wins or resets loss streak (P2-1).
-      const rows = db.prepare(
-        "SELECT net_pnl_usd FROM wick_positions WHERE status = 'closed' AND mode = ? AND closed_at >= ? AND net_pnl_usd IS NOT NULL ORDER BY closed_at DESC, id DESC",
-      ).all(mode, sinceMs) as { net_pnl_usd: string }[];
+      const rows = stmtDailyClosedStats.all(mode, sinceMs) as { net_pnl_usd: string }[];
       let netPnlUsd = 0, wins = 0, losses = 0, consecutiveLosses = 0;
       let streakBroken = false;
       for (const row of rows) {
@@ -490,16 +579,13 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
           if (!streakBroken) consecutiveLosses++;
         }
       }
-      return { netPnlUsd, wins, losses, total: rows.length, consecutiveLosses };
+      const value = { netPnlUsd, wins, losses, total: rows.length, consecutiveLosses };
+      dailyStatsCache.set(mode, { ver: positionsVer, sinceMs, value });
+      return { ...value };
     },
 
     insertHedge(hedge: WickHedgeRecord): void {
-      db.prepare(`
-        INSERT INTO wick_hedges (
-          client_order_id, position_id, mode, role, attempt, symbol, side, order_type, limit_price,
-          qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, fill_trigger_at, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      stmtInsertHedge.run(
         hedge.clientOrderId, hedge.positionId, hedge.mode, hedge.role, hedge.attempt, hedge.symbol,
         hedge.side, hedge.orderType, hedge.limitPrice, hedge.qty, hedge.filledQty, hedge.avgPrice,
         hedge.feeUsd, hedge.status, hedge.remoteId, hedge.sentAt, hedge.ackAt, hedge.fillTriggerAt, hedge.error,
@@ -507,138 +593,173 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     },
 
     updateHedge(hedge: WickHedgeRecord): void {
-      db.prepare(`
-        UPDATE wick_hedges SET
-          filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, error = ?
-        WHERE client_order_id = ?
-      `).run(
+      stmtUpdateHedge.run(
         hedge.filledQty, hedge.avgPrice, hedge.feeUsd, hedge.status, hedge.remoteId, hedge.ackAt, hedge.error, hedge.clientOrderId,
       );
     },
 
     getHedge(clientOrderId: string): WickHedgeRecord | null {
-      const row = db.prepare('SELECT * FROM wick_hedges WHERE client_order_id = ?').get(clientOrderId) as Record<string, unknown> | undefined;
+      const row = stmtGetHedge.get(clientOrderId) as Record<string, unknown> | undefined;
       return row ? mapHedge(row) : null;
     },
 
     listUnsettledHedges(): WickHedgeRecord[] {
-      const rows = db.prepare("SELECT * FROM wick_hedges WHERE status IN ('inflight', 'unknown') ORDER BY sent_at ASC").all();
+      const rows = stmtListUnsettledHedges.all();
       return (rows as Record<string, unknown>[]).map(mapHedge);
     },
 
     listHedgesForPosition(positionId: string): WickHedgeRecord[] {
-      const rows = db.prepare('SELECT * FROM wick_hedges WHERE position_id = ? ORDER BY sent_at ASC').all(positionId);
+      const rows = stmtListHedgesForPosition.all(positionId);
       return (rows as Record<string, unknown>[]).map(mapHedge);
     },
 
     insertTelemetry(row: WickTelemetryRecord): void {
-      db.prepare(`
-        INSERT INTO wick_telemetry (at, mode, kind, symbol, ws_delay_ms, prep_ms, round_trip_ms, expected_slip_bps, actual_slip_bps, note)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      stmtInsertTelemetry.run(
         row.at, row.mode, row.kind, row.symbol, row.wsDelayMs, row.prepMs, row.roundTripMs,
         row.expectedSlipBps, row.actualSlipBps, row.note,
       );
+      invalidateTelemetry();
     },
 
     telemetrySummary(hours: number, nowMs: number, mode: WickMode | 'all' = 'all'): WickTelemetrySummary {
-      const clampedHours = Math.min(Math.max(1, Math.trunc(hours)), 336);
+      const safeHours = Number.isFinite(hours) ? Math.trunc(hours) : 24;
+      const clampedHours = Math.min(Math.max(1, safeHours), 336);
       const since = nowMs - clampedHours * 3_600_000;
-      const modeClause = mode === 'all' ? '' : ' AND mode = ?';
-      const args = mode === 'all' ? [since] : [since, mode];
-      const rows = db.prepare(`SELECT * FROM wick_telemetry WHERE at >= ?${modeClause} ORDER BY at DESC LIMIT 2000`).all(...args) as Record<string, unknown>[];
-      const rt: number[] = [];
-      const ws: number[] = [];
-      const slips: number[] = [];
-      let cancelCount = 0, momentumCancelCount = 0, gtxRejectCount = 0, wsOutageCount = 0;
-      const recentSamples: WickTelemetryRecord[] = [];
-      for (const r of rows) {
-        const sample: WickTelemetryRecord = {
-          id: Number(r.id),
-          at: Number(r.at),
-          mode: r.mode as WickMode,
-          kind: r.kind as WickTelemetryRecord['kind'],
-          symbol: String(r.symbol),
-          wsDelayMs: r.ws_delay_ms === null ? null : Number(r.ws_delay_ms),
-          prepMs: r.prep_ms === null ? null : Number(r.prep_ms),
-          roundTripMs: r.round_trip_ms === null ? null : Number(r.round_trip_ms),
-          expectedSlipBps: r.expected_slip_bps === null ? null : Number(r.expected_slip_bps),
-          actualSlipBps: r.actual_slip_bps === null ? null : Number(r.actual_slip_bps),
-          note: r.note === null ? null : String(r.note),
-        };
-        if (recentSamples.length < 100) recentSamples.push(sample);
-        if (sample.kind === 'hedge') {
-          if (sample.roundTripMs !== null) rt.push(sample.roundTripMs);
-          if (sample.wsDelayMs !== null) ws.push(sample.wsDelayMs);
-          if (sample.actualSlipBps !== null) slips.push(sample.actualSlipBps);
-        } else if (sample.kind === 'cancel') cancelCount++;
-        else if (sample.kind === 'momentum_cancel') momentumCancelCount++;
-        else if (sample.kind === 'gtx_reject') gtxRejectCount++;
-        else if (sample.kind === 'ws_outage') wsOutageCount++;
-      }
-      rt.sort((a, b) => a - b);
-      ws.sort((a, b) => a - b);
-      const avgSlipBps = slips.length ? slips.reduce((s, v) => s + v, 0) / slips.length : null;
+      const cacheKey = `${clampedHours}:${mode}`;
 
-      const closedRows = db.prepare(
-        `SELECT closed_at, mode, symbol, net_pnl_usd FROM wick_positions WHERE status = 'closed' AND closed_at >= ? AND net_pnl_usd IS NOT NULL${modeClause} ORDER BY closed_at ASC LIMIT 2000`,
-      ).all(...args) as { closed_at: number; mode: WickMode; symbol: string; net_pnl_usd: string }[];
-      let cum = 0;
-      const equityCurve = closedRows.map(item => {
-        const net = Number(item.net_pnl_usd ?? '0');
-        cum += Number.isFinite(net) ? net : 0;
-        return {
-          at: item.closed_at,
-          mode: item.mode,
-          symbol: item.symbol,
-          netPnlUsd: Number.isFinite(net) ? Number(net.toFixed(4)) : 0,
-          cumNetPnlUsd: Number(cum.toFixed(4)),
+      let telEntry = telemetryStatsCache.get(cacheKey);
+      if (!telEntry || telEntry.ver !== telemetryVer || since < telEntry.sinceLo || since > telEntry.validUntilSince) {
+        const rows = (mode === 'all'
+          ? stmtTelemetryAll.all(since)
+          : stmtTelemetryMode.all(since, mode)) as Record<string, unknown>[];
+        const rt: number[] = [];
+        const ws: number[] = [];
+        const slips: number[] = [];
+        let cancelCount = 0, momentumCancelCount = 0, gtxRejectCount = 0, wsOutageCount = 0;
+        const recentSamples: WickTelemetryRecord[] = [];
+        let minTelemetryAt = Infinity;
+        for (const r of rows) {
+          const at = Number(r.at);
+          if (at < minTelemetryAt) minTelemetryAt = at;
+          const sample: WickTelemetryRecord = {
+            id: Number(r.id),
+            at,
+            mode: r.mode as WickMode,
+            kind: r.kind as WickTelemetryRecord['kind'],
+            symbol: String(r.symbol),
+            wsDelayMs: r.ws_delay_ms === null ? null : Number(r.ws_delay_ms),
+            prepMs: r.prep_ms === null ? null : Number(r.prep_ms),
+            roundTripMs: r.round_trip_ms === null ? null : Number(r.round_trip_ms),
+            expectedSlipBps: r.expected_slip_bps === null ? null : Number(r.expected_slip_bps),
+            actualSlipBps: r.actual_slip_bps === null ? null : Number(r.actual_slip_bps),
+            note: r.note === null ? null : String(r.note),
+          };
+          if (recentSamples.length < 100) recentSamples.push(sample);
+          if (sample.kind === 'hedge') {
+            if (sample.roundTripMs !== null) rt.push(sample.roundTripMs);
+            if (sample.wsDelayMs !== null) ws.push(sample.wsDelayMs);
+            if (sample.actualSlipBps !== null) slips.push(sample.actualSlipBps);
+          } else if (sample.kind === 'cancel') cancelCount++;
+          else if (sample.kind === 'momentum_cancel') momentumCancelCount++;
+          else if (sample.kind === 'gtx_reject') gtxRejectCount++;
+          else if (sample.kind === 'ws_outage') wsOutageCount++;
+        }
+        rt.sort((a, b) => a - b);
+        ws.sort((a, b) => a - b);
+        const avgSlipBps = slips.length ? slips.reduce((s, v) => s + v, 0) / slips.length : null;
+        if (telemetryStatsCache.size >= 24) telemetryStatsCache.clear();
+        telEntry = {
+          ver: telemetryVer,
+          sinceLo: since,
+          validUntilSince: rows.length === 0 ? Infinity : minTelemetryAt,
+          value: {
+            hedgeCount: rt.length,
+            p50RoundTripMs: percentile(rt, 0.5),
+            p90RoundTripMs: percentile(rt, 0.9),
+            maxRoundTripMs: rt.length ? rt[rt.length - 1]! : null,
+            p50WsDelayMs: percentile(ws, 0.5),
+            avgSlipBps: avgSlipBps === null ? null : Number(avgSlipBps.toFixed(2)),
+            cancelCount,
+            momentumCancelCount,
+            gtxRejectCount,
+            wsOutageCount,
+            recentSamples,
+          },
         };
-      });
+        telemetryStatsCache.set(cacheKey, telEntry);
+      }
+
+      let curveEntry = equityCurveCache.get(cacheKey);
+      if (!curveEntry || curveEntry.ver !== positionsVer || since < curveEntry.sinceLo || since > curveEntry.validUntilSince) {
+        const closedRows = (mode === 'all'
+          ? stmtClosedCurveAll.all(since)
+          : stmtClosedCurveMode.all(since, mode)) as { closed_at: number; mode: WickMode; symbol: string; net_pnl_usd: string }[];
+        let cum = 0;
+        const equityCurve = closedRows.map(item => {
+          const net = Number(item.net_pnl_usd ?? '0');
+          cum += Number.isFinite(net) ? net : 0;
+          return {
+            at: item.closed_at,
+            mode: item.mode,
+            symbol: item.symbol,
+            netPnlUsd: Number.isFinite(net) ? Number(net.toFixed(4)) : 0,
+            cumNetPnlUsd: Number(cum.toFixed(4)),
+          };
+        });
+        if (equityCurveCache.size >= 24) equityCurveCache.clear();
+        curveEntry = {
+          ver: positionsVer,
+          sinceLo: since,
+          validUntilSince: closedRows.length === 0 ? Infinity : closedRows[0]!.closed_at,
+          value: equityCurve,
+        };
+        equityCurveCache.set(cacheKey, curveEntry);
+      }
 
       return {
         hours: clampedHours,
-        hedgeCount: rt.length,
-        p50RoundTripMs: percentile(rt, 0.5),
-        p90RoundTripMs: percentile(rt, 0.9),
-        maxRoundTripMs: rt.length ? rt[rt.length - 1]! : null,
-        p50WsDelayMs: percentile(ws, 0.5),
-        avgSlipBps: avgSlipBps === null ? null : Number(avgSlipBps.toFixed(2)),
-        cancelCount,
-        momentumCancelCount,
-        gtxRejectCount,
-        wsOutageCount,
-        equityCurve,
-        recentSamples,
+        hedgeCount: telEntry.value.hedgeCount,
+        p50RoundTripMs: telEntry.value.p50RoundTripMs,
+        p90RoundTripMs: telEntry.value.p90RoundTripMs,
+        maxRoundTripMs: telEntry.value.maxRoundTripMs,
+        p50WsDelayMs: telEntry.value.p50WsDelayMs,
+        avgSlipBps: telEntry.value.avgSlipBps,
+        cancelCount: telEntry.value.cancelCount,
+        momentumCancelCount: telEntry.value.momentumCancelCount,
+        gtxRejectCount: telEntry.value.gtxRejectCount,
+        wsOutageCount: telEntry.value.wsOutageCount,
+        equityCurve: curveEntry.value.map(item => ({ ...item })),
+        recentSamples: telEntry.value.recentSamples.map(item => ({ ...item })),
       };
     },
 
     getCommand(requestId: string): WickCommandRecord | null {
-      const row = db.prepare('SELECT * FROM wick_commands WHERE request_id = ?').get(requestId) as Record<string, unknown> | undefined;
+      const row = stmtGetCommand.get(requestId) as Record<string, unknown> | undefined;
       return row ? mapCommand(row) : null;
     },
 
     saveCommand(row: WickCommandRecord): void {
-      db.prepare(`
-        INSERT INTO wick_commands (
-          request_id, operation, digest, state, rejection_code, reference_kind, reference_id, accepted_at, response_json, session_digest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      stmtSaveCommand.run(
         row.requestId, row.operation, row.digest, row.state, row.rejectionCode, row.referenceKind, row.referenceId,
         row.acceptedAt, row.responseJson, row.sessionDigest,
       );
     },
 
     bindCommandSession(requestId: string, sessionDigest: string): void {
-      db.prepare('UPDATE wick_commands SET session_digest = ? WHERE request_id = ? AND session_digest IS NULL').run(sessionDigest, requestId);
+      stmtBindCommandSession.run(sessionDigest, requestId);
     },
 
     prune(nowMs: number = now()): void {
-      db.prepare('DELETE FROM wick_telemetry WHERE at < ?').run(nowMs - TELEMETRY_RETENTION_MS);
-      db.prepare('DELETE FROM wick_commands WHERE accepted_at < ?').run(nowMs - COMMAND_RETENTION_MS);
+      const telRes = stmtPruneTelemetry.run(nowMs - TELEMETRY_RETENTION_MS);
+      if (Number(telRes.changes) > 0) invalidateTelemetry();
+      stmtPruneCommands.run(nowMs - COMMAND_RETENTION_MS);
     },
 
     close(): void {
+      dailyStatsCache.clear();
+      activePositionsCache.clear();
+      telemetryStatsCache.clear();
+      equityCurveCache.clear();
       try { db.close(); } catch { /* ignore */ }
     },
   };

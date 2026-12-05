@@ -1383,3 +1383,92 @@ test('手动加代币：读代币期间白名单被补满时，加入前重查�
   assert.equal(s.store.tokens().length, MAX_TOKENS);
   assert.ok(!s.store.tokens().some(token => token.address === extra.address));
 });
+
+test('MEV 视图热路径缓存、池子预排序不改原始顺序、minDepthUsd 调整实时生效、事务回滚与 UTC 跨日失效', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  const rawOrderBefore = s.store.pools().map(p => p.address);
+  await s.step();
+  assert.deepEqual(s.store.pools().map(p => p.address), rawOrderBefore, '预排序不得修改 store.pools 顺序');
+
+  const firstView = s.engine.views.state();
+  assert.ok(firstView.pools.length >= 2);
+  for (let i = 1; i < firstView.pools.length; i++) {
+    assert.ok(firstView.pools[i - 1]!.depthUsd >= firstView.pools[i]!.depthUsd, 'pools 应按深度降序预排');
+  }
+  const usableBefore = firstView.directory.usable;
+  assert.ok(usableBefore > 0);
+
+  // 调高 minDepthUsd 超过最大池子深度后，views.state() 必须立刻刷新 usable 与 pools[i].usable
+  const maxDepth = firstView.pools[0]!.depthUsd;
+  s.engine.views.settings({ settings: { ...firstView.settings, minDepthUsd: Math.ceil(maxDepth) + 10_000 } });
+  const tightView = s.engine.views.state();
+  assert.equal(tightView.directory.usable, 0);
+  assert.ok(tightView.pools.every(p => !p.usable));
+  s.engine.views.settings({ settings: firstView.settings });
+  assert.equal(s.engine.views.state().directory.usable, usableBefore);
+
+  // 事务回滚绝不能残留脏缓存
+  const oppsBefore = s.engine.views.state().opportunities.length;
+  const obsBefore = s.engine.views.state().today.observed.count;
+  assert.throws(() => {
+    s.store.transaction(() => {
+      s.store.addOpportunity({
+        at: firstView.checkedAt, block: 999, cycleId: 'rollback-cycle', path: 'ROLL -> BACK', start: WETH,
+        edgeBps: 50, amountIn: 10n ** 18n, profit: 10n ** 15n, profitUsd: 10, costUsd: 1, netUsd: 9, outcome: 'observed', reason: null,
+      });
+      throw new Error('force rollback');
+    });
+  }, /force rollback/);
+  assert.equal(s.engine.views.state().opportunities.length, oppsBefore, '回滚后不得在缓存中残留机会记录');
+  assert.equal(s.engine.views.state().today.observed.count, obsBefore);
+
+  // 直接写入库（旁路 engine）及跨 UTC 零点必须立即体现
+  const [tx] = s.store.recentTxs(1);
+  assert.ok(tx);
+  s.chain.mine(tx!.hash, 'success', { profit: 10n ** 15n });
+  await s.step();
+  const sameDay = s.engine.views.state();
+  assert.equal(sameDay.today.success, 1);
+  assert.ok(sameDay.totals.success >= 1);
+
+  s.advanceClock(2 * 86_400_000);
+  const nextUtcDay = s.engine.views.state();
+  assert.equal(nextUtcDay.today.success, 0, '跨 UTC 日后 today 统计必须归零重算');
+  assert.equal(nextUtcDay.totals.success, sameDay.totals.success, '历史累计 totals 保持不变');
+
+  // 新区块触发 lagging 且早退（states.clear 后未重读池子）时，价格与池子可用态须立即清零，不滞留旧块缓存
+  s.chain.advance(1);
+  s.advanceClock(20_000);
+  await s.engine.tick();
+  const clearedView = s.engine.views.state();
+  assert.equal(clearedView.lagging, true);
+  assert.equal(clearedView.directory.usable, 0);
+  assert.ok(clearedView.pools.every(p => p.depthUsd === 0 && !p.usable));
+  assert.ok(clearedView.tokens.filter(tk => tk.address !== USDC).every(tk => tk.priceUsd === null));
+
+  // tokens 移出与直接 putToken 均联动更新 tokens 与 pools 视图
+  await s.engine.views.tokens({ action: 'remove', address: AERO });
+  const afterRemove = s.engine.views.state();
+  assert.ok(!afterRemove.tokens.some(tk => tk.address === AERO));
+  assert.ok(afterRemove.pools.every(p => p.token0 !== 'AERO' && p.token1 !== 'AERO'));
+
+  // prune 清理超过保留期机会须触发 oppVer 失效
+  const oldAt = nextUtcDay.checkedAt - 30 * 86_400_000;
+  s.store.addOpportunity({
+    at: oldAt, block: 1, cycleId: 'old-cycle', path: 'OLD -> PRUNE', start: WETH,
+    edgeBps: 10, amountIn: 10n ** 18n, profit: 10n ** 15n, profitUsd: 3, costUsd: 1, netUsd: 2, outcome: 'observed', reason: null,
+  });
+  assert.ok(s.engine.views.state().opportunities.some(o => o.path === 'OLD -> PRUNE'));
+  s.store.prune(nextUtcDay.checkedAt + 100_000);
+  assert.ok(!s.engine.views.state().opportunities.some(o => o.path === 'OLD -> PRUNE'));
+
+  // P3 浅拷贝防御：修改返回副本中的对象字段不得污染后续 state() 缓存
+  const snapA = s.engine.views.state();
+  if (snapA.pools[0]) snapA.pools[0].depthUsd = -999;
+  snapA.today.observed.count = -1;
+  const snapB = s.engine.views.state();
+  assert.notEqual(snapB.pools[0]?.depthUsd, -999);
+  assert.notEqual(snapB.today.observed.count, -1);
+});

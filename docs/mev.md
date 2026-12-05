@@ -232,7 +232,7 @@
 
 | 接口 | 作用 |
 | --- | --- |
-| `GET /api/mev/state` | 页面全部读数，另有 `setup`（阶段 `none` / `wallet` / `deploying` / `ready`、是否由配置文件管理、热钱包与收款地址、节点主机名、余额与 nonce、在途的部署、错误）。引擎没在运行时只有 `setup`。不含私钥与节点地址 |
+| `GET /api/mev/state` | 页面全部读数，另有 `setup`（阶段 `none` / `wallet` / `deploying` / `ready`、是否由配置文件管理、热钱包与收款地址、节点主机名、余额与 nonce、在途的部署、错误）。引擎没在运行时只有 `setup`。不含私钥与节点地址；引擎状态汇总与存储查询（`tokens`、`openTxs`、`txTotals`、`recentTxs`、`settledSince`、`recentOpportunities`、`opportunityStats`）按写版本号、池子状态版本、风控配置及 UTC 日期缓存（事务回滚全量失效），池子展示列表在状态更新、目录筛选及 `minDepthUsd` 调整时按深度降序预排（不改写原池子数组与 RPC 顺序）；不进 `ReadViewCache`（严守实时态边界） |
 | `POST /api/mev/setup` | `{ privateKey, owner, rpcUrl? }` 录入；已录入时 409 `exists` |
 | `POST /api/mev/setup/deploy` | `{ confirm: <热钱包地址> }` 发出部署交易（找到已部署的合约时直接沿用、不发）；余额不够 409 `low_balance`，在途未满 5 分钟或 nonce 已用掉 409 `pending`，上一次请求未结束 409 `busy`，节点落后 409 `node_behind`，节点拒收 502 `rejected`，读不全 502 `rpc`，已部署 409 `deployed`，签名前的读取途中钱包或节点被改 409 `stale`（发送途中被改按当前状态返回），服务停止中 503 `stopping`。页面给这个请求 45 秒超时（其余写请求 15 秒） |
 | `POST /api/mev/setup/rpc` | `{ rpcUrl }` 更换节点，`null` 或空改回公共节点；实盘中 409 `live` |

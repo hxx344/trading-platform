@@ -97,6 +97,10 @@ export function createFundingBookEngine(options: EngineOptions) {
   let lastRound: RoundView | null = latest ? withId(latest.id, latest.detail) : null;
   const savedAccounts = savedRoundAccounts(lastRound);
   let rounds = listRounds();
+  let lastUpdatedAt: number | null = latest?.at ?? null;
+  const markUpdated = (at: number): void => {
+    lastUpdatedAt = lastUpdatedAt === null ? at : Math.max(lastUpdatedAt, at);
+  };
 
   const recovery: StateView['recovery'] = {
     settings: savedSettings.status === 'invalid' ? savedSettings.reason : savedSettings.status === 'missing' && (latest || savedBook.status !== 'missing') ? '已有模拟盘记录，但缺少参数' : null,
@@ -118,7 +122,11 @@ export function createFundingBookEngine(options: EngineOptions) {
   }
   const initialError = recoveryError();
   if (initialError) log(`fundingbook: ${initialError}`);
-  else if (book) risk = computeRisk(now());
+  else if (book) {
+    const initAt = now();
+    risk = computeRisk(initAt);
+    markUpdated(initAt);
+  }
 
   function heldBases(): string[] {
     return [...new Set(Object.values(book?.accounts ?? {}).flatMap(account => Object.keys(account.positions)))];
@@ -244,6 +252,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       else if (!coverage || coverage.retryAt <= at) waiting += 1;
     }
     collect = { done, total: list.length, errors: errors.slice(0, 20) };
+    markUpdated(at);
     if (at - prunedAt > HOUR) { prunedAt = at; store.prune(at - RETENTION_MS); }
     return waiting === 0;
   }
@@ -284,6 +293,7 @@ export function createFundingBookEngine(options: EngineOptions) {
     const at = now(), model = computeRisk(at);
     risk = model;
     legsView = [...computeLegs(selectedLegs(index(market)), model, at).values()].map(info => info.view);
+    markUpdated(at);
   }
 
   /** 求解占 CPU：隔几毫秒让出一次事件循环，同进程的其他循环不被卡住。 */
@@ -398,6 +408,7 @@ export function createFundingBookEngine(options: EngineOptions) {
     const id = store.commitRound(working, at, summary, detail);
     book = working; lastRound = withId(id, detail); rounds = listRounds();
     roundError = null; nextRoundAt = at + current.roundMinutes * 60_000;
+    markUpdated(at);
   }
 
   function bookView(pick: QuoteLookup | null): BookView | null {
@@ -439,11 +450,12 @@ export function createFundingBookEngine(options: EngineOptions) {
       const market = source(), running = market?.running() ?? false;
       const pick = !recovery.settings && !recovery.book && running && market ? index(market) : null;
       const problem = recoveryError(), unavailable = problem ?? heldRiskError(risk) ?? heldPriceError(pick) ?? roundError;
+      const checkedAt = !problem && settings.enabled && running ? now() : (lastUpdatedAt ?? (lastUpdatedAt = now()));
       return {
         running, settings, venues: VENUE_SPECS, collect, roundError: unavailable, recovery: { ...recovery }, solving,
         lastRoundAt: lastRound?.at ?? null, nextRoundAt: !problem && settings.enabled && running ? nextRoundAt : null,
         legs: legsView, risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
-        round: unavailable ? null : lastRound, rounds, book: recovery.book ? null : bookView(pick), checkedAt: now(),
+        round: unavailable ? null : lastRound, rounds, book: recovery.book ? null : bookView(pick), checkedAt,
       };
     },
     settings(body: unknown): StateView {
@@ -452,9 +464,11 @@ export function createFundingBookEngine(options: EngineOptions) {
       const next = parseSettings(recovery.settings ? request!.settings : body);
       const conflict = accountConflict(next, recovery.settings ? savedAccounts ?? [] : settings.accounts);
       if (conflict) throw new FundingBookError(409, 'account_in_use', conflict);
-      store.saveSettings(next, now());
+      const at = now();
+      store.saveSettings(next, at);
       settings = next; recovery.settings = null; revision += 1; nextRoundAt = 0; roundError = null;
-      risk = book && !recovery.book ? computeRisk(now()) : null; legsView = [];
+      risk = book && !recovery.book ? computeRisk(at) : null; legsView = [];
+      markUpdated(at);
       inflight?.abort(new Error('参数已修改'));
       return views.state();
     },
@@ -464,12 +478,15 @@ export function createFundingBookEngine(options: EngineOptions) {
       if (problem) throw new FundingBookError(409, 'state_unavailable', problem);
       if (!settings.enabled) throw new FundingBookError(409, 'disabled', '模块还没有启用');
       nextRoundAt = 0;
+      markUpdated(now());
       return views.state();
     },
     reset(body: unknown): StateView {
       if (!body || typeof body !== 'object' || (body as { confirm?: unknown }).confirm !== true) throw new FundingBookError(400, 'confirm_required', '重置模拟盘须带上确认');
-      store.resetPaper(!!recovery.settings, now());
+      const at = now();
+      store.resetPaper(!!recovery.settings, at);
       book = null; recovery.book = null; lastRound = null; rounds = []; revision += 1; nextRoundAt = 0; roundError = null;
+      markUpdated(at);
       return views.state();
     },
     round(id: number): RoundView {
@@ -494,7 +511,9 @@ export function createFundingBookEngine(options: EngineOptions) {
           solving = true;
           try { await round(market); }
           catch (error) {
-            roundError = errorText(error); nextRoundAt = now() + 60_000;
+            const errAt = now();
+            roundError = errorText(error); nextRoundAt = errAt + 60_000;
+            markUpdated(errAt);
             if (!(error instanceof FundingBookError)) log(`fundingbook: 规划出错：${roundError}`);
           } finally { solving = false; }
         }

@@ -162,6 +162,23 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
 
   let db: DatabaseSync | null = null;
+  type SqlStmt = ReturnType<DatabaseSync['prepare']>;
+  interface ApyxStmts {
+    pruneSamples: SqlStmt;
+    oracleStats: SqlStmt;
+    sampleStats: SqlStmt;
+    upsertSample: SqlStmt;
+    insertRound: SqlStmt;
+    samplesRange: SqlStmt;
+    samplesAll: SqlStmt;
+    roundsRange: SqlStmt;
+    roundsAll: SqlStmt;
+    prevRound: SqlStmt;
+  }
+  let stmts: ApyxStmts | null = null;
+  type CachedStatus = Omit<ApyxStorageStatus, 'backfillState'>;
+  let statusCache: CachedStatus | null = null;
+  const historyCache = new Map<ApyxHistoryRange, { to: number; view: Omit<ApyxHistoryView, 'storage'> }>();
   let degraded = false;
   let dbError: string | null = null;
   let closed = false;
@@ -175,12 +192,19 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   const memRounds = new Map<string, ApyxOracleRoundPoint>();
   const knownRoundIds = new Set<string>();
 
+  function invalidateReadCache(): void {
+    statusCache = null;
+    historyCache.clear();
+  }
+
   function degrade(action: string, error: unknown): void {
     const raw = error instanceof Error ? error.message : String(error);
     const reason = `Apyx 历史库${action}失败，已降级为内存缓存：${raw.slice(0, 160)}`;
     if (!degraded) log(`apyx: ${reason}`);
     degraded = true;
     dbError = reason;
+    stmts = null;
+    invalidateReadCache();
     if (db) {
       try { db.close(); } catch { /* ignore */ }
       db = null;
@@ -202,9 +226,30 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       for (const r of roundRows) {
         if (typeof r.round_id === 'string' && r.round_id) knownRoundIds.add(r.round_id);
       }
+      stmts = {
+        pruneSamples: conn.prepare('DELETE FROM apyx_samples WHERE bucket_at < ?'),
+        oracleStats: conn.prepare('SELECT COUNT(*) AS cnt, MIN(updated_at) AS min_at, MAX(updated_at) AS max_at FROM oracle_rounds'),
+        sampleStats: conn.prepare('SELECT COUNT(*) AS cnt, MIN(bucket_at) AS min_at, MAX(bucket_at) AS max_at FROM apyx_samples'),
+        upsertSample: conn.prepare(`
+          INSERT OR REPLACE INTO apyx_samples (
+            bucket_at, capped_cr, apx_usd, apy_in_apx, apy_vault_rate, apy_implied_usd, strc_usd,
+            apx_to_cr, apy_to_vault, apy_to_nav, curve_usdc_bal,
+            morpho_usdc_util, morpho_usdc_borrow_apy, morpho_apx_util, morpho_apx_borrow_apy
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `),
+        insertRound: conn.prepare('INSERT OR IGNORE INTO oracle_rounds (round_id, updated_at, cr) VALUES (?, ?, ?)'),
+        samplesRange: conn.prepare('SELECT * FROM apyx_samples WHERE bucket_at >= ? AND bucket_at <= ? ORDER BY bucket_at ASC'),
+        samplesAll: conn.prepare('SELECT * FROM apyx_samples ORDER BY bucket_at ASC'),
+        roundsRange: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at ASC'),
+        roundsAll: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds ORDER BY updated_at ASC'),
+        prevRound: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at < ? ORDER BY updated_at DESC LIMIT 1'),
+      };
       db = conn;
+      invalidateReadCache();
       return db;
     } catch (error) {
+      stmts = null;
+      invalidateReadCache();
       if (conn) {
         try { conn.close(); } catch { /* ignore */ }
       }
@@ -227,54 +272,57 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     }
   }
 
-  function maybePrune(conn: DatabaseSync, at: number): void {
+  function maybePrune(conn: DatabaseSync, at: number, prepared: ApyxStmts): void {
     if (at - lastPruneAt < APYX_PRUNE_INTERVAL_MS) return;
     lastPruneAt = at;
     const cutoff = at - APYX_SAMPLE_RETENTION_MS;
-    conn.prepare('DELETE FROM apyx_samples WHERE bucket_at < ?').run(cutoff);
+    const info = prepared.pruneSamples.run(cutoff);
+    if (Number(info.changes) > 0) invalidateReadCache();
     conn.exec('PRAGMA wal_checkpoint(PASSIVE)');
   }
 
   function readStatus(backfillState: ApyxStorageStatus['backfillState'] = 'idle'): ApyxStorageStatus {
+    if (statusCache) return { ...statusCache, backfillState };
     const conn = !degraded && db ? db : null;
-    if (conn) {
+    const prepared = conn ? stmts : null;
+    if (conn && prepared) {
       try {
-        const o = conn.prepare('SELECT COUNT(*) AS cnt, MIN(updated_at) AS min_at, MAX(updated_at) AS max_at FROM oracle_rounds').get() as {
+        const o = prepared.oracleStats.get() as {
           cnt?: number; min_at?: number | null; max_at?: number | null;
         };
-        const s = conn.prepare('SELECT COUNT(*) AS cnt, MIN(bucket_at) AS min_at, MAX(bucket_at) AS max_at FROM apyx_samples').get() as {
+        const s = prepared.sampleStats.get() as {
           cnt?: number; min_at?: number | null; max_at?: number | null;
         };
-        return {
+        statusCache = {
           persisted: true,
           degraded: false,
           error: null,
           oracleRounds: Number(o?.cnt ?? 0),
           sampleCount: Number(s?.cnt ?? 0),
-          backfillState,
           oldestOracleAt: optNum(o?.min_at),
           latestOracleAt: optNum(o?.max_at),
           oldestSampleAt: optNum(s?.min_at),
           latestSampleAt: optNum(s?.max_at),
         };
+        return { ...statusCache, backfillState };
       } catch (error) {
         degrade('读取状态', error);
       }
     }
     const sampleKeys = [...memSamples.keys()].sort((a, b) => a - b);
     const roundTimes = [...memRounds.values()].map(r => r.at).sort((a, b) => a - b);
-    return {
+    statusCache = {
       persisted: Boolean(filePath && !degraded && db),
       degraded,
       error: dbError,
       oracleRounds: memRounds.size,
       sampleCount: memSamples.size,
-      backfillState,
       oldestOracleAt: roundTimes.length > 0 ? roundTimes[0]! : null,
       latestOracleAt: roundTimes.length > 0 ? roundTimes[roundTimes.length - 1]! : null,
       oldestSampleAt: sampleKeys.length > 0 ? sampleKeys[0]! : null,
       latestSampleAt: sampleKeys.length > 0 ? sampleKeys[sampleKeys.length - 1]! : null,
     };
+    return { ...statusCache, backfillState };
   }
 
   return {
@@ -287,21 +335,17 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
 
       const point: ApyxSamplePoint = { at: bucketAt, ...sample };
       const conn = openDb();
-      if (conn) {
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
         try {
-          conn.prepare(`
-            INSERT OR REPLACE INTO apyx_samples (
-              bucket_at, capped_cr, apx_usd, apy_in_apx, apy_vault_rate, apy_implied_usd, strc_usd,
-              apx_to_cr, apy_to_vault, apy_to_nav, curve_usdc_bal,
-              morpho_usdc_util, morpho_usdc_borrow_apy, morpho_apx_util, morpho_apx_borrow_apy
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
+          prepared.upsertSample.run(
             point.at, point.cappedCr, point.apxUsd, point.apyInApx, point.apyVaultRate, point.apyImpliedUsd, point.strcUsd,
             point.apxToCr, point.apyToVault, point.apyToNav, point.curveUsdcBal,
             point.morphoUsdcUtil, point.morphoUsdcBorrowApy, point.morphoApxUtil, point.morphoApxBorrowApy,
           );
-          maybePrune(conn, at);
+          maybePrune(conn, at, prepared);
           lastWrittenBucketAt = bucketAt;
+          invalidateReadCache();
           return true;
         } catch (error) {
           degrade('写入采样', error);
@@ -309,6 +353,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       }
       putMemSample(point);
       lastWrittenBucketAt = bucketAt;
+      invalidateReadCache();
       return true;
     },
 
@@ -321,14 +366,14 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       );
       if (valid.length === 0) return 0;
       const conn = openDb();
-      if (conn) {
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
         let inserted = 0;
         try {
-          const stmt = conn.prepare('INSERT OR IGNORE INTO oracle_rounds (round_id, updated_at, cr) VALUES (?, ?, ?)');
           conn.exec('BEGIN');
           try {
             for (const r of valid) {
-              const info = stmt.run(r.roundId, Math.round(r.at), r.cr);
+              const info = prepared.insertRound.run(r.roundId, Math.round(r.at), r.cr);
               if (Number(info.changes) > 0) inserted++;
               knownRoundIds.add(r.roundId);
             }
@@ -337,6 +382,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             try { conn.exec('ROLLBACK'); } catch { /* ignore */ }
             throw inner;
           }
+          if (inserted > 0) invalidateReadCache();
           return inserted;
         } catch (error) {
           degrade('写入预言机轮次', error);
@@ -350,6 +396,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
           added++;
         }
       }
+      if (added > 0) invalidateReadCache();
       return added;
     },
 
@@ -363,6 +410,19 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
 
     history(range: ApyxHistoryRange, now: number, backfillState: ApyxStorageStatus['backfillState'] = 'idle'): ApyxHistoryView {
       const storage = readStatus(backfillState);
+      const cached = historyCache.get(range);
+      if (cached && cached.to === now) {
+        return {
+          range: cached.view.range,
+          from: cached.view.from,
+          to: cached.view.to,
+          generatedAt: cached.view.generatedAt,
+          storage,
+          reference: cached.view.reference,
+          samples: cached.view.samples,
+          oracleRounds: cached.view.oracleRounds,
+        };
+      }
       const duration = rangeDurationMs(range);
       const to = now;
       const earliest = [storage.oldestOracleAt, storage.oldestSampleAt].filter((v): v is number => v !== null);
@@ -375,23 +435,24 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       let readFromDb = false;
 
       const conn = !degraded && db ? db : null;
-      if (conn) {
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
         try {
           const sampleRows = (duration !== null
-            ? conn.prepare('SELECT * FROM apyx_samples WHERE bucket_at >= ? AND bucket_at <= ? ORDER BY bucket_at ASC').all(from, to)
-            : conn.prepare('SELECT * FROM apyx_samples ORDER BY bucket_at ASC').all()) as unknown as SqlSampleRow[];
+            ? prepared.samplesRange.all(from, to)
+            : prepared.samplesAll.all()) as unknown as SqlSampleRow[];
           rawSamples = sampleRows.map(rowToSample);
 
           const roundRows = (duration !== null
-            ? conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at ASC').all(from, to)
-            : conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds ORDER BY updated_at ASC').all()) as unknown as {
+            ? prepared.roundsRange.all(from, to)
+            : prepared.roundsAll.all()) as unknown as {
               round_id: string; updated_at: number; cr: number;
             }[];
           rawRounds = roundRows.map(r => ({ roundId: r.round_id, at: Number(r.updated_at), cr: Number(r.cr) }));
 
           // 周末或休市 24h 窗口内若尚无新轮次，补一条窗口前最近轮次供参考对照
           if (duration !== null && rawRounds.length === 0) {
-            const prev = conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at < ? ORDER BY updated_at DESC LIMIT 1').get(from) as {
+            const prev = prepared.prevRound.get(from) as {
               round_id: string; updated_at: number; cr: number;
             } | undefined;
             if (prev) rawRounds = [{ roundId: prev.round_id, at: Number(prev.updated_at), cr: Number(prev.cr) }];
@@ -416,20 +477,38 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         }
       }
 
-      return {
+      const finalStorage = statusCache ? storage : readStatus(backfillState);
+      let finalFrom = from;
+      if (!readFromDb && duration === null) {
+        const memEarliest = [finalStorage.oldestOracleAt, finalStorage.oldestSampleAt].filter((v): v is number => v !== null);
+        finalFrom = memEarliest.length > 0 ? Math.min(...memEarliest) : Math.max(0, to - APYX_SAMPLE_RETENTION_MS);
+      }
+      const baseView: Omit<ApyxHistoryView, 'storage'> = {
         range,
-        from,
+        from: finalFrom,
         to,
         generatedAt: now,
-        storage: readStatus(backfillState),
         reference: APYX_REFERENCE,
         samples: downsampleMinMax(rawSamples, APYX_MAX_HISTORY_POINTS, p => p.apxToCr ?? p.apxUsd),
         oracleRounds: downsampleMinMax(rawRounds, APYX_MAX_HISTORY_POINTS, r => r.cr),
+      };
+      historyCache.set(range, { to, view: baseView });
+      return {
+        range: baseView.range,
+        from: baseView.from,
+        to: baseView.to,
+        generatedAt: baseView.generatedAt,
+        storage: finalStorage,
+        reference: baseView.reference,
+        samples: baseView.samples,
+        oracleRounds: baseView.oracleRounds,
       };
     },
 
     close(): void {
       closed = true;
+      stmts = null;
+      invalidateReadCache();
       if (db) {
         try { db.close(); } catch { /* ignore */ }
         db = null;

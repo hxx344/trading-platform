@@ -54,14 +54,14 @@
 - **独立库 `apyx.sqlite`**（`src/apyx/store.ts`）：存放于执行服务数据目录，WAL 模式 + `synchronous=NORMAL` + `busy_timeout=2000`：
   - `oracle_rounds`：按 `round_id` 持久化 Chainlink CR（`0x2037...23b4`）全历史轮次；启动后按有界小批次（每批 50 轮 Multicall3、最多 25 批、批间 200ms 退避、遇到 `aggRoundId === 1` 停止，防止跨 phase 越界）增量回补。
   - `apyx_samples`：按 **5 分钟桶**落盘核心比率、`apxUSD`/`apyUSD`/CR/STRC 价格、Curve 池 USDC 余额与 Morpho 核心池利用率/借款 APY，磁盘保留 **90 天**并每小时清理 + `PASSIVE` checkpoint。
-  - 遵守 L214：启动记录 `bootMaxBucketAt`，不覆写已落盘历史桶、拒绝时钟回拨；任何建库或读写异常自动降级为内存缓冲并标明 `storage.degraded`。
+  - 遵守 L214：启动记录 `bootMaxBucketAt`，不覆写已落盘历史桶、拒绝时钟回拨；任何建库或读写异常自动降级为内存缓冲并标明 `storage.degraded`；预编译常用 SQLite 语句，并在读路径缓存 `status()` 与按 `(range, to)` 键控的 `history()` 结果（去重内部 `readStatus()` 调用；采样写入、预言机落盘、清理、降级或关闭时立即失效）。
 - **双节奏调度（遵循 L049）**：页面活跃查看期间（`touch: true`，120 秒窗口）每 **30 秒**轮询（扣除请求耗时）；无人查看时降为每 **5 分钟**低频采样维持历史曲线连续性。所有定时与网络请求使用 `src/any-signal.mjs` 的 `anySignal`（L206）。
 
 ## 4 服务端接口与页面
 
 - **HTTP 接口（`src/apyx/http.ts`，须登录，接入 `ReadViewCache` 204 缓存）**：
   - `GET /api/apyx`：返回完整实时快照（含协议与预言机、Curve 双池与深度滑点、Morpho 市场与闪电贷余额、STRC 永续对照、核心比率与各源健康状态）；会话访问 `touch: true`，只读令牌 `public` 范围以 `touch: false` 纯内存读取。
-  - `GET /api/apyx/history?range=24h|7d|30d|90d|all`：返回下采样后（最多 720 点）的 5 分钟采样序列与链上 CR 历史轮次序列（纯读本地库/内存，只读令牌 `public` 范围放行）。
+  - `GET /api/apyx/history?range=24h|7d|30d|90d|all`：返回下采样后（最多 720 点）的 5 分钟采样序列与链上 CR 历史轮次序列（纯读本地库/内存，只读令牌 `public` 范围放行）；`to`/`generatedAt` 锚定到最新采样 / 预言机 / 轮询时间戳（冷启动空库锁存首读时刻），消除轮询间隙每毫秒变化导致的 204/304 失效。
   - `POST /api/apyx/refresh`：须登录会话与 `x-pa-executor: 1`（只读令牌 403），单飞触发受 10 秒冷却约束的即时采集并返回最新快照。
 - **页面（`web/src/ApyxPage.tsx`，`#/apyx`）**：
   - 顶部状态胶囊 + 4 格核心 KPI + 3 视图 `SvgPlot` 历史走势（核心比率 / 链上 CR 全历史与价格对照 / Morpho 利用率与借款 APY）+ 协议预言机与比率对照双栏 + Curve 双池滑点梯队表 + Morpho 借贷池与闪电贷上限 + STRC 多所永续对照 + 折叠合约与口径说明。

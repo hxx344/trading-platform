@@ -141,6 +141,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   const stopController = new AbortController();
   let lastViewedAt = 0;
   let lastPollAt = 0;
+  let coldHistoryAnchorAt: number | null = null;
   let lastScheduledIntervalMs = idlePollMs;
   let lastManualRefreshAt = 0;
   let inflightPoll: Promise<ApyxSnapshotView> | null = null;
@@ -526,7 +527,16 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     },
 
     history(range: ApyxHistoryRange): ApyxHistoryView {
-      return store.history(range, now(), backfillState);
+      const storage = store.status(backfillState);
+      const latestDataAt = Math.max(lastPollAt, storage.latestSampleAt ?? 0, storage.latestOracleAt ?? 0);
+      let anchor: number;
+      if (latestDataAt > 0) {
+        coldHistoryAnchorAt = null;
+        anchor = latestDataAt;
+      } else {
+        anchor = coldHistoryAnchorAt ??= now();
+      }
+      return store.history(range, anchor, backfillState);
     },
 
     async refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult> {

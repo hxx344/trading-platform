@@ -4,7 +4,8 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { APYX_REFERENCE } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, APYX_REFERENCE } from '../src/apyx/contracts.ts';
+import { createApyxFeed } from '../src/apyx/feed.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
 import type { ApyxHistoryView, ApyxSnapshotView } from '../src/apyx/model.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -418,4 +419,73 @@ test('apyxRetention 与 apyxHistoryRetention：时钟保护、过期判定与切
   assert.equal(hSnap!.data, null);
   leaveS4();
   leaveH4();
+});
+
+test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定命中 204，新轮询后返回 200', async t => {
+  let clock = 1_775_386_000_000;
+  let spotMid = 0.85;
+  const harness = createHarness();
+  const feed = createApyxFeed({
+    now: () => clock,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock', blockNumber: 100, blockTimestamp: clock,
+          apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: 1.47, stakedSharePct: null,
+          cappedCr: 0.9, cappedCrRoundId: ((1n << 64n) | 1n).toString(), cappedCrUpdatedAt: clock,
+          strcOracleUsd: null, strcOracleUpdatedAt: null,
+          flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: spotMid, spotSellPrice: spotMid, spotMidPrice: spotMid, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.45, spotMidPrice: 1.45, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+  });
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'apyx-feed-http-token',
+    moduleHttp: registerModuleHttp([apyxHttp({
+      view: opts => feed.view(opts),
+      history: range => feed.history(range),
+      refresh: signal => feed.refreshNow(signal),
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    feed.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    harness.dispose();
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const login = await fetch(`${base}/login?token=apyx-feed-http-token`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+  await feed.pollOnce();
+  const r1 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(r1.status, 200);
+  const v1 = r1.headers.get(READ_VERSION)!;
+  assert.ok(v1);
+
+  clock += 10_000;
+  const r2 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: v1 } });
+  assert.equal(r2.status, 204, '两次轮询之间时间推进仍应命中 204');
+
+  clock += 300_000;
+  spotMid = 0.84;
+  await feed.pollOnce();
+  const r3 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: v1 } });
+  assert.equal(r3.status, 200);
+  const v3 = r3.headers.get(READ_VERSION)!;
+  clock += 5_000;
+  const r4 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: v3 } });
+  assert.equal(r4.status, 204);
 });

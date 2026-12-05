@@ -36,13 +36,28 @@ test('成交有新增、删除、同时间修订，元数据更新后仅传差�
 test('展示资料的版本协商仅适用于列出的读取，执行盘口、在途单、预览与写入实时查询', () => {
   for (const path of ['/api/asset/positions', '/api/asset/fills', '/api/asset/cash-flows', '/api/oil/pnl', '/api/options/performance', '/api/options/iv',
     '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history', '/api/transfer-pairs/oil/balances',
-    '/api/adl/pairs/gold/incidents', '/api/logs/problems', '/api/ondo/rewards', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history']) {
+    '/api/adl/pairs/gold/incidents', '/api/logs/problems', '/api/ondo/rewards', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history',
+    '/api/monitor/perpetual/opportunities', '/api/monitor/perpetual/opportunities-v2',
+    '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
+    '/api/fundingbook/state', '/api/fundingbook/round',
+    '/api/aster-wick/telemetry', '/api/aster-wick/history',
+    '/api/native-spread/symbols']) {
     assert.ok(isDisplayRead('GET', path), path);
     assert.equal(isDisplayRead('POST', path), false, path);
   }
-  for (const path of ['/api/oil/market', '/api/hynix/market', '/api/state', '/api/ondo/rewards/book', '/api/jobs/1',
-    '/api/crossex/market', '/api/options/preview', '/api/options/rfq', '/api/monitor/oil/exchanges/variational/session', '/api/read-token']) {
+  for (const path of ['/api/oil/state', '/api/oil/market', '/api/hynix/state', '/api/hynix/market', '/api/goldoil/state', '/api/goldoil/market',
+    '/api/state', '/api/ondo/state', '/api/ondo/rewards/book', '/api/jobs/1',
+    '/api/crossex/state', '/api/crossex/market', '/api/crossex/bootstrap', '/api/crossex/requests/req-1',
+    '/api/options/state', '/api/options/market', '/api/options/preview', '/api/options/rfq',
+    '/api/monitor/oil/exchanges/variational/session', '/api/read-token',
+    '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
+    '/api/varlighter/state', '/api/varlighter/live', '/api/varlighter/scalp', '/api/varlighter/accounts',
+    '/api/varlighter/order-bench', '/api/varlighter/order-bench/run',
+    '/api/aster-wick/state', '/api/aster-wick/universe', '/api/mev/state',
+    '/api/native-spread/state', '/api/native-spread/details', '/api/native-spread/var-session',
+    '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/monitor/perpetual/chain-arb-background']) {
     assert.equal(isDisplayRead('GET', path), false, path);
+    assert.equal(isDisplayRead('POST', path), false, path);
   }
   for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/crossex/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh']) {
     assert.equal(isDisplayRead('POST', path), false, path);
@@ -651,4 +666,131 @@ test('会话只读 JSON 按 Accept-Encoding 异步 gzip：覆盖全量/204/小�
   assert.equal(handoff.headers['content-encoding'], undefined, 'CONTROL_HEADER 交接绝不 gzip 压缩');
   assert.ok(handoff.body.length > 5000);
   assert.equal((JSON.parse(handoff.body.toString('utf8')) as { job: { id: string } }).job.id, 'u1');
+});
+
+test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接口保持无协商实时返回', async t => {
+  const harness = createHarness();
+  let telCount = 1;
+  let oppGenAt = 1000;
+  let arbNow = 2000;
+  const largeSignals = Array.from({ length: 40 }, (_, i) => ({ symbol: `SIG${i}`, detail: `opp-${i}-${'s'.repeat(40)}` }));
+  const arbPoints = Array.from({ length: 40 }, (_, i) => ({ at: 1000 + i * 60_000, spreadBps: 10 + i, pad: 'p'.repeat(40) }));
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'disp-extra-token',
+    views: {
+      feishuAlerts: {
+        view: () => ({ available: true, error: null, robot: false, groups: [] }),
+        save: () => ({ available: true, error: null, robot: false, groups: [] }),
+      },
+    },
+    moduleHttp: registerModuleHttp([
+      {
+        key: 'asterWick',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/aster-wick/telemetry', handle: () => ({ status: 200, body: { hedgeCount: telCount, items: records } }) },
+          { method: 'GET', path: '/api/aster-wick/history', handle: () => ({ status: 200, body: { items: [{ id: 'closed-1', status: 'closed' }], nextBefore: null } }) },
+          { method: 'GET', path: '/api/aster-wick/state', handle: () => ({ status: 200, body: { status: 'running', items: records } }) },
+        ],
+      },
+      {
+        key: 'mev',
+        enabled: () => true,
+        routes: [{ method: 'GET', path: '/api/mev/state', handle: () => ({ status: 200, body: { mode: 'observe' } }) }],
+      },
+      {
+        key: 'nativeSpread',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/native-spread/symbols', handle: () => ({ status: 200, body: { symbols: ['BTC', 'ETH'], source: 'static' } }) },
+          { method: 'GET', path: '/api/native-spread/state', handle: () => ({ status: 200, body: { positions: [] } }) },
+        ],
+      },
+      {
+        key: 'fundingbook',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/fundingbook/state', handle: () => ({ status: 200, body: { running: false, checkedAt: 1000, rounds: [] } }) },
+          { method: 'GET', path: '/api/fundingbook/round', handle: () => ({ status: 200, body: { id: 1, at: 1000 } }) },
+        ],
+      },
+      {
+        key: 'varlighter',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/varlighter/arb/history', handle: () => ({ status: 200, body: { now: arbNow, points: arbPoints } }) },
+          { method: 'GET', path: '/api/varlighter/scalp/telemetry', handle: () => ({ status: 200, body: { now: 1000, orders: [] } }) },
+          { method: 'GET', path: '/api/varlighter/scalp/profit', handle: () => ({ status: 200, body: { now: 1000, points: [] } }) },
+          { method: 'GET', path: '/api/varlighter/symbol', handle: () => ({ status: 200, body: { position: null, plans: [] } }) },
+          { method: 'GET', path: '/api/varlighter/readiness', handle: () => ({ status: 200, body: { ready: false, items: [] } }) },
+          { method: 'GET', path: '/api/varlighter/entropy-cost', handle: () => ({ status: 200, body: { configured: true, fills: [] } }) },
+        ],
+      },
+      {
+        key: 'monitorPerp',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/monitor/perpetual/opportunities', handle: () => ({ status: 200, body: { generatedAt: oppGenAt, signals: largeSignals } }) },
+          { method: 'GET', path: '/api/monitor/perpetual/opportunities-v2', handle: () => ({ status: 200, body: { generatedAt: oppGenAt, quotes: largeSignals, signals: [] } }) },
+        ],
+      },
+    ]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); harness.dispose(); });
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const login = await rawHttp(base + '/login?token=disp-extra-token');
+  assert.equal(login.status, 303);
+  const rawSetCookie = login.headers['set-cookie'];
+  const cookie = (Array.isArray(rawSetCookie) ? rawSetCookie[0]! : String(rawSetCookie ?? '')).split(';')[0]!;
+
+  for (const path of [
+    '/api/aster-wick/telemetry?hours=24',
+    '/api/aster-wick/history?limit=30',
+    '/api/native-spread/symbols',
+    '/api/fundingbook/state',
+    '/api/fundingbook/round?id=1',
+    '/api/varlighter/scalp/telemetry?hours=24',
+    '/api/varlighter/scalp/profit?hours=24',
+    '/api/monitor/perpetual/opportunities',
+    '/api/monitor/perpetual/opportunities-v2',
+  ]) {
+    const r1 = await rawHttp(base + path, { headers: { cookie, [READ_CACHE]: '1' } });
+    assert.equal(r1.status, 200);
+    const ver = String(r1.headers[READ_VERSION] ?? '');
+    assert.ok(ver, `${path} 应返回 READ_VERSION`);
+    const r2 = await rawHttp(base + path, { headers: { cookie, [READ_CACHE]: ver } });
+    assert.equal(r2.status, 204, `${path} 数据未变时应返回 204`);
+  }
+
+  // 动态时间戳类只读视图验证 READ_BASE 增量补丁
+  const opp1 = await rawHttp(base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie, [READ_CACHE]: '1' } });
+  const oppVer = String(opp1.headers[READ_VERSION] ?? '');
+  oppGenAt = 1005;
+  const opp2 = await rawHttp(base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie, [READ_CACHE]: oppVer } });
+  assert.equal(opp2.status, 200);
+  assert.equal(opp2.headers[READ_BASE], oppVer);
+
+  const arb1 = await rawHttp(base + '/api/varlighter/arb/history', { headers: { cookie, [READ_CACHE]: '1' } });
+  const arbVer = String(arb1.headers[READ_VERSION] ?? '');
+  arbNow = 2005;
+  const arb2 = await rawHttp(base + '/api/varlighter/arb/history', { headers: { cookie, [READ_CACHE]: arbVer } });
+  assert.equal(arb2.status, 200);
+  assert.equal(arb2.headers[READ_BASE], arbVer);
+
+  const verBefore = String((await rawHttp(base + '/api/aster-wick/telemetry?hours=24', { headers: { cookie, [READ_CACHE]: '1' } })).headers[READ_VERSION] ?? '');
+  telCount = 2;
+  const changed = await rawHttp(base + '/api/aster-wick/telemetry?hours=24', { headers: { cookie, [READ_CACHE]: verBefore } });
+  assert.equal(changed.status, 200);
+  assert.ok(changed.headers[READ_BASE]);
+
+  for (const redline of [
+    '/api/aster-wick/state', '/api/mev/state', '/api/native-spread/state',
+    '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
+  ]) {
+    const res = await rawHttp(base + redline, { headers: { cookie, [READ_CACHE]: '1' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers[READ_VERSION], undefined, `${redline} 红线接口绝不能携带 READ_VERSION`);
+  }
 });

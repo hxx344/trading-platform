@@ -999,8 +999,8 @@ export class WickEngine {
     const activeSyms = [...new Set(activePositions.map(p => p.symbol))];
     const attentionCount = activePositions.filter(p => p.status === 'attention').length;
     const emptyStats: DailyStatsSummary = { netPnlUsd: 0, wins: 0, losses: 0, total: 0, consecutiveLosses: 0 };
-    const liveTodayStats = this.dbClosed ? emptyStats : this.todayStatsFor('live');
-    const todayStats = this.dbClosed ? emptyStats : this.mode === 'live' ? liveTodayStats : this.todayStatsFor('shadow');
+    const liveTodayStats = this.dbClosed ? emptyStats : this.todayStatsFor('live', at);
+    const todayStats = this.dbClosed ? emptyStats : this.mode === 'live' ? liveTodayStats : this.todayStatsFor('shadow', at);
     return {
       status: this.status,
       mode: this.mode,
@@ -1079,8 +1079,8 @@ export class WickEngine {
     }
   }
 
-  private todayStatsFor(mode: WickMode): DailyStatsSummary {
-    const nowDate = new Date(this.now());
+  private todayStatsFor(mode: WickMode, at: number = this.now()): DailyStatsSummary {
+    const nowDate = new Date(at);
     const utcDayStart = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate());
     return this.store.dailyClosedStats(utcDayStart, mode);
   }

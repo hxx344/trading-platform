@@ -177,9 +177,31 @@ export function openMevStore(file: string) {
     requests = openDomainRequestJournal(db);
   } catch (error) { db.close(); throw error; }
 
+  let tokenVer = 0;
+  let oppVer = 0;
+  let txVer = 0;
+  let tokensCache: { ver: number; value: TokenInfo[] } | null = null;
+  let openTxsCache: { ver: number; value: StoredTx[] } | null = null;
+  let txTotalsCache: { ver: number; value: Record<string, number> } | null = null;
+  let recentTxsCache: { ver: number; limit: number; value: StoredTx[] } | null = null;
+  let recentOppCache: { ver: number; limit: number; value: StoredOpportunity[] } | null = null;
+  let oppStatsCache: { ver: number; since: number; value: { count: number; netUsd: number } } | null = null;
+  const settledSinceCache = new Map<string, { feeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number }>();
+  let settledCacheVer = -1;
+
+  const bumpToken = (): void => { tokenVer++; tokensCache = null; };
+  const bumpOpp = (): void => { oppVer++; recentOppCache = null; oppStatsCache = null; };
+  const bumpTx = (): void => {
+    txVer++;
+    openTxsCache = null;
+    txTotalsCache = null;
+    recentTxsCache = null;
+    settledSinceCache.clear();
+  };
+
   const transaction = <T>(work: () => T): T => {
     db.exec('BEGIN IMMEDIATE');
-    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); reverts = null; throw error; }
+    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); reverts = null; bumpToken(); bumpOpp(); bumpTx(); throw error; }
   };
   const placeholders = OPEN_STATUSES.map(() => '?').join(', ');
   const upsertToken = db.prepare('INSERT INTO tokens(address, symbol, decimals, added_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET symbol = excluded.symbol, decimals = excluded.decimals');
@@ -220,6 +242,7 @@ export function openMevStore(file: string) {
   const maxMined = db.prepare(`SELECT MAX(nonce) AS n FROM transactions WHERE status IN ('success', 'reverted') AND ${walletScope}`);
   const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND receipt_final=1 AND ${walletScope} LIMIT 1`);
   const totals = db.prepare("SELECT status, COUNT(*) AS n FROM transactions GROUP BY status");
+  const lastTxRowStmt = db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions');
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
   const stateNumber = (key: string, fallback: number): number => {
@@ -256,12 +279,21 @@ export function openMevStore(file: string) {
 
   return {
     requests,
-    tokens: (): TokenInfo[] => (allTokens.all() as unknown as TokenInfo[]).map(row => ({ address: row.address, symbol: row.symbol, decimals: row.decimals })),
-    putToken(token: TokenInfo, at: number): void { upsertToken.run(token.address, token.symbol, token.decimals, at); },
+    versions: () => ({ token: tokenVer, opp: oppVer, tx: txVer }),
+    tokens(): TokenInfo[] {
+      if (!tokensCache || tokensCache.ver !== tokenVer) {
+        tokensCache = {
+          ver: tokenVer,
+          value: (allTokens.all() as unknown as TokenInfo[]).map(row => ({ address: row.address, symbol: row.symbol, decimals: row.decimals })),
+        };
+      }
+      return tokensCache.value.map(row => ({ ...row }));
+    },
+    putToken(token: TokenInfo, at: number): void { upsertToken.run(token.address, token.symbol, token.decimals, at); bumpToken(); },
     removeToken(address: string): boolean {
       return transaction(() => {
         const removed = Number(deleteToken.run(address).changes) > 0;
-        if (removed) pruneUnlistedPools();
+        if (removed) { pruneUnlistedPools(); bumpToken(); }
         return removed;
       });
     },
@@ -271,30 +303,43 @@ export function openMevStore(file: string) {
     },
     pools: (): Pool[] => (allPools.all() as { json: string }[]).map(row => JSON.parse(row.json) as Pool),
     addOpportunity(entry: Omit<StoredOpportunity, 'id'>): number {
-      return Number(insertOpportunity.run(entry.at, entry.block, entry.cycleId, entry.path, entry.start, entry.edgeBps, entry.amountIn.toString(), entry.profit.toString(),
+      const id = Number(insertOpportunity.run(entry.at, entry.block, entry.cycleId, entry.path, entry.start, entry.edgeBps, entry.amountIn.toString(), entry.profit.toString(),
         entry.profitUsd, entry.costUsd, entry.netUsd, entry.outcome, entry.reason).lastInsertRowid);
+      bumpOpp();
+      return id;
     },
-    setOpportunityOutcome(id: number, outcome: OpportunityOutcome, reason: string | null): void { setOutcome.run(outcome, reason, id); },
-    recentOpportunities: (limit: number): StoredOpportunity[] => (recentOpportunities.all(limit) as TxRow[]).map(opportunityOf),
+    setOpportunityOutcome(id: number, outcome: OpportunityOutcome, reason: string | null): void { setOutcome.run(outcome, reason, id); bumpOpp(); },
+    recentOpportunities(limit: number): StoredOpportunity[] {
+      if (!recentOppCache || recentOppCache.ver !== oppVer || recentOppCache.limit !== limit) {
+        recentOppCache = { ver: oppVer, limit, value: (recentOpportunities.all(limit) as TxRow[]).map(opportunityOf) };
+      }
+      return recentOppCache.value.slice();
+    },
     /** `since` 以来净利为正的机会数与模拟净利合计（观察口径的上限，不是实际收益）。 */
     opportunityStats(since: number): { count: number; netUsd: number } {
-      const row = opportunityStats.get(since) as { n: number; net: number };
-      return { count: row.n, netUsd: row.net };
+      if (!oppStatsCache || oppStatsCache.ver !== oppVer || oppStatsCache.since !== since) {
+        const row = opportunityStats.get(since) as { n: number; net: number };
+        oppStatsCache = { ver: oppVer, since, value: { count: row.n, netUsd: row.net } };
+      }
+      return { ...oppStatsCache.value };
     },
     prune(now: number): void {
-      pruneOld.run(now - OPPORTUNITY_RETENTION_DAYS * 86_400_000);
-      pruneExcess.run(OPPORTUNITY_MAX_ROWS);
+      const oldChanges = Number(pruneOld.run(now - OPPORTUNITY_RETENTION_DAYS * 86_400_000).changes);
+      const excessChanges = Number(pruneExcess.run(OPPORTUNITY_MAX_ROWS).changes);
+      if (oldChanges > 0 || excessChanges > 0) bumpOpp();
     },
     /** 交易在发送之前先入库（状态 recorded）。 */
     recordTx(tx: Pick<StoredTx, 'hash' | 'nonce' | 'raw' | 'createdAt' | 'deadlineBlock' | 'maxFeePerGas' | 'maxPriorityFeePerGas' | 'worstCostWei' | 'opportunityId' | 'start' | 'path' | 'expectedProfit'>): void {
       insertTx.run(tx.hash, tx.nonce, tx.raw, tx.createdAt, tx.deadlineBlock, tx.maxFeePerGas.toString(), tx.maxPriorityFeePerGas.toString(), tx.worstCostWei.toString(),
         tx.opportunityId, tx.start, tx.path, tx.expectedProfit.toString());
+      bumpTx();
     },
-    setTxStatus(hash: string, status: TxStatus, error: string | null = null): void { setStatus.run(status, error, hash); },
+    setTxStatus(hash: string, status: TxStatus, error: string | null = null): void { setStatus.run(status, error, hash); bumpTx(); },
     observeReceipt(hash: string, block: number, blockHash: string, status: ReceiptStatus, feeWei: bigint | null, reason: string): void {
       observeReceipt.run(block, blockHash, status, feeWei?.toString() ?? null, reason, hash);
+      bumpTx();
     },
-    forgetReceipt(hash: string): void { forgetReceipt.run(hash); },
+    forgetReceipt(hash: string): void { forgetReceipt.run(hash); bumpTx(); },
     legacyGroups(): StoredTx[] { return (legacyGroups.all(wallet()) as TxRow[]).map(txOf); },
     hasLegacyReceipts(): boolean { return stateValue<WalletScope>('identityTxScope')?.checking === true || Boolean(hasLegacy.get(wallet())); },
     /** 首次直接从旧库升级，倒序逐批找当前钱包连续写入的交易；已确认的行跨服务重启保留。 */
@@ -308,40 +353,64 @@ export function openMevStore(file: string) {
         row = id - 1; checking = row > 0;
       }
       writeState.run('identityTxScope', JSON.stringify({ owner: scope.owner, at: scope.at, row, checking }), at);
+      bumpTx();
       return checking;
     },
     identifyLegacy(hash: string, canonicalHash: string, at: number): void {
-      identifyLegacy.run(canonicalHash, at, hash); forgetLegacyReport.run(hash); reverts = null;
+      identifyLegacy.run(canonicalHash, at, hash); forgetLegacyReport.run(hash); reverts = null; bumpTx();
     },
     reopenLegacy(tx: StoredTx): void {
       if ((tx.status === 'success' || tx.status === 'reverted') && tx.settledAt !== null) changedDay.run(utcDayStart(tx.settledAt));
       forgetReceipt.run(tx.hash);
       forgetLegacyReport.run(tx.hash);
       reverts = null;
+      bumpTx();
     },
     revertRuns,
-    lastTxRow: (): number => Number(db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions').get()!.id),
+    lastTxRow: (): number => Number(lastTxRowStmt.get()!.id),
     settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; blockHash?: string; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
       const receipt = status === 'success' || status === 'reverted' ? status : null;
       const final = Boolean(receipt && detail.blockHash && detail.block != null && detail.feeWei != null);
       const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, receipt, Number(final), detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
       if (row && reverts && Number(row.nonce) <= reverts.nonce) reverts = null;
       if (status === 'success' || status === 'reverted') changedDay.run(utcDayStart(at));
+      bumpTx();
     },
     dueReports(today: number) { return unreported.all(today) as { day: number; revision: number; reported: number }[]; },
     reportSent(day: number, revision: number) { markReported.run(revision, day, revision); },
-    setMissingChecks(hash: string, count: number): void { setMissing.run(count, hash); },
-    openTxs: (): StoredTx[] => (openTxs.all(...OPEN_STATUSES) as TxRow[]).map(txOf),
-    recentTxs: (limit: number): StoredTx[] => (recentTxs.all(limit) as TxRow[]).map(txOf),
+    setMissingChecks(hash: string, count: number): void { setMissing.run(count, hash); bumpTx(); },
+    openTxs(): StoredTx[] {
+      if (!openTxsCache || openTxsCache.ver !== txVer) {
+        openTxsCache = { ver: txVer, value: (openTxs.all(...OPEN_STATUSES) as TxRow[]).map(txOf) };
+      }
+      return openTxsCache.value.slice();
+    },
+    recentTxs(limit: number): StoredTx[] {
+      if (!recentTxsCache || recentTxsCache.ver !== txVer || recentTxsCache.limit !== limit) {
+        recentTxsCache = { ver: txVer, limit, value: (recentTxs.all(limit) as TxRow[]).map(txOf) };
+      }
+      return recentTxsCache.value.slice();
+    },
     /** `since` 以来上链（成功或回滚）的交易：gas 支出合计与各起始代币的利润合计。 */
     settledSince(since: number, until = Number.MAX_SAFE_INTEGER): { feeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number } {
-      let feeWei = 0n, success = 0, reverted = 0;
-      const profits = new Map<string, bigint>();
-      for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; profit: string | null; start: string; status: string }[]) {
-        if (row.fee_wei) feeWei += BigInt(row.fee_wei);
-        if (row.status === 'success') { success++; if (row.profit) profits.set(row.start, (profits.get(row.start) ?? 0n) + BigInt(row.profit)); } else reverted++;
+      if (settledCacheVer !== txVer) {
+        settledSinceCache.clear();
+        settledCacheVer = txVer;
       }
-      return { feeWei, profits, success, reverted };
+      const key = `${since}:${until}`;
+      let entry = settledSinceCache.get(key);
+      if (!entry) {
+        let feeWei = 0n, success = 0, reverted = 0;
+        const profits = new Map<string, bigint>();
+        for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; profit: string | null; start: string; status: string }[]) {
+          if (row.fee_wei) feeWei += BigInt(row.fee_wei);
+          if (row.status === 'success') { success++; if (row.profit) profits.set(row.start, (profits.get(row.start) ?? 0n) + BigInt(row.profit)); } else reverted++;
+        }
+        entry = { feeWei, profits, success, reverted };
+        if (settledSinceCache.size >= 8) settledSinceCache.clear();
+        settledSinceCache.set(key, entry);
+      }
+      return { feeWei: entry.feeWei, profits: new Map(entry.profits), success: entry.success, reverted: entry.reverted };
     },
     hasMinedNonce(nonce: number): boolean {
       return Boolean(minedNonce.get({ ...wallet(), nonce }));
@@ -350,10 +419,15 @@ export function openMevStore(file: string) {
     maxMinedNonce(): number | null {
       return (maxMined.get(wallet()) as { n: number | null }).n;
     },
-    txTotals(): Record<string, number> { return Object.fromEntries((totals.all() as { status: string; n: number }[]).map(row => [row.status, row.n])); },
+    txTotals(): Record<string, number> {
+      if (!txTotalsCache || txTotalsCache.ver !== txVer) {
+        txTotalsCache = { ver: txVer, value: Object.fromEntries((totals.all() as { status: string; n: number }[]).map(row => [row.status, row.n])) };
+      }
+      return { ...txTotalsCache.value };
+    },
     readState: stateValue,
-    writeState(key: string, value: unknown, at: number): void { writeState.run(key, JSON.stringify(value), at); },
+    writeState(key: string, value: unknown, at: number): void { writeState.run(key, JSON.stringify(value), at); bumpTx(); },
     transaction,
-    close(): void { db.close(); },
+    close(): void { tokensCache = null; openTxsCache = null; txTotalsCache = null; recentTxsCache = null; recentOppCache = null; oppStatsCache = null; settledSinceCache.clear(); db.close(); },
   };
 }

@@ -155,6 +155,41 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   let stopping = false;
 
   const tokenMap = (): Map<string, TokenInfo> => new Map(store.tokens().map(token => [token.address, token]));
+  let poolStateVer = 0;
+  let sortedPoolViews: MevStateView['pools'] = [];
+  let sortedPoolTokenVer = -1;
+  let cachedTokensView: { tokenVer: number; poolStateVer: number; map: Map<string, TokenInfo>; rows: MevStateView['tokens'] } | null = null;
+  let cachedTodayView: {
+    dayStart: number; txVer: number; oppVer: number; tokenVer: number; poolStateVer: number; budgetEth: number;
+    value: MevStateView['today'];
+  } | null = null;
+  let cachedOppsView: { oppVer: number; tokenVer: number; rows: MevStateView['opportunities'] } | null = null;
+  let cachedTxsView: { txVer: number; tokenVer: number; poolStateVer: number; rows: MevStateView['transactions'] } | null = null;
+
+  const getTokenView = (tokenVer: number) => {
+    if (!cachedTokensView || cachedTokensView.tokenVer !== tokenVer || cachedTokensView.poolStateVer !== poolStateVer) {
+      const map = tokenMap();
+      const rows: MevStateView['tokens'] = [...map.values()].map(token => ({
+        ...token,
+        start: START_TOKENS.some(entry => entry.address === token.address),
+        priceUsd: prices.has(token.address) ? prices.get(token.address)! * 10 ** token.decimals : null,
+      }));
+      cachedTokensView = { tokenVer, poolStateVer, map, rows };
+    }
+    return cachedTokensView;
+  };
+
+  function rebuildPoolViews(): void {
+    poolStateVer++;
+    const vers = store.versions();
+    const { map: tokens } = getTokenView(vers.token);
+    sortedPoolViews = pools.map(pool => ({
+      address: pool.address, kind: factoryLabel(pool.factory), token0: tokens.get(pool.token0)?.symbol ?? pool.token0, token1: tokens.get(pool.token1)?.symbol ?? pool.token1,
+      feePpm: pool.feePpm, depthUsd: poolDepthUsd(pool, states.get(pool.address), prices), usable: usable.has(pool.address),
+    })).sort((left, right) => right.depthUsd - left.depthUsd);
+    sortedPoolTokenVer = vers.token;
+  }
+  rebuildPoolViews();
   const persist = (key: string, value: unknown) => store.writeState(key, value, now());
   const say = (key: string, text: string) => { try { notify(key, text); } catch { /* 通知失败不影响引擎 */ } };
 
@@ -275,6 +310,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     // 沿用旧目录时也按当前白名单过滤，移出的代币立即不再参与。
     pools = allowedPools(pools);
     rebuildCycles();
+    updatePoolStates(states);
     directoryAt = now();
     // 刷新期间白名单变过：这份目录是按旧名单查的，下一轮重查。
     directoryStale = generation !== tokenGeneration;
@@ -404,6 +440,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     states = snapshot;
     prices = tokenPricesUsd(pools, states, USDC);
     usable = new Set(pools.filter(pool => poolDepthUsd(pool, states.get(pool.address), prices) >= settings.minDepthUsd).map(pool => pool.address));
+    rebuildPoolViews();
   }
 
   /** 一轮：有新区块才做事。返回是否处理了新区块。 */
@@ -426,6 +463,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     head = block;
     // 目录可以沿用，但本区块读到状态前，上一块的价格与深度不能继续显示为可用。
     states.clear(); prices.clear(); usable.clear();
+    rebuildPoolViews();
     counters.blocks++;
     lagging = at / 1000 - block.timestamp > MAX_HEAD_LAG_SEC;
     // 未结清的交易不论合约核对是否通过都继续核对：预留的费用不会一直占着。
@@ -455,9 +493,44 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
 
   const views = {
     state(): MevStateView {
-      const at = now(), tokens = tokenMap(), today = store.settledSince(utcDayStart(at)), open = store.openTxs();
+      const at = now();
+      const vers = store.versions();
+      if (vers.token !== sortedPoolTokenVer) rebuildPoolViews();
+      const { map: tokens, rows: tokenRows } = getTokenView(vers.token);
+      const day = utcDayStart(at);
       const amount = (value: bigint | null, address: string): string | null => { const token = tokens.get(address); return value === null ? null : token ? formatUnits(value, token.decimals) : value.toString(); };
       const usd = (value: bigint | null, address: string): number | null => { const token = tokens.get(address), unit = prices.get(address); return value === null || !token || unit === undefined ? null : Number(value) * unit; };
+      if (!cachedTodayView || cachedTodayView.dayStart !== day || cachedTodayView.txVer !== vers.tx || cachedTodayView.oppVer !== vers.opp
+        || cachedTodayView.tokenVer !== vers.token || cachedTodayView.poolStateVer !== poolStateVer || cachedTodayView.budgetEth !== settings.dailyGasBudgetEth) {
+        const today = store.settledSince(day), open = store.openTxs();
+        cachedTodayView = {
+          dayStart: day, txVer: vers.tx, oppVer: vers.opp, tokenVer: vers.token, poolStateVer, budgetEth: settings.dailyGasBudgetEth,
+          value: {
+            gasSpentEth: weiToEth(today.feeWei), reservedEth: weiToEth(reservedWei(open)), budgetEth: settings.dailyGasBudgetEth, success: today.success, reverted: today.reverted,
+            profits: [...today.profits].map(([address, value]) => ({ symbol: tokens.get(address)?.symbol ?? address, amount: amount(value, address), usd: usd(value, address) })),
+            observed: store.opportunityStats(day),
+          },
+        };
+      }
+      if (!cachedOppsView || cachedOppsView.oppVer !== vers.opp || cachedOppsView.tokenVer !== vers.token) {
+        cachedOppsView = {
+          oppVer: vers.opp, tokenVer: vers.token,
+          rows: store.recentOpportunities(60).map(entry => ({
+            id: entry.id, at: entry.at, block: entry.block, path: entry.path, edgeBps: entry.edgeBps, amountIn: amount(entry.amountIn, entry.start), symbol: tokens.get(entry.start)?.symbol ?? '',
+            profit: amount(entry.profit, entry.start), profitUsd: entry.profitUsd, costUsd: entry.costUsd, netUsd: entry.netUsd, outcome: entry.outcome, reason: entry.reason,
+          })),
+        };
+      }
+      if (!cachedTxsView || cachedTxsView.txVer !== vers.tx || cachedTxsView.tokenVer !== vers.token || cachedTxsView.poolStateVer !== poolStateVer) {
+        cachedTxsView = {
+          txVer: vers.tx, tokenVer: vers.token, poolStateVer,
+          rows: store.recentTxs(60).map(tx => ({
+            hash: tx.hash, nonce: tx.nonce, createdAt: tx.createdAt, deadlineBlock: tx.deadlineBlock, status: tx.status, path: tx.path, symbol: tokens.get(tx.start)?.symbol ?? '',
+            expectedProfit: amount(tx.expectedProfit, tx.start), profit: amount(tx.profit, tx.start), profitUsd: usd(tx.profit, tx.start),
+            feeEth: tx.feeWei === null ? null : weiToEth(tx.feeWei), block: tx.block, settledAt: tx.settledAt, error: tx.error,
+          })),
+        };
+      }
       return {
         checkedAt: at, chainId: Number(chainId), executor, owner, operator,
         mode: live ? 'live' : 'observe', liveSession: live ? liveSession : null, liveSince, haltReason, fault, verification,
@@ -465,26 +538,16 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
         lagging, rpcError: lastError, lastOkAt: lastOkAt || null,
         wallet: account ? { eth: weiToEth(account.balance), nonce: account.nonce } : null,
         today: {
-          gasSpentEth: weiToEth(today.feeWei), reservedEth: weiToEth(reservedWei(open)), budgetEth: settings.dailyGasBudgetEth, success: today.success, reverted: today.reverted,
-          profits: [...today.profits].map(([address, value]) => ({ symbol: tokens.get(address)?.symbol ?? address, amount: amount(value, address), usd: usd(value, address) })),
-          observed: store.opportunityStats(utcDayStart(at)),
+          ...cachedTodayView.value,
+          profits: cachedTodayView.value.profits.map(p => ({ ...p })),
+          observed: { ...cachedTodayView.value.observed },
         },
         totals: store.txTotals(), consecutiveReverts, counters, settings,
-        tokens: [...tokens.values()].map(token => ({ ...token, start: START_TOKENS.some(entry => entry.address === token.address), priceUsd: prices.has(token.address) ? prices.get(token.address)! * 10 ** token.decimals : null })),
+        tokens: tokenRows.map(token => ({ ...token })),
         directory: { at: directoryAt || null, error: directoryError, pools: pools.length, usable: usable.size, cycles: cycles.length },
-        pools: pools.map(pool => ({
-          address: pool.address, kind: factoryLabel(pool.factory), token0: tokens.get(pool.token0)?.symbol ?? pool.token0, token1: tokens.get(pool.token1)?.symbol ?? pool.token1,
-          feePpm: pool.feePpm, depthUsd: poolDepthUsd(pool, states.get(pool.address), prices), usable: usable.has(pool.address),
-        })).sort((left, right) => right.depthUsd - left.depthUsd),
-        opportunities: store.recentOpportunities(60).map(entry => ({
-          id: entry.id, at: entry.at, block: entry.block, path: entry.path, edgeBps: entry.edgeBps, amountIn: amount(entry.amountIn, entry.start), symbol: tokens.get(entry.start)?.symbol ?? '',
-          profit: amount(entry.profit, entry.start), profitUsd: entry.profitUsd, costUsd: entry.costUsd, netUsd: entry.netUsd, outcome: entry.outcome, reason: entry.reason,
-        })),
-        transactions: store.recentTxs(60).map(tx => ({
-          hash: tx.hash, nonce: tx.nonce, createdAt: tx.createdAt, deadlineBlock: tx.deadlineBlock, status: tx.status, path: tx.path, symbol: tokens.get(tx.start)?.symbol ?? '',
-          expectedProfit: amount(tx.expectedProfit, tx.start), profit: amount(tx.profit, tx.start), profitUsd: usd(tx.profit, tx.start),
-          feeEth: tx.feeWei === null ? null : weiToEth(tx.feeWei), block: tx.block, settledAt: tx.settledAt, error: tx.error,
-        })),
+        pools: sortedPoolViews.map(pool => ({ ...pool })),
+        opportunities: cachedOppsView.rows.map(entry => ({ ...entry })),
+        transactions: cachedTxsView.rows.map(tx => ({ ...tx })),
       };
     },
     /** 保存整份风控参数。 */
@@ -492,6 +555,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       const next = parseSettings(requireBody(body).settings);
       settings = next;
       persist('settings', next);
+      updatePoolStates(states);
       return { settings };
     },
     /** 开始实盘：重新核对合约，清掉上次的熔断原因与故障记录（页面的确认提示里已把它们给用户看过）。 */

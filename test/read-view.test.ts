@@ -179,6 +179,23 @@ test('相同长度的错误金额和不匹配的完整版本都不会进入缓�
   corruptFull = false;
   assert.equal((await api<{ amount: string }>(otherPage)).amount, '20');
   assert.equal(sent.at(-1), '1');
+
+  // 普通 HTTP 下读请求被中断或返回网络错时，并行预加载不应产生未捕获 rejection。
+  const unhandled: unknown[] = [];
+  const onUnhandled = (err: unknown) => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const controller = new AbortController();
+    t.mock.method(globalThis, 'fetch', async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+    await assert.rejects(api('/api/var-screener', { signal: controller.signal }));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(unhandled.length, 0, '并行预加载 ethers/crypto 不得泄漏未捕获 rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
 
 test('首次进入资产页可在慢同步完成前读取保存的账本与历史', async t => {

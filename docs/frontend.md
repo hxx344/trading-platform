@@ -1002,6 +1002,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - **页面精简（v0.184.1，R2，回滚版本 v0.184.0）**：页头五枚状态胶囊折叠为一枚汇总胶囊（点击展开），KPI 四格各留一个关键数字，筛选区只常显常用条件、其余收进「更多筛选」并显示已设项数，表格由 12 列减为 10 列（次要信息改为悬停提示或进展开明细），口径说明改为可折叠。汇总文案与已设项数由 `web/src/var-screener.ts` 的 `summarizeScreenerHealth`、`advancedFilterCount` 计算并有单测。在 `node scripts/dev-var-screener.ts --port 4735` 上用 `1280×800` 与 `390×844` 复验：1280 宽下 10 列表格不出现横向滚动（表宽 `1008px` 等于容器宽），390 宽下整页宽 `380px` 无横向溢出、表格在自身框内滚动、KPI 为 2×2；展开健康明细、更多筛选与 `ALT1` 历史面板（5 所卡片与曲线）、切换点差档位与回本上限后按钮显示「已设 2 项」、恢复默认均正常；两视口 `0` 个内联 `[style]`、`0` 页面错误。详情见 [var-screener.md](var-screener.md) 第 5 节与 [2026-12-06-var-screener-simplify.md](reviews/2026-12-06-var-screener-simplify.md)。
 
+- **更新后冷启动提速（v0.185.1，R2，回滚版本 v0.185.0）**：`VarScreenerPage.tsx` 通过 `needsFundingStatsImmediately()` 在冷启动尚无主表数据且当前筛选/排序不依赖历史统计时先由 `/api/var-screener` 独占带宽出表，主表到位后再补拉 `/api/var-screener/funding-stats`（依赖历史统计的排序/筛选仍并发拉取）；`web/src/read-view-client.ts` 在无 `crypto.subtle` 的纯 HTTP 环境下发起展示读即并行预加载并缓存 `ethers/crypto` 分块，消除收完首包再串行等 1 次 RTT 的等待。在 `node scripts/dev-var-screener.ts --port 4736`（原始 12 列）与 `--port 4737`（合入 `v0.184.1` 10 列精简版后）上均完成 `1280×800` 与 `390×844` 双视口复验：默认态冷启动确认 `/api/var-screener` 先发、随后 `/api/var-screener/funding-stats` 补全 `ALT1`（`高稳` / `2.2 天`）与 `BTC`（`高稳 / 已反转`），切至 `stabilityDesc` 整页刷新正常加载并排第一；两视口均 `0` 控制台/CSP 报错、`0` 非图表 `[style]`、`0` 整页横向溢出。详情见 [var-screener.md](var-screener.md) 与 [2026-12-06-var-screener-cold-start.md](reviews/2026-12-06-var-screener-cold-start.md)。
+
 ## 原生跨所套利：Variational 接入、Var 筛选跳转与双边详情（v0.151.0 → v0.153.0，v0.153.0 回滚基线 v0.152.1）
 
 - **Var 筛选联动与会话接入（`VarScreenerPage.tsx` / `NativeSpreadPage.tsx` / `MonitorVariationalSession.tsx` / `monitor-variational.ts` / `App.tsx`）**：

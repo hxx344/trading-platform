@@ -1700,3 +1700,230 @@ test('VarScreenerHistory 缓存边界与 Quickselect：精确窗口滑出、时�
   assert.equal(sAfterRecord.samples, 7);
   assert.equal(sAfterRecord.oiMedian24h, 400);
 });
+
+test('SQLite 历史资金费库异步分批恢复：L214 立即生效、stats/record 按需同步补齐、24h 预热与中途故障/关闭安全', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'var-funding-async-hydrate-'));
+  const openedStores: ReturnType<typeof openVarFundingStore>[] = [];
+  t.after(() => {
+    for (const s of openedStores) s.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = bucketFloor(T0);
+  let now = base;
+  const writer = openVarFundingStore({ dir, now: () => now, log: () => {} });
+  openedStores.push(writer);
+  for (let i = 0; i < 20; i++) {
+    now = base + i * FUNDING_HISTORY_STEP_MS;
+    assert.equal(writer.record([
+      {
+        symbol: 'ALT1', venue: 'binance', varAnn: -0.10, extAnn: 0.25,
+        varSpreadBaseBps: 5, varSpread1kBps: 6, varSpread100kBps: 20, extSpreadBps: 1.5, extTakerFeeBps: 5,
+      },
+      {
+        symbol: 'BTC', venue: 'bybit', varAnn: 0.02, extAnn: 0.22,
+        varSpreadBaseBps: 2, varSpread1kBps: 3, varSpread100kBps: 10, extSpreadBps: 1.0, extTakerFeeBps: 5,
+      },
+    ], now), 2);
+  }
+  const lastBucket = now;
+  writer.close();
+
+  // 1) 异步分批恢复：构造期立即可用且不阻塞；L214 在首批前已生效；恢复期间 history() 直查 SQLite；多 tick 后完整加载并预热 24h。
+  let nowCalls = 0;
+  const asyncStore = openVarFundingStore({
+    dir,
+    now: () => { nowCalls++; return now; },
+    log: () => {},
+    asyncHydrate: true,
+    hydrateChunkRows: 7,
+  });
+  openedStores.push(asyncStore);
+  assert.equal(nowCalls, 1, '构造期仅查一次当前时间计算 7 天窗口下界');
+  assert.equal(asyncStore.meta().persisted, true);
+  assert.equal(asyncStore.meta().oldestAt, base);
+  assert.equal(asyncStore.meta().latestAt, lastBucket);
+  assert.equal(asyncStore.meta().bucketCount, 0, '异步恢复不在构造期同步扫描全表');
+  assert.equal(asyncStore.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: 0, extAnn: -0.9,
+    varSpreadBaseBps: 1, varSpread1kBps: 1, varSpread100kBps: 1, extSpreadBps: 1, extTakerFeeBps: 1,
+  }], lastBucket), 0, 'L214 水位在异步恢复完成前即禁止覆写重启前最后桶');
+
+  // 恢复未完成前 history() 仍可直接从 SQLite 读出完整点差/费率明细，不影响后台续跑
+  const midHist = asyncStore.history('ALT1', 'binance', 24, now);
+  assert.equal(midHist.persisted, true);
+  assert.equal(midHist.points.length, 20);
+  assert.equal(midHist.points[0]!.varSpread1kBps, 6);
+  assert.equal(midHist.stats?.grade, 'high');
+
+  const waitFor = async (cond: () => boolean, label: string, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() >= deadline) assert.fail(`等待超时：${label}`);
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+
+  // 让事件循环完成全部 6 批（40 行 / 7 行每批）与 24h 预热
+  await waitFor(() => asyncStore.meta().bucketCount === 20 && nowCalls >= 2, '异步恢复与 24h 预热完成');
+  assert.equal(asyncStore.meta().pairCount, 2);
+  assert.equal(asyncStore.meta().bucketCount, 20);
+  assert.equal(nowCalls, 2, '异步恢复完成后应自动触发一次 24h 统计预热');
+  const hydratedStats = asyncStore.stats('24h', now);
+  assert.equal(hydratedStats.pairs.length, 2);
+  assert.equal(hydratedStats.pairs[0]!.samples, 20);
+  assert.equal(hydratedStats.pairs[0]!.grade, 'high');
+  assert.strictEqual(asyncStore.stats('24h', now), hydratedStats, '命中 24h 预热缓存返回同一只读视图');
+  asyncStore.close();
+
+  // 2) 屏障 1：未恢复完成前同步调用 stats() 必须立即补齐完整历史，绝不返回半截统计。
+  const syncBarrierStats = openVarFundingStore({ dir, now: () => now, log: () => {}, asyncHydrate: true, hydrateChunkRows: 7 });
+  openedStores.push(syncBarrierStats);
+  assert.equal(syncBarrierStats.meta().bucketCount, 0);
+  const immediateStats = syncBarrierStats.stats('24h', now);
+  assert.equal(immediateStats.pairs.length, 2);
+  assert.equal(immediateStats.pairs[0]!.samples, 20);
+  assert.equal(syncBarrierStats.meta().bucketCount, 20);
+  syncBarrierStats.close();
+
+  // 3) 屏障 2：未恢复完成前写入新桶，须先补齐旧桶再追加新桶保持单调完整。
+  const syncBarrierRec = openVarFundingStore({ dir, now: () => now, log: () => {}, asyncHydrate: true, hydrateChunkRows: 7 });
+  openedStores.push(syncBarrierRec);
+  const nextBucket = lastBucket + FUNDING_HISTORY_STEP_MS;
+  now = nextBucket;
+  assert.equal(syncBarrierRec.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: -0.10, extAnn: 0.26,
+    varSpreadBaseBps: 5, varSpread1kBps: 6, varSpread100kBps: 20, extSpreadBps: 1.5, extTakerFeeBps: 5,
+  }], nextBucket), 1);
+  assert.equal(syncBarrierRec.meta().bucketCount, 21);
+  assert.equal(syncBarrierRec.stats('24h', nextBucket).pairs.find(p => p.symbol === 'ALT1')!.samples, 21);
+  syncBarrierRec.close();
+
+  // 4) 行数恰好整除 hydrateChunkRows（当前共 41 行，追加 1 行至 42 行 = 6 × 7）边界无漏重。
+  const evenWriter = openVarFundingStore({ dir, now: () => now, log: () => {} });
+  openedStores.push(evenWriter);
+  const nextBucket2 = nextBucket + FUNDING_HISTORY_STEP_MS;
+  now = nextBucket2;
+  assert.equal(evenWriter.record([{
+    symbol: 'BTC', venue: 'bybit', varAnn: 0.02, extAnn: 0.22,
+    varSpreadBaseBps: 2, varSpread1kBps: 3, varSpread100kBps: 10, extSpreadBps: 1.0, extTakerFeeBps: 5,
+  }], nextBucket2), 1);
+  evenWriter.close();
+
+  let exactNowCalls = 0;
+  const exactMultiple = openVarFundingStore({
+    dir,
+    now: () => { exactNowCalls++; return now; },
+    log: () => {},
+    asyncHydrate: true,
+    hydrateChunkRows: 7,
+  });
+  openedStores.push(exactMultiple);
+  await waitFor(() => exactMultiple.meta().bucketCount === 22 && exactNowCalls >= 2, '整除批次恢复与预热完成');
+  assert.equal(exactMultiple.meta().pairCount, 2);
+  assert.equal(exactMultiple.meta().bucketCount, 22);
+  assert.equal(exactMultiple.stats('24h', now).pairs.find(p => p.symbol === 'ALT1')!.samples, 21);
+  assert.equal(exactMultiple.stats('24h', now).pairs.find(p => p.symbol === 'BTC')!.samples, 21);
+  exactMultiple.close();
+
+  // 5) 全库数据均早于 7 天窗口：不启动无效恢复，oldestAt/latestAt 为 null，但 L214 水位仍拦截旧桶。
+  const farFuture = nextBucket2 + 8 * 24 * 60 * 60_000;
+  let oldNowCalls = 0;
+  const expiredOnly = openVarFundingStore({
+    dir,
+    now: () => { oldNowCalls++; return farFuture; },
+    log: () => {},
+    asyncHydrate: true,
+    hydrateChunkRows: 7,
+  });
+  openedStores.push(expiredOnly);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(oldNowCalls, 1, '全库超 7 天不启动分批恢复与预热');
+  assert.equal(expiredOnly.meta().persisted, true);
+  assert.equal(expiredOnly.meta().pairCount, 0);
+  assert.equal(expiredOnly.meta().bucketCount, 0);
+  assert.equal(expiredOnly.meta().oldestAt, null);
+  assert.equal(expiredOnly.meta().latestAt, null);
+  assert.equal(expiredOnly.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: 0, extAnn: 0.1,
+    varSpreadBaseBps: 1, varSpread1kBps: 1, varSpread100kBps: 1, extSpreadBps: 1, extTakerFeeBps: 1,
+  }], nextBucket2), 0, '全库超 7 天时 L214 仍须拦截旧桶');
+  expiredOnly.close();
+
+  // 6) 提前 close() 不应触发定时回调异常或资源泄漏。
+  const quickClose = openVarFundingStore({ dir, now: () => now, log: () => {}, asyncHydrate: true, hydrateChunkRows: 7 });
+  openedStores.push(quickClose);
+  quickClose.close();
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  // 7) 7 天窗口边界存在非有限行被跳过时，恢复完成后 oldestAt/latestAt 仍收口到实际有效桶。
+  const badRowBucket = base - FUNDING_HISTORY_STEP_MS;
+  const badInsertDb = new DatabaseSync(join(dir, FUNDING_HISTORY_FILE));
+  try {
+    badInsertDb.prepare(`
+      INSERT INTO pair_funding_samples (symbol, venue, bucket_at, var_ann, ext_ann, diff_ann)
+      VALUES ('AAA', 'binance', ?, 9e999, 0.1, 0.1)
+    `).run(badRowBucket);
+  } finally {
+    badInsertDb.close();
+  }
+  let skipNowCalls = 0;
+  const skippedBoundary = openVarFundingStore({
+    dir,
+    now: () => { skipNowCalls++; return now; },
+    log: () => {},
+    asyncHydrate: true,
+    hydrateChunkRows: 7,
+  });
+  openedStores.push(skippedBoundary);
+  await waitFor(() => skipNowCalls >= 2, '含非有限边界行库恢复完成');
+  assert.equal(skippedBoundary.meta().oldestAt, base, '跳过边界非有限行后 oldestAt 应回正为首个有效桶');
+  assert.equal(skippedBoundary.meta().latestAt, nextBucket2);
+  skippedBoundary.close();
+
+  // 8) 异步恢复中途（首批已写入内存前缀后）库损坏：无论由后续批次还是并发 history() 触发，须清空半截前缀并降级为干净内存模式，绝不产出截断统计。
+  const midBroken = openVarFundingStore({ dir, now: () => now, log: () => {}, asyncHydrate: true, hydrateChunkRows: 5 });
+  const midHistBroken = openVarFundingStore({ dir, now: () => now, log: () => {}, asyncHydrate: true, hydrateChunkRows: 5 });
+  openedStores.push(midBroken, midHistBroken);
+  // 紧跟构造后排入同档宏任务，确保首批已落地且仍有后续批次未执行
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(
+    midBroken.meta().bucketCount > 0 && midBroken.meta().bucketCount < 22,
+    `预期 midBroken 已恢复部分前缀而非空或全量，实际 bucketCount=${midBroken.meta().bucketCount}`,
+  );
+  assert.ok(
+    midHistBroken.meta().bucketCount > 0 && midHistBroken.meta().bucketCount < 22,
+    `预期 midHistBroken 已恢复部分前缀而非空或全量，实际 bucketCount=${midHistBroken.meta().bucketCount}`,
+  );
+  const extDb = new DatabaseSync(join(dir, FUNDING_HISTORY_FILE));
+  try { extDb.exec('DROP TABLE pair_funding_samples'); } finally { extDb.close(); }
+  // 路径 A：并发 history() 先撞到损坏库，须立即清空半截内存前缀并返回空明细
+  const brokenHist = midHistBroken.history('ALT1', 'binance', 24, now);
+  assert.equal(brokenHist.persisted, false);
+  assert.equal(brokenHist.points.length, 0);
+  assert.equal(midHistBroken.meta().pairCount, 0, 'history() 中途降级须清空半截标的');
+  assert.equal(midHistBroken.meta().bucketCount, 0, 'history() 中途降级须清空半截桶');
+  assert.equal(midHistBroken.meta().oldestAt, null);
+  assert.equal(midHistBroken.meta().latestAt, null);
+  midHistBroken.close();
+  // 路径 B：后续异步批次撞到损坏库，同样清空半截前缀
+  await waitFor(() => !midBroken.meta().persisted, '后续异步批次触发降级');
+  assert.equal(midBroken.meta().persisted, false);
+  assert.match(midBroken.meta().error ?? '', /降级为内存/);
+  assert.equal(midBroken.meta().pairCount, 0, '中途恢复失败须清空已加载的半截标的');
+  assert.equal(midBroken.meta().bucketCount, 0, '中途恢复失败须清空已加载的半截桶');
+  assert.equal(midBroken.meta().oldestAt, null);
+  assert.equal(midBroken.meta().latestAt, null);
+  assert.equal(midBroken.stats('24h', now).pairs.length, 0);
+  assert.equal(midBroken.history('ALT1', 'binance', 24, now).points.length, 0);
+  // 降级后写入新桶仍可正常记录，且不包含被截断的旧前缀
+  const afterDropBucket = nextBucket2 + FUNDING_HISTORY_STEP_MS;
+  assert.equal(midBroken.record([{
+    symbol: 'ALT1', venue: 'binance', varAnn: -0.05, extAnn: 0.20,
+    varSpreadBaseBps: 5, varSpread1kBps: 6, varSpread100kBps: 20, extSpreadBps: 1.5, extTakerFeeBps: 5,
+  }], afterDropBucket), 1);
+  assert.equal(midBroken.meta().pairCount, 1);
+  assert.equal(midBroken.meta().bucketCount, 1);
+  assert.equal(midBroken.meta().oldestAt, afterDropBucket);
+  assert.equal(midBroken.meta().latestAt, afterDropBucket);
+  midBroken.close();
+});

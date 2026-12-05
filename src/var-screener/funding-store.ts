@@ -74,7 +74,13 @@ export interface VarFundingStoreOptions {
   dir?: string;
   now?: () => number;
   log?: (line: string) => void;
+  /** 为 true 时打开已有库后分批异步恢复最近 7 天内存索引并在完成后预热 24h 缓存，避免重启卡住事件循环。 */
+  asyncHydrate?: boolean;
+  /** 每次流式恢复分批读取的最大行数（默认 15,000，测试可覆写以验证多批让出事件循环）。 */
+  hydrateChunkRows?: number;
 }
+
+const DEFAULT_HYDRATE_CHUNK_ROWS = 15_000;
 
 export interface VarFundingStatsFilter {
   venue?: string;
@@ -284,16 +290,31 @@ export function openVarFundingStore({
   dir,
   now = Date.now,
   log = line => process.stderr.write(`${line}\n`),
+  asyncHydrate = false,
+  hydrateChunkRows,
 }: VarFundingStoreOptions = {}): VarFundingStore {
   const dbPath = dir ? join(dir, FUNDING_HISTORY_FILE) : null;
+  const chunkRows = Math.max(1, Math.floor(hydrateChunkRows ?? DEFAULT_HYDRATE_CHUNK_ROWS));
   let db: DatabaseSync | null = null;
   let insertStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let readPairStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let pruneStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  let hydrateFirstStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  let hydrateNextStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let persisted = false;
   let openFailed = false;
   let dbError: string | null = null;
   let closed = false;
+
+  // 异步分批恢复状态：通过联合主键 (symbol, venue, bucket_at) 键集分页，每次扫描有限行并释放事件循环。
+  let hydrating = false;
+  let hydrateCutoff = 0;
+  let hydrateCursor: [string, string, number] | null = null;
+  let hydrateLastSym = '';
+  let hydrateLastVen = '';
+  let hydrateLastCompact: CompactPoint[] | null = null;
+  let hydrateTimer: ReturnType<typeof setTimeout> | undefined;
+  let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
 
   // 内存 8 天滚动点（当 persisted=true 时只存精简字段，persisted=false 时同步存完整字段供 /history 使用）。
   const compactByPair = new Map<string, CompactPoint[]>();
@@ -374,7 +395,31 @@ export function openVarFundingStore({
     return changed;
   }
 
+  function stopHydrate(): void {
+    if (hydrateTimer !== undefined) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = undefined;
+    }
+    if (prewarmTimer !== undefined) {
+      clearTimeout(prewarmTimer);
+      prewarmTimer = undefined;
+    }
+    hydrating = false;
+    hydrateCursor = null;
+    hydrateLastSym = '';
+    hydrateLastVen = '';
+    hydrateLastCompact = null;
+  }
+
   function dropDb(reason: string, error?: unknown): void {
+    const droppedMidHydrate = hydrating;
+    stopHydrate();
+    if (droppedMidHydrate) {
+      // 异步恢复中途故障时清空已加载的半截前缀，避免 stats()/history() 或后续新桶建立在截断序列之上。
+      compactByPair.clear();
+      fullByPair.clear();
+      bucketCounts.clear();
+    }
     if (db) {
       try { db.close(); } catch { /* ignore */ }
       db = null;
@@ -382,12 +427,158 @@ export function openVarFundingStore({
     insertStmt = null;
     readPairStmt = null;
     pruneStmt = null;
+    hydrateFirstStmt = null;
+    hydrateNextStmt = null;
     persisted = false;
     openFailed = true;
     dbError = reason;
+    recomputeBounds();
     cacheVersion++;
     statsCache.clear();
     log(`Var 历史资金费库降级为内存记录：${error instanceof Error ? error.message : reason}`);
+  }
+
+  function computeWindowStats(window: FundingHistoryWindow, currentNow: number): VarScreenerFundingStatsView {
+    const rule = FUNDING_WINDOW_RULES[window];
+    const refBucketAt = bucketFloor(currentNow);
+    const cached = statsCache.get(window);
+    if (cached && cached.version === cacheVersion && cached.refBucketAt === refBucketAt) {
+      return cached.view;
+    }
+    const cutoff = refBucketAt - rule.ms;
+    const pairs: PairFundingStability[] = [];
+    for (const [key, series] of compactByPair) {
+      if (series.length === 0) continue;
+      const last = series[series.length - 1]!;
+      if (last.at < cutoff) continue;
+      let start = 0;
+      while (start < series.length && series[start]!.at < cutoff) start++;
+      let end = series.length;
+      while (end > start && series[end - 1]!.at > refBucketAt) end--;
+      if (start >= end) continue;
+      const slice = start === 0 && end === series.length ? series : series.slice(start, end);
+      const [symbol, venue] = splitPairId(key);
+      const detail = computeFundingStability(slice, window, symbol, venue);
+      if (detail) pairs.push(toSummary(detail));
+    }
+    pairs.sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : a.venue < b.venue ? -1 : a.venue > b.venue ? 1 : 0));
+
+    const baseView: VarScreenerFundingStatsView = {
+      window,
+      windowHours: rule.hours,
+      generatedAt: latestBucketAt,
+      persisted,
+      stepMinutes: FUNDING_HISTORY_STEP_MINUTES,
+      minSamples: rule.minSamples,
+      minSpanHours: rule.minSpanHours,
+      error: dbError,
+      pairs,
+    };
+    statsCache.set(window, { version: cacheVersion, refBucketAt, view: baseView });
+    return baseView;
+  }
+
+  function hydrateOneChunk(): boolean {
+    if (!hydrating || closed || !db || !hydrateFirstStmt || !hydrateNextStmt) {
+      hydrating = false;
+      return false;
+    }
+    try {
+      const iter = hydrateCursor
+        ? hydrateNextStmt.iterate(hydrateCursor[0], hydrateCursor[1], hydrateCursor[2], hydrateCutoff, chunkRows)
+        : hydrateFirstStmt.iterate(hydrateCutoff, chunkRows);
+      let count = 0;
+      for (const raw of iter) {
+        const row = raw as {
+          symbol: string;
+          venue: string;
+          bucket_at: number;
+          var_ann: number;
+          ext_ann: number;
+          diff_ann: number;
+        };
+        count++;
+        hydrateCursor = [row.symbol, row.venue, row.bucket_at];
+        if (
+          !Number.isFinite(row.bucket_at)
+          || !Number.isFinite(row.var_ann)
+          || !Number.isFinite(row.ext_ann)
+          || !Number.isFinite(row.diff_ann)
+        ) {
+          continue;
+        }
+        if (row.symbol !== hydrateLastSym || row.venue !== hydrateLastVen || !hydrateLastCompact) {
+          hydrateLastSym = row.symbol;
+          hydrateLastVen = row.venue;
+          const key = pairId(hydrateLastSym, hydrateLastVen);
+          let existing = compactByPair.get(key);
+          if (!existing) {
+            existing = [];
+            compactByPair.set(key, existing);
+          }
+          hydrateLastCompact = existing;
+        }
+        const last = hydrateLastCompact[hydrateLastCompact.length - 1];
+        if (last && row.bucket_at <= last.at) continue;
+        hydrateLastCompact.push({
+          at: row.bucket_at,
+          varAnn: row.var_ann,
+          extAnn: row.ext_ann,
+          diffAnn: row.diff_ann,
+        });
+        bucketCounts.set(row.bucket_at, (bucketCounts.get(row.bucket_at) ?? 0) + 1);
+        if (oldestBucketAt === null || row.bucket_at < oldestBucketAt) oldestBucketAt = row.bucket_at;
+        if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
+      }
+      if (count < chunkRows) {
+        hydrating = false;
+        hydrateCursor = null;
+        hydrateLastSym = '';
+        hydrateLastVen = '';
+        hydrateLastCompact = null;
+        fullByPair.clear();
+        recomputeBounds();
+        cacheVersion++;
+        statsCache.clear();
+        return false;
+      }
+      return true;
+    } catch (error) {
+      dropDb('Var 历史资金费恢复失败，已降级为内存记录', error);
+      return false;
+    }
+  }
+
+  function finishHydrateSync(): void {
+    if (hydrateTimer !== undefined) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = undefined;
+    }
+    while (hydrating && !closed) {
+      if (!hydrateOneChunk()) break;
+    }
+  }
+
+  function schedulePrewarm(): void {
+    if (closed || prewarmTimer !== undefined || compactByPair.size === 0) return;
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = undefined;
+      if (closed || hydrating || compactByPair.size === 0) return;
+      computeWindowStats('24h', now());
+    }, 0);
+    prewarmTimer.unref?.();
+  }
+
+  function scheduleHydrate(): void {
+    if (closed || !hydrating || hydrateTimer !== undefined) return;
+    hydrateTimer = setTimeout(() => {
+      hydrateTimer = undefined;
+      if (closed || !hydrating) return;
+      const hasMore = hydrateOneChunk();
+      if (hasMore && !closed) scheduleHydrate();
+      else if (!hydrating && !closed && persisted) schedulePrewarm();
+    }, 0);
+    hydrateTimer.unref?.();
   }
 
   function ensureDb(loadExisting: boolean): boolean {
@@ -419,51 +610,48 @@ export function openVarFundingStore({
         ORDER BY bucket_at ASC
       `);
       pruneStmt = opened.prepare('DELETE FROM pair_funding_samples WHERE bucket_at < ?');
-
-      if (loadExisting && existingMax !== null) {
-        // 内存仅加载最大查询窗口（7 天），磁盘仍保留 8 天以减少重启恢复耗时与堆占用。
-        const cutoff = bucketFloor(Math.max(now(), existingMax)) - FUNDING_WINDOW_RULES['7d'].ms;
-        const rows = opened.prepare(`
-          SELECT symbol, venue, bucket_at, var_ann, ext_ann, diff_ann
-          FROM pair_funding_samples
-          WHERE bucket_at >= ?
-          ORDER BY symbol ASC, venue ASC, bucket_at ASC
-        `).all(cutoff) as {
-          symbol: string;
-          venue: string;
-          bucket_at: number;
-          var_ann: number;
-          ext_ann: number;
-          diff_ann: number;
-        }[];
-        for (const row of rows) {
-          if (!Number.isFinite(row.bucket_at) || !Number.isFinite(row.var_ann) || !Number.isFinite(row.ext_ann) || !Number.isFinite(row.diff_ann)) {
-            continue;
-          }
-          addMemoryPoint(pairId(row.symbol, row.venue), {
-            at: row.bucket_at,
-            varAnn: row.var_ann,
-            extAnn: row.ext_ann,
-            diffAnn: row.diff_ann,
-            varSpreadBaseBps: null,
-            varSpread1kBps: null,
-            varSpread100kBps: null,
-            extSpreadBps: null,
-            extTakerFeeBps: null,
-          }, false);
-        }
-        fullByPair.clear();
-        cacheVersion++;
-      }
+      hydrateFirstStmt = opened.prepare(`
+        SELECT symbol, venue, bucket_at, var_ann, ext_ann, diff_ann
+        FROM pair_funding_samples
+        WHERE +bucket_at >= ?
+        ORDER BY symbol ASC, venue ASC, bucket_at ASC
+        LIMIT ?
+      `);
+      hydrateNextStmt = opened.prepare(`
+        SELECT symbol, venue, bucket_at, var_ann, ext_ann, diff_ann
+        FROM pair_funding_samples
+        WHERE (symbol, venue, bucket_at) > (?, ?, ?) AND +bucket_at >= ?
+        ORDER BY symbol ASC, venue ASC, bucket_at ASC
+        LIMIT ?
+      `);
 
       db = opened;
       persisted = true;
       dbError = null;
       cacheVersion++;
       statsCache.clear();
-      return true;
+
+      if (loadExisting && existingMax !== null) {
+        // 内存仅加载最大查询窗口（7 天），磁盘仍保留 8 天以减少重启恢复耗时与堆占用。
+        const cutoff = bucketFloor(Math.max(now(), existingMax)) - FUNDING_WINDOW_RULES['7d'].ms;
+        const minRow = opened.prepare('SELECT MIN(bucket_at) AS min_bucket FROM pair_funding_samples WHERE bucket_at >= ?').get(cutoff) as { min_bucket: number | null } | undefined;
+        const existingMin = optFinite(minRow?.min_bucket);
+        if (existingMin !== null) {
+          oldestBucketAt = existingMin;
+          latestBucketAt = existingMax;
+          hydrateCutoff = cutoff;
+          hydrateCursor = null;
+          hydrateLastSym = '';
+          hydrateLastVen = '';
+          hydrateLastCompact = null;
+          hydrating = true;
+          if (asyncHydrate) scheduleHydrate();
+          else finishHydrateSync();
+        }
+      }
+      return db !== null;
     } catch (error) {
-      if (opened) {
+      if (opened && db !== opened) {
         try { opened.close(); } catch { /* ignore */ }
       }
       dropDb('Var 历史资金费库不可用，已降级为内存记录', error);
@@ -482,6 +670,7 @@ export function openVarFundingStore({
       const bucketAt = bucketFloor(at);
       if (bootMaxBucketAt !== null && bucketAt <= bootMaxBucketAt) return 0;
       if (runMaxBucketAt !== null && bucketAt < runMaxBucketAt) return 0;
+      if (hydrating) finishHydrateSync();
 
       // 准备本桶待写入的新增 (symbol, venue) 行（同桶已写入的对不再覆写）。
       const seen = new Set<string>();
@@ -523,6 +712,7 @@ export function openVarFundingStore({
         ensureDb(true);
         // 若首次打开时库内意外已有更新的桶（防御性复查 L214），跳过本次写入。
         if (bootMaxBucketAt !== null && bucketAt <= bootMaxBucketAt) return 0;
+        if (hydrating) finishHydrateSync();
       }
 
       let wroteToDb = false;
@@ -600,45 +790,8 @@ export function openVarFundingStore({
     },
 
     stats(window: FundingHistoryWindow, currentNow: number, filter?: VarFundingStatsFilter): VarScreenerFundingStatsView {
-      const rule = FUNDING_WINDOW_RULES[window];
-      const refBucketAt = bucketFloor(currentNow);
-      const cached = statsCache.get(window);
-      let baseView: VarScreenerFundingStatsView;
-      if (cached && cached.version === cacheVersion && cached.refBucketAt === refBucketAt) {
-        baseView = cached.view;
-      } else {
-        const cutoff = refBucketAt - rule.ms;
-        const pairs: PairFundingStability[] = [];
-        for (const [key, series] of compactByPair) {
-          if (series.length === 0) continue;
-          const last = series[series.length - 1]!;
-          if (last.at < cutoff) continue;
-          let start = 0;
-          while (start < series.length && series[start]!.at < cutoff) start++;
-          let end = series.length;
-          while (end > start && series[end - 1]!.at > refBucketAt) end--;
-          if (start >= end) continue;
-          const slice = start === 0 && end === series.length ? series : series.slice(start, end);
-          const [symbol, venue] = splitPairId(key);
-          const detail = computeFundingStability(slice, window, symbol, venue);
-          if (detail) pairs.push(toSummary(detail));
-        }
-        pairs.sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : a.venue < b.venue ? -1 : a.venue > b.venue ? 1 : 0));
-
-        baseView = {
-          window,
-          windowHours: rule.hours,
-          generatedAt: latestBucketAt,
-          persisted,
-          stepMinutes: FUNDING_HISTORY_STEP_MINUTES,
-          minSamples: rule.minSamples,
-          minSpanHours: rule.minSpanHours,
-          error: dbError,
-          pairs,
-        };
-        statsCache.set(window, { version: cacheVersion, refBucketAt, view: baseView });
-      }
-
+      if (hydrating) finishHydrateSync();
+      const baseView = computeWindowStats(window, currentNow);
       const venueFilter = filter?.venue ? filter.venue.trim().toLowerCase() : undefined;
       const sufficientOnly = filter?.sufficientOnly === true;
       if (!venueFilter && !sufficientOnly) return baseView;
@@ -730,6 +883,7 @@ export function openVarFundingStore({
 
     close(): void {
       closed = true;
+      stopHydrate();
       if (db) {
         try { db.close(); } catch { /* ignore */ }
         db = null;
@@ -737,6 +891,8 @@ export function openVarFundingStore({
       insertStmt = null;
       readPairStmt = null;
       pruneStmt = null;
+      hydrateFirstStmt = null;
+      hydrateNextStmt = null;
       statsCache.clear();
     },
   };

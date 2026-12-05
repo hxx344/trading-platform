@@ -20,6 +20,7 @@ import {
   formatUsd,
   fundingGapDirectionText,
   fundingHistoryStatusText,
+  needsFundingStatsImmediately,
   parseVarFundingHistory,
   parseVarFundingStats,
   parseVarScreener,
@@ -633,6 +634,15 @@ test('页面资源保留策略：有效期内切回免重读、超期保留旧�
   assert.equal(expiredSnap!.data, null);
   assert.equal(timers.size, 0, '401 后不排下一次自动重试定时器');
   leave5();
+
+  // 冷启动主表优先策略：默认口径及纯实时排序无需与主表争抢首屏带宽；依赖历史统计的排序/筛选立即并发拉取。
+  assert.equal(needsFundingStatsImmediately(DEFAULT_VAR_SCREENER_FILTERS), false);
+  assert.equal(needsFundingStatsImmediately({ sort: 'fundingGapDesc', paybackBasis: 'current', stabilityFilter: 'all' }), false);
+  assert.equal(needsFundingStatsImmediately({ sort: 'paybackAsc', paybackBasis: 'current', stabilityFilter: 'all' }), false);
+  assert.equal(needsFundingStatsImmediately({ sort: 'stabilityDesc', paybackBasis: 'current', stabilityFilter: 'all' }), true);
+  assert.equal(needsFundingStatsImmediately({ sort: 'histGapDesc', paybackBasis: 'current', stabilityFilter: 'all' }), true);
+  assert.equal(needsFundingStatsImmediately({ sort: 'score', paybackBasis: 'history', stabilityFilter: 'all' }), true);
+  assert.equal(needsFundingStatsImmediately({ sort: 'score', paybackBasis: 'current', stabilityFilter: 'medium_plus' }), true);
 });
 
 test('页头汇总胶囊：按需数据源待机不算异常，必备数据源未就绪时不报正常，warn 点名', () => {

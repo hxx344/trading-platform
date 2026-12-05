@@ -30,6 +30,7 @@ import {
   fundingHistoryStatusText,
   loadVarScreenerFilters,
   marketStatusWsText,
+  needsFundingStatsImmediately,
   parseVarFundingStats,
   parseVarScreener,
   pricesWsText,
@@ -356,6 +357,10 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const [expandedTickers, setExpandedTickers] = useState<Set<string>>(() => new Set());
   const deferredQuery = useDeferredValue(filters.query);
 
+  const { data, status, error, receivedAt, cached, refresh } = live;
+  const hasData = data !== null;
+  const statsEnabled = hasData || needsFundingStatsImmediately(filters);
+
   const statsLive = useLiveResource<VarScreenerFundingStatsView>(
     `${VAR_SCREENER_FUNDING_STATS_PATH}?window=${filters.historyWindow}`,
     {
@@ -363,6 +368,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
       timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
       parse: parseVarFundingStats,
       retain: varFundingStatsRetention,
+      enabled: statsEnabled,
       onExpired,
     },
   );
@@ -394,8 +400,6 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     setExpandedTickers(new Set());
   };
 
-  const { data, status, error, receivedAt, cached, refresh } = live;
-  const hasData = data !== null;
   const serverNow = data?.rest.at ?? receivedAt ?? Date.now();
   const effectiveFilters = useMemo(
     () => ({ ...filters, query: deferredQuery }),

@@ -163,7 +163,7 @@ export function createVarScreenerFeed({
   externalFundingFallback = true,
 }: VarScreenerOptions = {}, cooldown?: { until: number; save(deadline: number): void }): VarScreenerFeed {
   const stopped = new AbortController();
-  const fundingStore = openVarFundingStore({ dir, now, log });
+  const fundingStore = openVarFundingStore({ dir, now, log, asyncHydrate: true });
   let snapshot: VarStatsSnapshot | null = null;
   let listingExtKeys: (string | null)[] = [];
   let quotesBySymbol = new Map<string, VarListingQuotes>();

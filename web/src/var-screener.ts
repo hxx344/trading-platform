@@ -136,6 +136,16 @@ export const varFundingStatsRetention: DisplayRetention<VarScreenerFundingStatsV
   },
 };
 
+/** 当前筛选或排序是否依赖历史资金费统计才能产出首屏主表；否则冷启动优先让主表独占带宽。 */
+export function needsFundingStatsImmediately(
+  filters: Pick<VarScreenerFilters, 'sort' | 'paybackBasis' | 'stabilityFilter'>,
+): boolean {
+  return filters.sort === 'stabilityDesc'
+    || filters.sort === 'histGapDesc'
+    || filters.paybackBasis === 'history'
+    || filters.stabilityFilter !== 'all';
+}
+
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const reqNum = (v: unknown): number => {

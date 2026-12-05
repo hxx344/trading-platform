@@ -2,12 +2,26 @@ import { READ_BASE, READ_VERSION, ReadViewCache, readVersion, restoreView, versi
 
 const views = new ReadViewCache();
 const pending = new Map<string, { readers: number; latest: number; revision: number }>();
+let fallbackSha256: Promise<(data: Uint8Array) => string> | null = null;
+
+function loadFallbackSha256(): Promise<(data: Uint8Array) => string> {
+  if (!fallbackSha256) {
+    fallbackSha256 = import('ethers/crypto').then(
+      mod => mod.sha256,
+      error => {
+        fallbackSha256 = null;
+        throw error;
+      },
+    );
+  }
+  return fallbackSha256;
+}
 
 async function contentVersion(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   // Plain HTTP on a LAN has no SubtleCrypto. Use the existing SHA-256 implementation there.
   if (!globalThis.crypto?.subtle) {
-    const { sha256 } = await import('ethers/crypto');
+    const sha256 = await loadFallbackSha256();
     return readVersion(sha256(bytes).slice(2), text.length);
   }
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
@@ -63,6 +77,10 @@ async function decodeView<T>(response: Response, base: ReadView | undefined, ver
 
 /** A saved body can only be used after the server has answered this particular read. */
 export async function readDisplayView<T>(key: string, request: (known: string) => Promise<Response>, signal: AbortSignal): Promise<T> {
+  if (!globalThis.crypto?.subtle) {
+    // Overlap the fallback SHA-256 chunk download with the initial HTTP read on plain HTTP hosts.
+    void loadFallbackSha256().catch(() => {});
+  }
   const group = pending.get(key) ?? { readers: 0, latest: 0, revision: 0 };
   pending.set(key, group);
   group.readers++;

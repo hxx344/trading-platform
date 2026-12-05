@@ -6,6 +6,12 @@ export const HISTORY_WINDOW_MS = 24 * 3_600_000;
 export const HISTORY_STEP_MS = 60_000;
 export const MAX_HISTORY_SAMPLES = 1440;
 
+interface CachedHistoryStats {
+  minCutoffExclusive: number;
+  maxCutoffInclusive: number;
+  stats: VarScreenerHistoryStats;
+}
+
 interface Series {
   times: number[];
   oi: number[];
@@ -13,21 +19,78 @@ interface Series {
   spread1k: number[];
   spread100k: number[];
   lastAt: number;
+  cached: CachedHistoryStats | null;
 }
+
+const SCRATCH = new Float64Array(MAX_HISTORY_SAMPLES);
 
 const orNaN = (value: number | null): number => (value !== null && Number.isFinite(value) ? value : Number.NaN);
 
-function medianFromWindow(times: readonly number[], values: readonly number[], cutoff: number): number | null {
-  const valid: number[] = [];
-  for (let i = 0; i < times.length; i++) {
-    if (times[i]! < cutoff) continue;
-    const v = values[i]!;
-    if (Number.isFinite(v)) valid.push(v);
+function firstIndexAtOrAfter(times: readonly number[], cutoff: number): number {
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (times[mid]! < cutoff) lo = mid + 1;
+    else hi = mid;
   }
-  if (valid.length === 0) return null;
-  valid.sort((a, b) => a - b);
-  const mid = valid.length >> 1;
-  return valid.length % 2 === 1 ? valid[mid]! : (valid[mid - 1]! + valid[mid]!) / 2;
+  return lo;
+}
+
+/** 迭代三路 Quickselect（中位取三枢轴）：在 O(n) 均摊时间内就地求出第 k 阶统计量，并保证 [0..k-1] <= arr[k]。 */
+function nthElement(arr: Float64Array, n: number, k: number): number {
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const a = arr[lo]!;
+    const b = arr[mid]!;
+    const c = arr[hi]!;
+    const pivot = a < b ? (b < c ? b : a < c ? c : a) : (a < c ? a : b < c ? c : b);
+    let lt = lo;
+    let i = lo;
+    let gt = hi;
+    while (i <= gt) {
+      const v = arr[i]!;
+      if (v < pivot) {
+        arr[i] = arr[lt]!;
+        arr[lt] = v;
+        lt++;
+        i++;
+      } else if (v > pivot) {
+        arr[i] = arr[gt]!;
+        arr[gt] = v;
+        gt--;
+      } else {
+        i++;
+      }
+    }
+    if (k < lt) hi = lt - 1;
+    else if (k > gt) lo = gt + 1;
+    else return arr[k]!;
+  }
+  return arr[k]!;
+}
+
+function medianFromSlice(values: readonly number[], startIdx: number): number | null {
+  const len = values.length;
+  const span = len - startIdx;
+  if (span <= 0) return null;
+  const buf = span <= SCRATCH.length ? SCRATCH : new Float64Array(span);
+  let count = 0;
+  for (let i = startIdx; i < len; i++) {
+    const v = values[i]!;
+    if (Number.isFinite(v)) buf[count++] = v;
+  }
+  if (count === 0) return null;
+  const mid = count >> 1;
+  const upper = nthElement(buf, count, mid);
+  if (count % 2 === 1) return upper;
+  let lower = buf[0]!;
+  for (let i = 1; i < mid; i++) {
+    if (buf[i]! > lower) lower = buf[i]!;
+  }
+  return (lower + upper) / 2;
 }
 
 function pruneSeries(series: Series, cutoff: number): void {
@@ -39,6 +102,7 @@ function pruneSeries(series: Series, cutoff: number): void {
   series.spreadBase.splice(0, drop);
   series.spread1k.splice(0, drop);
   series.spread100k.splice(0, drop);
+  series.cached = null;
 }
 
 export class VarScreenerHistory {
@@ -54,11 +118,12 @@ export class VarScreenerHistory {
     for (const item of listings) {
       let series = this.byTicker.get(item.ticker);
       if (!series) {
-        series = { times: [], oi: [], spreadBase: [], spread1k: [], spread100k: [], lastAt: -Infinity };
+        series = { times: [], oi: [], spreadBase: [], spread1k: [], spread100k: [], lastAt: -Infinity, cached: null };
         this.byTicker.set(item.ticker, series);
       }
       if (at - series.lastAt < HISTORY_STEP_MS) continue;
       series.lastAt = at;
+      series.cached = null;
       series.times.push(at);
       series.oi.push(orNaN(item.totalOiUsd));
       series.spreadBase.push(orNaN(item.spreadBaseBps));
@@ -100,17 +165,25 @@ export class VarScreenerHistory {
       };
     }
     const cutoff = now - HISTORY_WINDOW_MS;
-    let samples = 0;
-    for (let i = 0; i < series.times.length; i++) {
-      if (series.times[i]! >= cutoff) samples++;
+    const cached = series.cached;
+    if (cached && cutoff > cached.minCutoffExclusive && cutoff <= cached.maxCutoffInclusive) {
+      return { ...cached.stats };
     }
-    return {
-      samples,
-      oiMedian24h: medianFromWindow(series.times, series.oi, cutoff),
-      spreadBaseMedian24h: medianFromWindow(series.times, series.spreadBase, cutoff),
-      spread1kMedian24h: medianFromWindow(series.times, series.spread1k, cutoff),
-      spread100kMedian24h: medianFromWindow(series.times, series.spread100k, cutoff),
+    const len = series.times.length;
+    const startIdx = firstIndexAtOrAfter(series.times, cutoff);
+    const stats: VarScreenerHistoryStats = {
+      samples: len - startIdx,
+      oiMedian24h: medianFromSlice(series.oi, startIdx),
+      spreadBaseMedian24h: medianFromSlice(series.spreadBase, startIdx),
+      spread1kMedian24h: medianFromSlice(series.spread1k, startIdx),
+      spread100kMedian24h: medianFromSlice(series.spread100k, startIdx),
     };
+    series.cached = {
+      minCutoffExclusive: startIdx > 0 ? series.times[startIdx - 1]! : -Infinity,
+      maxCutoffInclusive: startIdx < len ? series.times[startIdx]! : Infinity,
+      stats,
+    };
+    return { ...stats };
   }
 
   summary(now: number): { windowHours: number; totalSnapshots: number; oldestAt: number | null } {

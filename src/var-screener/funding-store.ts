@@ -118,7 +118,7 @@ export function bucketFloor(at: number): number {
   return Math.floor(at / FUNDING_HISTORY_STEP_MS) * FUNDING_HISTORY_STEP_MS;
 }
 
-function quantile(sorted: readonly number[], q: number): number {
+function quantile(sorted: ArrayLike<number>, q: number): number {
   const n = sorted.length;
   if (n === 1) return sorted[0]!;
   const pos = (n - 1) * q;
@@ -144,7 +144,7 @@ export function computeFundingStability(
   let sumDiff = 0;
   let minDiff = Infinity;
   let maxDiff = -Infinity;
-  const diffs: number[] = new Array(n);
+  const diffs = new Float64Array(n);
   let lastSign: 1 | -1 | 0 = 0;
   let flips = 0;
 
@@ -180,7 +180,7 @@ export function computeFundingStability(
     stdDiff = round6(Math.sqrt(sq / (n - 1)));
   }
 
-  diffs.sort((a, b) => a - b);
+  diffs.sort();
   const medianDiff = round6(quantile(diffs, 0.5));
   const iqrDiff = n >= 4 ? round6(quantile(diffs, 0.75) - quantile(diffs, 0.25)) : null;
 
@@ -623,7 +623,7 @@ export function openVarFundingStore({
           const detail = computeFundingStability(slice, window, symbol, venue);
           if (detail) pairs.push(toSummary(detail));
         }
-        pairs.sort((a, b) => a.symbol.localeCompare(b.symbol) || a.venue.localeCompare(b.venue));
+        pairs.sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : a.venue < b.venue ? -1 : a.venue > b.venue ? 1 : 0));
 
         baseView = {
           window,

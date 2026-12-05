@@ -1,7 +1,8 @@
-import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { AssetCategory, ContractType } from '../../src/var-screener/model.ts';
 import { ApiError, api } from './api.ts';
 import { clock } from './labels.ts';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
@@ -36,6 +37,8 @@ import {
   saveVarScreenerFilters,
   selectWatchSymbols,
   stabilityGradeLabel,
+  varFundingStatsRetention,
+  varScreenerRetention,
   venueLabel,
   venueShortLabel,
   type ExternalExecMode,
@@ -47,10 +50,12 @@ import {
   type StabilityFilter,
   type VarScreenerFilters,
   type VarScreenerFundingStatsView,
+  type VarScreenerRow,
   type VarScreenerView,
 } from './var-screener.ts';
-import { VarScreenerHistoryPanel } from './VarScreenerHistoryPanel.tsx';
 import { varScreenerNativeHref } from './native-spread-form.ts';
+
+const VarScreenerHistoryPanel = lazy(() => import('./VarScreenerHistoryPanel.tsx').then(m => ({ default: m.VarScreenerHistoryPanel })));
 
 // Var 标的筛选页（#/var-screener，docs/var-screener.md）：
 // 展示全量 Variational 标的的 OI、三档点差与开休市状态，按「低 OI + 低点差」双低口径筛选并订阅前 20 个候选的 WS 实时标记价。
@@ -105,11 +110,205 @@ function ageLabel(at: number | null, now: number): string {
   return min < 60 ? `${min}m 前` : `${Math.round(min / 60)}h 前`;
 }
 
+const VarScreenerTableRow = memo(function VarScreenerTableRow({
+  row,
+  rank,
+  serverNow,
+  paybackBasis,
+  hasNativeSpread,
+  isExpanded,
+  expandedFilters,
+  expandedStatsUnsupported,
+  onToggleExpand,
+}: {
+  row: VarScreenerRow;
+  rank: number;
+  serverNow: number;
+  paybackBasis: PaybackBasis;
+  hasNativeSpread: boolean;
+  isExpanded: boolean;
+  expandedFilters: VarScreenerFilters | null;
+  expandedStatsUnsupported: boolean;
+  onToggleExpand: (ticker: string) => void;
+}) {
+  const { item, visibleExternalFunding, bestFundingGap, focusStability, focusPayback, focusVenue, directionFlipped } = row;
+  const liveState = item.livePrice.state;
+  const priceShown = liveState === 'live' && item.livePrice.markPrice !== null
+    ? item.livePrice.markPrice
+    : item.markPrice;
+  const tierSub = `B ${formatBps(item.spreadBaseBps)} · 1k ${formatBps(item.spread1kBps)} · 100k ${formatBps(item.spread100kBps)}`;
+  const top4 = visibleExternalFunding.slice(0, 4);
+  const extraCount = visibleExternalFunding.length - top4.length;
+  const nativeHref = hasNativeSpread ? varScreenerNativeHref(item) : null;
+  return <Fragment>
+    <tr data-ticker={item.ticker}>
+      <td className="num">{rank}</td>
+      <td>
+        <div className="var-screener-sym">
+          <span className={`var-status-dot ${item.marketStatus}`} title={item.marketStatus === 'open' ? '开市中' : item.marketStatus === 'closed' ? '休市中' : '状态未知'} />
+          <strong>{item.symbol}</strong>
+          <span className="var-badge">{CATEGORY_LABELS[item.category]}</span>
+          {item.contractType === 'swap' ? <span className="var-badge swap">{CONTRACT_LABELS.swap}</span> : null}
+          {item.marketStatus === 'closed' ? <span className="var-badge closed">休市</span> : null}
+          {row.staleQuote ? <span className="var-badge stale">报价较旧</span> : null}
+          {nativeHref ? <a className="var-native-jump" href={nativeHref} title={`跳转原生跨所详情与交易：${item.symbol}`}>跨所</a> : null}
+        </div>
+        <small className="var-screener-sub">{item.name || item.ticker}</small>
+      </td>
+      <td className="num">
+        <strong className={row.score !== null && row.score >= 80 ? 'ok' : ''}>{row.score ?? '—'}</strong>
+        <small className="var-screener-sub">
+          {row.oiPercentile !== null && row.spreadPercentile !== null
+            ? `OI P${Math.round(row.oiPercentile)} · 差 P${Math.round(row.spreadPercentile)}`
+            : '—'}
+        </small>
+      </td>
+      <td className="num">
+        <strong>{formatUsd(row.oi)}</strong>
+        <small className="var-screener-sub">{formatUsd(item.longOiUsd)} / {formatUsd(item.shortOiUsd)}</small>
+      </td>
+      <td className="num">
+        <strong>{formatBps(row.spread)}</strong>
+        <small className="var-screener-sub">{tierSub}</small>
+      </td>
+      <td className="num">
+        <span>{formatBps(row.spreadMedian24h)}</span>
+        <small className="var-screener-sub">{item.historySamples} 样本</small>
+      </td>
+      <td className="num">
+        <div className="var-screener-price">
+          {liveState === 'live' ? <span className="var-live-tag">WS</span> : null}
+          {liveState === 'pending' ? <span className="var-live-tag pending">订阅中</span> : null}
+          {liveState === 'unsupported' ? <span className="var-live-tag warn">不支持</span> : null}
+          <strong>{formatPrice(priceShown)}</strong>
+        </div>
+        <small className="var-screener-sub">
+          {liveState === 'live'
+            ? `漂移 ${item.livePrice.driftBps !== null ? `${item.livePrice.driftBps >= 0 ? '+' : ''}${item.livePrice.driftBps.toFixed(1)} bp` : '—'} · ${item.livePrice.receivedAt !== null ? clock(item.livePrice.receivedAt) : '—'}`
+            : `报价 ${ageLabel(item.quoteUpdatedAt, serverNow)}`}
+        </small>
+      </td>
+      <td className="num">{formatUsd(item.volume24hUsd)}</td>
+      <td className="num">
+        <strong className={item.fundingAnnualized !== null ? (item.fundingAnnualized > 0 ? 'ok' : item.fundingAnnualized < 0 ? 'err' : '') : ''}>
+          {formatFunding(item.fundingAnnualized)}
+        </strong>
+        <small className="var-screener-sub">
+          {item.fundingIntervalS !== null ? `${Math.round((item.fundingIntervalS / 3600) * 100) / 100}h 周期` : '—'}
+        </small>
+      </td>
+      <td className="var-ext-cell">
+        {visibleExternalFunding.length === 0 ? (
+          <span className="muted">—</span>
+        ) : (
+          <div className="var-ext-wrap">
+            <div className="var-ext-head">
+              {bestFundingGap ? (
+                <span
+                  className={`var-ext-gap${bestFundingGap.absGapAnnualized >= 0.15 ? ' high' : ''}`}
+                  title={`Var ${formatFunding(bestFundingGap.varAnnualized)} 对 ${venueLabel(bestFundingGap.venue)}（${bestFundingGap.symbol}）${formatFunding(bestFundingGap.extAnnualized)}`}
+                >
+                  差 {formatFundingGap(bestFundingGap.absGapAnnualized)} · {fundingGapDirectionText(bestFundingGap.direction, bestFundingGap.venue, true)}
+                </span>
+              ) : (
+                <span className="muted">共 {visibleExternalFunding.length} 所</span>
+              )}
+              <button
+                type="button"
+                className="var-ext-toggle"
+                aria-expanded={isExpanded}
+                aria-label={isExpanded ? `收起 ${item.symbol} 他所资金费明细与曲线` : `展开 ${item.symbol} 他所资金费明细与曲线`}
+                onClick={() => onToggleExpand(item.ticker)}
+              >
+                {isExpanded ? '收起' : `曲线/明细(${visibleExternalFunding.length})`}
+              </button>
+            </div>
+            <div className="var-ext-chips">
+              {top4.map(ext => (
+                <span
+                  key={ext.venue}
+                  className={`var-ext-chip${ext.annualized > 0 ? ' pos' : ext.annualized < 0 ? ' neg' : ''}`}
+                  title={`${venueLabel(ext.venue)} ${ext.symbol}：年化 ${formatFunding(ext.annualized)}（单期 ${formatIntervalRate(ext.rate, ext.intervalHours)}）`}
+                >
+                  {venueShortLabel(ext.venue)} {formatFunding(ext.annualized)}
+                </span>
+              ))}
+              {extraCount > 0 && !isExpanded ? (
+                <button
+                  type="button"
+                  className="var-ext-chip more"
+                  onClick={() => onToggleExpand(item.ticker)}
+                >
+                  +{extraCount}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )}
+      </td>
+      <td className="var-stab-cell">
+        {!focusStability ? (
+          <span className="muted">—</span>
+        ) : (
+          <div className="var-stab-wrap">
+            <div className="var-stab-head">
+              <span className={`var-stab-badge ${focusStability.grade}`}>{stabilityGradeLabel(focusStability.grade)}</span>
+              {directionFlipped ? <span className="var-stab-badge flipped">已反转</span> : null}
+              {focusVenue ? <span className="var-stab-venue">{venueShortLabel(focusVenue)}</span> : null}
+            </div>
+            <small className="var-screener-sub">
+              {focusStability.sufficient
+                ? `均差 ${formatFunding(focusStability.meanDiff)} · 同向 ${focusStability.sameDirPct !== null ? `${focusStability.sameDirPct.toFixed(0)}%` : '—'} · 翻${focusStability.flips}`
+                : `${focusStability.samples}点 / ${focusStability.spanHours.toFixed(1)}h`}
+            </small>
+          </div>
+        )}
+      </td>
+      <td className="num var-payback-cell">
+        {!focusPayback ? (
+          <span className="muted">—</span>
+        ) : (
+          <>
+            <strong className={focusPayback.days !== null && Number.isFinite(focusPayback.days) && focusPayback.days <= 3 ? 'ok' : ''}>
+              {formatPayback(focusPayback, paybackBasis)}
+            </strong>
+            <small className="var-screener-sub">
+              成本 {formatBps(focusPayback.totalCostBps)}
+              {focusPayback.missingNote ? ` · ${focusPayback.missingNote}` : focusVenue ? ` · ${venueShortLabel(focusVenue)}` : ''}
+            </small>
+          </>
+        )}
+      </td>
+    </tr>
+    {isExpanded && expandedFilters && visibleExternalFunding.length > 0 ? (
+      <tr className="var-ext-detail-row" data-var-ext-detail={item.ticker}>
+        <td colSpan={12}>
+          <LazyBoundary key={item.ticker} what={`${item.symbol} 历史曲线`} className="var-hist-empty err">
+            <Suspense fallback={<p className="var-hist-empty">正在加载历史曲线组件…</p>}>
+              <VarScreenerHistoryPanel
+                item={item}
+                visibleExternalFunding={visibleExternalFunding}
+                filters={expandedFilters}
+                stabilityByVenue={row.stabilityByVenue}
+                paybackByVenue={row.paybackByVenue}
+                defaultVenue={focusVenue}
+                hasNativeSpread={hasNativeSpread}
+                statsUnsupported={expandedStatsUnsupported}
+              />
+            </Suspense>
+          </LazyBoundary>
+        </td>
+      </tr>
+    ) : null}
+  </Fragment>;
+});
+
 export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNativeSpread?: boolean; onExpired: () => void }) {
   const live = useLiveResource<VarScreenerView>(VAR_SCREENER_PATH, {
     intervalMs: VAR_SCREENER_REFRESH_MS,
     timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
     parse: parseVarScreener,
+    retain: varScreenerRetention,
     onExpired,
   });
 
@@ -124,20 +323,21 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
       intervalMs: VAR_SCREENER_FUNDING_STATS_REFRESH_MS,
       timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
       parse: parseVarFundingStats,
+      retain: varFundingStatsRetention,
       onExpired,
     },
   );
   const statsUnsupported = statsLive.error instanceof ApiError && statsLive.error.status === 501;
   const fundingStatsData = resolveActiveFundingStats(statsLive.data, filters.historyWindow, statsUnsupported);
 
-  const toggleExpand = (ticker: string) => {
+  const toggleExpand = useCallback((ticker: string) => {
     setExpandedTickers(prev => {
       const next = new Set(prev);
       if (next.has(ticker)) next.delete(ticker);
       else next.add(ticker);
       return next;
     });
-  };
+  }, []);
 
   const updateFilters = (patch: Partial<VarScreenerFilters>) => {
     setFilters(prev => {
@@ -155,7 +355,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     setExpandedTickers(new Set());
   };
 
-  const { data, status, error, receivedAt, refresh } = live;
+  const { data, status, error, receivedAt, cached, refresh } = live;
   const hasData = data !== null;
   const serverNow = data?.rest.at ?? receivedAt ?? Date.now();
   const effectiveFilters = useMemo(
@@ -214,7 +414,10 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const failedExtVenues = data?.externalFunding.source === 'public_rest'
     ? data.externalFunding.venues.filter(v => v.error !== null)
     : [];
-  const restStale = data?.rest.stale === true;
+  const syncingCached = cached === true && status !== 'ready';
+  const showCachedSyncBanner = syncingCached && (receivedAt === null || Date.now() - receivedAt > VAR_SCREENER_REFRESH_MS * 2);
+  const localRestStale = data !== null && receivedAt !== null && Date.now() - receivedAt > data.rest.staleAfterMs;
+  const restStale = data?.rest.stale === true || localRestStale || status === 'offline' || error !== null;
   const visibleRows = result ? (showAll ? result.rows : result.rows.slice(0, PAGE_LIMIT)) : [];
 
   const toggleSortHeader = (col: SortMode) => {
@@ -230,7 +433,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
         </p>
       </div>
       <div className="var-screener-statuses">
-        {data?.rest.at ? <span className={`connection ${restStale || data.rest.error ? 'amber' : 'mint'}`} data-var-rest>
+        {data?.rest.at ? <span className={`connection ${restStale || syncingCached || data.rest.error ? 'amber' : 'mint'}`} data-var-rest>
           <i />统计更新 {clock(data.rest.at)}
         </span> : null}
         {statusInfo ? <span className={`connection ${statusInfo.tone === 'ok' ? 'mint' : statusInfo.tone === 'warn' ? 'amber' : ''}`} data-var-status-ws>
@@ -250,6 +453,11 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     </div>
 
     {error && data ? <p className="panel-note err">页面拉取失败：{error.message}（停留在 {clock(receivedAt)}）</p> : null}
+    {!error && data && status === 'offline' ? (
+      <p className="panel-note err">网络离线（当前展示 {clock(receivedAt)} 快照）</p>
+    ) : showCachedSyncBanner && !error && data ? (
+      <p className="panel-note">正在后台同步最新快照（当前展示 {clock(receivedAt)} 缓存）…</p>
+    ) : null}
     {data?.rest.error ? <p className="panel-note err">统计源异常：{data.rest.error}{data.rest.at ? '（保留上一轮数据）' : ''}</p> : null}
     {statsUnsupported ? <p className="panel-note">当前行情服务版本暂不支持历史资金费统计，主筛选与即时回本估算仍可正常使用。</p> : null}
     {data?.fundingHistory?.error ? <p className="panel-note err">历史资金费库提示：{data.fundingHistory.error}</p> : null}
@@ -672,173 +880,19 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
             </thead>
             <tbody>
               {visibleRows.map((row, idx) => {
-                const { item, visibleExternalFunding, bestFundingGap, focusStability, focusPayback, focusVenue, directionFlipped } = row;
-                const liveState = item.livePrice.state;
-                const priceShown = liveState === 'live' && item.livePrice.markPrice !== null
-                  ? item.livePrice.markPrice
-                  : item.markPrice;
-                const tierSub = `B ${formatBps(item.spreadBaseBps)} · 1k ${formatBps(item.spread1kBps)} · 100k ${formatBps(item.spread100kBps)}`;
-                const isExpanded = expandedTickers.has(item.ticker);
-                const top4 = visibleExternalFunding.slice(0, 4);
-                const extraCount = visibleExternalFunding.length - top4.length;
-                const nativeHref = hasNativeSpread ? varScreenerNativeHref(item) : null;
-                return <Fragment key={item.ticker}>
-                  <tr data-ticker={item.ticker}>
-                    <td className="num">{idx + 1}</td>
-                    <td>
-                      <div className="var-screener-sym">
-                        <span className={`var-status-dot ${item.marketStatus}`} title={item.marketStatus === 'open' ? '开市中' : item.marketStatus === 'closed' ? '休市中' : '状态未知'} />
-                        <strong>{item.symbol}</strong>
-                        <span className="var-badge">{CATEGORY_LABELS[item.category]}</span>
-                        {item.contractType === 'swap' ? <span className="var-badge swap">{CONTRACT_LABELS.swap}</span> : null}
-                        {item.marketStatus === 'closed' ? <span className="var-badge closed">休市</span> : null}
-                        {row.staleQuote ? <span className="var-badge stale">报价较旧</span> : null}
-                        {nativeHref ? <a className="var-native-jump" href={nativeHref} title={`跳转原生跨所详情与交易：${item.symbol}`}>跨所</a> : null}
-                      </div>
-                      <small className="var-screener-sub">{item.name || item.ticker}</small>
-                    </td>
-                    <td className="num">
-                      <strong className={row.score !== null && row.score >= 80 ? 'ok' : ''}>{row.score ?? '—'}</strong>
-                      <small className="var-screener-sub">
-                        {row.oiPercentile !== null && row.spreadPercentile !== null
-                          ? `OI P${Math.round(row.oiPercentile)} · 差 P${Math.round(row.spreadPercentile)}`
-                          : '—'}
-                      </small>
-                    </td>
-                    <td className="num">
-                      <strong>{formatUsd(row.oi)}</strong>
-                      <small className="var-screener-sub">{formatUsd(item.longOiUsd)} / {formatUsd(item.shortOiUsd)}</small>
-                    </td>
-                    <td className="num">
-                      <strong>{formatBps(row.spread)}</strong>
-                      <small className="var-screener-sub">{tierSub}</small>
-                    </td>
-                    <td className="num">
-                      <span>{formatBps(row.spreadMedian24h)}</span>
-                      <small className="var-screener-sub">{item.historySamples} 样本</small>
-                    </td>
-                    <td className="num">
-                      <div className="var-screener-price">
-                        {liveState === 'live' ? <span className="var-live-tag">WS</span> : null}
-                        {liveState === 'pending' ? <span className="var-live-tag pending">订阅中</span> : null}
-                        {liveState === 'unsupported' ? <span className="var-live-tag warn">不支持</span> : null}
-                        <strong>{formatPrice(priceShown)}</strong>
-                      </div>
-                      <small className="var-screener-sub">
-                        {liveState === 'live'
-                          ? `漂移 ${item.livePrice.driftBps !== null ? `${item.livePrice.driftBps >= 0 ? '+' : ''}${item.livePrice.driftBps.toFixed(1)} bp` : '—'} · ${item.livePrice.receivedAt !== null ? clock(item.livePrice.receivedAt) : '—'}`
-                          : `报价 ${ageLabel(item.quoteUpdatedAt, serverNow)}`}
-                      </small>
-                    </td>
-                    <td className="num">{formatUsd(item.volume24hUsd)}</td>
-                    <td className="num">
-                      <strong className={item.fundingAnnualized !== null ? (item.fundingAnnualized > 0 ? 'ok' : item.fundingAnnualized < 0 ? 'err' : '') : ''}>
-                        {formatFunding(item.fundingAnnualized)}
-                      </strong>
-                      <small className="var-screener-sub">
-                        {item.fundingIntervalS !== null ? `${Math.round((item.fundingIntervalS / 3600) * 100) / 100}h 周期` : '—'}
-                      </small>
-                    </td>
-                    <td className="var-ext-cell">
-                      {visibleExternalFunding.length === 0 ? (
-                        <span className="muted">—</span>
-                      ) : (
-                        <div className="var-ext-wrap">
-                          <div className="var-ext-head">
-                            {bestFundingGap ? (
-                              <span
-                                className={`var-ext-gap${bestFundingGap.absGapAnnualized >= 0.15 ? ' high' : ''}`}
-                                title={`Var ${formatFunding(bestFundingGap.varAnnualized)} 对 ${venueLabel(bestFundingGap.venue)}（${bestFundingGap.symbol}）${formatFunding(bestFundingGap.extAnnualized)}`}
-                              >
-                                差 {formatFundingGap(bestFundingGap.absGapAnnualized)} · {fundingGapDirectionText(bestFundingGap.direction, bestFundingGap.venue, true)}
-                              </span>
-                            ) : (
-                              <span className="muted">共 {visibleExternalFunding.length} 所</span>
-                            )}
-                            <button
-                              type="button"
-                              className="var-ext-toggle"
-                              aria-expanded={isExpanded}
-                              aria-label={isExpanded ? `收起 ${item.symbol} 他所资金费明细与曲线` : `展开 ${item.symbol} 他所资金费明细与曲线`}
-                              onClick={() => toggleExpand(item.ticker)}
-                            >
-                              {isExpanded ? '收起' : `曲线/明细(${visibleExternalFunding.length})`}
-                            </button>
-                          </div>
-                          <div className="var-ext-chips">
-                            {top4.map(ext => (
-                              <span
-                                key={ext.venue}
-                                className={`var-ext-chip${ext.annualized > 0 ? ' pos' : ext.annualized < 0 ? ' neg' : ''}`}
-                                title={`${venueLabel(ext.venue)} ${ext.symbol}：年化 ${formatFunding(ext.annualized)}（单期 ${formatIntervalRate(ext.rate, ext.intervalHours)}）`}
-                              >
-                                {venueShortLabel(ext.venue)} {formatFunding(ext.annualized)}
-                              </span>
-                            ))}
-                            {extraCount > 0 && !isExpanded ? (
-                              <button
-                                type="button"
-                                className="var-ext-chip more"
-                                onClick={() => toggleExpand(item.ticker)}
-                              >
-                                +{extraCount}
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-                      )}
-                    </td>
-                    <td className="var-stab-cell">
-                      {!focusStability ? (
-                        <span className="muted">—</span>
-                      ) : (
-                        <div className="var-stab-wrap">
-                          <div className="var-stab-head">
-                            <span className={`var-stab-badge ${focusStability.grade}`}>{stabilityGradeLabel(focusStability.grade)}</span>
-                            {directionFlipped ? <span className="var-stab-badge flipped">已反转</span> : null}
-                            {focusVenue ? <span className="var-stab-venue">{venueShortLabel(focusVenue)}</span> : null}
-                          </div>
-                          <small className="var-screener-sub">
-                            {focusStability.sufficient
-                              ? `均差 ${formatFunding(focusStability.meanDiff)} · 同向 ${focusStability.sameDirPct !== null ? `${focusStability.sameDirPct.toFixed(0)}%` : '—'} · 翻${focusStability.flips}`
-                              : `${focusStability.samples}点 / ${focusStability.spanHours.toFixed(1)}h`}
-                          </small>
-                        </div>
-                      )}
-                    </td>
-                    <td className="num var-payback-cell">
-                      {!focusPayback ? (
-                        <span className="muted">—</span>
-                      ) : (
-                        <>
-                          <strong className={focusPayback.days !== null && Number.isFinite(focusPayback.days) && focusPayback.days <= 3 ? 'ok' : ''}>
-                            {formatPayback(focusPayback, filters.paybackBasis)}
-                          </strong>
-                          <small className="var-screener-sub">
-                            成本 {formatBps(focusPayback.totalCostBps)}
-                            {focusPayback.missingNote ? ` · ${focusPayback.missingNote}` : focusVenue ? ` · ${venueShortLabel(focusVenue)}` : ''}
-                          </small>
-                        </>
-                      )}
-                    </td>
-                  </tr>
-                  {isExpanded && visibleExternalFunding.length > 0 ? (
-                    <tr className="var-ext-detail-row" data-var-ext-detail={item.ticker}>
-                      <td colSpan={12}>
-                        <VarScreenerHistoryPanel
-                          item={item}
-                          visibleExternalFunding={visibleExternalFunding}
-                          filters={filters}
-                          stabilityByVenue={row.stabilityByVenue}
-                          paybackByVenue={row.paybackByVenue}
-                          defaultVenue={focusVenue}
-                          hasNativeSpread={hasNativeSpread}
-                          statsUnsupported={statsUnsupported}
-                        />
-                      </td>
-                    </tr>
-                  ) : null}
-                </Fragment>;
+                const isExpanded = expandedTickers.has(row.item.ticker);
+                return <VarScreenerTableRow
+                  key={row.item.ticker}
+                  row={row}
+                  rank={idx + 1}
+                  serverNow={serverNow}
+                  paybackBasis={filters.paybackBasis}
+                  hasNativeSpread={hasNativeSpread}
+                  isExpanded={isExpanded}
+                  expandedFilters={isExpanded ? filters : null}
+                  expandedStatsUnsupported={isExpanded ? statsUnsupported : false}
+                  onToggleExpand={toggleExpand}
+                />;
               })}
             </tbody>
           </table>

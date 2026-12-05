@@ -27,7 +27,10 @@ import {
   sanitizeFilters,
   selectWatchSymbols,
   stabilityGradeLabel,
+  varFundingStatsRetention,
+  varScreenerRetention,
 } from '../web/src/var-screener.ts';
+import { createResourceStore } from '../web/src/live-resource.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import { breadcrumbOf, workspaceGroups } from '../web/src/workspace-nav.ts';
 
@@ -493,4 +496,139 @@ test('点差回本公式（完整/缺失≥标注/挂单0费/双口径/∞）、
 
   assert.equal(resolveActiveFundingStats(statsView, '24h', false), statsView);
   assert.equal(resolveActiveFundingStats(statsView, '24h', true), null, 'market 回退 501 时清除旧稳定度缓存');
+});
+
+test('页面资源保留策略：有效期内切回免重读、超期保留旧快照并后台刷新、停用或 401 立即清除', async () => {
+  const view = makeView([makeItem('BTC-PERP')]);
+  assert.equal(varScreenerRetention.history, true);
+  assert.equal(varScreenerRetention.fresh(view, T0 + 10_000), true);
+  assert.equal(varScreenerRetention.fresh(view, T0 + 90_000), false, '到达 staleAfterMs 即视为过期');
+  assert.equal(varScreenerRetention.fresh({ ...view, rest: { ...view.rest, stale: true } }, T0 + 1_000), false);
+  assert.equal(varScreenerRetention.fresh({ ...view, rest: { ...view.rest, error: 'timeout' } }, T0 + 1_000), false);
+  assert.equal(varScreenerRetention.fresh(view, T0 - 1_000), false, '本机时钟落后于快照时不免检复用');
+
+  const stats = parseVarFundingStats({
+    window: '24h', windowHours: 24, generatedAt: T0, persisted: true, stepMinutes: 15, minSamples: 16, minSpanHours: 4, error: null, pairs: [],
+  });
+  assert.equal(varFundingStatsRetention.history, true);
+  assert.equal(varFundingStatsRetention.fresh(stats, T0 + 10_000), true);
+  assert.equal(varFundingStatsRetention.fresh({ ...stats, generatedAt: null }, T0 + 10_000), true);
+  assert.equal(varFundingStatsRetention.fresh(stats, T0 - 1_000), false, '本机时钟落后于统计快照时不免检复用');
+  assert.equal(varFundingStatsRetention.fresh({ ...stats, error: 'db err' }, T0 + 10_000), false);
+
+  let clockNow = T0 + 1_000;
+  let timerId = 0;
+  const timers = new Map<number, () => void>();
+  const store = createResourceStore({
+    now: () => clockNow,
+    hidden: () => false,
+    online: () => true,
+    setTimer: cb => { const id = ++timerId; timers.set(id, cb); return id; },
+    clearTimer: id => { timers.delete(id as number); },
+    listen: () => () => {},
+  });
+
+  let viewReads = 0;
+  const viewSource = {
+    intervalMs: 3_000,
+    retain: varScreenerRetention,
+    read: async () => {
+      viewReads++;
+      return makeView([makeItem('BTC-PERP', { markPrice: 100 + viewReads })], {
+        rest: { at: clockNow, error: null, staleAfterMs: 90_000, stale: false },
+      });
+    },
+  };
+  let lastView: { data: VarScreenerView | null; status: string; cached?: boolean } | null = null;
+  const leave1 = store.subscribe('/api/var-screener', viewSource, snap => { lastView = snap; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(viewReads, 1);
+  assert.equal(lastView!.status, 'ready');
+  leave1();
+
+  // 1.5s 内切回：复用缓存且不立即发起重复读取
+  clockNow += 1_500;
+  const leave2 = store.subscribe('/api/var-screener', viewSource, snap => { lastView = snap; });
+  assert.equal(viewReads, 1, '3s 有效期内切回不重复发请求');
+  assert.equal(lastView!.cached, true);
+  assert.equal(lastView!.data?.items[0]?.markPrice, 101);
+  leave2();
+
+  // 10s 后切回：立刻呈现缓存快照（cached=true, status=loading）同时后台刷新
+  clockNow += 10_000;
+  const snapshots: { status: string; cached?: boolean; price: number | null }[] = [];
+  const leave3 = store.subscribe('/api/var-screener', viewSource, snap => {
+    snapshots.push({ status: snap.status, cached: snap.cached, price: snap.data?.items[0]?.markPrice ?? null });
+  });
+  assert.equal(snapshots[0]?.cached, true, '超期切回立现旧快照，不白屏转圈');
+  assert.equal(snapshots[0]?.status, 'loading');
+  assert.equal(snapshots[0]?.price, 101);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(viewReads, 2);
+  assert.equal(snapshots.at(-1)?.status, 'ready');
+  assert.equal(snapshots.at(-1)?.cached, false);
+  assert.equal(snapshots.at(-1)?.price, 102);
+  leave3();
+
+  // 历史资金费统计（60s 刷新）：有效期内切回或切窗免重读
+  let statsReads = 0;
+  const statsSource = {
+    intervalMs: 60_000,
+    retain: varFundingStatsRetention,
+    read: async () => {
+      statsReads++;
+      return { ...stats, generatedAt: clockNow };
+    },
+  };
+  let lastStats: { data: unknown; status: string; cached?: boolean } | null = null;
+  const leaveStats1 = store.subscribe('/api/var-screener/funding-stats?window=24h', statsSource, snap => { lastStats = snap; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(statsReads, 1);
+  assert.equal(lastStats!.status, 'ready');
+  leaveStats1();
+
+  clockNow += 20_000;
+  const leaveStats2 = store.subscribe('/api/var-screener/funding-stats?window=24h', statsSource, snap => { lastStats = snap; });
+  assert.equal(statsReads, 1, '60s 有效期内切回历史统计不重复发请求');
+  assert.equal(lastStats!.cached, true);
+  leaveStats2();
+
+  // 模块停用失效（与 invalidateVarScreenerDisplay 同谓词）：主视图与带查询串的统计缓存一并清除
+  const matchVarScreener = (k: string) => k === '/api/var-screener' || k.startsWith('/api/var-screener/') || k.startsWith('/api/var-screener?');
+  store.invalidate(matchVarScreener, new Error('模块已关闭'));
+  const afterDisable: { status: string; data: VarScreenerView | null }[] = [];
+  const leave4 = store.subscribe('/api/var-screener', viewSource, snap => {
+    afterDisable.push({ status: snap.status, data: snap.data });
+  });
+  assert.equal(afterDisable[0]?.data, null, '模块停用清除保留缓存，切回不再显示旧快照');
+  const afterDisableStats: { data: unknown }[] = [];
+  const leaveStats3 = store.subscribe('/api/var-screener/funding-stats?window=24h', statsSource, snap => {
+    afterDisableStats.push({ data: snap.data });
+  });
+  assert.equal(afterDisableStats[0]?.data, null, '模块停用同步清除 /funding-stats?window=24h 保留缓存');
+  leave4();
+  leaveStats3();
+
+  // 401 会话过期：立即清空数据并停止自动重试
+  let expiredReads = 0;
+  const expiredSource = {
+    intervalMs: 3_000,
+    retain: varScreenerRetention,
+    read: async () => {
+      expiredReads++;
+      throw Object.assign(new Error('会话无效'), { status: 401 });
+    },
+  };
+  let expiredSnap: { status: string; data: VarScreenerView | null } | null = null;
+  const leave5 = store.subscribe('/api/var-screener?expired=1', expiredSource, snap => { expiredSnap = snap; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(expiredReads, 1);
+  assert.equal(expiredSnap!.status, 'error');
+  assert.equal(expiredSnap!.data, null);
+  assert.equal(timers.size, 0, '401 后不排下一次自动重试定时器');
+  leave5();
 });

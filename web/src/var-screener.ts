@@ -1,5 +1,6 @@
 // Var 标的筛选前端纯逻辑层（docs/var-screener.md）：
 // 应答解析、全市场双低百分位评分、筛选与排序、关注列表提取、表单持久化与文案格式化。不依赖 DOM。
+import type { DisplayRetention } from './live-resource.ts';
 import {
   FUNDING_HISTORY_HOURS,
   FUNDING_HISTORY_WINDOWS,
@@ -116,6 +117,24 @@ export const VAR_SCREENER_REFRESH_MS = 3_000;
 export const VAR_SCREENER_FUNDING_STATS_REFRESH_MS = 60_000;
 export const VAR_SCREENER_READ_TIMEOUT_MS = 10_000;
 export const VAR_SCREENER_FILTERS_KEY = 'tp:var-screener-filters:v1';
+
+export const varScreenerRetention: DisplayRetention<VarScreenerView> = {
+  history: true,
+  fresh(view, now) {
+    return view.rest.at !== null
+      && !view.rest.stale
+      && !view.rest.error
+      && view.rest.at <= now
+      && now < view.rest.at + view.rest.staleAfterMs;
+  },
+};
+
+export const varFundingStatsRetention: DisplayRetention<VarScreenerFundingStatsView> = {
+  history: true,
+  fresh(stats, now) {
+    return !stats.error && (stats.generatedAt === null || stats.generatedAt <= now);
+  },
+};
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);

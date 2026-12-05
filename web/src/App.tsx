@@ -11,7 +11,7 @@ import { ConnectionStatus } from './ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
-import { invalidateMonitorDisplay, revalidateMonitorState, useLiveResource } from './use-live-resource.ts';
+import { invalidateMonitorDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
@@ -31,7 +31,7 @@ const AssetPage = lazy(() => import('./AssetPage.tsx').then(m => ({ default: m.A
 const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: m.AssetPositions })));
 const MonitorPage = lazy(() => import('./MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
 const NewsPage = lazy(() => import('./NewsPage.tsx').then(m => ({ default: memo(m.NewsPage) })));
-const VarScreenerPage = lazy(() => import('./VarScreenerPage.tsx').then(m => ({ default: m.VarScreenerPage })));
+const VarScreenerPage = lazy(() => import('./VarScreenerPage.tsx').then(m => ({ default: memo(m.VarScreenerPage) })));
 const OilPage = lazy(() => import('./OilPage.tsx').then(m => ({ default: m.OilPage })));
 const HynixPage = lazy(() => import('./HynixPage.tsx').then(m => ({ default: m.HynixPage })));
 const GoldOilPage = lazy(() => import('./GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
@@ -108,6 +108,22 @@ export function App() {
       if (observeMonitor(state.monitor, null)) void revalidateMonitorState();
     } else if (readAccessDenied(error)) observeMonitor(null, error);
   }, [state, status, error, observeMonitor]);
+  const lastVarScreener = useRef<{ enabled: boolean; generation: number } | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (status === 'ready' && state) {
+      const enabled = Boolean(state.modules.varScreener);
+      const prev = lastVarScreener.current;
+      if (!enabled) {
+        if (prev?.enabled !== false) invalidateVarScreenerDisplay(new ApiError('本服务没有开启 Var 标的筛选', 404));
+      } else if (prev !== undefined && prev.generation !== state.generation) {
+        invalidateVarScreenerDisplay(null, true);
+      }
+      lastVarScreener.current = { enabled, generation: state.generation };
+    } else if (readAccessDenied(error)) {
+      invalidateVarScreenerDisplay(error);
+      lastVarScreener.current = undefined;
+    }
+  }, [state, status, error]);
   const controlChanged = useCallback(async (market: string, control: MarketScope) => {
     const known = shellMarkets.find(item => item === market);
     const before = known && lastMonitor.current?.[known];

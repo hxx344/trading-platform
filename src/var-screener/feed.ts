@@ -165,8 +165,10 @@ export function createVarScreenerFeed({
   const stopped = new AbortController();
   const fundingStore = openVarFundingStore({ dir, now, log });
   let snapshot: VarStatsSnapshot | null = null;
+  let listingExtKeys: (string | null)[] = [];
   let quotesBySymbol = new Map<string, VarListingQuotes>();
   const listingsByBase = new Map<string, VarStatsListing>();
+  const extKeyByBase = new Map<string, string | null>();
 
   function recordFundingBucket(at: number): void {
     if (stopped.signal.aborted || !snapshot) return;
@@ -176,7 +178,7 @@ export function createVarScreenerFeed({
     const batch: FundingBucketSample[] = [];
     for (const listing of listingsByBase.values()) {
       if (listing.fundingAnnualized === null) continue;
-      const extKey = listingLookupKey(listing);
+      const extKey = extKeyByBase.get(listing.symbol) ?? null;
       if (!extKey) continue;
       const entries = ext.byKey.get(extKey);
       if (!entries || entries.length === 0) continue;
@@ -746,15 +748,22 @@ export function createVarScreenerFeed({
       const raw = await readJsonResponse(response, { maxBytes: MAX_STATS_BYTES, signal });
       if (stopped.signal.aborted) return;
       const { snapshot: parsed, quotesBySymbol: parsedQuotes } = parseVarStatsWithQuotes(raw, now());
+      const parsedExtKeys = parsed.listings.map(listingLookupKey);
       snapshot = parsed;
+      listingExtKeys = parsedExtKeys;
       quotesBySymbol = parsedQuotes;
       listingsByBase.clear();
+      extKeyByBase.clear();
       directoryBases = null;
       restAt = parsed.fetchedAt;
       restError = null;
       history.record(parsed.listings, parsed.fetchedAt);
-      for (const item of parsed.listings) {
-        if (listingsByBase.get(item.symbol)?.contractType !== 'perpetual') listingsByBase.set(item.symbol, item);
+      for (let i = 0; i < parsed.listings.length; i++) {
+        const item = parsed.listings[i]!;
+        if (listingsByBase.get(item.symbol)?.contractType !== 'perpetual') {
+          listingsByBase.set(item.symbol, item);
+          extKeyByBase.set(item.symbol, listingExtKeys[i] ?? null);
+        }
         if (priceEntries.has(item.symbol)) getOrCreateEntry(item);
       }
       recordFundingBucket(parsed.fetchedAt);
@@ -858,11 +867,11 @@ export function createVarScreenerFeed({
         else if (status === 'closed') closedCount++;
       }
 
-      const items: VarScreenerItem[] = listings.map(listing => {
+      const items: VarScreenerItem[] = listings.map((listing, idx) => {
         const stats = history.statsOf(listing.ticker, currentNow);
         const marketStatus = marketStatuses.get(listing.symbol) ?? 'unknown';
         const watched = watchedSet.has(listing.symbol);
-        const extKey = listingLookupKey(listing);
+        const extKey = listingExtKeys[idx] ?? null;
         const extFundingList = extKey ? (ext.byKey.get(extKey) ?? []) : [];
         if (extFundingList.length > 0) matchedExternalSet.add(listing.symbol);
         return {

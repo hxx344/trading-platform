@@ -127,6 +127,9 @@ const positiveMs = (value: unknown): number | null => {
   return Number.isSafeInteger(rounded) && rounded > 0 ? rounded : null;
 };
 
+const SCALED_BASE_RE = /^(1000|10000|100000|1000000|10000000)([A-Z][A-Z0-9]*)$/;
+const EMPTY_FEE_OVERRIDES = Object.freeze({});
+
 export function normalizeCryptoBase(rawBase: string, exchange = ''): string {
   const raw = String(rawBase ?? '').trim();
   if (!raw) return '';
@@ -134,9 +137,11 @@ export function normalizeCryptoBase(rawBase: string, exchange = ''): string {
     return raw.slice(1).toUpperCase();
   }
   const upper = raw.toUpperCase();
-  const match = upper.match(/^(1000|10000|100000|1000000|10000000)([A-Z][A-Z0-9]*)$/);
-  if (match && SCALED_BASES.has(match[2]!)) {
-    return match[2]!;
+  if (upper.charCodeAt(0) === 49 && upper.length > 4) {
+    const match = SCALED_BASE_RE.exec(upper);
+    if (match && SCALED_BASES.has(match[2]!)) {
+      return match[2]!;
+    }
   }
   return canonicalBase(exchange, upper);
 }
@@ -183,7 +188,7 @@ export function computeBookSpreadBps(bid: number | null | undefined, ask: number
 }
 
 function resolveQuoteTakerFeeBps(quote: ExternalFundingQuote, now: number): number | null {
-  const fee = resolveTakerFee(quote as unknown as PerpetualQuote, {}, now);
+  const fee = resolveTakerFee(quote as unknown as PerpetualQuote, EMPTY_FEE_OVERRIDES, now);
   return fee.percent !== null ? round2(fee.percent * 100) : null;
 }
 
@@ -217,7 +222,9 @@ function buildByKeyMap(venueMaps: Iterable<ReadonlyMap<string, ExternalVenueFund
     }
   }
   for (const list of byKey.values()) {
-    list.sort((a, b) => (VENUE_ORDER.get(a.venue) ?? 999) - (VENUE_ORDER.get(b.venue) ?? 999) || a.venue.localeCompare(b.venue));
+    if (list.length > 1) {
+      list.sort((a, b) => (VENUE_ORDER.get(a.venue) ?? 999) - (VENUE_ORDER.get(b.venue) ?? 999) || a.venue.localeCompare(b.venue));
+    }
   }
   return byKey;
 }
@@ -286,16 +293,21 @@ export function indexMonitorQuotes(quotes: readonly ExternalFundingQuote[], now:
     if (quote.fundingAt > prevAt) maxAtByVenue.set(quote.exchange, quote.fundingAt);
   }
 
-  const venueFundingMaps: Map<string, ExternalVenueFunding>[] = [];
+  const byKey = new Map<string, ExternalVenueFunding[]>();
   const venues: ExternalFundingVenueStatus[] = [];
   let updatedAt: number | null = null;
 
   for (const meta of EXTERNAL_VENUE_META) {
     const entries = perVenue.get(meta.id);
     if (entries && entries.size > 0) {
-      const compact = new Map<string, ExternalVenueFunding>();
-      for (const [k, v] of entries) compact.set(k, v.funding);
-      venueFundingMaps.push(compact);
+      for (const [k, v] of entries) {
+        let list = byKey.get(k);
+        if (!list) {
+          list = [];
+          byKey.set(k, list);
+        }
+        list.push(v.funding);
+      }
       const venueUpdatedAt = maxAtByVenue.get(meta.id) ?? null;
       if (venueUpdatedAt !== null && (updatedAt === null || venueUpdatedAt > updatedAt)) updatedAt = venueUpdatedAt;
       venues.push({ id: meta.id, name: meta.name, ok: true, count: entries.size, updatedAt: venueUpdatedAt, error: null });
@@ -306,7 +318,7 @@ export function indexMonitorQuotes(quotes: readonly ExternalFundingQuote[], now:
 
   return {
     summary: { source: 'monitor', updatedAt, matchedSymbols: 0, venues },
-    byKey: buildByKeyMap(venueFundingMaps),
+    byKey,
   };
 }
 

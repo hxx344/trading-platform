@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { test } from 'node:test';
 import type { AddressInfo } from 'node:net';
+import { gunzipSync } from 'node:zlib';
 import { createExecutorServer } from './executor-http-fixture.ts';
+import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
 import { isDisplayRead, MAX_VIEW_LENGTH, READ_BASE, READ_CACHE, READ_VERSION, ReadViewCache, restoreView, versionLength } from '../src/read-view.ts';
 import { readViewReply } from '../src/read-view-server.ts';
 import { api, ApiError } from '../web/src/api.ts';
@@ -404,4 +408,230 @@ test('共享 Var 会话变更（资产页/原油监控/原生跨所）互相作�
     assert.deepEqual(await api<{ step: number }>(unrelated), { step: 2 });
     assert.ok(versionLength(sent.get(unrelated)!.at(-1)!) > 0, `${mutationPath} 不影响 ${unrelated}`);
   }
+});
+
+function rawHttp(url: string, { method = 'GET', headers = {}, body }: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
+    const req = httpRequest(url, { method, headers, agent: false }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.end(body);
+    else req.end();
+  });
+}
+
+test('会话只读 JSON 按 Accept-Encoding 异步 gzip：覆盖全量/204/小载荷/写操作/CONTROL_HEADER 与晚到拒绝清理缓存', async t => {
+  const harness = createHarness();
+  let viewBody: Record<string, unknown> = {
+    version: 1,
+    items: Array.from({ length: 120 }, (_, i) => ({ id: i, symbol: `SYM${i}`, detail: `row-${i}-${'a'.repeat(40)}` })),
+  };
+  let refuseOnSecondGuard = false;
+  const customHttp = registerModuleHttp([{
+    key: 'varScreener',
+    enabled: () => true,
+    routes: [
+      {
+        method: 'GET',
+        path: '/api/var-screener',
+        handle(req) {
+          if (refuseOnSecondGuard) {
+            let calls = 0;
+            req.guardReply(() => (++calls >= 2 ? { status: 503, body: { code: 'not_ready', message: '公开行情服务已切换，请重新读取' } } : undefined));
+          }
+          return { status: 200, body: viewBody };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/var-screener/watch',
+        async handle(req) {
+          await req.readJson();
+          return { status: 200, body: { watching: Array.from({ length: 200 }, (_, i) => `SYM${i}-${'w'.repeat(24)}`) } };
+        },
+      },
+    ],
+  }]);
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'gzip-session-token',
+    moduleHttp: customHttp,
+    views: {
+      logs: () => ({ items: [{ id: 1, text: 'short' }] }),
+      monitor: {
+        state: () => ({ markets: ['perpetual'], controls: { perpetual: { enabled: true, revision: 1 } } }),
+        enabled: () => true,
+        candles: () => null,
+        quote: () => null,
+        perpetual: () => ({
+          snapshot: () => ({}),
+          summary: () => ({}),
+          marketMetrics: async pairs => ({
+            pairs,
+            items: Array.from({ length: 120 }, (_, i) => ({ id: i, metric: `m-${i}-${'p'.repeat(40)}` })),
+          }),
+        }),
+      },
+    },
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); harness.dispose(); });
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const login = await rawHttp(base + '/login?token=gzip-session-token');
+  assert.equal(login.status, 303);
+  const rawSetCookie = login.headers['set-cookie'];
+  const cookie = (Array.isArray(rawSetCookie) ? rawSetCookie[0]! : String(rawSetCookie ?? '')).split(';')[0]!;
+  assert.ok(cookie.includes('='));
+
+  // 1) >= 4 KiB 且带 Accept-Encoding: gzip -> 返回 gzip 正文并带 ReadViewCache 版本头
+  const zipped = await rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip, deflate', [READ_CACHE]: '1' },
+  });
+  assert.equal(zipped.status, 200);
+  assert.equal(zipped.headers['content-encoding'], 'gzip');
+  assert.equal(zipped.headers.vary, 'Accept-Encoding');
+  const v1 = String(zipped.headers[READ_VERSION] ?? '');
+  assert.ok(versionLength(v1) > 4096);
+  const unzippedText = gunzipSync(zipped.body).toString('utf8');
+  assert.deepEqual(JSON.parse(unzippedText), viewBody);
+  assert.ok(zipped.body.length < Buffer.byteLength(unzippedText) / 3);
+
+  // 2) 同版本协商返回 204，不带 content-encoding
+  const notModified = await rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip', [READ_CACHE]: v1 },
+  });
+  assert.equal(notModified.status, 204);
+  assert.equal(notModified.headers['content-encoding'], undefined);
+  assert.equal(notModified.body.length, 0);
+
+  // 3) 不接受 gzip 或明确 gzip;q=0 -> 原文返回
+  for (const ae of [undefined, 'gzip;q=0, identity;q=1'] as const) {
+    const plain = await rawHttp(base + '/api/var-screener', {
+      headers: { cookie, ...(ae ? { 'accept-encoding': ae } : {}) },
+    });
+    assert.equal(plain.status, 200);
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.deepEqual(JSON.parse(plain.body.toString('utf8')), viewBody);
+  }
+
+  // 4) 小于 4 KiB 不压缩
+  const small = await rawHttp(base + '/api/logs', { headers: { cookie, 'accept-encoding': 'gzip' } });
+  assert.equal(small.status, 200);
+  assert.equal(small.headers['content-encoding'], undefined);
+  assert.equal(small.headers.vary, 'Accept-Encoding');
+
+  // 5) 非展示读 POST 即使响应 >= 4 KiB 也不启用会话 gzip；展示读 POST（isDisplayRead）启用会话 gzip
+  const postRes = await rawHttp(base + '/api/var-screener/watch', {
+    method: 'POST',
+    headers: { cookie, 'accept-encoding': 'gzip', 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ symbols: ['BTC'] }),
+  });
+  assert.equal(postRes.status, 200);
+  assert.equal(postRes.headers['content-encoding'], undefined);
+  assert.ok(postRes.body.length > 4096);
+
+  const displayPost = await rawHttp(base + '/api/monitor/perpetual/metrics', {
+    method: 'POST',
+    headers: { cookie, 'accept-encoding': 'gzip', 'content-type': 'application/json', 'x-pa-executor': '1', [READ_CACHE]: '1' },
+    body: JSON.stringify({ pair: 'BTC' }),
+  });
+  assert.equal(displayPost.status, 200);
+  assert.equal(displayPost.headers['content-encoding'], 'gzip');
+  assert.equal(displayPost.headers.vary, 'Accept-Encoding');
+  assert.ok(versionLength(String(displayPost.headers[READ_VERSION] ?? '')) > 4096);
+  assert.equal((JSON.parse(gunzipSync(displayPost.body).toString('utf8')) as { items: unknown[] }).items.length, 120);
+
+  // 5b) >= 4 KiB 增量补丁（READ_BASE）经 gzip 压缩后能精确还原全文
+  const largeDeltaBody = {
+    version: 1,
+    items: [
+      ...(viewBody.items as Record<string, unknown>[]).slice(0, 50),
+      ...Array.from({ length: 70 }, (_, i) => ({ id: 50 + i, symbol: `CHG${i}`, detail: `delta-${i}-${'d'.repeat(80)}` })),
+    ],
+  };
+  viewBody = largeDeltaBody;
+  const deltaRes = await rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip', [READ_CACHE]: v1 },
+  });
+  assert.equal(deltaRes.status, 200);
+  assert.equal(deltaRes.headers['content-encoding'], 'gzip');
+  assert.equal(deltaRes.headers[READ_BASE], v1);
+  const vDelta = String(deltaRes.headers[READ_VERSION] ?? '');
+  assert.equal(
+    restoreView(unzippedText, JSON.parse(gunzipSync(deltaRes.body).toString('utf8')), versionLength(vDelta)),
+    JSON.stringify(largeDeltaBody),
+  );
+
+  // 5c) 超出 MAX_SESSION_GZIPS 并发突发全部返回合法 JSON，且结束后并发计数归零恢复 gzip
+  const burst = await Promise.all(Array.from({ length: 16 }, () => rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip' },
+  })));
+  for (const res of burst) {
+    assert.equal(res.status, 200);
+    const decoded = res.headers['content-encoding'] === 'gzip' ? gunzipSync(res.body).toString('utf8') : res.body.toString('utf8');
+    assert.deepEqual(JSON.parse(decoded), largeDeltaBody);
+  }
+  const afterBurst = await rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip' },
+  });
+  assert.equal(afterBurst.status, 200);
+  assert.equal(afterBurst.headers['content-encoding'], 'gzip');
+
+  // 6) 异步 gzip 回调期间触发 lateRefusal：返回 503、不带 READ_VERSION，且清理 readViews 防止残留
+  viewBody = {
+    version: 2,
+    items: Array.from({ length: 120 }, (_, i) => ({ id: i, symbol: `NEW${i}`, detail: `next-${i}-${'b'.repeat(40)}` })),
+  };
+  refuseOnSecondGuard = true;
+  const refused = await rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip', [READ_CACHE]: vDelta },
+  });
+  assert.equal(refused.status, 503);
+  assert.equal(refused.headers['content-encoding'], undefined);
+  assert.equal(refused.headers[READ_VERSION], undefined);
+  assert.equal((JSON.parse(refused.body.toString('utf8')) as { code: string }).code, 'not_ready');
+
+  // 清理后再次携带旧基准请求，因 readViews 已被删除必须回完整响应而非增量补丁
+  refuseOnSecondGuard = false;
+  const afterRefusal = await rawHttp(base + '/api/var-screener', {
+    headers: { cookie, 'accept-encoding': 'gzip', [READ_CACHE]: vDelta },
+  });
+  assert.equal(afterRefusal.status, 200);
+  assert.equal(afterRefusal.headers['content-encoding'], 'gzip');
+  assert.equal(afterRefusal.headers[READ_BASE], undefined, '晚到拒绝已清理旧基准，后续回全量响应');
+  assert.deepEqual(JSON.parse(gunzipSync(afterRefusal.body).toString('utf8')), viewBody);
+
+  // 7) CONTROL_HEADER === '1'（拆分模式旧更新交接）即使 >= 4 KiB 且带 Accept-Encoding: gzip 也不得压缩
+  const handoffServer = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'handoff-token',
+    session: 'handoff-session',
+    browserPort: 4720,
+    executionBuild: 'exec-build-1',
+    imports: {
+      submit: () => ({ id: 'i1', at: 1 }),
+      latest: () => null,
+      legacyUpdate: () => ({ id: 'u1', phase: 'done', target: 'v0.183.0', startedAt: 1, at: 2, detail: 'z'.repeat(6000) } as never),
+    },
+  });
+  await new Promise<void>(resolve => handoffServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => handoffServer.close(() => resolve())));
+  const handoffBase = 'http://127.0.0.1:' + (handoffServer.address() as AddressInfo).port;
+  const handoff = await rawHttp(handoffBase + '/api/update', {
+    headers: {
+      cookie: 'pa_executor_session_4720=handoff-session',
+      [EXECUTION_HEADER]: 'exec-build-1',
+      [LEGACY_UPDATE_HEADER]: '1',
+      'accept-encoding': 'gzip',
+    },
+  });
+  assert.equal(handoff.status, 200);
+  assert.equal(handoff.headers[CONTROL_HEADER], '1');
+  assert.equal(handoff.headers['content-encoding'], undefined, 'CONTROL_HEADER 交接绝不 gzip 压缩');
+  assert.ok(handoff.body.length > 5000);
+  assert.equal((JSON.parse(handoff.body.toString('utf8')) as { job: { id: string } }).job.id, 'u1');
 });

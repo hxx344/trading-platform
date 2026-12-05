@@ -32,8 +32,10 @@ export type ExecutorShell = () => { modules: Partial<ShellView['modules']>; moni
 
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 
-/** A token answer at least this large goes out gzip-compressed when the client takes it (docs/mcp.md). */
-const TOKEN_GZIP_MIN_BYTES = 4 * 1024;
+/** A read JSON answer at least this large goes out gzip-compressed when the client takes it (docs/mcp.md, docs/var-screener.md). */
+const JSON_GZIP_MIN_BYTES = 4 * 1024;
+/** Bound concurrent libuv gzip jobs for browser session reads so burst requests cannot pile up large buffers. */
+const MAX_SESSION_GZIPS = 8;
 const MAX_IF_NONE_MATCH_LENGTH = 256;
 
 function etagMatches(header: string | undefined, etag: string): boolean {
@@ -265,6 +267,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   // A read-only token's answers are masked and size-capped on their way out; a session's pass unchanged (docs/mcp.md 3).
   // gzip: the client takes a gzip body; zipped: the bytes sent when the answer went out compressed (docs/dexspread.md 33).
   const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; ifNoneMatch?: string; zipped?: number }>();
+  const sessionGzip = new WeakSet<ServerResponse>();
+  let activeSessionGzips = 0;
   const readViews = new ReadViewCache();
   const negotiated = new WeakMap<ServerResponse, { key: string; known: string }>();
   const moduleReplyGuards = new WeakMap<ServerResponse, () => ModuleJsonReply | undefined>();
@@ -288,12 +292,45 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     const answer = tokenAnswers.get(response);
     if (!answer) {
       const read = negotiated.get(response);
+      let outStatus = status;
+      let payload: string;
+      let outHeaders: Record<string, string> = headers;
       if (read && status === 200) {
         const reply = readViewReply(readViews, read.key, read.known, body);
-        return sendJsonText(response, reply.status, reply.text, { ...headers, ...reply.headers });
+        outStatus = reply.status;
+        payload = reply.text ?? '';
+        outHeaders = { ...headers, ...reply.headers };
+      } else {
+        if (read && [401, 403, 404, 409, 423].includes(status)) readViews.delete(read.key);
+        payload = JSON.stringify(body) ?? '';
       }
-      if (read && [401, 403, 404, 409, 423].includes(status)) readViews.delete(read.key);
-      return sendJson(response, status, body, headers);
+      const canGzip = outStatus === 200
+        && headers[CONTROL_HEADER] !== '1'
+        && outHeaders['content-encoding'] === undefined
+        && sessionGzip.has(response);
+      if (canGzip && activeSessionGzips < MAX_SESSION_GZIPS && Buffer.byteLength(payload) >= JSON_GZIP_MIN_BYTES) {
+        const baseHeaders = { ...outHeaders, vary: 'Accept-Encoding' };
+        activeSessionGzips++;
+        try {
+          // On libuv's thread pool, not this thread; the answer goes out whole either way.
+          gzip(payload, { level: 4 }, (error, zipped) => {
+            activeSessionGzips--;
+            if (response.destroyed || response.headersSent) return;
+            const lateRefusal = validate && !refusal ? checkReply(response, status) : undefined;
+            if (lateRefusal) {
+              if (read) readViews.delete(read.key);
+              return sendJson(response, lateRefusal.status, lateRefusal.body, headers);
+            }
+            if (error) return sendJsonText(response, outStatus, payload, baseHeaders);
+            sendJsonText(response, outStatus, zipped, { ...baseHeaders, 'content-encoding': 'gzip' });
+          });
+        } catch {
+          activeSessionGzips--;
+          sendJsonText(response, outStatus, payload, baseHeaders);
+        }
+        return;
+      }
+      return sendJsonText(response, outStatus, payload, canGzip ? { ...outHeaders, vary: 'Accept-Encoding' } : outHeaders);
     }
     const payload = JSON.stringify(answer.redact(body));
     const bytes = Buffer.byteLength(payload);
@@ -318,7 +355,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     const outHeaders = etag ? { ...baseHeaders, etag } : baseHeaders;
     answer.bytes = bytes;
-    if (!answer.gzip || bytes < TOKEN_GZIP_MIN_BYTES) return sendJsonText(response, status, payload, outHeaders);
+    if (!answer.gzip || bytes < JSON_GZIP_MIN_BYTES) return sendJsonText(response, status, payload, outHeaders);
     // On libuv's thread pool, not this thread; the answer goes out whole either way.
     gzip(payload, { level: 4 }, (error, zipped) => {
       if (response.destroyed || response.headersSent) return;
@@ -454,6 +491,9 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (!url.pathname.startsWith('/api/')) return send(response, 404, { code: 'not_found', message: '不存在' });
     if (!authorized(request)) return send(response, 401, { code: 'session', message: password ? '会话无效，请刷新页面重新登录' : '会话无效，请使用数据目录 access-url 中的登录链接重新打开' });
     if (request.method !== 'GET' && request.method !== 'HEAD' && (request.headers['x-pa-executor'] !== '1' || !String(request.headers['content-type'] ?? '').startsWith('application/json'))) return send(response, 403, { code: 'csrf', message: '缺少本页面请求标记' });
+    if ((request.method === 'GET' || isDisplayRead(request.method ?? '', url.pathname)) && acceptsGzip(request.headers['accept-encoding'])) {
+      sessionGzip.add(response);
+    }
     // The page's own session: what it is, logging this browser out, or every browser (sessions.ts).
     if (url.pathname === '/api/session' && request.method === 'GET') {
       const current = requestSessions.get(request)!.session;

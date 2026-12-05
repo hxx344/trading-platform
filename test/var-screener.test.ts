@@ -1603,3 +1603,100 @@ test('Var 筛选服务端精准过滤：单标详查附三档原始买卖报价�
   assert.equal(degraded.status, 200);
   assert.equal((await degraded.json() as { fundingStatsAvailable: boolean }).fundingStatsAvailable, false);
 });
+
+test('VarScreenerHistory 缓存边界与 Quickselect：精确窗口滑出、时钟回拨、record 失效及多分布中位数等价', () => {
+  const hist = new VarScreenerHistory();
+  const base = T0;
+  // 覆盖全相等、升序、降序、交错及含 null 值的奇偶中位数
+  const samples = [
+    { oi: 100, b: 5, k1: 10, k100: 50 },
+    { oi: 300, b: 5, k1: 20, k100: null },
+    { oi: 200, b: 5, k1: 30, k100: 10 },
+    { oi: 500, b: 5, k1: 40, k100: 40 },
+    { oi: 400, b: 5, k1: 50, k100: 20 },
+    { oi: 600, b: 5, k1: 60, k100: 30 },
+  ];
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]!;
+    hist.record([{
+      ticker: 'EDGE-PERP',
+      symbol: 'EDGE',
+      name: 'Edge',
+      contractType: 'perpetual',
+      category: 'crypto',
+      markPrice: 100,
+      volume24hUsd: 1_000,
+      longOiUsd: s.oi / 2,
+      shortOiUsd: s.oi / 2,
+      totalOiUsd: s.oi,
+      fundingAnnualized: 0.05,
+      fundingIntervalS: 3600,
+      spreadBaseBps: s.b,
+      spread1kBps: s.k1,
+      spread100kBps: s.k100,
+      quoteUpdatedAt: base + i * HISTORY_STEP_MS,
+    }], base + i * HISTORY_STEP_MS);
+  }
+
+  // 全量 6 点（偶数）：oi=[100,200,300,400,500,600] -> 350；k100 5 个有效点 [10,20,30,40,50] -> 30
+  const sAll = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS);
+  assert.equal(sAll.samples, 6);
+  assert.equal(sAll.oiMedian24h, 350);
+  assert.equal(sAll.spreadBaseMedian24h, 5);
+  assert.equal(sAll.spread1kMedian24h, 35);
+  assert.equal(sAll.spread100kMedian24h, 30);
+
+  // 外部修改返回值不得污染内部缓存
+  sAll.samples = 999;
+  sAll.oiMedian24h = -1;
+  const sCached = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS);
+  assert.equal(sCached.samples, 6);
+  assert.equal(sCached.oiMedian24h, 350);
+
+  // 精确滑出第 0 点：cutoff = base + 1 > times[0]（base）立即失效并重算为剩余 5 点
+  const sDrop1 = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS + 1);
+  assert.equal(sDrop1.samples, 5);
+  assert.equal(sDrop1.oiMedian24h, 400);
+  assert.equal(sDrop1.spread1kMedian24h, 40);
+  assert.equal(sDrop1.spread100kMedian24h, 25); // [10, 20, 30, 40] -> 25
+
+  // 仍在同一有效区间内（cutoff = base + 30_000 <= times[1]）命中缓存且语义一致
+  const sSameWindow = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS + 30_000);
+  assert.deepEqual(sSameWindow, sDrop1);
+
+  // 时钟回拨回 base + HISTORY_WINDOW_MS：必须立即失效并恢复第 0 点
+  const sRollback = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS);
+  assert.equal(sRollback.samples, 6);
+  assert.equal(sRollback.oiMedian24h, 350);
+
+  // 全部滑出窗口后再时钟回拨，必须恢复有效样本
+  const sEmpty = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS + 10 * HISTORY_STEP_MS);
+  assert.equal(sEmpty.samples, 0);
+  assert.equal(sEmpty.oiMedian24h, null);
+  const sRecovered = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS + 5 * HISTORY_STEP_MS);
+  assert.equal(sRecovered.samples, 1);
+  assert.equal(sRecovered.oiMedian24h, 600);
+
+  // 新 record 立即失效缓存
+  hist.record([{
+    ticker: 'EDGE-PERP',
+    symbol: 'EDGE',
+    name: 'Edge',
+    contractType: 'perpetual',
+    category: 'crypto',
+    markPrice: 100,
+    volume24hUsd: 1_000,
+    longOiUsd: 350,
+    shortOiUsd: 350,
+    totalOiUsd: 700,
+    fundingAnnualized: 0.05,
+    fundingIntervalS: 3600,
+    spreadBaseBps: 5,
+    spread1kBps: 70,
+    spread100kBps: 60,
+    quoteUpdatedAt: base + 6 * HISTORY_STEP_MS,
+  }], base + 6 * HISTORY_STEP_MS);
+  const sAfterRecord = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS);
+  assert.equal(sAfterRecord.samples, 7);
+  assert.equal(sAfterRecord.oiMedian24h, 400);
+});

@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { constants, createGunzip, createGzip, type Gzip } from 'node:zlib';
+import { constants, createGunzip, createGzip, gunzipSync, gzipSync, type Gzip } from 'node:zlib';
 import { createControl } from '../src/control/main.ts';
 import { ContractError, UUID } from '../src/contracts.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, readJson, sendJson } from '../src/http-public.ts';
@@ -286,5 +286,37 @@ test('控制面透传 If-None-Match 头并原样回传 304 与 ETag', async t =>
   assert.equal(second.status, 304);
   assert.equal(second.headers.get('etag'), 'W/"tp-abc"');
   assert.deepEqual(seen, [undefined, 'W/"tp-abc"']);
+});
+
+test('控制面透传会话 Accept-Encoding 与执行面 gzip 响应及 ReadViewCache 版本头', async t => {
+  const version = 'v1-' + 'b'.repeat(32) + '.4k';
+  const payload = JSON.stringify({ items: Array.from({ length: 120 }, (_, i) => ({ symbol: `SYM${i}`, pad: 'x'.repeat(40) })) });
+  const zipped = gzipSync(payload, { level: 4 });
+  let sawEncoding: string | undefined;
+  const { base } = await listener(t, (request, response) => {
+    sawEncoding = request.headers['accept-encoding'];
+    response.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-encoding': 'gzip',
+      vary: 'Accept-Encoding',
+      'x-pa-read-version': version,
+    });
+    response.end(zipped);
+  });
+  const req = httpRequest(base + '/api/var-screener', {
+    headers: { 'accept-encoding': 'gzip, deflate', 'x-pa-read-cache': '1' },
+    agent: false,
+  });
+  req.end();
+  const [res] = await once(req, 'response') as [IncomingMessage];
+  const chunks: Buffer[] = [];
+  for await (const chunk of res) chunks.push(chunk as Buffer);
+  assert.equal(sawEncoding, 'gzip, deflate');
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['content-encoding'], 'gzip');
+  assert.equal(res.headers.vary, 'Accept-Encoding');
+  assert.equal(res.headers['x-pa-read-version'], version);
+  assert.equal(gunzipSync(Buffer.concat(chunks)).toString('utf8'), payload);
 });
 

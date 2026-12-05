@@ -27,6 +27,14 @@ export function invalidateMonitorDisplay(market: string, error: Error | null, re
   store.invalidate(key => key.startsWith(prefix), error, reload);
 }
 
+export function invalidateVarScreenerDisplay(error: Error | null, reload = false) {
+  store.invalidate(
+    key => key === '/api/var-screener' || key.startsWith('/api/var-screener/') || key.startsWith('/api/var-screener?'),
+    error,
+    reload,
+  );
+}
+
 /** Replace the in-flight read, keeping metadata for markets whose collector has not changed. */
 export const revalidateMonitorState = () => store.refresh('/api/monitor/state');
 

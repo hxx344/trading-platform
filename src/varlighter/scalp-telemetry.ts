@@ -4,6 +4,7 @@
 //   稀疏直方图聚合，支持 1 小时 – 14 天快速查询且合并内存未落盘当前分钟样本。
 import type { LatencyDist } from './latency-window.ts';
 import { IOC_MISS_TEXT } from './orders.ts';
+import { chainTiming, type ScalpChainSummary } from './scalp-chain.ts';
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpOpenMiss, ScalpOrderRole } from './scalp-live.ts';
 
 export const SCALP_TELEMETRY_RETENTION_DAYS = 14;
@@ -390,6 +391,9 @@ export interface StoredScalpOrder {
   iocMiss: boolean;
 }
 
+/** 读出时带上的上链时刻（第 65 节，来自 scalp_order_chain）；没查到为 null。 */
+export type StoredScalpOrderWithChain = StoredScalpOrder & { chainAt: number | null; chainSource: string | null };
+
 export interface ScalpOrderSummaryRow {
   role: string;
   filledQty: number;
@@ -401,6 +405,9 @@ export interface ScalpOrderSummaryRow {
   totalMs: number | null;
   iocMiss: boolean;
   status: string;
+  ackAt?: number | null;
+  /** 上链时刻（第 65 节）；没查到为 null。 */
+  chainAt?: number | null;
 }
 
 export interface ScalpTelemetryOrderSummary {
@@ -414,6 +421,8 @@ export interface ScalpTelemetryOrderSummary {
   prepMs: LatencyDist;
   httpMs: LatencyDist;
   slippageBps: LatencyDist & { mean: number | null };
+  /** 发单到上链、上链到应答的分布与覆盖（第 65 节）。 */
+  chain: ScalpChainSummary;
   earliestSentAt: number | null;
   latestSentAt: number | null;
   truncated: boolean;
@@ -535,6 +544,9 @@ export function summarizeScalpOrders(rows: readonly ScalpOrderSummaryRow[], trun
   const preps: number[] = [];
   const https: number[] = [];
   const slips: number[] = [];
+  const toChain = { filled: [] as number[], miss: [] as number[] };
+  const toAck = { filled: [] as number[], miss: [] as number[] };
+  const coverage = { filled: { n: 0, of: 0 }, miss: { n: 0, of: 0 } };
   let filled = 0;
   let iocMiss = 0;
   let otherZero = 0;
@@ -554,6 +566,11 @@ export function summarizeScalpOrders(rows: readonly ScalpOrderSummaryRow[], trun
     if (total !== null) totals.push(total);
     if (row.prepMs !== null && finite(row.prepMs) && row.prepMs >= 0) preps.push(row.prepMs);
     if (row.httpMs !== null && finite(row.httpMs) && row.httpMs >= 0) https.push(row.httpMs);
+    const kind = row.filledQty > 0 ? 'filled' : 'miss';
+    const timing = chainTiming(row);
+    coverage[kind].of++;
+    if (timing.sendToChainMs !== null) { coverage[kind].n++; toChain[kind].push(timing.sendToChainMs); }
+    if (timing.chainToAckMs !== null) toAck[kind].push(timing.chainToAckMs);
     if (row.filledQty > 0) {
       filled++;
       bucket.filled++;
@@ -579,6 +596,11 @@ export function summarizeScalpOrders(rows: readonly ScalpOrderSummaryRow[], trun
     prepMs: exactDist(preps),
     httpMs: exactDist(https),
     slippageBps: { ...slipDist, mean: slipMean },
+    chain: {
+      sendToChainMs: { all: exactDist([...toChain.filled, ...toChain.miss]), filled: exactDist(toChain.filled), miss: exactDist(toChain.miss) },
+      chainToAckMs: { all: exactDist([...toAck.filled, ...toAck.miss]), filled: exactDist(toAck.filled), miss: exactDist(toAck.miss) },
+      coverage,
+    },
     earliestSentAt,
     latestSentAt,
     truncated,

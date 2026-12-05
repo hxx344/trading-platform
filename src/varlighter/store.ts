@@ -22,9 +22,11 @@ import {
   type ScalpLinkMetric,
   type ScalpLinkResolution,
   type ScalpOrderSummaryRow,
+  type StoredScalpOrderWithChain,
   type StoredScalpLinkHistRow,
   type StoredScalpOrder,
 } from './scalp-telemetry.ts';
+import type { ScalpChainTodo, StoredScalpChain } from './scalp-chain.ts';
 import {
   SCALP_PROFIT_RETENTION_DAYS,
   type StoredScalpTrade,
@@ -242,6 +244,14 @@ export function openVarLighterStore(file: string) {
     );
     CREATE INDEX IF NOT EXISTS scalp_orders_sent ON scalp_orders(sent_at DESC, client_id DESC);
     CREATE INDEX IF NOT EXISTS scalp_orders_pair_sent ON scalp_orders(pair_key, sent_at DESC, client_id DESC);
+    CREATE TABLE IF NOT EXISTS scalp_order_chain (
+      client_id INTEGER PRIMARY KEY,
+      chain_at INTEGER,
+      source TEXT NOT NULL,
+      status TEXT,
+      tries INTEGER NOT NULL DEFAULT 0,
+      checked_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS scalp_link_hist (
       res INTEGER NOT NULL,
       bucket_at INTEGER NOT NULL,
@@ -425,21 +435,31 @@ export function openVarLighterStore(file: string) {
     client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
     lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const selectScalpSummaryAll = db.prepare(`SELECT role, filled_qty, slippage_bps, sent_at, confirm_at, prep_ms, http_ms, total_ms, ioc_miss, status
-    FROM scalp_orders WHERE sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
-  const selectScalpSummaryPair = db.prepare(`SELECT role, filled_qty, slippage_bps, sent_at, confirm_at, prep_ms, http_ms, total_ms, ioc_miss, status
-    FROM scalp_orders WHERE pair_key = ? AND sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
+  const selectScalpSummaryAll = db.prepare(`SELECT o.role, o.filled_qty, o.slippage_bps, o.sent_at, o.confirm_at, o.prep_ms, o.http_ms, o.total_ms, o.ioc_miss, o.status, o.ack_at, c.chain_at
+    FROM scalp_orders o LEFT JOIN scalp_order_chain c ON c.client_id = o.client_id WHERE o.sent_at >= ? AND o.sent_at <= ? ORDER BY o.sent_at DESC, o.client_id DESC LIMIT ?`);
+  const selectScalpSummaryPair = db.prepare(`SELECT o.role, o.filled_qty, o.slippage_bps, o.sent_at, o.confirm_at, o.prep_ms, o.http_ms, o.total_ms, o.ioc_miss, o.status, o.ack_at, c.chain_at
+    FROM scalp_orders o LEFT JOIN scalp_order_chain c ON c.client_id = o.client_id WHERE o.pair_key = ? AND o.sent_at >= ? AND o.sent_at <= ? ORDER BY o.sent_at DESC, o.client_id DESC LIMIT ?`);
   const countScalpOrdersAll = db.prepare('SELECT COUNT(*) AS n FROM scalp_orders WHERE sent_at >= ? AND sent_at <= ?');
   const countScalpOrdersPair = db.prepare('SELECT COUNT(*) AS n FROM scalp_orders WHERE pair_key = ? AND sent_at >= ? AND sent_at <= ?');
-  const selectScalpOrdersAll = db.prepare(`SELECT client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
-    lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
-    FROM scalp_orders WHERE sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
-  const selectScalpOrdersPair = db.prepare(`SELECT client_id, pair_key, role, side, qty, filled_qty, expected_price, limit_price, avg_price, slippage_bps,
-    lead_move_bps, signal_at, sent_at, ack_at, confirm_at, confirm_source, status, prep_ms, http_ms, total_ms, submit_transport, ioc_miss
-    FROM scalp_orders WHERE pair_key = ? AND sent_at >= ? AND sent_at <= ? ORDER BY sent_at DESC, client_id DESC LIMIT ?`);
+  const selectScalpOrdersAll = db.prepare(`SELECT o.client_id, o.pair_key, o.role, o.side, o.qty, o.filled_qty, o.expected_price, o.limit_price, o.avg_price, o.slippage_bps,
+    o.lead_move_bps, o.signal_at, o.sent_at, o.ack_at, o.confirm_at, o.confirm_source, o.status, o.prep_ms, o.http_ms, o.total_ms, o.submit_transport, o.ioc_miss,
+    c.chain_at, c.source AS chain_source
+    FROM scalp_orders o LEFT JOIN scalp_order_chain c ON c.client_id = o.client_id WHERE o.sent_at >= ? AND o.sent_at <= ? ORDER BY o.sent_at DESC, o.client_id DESC LIMIT ?`);
+  const selectScalpOrdersPair = db.prepare(`SELECT o.client_id, o.pair_key, o.role, o.side, o.qty, o.filled_qty, o.expected_price, o.limit_price, o.avg_price, o.slippage_bps,
+    o.lead_move_bps, o.signal_at, o.sent_at, o.ack_at, o.confirm_at, o.confirm_source, o.status, o.prep_ms, o.http_ms, o.total_ms, o.submit_transport, o.ioc_miss,
+    c.chain_at, c.source AS chain_source
+    FROM scalp_orders o LEFT JOIN scalp_order_chain c ON c.client_id = o.client_id WHERE o.pair_key = ? AND o.sent_at >= ? AND o.sent_at <= ? ORDER BY o.sent_at DESC, o.client_id DESC LIMIT ?`);
   const earliestScalpOrderAll = db.prepare('SELECT MIN(sent_at) AS first FROM scalp_orders');
   const earliestScalpOrderPair = db.prepare('SELECT MIN(sent_at) AS first FROM scalp_orders WHERE pair_key = ?');
   const pruneScalpOrdersStmt = db.prepare('DELETE FROM scalp_orders WHERE client_id IN (SELECT client_id FROM scalp_orders WHERE sent_at < ? ORDER BY sent_at LIMIT ?)');
+  // 剥头皮订单的上链时刻（docs/dexspread.md 第 65 节）：新表，旧版本不读不写；订单清掉后这里的行随后清。
+  const selectScalpChainTodo = db.prepare(`SELECT o.client_id, o.sent_at, o.filled_qty, COALESCE(c.tries, 0) AS tries
+    FROM scalp_orders o LEFT JOIN scalp_order_chain c ON c.client_id = o.client_id
+    WHERE o.sent_at >= ? AND o.sent_at <= ? AND (c.client_id IS NULL OR (c.chain_at IS NULL AND c.tries < ? AND c.checked_at <= ?))
+    ORDER BY o.sent_at DESC, o.client_id DESC LIMIT ?`);
+  const upsertScalpChainStmt = db.prepare(`INSERT INTO scalp_order_chain(client_id, chain_at, source, status, tries, checked_at) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(client_id) DO UPDATE SET chain_at = excluded.chain_at, source = excluded.source, status = excluded.status, tries = excluded.tries, checked_at = excluded.checked_at`);
+  const pruneScalpChainStmt = db.prepare('DELETE FROM scalp_order_chain WHERE client_id IN (SELECT c.client_id FROM scalp_order_chain c LEFT JOIN scalp_orders o ON o.client_id = c.client_id WHERE o.client_id IS NULL LIMIT ?)');
   const selectLinkHistOne = db.prepare('SELECT res, bucket_at, metric, n, min_val, max_val, bins FROM scalp_link_hist WHERE res = ? AND bucket_at = ? AND metric = ?');
   const upsertLinkHistStmt = db.prepare(`INSERT INTO scalp_link_hist(res, bucket_at, metric, n, min_val, max_val, bins) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(res, bucket_at, metric) DO UPDATE SET n = excluded.n, min_val = excluded.min_val, max_val = excluded.max_val, bins = excluded.bins`);
@@ -503,7 +523,7 @@ export function openVarLighterStore(file: string) {
     o.clientId, o.pairKey, o.role, o.side, o.qty, o.filledQty, o.expectedPrice, o.limitPrice, o.avgPrice, o.slippageBps,
     o.leadMoveBps, o.signalAt, o.sentAt, o.ackAt, o.confirmAt, o.confirmSource, o.status, o.prepMs, o.httpMs, o.totalMs, o.submitTransport, o.iocMiss ? 1 : 0,
   ] as const;
-  const mapScalpOrder = (row: Record<string, unknown>): StoredScalpOrder => ({
+  const mapScalpOrder = (row: Record<string, unknown>): StoredScalpOrderWithChain => ({
     clientId: row.client_id as number,
     pairKey: row.pair_key as string,
     role: row.role as StoredScalpOrder['role'],
@@ -526,6 +546,8 @@ export function openVarLighterStore(file: string) {
     totalMs: nullable(row.total_ms),
     submitTransport: (row.submit_transport as string | null) ?? null,
     iocMiss: row.ioc_miss === 1,
+    chainAt: nullable(row.chain_at),
+    chainSource: (row.chain_source as string | null) ?? null,
   });
   const mapScalpSummaryRow = (row: Record<string, unknown>): ScalpOrderSummaryRow => ({
     role: row.role as string,
@@ -538,6 +560,8 @@ export function openVarLighterStore(file: string) {
     totalMs: nullable(row.total_ms),
     iocMiss: row.ioc_miss === 1,
     status: row.status as string,
+    ackAt: nullable(row.ack_at),
+    chainAt: nullable(row.chain_at),
   });
   const mapLinkHistRow = (row: Record<string, unknown>): StoredScalpLinkHistRow => ({
     res: row.res as ScalpLinkResolution,
@@ -858,7 +882,7 @@ export function openVarLighterStore(file: string) {
       const row = (pairKey ? countScalpOrdersPair.get(pairKey, from, to) : countScalpOrdersAll.get(from, to)) as { n: number };
       return row.n;
     },
-    scalpOrdersRecent(from: number, to: number, pairKey: string | null, limit: number): StoredScalpOrder[] {
+    scalpOrdersRecent(from: number, to: number, pairKey: string | null, limit: number): StoredScalpOrderWithChain[] {
       if (limit <= 0) return [];
       const rows = pairKey
         ? selectScalpOrdersPair.all(pairKey, from, to, limit)
@@ -871,6 +895,19 @@ export function openVarLighterStore(file: string) {
     },
     pruneScalpOrders(now: number, limit: number): number {
       return Number(pruneScalpOrdersStmt.run(now - SCALP_TELEMETRY_RETENTION_DAYS * 86_400_000, limit).changes);
+    },
+    /** 还没有上链时刻的订单（新的在前）：没查过的，或查过没查到、不满 maxTries 次且上次查询不晚于 retryBefore 的。 */
+    scalpChainTodo(from: number, sentBefore: number, retryBefore: number, maxTries: number, limit: number): ScalpChainTodo[] {
+      return (selectScalpChainTodo.all(from, sentBefore, maxTries, retryBefore, limit) as Record<string, unknown>[])
+        .map(row => ({ clientId: row.client_id as number, sentAt: row.sent_at as number, filledQty: row.filled_qty as number, tries: row.tries as number }));
+    },
+    saveScalpChain(rows: readonly StoredScalpChain[]): void {
+      if (!rows.length) return;
+      transaction(() => { for (const row of rows) upsertScalpChainStmt.run(row.clientId, row.chainAt, row.source, row.status, row.tries, row.checkedAt); });
+    },
+    /** 清掉订单已不在遥测表里的上链时刻行。 */
+    pruneScalpChain(limit: number): number {
+      return Number(pruneScalpChainStmt.run(limit).changes);
     },
     /** 将已完成的分钟增量单事务累加写入 1 分钟与 1 小时双分辨率直方图表。 */
     mergeScalpLinkHist(items: readonly { minuteAt: number; metric: ScalpLinkMetric; bucket: ScalpLinkBucket }[]): void {

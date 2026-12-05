@@ -45,6 +45,7 @@ import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type LiveBlock, type LivePosition, type LiveSignal, type LiveTrader } from './live.ts';
 import { createScalpTrader, type ScalpClosedTrade, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
 import { scalpOrderTiming, scalpStats, type ScalpStatsView, type ScalpTimedOrder } from './scalp-stats.ts';
+import { SCALP_CHAIN_BACKOFF_MS, SCALP_CHAIN_POLL_MS, SCALP_CHAIN_SETTLE_MS, chainTiming, fetchOrderStatus, syncScalpChain } from './scalp-chain.ts';
 import {
   PendingLinkHist,
   SCALP_LINK_METRICS,
@@ -466,6 +467,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     historyScheduleEpoch++;
   };
   let nextEntropyCost = now() + 20_000;
+  // 剥头皮订单上链时刻的补查（第 65 节）：有新订单落库时提前，没有积压或请求失败时推后。
+  let nextScalpChain = now() + SCALP_CHAIN_POLL_MS;
   let scalpBrowsed = false;
   const entropyCost = createEntropyCostCollector({
     store, fetchImpl, now, log,
@@ -540,6 +543,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const stored = toStoredScalpOrder(pairKey, order);
     if (!stored) return;
     scalpTelemetryEpoch++;
+    nextScalpChain = Math.min(nextScalpChain, now() + SCALP_CHAIN_SETTLE_MS + 5_000);
     try {
       store.upsertScalpOrder(stored);
     } catch (error) {
@@ -1650,7 +1654,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const summaryRows = truncated ? rawSummaryRows.slice(0, SCALP_TELEMETRY_MAX_SCAN) : rawSummaryRows;
     const ordersTotal = truncated ? store.scalpOrdersCount(from, time, symbol) : summaryRows.length;
     const summary = summarizeScalpOrders(summaryRows, truncated);
-    const orders = limit > 0 ? store.scalpOrdersRecent(from, time, symbol, limit) : [];
+    const orders = (limit > 0 ? store.scalpOrdersRecent(from, time, symbol, limit) : []).map(order => ({ ...order, ...chainTiming(order) }));
     const earliestOrderAt = store.earliestScalpOrderAt(symbol);
 
     const segs = planLinkHistSegments(from, time);
@@ -2976,6 +2980,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const deleted = store.pruneScalpOrders(time, PRUNE_BATCH);
       prunedScalp += deleted;
       if (deleted < PRUNE_BATCH) break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    while (!stopped()) {
+      if (store.pruneScalpChain(PRUNE_BATCH) < PRUNE_BATCH) break;
       await new Promise(resolve => setImmediate(resolve));
     }
     while (!stopped()) {
@@ -4829,6 +4837,27 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (time >= nextEntropyCost && !busy.has('entropy-cost')) {
             nextEntropyCost = time + ENTROPY_COST_POLL_MS;
             background('entropy-cost', () => entropyCost.sync(false).then(() => undefined));
+          }
+          if (scalpTrader && time >= nextScalpChain && !busy.has('scalp-chain') && !scalpTrader.isBusy()) {
+            nextScalpChain = time + SCALP_CHAIN_POLL_MS;
+            background('scalp-chain', async () => {
+              // 只读、只用地址：没有剥头皮账户、没有积压或请求失败时推后，不影响交易。
+              const idle = () => { nextScalpChain = Math.max(nextScalpChain, now() + SCALP_CHAIN_BACKOFF_MS); };
+              try {
+                const address = liveKeys?.read().keys.entropy_scalp?.address ?? null;
+                if (!address) { idle(); return; }
+                const round = await syncScalpChain({
+                  store, accountHash: entropyAccountHashOf(address), now, retentionMs: SCALP_TELEMETRY_RETENTION_DAYS * 86_400_000,
+                  readStatus: cloid => fetchOrderStatus(fetchImpl, address, cloid, request()), stopped: () => context.stopped(),
+                });
+                if (round.written) scalpTelemetryEpoch++;
+                if (round.failed) { idle(); logTelemetryError('剥头皮订单上链时刻查询失败', new Error(round.failed)); }
+                else if (!round.todo) idle();
+              } catch (error) {
+                idle();
+                logTelemetryError('剥头皮订单上链时刻同步失败', error);
+              }
+            });
           }
           retryAgent();
           liveTrader?.tick();

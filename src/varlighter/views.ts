@@ -10,7 +10,7 @@ import type { ScalpLiveConfig, ScalpLivePairParams, ScalpPreset, ScalpPresetId, 
 import type { ScalpClosedTrade, ScalpLiveOrder, ScalpLivePosition, ScalpPairSummaryRow, ScalpSkipStats } from './scalp-live.ts';
 import type { ScalpStatsView, ScalpTimedOrder } from './scalp-stats.ts';
 import type { LatencyDist } from './latency-window.ts';
-import type { ScalpTelemetryOrderSummary, StoredScalpOrder } from './scalp-telemetry.ts';
+import type { ScalpTelemetryOrderSummary, StoredScalpOrderWithChain } from './scalp-telemetry.ts';
 import type { ScalpProfitPoint, ScalpProfitReasonStat, ScalpProfitSummary } from './scalp-profit.ts';
 import type { AssetKind, Combo, CustomPair, Identity, LegInfo, LiveVenue, Regime, Sample, SizeBucket, VarPriceSource, VenueId } from './model.ts';
 import type { OrderPlan } from './plan.ts';
@@ -1043,7 +1043,7 @@ export interface ScalpLiveView {
 }
 
 /** 剥头皮按时间范围查询的全链路下单与链路延时遥测（docs/dexspread.md 第 57 节）。 */
-export type ScalpTelemetryOrderRow = StoredScalpOrder;
+export type ScalpTelemetryOrderRow = StoredScalpOrderWithChain & { /** 上链时刻减发单时刻、应答时刻减上链时刻（第 65 节）；没有上链时刻为 null。 */ sendToChainMs: number | null; chainToAckMs: number | null };
 
 export interface ScalpTelemetryLinkView {
   feedAdjustedMs: LatencyDist;

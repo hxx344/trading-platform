@@ -167,6 +167,8 @@ v0.93.0 起总览表格的「模拟盘」列排在标的后面，带复选框：
 
 ## 11 回退
 
+（后续通用 DEX 价差演进及性能与缓存改动（见 [dexspread.md](dexspread.md) 第 62 节，均不改既有库表列结构）回滚详见 [dexspread.md](dexspread.md) 各节。）
+
 从 v0.174.0 回到 v0.173.0：`ticks.sqlite` 新增的 `bid_qty`/`ask_qty` 可空列对 `v0.173.0` 完全兼容；但涉及剥头皮 `trail` 退出模式时，回滚前必须先平掉全部 `trail` 持仓并将 `trail` 配对配置切回 `reverse`/`flip`/`mirror`/`hold` 后再降级（未用 `trail` 的配对与预设均已省略 `trailBps`，见 [dexspread.md](dexspread.md) 第 58.3 节）。
 
 从 v0.94.0 回到 v0.93.0：不改库表与参数，两腿都是行情流的配对开平仓回到按 5 秒样本判断。

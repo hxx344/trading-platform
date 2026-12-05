@@ -2367,3 +2367,30 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 
 - `pnpm check`、`pnpm build:web`、`node --test` 覆盖 `test/dex-scalp-profit.test.ts`、`web/test/varlighter-scalp-form.test.mjs`、`test/mcp-readonly.test.ts`、`test/dex-scalp-live.test.ts`、`test/dex-scalp-telemetry.test.ts`、`test/varlighter.test.ts`、`test/architecture.test.ts` 及 `test/read-token.test.ts`（21/22 通过，仅 POSIX `0o600` 文件权限断言因 Windows 不支持权限位未通过，以 Linux CI 为准）。
 - 浏览器双视口验收见 [frontend.md](frontend.md) 末尾；R3 独立只读审查记录见 [reviews/2026-12-05-dexspread-scalp-profit-curve.md](reviews/2026-12-05-dexspread-scalp-profit-curve.md)。
+
+## 62. DEX 价差全链路提速：领涨目录复用、7 子页签懒加载、独立挂载去瀑布与服务端 5s 热路径缓存（R2，回滚版本：合入发布时的上一正式版）
+
+起因：`#/varlighter` 全页及后端 5 秒读接口此前存在三类高成本热路径：一是领先测速每 1 秒 `tickMaintenance -> flushNow()` 触发 `invalidateStorageSummary()`，彻底击穿 30 秒 TTL，导致每 2 秒 `GET /api/varlighter/lead` 对 `lead.sqlite` 7 天表重复 3 次全表扫描并搬运全量合约目录、前端每次重建 9 个 `<datalist>` 数千 DOM 节点；二是 `VarLighterPage` 静态打包全部 7 个子页签至约 `369 kB` 主分块，且不依赖 `/api/varlighter/state` 的 4 个独立页签仍被 `!data` 阻塞形成首屏串行瀑布、驻留期每 5 秒空拉全量 `/state`；三是服务端 `state()`、`arbView()`、`liveView()`、`readiness()` 与 `entropy-cost` 在 5 秒轮询期重复读取并解析大 JSON 持仓、扫描最近 1000 条事件及重复读取全量 Entropy 成交。本节定为 R2：不改任何交易执行状态机、资金账本或既有表结构，仅在 `varlighter.sqlite` 新增兼容索引并增加版本化内存缓存、接口轻量化与前端分块拆分。
+
+### 62.1 领先测速：消除 2s 全表扫描与 `?compact=1` 目录复用（[lead-streams.ts](../src/varlighter/lead-streams.ts) / [views.ts](../src/varlighter/views.ts) / [VarLighterLead.tsx](../web/src/varlighter/VarLighterLead.tsx) / [varlighter-lead-form.ts](../web/src/varlighter/varlighter-lead-form.ts)）
+
+- **存储摘要增量记账 + 保留 30 秒校准窗口**：移除 `flushNow()` 与 `stopRuntime()` 对 `invalidateStorageSummary()` 的无条件失效；改为调用 `applyFlushedSummary(evs, grids)` 保持 `storageSummaryCache.at` 不变并对内存中的事件数与网格行数（及时间范围上下界）做不可变增量累加，仅在 `addWatcher` / `removeWatcher` / `clearData` / `pruneBatch`（实际删除行数 `> 0`）时真正失效重建，每 30 秒到期再全表校准 `dbBytes` 与精确计数。
+- **`catalogVersion` 变更探测与前端 `?compact=1` 轮询**：`LeadView` 新增可选字段 `catalogVersion?: number`；参考腿目录与 DEX 三所规格签名变化时（忽略实时 `mark` 价波动）递增 `catalogVersion`。前端 `VarLighterLead` 仅首屏与 `catalogVersion` 变化时请求完整 `/api/varlighter/lead` 并缓存目录（所有写操作返回的完整 `LeadView` 同步刷新缓存）；常规 2 秒轮询改为请求 `/api/varlighter/lead?compact=1` 并通过 `mergeCompactLeadView` 复用缓存目录；9 个 `<datalist>` 拆分为 `React.memo` 组件 `LeadCatalogDatalists`，候选表依赖稳定为 `[candidates, candidateQuery]`。
+
+### 62.2 前端 7 子页签懒加载、独立页签去瀑布与总览行 `memo`（[VarLighterPage.tsx](../web/src/varlighter/VarLighterPage.tsx) / [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts)）
+
+- **按页签按需分块（同时将小规模跨页签辅助函数收口至 [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts)）**：`VarLighterArb`、`VarLighterScalp`、`VarLighterReady`、`VarLighterLead`、`VarLighterDetail`、`VarLighterOrderBench`、`VarLighterAccounts` 均改为 `React.lazy()` + `<LazyBoundary key={tab} ...>` + `<Suspense>`；将 `entropyAccountModeBadge`、`formatDbBytes`、`SCALP_PRESETS` / `recommendedScalpPresetId` / `formatScalpFeeBps` 收归 [varlighter-form.ts](../web/src/varlighter/varlighter-form.ts)（原文件保留 re-export 维持测试与单消费者兼容），避免小工具函数被 Rolldown 拆成额外跨页签共享分块。实测 `VarLighterPage-*.js` 由优化前 `368.98 kB`（gzip `108.00 kB`）降为 `48.70 kB`（gzip `17.24 kB`，降幅 86.8%），构建产物合计 95 个资源文件（位于 `src/web-assets.ts` 上限 96 以内）。
+- **独立页签并行挂载与 `/state` 后台降频**：`INDEPENDENT_TABS`（`scalp`、`accounts`、`lead`、`order-bench`）在 `!data` 时不再被 `<StatePanel kind="loading" />` 阻塞，直接并行挂载子页签组件并请求各自接口（头部 `/state` 报错降级为非阻塞 `.vl-note.err` 提示），且这 4 个页签驻留期间头部 `/state` 刷新周期由 `5_000 ms` 降至 `STATE_BACKGROUND_REFRESH_MS = 30_000 ms`；`overview` / `arb` / `detail` / `ready` 在 `!data` 阶段保留加载面板并预热对应子页签分块以防二次瀑布。
+- **总览渲染稳定化**：`SimpleRow` 与 `Row` 均包裹 `React.memo`；`onChangeMode` 改为 `useCallback` + ref 稳定回调；向行组件传基本布尔值 `unlinked` 替代 `trading.pairs` 数组引用，并以 `useMemo` 缓存总览筛选与统计聚合。
+
+### 62.3 服务端 5s 轮询热路径缓存（[store.ts](../src/varlighter/store.ts) / [live.ts](../src/varlighter/live.ts) / [engine.ts](../src/varlighter/engine.ts) / [entropy-cost.ts](../src/varlighter/entropy-cost.ts)）
+
+- **已平仓持仓版本化视图缓存（隔离实盘决策路径）**：`store.ts` 维护进程内 `closedLiveRev`（在 `saveLive` 保存 `state === 'closed'` 时自增）并通过 `liveClosedVersion()` 结合 `PRAGMA data_version` 感知同库跨进程写入。`engine.ts` 只读路径新增 `closedCacheSnapshot()`、`viewTodayNetUsd(time)`、`viewArbTelemetry(pairKey, time)`（缓存键绑定 `(version, dayStart(time))` 与 `validAfterExclusive` / `validUntilInclusive` 24 小时滑窗边界）及 `viewArbTotals(time)`；`live.ts` 的 `view()` 缓存 `closedCache` 与 `(version, day)` 口径 `todayNetCache`，同时新增轻量只读 `halt()` 供 `arbView()` 与 `readiness()` 直接读取状态，避免二者每次完整构造 `liveTrader.view()`；下单前风控 `tradeDecision()`、`checkOpen()` 与 `finish()` 继续直接读库不走视图缓存。
+- **事件分类索引与 `readiness()` 轻量化**：`store.ts` 新增索引 `CREATE INDEX IF NOT EXISTS events_kind_id ON events(kind, id)` 与 `eventsByKind(kind, limit)`；`liveView()` 与 `scalpView()` 直接按索引取最近 40 条事件，不再扫 1000/500 行全表后在 JS 过滤；`readiness()` 改由 `venueStatusList(usedVenues())` 与启用配对直查拼装，不再构造完整 `state()`。
+- **Entropy 成本视图缓存**：`store.ts` 维护 `entropyFillRev`（`upsertEntropyFills` 在 `added > 0 || hypeBackfilled > 0` 时递增）并暴露 `entropyFillVersion()` 与 `entropyNextFillTime(hash, afterTime)`；`entropy-cost.ts` 的 `readCachedFills` 按 `(hash, version)` 维护 16 项 LRU 缓存，默认 14 天滑窗随时间推移且 `to < nextTimeAfterTo` 时复用内存样本、超左界做内存切片、按 `feeKey` 分离不同 `assumedFeeBps` 回退汇总，单账户选中时直接复用 `byAccount` 汇总。
+
+### 62.4 影响面、回滚与验证
+
+- **影响面**：限于 DEX 价差后端 `src/varlighter/*`、前端 `web/src/varlighter/*`、对应单测与本文档，不改交易下单、风控状态机、独立进程协议或通用组件。
+- **回滚（`sudo bash install.sh --version <合入发布时的上一正式版>`）**：无需改配置或清理数据；新增的 `events_kind_id` 为 `CREATE INDEX IF NOT EXISTS` 只读索引（允许旧版完全忽略），`LeadView.catalogVersion` 为可选字段，`lead?compact=1` 为既有查询参数的既有语义扩展。
+- **验证**：详见审查记录 [reviews/2026-12-06-perf-varlighter.md](reviews/2026-12-06-perf-varlighter.md)。

@@ -13,9 +13,8 @@ import type { ScalpExit, ScalpLiveConfig, ScalpPresetId } from '../../../src/var
 import type { ScalpLiveView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { ScalpProfitPanel } from './ScalpProfitPanel.tsx';
-import { entropyAccountModeBadge } from './varlighter-order-bench-form.ts';
 import {
-  IDENTITY_LABELS, SCALP_EXIT_OPTIONS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, bps, holdText, price, signedUsd, tone, usd, varLighterHref, venueShort,
+  IDENTITY_LABELS, SCALP_EXIT_OPTIONS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, bps, entropyAccountModeBadge, holdText, price, signedUsd, tone, usd, varLighterHref, venueShort,
 } from './varlighter-form.ts';
 import {
   DEFAULT_SCALP_TELEMETRY_HOURS, SCALP_EXIT_SHORT, SCALP_LIVE_LIMIT_RANGES, SCALP_LIVE_PAIR_RANGES, SCALP_LIVE_STATE_LABELS, SCALP_PATH, SCALP_PRESET_MAP, SCALP_PRESETS, SCALP_TELEMETRY_RANGES,

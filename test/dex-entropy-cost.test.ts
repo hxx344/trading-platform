@@ -590,3 +590,161 @@ test('Entropy T3 自返 80% + 推荐人 T4 全返 50%（合计 130%）：快照/
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('entropy-cost view() 缓存：按 (hash, from, to, fillVersion) 复用、滑窗推移复用、回填 HYPE 价即时失效与 assumedFeeBps 分离', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-cost-cache-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  try {
+    let clock = T0;
+    let assumed: number | null = null;
+    let sendMissingHype = true;
+    const collector = createEntropyCostCollector({
+      store,
+      fetchImpl: (async (_u: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { type: string; startTime?: number };
+        if (body.type === 'userFees') return Response.json({ userCrossRate: '0.00045', userAddRate: '0', activeReferralDiscount: '0', activeStakingDiscount: { discount: '0' } });
+        if (body.type === 'allMids') return Response.json(sendMissingHype ? {} : { HYPE: '70.0' });
+        if (body.type === 'userFillsByTime') {
+          if (body.startTime && body.startTime > T0 - 30_000) return Response.json([]);
+          return Response.json([fillRow(9001, { time: T0 - 60_000, px: '100', sz: '2', fee: '0.018' })]);
+        }
+        return Response.json({});
+      }) as typeof fetch,
+      now: () => clock,
+      signalFor: () => AbortSignal.timeout(1000),
+      entropyAccounts: () => ({ entropy: ADDR_A }),
+      assumedFeeBps: () => assumed,
+      markets: () => [MARKET_SNDK],
+    });
+
+    await collector.sync(true);
+    assumed = 0.9;
+    const fillsSpy = t.mock.method(store, 'entropyFillsAll');
+
+    // 首次读取：查库 1 次
+    const v1 = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 1);
+    assert.equal(v1.fills.length, 1);
+    assert.equal(v1.fills[0]!.hypePriceUsd, null);
+    assert.ok(Math.abs(v1.summary.assumedFeeUsd - 200 * 0.9 / 10_000) < 1e-12);
+
+    // 同参数重复查询：命中缓存（0 次额外查库）
+    const v2 = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 1);
+    assert.equal(v2.summary.fills, 1);
+
+    // 常规 30s 轮询，默认 14d 滑窗右移（没有成交跨过左右边界）：继续命中缓存
+    clock += 30_000;
+    const v3 = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 1, '默认 14d 滑窗推进且无边界越界时复用缓存');
+    assert.equal(v3.summary.fills, 1);
+
+    // 更改 assumedFeeBps：不重新查库，但即时重算 assumedFeeUsd 与 rebateGapUsd
+    assumed = 1.8;
+    const vFee = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 1);
+    assert.ok(Math.abs(vFee.summary.assumedFeeUsd - 200 * 1.8 / 10_000) < 1e-12);
+
+    // 回填 HYPE 历史价（added=0 但 hypeBackfilled>0）：必须递增 entropyFillVersion 使缓存失效
+    sendMissingHype = false;
+    clock += 10_000;
+    await collector.sync(true);
+    const vBackfilled = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 2, 'added=0 但回填 HYPE 价格后须失效缓存重读');
+    assert.equal(vBackfilled.fills[0]!.hypePriceUsd, 70.0);
+
+    // 直接新增成交：entropyFillVersion 递增后缓存立即失效
+    store.upsertEntropyFills([{
+      accountHash: accountHashOf(ADDR_A),
+      tid: 9002,
+      oid: 10002,
+      cloid: null,
+      time: clock - 1_000,
+      coin: 'io:SNDK',
+      side: 'A',
+      dir: 'Close Long',
+      crossed: true,
+      px: 101,
+      sz: 2,
+      notionalUsd: 202,
+      feeUsd: 0.01818,
+      feeToken: 'USDC',
+      builderFeeUsd: 0,
+      closedPnl: 2,
+      livePositionId: null,
+      livePurpose: null,
+      assumedFeeBps: 1.8,
+      catalogFeeBps: 0.9,
+      deployerFeeScale: 1,
+      growthMode: 'enabled',
+      hlCrossRate: 0.00045,
+      hlReferralDiscount: 0,
+      hlStakingDiscount: 0,
+      hypePriceUsd: 70.0,
+      recordedAt: clock,
+    }]);
+    const vAdded = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 3);
+    assert.equal(vAdded.summary.fills, 2);
+
+    // from > oldestTime 时不重查库，走内存精确切片过滤
+    const vSlice = collector.view(T0 - 50_000, clock, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 3, '缩窄左界 from > oldestTime 应内存切片而非重查 SQLite');
+    assert.equal(vSlice.summary.fills, 1);
+    assert.equal(vSlice.fills[0]!.tid, 9002);
+
+    // nextTimeAfterTo 边界：用更早左界 (0, T0 - 30_000) 创建独立缓存项（此时 9002 在 clock - 1_000 > to）；右移至未越界复用，越过 9002 触发重查库
+    const vLeftWin = collector.view(0, T0 - 30_000, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 4);
+    assert.equal(vLeftWin.summary.fills, 1);
+    const vBeforeNext = collector.view(0, clock - 5_000, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 4, 'to < nextTimeAfterTo 时命中扩展缓存');
+    assert.equal(vBeforeNext.summary.fills, 1);
+    const vCrossNext = collector.view(0, clock - 500, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 5, 'to >= nextTimeAfterTo 时须重新查询 SQLite');
+    assert.equal(vCrossNext.summary.fills, 2);
+
+    // 跨连接（模拟另一进程）直接写入新成交：PRAGMA data_version 递增触发缓存即时失效
+    const extStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+    try {
+      extStore.upsertEntropyFills([{
+        accountHash: accountHashOf(ADDR_A),
+        tid: 9003,
+        oid: 10003,
+        cloid: null,
+        time: clock + 5_000,
+        coin: 'io:SNDK',
+        side: 'B',
+        dir: 'Open Long',
+        crossed: true,
+        px: 102,
+        sz: 1,
+        notionalUsd: 102,
+        feeUsd: 0.00918,
+        feeToken: 'USDC',
+        builderFeeUsd: 0,
+        closedPnl: 0,
+        livePositionId: null,
+        livePurpose: null,
+        assumedFeeBps: 1.8,
+        catalogFeeBps: 0.9,
+        deployerFeeScale: 1,
+        growthMode: 'enabled',
+        hlCrossRate: 0.00045,
+        hlReferralDiscount: 0,
+        hlStakingDiscount: 0,
+        hypePriceUsd: 70.0,
+        recordedAt: clock + 5_000,
+      }]);
+    } finally {
+      extStore.close();
+    }
+    clock += 6_000;
+    const vExt = collector.view(undefined, undefined, 50, 'entropy');
+    assert.equal(fillsSpy.mock.callCount(), 6, '跨连接写入后 PRAGMA data_version 变化须立即失效缓存');
+    assert.equal(vExt.summary.fills, 3);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

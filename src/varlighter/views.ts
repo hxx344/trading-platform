@@ -669,6 +669,7 @@ export interface LeadView {
   now: number;
   maxWatchers: number;
   retentionDays: number;
+  catalogVersion?: number;
   catalog: LeadCatalogStatusView;
   dexCatalogs: Record<LeadVenue, LeadCatalogEntry[]>;
   candidates: LeadCandidateView[];

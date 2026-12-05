@@ -3,7 +3,8 @@
 // 页签与配对键（场所:代码|场所:代码）在地址里，刷新或分享链接回到同一处。场所有 Var、Lighter RH、Lighter 主网与 Entropy，
 // 开着的组合自动把同代码的市场配对，另有手动配对；同一代码在几个组合里是几行。
 import './varlighter.css';
-import { useDeferredValue, useRef, useState } from 'react';
+import { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { LazyBoundary } from '../LazyBoundary.tsx';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -13,32 +14,63 @@ import { Badge, Metric, useWrite } from './parts.tsx';
 import { DexCommandRecovery } from './DexCommandRecovery.tsx';
 import { dexCommand } from './dex-trade-requests.ts';
 import { RecordingPanel } from './RecordingPanel.tsx';
-import { VarLighterAccounts } from './VarLighterAccounts.tsx';
-import { VarLighterArb } from './VarLighterArb.tsx';
-import { VarLighterDetail } from './VarLighterDetail.tsx';
-import { VarLighterLead } from './VarLighterLead.tsx';
-import { VarLighterOrderBench } from './VarLighterOrderBench.tsx';
-import { VarLighterReady } from './VarLighterReady.tsx';
-import { VarLighterScalp } from './VarLighterScalp.tsx';
 import {
   IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_MODES, OVERVIEW_MODE_KEY, REGIME_LABELS, SIMPLE_SORT_KEYS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, blockedAtEntry, sampleStale, bps, comboShort, gateNote, type GateNote, costBreakdown, directionLabel, directionShort, directionSides, entryProgress, fundingAnnual, isLegacyUnlinked, isVarPair, matchesCombo, matchesQuery, overviewRowMatchesEnabled, pairModeBody, pairModeConfirmOptions, pairStrategyMode, plain,
   parseState, readOverviewMode, signal, signedUsd, sortRows, tone, usd, varLighterHref, venueShort, type ComboFilter, type OverviewMode, type PairStrategyMode, type SortKey, type VarLighterTab,
 } from './varlighter-form.ts';
 
+const loadArb = () => import('./VarLighterArb.tsx');
+const loadScalp = () => import('./VarLighterScalp.tsx');
+const loadDetail = () => import('./VarLighterDetail.tsx');
+const loadAccounts = () => import('./VarLighterAccounts.tsx');
+const loadLead = () => import('./VarLighterLead.tsx');
+const loadOrderBench = () => import('./VarLighterOrderBench.tsx');
+const loadReady = () => import('./VarLighterReady.tsx');
+
+const VarLighterArb = lazy(() => loadArb().then(m => ({ default: m.VarLighterArb })));
+const VarLighterScalp = lazy(() => loadScalp().then(m => ({ default: m.VarLighterScalp })));
+const VarLighterDetail = lazy(() => loadDetail().then(m => ({ default: m.VarLighterDetail })));
+const VarLighterAccounts = lazy(() => loadAccounts().then(m => ({ default: m.VarLighterAccounts })));
+const VarLighterLead = lazy(() => loadLead().then(m => ({ default: m.VarLighterLead })));
+const VarLighterOrderBench = lazy(() => loadOrderBench().then(m => ({ default: m.VarLighterOrderBench })));
+const VarLighterReady = lazy(() => loadReady().then(m => ({ default: m.VarLighterReady })));
+
 export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
-// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次。
+// 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；不依赖完整 state 的独立页签仅 30 秒低频刷新头部来源状态条。
 export const STATE_REFRESH_MS = 5_000;
+export const STATE_BACKGROUND_REFRESH_MS = 30_000;
 const READ_TIMEOUT_MS = 15_000;
+const INDEPENDENT_TABS = new Set<VarLighterTab>(['scalp', 'accounts', 'lead', 'order-bench']);
+const TAB_LABELS: Record<VarLighterTab, string> = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
 /** 同一路径的订阅共用一次读取，各页签用同样的选项。 */
-export function useVarLighterState(onExpired: () => void) {
-  return useLiveResource<StateView>(STATE_PATH, { intervalMs: STATE_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseState, onExpired });
+export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REFRESH_MS) {
+  return useLiveResource<StateView>(STATE_PATH, { intervalMs, timeoutMs: READ_TIMEOUT_MS, parse: parseState, onExpired });
 }
 
 export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab; symbol: string | null; onExpired: () => void }) {
-  const live = useVarLighterState(onExpired);
+  const independent = INDEPENDENT_TABS.has(tab);
+  const live = useVarLighterState(onExpired, independent ? STATE_BACKGROUND_REFRESH_MS : STATE_REFRESH_MS);
   const { data, error, status, receivedAt } = live;
   const failure = readFailure(live);
+
+  // 依赖 StateView 的懒加载子页签在首屏 /state 尚未返回时预先拉取对应 JS 分块，避免串行瀑布。
+  useEffect(() => {
+    if (data) return;
+    if (tab === 'arb') void loadArb().catch(() => {});
+    else if (tab === 'detail') void loadDetail().catch(() => {});
+    else if (tab === 'ready') void loadReady().catch(() => {});
+  }, [tab, data]);
+
+  const tabLabel = TAB_LABELS[tab] ?? '子页面';
+  const lazyTab = (node: ReactNode) => (
+    <LazyBoundary key={tab} what={tabLabel} className="notice">
+      <Suspense fallback={<StatePanel kind="loading" title={`加载${tabLabel}中…`} />}>
+        {node}
+      </Suspense>
+    </LazyBoundary>
+  );
+
   return <div className="vl-page" data-varlighter>
     <header className="wb-heading"><div><h1>DEX 价差</h1>
       <p>比较同一资产在 Var、Lighter RH、Lighter 主网、Entropy 与 XYZ 上的价格。在「价差总览」为配对选择策略模式（自适应 / 普通），系统会自动同步到实盘清单；实盘总开关打开后按信号下真实订单。</p></div>
@@ -47,17 +79,21 @@ export function VarLighterPage({ tab, symbol, onExpired }: { tab: VarLighterTab;
       {VARLIGHTER_TABS.map(item => <a key={item.id} href={varLighterHref(item.id, item.id === 'detail' ? symbol : null)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
     </nav>
     <DexCommandRecovery onChanged={live.refresh} onExpired={onExpired} />
-    {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
-    {!data
-      ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
-      : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
-        : tab === 'arb' ? <VarLighterArb stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />
-          : tab === 'scalp' ? <VarLighterScalp onStateChanged={live.refresh} onExpired={onExpired} />
-            : tab === 'detail' ? <VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />
-            : tab === 'accounts' ? <VarLighterAccounts onExpired={onExpired} />
-              : tab === 'lead' ? <VarLighterLead onExpired={onExpired} />
-                : tab === 'order-bench' ? <VarLighterOrderBench onExpired={onExpired} />
-                  : <VarLighterReady view={data} onChanged={live.refresh} onExpired={onExpired} />}
+    {failure && data
+      ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p>
+      : independent && (status === 'error' || status === 'offline')
+        ? <p className="vl-note err" role="status">来源状态读取失败：{failure ?? '网络离线'}</p>
+        : null}
+    {tab === 'scalp' ? lazyTab(<VarLighterScalp onStateChanged={live.refresh} onExpired={onExpired} />)
+      : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)
+        : tab === 'lead' ? lazyTab(<VarLighterLead onExpired={onExpired} />)
+          : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)
+            : !data
+              ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
+              : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
+                : tab === 'arb' ? lazyTab(<VarLighterArb stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />)
+                  : tab === 'detail' ? lazyTab(<VarLighterDetail view={data} symbol={symbol} onChanged={live.refresh} onExpired={onExpired} />)
+                    : lazyTab(<VarLighterReady view={data} onChanged={live.refresh} onExpired={onExpired} />)}
   </div>;
 }
 
@@ -82,6 +118,8 @@ function VenueChip({ status, now }: { status: VenueStatus; now: number }) {
 
 function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime: number | null; onChanged: () => Promise<void> }) {
   const dialog = useDialogGuard();
+  const dialogRef = useRef(dialog);
+  dialogRef.current = dialog;
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: 'gap', descending: true });
   const [query, setQuery] = useState('');
   const [onlyEnabled, setOnlyEnabled] = useState(false);
@@ -91,18 +129,36 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
   viewRef.current = view;
   const writeBusyRef = useRef(enableWrite.busy);
   writeBusyRef.current = enableWrite.busy;
+  const enableRunRef = useRef(enableWrite.run);
+  enableRunRef.current = enableWrite.run;
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
   const [combo, setCombo] = useState<ComboFilter>('all');
   const deferred = useDeferredValue(query);
-  const rows = sortRows(view.rows.filter(row => matchesQuery(row, deferred) && matchesCombo(row, combo) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort.key, sort.descending, signalTime);
-  const combos = (view.sources.combos ?? []).filter(item => item.enabled && item.pairs > 0);
-  const customCount = view.rows.filter(row => row.custom).length;
-  const filters: { id: ComboFilter; label: string }[] = [{ id: 'all', label: '全部' }, ...combos.map(item => ({ id: item.combo, label: comboShort(item.combo) })), ...(customCount ? [{ id: 'custom' as const, label: '手动' }] : [])];
-  const multi = filters.length > 2 || customCount > 0;
-  const counts = { verified: 0, review: 0, mismatch: 0 };
-  for (const row of view.rows) counts[row.identity]++;
-  // 样本过期的行不算机会，也不高亮：最后一个样本到过线不代表现在还在线上。
-  const hits = view.rows.filter(row => !isStale(row, signalTime) && (signal(row)?.gap ?? -1) >= 0).length;
-  const blocked = blockedAtEntry(view.rows, signalTime);
+  const rows = useMemo(
+    () => sortRows(view.rows.filter(row => matchesQuery(row, deferred) && matchesCombo(row, combo) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort.key, sort.descending, signalTime),
+    [view.rows, deferred, combo, onlyEnabled, sort.key, sort.descending, signalTime],
+  );
+  const { filters, multi, counts, hits, blocked } = useMemo(() => {
+    const enabledCombos = (view.sources.combos ?? []).filter(item => item.enabled && item.pairs > 0);
+    const customN = view.rows.filter(row => row.custom).length;
+    const filterList: { id: ComboFilter; label: string }[] = [
+      { id: 'all', label: '全部' },
+      ...enabledCombos.map(item => ({ id: item.combo, label: comboShort(item.combo) })),
+      ...(customN ? [{ id: 'custom' as const, label: '手动' }] : []),
+    ];
+    const idCounts = { verified: 0, review: 0, mismatch: 0 };
+    for (const row of view.rows) idCounts[row.identity]++;
+    // 样本过期的行不算机会，也不高亮：最后一个样本到过线不代表现在还在线上。
+    const hitN = view.rows.filter(row => !isStale(row, signalTime) && (signal(row)?.gap ?? -1) >= 0).length;
+    return {
+      filters: filterList,
+      multi: filterList.length > 2 || customN > 0,
+      counts: idCounts,
+      hits: hitN,
+      blocked: blockedAtEntry(view.rows, signalTime),
+    };
+  }, [view.rows, view.sources.combos, signalTime]);
   const trading = view.trading;
   const simple = mode === 'simple';
   const changeMode = (next: OverviewMode) => {
@@ -113,60 +169,67 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
   };
   const header = (key: SortKey, text: string, num = true, hint?: string) => <th className={num ? 'num' : undefined} title={hint} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>
     <button type="button" aria-pressed={sort.key === key} onClick={() => setSort(current => ({ key, descending: current.key === key ? !current.descending : key !== 'symbol' && key !== 'kind' }))}>{text}{sort.key === key ? sort.descending ? ' ↓' : ' ↑' : ''}</button></th>;
-  const changePairMode = async (row: StateRow, targetMode: PairStrategyMode) => {
-    if (writeBusyRef.current !== null) return;
-    const currentMode = pairStrategyMode(row);
-    const unlinked = isLegacyUnlinked(row, viewRef.current.trading.pairs);
-    if (targetMode === currentMode && !unlinked) return;
-    if (row.identity === 'mismatch' && targetMode !== 'off') return;
-    const varPair = isVarPair(row);
-    if (varPair && targetMode === 'adaptive') return;
-    const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
-    const baseRevision = viewRef.current.settings.revision;
-    const liveOnBefore = viewRef.current.trading.on;
-    const confirmOpts = pairModeConfirmOptions({
-      label,
-      targetMode,
-      currentMode,
-      varPair,
-      identity: row.identity,
-      eligible: row.eligible,
-      liveOn: liveOnBefore,
-      wasInLive: viewRef.current.trading.pairs.includes(row.key),
-    });
-    if (confirmOpts) {
-      const ok = await dialog.confirm(confirmOpts.message, {
-        title: confirmOpts.title,
-        confirmLabel: confirmOpts.confirmLabel,
-        tone: confirmOpts.tone,
+  const onChangeMode = useCallback((row: StateRow, targetMode: PairStrategyMode) => {
+    void (async () => {
+      if (writeBusyRef.current !== null) return;
+      const currentMode = pairStrategyMode(row);
+      const unlinked = isLegacyUnlinked(row, viewRef.current.trading.pairs);
+      if (targetMode === currentMode && !unlinked) return;
+      if (row.identity === 'mismatch' && targetMode !== 'off') return;
+      const varPair = isVarPair(row);
+      if (varPair && targetMode === 'adaptive') return;
+      const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
+      const baseRevision = viewRef.current.settings.revision;
+      const liveOnBefore = viewRef.current.trading.on;
+      const confirmOpts = pairModeConfirmOptions({
+        label,
+        targetMode,
+        currentMode,
+        varPair,
+        identity: row.identity,
+        eligible: row.eligible,
+        liveOn: liveOnBefore,
+        wasInLive: viewRef.current.trading.pairs.includes(row.key),
       });
-      if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
-      if (viewRef.current.trading.on !== liveOnBefore) {
-        void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
-        return;
+      if (confirmOpts) {
+        const ok = await dialogRef.current.confirm(confirmOpts.message, {
+          title: confirmOpts.title,
+          confirmLabel: confirmOpts.confirmLabel,
+          tone: confirmOpts.tone,
+        });
+        if (!ok || !dialogRef.current.isAlive() || writeBusyRef.current !== null) return;
+        if (viewRef.current.trading.on !== liveOnBefore) {
+          void dialogRef.current.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+          return;
+        }
       }
-    }
-    const latestRow = viewRef.current.rows.find(item => item.key === row.key);
-    if (!latestRow) return;
-    void enableWrite.run(
-      `mode:${row.key}`,
-      async () => {
-        await dexCommand('pair-mode', pairModeBody(row.key, targetMode, {
-          confirmSpec: confirmOpts?.confirmSpec,
-          revision: baseRevision,
-        }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
-        await onChanged().catch(() => {});
-      },
-      () => {
-        if (targetMode === 'off') return `${label} 已停用${latestRow.position ? '，已有实盘持仓照常平仓' : ''}`;
-        if (varPair) return `${label} 已开启仅采集（含 Var 腿不上实盘）`;
-        const modeName = targetMode === 'adaptive' ? '自适应套利' : '普通策略';
-        return `${label} 已设为「${modeName}」${liveOnBefore ? '，已同步实盘白名单并按信号下单' : '，已同步入实盘清单（打开实盘总开关后下单）'}`;
-      },
-    );
-  };
-  const enableProps = { now: view.now, signalTime, multi, busy: enableWrite.busy !== null, tradingPairs: trading.pairs, onChangeMode: (row: StateRow, targetMode: PairStrategyMode) => { void changePairMode(row, targetMode); } };
-  const pairFoot = [...combos.map(item => `${comboShort(item.combo)} ${item.pairs}`), customCount ? `手动 ${customCount}` : '', counts.review ? `待确认 ${counts.review}` : '', counts.mismatch ? `规格不同 ${counts.mismatch}` : ''].filter(Boolean).join(' · ');
+      const latestRow = viewRef.current.rows.find(item => item.key === row.key);
+      if (!latestRow) return;
+      void enableRunRef.current(
+        `mode:${row.key}`,
+        async () => {
+          await dexCommand('pair-mode', pairModeBody(row.key, targetMode, {
+            confirmSpec: confirmOpts?.confirmSpec,
+            revision: baseRevision,
+          }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
+          await onChangedRef.current().catch(() => {});
+        },
+        () => {
+          if (targetMode === 'off') return `${label} 已停用${latestRow.position ? '，已有实盘持仓照常平仓' : ''}`;
+          if (varPair) return `${label} 已开启仅采集（含 Var 腿不上实盘）`;
+          const modeName = targetMode === 'adaptive' ? '自适应套利' : '普通策略';
+          return `${label} 已设为「${modeName}」${liveOnBefore ? '，已同步实盘白名单并按信号下单' : '，已同步入实盘清单（打开实盘总开关后下单）'}`;
+        },
+      );
+    })();
+  }, []);
+  const busy = enableWrite.busy !== null;
+  const pairFoot = useMemo(() => [
+    ...filters.slice(1).filter(item => item.id !== 'custom').map(item => `${item.label} ${(view.sources.combos ?? []).find(c => c.combo === item.id)?.pairs ?? 0}`),
+    view.rows.some(row => row.custom) ? `手动 ${view.rows.filter(row => row.custom).length}` : '',
+    counts.review ? `待确认 ${counts.review}` : '',
+    counts.mismatch ? `规格不同 ${counts.mismatch}` : '',
+  ].filter(Boolean).join(' · '), [filters, view.sources.combos, view.rows, counts.review, counts.mismatch]);
   return <>
     <section className="vl-metrics" aria-label="概览">
       <Metric label="开仓机会" value={signalTime === null ? '—' : `${hits} 个`} tone={hits ? 'up' : ''} accent={hits > 0} foot={signalTime === null ? '等待读取最新行情' : `${hits ? '价差偏离已到开仓线，表格里绿色高亮；含只采集、不下单的配对' : '暂时没有配对的偏离到开仓线'}${blocked ? ` · 已启用的里到线被挡 ${blocked} 个，原因见表格` : ''}`} />
@@ -196,7 +259,9 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
             {header('cost', '交易成本', true, '开仓加平仓、两条腿合计，不含滑点；小字分列买卖价差（盘口成本）与往返手续费')}</tr></thead>
           : <thead><tr>{header('symbol', '标的', false)}<th title="一键切换策略模式，并自动同步双行情流配对到实盘白名单">策略模式</th>{header('kind', '类别 · 时段', false)}{header('mid', '中间价基差')}<th className="num">基线</th>{header('z', '偏离 σ')}
             <th className="num">卖 A / 买 A</th>{header('cost', '往返成本', true, '开仓加平仓、两条腿合计，不含滑点；小字分列买卖价差（盘口成本）与往返手续费')}{header('gap', '信号')}<th className="num">资金费（年化）</th>{header('samples', '24h 样本')}</tr></thead>}
-        <tbody>{rows.map(row => simple ? <SimpleRow key={row.key} row={row} {...enableProps} /> : <Row key={row.key} row={row} {...enableProps} />)}</tbody>
+        <tbody>{rows.map(row => simple
+          ? <SimpleRow key={row.key} row={row} now={view.now} signalTime={signalTime} multi={multi} busy={busy} unlinked={isLegacyUnlinked(row, trading.pairs)} onChangeMode={onChangeMode} />
+          : <Row key={row.key} row={row} now={view.now} signalTime={signalTime} multi={multi} busy={busy} unlinked={isLegacyUnlinked(row, trading.pairs)} onChangeMode={onChangeMode} />)}</tbody>
       </table></div> : <TableEmpty>{view.rows.length ? '没有符合筛选的配对' : view.sources.venues.some(item => item.catalog.ok) ? '开着的组合里还没有配对的报价；可在实盘准备页开启组合或添加手动配对' : '正在读取各场所的目录…'}</TableEmpty>}
       <details className="vl-help">
         <summary>这些数字怎么看</summary>
@@ -270,12 +335,11 @@ function SymbolCell({ row, multi, simple }: { row: StateRow; multi: boolean; sim
     {row.identity !== 'verified' && !(simple && confirmed) ? <Badge tone={row.identity === 'mismatch' ? 'bad' : row.eligible ? 'ok' : 'warn'}>{confirmed ? '已确认' : IDENTITY_LABELS[row.identity]}</Badge> : null}
     <small>{simple ? [row.name, row.kindName].filter(Boolean).join(' · ') : row.name}</small></td>;
 }
-type EnableProps = { row: StateRow; now: number; signalTime: number | null; multi: boolean; busy: boolean; tradingPairs: readonly string[]; onChangeMode: (row: StateRow, mode: PairStrategyMode) => void };
-function EnableCell({ row, now, busy, tradingPairs, onChangeMode }: EnableProps) {
+type EnableProps = { row: StateRow; now: number; signalTime: number | null; multi: boolean; busy: boolean; unlinked: boolean; onChangeMode: (row: StateRow, mode: PairStrategyMode) => void };
+function EnableCell({ row, now, busy, unlinked, onChangeMode }: EnableProps) {
   const mode = pairStrategyMode(row);
   const varPair = isVarPair(row);
   const mismatchLocked = mode === 'off' && row.identity === 'mismatch';
-  const unlinked = isLegacyUnlinked(row, tradingPairs);
   const options: { id: PairStrategyMode; label: string; hint: string }[] = varPair
     ? [
         { id: 'off', label: '关', hint: '停用采集跟踪' },
@@ -331,7 +395,7 @@ function GateLine({ note }: { note: GateNote | null }) {
   return note ? <small className={`vl-gate-note ${note.tone}`} title={note.title}>{note.text}</small> : null;
 }
 
-function SimpleRow(props: EnableProps) {
+const SimpleRow = memo(function SimpleRow(props: EnableProps) {
   const { row, now, multi } = props;
   const progress = entryProgress(row);
   const stale = isStale(row, props.signalTime);
@@ -354,9 +418,9 @@ function SimpleRow(props: EnableProps) {
     <td>{sides ? <span className="vl-sides"><span className="vl-side sell">卖 {venueShort(sides.sell)}</span><span className="vl-side buy">买 {venueShort(sides.buy)}</span></span> : <span className="vl-dim">—</span>}</td>
     <CostCell row={row} />
   </tr>;
-}
+});
 
-function Row(props: EnableProps) {
+const Row = memo(function Row(props: EnableProps) {
   const { row, now, multi } = props;
   const hit = signal(row);
   const funding = fundingAnnual(row.aFunding, row.bFunding);
@@ -375,4 +439,4 @@ function Row(props: EnableProps) {
     <td className="num">{funding.a} / {funding.b}<small>{venueShort(row.a.venue)} / {venueShort(row.b.venue)}</small></td>
     <td className="num">{row.samples24h}</td>
   </tr>;
-}
+});

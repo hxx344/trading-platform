@@ -15,8 +15,8 @@ import {
   formatBenchMs, formatBenchStats, orderBenchConfirmText, orderBenchRunConfirmed, parseOrderBenchView, previewProbeOrder, validateOrderBenchForm,
 } from '../src/varlighter/varlighter-order-bench-form.ts';
 import {
-  DEFAULT_LEAD_FORM, applyCandidate, buildAnalyzeSeriesRows, buildAnalyzeXcorrRows, buildBucketRows, catalogSummaryText,
-  formFromConfig, formatDbBytes, formatEventVenue, formatLagMs, lagTone, lagVerdict, leadWatcherRequest,
+  DEFAULT_LEAD_FORM, applyCandidate, buildAnalyzeSeriesRows, buildAnalyzeXcorrRows, buildBucketRows, catalogSummaryText, createLeadCatalogCache,
+  formFromConfig, formatDbBytes, formatEventVenue, formatLagMs, lagTone, lagVerdict, leadCatalogNeedsRefresh, leadWatcherRequest, mergeCompactLeadView,
 } from '../src/varlighter/varlighter-lead-form.ts';
 import {
   EMPTY_PAIR_FORM, backtestBody, bps, bytesPerDay, chartRange, chartRows, comboLabel, comboShort, customPairKey, customPairRequest, directionLabel, directionShort, fundingAnnual, globalBaseFields, globalFields, globalForm, globalRequest, parseState,
@@ -1031,4 +1031,67 @@ test('order-bench tab helpers: route, preview matches server, validation, mode b
   ]) {
     assert.equal(canManualClosePosition(blocked), false, `${blocked.state}:${blocked.closeReason}`);
   }
+});
+
+test('VarLighterLead compact 缓存与 catalogVersion 变更协同：复用引用、版本变更或旧端降级触发全量刷新', () => {
+  const emptyContracts = {
+    binance_perp: [],
+    binance_spot: [],
+    binance_equity: [],
+    hl_xyz: [],
+    coinbase_spot: [],
+    okx_perp: [],
+    bybit_perp: [],
+  };
+  const emptySources = {
+    binance_perp: { ok: 1000, count: 1, error: null },
+    binance_spot: { ok: 1000, count: 0, error: null },
+    binance_equity: { ok: null, count: 0, error: null },
+    hl_xyz: { ok: 1000, count: 0, error: null },
+    coinbase_spot: { ok: 1000, count: 0, error: null },
+    okx_perp: { ok: 1000, count: 0, error: null },
+    bybit_perp: { ok: 1000, count: 0, error: null },
+  };
+  const fullView = {
+    now: 1000,
+    maxWatchers: 3,
+    retentionDays: 7,
+    catalogVersion: 2,
+    catalog: {
+      loading: false,
+      at: 1000,
+      sources: emptySources,
+      contracts: { ...emptyContracts, binance_perp: [{ symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT' }] },
+    },
+    dexCatalogs: { lighter: [{ symbol: 'BTC', mark: 100 }], rh: [], entropy: [] },
+    candidates: [{ symbol: 'BTC', kind: 'crypto', leads: { binance_perp: 'BTCUSDT' }, targets: { lighter: 'BTC' }, leadCount: 1, targetCount: 1 }],
+    storage: { file: 'lead.sqlite', retentionDays: 7, error: null, dbBytes: 1024, totalEvents: 0, totalGridPoints: 0, symbols: [] },
+    watchers: [],
+  };
+  const cache = createLeadCatalogCache(fullView);
+  const compactSame = {
+    ...fullView,
+    now: 3000,
+    catalog: { loading: false, at: 1000, sources: emptySources, contracts: emptyContracts },
+    dexCatalogs: { lighter: [], rh: [], entropy: [] },
+    candidates: [],
+    storage: { ...fullView.storage, totalEvents: 5 },
+  };
+  assert.equal(leadCatalogNeedsRefresh(compactSame, cache), false);
+  const merged = mergeCompactLeadView(compactSame, cache);
+  assert.equal(merged.now, 3000);
+  assert.equal(merged.storage.totalEvents, 5);
+  assert.equal(merged.catalog.contracts, fullView.catalog.contracts, '保留原有 contracts 引用以避免 datalist 重渲染');
+  assert.equal(merged.dexCatalogs, fullView.dexCatalogs);
+  assert.equal(merged.candidates, fullView.candidates);
+
+  assert.equal(leadCatalogNeedsRefresh({ ...compactSame, catalogVersion: 3 }, cache), true, 'catalogVersion 递增时须回源拉全量');
+
+  // 旧服务端未返回 catalogVersion 时：loading 由 true -> false 或源数量变化时刷新
+  const legacyFull = { ...fullView, catalogVersion: undefined, catalog: { ...fullView.catalog, loading: true } };
+  const legacyCache = createLeadCatalogCache(legacyFull);
+  const legacyStillLoading = { ...compactSame, catalogVersion: undefined, catalog: { loading: true, at: 1000, sources: emptySources, contracts: emptyContracts } };
+  assert.equal(leadCatalogNeedsRefresh(legacyStillLoading, legacyCache), false);
+  const legacyDone = { ...compactSame, catalogVersion: undefined, catalog: { loading: false, at: 1000, sources: emptySources, contracts: emptyContracts } };
+  assert.equal(leadCatalogNeedsRefresh(legacyDone, legacyCache), true);
 });

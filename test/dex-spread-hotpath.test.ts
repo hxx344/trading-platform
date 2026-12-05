@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { TRACKER_REBUILD_MS, SETTINGS_KEY, createVarLighterEngine } from '../src/varlighter/engine.ts';
+import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, createLiveTrader, type LivePosition } from '../src/varlighter/live.ts';
 import { createLiveSummary, summaryRowOf } from '../src/varlighter/live-summary.ts';
@@ -489,4 +490,132 @@ test('基线预热：不会开仓的配对采样时不预热；后台循环在�
     await loop;
     looped.engine.close();
   }
+});
+
+test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑窗边界、eventsByKind 索引查询与 readiness 轻量化', async t => {
+  const { dir, closing } = tempDir(t), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  closing(() => store.close());
+  const keys = createLiveKeysStore(dir);
+  keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
+  keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
+
+  const arbClosed = (id: string, closedAt: number, netUsd: number): LivePosition => ({
+    ...closedLive(id, LIVE_BTC, closedAt, { reason: 'revert', qty: 1, netUsd }),
+    orders: [
+      { role: 'openA', leg: 'a', venue: 'rh', side: 'sell', clientId: 1, qty: 1, filledQty: 1, expectedPrice: 100, limitPrice: 100, avgPrice: 100, slippageBps: 0.2, signalAt: closedAt - 10_010, sentAt: closedAt - 10_000, ackAt: closedAt - 9_950, confirmAt: closedAt - 9_900, confirmSource: 'ws', status: '已成交' },
+      { role: 'openB', leg: 'b', venue: 'lighter', side: 'buy', clientId: 2, qty: 1, filledQty: 1, expectedPrice: 100, limitPrice: 100, avgPrice: 100, slippageBps: 0.3, signalAt: closedAt - 10_010, sentAt: closedAt - 10_000, ackAt: closedAt - 9_950, confirmAt: closedAt - 9_900, confirmSource: 'ws', status: '已成交' },
+    ],
+    strategy: { notionalUsd: 100, entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0, bFeeBps: 0, estimated: false, arb: true },
+  });
+
+  // T0 = 2026-11-23T15:00:00Z（当天 UTC 起点 00:00:00Z）
+  const utcDay0 = Math.floor(T0 / DAY) * DAY;
+  store.setState(SETTINGS_KEY, settingsOf({ [LIVE_BTC]: { ...DEFAULT_SYMBOL, enabled: false } }, { ...DEFAULT_GLOBAL, minSamples: 10 }, ['rh|lighter']), T0);
+  store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: [LIVE_BTC], clipUsd: 100, maxPairNotionalUsd: 300 }, T0);
+  store.addSamples(Array.from({ length: 12 }, (_, index) => sample(LIVE_BTC, T0 - (12 - index) * 60_000, 100)));
+
+  // 1) 超 24h 且前一天；2) 23.5h 前（在 24h 窗口内，前一天 UTC）；3) 1h 前（在 24h 窗口内，当天 UTC）
+  store.saveLive(arbClosed('arb-old', T0 - 25 * 3_600_000, 1.0));
+  store.saveLive(arbClosed('arb-yest-win', T0 - 23.5 * 3_600_000, 2.0));
+  store.saveLive(arbClosed('arb-today', T0 - 3_600_000, 3.0));
+
+  // 插入 45 条 live 事件后再追加 1200 条非 live 事件，确保只读取最近 1000 条会漏掉旧 live 事件
+  for (let i = 1; i <= 45; i++) store.event(T0 - 100_000 + i * 10, 'live', LIVE_BTC, `live-ev-${i}`);
+  for (let i = 1; i <= 1200; i++) store.event(T0 - 50_000 + i, 'settings', null, `other-${i}`);
+
+  let clock = T0;
+  const engine = createVarLighterEngine({
+    store,
+    now: () => clock,
+    log: () => {},
+    fetchImpl: async () => Response.json({ code: 200, order_book_details: [MARKET] }),
+    connect: () => new FakeSocket(),
+    liveKeys: keys,
+    signerProblem: () => null,
+    traders: () => { throw new Error('不该下单'); },
+  });
+  closing(() => engine.close());
+  await engine.refreshCatalog(AbortSignal.timeout(1000), 'rh');
+  await engine.refreshCatalog(AbortSignal.timeout(1000), 'lighter');
+
+  const spies = {
+    closed: t.mock.method(store, 'liveClosed'),
+    net: t.mock.method(store, 'liveNetSince'),
+    events: t.mock.method(store, 'events'),
+    count: t.mock.method(store, 'countSince'),
+    firstAt: t.mock.method(store, 'firstAt'),
+    scan: t.mock.method(store, 'baselineScan'),
+  };
+
+  // 同日连续调用 state() / arb()：liveClosed(400) 与 liveNetSince(dayStart) 各自仅查 1 次
+  const s1 = engine.views.state();
+  const a1 = engine.views.arb();
+  const s2 = engine.views.state();
+  const a2 = engine.views.arb();
+  assert.equal(spies.closed.mock.callCount(), 1, '同版本号同日内 state/arb 共用 liveClosed(400) 缓存');
+  assert.equal(spies.net.mock.callCount(), 1, '同版本号同日内 state/arb 共用 liveNetSince 缓存');
+  assert.ok(Math.abs(s1.trading.todayNetUsd - 3.0) < 1e-9);
+  assert.ok(Math.abs(a1.summary.todayNetUsd - 3.0) < 1e-9);
+  assert.ok(Math.abs(a1.summary.totalNetUsd - 6.0) < 1e-9);
+  assert.equal(a1.candidates[0]!.telemetry.trades, 2);
+  assert.deepEqual([s2.trading.todayNetUsd, a2.summary.todayNetUsd], [s1.trading.todayNetUsd, a1.summary.todayNetUsd]);
+
+  // 写入新已平仓：liveClosedVersion 自增立即失效缓存
+  store.saveLive(arbClosed('arb-today-2', clock + 1_000, 4.5));
+  clock += 2_000;
+  const s3 = engine.views.state();
+  const a3 = engine.views.arb();
+  assert.equal(spies.closed.mock.callCount(), 2);
+  assert.equal(spies.net.mock.callCount(), 2);
+  assert.ok(Math.abs(s3.trading.todayNetUsd - 7.5) < 1e-9);
+  assert.equal(a3.candidates[0]!.telemetry.trades, 3);
+
+  // 跨 UTC 零点且 arb-yest-win 跨出 24h 窗口：无需新写库，缓存键精确感知 dayStart 与 24h 上界
+  clock = utcDay0 + DAY + 1_000;
+  const aMidnight = engine.views.arb();
+  assert.equal(spies.closed.mock.callCount(), 2, '跨日无需重查 liveClosed，仅重算今日/24h 归集');
+  assert.equal(spies.net.mock.callCount(), 3, '跨 UTC 日须重新查询当天 liveNetSince');
+  assert.equal(aMidnight.summary.todayNetUsd, 0);
+  assert.ok(Math.abs(aMidnight.summary.totalNetUsd - 10.5) < 1e-9);
+  assert.equal(aMidnight.candidates[0]!.telemetry.todayNetUsd, 0);
+  assert.equal(aMidnight.candidates[0]!.telemetry.trades, 2, 'arb-yest-win 已过 24h 滑窗应精确淘汰');
+
+  // liveView() 使用 eventsByKind('live', 40)：被 1200 条其他事件隔开也能准确拿满 40 条且不调用全表 events()
+  const lv = engine.views.live();
+  assert.equal(spies.events.mock.callCount(), 0);
+  assert.equal(lv.events.length, 40);
+  assert.equal(lv.events[0]!.message, 'live-ev-45');
+  assert.equal(lv.events[39]!.message, 'live-ev-6');
+
+  // readiness() 不触发完整 state() 的重查库操作
+  const closedBefore = spies.closed.mock.callCount();
+  const netBefore = spies.net.mock.callCount();
+  const countBefore = spies.count.mock.callCount();
+  const firstBefore = spies.firstAt.mock.callCount();
+  const scanBefore = spies.scan.mock.callCount();
+  const rd = engine.views.readiness();
+  assert.ok(rd.items.some(item => item.key === 'enabled' && item.status === 'ok'));
+  assert.ok(rd.items.some(item => item.key === 'identity' && item.status === 'ok'));
+  assert.ok(rd.items.some(item => item.key === 'live'));
+  assert.deepEqual(
+    [spies.closed.mock.callCount(), spies.net.mock.callCount(), spies.count.mock.callCount(), spies.firstAt.mock.callCount(), spies.scan.mock.callCount()],
+    [closedBefore, netBefore, countBefore, firstBefore, scanBefore],
+    'readiness() 不得再调用完整 state() 引发查库',
+  );
+
+  // 跨连接写入（模拟独立执行进程写入平仓）：PRAGMA data_version 递增使缓存立即失效
+  const extStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  try {
+    extStore.saveLive(arbClosed('arb-ext-conn', clock - 100, 5.5));
+  } finally {
+    extStore.close();
+  }
+  const sExt = engine.views.state();
+  const aExt = engine.views.arb();
+  assert.equal(spies.closed.mock.callCount(), closedBefore + 1, '跨连接写入后 state()/arb() 仅刷新 1 次 liveClosed');
+  assert.equal(spies.net.mock.callCount(), netBefore + 1, '跨连接写入后须重算当日净盈亏');
+  assert.ok(Math.abs(sExt.trading.todayNetUsd - 5.5) < 1e-9);
+  assert.ok(Math.abs(aExt.summary.todayNetUsd - 5.5) < 1e-9);
+  assert.ok(Math.abs(aExt.summary.totalNetUsd - 16.0) < 1e-9);
+  assert.equal(aExt.candidates[0]!.telemetry.trades, 3);
 });

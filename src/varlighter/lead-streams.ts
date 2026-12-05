@@ -840,6 +840,25 @@ export function createLeadTester(options: LeadTesterOptions) {
   const catalogStatuses = emptyCatalogStatuses();
   let catalogAt: number | null = null;
   let catalogInflight: Promise<void> | null = null;
+  let catalogVersion = 1;
+  const refCatalogSigs: Record<Exclude<LeadRefSource, 'binance_equity'>, string> = {
+    binance_perp: '',
+    binance_spot: '',
+    hl_xyz: '',
+    okx_perp: '',
+    bybit_perp: '',
+    coinbase_spot: '',
+  };
+  const dexSigOf = (allDex: Record<LeadVenue, readonly MarketSpec[]>): string =>
+    LEAD_VENUES.map(v => `${v}:${(allDex[v] ?? []).map(m => m.symbol).join(',')}`).join('|');
+  let lastDexCatalogSig = dexSigOf(dexMarkets());
+  function syncDexCatalogVersion(allDex: Record<LeadVenue, readonly MarketSpec[]>): void {
+    const sig = dexSigOf(allDex);
+    if (sig !== lastDexCatalogSig) {
+      lastDexCatalogSig = sig;
+      catalogVersion++;
+    }
+  }
 
   const watchers = new Map<string, StoredWatcherRow>();
   const runtimes = new Map<string, WatcherRuntime>();
@@ -888,7 +907,7 @@ export function createLeadTester(options: LeadTesterOptions) {
       return { file: 'lead.sqlite', retentionDays: LEAD_RETENTION_DAYS, error: storageError, dbBytes: null, totalEvents: 0, totalGridPoints: 0, symbols: [] };
     }
     const t = now();
-    if (!storageSummaryCache || t - storageSummaryCache.at >= STORAGE_SUMMARY_TTL_MS) {
+    if (!storageSummaryCache || t < storageSummaryCache.at || t - storageSummaryCache.at >= STORAGE_SUMMARY_TTL_MS) {
       try {
         storageSummaryCache = { at: t, view: leadStore.summary() };
         storageError = null;
@@ -903,6 +922,81 @@ export function createLeadTester(options: LeadTesterOptions) {
 
   function invalidateStorageSummary(): void {
     storageSummaryCache = null;
+  }
+
+  const isRefSource = (src: LeadSource): src is LeadRefSource =>
+    (LEAD_REF_SOURCES as readonly string[]).includes(src);
+  const isDexVenue = (src: LeadSource): src is LeadVenue =>
+    (LEAD_VENUES as readonly string[]).includes(src);
+
+  /** 常规 1s 刷盘不击穿 30s 存储摘要 TTL，改为内存中不可变累加计数（保持 at 不变，由 30s TTL 定期校准 dbBytes 与精确行数）。 */
+  function applyFlushedSummary(evs: readonly PersistLeadEvent[], grids: readonly PersistLeadGrid[]): void {
+    if (!storageSummaryCache || (!evs.length && !grids.length)) return;
+    const prev = storageSummaryCache.view;
+    const bySymbol = new Map<string, {
+      symbol: string;
+      events: number;
+      gridPoints: number;
+      firstAt: number | null;
+      lastAt: number | null;
+      leads: Set<LeadRefSource>;
+      targets: Set<LeadVenue>;
+    }>();
+    for (const item of prev.symbols) {
+      bySymbol.set(item.symbol, {
+        symbol: item.symbol,
+        events: item.events,
+        gridPoints: item.gridPoints,
+        firstAt: item.firstAt,
+        lastAt: item.lastAt,
+        leads: new Set(item.leads),
+        targets: new Set(item.targets),
+      });
+    }
+    const ensureEntry = (symbol: string) => {
+      let item = bySymbol.get(symbol);
+      if (!item) {
+        item = { symbol, events: 0, gridPoints: 0, firstAt: null, lastAt: null, leads: new Set(), targets: new Set() };
+        bySymbol.set(symbol, item);
+      }
+      return item;
+    };
+    const widenAt = (item: { firstAt: number | null; lastAt: number | null }, at: number) => {
+      item.firstAt = item.firstAt === null ? at : Math.min(item.firstAt, at);
+      item.lastAt = item.lastAt === null ? at : Math.max(item.lastAt, at);
+    };
+    for (const ev of evs) {
+      const item = ensureEntry(ev.symbol);
+      item.events++;
+      widenAt(item, ev.at);
+    }
+    for (const pt of grids) {
+      const item = ensureEntry(pt.symbol);
+      item.gridPoints++;
+      widenAt(item, pt.at);
+      if (isRefSource(pt.source)) item.leads.add(pt.source);
+      else if (isDexVenue(pt.source)) item.targets.add(pt.source);
+    }
+    const symbols = [...bySymbol.values()]
+      .sort((a, b) => a.symbol.localeCompare(b.symbol))
+      .map(item => ({
+        symbol: item.symbol,
+        events: item.events,
+        gridPoints: item.gridPoints,
+        firstAt: item.firstAt,
+        lastAt: item.lastAt,
+        leads: LEAD_REF_SOURCES.filter(s => item.leads.has(s)),
+        targets: LEAD_VENUES.filter(v => item.targets.has(v)),
+      }));
+    storageSummaryCache = {
+      at: storageSummaryCache.at,
+      view: {
+        ...prev,
+        totalEvents: prev.totalEvents + evs.length,
+        totalGridPoints: prev.totalGridPoints + grids.length,
+        symbols,
+      },
+    };
   }
 
   function enqueueGrid(pt: PersistLeadGrid): void {
@@ -934,7 +1028,7 @@ export function createLeadTester(options: LeadTesterOptions) {
     try {
       leadStore.flushBatch(evs, grids);
       lastWriteError = null;
-      invalidateStorageSummary();
+      applyFlushedSummary(evs, grids);
     } catch (error) {
       const msg = errorText(error);
       lastWriteError = msg;
@@ -1059,7 +1153,6 @@ export function createLeadTester(options: LeadTesterOptions) {
     flushNow();
     try {
       leadStore?.endRun(rt.runId, wall);
-      invalidateStorageSummary();
     } catch (error) {
       lastWriteError = errorText(error);
     }
@@ -1123,6 +1216,11 @@ export function createLeadTester(options: LeadTesterOptions) {
         const raw = await loader();
         const entries = parser(raw);
         catalogContracts[src] = entries;
+        const sig = entries.map(e => `${e.symbol}:${e.baseAsset}:${e.quoteAsset}:${e.contractType ?? ''}`).join('\n');
+        if (sig !== refCatalogSigs[src]) {
+          refCatalogSigs[src] = sig;
+          catalogVersion++;
+        }
         catalogStatuses[src] = { ok: now(), count: entries.length, error: null };
       } catch (error) {
         catalogStatuses[src] = { ...catalogStatuses[src], error: errorText(error) };
@@ -1158,6 +1256,7 @@ export function createLeadTester(options: LeadTesterOptions) {
     if (!compact && options?.fetchCatalog !== false) void loadCatalog(false);
     syncWaitingWatchers();
     const allDex = dexMarkets();
+    syncDexCatalogVersion(allDex);
     const candidates = compact ? [] : buildLeadCandidates(catalogContracts, allDex);
     const dexCatalogs = compact
       ? { lighter: [], rh: [], entropy: [] }
@@ -1220,6 +1319,7 @@ export function createLeadTester(options: LeadTesterOptions) {
       now: wall,
       maxWatchers: LEAD_MAX_WATCHERS,
       retentionDays: LEAD_RETENTION_DAYS,
+      catalogVersion,
       catalog: catalogView(compact),
       dexCatalogs,
       candidates,
@@ -1239,6 +1339,7 @@ export function createLeadTester(options: LeadTesterOptions) {
     }
 
     const allDex = dexMarkets();
+    syncDexCatalogVersion(allDex);
     for (const venue of LEAD_VENUES) {
       const sym = config.targets[venue];
       if (!sym) continue;

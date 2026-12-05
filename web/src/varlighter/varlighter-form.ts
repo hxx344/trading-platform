@@ -5,7 +5,7 @@ import type { AccountFunding, AccountTrade, AccountVenue } from '../../../src/va
 import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
-import type { ScalpExit, ScalpHow, ScalpParams } from '../../../src/varlighter/scalp.ts';
+import type { ScalpExit, ScalpHow, ScalpParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
@@ -1061,4 +1061,102 @@ export function rebateAudit(input: RebateAuditInput): RebateAuditResult | null {
   const realRoundTripBps = realOneWayBps !== null ? realOneWayBps * 2 : null;
   const deltaOneWayBps = realOneWayBps !== null && finite(input.assumedFeeBps) ? realOneWayBps - input.assumedFeeBps : null;
   return { rebateUsdAtPayout, rebateUsdAtTrade, rebatePctOfTotalFee, rebatePctOfEntropyHalf, realOneWayBps, realRoundTripBps, deltaOneWayBps };
+}
+
+export type BenchBadgeTone = 'ok' | 'warn' | 'bad' | 'info' | '';
+
+export function entropyAccountModeBadge(mode: string | null): { tone: BenchBadgeTone; label: string } | null {
+  if (!mode) return null;
+  if (mode === 'unifiedAccount') return { tone: 'warn', label: '统一账户（unifiedAccount）' };
+  if (mode === 'default' || mode === 'disabled') return { tone: 'ok', label: `手动分账（${mode}）` };
+  if (mode === 'portfolioMargin') return { tone: 'warn', label: '组合保证金（portfolioMargin）' };
+  if (mode === 'dexAbstraction') return { tone: 'warn', label: '旧版 DEX 抽象（dexAbstraction）' };
+  return { tone: 'info', label: mode };
+}
+
+export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'short'): string {
+  if (!finite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  const power = bytes >= 1024 ** 3 ? 3 : bytes >= 1024 ** 2 ? 2 : 1;
+  const size = (bytes / 1024 ** power).toFixed(power === 3 ? 2 : 1);
+  const prefix = ['', 'K', 'M', 'G'][power];
+  return units === 'iec' ? `${Number(size)} ${prefix}iB` : `${size} ${prefix}B`;
+}
+
+/** 格式化剥头皮费率基点（最多保留 4 位有效小数并去掉尾零，如 -0.2592 / 0.864 / 0.9）。 */
+export function formatScalpFeeBps(value: number | null | undefined, maxDecimals = 4): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  const fixed = value.toFixed(maxDecimals).replace(/\.?0+$/, '');
+  return fixed === '-0' ? '0' : fixed;
+}
+
+export const SCALP_PRESETS: readonly ScalpPreset[] = [
+  {
+    id: 'sndk_balanced',
+    name: '高波稳健反手',
+    tagline: '高波美股 · 1000ms / 8bp / 反手 / 限价2bp',
+    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
+    note: '72h 实测 700ms 延迟下 188 笔 +$240.9（均笔 +12.8±3.2 bps，去 Top5 +$161.8），实盘名义 $500 控制穿档。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'sndk_impulse',
+    name: '短窗强脉冲',
+    tagline: '高波短窗强脉冲 · 500ms / 10bp / 反手 / 限价1.5bp',
+    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
+    note: '500ms 短窗过滤慢跟随噪音，700ms 实测均笔 18–23 bps，在 650–800ms 延迟区间均稳健盈利。',
+    params: { triggerBps: 10, exitBps: 10, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'rh_strict',
+    name: '严跟价过滤',
+    tagline: '严过滤假信号 · 1000ms / 8bp / 反手 / 跟价比例0.2',
+    recommendedFor: [],
+    note: '将 followShare 收紧至 0.2 过滤领先腿假信号，降低 Entropy 已提前跟随时的追单滑点。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 1.5, followShare: 0.2, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'nvda_short_flip',
+    name: '低点差急动',
+    tagline: '低点差急动 · 500ms / 8bp / 反手 / 限价1.5bp',
+    recommendedFor: [],
+    note: '适配低点差龙头美股与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
+    params: { triggerBps: 8, exitBps: 8, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+  {
+    id: 'nvda_conservative_rev',
+    name: '保守反向试跑',
+    tagline: '推荐 Binance 美股 · 500ms / 6bp / 只平不反手',
+    recommendedFor: ['binance:NVDAUSDT|entropy:NVDA'],
+    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，适合 Binance 美股永续领先新标的小额试跑。',
+    params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
+  },
+  {
+    id: 'nvda_trail',
+    name: '领先峰值追踪',
+    tagline: 'Binance 美股 · 500ms / 6bp / 峰值回撤6bp / 限价2bp',
+    recommendedFor: [],
+    note: '持仓期间单向追踪 Binance 领先价最有利极值，自极值逆向回撤 ≥ 6bp 时平仓并配 30s 超时兜底。',
+    params: { triggerBps: 6, exitBps: 6, trailBps: 6, windowMs: 500, limitBps: 2, followShare: 0.5, exit: 'trail', maxHoldSec: 30, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 5 },
+  },
+];
+
+export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
+
+const SCALP_PAIR_LEG_RE = /^binance:([A-Za-z0-9._-]{1,24})\|entropy:([A-Za-z0-9._-]{1,24})$/;
+export function parseScalpClientPair(key: string): { leadVenue: 'binance'; leadSymbol: string; entropySymbol: string } | null {
+  const match = SCALP_PAIR_LEG_RE.exec(key);
+  if (!match) return null;
+  return { leadVenue: 'binance', leadSymbol: match[1]!, entropySymbol: match[2]! };
+}
+
+export function recommendedScalpPresetId(key: string): ScalpPresetId {
+  const exact = SCALP_PRESETS.find(p => p.recommendedFor.includes(key));
+  if (exact) return exact.id;
+  const parsed = parseScalpClientPair(key);
+  if (parsed) {
+    if (parsed.entropySymbol === 'SNDK') return 'sndk_balanced';
+    if (parsed.entropySymbol === 'NVDA') return 'nvda_conservative_rev';
+  }
+  return 'nvda_conservative_rev';
 }

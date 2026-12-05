@@ -1,8 +1,11 @@
 // 单边剥头皮实盘页（docs/dexspread.md 第 45、49 节）不依赖 DOM 的表单与统计工具。
 // 与 src/varlighter/scalp.ts 镜像相同的预设与参数范围（页面只 import type，数值一致性由 web/test/varlighter-scalp-form.test.mjs 断言）。
-import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
+import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { ScalpCandidateView, ScalpFeeModelView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpProfitPoint, ScalpProfitReasonStat, ScalpProfitSummary, ScalpProfitView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
+import { SCALP_PRESETS, SCALP_PRESET_MAP, formatScalpFeeBps, parseScalpClientPair, recommendedScalpPresetId } from './varlighter-form.ts';
+
+export { SCALP_PRESETS, SCALP_PRESET_MAP, formatScalpFeeBps, parseScalpClientPair, recommendedScalpPresetId };
 
 export const SCALP_PATH = '/api/varlighter/scalp';
 export const SCALP_TELEMETRY_PATH = '/api/varlighter/scalp/telemetry';
@@ -95,59 +98,6 @@ export function parseScalpTelemetryView(raw: unknown): ScalpTelemetryView {
   return value;
 }
 
-export const SCALP_PRESETS: readonly ScalpPreset[] = [
-  {
-    id: 'sndk_balanced',
-    name: '高波稳健反手',
-    tagline: '高波美股 · 1000ms / 8bp / 反手 / 限价2bp',
-    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
-    note: '72h 实测 700ms 延迟下 188 笔 +$240.9（均笔 +12.8±3.2 bps，去 Top5 +$161.8），实盘名义 $500 控制穿档。',
-    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 2, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'sndk_impulse',
-    name: '短窗强脉冲',
-    tagline: '高波短窗强脉冲 · 500ms / 10bp / 反手 / 限价1.5bp',
-    recommendedFor: ['binance:SNDKUSDT|entropy:SNDK'],
-    note: '500ms 短窗过滤慢跟随噪音，700ms 实测均笔 18–23 bps，在 650–800ms 延迟区间均稳健盈利。',
-    params: { triggerBps: 10, exitBps: 10, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'rh_strict',
-    name: '严跟价过滤',
-    tagline: '严过滤假信号 · 1000ms / 8bp / 反手 / 跟价比例0.2',
-    recommendedFor: [],
-    note: '将 followShare 收紧至 0.2 过滤领先腿假信号，降低 Entropy 已提前跟随时的追单滑点。',
-    params: { triggerBps: 8, exitBps: 8, windowMs: 1000, limitBps: 1.5, followShare: 0.2, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'nvda_short_flip',
-    name: '低点差急动',
-    tagline: '低点差急动 · 500ms / 8bp / 反手 / 限价1.5bp',
-    recommendedFor: [],
-    note: '适配低点差龙头美股与短时急动，700ms 实测均笔 +16.7 bps（t=2.5，最大回撤 $8）。',
-    params: { triggerBps: 8, exitBps: 8, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'flip', maxHoldSec: 300, notionalUsd: 500, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-  {
-    id: 'nvda_conservative_rev',
-    name: '保守反向试跑',
-    tagline: '推荐 Binance 美股 · 500ms / 6bp / 只平不反手',
-    recommendedFor: ['binance:NVDAUSDT|entropy:NVDA'],
-    note: '采用 reverse 反向平仓与 $300 小名义起步，避免 flip 双倍下单穿档，适合 Binance 美股永续领先新标的小额试跑。',
-    params: { triggerBps: 6, exitBps: 6, windowMs: 500, limitBps: 1.5, followShare: 0.5, exit: 'reverse', maxHoldSec: 180, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 10 },
-  },
-  {
-    id: 'nvda_trail',
-    name: '领先峰值追踪',
-    tagline: 'Binance 美股 · 500ms / 6bp / 峰值回撤6bp / 限价2bp',
-    recommendedFor: [],
-    note: '持仓期间单向追踪 Binance 领先价最有利极值，自极值逆向回撤 ≥ 6bp 时平仓并配 30s 超时兜底。',
-    params: { triggerBps: 6, exitBps: 6, trailBps: 6, windowMs: 500, limitBps: 2, followShare: 0.5, exit: 'trail', maxHoldSec: 30, notionalUsd: 300, closeSlippageBps: 30, cooldownSec: 5 },
-  },
-];
-
-export const SCALP_PRESET_MAP: ReadonlyMap<ScalpPresetId, ScalpPreset> = new Map(SCALP_PRESETS.map(p => [p.id, p]));
-
 export const DEFAULT_SCALP_LIVE_LIMITS: ScalpLiveLimits = {
   maxOpen: 1,
   maxNotionalUsd: 1_000,
@@ -216,24 +166,6 @@ export interface ScalpConfigForm {
   on: boolean;
   limits: ScalpLimitsForm;
   pairs: Record<string, ScalpPairForm>;
-}
-
-const LEG_RE = /^binance:([A-Za-z0-9._-]{1,24})\|entropy:([A-Za-z0-9._-]{1,24})$/;
-export function parseScalpClientPair(key: string): { leadVenue: 'binance'; leadSymbol: string; entropySymbol: string } | null {
-  const match = LEG_RE.exec(key);
-  if (!match) return null;
-  return { leadVenue: 'binance', leadSymbol: match[1]!, entropySymbol: match[2]! };
-}
-
-export function recommendedScalpPresetId(key: string): ScalpPresetId {
-  const exact = SCALP_PRESETS.find(p => p.recommendedFor.includes(key));
-  if (exact) return exact.id;
-  const parsed = parseScalpClientPair(key);
-  if (parsed) {
-    if (parsed.entropySymbol === 'SNDK') return 'sndk_balanced';
-    if (parsed.entropySymbol === 'NVDA') return 'nvda_conservative_rev';
-  }
-  return 'nvda_conservative_rev';
 }
 
 export function defaultScalpPairForm(key: string, enabled = false): ScalpPairForm {
@@ -616,13 +548,6 @@ export function scalpTelemetryCoverageNote(
     return `全量记录始于 ${formatTime(view.telemetrySince)}（更早仅含升级前保留样本）`;
   }
   return `记录始于 ${formatTime(view.telemetrySince)}`;
-}
-
-/** 格式化剥头皮费率基点（最多保留 4 位有效小数并去掉尾零，如 -0.2592 / 0.864 / 0.9）。 */
-export function formatScalpFeeBps(value: number | null | undefined, maxDecimals = 4): string {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
-  const fixed = value.toFixed(maxDecimals).replace(/\.?0+$/, '');
-  return fixed === '-0' ? '0' : fixed;
 }
 
 /** 候选配对行里的费率文案：有返佣拆分时展示返后净费率与实扣费率，旧版服务回退单边费率。 */

@@ -1,7 +1,7 @@
 // DEX 价差子模块「Binance & 多参考源领先测速」（#/varlighter/lead）：
 // - 独立 lead.sqlite 常驻采集（最多 3 个标的、7 天滚动保留、7 个免 Key 领先源对比 3 个 DEX 目标）；
 // - 离线 Worker 分析查询：领先源横向排行榜 + 分时段延迟趋势 + 500ms 收益率互相关 + 多源涨跌幅对比。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle, Pause, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -12,6 +12,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import type {
   LeadAnalyzeView,
   LeadCandidateView,
+  LeadCatalogStatusView,
   LeadRefSource,
   LeadSource,
   LeadVenue,
@@ -38,12 +39,16 @@ import {
   buildAnalyzeXcorrRows,
   buildBucketRows,
   catalogSummaryText,
+  createLeadCatalogCache,
   formatDbBytes,
   formatEventVenue,
   formatLagMs,
   lagTone,
   lagVerdict,
+  leadCatalogNeedsRefresh,
   leadWatcherRequest,
+  mergeCompactLeadView,
+  type LeadCatalogCache,
   type LeadForm,
 } from './varlighter-lead-form.ts';
 
@@ -101,8 +106,50 @@ const bucketClock = (spanMs: number) => (time: number): string => {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:00`;
 };
 
+const LeadCatalogDatalists = memo(function LeadCatalogDatalists({
+  contracts,
+  dexCatalogs,
+}: {
+  contracts: LeadCatalogStatusView['contracts'];
+  dexCatalogs: LeadView['dexCatalogs'];
+}) {
+  return <>
+    <datalist id="vl-lead-binance_perp">{contracts.binance_perp.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
+    <datalist id="vl-lead-binance_spot">{contracts.binance_spot.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
+    <datalist id="vl-lead-hl_xyz">{contracts.hl_xyz.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
+    <datalist id="vl-lead-coinbase_spot">{contracts.coinbase_spot.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
+    <datalist id="vl-lead-okx_perp">{contracts.okx_perp.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
+    <datalist id="vl-lead-bybit_perp">{contracts.bybit_perp.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
+    {LEAD_VENUES.map(venue => (
+      <datalist key={venue} id={`vl-lead-${venue}`}>
+        {(dexCatalogs[venue] ?? []).map(item => <option key={item.symbol} value={item.symbol} />)}
+      </datalist>
+    ))}
+  </>;
+});
+
 export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
-  const live = useLiveResource<LeadView>(LEAD_PATH, { intervalMs: LEAD_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseLeadView, onExpired });
+  const catalogCacheRef = useRef<LeadCatalogCache | null>(null);
+  const applyFullLeadView = useCallback((view: LeadView): LeadView => {
+    catalogCacheRef.current = createLeadCatalogCache(view);
+    return view;
+  }, []);
+  const readLeadResource = useCallback(async (signal: AbortSignal): Promise<LeadView> => {
+    const cached = catalogCacheRef.current;
+    if (!cached) {
+      const raw = await api<unknown>(LEAD_PATH, { signal, timeoutMs: READ_TIMEOUT_MS });
+      return applyFullLeadView(parseLeadView(raw));
+    }
+    const compactRaw = await api<unknown>(`${LEAD_PATH}?compact=1`, { signal, timeoutMs: READ_TIMEOUT_MS });
+    const compactView = parseLeadView(compactRaw);
+    if (leadCatalogNeedsRefresh(compactView, cached)) {
+      const fullRaw = await api<unknown>(LEAD_PATH, { signal, timeoutMs: READ_TIMEOUT_MS });
+      return applyFullLeadView(parseLeadView(fullRaw));
+    }
+    return mergeCompactLeadView(compactView, cached);
+  }, [applyFullLeadView]);
+
+  const live = useLiveResource<LeadView>(LEAD_PATH, { intervalMs: LEAD_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, read: readLeadResource, onExpired });
   const write = useWrite();
   const dialog = useDialogGuard();
 
@@ -123,13 +170,17 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
   const data = live.data;
 
   // 所有可分析标的：合并常驻列表与独立库中仍存有 7 天数据的历史标的
+  const analyzeSymbolKey = data
+    ? `${data.watchers.map(w => w.symbol).join('\0')}\n${data.storage.symbols.map(s => s.symbol).join('\0')}`
+    : '';
   const analyzeSymbols = useMemo(() => {
-    if (!data) return [];
+    if (!analyzeSymbolKey) return [];
+    const [wPart = '', sPart = ''] = analyzeSymbolKey.split('\n');
     const set = new Set<string>();
-    for (const w of data.watchers) set.add(w.symbol);
-    for (const s of data.storage.symbols) set.add(s.symbol);
+    if (wPart) for (const sym of wPart.split('\0')) if (sym) set.add(sym);
+    if (sPart) for (const sym of sPart.split('\0')) if (sym) set.add(sym);
     return [...set];
-  }, [data]);
+  }, [analyzeSymbolKey]);
 
   const runAnalyze = useCallback(async (sym: string, h: number, leadSrc: LeadRefSource | null) => {
     if (!sym) return;
@@ -182,17 +233,18 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
     void runAnalyze(first, hours, null);
   }, [data, analyzeSymbols, hours, runAnalyze, write.busy]);
 
+  const candidates = data?.candidates;
   const filteredCandidates = useMemo(() => {
-    if (!data) return [];
+    if (!candidates) return [];
     const q = candidateQuery.trim().toUpperCase();
     const list = q
-      ? data.candidates.filter(item =>
+      ? candidates.filter(item =>
           item.symbol.includes(q)
           || Object.values(item.leads).some(v => v?.toUpperCase().includes(q))
           || Object.values(item.targets).some(v => v?.toUpperCase().includes(q)))
-      : data.candidates;
+      : candidates;
     return list.slice(0, 60);
-  }, [data, candidateQuery]);
+  }, [candidates, candidateQuery]);
 
   if (!data) {
     return live.error
@@ -210,7 +262,7 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
 
   const refreshCatalog = () => {
     void write.run('catalog', () => api<LeadView>(`${LEAD_PATH}/catalog`, { body: {} }), result => {
-      void live.refresh();
+      live.commit(applyFullLeadView(result));
       const errs = LEAD_REF_SOURCES.filter(s => result.catalog.sources[s].error !== null);
       if (errs.length === 6) return { tone: 'error', text: '全部参考源公开目录拉取失败' };
       if (errs.length) return { tone: 'warning', text: `部分目录拉取异常（${errs.map(s => LEAD_REF_SHORT[s]).join('、')}），不影响其余源与手填代码` };
@@ -220,9 +272,9 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
 
   const addWatcher = () => {
     if (!parsed.ok || fullWatchers) return;
-    void write.run('add', () => api<LeadView>(`${LEAD_PATH}/watchers/add`, { body: parsed.value }), () => {
+    void write.run('add', () => api<LeadView>(`${LEAD_PATH}/watchers/add`, { body: parsed.value }), result => {
       initialAnalyzeRan.current = true;
-      void live.refresh();
+      live.commit(applyFullLeadView(result));
       setSelectedSymbol(parsed.value.symbol);
       setSelectedLead(null);
       void runAnalyze(parsed.value.symbol, hours, null);
@@ -234,8 +286,8 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
     const nextEnabled = !w.enabled;
     void write.run(`toggle:${w.symbol}`, () => api<LeadView>(`${LEAD_PATH}/watchers/toggle`, {
       body: { symbol: w.symbol, enabled: nextEnabled, updatedAt: w.updatedAt },
-    }), () => {
-      void live.refresh();
+    }), result => {
+      live.commit(applyFullLeadView(result));
       return `${w.symbol} 已${nextEnabled ? '恢复常驻采集' : '暂停采集'}`;
     });
   };
@@ -248,7 +300,7 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
     void write.run(`remove:${w.symbol}`, () => api<LeadView>(`${LEAD_PATH}/watchers/remove`, {
       body: { symbol: w.symbol, updatedAt: w.updatedAt },
     }), result => {
-      void live.refresh();
+      live.commit(applyFullLeadView(result));
       const stillStored = result.storage.symbols.some(s => s.symbol === w.symbol);
       if (selectedSymbol === w.symbol && !stillStored) {
         const nextSym = result.watchers[0]?.symbol ?? result.storage.symbols[0]?.symbol ?? '';
@@ -268,8 +320,8 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
       : '清空 lead.sqlite 中所有标的的历史事件与网格采样？（不影响常驻配置）';
     if (!await dialog.confirm(msg, { title: '清空历史数据', confirmLabel: '清空', tone: 'danger' })) return;
     if (!dialog.isAlive()) return;
-    void write.run('clear', () => api<LeadView>(`${LEAD_PATH}/clear`, { body: sym ? { symbol: sym } : {} }), () => {
-      void live.refresh();
+    void write.run('clear', () => api<LeadView>(`${LEAD_PATH}/clear`, { body: sym ? { symbol: sym } : {} }), result => {
+      live.commit(applyFullLeadView(result));
       setAnalysis(null);
       return sym ? `已清空 ${sym} 的历史测速数据` : '已清空全部历史测速数据';
     });
@@ -326,17 +378,7 @@ export function VarLighterLead({ onExpired }: { onExpired: () => void }) {
           + 添加常驻标的（同时支持 Binance 合约/现货/股票、Hyperliquid xyz、Coinbase、OKX、Bybit 共 7 个免 Key 领先源{fullWatchers ? ' · 已达 3 个上限' : ''}）
         </summary>
 
-        <datalist id="vl-lead-binance_perp">{data.catalog.contracts.binance_perp.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
-        <datalist id="vl-lead-binance_spot">{data.catalog.contracts.binance_spot.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
-        <datalist id="vl-lead-hl_xyz">{data.catalog.contracts.hl_xyz.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
-        <datalist id="vl-lead-coinbase_spot">{data.catalog.contracts.coinbase_spot.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
-        <datalist id="vl-lead-okx_perp">{data.catalog.contracts.okx_perp.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
-        <datalist id="vl-lead-bybit_perp">{data.catalog.contracts.bybit_perp.map(c => <option key={c.symbol} value={c.symbol} />)}</datalist>
-        {LEAD_VENUES.map(venue => (
-          <datalist key={venue} id={`vl-lead-${venue}`}>
-            {(data.dexCatalogs[venue] ?? []).map(item => <option key={item.symbol} value={item.symbol} />)}
-          </datalist>
-        ))}
+        <LeadCatalogDatalists contracts={data.catalog.contracts} dexCatalogs={data.dexCatalogs} />
 
         <div className="vl-toolbar">
           <input type="search" value={candidateQuery} onChange={e => setCandidateQuery(e.target.value)} placeholder="搜索并一键填齐多源候选（如 NVDA、BTC、ETH、ANT）" aria-label="筛选候选标的" />

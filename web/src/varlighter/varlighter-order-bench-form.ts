@@ -12,7 +12,9 @@ import type {
 } from '../../../src/varlighter/views.ts';
 import { isOrderBenchRequestId } from '../../../src/dex/order-bench-receipt.ts';
 import { newRequestId } from '../request-ids.ts';
-import { price, usd } from './varlighter-form.ts';
+import { entropyAccountModeBadge, price, usd, type BenchBadgeTone } from './varlighter-form.ts';
+
+export { entropyAccountModeBadge, type BenchBadgeTone };
 
 export const ORDER_BENCH_VENUES: readonly OrderBenchVenue[] = ['entropy', 'lighter', 'rh'];
 export const ORDER_BENCH_VENUE_LABELS: Record<OrderBenchVenue, string> = {
@@ -274,17 +276,6 @@ export function orderBenchConfirmText(
 ): string {
   const notePart = body.note ? `；备注「${body.note}」` : '';
   return `将在 ${venueName}（${market.symbol}）按 ${body.intervalMs} ms 间隔发送 ${body.count} 笔真实远价 Buy IOC 探针（买一折让 ${body.offsetBps} 基点，当前参考限价 ${price(preview.limit)}、数量 ${price(preview.qty)}、名义约 ${usd(preview.notionalUsd)}，单笔上限 $${ORDER_BENCH_MAX_NOTIONAL_USD}${notePart}）。设计为零成交，若发生意外成交或结果未知会立即中止并告警。确认启动？`;
-}
-
-export type BenchBadgeTone = 'ok' | 'warn' | 'bad' | 'info' | '';
-
-export function entropyAccountModeBadge(mode: string | null): { tone: BenchBadgeTone; label: string } | null {
-  if (!mode) return null;
-  if (mode === 'unifiedAccount') return { tone: 'warn', label: '统一账户（unifiedAccount）' };
-  if (mode === 'default' || mode === 'disabled') return { tone: 'ok', label: `手动分账（${mode}）` };
-  if (mode === 'portfolioMargin') return { tone: 'warn', label: '组合保证金（portfolioMargin）' };
-  if (mode === 'dexAbstraction') return { tone: 'warn', label: '旧版 DEX 抽象（dexAbstraction）' };
-  return { tone: 'info', label: mode };
 }
 
 export function entropyAccountModeShort(mode: string | null): string {

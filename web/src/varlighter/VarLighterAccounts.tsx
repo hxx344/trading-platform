@@ -8,9 +8,8 @@ import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { AccountsRefreshResult, AccountsView, VenueAccountView } from '../../../src/varlighter/views.ts';
 import { Badge, EquityLineChart, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
-import { entropyAccountModeBadge } from './varlighter-order-bench-form.ts';
 import {
-  ACCOUNT_VENUE_FILTERS, VARLIGHTER_BASE, accountActivityFoot, accountHealthBadge, accountPnlTone, age, directionLabel, duration, filterAccountFunding, filterAccountPositions,
+  ACCOUNT_VENUE_FILTERS, VARLIGHTER_BASE, accountActivityFoot, accountHealthBadge, accountPnlTone, age, directionLabel, duration, entropyAccountModeBadge, filterAccountFunding, filterAccountPositions,
   filterAccountTrades, formatCurrencyAmount, formatRatePct, marginModeLabel, pairLabel, percent, plain, price, reasonLabel, selectedEquitySeries, selectedVenuePnlCurve,
   signedCurrencyAmount, signedUsd, tradeDirLabel, usd, varLighterHref, venueShort, type AccountVenueFilter,
 } from './varlighter-form.ts';

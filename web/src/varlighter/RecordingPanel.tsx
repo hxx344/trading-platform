@@ -4,8 +4,7 @@ import type { RecordingView } from '../../../src/varlighter/views.ts';
 import { api } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import { Badge, useWrite } from './parts.tsx';
-import { RECORD_SYMBOLS_MAX, RECORD_VENUE_OPTIONS, recordCandidates, recordSymbolInput, recordSymbolLegs, refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
-import { formatDbBytes } from './varlighter-lead-form.ts';
+import { RECORD_SYMBOLS_MAX, RECORD_VENUE_OPTIONS, formatDbBytes, recordCandidates, recordSymbolInput, recordSymbolLegs, refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
 
 const counts = new Intl.NumberFormat('zh-CN');
 const clock = new Intl.DateTimeFormat('zh-CN', {

@@ -278,7 +278,8 @@ export function openVarLighterStore(file: string) {
     );
     CREATE INDEX IF NOT EXISTS scalp_trades_closed ON scalp_trades(closed_at ASC, id ASC);
     CREATE INDEX IF NOT EXISTS scalp_trades_pair_closed ON scalp_trades(pair_key, closed_at ASC, id ASC);
-    CREATE INDEX IF NOT EXISTS events_at ON events(at);`);
+    CREATE INDEX IF NOT EXISTS events_at ON events(at);
+    CREATE INDEX IF NOT EXISTS events_kind_id ON events(kind, id);`);
     // v0.81.0、v0.82.0 给旧表加的可空列；新版本不再写旧表，但旧库可能还没有这些列（读旧样本时按列名读）。
     db.exec('BEGIN IMMEDIATE');
     const existing = new Set((db.prepare('PRAGMA table_info(samples)').all() as { name: string }[]).map(column => column.name));
@@ -342,6 +343,7 @@ export function openVarLighterStore(file: string) {
     FROM live_positions WHERE state = 'closed' AND closed_at IS NOT NULL GROUP BY 1, 2, 3, 4, 5, 6`);
   const insertEvent = db.prepare('INSERT INTO events(at, kind, symbol, message) VALUES (?, ?, ?, ?)');
   const recentEvents = db.prepare('SELECT id, at, kind, symbol, message FROM events ORDER BY id DESC LIMIT ?');
+  const recentEventsByKind = db.prepare('SELECT id, at, kind, symbol, message FROM events WHERE kind = ? ORDER BY id DESC LIMIT ?');
   const pruneEvents = db.prepare('DELETE FROM events WHERE at < ?');
   const insertSnapshot = db.prepare('INSERT OR IGNORE INTO account_snapshots(venue, account_hash, at, equity, collateral, available, unrealized_pnl, positions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const selectSnapshots = db.prepare('SELECT venue, account_hash AS accountHash, at, equity, collateral, available, unrealized_pnl AS unrealizedPnl, positions FROM account_snapshots WHERE venue = ? AND account_hash = ? AND at >= ? ORDER BY at');
@@ -372,6 +374,8 @@ export function openVarLighterStore(file: string) {
   const externalVersion = db.prepare('PRAGMA data_version');
   const snapshotRevisions = new Map<string, number>();
   let pruneRevision = 0;
+  let closedLiveRev = 0;
+  let entropyFillRev = 0;
   const pruneSnapshots = db.prepare('DELETE FROM account_snapshots WHERE at < ?');
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const readCommandIdentity = db.prepare(`
@@ -401,6 +405,7 @@ export function openVarLighterStore(file: string) {
     live_position_id, live_purpose, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode,
     hl_cross_rate, hl_referral_discount, hl_staking_discount, hype_price_usd, recorded_at
     FROM entropy_fills WHERE account_hash = ? AND time >= ? AND time <= ? ORDER BY time DESC, tid DESC`);
+  const selectEntropyNextFillTime = db.prepare('SELECT MIN(time) AS next FROM entropy_fills WHERE account_hash = ? AND time > ?');
   const selectEntropyFirstFillTimes = db.prepare(`SELECT cloid, MIN(time) AS time FROM entropy_fills
     WHERE account_hash = ? AND time >= ? AND cloid IS NOT NULL GROUP BY cloid ORDER BY time DESC LIMIT ?`);
   const insertEntropySnapshot = db.prepare('INSERT INTO entropy_fee_snapshots(account_hash, at, user_cross_rate, user_add_rate, referral_discount, staking_discount, hype_price_usd, assumed_fee_bps) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
@@ -718,7 +723,10 @@ export function openVarLighterStore(file: string) {
     },
     netSince(since: number): number { return (netSince.get(since) as { net: number }).net; },
     writeLiveTransaction(work: () => void): void { durableTransaction(work); },
-    saveLive(position: LivePosition): void { durableTransaction(() => { upsertLive.run(position.id, position.symbol, position.state, position.openedAt, position.closedAt, position.netUsd, JSON.stringify(position)); }); },
+    saveLive(position: LivePosition): void {
+      durableTransaction(() => { upsertLive.run(position.id, position.symbol, position.state, position.openedAt, position.closedAt, position.netUsd, JSON.stringify(position)); });
+      if (position.state === 'closed') closedLiveRev++;
+    },
     saveLiveState(key: string, value: unknown, at: number): void { durableTransaction(() => { writeState.run(key, JSON.stringify(value), at); }); },
     saveLiveIntent(runtimeKey: string, runtimeValue: unknown, position: LivePosition, at: number): void {
       durableTransaction(() => { writeState.run(runtimeKey, JSON.stringify(runtimeValue), at); store.saveLive(position); });
@@ -726,6 +734,7 @@ export function openVarLighterStore(file: string) {
     liveActive(): LivePosition[] { return parse<LivePosition>(liveActive.all()); },
     liveStatus(id: string): string | undefined { return liveStatus.get(id)?.state as string | undefined; },
     liveClosed(limit: number): LivePosition[] { return parse<LivePosition>(liveClosed.all(limit)); },
+    liveClosedVersion(): string { return `${externalVersion.get()!.data_version}:${closedLiveRev}`; },
     liveNetSince(since: number): number { return (liveNetSince.get(since) as { net: number }).net; },
     /** 实盘成交过的笔数（第一腿没成交、什么都没发生的不算）与净盈亏。 */
     liveTotals(): { trades: number; netUsd: number; wins: number } {
@@ -741,6 +750,7 @@ export function openVarLighterStore(file: string) {
     },
     event(at: number, kind: string, symbol: string | null, message: string): void { insertEvent.run(at, kind, symbol, message.slice(0, 500)); },
     events(limit: number): StoredEvent[] { return recentEvents.all(limit) as unknown as StoredEvent[]; },
+    eventsByKind(kind: string, limit: number): StoredEvent[] { return recentEventsByKind.all(kind, limit) as unknown as StoredEvent[]; },
     /** 清空模拟盘的持仓、成交和冷却，保留事件历史。 */
     resetPaper(at: number): void {
       transaction(() => {
@@ -778,8 +788,9 @@ export function openVarLighterStore(file: string) {
     },
     upsertEntropyFills(fills: readonly StoredEntropyFill[]): number {
       if (!fills.length) return 0;
-      return transaction(() => {
+      const result = transaction(() => {
         let added = 0;
+        let hypeBackfilled = 0;
         for (const fill of fills) {
           const changed = Number(insertEntropyFill.run(
             fill.accountHash, fill.tid, fill.oid, fill.cloid, fill.time, fill.coin, fill.side, fill.dir, fill.crossed ? 1 : 0,
@@ -788,16 +799,23 @@ export function openVarLighterStore(file: string) {
             fill.hlCrossRate, fill.hlReferralDiscount, fill.hlStakingDiscount, fill.hypePriceUsd, fill.recordedAt,
           ).changes);
           added += changed;
-          if (!changed && fill.hypePriceUsd !== null) backfillEntropyFillHype.run(fill.hypePriceUsd, fill.accountHash, fill.tid);
+          if (!changed && fill.hypePriceUsd !== null) hypeBackfilled += Number(backfillEntropyFillHype.run(fill.hypePriceUsd, fill.accountHash, fill.tid).changes);
         }
-        return added;
+        return { added, hypeBackfilled };
       });
+      if (result.added > 0 || result.hypeBackfilled > 0) entropyFillRev++;
+      return result.added;
     },
+    entropyFillVersion(): string { return `${externalVersion.get()!.data_version}:${entropyFillRev}`; },
     entropyFills(accountHash: string, from: number, to: number, limit: number): StoredEntropyFill[] {
       return (selectEntropyFills.all(accountHash, from, to, limit) as Record<string, unknown>[]).map(mapEntropyFill);
     },
     entropyFillsAll(accountHash: string, from: number, to: number): StoredEntropyFill[] {
       return (selectEntropyFillsAll.all(accountHash, from, to) as Record<string, unknown>[]).map(mapEntropyFill);
+    },
+    entropyNextFillTime(accountHash: string, afterTime: number): number | null {
+      const row = selectEntropyNextFillTime.get(accountHash, afterTime) as { next: number | null } | undefined;
+      return typeof row?.next === 'number' ? row.next : null;
     },
     /** 每个自编号最早一条成交的交易所时间（from 起，新的在前，最多 limit 个自编号）；只读，供订单延时拆分。 */
     entropyFirstFillTimes(accountHash: string, from: number, limit: number): { cloid: string; time: number }[] {

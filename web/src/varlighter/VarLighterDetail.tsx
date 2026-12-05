@@ -12,9 +12,8 @@ import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, sta
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
-  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, formatScalpFeeInput, holdText, scalpBody, scalpForm, type ScalpForm,
+  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, SCALP_PRESETS, formatScalpFeeBps, formatScalpFeeInput, holdText, recommendedScalpPresetId, scalpBody, scalpForm, type ScalpForm,
 } from './varlighter-form.ts';
-import { SCALP_PRESETS, formatScalpFeeBps, recommendedScalpPresetId } from './varlighter-scalp-form.ts';
 import type { ScalpPreset } from '../../../src/varlighter/scalp.ts';
 
 const RANGES: readonly { hours: number; label: string }[] = [{ hours: 6, label: '6 小时' }, { hours: 24, label: '1 天' }, { hours: 72, label: '3 天' }, { hours: 168, label: '7 天' }, { hours: 336, label: '14 天' }];

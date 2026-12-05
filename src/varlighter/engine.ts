@@ -90,7 +90,7 @@ import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, 
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
-import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -1277,7 +1277,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         enabled: paramsOf(pair.key).enabled || isArbPair(pair.key),
         ...(isArbPair(pair.key) && { arb: true }),
       })),
-      events: store.events(1000).filter(item => item.kind === 'live').slice(0, 40),
+      events: store.eventsByKind ? store.eventsByKind('live', 40) : store.events(1000).filter(item => item.kind === 'live').slice(0, 40),
     };
   }
   /** 回归平仓保利覆盖参数：实盘未开启保护（取下限）时返回 undefined。 */
@@ -1614,7 +1614,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       keysProblem: read.problem,
       account,
       candidates,
-      events: store.events(500).filter(item => item.kind === 'scalp').slice(0, 40),
+      events: store.eventsByKind ? store.eventsByKind('scalp', 40) : store.events(500).filter(item => item.kind === 'scalp').slice(0, 40),
       alerts: trader.alerts(),
       venueNames: { ...VENUE_NAMES, binance: 'Binance 美股永续' },
       stats: { ...scalpStatsCache.value, at: scalpStatsCache.at },
@@ -1915,6 +1915,134 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     maxPairNotionalUsd: arbConfig.maxPairNotionalUsd,
     clipCooldownMs: arbConfig.clipCooldownSec * 1_000,
   });
+  let closedViewCache: {
+    version: string;
+    closed: LivePosition[];
+    arbClosed: LivePosition[];
+    arbByPair: Map<string, LivePosition[]>;
+  } | null = null;
+  let todayNetViewCache: { version: string; day: number; net: number } | null = null;
+  let arbTotalsViewCache: {
+    version: string;
+    day: number;
+    todayNetUsd: number;
+    totalNetUsd: number;
+    trades: number;
+    wins: number;
+  } | null = null;
+  const arbTelemetryCache = new Map<string, {
+    version: string;
+    day: number;
+    validAfterExclusive: number;
+    validUntilInclusive: number;
+    telemetry: ArbTelemetry;
+  }>();
+
+  function closedCacheSnapshot(): {
+    version: string | null;
+    closed: LivePosition[];
+    arbClosed: LivePosition[];
+    arbByPair: Map<string, LivePosition[]>;
+  } {
+    const version = store.liveClosedVersion?.() ?? null;
+    if (version !== null && closedViewCache && closedViewCache.version === version) {
+      return closedViewCache;
+    }
+    const closed = store.liveClosed(400);
+    const arbClosed: LivePosition[] = [];
+    const arbByPair = new Map<string, LivePosition[]>();
+    for (const item of closed) {
+      if (item.strategy?.arb !== true) continue;
+      arbClosed.push(item);
+      let list = arbByPair.get(item.symbol);
+      if (!list) { list = []; arbByPair.set(item.symbol, list); }
+      list.push(item);
+    }
+    if (version !== null) {
+      closedViewCache = { version, closed, arbClosed, arbByPair };
+    }
+    return { version, closed, arbClosed, arbByPair };
+  }
+
+  function viewTodayNetUsd(time: number): number {
+    const day = dayStart(time);
+    const version = store.liveClosedVersion?.() ?? null;
+    if (version !== null && todayNetViewCache && todayNetViewCache.version === version && todayNetViewCache.day === day) {
+      return todayNetViewCache.net;
+    }
+    const net = store.liveNetSince(day);
+    if (version !== null) todayNetViewCache = { version, day, net };
+    return net;
+  }
+
+  function viewArbTelemetry(pairKey: string, time: number, explicitClosed?: readonly LivePosition[]): ArbTelemetry {
+    if (explicitClosed !== undefined) {
+      return summarizeArbTelemetry(explicitClosed, pairKey, time - 86_400_000, time);
+    }
+    const snap = closedCacheSnapshot();
+    const version = snap.version;
+    const day = dayStart(time);
+    if (version !== null) {
+      const hit = arbTelemetryCache.get(pairKey);
+      if (hit && hit.version === version && hit.day === day && time > hit.validAfterExclusive && time <= hit.validUntilInclusive) {
+        return hit.telemetry;
+      }
+    }
+    const sinceMs = time - 86_400_000;
+    const pairPositions = snap.arbByPair.get(pairKey) ?? [];
+    const telemetry = summarizeArbTelemetry(pairPositions, pairKey, sinceMs, time);
+    if (version !== null) {
+      let maxExcluded = -Infinity;
+      let minIncluded = Infinity;
+      for (const pos of pairPositions) {
+        if (pos.closedAt === null) continue;
+        const closedAt = pos.closedAt ?? pos.updatedAt;
+        if (closedAt < sinceMs) {
+          if (closedAt > maxExcluded) maxExcluded = closedAt;
+        } else {
+          if (closedAt < minIncluded) minIncluded = closedAt;
+        }
+      }
+      arbTelemetryCache.set(pairKey, {
+        version,
+        day,
+        validAfterExclusive: Number.isFinite(maxExcluded) ? maxExcluded + 86_400_000 : -Infinity,
+        validUntilInclusive: Number.isFinite(minIncluded) ? minIncluded + 86_400_000 : Infinity,
+        telemetry,
+      });
+    }
+    return telemetry;
+  }
+
+  function viewArbTotals(time: number): { todayNetUsd: number; totalNetUsd: number; trades: number; wins: number } {
+    const snap = closedCacheSnapshot();
+    const day = dayStart(time);
+    if (snap.version !== null && arbTotalsViewCache && arbTotalsViewCache.version === snap.version && arbTotalsViewCache.day === day) {
+      return {
+        todayNetUsd: arbTotalsViewCache.todayNetUsd,
+        totalNetUsd: arbTotalsViewCache.totalNetUsd,
+        trades: arbTotalsViewCache.trades,
+        wins: arbTotalsViewCache.wins,
+      };
+    }
+    let todayNetUsd = 0, totalNetUsd = 0, trades = 0, wins = 0;
+    for (const pos of snap.arbClosed) {
+      if (pos.closedAt === null) continue;
+      const hasOpenFill = pos.a.qty > 0 || pos.b.qty > 0;
+      if (!hasOpenFill || pos.netUsd === null || !Number.isFinite(pos.netUsd)) continue;
+      totalNetUsd += pos.netUsd;
+      if ((pos.closedAt ?? pos.updatedAt) >= day) todayNetUsd += pos.netUsd;
+      if (pos.a.qty > 0 && pos.b.qty > 0 && pos.a.exitQty > 0 && pos.b.exitQty > 0) {
+        trades++;
+        if (pos.netUsd > 0) wins++;
+      }
+    }
+    if (snap.version !== null) {
+      arbTotalsViewCache = { version: snap.version, day, todayNetUsd, totalNetUsd, trades, wins };
+    }
+    return { todayNetUsd, totalNetUsd, trades, wins };
+  }
+
   function arbSnapshotFor(pair: PairInfo, time = now(), force = false, closedPositions?: readonly LivePosition[]): AdaptiveSnapshot {
     const regime = regimeOf(pair.kind, time);
     const hit = arbSnapshots.get(pair.key);
@@ -1932,8 +2060,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const regimeStats = stats.find(item => item.regime === regime) ?? null;
     const allStats = stats.at(-1) ?? null;
     const sample = latest.get(pair.key) ?? null;
-    const closed = (closedPositions ?? store.liveClosed(400)).filter(item => item.strategy?.arb === true);
-    const telemetry = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time);
+    const telemetry = viewArbTelemetry(pair.key, time, closedPositions);
     const limits = liveTrader?.settings().limits;
     const snapshot = computeAdaptiveParams({
       config: arbConfig,
@@ -2961,15 +3088,25 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const sides = spread && baseline ? effectiveParams.directions.map(direction => direction === 'a_rich' ? spread.sellA - baseline.median : baseline.median - spread.buyA) : [];
     return done(standing, false, sides.length ? Math.max(...sides) : null);
   }
+  function venueStatusList(used: Set<VenueId>): VenueStatus[] {
+    refreshDepth();
+    const xyzInSources = xyzConfigured() || live.get('xyz')!.markets.length > 0 || live.get('xyz')!.catalog.at !== null || live.get('xyz')!.stream !== null;
+    return [...live.values()].filter(runtime => runtime.venue !== 'xyz' || xyzInSources).map((runtime): VenueStatus => ({
+      venue: runtime.venue, name: VENUE_NAMES[runtime.venue], enabled: used.has(runtime.venue), catalog: runtime.catalog,
+      stream: runtime.stream?.status(isHyperliquidVenue(runtime.venue) ? (runtime.stream as HyperliquidStream).marketCount : runtime.markets.length) ?? null,
+      depth: [...runtime.depth].map(([key, entry]): DepthStatus => ({ key, marketId: entry.leg.market.id, at: entry.at, error: entry.error })),
+      pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
+    }));
+  }
+
   function state(): StateView {
     const time = now(), openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
-    const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = store.liveNetSince(dayStart(time));
+    const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = viewTodayNetUsd(time);
     const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
-    const arbClosed = pairs.some(pair => isArbPair(pair.key)) ? store.liveClosed(400).filter(item => item.strategy?.arb === true) : undefined;
     const rows = pairs.map((pair): StateRow => {
       const sample = latest.get(pair.key) ?? null, params = paramsOf(pair.key);
       const arb = isArbPair(pair.key);
-      const snap = arb ? arbSnapshotFor(pair, time, false, arbClosed) : null;
+      const snap = arb ? arbSnapshotFor(pair, time) : null;
       const track = trackerForView(pair), baseline = track ? track.value(regimeOf(pair.kind, time), time) : null;
       const spread = sample ? spreadOf(sample, bucketOf(snap?.ready ? snap.clipUsd : params.notionalUsd)) : null;
       const mid = sample ? midBasis(sample) : null;
@@ -2995,24 +3132,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         position: positionSummary(clips, sample),
         aFunding: sample?.aFunding ?? pair.a.market.fundingHourly, bFunding: sample?.bFunding ?? pair.b.market.fundingHourly,
         aFeeBps, bFeeBps,
-        gate: (params.enabled || arb) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time, [], arbClosed) : null,
+        gate: (params.enabled || arb) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time, []) : null,
         ...(snap && { arb: true, arbReady: snap.ready, entryBpsRich: snap.ready ? snap.entryBpsRich : null, entryBpsCheap: snap.ready ? snap.entryBpsCheap : null }),
         ...(!track && { baselineWarming: true }),
       };
     });
-    refreshDepth();
-    const sortedAges = [...ages].sort((a, b) => a - b), used = usedVenues();
-    const xyzInSources = xyzConfigured() || live.get('xyz')!.markets.length > 0 || live.get('xyz')!.catalog.at !== null || live.get('xyz')!.stream !== null;
+    const used = usedVenues();
+    const venues = venueStatusList(used);
+    const sortedAges = [...ages].sort((a, b) => a - b);
     return {
       now: time, startedAt,
       sources: {
         var: { ...varSource, enabled: used.has('var'), poll: lastPoll, quoteAgeMedianMs: sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)] : null, token: quoter?.view() ?? null },
-        venues: [...live.values()].filter(runtime => runtime.venue !== 'xyz' || xyzInSources).map((runtime): VenueStatus => ({
-          venue: runtime.venue, name: VENUE_NAMES[runtime.venue], enabled: used.has(runtime.venue), catalog: runtime.catalog,
-          stream: runtime.stream?.status(isHyperliquidVenue(runtime.venue) ? (runtime.stream as HyperliquidStream).marketCount : runtime.markets.length) ?? null,
-          depth: [...runtime.depth].map(([key, entry]): DepthStatus => ({ key, marketId: entry.leg.market.id, at: entry.at, error: entry.error })),
-          pairs: pairs.filter(pair => pair.a.venue === runtime.venue || pair.b.venue === runtime.venue).length,
-        })),
+        venues,
         live: lastLive, push: { ...pushStats },
         record: recording.view(),
         combos: COMBOS.map(combo => ({ combo, name: comboName(combo), enabled: settings.combos.includes(combo), pairs: pairs.filter(pair => !pair.custom && `${pair.a.venue}|${pair.b.venue}` === combo).length })),
@@ -3411,10 +3543,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const liveLimitsSlippageBps = limits?.slippageBps ?? settings.global.slippageBps;
     const livePerTradeUsd = limits?.perTradeUsd ?? arbConfig.clipUsd;
     const refEntryBps = storedOf(pair.key).entryBps;
-    const closedAll = store.liveClosed(400);
-    const arbClosed = closedAll.filter(item => item.strategy?.arb === true);
+    const arbClosed = closedCacheSnapshot().arbClosed;
     // await worker 前先同步固定此刻完整快照与配置边界，避免 await 返回后用过期 pair/arbClosed 覆写 live arbSnapshots（P1 修复）。
-    const current = arbSnapshotFor(pair, time, false, arbClosed);
+    const current = arbSnapshotFor(pair, time);
     const configBounds: ArbConfigBounds = {
       minEntryBps: arbConfig.minEntryBps,
       maxEntryBps: arbConfig.maxEntryBps,
@@ -3826,18 +3957,30 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
 
   function readiness(): ReadinessView {
-    const time = now(), view = state();
-    const enabled = view.rows.filter(row => row.enabled || row.arb);
+    const time = now();
+    const used = usedVenues();
+    const venues = venueStatusList(used);
+    const enabled = pairs
+      .filter(pair => storedOf(pair.key).enabled || isArbPair(pair.key))
+      .map(pair => ({
+        symbol: pair.symbol,
+        a: pair.a,
+        b: pair.b,
+        eligible: eligible(pair),
+        aFeeBps: legFeeBps(settings.global, pair.a.venue, pair.a.market.takerFeeBps),
+        bFeeBps: legFeeBps(settings.global, pair.b.venue, pair.b.market.takerFeeBps),
+      }));
     const items: ReadinessItem[] = [];
     const varFresh = varSource.ok !== null && time - varSource.ok < 3 * VAR_POLL_MS;
-    const active = view.sources.venues.filter(item => item.enabled);
+    const active = venues.filter(item => item.enabled);
     const venueText = active.map(item => `${item.name} ${item.stream?.connected ? '已连接' : item.stream?.lastError ?? '未连接'}`).join('；');
-    const varUsed = view.sources.var.enabled;
+    const varUsed = used.has('var');
     items.push({ key: 'collect', status: (!varUsed || varFresh) && active.length > 0 && active.every(item => item.stream?.connected) ? 'ok' : 'warn', label: '行情采集',
       detail: `${varUsed ? `Var ${varFresh ? '正常' : varSource.error ?? '未取到'}；` : ''}${venueText || '没有采集中的行情流场所'}` });
-    const span = view.firstSampleAt === null ? 0 : (time - view.firstSampleAt) / 86_400_000;
+    const firstSampleAt = firstSample === undefined ? (firstSample = store.firstSampleAt()) : firstSample;
+    const span = firstSampleAt === null ? 0 : (time - firstSampleAt) / 86_400_000;
     items.push({ key: 'baseline', status: span >= READY_BASELINE_DAYS ? 'ok' : 'warn', label: `基线至少 ${READY_BASELINE_DAYS} 天`, detail: `已采集 ${span.toFixed(1)} 天（保留 14 天）` });
-    const label = (row: StateRow) => `${row.symbol}（${VENUE_NAMES[row.a.venue]} ↔ ${VENUE_NAMES[row.b.venue]}）`;
+    const label = (row: (typeof enabled)[number]) => `${row.symbol}（${VENUE_NAMES[row.a.venue]} ↔ ${VENUE_NAMES[row.b.venue]}）`;
     items.push({ key: 'enabled', status: enabled.length ? 'ok' : 'warn', label: '选定配对', detail: enabled.length ? enabled.map(label).join('、') : '还没有启用任何配对（在「价差总览」选择策略模式）' });
     const unconfirmed = enabled.filter(row => !row.eligible);
     items.push({ key: 'identity', status: unconfirmed.length ? 'warn' : 'ok', label: '合约规格核对', detail: unconfirmed.length ? `待确认：${unconfirmed.map(label).join('、')}` : '已启用配对的两边规格均已核对' });
@@ -3848,10 +3991,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     items.push({ key: 'depth', status: depth.length && !stale.length ? 'ok' : 'warn', label: '盘口（行情流）', detail: depth.length ? `${depth.length - stale.length}/${depth.length} 条腿的盘口已同步${stale.length ? `；缺：${stale.map(item => `${item.key}${item.error ? `（${item.error}）` : ''}`).join('、')}` : ''}` : '没有启用配对，未订阅盘口' });
     const enabledVar = enabled.some(row => row.a.venue === 'var' || row.b.venue === 'var');
     if (enabledVar || !enabled.length) {
-      const age = view.sources.var.quoteAgeMedianMs;
+      const sortedAges = [...ages].sort((a, b) => a - b);
+      const age = sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)]! : null;
       // 有 token 询价且最近三轮内成功过，就按询价的延迟算；否则仍看公开报价的中位延迟。
       // 询价算数的条件：最近三轮内的上一次拉取里，已启用或有持仓的配对全部询到。有失败或没询的仍按公开报价的时效判断，并写出各有几个。
-      const token = view.sources.var.token, last = view.sources.var.poll, asked = last && time - last.at <= 3 * VAR_POLL_MS ? last : null;
+      const token = quoter?.view() ?? null, last = lastPoll, asked = last && time - last.at <= 3 * VAR_POLL_MS ? last : null;
       const tokenLive = token?.status === 'ready' && token.lagMs !== null && !!asked && asked.tokenOk > 0 && asked.tokenFailed === 0 && asked.tokenSkipped === 0;
       const tokenNote = !token ? '' : token.status !== 'ready' ? `Var token 询价${token.statusName}${token.error ? `（${token.error}）` : ''}，`
         : asked && asked.tokenOk + asked.tokenFailed + asked.tokenSkipped > 0 ? `Var token 询价上一轮成功 ${asked.tokenOk}、失败 ${asked.tokenFailed}、未询 ${asked.tokenSkipped}${token.error ? `（${token.error}）` : ''}，` : 'Var token 已配置但上一轮没有要询价的配对，';
@@ -3891,7 +4035,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     items.push({ key: 'lighter_order', status: !liveTrader ? 'todo' : signerIssue || !keyedNames.length ? 'warn' : 'ok', label: '行情流场所的下单连接器',
       detail: !liveTrader ? '这个服务没有开启实盘下单' : `Lighter 主网、Lighter RH、Entropy、XYZ（复用 Hyperliquid 凭据）、Entropy 剥头皮（独立账户）的下单已接入；${signerIssue ? `Lighter 签名器不可用（${signerIssue}），两条 Lighter 链暂时下不了单；` : ''}${keyedNames.length ? `已录入下单凭据：${keyedNames.join('、')}` : '还没有录入下单凭据（在本页「实盘」一栏录入）'}${orderVenues.length ? `；已启用配对用到 ${orderVenues.join('、')}` : ''}；带 Var 腿的配对不上实盘` });
     if (liveTrader) {
-      const current = liveTrader.settings(), stopped = liveTrader.view().halt;
+      const current = liveTrader.settings(), stopped = liveTrader.halt();
       items.push({ key: 'live', status: current.on && current.pairs.length && !stopped ? 'ok' : 'warn', label: '实盘开关',
         detail: stopped ? `实盘已停止：${stopped}` : !current.on ? '实盘总开关关着，不会下真实订单' : !current.pairs.length ? '总开关已开，但还没有已启用的实盘配对（在「价差总览」选择自适应或普通）' : `实盘按策略信号开平仓：当前联动 ${current.pairs.length} 个配对（在「价差总览」切换模式并自动同步），单笔 ≤ ${fmt(current.limits.perTradeUsd, 0)} 美元，同时 ≤ ${current.limits.maxOpen} 笔，当日亏损 ≤ ${fmt(current.limits.dailyLossUsd, 0)} 美元` });
     }
@@ -4166,10 +4310,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const time = now();
     const openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
     const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
-    const todayNetUsd = store.liveNetSince(dayStart(time));
+    const todayNetUsd = viewTodayNetUsd(time);
     const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
-    const closed = store.liveClosed(400);
-    const arbClosed = closed.filter(item => item.strategy?.arb === true);
     const arbOpen = allOpen.filter(item => item.strategy?.arb === true);
     const arbOpenNotionalUsd = arbOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
     const liveCfg = liveTrader?.settings() ?? null;
@@ -4203,9 +4345,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const midBps = sample ? midBasis(sample) : null;
       const fees = feesOf(pair);
       const feeRoundTripBps = fees ? 2 * (fees.aFeeBps + fees.bFeeBps) : null;
-      const adaptive = arbSnapshotFor(pair, time, false, arbClosed);
+      const adaptive = arbSnapshotFor(pair, time);
       if (adaptive.ready) readyPairs++;
-      const telemetry = summarizeArbTelemetry(arbClosed, pair.key, time - 86_400_000, time);
+      const telemetry = viewArbTelemetry(pair.key, time);
       if (activeArbSet.has(pair.key) || telemetry.sentCount > 0) {
         sentSum += telemetry.sentCount;
         filledSum += telemetry.filledCount;
@@ -4213,7 +4355,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (telemetry.ewmaSlippageBps !== null) { slipSum += telemetry.ewmaSlippageBps; slipCount++; }
       }
       const showGate = activeArbSet.has(pair.key) && clips.length < arbConfig.maxClipsPerPair;
-      const gate = showGate ? gateOf(pair, stored, sample, baseline, !track, risk, time, clips, arbClosed) : null;
+      const gate = showGate ? gateOf(pair, stored, sample, baseline, !track, risk, time, clips) : null;
       candidates.push({
         key: pair.key,
         symbol: pair.symbol,
@@ -4250,19 +4392,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       });
     }
 
-    const todayCutoff = dayStart(time);
-    let arbTodayNetUsd = 0, arbTotalNetUsd = 0, arbTrades = 0, arbWins = 0;
-    for (const pos of arbClosed) {
-      if (pos.closedAt === null) continue;
-      const hasOpenFill = pos.a.qty > 0 || pos.b.qty > 0;
-      if (!hasOpenFill || pos.netUsd === null || !Number.isFinite(pos.netUsd)) continue;
-      arbTotalNetUsd += pos.netUsd;
-      if ((pos.closedAt ?? pos.updatedAt) >= todayCutoff) arbTodayNetUsd += pos.netUsd;
-      if (pos.a.qty > 0 && pos.b.qty > 0 && pos.a.exitQty > 0 && pos.b.exitQty > 0) {
-        arbTrades++;
-        if (pos.netUsd > 0) arbWins++;
-      }
-    }
+    const { todayNetUsd: arbTodayNetUsd, totalNetUsd: arbTotalNetUsd, trades: arbTrades, wins: arbWins } = viewArbTotals(time);
 
     const entropySnap = accountReads.get('entropy')?.snapshot ?? accountReads.get('xyz')?.snapshot ?? null;
     const hlAccountMode = entropySnap?.accountMode ?? null;
@@ -4283,7 +4413,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       now: time,
       config: arbConfig,
       liveOn: liveCfg?.on ?? false,
-      liveHalt: liveTrader?.view().halt ?? null,
+      liveHalt: liveTrader?.halt() ?? null,
       livePerTradeUsd: liveCfg?.limits.perTradeUsd ?? arbConfig.clipUsd,
       liveSlippageBps: liveCfg?.limits.slippageBps ?? settings.global.slippageBps,
       liveMaxOpen: liveCfg?.limits.maxOpen ?? arbConfig.maxClipsPerPair,

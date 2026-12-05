@@ -1166,3 +1166,148 @@ test('领先测速只读 MCP 接口：compact=1 略去全量目录并跳过冷�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('VarLighterLead 存储摘要 1s 刷盘不击穿 30s TTL（轻量增量 + 30s 校准）与 catalogVersion 协同', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-ttl-catver-'));
+  let tester: ReturnType<typeof createLeadTester> | undefined;
+  try {
+    const dbFile = path.join(dir, LEAD_DB_FILE);
+    let wall = 1_700_400_000_000;
+    const sockets: MockSocket[] = [];
+    let dexList = [spec('lighter', 'NVDA', 110, { mark: 180 })];
+    let refPerp = ['NVDAUSDT'];
+
+    const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('fapi.binance.com')) {
+        return Response.json({
+          symbols: refPerp.map(s => ({ symbol: s, baseAsset: s.replace('USDT', ''), quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', status: 'TRADING' })),
+        });
+      }
+      if (url.includes('data-api.binance.vision')) return Response.json([]);
+      if (url.includes('okx.com')) return Response.json({ code: '0', data: [] });
+      if (url.includes('bybit.com')) return Response.json({ retCode: 0, result: { list: [] } });
+      if (url.includes('coinbase.com')) return Response.json([]);
+      if (url.includes('hyperliquid')) return Response.json([{ universe: [], collateralToken: 0 }, []]);
+      return Response.json({});
+    };
+
+    tester = createLeadTester({
+      leadStoreFile: dbFile,
+      fetchImpl: fetchImpl as typeof fetch,
+      connect: url => { const s = new MockSocket(url); sockets.push(s); return s; },
+      now: () => wall,
+      monoNow: () => wall - 1_700_400_000_000,
+      log: () => {},
+      dexMarkets: () => ({ lighter: dexList, rh: [], entropy: [] }),
+    });
+
+    const initial = tester.view({ fetchCatalog: false });
+    const ver0 = initial.catalogVersion;
+    assert.equal(typeof ver0, 'number');
+
+    // 仅 mark 价变动不触发 catalogVersion 递增；新增 DEX 标的后 compact=1 响应立即携带新版本号
+    dexList = [spec('lighter', 'NVDA', 110, { mark: 181.25 })];
+    assert.equal(tester.view({ compact: true }).catalogVersion, ver0, '仅 mark 价格变动不应引发目录全量重拉');
+    dexList = [spec('lighter', 'NVDA', 110, { mark: 181.25 }), spec('lighter', 'BTC', 1, { mark: 98_000 })];
+    const ver1 = tester.view({ compact: true }).catalogVersion!;
+    assert.ok(ver1 > ver0!, 'DEX 目录符号变化须递增 catalogVersion');
+
+    // 参考源目录刷新：有新增合同时递增，同符号重复刷新不变
+    const refreshed1 = await tester.refreshCatalog();
+    const ver2 = refreshed1.catalogVersion!;
+    assert.ok(ver2 > ver1);
+    const refreshedSame = await tester.refreshCatalog();
+    assert.equal(refreshedSame.catalogVersion, ver2, '相同参考目录重复刷新不递增版本号');
+    refPerp = ['NVDAUSDT', 'BTCUSDT'];
+    const refreshed2 = await tester.refreshCatalog();
+    assert.ok(refreshed2.catalogVersion! > ver2, '参考目录新增合同时递增版本号');
+
+    // 添加常驻监听并在 30s TTL 窗口内多次 1s 刷盘：增量计数实时上升，但 dbBytes 保持缓存值（证明未每次调 summary()+statSync）
+    tester.addWatcher({ symbol: 'NVDA', leads: { binance_perp: 'NVDAUSDT' }, targets: { lighter: 'NVDA' }, thresholdBps: 3, cooldownMs: 500 });
+    for (const s of sockets) s.open();
+    const seeded = tester.view({ compact: true });
+    const cachedBytesAtSeed = seeded.storage.dbBytes;
+    assert.equal(seeded.storage.totalEvents, 0);
+
+    sockets[0]!.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.00', B: '1', a: '180.02', A: '1' });
+    sockets[1]!.push({ type: 'subscribed/order_book', channel: 'order_book:110', order_book: { code: 0, nonce: 1, bids: [{ price: '180.00', size: '5' }], asks: [{ price: '180.02', size: '5' }] } });
+    wall += 500;
+    sockets[0]!.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.50', B: '1', a: '180.52', A: '1' });
+    wall += 100;
+    sockets[1]!.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 1, nonce: 2, bids: [{ price: '180.00', size: '0' }, { price: '180.50', size: '5' }], asks: [{ price: '180.02', size: '0' }, { price: '180.52', size: '5' }] } });
+    tester.tickMaintenance();
+
+    const withinTtl = tester.view({ compact: true });
+    assert.equal(withinTtl.storage.totalEvents, 1, '1s 刷盘后增量统计应立即反映新事件');
+    assert.ok(withinTtl.storage.totalGridPoints > 0, '1s 刷盘后增量统计应立即反映新网格点');
+    assert.equal(withinTtl.storage.dbBytes, cachedBytesAtSeed, '30s TTL 内不应击穿缓存重新 statDbBytes');
+
+    // 推进 31s 让 30s TTL 过期：summary() 重新执行校准 dbBytes 与精确行数
+    wall += 31_000;
+    const afterTtl = tester.view({ compact: true });
+    assert.equal(afterTtl.storage.totalEvents, withinTtl.storage.totalEvents);
+    assert.ok((afterTtl.storage.dbBytes ?? 0) > (cachedBytesAtSeed ?? 0), '30s TTL 到期后应重新扫描校准真实 dbBytes');
+
+    // clearData 属于结构性变更，必须立即失效缓存而非等待 30s
+    const cleared = tester.clearData({});
+    assert.equal(cleared.storage.totalEvents, 0);
+    assert.equal(cleared.storage.totalGridPoints, 0);
+
+    // flushBatch 失败：不虚增内存计数且暴露 lastWriteError，恢复后可正常累加
+    const dbTrigger = new DatabaseSync(dbFile);
+    try {
+      dbTrigger.exec("CREATE TRIGGER block_lead_ev BEFORE INSERT ON lead_events BEGIN SELECT RAISE(ABORT, 'disk_full_sim'); END;");
+      dbTrigger.exec("CREATE TRIGGER block_lead_grid BEFORE INSERT ON lead_grid BEGIN SELECT RAISE(ABORT, 'disk_full_sim'); END;");
+      wall += 2_000;
+      sockets[0]!.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '181.50', B: '1', a: '181.52', A: '1' });
+      wall += 100;
+      sockets[1]!.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 2, nonce: 3, bids: [{ price: '181.50', size: '5' }], asks: [{ price: '181.52', size: '5' }] } });
+      tester.tickMaintenance();
+      const errView = tester.view({ compact: true });
+      assert.ok(errView.storage.error?.includes('disk_full_sim'), 'flushBatch 抛错时应通过 storage.error 暴露');
+      assert.equal(errView.storage.totalEvents, 0, '写盘失败时不得虚增 totalEvents');
+    } finally {
+      dbTrigger.exec('DROP TRIGGER IF EXISTS block_lead_ev; DROP TRIGGER IF EXISTS block_lead_grid;');
+      dbTrigger.close();
+    }
+
+    // 写入过期旧事件（超过 7 天保留期），先刷新摘要缓存，再在 30s TTL 内触发 pruneBatch 清理与时钟回拨校验
+    const extStore = openLeadStore(dbFile);
+    try {
+      extStore.flushBatch([{
+        symbol: 'NVDA', runId: 1, leadSource: 'binance_perp', at: wall - 8 * 86_400_000, direction: 1,
+        baseMid: 180, triggerMid: 180.1, moveBps: 5, thresholdBps: 3, followBps: 1.5, venues: {},
+      }], []);
+    } finally {
+      extStore.close();
+    }
+    assert.equal(tester.view({ compact: true }).storage.totalEvents, 0, 'removeWatcher 前仍在 TTL 内应继续命中缓存');
+    tester.removeWatcher({ symbol: 'NVDA', updatedAt: seeded.watchers[0]!.updatedAt });
+    const afterRemoveEvents = tester.view({ compact: true }).storage.totalEvents;
+    assert.ok(afterRemoveEvents >= 1, 'removeWatcher 应立即失效摘要缓存并重读到外部写入');
+
+    // 时钟回拨防御：wall 倒退后，写入的新事件应触发 TTL 防御刷新而不是停滞超过 30s
+    const extRollback = openLeadStore(dbFile);
+    try {
+      extRollback.flushBatch([{
+        symbol: 'NVDA', runId: 1, leadSource: 'binance_perp', at: wall - 1_000, direction: 1,
+        baseMid: 180, triggerMid: 180.1, moveBps: 5, thresholdBps: 3, followBps: 1.5, venues: {},
+      }], []);
+    } finally {
+      extRollback.close();
+    }
+    wall -= 5_000;
+    assert.equal(tester.view({ compact: true }).storage.totalEvents, afterRemoveEvents + 1, '系统时钟回拨时不应跳过 TTL 校准');
+
+    // pruneBatch 在 30s TTL 窗口内实际删行后须立即失效摘要缓存（nextPruneAt = start + 60s）
+    wall += 70_000;
+    assert.equal(tester.view({ compact: true }).storage.totalEvents, afterRemoveEvents + 1, '清理前先按最新 wall 刷新摘要缓存');
+    wall += 10_000;
+    tester.tickMaintenance();
+    assert.equal(tester.view({ compact: true }).storage.totalEvents, afterRemoveEvents, '10s 后 pruneBatch 删除旧事件须立即失效缓存（无需等 30s）');
+  } finally {
+    tester?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

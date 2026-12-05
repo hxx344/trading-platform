@@ -601,6 +601,79 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     hypePriceUsd: snap.hypePriceUsd, assumedFeeBps: snap.assumedFeeBps,
   } : null;
 
+  interface CachedEntropyFills {
+    key: string;
+    hash: string;
+    version: string;
+    from: number;
+    to: number;
+    nextTimeAfterTo: number | null;
+    rows: StoredEntropyFill[];
+    summaries: Map<string, EntropyCostSummary>;
+  }
+  const MAX_FILL_CACHE_ENTRIES = 16;
+  const fillCache = new Map<string, CachedEntropyFills>();
+
+  const readCachedFills = (hash: string, from: number, to: number, assumedFeeBps: number | null): { rows: StoredEntropyFill[]; summary: EntropyCostSummary } => {
+    const version = store.entropyFillVersion?.();
+    const feeKey = assumedFeeBps === null ? 'null' : String(assumedFeeBps);
+    if (version !== undefined) {
+      let matched: CachedEntropyFills | undefined;
+      for (const entry of fillCache.values()) {
+        if (entry.hash !== hash || entry.version !== version) continue;
+        if (entry.from === from && entry.to === to) { matched = entry; break; }
+        const canExtendRight = entry.nextTimeAfterTo !== null && to < entry.nextTimeAfterTo;
+        if (from >= entry.from && (to <= entry.to || (to >= entry.to && canExtendRight))) {
+          matched = entry;
+          break;
+        }
+      }
+      if (matched) {
+        fillCache.delete(matched.key);
+        fillCache.set(matched.key, matched);
+        const oldestTime = matched.rows.length ? matched.rows[matched.rows.length - 1]!.time : Infinity;
+        const newestTime = matched.rows.length ? matched.rows[0]!.time : -Infinity;
+        if ((matched.from === from && matched.to === to) || (oldestTime >= from && newestTime <= to)) {
+          let summary = matched.summaries.get(feeKey);
+          if (!summary) {
+            summary = summarizeFills(matched.rows, assumedFeeBps);
+            matched.summaries.set(feeKey, summary);
+          }
+          if (to > matched.to) matched.to = to;
+          return { rows: matched.rows, summary };
+        }
+        const rows = matched.rows.filter(r => r.time >= from && r.time <= to);
+        return { rows, summary: summarizeFills(rows, assumedFeeBps) };
+      }
+    }
+    const rows = store.entropyFillsAll(hash, from, to);
+    const summary = summarizeFills(rows, assumedFeeBps);
+    if (version !== undefined) {
+      for (const [k, entry] of fillCache) {
+        if (entry.hash === hash && entry.version !== version) fillCache.delete(k);
+      }
+      const nextTimeAfterTo = store.entropyNextFillTime ? (store.entropyNextFillTime(hash, to) ?? Infinity) : null;
+      const cacheKey = `${hash}:${version}:${from}:${to}`;
+      fillCache.delete(cacheKey);
+      fillCache.set(cacheKey, {
+        key: cacheKey,
+        hash,
+        version,
+        from,
+        to,
+        nextTimeAfterTo,
+        rows,
+        summaries: new Map([[feeKey, summary]]),
+      });
+      while (fillCache.size > MAX_FILL_CACHE_ENTRIES) {
+        const oldestKey = fillCache.keys().next().value;
+        if (oldestKey !== undefined) fillCache.delete(oldestKey);
+        else break;
+      }
+    }
+    return { rows, summary };
+  };
+
   const estimatedFeeBpsOf = (snap: StoredEntropyFeeSnapshot | null, catalogFeeBps: number | null): number | null => {
     if (!snap || snap.userCrossRate === null) return null;
     return entropyExchangeFeeBps(catalogFeeBps, snap, { defaultRefMult: 0.2 })?.feeBps ?? null;
@@ -625,7 +698,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     for (const item of allResolved) {
       const snap = store.latestEntropyFeeSnapshot(item.hash);
       const syncState = readSync(item.hash);
-      const rows = store.entropyFillsAll(item.hash, from, to);
+      const { rows, summary: accountSummary } = readCachedFills(item.hash, from, to, assumedFeeBps);
       fillsByAccount.set(item.key, rows);
       snapByAccount.set(item.key, snap);
       syncByAccount.set(item.key, syncState);
@@ -638,7 +711,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
         tier3RoundTripBps: tier3Net !== null ? 2 * tier3Net : null,
         snapshot: snapshotView(snap),
         sync: { lastSyncAt: syncState.lastSyncAt, lastOkAt: syncState.lastOkAt, incomplete: syncState.incomplete, error: syncState.error },
-        summary: summarizeFills(rows, assumedFeeBps),
+        summary: accountSummary,
       };
     }
 
@@ -671,7 +744,9 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     }
     if (selected.length > 1) taggedRows.sort((a, b) => b.time - a.time || b.tid - a.tid);
 
-    const summary = summarizeFills(taggedRows, assumedFeeBps);
+    const summary = selected.length === 1
+      ? byAccount[selected[0]!.key]!.summary
+      : summarizeFills(taggedRows, assumedFeeBps);
     const primarySnap = snapByAccount.get(selected[0]!.key) ?? null;
     const syncStates = selected.map(item => ({ key: item.key, state: syncByAccount.get(item.key)! }));
     const lastSyncTimes = syncStates.map(s => s.state.lastSyncAt).filter((v): v is number => v !== null);

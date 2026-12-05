@@ -198,6 +198,7 @@ export interface LiveStore {
   saveLiveIntent?(runtimeKey: string, runtimeValue: unknown, position: LivePosition, at: number): void;
   liveActive(): LivePosition[];
   liveClosed(limit: number): LivePosition[];
+  liveClosedVersion?: () => string;
   liveNetSince(time: number): number;
   liveTotals(): { trades: number; netUsd: number; wins: number };
   /** 最近若干笔有成交的已结束持仓，与全部已结束持仓的分组汇总（实盘页用；没有时页面少这几块）。 */
@@ -393,7 +394,8 @@ export function createLiveTrader(deps: LiveDeps) {
     // 读不出来不拦实盘启动：页面少结果计数与盈亏分组，累计退回每次读库。
     try { return createLiveSummary(store.liveSummaryRows()); } catch (error) { log(`varlighter: 实盘汇总读取失败，实盘页暂不显示结果计数与盈亏分组：${message(error)}`); return null; }
   })();
-  let closedCache: { trades: LivePosition[]; tradedMore: LivePosition[] | undefined } | null = null;
+  let closedCache: { version: string | undefined; trades: LivePosition[]; tradedMore: LivePosition[] | undefined } | null = null;
+  let todayNetCache: { version: string; day: number; value: number } | null = null;
   let lastOperationAt = now(), nextReconcile = now() + RECONCILE_MS, mismatchStreak = 0, blindSince: number | null = null;
 
   const saveRuntime = () => { try { (store.saveLiveState ?? store.setState)(LIVE_RUNTIME_KEY, runtime, now()); } catch (error) { log(`varlighter: 实盘运行状态保存失败：${message(error)}`); } };
@@ -732,6 +734,7 @@ export function createLiveTrader(deps: LiveDeps) {
     revertCooldownUntil.delete(position.id);
     noteFirstLegMiss(position);
     closedCache = null;
+    todayNetCache = null;
     const row = summaryRowOf(position);
     if (row) summary?.add(row);
     if (pause) alert(`paused:${symbol}:${position.id}`, `【DEX 价差实盘】${symbol} 连续两次单腿，已暂停这个配对的实盘；在实盘页恢复`);
@@ -1739,9 +1742,10 @@ export function createLiveTrader(deps: LiveDeps) {
 
   /** 最近 50 笔已结束的持仓，以及其中排不下的更早的有成交持仓（两者里有成交的合起来是最近 50 笔有成交的）。 */
   function closedLists(): { trades: LivePosition[]; tradedMore?: LivePosition[] } {
-    if (!closedCache) {
+    const version = store.liveClosedVersion?.();
+    if (!closedCache || (version !== undefined && closedCache.version !== version)) {
       const trades = store.liveClosed(LIVE_TRADES_SHOWN), listed = new Set(trades.map(position => position.id));
-      closedCache = { trades, tradedMore: store.liveTradedClosed?.(LIVE_TRADES_SHOWN).filter(position => !listed.has(position.id)) };
+      closedCache = { version, trades, tradedMore: store.liveTradedClosed?.(LIVE_TRADES_SHOWN).filter(position => !listed.has(position.id)) };
     }
     return { trades: closedCache.trades, ...(closedCache.tradedMore && { tradedMore: closedCache.tradedMore }) };
   }
@@ -1944,6 +1948,7 @@ export function createLiveTrader(deps: LiveDeps) {
     alerts: (): LiveAlert[] => [...alerts],
     settings: () => settings,
     exec: () => execSettings,
+    halt: () => runtime.halt,
     /** 这个配对开仓先发哪条腿。 */
     firstLeg: firstLegOf,
     prepareUpdate,
@@ -2009,12 +2014,22 @@ export function createLiveTrader(deps: LiveDeps) {
         if (!autoBrakeReason(symbol)) continue;
         brakes[symbol] = autoBrakes.get(symbol)!;
       }
+      const ver = store.liveClosedVersion?.();
+      let todayNetUsd: number;
+      if (ver !== undefined) {
+        if (!todayNetCache || todayNetCache.version !== ver || todayNetCache.day !== today) {
+          todayNetCache = { version: ver, day: today, value: store.liveNetSince(today) };
+        }
+        todayNetUsd = todayNetCache.value;
+      } else {
+        todayNetUsd = store.liveNetSince(today);
+      }
       return {
         now: time, settings, exec: execSettings, halt: runtime.halt, paused: runtime.paused, brakes, lastSkip, skipStats,
         privateStreams: deps.privateStreams?.() ?? {},
         ...(deps.entropyExec && { entropyExec: deps.entropyExec() }),
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),
-        ...closedLists(), todayNetUsd: store.liveNetSince(today), totals: summary?.totals() ?? store.liveTotals(),
+        ...closedLists(), todayNetUsd, totals: summary?.totals() ?? store.liveTotals(),
         ...(summary && { outcomes: summary.outcomes(time), breakdown: summary.breakdown(time) }),
       };
     },

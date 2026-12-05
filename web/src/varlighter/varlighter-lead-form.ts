@@ -10,9 +10,12 @@ import type {
   LeadSource,
   LeadVenue,
   LeadVenueStatsView,
+  LeadView,
   LeadWatcherConfig,
 } from '../../../src/varlighter/views.ts';
-import type { Parsed } from './varlighter-form.ts';
+import { formatDbBytes, type Parsed } from './varlighter-form.ts';
+
+export { formatDbBytes };
 
 export const LEAD_REF_SOURCES: readonly LeadRefSource[] = [
   'binance_perp',
@@ -272,20 +275,53 @@ export function formatEventVenue(entry: LeadEventVenueView | undefined): { text:
   return { text: FOLLOW_STATUS_LABELS[entry.status], tone: 'warn' };
 }
 
-export function formatDbBytes(bytes: number | null, units: 'short' | 'iec' = 'short'): string {
-  if (!finite(bytes) || bytes < 0) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  const power = bytes >= 1024 ** 3 ? 3 : bytes >= 1024 ** 2 ? 2 : 1;
-  const size = (bytes / 1024 ** power).toFixed(power === 3 ? 2 : 1);
-  const prefix = ['', 'K', 'M', 'G'][power];
-  return units === 'iec' ? `${Number(size)} ${prefix}iB` : `${size} ${prefix}B`;
-}
-
 export function catalogSummaryText(catalog: LeadCatalogStatusView): string {
   const loaded = LEAD_REF_SOURCES.filter(s => s !== 'binance_equity' && catalog.sources[s].ok !== null);
   const failed = LEAD_REF_SOURCES.filter(s => s !== 'binance_equity' && catalog.sources[s].error !== null);
   if (catalog.loading) return '正在拉取多参考源公开目录…';
   return `已连目录 ${loaded.length}/6${failed.length ? ` · 异常 ${failed.length}` : ''}`;
+}
+
+export interface LeadCatalogCache {
+  version: number | undefined;
+  contracts: LeadCatalogStatusView['contracts'];
+  dexCatalogs: LeadView['dexCatalogs'];
+  candidates: LeadCandidateView[];
+  loading: boolean;
+  sourceSig: string;
+}
+
+export const leadCatalogSourceSig = (sources: LeadCatalogStatusView['sources']): string =>
+  LEAD_REF_SOURCES.map(src => `${src}:${sources[src].ok ?? ''}:${sources[src].count}:${sources[src].error ?? ''}`).join('|');
+
+export function createLeadCatalogCache(view: LeadView): LeadCatalogCache {
+  return {
+    version: view.catalogVersion,
+    contracts: view.catalog.contracts,
+    dexCatalogs: view.dexCatalogs,
+    candidates: view.candidates,
+    loading: view.catalog.loading,
+    sourceSig: leadCatalogSourceSig(view.catalog.sources),
+  };
+}
+
+export function leadCatalogNeedsRefresh(compactView: LeadView, cached: LeadCatalogCache): boolean {
+  if (typeof compactView.catalogVersion === 'number' && typeof cached.version === 'number') {
+    return compactView.catalogVersion !== cached.version;
+  }
+  const nextSourceSig = leadCatalogSourceSig(compactView.catalog.sources);
+  return (cached.loading && !compactView.catalog.loading) || nextSourceSig !== cached.sourceSig;
+}
+
+export function mergeCompactLeadView(compactView: LeadView, cached: LeadCatalogCache): LeadView {
+  cached.loading = compactView.catalog.loading;
+  cached.sourceSig = leadCatalogSourceSig(compactView.catalog.sources);
+  return {
+    ...compactView,
+    catalog: { ...compactView.catalog, contracts: cached.contracts },
+    dexCatalogs: cached.dexCatalogs,
+    candidates: cached.candidates,
+  };
 }
 
 export interface BucketChartRow {
